@@ -1434,6 +1434,31 @@ strict run of `Object/keys/name.js`). The 11 directories pass 6,743 runs (3,588 
 none yet ($262, JS4.4). Selfcheck: 5,163 cases (objects.txt 495), 148 controls held. The other built-ins made ahead (Array, String,
 JSON, Number, Math, the global functions, Proxy, RegExp) are not in the eval level's plan yet.
 
+**As built: JS4.4** (queue 663, 2026-12-11). Sloppy mode's runtime and its strict counterparts; JS4.2b's JS4.4 aborts (the mapped
+arguments object, direct eval, the with statement, CreateDynamicFunction) are gone. A function's [[Environment]] keeps the creating
+frame's chain of records. with's object environment records (with @@unscopables) and a sloppy eval's declarative records are reached
+from closures and global code: a name a dynamic scope may shadow is resolved by name through js.name-ref, js.ref-get and js.ref-set,
+and an assignment target is resolved once, before the right-hand side. The global environment is an object record over the global
+object beside a declarative record for its lexical declarations, with GlobalDeclarationInstantiation's checks. Direct and indirect
+eval follow PerformEval (rt/eval.go): a direct eval takes its caller's this, new.target, super, home object and field context
+(js.eval; :tail for a strict tail call when the callee is not %eval%), and EvalDeclarationInstantiation (js.eval-declare) carries
+its conflict checks, B.3.2.3's function candidates and B.3.4's catch parameters. %eval% is the realm's intrinsic. Eval units are
+cached by SHA-256, at most 1,024 (test262's eval texts are almost all distinct, so the cache bounds memory more than it saves time),
+and a text with a template is never cached. CreateDynamicFunction fills the existing %Function% (rt/lib_function_ctor.go): the
+assembled source text is parsed once and its shape checked at the inserted parentheses and braces, its prototype comes from
+GetPrototypeFromConstructor, its [[SourceText]] is the assembled text, and the generator and async kinds are JS5's. The mapped
+arguments object (§10.4.4, rt/arguments.go) ties indices to parameters through its [[ParameterMap]]. The unmapped one's callee is
+%ThrowTypeError%, and both have @@iterator %Array.prototype.values%. OrdinaryCallBindThis coerces in the callee's realm. Annex B's
+block functions are resolved again once declared. A super reference's base is read when the reference is made (js.super-base). A
+derived constructor reads its this with the records its return saw. The eval level plans test/language's eval-code, function-code,
+global-code, arguments-object, directive-prologue, identifier-resolution and statements/with, and test/annexB/language and
+test/built-ins/eval. The record holds 53,294 rows and 27,516 passes; :js4-later fell from 2,847 JS4.4 rows to none, and its 187
+remaining rows are JS4.6's $262. The selfcheck's sloppy.txt holds 334 own-verdict cases, with 11 negative controls.
+The eval level's controls hold 15, among them with-run-strict: a noStrict file with `with` run strict must fail. The rows by class:
+:js4-later 187, all JS4.6's $262; :js5 24,960; :js6 608 (typeof/native-call.js among them, which needs Date); :caller-extension 23,
+no longer by design as JS4.5a recorded it but :proposed since ab138029f, its ruling the user's (n/a, by design, or the extension
+built; queue 663's report, item 10). The selfcheck: 5,497 cases, 170 controls held.
+
 **JS4, re-estimated**: 24-38 working days (estimates), against §15's 15-25: JSS29 (c)'s dialect, verifier, printer, inventory and
 protocol (the survey's 6-11, most of them JS4's), Proxy and Reflect from JS5 (1-2), proper tail calls (under a day). What stays out,
 recorded as `:skip` rows of JS5 and JS6 (§11.7.4): modules, async, generators' runs, private names, the JS5 built-ins, BigInt's
