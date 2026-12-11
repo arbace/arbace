@@ -2364,7 +2364,7 @@
   ["java/lang/ClassValue" "java/util/ListResourceBundle" "java/util/spi/AbstractResourceBundleProvider"
    "java/net/spi/URLStreamHandlerProvider" "java/net/spi/InetAddressResolverProvider" "java/lang/module/ModuleReference"])
 
-(def ^:private dyn1211-jrt ["java/util/Date" "java/lang/reflect/AccessibleObject"
+(def ^:private dyn1211-jrt ["java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"
                             ;; made non-leaf for it (go/arbace/jrt/locks.ae)
                             "java/util/concurrent/locks/ReentrantLock" "java/util/concurrent/locks/ReentrantReadWriteLock"
                             "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock"
@@ -2389,12 +2389,34 @@
            (every? listed all) (pr-str (remove listed all)))
     (check "class-supers-1211: the translated ones are classes of jdk/forms, not final, not interfaces, not jrt's"
            (every? ok? dyn1211-translated) (pr-str (remove ok? dyn1211-translated)))
-    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, AccessibleObject_I, the locks')"
+    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I, the locks')"
            (every? ci? dyn1211-jrt) (pr-str (remove ci? dyn1211-jrt)))
     (check "class-supers-1211: negative controls: jrt's AtomicInteger (no class interface) and a translated class fail the
       class-interface judge; ModuleDescriptor (final) fails the translated judge and is not listed"
            (and (not (ci? "java/util/concurrent/atomic/AtomicInteger")) (not (ci? "java/lang/ClassValue"))
                 (not (ok? "java/lang/module/ModuleDescriptor")) (not (listed "java/lang/module/ModuleDescriptor"))))))
+
+;; java-dyn-1211 (window2-1210's build at d5faff3b: "*DynSub_ForkJoinTask does not implement jrt.ForkJoinTask_I (missing
+;; method Exec__Z)"): a hand-written class's abstract method has no struct method, so model/hw-method-exists? left it out of
+;; vmethods and the proxy DynSub_C had no dispatch for it. It counts when the class interface C_I declares it. Over jrt's scan
+;; of the checkout, the world's functions stubbed.
+(defn test-hw-abstract []
+  (let [scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        abs (bit-or 0x0400 0x0004)
+        ex? (fn [c nme d fl] (with-redefs [m/interface? (constantly false) m/translated? (constantly false)]
+                               (binding [m/*w* {:jrt scan :jrt-classes jc}]
+                                 (boolean (m/hw-method-exists? c {:name nme :desc d :flags fl})))))
+        fjt "java/util/concurrent/ForkJoinTask"]
+    (check "hw abstract: ForkJoinTask's abstract exec, getRawResult and setRawResult exist in Go (ForkJoinTask_I declares them)"
+           (and (ex? fjt "exec" "()Z" abs) (ex? fjt "getRawResult" "()Ljava/lang/Object;" 0x0401)
+                (ex? fjt "setRawResult" "(Ljava/lang/Object;)V" abs)))
+    (check "hw abstract: a concrete method of the struct still does (fork)" (ex? fjt "fork" "()Ljava/util/concurrent/ForkJoinTask;" 1))
+    (check "hw abstract: negative controls: exec not abstract (no struct method), an abstract method C_I lacks, and an abstract
+      method of a class without a class interface (AtomicInteger) do not"
+           (and (not (ex? fjt "exec" "()Z" 4)) (not (ex? fjt "nosuch" "()V" abs))
+                (not (ex? "java/util/concurrent/atomic/AtomicInteger" "nosuch" "()I" 0x0401)))
+           (pr-str [(ex? fjt "exec" "()Z" 4) (ex? fjt "nosuch" "()V" abs) (ex? "java/util/concurrent/atomic/AtomicInteger" "nosuch" "()I" 0x0401)]))))
 
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
@@ -3947,6 +3969,7 @@
   (test-class-supers-r54)
   (test-class-supers-q415)
   (test-class-supers-1211)
+  (test-hw-abstract)
   (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)
