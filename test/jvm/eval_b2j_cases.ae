@@ -14,12 +14,23 @@
 ;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutant-classfile SET I
 ;;                                                        the program SET run with mutant I in its base's place from the class files
 ;;                                                        by the loader (bytecode.check's define and link): its outcome, printed
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutant-lifted SET I
+;;                                                        the same program run lifted (b2j's run): [:ran OUTCOME] or [:refused WHY],
+;;                                                        printed; a process of its own under the class files' limit (bin/jvmi)
 ;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutants REF  each verifying mutant's program run lifted, against REF's outcome of the
-;;                                                        class files (bin/jvmi's mutant_refs: ID ran OUTCOME, or ID died WHY,
+;;                                                        class files (bin/jvmi's mutant_refs: ID ran OUTCOME, ID timeout WHY: the
+;;                                                        run did not end within the limit, a case of the next verb, or ID died WHY,
 ;;                                                        then a row of the corpus note, kept out of the record; 1 a case since
 ;;                                                        JVS13 (a); the mutants run are the JVMS's 91 ok ones,
 ;;                                                        test/jvm/bytecode-jvms-verdicts.edn, since jvs13-loader-1210: the
 ;;                                                        loader verifies plain49/m0110 too, HotSpot's 90 before)
+;;   EXE test/jvm/eval_b2j_cases.ae bytecode-mutant-timeout REF ID GOT
+;;                                                        a mutant whose class files' run did not end within the limit (REF's ID
+;;                                                        timeout): b2j's run (GOT, a file: bytecode-mutant-lifted's output, or
+;;                                                        "timeout" when that run reached the same limit) judged against the
+;;                                                        outcome "did not end within the limit", its control against another set's
+;;                                                        ended reference (a timeout passes neither); each ended mutant's run of
+;;                                                        bytecode-mutants is judged against the timeout's outcome too, a control
 ;;   EXE test/jvm/eval_b2j_cases.ae format DIR [NAMES]  the format corpus's runnable cases (NAMES: a file of those to run, a name a line;
 ;;                                                        bin/jvmi runs them in parts: each definition stays in the interpreter): each JVMS-stated ok mutant of
 ;;                                                        DIR/manifest.tsv (test/jvm/eval_format.ae's) whose base is a class of a
@@ -135,10 +146,14 @@
           :when (and p (= stated "ok") (not (str/starts-with? nm "constant-value-ok/")))]
       [nm base p])))
 
+;; the outcome of a run that did not end within its limit (bin/jvmi's limited 60: the class files' run and b2j's alike), no
+;; program's result: a mutant whose class files' run reaches the limit passes when b2j's reaches it too
+(def ^:private no-end "timeout: the run did not end within the limit")
+
 (def ^:private malformed #{:locals :stack :descriptor :labels :opcode :newarray :ldc :empty :dataflow :stack-height
                            :stack-kinds :falls-off :uninit})
 
-(let [[mode arg ref] *command-line-args*
+(let [[mode arg ref got] *command-line-args*
       expected (delay (read-string (slurp "test/bytecode/expected.edn")))
       ;; the mutants that verify: the JVMS's stated ok ones (JVS13 (a), the reviewed record), SET/mNNNN
       stated-ok (delay (set (for [[mid v] (:mutants (read-string (slurp "test/jvm/bytecode-jvms-verdicts.edn"))) :when (= v "ok")] mid)))
@@ -183,13 +198,34 @@
               :when (ok? id i)
               :let [mid (format "bytecode/mutant/%s/m%04d" id i)
                     [st out] (refs mid)]]
-        (if (= st "ran")
+        (case st
+          "ran"
           (let [r (run-lifted (assoc @files base m) p)
                 ;; the control: against the first reference of another set (another program)
                 other (first (for [[k [s o]] (sort refs) :when (and (= s "ran") (not (str/starts-with? k (str "bytecode/mutant/" id "/"))))] (read-string o)))]
             (judged mid "bytecode" r (read-string out))
-            (when other (control mid "bytecode" r other)))
+            (when other (control mid "bytecode" r other))
+            ;; a run that ended, judged against a reference that did not end: a control of the timeout's judgment (once, the
+            ;; first ended mutant of REF)
+            (when (and (some #(= "timeout" (first (val %))) refs)
+                       (= mid (first (for [[k [s]] (sort refs) :when (= s "ran")] k))))
+              (control (str mid "/against-timeout") "bytecode" r no-end)))
+          ;; a run that does not end within the limit: bin/jvmi runs b2j's in a process of its own (bytecode-mutant-timeout)
+          "timeout" nil
           (row mid "note" "no-reference" (str "the class files' run " (or out "was not made") ": kept out of the record (the eval's own case)")))))
+    "bytecode-mutant-lifted"
+    (let [{:keys [base n seed]} (first (filter #(= arg (:id %)) (bc 'mutant-sets)))
+          m (nth ((bc 'mutants) (@files base) n seed) (Integer/parseInt ref))]
+      (println (pr-str (run-lifted (assoc @files base m) (program arg)))))
+    "bytecode-mutant-timeout"
+    (let [refs (into {} (for [l (str/split-lines (slurp arg)) :when (seq l) :let [[id st out] (str/split l #"\t" -1)]] [id [st out]]))
+          g (str/trim (slurp got))
+          r (if (= g "timeout") [:ran no-end] (read-string g))
+          sid (second (re-matches #"bytecode/mutant/([^/]+)/m\d{4}" ref))
+          other (first (for [[k [s o]] (sort refs) :when (and (= s "ran") (not (str/starts-with? k (str "bytecode/mutant/" sid "/"))))] (read-string o)))]
+      (when-not (= "timeout" (first (refs ref))) (throw (ex-info (str ref ": not a timeout reference of " arg) {})))
+      (judged ref "bytecode" r no-end)
+      (when other (control ref "bytecode" r other)))
     ;; the format corpus's runnable cases: b2j's runs here, judged by the stated output; the class files' (the reference rows,
     ;; test/jvm/eval_b2j.ae --ref) one a process (format-ids, format-classfile: bin/jvmi's format_refs), as the mutants' are
     "format-ids" (doseq [[nm] (format-runnable arg)] (println nm))
@@ -204,6 +240,6 @@
             :let [r (run-lifted (assoc @files base (read-file (str arg "/" nm ".class"))) p) id (str "format-run/" nm)]]
       (judged id "format" r (get-in @expected [:programs (:id p)]))
       (control id "format" r (get-in @expected [:programs (next-program (:id p))])))
-    (do (println "usage: EXE test/jvm/eval_b2j_cases.ae bytecode-program ID | bytecode-verifier | bytecode-mutant-ids | bytecode-mutant-classfile SET I | bytecode-mutants REF | format-ids DIR | format-classfile DIR NAME | format DIR")
+    (do (println "usage: EXE test/jvm/eval_b2j_cases.ae bytecode-program ID | bytecode-verifier | bytecode-mutant-ids | bytecode-mutant-classfile SET I | bytecode-mutant-lifted SET I | bytecode-mutants REF | bytecode-mutant-timeout REF ID GOT | format-ids DIR | format-classfile DIR NAME | format DIR")
         (System/exit 2))))
 (System/exit 0)
