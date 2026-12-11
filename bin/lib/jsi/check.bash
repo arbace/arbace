@@ -6,7 +6,7 @@
 #                                         `$262`), then the outcome: completed, threw CTOR: MSG, rejected CTOR: MSG, aborted:
 #                                         REASON (and `missing SLICE: NAME` when the run reached a standard built-in not built
 #                                         yet)
-#   check [--record] [--jobs N] [--only LIST] [--work DIR]
+#   check [--record] [--jobs N] [--only LIST | --essential] [--work DIR]
 #                                         the eval level: jsi's own run cases (test/js/jsi/run/NAME.js, the expected output in
 #                                         NAME.out, written from ECMA-262), test262's runs of JS4's directories (below) and
 #                                         QuickJS's three tests (§11.7.2: by their own asserts, a failure naming its test
@@ -14,7 +14,9 @@
 #                                         with the negative controls of test/js/controls-eval.txt, every row passing or in a
 #                                         class of test/js/divergences-eval.edn, against the record test/js/check-eval.edn
 #                                         (--record: written from a run that holds); --only LIST: the runs of LIST's paths
-#                                         (test/...) alone, judged, not held to the record
+#                                         (test/...) alone, judged, not held to the record; --essential (JS4.6): the IDs of
+#                                         test/js/essential-eval.txt alone (every one planned), with the controls, each row
+#                                         :pass and equal to its row in the record (JS12's gate fragment)
 #
 # The directories (§11.7.4's, every one since JS4.6, and RegExp's beside them): test262's test/language, the built-ins'
 # (below: the core built-ins', test/annexB/language and test/annexB/built-ins' Array, Function, Object, String, escape and
@@ -27,7 +29,7 @@
 # under ulimit -v 4 GiB and a CPU limit (JSI_CHECK_SHARD_CPU, 1200 s; the runs a stopped shard left each retried alone under
 # JSI_CHECK_RUN_CPU, 60 s), out.tsv, results.edn, summary.txt. Out of every key: bin/lib/jsi/ is the crop's script library.
 
-jsi_check_usage() { sed -n '4,19p' "$root/bin/lib/jsi/check.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+jsi_check_usage() { sed -n '4,21p' "$root/bin/lib/jsi/check.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 declare -F jscorp_root >/dev/null || . "$root/bin/lib/repr-js/corpora.bash"
 declare -F jsi_build >/dev/null || . "$root/bin/lib/repr-js/build.bash"
@@ -129,18 +131,20 @@ jsi_check_plan() {
 }
 
 jsi_check() {
-  local record=0 jobs=2 only= work=$root/.tmp/jsi/check exe t262 i rc=0 t0 n pids=()
+  local record=0 jobs=2 only= essential= work=$root/.tmp/jsi/check exe t262 i rc=0 t0 n pids=()
   while [ $# -gt 0 ]; do
     case $1 in
       --record) record=1 ;;
       --jobs) jobs=$2; shift ;;
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift ;;
+      --essential) essential=$root/test/js/essential-eval.txt ;;
       --work) work=$2; shift ;;
       *) jsi_check_usage ;;
     esac
     shift
   done
-  [ -z "$only" ] || [ $record = 0 ] || { echo "jsi check: --only does not record" >&2; return 2; }
+  [ -z "$only$essential" ] || [ $record = 0 ] || { echo "jsi check: --only and --essential do not record" >&2; return 2; }
+  [ -z "$only" ] || [ -z "$essential" ] || { echo "jsi check: --only or --essential, not both" >&2; return 2; }
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
   t262=$(jscorp_root test262)
@@ -148,6 +152,16 @@ jsi_check() {
   jsi_check_plan "$t262" > "$work/plan.tsv"
   if [ -n "$only" ]; then
     awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&
+      mv "$work/plan.only" "$work/plan.tsv"
+  fi
+  # the essential subset: its IDs' runs alone, each listed ID planned (an ID the plan lacks fails the check)
+  if [ -n "$essential" ]; then
+    grep -v '^#' "$essential" | awk 'NF { print $1 }' | LC_ALL=C sort -u > "$work/essential.txt"
+    awk -F'\t' 'NR == FNR { have[$1] = 1; next } !($1 in have) && $1 !~ /^own:/' "$work/plan.tsv" "$work/essential.txt" > "$work/essential.missing"
+    if [ -s "$work/essential.missing" ]; then
+      echo "jsi check: essential IDs the plan lacks: $(head -5 "$work/essential.missing" | tr '\n' ' ')" >&2; return 1
+    fi
+    awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($1 in want)' "$work/essential.txt" "$work/plan.tsv" > "$work/plan.only" &&
       mv "$work/plan.only" "$work/plan.tsv"
   fi
   # the runs: test262's in JOBS shards (the controls' subjects are among them), jsi's own cases apart
@@ -224,6 +238,7 @@ jsi_check() {
     [ -f "$f" ] || continue
     local name got
     name=$(basename "$f" .js)
+    [ -z "$essential" ] || grep -qx "own:$name" "$work/essential.txt" || continue
     got=$( (cd "$root" && ulimit -v 4194304 && "$exe" run "test/js/jsi/run/$name.js") 2>&1 || true)
     if [ "$got" = "$(cat "${f%.js}.out")" ]; then printf 'own:%s\tpass\t\n' "$name"
     else printf 'own:%s\tfail\tgot %s\n' "$name" "$(printf '%s' "$got" | tr '\n\t' '| ' | cut -c1-300)"; fi >> "$work/own.tsv"
@@ -232,6 +247,7 @@ jsi_check() {
   local mode=check
   [ $record = 1 ] && mode=record
   [ -n "$only" ] && mode=only
+  [ -n "$essential" ] && mode=essential
   (cd "$root" && ulimit -v 4194304 && GOMEMLIMIT=1500MiB arbace_tool -m arbace.js.check eval "$work" test/js/controls-eval.txt \
      test/js/divergences-eval.edn test/js/check-eval.edn "$mode" "$(echo $jsi_check_excluded)" "$(echo $jsi_check_builtins)") > "$work/judge.log" 2>&1 || rc=1
   # the summary: rows by result and class, the runs' speed and jsi's peak memory
