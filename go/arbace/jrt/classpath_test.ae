@@ -1,0 +1,246 @@
+;; jrt's tests of the application class loader's class path (classpath.ae): its entries (a directory, a jar), the class
+;; files and resources it finds, the classes loadClass and Class.forName define from it with the application loader as
+;; their defining loader (the system class loader: getSystemClassLoader's answer) and their packages (a jar's manifest's
+;; attributes), AppClassLoader's appendToClassPathForInstrumentation by reflection; and the negative controls: an empty
+;; class path, and a name no entry holds, define nothing (ClassNotFoundException, as before). The defining step is a stand-in
+;; for arbace.lang.Bytecode.define (not in jrt's tests): it registers a class of the name and records its loader.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(in-ns 'go.arbace.jrt)
+
+(go/file "classpath_test.go"
+  :imports [[zip "archive/zip"] [bytes "bytes"] [os "os"] [filepath "path/filepath"] [strings "strings"] [testing "testing"]])
+
+(go/func cpTestJar
+  "cpTestJar writes a jar at path with files (name, content pairs).\n"
+  [^{:tag (* testing/T)} t ^string path ^{:tag (slice string)} files]
+  (let [buf (new bytes/Buffer)
+        w (zip/NewWriter buf)]
+    (for [i 0] (< i (len files)) (set! i (+ i 2))
+      (let [(values f err) (.Create w (aget files i))]
+        (when (!= err nil) (.Fatal t err))
+        (.Write f (conv (slice byte) (aget files (+ i 1))))))
+    (.Close w)
+    (when (!= (os/WriteFile path (.Bytes buf) 0644) nil)
+      (.Fatal t "write jar"))))
+
+(go/func cpTestSetup
+  "cpTestSetup saves the class path and the defining step, empties the class path and stands in for Bytecode.define
+(counting its calls into *n); the returned func restores them.\n"
+  ^{:tag (func [])} [^{:tag (* int)} n]
+  (.Do defineOnce (fn []))
+  (.Lock appClassPathMu)
+  (let [saved appClassPath
+        savedDefiner appDefiner
+        savedDefine defineMethod]
+    (set! appClassPath nil)
+    (set! appDefiner nil)
+    (.Unlock appClassPathMu)
+    (set! defineMethod
+          (addr (lit MethodInfo :Name "define"
+                     :Invoke (fn ^any [^any _ ^{:tag (slice any)} args]
+                               (set! (deref n) (+ (deref n) 1))
+                               (let [l (assert ClassLoader_I (aget args 0))
+                                     name (assert (* String) (aget args 1))
+                                     c (Define (addr (lit ClassInfo :Name (.String name) :Kind KindClass :Modifiers AccPublic
+                                                          :Super Object_class)))]
+                                 (SetDefiningLoader c l)
+                                 c)))))
+    (fn []
+      (.Lock appClassPathMu)
+      (set! appClassPath saved)
+      (set! appDefiner savedDefiner)
+      (.Unlock appClassPathMu)
+      (set! defineMethod savedDefine))))
+
+(go/func TestAppClassPathEntries
+  "TestAppClassPathEntries: a directory's and a jar's class files and resources found in the class path's order, the
+paths canonical, a name no entry holds nil.\n"
+  [^{:tag (* testing/T)} t]
+  (let [n 0
+        restore (cpTestSetup (addr n))
+        dir (.TempDir t)
+        jar (filepath/Join (.TempDir t) "lib.jar")]
+    (defer (restore))
+    (os/MkdirAll (filepath/Join dir "cpt1" "p") 0755)
+    (os/WriteFile (filepath/Join dir "cpt1" "p" "C.class") (conv (slice byte) "dir-bytes") 0644)
+    (cpTestJar t jar (lit (slice string) "cpt1/p/C.class" "jar-bytes" "cpt1/r/D.class" "d-bytes" "res/x.txt" "x"))
+    (AppendAppClassPath (+ dir "/./"))
+    (AppendAppClassPath jar)
+    (let [ps (AppClassPath)
+          (values cd _) (filepath/EvalSymlinks dir)]
+      (when (or (!= (len ps) 2) (!= (aget ps 0) cd) (not (filepath/IsAbs (aget ps 1))))
+        (.Errorf t "AppClassPath: %v (dir %s)" ps cd)))
+    (let [(values b e) (appClassPathBytes "cpt1/p/C.class")]
+      (when (or (!= (string b) "dir-bytes") (== e nil) (not (.-dir e)))
+        (.Errorf t "the directory's class first: %q" (string b))))
+    (let [(values b e) (appClassPathBytes "cpt1/r/D.class")]
+      (when (or (!= (string b) "d-bytes") (== e nil) (.-dir e))
+        (.Errorf t "the jar's class: %q" (string b))))
+    (let [(values b _) (appClassPathBytes "res/x.txt")]
+      (when (!= (string b) "x") (.Errorf t "the jar's resource: %q" (string b))))
+    (let [(values b e) (appClassPathBytes "cpt1/p/None.class")]
+      (when (or (!= b nil) (!= e nil)) (.Errorf t "a name no entry holds: %q" (string b))))
+    (when (!= n 0) (.Errorf t "nothing defined by a lookup: %d" n))))
+
+(go/func TestAppClassPathLoad
+  "TestAppClassPathLoad: loadClass and Class.forName of the application loader define a class of its class path once,
+the application loader its defining loader and the system class loader, its package defined (a jar's with its manifest's
+attributes); the reflective appendToClassPathForInstrumentation appends.\n"
+  [^{:tag (* testing/T)} t]
+  (let [n 0
+        restore (cpTestSetup (addr n))
+        dir (.TempDir t)
+        jar (filepath/Join (.TempDir t) "lib.jar")
+        app (addr (.-ClassLoader appLoader))]
+    (defer (restore))
+    (os/MkdirAll (filepath/Join dir "cpt2" "p") 0755)
+    (os/WriteFile (filepath/Join dir "cpt2" "p" "C.class") (conv (slice byte) "c") 0644)
+    (cpTestJar t jar (lit (slice string)
+                          "META-INF/MANIFEST.MF" "Manifest-Version: 1.0\r\nImplementation-Title: main title\r\nSpecification-Version: 2\r\n\r\nName: cpt2/r/\r\nImplementation-Title: r's\r\n  ti\r\n tle\r\n\r\n"
+                          "cpt2/r/D.class" "d"))
+    ;; appendToClassPathForInstrumentation, as the runner calls it
+    (let [m (addr (aget (.-Methods (.Info appLoader_class)) 0))]
+      (when (!= (.-Name m) "appendToClassPathForInstrumentation") (.Fatalf t "AppClassLoader's method: %s" (.-Name m)))
+      ((.-Invoke m) appLoader (lit (slice any) (Str dir)))
+      ((.-Invoke m) appLoader (lit (slice any) (Str jar))))
+    (let [c (.LoadClass_String__Class app (Str "cpt2.p.C"))]
+      (when (or (== c nil) (!= (.String (.GetName__String c)) "cpt2.p.C"))
+        (.Fatalf t "loadClass: %v" c))
+      (when (!= (.GetClassLoader__ClassLoader c) (ClassLoader_GetSystemClassLoader__ClassLoader))
+        (.Errorf t "the class's loader is not the system class loader"))
+      (when (!= (.GetClassLoader__ClassLoader c) appLoader)
+        (.Errorf t "the class's loader is not the application loader"))
+      (when (!= (Class_ForName_String_Z_ClassLoader__Class (Str "cpt2.p.C") false appLoader) c)
+        (.Errorf t "Class.forName: another class"))
+      (when (!= (.LoadClass_String__Class app (Str "cpt2.p.C")) c)
+        (.Errorf t "loadClass again: another class"))
+      (when (!= n 1) (.Errorf t "defined %d times" n))
+      (let [p (.GetDefinedPackage_String__Package app (Str "cpt2.p"))]
+        (when (or (== p nil) (!= (.GetImplementationTitle__String p) nil))
+          (.Errorf t "the directory's package: %v" p))))
+    ;; by Class.forName first, from the jar: its package's section first, the main attributes else
+    (let [c (Class_ForName_String_Z_ClassLoader__Class (Str "cpt2.r.D") false appLoader)
+          p (.GetDefinedPackage_String__Package app (Str "cpt2.r"))]
+      (when (!= (.GetClassLoader__ClassLoader c) appLoader)
+        (.Errorf t "the jar's class's loader"))
+      (when (or (== p nil) (== (.GetImplementationTitle__String p) nil) (!= (.String (.GetImplementationTitle__String p)) "r's title")
+                (== (.GetSpecificationVersion__String p) nil) (!= (.String (.GetSpecificationVersion__String p)) "2"))
+        (.Errorf t "the jar's package: %v" p)))
+    ;; an array class of a class path class
+    (let [a (Class_ForName_String_Z_ClassLoader__Class (Str "[Lcpt2.p.C;") false appLoader)]
+      (when (or (== a nil) (!= (.GetComponentType__Class a) (.LoadClass_String__Class app (Str "cpt2.p.C"))))
+        (.Errorf t "the array class: %v" a)))
+    ;; the negative control: a name no entry holds
+    (when (!= (res (fn ^string [] (.LoadClass_String__Class app (Str "cpt2.p.None")) "loaded")) "!java.lang.ClassNotFoundException: cpt2.p.None")
+      (.Errorf t "a name no entry holds was loaded"))
+    (when (!= n 2) (.Errorf t "defined %d times, not 2" n))))
+
+(go/func TestAppClassPathEmpty
+  "TestAppClassPathEmpty, the negative control: without a class path the application loader defines nothing (the
+closed world's loadClass, ClassNotFoundException for a name the registry lacks), even when a directory holds the file.\n"
+  [^{:tag (* testing/T)} t]
+  (let [n 0
+        restore (cpTestSetup (addr n))
+        dir (.TempDir t)
+        app (addr (.-ClassLoader appLoader))]
+    (defer (restore))
+    (os/MkdirAll (filepath/Join dir "cpt3") 0755)
+    (os/WriteFile (filepath/Join dir "cpt3" "C.class") (conv (slice byte) "c") 0644)
+    (when (!= (appLoad "cpt3.C") nil) (.Errorf t "appLoad without a class path"))
+    (when (!= (res (fn ^string [] (.LoadClass_String__Class app (Str "cpt3.C")) "loaded")) "!java.lang.ClassNotFoundException: cpt3.C")
+      (.Errorf t "loadClass without a class path"))
+    (when (!= (res (fn ^string [] (Class_ForName_String_Z_ClassLoader__Class (Str "cpt3.C") false appLoader) "loaded"))
+              "!java.lang.ClassNotFoundException: cpt3.C")
+      (.Errorf t "Class.forName without a class path"))
+    ;; the closed world's classes stay the registry's
+    (when (!= (.LoadClass_String__Class app (Str "java.lang.String")) String_class)
+      (.Errorf t "java.lang.String"))
+    (when (!= n 0) (.Errorf t "defined %d" n))))
+
+(go/type cpTestDefiner
+  "cpTestDefiner stands in for b2j's define-on-demand (AppClassDefiner's BiFunction): a class of the name in the registry
+(as b2j's lifted classes are), nil for a name ending in Nil; with reenter, the same name loaded again from inside apply.\n"
+  (struct ^int calls ^int depth ^any loader ^string last ^bool reenter ^bool nestedNil))
+
+(go/method Apply_O_O__O ^any [^{:tag (* cpTestDefiner)} d ^any l ^any name]
+  (set! (.-calls d) (+ (.-calls d) 1))
+  (set! (.-loader d) l)
+  (let [n (.String (assert (* String) name))]
+    (set! (.-last d) n)
+    (when (strings/HasSuffix n "Nil") (return nil))
+    (when (> (.-depth d) 0) (return nil))
+    (when (.-reenter d)
+      (set! (.-depth d) 1)
+      ;; the class's loading lock is held here: a reentrant monitor lets the same thread in again
+      (set! (.-nestedNil d) (== (appLoad n) nil))
+      (set! (.-depth d) 0))
+    (Define (addr (lit ClassInfo :Name n :Kind KindClass :Modifiers AccPublic :Super Object_class)))))
+
+(go/func TestAppClassDefiner
+  "TestAppClassDefiner: AppClassDefiner.set's definer, called by reflection as b2j's runner calls it, defines the class
+path's classes: called with the application loader and the binary name under the class's loading lock (reentrant: the same
+name again from inside it), only for a name the class path holds, its answer the loader's (getClassLoader the application
+loader, the system class loader), null ClassNotFoundException with no fall-back to the bytes, the package defined as
+before; get answers it. The negative control: unregistered (set null), arbace.lang.Bytecode.define defines the next class.\n"
+  [^{:tag (* testing/T)} t]
+  (let [n 0
+        restore (cpTestSetup (addr n))
+        dir (.TempDir t)
+        app (addr (.-ClassLoader appLoader))
+        d (addr (lit cpTestDefiner))]
+    (defer (restore))
+    (os/MkdirAll (filepath/Join dir "cpt4" "p") 0755)
+    (range [_ f (lit (slice string) "C" "R" "S" "D" "Nil")]
+      (os/WriteFile (filepath/Join dir "cpt4" "p" (+ f ".class")) (conv (slice byte) "x") 0644))
+    (AppendAppClassPath dir)
+    (when (!= (ForName "jdk.internal.jrt.AppClassDefiner") appClassDefiner_class)
+      (.Fatalf t "Class.forName of jdk.internal.jrt.AppClassDefiner"))
+    (let [ms (.-Methods (.Info appClassDefiner_class))
+          setM (addr (aget ms 0))
+          getM (addr (aget ms 1))]
+      (when (or (!= (.-Name setM) "set") (!= (.-Name getM) "get") (== (bit-and (.-Modifiers setM) AccStatic) 0))
+        (.Fatalf t "AppClassDefiner's methods: %s %s" (.-Name setM) (.-Name getM)))
+      (when (!= (res (fn ^string [] ((.-Invoke setM) nil (lit (slice any) (Str "x"))) "set"))
+                "!java.lang.IllegalArgumentException: AppClassDefiner.set: not a BiFunction")
+        (.Errorf t "set of a String"))
+      ((.-Invoke setM) nil (lit (slice any) d))
+      (when (!= ((.-Invoke getM) nil (lit (slice any))) d) (.Errorf t "get: not the definer"))
+      (let [c (.LoadClass_String__Class app (Str "cpt4.p.C"))]
+        (when (or (!= (.-calls d) 1) (!= (.-last d) "cpt4.p.C") (!= (.-loader d) appLoader))
+          (.Errorf t "the definer's call: %d %s %v" (.-calls d) (.-last d) (.-loader d)))
+        (when (or (== c nil) (!= (.String (.GetName__String c)) "cpt4.p.C"))
+          (.Fatalf t "loadClass: %v" c))
+        (when (or (!= (.GetClassLoader__ClassLoader c) appLoader)
+                  (!= (.GetClassLoader__ClassLoader c) (ClassLoader_GetSystemClassLoader__ClassLoader)))
+          (.Errorf t "the class's loader is not the application loader"))
+        (when (== (.GetDefinedPackage_String__Package app (Str "cpt4.p")) nil)
+          (.Errorf t "the package is not defined"))
+        (when (or (!= (.LoadClass_String__Class app (Str "cpt4.p.C")) c) (!= (.-calls d) 1))
+          (.Errorf t "loadClass again: the definer called again (%d)" (.-calls d))))
+      (let [c (Class_ForName_String_Z_ClassLoader__Class (Str "cpt4.p.R") false appLoader)]
+        (when (or (== c nil) (!= (.-calls d) 2)) (.Errorf t "Class.forName through the definer: %d" (.-calls d))))
+      ;; null: ClassNotFoundException, the bytes not defined; a name the class path lacks never reaches the definer
+      (when (!= (res (fn ^string [] (.LoadClass_String__Class app (Str "cpt4.p.Nil")) "loaded")) "!java.lang.ClassNotFoundException: cpt4.p.Nil")
+        (.Errorf t "a null answer was loaded"))
+      (when (!= (res (fn ^string [] (.LoadClass_String__Class app (Str "cpt4.p.None")) "loaded")) "!java.lang.ClassNotFoundException: cpt4.p.None")
+        (.Errorf t "a name the class path lacks was loaded"))
+      (when (!= (.-calls d) 3) (.Errorf t "the definer's calls: %d, not 3" (.-calls d)))
+      ;; the same name from inside the definer: no deadlock, the inner load the definer's null
+      (set! (.-reenter d) true)
+      (let [c (.LoadClass_String__Class app (Str "cpt4.p.S"))]
+        (when (or (== c nil) (not (.-nestedNil d)) (!= (.-calls d) 5))
+          (.Errorf t "reentry: %v %v %d" c (.-nestedNil d) (.-calls d))))
+      (when (!= n 0) (.Errorf t "Bytecode.define called with a definer set: %d" n))
+      ;; AppClassLoader.setClassPathDefiner: the same registration
+      (let [m (addr (aget (.-Methods (.Info appLoader_class)) 1))]
+        (when (or (!= (.-Name m) "setClassPathDefiner") (== (bit-and (.-Modifiers m) AccStatic) 0))
+          (.Fatalf t "AppClassLoader's setClassPathDefiner: %s" (.-Name m)))
+        ((.-Invoke setM) nil (lit (slice any) nil))
+        ((.-Invoke m) nil (lit (slice any) d))
+        (when (!= ((.-Invoke getM) nil (lit (slice any))) d) (.Errorf t "setClassPathDefiner: not registered")))
+      ;; the negative control: unregistered, the class files' bytes defined by Bytecode.define
+      ((.-Invoke setM) nil (lit (slice any) nil))
+      (when (!= ((.-Invoke getM) nil (lit (slice any))) nil) (.Errorf t "get after set null"))
+      (let [c (.LoadClass_String__Class app (Str "cpt4.p.D"))]
+        (when (or (== c nil) (!= n 1) (!= (.-calls d) 5) (!= (.GetClassLoader__ClassLoader c) appLoader))
+          (.Errorf t "unregistered: Bytecode.define %d, the definer %d" n (.-calls d)))))))

@@ -205,15 +205,17 @@
                          :invokedynamic (let [x (u2! b p) z1 (u1! b p) z2 (u1! b p)]
                                           (if (and (zero? z1) (zero? z2)) [pc nm x] [pc nm x z1 z2]))
                          (:tableswitch :lookupswitch)
-                         (let [pad (mod (- 4 (mod (inc pc) 4)) 4)]
-                           (dotimes [_ pad] (when-not (zero? (u1! b p)) (throw (ex-info "switch padding" {}))))
+                         ;; the padding's bytes, stated after the operands when one is not zero (JVMS 6.5 gives them no
+                         ;; value: a class whose padding is not zero is valid, its bytes kept to print it back)
+                         (let [pads (rep (mod (- 4 (mod (inc pc) 4)) 4) #(u1! b p))
+                               pads (when (some pos? pads) pads)]
                            (if (= kind :tableswitch)
                              (let [d (s4! b p) lo (s4! b p) hi (s4! b p)]
                                (when (or (< hi lo) (> (- hi lo) 65535)) (throw (ex-info "tableswitch bounds" {})))
-                               [pc nm d lo hi (rep (inc (- hi lo)) #(s4! b p))])
+                               (cond-> [pc nm d lo hi (rep (inc (- hi lo)) #(s4! b p))] pads (conj pads)))
                              (let [d (s4! b p) np (s4! b p)]
                                (when (or (neg? np) (> np 65536)) (throw (ex-info "lookupswitch count" {})))
-                               [pc nm d (rep np (fn [] (let [m (s4! b p)] [m (s4! b p)])))])))
+                               (cond-> [pc nm d (rep np (fn [] (let [m (s4! b p)] [m (s4! b p)])))] pads (conj pads)))))
                          :wide
                          (let [op2 (u1! b p)
                                [nm2 _] (or (aget ^objects ops/by-code (int op2)) (throw (ex-info "wide" {})))]
@@ -241,8 +243,12 @@
           :invokeinterface (do (w2 o (first xs)) (w1 o (second xs)) (w1 o (if (> (count xs) 2) (nth xs 2) 0)))
           :invokedynamic (do (w2 o (first xs)) (w1 o (if (> (count xs) 1) (nth xs 1) 0)) (w1 o (if (> (count xs) 2) (nth xs 2) 0)))
           (:tableswitch :lookupswitch)
-          (do (dotimes [_ (mod (- 4 (mod (inc pc) 4)) 4)] (w1 o 0))
-              (if (= kind :tableswitch)
+          (let [n (mod (- 4 (mod (inc (long pc)) 4)) 4)
+                pads (if (= kind :tableswitch) (nth xs 4 nil) (nth xs 2 nil))]
+            (when (and pads (not= n (count pads)))
+              (throw (ex-info (str "repr/jvm: a switch's padding of " (count pads) " bytes where its pc gives " n) {:insn insn})))
+            (dotimes [k n] (w1 o (if pads (nth pads k) 0)))
+            (if (= kind :tableswitch)
                 (let [[d lo hi offs] xs] (w4 o d) (w4 o lo) (w4 o hi) (doseq [x offs] (w4 o x)))
                 (let [[d pairs] xs] (w4 o d) (w4 o (count pairs)) (doseq [[m x] pairs] (w4 o m) (w4 o x)))))
           :wide (let [[nm2 x c] xs [op2 _] (ops/by-name nm2)]

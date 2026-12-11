@@ -738,6 +738,7 @@
        :ps (mapv #(erase sc (tag-of %)) ps)
        ;; which parameters a method's own type variables type (an argument there infers them)
        :ps-mtvar (mapv #(boolean (mentions? (tag-of %) mtvars)) ps)
+       :mtvars mtvars
        :ret (if ctor? "void" (if r (erase sc r) "java.lang.Object"))
        ;; a return type with the class's type variables (Predicate<T> negate())
        :ret-generic? (boolean (and r (mentions? r (reduce disj (set (:tvars scope)) mtvars))))
@@ -1359,7 +1360,7 @@
   "A lambda or method reference argument of an overloaded method: cast to its functional
   interface (Java's (IntConsumer) action::accept; the forms do not show it), when that is not
   generic."
-  [env a cands]
+  [env a cands i]
   (when (and (seq? a) (#{"lambda" "method-ref"} (str (head a)))
              (> (count (distinct (map :ps cands))) 1))
     (let [fi (second a)]
@@ -1370,7 +1371,12 @@
             (str "(" (type-text (:scope env) fi) ") ")
             ;; a generic one whose type arguments the lambda's types give, every one
             ;; ((PrivilegedAction<Void>) () -> ..., Subject.doAs's two overloads)
-            (and b (get *decls* b) (seq (:tparams (get *decls* b))))
+            ;; java-print-1211 (t08767): only when the overloads' parameters there differ; where they
+            ;; are one (ModuleDescriptor.read(InputStream|ByteBuffer, Supplier<Set<String>>)) the other
+            ;; arguments choose, and the cast's types, the tags' erasures (Supplier<Set>), may not be
+            ;; the parameter's
+            (and b (get *decls* b) (seq (:tparams (get *decls* b)))
+                 (> (count (distinct (map #(param-at % i) cands))) 1))
             (when-let [t (fi-instance-text (assoc env :all-bound true) a)]
               (str "(" t ") "))
             :else nil))))))
@@ -1493,13 +1499,57 @@
                         (or (generic-class? sc t) (pack-generic? b)))))
         (str "(" (type-text sc pf) ") ")))))
 
+(defn- sam-typed-by-method-tvars?
+  "Does candidate `m`'s parameter `j`, declared as functional interface `d` parameterized
+  (ToIntFunction<? super T>), give the interface's method's parameters the method's own type
+  variables (T of <T> comparingInt), which an implicit lambda there leaves for the call's target to
+  infer? Not a parameter whose method's types are the class's (Stream<T>'s map(Function<? super T,
+  ? extends R>): its lambda's parameter is T, given by the receiver)."
+  [d m j]
+  (let [pf (get (:pforms m) j)
+        tps (mapv str (:tparams d))
+        sam (first (for [[n ms] (:methods d) :when (not (#{"equals" "hashCode" "toString"} n))
+                         x ms :when (:abstract? x)] x))]
+    (boolean
+     (and sam (seq? pf) (seq (:mtvars m)) (= (count tps) (count (rest pf)))
+          (some (fn [[tp ta]] (and (some #(mentions? % #{tp}) (:pforms sam)) (mentions? ta (:mtvars m))))
+                (map vector tps (rest pf)))))))
+
+(defn- recv-lambda-explicit?
+  "May lambda `a`, passed at index `i` for a parameter every candidate declares as its interface
+  whose method's parameters the candidate's own type variables type, have its parameters
+  explicitly typed by their tags? Each tag must be the type javac infers, not an erasure: a
+  primitive or a class without type parameters, neither Object nor the erasure of a type variable
+  of the scope (a tag that may stand for T)."
+  [env a cands i]
+  (and (is? a 'lambda) (nil? (meta-tag a)) (not (is? (second a) '&)) (mtvar-param? cands i)
+       (let [sc (:scope env)
+             fd (some-> (second a) (#(when (symbol? %) (class-binary sc %))) decl-of)
+             ps (remove #{'&} (nth a 2))
+             tv-erasures (set (map #(erase sc (symbol %)) (:tvars sc)))]
+         (and (seq ps) fd
+              (every? #(and (not (:varargs? %)) (< i (count (:ps %)))
+                            (sam-typed-by-method-tvars? fd % i))
+                      cands)
+              (every? (fn [p]
+                        (let [t (tag-of p)]
+                          (and (symbol? t)
+                               (or (prim-names (str t))
+                                   (and (not (contains? (:tvars sc) (str t)))
+                                        (let [b (class-binary sc t)]
+                                          (and b (decl-of b) (empty? (:tparams (decl-of b)))
+                                               (not= "java.lang.Object" b)
+                                               (not (tv-erasures b)))))))))
+                      ps)))))
+
 (defn- args-text
   ([env args] (args-text env args nil))
   ([env args cands]
    (if-let [spread (spread-varargs env args cands)]
      (args-text env spread nil)
    (let [raw-recv? (:raw-recv env)
-         env (dissoc env :raw-recv)
+         recv-call? (:recv-call env)
+         env (dissoc env :raw-recv :recv-call)
          ats (mapv (fn [a] (if (integer? a) :int-literal (type-of env a))) args)]
    (str "(" (str/join ", " (map-indexed (fn [i a]
                                           (let [a (verifier-hint-arg env (arg-form a))
@@ -1591,7 +1641,7 @@
                                                                                  (not (get (:ps-mtvar m) j)))))
                                                                   cands))))
                                               (str "(" (fi-instance-text env a) ") " (second (ex env a)))
-                                              (fi-arg-cast env a cands) (str (fi-arg-cast env a cands) (ex-text env a P-UNARY))
+                                              (fi-arg-cast env a cands i) (str (fi-arg-cast env a cands i) (ex-text env a P-UNARY))
                                               ;; a lambda for overloads whose parameters there are different
                                               ;; generic interfaces: explicitly typed (lambda-text's
                                               ;; :explicit-params)
@@ -1623,6 +1673,15 @@
                                               (str (raw-recv-mref-cast env a raw-recv?) (second (ex env a)))
                                               (raw-lambda-arg-cast env a cands i)
                                               (str (raw-lambda-arg-cast env a cands i) (ex-text env a P-UNARY))
+                                              ;; java-print-1211 (t05790...t08395, the runner's
+                                              ;; Comparator.<Method>comparingInt(m -> ...).thenComparing(...)): a
+                                              ;; lambda for a parameter typed by the callee's type variables, the
+                                              ;; call a receiver, which no target types, and the source's explicit
+                                              ;; type arguments not in the forms (SPEC §8.4: only annotated ones):
+                                              ;; implicit, javac infers Object for them and types the parameter so;
+                                              ;; explicitly typed by its tags, javac infers them from those
+                                              (and recv-call? (recv-lambda-explicit? env a cands i))
+                                              (ex-text (assoc env :explicit-params true) a P-ASSIGN)
                                               :else (ex-text env a P-ASSIGN))))
                                         args))
         ")")))))
@@ -1693,10 +1752,22 @@
     (str (last (str/split n #"\\.")) ".super")
     "super"))
 
+(defn- method-call-form?
+  "Is `x` a method call's form, (C/m ...) or (.m r ...) (not a constructor's)?"
+  [x]
+  (and (seq? x) (symbol? (first x))
+       (let [h (first x) hn (name h)]
+         (if (namespace h)
+           (not (#{"new" "."} hn))
+           (and (str/starts-with? hn ".") (> (count hn) 1) (not (str/starts-with? hn ".-"))
+                (not (#{".." ".new" ".super"} hn)))))))
+
 (defn- receiver-text
   "The text before .m or .f for receiver form `r`, or nil for an unqualified member of this
-  instance or of an enclosing anonymous one."
+  instance or of an enclosing anonymous one. A call as the receiver is marked :recv-call for its
+  arguments (args-text): no target types it."
   [env r]
+  (let [env (dissoc env :recv-call)]
   (cond
     ;; a lambda or method reference as a receiver: Java's cast to its interface, ((F<A>) () -> a).m()
     (and (seq? r) (nil? (meta-tag r)) (#{"lambda" "method-ref"} (str (head r))) (not (is? (second r) '&)))
@@ -1713,7 +1784,8 @@
     (and (symbol? r) (= "this" (name r)) (namespace r) (anonymous-class? (symbol (namespace r)))) nil
     (and (symbol? r) (namespace r) (#{"this" "super"} (name r)))
     (str (class-text (:scope env) (symbol (namespace r))) "." (name r))
-    :else (ex-text env r P-POSTFIX)))
+    (method-call-form? r) (ex-text (assoc env :recv-call true) r P-POSTFIX)
+    :else (ex-text env r P-POSTFIX))))
 
 (defn- type-args-text [env head]
   (when-let [ta (:type-args (meta head))]
@@ -1787,7 +1859,11 @@
                              ;; type s Object; the source's varargs had the call's type arguments)
                              (str/includes? (fi-instance-text env x) "<")))
                   (str "(" (fi-instance-text env x) ") " (second (ex env x)))
-                  (ex-text env x P-ASSIGN)))
+                  ;; java-print-1211 (t05801): an integer literal for elements of Long (the converter's
+                  ;; array of Arrays.asList(1L, 2L)'s varargs): 1L, which an int literal does not box to
+                  (if (and (integer? x) (= "java.lang.Long" (erase sc b)))
+                    (int-literal x true)
+                    (ex-text env x P-ASSIGN))))
               ;; a nested initializer; not the expression printer's pseudo-forms ([:postfix-of
               ;; place setf], a hoisted increment: DksWithEmptyKeystore's index++ in a varargs array)
               (init [v] (str "{" (str/join ", " (map #(if (and (vector? %) (not (keyword? (first %)))) (init %) (elem %)) v)) "}"))]

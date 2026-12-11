@@ -46,6 +46,10 @@
  * Since java-ffm-1127 URL's default jar: handler is this class's (jarHandler): a jar: URL naming the executable opens its
  * embedded resource whatever made it (a URL's string read back, a relative spec resolved against one), another jar file's
  * as the JDK's handler opens it.
+ * Since the application class loader's class path (doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: the application
+ * loader's class path"; the user's ruling of 2026-12-11): the system loader's resources are also those of the application
+ * class loader's class path (jrt's, go/arbace/jrt/classpath.ae; the class-file crop's runner's -cp), after the embedded
+ * ones and before ARBACE_PATH's, as URLClassPath finds them: a directory's file: URL, a jar's jar: URL.
  * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
  */
 package jdk.internal.jrt;
@@ -98,6 +102,59 @@ public final class ClassPathResources {
 
     /** The executable's absolute path ("" when the host cannot tell). */
     private static native String executable0();
+
+    /**
+     * The application class loader's class path: the canonical paths its appendToClassPathForInstrumentation
+     * appended, in order (jrt's).
+     */
+    private static native String[] appClassPath0();
+
+    /**
+     * The URLs of resource name on the application class loader's class path, in its order, as URLClassPath
+     * finds them: a directory's file: URL (inDirectory), a jar's jar: URL when it has the entry; the first
+     * alone unless all.
+     */
+    private static List<URL> onClassPath(String name, boolean all) {
+        List<URL> urls = new ArrayList<>();
+        for (String e : appClassPath0()) {
+            File f = new File(e);
+            URL u = null;
+            if (f.isDirectory()) {
+                URL b = directoryURL(e);
+                u = b == null ? null : inDirectory(b, name);
+            } else if (f.isFile()) {
+                u = inJar(f, name);
+            }
+            if (u != null) {
+                urls.add(u);
+                if (!all)
+                    break;
+            }
+        }
+        return urls;
+    }
+
+    /** The jar: URL of entry name of jar file f, as URLClassPath's JarLoader makes it; null when it has none. */
+    private static URL inJar(File f, String name) {
+        if (name.startsWith("/"))
+            return null;
+        ZipFile z = null;
+        try {
+            z = new ZipFile(f);
+            if (z.getEntry(name) == null)
+                return null;
+            return new URL(null, "jar:" + ParseUtil.fileToEncodedURL(f) + "!/" + ParseUtil.encodePath(name, false), handler);
+        } catch (IOException e) {
+            return null;
+        } finally {
+            if (z != null) {
+                try {
+                    z.close();
+                } catch (IOException e) {
+                }
+            }
+        }
+    }
 
     private static String executable() {
         synchronized (ClassPathResources.class) {
@@ -476,6 +533,9 @@ public final class ClassPathResources {
             throw new NullPointerException();
         if (embedded0(name))
             return embeddedURL(name);
+        List<URL> cp = onClassPath(name, false);
+        if (!cp.isEmpty())
+            return cp.get(0);
         for (String d : path()) {
             URL b = directoryURL(d);
             URL u = b == null ? null : inDirectory(b, name);
@@ -500,6 +560,7 @@ public final class ClassPathResources {
             if (embedded0(copy))
                 urls.add(embeddedURL(copy));
         }
+        urls.addAll(onClassPath(name, true));
         if (urls.isEmpty() && classFile(name))
             urls.add(classFileURL(name));
         if (urls.isEmpty())

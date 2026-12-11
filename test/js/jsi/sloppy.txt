@@ -1,0 +1,380 @@
+# jsi selfcheck sloppy (doc/js/SPEC.md §11.8, JS4.4): sloppy mode's runtime and its strict counterparts, a case a line in
+# values.txt's notation (go/arbace/jsi/selfcheck.ae's header): with's object environment records and @@unscopables, the
+# global environment's object and declarative records, direct and indirect eval with EvalDeclarationInstantiation, the
+# Function constructor (CreateDynamicFunction), the mapped and unmapped arguments objects, Annex B's functions in blocks and
+# catch parameters, the strict mode's runtime errors and OrdinaryCallBindThis' coercion. Each EXPECTED is written from
+# ECMA-262 (the clause in the section's comment), never from an engine. The ops slRun, slStrict, slEval, slDyn, slSource and
+# slArgs: selfchecksloppy.ae's; ctorLog, constructWith: selfcheckarray.ae's. A script's source spells its newlines with
+# String.fromCharCode(10) where a case needs one.
+
+# with (§14.11.2): an object environment record (§9.1.1.2) whose withEnvironment flag is true: a name the object has is
+# its property, else the outer record's
+with-read slRun "var o = { a: 1 }; with (o) { a }" => 1
+with-read-outer slRun "var b0 = 2; with ({}) { b0 }" => 2
+with-write slRun "var o = { a: 1 }; with (o) { a = 5; } o.a" => 5
+with-write-outer slRun "var c0 = 1; with ({}) { c0 = 3; } c0" => 3
+with-proto-chain slRun "var o = Object.create({ p: 7 }); with (o) { p }" => 7
+with-var-hoisted slRun "var o = { d0: 1 }; with (o) { var d0 = 4; } [o.d0, typeof d0].join()" => "4,undefined"
+with-var-new slRun "with ({}) { var e0 = 6; } e0" => 6
+with-call-this slRun "var o = { f() { return this; } }; with (o) { f() === o }" => true
+with-call-outer-this slRun "function g0() { return this; } with ({}) { g0() === this }" => true
+with-closure slRun "var o = { x: 1 }; var f; with (o) { f = function () { return x; }; } o.x = 2; f()" => 2
+with-closure-write slRun "var o = { x: 1 }; var f; with (o) { f = function (v) { x = v; }; } f(9); o.x" => 9
+with-arrow slRun "var o = { x: 'o' }; var f; with (o) { f = () => x; } f()" => "o"
+with-typeof slRun "with ({ t0: 1 }) { typeof t0 }" => "number"
+with-typeof-missing slRun "with ({}) { typeof nowhere0 }" => "undefined"
+with-delete slRun "var o = { q: 1 }; with (o) { delete q; } 'q' in o" => false
+with-null slRun "with (null) {}" => throws TypeError
+with-undefined slRun "with (undefined) {}" => throws TypeError
+with-primitive slRun "with ('abc') { length }" => 3
+with-number-method slRun "with (5) { toFixed(1) }" => "5.0"
+with-completion slRun "with ({}) { 8; }" => 8
+with-completion-empty slRun "9; with ({}) {}" => undefined
+with-strict-rejected slStrict "with ({}) {}" => rejected SyntaxError
+with-function-strict-rejected slRun "function f() { 'use strict'; with ({}) {} }" => rejected SyntaxError
+with-nested slRun "var a = { v: 1 }, b = { w: 2 }; with (a) { with (b) { v + w } }" => 3
+with-inner-shadows slRun "var a = { v: 1 }, b = { v: 2 }; with (a) { with (b) { v } }" => 2
+with-let-in-block slRun "var o = { z0: 1 }; with (o) { let z0 = 5; z0 }" => 5
+
+# @@unscopables (§9.1.1.2.1 HasBinding step 5): a name the object has but whose @@unscopables object marks truthy is not
+# its binding
+unscopables-skip slRun "var u0 = 'outer'; var o = { u0: 'in', [Symbol.unscopables]: { u0: true } }; with (o) { u0 }" => "outer"
+unscopables-falsy slRun "var u1 = 'outer'; var o = { u1: 'in', [Symbol.unscopables]: { u1: 0 } }; with (o) { u1 }" => "in"
+unscopables-non-object slRun "var u2 = 'outer'; var o = { u2: 'in', [Symbol.unscopables]: true }; with (o) { u2 }" => "in"
+unscopables-getter slRun "var n = 0; var o = { u3: 1, get [Symbol.unscopables]() { n++; return {}; } }; with (o) { u3; } n" => 1
+unscopables-not-read-absent slRun "var n = 0; var u4 = 2; var o = { get [Symbol.unscopables]() { n++; return {}; } }; with (o) { u4; } n" => 0
+unscopables-write slRun "var u5 = 1; var o = { u5: 1, [Symbol.unscopables]: { u5: true } }; with (o) { u5 = 2; } [u5, o.u5].join()" => "2,1"
+unscopables-array slRun "var keys = 'outer'; with ([]) { keys }" => "outer"
+unscopables-array-proto slRun "var o = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables); [o.writable, o.enumerable, o.configurable].join()" => "false,false,true"
+
+# the global environment (§9.1.1.4): an object record over the global object and a declarative record for its lexical
+# declarations; GlobalDeclarationInstantiation's checks (§16.1.7) across scripts
+global-var-property slRun "var gv0 = 1; Object.getOwnPropertyDescriptor(this, 'gv0').configurable" => false
+global-let-not-property slRun "let gl0 = 1; this.gl0" => undefined
+global-let-read slRun "let gl1 = 2; gl1" => 2
+global-function-property slRun "function gf0() {} typeof this.gf0" => "function"
+global-function-desc slRun "function gf1() {} var d = Object.getOwnPropertyDescriptor(this, 'gf1'); [d.writable, d.enumerable, d.configurable].join()" => "true,true,false"
+global-let-then-var slRun "let gl2 = 1" ; slRun "var gl2" => throws SyntaxError
+global-var-then-let slRun "var gl3 = 1" ; slRun "let gl3" => throws SyntaxError
+global-let-twice slRun "let gl4 = 1" ; slRun "let gl4 = 2" => throws SyntaxError
+global-let-shadows-property slRun "this.gl5 = 'prop'" ; slRun "let gl5 = 'lex'; [gl5, this.gl5].join()" => "lex,prop"
+global-function-undefined slRun "function undefined() {}" => throws TypeError
+global-function-nan slRun "function NaN() {}" => throws TypeError
+global-var-undefined slRun "var undefined; typeof undefined" => "undefined"
+global-function-nonextensible slRun "Object.preventExtensions(this)" ; slRun "function gf2() {}" => throws TypeError
+global-failed-declares-none slRun "let gl6 = 1" ; caught (slRun "var gv7; let gl6") ; slRun "typeof gv7" => "undefined"
+global-read-missing slRun "missing0" => throws ReferenceError
+global-typeof-missing slRun "typeof missing1" => "undefined"
+global-assign-creates slRun "gc0 = 1; Object.getOwnPropertyDescriptor(this, 'gc0').configurable" => true
+global-tdz slRun "gl8; let gl8 = 1" => throws ReferenceError
+global-tdz-typeof slRun "typeof gl9; let gl9" => throws ReferenceError
+global-let-tdz-other-script slRun "try { let gl10 = (function () { throw 1; })(); } catch (e) {} typeof gl10" => "undefined"
+
+# identifier resolution (§9.4.2 ResolveBinding, §6.2.5.6 PutValue): a reference resolved once, before an assignment's
+# right-hand side
+resolve-before-rhs slRun "var o = { r0: 1 }; with (o) { r0 = (delete o.r0, 2); } [o.r0, typeof r0].join()" => "2,undefined"
+resolve-unresolvable-sloppy slRun "ur0 = (this.ur0 = 1, 2); ur0" => 2
+resolve-unresolvable-strict slStrict "ur1 = (this.ur1 = 1, 2)" => throws ReferenceError
+resolve-compound-missing slRun "ur2 += 1" => throws ReferenceError
+resolve-update-missing slRun "ur3++" => throws ReferenceError
+resolve-closure-shadow slRun "var s0 = 'g'; function f() { var s0 = 'l'; return function () { return s0; }; } f()()" => "l"
+resolve-block-shadow slRun "let s1 = 1; { let s1 = 2; } s1" => 1
+
+# direct eval (§19.2.1.1 PerformEval with direct true; §13.3.6.1's EvaluateCall of the name eval): the caller's records,
+# its this, new.target, super and home object
+eval-direct-local slRun "function f() { var x = 'l'; return eval('x'); } f()" => "l"
+eval-direct-var-leaks slRun "function f() { eval('var v = 3'); return v; } f()" => 3
+eval-direct-var-deletable slRun "function f() { eval('var v = 3'); return delete v; } f()" => true
+eval-direct-var-not-deletable slRun "function f() { var w = 1; return delete w; } f()" => false
+eval-direct-let-stays slRun "function f() { eval('let l = 1'); return typeof l; } f()" => "undefined"
+eval-direct-const-stays slRun "eval('const ec0 = 1'); typeof ec0" => "undefined"
+eval-direct-function-leaks slRun "function f() { eval('function h() { return 4; }'); return h(); } f()" => 4
+eval-direct-completion slRun "eval('var a = 1; a + 1')" => 2
+eval-direct-completion-var slRun "eval('7; var b;')" => 7
+eval-direct-completion-if slRun "eval('7; if (true) {}')" => undefined
+eval-direct-completion-empty slRun "eval('')" => undefined
+eval-direct-this slRun "var o = { m() { return eval('this'); } }; o.m() === o" => true
+eval-direct-this-arrow slRun "var o = { m() { return (() => eval('this'))(); } }; o.m() === o" => true
+eval-direct-new-target slRun "function F() { this.t = eval('new.target'); } var o = new F(); o.t === F" => true
+eval-direct-new-target-call slRun "function F() { return eval('new.target'); } F()" => undefined
+eval-direct-new-target-global slRun "eval('new.target')" => throws SyntaxError
+eval-direct-super-prop slRun "var o = { __proto__: { x: 1 }, m() { return eval('super.x'); } }; o.m()" => 1
+eval-direct-super-plain slRun "function f() { return eval('super.x'); } f()" => throws SyntaxError
+eval-direct-super-call slRun "class A {} class B extends A { constructor() { eval('super()'); } } new B() instanceof B" => true
+eval-direct-super-call-method slRun "var o = { m() { eval('super()'); } }; o.m()" => throws SyntaxError
+eval-direct-field-arguments slRun "class C { x = eval('arguments'); } new C()" => throws SyntaxError
+eval-direct-field-new-target slRun "class C { x = eval('new.target'); } new C().x" => undefined
+eval-direct-arguments slRun "function f() { return eval('arguments'); } f(1, 2).length" => 2
+eval-direct-strict-caller slRun "function f() { 'use strict'; eval('var v = 1'); return typeof v; } f()" => "undefined"
+eval-direct-strict-code slRun "function f() { eval(\"'use strict'; var v = 1\"); return typeof v; } f()" => "undefined"
+eval-direct-strict-sees-caller slRun "function f() { var k = 5; return eval(\"'use strict'; k\"); } f()" => 5
+eval-direct-strict-this slStrict "function f() { return eval('this'); } f()" => undefined
+eval-direct-global-var slRun "eval('var egv = 1'); Object.getOwnPropertyDescriptor(this, 'egv').configurable" => true
+eval-direct-global-function slRun "eval('function egf() {}'); Object.getOwnPropertyDescriptor(this, 'egf').configurable" => true
+eval-direct-global-let-conflict slRun "let egl = 1; eval('var egl')" => throws SyntaxError
+eval-direct-block-let-conflict slRun "function f() { let y = 1; { eval('var y'); } } f()" => throws SyntaxError
+eval-direct-fn-let-conflict slRun "function f() { let y = 1; eval('var y'); } f()" => throws SyntaxError
+eval-direct-inner-let-no-conflict slRun "function f() { { let y = 1; } eval('var y = 2'); return y; } f()" => 2
+eval-direct-catch-no-conflict slRun "try { throw 1; } catch (e) { eval('var e = 2'); e }" => 2
+eval-direct-catch-pattern-no-conflict slRun "try { throw [1]; } catch ([e]) { eval('var e'); }" => undefined
+eval-direct-catch-for-of slRun "try { throw 1; } catch (e) { eval('for (var e of [3]) {}'); e }" => 3
+eval-direct-global-nonwritable-fn slRun "eval('function NaN() {}')" => throws TypeError
+eval-direct-global-nonwritable-var slRun "eval('var NaN; typeof NaN')" => "number"
+eval-direct-syntax-error slRun "eval('(')" => throws SyntaxError
+eval-direct-early-error-none-declared slRun "try { eval('var e1; let e1;'); } catch (x) {} typeof e1" => "undefined"
+eval-direct-non-string slRun "eval(5)" => 5
+eval-direct-object-identity slRun "var o = {}; eval(o) === o" => true
+eval-direct-no-argument slRun "eval()" => undefined
+eval-direct-string-object slRun "eval(new String('1 + 1')) instanceof String" => true
+eval-direct-extra-arguments slRun "eval('1', 2)" => 1
+eval-direct-param-conflict slRun "function f(a = eval('var a = 1')) {} f()" => throws SyntaxError
+eval-direct-param-env slRun "function f(a = eval('var x = 1'), b = function () { return x; }) { var x = 2; return b(); } f()" => 1
+eval-direct-param-arguments slRun "function f(a = eval('var arguments')) {} f()" => throws SyntaxError
+eval-direct-nested slRun "function f() { var q = 'f'; return eval(\"eval('q')\"); } f()" => "f"
+eval-direct-in-with slRun "var o = { wv: 'o' }; with (o) { eval('wv') }" => "o"
+eval-direct-var-in-with slRun "var o = { wv2: 1 }; with (o) { eval('var wv2 = 5'); } [o.wv2, typeof wv2].join()" => "5,undefined"
+eval-direct-template-site slRun "function t(s) { return s; } var a = eval('t`x`'), b = eval('t`x`'); a === b" => false
+
+# indirect eval (§19.2.1.1 with direct false): the realm's global environment, never the caller's records; its this the
+# global this
+eval-indirect-global slRun "var ig0 = 'g'; function f() { var ig0 = 'l'; return (0, eval)('ig0'); } f()" => "g"
+eval-indirect-var-global slRun "function f() { (0, eval)('var ig1 = 1'); } f(); typeof ig1" => "number"
+eval-indirect-this slRun "var o = { m() { return (0, eval)('this'); } }; o.m() === this" => true
+eval-indirect-alias slRun "var e = eval; function f() { var ig2 = 'l'; return e('typeof ig2'); } f()" => "undefined"
+eval-indirect-strict-caller slStrict "(0, eval)('var ig3 = 1'); typeof ig3" => "number"
+eval-indirect-new-target slRun "function f() { return (0, eval)('new.target'); } f()" => throws SyntaxError
+eval-indirect-op slEval "1 + 2" => 3
+eval-indirect-op-non-string slEval 4 => 4
+eval-indirect-op-var slEval "var ig4 = 7" ; slRun "ig4" => 7
+eval-indirect-op-syntax slEval "}" => throws SyntaxError
+eval-indirect-op-this r = slEval "this" ; SameValue r (global) => true
+eval-indirect-other-realm r2 = realm ; slRun "var orv = 'main'" ; use r2 ; slRun "var orv = 'r2'" ; use main ; call (intrinsic r2 "%eval%") undefined "orv" => "r2"
+eval-indirect-other-realm-error r2 = realm ; call (intrinsic r2 "%eval%") undefined "(" => throws SyntaxError@r2
+eval-intrinsic-global gopd (global) "eval" => {value: %eval%, writable: true, enumerable: false, configurable: true}
+eval-intrinsic-length gopd %eval% "length" => {value: 1, writable: false, enumerable: false, configurable: true}
+eval-intrinsic-name gopd %eval% "name" => {value: "eval", writable: false, enumerable: false, configurable: true}
+eval-intrinsic-not-ctor slRun "new eval('1')" => throws TypeError
+eval-intrinsic-distinct r2 = realm ; SameValue %eval% (intrinsic r2 "%eval%") => false
+eval-renamed-direct-is-call slRun "var o = { eval: function (s) { return 'mine'; } }; with (o) { eval('1') }" => "mine"
+eval-shadowed-not-direct slRun "function f() { var eval = function () { return 'own'; }; return eval('1'); } f()" => "own"
+
+# CreateDynamicFunction (§20.2.1.1.1) through Function ( ...parameterArgs, bodyArg ) (§20.2.1.1)
+fn-call slRun "Function('a', 'b', 'return a + b')(1, 2)" => 3
+fn-new slRun "new Function('a', 'return a * 2')(4)" => 8
+fn-no-args slRun "Function()()" => undefined
+fn-body-only slRun "Function('return 5')()" => 5
+fn-length slRun "Function('a', 'b', '').length" => 2
+fn-length-default slRun "Function('a', 'b = 1', '').length" => 1
+fn-name slRun "Function('').name" => "anonymous"
+fn-joined-params slRun "Function('a, b', 'c', 'return a + b + c')(1, 2, 3)" => 6
+fn-rest slRun "Function('...r', 'return r.length')(1, 2, 3)" => 3
+fn-default slRun "Function('a = 4', 'return a')()" => 4
+fn-destructuring slRun "Function('{ x }', 'return x')({ x: 9 })" => 9
+fn-source slRun "var nl = String.fromCharCode(10); Function('a', 'b', 'return a').toString() === 'function anonymous(a,b' + nl + ') {' + nl + 'return a' + nl + '}'" => true
+fn-source-empty slRun "var nl = String.fromCharCode(10); Function().toString() === 'function anonymous(' + nl + ') {' + nl + nl + '}'" => true
+fn-source-comment slRun "var nl = String.fromCharCode(10); Function('a //', 'return a').toString() === 'function anonymous(a //' + nl + ') {' + nl + 'return a' + nl + '}'" => true
+fn-comment-param slRun "Function('a //', 'return a')(5)" => 5
+fn-global-scope slRun "var fx = 'g'; function f() { var fx = 'l'; return Function('return fx')(); } f()" => "g"
+fn-sloppy-this slRun "Function('return this')() === this" => true
+fn-strict-body slRun "Function(\"'use strict'; return this\")()" => undefined
+fn-strict-nonsimple slRun "Function('a = 1', \"'use strict';\")" => throws SyntaxError
+fn-strict-duplicate slRun "Function('a', 'a', \"'use strict';\")" => throws SyntaxError
+fn-sloppy-duplicate slRun "Function('a', 'a', 'return a')(1, 2)" => 2
+fn-params-close-early slRun "Function('a){', '}')" => throws SyntaxError
+fn-params-comment-open slRun "Function('/*', '*/){')" => throws SyntaxError
+fn-body-close-early slRun "Function('', '}); (function () {')" => throws SyntaxError
+fn-body-unbalanced slRun "Function('}')" => throws SyntaxError
+fn-body-object slRun "Function('return { a: 1 }.a')()" => 1
+fn-body-syntax-error slRun "Function('return +')" => throws SyntaxError
+fn-param-syntax-error slRun "Function('1', '')" => throws SyntaxError
+fn-super-prop slRun "Function('super.x')" => throws SyntaxError
+fn-super-call slRun "Function('super()')" => throws SyntaxError
+fn-new-target slRun "var F = Function('this.t = new.target'); new F().t === F" => true
+fn-new-target-call slRun "Function('return new.target')()" => undefined
+fn-yield-name slRun "Function('yield', 'return yield')(3)" => 3
+fn-await-name slRun "Function('await', 'return await')(4)" => 4
+fn-prototype slRun "var f = Function(''); typeof f.prototype === 'object' && f.prototype.constructor === f" => true
+fn-prototype-desc f = slRun "Function('')" ; gopd f "prototype" => {value: <Object>, writable: true, enumerable: false, configurable: false}
+fn-no-own-caller f = slRun "Function('')" ; gopd f "caller" => undefined
+fn-proto f = slRun "Function('')" ; getProto f => %Function.prototype%
+fn-this-ignored slRun "Function.call({}, 'return 2')()" => 2
+fn-tostring-order slRun "var log = []; function t(n) { return { toString() { log.push(n); return n; } }; } Function(t('a'), t('b'), t('return 1')); log.join()" => "a,b,return 1"
+fn-tostring-throws slRun "var n = 0; try { Function({ toString() { throw 7; } }, { toString() { n++; return ''; } }); } catch (e) { [e, n].join() }" => "7,0"
+fn-symbol-body slRun "Function(Symbol())" => throws TypeError
+fn-symbol-param slRun "Function(Symbol(), '')" => throws TypeError
+fn-ctor-length gopd %Function% "length" => {value: 1, writable: false, enumerable: false, configurable: true}
+fn-ctor-name gopd %Function% "name" => {value: "Function", writable: false, enumerable: false, configurable: true}
+fn-ctor-prototype gopd %Function% "prototype" => {value: %Function.prototype%, writable: false, enumerable: false, configurable: false}
+fn-ctor-constructor gopd %Function.prototype% "constructor" => {value: %Function%, writable: true, enumerable: false, configurable: true}
+fn-ctor-global gopd (global) "Function" => {value: %Function%, writable: true, enumerable: false, configurable: true}
+fn-newtarget-proto nt = ctorLog "nt" ; p = object ; createData nt "prototype" p ; getProto (constructWith nt %Function% "") => p
+fn-newtarget-proto-primitive nt = ctorLog "nt" ; createData nt "prototype" 1 ; getProto (constructWith nt %Function% "") => %Function.prototype%
+fn-newtarget-other-realm r2 = realm ; use r2 ; nt = ctorLog "nt" ; use main ; createData nt "prototype" 1 ; getProto (constructWith nt %Function% "") => %Function.prototype%@r2
+fn-other-realm-global r2 = realm ; use r2 ; slRun "var orf = 'r2'" ; use main ; slRun "var orf = 'main'" ; f = call (intrinsic r2 "%Function%") undefined "return orf" ; call f undefined => "r2"
+fn-subclass slRun "class C extends Function {} var c = new C('return 9'); [c(), Object.getPrototypeOf(c) === C.prototype].join()" => "9,true"
+fn-op-call f = slDyn "a" "return a + 1" ; call f undefined 2 => 3
+fn-op-source slSource (slDyn "x" "return x") => "function anonymous(x\u000A) {\u000Areturn x\u000A}"
+fn-op-source-empty slSource (slDyn) => "function anonymous(\u000A) {\u000A\u000A}"
+fn-op-name f = slDyn "" ; gopd f "name" => {value: "anonymous", writable: false, enumerable: false, configurable: true}
+fn-op-length f = slDyn "a" "b" "c" "" ; gopd f "length" => {value: 3, writable: false, enumerable: false, configurable: true}
+fn-op-syntax slDyn "a){" "}" => throws SyntaxError
+
+# the arguments objects (§10.4.4): CreateMappedArgumentsObject (§10.4.4.7) for sloppy functions with simple parameter
+# lists, its [[ParameterMap]] tying an index to its parameter (§10.4.4.1-5); CreateUnmappedArgumentsObject (§10.4.4.6)
+args-mapped-param-to-index slRun "function f(a) { a = 2; return arguments[0]; } f(1)" => 2
+args-mapped-index-to-param slRun "function f(a) { arguments[0] = 3; return a; } f(1)" => 3
+args-mapped-not-passed slRun "function f(a) { a = 2; return arguments[0]; } f()" => undefined
+args-mapped-not-passed-length slRun "function f(a) { arguments[0] = 2; return [a, arguments.length].join(); } f()" => ",0"
+args-mapped-extra slRun "function f(a) { return arguments[1]; } f(1, 2)" => 2
+args-mapped-length slRun "function f(a, b, c) { return arguments.length; } f(1)" => 1
+args-mapped-duplicate slRun "function f(a, a) { a = 3; return [arguments[0], arguments[1]].join(); } f(1, 2)" => "1,3"
+args-mapped-delete slRun "function f(a) { delete arguments[0]; arguments[0] = 4; return a; } f(1)" => 1
+args-mapped-delete-then-param slRun "function f(a) { delete arguments[0]; a = 5; return arguments[0]; } f(1)" => undefined
+args-mapped-define-value slRun "function f(a) { Object.defineProperty(arguments, '0', { value: 7 }); return a; } f(1)" => 7
+args-mapped-define-readonly slRun "function f(a) { Object.defineProperty(arguments, '0', { writable: false }); a = 3; return arguments[0]; } f(1)" => 1
+args-mapped-define-readonly-value slRun "function f(a) { a = 2; Object.defineProperty(arguments, '0', { writable: false }); return arguments[0]; } f(1)" => 2
+args-mapped-define-accessor slRun "function f(a) { Object.defineProperty(arguments, '0', { get() { return 9; } }); a = 3; return arguments[0]; } f(1)" => 9
+args-mapped-desc slRun "function f(a) { a = 5; var d = Object.getOwnPropertyDescriptor(arguments, '0'); return [d.value, d.writable, d.enumerable, d.configurable].join(); } f(1)" => "5,true,true,true"
+args-mapped-freeze slRun "function f(a) { Object.freeze(arguments); a = 2; return arguments[0]; } f(1)" => 1
+args-mapped-callee slRun "function f() { return arguments.callee === f; } f()" => true
+args-mapped-callee-desc slRun "function f() { var d = Object.getOwnPropertyDescriptor(arguments, 'callee'); return [d.writable, d.enumerable, d.configurable].join(); } f()" => "true,false,true"
+args-mapped-length-desc slRun "function f() { var d = Object.getOwnPropertyDescriptor(arguments, 'length'); return [d.value, d.writable, d.enumerable, d.configurable].join(); } f(1, 2)" => "2,true,false,true"
+args-mapped-no-caller slRun "function f() { return Object.getOwnPropertyDescriptor(arguments, 'caller'); } f()" => undefined
+args-mapped-keys slRun "function f(a) { return Object.keys(arguments).join(); } f(1, 2)" => "0,1"
+args-mapped-own-names slRun "function f(a) { return Object.getOwnPropertyNames(arguments).join(); } f(1, 2)" => "0,1,length,callee"
+args-mapped-proto slRun "function f() { return Object.getPrototypeOf(arguments) === Object.prototype; } f()" => true
+args-mapped-tag slRun "function f() { return Object.prototype.toString.call(arguments); } f()" => "[object Arguments]"
+args-mapped-iterator slRun "function f() { return arguments[Symbol.iterator] === Array.prototype.values; } f()" => true
+args-mapped-spread slRun "function f() { return [...arguments].join('-'); } f(1, 2, 3)" => "1-2-3"
+args-mapped-push slRun "function f() { Array.prototype.push.call(arguments, 9); return [arguments.length, arguments[1]].join(); } f(1)" => "2,9"
+args-mapped-length-not-tied slRun "function f(a) { arguments.length = 0; return [a, arguments[0]].join(); } f(1)" => "1,1"
+args-mapped-closure slRun "function f(a) { var g = function () { return a; }; arguments[0] = 6; return g(); } f(1)" => 6
+args-mapped-escapes slRun "function f(a) { return [arguments, function (v) { a = v; }]; } var r = f(1); r[1](8); r[0][0]" => 8
+args-unmapped-strict slRun "function f(a) { 'use strict'; a = 2; return arguments[0]; } f(1)" => 1
+args-unmapped-strict-index slRun "function f(a) { 'use strict'; arguments[0] = 2; return a; } f(1)" => 1
+args-unmapped-default slRun "function f(a = 0) { a = 2; return arguments[0]; } f(1)" => 1
+args-unmapped-rest slRun "function f(a, ...r) { a = 2; return arguments[0]; } f(1)" => 1
+args-unmapped-pattern slRun "function f({ x }, a) { a = 2; return arguments[1]; } f({}, 1)" => 1
+args-unmapped-nonsimple-callee slRun "function f(a = 0) { return arguments.callee === f; } f()" => throws TypeError
+args-strict-callee slRun "function f() { 'use strict'; return arguments.callee; } f()" => throws TypeError
+args-strict-callee-set slRun "function f() { 'use strict'; arguments.callee = 1; } f()" => throws TypeError
+args-strict-callee-desc a = slStrict "(function () { return arguments; })()" ; gopd a "callee" => {get: %ThrowTypeError%, set: %ThrowTypeError%, enumerable: false, configurable: false}
+args-strict-no-caller a = slStrict "(function () { return arguments; })()" ; gopd a "caller" => undefined
+args-strict-iterator a = slStrict "(function () { return arguments; })(1)" ; gopd a @iterator => {value: %Array.prototype.values%, writable: true, enumerable: false, configurable: true}
+args-mapped-iterator-desc a = slRun "(function () { return arguments; })(1)" ; gopd a @iterator => {value: %Array.prototype.values%, writable: true, enumerable: false, configurable: true}
+args-mapped-index-desc a = slRun "(function (x) { return arguments; })(1)" ; gopd a "0" => {value: 1, writable: true, enumerable: true, configurable: true}
+args-op-unmapped a = slArgs 1 2 ; gopd a "length" => {value: 2, writable: true, enumerable: false, configurable: true}
+args-op-unmapped-index a = slArgs "x" ; gopd a "0" => {value: "x", writable: true, enumerable: true, configurable: true}
+args-op-unmapped-callee a = slArgs ; gopd a "callee" => {get: %ThrowTypeError%, set: %ThrowTypeError%, enumerable: false, configurable: false}
+args-op-unmapped-proto a = slArgs ; getProto a => %Object.prototype%
+args-op-unmapped-keys a = slArgs 3 4 ; keys a => ["0" "1" "length" "callee" @iterator]
+args-arrow-outer slRun "function f() { return (() => arguments[0])(); } f(7)" => 7
+args-param-named slRun "function f(arguments) { return arguments; } f(3)" => 3
+args-var-named slRun "function f() { var arguments; return typeof arguments; } f()" => "object"
+args-function-named slRun "function f() { function arguments() {} return typeof arguments; } f()" => "function"
+args-let-named slRun "function f() { let arguments = 1; return arguments; } f()" => 1
+args-assign-sloppy slRun "function f() { arguments = 2; return arguments; } f()" => 2
+args-assign-strict slRun "function f() { 'use strict'; arguments = 2; }" => rejected SyntaxError
+args-global slRun "typeof arguments" => "undefined"
+
+# Annex B's functions in blocks (B.3.2.1-B.3.2.3, the semantics of a sloppy function declaration in a block): a var binding
+# beside the block's, given the block's function object when its declaration is evaluated
+annexb-fn-in-function slRun "function g() { { function h() { return 1; } } return h(); } g()" => 1
+annexb-fn-before-block slRun "function g() { var t = typeof h; { function h() {} } return t; } g()" => "undefined"
+annexb-fn-inside-hoisted slRun "function g() { { var t = h(); function h() { return 2; } } return t; } g()" => 2
+annexb-fn-let-conflict slRun "function g() { let h = 1; { function h() {} } return h; } g()" => 1
+annexb-fn-param-conflict slRun "function g(h) { { function h() {} } return h; } g(5)" => 5
+annexb-fn-inner-let-conflict slRun "function g() { { let h = 1; { function h() {} } } return typeof h; } g()" => "undefined"
+annexb-fn-assign-in-block slRun "var r = []; { function f3() { return 1; } f3 = 2; r.push(typeof f3); } r.push(typeof f3); r.join()" => "number,function"
+annexb-fn-assign-before slRun "function g() { { h = 3; function h() {} } return typeof h; } g()" => "number"
+annexb-fn-if slRun "if (true) function f4() { return 4; } f4()" => 4
+annexb-fn-if-not-taken slRun "if (false) function f5() {} typeof f5" => "undefined"
+annexb-fn-switch slRun "switch (1) { case 1: function f6() { return 6; } } f6()" => 6
+annexb-fn-global slRun "{ function gb0() {} } typeof gb0" => "function"
+annexb-fn-global-desc slRun "{ function gb1() {} } Object.getOwnPropertyDescriptor(this, 'gb1').configurable" => false
+annexb-fn-global-let-conflict slRun "let gb2 = 1; { function gb2() {} } gb2" => 1
+annexb-fn-strict slStrict "{ function sb0() {} } typeof sb0" => "undefined"
+annexb-fn-strict-function slRun "function g() { 'use strict'; { function h() {} } return typeof h; } g()" => "undefined"
+annexb-fn-eval slRun "eval('{ function ev0() {} }'); typeof ev0" => "function"
+annexb-fn-eval-desc slRun "eval('{ function ev1() {} }'); Object.getOwnPropertyDescriptor(this, 'ev1').configurable" => true
+annexb-fn-eval-in-function slRun "function g() { eval('{ function ev2() { return 2; } }'); return ev2(); } g()" => 2
+annexb-fn-arguments-skipped slRun "function g() { { function arguments() {} } return typeof arguments; } g()" => "object"
+annexb-fn-block-binding slRun "function g() { { function h() { return 1; } } { function h() { return 2; } } return h(); } g()" => 2
+annexb-fn-not-evaluated slRun "function g() { if (false) { function h() {} } return h; } g()" => undefined
+
+# Annex B's catch parameters (B.3.4): a var of the same name as a simple catch parameter is no early error, and its
+# initializer assigns the parameter
+annexb-catch-var slRun "try { throw 1; } catch (e) { var e = 2; } typeof e" => "undefined"
+annexb-catch-var-assigns-param slRun "var r; try { throw 1; } catch (e) { var e = 2; r = e; } r" => 2
+annexb-catch-var-hoisted slRun "function f() { try { throw 1; } catch (e) { var e = 2; } return e; } f()" => undefined
+annexb-catch-for-in slRun "try { throw 1; } catch (e) { for (var e in { k: 1 }) {} } 1" => 1
+annexb-catch-for-of slRun "var r; try { throw 1; } catch (e) { for (var e of [2]) {} r = e; } r" => 2
+annexb-catch-pattern slRun "try {} catch ([e]) { var e; }" => rejected SyntaxError
+annexb-catch-let slRun "try {} catch (e) { let e; }" => rejected SyntaxError
+
+# OrdinaryCallBindThis (§10.2.1.2): a sloppy function's this undefined or null is the callee realm's global this, a
+# primitive its ToObject in the callee's realm; a strict function's this is the argument
+this-sloppy-undefined slRun "(function () { return this; })() === this" => true
+this-sloppy-null slRun "(function () { return this; }).call(null) === this" => true
+this-sloppy-number slRun "typeof (function () { return this; }).call(1)" => "object"
+this-sloppy-number-wrapper slRun "(function () { return this; }).call(1) instanceof Number" => true
+this-sloppy-string slRun "(function () { return this.length; }).call('abc')" => 3
+this-sloppy-symbol slRun "typeof (function () { return this; }).call(Symbol())" => "object"
+this-sloppy-boolean slRun "(function () { return this; }).call(false) instanceof Boolean" => true
+this-sloppy-fresh slRun "var f = function () { return this; }; f.call(1) === f.call(1)" => false
+this-sloppy-object slRun "var o = {}; (function () { return this; }).call(o) === o" => true
+this-strict-undefined slRun "(function () { 'use strict'; return this; })()" => undefined
+this-strict-null slRun "(function () { 'use strict'; return this; }).call(null)" => null
+this-strict-number slRun "(function () { 'use strict'; return this; }).call(1)" => 1
+this-bound-primitive slRun "typeof (function () { return this; }).bind(1)()" => "object"
+this-arrow-lexical slRun "var o = { m() { return (() => this)(); } }; o.m() === o" => true
+this-method-call slRun "var o = { m: function () { return this; } }; o.m() === o" => true
+this-other-realm-global r2 = realm ; use r2 ; f = slRun "(function () { return this; })" ; use main ; SameValue (call f undefined) (global r2) => true
+this-other-realm-wrapper r2 = realm ; use r2 ; f = slRun "(function () { return this; })" ; use main ; getProto (call f 1) => %Number.prototype%@r2
+this-other-realm-strict r2 = realm ; use r2 ; f = slStrict "(function () { return this; })" ; use main ; call f undefined => undefined
+
+# the strict mode's runtime errors (§6.2.5.6 PutValue with V.[[Strict]], §13.5.1.2 delete, §10.2.4 the restricted
+# properties): a TypeError or ReferenceError where sloppy code goes on
+strict-assign-undeclared slStrict "nd0 = 1" => throws ReferenceError
+sloppy-assign-undeclared slRun "nd1 = 1; nd1" => 1
+strict-assign-readonly slStrict "var o = Object.freeze({ a: 1 }); o.a = 2" => throws TypeError
+sloppy-assign-readonly slRun "var o = Object.freeze({ a: 1 }); o.a = 2; o.a" => 1
+strict-assign-getter-only slStrict "var o = { get a() { return 1; } }; o.a = 2" => throws TypeError
+sloppy-assign-getter-only slRun "var o = { get a() { return 1; } }; o.a = 2; o.a" => 1
+strict-assign-nonextensible slStrict "var o = Object.preventExtensions({}); o.b = 1" => throws TypeError
+sloppy-assign-nonextensible slRun "var o = Object.preventExtensions({}); o.b = 1; 'b' in o" => false
+strict-assign-primitive slStrict "'s'.x = 1" => throws TypeError
+sloppy-assign-primitive slRun "'s'.x = 1; 's'.x" => undefined
+strict-assign-undefined slStrict "undefined = 1" => throws TypeError
+sloppy-assign-undefined slRun "undefined = 1; typeof undefined" => "undefined"
+strict-assign-nan slStrict "NaN = 1" => throws TypeError
+strict-assign-computed-readonly slStrict "var o = Object.freeze([1]); o[0] = 2" => throws TypeError
+strict-assign-compound-readonly slStrict "var o = Object.freeze({ a: 1 }); o.a += 1" => throws TypeError
+strict-assign-update-readonly slStrict "var o = Object.freeze({ a: 1 }); o.a++" => throws TypeError
+strict-assign-with-target slRun "var o = Object.freeze({ a: 1 }); function f() { 'use strict'; o.a = 2; } with ({}) { f(); }" => throws TypeError
+strict-delete-nonconfigurable slStrict "delete Object.prototype" => throws TypeError
+sloppy-delete-nonconfigurable slRun "delete Object.prototype" => false
+strict-delete-computed slStrict "var o = Object.seal({ a: 1 }); delete o['a']" => throws TypeError
+strict-delete-configurable slStrict "var o = { a: 1 }; delete o.a" => true
+strict-delete-identifier slStrict "var x; delete x" => rejected SyntaxError
+strict-delete-primitive slStrict "delete 's'.length" => throws TypeError
+strict-callee-name-assign slRun "(function f() { 'use strict'; f = 1; })()" => throws TypeError
+sloppy-callee-name-assign slRun "(function f() { f = 1; return typeof f; })()" => "function"
+strict-const-assign slStrict "const c = 1; c = 2" => throws TypeError
+sloppy-const-assign slRun "const c = 1; c = 2" => throws TypeError
+strict-caller-of-function slStrict "(function () {}).caller" => throws TypeError
+strict-arguments-of-function slStrict "(function () {}).arguments" => throws TypeError
+strict-no-own-caller slStrict "(function () {}).hasOwnProperty('caller')" => false
+strict-eval-assign slStrict "eval = 1" => rejected SyntaxError
+strict-arguments-assign slStrict "arguments = 1" => rejected SyntaxError
+
+# directive prologues (§11.2.1): a Use Strict Directive is "use strict" or 'use strict' exactly, among the prologue's
+# directives
+directive-after-other slRun "function f() { 'a'; 'use strict'; return this; } f()" => undefined
+directive-not-first-statement slRun "function f() { var a; 'use strict'; return this === undefined; } f()" => false
+directive-escaped slRun "function f() { 'use\\u0020strict'; return this === undefined; } f()" => false
+directive-parenthesized slRun "function f() { ('use strict'); return this === undefined; } f()" => false
+directive-double-quotes slRun "function f() { \"use strict\"; return this; } f()" => undefined
+directive-nested-inherits slRun "function f() { 'use strict'; return (function () { return this; })(); } f()" => undefined
+directive-script slRun "'use strict'; (function () { return this; })()" => undefined
+directive-eval-own slRun "eval(\"'use strict'; (function () { return this; })()\")" => undefined

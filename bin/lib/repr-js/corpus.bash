@@ -11,7 +11,8 @@ bin/repr-js corpus list [ID]    the corpus's files as a TSV, .tmp/repr-js/lists/
                                 fixture, harness), goals (sloppy,strict by default; strict: onlyStrict; sloppy: noStrict;
                                 module; raw), negative phase and type, async, features, flags; a file whose front matter could
                                 not be parsed is listed with goals ? and named in ID.bad.tsv, with its reason. The others:
-                                path and kind.
+                                path and kind; arbace-own's own cases (test/js/own/*.js, kind case) goals ?, their test262
+                                front matter read by the check's plan.
 bin/repr-js corpus check [ID]   the pins verified: a fetched tree's commit and tree id and its tracked files, and the stamp
                                 STORE/NAME/COMMIT.verified written; QuickJS's module and files' digest; Arbace's own files'
                                 digests (default: all six)
@@ -126,7 +127,9 @@ corpus_list_one() {
       corpus_list_generic quickjs "$d" find_qjs ;;
     arbace-own)
       mkdir -p "$corpus_lists"
-      { printf '# path\tkind\n'; printf 'wasm/web/arbace.js\tshim\nwasm_exec.js\tgo-runtime\n' | LC_ALL=C sort; } > "$corpus_lists/arbace-own.tsv"
+      { printf '# path\tkind\n'
+        { printf 'wasm/web/arbace.js\tshim\nwasm_exec.js\tgo-runtime\n'
+          (cd "$root" && ls test/js/own/*.js) | awk '{ printf "%s\tcase\t?\n", $0 }'; } | LC_ALL=C sort; } > "$corpus_lists/arbace-own.tsv"
       echo "arbace-own: $corpus_lists/arbace-own.tsv"; corpus_summary_kinds "$corpus_lists/arbace-own.tsv" ;;
   esac
 }

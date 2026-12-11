@@ -471,6 +471,38 @@
     (check "private reflection: control: a proxy's setMethod (dyn.ae, every method public) has no such rule"
            (and (some? px) (not (private-rule? px))))))
 
+;; java-dyn-1211 (:interp-framework-invoke, t08395, t05790, t05793, t05795, t05799, t05801): Method.invoke of an
+;; interpreted interface's method on an object of the world implementing it (jrt's annotation object of an
+;; interpreted annotation type, whose elements the framework runner reads by reflection) dispatches virtually to the
+;; receiver class's own public method, before dynOf (which refuses any object not made at run time). The Java forms'
+;; member entries are dyncf's setMethod's (Compiler$CFGo), the evaluator's interfaces' dyn's addInterfaceMethod
+;; (6a581f0ba). As data: their run needs the executable (the six tests at interp, the next gate build).
+
+(defn- world-dispatch?
+  "Whether a native's form has an invoker fn that calls dynReceiverMethod on the receiver's class (jrt/GetClass this)
+  before its (dynOf this)."
+  [form]
+  (boolean
+    (some (fn [f]
+            (when (and (seq? f) (= 'fn (first f)))
+              (let [xs (vec (tree-seq coll? seq f))
+                    at (fn [p] (first (keep-indexed (fn [i x] (when (p x) i)) xs)))
+                    rm (at #(and (seq? %) (= 'dynReceiverMethod (first %)) (= '(jrt/GetClass this) (second %))))
+                    d (at #(= % '(dynOf this)))]
+                (and rm d (< rm d)))))
+          (tree-seq coll? seq form))))
+
+(defn test-world-receiver-reflection []
+  (let [cf (native-form "arbace/j2g/dyncf.ae" "setMethod")
+        di (native-form "arbace/j2g/dyn.ae" "addInterfaceMethod")
+        af (native-form "arbace/j2g/dyncf.ae" "addField")]
+    (check "world receiver: dyncf's setMethod member entry dispatches an object of the world to its class's method before dynOf"
+           (and (some? cf) (world-dispatch? cf)))
+    (check "world receiver: dyn's addInterfaceMethod too (6a581f0ba)"
+           (and (some? di) (world-dispatch? di)))
+    (check "world receiver: control: dyncf's addField (an interpreted class's field, its objects all made at run time) has no such dispatch"
+           (and (some? af) (not (world-dispatch? af))))))
+
 (defn test-inner-ctor-annotations
   "JCS351 (a): a constructor's annotation records (arbace.classes.annot's C and P lines) name javac's descriptor, the one
   jrt's Constructor has (an inner class's outer instance first), and its parameters' indices follow the leading implicit
@@ -784,8 +816,11 @@
 
 ;; j2g-cut-world-1201 (the Ghidra demo's sleighcompile, job 3, 2026-12-01: go build's "lang/j2g_cut.ae: undefined:
 ;; EventListener_class" and "undefined: jrt.ReentrantLock_I"). The fixture test/j2g/unit/cutworld: p.Amount and p.Listener
-;; outside the world (cut classes of arbace/lang) over the world's Number, RandomAccess and InvocationHandler; p.Seg, abstract,
-;; over jrt's hand-written ReentrantLock, extended by p.StrongSeg. jrt's scan is the checkout's go/arbace/jrt.
+;; outside the world (cut classes of arbace/lang) over the world's Number, Executor (RandomAccess until the edge's re-record of
+;; 2026-12-10, 1a6b0075c, dropped it: java-dyn-1211) and InvocationHandler; p.Seg, abstract,
+;; over jrt's hand-written ReentrantLock, extended by p.StrongSeg. jrt's scan is the checkout's go/arbace/jrt. Since java-dyn-1211
+;; ReentrantLock has its class interface (go/arbace/jrt/locks.ae): the leaf checks run on the scan without ReentrantLock_I (the
+;; leaf as it was), the class interface's on the checkout's.
 
 (defn test-cut-world []
   (let [e (edge/read-edge "jdk/edge.edn")
@@ -794,28 +829,36 @@
         scan (jrt/scan "go/arbace/jrt")
         jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
         own (set (keys @(:compile-set world)))
-        mw (let [mw {:T (into (disj own "p/Amount" "p/Listener") ["java/lang/Number" "java/util/RandomAccess" "java/lang/reflect/InvocationHandler"])
+        mw (let [mw {:T (into (disj own "p/Amount" "p/Listener") ["java/lang/Number" "java/util/concurrent/Executor" "java/lang/reflect/InvocationHandler"])
                      :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
              (assoc mw :subclass-index (m/make-subclass-index mw)))
         in (fn [f] (w/with-world world
                      (binding [m/*w* mw env/*declared* (:classes e)
                                code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
                        (try (f) (catch Throwable t (str "threw: " t))))))
+        ;; ReentrantLock a leaf again: jrt's scan without its class interface
+        mw-leaf (let [w (-> mw (update :jrt update :types dissoc "ReentrantLock_I") (update :jrt update :interfaces dissoc "ReentrantLock_I")
+                            (assoc :vmethods-cache (atom {}) :trivial-cache (atom {})))]
+                  (assoc w :subclass-index (m/make-subclass-index w)))
+        in-leaf (fn [f] (in #(binding [m/*w* mw-leaf] (f))))
         info (fn [form] (when (seq? form) (apply hash-map (drop 2 (second (second (nth form 2)))))))
         cut (fn [pkg n] (info (first (in #(vec (out/cut-forms pkg [n]))))))
         amount (cut :lang "p/Amount")
         listener (cut :lang "p/Listener")
-        seg-i (in #(some (fn [f] (when (and (seq? f) (= 'go/type (first f)) (str/ends-with? (str (second f)) "_I")) f))
-                         (decls/class-forms "p/Seg")))
-        elems (when (seq? seg-i) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-i 2)))))]
+        seg-iface (fn [] (some (fn [f] (when (and (seq? f) (= 'go/type (first f)) (str/ends-with? (str (second f)) "_I")) f))
+                               (decls/class-forms "p/Seg")))
+        seg-i (in-leaf seg-iface)
+        elems (when (seq? seg-i) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-i 2)))))
+        seg-nl (in seg-iface)
+        elems-nl (when (seq? seg-nl) (set (map #(if (seq? %) (str (first %)) (str %)) (rest (nth seg-nl 2)))))]
     (check "cut world: a cut class of arbace/lang names the world's superclass as jrt/Number_class"
            (= 'jrt/Number_class (:Super amount)) (pr-str amount))
-    (check "cut world: and its interfaces as jrt/RandomAccess_class, jrt/InvocationHandler_class (Go: jrt.X_class)"
-           (and (= '(lit (slice (* jrt/Class)) jrt/RandomAccess_class) (:Interfaces amount))
-                (= '(lit (slice (* jrt/Class)) jrt/RandomAccess_class jrt/InvocationHandler_class) (:Interfaces listener)))
+    (check "cut world: and its interfaces as jrt/Executor_class, jrt/InvocationHandler_class (Go: jrt.X_class)"
+           (and (= '(lit (slice (* jrt/Class)) jrt/Executor_class) (:Interfaces amount))
+                (= '(lit (slice (* jrt/Class)) jrt/Executor_class jrt/InvocationHandler_class) (:Interfaces listener)))
            (pr-str [(:Interfaces amount) (:Interfaces listener)]))
-    (check "cut world: control: from jrt's package the same classes are bare (RandomAccess_class, InvocationHandler_class)"
-           (= '(lit (slice (* Class)) RandomAccess_class InvocationHandler_class) (:Interfaces (cut :jrt "p/Listener")))
+    (check "cut world: control: from jrt's package the same classes are bare (Executor_class, InvocationHandler_class)"
+           (= '(lit (slice (* Class)) Executor_class InvocationHandler_class) (:Interfaces (cut :jrt "p/Listener")))
            (pr-str (cut :jrt "p/Listener")))
     (check "cut world: a world class with no Class object stands for its supertypes (jrt's hand-written Number without one)"
            (let [mw2 (update mw :jrt update :vars disj "Number_class")
@@ -833,6 +876,11 @@
            (and (set? elems) (contains? elems "jrt/Lock") (not (contains? elems "Lock__V"))
                 (= 1 (count (filter #(and (seq? %) (= "Unlock__V" (str (first %)))) (rest (nth seg-i 2))))))
            (pr-str seg-i))
+    (check "hw super with a class interface (java-dyn-1211): Seg's interface embeds jrt/ReentrantLock_I, ReentrantLock's methods
+      not declared again (IsLocked__Z, GetOwner__Thread); control: the leaf's above declares them"
+           (and (set? elems-nl) (contains? elems-nl "jrt/ReentrantLock_I") (not (contains? elems-nl "IsLocked__Z"))
+                (not (contains? elems-nl "GetOwner__Thread")) (contains? elems "IsLocked__Z"))
+           (pr-str seg-nl))
     ;; JB5 gave jrt's struct getOwner (GetOwner__Thread); getQueuedThreads, protected and over a Collection, is j2g's support
     ;; function J2g_ReentrantLockGetQueuedThreads, not a method of the struct
     (check "hw leaf super: a method jrt's struct has since JB5 is declared (getOwner, protected: GetOwner__Thread)"
@@ -841,7 +889,7 @@
            (and (set? elems) (not-any? #(str/starts-with? % "GetQueuedThreads") elems)) (pr-str elems))
     ;; a dynamic class's slot result (dyn/convert-result): Ghidra's docking interfaces return java.awt.Component, a cut
     ;; class of jrt with no jrt.Component_Cast
-    (let [cr (fn [d] (in #(#'dyn/convert-result 'r d)))]
+    (let [cr (fn [d] (in-leaf #(#'dyn/convert-result 'r d)))]
       (check "dyn result: a class outside the world (java.awt.Component, Go's any) is the result itself, no C_Cast"
              (= 'r (cr "Ljava/awt/Component;")) (pr-str (cr "Ljava/awt/Component;")))
       (check "dyn result: an array of one is jrt.As[*jrt.RefArray]"
@@ -849,6 +897,8 @@
       (check "dyn result: jrt's hand-written class without a C_Cast (ReentrantLock) is jrt.As[*jrt.ReentrantLock]"
              (= '((inst jrt/As (* jrt/ReentrantLock)) r) (cr "Ljava/util/concurrent/locks/ReentrantLock;"))
              (pr-str (cr "Ljava/util/concurrent/locks/ReentrantLock;")))
+      (check "dyn result: with its class interface (java-dyn-1211) jrt.As[jrt.ReentrantLock_I]"
+             (= '((inst jrt/As jrt/ReentrantLock_I) r) (in #(#'dyn/convert-result 'r "Ljava/util/concurrent/locks/ReentrantLock;"))))
       (check "dyn result: control: a class of the world is its C_Cast (jrt/Number_Cast)"
              (= '(jrt/Number_Cast r) (cr "Ljava/lang/Number;")) (pr-str (cr "Ljava/lang/Number;"))))))
 
@@ -2306,6 +2356,190 @@
              (extendable-translated? manifest n) n)
       (println (str "skip  class-supers-q415: jdk/forms has no " n " yet (bin/jrt-convert update)")))))
 
+;; java-dyn-1211: the world's superclasses Arbace's own Java programs extend (ClassValues t08761, SpiProviders t08763, the
+;; class-file crop's JB5 programs) and jdk26u's module tests' ModuleReference (t08392-t08394) are class-supers: the translated
+;; ones each a class of jdk/forms, not final, not an interface, not jrt's; jrt's hand-written ones each with its class
+;; interface (JC4c's way: a hand-written class listed without one would stay a leaf, m/leaf?)
+(def ^:private dyn1211-translated
+  ["java/lang/ClassValue" "java/util/ListResourceBundle" "java/util/spi/AbstractResourceBundleProvider"
+   "java/net/spi/URLStreamHandlerProvider" "java/net/spi/InetAddressResolverProvider" "java/lang/module/ModuleReference"])
+
+(def ^:private dyn1211-jrt ["java/util/Date" "java/util/concurrent/ForkJoinTask" "java/lang/reflect/AccessibleObject"
+                            "java/util/concurrent/ForkJoinPool"
+                            ;; made non-leaf for it (go/arbace/jrt/locks.ae)
+                            "java/util/concurrent/locks/ReentrantLock" "java/util/concurrent/locks/ReentrantReadWriteLock"
+                            "java/util/concurrent/locks/ReentrantReadWriteLock$ReadLock"
+                            "java/util/concurrent/locks/ReentrantReadWriteLock$WriteLock"])
+
+(defn- jrt-class-interface?
+  "Is n jrt's hand-written class (go/arbace/jrt/manifest.edn) with a class interface C_I in go/arbace/jrt?"
+  [manifest n]
+  (let [simple (str/replace (last (str/split n #"/")) "$" "_")
+        decl (re-pattern (str "\\(go/type " (java.util.regex.Pattern/quote (str simple "_I")) "\\b"))]
+    (and (contains? manifest (str/replace n "/" "."))
+         (some #(re-find decl (slurp %))
+               (filter #(str/ends-with? (.getName ^java.io.File %) ".ae") (.listFiles (io/file "go/arbace/jrt")))))))
+
+(defn test-class-supers-1211 []
+  (let [manifest (set (map str (keys (read-string (slurp "go/arbace/jrt/manifest.edn")))))
+        ok? (partial extendable-translated? manifest)
+        ci? (partial jrt-class-interface? manifest)
+        listed (set dyn/sub-supers)
+        all (concat dyn1211-translated dyn1211-jrt)]
+    (check "class-supers-1211: every class is listed (model/class-supers, dyn/sub-supers)"
+           (every? listed all) (pr-str (remove listed all)))
+    (check "class-supers-1211: the translated ones are classes of jdk/forms, not final, not interfaces, not jrt's"
+           (every? ok? dyn1211-translated) (pr-str (remove ok? dyn1211-translated)))
+    (check "class-supers-1211: jrt's hand-written ones have their class interfaces (Date_I, ForkJoinTask_I, AccessibleObject_I, ForkJoinPool_I, the locks')"
+           (every? ci? dyn1211-jrt) (pr-str (remove ci? dyn1211-jrt)))
+    (check "class-supers-1211: negative controls: jrt's AtomicInteger (no class interface) and a translated class fail the
+      class-interface judge; ModuleDescriptor (final) fails the translated judge and is not listed"
+           (and (not (ci? "java/util/concurrent/atomic/AtomicInteger")) (not (ci? "java/lang/ClassValue"))
+                (not (ok? "java/lang/module/ModuleDescriptor")) (not (listed "java/lang/module/ModuleDescriptor"))))))
+
+;; java-dyn-1211 (window2-1210's build at d5faff3b: "*DynSub_ForkJoinTask does not implement jrt.ForkJoinTask_I (missing
+;; method Exec__Z)"): a hand-written class's abstract method has no struct method, so model/hw-method-exists? left it out of
+;; vmethods and the proxy DynSub_C had no dispatch for it. It counts when the class interface C_I declares it. Over jrt's scan
+;; of the checkout, the world's functions stubbed.
+(defn test-hw-abstract []
+  (let [scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        abs (bit-or 0x0400 0x0004)
+        ex? (fn [c nme d fl] (with-redefs [m/interface? (constantly false) m/translated? (constantly false)]
+                               (binding [m/*w* {:jrt scan :jrt-classes jc}]
+                                 (boolean (m/hw-method-exists? c {:name nme :desc d :flags fl})))))
+        fjt "java/util/concurrent/ForkJoinTask"]
+    (check "hw abstract: ForkJoinTask's abstract exec, getRawResult and setRawResult exist in Go (ForkJoinTask_I declares them)"
+           (and (ex? fjt "exec" "()Z" abs) (ex? fjt "getRawResult" "()Ljava/lang/Object;" 0x0401)
+                (ex? fjt "setRawResult" "(Ljava/lang/Object;)V" abs)))
+    (check "hw abstract: a concrete method of the struct still does (fork)" (ex? fjt "fork" "()Ljava/util/concurrent/ForkJoinTask;" 1))
+    (check "hw abstract: negative controls: exec not abstract (no struct method), an abstract method C_I lacks, and an abstract
+      method of a class without a class interface (AtomicInteger) do not"
+           (and (not (ex? fjt "exec" "()Z" 4)) (not (ex? fjt "nosuch" "()V" abs))
+                (not (ex? "java/util/concurrent/atomic/AtomicInteger" "nosuch" "()I" 0x0401)))
+           (pr-str [(ex? fjt "exec" "()Z" 4) (ex? fjt "nosuch" "()V" abs) (ex? "java/util/concurrent/atomic/AtomicInteger" "nosuch" "()I" 0x0401)]))))
+
+;; java-dyn-1211 (JB5ForkJoin's Pool2): jrt's ForkJoinPool non-leaf (ForkJoinPool_I). A subclass's proxy (DynSub_ForkJoinPool,
+;; dyncf's super table) calls AbstractExecutorService's implementations m/impl-of names as .Impl_ on its embedded pool: jrt has
+;; submit's (forkjoin.ae), j2g writes invokeAll's, invokeAny's and newTaskFor's (out/fjp-support-forms), each taking the pool's
+;; Java object this; shutdownNow, ExecutorService's alone, has none. Over the model's world functions stubbed, no world.
+(defn- fjp-forms [translated]
+  (with-redefs [m/translated? (fn [n] (contains? translated n))
+                m/hand-written? (fn [n] (= n "java/util/concurrent/ForkJoinPool"))
+                m/go-type (fn [_ d] (if (#{"I" "J" "Z"} d) 'int32 (symbol (last (str/split (str/replace d ";" "") #"/")))))
+                m/class-sym (fn [_ c sfx] (symbol (str (last (str/split c #"/")) sfx)))]
+    (doall (out/fjp-support-forms))))
+
+(defn- go-method-named [forms nme]
+  (some #(when (and (seq? %) (= 'go/method (first %)) (= nme (name (second %)))) %) forms))
+
+(defn test-fjp-twins []
+  (let [all #{"java/util/concurrent/ExecutorService" out/fjp-support-class "java/util/concurrent/AbstractExecutorService"
+              "java/util/concurrent/RunnableFuture"}
+        fs (fjp-forms all)
+        twin? (fn [nme] (when-let [f (go-method-named fs (str "Impl_" nme))]
+                          (let [ps (nth f 2)]
+                            (and (= 't (first ps)) (= 'this (second ps)) (= 'ForkJoinPool_I (:tag (meta (second ps))))))))
+        ia ["InvokeAll_Collection__List" "InvokeAll_Collection_J_TimeUnit__List" "InvokeAny_Collection__O"
+            "InvokeAny_Collection_J_TimeUnit__O"]
+        ntf ["NewTaskFor_Runnable_O__RunnableFuture" "NewTaskFor_Callable__RunnableFuture"]
+        aes (slurp "jdk/forms/java/util/concurrent/AbstractExecutorService.ae")]
+    (check "fjp twins: invokeAll's and invokeAny's Impl_ twins on *ForkJoinPool take this ForkJoinPool_I"
+           (every? twin? ia) (pr-str (remove twin? ia)))
+    (check "fjp twins: the plain methods call their twin with the pool's Java object (jrt's poolObject)"
+           (every? #(let [body (last (go-method-named fs %))
+                          call (second body)]
+                      (and (= 'return (first body)) (= (symbol (str ".Impl_" %)) (first call)) (= 't (second call))
+                           (= '(.poolObject t) (nth call 2))))
+                   ia)
+           (pr-str (go-method-named fs (first ia))))
+    (check "fjp twins: newTaskFor's Impl_ twins, jrt's NewTaskFor_* as a RunnableFuture" (every? twin? ntf) (pr-str (remove twin? ntf)))
+    (check "fjp twins: AbstractExecutorService's forms declare each twinned method (impl-of's :class keys)"
+           (every? #(str/includes? aes (str "^:public " %)) ["invokeAll" "invokeAny"]) "jdk/forms")
+    (check "fjp twins: negative controls: shutdownNow, ExecutorService's alone, has no twin; without AbstractExecutorService
+      translated no newTaskFor twin; without ExecutorService no invokeAll at all"
+           (and (go-method-named fs "ShutdownNow__List") (not (go-method-named fs "Impl_ShutdownNow__List"))
+                (not-any? #(go-method-named (fjp-forms (disj all "java/util/concurrent/AbstractExecutorService")) (str "Impl_" %)) ntf)
+                (not (go-method-named (fjp-forms (disj all "java/util/concurrent/ExecutorService")) "Impl_InvokeAll_Collection__List"))))))
+
+;; java-dyn-1211, the coordinator's review: super.shutdownNow() from an interpreted ForkJoinPool subclass gave AbstractMethodError.
+;; jrt's manifest of ForkJoinPool does not declare the methods j2g's support code writes on its struct (shutdownNow, invokeAll,
+;; invokeAny: out/fjp-support-forms, main.ae's scan), and AbstractExecutorService leaves shutdownNow abstract, so m/impl-of found
+;; none. It now takes a hand-written class's struct method its manifest lacks as the class's implementation. Every public and
+;; protected instance method of jdk26u's ForkJoinPool (javap -protected) is checked to reach the struct, but j2g's support functions.
+(def ^:private fjp-api
+  "jdk26u's ForkJoinPool's public and protected instance methods, [name desc] (javap -protected; AbstractExecutorService's
+  bridges of submit included)."
+  [["invoke" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;"] ["execute" "(Ljava/util/concurrent/ForkJoinTask;)V"]
+   ["execute" "(Ljava/lang/Runnable;)V"]
+   ["submit" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["submit" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["submit" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["submit" "(Ljava/lang/Runnable;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["externalSubmit" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["lazySubmit" "(Ljava/util/concurrent/ForkJoinTask;)Ljava/util/concurrent/ForkJoinTask;"] ["setParallelism" "(I)I"]
+   ["invokeAllUninterruptibly" "(Ljava/util/Collection;)Ljava/util/List;"] ["invokeAll" "(Ljava/util/Collection;)Ljava/util/List;"]
+   ["invokeAll" "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/util/List;"]
+   ["invokeAny" "(Ljava/util/Collection;)Ljava/lang/Object;"]
+   ["invokeAny" "(Ljava/util/Collection;JLjava/util/concurrent/TimeUnit;)Ljava/lang/Object;"]
+   ["schedule" "(Ljava/lang/Runnable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["schedule" "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["scheduleAtFixedRate" "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["scheduleWithFixedDelay" "(Ljava/lang/Runnable;JJLjava/util/concurrent/TimeUnit;)Ljava/util/concurrent/ScheduledFuture;"]
+   ["submitWithTimeout" "(Ljava/util/concurrent/Callable;JLjava/util/concurrent/TimeUnit;Ljava/util/function/Consumer;)Ljava/util/concurrent/ForkJoinTask;"]
+   ["cancelDelayedTasksOnShutdown" "()V"]
+   ["getFactory" "()Ljava/util/concurrent/ForkJoinPool$ForkJoinWorkerThreadFactory;"]
+   ["getUncaughtExceptionHandler" "()Ljava/lang/Thread$UncaughtExceptionHandler;"] ["getParallelism" "()I"] ["getPoolSize" "()I"]
+   ["getAsyncMode" "()Z"] ["getRunningThreadCount" "()I"] ["getActiveThreadCount" "()I"] ["isQuiescent" "()Z"]
+   ["getStealCount" "()J"] ["getQueuedTaskCount" "()J"] ["getQueuedSubmissionCount" "()I"] ["getDelayedTaskCount" "()J"]
+   ["hasQueuedSubmissions" "()Z"] ["pollSubmission" "()Ljava/util/concurrent/ForkJoinTask;"]
+   ["drainTasksTo" "(Ljava/util/Collection;)I"] ["toString" "()Ljava/lang/String;"] ["shutdown" "()V"]
+   ["shutdownNow" "()Ljava/util/List;"] ["isTerminated" "()Z"] ["isTerminating" "()Z"] ["isShutdown" "()Z"]
+   ["awaitTermination" "(JLjava/util/concurrent/TimeUnit;)Z"] ["awaitQuiescence" "(JLjava/util/concurrent/TimeUnit;)Z"]
+   ["close" "()V"] ["newTaskFor" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/RunnableFuture;"]
+   ["newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"]
+   ["submit" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;"]
+   ["submit" "(Ljava/lang/Runnable;Ljava/lang/Object;)Ljava/util/concurrent/Future;"]
+   ["submit" "(Ljava/lang/Runnable;)Ljava/util/concurrent/Future;"]])
+
+(defn test-fjp-super []
+  (let [fjp "java/util/concurrent/ForkJoinPool" aes "java/util/concurrent/AbstractExecutorService"
+        scan0 (jrt/scan "go/arbace/jrt")
+        ;; main.ae's scan: the support methods and their twins on ForkJoinPool's struct
+        support (concat (map (fn [[n d]] (nm/method-base n d)) out/fjp-support-methods)
+                        (map (fn [[n d]] (str "Impl_" (nm/method-base n d))) out/fjp-impl-methods)
+                        (map (fn [[n d _]] (str "Impl_" (nm/method-base n d))) out/fjp-new-task-for))
+        scan (update-in scan0 [:methods "ForkJoinPool"] (fnil into #{}) support)
+        ;; AbstractExecutorService's bodies: submit, invokeAll, invokeAny, newTaskFor (shutdownNow abstract: none)
+        aes-body #{"submit" "invokeAll" "invokeAny" "newTaskFor"}
+        impl (fn [sc k]
+               (with-redefs [m/superclass-chain (fn [_] ["p/Pool2" fjp aes "java/lang/Object"])
+                             m/interface? (constantly false)
+                             m/hand-written? (fn [c] (= c fjp))
+                             m/translated? (fn [c] (= c aes))
+                             m/find-vmethod (fn [c nme d] (when (and (= c aes) (aes-body nme)) {:name nme :desc d :flags 1}))]
+                 (binding [m/*w* {:jrt sc :jrt-classes {}}]
+                   (m/impl-of "p/Pool2" k))))
+        kind (fn [sc k] (let [r (impl sc k)] (when r [(:kind r) (:owner r)])))
+        ;; no struct method: drainTasksTo (protected), invokeAllUninterruptibly and submitWithTimeout are j2g's support
+        ;; functions (m/jb5-support-calls: J2g_ForkJoinPoolDrainTasksTo and the others, called statically), not dispatch methods
+        gaps #{"drainTasksTo" "invokeAllUninterruptibly" "submitWithTimeout"}
+        missing (vec (for [k fjp-api :when (not (gaps (first k))) :when (nil? (impl scan k))] k))]
+    (check "fjp super: super.shutdownNow() reaches jrt's struct method (promoted from the embedded ForkJoinPool)"
+           (= [:promoted fjp] (kind scan ["shutdownNow" "()Ljava/util/List;"])) (pr-str (impl scan ["shutdownNow" "()Ljava/util/List;"])))
+    (check "fjp super: invokeAll, newTaskFor and submit's Future overloads reach the struct's Impl_ twins (ForkJoinPool's, before
+      AbstractExecutorService's)"
+           (every? #(= [:jrt-impl fjp] (kind scan %)) [["invokeAll" "(Ljava/util/Collection;)Ljava/util/List;"]
+                                                       ["newTaskFor" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/RunnableFuture;"]
+                                                       ["submit" "(Ljava/util/concurrent/Callable;)Ljava/util/concurrent/Future;"]]))
+    (check "fjp super: every public and protected instance method of jdk26u's ForkJoinPool reaches the struct but j2g's support
+      functions (drainTasksTo, invokeAllUninterruptibly, submitWithTimeout)"
+           (empty? missing) (pr-str missing))
+    (check "fjp super: negative controls: without the support methods on the struct shutdownNow is abstract again (nil), and so
+      is a gap (drainTasksTo) and a name the struct lacks"
+           (and (nil? (impl scan0 ["shutdownNow" "()Ljava/util/List;"])) (nil? (impl scan ["drainTasksTo" "(Ljava/util/Collection;)I"]))
+                (nil? (impl scan ["nosuch" "()V"]))))))
+
 ;; java-last-1130 (LdapLoginModule/CheckConfigs, t07869): (1) JAAS's abstract Configuration is a class-super, so that an
 ;; interpreted subclass's implicit super() finds its protected constructor (the interpreter's "No accessible constructor of
 ;; javax.security.auth.login.Configuration"); (2) VersionHelper's variant's platformFactory makes the platform's own JNDI
@@ -3712,6 +3946,85 @@
                   got)
                (pr-str got))))))
 
+(defn test-b2j-forms
+  "doc/classes/SPEC.md §4.1's forms for b2j's lift of class files (bin/b2j lift -o, the JVM .class crop's AOT route, 2026-12-11),
+  over the fixture test/j2g/unit/b2jforms: :nest-host makes a top-level form a nestmate of its host (Host$1Local reads Host's
+  private secret, Host reads its private hidden; control: Stray$1Local without the option is refused, Field not accessible;
+  the option on a nested class is an error); ^{:enum :as-written} is a class to the analyzer (none of ^:enum's derived members:
+  its own values and constructor stand) with ACC_ENUM, registered by j2g as an enum whose Enum is its $VALUES (control: Shade,
+  a class of Enum without the marker, registered as a class with no Enum); :class-data is the registration's Annots as given
+  (control: Untagged's derived data, not the option's)."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        d (:classes e)
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/b2jforms" :tree true}] :variant-files []))
+        failed (into {} (:failed world))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        own (set (remove #{"bf/Stray$1Local"} (keys @(:compile-set world))))
+        mw (let [mw {:T own :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        in (fn [f] (w/with-world world
+                     (binding [m/*w* mw env/*declared* d
+                               code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                               decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                       (try (doall (f))
+                            (catch Throwable t
+                              (when (System/getenv "J2G_UNIT_SHOW") (.printStackTrace t))
+                              [(str "threw: " t)])))))
+        reg (fn [n] (in #(out/class-registration (w/with-world world (binding [m/*w* mw] (m/pkg n))) n)))
+        sets (fn [n field] (vec (for [x (tree-seq coll? seq (reg n))
+                                      :when (and (seq? x) (= 'set! (first x)) (seq? (second x)) (= field (first (second x))))]
+                                  (nth x 2))))
+        kws (fn [n k] (vec (for [x (tree-seq coll? seq (reg n)) :when (seq? x) :let [v (drop-while #(not= k %) x)] :when (seq v)]
+                             (second v))))
+        decl (fn [n] (w/with-world world (a/decl n)))
+        has? (fn [fl f] (not (zero? (bit-and (long fl) (long f)))))]
+    (when (System/getenv "J2G_UNIT_SHOW") (prn failed))
+    ;; :nest-host
+    (check "b2j-forms: Host and Host$1Local analyze, each reading the other's private field (:nest-host bf.Host)"
+           (not-any? failed ["bf/Host" "bf/Host$1Local"]) (pr-str failed))
+    (check "b2j-forms: Host$1Local's nest is Host's"
+           (= ["bf/Host" "bf/Host"] (w/with-world world [(env/nest-host "bf/Host$1Local") (env/nest-host "bf/Host")])))
+    (check "b2j-forms: control: Stray$1Local, no :nest-host, refused on Host's private secret"
+           (re-find #"Field not accessible" (str (failed "bf/Stray$1Local"))) (pr-str (failed "bf/Stray$1Local")))
+    (check "b2j-forms: control: :nest-host on a member class is an error"
+           (let [r (w/with-world world
+                     (try (binding [a/*unit* (assoc a/*unit* :counters (atom {}) :order (atom []))]
+                            (a/declare-class! {:nesting :member :outer "bf/Host"}
+                                              {:sym 'Bad :simple "Bad" :kind :class :meta {} :opts {:nest-host 'bf.Host}
+                                               :members [] :ns (the-ns 'bf)})
+                            :declared)
+                          (catch Throwable t (.getMessage t))))]
+             (and (string? r) (str/includes? r "nest is its top-level class's")))
+           "declared")
+    ;; ^{:enum :as-written}
+    (check "b2j-forms: Color and Shade analyze"
+           (not-any? failed ["bf/Color" "bf/Shade"]) (pr-str (select-keys failed ["bf/Color" "bf/Shade"])))
+    (check "b2j-forms: Color is a class to the analyzer with ACC_ENUM, its own members alone (no valueOf derived)"
+           (let [c (decl "bf/Color")]
+             (and (= :class (:kind c)) (has? (:flags c) 0x4000)
+                  (= #{"values" "<init>"} (set (map :name (:methods c))))))
+           (pr-str (let [c (decl "bf/Color")] [(:kind c) (:flags c) (map :name (:methods c))])))
+    (check "b2j-forms: control: Shade, no marker, without ACC_ENUM"
+           (let [c (decl "bf/Shade")] (and (= :class (:kind c)) (not (has? (:flags c) 0x4000)))))
+    (check "b2j-forms: j2g registers Color an enum, its Enum set"
+           (and (some #(= "KindEnum" (name %)) (filter symbol? (tree-seq coll? seq (reg "bf/Color"))))
+                (= 1 (count (sets "bf/Color" '.-Enum))))
+           (pr-str (reg "bf/Color")))
+    (check "b2j-forms: control: Shade registered a class, no Enum"
+           (and (not-any? #(= "KindEnum" (name %)) (filter symbol? (tree-seq coll? seq (reg "bf/Shade"))))
+                (empty? (sets "bf/Shade" '.-Enum)))
+           (pr-str (reg "bf/Shade")))
+    ;; :class-data
+    (check "b2j-forms: Tagged's Annots the option's data as given"
+           (= ["K 8 m bf.Host Tagged"] (kws "bf/Host$Tagged" :Annots)) (pr-str (kws "bf/Host$Tagged" :Annots)))
+    (check "b2j-forms: control: Untagged's Annots derived from the forms (its K record from the analyzer)"
+           (let [a (kws "bf/Host$Untagged" :Annots)]
+             (and (= 1 (count a)) (not= "K 8 m bf.Host Tagged" (first a)) (str/starts-with? (str (first a)) "K ")))
+           (pr-str (kws "bf/Host$Untagged" :Annots)))))
+
 (defn test-class-literal
   "A class literal reaches its class's initializer and a concrete class's constructors, the class instantiated (java-design-1122,
   queue 517's finding 1; J2G-SPEC §4.1, \"A class literal\"): the rule was scan-node!'s alone, and run scans every node through
@@ -3777,6 +4090,10 @@
   (test-dynsub-clone)
   (test-class-supers-r54)
   (test-class-supers-q415)
+  (test-class-supers-1211)
+  (test-hw-abstract)
+  (test-fjp-twins)
+  (test-fjp-super)
   (test-java-last-1130)
   (test-shared-secrets-q437)
   (test-ffm-1127)
@@ -3797,6 +4114,7 @@
   (test-lookup-call)
   (test-invokers)
   (test-private-reflection)
+  (test-world-receiver-reflection)
   (test-inner-ctor-annotations)
   (test-program-meta)
   (test-reflective-sites)
@@ -3833,6 +4151,7 @@
   (test-jb5)
   (test-fold-order)
   (test-sealed)
+  (test-b2j-forms)
   (test-class-literal)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)

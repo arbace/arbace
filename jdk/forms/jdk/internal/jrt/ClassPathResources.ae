@@ -45,6 +45,36 @@
 
   (method ^:private ^:static ^:native executable0 ^String [])
 
+  (method ^:private ^:static ^:native appClassPath0 ^String/1 [])
+
+  (method ^:private ^:static onClassPath ^{:tag (List URL)} [^String name ^boolean all]
+    (let [^{:tag (List URL)} urls (^:diamond ArrayList.)]
+      (for-each [^String e (ClassPathResources/appClassPath0)]
+        (let [f (File. e)
+              ^:mutable ^URL u nil]
+          (cond
+            (.isDirectory f)
+              (let [b (ClassPathResources/directoryURL e)]
+                (set! u (when (some? b) (ClassPathResources/inDirectory b name))))
+            (.isFile f) (set! u (ClassPathResources/inJar f name)))
+          (when (some? u) (.add urls u) (when-not all (break)))))
+      urls))
+
+  (method ^:private ^:static inJar ^URL [^File f ^String name]
+    (when-not (.startsWith name "/")
+      (let [^:mutable ^ZipFile z nil]
+        (try
+          (set! z (ZipFile. f))
+          (when (some? (.getEntry z name))
+            (URL. nil
+                  (java-str "jar:"
+                            (ParseUtil/fileToEncodedURL f)
+                            "!/"
+                            (ParseUtil/encodePath name false))
+                  handler))
+          (catch IOException e nil)
+          (finally (when (some? z) (try (.close z) (catch IOException e))))))))
+
   (method ^:private ^:static executable ^String []
     (locking ClassPathResources
       (when (nil? executable)
@@ -315,15 +345,18 @@
     (when (nil? name) (throw (NullPointerException.)))
     (if (ClassPathResources/embedded0 name)
         (ClassPathResources/embeddedURL name)
-        (do
-          (for-each [^String d (ClassPathResources/path)]
-            (let [b (ClassPathResources/directoryURL d)
-                  ^URL u (when (some? b) (ClassPathResources/inDirectory b name))]
-              (when (some? u) (return u))))
-          (if (ClassPathResources/classFile name)
-              (ClassPathResources/classFileURL name)
-              (let [^{:tag (List URL)} ds (ClassPathResources/directoryURLs name)]
-                (when-not (.isEmpty ds) (cast URL (.get ds 0))))))))
+        (let [^{:tag (List URL)} cp (ClassPathResources/onClassPath name false)]
+          (if (not (.isEmpty cp))
+              (cast URL (.get cp 0))
+              (do
+                (for-each [^String d (ClassPathResources/path)]
+                  (let [b (ClassPathResources/directoryURL d)
+                        ^URL u (when (some? b) (ClassPathResources/inDirectory b name))]
+                    (when (some? u) (return u))))
+                (if (ClassPathResources/classFile name)
+                    (ClassPathResources/classFileURL name)
+                    (let [^{:tag (List URL)} ds (ClassPathResources/directoryURLs name)]
+                      (when-not (.isEmpty ds) (cast URL (.get ds 0))))))))))
 
   (method ^:public ^:static findAll ^{:tag (List URL)} [^String name]
     (when (nil? name) (throw (NullPointerException.)))
@@ -333,6 +366,7 @@
         (let [copy (java-str "META-INF/arbace/roots/" k "/" name)]
           (when (ClassPathResources/embedded0 copy)
             (.add urls (ClassPathResources/embeddedURL copy)))))
+      (.addAll urls (ClassPathResources/onClassPath name true))
       (when (and (.isEmpty urls) (ClassPathResources/classFile name))
         (.add urls (ClassPathResources/classFileURL name)))
       (when (.isEmpty urls) (.addAll urls (ClassPathResources/directoryURLs name)))

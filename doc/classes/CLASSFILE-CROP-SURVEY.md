@@ -1045,6 +1045,13 @@ forms' (Java's interp record): over the essential subset 425 of 428 agree, the 3
 Its negative control (each test's class files' result against the next test's forms') disagrees 3 times over the essential
 subset, 59 over the 369: weak where nearly everything passes both ways, a stronger one (each test against a test of another
 verdict) JV6's.
+Since window2-1210 (2026-12-11) the control rests on the routes' outputs, not on failures. On the line's build every essential
+test passes both ways (428 of 428), and the old control found no disagreement and failed ("the comparison cannot tell"). Where
+some test fails, it passes whatever the judge does. Now Java's output controls (`test/java/controls.edn`: c00001 and c00004, a
+subject's run judged as a reference whose stdout differs), run by `bin/jvmi check` on the route, are compared with the forms'
+verdict of their reference. Every such pair must disagree, and a run with none fails. b2j's column gets the same control, against
+the class files' verdict of each reference. The old pairing is printed for information. `test/jvm/three-ways-control-test.bash`
+(fabricated rows, in `jvm-essential`) shows the old control passing on a judge that passes every run, and the new one failing it.
 
 **The loader batch (JVS8)**, every commit `arbace/lang` or `go/arbace/jrt` or `jdk/`, moving `gate_key` (mac/next's
 `7ba746101d6c...` to `49ae3566195c...`; with the rulings' JVS24 and JVS27 below, `a3ebf456a8dc...`). None built or run (above); each made against the failure it fixes:
@@ -2126,3 +2133,57 @@ javac `c9ad94a0`, aot `a28fb21c` unchanged; `bin/javad build` 1,329 s in the big
 control failing; **`check self` passes**: 281 of 281 sources byte for byte the patched tree, the fixpoint 445 of 445 class files (in the
 lock, peak 10.5 GB); `source repros` 27 of 27, the text byte for byte `expected/`. The 437 methods are decompiled: 0008 alone closed
 the CCE and the NPEs it caused.
+
+## As built: the application loader's class path (write-ahead, 2026-12-11, branch `jvm-apploader-1211`; unbuilt)
+
+The user's ruling of 2026-12-11: jvmi runs a program exactly as `java -cp` does, so `ClassLoader.getSystemClassLoader()` is the
+application loader, the one that defines the program's classes. JVS24 (a) had `arbace.jvm.run` name its own Loader as
+`java.system.class.loader`; under it `ModuleLayer.boot().findLoader("jdk.compiler") == ClassLoader.getSystemClassLoader()`
+(test/java/jls/ModuleLayers.java) was false, the JDK's `java -cp` true. jrt keeps honoring `java.system.class.loader` (jdk26u's
+`initSystemClassLoader`); only the runner stops relying on it.
+
+- **jrt's application loader holds a class path** (`go/arbace/jrt/classpath.ae`, from jdk26u's `ClassLoaders.AppClassLoader`,
+  `BuiltinClassLoader` and `URLClassPath` at `baf63fb` as their documented behaviour): empty until an entry is appended by
+  `AppClassLoader.appendToClassPathForInstrumentation(String)`, the VM's entry (JVMTI's `AddToSystemClassLoaderSearch`), now in
+  `ClassLoaders$AppClassLoader`'s member table (package-private, as the JDK's); the path made absolute and canonical, a
+  directory when it is one then, else a jar read at its first use (Go's `archive/zip`); an empty element the working directory.
+  The closed world's programs never append: their `java.class.path` (entry names only) and their loading are as before.
+- **loadClass and Class.forName of the application loader** (`appLoad`, BuiltinClassLoader.loadClassOrNull): the class it
+  defined or the closed world's, else under the class's loading lock (the loader is parallel capable) the first entry's
+  `NAME.class`, its package defined as `defineOrCheckPackage` defines it (a jar's manifest's specification and implementation
+  attributes, the package's section first; none for a directory), the class defined by the application loader from the bytes
+  (`defineClassBytes`, arbace.lang.Bytecode): its `getClassLoader()` is the application loader, the system class loader and the
+  boot layer's loader of the application modules. Class.forName with the application loader also takes an array of a class path
+  class, and keeps the registry's latest class of a name as before when neither finds it. `getSystemClassLoader`'s
+  `java.system.class.loader` class is loaded by the application loader first (its class path's too), as jdk26u's.
+- **Resources**: `jdk.internal.jrt.ClassPathResources` (`find`, `findAll`: the system loader's `getResource`, `getResources`,
+  `getSystemResourceAsStream`) take the class path's after the embedded resources and before ARBACE_PATH's, as URLClassPath finds
+  them (a directory's `file:` URL, a jar's `jar:` URL), through the native `appClassPath0` (`resources.ae`); its forms
+  `jdk/forms/jdk/internal/jrt/ClassPathResources.ae` converted by repr/java (`bin/jrt-convert predict`'s read, no javac).
+- **The runner** (`arbace/jvm/run.ae`): takes the application loader before its `-D` options (a `-Djava.system.class.loader`
+  then names a class the application loader loads, made with it as parent), sets `java.class.path` and appends each entry by
+  reflection, the system class loader the run's; on an executable whose application loader has no such method, a Loader of its
+  own as before JVS24. The frozen corpus (`--child-first`, `--init`) keeps its Loader. b2j's runner (`arbace/jvm/b2j.ae`, the
+  crop's) still names `arbace.jvm.b2j.Loader` as `java.system.class.loader`: a follow-up for its lifted definitions.
+- **The definer** (the coordinator's follow-up, its contract agreed with jls-pkg-1211's b2j agent): b2j defines a class path
+  class from the forms it lifts, not by the class-file interpreter, so the define step alone can be replaced.
+  `jdk.internal.jrt.AppClassDefiner` (jrt's own class, no Java: `Class.forName` finds it) has static `set(Object)` and `get()`,
+  the same registration also `ClassLoaders$AppClassLoader.setClassPathDefiner(Object)`; the definer a
+  `BiFunction<ClassLoader, String, Class<?>>` or an Arbace fn of two arguments (adapted by `AdaptFn`), null none. appLoad calls
+  `apply(appLoader, binaryName)` only for a name the class path holds, after the loaded or closed-world class and the package's
+  definition, under the class's loading lock alone (a reentrant monitor: the same name from inside the definer comes back
+  without a deadlock), its answer the loader's (not recorded: b2j's lifted classes are the registry's, whose loader is the
+  application loader), null ClassNotFoundException with no fall-back to the bytes, its exceptions propagated; without one,
+  `arbace.lang.Bytecode.define` as before. jrt's `TestAppClassDefiner` (a fake definer: its calls, the loader passed, the null
+  and absent names, the same name reentered, the alias) and its negative control (set null: Bytecode.define defines the next
+  class); the definer's call disabled, it fails.
+- **Not here**: the manifest's `Class-Path`, sealing (a seal base is a translated `java.net.URL` jrt cannot make), a class's
+  CodeSource and signers, ClassCircularityError for a class path cycle (the Loader's reentrant lock had the same gap).
+- **Proof so far**: jrt's tests `TestAppClassPathEntries`, `TestAppClassPathLoad` and the negative control `TestAppClassPathEmpty`
+  (no class path, or a name no entry holds: nothing defined, ClassNotFoundException), with a stand-in for Bytecode.define, pass
+  with the JB5, ClassLoader, Package and Proxy tests (`go test -run 'TestAppClassPath|TestJB5|ClassLoader|Package|Proxy' ./jrt` on
+  the module `bin/jrt test --package jrt` prints, under `ulimit -v` 8 GiB); appLoad made to return nil, `TestAppClassPathLoad`
+  fails (classpath_test.go:124). `bin/jrt-convert predict` of the changed overlay class: 255 of 257 read natively as committed,
+  `vet` 0 refused, j2g's analysis 0 failures and 0 stubs. The runner on the window's build `daebbff0` (its fallback, no such
+  method there): jls/Lambdas passes and ModuleLayers runs.
+  The combined build proves ModuleLayers, t03295, compiler/c1/TestClassConstantPatching and the jvmi corpora.

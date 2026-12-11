@@ -5,6 +5,11 @@
 # that pass and that fail in each way the runner must fail (a test's failure, an expected exception not thrown, a
 # configuration or container failure, no test at all), each run by the runner and its status held to
 # test/java/runner-test/expected.txt (0 the run passes, 1 it fails). A runner that passes everything fails this test.
+# The fixtures are in the package rtfx (test/java/runner-test/rtfx/), as every test of the check is in a package of its own
+# (package tNNNNN), and the runner is given rtfx.NAME. A fixture counts only when its run reached the runner's summary
+# ("Total tests run" on stdout, the clean-room runner's): a run that never got to the class (a ClassNotFoundException, a
+# load failure) fails the test whatever its status, so a failing fixture's expected 1 cannot pass vacuously (window2-1210,
+# 2026-12-11: the default-package fixtures were never loaded by test/java/run.ae, every run a ClassNotFoundException).
 #
 #   test/java/runner-test.bash [--jdk | --read]
 #   test/java/runner-test.bash --forms verify|update
@@ -29,10 +34,10 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 t=$root/.tmp/runner-test fx=$root/test/java/runner-test rn=$root/test/java/runner
 rm -rf "${t:?}"; mkdir -p "$t/src" "$t/out"
-cp "$fx"/*.java "$t/src/"
+mkdir -p "$t/src/rtfx"; cp "$fx"/rtfx/*.java "$t/src/rtfx/"
 vend=; [ "${RUNNER_TEST_FRAMEWORKS:-}" = vendored ] && vend=1
 if [ -n "$vend" ]; then
-  rm -f "$t"/src/Ju4*.java
+  rm -f "$t"/src/rtfx/Ju4*.java
   cp -r "$root/test/java/frameworks/runner/org" "$t/src/"
   for w in testng junit5; do "$root/test/java/frameworks.bash" sources "$w" > /dev/null || exit 2; done
   # the worlds' :run-jars (test/java/frameworks/frameworks.edn) in the pinned store, the JDK's class path
@@ -40,7 +45,7 @@ if [ -n "$vend" ]; then
   fwcp=$(sed -n 's/^ *:run-jars \[\(.*\)\].*/\1/p' "$root/test/java/frameworks/frameworks.edn" | tr -d '"' | tr ' ' '\n' \
          | sed "s|^|${JAVA_PROJECT_MAVEN_PINS:-$m/.tmp/maven}/|" | paste -sd:)
   # JuPass's @CsvSource test out on Arbace (its lines 20-22: the annotation, the method and its brace)
-  if [ "${1:-}" != --jdk ]; then sed -i '/@CsvSource/,/^    }$/d; /^import .*CsvSource;/d' "$t/src/JuPass.java"; fi
+  if [ "${1:-}" != --jdk ]; then sed -i '/@CsvSource/,/^    }$/d; /^import .*CsvSource;/d' "$t/src/rtfx/JuPass.java"; fi
 else cp -r "$rn"/org "$t/src/"; fi
 committed=$fx/forms
 # read_forms OUT: the fixtures and the runner read by repr/java into OUT, each file's first line naming its source in
@@ -104,12 +109,15 @@ while read -r cls fw want; do
   n=$((n + 1)); st=0
   rc=org.arbace.jtreg.Runner; [ -z "$vend" ] || case $fw in testng) rc=org.arbace.jtreg.TestNGMain ;; *) rc=org.arbace.jtreg.JUnitMain ;; esac
   if [ $mode = jdk ]; then
-    timeout 60 java -Xmx512m -cp "$t/out${vend:+:$fwcp}" "$rc" "$fw" "$cls" > "$t/$cls.out" 2> "$t/$cls.err" || st=$?
+    timeout 60 java -Xmx512m -cp "$t/out${vend:+:$fwcp}" "$rc" "$fw" "rtfx.$cls" > "$t/$cls.out" 2> "$t/$cls.err" || st=$?
   else
-    (cd "$t" && ARBACE_PATH=$t/forms${vend:+:$root/test/java/frameworks/forms/testng:$root/test/java/frameworks/forms/junit5} timeout 120 "$JAVA_CHECK_EXE" "$root/test/java/run.ae" --load files "$t/forms" "$rc" -- "$fw" "$cls") \
+    (cd "$t" && ARBACE_PATH=$t/forms${vend:+:$root/test/java/frameworks/forms/testng:$root/test/java/frameworks/forms/junit5} timeout 120 "$JAVA_CHECK_EXE" "$root/test/java/run.ae" --load files "$t/forms" "$rc" -- "$fw" "rtfx.$cls") \
       > "$t/$cls.out" 2> "$t/$cls.err" || st=$?
   fi
   got=$st; [ "$st" = 0 ] || got=1
+  # the run reached the runner's summary (the clean-room runner's line), else it never ran the fixture's tests
+  if [ "$rc" = org.arbace.jtreg.Runner ] && ! grep -q '^Total tests run' "$t/$cls.out"; then
+    got="$got (never reached the runner's summary)"; fi
   [ "$st" = 126 ] && got="126 (load-failed: $(grep -m1 'load-failed' "$t/$cls.err" | cut -c1-160))"
   if [ "$got" = "$want" ]; then echo "ok   $cls ($fw): status $st, $(grep -m1 '^Total tests run' "$t/$cls.out")"
   else bad=$((bad + 1)); echo "FAIL $cls ($fw): status $got, expected $want: $(grep -m1 -E 'Exception|Error|load-failed' "$t/$cls.err" | cut -c1-200)"; fi

@@ -1,0 +1,296 @@
+(ns arbace.js.check
+  "jsi's checks, judged by their cases' own verdicts (doc/js/SPEC.md §11.7; JS4). JS4.1 holds the selfcheck's judge:
+
+    selfcheck WORK CONTROLS RECORD MODE CASES...
+            each case of the CASES files (test/js/jsi/values.txt, realm.txt: `ID STATEMENT ... => EXPECTED`, the EXPECTED
+            written from ECMA-262) judged by jsi's outcome for it (WORK/out.tsv, GROUP:ID<TAB>OUTCOME, GROUP the file's
+            base name): :pass when the outcome is the EXPECTED, else :fail with both; the negative controls of CONTROLS
+            (`ID SUBJECT MODE [ARG...]`: `expect TEXT`, the subject's outcome judged against another EXPECTED, must fail;
+            `share INTRINSIC`, the subject's outcome from the run whose realms share that intrinsic, WORK/share.tsv's
+            INTRINSIC<TAB>GROUP:ID<TAB>OUTCOME, judged against its EXPECTED, must fail; `self`, a `_check/` line, the
+            subject's own judgment, must pass); the rows [ID RESULT REASON] sorted by ID into WORK/results.edn, and with
+            MODE record into RECORD (from a run whose every case and control holds), else held to RECORD: a difference
+            fails.
+
+    eval WORK CONTROLS CLASSES RECORD MODE EXCLUDED
+            JS4.2b's eval level: WORK/plan.tsv's runs (bin/lib/jsi/check.bash's plan from test262's metadata: ID KIND PATH
+            MODE INCLUDES NEG-PHASE NEG-TYPE REASON) judged by jsi's outcomes (WORK/out.tsv) as §11.7.1's judge says, :skip
+            rows as planned, jsi's own run cases (WORK/own.tsv); every row not :pass in a class of CLASSES; the controls of
+            CONTROLS (WORK/ctl-out.tsv their own runs); the rows into WORK/results.edn, and with MODE record into RECORD
+            (from a run that holds), check held to it, only (a part of the runs) neither, essential (WORK/essential.txt's IDs,
+            JS4.6) each row :pass and equal to its row in RECORD.
+
+  No engine: the cases' verdicts are their own, jsi's outcomes the only run."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- lines-of [path] (remove #(or (= "" (str/trim %)) (.startsWith ^String (str/trim %) "#")) (str/split-lines (slurp-text path))))
+
+(defn- base-name ^String [^String path]
+  (let [n (.getName (java.io.File. path))] (if (.endsWith n ".txt") (subs n 0 (- (count n) 4)) n)))
+
+(defn cases
+  "the cases of a file: [GROUP:ID EXPECTED] in the file's order (EXPECTED the text after the line's last ` => `)"
+  [path]
+  (let [group (base-name path)]
+    (for [^String l (map str/trim (lines-of path))]
+      (let [sp (.indexOf l " ") arrow (.lastIndexOf l " => ")]
+        (when (or (< sp 0) (< arrow sp))
+          (throw (ex-info (str "arbace.js.check: a case without ID or ` => `: " l) {})))
+        [(str group ":" (subs l 0 sp)) (str/trim (subs l (+ arrow 4)))]))))
+
+(defn- outcomes
+  "jsi's outcomes: a map GROUP:ID -> OUTCOME of the lines ID<TAB>OUTCOME"
+  [path]
+  (if (.exists (java.io.File. ^String path))
+    (into {} (for [^String l (str/split-lines (slurp-text path)) :when (not= "" l)]
+               (let [i (.indexOf l "\t")] [(subs l 0 i) (subs l (inc i))])))
+    {}))
+
+(defn judge-case
+  "a case's row: its outcome against what is expected of it"
+  [id expected outcome]
+  (cond (nil? outcome) [id :fail "no outcome"]
+        (= outcome expected) [id :pass ""]
+        :else [id :fail (str "got " outcome ", expected " expected)]))
+
+(defn- share-outcomes
+  "the shared-intrinsic runs' outcomes: INTRINSIC -> GROUP:ID -> OUTCOME"
+  [path]
+  (if (.exists (java.io.File. ^String path))
+    (reduce (fn [m ^String l]
+              (let [[k id o] (vec (.split l "\t" 3))] (assoc-in m [k id] o)))
+            {} (remove #(= "" %) (str/split-lines (slurp-text path))))
+    {}))
+
+(defn controls
+  "the controls' rows [ID HELD? REASON]: a `_control/` line must judge :fail, a `_check/` line :pass"
+  [controls-path expected outs shares]
+  (for [^String l (lines-of controls-path)]
+    (let [[id subject mode & more] (vec (.split (str/trim l) " +"))
+          want (if (.startsWith ^String id "_check/") :pass :fail)
+          [_ verdict reason]
+          (case mode
+            "self" (judge-case subject (expected subject) (outs subject))
+            "expect" (let [i (.indexOf l " expect ")] (judge-case subject (str/trim (subs l (+ i 8))) (outs subject)))
+            "share" (judge-case subject (expected subject) (get-in shares [(first more) subject]))
+            [id :fail (str "unknown control mode " mode)])]
+      [id (and (contains? expected subject) (= verdict want))
+       (str subject " " mode " judged " (name verdict) (when (seq reason) (str ": " reason)) ", must " (name want))])))
+
+(defn- record-text [rows case-files]
+  (str ";; jsi selfcheck (doc/js/SPEC.md §11.7.3, §11.8's JS4.1): rt's values, conversions, object protocol and realm, a row a case\n"
+       ";; of the files below, each judged by its own EXPECTED, written from ECMA-262 (no engine ran); the negative controls are\n"
+       ";; test/js/controls-selfcheck.txt's. Written by `bin/jsi selfcheck --record`. Read with the Clojure reader.\n"
+       ";; (verdict own)\n"
+       ";; (cases " (apply str (interpose " " case-files)) ")\n"
+       "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
+
+(defn selfcheck [work controls-path record-path mode & case-files]
+  (let [cs (mapcat cases case-files)
+        dup (for [[id n] (frequencies (map first cs)) :when (> n 1)] id)
+        _ (when (seq dup) (throw (ex-info (str "arbace.js.check: duplicate case IDs " (vec dup)) {})))
+        expected (into {} cs)
+        outs (outcomes (str work "/out.tsv"))
+        rows (vec (sort-by first (for [[id e] cs] (judge-case id e (outs id)))))
+        stray (remove expected (keys outs))
+        ctl (vec (controls controls-path expected outs (share-outcomes (str work "/share.tsv"))))
+        bad (remove #(= :pass (second %)) rows)
+        ctl-bad (remove second ctl)
+        nctl (count (filter #(.startsWith ^String (first %) "_control/") ctl))
+        ok (and (empty? bad) (empty? stray) (empty? ctl-bad) (pos? nctl))
+        summary {:cases (count rows) :pass (count (filter #(= :pass (second %)) rows)) :fail (count bad)
+                 :controls (count ctl) :controls-held (count (filter second ctl))}]
+    (spit-text (str work "/results.edn") (record-text rows case-files))
+    (doseq [r (take 40 bad)] (println (str "jsi selfcheck: FAIL " (first r) ": " (nth r 2))))
+    (doseq [id stray] (println (str "jsi selfcheck: an outcome of no case: " id)))
+    (doseq [[id held reason] ctl] (println (str "jsi selfcheck: " (if held "held" "BROKEN") " " id ": " reason)))
+    (println (str "jsi selfcheck: " (pr-str summary)))
+    (cond (= mode "record")
+          (if ok
+            (do (spit-text record-path (record-text rows case-files))
+                (println (str "jsi selfcheck: recorded " record-path)))
+            (do (println "jsi selfcheck: not recorded: the check fails") (System/exit 1)))
+          (not ok) (System/exit 1)
+          (not (.exists (java.io.File. ^String record-path)))
+          (do (println (str "jsi selfcheck: no record " record-path " (--record writes it)")) (System/exit 1))
+          :else
+          (let [want (read-string (slurp-text record-path))]
+            (when (not= want rows)
+              (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+                (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+                  (println (str "jsi selfcheck: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+              (System/exit 1))))
+    (System/exit 0)))
+
+
+;; ---- the eval level (JS4.2b) ----
+
+(defn- tsv-rows [path]
+  (if (.exists (java.io.File. ^String path))
+    (vec (for [^String l (str/split-lines (slurp-text path)) :when (not= "" l)] (vec (.split l "\t" -1))))
+    []))
+
+(defn- milestone? [^String s] (boolean (re-find #"^JS[0-9]+(\.[0-9]+[a-z]?)?: " s)))
+
+(defn- short-reason
+  "a reason kept short for the record (the run's whole outcome stays in the work's out.tsv)"
+  ^String [^String r]
+  (if (> (count r) 100) (str (subs r 0 97) "...") r))
+
+(defn judge-run
+  "a test262 run's row: its outcome (OUT: [OUTCOME MISSING ...] or nil) against its metadata (NEG the negative phase or \"\",
+  NTYPE its type); a run that reached a standard built-in not built yet is that slice's (REASON the note), whatever its verdict"
+  [id neg ntype out]
+  (let [[^String o ^String missing] out
+        want (case neg "parse" (str "rejected " ntype) "runtime" (str "threw " ntype) "completed")
+        ok (and o (if (= want "completed") (= o "completed") (or (= o want) (.startsWith o (str want ":")))))]
+    (cond (nil? o) [id :fail "no outcome"]
+          (and missing (not= missing "-")) [id :fail (short-reason (str missing " (not built yet)"))]
+          ok [id :pass ""]
+          (.startsWith o "aborted: ")
+          (let [r (subs o 9)] [id :fail (short-reason (if (milestone? r) (str r " (aborted)") o))])
+          :else [id :fail (short-reason (str "expected " want ", " o))])))
+
+(defn judge-quickjs
+  "a QuickJS test's row (§11.7.2): judged as a positive run by its own asserts; a failure's REASON ends with the top-level call
+  the exception left through (OUT's fifth field, jsi's quickjs mode), kept within the record's 100 characters"
+  [id out]
+  (let [[_ result ^String reason] (judge-run id "" "" out)
+        caller (nth out 4 "-")]
+    (if (or (= result :pass) (= caller "-"))
+      [id result reason]
+      (let [suffix (str ", in " caller)
+            room (- 100 (count suffix))
+            base (if (> (count reason) room) (str (subs reason 0 (- room 3)) "...") reason)]
+        [id result (str base suffix)]))))
+
+(defn- judge-planned
+  "a planned run's row by its mode: a QuickJS test's by its asserts, else test262's judge"
+  [id mode neg ntype out]
+  (if (= mode "quickjs") (judge-quickjs id out) (judge-run id neg ntype out)))
+
+(defn- classes-of [path]
+  (let [cs (read-string (slurp-text path))]
+    (vec (for [c cs] (assoc c :match (let [m (:match c)] (if (sequential? m) (vec m) [m])))))))
+
+(defn- class-of [classes [_ result reason]]
+  (when (not= result :pass)
+    (some (fn [c] (when (some #(re-find % (str reason)) (:match c)) (:id c))) classes)))
+
+(defn- eval-controls
+  "the controls' rows [ID HELD? REASON] (test/js/controls-eval.txt: `ID SUBJECT MODE [ARG]`; a `_control/` line must judge
+  :fail, a `_check/` line :pass): self (the subject's own judgment), positive (its outcome judged as a positive run's), meta OTHER
+  (judged against OTHER's metadata), type TYPE (judged with that negative type), strict and no-include FILE (its own run, the
+  file run strict or without that include, judged against the subject's metadata), shared PRIOR (its run in the realm PRIOR's
+  run left), assert-changed (a QuickJS test's copy whose first assert expects another value, its own run, judged by its
+  asserts)"
+  [path plan outs ctl-outs]
+  (for [^String l (lines-of path)]
+    (let [[id subject mode arg] (vec (.split (str/trim l) " +"))
+          want (if (.startsWith ^String id "_check/") :pass :fail)
+          meta (plan subject)
+          [_ _ _ pmode _ neg ntype] meta
+          [_ verdict reason]
+          (cond (nil? meta) [id :none "no such run"]
+                :else
+                (case mode
+                  "self" (judge-planned subject pmode neg ntype (outs subject))
+                  "positive" (judge-run subject "" "" (outs subject))
+                  "meta" (let [[_ _ _ _ _ n2 t2] (plan arg)] (judge-run subject n2 t2 (outs subject)))
+                  "type" (judge-run subject neg arg (outs subject))
+                  ("strict" "no-include" "shared") (judge-run subject neg ntype (ctl-outs id))
+                  "assert-changed" (judge-planned subject pmode neg ntype (ctl-outs id))
+                  [id :none (str "unknown mode " mode)]))]
+      [id (= verdict want) (str subject " " mode (when arg (str " " arg)) " judged " (name verdict)
+                               (when (seq reason) (str ": " reason)) ", must " (name want))])))
+
+(defn- eval-record-text [rows excluded included]
+  (str ";; The eval level's record (doc/js/SPEC.md §11.7.3; JS4.2b, queue 663): one row a run, [ID RESULT REASON], judged by\n"
+       ";; arbace.js.check by the test's own metadata (test262's flags, includes and negative:) and jsi's outcome; own:NAME jsi's run\n"
+       ";; cases (test/js/jsi/run/, their output written from ECMA-262). ID test262:PATH the sloppy run or a flagged file's only run,\n"
+       ";; test262-strict:PATH a both-mode file's strict run, quickjs:tests/FILE a QuickJS test judged by its own asserts (a failure\n"
+       ";; naming the test function its exception left through). :skip a run planned and not run (a later milestone's feature).\n"
+       ";; Every row not :pass is in a class of test/js/divergences-eval.edn. Written by `bin/jsi check --record`. Read with the\n"
+       ";; Clojure reader.\n"
+       ";; (verdict own)\n"
+       ";; (directories test/language " (str/join "" (for [d (str/split (str/trim (or included "")) #" +") :when (seq d)] (str "test/" d " "))) "test/js/jsi/run quickjs/tests)\n"
+       (let [ex (remove empty? (str/split (str/trim (or excluded "")) #" +"))]
+         (if (seq ex) (str ";; (excluded " (str/join " " (map #(str "test/language/" %) ex)) ")\n") ""))
+       "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
+
+(defn eval-check [work controls-path classes-path record-path mode excluded & [included]]
+  (let [plan (into {} (for [r (tsv-rows (str work "/plan.tsv"))] [(first r) r]))
+        outs (into {} (for [r (tsv-rows (str work "/out.tsv"))] [(first r) (subvec r 1)]))
+        ctl-outs (into {} (for [r (tsv-rows (str work "/ctl-out.tsv"))] [(first r) (subvec r 1)]))
+        own (for [[id res reason] (tsv-rows (str work "/own.tsv"))] [id (keyword res) (or reason "")])
+        rows (vec (sort-by first
+                           (concat own
+                                   (for [[id [_ kind _ mode _ neg ntype reason]] plan]
+                                     (if (= kind "skip") [id :skip reason] (judge-planned id mode neg ntype (outs id)))))))
+        classes (classes-of classes-path)
+        unclassed (vec (for [r rows :when (and (not= :pass (second r)) (nil? (class-of classes r)))] r))
+        stray (remove plan (keys outs))
+        ctl (vec (eval-controls controls-path plan outs ctl-outs))
+        ctl-bad (remove second ctl)
+        nctl (count (filter #(.startsWith ^String (first %) "_control/") ctl))
+        ok (and (empty? unclassed) (empty? stray) (empty? ctl-bad) (pos? nctl))
+        by-class (frequencies (for [r rows :when (not= :pass (second r))] (class-of classes r)))
+        summary {:rows (count rows) :pass (count (filter #(= :pass (second %)) rows))
+                 :fail (count (filter #(= :fail (second %)) rows)) :skip (count (filter #(= :skip (second %)) rows))
+                 :classes (into (sorted-map) (for [[k v] by-class] [(or k :none) v]))
+                 :controls (count ctl) :controls-held (count (filter second ctl))}
+        text (eval-record-text rows excluded included)]
+    (spit-text (str work "/results.edn") text)
+    (doseq [r (take 40 unclassed)] (println (str "jsi check: UNCLASSED " (first r) " " (name (second r)) ": " (nth r 2))))
+    (when (> (count unclassed) 40) (println (str "jsi check: ... " (count unclassed) " rows unclassed")))
+    (doseq [id (take 10 stray)] (println (str "jsi check: an outcome of no planned run: " id)))
+    (doseq [[id held reason] ctl] (println (str "jsi check: " (if held "held" "BROKEN") " " id ": " reason)))
+    (println (str "jsi check: " (pr-str summary)))
+    (cond (= mode "only") (System/exit (if (and (empty? stray)) 0 1))
+          (= mode "essential")
+          ;; the essential subset (WORK/essential.txt, its IDs): a row each, every one :pass and equal to the record's
+          (let [want (into {} (map (juxt first identity) (read-string (slurp-text record-path))))
+                got (into {} (map (juxt first identity) rows))
+                ids (vec (for [^String l (str/split-lines (slurp-text (str work "/essential.txt"))) :when (not= "" l)] l))
+                missing (remove got ids)
+                not-pass (remove #(= :pass (second %)) rows)
+                differ (for [r rows :when (not= r (want (first r)))] r)]
+            (doseq [id (take 20 missing)] (println (str "jsi check: essential ID with no row: " id)))
+            (doseq [r (take 20 not-pass)] (println (str "jsi check: essential row not passing: " (pr-str r))))
+            (doseq [r (take 20 differ)]
+              (println (str "jsi check: essential row differs from the record: " (pr-str (want (first r))) " now " (pr-str r))))
+            (println (str "jsi check: essential " (count ids) " IDs, " (count rows) " rows, " (count not-pass) " not passing, "
+                          (count differ) " differing from the record"))
+            (System/exit (if (and ok (empty? missing) (empty? not-pass) (empty? differ)) 0 1)))
+          (= mode "record")
+          (if ok
+            (do (spit-text record-path text) (println (str "jsi check: recorded " record-path)))
+            (do (println "jsi check: not recorded: the check fails") (System/exit 1)))
+          (not ok) (System/exit 1)
+          (not (.exists (java.io.File. ^String record-path)))
+          (do (println (str "jsi check: no record " record-path " (--record writes it)")) (System/exit 1))
+          :else
+          (let [want (read-string (slurp-text record-path))]
+            (when (not= want rows)
+              (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))
+                    ds (for [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))] id)]
+                (doseq [id (take 40 ds)]
+                  (println (str "jsi check: differs from the record: " (pr-str (w id)) " now " (pr-str (g id)))))
+                (println (str "jsi check: " (count ds) " rows differ from the record")))
+              (System/exit 1))))
+    (System/exit 0)))
+
+(defn -main [verb & args]
+  (case verb
+    "selfcheck" (apply selfcheck args)
+    "eval" (apply eval-check args)
+    (do (println (str "arbace.js.check: unknown verb " verb)) (System/exit 2))))

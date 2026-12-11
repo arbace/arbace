@@ -1,0 +1,240 @@
+(ns arbace.js.cases
+  "The machine's cases' shape check (doc/js/SPEC.md §11.6, §11.7.5; JS4.2b): rt's Go forms (go/arbace/js/rt/*.ae) read as data with
+  the Clojure reader and every op's case held to the shape §11.6 states against the op table (test/js/dialect.edn), so that the
+  emitter (JS9) can inline a case without touching it. Verbs (bin/lib/jsi/lower.bash, joined to lower-check):
+
+    check TABLE RT                    the rules below over RT's forms; a line a problem, none: `arbace.js.cases: N cases, the shape
+                                      holds`
+    controls TABLE RT CONTROLS OUT    the negative controls (test/js/controls-cases.txt: `ID OP MODE`): the forms perturbed in
+                                      memory, each _control/ line must fail the check, each _check/ line hold; a line each in OUT,
+                                      ID<TAB>ok|bad<TAB>WHAT
+
+  The rules: every op of the table has one case, a top-level `op_NAME` (NAME the op's name less `js.`, `-` as `_`) of rt's `ops_*`
+  files, and every `op_` function there is an op's case; its parameters are `*Agent`, `*Frame`, then `*static_NAME` exactly when
+  rt has `make_static_NAME` (one parameter, `*ir.Op`; its result `static_NAME`), then a `Value` an operand (the table's count; a
+  `[]Value` after them when the op is variadic), then a `Region` a region (one `[]Region` when its regions repeat), nothing else;
+  its results: two `Value`s for an op of two results; for one, `Value` or `Value, Ctl` (and that when it has regions); for none,
+  none or `Ctl` (and `Ctl` when it has regions); the node table (nodes.ae's `nodes[ir.C] = B(make_static_NAME, op_NAME)`, C the
+  op's constant in ir's table, go/arbace/js/ir/table.ae beside RT) has one node an op, naming its case and its statics'
+  maker exactly when rt has it; a case's body holds no function literal and no `recover`, writes no package variable and reads
+  none but the immutable sentinels (`hole`, `keyLength`, `EmptyString`, `NaN`, `inf` and the well-known symbols): its state is
+  the agent's and the frame's; a case that calls `ag.Throw` itself is an op with the `:throws` trait (a throw through a callee
+  is not seen: the trait's other half is the machine's, which tests the register after every `:throws` op)."
+  (:require [arbace.string :as str] [arbace.walk :as walk]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- read-forms [^String path] (read-string (str "[" (slurp-text path) "\n]")))
+
+(defn- subforms [x] (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) x))
+
+(defn- head? [f sym] (and (seq? f) (= sym (first f))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; rt's forms
+
+(defn read-rt
+  "RT's forms: {:files {NAME [FORM ...]}}, NAME a file's base name (ops_oper.ae)"
+  [^String rt]
+  (let [fs (sort-by #(.getName ^java.io.File %)
+                    (filter #(.endsWith (.getName ^java.io.File %) ".ae") (.listFiles (java.io.File. rt))))]
+    (when (empty? fs) (throw (ex-info (str "no forms in " rt) {})))
+    {:files (into (sorted-map) (for [^java.io.File f fs] [(.getName f) (read-forms (.getPath f))]))}))
+
+(defn- type-text ^String [t] (when t (pr-str t)))
+
+(defn- func-sig
+  "a go/func form's name, parameters' types (texts) and results' types (texts)"
+  [f]
+  (let [nm (second f)
+        params (first (filter vector? (drop 2 f)))
+        after (rest (drop-while #(not (identical? % params)) f))
+        results (if (= :results (first after)) (mapv type-text (second after))
+                    (if-let [t (:tag (meta params))] [(type-text t)] []))]
+    {:name nm :params (mapv #(type-text (:tag (meta %))) params) :results results
+     :body (if (= :results (first after)) (drop 2 after) after)}))
+
+(defn- funcs [rt pred]
+  (into {} (for [[file forms] (:files rt) f forms
+                 :when (and (head? f 'go/func) (symbol? (second f)) (pred file (name (second f))))]
+             [(name (second f)) (assoc (func-sig f) :file file :form f)])))
+
+(defn- package-vars [rt]
+  (set (for [[_ forms] (:files rt) f forms :when (head? f 'go/var)
+             n (let [x (second f)] (if (symbol? x) [x] (for [v (rest f) :when (vector? v)] (first v))))
+             :when (and (symbol? n) (not= '_ n))]
+         n)))
+
+(def ^:private sentinels
+  (into #{'hole 'keyLength 'EmptyString 'NaN 'inf 'WellKnownSymbols}
+        (map symbol ["SymAsyncIterator" "SymHasInstance" "SymIsConcatSpreadable" "SymIterator" "SymMatch" "SymMatchAll"
+                     "SymReplace" "SymSearch" "SymSpecies" "SymSplit" "SymToPrimitive" "SymToStringTag" "SymUnscopables"])))
+
+(defn- nodes-of
+  "the node table's lines: [C BUILDER [ARG ...]] from `(aset nodes ir/C (BUILDER ARG ...))`"
+  [rt]
+  (vec (for [[_ forms] (:files rt) f (subforms forms)
+             :when (and (head? f 'aset) (= 'nodes (second f)) (seq? (nth f 3 nil)))]
+         (let [[_ _ c call] f] [(name c) (name (first call)) (mapv #(name %) (rest call))]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the rules
+
+(defn- op-key ^String [op] (str/replace (subs (name (:name op)) 3) "-" "_"))
+
+(defn- ir-consts
+  "ir's table (RT's sibling ir/table.ae): an op's name (js.block) to its constant (BlockOp), from its entries
+  `KEY: {Name: \"js.x\", ...}`, as forms [KEY (lit _ :Name \"js.x\" ...)]"
+  [^String rt]
+  (let [forms (read-forms (.getPath (java.io.File. (.getParentFile (.getAbsoluteFile (java.io.File. rt))) "ir/table.ae")))]
+    (into {} (for [s (subforms forms) :when (vector? s) :let [[a b] s]
+                   :when (and (symbol? a) (head? b 'lit) (= :Name (nth b 2 nil)) (string? (nth b 3 nil)))]
+               [(symbol (nth b 3)) (name a)]))))
+
+(defn- case-problems [op cs maker vars]
+  (let [k (op-key op) nm (str "op_" k)
+        regs (:regions op) nreg (count regs)
+        want-params (vec (concat ["(* Agent)" "(* Frame)"]
+                                 (when maker [(str "(* static_" k ")")])
+                                 (repeat (:operands op) "Value")
+                                 (when (:variadic op) ["(slice Value)"])
+                                 (if (:repeat op) ["(slice Region)"] (repeat nreg "Region"))))
+        results-ok (case (long (:results op))
+                     2 (= (:results cs) ["Value" "Value"])
+                     1 (if (pos? nreg) (= (:results cs) ["Value" "Ctl"]) (contains? #{["Value"] ["Value" "Ctl"]} (:results cs)))
+                     0 (if (pos? nreg) (= (:results cs) ["Ctl"]) (contains? #{[] ["Ctl"]} (:results cs))))
+        body (subforms (:body cs))
+        syms (set (filter symbol? body))
+        writes (set (for [f body :when (and (seq? f) (contains? '#{set! aset} (first f)))
+                          :let [t (second f)] :when (and (symbol? t) (vars t))] t))
+        reads (remove sentinels (filter vars syms))
+        throws? (some #(and (head? % '.Throw) (= 'ag (second %))) body)]
+    (cond-> []
+      (not= want-params (:params cs))
+      (conj (str nm ": its parameters are " (pr-str (:params cs)) ", the shape's " (pr-str want-params)))
+      (not results-ok)
+      (conj (str nm ": its results " (pr-str (:results cs)) " do not fit " (:name op) "'s " (:results op) " result(s)"
+                 (when (pos? nreg) (str " and " nreg " region(s)"))))
+      (some #(head? % 'fn) body) (conj (str nm ": a function literal in its body"))
+      (contains? syms 'recover) (conj (str nm ": recover in its body"))
+      (seq writes) (conj (str nm ": writes the package variable(s) " (str/join " " (sort writes))))
+      (seq reads) (conj (str nm ": reads the package variable(s) " (str/join " " (sort (set reads)))))
+      (and throws? (not (some #{:throws} (:traits op))))
+      (conj (str nm ": calls ag.Throw and " (:name op) " has no :throws trait")))))
+
+(defn problems
+  "every problem of RT's cases against TABLE (the dialect's ops, as test/js/dialect.edn holds them); CONSTS ir's constants"
+  [ops consts rt]
+  (let [camel (fn [k] (get consts (symbol (str "js." (str/replace k "_" "-"))) (str "?" k)))
+        cases (funcs rt (fn [file n] (and (.startsWith ^String file "ops_") (.startsWith ^String n "op_"))))
+        makers (funcs rt (fn [_ n] (.startsWith ^String n "make_static_")))
+        vars (package-vars rt)
+        nodes (nodes-of rt)
+        by-c (group-by first nodes)
+        keys (set (map op-key ops))]
+    (vec (concat
+          (for [op ops
+                :let [k (op-key op) cs (get cases (str "op_" k)) maker (get makers (str "make_static_" k))]
+                p (cond
+                    (nil? cs) [(str (:name op) ": no case op_" k " in rt's ops_* files")]
+                    :else
+                    (concat
+                     (case-problems op cs maker vars)
+                     (when maker
+                       (cond-> []
+                         (not= ["(* ir/Op)"] (:params maker))
+                         (conj (str "make_static_" k ": its parameters are " (pr-str (:params maker)) ", the shape's [\"(* ir/Op)\"]"))
+                         (not= [(str "static_" k)] (:results maker))
+                         (conj (str "make_static_" k ": its result is " (pr-str (:results maker)) ", the shape's static_" k))))
+                     (let [ns (get by-c (camel k))
+                           want (vec (concat (when maker [(str "make_static_" k)]) [(str "op_" k)]))]
+                       (cond (empty? ns) [(str (:name op) ": no node nodes[ir." (camel k) "]")]
+                             (next ns) [(str (:name op) ": " (count ns) " nodes nodes[ir." (camel k) "]")]
+                             (not= want (nth (first ns) 2))
+                             [(str "nodes[ir." (camel k) "] = " (second (first ns)) (pr-str (nth (first ns) 2))
+                                   ", the shape's " (pr-str want))]))))]
+            p)
+          (for [n (sort (keys cases)) :when (not (keys (subs n 3)))] (str n ": no op of the table"))
+          (for [[c _ args] nodes :when (not (some #(= c (camel %)) keys))] (str "nodes[ir." c "] " args ": no op of the table"))))))
+
+(defn- table-ops [^String path]
+  (let [t (read-string (slurp-text path))]
+    (when-not (= (count (:ops t)) (:count t)) (throw (ex-info "the table's :count is not its ops' count" {})))
+    (:ops t)))
+
+(defn check [table rt]
+  (let [ops (table-ops table) ps (problems ops (ir-consts rt) (read-rt rt))]
+    (doseq [p ps] (println (str "arbace.js.cases: " p)))
+    (if (seq ps)
+      (do (println (str "arbace.js.cases: " (count ps) " problem(s) in " (count ops) " cases")) (System/exit 1))
+      (println (str "arbace.js.cases: " (count ops) " cases, the shape holds")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls
+
+(defn- edit-func
+  "RT with the go/func named N replaced by (F form)"
+  [rt n f]
+  (update rt :files
+          (fn [files] (into (sorted-map)
+                            (for [[file forms] files]
+                              [file (mapv #(if (and (head? % 'go/func) (= n (name (second %)))) (f %) %) forms)])))))
+
+(defn- perturb [rt ^String op ^String mode]
+  (let [k (str/replace (subs op 3) "-" "_") n (str "op_" k)]
+    (case mode
+      "self" rt
+      ;; a parameter more: a Value after the last
+      "extra-param" (edit-func rt n (fn [f] (map #(if (vector? %) (with-meta (conj % (with-meta 'extra {:tag 'Value})) (meta %)) %) f)))
+      ;; its results changed: one Value (no results or one), or one Value more (several)
+      "extra-result" (edit-func rt n (fn [f] (let [r? (some #{:results} f)]
+                                               (map-indexed (fn [i x] (cond (and r? (vector? x) (= :results (nth f (dec i) nil))) (conj x 'Value)
+                                                                            (and (not r?) (vector? x)) (vary-meta x assoc :tag 'Value)
+                                                                            :else x))
+                                                            f))))
+      ;; its node dropped from the table
+      "drop-node" (update rt :files
+                          (fn [files] (into (sorted-map)
+                                            (for [[file forms] files]
+                                              [file (if (= file "nodes.ae")
+                                                      (walk/postwalk
+                                                       #(if (and (head? % 'aset) (= 'nodes (second %)) (seq? (nth % 3 nil))
+                                                                 (= (symbol n) (last (nth % 3))))
+                                                          '(drop) %)
+                                                       forms)
+                                                      forms)]))))
+      ;; a package variable written in its body
+      "write-var" (edit-func rt n (fn [f] (concat f [(list 'set! 'standardGlobals 'nil)])))
+      ;; a function literal in its body
+      "closure" (edit-func rt n (fn [f] (concat f [(list 'fn [] nil)])))
+      (throw (ex-info (str "no mode " mode) {})))))
+
+(defn controls [table rt controls-path out]
+  (let [ops (table-ops table) consts (ir-consts rt) base (read-rt rt)
+        lines (for [^String l (str/split-lines (slurp-text controls-path))
+                    :let [l (str/trim l)] :when (and (not= "" l) (not (.startsWith l "#")))]
+                (vec (.split l "\\s+")))
+        failed (volatile! 0) b (StringBuilder.)]
+    (doseq [[id op mode] lines]
+      (let [ps (problems ops consts (perturb base op mode))
+            must-fail (.startsWith ^String id "_control/")
+            ok (if must-fail (seq ps) (empty? ps))]
+        (when-not ok (vswap! failed inc))
+        (.append b (str id "\t" (if ok "ok" "bad") "\t"
+                        (if (seq ps) (str "fails: " (str/replace (first ps) #"[\t\n]" " ")) "holds") "\n"))))
+    (spit-text out (.toString b))
+    (println (str "arbace.js.cases controls: " (count lines) " lines, " @failed " not as they must be"))
+    (when (pos? @failed) (System/exit 1))))
+
+(defn -main [verb & args]
+  (case verb
+    "check" (apply check args)
+    "controls" (apply controls args)
+    (do (println (str "arbace.js.cases: unknown verb " verb)) (System/exit 2))))

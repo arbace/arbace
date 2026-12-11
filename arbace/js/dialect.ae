@@ -1,0 +1,466 @@
+(ns arbace.js.dialect
+  "The js dialect's reader, verifier and printer (doc/js/SPEC.md §11.2.4, §11.7.5; JS4.2a): a unit as `jsi lower` prints it, read
+  with the Clojure reader, verified against the op table (test/js/dialect.edn) and printed again in the same layout, so that the
+  lower check holds the two prints equal byte for byte. The verifier is Arbace's, not jsi's: the machine trusts lower, the check
+  does not. Verbs (bin/lib/jsi/lower.bash):
+
+    verify TABLE PRINTS OUT          PRINTS a jsi lower --batch output (each unit after a line ';; unit ID'): a line a unit in
+                                     OUT, ID<TAB>ok, or ID<TAB>fail<TAB>REASON (not well formed, a rule broken, or printed
+                                     again unequal)
+    inventory TABLE INVENTORY        the inventory (test/js/inventory.edn) complete against the table: every op once, every
+                                     axis given, its candidate core ops; nothing else
+    controls TABLE INVENTORY PRINTS CONTROLS OUT
+                                     the negative controls (test/js/controls-lower.txt): each _control/ line must fail, each
+                                     _check/ line must pass; a line each in OUT, NAME<TAB>ok|bad<TAB>WHAT
+
+  The rules (§11.2.4): the header names the goal, the strictness and the count of js.func forms, which follow it, each a
+  function's op at the top level and nowhere else; an op is (NAME [RESULT...] [OPERAND...] :attrs {...} :loc [S E] :regions
+  [...]), its keyed parts in that order and present only when not empty; its name is the table's, its operands (at least, when
+  variadic), results and regions as many as the table says (the region list repeated, for :repeat); its attributes' keys the
+  table's, of their kinds, the required present, a keyword one of its values; a region one block (block nil [ARG...] OP...), a
+  :statement or :value region with no argument, a :step one, a :handler one when its op's :catch is true, else no argument and no
+  op; a :value region ends with a terminator, js.result only there; a terminator only last in its block; the SSA values numbered
+  per function in definition order (results before the op's regions, a block's arguments before its ops), :regs of them, each
+  used where it is visible (defined before, in its block or a block around it); an :id unique in its function, a :target an
+  enclosing js.label, js.loop, js.for-in, js.for-of or js.switch of the function (a continue's a loop); a :func a function of the
+  unit whose :parent is the function that makes it, with as many :captures as it holds; slots below the function's :slots,
+  capture indices below its :captures."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- bad [& xs] (throw (ex-info (apply str xs) {::bad true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table
+
+(defn read-table
+  "test/js/dialect.edn as a map of op name (a symbol) to its signature"
+  [path]
+  (let [t (read-string (slurp-text path))]
+    (when-not (= (count (:ops t)) (:count t)) (bad "the table's :count is not its ops' count"))
+    (into {} (for [op (:ops t)]
+               [(:name op)
+                (assoc op
+                  :attr-order (mapv first (:attrs op))
+                  :attr-spec (into {} (for [[k kind req & one-of] (:attrs op)] [k {:kind kind :required req :one-of (set one-of)}]))
+                  :trait-set (set (:traits op)))]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading an op
+
+(defn- value-num
+  "the number of an SSA value's symbol %N"
+  [x]
+  (let [s (when (symbol? x) (name x))]
+    (if (and s (nil? (namespace x)) (> (count s) 1) (= \% (.charAt ^String s 0))
+             (every? #(Character/isDigit (char %)) (subs s 1))
+             (or (= 2 (count s)) (not= \0 (.charAt ^String s 1))))
+      (Long/parseLong (subs s 1))
+      (bad "not an SSA value: " (pr-str x)))))
+
+(defn- values [v what]
+  (when-not (vector? v) (bad what " not a vector"))
+  (mapv value-num v))
+
+(declare parse-op)
+
+(defn- parse-block [b]
+  (when-not (and (seq? b) (= 'block (first b)) (>= (count b) 3)) (bad "not a block: " (pr-str (take 2 b))))
+  (let [[_ label args & ops] b]
+    (when-not (nil? label) (bad "a block with a label"))
+    {:args (values args "a block's arguments") :ops (mapv parse-op ops)}))
+
+(defn- parse-region [r]
+  (when-not (and (seq? r) (= 'region (first r))) (bad "not a region"))
+  (when-not (= 2 (count r)) (bad "a region of " (dec (count r)) " blocks"))
+  (parse-block (second r)))
+
+(defn parse-op
+  "an op's form as {:name :res :args :attrs :loc :regions}; its keyed parts in their order, each present only when not empty"
+  [f]
+  (when-not (and (seq? f) (symbol? (first f)) (>= (count f) 3)) (bad "not an op: " (pr-str f)))
+  (let [[nm res args & kvs] f
+        op {:name nm :res (values res "results") :args (values args "operands")}]
+    (when (odd? (count kvs)) (bad nm ": its keyed parts not in pairs"))
+    (loop [op op kvs kvs order [:attrs :loc :regions]]
+      (if (empty? kvs)
+        op
+        (let [[k v & more] kvs
+              order' (drop-while #(not= % k) order)]
+          (when (empty? order') (bad nm ": the part " (pr-str k) " unknown or out of order"))
+          (case k
+            :attrs (do (when-not (and (map? v) (seq v)) (bad nm ": :attrs not a map with keys"))
+                       (recur (assoc op :attrs v) more (rest order')))
+            :loc (do (when-not (and (vector? v) (= 2 (count v)) (every? integer? v) (<= 0 (first v) (second v)))
+                       (bad nm ": :loc not a range"))
+                     (recur (assoc op :loc v) more (rest order')))
+            :regions (do (when-not (and (vector? v) (seq v)) (bad nm ": :regions not a vector of regions"))
+                         (recur (assoc op :regions (mapv parse-region v)) more (rest order')))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; verifying a unit
+
+(defn- check-kind
+  "an attribute's value against its kind; fs: the function's facts"
+  [nm k v {:keys [kind one-of]} fs]
+  (let [slot? #(and (integer? %) (< -1 % (:slots fs)))
+        str-or-nil? #(or (nil? %) (string? %))
+        ok (case kind
+             :int (integer? v)
+             :bool (boolean? v)
+             :string (string? v)
+             :keyword (and (keyword? v) (nil? (namespace v)) (or (empty? one-of) (contains? one-of (keyword (name v)))))
+             :strings (and (vector? v) (every? string? v))
+             :nstrings (and (vector? v) (every? str-or-nil? v))
+             :ints (and (vector? v) (every? integer? v))
+             :value (or (double? v) (string? v) (boolean? v) (= v :undefined) (= v :null)
+                        (and (map? v) (= [:bigint] (keys v)) (string? (:bigint v))
+                             (re-matches #"0|[1-9][0-9]*" (:bigint v))))
+             :range (and (vector? v) (= 2 (count v)) (every? integer? v) (<= 0 (first v) (second v)))
+             :sym (string? v)
+             :slot (slot? v)
+             :slots (and (vector? v) (every? slot? v))
+             :capture (and (integer? v) (< -1 v (:captures fs)))
+             :captures (and (vector? v)
+                            (every? #(and (vector? %) (= 2 (count %))
+                                          (case (first %)
+                                            :cell (slot? (second %))
+                                            :captured (and (integer? (second %)) (< -1 (second %) (:captures fs)))
+                                            false))
+                                    v))
+             :id (and (integer? v) (>= v 0))
+             :target (integer? v)
+             (bad "the table's kind " (pr-str kind) " unknown"))]
+    (when-not ok (bad nm ": " (pr-str k) " " (pr-str v) " is not " (pr-str kind)))))
+
+(defn- terminator? [table op] (contains? (:trait-set (get table (:name op))) :terminator))
+
+(def ^:private target-ops '#{js.label js.loop js.for-in js.for-of js.switch})
+(def ^:private loop-ops '#{js.loop js.for-in js.for-of})
+
+(declare verify-op)
+
+(defn- verify-block
+  "a block's ops in order; vis the values visible; returns nothing (st: the function's state, a volatile map)"
+  [table unit fs st blk kind vis targets]
+  (let [ops (:ops blk)]
+    (when (and (= kind :value) (or (empty? ops) (not (terminator? table (peek ops)))))
+      (bad "a value region that does not end with a terminator" (when-let [o (peek ops)] (str " (" (:name o) ")"))))
+    (loop [i 0 vis (into vis (:args blk))]
+      (when (< i (count ops))
+        (let [op (nth ops i)
+              last? (= i (dec (count ops)))]
+          (when (and (terminator? table op) (not last?)) (bad (:name op) ": a terminator not last in its block"))
+          (when (and (= 'js.result (:name op)) (not (and last? (= kind :value)))) (bad "js.result outside a value region's end"))
+          (recur (inc i) (verify-op table unit fs st op vis targets)))))))
+
+(defn- verify-op
+  "an op against the table and the function's facts; returns the values visible after it"
+  [table unit fs st op vis targets]
+  (let [nm (:name op)
+        spec (or (get table nm) (bad "an op the table lacks: " nm))
+        attrs (:attrs op {})
+        nreg (count (:regions op))]
+    (when (= 'js.func nm) (bad "js.func nested in a function"))
+    ;; counts
+    (let [n (count (:args op)) want (:operands spec)]
+      (when-not (if (:variadic spec) (>= n want) (= n want)) (bad nm ": " n " operands, the table's " want)))
+    (when-not (= (count (:res op)) (:results spec)) (bad nm ": " (count (:res op)) " results, the table's " (:results spec)))
+    (let [rs (count (:regions spec))]
+      (when-not (if (:repeat spec) (zero? (mod nreg rs)) (= nreg rs)) (bad nm ": " nreg " regions, the table's " rs)))
+    ;; attributes
+    (doseq [[k v] attrs]
+      (let [as (or (get-in spec [:attr-spec k]) (bad nm ": the attribute " (pr-str k) " unknown"))]
+        (check-kind nm k v as fs)))
+    (doseq [[k {:keys [required]}] (:attr-spec spec)]
+      (when (and required (not (contains? attrs k))) (bad nm ": the attribute " (pr-str k) " missing")))
+    ;; uses
+    (doseq [a (:args op)] (when-not (contains? vis a) (bad nm ": %" a " used where it is not visible")))
+    ;; ids and targets
+    (when-let [id (:id attrs)]
+      (when (contains? (:ids @st) id) (bad nm ": the :id " id " twice"))
+      (vswap! st update :ids conj id))
+    (when-let [t (:target attrs)]
+      (let [ok (if (= 'js.continue nm) loop-ops target-ops)]
+        (when-not (some (fn [[k id]] (and (= id t) (contains? ok k))) targets)
+          (bad nm ": the :target " t " is no enclosing " (if (= 'js.continue nm) "loop" "target")))))
+    ;; functions
+    (when-let [sym (and (contains? '#{js.closure js.method js.class js.class-extends} nm) (:func attrs))]
+      (let [g (or (get unit sym) (bad nm ": :func " sym " is no function of the unit"))]
+        (when-not (= (:parent g) (:sym fs)) (bad nm ": :func " sym "'s :parent is " (:parent g) ", not " (:sym fs)))
+        (when-not (= (count (:captures attrs [])) (:captures g 0))
+          (bad nm ": " (count (:captures attrs [])) " captures for " sym "'s " (:captures g 0)))))
+    ;; the results, numbered before the regions
+    (doseq [r (:res op)]
+      (when-not (= r (:next @st)) (bad nm ": %" r " defined where %" (:next @st) " is next"))
+      (vswap! st update :next inc))
+    ;; the regions
+    (let [kinds (mapv second (:regions spec))
+          targets' (if (and (contains? target-ops nm) (contains? attrs :id)) (conj targets [nm (:id attrs)]) targets)]
+      (doseq [[i blk] (map-indexed vector (:regions op))]
+        (let [kind (nth kinds (mod i (count kinds)))
+              nargs (count (:args blk))]
+          (case kind
+            (:statement :value) (when-not (zero? nargs) (bad nm ": a " (name kind) " region with arguments"))
+            :step (when-not (= 1 nargs) (bad nm ": a step region with " nargs " arguments"))
+            :handler (if (:catch attrs)
+                       (when-not (= 1 nargs) (bad nm ": a handler with " nargs " arguments"))
+                       (when-not (and (zero? nargs) (empty? (:ops blk))) (bad nm ": a handler without :catch not empty"))))
+          (doseq [a (:args blk)]
+            (when-not (= a (:next @st)) (bad nm ": the block argument %" a " where %" (:next @st) " is next"))
+            (vswap! st update :next inc))
+          ;; the default clause's test region of a js.switch is empty
+          (if (and (= 'js.switch nm) (= i (* 2 (:default attrs -1))))
+            (when-not (and (zero? nargs) (empty? (:ops blk))) (bad nm ": the default clause's test region not empty"))
+            (verify-block table unit fs st blk kind vis targets')))))
+    (into vis (:res op))))
+
+(defn- verify-func [table unit f]
+  (let [a (:attrs f)
+        fs {:sym (:sym a) :slots (:slots a 0) :captures (:captures a 0)}
+        st (volatile! {:next 0 :ids #{}})]
+    (when-not (= 'js.func (:name f)) (bad "a top-level form that is not a js.func: " (:name f)))
+    (when-not (and (empty? (:res f)) (empty? (:args f))) (bad "js.func with results or operands"))
+    (let [spec (get table 'js.func)]
+      (doseq [[k v] a] (check-kind 'js.func k v (or (get-in spec [:attr-spec k]) (bad "js.func: the attribute " (pr-str k) " unknown")) fs))
+      (doseq [[k {:keys [required]}] (:attr-spec spec)]
+        (when (and required (not (contains? a k))) (bad "js.func: the attribute " (pr-str k) " missing")))
+      (when-not (= 1 (count (:regions f))) (bad "js.func with " (count (:regions f)) " regions")))
+    (verify-block table unit fs st (first (:regions f)) :statement #{} [])
+    (when-not (= (:next @st) (:regs a)) (bad (:sym a) ": " (:next @st) " values, :regs " (:regs a)))))
+
+(defn verify-unit
+  "a unit's forms (the header and its functions) verified; returns the parsed functions"
+  [table forms]
+  (let [[h & fs] forms]
+    (when-not (and (seq? h) (= 'js/ir (first h)) (= 2 (count h)) (map? (second h))) (bad "no (js/ir {...}) header"))
+    (let [m (second h)]
+      (when-not (= #{:goal :strict :funcs} (set (keys m))) (bad "the header's keys"))
+      (when-not (contains? #{:script :module :eval} (:goal m)) (bad "the header's :goal"))
+      (when-not (boolean? (:strict m)) (bad "the header's :strict"))
+      (when-not (= (:funcs m) (count fs)) (bad "the header's :funcs " (:funcs m) " for " (count fs) " functions")))
+    (let [ops (mapv parse-op fs)
+          unit (reduce (fn [u f]
+                         (let [s (get-in f [:attrs :sym])]
+                           (when-not (string? s) (bad "a js.func without :sym"))
+                           (when (contains? u s) (bad "the function " s " twice"))
+                           (assoc u s (:attrs f))))
+                       {} ops)]
+      (when-not (= "f0" (get-in (first ops) [:attrs :sym])) (bad "the unit's first function is not f0"))
+      (doseq [f ops] (verify-func table unit f))
+      ops)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; printing again
+
+(defn- write-str [^StringBuilder b ^String s]
+  (.append b \")
+  (dotimes [i (.length s)]
+    (let [c (.charAt s i) n (int c)]
+      (cond
+        (= c \") (.append b "\\\"")
+        (= c \\) (.append b "\\\\")
+        (= c \newline) (.append b "\\n")
+        (= c \tab) (.append b "\\t")
+        (= c \return) (.append b "\\r")
+        (and (>= n 0x20) (< n 0x7f)) (.append b c)
+        :else (let [h (str/upper-case (Integer/toHexString n))]
+                (.append b "\\u") (.append b (subs "0000" (count h))) (.append b h)))))
+  (.append b \"))
+
+(defn- write-val [^StringBuilder b v]
+  (cond
+    (nil? v) (.append b "nil")
+    (string? v) (write-str b v)
+    (double? v) (.append b (pr-str v))
+    (or (integer? v) (boolean? v) (keyword? v)) (.append b (str v))
+    (vector? v) (do (.append b \[)
+                    (doseq [[i x] (map-indexed vector v)] (when (pos? i) (.append b \space)) (write-val b x))
+                    (.append b \]))
+    (map? v) (do (.append b "{:bigint ") (write-str b (:bigint v)) (.append b \}))
+    :else (bad "an attribute value of no kind: " (pr-str v))))
+
+(defn- write-values [^StringBuilder b vs]
+  (.append b \[)
+  (doseq [[i v] (map-indexed vector vs)] (when (pos? i) (.append b \space)) (.append b \%) (.append b (str v)))
+  (.append b \]))
+
+(defn- indent ^String [n] (apply str (repeat n \space)))
+
+(defn- write-op [^StringBuilder b table op n]
+  (let [nm (:name op) spec (get table nm) attrs (:attrs op)]
+    (.append b \() (.append b (str nm)) (.append b \space)
+    (write-values b (:res op)) (.append b \space) (write-values b (:args op))
+    (when attrs
+      (.append b " :attrs {")
+      (let [ks (filter #(contains? attrs %) (:attr-order spec))]
+        (when-not (= (count ks) (count attrs)) (bad nm ": attributes the table lacks"))
+        (doseq [[i k] (map-indexed vector ks)]
+          (when (pos? i) (.append b \space))
+          (.append b (str k)) (.append b \space) (write-val b (get attrs k))))
+      (.append b \}))
+    (when-let [[s e] (:loc op)] (.append b " :loc [") (.append b (str s)) (.append b \space) (.append b (str e)) (.append b \]))
+    (when-let [rs (:regions op)]
+      (let [inner (if (= 'js.func nm) (+ n 4) (+ n 2))]
+        (if (= 'js.func nm)
+          (do (.append b \newline) (.append b (indent (+ n 2))) (.append b ":regions ["))
+          (.append b " :regions ["))
+        (doseq [[i blk] (map-indexed vector rs)]
+          (when (pos? i) (.append b \space))
+          (.append b "(region (block nil ") (write-values b (:args blk))
+          (doseq [x (:ops blk)] (.append b \newline) (.append b (indent inner)) (write-op b table x inner))
+          (.append b "))"))
+        (.append b \])))
+    (.append b \))))
+
+(defn print-unit
+  "a unit printed in jsi lower's layout"
+  ^String [table header ops]
+  (let [b (StringBuilder.) m (second header)]
+    (.append b "(js/ir {:goal ") (.append b (str (:goal m))) (.append b " :strict ") (.append b (str (:strict m)))
+    (.append b " :funcs ") (.append b (str (:funcs m))) (.append b "})\n")
+    (doseq [f ops] (write-op b table f 0) (.append b \newline))
+    (.toString b)))
+
+(defn judge-text
+  "a unit's print read, verified and printed again, equal to jsi's TEXT: nil when it holds, else the reason (SRC: the print
+  read in its place, for the controls)"
+  ([table text] (judge-text table text text))
+  ([table ^String text ^String src]
+   (try
+     (let [forms (read-string (str "[" src "\n]"))
+           ops (verify-unit table forms)
+           again (print-unit table (first forms) ops)]
+       (when-not (= again text)
+         (let [i (or (first (filter #(not= (.charAt text (int %)) (.charAt again (int %))) (range (min (count text) (count again)))))
+                     (min (count text) (count again)))]
+           (str "printed again unequal at character " i))))
+     (catch Exception e
+       (if (::bad (ex-data e))
+         (.getMessage e)
+         (str "not read: " (str/replace (str (.getMessage e)) #"\s+" " ")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the prints of a batch
+
+(defn units
+  "a jsi lower --batch output as [ID TEXT] pairs, in order"
+  [^String all]
+  (let [mark ";; unit "]
+    (loop [i (if (.startsWith all mark) 0 -1) out []]
+      (if (neg? i)
+        out
+        (let [eol (.indexOf all "\n" (int i))
+              id (subs all (+ i (count mark)) eol)
+              j (.indexOf all (str "\n" mark) (int eol))
+              text (if (neg? j) (subs all (inc eol)) (subs all (inc eol) (inc j)))]
+          (recur (if (neg? j) -1 (inc j)) (conj out [id text])))))))
+
+(defn verify [table-path prints out]
+  (let [table (read-table table-path)
+        b (StringBuilder.)
+        n (volatile! 0) bad-n (volatile! 0)]
+    (doseq [[id text] (units (slurp-text prints))]
+      (vswap! n inc)
+      (if-let [why (judge-text table text)]
+        (do (vswap! bad-n inc) (.append b (str id "\tfail\t" (str/replace why #"[\t\n]" " ") "\n")))
+        (.append b (str id "\tok\n"))))
+    (spit-text out (.toString b))
+    (println (str "arbace.js.dialect verify: " @n " units, " @bad-n " not holding"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the inventory
+
+(def axes [:evaluation :control :memory :typing :dispatch :modules :numerics :strings :concurrency])
+
+(defn inventory-problems
+  "the inventory (its map read) against the table: a problem a string, none when complete"
+  [table inv]
+  (let [ops (:ops inv)
+        names (map :name ops)]
+    (concat
+      (when-not (= axes (:axes inv)) ["the inventory's :axes are not doc/CORE-SURVEY.md §2's nine"])
+      (for [[n c] (frequencies names) :when (> c 1)] (str n " listed " c " times"))
+      (for [n (sort (map str (keys table))) :when (not (some #(= n (str %)) names))] (str n " missing"))
+      (for [n names :when (not (contains? table n))] (str n " is no op of the table"))
+      (for [op ops a axes :when (not (keyword? (get op a)))] (str (:name op) ": the axis " a " not given"))
+      (for [op ops :when (not (and (vector? (:core op)) (seq (:core op)) (every? symbol? (:core op))))]
+        (str (:name op) ": no candidate core op")))))
+
+(defn inventory [table-path inv-path]
+  (let [ps (inventory-problems (read-table table-path) (read-string (slurp-text inv-path)))]
+    (doseq [p ps] (println (str "arbace.js.dialect inventory: " p)))
+    (if (seq ps)
+      (System/exit 1)
+      (println "arbace.js.dialect inventory: complete"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the negative controls
+
+(defn- drop-operand
+  "the print with the first operand of the first op that has one dropped"
+  [^String text]
+  (let [m (re-find #"\((js\.[a-z-]+) \[[^\]]*\] \[(%[0-9]+)( ?)" text)]
+    (when-not m (bad "no op with an operand"))
+    (let [i (.indexOf text ^String (first m))]
+      (str (subs text 0 i) (str/replace-first (first m) (str (nth m 2) (nth m 3)) "") (subs text (+ i (count (first m))))))))
+
+(defn- rename-op [^String text]
+  (let [i (.indexOf text "(js.func ")
+        j (.indexOf text "(js." (int (inc i)))]
+    (when (neg? j) (bad "no op to rename"))
+    (let [k (.indexOf text " " (int j))]
+      (str (subs text 0 (inc j)) "js.no-such-op" (subs text k)))))
+
+(defn- perturb
+  "the print with its first :loc's end one more (a print the verifier takes, that is not jsi's)"
+  [^String text]
+  (let [m (re-find #":loc \[([0-9]+) ([0-9]+)\]" text)]
+    (when-not m (bad "no :loc to perturb"))
+    (str/replace-first text (first m) (str ":loc [" (nth m 1) " " (inc (Long/parseLong (nth m 2))) "]"))))
+
+(defn controls [table-path inv-path prints controls-path out]
+  (let [table (read-table table-path)
+        inv (read-string (slurp-text inv-path))
+        us (into {} (units (slurp-text prints)))
+        lines (remove #(or (str/blank? %) (.startsWith ^String % "#")) (str/split-lines (slurp-text controls-path)))
+        b (StringBuilder.)
+        failed (volatile! 0)]
+    (doseq [l lines]
+      (let [[nm id mode] (str/split (str/trim l) #"\s+")
+            control? (.startsWith ^String nm "_control/")
+            text (get us id)
+            verdict (fn [why] (if why [:fails why] [:holds nil]))
+            [v why] (try
+                      (when (and (nil? text) (not= mode "inventory-drop")) (bad "the run has no unit " id))
+                      (case mode
+                        "self" (verdict (judge-text table text))
+                        "drop-operand" (verdict (judge-text table (drop-operand text)))
+                        "rename-op" (verdict (judge-text table (rename-op text)))
+                        ;; the perturbed print verifies; judged against jsi's print it must differ
+                        "perturb" (verdict (judge-text table text (perturb text)))
+                        "inventory-drop" (verdict (first (inventory-problems
+                                                           table (update inv :ops (fn [ops] (vec (remove #(= (str (:name %)) id) ops)))))))
+                        (bad "an unknown mode " mode))
+                      (catch Exception e [:error (.getMessage e)]))
+            ok (if control? (= v :fails) (= v :holds))]
+        (when-not ok (vswap! failed inc))
+        (.append b (str nm "\t" (if ok "ok" "bad") "\t" (name v) (when why (str ": " (str/replace why #"[\t\n]" " "))) "\n"))))
+    (spit-text out (.toString b))
+    (println (str "arbace.js.dialect controls: " (count lines) " lines, " @failed " not as they must be"))
+    (when (pos? @failed) (System/exit 1))))
+
+(defn -main [verb & args]
+  (case verb
+    "verify" (apply verify args)
+    "inventory" (apply inventory args)
+    "controls" (apply controls args)
+    (do (println (str "arbace.js.dialect: unknown verb " verb)) (System/exit 2))))
