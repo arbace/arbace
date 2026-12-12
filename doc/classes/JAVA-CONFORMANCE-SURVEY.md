@@ -6337,3 +6337,11 @@ until a build proves this branch.
 - **Open point** (the coordinator, 2026-12-12: left as it is for now): world code that reflects on a program's private member
   without setAccessible is not checked at the compiled level, as at interp; the JDK checks the world class's own access and would
   refuse. Checking a world caller by its own access (verifyMemberAccess with the world's class) is the JDK's rule, a later decision.
+- **The proof** (2026-12-12): `go test arbace/jrt` passes (TestReflectCaller with the four tests before it); the compiled level of
+  the six tests t04863, t08196, t08197, t10323, t10706 and t11089 (`bin/java-check --levels compiled --list`, j2g on 090f94c1's
+  compiled namespaces, this branch's jrt) passes all six: t04863 as recorded, t08196, t08197, t10706 and t10323 (its whole stdout,
+  the JDK's 2,435 bytes) now passing, t11089 new and passing with its five refused accesses refused as the JDK refuses them.
+  Recorded by `--judge --record --partial`; the two pending classes `:compiled-world-reflection-caller` and
+  `:compiled-native-providers-order` removed from `test/java/divergences.edn`. Under AOT (b2j's route), window3's
+  `test/jvm/divergences-aot.edn` holds t10706 and t10323 in a class of the same cause, outside the JVM row's AOT cell (the Java
+  essential list); the window that merges this branch reruns aot-b2j's jls corpus alone and removes it.
