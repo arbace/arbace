@@ -775,6 +775,8 @@ by step (§0). §6 orders them.
   - *Recommended: (c).* (a) throws away 243,000 lines of tuned, judged machines at once. (b) is worth a one-day measurement (does
     goi run cf2g's output of C's essential corpus, and how fast?) because it is free if it works, but Go forms are too low to
     keep structure, provenance or the source's dynamic semantics, and goi pays Go's static checks on generated code.
+    What doc/FUTAMURA-SURVEY.md measured for (c), and why the core gains more from it than Clojure's compiler did: "Futamura's
+    lessons for the core" below (2026-12-12).
 - **CRS18 One compiler.**
   - (a) **Core → Go forms**: one emitter, replacing cf2g, Scheme's, Python's and Haskell's emitters and o2j progressively, gc
     below it.
@@ -782,7 +784,8 @@ by step (§0). §6 orders them.
   - (c) Core → machine code through the assembly crops' encoders and linker (the own back end).
   - *Recommended: (a) now, (c) as the ISA horizon.* (b) puts the JVM's model under every crop (§3.5) and pays j2g's
     whole-program cost (§1.6). j2g stays the translator of the Java forms' world (jrt, javac) until the managed dialect absorbs
-    Java (CR9).
+    Java (CR9). With staged definitions (CRS17 (c)), (c) is one more template per operation, not a third implementation:
+    "Futamura's lessons for the core" below.
 
 ### 4.6 Attachment, speed and space
 
@@ -933,3 +936,62 @@ protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the
   approximation. MLIR keeps its REAP row and its crops-score entry.
 - CRS3-CRS24 stay open, recommendations only. The refocus on the core comes after the crops and the kernel-demo, at the "great
   milestone" (the user's sequence, §1).
+
+## Futamura's lessons for the core (the user's request, 2026-12-12)
+
+The user asked whether the take-aways of Futamura's projections help the core's design, then asked for the answer to be
+recorded here. It is input to CRS17 and CRS18, not a decision: CRS3-CRS24 stay open, and the core's work comes after the great
+milestone (the user's sequence, §1). The evidence is doc/FUTAMURA-SURVEY.md's (October 2026, F1-F11 decided 2026-10-17; the
+sections "F3 and F4 measured together", "F5 as built", "F6 as built", "F7 as built"). Nothing new was measured for this section;
+a point that is expected rather than measured says so.
+
+### What Arbace already measured
+
+- **Most of the speed needed no partial evaluator.** It came from template-level changes to c2j's output and from
+  speculation, each checked by `bin/diffcheck` (F2):
+  - F3 and F4 together (arithmetic fast paths with Clojure's exact semantics, no initialization guards for the classes
+    initialized at start): `fib` 6.95 → 1.63 ms (4.26x), `loop-long` 13.31 → 3.90 ms (3.41x), the benchmarks' geometric
+    mean 1.68x;
+  - F5 (guarded direct linking of vars, a redefinition still seen by every caller): `fib` 1.48x;
+  - F6 (primitive fns' unboxed entries, speculative workers): `fib-prim` 1.51 → 0.36 ms (4.19x), `fib` 1.85x.
+- **Staged definitions worked where both halves compute the same thing in the same shape (F7, `defnode`).** Five node kinds,
+  each written once, generated both the evaluator's node and c2j's template:
+  - the emitted code stayed byte for byte the hand-written pair's;
+  - the evaluator inherited the compiler's fast paths (evaluated `fib` 1.81x, the evaluated geometric mean 14%, nothing slower);
+  - the shared text exposed a divergence between the halves no check had caught (the constants' identity, F7.4).
+- **Its limits were clear.** The machinery cost about 610 lines up front, against 8-16 lines a kind instead of the pair's
+  30-110 (it pays back after some 10 more kinds). Locals, the binding-time boundary itself, did not stage; storage and control
+  (`let`, `loop`, `fn`, `try`, frames) and speculation stayed per-half behind escapes, checked by F2 alone. Staging the Java
+  forms' pair (F8) has the second projection's shape (j2g would translate the interpreter's template) and stays a design study.
+  A self-applicable specializer (F1 (b)) is research with no production precedent for such a language.
+
+### Why the core gains more
+
+1. **The fixed cost is spread over every crop.** Today each crop keeps a hand-written pair of machines, an evaluator and an
+   emitter (goi and j2g, ci and cf2g, si, oi, pyi, hsi and the others: CRS17's 243,000 lines). In the core each operation is
+   defined once and generates the evaluator's node and the Go-forms template (CRS18 (a)) together, so the two cannot drift, and
+   F7's machinery is paid once for every crop instead of once for Clojure's compiler.
+2. **The own native back end becomes one more template set** (CRS18 (c); the user's long-term goal after the milestone, 12-11):
+   a third half generated from the same definitions, not a third implementation of every operation.
+3. **The core's chosen shape removes F7's worst obstacle** (expected, not measured). F7's locals did not stage because where a
+   local lives (frame slots, closed-over arrays, Java locals and fields) was each half's own decision. In the MLIR-shaped kernel
+   (CRS1 (c), CRS2 (b)) a value is an operation's SSA result, control lives in regions, and memory is explicit operations
+   (allocation, load, store), so a place is an ordinary operation with one definition. Frames and calling conventions remain a
+   back end's own, as they are in MLIR's lowerings.
+4. **Binding times become a rule of each operation, not an afterthought.** What is known when a node is made (types, a var's
+   linkage, a constant) and what only at run time should be explicit in each kernel operation's definition: F5 and F6 show that is
+   where the speed lies, and guards as explicit operations keep the REPL's redefinition semantics the same in both halves (F5's
+   rule, which Clojure's unguarded direct linking gives up).
+5. **One definition also finds bugs.** F7.4's divergence came to light only because the two halves became one text; with every
+   crop's semantics on one definition, a divergence between eval and AOT is found when the definition is written, not by a test
+   that happens to reach it.
+
+### What carries over unchanged
+
+- **Each crop's machine stays its oracle** (CRS17 (c)), judged case by case as `bin/diffcheck` judges the evaluator against c2j
+  today, until the core passes the crop's records; the per-half escapes (speculation, frames) are checked that way and no other.
+- **Generated halves are checked current**, as `bin/generated-check` (F7.3) checks `CompilerNodes.ae` in the essential gate.
+- **A new design needs no byte-identical constraint.** F7's awkwardest part, reproducing the hand-written order of constants and
+  temporaries, came from retrofitting existing code; a core defined fresh is judged by its records and the crops' oracles instead.
+- **The specializer stays research**, and the Java forms' pair (j2g and the interpreter) stays two implementations with F2's check
+  until the managed dialect absorbs Java (CR9).
