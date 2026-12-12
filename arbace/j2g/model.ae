@@ -830,14 +830,28 @@
 (def reflection-roots
   "Members of the world's classes listed in their member tables although not public (the user's decision of 2026-11-24,
   java-rows-1124's decision 2: a short list, as GraalVM's reflection metadata names what a closed world keeps for reflection):
-  class -> the names of its fields. jdk26u's tests read them with getDeclaredField and check their modifiers:
+  class -> the names of its fields, or :all. jdk26u's tests read them with getDeclaredField and check their modifiers:
   JceSecurity.isRestricted (javax/crypto/JceSecurity/FinalRestricted, t07910: private static final) and AbstractSaslImpl.logger
   (com/sun/security/sasl/util/CheckAccess, t07882: final); since java-krb-1126 (the user's decision of 2026-11-26: :foreign to
   build) sun.misc.Unsafe.theUnsafe, the field an application reads by getDeclaredField and setAccessible to have the classic
-  Unsafe (hotspot/jtreg/compiler/loopopts/FillArrayWithUnsafe, t03656), which GraalVM's reflection metadata names likewise."
+  Unsafe (hotspot/jtreg/compiler/loopopts/FillArrayWithUnsafe, t03656), which GraalVM's reflection metadata names likewise.
+  A class may map to :all, every field it declares: since providers-fix-1212 (2026-12-12) sun.security.jgss.GSSContextImpl,
+  whose protected copy constructor (jdk26u's GSSContextImpl.java, used by jdk.security.jgss's ExtendedGSSContextImpl, which
+  com.sun.security.jgss.Extender's wrap makes of every context GSSManagerImpl creates once the module is in the world) copies
+  each non-static field it declares by getDeclaredFields, Field.get and Field.set: the JDK's own reflection, without which the
+  wrapped context's fields stay null (t08196 MSOID, t08197 MechTokenMissing: gssManager null in acceptSecContext).
+  The same sweep (doc/go/JRT-NOTES.md, \"The providers since jdk-providers-1211\": the world's own code reading a world
+  class's non-public members by getDeclared*) added the two others that broke so: com.sun.management.GcInfo's builder and
+  extAttributes, which GcInfoCompositeData.toCompositeData and GarbageCollectionNotifInfoCompositeData read by Class.forName
+  and getDeclaredField (without them toCompositeData's NullPointerException on builder), and
+  jdk.internal.classfile.impl.verifier.VerificationType's fields, whose toString names its package-private constants by
+  getDeclaredFields (without them their hexadecimal codes)."
   {"javax/crypto/JceSecurity" #{"isRestricted"}
    "com/sun/security/sasl/util/AbstractSaslImpl" #{"logger"}
-   "sun/misc/Unsafe" #{"theUnsafe"}})
+   "sun/misc/Unsafe" #{"theUnsafe"}
+   "sun/security/jgss/GSSContextImpl" :all
+   "com/sun/management/GcInfo" #{"builder" "extAttributes"}
+   "jdk/internal/classfile/impl/verifier/VerificationType" :all})
 
 (def ^:dynamic *metadata-fields*
   "The fields a --program's native-image metadata registers for reflection (arbace.j2g.meta/data-metadata-fields:
@@ -848,7 +862,7 @@
   "Is field f of class n in reflection-roots, or registered for reflection by the program's metadata
   (*metadata-fields*)?"
   [n f]
-  (or (contains? (get reflection-roots n) (:name f))
+  (or (let [r (get reflection-roots n)] (or (= r :all) (contains? r (:name f))))
       (let [s (get *metadata-fields* n)]
         (or (= s :all) (contains? s (:name f))))))
 
