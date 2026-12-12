@@ -18,6 +18,10 @@ programs (228 classes; 182 on 2026-12-09), each compiled in its Java check's pac
 check does not run unpackaged). Only java-jls's entry changed: the java, bytecode-classes and jar entries and the largest methods
 are byte for byte the 2026-12-09 run's. The java-jls rows below are the new run's.
 
+2026-12-12: run again over the essential's pack `1ef0fa3c8a6e7ab5aa920f672109e7dbe859bdab58fbf3ca9299f80f7944076d` (branch `window3-1211`):
+java-jls is now test/java/jls's 35 programs (230 classes), every one under its Java check id (the 5 JB5s t09936-t09940,
+NativeProviders t10323 and ReflectedOwnFields t10706). Only java-jls's entry changed again; the java-jls rows below are this run's.
+
 ## What is counted, and how
 
 - **Types** come from an inference by verification categories that every method runs on its own: int, long, float, double,
@@ -61,7 +65,7 @@ Notation in the cells below: a/b means count/total; three numbers are p50/p99/ma
 |---|---:|---:|---|---:|---|---|---:|---|---|
 | java | 908 | 2,740 | 70: 908 | 0 | 0/0 | 166 (478/3,244, max 8) | 4 | 0/812 | javac 8 |
 | bytecode-classes | 24 | 74 | 49: 6, 50: 2, 52: 1, 70: 15 | 2 | 2/1 | 6 (9/70, max 2) | 0 | 0/22 | javac 3 |
-| java-jls | 228 | 2,356 | 70: 228 | 0 | 0/0 | 65 (168/520, max 8) | 0 | 0/188 | none |
+| java-jls | 230 | 2,366 | 70: 230 | 0 | 0/0 | 69 (182/585, max 8) | 0 | 0/190 | none |
 | **jar** | 5,781 | 24,565 | 70: 5,781 | 0 | 0/0 | **3,295 (15,985/33,489, max 39)** | **161** | 4/5,437 | javac 7, try-finally 6 |
 | jar: clojure-fn | 4,793 | 18,423 | 70 | 0 | 0/0 | 2,118 (13,741/23,091, max 39) | 136 | 0/4,793 | try-finally 6 |
 | jar: clojure-init | 65 | 278 | 70 | 0 | 0/0 | 50 (108/176, max 31) | 0 | 0/0 | none |
@@ -75,7 +79,7 @@ ranges/range starts inside a block/range ends inside a block.
 |---|---|---:|---:|---:|---|---|---|---|---|---|
 | java | 197/371/41/10/0/176/273 | 832 | 2 | 0 | 0/111 | 0/0/0 | 13/624/7,102 | 1/22/170 (2) | 1/12/2,003 | 62/38 |
 | bytecode-classes | 7/23/13/1/0/14/22 | 27 | 0 | 0 | 0/2 | 0/0/0 | 10/931/931 | 1/28/28 (0) | 1/16/16 | 3/3 |
-| java-jls | 55/130/17/1/0/76/119 | 3,231 | 4 | 1,228 | 0/30 | 0/0/0 | 15/592/2,450 | 1/10/54 (0) | 2/10/46 | 18/14 |
+| java-jls | 56/142/20/1/0/81/130 | 3,266 | 4 | 1,228 | 0/30 | 0/0/0 | 15/593/2,450 | 1/12/54 (0) | 2/11/46 | 21/17 |
 | **jar** | 441/637/464/33/0/321/465 | 4,330 | 0 | 2 | 0/599 | 0/0/26 | 13/1,197/29,096 | 1/41/412 (61) | 2/16/114 | 283/286 |
 | jar: clojure-fn | 245/371/298/22/0/155/273 | 4,042 | 0 | 0 | 0/0 | 0/0/24 | 10/641/10,541 | 1/44/412 (56) | 1/15/114 | 171/173 |
 | jar: clojure-init | 65/65/65/0/0/65/65 | 0 | 0 | 0 | 0/0 | 0/0/0 | 1,228/9,443/29,096 | 1/9/10 (0) | 0/0/0 | 0/0 |
@@ -84,18 +88,18 @@ ranges/range starts inside a block/range ends inside a block.
 
 ### Bootstraps, signature-polymorphic calls and names
 
-**invokedynamic.** All 8,420 sites in the four corpora use a bootstrap on the loader's known list:
+**invokedynamic.** All 8,455 sites in the four corpora use a bootstrap on the loader's known list:
 - jar: `KeywordInvokeSite.bootstrap` 3,334, `StringConcatFactory.makeConcatWithConstants` 939, `ReflectorCallSite.bootstrap` 48,
   `LambdaMetafactory.metafactory` 9;
 - java: concat 483, `metafactory` 311, `ObjectMethods.bootstrap` 27, `altMetafactory` 7, `SwitchBootstraps.typeSwitch` 4;
-- java-jls: `metafactory` 1,904, concat 1,257, `ObjectMethods` 57, `typeSwitch` 10, `altMetafactory` 3;
+- java-jls: `metafactory` 1,907, concat 1,289, `ObjectMethods` 57, `typeSwitch` 10, `altMetafactory` 3;
 - bytecode-classes: concat 10, `ObjectMethods` 9, `metafactory` 6, `typeSwitch` 2.
 
 **condy.** `ConstantBootstraps.primitiveClass` appears twice in java and twice in java-jls. java-jls also has
 `ConstantBootstraps.invoke` twice, which is the only bootstrap in the corpora that is not on the known list.
 
 **Signature-polymorphic calls.** The jar has two, both in its java-forms: `MethodHandle.invoke` and `invokeExact`. java-jls
-(since its 228 classes, below) has them in 1,228 methods: `MethodHandle.invoke` 3, `invokeExact` 23, and every one of VarHandle's
+(since its 228 classes, below; 230 since 2026-12-12) has them in 1,228 methods: `MethodHandle.invoke` 3, `invokeExact` 23, and every one of VarHandle's
 access modes (`get` 136, `set` 124, `compareAndSet` 74 ...: InvokeCombinators, RuntimeBootstraps, VarHandleKinds, VarHandleViews).
 `arbace/lang/Reflector.canAccess` is one of the two methods.
 
@@ -111,7 +115,7 @@ Each count below is one stack item at a counted point.
 |---|---|
 | jar | ref 20,105, array 2,969, int 2,418, uninit 1,216, null 138, long 134, uninit-this 9, double 2, float 1 |
 | java | int 381, ref 238, uninit 28, array 18, long 7, double 6, float 3 |
-| java-jls | ref 211, int 168, array 1, double 1 |
+| java-jls | ref 230, int 180, null 6, array 1, double 1 |
 | bytecode-classes | ref 7, int 3, retaddr 1 |
 
 ### The 20 largest methods by basic blocks (all corpora)
@@ -166,7 +170,7 @@ This section is a reading of the numbers above. It proposes an order; it does no
    - mostly references, then arrays, ints and uninitialized values.
 
    The source is Clojure's own shapes: `(if (seq x) ...)` compiles to `dup ifnull ... pop`, and branches are nested inside
-   argument lists. The javac corpora have far less of it (166 java methods, 65 java-jls methods, depth at most 8). The lifter's
+   argument lists. The javac corpora have far less of it (166 java methods, 69 java-jls methods, depth at most 8). The lifter's
    first data model therefore needs block-entry stack slots as typed variables, keyed by depth and type, beside the locals keyed
    by slot and type. It cannot be added after a locals-only version.
 3. **Exception ranges cut blocks almost everywhere**, so the dispatch's blocks must be split at range bounds.
