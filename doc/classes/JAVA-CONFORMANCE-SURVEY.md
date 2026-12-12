@@ -6279,3 +6279,24 @@ caused by `IOException` "No PC/SC library found on this system" (with `sun.secur
 exist", "Initialization failed" over dlopen's error). Where the library is present the JDK would load it and Arbace cannot: a
 present ELF object gets dlopen's form with "Arbace loads no native library (jrt: no JNI)". A test that needs a card reader or a
 PKCS#11 token stays n/a (`:smartcardio`; JCS97 (a)).
+
+### The three regressions and their causes (providers-fix-1212, 2026-12-12)
+
+Window3's gate build (`2ccb10d3ec85`, with jdk-providers-1211 merged) failed three interp rows that had passed before. The fix
+weakens no test and adds no class. The causes and the sweep are in doc/go/JRT-NOTES.md, "providers-fix-1212: the three
+regressions' causes, and the sweep".
+
+- **t05304** (jdk/java/security/Provider/DefaultProviderList): "SL cannot find provider" SunPCSC, JdkSASL, SunPKCS11.
+  `jdk/provides.txt` (`bin/jrt provides`, j2g's service registry) lacked the new modules' `provides java.security.Provider`
+  lines, so `ServiceLoader.load(Provider.class)` found eight of `Security.getProviders()`'s eleven. It is regenerated, and
+  `bin/generated-check` (the essential `generated` step) now checks it, with a negative control.
+- **t08196** (jdk/sun/security/jgss/spnego/MSOID) and **t08197** (MechTokenMissing): a NullPointerException in
+  `GSSContextImpl.acceptSecContext`. jdk.security.jgss's `Extender` wraps every context in `ExtendedGSSContextImpl`, whose
+  super constructor copies GSSContextImpl's fields by `getDeclaredFields` and `Field.set`. j2g's member table of the class listed
+  none of its private fields (0 on the build, 19 on the JDK), so `gssManager` stayed null. `arbace.j2g.model/reflection-roots`
+  now takes `:all` and lists GSSContextImpl. The sweep of the world's own `getDeclared*` added `com.sun.management.GcInfo`'s
+  `builder` and `extAttributes` (a GC notification's CompositeData threw a NullPointerException) and `VerificationType` (its
+  toString's constant names).
+- **`test/java/jls/ReflectedOwnFields.java`** (t10706) is the repro. It checks the three classes' fields, an initiator context's
+  state after the copy, and a GC notification's data, against the JDK's run on this host (`bin/java-check --record-ref --only
+  ReflectedOwnFields`: exit 0, stdout `92d83a7bd0ac674e`). On `2ccb10d3` it fails with `NoSuchFieldException: builder`.

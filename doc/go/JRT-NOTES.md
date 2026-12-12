@@ -3672,6 +3672,52 @@ object gets dlopen's form with "Arbace loads no native library (jrt: no JNI)" (A
 doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: jdk-providers-1211"). `test/java/jls/NativeProviders.java` checks each against
 the JDK's run on such a host, with a control each that reaches the provider's own code past the missing library.
 
+#### providers-fix-1212: the three regressions' causes, and the sweep
+
+(2026-12-12, branch `providers-fix-1212` from `window3-1211` `b6dce6786`.) Window3's gate build (`2ccb10d3ec85`) found three
+interp rows that passed before jdk-providers-1211 and failed after it. They have two root causes. Neither is in the providers'
+own code.
+
+- **t05304 (jdk/java/security/Provider/DefaultProviderList): jdk/provides.txt was stale.** j2g's service registry
+  (`arbace.j2g.meta`, `jdk/provides.txt`) takes the world's module `provides` from `bin/jrt provides`. The new modules' three
+  `provides java.security.Provider with ...` lines (SunPCSC, SunPKCS11, JdkSASL) were never generated into it, so
+  `ServiceLoader.load(Provider.class)` found eight of the eleven providers `Security.getProviders()` lists. No step ran `bin/jrt
+  provides --check`. Since this branch `bin/generated-check` (the essential `generated` step) does. Its negative control is the
+  file less its last provider line, which must compare stale.
+- **t08196 (MSOID) and t08197 (MechTokenMissing): the member table of GSSContextImpl.** With jdk.security.jgss in the world,
+  `com.sun.security.jgss.Extender` is the `JgssExtender`. `GSSManagerImpl.createContext` wraps every context into
+  `ExtendedGSSContextImpl`, whose constructor calls `GSSContextImpl(GSSContextImpl src)`. That constructor copies each non-static
+  field `GSSContextImpl.class.getDeclaredFields()` gives, with `Field.get` and `Field.set`. j2g's member tables list a world
+  class's public, serial (JCS167) and reflection-root fields only (`out/member-tables`). `GSSContextImpl` had none: 0 declared
+  fields on the build, 19 instance fields on the JDK. So the copy copied nothing, and `acceptSecContext` met a null `gssManager`.
+  `arbace.j2g.model/reflection-roots` (the user's short list of 2026-11-24) now takes `:all`, every field a class declares, and
+  lists `sun.security.jgss.GSSContextImpl`. Field.get and Field.set themselves were right: the fields were simply not in the table.
+
+The sweep: every `getDeclaredField(s)`, `getDeclaredMethod(s)` and `getDeclaredConstructor(s)` in the world's Java forms
+(`jdk/forms`, `jdk/javac/forms`, overlays and variants included). The question was which calls are the world's own code reading a
+world class's non-public members: the class itself, a class literal, or a constant `Class.forName`, not a class a caller passes.
+The pattern is rare (43 sites, 8 of that kind), so a list fits and no general rule is needed:
+
+| site | reads | state |
+|---|---|---|
+| `sun.security.jgss.GSSContextImpl.<init>(GSSContextImpl)` | its own fields | rooted (`:all`): t08196, t08197 |
+| `com.sun.management.internal.GcInfoCompositeData.toCompositeData`, `GarbageCollectionNotifInfoCompositeData` | `GcInfo.builder`, `extAttributes` (private) | rooted: without them `toCompositeData` threw a NullPointerException on `builder` (shown on `2ccb10d3`), reached by jrt's GC notifications (n-java-thresh) |
+| `jdk.internal.classfile.impl.verifier.VerificationType.toString` | its own static constants (package-private) | rooted (`:all`): without them a constant printed as its hexadecimal code, not its name |
+| `java.util.Random`'s static initializer | `seed` | already a variant (`overlay/jdk/variants/Random.ae`: `Unsafe.objectFieldOffset(Class, String)`) |
+| `java.net.HttpConnectSocketImpl`'s static initializer | `HttpURLConnection.http`, `doTunneling`, `NetworkClient.serverSocket` | already a variant (`overlay/jdk/variants/HttpConnectSocketImpl.ae`) |
+| `sun.net.www.protocol.http.NTLMAuthenticationProxy` | `NTLMAuthentication`'s methods | the class is not in the world: `Class.forName` fails, and the code catches it as the JDK does without NTLM |
+| `sun.nio.ch.DatagramChannelImpl$AbstractSelectableChannels` | `AbstractSelectableChannel.forEach` (a private **method**) | not rooted, because Linux never reaches it. The roots name fields and constructors, not methods. Its only caller is `repairSocket`, which `disconnect` calls when the local address after `disconnect(2)` is not the one before `connect` (an unbound channel is bound by `connect` first). Linux keeps it, so the workaround is macOS's. A probe of 30 cases (the default, INET and INET6 families; unbound, IPv4 and IPv6 loopback and both wildcards; IPv4 and IPv6 peers; each channel registered with a Selector, so `forEach` would have keys) gave the same lines on the JDK and on `2ccb10d3`. The 19 that connect keep their address and port, and none reaches `repairSocket`. No test of the corpora does either. On a host where it ran, the nested class's initializer would throw `InternalError` over `NoSuchMethodException`. A method root, or a variant of the nested class, would be the fix there |
+
+The other sites take the class from a caller and are outside the pattern: serialization (`ObjectStreamClass`, JCS167's serial
+members), `MethodHandles` and `DirectMethodHandle`, the atomic field updaters, annotations (`AnnotationType`,
+`AnnotationInvocationHandler`), `SerializedLambda`'s `$deserializeLambda$`, `StandardMBean`, and the factories that make a named
+class through its public constructor (`URL`, the SSL socket factories, `HttpServerProvider`, `FileSystems`, `ResourceBundle`,
+XSLTC's `Parser` (`reflection-root-ctors`), XML security's `JavaUtils`, javac's `SourceLauncher`). Also outside it: build tools'
+`PrintCharacterRanges`, whose `Character` methods are public, and `UnparseableExtension`, whose `NAME` is public.
+`test/java/jls/ReflectedOwnFields.java` (t10706) holds the three roots against the JDK's run on this host. It checks the classes'
+fields, an initiator context's state after the copy (isInitiator, the lifetime, the mechanism and the peer, which are not the
+fields' defaults), and a GC notification's data. On `2ccb10d3` it fails with `NoSuchFieldException: builder`.
+
 ## Amendments (accepted by the user 2026-10-10)
 
 Numbered SC (security). SC1-SC6 were accepted on 2026-10-10 and folded into J2G-SPEC (§16,
