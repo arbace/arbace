@@ -6328,12 +6328,12 @@ until a build proves this branch.
   The Go frames' walk is a function of the frames now (`goCaller`), so jrt's test `TestReflectCaller` checks it on frame names:
   the world's constructor with its try body, a world method, the program directly, Method.invoke of Field.get, Class.newInstance,
   the evaluator's direct call, the interpreter's frames.
-- **`test/java/jls/WorldReflectionCaller.java`** (t10707): the world's copy of an initiator context (GSSManager's createContext
+- **`test/java/jls/WorldReflectionCaller.java`** (t11089): the world's copy of an initiator context (GSSManager's createContext
   through Extender) next to the program's own reflective accesses, which must still be refused with IllegalAccessException: a
   private field of GSSContextImpl, another top-level class's private field directly and through `Method.invoke` of `Field.get`, its
   private constructor through `Class.newInstance`, its private method; a nestmate's and its own private fields, and the other's
-  made accessible, read. Its JDK reference is still to be recorded (`bin/java-check --record-ref --only WorldReflectionCaller`,
-  queued in the heavy lock when this was written); its id is then the next free one (t10707).
+  made accessible, read. Its JDK reference recorded 2026-12-12 (`bin/java-check --record-ref --only WorldReflectionCaller`: passes
+  on the JDK; the reference's other 4,879 lines byte for byte), its id t11089.
 - **Open point** (the coordinator, 2026-12-12: left as it is for now): world code that reflects on a program's private member
   without setAccessible is not checked at the compiled level, as at interp; the JDK checks the world class's own access and would
   refuse. Checking a world caller by its own access (verifyMemberAccess with the world's class) is the JDK's rule, a later decision.
