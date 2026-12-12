@@ -6334,3 +6334,6 @@ until a build proves this branch.
   private constructor through `Class.newInstance`, its private method; a nestmate's and its own private fields, and the other's
   made accessible, read. Its JDK reference is still to be recorded (`bin/java-check --record-ref --only WorldReflectionCaller`,
   queued in the heavy lock when this was written); its id is then the next free one (t10707).
+- **Open point** (the coordinator, 2026-12-12: left as it is for now): world code that reflects on a program's private member
+  without setAccessible is not checked at the compiled level, as at interp; the JDK checks the world class's own access and would
+  refuse. Checking a world caller by its own access (verifyMemberAccess with the world's class) is the JDK's rule, a later decision.
