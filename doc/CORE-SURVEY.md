@@ -647,7 +647,8 @@ by step (§0). §6 orders them.
   - *Recommended: (b).* It is what exists (§1.4) and what each side needs: the flat crops' records depend on addresses and layout
     being gcc's and clang's (CS9, CS120), the managed crops' on Go's GC. (a) is already true inside one address space but does not
     serve integer-pointer casts and assembly. (c) belongs to the ISA horizon (an own back end that can keep a collector's
-    invariants), not to the core's first stages.
+    invariants), not to the core's first stages. The two worlds explained, and the third options (one world, or lifetime and
+    capabilities as a second axis): "The memory worlds: managed, flat and a third" below (2026-12-12).
 
 ### 4.2 Interoperation
 
@@ -995,3 +996,68 @@ a point that is expected rather than measured says so.
   temporaries, came from retrofitting existing code; a core defined fresh is judged by its records and the crops' oracles instead.
 - **The specializer stays research**, and the Java forms' pair (j2g and the interpreter) stays two implementations with F2's check
   until the managed dialect absorbs Java (CR9).
+
+## The memory worlds: managed, flat and a third (input to CRS3, the user's request, 2026-12-12)
+
+The user asked what separates a managed crop from a flat one and whether there is a third option, then asked for the answer to be
+recorded here as input to CRS3. Nothing is decided: CRS3 stays open with (b) recommended. Nothing new was measured; the crops'
+facts are §2.3's and the records named below, and a point that is expected rather than measured says so.
+
+### The dividing question
+
+One question separates the worlds: **can a program see an address, and make a pointer out of an integer?**
+
+- **The managed world: no.** A value is an object a garbage collector owns. A reference is opaque: it can be compared and
+  followed, never computed or forged. Memory is reclaimed when nothing reaches the object, and the runtime chooses the layout.
+  In Arbace these objects are Go values on Go's heap, collected by Go's collector. Crops: Clojure, Java, Go, Python, Scheme,
+  OCaml, Haskell, and WebAssembly's GC types.
+- **The flat world: yes.** Memory is an array of bytes, a pointer is an integer, and an object is the bytes at an address with a
+  layout the program controls (struct layout, alignment, the ABI). Programs cast integers to pointers, do arithmetic on them and
+  free memory by hand. In Arbace: `crt`'s `Mem` (slabs, an 8 MiB stack, musl's `malloc`), emu's pages with their permissions for
+  the assembly crops, wai's linear memory. Crops: C, C++, LLVM IR, Rust, WebAssembly's linear memory, the assembly crops. Their
+  records depend on addresses and layouts being gcc's and clang's (CS9, CS120), which is why the flat world cannot simply live on
+  Go's heap.
+
+The split is per value, not strictly per crop: WebAssembly has both kinds of memory, Go reaches flat memory through `unsafe`, and
+Rust is flat memory with ownership checked by its front and erased before IR (§2.3).
+
+### The third options
+
+**One world instead of two.** These are CRS3's (a) and (c):
+
+- **Managed only** (CRS3 (a)): flat memory as managed byte arrays, a pointer a (block, offset) pair, as in GraalVM Sulong's
+  managed mode and CompCert's memory model. It fails on integer-to-pointer casts and on assembly.
+- **Flat only** (CRS3 (c)): managed objects allocated in flat memory under Arbace's own collector. This is how every native
+  runtime works, Go's own included; it belongs to the own back end's horizon (CRS18 (c)).
+
+**Lifetime as a second axis.** Who decides when memory dies is independent of whether addresses are visible:
+
+| lifetime decided by | addresses hidden | addresses visible |
+|---|---|---|
+| a tracing collector | Java, Clojure, Go's values, OCaml, Haskell | C with the Boehm-Demers-Weiser collector; Go's own runtime over its heap |
+| reference counts | CPython, Swift, Lean 4, Koka | C++'s `shared_ptr`, Objective-C's ARC |
+| scopes or regions | MLKit (region inference for Standard ML) | arenas; Cyclone's regions |
+| the type system | none found: uniqueness and linear types (Clean, Linear Haskell) restrict use, memory stays collected | Rust's ownership |
+| the program | none | C, C++'s `new` and `delete`, LLVM IR, assembly |
+
+**Capabilities, the one middle point on the address axis.** Addresses are visible and arithmetic is allowed, but a pointer
+cannot be forged from an integer: CHERI's hardware capabilities, and in software C's provenance model (ISO/IEC TS 6010), where a
+pointer is an address with the provenance of the allocation it came from.
+
+### What it suggests for CRS3
+
+- **Two worlds stay right** (CRS3 (b)). The crops' records answer the address question yes or no, and capabilities do not change
+  that: a third world would serve no crop's records.
+- **Lifetime as an attribute of the managed world's allocation operations, not a world.** The concrete case: CPython frees an
+  object by reference count at a precise moment, and pyi, whose objects Go's collector owns, cannot match it.
+  `test/python/divergences.edn` records it: `:finalization` (`__del__`, weak references and ResourceWarning at reference
+  counting's moment, n/a by the user's ruling of 2026-11-23) and `:coroutines` (n/a, 2026-11-26). Reference counting with
+  uniqueness (Koka's Perceus, Lean 4's counting with in-place reuse) as a per-allocation discipline inside the managed world would
+  serve those (expected, not measured), and would let a persistent collection be updated in place when nothing else shares it, a
+  gain for Clojure's data too (expected, not measured). The collector stays the default; counting would be opt-in per crop.
+- **Capabilities as a checking mode of the flat world, not a world.** Provenance carried beside each pointer would let the flat
+  machines report a use outside its allocation as undefined behaviour instead of reading the neighbour's bytes; the addresses
+  the records hold stay gcc's and clang's.
+- **Ownership stays a front's check and a printer's attribute** (CRS3's own words), as it is today for Rust.
+- **The boundary keeps CRS6's rule.** Handles across the worlds (CRS6 (a)) already have pyi's precedent: the C API's reference
+  counts are C's alone, with a proxy per live object (`test/python/divergences.edn`, 244-3 (a), the user 2026-11-09).
