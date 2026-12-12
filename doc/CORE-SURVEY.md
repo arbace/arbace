@@ -1044,6 +1044,29 @@ Rust is flat memory with ownership checked by its front and erased before IR (§
 cannot be forged from an integer: CHERI's hardware capabilities, and in software C's provenance model (ISO/IEC TS 6010), where a
 pointer is an address with the provenance of the allocation it came from.
 
+### Where MLIR stands
+
+MLIR has no memory model of its own: each dialect brings its own, and the standard dialects cover the flat world and not the
+managed one (§3.1). Checked at the pinned llvm-project 23.1.5 (the MLIR crop's tree, `mlir/include/mlir/Dialect/...`):
+
+| dialect | the address | lifetime decided by | on the axes |
+|---|---|---|---|
+| `tensor` | none: a tensor is a value without identity | the compiler: bufferization gives it memory later and bufferizes an operand in place when its analysis finds no conflict (`Bufferization/Transforms/Passes.td`) | a fourth kind, more hidden than a managed object: no identity at all |
+| `memref` | behind a descriptor (allocated and aligned pointers, offset, sizes, strides), exposed on request (`memref.extract_aligned_pointer_as_index`, `MemRefOps.td`) | the program (`alloc`, `dealloc`), a scope (`alloca`, `memref.alloca_scope`), or a pass (`ownership-based-buffer-deallocation`, the `dealloc`s inserted by an ownership analysis) | the capability point in shape, a pointer that carries its bounds, but unenforced: an out-of-bounds subview at run time is undefined (`MemRefOps.td`), unless the opt-in `generate-runtime-verification` pass inserts the checks (`Transforms/Passes.td`, `MemRef/Transforms/RuntimeOpVerification.cpp`) |
+| `llvm` | visible: `ptrtoint`, `inttoptr`, `getelementptr` | the program | flat, as LLVM IR is |
+| managed objects | none upstream | none | no dialect for objects, collection, closures or dynamic types; the `llvm` dialect's function carries only LLVM IR's collector name (`llvm.func`'s `garbageCollector`, `LLVMOps.td`), the hook for LLVM's own GC support below it. Mojo, built on MLIR, chose ownership over a collector (**to verify**) |
+
+So MLIR spells lifetime as operations and passes (manual, scoped, inferred by an ownership analysis, decided by the compiler for
+tensors), not as a world: the shape of this section's suggestion below.
+
+**Arbace's MLIR crop** (doc/mlir/MLIRI.md §2): mliri keeps every memref and every tensor as a strided view over a `*Buffer` on
+Go's heap, so the crop lives in the managed world. `!llvm.ptr` and `llvm.getelementptr` move within a buffer by its elements; a
+pointer made from an integer finds its buffer because the buffers are registered by address, the addresses mliri's own
+deterministic ones (`base@`, 64-byte steps), not the host's. That is CRS3 (a), one managed world with pointers as (buffer, offset)
+pairs, in miniature, and its bounds are enforced: a load or store out of its memref stops the run with status 1 where MLIR leaves
+it undefined. It serves MLIR because MLIR's tests never depend on gcc's or clang's addresses; C's records do, which is why the same
+route cannot serve the C, C++, Rust and LLVM crops.
+
 ### What it suggests for CRS3
 
 - **Two worlds stay right** (CRS3 (b)). The crops' records answer the address question yes or no, and capabilities do not change
@@ -1059,5 +1082,8 @@ pointer is an address with the provenance of the allocation it came from.
   machines report a use outside its allocation as undefined behaviour instead of reading the neighbour's bytes; the addresses
   the records hold stay gcc's and clang's.
 - **Ownership stays a front's check and a printer's attribute** (CRS3's own words), as it is today for Rust.
+- **The managed world's dialect is Arbace's own to define.** The kernel borrows MLIR's shape (CRS1 (c), CRS2 (b)), and with it
+  can take the flat world's dialects, tensors as values without identity, and memref's descriptor as the model of CRS3 (b)'s
+  managed view of a flat region; objects, collection, closures and dynamic types have no MLIR counterpart.
 - **The boundary keeps CRS6's rule.** Handles across the worlds (CRS6 (a)) already have pyi's precedent: the C API's reference
   counts are C's alone, with a proxy per live object (`test/python/divergences.edn`, 244-3 (a), the user 2026-11-09).
