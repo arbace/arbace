@@ -101,6 +101,10 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **The box** (parked 2026-10-26): `go/arbace/crt` uses `syscall.Access` and `Stat_t`, which TamaGo lacks.
 - **The macOS UI** and **the iOS app** ([IOS-REPL-SURVEY.md](IOS-REPL-SURVEY.md)): parked 2026-10-26.
 - **No new crops** beyond MLIR, class files and JavaScript for a while (the user, 2026-12-08).
+- **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans: no survey or work before the user says so):
+  **Swift** for its role in desktop UI (the parked macOS UI and iOS app); **Lean 4** for its proofs (its reference counting with
+  in-place reuse is also one of doc/CORE-SURVEY.md's lifetime examples); **Mojo** for its possible value in heterogeneous AI
+  infrastructure (built on MLIR, which is already a crop).
 
 ## History (pointers)
 
