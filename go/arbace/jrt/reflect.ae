@@ -512,43 +512,70 @@ run time's).\n"
            (strings/HasPrefix n "sun.") (strings/HasPrefix n "com.sun.") (strings/HasPrefix n "arbace.")
            (strings/HasPrefix n "clojure."))))
 
+(go/func reflectionAPIClass
+  "reflectionAPIClass: whether the class of binary name n is the reflection API's own (java.lang.Class,
+java.lang.reflect.*), whose jrt methods make the reflective call reflectCaller looks behind: Method.invoke,
+Constructor.newInstance, Field's accessors, Class.newInstance, InvocationHandler.invokeDefault.\n"
+  ^bool [^string n]
+  (or (== n "java.lang.Class") (strings/HasPrefix n "java.lang.reflect.")))
+
 (go/func reflectCaller
   "reflectCaller: the class of the program's code that made the reflective call the calling jrt
-method implements, or nil (the run time's or the JDK's code, an evaluated fn, unknown). The first Go
-frame outside jrt says: the interpreter's (an interpreted class's call, through a reflective call of
-the interpreter's own when the program reflects on reflection) asks the Java frames (stackFrames, the
-interpreted ones among them), a compiled class's is its class.\n"
+method implements, or nil (the run time's or the JDK's code, an evaluated fn, unknown). The Go frames
+say (goCaller); the interpreter's (an interpreted class's call, through a reflective call of the
+interpreter's own when the program reflects on reflection) asks the Java frames (stackFrames, the
+interpreted ones among them).\n"
   ^{:tag (* Class)} []
   (let [pcs (make (slice uintptr) 32)
         n (runtime/Callers 2 pcs)
         frames (runtime/CallersFrames (subslice pcs _ n))
-        walk false
-        ^{:tag (* Class)} c nil]
+        ^{:tag (slice runtime/Frame)} fs nil]
     (while true
-      (let [(values fr more) (.Next frames)
-            fn (.-Function fr)]
-        (cond
-          (strings/HasPrefix fn "arbace/jrt.") (do)
-          ;; the evaluator's direct call of the method (Evaluator.invokeDirect, java-speed-1124: the
-          ;; interpreter's hinted calls of compiled code, Method.invoke's among them): its caller's
-          ;; frames say (java-tail2-1126; it had answered nil, no check: TestReflectionHierarchy, t07688)
-          (isDirectInvoke fn) (do)
-          (or (isInterpInternal fn) (isInterpEntry fn)) (do (set! walk true) (break))
-          :else
-          (let [f (frameOf fr)]
-            (when (and (not (.-elide f)) (!= (.-cls f) "") (programClassName (.-cls f)))
-              (set! c (ForName (.-cls f))))
-            (break)))
+      (let [(values fr more) (.Next frames)]
+        (set! fs (append fs fr))
         (when (not more)
           (break))))
-    (when (not walk)
-      (return c))
+    (let [(values c walk) (goCaller fs)]
+      (when (not walk)
+        (return c)))
     (range [_ f (stackFrames (rawFrames (callersAll 1)) (evalTrace) (goiTrace) (interpFrames (interpTrace)) true)]
       (cond
         (or (.-refl f) (.-hidden f)) (do)
         (or (== (.-k f) nil) (not (programClassName (.-cls f)))) (return nil)
         :else (return (.-k f))))
     nil))
+
+(go/func goCaller
+  "goCaller: reflectCaller's walk of the Go frames fs (innermost first, from the reflective call's
+own): the class of the first Java frame past jrt's own, when it is the program's (else nil), or walk
+when that frame is the interpreter's. Passed: the evaluator's direct call of a method
+(Evaluator.invokeDirect, java-speed-1124: the interpreter's hinted calls of compiled code, Method.invoke's
+among them; java-tail2-1126: it had answered nil, no check, TestReflectionHierarchy t07688), and in jrt's
+Go package jrt's own functions (elided, no class), the reflection API's methods (reflectionAPIClass) and
+the run time's classes j2g put there (arbace.*, clojure.*). jrt's package also holds the world's
+translated classes (j2g's output for the JDK): such a frame is the caller as Reflection.getCallerClass
+names it, the world's own, not checked (compiled-caller-1212: sun.security.jgss.GSSContextImpl's copy
+constructor copies its own private fields by Field.get and set; a walk past it had named the program's
+class that created the context, t08196).\n"
+  [^{:tag (slice runtime/Frame)} fs] :results [^{:tag (* Class)} c ^bool walk]
+  (range [_ fr fs]
+    (let [fn (.-Function fr)]
+      (cond
+        (isDirectInvoke fn) (do)
+        (strings/HasPrefix fn "arbace/jrt.")
+        (let [f (frameOf fr)]
+          (when (and (not (.-elide f)) (!= (.-cls f) "") (not (reflectionAPIClass (.-cls f)))
+                     (not (strings/HasPrefix (.-cls f) "arbace.")) (not (strings/HasPrefix (.-cls f) "clojure.")))
+            (when (programClassName (.-cls f))
+              (set! c (ForName (.-cls f))))
+            (return)))
+        (or (isInterpInternal fn) (isInterpEntry fn)) (do (set! walk true) (return))
+        :else
+        (let [f (frameOf fr)]
+          (when (and (not (.-elide f)) (!= (.-cls f) "") (programClassName (.-cls f)))
+            (set! c (ForName (.-cls f))))
+          (return)))))
+  (return))
 
 (go/func classFilePublic
   "classFilePublic: whether class c is public in its class file's access flags (Reflection's

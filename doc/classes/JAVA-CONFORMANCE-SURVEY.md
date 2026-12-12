@@ -6300,3 +6300,48 @@ regressions' causes, and the sweep".
 - **`test/java/jls/ReflectedOwnFields.java`** (t10706) is the repro. It checks the three classes' fields, an initiator context's
   state after the copy, and a GC notification's data, against the JDK's run on this host (`bin/java-check --record-ref --only
   ReflectedOwnFields`: exit 0, stdout `92d83a7bd0ac674e`). On `2ccb10d3` it fails with `NoSuchFieldException: builder`.
+
+## As built: compiled-caller-1212, the world's own reflection at the compiled level (2026-12-12; branch `compiled-caller-1212`, from window3-1211 `9ffd1fa7a`)
+
+Window3's compiled level on the gate build `090f94c1` failed t08196 (jdk/sun/security/jgss/spnego/MSOID), t08197
+(MechTokenMissing) and t10706 (`test/java/jls/ReflectedOwnFields.java`) with "IllegalAccessException: class tNNNNN.X cannot
+access a member of class sun.security.jgss.GSSContextImpl with modifiers private", and t10323 (`NativeProviders`) printed the
+same exception at its GSSAPI client's line (its line 22; the provider order of its first line was not the cause). Interp passed
+all four. The classes `:compiled-world-reflection-caller` and `:compiled-native-providers-order` (window3, `9ffd1fa7a`) hold them
+until a build proves this branch.
+
+- **The cause.** j2g translates the world's JDK classes into jrt's own Go package (`arbace/jrt`, `GSSContextImpl`'s copy
+  constructor as `arbace/jrt.(*GSSContextImpl).Ctor_GSSContextImpl`, its try body `.func1`), and `reflectCaller` (jrt's
+  reflect.ae) passed every `arbace/jrt.` frame as jrt's own implementation of the reflective call. The walk from
+  `Field.set` went past GSSContextImpl's constructor, ExtendedGSSContextImpl's, Extender's and GSSManagerImpl's frames to the
+  first frame outside jrt, the test's `main`, and checked the test class's access to GSSContextImpl's private fields. The
+  JDK's `Reflection.getCallerClass` names GSSContextImpl, which may. Interp was right by another path: the interpreter's
+  frames make the walk ask `stackFrames`, whose first Java frame, GSSContextImpl's, is the JDK's (no check). The fault was
+  latent until providers-fix-1212's `:all` reflection root gave GSSContextImpl its private fields (before, the copy loop saw
+  none and reflected on nothing).
+- **The fix** (reflect.ae, `goCaller`, `reflectionAPIClass`): in jrt's package a frame is passed only when it is jrt's own (an
+  elided frame or none of a class), the reflection API's (`java.lang.Class`, `java.lang.reflect.*`: Method.invoke,
+  Constructor.newInstance, Field's accessors, Class.newInstance, InvocationHandler.invokeDefault) or the run time's (`arbace.*`,
+  `clojure.*`); a frame of any other class there is the caller, as Reflection.getCallerClass gives it: the world's, not checked,
+  as the interpreted path already decided. The evaluator's direct call (`isDirectInvoke`) is tested first. The program's own
+  calls are checked as before: its frames are outside jrt's package, and the walk to them passes only the reflection API's.
+  The Go frames' walk is a function of the frames now (`goCaller`), so jrt's test `TestReflectCaller` checks it on frame names:
+  the world's constructor with its try body, a world method, the program directly, Method.invoke of Field.get, Class.newInstance,
+  the evaluator's direct call, the interpreter's frames.
+- **`test/java/jls/WorldReflectionCaller.java`** (t11089): the world's copy of an initiator context (GSSManager's createContext
+  through Extender) next to the program's own reflective accesses, which must still be refused with IllegalAccessException: a
+  private field of GSSContextImpl, another top-level class's private field directly and through `Method.invoke` of `Field.get`, its
+  private constructor through `Class.newInstance`, its private method; a nestmate's and its own private fields, and the other's
+  made accessible, read. Its JDK reference recorded 2026-12-12 (`bin/java-check --record-ref --only WorldReflectionCaller`: passes
+  on the JDK; the reference's other 4,879 lines byte for byte), its id t11089.
+- **Open point** (the coordinator, 2026-12-12: left as it is for now): world code that reflects on a program's private member
+  without setAccessible is not checked at the compiled level, as at interp; the JDK checks the world class's own access and would
+  refuse. Checking a world caller by its own access (verifyMemberAccess with the world's class) is the JDK's rule, a later decision.
+- **The proof** (2026-12-12): `go test arbace/jrt` passes (TestReflectCaller with the four tests before it); the compiled level of
+  the six tests t04863, t08196, t08197, t10323, t10706 and t11089 (`bin/java-check --levels compiled --list`, j2g on 090f94c1's
+  compiled namespaces, this branch's jrt) passes all six: t04863 as recorded, t08196, t08197, t10706 and t10323 (its whole stdout,
+  the JDK's 2,435 bytes) now passing, t11089 new and passing with its five refused accesses refused as the JDK refuses them.
+  Recorded by `--judge --record --partial`; the two pending classes `:compiled-world-reflection-caller` and
+  `:compiled-native-providers-order` removed from `test/java/divergences.edn`. Under AOT (b2j's route), window3's
+  `test/jvm/divergences-aot.edn` holds t10706 and t10323 in a class of the same cause, outside the JVM row's AOT cell (the Java
+  essential list); the window that merges this branch reruns aot-b2j's jls corpus alone and removes it.
