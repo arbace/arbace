@@ -116,31 +116,10 @@
 #                                      error's exit status, for each of $ARBACE_GO_ARCHES; on
 #                                      amd64 the REPL under rlwrap on a pseudo-terminal
 #                                      (test/arbace-go-rlwrap.py)
-#        bin/arbace-go --build --box   the box (B1b, doc/go/BOX-NOTES.md, S1): the same program
-#                                      (j2g's output and the image of prepared namespaces of the
-#                                      last --build, made first when missing) built for TamaGo,
-#                                      GOOS=tamago, with the board of box/, into
-#                                      target/arbace-go/box-<arch>/arbace.elf, and the launcher
-#                                      (box/'s arbace/box/cmd/arbace-box, a linux program) with
-#                                      the image appended, target/arbace-go/box-<arch>/arbace-box,
-#                                      for $ARBACE_BOX_ARCHES (default amd64)
-#        bin/arbace-go --smoke --box   the box's smoke test (bin/box-smoke) on /dev/kvm, on 4 and 1
-#                                      vCPUs, for the host's architecture (arm64: bin/box-arm64-vm
-#                                      smoke)
-#        bin/arbace-go --box [ARG...]  run the box's launcher (built first when missing)
 # Environment:
 #   ARBACE_GO_ARCH    the architecture run (default amd64)
 #   ARBACE_GO_ARCHES  the architectures built and smoke-tested (default amd64,arm64)
-#   ARBACE_GO_SYMBOLS 1: keep the executables' symbol table and DWARF (stripped by default),
-#                     and the box guest's whole symbol table (cut to the monitor's symbols by
-#                     default: tools/elfsyms)
-#   ARBACE_BOX_ARCHES the box's architectures built (default amd64; arm64 runs on KVM/arm64, in the
-#                     aarch64 VM here (bin/box-arm64-vm), or Hypervisor.framework: S4)
-#   ARBACE_BOX_GO     the box guest's own Go (amd64, arm64): forms (default), TamaGo's std and goos
-#                     module printed from tamago/ (bin/tamago-vendor print, into
-#                     target/arbace-go/tamago); orig, the toolchain's tree and Go's module cache
-#   ARBACE_BOX_*      the launcher's settings (box/go/arbace/box/cmd/arbace_box/main.ae: CPUS,
-#                     WATCHDOG, STATS, IMAGE, ...)
+#   ARBACE_GO_SYMBOLS 1: keep the executables' symbol table and DWARF (stripped by default)
 #   ARBACE_PATH       directories (separated by :) where RT.load finds namespaces after the
 #                     sources embedded in the executable (the JVM's class path)
 #   ARBACE_AOT        1 (default): the namespaces compiled into the program (standalone S6,
@@ -190,7 +169,6 @@ go_env() { # go_env ARCH [GOOS]
 
 . "$root/bin/lib/version.bash"
 . "$root/bin/lib/javac-key.bash"
-. "$root/bin/lib/box-overlay.bash"
 . "$root/bin/lib/program.bash" # the base, the linker's flags, j2g and build-go calls (RPS97 (b))
 . "$root/bin/lib/gate-cache.bash" # arbace_gate_cache: the gate's builds, ARBACE_GATE_EXES/KEY20
 . "$root/bin/lib/go-build.bash" # the compile's memory policy (go_build_policy; doc/go/BUILD.md, "The build in bounded steps")
@@ -1075,9 +1053,9 @@ run_for() { # run_for SECONDS ARCH ARG...: run, killed after SECONDS (status 124
   timeout "$s" "${exec_cmd[@]}" "$@"
 }
 
-# store_checks: bin/lib/store-checks.bash (shared with bin/box-smoke)
+# store_checks: bin/lib/store-checks.bash
 . "$root/bin/lib/store-checks.bash"
-# tls_checks, tls_server: bin/lib/tls-checks.bash (shared with bin/box-smoke)
+# tls_checks, tls_server: bin/lib/tls-checks.bash
 . "$root/bin/lib/tls-checks.bash"
 
 smoke() {
@@ -1304,7 +1282,7 @@ gate_rest_key() {
 # changed; with the compiled namespaces (aot/, aot.key) and j2g's program (j2g/: the executable
 # is a G1 of the fixpoint, built by stage 0 from the sources gate_key hashes). A hit takes seconds; a miss two Go-hosted builds. Prints where they are
 # gate_made DIR: DIR is a directory gate_miss made: a key file holding a gate key (64 hex), version.edn and amd64/
-# (other tools keep a file named key in their work directories: bin/diffcheck's, the box VM's ssh key)
+# (other tools keep a file named key in their work directories: bin/diffcheck's)
 gate_made() {
   [[ $(cat "$1/key" 2>"$discard") =~ ^[0-9a-f]{64}$ ]] && [ -f "$1/version.edn" ] && [ -d "$1/amd64" ]
 }
@@ -1566,109 +1544,6 @@ fixpoint() {
   return $status
 }
 
-# ---------------------------------------------------------------------------------------
-# The box (B1b; doc/go/BOX-NOTES.md, S1)
-
-box_arches=${ARBACE_BOX_ARCHES:-amd64}
-# the guest's own Go (B1b S6, doc/go/BOX-NOTES.md): forms (the default), TamaGo's std and goos
-# module printed from tamago/ (bin/tamago-vendor print), or orig, the toolchain's tree and Go's
-# module cache, from which the forms were converted (the two give the same image but for its
-# build ID: bin/tamago-vendor check)
-box_go=${ARBACE_BOX_GO:-forms}
-# a box guest's link (arbace.build.go/tamago-ldflags): text at 0x201000, 4 KiB segments,
-# the symbol table kept (the monitor reads it), DWARF dropped
-box_ldflags="-T 0x201000 -R 0x1000 -w"
-# the symbols the monitor reads (vmm: the vectors, the other vCPUs' entry, a TamaGo image's
-# mark): the guest's symbol table is cut to them (tools/elfsyms; doc/go/BOX-NOTES.md, S2,
-# BX11), unless ARBACE_GO_SYMBOLS=1
-box_symbols="whim_vectors whim_apentry runtime/goos.RamStart"
-
-# box_key: what the box's guest is built from, beside box/: j2g's program (the image's types)
-# and the image of prepared namespaces it embeds (R6: the image is valid for the same program)
-box_key() {
-  local main=$dir/j2g/prog/go/arbace/cmd/arbace
-  cat "$main/image_types.ae" "$main/image.bin" | sha256sum | cut -c1-64
-}
-
-# box_build: the guest image and the launcher for each of $box_arches, from the last --build's
-# j2g output and image (a --build for the host's architecture first, when there is none)
-box_build() {
-  local main=$dir/j2g/prog/go/arbace/cmd/arbace overlay ovl0 a t0 v goroot goos go
-  if [ ! -s "$main/image.bin" ] || [ ! -x "$dir/$(host_arch)/arbace" ]; then
-    echo "== no image of prepared namespaces: --build for $(host_arch) first" >&2
-    arches=$(host_arch) build || return 1
-  fi
-  ovl0=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
-  if [ "$box_go" = forms ]; then
-    # the guest's own Go from its forms (B1b S6): tamago/ printed into $dir/tamago, a GOROOT
-    # (std) and TamaGo's goos module, with jrt's runtime overlay for that GOROOT
-    (cd "$root" && bin/tamago-vendor print "$dir/tamago") || return 1
-  fi
-  v=$(arbace_version "$root") || return 1
-  for a in ${box_arches//,/ }; do
-    mkdir -p "$dir/box-$a"
-    t0=$(date +%s)
-    # tamago/ holds tamago/amd64's and tamago/arm64's Go (S6; BX63): one printing serves both
-    goroot=${ARBACE_GOROOT:-/root/tamago-go} overlay=$ovl0 goos=() go=orig
-    if [ "$box_go" = forms ]; then
-      goroot=$dir/tamago/goroot overlay=$dir/tamago/overlay.json goos=(--goos-dir "$dir/tamago/goos") go=forms
-    fi
-    # and the guests' file system patched (overlay/go/syscall.ae; BX95, doc/go/BOX-NOTES.md, S7)
-    box_overlay "$overlay" "$goroot" "$dir/box-overlay-$a.json" || return 1
-    overlay=$dir/box-overlay-$a.json
-    echo "== bin/build-go --goos tamago $a (the guest; its Go: $go)" >&2
-    (cd "$root" && ARBACE_GOROOT=$goroot bin/build-go --goos tamago ${goos[@]+"${goos[@]}"} --root "$root/box" --root "$root/x509roots" --line-file \
-       --arch "$a" --work "$dir/work-box-$a" -o "$dir/box-$a/arbace.elf" --overlay "$overlay" "$dir/j2g/prog") \
-       > "$dir/build-box-$a.log" 2>&1 \
-      || { grep -v '^==' "$dir/build-box-$a.log" | tail -20 >&2; echo "arbace-go: box $a: build failed" >&2; return 1; }
-    # linked again with Arbace's version (as the executables' final links)
-    (cd "$dir/work-box-$a/mod" && env $(ARBACE_GOROOT=$goroot go_env "$a" tamago) "$goroot/bin/go" build -trimpath \
-       -buildvcs=false "-ldflags=$box_ldflags -X 'main.arbaceVersion=$v'" -overlay "$overlay" -o "$dir/box-$a/arbace.elf" arbace/cmd/arbace) \
-       >> "$dir/build-box-$a.log" 2>&1 \
-      || { tail -20 "$dir/build-box-$a.log" >&2; echo "arbace-go: box $a: link failed" >&2; return 1; }
-    if [ "${ARBACE_GO_SYMBOLS:-}" != 1 ]; then
-      (cd "$root/tools/elfsyms" && env -u GOOS -u GOARCH GOROOT="${ARBACE_GOROOT:-/root/tamago-go}" GOTOOLCHAIN=local \
-         GOFLAGS= GOWORK=off GOPROXY=off CGO_ENABLED=0 "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" build -o "$dir/elfsyms" .) \
-         >> "$dir/build-box-$a.log" 2>&1 \
-        && "$dir/elfsyms" "$dir/box-$a/arbace.elf" "$dir/box-$a/arbace.elf.new" $box_symbols >> "$dir/build-box-$a.log" 2>&1 \
-        && mv -f "$dir/box-$a/arbace.elf.new" "$dir/box-$a/arbace.elf" \
-        || { tail -5 "$dir/build-box-$a.log" >&2; echo "arbace-go: box $a: the symbol table not cut" >&2; return 1; }
-    fi
-    box_key > "$dir/box-$a/image.key"
-    echo "   guest $a: $(since "$t0")" >&2
-    echo "== bin/build-go $a (the launcher, box/)" >&2
-    (cd "$root" && bin/build-go --module arbace --main arbace/box/cmd/arbace-box --arch "$a" --work "$dir/work-box-launcher-$a" \
-       -o "$dir/box-$a/arbace-box.bin" "$root/box") >> "$dir/build-box-$a.log" 2>&1 \
-      || { grep -v '^==' "$dir/build-box-$a.log" | tail -20 >&2; echo "arbace-go: box $a: the launcher failed" >&2; return 1; }
-    box_append "$dir/box-$a/arbace-box.bin" "$dir/box-$a/arbace.elf" "$dir/box-$a/arbace-box" || return 1
-    echo "arbace-go: $dir/box-$a/arbace-box ($(stat -c %s "$dir/box-$a/arbace-box") bytes: the launcher $(stat -c %s "$dir/box-$a/arbace-box.bin"), the guest $(stat -c %s "$dir/box-$a/arbace.elf"); built in $(since "$t0"))" >&2
-  done
-}
-
-# box_append LAUNCHER ELF OUT: the launcher with the guest appended (vmm.Append: zeros to the
-# next multiple of 64 KiB, vmm.ImageAlign, so that the monitor maps the image's segments from
-# the file; the image, its length as 8 bytes little-endian, the magic WHIMGST1)
-box_append() {
-  local n p i len=""
-  n=$(stat -c %s "$2")
-  p=$(( (65536 - $(stat -c %s "$1") % 65536) % 65536 ))
-  for i in 0 1 2 3 4 5 6 7; do len+=$(printf '\\x%02x' $(( (n >> (8 * i)) & 255 ))); done
-  { cat "$1"; printf "%*s" "$p" "" | tr " " "\\0"; cat "$2"; printf "$len"; printf 'WHIMGST1'; } > "$3.new" \
-    && chmod +x "$3.new" && mv -f "$3.new" "$3"
-}
-
-# box_smoke: the box's smoke test (bin/box-smoke, doc/go/BOX-NOTES.md, S1, S4), on /dev/kvm, for
-# each of $box_arches the host runs; arm64's runs in the aarch64 VM (bin/box-arm64-vm smoke)
-box_smoke() {
-  local status=0 a
-  for a in ${box_arches//,/ }; do
-    [ "$a" = "$(host_arch)" ] || { echo "== box $a: not run here (bin/box-arm64-vm smoke; the Mac: bin/box-mac-bundle)"; continue; }
-    [ -x "$dir/box-$a/arbace-box" ] || { echo "== box $a: not built (--build --box)"; status=1; continue; }
-    "$root/bin/box-smoke" --arch "$a" ${dir:+--native "$dir/$a/arbace"} "$dir/box-$a/arbace-box" || status=1
-  done
-  return $status
-}
-
 case ${1:-} in
   --gate) gate ;;
   --gate-build) shift; if [ "${1:-}" = --cover ]; then shift; cover_build "$@"; else gate_build "$@"; fi ;;
@@ -1676,7 +1551,7 @@ case ${1:-} in
   --gate-key) gate_key ;;
   --cover-key) cover_key "$(gate_key)" ;;
   --gate-rest-key) gate_rest_key ;;
-  --build) if [ "${2:-}" = --box ]; then box_build; else [ "${2:-}" = --pgo ] && pgo=1; build; fi ;;
+  --build) [ "${2:-}" = --pgo ] && pgo=1; build ;;
   --build-tests) build_tests "${2:-}" ;;
   --build-java) shift; build_java "$@" ;;
   --build-program)
@@ -1693,12 +1568,7 @@ case ${1:-} in
   --host-compile-check) shift; h=$1 dir=$2; shift 2; mkdir -p "$dir"; HOST_COMPILE_NSS="$*" host_compile "$h" "$dir/aot" ;;
   --prepare-check) shift; e=$1 dir=$2; shift 2; mkdir -p "$dir"; PREPARE_NSS="$*" prepare "$e" "$dir/image.bin" ;;
   --smoke)
-    if [ "${2:-}" = --box ]; then box_smoke; exit; fi
     for a in ${arches//,/ }; do [ -x "$dir/$a/arbace" ] || { build || exit 1; break; }; done; smoke ;;
-  --box)
-    shift
-    [ -x "$dir/box-$arch/arbace-box" ] || box_arches=$arch box_build || exit 1
-    exec "$dir/box-$arch/arbace-box" "$@" ;;
   *)
     if [ ! -x "$dir/$arch/arbace" ]; then arches=$arch build || exit 1; fi
     run "$arch" "$@" ;;

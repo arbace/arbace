@@ -2,7 +2,7 @@
 
 > Since the freeze (2026-10-08) main no longer holds `clojure/`, `bin/vendor-arbace`,
 > `bin/vendor-spec`, `doc/MODERN-COMPILER.md` or `doc/FREEZE.md`; where this file names them,
-> they are on the branch [`arbace-for-java-26`](https://github.com/arbace/arbace/tree/arbace-for-java-26).
+> they are on the branch [`arbace-for-java-26`](https://github.com/arbace/arbace-2026/tree/arbace-for-java-26).
 >
 > Since 2026-10-11 Arbace's sources are `.ae` files (hand change 19). The layout, the bootstrap
 > and spec's sections below name the current files; the derivation and the records of hand

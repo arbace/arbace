@@ -1,5 +1,5 @@
-# The box's executables checked against the commit a script works on (bin/box-rebuild,
-# bin/box-mac-bundle): a store, an expected image or a bundle made of one commit's sources must
+# The executables checked against the commit a script works on (bin/lib/cppi/ci-fresh.bash and the crops'
+# runs; first the box's scripts, arbace-2026's bin/box-rebuild and bin/box-mac-bundle): a store, an expected image or a bundle made of one commit's sources must
 # not take an executable built from another commit, or from uncommitted changes. Sourced, after
 # setting root (the checkout). Defines:
 #
@@ -8,7 +8,7 @@
 #                             that a guest (arbace.elf) or another architecture's executable is
 #                             read without running it; the launcher arbace-box carries its
 #                             appended guest's (the bare launcher arbace-box.bin and the tool
-#                             guests of bin/box-tools carry none). Status 1 when FILE holds none,
+#                             guests of the box's bin/box-tools carried none). Status 1 when FILE holds none,
 #                             or more than one.
 #   arbace_fresh WHO FILE COMMIT CMD
 #                             stops (exit 1) with a message naming FILE and CMD, the command that
@@ -16,12 +16,6 @@
 #                             hex), clean unless the checkout is dirty; with ARBACE_BOX_STALE_OK=1
 #                             (experiments) it warns, sets arbace_stale_used=1 and goes on. WHO
 #                             prefixes the messages.
-#   arbace_guest_key_fresh WHO ELF CMD
-#                             the same for a guest's image.key (beside ELF) against the program
-#                             bin/arbace-go --build translated last (target/arbace-go/j2g/prog,
-#                             bin/arbace-go's box_key): bin/arbace-go --build --box links the
-#                             guest with the checkout's version but from that program, which may
-#                             be older.
 
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 arbace_stale_used=0
@@ -62,11 +56,3 @@ arbace_fresh() {
   fi
 }
 
-arbace_guest_key_fresh() {
-  local who=$1 elf=$2 cmd=$3 main=$root/target/arbace-go/j2g/prog/go/arbace/cmd/arbace k
-  k=$(dirname "$elf")/image.key
-  if [ ! -s "$k" ] || [ ! -s "$main/image.bin" ] \
-     || [ "$(cat "$k")" != "$(cat "$main/image_types.ae" "$main/image.bin" | sha256sum | cut -c1-64)" ]; then
-    arbace_stale "$who" "$elf" "not built from the program of the last bin/arbace-go --build (its image.key)" "$cmd"
-  fi
-}

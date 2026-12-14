@@ -2,6 +2,13 @@
 
 Arbace is a Clojure derivative written entirely in symbolic expressions.
 
+An AI agent can already take any piece of software and make sense of it. Arbace intends to be a more formal representation of
+the ideas the software culture has evolved over the last decades, which sooner or later may serve as a framework for tools that
+make sense of any software **at scale**, **with precision** and **with reproducibility**, for the benefit of humans and AI agents
+alike: eighteen languages (its crops) read into one representation, evaluated, compiled ahead of time and printed back byte for
+byte, each checked over whole real corpora by the tests' own verdicts, with every external input pinned and the whole derivation
+recorded so it can be repeated.
+
 - **Extended to represent its own implementation.** Clojure gained the Java forms
   ([spec](doc/classes/SPEC.md)): every construct of a Java class file as idiomatic Clojure
   (`defclass`, `method`, `switch`, `label`, ...). With them, and the Java → Java forms converter
@@ -11,7 +18,7 @@ Arbace is a Clojure derivative written entirely in symbolic expressions.
 - **Modernized for Java 26.** `invokedynamic` call sites for reflection, keywords and `str`, the
   JDK's AOT cache (a launch in about 0.2 s), a self-contained `jlink` image, an opt-in
   virtual-thread executor, and every class checked by the JDK's verifier (benchmarks:
-  [BENCHMARKS.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/BENCHMARKS.md),
+  [BENCHMARKS.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/BENCHMARKS.md),
   on the branch `arbace-for-java-26`).
 - **Evolving to represent its runtime too, down to the bare metal.** Arbace is leaving the JVM
   and the `.class` format behind: a standalone ecosystem whose language is Clojure plus forms for
@@ -25,6 +32,14 @@ can be repeated. Prior art: [Clojure](https://github.com/clojure/clojure),
 [jdk26u](https://github.com/openjdk/jdk26u), [Go](https://github.com/golang/go),
 [TamaGo](https://github.com/usbarmory/tamago), [Joker](https://github.com/candid82/joker).
 
+**This repository began on 2026-12-14 with no history** (the great-great milestone, doc/GREAT-GREAT-SURVEY.md): its first
+commit is the tree of the tag `arbace-2026-final` of [arbace-2026](https://github.com/arbace/arbace-2026), the repository that
+keeps the whole history (commit `f24b1345a3526401bb435204737429e77f9d41b3`, tree `955ca43229fb95baf7f20da1b4c025ac796c6215`; the same tree object, checkable with
+one shallow fetch of the tag), and its second commit trims the side parts: the box and the UI experiments
+([doc/ARBACE-2026.md](doc/ARBACE-2026.md)). The frozen branches and every tag this README names before
+`arbace-reaps-18-crops-v1` are arbace-2026's, and a commit SHA cited in a kept document names an arbace-2026 commit
+(`bin/arbace-2026 show SHA:PATH`).
+
 ## Arbace for Java 26
 
 The branch `arbace-for-java-26` preserves the final state of Arbace on the JVM, binary compatible
@@ -32,8 +47,8 @@ with the Java ecosystem, before main leaves the JVM behind. Its releases are tag
 `arbace-for-java-26-v1` (the freeze), `-v2` (a fix), `-v3` (for the server side: a runtime
 image of `java.base` and `jdk.unsupported` only, and an Alpine package, `arbace-java26`, with
 the commands `arbace` and `arb`) and `-v4` (`reduce` without an init over an
-`IReduceInit`-only reducible, `bean`'s key order). [doc/FREEZE.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/FREEZE.md)
-and [doc/ALPINE.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/ALPINE.md) on
+`IReduceInit`-only reducible, `bean`'s key order). [doc/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/FREEZE.md)
+and [doc/ALPINE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/ALPINE.md) on
 the branch describe what it holds, how to build, run and verify it, and its known limits.
 
 Main no longer builds the JVM Arbace (since standalone S4, the milestone `arbace-seed-is-go-v1`). The
@@ -56,7 +71,7 @@ s. On amd64 it is about 66 MB, passes Clojure's test suite as far as it runs (on
 with the suite's Java fixtures: 76 namespaces, 20,506 of 20,520 assertions) and matches the JVM
 on 22,232 of the oracle's 22,278 cases (42 of the rest need locale data beyond root and English,
 which the default build leaves out); it leaves out `gen-class`, XML, Java serialization and
-Swing. [doc/go/FREEZE.md](https://github.com/arbace/arbace/blob/arbace-for-golang/doc/go/FREEZE.md)
+Swing. [doc/go/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-golang/doc/go/FREEZE.md)
 on the branch describes what it holds, how to build, run and verify it, and its known limits.
 Main builds it from its own seed (next section).
 
@@ -88,34 +103,10 @@ The same through `make` (`make help` lists every target, each one a script of `b
 
 ## Arbace in the box
 
-The tags `arbace-box-amd64-v1` and `arbace-box-arm64-v1` (2026-10-12, on main) mark the same
-program built with TamaGo (`GOOS=tamago`) as the guest of a small monitor on /dev/kvm, with no
-operating system inside: go-whim's monitor vendored as Go forms in `box/`, TamaGo's runtime and
-standard library as Go forms in `tamago/` (one tree for amd64 and arm64), each guest built from
-them byte-identical to one built from TamaGo's own sources. The REPL, `-e`, `-m` and scripts run
-on one to four vCPUs; files live in memory; a content-addressed store (`arbace.box`, also natively)
-and TCP streams proxied by the launcher under a policy are its only ways out
-([doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md), [doc/go/BOX-SURVEY.md](doc/go/BOX-SURVEY.md)). amd64
-runs on a Linux host with /dev/kvm; arm64 on KVM/arm64, checked here in an emulated aarch64 VM
-(`bin/box-arm64-vm check`). The Mac's Hypervisor.framework has a launcher (purego vendored as Go
-forms) and a bundle with a checklist (`bin/box-mac-bundle`), which passed on an M2 Max.
-
-The tag `arbace-inside-itself-v1` (2026-10-15, on main) marks the box rebuilding Arbace inside
-itself: a guest runs j2g, repr/go's printing, the plan and Go's compiler and linker as spawned tool
-guests over the store, and the image it builds is the host's byte for byte, on amd64, in the
-emulated arm64 VM and on the Mac (`bin/box-rebuild`; [doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md),
-"S8").
-
-```sh
-bin/arbace-go --build && bin/arbace-go --build --box   # target/arbace-go/box-amd64/arbace-box
-target/arbace-go/box-amd64/arbace-box                  # a REPL in the box (rlwrap on a terminal)
-B=target/arbace-go/box-amd64/arbace-box
-$B --store st put hello.ae                             # prints the blob's hash
-$B --store st ref hello HASH; $B --store st ls         # a ref names it
-ARBACE_BOX_STORE=st $B ref:hello                       # run the script from the store
-ARBACE_BOX_NET=loopback $B                             # with a network: loopback only
-ARBACE_BOX_ARCHES=amd64,arm64 bin/arbace-go --build --box && bin/box-arm64-vm check
-```
+The tags `arbace-box-amd64-v1`, `arbace-box-arm64-v1` (2026-10-12) and `arbace-inside-itself-v1` (2026-10-15), in arbace-2026, mark
+the same program built with TamaGo as the guest of a small monitor on /dev/kvm and Hypervisor.framework, and rebuilding itself
+inside it; the box left this repository at its trim, to become a project of its own (the parts the core still uses stay, entangled:
+CLAUDE.md, "Parked and entangled"; [doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md)).
 
 ## Fifteen crops: read, eval, AOT and print
 
@@ -170,7 +161,7 @@ Over `$GOROOT/test`, run against gc, 1,471 of its 1,837 programs pass, none fail
 fall into recorded classes, 358 of them by design: programs that are not Go forms (syntax errors,
 assembly, cgo), gc's own diagnostics (optimizer flags, `-race`, its later phases), and goi's
 frames in traces, timing and speed (`bin/goi divergences`; GOI-SPEC, "v1's divergences"). goi
-passes the same check in the box: on amd64, and on arm64 in the emulated VM.
+passed the same check in the box at the tag (on amd64, and on arm64 in the emulated VM).
 
 ```sh
 target/arbace-go/amd64/arbace
@@ -231,24 +222,27 @@ seed was printed from (the seed's `SEED.edn`).
 ## Documentation
 
 - [doc/AGENDA.md](doc/AGENDA.md): where the work stands and what comes next
-- [doc/go/FREEZE.md](https://github.com/arbace/arbace/blob/arbace-for-golang/doc/go/FREEZE.md)
+- [doc/go/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-golang/doc/go/FREEZE.md)
   (on `arbace-for-golang`): Arbace for Golang: build, run, verify, the frozen branch
-- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since 2026-12-08;
-  the earlier history at the tags `arbace-reaps-15-crops-v1`, `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
+- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since the cut, 2026-12-14;
+  the earlier history in arbace-2026: its journal at `arbace-2026-final`, then at the tags `arbace-reaps-15-crops-v1`,
+  `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
   `arbace-inside-itself-v1` and on the frozen branches)
+- [doc/ARBACE-2026.md](doc/ARBACE-2026.md): what the trim left in arbace-2026 (the box, and eleven documents, the UI's survey among them)
+- [CLAUDE.md](CLAUDE.md): the working contract; [doc/LAYOUT.md](doc/LAYOUT.md), the layout in detail (a reference)
 - [doc/classes/SPEC.md](doc/classes/SPEC.md): the Java forms
 - [doc/go/B1-PLAN.md](doc/go/B1-PLAN.md): the Go executable's plan; [doc/go/J2G-SPEC.md](doc/go/J2G-SPEC.md),
   its translation; [doc/go/EXEC-NOTES.md](doc/go/EXEC-NOTES.md), the executable;
   [doc/go/JAVA-BASE.md](doc/go/JAVA-BASE.md), how much of `java.base` it implements;
-  [doc/go/SPEED-NOTES.md](doc/go/SPEED-NOTES.md), its speed; [doc/go/BOX-SURVEY.md](doc/go/BOX-SURVEY.md)
-  and [doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md), the box (B1b); the rest of `doc/go/`, the notes of each part
+  [doc/go/SPEED-NOTES.md](doc/go/SPEED-NOTES.md), its speed; [doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md), the box (B1b,
+  in arbace-2026) and the store; the rest of `doc/go/`, the notes of each part
 - [doc/REPR-CLOJURE.md](doc/REPR-CLOJURE.md): repr/clojure, Clojure source translated into Arbace's
 - [doc/C23-SURVEY.md](doc/C23-SURVEY.md): the survey for C23 at parity with the three crops (C forms, repr/c, ci, AOT; proposals CS1-CS24)
 - [doc/G2C-SURVEY.md](doc/G2C-SURVEY.md): the survey for repr/go (then g2c, from 2026-10-11 to 2026-10-17 g2a), Go as Arbace forms
 - [doc/STANDALONE-SURVEY.md](doc/STANDALONE-SURVEY.md) and [doc/STANDALONE-NOTES.md](doc/STANDALONE-NOTES.md):
   the standalone Arbace, the Go-hosted bootstrap and the seed
 - [doc/VENDOR-NOTES.md](doc/VENDOR-NOTES.md): how Clojure became Arbace, and every change since
-- [doc/BENCHMARKS.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/BENCHMARKS.md)
+- [doc/BENCHMARKS.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/BENCHMARKS.md)
   (on the branch `arbace-for-java-26`): Arbace on the JVM against Clojure 1.12
 - [doc/ARBACE.md](doc/ARBACE.md): what `arbace/` holds, and its origin
 - [LICENSE.md](LICENSE.md): the Eclipse Public License 1.0, like Clojure, and the licenses of

@@ -50,27 +50,21 @@ Everything not listed elsewhere in this section is Arbace's own, Copyright (c) t
   `README.md` are Arbace's own.
 - `go/`: jrt's hand-written Go forms (`go/arbace/jrt.ae`, `go/arbace/jrt/`) and the Go build's main package
   (`go/arbace/cmd/arbace/`), except the parts listed in the sections below.
-- `box/`: the box's packages `arbace/box/hv`, `vmm`, `abi`, `board` and `libsys` (`box/go/arbace/box.../`, with
-  `board/boot_amd64.s` and `boot_arm64.s`; box/README.md, doc/go/BOX-NOTES.md), the launcher `arbace/box/cmd/arbace-box`,
-  `box/mac/`, and the packages `arbace/box/tool` and `arbace/box/tree` (`box/go/arbace/box/tool.ae`, `tool/`, `tree.ae`, `tree/`).
-  Vendored from go-whim, https://github.com/arbace/go-whim at `80c49bf53cd6340487ac623f3d6d135b77ac1db6` (`hv/`, `vmm/` without
-  `vmm/cmd/`, `guest/abi/`, `guest/tamago/board/`, `internal/libsys/`), converted by `bin/repr-go read` (`bin/box-vendor`),
-  together with the test guests and their tests (`box/go/arbace/box/guest.ae`, `guest/`: the packages `arbace/box/guest`,
-  `guest/demo`, `guest/cmd/demo`, `guest/cmd/faulty` and `guest/cmd/bare`, with `bare_amd64.s` and `bare_arm64.s`), adapted from
-  go-whim's `guest/guest_test.go`, `smp_test.go`, `readahead_test.go`, `guest/tamago/main.go`, `guest/tamago/faulty/main.go` and
-  `guest/rt/` (`hello.c`, `rt.c`, `entry_amd64.S`, `entry_arm64.S`, rewritten in Go's assembly). go-whim's repository-wide
-  `LICENSE` is Vim's licence, which covers the modified vim go-whim's README names as its product; these parts are not derived
-  from vim. Their history in go-whim has a single author, the user (`rhz`), and the files carry no other notice; the user stated
-  (doc/go/BOX-SURVEY.md §10) that they are licensed to Arbace under the EPL 1.0. go-whim keeps its own copy under its own terms.
-  What the packages build with: `hv` and `libsys` import purego on darwin (Apache 2.0, below), and a guest built on `board` links
-  TamaGo's `goos` module and Go tree (BSD 3-Clause, below), both held in `tamago/`.
+- `test/asm/corpora/a64-box/board/boot_arm64.s` and `test/asm/corpora/a64-box/guest/cmd/bare/bare_arm64.s`: two of the box's
+  arm64 assembly files, kept as the assembly crop's corpus `:a64-box` (`test/asm/corpora.edn`) when the box left at the fresh
+  repository's trim (GG4; the box is arbace-2026's, `box/go/arbace/box/board/` and `guest/cmd/bare/`). `boot_arm64.s` vendored from
+  go-whim, https://github.com/arbace/go-whim at `80c49bf53cd6340487ac623f3d6d135b77ac1db6` (`guest/tamago/board/`);
+  `bare_arm64.s` rewritten in Go's assembly from go-whim's `guest/rt/entry_arm64.S`. go-whim's repository-wide `LICENSE` is Vim's
+  licence, which covers the modified vim go-whim's README names as its product; these files are not derived from vim. Their
+  history in go-whim has a single author, the user (`rhz`), and the files carry no other notice; the user stated (arbace-2026's
+  doc/go/BOX-SURVEY.md §10) that they are licensed to Arbace under the EPL 1.0.
 - `tools/tlsserver/`: the TLS test server of the TLS checks.
 
-- `box/go/arbace/box/purego.ae` and `box/go/arbace/box/purego/` (the packages `arbace/box/purego`, `purego/internal/fakecgo` and
-  `purego/internal/strings`, with their assembly and headers): purego, https://github.com/ebitengine/purego v0.11.1 (go.sum
-  `h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6XeQ/0=`), its files that build for darwin/arm64, import paths renamed, converted by
-  `bin/repr-go read` (`bin/box-vendor purego`): Copyright 2022 The Ebitengine Authors (each file's SPDX notice kept as `;;`
-  lines), Apache License 2.0 (text below, "purego"). The box's launcher for macOS (`bin/box-mac-bundle`) contains it.
+- `test/asm/corpora/a64-box/purego/` (`sys_arm64.s`, `sys_unix_arm64.s`, `zcallback_arm64.s`, `internal/fakecgo/asm_arm64.s` and
+  `internal/fakecgo/trampolines_arm64.s`): purego's arm64 assembly, https://github.com/ebitengine/purego v0.11.1 (go.sum
+  `h1:2zpWRSQNVKN4eKsKO9eM1ILDgWfYMY9GwqRmK6XeQ/0=`), as the box vendored it (arbace-2026's `box/go/arbace/box/purego/`), kept as
+  corpus data of the assembly crop when the box left: Copyright 2022 The Ebitengine Authors, Apache License 2.0 (text below,
+  "purego").
 
 ### BSD 3-Clause (Go, TamaGo and their relatives)
 
@@ -86,8 +80,6 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
 - `overlay/go/reflect/arbace_named.ae` (goi's run-time named types, doc/go/GOI-SPEC.md): Arbace's addition to package `reflect`,
   written on `src/reflect/type.go`'s own types and helpers; under this license for the parts it adapts. `overlay/go/reflect.ae` is
   Arbace's own.
-- `overlay/go/syscall/fs_tamago.ae`: TamaGo's simulated file system, `src/syscall/fs_tamago.go` (itself adapted from Go's
-  `fs_nacl.go`), Copyright 2019 The Go Authors, patched. `overlay/go/syscall.ae` is Arbace's own.
 - `bin/lib/jsi/go-overlay/crypto/tls/handshake_client.go` (JSS93 (a), the user 2026-12-13): `src/crypto/tls/handshake_client.go`,
   Copyright 2009 The Go Authors, kept as Go text with its notice and patched (a Config whose `Rand` has a `SignatureSchemes()`
   method offers only those; and, JSS100 (a), a zone id taken as an address's only in Node's grammar for SNI), given to the Bun
@@ -114,10 +106,6 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
     `tamago/arm64` (but `internal/trace/traceviewer` and `encoding/json/internal/jsontest`, which embed third-party data), and the
     headers `src/runtime/cgo/abi_amd64.h` and `abi_arm64.h`: Copyright The Go Authors and, for TamaGo's additions, their authors
     as the files state.
-  - `tamago/goos/`: TamaGo's `goos` module, https://github.com/usbarmory/tamago v1.27.1 (go.sum
-    `h1:Zl4w3hu5DaogGvcLzunS4gjwNEqdjFFJedMO3pDQa5k=`), its packages that build for `tamago/amd64` or `tamago/arm64` and its
-    `go.mod`: Copyright (c) The TamaGo Authors, under the same BSD 3-Clause text (text below, "TamaGo's goos module: BSD 3-Clause
-    License").
   - `tamago/cmd/` (tamago/cmd/README.md): Go's toolchain, the 105 packages of `src/cmd/` that `cmd/compile`, `cmd/link` and
     `cmd/asm` build from, with `cmd/vendor/golang.org/x/telemetry/...` (vendored from https://go.googlesource.com/telemetry at the
     version `src/cmd/go.mod` names), their assembly, and `src/cmd/go.mod`, `go.sum`, `vendor/modules.txt` and
@@ -151,7 +139,7 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
   `bin/x509roots-vendor`; `bundle.der` unchanged. Copyright 2023-2026 The Go Authors (the generated `bundle.go` carries no
   notice); the module's `LICENSE` is the Go text byte for byte. The certificates are the roots of Mozilla's NSS trust store,
   extracted from NSS's `certdata.txt`; by the user's decision they are recorded under NSS's licence as well, the Mozilla Public
-  License 2.0 (text below), distributed unmodified. The Go build's executables and the box's guest contain them.
+  License 2.0 (text below), distributed unmodified. The Go build's executables contain them.
 
 ### C: repr/c and its corpora
 
@@ -1143,8 +1131,7 @@ derived from them under the same license. Test corpora read from the tarball
   `arbace/asm/arm64/gen.ae` from `llvm/lib/Target/AArch64/*.td` with `llvm/include/llvm/{Target,CodeGen,IR,TableGen}/*.td` and the
   literal messages of `AArch64AsmParser.cpp`'s `showMatchError` and `ExtensionDefs`; `arbace/repr/asm/arm64/lenc.ae` follows
   `AArch64AsmParser.cpp`, `MCTargetDesc/AArch64MCCodeEmitter.cpp`, `AArch64InstPrinter.cpp`, `AsmMatcherEmitter.cpp`. Read as
-  corpora, never committed: `llvm/test/MC/AArch64`, musl 1.2.6's aarch64 `.s` (MIT), Go's `cmd/asm` testdata (BSD 3-Clause), the
-  box's arm64 `.s` (its own files' licenses, box/README.md), and gcc 15.2.0's `libgcc/config/aarch64/*.S` from the pinned tarball
+  corpora, never committed: `llvm/test/MC/AArch64`, musl 1.2.6's aarch64 `.s` (MIT), Go's `cmd/asm` testdata (BSD 3-Clause), and gcc 15.2.0's `libgcc/config/aarch64/*.S` from the pinned tarball
   (GPL-3.0-or-later with the GCC Runtime Library Exception 3.1: read and printed back as test data, never ported).
   `test/asm/table_oracle_arm64.ae` reads llvm-tblgen's own output by hand (the oracle tier), never committed.
 - RISC-V: `asm/riscv64/table.edn`, generated by `arbace/asm/riscv64/gen.ae` from `llvm/lib/Target/RISCV/*.td` (the generator reads
@@ -1592,14 +1579,6 @@ Nothing of these is in the tree; each keeps its own license and notices, as its 
     source of Arbace's parts is available and how to obtain it. The Classpath Exception lets the executable as a whole be
     distributed under terms of the distributor's choice, provided that the license of each linked independent module is also met;
     jdk26u's parts stay under GPL 2 with the Classpath Exception.
-- The box, `target/arbace-go/box-<arch>/`, which `bin/arbace-go --build --box` makes: the guest image `arbace.elf`, the same
-  program built with `GOOS=tamago`, and the launcher `arbace-box` (the monitor, a static Linux program, with the guest image
-  appended). The guest holds what the executables hold, and besides `box/`'s `arbace/box/board` and `abi` (EPL 1.0) and TamaGo's
-  `goos` module (https://github.com/usbarmory/tamago v1.27.1, go.sum `h1:Zl4w3hu5DaogGvcLzunS4gjwNEqdjFFJedMO3pDQa5k=`; printed
-  from `tamago/goos/`, or with `ARBACE_BOX_GO=orig` linked from Go's module cache): Copyright (c) The TamaGo Authors, BSD
-  3-Clause; its Go is TamaGo's go1.27.1 runtime and standard library built for `GOOS=tamago`, printed from `tamago/goroot/` (Go's
-  BSD 3-Clause License). The launcher holds `box/`'s `hv`, `vmm`, `abi` and the launcher's own package (EPL 1.0) and Go's runtime
-  and standard library. A distribution of the box carries this file, as for the executables.
 
 # License texts
 
@@ -1799,27 +1778,6 @@ THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
-```
-
-## TamaGo's goos module: BSD 3-Clause License
-From the `LICENSE` of https://github.com/usbarmory/tamago v1.27.1 (Go's module cache):
-
-```
-Copyright (c) The TamaGo Authors. All Rights Reserved.
-
-[Identical text kept once, under "Go".]
-
-   * Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-   * Redistributions in binary form must reproduce the above
-copyright notice, this list of conditions and the following disclaimer
-in the documentation and/or other materials provided with the
-distribution.
-   * Neither the name of Reversec Consulting AB nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-[Identical text kept once, under "ASM".]
 ```
 
 ## Murmur3 (Guava): Apache License 2.0

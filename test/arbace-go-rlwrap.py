@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # The Go executable's REPL under rlwrap (doc/go/EXEC-NOTES.md, "Line editing: rlwrap"), checked
 # under a pseudo-terminal: bin/arbace-go --smoke runs it on amd64 when python3 and rlwrap are
-# installed; and the box's launcher's (bin/arbace-go --smoke --box; doc/go/BOX-NOTES.md, S1),
-# which follows the same convention. Usage: arbace-go-rlwrap.py EXECUTABLE TMPDIR (rlwrap's
+# installed (and, in arbace-2026, the box's launcher's: doc/go/BOX-NOTES.md, S1). Usage: arbace-go-rlwrap.py EXECUTABLE TMPDIR (rlwrap's
 # HOME, for its history file, is made in TMPDIR). Prints one line per check, exit status 1 when
-# one fails. ARBACE_SMOKE_SLOW=N (bin/box-smoke --slow) multiplies the times waited (the aarch64
+# one fails. ARBACE_SMOKE_SLOW=N (arbace-2026's bin/box-smoke --slow) multiplies the times waited (the aarch64
 # VM's emulation; doc/go/BOX-NOTES.md, S4).
 import os, pty, select, shutil, signal, struct, sys, tempfile, termios, fcntl, time
 

@@ -21,7 +21,7 @@
 Status: survey, 2026-10-12, for the main line after the box's milestones (`arbace-box-amd64-v1`,
 `arbace-box-arm64-v1`), by the user's decision of 2026-10-12 (the journal at the tag
 `arbace-inside-itself-v1`,
-[JOURNAL.md](https://github.com/arbace/arbace/blob/arbace-inside-itself-v1/doc/JOURNAL.md),
+[JOURNAL.md](https://github.com/arbace/arbace-2026/blob/arbace-inside-itself-v1/doc/JOURNAL.md),
 2026-10-12, "The user's decisions after S4"). Nothing here was implemented then. The decisions
 (§9) are the user's.
 

@@ -1,5 +1,5 @@
 // Command tlsserver is a TLS test server on the host's loopback for Arbace's TLS checks
-// (doc/go/BOX-NOTES.md, "TLS (option 2)"; bin/box-smoke, bin/arbace-go --smoke): it makes a test
+// (doc/go/BOX-NOTES.md, "TLS (option 2)"; bin/arbace-go --smoke): it makes a test
 // CA and a certificate for localhost and 127.0.0.1 at each start (nothing is kept), writes the
 // CA's PEM, a second CA's that signed nothing (the wrong roots), and its two ports into DIR,
 // then serves until killed or its standard input ends:

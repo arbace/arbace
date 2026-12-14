@@ -1,4 +1,4 @@
-# Sourced by bin/arbace-go and bin/box-smoke: TLS's checks (doc/go/BOX-NOTES.md, "TLS (option 2)").
+# Sourced by bin/arbace-go (and arbace-2026's bin/box-smoke): TLS's checks (doc/go/BOX-NOTES.md, "TLS (option 2)").
 
 # tls_server EXE DIR: starts tools/tlsserver (EXE) on the loopback with its files in DIR (its test
 # CA, the wrong CA, its ports), waits for them; tls_server_stop ends it. TLS_SERVER_PID is its pid

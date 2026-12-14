@@ -7,9 +7,8 @@
 #   ARBACE2026_PLACES            where the history is fetched from, tried in order: "main" (the main checkout's own repository,
 #                                when it holds the commit: this checkout before the cut, and after it while the old objects stay
 #                                under its remote arbace-2026, GGS19 (a)), "mac" (the main checkout's remote mac, the Mac's bare
-#                                repository), then GitHub: arbace-2026 (the renamed repository, GG4), then arbace/arbace (today's
-#                                repository until the rename: "arbace-2026" is today's repository until then, the same pin
-#                                serving before and after the cut). ARBACE2026_REPO (a path or a URL) is the only place when set;
+#                                repository), then GitHub: arbace-2026 (the renamed repository, GG4). ARBACE2026_REPO (a path or
+#                                a URL) is the only place when set;
 #                                ARBACE2026_OFFLINE=1 tries no URL place (http, https, ssh)
 #   arbace2026_pins              the pins, one "NAME COMMIT TREE" a line, git's own object ids (as JDO2 (a) made them for
 #                                jdk26u): the commit is fetched by its id and its tree id checked, so a place is a hint, never
@@ -33,14 +32,15 @@
 arbace2026_lib_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
 ARBACE2026_URL=https://github.com/arbace/arbace-2026
-ARBACE2026_PLACES="main mac $ARBACE2026_URL https://github.com/arbace/arbace"
+ARBACE2026_PLACES="main mac $ARBACE2026_URL"
 
-# the pins: NAME COMMIT TREE. arbace-2026-final joins them at the freeze (GG3, GGS2 (a)).
+# the pins: NAME COMMIT TREE. arbace-2026-final joined them in the fresh repository's trim commit (GG4).
 arbace2026_pins() {
   cat <<'EOF'
 arbace-for-java-26-v1 38a652de978ef8f6a9f10217c573062e63d0c241 91a501a6ab3dda38648a8990544556b119a7d03e
 arbace-for-java-26-v4 d83d62840c418c33a77fb361879b6e2a8fbc7a41 6e74d8ce3d8c0f7d6110520c1dd68d42f044bd30
 seed-c8aea390-printed a53c2f839eca58263412ef03ca7b0b3c1412aa23 56e9040a5c1a70bc0dd0857db7e5c2ad8f8af5db
+arbace-2026-final f24b1345a3526401bb435204737429e77f9d41b3 955ca43229fb95baf7f20da1b4c025ac796c6215
 EOF
 }
 

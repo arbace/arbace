@@ -2,7 +2,7 @@
 # logic and caches by content (Make tracks no dependencies; all targets are phony). Keep it in
 # step with bin/: a target's line names the script and options it runs, and `make check-makefile`
 # (in bin/gate) checks that every script named here exists. The environment passes through
-# (ARBACE_GO_ARCHES, ARBACE_BOX_ARCHES, ARBACE_GOROOT, ARBACE_BOX_STALE_OK, ...); see each script's
+# (ARBACE_GO_ARCHES, ARBACE_GOROOT, ...); see each script's
 # header for its own.
 # `make help` lists the targets from their `##` comments.
 
@@ -11,9 +11,8 @@ SHELL := /bin/bash
 CLOJURE_TESTS_GO ?= target/arbace-go/amd64/arbace-tests
 
 .PHONY: help seed-check seed-fetch seed-published seed-publish-commands seed-mirror stage0 seed-verify reseed build build-tests build-java smoke repl fixpoint goi-table goi-table-size \
-  box box-smoke box-oracle box-suite box-goi box-tools box-rebuild box-convert mac-bundle mac-bundle-convert arm64-vm-check arm64-vm-goi \
   program programs-check programs-essential gate gate-full gate-full-parallel night night-plan gate-weekly-plan gate-plan gate-costs gate-why gate-audit gate-prune gate-prune-worktrees gate-queue corpus-dedup cover-build gate-clean gate-full-clean gate-full-clean-only gate-clean-plan gate-pins gate-full-concurrent gate-full-clean-lanes gate-lanes-plan gate-mem-check gate-subsets gate-subsets-check gate-demos java-check-judge provenance-check reap crops-score records-check markers-check hooks suite oracle diffcheck generated-check gate-tests verify jdk-verify jrt-derive-check edge-verify javac-verify javac-edge-verify javac-classes javac-modules javac-platform-build fixtures-verify tamago-verify java-project-test javac-gensrc javac-platform-gensrc javac-descriptors jdk26u-fetch jdk26u-check arbace-2026-fetch arbace-2026-check java-project-fetch jrt-deflate jrt-rbprops jrt-files-check go-whim-fetch go-whim-check go-whim-test \
-  toolchain-verify box-vendor-verify x509roots-verify repr-go-roundtrip repr-go-roundtrip-text repr-go-native-check \
+  toolchain-verify x509roots-verify repr-go-roundtrip repr-go-roundtrip-text repr-go-native-check \
   repr-java-check repr-java-suite-jvm repr-java-roundtrip repr-java-text repr-java-jdk repr-java-parse-check repr-java-front-check repr-java-attr-check repr-java-nojavac-check repr-java-closure-check repr-java-platform-pack repr-java-platform-check repr-clojure-check repr-clojure-roundtrip repr-haskell-roundtrip repr-haskell-iface repr-haskell-text repr-haskell-layout repr-haskell-test repr-rust-roundtrip repr-rust-iface repr-rust-text repr-rust-pretty repr-rust-behaviour repr-rust-code repr-rust-all repr-rust-test repr-cpp-host-record repr-cpp-host-check repr-cpp-pins-check repr-cpp-target-gen repr-cpp-target-verify repr-cpp-target-oracle repr-cpp-record-dumps repr-cpp-verify-dumps repr-cpp-cxxdump-build repr-cpp-cxxdump-test repr-cpp-spec-check repr-cpp-c2j-check repr-scheme-c2j-check repr-ocaml-c2j-check repr-cpp-pp-check repr-cpp-ppref-build repr-cpp-ppref-fidelity repr-cpp-pp-record repr-cpp-cxxdump-check repr-cpp-roundtrip repr-cpp-roundtrip-corpus repr-cpp-pp-essential repr-cpp-roundtrip-essential repr-cpp-pp-record-results repr-llvm-roundtrip cppi-lower-check cppi-lower-corpus cppi-lower-essential cpp-essential cppi-runtime-build cppi-testsuite cppi-selftest cppi-run cppi-runtime-ci cppi-record-ref cppi-check cppi-check-aot cppi-route-compare cppi-divergences cppi-divergences-aot repr-c-host-record repr-c-host-check repr-c-ccdump repr-c-check repr-c-record repr-c-parse-check repr-c-read repr-c-print repr-c-roundtrip repr-c-corpus-dedup repr-c-record-gcc repr-c-c23 ci-diagnose ci-run ci-check ci-check-aot ci-dg ci-dg-essential ci-judge-test ci-c2j-check ci-cinterp-check ci-aot-translate ci-repl-session ci-divergences ci-musl ci-runtime ci-cirun-build ci-annot ci-annotations ci-annotations-record ci-record-ref ci-synth ci-synth-check goi-annotations goi-test goi-check goi-check-aot goi-check-aot-essential goi-check-nethttp goi-check-nethttp-arbace goi-divergences goi-divergences-aot java-check java-check-compiled java-check-analyze java-check-compiled-essential java-check-print java-check-nread java-check-diagnostics java-check-essential java-check-ref alpine-check alpine-test clean \
   java-check-oracle java-check-rejudge java-check-stale java-verdicts java-golden ci-musl-lock-test \
   rsi-samples rsi-lower-check rsi-lower-check-all rsi-lower-check-native-all rsi-std-build rsi-runtime-build rsi-runtime-ci rsi-aot-lib ci-aot-lib rsi-record-ref rsi-check rsi-check-aot rsi-check-all rsi-divergences rsi-synthetic rsi-synthetic-check rsi-judge-test rsi-shim-check rsi-check-essential \
@@ -226,34 +225,6 @@ goi-table: ## goi's table of compiled packages and its digests (bin/goi table; t
 goi-table-size: ## the table's size in the executable, the invokers' part (bin/goi table --size; after `make build`)
 	bin/goi table --size
 
-## The box: Arbace as a TamaGo guest (bin/arbace-go --box, bin/box-*)
-box: ## the guest images and the launcher arbace-box (bin/arbace-go --build --box)
-	bin/arbace-go --build --box
-box-smoke: ## the box's smoke test on /dev/kvm (bin/arbace-go --smoke --box)
-	bin/arbace-go --smoke --box
-box-oracle: ## the oracle's subset in the box, against its known mismatches (parked: not in bin/gate --full since 2026-10-26)
-	ARBACE_BOX_NET=loopback bin/oracle check 'target/arbace-go/box-amd64/arbace-box -' -j 8 \
-	  --timeout 900 --exclude forms/files. --exclude forms/processes. \
-	  --expected test/oracle/known-go-box-amd64.edn
-box-suite: ## Clojure's suite's subset in the box (bin/box-suite; after `make suite`)
-	bin/box-suite
-box-goi: ## goi's check in the box: test/goi/box.txt's programs in the guest against gc (bin/goi check --box, parked: not in bin/gate --full since 2026-10-26)
-	bin/goi check --box
-box-tools: ## the tool guests (gc, the linker, the assembler) from tamago/cmd (bin/box-tools build)
-	bin/box-tools build
-box-rebuild: ## Arbace rebuilt inside the box, compared byte for byte; stops on stale executables (bin/box-rebuild)
-	bin/box-rebuild
-box-convert: ## tamago/goroot converted inside the box by repr/go's native reader, = the committed forms (bin/box-convert)
-	bin/box-convert
-mac-bundle: ## the Mac's launcher, guest and checklist, all HEAD's (bin/box-mac-bundle; after box-rebuild for arm64)
-	bin/box-mac-bundle
-mac-bundle-convert: ## the Mac's bundle of the conversion alone, ./mac.sh convert (bin/box-mac-bundle --convert; after box-convert --arch arm64 prepare host)
-	bin/box-mac-bundle --convert
-arm64-vm-check: ## the arm64 box in an emulated aarch64 VM: smoke, hv (bin/box-arm64-vm check)
-	bin/box-arm64-vm check
-arm64-vm-goi: ## goi's check in the arm64 box in the emulated aarch64 VM: every second program of test/goi/box.txt, about 2 hours (bin/box-arm64-vm goi)
-	bin/box-arm64-vm goi
-
 ## Checks
 gate: ## the essential gate, for every change to main; a check that passed at its key is skipped (bin/gate)
 	bin/gate
@@ -374,7 +345,7 @@ gate-tests: ## the gate's own scripts' tests, test/gate/*-test.bash (bin/gate-te
 
 ## Vendored trees and recorded data, converted or recorded afresh and compared byte for byte
 VERIFY := jdk-verify jrt-derive-check edge-verify javac-verify javac-classes repr-java-check repr-java-parse-check repr-java-front-check repr-java-attr-check repr-java-nojavac-check fixtures-verify java-forms-verify tamago-verify toolchain-verify \
-  box-vendor-verify x509roots-verify repr-go-roundtrip repr-go-roundtrip-text repr-java-roundtrip repr-java-text \
+  x509roots-verify repr-go-roundtrip repr-go-roundtrip-text repr-java-roundtrip repr-java-text \
   repr-clojure-roundtrip
 verify: $(VERIFY) ## all of the below, one after another
 jdk-verify: ## jdk/'s forms by repr/java and the JDK build's generators, on javac's tool executable; the edge step on the tools' host (bin/jrt-convert verify)
@@ -424,16 +395,12 @@ repr-java-platform-check: ## the pack's proof: (parse (strip b)) = (parse b) ove
 	bin/repr-java platform-check
 fixtures-verify: ## the suite's Java fixtures, on javac's tool executable (bin/clojure-tests --java-fixtures verify)
 	bin/clojure-tests --java-fixtures verify
-tamago-verify: ## tamago/goroot and goos; the guest from them (bin/tamago-vendor verify, check)
+tamago-verify: ## tamago/goroot; entangled with the box, deferred: its goos and the guest's check name parts that left with the box (bin/tamago-vendor verify, check)
 	bin/tamago-vendor verify
 	bin/tamago-vendor check
 toolchain-verify: ## tamago/cmd, Go's toolchain; the tools from it (bin/toolchain-vendor verify, check)
 	bin/toolchain-vendor verify
 	bin/toolchain-vendor check
-box-vendor-verify: ## box/'s forms and KVM tests (bin/box-vendor roundtrip, kvm-tests, purego-check)
-	bin/box-vendor roundtrip
-	bin/box-vendor kvm-tests
-	bin/box-vendor purego-check
 x509roots-verify: ## x509roots/, Mozilla's roots (bin/x509roots-vendor verify, check)
 	bin/x509roots-vendor verify
 	bin/x509roots-vendor check

@@ -635,7 +635,7 @@ freeze (it remains on the branch `arbace-for-java-26`), that is
 https://github.com/clojure/clojure at `98d735fab02f337cee654cb0629bddc09883a75a` with ASM
 (https://gitlab.ow2.org/asm/asm at `0460f74ba64230e5b846967c81a52628b5dd0596`, repackaged), with
 the two seed fixes recorded in the journal on that branch
-([JOURNAL.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/JOURNAL.md),
+([JOURNAL.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/JOURNAL.md),
 2026-10-06). It was derived on 2026-10-07 by `bin/vendor-arbace` (on that branch; converter
 `arbace.j2c`, renaming `arbace.j2c.rename`; since renamed `arbace.j2a` (2026-10-11), then `arbace.repr.java` (2026-10-17), and `arbace.repr.clojure.rename`) and is maintained by hand since.
 

@@ -3,7 +3,7 @@
 Status: survey, 2026-10-07. The user decided its open questions (§9) the same day. Two
 decisions differ from the survey's recommendations: phase a (G3-G6) is skipped, and the build
 configuration is `GOOS=tamago`. The decisions are in
-the journal on `arbace-for-java-26` ([JOURNAL.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/JOURNAL.md#2026-10-07-decisions-on-g2cs-open-questions)) and noted in §9; the survey
+the journal on `arbace-for-java-26` ([JOURNAL.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/JOURNAL.md#2026-10-07-decisions-on-g2cs-open-questions)) and noted in §9; the survey
 is otherwise left as written. Nothing here was implemented in `arbace/` when it was written; since
 then G0-G2 are done (`arbace/g2c/`, `tools/godump`, `tools/gocmp`, `bin/g2c`, now `arbace/g2a/`
 and `bin/g2a` since 2026-10-11; spec
@@ -1017,7 +1017,7 @@ grows down the table.
 ## 9. Open questions for the user
 
 The user answered all ten on 2026-10-07 ("Decisions on g2c's open questions" in
-[JOURNAL.md](https://github.com/arbace/arbace/blob/arbace-for-java-26/doc/JOURNAL.md#2026-10-07-decisions-on-g2cs-open-questions) on `arbace-for-java-26`). Each answer is noted
+[JOURNAL.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/JOURNAL.md#2026-10-07-decisions-on-g2cs-open-questions) on `arbace-for-java-26`). Each answer is noted
 after its question.
 
 1. **Priority of the phases.** Is phase a, Go libraries on the JVM before the freeze, worth

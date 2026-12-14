@@ -1,4 +1,4 @@
-# Sourced by bin/arbace-go and bin/box-smoke: the store's checks (doc/go/BOX-NOTES.md, S3).
+# Sourced by bin/arbace-go (and arbace-2026's bin/box-smoke): the store's checks (doc/go/BOX-NOTES.md, S3).
 
 # store_checks RUN T: the store (doc/go/BOX-NOTES.md, S3) through arbace.box, for the program the
 # function RUN runs (the executable, or the box's launcher), its directory T/store (ARBACE_BOX_STORE):
