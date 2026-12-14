@@ -122,3 +122,20 @@ run, on the commit it proves the tag `arbace-reaps-18-crops-v1`. GG6 after.
 two commits (GGS1 (b): the first would not pass alone); only the unkeyed part of the box (GGS13 (b): saves the key move, which the
 proof's fresh build pays anyway); the stricter document rule (GGS16 (b)); CLAUDE.md unchanged or its detail left in arbace-2026
 alone (GGS17 (b), (c)).
+
+## 2026-12-14: the clean run's pinned inputs, checked as its clone will check them
+
+**What.** GG3's rehearsal found that `bin/gate --pins`, the clean run's first step, failed in a clone of its own. Run again here as the
+clean run runs it (a clone with no shared objects under `.tmp/gate-clean/`, its environment, an empty `.tmp/`): two faults.
+
+- **The platform.** Since the own platform (JOP3 (a), 2026-12) it is no input from outside: the `javac-tool` step builds it from
+  jdk26u's sources and holds it to `jdk/javac/platform.sha256`. The clean run checks its pins before any build, so it would have
+  stopped there. `bin/gate`'s `clean_pins` now says that it is not built yet; a platform that is there and is not the pin's still
+  fails. The builds run before every check, so no check meets a missing platform.
+- **Inputs never fetched on this host:** JavaScript's corpora `typescript-cases`, `typescript-baselines` and `typescript-go`, and
+  Unicode 17.0.0's files (`bin/repr-js corpus fetch ID`, `bin/jsi ucd fetch`; all as pinned). Nothing to change in the tree.
+
+The rehearsal's other two failures (`bin/repr-asm corpus check`, `bin/repr-mlir corpus check`) were of its clone's place: under
+`.tmp/gate-clean/` both find the main checkout's corpora.
+
+**Checked.** Every line of `bin/gate --pins` in such a clone holds; JavaScript's was run by itself after the fetch.
