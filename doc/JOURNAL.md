@@ -139,3 +139,23 @@ The rehearsal's other two failures (`bin/repr-asm corpus check`, `bin/repr-mlir 
 `.tmp/gate-clean/` both find the main checkout's corpora.
 
 **Checked.** Every line of `bin/gate --pins` in such a clone holds; JavaScript's was run by itself after the fetch.
+
+## 2026-12-14: GG4 done: the repository published, this host and the server moved to it
+
+**What**, on the user's approval of each outward step:
+
+- **GitHub.** `main` pushed to the empty https://github.com/arbace/arbace: the root `3fc09232b`, the trim `e45db5107`, the pins' fix
+  `fe11a04dd`; one pack of 120 MB (§4.5 estimated 100). The seed published again as the release `seed-c8aea390`, with the command
+  `bin/seed --publish-commands` prints and the same asset as arbace-2026's. The frozen jar was not: `test/oracle/frozen-jar.url`
+  lists arbace-2026's release.
+- **Checked in a fresh clone of GitHub:** one root, whose tree is `955ca4322`, equal to the tree of `arbace-2026-final` fetched from
+  arbace-2026 by one shallow fetch; the seed's asset as pinned; `bin/arbace-2026 fetch` and `check` of the final tag by pin;
+  `bin/seed --check`, `bin/markers-check`.
+- **This host** (GGS19 (a)): `origin` is the fresh repository; the remote `arbace-2026` the old one, its tags not fetched; `/root/arbace`
+  and `.tmp/` stay, `main` and `next` on the new history. The old local branches and tags are there until GG6, so nothing is pushed
+  with `--tags` or `--follow-tags` until then.
+- **The bare repository the Mac works with** (GGS20 (a)): `main` (it was `f24b1345a`) and `next` (it was `2e9583def`) replaced once by
+  `fe11a04dd`, the one exception to never forcing; both old heads are ancestors of `arbace-2026-final`. Its work branches are as they
+  were. The Mac's session was told how to move its clone.
+
+**Next**: GG5, whose extent the user decides (doc/AGENDA.md).
