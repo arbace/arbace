@@ -1,0 +1,195 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/reporters/VerboseReporter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.reporters)
+
+(import '(java.util List)
+        '(org.testng ITestContext ITestNGMethod ITestResult TestListenerAdapter)
+        '(org.testng.internal Utils))
+
+(defclass ^:public VerboseReporter
+  :extends TestListenerAdapter
+
+  (field ^:public ^:static ^:final ^String LISTENER_PREFIX "[VerboseTestNG] ")
+
+  (field ^:private ^String suiteName)
+
+  (field ^:private ^:final ^String prefix)
+
+  (defclass ^:private ^:enum Status
+    (constants
+      (SUCCESS [ITestResult/SUCCESS])
+      (FAILURE [ITestResult/FAILURE])
+      (SKIP [ITestResult/SKIP])
+      (SUCCESS_PERCENTAGE_FAILURE [ITestResult/SUCCESS_PERCENTAGE_FAILURE])
+      (STARTED [ITestResult/STARTED]))
+
+    (field ^:private ^int status)
+
+    (constructor [this ^int i] (set! status i)))
+
+  (constructor ^:public [this ^String prefix]
+    (set! (.-prefix this) prefix))
+
+  (method ^:public beforeConfiguration ^void [this ^ITestResult tr]
+    (.beforeConfiguration super tr)
+    (.logTestResult this Status/STARTED tr true))
+
+  (method ^:public onConfigurationFailure ^void [this ^ITestResult tr]
+    (.onConfigurationFailure super tr)
+    (.logTestResult this Status/FAILURE tr true))
+
+  (method ^:public onConfigurationSkip ^void [this ^ITestResult tr]
+    (.onConfigurationSkip super tr)
+    (.logTestResult this Status/SKIP tr true))
+
+  (method ^:public onConfigurationSuccess ^void [this ^ITestResult tr]
+    (.onConfigurationSuccess super tr)
+    (.logTestResult this Status/SUCCESS tr true))
+
+  (method ^:public onTestStart ^void [this ^ITestResult tr]
+    (.logTestResult this Status/STARTED tr false))
+
+  (method ^:public onTestFailure ^void [this ^ITestResult tr]
+    (.onTestFailure super tr)
+    (.logTestResult this Status/FAILURE tr false))
+
+  (method ^:public onTestFailedButWithinSuccessPercentage ^void [this ^ITestResult tr]
+    (.onTestFailedButWithinSuccessPercentage super tr)
+    (.logTestResult this Status/SUCCESS_PERCENTAGE_FAILURE tr false))
+
+  (method ^:public onTestSkipped ^void [this ^ITestResult tr]
+    (.onTestSkipped super tr)
+    (.logTestResult this Status/SKIP tr false))
+
+  (method ^:public onTestSuccess ^void [this ^ITestResult tr]
+    (.onTestSuccess super tr)
+    (.logTestResult this Status/SUCCESS tr false))
+
+  (method ^:public onStart ^void [this ^ITestContext ctx]
+    (set! suiteName (.getName ctx))
+    (.log this
+          (java-str "RUNNING: Suite: \""
+                    suiteName
+                    "\" containing \""
+                    (alength (.getAllTestMethods ctx))
+                    "\" Tests (config: "
+                    (.getFileName (.getXmlSuite (.getSuite ctx)))
+                    ")")))
+
+  (method ^:public onFinish ^void [this ^ITestContext context]
+    (.logResults this)
+    (set! suiteName nil))
+
+  (method ^:private resultsToMethods ^ITestNGMethod/1 [this ^{:tag (List ITestResult)} results]
+    (let [result (new ITestNGMethod/1 (.size results))
+          ^:mutable ^int i 0]
+      (for-each [^ITestResult tr results]
+        (aset result i (.getMethod tr))
+        (set! i (unchecked-inc-int i)))
+      result))
+
+  (method ^:private logResults ^void [this]
+    (let [ft (.resultsToMethods this (.getFailedTests this))
+          sb (StringBuilder. "\n===============================================\n")]
+      (.append (.append (.append sb "    ") suiteName) "\n")
+      (.append (.append sb "    Tests run: ") (alength (.getAllTestMethods this)))
+      (.append (.append sb ", Failures: ") (alength ft))
+      (.append (.append sb ", Skips: ") (alength (.resultsToMethods this (.getSkippedTests this))))
+      (let [confFailures (.size (.getConfigurationFailures this))
+            confSkips (.size (.getConfigurationSkips this))]
+        (when (or (> confFailures 0) (> confSkips 0))
+          (.append (.append (.append sb "\n") "    Configuration Failures: ") confFailures)
+          (.append (.append sb ", Skips: ") confSkips))
+        (.append sb "\n===============================================")
+        (.log this (.toString sb)))))
+
+  (method ^:private logTestResult ^void [this ^Status st ^ITestResult itr ^boolean isConfMethod]
+    (let [sb (StringBuilder.)
+          ^:mutable stackTrace ""]
+      (switch st
+        STARTED (.append sb "INVOKING")
+        SKIP
+          (do
+            (.append sb "SKIPPED")
+            (set! stackTrace
+                  (if (some? (.getThrowable itr))
+                      (Utils/shortStackTrace (.getThrowable itr) false)
+                      "")))
+        FAILURE
+          (do
+            (.append sb "FAILED")
+            (set! stackTrace
+                  (if (some? (.getThrowable itr))
+                      (Utils/shortStackTrace (.getThrowable itr) false)
+                      "")))
+        SUCCESS (.append sb "PASSED")
+        SUCCESS_PERCENTAGE_FAILURE (.append sb "PASSED with failures")
+        (throw (RuntimeException. (java-str "Unsupported test status:" (.getStatus itr)))))
+      (if isConfMethod (.append sb " CONFIGURATION: ") (.append sb ": "))
+      (let [tm (.getMethod itr)
+            identLevel (.length sb)]
+        (.append sb (.getMethodDeclaration this tm))
+        (let [params (.getParameters itr)
+              paramTypes (.getParameterTypes (.getConstructorOrMethod tm))]
+          (when (and (some? params) (> (alength params) 0))
+            (if (not (== (alength params) (alength paramTypes)))
+                (do
+                  (.append sb "Wrong number of arguments were passed by the Data Provider: found ")
+                  (.append sb (alength params))
+                  (.append sb " but expected ")
+                  (.append sb (alength paramTypes)))
+                (do
+                  (.append sb "(value(s): ")
+                  (loop [^int i 0]
+                    (when (< i (alength params))
+                      (when (> i 0) (.append sb ", "))
+                      (.append sb (Utils/toString (aget params i) (aget paramTypes i)))
+                      (recur (unchecked-inc-int i))))
+                  (.append sb ")"))))
+          (if (not (identical? Status/STARTED st))
+              (do
+                (.append sb " finished in ")
+                (.append sb (unchecked-subtract (.getEndMillis itr) (.getStartMillis itr)))
+                (.append sb " ms")
+                (when-not (Utils/isStringEmpty (.getDescription tm))
+                  (.append sb "\n")
+                  (loop [^int i 0]
+                    (when (< i identLevel) (.append sb " ") (recur (unchecked-inc-int i))))
+                  (.append sb (.getDescription tm)))
+                (when (> (.getInvocationCount tm) 1)
+                  (.append sb " (")
+                  (.append sb (.getCurrentInvocationCount tm))
+                  (.append sb " of ")
+                  (.append sb (.getInvocationCount tm))
+                  (.append sb ")"))
+                (when-not (Utils/isStringEmpty stackTrace)
+                  (.append (.append sb "\n")
+                           stackTrace
+                           0
+                           (.lastIndexOf stackTrace (RuntimeBehavior/getDefaultLineSeparator)))))
+              (when (and (not isConfMethod) (> (.getInvocationCount tm) 1))
+                (.append sb " success: ")
+                (.append sb (.getSuccessPercentage tm))
+                (.append sb "%")))
+          (.log this (.toString sb))))))
+
+  (method ^:protected log ^void [this ^String message]
+    (.println System/out (.replaceAll message "(?m)^" prefix)))
+
+  (method ^:private getMethodDeclaration ^String [this ^ITestNGMethod method]
+    (let [m (.getConstructorOrMethod method)
+          buf (StringBuilder.)]
+      (.append buf "\"")
+      (if (some? suiteName) (.append buf suiteName) (.append buf "UNKNOWN"))
+      (.append buf "\"")
+      (.append buf " - ")
+      (let [tempName (Utils/annotationFormFor method)]
+        (when-not (.isEmpty tempName) (.append (.append buf (Utils/annotationFormFor method)) " "))
+        (.append buf (.getName (.getDeclaringClass m)))
+        (.append buf ".")
+        (.append buf (.getName m))
+        (.append (.append (.append buf "(") (.stringifyParameterTypes m)) ")")
+        (.toString buf))))
+
+  (method ^:public toString ^String [this]
+    (java-str "VerboseReporter{suiteName=" suiteName \})))

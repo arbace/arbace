@@ -1,0 +1,48 @@
+(ns arbace.repr.mlir.ops.bufferization
+  "bufferization's custom operation (doc/mlir/OPS-E1.md): bufferization.alloc_tensor, a hand port of
+  mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp's AllocTensorOp::parse and AllocTensorOp::print at
+  llvmorg-23.1.5. Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(defn- parse-alloc-tensor
+  ;; mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp: AllocTensorOp::parse
+  [p state]
+  (asm/parse-lparen p)
+  (let [dynamic-sizes-operands (vec (asm/parse-operand-list p))
+        _ (asm/parse-rparen p)
+        copy-keyword (boolean (asm/parse-optional-keyword p "copy"))
+        copy-operand (when copy-keyword
+                       (asm/parse-lparen p)
+                       (let [o (asm/parse-operand p)] (asm/parse-rparen p) o))
+        size-hint-keyword (boolean (asm/parse-optional-keyword p "size_hint"))
+        size-hint-operand (when size-hint-keyword (asm/parse-equal p) (asm/parse-operand p))]
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+    (asm/parse-colon p)
+    ;; parseCustomTypeWithFallback(TensorType&): TensorType has no parse method: parseType and the kind's check
+    (let [type-loc (c/current-location p)
+          type (asm/parse-type p)]
+      (when-not (c/tensor-type? type) (c/emit-error! p type-loc "invalid kind of type specified"))
+      (asm/add-types! state [type])
+      (asm/resolve-operands p dynamic-sizes-operands (vec (repeat (count dynamic-sizes-operands) 'index)) state)
+      (when copy-keyword (asm/resolve-operand p copy-operand type state))
+      (when size-hint-keyword (asm/resolve-operand p size-hint-operand 'index state))
+      (asm/add-attribute! state "operandSegmentSizes"
+                          (c/dense-i32-array [(count dynamic-sizes-operands) (if copy-keyword 1 0) (if size-hint-keyword 1 0)])))))
+
+(defn- print-alloc-tensor
+  ;; mlir/lib/Dialect/Bufferization/IR/BufferizationOps.cpp: AllocTensorOp::print
+  [q op]
+  (let [[n-dyn n-copy n-hint] (or (c/array-values (c/get-attr op "operandSegmentSizes")) [(count (asm/op-operands op)) 0 0])
+        os (vec (asm/op-operands op))]
+    (asm/print-string q "(") (asm/print-operands q (subvec os 0 n-dyn)) (asm/print-string q ")")
+    (when (= 1 n-copy) (asm/print-string q " copy(") (asm/print-operand q (nth os n-dyn)) (asm/print-string q ")"))
+    (when (= 1 n-hint) (asm/print-string q " size_hint=") (asm/print-operand q (nth os (+ n-dyn n-copy))))
+    (asm/print-optional-attr-dict q (c/get-attrs op) ["operandSegmentSizes"])
+    (asm/print-string q " : ")
+    ;; printStrippedAttrOrType(TensorType): a builtin type prints whole (its stripped print writes nothing)
+    (asm/print-type q (first (asm/op-result-types op)))))
+
+(asm/register-op! "bufferization.alloc_tensor" {:parse parse-alloc-tensor :print print-alloc-tensor :verify (c/with-ods-verify nil)})

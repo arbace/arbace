@@ -1,0 +1,494 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11PSSSignature.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.nio ByteBuffer)
+        '(java.security AlgorithmParameters
+                        GeneralSecurityException
+                        InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        InvalidParameterException
+                        Key
+                        MessageDigest
+                        NoSuchAlgorithmException
+                        PrivateKey
+                        ProviderException
+                        PublicKey
+                        SignatureException
+                        SignatureSpi)
+        '(java.security.interfaces RSAKey)
+        '(java.security.spec AlgorithmParameterSpec MGF1ParameterSpec PSSParameterSpec)
+        '(java.util Hashtable)
+        '(jdk.internal.access JavaNioAccess SharedSecrets)
+        '(sun.nio.ch DirectBuffer)
+        '(sun.security.pkcs11.wrapper CK_MECHANISM
+                                      CK_MECHANISM_INFO
+                                      CK_RSA_PKCS_PSS_PARAMS
+                                      Functions
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV)
+        '(sun.security.util KnownOIDs))
+
+(defclass ^:final P11PSSSignature
+  :extends SignatureSpi
+
+  (field ^:private ^:static ^:final ^JavaNioAccess NIO_ACCESS (SharedSecrets/getJavaNioAccess))
+
+  (field ^:private ^:static ^:final ^boolean DEBUG false)
+
+  (field ^:private ^:static ^:final ^{:tag (Hashtable String Integer)} DIGEST_LENGTHS
+    (^:diamond Hashtable.))
+
+  (static-initializer
+    (.put DIGEST_LENGTHS "SHA-1" (Integer/valueOf 20))
+    (.put DIGEST_LENGTHS "SHA-224" (Integer/valueOf 28))
+    (.put DIGEST_LENGTHS "SHA-256" (Integer/valueOf 32))
+    (.put DIGEST_LENGTHS "SHA-384" (Integer/valueOf 48))
+    (.put DIGEST_LENGTHS "SHA-512" (Integer/valueOf 64))
+    (.put DIGEST_LENGTHS "SHA-512/224" (Integer/valueOf 28))
+    (.put DIGEST_LENGTHS "SHA-512/256" (Integer/valueOf 32))
+    (.put DIGEST_LENGTHS "SHA3-224" (Integer/valueOf 28))
+    (.put DIGEST_LENGTHS "SHA3-256" (Integer/valueOf 32))
+    (.put DIGEST_LENGTHS "SHA3-384" (Integer/valueOf 48))
+    (.put DIGEST_LENGTHS "SHA3-512" (Integer/valueOf 64)))
+
+  (method ^:private ^:static toStdName ^String [^String givenDigestAlg]
+    (when (some? givenDigestAlg)
+      (let [given2 (KnownOIDs/findMatch givenDigestAlg)]
+        (if (nil? given2) givenDigestAlg (.stdName given2)))))
+
+  (method ^:private ^:static isDigestEqual ^boolean [^String stdAlg ^:mutable ^String givenAlg]
+    (if (or (nil? stdAlg) (nil? givenAlg))
+        false
+        (do
+          (set! givenAlg (P11PSSSignature/toStdName givenAlg))
+          (.equalsIgnoreCase stdAlg givenAlg))))
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:static ^:final ^String KEY_ALGO "RSA")
+
+  (field ^:private ^:final ^CK_MECHANISM mechanism)
+
+  (field ^:private ^:final ^int type)
+
+  (field ^:private ^P11Key p11Key nil)
+
+  (field ^:private ^PSSParameterSpec sigParams nil)
+
+  (field ^:private ^boolean isActive false)
+
+  (field ^:private ^:final ^String mdAlg)
+
+  (field ^:private ^MessageDigest md nil)
+
+  (field ^:private ^Session session)
+
+  (field ^:private ^int mode)
+
+  (field ^:private ^boolean initialized false)
+
+  (field ^:private ^:final ^byte/1 buffer (new byte/1 1))
+
+  (field ^:private ^int bytesProcessed 0)
+
+  (field ^:private ^:static ^:final ^int M_SIGN 1)
+
+  (field ^:private ^:static ^:final ^int M_VERIFY 2)
+
+  (field ^:private ^:static ^:final ^int T_DIGEST 1)
+
+  (field ^:private ^:static ^:final ^int T_UPDATE 2)
+
+  (constructor :throws [NoSuchAlgorithmException PKCS11Exception] [this ^Token token
+                                                                   ^String algorithm ^long mechId]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) (CK_MECHANISM. mechId))
+    (let [idx (.indexOf algorithm "with")]
+      (set! (.-mdAlg this)
+            (when-not (== idx -1) (P11PSSSignature/toStdName (.substring algorithm 0 idx))))
+      (switch (unchecked-int mechId)
+        (14 71 67 68 69 103 99 100 101) (do (set! type T_UPDATE) (set! (.-md this) nil))
+        13
+          (do
+            (when (and (some? (.-mdAlg this))
+                       (nil? (.getMechanismInfo token (Functions/getHashMechId (.-mdAlg this)))))
+              (throw (NoSuchAlgorithmException. (java-str "Unsupported algorithm: " algorithm))))
+            (set! (.-md this)
+                  (when (some? (.-mdAlg this)) (MessageDigest/getInstance (.-mdAlg this))))
+            (set! type T_DIGEST))
+        (throw (ProviderException. (java-str "Unsupported mechanism: " mechId))))))
+
+  (method ^:private ^:static genDefaultParams :throws [SignatureException] ^PSSParameterSpec [^String digestAlg
+                                                                                              ^P11Key key]
+    (let [^:mutable ^int mdLen 0]
+      (try
+        (set! mdLen (.intValue (cast Integer (.get DIGEST_LENGTHS digestAlg))))
+        (catch NullPointerException npe
+          (throw (SignatureException. (java-str "Unsupported digest: " digestAlg)))))
+      (let [saltLen (Integer/min mdLen
+                                 (unchecked-subtract-int
+                                   (unchecked-subtract-int
+                                     (bit-shift-right-int (.length key) 3)
+                                     mdLen)
+                                   2))]
+        (PSSParameterSpec. digestAlg
+                           "MGF1"
+                           (MGF1ParameterSpec. digestAlg)
+                           saltLen
+                           PSSParameterSpec/TRAILER_FIELD_BC))))
+
+  (method ^:private ensureInitialized :throws [SignatureException] ^void [this]
+    (.ensureValid token)
+    (when (nil? (.-p11Key this)) (throw (SignatureException. "Missing key")))
+    (when (nil? (.-sigParams this))
+      (when (nil? (.-mdAlg this))
+        (throw (SignatureException. "Parameters required for RSASSA-PSS signature")))
+      (set! (.-sigParams this) (P11PSSSignature/genDefaultParams (.-mdAlg this) (.-p11Key this)))
+      (.setParameter (.-mechanism this)
+                     (CK_RSA_PKCS_PSS_PARAMS. (.-mdAlg this)
+                                              "MGF1"
+                                              (.-mdAlg this)
+                                              (.getSaltLength sigParams))))
+    (when-not initialized
+      (try (.initialize this) (catch ProviderException pe (throw (SignatureException. pe))))))
+
+  (method ^:private reset ^void [this ^boolean doCancel]
+    (when-not (not initialized)
+      (set! initialized false)
+      (try
+        (when (some? session)
+          (when (and doCancel (.-explicitCancel token)) (.cancelOperation this)))
+        (finally
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (set! isActive false)))))
+
+  (method ^:private cancelOperation ^void [this]
+    (.ensureValid token)
+    (when DEBUG (.print System/out "Cancelling operation"))
+    (if (P11Util/trySessionCancel token
+                                  session
+                                  (if (== mode M_SIGN)
+                                      PKCS11Constants/CKF_SIGN
+                                      PKCS11Constants/CKF_VERIFY))
+        (when DEBUG (.println System/out " by C_SessionCancel"))
+        (try
+          (if (== mode M_SIGN)
+              (if (== type T_UPDATE)
+                  (do
+                    (when DEBUG (.println System/out " by C_SignFinal"))
+                    (.C_SignFinal (.-p11 token) (.id session) 0))
+                  (let [^byte/1 digest (if (nil? md) (new byte/1 0) (.digest md))]
+                    (when DEBUG (.println System/out " by C_Sign"))
+                    (.C_Sign (.-p11 token) (.id session) digest)))
+              (let [signature (new byte/1
+                                   (bit-shift-right-int (unchecked-add-int (.length p11Key) 7) 3))]
+                (if (== type T_UPDATE)
+                    (do
+                      (when DEBUG (.println System/out " by C_VerifyFinal"))
+                      (.C_VerifyFinal (.-p11 token) (.id session) signature))
+                    (let [^byte/1 digest (if (nil? md) (new byte/1 0) (.digest md))]
+                      (when DEBUG (.println System/out " by C_Verify"))
+                      (.C_Verify (.-p11 token) (.id session) digest signature)))))
+          (catch PKCS11Exception e
+            (when-not (.match e PKCS11Exception$RV/CKR_OPERATION_NOT_INITIALIZED)
+              (when (== mode M_SIGN) (throw (ProviderException. "cancel failed" e))))))))
+
+  (method ^:private initialize :throws [ProviderException] ^void [this]
+    (when DEBUG (.println System/out "Initializing"))
+    (when (nil? p11Key) (throw (ProviderException. "No Key found, call initSign/initVerify first")))
+    (let [keyID (.getKeyID p11Key)]
+      (try
+        (when (nil? session) (set! session (.getOpSession token)))
+        (if (== mode M_SIGN)
+            (.C_SignInit (.-p11 token) (.id session) mechanism keyID)
+            (.C_VerifyInit (.-p11 token) (.id session) mechanism keyID))
+        (catch PKCS11Exception e
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (throw (ProviderException. "Initialization failed" e))))
+      (when-not (== bytesProcessed 0) (set! bytesProcessed 0) (when (some? md) (.reset md)))
+      (set! initialized true)
+      (set! isActive false)
+      (when DEBUG (.println System/out "Initialized"))))
+
+  (method ^:private checkKeySize :throws [InvalidKeyException] ^void [this ^Key key]
+    (when DEBUG (.print System/out "Checking Key"))
+    (when-not (.equals (.getAlgorithm key) KEY_ALGO)
+      (throw (InvalidKeyException. (java-str (java-str "Only " KEY_ALGO) " keys are supported"))))
+    (let [^:mutable ^CK_MECHANISM_INFO mechInfo nil]
+      (try
+        (set! mechInfo (.getMechanismInfo token (.-mechanism mechanism)))
+        (catch PKCS11Exception e
+          (when DEBUG (.println System/out "Unexpected exception") (.printStackTrace e))))
+      (let [^:mutable ^int keySize 0]
+        (when (some? mechInfo)
+          (cond
+            (instance? P11Key key)
+              (set! keySize
+                    (bit-shift-right-int (unchecked-add-int (.length (cast P11Key key)) 7) 3))
+            (instance? RSAKey key)
+              (set! keySize (bit-shift-right-int (.bitLength (.getModulus (cast RSAKey key))) 3))
+            :else (throw (InvalidKeyException. (java-str "Unrecognized key type " key))))
+          (when (and (not (== (.-iMinKeySize mechInfo) 0))
+                     (< keySize (bit-shift-right-int (.-iMinKeySize mechInfo) 3)))
+            (throw (InvalidKeyException.
+                     (java-str (java-str KEY_ALGO " key must be at least ")
+                               (.-iMinKeySize mechInfo)
+                               " bits"))))
+          (when (and (not (== (.-iMaxKeySize mechInfo) Integer/MAX_VALUE))
+                     (> keySize (bit-shift-right-int (.-iMaxKeySize mechInfo) 3)))
+            (throw (InvalidKeyException.
+                     (java-str (java-str KEY_ALGO " key must be at most ")
+                               (.-iMaxKeySize mechInfo)
+                               " bits")))))
+        (when (some? (.-sigParams this))
+          (let [digestAlg (.getDigestAlgorithm (.-sigParams this))
+                sLen (.getSaltLength (.-sigParams this))
+                hLen (.intValue (cast Integer
+                                      (.get DIGEST_LENGTHS (P11PSSSignature/toStdName digestAlg))))
+                minKeyLen (^[int int] Math/addExact (Math/addExact sLen hLen) 2)]
+            (when (< keySize minKeyLen)
+              (throw (InvalidKeyException.
+                       (java-str "Key is too short for current params, need min " minKeyLen)))))))))
+
+  (method ^:private setSigParams :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                     ^AlgorithmParameterSpec p]
+    (when (nil? p) (throw (InvalidAlgorithmParameterException. "PSS Parameter required")))
+    (if-instance [^PSSParameterSpec params p]
+      (when-not (identical? params (.-sigParams this))
+        (let [digestAlgorithm (.getDigestAlgorithm params)]
+          (when (and (some? (.-mdAlg this))
+                     (not (P11PSSSignature/isDigestEqual (.-mdAlg this) digestAlgorithm)))
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str "Digest algorithm in Signature parameters must be " (.-mdAlg this)))))
+          (try
+            (when (nil? (.getMechanismInfo token (Functions/getHashMechId digestAlgorithm)))
+              (throw (InvalidAlgorithmParameterException.
+                       (java-str "Unsupported digest algorithm: " digestAlgorithm))))
+            (catch PKCS11Exception pe (throw (InvalidAlgorithmParameterException. pe))))
+          (let [digestLen (cast Integer
+                                (.get DIGEST_LENGTHS (P11PSSSignature/toStdName digestAlgorithm)))]
+            (when (nil? digestLen)
+              (throw (InvalidAlgorithmParameterException.
+                       (java-str "Unsupported digest algorithm in Signature parameters: "
+                                 digestAlgorithm))))
+            (when-not (.equalsIgnoreCase (.getMGFAlgorithm params) "MGF1")
+              (throw (InvalidAlgorithmParameterException. "Only supports MGF1")))
+            (let [^:mutable mgfDigestAlgo digestAlgorithm
+                  mgfParams (.getMGFParameters params)]
+              (when (some? mgfParams)
+                (when-not (instance? MGF1ParameterSpec mgfParams)
+                  (throw
+                    (InvalidAlgorithmParameterException. "Only MGF1ParameterSpec is supported")))
+                (set! mgfDigestAlgo (.getDigestAlgorithm (cast MGF1ParameterSpec mgfParams))))
+              (when-not (== (.getTrailerField params) PSSParameterSpec/TRAILER_FIELD_BC)
+                (throw (InvalidAlgorithmParameterException. "Only supports TrailerFieldBC(1)")))
+              (let [saltLen (.getSaltLength params)]
+                (cond
+                  (some? (.-p11Key this))
+                    (let [maxSaltLen (unchecked-subtract-int
+                                       (unchecked-subtract-int
+                                         (bit-shift-right-int
+                                           (unchecked-add-int (.length (.-p11Key this)) 7)
+                                           3)
+                                         (.intValue digestLen))
+                                       2)]
+                      (when DEBUG
+                        (.println System/out (java-str "Max saltLen = " maxSaltLen))
+                        (.println System/out (java-str "Curr saltLen = " saltLen)))
+                      (when (or (< maxSaltLen 0) (> saltLen maxSaltLen))
+                        (throw
+                          (InvalidAlgorithmParameterException. "Invalid with current key size"))))
+                  DEBUG (.println System/out "No key available for validating saltLen"))
+                (try
+                  (.setParameter (.-mechanism this)
+                                 (CK_RSA_PKCS_PSS_PARAMS.
+                                   digestAlgorithm
+                                   "MGF1"
+                                   mgfDigestAlgo
+                                   saltLen))
+                  (set! (.-sigParams this) params)
+                  (catch IllegalArgumentException iae
+                    (throw (InvalidAlgorithmParameterException. iae)))))))))
+      (throw (InvalidAlgorithmParameterException. "Only PSSParameterSpec is supported"))))
+
+  (method ^:protected engineInitVerify :throws [InvalidKeyException] ^void [this
+                                                                            ^PublicKey publicKey]
+    (when (nil? publicKey) (throw (InvalidKeyException. "Key must not be null")))
+    (when-not (identical? publicKey p11Key) (.checkKeySize this publicKey))
+    (.reset this true)
+    (set! mode M_VERIFY)
+    (set! p11Key (P11KeyFactory/convertKey token publicKey KEY_ALGO))
+    (when (and (some? (.-p11Key this)) (some? (.-sigParams this)))
+      (try (.initialize this) (catch ProviderException pe (throw (InvalidKeyException. pe))))))
+
+  (method ^:protected engineInitSign :throws [InvalidKeyException] ^void [this
+                                                                          ^PrivateKey privateKey]
+    (when (nil? privateKey) (throw (InvalidKeyException. "Key must not be null")))
+    (when-not (identical? privateKey p11Key) (.checkKeySize this privateKey))
+    (.reset this true)
+    (set! mode M_SIGN)
+    (set! p11Key (P11KeyFactory/convertKey token privateKey KEY_ALGO))
+    (when (and (some? (.-p11Key this)) (some? (.-sigParams this)))
+      (try (.initialize this) (catch ProviderException pe (throw (InvalidKeyException. pe))))))
+
+  (method ^:protected engineUpdate :throws [SignatureException] ^void [this ^byte b]
+    (.ensureInitialized this)
+    (set! isActive true)
+    (aset buffer 0 b)
+    (.engineUpdate this buffer 0 1))
+
+  (method ^:protected engineUpdate :throws [SignatureException] ^void [this ^byte/1 b ^int ofs
+                                                                       ^int len]
+    (.ensureInitialized this)
+    (when-not (== len 0)
+      (when (< (unchecked-add-int len bytesProcessed) 0)
+        (throw (ProviderException. "Processed bytes limits exceeded.")))
+      (set! isActive true)
+      (switch type
+        T_UPDATE
+          (try
+            (if (== mode M_SIGN)
+                (do
+                  (when DEBUG (.println System/out (java-str this ": Calling C_SignUpdate")))
+                  (.C_SignUpdate (.-p11 token) (.id session) 0 b ofs len))
+                (do
+                  (when DEBUG (.println System/out (java-str this ": Calling C_VerfifyUpdate")))
+                  (.C_VerifyUpdate (.-p11 token) (.id session) 0 b ofs len)))
+            (set! bytesProcessed (unchecked-add-int bytesProcessed len))
+            (catch PKCS11Exception e (.reset this false) (throw (ProviderException. e))))
+        T_DIGEST
+          (do
+            (when (nil? md) (throw (ProviderException. "PSS Parameters required")))
+            (.update md b ofs len)
+            (set! bytesProcessed (unchecked-add-int bytesProcessed len)))
+        (throw (ProviderException. "Internal error")))))
+
+  (method ^:protected engineUpdate ^void [this ^ByteBuffer byteBuffer]
+    (try (.ensureInitialized this) (catch SignatureException se (throw (ProviderException. se))))
+    (let [len (.remaining byteBuffer)]
+      (when-not (<= len 0)
+        (set! isActive true)
+        (switch type
+          T_UPDATE
+            (if (not (instance? DirectBuffer byteBuffer))
+                (.engineUpdate super byteBuffer)
+                (let [ofs (.position byteBuffer)]
+                  (.acquireSession NIO_ACCESS byteBuffer)
+                  (try
+                    (let [addr (.getBufferAddress NIO_ACCESS byteBuffer)]
+                      (if (== mode M_SIGN)
+                          (do
+                            (when DEBUG
+                              (.println System/out (java-str this ": Calling C_SignUpdate")))
+                            (.C_SignUpdate (.-p11 token)
+                                           (.id session)
+                                           (unchecked-add addr ofs)
+                                           nil
+                                           0
+                                           len))
+                          (do
+                            (when DEBUG
+                              (.println System/out (java-str this ": Calling C_VerifyUpdate")))
+                            (.C_VerifyUpdate (.-p11 token)
+                                             (.id session)
+                                             (unchecked-add addr ofs)
+                                             nil
+                                             0
+                                             len)))
+                      (set! bytesProcessed (unchecked-add-int bytesProcessed len))
+                      (.position byteBuffer (unchecked-add-int ofs len)))
+                    (catch PKCS11Exception e
+                      (.reset this false)
+                      (throw (ProviderException. "Update failed" e)))
+                    (finally (.releaseSession NIO_ACCESS byteBuffer)))))
+          T_DIGEST
+            (do
+              (when (nil? md) (throw (ProviderException. "PSS Parameters required")))
+              (.update md byteBuffer)
+              (set! bytesProcessed (unchecked-add-int bytesProcessed len)))
+          (do (.reset this false) (throw (ProviderException. "Internal error")))))))
+
+  (method ^:protected engineSign :throws [SignatureException] ^byte/1 [this]
+    (.ensureInitialized this)
+    (let [^:mutable doCancel true]
+      (when DEBUG (.print System/out "Generating signature"))
+      (try
+        (let [^:mutable ^byte/1 signature nil]
+          (if (== type T_UPDATE)
+              (do
+                (when DEBUG (.println System/out " by C_SignFinal"))
+                (set! signature (.C_SignFinal (.-p11 token) (.id session) 0)))
+              (do
+                (when (nil? md) (throw (ProviderException. "PSS Parameters required")))
+                (let [digest (.digest md)]
+                  (when DEBUG (.println System/out " by C_Sign"))
+                  (set! signature (.C_Sign (.-p11 token) (.id session) digest)))))
+          (set! doCancel false)
+          signature)
+        (catch PKCS11Exception pe (set! doCancel false) (throw (ProviderException. pe)))
+        (catch ProviderException e (throw e))
+        (finally (.reset this doCancel)))))
+
+  (method ^:protected engineVerify :throws [SignatureException] ^boolean [this ^byte/1 signature]
+    (.ensureInitialized this)
+    (let [^:mutable doCancel true]
+      (when DEBUG (.print System/out "Verifying signature"))
+      (try
+        (if (== type T_UPDATE)
+            (do
+              (when DEBUG (.println System/out " by C_VerifyFinal"))
+              (.C_VerifyFinal (.-p11 token) (.id session) signature))
+            (do
+              (when (nil? md) (throw (ProviderException. "PSS Parameters required")))
+              (let [digest (.digest md)]
+                (when DEBUG (.println System/out " by C_Verify"))
+                (.C_Verify (.-p11 token) (.id session) digest signature))))
+        (set! doCancel false)
+        true
+        (catch PKCS11Exception pe
+          (set! doCancel false)
+          (if (or (or (.match pe PKCS11Exception$RV/CKR_SIGNATURE_INVALID)
+                      (.match pe PKCS11Exception$RV/CKR_SIGNATURE_LEN_RANGE))
+                  (.match pe PKCS11Exception$RV/CKR_DATA_LEN_RANGE))
+              false
+              (throw (ProviderException. pe))))
+        (catch ProviderException e (throw e))
+        (finally (.reset this doCancel)))))
+
+  (method ^:protected engineSetParameter :throws [InvalidParameterException] ^void [this
+                                                                                    ^String param
+                                                                                    value]
+    (throw (UnsupportedOperationException. "setParameter() not supported")))
+
+  (method ^:protected engineSetParameter :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                             ^AlgorithmParameterSpec params]
+    (when isActive (throw (ProviderException. "Cannot set parameters during operations")))
+    (.setSigParams this params)
+    (when (== type T_DIGEST)
+      (try
+        (set! (.-md this) (MessageDigest/getInstance (.getDigestAlgorithm sigParams)))
+        (catch NoSuchAlgorithmException nsae (throw (InvalidAlgorithmParameterException. nsae)))))
+    (when (and (some? (.-p11Key this)) (some? (.-sigParams this)))
+      (try
+        (.initialize this)
+        (catch ProviderException pe (throw (InvalidAlgorithmParameterException. pe))))))
+
+  (method ^:protected engineGetParameter :throws [InvalidParameterException] [this ^String param]
+    (throw (UnsupportedOperationException. "getParameter() not supported")))
+
+  (method ^:protected engineGetParameters ^AlgorithmParameters [this]
+    (when (some? (.-sigParams this))
+      (try
+        (let [ap (AlgorithmParameters/getInstance "RSASSA-PSS" (.-provider token))]
+          (.init ap (.-sigParams this))
+          (return ap))
+        (catch GeneralSecurityException e (throw (RuntimeException. e)))))
+    nil))

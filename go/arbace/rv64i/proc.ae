@@ -1,0 +1,259 @@
+;; rv64i's child processes (RV9+, "As built: RV9+, processes and speed"; emu's proc.go the shared part, a64i's proc.go the same
+;; for arm64). A clone without CLONE_THREAD that shares the memory (CLONE_VM, CLONE_VFORK: Go's os/exec, musl's posix_spawn) is a
+;; vfork child: a copy of the calling CPU, a0 0, on its stack (or the parent's, which vfork's parent does not use meanwhile), run
+;; here on the parent's goroutine to its execve or its end, the parent's other threads waiting (the baton held: a choice, Linux runs
+;; them), with copies of crt's descriptors, signal actions, mask and directory (crt's ForkBegin), signal actions of its own, nothing
+;; pending, its own pid. Its execve starts the new process (emu's Procs.Exec: an executable of riscv64 only, run on rv64i by this
+;; driver as a host process; anything else ENOEXEC) and ends the child; its exit or a fatal signal before ends it with that status.
+;; clone gives the parent the child's pid. A fork that copies the memory (no CLONE_VM) stays ENOSYS (RVS120).
+
+(in-ns 'go.arbace.rv64i) (go/file "proc.go" :imports [
+    [fmt "fmt"]
+    [os "os"]
+
+    [crt "arbace/crt"]
+    [emu "arbace/emu"]])
+
+
+(go/type vforkChild "vforkChild is a vfork child's state: what it asked of its process before its execve (setsid, setpgid), and the pid of the
+process its execve started (0: none yet).
+" (struct
+    ^{:tag emu/ChildAttr} attr
+    ^int execPid))
+
+
+(go/const "clone's flags a process's clone reads.\n"
+  [^{:tag uint64 :val 256} procCloneVM 0x100]
+  [^{:tag uint64 :val 16384} procCloneVfork 0x4000]
+  [^{:tag uint64 :val 65536} procCloneThread 0x10000])
+
+
+(go/var ^{:tag uint64 :doc "startIgnored is the signals the process starts with ignored (bit sig-1) when startIgnoredSet: the --sigign of the
+driver that runs an execve's new image (execve keeps SIG_IGN), else the host's own (inheritedIgnored).
+"} startIgnored)
+
+(go/var ^bool startIgnoredSet)
+
+
+(go/func SetStartIgnored "SetStartIgnored sets the signals the process starts with ignored (bit sig-1), the driver's --sigign.\n" [^uint64 mask]
+  (set! (values startIgnored startIgnoredSet) (values mask true)))
+
+
+(go/method spawnChild "spawnChild is clone(flags, stack, ptid, tls, ctid) of a process: with CLONE_VM (CLONE_VFORK or not) the vfork child run to
+its execve or its end; its pid (CLONE_PARENT_SETTID stores it). Without CLONE_VM, a fork that copies the memory: ENOSYS.
+" ^int64 [^{:tag (* CPU)} c ^uint64 flags ^uint64 stack ^uint64 ptid ^uint64 tls ^uint64 ctid]
+  (when (or (== (bit-and flags procCloneVM) 0) (== injLinux "noproc"))
+    (return (- eNOSYS)))
+
+  (let [k (.-K c)
+        sys (.-Sys k)
+        st (.ForkBegin sys)
+        p (.p c)
+        np (new proc)
+        n (new CPU)]
+    (set! (deref n) (deref c))
+    (set! (.-actions np) (.-actions p))
+    (set! (values (.-tasks np) (.-cpus np) (.-tramp np) (.-nextFd np)) (values (lit (map int (* crt/Task))) (lit (map int (* CPU))) (.-tramp p) (.-nextFd p)))
+    (when (!= (.-polls p) nil)
+      (set! (.-polls np) (lit (map int (* pollObj))))
+      (range [fd o (.-polls p)]
+        (aset (.-polls np) fd o)))
+
+    (set! (.-P n) np)
+    (set! (values (.-Tid n) (.-Steps n) (.-Pending n) (.-Delivered n) (.-Ignored n) (.-SysHook n) (.-threaded n) (.-exited n)) (values 0 0 0 nil nil nil false false))
+    (set! (values (.-restart n) (.-Done n) (.-Code n) (.-Signal n) (.-Reason n)) (values false false 0 0 ""))
+    (set! (.-Pid n) (+ 800000 (.-Pid c)))
+    (set! (.-child n) (addr (lit vforkChild)))
+    (aset (.-X n) 10 0)
+    (when (!= stack 0)
+      (aset (.-X n) 2 stack))
+
+    (when (!= (bit-and flags crt/CloneSettls) 0)
+      (aset (.-X n) 4 tls))
+
+    (when (!= (bit-and flags crt/CloneChildSettid) 0)
+      (.Write (.-AS c) ctid 4 (conv uint64 (.-Pid n))))
+
+    (when strace
+      (fmt/Fprintf os/Stderr "rv64i: [%d] vfork child %d runs\n" (.tid c) (.-Pid n)))
+
+    ;; the child runs until its execve or its end (Step false); a panic out of it (crt's) restores the parent's state first
+    ((fn []
+       (defer (.ForkEnd sys st))
+       (while (and (.Step n) (== (.-execPid (.-child n)) 0)))))
+
+    (let [pid (.-execPid (.-child n))]
+      (when (== pid 0)
+        (let [status (bit-and (.-Code n) 0xff)]
+          (set! status (<< status 8))
+          (when (!= (.-Signal n) 0)
+            (set! status (bit-and (.-Signal n) 0x7f)))
+
+          (set! pid (.Ended (.-Procs k) status))))
+
+      (when strace
+        (fmt/Fprintf os/Stderr "rv64i: [%d] vfork child ended: pid %d\n" (.tid c) pid))
+
+      (when (!= (bit-and flags crt/CloneParentSettid) 0)
+        (.Write (.-AS c) ptid 4 (conv uint64 pid)))
+
+      (conv int64 pid))))
+
+
+(go/method ignoredMask "ignoredMask is the signals the process ignores (bit sig-1): SIG_IGN's, which execve keeps.\n" ^uint64 [^{:tag (* CPU)} c]
+  (let [p (.p c)
+        ^uint64 m 0]
+    (for [sig 1] (<= sig 64) (inc! sig)
+      (when (== (aget (aget (.-actions p) sig) 0) 1)
+        (set! m bit-or (sigBit sig))))
+
+    m))
+
+
+(go/method execve "execve(path, argv, envp): the new image started by emu's Procs (riscv64's executables only: anything else ENOEXEC, never
+run on the host). In a vfork child the child ends there (its parent's clone returns the new process's pid); in a process, the
+process waits for the new image and ends as it ends (exit_group's status, or its signal).
+" ^int64 [^{:tag (* CPU)} c ^{:tag (array 6 uint64)} args]
+  (let [k (.-K c)]
+    (when (== (.-Procs k) nil)
+      (return (- eNOSYS)))
+
+    (let [(values path ok1) (emu/CString (.-AS c) (aget args 0))
+          (values argv ok2) (emu/CStrings (.-AS c) (aget args 1))
+          (values envp ok3) (emu/CStrings (.-AS c) (aget args 2))]
+      (when (not (and ok1 ok2 ok3))
+        (return (- eFAULT)))
+
+      (let [^{:tag emu/ChildAttr} attr (zero emu/ChildAttr)]
+        (when (!= (.-child c) nil)
+          (set! attr (.-attr (.-child c))))
+
+        (set! (.-Ignored attr) (.ignoredMask c))
+        (when (!= (.-child c) nil)
+          (let [(values pid e) (.Exec (.-Procs k) (.-Sys k) path argv envp attr)]
+            (when (!= e 0)
+              (return (- (conv int64 e))))
+
+            (set! (.-execPid (.-child c)) pid)
+            (return 0)))
+
+        (let [(values st e) (.ExecWait (.-Procs k) (.-Sys k) path argv envp attr)]
+          (when (!= e 0)
+            (return (- (conv int64 e))))
+
+          (if (== (bit-and st 0x7f) 0)
+            (set! (values (.-Done c) (.-Code c)) (values true (bit-and (>> st 8) 0xff)))
+            (.raise c (bit-and st 0x7f) ":exec'd image's signal"))
+
+          0)))))
+
+
+(go/method procCall "procCall answers the process calls rv64i takes before emu's kernel (true): wait4 and waitid (the wait a loop of looks, the
+other threads running), kill of a child, and in a vfork child setsid, setpgid (kept for its execve), prlimit64, setrlimit and prctl
+(the driver's own, never changed by a child: 0). false: not one of them.
+" [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args] :results [int64 bool]
+  (let [ps (.-Procs (.-K c))]
+    (when (== ps nil)
+      (return 0 false))
+
+    (let [intr (fn [] :results [bool]
+                 (.hostSignals c)
+                 (return (.interrupted c)))
+          yield (fn []
+                  (when (.-threaded c)
+                    (.Yield (.-Sys (.-K c)))))]
+      (switch name
+        (case ["wait4"]
+          (return (.Wait4 ps (.-AS c) (conv int (conv int32 (aget args 0))) (aget args 1) (conv int (conv int32 (aget args 2))) (aget args 3) intr yield) true))
+        (case ["waitid"]
+          (return (.Waitid ps (.-AS c) (conv int (conv int32 (aget args 0))) (conv int (conv int32 (aget args 1))) (aget args 2) (conv int (conv int32 (aget args 3))) intr yield) true))
+        (case ["kill"]
+          (return (.Kill ps (conv int (conv int32 (aget args 0))) (conv int (aget args 1)))))))
+
+    (when (== (.-child c) nil)
+      (return 0 false))
+
+    (switch name
+      (case ["setsid"]
+        (set! (.-Setsid (.-attr (.-child c))) true)
+        (return (conv int64 (.-Pid c)) true))
+      (case ["setpgid"]
+        (set! (.-Setpgid (.-attr (.-child c))) true)
+        (set! (.-Pgid (.-attr (.-child c))) (conv int (conv int32 (aget args 1))))
+        (return 0 true))
+      (case ["prlimit64"]
+        (when (== (aget args 2) 0)
+          (return 0 false))
+
+        (return 0 true))
+      (case ["setrlimit" "prctl"]
+        (return 0 true))
+      (case ["getpid"]
+        (return (conv int64 (.-Pid c)) true))
+      (case ["getppid"]
+        (return (conv int64 (- (.-Pid c) 800000)) true)))
+
+    (return 0 false)))
+
+
+(go/method hostSignals "hostSignals gives the process the host signals its driver received (emu's TakeHostSignals, a child's driver), each as
+kill(getpid(), sig) from outside: at a system call's end and a quantum's.
+" [^{:tag (* CPU)} c]
+  (let [m (emu/TakeHostSignals)]
+    (when (== m 0)
+      (return))
+
+    (for [sig 1] (<= sig 64) (inc! sig)
+      (when (and (!= (bit-and m (sigBit sig)) 0) (not (.-Done c)))
+        (.kill c "kill" (lit (array 6 uint64) (conv uint64 (.-Pid c)) (conv uint64 sig) 0 0 0 0))))))
+
+
+
+(go/func SetTmpDir "SetTmpDir confines the guest's /tmp to dir (the driver's --tmpdir: a child's driver keeps its parent's confinement whatever the
+environment its guest passed).
+" [^string dir]
+  (set! tmpDir dir))
+
+
+(go/func TmpDir "TmpDir is the directory the guest's /tmp is confined to (empty: none).\n" ^string []
+  tmpDir)
+
+
+(go/var ^{:tag string :doc "selfExe is the program's executable as the host names it (absolute), the guest's /proc/self/exe (the driver's
+SetSelfExe; empty: the host's, the driver's own).
+"} selfExe)
+
+
+(go/func SetSelfExe "SetSelfExe names the program's executable (absolute), which the guest's /proc/self/exe names (os.Executable: the go
+command starts itself so, and the safety rule refuses the driver's own executable).
+" [^string path]
+  (set! selfExe path))
+
+
+(go/func hostPath "hostPath is the host's name of the guest's path p: the program's executable for /proc/self/exe, a name under /tmp
+confined to tmpDir (emu.MapTmp); p and false when neither.
+" [^string p] :results [string bool]
+  (when (and (!= selfExe "") (== p "/proc/self/exe"))
+    (return selfExe true))
+
+  (emu/MapTmp tmpDir p))
+
+
+(go/method readSelfExe "readSelfExe is readlinkat(dirfd, \"/proc/self/exe\", buf, size): the program's executable's name, truncated to size
+(Linux's: no NUL); false for any other path.
+" [^{:tag (* CPU)} c ^{:tag (array 6 uint64)} args] :results [int64 bool]
+  (when (or (== (aget args 1) 0) (!= (.CString (.-M (.-AS c)) (aget args 1)) "/proc/self/exe"))
+    (return 0 false))
+
+  (let [b (conv (slice byte) selfExe)
+        n (conv int (aget args 3))]
+    (when (<= n 0)
+      (return (- eINVAL) true))
+
+    (when (> (len b) n)
+      (set! b (subslice b _ n)))
+
+    (when (not (.WriteBytes (.-AS c) (aget args 2) b))
+      (return (- eFAULT) true))
+
+    (return (conv int64 (len b)) true)))

@@ -1,0 +1,51 @@
+;; The C API at the compiled level (OC215 (a), the user 2026-11-10; doc/ocaml/OCAML-SURVEY.md, "As built: OC215"): a test's C stubs
+;; run by ci beside the translated program, through arbace/oicapi's boundary as oi runs them (the C API on ci). Given to bin/j2g as a
+;; second --main tree by bin/oi's compiled level for the shards of the programs with C stubs: this file, the package's listing with it
+;; (ocamlprog.ae), and the packages arbace/oi and arbace/oicapi copied beside (ci and crt are j2g's own).
+;;
+;; The Java runtime (jdk/ocaml/ocaml/rt/CApi.ae) and this main speak through capiPath, a file jrt's host serves here (as execPath,
+;; OC208): the runtime writes a message and reads the reply, u32 its length then it. The messages, the wire form and the session are
+;; arbace/oicapi's (wire.go, its Handle; queue 413 moved them there from this file, so that the light level's server, the driver's
+;; `oi capi`, answers with the same code).
+(in-ns 'go.arbace.cmd.ocamlprog)
+
+(go/file "capi.go" :imports [[binary "encoding/binary"] [io "io"] [jrt "arbace/jrt"] [oicapi "arbace/oicapi"]])
+
+(go/const ^{:doc "capiPath is the file the runtime's CApi writes its messages to (as execPath: a path no file system lets a program\ncreate, so that at the light level the open fails and an external with no Java implementation is missing as before).\n"}
+  capiPath "/proc/self/ocaml-capi")
+
+(go/func init []
+  (set! hostWrap (fn ^jrt/Host [^jrt/Host h] (lit capiHost :execHost (assert execHost h))))
+  (set! atEnd oicapi/FlushStubs))
+
+(go/type capiHost "capiHost serves capiPath, its other files the host's (execHost embedded: its optional interfaces stay).\n" (struct execHost))
+
+(go/method Open [^capiHost h ^string name ^int flag ^uint32 perm] :results [jrt/HostFile error]
+  (when (== name capiPath)
+    (return (addr (lit capiFile)) nil))
+  (return (.Open (.-execHost h) name flag perm)))
+
+
+;; ---- the file
+
+(go/type capiFile "capiFile is the runtime's end of the channel: a message written is handled at once, its reply read next.\n"
+  (struct ^{:tag (slice byte)} reply ^int pos))
+
+(go/method Write [^{:tag (* capiFile)} f ^{:tag (slice byte)} p] :results [int error]
+  (let [msg (append (lit (slice byte)) (spread p))
+        out (oicapi/Handle msg)]
+    (set! (.-reply f) (append (.AppendUint32 binary/BigEndian (lit (slice byte)) (conv uint32 (len out))) (spread out)))
+    (set! (.-pos f) 0)
+    (return (len p) nil)))
+
+(go/method Read [^{:tag (* capiFile)} f ^{:tag (slice byte)} p] :results [int error]
+  (when (>= (.-pos f) (len (.-reply f)))
+    (return 0 io/EOF))
+  (let [n (copy p (subslice (.-reply f) (.-pos f)))]
+    (set! (.-pos f) (+ (.-pos f) n))
+    (return n nil)))
+
+(go/method Seek [^{:tag (* capiFile)} f ^int64 offset ^int whence] :results [int64 error]
+  (return 0 nil))
+
+(go/method Close ^error [^{:tag (* capiFile)} f] nil)

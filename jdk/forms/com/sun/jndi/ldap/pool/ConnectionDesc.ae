@@ -1,0 +1,71 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/pool/ConnectionDesc.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.pool)
+
+(import '(java.util.concurrent.locks ReentrantLock))
+
+(defclass ^:final ConnectionDesc
+  (field ^:private ^:static ^:final ^boolean debug Pool/debug)
+
+  (field ^:static ^:final ^byte BUSY (unchecked-byte 0))
+
+  (field ^:static ^:final ^byte IDLE (unchecked-byte 1))
+
+  (field ^:static ^:final ^byte EXPIRED (unchecked-byte 2))
+
+  (field ^:private ^:final ^PooledConnection conn)
+
+  (field ^:private ^byte state IDLE)
+
+  (field ^:private ^long idleSince)
+
+  (field ^:private ^long useCount 0)
+
+  (field ^:private ^:final ^ReentrantLock lock (ReentrantLock.))
+
+  (constructor [this ^PooledConnection conn] (set! (.-conn this) conn))
+
+  (constructor [this ^PooledConnection conn ^boolean use]
+    (set! (.-conn this) conn)
+    (when use (set! state BUSY) (set! useCount (unchecked-inc useCount))))
+
+  (method ^:public equals ^boolean [this obj]
+    (if-instance [^ConnectionDesc other obj] (identical? (.-conn other) conn) false))
+
+  (method ^:public hashCode ^int [this] (.hashCode conn))
+
+  (method release ^boolean [this]
+    (.lock lock)
+    (try
+      (.d this "release()")
+      (if (== state BUSY)
+          (do (set! state IDLE) (set! idleSince (System/currentTimeMillis)) true)
+          false)
+      (finally (.unlock lock))))
+
+  (method tryUse ^PooledConnection [this]
+    (.lock lock)
+    (try
+      (.d this "tryUse()")
+      (when (== state IDLE) (set! state BUSY) (set! useCount (unchecked-inc useCount)) conn)
+      (finally (.unlock lock))))
+
+  (method expire ^boolean [this ^long threshold]
+    (.lock lock)
+    (try
+      (if (and (== state IDLE) (< idleSince threshold))
+          (do (.d this "expire(): expired") (set! state EXPIRED) (.closeConnection conn) true)
+          (do (.d this "expire(): not expired") false))
+      (finally (.unlock lock))))
+
+  (method ^:public toString ^String [this]
+    (java-str (.toString conn)
+              " "
+              (cond (== state BUSY) "busy" (== state IDLE) "idle" :else "expired")))
+
+  (method getState ^int [this] state)
+
+  (method getUseCount ^long [this] useCount)
+
+  (method ^:private d ^void [this ^String msg]
+    (when debug (.println System/err (java-str "ConnectionDesc." msg " " (.toString this))))))

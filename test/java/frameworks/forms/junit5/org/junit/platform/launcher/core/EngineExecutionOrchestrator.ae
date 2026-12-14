@@ -1,0 +1,244 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/core/EngineExecutionOrchestrator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.core)
+
+(import '(java.util Optional)
+        '(java.util.function BiConsumer Consumer Supplier)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.util Preconditions UnrecoverableExceptions)
+        '(org.junit.platform.engine ConfigurationParameters
+                                    EngineExecutionListener
+                                    ExecutionRequest
+                                    TestDescriptor
+                                    TestEngine
+                                    TestExecutionResult)
+        '(org.junit.platform.engine.reporting OutputDirectoryProvider ReportEntry)
+        '(org.junit.platform.engine.support.store Namespace NamespacedHierarchicalStore)
+        '(org.junit.platform.launcher LauncherConstants
+                                      TestExecutionListener
+                                      TestIdentifier
+                                      TestPlan
+                                      TestPlan$Visitor))
+
+(defclass ^:public ^{API {:status API$Status/INTERNAL :since "1.7" :consumers ["org.junit.platform.testkit" "org.junit.platform.suite.engine"]}} EngineExecutionOrchestrator
+  (field ^:private ^:final ^{:tag (ListenerRegistry TestExecutionListener)} listenerRegistry)
+
+  (constructor ^:public [this]
+    (this. (ListenerRegistry/forTestExecutionListeners)))
+
+  (constructor [this ^{:tag (ListenerRegistry TestExecutionListener)} listenerRegistry]
+    (set! (.-listenerRegistry this) listenerRegistry))
+
+  (method execute ^void [this ^InternalTestPlan internalTestPlan
+                         ^{:tag (NamespacedHierarchicalStore Namespace)} requestLevelStore &
+                         ^TestExecutionListener/1 listeners]
+    (let [configurationParameters (.getConfigurationParameters internalTestPlan)
+          ^{:tag (ListenerRegistry TestExecutionListener)} testExecutionListenerListeners
+            (.buildListenerRegistryForExecution this listeners)]
+      (.withInterceptedStreams this
+                               configurationParameters
+                               testExecutionListenerListeners
+                               (lambda Consumer ^void [^TestExecutionListener testExecutionListener]
+                                 (.execute this
+                                           internalTestPlan
+                                           EngineExecutionListener/NOOP
+                                           testExecutionListener
+                                           requestLevelStore)))))
+
+  (method ^:public ^{API {:status API$Status/INTERNAL :since "1.9" :consumers ["org.junit.platform.suite.engine"]}} execute ^void [this
+                                                                                                                                   ^LauncherDiscoveryResult discoveryResult
+                                                                                                                                   ^EngineExecutionListener engineExecutionListener
+                                                                                                                                   ^TestExecutionListener testExecutionListener
+                                                                                                                                   ^{:tag (NamespacedHierarchicalStore Namespace)} requestLevelStore]
+    (Preconditions/notNull discoveryResult "discoveryResult must not be null")
+    (Preconditions/notNull engineExecutionListener "engineExecutionListener must not be null")
+    (Preconditions/notNull testExecutionListener "testExecutionListener must not be null")
+    (Preconditions/notNull requestLevelStore "requestLevelStore must not be null")
+    (let [internalTestPlan (InternalTestPlan/from discoveryResult)]
+      (.execute this
+                internalTestPlan
+                engineExecutionListener
+                testExecutionListener
+                requestLevelStore)))
+
+  (method ^:private execute ^void [this ^InternalTestPlan internalTestPlan
+                                   ^EngineExecutionListener parentEngineExecutionListener
+                                   ^TestExecutionListener testExecutionListener
+                                   ^{:tag (NamespacedHierarchicalStore Namespace)} requestLevelStore]
+    (.markStarted internalTestPlan)
+    (let [testPlan (.getDelegate internalTestPlan)
+          discoveryResult (.getDiscoveryResult internalTestPlan)]
+      (.testPlanExecutionStarted testExecutionListener testPlan)
+      (if (.booleanValue (.isDryRun this internalTestPlan))
+          (.dryRun this testPlan testExecutionListener)
+          (.execute this
+                    discoveryResult
+                    (EngineExecutionOrchestrator/buildEngineExecutionListener
+                      parentEngineExecutionListener
+                      testExecutionListener
+                      testPlan)
+                    requestLevelStore))
+      (.testPlanExecutionFinished testExecutionListener testPlan)))
+
+  (method ^:private isDryRun ^Boolean [this ^InternalTestPlan internalTestPlan]
+    (cast Boolean
+          (.orElse (.getBoolean (.getConfigurationParameters internalTestPlan)
+                                LauncherConstants/DRY_RUN_PROPERTY_NAME)
+                   false)))
+
+  (method ^:private dryRun ^void [this ^TestPlan testPlan ^TestExecutionListener listener]
+    (.accept testPlan
+             (anon TestPlan$Visitor []
+               (method ^:public preVisitContainer ^void [this ^TestIdentifier testIdentifier]
+                 (.executionStarted listener testIdentifier))
+
+               (method ^:public visit ^void [this ^TestIdentifier testIdentifier]
+                 (when-not (.isContainer testIdentifier)
+                   (.executionSkipped listener
+                                      testIdentifier
+                                      "JUnit Platform dry-run mode is enabled")))
+
+               (method ^:public postVisitContainer ^void [this ^TestIdentifier testIdentifier]
+                 (.executionFinished listener testIdentifier (TestExecutionResult/successful))))))
+
+  (method ^:private ^:static buildEngineExecutionListener ^EngineExecutionListener [^EngineExecutionListener parentEngineExecutionListener
+                                                                                    ^TestExecutionListener testExecutionListener
+                                                                                    ^TestPlan testPlan]
+    (let [^{:tag (ListenerRegistry EngineExecutionListener)} engineExecutionListenerRegistry
+            (ListenerRegistry/forEngineExecutionListeners)]
+      (.add engineExecutionListenerRegistry
+            (ExecutionListenerAdapter. testPlan testExecutionListener))
+      (.add engineExecutionListenerRegistry parentEngineExecutionListener)
+      (cast EngineExecutionListener (.getCompositeListener engineExecutionListenerRegistry))))
+
+  (method ^:private withInterceptedStreams ^void [this
+                                                  ^ConfigurationParameters configurationParameters
+                                                  ^{:tag (ListenerRegistry TestExecutionListener)} listenerRegistry
+                                                  ^{:tag (Consumer TestExecutionListener)} action]
+    (let [testExecutionListener (cast TestExecutionListener
+                                      (.getCompositeListener listenerRegistry))
+          ^{:tag (Optional StreamInterceptingTestExecutionListener)} streamInterceptingTestExecutionListener
+            (StreamInterceptingTestExecutionListener/create
+              configurationParameters
+              (method-ref BiConsumer
+                          [TestIdentifier ReportEntry]
+                          testExecutionListener
+                          TestExecutionListener/.reportingEntryPublished))]
+      (.ifPresent streamInterceptingTestExecutionListener
+                  (method-ref Consumer
+                              [StreamInterceptingTestExecutionListener]
+                              listenerRegistry
+                              ListenerRegistry/.add))
+      (try
+        (.accept action (cast TestExecutionListener (.getCompositeListener listenerRegistry)))
+        (finally
+          (.ifPresent streamInterceptingTestExecutionListener
+                      (method-ref Consumer
+                                  [StreamInterceptingTestExecutionListener]
+                                  StreamInterceptingTestExecutionListener/.unregister))))))
+
+  (method ^:public ^{API {:status API$Status/INTERNAL :since "1.7" :consumers ["org.junit.platform.testkit"]}} execute ^void [this
+                                                                                                                              ^LauncherDiscoveryResult discoveryResult
+                                                                                                                              ^EngineExecutionListener engineExecutionListener
+                                                                                                                              ^{:tag (NamespacedHierarchicalStore Namespace)} requestLevelStore]
+    (Preconditions/notNull discoveryResult "discoveryResult must not be null")
+    (Preconditions/notNull engineExecutionListener "engineExecutionListener must not be null")
+    (let [configurationParameters (.getConfigurationParameters discoveryResult)
+          listener (EngineExecutionOrchestrator/selectExecutionListener
+                     engineExecutionListener
+                     configurationParameters)]
+      (for-each [^TestEngine testEngine (.getTestEngines discoveryResult)]
+        (.failOrExecuteEngine this discoveryResult listener testEngine requestLevelStore))))
+
+  (method ^:private ^:static selectExecutionListener ^EngineExecutionListener [^EngineExecutionListener engineExecutionListener
+                                                                               ^ConfigurationParameters configurationParameters]
+    (let [stackTracePruningEnabled (.booleanValue
+                                     (cast
+                                       Boolean
+                                       (.orElse
+                                         (.getBoolean
+                                           configurationParameters
+                                           LauncherConstants/STACKTRACE_PRUNING_ENABLED_PROPERTY_NAME)
+                                         true)))]
+      (if stackTracePruningEnabled
+          (StackTracePruningEngineExecutionListener. engineExecutionListener)
+          engineExecutionListener)))
+
+  (method ^:private failOrExecuteEngine ^void [this ^LauncherDiscoveryResult discoveryResult
+                                               ^EngineExecutionListener listener
+                                               ^TestEngine testEngine
+                                               ^{:tag (NamespacedHierarchicalStore Namespace)} requestLevelStore]
+    (let [engineDiscoveryResult (.getEngineResult discoveryResult testEngine)
+          ^DiscoveryIssueNotifier discoveryIssueNotifier
+            (if (EngineExecutionOrchestrator/shouldReportDiscoveryIssues discoveryResult)
+                (.getDiscoveryIssueNotifier engineDiscoveryResult)
+                DiscoveryIssueNotifier/NO_ISSUES)
+          engineDescriptor (.getRootDescriptor engineDiscoveryResult)
+          failure (cast Throwable
+                        (.orElseGet (.getCause engineDiscoveryResult)
+                                    (lambda Supplier ^Throwable []
+                                      (.createExceptionForCriticalIssues
+                                        discoveryIssueNotifier
+                                        testEngine))))]
+      (if (some? failure)
+          (do
+            (.executionStarted listener engineDescriptor)
+            (when (.isPresent (.getCause engineDiscoveryResult))
+              (.logCriticalIssues discoveryIssueNotifier testEngine))
+            (.logNonCriticalIssues discoveryIssueNotifier testEngine)
+            (.executionFinished listener engineDescriptor (TestExecutionResult/failed failure)))
+          (.executeEngine this
+                          engineDescriptor
+                          listener
+                          (.getConfigurationParameters discoveryResult)
+                          testEngine
+                          (.getOutputDirectoryProvider discoveryResult)
+                          discoveryIssueNotifier
+                          requestLevelStore))))
+
+  (method ^:private ^:static shouldReportDiscoveryIssues ^boolean [^LauncherDiscoveryResult discoveryResult]
+    (let [configurationParameters (.getConfigurationParameters discoveryResult)]
+      (identical? (.orElse (LauncherPhase/getDiscoveryIssueFailurePhase configurationParameters)
+                           LauncherPhase/EXECUTION)
+                  LauncherPhase/EXECUTION)))
+
+  (method ^:private buildListenerRegistryForExecution ^{:tag (ListenerRegistry TestExecutionListener)} [this
+                                                                                                        &
+                                                                                                        ^TestExecutionListener/1 listeners]
+    (if (== (alength listeners) 0)
+        (.-listenerRegistry this)
+        (.addAll (ListenerRegistry/copyOf (.-listenerRegistry this)) listeners)))
+
+  (method ^:private executeEngine ^void [this ^TestDescriptor engineDescriptor
+                                         ^EngineExecutionListener listener
+                                         ^ConfigurationParameters configurationParameters
+                                         ^TestEngine testEngine
+                                         ^OutputDirectoryProvider outputDirectoryProvider
+                                         ^DiscoveryIssueNotifier discoveryIssueNotifier
+                                         ^{:tag (NamespacedHierarchicalStore Namespace)} requestLevelStore]
+    (let [delayingListener (OutcomeDelayingEngineExecutionListener. listener engineDescriptor)]
+      (try
+        (.execute testEngine
+                  (ExecutionRequest/create engineDescriptor
+                                           delayingListener
+                                           configurationParameters
+                                           outputDirectoryProvider
+                                           requestLevelStore))
+        (.logNonCriticalIssues discoveryIssueNotifier testEngine)
+        (.reportEngineOutcome delayingListener)
+        (catch Throwable throwable
+          (UnrecoverableExceptions/rethrowIfUnrecoverable throwable)
+          (let [^:mutable ^JUnitException cause nil]
+            (when (instance? LinkageError throwable)
+              (set! cause
+                    (cast JUnitException
+                          (.orElse (ClasspathAlignmentChecker/check (cast LinkageError throwable))
+                                   nil))))
+            (when (nil? cause)
+              (let [message (String/format "TestEngine with ID '%s' failed to execute tests"
+                                           (new Object/1 [(.getId testEngine)]))]
+                (set! cause (JUnitException. message throwable))))
+            (.reportEngineStartIfNecessary delayingListener)
+            (.logNonCriticalIssues discoveryIssueNotifier testEngine)
+            (.reportEngineFailure delayingListener cause)))))))

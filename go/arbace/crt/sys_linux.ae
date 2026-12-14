@@ -1,0 +1,170 @@
+;; ci's system calls that TamaGo's syscall spells otherwise (queue 214, a REQUEST for C's owner: crt listed in goi's table, checked
+;; in its tamago configurations too; sys_other.ae there): Linux's.
+(in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
+    [binary "encoding/binary"]
+    [os "os"]
+    [syscall "syscall"]
+    [unsafe "unsafe"]])
+
+(go/func sysAccess ^error [^string p ^uint32 mode]
+  (syscall/Access p mode))
+
+(go/func statSec "statSec is st's access (0), modification (1) or change (2) time's seconds.\n" ^int64 [^{:tag (* syscall/Stat_t)} st ^int i]
+  (switch i
+    (case [0] (return (.-Sec (.-Atim st))))
+    (case [1] (return (.-Sec (.-Mtim st)))))
+  (.-Sec (.-Ctim st)))
+
+(go/func statNsec "statNsec is statSec's nanoseconds.\n" ^int64 [^{:tag (* syscall/Stat_t)} st ^int i]
+  (switch i
+    (case [0] (return (.-Nsec (.-Atim st))))
+    (case [1] (return (.-Nsec (.-Mtim st)))))
+  (.-Nsec (.-Ctim st)))
+
+(go/func pwriteInPlace "pwriteInPlace writes b to f at off whatever its description's O_APPEND (Sys.WriteBack, queue 310): Go's WriteAt refuses
+an append-mode file and Linux's pwrite on an O_APPEND descriptor appends, so the host description's O_APPEND is cleared around the
+pwrite and put back (the program's threads run one at a time).
+" [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int64 off] :results [int error]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return 0 err))
+
+    (let [^int n 0
+          ^error werr nil
+          cerr (.Control rc (fn [^uintptr fd]
+                  (let [(values fl _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_GETFL 0)]
+                    (when (!= e 0)
+                      (set! werr e)
+                      (return))
+
+                    (when (!= (bit-and fl syscall/O_APPEND) 0)
+                      (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-and-not fl syscall/O_APPEND))
+                      (defer (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL fl)))
+
+                    (set! (values n werr) (syscall/Pwrite (conv int fd) b off)))))]
+      (when (!= cerr nil)
+        (return 0 cerr))
+
+      (when (< n 0)
+        (set! n 0))
+
+      (return n werr))))
+
+(go/func hostAlloc "hostAlloc is size zero bytes of the host's demand-zero memory (Reserve, queue 311): an anonymous private MAP_NORESERVE\nmapping, whose pages the host allocates at their first touch; nil when the host refuses it.\n" ^{:tag (slice byte)} [^uint64 size]
+  (let [(values b err) (syscall/Mmap -1 0 (conv int size) (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE))]
+    (when (!= err nil)
+      (return nil))
+
+    b))
+
+
+(go/func hostFree "hostFree returns hostAlloc's mapping b to the host.\n" [^{:tag (slice byte)} b]
+  (syscall/Munmap b))
+
+
+(go/func hostZero "hostZero frees the host's whole pages of b[lo:hi] (hostAlloc's mapping), which then read as zeros (MADV_DONTNEED): the\nrange [l, h) it freed (l == h: none).\n" [^{:tag (slice byte)} b ^uint64 lo ^uint64 hi] :results [^uint64 l ^uint64 h]
+  (let [ps (conv uint64 (syscall/Getpagesize))
+        fl (bit-and-not (- (+ lo ps) 1) (- ps 1))
+        fh (bit-and-not hi (- ps 1))]
+    (when (or (>= fl fh) (!= (syscall/Madvise (subslice b fl fh) syscall/MADV_DONTNEED) nil))
+      (return 0 0))
+
+    (return fl fh)))
+
+
+(go/func sysUtimens "sysUtimens is the host's utimensat of the path p (queue 314): t the two timespecs' four words when have (else now), UTIME_NOW\nand UTIME_OMIT the host's, a link's own times with nofollow.\n" ^error [^string p ^{:tag (array 4 int64)} t ^bool have ^bool nofollow]
+  (let [(values b err) (syscall/BytePtrFromString p)
+      ^int at -100
+      ^uintptr fl 0]
+    (when (!= err nil)
+      (return err))
+
+    (when nofollow
+      (set! fl 0x100))
+
+    (if have
+      (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr at) (conv uintptr (conv unsafe/Pointer b)) (conv uintptr (conv unsafe/Pointer (addr (aget t 0)))) fl 0 0)] (!= e 0)
+        (return e))
+      (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr at) (conv uintptr (conv unsafe/Pointer b)) 0 fl 0 0)] (!= e 0)
+        (return e)))
+
+    nil))
+
+
+(go/func hostMapFile "hostMapFile is the host's mmap of size bytes of f from off (queue 536/550: SQLite's WAL index, its -shm file mapped
+MAP_SHARED), shared or private, writable or read-only, as Linux maps a file: the bytes are the file's page cache, a shared mapping's
+writes the file's and every other mapping's of it, a private one copy-on-write; the host's errno when it refuses (ENODEV for no regular
+file or device that maps, EACCES for the descriptor's mode).
+" [^{:tag (* os/File)} f ^int64 off ^uint64 size ^bool write ^bool shared] :results [(slice byte) error]
+  (let [^int prot syscall/PROT_READ
+        ^int flags syscall/MAP_PRIVATE]
+    (when write
+      (set! prot (bit-or prot syscall/PROT_WRITE)))
+
+    (when shared
+      (set! flags syscall/MAP_SHARED))
+
+    (syscall/Mmap (conv int (.Fd f)) off (conv int size) prot flags)))
+
+
+(go/func hostSetLk "hostSetLk is fcntl's F_SETLK (F_SETLKW when wait) on f's host description (queue 595): lk's l_type, l_whence,
+l_start and l_len, the lock taken or released as Linux does it (EAGAIN or EACCES when another process holds a conflicting
+one; F_SETLKW waits).
+" ^error [^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
+  (let [fl (lit syscall/Flock_t :Type (conv int16 (aget lk 0)) :Whence (conv int16 (aget lk 1)) :Start (aget lk 2) :Len (aget lk 3))
+        cmd syscall/F_SETLK]
+    (when wait
+      (set! cmd syscall/F_SETLKW))
+    (syscall/FcntlFlock (.Fd f) cmd (addr fl))))
+
+(go/func hostGetLk "hostGetLk is fcntl's F_GETLK on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
+and l_pid in and out, as Linux answers it: F_UNLCK when no other process holds a conflicting lock (the program's own never conflict),
+else that lock's type, range and holder.
+" ^error [^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk]
+  (let [fl (lit syscall/Flock_t :Type (conv int16 (aget lk 0)) :Whence (conv int16 (aget lk 1)) :Start (aget lk 2) :Len (aget lk 3))]
+    (when [err (syscall/FcntlFlock (.Fd f) syscall/F_GETLK (addr fl))] (!= err nil)
+      (return err))
+
+    (aset lk 0 (conv int64 (.-Type fl)))
+    (aset lk 1 (conv int64 (.-Whence fl)))
+    (aset lk 2 (.-Start fl))
+    (aset lk 3 (.-Len fl))
+    (aset lk 4 (conv int64 (.-Pid fl)))
+    nil))
+
+
+(go/func hostStatfs "hostStatfs is the host's statfs of the path p, or fstatfs of f when it is not nil (RV7, review 612 F3), as Linux's 120-byte
+struct statfs on x86-64 and the generic 64-bit layout (riscv64's, arm64's): f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files,
+f_ffree, f_fsid (two ints), f_namelen, f_frsize, f_flags, f_spare[4]. f's descriptor through SyscallConn (Fd would make it blocking).
+" [^string p ^{:tag (* os/File)} f] :results [(slice byte) error]
+  (let [^syscall/Statfs_t st (zero syscall/Statfs_t)
+        ^error err nil]
+    (if (== f nil)
+      (set! err (syscall/Statfs p (addr st)))
+      (let [(values rc e) (.SyscallConn f)]
+        (when (!= e nil)
+          (return nil e))
+
+        (when [e2 (.Control rc (fn [^uintptr fd]
+                                 (set! err (syscall/Fstatfs (conv int fd) (addr st)))))] (!= e2 nil)
+          (return nil e2))))
+
+    (when (!= err nil)
+      (return nil err))
+
+    (let [b (make (slice byte) 120)
+          w (fn [^int off ^uint64 v]
+              (.PutUint64 binary/LittleEndian (subslice b off) v))]
+      (w 0 (conv uint64 (.-Type st)))
+      (w 8 (conv uint64 (.-Bsize st)))
+      (w 16 (conv uint64 (.-Blocks st)))
+      (w 24 (conv uint64 (.-Bfree st)))
+      (w 32 (conv uint64 (.-Bavail st)))
+      (w 40 (conv uint64 (.-Files st)))
+      (w 48 (conv uint64 (.-Ffree st)))
+      (.PutUint32 binary/LittleEndian (subslice b 56) (conv uint32 (aget (.-X__val (.-Fsid st)) 0)))
+      (.PutUint32 binary/LittleEndian (subslice b 60) (conv uint32 (aget (.-X__val (.-Fsid st)) 1)))
+      (w 64 (conv uint64 (.-Namelen st)))
+      (w 72 (conv uint64 (.-Frsize st)))
+      (w 80 (conv uint64 (.-Flags st)))
+      (return b nil))))

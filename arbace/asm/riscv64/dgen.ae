@@ -1,0 +1,223 @@
+(ns arbace.asm.riscv64.dgen
+  "rv64i's decode tables (doc/asm/RISCV64-SURVEY.md §6.1, \"As built: RV7, the core\"): RV64GC's instructions of
+  asm/riscv64/table.edn (RV2: LLVM's RISCV.td read by Arbace's TableGen) as rv64i decodes and lowers them, written as Go
+  forms into go/arbace/rv64i/dectab.ae (`bin/rv64i gen`; `bin/rv64i gen-check` regenerates and compares).
+
+  The set is RV64GC's (RVS3 (a)): the records of the standard decoder table (no :decoder-ns) whose predicates hold under
+  riscv64 with M, A, F, D, C, Zicsr and Zifencei (arbace.asm.riscv64.decode's `features`, llvm-mc's -mattr): 271 records,
+  232 of 32 bits and 39 compressed. Each row is one record: its mask and value, the operation it executes, and its
+  operands, each decoded from its field by its operand type's decoder method (RISCVDisassembler.cpp's, by name, as RV4's
+  decoder) into one of the instruction's slots. A compressed record is expanded through its CompressPat (the first in the
+  .td's order that is not compress-only, its predicates holding, whose compressed side is the record: RISCVRVC::uncompress,
+  as RV4's printer uncompresses): each operand of the 32-bit instruction is the compressed operand of the same name, a
+  constant register (x0, x1, x2) or a constant immediate. So the decoder gives every compressed word as its 32-bit
+  instruction, which is what rv64i executes; the record decoded is kept for the coverage and the forms.
+
+  The tables are strings the Go side parses at init (x86i's dgen's way), so the generated file stays data:
+  - decRows: a line a record, `NAME SIZE MASK VALUE OP AQ RL FIELD...`, the records of a size most specific first (the
+    fixed bits' count, then the name: DecoderEmitter's order, RV4's), MASK and VALUE in hex; a FIELD is
+    `SLOT=KIND/PARAM/RUNS` (RUNS `FLO.ILO.W,...`: the field's bits FLO.. from the word's ILO.., W wide) or `SLOT=#V` (a
+    constant).
+  - formRecs: a line a record, `MNEMONIC NAME OPERAND...`: the record's assembly mnemonic and its operands in the order of its
+    assembly string (`x:SLOT`, `f:SLOT` a register; `i:SLOT` an immediate; `m:BASE:DISP` a memory operand `${imm}(${rs1})`;
+    `r:SLOT` a rounding mode; `e:SLOT` a fence set; `c:SLOT` a CSR), then its constant slots `SLOT=#V`."
+  (:require [arbace.asm.riscv64.decode :as d]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def mattr
+  "RV64GC as llvm-mc's -mattr: the set rv64i runs (RVS3 (a))."
+  ["+m" "+a" "+f" "+d" "+c" "+zicsr" "+zifencei"])
+
+(defn records
+  "RV64GC's records of the standard table: [[NAME INSN] ...] by name."
+  [t fs]
+  (sort-by first
+           (for [[n i] (:insns t) :let [[mask] (:enc i)]
+                 :when (and mask (nil? (:decoder-ns i)) (not (:parser-only i)) (d/preds? t fs (:preds i)))]
+             [n i])))
+
+(defn base-op
+  "The operation a 32-bit record executes and its aq and rl bits: AMO*, LR and SC records without their _AQ, _RL, _AQRL."
+  [^String n]
+  (if-let [[_ b s] (re-matches #"((?:AMO|LR_|SC_).*?)_(AQ|RL|AQRL)" n)]
+    [b (str/includes? s "AQ") (str/includes? s "RL")]
+    [n false false]))
+
+(defn- slot-of
+  "The instruction's slot an operand of a 32-bit record fills, by its name and type."
+  [nm ty]
+  (cond (#{"rd" "rd_wb"} nm) "rd"
+        (= nm "rs1") (if (= ty "uimm5") "imm2" "rs1")
+        (#{"rs2" "rs3"} nm) nm
+        (= nm "frm") "rm"
+        (#{"pred" "succ"} nm) nm
+        :else "imm"))
+
+(defn- kind-of
+  "The operand decoder of a type as KIND/PARAM, or [:const V] for a type whose field is a constant."
+  [t ty]
+  (if-let [c (get d/const-operands ty)]
+    [:const (Long/parseLong (subs (:reg c) 1))]
+    (let [m (d/decoder-of t ty)
+          tmpl (fn [] (mapv #(Long/parseLong (str/trim %)) (str/split (second (re-find #"<([^>]*)>" m)) #",")))]
+      (cond (= m "DecodeGPRRegisterClass") "x/0"
+            (= m "DecodeGPRNoX0RegisterClass") "xnz/0"
+            (= m "DecodeGPRNoX2RegisterClass") "xn2/0"
+            (= m "DecodeSPRegisterClass") [:const 2]
+            (re-find #"DecodeSimpleRegisterClass<RISCV::X8, 8>" m) "xc/0"
+            (re-find #"DecodeSimpleRegisterClass<RISCV::F0_[FD], 32>" m) "f/0"
+            (re-find #"DecodeSimpleRegisterClass<RISCV::F8_D, 8>" m) "fc/0"
+            (str/starts-with? m "decodeUImmOperand<") (str "u/" (first (tmpl)))
+            (str/starts-with? m "decodeUImmNonZeroOperand<") (str "unz/" (first (tmpl)))
+            (= m "decodeUImmLog2XLenOperand") "u/6"
+            (str/starts-with? m "decodeSImmNonZeroOperand<") (str "snz/" (first (tmpl)))
+            (str/starts-with? m "decodeSImmOperandAndLslN<") (let [[n s] (tmpl)] (str "sl/" n "." s))
+            (str/starts-with? m "decodeSImmOperand<") (str "s/" (first (tmpl)))
+            (= m "decodeCLUIImmOperand") "clui/0"
+            (= m "decodeFRMArg") "frm/0"
+            :else (throw (ex-info (str "dgen: no decoder kind for " ty " (" m ")") {:type ty}))))))
+
+(defn- runs-of [insn nm]
+  (let [rs (filter #(= nm (first %)) (nth (:enc insn) 2))]
+    (when (seq rs) (str/join "," (for [[_ flo ilo w] rs] (str flo "." ilo "." w))))))
+
+(defn- field
+  "One field: SLOT=KIND/PARAM/RUNS, or SLOT=#V."
+  [t insn slot o]
+  (let [k (kind-of t (:type o))
+        tied (when-let [j (:tied o)] j)
+        runs (or (runs-of insn (:name o))
+                 (when (:tied-name o) (runs-of insn (:tied-name o))))]
+    (cond (vector? k) (str slot "=#" (second k))
+          runs (str slot "=" k "/" runs)
+          :else (throw (ex-info (str "dgen: no field for " (:name o)) {:o o :tied tied})))))
+
+(defn- untied
+  "The record's operands less the later of each tied pair (a CompressPat's dag lists the untied ones), each with the name of
+  the operand it is tied to, whose field it shares."
+  [t insn]
+  (let [ops (d/mi-operands t insn)
+        names (mapv :name ops)]
+    (vec (keep-indexed (fn [i o]
+                         (when-not (:tied o)
+                           (let [later (some (fn [[k x]] (when (= (:tied x) i) k)) (map-indexed vector ops))]
+                             (assoc o :tied-name (when later (nth names later))))))
+                       ops))))
+
+(defn- pattern-of
+  "The CompressPat that uncompresses record `c`."
+  [t fs c]
+  (first (filter #(and (= c (first (:output %))) (not (:compress-only %)) (d/preds? t fs (:preds %))
+                       (d/preds? t fs (:preds (get (:insns t) (first (:input %))))))
+                 (:compress t))))
+
+(defn row
+  "A record's decRows line."
+  [t fs [n i]]
+  (let [[mask value] (:enc i)
+        head (fn [op aq rl] (str n " " (:size i) " " (Long/toHexString (long mask)) " " (Long/toHexString (long value)) " " op " "
+                                 (if aq 1 0) " " (if rl 1 0)))]
+    (if (= 4 (:size i))
+      (let [[op aq rl] (base-op n)]
+        (str/join " " (cons (head op aq rl) (for [o (untied t i)] (field t i (slot-of (:name o) (:type o)) o)))))
+      (if (= n "C_NOP_HINT")
+        ;; a hint with no CompressPat: c.nop's encoding space with a non-zero immediate, which executes as c.nop (the ISA's
+        ;; HINT; LLVM decodes it as its own record)
+        (str (head "ADDI" false false) " rd=#0 rs1=#0 imm=s/6/" (runs-of i "imm"))
+        (let [p (or (pattern-of t fs n) (throw (ex-info (str "dgen: no CompressPat uncompresses " n) {:insn n})))
+              [in-name in-args] (:input p)
+              in-i (get (:insns t) in-name)
+              [op aq rl] (base-op in-name)
+              c-ops (untied t i)
+              out-args (second (:output p))
+              by-name (into {} (map (fn [[_ _ nm] o] [nm o]) out-args c-ops))]
+          (str/join " " (cons (head op aq rl)
+                              (for [[[kind v nm] io] (map vector in-args (untied t in-i))
+                                    :let [slot (slot-of (:name io) (:type io))]]
+                                (case kind
+                                  :reg (str slot "=#" (Long/parseLong (subs v 1)))
+                                  :imm (str slot "=#" v)
+                                  :op (let [o (or (by-name nm) (throw (ex-info (str "dgen: " n "'s pattern names " nm) {})))]
+                                        (field t i slot o)))))))))))
+
+(defn- order-key [[n i]] [(- (Long/bitCount (long (first (:enc i))))) n])
+
+;; the assembly string's operands: `$name` or `${name}`, a memory operand `${imm}(${rs1})` or `(${rs1})`, `$frm` glued
+(defn- asm-operands [^String asm]
+  (let [ops-text (second (str/split asm #"\t" 2))]
+    (if (or (nil? ops-text) (str/blank? ops-text))
+      []
+      (vec (for [m (re-seq #"\$\{?(\w+)\}?\(\$\{?(\w+)\}?\)|\(\$\{?(\w+)\}?\)|\$\{?(\w+)\}?" ops-text)]
+             (let [[_ disp base zbase plain] m]
+               (cond disp [:mem base disp]
+                     zbase [:mem zbase nil]
+                     :else [:op plain])))))))
+
+(defn- operand-token
+  "A form operand's token, from the record's operand `o` and the slot it fills."
+  [t o slot]
+  (let [ty (:type o) m (d/decoder-of t ty) slot (or slot "-")]
+    (cond (= ty "csr_sysreg") (str "c:" slot)
+          (= ty "fencearg") (str "e:" slot)
+          (= ty "frmarg") (str "r:" slot)
+          (= ty "frmarglegacy") (str "rl:" slot)
+          (and m (re-find #"F\d+_[FD]" m)) (str "f:" slot)
+          (and m (or (re-find #"GPR|SP|RISCV::X8" m))) (str "x:" slot)
+          :else (str "i:" slot))))
+
+(defn form-rec
+  "A record's formRecs line: its mnemonic, name, operands in assembly order and constant slots."
+  [t fs [n i]]
+  (let [mn (first (str/split (:asm i) #"\t"))
+        ops (d/mi-operands t i)
+        by-name (into {} (map (juxt :name identity) ops))
+        ;; the slots of the record's operands: a 32-bit record's own; a compressed record's through its pattern
+        r (row t fs [n i])
+        fields (into {} (for [f (drop 7 (str/split r #" ")) :let [[s v] (str/split f #"=" 2)]] [s v]))
+        slot-for (if (= 4 (:size i))
+                   (fn [nm] (slot-of nm (:type (by-name nm))))
+                   (let [p (pattern-of t fs n)
+                         in-i (when p (get (:insns t) (first (:input p))))
+                         c-ops (untied t i)
+                         out (when p (map (fn [[_ _ nm] o] [nm (:name o)]) (second (:output p)) c-ops))
+                         c->pat (into {} (map (fn [[pnm cnm]] [cnm pnm]) out))
+                         pat->slot (when p (reduce (fn [m [[kind _ pnm] io]]
+                                                            (if (= kind :op) (update m pnm #(str (when % (str % "+")) (slot-of (:name io) (:type io)))) m))
+                                                          {} (map vector (second (:input p)) (untied t in-i))))]
+                     (fn [nm] (if (= n "C_NOP_HINT") "imm"
+                                  (let [tied (some (fn [o] (when (= nm (:name o)) (when-let [j (:tied o)] (:name (nth ops j))))) ops)]
+                                    (or (pat->slot (c->pat nm)) (pat->slot (c->pat tied))))))))
+        toks (for [[k a b] (asm-operands (:asm i))]
+               (case k
+                 :op (let [o (by-name a)] (operand-token t o (slot-for a)))
+                 :mem (str "m:" (or (slot-for a) "-") ":" (if b (slot-for b) "-"))))
+        consts (for [[s v] fields :when (str/starts-with? v "#")] (str s "=" v))]
+    (str/join " " (concat [mn n] toks consts))))
+
+(defn forms
+  "dectab.ae's text."
+  [t]
+  (let [fs (d/features t 64 mattr)
+        recs (records t fs)
+        rows (concat (sort-by order-key (filter #(= 4 (:size (second %))) recs))
+                     (sort-by order-key (filter #(= 2 (:size (second %))) recs)))]
+    (str ";; rv64i's decode tables (doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the core\"): RV64GC's records of asm/riscv64/table.edn,\n"
+         ";; made by arbace.asm.riscv64.dgen (bin/rv64i gen): do not edit.\n"
+         "(in-ns 'go.arbace.rv64i)\n\n(go/file \"dectab.go\")\n\n"
+         "(go/const\n"
+         "  [^{:tag string :doc \"decRows are RV64GC's records, a line each (arbace.asm.riscv64.dgen's doc): NAME SIZE MASK VALUE OP AQ RL FIELD..., each size's most specific first.\\n\"} decRows\n    "
+         (pr-str (str/join "\n" (map #(row t fs %) rows))) "]\n"
+         "  [^{:tag string :doc \"formRecs are the records' assembly forms, a line each: MNEMONIC NAME OPERAND... SLOT=#CONST....\\n\"} formRecs\n    "
+         (pr-str (str/join "\n" (map #(form-rec t fs %) (sort-by first recs)))) "])\n")))
+
+(defn -main [verb & [path]]
+  (let [t (d/table) text (forms t)]
+    (case verb
+      "gen" (do (spit path text) (println "rv64i dgen:" path (count text) "bytes"))
+      "print" (print text)
+      "check" (if (= text (slurp path))
+                (println "rv64i dgen:" path "is the table's")
+                (do (println "FAIL: rv64i dgen:" path "differs from a fresh generation (bin/rv64i gen)") (System/exit 1))))
+    (flush)))

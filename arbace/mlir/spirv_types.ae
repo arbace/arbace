@@ -1,0 +1,173 @@
+(ns arbace.mlir.spirv-types
+  "SPIR-V's types as MLIR parses and prints them, for the verifier's diagnostics and uniquing (queue 633 M7; doc/mlir/VERIFY.md,
+  DECISION 633-M27): a port at llvmorg-23.1.5 of mlir/lib/Dialect/SPIRV/IR/SPIRVDialect.cpp's SPIRVDialect::parseType (the
+  keywords array, coopmatrix, image, ptr, rtarray, sampled_image, sampler, named_barrier, struct, matrix, arm.tensor: :321-883,
+  parseArrayType ... parseStructType, parseOptionalArrayStride, parseStructMemberDecorations) to the type's parameters, and of
+  SPIRVDialect::printType (:887-1024) from them to the body MLIR prints after `!spirv.`. The read level holds SPIR-V's types
+  opaque, `(opaque-type \"spirv\" BODY)` as written; MLIR's parser builds the type from BODY, uniques it by its parameters and
+  prints it by printType, so `!spirv.array<1 x vector<2 x i32>>` and `!spirv.array<1 x vector<2xi32>>` are one type, printed
+  `!spirv.array<1 x vector<2xi32>>`.
+
+  Not ported: the parsers' verification (parseAndVerifyType's checks of the element types, the counts' bounds, the enums'
+  symbolize, a struct's offsets for every member, an identified struct's trySetBody): a body the reader accepted and MLIR would
+  reject is not one the verifier's messages print. A body this parser does not take gives nil, and the callers keep the text.
+  An identified struct's reference `struct<id>` is printed as written (MLIR prints the body the context holds for `id`, when one
+  was parsed before). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- fail [] (throw (ex-info "spirv-types: does not parse" {:spirv-types/no-parse true})))
+(defn- need [x] (if x x (fail)))
+
+(defn- dims
+  "Parser::parseDimensionList (allowDynamic, with the trailing `x`)."
+  [p allow-dynamic]
+  (a/parse-dimension-list p allow-dynamic true))
+
+(defn- stride
+  "parseOptionalArrayStride: `, stride = N`, 0 when absent (N > 0)."
+  [p]
+  (if-not (a/parse-optional-comma p)
+    0
+    (do (a/parse-keyword p "stride") (a/parse-equal p)
+        (let [n (a/parse-integer p)] (when-not (and (integer? n) (pos? (long n))) (fail)) n))))
+
+(defn- enum-keyword [p] (need (a/parse-optional-keyword p)))
+
+(defn- decoration
+  "A member's or the struct's decoration: its keyword, then `= ATTR` when present ({:name :value}, :value nil for UnitAttr)."
+  [p]
+  (let [d (enum-keyword p)]
+    {:name d :value (when (a/parse-optional-equal p) (a/parse-attribute p))}))
+
+(defn- struct-member-decorations
+  "parseStructMemberDecorations, after `[`: {:offset N-or-nil :decorations [...]}."
+  [p]
+  (let [off (a/parse-optional-integer p)]
+    (if (a/parse-optional-rsquare p)
+      {:offset off :decorations []}
+      (do (when (some? off) (a/parse-comma p))
+          (let [ds (loop [out [(decoration p)]] (if (a/parse-optional-comma p) (recur (conj out (decoration p))) out))]
+            (a/parse-rsquare p)
+            {:offset off :decorations ds})))))
+
+(defn- parse-struct
+  "parseStructType: {:kind \"struct\" :id ID-or-nil :ref true (`struct<id>`) | :members [{:type :offset :decorations}]
+  :decorations [...]}."
+  [p]
+  (a/parse-less p)
+  (let [id (a/parse-optional-keyword p)]
+    (if (and id (a/parse-optional-greater p))
+      {:kind "struct" :id id :ref true}
+      (do
+        (when id (a/parse-comma p))
+        (a/parse-lparen p)
+        (if (a/parse-optional-rparen p)
+          (do (a/parse-greater p) {:kind "struct" :id id :members [] :decorations []})
+          (let [members (loop [out []]
+                          (let [t (a/parse-type p)
+                                m (if (a/parse-optional-lsquare p) (struct-member-decorations p) {:offset nil :decorations []})
+                                out (conj out (assoc m :type t))]
+                            (if (a/parse-optional-comma p) (recur out) out)))
+                _ (a/parse-rparen p)
+                ds (loop [out []] (if (a/parse-optional-comma p) (recur (conj out (decoration p))) out))]
+            (a/parse-greater p)
+            {:kind "struct" :id id :members members :decorations ds}))))))
+
+(defn- parse-kind [p ^String kw]
+  (case kw
+    "array" (do (a/parse-less p)
+                (let [[n & more] (dims p false)]
+                  (when (or more (nil? n) (zero? (long n))) (fail))
+                  (let [t (a/parse-type p) s (stride p)] (a/parse-greater p) {:kind kw :count n :type t :stride s})))
+    "coopmatrix" (do (a/parse-less p)
+                     (let [ds (dims p false)]
+                       (when-not (= 2 (count ds)) (fail))
+                       (let [t (a/parse-type p)
+                             _ (a/parse-comma p) scope (enum-keyword p)
+                             _ (a/parse-comma p) use (enum-keyword p)]
+                         (a/parse-greater p)
+                         {:kind kw :rows (first ds) :columns (second ds) :type t :scope scope :use use})))
+    "image" (do (a/parse-less p)
+                (let [t (a/parse-type p)
+                      es (vec (for [_ (range 6)] (do (a/parse-comma p) (enum-keyword p))))]
+                  (a/parse-greater p)
+                  {:kind kw :type t :enums es}))
+    "ptr" (do (a/parse-less p)
+              (let [t (a/parse-type p) _ (a/parse-comma p) sc (enum-keyword p)] (a/parse-greater p) {:kind kw :type t :storage sc}))
+    "rtarray" (do (a/parse-less p) (let [t (a/parse-type p) s (stride p)] (a/parse-greater p) {:kind kw :type t :stride s}))
+    "sampled_image" (do (a/parse-less p) (let [t (a/parse-type p)] (a/parse-greater p) {:kind kw :type t}))
+    ("sampler" "named_barrier") {:kind kw}
+    "struct" (parse-struct p)
+    "matrix" (do (a/parse-less p)
+                 (let [[n & more] (dims p false)]
+                   (when (or more (nil? n)) (fail))
+                   (let [t (a/parse-type p)] (a/parse-greater p) {:kind kw :count n :type t})))
+    "arm.tensor" (do (a/parse-less p)
+                     (let [unranked (a/parse-optional-star p)
+                           ds (if unranked
+                                (do (when-not (and (l/is? p :bare) (= \x (.charAt (l/text p) (int (l/tstart p))))) (fail))
+                                    (if (= 1 (- (l/tend p) (l/tstart p))) (l/consume! p) (l/reset-at! p (inc (l/tstart p))))
+                                    nil)
+                                (dims p true))
+                           t (a/parse-type p)]
+                       (a/parse-greater p)
+                       {:kind kw :shape ds :type t}))
+    (fail)))
+
+(defn parse
+  "SPIRVDialect::parseType of a SPIR-V type's BODY (the text after `!spirv.`): its parameters (a map, nested types as the
+  reader's forms), nil when this port does not take it."
+  [^String body]
+  (try
+    (let [p (l/state body)
+          r (parse-kind p (need (a/parse-optional-keyword p)))]
+      (when (l/is? p :eof) r))
+    (catch Exception _ nil)))
+
+(defn- decoration-text
+  "stringifyDecoration, then `=` and printAttributeWithoutType of a value (`attr-text` prints it)."
+  [attr-text {:keys [name value]}]
+  (str name (when (some? value) (str "=" (attr-text value)))))
+
+(defn text
+  "SPIRVDialect::printType of the parameters `v` (from `parse`): BODY of `!spirv.BODY`, each nested type printed by
+  `type-text`, a decoration's value by `attr-text` (printAttributeWithoutType)."
+  ^String [v type-text attr-text]
+  (let [tt type-text]
+    (case (:kind v)
+      "array" (str "array<" (:count v) " x " (tt (:type v)) (when (pos? (long (:stride v))) (str ", stride=" (:stride v))) ">")
+      "rtarray" (str "rtarray<" (tt (:type v)) (when (pos? (long (:stride v))) (str ", stride=" (:stride v))) ">")
+      "ptr" (str "ptr<" (tt (:type v)) ", " (:storage v) ">")
+      "image" (str "image<" (tt (:type v)) ", " (str/join ", " (:enums v)) ">")
+      "sampled_image" (str "sampled_image<" (tt (:type v)) ">")
+      ("sampler" "named_barrier") (:kind v)
+      "struct"
+      (if (:ref v)
+        (str "struct<" (:id v) ">")
+        (let [ms (:members v)
+              has-offset (boolean (some (comp some? :offset) ms))
+              member (fn [m]
+                       (let [ds (:decorations m)]
+                         (str (tt (:type m))
+                              (when (or has-offset (seq ds))
+                                (str " ["
+                                     (when has-offset (str (or (:offset m) 0) (when (seq ds) ", ")))
+                                     (str/join ", " (map #(decoration-text attr-text %) ds))
+                                     "]")))))]
+          (str "struct<" (when (:id v) (str (:id v) ", ")) "(" (str/join ", " (map member ms)) ")"
+               (when (seq (:decorations v)) (str ", " (str/join ", " (map #(decoration-text attr-text %) (:decorations v)))))
+               ">")))
+      "coopmatrix" (str "coopmatrix<" (:rows v) "x" (:columns v) "x" (tt (:type v)) ", " (:scope v) ", " (:use v) ">")
+      "matrix" (str "matrix<" (:count v) " x " (tt (:type v)) ">")
+      "arm.tensor" (str "arm.tensor<" (str/join "x" (map str (:shape v))) (when (nil? (:shape v)) "*") "x" (tt (:type v)) ">"))))
+
+(defn key-of
+  "The parameters `v` as MLIR's uniquing compares them, each nested type by `type-key`."
+  [v type-key]
+  (cond-> v
+    (contains? v :type) (update :type type-key)
+    (contains? v :members) (update :members (fn [ms] (mapv #(update % :type type-key) ms)))))

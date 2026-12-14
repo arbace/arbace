@@ -1,0 +1,74 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/extension/RepeatedTestExtension.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.extension)
+
+(import '(java.lang.reflect Method)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(java.util.function Function IntFunction Supplier)
+        '(java.util.stream IntStream Stream)
+        '(org.junit.jupiter.api RepeatedTest)
+        '(org.junit.jupiter.api.extension ExtensionContext
+                                          TestTemplateInvocationContext
+                                          TestTemplateInvocationContextProvider)
+        '(org.junit.platform.commons.support AnnotationSupport)
+        '(org.junit.platform.commons.util Preconditions))
+
+(defclass RepeatedTestExtension
+  :implements [TestTemplateInvocationContextProvider]
+
+  (method ^:public supportsTestTemplate ^boolean [this ^ExtensionContext context]
+    (AnnotationSupport/isAnnotated (.getTestMethod context) RepeatedTest))
+
+  (method ^:public provideTestTemplateInvocationContexts ^{:tag (Stream TestTemplateInvocationContext)} [this
+                                                                                                         ^ExtensionContext context]
+    (let [testMethod (.getRequiredTestMethod context)
+          displayName (.getDisplayName context)
+          repeatedTest (cast RepeatedTest
+                             (.get (AnnotationSupport/findAnnotation testMethod RepeatedTest)))
+          totalRepetitions (.totalRepetitions this repeatedTest testMethod)
+          failureCount (AtomicInteger.)
+          failureThreshold (.failureThreshold this repeatedTest testMethod)
+          formatter (.displayNameFormatter this repeatedTest testMethod displayName)]
+      (.map (.mapToObj (IntStream/rangeClosed 1 totalRepetitions)
+                       (lambda IntFunction ^DefaultRepetitionInfo [^int repetition]
+                         (DefaultRepetitionInfo.
+                           repetition
+                           totalRepetitions
+                           failureCount
+                           failureThreshold)))
+            (lambda Function ^TestTemplateInvocationContext [^DefaultRepetitionInfo repetitionInfo]
+              (RepeatedTestInvocationContext. repetitionInfo formatter)))))
+
+  (method ^:private totalRepetitions ^int [this ^RepeatedTest repeatedTest ^Method method]
+    (let [repetitions (.value repeatedTest)]
+      (Preconditions/condition
+        (> repetitions 0)
+        (lambda Supplier ^String []
+          (String/format
+            "Configuration error: @RepeatedTest on method [%s] must be declared with a positive 'value'."
+            (new Object/1 [method]))))
+      repetitions))
+
+  (method ^:private failureThreshold ^int [this ^RepeatedTest repeatedTest ^Method method]
+    (let [failureThreshold (.failureThreshold repeatedTest)]
+      (when-not (== failureThreshold Integer/MAX_VALUE)
+        (let [repetitions (.value repeatedTest)]
+          (Preconditions/condition
+            (and (> failureThreshold 0) (< failureThreshold repetitions))
+            (lambda Supplier ^String []
+              (String/format
+                "Configuration error: @RepeatedTest on method [%s] must declare a 'failureThreshold' greater than zero and less than the total number of repetitions [%d]."
+                (new Object/1 [method repetitions]))))))
+      failureThreshold))
+
+  (method ^:private displayNameFormatter ^RepeatedTestDisplayNameFormatter [this
+                                                                            ^RepeatedTest repeatedTest
+                                                                            ^Method method
+                                                                            ^String displayName]
+    (let [pattern (Preconditions/notBlank
+                    (.trim (.name repeatedTest))
+                    (lambda Supplier ^String []
+                      (String/format
+                        "Configuration error: @RepeatedTest on method [%s] must be declared with a non-empty name."
+                        (new Object/1 [method]))))]
+      (RepeatedTestDisplayNameFormatter. pattern displayName))))

@@ -1,0 +1,586 @@
+# jsi selfcheck regexp (doc/js/SPEC.md §13, JS6.1): RegExp's matcher, ECMA-262 2026 §22.2.2 (the pattern semantics) and
+# §22.2.7.2 RegExpBuiltinExec from step 13 on (the match's array, groups, indices), with String's methods and the symbol
+# methods over it (§22.1.3, §22.2.6), a case a line, `ID STATEMENT ; STATEMENT ... => EXPECTED` (the notation:
+# go/arbace/jsi/selfcheck.ae's header; the ops rxm, rxmAt, rxmGroups, rxmIndices and rxmAll: selfcheckrxmatch.ae's; rx and
+# rxCreate: selfcheckregexp.ae's; str: selfcheckstring.ae's; elems: selfcheckarray.ae's; slRun: selfchecksloppy.ae's). A
+# pattern is the string the RegExp constructor takes (so `\\d` is the pattern's `\d`), flags its flags. Each EXPECTED is
+# written from ECMA-262 (the 2026 edition), its Matchers, Canonicalize and RegExpBuiltinExec applied by hand, and from the
+# Unicode Character Database 17.0.0 (CaseFolding.txt, UnicodeData.txt) for the case mappings: own verdicts, no engine ran.
+# The cases marked "the spec's note" are the examples §22.2.2's notes work through. A String outcome is spelled by its code
+# units (\uXXXX outside printable ASCII). Where ECMA-262 leaves a choice to the implementation the case says which: a match
+# past the bound (10,000,000 steps an attempt or 100,000 pending choices, §13.4) throws a RangeError.
+
+# characters and sequences (§22.2.2.3's Alternative, §22.2.2.7's CharacterSetMatcher on one character)
+lit-match rxm "abc" "" "xxabcxx" => [2 "abc"]
+lit-none rxm "abd" "" "abcabc" => null
+lit-empty-pattern rxm "" "" "abc" => [0 ""]
+lit-empty-input rxm "a" "" "" => null
+lit-empty-both rxm "" "" "" => [0 ""]
+lit-leftmost rxm "ab" "" "cabab" => [1 "ab"]
+lit-retry rxm "aab" "" "aaab" => [1 "aab"]
+lit-escaped-syntax rxm "a\\.b\\*" "" "axb*a.b*" => [4 "a.b*"]
+lit-slash rxm "a/b" "" "a/b" => [0 "a/b"]
+lit-hex-unicode-escapes rxm "\\u0041\\x42" "" "zAB" => [1 "AB"]
+lit-control-escapes rxm "\\t\\n\\v\\f\\r" "" "x\t\n\u000B\u000C\r" => [1 "\u0009\u000A\u000B\u000C\u000D"]
+lit-null-escape rxm "a\\0b" "" "a\u0000b" => [0 "a\u0000b"]
+lit-case-sensitive rxm "abc" "" "ABC" => null
+lit-surrogate-unit rxm "\\uD83D" "" "x\uD83D\uDE00" => [1 "\uD83D"]
+lit-non-ascii rxm "\u00E9t\u00E9" "" "\u00C9t\u00E9 \u00E9t\u00E9" => [4 "\u00E9t\u00E9"]
+
+# alternatives (§22.2.2.3, MatchTwoAlternatives): left to right, the first that lets the rest match
+alt-first-wins rxm "a|ab" "" "abc" => [0 "a"]
+alt-second rxm "x|ab" "" "abc" => [0 "ab"]
+alt-order-not-length rxm "ab|abc" "" "abc" => [0 "ab"]
+alt-backtrack-into rxm "(a|ab)c" "" "abc" => [0 "abc" "ab"]
+alt-empty-second rxm "a|" "" "b" => [0 ""]
+alt-empty-first rxm "|a" "" "a" => [0 ""]
+alt-unmatched-group rxm "(a)|(b)" "" "b" => [0 "b" undefined "b"]
+alt-three rxm "x|y|z" "" "--z" => [2 "z"]
+alt-spec-note rxm "((a)|(ab))((c)|(bc))" "" "abc" => [0 "abc" "a" "a" undefined "bc" undefined "bc"]
+alt-in-group-later rxm "a(b|bc)d" "" "abcd" => [0 "abcd" "bc"]
+
+# assertions (§22.2.2.6): ^ $ with and without m, \b and \B (IsWordChar)
+asr-caret rxm "^a" "" "ba" => null
+asr-caret-start rxm "^a" "" "ab" => [0 "a"]
+asr-dollar rxm "a$" "" "aba" => [2 "a"]
+asr-dollar-none rxm "a$" "" "ab" => null
+asr-caret-m rxm "^b" "m" "a\nb" => [2 "b"]
+asr-caret-m-after-cr rxm "^b" "m" "a\rb" => [2 "b"]
+asr-caret-m-after-ls rxm "^b" "m" "a\u2028b" => [2 "b"]
+asr-caret-m-after-ps rxm "^b" "m" "a\u2029b" => [2 "b"]
+asr-caret-no-m rxm "^b" "" "a\nb" => null
+asr-caret-m-not-after-vt rxm "^b" "m" "a\u000Bb" => null
+asr-dollar-m rxm "a$" "m" "a\nb" => [0 "a"]
+asr-dollar-m-before-ps rxm "a$" "m" "a\u2029b" => [0 "a"]
+asr-dollar-no-m rxm "a$" "" "a\nb" => null
+asr-empty-line rxm "^$" "m" "a\n\nb" => [2 ""]
+asr-caret-dollar-empty rxm "^$" "" "" => [0 ""]
+asr-wordb-start rxm "\\bb" "" "ab b" => [3 "b"]
+asr-wordb-end rxm "a\\b" "" "aa a" => [1 "a"]
+asr-nonwordb rxm "\\Ba" "" "a ba" => [3 "a"]
+asr-nonwordb-inside rxm "a\\Bb" "" "ab" => [0 "ab"]
+asr-wordb-empty-string rxm "\\b" "" "" => null
+asr-nonwordb-empty-string rxm "\\B" "" "" => [0 ""]
+asr-wordb-word rxm "\\b\\w+\\b" "" "-- a_1 --" => [3 "a_1"]
+asr-wordb-non-ascii rxm "\\b" "" "\u00E9" => null
+asr-wordb-at-end rxm "\\b$" "" "ab" => [2 ""]
+asr-dollar-then-more rxm "a$b" "" "ab" => null
+
+# quantifiers (§22.2.2.3.1 RepeatMatcher): greedy and lazy, bounded and unbounded, backtracking into them
+q-star-greedy rxm "a*" "" "aaab" => [0 "aaa"]
+q-star-zero rxm "a*" "" "baaa" => [0 ""]
+q-plus rxm "a+" "" "baaa" => [1 "aaa"]
+q-plus-none rxm "a+" "" "bbb" => null
+q-question rxm "ab?c" "" "acabc" => [0 "ac"]
+q-exact rxm "a{3}" "" "aaaa" => [0 "aaa"]
+q-exact-short rxm "a{3}" "" "aa" => null
+q-at-least rxm "a{2,}" "" "aaaaa" => [0 "aaaaa"]
+q-at-least-short rxm "a{2,}" "" "a" => null
+q-range rxm "a{2,3}" "" "aaaaa" => [0 "aaa"]
+q-zero rxm "ba{0}" "" "baa" => [0 "b"]
+q-zero-group rxm "(a){0}b" "" "ab" => [1 "b" undefined]
+q-zero-to-zero rxm "a{0,0}" "" "a" => [0 ""]
+q-lazy-star rxm "a*?" "" "aaa" => [0 ""]
+q-lazy-plus rxm "a+?" "" "aaa" => [0 "a"]
+q-lazy-question rxm "a??b" "" "ab" => [0 "ab"]
+q-lazy-range rxm "a{2,4}?" "" "aaaaa" => [0 "aa"]
+q-lazy-then-more rxm "a*?b" "" "aaab" => [0 "aaab"]
+q-lazy-exact rxm "a{2}?" "" "aaa" => [0 "aa"]
+q-greedy-gives-back rxm "a*ab" "" "aaab" => [0 "aaab"]
+q-greedy-group-gives-back rxm "(a+)a" "" "aaa" => [0 "aaa" "aa"]
+q-lazy-group rxm "(a+?)a" "" "aaa" => [0 "aa" "a"]
+q-dot-star rxm ".*c" "" "abcabc" => [0 "abcabc"]
+q-dot-lazy rxm ".*?c" "" "abcabc" => [0 "abc"]
+q-class-plus rxm "[a-c]+" "" "xxabcabd" => [2 "abcab"]
+q-group-star rxm "(ab)*" "" "ababa" => [0 "abab" "ab"]
+q-group-exact rxm "(ab){2}" "" "ababab" => [0 "abab" "ab"]
+q-group-lazy rxm "(ab)*?b" "" "abab" => [1 "b" undefined]
+q-group-range-backtrack rxm "(a|ab){1,2}c" "" "aabc" => [0 "aabc" "ab"]
+q-alternation-star rxm "(?:a|b)*?c" "" "abababc" => [0 "abababc"]
+q-nested-spec-note rxm "(a*)*" "" "b" => [0 "" undefined]
+q-nested-plus rxm "(a*)+" "" "b" => [0 "" ""]
+q-spec-note-zaac rxm "(z)((a+)?(b+)?(c))*" "" "zaacbbbcac" => [0 "zaacbbbcac" "z" "ac" "a" undefined "c"]
+q-spec-note-backref rxm "(a*)b\\1+" "" "baaaac" => [0 "b" ""]
+q-spec-note-gcd rxm "^(a+)\\1*,\\1+$" "" "aaaaaaaaaa,aaaaaaaaaaaaaaa" => [0 "aaaaaaaaaa,aaaaaaaaaaaaaaa" "aaaaa"]
+q-big-bound rxm "a{0,4294967295}" "" "aa" => [0 "aa"]
+q-big-min rxm "a{4294967295}" "" "aa" => null
+
+# RepeatMatcher's empty check (step 2.b: an iteration with no minimum left that matches empty fails) and its capture
+# reset (step 4: each iteration starts with the captures inside it undefined)
+empty-noncapturing rxm "(?:a?)*" "" "b" => [0 ""]
+empty-capture-undone rxm "(a?)*" "" "b" => [0 "" undefined]
+empty-after-chars rxm "(a?)*" "" "aab" => [0 "aa" "a"]
+empty-within-min rxm "(a?){2}" "" "b" => [0 "" ""]
+empty-within-min-open rxm "(a?){2,}" "" "b" => [0 "" ""]
+empty-group-star rxm "(?:)*" "" "a" => [0 ""]
+empty-group-plus rxm "(?:)+" "" "a" => [0 ""]
+empty-alternative-star rxm "(?:a|)*b" "" "aab" => [0 "aab"]
+empty-thousand rxm "(?:){1000}" "" "x" => [0 ""]
+empty-lazy rxm "(?:a??)*?b" "" "b" => [0 "b"]
+empty-then-backref rxm "(a|)*\\1" "" "aa" => [0 "aa" "a"]
+reset-alternatives rxm "(?:(a)|b)*" "" "ab" => [0 "ab" undefined]
+reset-two-groups rxm "(?:(a)|(b))+" "" "ab" => [0 "ab" undefined "b"]
+reset-not-outside rxm "(a)(?:b)*" "" "abb" => [0 "abb" "a"]
+reset-backref-cleared rxm "(?:(a)|b\\1)+" "" "aba" => [0 "aba" "a"]
+reset-nested-quantifier rxm "(?:(a)?b)+" "" "abb" => [0 "abb" undefined]
+reset-kept-last rxm "(?:(a)?b)+" "" "bab" => [0 "bab" "a"]
+reset-digit-then-word rxm "(?:(\\d)|(\\w))+" "" "1a" => [0 "1a" undefined "a"]
+
+# backreferences (§22.2.2.7.2 BackreferenceMatcher): to a group that has matched, to one that has not (empty), forward,
+# from inside the group, by name (\k<name>), and Annex B's \N past the group count (a legacy octal escape)
+br-simple rxm "(a)\\1" "" "aa" => [0 "aa" "a"]
+br-mismatch rxm "(a)\\1" "" "ab" => null
+br-undefined-group rxm "(a)?b\\1" "" "b" => [0 "b" undefined]
+br-forward rxm "\\1(a)" "" "a" => [0 "a" "a"]
+br-inside-own rxm "(a\\1)" "" "aa" => [0 "a" "a"]
+br-multi-char rxm "(ab)c\\1" "" "abcab" => [0 "abcab" "ab"]
+br-empty-capture rxm "()\\1a" "" "a" => [0 "a" ""]
+br-ignore-case rxm "(a)\\1" "i" "aA" => [0 "aA" "a"]
+br-case-sensitive rxm "(a)\\1" "" "aA" => null
+br-two-digits rxm "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)\\10" "" "abcdefghijj" => [0 "abcdefghijj" "a" "b" "c" "d" "e" "f" "g" "h" "i" "j"]
+br-past-count-octal rxm "(a)\\2" "" "a\u0002" => [0 "a\u0002" "a"]
+br-past-count-two-digits rxm "(a)\\12" "" "a\n" => [0 "a\u000A" "a"]
+br-named rxm "(?<x>a)\\k<x>" "" "aa" => [0 "aa" "a"]
+br-named-forward rxm "\\k<x>(?<x>a)" "" "a" => [0 "a" "a"]
+br-named-numbered-too rxm "(?<x>a)\\1" "" "aa" => [0 "aa" "a"]
+br-k-without-names rxm "\\k<x>" "" "k<x>" => [0 "k<x>"]
+br-at-end-of-input rxm "(ab)\\1" "" "abab" => [0 "abab" "ab"]
+br-past-end rxm "(ab)\\1" "" "aba" => null
+br-ignore-case-non-ascii rxm "(\u00E5)\\1" "i" "\u00E5\u00C5" => [0 "\u00E5\u00C5" "\u00E5"]
+br-ignore-case-u-long-s rxm "(s)\\1" "iu" "s\u017F" => [0 "s\u017F" "s"]
+br-ignore-case-non-u-long-s rxm "(s)\\1" "i" "s\u017F" => null
+br-u-pair rxm "(.)\\1" "u" "\uD83D\uDE00\uD83D\uDE00" => [0 "\uD83D\uDE00\uD83D\uDE00" "\uD83D\uDE00"]
+br-u-lead-against-pair rxm "(\\uD83D)\\1" "u" "\uD83D\uD83D\uDE00" => null
+br-non-u-lead-against-pair rxm "(\\uD83D)\\1" "" "\uD83D\uD83D\uDE00" => [0 "\uD83D\uD83D" "\uD83D"]
+br-u-backward-half-pair rxm "^(\\uDE00)a.+(?<=\\1)" "u" "\uDE00a\uD83D\uDE00" => null
+br-non-u-backward-unit rxm "^(\\uDE00)a.+(?<=\\1)" "" "\uDE00a\uD83D\uDE00" => [0 "\uDE00a\uD83D\uDE00" "\uDE00"]
+br-in-quantifier rxm "(?:(a)\\1)+" "" "aaaab" => [0 "aaaa" "a"]
+
+# lookarounds (§22.2.2.4): atomic, a positive one's captures kept, a negative one's undefined; a lookbehind matched
+# backward (its terms right to left, a group's capture set at its left end)
+la-positive rxm "a(?=b)" "" "acab" => [2 "a"]
+la-negative rxm "a(?!b)" "" "abac" => [2 "a"]
+la-captures-kept rxm "(?=(a))a" "" "a" => [0 "a" "a"]
+la-negative-captures-undefined rxm "(?!(a)b)\\w" "" "ac" => [0 "a" undefined]
+la-spec-note-captures rxm "(?=(a+))" "" "baaabac" => [1 "" "aaa"]
+la-spec-note-atomic rxm "(?=(a+))a*b\\1" "" "baaabac" => [3 "aba" "a"]
+la-spec-note-negative rxm "(.*?)a(?!(a+)b\\2c)\\2(.*)" "" "baaabaac" => [0 "baaabaac" "ba" undefined "abaac"]
+la-atomic-lazy rxm "(?=(a+?))(\\1ab)" "" "aaab" => [1 "aab" "a" "aab"]
+la-zero-width rxm "(?=a)a" "" "a" => [0 "a"]
+la-end rxm "a(?=$)" "" "aba" => [2 "a"]
+la-nested rxm "a(?=b(?=c))" "" "abd abc" => [4 "a"]
+la-negative-nested rxm "a(?!b(?!c))" "" "abd abc" => [4 "a"]
+lb-positive rxm "(?<=\\$)\\d+" "" "a$12" => [2 "12"]
+lb-negative rxm "(?<!\\$)\\b\\d+" "" "$4 5" => [3 "5"]
+lb-greedy-backward rxm "(?<=(\\d+)(\\d+))$" "" "1053" => [4 "" "1" "053"]
+lb-lazy-backward rxm "(?<=(\\d+?)(\\d+?))$" "" "1053" => [4 "" "5" "3"]
+lb-backref-before-group rxm "(?<=\\1(a))b" "" "aab" => [2 "b" "a"]
+lb-backref-after-group rxm "(?<=(a)\\1)b" "" "aab" => [2 "b" "a"]
+lb-captures-order rxm "(?<=(a)(b))c" "" "abc" => [2 "c" "a" "b"]
+lb-at-start rxm "(?<=^)a" "" "a" => [0 "a"]
+lb-nothing-before rxm "(?<=a)b" "" "b" => null
+lb-lookahead-inside rxm "(?<=a(?=b)b)c" "" "abc" => [2 "c"]
+lb-variable-length rxm "(?<=a+)b" "" "aaab" => [3 "b"]
+lb-negative-at-start rxm "(?<!a)b" "" "b" => [0 "b"]
+lb-negative-captures rxm "(?<!(a))b" "" "cb" => [1 "b" undefined]
+lb-alternatives rxm "(?<=ab|c)d" "" "abd" => [2 "d"]
+lb-class-u rxm "(?<=[\\u{1F600}])a" "u" "\uD83D\uDE00a" => [2 "a"]
+lb-dot-u-pair rxm "(?<=^.)a" "u" "\uD83D\uDE00a" => [2 "a"]
+lb-dot-non-u-pair rxm "(?<=^.)a" "" "\uD83D\uDE00a" => null
+lb-word-boundary rxm "(?<=\\b)b" "" "a b" => [2 "b"]
+lb-multiline rxm "(?<=^)b" "m" "a\nb" => [2 "b"]
+lb-ignore-case rxm "(?<=A)b" "i" "ab" => [1 "b"]
+lb-in-lookahead rxm "(?=(?<=a)b)b" "" "ab" => [1 "b"]
+lb-quantified-group rxm "(?<=(ab)+)c" "" "ababc" => [4 "c" "ab"]
+lb-indices rxmIndices "(?<=(a))b" "d" "ab" => [[[1 2] [0 1]] undefined]
+
+# character classes (§22.2.2.9 CompileToCharSet): ranges, negation, the class escapes, Annex B's forms
+cls-range rxm "[b-d]+" "" "abcde" => [1 "bcd"]
+cls-negated rxm "[^a-c]+" "" "abcdefa" => [3 "def"]
+cls-empty rxm "[]" "" "a" => null
+cls-empty-negated rxm "[^]" "" "\n" => [0 "\u000A"]
+cls-dash-end rxm "[a-]+" "" "x-a-" => [1 "-a-"]
+cls-dash-start rxm "[-a]+" "" "x-a" => [1 "-a"]
+cls-backspace rxm "[\\b]" "" "a\u0008b" => [1 "\u0008"]
+cls-digit rxm "[\\d]+" "" "a12b" => [1 "12"]
+cls-not-digit rxm "\\D+" "" "12ab3" => [2 "ab"]
+cls-space rxm "\\s+" "" "a \t\u00A0\uFEFF\u2028b" => [1 " \u0009\u00A0\uFEFF\u2028"]
+cls-space-zs rxm "\\s" "" "a\u3000" => [1 "\u3000"]
+cls-space-not-mongolian-vowel rxm "\\s" "" "\u180E" => null
+cls-space-line-terminators rxm "\\s+" "" "x\n\r\u2029" => [1 "\u000A\u000D\u2029"]
+cls-not-space rxm "\\S+" "" "  ab " => [2 "ab"]
+cls-word rxm "\\w+" "" "-aZ_9-" => [1 "aZ_9"]
+cls-not-word rxm "\\W+" "" "ab-+c" => [2 "-+"]
+cls-escape-union rxm "[\\dx]+" "" "-1x2-" => [1 "1x2"]
+cls-negated-escape rxm "[^\\d]+" "" "12ab3" => [2 "ab"]
+cls-negated-not-word rxm "[^\\W]+" "" "-ab-" => [1 "ab"]
+cls-annexb-escape-dash rxm "[\\d-z]+" "" "a-1z" => [1 "-1z"]
+cls-annexb-dash-escape rxm "[a-\\d]+" "" "b-a5" => [1 "-a5"]
+cls-octal rxm "[\\101]" "" "A" => [0 "A"]
+cls-control-digit rxm "[\\c1]" "" "\u0011" => [0 "\u0011"]
+cls-control-underscore rxm "[\\c_]" "" "\u001F" => [0 "\u001F"]
+cls-control-alone rxm "[\\c]+" "" "c\\" => [0 "c\\"]
+cls-k rxm "[\\k]" "" "k" => [0 "k"]
+cls-escaped-bracket rxm "[\\]]" "" "]" => [0 "]"]
+cls-caret-not-first rxm "[a^]+" "" "^a" => [0 "^a"]
+cls-astral-non-u rxm "^[\uD83D\uDE00]$" "" "\uD83D\uDE00" => null
+cls-astral-non-u-unit rxm "[\uD83D\uDE00]" "" "\uDE00" => [0 "\uDE00"]
+cls-astral-u rxm "^[\uD83D\uDE00]$" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+cls-astral-range-u rxm "[\\u{1F600}-\\u{1F64F}]" "u" "a\uD83D\uDE03" => [1 "\uD83D\uDE03"]
+cls-negated-astral-u rxm "[^a]" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+cls-negated-astral-non-u rxm "[^a]" "" "\uD83D\uDE00" => [0 "\uD83D"]
+cls-dash-escape-u rxm "[\\-]" "u" "-" => [0 "-"]
+cls-range-escapes rxm "[\\x41-\\u0043]+" "" "ABCD" => [0 "ABC"]
+cls-u-not-digit-astral rxm "\\D" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+cls-u-not-space-astral rxm "\\S" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+cls-non-u-not-space-astral rxm "\\S" "" "\uD83D\uDE00" => [0 "\uD83D"]
+cls-u-word-not-astral rxm "\\w" "u" "\uD835\uDC00" => null
+
+# . (§22.2.2.7: any character but a line terminator; every one with s)
+dot-any rxm "." "" "ab" => [0 "a"]
+dot-not-lf rxm "." "" "\n" => null
+dot-not-cr rxm "." "" "\r" => null
+dot-not-ls rxm "." "" "\u2028" => null
+dot-not-ps rxm "." "" "\u2029" => null
+dot-vt rxm "." "" "\u000B" => [0 "\u000B"]
+dot-nbsp rxm "." "" "\u0085" => [0 "\u0085"]
+dot-s-lf rxm "." "s" "\n" => [0 "\u000A"]
+dot-s-ls rxm "." "s" "\u2028" => [0 "\u2028"]
+dot-s-star rxm "a.*b" "s" "a\n\rb" => [0 "a\u000A\u000Db"]
+dot-pair-non-u rxm "^.$" "" "\uD83D\uDE00" => null
+dot-pair-u rxm "^.$" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+dot-pair-v rxm "^.$" "v" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+dot-lone-lead-u rxm "^.$" "u" "\uD83D" => [0 "\uD83D"]
+dot-lone-trail-u rxm "." "u" "\uDE00" => [0 "\uDE00"]
+dot-reversed-pair-u rxm "^..$" "u" "\uDE00\uD83D" => [0 "\uDE00\uD83D"]
+dot-plus-u rxm ".+" "u" "a\uD83D\uDE00b" => [0 "a\uD83D\uDE00b"]
+dot-giveback-by-character rxm "^.*\\uDE00" "u" "\uD83D\uDE00" => null
+dot-giveback-by-unit rxm "^.*\\uDE00" "" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+dot-giveback-pair rxm "^.*\uD83D\uDE00" "u" "\uD83D\uDE00\uD83D\uDE00a" => [0 "\uD83D\uDE00\uD83D\uDE00"]
+dot-lazy-u rxm "^.+?$" "u" "\uD83D\uDE00\uD83D\uDE00" => [0 "\uD83D\uDE00\uD83D\uDE00"]
+
+# /i without u or v (§22.2.2.7.3 Canonicalize: toUppercase of the code unit, kept when it is not one code unit or would
+# take a unit above 127 below 128)
+ic-ascii rxm "abc" "i" "xABC" => [1 "ABC"]
+ic-ascii-upper-pattern rxm "ABC" "i" "abc" => [0 "abc"]
+ic-class-range rxm "[a-z]+" "i" "AbC1" => [0 "AbC"]
+ic-class-upper-range rxm "[A-Z]+" "i" "aBc" => [0 "aBc"]
+ic-negated rxm "[^a]" "i" "Ab" => [1 "b"]
+ic-long-s rxm "s" "i" "\u017F" => null
+ic-long-s-self rxm "\u017F" "i" "\u017F" => [0 "\u017F"]
+ic-kelvin rxm "k" "i" "\u212A" => null
+ic-sharp-s rxm "\u00DF" "i" "SS" => null
+ic-sharp-s-capital rxm "\u00DF" "i" "\u1E9E" => null
+ic-dotted-capital-i rxm "i" "i" "\u0130" => null
+ic-dotted-capital-i-pattern rxm "\u0130" "i" "i" => null
+ic-dotless-i rxm "\u0131" "i" "I" => null
+ic-sigma rxm "\u03C3" "i" "\u03A3" => [0 "\u03A3"]
+ic-final-sigma rxm "\u03C2" "i" "\u03C3" => [0 "\u03C3"]
+ic-micro rxm "\u00B5" "i" "\u039C" => [0 "\u039C"]
+ic-micro-mu rxm "\u00B5" "i" "\u03BC" => [0 "\u03BC"]
+ic-ohm rxm "\u03C9" "i" "\u2126" => null
+ic-theta rxm "\u03B8" "i" "\u03D1" => [0 "\u03D1"]
+ic-latin1 rxm "\u00E9" "i" "\u00C9" => [0 "\u00C9"]
+ic-y-diaeresis rxm "\u00FF" "i" "\u0178" => [0 "\u0178"]
+ic-cyrillic-range rxm "[\u0430-\u044F]+" "i" "\u0416\u0436" => [0 "\u0416\u0436"]
+ic-surrogates-no-case rxm "\uD801\uDC28" "i" "\uD801\uDC00" => null
+ic-word-long-s rxm "\\w" "i" "\u017F" => null
+ic-not-word-long-s rxm "\\W" "i" "\u017F" => [0 "\u017F"]
+ic-wordb-long-s rxm "\\b" "i" "\u017F" => null
+ic-class-kelvin rxm "[\u212A]" "i" "k" => null
+ic-class-negated-range rxm "[^A-Z]" "i" "a" => null
+ic-digits-unchanged rxm "[0-9]" "i" "a1" => [1 "1"]
+ic-underscore-range rxm "[\\x5D-\\x60]" "i" "ABC_" => [3 "_"]
+
+# /i with u or v (Canonicalize: simple case folding, CaseFolding.txt's C and S lines), and WordCharacters' extra members
+ic-u-long-s rxm "s" "iu" "\u017F" => [0 "\u017F"]
+ic-u-kelvin rxm "k" "iu" "\u212A" => [0 "\u212A"]
+ic-u-range-kelvin rxm "[a-z]" "iu" "\u212A" => [0 "\u212A"]
+ic-u-negated-range-kelvin rxm "[^a-z]" "iu" "\u212A" => null
+ic-u-negated-k rxm "[^k]" "iu" "\u212A" => null
+ic-u-ohm rxm "\u03C9" "iu" "\u2126" => [0 "\u2126"]
+ic-u-sharp-s-capital rxm "\u00DF" "iu" "\u1E9E" => [0 "\u1E9E"]
+ic-u-sharp-s-ss rxm "\u00DF" "iu" "ss" => null
+ic-u-dotted-i rxm "i" "iu" "\u0130" => null
+ic-u-dotless-i rxm "\u0131" "iu" "I" => null
+ic-u-theta rxm "\u03B8" "iu" "\u03D1" => [0 "\u03D1"]
+ic-u-final-sigma rxm "\u03C2" "iu" "\u03A3" => [0 "\u03A3"]
+ic-u-deseret rxm "\\u{10428}" "iu" "\uD801\uDC00" => [0 "\uD801\uDC00"]
+ic-u-astral-range rxm "[\\u{10400}-\\u{10410}]" "iu" "\uD801\uDC30" => [0 "\uD801\uDC30"]
+ic-u-word-long-s rxm "\\w" "iu" "\u017F" => [0 "\u017F"]
+ic-u-word-kelvin rxm "\\w" "iu" "\u212A" => [0 "\u212A"]
+ic-u-not-word-s rxm "\\W" "iu" "S" => null
+ic-u-not-word-long-s rxm "\\W" "iu" "\u017F" => null
+ic-u-not-word-dash rxm "\\W" "iu" "-" => [0 "-"]
+ic-u-wordb-long-s rxm "\\b" "iu" "\u017F" => [0 ""]
+ic-u-nonwordb-kelvin rxm "\\B" "iu" "\u212A" => null
+ic-u-word-without-i rxm "\\w" "u" "\u017F" => null
+ic-u-cherokee rxm "\u13A0" "iu" "\uAB70" => [0 "\uAB70"]
+ic-v-long-s rxm "s" "iv" "\u017F" => [0 "\u017F"]
+ic-v-class-kelvin rxm "[k]" "iv" "\u212A" => [0 "\u212A"]
+
+# modifiers (§22.2.2.4's (?ims-ims:...), UpdateModifiers): the flags in force inside the group
+mod-i-on rxm "(?i:a)b" "" "Ab" => [0 "Ab"]
+mod-i-scope rxm "(?i:a)b" "" "AB" => null
+mod-i-off rxm "(?-i:a)b" "i" "aB" => [0 "aB"]
+mod-i-off-fail rxm "(?-i:a)b" "i" "AB" => null
+mod-i-backref-inside rxm "(a)(?i:\\1)" "" "aA" => [0 "aA" "a"]
+mod-i-backref-outside rxm "(?i:(a))\\1" "" "Aa" => null
+mod-i-class rxm "(?i:[a-c])+" "" "aBcD" => [0 "aBc"]
+mod-i-quantified rxm "(?i:a)+" "" "aAab" => [0 "aAa"]
+mod-i-u-long-s rxm "(?i:s)" "u" "\u017F" => [0 "\u017F"]
+mod-i-wordb-u rxm "(?i:\\b)" "u" "\u017F" => [0 ""]
+mod-m-on rxm "(?m:^b)" "" "a\nb" => [2 "b"]
+mod-m-off rxm "(?-m:^b)" "m" "a\nb" => null
+mod-m-dollar rxm "(?m:a$)" "" "a\nb" => [0 "a"]
+mod-s-on rxm "(?s:.)" "" "\n" => [0 "\u000A"]
+mod-s-off rxm "(?-s:.)" "s" "\n" => null
+mod-combined rxm "(?is:A.)" "" "a\n" => [0 "a\u000A"]
+mod-add-remove rxm "(?i-s:A.)" "s" "a\n" => null
+mod-nested rxm "(?i:a(?-i:b)c)" "" "AbC" => [0 "AbC"]
+mod-nested-fail rxm "(?i:a(?-i:b)c)" "" "ABC" => null
+mod-capture-inside rxm "(?i:(b))" "" "aB" => [1 "B" "B"]
+mod-in-lookbehind rxm "(?<=(?i:a))b" "" "Ab" => [1 "b"]
+
+# Unicode mode (u): the pattern and the input read as code points, a surrogate pair one character, a lone surrogate
+# itself
+u-pair-literal rxm "\uD83D\uDE00" "u" "x\uD83D\uDE00" => [1 "\uD83D\uDE00"]
+u-braces rxm "\\u{1F600}" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+u-braces-leading-zeros rxm "\\u{0000000041}" "u" "A" => [0 "A"]
+u-escaped-pair rxm "\\uD83D\\uDE00" "u" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+u-lead-not-in-pair rxm "\\uD83D" "u" "\uD83D\uDE00" => null
+u-trail-not-in-pair rxm "\\uDE00" "u" "\uD83D\uDE00" => null
+u-lead-non-u rxm "\\uD83D" "" "\uD83D\uDE00" => [0 "\uD83D"]
+u-trail-non-u rxm "\\uDE00" "" "\uD83D\uDE00" => [1 "\uDE00"]
+u-lone-lead rxm "\\uD83D" "u" "a\uD83Db" => [1 "\uD83D"]
+u-lone-trail-after-pair rxm "\\uDE00" "u" "\uD83D\uDE00\uDE00" => [2 "\uDE00"]
+u-quantified-pair rxm "^\uD83D\uDE00+$" "u" "\uD83D\uDE00\uD83D\uDE00" => [0 "\uD83D\uDE00\uD83D\uDE00"]
+u-quantified-pair-non-u rxm "^\uD83D\uDE00+$" "" "\uD83D\uDE00\uD83D\uDE00" => null
+u-quantified-trail-non-u rxm "^\uD83D\uDE00+$" "" "\uD83D\uDE00\uDE00" => [0 "\uD83D\uDE00\uDE00"]
+u-identity-escapes rxm "\\/\\^\\$\\|" "u" "/^$|" => [0 "/^$|"]
+u-null rxm "\\0" "u" "\u0000" => [0 "\u0000"]
+u-control rxm "\\cA" "u" "\u0001" => [0 "\u0001"]
+u-lastindex-on-trail rxmAt "." "gu" "\uD83D\uDE00" 1 => [[1 "\uDE00"] 2]
+u-lastindex-on-trail-sticky rxmAt "\\uDE00" "yu" "\uD83D\uDE00" 1 => [null 0]
+u-lastindex-on-trail-non-u rxmAt "\\uDE00" "y" "\uD83D\uDE00" 1 => [[1 "\uDE00"] 2]
+u-lastindex-after-lone-trail rxmAt "." "gu" "\uDE00\uDE00" 1 => [[1 "\uDE00"] 2]
+u-lastindex-on-trail-empty rxmAt "(?:)" "gu" "\uD83D\uDE00" 1 => [[0 ""] 0]
+u-lastindex-on-trail-empty-v rxmAt "(?:)" "gv" "\uD83D\uDE00" 1 => [[0 ""] 0]
+u-lastindex-on-trail-lookahead rxmAt "(?=\\u{1F600})" "gu" "a\uD83D\uDE00" 2 => [[1 ""] 1]
+u-lastindex-on-trail-empty-non-u rxmAt "(?:)" "g" "\uD83D\uDE00" 1 => [[1 ""] 1]
+u-global-empty rxmAll "" "gu" "\uD83D\uDE00" => [[0 ""] [2 ""]]
+u-global-empty-non-u rxmAll "" "g" "\uD83D\uDE00" => [[0 ""] [1 ""] [2 ""]]
+u-global-empty-lone rxmAll "" "gu" "\uD83Da" => [[0 ""] [1 ""] [2 ""]]
+u-global-chars rxmAll "." "gu" "a\uD83D\uDE00\uDE00" => [[0 "a"] [1 "\uD83D\uDE00"] [3 "\uDE00"]]
+
+# unicodeSets mode (v): ClassSetExpression's union, intersection and difference, nested classes, \q{...} and the strings
+# matched longest first
+v-union rxm "[a-c\\d]+" "v" "-b2c-" => [1 "b2c"]
+v-intersection rxm "[\\w&&\\d]+" "v" "ab12" => [2 "12"]
+v-intersection-nested rxm "[[a-z]&&[^aeiou]]+" "v" "aebcd" => [2 "bcd"]
+v-intersection-chain rxm "[\\w&&[a-z]&&[^b]]+" "v" "Bbac" => [2 "ac"]
+v-subtraction rxm "[\\w--\\d]+" "v" "12ab3" => [2 "ab"]
+v-subtraction-chain rxm "[[a-z]--b--c]+" "v" "abcd" => [0 "a"]
+v-nested-union rxm "[[ab][cd]]+" "v" "xdcbax" => [1 "dcba"]
+v-negated rxm "[^[a-c]]+" "v" "abxyc" => [2 "xy"]
+v-negated-nested rxm "[[^a]&&[a-c]]+" "v" "abc" => [1 "bc"]
+v-double-negation rxm "[^[^a]]" "v" "ba" => [1 "a"]
+v-empty-class rxm "[]" "v" "a" => null
+v-empty-negated rxm "[^]" "v" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+v-strings rxm "[\\q{abc|d}x]" "v" "zabc" => [1 "abc"]
+v-strings-longest-first rxm "[\\q{a|ab|abc}]" "v" "abcd" => [0 "abc"]
+v-strings-backtrack rxm "[\\q{a|ab|abc}]d" "v" "abd" => [0 "abd"]
+v-strings-then-single rxm "[\\q{ab}a]c" "v" "ac" => [0 "ac"]
+v-strings-empty rxm "[\\q{}]" "v" "x" => [0 ""]
+v-strings-empty-last rxm "[\\q{|a}]" "v" "a" => [0 "a"]
+v-strings-intersection rxm "[\\q{ab|cd}&&\\q{cd|ef}]" "v" "abcdef" => [2 "cd"]
+v-strings-subtraction rxm "[\\q{ab|cd}--\\q{ab}]" "v" "abcd" => [2 "cd"]
+v-strings-single-char rxm "[\\q{a}--a]" "v" "a" => null
+v-strings-pair rxm "[\\q{\uD83D\uDE00}]" "v" "\uD83D\uDE00" => [0 "\uD83D\uDE00"]
+v-strings-escapes rxm "[\\q{\\x41\\|}]" "v" "A|" => [0 "A|"]
+v-strings-quantified rxm "[\\q{ab|c}]+" "v" "abcab" => [0 "abcab"]
+v-strings-only-quantified rxm "^[\\q{ab}]+$" "v" "abab" => [0 "abab"]
+v-strings-empty-quantified rxm "^[\\q{}]*a$" "v" "a" => [0 "a"]
+v-strings-difference-kept rxm "^[\\q{0|2|9\\uFE0F\\u20E3}--\\d]+$" "v" "9\uFE0F\u20E3" => [0 "9\uFE0F\u20E3"]
+v-strings-ignore-case rxm "[\\q{KM}]" "iv" "km" => [0 "km"]
+v-reserved-escapes rxm "[\\&\\-\\!]+" "v" "a&-!" => [1 "&-!"]
+v-range-pairs rxm "[[\\u{1F600}-\\u{1F64F}]--\\u{1F601}]+" "v" "\uD83D\uDE01\uD83D\uDE02" => [2 "\uD83D\uDE02"]
+v-ignore-case-subtraction rxm "[\\w--k]" "iv" "K" => null
+v-ignore-case-subtraction-other rxm "[\\w--k]" "iv" "J" => [0 "J"]
+v-ignore-case-negated rxm "[^a]" "iv" "A" => null
+v-ignore-case-double-negation rxm "[^[^a]]" "iv" "A" => [0 "A"]
+v-ignore-case-complement-strings rxm "[^\\q{x}]" "iv" "X" => null
+v-class-escape-complement rxm "[\\D&&\\w]+" "v" "1ab2" => [1 "ab"]
+
+# Annex B.1.2's extended atoms without u or v: legacy octal escapes, \8 and \9, \c without a letter, lone braces and
+# brackets, identity escapes, quantified lookaheads
+ab-octal rxm "\\101" "" "A" => [0 "A"]
+ab-octal-max rxm "\\377" "" "\u00FF" => [0 "\u00FF"]
+ab-octal-two-then-digit rxm "\\400" "" " 0" => [0 " 0"]
+ab-eight rxm "\\8" "" "8" => [0 "8"]
+ab-nine rxm "\\9" "" "9" => [0 "9"]
+ab-control-letter rxm "\\cJ" "" "\n" => [0 "\u000A"]
+ab-control-lower rxm "\\cj" "" "\n" => [0 "\u000A"]
+ab-control-alone rxm "\\c" "" "\\c" => [0 "\\c"]
+ab-control-digit-outside rxm "\\c1" "" "\\c1" => [0 "\\c1"]
+ab-brace rxm "a{" "" "a{" => [0 "a{"]
+ab-brace-unclosed rxm "a{1" "" "a{1" => [0 "a{1"]
+ab-brace-comma-first rxm "a{,2}" "" "a{,2}" => [0 "a{,2}"]
+ab-close-brace rxm "}" "" "}" => [0 "}"]
+ab-close-bracket rxm "]" "" "]" => [0 "]"]
+ab-identity-escapes rxm "\\a\\e\\z" "" "aez" => [0 "aez"]
+ab-x-short rxm "\\x4" "" "x4" => [0 "x4"]
+ab-u-short rxm "\\u00" "" "u00" => [0 "u00"]
+ab-u-braces rxm "\\u{2}" "" "uu" => [0 "uu"]
+ab-k rxm "\\k" "" "k" => [0 "k"]
+ab-lookahead-star rxm "(?=a)*a" "" "a" => [0 "a"]
+ab-lookahead-optional-empty rxm "(?=(a))?a" "" "a" => [0 "a" undefined]
+ab-lookahead-plus rxm "(?=(a))+a" "" "a" => [0 "a" "a"]
+ab-negative-lookahead-quantified rxm "(?!b){2}a" "" "a" => [0 "a"]
+
+# global and sticky (§22.2.7.2's lastIndex: read with g or y, the match tried only there with y, written after a match
+# with g or y, 0 after a failure)
+y-at-lastindex rxmAt "b" "y" "abc" 1 => [[1 "b"] 2]
+y-no-search rxmAt "c" "y" "abc" 1 => [null 0]
+y-caret rxmAt "^b" "y" "ab" 1 => [null 0]
+y-caret-m rxmAt "^b" "my" "a\nb" 2 => [[2 "b"] 3]
+y-lookbehind rxmAt "(?<=a)b" "y" "ab" 1 => [[1 "b"] 2]
+y-alternation rxmAt "x|b" "y" "abx" 1 => [[1 "b"] 2]
+g-from-lastindex rxmAt "a" "g" "aba" 1 => [[2 "a"] 3]
+g-failure-resets rxmAt "x" "g" "aba" 1 => [null 0]
+g-empty-match rxmAt "a*" "g" "baa" 1 => [[1 "aa"] 3]
+g-at-end rxmAt "$" "g" "ab" 2 => [[2 ""] 2]
+nonglobal-ignores-lastindex rxmAt "a" "" "aba" 1 => [[0 "a"] 1]
+gy-sticky rxmAt "a" "gy" "ba" 0 => [null 0]
+g-all rxmAll "a." "g" "a1a2a3" => [[0 "a1"] [2 "a2"] [4 "a3"]]
+g-all-empty rxmAll "a*" "g" "baa" => [[0 ""] [1 "aa"] [3 ""]]
+g-all-lookahead rxmAll "(?=a)" "g" "aba" => [[0 ""] [2 ""]]
+g-all-sticky rxmAll "a" "gy" "aaba" => [[0 "a"] [1 "a"]]
+g-all-word-boundaries rxmAll "\\b" "g" "ab cd" => [[0 ""] [2 ""] [3 ""] [5 ""]]
+
+# groups (§22.2.7.2 steps 28-31): a null-prototype object, its keys in the groups' order, a duplicate name the value of
+# the group that matched
+grp-named rxmGroups "(?<a>x)(?<b>y)?" "" "x" => [["a" "x"] ["b" undefined]]
+grp-none rxmGroups "(x)" "" "x" => undefined
+grp-no-match rxmGroups "(?<a>x)" "" "y" => null
+grp-order rxmGroups "(?<z>a)(?<y>b)" "" "ab" => [["z" "a"] ["y" "b"]]
+grp-nested rxmGroups "(?<o>a(?<i>b))" "" "ab" => [["o" "ab"] ["i" "b"]]
+grp-duplicate-second rxmGroups "(?:(?<a>x)|(?<a>y))" "" "y" => [["a" "y"]]
+grp-duplicate-first rxmGroups "(?:(?<a>x)|(?<a>y))" "" "x" => [["a" "x"]]
+grp-duplicate-none rxmGroups "(?:(?<a>x)|(?<a>y))?" "" "z" => [["a" undefined]]
+grp-duplicate-captures rxm "(?:(?<a>x)|(?<a>y))\\k<a>" "" "yy" => [0 "yy" undefined "y"]
+grp-duplicate-backref-first rxm "(?:(?<a>x)|(?<a>y))\\k<a>" "" "xx" => [0 "xx" "x" undefined]
+grp-duplicate-quantified rxmGroups "(?:(?<a>x)|(?<a>y))+" "" "xy" => [["a" "y"]]
+grp-duplicate-keys-once rxmGroups "(?:(?<b>.)(?<a>x)|(?<a>y))" "" "y" => [["b" undefined] ["a" "y"]]
+grp-non-ascii-name rxmGroups "(?<\u00E9>a)" "" "a" => [["\u00E9" "a"]]
+grp-escaped-name rxmGroups "(?<\\u0061b>c)" "" "c" => [["ab" "c"]]
+grp-astral-name-u rxmGroups "(?<\\u{1D4D1}>c)" "u" "c" => [["\uD835\uDCD1" "c"]]
+grp-astral-name-non-u rxmGroups "(?<\uD835\uDCD1>c)" "" "c" => [["\uD835\uDCD1" "c"]]
+grp-dollar-name rxmGroups "(?<$>a)(?<_1>b)" "" "ab" => [["$" "a"] ["_1" "b"]]
+grp-k-with-names rxm "(?<a>.)\\k<a>" "" "zz" => [0 "zz" "z"]
+
+# indices (flag d; §22.2.7.8 MakeMatchIndicesIndexPairArray): a [start, end] pair a capture, undefined for one that did
+# not participate, the groups' pairs by name
+idx-simple rxmIndices "b(c)" "d" "abc" => [[[1 3] [2 3]] undefined]
+idx-undefined rxmIndices "a(x)?" "d" "a" => [[[0 1] undefined] undefined]
+idx-groups rxmIndices "(?<n>b)" "d" "ab" => [[[1 2] [1 2]] [["n" [1 2]]]]
+idx-groups-undefined rxmIndices "a(?<n>x)?" "d" "a" => [[[0 1] undefined] [["n" undefined]]]
+idx-duplicate rxmIndices "(?:(?<a>x)|(?<a>y))" "d" "-y" => [[[1 2] undefined [1 2]] [["a" [1 2]]]]
+idx-unicode rxmIndices "\\u{1F600}(.)" "du" "x\uD83D\uDE00y" => [[[1 4] [3 4]] undefined]
+idx-empty rxmIndices "(a*)" "d" "b" => [[[0 0] [0 0]] undefined]
+idx-with-g rxmIndices "c" "dg" "abc" => [[[2 3]] undefined]
+
+# the match's array (§22.2.7.2 steps 19-33): its keys in the spec's order, input, the Array prototype, groups' and
+# indices' shapes
+res-keys r = rxCreate "(a)" "" ; keys (rx "exec" r "xa") => ["0" "1" "length" "index" "input" "groups"]
+res-keys-indices r = rxCreate "a" "d" ; keys (rx "exec" r "a") => ["0" "length" "index" "input" "groups" "indices"]
+res-input r = rxCreate "a" "" ; get (rx "exec" r "xa") "input" => "xa"
+res-proto r = rxCreate "a" "" ; getProto (rx "exec" r "a") => %Array.prototype%
+res-length r = rxCreate "(a)(b)?" "" ; get (rx "exec" r "a") "length" => 3
+res-groups-proto r = rxCreate "(?<n>a)" "" ; getProto (get (rx "exec" r "a") "groups") => null
+res-index-desc r = rxCreate "a" "" ; gopd (rx "exec" r "ba") "index" => {value: 1, writable: true, enumerable: true, configurable: true}
+res-groups-desc r = rxCreate "a" "" ; gopd (rx "exec" r "a") "groups" => {value: undefined, writable: true, enumerable: true, configurable: true}
+res-indices-keys r = rxCreate "(a)" "d" ; keys (get (rx "exec" r "a") "indices") => ["0" "1" "length" "groups"]
+res-indices-pair-proto r = rxCreate "a" "d" ; getProto (get (get (rx "exec" r "a") "indices") "0") => %Array.prototype%
+res-indices-groups-proto r = rxCreate "(?<n>a)" "d" ; getProto (get (get (rx "exec" r "a") "indices") "groups") => null
+res-no-indices r = rxCreate "a" "" ; get (rx "exec" r "a") "indices" => undefined
+res-fresh-each-time r = rxCreate "a" "" ; SameValue (rx "exec" r "a") (rx "exec" r "a") => false
+res-lastindex-written r = rxCreate "b" "g" ; rx "exec" r "abc" ; get r "lastIndex" => 2
+res-lastindex-not-written r = rxCreate "b" "" ; put r "lastIndex" 7 ; rx "exec" r "abc" ; get r "lastIndex" => 7
+res-test-true r = rxCreate "b" "" ; rx "test" r "abc" => true
+res-test-false r = rxCreate "x" "" ; rx "test" r "abc" => false
+res-compile-recompiles r = rxCreate "a" "" ; rx "compile" r "b" "" ; rx "test" r "b" => true
+res-compile-flags r = rxCreate "a" "" ; rx "compile" r "A" "i" ; rx "test" r "a" => true
+
+# String's methods over the matcher (§22.1.3: match, matchAll, replace, replaceAll, search, split) through RegExp's
+# symbol methods (§22.2.6: GetSubstitution's $ patterns, the empty match's advance, the splitter's sticky copy)
+s-replace r = rxCreate "b" "" ; str "replace" "abcb" r "[$&]" => "a[b]cb"
+s-replace-global r = rxCreate "b" "g" ; str "replace" "abcb" r "[$&]" => "a[b]c[b]"
+s-replace-captures r = rxCreate "(\\w)(\\d)" "g" ; str "replace" "a1b2" r "$2$1" => "1a2b"
+s-replace-prefix-suffix r = rxCreate "b" "" ; str "replace" "abc" r "[$`|$']" => "a[a|c]c"
+s-replace-dollar r = rxCreate "b" "" ; str "replace" "abc" r "$$" => "a$c"
+s-replace-named r = rxCreate "(?<x>b)" "" ; str "replace" "abc" r "[$<x>]" => "a[b]c"
+s-replace-named-missing r = rxCreate "(?<x>b)" "" ; str "replace" "abc" r "[$<y>]" => "a[]c"
+s-replace-named-no-groups r = rxCreate "(b)" "" ; str "replace" "abc" r "[$<x>]" => "a[$<x>]c"
+s-replace-undefined-capture r = rxCreate "b(x)?" "" ; str "replace" "abc" r "[$1]" => "a[]c"
+s-replace-two-digits-too-many r = rxCreate "(a)" "" ; str "replace" "a" r "$10" => "a0"
+s-replace-capture-zero r = rxCreate "(a)" "" ; str "replace" "a" r "$0" => "$0"
+s-replace-empty-global r = rxCreate "" "g" ; str "replace" "ab" r "-" => "-a-b-"
+s-replace-empty-global-u r = rxCreate "" "gu" ; str "replace" "\uD83D\uDE00" r "-" => "-\uD83D\uDE00-"
+s-replace-empty-global-non-u r = rxCreate "" "g" ; str "replace" "\uD83D\uDE00" r "-" => "-\uD83D-\uDE00-"
+s-replace-lazy-empty r = rxCreate "a*?" "g" ; str "replace" "aa" r "-" => "-a-a-"
+s-replace-star r = rxCreate "a*" "g" ; str "replace" "baac" r "-" => "-b--c-"
+s-replace-sticky r = rxCreate "a" "y" ; str "replace" "ba" r "x" => "ba"
+s-replace-sticky-global r = rxCreate "a" "gy" ; str "replace" "aaba" r "x" => "xxba"
+s-replace-lastindex-global r = rxCreate "a" "g" ; put r "lastIndex" 3 ; str "replace" "aa" r "b" ; get r "lastIndex" => 0
+s-replace-function slRun "'a1b2'.replace(/(\\w)(\\d)/g, function (m, c, d, i, s) { return d + c + i; })" => "1a02b2"
+s-replace-function-groups slRun "'ab'.replace(/(?<x>a)/, function () { return typeof arguments[4]; })" => "objectb"
+s-replaceall r = rxCreate "a" "g" ; str "replaceAll" "aXa" r "b" => "bXb"
+s-replaceall-nonglobal r = rxCreate "a" "" ; str "replaceAll" "aXa" r "b" => throws TypeError
+s-replaceall-string slRun "'a.a.'.replaceAll('.', '!')" => "a!a!"
+s-match elems (str "match" "a1b22" (rxCreate "\\d+" "")) => ["1"]
+s-match-global elems (str "match" "a1b22c333" (rxCreate "\\d+" "g")) => ["1" "22" "333"]
+s-match-global-none str "match" "abc" (rxCreate "x" "g") => null
+s-match-global-empty elems (str "match" "ab" (rxCreate "" "g")) => ["" "" ""]
+s-match-global-lastindex r = rxCreate "a" "g" ; put r "lastIndex" 5 ; str "match" "aa" r ; get r "lastIndex" => 0
+s-matchall slRun "[...'a1b2'.matchAll(/[a-z](\\d)/g)].map(function (m) { return m.index + m[1]; }).join()" => "01,22"
+s-matchall-empty slRun "[...'ab'.matchAll(/(?:)/g)].length" => 3
+s-matchall-nonglobal slRun "try { 'a'.matchAll(/a/); 'no' } catch (e) { e.name }" => "TypeError"
+s-matchall-string slRun "[...'a.b.'.matchAll('.')].length" => 4
+s-search r = rxCreate "c" "" ; str "search" "abc" r => 2
+s-search-none r = rxCreate "x" "" ; str "search" "abc" r => -1
+s-search-keeps-lastindex r = rxCreate "c" "g" ; put r "lastIndex" 2 ; str "search" "abcc" r ; get r "lastIndex" => 2
+s-search-from-start r = rxCreate "a" "g" ; put r "lastIndex" 2 ; str "search" "aba" r => 0
+s-search-sticky r = rxCreate "b" "y" ; str "search" "ab" r => -1
+s-split r = rxCreate "," "" ; elems (str "split" "a,b,c" r) => ["a" "b" "c"]
+s-split-captures r = rxCreate "(,)" "" ; elems (str "split" "a,b" r) => ["a" "," "b"]
+s-split-undefined-capture r = rxCreate ",(x)?" "" ; elems (str "split" "a,b" r) => ["a" undefined "b"]
+s-split-limit r = rxCreate "," "" ; elems (str "split" "a,b,c" r 2) => ["a" "b"]
+s-split-limit-zero r = rxCreate "," "" ; elems (str "split" "a,b" r 0) => []
+s-split-limit-captures r = rxCreate "(,)" "" ; elems (str "split" "a,b,c" r 2) => ["a" ","]
+s-split-empty-pattern r = rxCreate "" "" ; elems (str "split" "abc" r) => ["a" "b" "c"]
+s-split-empty-string r = rxCreate "x" "" ; elems (str "split" "" r) => [""]
+s-split-empty-string-matching r = rxCreate "" "" ; elems (str "split" "" r) => []
+s-split-trailing r = rxCreate "," "" ; elems (str "split" "a," r) => ["a" ""]
+s-split-leading r = rxCreate "," "" ; elems (str "split" ",a" r) => ["" "a"]
+s-split-empty-match-at-end r = rxCreate "x*" "" ; elems (str "split" "axb" r) => ["a" "b"]
+s-split-unicode r = rxCreate "" "u" ; elems (str "split" "\uD83D\uDE00a" r) => ["\uD83D\uDE00" "a"]
+s-split-non-unicode r = rxCreate "" "" ; elems (str "split" "\uD83D\uDE00" r) => ["\uD83D" "\uDE00"]
+s-split-lookahead r = rxCreate "(?=b)" "" ; elems (str "split" "abab" r) => ["a" "ba" "b"]
+s-split-sticky-ignored r = rxCreate "," "y" ; elems (str "split" "a,b" r) => ["a" "b"]
+s-split-anchor r = rxCreate "^b" "m" ; elems (str "split" "a\nb\nb" r) => ["a\u000A" "\u000A" ""]
+s-split-lookbehind r = rxCreate "(?<=a)" "" ; elems (str "split" "aab" r) => ["a" "a" "b"]
+s-split-keeps-original-lastindex r = rxCreate "," "g" ; put r "lastIndex" 3 ; str "split" "a,b" r ; get r "lastIndex" => 3
+s-literal-test slRun "/^[\\w.]+@\\w+\\.\\w{2,}$/.test('a.b@c.org')" => true
+s-literal-exec slRun "/(\\d+)-(\\d+)/.exec('tel 12-345').slice(1).join('|')" => "12|345"
+s-literal-u slRun "/\\u{1F600}/u.exec('x\\u{1F600}').index" => 1
+
+# the bound (§13.4: 10,000,000 steps an attempt, 100,000 pending choices; past it a RangeError)
+bound-exponential rxm "(a*)*b" "" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" => throws RangeError
+bound-exponential-alternatives rxm "(?:a|a)*b" "" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" => throws RangeError
+bound-depth slRun "/(?:a|b)*c/.test('a'.repeat(200000))" => throws RangeError
+bound-under-depth slRun "/(?:a|b)*$/.test('ab'.repeat(20000))" => true
+bound-simple-loop-long slRun "/^a*$/.test('a'.repeat(1000000))" => true
+bound-linear-search slRun "/x/.test('a'.repeat(1000000))" => false
+bound-message slRun "try { /(a*)*b/.exec('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'); 'no' } catch (e) { e.message }" => "regular expression too complex"
+bound-not-caught-as-syntax slRun "try { /(a*)*b/.exec('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'); 'no' } catch (e) { e instanceof RangeError }" => true

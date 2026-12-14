@@ -1,0 +1,168 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/reporters/XMLReporter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.reporters)
+
+(import '(java.io File)
+        '(java.util Collection Date LinkedHashSet List Map Map$Entry Properties Set)
+        '(org.testng IReporter ISuite ISuiteResult ITestNGMethod ITestResult Reporter)
+        '(org.testng.internal Utils)
+        '(org.testng.util TimeUtils)
+        '(org.testng.xml XmlSuite))
+
+(defclass ^:public XMLReporter
+  :implements [IReporter ICustomizeXmlReport]
+
+  (field ^:private ^:final ^XMLReporterConfig config (XMLReporterConfig.))
+
+  (field ^:private ^XMLStringBuffer rootBuffer)
+
+  (method ^:public generateReport ^void [this ^{:tag (List XmlSuite)} xmlSuites
+                                         ^{:tag (List ISuite)} suites ^String outputDirectory]
+    (when (Utils/isStringEmpty (.getOutputDirectory config))
+      (.setOutputDirectory config outputDirectory))
+    (let [^:mutable ^int passed 0
+          ^:mutable ^int failed 0
+          ^:mutable ^int skipped 0
+          ^:mutable ^int ignored 0
+          ^:mutable ^int retried 0]
+      (for-each [^ISuite s suites]
+        (let [^{:tag (Map String ISuiteResult)} suiteResults (.getResults s)]
+          (for-each [^ISuiteResult sr (.values suiteResults)]
+            (let [testContext (.getTestContext sr)]
+              (set! passed (unchecked-add-int passed (.size (.getPassedTests testContext))))
+              (set! failed (unchecked-add-int failed (.size (.getFailedTests testContext))))
+              (let [^:mutable ^int retriedPerTest 0
+                    ^:mutable ^int skippedPerTest 0]
+                (for-each [^ITestResult result (.getAllResults (.getSkippedTests testContext))]
+                  (if (.wasRetried result)
+                      (set! retriedPerTest (unchecked-inc-int retriedPerTest))
+                      (set! skippedPerTest (unchecked-inc-int skippedPerTest))))
+                (set! skipped (unchecked-add-int skipped skippedPerTest))
+                (set! retried (unchecked-add-int retried retriedPerTest))
+                (set! ignored (unchecked-add-int ignored (.size (.getExcludedMethods testContext)))))))))
+      (set! rootBuffer (XMLStringBuffer.))
+      (let [p (Properties.)]
+        (.put p "passed" passed)
+        (.put p "failed" failed)
+        (.put p "skipped" skipped)
+        (when (> retried 0) (.put p "retried" retried))
+        (.put p "ignored" ignored)
+        (.put p
+              "total"
+              (unchecked-add-int
+                (unchecked-add-int (unchecked-add-int (unchecked-add-int passed failed) skipped)
+                                   ignored)
+                retried))
+        (.push rootBuffer XMLReporterConfig/TAG_TESTNG_RESULTS p)
+        (.writeReporterOutput this rootBuffer)
+        (for-each [^ISuite suite suites] (.writeSuite this suite))
+        (.pop rootBuffer)
+        (Utils/writeUtf8File (.getOutputDirectory config) (.fileName this) rootBuffer nil))))
+
+  (method ^:public addCustomTagsFor ^void [this ^XMLStringBuffer xmlBuffer ^ITestResult testResult])
+
+  (method ^:public fileName ^String [this]
+    (RuntimeBehavior/getDefaultFileNameForXmlReports))
+
+  (method ^:private writeReporterOutput ^void [this ^XMLStringBuffer xmlBuffer]
+    (.push xmlBuffer XMLReporterConfig/TAG_REPORTER_OUTPUT)
+    (let [^{:tag (List String)} output (Reporter/getOutput)]
+      (for-each [^String line output]
+        (when (some? line)
+          (.push xmlBuffer XMLReporterConfig/TAG_LINE)
+          (.addCDATA xmlBuffer line)
+          (.pop xmlBuffer)))
+      (.pop xmlBuffer)))
+
+  (method ^:private writeSuite ^void [this ^ISuite suite]
+    (switch (.getFileFragmentationLevel config)
+      XMLReporterConfig/FF_LEVEL_NONE (.writeSuiteToBuffer this rootBuffer suite)
+      (XMLReporterConfig/FF_LEVEL_SUITE XMLReporterConfig/FF_LEVEL_SUITE_RESULT)
+        (let [suiteFile (.referenceSuite this rootBuffer suite)]
+          (.writeSuiteToFile this suiteFile suite))
+      (throw (AssertionError. (java-str "Unexpected value: " (.getFileFragmentationLevel config))))))
+
+  (method ^:private writeSuiteToFile ^void [this ^File suiteFile ^ISuite suite]
+    (let [xmlBuffer (XMLStringBuffer.)]
+      (.writeSuiteToBuffer this xmlBuffer suite)
+      (let [parentDir (.getParentFile suiteFile)]
+        (.mkdirs (.getParentFile suiteFile))
+        (when (or (.exists parentDir) (.exists (.getParentFile suiteFile)))
+          (Utils/writeUtf8File (.getAbsolutePath parentDir) (.fileName this) (.toXML xmlBuffer))))))
+
+  (method ^:private referenceSuite ^File [this ^XMLStringBuffer xmlBuffer ^ISuite suite]
+    (let [relativePath (java-str (.getName suite) File/separatorChar (.fileName this))
+          suiteFile (File. (.getOutputDirectory config) relativePath)
+          attrs (Properties.)]
+      (.setProperty attrs XMLReporterConfig/ATTR_URL relativePath)
+      (.addEmptyElement xmlBuffer XMLReporterConfig/TAG_SUITE attrs)
+      suiteFile))
+
+  (method ^:private writeSuiteToBuffer ^void [this ^XMLStringBuffer xmlBuffer ^ISuite suite]
+    (.push xmlBuffer XMLReporterConfig/TAG_SUITE (.getSuiteAttributes this suite))
+    (.writeSuiteGroups this xmlBuffer suite)
+    (let [^{:tag (Map String ISuiteResult)} results (.getResults suite)
+          suiteResultWriter (XMLSuiteResultWriter. config this)]
+      (for-each [^{:tag (Map$Entry String ISuiteResult)} result (.entrySet results)]
+        (.writeSuiteResult suiteResultWriter xmlBuffer (cast ISuiteResult (.getValue result))))
+      (.pop xmlBuffer)))
+
+  (method ^:private writeSuiteGroups ^void [this ^XMLStringBuffer xmlBuffer ^ISuite suite]
+    (.push xmlBuffer XMLReporterConfig/TAG_GROUPS)
+    (let [^{:tag (Map String (Collection ITestNGMethod))} methodsByGroups (.getMethodsByGroups
+                                                                            suite)]
+      (for-each [^{:tag (Map$Entry String (Collection ITestNGMethod))} entry (.entrySet
+                                                                               methodsByGroups)]
+        (let [groupAttrs (Properties.)]
+          (.setProperty groupAttrs XMLReporterConfig/ATTR_NAME (cast String (.getKey entry)))
+          (.push xmlBuffer XMLReporterConfig/TAG_GROUP groupAttrs)
+          (let [^{:tag (Set ITestNGMethod)} groupMethods (.getUniqueMethodSet
+                                                           this
+                                                           (cast Collection (.getValue entry)))]
+            (for-each [^ITestNGMethod groupMethod groupMethods]
+              (let [methodAttrs (Properties.)]
+                (.setProperty methodAttrs XMLReporterConfig/ATTR_NAME (.getMethodName groupMethod))
+                (.setProperty methodAttrs XMLReporterConfig/ATTR_METHOD_SIG (.toString groupMethod))
+                (.setProperty methodAttrs
+                              XMLReporterConfig/ATTR_CLASS
+                              (.getName (.getRealClass groupMethod)))
+                (.addEmptyElement xmlBuffer XMLReporterConfig/TAG_METHOD methodAttrs)))
+            (.pop xmlBuffer))))
+      (.pop xmlBuffer)))
+
+  (method ^:private getSuiteAttributes ^Properties [this ^ISuite suite]
+    (let [props (Properties.)]
+      (.setProperty props XMLReporterConfig/ATTR_NAME (.getName suite))
+      (let [^{:tag (Map String ISuiteResult)} results (.getResults suite)
+            ^:mutable minStartDate (Date.)
+            ^:mutable ^Date maxEndDate nil]
+        (for-each [^{:tag (Map$Entry String ISuiteResult)} result (.entrySet results)]
+          (let [testContext (.getTestContext (cast ISuiteResult (.getValue result)))
+                startDate (.getStartDate testContext)
+                endDate (.getEndDate testContext)]
+            (when (.after minStartDate startDate) (set! minStartDate startDate))
+            (when (or (nil? maxEndDate) (.before maxEndDate endDate))
+              (set! maxEndDate (if (some? endDate) endDate startDate)))))
+        (when (nil? maxEndDate) (set! maxEndDate minStartDate))
+        (XMLReporter/addDurationAttributes config props minStartDate maxEndDate)
+        props)))
+
+  (method ^:public ^:static addDurationAttributes ^void [^XMLReporterConfig config
+                                                         ^Properties attributes ^Date minStartDate
+                                                         ^Date maxEndDate]
+    (let [startTime (TimeUtils/formatTimeInLocalOrSpecifiedTimeZone
+                      (.getTime minStartDate)
+                      (.getTimestampFormat config))
+          endTime (TimeUtils/formatTimeInLocalOrSpecifiedTimeZone
+                    (.getTime maxEndDate)
+                    (.getTimestampFormat config))
+          duration (unchecked-subtract (.getTime maxEndDate) (.getTime minStartDate))]
+      (.setProperty attributes XMLReporterConfig/ATTR_STARTED_AT startTime)
+      (.setProperty attributes XMLReporterConfig/ATTR_FINISHED_AT endTime)
+      (.setProperty attributes XMLReporterConfig/ATTR_DURATION_MS (Long/toString duration))))
+
+  (method ^:private getUniqueMethodSet ^{:tag (Set ITestNGMethod)} [this
+                                                                    ^{:tag (Collection ITestNGMethod)} methods]
+    (^:diamond LinkedHashSet. methods))
+
+  (method ^:public getConfig ^XMLReporterConfig [this] config))

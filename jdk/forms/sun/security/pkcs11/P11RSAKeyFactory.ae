@@ -1,0 +1,267 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11RSAKeyFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security GeneralSecurityException
+                        InvalidKeyException
+                        KeyFactory
+                        PrivateKey
+                        PublicKey)
+        '(java.security.interfaces RSAPrivateCrtKey RSAPrivateKey RSAPublicKey)
+        '(java.security.spec InvalidKeySpecException
+                             KeySpec
+                             PKCS8EncodedKeySpec
+                             RSAPrivateCrtKeySpec
+                             RSAPrivateKeySpec
+                             RSAPublicKeySpec
+                             X509EncodedKeySpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE PKCS11Constants PKCS11Exception)
+        '(sun.security.rsa RSAKeyFactory RSAPrivateCrtKeyImpl RSAPublicKeyImpl RSAUtil$KeyType))
+
+(defclass ^:final P11RSAKeyFactory
+  :extends P11KeyFactory
+
+  (constructor [this ^Token token ^String algorithm]
+    (super. token algorithm))
+
+  (method implTranslatePublicKey :throws [InvalidKeyException] ^PublicKey [this
+                                                                           ^:mutable ^PublicKey key]
+    (try
+      (if-instance [^RSAPublicKey rsaKey key]
+        (.generatePublic this (.getModulus rsaKey) (.getPublicExponent rsaKey))
+        (do
+          (set! key
+                (RSAPublicKeyImpl/newKey RSAUtil$KeyType/RSA (.getFormat key) (.getEncoded key)))
+          (.implTranslatePublicKey this key)))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create RSA public key" e)))))
+
+  (method implTranslatePrivateKey :throws [InvalidKeyException] ^PrivateKey [this
+                                                                             ^:mutable ^PrivateKey key]
+    (try
+      (if-instance [^RSAPrivateCrtKey rsaKey key]
+        (.generatePrivate this
+                          (.getModulus rsaKey)
+                          (.getPublicExponent rsaKey)
+                          (.getPrivateExponent rsaKey)
+                          (.getPrimeP rsaKey)
+                          (.getPrimeQ rsaKey)
+                          (.getPrimeExponentP rsaKey)
+                          (.getPrimeExponentQ rsaKey)
+                          (.getCrtCoefficient rsaKey))
+        (if-instance [^RSAPrivateKey rsaKey key]
+          (.generatePrivate this (.getModulus rsaKey) (.getPrivateExponent rsaKey))
+          (do
+            (set! key
+                  (RSAPrivateCrtKeyImpl/newKey RSAUtil$KeyType/RSA
+                                               (.getFormat key)
+                                               (.getEncoded key)))
+            (.implTranslatePrivateKey this key))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create RSA private key" e)))))
+
+  (method ^:protected engineGeneratePublic :throws [InvalidKeySpecException] ^PublicKey [this
+                                                                                         ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? X509EncodedKeySpec keySpec)
+      (try
+        (let [^PublicKey key (RSAPublicKeyImpl/newKey
+                               RSAUtil$KeyType/RSA
+                               "X.509"
+                               (.getEncoded (cast X509EncodedKeySpec keySpec)))]
+          (return (.implTranslatePublicKey this key)))
+        (catch InvalidKeyException e
+          (throw (InvalidKeySpecException. "Could not create RSA public key" e)))))
+    (when-not (instance? RSAPublicKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only RSAPublicKeySpec and X509EncodedKeySpec supported for RSA public keys")))
+    (try
+      (let [rs (cast RSAPublicKeySpec keySpec)]
+        (.generatePublic this (.getModulus rs) (.getPublicExponent rs)))
+      (catch [PKCS11Exception InvalidKeyException] e
+        (throw (InvalidKeySpecException. "Could not create RSA public key" e)))))
+
+  (method ^:protected engineGeneratePrivate :throws [InvalidKeySpecException] ^PrivateKey [this
+                                                                                           ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? PKCS8EncodedKeySpec keySpec)
+      (try
+        (let [^PrivateKey key (RSAPrivateCrtKeyImpl/newKey
+                                RSAUtil$KeyType/RSA
+                                "PKCS#8"
+                                (.getEncoded (cast PKCS8EncodedKeySpec keySpec)))]
+          (return (.implTranslatePrivateKey this key)))
+        (catch GeneralSecurityException e
+          (throw (InvalidKeySpecException. "Could not create RSA private key" e)))))
+    (try
+      (cond
+        (instance? RSAPrivateCrtKeySpec keySpec)
+          (let [rs (cast RSAPrivateCrtKeySpec keySpec)]
+            (.generatePrivate this
+                              (.getModulus rs)
+                              (.getPublicExponent rs)
+                              (.getPrivateExponent rs)
+                              (.getPrimeP rs)
+                              (.getPrimeQ rs)
+                              (.getPrimeExponentP rs)
+                              (.getPrimeExponentQ rs)
+                              (.getCrtCoefficient rs)))
+        (instance? RSAPrivateKeySpec keySpec)
+          (let [rs (cast RSAPrivateKeySpec keySpec)]
+            (.generatePrivate this (.getModulus rs) (.getPrivateExponent rs)))
+        :else
+          (throw
+            (InvalidKeySpecException.
+              "Only RSAPrivate(Crt)KeySpec and PKCS8EncodedKeySpec supported for RSA private keys")))
+      (catch [PKCS11Exception InvalidKeyException] e
+        (throw (InvalidKeySpecException. "Could not create RSA private key" e)))))
+
+  (method ^:private generatePublic :throws [PKCS11Exception InvalidKeyException] ^PublicKey [this
+                                                                                             ^BigInteger n
+                                                                                             ^BigInteger e]
+    (RSAKeyFactory/checkKeyLengths (.bitLength n) e -1 (unchecked-multiply-int 64 1024))
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PUBLIC_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_RSA)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS n)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PUBLIC_EXPONENT e)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PUBLIC_KEY
+                            PKCS11Constants/CKK_RSA
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/publicKey session keyID "RSA" (.bitLength n) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method ^:private generatePrivate :throws [PKCS11Exception InvalidKeyException] ^PrivateKey [this
+                                                                                               ^BigInteger n
+                                                                                               ^BigInteger d]
+    (RSAKeyFactory/checkKeyLengths (.bitLength n) nil -1 (unchecked-multiply-int 64 1024))
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PRIVATE_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_RSA)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS n)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIVATE_EXPONENT d)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PRIVATE_KEY
+                            PKCS11Constants/CKK_RSA
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/privateKey session keyID "RSA" (.bitLength n) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method ^:private generatePrivate :throws [PKCS11Exception InvalidKeyException] ^PrivateKey [this
+                                                                                               ^BigInteger n
+                                                                                               ^BigInteger e
+                                                                                               ^BigInteger d
+                                                                                               ^BigInteger p
+                                                                                               ^BigInteger q
+                                                                                               ^BigInteger pe
+                                                                                               ^BigInteger qe
+                                                                                               ^BigInteger coeff]
+    (RSAKeyFactory/checkKeyLengths (.bitLength n) e -1 (unchecked-multiply-int 64 1024))
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PRIVATE_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_RSA)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS n)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PUBLIC_EXPONENT e)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIVATE_EXPONENT d)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME_1 p)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME_2 q)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_EXPONENT_1 pe)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_EXPONENT_2 qe)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_COEFFICIENT coeff)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PRIVATE_KEY
+                            PKCS11Constants/CKK_RSA
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/privateKey session keyID "RSA" (.bitLength n) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method implGetPublicKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                           InvalidKeySpecException] ^T [this
+                                                                                                        ^P11Key key
+                                                                                                        ^{:tag (Class T)} keySpec
+                                                                                                        ^Session/1 session]
+    (if (.isAssignableFrom keySpec RSAPublicKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_PUBLIC_EXPONENT)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (finally (.releaseKeyID key)))
+            (let [^KeySpec spec (RSAPublicKeySpec.
+                                  (.getBigInteger (aget attributes 0))
+                                  (.getBigInteger (aget attributes 1)))]
+              (cast KeySpec (.cast keySpec spec)))))
+        (throw (InvalidKeySpecException.
+                 "Only RSAPublicKeySpec and X509EncodedKeySpec supported for RSA public keys"))))
+
+  (method implGetPrivateKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                            InvalidKeySpecException] ^T [this
+                                                                                                         ^P11Key key
+                                                                                                         ^{:tag (Class T)} keySpec
+                                                                                                         ^Session/1 session]
+    (when (or (.-sensitive key) (not (.-extractable key)))
+      (throw (InvalidKeySpecException. "Key is sensitive or not extractable")))
+    (if (.isAssignableFrom keySpec RSAPrivateCrtKeySpec)
+        (if-instance [^RSAPrivateCrtKey crtKey key]
+          (cast KeySpec
+                (.cast keySpec
+                       (RSAPrivateCrtKeySpec. (.getModulus crtKey)
+                                              (.getPublicExponent crtKey)
+                                              (.getPrivateExponent crtKey)
+                                              (.getPrimeP crtKey)
+                                              (.getPrimeQ crtKey)
+                                              (.getPrimeExponentP crtKey)
+                                              (.getPrimeExponentQ crtKey)
+                                              (.getCrtCoefficient crtKey)
+                                              (.getParams crtKey))))
+          (do
+            (when-not (.isAssignableFrom keySpec RSAPrivateKeySpec)
+              (throw (InvalidKeySpecException.
+                       "RSAPrivateCrtKeySpec can only be used with CRT keys")))
+            (if-instance [^RSAPrivateKey rsaKey key]
+              (cast KeySpec
+                    (.cast keySpec
+                           (RSAPrivateKeySpec. (.getModulus rsaKey)
+                                               (.getPrivateExponent rsaKey)
+                                               (.getParams rsaKey))))
+              (throw (InvalidKeySpecException.
+                       (java-str "Key must be an instance of RSAPrivateKeySpec. Was "
+                                 (.getClass key)))))))
+        (throw
+          (InvalidKeySpecException.
+            "Only RSAPrivate(Crt)KeySpec and PKCS8EncodedKeySpec supported for RSA private keys"))))
+
+  (method implGetSoftwareFactory :throws [GeneralSecurityException] ^KeyFactory [this]
+    (KeyFactory/getInstance "RSA" (P11Util/getSunRsaSignProvider))))

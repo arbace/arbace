@@ -1,0 +1,518 @@
+(in-ns 'go.arbace.py) ^{:go/comments [[5 1 "// Frames and threads (doc/python/PYI-SPEC.md §7.4; PYS7 (a)): a frame is a heap object holding a code"] [6 1 "// object's locals, cells, value stack and instruction index; the dispatch loop (eval.go) runs a"] [7 1 "// thread's frames without holding them on Go's stack, so a call from Python to Python is a new frame"] [8 1 "// and a return pops it, and a generator (PY5d) is a frame kept between resumptions."] [10 1 "// Frame is an executing code object (CPython's _PyInterpreterFrame and frame object)."] [13 21 "// the function run, nil for a module's or class's body"] [16 2 "// GlobalsMap is the globals when they are a dict subclass's instance (a function's from FunctionType(code, globals),"] [17 2 "// exec's and eval's; queue 205f), Globals its dict: LOAD_GLOBAL goes through its __getitem__; nil for a dict"] [19 2 "// BuiltinsMap is the builtins when the globals' __builtins__ is neither a dict nor a module (a mappingproxy, a dict"] [20 2 "// subclass's instance, any object: _PyEval_BuiltinsFromGlobals keeps it as it is; py-core-1124): the builtins'"] [21 2 "// loads go through it (PyMapping_GetOptionalItem), Builtins then its dict or an empty one; nil for a dict"] [23 20 "// the namespace of a module's or class's body (a module's is its Globals)"] [24 2 "// LocalsMap is a class body's namespace when __prepare__ returned a dict subclass: the name"] [25 2 "// operations go through its __getitem__, __setitem__ and __delitem__ (CPython's STORE_NAME on a"] [26 2 "// non-exact dict), Locals its dict. Added by PY5e as the integration's owner (part 2b: enum's"] [27 2 "// EnumDict)."] [29 21 "// the fast locals; nil is unbound"] [30 21 "// the cells, then the free variables' cells"] [31 2 "// Stack is the value stack's room and SP its depth: the values are Stack[:SP], the rest nil (queue 251: under goi a"] [32 2 "// slice stored into a field is a reflect copy, so a push or a pop moves an int, not the slice's header; CPython's"] [33 2 "// stack_pointer)"] [36 12 "// the next instruction"] [37 12 "// the instruction running, or the last run (f_lasti; tracebacks' line)"] [39 2 "// Suspended is set by a yield (PY5d): the frame returned a value but is kept to be resumed."] [41 17 "// the loop returns when this frame returns: it was called from Go"] [42 2 "// reraisedAt and reraisedLasti: a reraise N set the frame's reported instruction back to the raise it"] [43 2 "// re-raises (RERAISE's oparg: frame->instr_ptr), while its handler is still looked up at the reraise"] [45 2 "// escaped: a Python object may hold the frame (sys._getframe, a traceback, gi_frame, f_back, a signal"] [46 2 "// handler's argument), so it is never reused (202b: releaseFrame)"] [48 2 "// initSelf: the frame is an __init__ callInit runs for a class's call (queue 210), the instance made"] [50 2 "// gen is the generator, coroutine or async generator the frame is of (f_generator), nil for a call's"] [52 2 "// views are the frame's rarely set views (f_locals' extra locals, f_trace; queue 219), nil until one is set: one"] [53 2 "// word in the frame, which every call allocates or clears"] [57 1 "// frameViews are a frame's views set from outside its code (queue 219)."] [59 2 "// extraLocals are the names f_locals' proxy stored that are none of the code's locals (PEP 667's f_extra_locals)"] [61 2 "// trace is f_trace, traceOpcodes f_trace_opcodes and noTraceLines f_trace_lines negated (the legacy tracer's,"] [62 2 "// trace.go; queue 219t)"] [65 2 "// genAddr is the generator once it is tracked (Generator.track): the address alone, the frame's gen nil"] [69 1 "// view is f's views, made when absent."] [77 1 "// extra is f's extra locals, nil when none."] [85 1 "// escape marks f and the frames its f_back reaches escaped (a frame a Python object may hold; 202b)."] [92 1 "// The frames of a function's calls are reused (202b: CPython allocates its frames in a per-thread stack): a frame"] [93 1 "// that returned, made by newFrame for a function that is not a generator or a coroutine, and that no Python object"] [94 1 "// can reach (not escaped) goes back to its code's free list, at most frameFreeMax of them, cleared; newFrame takes"] [95 1 "// one from there before it allocates."] [106 1 "// releaseGenFrame is releaseFrame for the frame of a generator, coroutine or async generator that returned (gen.go's"] [107 1 "// resume; queue 210): its object no longer holds it."] [115 1 "// freeFrame clears f into its code's free list (queue 305: the frame zeroed, then its three kept fields put back,"] [116 1 "// half the cost of assigning the literal of the three; the value stack cleared up to its depth only, its slots above"] [117 1 "// SP being nil already: every pop, drop and truncation of the stack clears what it leaves)."] [128 1 "// FrameType is the frame objects' type (sys._getframe, a traceback's tb_frame)."] [133 1 "// Line is the frame's current line (f_lineno), 0 when the code has no lines."] [136 1 "// ReportedLasti is f_lasti: Lasti, or after a reraise N there the instruction it re-raises from."] [161 1 "// popN pops n items and returns them in stack order (a view, valid until the next push)."] [170 1 "// Thread is a Python thread's state (PyThreadState): its current frame, the exception being"] [171 1 "// handled (sys.exception()), the call depth against the recursion limit. One thread runs at a time"] [172 1 "// (the GIL: PYS10 (a), PY6)."] [176 17 "// the exception being handled at this level (None outside handlers): the frame's or generator's slot"] [177 2 "// outer are the slots of the levels a running generator or coroutine was resumed from (CPython's exc_info"] [178 2 "// stack, gi_exc_state's previous_item): sys.exception() is the first that is not None (CurrentHandled)"] [181 2 "// cdepth is the C level's depth (PY7): the nested built-in calls CPython guards by _Py_EnterRecursiveCall"] [182 2 "// (comparison, repr, str, a tuple's hash, isinstance's and issubclass's recursions, the eval loop entered from"] [183 2 "// C), which CPython 3.14 measures on the machine's stack and pyi counts (enterRecursiveCall)"] [185 2 "// direct is the number of direct calls (callDirect: a compiled caller's Go frames under its compiled callee's"] [186 2 "// loop) nested on the thread's Go stack, at most directMax (queue 216d)"] [188 26 "// the containers being repr'd (Py_ReprEnter)"] [189 26 "// callStack's signal, reused (202b)"] [190 2 "// asyncio_running_loop and asyncio_running_task of the thread state (_asyncio, queue 224), nil when none"] [192 30 "// the current context (context.c: the thread state's), nil until first asked"] [193 2 "// finPend are the objects with a __del__ this thread's frames made, not yet checked at a frame's return, and"] [194 2 "// finPendDepth the deepest of their frames' depths, 0 when none (finalize.go's finAtReturn: the moment at a frame's"] [195 2 "// return, the user's decision of 2026-11-22)"] [200 1 "// CurrentHandled is the exception being handled (_PyErr_GetTopmostException): this level's slot, else the"] [201 1 "// first not None of the levels it was resumed from; None when none is."] [214 1 "// chainContext is _PyErr_SetObject's implicit chaining: exc's __context__ the exception being handled, a cycle"] [215 1 "// through exc in that chain cut first."] [233 10 "// a cycle not through exc"] [243 1 "// reprEnter is Py_ReprEnter: true when o is already being repr'd (a recursive container: \"[...]\")."] [255 1 "// reprLeave is Py_ReprLeave."] [258 1 "// The C level's stack (PY7). CPython 3.14 raises RecursionError \"Stack overflow (used N kB)WHERE\" when a guarded"] [259 1 "// built-in call (_Py_EnterRecursiveCall) finds the machine's stack past its soft limit; a Python frame does not use it."] [260 1 "// pyi's built-ins recurse on Go's stack, a goroutine's at most 1 GB, which a deep enough structure overflowed (a fatal"] [261 1 "// Go error: test_tuple's test_hash_deeply_nested, test_copy's reflexive comparisons, test_isinstance's recursions)."] [262 1 "// pyi counts the guarded levels instead, and Go's calls into the machine (Thread.run: the eval loop entered from C,"] [263 1 "// where \"\"): cStackLevels of them, cFrameBytes each as the message's nominal kB (about"] [264 1 "// CPython's 1 MB soft limit on Linux); CPython's own depth varies with the call (on Alpine aarch64 a tuple's hash"] [265 1 "// reaches 10,000 levels, its repr not)."] [271 1 "// enterRecursiveCall is _Py_EnterRecursiveCall(where): false, with the RecursionError, past the limit; else the"] [272 1 "// level is entered and leaveRecursiveCall leaves it."] [285 1 "// stackOverflow is _Py_CheckRecursiveCall's RecursionError."] [290 1 "// leaveRecursiveCall is _Py_LeaveRecursiveCall for enterRecursiveCall's thread."] [299 1 "// currentThread is the running thread (the GIL's holder)."] [302 1 "// unbound is the marker :load-fast-and-clear pushes for an unbound local (PEP 709)."] [309 1 "// newFrame makes the frame of a function's call with its arguments bound (CPython's"] [310 1 "// _PyEval_MakeFrameVector); args holds the positional then the keyword arguments."] [321 3 "// the fast locals and the value stack in one allocation (202b): the stack's room the most the code's"] [322 3 "// frames have needed (Code.stackHint, kept by runFrames at a return), so a call does not grow it from nothing"] [328 3 "// a module's or a class body's code called as a function (types.FunctionType(code, globals): the asyncio REPL's"] [329 3 "// statements, queue 293): its names are the globals, as _PyFunction_Vectorcall gives _PyEval_Vector the"] [330 3 "// function's globals as the frame's locals for a code without CO_OPTIMIZED"] [341 13 "// _tracemalloc's allocation (queue 220): the caller's, the callee not entered yet"] [356 1 "// bindArgs puts a call's arguments into the parameters' slots (positional, *args, keyword-only,"] [357 1 "// **kwargs, then the defaults), raising CPython's TypeErrors (Python/ceval.c's, with the qualified name)."] [361 20 "// every parameter given by position (queue 210: the common call, without the general path)"] [476 1 "// joinNames is CPython's list of names: 'a', 'a' and 'b', 'a', 'b', and 'c'."] [501 1 "// newGeneratorHook makes the generator, coroutine or async generator object of a call's frame (its"] [502 1 "// code flagged :generator or :coroutine): PY5d's gen.go sets it."] [505 1 "// callFunction calls a Python function from Go: a frame run by a nested loop to its return."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[87 6] [87 30] [206 27] [206 35] [207 21] [314 21] [333 47] [336 37] [392 21] [392 43] [404 15] [404 30] [415 26] [429 19] [429 41] [446 28] [446 41] [453 12] [453 25] [462 18] [462 40]]} (go/file "frame.go" :imports [
+
+    ^{:go/apos {1 [3 8]} :go/pos {:tok-pos [3 1]}} [strings "strings"]])
+
+;; Frames and threads (doc/python/PYI-SPEC.md §7.4; PYS7 (a)): a frame is a heap object holding a code
+;; object's locals, cells, value stack and instruction index; the dispatch loop (eval.go) runs a
+;; thread's frames without holding them on Go's stack, so a call from Python to Python is a new frame
+;; and a return pops it, and a generator (PY5d) is a frame kept between resumptions.
+
+
+^{:go/pos {:doc [10 1] :tok-pos [11 1]}} (go/type ^{:go/pos {:name-pos [11 6]}} Frame "Frame is an executing code object (CPython's _PyInterpreterFrame and frame object).\n" ^{:go/pos {:lbrace [11 19] :rbrace [55 1] :struct [11 12]}} (struct
+    ^{:tag ^{:go/pos {:star [12 11]}} (* ^{:go/pos {:name-pos [12 12]}} Code) :go/pos {:name-pos [12 2]}} Code
+    ^{:tag ^{:go/pos {:star [13 11]}} (* ^{:go/pos {:name-pos [13 12]}} Function) :go/pos {:name-pos [13 2]}} Func ; the function run, nil for a module's or class's body
+    ^{:tag ^{:go/pos {:star [14 11]}} (* ^{:go/pos {:name-pos [14 12]}} Dict) :go/pos {:name-pos [14 2]}} Globals
+    ^{:tag ^{:go/pos {:star [15 11]}} (* ^{:go/pos {:name-pos [15 12]}} Dict) :go/pos {:name-pos [15 2]}} Builtins
+
+
+    ^{:tag ^{:go/pos {:name-pos [18 13]}} Object :doc "GlobalsMap is the globals when they are a dict subclass's instance (a function's from FunctionType(code, globals),\nexec's and eval's; queue 205f), Globals its dict: LOAD_GLOBAL goes through its __getitem__; nil for a dict\n" :go/pos {:name-pos [18 2]}} GlobalsMap
+
+
+
+    ^{:tag ^{:go/pos {:name-pos [22 14]}} Object :doc "BuiltinsMap is the builtins when the globals' __builtins__ is neither a dict nor a module (a mappingproxy, a dict\nsubclass's instance, any object: _PyEval_BuiltinsFromGlobals keeps it as it is; py-core-1124): the builtins'\nloads go through it (PyMapping_GetOptionalItem), Builtins then its dict or an empty one; nil for a dict\n" :go/pos {:name-pos [22 2]}} BuiltinsMap
+    ^{:tag ^{:go/pos {:star [23 14]}} (* ^{:go/pos {:name-pos [23 15]}} Dict) :go/pos {:name-pos [23 2]}} Locals ; the namespace of a module's or class's body (a module's is its Globals)
+
+
+
+
+    ^{:tag ^{:go/pos {:name-pos [28 12]}} Object :doc "LocalsMap is a class body's namespace when __prepare__ returned a dict subclass: the name\noperations go through its __getitem__, __setitem__ and __delitem__ (CPython's STORE_NAME on a\nnon-exact dict), Locals its dict. Added by PY5e as the integration's owner (part 2b: enum's\nEnumDict).\n" :go/pos {:name-pos [28 2]}} LocalsMap
+    ^{:tag ^{:go/pos {:lbrack [29 12]}} (slice ^{:go/pos {:name-pos [29 14]}} Object) :go/pos {:name-pos [29 2]}} Fast ; the fast locals; nil is unbound
+    ^{:tag ^{:go/pos {:lbrack [30 12]}} (slice ^{:go/pos {:star [30 14]}} (* ^{:go/pos {:name-pos [30 15]}} Cell)) :go/pos {:name-pos [30 2]}} Cells ; the cells, then the free variables' cells
+
+
+
+    ^{:tag ^{:go/pos {:lbrack [34 8]}} (slice ^{:go/pos {:name-pos [34 10]}} Object) :doc "Stack is the value stack's room and SP its depth: the values are Stack[:SP], the rest nil (queue 251: under goi a\nslice stored into a field is a reflect copy, so a push or a pop moves an int, not the slice's header; CPython's\nstack_pointer)\n" :go/pos {:name-pos [34 2]}} Stack
+    ^{:tag ^{:go/pos {:name-pos [35 8]}} int :go/pos {:name-pos [35 2]}} SP
+    ^{:tag ^{:go/pos {:name-pos [36 8]}} int :go/pos {:name-pos [36 2]}} PC ; the next instruction
+    ^{:tag ^{:go/pos {:name-pos [37 8]}} int :go/pos {:name-pos [37 2]}} Lasti ; the instruction running, or the last run (f_lasti; tracebacks' line)
+    ^{:tag ^{:go/pos {:star [38 8]}} (* ^{:go/pos {:name-pos [38 9]}} Frame) :go/pos {:name-pos [38 2]}} Back
+
+    ^{:tag ^{:go/pos {:name-pos [40 12]}} bool :doc "Suspended is set by a yield (PY5d): the frame returned a value but is kept to be resumed.\n" :go/pos {:name-pos [40 2]}} Suspended
+    ^{:tag ^{:go/pos {:name-pos [41 12]}} bool :go/pos {:name-pos [41 2]}} entry ; the loop returns when this frame returns: it was called from Go
+
+
+    ^{:tag ^{:go/pos {:name-pos [44 28]}} int :doc "reraisedAt and reraisedLasti: a reraise N set the frame's reported instruction back to the raise it\nre-raises (RERAISE's oparg: frame->instr_ptr), while its handler is still looked up at the reraise\n" :go/pos {:name-pos [44 2]}} reraisedAt ^{:tag ^{:go/pos {:name-pos [44 28]}} int :doc "reraisedAt and reraisedLasti: a reraise N set the frame's reported instruction back to the raise it\nre-raises (RERAISE's oparg: frame->instr_ptr), while its handler is still looked up at the reraise\n" :go/pos {:name-pos [44 14]}} reraisedLasti
+
+
+    ^{:tag ^{:go/pos {:name-pos [47 10]}} bool :doc "escaped: a Python object may hold the frame (sys._getframe, a traceback, gi_frame, f_back, a signal\nhandler's argument), so it is never reused (202b: releaseFrame)\n" :go/pos {:name-pos [47 2]}} escaped
+
+    ^{:tag ^{:go/pos {:name-pos [49 11]}} Object :doc "initSelf: the frame is an __init__ callInit runs for a class's call (queue 210), the instance made\n" :go/pos {:name-pos [49 2]}} initSelf
+
+    ^{:tag ^{:go/pos {:star [51 6]}} (* ^{:go/pos {:name-pos [51 7]}} Generator) :doc "gen is the generator, coroutine or async generator the frame is of (f_generator), nil for a call's\n" :go/pos {:name-pos [51 2]}} gen
+
+
+    ^{:tag ^{:go/pos {:star [54 8]}} (* ^{:go/pos {:name-pos [54 9]}} frameViews) :doc "views are the frame's rarely set views (f_locals' extra locals, f_trace; queue 219), nil until one is set: one\nword in the frame, which every call allocates or clears\n" :go/pos {:name-pos [54 2]}} views))
+
+
+
+^{:go/pos {:doc [57 1] :tok-pos [58 1]}} (go/type ^{:go/pos {:name-pos [58 6]}} frameViews "frameViews are a frame's views set from outside its code (queue 219).\n" ^{:go/pos {:lbrace [58 24] :rbrace [67 1] :struct [58 17]}} (struct
+
+    ^{:tag ^{:go/pos {:star [60 14]}} (* ^{:go/pos {:name-pos [60 15]}} Dict) :doc "extraLocals are the names f_locals' proxy stored that are none of the code's locals (PEP 667's f_extra_locals)\n" :go/pos {:name-pos [60 2]}} extraLocals
+
+
+    ^{:tag ^{:go/pos {:name-pos [63 29]}} Object :doc "trace is f_trace, traceOpcodes f_trace_opcodes and noTraceLines f_trace_lines negated (the legacy tracer's,\ntrace.go; queue 219t)\n" :go/pos {:name-pos [63 2]}} trace
+    ^{:tag ^{:go/pos {:name-pos [64 29]}} bool :go/pos {:name-pos [64 2]}} noTraceLines ^{:tag ^{:go/pos {:name-pos [64 29]}} bool :go/pos {:name-pos [64 16]}} traceOpcodes
+
+    ^{:tag ^{:go/pos {:name-pos [66 10]}} uintptr :doc "genAddr is the generator once it is tracked (Generator.track): the address alone, the frame's gen nil\n" :go/pos {:name-pos [66 2]}} genAddr))
+
+
+
+^{:go/pos {:doc [69 1] :func [70 1] :lbrace [70 36] :rbrace [75 1] :return [74 2]}} (go/method ^{:go/pos {:name-pos [70 17]}} view "view is f's views, made when absent.\n" ^{:tag ^{:go/pos {:star [70 24]}} (* ^{:go/pos {:name-pos [70 25]}} frameViews) :go/pos {:closing [70 22] :opening [70 21] :recv-closing [70 15] :recv-opening [70 6]}} [^{:tag ^{:go/pos {:star [70 9]}} (* ^{:go/pos {:name-pos [70 10]}} Frame) :go/pos {:name-pos [70 7]}} f]
+  ^{:go/pos {:if [71 2] :lbrace [71 20] :rbrace [73 2]}} (when ^{:go/apos {2 [71 16]} :go/pos {:op-pos [71 13]}} (== ^{:go/pos {:dot [71 6] :name-pos [71 7]}} (.-views ^{:go/pos {:name-pos [71 5]}} f) nil)
+    ^{:go/pos {:tok-pos [72 11]}} (set! ^{:go/pos {:dot [72 4] :name-pos [72 5]}} (.-views ^{:go/pos {:name-pos [72 3]}} f) ^{:go/pos {:op-pos [72 13]}} (addr ^{:go/pos {:lbrace [72 24] :rbrace [72 25]}} (lit ^{:go/pos {:name-pos [72 14]}} frameViews))))
+
+  ^{:go/pos {:dot [74 10] :name-pos [74 11]}} (.-views ^{:go/pos {:name-pos [74 9]}} f))
+
+
+
+^{:go/pos {:doc [77 1] :func [78 1] :lbrace [78 31] :rbrace [83 1] :return [82 2]}} (go/method ^{:go/pos {:name-pos [78 17]}} extra "extra is f's extra locals, nil when none.\n" ^{:tag ^{:go/pos {:star [78 25]}} (* ^{:go/pos {:name-pos [78 26]}} Dict) :go/pos {:closing [78 23] :opening [78 22] :recv-closing [78 15] :recv-opening [78 6]}} [^{:tag ^{:go/pos {:star [78 9]}} (* ^{:go/pos {:name-pos [78 10]}} Frame) :go/pos {:name-pos [78 7]}} f]
+  ^{:go/pos {:if [79 2] :lbrace [79 20] :rbrace [81 2]}} (when ^{:go/apos {2 [79 16]} :go/pos {:op-pos [79 13]}} (== ^{:go/pos {:dot [79 6] :name-pos [79 7]}} (.-views ^{:go/pos {:name-pos [79 5]}} f) nil)
+    ^{:go/apos {1 [80 10]} :go/pos {:return [80 3]}} (return nil))
+
+  ^{:go/pos {:dot [82 16] :name-pos [82 17]}} (.-extraLocals ^{:go/pos {:dot [82 10] :name-pos [82 11]}} (.-views ^{:go/pos {:name-pos [82 9]}} f)))
+
+
+
+^{:go/pos {:doc [85 1] :func [86 1] :lbrace [86 23] :rbrace [90 1]}} (go/func ^{:go/pos {:name-pos [86 6]}} escape "escape marks f and the frames its f_back reaches escaped (a frame a Python object may hold; 202b).\n" ^{:go/pos {:closing [86 21] :opening [86 12]}} [^{:tag ^{:go/pos {:star [86 15]}} (* ^{:go/pos {:name-pos [86 16]}} Frame) :go/pos {:name-pos [86 13]}} f]
+  ^{:go/pos {:for [87 2] :lbrace [87 43] :rbrace [89 2]}} (for [] ^{:go/pos {:op-pos [87 17]}} (and ^{:go/apos {2 [87 13]} :go/pos {:op-pos [87 10]}} (!= ^{:go/pos {:name-pos [87 8]}} f nil) ^{:go/pos {:op-pos [87 20]}} (not ^{:go/pos {:dot [87 22] :name-pos [87 23]}} (.-escaped ^{:go/pos {:name-pos [87 21]}} f))) ^{:go/pos {:tok-pos [87 34]}} (set! ^{:go/pos {:name-pos [87 32]}} f ^{:go/pos {:dot [87 37] :name-pos [87 38]}} (.-Back ^{:go/pos {:name-pos [87 36]}} f))
+    ^{:go/apos {2 [88 15]} :go/pos {:tok-pos [88 13]}} (set! ^{:go/pos {:dot [88 4] :name-pos [88 5]}} (.-escaped ^{:go/pos {:name-pos [88 3]}} f) true)))
+
+
+
+
+
+
+
+^{:go/apos {2 [96 22]} :go/pos {:doc [92 1] :tok-pos [96 1]}} (go/const ^{:val 16 :doc "The frames of a function's calls are reused (202b: CPython allocates its frames in a per-thread stack): a frame\nthat returned, made by newFrame for a function that is not a generator or a coroutine, and that no Python object\ncan reach (not escaped) goes back to its code's free list, at most frameFreeMax of them, cleared; newFrame takes\none from there before it allocates.\n" :go/pos {:name-pos [96 7]}} frameFreeMax 16)
+
+^{:go/pos {:func [98 1] :lbrace [98 29] :rbrace [104 1]}} (go/func ^{:go/pos {:name-pos [98 6]}} releaseFrame ^{:go/pos {:closing [98 27] :opening [98 18]}} [^{:tag ^{:go/pos {:star [98 21]}} (* ^{:go/pos {:name-pos [98 22]}} Frame) :go/pos {:name-pos [98 19]}} f]
+  (let [^{:go/pos {:name-pos [99 2] :tok-pos [99 4]}} c ^{:go/pos {:dot [99 8] :name-pos [99 9]}} (.-Code ^{:go/pos {:name-pos [99 7]}} f)]
+    ^{:go/pos {:if [100 2] :lbrace [100 124] :rbrace [102 2]}} (when ^{:go/ops [[100 15] [100 32] [100 47] [100 93]] :go/pos {:op-pos [100 93]}} (or ^{:go/pos {:dot [100 6] :name-pos [100 7]}} (.-escaped ^{:go/pos {:name-pos [100 5]}} f) ^{:go/apos {2 [100 28]} :go/pos {:op-pos [100 25]}} (== ^{:go/pos {:dot [100 19] :name-pos [100 20]}} (.-Func ^{:go/pos {:name-pos [100 18]}} f) nil) ^{:go/pos {:dot [100 36] :name-pos [100 37]}} (.-Suspended ^{:go/pos {:name-pos [100 35]}} f) ^{:go/apos {2 [100 91]} :go/pos {:op-pos [100 88]}} (!= ^{:go/pos {:op-pos [100 57]}} (bit-and ^{:go/pos {:dot [100 51] :name-pos [100 52]}} (.-Flags ^{:go/pos {:name-pos [100 50]}} c) ^{:go/parens [[[100 58] [100 86]]] :go/pos {:op-pos [100 72]}} (bit-or ^{:go/pos {:name-pos [100 59]}} CodeGenerator ^{:go/pos {:name-pos [100 73]}} CodeCoroutine)) 0) ^{:go/pos {:op-pos [100 108]}} (>= ^{:go/pos {:lparen [100 99] :rparen [100 106]}} (^{:go/pos {:name-pos [100 96]}} len ^{:go/pos {:dot [100 101] :name-pos [100 102]}} (.-free ^{:go/pos {:name-pos [100 100]}} c)) ^{:go/pos {:name-pos [100 111]}} frameFreeMax))
+      ^{:go/pos {:return [101 3]}} (return))
+
+    ^{:go/pos {:lparen [103 11] :rparen [103 13]}} (^{:go/pos {:name-pos [103 2]}} freeFrame ^{:go/pos {:name-pos [103 12]}} f)))
+
+
+
+
+^{:go/pos {:doc [106 1] :func [108 1] :lbrace [108 32] :rbrace [113 1]}} (go/func ^{:go/pos {:name-pos [108 6]}} releaseGenFrame "releaseGenFrame is releaseFrame for the frame of a generator, coroutine or async generator that returned (gen.go's\nresume; queue 210): its object no longer holds it.\n" ^{:go/pos {:closing [108 30] :opening [108 21]}} [^{:tag ^{:go/pos {:star [108 24]}} (* ^{:go/pos {:name-pos [108 25]}} Frame) :go/pos {:name-pos [108 22]}} f]
+  ^{:go/pos {:if [109 2] :lbrace [109 83] :rbrace [111 2]}} (when ^{:go/ops [[109 15] [109 32] [109 47]] :go/pos {:op-pos [109 47]}} (or ^{:go/pos {:dot [109 6] :name-pos [109 7]}} (.-escaped ^{:go/pos {:name-pos [109 5]}} f) ^{:go/apos {2 [109 28]} :go/pos {:op-pos [109 25]}} (== ^{:go/pos {:dot [109 19] :name-pos [109 20]}} (.-Func ^{:go/pos {:name-pos [109 18]}} f) nil) ^{:go/pos {:dot [109 36] :name-pos [109 37]}} (.-Suspended ^{:go/pos {:name-pos [109 35]}} f) ^{:go/pos {:op-pos [109 67]}} (>= ^{:go/pos {:lparen [109 53] :rparen [109 65]}} (^{:go/pos {:name-pos [109 50]}} len ^{:go/pos {:dot [109 60] :name-pos [109 61]}} (.-free ^{:go/pos {:dot [109 55] :name-pos [109 56]}} (.-Code ^{:go/pos {:name-pos [109 54]}} f))) ^{:go/pos {:name-pos [109 70]}} frameFreeMax))
+    ^{:go/pos {:return [110 3]}} (return))
+
+  ^{:go/pos {:lparen [112 11] :rparen [112 13]}} (^{:go/pos {:name-pos [112 2]}} freeFrame ^{:go/pos {:name-pos [112 12]}} f))
+
+
+
+
+
+^{:go/pos {:doc [115 1] :func [118 1] :lbrace [118 26] :rbrace [126 1]}} (go/func ^{:go/pos {:name-pos [118 6]}} freeFrame "freeFrame clears f into its code's free list (queue 305: the frame zeroed, then its three kept fields put back,\nhalf the cost of assigning the literal of the three; the value stack cleared up to its depth only, its slots above\nSP being nil already: every pop, drop and truncation of the stack clears what it leaves).\n" ^{:go/pos {:closing [118 24] :opening [118 15]}} [^{:tag ^{:go/pos {:star [118 18]}} (* ^{:go/pos {:name-pos [118 19]}} Frame) :go/pos {:name-pos [118 16]}} f]
+  (let [^{:go/pos {:name-pos [119 2] :tok-pos [119 4]}} c ^{:go/pos {:dot [119 8] :name-pos [119 9]}} (.-Code ^{:go/pos {:name-pos [119 7]}} f)]
+    ^{:go/pos {:lparen [120 7] :rparen [120 14]}} (^{:go/pos {:name-pos [120 2]}} clear ^{:go/pos {:dot [120 9] :name-pos [120 10]}} (.-Fast ^{:go/pos {:name-pos [120 8]}} f))
+    ^{:go/pos {:lparen [121 7] :rparen [121 22]}} (^{:go/pos {:name-pos [121 2]}} clear ^{:go/pos {:lbrack [121 15] :rbrack [121 21]}} (subslice ^{:go/pos {:dot [121 9] :name-pos [121 10]}} (.-Stack ^{:go/pos {:name-pos [121 8]}} f) _ ^{:go/pos {:dot [121 18] :name-pos [121 19]}} (.-SP ^{:go/pos {:name-pos [121 17]}} f)))
+    (let [^{:go/pos {:tok-pos [122 14]}} (values ^{:go/pos {:name-pos [122 2]}} fast ^{:go/pos {:name-pos [122 8]}} stack) (values ^{:go/pos {:dot [122 18] :name-pos [122 19]}} (.-Fast ^{:go/pos {:name-pos [122 17]}} f) ^{:go/pos {:dot [122 26] :name-pos [122 27]}} (.-Stack ^{:go/pos {:name-pos [122 25]}} f))]
+      ^{:go/pos {:tok-pos [123 5]}} (set! ^{:go/pos {:star [123 2]}} @^{:go/pos {:name-pos [123 3]}} f ^{:go/pos {:lbrace [123 12] :rbrace [123 13]}} (lit ^{:go/pos {:name-pos [123 7]}} Frame))
+      ^{:go/pos {:tok-pos [124 26]}} (set! (values ^{:go/pos {:dot [124 3] :name-pos [124 4]}} (.-Code ^{:go/pos {:name-pos [124 2]}} f) ^{:go/pos {:dot [124 11] :name-pos [124 12]}} (.-Fast ^{:go/pos {:name-pos [124 10]}} f) ^{:go/pos {:dot [124 19] :name-pos [124 20]}} (.-Stack ^{:go/pos {:name-pos [124 18]}} f)) (values ^{:go/pos {:name-pos [124 28]}} c ^{:go/pos {:name-pos [124 31]}} fast ^{:go/pos {:name-pos [124 37]}} stack))
+      ^{:go/pos {:tok-pos [125 9]}} (set! ^{:go/pos {:dot [125 3] :name-pos [125 4]}} (.-free ^{:go/pos {:name-pos [125 2]}} c) ^{:go/pos {:lparen [125 17] :rparen [125 27]}} (^{:go/pos {:name-pos [125 11]}} append ^{:go/pos {:dot [125 19] :name-pos [125 20]}} (.-free ^{:go/pos {:name-pos [125 18]}} c) ^{:go/pos {:name-pos [125 26]}} f)))))
+
+
+
+^{:go/pos {:doc [128 1] :tok-pos [129 1]}} (go/var ^{:doc "FrameType is the frame objects' type (sys._getframe, a traceback's tb_frame).\n" :go/pos {:name-pos [129 5]}} FrameType ^{:go/apos {1 [129 32] 2 [129 41] 3 [129 46]} :go/pos {:lparen [129 31] :rparen [129 47]}} (^{:go/pos {:name-pos [129 17]}} NewBuiltinType "frame" nil 0))
+
+^{:go/pos {:func [131 1] :lbrace [131 28] :rbrace [131 47] :return [131 30]}} (go/method ^{:go/pos {:name-pos [131 15]}} Type ^{:tag ^{:go/pos {:star [131 22]}} (* ^{:go/pos {:name-pos [131 23]}} Type) :go/pos {:closing [131 20] :opening [131 19] :recv-closing [131 13] :recv-opening [131 6]}} [^{:go/pos {:star [131 7]}} (* ^{:go/pos {:name-pos [131 8]}} Frame)] ^{:go/pos {:name-pos [131 37]}} FrameType)
+
+
+^{:go/pos {:doc [133 1] :func [134 1] :lbrace [134 28] :rbrace [134 68] :return [134 30]}} (go/method ^{:go/pos {:name-pos [134 17]}} Line "Line is the frame's current line (f_lineno), 0 when the code has no lines.\n" ^{:tag ^{:go/pos {:name-pos [134 24]}} int :go/pos {:closing [134 22] :opening [134 21] :recv-closing [134 15] :recv-opening [134 6]}} [^{:tag ^{:go/pos {:star [134 9]}} (* ^{:go/pos {:name-pos [134 10]}} Frame) :go/pos {:name-pos [134 7]}} f] ^{:go/pos {:dot [134 43] :lparen [134 48] :name-pos [134 44] :rparen [134 66]}} (.Line ^{:go/pos {:dot [134 38] :name-pos [134 39]}} (.-Code ^{:go/pos {:name-pos [134 37]}} f) ^{:go/pos {:dot [134 50] :lparen [134 64] :name-pos [134 51] :rparen [134 65]}} (.ReportedLasti ^{:go/pos {:name-pos [134 49]}} f)))
+
+
+^{:go/pos {:doc [136 1] :func [137 1] :lbrace [137 37] :rbrace [142 1] :return [141 2]}} (go/method ^{:go/pos {:name-pos [137 17]}} ReportedLasti "ReportedLasti is f_lasti: Lasti, or after a reraise N there the instruction it re-raises from.\n" ^{:tag ^{:go/pos {:name-pos [137 33]}} int :go/pos {:closing [137 31] :opening [137 30] :recv-closing [137 15] :recv-opening [137 6]}} [^{:tag ^{:go/pos {:star [137 9]}} (* ^{:go/pos {:name-pos [137 10]}} Frame) :go/pos {:name-pos [137 7]}} f]
+  ^{:go/pos {:if [138 2] :lbrace [138 51] :rbrace [140 2]}} (when ^{:go/pos {:op-pos [138 31]}} (and ^{:go/pos {:op-pos [138 18]}} (== ^{:go/pos {:dot [138 6] :name-pos [138 7]}} (.-reraisedAt ^{:go/pos {:name-pos [138 5]}} f) ^{:go/apos {2 [138 29]} :go/pos {:op-pos [138 28]}} (+ ^{:go/pos {:dot [138 22] :name-pos [138 23]}} (.-Lasti ^{:go/pos {:name-pos [138 21]}} f) 1)) ^{:go/apos {2 [138 49]} :go/pos {:op-pos [138 47]}} (> ^{:go/pos {:dot [138 35] :name-pos [138 36]}} (.-reraisedAt ^{:go/pos {:name-pos [138 34]}} f) 0))
+    ^{:go/pos {:return [139 3]}} (return ^{:go/pos {:dot [139 11] :name-pos [139 12]}} (.-reraisedLasti ^{:go/pos {:name-pos [139 10]}} f)))
+
+  ^{:go/pos {:dot [141 10] :name-pos [141 11]}} (.-Lasti ^{:go/pos {:name-pos [141 9]}} f))
+
+
+^{:go/pos {:func [144 1] :lbrace [144 32] :rbrace [150 1]}} (go/method ^{:go/pos {:name-pos [144 17]}} push ^{:go/pos {:closing [144 30] :opening [144 21] :recv-closing [144 15] :recv-opening [144 6]}} [^{:tag ^{:go/pos {:star [144 9]}} (* ^{:go/pos {:name-pos [144 10]}} Frame) :go/pos {:name-pos [144 7]}} f ^{:tag ^{:go/pos {:name-pos [144 24]}} Object :go/pos {:name-pos [144 22]}} o]
+  ^{:go/pos {:if [145 2] :lbrace [145 26] :rbrace [147 2]}} (when ^{:go/pos {:op-pos [145 10]}} (== ^{:go/pos {:dot [145 6] :name-pos [145 7]}} (.-SP ^{:go/pos {:name-pos [145 5]}} f) ^{:go/pos {:lparen [145 16] :rparen [145 24]}} (^{:go/pos {:name-pos [145 13]}} len ^{:go/pos {:dot [145 18] :name-pos [145 19]}} (.-Stack ^{:go/pos {:name-pos [145 17]}} f)))
+    ^{:go/apos {2 [146 15]} :go/pos {:dot [146 4] :lparen [146 14] :name-pos [146 5] :rparen [146 16]}} (.growStack ^{:go/pos {:name-pos [146 3]}} f 1))
+
+  ^{:go/pos {:lbrack [148 9] :rbrack [148 14] :tok-pos [148 16]}} (aset ^{:go/pos {:dot [148 3] :name-pos [148 4]}} (.-Stack ^{:go/pos {:name-pos [148 2]}} f) ^{:go/pos {:dot [148 11] :name-pos [148 12]}} (.-SP ^{:go/pos {:name-pos [148 10]}} f) ^{:go/pos {:name-pos [148 18]}} o)
+  ^{:go/pos {:tok-pos [149 6]}} (inc! ^{:go/pos {:dot [149 3] :name-pos [149 4]}} (.-SP ^{:go/pos {:name-pos [149 2]}} f)))
+
+
+^{:go/pos {:func [152 1] :lbrace [152 30] :rbrace [157 1] :return [156 2]}} (go/method ^{:go/pos {:name-pos [152 17]}} pop ^{:tag ^{:go/pos {:name-pos [152 23]}} Object :go/pos {:closing [152 21] :opening [152 20] :recv-closing [152 15] :recv-opening [152 6]}} [^{:tag ^{:go/pos {:star [152 9]}} (* ^{:go/pos {:name-pos [152 10]}} Frame) :go/pos {:name-pos [152 7]}} f]
+  ^{:go/pos {:tok-pos [153 6]}} (dec! ^{:go/pos {:dot [153 3] :name-pos [153 4]}} (.-SP ^{:go/pos {:name-pos [153 2]}} f))
+  (let [^{:go/pos {:name-pos [154 2] :tok-pos [154 4]}} o ^{:go/pos {:lbrack [154 14] :rbrack [154 19]}} (aget ^{:go/pos {:dot [154 8] :name-pos [154 9]}} (.-Stack ^{:go/pos {:name-pos [154 7]}} f) ^{:go/pos {:dot [154 16] :name-pos [154 17]}} (.-SP ^{:go/pos {:name-pos [154 15]}} f))]
+    ^{:go/apos {3 [155 18]} :go/pos {:lbrack [155 9] :rbrack [155 14] :tok-pos [155 16]}} (aset ^{:go/pos {:dot [155 3] :name-pos [155 4]}} (.-Stack ^{:go/pos {:name-pos [155 2]}} f) ^{:go/pos {:dot [155 11] :name-pos [155 12]}} (.-SP ^{:go/pos {:name-pos [155 10]}} f) nil)
+    ^{:go/pos {:name-pos [156 9]}} o))
+
+
+^{:go/pos {:func [159 1] :lbrace [159 30] :rbrace [159 55] :return [159 32]}} (go/method ^{:go/pos {:name-pos [159 17]}} top ^{:tag ^{:go/pos {:name-pos [159 23]}} Object :go/pos {:closing [159 21] :opening [159 20] :recv-closing [159 15] :recv-opening [159 6]}} [^{:tag ^{:go/pos {:star [159 9]}} (* ^{:go/pos {:name-pos [159 10]}} Frame) :go/pos {:name-pos [159 7]}} f] ^{:go/pos {:lbrack [159 46] :rbrack [159 53]}} (aget ^{:go/pos {:dot [159 40] :name-pos [159 41]}} (.-Stack ^{:go/pos {:name-pos [159 39]}} f) ^{:go/apos {2 [159 52]} :go/pos {:op-pos [159 51]}} (- ^{:go/pos {:dot [159 48] :name-pos [159 49]}} (.-SP ^{:go/pos {:name-pos [159 47]}} f) 1)))
+
+
+^{:go/pos {:doc [161 1] :func [162 1] :lbrace [162 38] :rbrace [168 1] :return [167 2]}} (go/method ^{:go/pos {:name-pos [162 17]}} popN "popN pops n items and returns them in stack order (a view, valid until the next push).\n" ^{:tag ^{:go/pos {:lbrack [162 29]}} (slice ^{:go/pos {:name-pos [162 31]}} Object) :go/pos {:closing [162 27] :opening [162 21] :recv-closing [162 15] :recv-opening [162 6]}} [^{:tag ^{:go/pos {:star [162 9]}} (* ^{:go/pos {:name-pos [162 10]}} Frame) :go/pos {:name-pos [162 7]}} f ^{:tag ^{:go/pos {:name-pos [162 24]}} int :go/pos {:name-pos [162 22]}} n]
+  (let [^{:go/pos {:name-pos [163 2] :tok-pos [163 4]}} k ^{:go/pos {:op-pos [163 12]}} (- ^{:go/pos {:dot [163 8] :name-pos [163 9]}} (.-SP ^{:go/pos {:name-pos [163 7]}} f) ^{:go/pos {:name-pos [163 14]}} n)
+      ^{:go/pos {:name-pos [164 2] :tok-pos [164 6]}} out ^{:go/pos {:ellipsis [164 46] :lparen [164 15] :rparen [164 49]}} (^{:go/pos {:name-pos [164 9]}} append ^{:go/apos {2 [164 25]} :go/pos {:lparen [164 24] :rparen [164 28]}} (conv ^{:go/pos {:lbrack [164 16]}} (slice ^{:go/pos {:name-pos [164 18]}} Object) nil) (spread ^{:go/pos {:lbrack [164 38] :rbrack [164 45]}} (subslice ^{:go/pos {:dot [164 32] :name-pos [164 33]}} (.-Stack ^{:go/pos {:name-pos [164 31]}} f) ^{:go/pos {:name-pos [164 39]}} k ^{:go/pos {:dot [164 42] :name-pos [164 43]}} (.-SP ^{:go/pos {:name-pos [164 41]}} f))))]
+    ^{:go/pos {:lparen [165 7] :rparen [165 23]}} (^{:go/pos {:name-pos [165 2]}} clear ^{:go/pos {:lbrack [165 15] :rbrack [165 22]}} (subslice ^{:go/pos {:dot [165 9] :name-pos [165 10]}} (.-Stack ^{:go/pos {:name-pos [165 8]}} f) ^{:go/pos {:name-pos [165 16]}} k ^{:go/pos {:dot [165 19] :name-pos [165 20]}} (.-SP ^{:go/pos {:name-pos [165 18]}} f)))
+    ^{:go/pos {:tok-pos [166 7]}} (set! ^{:go/pos {:dot [166 3] :name-pos [166 4]}} (.-SP ^{:go/pos {:name-pos [166 2]}} f) ^{:go/pos {:name-pos [166 9]}} k)
+    ^{:go/pos {:name-pos [167 9]}} out))
+
+
+
+
+
+^{:go/pos {:doc [170 1] :tok-pos [173 1]}} (go/type ^{:go/pos {:name-pos [173 6]}} Thread "Thread is a Python thread's state (PyThreadState): its current frame, the exception being\nhandled (sys.exception()), the call depth against the recursion limit. One thread runs at a time\n(the GIL: PYS10 (a), PY6).\n" ^{:go/pos {:lbrace [173 20] :rbrace [198 1] :struct [173 13]}} (struct
+    ^{:tag ^{:go/pos {:star [174 10]}} (* ^{:go/pos {:name-pos [174 11]}} Interp) :go/pos {:name-pos [174 2]}} Interp
+    ^{:tag ^{:go/pos {:star [175 10]}} (* ^{:go/pos {:name-pos [175 11]}} Frame) :go/pos {:name-pos [175 2]}} Frame
+    ^{:tag ^{:go/pos {:name-pos [176 10]}} Object :go/pos {:name-pos [176 2]}} Handled ; the exception being handled at this level (None outside handlers): the frame's or generator's slot
+
+
+    ^{:tag ^{:go/pos {:lbrack [179 8]}} (slice ^{:go/pos {:name-pos [179 10]}} Object) :doc "outer are the slots of the levels a running generator or coroutine was resumed from (CPython's exc_info\nstack, gi_exc_state's previous_item): sys.exception() is the first that is not None (CurrentHandled)\n" :go/pos {:name-pos [179 2]}} outer
+    ^{:tag ^{:go/pos {:name-pos [180 8]}} int :go/pos {:name-pos [180 2]}} depth
+
+
+
+    ^{:tag ^{:go/pos {:name-pos [184 9]}} int :doc "cdepth is the C level's depth (PY7): the nested built-in calls CPython guards by _Py_EnterRecursiveCall\n(comparison, repr, str, a tuple's hash, isinstance's and issubclass's recursions, the eval loop entered from\nC), which CPython 3.14 measures on the machine's stack and pyi counts (enterRecursiveCall)\n" :go/pos {:name-pos [184 2]}} cdepth
+
+
+    ^{:tag ^{:go/pos {:name-pos [187 10]}} int :doc "direct is the number of direct calls (callDirect: a compiled caller's Go frames under its compiled callee's\nloop) nested on the thread's Go stack, at most directMax (queue 216d)\n" :go/pos {:name-pos [187 2]}} direct
+    ^{:tag ^{:go/pos {:map [188 10]}} (map ^{:go/pos {:name-pos [188 14]}} Object ^{:go/pos {:name-pos [188 21]}} bool) :go/pos {:name-pos [188 2]}} repring ; the containers being repr'd (Py_ReprEnter)
+    ^{:tag ^{:go/pos {:name-pos [189 10]}} pushFrame :go/pos {:name-pos [189 2]}} push ; callStack's signal, reused (202b)
+
+    ^{:tag ^{:go/pos {:name-pos [191 19]}} Object :doc "asyncio_running_loop and asyncio_running_task of the thread state (_asyncio, queue 224), nil when none\n" :go/pos {:name-pos [191 2]}} aioLoop ^{:tag ^{:go/pos {:name-pos [191 19]}} Object :doc "asyncio_running_loop and asyncio_running_task of the thread state (_asyncio, queue 224), nil when none\n" :go/pos {:name-pos [191 11]}} aioTask
+    ^{:tag ^{:go/pos {:star [192 19]}} (* ^{:go/pos {:name-pos [192 20]}} pyContext) :go/pos {:name-pos [192 2]}} context ; the current context (context.c: the thread state's), nil until first asked
+
+
+
+    ^{:tag ^{:go/pos {:lbrack [196 15]}} (slice ^{:go/pos {:name-pos [196 17]}} finPendEntry) :doc "finPend are the objects with a __del__ this thread's frames made, not yet checked at a frame's return, and\nfinPendDepth the deepest of their frames' depths, 0 when none (finalize.go's finAtReturn: the moment at a frame's\nreturn, the user's decision of 2026-11-22)\n" :go/pos {:name-pos [196 2]}} finPend
+    ^{:tag ^{:go/pos {:name-pos [197 15]}} int :go/pos {:name-pos [197 2]}} finPendDepth))
+
+
+
+
+^{:go/pos {:doc [200 1] :func [202 1] :lbrace [202 42] :rbrace [212 1] :return [211 2]}} (go/method ^{:go/pos {:name-pos [202 18]}} CurrentHandled "CurrentHandled is the exception being handled (_PyErr_GetTopmostException): this level's slot, else the\nfirst not None of the levels it was resumed from; None when none is.\n" ^{:tag ^{:go/pos {:name-pos [202 35]}} Object :go/pos {:closing [202 33] :opening [202 32] :recv-closing [202 16] :recv-opening [202 6]}} [^{:tag ^{:go/pos {:star [202 9]}} (* ^{:go/pos {:name-pos [202 10]}} Thread) :go/pos {:name-pos [202 7]}} t]
+  ^{:go/pos {:if [203 2] :lbrace [203 43] :rbrace [205 2]}} (when ^{:go/pos {:op-pos [203 22]}} (and ^{:go/apos {2 [203 18]} :go/pos {:op-pos [203 15]}} (!= ^{:go/pos {:dot [203 6] :name-pos [203 7]}} (.-Handled ^{:go/pos {:name-pos [203 5]}} t) nil) ^{:go/pos {:op-pos [203 35]}} (!= ^{:go/pos {:dot [203 26] :name-pos [203 27]}} (.-Handled ^{:go/pos {:name-pos [203 25]}} t) ^{:go/pos {:name-pos [203 38]}} None))
+    ^{:go/pos {:return [204 3]}} (return ^{:go/pos {:dot [204 11] :name-pos [204 12]}} (.-Handled ^{:go/pos {:name-pos [204 10]}} t)))
+
+  ^{:go/pos {:for [206 2] :lbrace [206 41] :rbrace [210 2]}} (for [^{:go/pos {:name-pos [206 6] :tok-pos [206 8]}} i ^{:go/apos {2 [206 26]} :go/pos {:op-pos [206 24]}} (- ^{:go/pos {:lparen [206 14] :rparen [206 22]}} (^{:go/pos {:name-pos [206 11]}} len ^{:go/pos {:dot [206 16] :name-pos [206 17]}} (.-outer ^{:go/pos {:name-pos [206 15]}} t)) 1)] ^{:go/apos {2 [206 34]} :go/pos {:op-pos [206 31]}} (>= ^{:go/pos {:name-pos [206 29]}} i 0) ^{:go/pos {:tok-pos [206 38]}} (dec! ^{:go/pos {:name-pos [206 37]}} i)
+    ^{:go/pos {:if [207 3] :lbrace [207 45] :rbrace [209 3]}} (when [^{:go/pos {:name-pos [207 6] :tok-pos [207 8]}} h ^{:go/pos {:lbrack [207 18] :rbrack [207 20]}} (aget ^{:go/pos {:dot [207 12] :name-pos [207 13]}} (.-outer ^{:go/pos {:name-pos [207 11]}} t) ^{:go/pos {:name-pos [207 19]}} i)] ^{:go/pos {:op-pos [207 32]}} (and ^{:go/apos {2 [207 28]} :go/pos {:op-pos [207 25]}} (!= ^{:go/pos {:name-pos [207 23]}} h nil) ^{:go/pos {:op-pos [207 37]}} (!= ^{:go/pos {:name-pos [207 35]}} h ^{:go/pos {:name-pos [207 40]}} None))
+      ^{:go/pos {:return [208 4]}} (return ^{:go/pos {:name-pos [208 11]}} h)))
+
+
+  ^{:go/pos {:name-pos [211 9]}} None)
+
+
+
+
+^{:go/pos {:doc [214 1] :func [216 1] :lbrace [216 47] :rbrace [241 1]}} (go/method ^{:go/pos {:name-pos [216 18]}} chainContext "chainContext is _PyErr_SetObject's implicit chaining: exc's __context__ the exception being handled, a cycle\nthrough exc in that chain cut first.\n" ^{:go/pos {:closing [216 45] :opening [216 30] :recv-closing [216 16] :recv-opening [216 6]}} [^{:tag ^{:go/pos {:star [216 9]}} (* ^{:go/pos {:name-pos [216 10]}} Thread) :go/pos {:name-pos [216 7]}} t ^{:tag ^{:go/pos {:star [216 35]}} (* ^{:go/pos {:name-pos [216 36]}} Exception) :go/pos {:name-pos [216 31]}} exc]
+  (let [^{:go/pos {:name-pos [217 2] :tok-pos [217 4]}} h ^{:go/pos {:lparen [217 18] :rparen [217 37]}} (^{:go/pos {:name-pos [217 7]}} asException ^{:go/pos {:dot [217 20] :lparen [217 35] :name-pos [217 21] :rparen [217 36]}} (.CurrentHandled ^{:go/pos {:name-pos [217 19]}} t))]
+    ^{:go/pos {:if [218 2] :lbrace [218 26] :rbrace [220 2]}} (when ^{:go/pos {:op-pos [218 14]}} (or ^{:go/apos {2 [218 10]} :go/pos {:op-pos [218 7]}} (== ^{:go/pos {:name-pos [218 5]}} h nil) ^{:go/pos {:op-pos [218 19]}} (== ^{:go/pos {:name-pos [218 17]}} h ^{:go/pos {:name-pos [218 22]}} exc))
+      ^{:go/pos {:return [219 3]}} (return))
+
+    (let [^{:go/pos {:tok-pos [221 22]}} (values ^{:go/pos {:name-pos [221 2]}} o ^{:go/pos {:name-pos [221 5]}} slow ^{:go/pos {:name-pos [221 11]}} slowUpdate) ^{:go/apos {3 [221 31]}} (values ^{:go/pos {:name-pos [221 25]}} h ^{:go/pos {:name-pos [221 28]}} h false)]
+      ^{:go/pos {:for [222 2] :lbrace [222 6] :rbrace [239 2]}} (while true
+        (let [^{:go/pos {:name-pos [223 3] :tok-pos [223 5]}} c ^{:go/pos {:dot [223 9] :name-pos [223 10]}} (.-Context ^{:go/pos {:name-pos [223 8]}} o)]
+          ^{:go/pos {:if [224 3] :lbrace [224 15] :rbrace [226 3]}} (when ^{:go/apos {2 [224 11]} :go/pos {:op-pos [224 8]}} (== ^{:go/pos {:name-pos [224 6]}} c nil)
+            ^{:go/pos {:tok-pos [225 4]}} (break))
+
+          ^{:go/pos {:if [227 3] :lbrace [227 15] :rbrace [230 3]}} (when ^{:go/pos {:op-pos [227 8]}} (== ^{:go/pos {:name-pos [227 6]}} c ^{:go/pos {:name-pos [227 11]}} exc)
+            ^{:go/apos {2 [228 16]} :go/pos {:tok-pos [228 14]}} (set! ^{:go/pos {:dot [228 5] :name-pos [228 6]}} (.-Context ^{:go/pos {:name-pos [228 4]}} o) nil)
+            ^{:go/pos {:tok-pos [229 4]}} (break))
+
+          ^{:go/pos {:tok-pos [231 5]}} (set! ^{:go/pos {:name-pos [231 3]}} o ^{:go/pos {:name-pos [231 7]}} c)
+          ^{:go/pos {:if [232 3] :lbrace [232 16] :rbrace [234 3]}} (when ^{:go/pos {:op-pos [232 8]}} (== ^{:go/pos {:name-pos [232 6]}} o ^{:go/pos {:name-pos [232 11]}} slow)
+            ^{:go/pos {:tok-pos [233 4]}} (break)) ; a cycle not through exc
+
+          ^{:go/pos {:if [235 3] :lbrace [235 17] :rbrace [237 3]}} (when ^{:go/pos {:name-pos [235 6]}} slowUpdate
+            ^{:go/pos {:tok-pos [236 9]}} (set! ^{:go/pos {:name-pos [236 4]}} slow ^{:go/pos {:dot [236 15] :name-pos [236 16]}} (.-Context ^{:go/pos {:name-pos [236 11]}} slow)))
+
+          ^{:go/pos {:tok-pos [238 14]}} (set! ^{:go/pos {:name-pos [238 3]}} slowUpdate ^{:go/pos {:op-pos [238 16]}} (not ^{:go/pos {:name-pos [238 17]}} slowUpdate))))
+
+      ^{:go/pos {:tok-pos [240 14]}} (set! ^{:go/pos {:dot [240 5] :name-pos [240 6]}} (.-Context ^{:go/pos {:name-pos [240 2]}} exc) ^{:go/pos {:name-pos [240 16]}} h))))
+
+
+
+^{:go/apos {7 [252 9]} :go/pos {:doc [243 1] :func [244 1] :lbrace [244 43] :rbrace [253 1] :return [252 2]}} (go/method ^{:go/pos {:name-pos [244 18]}} reprEnter "reprEnter is Py_ReprEnter: true when o is already being repr'd (a recursive container: \"[...]\").\n" ^{:tag ^{:go/pos {:name-pos [244 38]}} bool :go/pos {:closing [244 36] :opening [244 27] :recv-closing [244 16] :recv-opening [244 6]}} [^{:tag ^{:go/pos {:star [244 9]}} (* ^{:go/pos {:name-pos [244 10]}} Thread) :go/pos {:name-pos [244 7]}} t ^{:tag ^{:go/pos {:name-pos [244 30]}} Object :go/pos {:name-pos [244 28]}} o]
+  ^{:go/pos {:if [245 2] :lbrace [245 22] :rbrace [247 2]}} (when ^{:go/apos {2 [245 18]} :go/pos {:op-pos [245 15]}} (== ^{:go/pos {:dot [245 6] :name-pos [245 7]}} (.-repring ^{:go/pos {:name-pos [245 5]}} t) nil)
+    ^{:go/pos {:tok-pos [246 13]}} (set! ^{:go/pos {:dot [246 4] :name-pos [246 5]}} (.-repring ^{:go/pos {:name-pos [246 3]}} t) ^{:go/pos {:lbrace [246 30] :rbrace [246 31]}} (lit ^{:go/pos {:map [246 15]}} (map ^{:go/pos {:name-pos [246 19]}} Object ^{:go/pos {:name-pos [246 26]}} bool))))
+
+  ^{:go/pos {:if [248 2] :lbrace [248 18] :rbrace [250 2]}} (when ^{:go/pos {:lbrack [248 14] :rbrack [248 16]}} (aget ^{:go/pos {:dot [248 6] :name-pos [248 7]}} (.-repring ^{:go/pos {:name-pos [248 5]}} t) ^{:go/pos {:name-pos [248 15]}} o)
+    ^{:go/apos {1 [249 10]} :go/pos {:return [249 3]}} (return true))
+
+  ^{:go/apos {3 [251 17]} :go/pos {:lbrack [251 11] :rbrack [251 13] :tok-pos [251 15]}} (aset ^{:go/pos {:dot [251 3] :name-pos [251 4]}} (.-repring ^{:go/pos {:name-pos [251 2]}} t) ^{:go/pos {:name-pos [251 12]}} o true)
+  false)
+
+
+
+^{:go/pos {:doc [255 1] :func [256 1] :lbrace [256 38] :rbrace [256 61]}} (go/method ^{:go/pos {:name-pos [256 18]}} reprLeave "reprLeave is Py_ReprLeave.\n" ^{:go/pos {:closing [256 36] :opening [256 27] :recv-closing [256 16] :recv-opening [256 6]}} [^{:tag ^{:go/pos {:star [256 9]}} (* ^{:go/pos {:name-pos [256 10]}} Thread) :go/pos {:name-pos [256 7]}} t ^{:tag ^{:go/pos {:name-pos [256 30]}} Object :go/pos {:name-pos [256 28]}} o] ^{:go/pos {:lparen [256 46] :rparen [256 59]}} (^{:go/pos {:name-pos [256 40]}} delete ^{:go/pos {:dot [256 48] :name-pos [256 49]}} (.-repring ^{:go/pos {:name-pos [256 47]}} t) ^{:go/pos {:name-pos [256 58]}} o))
+
+
+
+
+
+
+
+
+
+^{:go/pos {:doc [258 1] :lparen [266 7] :rparen [269 1] :tok-pos [266 1]}} (go/const "The C level's stack (PY7). CPython 3.14 raises RecursionError \"Stack overflow (used N kB)WHERE\" when a guarded\nbuilt-in call (_Py_EnterRecursiveCall) finds the machine's stack past its soft limit; a Python frame does not use it.\npyi's built-ins recurse on Go's stack, a goroutine's at most 1 GB, which a deep enough structure overflowed (a fatal\nGo error: test_tuple's test_hash_deeply_nested, test_copy's reflexive comparisons, test_isinstance's recursions).\npyi counts the guarded levels instead, and Go's calls into the machine (Thread.run: the eval loop entered from C,\nwhere \"\"): cStackLevels of them, cFrameBytes each as the message's nominal kB (about\nCPython's 1 MB soft limit on Linux); CPython's own depth varies with the call (on Alpine aarch64 a tuple's hash\nreaches 10,000 levels, its repr not).\n"
+  ^{:go/apos {1 [267 17]}} [^{:val 10000 :go/pos {:name-pos [267 2]}} cStackLevels 10000]
+  ^{:go/apos {1 [268 17]}} [^{:val 100 :go/pos {:name-pos [268 2]}} cFrameBytes 100])
+
+
+
+
+^{:go/pos {:doc [271 1] :func [273 1] :lbrace [273 56] :rbrace [283 1]}} (go/func ^{:go/pos {:name-pos [273 6]}} enterRecursiveCall "enterRecursiveCall is _Py_EnterRecursiveCall(where): false, with the RecursionError, past the limit; else the\nlevel is entered and leaveRecursiveCall leaves it.\n" ^{:go/pos {:closing [273 37] :opening [273 24]}} [^{:tag ^{:go/pos {:name-pos [273 31]}} string :go/pos {:name-pos [273 25]}} where] :results ^{:go/pos {:closing [273 54] :opening [273 39]}} [^{:go/pos {:star [273 40]}} (* ^{:go/pos {:name-pos [273 41]}} Thread) ^{:go/pos {:name-pos [273 49]}} error]
+  (let [^{:go/pos {:name-pos [274 2] :tok-pos [274 4]}} t ^{:go/pos {:name-pos [274 7]}} current]
+    ^{:go/pos {:if [275 2] :lbrace [275 14] :rbrace [277 2]}} (when ^{:go/apos {2 [275 10]} :go/pos {:op-pos [275 7]}} (== ^{:go/pos {:name-pos [275 5]}} t nil)
+      ^{:go/apos {1 [276 10] 2 [276 15]} :go/pos {:return [276 3]}} (return nil nil))
+
+    ^{:go/pos {:if [278 2] :lbrace [278 30] :rbrace [280 2]}} (when ^{:go/pos {:op-pos [278 14]}} (>= ^{:go/pos {:dot [278 6] :name-pos [278 7]}} (.-cdepth ^{:go/pos {:name-pos [278 5]}} t) ^{:go/pos {:name-pos [278 17]}} cStackLevels)
+      ^{:go/apos {1 [279 10]} :go/pos {:return [279 3]}} (return nil ^{:go/pos {:lparen [279 28] :rparen [279 37]}} (^{:go/pos {:name-pos [279 15]}} stackOverflow ^{:go/pos {:name-pos [279 29]}} t ^{:go/pos {:name-pos [279 32]}} where)))
+
+    ^{:go/pos {:tok-pos [281 10]}} (inc! ^{:go/pos {:dot [281 3] :name-pos [281 4]}} (.-cdepth ^{:go/pos {:name-pos [281 2]}} t))
+    ^{:go/apos {2 [282 12]} :go/pos {:return [282 2]}} (return ^{:go/pos {:name-pos [282 9]}} t nil)))
+
+
+
+^{:go/pos {:doc [285 1] :func [286 1] :lbrace [286 51] :rbrace [288 1] :return [287 2]}} (go/func ^{:go/pos {:name-pos [286 6]}} stackOverflow "stackOverflow is _Py_CheckRecursiveCall's RecursionError.\n" ^{:tag ^{:go/pos {:name-pos [286 45]}} error :go/pos {:closing [286 43] :opening [286 19]}} [^{:tag ^{:go/pos {:star [286 22]}} (* ^{:go/pos {:name-pos [286 23]}} Thread) :go/pos {:name-pos [286 20]}} t ^{:tag ^{:go/pos {:name-pos [286 37]}} string :go/pos {:name-pos [286 31]}} where]
+  ^{:go/apos {2 [287 36]} :go/pos {:lparen [287 15] :rparen [287 101]}} (^{:go/pos {:name-pos [287 9]}} Raisef ^{:go/pos {:name-pos [287 16]}} RecursionErrorType "Stack overflow (used %d kB)%s" ^{:go/apos {2 [287 90]} :go/pos {:op-pos [287 89]}} (/ ^{:go/pos {:op-pos [287 77]}} (* ^{:go/pos {:dot [287 70] :name-pos [287 71]}} (.-cdepth ^{:go/pos {:name-pos [287 69]}} t) ^{:go/pos {:name-pos [287 78]}} cFrameBytes) 1024) ^{:go/pos {:name-pos [287 96]}} where))
+
+
+
+^{:go/pos {:doc [290 1] :func [291 1] :lbrace [291 36] :rbrace [295 1]}} (go/func ^{:go/pos {:name-pos [291 6]}} leaveRecursiveCall "leaveRecursiveCall is _Py_LeaveRecursiveCall for enterRecursiveCall's thread.\n" ^{:go/pos {:closing [291 34] :opening [291 24]}} [^{:tag ^{:go/pos {:star [291 27]}} (* ^{:go/pos {:name-pos [291 28]}} Thread) :go/pos {:name-pos [291 25]}} t]
+  ^{:go/pos {:if [292 2] :lbrace [292 14] :rbrace [294 2]}} (when ^{:go/apos {2 [292 10]} :go/pos {:op-pos [292 7]}} (!= ^{:go/pos {:name-pos [292 5]}} t nil)
+    ^{:go/pos {:tok-pos [293 11]}} (dec! ^{:go/pos {:dot [293 4] :name-pos [293 5]}} (.-cdepth ^{:go/pos {:name-pos [293 3]}} t))))
+
+
+
+^{:go/pos {:tok-pos [297 1]}} (go/var ^{:tag ^{:go/pos {:star [297 13]}} (* ^{:go/pos {:name-pos [297 14]}} Thread) :go/pos {:name-pos [297 5]}} current)
+
+
+^{:go/pos {:doc [299 1] :func [300 1] :lbrace [300 30] :rbrace [300 47] :return [300 32]}} (go/func ^{:go/pos {:name-pos [300 6]}} currentThread "currentThread is the running thread (the GIL's holder).\n" ^{:tag ^{:go/pos {:star [300 22]}} (* ^{:go/pos {:name-pos [300 23]}} Thread) :go/pos {:closing [300 20] :opening [300 19]}} [] ^{:go/pos {:name-pos [300 39]}} current)
+
+
+^{:go/pos {:doc [302 1] :tok-pos [303 1]}} (go/type ^{:go/pos {:name-pos [303 6]}} unboundMarker "unbound is the marker :load-fast-and-clear pushes for an unbound local (PEP 709).\n" ^{:go/pos {:lbrace [303 26] :rbrace [303 27] :struct [303 20]}} (struct))
+
+^{:go/pos {:func [305 1] :lbrace [305 36] :rbrace [305 56] :return [305 38]}} (go/method ^{:go/pos {:name-pos [305 23]}} Type ^{:tag ^{:go/pos {:star [305 30]}} (* ^{:go/pos {:name-pos [305 31]}} Type) :go/pos {:closing [305 28] :opening [305 27] :recv-closing [305 21] :recv-opening [305 6]}} [^{:go/pos {:star [305 7]}} (* ^{:go/pos {:name-pos [305 8]}} unboundMarker)] ^{:go/pos {:name-pos [305 45]}} ObjectType)
+
+^{:go/pos {:tok-pos [307 1]}} (go/var ^{:tag ^{:go/pos {:name-pos [307 13]}} Object :go/pos {:name-pos [307 5]}} unbound ^{:go/pos {:op-pos [307 22]}} (addr ^{:go/pos {:lbrace [307 36] :rbrace [307 37]}} (lit ^{:go/pos {:name-pos [307 23]}} unboundMarker)))
+
+
+
+^{:go/pos {:doc [309 1] :func [311 1] :lbrace [311 88] :rbrace [354 1]}} (go/method ^{:go/pos {:name-pos [311 18]}} newFrame "newFrame makes the frame of a function's call with its arguments bound (CPython's\n_PyEval_MakeFrameVector); args holds the positional then the keyword arguments.\n" ^{:go/pos {:closing [311 70] :opening [311 26] :recv-closing [311 16] :recv-opening [311 6]}} [^{:tag ^{:go/pos {:star [311 9]}} (* ^{:go/pos {:name-pos [311 10]}} Thread) :go/pos {:name-pos [311 7]}} t ^{:tag ^{:go/pos {:star [311 30]}} (* ^{:go/pos {:name-pos [311 31]}} Function) :go/pos {:name-pos [311 27]}} fn ^{:tag ^{:go/pos {:lbrack [311 46]}} (slice ^{:go/pos {:name-pos [311 48]}} Object) :go/pos {:name-pos [311 41]}} args ^{:tag ^{:go/pos {:lbrack [311 64]}} (slice ^{:go/pos {:star [311 66]}} (* ^{:go/pos {:name-pos [311 67]}} Str)) :go/pos {:name-pos [311 56]}} kwnames] :results ^{:go/pos {:closing [311 86] :opening [311 72]}} [^{:go/pos {:star [311 73]}} (* ^{:go/pos {:name-pos [311 74]}} Frame) ^{:go/pos {:name-pos [311 81]}} error]
+  (let [^{:go/pos {:name-pos [312 2] :tok-pos [312 4]}} c ^{:go/pos {:dot [312 9] :name-pos [312 10]}} (.-Code ^{:go/pos {:name-pos [312 7]}} fn)
+      ^{:tag ^{:go/pos {:star [313 8]}} (* ^{:go/pos {:name-pos [313 9]}} Frame) :go/pos {:name-pos [313 6] :tok-pos [313 2]}} f (zero ^{:go/pos {:star [313 8]}} (* ^{:go/pos {:name-pos [313 9]}} Frame))]
+    ^{:go/pos {:else-lbrace [319 9] :else-rbrace [326 2] :if [314 2] :lbrace [314 29] :rbrace [319 2]}} (if [^{:go/pos {:name-pos [314 5] :tok-pos [314 7]}} n ^{:go/pos {:lparen [314 13] :rparen [314 20]}} (^{:go/pos {:name-pos [314 10]}} len ^{:go/pos {:dot [314 15] :name-pos [314 16]}} (.-free ^{:go/pos {:name-pos [314 14]}} c))] ^{:go/apos {2 [314 27]} :go/pos {:op-pos [314 25]}} (> ^{:go/pos {:name-pos [314 23]}} n 0) ^{:go/pos {:lbrace [314 29] :rbrace [319 2]}} (do
+        ^{:go/pos {:tok-pos [315 5]}} (set! ^{:go/pos {:name-pos [315 3]}} f ^{:go/pos {:lbrack [315 13] :rbrack [315 17]}} (aget ^{:go/pos {:dot [315 8] :name-pos [315 9]}} (.-free ^{:go/pos {:name-pos [315 7]}} c) ^{:go/apos {2 [315 16]} :go/pos {:op-pos [315 15]}} (- ^{:go/pos {:name-pos [315 14]}} n 1)))
+        ^{:go/apos {3 [316 17]} :go/pos {:lbrack [316 9] :rbrack [316 13] :tok-pos [316 15]}} (aset ^{:go/pos {:dot [316 4] :name-pos [316 5]}} (.-free ^{:go/pos {:name-pos [316 3]}} c) ^{:go/apos {2 [316 12]} :go/pos {:op-pos [316 11]}} (- ^{:go/pos {:name-pos [316 10]}} n 1) nil)
+        ^{:go/pos {:tok-pos [317 10]}} (set! ^{:go/pos {:dot [317 4] :name-pos [317 5]}} (.-free ^{:go/pos {:name-pos [317 3]}} c) ^{:go/pos {:lbrack [317 18] :rbrack [317 23]}} (subslice ^{:go/pos {:dot [317 13] :name-pos [317 14]}} (.-free ^{:go/pos {:name-pos [317 12]}} c) _ ^{:go/apos {2 [317 22]} :go/pos {:op-pos [317 21]}} (- ^{:go/pos {:name-pos [317 20]}} n 1)))
+        ^{:go/pos {:tok-pos [318 62]}} (set! (values ^{:go/pos {:dot [318 4] :name-pos [318 5]}} (.-Func ^{:go/pos {:name-pos [318 3]}} f) ^{:go/pos {:dot [318 12] :name-pos [318 13]}} (.-Globals ^{:go/pos {:name-pos [318 11]}} f) ^{:go/pos {:dot [318 23] :name-pos [318 24]}} (.-Builtins ^{:go/pos {:name-pos [318 22]}} f) ^{:go/pos {:dot [318 35] :name-pos [318 36]}} (.-GlobalsMap ^{:go/pos {:name-pos [318 34]}} f) ^{:go/pos {:dot [318 49] :name-pos [318 50]}} (.-BuiltinsMap ^{:go/pos {:name-pos [318 48]}} f)) (values ^{:go/pos {:name-pos [318 64]}} fn ^{:go/pos {:dot [318 70] :name-pos [318 71]}} (.-Globals ^{:go/pos {:name-pos [318 68]}} fn) ^{:go/pos {:dot [318 82] :name-pos [318 83]}} (.-Builtins ^{:go/pos {:name-pos [318 80]}} fn) ^{:go/pos {:dot [318 95] :name-pos [318 96]}} (.-GlobalsMap ^{:go/pos {:name-pos [318 93]}} fn) ^{:go/pos {:dot [318 110] :name-pos [318 111]}} (.-BuiltinsMap ^{:go/pos {:name-pos [318 108]}} fn))))
+      ^{:go/pos {:lbrace [319 9] :rbrace [326 2]}} (do
+        ^{:go/pos {:tok-pos [320 5]}} (set! ^{:go/pos {:name-pos [320 3]}} f ^{:go/pos {:op-pos [320 7]}} (addr ^{:go/acolon {2 [320 18] 4 [320 27] 6 [320 40] 8 [320 62] 10 [320 87] 12 [320 115]} :go/apos {2 [320 14] 4 [320 23] 6 [320 33] 8 [320 54] 10 [320 77] 12 [320 104]} :go/pos {:lbrace [320 13] :rbrace [320 131]}} (lit ^{:go/pos {:name-pos [320 8]}} Frame :Code ^{:go/pos {:name-pos [320 20]}} c :Func ^{:go/pos {:name-pos [320 29]}} fn :Globals ^{:go/pos {:dot [320 44] :name-pos [320 45]}} (.-Globals ^{:go/pos {:name-pos [320 42]}} fn) :Builtins ^{:go/pos {:dot [320 66] :name-pos [320 67]}} (.-Builtins ^{:go/pos {:name-pos [320 64]}} fn) :GlobalsMap ^{:go/pos {:dot [320 91] :name-pos [320 92]}} (.-GlobalsMap ^{:go/pos {:name-pos [320 89]}} fn) :BuiltinsMap ^{:go/pos {:dot [320 119] :name-pos [320 120]}} (.-BuiltinsMap ^{:go/pos {:name-pos [320 117]}} fn))))
+        ;; the fast locals and the value stack in one allocation (202b): the stack's room the most the code's
+        ;; frames have needed (Code.stackHint, kept by runFrames at a return), so a call does not grow it from nothing
+        (let [^{:go/pos {:name-pos [323 3] :tok-pos [323 6]}} nl ^{:go/pos {:lparen [323 12] :rparen [323 21]}} (^{:go/pos {:name-pos [323 9]}} len ^{:go/pos {:dot [323 14] :name-pos [323 15]}} (.-Locals ^{:go/pos {:name-pos [323 13]}} c))
+            ^{:go/pos {:name-pos [324 3] :tok-pos [324 7]}} buf ^{:go/pos {:lparen [324 14] :rparen [324 46]}} (^{:go/pos {:name-pos [324 10]}} make ^{:go/pos {:lbrack [324 15]}} (slice ^{:go/pos {:name-pos [324 17]}} Object) ^{:go/apos {3 [324 45]} :go/ops [[324 27] [324 44]] :go/pos {:op-pos [324 44]}} (+ ^{:go/pos {:name-pos [324 25]}} nl ^{:go/pos {:lparen [324 31] :rparen [324 43]}} (conv ^{:go/pos {:name-pos [324 28]}} int ^{:go/pos {:dot [324 33] :name-pos [324 34]}} (.-stackHint ^{:go/pos {:name-pos [324 32]}} c)) 2))]
+          ^{:go/pos {:tok-pos [325 19]}} (set! (values ^{:go/pos {:dot [325 4] :name-pos [325 5]}} (.-Fast ^{:go/pos {:name-pos [325 3]}} f) ^{:go/pos {:dot [325 12] :name-pos [325 13]}} (.-Stack ^{:go/pos {:name-pos [325 11]}} f)) (values ^{:go/pos {:lbrack [325 24] :rbrack [325 31]}} (subslice ^{:go/pos {:name-pos [325 21]}} buf _ ^{:go/pos {:name-pos [325 26]}} nl ^{:go/pos {:name-pos [325 29]}} nl) ^{:go/pos {:lbrack [325 37] :rbrack [325 41]}} (subslice ^{:go/pos {:name-pos [325 34]}} buf ^{:go/pos {:name-pos [325 38]}} nl))))))
+
+    ^{:go/pos {:if [327 2] :lbrace [327 32] :rbrace [332 2]}} (when ^{:go/apos {2 [327 30]} :go/pos {:op-pos [327 27]}} (== ^{:go/pos {:op-pos [327 12]}} (bit-and ^{:go/pos {:dot [327 6] :name-pos [327 7]}} (.-Flags ^{:go/pos {:name-pos [327 5]}} c) ^{:go/pos {:name-pos [327 13]}} CodeOptimized) 0)
+      ;; a module's or a class body's code called as a function (types.FunctionType(code, globals): the asyncio REPL's
+      ;; statements, queue 293): its names are the globals, as _PyFunction_Vectorcall gives _PyEval_Vector the
+      ;; function's globals as the frame's locals for a code without CO_OPTIMIZED
+      ^{:go/pos {:tok-pos [331 25]}} (set! (values ^{:go/pos {:dot [331 4] :name-pos [331 5]}} (.-Locals ^{:go/pos {:name-pos [331 3]}} f) ^{:go/pos {:dot [331 14] :name-pos [331 15]}} (.-LocalsMap ^{:go/pos {:name-pos [331 13]}} f)) (values ^{:go/pos {:dot [331 29] :name-pos [331 30]}} (.-Globals ^{:go/pos {:name-pos [331 27]}} fn) ^{:go/pos {:dot [331 41] :name-pos [331 42]}} (.-GlobalsMap ^{:go/pos {:name-pos [331 39]}} fn))))
+
+    ^{:go/pos {:if [333 2] :lbrace [333 60] :rbrace [335 2]}} (when [^{:go/pos {:name-pos [333 5] :tok-pos [333 9]}} err ^{:go/pos {:lparen [333 20] :rparen [333 46]}} (^{:go/pos {:name-pos [333 12]}} bindArgs ^{:go/pos {:name-pos [333 21]}} fn ^{:go/pos {:dot [333 26] :name-pos [333 27]}} (.-Fast ^{:go/pos {:name-pos [333 25]}} f) ^{:go/pos {:name-pos [333 33]}} args ^{:go/pos {:name-pos [333 39]}} kwnames)] ^{:go/apos {2 [333 56]} :go/pos {:op-pos [333 53]}} (!= ^{:go/pos {:name-pos [333 49]}} err nil)
+      ^{:go/apos {1 [334 10]} :go/pos {:return [334 3]}} (return nil ^{:go/pos {:name-pos [334 15]}} err))
+
+    ^{:go/pos {:if [336 2] :lbrace [336 45] :rbrace [338 2]}} (when [^{:go/pos {:name-pos [336 5] :tok-pos [336 7]}} n ^{:go/pos {:op-pos [336 23]}} (+ ^{:go/pos {:lparen [336 13] :rparen [336 21]}} (^{:go/pos {:name-pos [336 10]}} len ^{:go/pos {:dot [336 15] :name-pos [336 16]}} (.-Cells ^{:go/pos {:name-pos [336 14]}} c)) ^{:go/pos {:lparen [336 28] :rparen [336 36]}} (^{:go/pos {:name-pos [336 25]}} len ^{:go/pos {:dot [336 30] :name-pos [336 31]}} (.-Frees ^{:go/pos {:name-pos [336 29]}} c)))] ^{:go/apos {2 [336 43]} :go/pos {:op-pos [336 41]}} (> ^{:go/pos {:name-pos [336 39]}} n 0)
+      ^{:go/pos {:tok-pos [337 11]}} (set! ^{:go/pos {:dot [337 4] :name-pos [337 5]}} (.-Cells ^{:go/pos {:name-pos [337 3]}} f) ^{:go/pos {:lparen [337 17] :rparen [337 28]}} (^{:go/pos {:name-pos [337 13]}} make ^{:go/pos {:lbrack [337 18]}} (slice ^{:go/pos {:star [337 20]}} (* ^{:go/pos {:name-pos [337 21]}} Cell)) ^{:go/pos {:name-pos [337 27]}} n)))
+
+    ^{:go/pos {:for [339 2] :lbrace [339 25] :range [339 11] :rbrace [344 2] :tok-pos [339 8]}} (range [^{:go/pos {:name-pos [339 6]}} i ^{:go/pos {:dot [339 18] :name-pos [339 19]}} (.-Cells ^{:go/pos {:name-pos [339 17]}} c)]
+      ^{:go/pos {:lbrack [340 10] :rbrack [340 12] :tok-pos [340 14]}} (aset ^{:go/pos {:dot [340 4] :name-pos [340 5]}} (.-Cells ^{:go/pos {:name-pos [340 3]}} f) ^{:go/pos {:name-pos [340 11]}} i ^{:go/pos {:op-pos [340 16]}} (addr ^{:go/pos {:lbrace [340 21] :rbrace [340 22]}} (lit ^{:go/pos {:name-pos [340 17]}} Cell)))
+      ^{:go/pos {:if [341 3] :lbrace [341 11] :rbrace [343 3]}} (when ^{:go/pos {:name-pos [341 6]}} tmOn ; _tracemalloc's allocation (queue 220): the caller's, the callee not entered yet
+        ^{:go/pos {:lparen [342 11] :rparen [342 22]}} (^{:go/pos {:name-pos [342 4]}} tmAlloc ^{:go/pos {:lbrack [342 19] :rbrack [342 21]}} (aget ^{:go/pos {:dot [342 13] :name-pos [342 14]}} (.-Cells ^{:go/pos {:name-pos [342 12]}} f) ^{:go/pos {:name-pos [342 20]}} i))))
+
+
+    ^{:go/pos {:for [345 2] :lbrace [345 34] :range [345 15] :rbrace [347 2] :tok-pos [345 12]}} (range [^{:go/pos {:name-pos [345 6]}} _ ^{:go/pos {:name-pos [345 9]}} cp ^{:go/pos {:dot [345 22] :name-pos [345 23]}} (.-CellParams ^{:go/pos {:name-pos [345 21]}} c)]
+      ^{:go/pos {:tok-pos [346 26]}} (set! ^{:go/pos {:dot [346 19] :name-pos [346 20]}} (.-Value ^{:go/pos {:lbrack [346 10] :rbrack [346 18]}} (aget ^{:go/pos {:dot [346 4] :name-pos [346 5]}} (.-Cells ^{:go/pos {:name-pos [346 3]}} f) ^{:go/pos {:dot [346 13] :name-pos [346 14]}} (.-Cell ^{:go/pos {:name-pos [346 11]}} cp))) ^{:go/pos {:lbrack [346 34] :rbrack [346 43]}} (aget ^{:go/pos {:dot [346 29] :name-pos [346 30]}} (.-Fast ^{:go/pos {:name-pos [346 28]}} f) ^{:go/pos {:dot [346 37] :name-pos [346 38]}} (.-Local ^{:go/pos {:name-pos [346 35]}} cp))))
+
+    ^{:go/pos {:for [348 2] :lbrace [348 25] :range [348 11] :rbrace [352 2] :tok-pos [348 8]}} (range [^{:go/pos {:name-pos [348 6]}} i ^{:go/pos {:dot [348 18] :name-pos [348 19]}} (.-Frees ^{:go/pos {:name-pos [348 17]}} c)]
+      ^{:go/pos {:if [349 3] :lbrace [349 26] :rbrace [351 3]}} (when ^{:go/pos {:op-pos [349 8]}} (< ^{:go/pos {:name-pos [349 6]}} i ^{:go/pos {:lparen [349 13] :rparen [349 24]}} (^{:go/pos {:name-pos [349 10]}} len ^{:go/pos {:dot [349 16] :name-pos [349 17]}} (.-Closure ^{:go/pos {:name-pos [349 14]}} fn)))
+        ^{:go/pos {:lbrack [350 11] :rbrack [350 26] :tok-pos [350 28]}} (aset ^{:go/pos {:dot [350 5] :name-pos [350 6]}} (.-Cells ^{:go/pos {:name-pos [350 4]}} f) ^{:go/pos {:op-pos [350 24]}} (+ ^{:go/pos {:lparen [350 15] :rparen [350 23]}} (^{:go/pos {:name-pos [350 12]}} len ^{:go/pos {:dot [350 17] :name-pos [350 18]}} (.-Cells ^{:go/pos {:name-pos [350 16]}} c)) ^{:go/pos {:name-pos [350 25]}} i) ^{:go/pos {:lbrack [350 40] :rbrack [350 42]}} (aget ^{:go/pos {:dot [350 32] :name-pos [350 33]}} (.-Closure ^{:go/pos {:name-pos [350 30]}} fn) ^{:go/pos {:name-pos [350 41]}} i))))
+
+
+    ^{:go/apos {2 [353 12]} :go/pos {:return [353 2]}} (return ^{:go/pos {:name-pos [353 9]}} f nil)))
+
+
+
+
+^{:go/pos {:doc [356 1] :func [358 1] :lbrace [358 81] :rbrace [474 1] :return [473 2]}} (go/func ^{:go/pos {:name-pos [358 6]}} bindArgs "bindArgs puts a call's arguments into the parameters' slots (positional, *args, keyword-only,\n**kwargs, then the defaults), raising CPython's TypeErrors (Python/ceval.c's, with the qualified name).\n" ^{:tag ^{:go/pos {:name-pos [358 75]}} error :go/pos {:closing [358 73] :opening [358 14]}} [^{:tag ^{:go/pos {:star [358 18]}} (* ^{:go/pos {:name-pos [358 19]}} Function) :go/pos {:name-pos [358 15]}} fn ^{:tag ^{:go/pos {:lbrack [358 34]}} (slice ^{:go/pos {:name-pos [358 36]}} Object) :go/pos {:name-pos [358 29]}} fast ^{:tag ^{:go/pos {:lbrack [358 49]}} (slice ^{:go/pos {:name-pos [358 51]}} Object) :go/pos {:name-pos [358 44]}} args ^{:tag ^{:go/pos {:lbrack [358 67]}} (slice ^{:go/pos {:star [358 69]}} (* ^{:go/pos {:name-pos [358 70]}} Str)) :go/pos {:name-pos [358 59]}} kwnames]
+  (let [^{:go/pos {:name-pos [359 2] :tok-pos [359 4]}} c ^{:go/pos {:dot [359 9] :name-pos [359 10]}} (.-Code ^{:go/pos {:name-pos [359 7]}} fn)]
+    ^{:go/pos {:if [360 2] :lbrace [360 107] :rbrace [363 2]}} (when ^{:go/ops [[360 23] [360 50] [360 67]] :go/pos {:op-pos [360 67]}} (and ^{:go/apos {2 [360 21]} :go/pos {:op-pos [360 18]}} (== ^{:go/pos {:lparen [360 8] :rparen [360 16]}} (^{:go/pos {:name-pos [360 5]}} len ^{:go/pos {:name-pos [360 9]}} kwnames) 0) ^{:go/pos {:op-pos [360 36]}} (== ^{:go/pos {:lparen [360 29] :rparen [360 34]}} (^{:go/pos {:name-pos [360 26]}} len ^{:go/pos {:name-pos [360 30]}} args) ^{:go/pos {:dot [360 40] :name-pos [360 41]}} (.-ArgCount ^{:go/pos {:name-pos [360 39]}} c)) ^{:go/apos {2 [360 65]} :go/pos {:op-pos [360 62]}} (== ^{:go/pos {:dot [360 54] :name-pos [360 55]}} (.-KwOnly ^{:go/pos {:name-pos [360 53]}} c) 0) ^{:go/apos {2 [360 105]} :go/pos {:op-pos [360 102]}} (== ^{:go/pos {:op-pos [360 77]}} (bit-and ^{:go/pos {:dot [360 71] :name-pos [360 72]}} (.-Flags ^{:go/pos {:name-pos [360 70]}} c) ^{:go/parens [[[360 78] [360 100]]] :go/pos {:op-pos [360 90]}} (bit-or ^{:go/pos {:name-pos [360 79]}} CodeVarargs ^{:go/pos {:name-pos [360 91]}} CodeVarkw)) 0))
+      ^{:go/pos {:lparen [361 7] :rparen [361 18]}} (^{:go/pos {:name-pos [361 3]}} copy ^{:go/pos {:name-pos [361 8]}} fast ^{:go/pos {:name-pos [361 14]}} args) ; every parameter given by position (queue 210: the common call, without the general path)
+      ^{:go/apos {1 [362 10]} :go/pos {:return [362 3]}} (return nil))
+
+    (let [^{:go/pos {:name-pos [364 2] :tok-pos [364 7]}} name ^{:go/pos {:dot [364 12] :name-pos [364 13]}} (.-Qualname ^{:go/pos {:name-pos [364 10]}} fn)
+        ^{:go/pos {:name-pos [365 2] :tok-pos [365 7]}} npos ^{:go/pos {:op-pos [365 20]}} (- ^{:go/pos {:lparen [365 13] :rparen [365 18]}} (^{:go/pos {:name-pos [365 10]}} len ^{:go/pos {:name-pos [365 14]}} args) ^{:go/pos {:lparen [365 25] :rparen [365 33]}} (^{:go/pos {:name-pos [365 22]}} len ^{:go/pos {:name-pos [365 26]}} kwnames))
+        ^{:go/pos {:name-pos [366 2] :tok-pos [366 10]}} nparams ^{:go/pos {:dot [366 14] :name-pos [366 15]}} (.-ArgCount ^{:go/pos {:name-pos [366 13]}} c)
+        ^{:go/pos {:name-pos [367 2] :tok-pos [367 10]}} varargs ^{:go/apos {2 [367 36]} :go/pos {:op-pos [367 33]}} (!= ^{:go/pos {:op-pos [367 20]}} (bit-and ^{:go/pos {:dot [367 14] :name-pos [367 15]}} (.-Flags ^{:go/pos {:name-pos [367 13]}} c) ^{:go/pos {:name-pos [367 21]}} CodeVarargs) 0)
+        ^{:go/pos {:name-pos [368 2] :tok-pos [368 8]}} varkw ^{:go/apos {2 [368 32]} :go/pos {:op-pos [368 29]}} (!= ^{:go/pos {:op-pos [368 18]}} (bit-and ^{:go/pos {:dot [368 12] :name-pos [368 13]}} (.-Flags ^{:go/pos {:name-pos [368 11]}} c) ^{:go/pos {:name-pos [368 19]}} CodeVarkw) 0)
+        ^{:go/pos {:name-pos [369 2] :tok-pos [369 4]}} n ^{:go/pos {:name-pos [369 7]}} npos]
+      ^{:go/pos {:if [370 2] :lbrace [370 17] :rbrace [372 2]}} (when ^{:go/pos {:op-pos [370 7]}} (> ^{:go/pos {:name-pos [370 5]}} n ^{:go/pos {:name-pos [370 9]}} nparams)
+        ^{:go/pos {:tok-pos [371 5]}} (set! ^{:go/pos {:name-pos [371 3]}} n ^{:go/pos {:name-pos [371 7]}} nparams))
+
+      ^{:go/pos {:lparen [373 6] :rparen [373 21]}} (^{:go/pos {:name-pos [373 2]}} copy ^{:go/pos {:name-pos [373 7]}} fast ^{:go/pos {:lbrack [373 17] :rbrack [373 20]}} (subslice ^{:go/pos {:name-pos [373 13]}} args _ ^{:go/pos {:name-pos [373 19]}} n))
+      (let [^{:go/pos {:name-pos [374 2] :tok-pos [374 7]}} slot ^{:go/pos {:op-pos [374 18]}} (+ ^{:go/pos {:name-pos [374 10]}} nparams ^{:go/pos {:dot [374 21] :name-pos [374 22]}} (.-KwOnly ^{:go/pos {:name-pos [374 20]}} c))]
+        ^{:go/pos {:if [375 2] :lbrace [375 13] :rbrace [382 2]}} (when ^{:go/pos {:name-pos [375 5]}} varargs
+          (let [^{:tag ^{:go/pos {:lbrack [376 13]}} (slice ^{:go/pos {:name-pos [376 15]}} Object) :go/pos {:name-pos [376 7] :tok-pos [376 3]}} extra (zero ^{:go/pos {:lbrack [376 13]}} (slice ^{:go/pos {:name-pos [376 15]}} Object))]
+            ^{:go/pos {:if [377 3] :lbrace [377 21] :rbrace [379 3]}} (when ^{:go/pos {:op-pos [377 11]}} (> ^{:go/pos {:name-pos [377 6]}} npos ^{:go/pos {:name-pos [377 13]}} nparams)
+              ^{:go/pos {:tok-pos [378 10]}} (set! ^{:go/pos {:name-pos [378 4]}} extra ^{:go/pos {:ellipsis [378 44] :lparen [378 18] :rparen [378 47]}} (^{:go/pos {:name-pos [378 12]}} append ^{:go/pos {:name-pos [378 19]}} extra (spread ^{:go/pos {:lbrack [378 30] :rbrack [378 43]}} (subslice ^{:go/pos {:name-pos [378 26]}} args ^{:go/pos {:name-pos [378 31]}} nparams ^{:go/pos {:name-pos [378 39]}} npos)))))
+
+            ^{:go/pos {:lbrack [380 7] :rbrack [380 12] :tok-pos [380 14]}} (aset ^{:go/pos {:name-pos [380 3]}} fast ^{:go/pos {:name-pos [380 8]}} slot ^{:go/pos {:ellipsis [380 30] :lparen [380 24] :rparen [380 33]}} (^{:go/pos {:name-pos [380 16]}} NewTuple (spread ^{:go/pos {:name-pos [380 25]}} extra)))
+            ^{:go/pos {:tok-pos [381 7]}} (inc! ^{:go/pos {:name-pos [381 3]}} slot)))
+
+        (let [^{:tag ^{:go/pos {:star [383 9]}} (* ^{:go/pos {:name-pos [383 10]}} Dict) :go/pos {:name-pos [383 6] :tok-pos [383 2]}} kw (zero ^{:go/pos {:star [383 9]}} (* ^{:go/pos {:name-pos [383 10]}} Dict))]
+          ^{:go/pos {:if [384 2] :lbrace [384 11] :rbrace [387 2]}} (when ^{:go/pos {:name-pos [384 5]}} varkw
+            ^{:go/pos {:tok-pos [385 6]}} (set! ^{:go/pos {:name-pos [385 3]}} kw ^{:go/pos {:lparen [385 15] :rparen [385 16]}} (^{:go/pos {:name-pos [385 8]}} NewDict))
+            ^{:go/pos {:lbrack [386 7] :rbrack [386 12] :tok-pos [386 14]}} (aset ^{:go/pos {:name-pos [386 3]}} fast ^{:go/pos {:name-pos [386 8]}} slot ^{:go/pos {:name-pos [386 16]}} kw))
+
+          (let [^{:tag ^{:go/pos {:lbrack [388 18]}} (slice ^{:go/pos {:name-pos [388 20]}} string) :go/pos {:name-pos [388 6] :tok-pos [388 2]}} posOnlyAsKw (zero ^{:go/pos {:lbrack [388 18]}} (slice ^{:go/pos {:name-pos [388 20]}} string))]
+            ^{:go/pos {:for [389 2] :lbrace [389 28] :range [389 14] :rbrace [419 2] :tok-pos [389 11]}} (range [^{:go/pos {:name-pos [389 6]}} i ^{:go/pos {:name-pos [389 9]}} k ^{:go/pos {:name-pos [389 20]}} kwnames]
+              (let ^{:go/apos {3 [391 12]}} [^{:go/pos {:name-pos [390 3] :tok-pos [390 5]}} v ^{:go/pos {:lbrack [390 12] :rbrack [390 19]}} (aget ^{:go/pos {:name-pos [390 8]}} args ^{:go/pos {:op-pos [390 17]}} (+ ^{:go/pos {:name-pos [390 13]}} npos ^{:go/pos {:name-pos [390 18]}} i))
+                  ^{:go/pos {:name-pos [391 3] :tok-pos [391 9]}} found false]
+                ^{:go/pos {:for [392 3] :lbrace [392 49] :rbrace [401 3]}} (for [^{:go/pos {:name-pos [392 7] :tok-pos [392 9]}} j ^{:go/pos {:dot [392 13] :name-pos [392 14]}} (.-PosOnly ^{:go/pos {:name-pos [392 12]}} c)] ^{:go/pos {:op-pos [392 25]}} (< ^{:go/pos {:name-pos [392 23]}} j ^{:go/pos {:op-pos [392 34]}} (+ ^{:go/pos {:name-pos [392 27]}} nparams ^{:go/pos {:dot [392 36] :name-pos [392 37]}} (.-KwOnly ^{:go/pos {:name-pos [392 35]}} c))) ^{:go/pos {:tok-pos [392 46]}} (inc! ^{:go/pos {:name-pos [392 45]}} j)
+                  ^{:go/pos {:if [393 4] :lbrace [393 33] :rbrace [400 4]}} (when ^{:go/pos {:op-pos [393 19]}} (== ^{:go/pos {:lbrack [393 15] :rbrack [393 17]}} (aget ^{:go/pos {:dot [393 8] :name-pos [393 9]}} (.-Locals ^{:go/pos {:name-pos [393 7]}} c) ^{:go/pos {:name-pos [393 16]}} j) ^{:go/pos {:dot [393 23] :lparen [393 30] :name-pos [393 24] :rparen [393 31]}} (.String ^{:go/pos {:name-pos [393 22]}} k))
+                    ^{:go/pos {:if [394 5] :lbrace [394 23] :rbrace [396 5]}} (when ^{:go/apos {2 [394 19]} :go/pos {:op-pos [394 16]}} (!= ^{:go/pos {:lbrack [394 12] :rbrack [394 14]}} (aget ^{:go/pos {:name-pos [394 8]}} fast ^{:go/pos {:name-pos [394 13]}} j) nil)
+                      ^{:go/pos {:return [395 6]}} (return ^{:go/apos {2 [395 35]} :go/pos {:lparen [395 19] :rparen [395 97]}} (^{:go/pos {:name-pos [395 13]}} Raisef ^{:go/pos {:name-pos [395 20]}} TypeErrorType "%s() got multiple values for argument '%s'" ^{:go/pos {:name-pos [395 81]}} name ^{:go/pos {:dot [395 88] :lparen [395 95] :name-pos [395 89] :rparen [395 96]}} (.String ^{:go/pos {:name-pos [395 87]}} k))))
+
+                    ^{:go/pos {:lbrack [397 9] :rbrack [397 11] :tok-pos [397 13]}} (aset ^{:go/pos {:name-pos [397 5]}} fast ^{:go/pos {:name-pos [397 10]}} j ^{:go/pos {:name-pos [397 15]}} v)
+                    ^{:go/apos {2 [398 13]} :go/pos {:tok-pos [398 11]}} (set! ^{:go/pos {:name-pos [398 5]}} found true)
+                    ^{:go/pos {:tok-pos [399 5]}} (break)))
+
+
+                ^{:go/pos {:if [402 3] :lbrace [402 13] :rbrace [418 3]}} (when ^{:go/pos {:op-pos [402 6]}} (not ^{:go/pos {:name-pos [402 7]}} found)
+                  ^{:go/pos {:if [403 4] :lbrace [403 17] :rbrace [414 4]}} (when ^{:go/apos {2 [403 13]} :go/pos {:op-pos [403 10]}} (== ^{:go/pos {:name-pos [403 7]}} kw nil)
+                    ^{:go/pos {:for [404 5] :lbrace [404 36] :rbrace [409 5]}} (for ^{:go/apos {1 [404 14]}} [^{:go/pos {:name-pos [404 9] :tok-pos [404 11]}} j 0] ^{:go/pos {:op-pos [404 19]}} (< ^{:go/pos {:name-pos [404 17]}} j ^{:go/pos {:dot [404 22] :name-pos [404 23]}} (.-PosOnly ^{:go/pos {:name-pos [404 21]}} c)) ^{:go/pos {:tok-pos [404 33]}} (inc! ^{:go/pos {:name-pos [404 32]}} j)
+                      ^{:go/pos {:if [405 6] :lbrace [405 35] :rbrace [408 6]}} (when ^{:go/pos {:op-pos [405 21]}} (== ^{:go/pos {:lbrack [405 17] :rbrack [405 19]}} (aget ^{:go/pos {:dot [405 10] :name-pos [405 11]}} (.-Locals ^{:go/pos {:name-pos [405 9]}} c) ^{:go/pos {:name-pos [405 18]}} j) ^{:go/pos {:dot [405 25] :lparen [405 32] :name-pos [405 26] :rparen [405 33]}} (.String ^{:go/pos {:name-pos [405 24]}} k))
+                        ^{:go/pos {:tok-pos [406 19]}} (set! ^{:go/pos {:name-pos [406 7]}} posOnlyAsKw ^{:go/pos {:lparen [406 27] :rparen [406 51]}} (^{:go/pos {:name-pos [406 21]}} append ^{:go/pos {:name-pos [406 28]}} posOnlyAsKw ^{:go/pos {:dot [406 42] :lparen [406 49] :name-pos [406 43] :rparen [406 50]}} (.String ^{:go/pos {:name-pos [406 41]}} k)))
+                        ^{:go/apos {2 [407 15]} :go/pos {:tok-pos [407 13]}} (set! ^{:go/pos {:name-pos [407 7]}} found true)))
+
+
+                    ^{:go/pos {:if [410 5] :lbrace [410 14] :rbrace [412 5]}} (when ^{:go/pos {:name-pos [410 8]}} found
+                      ^{:go/pos {:tok-pos [411 6]}} (continue))
+
+                    ^{:go/pos {:return [413 5]}} (return ^{:go/apos {2 [413 34]} :go/pos {:lparen [413 18] :rparen [413 98]}} (^{:go/pos {:name-pos [413 12]}} Raisef ^{:go/pos {:name-pos [413 19]}} TypeErrorType "%s() got an unexpected keyword argument '%s'" ^{:go/pos {:name-pos [413 82]}} name ^{:go/pos {:dot [413 89] :lparen [413 96] :name-pos [413 90] :rparen [413 97]}} (.String ^{:go/pos {:name-pos [413 88]}} k))))
+
+                  ^{:go/pos {:if [415 4] :lbrace [415 39] :rbrace [417 4]}} (when [^{:go/pos {:name-pos [415 7] :tok-pos [415 11]}} err ^{:go/pos {:dot [415 16] :lparen [415 20] :name-pos [415 17] :rparen [415 25]}} (.Set ^{:go/pos {:name-pos [415 14]}} kw ^{:go/pos {:name-pos [415 21]}} k ^{:go/pos {:name-pos [415 24]}} v)] ^{:go/apos {2 [415 35]} :go/pos {:op-pos [415 32]}} (!= ^{:go/pos {:name-pos [415 28]}} err nil)
+                    ^{:go/pos {:return [416 5]}} (return ^{:go/pos {:name-pos [416 12]}} err)))))
+
+
+
+            ^{:go/pos {:if [420 2] :lbrace [420 26] :rbrace [422 2]}} (when ^{:go/apos {2 [420 24]} :go/pos {:op-pos [420 22]}} (> ^{:go/pos {:lparen [420 8] :rparen [420 20]}} (^{:go/pos {:name-pos [420 5]}} len ^{:go/pos {:name-pos [420 9]}} posOnlyAsKw) 0)
+              ^{:go/pos {:return [421 3]}} (return ^{:go/apos {2 [421 32]} :go/pos {:lparen [421 16] :rparen [421 146]}} (^{:go/pos {:name-pos [421 10]}} Raisef ^{:go/pos {:name-pos [421 17]}} TypeErrorType "%s() got some positional-only arguments passed as keyword arguments: '%s'" ^{:go/pos {:name-pos [421 109]}} name ^{:go/apos {2 [421 141]} :go/pos {:lparen [421 127] :rparen [421 145]}} (^{:go/pos {:dot [421 122] :name-pos [421 123] :x-pos [421 115]}} strings/Join ^{:go/pos {:name-pos [421 128]}} posOnlyAsKw ", "))))
+
+            (let ^{:go/apos {1 [423 15]}} [^{:go/pos {:name-pos [423 2] :tok-pos [423 12]}} ndefaults 0]
+              ^{:go/pos {:if [424 2] :lbrace [424 24] :rbrace [426 2]}} (when ^{:go/apos {2 [424 20]} :go/pos {:op-pos [424 17]}} (!= ^{:go/pos {:dot [424 7] :name-pos [424 8]}} (.-Defaults ^{:go/pos {:name-pos [424 5]}} fn) nil)
+                ^{:go/pos {:tok-pos [425 13]}} (set! ^{:go/pos {:name-pos [425 3]}} ndefaults ^{:go/pos {:lparen [425 18] :rparen [425 36]}} (^{:go/pos {:name-pos [425 15]}} len ^{:go/pos {:dot [425 30] :name-pos [425 31]}} (.-Items ^{:go/pos {:dot [425 21] :name-pos [425 22]}} (.-Defaults ^{:go/pos {:name-pos [425 19]}} fn)))))
+
+              ^{:go/pos {:if [427 2] :lbrace [427 32] :rbrace [443 2]}} (when ^{:go/pos {:op-pos [427 14]}} (and ^{:go/pos {:op-pos [427 5]}} (not ^{:go/pos {:name-pos [427 6]}} varargs) ^{:go/pos {:op-pos [427 22]}} (> ^{:go/pos {:name-pos [427 17]}} npos ^{:go/pos {:name-pos [427 24]}} nparams))
+                (let ^{:go/apos {1 [428 14]}} [^{:go/pos {:name-pos [428 3] :tok-pos [428 11]}} kwGiven 0]
+                  ^{:go/pos {:for [429 3] :lbrace [429 47] :rbrace [433 3]}} (for [^{:go/pos {:name-pos [429 7] :tok-pos [429 9]}} j ^{:go/pos {:name-pos [429 12]}} nparams] ^{:go/pos {:op-pos [429 23]}} (< ^{:go/pos {:name-pos [429 21]}} j ^{:go/pos {:op-pos [429 32]}} (+ ^{:go/pos {:name-pos [429 25]}} nparams ^{:go/pos {:dot [429 34] :name-pos [429 35]}} (.-KwOnly ^{:go/pos {:name-pos [429 33]}} c))) ^{:go/pos {:tok-pos [429 44]}} (inc! ^{:go/pos {:name-pos [429 43]}} j)
+                    ^{:go/pos {:if [430 4] :lbrace [430 22] :rbrace [432 4]}} (when ^{:go/apos {2 [430 18]} :go/pos {:op-pos [430 15]}} (!= ^{:go/pos {:lbrack [430 11] :rbrack [430 13]}} (aget ^{:go/pos {:name-pos [430 7]}} fast ^{:go/pos {:name-pos [430 12]}} j) nil)
+                      ^{:go/pos {:tok-pos [431 12]}} (inc! ^{:go/pos {:name-pos [431 5]}} kwGiven)))
+
+
+                  (let [^{:go/pos {:name-pos [434 3] :tok-pos [434 9]}} takes ^{:go/apos {1 [434 20]} :go/pos {:lparen [434 19] :rparen [434 72]}} (^{:go/pos {:name-pos [434 12]}} sprintf "%d positional argument%s" ^{:go/pos {:name-pos [434 48]}} nparams ^{:go/pos {:lparen [434 63] :rparen [434 71]}} (^{:go/pos {:name-pos [434 57]}} plural ^{:go/pos {:name-pos [434 64]}} nparams))]
+                    ^{:go/pos {:if [435 3] :lbrace [435 20] :rbrace [437 3]}} (when ^{:go/apos {2 [435 18]} :go/pos {:op-pos [435 16]}} (> ^{:go/pos {:name-pos [435 6]}} ndefaults 0)
+                      ^{:go/pos {:tok-pos [436 10]}} (set! ^{:go/pos {:name-pos [436 4]}} takes ^{:go/apos {1 [436 20]} :go/pos {:lparen [436 19] :rparen [436 84]}} (^{:go/pos {:name-pos [436 12]}} sprintf "from %d to %d positional arguments" ^{:go/pos {:op-pos [436 65]}} (- ^{:go/pos {:name-pos [436 58]}} nparams ^{:go/pos {:name-pos [436 66]}} ndefaults) ^{:go/pos {:name-pos [436 77]}} nparams)))
+
+                    (let [^{:go/pos {:name-pos [438 3] :tok-pos [438 9]}} given ^{:go/apos {1 [438 20]} :go/pos {:lparen [438 19] :rparen [438 54]}} (^{:go/pos {:name-pos [438 12]}} sprintf "%d %s given" ^{:go/pos {:name-pos [438 35]}} npos ^{:go/pos {:lparen [438 48] :rparen [438 53]}} (^{:go/pos {:name-pos [438 41]}} wasWere ^{:go/pos {:name-pos [438 49]}} npos))]
+                      ^{:go/pos {:if [439 3] :lbrace [439 18] :rbrace [441 3]}} (when ^{:go/apos {2 [439 16]} :go/pos {:op-pos [439 14]}} (> ^{:go/pos {:name-pos [439 6]}} kwGiven 0)
+                        ^{:go/pos {:tok-pos [440 10]}} (set! ^{:go/pos {:name-pos [440 4]}} given ^{:go/apos {1 [440 20]} :go/pos {:lparen [440 19] :rparen [440 136]}} (^{:go/pos {:name-pos [440 12]}} sprintf "%d positional argument%s (and %d keyword-only argument%s) were given" ^{:go/pos {:name-pos [440 92]}} npos ^{:go/pos {:lparen [440 104] :rparen [440 109]}} (^{:go/pos {:name-pos [440 98]}} plural ^{:go/pos {:name-pos [440 105]}} npos) ^{:go/pos {:name-pos [440 112]}} kwGiven ^{:go/pos {:lparen [440 127] :rparen [440 135]}} (^{:go/pos {:name-pos [440 121]}} plural ^{:go/pos {:name-pos [440 128]}} kwGiven))))
+
+                      ^{:go/pos {:return [442 3]}} (return ^{:go/apos {2 [442 32]} :go/pos {:lparen [442 16] :rparen [442 74]}} (^{:go/pos {:name-pos [442 10]}} Raisef ^{:go/pos {:name-pos [442 17]}} TypeErrorType "%s() takes %s but %s" ^{:go/pos {:name-pos [442 56]}} name ^{:go/pos {:name-pos [442 62]}} takes ^{:go/pos {:name-pos [442 69]}} given))))))
+
+              ^{:go/pos {:if [444 2] :lbrace [444 24] :rbrace [451 2]}} (when ^{:go/apos {2 [444 20]} :go/pos {:op-pos [444 17]}} (!= ^{:go/pos {:dot [444 7] :name-pos [444 8]}} (.-Defaults ^{:go/pos {:name-pos [444 5]}} fn) nil)
+                (let [^{:go/pos {:name-pos [445 3] :tok-pos [445 5]}} d ^{:go/pos {:dot [445 19] :name-pos [445 20]}} (.-Items ^{:go/pos {:dot [445 10] :name-pos [445 11]}} (.-Defaults ^{:go/pos {:name-pos [445 8]}} fn))]
+                  ^{:go/pos {:for [446 3] :lbrace [446 47] :rbrace [450 3]}} (for [^{:go/pos {:name-pos [446 7] :tok-pos [446 9]}} i ^{:go/pos {:op-pos [446 20]}} (- ^{:go/pos {:name-pos [446 12]}} nparams ^{:go/pos {:lparen [446 25] :rparen [446 27]}} (^{:go/pos {:name-pos [446 22]}} len ^{:go/pos {:name-pos [446 26]}} d))] ^{:go/pos {:op-pos [446 32]}} (< ^{:go/pos {:name-pos [446 30]}} i ^{:go/pos {:name-pos [446 34]}} nparams) ^{:go/pos {:tok-pos [446 44]}} (inc! ^{:go/pos {:name-pos [446 43]}} i)
+                    ^{:go/pos {:if [447 4] :lbrace [447 32] :rbrace [449 4]}} (when ^{:go/pos {:op-pos [447 14]}} (and ^{:go/apos {2 [447 12]} :go/pos {:op-pos [447 9]}} (>= ^{:go/pos {:name-pos [447 7]}} i 0) ^{:go/apos {2 [447 28]} :go/pos {:op-pos [447 25]}} (== ^{:go/pos {:lbrack [447 21] :rbrack [447 23]}} (aget ^{:go/pos {:name-pos [447 17]}} fast ^{:go/pos {:name-pos [447 22]}} i) nil))
+                      ^{:go/pos {:lbrack [448 9] :rbrack [448 11] :tok-pos [448 13]}} (aset ^{:go/pos {:name-pos [448 5]}} fast ^{:go/pos {:name-pos [448 10]}} i ^{:go/pos {:lbrack [448 16] :rbrack [448 35]}} (aget ^{:go/pos {:name-pos [448 15]}} d ^{:go/pos {:op-pos [448 18]}} (- ^{:go/pos {:name-pos [448 17]}} i ^{:go/parens [[[448 19] [448 34]]] :go/pos {:op-pos [448 27]}} (- ^{:go/pos {:name-pos [448 20]}} nparams ^{:go/pos {:lparen [448 31] :rparen [448 33]}} (^{:go/pos {:name-pos [448 28]}} len ^{:go/pos {:name-pos [448 32]}} d)))))))))
+
+
+
+              ^{:go/apos {7 [473 9]}} (let [^{:tag ^{:go/pos {:lbrack [452 14]}} (slice ^{:go/pos {:name-pos [452 16]}} string) :go/pos {:name-pos [452 6] :tok-pos [452 2]}} missing (zero ^{:go/pos {:lbrack [452 14]}} (slice ^{:go/pos {:name-pos [452 16]}} string))]
+                ^{:go/pos {:for [453 2] :lbrace [453 31] :rbrace [457 2]}} (for ^{:go/apos {1 [453 11]}} [^{:go/pos {:name-pos [453 6] :tok-pos [453 8]}} i 0] ^{:go/pos {:op-pos [453 16]}} (< ^{:go/pos {:name-pos [453 14]}} i ^{:go/pos {:name-pos [453 18]}} nparams) ^{:go/pos {:tok-pos [453 28]}} (inc! ^{:go/pos {:name-pos [453 27]}} i)
+                  ^{:go/pos {:if [454 3] :lbrace [454 21] :rbrace [456 3]}} (when ^{:go/apos {2 [454 17]} :go/pos {:op-pos [454 14]}} (== ^{:go/pos {:lbrack [454 10] :rbrack [454 12]}} (aget ^{:go/pos {:name-pos [454 6]}} fast ^{:go/pos {:name-pos [454 11]}} i) nil)
+                    ^{:go/pos {:tok-pos [455 12]}} (set! ^{:go/pos {:name-pos [455 4]}} missing ^{:go/pos {:lparen [455 20] :rparen [455 49]}} (^{:go/pos {:name-pos [455 14]}} append ^{:go/pos {:name-pos [455 21]}} missing ^{:go/apos {1 [455 30] 3 [455 46]} :go/ops [[455 33] [455 45]] :go/pos {:op-pos [455 45]}} (+ "'" ^{:go/pos {:lbrack [455 42] :rbrack [455 44]}} (aget ^{:go/pos {:dot [455 35] :name-pos [455 36]}} (.-Locals ^{:go/pos {:name-pos [455 34]}} c) ^{:go/pos {:name-pos [455 43]}} i) "'")))))
+
+
+                ^{:go/pos {:if [458 2] :lbrace [458 22] :rbrace [460 2]}} (when ^{:go/apos {2 [458 20]} :go/pos {:op-pos [458 18]}} (> ^{:go/pos {:lparen [458 8] :rparen [458 16]}} (^{:go/pos {:name-pos [458 5]}} len ^{:go/pos {:name-pos [458 9]}} missing) 0)
+                  ^{:go/pos {:return [459 3]}} (return ^{:go/apos {2 [459 32]} :go/pos {:lparen [459 16] :rparen [459 146]}} (^{:go/pos {:name-pos [459 10]}} Raisef ^{:go/pos {:name-pos [459 17]}} TypeErrorType "%s() missing %d required positional argument%s: %s" ^{:go/pos {:name-pos [459 86]}} name ^{:go/pos {:lparen [459 95] :rparen [459 103]}} (^{:go/pos {:name-pos [459 92]}} len ^{:go/pos {:name-pos [459 96]}} missing) ^{:go/pos {:lparen [459 112] :rparen [459 125]}} (^{:go/pos {:name-pos [459 106]}} plural ^{:go/pos {:lparen [459 116] :rparen [459 124]}} (^{:go/pos {:name-pos [459 113]}} len ^{:go/pos {:name-pos [459 117]}} missing)) ^{:go/pos {:lparen [459 137] :rparen [459 145]}} (^{:go/pos {:name-pos [459 128]}} joinNames ^{:go/pos {:name-pos [459 138]}} missing))))
+
+                ^{:go/apos {2 [461 12]} :go/pos {:tok-pos [461 10]}} (set! ^{:go/pos {:name-pos [461 2]}} missing nil)
+                ^{:go/pos {:for [462 2] :lbrace [462 46] :rbrace [469 2]}} (for [^{:go/pos {:name-pos [462 6] :tok-pos [462 8]}} i ^{:go/pos {:name-pos [462 11]}} nparams] ^{:go/pos {:op-pos [462 22]}} (< ^{:go/pos {:name-pos [462 20]}} i ^{:go/pos {:op-pos [462 31]}} (+ ^{:go/pos {:name-pos [462 24]}} nparams ^{:go/pos {:dot [462 33] :name-pos [462 34]}} (.-KwOnly ^{:go/pos {:name-pos [462 32]}} c))) ^{:go/pos {:tok-pos [462 43]}} (inc! ^{:go/pos {:name-pos [462 42]}} i)
+                  ^{:go/pos {:if [463 3] :lbrace [463 45] :rbrace [465 3]}} (when ^{:go/pos {:op-pos [463 21]}} (and ^{:go/apos {2 [463 17]} :go/pos {:op-pos [463 14]}} (== ^{:go/pos {:lbrack [463 10] :rbrack [463 12]}} (aget ^{:go/pos {:name-pos [463 6]}} fast ^{:go/pos {:name-pos [463 11]}} i) nil) ^{:go/apos {2 [463 41]} :go/pos {:op-pos [463 38]}} (!= ^{:go/pos {:dot [463 26] :name-pos [463 27]}} (.-KwDefaults ^{:go/pos {:name-pos [463 24]}} fn) nil))
+                    ^{:go/pos {:lbrack [464 8] :rbrack [464 10] :tok-pos [464 12]}} (aset ^{:go/pos {:name-pos [464 4]}} fast ^{:go/pos {:name-pos [464 9]}} i ^{:go/pos {:dot [464 27] :lparen [464 34] :name-pos [464 28] :rparen [464 46]}} (.GetStr ^{:go/pos {:dot [464 16] :name-pos [464 17]}} (.-KwDefaults ^{:go/pos {:name-pos [464 14]}} fn) ^{:go/pos {:lbrack [464 43] :rbrack [464 45]}} (aget ^{:go/pos {:dot [464 36] :name-pos [464 37]}} (.-Locals ^{:go/pos {:name-pos [464 35]}} c) ^{:go/pos {:name-pos [464 44]}} i))))
+
+                  ^{:go/pos {:if [466 3] :lbrace [466 21] :rbrace [468 3]}} (when ^{:go/apos {2 [466 17]} :go/pos {:op-pos [466 14]}} (== ^{:go/pos {:lbrack [466 10] :rbrack [466 12]}} (aget ^{:go/pos {:name-pos [466 6]}} fast ^{:go/pos {:name-pos [466 11]}} i) nil)
+                    ^{:go/pos {:tok-pos [467 12]}} (set! ^{:go/pos {:name-pos [467 4]}} missing ^{:go/pos {:lparen [467 20] :rparen [467 49]}} (^{:go/pos {:name-pos [467 14]}} append ^{:go/pos {:name-pos [467 21]}} missing ^{:go/apos {1 [467 30] 3 [467 46]} :go/ops [[467 33] [467 45]] :go/pos {:op-pos [467 45]}} (+ "'" ^{:go/pos {:lbrack [467 42] :rbrack [467 44]}} (aget ^{:go/pos {:dot [467 35] :name-pos [467 36]}} (.-Locals ^{:go/pos {:name-pos [467 34]}} c) ^{:go/pos {:name-pos [467 43]}} i) "'")))))
+
+
+                ^{:go/pos {:if [470 2] :lbrace [470 22] :rbrace [472 2]}} (when ^{:go/apos {2 [470 20]} :go/pos {:op-pos [470 18]}} (> ^{:go/pos {:lparen [470 8] :rparen [470 16]}} (^{:go/pos {:name-pos [470 5]}} len ^{:go/pos {:name-pos [470 9]}} missing) 0)
+                  ^{:go/pos {:return [471 3]}} (return ^{:go/apos {2 [471 32]} :go/pos {:lparen [471 16] :rparen [471 148]}} (^{:go/pos {:name-pos [471 10]}} Raisef ^{:go/pos {:name-pos [471 17]}} TypeErrorType "%s() missing %d required keyword-only argument%s: %s" ^{:go/pos {:name-pos [471 88]}} name ^{:go/pos {:lparen [471 97] :rparen [471 105]}} (^{:go/pos {:name-pos [471 94]}} len ^{:go/pos {:name-pos [471 98]}} missing) ^{:go/pos {:lparen [471 114] :rparen [471 127]}} (^{:go/pos {:name-pos [471 108]}} plural ^{:go/pos {:lparen [471 118] :rparen [471 126]}} (^{:go/pos {:name-pos [471 115]}} len ^{:go/pos {:name-pos [471 119]}} missing)) ^{:go/pos {:lparen [471 139] :rparen [471 147]}} (^{:go/pos {:name-pos [471 130]}} joinNames ^{:go/pos {:name-pos [471 140]}} missing))))
+
+                nil))))))))
+
+
+
+^{:go/pos {:doc [476 1] :func [477 1] :lbrace [477 36] :rbrace [485 1] :return [484 2]}} (go/func ^{:go/pos {:name-pos [477 6]}} joinNames "joinNames is CPython's list of names: 'a', 'a' and 'b', 'a', 'b', and 'c'.\n" ^{:tag ^{:go/pos {:name-pos [477 29]}} string :go/pos {:closing [477 27] :opening [477 15]}} [^{:tag ^{:go/pos {:lbrack [477 19]}} (slice ^{:go/pos {:name-pos [477 21]}} string) :go/pos {:name-pos [477 16]}} ns]
+  ^{:go/pos {:lbrace [478 17] :rbrace [483 2] :switch [478 2]}} (switch ^{:go/pos {:lparen [478 12] :rparen [478 15]}} (^{:go/pos {:name-pos [478 9]}} len ^{:go/pos {:name-pos [478 13]}} ns)
+    ^{:go/pos {:case [479 2] :colon [479 8]}} (case ^{:go/apos {0 [479 7]}} [1]
+      ^{:go/pos {:return [480 3]}} (return ^{:go/apos {2 [480 13]} :go/pos {:lbrack [480 12] :rbrack [480 14]}} (aget ^{:go/pos {:name-pos [480 10]}} ns 0)))
+    ^{:go/pos {:case [481 2] :colon [481 8]}} (case ^{:go/apos {0 [481 7]}} [2]
+      ^{:go/pos {:return [482 3]}} (return ^{:go/apos {2 [482 18]} :go/ops [[482 16] [482 26]] :go/pos {:op-pos [482 26]}} (+ ^{:go/apos {2 [482 13]} :go/pos {:lbrack [482 12] :rbrack [482 14]}} (aget ^{:go/pos {:name-pos [482 10]}} ns 0) " and " ^{:go/apos {2 [482 31]} :go/pos {:lbrack [482 30] :rbrack [482 32]}} (aget ^{:go/pos {:name-pos [482 28]}} ns 1)))))
+
+  ^{:go/apos {2 [484 46]} :go/ops [[484 44] [484 55]] :go/pos {:op-pos [484 55]}} (+ ^{:go/apos {2 [484 38]} :go/pos {:lparen [484 21] :rparen [484 42]}} (^{:go/pos {:dot [484 16] :name-pos [484 17] :x-pos [484 9]}} strings/Join ^{:go/pos {:lbrack [484 24] :rbrack [484 35]}} (subslice ^{:go/pos {:name-pos [484 22]}} ns _ ^{:go/apos {2 [484 34]} :go/pos {:op-pos [484 33]}} (- ^{:go/pos {:lparen [484 29] :rparen [484 32]}} (^{:go/pos {:name-pos [484 26]}} len ^{:go/pos {:name-pos [484 30]}} ns) 1)) ", ") ", and " ^{:go/pos {:lbrack [484 59] :rbrack [484 69]}} (aget ^{:go/pos {:name-pos [484 57]}} ns ^{:go/apos {2 [484 68]} :go/pos {:op-pos [484 67]}} (- ^{:go/pos {:lparen [484 63] :rparen [484 66]}} (^{:go/pos {:name-pos [484 60]}} len ^{:go/pos {:name-pos [484 64]}} ns) 1))))
+
+
+^{:go/apos {4 [491 9]} :go/pos {:func [487 1] :lbrace [487 27] :rbrace [492 1] :return [491 2]}} (go/func ^{:go/pos {:name-pos [487 6]}} plural ^{:tag ^{:go/pos {:name-pos [487 20]}} string :go/pos {:closing [487 18] :opening [487 12]}} [^{:tag ^{:go/pos {:name-pos [487 15]}} int :go/pos {:name-pos [487 13]}} n]
+  ^{:go/pos {:if [488 2] :lbrace [488 12] :rbrace [490 2]}} (when ^{:go/apos {2 [488 10]} :go/pos {:op-pos [488 7]}} (== ^{:go/pos {:name-pos [488 5]}} n 1)
+    ^{:go/apos {1 [489 10]} :go/pos {:return [489 3]}} (return ""))
+
+  "s")
+
+
+^{:go/apos {4 [498 9]} :go/pos {:func [494 1] :lbrace [494 28] :rbrace [499 1] :return [498 2]}} (go/func ^{:go/pos {:name-pos [494 6]}} wasWere ^{:tag ^{:go/pos {:name-pos [494 21]}} string :go/pos {:closing [494 19] :opening [494 13]}} [^{:tag ^{:go/pos {:name-pos [494 16]}} int :go/pos {:name-pos [494 14]}} n]
+  ^{:go/pos {:if [495 2] :lbrace [495 12] :rbrace [497 2]}} (when ^{:go/apos {2 [495 10]} :go/pos {:op-pos [495 7]}} (== ^{:go/pos {:name-pos [495 5]}} n 1)
+    ^{:go/apos {1 [496 10]} :go/pos {:return [496 3]}} (return "was"))
+
+  "were")
+
+
+
+
+^{:go/pos {:doc [501 1] :tok-pos [503 1]}} (go/var ^{:tag ^{:go/pos {:func [503 22]}} (func ^{:go/pos {:closing [503 33] :opening [503 26]}} [^{:go/pos {:star [503 27]}} (* ^{:go/pos {:name-pos [503 28]}} Frame)] [^{:go/pos {:name-pos [503 35]}} Object]) :doc "newGeneratorHook makes the generator, coroutine or async generator object of a call's frame (its\ncode flagged :generator or :coroutine): PY5d's gen.go sets it.\n" :go/pos {:name-pos [503 5]}} newGeneratorHook)
+
+
+^{:go/pos {:doc [505 1] :func [506 1] :lbrace [506 92] :rbrace [519 1] :return [518 2]}} (go/method ^{:go/pos {:name-pos [506 18]}} callFunction "callFunction calls a Python function from Go: a frame run by a nested loop to its return.\n" ^{:go/pos {:closing [506 74] :opening [506 30] :recv-closing [506 16] :recv-opening [506 6]}} [^{:tag ^{:go/pos {:star [506 9]}} (* ^{:go/pos {:name-pos [506 10]}} Thread) :go/pos {:name-pos [506 7]}} t ^{:tag ^{:go/pos {:star [506 34]}} (* ^{:go/pos {:name-pos [506 35]}} Function) :go/pos {:name-pos [506 31]}} fn ^{:tag ^{:go/pos {:lbrack [506 50]}} (slice ^{:go/pos {:name-pos [506 52]}} Object) :go/pos {:name-pos [506 45]}} args ^{:tag ^{:go/pos {:lbrack [506 68]}} (slice ^{:go/pos {:star [506 70]}} (* ^{:go/pos {:name-pos [506 71]}} Str)) :go/pos {:name-pos [506 60]}} kwnames] :results ^{:go/pos {:closing [506 90] :opening [506 76]}} [^{:go/pos {:name-pos [506 77]}} Object ^{:go/pos {:name-pos [506 85]}} error]
+  ^{:go/pos {:if [507 2] :lbrace [507 26] :rbrace [509 2]}} (when ^{:go/apos {2 [507 22]} :go/pos {:op-pos [507 19]}} (!= ^{:go/pos {:dot [507 7] :name-pos [507 8]}} (.-Vectorcall ^{:go/pos {:name-pos [507 5]}} fn) nil)
+    ^{:go/pos {:return [508 3]}} (return ^{:go/pos {:lparen [508 23] :rparen [508 41]}} (^{:go/pos {:dot [508 12] :name-pos [508 13]}} (.-Vectorcall ^{:go/pos {:name-pos [508 10]}} fn) ^{:go/pos {:name-pos [508 24]}} fn ^{:go/pos {:name-pos [508 28]}} args ^{:go/pos {:name-pos [508 34]}} kwnames)))
+
+  (let [^{:go/pos {:tok-pos [510 9]}} (values ^{:go/pos {:name-pos [510 2]}} f ^{:go/pos {:name-pos [510 5]}} err) ^{:go/pos {:dot [510 13] :lparen [510 22] :name-pos [510 14] :rparen [510 40]}} (.newFrame ^{:go/pos {:name-pos [510 12]}} t ^{:go/pos {:name-pos [510 23]}} fn ^{:go/pos {:name-pos [510 27]}} args ^{:go/pos {:name-pos [510 33]}} kwnames)]
+    ^{:go/pos {:if [511 2] :lbrace [511 16] :rbrace [513 2]}} (when ^{:go/apos {2 [511 12]} :go/pos {:op-pos [511 9]}} (!= ^{:go/pos {:name-pos [511 5]}} err nil)
+      ^{:go/apos {1 [512 10]} :go/pos {:return [512 3]}} (return nil ^{:go/pos {:name-pos [512 15]}} err))
+
+    ^{:go/pos {:if [514 2] :lbrace [514 81] :rbrace [516 2]}} (when ^{:go/pos {:op-pos [514 54]}} (and ^{:go/apos {2 [514 52]} :go/pos {:op-pos [514 49]}} (!= ^{:go/pos {:op-pos [514 18]}} (bit-and ^{:go/pos {:dot [514 12] :name-pos [514 13]}} (.-Flags ^{:go/pos {:dot [514 7] :name-pos [514 8]}} (.-Code ^{:go/pos {:name-pos [514 5]}} fn)) ^{:go/parens [[[514 19] [514 47]]] :go/pos {:op-pos [514 33]}} (bit-or ^{:go/pos {:name-pos [514 20]}} CodeGenerator ^{:go/pos {:name-pos [514 34]}} CodeCoroutine)) 0) ^{:go/apos {2 [514 77]} :go/pos {:op-pos [514 74]}} (!= ^{:go/pos {:name-pos [514 57]}} newGeneratorHook nil))
+      ^{:go/apos {2 [515 31]} :go/pos {:return [515 3]}} (return ^{:go/pos {:lparen [515 26] :rparen [515 28]}} (^{:go/pos {:name-pos [515 10]}} newGeneratorHook ^{:go/pos {:name-pos [515 27]}} f) nil))
+
+    ^{:go/apos {2 [517 12]} :go/pos {:tok-pos [517 10]}} (set! ^{:go/pos {:dot [517 3] :name-pos [517 4]}} (.-entry ^{:go/pos {:name-pos [517 2]}} f) true)
+    ^{:go/pos {:dot [518 10] :lparen [518 14] :name-pos [518 11] :rparen [518 16]}} (.run ^{:go/pos {:name-pos [518 9]}} t ^{:go/pos {:name-pos [518 15]}} f)))

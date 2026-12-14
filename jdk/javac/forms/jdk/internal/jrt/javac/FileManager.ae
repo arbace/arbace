@@ -1,0 +1,584 @@
+;; Converted from overlay/jdk/javac/jdk.compiler/jdk/internal/jrt/javac/FileManager.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.jrt.javac)
+
+(import '(com.sun.tools.javac.api ClientCodeWrapper$Trusted)
+        '(com.sun.tools.javac.file ArbaceFileObject BaseFileManager)
+        '(com.sun.tools.javac.main Option)
+        '(java.io ByteArrayInputStream
+                  ByteArrayOutputStream
+                  File
+                  FileInputStream
+                  FileNotFoundException
+                  FileOutputStream
+                  IOException
+                  InputStream
+                  OutputStream
+                  OutputStreamWriter
+                  Writer)
+        '(java.net URI)
+        '(java.util ArrayList
+                    Arrays
+                    Collections
+                    Enumeration
+                    Iterator
+                    LinkedHashMap
+                    LinkedHashSet
+                    List
+                    Locale
+                    Map
+                    Objects
+                    ServiceLoader
+                    Set)
+        '(java.util.zip ZipEntry ZipFile)
+        '(javax.tools FileObject
+                      JavaFileManager$Location
+                      JavaFileObject
+                      JavaFileObject$Kind
+                      StandardLocation))
+
+(defclass ^:public ^{ClientCodeWrapper$Trusted true} FileManager
+  :extends BaseFileManager
+
+  (defclass ^:public ^:static ^:final ^{ClientCodeWrapper$Trusted true} Obj
+    :extends ArbaceFileObject
+
+    (field ^:final ^File file)
+
+    (field ^:final ^String path)
+
+    (field ^:final ^String binaryName)
+
+    (field ^:final ^JavaFileObject$Kind kind)
+
+    (constructor [this ^BaseFileManager fm ^File file ^JavaFileObject$Kind kind ^String binaryName]
+      (super. fm (.normalize (.toPath (.getAbsoluteFile file))))
+      (set! (.-file this) file)
+      (set! (.-path this) (.getAbsolutePath file))
+      (set! (.-binaryName this) binaryName)
+      (set! (.-kind this) kind))
+
+    (method ^:protected binaryName ^String [this] binaryName)
+
+    (method ^:protected content :throws [IOException] ^byte/1 [this]
+      (FileManager/bytes file))
+
+    (method ^:public getCharContent :throws [IOException] ^CharSequence [this
+                                                                         ^boolean ignoreEncodingErrors]
+      (when (identical? kind JavaFileObject$Kind/SOURCE)
+        (when-instance [^FileManager fm (.-fileManager this)] (set! (.-sourceRead fm) true)))
+      (.getCharContent super ignoreEncodingErrors))
+
+    (method ^:public getName ^String [this] (.getPath file))
+
+    (method ^:public getKind ^JavaFileObject$Kind [this] kind)
+
+    (method ^:public toUri ^URI [this] (.toURI (.getAbsoluteFile file)))
+
+    (method ^:public openInputStream :throws [IOException] ^InputStream [this]
+      (FileInputStream. file))
+
+    (method ^:public openOutputStream :throws [IOException] ^OutputStream [this]
+      (.flushCache (.-fileManager this) this)
+      (let [dir (.getParentFile file)]
+        (when (and (and (and (some? dir) (not (.isDirectory dir))) (not (.mkdirs dir)))
+                   (not (.isDirectory dir)))
+          (throw (IOException. (java-str "cannot create the directory " dir))))
+        (FileOutputStream. file)))
+
+    (method ^:public openWriter :throws [IOException] ^Writer [this]
+      (OutputStreamWriter. (.openOutputStream this)))
+
+    (method ^:public getLastModified ^long [this] (.lastModified file))
+
+    (method ^:public delete ^boolean [this] (.delete file))
+
+    (method ^:public toString ^String [this] (.getPath file)))
+
+  (defclass ^:public ^:static ^:final ^{ClientCodeWrapper$Trusted true} JarObj
+    :extends ArbaceFileObject
+
+    (field ^:final ^File jar)
+
+    (field ^:final ^String entry)
+
+    (field ^:final ^String binaryName)
+
+    (field ^:final ^JavaFileObject$Kind kind)
+
+    (constructor [this ^BaseFileManager fm ^File jar ^String entry ^JavaFileObject$Kind kind
+                  ^String binaryName]
+      (super. fm (.normalize (.toPath (File. (.getAbsoluteFile jar) entry))))
+      (set! (.-jar this) jar)
+      (set! (.-entry this) entry)
+      (set! (.-binaryName this) binaryName)
+      (set! (.-kind this) kind))
+
+    (method ^:protected binaryName ^String [this] binaryName)
+
+    (method ^:protected content :throws [IOException] ^byte/1 [this]
+      (with-resources [^:final z (ZipFile. jar)]
+        (let [e (.getEntry z entry)]
+          (when (nil? e) (throw (FileNotFoundException. (java-str jar "(" entry ")"))))
+          (with-resources [^:final in (.getInputStream z e)] (.readAllBytes in)))))
+
+    (method ^:public getName ^String [this]
+      (java-str (.getPath jar) "(" entry ")"))
+
+    (method ^:public getKind ^JavaFileObject$Kind [this] kind)
+
+    (method ^:public toUri ^URI [this]
+      (URI/create (java-str "jar:" (.toURI (.getAbsoluteFile jar)) "!/" entry)))
+
+    (method ^:public openInputStream :throws [IOException] ^InputStream [this]
+      (ByteArrayInputStream. (.content this)))
+
+    (method ^:public openOutputStream :throws [IOException] ^OutputStream [this]
+      (throw (UnsupportedOperationException. (java-str "a jar's entry is read only: " this))))
+
+    (method ^:public openWriter :throws [IOException] ^Writer [this]
+      (throw (UnsupportedOperationException. (java-str "a jar's entry is read only: " this))))
+
+    (method ^:public getLastModified ^long [this]
+      (try
+        (with-resources [^:final z (ZipFile. jar)]
+          (let [e (.getEntry z entry)] (if (nil? e) 0 (.getTime e))))
+        (catch IOException x 0)))
+
+    (method ^:public delete ^boolean [this] false)
+
+    (method ^:public toString ^String [this] (.getName this)))
+
+  (method ^:static isArchive ^boolean [^File r]
+    (let [n (.toLowerCase (.getName r) Locale/ROOT)]
+      (and (.isFile r) (or (.endsWith n ".jar") (.endsWith n ".zip")))))
+
+  (method listJar ^void [this ^File jar ^String pkg ^{:tag (Set JavaFileObject$Kind)} kinds
+                         ^boolean recurse ^{:tag (List JavaFileObject)} out]
+    (let [^String dir (if (.isEmpty pkg) "" (java-str (.replace pkg \. \/) "/"))
+          ^{:tag (List String)} names (^:diamond ArrayList.)]
+      (try
+        (with-resources [^:final z (ZipFile. jar)]
+          (let [^{:tag (Enumeration (? extends ZipEntry))} es (.entries z)]
+            (while (.hasMoreElements es)
+              (let [e (cast ZipEntry (.nextElement es))
+                    n (.getName e)]
+                (when-not (or (.isDirectory e) (not (.startsWith n dir)))
+                  (let [rest (.substring n (.length dir))]
+                    (when-not (and (not recurse) (>= (.indexOf rest \/) 0)) (.add names n))))))))
+        (catch IOException x (return)))
+      (Collections/sort names)
+      (for-each [^String n names]
+        (for-each [^JavaFileObject$Kind k kinds]
+          (when (and (not (identical? k JavaFileObject$Kind/OTHER)) (.endsWith n (.-extension k)))
+            (let [bn (.replace (.substring n
+                                           0
+                                           (unchecked-subtract-int
+                                             (.length n)
+                                             (.length (.-extension k))))
+                               \/
+                               \.)]
+              (.add out (JarObj. this jar n k bn))
+              (break)))))))
+
+  (method findJar ^JarObj [this ^File jar ^String relative ^JavaFileObject$Kind kind
+                           ^String binaryName]
+    (try
+      (with-resources [^:final z (ZipFile. jar)]
+        (let [e (.getEntry z relative)]
+          (when-not (or (nil? e) (.isDirectory e)) (JarObj. this jar relative kind binaryName))))
+      (catch IOException x nil)))
+
+  (defclass ^:static ^:final ModuleLoc
+    :implements [JavaFileManager$Location]
+
+    (field ^:final ^JavaFileManager$Location outer)
+
+    (field ^:final ^String module)
+
+    (field ^:final ^{:tag (List File)} dirs)
+
+    (constructor [this ^JavaFileManager$Location outer ^String module ^{:tag (List File)} dirs]
+      (set! (.-outer this) outer)
+      (set! (.-module this) module)
+      (set! (.-dirs this) dirs))
+
+    (method ^:public getName ^String [this]
+      (java-str (.getName outer) "[" module "]"))
+
+    (method ^:public isOutputLocation ^boolean [this]
+      (.isOutputLocation outer))
+
+    (method ^:public isModuleOrientedLocation ^boolean [this] false)
+
+    (method ^:public toString ^String [this] (.getName this)))
+
+  (method ^:static bytes :throws [IOException] ^byte/1 [^File f]
+    (with-resources [^:final ^InputStream in (FileInputStream. f)]
+      (let [out (ByteArrayOutputStream.)
+            buf (new byte/1 65536)
+            ^:mutable ^int n 0]
+        (while (> (set! n (.read in buf)) 0) (.write out buf 0 n))
+        (.toByteArray out))))
+
+  (field ^{:tag (List File)} sourcePath)
+
+  (field ^{:tag (List File)} classPath)
+
+  (field ^File classOutput)
+
+  (field ^:final ^{:tag (Map String ModuleLoc)} system (^:diamond LinkedHashMap.))
+
+  (field ^:final ^{:tag (Map String ModuleLoc)} patches (^:diamond LinkedHashMap.))
+
+  (field ^:final ^{:tag (Map String ModuleLoc)} sourceModules (^:diamond LinkedHashMap.))
+
+  (field ^:final ^{:tag (Map String ModuleLoc)} outputModules (^:diamond LinkedHashMap.))
+
+  (field ^boolean multiModule)
+
+  (field ^:volatile ^boolean sourceRead)
+
+  (constructor ^:public [this ^{:tag (List File)} sourcePath ^{:tag (List File)} classPath
+                         ^File classOutput]
+    (super. nil)
+    (set! (.-sourcePath this) sourcePath)
+    (set! (.-classPath this) classPath)
+    (set! (.-classOutput this) classOutput))
+
+  (method ^:public addPlatform :throws [IOException] ^void [this ^File platform]
+    (let [fs (.listFiles platform)]
+      (when (nil? fs) (throw (IOException. (java-str "no platform directory " platform))))
+      (ReleasePlatforms/platform platform)
+      (Arrays/sort fs)
+      (for-each [^File d fs]
+        (when (and (.isFile (File. d "module-info.class")) (not (.containsKey system (.getName d))))
+          (.put system
+                (.getName d)
+                (ModuleLoc. StandardLocation/SYSTEM_MODULES (.getName d) (List/of d)))))))
+
+  (method ^:public addPatch ^void [this ^String module ^{:tag (List File)} dirs]
+    (.put patches module (ModuleLoc. StandardLocation/PATCH_MODULE_PATH module dirs)))
+
+  (method ^:public setModuleSourcePath :throws [IOException] ^void [this ^String path]
+    (set! multiModule true)
+    (for-each [^String e (.split path File/pathSeparator)]
+      (let [star (.indexOf e \*)]
+        (when (or (or (or (< star 0) (>= (.indexOf e \* (unchecked-add-int star 1)) 0))
+                      (and
+                        (> star 0)
+                        (not (== (.charAt e (unchecked-subtract-int star 1)) File/separatorChar))))
+                  (and (< (unchecked-add-int star 1) (.length e))
+                       (not (== (.charAt e (unchecked-add-int star 1)) File/separatorChar))))
+          (throw (IOException. (java-str "unsupported --module-source-path entry " e))))
+        (let [parent (File. ^String (if (== star 0) "." (.substring e 0 star)))
+              ^String suffix (if (< (unchecked-add-int star 1) (.length e))
+                                 (.substring e (unchecked-add-int star 2))
+                                 "")
+              ms (.listFiles parent)]
+          (when (some? ms)
+            (Arrays/sort ms)
+            (for-each [^File m ms]
+              (let [^File d (if (.isEmpty suffix) m (File. m suffix))]
+                (when (.isDirectory d)
+                  (let [^:mutable l (cast ModuleLoc (.get sourceModules (.getName m)))]
+                    (when (nil? l)
+                      (set! l
+                            (ModuleLoc. StandardLocation/MODULE_SOURCE_PATH
+                                        (.getName m)
+                                        (^:diamond ArrayList.)))
+                      (.put sourceModules (.getName m) l))
+                    (.add (.-dirs l) d))))))))))
+
+  (method outputModule ^ModuleLoc [this ^String module]
+    (let [^:mutable l (cast ModuleLoc (.get outputModules module))]
+      (when (and (nil? l) (some? classOutput))
+        (set!
+          l
+          (ModuleLoc. StandardLocation/CLASS_OUTPUT module (List/of (File. classOutput module))))
+        (.put outputModules module l))
+      l))
+
+  (method outputDir ^File [this ^JavaFileManager$Location location]
+    (if (and (and (identical? location StandardLocation/CLASS_OUTPUT) (some? classOutput))
+             (not multiModule))
+        classOutput
+        (do
+          (when-instance [^ModuleLoc m location]
+            (when (identical? (.-outer m) StandardLocation/CLASS_OUTPUT)
+              (return (cast File (.get (.-dirs m) 0)))))
+          nil)))
+
+  (method ^:public source ^Obj [this ^File f]
+    (Obj. this f JavaFileObject$Kind/SOURCE nil))
+
+  (method dirs ^{:tag (List File)} [this ^JavaFileManager$Location location]
+    (if-instance [^ModuleLoc m location]
+      (.-dirs m)
+      (cond
+        (identical? location StandardLocation/SOURCE_PATH)
+          (if (nil? sourcePath) (List/of) sourcePath)
+        (identical? location StandardLocation/CLASS_PATH) classPath
+        (identical? location StandardLocation/CLASS_OUTPUT)
+          (if (or (nil? classOutput) multiModule) (List/of) (List/of classOutput))
+        (identical? location StandardLocation/PLATFORM_CLASS_PATH)
+          (let [^{:tag (List File)} ds (^:diamond ArrayList.)]
+            (for-each [^ModuleLoc m (.values system)] (.addAll ds (.-dirs m)))
+            ds)
+        :else (List/of))))
+
+  (method listDir ^void [this ^File root ^String pkg ^{:tag (Set JavaFileObject$Kind)} kinds
+                         ^boolean recurse ^{:tag (List JavaFileObject)} out]
+    (let [^File dir (if (.isEmpty pkg) root (File. root (.replace pkg \. \/)))
+          fs (.listFiles dir)]
+      (when (some? fs)
+        (Arrays/sort fs)
+        (for-each [^File f fs]
+          (let [n (.getName f)]
+            (if (.isDirectory f)
+                (when recurse
+                  (.listDir this
+                            root
+                            ^String (if (.isEmpty pkg) n (java-str pkg "." n))
+                            kinds
+                            true
+                            out))
+                (for-each [^JavaFileObject$Kind k kinds]
+                  (when (and (not (identical? k JavaFileObject$Kind/OTHER))
+                             (.endsWith n (.-extension k)))
+                    (let [simple (.substring n
+                                             0
+                                             (unchecked-subtract-int
+                                               (.length n)
+                                               (.length (.-extension k))))]
+                      (.add out
+                            (Obj. this
+                                  f
+                                  k
+                                  ^String (if (.isEmpty pkg) simple (java-str pkg "." simple))))
+                      (break))))))))))
+
+  (defclass ^:static ^:final DirLoader
+    :extends ClassLoader
+
+    (field ^:private ^:final ^{:tag (List File)} roots)
+
+    (constructor [this ^{:tag (List File)} roots ^ClassLoader parent]
+      (super. parent)
+      (set! (.-roots this) roots))
+
+    (method ^:protected findClass :throws [ClassNotFoundException] ^{:tag (Class ?)} [this
+                                                                                      ^String name]
+      (let [rel (java-str (.replace name \. \/) ".class")]
+        (for-each [^File r roots]
+          (let [f (File. r rel)]
+            (when (.isFile f)
+              (let [^:mutable ^byte/1 b nil]
+                (try
+                  (set! b (FileManager/bytes f))
+                  (catch IOException e (throw (ClassNotFoundException. name e))))
+                (return (.defineClass this name b 0 (alength b)))))))
+        (throw (ClassNotFoundException. name)))))
+
+  (method ^:public getClassLoader ^ClassLoader [this ^JavaFileManager$Location location]
+    (DirLoader. (.dirs this location) (ClassLoader/getSystemClassLoader)))
+
+  (method ^:public getServiceLoader :type-params [S] :throws [IOException] ^{:tag (ServiceLoader S)} [this
+                                                                                                      ^JavaFileManager$Location location
+                                                                                                      ^{:tag (Class S)} service]
+    (Objects/requireNonNull location)
+    (Objects/requireNonNull service)
+    (when (.isModuleOrientedLocation location)
+      (throw (UnsupportedOperationException.
+               "a module-oriented location's service loader (no module layers)")))
+    (ServiceLoader/load service (.getClassLoader this location)))
+
+  (method ^:public list ^{:tag (Iterable JavaFileObject)} [this ^JavaFileManager$Location location
+                                                           ^String packageName
+                                                           ^{:tag (Set JavaFileObject$Kind)} kinds
+                                                           ^boolean recurse]
+    (let [^{:tag (List JavaFileObject)} out (^:diamond ArrayList.)]
+      (for-each [^File r (.dirs this location)]
+        (if (FileManager/isArchive r)
+            (.listJar this r packageName kinds recurse out)
+            (.listDir this r packageName kinds recurse out)))
+      out))
+
+  (method ^:public inferBinaryName ^String [this ^JavaFileManager$Location location
+                                            ^JavaFileObject file]
+    (if-instance [^Obj o file] (.-binaryName o) (when-instance [^JarObj j file] (.-binaryName j))))
+
+  (method ^:public isSameFile ^boolean [this ^FileObject a ^FileObject b]
+    (when-instance [^Obj x a] (when-instance [^Obj y b] (return (.equals (.-path x) (.-path y)))))
+    (when-instance [^JarObj x a]
+      (when-instance [^JarObj y b]
+        (return (and (.equals (.getAbsolutePath (.-jar x)) (.getAbsolutePath (.-jar y)))
+                     (.equals (.-entry x) (.-entry y))))))
+    (identical? a b))
+
+  (method ^:public handleOption ^boolean [this ^String current ^{:tag (Iterator String)} remaining]
+    (if (not (.equals current "-encoding"))
+        false
+        (do
+          (when-not (.hasNext remaining)
+            (throw (IllegalArgumentException. (java-str "error: " current " requires an argument"))))
+          (.handleOption this Option/ENCODING (cast String (.next remaining))))))
+
+  (method ^:public hasLocation ^boolean [this ^JavaFileManager$Location location]
+    (cond
+      (instance? ModuleLoc location) true
+      (identical? location StandardLocation/SOURCE_PATH) (some? sourcePath)
+      (identical? location StandardLocation/CLASS_PATH) true
+      (identical? location StandardLocation/CLASS_OUTPUT) (some? classOutput)
+      (identical? location StandardLocation/SYSTEM_MODULES) (not (.isEmpty system))
+      (identical? location StandardLocation/PATCH_MODULE_PATH) (not (.isEmpty patches))
+      (identical? location StandardLocation/MODULE_SOURCE_PATH) multiModule
+      (identical? location StandardLocation/PLATFORM_CLASS_PATH) (not (.isEmpty system))
+      :else false))
+
+  (method find ^File [this ^JavaFileManager$Location location ^String relative]
+    (for-each [^File r (.dirs this location)]
+      (let [f (File. r relative)] (when (.isFile f) (return f))))
+    nil)
+
+  (method ^:public getJavaFileForInput ^JavaFileObject [this ^JavaFileManager$Location location
+                                                        ^String className ^JavaFileObject$Kind kind]
+    (let [rel (java-str (.replace className \. \/) (.-extension kind))]
+      (for-each [^File r (.dirs this location)]
+        (if (FileManager/isArchive r)
+            (let [j (.findJar this r rel kind className)] (when (some? j) (return j)))
+            (let [f (File. r rel)] (when (.isFile f) (return (Obj. this f kind className))))))
+      nil))
+
+  (method ^:static besideSibling ^File [^String className ^JavaFileObject$Kind kind
+                                        ^FileObject sibling]
+    (let [base (java-str (.substring className (unchecked-add-int (.lastIndexOf className \.) 1))
+                         (.-extension kind))]
+      (if-instance [^Obj o sibling]
+        (File. (.getParentFile (.getAbsoluteFile (.-file o))) base)
+        (File. base))))
+
+  (method ^:public getJavaFileForOutput :throws [IOException] ^JavaFileObject [this
+                                                                               ^JavaFileManager$Location location
+                                                                               ^String className
+                                                                               ^JavaFileObject$Kind kind
+                                                                               ^FileObject sibling]
+    (let [^:mutable dir (.outputDir this (FileManager/sourceOutput location))]
+      (when (and (and (nil? dir) (identical? location StandardLocation/SOURCE_OUTPUT))
+                 (not multiModule))
+        (set! dir (File. ".")))
+      (if (and (and (nil? dir) (identical? location StandardLocation/CLASS_OUTPUT))
+               (not multiModule))
+          (Obj. this (FileManager/besideSibling className kind sibling) kind nil)
+          (do
+            (when (nil? dir)
+              (throw (IOException. (java-str "no output location " location " for " className))))
+            (Obj. this
+                  (File. dir (java-str (.replace className \. \/) (.-extension kind)))
+                  kind
+                  nil)))))
+
+  (method ^:static sourceOutput ^JavaFileManager$Location [^JavaFileManager$Location location]
+    (if (identical? location StandardLocation/SOURCE_OUTPUT) StandardLocation/CLASS_OUTPUT location))
+
+  (method ^:static relative ^String [^String packageName ^String relativeName]
+    (if (.isEmpty packageName)
+        relativeName
+        (java-str (.replace packageName \. \/) "/" relativeName)))
+
+  (method ^:public getFileForInput ^FileObject [this ^JavaFileManager$Location location
+                                                ^String packageName ^String relativeName]
+    (let [f (.find this location (FileManager/relative packageName relativeName))]
+      (when (some? f) ^FileObject (Obj. this f JavaFileObject$Kind/OTHER nil))))
+
+  (method ^:public getFileForOutput :throws [IOException] ^FileObject [this
+                                                                       ^JavaFileManager$Location location
+                                                                       ^String packageName
+                                                                       ^String relativeName
+                                                                       ^FileObject sibling]
+    (let [^:mutable dir (.outputDir this (FileManager/sourceOutput location))]
+      (when (and (and (nil? dir)
+                      (or (identical? location StandardLocation/CLASS_OUTPUT)
+                          (identical? location StandardLocation/SOURCE_OUTPUT)))
+                 (not multiModule))
+        (set! dir (File. ".")))
+      (when (nil? dir)
+        (throw (IOException. (java-str "no output location " location " for " relativeName))))
+      (Obj. this
+            (File. dir (FileManager/relative packageName relativeName))
+            JavaFileObject$Kind/OTHER
+            nil)))
+
+  (method ^:public flush ^void [this])
+
+  (method ^:public close ^void [this])
+
+  (method ^:public isSupportedOption ^int [this ^String option]
+    (if (.equals option "-encoding") 1 -1))
+
+  (method ^:public getLocationForModule ^JavaFileManager$Location [this
+                                                                   ^JavaFileManager$Location location
+                                                                   ^String moduleName]
+    (cond
+      (identical? location StandardLocation/SYSTEM_MODULES)
+        (cast JavaFileManager$Location (.get system moduleName))
+      (identical? location StandardLocation/PATCH_MODULE_PATH)
+        (cast JavaFileManager$Location (.get patches moduleName))
+      (identical? location StandardLocation/MODULE_SOURCE_PATH)
+        (cast JavaFileManager$Location (.get sourceModules moduleName))
+      (and (identical? location StandardLocation/CLASS_OUTPUT) multiModule)
+        (.outputModule this moduleName)))
+
+  (method ^:public getLocationForModule ^JavaFileManager$Location [this
+                                                                   ^JavaFileManager$Location location
+                                                                   ^JavaFileObject fo]
+    (let [^{:tag (Map String ModuleLoc)} ms (cond
+                                              (identical?
+                                                location
+                                                StandardLocation/PATCH_MODULE_PATH)
+                                                patches
+                                              (identical?
+                                                location
+                                                StandardLocation/MODULE_SOURCE_PATH)
+                                                sourceModules
+                                              (and
+                                                (identical? location StandardLocation/CLASS_OUTPUT)
+                                                multiModule)
+                                                outputModules)]
+      (when (some? ms)
+        (for-each [^ModuleLoc m (.values ms)] (when (.contains this m fo) (return m))))
+      nil))
+
+  (method ^:public inferModuleName ^String [this ^JavaFileManager$Location location]
+    (when-instance [^ModuleLoc m location] (.-module m)))
+
+  (method ^:public listLocationsForModules ^{:tag (Iterable (Set JavaFileManager$Location))} [this
+                                                                                              ^JavaFileManager$Location location]
+    (let [^{:tag (Map String ModuleLoc)} ms (cond
+                                              (identical? location StandardLocation/SYSTEM_MODULES)
+                                                system
+                                              (identical?
+                                                location
+                                                StandardLocation/PATCH_MODULE_PATH)
+                                                patches
+                                              (identical?
+                                                location
+                                                StandardLocation/MODULE_SOURCE_PATH)
+                                                sourceModules)]
+      (if (or (nil? ms) (.isEmpty ms))
+          (Collections/emptyList)
+          (Collections/singletonList
+            (^{:type-args [JavaFileManager$Location]} LinkedHashSet. (.values ms))))))
+
+  (method ^:public contains ^boolean [this ^JavaFileManager$Location location ^FileObject fo]
+    (if-instance [^Obj o fo]
+      (do
+        (for-each [^File r (.dirs this location)]
+          (let [p (.getAbsolutePath r)]
+            (when (.startsWith (.-path o)
+                               ^String (if (.endsWith p File/separator)
+                                           p
+                                           (java-str p File/separator)))
+              (return true))))
+        false)
+      false)))

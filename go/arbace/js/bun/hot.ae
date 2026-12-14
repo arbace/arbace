@@ -1,0 +1,169 @@
+(in-ns 'go.arbace.js.bun) ^{:go/comments [[13 1 "// bun --hot FILE (JS11.4; Bun's docs/runtime/watch-mode.mdx). The source files the program imports, node_modules' left out, are"] [14 1 "// watched; when one changes, the modules are dropped (the ES module registry and require.cache, the builtins kept) and the entry"] [15 1 "// runs again in the same process: globalThis, the timers and the connections stay, a server that listens where the run before"] [16 1 "// had one takes its place (Bun.serve: its options reloaded; node:http and node:https: the listener handed on). A change waits"] [17 1 "// for the entry's top-level await. The program neither ends when its loop empties nor on an uncaught error: an error stops its"] [18 1 "// timers, and the next run starts without those of the failed one. The files are looked at, not subscribed to (the sandbox's"] [19 1 "// mounts are plain directories), a change taken once two looks in a row find the same: a file half written is not run."] [23 1 "// hotStamp is what a look at a file compares: its size, its modification time and its inode (an editor may put a new file there)"] [29 1 "// hotState is a --hot program's: its files by host path, with the stamp each was last read at, and the changes one look found"] [30 1 "// (mu's); the run's number, whether a change waits, and the last timer made before the run (the loop's)"] [52 1 "// hotStart begins the watch, before the entry's first run."] [67 1 "// look looks at every file once; true when one differs from what was read, and as it did at the look before."] [89 1 "// hotSee notes a source file as the loader is about to read it."] [105 1 "// hotDue: a change waits and the entry's evaluation has ended."] [117 1 "// hotWait waits for the next completion once the loop is empty: a change, or what the program's peers send. False without --hot."] [129 1 "// hotReload drops what the last run loaded; the entry is run next."] [164 1 "// hotRun is the natives' hotRun(): the run's number under --hot (1 the first), 0 without."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[46 41] [98 28] [135 44]]} (go/file "hot.go" :imports [
+
+
+    ^{:go/apos {1 [4 2]} :go/pos {:lparen [3 8] :rparen [11 1] :tok-pos [3 1]}} [os "os"]
+    ^{:go/apos {1 [5 2]}} [strings "strings"]
+    ^{:go/apos {1 [6 2]}} [sync "sync"]
+    ^{:go/apos {1 [7 2]}} [syscall "syscall"]
+    ^{:go/apos {1 [8 2]}} [time "time"]
+
+    ^{:go/apos {1 [10 2]}} [rt "arbace/js/rt"]])
+
+
+;; bun --hot FILE (JS11.4; Bun's docs/runtime/watch-mode.mdx). The source files the program imports, node_modules' left out, are
+;; watched; when one changes, the modules are dropped (the ES module registry and require.cache, the builtins kept) and the entry
+;; runs again in the same process: globalThis, the timers and the connections stay, a server that listens where the run before
+;; had one takes its place (Bun.serve: its options reloaded; node:http and node:https: the listener handed on). A change waits
+;; for the entry's top-level await. The program neither ends when its loop empties nor on an uncaught error: an error stops its
+;; timers, and the next run starts without those of the failed one. The files are looked at, not subscribed to (the sandbox's
+;; mounts are plain directories), a change taken once two looks in a row find the same: a file half written is not run.
+
+^{:go/pos {:tok-pos [21 1]}} (go/const ^{:val 10000000 :go/pos {:name-pos [21 7]}} hotLook ^{:go/apos {1 [21 17]} :go/pos {:op-pos [21 20]}} (* 10 ^{:go/pos {:dot [21 26] :name-pos [21 27] :x-pos [21 22]}} time/Millisecond))
+
+
+^{:go/pos {:doc [23 1] :tok-pos [24 1]}} (go/type ^{:go/pos {:name-pos [24 6]}} hotStamp "hotStamp is what a look at a file compares: its size, its modification time and its inode (an editor may put a new file there)\n" ^{:go/pos {:lbrace [24 22] :rbrace [27 1] :struct [24 15]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [25 12]}} int64 :go/pos {:name-pos [25 2]}} size ^{:tag ^{:go/pos {:name-pos [25 12]}} int64 :go/pos {:name-pos [25 8]}} mod
+    ^{:tag ^{:go/pos {:name-pos [26 12]}} uint64 :go/pos {:name-pos [26 2]}} ino))
+
+
+
+
+^{:go/pos {:doc [29 1] :tok-pos [31 1]}} (go/type ^{:go/pos {:name-pos [31 6]}} hotState "hotState is a --hot program's: its files by host path, with the stamp each was last read at, and the changes one look found\n(mu's); the run's number, whether a change waits, and the last timer made before the run (the loop's)\n" ^{:go/pos {:lbrace [31 22] :rbrace [38 1] :struct [31 15]}} (struct
+    ^{:tag ^{:go/pos {:dot [32 12] :name-pos [32 13] :x-pos [32 8]}} sync/Mutex :go/pos {:name-pos [32 2]}} mu
+    ^{:tag ^{:go/pos {:map [33 8]}} (map ^{:go/pos {:name-pos [33 12]}} string ^{:go/pos {:name-pos [33 19]}} hotStamp) :go/pos {:name-pos [33 2]}} files
+    ^{:tag ^{:go/pos {:map [34 8]}} (map ^{:go/pos {:name-pos [34 12]}} string ^{:go/pos {:name-pos [34 19]}} hotStamp) :go/pos {:name-pos [34 2]}} seen
+    ^{:tag ^{:go/pos {:name-pos [35 8]}} int :go/pos {:name-pos [35 2]}} run
+    ^{:tag ^{:go/pos {:name-pos [36 8]}} bool :go/pos {:name-pos [36 2]}} due
+    ^{:tag ^{:go/pos {:name-pos [37 8]}} int :go/pos {:name-pos [37 2]}} first))
+
+
+^{:go/pos {:func [40 1] :lbrace [40 45] :rbrace [50 1]}} (go/func ^{:go/pos {:name-pos [40 6]}} hotStampOf ^{:go/pos {:closing [40 26] :opening [40 16]}} [^{:tag ^{:go/pos {:name-pos [40 20]}} string :go/pos {:name-pos [40 17]}} hp] :results ^{:go/pos {:closing [40 43] :opening [40 28]}} [^{:go/pos {:name-pos [40 29]}} hotStamp ^{:go/pos {:name-pos [40 39]}} bool]
+  (let [^{:go/pos {:tok-pos [41 10]}} (values ^{:go/pos {:name-pos [41 2]}} fi ^{:go/pos {:name-pos [41 6]}} err) ^{:go/pos {:lparen [41 20] :rparen [41 23]}} (^{:go/pos {:dot [41 15] :name-pos [41 16] :x-pos [41 13]}} os/Stat ^{:go/pos {:name-pos [41 21]}} hp)]
+    ^{:go/pos {:if [42 2] :lbrace [42 16] :rbrace [44 2]}} (when ^{:go/apos {2 [42 12]} :go/pos {:op-pos [42 9]}} (!= ^{:go/pos {:name-pos [42 5]}} err nil)
+      ^{:go/apos {2 [43 22]} :go/pos {:return [43 3]}} (return ^{:go/pos {:lbrace [43 18] :rbrace [43 19]}} (lit ^{:go/pos {:name-pos [43 10]}} hotStamp) false))
+
+    (let [^{:go/pos {:name-pos [45 2] :tok-pos [45 4]}} s ^{:go/acolon {2 [45 20] 4 [45 36]} :go/apos {2 [45 16] 4 [45 33]} :go/pos {:lbrace [45 15] :rbrace [45 61]}} (lit ^{:go/pos {:name-pos [45 7]}} hotStamp :size ^{:go/pos {:dot [45 24] :lparen [45 29] :name-pos [45 25] :rparen [45 30]}} (.Size ^{:go/pos {:name-pos [45 22]}} fi) :mod ^{:go/pos {:dot [45 50] :lparen [45 59] :name-pos [45 51] :rparen [45 60]}} (.UnixNano ^{:go/pos {:dot [45 40] :lparen [45 48] :name-pos [45 41] :rparen [45 49]}} (.ModTime ^{:go/pos {:name-pos [45 38]}} fi)))]
+      ^{:go/pos {:if [46 2] :lbrace [46 46] :rbrace [48 2]}} (when [^{:go/pos {:tok-pos [46 12]}} (values ^{:go/pos {:name-pos [46 5]}} st ^{:go/pos {:name-pos [46 9]}} ok) ^{:go/pos {:dot [46 23] :lparen [46 24] :rparen [46 40]}} (assert ^{:go/pos {:star [46 25]}} (* ^{:go/pos {:dot [46 33] :name-pos [46 34] :x-pos [46 26]}} syscall/Stat_t) ^{:go/pos {:dot [46 17] :lparen [46 21] :name-pos [46 18] :rparen [46 22]}} (.Sys ^{:go/pos {:name-pos [46 15]}} fi))] ^{:go/pos {:name-pos [46 43]}} ok
+        ^{:go/pos {:tok-pos [47 9]}} (set! ^{:go/pos {:dot [47 4] :name-pos [47 5]}} (.-ino ^{:go/pos {:name-pos [47 3]}} s) ^{:go/pos {:dot [47 13] :name-pos [47 14]}} (.-Ino ^{:go/pos {:name-pos [47 11]}} st)))
+
+      ^{:go/apos {2 [49 12]} :go/pos {:return [49 2]}} (return ^{:go/pos {:name-pos [49 9]}} s true))))
+
+
+
+^{:go/pos {:doc [52 1] :func [53 1] :lbrace [53 27] :rbrace [65 1]}} (go/method ^{:go/pos {:name-pos [53 16]}} hotStart "hotStart begins the watch, before the entry's first run.\n" ^{:go/pos {:closing [53 25] :opening [53 24] :recv-closing [53 14] :recv-opening [53 6]}} [^{:tag ^{:go/pos {:star [53 9]}} (* ^{:go/pos {:name-pos [53 10]}} Host) :go/pos {:name-pos [53 7]}} h]
+  ^{:go/pos {:if [54 2] :lbrace [54 12] :rbrace [56 2]}} (when ^{:go/pos {:op-pos [54 5]}} (not ^{:go/pos {:dot [54 7] :name-pos [54 8]}} (.-Hot ^{:go/pos {:name-pos [54 6]}} h))
+    ^{:go/pos {:return [55 3]}} (return))
+
+  ^{:go/pos {:tok-pos [57 8]}} (set! ^{:go/pos {:dot [57 3] :name-pos [57 4]}} (.-hot ^{:go/pos {:name-pos [57 2]}} h) ^{:go/pos {:op-pos [57 10]}} (addr ^{:go/acolon {2 [57 25] 4 [57 54] 6 [57 82]} :go/apos {2 [57 20] 4 [57 50] 6 [57 79] 7 [57 84]} :go/pos {:lbrace [57 19] :rbrace [57 85]}} (lit ^{:go/pos {:name-pos [57 11]}} hotState :files ^{:go/pos {:lbrace [57 46] :rbrace [57 47]}} (lit ^{:go/pos {:map [57 27]}} (map ^{:go/pos {:name-pos [57 31]}} string ^{:go/pos {:name-pos [57 38]}} hotStamp)) :seen ^{:go/pos {:lbrace [57 75] :rbrace [57 76]}} (lit ^{:go/pos {:map [57 56]}} (map ^{:go/pos {:name-pos [57 60]}} string ^{:go/pos {:name-pos [57 67]}} hotStamp)) :run 1)))
+  ^{:go/pos {:go [58 2]}} (go ^{:go/pos {:lparen [64 3] :rparen [64 4]}} (^{:go/pos {:func [58 5] :lbrace [58 12] :rbrace [64 2]}} (fn ^{:go/pos {:closing [58 10] :opening [58 9]}} []
+        ^{:go/pos {:for [59 3] :lbrace [59 32] :range [59 7] :rbrace [63 3]}} (range [^{:go/pos {:lparen [59 22] :rparen [59 30]}} (^{:go/pos {:dot [59 17] :name-pos [59 18] :x-pos [59 13]}} time/Tick ^{:go/pos {:name-pos [59 23]}} hotLook)]
+          ^{:go/pos {:if [60 4] :lbrace [60 20] :rbrace [62 4]}} (when ^{:go/pos {:dot [60 12] :lparen [60 17] :name-pos [60 13] :rparen [60 18]}} (.look ^{:go/pos {:dot [60 8] :name-pos [60 9]}} (.-hot ^{:go/pos {:name-pos [60 7]}} h))
+            ^{:go/pos {:dot [61 6] :lparen [61 11] :name-pos [61 7] :rparen [61 39]}} (.post ^{:go/pos {:name-pos [61 5]}} h ^{:go/pos {:func [61 12] :lbrace [61 19] :rbrace [61 38]}} (fn ^{:go/pos {:closing [61 17] :opening [61 16]}} [] ^{:go/apos {2 [61 33]} :go/pos {:tok-pos [61 31]}} (set! ^{:go/pos {:dot [61 26] :name-pos [61 27]}} (.-due ^{:go/pos {:dot [61 22] :name-pos [61 23]}} (.-hot ^{:go/pos {:name-pos [61 21]}} h)) true)))))))))
+
+
+
+
+
+
+^{:go/pos {:doc [67 1] :func [68 1] :lbrace [68 32] :rbrace [87 1] :return [86 2]}} (go/method ^{:go/pos {:name-pos [68 20]}} look "look looks at every file once; true when one differs from what was read, and as it did at the look before.\n" ^{:tag ^{:go/pos {:name-pos [68 27]}} bool :go/pos {:closing [68 25] :opening [68 24] :recv-closing [68 18] :recv-opening [68 6]}} [^{:tag ^{:go/pos {:star [68 9]}} (* ^{:go/pos {:name-pos [68 10]}} hotState) :go/pos {:name-pos [68 7]}} s]
+  ^{:go/pos {:dot [69 6] :lparen [69 11] :name-pos [69 7] :rparen [69 12]}} (.Lock ^{:go/pos {:dot [69 3] :name-pos [69 4]}} (.-mu ^{:go/pos {:name-pos [69 2]}} s))
+  ^{:go/pos {:defer [70 2]}} (defer ^{:go/pos {:dot [70 12] :lparen [70 19] :name-pos [70 13] :rparen [70 20]}} (.Unlock ^{:go/pos {:dot [70 9] :name-pos [70 10]}} (.-mu ^{:go/pos {:name-pos [70 8]}} s)))
+  (let ^{:go/apos {1 [71 11]}} [^{:go/pos {:name-pos [71 2] :tok-pos [71 8]}} found false]
+    ^{:go/pos {:for [72 2] :lbrace [72 31] :range [72 17] :rbrace [85 2] :tok-pos [72 14]}} (range [^{:go/pos {:name-pos [72 6]}} hp ^{:go/pos {:name-pos [72 10]}} was ^{:go/pos {:dot [72 24] :name-pos [72 25]}} (.-files ^{:go/pos {:name-pos [72 23]}} s)]
+      (let [^{:go/pos {:tok-pos [73 11]}} (values ^{:go/pos {:name-pos [73 3]}} now ^{:go/pos {:name-pos [73 8]}} ok) ^{:go/pos {:lparen [73 24] :rparen [73 27]}} (^{:go/pos {:name-pos [73 14]}} hotStampOf ^{:go/pos {:name-pos [73 25]}} hp)]
+        ^{:go/pos {:if [74 3] :lbrace [74 24] :rbrace [77 3]}} (when ^{:go/pos {:op-pos [74 10]}} (or ^{:go/pos {:op-pos [74 6]}} (not ^{:go/pos {:name-pos [74 7]}} ok) ^{:go/pos {:op-pos [74 17]}} (== ^{:go/pos {:name-pos [74 13]}} now ^{:go/pos {:name-pos [74 20]}} was))
+          ^{:go/pos {:lparen [75 10] :rparen [75 21]}} (^{:go/pos {:name-pos [75 4]}} delete ^{:go/pos {:dot [75 12] :name-pos [75 13]}} (.-seen ^{:go/pos {:name-pos [75 11]}} s) ^{:go/pos {:name-pos [75 19]}} hp)
+          ^{:go/pos {:tok-pos [76 4]}} (continue))
+
+        ^{:go/pos {:if [78 3] :lbrace [78 24] :rbrace [81 3]}} (when ^{:go/pos {:op-pos [78 17]}} (!= ^{:go/pos {:lbrack [78 12] :rbrack [78 15]}} (aget ^{:go/pos {:dot [78 7] :name-pos [78 8]}} (.-seen ^{:go/pos {:name-pos [78 6]}} s) ^{:go/pos {:name-pos [78 13]}} hp) ^{:go/pos {:name-pos [78 20]}} now)
+          ^{:go/pos {:lbrack [79 10] :rbrack [79 13] :tok-pos [79 15]}} (aset ^{:go/pos {:dot [79 5] :name-pos [79 6]}} (.-seen ^{:go/pos {:name-pos [79 4]}} s) ^{:go/pos {:name-pos [79 11]}} hp ^{:go/pos {:name-pos [79 17]}} now)
+          ^{:go/pos {:tok-pos [80 4]}} (continue))
+
+        ^{:go/pos {:lparen [82 9] :rparen [82 20]}} (^{:go/pos {:name-pos [82 3]}} delete ^{:go/pos {:dot [82 11] :name-pos [82 12]}} (.-seen ^{:go/pos {:name-pos [82 10]}} s) ^{:go/pos {:name-pos [82 18]}} hp)
+        ^{:go/pos {:lbrack [83 10] :rbrack [83 13] :tok-pos [83 15]}} (aset ^{:go/pos {:dot [83 4] :name-pos [83 5]}} (.-files ^{:go/pos {:name-pos [83 3]}} s) ^{:go/pos {:name-pos [83 11]}} hp ^{:go/pos {:name-pos [83 17]}} now)
+        ^{:go/apos {2 [84 11]} :go/pos {:tok-pos [84 9]}} (set! ^{:go/pos {:name-pos [84 3]}} found true)))
+
+    ^{:go/pos {:name-pos [86 9]}} found))
+
+
+
+^{:go/pos {:doc [89 1] :func [90 1] :lbrace [90 33] :rbrace [103 1]}} (go/method ^{:go/pos {:name-pos [90 16]}} hotSee "hotSee notes a source file as the loader is about to read it.\n" ^{:go/pos {:closing [90 31] :opening [90 22] :recv-closing [90 14] :recv-opening [90 6]}} [^{:tag ^{:go/pos {:star [90 9]}} (* ^{:go/pos {:name-pos [90 10]}} Host) :go/pos {:name-pos [90 7]}} h ^{:tag ^{:go/pos {:name-pos [90 25]}} string :go/pos {:name-pos [90 23]}} p]
+  ^{:go/pos {:if [91 2] :lbrace [91 59] :rbrace [93 2]}} (when ^{:go/pos {:op-pos [91 18]}} (or ^{:go/apos {2 [91 14]} :go/pos {:op-pos [91 11]}} (== ^{:go/pos {:dot [91 6] :name-pos [91 7]}} (.-hot ^{:go/pos {:name-pos [91 5]}} h) nil) ^{:go/apos {2 [91 41]} :go/pos {:lparen [91 37] :rparen [91 57]}} (^{:go/pos {:dot [91 28] :name-pos [91 29] :x-pos [91 21]}} strings/Contains ^{:go/pos {:name-pos [91 38]}} p "/node_modules/"))
+    ^{:go/pos {:return [92 3]}} (return))
+
+  (let [^{:go/pos {:tok-pos [94 12]}} (values ^{:go/pos {:name-pos [94 2]}} hp ^{:go/pos {:name-pos [94 6]}} _ ^{:go/pos {:name-pos [94 9]}} ok) ^{:go/pos {:dot [94 16] :lparen [94 25] :name-pos [94 17] :rparen [94 27]}} (.HostFile ^{:go/pos {:name-pos [94 15]}} h ^{:go/pos {:name-pos [94 26]}} p)]
+    ^{:go/pos {:if [95 2] :lbrace [95 9] :rbrace [97 2]}} (when ^{:go/pos {:op-pos [95 5]}} (not ^{:go/pos {:name-pos [95 6]}} ok)
+      ^{:go/pos {:return [96 3]}} (return))
+
+    ^{:go/pos {:if [98 2] :lbrace [98 33] :rbrace [102 2]}} (when [^{:go/pos {:tok-pos [98 11]}} (values ^{:go/pos {:name-pos [98 5]}} s ^{:go/pos {:name-pos [98 8]}} ok) ^{:go/pos {:lparen [98 24] :rparen [98 27]}} (^{:go/pos {:name-pos [98 14]}} hotStampOf ^{:go/pos {:name-pos [98 25]}} hp)] ^{:go/pos {:name-pos [98 30]}} ok
+      ^{:go/pos {:dot [99 11] :lparen [99 16] :name-pos [99 12] :rparen [99 17]}} (.Lock ^{:go/pos {:dot [99 8] :name-pos [99 9]}} (.-mu ^{:go/pos {:dot [99 4] :name-pos [99 5]}} (.-hot ^{:go/pos {:name-pos [99 3]}} h)))
+      ^{:go/pos {:lbrack [100 14] :rbrack [100 17] :tok-pos [100 19]}} (aset ^{:go/pos {:dot [100 8] :name-pos [100 9]}} (.-files ^{:go/pos {:dot [100 4] :name-pos [100 5]}} (.-hot ^{:go/pos {:name-pos [100 3]}} h)) ^{:go/pos {:name-pos [100 15]}} hp ^{:go/pos {:name-pos [100 21]}} s)
+      ^{:go/pos {:dot [101 11] :lparen [101 18] :name-pos [101 12] :rparen [101 19]}} (.Unlock ^{:go/pos {:dot [101 8] :name-pos [101 9]}} (.-mu ^{:go/pos {:dot [101 4] :name-pos [101 5]}} (.-hot ^{:go/pos {:name-pos [101 3]}} h))))))
+
+
+
+
+^{:go/pos {:doc [105 1] :func [106 1] :lbrace [106 44] :rbrace [115 1] :return [114 2]}} (go/method ^{:go/pos {:name-pos [106 16]}} hotDue "hotDue: a change waits and the entry's evaluation has ended.\n" ^{:tag ^{:go/pos {:name-pos [106 39]}} bool :go/pos {:closing [106 37] :opening [106 22] :recv-closing [106 14] :recv-opening [106 6]}} [^{:tag ^{:go/pos {:star [106 9]}} (* ^{:go/pos {:name-pos [106 10]}} Host) :go/pos {:name-pos [106 7]}} h ^{:tag ^{:go/pos {:star [106 26]}} (* ^{:go/pos {:dot [106 29] :name-pos [106 30] :x-pos [106 27]}} rt/Promise) :go/pos {:name-pos [106 23]}} ev]
+  ^{:go/pos {:if [107 2] :lbrace [107 32] :rbrace [109 2]}} (when ^{:go/pos {:op-pos [107 18]}} (or ^{:go/apos {2 [107 14]} :go/pos {:op-pos [107 11]}} (== ^{:go/pos {:dot [107 6] :name-pos [107 7]}} (.-hot ^{:go/pos {:name-pos [107 5]}} h) nil) ^{:go/pos {:op-pos [107 21]}} (not ^{:go/pos {:dot [107 27] :name-pos [107 28]}} (.-due ^{:go/pos {:dot [107 23] :name-pos [107 24]}} (.-hot ^{:go/pos {:name-pos [107 22]}} h))))
+    ^{:go/apos {1 [108 10]} :go/pos {:return [108 3]}} (return false))
+
+  ^{:go/pos {:if [110 2] :lbrace [110 15] :rbrace [112 2]}} (when ^{:go/apos {2 [110 11]} :go/pos {:op-pos [110 8]}} (== ^{:go/pos {:name-pos [110 5]}} ev nil)
+    ^{:go/apos {1 [111 10]} :go/pos {:return [111 3]}} (return true))
+
+  (let [^{:go/pos {:tok-pos [113 8]}} (values ^{:go/pos {:name-pos [113 2]}} st ^{:go/pos {:name-pos [113 6]}} _) ^{:go/pos {:dot [113 13] :lparen [113 26] :name-pos [113 14] :rparen [113 27]}} (.PromiseState ^{:go/pos {:name-pos [113 11]}} ev)]
+    ^{:go/apos {2 [114 15]} :go/pos {:op-pos [114 12]}} (!= ^{:go/pos {:name-pos [114 9]}} st "pending")))
+
+
+
+^{:go/pos {:doc [117 1] :func [118 1] :lbrace [118 31] :rbrace [127 1] :return [126 2]}} (go/method ^{:go/pos {:name-pos [118 16]}} hotWait "hotWait waits for the next completion once the loop is empty: a change, or what the program's peers send. False without --hot.\n" ^{:tag ^{:go/pos {:name-pos [118 26]}} bool :go/pos {:closing [118 24] :opening [118 23] :recv-closing [118 14] :recv-opening [118 6]}} [^{:tag ^{:go/pos {:star [118 9]}} (* ^{:go/pos {:name-pos [118 10]}} Host) :go/pos {:name-pos [118 7]}} h]
+  ^{:go/pos {:if [119 2] :lbrace [119 18] :rbrace [121 2]}} (when ^{:go/apos {2 [119 14]} :go/pos {:op-pos [119 11]}} (== ^{:go/pos {:dot [119 6] :name-pos [119 7]}} (.-hot ^{:go/pos {:name-pos [119 5]}} h) nil)
+    ^{:go/apos {1 [120 10]} :go/pos {:return [120 3]}} (return false))
+
+  ^{:go/pos {:dot [122 3] :lparen [122 11] :name-pos [122 4] :rparen [122 12]}} (.realNow ^{:go/pos {:name-pos [122 2]}} h)
+  ^{:go/apos {4 [126 9]}} (let [^{:go/pos {:name-pos [123 2] :tok-pos [123 5]}} fn ^{:go/pos {:op-pos [123 8]}} (<! ^{:go/pos {:dot [123 11] :name-pos [123 12]}} (.-events ^{:go/pos {:name-pos [123 10]}} h))]
+    ^{:go/pos {:dot [124 3] :lparen [124 11] :name-pos [124 4] :rparen [124 12]}} (.realNow ^{:go/pos {:name-pos [124 2]}} h)
+    ^{:go/pos {:dot [125 3] :lparen [125 8] :name-pos [125 4] :rparen [125 11]}} (.Task ^{:go/pos {:name-pos [125 2]}} h ^{:go/pos {:name-pos [125 9]}} fn)
+    true))
+
+
+
+^{:go/pos {:doc [129 1] :func [130 1] :lbrace [130 28] :rbrace [162 1]}} (go/method ^{:go/pos {:name-pos [130 16]}} hotReload "hotReload drops what the last run loaded; the entry is run next.\n" ^{:go/pos {:closing [130 26] :opening [130 25] :recv-closing [130 14] :recv-opening [130 6]}} [^{:tag ^{:go/pos {:star [130 9]}} (* ^{:go/pos {:name-pos [130 10]}} Host) :go/pos {:name-pos [130 7]}} h]
+  (let [^{:go/pos {:tok-pos [131 7]}} (values ^{:go/pos {:name-pos [131 2]}} s ^{:go/pos {:name-pos [131 5]}} l) (values ^{:go/pos {:dot [131 11] :name-pos [131 12]}} (.-hot ^{:go/pos {:name-pos [131 10]}} h) ^{:go/pos {:dot [131 18] :name-pos [131 19]}} (.-ld ^{:go/pos {:name-pos [131 17]}} h))]
+    ^{:go/apos {2 [132 10]} :go/pos {:tok-pos [132 8]}} (set! ^{:go/pos {:dot [132 3] :name-pos [132 4]}} (.-due ^{:go/pos {:name-pos [132 2]}} s) false)
+    ^{:go/pos {:if [133 2] :lbrace [133 38] :rbrace [148 2]}} (when ^{:go/pos {:op-pos [133 5]}} (not ^{:go/apos {2 [133 17]} :go/pos {:dot [133 7] :lparen [133 16] :name-pos [133 8] :rparen [133 36]}} (.hasFault ^{:go/pos {:name-pos [133 6]}} h "hot-keeps-modules"))
+      ^{:go/pos {:for [134 3] :lbrace [134 25] :range [134 12] :rbrace [138 3] :tok-pos [134 9]}} (range [^{:go/pos {:name-pos [134 7]}} k ^{:go/pos {:dot [134 19] :name-pos [134 20]}} (.-mods ^{:go/pos {:name-pos [134 18]}} l)]
+        ^{:go/pos {:if [135 4] :lbrace [135 107] :rbrace [137 4]}} (when [^{:go/pos {:tok-pos [135 19]}} (values ^{:go/pos {:name-pos [135 7]}} kind ^{:go/pos {:name-pos [135 13]}} _ ^{:go/pos {:name-pos [135 16]}} ok) ^{:go/apos {2 [135 37]} :go/pos {:lparen [135 33] :rparen [135 43]}} (^{:go/pos {:dot [135 29] :name-pos [135 30] :x-pos [135 22]}} strings/Cut ^{:go/pos {:name-pos [135 34]}} k "\u0000")] ^{:go/pos {:op-pos [135 50]}} (or ^{:go/pos {:op-pos [135 46]}} (not ^{:go/pos {:name-pos [135 47]}} ok) ^{:go/ops [[135 71] [135 90]] :go/pos {:op-pos [135 90]}} (and ^{:go/apos {2 [135 61]} :go/pos {:op-pos [135 58]}} (!= ^{:go/pos {:name-pos [135 53]}} kind "builtin") ^{:go/apos {2 [135 82]} :go/pos {:op-pos [135 79]}} (!= ^{:go/pos {:name-pos [135 74]}} kind "layer") ^{:go/apos {2 [135 101]} :go/pos {:op-pos [135 98]}} (!= ^{:go/pos {:name-pos [135 93]}} kind "esm")))
+          ^{:go/pos {:lparen [136 11] :rparen [136 21]}} (^{:go/pos {:name-pos [136 5]}} delete ^{:go/pos {:dot [136 13] :name-pos [136 14]}} (.-mods ^{:go/pos {:name-pos [136 12]}} l) ^{:go/pos {:name-pos [136 20]}} k)))
+
+
+      (let [^{:go/pos {:name-pos [139 3] :tok-pos [139 6]}} ag ^{:go/pos {:dot [139 10] :name-pos [139 11]}} (.-ag ^{:go/pos {:name-pos [139 9]}} h)]
+        ^{:go/pos {:for [140 3] :lbrace [140 49] :range [140 15] :rbrace [142 3] :tok-pos [140 12]}} (range [^{:go/pos {:name-pos [140 7]}} _ ^{:go/pos {:name-pos [140 10]}} k ^{:go/pos {:dot [140 28] :lparen [140 44] :name-pos [140 29] :rparen [140 47]}} (.OwnPropertyKeys ^{:go/pos {:dot [140 22] :name-pos [140 23]}} (.-cache ^{:go/pos {:name-pos [140 21]}} l) ^{:go/pos {:name-pos [140 45]}} ag)]
+          ^{:go/pos {:dot [141 11] :lparen [141 18] :name-pos [141 12] :rparen [141 24]}} (.Delete ^{:go/pos {:dot [141 5] :name-pos [141 6]}} (.-cache ^{:go/pos {:name-pos [141 4]}} l) ^{:go/pos {:name-pos [141 19]}} ag ^{:go/pos {:name-pos [141 23]}} k))
+
+        ^{:go/pos {:dot [143 5] :lparen [143 11] :name-pos [143 6] :rparen [143 12]}} (.Catch ^{:go/pos {:name-pos [143 3]}} ag)
+        ^{:go/pos {:tok-pos [144 29]}} (set! (values ^{:go/pos {:dot [144 4] :name-pos [144 5]}} (.-cjs ^{:go/pos {:name-pos [144 3]}} l) ^{:go/pos {:dot [144 11] :name-pos [144 12]}} (.-data ^{:go/pos {:name-pos [144 10]}} l) ^{:go/pos {:dot [144 19] :name-pos [144 20]}} (.-requires ^{:go/pos {:name-pos [144 18]}} l)) (values ^{:go/pos {:lbrace [144 51] :rbrace [144 52]}} (lit ^{:go/pos {:map [144 31]}} (map ^{:go/pos {:name-pos [144 35]}} string ^{:go/pos {:dot [144 44] :name-pos [144 45] :x-pos [144 42]}} rt/Object)) ^{:go/pos {:lbrace [144 74] :rbrace [144 75]}} (lit ^{:go/pos {:map [144 55]}} (map ^{:go/pos {:name-pos [144 59]}} string ^{:go/pos {:dot [144 68] :name-pos [144 69] :x-pos [144 66]}} rt/Value)) ^{:go/pos {:lbrace [144 98] :rbrace [144 99]}} (lit ^{:go/pos {:map [144 78]}} (map ^{:go/pos {:name-pos [144 82]}} string ^{:go/pos {:dot [144 91] :name-pos [144 92] :x-pos [144 89]}} rt/Object))))
+        ^{:go/pos {:tok-pos [145 21]}} (set! (values ^{:go/pos {:dot [145 4] :name-pos [145 5]}} (.-meta ^{:go/pos {:name-pos [145 3]}} l) ^{:go/pos {:dot [145 12] :name-pos [145 13]}} (.-queries ^{:go/pos {:name-pos [145 11]}} l)) (values ^{:go/pos {:lbrace [145 43] :rbrace [145 44]}} (lit ^{:go/pos {:map [145 23]}} (map ^{:go/pos {:name-pos [145 27]}} string ^{:go/pos {:dot [145 36] :name-pos [145 37] :x-pos [145 34]}} rt/Object)) ^{:go/pos {:lbrace [145 68] :rbrace [145 69]}} (lit ^{:go/pos {:map [145 47]}} (map ^{:go/pos {:star [145 51]}} (* ^{:go/pos {:dot [145 54] :name-pos [145 55] :x-pos [145 52]}} rt/Module) ^{:go/pos {:name-pos [145 62]}} string))))
+        ^{:go/pos {:tok-pos [146 33]}} (set! (values ^{:go/pos {:dot [146 4] :name-pos [146 5]}} (.-pkgs ^{:go/pos {:name-pos [146 3]}} l) ^{:go/pos {:dot [146 12] :name-pos [146 13]}} (.-pkgBad ^{:go/pos {:name-pos [146 11]}} l) ^{:go/pos {:dot [146 22] :name-pos [146 23]}} (.-tsconfigs ^{:go/pos {:name-pos [146 21]}} l)) (values ^{:go/pos {:lbrace [146 54] :rbrace [146 55]}} (lit ^{:go/pos {:map [146 35]}} (map ^{:go/pos {:name-pos [146 39]}} string ^{:go/pos {:star [146 46]}} (* ^{:go/pos {:name-pos [146 47]}} pkgJSON))) ^{:go/pos {:lbrace [146 77] :rbrace [146 78]}} (lit ^{:go/pos {:map [146 58]}} (map ^{:go/pos {:name-pos [146 62]}} string ^{:go/pos {:star [146 69]}} (* ^{:go/pos {:name-pos [146 70]}} resNote))) ^{:go/pos {:lbrace [146 101] :rbrace [146 102]}} (lit ^{:go/pos {:map [146 81]}} (map ^{:go/pos {:name-pos [146 85]}} string ^{:go/pos {:star [146 92]}} (* ^{:go/pos {:name-pos [146 93]}} tsconfig)))))
+        ^{:go/pos {:tok-pos [147 25]}} (set! (values ^{:go/pos {:dot [147 4] :name-pos [147 5]}} (.-mainModule ^{:go/pos {:name-pos [147 3]}} l) ^{:go/pos {:dot [147 18] :name-pos [147 19]}} (.-stack ^{:go/pos {:name-pos [147 17]}} l)) ^{:go/apos {2 [147 43]}} (values ^{:go/pos {:lbrace [147 39] :rbrace [147 40]}} (lit ^{:go/pos {:dot [147 29] :name-pos [147 30] :x-pos [147 27]}} rt/Undefined) nil))))
+
+    ^{:go/pos {:if [149 2] :lbrace [149 17] :rbrace [159 2]}} (when ^{:go/pos {:dot [149 6] :name-pos [149 7]}} (.-hadErrors ^{:go/pos {:name-pos [149 5]}} h)
+      ^{:go/pos {:for [150 3] :lbrace [150 30] :range [150 15] :rbrace [154 3] :tok-pos [150 12]}} (range [^{:go/pos {:name-pos [150 7]}} _ ^{:go/pos {:name-pos [150 10]}} t ^{:go/pos {:dot [150 22] :name-pos [150 23]}} (.-timers ^{:go/pos {:name-pos [150 21]}} h)]
+        ^{:go/pos {:if [151 4] :lbrace [151 22] :rbrace [153 4]}} (when ^{:go/pos {:op-pos [151 12]}} (> ^{:go/pos {:dot [151 8] :name-pos [151 9]}} (.-id ^{:go/pos {:name-pos [151 7]}} t) ^{:go/pos {:dot [151 15] :name-pos [151 16]}} (.-first ^{:go/pos {:name-pos [151 14]}} s))
+          ^{:go/apos {2 [152 14]} :go/pos {:tok-pos [152 12]}} (set! ^{:go/pos {:dot [152 6] :name-pos [152 7]}} (.-dead ^{:go/pos {:name-pos [152 5]}} t) true)))
+
+
+      ^{:go/apos {2 [155 17]} :go/pos {:tok-pos [155 15]}} (set! ^{:go/pos {:dot [155 4] :name-pos [155 5]}} (.-hadErrors ^{:go/pos {:name-pos [155 3]}} h) false)
+      ^{:go/pos {:if [156 3] :lbrace [156 17] :rbrace [158 3]}} (when ^{:go/apos {2 [156 13]} :go/pos {:op-pos [156 10]}} (!= ^{:go/pos {:dot [156 7] :name-pos [156 8]}} (.-p ^{:go/pos {:name-pos [156 6]}} h) nil)
+        ^{:go/apos {2 [157 15]} :go/pos {:tok-pos [157 13]}} (set! ^{:go/pos {:dot [157 7] :name-pos [157 8]}} (.-code ^{:go/pos {:dot [157 5] :name-pos [157 6]}} (.-p ^{:go/pos {:name-pos [157 4]}} h)) 0)))
+
+
+    ^{:go/pos {:tok-pos [160 10]}} (set! ^{:go/pos {:dot [160 3] :name-pos [160 4]}} (.-first ^{:go/pos {:name-pos [160 2]}} s) ^{:go/pos {:dot [160 13] :name-pos [160 14]}} (.-nextID ^{:go/pos {:name-pos [160 12]}} h))
+    ^{:go/pos {:tok-pos [161 7]}} (inc! ^{:go/pos {:dot [161 3] :name-pos [161 4]}} (.-run ^{:go/pos {:name-pos [161 2]}} s))))
+
+
+
+^{:go/pos {:doc [164 1] :func [165 1] :lbrace [165 78] :rbrace [170 1] :return [169 2]}} (go/method ^{:go/pos {:name-pos [165 16]}} hotRun "hotRun is the natives' hotRun(): the run's number under --hot (1 the first), 0 without.\n" ^{:tag ^{:go/pos {:dot [165 71] :name-pos [165 72] :x-pos [165 69]}} rt/Value :go/pos {:closing [165 67] :opening [165 22] :recv-closing [165 14] :recv-opening [165 6]}} [^{:tag ^{:go/pos {:star [165 9]}} (* ^{:go/pos {:name-pos [165 10]}} Host) :go/pos {:name-pos [165 7]}} h ^{:tag ^{:go/pos {:star [165 26]}} (* ^{:go/pos {:dot [165 29] :name-pos [165 30] :x-pos [165 27]}} rt/Agent) :go/pos {:name-pos [165 23]}} ag ^{:tag ^{:go/pos {:dot [165 44] :name-pos [165 45] :x-pos [165 42]}} rt/Value :go/pos {:name-pos [165 37]}} this ^{:tag ^{:go/pos {:lbrack [165 57]}} (slice ^{:go/pos {:dot [165 61] :name-pos [165 62] :x-pos [165 59]}} rt/Value) :go/pos {:name-pos [165 52]}} args]
+  ^{:go/pos {:if [166 2] :lbrace [166 18] :rbrace [168 2]}} (when ^{:go/apos {2 [166 14]} :go/pos {:op-pos [166 11]}} (== ^{:go/pos {:dot [166 6] :name-pos [166 7]}} (.-hot ^{:go/pos {:name-pos [166 5]}} h) nil)
+    ^{:go/pos {:return [167 3]}} (return ^{:go/apos {1 [167 14]} :go/pos {:lparen [167 13] :rparen [167 15]}} (^{:go/pos {:name-pos [167 10]}} num 0)))
+
+  ^{:go/pos {:lparen [169 12] :rparen [169 22]}} (^{:go/pos {:name-pos [169 9]}} num ^{:go/pos {:dot [169 18] :name-pos [169 19]}} (.-run ^{:go/pos {:dot [169 14] :name-pos [169 15]}} (.-hot ^{:go/pos {:name-pos [169 13]}} h))))

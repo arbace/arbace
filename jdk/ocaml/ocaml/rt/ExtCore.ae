@@ -1,0 +1,375 @@
+;; The core's externals (oi's ext.go, ext_domain.go, a part of ext_sys.go): named values, Obj,
+;; objects' identifiers and method lookup, lazy values, recursive values' dummies, effects'
+;; stacks and continuations, domain-local storage, atomics, mutexes, conditions, domains.
+
+(in-ns 'ocaml.rt)
+
+(import '(java.util IdentityHashMap ArrayList))
+
+(defclass ^:public ^:final ExtCore
+
+  (field ^:public ^:static ^long ooId 0)
+
+  ;; caml_register_named_value (callback.c)
+  (method ^:public ^:static caml_register_named_value [name v]
+    (.put Rt/named (Rt/utf8 name) v)
+    Rt/UNIT)
+  ;; caml_callback (callback.c) declared as an OCaml external (queue 583: callback/callback_effects_domains_gc's `external
+  ;; caml_callback : ('a -> 'b) -> 'a -> 'b = "caml_callback"`, which ocamlopt links against the runtime's own C function): f applied
+  ;; to a on a stack of its own, as CApi/apply runs a C stub's callback (no handler of the caller's reaches it), its exception raised
+  (method ^:public ^:static caml_callback [f a]
+    (let [ts (Effects/st)
+          fb (.-fiber ts)]
+      (set! (.-fiber ts) nil)
+      (try (Rt/ap1 f a)
+           (finally (set! (.-fiber ts) fb)))))
+
+  ;; ---- Obj (obj.c)
+
+  (method ^:public ^:static caml_obj_tag [x] (Long/valueOf (long (Rt/tag x))))
+  (method ^:public ^:static caml_obj_size [x] (Long/valueOf (long (Rt/size x))))
+  (method ^:public ^:static caml_obj_set_tag [x t] (set! (.-tag (cast Block x)) (Rt/ii t)) Rt/UNIT)
+  (method ^:public ^:static caml_obj_block [t n]
+    (Rt/counted (ExtCore/objBlock t n)))
+  (method ^:static objBlock [t n]
+    (let [tag (Rt/ii t) k (Rt/ii n)]
+      (cond
+        (or (== tag 255) (and (== tag 247) (< k 2)) (and (== tag 252) (== k 0))) (throw (Rt/invalidArg "Obj.new_block"))
+        (== tag 252) (new byte/1 (unchecked-dec-int (unchecked-multiply-int k 8)))
+        (and (== tag 253) (== k 1)) (Double/valueOf 0.0)
+        (== tag 254) (new double/1 k)
+        :else (let [f (new Object/1 k)]
+                (java.util.Arrays/fill f (Long/valueOf 0))
+                (Block. tag f)))))
+  (method ^:public ^:static caml_obj_with_tag [t x]
+    (let [d (Rt/dup x)]
+      (when (instance? Block d) (set! (.-tag (cast Block d)) (Rt/ii t)))
+      (Rt/counted d)))
+  ;; Dynlink's platform at the AOT levels (OC220 (a), queue 355; oi's ext.go caml_oi_dynlink_units, _global): the program's units as
+  ;; the runner names them, a unit's module block (its class's G) when it is a global (Main/defined: the program's or a plugin's, not hidden; queue
+  ;; 373) and initialised, else None
+  (method ^:public ^:static caml_oi_dynlink_units [u]
+    (let [n (alength Main/units) a (new Object/1 n)]
+      (loop [^int i 0] (when (< i n) (aset a i (Rt/ofUtf8 (aget Main/units i))) (recur (unchecked-inc-int i))))
+      (Block. 0 a)))
+  (method ^:public ^:static caml_oi_dynlink_global [n]
+    (let [^String s (Rt/utf8 n)]
+      (if (Main/defined s)
+        (let [v (ExtCore/unitG s)]
+          (if (nil? v) Rt/NONE (Block. 0 (new Object/1 [v]))))
+        Rt/NONE)))
+  ;; a unit's module block (its class's G), nil when its class is not defined or not initialised: the loader's "global" (the light
+  ;; level's runner reads the class's field, the compiled level's registry names it: queue 373-1), nil without a loader
+  (method ^:static unitG [^String s]
+    (if (nil? Main/loader) nil (ExtCore/loader "global" s)))
+  ;; Dynlink's loader at the light level (queue 373; oi's ext.go caml_oi_dynlink_parse, _link, _init, _hide; test/ocaml/dynlink/dynlink.ml's
+  ;; load and run): a plugin's Lambda text translated by o2j when it is read (the runner's Main/loader: arbace.o2j's plugin-unit), its
+  ;; handle the index of its entry in Main/plugins (the unit's name, the units it requires and the globals its code names, the Java
+  ;; forms); linked under dynlink's lock (a global no unit defines Undefined_global, one not initialised Uninitialized_global, else its
+  ;; class defined), initialised on the calling thread, a private load's unit hidden after its run. At the compiled level (queue 373-1) the
+  ;; loader is the program's main class's registry (arbace.o2j's registry-methods): "parse" looks the text up among the plugins
+  ;; translated ahead, "define" gives the entry's init
+  (method ^:static loader [^String verb x]
+    (when (nil? Main/loader) (throw (Rt/failwith (java-str "o2j: dynlink: the runner has no plugin loader"))))
+    (try
+      (.apply Main/loader (new Object/1 [verb x]))
+      (catch Exn e (throw e))
+      (catch Throwable e (throw (Rt/failwith (java-str "o2j: dynlink: " verb ": " (.getMessage e)))))))
+  (method ^:public ^:static caml_oi_dynlink_parse [text]
+    (let [^Object/1 r (cast Object/1 (ExtCore/loader "parse" (Rt/utf8 text)))
+          ^String/1 deps (cast String/1 (aget r 1))
+          n (alength deps)
+          a (new Object/1 n)]
+      (loop [^int i 0] (when (< i n) (aset a i (Rt/ofUtf8 (aget deps i))) (recur (unchecked-inc-int i))))
+      (let [h (.size Main/plugins)]
+        (.add Main/plugins r)
+        (Rt/tuple (new Object/1 [(Long/valueOf (long h)) (Rt/ofUtf8 (cast String (aget r 0))) (Block. 0 a)])))))
+  (method ^:public ^:static caml_oi_dynlink_link [h]
+    (let [^Object/1 r (cast Object/1 (.get Main/plugins (Rt/ii h)))
+          ^String/1 refs (cast String/1 (aget r 2))
+          n (alength refs)]
+      (loop [^int i 0]
+        (if (< i n)
+          (let [^String g (aget refs i)]
+            (cond
+              (not (Main/defined g)) (Block. 0 (new Object/1 [(Block. 0 (new Object/1 [(Rt/ofUtf8 (java-str "compilation unit `" g "'"))]))]))
+              (nil? (ExtCore/unitG g)) (Block. 0 (new Object/1 [(Block. 2 (new Object/1 [(Rt/ofUtf8 g)]))]))
+              :else (recur (unchecked-inc-int i))))
+          (do
+            (aset r 4 (ExtCore/loader "define" r))
+            (Main/linked (cast String (aget r 0)))
+            Rt/NONE)))))
+  (method ^:public ^:static caml_oi_dynlink_init [h]
+    (let [^Object/1 r (cast Object/1 (.get Main/plugins (Rt/ii h)))]
+      (.run (cast Runnable (aget r 4)))
+      Rt/UNIT))
+  (method ^:public ^:static caml_oi_dynlink_hide [h]
+    (let [^Object/1 r (cast Object/1 (.get Main/plugins (Rt/ii h)))]
+      (Main/hide (cast String (aget r 0)))
+      Rt/UNIT))
+  (method ^:public ^:static caml_obj_dup [x] (Rt/counted (Rt/dup x)))
+  ;; field 1 of a closure (queue 528, 528-3 (a): syntactic-arity/measure_runtime_arity): its clos_info as OCaml 5's runtime lays it
+  ;; out on 64 bits (mlvalues.h's Make_closinfo): the arity in the top 8 bits, the environment's start (2 for one argument: code and
+  ;; info; 3 above: the curry code, info, the full code) shifted by one, the low bit set
+  ;; field 0 of a custom block (a boxed integer, a Custom): in C the address of its custom operations, here a word made from the
+  ;; operations' identifier, oi's customOpsWord (queue 532; the burst of 2026-11-23: tool-dumpobj's same_custom at the AOT levels)
+  (method ^:public ^:static caml_obj_raw_field [x i]
+    (let [id (Compare/customId x)]
+      (cond
+        (and (instance? Closure x) (== (Rt/ii i) 1))
+        (let [a (.-arity (cast Closure x))]
+          (NInt. (bit-or (bit-shift-left (long a) 56) (bit-or (bit-shift-left (long (if (> a 1) 3 2)) 1) 1))))
+        (and (not (.isEmpty id)) (== (Rt/ii i) 0)) (NInt. (ExtCore/customOpsWord id))
+        :else (NInt. (Rt/l (Rt/field x (Rt/ii i)))))))
+  (method ^:static customOpsWord ^long [^String id]
+    (loop [^int k 0 ^long h 5381]
+      (if (< k (.length id)) (recur (unchecked-inc-int k) (unchecked-add (unchecked-multiply h 33) (long (.charAt id k)))) h)))
+  (method ^:public ^:static caml_obj_set_raw_field [x i v]
+    (Rt/setField x (Rt/ii i) (Long/valueOf (.-v (cast NInt v)))))
+  ;; extern.c's caml_obj_reachable_words (OC216 (a), oi's reachableWords): the words of the blocks reachable from x, each counted
+  ;; once with its header, by OCaml's layout on 64 bits (an immediate none, a boxed float 2, a boxed integer 3, a string its padded
+  ;; words, a float array one a float, a block its fields; a closure 3 and a partial application caml_curry's, their environments not
+  ;; seen by the runtime's Java objects)
+  (method ^:public ^:static caml_obj_reachable_words [x]
+    (let [seen (IdentityHashMap.)
+          stack (ArrayList.)
+          ^:mutable ^long n 0]
+      (when (not (instance? Long x)) (.add stack x))
+      (while (not (.isEmpty stack))
+        (let [v (.remove stack (unchecked-dec-int (.size stack)))]
+          (cond
+            (instance? Double v) (set! n (unchecked-add n 2))
+            (or (instance? Integer v) (instance? I64 v) (instance? NInt v)) (set! n (unchecked-add n 3))
+            (.containsKey seen v) nil
+            :else
+            (do (.put seen v Boolean/TRUE)
+                (cond
+                  (instance? byte/1 v) (set! n (unchecked-add n (unchecked-add 1 (unchecked-divide (unchecked-add (long (alength (cast byte/1 v))) 8) 8))))
+                  (instance? double/1 v) (set! n (unchecked-add n (unchecked-add 1 (long (alength (cast double/1 v))))))
+                  (instance? Block v)
+                  (let [b (cast Block v) f (.-f b)]
+                    (set! n (unchecked-add n (unchecked-add 1 (long (alength f)))))
+                    (when (< (.-tag b) 251)
+                      (loop [^int i 0]
+                        (when (< i (alength f))
+                          (let [y (aget f i)] (when (not (or (nil? y) (instance? Long y))) (.add stack y)))
+                          (recur (unchecked-inc-int i))))))
+                  (instance? Pap v)
+                  (let [p (cast Pap v)]
+                    (set! n (unchecked-add n (unchecked-add 4 (long (alength (.-args p))))))
+                    (.add stack (.-fn p))
+                    (loop [^int i 0]
+                      (when (< i (alength (.-args p)))
+                        (let [y (aget (.-args p) i)] (when (not (or (nil? y) (instance? Long y))) (.add stack y)))
+                        (recur (unchecked-inc-int i)))))
+                  :else (set! n (unchecked-add n 3)))))))
+      (Long/valueOf n)))
+  ;; an immediate or a value outside the simulated minor heap (ExtGc/isShared, ocaml-aot 2026-11-24; before, every value shared)
+  (method ^:public ^:static caml_obj_is_shared [x] (Rt/b (ExtGc/isShared x)))
+  (method ^:public ^:static caml_obj_compare_and_swap [x i old v]
+    (let [f (.-f (cast Block x)) k (Rt/ii i)]
+      (if (Rt/eq (aget f k) old) (do (aset f k v) Rt/TRUE) Rt/FALSE)))
+
+  ;; ---- objects (obj.c, oo ids)
+
+  (method ^:public ^:static caml_fresh_oo_id [x]
+    (locking ExtCore (set! ooId (unchecked-inc ooId)) (Long/valueOf ooId)))
+  (method ^:public ^:static caml_set_oo_id [x]
+    (locking ExtCore (set! ooId (unchecked-inc ooId)))
+    (aset (.-f (cast Block x)) 1 (Long/valueOf ooId))
+    x)
+  ;; caml_get_public_method: the binary search of the object's method table (field 0), its
+  ;; methods at odd indexes after their labels
+  (method ^:public ^:static caml_get_public_method [obj tag]
+    (let [meths (.-f (cast Block (aget (.-f (cast Block obj)) 0)))
+          t (Rt/l tag)
+          ^:mutable ^int li 3
+          ^:mutable ^int hi (unchecked-int (unchecked-add (unchecked-multiply (Rt/l (aget meths 0)) 2) 1))]
+      (while (< li hi)
+        (let [mi (bit-or-int (bit-shift-right-int (unchecked-add-int li hi) 1) 1)]
+          (if (< t (Rt/l (aget meths mi)))
+            (set! hi (unchecked-subtract-int mi 2))
+            (set! li mi))))
+      (if (and (< li (alength meths)) (== (Rt/l (aget meths li)) t))
+        (aget meths (unchecked-dec-int li))
+        ;; not found: the dummy method raising, as caml_get_public_method's caller expects a closure
+        (Rt/native 1 (lambda Code [^Object/1 a] (throw (Rt/internal "method not found")))))))
+
+  ;; ---- lazy values (lazy.c)
+
+  (method ^:public ^:static caml_lazy_make_forward [v] (Block. 250 (new Object/1 [v])))
+  (method ^:public ^:static caml_lazy_update_to_forcing [v]
+    (if (and (instance? Block v) (== (.-tag (cast Block v)) 246))
+      (do (set! (.-tag (cast Block v)) 244) (Long/valueOf 0))
+      (Long/valueOf 1)))
+  (method ^:public ^:static caml_lazy_update_to_forward [v] (set! (.-tag (cast Block v)) 250) Rt/UNIT)
+  (method ^:public ^:static caml_lazy_reset_to_lazy [v] (set! (.-tag (cast Block v)) 246) Rt/UNIT)
+
+  ;; ---- recursive values (alloc.c)
+
+  (method ^:static dummy [^int n]
+    (let [f (new Object/1 n)] (java.util.Arrays/fill f (Long/valueOf 0)) (Block. 0 f)))
+  (method ^:public ^:static caml_alloc_dummy [n] (ExtCore/dummy (Rt/ii n)))
+  (method ^:public ^:static caml_alloc_dummy_function [n arity] (ExtCore/dummy (Rt/ii n)))
+  (method ^:public ^:static caml_alloc_dummy_float [n] (new double/1 (Rt/ii n)))
+  (method ^:public ^:static caml_alloc_dummy_lazy [u] (ExtCore/dummy 1))
+  (method ^:public ^:static caml_update_dummy [d v]
+    (cond
+      (instance? Block d)
+      (let [b (cast Block d)]
+        (cond (instance? Block v) (do (set! (.-tag b) (.-tag (cast Block v)))
+                                      (set! (.-f b) (.clone (.-f (cast Block v)))))
+              (instance? Closure v) (do (set! (.-tag b) 247) (set! (.-f b) (new Object/1 [v])))
+              :else (throw (Rt/internal (java-str "caml_update_dummy with " (Rt/describe v))))))
+      (instance? double/1 d)
+      ;; the empty array [||] is an atom (a Block with no fields), not a float array (OC104)
+      (if (instance? double/1 v)
+        (let [s (cast double/1 v)] (System/arraycopy s 0 d 0 (alength s)))
+        (when (> (alength (.-f (cast Block v))) 0)
+          (throw (Rt/internal (java-str "caml_update_dummy with " (Rt/describe v)))))))
+    Rt/UNIT)
+  (method ^:public ^:static caml_update_dummy_lazy [d v]
+    (let [t (Rt/tag v)]
+      (if (or (== t 246) (== t 244) (== t 250))
+        (ExtCore/caml_update_dummy d v)
+        (let [b (cast Block d)]
+          (set! (.-f b) (new Object/1 [v]))
+          (set! (.-tag b) 250)
+          Rt/UNIT))))
+
+  ;; ---- effects (fiber.c)
+
+  (method ^:public ^:static caml_alloc_stack [hval hexn heff] (Fiber. hval hexn heff))
+  (method ^:public ^:static caml_continuation_use_noexc [k] (Effects/continuationUse k))
+  (method ^:public ^:static caml_continuation_use_and_update_handler_noexc [k hval hexn heff]
+    (let [s (Effects/continuationUse k)]
+      (when (instance? Fiber s)
+        (let [fb (cast Fiber s)] (set! (.-hval fb) hval) (set! (.-hexn fb) hexn) (set! (.-heff fb) heff)))
+      s))
+  (method ^:public ^:static caml_get_continuation_callstack [k n] (Bt/contCallstack k n))
+
+  ;; ---- domain-local storage, atomics (domain.c, memory.c)
+
+  (method ^:public ^:static caml_domain_dls_set [v] (set! (.-dls (.-dom (Effects/st))) v) Rt/UNIT)
+  (method ^:public ^:static caml_domain_dls_get [u] (.-dls (.-dom (Effects/st))))
+  (method ^:public ^:static caml_domain_dls_compare_and_set [old v]
+    (let [d (.-dom (Effects/st))]
+      (if (Rt/eq (.-dls d) old) (do (set! (.-dls d) v) Rt/TRUE) Rt/FALSE)))
+  (method ^:public ^:static caml_atomic_load_field [x i] (Rt/field x (Rt/ii i)))
+  (method ^:public ^:static caml_atomic_exchange_field [x i v]
+    (let [f (.-f (cast Block x)) k (Rt/ii i) old (aget f k)] (aset f k v) old))
+  (method ^:public ^:static caml_atomic_cas_field [x i old v]
+    (let [f (.-f (cast Block x)) k (Rt/ii i)]
+      (if (Rt/eq (aget f k) old) (do (aset f k v) Rt/TRUE) Rt/FALSE)))
+  (method ^:public ^:static caml_atomic_fetch_add_field [x i n]
+    (let [f (.-f (cast Block x)) k (Rt/ii i) old (aget f k)]
+      (aset f k (Rt/add old n))
+      old))
+  (method ^:public ^:static caml_atomic_make_contended [v] (Block. 0 (new Object/1 [v])))
+  (method ^:public ^:static caml_process_pending_actions_with_root [v] v)
+
+  ;; ---- mutexes and conditions (ext_domain.go: on the Gil's condition)
+
+  ;; a mutex: Object/1 [locked owner]; a condition: long/1 [waiters tokens]
+  (method ^:public ^:static caml_ml_mutex_new [u] (Custom. "_mutex" (new Object/1 [Boolean/FALSE nil])))
+  (method ^:static mlock ^void [m]
+    (let [s (cast Object/1 (.-v (cast Custom m))) me (Effects/st)]
+      (when (and (identical? (aget s 0) Boolean/TRUE) (identical? (aget s 1) me))
+        (throw (Rt/sysError "Mutex.lock: Resource deadlock avoided")))
+      (while (identical? (aget s 0) Boolean/TRUE) (Gil/await))
+      (aset s 0 Boolean/TRUE)
+      (aset s 1 me)))
+  (method ^:static munlock ^void [m]
+    (let [s (cast Object/1 (.-v (cast Custom m)))]
+      (when (or (not (identical? (aget s 0) Boolean/TRUE)) (not (identical? (aget s 1) (Effects/st))))
+        (throw (Rt/sysError "Mutex.unlock: Operation not permitted")))
+      (aset s 0 Boolean/FALSE)
+      (aset s 1 nil)
+      (Gil/broadcast)))
+  (method ^:public ^:static caml_ml_mutex_lock [m] (ExtCore/mlock m) Rt/UNIT)
+  (method ^:public ^:static caml_ml_mutex_unlock [m] (ExtCore/munlock m) Rt/UNIT)
+  (method ^:public ^:static caml_ml_mutex_try_lock [m]
+    (let [s (cast Object/1 (.-v (cast Custom m)))]
+      (if (identical? (aget s 0) Boolean/TRUE)
+        Rt/FALSE
+        (do (aset s 0 Boolean/TRUE) (aset s 1 (Effects/st)) Rt/TRUE))))
+  (method ^:public ^:static caml_ml_condition_new [u] (Custom. "_condition" (new long/1 2)))
+  (method ^:public ^:static caml_ml_condition_wait [c m]
+    (let [s (cast long/1 (.-v (cast Custom c)))]
+      (ExtCore/munlock m)
+      (aset s 0 (unchecked-inc (aget s 0)))
+      (while (== (aget s 1) 0) (Gil/await))
+      (aset s 1 (unchecked-dec (aget s 1)))
+      (aset s 0 (unchecked-dec (aget s 0)))
+      (ExtCore/mlock m)
+      Rt/UNIT))
+  (method ^:public ^:static condWake ^void [c ^boolean all]
+    (let [s (cast long/1 (.-v (cast Custom c)))]
+      (if all
+        (when (> (aget s 0) 0) (aset s 1 (aget s 0)))
+        (when (> (aget s 0) (aget s 1)) (aset s 1 (unchecked-inc (aget s 1)))))
+      (Gil/broadcast)))
+  (method ^:public ^:static caml_ml_condition_signal [c] (ExtCore/condWake c false) Rt/UNIT)
+  (method ^:public ^:static caml_ml_condition_broadcast [c] (ExtCore/condWake c true) Rt/UNIT)
+
+  ;; ---- domains (domain.c)
+
+  ;; OCAMLRUNPARAM's d, the domains at most (startup_aux.c's scanmult; OC193 (a), oi's ext_domain.go's maxDomains): 128 by default,
+  ;; read once; a spawn beyond it fails as domain_create's does
+  (field ^:static ^long maxDomainsParam 0)
+  (method ^:static scanMult ^long [^String opt]
+    (let [n (.length opt)
+          ^:mutable ^long val 1 ^:mutable ^int mult 32]
+      (when (and (> n 0) (== (int (.charAt opt 0)) 61))
+        (let [hex (and (> n 2) (== (int (.charAt opt 1)) 48) (or (== (int (.charAt opt 2)) 120) (== (int (.charAt opt 2)) 88)))
+              ^int j (if hex (int 3) (int 1))
+              ^:mutable ^int k j]
+          (while (and (< k n) (or (Character/isDigit (.charAt opt k))
+                                  (and hex (>= (Character/digit (.charAt opt k) 16) 0))))
+            (set! k (unchecked-inc-int k)))
+          (when (> k j)
+            (try (set! val (Long/parseLong (.substring opt j k) (if hex (int 16) (int 10))))
+                 (catch NumberFormatException _ nil)))
+          (when (< k n) (set! mult (int (.charAt opt k))))))
+      (cond (== mult 107) (unchecked-multiply val 1024)
+            (== mult 77) (unchecked-multiply val 1048576)
+            (== mult 71) (unchecked-multiply val 1073741824)
+            :else val)))
+  ;; OCAMLRUNPARAM's (or CAMLRUNPARAM's) option of letter c as caml_parse_ocamlrunparam scans it (options separated by commas, the
+  ;; last of a letter wins), -1 when it is not set (OC216 (a), oi's ext_domain.go's runParam)
+  (method ^:static runParam ^long [^int c]
+    (let [o (System/getenv "OCAMLRUNPARAM")
+          opt (if (nil? o) (let [cr (System/getenv "CAMLRUNPARAM")] (if (nil? cr) "" cr)) o)
+          n (.length opt)
+          ^:mutable ^long v -1
+          ^:mutable ^int i 0]
+      (while (< i n)
+        (when (== (int (.charAt opt i)) c) (set! v (ExtCore/scanMult (.substring opt (unchecked-inc-int i)))))
+        (while (and (< i n) (not (== (int (.charAt opt i)) 44))) (set! i (unchecked-inc-int i)))
+        (set! i (unchecked-inc-int i)))
+      v))
+  ;; OCAMLRUNPARAM's l, the stack's limit in words (128 Mi by default; oi's stackWords)
+  (method ^:static stackWords ^long []
+    (let [l (ExtCore/runParam 108)] (if (> l 0) l 134217728)))
+  (method ^:static maxDomains ^long []
+    (when (== maxDomainsParam 0)
+      (let [o (System/getenv "OCAMLRUNPARAM")
+            opt (if (nil? o) (let [c (System/getenv "CAMLRUNPARAM")] (if (nil? c) "" c)) o)
+            ^:mutable ^long d 128]
+        (loop [^int i 0]
+          (when (< i (.length opt))
+            (when (== (int (.charAt opt i)) 100) (set! d (ExtCore/scanMult (.substring opt (unchecked-inc-int i)))))
+            (recur (unchecked-inc-int i))))
+        (when (< d 1) (throw (Fatal. "Fatal error: OCAMLRUNPARAM: max_domains(d) must be at least 1" 2)))
+        (when (> d 4096) (throw (Fatal. "Fatal error: OCAMLRUNPARAM: max_domains(d) is too large. The maximum value is 4096." 2)))
+        (set! maxDomainsParam d)))
+    maxDomainsParam)
+  (method ^:public ^:static caml_domain_spawn [f ts]
+    (when (>= (unchecked-inc Effects/domainsRunning) (ExtCore/maxDomains))
+      (throw (Rt/failwith "failed to allocate domain: domain_create")))
+    (Effects/spawn f ts))
+  (method ^:public ^:static caml_ml_domain_id [u] (Long/valueOf (.-id (.-dom (Effects/st)))))
+  (method ^:public ^:static caml_ml_domain_index [u] (Long/valueOf (.-id (.-dom (Effects/st)))))
+  (method ^:public ^:static caml_ml_domain_cpu_relax [u] (Gil/yield) Rt/UNIT)
+  (method ^:public ^:static caml_recommended_domain_count [u] (Long/valueOf 1)) ; oi's (ext_sys.go): at most the host's processors (parallel/recommended_domain_count_unix)
+  (method ^:public ^:static caml_domain_count [u] (Long/valueOf (unchecked-inc Effects/domainsRunning))))

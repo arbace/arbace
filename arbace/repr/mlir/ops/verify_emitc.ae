@@ -1,0 +1,105 @@
+(ns arbace.repr.mlir.ops.verify-emitc
+  "EmitC's hand verifiers (queue 633, track M, M7; doc/mlir/VERIFY.md, DECISION 633-M28): ports of
+  mlir/lib/Dialect/EmitC/IR/EmitC.cpp at llvmorg-23.1.5, FuncOp::verify (:826-838), ReturnOp::verify (:845-862),
+  GlobalOp::verify (:1423-1460) and FieldOp::verify (:1713-1726), with isSupportedEmitCType, isSupportedIntegerType,
+  isSupportedFloatType and isPointerWideType (:62-129) and getInitializerTypeForGlobal (:1394-1398). Types compare as uniqued
+  types do, by their canonical text. A type whose parameters the reader keeps opaque and this port cannot read (an
+  emitc.array's body it does not parse) is not judged: no answer, no error. Loading it registers the ports
+  (verify-util/port!)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]
+            [arbace.mlir.emitc-types :as et]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/EmitC/IR/EmitC.cpp: ")
+
+(defn- same-type? [a b] (or (= a b) (= (c/type-text a) (c/type-text b))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; FuncOp::verify (:826-838)
+
+(defn- func-verify [op]
+  (let [fnt (c/get-attr op "function_type")]
+    (when (c/fn-type? fnt)
+      (let [ins (c/fn-inputs fnt) outs (vec (c/fn-results fnt))]
+        (cond (some #(= "lvalue" (et/kind %)) ins) (c/op-error op "cannot have lvalue type as argument")
+              (> (count outs) 1) (c/op-error op (str "requires zero or exactly one result, but has " (count outs)))
+              (and (= 1 (count outs)) (= "array" (et/kind (first outs)))) (c/op-error op "cannot return array type"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; ReturnOp::verify (:845-862): the parent is an emitc.func (HasParent<FuncOp>, checked before)
+
+(defn- return-verify [op]
+  (when-let [f (vu/parent-op op)]
+    (when (= "emitc.func" (asm/op-name f))
+      (let [fnt (c/get-attr f "function_type") nm (c/get-attr f "sym_name")
+            nm (if (seq? nm) (second nm) nm)]
+        (when (c/fn-type? fnt)
+          (let [outs (vec (c/fn-results fnt)) ots (vec (asm/op-operand-types op))]
+            (cond (not= (count ots) (count outs))
+                  (c/op-error op (str "has " (count ots) " operands, but enclosing function (@" nm ") returns " (count outs)))
+                  (and (= 1 (count outs)) (not (same-type? (first ots) (first outs))))
+                  (str "type of the return operand (" (vu/quoted (first ots)) ") doesn't match function result type ("
+                       (vu/quoted (first outs)) ") in function @" nm))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; GlobalOp::verify (:1423-1460), FieldOp::verify (:1713-1726)
+
+(defn- type-of [op] (let [t (c/get-attr op "type")] (if (and (seq? t) (= 'type (first t))) (second t) t)))
+
+(defn- attr-class
+  "The initial value's class as GlobalOp::verify asks it: :elements, :integer, :float, :opaque or :other."
+  [a]
+  (cond (and (seq? a) (contains? '#{dense dense-typed dense-resource sparse} (first a))) :elements
+        (and (seq? a) (= 'int (first a))) :integer
+        (and (seq? a) (= 'float (first a))) :float
+        (and (seq? a) (contains? '#{dialect-attr opaque-attr} (first a)) (= "emitc" (second a))
+             (= "opaque" (if (= 'dialect-attr (first a)) (nth a 2) (re-find #"^[A-Za-z_]+" (str (nth a 2))))))
+        :opaque
+        :else :other))
+
+(defn- attr-type [a] (case (first a) dense-typed (nth a 1) (dense dense-resource sparse) (nth a (if (= 'sparse (first a)) 3 2))
+                       (int float) (if (> (count a) 2) (nth a 2) (if (= 'int (first a)) 'i64 'f64))))
+
+(defn- global-verify [op]
+  (let [t (type-of op) ok (et/supported-type? t)]
+    (cond
+      (= ::et/unknown ok) nil
+      (false? ok) (c/op-error op "expected valid emitc type")
+      :else
+      (or (when (c/has-attr? op "initial_value")
+            (let [v (c/get-attr op "initial_value") k (attr-class v)
+                  mismatch (fn [it] (c/op-error op (str "initial value expected to be of type " (vu/quoted t) ", but was of type "
+                                                        (vu/quoted it))))]
+              (case k
+                :elements (let [ap (when (= "array" (et/kind t)) (et/array-parts t))]
+                            (cond (nil? ap) (c/op-error op (str "expected array type, but got " (vu/quoted t)))
+                                  (= ::et/unknown ap) nil
+                                  :else (let [it (attr-type v)]
+                                          (when-not (same-type? it (list 'tensor (vec (first ap)) (second ap))) (mismatch it)))))
+                (:integer :float) (let [it (attr-type v)] (when-not (same-type? it t) (mismatch it)))
+                :opaque nil
+                (c/op-error op (str "initial value should be a integer, float, elements or opaque attribute, but got "
+                                    (c/attribute-text v))))))
+          (when (and (c/has-attr? op "static_specifier") (c/has-attr? op "extern_specifier"))
+            (c/op-error op "cannot have both static and extern specifiers"))))))
+
+(defn- field-verify [op]
+  (let [ok (et/supported-type? (type-of op))]
+    (cond
+      (= ::et/unknown ok) nil
+      (false? ok) (c/op-error op "expected valid emitc type")
+      (not (vu/known?)) nil
+      (not= "emitc.class" (some-> (vu/parent-op op) asm/op-name))
+      (c/op-error op "field must be nested within an emitc.class operation")
+      :else (let [n (c/get-attr op "sym_name") s (if (seq? n) (second n) n)]
+              (when (or (nil? s) (= "" s)) (c/op-error op "field must have a non-empty symbol name"))))))
+
+(defn- reg [nm f cls] (vu/port! nm {:verify f :cpp [(str cpp cls "::verify")] :by "M"}))
+
+(reg "emitc.func" func-verify "FuncOp")
+(reg "emitc.return" return-verify "ReturnOp")
+(reg "emitc.global" global-verify "GlobalOp")
+(reg "emitc.field" field-verify "FieldOp")

@@ -1,0 +1,281 @@
+#!/bin/bash
+# repr/clojure's checks (doc/REPR-CLOJURE.md; bin/c2a-check until 2026-10-17), run as
+# bin/repr-clojure check, on Arbace's Go executable (bin/lib/tools.bash's arbace_tool: the host
+# of the tools, arbace.repr.clojure loaded from the checkout).
+#
+# Usage: bin/repr-clojure check          the unit tests (test/repr/clojure/read_test.ae and
+#                                 print_test.ae: each rule and its reversal, read's samples read
+#                                 and printed back byte for byte, the plans, trees, and the rules'
+#                                 negative controls, test/repr/clojure/rules-controls.edn,
+#                                 REPR_CLOJURE_RULES_CONTROLS: one passing fails the check)
+#        bin/repr-clojure check --suite  Clojure's test suite (test/, src/script/ and the top-level
+#                                 files at the pinned revision bin/clojure-tests uses) translated
+#                                 in place with --keep-ext, as bin/clojure-tests does; the tree's
+#                                 digest must equal test/repr/clojure/suite.sha256 (the
+#                                 translation by arbace.j2c.rename and bin/clojure-tests' sed
+#                                 before c2a, which it reproduced exactly on 2026-10-11); then
+#                                 printed back in place, equal to the suite byte for byte
+#        bin/repr-clojure check --roundtrip
+#                                 the round trips (bin/repr-clojure roundtrip), against
+#                                 test/repr/clojure/roundtrip-known.edn: Clojure -> Arbace ->
+#                                 Clojure over the frozen tree's clojure/ (bin/lib/tools.bash's
+#                                 frozen_clojure) and the suite, with --keep-ext (bin/clojure-tests'
+#                                 mode), into .ae files and into .ae files with --full (a .cljc's
+#                                 conditionals recorded, back as the .cljc byte for byte), and the
+#                                 suite's test libraries (the jars of --libs, downloaded by
+#                                 bin/clojure-tests' pins when missing; skipped, said so, when
+#                                 they cannot be, but in the gate, GATE_OUT set) the three ways too;
+#                                 Arbace -> Clojure -> Arbace over arbace/ (about 1 minute
+#                                 together); each corpus with its negative controls
+#                                 (test/repr/clojure/roundtrip-controls.edn: the round trip's text of
+#                                 one file against another's original must differ; one that passes,
+#                                 CONTROL FAILED, fails the check)
+#        bin/repr-clojure check --libs [GO-EXE]
+#                                 the suite's test libraries (test.check, test.generative,
+#                                 tools.namespace, data.generators, tools.reader, java.classpath:
+#                                 the jars bin/clojure-tests downloads) and a small library with a
+#                                 data_readers.cljc translated into .ae files,
+#                                 then test/repr/clojure/libs.ae run on them by the tools' host
+#                                 (the Go executable arbace_tool runs) and by the Go build GO-EXE
+#                                 (default target/arbace-go/<host arch>/arbace): every check must
+#                                 hold and each standard output must equal
+#                                 test/repr/clojure/libs.out, the JVM's (recorded on main's last
+#                                 target/stage2, 2026-10-12; after a change to libs.ae, record the
+#                                 host's .tmp/repr-clojure-check/host.out once it is checked);
+#                                 standard error is shown. Skips GO-EXE when it is missing. (Until
+#                                 standalone S4 the JVM build ran beside the Go one.)
+#        bin/repr-clojure check --roundtrip --only FILE
+#                                 GT8.4's rotation: the round trips of the files listed in FILE, one id a
+#                                 line, CORPUS:PATH (blank and # lines ignored; CORPUS one of frozen,
+#                                 suite-keep-ext, suite-ae, suite-full, libs-keep-ext, libs-ae, libs-full,
+#                                 arbace; PATH as the round trip names a difference, a library's file as
+#                                 JAR-NAME/path), from `check --roundtrip --ids`. A partial run: the
+#                                 directories holding a listed file are read and printed, only the listed
+#                                 files are judged, the known entries of the others are neither stale nor
+#                                 new, the recorded :counts are not enforced, a corpus with no listed file
+#                                 is left (said so, its tree not even fetched). The negative controls
+#                                 (test/repr/clojure/roundtrip-controls.edn, REPR_CLOJURE_ROUNDTRIP_CONTROLS;
+#                                 one crossed pair a corpus) are judged where their subject is listed, left
+#                                 otherwise. The failure lines: "  NEW
+#                                 CORPUS:PATH - why" and "  STALE CORPUS:PATH - ...". The other checks
+#                                 (unit tests, --suite, --libs) are not file-level: --only is refused
+#        bin/repr-clojure check --roundtrip --ids
+#                                 every file the round trips translate, CORPUS:PATH, one a line (the
+#                                 trees fetched or extracted as the round trips do; no committed record
+#                                 lists them: test/repr/clojure/roundtrip-known.edn holds only the
+#                                 differing files and the corpora's counts)
+# Writes under .tmp/repr-clojure-check/. Exit status 0 when every check passed.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+work=$root/.tmp/repr-clojure-check
+mkdir -p "$work"
+rev=98d735fab02f337cee654cb0629bddc09883a75a   # bin/clojure-tests' revision of Clojure
+. "$root/bin/lib/repr-clojure/libs.bash"
+lib_jars=$(lib_jars_of "$root/bin/clojure-tests") # bin/clojure-tests' deps, with their SHA-1 pins
+
+# suite_tree DIR: Clojure's suite as bin/clojure-tests takes it (test/, src/script/ and the
+# top-level files at the pinned revision), fetched once into $work/clojure, copied afresh to DIR
+suite_tree() {
+  local src=$work/clojure t=$1
+  if [ "$(git -C "$src" rev-parse HEAD 2> "$work/git.err" || true)" != "$rev" ]; then
+    echo "== fetch clojure/clojure $rev"
+    rm -rf "$src"; mkdir -p "$src"
+    git -C "$src" init -q
+    git -C "$src" remote add origin https://github.com/clojure/clojure
+    git -C "$src" fetch -q --depth 1 origin "$rev"
+    git -C "$src" checkout -q -f FETCH_HEAD
+  fi
+  rm -rf "$t"; mkdir -p "$t/src"
+  cp -r "$src/test" "$t/"; cp -r "$src/src/script" "$t/src/"
+  find "$src" -maxdepth 1 -type f -exec cp {} "$t/" \;
+}
+
+# lib_fetch LIBS: the suite's test libraries' jars (lib_jars) in LIBS, each checked against its
+# SHA-1 in bin/clojure-tests' deps (its pins, in the gate step's inputs) and downloaded from Maven
+# Central when missing or different, as bin/clojure-tests does (its lock: one maker at a time)
+lib_fetch() {
+  local libs=$1 coord sha jar
+  mkdir -p "$libs"
+  (
+    flock 9
+    sed -n '/^deps="$/,/^"$/p' "$root/bin/clojure-tests" | grep -v '"' | while read -r coord sha; do
+      [ -n "$coord" ] || continue
+      jar=$(basename "$(dirname "$coord")")-$(basename "$coord")
+      # lib_jars is one name a line (lib_jars_of, audit 076): matched as words
+      case " $(echo $lib_jars) " in *" $jar "*) ;; *) continue ;; esac
+      echo "$sha  $libs/$jar.jar" | sha1sum -c --status 2> /dev/null && continue
+      echo "== libs: download $coord"
+      curl -sfL -o "$libs/$jar.jar.tmp" "https://repo1.maven.org/maven2/$coord/$jar.jar" \
+        && echo "$sha  $libs/$jar.jar.tmp" | sha1sum -c --quiet \
+        && mv -f "$libs/$jar.jar.tmp" "$libs/$jar.jar" \
+        || { rm -f "$libs/$jar.jar.tmp"; echo "== libs: $coord not downloaded, or not its pinned SHA-1 $sha" >&2; exit 1; }
+    done
+  ) 9> "$(dirname "$libs")/lib.lock" || return 1
+  local j
+  for j in $lib_jars; do [ -f "$libs/$j.jar" ] || { echo "== libs: no $j in bin/clojure-tests' deps" >&2; return 1; }; done
+}
+
+digest() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
+
+# --only FILE and --ids (GT8.4): of --roundtrip alone
+only= ids=
+mode=${1:-}
+if [ $# -gt 0 ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) [ -f "${2:-}" ] || { echo "repr-clojure check: --only FILE: no such file: ${2:-}" >&2; exit 2; }
+              only=$2; shift 2 ;;
+      --ids) ids=1; shift ;;
+      *) break ;;
+    esac
+  done
+  set -- "$mode" "$@"
+fi
+if [ -n "$only$ids" ] && [ "$mode" != --roundtrip ]; then
+  echo "repr-clojure check: --only and --ids are of --roundtrip alone (the other checks are not file-level)" >&2; exit 2
+fi
+if [ -n "$only" ] && [ -n "$ids" ]; then echo "repr-clojure check: --only and --ids do not go together" >&2; exit 2; fi
+ids_of() { # CORPUS: the listed ids of the corpus, PATH a line, in $work/only-CORPUS.txt (empty: none)
+  local f=$work/only-$1.txt
+  grep -v '^[[:space:]]*#' "$only" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | grep -F "$1:" | sed -n "s/^$1://p" > "$f" || true
+  [ -s "$f" ]
+}
+case ${1:-} in
+"")
+  rm -rf "$work"/unit*
+  arbace_tool -p "$root/test" "${repr_clojure_sources[@]}" -D repr.clojure.work="$work" \
+    -D repr.clojure.rules-controls="${REPR_CLOJURE_RULES_CONTROLS:-$root/test/repr/clojure/rules-controls.edn}" -e "
+(require 'arbace.test 'repr.clojure.read-test 'repr.clojure.print-test)
+(let [r (arbace.test/run-tests 'repr.clojure.read-test 'repr.clojure.print-test)]
+  (System/exit (if (zero? (+ (:fail r) (:error r))) 0 1)))" ;;
+--suite)
+  suite_tree "$work/suite"
+  t=$work/suite-ae
+  rm -rf "$t"; cp -r "$work/suite" "$t"
+  "$root/bin/repr-clojure" read --in-place --keep-ext "$t"
+  got=$(digest "$t") want=$(cat "$root/test/repr/clojure/suite.sha256")
+  echo "suite digest $got"
+  if [ "$got" = "$want" ]; then echo "repr-clojure suite: as recorded"; else echo "repr-clojure suite: DIFFERS from test/repr/clojure/suite.sha256 ($want)"; exit 1; fi
+  # print: the translated suite printed back in place is Clojure's, byte for byte
+  "$root/bin/repr-clojure" print --in-place "$t"
+  if diff -r "$work/suite" "$t" > "$work/suite-print.diff"; then
+    echo "repr-clojure suite: printed back, equal to Clojure's byte for byte"
+  else
+    echo "repr-clojure suite: printed back, DIFFERS from Clojure's ($work/suite-print.diff)"; head -20 "$work/suite-print.diff"; exit 1
+  fi ;;
+--roundtrip)
+  # the corpora; each against its section of the known differences
+  known=$root/test/repr/clojure/roundtrip-known.edn
+  # the negative controls (GTS81 (a)), one crossed pair a corpus: a control that passes fails the corpus's run
+  controls=${REPR_CLOJURE_ROUNDTRIP_CONTROLS:-$root/test/repr/clojure/roundtrip-controls.edn}
+  status=0
+  # a list (--only): the corpora with a listed file only, each with its paths; --ids: every corpus's files
+  # prefixed CORPUS:
+  want() { # CORPUS: whether the corpus runs (a list names a file of it), or is left
+    [ -z "$only" ] && return 0
+    ids_of "$1" && return 0
+    echo "== $1: left (no listed file)"; return 1
+  }
+  rt() { local corpus=$1; shift
+         if [ -n "$ids" ]; then
+           "$root/bin/repr-clojure" roundtrip --ids "$@" | sed "s/^/$corpus:/" || status=1; return
+         fi
+         want "$corpus" || return 0
+         echo "== $corpus"
+         if [ -n "$only" ]; then
+           "$root/bin/repr-clojure" roundtrip --only "$work/only-$corpus.txt" --known "$known" --controls "$controls" --corpus "$corpus" "$@" \
+             | sed -E "s/^(  (NEW   |STALE ))/\1$corpus:/" || status=1
+         else
+           "$root/bin/repr-clojure" roundtrip --known "$known" --controls "$controls" --corpus "$corpus" "$@" || status=1
+         fi; }
+  # the trees: fetched or extracted when a corpus runs
+  need() { [ -z "$only" ] || { for c in "$@"; do ids_of "$c" && return 0; done; return 1; }; }
+  frozen=
+  if need frozen; then frozen=$(frozen_clojure)/clojure; fi
+  if need suite-keep-ext suite-ae suite-full; then suite_tree "$work/suite"; fi
+  rt frozen "$frozen"
+  rt suite-keep-ext --keep-ext "$work/suite"
+  rt suite-ae "$work/suite"
+  rt suite-full --full "$work/suite"
+  # the suite's test libraries, the jars bin/clojure-tests downloads (fetched here when missing,
+  # by its pins), each tree apart; without them (no network) skipped, said so, but in the gate
+  # (GATE_OUT set: bin/lib/gate-run.bash), where a pass must have judged them
+  libs=$root/.tmp/clojure-tests/lib
+  if ! need libs-keep-ext libs-ae libs-full; then
+    for c in libs-keep-ext libs-ae libs-full; do want $c || true; done
+  else
+  # fetched when missing (lib_fetch, by bin/clojure-tests' pins), then every jar of its deps checked against its
+  # SHA-1 pin (lib_verify, audit 076 finding 5): some missing or wrong fails; none there (no network) is lv 2
+  have=; lv=0; lib_fetch "$libs" || true
+  lib_verify "$root/bin/clojure-tests" "$libs" || lv=$?
+  [ $lv = 1 ] && status=1
+  [ $lv = 0 ] && have=1
+  if [ -n "$have" ]; then
+    rm -rf "$work/rt-jars"; mkdir -p "$work/rt-jars"
+    for j in $lib_jars; do mkdir -p "$work/rt-jars/$j"; unzip -q "$libs/$j.jar" -d "$work/rt-jars/$j"; done
+    rt libs-keep-ext --keep-ext "$work/rt-jars"/*
+    rt libs-ae "$work/rt-jars"/*
+    rt libs-full --full "$work/rt-jars"/*
+  elif [ $lv = 1 ]; then
+    echo "== libs: FAILED: a jar of bin/clojure-tests' deps is missing in $libs or not its pinned SHA-1 (above)"
+  elif [ -n "${GATE_OUT:-}" ]; then
+    echo "== libs: FAILED: the jars are not in $libs and could not be downloaded (the gate judges them)"; status=1
+  else
+    echo "== libs: SKIPPED: the jars are not in $libs and could not be downloaded (bin/clojure-tests downloads them)"
+  fi
+  fi
+  rt arbace --from-arbace "$root/arbace"
+  exit $status ;;
+--libs)
+  go=${2:-$root/target/arbace-go/$(arbace_host_arch)/arbace}
+  libs=$root/.tmp/clojure-tests/lib
+  jars=$lib_jars
+  lib_verify "$root/bin/clojure-tests" "$libs" || { echo "run bin/clojure-tests once (it downloads the jars)" >&2; exit 2; }
+  rm -rf "$work/jars" "$work/ae"; mkdir -p "$work/jars"
+  for j in $jars; do mkdir -p "$work/jars/$j"; unzip -q "$libs/$j.jar" -d "$work/jars/$j"; done
+  # a library with a data_readers.cljc (none of the jars has one): it must become a
+  # data_readers.ae, its conditionals resolved, whose tag test/repr/clojure/libs.ae reads
+  r=$work/jars/readers-lib
+  mkdir -p "$r/repr_clojure_readers"
+  cat > "$r/data_readers.cljc" <<'EOR'
+{repr-clojure/point #?(:cljs repr-clojure-readers.point/read-point-js :clj repr-clojure-readers.point/read-point)}
+EOR
+  cat > "$r/repr_clojure_readers/point.cljc" <<'EOR'
+(ns repr-clojure-readers.point
+  (:require [clojure.string :as str]))
+
+(defn read-point
+  "#repr-clojure/point [x y] reads as {:x x :y y :s \"x,y\"}."
+  [[x y]]
+  {:x x :y y :s (str/join "," [x y]) :ns #?(:clj (namespace `str/join) :cljs "cljs")})
+EOR
+  "$root/bin/repr-clojure" read -o "$work/ae" "$work/jars"/*
+  # nothing of Clojure's own may be left (the jars' .clj and .cljc files all became .ae)
+  if find "$work/ae" -name '*.clj' -o -name '*.cljc' | grep -q .; then
+    echo "repr-clojure libs: .clj or .cljc files left in $work/ae" >&2; exit 1
+  fi
+  status=0
+  host=$(arbace_host_exe)
+  echo "== the tools' host ($host)"
+  (cd "$work" && ARBACE_PATH=$work/ae "$host" "$root/test/repr/clojure/libs.ae") > "$work/host.out" 2> "$work/host.err" || status=1
+  cat "$work/host.out" "$work/host.err"
+  tail -1 "$work/host.out" | grep -q '^repr-clojure libs: all' || status=1
+  if cmp -s "$root/test/repr/clojure/libs.out" "$work/host.out"; then echo "the host's output equals test/repr/clojure/libs.out (the JVM's)"
+  else echo "the host's output differs from test/repr/clojure/libs.out:"; diff "$root/test/repr/clojure/libs.out" "$work/host.out" || true; status=1; fi
+  if [ -x "$go" ]; then
+    echo "== Go ($go)"
+    (cd "$work" && ARBACE_PATH=$work/ae "$go" "$root/test/repr/clojure/libs.ae") > "$work/go.out" 2> "$work/go.err" || status=1
+    if cmp -s "$root/test/repr/clojure/libs.out" "$work/go.out"; then echo "the Go build's output equals test/repr/clojure/libs.out"
+    else echo "the Go build's output differs from test/repr/clojure/libs.out:"; diff "$root/test/repr/clojure/libs.out" "$work/go.out" || true; status=1; fi
+    # warnings (standard error) are reported, not compared
+    cmp -s "$work/host.err" "$work/go.err" || { echo "standard error (not compared):"; diff "$work/host.err" "$work/go.err" || true; }
+  else
+    echo "== Go: no $go, skipped (bin/arbace-go --build)"
+  fi
+  exit $status ;;
+*) echo "usage: bin/repr-clojure check [--suite | --roundtrip [--only FILE | --ids] | --libs [GO-EXE]]" >&2; exit 2 ;;
+esac

@@ -1,0 +1,125 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapSearchEnumeration.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.toolkit.ctx Continuation)
+        '(com.sun.naming.internal NamingManagerHelper ObjectFactoriesFilter)
+        '(java.util Vector)
+        '(java.util.function Predicate)
+        '(javax.naming CompositeName Context Name NameClassPair NamingException)
+        '(javax.naming.directory Attributes BasicAttributes SearchResult)
+        '(javax.naming.ldap Control))
+
+(defclass ^:final LdapSearchEnumeration
+  :extends (AbstractLdapNamingEnumeration SearchResult)
+
+  (field ^:private ^Name startName)
+
+  (field ^:private ^LdapCtx$SearchArgs searchArgs nil)
+
+  (constructor :throws [NamingException] [this ^LdapCtx homeCtx ^LdapResult search_results
+                                          ^String starter ^LdapCtx$SearchArgs args
+                                          ^Continuation cont]
+    (super. homeCtx search_results (.-name args) cont)
+    (set! startName (javax.naming.ldap.LdapName. starter))
+    (set! searchArgs args))
+
+  (method ^:protected createItem :throws [NamingException] ^SearchResult [this ^String dn
+                                                                          ^Attributes attrs
+                                                                          ^{:tag (Vector Control)} respCtls]
+    (let [^:mutable ^Object obj nil
+          ^:mutable ^String relStart nil
+          ^:mutable ^String relHome nil
+          ^:mutable relative true]
+      (try
+        (let [^Name parsed (javax.naming.ldap.LdapName. dn)]
+          (if (and (some? startName) (.startsWith parsed startName))
+              (do
+                (set! relStart (.toString (.getSuffix parsed (.size startName))))
+                (set! relHome
+                      (.toString (.getSuffix parsed (.size (.-currentParsedDN (.-homeCtx this)))))))
+              (do
+                (set! relative false)
+                (set! relHome
+                      (set! relStart
+                            (LdapURL/toUrlString
+                              (.-hostname (.-homeCtx this))
+                              (.-port_number (.-homeCtx this))
+                              dn
+                              (.-hasLdapsScheme (.-homeCtx this))))))))
+        (catch NamingException e
+          (set! relative false)
+          (set! relHome
+                (set! relStart
+                      (LdapURL/toUrlString (.-hostname (.-homeCtx this))
+                                           (.-port_number (.-homeCtx this))
+                                           dn
+                                           (.-hasLdapsScheme (.-homeCtx this)))))))
+      (let [cn (CompositeName.)]
+        (when-not (.isEmpty relStart) (.add cn relStart))
+        (let [rcn (CompositeName.)]
+          (when-not (.isEmpty relHome) (.add rcn relHome))
+          (.setParents (.-homeCtx this) attrs rcn)
+          (when (.getReturningObjFlag (.-cons searchArgs))
+            (when (some? (.get attrs (aget Obj/JAVA_ATTRIBUTES Obj/CLASSNAME)))
+              (set! obj (Obj/decodeObject attrs)))
+            (when (nil? obj) (set! obj (LdapCtx. (.-homeCtx this) dn)))
+            (try
+              (set! obj
+                    (NamingManagerHelper/getDirObjectInstance
+                      obj
+                      rcn
+                      ^Context (when relative ^Context (.-homeCtx this))
+                      (.-envprops (.-homeCtx this))
+                      attrs
+                      (method-ref Predicate [Class] ObjectFactoriesFilter/checkLdapFilter)))
+              (catch NamingException e (throw e))
+              (catch Exception e
+                (let [ne (NamingException. "problem generating object using object factory")]
+                  (.setRootCause ne e)
+                  (throw ne))))
+            (let [^:mutable ^String/1 reqAttrs nil]
+              (when (some? (set! reqAttrs (.-reqAttrs searchArgs)))
+                (let [^Attributes rattrs (BasicAttributes. true)]
+                  (loop [^int i 0]
+                    (when (< i (alength reqAttrs))
+                      (.put rattrs (aget reqAttrs i) nil)
+                      (recur (unchecked-inc-int i))))
+                  (loop [^int i 0]
+                    (if (< i (alength Obj/JAVA_ATTRIBUTES))
+                        (if (nil? (.get rattrs (aget Obj/JAVA_ATTRIBUTES i)))
+                            (do
+                              (.remove attrs (aget Obj/JAVA_ATTRIBUTES i))
+                              (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))
+                        nil))))))
+          (let [^SearchResult sr (if (some? respCtls)
+                                     (SearchResultWithControls.
+                                       ^String (if relative (.toString cn) relStart)
+                                       obj
+                                       attrs
+                                       relative
+                                       (.convertControls (.-homeCtx this) respCtls))
+                                     (SearchResult.
+                                       ^String (if relative (.toString cn) relStart)
+                                       obj
+                                       attrs
+                                       relative))]
+            (.setNameInNamespace sr dn)
+            sr)))))
+
+  (method ^:public appendUnprocessedReferrals ^void [this ^LdapReferralException ex]
+    (set! startName nil)
+    (.appendUnprocessedReferrals super ex))
+
+  (method ^:protected getReferredResults :throws [NamingException] ^{:tag (AbstractLdapNamingEnumeration (? extends NameClassPair))} [this
+                                                                                                                                      ^LdapReferralContext refCtx]
+    (cast AbstractLdapNamingEnumeration
+          (.search refCtx (.-name searchArgs) (.-filter searchArgs) (.-cons searchArgs))))
+
+  (method ^:protected update ^void [this
+                                    ^{:tag (AbstractLdapNamingEnumeration (? extends NameClassPair))} ne]
+    (.update super ne)
+    (let [se (cast LdapSearchEnumeration ne)] (set! startName (.-startName se))))
+
+  (method setStartName ^void [this ^Name nm] (set! startName nm)))

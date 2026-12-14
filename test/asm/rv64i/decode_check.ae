@@ -1,0 +1,90 @@
+(ns asm.rv64i-decode-check
+  "rv64i's decoder held to RV4's (bin/rv64i decode-check; doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the core\"): every 16-bit
+  word (the three compressed quadrants: 49,152) and the 32-bit words of RV64GC's records (each record's fixed bits with its
+  variable bits at eight fillings) and of a seeded random set over the major opcodes, decoded by rv64i (Go, the generated
+  tables) and by arbace.asm.riscv64.decode (RV4, under RV64GC's features), a compressed word uncompressed by RV4's printer
+  (arbace.asm.riscv64.print/uncompress, RISCVRVC::uncompress). Each word's two answers compared as rv64i's Key: the operation
+  (the 32-bit record less its aq/rl suffix), the record decoded, the slots, aq, rl and size. The classes: `same` (both decode
+  to the same instruction, or both refuse the word), `hint` (RV4 decodes a compressed word no CompressPat uncompresses: a HINT
+  or reserved encoding, c.slli's shift of 0, c.addi's immediate of 0, ...; rv64i executes its 32-bit form, a no-op or the
+  operation with that operand) and `differ` (anything else, a failure). The negative control: the record names of the RV4
+  side shifted by one word must differ."
+  (:require [arbace.asm.riscv64.decode :as d]
+            [arbace.asm.riscv64.print :as pr]
+            [arbace.asm.riscv64.dgen :as dgen]
+            [arbace.string :as str]))
+
+(defn- reg-num [^String r]
+  (let [[_ k n] (re-matches #"([XF])(\d+)(?:_[A-Z]+)?" r)] (Long/parseLong n)))
+
+(defn- slot-of [nm ty] (#'dgen/slot-of nm ty))
+
+(defn key-of
+  "rv64i's Key of RV4's decoding {:inst :ops} of a word of `size` bytes, `rec` the record decoded."
+  [t mi rec size]
+  (let [i (get (:insns t) (:inst mi))
+        ops (d/mi-operands t i)
+        [op aq rl] (dgen/base-op (:inst mi))
+        slots (reduce (fn [m [o v]]
+                        (let [s (slot-of (:name o) (:type o))]
+                          (assoc m s (cond (:reg v) (reg-num (:reg v)) :else (:imm v)))))
+                      {} (map vector ops (:ops mi)))
+        g (fn [k] (get slots k 0))]
+    (str op " rec=" rec " rd=" (g "rd") " rs1=" (g "rs1") " rs2=" (g "rs2") " rs3=" (g "rs3") " rm=" (g "rm")
+         " pred=" (g "pred") " succ=" (g "succ") " aq=" aq " rl=" rl " size=" size " imm=" (g "imm") " imm2=" (g "imm2"))))
+
+(defn rv4-answer
+  "RV4's answer for the word w (hex text): [:refused] or [:insn KEY] or [:hint NAME]."
+  [t fs ^String hex]
+  (let [w (Long/parseLong hex 16)
+        size (if (= 3 (bit-and w 3)) 4 2)
+        bs (vec (for [i (range size)] (bit-and (bit-shift-right w (* 8 i)) 0xff)))
+        r (d/decode t fs bs 0)]
+    (cond (:fail r) [:refused]
+          (= size 2) (if-let [u (pr/uncompress t fs r)]
+                       [:insn (key-of t u (:inst r) 2)]
+                       [:hint (:inst r)])
+          :else [:insn (key-of t r (:inst r) 4)])))
+
+(defn words
+  "The words to check, as hex: every 16-bit word not ending in 11, the RV64GC records' 32-bit words at eight fillings, and
+  `n` seeded random 32-bit words (their low two bits 11, not a longer instruction)."
+  [t fs ^long n]
+  (let [rows (filter #(= 4 (:size (second %))) (dgen/records t fs))
+        fills [0 0xffffffff 0x55555555 0xaaaaaaaa 0x01010101 0x12345678 0x0f0f0f0f 0x10842108]
+        rnd (java.util.Random. 20261207)]
+    (concat (for [w (range 0x10000) :when (not= 3 (bit-and w 3))] (format "%04x" w))
+            (distinct (for [[_ i] rows f fills :let [[m v] (:enc i)]]
+                        (format "%08x" (bit-or (long v) (bit-and (long f) (bit-not (long m)) 0xffffffff)))))
+            (for [_ (range n) :let [w (bit-or (bit-and (.nextInt rnd) 0xffffffff) 3)] :when (not= 0x1f (bit-and w 0x1f))]
+              (format "%08x" w)))))
+
+(defn main
+  "WORK/words: the words; WORK/rv64i.txt: rv64i's answers (bin/rv64i decode-list); the comparison, its classes' counts and
+  the control; exit 1 on a difference or a control that passes."
+  [work phase]
+  (let [t (d/table) fs (d/features t 64 dgen/mattr)]
+    (if (= phase "words")
+      (spit (str work "/words") (str (str/join "\n" (words t fs 30000)) "\n"))
+      (let [go (into {} (for [l (str/split-lines (slurp (str work "/rv64i.txt"))) :let [[h k] (str/split l #"\t" 2)]] [h k]))
+            ws (str/split-lines (slurp (str work "/words")))
+            rv4 (into {} (for [w ws] [w (rv4-answer t fs w)]))
+            judge (fn [w a]
+                    (let [g (go w)]
+                      (case (first a)
+                        :refused (if (str/starts-with? g "!") :same :differ)
+                        :hint (if (str/starts-with? g "!") :differ :hint)
+                        :insn (if (= g (second a)) :same :differ))))
+            res (for [w ws] [w (judge w (rv4 w))])
+            counts (frequencies (map second res))
+            diffs (filter #(= :differ (second %)) res)
+            hints (frequencies (for [[w c] res :when (= c :hint)] (second (rv4 w))))
+            ;; the control: each word judged by the next word's RV4 answer; it must find differences
+            ctl (count (filter #(= :differ %) (map (fn [w a] (judge w a)) ws (map rv4 (rest ws)))))]
+        (doseq [[w _] (take 40 diffs)] (println "DIFF" w "\n  rv64i:" (go w) "\n  RV4:  " (pr-str (rv4 w))))
+        (println (str "rv64i decode-check: " (count ws) " words: " (get counts :same 0) " the same, " (get counts :hint 0)
+                      " hints (" (str/join ", " (for [[k v] (sort hints)] (str k " " v))) "), " (get counts :differ 0) " differ"))
+        (println (str "rv64i decode-check: control (each word against the next word's RV4 answer): "
+                      (if (pos? ctl) (str ctl " differ: fails as it must") "FAIL: no difference")))
+        (shutdown-agents)
+        (System/exit (if (and (empty? diffs) (pos? ctl)) 0 1))))))

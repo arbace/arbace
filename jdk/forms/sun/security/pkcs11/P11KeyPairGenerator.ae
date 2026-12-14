@@ -1,0 +1,322 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11KeyPairGenerator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security GeneralSecurityException
+                        InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        InvalidParameterException
+                        KeyPair
+                        KeyPairGeneratorSpi
+                        ProviderException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec
+                             DSAParameterSpec
+                             ECGenParameterSpec
+                             ECParameterSpec
+                             RSAKeyGenParameterSpec)
+        '(javax.crypto.spec DHParameterSpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE CK_MECHANISM PKCS11Constants PKCS11Exception)
+        '(sun.security.provider ParameterCache)
+        '(sun.security.rsa RSAKeyFactory)
+        '(sun.security.util SecurityProviderConstants))
+
+(defclass ^:final P11KeyPairGenerator
+  :extends KeyPairGeneratorSpi
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^long mechanism)
+
+  (field ^:private ^int keySize)
+
+  (field ^:private ^AlgorithmParameterSpec params)
+
+  (field ^:private ^BigInteger rsaPublicExponent RSAKeyGenParameterSpec/F4)
+
+  (field ^:private ^:final ^int minKeySize)
+
+  (field ^:private ^:final ^int maxKeySize)
+
+  (field ^:private ^SecureRandom random)
+
+  (constructor :throws [PKCS11Exception] [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (let [^:mutable ^int minKeyLen 0
+          ^:mutable maxKeyLen Integer/MAX_VALUE]
+      (try
+        (let [mechInfo (.getMechanismInfo token mechanism)]
+          (when (some? mechInfo)
+            (set! minKeyLen (.-iMinKeySize mechInfo))
+            (set! maxKeyLen (.-iMaxKeySize mechInfo))))
+        (catch PKCS11Exception p11e
+          (throw (ProviderException. "Unexpected error while getting mechanism info" p11e))))
+      (let [^:mutable ^int jdkMinKeyLen 512
+            ^:mutable jdkMaxKeyLen Integer/MAX_VALUE]
+        (switch algorithm
+          "EC"
+            (do
+              (set! keySize SecurityProviderConstants/DEF_EC_KEY_SIZE)
+              (set! jdkMinKeyLen 112)
+              (set! jdkMaxKeyLen 2048))
+          "DSA" (set! keySize SecurityProviderConstants/DEF_DSA_KEY_SIZE)
+          "RSA"
+            (do
+              (set! keySize SecurityProviderConstants/DEF_RSA_KEY_SIZE)
+              (set! jdkMaxKeyLen (unchecked-multiply-int 64 1024)))
+          "DH" (set! keySize SecurityProviderConstants/DEF_DH_KEY_SIZE)
+          (throw (ProviderException. "Unrecognized algorithm for checking key size")))
+        (when (< minKeyLen jdkMinKeyLen) (set! minKeyLen jdkMinKeyLen))
+        (when (> maxKeyLen jdkMaxKeyLen) (set! maxKeyLen jdkMaxKeyLen))
+        (when (< keySize minKeyLen) (set! keySize minKeyLen))
+        (when (> keySize maxKeyLen) (set! keySize maxKeyLen))
+        (set! (.-token this) token)
+        (set! (.-algorithm this) algorithm)
+        (set! (.-mechanism this) mechanism)
+        (set! (.-minKeySize this) minKeyLen)
+        (set! (.-maxKeySize this) maxKeyLen)
+        (.initialize this keySize nil))))
+
+  (method ^:public initialize ^void [this ^int keySize ^SecureRandom random]
+    (.ensureValid token)
+    (try
+      (.checkKeySize this keySize nil)
+      (catch InvalidAlgorithmParameterException e (throw (InvalidParameterException. e))))
+    (set! (.-params this) nil)
+    (when (.equals algorithm "EC")
+      (set! params (P11ECKeyFactory/getECParameterSpec keySize))
+      (when (nil? params)
+        (throw (InvalidParameterException.
+                 (java-str "No EC parameters available for key size " keySize " bits")))))
+    (set! (.-keySize this) keySize)
+    (set! (.-random this) random))
+
+  (method ^:public initialize :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                  ^:mutable ^AlgorithmParameterSpec params
+                                                                                  ^SecureRandom random]
+    (.ensureValid token)
+    (let [^:mutable ^int tmpKeySize 0]
+      (switch algorithm
+        "DH"
+          (if-instance [^DHParameterSpec dhParams params]
+            (do
+              (set! tmpKeySize (.bitLength (.getP dhParams)))
+              (.checkKeySize this tmpKeySize dhParams))
+            (throw (InvalidAlgorithmParameterException.
+                     "DHParameterSpec required for Diffie-Hellman")))
+        "RSA"
+          (if-instance [^RSAKeyGenParameterSpec rsaParams params]
+            (do
+              (set! tmpKeySize (.getKeysize rsaParams))
+              (.checkKeySize this tmpKeySize rsaParams)
+              (set! params nil)
+              (set! (.-rsaPublicExponent this) (.getPublicExponent rsaParams)))
+            (throw (InvalidAlgorithmParameterException. "RSAKeyGenParameterSpec required for RSA")))
+        "DSA"
+          (if-instance [^DSAParameterSpec dsaParams params]
+            (do
+              (set! tmpKeySize (.bitLength (.getP dsaParams)))
+              (.checkKeySize this tmpKeySize dsaParams))
+            (throw (InvalidAlgorithmParameterException. "DSAParameterSpec required for DSA")))
+        "EC"
+          (let [^:mutable ^ECParameterSpec ecParams nil]
+            (if-instance [^ECParameterSpec ecParameterSpec params]
+              (do
+                (set! ecParams (P11ECKeyFactory/getECParameterSpec ecParameterSpec))
+                (when (nil? ecParams)
+                  (throw (InvalidAlgorithmParameterException.
+                           (java-str "Unsupported curve: " params)))))
+              (if-instance [^ECGenParameterSpec ecGenParameterSpec params]
+                (let [name (.getName ecGenParameterSpec)]
+                  (set! ecParams (P11ECKeyFactory/getECParameterSpec name))
+                  (when (nil? ecParams)
+                    (throw (InvalidAlgorithmParameterException.
+                             (java-str "Unknown curve name: " name))))
+                  (set! params ecParams))
+                (throw (InvalidAlgorithmParameterException.
+                         "ECParameterSpec or ECGenParameterSpec required for EC"))))
+            (set! tmpKeySize (.getFieldSize (.getField (.getCurve ecParams))))
+            (.checkKeySize this tmpKeySize ecParams))
+        (throw (ProviderException. (java-str "Unknown algorithm: " algorithm))))
+      (set! (.-keySize this) tmpKeySize)
+      (set! (.-params this) params)
+      (set! (.-random this) random)))
+
+  (method ^:private checkKeySize :throws [InvalidAlgorithmParameterException] ^void [this
+                                                                                     ^int keySize
+                                                                                     ^AlgorithmParameterSpec params]
+    (when (<= keySize 0)
+      (throw (InvalidAlgorithmParameterException.
+               (java-str "key size must be positive, got " keySize))))
+    (when (< keySize minKeySize)
+      (throw (InvalidAlgorithmParameterException.
+               (java-str algorithm
+                         " key must be at least "
+                         minKeySize
+                         " bits. The specific key size "
+                         keySize
+                         " is not supported"))))
+    (when (> keySize maxKeySize)
+      (throw (InvalidAlgorithmParameterException.
+               (java-str algorithm
+                         " key must be at most "
+                         maxKeySize
+                         " bits. The specific key size "
+                         keySize
+                         " is not supported"))))
+    (if (.equals algorithm "EC")
+        (do
+          (when (< keySize 112)
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str "EC key size must be at least 112 bit. The specific key size "
+                               keySize
+                               " is not supported"))))
+          (when (> keySize 2048)
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str "EC key size must be at most 2048 bit. The specific key size "
+                               keySize
+                               " is not supported")))))
+        (do
+          (when (< keySize 512)
+            (throw (InvalidAlgorithmParameterException.
+                     (java-str algorithm
+                               " key size must be at least 512 bit. The specific key size "
+                               keySize
+                               " is not supported"))))
+          (cond
+            (.equals algorithm "RSA")
+              (let [^:mutable tmpExponent rsaPublicExponent]
+                (when (some? params)
+                  (set! tmpExponent (.getPublicExponent (cast RSAKeyGenParameterSpec params))))
+                (try
+                  (RSAKeyFactory/checkKeyLengths keySize tmpExponent minKeySize maxKeySize)
+                  (catch InvalidKeyException e (throw (InvalidAlgorithmParameterException. e)))))
+            (.equals algorithm "DH")
+              (if (some? params)
+                  (when (> keySize (unchecked-multiply-int 64 1024))
+                    (throw (InvalidAlgorithmParameterException.
+                             (java-str
+                               "DH key size must be at most 65536 bit. The specific key size "
+                               keySize
+                               " is not supported"))))
+                  (do
+                    (when (or (or (> keySize 8192) (< keySize 512))
+                              (not (== (bit-and-int keySize 0x3f) 0)))
+                      (throw
+                        (InvalidAlgorithmParameterException.
+                          (java-str
+                            "DH key size must be multiple of 64, and can only range from 512 to 8192 (inclusive). The specific key size "
+                            keySize
+                            " is not supported"))))
+                    (let [cache (ParameterCache/getCachedDHParameterSpec keySize)]
+                      (when (and (nil? cache) (> keySize 1024))
+                        (throw (InvalidAlgorithmParameterException.
+                                 (java-str "Unsupported " keySize "-bit DH parameter generation")))))))
+            (and (and (not (== keySize 3072)) (not (== keySize 2048)))
+                 (or (> keySize 1024) (not (== (bit-and-int keySize 0x3f) 0))))
+              (throw
+                (InvalidAlgorithmParameterException.
+                  (java-str
+                    "DSA key must be multiples of 64 if less than 1024 bits, or 2048, 3072 bits. The specific key size "
+                    keySize
+                    " is not supported")))))))
+
+  (method ^:public generateKeyPair ^KeyPair [this]
+    (.ensureValid token)
+    (let [^:mutable ^CK_ATTRIBUTE/1 publicKeyTemplate nil
+          ^:mutable ^CK_ATTRIBUTE/1 privateKeyTemplate nil
+          ^:mutable ^long keyType 0]
+      (switch algorithm
+        "RSA"
+          (do
+            (set! keyType PKCS11Constants/CKK_RSA)
+            (set! publicKeyTemplate
+                  (new CK_ATTRIBUTE/1
+                       [(CK_ATTRIBUTE. PKCS11Constants/CKA_MODULUS_BITS keySize)
+                        (CK_ATTRIBUTE. PKCS11Constants/CKA_PUBLIC_EXPONENT rsaPublicExponent)]))
+            (set! privateKeyTemplate (new CK_ATTRIBUTE/1 [])))
+        "DSA"
+          (do
+            (set! keyType PKCS11Constants/CKK_DSA)
+            (let [^:mutable ^DSAParameterSpec dsaParams nil]
+              (if (nil? params)
+                  (try
+                    (set! dsaParams (ParameterCache/getDSAParameterSpec keySize random))
+                    (catch GeneralSecurityException e
+                      (throw (ProviderException. "Could not generate DSA parameters" e))))
+                  (set! dsaParams (cast DSAParameterSpec params)))
+              (set! publicKeyTemplate
+                    (new CK_ATTRIBUTE/1
+                         [(CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME (.getP dsaParams))
+                          (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME (.getQ dsaParams))
+                          (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE (.getG dsaParams))]))
+              (set! privateKeyTemplate (new CK_ATTRIBUTE/1 []))))
+        "DH"
+          (do
+            (set! keyType PKCS11Constants/CKK_DH)
+            (let [^:mutable ^DHParameterSpec dhParams nil
+                  ^:mutable ^int privateBits 0]
+              (if (nil? params)
+                  (try
+                    (set! dhParams (ParameterCache/getDHParameterSpec keySize random))
+                    (set! privateBits (SecurityProviderConstants/getDefDHPrivateExpSize dhParams))
+                    (catch GeneralSecurityException e
+                      (throw (ProviderException. "Could not generate DH parameters" e))))
+                  (do
+                    (set! dhParams (cast DHParameterSpec params))
+                    (set! privateBits (.getL dhParams))
+                    (when (< privateBits 0)
+                      (set! privateBits (SecurityProviderConstants/getDefDHPrivateExpSize dhParams)))))
+              (set! publicKeyTemplate
+                    (new CK_ATTRIBUTE/1
+                         [(CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME (.getP dhParams))
+                          (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE (.getG dhParams))]))
+              (set! privateKeyTemplate
+                    (if (not (== privateBits 0))
+                        (new CK_ATTRIBUTE/1
+                             [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE_BITS privateBits)])
+                        (new CK_ATTRIBUTE/1 [])))))
+        "EC"
+          (do
+            (set! keyType PKCS11Constants/CKK_EC)
+            (let [encodedParams (P11ECKeyFactory/encodeParameters (cast ECParameterSpec params))]
+              (set! publicKeyTemplate
+                    (new CK_ATTRIBUTE/1
+                         [(CK_ATTRIBUTE. PKCS11Constants/CKA_EC_PARAMS encodedParams)]))
+              (set! privateKeyTemplate (new CK_ATTRIBUTE/1 []))))
+        (throw (ProviderException. (java-str "Unknown algorithm: " algorithm))))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession token))
+          (set! publicKeyTemplate
+                (.getAttributes token
+                                TemplateManager/O_GENERATE
+                                PKCS11Constants/CKO_PUBLIC_KEY
+                                keyType
+                                publicKeyTemplate))
+          (set! privateKeyTemplate
+                (.getAttributes token
+                                TemplateManager/O_GENERATE
+                                PKCS11Constants/CKO_PRIVATE_KEY
+                                keyType
+                                privateKeyTemplate))
+          (let [keyIDs (.C_GenerateKeyPair (.-p11 token)
+                                           (.id session)
+                                           (CK_MECHANISM. mechanism)
+                                           publicKeyTemplate
+                                           privateKeyTemplate)
+                publicKey (P11Key/publicKey session
+                                            (aget keyIDs 0)
+                                            algorithm
+                                            keySize
+                                            publicKeyTemplate)
+                privateKey (P11Key/privateKey session
+                                              (aget keyIDs 1)
+                                              algorithm
+                                              keySize
+                                              privateKeyTemplate)]
+            (KeyPair. publicKey privateKey))
+          (catch PKCS11Exception e (throw (ProviderException. e)))
+          (finally (.releaseSession token session)))))))

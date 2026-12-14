@@ -1,0 +1,93 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/ClassBasedParallelWorker.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.util Arrays Collections List Map Set)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Collectors)
+        '(org.testng IMethodInstance ITestNGMethod)
+        '(org.testng.annotations ITestAnnotation)
+        '(org.testng.collections Lists Sets)
+        '(org.testng.thread IWorker)
+        '(org.testng.xml XmlSuite$ParallelMode XmlTest))
+
+(defclass ClassBasedParallelWorker
+  :extends AbstractParallelWorker
+
+  (method ^:public createWorkers ^{:tag (List (IWorker ITestNGMethod))} [this
+                                                                         ^AbstractParallelWorker$Arguments arguments]
+    (let [^{:tag (List (IWorker ITestNGMethod))} result (Lists/newArrayList)
+          ^{:tag (Set (Class ?))} sequentialClasses (Sets/newHashSet)]
+      (for-each [^ITestNGMethod m (.getMethods arguments)]
+        (let [^{:tag (Class ?)} cls (.getRealClass m)
+              test (cast ITestAnnotation
+                         (.findAnnotation (.getFinder arguments) cls ITestAnnotation))]
+          (when (ClassBasedParallelWorker/isSequential
+                  test
+                  (.getCurrentXmlTest (.getTestContext arguments)))
+            (.add sequentialClasses cls))))
+      (let [^{:tag (List IMethodInstance)} methodInstances (Lists/newArrayList)]
+        (for-each [^ITestNGMethod tm (.getMethods arguments)]
+          (.addAll methodInstances (.methodsToMultipleMethodInstances this tm)))
+        (let [^{:tag (Set (Class ?))} processedClasses (Sets/newHashSet)
+              ^:mutable ^{:tag (Map String String)} params nil
+              ^:mutable ^{:tag (Class ?)} prevClass nil]
+          (for-each [^IMethodInstance im methodInstances]
+            (let [^{:tag (Class ?)} c (.getRealClass (.getTestClass (.getMethod im)))]
+              (when-not (.equals c prevClass)
+                (set! params (ClassBasedParallelWorker/getParameters im))
+                (set! prevClass c))
+              (if (.contains sequentialClasses c)
+                  (when-not (.contains processedClasses c)
+                    (.add processedClasses c)
+                    (let [worker (ClassBasedParallelWorker/createTestMethodWorker
+                                   arguments
+                                   methodInstances
+                                   params
+                                   c)]
+                      (.add result worker)))
+                  (let [worker (ClassBasedParallelWorker/createTestMethodWorker
+                                 arguments
+                                 (Collections/singletonList im)
+                                 params
+                                 c)]
+                    (.add result worker)))))
+          result))))
+
+  (method ^:private ^:static findClasses ^{:tag (List IMethodInstance)} [^{:tag (List IMethodInstance)} methodInstances
+                                                                         ^{:tag (Class ?)} c]
+    (cast List
+          (.collect (.filter (.stream methodInstances)
+                             (lambda Predicate ^boolean [^IMethodInstance mi]
+                               (identical? (.getRealClass (.getTestClass (.getMethod mi))) c)))
+                    (Collectors/toList))))
+
+  (method ^:private ^:static createTestMethodWorker ^TestMethodWorker [^AbstractParallelWorker$Arguments attributes
+                                                                       ^{:tag (List IMethodInstance)} methodInstances
+                                                                       ^{:tag (Map String String)} params
+                                                                       ^{:tag (Class ?)} c]
+    (let [invoker (.getInvoker attributes)
+          testInvoker (.getTestInvoker invoker)
+          configInvoker (.getConfigInvoker invoker)]
+      (TestMethodWorker. testInvoker
+                         configInvoker
+                         (ClassBasedParallelWorker/findClasses methodInstances c)
+                         params
+                         (.getConfigMethods attributes)
+                         (.getClassMethodMap attributes)
+                         (.getTestContext attributes)
+                         (.getListeners attributes))))
+
+  (method ^:private methodsToMultipleMethodInstances ^{:tag (List MethodInstance)} [this &
+                                                                                    ^ITestNGMethod/1 methods]
+    (cast List
+          (.collect (.map (Arrays/stream methods)
+                          (method-ref Function ^MethodInstance [ITestNGMethod] MethodInstance/new))
+                    (Collectors/toList))))
+
+  (method ^:private ^:static isSequential ^boolean [^ITestAnnotation test ^XmlTest xmlTest]
+    (or (and (some? test) (.getSingleThreaded test))
+        (.equals XmlSuite$ParallelMode/CLASSES (.getParallel xmlTest))))
+
+  (method ^:private ^:static getParameters ^{:tag (Map String String)} [^IMethodInstance im]
+    (let [xmlTest (.getXmlTest (.getMethod im))] (.findMethodParameters (.getMethod im) xmlTest))))

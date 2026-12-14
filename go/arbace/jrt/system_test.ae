@@ -1,0 +1,437 @@
+;; jrt's tests: weak references with a forced GC, System, Runtime and the host
+;; (doc/go/JRT-NOTES.md, phase 2a).
+(in-ns 'go.arbace.jrt)
+
+(go/file "system_test.go"
+  :imports [[fmt "fmt"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [syscall "syscall"] [testing "testing"]
+            [time "time"]])
+
+(go/func gcUntil "gcUntil collects until ok or 50 tries; whether ok.\n" ^bool [^{:tag (func [] [bool])} ok]
+  (for [i 0] (< i 50) (inc! i)
+    (runtime/GC)
+    (when (ok)
+      (return true))
+    (time/Sleep time/Millisecond))
+  false)
+
+(go/func TestWeakReferences
+  "A weak referent that becomes unreachable is cleared and its reference enqueued (Keyword's
+table); a reachable one stays; a soft one stays until clear.\n"
+  [^{:tag (* testing/T)} t]
+  (let [q (ReferenceQueue_New)
+        kept (Str "kept")
+        wk (WeakReference_New_O_ReferenceQueue kept q)
+        wd (WeakReference_New_O_ReferenceQueue (Str "dropped") q)
+        wn (WeakReference_New_O (StringBuilder_New))
+        sr (SoftReference_New_O (Str "soft"))]
+    (when (or (!= (.Get__O wk) kept) (not (.RefersTo_O__Z wk kept)))
+      (.Error t "get of a live referent"))
+    (when (not (gcUntil (fn ^bool [] (and (== (.Get__O wd) nil) (== (.Get__O wn) nil)))))
+      (.Error t "unreachable referents not cleared after GC"))
+    (when (not (gcUntil (fn ^bool [] (.IsEnqueued__Z wd))))
+      (.Error t "not enqueued"))
+    (let [r (.Poll__Reference q)]
+      (when (!= r (conv Reference_I wd))
+        (.Errorf t "poll: %v" r)))
+    (when (!= (.Poll__Reference q) nil)
+      (.Error t "a live referent was enqueued"))
+    (when (or (!= (.Get__O wk) kept) (== (.Get__O sr) nil))
+      (.Error t "live or soft referent cleared"))
+    (runtime/KeepAlive kept)
+    ;; the Java type of the referent survives the round trip through the weak pointer
+    (let [sb (StringBuilder_New_String (Str "abc"))
+          w (WeakReference_New_O sb)
+          (values back ok) (assert (* StringBuilder) (.Get__O w))]
+      (when (or (not ok) (!= back sb))
+        (.Error t "the referent's type"))
+      (runtime/KeepAlive sb))
+    ;; clear and enqueue by hand; remove with a timeout
+    (.Clear__V sr)
+    (when (!= (.Get__O sr) nil)
+      (.Error t "clear"))
+    (let [q2 (ReferenceQueue_New)
+          w (WeakReference_New_O_ReferenceQueue kept q2)
+          t0 (time/Now)]
+      (when (or (!= (.Remove_J__Reference q2 10) nil) (< (time/Since t0) (* 10 time/Millisecond)))
+        (.Error t "remove(10) on an empty queue"))
+      (when (or (not (.Enqueue__Z w)) (.Enqueue__Z w) (!= (.Get__O w) nil) (!= (.Remove__Reference q2) (conv Reference_I w)))
+        (.Error t "enqueue"))
+      (runtime/KeepAlive kept))))
+
+(go/var ^{:tag (slice any) :doc "plainNoise: live tiny objects beside the referents of TestWeakPlainObject.\n"} plainNoise)
+
+(go/func TestWeakPlainObject
+  "A weak referent that is a plain new Object() is cleared and enqueued once unreachable (round 54: objectInstance
+is 16 bytes, out of Go's tiny allocator, whose blocks are freed only when every object in them is dead), with live
+tiny objects allocated beside it, 50 times (jdk/java/lang/ref's NullQueue, ReferenceEnqueue).\n"
+  [^{:tag (* testing/T)} t]
+  (let [cleared 0]
+    (for [i 0] (< i 50) (inc! i)
+      (let [q (ReferenceQueue_New)
+            w (WeakReference_New_O_ReferenceQueue (Object_New) q)]
+        (set! plainNoise (append plainNoise (new int32) (new int32) (new int32)))
+        (when (and (gcUntil (fn ^bool [] (== (.Get__O w) nil))) (gcUntil (fn ^bool [] (.IsEnqueued__Z w))))
+          (inc! cleared))))
+    (when (!= cleared 50)
+      (.Errorf t "plain objects cleared and enqueued: %d of 50" cleared))))
+
+(go/func TestSystem [^{:tag (* testing/T)} t]
+  (when (or (!= (.String (System_LineSeparator__String)) "\n")
+            (!= (.String (System_GetProperty_String__String (Str "line.separator"))) "\n")
+            (!= (.String (System_GetProperty_String__String (Str "file.separator"))) "/")
+            (!= (.String (System_GetProperty_String__String (Str "os.name"))) "Linux"))
+    (.Error t "properties"))
+  (let [arch (.String (System_GetProperty_String__String (Str "os.arch")))]
+    (when (and (!= arch "amd64") (!= arch "aarch64"))
+      (.Errorf t "os.arch %s" arch)))
+  (when (!= (System_GetProperty_String__String (Str "no.such.property")) nil)
+    (.Error t "a missing property"))
+  (when (!= (.String (System_GetProperty_String_String__String (Str "no.such.property") (Str "dflt"))) "dflt")
+    (.Error t "the default"))
+  (when (or (!= (System_SetProperty_String_String__String (Str "jrt.test") (Str "1")) nil)
+            (!= (.String (System_SetProperty_String_String__String (Str "jrt.test") (Str "2"))) "1")
+            (!= (.String (System_ClearProperty_String__String (Str "jrt.test"))) "2")
+            (!= (System_GetProperty_String__String (Str "jrt.test")) nil))
+    (.Error t "setProperty, clearProperty"))
+  (when (or (!= (res (fn ^string [] (System_GetProperty_String__String nil) "x")) "!java.lang.NullPointerException: key can't be null")
+            (!= (res (fn ^string [] (System_GetProperty_String__String (Str "")) "x")) "!java.lang.IllegalArgumentException: key can't be empty"))
+    (.Error t "the key checks"))
+  (let [a (System_NanoTime__J)
+        ms (System_CurrentTimeMillis__J)]
+    (time/Sleep time/Millisecond)
+    (when (< (- (System_NanoTime__J) a) 1000000)
+      (.Error t "nanoTime"))
+    (let [d (- ms (.UnixMilli (time/Now)))]
+      (when (or (> d 1000) (< d -1000))
+        (.Errorf t "currentTimeMillis off by %d ms" d))))
+  (when (or (== (System_Getenv_String__String (Str "PATH")) nil) (!= (System_Getenv_String__String (Str "JRT_NO_SUCH_VARIABLE")) nil))
+    (.Error t "getenv"))
+  (when (< (.AvailableProcessors__I (Runtime_GetRuntime__Runtime)) 1)
+    (.Error t "availableProcessors"))
+  (let [names (strings/Join (PropertyNames) " ")]
+    (when (not (strings/Contains names "user.dir"))
+      (.Errorf t "property names: %s" names)))
+  ;; exit goes to the host after the shutdown hooks
+  (let [^bool hookRan false
+        (values _ code) (withCapturedHost
+                          (fn []
+                            (.AddShutdownHook_Thread__V (Runtime_GetRuntime__Runtime)
+                                                        (Thread_New_Runnable (RunnableOf (fn [] (set! hookRan true)))))
+                            (System_Exit_I__V 3)))]
+    (when (or (!= code 3) (not hookRan))
+      (.Errorf t "exit: code %d, hook ran %v" code hookRan)))
+  ;; the host's standard streams
+  (let [(values out _) (withCapturedHost (fn [] (.WriteString Stderr "to stderr")))]
+    (when (!= out "to stderr")
+      (.Errorf t "Stderr: %q" out))))
+
+(go/func TestRemoveShutdownHook
+  "TestRemoveShutdownHook: Runtime.removeShutdownHook as jdk26u's ApplicationShutdownHooks.remove: true for a registered
+hook, which no longer runs, false for one not registered (or removed already), NullPointerException for null, and once
+the hooks have started IllegalStateException(\"Shutdown in progress\") from add and remove alike.\n"
+  [^{:tag (* testing/T)} t]
+  (let [rt (Runtime_GetRuntime__Runtime)
+        rm (fn ^string [^Thread_I x] (res (fn ^string [] (strconv/FormatBool (.RemoveShutdownHook_Thread__Z rt x)))))
+        ^bool ran false
+        ^bool kept false
+        h (Thread_New_Runnable (RunnableOf (fn [] (set! ran true))))
+        k (Thread_New_Runnable (RunnableOf (fn [] (set! kept true))))]
+    ;; an earlier test's System.exit ran the hooks: start over
+    (.Lock hookMu)
+    (set! hooksRun false)
+    (set! hooks nil)
+    (.Unlock hookMu)
+    (.AddShutdownHook_Thread__V rt h)
+    (.AddShutdownHook_Thread__V rt k)
+    (when (!= (rm h) "true")
+      (.Error t "remove of a registered hook"))
+    (when (!= (rm h) "false")
+      (.Error t "remove of a removed hook"))
+    (when (!= (rm (Thread_New_Runnable (RunnableOf (fn [])))) "false")
+      (.Error t "remove of a hook never registered"))
+    (when (!= (rm nil) "!java.lang.NullPointerException")
+      (.Errorf t "remove of null: %s" (rm nil)))
+    (let [(values _ code) (withCapturedHost (fn [] (System_Exit_I__V 0)))]
+      (when (or (!= code 0) ran (not kept))
+        (.Errorf t "exit: code %d, removed hook ran %v, kept hook ran %v" code ran kept)))
+    (when (!= (rm k) "!java.lang.IllegalStateException: Shutdown in progress")
+      (.Errorf t "remove after the hooks started: %s" (rm k)))
+    (when (!= (res (fn ^string [] (.AddShutdownHook_Thread__V rt (Thread_New_Runnable (RunnableOf (fn [])))) "added"))
+              "!java.lang.IllegalStateException: Shutdown in progress")
+      (.Error t "add after the hooks started"))
+    (.Lock hookMu)
+    (set! hooksRun false)
+    (.Unlock hookMu)))
+
+(go/func TestRuntimeVersion "TestRuntimeVersion: Runtime.version() is the JDK build's, as the JDK's (JCS192:
+SerialRecordLocks.java's recorded line: 26.0.2.1-internal-adhoc.root.jdk26u, feature 26, interim 0, update 2,
+patch 1, hash -526613477), and jdk26u's Version rules over versions made without parts.\n"
+  [^{:tag (* testing/T)} t]
+  (let [v (Runtime_Version__Runtime_Version)
+        p (addr (lit Runtime_Version :feature 26))
+        w (addr (lit Runtime_Version :feature 26 :update 1))
+        rel (addr (lit Runtime_Version :feature 26 :update 2 :patch 1 :n 4))]
+    (when (or (!= (.Feature__I v) 26) (!= (.Interim__I v) 0) (!= (.Update__I v) 2) (!= (.Patch__I v) 1))
+      (.Error t "the version's numbers"))
+    (when (!= (.String (.ToString__String v)) "26.0.2.1-internal-adhoc.root.jdk26u")
+      (.Errorf t "toString %s" (.String (.ToString__String v))))
+    (when (or (!= (.String (.ToString__String p)) "26") (!= (.String (.ToString__String w)) "26.0.1")
+              (!= (.String (.ToString__String (addr (lit Runtime_Version :feature 26 :opt "x" :hasOpt true)))) "26+-x"))
+      (.Error t "toString of the parts"))
+    (when (!= (.HashCode__I v) -526613477)
+      (.Errorf t "hashCode %d" (.HashCode__I v)))
+    ;; the JDK's for 26: ((17 + (31 + 26)) * 17 * 17 * 17), the list's hash, then three empty Optionals'
+    (when (!= (.HashCode__I p) 363562)
+      (.Errorf t "hashCode %d" (.HashCode__I p)))
+    ;; the numbers' counts differ by 2 (jdk26u's size - oSize); a pre-release is below its release
+    (when (or (!= (.CompareTo_Runtime_Version__I p w) -2) (!= (.CompareTo_O__I w p) 2)
+              (>= (.CompareTo_Runtime_Version__I v rel) 0) (<= (.CompareTo_Runtime_Version__I v w) 0)
+              (!= (.CompareTo_Runtime_Version__I v v) 0) (not (.Equals_O__Z p (addr (lit Runtime_Version :feature 26))))
+              (.Equals_O__Z v rel) (.Equals_O__Z p w) (.Equals_O__Z p nil))
+      (.Error t "compareTo, equals"))
+    (when (or (!= (.String (.GetName__String (.GetClass__Class v))) "java.lang.Runtime$Version")
+              (not (Runtime_Version_InstanceOf v)) (Runtime_Version_InstanceOf (Runtime_GetRuntime__Runtime)))
+      (.Error t "the class"))
+    (when (or (!= (.String (System_GetProperty_String__String (Str "java.version"))) "26.0.2.1-internal")
+              (!= (.String (System_GetProperty_String__String (Str "java.runtime.version"))) "26.0.2.1-internal-adhoc.root.jdk26u")
+              (!= (.String (.-moduleVersion (frameElement "java.lang.Thread" "run" "Thread.java" 1))) "26.0.2.1-internal"))
+      (.Error t "the properties or a frame's module version"))))
+
+(go/func versionPart "versionPart is an Optional part as the probe prints it: its text, or - when empty.\n"
+  ^string [^bool has ^string s]
+  (when has
+    (return s))
+  "-")
+
+(go/func TestRuntimeVersionParse "TestRuntimeVersionParse: Version.parse as jdk26u's (JCS304 (b), JCS293): each string's toString,
+numbers, parts and hashCode, or its exception's message, as the JDK's (the platform's jdk26u build's java, recorded
+2026-11-09 by a probe program, doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: JCS304 (b), JCS293\"), and compareTo,
+equals with builds.\n"
+  [^{:tag (* testing/T)} t]
+  (let [ok (lit (slice (slice string))
+                (lit (slice string) "26" "26" "26 0 0 0 1 - - - 363562")
+                (lit (slice string) "9" "9" "9 0 0 0 1 - - - 280041")
+                (lit (slice string) "26.0.2.1-internal-adhoc.root.jdk26u" "26.0.2.1-internal-adhoc.root.jdk26u" "26 0 2 1 4 internal - adhoc.root.jdk26u -526613477")
+                (lit (slice string) "9.0.1+11" "9.0.1+11" "9 0 1 0 3 - 11 - 188944341")
+                (lit (slice string) "9-ea+20-foo" "9-ea+20-foo" "9 0 0 0 1 ea 20 foo 1314847")
+                (lit (slice string) "9+-x" "9+-x" "9 0 0 0 1 - - x 280161")
+                (lit (slice string) "9-ea" "9-ea" "9 0 0 0 1 ea - - 1212933")
+                (lit (slice string) "1.2.3.4.5.6" "1.2.3.4.5.6" "1 2 3 4 6 - - - 778309797")
+                (lit (slice string) "9+11-opt.1" "9+11-opt.1" "9 0 0 0 1 - 11 opt.1 106240602")
+                (lit (slice string) "9.0.0.1" "9.0.0.1" "9 0 0 1 4 - - - 1559648458")
+                (lit (slice string) "26.1-a" "26.1-a" "26 1 0 0 2 a - - 8797738"))
+        bad (lit (slice (slice string))
+                 (lit (slice string) "0" "Invalid version string: '0'")
+                 (lit (slice string) "" "For input string: \"\"")
+                 (lit (slice string) "09" "Invalid version string: '09'")
+                 (lit (slice string) "9.0" "Invalid version string: '9.0'")
+                 (lit (slice string) "9+" "'+' found with neither build or optional components: '9+'")
+                 (lit (slice string) "9-ea+" "'+' found with neither build or optional components: '9-ea+'")
+                 (lit (slice string) "9-x+-y" "'+' found with pre-release and optional components:'9-x+-y'")
+                 (lit (slice string) "9-" "Invalid version string: '9-'")
+                 (lit (slice string) "99999999999" "For input string: \"99999999999\"")
+                 (lit (slice string) "9.99999999999" "For input string: \"99999999999\"")
+                 (lit (slice string) "9+99999999999" "For input string: \"99999999999\"")
+                 (lit (slice string) "x" "Invalid version string: 'x'"))]
+    (range [_ c ok]
+      (let [v (Runtime_Version_Parse_String__Runtime_Version (Str (aget c 0)))
+            b "-"]
+        (when (.-hasBuild v)
+          (set! b (strconv/Itoa (conv int (.-build v)))))
+        (let [got (fmt/Sprintf "%d %d %d %d %d %s %s %s %d" (.Feature__I v) (.Interim__I v) (.Update__I v) (.Patch__I v)
+                               (len (.numbers v)) (versionPart (.-hasPre v) (.-pre v)) b (versionPart (.-hasOpt v) (.-opt v)) (.HashCode__I v))]
+          (when (or (!= (.String (.ToString__String v)) (aget c 1)) (!= got (aget c 2)))
+            (.Errorf t "parse %q: %s %s, the JDK's %s %s" (aget c 0) (.String (.ToString__String v)) got (aget c 1) (aget c 2))))))
+    (range [_ c bad]
+      (let [s (aget c 0)
+            m (thrown (fn [] (Runtime_Version_Parse_String__Runtime_Version (Str s))))]
+        (when (!= m (aget c 1))
+          (.Errorf t "parse %q: %q, the JDK's %q" s m (aget c 1)))))
+    ;; the exceptions' classes: NumberFormatException for the numbers, IllegalArgumentException else
+    (let [nfe false iae false]
+      ((fn []
+         (defer ((fn [] (let [r (recover)] (set! nfe (NumberFormatException_InstanceOf r))))))
+         (Runtime_Version_Parse_String__Runtime_Version (Str "99999999999"))))
+      ((fn []
+         (defer ((fn [] (let [r (recover)] (set! iae (IllegalArgumentException_InstanceOf r))))))
+         (Runtime_Version_Parse_String__Runtime_Version (Str "9+"))))
+      (when (or (not nfe) (not iae))
+        (.Error t "the exceptions' classes")))
+    ;; the JDK's line: -1 1 1 -1 true false
+    (let [x (Runtime_Version_Parse_String__Runtime_Version (Str "9+11"))
+          y (Runtime_Version_Parse_String__Runtime_Version (Str "9+12"))
+          z (Runtime_Version_Parse_String__Runtime_Version (Str "9"))]
+      (when (or (!= (.CompareTo_Runtime_Version__I x y) -1) (!= (.CompareTo_Runtime_Version__I y x) 1)
+                (!= (.CompareTo_Runtime_Version__I x z) 1) (!= (.CompareTo_Runtime_Version__I z x) -1)
+                (not (.Equals_O__Z x (Runtime_Version_Parse_String__Runtime_Version (Str "9+11")))) (.Equals_O__Z x y))
+        (.Error t "compareTo, equals with builds"))
+      (when (or (!= (.Major__I x) 9) (!= (.Minor__I x) 0) (!= (.Security__I x) 0))
+        (.Error t "major, minor, security"))
+      ;; the optional part ignored (jdk26u: 9+11-a and 9+11-b compare 0 and are equal ignoring it, not otherwise)
+      (let [a (Runtime_Version_Parse_String__Runtime_Version (Str "9+11-a"))
+            b (Runtime_Version_Parse_String__Runtime_Version (Str "9+11-b"))]
+        (when (or (!= (.CompareToIgnoreOptional_Runtime_Version__I a b) 0) (not (.EqualsIgnoreOptional_O__Z a b))
+                  (>= (.CompareTo_Runtime_Version__I a b) 0) (.Equals_O__Z a b) (.EqualsIgnoreOptional_O__Z a y)
+                  (!= (.CompareToIgnoreOptional_Runtime_Version__I a y) -1))
+          (.Error t "compareToIgnoreOptional, equalsIgnoreOptional"))))))
+
+(go/func TestPhantomReferences
+  "PhantomReference (F17): get is null, refersTo is the referent; an unreachable referent's reference is
+enqueued by the thread \"Reference Handler\" (system group); enqueue and clear by hand; a null referent's
+reference enqueues by hand; System.runFinalization keeps the interrupt status.\n"
+  [^{:tag (* testing/T)} t]
+  (let [q (ReferenceQueue_New)
+        kept (StringBuilder_New_String (Str "kept"))
+        pk (PhantomReference_New_O_ReferenceQueue kept q)
+        pd (PhantomReference_New_O_ReferenceQueue (StringBuilder_New_String (Str "dropped")) q)]
+    (when (!= (.Get__O pk) nil)
+      (.Error t "a phantom reference's get is not null"))
+    (when (or (not (.RefersTo_O__Z pk kept)) (.RefersTo_O__Z pk nil) (.RefersTo_O__Z pk (Str "other")))
+      (.Error t "refersTo of a live phantom referent"))
+    (let [^Reference_I got nil]
+      (for [i 0] (and (< i 100) (== got nil)) (inc! i)
+        (System_Gc__V)
+        (set! got (.Remove_J__Reference q 20)))
+      (when (!= got (conv Reference_I pd))
+        (.Errorf t "the collected referent's reference not enqueued: %v" got)))
+    (when (not (.RefersTo_O__Z pd nil))
+      (.Error t "an enqueued phantom reference still refers"))
+    (when (!= (.Poll__Reference q) nil)
+      (.Error t "a live phantom referent was enqueued"))
+    (runtime/KeepAlive kept)
+    ;; the handler is a live daemon thread of the system group
+    (let [found false]
+      (range [_ th (allPlatformThreads)]
+        (when (== (.String (.Load (.-name th))) "Reference Handler")
+          (set! found (and (.Load (.-daemon th)) (== (.-group th) systemThreadGroup)))))
+      (when (not found)
+        (.Error t "no thread \"Reference Handler\" in the system group")))
+    ;; by hand, and a null referent (EnqueueNullRef)
+    (let [q2 (ReferenceQueue_New)
+          p (PhantomReference_New_O_ReferenceQueue kept q2)
+          pn (PhantomReference_New_O_ReferenceQueue nil q2)]
+      (when (or (not (.Enqueue__Z p)) (.Enqueue__Z p) (not (.RefersTo_O__Z p nil)))
+        (.Error t "enqueue by hand"))
+      (when (not (.Enqueue__Z pn))
+        (.Error t "enqueue of a null referent's phantom reference"))
+      (when (or (!= (.Poll__Reference q2) (conv Reference_I p)) (!= (.Poll__Reference q2) (conv Reference_I pn)))
+        (.Error t "the queue's order"))
+      (let [pc (PhantomReference_New_O_ReferenceQueue kept nil)]
+        (.Clear__V pc)
+        (when (not (.RefersTo_O__Z pc nil))
+          (.Error t "clear")))
+      (runtime/KeepAlive kept))
+    (let [me (CurrentThread)]
+      (.Interrupt__V me)
+      (System_RunFinalization__V)
+      (when (not (Thread_Interrupted__Z))
+        (.Error t "runFinalization cleared the interrupt status")))
+    (when (not (PhantomReference_InstanceOf pk))
+      (.Error t "instanceof PhantomReference"))))
+
+;; finalization (the user's JMS1 (a), 2026-11-24; finalize.ae): a finalizable object no longer reachable has its
+;; finalize() run once, on the thread "Finalizer" or by runFinalization's "Secondary finalizer", never the caller's
+
+(go/type finTest
+  "finTest is a Java object whose class declares finalize(): it sends the running thread's name; padded past Go's
+tiny allocator by the channel.\n"
+  (struct objectInstance ^{:tag (chan string)} ch))
+
+(go/method Finalize__V [^{:tag (* finTest)} f]
+  (>! (.-ch f) (.String (.GetName__String (CurrentThread)))))
+
+(go/func finDrop "finDrop makes a finalizable finTest and drops it.\n" [^{:tag (chan string)} ch]
+  (RegisterFinalizer (addr (lit finTest :ch ch))))
+
+(go/func TestFinalization [^{:tag (* testing/T)} t]
+  (let [ch (make (chan string) 4)
+        ^string name ""]
+    (finDrop ch)
+    (for [i 0] (and (< i 50) (== name "")) (inc! i)
+      (System_RunFinalization__V)
+      (select
+        (case [n (<! ch)] (set! name n))
+        (case (<! (time/After (* 20 time/Millisecond))))))
+    (when (and (!= name "Finalizer") (!= name "Secondary finalizer"))
+      (.Errorf t "finalize() not run on a finalizer thread: %q" name))
+    (System_RunFinalization__V)
+    (select
+      (case [n (<! ch)] (.Errorf t "finalize() run twice (%q)" n))
+      (default))))
+
+(go/func TestLoadLibrary
+  "TestLoadLibrary: System.loadLibrary and Runtime.loadLibrary fail as jdk26u's for a library found nowhere (jrt loads
+none): UnsatisfiedLinkError naming java.library.path and its value, the directory separator's own message for a name
+with a /, NullPointerException for null.\n"
+  [^{:tag (* testing/T)} t]
+  (let [old (System_GetProperty_String__String (Str "java.library.path"))
+        sys (fn ^string [^{:tag (* String)} n] (res (fn ^string [] (System_LoadLibrary_String__V n) "loaded")))
+        rt (fn ^string [^{:tag (* String)} n] (res (fn ^string [] (.LoadLibrary_String__V (Runtime_GetRuntime__Runtime) n) "loaded")))]
+    (System_SetProperty_String_String__String (Str "java.library.path") (Str "/usr/lib:/lib"))
+    (when [r (sys (Str "zip"))] (!= r "!java.lang.UnsatisfiedLinkError: no zip in java.library.path: /usr/lib:/lib")
+      (.Errorf t "System.loadLibrary: %s" r))
+    (when [r (rt (Str "awt"))] (!= r "!java.lang.UnsatisfiedLinkError: no awt in java.library.path: /usr/lib:/lib")
+      (.Errorf t "Runtime.loadLibrary: %s" r))
+    (when [r (sys (Str "a/b"))] (!= r "!java.lang.UnsatisfiedLinkError: Directory separator should not appear in library name: a/b")
+      (.Errorf t "a separator: %s" r))
+    (when [r (sys nil)] (!= r "!java.lang.NullPointerException")
+      (.Errorf t "null: %s" r))
+    (if (== old nil)
+      (System_ClearProperty_String__String (Str "java.library.path"))
+      (System_SetProperty_String_String__String (Str "java.library.path") old))))
+
+(go/type finBlock
+  "finBlock is a finalizable Java object whose finalize() says it started, then waits until its release channel is
+closed (the thread \"Finalizer\" held up, so that the objects found unreachable after it stay queued).\n"
+  (struct objectInstance ^{:tag (chan (struct))} release ^{:tag (chan (struct))} started))
+
+(go/method Finalize__V [^{:tag (* finBlock)} f]
+  (select
+    (case (>! (.-started f) (lit (struct))))
+    (default))
+  (<! (.-release f)))
+
+(go/func finBlockDrop "finBlockDrop makes a finalizable finBlock and drops it.\n"
+  [^{:tag (chan (struct))} release ^{:tag (chan (struct))} started]
+  (RegisterFinalizer (addr (lit finBlock :release release :started started))))
+
+(go/func TestVMFinalRefCount
+  "TestVMFinalRefCount: VM.getFinalRefCount counts the objects queued for finalization and not yet taken by the
+thread \"Finalizer\": with that thread held in one finalize(), two more unreachable finalizable objects are counted,
+and none once it is released and they ran.\n"
+  [^{:tag (* testing/T)} t]
+  (let [release (make (chan (struct)))
+        started (make (chan (struct)) 3)]
+    (finBlockDrop release started)
+    (when (not (gcUntil (fn ^bool [] (select (case (<! started) (return true)) (default (return false))))))
+      (.Fatal t "the first finalize() did not start"))
+    (finBlockDrop release started)
+    (finBlockDrop release started)
+    (when (not (gcUntil (fn ^bool [] (>= (VM_GetFinalRefCount__I) 2))))
+      (.Errorf t "pending with the Finalizer held: %d, want at least 2" (VM_GetFinalRefCount__I)))
+    (close release)
+    (let [ok false]
+      (for [i 0] (and (< i 100) (not ok)) (inc! i)
+        (set! ok (== (VM_GetFinalRefCount__I) 0))
+        (when (not ok) (time/Sleep (* 10 time/Millisecond))))
+      (when (not ok)
+        (.Errorf t "pending after the release: %d, want 0" (VM_GetFinalRefCount__I))))))
+
+(go/func TestVMGeteuidAndCDS
+  "TestVMGeteuidAndCDS: VM.geteuid is the process's effective user ID; CDS.isSingleThreadVM is false (no archive is
+dumped) and CDS.keepAlive keeps its object.\n"
+  [^{:tag (* testing/T)} t]
+  (when (!= (VM_Geteuid__J) (conv int64 (syscall/Geteuid)))
+    (.Errorf t "geteuid: %d, want %d" (VM_Geteuid__J) (syscall/Geteuid)))
+  (when (CDS_IsSingleThreadVM__Z)
+    (.Error t "isSingleThreadVM"))
+  (let [x (Str "kept")]
+    (CDS_KeepAlive_O__V x)
+    (.Lock cdsKeepMu)
+    (let [n (len cdsKeepAlive)
+          ^any last nil]
+      (when (> n 0)
+        (set! last (aget cdsKeepAlive (- n 1))))
+      (.Unlock cdsKeepMu)
+      (when (!= last (conv any x))
+        (.Error t "keepAlive: the object is not kept")))))

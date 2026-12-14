@@ -1,0 +1,302 @@
+;; jrt: the application class loader's class path (JV4, doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: the application
+;; loader's class path"; the user's ruling of 2026-12-11): the JVM .class crop's runner (arbace.jvm.run) runs a program as
+;; `java -cp CP MAIN` does, so the class path is the application class loader's own and ClassLoader.getSystemClassLoader the
+;; loader that defines the program's classes. Written from jdk26u's jdk.internal.loader (https://github.com/openjdk/jdk26u at
+;; baf63fb, src/java.base/share/classes/jdk/internal/loader/: ClassLoaders.AppClassLoader, BuiltinClassLoader, URLClassPath)
+;; as their documented behaviour:
+;; - the class path is empty until an entry is appended (AppClassLoader.appendToClassPathForInstrumentation(String), the
+;;   VM's entry, BuiltinClassLoader.appendClassPath, URLClassPath.addFile: the path made canonical, a directory when it is
+;;   one then, else a jar file opened at its first use; the launcher's -cp, which ClassLoaders reads from java.class.path
+;;   as the VM starts, has no moment here: the closed world's programs keep their java.class.path, entry names only, and an
+;;   empty class path, as before);
+;; - loadClass(name) (BuiltinClassLoader.loadClassOrNull): the class this loader defined or the closed world's, else, under
+;;   the class's loading lock, the first class path entry holding NAME.class, its package defined as defineOrCheckPackage
+;;   defines it (a jar's manifest's specification and implementation attributes, the package's section first; none for a
+;;   directory), the class defined by this loader from the bytes (defineclass.ae's defineClassBytes, arbace.lang.Bytecode);
+;; - a definer (jdk.internal.jrt.AppClassDefiner.set, a BiFunction<ClassLoader, String, Class<?>>, defined here, no Java)
+;;   replaces the define step alone: the class-file crop's b2j route defines a class path class from the forms it lifts
+;;   from the class file, not from the bytes, with the application loader as its loader (the class it answers is the
+;;   loader's answer; null is ClassNotFoundException);
+;; - the class path's resources: ClassPathResources' getResource and getResources of the system loader
+;;   (overlay/jdk/java.base/jdk/internal/jrt/ClassPathResources.java, its native appClassPath0, resources.ae).
+;; Not here: the manifest's Class-Path attribute and sealing (a sealed package's seal base is a java.net.URL, translated,
+;; which jrt cannot make), the CodeSource and its signers.
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(in-ns 'go.arbace.jrt)
+
+(go/file "classpath.go"
+  :imports [[zip "archive/zip"] [bytes "bytes"] [io "io"] [strings "strings"] [sync "sync"]])
+
+(go/type appClassPathEntry
+  "appClassPathEntry is an entry of the application class loader's class path: its canonical path, a directory or a jar
+file (opened at its first use, under appClassPathMu: jar nil and opened true when it cannot be read, as URLClassPath skips
+a JarLoader that fails to open).\n"
+  (struct ^string path ^bool dir ^bool opened ^{:tag (* zip/Reader)} jar))
+
+(go/var
+  [^{:tag sync/Mutex} appClassPathMu]
+  [^{:tag (slice (* appClassPathEntry)) :doc "appClassPath: the application class loader's class path, in order (under appClassPathMu).\n"}
+   appClassPath]
+  [^{:tag appDefinerFn :doc "appDefiner: AppClassDefiner's definer, nil when none (under appClassPathMu).\n"} appDefiner])
+
+(go/type appDefinerFn
+  "appDefinerFn is AppClassDefiner's definer as jrt calls it: java.util.function.BiFunction's apply (a translated
+BiFunction, or an Arbace fn adapted to one by AdaptFn).\n"
+  (interface (Apply_O_O__O ^any [^any t ^any u])))
+
+(go/func AppendAppClassPath
+  "AppendAppClassPath is AppClassLoader.appendToClassPathForInstrumentation(path) (BuiltinClassLoader.appendClassPath,
+URLClassPath.addFile): path made absolute (against the working directory) and canonical, appended to the application
+class loader's class path; a directory when it is one now, else a jar file. An empty path is the working directory, as the
+launcher's empty class path element is.\n"
+  [^string p]
+  (let [h (CurrentHost)]
+    (when (not (strings/HasPrefix p "/"))
+      (let [(values wd err) (.Getwd h)]
+        (when (== err nil)
+          (if (== p "")
+            (set! p wd)
+            (set! p (+ (strings/TrimSuffix wd "/") "/" p))))))
+    (let [(values c err) (canonicalizePath p)]
+      (when (== err nil)
+        (set! p c)))
+    (let [(values st err) (.Stat h p)
+          e (addr (lit appClassPathEntry :path p :dir (and (== err nil) (.-IsDir st))))]
+      (.Lock appClassPathMu)
+      (set! appClassPath (append appClassPath e))
+      (.Unlock appClassPathMu))))
+
+(go/func AppClassPath
+  "AppClassPath is the application class loader's class path: its entries' canonical paths, in order.\n"
+  ^{:tag (slice string)} []
+  (.Lock appClassPathMu)
+  (defer (.Unlock appClassPathMu))
+  (let [ps (make (slice string) 0 (len appClassPath))]
+    (range [_ e appClassPath] (set! ps (append ps (.-path e))))
+    ps))
+
+(go/method jarReader
+  "jarReader is the entry's jar, read at its first use (under appClassPathMu); nil for a directory or a jar that cannot be read.\n"
+  ^{:tag (* zip/Reader)} [^{:tag (* appClassPathEntry)} e]
+  (when (.-dir e) (return nil))
+  (.Lock appClassPathMu)
+  (defer (.Unlock appClassPathMu))
+  (when (not (.-opened e))
+    (set! (.-opened e) true)
+    (let [b (readHostFile (CurrentHost) (.-path e))]
+      (when (!= b nil)
+        (let [(values z err) (zip/NewReader (bytes/NewReader b) (conv int64 (len b)))]
+          (when (== err nil)
+            (set! (.-jar e) z))))))
+  (.-jar e))
+
+(go/func zipEntryBytes
+  "zipEntryBytes is the bytes of jar z's entry named name (not a directory), or nil.\n"
+  ^{:tag (slice byte)} [^{:tag (* zip/Reader)} z ^string name]
+  (range [_ f (.-File z)]
+    (when (and (== (.-Name f) name) (not (strings/HasSuffix name "/")))
+      (let [(values r err) (.Open f)]
+        (when (!= err nil) (return nil))
+        (let [(values b rerr) (io/ReadAll r)]
+          (.Close r)
+          (when (!= rerr nil) (return nil))
+          (when (== b nil) (set! b (lit (slice byte))))
+          (return b)))))
+  nil)
+
+(go/func appClassPathBytes
+  "appClassPathBytes is resource name's bytes in the first entry of the application class loader's class path that holds
+it (a directory's file, a jar's entry), with that entry; nil when none holds it.\n"
+  [^string name] :results [^{:tag (slice byte)} b ^{:tag (* appClassPathEntry)} entry]
+  (.Lock appClassPathMu)
+  (let [es (append (lit (slice (* appClassPathEntry))) (spread appClassPath))]
+    (.Unlock appClassPathMu)
+    (range [_ e es]
+      (if (.-dir e)
+        (let [f (readHostFile (CurrentHost) (+ (strings/TrimSuffix (.-path e) "/") "/" name))]
+          (when (!= f nil) (return f e)))
+        (let [z (.jarReader e)]
+          (when (!= z nil)
+            (let [f (zipEntryBytes z name)]
+              (when (!= f nil) (return f e))))))))
+  (return nil nil))
+
+(go/func manifestSections
+  "manifestSections is a manifest's sections (java.util.jar.Manifest's reading: lines of NAME: VALUE, a line starting with a
+space continuing the one before, a blank line ending a section): the main attributes at \"\", each other section's by its
+Name attribute; names compared ignoring case as Attributes.Name does (lower-cased keys).\n"
+  ^{:tag (map string (map string string))} [^{:tag (slice byte)} b]
+  (let [secs (make (map string (map string string)))
+        cur (make (map string string))
+        ^{:tag (slice string)} lines nil]
+    (range [_ l (strings/Split (strings/ReplaceAll (string b) "\r\n" "\n") "\n")]
+      (set! l (strings/TrimSuffix l "\r"))
+      (if (and (strings/HasPrefix l " ") (> (len lines) 0))
+        (aset lines (- (len lines) 1) (+ (aget lines (- (len lines) 1)) (subslice l 1)))
+        (set! lines (append lines l))))
+    (let [isMain true
+          flush (fn []
+                  (if isMain
+                    (aset secs "" cur)
+                    (let [(values n ok) (aget cur "name")]
+                      (when ok (aset secs n cur))))
+                  (set! isMain false)
+                  (set! cur (make (map string string))))]
+      (range [_ l lines]
+        (if (== l "")
+          (when (or isMain (> (len cur) 0)) (flush))
+          (let [i (strings/Index l ": ")]
+            (when (> i 0)
+              (aset cur (strings/ToLower (subslice l _ i)) (subslice l (+ i 2)))))))
+      (when (or isMain (> (len cur) 0)) (flush)))
+    secs))
+
+(go/func appDefinePackage
+  "appDefinePackage is BuiltinClassLoader.defineOrCheckPackage for package pn of a class read from entry e: a package
+the application loader has not defined yet defined, with a jar's manifest's specification and implementation title,
+version and vendor (the package's section first, then the main attributes: definePackage(pn, Manifest, URL)), a
+directory's none.\n"
+  [^string pn ^{:tag (* appClassPathEntry)} e]
+  (let [t (addr (.-ClassLoader appLoader))]
+    (when (!= (.GetDefinedPackage_String__Package t (Str pn)) nil)
+      (return))
+    (let [^{:tag (slice (* String))} vs (make (slice (* String)) 6)
+          z (.jarReader e)]
+      (when (!= z nil)
+        (let [m (zipEntryBytes z "META-INF/MANIFEST.MF")]
+          (when (!= m nil)
+            (let [secs (manifestSections m)
+                  pkg (aget secs (+ (strings/ReplaceAll pn "." "/") "/"))
+                  mainAttrs (aget secs "")]
+              (range [i k (lit (slice string) "specification-title" "specification-version" "specification-vendor"
+                               "implementation-title" "implementation-version" "implementation-vendor")]
+                (let [(values v ok) (aget pkg k)]
+                  (if ok
+                    (aset vs i (Str v))
+                    (let [(values w found) (aget mainAttrs k)]
+                      (when found (aset vs i (Str w)))))))))))
+      ;; defined by another thread meanwhile: its package stands (defineOrCheckPackage's IllegalArgumentException)
+      (defer ((fn []
+                (let [r (recover)]
+                  (when (and (!= r nil) (not (IllegalArgumentException_InstanceOf r)))
+                    (panic r))))))
+      (.DefinePackage_String_String_String_String_String_String_String_URL__Package
+        t (Str pn) (aget vs 0) (aget vs 1) (aget vs 2) (aget vs 3) (aget vs 4) (aget vs 5) nil))))
+
+(go/func appLoad
+  "appLoad is the application class loader's loadClass(name) (BuiltinClassLoader.loadClassOrNull): the class it defined
+or the closed world's (findLoaded), else, when it has a class path, under the class's loading lock (getClassLoadingLock:
+the loader is parallel capable), the first entry's NAME.class, its package defined (appDefinePackage), the class defined
+by the application loader from the bytes; nil when none.\n"
+  ^{:tag (* Class)} [^string n]
+  (let [t (addr (.-ClassLoader appLoader))
+        c (.findLoaded t n)]
+    (when (!= c nil) (return c))
+    (when (or (== n "") (strings/HasPrefix n "[") (strings/ContainsRune n \/))
+      (return nil))
+    (.Lock appClassPathMu)
+    (let [none (== (len appClassPath) 0)]
+      (.Unlock appClassPathMu)
+      (when none (return nil)))
+    (let [lk (.GetClassLoadingLock_String__O t (Str n))]
+      (MonitorEnter lk)
+      (defer (MonitorExit lk))
+      (set! c (.findLoaded t n))
+      (when (!= c nil) (return c))
+      (let [(values b e) (appClassPathBytes (+ (strings/ReplaceAll n "." "/") ".class"))]
+        (when (== b nil) (return nil))
+        (let [i (strings/LastIndexByte n \.)]
+          (when (>= i 0)
+            (appDefinePackage (subslice n _ i) e)))
+        ;; a definer replaces the define step (no loader-wide lock held: the class's loading lock alone, reentrant, so a
+        ;; load of this name or another made from inside the definer comes back here)
+        (.Lock appClassPathMu)
+        (let [d appDefiner]
+          (.Unlock appClassPathMu)
+          (when (!= d nil)
+            (let [r (.Apply_O_O__O d appLoader (Str n))]
+              (when (== r nil) (return nil))
+              (let [(values k ok) (assert (* Class) r)]
+                (when (not ok) (panic (ClassCast r Class_class)))
+                (return k)))))
+        (let [a (NewByteArray (conv int32 (len b)))]
+          (range [i x b] (aset (.-A a) i (conv int8 x)))
+          (defineClassBytes appLoader (Str n) a 0 (conv int32 (len b)) nil))))))
+
+(go/func SetAppClassDefiner
+  "SetAppClassDefiner is AppClassDefiner.set(f): f (a BiFunction<ClassLoader, String, Class<?>>, or an Arbace fn of two
+arguments, adapted to one) the application loader's definer of its class path's classes from now on; null: none, the
+class files defined from their bytes (arbace.lang.Bytecode). IllegalArgumentException when f is neither.\n"
+  [^any f]
+  (let [^appDefinerFn d nil]
+    (when (!= f nil)
+      (let [(values x ok) (assert appDefinerFn f)]
+        (if ok
+          (set! d x)
+          (let [bf (ForName "java.util.function.BiFunction")]
+            (when (!= bf nil)
+              (let [(values y ok2) (assert appDefinerFn (AdaptFn bf f))]
+                (when ok2 (set! d y))))))
+        (when (== d nil)
+          (panic (IllegalArgumentException_New_String (Str "AppClassDefiner.set: not a BiFunction"))))))
+    (.Lock appClassPathMu)
+    (set! appDefiner d)
+    (.Unlock appClassPathMu)))
+
+(go/var appClassDefiner_class
+  (Define (addr (lit ClassInfo :Name "jdk.internal.jrt.AppClassDefiner" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Object_class))))
+
+(go/func appLoadArray
+  "appLoadArray is Class.forName's array class of a JVM name ([Lp.C; [[I ...) for the application loader: its element
+class by appLoad (a primitive's the registry's), nil when none.\n"
+  ^{:tag (* Class)} [^string n]
+  (let [d 0]
+    (while (and (< d (len n)) (== (aget n d) \[))
+      (inc! d))
+    (let [e (subslice n d)]
+      (when (not (and (strings/HasPrefix e "L") (strings/HasSuffix e ";") (> (len e) 2)))
+        (return (ForName n)))
+      (let [c (appLoad (subslice e 1 (- (len e) 1)))]
+        (when (== c nil) (return nil))
+        (for [i 0] (< i d) (inc! i)
+          (set! c (.ArrayClass c)))
+        c))))
+
+(go/func init []
+  ;; jdk.internal.loader.ClassLoaders$AppClassLoader's appendToClassPathForInstrumentation (package-private), which the
+  ;; VM calls (JVMTI's AddToSystemClassLoaderSearch, Instrumentation.appendToSystemClassLoaderSearch) and the class-file
+  ;; crop's runner calls by reflection as its launcher's -cp
+  (set! (.-Methods (.Info appLoader_class))
+    (lit (slice MethodInfo)
+        (lit MethodInfo :Name "appendToClassPathForInstrumentation" :Params (lit (slice (* Class)) String_class)
+             :Return Prim_void :Modifiers 0
+             :Invoke (fn ^any [^any this ^{:tag (slice any)} args]
+                       (when (!= (loaderKey (assert ClassLoader_I this)) (addr (.-ClassLoader appLoader)))
+                         (panic (IllegalArgumentException_New_String (Str "object is not an instance of declaring class"))))
+                       (AppendAppClassPath (.String (NN ((inst As (* String)) (aget args 0)))))
+                       nil))
+        ;; AppClassDefiner.set under the loader's own name (public static, Object: a BiFunction), as b2j's runner finds it
+        (lit MethodInfo :Name "setClassPathDefiner" :Params (lit (slice (* Class)) Object_class)
+             :Return Prim_void :Modifiers (bit-or AccPublic AccStatic)
+             :Invoke (fn ^any [^any _ ^{:tag (slice any)} args]
+                       (SetAppClassDefiner (aget args 0))
+                       nil))))
+  ;; jdk.internal.jrt.AppClassDefiner (jrt's own, no Java): set(BiFunction) and get(), static, for the class-file crop's
+  ;; b2j runner (Class.forName finds it; called by reflection or by the forms' interpreter); set's parameter is Object, a
+  ;; BiFunction jrt's tables cannot name
+  (set! (.-Methods (.Info appClassDefiner_class))
+    (lit (slice MethodInfo)
+        (lit MethodInfo :Name "set" :Params (lit (slice (* Class)) Object_class)
+             :Return Prim_void :Modifiers (bit-or AccPublic AccStatic)
+             :Invoke (fn ^any [^any _ ^{:tag (slice any)} args]
+                       (SetAppClassDefiner (aget args 0))
+                       nil))
+        (lit MethodInfo :Name "get" :Params (lit (slice (* Class)))
+             :Return Object_class :Modifiers (bit-or AccPublic AccStatic)
+             :Invoke (fn ^any [^any _ ^{:tag (slice any)} _args]
+                       (.Lock appClassPathMu)
+                       (let [d appDefiner]
+                         (.Unlock appClassPathMu)
+                         (when (== d nil) (return nil))
+                         d))))))

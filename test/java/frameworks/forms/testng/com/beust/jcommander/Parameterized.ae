@@ -1,0 +1,221 @@
+;; Converted from jcommander-1.82-sources.jar!com/beust/jcommander/Parameterized.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.beust.jcommander)
+
+(import '(com.beust.jcommander.internal Lists Sets)
+        '(java.lang.reflect Field
+                            InvocationTargetException
+                            Method
+                            Modifier
+                            ParameterizedType
+                            Type
+                            WildcardType)
+        '(java.util Collections List Set))
+
+(defclass ^:public Parameterized
+  (field ^:private ^Field field)
+
+  (field ^:private ^Method method)
+
+  (field ^:private ^Method getter)
+
+  (field ^:private ^WrappedParameter wrappedParameter)
+
+  (field ^:private ^ParametersDelegate parametersDelegate)
+
+  (constructor ^:public [this ^WrappedParameter wp ^ParametersDelegate pd ^Field field
+                         ^Method method]
+    (set! wrappedParameter wp)
+    (set! (.-method this) method)
+    (set! (.-field this) field)
+    (when (some? (.-field this))
+      (if (nil? pd)
+          (Parameterized/setFieldAccessible (.-field this))
+          (Parameterized/setFieldAccessibleWithoutFinalCheck (.-field this))))
+    (set! parametersDelegate pd))
+
+  (method ^:private ^:static describeClassTree ^void [^{:tag (Class ?)} inputClass
+                                                      ^{:tag (Set (Class ?))} setOfClasses]
+    (when (some? inputClass)
+      (when-not (or (.equals Object inputClass) (.contains setOfClasses inputClass))
+        (.add setOfClasses inputClass)
+        (Parameterized/describeClassTree (.getSuperclass inputClass) setOfClasses)
+        (for-each [^{:tag (Class ?)} hasInterface (.getInterfaces inputClass)]
+          (Parameterized/describeClassTree hasInterface setOfClasses)))))
+
+  (method ^:private ^:static describeClassTree ^{:tag (Set (Class ?))} [^{:tag (Class ?)} inputClass]
+    (if (nil? inputClass)
+        (Collections/emptySet)
+        (let [^{:tag (Set (Class ?))} classes (Sets/newLinkedHashSet)]
+          (Parameterized/describeClassTree inputClass classes)
+          classes)))
+
+  (method ^:public ^:static parseArg ^{:tag (List Parameterized)} [arg]
+    (let [^{:tag (List Parameterized)} result (Lists/newArrayList)
+          ^{:tag (Class ?)} rootClass (.getClass arg)
+          ^{:tag (Set (Class ?))} types (Parameterized/describeClassTree rootClass)]
+      (for-each [^{:tag (Class ?)} cls types]
+        (for-each [^Field f (.getDeclaredFields cls)]
+          (let [annotation (.getAnnotation f Parameter)
+                delegateAnnotation (.getAnnotation f ParametersDelegate)
+                dynamicParameter (.getAnnotation f DynamicParameter)]
+            (cond
+              (some? annotation)
+                (.add result
+                      (Parameterized. (WrappedParameter. (cast Parameter annotation)) nil f nil))
+              (some? dynamicParameter)
+                (.add result
+                      (Parameterized. (WrappedParameter. (cast DynamicParameter dynamicParameter))
+                                      nil
+                                      f
+                                      nil))
+              (some? delegateAnnotation)
+                (.add result
+                      (Parameterized. nil (cast ParametersDelegate delegateAnnotation) f nil)))))
+        (for-each [^Method m (.getDeclaredMethods cls)]
+          (.setAccessible m true)
+          (let [annotation (.getAnnotation m Parameter)
+                delegateAnnotation (.getAnnotation m ParametersDelegate)
+                dynamicParameter (.getAnnotation m DynamicParameter)]
+            (cond
+              (some? annotation)
+                (.add result
+                      (Parameterized. (WrappedParameter. (cast Parameter annotation)) nil nil m))
+              (some? dynamicParameter)
+                (.add result
+                      (Parameterized. (WrappedParameter. (cast DynamicParameter dynamicParameter))
+                                      nil
+                                      nil
+                                      m))
+              (some? delegateAnnotation)
+                (.add result
+                      (Parameterized. nil (cast ParametersDelegate delegateAnnotation) nil m))))))
+      result))
+
+  (method ^:public getWrappedParameter ^WrappedParameter [this]
+    wrappedParameter)
+
+  (method ^:public getType ^{:tag (Class ?)} [this]
+    (if (some? method) (aget (.getParameterTypes method) 0) (.getType field)))
+
+  (method ^:public getName ^String [this]
+    (if (some? method) (.getName method) (.getName field)))
+
+  (method ^:public get [this object]
+    (try
+      (if (some? method)
+          (do (when (nil? getter) (.setGetter this object)) (.invoke getter object))
+          (.get field object))
+      (catch [SecurityException
+              IllegalArgumentException
+              InvocationTargetException
+              IllegalAccessException] e
+        (throw (ParameterException. e)))
+      (catch NoSuchMethodException e
+        (let [name (.getName method)
+              fieldName (java-str (Character/toLowerCase (.charAt name 3)) (.substring name 4))
+              ^:mutable ^Object result nil]
+          (try
+            (let [field (.getDeclaredField (.getDeclaringClass method) fieldName)]
+              (when (some? field)
+                (Parameterized/setFieldAccessible field)
+                (set! result (.get field object))))
+            (catch [NoSuchFieldException IllegalAccessException] ex))
+          result))))
+
+  (method ^:private setGetter :throws [IllegalAccessException
+                                       InvocationTargetException
+                                       NoSuchMethodException] ^void [this object]
+    (when (.equals (.toLowerCase (.getSimpleName Boolean)) (.getName (.getType this)))
+      (try
+        (set! getter
+              (.getMethod (.getClass object) (java-str "is" (.substring (.getName method) 3))))
+        (return)
+        (catch NoSuchMethodException n)))
+    (set! getter (.getMethod (.getClass object) (java-str "g" (.substring (.getName method) 1)))))
+
+  (method ^:public hashCode ^int [this]
+    (let [^:const ^int prime 31
+          ^:mutable ^int result 1]
+      (set! result
+            (unchecked-add-int (unchecked-multiply-int prime result)
+                               (if (nil? field) 0 (.hashCode field))))
+      (set! result
+            (unchecked-add-int (unchecked-multiply-int prime result)
+                               (if (nil? method) 0 (.hashCode method))))
+      result))
+
+  (method ^:public equals ^boolean [this obj]
+    (cond
+      (identical? this obj) true
+      (nil? obj) false
+      (not (identical? (.getClass this) (.getClass obj))) false
+      :else
+        (let [other (cast Parameterized obj)]
+          (if (nil? field)
+              (when (some? (.-field other)) (return false))
+              (when-not (.equals field (.-field other)) (return false)))
+          (if (nil? method)
+              (when (some? (.-method other)) (return false))
+              (when-not (.equals method (.-method other)) (return false)))
+          true)))
+
+  (method ^:public isDynamicParameter ^boolean [this ^Field field]
+    (if (some? method)
+        (some? (.getAnnotation method DynamicParameter))
+        (some? (.getAnnotation (.-field this) DynamicParameter))))
+
+  (method ^:private ^:static setFieldAccessible ^void [^Field f]
+    (when (Modifier/isFinal (.getModifiers f))
+      (throw
+        (ParameterException.
+          (java-str
+            "Cannot use final field "
+            (.getName (.getDeclaringClass f))
+            "#"
+            (.getName f)
+            " as a parameter; compile-time constant inlining may hide new values written to it."))))
+    (.setAccessible f true))
+
+  (method ^:private ^:static setFieldAccessibleWithoutFinalCheck ^void [^Field f]
+    (.setAccessible f true))
+
+  (method ^:private ^:static errorMessage ^String [^Method m ^Exception ex]
+    (java-str "Could not invoke " m "\n    Reason: " (.getMessage ex)))
+
+  (method ^:public set ^void [this object value]
+    (try
+      (if (some? method) (.invoke method object value) (.set field object value))
+      (catch [IllegalAccessException IllegalArgumentException] ex
+        (throw (ParameterException. (Parameterized/errorMessage method ex))))
+      (catch InvocationTargetException ex
+        (if (instance? ParameterException (.getTargetException ex))
+            (throw (cast ParameterException (.getTargetException ex)))
+            (throw (ParameterException. (Parameterized/errorMessage method ex)))))))
+
+  (method ^:public getDelegateAnnotation ^ParametersDelegate [this]
+    parametersDelegate)
+
+  (method ^:public getGenericType ^Type [this]
+    (if (some? method) (aget (.getGenericParameterTypes method) 0) (.getGenericType field)))
+
+  (method ^:public getParameter ^Parameter [this]
+    (.getParameter wrappedParameter))
+
+  (method ^:public findFieldGenericType ^Type [this]
+    (when-not (some? method)
+      (when (instance? ParameterizedType (.getGenericType field))
+        (let [p (cast ParameterizedType (.getGenericType field))
+              cls (aget (.getActualTypeArguments p) 0)]
+          (cond
+            (instance? Class cls) (return cls)
+            (instance? WildcardType cls)
+              (let [wildcardType (cast WildcardType cls)]
+                (when (> (alength (.getLowerBounds wildcardType)) 0)
+                  (return (aget (.getLowerBounds wildcardType) 0)))
+                (when (> (alength (.getUpperBounds wildcardType)) 0)
+                  (return (aget (.getUpperBounds wildcardType) 0)))))))
+      nil))
+
+  (method ^:public isDynamicParameter ^boolean [this]
+    (some? (.getDynamicParameter wrappedParameter))))

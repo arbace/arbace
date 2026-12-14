@@ -1,0 +1,257 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11KeyAgreement.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        Key
+                        NoSuchAlgorithmException
+                        PrivateKey
+                        ProviderException
+                        PublicKey
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec InvalidKeySpecException)
+        '(javax.crypto KeyAgreement KeyAgreementSpi SecretKey ShortBufferException)
+        '(javax.crypto.interfaces DHPrivateKey DHPublicKey)
+        '(javax.crypto.spec DHPublicKeySpec SecretKeySpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE CK_MECHANISM PKCS11Constants PKCS11Exception)
+        '(sun.security.util KeyUtil))
+
+(defclass ^:final P11KeyAgreement
+  :extends KeyAgreementSpi
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^long mechanism)
+
+  (field ^:private ^P11Key privateKey)
+
+  (field ^:private ^BigInteger publicValue)
+
+  (field ^:private ^int secretLen)
+
+  (field ^:private ^KeyAgreement multiPartyAgreement)
+
+  (defclass ^:private ^:static AllowKDF
+    (field ^:private ^:static ^:final ^boolean VALUE
+      (Boolean/getBoolean "jdk.crypto.KeyAgreement.legacyKDF")))
+
+  (constructor [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) mechanism))
+
+  (method ^:protected engineInit :throws [InvalidKeyException] ^void [this ^Key key
+                                                                      ^SecureRandom random]
+    (when-not (instance? PrivateKey key)
+      (throw (InvalidKeyException. "Key must be instance of PrivateKey")))
+    (set! privateKey (P11KeyFactory/convertKey token key algorithm))
+    (set! publicValue nil)
+    (set! multiPartyAgreement nil))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^Key key
+                                                                                                         ^AlgorithmParameterSpec params
+                                                                                                         ^SecureRandom random]
+    (when (some? params) (throw (InvalidAlgorithmParameterException. "Parameters not supported")))
+    (.engineInit this key random))
+
+  (method ^:protected engineDoPhase :throws [InvalidKeyException IllegalStateException] ^Key [this
+                                                                                              ^Key key
+                                                                                              ^boolean lastPhase]
+    (when (nil? privateKey) (throw (IllegalStateException. "Not initialized")))
+    (when (some? publicValue) (throw (IllegalStateException. "Phase already executed")))
+    (if (or (some? multiPartyAgreement) (not lastPhase))
+        (do
+          (when (nil? multiPartyAgreement)
+            (try
+              (set! multiPartyAgreement (KeyAgreement/getInstance "DH" (P11Util/getSunJceProvider)))
+              (.init multiPartyAgreement privateKey)
+              (catch NoSuchAlgorithmException e
+                (throw (InvalidKeyException. "Could not initialize multi party agreement" e)))))
+          (.doPhase multiPartyAgreement key lastPhase))
+        (do
+          (when (or (not (instance? PublicKey key)) (not (.equals (.getAlgorithm key) algorithm)))
+            (throw (InvalidKeyException. "Key must be a PublicKey with algorithm DH")))
+          (let [^:mutable ^BigInteger p nil
+                ^:mutable ^BigInteger g nil
+                ^:mutable ^BigInteger y nil]
+            (if-instance [^DHPublicKey dhKey key]
+              (do
+                (KeyUtil/validate dhKey)
+                (set! y (.getY dhKey))
+                (let [params (.getParams dhKey)] (set! p (.getP params)) (set! g (.getG params))))
+              (let [kf (P11DHKeyFactory. token "DH")]
+                (try
+                  (let [spec (cast DHPublicKeySpec (.engineGetKeySpec kf key DHPublicKeySpec))]
+                    (KeyUtil/validate spec)
+                    (set! y (.getY spec))
+                    (set! p (.getP spec))
+                    (set! g (.getG spec)))
+                  (catch InvalidKeySpecException e
+                    (throw (InvalidKeyException. "Could not obtain key values" e))))))
+            (when-instance [^DHPrivateKey dhKey privateKey]
+              (let [params (.getParams dhKey)]
+                (when (or (not (.equals p (.getP params))) (not (.equals g (.getG params))))
+                  (throw (InvalidKeyException.
+                           "PublicKey DH parameters must match PrivateKey DH parameters")))))
+            (set! publicValue y)
+            (set! secretLen (bit-shift-right-int (unchecked-add-int (.bitLength p) 7) 3))
+            nil))))
+
+  (method ^:protected engineGenerateSecret :throws [IllegalStateException] ^byte/1 [this]
+    (if (some? multiPartyAgreement)
+        (let [val (.generateSecret multiPartyAgreement)] (set! multiPartyAgreement nil) val)
+        (do
+          (when (or (nil? privateKey) (nil? publicValue))
+            (throw (IllegalStateException. "Not initialized correctly")))
+          (let [^:mutable ^Session session nil
+                privKeyID (.getKeyID privateKey)]
+            (try
+              (set! session (.getOpSession token))
+              (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                              [(CK_ATTRIBUTE.
+                                                 PKCS11Constants/CKA_CLASS
+                                                 PKCS11Constants/CKO_SECRET_KEY)
+                                               (CK_ATTRIBUTE.
+                                                 PKCS11Constants/CKA_KEY_TYPE
+                                                 PKCS11Constants/CKK_GENERIC_SECRET)
+                                               (CK_ATTRIBUTE.
+                                                 PKCS11Constants/CKA_VALUE_LEN
+                                                 secretLen)])]
+                (set! attributes
+                      (.getAttributes token
+                                      TemplateManager/O_GENERATE
+                                      PKCS11Constants/CKO_SECRET_KEY
+                                      PKCS11Constants/CKK_GENERIC_SECRET
+                                      attributes))
+                (let [keyID (.C_DeriveKey (.-p11 token)
+                                          (.id session)
+                                          (CK_MECHANISM. mechanism publicValue)
+                                          privKeyID
+                                          attributes)]
+                  (set! attributes (new CK_ATTRIBUTE/1 [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)]))
+                  (.C_GetAttributeValue (.-p11 token) (.id session) keyID attributes)
+                  (let [secret (.getByteArray (aget attributes 0))]
+                    (.C_DestroyObject (.-p11 token) (.id session) keyID)
+                    (when-not (== (alength secret) secretLen)
+                      (throw (ProviderException. "generated secret is out-of-range")))
+                    secret)))
+              (catch PKCS11Exception e (throw (ProviderException. "Could not derive key" e)))
+              (finally
+                (.releaseKeyID privateKey)
+                (set! publicValue nil)
+                (.releaseSession token session)))))))
+
+  (method ^:protected engineGenerateSecret :throws [IllegalStateException ShortBufferException] ^int [this
+                                                                                                      ^byte/1 sharedSecret
+                                                                                                      ^int offset]
+    (if (some? multiPartyAgreement)
+        (let [n (.generateSecret multiPartyAgreement sharedSecret offset)]
+          (set! multiPartyAgreement nil)
+          n)
+        (do
+          (when (> (unchecked-add-int offset secretLen) (alength sharedSecret))
+            (throw (ShortBufferException.
+                     (java-str "Need "
+                               secretLen
+                               " bytes, only "
+                               (unchecked-subtract-int (alength sharedSecret) offset)
+                               " available"))))
+          (let [secret (.engineGenerateSecret this)]
+            (System/arraycopy secret 0 sharedSecret offset (alength secret))
+            (alength secret)))))
+
+  (method ^:protected engineGenerateSecret :throws [IllegalStateException
+                                                    NoSuchAlgorithmException
+                                                    InvalidKeyException] ^SecretKey [this
+                                                                                     ^String algorithm]
+    (if (some? multiPartyAgreement)
+        (let [key (.generateSecret multiPartyAgreement algorithm)]
+          (set! multiPartyAgreement nil)
+          key)
+        (do
+          (when (nil? algorithm) (throw (NoSuchAlgorithmException. "Algorithm must not be null")))
+          (if (KeyUtil/isSupportedKeyAgreementOutputAlgorithm algorithm)
+              (.nativeGenerateSecret this algorithm)
+              (do
+                (when-not AllowKDF/VALUE
+                  (throw (NoSuchAlgorithmException.
+                           (java-str "Unsupported secret key algorithm: " algorithm))))
+                (let [secret (.engineGenerateSecret this)
+                      ^:mutable ^int keyLen 0]
+                  (cond
+                    (.equalsIgnoreCase algorithm "DES") (set! keyLen 8)
+                    (.equalsIgnoreCase algorithm "DESede") (set! keyLen 24)
+                    (.equalsIgnoreCase algorithm "Blowfish")
+                      (set! keyLen (^[int int] Math/min 56 (alength secret)))
+                    :else
+                      (throw (NoSuchAlgorithmException. (java-str "Unknown algorithm " algorithm))))
+                  (when (< (alength secret) keyLen)
+                    (throw (InvalidKeyException. "Secret too short")))
+                  (when (or (.equalsIgnoreCase algorithm "DES")
+                            (.equalsIgnoreCase algorithm "DESede"))
+                    (loop [^int i 0]
+                      (when (< i keyLen)
+                        (P11SecretKeyFactory/fixDESParity secret i)
+                        (recur (unchecked-add-int i 8)))))
+                  (SecretKeySpec. secret 0 keyLen algorithm)))))))
+
+  (method ^:private nativeGenerateSecret :throws [IllegalStateException
+                                                  NoSuchAlgorithmException
+                                                  InvalidKeyException] ^SecretKey [this
+                                                                                   ^String algorithm]
+    (when (or (nil? privateKey) (nil? publicValue))
+      (throw (IllegalStateException. "Not initialized correctly")))
+    (let [keyType PKCS11Constants/CKK_GENERIC_SECRET
+          ^:mutable ^Session session nil
+          privKeyID (.getKeyID privateKey)]
+      (try
+        (set! session (.getObjSession token))
+        (let [^:mutable ^CK_ATTRIBUTE/1 attributes (if (.equalsIgnoreCase
+                                                         "TlsPremasterSecret"
+                                                         algorithm)
+                                                       (new
+                                                         CK_ATTRIBUTE/1
+                                                         [(CK_ATTRIBUTE.
+                                                            PKCS11Constants/CKA_CLASS
+                                                            PKCS11Constants/CKO_SECRET_KEY)
+                                                          (CK_ATTRIBUTE.
+                                                            PKCS11Constants/CKA_KEY_TYPE
+                                                            keyType)])
+                                                       (new
+                                                         CK_ATTRIBUTE/1
+                                                         [(CK_ATTRIBUTE.
+                                                            PKCS11Constants/CKA_CLASS
+                                                            PKCS11Constants/CKO_SECRET_KEY)
+                                                          (CK_ATTRIBUTE.
+                                                            PKCS11Constants/CKA_KEY_TYPE
+                                                            keyType)
+                                                          (CK_ATTRIBUTE.
+                                                            PKCS11Constants/CKA_VALUE_LEN
+                                                            secretLen)]))]
+          (set! attributes
+                (.getAttributes token
+                                TemplateManager/O_GENERATE
+                                PKCS11Constants/CKO_SECRET_KEY
+                                keyType
+                                attributes))
+          (let [keyID (.C_DeriveKey (.-p11 token)
+                                    (.id session)
+                                    (CK_MECHANISM. mechanism publicValue)
+                                    privKeyID
+                                    attributes)
+                lenAttributes (new CK_ATTRIBUTE/1 [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE_LEN)])]
+            (.C_GetAttributeValue (.-p11 token) (.id session) keyID lenAttributes)
+            (let [keyLen (unchecked-int (.getLong (aget lenAttributes 0)))
+                  key (P11Key/secretKey session
+                                        keyID
+                                        algorithm
+                                        (bit-shift-left-int keyLen 3)
+                                        attributes)]
+              key)))
+        (catch PKCS11Exception e (throw (InvalidKeyException. "Could not derive key" e)))
+        (finally (.releaseKeyID privateKey) (set! publicValue nil) (.releaseSession token session))))))

@@ -1,0 +1,172 @@
+#!/bin/bash
+# repr/c's token check (doc/C23-SURVEY.md, "As built: C2"; CS40 (a)): every file of the corpora read in
+# place lexed and preprocessed by the port (arbace.repr.c.lex, arbace.repr.c.pp, evaluated on the tools'
+# host) and by cc (tools/ccdump, built by bin/repr-c ccdump-build), the dumps compared line for line
+# (arbace.repr.c.ppcheck); a file whose dumps differ passes when test/repr/c/pp-check-known.edn lists it
+# with its class and the port's tokens are gcc -E's (the digest it records); and every file's stream is
+# judged by the reference too (CS51 (a), "As built: C3"): its tokens' digest gcc -E's recorded one
+# (test/repr/c/pp-gcc.sha256), or both reject the file, or the known file's :gcc level lists it. Run through
+# bin/repr-c check (from the repository root); writes only under .tmp/repr-c-check/ (REPR_C_CHECK_WORK).
+#
+# Usage: bin/repr-c check --tokens [--corpus C,...] [--only LIST] [--level lex,pp] [--record] [--judge-all]
+#   --corpus   test/c/corpora.edn's ids (default: every corpus read in place, `all`; lua's tarball not)
+#   --only     GT8: a file of ids CORPUS/NAME (bin/lib/repr-c/only.bash), those files alone, judged on what the run
+#              holds (a known entry of a file not run is not stale, a control whose files are not run is left); not with --record
+#   --level    lex (each file's own tokens), pp (the preprocessed stream); default both
+#   --record   the known file's :pp and :lex entries rewritten from the run (the classes kept or guessed), its :gcc level,
+#              the :pp entries' :gcc digests and test/repr/c/pp-gcc.sha256 kept (the oracle tier's: the user, 2026-11-07), then
+#              the check again and the results file; under ARBACE_C_JUDGE=gcc (ARBACE_C_TARGET=gcc, by hand with gcc), as before:
+#              gcc -E -P run on every file (SOURCE_DATE_EPOCH at the host's epoch, the file's modelled
+#              options, gcc's include directory first, 16 at a time), test/repr/c/pp-gcc.sha256 rewritten
+#              for the corpora (CS51 (a): the reference's digest of every file, which the check judges
+#              each file's stream by without a compiler) and the known file from what agrees with it
+#              (the classes kept or guessed), then the check again, and the results file
+#              test/repr/c/pp-check-results.edn (CS240 (a): every file's row [ID RESULT REASON], ID "CORPUS FILE",
+#              RESULT :pass, :known or :fail; the other corpora's rows kept; REPR_C_RESULTS_FILE another path;
+#              both levels only), whose passes bin/reap counts
+#   --judge-all  the reference on every file too, not only where cc differs: gcc -E -P run on each
+#              (16 at a time), its tokens against the port's, WORK/CORPUS/gcc-agree.tsv and a summary
+#              (where the port follows cc and cc is wrong: informative, the check's status unchanged)
+# Each corpus: WORK/CORPUS/list.jsonl, files.edn, cc-lex/, cc-pp/ (ccdump's dumps), port-lex/,
+# port-pp/ (the port's), files.tsv (name, lex, pp: equal, gcc, differ, crash, the port's tokens'
+# digest, gcc: agree, both-reject, known, differ, unrecorded), differ.txt (the failing files and their first differing line), report.edn, missing.tsv
+# (the __has answers not recorded: bin/repr-c host record adds them), headers.txt.
+#   REPR_C_THREADS (default 8) the port's threads; REPR_C_CCDUMP_TIMEOUT (default 600 s) a ccdump run's
+#   time before the file it hangs on is marked and the run resumed
+# The negative controls (GTS81 (a), test/c/controls.edn, :level :lex, :pp, :gcc-digest; queue 144): a file's lex and pp
+# dumps judged against another's cc dumps, and its tokens' digest against another's gcc -E digest, by the check's own
+# comparisons, must not pass, else the check fails (FAIL _control/...); no row of files.tsv, the known file or the counts.
+# REPR_C_PP_JUDGE=own (pp-ref, CP413 (a)): the known file's :pp files judged by the own reference, GCC 15.2.0's libcpp behind
+# Arbace's harness tools/ppref run at check time (bin/repr-cpp ppref): the port's stream its stream (pp status ref), else the check
+# fails unless the entry says :ref :differs; class (the default until the reference is built by Arbace alone) by the class alone.
+# Exit status: 0 when every corpus passes.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/repr-c/only.bash"
+cd "$root"
+
+all=c23conf,torture-execute,torture-execute-mirror,torture-compile,tcc-tests2,tcc-pp,compcert,mir,cxgo,benchmarksgame,sqlite,zlib,quickjs,gcc-c23,gcc-cpp-c23,gcc-c23-sub,gcc-gnu23,gcc-embed,gcc-va-opt,gcc-bitint
+corpora=$all levels=lex,pp record= tokens= judge_all= only=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --tokens) tokens=1; shift ;;
+    --corpus) corpora=$2; shift 2 ;;
+    --only) only=$2; shift 2 ;;
+    --level) levels=$2; shift 2 ;;
+    --record) record=1; shift ;;
+    --judge-all) judge_all=1; shift ;;
+    *) sed -n '11,26p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+[ -n "$tokens" ] || { echo "check: --tokens (the only level of C2)" >&2; exit 2; }
+[ "$corpora" = all ] && corpora=$all
+unset REPR_C_ONLY
+[ -z "$only" ] || c_only_set "$only" "$corpora" "repr-c check"
+[ -z "$record" ] || c_only_refuse "repr-c check" --record
+work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir REPR_C_CHECK_WORK "${REPR_C_CHECK_WORK:-$root/.tmp/repr-c-check}") || exit 2
+mkdir -p "$work"
+# the main checkout: a worktree's (.tmp/worktrees/NAME) or the clean run's clone's (.tmp/gate-clean/SHA, also of a worktree), else this one (queue 150)
+cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+. "$root/bin/lib/crops/gowhim.bash" # go-whim by its pin (bin/go-whim; GOWHIM first)
+gowhim=$(gowhim_dir)
+modcache=$(GOFLAGS= "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOMODCACHE)
+# gcc only for --judge-all and, under ARBACE_C_JUDGE=gcc, --record (the oracle tier's since the user's decision of 2026-11-07):
+# in the default mode --record rewrites the :pp and :lex classes and keeps the :gcc level and test/repr/c/pp-gcc.sha256
+gcc_judge=; [ "${ARBACE_C_JUDGE:-self}" = gcc ] && gcc_judge=1
+gi=; if [ -n "$judge_all" ] || { [ -n "$record" ] && [ -n "$gcc_judge" ]; }; then gi=$(gcc -print-file-name=include); fi
+epoch=$(sed -n 's/^ *:epoch \([0-9]*\).*/\1/p' test/c/host/host.edn)
+
+ccdump=$(bin/repr-c ccdump-build) || { echo "check: ccdump-build failed"; exit 1; }
+gccroot=
+case ,$corpora, in *,gcc-*) gccroot=$(bin/repr-c gcc-tests) || exit 1 ;; esac
+roots="{:gomodcache \"$modcache\" :go-whim \"$gowhim\" :gcc-15.2.0 \"$gccroot\" :checkout \"$root\"}"
+
+IFS=, read -r -a ids <<< "$corpora"
+for id in "${ids[@]}"; do rm -rf "${work:?}/$id"; done
+arbace_tool -m arbace.repr.c.ppcheck lists "$work" "$roots" "${ids[@]}" || exit 1
+
+# cc's dumps, a run resumed past a file it hangs on
+ccdump_run() { # MODE ID
+  local mode=$1 id=$2 d=$work/$2 st cur
+  while :; do
+    timeout "${REPR_C_CCDUMP_TIMEOUT:-600}" "$ccdump" -mode "$mode" -host "${ARBACE_C_HOST:-$root/test/c/host}" -list "$d/list.jsonl" \
+      -o "$d/cc-$mode" -base "$(cat "$d/base.txt")" -skip-done > "$d/cc-$mode.log" 2>&1
+    st=$?
+    [ $st = 0 ] && return 0
+    cur=$(cat "$d/cc-$mode/.current" 2>"$TMPDIR/repr-c-cur.err") || return 1
+    mkdir -p "$(dirname "$d/cc-$mode/$cur")"
+    if [ $st = 124 ]; then printf '#panic\ttimeout\n' > "$d/cc-$mode/$cur"; else printf '#panic\tccdump exited %s\n' "$st" > "$d/cc-$mode/$cur"; fi
+    echo "$id: ccdump $mode stopped on $cur (status $st), resumed"
+  done
+}
+
+status=0
+for id in "${ids[@]}"; do
+  for l in ${levels//,/ }; do ccdump_run "$l" "$id" || { echo "$id: ccdump $l failed ($work/$id/cc-$l.log)"; status=1; }; done
+done
+# the own reference (pp-ref; doc/cpp/CPP-SURVEY.md, "As built: pp-ref"): REPR_C_PP_JUDGE=own runs GCC 15.2.0's libcpp behind
+# tools/ppref (bin/repr-cpp ppref build; REPR_CPP_PPREF names another build) over the known file's :pp files, in the corpus's
+# directory as gcc was run, and the check judges them by its streams
+if [ "${REPR_C_PP_JUDGE:-class}" = own ] && [[ $levels == *pp* ]]; then
+  ppref=${REPR_CPP_PPREF:-}
+  if [ -z "$ppref" ]; then ppref=$("$root/bin/repr-cpp" ppref exe) || { echo "check: no reference (bin/repr-cpp ppref build)" >&2; exit 1; }; fi
+  arbace_tool -m arbace.repr.c.ppcheck ref-lists "$work" "${ids[@]}" || exit 1
+  mapfile -t refargs < "$work/ref.args"
+  for id in "${ids[@]}"; do
+    d=$work/$id
+    [ -s "$d/ref.pp.list" ] || continue
+    (cd "$(cat "$d/base.txt")" && "$ppref" pp "${refargs[@]}" --list "$d/ref.pp.list") 2> "$d/ref.log" \
+      || { echo "$id: the reference failed ($d/ref.log)"; status=1; }
+  done
+fi
+arbace_tool -m arbace.repr.c.ppcheck check "$work" "$levels" "${ids[@]}" || status=1
+
+# gcc_run DIR NAME STD ARGS READ: the reference's -E -P of one file, its status beside
+gcc_run() {
+  local d=$1 f=$2 std=$3 args=$4 rd=$5 base gstd
+  base=$(cat "$d/base.txt"); gstd=$std; [ "$std" = c94 ] && gstd=iso9899:199409
+  mkdir -p "$(dirname "$d/gcc/$f.i")"
+  # shellcheck disable=SC2086
+  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C gcc -std=$gstd $args -isystem "$gi" -E -P "$rd") \
+    > "$d/gcc/$f.i" 2> "$d/gcc/$f.err"
+  echo $? > "$d/gcc/$f.status"
+}
+export -f gcc_run
+export epoch gi
+
+gcc_all() {
+  gi=$(gcc -print-file-name=include); export gi
+  for id in "${ids[@]}"; do
+    d=$work/$id
+    # the fields separated by \037 (a tab is white space to read, and an empty field would vanish)
+    awk -F'\t' -v d="$d" '{print d "\037" $1 "\037" $2 "\037" $3 "\037" $4}' "$d/gcc.list" | tr '\n' '\0' \
+      | xargs -0 -P 16 -I{} bash -c 'IFS=$'"'"'\037'"'"' read -r d f std args rd <<< "$1"; gcc_run "$d" "$f" "$std" "$args" "$rd"' _ {}
+  done
+}
+
+if [ -n "$judge_all" ]; then
+  gcc_all
+  arbace_tool -m arbace.repr.c.ppcheck agree "$work" "${ids[@]}" || status=1
+fi
+
+if [ -n "$record" ]; then
+  # CS51 (a): gcc on every file, its digests recorded (test/repr/c/pp-gcc.sha256), under the gcc judge alone
+  [ -n "$judge_all" ] || [ -z "$gcc_judge" ] || gcc_all
+  # 3: the known file written with files of no class left out (printed; no placeholder class, queue 122 F1): the
+  # judgment and the results go on, and the run fails
+  arbace_tool -m arbace.repr.c.ppcheck record "$work" "${ids[@]}"
+  rst=$?
+  [ $rst = 0 ] || [ $rst = 3 ] || { echo "the record failed"; exit 1; }
+  status=0
+  arbace_tool -m arbace.repr.c.ppcheck check "$work" "$levels" "${ids[@]}" || status=1
+  # CS240 (a): every file's row [ID RESULT REASON] (the passes bin/reap counts), the other corpora's rows kept
+  if [ "$levels" = lex,pp ]; then
+    arbace_tool -m arbace.repr.c.results tokens "$work" "${REPR_C_RESULTS_FILE:-test/repr/c/pp-check-results.edn}" test/repr/c/pp-check-known.edn "${ids[@]}" || status=1
+  else
+    echo "check: no results file written (--level $levels: not both levels)"
+  fi
+fi
+[ -z "$record" ] || [ "${rst:-0}" = 0 ] || status=1
+exit $status

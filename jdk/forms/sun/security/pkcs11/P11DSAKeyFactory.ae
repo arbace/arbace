@@ -1,0 +1,199 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11DSAKeyFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security GeneralSecurityException
+                        InvalidKeyException
+                        KeyFactory
+                        PrivateKey
+                        PublicKey)
+        '(java.security.interfaces DSAPrivateKey DSAPublicKey)
+        '(java.security.spec DSAPrivateKeySpec
+                             DSAPublicKeySpec
+                             InvalidKeySpecException
+                             KeySpec
+                             PKCS8EncodedKeySpec
+                             X509EncodedKeySpec)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE PKCS11Constants PKCS11Exception))
+
+(defclass ^:final P11DSAKeyFactory
+  :extends P11KeyFactory
+
+  (constructor [this ^Token token ^String algorithm]
+    (super. token algorithm))
+
+  (method implTranslatePublicKey :throws [InvalidKeyException] ^PublicKey [this
+                                                                           ^:mutable ^PublicKey key]
+    (try
+      (if-instance [^DSAPublicKey dsaKey key]
+        (let [params (.getParams dsaKey)]
+          (.generatePublic this (.getY dsaKey) (.getP params) (.getQ params) (.getG params)))
+        (if (.equals "X.509" (.getFormat key))
+            (let [encoded (.getEncoded key)]
+              (set! key (sun.security.provider.DSAPublicKey. encoded))
+              (.implTranslatePublicKey this key))
+            (throw (InvalidKeyException.
+                     "PublicKey must be instance of DSAPublicKey or have X.509 encoding"))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create DSA public key" e)))))
+
+  (method implTranslatePrivateKey :throws [InvalidKeyException] ^PrivateKey [this
+                                                                             ^:mutable ^PrivateKey key]
+    (try
+      (if-instance [^DSAPrivateKey dsaKey key]
+        (let [params (.getParams dsaKey)]
+          (.generatePrivate this (.getX dsaKey) (.getP params) (.getQ params) (.getG params)))
+        (if (.equals "PKCS#8" (.getFormat key))
+            (let [encoded (.getEncoded key)]
+              (set! key (sun.security.provider.DSAPrivateKey. encoded))
+              (.implTranslatePrivateKey this key))
+            (throw (InvalidKeyException.
+                     "PrivateKey must be instance of DSAPrivateKey or have PKCS#8 encoding"))))
+      (catch PKCS11Exception e (throw (InvalidKeyException. "Could not create DSA private key" e)))))
+
+  (method ^:protected engineGeneratePublic :throws [InvalidKeySpecException] ^PublicKey [this
+                                                                                         ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? X509EncodedKeySpec keySpec)
+      (try
+        (let [encoded (.getEncoded (cast X509EncodedKeySpec keySpec))
+              ^PublicKey key (sun.security.provider.DSAPublicKey. encoded)]
+          (return (.implTranslatePublicKey this key)))
+        (catch InvalidKeyException e
+          (throw (InvalidKeySpecException. "Could not create DSA public key" e)))))
+    (when-not (instance? DSAPublicKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only DSAPublicKeySpec and X509EncodedKeySpec supported for DSA public keys")))
+    (try
+      (let [ds (cast DSAPublicKeySpec keySpec)]
+        (.generatePublic this (.getY ds) (.getP ds) (.getQ ds) (.getG ds)))
+      (catch PKCS11Exception e
+        (throw (InvalidKeySpecException. "Could not create DSA public key" e)))))
+
+  (method ^:protected engineGeneratePrivate :throws [InvalidKeySpecException] ^PrivateKey [this
+                                                                                           ^KeySpec keySpec]
+    (.ensureValid (.-token this))
+    (when (instance? PKCS8EncodedKeySpec keySpec)
+      (try
+        (let [encoded (.getEncoded (cast PKCS8EncodedKeySpec keySpec))
+              ^PrivateKey key (sun.security.provider.DSAPrivateKey. encoded)]
+          (return (.implTranslatePrivateKey this key)))
+        (catch GeneralSecurityException e
+          (throw (InvalidKeySpecException. "Could not create DSA private key" e)))))
+    (when-not (instance? DSAPrivateKeySpec keySpec)
+      (throw (InvalidKeySpecException.
+               "Only DSAPrivateKeySpec and PKCS8EncodedKeySpec supported for DSA private keys")))
+    (try
+      (let [ds (cast DSAPrivateKeySpec keySpec)]
+        (.generatePrivate this (.getX ds) (.getP ds) (.getQ ds) (.getG ds)))
+      (catch PKCS11Exception e
+        (throw (InvalidKeySpecException. "Could not create DSA private key" e)))))
+
+  (method ^:private generatePublic :throws [PKCS11Exception] ^PublicKey [this ^BigInteger y
+                                                                         ^BigInteger p ^BigInteger q
+                                                                         ^BigInteger g]
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PUBLIC_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_DSA)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE y)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME p)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME q)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE g)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PUBLIC_KEY
+                            PKCS11Constants/CKK_DSA
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/publicKey session keyID "DSA" (.bitLength p) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method ^:private generatePrivate :throws [PKCS11Exception] ^PrivateKey [this ^BigInteger x
+                                                                           ^BigInteger p
+                                                                           ^BigInteger q
+                                                                           ^BigInteger g]
+    (let [^:mutable attributes (new CK_ATTRIBUTE/1
+                                    [(CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_CLASS
+                                       PKCS11Constants/CKO_PRIVATE_KEY)
+                                     (CK_ATTRIBUTE.
+                                       PKCS11Constants/CKA_KEY_TYPE
+                                       PKCS11Constants/CKK_DSA)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE x)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME p)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME q)
+                                     (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE g)])]
+      (set! attributes
+            (.getAttributes (.-token this)
+                            TemplateManager/O_IMPORT
+                            PKCS11Constants/CKO_PRIVATE_KEY
+                            PKCS11Constants/CKK_DSA
+                            attributes))
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getObjSession (.-token this)))
+          (let [keyID (.C_CreateObject (.-p11 (.-token this)) (.id session) attributes)]
+            (P11Key/privateKey session keyID "DSA" (.bitLength p) attributes))
+          (finally (.releaseSession (.-token this) session))))))
+
+  (method implGetPublicKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                           InvalidKeySpecException] ^T [this
+                                                                                                        ^P11Key key
+                                                                                                        ^{:tag (Class T)} keySpec
+                                                                                                        ^Session/1 session]
+    (if (.isAssignableFrom keySpec DSAPublicKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (finally (.releaseKeyID key)))
+            (let [^KeySpec spec (DSAPublicKeySpec.
+                                  (.getBigInteger (aget attributes 0))
+                                  (.getBigInteger (aget attributes 1))
+                                  (.getBigInteger (aget attributes 2))
+                                  (.getBigInteger (aget attributes 3)))]
+              (cast KeySpec (.cast keySpec spec)))))
+        (throw (InvalidKeySpecException.
+                 "Only DSAPublicKeySpec and X509EncodedKeySpec supported for DSA public keys"))))
+
+  (method implGetPrivateKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                            InvalidKeySpecException] ^T [this
+                                                                                                         ^P11Key key
+                                                                                                         ^{:tag (Class T)} keySpec
+                                                                                                         ^Session/1 session]
+    (if (.isAssignableFrom keySpec DSAPrivateKeySpec)
+        (do
+          (aset session 0 (.getObjSession (.-token this)))
+          (let [attributes (new CK_ATTRIBUTE/1
+                                [(CK_ATTRIBUTE. PKCS11Constants/CKA_VALUE)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_PRIME)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_SUBPRIME)
+                                 (CK_ATTRIBUTE. PKCS11Constants/CKA_BASE)])
+                keyID (.getKeyID key)]
+            (try
+              (.C_GetAttributeValue (.-p11 (.-token this)) (.id (aget session 0)) keyID attributes)
+              (finally (.releaseKeyID key)))
+            (let [^KeySpec spec (DSAPrivateKeySpec.
+                                  (.getBigInteger (aget attributes 0))
+                                  (.getBigInteger (aget attributes 1))
+                                  (.getBigInteger (aget attributes 2))
+                                  (.getBigInteger (aget attributes 3)))]
+              (cast KeySpec (.cast keySpec spec)))))
+        (throw (InvalidKeySpecException.
+                 "Only DSAPrivateKeySpec and PKCS8EncodedKeySpec supported for DSA private keys"))))
+
+  (method implGetSoftwareFactory :throws [GeneralSecurityException] ^KeyFactory [this]
+    (KeyFactory/getInstance "DSA" (P11Util/getSunProvider))))

@@ -1,0 +1,1298 @@
+(ns gate.plan
+  "bin/gate's planner (doc/GATE-SURVEY.md, GT2, GTS2 (a), GTS3 (a), GTS6 (a), GTS7 (a), \"As built:
+  GT1-GT3\", \"As built: GT4, GT6\"): reads the steps test/gate/steps.edn declares, validates the
+  table (GTS29 (a)), computes each step's key over its declared inputs and decides, against the
+  store of passes, which steps run.
+
+  A check's key is the SHA-256 of its material, one line per input: the step's declaration (but
+  :doc, :summary, :mem-gib, :heavy and :audit-cmd), the gate's logic (the runner bin/lib/gate-run.bash, this file: GTS22
+  (a); bin/gate's header, summary and option parsing are not in a key), each host's identity, each
+  pin's and each input file's SHA-256, each declared environment variable's value. Never the
+  commit. A pass of that key in the store (STORE/NAME/KEY.edn, bin/gate writes it) skips the step.
+  A build runs when a check that runs needs it; an :always step runs.
+
+  :awaits-pins [PIN ...] (queue 649; unkeyed): pins of the step's :pins not made yet (a pack a later commit adds, JV9's
+  essential pack). Each must be one of its :pins (else the table is refused); a pin of :pins that is not a file is refused
+  unless it is listed there. While one is missing the step is absent (\"pin PATH not made yet (awaited)\": no key, no run, no
+  failure, no pass); once every one exists the step is keyed as any other, its plan line noting \"awaited pin PATH exists: drop
+  :awaits-pins\", and gate.crops check reports the stale mark, so the commit that adds the pin drops it.
+
+  -main plan ROOT LOGS STORE MODE [--rerun]
+      MODE essential or full; LOGS holds files.sha256 (sha256sum's lines of the checkout's files,
+      bin/gate's) and hosts.edn ({:gate ID ...}); writes LOGS/plan.tsv (one step a line, the
+      columns NAME DECISION KEY PHASE CHAIN NEEDS START-AFTER HEAVY MEM-GIB BUDGET-S SUMMARY-N SUMMARY-RE
+      WHY AUDIT-CMD OUTPUTS USES KIND DECLARED DISK-GIB CMD, '-' for an empty one (GD4: MEM-GIB the admission, GDS13 (a);
+      DECLARED the table's :mem-gib, DISK-GIB its :disk-gib); DECISION after: the runner keys the step
+      once its :uses' producers ran (GT5); HEAVY yes, inner or -; BUDGET-S: three times the longest of the step's last three passes,
+      GTS17 (a); GATE_STEPS names another table, for the gate's own tests), LOGS/plan/NAME.inputs (each step's material) and prints the plan: each step,
+      its decision and why. --rerun: every check runs (passes are still recorded)
+  -main why ROOT LOGS STORE NAME
+      after a plan: the step's material, its passes, and what changed since the latest one"
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io])
+  (:import (java.io File PushbackReader)
+           (java.security MessageDigest)))
+
+(defn- read-file [^String f]
+  (with-open [r (PushbackReader. (io/reader f))]
+    (read r)))
+
+(defn- sha256 [^String s]
+  (let [md (MessageDigest/getInstance "SHA-256")]
+    (.update md (.getBytes s "UTF-8"))
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md)))))
+
+(defn list-sha
+  "GT8.4: a rotated check's list digested (its ids, one a line), as its key's line list SHA N and the runs' LIST-SHA"
+  [ids] (sha256 (apply str (map #(str % "\n") ids))))
+
+(defn- hex [^bytes b] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) b)))
+
+(defn- file-sha256 [^File f]
+  (let [md (MessageDigest/getInstance "SHA-256")]
+    (.update md (java.nio.file.Files/readAllBytes (.toPath f)))
+    (hex (.digest md))))
+
+(defn- tree-files
+  "the files under DIR, relative, sorted as LC_ALL=C sort sorts them"
+  [^File dir]
+  (let [base (inc (count (.getPath dir)))]
+    (sort (for [^File f (file-seq dir) :when (.isFile f)] (subs (.getPath f) base)))))
+
+(defn out-digest
+  "GT5: the digest of a step's output, as the runner (bin/lib/gate-run.bash's out_sha) computes it: a
+  file's SHA-256; a directory's, the SHA-256 of sha256sum's lines (HASH, two spaces, PATH) of its files
+  in order; \"missing\" when there is none"
+  [^File f]
+  (cond
+    (.isFile f) (file-sha256 f)
+    (.isDirectory f) (sha256 (apply str (for [r (tree-files f)] (str (file-sha256 (File. f ^String r)) "  " r "\n"))))
+    :else "missing"))
+
+(defn- files-table
+  "{path sha} from sha256sum's lines"
+  [f]
+  (into (sorted-map)
+        (for [l (str/split-lines (slurp f)) :when (> (count l) 66)]
+          [(subs l 66) (subs l 0 64)])))
+
+(defn- glob-re
+  "a glob's regular expression: ** any path, * within a name, every other character itself (queue 023,
+  report 022 finding 9: each of the regex's special characters quoted, not only .)"
+  [^String g]
+  (let [special (set "\\.[]{}()+?^$|")
+        lit (fn [^String t] (apply str (map (fn [c] (if (contains? special c) (str "\\" c) (str c))) t)))]
+    (re-pattern (str "^"
+                     (apply str (map (fn [t] (case t "**" ".*" "*" "[^/]*" (lit t))) (re-seq #"\*\*|\*|[^*]+" g)))
+                     "$"))))
+
+(defn- rule-matcher [^String r]
+  (cond
+    (str/ends-with? r "/") (fn [p] (str/starts-with? p r))
+    (str/includes? r "*") (let [re (glob-re r)] (fn [p] (boolean (re-find re p))))
+    :else (fn [p] (= p r))))
+
+(defn- expand
+  "the rules of an :inputs vector, groups expanded, in order: [[include? pattern] ...]"
+  [groups inputs]
+  (vec (mapcat (fn [x]
+                 (if (keyword? x)
+                   (let [g (get groups x)]
+                     (when-not g (throw (ex-info (str "steps.edn: no group " x) {})))
+                     (expand groups g))
+                   (let [s (str x)]
+                     (if (str/starts-with? s "!") [[false (subs s 1)]] [[true s]]))))
+               inputs)))
+
+(defn- matching
+  "the files of PATHS the rules select (the last rule that matches a file decides), memoized per
+  pattern in CACHE"
+  [cache paths rules]
+  (reduce (fn [acc [inc? pat]]
+            (let [m (or (get @cache pat)
+                        (let [f (rule-matcher pat)
+                              v (set (filter f paths))]
+                          (swap! cache assoc pat v)
+                          v))]
+              (if inc? (into acc m) (reduce disj acc m))))
+          #{} rules))
+
+;; ---- GT5: parts (one step per corpus), the outputs a step uses, the program's units
+
+(defn- part-name [nm p] (str nm "." p))
+
+(defn expand-parts
+  "the steps with :parts expanded into one step per part, NAME.PART (GT5, the survey's 4.6): each the
+  step's declaration less :parts, the part's :inputs and :pins after the step's, the part's other keys
+  over the step's, {part} in :cmd and :audit-cmd its name. A part :clean-only true (GTS19 (a): a parked
+  sub-project's corpus) is left out unless GATE_ALL_PARTS=1. A :needs or :uses naming a parted step
+  names its parts, a :start-after its last part"
+  [steps]
+  (let [all? (= "1" (System/getenv "GATE_ALL_PARTS"))
+        keep? (fn [p] (or all? (not (:clean-only p))))
+        parted (into {} (for [s steps :when (:parts s)]
+                          [(str (:name s)) (vec (for [p (:parts s) :when (keep? p)] (part-name (:name s) (:part p))))]))
+        names (fn [xs] (vec (mapcat (fn [x] (map symbol (get parted (str x) [(str x)]))) xs)))
+        uses (fn [us] (vec (mapcat (fn [u] (let [[st f] (str/split (str u) #"/" 2)]
+                                             (if-let [ps (get parted st)] (map #(if f (str % "/" f) %) ps) [(str u)])))
+                                   us)))
+        fix (fn [s] (cond-> s
+                      (:needs s) (update :needs names)
+                      (:uses s) (update :uses uses)
+                      (:start-after s) (update :start-after #(if-let [ps (get parted (str %))] (symbol (last ps)) %))))
+        sub (fn [c p] (when c (str/replace (str c) "{part}" (str (:part p)))))]
+    (vec (mapcat (fn [s]
+                   (if-let [ps (:parts s)]
+                     (for [p ps :when (keep? p)]
+                       (fix (cond-> (merge (dissoc s :parts) (dissoc p :part :inputs :pins :clean-only)
+                                           {:name (symbol (part-name (:name s) (:part p)))
+                                            :part (str (:part p))
+                                            :inputs (vec (concat (:inputs s) (:inputs p)))
+                                            :cmd (sub (or (:cmd p) (:cmd s)) p)})
+                              ;; GT8: {part} in :uses its part's name (a level's part reads its own corpus's read)
+                              (or (:uses p) (:uses s)) (assoc :uses (mapv #(sub % p) (or (:uses p) (:uses s))))
+                              (or (:pins s) (:pins p)) (assoc :pins (vec (distinct (concat (:pins s) (:pins p)))))
+                              (or (:audit-cmd p) (:audit-cmd s)) (assoc :audit-cmd (sub (or (:audit-cmd p) (:audit-cmd s)) p)))))
+                     [(fix s)]))
+                 steps))))
+
+(defn ns-path
+  "a namespace's source path without its extension: arbace.repr.go.print-code, arbace/repr/go/print_code"
+  [^String n]
+  (-> n (str/replace "." "/") (str/replace "-" "_")))
+
+(defn never-rules
+  "GTS4 (c): the rules that take a step's :never-loads namespaces' sources (each prefix's tree and file)
+  out of its selection, so that a change to them keeps its key"
+  [never]
+  (vec (mapcat (fn [n] [[false (str (ns-path (str n)) "/")] [false (str (ns-path (str n)) ".ae")]]) never)))
+
+(defn never?
+  "is the namespace U one of the step's :never-loads, or below one"
+  [never ^String u]
+  (boolean (some #(let [n (str %)] (or (= u n) (str/starts-with? u (str n ".")))) never)))
+
+(defn- units-of
+  "a program's units (bin/lib/prog-units.bash's units.tsv: UNIT<TAB>SHA, UNIT a namespace or -core), or
+  nil"
+  [f]
+  (when (and f (.isFile (File. (str f))))
+    (vec (for [l (str/split-lines (slurp (str f))) :when (seq l)] (vec (str/split l #"\t" 2))))))
+
+;; the program hosts (GTS4 (b), (c)): a step on :prog runs the gate's executables known by the digest of
+;; the program j2g made (its units, less those of the namespaces the step never loads) and of the rest
+;; of what the executables are built from (bin/arbace-go --gate-rest-key: the build's scripts, bin/lib,
+;; overlay/go, x509roots, the pins); :javac-prog javac's tool likewise. The units are known once the
+;; build ran: before, the identity is pending (the step is planned to run and planned again after the
+;; builds); a build kept from before the units existed has none, and the identity is the source key
+(def ^:private prog-hosts {:prog [:prog-units :prog-rest :gate] :javac-prog [:javac-prog-units :javac-prog-rest :javac]})
+
+(defn cpu-hosts
+  "the hosts of a CPU (B1, the user 2026-11-15: :arm64): those whose :host-ids recipe holds an :arch item; a step on one whose
+  identity is none (bin/gate's gate_host_id: this machine's CPU is none of the item's) is absent in every phase, as the oracle
+  tier's steps are where their toolchain is not"
+  [host-ids]
+  (set (for [[h items] host-ids :when (some #(and (vector? %) (= :arch (first %))) items)] h)))
+
+(defn- host-id
+  "a host's identity for STEP: a string, or :pending"
+  [hosts step h]
+  (if-let [[uk rk sk] (prog-hosts h)]
+    (let [u (get hosts uk)]
+      (cond
+        (= u "pending") :pending
+        (or (nil? u) (= u "none")) (str "src " (get hosts sk))
+        :else (let [units (units-of u)]
+                (if-not units
+                  (str "src " (get hosts sk))
+                  (sha256 (str "rest " (get hosts rk) "\n"
+                               (apply str (for [[n sha] units :when (not (never? (:never-loads step) n))]
+                                            (str n " " sha "\n")))))))))
+    (or (get hosts h) (throw (ex-info (str "hosts.edn: no host " h) {})))))
+
+(def ^:private unkeyed
+  ;; GT8.4: :rotate (a part run whole keeps its key), :list (its digest is the line list SHA N), :failed-re and
+  ;; :rotated-part (the runner's bookkeeping, never a verdict)
+  ;; GT8 (the tools' lists): :failed-as (the ids' replacement) and :judges (a judge's failures noted for its producers)
+  ;; GD3: :closure (the load closure's files: they are the key's file lines), :also-changed and :weekly-why (when a
+  ;; weekly step runs, not what it checks), :weekly (its phase as the table declares it: a weekly step's key is the same
+  ;; in the weekly tier and on a night its :also-changed files changed)
+  ;; GD4 (GDS12 (a)): :disk-gib (the runner's disk floor beside it, never what passes)
+  ;; the crops tier (doc/GATE-DIET-SURVEY.md, "As built: the crops tier"): :essential-when-changed and :crop-rules (when a crop's
+  ;; subset runs in the essential gate, not what it checks; the crop's files are the key's file lines)
+  #{:doc :summary :mem-gib :disk-gib :heavy :audit-cmd :rotate :list :failed-re :failed-as :rotated-part :whole-list :judges
+    :closure :also-changed :weekly-why :weekly :keyed :universe-n :essential-when-changed :crop-rules
+    ;; :subsumes (the full tier's cover, doc/GATE-DIET-SURVEY.md, "The cover and unit keys"): which essential step a full run need not run, not
+    ;; what this step checks
+    :subsumes
+    ;; :subsumes-cases (the 11-20 audit, GDS28 with GDS31): which of a subsumed step's cases a rotated subsumer's subset must hold
+    :subsumes-cases
+    ;; :awaits-pins (queue 649): when a pin is not made yet; the pins themselves are the key's pin lines
+    :awaits-pins})
+
+;; ---- GD3 (doc/GATE-DIET-SURVEY.md, GDS9 (a), GDS11 (a), GDS4 (b), "As built: GD3"): the epoch, the load closures, the
+;; weekly phase
+
+(def epoch-file
+  "GDS11 (a): the gate's logic in every key, as one file: bumped by hand (its number and a line why) when a change to the
+  runner (bin/lib/gate-run.bash), the planner (this file) or bin/lib/gate-cache.bash alters what a step sees (its command
+  line, its environment, its inputs, its verdict); gate-tests proves the runner, the weekly --full and the clean run at a
+  tag rerun everything anyway"
+  "test/gate/epoch")
+
+(def loads-file "test/gate/loads.edn")
+
+(defn read-loads
+  "the load closures (test/gate/loads.edn, gate.loads), GATE_LOADS's file when given; none for another table (GATE_STEPS:
+  the gate's own tests) unless GATE_LOADS names one"
+  [root]
+  (let [f (or (System/getenv "GATE_LOADS") (when-not (System/getenv "GATE_STEPS") (str root "/" loads-file)))]
+    (when (and f (.isFile (File. ^String f))) (read-file f))))
+
+(defn- loads-entry
+  "a step's entry in LOADS (gate.loads/lookup's rule: the step, its rotated check's part or subset, the union of its step's
+  parts, its step's), or nil"
+  [loads ^String nm]
+  (when (seq loads)
+    (let [strip (fn [^String n] (str/replace n #"\.(sub|s[0-9]+|whole)$" ""))
+          n1 (strip nm)
+          base (first (str/split n1 #"\." 2))
+          parts (for [[k v] loads :when (str/starts-with? (str k) (str base "."))] v)]
+      (or (get loads nm) (get loads n1) (get loads (str n1 ".sub"))
+          (when (seq parts)
+            {:from "parts" :reads (vec (distinct (mapcat :reads parts)))
+             :never (vec (filter (fn [f] (every? #(some #{f} (:never %)) parts)) [:go :c]))})
+          (get loads base)))))
+
+(def ^:private family-nss {:go '[arbace.go] :c '[arbace.c arbace.repr.c]})
+
+(defn- mentions
+  "the checkout's namespace sources a source F names in its text (GD3's closure over the audited reads: a namespace
+  required since the audit, also by a (require 'NS) in its code, arbace.go.run's of arbace.go.escape): every arbace.NAME
+  whose source is a file of FILES, every (load \"PATH\") relative to F's directory (or to the root, a leading /);
+  memoized in MEMO"
+  [root files memo ^String f]
+  (or (get @memo f)
+      (let [txt (try (slurp (str root "/" f)) (catch Throwable _ ""))
+            dir (let [i (.lastIndexOf f "/")] (if (pos? i) (subs f 0 i) ""))
+            named (for [[_ n] (re-seq #"(?<![A-Za-z0-9_./-])(arbace(?:\.[A-Za-z0-9_-]+)+)" txt)
+                        :let [p (str (ns-path n) ".ae")]
+                        :when (contains? files p)]
+                    p)
+            loaded (for [[_ l] (re-seq #"\(load \"([^\"]+)\"" txt)
+                         :let [p (str (if (str/starts-with? l "/") (subs l 1) (str dir "/" l)) ".ae")]
+                         :when (contains? files p)]
+                     p)
+            v (set (concat named loaded))]
+        (swap! memo assoc f v)
+        v)))
+
+(defn closure
+  "the files of a load closure: the entry's reads (under arbace/) that are files of FILES, and every source they name,
+  transitively"
+  [root files memo reads]
+  (loop [seen (set (filter #(contains? files %) reads)) todo (vec seen)]
+    (if-let [f (peek todo)]
+      (let [new (remove seen (mentions root files memo f))]
+        (recur (into seen new) (into (pop todo) new)))
+      seen)))
+
+(defn with-loads
+  "STEP with its load closure (GDS9 (a)) when LOADS has its entry: :closure, the files under arbace/ its key keeps (its
+  arbace/ files that the closure leaves out are not in its key), and on a program host (:prog, :javac-prog) the families
+  of namespaces it never loaded added to its :never-loads (goi's arbace.go, C's arbace.c and arbace.repr.c: their units
+  out of the host's identity, their sources out of its files)"
+  [root files memo loads step]
+  (if-let [e (loads-entry loads (str (:name step)))]
+    (let [prog? (some #{:prog :javac-prog} (:hosts step))
+          extra (when prog? (mapcat family-nss (map keyword (:never e))))
+          nl (vec (distinct (concat (:never-loads step) extra)))]
+      (cond-> (assoc step :closure (closure root files memo (:reads e)))
+        (seq extra) (assoc :never-loads nl)))
+    step))
+
+(defn in-closure?
+  "is the file P kept by the step's :closure (a file outside arbace/ always is)"
+  [step ^String p]
+  (let [cl (:closure step)]
+    (or (nil? cl) (not (str/starts-with? p "arbace/")) (contains? cl p))))
+
+(defn- material
+  "the lines a step's key is the hash of (but its :uses lines, use-lines'); a host whose identity is
+  pending gives the line host NAME pending"
+  [step rules files hosts cache]
+  (let [;; (GD3: :keyed, the :needs and :start-after the table declares, when the plan dropped a weekly step's: the key the same
+        ;; on the weekly night and the others)
+        decl (into (sorted-map) (apply dissoc (merge step (:keyed step)) unkeyed))
+        ;; GDS11 (a), GD3: the logic's one line, the epoch (bin/lib/gate-run.bash, bin/lib/gate-cache.bash and this file before)
+        logic [epoch-file]
+        sel (sort (distinct (concat (filter #(in-closure? step %) (matching cache (keys files) (into (vec rules) (never-rules (:never-loads step)))))
+                                    ;; GD3: a weekly step's :also-changed files (expanded rules) are its key's too, so that its
+                                    ;; latest pass's material names them (also-why)
+                                    (when-let [a (:also-changed step)] (matching cache (keys files) a))
+                                    ;; the crops tier: the crop's own paths (its :crop-paths rules) are its key's too, so that its
+                                    ;; latest pass's material names them (crop-why)
+                                    (when-let [c (:crop-rules step)] (matching cache (keys files) c)))))]
+    (concat
+     [(str "step " (:name step))
+      (str "decl " (pr-str decl))]
+     (for [f logic] (str "logic " (get files f "missing") " " f))
+     (for [h (:hosts step)] (let [id (host-id hosts step h)] (str "host " (name h) " " (if (= id :pending) "pending" id))))
+     (for [p (:pins step)] (str "pin " (get files p "missing") " " p))
+     ;; JO1 (doc/JDK-OPTIONAL-SURVEY.md; JDO10 (a)): jdk26u's pin is the platform's commit and bin/lib/jdk26u.bash's tree id with
+     ;; its resolver, out of gate_key and the javac keys: a step that pins the platform keys the resolver with it
+     (when (some #{"jdk/javac/platform.sha256"} (:pins step))
+       [(str "pin " (get files "bin/lib/jdk26u.bash" "missing") " bin/lib/jdk26u.bash")])
+     (for [e (:env step)] (let [v (System/getenv (str e))] (str "env " e (if v (str "=" v) " unset"))))
+     (when-let [l (:list step)] [(str "list " (list-sha l) " " (count l))])
+     (for [f sel] (str "file " (get files f) " " f)))))
+
+(defn- use-line
+  "a :uses entry's line: uses PRODUCER[/FILE] DIGEST, the producer's output (in the store, at its pass) digested"
+  [^String u ^File out]
+  (let [[_ f] (str/split u #"/" 2)]
+    (str "uses " u " " (out-digest (if f (File. out ^String f) out)))))
+
+(defn- passes
+  "the step's recorded passes in STORE, the latest first: [{...the record... :file F}]"
+  [store nm]
+  (let [d (File. (str store "/" nm))
+        fs (when (.isDirectory d) (.listFiles d))]
+    (->> fs
+         ;; a pass is KEY.edn; a dotfile is a temporary of record_pass or publish_passes (review 001, finding 3)
+         (filter #(let [n (.getName ^File %)] (and (str/ends-with? n ".edn") (not (str/starts-with? n ".")))))
+         (keep #(try (assoc (read-file (.getPath ^File %)) :file (.getPath ^File %)) (catch Throwable _ nil)))
+         ;; queue 023, report 022 finding 8: a record kept under its own key's name (one copied under another is no pass)
+         (filter #(= (.getName (File. ^String (:file %))) (str (:key %) ".edn")))
+         ;; GTS95 (b): a record whose log (KEY.log beside it, when there is one) has another digest than its
+         ;; :log-sha256 is no pass, as bin/lib/gate-run.bash's pass_reads decides
+         (filter #(let [^String f (:file %)
+                        lg (File. (str (subs f 0 (- (count f) 4)) ".log"))]
+                    (or (not (.isFile lg)) (= (str (:log-sha256 %)) (file-sha256 lg)))))
+         (sort-by #(str (:date %)))
+         reverse)))
+
+(defn- subject [^String l]
+  ;; "file SHA PATH" and "pin SHA PATH": PATH; "host NAME ID": host NAME; "env X=v": env X
+  (let [w (str/split l #" ")]
+    (case (first w)
+      ("file" "pin" "logic") (str/join " " (drop 2 w))
+      "host" (str "host " (second w))
+      "env" (str "env " (first (str/split (second w) #"=")))
+      (first w))))
+
+(defn- changes
+  "what differs between the material lines NOW and an earlier pass's THEN: the subjects"
+  [now then]
+  (let [a (set now) b (set then)
+        changed (concat (remove b now) (remove a then))]
+    (vec (distinct (map subject changed)))))
+
+(defn- short-list [xs]
+  (let [n (count xs)]
+    (str (str/join ", " (take 6 xs)) (when (> n 6) (str " (+" (- n 6) " more)")))))
+
+(defn- pass-desc [p]
+  (str "passed at " (subs (str (:key p)) 0 12) ", " (subs (str (:commit p) "        ") 0 8) ", " (:date p)
+       ", " (:worktree p)))
+
+(defn- dash [x] (let [s (str x)] (if (str/blank? s) "-" s)))
+
+;; GTS29 (a): the table checked. A rule that matches no file (a typo, a moved path) makes a key that
+;; never changes, a stale pass waiting.
+(defn- check-rules
+  "the problems of one :inputs vector: an unknown group, a rule (a step's own or a group's own) that
+  matches no file"
+  [groups label inputs paths cache]
+  (for [x inputs
+        :let [s (if (keyword? x) nil (str x))
+              pat (when s (if (str/starts-with? s "!") (subs s 1) s))]
+        :when (if (keyword? x)
+                (not (contains? groups x))
+                (empty? (matching cache paths [[true pat]])))]
+    (if (keyword? x)
+      (str label ": no group " x)
+      (str label ": input rule " s " matches no file"))))
+
+(defn tier-rank
+  "the cover's order of the tiers (the 11-20 audit): :essential below :full below :weekly; a subsumer's tier above its subsumed's"
+  [phase]
+  (get {:essential 0 :full 1 :weekly 2} phase 9))
+
+(defn- validate
+  "the problems of the table, as strings: a duplicate step, a :needs or :start-after naming no step,
+  a host absent from hosts.edn, an unknown group, an input rule or pin matching no file, a :cmd's bin/
+  script missing, an unknown :phase or :kind; the crops tier's :essential-when-changed on a step that is not essential or
+  naming no :crop-paths entry, a :crop-paths rule matching no file"
+  [groups steps files hosts cache crop-paths]
+  (let [names (map (comp str :name) steps)
+        known (set names)
+        paths (keys files)
+        ok-script? (fn [t] (contains? files t))]
+    (vec
+     (concat
+      (for [[n c] (frequencies names) :when (> c 1)] (str "step " n " is declared " c " times"))
+      (mapcat
+       (fn [s]
+         (let [nm (str (:name s))]
+           (concat
+            (when-not (#{:pre :build :essential :full :weekly :oracle} (:phase s)) [(str nm ": unknown :phase " (:phase s))])
+            ;; GD3: :also-changed (input rules: a :weekly step runs on another night when the files they select changed since
+            ;; its latest pass) on a :weekly step alone
+            (when (and (:also-changed s) (not= :weekly (:phase s))) [(str nm ": :also-changed on a step that is not :phase :weekly")])
+            ;; the crops tier: :essential-when-changed CROP on an essential check, CROP a key of the table's :crop-paths
+            (when-let [c (:essential-when-changed s)]
+              (concat
+               (when-not (and (= :essential (:phase s)) (contains? #{nil :check} (:kind s)))
+                 [(str nm ": :essential-when-changed on a step that is not an essential check")])
+               (when-not (contains? crop-paths c) [(str nm ": :essential-when-changed " c " names no :crop-paths entry")])))
+            (when-not (contains? #{nil :check :build :always} (:kind s)) [(str nm ": unknown :kind " (:kind s))])
+            ;; the cover: :subsumes [STEP ...] on a full-tier check, each STEP a check of a lower tier (the 11-20 audit: an
+            ;; essential check, or a :full one under a :weekly subsumer) without :outputs
+            (when-let [xs (:subsumes s)]
+              (concat
+               (when-not (and (#{:full :weekly} (:phase s)) (contains? #{nil :check} (:kind s)))
+                 [(str nm ": :subsumes on a step that is not a :full or :weekly check")])
+               (for [x xs
+                     ;; (the steps are expanded: a parted subsumed step is its parts, NAME.PART)
+                     :let [ds (filter #(or (= (str x) (str (:name %)))
+                                           (and (:part %) (= (str (:name %)) (str x "." (:part %)))))
+                                      steps)]
+                     :when (not (and (seq ds)
+                                     (every? (fn [d] (and (< (tier-rank (:phase d)) (tier-rank (:phase s))) (contains? #{nil :check} (:kind d))
+                                                          (not (:outputs d))))
+                                             ds)))]
+                 (str nm ": :subsumes " x ", which is not a check of a lower tier (essential, or full under a weekly step) without :outputs"))
+               ;; :subsumes-cases {SUBSUMED FILE-or-[ID ...]}: each key one of its :subsumes, each file one of the checkout's
+               (when-let [m (:subsumes-cases s)]
+                 (if-not (map? m)
+                   [(str nm ": :subsumes-cases is not a map")]
+                   (for [[k v] m
+                         p (concat (when-not (some #(= (str k) (str %)) xs) [(str ":subsumes-cases names " k ", not one of its :subsumes")])
+                                   (when-not (or (vector? v) (and (string? v) (contains? files v)))
+                                     [(str ":subsumes-cases " k ": " (pr-str v) " is no file of the checkout nor a vector of ids")]))]
+                     (str nm ": " p))))))
+            (for [x (:needs s) :when (not (known (str x)))] (str nm ": :needs names no step: " x))
+            ;; night 7 (crops-score ran beside reap and found no status): the essential phase runs its chains at once and
+            ;; a step's :needs is only read, never waited on, so an essential step needs an essential one of its own chain
+            (for [x (:needs s)
+                  :let [d (first (filter #(= (str x) (str (:name %))) steps))]
+                  :when (and d (= :essential (:phase s)) (= :essential (:phase d))
+                             (not= (str (or (:chain d) (:name d))) (str (or (:chain s) (:name s)))))]
+              (str nm ": :needs " x ", an essential step of another :chain (the chains run at once: give both one :chain)"))
+            (when (and (:start-after s) (not (known (str (:start-after s)))))
+              [(str nm ": :start-after names no step: " (:start-after s))])
+            (for [h (:hosts s) :when (not (or (contains? hosts h) (and (prog-hosts h) (contains? hosts (second (prog-hosts h))))))]
+              (str nm ": host " h " is not in hosts.edn"))
+            (when-not (contains? #{nil true :inner} (:heavy s)) [(str nm ": :heavy is true or :inner, not " (:heavy s))])
+            ;; GTS227 (a): :mem-gib a number; a big step (bin/gate-lane's lane 1, 16 GiB or more) is :heavy, so that outside
+            ;; the lanes it never runs beside another heavy one (java-interp's 52 GiB light, GTS227's finding)
+            (when (and (contains? s :mem-gib) (not (number? (:mem-gib s)))) [(str nm ": :mem-gib is a number, not " (:mem-gib s))])
+            (when (and (number? (:mem-gib s)) (>= (:mem-gib s) 16) (nil? (:heavy s)))
+              [(str nm ": :mem-gib " (:mem-gib s) " (16 or more: lane 1) without :heavy")])
+            ;; queue 023, report 022 finding 3: the frozen jar runs on the system JVM, whose identity is :jdk's
+            (when (and (some #{:frozen} (:hosts s)) (not (some #{:jdk} (:hosts s))))
+              [(str nm ": host :frozen without :jdk (the jar runs on the system JVM)")])
+            ;; GT5: a step's :uses names an earlier step with :outputs
+            (for [u (:uses s)
+                  :let [pn (first (str/split (str u) #"/" 2)) pi (.indexOf ^java.util.List (vec names) pn)]
+                  :when (or (neg? pi) (>= pi (.indexOf ^java.util.List (vec names) nm))
+                            (not (:outputs (nth steps pi))))]
+              (str nm ": :uses " u ": no earlier step " pn " with :outputs"))
+            (when (and (seq (:never-loads s)) (some #{:gate :javac} (:hosts s)))
+              [(str nm ": :never-loads on :gate or :javac, whose identity holds every namespace: :prog, :javac-prog")])
+            (for [p (:pins s) :when (and (not (contains? files p)) (not (some #{p} (:awaits-pins s))))] (str nm ": pin " p " is not a file"))
+            ;; queue 649: :awaits-pins a vector of strings, each one of the step's :pins
+            (when (and (contains? s :awaits-pins) (not (and (vector? (:awaits-pins s)) (every? string? (:awaits-pins s)))))
+              [(str nm ": :awaits-pins is not a vector of pins")])
+            (for [p (:awaits-pins s) :when (not (some #{p} (:pins s)))] (str nm ": :awaits-pins " p " is not one of its :pins"))
+            ;; GT8.4: a :rotate names its record and corpora files, and its :only takes the {list}
+            (when-let [r (:rotate s)]
+              (concat
+               (when-not (:part s) [(str nm ": :rotate on a step without :parts")])
+               (when-not (str/includes? (str (:only r)) "{list}") [(str nm ": :rotate's :only has no {list}")])
+               (for [k [:universe :subset] :let [f (get r k)] :when (and f (not (contains? files f)))]
+                 (str nm ": :rotate's " k " " f " is not a file"))
+               (when-not (:universe r) [(str nm ": :rotate has no :universe")])
+               (when-let [x (:id-re r)]
+                 (when-not (try (re-pattern x) (catch Throwable _ nil)) [(str nm ": :rotate's :id-re does not compile: " x)]))
+               (when-not (or (nil? (:always r)) (vector? (:always r))) [(str nm ": :rotate's :always is not a vector of ids")])
+               (when (and (:id-as r) (not (:id-re r))) [(str nm ": :rotate's :id-as without an :id-re")])
+               (when-not (or (nil? (:subset-key r)) (keyword? (:subset-key r)) (and (vector? (:subset-key r)) (seq (:subset-key r)) (every? keyword? (:subset-key r))))
+                 [(str nm ": :rotate's :subset-key is not a keyword or a vector of keywords")])
+               (when-not (or (nil? (:weekly-key r)) (keyword? (:weekly-key r))) [(str nm ": :rotate's :weekly-key is not a keyword")])))
+            (when-let [j (:judges s)]
+              (concat
+               (when-not (seq (:uses s)) [(str nm ": :judges on a step without :uses (its producers)")])
+               (when-not (:failed-re j) [(str nm ": :judges has no :failed-re")])))
+            (for [t (re-seq #"(?:^|[ \"=;&|(])(bin/[A-Za-z0-9._-]+)" (str (:cmd s)))
+                  :let [sc (second t)]
+                  :when (not (ok-script? sc))]
+              (str nm ": :cmd runs " sc ", which is not a file"))
+            (check-rules groups nm (:inputs s) paths cache)
+            (check-rules groups (str nm "'s :also-changed") (:also-changed s) paths cache))))
+       steps)
+      (mapcat (fn [[g rules]] (check-rules groups (str "group " g) rules paths cache)) groups)
+      (mapcat (fn [[c rules]] (check-rules groups (str ":crop-paths " c) rules paths cache)) crop-paths)))))
+
+(defn- budget
+  "three times the longest of the step's last three passes (seconds, at least 120), or nil (GTS17 (a))"
+  [ps]
+  (let [ss (keep :secs (take 3 ps))]
+    (when (seq ss) (max 120 (* 3 (apply max ss))))))
+
+(defn- producer [u] (first (str/split (str u) #"/" 2)))
+
+;; ---- GT8.4, GT8.7 (doc/GATE-SURVEY.md, "As built: GT8.4, GT8.7 (write-ahead)"): the rotation. A part whose
+;; step declares :rotate {:only "--only {list}" :universe RECORD :subset CORPORA :failed-re ERE} runs, in the
+;; nightly tier, its subset (NAME.PART.sub: the corpus's :subset, plus the files that failed since) and one
+;; slice of the rest (NAME.PART.sK, K in 0..6: the files whose name's SHA-256, its first 8 hex digits, is K
+;; mod 7), each a check of its own, keyed over its list; the clean run its subset alone; --full the whole part.
+;; A part with no :subset, or one that covers the universe, is not rotated: it runs whole in every tier.
+
+(def period 7)
+
+(defn slice-of
+  "the rotation's slice of a file id: the first 8 hex digits of its SHA-256, mod 7"
+  [^String id]
+  (mod (Long/parseLong (subs (sha256 id) 0 8) 16) period))
+
+(def ^:private default-id-re "^\\s*\\[\"([^\"]+)\"")
+
+(defn- record-ids
+  "the ids of a record under PART: by default its lines [\"ID\" ...] (test/c/check-linux-amd64.edn's shape) whose
+  ID is under PART/; with ID-RE (:rotate's :id-re, a regex on a line), its group 1 on every line it finds, and
+  when it has a group 2, only the lines whose group 2 is PART (the part named on the line: Java's corpus);
+  each id once, in the record's order. With ID-AS (:rotate's :id-as, a replacement of the match, $1 its group 1), the id
+  is the replacement and the part's ids those under PART/, as without ID-RE (C's results files: \"CORPUS FILE\" as
+  CORPUS/FILE)"
+  ([^String f ^String part id-re] (record-ids f part id-re nil))
+  ([^String f ^String part id-re id-as]
+  (let [pre (str part "/")
+        re (re-pattern (or id-re default-id-re))
+        groups (.groupCount (re-matcher re ""))]
+    (vec (distinct
+          (for [l (str/split-lines (slurp f))
+                :let [mm (re-matcher re l)
+                      m (when (.find mm) (re-groups mm))]
+                :when m
+                :let [id (if id-as
+                           (let [g (.group mm)] (.replaceFirst (re-matcher re g) ^String id-as))
+                           (if (string? m) m (second m)))
+                      p (when (and (not id-as) (> groups 1)) (nth m 2))]
+                :when (cond (or (nil? id-re) id-as) (str/starts-with? id pre)
+                            (> groups 1) (= p part)
+                            :else true)]
+            id))))))
+
+(defn- corpus-subset
+  "the :subset of the map whose :id is :PART anywhere in the file (test/c/corpora.edn's shape), each PART/NAME
+  (BARE: each NAME as written, the ids of a record read by an :id-re); nil when it has none. KEY (:rotate's :subset-key,
+  default :subset) the map's key that holds it: a corpus two checks rotate (C's run and read checks) keeps one each; a vector
+  of keys (GT8.3: a check that runs two levels, C's run check reading and running) their union, in order, nil when none is there"
+  ([^String f ^String part bare] (corpus-subset f part bare nil))
+  ([^String f ^String part bare key]
+  (let [k (keyword part)
+        m (first (filter #(and (map? %) (= k (:id %))) (tree-seq coll? seq (read-file f))))]
+    (when-let [s (if (vector? key) (seq (distinct (mapcat #(get m %) key))) (get m (or key :subset)))]
+      (mapv #(if bare (str %) (str part "/" %)) s)))))
+
+(defn- rot-dir [store] (str store "/_rotation"))
+
+(defn- lines-of [^String f]
+  (let [x (File. f)] (if (.isFile x) (vec (remove str/blank? (str/split-lines (slurp f)))) [])))
+
+(def ^:private counted
+  "review 181 (the user's (a), 2026-11-03): the commits whose runs count toward the rotation's record, this
+  commit's ancestors (git rev-list HEAD: LOGS/ancestors.txt for a plan, --ancestors FILE for rotation-status), or
+  nil (every run, for a caller that gives none)"
+  (atom nil))
+
+(defn- set-counted! [^String f]
+  (reset! counted (when (and f (.isFile (File. f))) (set (remove str/blank? (str/split-lines (slurp f)))))))
+
+(defn- counts?
+  "does a run (or a failed file's event) count: noted by an ancestor of this commit, from a clean tree"
+  [{:keys [commit dirty]}]
+  (or (nil? @counted) (and (contains? @counted (str commit)) (= "false" (str dirty)))))
+
+(def run-order
+  "the order of the runs (review 181, finding 2): the store's sequence number (STORE/_rotation/.seq, taken under
+  its lock by the runner: the run noted last is the later), then the time"
+  (juxt :seq :epoch))
+
+(defn runs-of
+  "a rotated check's runs that count (counts?), STORE/_rotation/NAME.runs (the runner's lines EPOCH DATE STATUS KEY
+  LIST-SHA COMMIT WORKTREE SEQ DIRTY), the latest last"
+  [store nm]
+  (sort-by run-order
+           (filter counts?
+                   (for [l (lines-of (str (rot-dir store) "/" nm ".runs"))
+                         :let [[e d st k ls c w sq dt] (str/split l #"\t")]
+                         :when (re-matches #"[0-9]+" (str e))]
+                     {:epoch (Long/parseLong e) :date d :status st :key k :list-sha ls :commit c :worktree w
+                      :seq (if (re-matches #"[0-9]+" (str sq)) (Long/parseLong sq) 0) :dirty dt}))))
+
+(defn failed-of
+  "the part's files that failed since (STORE/_rotation/NAME.PART.failed, the runner's events SEQ EPOCH ID fail|clear
+  COMMIT DIRTY): those whose latest event that counts is a failure (a branch's failure or clearing is not this
+  commit's)"
+  [store nm]
+  (let [evs (filter counts?
+                    (for [l (lines-of (str (rot-dir store) "/" nm ".failed"))
+                          :let [[sq e id ev c dt] (str/split l #"\t")]
+                          :when (and (re-matches #"[0-9]+" (str sq)) id)]
+                      {:seq (Long/parseLong sq) :id id :event ev :commit c :dirty dt}))]
+    (vec (sort (for [[id es] (group-by :id evs) :when (= "fail" (:event (last (sort-by :seq es))))] id)))))
+
+(defn rotation-lists
+  "a rotated part's lists, or nil when it is not rotated: {:universe :subset (the declared one, plus :always's ids
+  and the files that failed since, STORE/_rotation/NAME.PART.failed) :failed :always :slices {K [ids]}}. :always
+  (the negative controls' subjects, GTS81 (a)): ids of the universe in the subset and in every slice's list, so
+  that every run of the part judges its controls"
+  [root store step]
+  (when-let [{:keys [universe subset id-re id-as subset-key always weekly-key]} (:rotate step)]
+    (when-let [declared (when subset (corpus-subset (str root "/" subset) (:part step) (and (some? id-re) (nil? id-as)) subset-key))]
+    (let [part (:part step) nm (str (:name step))
+          ;; oc-speed-1129 (the user, 2026-11-29: "Accept, rotate them weekly"): the ids under the corpus map's :weekly-key
+          ;; (programs whose CPU caps are hours) in neither the subset nor a slice: no nightly run picks them, the weekly tier's
+          ;; whole part runs them
+          weekly (set (when weekly-key (corpus-subset (str root "/" subset) part (and (some? id-re) (nil? id-as)) weekly-key)))
+          ;; (the universe read only for a part with a :subset: a plan reads no record of an unrotated part)
+          u (record-ids (str root "/" universe) part id-re id-as)
+          uset (set u)
+          always (filterv uset (map str always))
+          ;; review 188, L6: a control's file the universe lost (a re-record) would leave the control in every slice
+          _ (when-let [lost (seq (remove uset (filter #(str/starts-with? (str %) (str part "/")) (map str always))))]
+              (binding [*out* *err*]
+                (println (str "gate plan: " nm ": :always names files its universe " universe " does not hold: " (str/join " " lost)))))
+          failed (filterv uset (failed-of store nm))
+          sub (vec (sort (distinct (remove weekly (concat (filter uset declared) always failed)))))
+          subset-set (set sub)
+          rest (remove #(or (subset-set %) (weekly %)) u)]
+      (when (and declared (seq rest))
+        {:universe u :subset sub :failed failed :always always :weekly (vec (sort (filter uset weekly)))
+         :slices (into (sorted-map) (for [k (range period)]
+                                      (let [ids (sort (filter #(= k (slice-of %)) rest))]
+                                        [k (if (seq ids) (vec (sort (distinct (concat ids always)))) [])])))})))))
+
+(defn rotation-problems
+  "review 181 L5: the problems of the rotated parts' declared subsets, as strings: a :subset name that is not in the
+  part's record (a typo, a renamed or removed file: once dropped silently, so the subset ran without it). The subset
+  and the record read as rotation-lists reads them (:subset-key, :id-re with :id-as: C's read lists, the merge of 193)"
+  [root steps]
+  (vec (for [s steps
+             :let [{:keys [universe subset id-re id-as subset-key weekly-key]} (:rotate s)
+                   bare (and (some? id-re) (nil? id-as))
+                   declared (when (and universe subset)
+                              (concat (corpus-subset (str root "/" subset) (:part s) bare subset-key)
+                                      (when weekly-key (corpus-subset (str root "/" subset) (:part s) bare weekly-key))))]
+             :when (seq declared)
+             :let [uset (set (record-ids (str root "/" universe) (:part s) id-re id-as))
+                   unknown (remove uset declared)]
+             :when (seq unknown)]
+         (str (:name s) ": " subset "'s " (if subset-key (pr-str subset-key) ":subset") " of " (:part s) " names " (count unknown) " file(s) not in " universe ": "
+              (str/join " " (take 10 unknown)) (when (> (count unknown) 10) " ...")))))
+
+(defn- with-only
+  "the command with the rotation's list: {only} in it replaced by the :only fragment (else the fragment
+  appended), {list} in the fragment the runner's \"$GATE_LIST\"; NIL fragment: {only} removed"
+  [cmd frag]
+  (let [c (str cmd)
+        f (when frag (str/replace (str frag) "{list}" "\"$GATE_LIST\""))]
+    (cond
+      (str/includes? c "{only}") (str/replace c "{only}" (or f ""))
+      f (str c " " f)
+      :else c)))
+
+(defn- now-s [] (if-let [n (System/getenv "GATE_NOW")] (Long/parseLong n) (quot (System/currentTimeMillis) 1000)))
+
+(defn slice-state
+  "a slice's state for the night's choice and for completeness: its latest run that counts (its own, any list, or the
+  whole part's) and its covering run (the latest of its own runs with its current list and the whole part's with the
+  current universe), :covered when that one passed (or was skipped at a pass) since SINCE"
+  [store nm k ids usha since]
+  (let [own (runs-of store (str nm ".s" k))
+        wholes (runs-of store (str nm ".whole"))
+        ls (list-sha ids)
+        latest (last (sort-by run-order (concat own wholes)))
+        cover (last (sort-by run-order (concat (filter #(= ls (:list-sha %)) own) (filter #(= usha (:list-sha %)) wholes))))]
+    {:k k :n (count ids) :latest latest :cover cover
+     :covered (boolean (and cover (#{"pass" "skip"} (:status cover)) (>= (:epoch cover) since)))}))
+
+(defn choose-slices
+  "the slices a night runs (GTS202 (a), GTS203 (a); review 181, findings 3 and 4): one whose latest run failed, if
+  any (ties by the night index), and beside it the rotation's slice among the others: first one not covered with its
+  current list (never run, a list changed since its run, or its run failed or aged), then the one whose latest run is
+  oldest (by the store's sequence); ties by the night index (slice NIGHT mod 7 first). A slice that fails naming no file keeps its place the
+  next night, but the rotation goes on beside it"
+  [store nm lists night]
+  (let [usha (list-sha (sort (:universe lists)))
+        since (- (now-s) (* period 86400))
+        sts (for [[k ids] (:slices lists) :when (seq ids)] (slice-state store nm k ids usha since))
+        tie #(mod (- (:k %) night) period)
+        failed (first (sort-by tie (filter #(= "fail" (:status (:latest %))) sts)))
+        other (first (sort-by (juxt #(if (:covered %) 1 0) #(if (:latest %) (:seq (:latest %)) -1) tie)
+                              (remove #(= (:k %) (:k failed)) (remove #(= "fail" (:status (:latest %))) sts))))]
+    (vec (keep :k [failed other]))))
+
+(defn rotate-steps
+  "the steps with their rotated parts expanded for ROTATION: nil (--full: whole parts), :subset (the clean run:
+  NAME.PART.sub alone) or a night index (NAME.PART.sub and the night's slice); each expanded check carries its
+  :list (its key's line list SHA N, the runner's GATE_LIST file) and :rotation"
+  [root store steps rotation]
+  (let [exp (fn [s]
+              (let [lists (when rotation (rotation-lists root store s))
+                    frag (:only (:rotate s))
+                    mk (fn [suffix ids tag]
+                         (-> (dissoc s :rotate)
+                             (assoc :name (symbol (str (:name s) "." suffix)) :rotation tag :list ids
+                                    ;; (GD2: the universe's size, for the plan's view: a check's share of its part's time)
+                                    :universe-n (count (:universe lists))
+                                    :rotated-part (str (:name s)) :failed-re (:failed-re (:rotate s))
+                                    :failed-as (:failed-as (:rotate s))
+                                    :cmd (with-only (:cmd s) frag))))]
+                (cond
+                  (not lists)
+                  [(cond-> s (:cmd s) (update :cmd with-only nil))]
+                  ;; a rotated part run whole (--full, the clean run's GATE_CLEAN_WHOLE=1): its key as before (the
+                  ;; universe unkeyed, :whole-list), its run noted as NAME.PART.whole, a run of every slice
+                  (= rotation :whole)
+                  [(-> s (dissoc :rotate) (update :cmd with-only nil)
+                       (assoc :whole-list (vec (sort (:universe lists))) :rotated-part (str (:name s))
+                              :failed-re (:failed-re (:rotate s)) :failed-as (:failed-as (:rotate s))))]
+                  :else
+                  ;; review 181 L5: an empty subset is no check (it would pass, vacuously)
+                  (let [sub (when (seq (:subset lists)) [(mk "sub" (:subset lists) "sub")])]
+                    (if (= rotation :subset)
+                      (vec sub)
+                      (into (vec sub) (for [k (choose-slices store (str (:name s)) lists rotation)]
+                                    (mk (str "s" k) (get (:slices lists) k) (str "s" k "/" period)))))))))
+        out (mapv exp steps)
+        renamed (into {} (for [[s xs] (map vector steps out) :when (not= [(:name s)] (map :name xs))]
+                           [(str (:name s)) (mapv :name xs)]))
+        fix (fn [xs] (vec (mapcat #(get renamed (str %) [%]) xs)))
+        ;; a :uses naming a rotated part (STEP or STEP/FILE) names its checks
+        fix-uses (fn [us] (vec (mapcat (fn [u] (let [[st f] (str/split (str u) #"/" 2)]
+                                                 (if-let [ns (get renamed st)] (map #(if f (str % "/" f) (str %)) ns) [(str u)])))
+                                       us)))]
+    (vec (for [s (apply concat out)]
+           (cond-> s
+             (:needs s) (update :needs fix)
+             (:uses s) (update :uses fix-uses)
+             (:start-after s) (update :start-after #(if-let [n (get renamed (str %))] (last n) %)))))))
+
+(defn- also-why
+  "GD3 (GDS4 (b), the user's (2) of 2026-11-13): why a :weekly step with :also-changed runs on a night that is not the weekly
+  one, or nil: the files its :also-changed rules select among its key's files changed since its latest pass (any file
+  added, changed or removed), or it never passed. The latest pass's material (KEY.inputs) is the reference"
+  [store step sel]
+  (let [rules (:also-changed step)
+        m (fn [paths] (matching (atom {}) paths rules))
+        path (fn [l] (last (str/split l #" " 3)))
+        now (let [ps (m (map path sel))] (set (filter #(ps (path %)) sel)))
+        p (first (passes store (str (:name step))))
+        then (when p (try (str/split-lines (slurp (str/replace (:file p) #"\.edn$" ".inputs"))) (catch Throwable _ nil)))]
+    (cond
+      (nil? p) "weekly, run tonight: it never passed"
+      (nil? then) "weekly, run tonight: its latest pass has no material"
+      :else (let [tf (filter #(str/starts-with? % "file ") then)
+                  ps (m (map #(last (str/split % #" " 3)) tf))
+                  was (set (filter #(ps (last (str/split % #" " 3))) tf))
+                  diff (concat (remove was now) (remove now was))]
+              (when (seq diff)
+                (str "weekly, run tonight: its :also-changed files changed since its pass at " (subs (str (:key p)) 0 12)
+                     " (" (:date p) "): " (short-list (distinct (map subject diff)))))))))
+
+;; ---- the crops tier (the user, 2026-11-17; doc/GATE-DIET-SURVEY.md, "As built: the crops tier")
+
+(defn crop-tier?
+  "is the crops tier in force: the essential gate (MODE essential), not --rerun, not the clean run's inner gate, and not
+  GATE_CROP_DEFER=0 (every crop's subset keyed as before)"
+  [mode rerun?]
+  (and (= mode "essential") (not rerun?) (not= "0" (System/getenv "GATE_CROP_DEFER"))
+       (str/blank? (System/getenv "GATE_CLEAN_INNER"))))
+
+(defn crop-why
+  "the crops tier: a crop's essential subset (:essential-when-changed CROP, its :crop-rules the table's :crop-paths CROP) runs in
+  the essential gate only when the crop's own paths changed since its latest pass, at any key: its declaration (the decl line),
+  its environment's values, and the files and pins of its key that the crop's rules select, against the latest pass's material
+  (KEY.inputs). A change elsewhere (stage 0, the runtime, gate_key, the shared libraries) moves its key and defers it to the
+  night's gate, which keys it as before. Returns {:run WHY} or {:defer PASS :then LINES}"
+  [store step lines]
+  (let [rules (:crop-rules step)
+        path (fn [^String l] (last (str/split l #" " 3)))
+        own (fn [ls]
+              (let [fl (filter #(re-find #"^(file|pin) " %) ls)
+                    ps (matching (atom {}) (map path fl) rules)]
+                (set (concat (filter #(re-find #"^(decl|env) " %) ls) (filter #(ps (path %)) fl)))))
+        now (own lines)
+        p (first (passes store (str (:name step))))
+        then (when p (try (str/split-lines (slurp (str/replace (:file p) #"\.edn$" ".inputs"))) (catch Throwable _ nil)))]
+    (cond
+      (nil? p) {:run "it never passed"}
+      (nil? then) {:run "its latest pass has no material"}
+      :else (let [was (own then)
+                  diff (concat (remove was now) (remove now was))]
+              (if (seq diff)
+                {:run (str "its crop's paths changed since its pass at " (subs (str (:key p)) 0 12) " (" (:date p) "): "
+                           (short-list (distinct (map subject diff))))}
+                {:defer p :then then})))))
+
+;; ---- the cover (doc/GATE-DIET-SURVEY.md, "The cover and unit keys": an essential step subsumed by full-tier steps in the same run)
+
+(defn cover-tier?
+  "is the cover in force: a --full, --nightly or --weekly run (MODE full, nightly or full-oracle), not --rerun (every check runs), not
+  the clean run's inner gate (its record holds every step's own run), and not GATE_SUBSUME=0"
+  [mode rerun?]
+  (and (contains? #{"full" "nightly" "full-oracle"} mode) (not rerun?) (not= "0" (System/getenv "GATE_SUBSUME"))
+       (str/blank? (System/getenv "GATE_CLEAN_INNER"))))
+
+(defn subsumers
+  "the table's :subsumes as {SUBSUMED [SUBSUMER ...]}, names as strings, the subsumers in the table's order; each subsumer a string,
+  or (the 11-20 audit) [NAME CASES] when its :subsumes-cases names the subsumed step's cases a rotated check of it must hold"
+  [steps]
+  (reduce (fn [m s] (reduce (fn [m x] (let [c (get (:subsumes-cases s) x (get (:subsumes-cases s) (str x)))]
+                                        (update m (str x) (fnil conj []) (if (some? c) [(str (:name s)) c] (str (:name s))))))
+                            m (:subsumes s)))
+          {} steps))
+
+(defn- case-ids
+  "a :subsumes-cases value's ids: a vector's strings, or a file's lines (ROOT-relative; # comments, blank lines and anything after a
+  line's first blank left out)"
+  [root c]
+  (if (string? c)
+    (vec (for [l (str/split-lines (slurp (str root "/" c)))
+               :let [t (first (str/split (str/trim l) #"\s+"))]
+               :when (and (seq t) (not (str/starts-with? t "#")))]
+           t))
+    (mapv str c)))
+
+(defn- subsumers-of
+  "the subsumers of the decided check D: its table step's (the 11-20 audit: a part of a parted subsumed step, NAME.PART, is the step's)"
+  [covers d]
+  (let [^String n (:name d)]
+    (or (get covers n) (when (:part (:step d)) (get covers (first (str/split n #"\." 2)))))))
+
+(defn- checks-of
+  "the decisions of a table step's checks in this plan: the step itself, or its parts and their rotated checks (NAME.PART, NAME.PART.sub,
+  NAME.PART.sK)"
+  [decided ^String base]
+  (filter #(let [^String n (:name %)] (or (= n base) (str/starts-with? n (str base ".")))) decided))
+
+(defn cover-of
+  "why the essential check D is covered in this plan, or nil: it would run (run, or the provisional run before the builds), no step uses
+  its outputs, and each of its subsumers SS has checks in this plan, every one of which runs (run or after) whole: not a rotated subset
+  or slice (the night's, which may leave the essential cases out), not skipped (a subsumer's pass does not hold the essential step's own
+  inputs: its list, its records)"
+  [root decided d ss used]
+  ;; (the 11-20 audit: a :full check too, which only a :weekly subsumer names, the planner's rule: in --full and --nightly that
+  ;; subsumer is not in the plan, so nothing covers it there)
+  (when (and (seq ss) (= "run" (:decision d)) (#{:essential :full} (:phase (:step d))) (not (used (:name d))))
+    (let [per (for [x ss :let [[b c] (if (string? x) [x nil] x)]] [b (checks-of decided b) c])
+          ;; the 11-20 audit (GDS28 with GDS31): a subsumer with rotated checks covers when its :subsumes-cases names the subsumed
+          ;; step's cases in it and every one is in a list those checks run (its subset holds them: a slice need not)
+          whole? (fn [cs c] (let [rot (filter #(:rotation (:step %)) cs)]
+                              (or (empty? rot)
+                                  (and (some? c) (let [have (set (mapcat #(map str (:list (:step %))) rot))]
+                                                   (every? have (case-ids root c)))))))]
+      (when (every? (fn [[_ cs c]] (and (seq cs) (every? #(#{"run" "after"} (:decision %)) cs) (whole? cs c))) per)
+        (str "covered by " (str/join ", " (for [[b cs] per] (str (if (= 1 (count cs)) b (str b " (" (count cs) " checks)"))
+                                                               (when (some #(:rotation (:step %)) cs) ", its subset holding the cases"))))
+             ": its run in this gate checks every case of this one (:subsumes; GATE_SUBSUME=0: not)")))))
+
+(defn cover
+  "the decisions with the covered essential checks decided covered (COVERS: subsumers' output; USED: the steps whose outputs others use)"
+  [root decided covers used]
+  (mapv (fn [d] (if-let [w (cover-of root decided d (subsumers-of covers d) used)]
+                  (assoc d :decision "covered" :why w :key nil)
+                  d))
+        decided))
+
+;; ---- GD4 (doc/GATE-DIET-SURVEY.md, GDS13 (a), "As built: GD4"): admission by the recorded peak
+
+(def under-margin
+  "a pass's peak over its declaration by more than this (10% and 0.5 GiB, gate.lanes mem-check's margin) is UNDER"
+  [1.1 0.5])
+
+(defn- pass-peak-gib
+  "a pass's peak in GiB: the larger of its largest process's (:maxrss-kib) and its tree's (:tree-peak-kib), or nil"
+  [p]
+  (let [n (fn [x] (if (number? x) x 0))
+        k (max (n (:maxrss-kib p)) (n (:tree-peak-kib p)))]
+    (when (pos? k) (/ (double k) 1048576.0))))
+
+(defn- ceil-half [x] (/ (Math/ceil (* 2.0 x)) 2.0))
+
+(defn admission
+  "GDS13 (a): what the runner admits a step by, {:gib G :declared D :recorded R :under N}: the larger of its declared
+  :mem-gib and 1.1 x the largest peak of its passes (rounded up to half a GiB); :under the count of passes whose peak is
+  over the declaration by the margin (UNDER: two or more, the plan prints its new figure). G nil: neither is known (the
+  runner's default, 1 GiB)"
+  [decl ps]
+  (let [peaks (keep pass-peak-gib ps)
+        rec (when (seq peaks) (apply max peaks))
+        [f m] under-margin
+        under (if (number? decl) (count (filter #(> % (+ (* decl f) m)) peaks)) 0)
+        g (cond (and (number? decl) rec) (max (double decl) (ceil-half (* 1.1 rec)))
+                (number? decl) (double decl)
+                rec (ceil-half (* 1.1 rec)))]
+    {:gib g :declared decl :recorded rec :under under}))
+
+(defn- gib-text [x]
+  (when x (let [r (Math/round (* 10.0 (double x)))] (if (zero? (mod r 10)) (str (quot r 10)) (str (/ r 10.0))))))
+
+(defn plan [root logs store mode rerun? & [rotation weekly?]]
+  (set-counted! (str logs "/ancestors.txt"))
+  (let [{:keys [groups steps host-ids crop-paths]} (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))
+        crops? (crop-tier? mode rerun?)
+        ;; the cover: the table's :subsumes, the essential step's name to its subsumers' (each a step of the table, its parts and
+        ;; rotated checks found by name)
+        covers (subsumers steps)
+        steps (expand-parts steps)
+        files (files-table (str logs "/files.sha256"))
+        hosts (read-file (str logs "/hosts.edn"))
+        cpus (cpu-hosts host-ids)
+        ;; the oracle tier (doc/ORACLE-RECORDS-SURVEY.md, ORS1 (a), §3.6): bin/gate --oracle, its :oracle steps alone (with --full,
+        ;; mode full-oracle, beside --full's); an :oracle step one of whose hosts is none here is absent, not failed
+        phases (cond-> (case mode ("full" "nightly" "full-oracle") #{:pre :build :essential :full} "oracle" #{:pre :build} #{:pre :build :essential})
+                 (#{"oracle" "full-oracle"} mode) (conj :oracle))
+        full? (#{"full" "nightly" "full-oracle"} mode)
+        cache (atom {})
+        problems (validate groups steps files hosts cache crop-paths)
+        _ (when (seq problems)
+            (println (str "gate plan: " root "/test/gate/steps.edn has " (count problems) " problem(s):"))
+            (doseq [p problems] (println (str "   " p)))
+            (System/exit 1))
+        ;; GD3 (GDS9 (a)): each step's load closure (test/gate/loads.edn), before the phases: a weekly step's :also-changed
+        ;; is judged on the files its key holds
+        memo (atom {})
+        loads (read-loads root)
+        steps (map #(cond-> (with-loads root files memo loads %)
+                      (:also-changed %) (update :also-changed (fn [a] (expand groups a)))
+                      ;; the crops tier: the crop's rules, expanded (in every mode: they are the key's file lines)
+                      (:essential-when-changed %) (assoc :crop-rules (expand groups (get crop-paths (:essential-when-changed %)))))
+                   steps)
+        weekly-names (set (for [s steps :when (= :weekly (:phase s))] (str (:name s))))
+        ;; GD3 (GDS4 (b)): the weekly phase, --full's steps of the weekly tier (bin/gate --weekly, the clean run, --audit:
+        ;; WEEKLY?); on another night of --full or --nightly a :weekly step with :also-changed whose files changed since its
+        ;; latest pass. A weekly step in the plan is a :full one (its chain and order the table's)
+        week (fn [s] (when (and full? (= :weekly (:phase s)))
+                       (if weekly?
+                         "the weekly tier"
+                         (when (:also-changed s)
+                           (also-why store s (for [l (material s (expand groups (:inputs s)) files hosts cache)
+                                                   :when (str/starts-with? l "file ")] l))))))
+        steps (keep (fn [s] (if (= :weekly (:phase s))
+                              (when-let [w (week s)] (assoc s :phase :full :weekly true :weekly-why w))
+                              (when (phases (:phase s)) s)))
+                    steps)
+        ;; a :needs, :uses or :start-after naming a weekly step this plan leaves out is dropped (as a :clean-only part's)
+        gone (reduce disj weekly-names (map (comp str :name) steps))
+        steps (if (empty? gone)
+                steps
+                (for [s steps]
+                  (cond-> (if (or (some #(gone (str %)) (:needs s)) (gone (str (:start-after s))))
+                            (assoc s :keyed (select-keys s [:needs :start-after]))
+                            s)
+                    (:needs s) (update :needs #(vec (remove (fn [x] (gone (str x))) %)))
+                    (:uses s) (update :uses #(vec (remove (fn [u] (gone (producer u))) %)))
+                    (and (:start-after s) (gone (str (:start-after s)))) (dissoc :start-after))))
+        ;; GT8.4: the rotated parts (--nightly: the subset and the night's slice; the clean run: the subset)
+        _ (when (and (= mode "nightly") (not (integer? rotation)))
+            (println "gate plan: nightly needs --night N") (System/exit 2))
+        _ (when-let [ps (seq (when full? (rotation-problems root steps)))]
+            (println (str "gate plan: the rotation's subsets have " (count ps) " problem(s):"))
+            (doseq [p ps] (println (str "   " p)))
+            (System/exit 1))
+        steps (rotate-steps root store steps (when full? (or rotation :whole)))
+        pdir (File. (str logs "/plan"))
+        _ (.mkdirs pdir)
+        rdir (File. (str logs "/rotation"))
+        _ (.mkdirs rdir)
+        _ (doseq [s steps :when (or (:rotation s) (:whole-list s))
+                  :let [l (or (:list s) (:whole-list s)) tag (or (:rotation s) "whole")
+                        rn (if (:whole-list s) (str (:name s) ".whole") (str (:name s)))]]
+            (spit (str rdir "/" (:name s) ".list") (apply str (map #(str % "\n") l)))
+            (spit (str rdir "/" (:name s) ".rot")
+                  (str "part\t" (:rotated-part s) "\nslice\t" tag "\nruns\t" rn "\nlist-sha\t" (list-sha l)
+                       "\nfailed-re\t" (or (:failed-re s) "") "\nfailed-as\t" (or (:failed-as s) "\\1") "\n"
+                       (when-let [u (:universe-n s)] (str "universe\t" u "\n")))))
+        ;; GT8: a judge of rotated checks (:judges {:failed-re ERE :failed-as REPL}): its producers and expressions, for
+        ;; the runner's judge_note (a producer that is not rotated has no .rot and is passed over)
+        _ (doseq [s steps :when (:judges s) :let [j (:judges s)]]
+            (spit (str rdir "/" (:name s) ".judges")
+                  (str (apply str (for [p (distinct (map producer (:uses s)))] (str "producer\t" p "\n")))
+                       "failed-re\t" (or (:failed-re j) "") "\nfailed-as\t" (or (:failed-as j) "\\1") "\n")))
+        used (set (for [s steps u (:uses s)] (producer u)))
+        ;; the checks' decisions, in order: a step that uses others' outputs (GT5) is keyed over them,
+        ;; known when its producers are skipped (their passes' outputs), else decided by the runner once
+        ;; they ran (the decision "after": an early cutoff)
+        decided
+        (reduce
+         (fn [acc s]
+           (let [nm (str (:name s)) kind (or (:kind s) :check)
+                 by (:by acc)]
+             (cond
+               (not= kind :check)
+               (-> acc (update :v conj {:step s :name nm :kind kind}))
+               ;; ORS1 (a): an oracle-tier step where its toolchain is absent (a host's identity none) is absent: no key, no run,
+               ;; no failure
+               (and (= :oracle (:phase s)) (some #(= "none" (get hosts %)) (:hosts s)))
+               (let [d {:step s :name nm :kind kind :decision "absent"
+                        :why (str "host " (str/join ", " (map str (filter #(= "none" (get hosts %)) (:hosts s))))
+                                  " none here: the oracle tier runs where its toolchain is (ORS1 (a))")}]
+                 (-> acc (update :v conj d) (assoc-in [:by nm] d)))
+               ;; B1 (the user, 2026-11-15): a step of any phase on a CPU's host (:arm64: its :host-ids recipe an :arch item)
+               ;; whose identity is none here (another CPU) is absent likewise: no key, no run, no failure, never a pass
+               (some #(and (cpus %) (= "none" (get hosts %))) (:hosts s))
+               (let [d {:step s :name nm :kind kind :decision "absent"
+                        :why (str "host " (str/join ", " (map str (filter #(and (cpus %) (= "none" (get hosts %))) (:hosts s))))
+                                  " none here: a step of that CPU runs on it alone (test/gate/steps.edn's :host-ids :arch)")}]
+                 (-> acc (update :v conj d) (assoc-in [:by nm] d)))
+               ;; queue 649: a step whose :awaits-pins pin is not made yet is absent likewise (no key, no run, no failure, no pass)
+               (some #(not (contains? files %)) (:awaits-pins s))
+               (let [d {:step s :name nm :kind kind :decision "absent"
+                        :why (str "pin " (str/join ", " (remove #(contains? files %) (:awaits-pins s))) " not made yet (awaited)")}]
+                 (-> acc (update :v conj d) (assoc-in [:by nm] d)))
+               :else
+               (let [lines (vec (material s (expand groups (:inputs s)) files hosts cache))
+                     pending (some #(re-find #"^host \S+ pending$" %) lines)
+                     prods (distinct (map producer (:uses s)))
+                     open (remove #(= "skip" (:decision (by %))) prods)
+                     lines (if (or pending (seq open))
+                             lines
+                             (into lines (for [u (:uses s) :let [h (:hit (by (producer u)))]]
+                                           (use-line (str u) (File. (str store "/" (producer u) "/" (:key h) ".out"))))))
+                     text (str (str/join "\n" lines) "\n")
+                     key (sha256 text)
+                     _ (spit (str logs "/plan/" nm ".inputs") text)
+                     ps (passes store nm)
+                     bud (budget ps)
+                     hit (first (filter #(= (:key %) key) ps))
+                     nfiles (count (filter #(str/starts-with? % "file ") lines))
+                     d (cond
+                         pending
+                         {:decision "run" :provisional true
+                          :why (str nfiles " files; a program host is not built yet (" (str/join ", " (map name (filter prog-hosts (:hosts s))))
+                                    "): planned again after the builds")}
+                         (seq open)
+                         {:decision "after" :key nil
+                          :why (str nfiles " files; decided once " (str/join ", " open)
+                                    " ran: their outputs are in its key (an early cutoff, GT5)")}
+                         (and hit (not rerun?))
+                         {:key key :decision "skip" :why (pass-desc hit) :hit hit}
+                         :else
+                         {:key key :decision "run"
+                          :why (str "key " (subs key 0 12) ", " nfiles " files; "
+                                    (cond
+                                      hit "a pass at this key, rerun (--rerun)"
+                                      (empty? ps) "never passed"
+                                      :else (let [p (first ps)
+                                                  then (try (str/split-lines (slurp (str/replace (:file p) #"\.edn$" ".inputs")))
+                                                            (catch Throwable _ nil))]
+                                              (if then
+                                                (str "changed since the pass at " (subs (str (:key p)) 0 12) " (" (:date p) "): "
+                                                     (short-list (changes lines then)))
+                                                (str "no pass at this key (the latest " (subs (str (:key p)) 0 12) ")")))))})
+                     d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) ps)} d)
+                     d (if-let [w (:weekly-why s)] (update d :why #(str w "; " %)) d)
+                     ;; queue 649: a mark whose pin exists now (every awaited pin a file here)
+                     d (if-let [ex (seq (:awaits-pins s))] (update d :why #(str "awaited pin " (str/join ", " ex) " exists: drop :awaits-pins; " %)) d)
+                     ;; the crops tier: a crop's subset whose key moved runs only when its crop's own paths changed since its
+                     ;; latest pass; else it is deferred to the night's gate (the decision night: no run, no failure, no pass)
+                     d (if (and crops? (:crop-rules s) (= "run" (:decision d)) (not (:provisional d)))
+                         (let [{:keys [run defer then]} (crop-why store s lines)
+                               c (name (:essential-when-changed s))]
+                           (if defer
+                             (assoc d :decision "night" :night-run d
+                                    :why (str "deferred to the night's gate: no change to the crop's paths (" c ") since its pass at "
+                                              (subs (str (:key defer)) 0 12) " (" (:date defer) "); its key moved by "
+                                              (short-list (changes lines then))))
+                             (update d :why #(str "crops tier (" c "): " run "; " %))))
+                         d)]
+                 (-> acc (update :v conj d) (assoc-in [:by nm] d))))))
+         {:v [] :by {}} steps)
+        decided (:v decided)
+        ;; the canary (GT4, GTS8 (a), survey 4.4 (d)): one skipped check runs anyway, the light one (not
+        ;; :heavy, its pass under five minutes) whose pass is oldest, so that a declaration that misses an
+        ;; input is found within a few gates; GATE_CANARY=0 turns it off. Not a step whose outputs others
+        ;; use (their decisions were made on its pass)
+        canary (when-not (or rerun? (= "0" (System/getenv "GATE_CANARY")))
+                 (->> decided
+                      ;; (the crops tier: not a crop's subset, which the night's gate runs)
+                      (filter #(and (= "skip" (:decision %)) (not (:heavy (:step %))) (not (used (:name %)))
+                                    (not (and crops? (:crop-rules (:step %))))
+                                    (<= (or (:secs (:hit %)) 0) 300)))
+                      (sort-by #(str (:date (:hit %))))
+                      first))
+        decided (mapv (fn [d]
+                        (if (and canary (= (:name d) (:name canary)))
+                          (assoc d :decision "run"
+                                 :why (str "canary: the oldest pass of the light checks (" (:date (:hit d))
+                                           "), run again to prove it still holds (GATE_CANARY=0: not)"))
+                          d))
+                      decided)
+        needs-of (fn [s] (distinct (concat (map str (:needs s)) (map producer (:uses s)))))
+        runs? #{"run" "after"}
+        ;; the crops tier: a step deferred to the night that a step which runs needs (or uses) runs too, as it was decided
+        decided (loop [ds decided]
+                  (let [by (into {} (map (juxt :name identity) ds))
+                        wake (set (for [d ds :when (runs? (:decision d)) n (needs-of (:step d))
+                                        :when (= "night" (:decision (by n)))]
+                                    n))]
+                    (if (empty? wake)
+                      ds
+                      (recur (mapv (fn [d] (if (wake (:name d))
+                                             (update (:night-run d) :why #(str "crops tier: a step that runs needs it; " %))
+                                             d))
+                                   ds)))))
+        ;; the cover (doc/GATE-DIET-SURVEY.md, "The cover and unit keys"): in a --full, --nightly or --weekly run an essential check that would run
+        ;; is covered (no run, no failure, no pass) when every step that :subsumes it runs whole in this run (each of its checks run
+        ;; or after, none a rotated subset or slice); a need of a step that runs is satisfied by it (the runner's ok_status)
+        decided (if (cover-tier? mode rerun?)
+                  (cover root decided covers used)
+                  decided)
+        by-name (into {} (map (juxt :name identity) decided))
+        ;; the builds: needed by a check that runs (or may: after), or by a needed build
+        needed (loop [need (set (mapcat #(needs-of (:step %)) (filter #(runs? (:decision %)) decided)))]
+                 (let [more (into need (mapcat #(needs-of (:step (by-name %))) need))]
+                   (if (= more need) need (recur more))))
+        decided (vec (for [d decided]
+                       (case (:kind d)
+                         :always (assoc d :decision "always" :why "every run")
+                         :build (if (needed (:name d))
+                                  (assoc d :decision "build"
+                                         :why (str "needed by "
+                                                   (short-list (for [x decided
+                                                                     :when (some #{(:name d)} (needs-of (:step x)))
+                                                                     :when (or (runs? (:decision x)) (needed (:name x)))]
+                                                                 (:name x)))))
+                                  (assoc d :decision "none" :why "not needed: no step that runs needs it"))
+                         d)))]
+    (spit (str logs "/plan.tsv")
+          (apply str
+                 (for [{:keys [step name decision key why budget kind admit]} decided
+                       :let [[sre sn] (:summary step)]]
+                   (str (str/join "\t" [name decision (dash key) (subs (str (:phase step)) 1)
+                                        (dash (or (:chain step) name))
+                                        (dash (str/join "," (needs-of step)))
+                                        (dash (:start-after step))
+                                        (case (:heavy step) true "yes" :inner "inner" "-")
+                                        ;; GD4 (GDS13 (a)): MEM-GIB the admission (the declaration, or 1.1 x the recorded peak when larger)
+                                        (dash (or (gib-text (:gib admit)) (:mem-gib step))) (dash budget)
+                                        (dash sn) (dash sre) (dash why) (dash (:audit-cmd step))
+                                        (if (:outputs step) "yes" "-") (dash (str/join "," (map str (:uses step))))
+                                        (subs (str kind) 1)
+                                        ;; GD4: DECLARED (the table's :mem-gib) and DISK-GIB (:disk-gib, GDS12 (a)), before the command
+                                        (dash (:mem-gib step)) (dash (:disk-gib step)) (:cmd step)])
+                        "\n"))))
+    (let [freq (frequencies (map :decision decided))]
+      (println (str "gate plan (" mode "): " (count decided) " steps; "
+                    (str/join ", " (for [k ["always" "build" "run" "after" "skip" "covered" "night" "absent" "none"] :when (freq k)]
+                                     (str (freq k) " " k))))))
+    ;; the crops tier: the crops' subsets in this plan, deferred and run
+    (when crops?
+      (let [cs (filter #(:crop-rules (:step %)) decided)
+            f (frequencies (map :decision cs))]
+        (when (seq cs)
+          (println (str "   crops tier: " (count cs) " crop subsets, " (get f "night" 0) " deferred to the night's gate (no change to"
+                        " their crop's paths), " (get f "run" 0) " run, " (get f "skip" 0) " skipped (GATE_CROP_DEFER=0: keyed as before)")))))
+    (when (some #(:rotation (:step %)) decided)
+      (println (str "   rotation (GT8.4): " (if (integer? rotation) (str "night " rotation ", slices of " period) "the subsets alone (the clean run)")
+                    "; " (str/join ", " (for [d decided :let [s (:step d)] :when (:rotation s)]
+                                          (str (:name d) " " (count (:list s)) " files"))))))
+    (doseq [{:keys [name decision why]} decided]
+      (println (format "   %-6s %-28s %s" (if (= decision "none") "-" decision) name why)))
+    ;; GD4 (GDS13 (a)): a step UNDER its declaration in two passes or more, with the figure it is admitted at and the one to declare
+    (doseq [{:keys [name admit]} decided
+            :let [{:keys [gib declared recorded under]} admit]
+            :when (and admit (>= under 2))]
+      (println (str "   UNDER  " name ": declared " declared " GiB, " under " passes above it by the margin (the largest "
+                    (gib-text recorded) " GiB): admitted at " (gib-text gib) " GiB; declare :mem-gib "
+                    (long (Math/ceil (* 1.1 recorded))))))))
+
+(defn why [root logs store nm]
+  (let [f (File. (str logs "/plan/" nm ".inputs"))]
+    (when-not (.isFile f)
+      (println (str "gate why: no material for " nm " (not a check of the plan: bin/gate --plan [--full] first)"))
+      (System/exit 2))
+    (let [now (str/split-lines (slurp f))
+          ps (passes store nm)
+          key (sha256 (str (str/join "\n" now) "\n"))]
+      (println (str nm ": key " key ", " (count now) " lines of material (" (.getPath f) ")"))
+      (doseq [l now :when (not (str/starts-with? l "file "))] (println (str "   " l)))
+      (println (str "   " (count (filter #(str/starts-with? % "file ") now)) " input files"))
+      (if (empty? ps)
+        (println (str "passes: none in " store "/" nm))
+        (do
+          (println (str "passes (" (count ps) "), the latest first:"))
+          (doseq [p (take 5 ps)]
+            (println (str "   " (subs (str (:key p)) 0 12) " " (:date p) " " (:commit p) " " (:worktree p)
+                          " " (:secs p) " s, cpu " (:cpu-s p) " s, peak " (:maxrss-kib p) " KiB"
+                          (when (= (:key p) key) "  <- this key: the step is skipped"))))
+          (let [p (first ps)
+                then (try (str/split-lines (slurp (str/replace (:file p) #"\.edn$" ".inputs"))) (catch Throwable _ nil))]
+            (when (and then (not= (:key p) key))
+              (let [a (set now) b (set then)]
+                (println (str "since the latest pass (" (subs (str (:key p)) 0 12) "):"))
+                (doseq [l (remove b now)] (println (str "   + " l)))
+                (doseq [l (remove a then)] (println (str "   - " l)))))))))))
+
+(defn rotation-status
+  "GT8.4, GTS204 (a): the rotation's record complete? For every rotated part (a :subset smaller than its universe):
+  every non-empty slice's latest run of its current list (LIST-SHA) passed or was skipped at a pass, within the
+  period (7 days, at any key: see the survey), and no file failed since (STORE/_rotation/NAME.PART.failed empty).
+  Prints a line a part; exit 1 when incomplete. GATE_NOW: the time (epoch seconds) for the gate's own tests"
+  [root store args]
+  (set-counted! (second (drop-while #(not= "--ancestors" %) args)))
+  (let [{:keys [steps]} (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))
+        now (now-s)
+        days (if-let [d (second (drop-while #(not= "--days" %) args))] (Long/parseLong d) period)
+        since (- now (* days 86400))
+        parts (for [s (expand-parts steps) :when (:rotate s)
+                    :let [l (rotation-lists root store s)] :when l]
+                [s l])
+        bad (atom 0)
+        edn (second (drop-while #(not= "--edn" %) args))
+        evidence (atom [])]
+    (if (empty? parts)
+      (println "gate rotation: no corpus is compressed (no rotated part has a :subset smaller than its universe): --nightly runs every part whole, nothing to rotate")
+      (doseq [[s {:keys [universe subset failed slices]}] parts]
+        (let [nm (str (:name s))
+              usha (list-sha (sort universe))
+              st (for [[k ids] slices :when (seq ids)
+                       :let [x (slice-state store nm k ids usha since)]]
+                   [k (:n x) (:cover x) (:covered x)])
+              incomplete (remove #(nth % 3) st)]
+          (when (or (seq incomplete) (seq failed)) (swap! bad inc))
+          ;; review 181, finding 5: the evidence, for the clean record: each slice's covering run
+          (swap! evidence conj {:part nm :files (count universe) :subset (count subset) :failed (vec failed)
+                                :slices (vec (for [[k n r ok] st]
+                                               [k n (if r (keyword (:status r)) :none) (:date r) (:commit r) (boolean ok)]))})
+          (println (str (if (or (seq incomplete) (seq failed)) "INCOMPLETE " "complete   ") nm ": " (count universe) " files, subset "
+                        (count subset) ", " (count st) " slices"
+                        (when (seq incomplete)
+                          (str "; not passed within " days " days: "
+                               (str/join ", " (for [[k n r] incomplete]
+                                                (str "s" k " (" n " files, "
+                                                     (if r (str (:status r) " " (:date r)) "never run with this list, nor the part whole with this universe") ")")))))
+                        (when (seq failed) (str "; failed since, to pass (and to add to :subset): " (str/join " " (take 10 failed))
+                                                (when (> (count failed) 10) (str " (+" (- (count failed) 10) ")")))))))))
+    (when edn
+      (spit edn (pr-str {:status (cond (empty? parts) :none (pos? @bad) :incomplete :else :complete)
+                         :days days :now now :parts @evidence})))
+    (when (pos? @bad) (System/exit 1))))
+
+(defn -main [& args]
+  (case (first args)
+    "plan" (let [[_ root logs store mode & more] args
+                 night (second (drop-while #(not= "--night" %) more))
+                 rot (second (drop-while #(not= "--rotation" %) more))]
+             (plan root logs store mode (some #{"--rerun"} more)
+                   (cond night (Long/parseLong night) (= rot "subset") :subset :else nil)
+                   (boolean (some #{"--weekly"} more))))
+    "rotation-status" (let [[_ root store & more] args] (rotation-status root store more))
+    "why" (let [[_ root logs store nm] args] (why root logs store nm))
+    (do (println "usage: gate.plan plan ROOT LOGS STORE MODE [--rerun] [--night N|--rotation subset] [--weekly] | why ROOT LOGS STORE NAME | rotation-status ROOT STORE")
+        (System/exit 2))))

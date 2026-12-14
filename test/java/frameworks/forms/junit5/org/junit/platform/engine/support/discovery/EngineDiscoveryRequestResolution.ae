@@ -1,0 +1,248 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/discovery/EngineDiscoveryRequestResolution.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.discovery)
+
+(import '(java.util ArrayDeque HashMap LinkedHashMap List Map Objects Optional Queue Set)
+        '(java.util.function Consumer Function Predicate Supplier)
+        '(java.util.stream Collectors)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.util CollectionUtils UnrecoverableExceptions)
+        '(org.junit.platform.engine DiscoverySelector
+                                    EngineDiscoveryRequest
+                                    SelectorResolutionResult
+                                    TestDescriptor
+                                    TestDescriptor$Visitor
+                                    UniqueId)
+        '(org.junit.platform.engine.discovery ClassSelector
+                                              ClasspathResourceSelector
+                                              ClasspathRootSelector
+                                              DirectorySelector
+                                              FileSelector
+                                              IterationSelector
+                                              MethodSelector
+                                              ModuleSelector
+                                              NestedClassSelector
+                                              NestedMethodSelector
+                                              PackageSelector
+                                              UniqueIdSelector
+                                              UriSelector))
+
+(defclass EngineDiscoveryRequestResolution
+  (field ^:private ^:final ^EngineDiscoveryRequest request)
+
+  (field ^:private ^:final ^SelectorResolver$Context defaultContext)
+
+  (field ^:private ^:final ^{:tag (List SelectorResolver)} resolvers)
+
+  (field ^:private ^:final ^{:tag (List TestDescriptor$Visitor)} visitors)
+
+  (field ^:private ^:final ^TestDescriptor engineDescriptor)
+
+  (field ^:private ^:final ^{:tag (Map DiscoverySelector SelectorResolver$Resolution)} resolvedSelectors
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^:final ^{:tag (Map UniqueId SelectorResolver$Match)} resolvedUniqueIds
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^:final ^{:tag (Queue DiscoverySelector)} remainingSelectors
+    (^:diamond ArrayDeque.))
+
+  (field ^:private ^:final ^{:tag (Map DiscoverySelector SelectorResolver$Context)} contextBySelector
+    (^:diamond HashMap.))
+
+  (constructor [this ^EngineDiscoveryRequest request ^TestDescriptor engineDescriptor
+                ^{:tag (List SelectorResolver)} resolvers
+                ^{:tag (List TestDescriptor$Visitor)} visitors]
+    (set! (.-request this) request)
+    (set! (.-engineDescriptor this) engineDescriptor)
+    (set! (.-resolvers this) resolvers)
+    (set! (.-visitors this) visitors)
+    (set! (.-defaultContext this) (DefaultContext. nil))
+    (.put (.-resolvedUniqueIds this)
+          (.getUniqueId engineDescriptor)
+          (SelectorResolver$Match/exact engineDescriptor)))
+
+  (method run ^void [this]
+    (.addAll remainingSelectors (.getSelectorsByType request DiscoverySelector))
+    (while (not (.isEmpty remainingSelectors))
+      (.resolveCompletely this (cast DiscoverySelector (.poll remainingSelectors))))
+    (.forEach
+      visitors
+      (method-ref Consumer [TestDescriptor$Visitor] engineDescriptor TestDescriptor/.accept)))
+
+  (method ^:private resolveCompletely ^void [this ^DiscoverySelector selector]
+    (let [discoveryListener (.getDiscoveryListener request)
+          engineId (.getUniqueId engineDescriptor)]
+      (try
+        (let [^{:tag (Optional SelectorResolver$Resolution)} result (.resolve this selector)]
+          (if (.isPresent result)
+              (do
+                (.selectorProcessed discoveryListener
+                                    engineId
+                                    selector
+                                    (SelectorResolutionResult/resolved))
+                (.enqueueAdditionalSelectors this (cast SelectorResolver$Resolution (.get result))))
+              (.selectorProcessed discoveryListener
+                                  engineId
+                                  selector
+                                  (SelectorResolutionResult/unresolved))))
+        (catch Throwable t
+          (UnrecoverableExceptions/rethrowIfUnrecoverable t)
+          (.selectorProcessed discoveryListener
+                              engineId
+                              selector
+                              (SelectorResolutionResult/failed t))))))
+
+  (method ^:private enqueueAdditionalSelectors ^void [this ^SelectorResolver$Resolution resolution]
+    (.addAll remainingSelectors (.getSelectors resolution))
+    (.forEach (.filter (.stream (.getMatches resolution))
+                       (method-ref Predicate
+                                   [SelectorResolver$Match]
+                                   SelectorResolver$Match/.isExact))
+              (lambda Consumer ^void [^SelectorResolver$Match match]
+                (let [^{:tag (Set (? extends DiscoverySelector))} childSelectors (.expand match)]
+                  (when-not (.isEmpty childSelectors)
+                    (.addAll remainingSelectors childSelectors)
+                    (let [context (DefaultContext. (.getTestDescriptor match))]
+                      (.forEach childSelectors
+                                (lambda Consumer ^void [^DiscoverySelector selector]
+                                  (.put contextBySelector selector context)))))))))
+
+  (method ^:private resolve ^{:tag (Optional SelectorResolver$Resolution)} [this
+                                                                            ^DiscoverySelector selector]
+    (cond
+      (.containsKey resolvedSelectors selector)
+        (Optional/of (cast SelectorResolver$Resolution (.get resolvedSelectors selector)))
+      (instance? UniqueIdSelector selector) (.resolveUniqueId this (cast UniqueIdSelector selector))
+      :else
+        (.resolve this
+                  selector
+                  (lambda Function ^SelectorResolver$Resolution [^SelectorResolver resolver]
+                    (let [context (.getContext this selector)]
+                      (cond
+                        (instance? ClasspathResourceSelector selector)
+                          (.resolve resolver (cast ClasspathResourceSelector selector) context)
+                        (instance? ClasspathRootSelector selector)
+                          (.resolve resolver (cast ClasspathRootSelector selector) context)
+                        (instance? ClassSelector selector)
+                          (.resolve resolver (cast ClassSelector selector) context)
+                        (instance? IterationSelector selector)
+                          (.resolve resolver (cast IterationSelector selector) context)
+                        (instance? NestedClassSelector selector)
+                          (.resolve resolver (cast NestedClassSelector selector) context)
+                        (instance? DirectorySelector selector)
+                          (.resolve resolver (cast DirectorySelector selector) context)
+                        (instance? FileSelector selector)
+                          (.resolve resolver (cast FileSelector selector) context)
+                        (instance? MethodSelector selector)
+                          (.resolve resolver (cast MethodSelector selector) context)
+                        (instance? NestedMethodSelector selector)
+                          (.resolve resolver (cast NestedMethodSelector selector) context)
+                        (instance? ModuleSelector selector)
+                          (.resolve resolver (cast ModuleSelector selector) context)
+                        (instance? PackageSelector selector)
+                          (.resolve resolver (cast PackageSelector selector) context)
+                        (instance? UriSelector selector)
+                          (.resolve resolver (cast UriSelector selector) context)
+                        :else (.resolve resolver selector context)))))))
+
+  (method ^:private resolveUniqueId ^{:tag (Optional SelectorResolver$Resolution)} [this
+                                                                                    ^UniqueIdSelector selector]
+    (let [uniqueId (.getUniqueId selector)]
+      (cond
+        (.containsKey resolvedUniqueIds uniqueId)
+          (Optional/of (SelectorResolver$Resolution/match
+                         (cast SelectorResolver$Match (.get resolvedUniqueIds uniqueId))))
+        (not (.hasPrefix uniqueId (.getUniqueId engineDescriptor))) (Optional/empty)
+        :else
+          (.resolve this
+                    selector
+                    (lambda Function ^SelectorResolver$Resolution [^SelectorResolver resolver]
+                      (.resolve resolver selector (.getContext this selector)))))))
+
+  (method ^:private getContext ^SelectorResolver$Context [this ^DiscoverySelector selector]
+    (cast SelectorResolver$Context (.getOrDefault contextBySelector selector defaultContext)))
+
+  (method ^:private resolve ^{:tag (Optional SelectorResolver$Resolution)} [this
+                                                                            ^DiscoverySelector selector
+                                                                            ^{:tag (Function SelectorResolver SelectorResolver$Resolution)} resolutionFunction]
+    (.map (.findFirst (.filter (.map (.stream resolvers) resolutionFunction)
+                               (method-ref Predicate
+                                           [SelectorResolver$Resolution]
+                                           SelectorResolver$Resolution/.isResolved)))
+          (lambda Function ^SelectorResolver$Resolution [^SelectorResolver$Resolution resolution]
+            (.remove contextBySelector selector)
+            (.put resolvedSelectors selector resolution)
+            (.forEach (.getMatches resolution)
+                      (lambda Consumer ^void [^SelectorResolver$Match match]
+                        (.put resolvedUniqueIds (.getUniqueId (.getTestDescriptor match)) match)))
+            resolution)))
+
+  (defclass ^:private DefaultContext
+    :implements [SelectorResolver$Context]
+
+    (field ^:private ^:final ^TestDescriptor parent)
+
+    (constructor [this ^TestDescriptor parent]
+      (set! (.-parent this) parent))
+
+    (method ^:public addToParent :type-params [(T extends TestDescriptor)] ^{:tag (Optional T)} [this
+                                                                                                 ^{:tag (Function TestDescriptor (Optional T))} creator]
+      (if (some? parent)
+          (.createAndAdd this parent creator)
+          (.createAndAdd this engineDescriptor creator)))
+
+    (method ^:public addToParent :type-params [(T extends TestDescriptor)] ^{:tag (Optional T)} [this
+                                                                                                 ^{:tag (Supplier DiscoverySelector)} parentSelectorSupplier
+                                                                                                 ^{:tag (Function TestDescriptor (Optional T))} creator]
+      (if (some? parent)
+          (.createAndAdd this parent creator)
+          (.flatMap (.resolve this (cast DiscoverySelector (.get parentSelectorSupplier)))
+                    (lambda Function ^Optional [^TestDescriptor parent]
+                      (.createAndAdd this parent creator)))))
+
+    (method ^:public resolve ^{:tag (Optional TestDescriptor)} [this ^DiscoverySelector selector]
+      (.flatMap (.map (.resolve EngineDiscoveryRequestResolution/this selector)
+                      (method-ref Function
+                                  ^Set [SelectorResolver$Resolution]
+                                  SelectorResolver$Resolution/.getMatches))
+                (lambda Function ^Optional [^Set matches]
+                  (when (> (.size matches) 1)
+                    (let [stringRepresentation (cast
+                                                 String
+                                                 (.collect
+                                                   (.map
+                                                     (.map
+                                                       (.stream matches)
+                                                       (method-ref
+                                                         Function
+                                                         ^TestDescriptor [SelectorResolver$Match]
+                                                         SelectorResolver$Match/.getTestDescriptor))
+                                                     (method-ref
+                                                       Function
+                                                       ^String [TestDescriptor]
+                                                       Objects/toString))
+                                                   (Collectors/joining ", ")))]
+                      (throw (JUnitException.
+                               (java-str "Selector "
+                                         selector
+                                         " did not yield unique test descriptor: "
+                                         stringRepresentation)))))
+                  (if (== (.size matches) 1)
+                      (Optional/of (.getTestDescriptor
+                                     (cast SelectorResolver$Match
+                                           (CollectionUtils/getOnlyElement matches))))
+                      (Optional/empty)))))
+
+    (method ^:private createAndAdd :type-params [(T extends TestDescriptor)] ^{:tag (Optional T)} [this
+                                                                                                   ^TestDescriptor parent
+                                                                                                   ^{:tag (Function TestDescriptor (Optional T))} creator]
+      (let [^{:tag (Optional T)} child (cast Optional (.apply creator parent))]
+        (when (.isPresent child)
+          (let [uniqueId (.getUniqueId (cast TestDescriptor (.get child)))]
+            (when (.containsKey resolvedUniqueIds uniqueId)
+              (return (Optional/of
+                        (.getTestDescriptor
+                          (cast SelectorResolver$Match (.get resolvedUniqueIds uniqueId))))))
+            (.addChild parent (cast TestDescriptor (.get child)))))
+        child))))

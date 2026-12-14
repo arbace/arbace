@@ -1,0 +1,88 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/extension/SameThreadTimeoutInvocation.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.extension)
+
+(import '(java.util List)
+        '(java.util.concurrent CopyOnWriteArrayList ScheduledExecutorService ScheduledFuture)
+        '(java.util.function Consumer Supplier)
+        '(org.junit.jupiter.api.extension InvocationInterceptor$Invocation)
+        '(org.junit.platform.commons.util UnrecoverableExceptions))
+
+(defclass SameThreadTimeoutInvocation
+  :implements [(InvocationInterceptor$Invocation T)]
+  :type-params [T]
+
+  (field ^:private ^:final ^{:tag (InvocationInterceptor$Invocation T)} delegate)
+
+  (field ^:private ^:final ^TimeoutDuration timeout)
+
+  (field ^:private ^:final ^ScheduledExecutorService executor)
+
+  (field ^:private ^:final ^{:tag (Supplier String)} descriptionSupplier)
+
+  (field ^:private ^:final ^PreInterruptCallbackInvocation preInterruptCallback)
+
+  (constructor [this ^{:tag (InvocationInterceptor$Invocation T)} delegate ^TimeoutDuration timeout
+                ^ScheduledExecutorService executor ^{:tag (Supplier String)} descriptionSupplier
+                ^PreInterruptCallbackInvocation preInterruptCallback]
+    (set! (.-delegate this) delegate)
+    (set! (.-timeout this) timeout)
+    (set! (.-executor this) executor)
+    (set! (.-descriptionSupplier this) descriptionSupplier)
+    (set! (.-preInterruptCallback this) preInterruptCallback))
+
+  (method ^:public proceed :throws [Throwable] ^T [this]
+    (let [interruptTask (InterruptTask. (Thread/currentThread) preInterruptCallback)
+          ^{:tag (ScheduledFuture ?)} future (.schedule
+                                               executor
+                                               interruptTask
+                                               (.getValue timeout)
+                                               (.getUnit timeout))
+          ^:mutable ^Throwable failure nil
+          ^:mutable ^T result nil]
+      (try
+        (set! result (.proceed delegate))
+        (catch Throwable t (UnrecoverableExceptions/rethrowIfUnrecoverable t) (set! failure t))
+        (finally
+          (let [cancelled (.cancel future false)]
+            (when-not cancelled (.get future))
+            (when (.-executed interruptTask)
+              (Thread/interrupted)
+              (set! failure
+                    (TimeoutExceptionFactory/create
+                      (cast String (.get descriptionSupplier))
+                      timeout
+                      failure))
+              (.attachSuppressedExceptions interruptTask failure)))))
+      (when (some? failure) (throw failure))
+      result))
+
+  (defclass ^:static InterruptTask
+    :implements [Runnable]
+
+    (field ^:private ^:final ^PreInterruptCallbackInvocation preInterruptCallback)
+
+    (field ^:private ^:final ^{:tag (List Throwable)} exceptionsDuringInterruption
+      (^:diamond CopyOnWriteArrayList.))
+
+    (field ^:private ^:final ^Thread thread)
+
+    (field ^:private ^:volatile ^boolean executed)
+
+    (constructor [this ^Thread thread ^PreInterruptCallbackInvocation preInterruptCallback]
+      (set! (.-thread this) thread)
+      (set! (.-preInterruptCallback this) preInterruptCallback))
+
+    (method ^:public run ^void [this]
+      (set! executed true)
+      (.executePreInterruptCallback preInterruptCallback
+                                    thread
+                                    (method-ref Consumer
+                                                [Throwable]
+                                                exceptionsDuringInterruption
+                                                List/.add))
+      (.interrupt thread))
+
+    (method attachSuppressedExceptions ^void [this ^Throwable outerException]
+      (for-each [^Throwable throwable exceptionsDuringInterruption]
+        (.addSuppressed outerException throwable)))))

@@ -1,0 +1,118 @@
+(ns arbace.repr.mlir.ops.async
+  "Async's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand ports
+  at llvmorg-23.1.5 of mlir/lib/Dialect/Async/IR/Async.cpp's ExecuteOp::parse and print, parseAwaitResultType and
+  printAwaitResultType, and FuncOp::parse and print (function_interface_impl with FunctionType's builder: E2b's
+  arbace.repr.mlir.ops.funclike), over the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it
+  registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.funclike :as fl]))
+
+(set! *warn-on-reflection* true)
+
+(defn- value-type-of
+  "dyn_cast<ValueType>(t).getValueType(): the type `!async.value<T>` wraps, nil for another type (the opaque form's text
+  read as a type, F's (dialect-type \"async\" \"value\" {:valueType T}) its parameter)."
+  [p t]
+  (cond
+    (and (seq? t) (= 'opaque-type (first t)) (= "async" (nth t 1)) (.startsWith ^String (nth t 2) "value<"))
+    (let [^String s (nth t 2)] (a/parse-type-text p (subs s 6 (dec (.length s)))))
+    (and (seq? t) (= 'dialect-type (first t)) (= "async" (nth t 1)) (= "value" (nth t 2)))
+    (:valueType (nth t 3))
+    :else nil))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; async.execute
+
+(defn- parse-execute
+  ;; mlir/lib/Dialect/Async/IR/Async.cpp: ExecuteOp::parse
+  [p state]
+  (let [token-ty (a/parse-type-text p "!async.token")
+        ;; Parse dependency tokens.
+        num-dependencies (if (a/parse-optional-lsquare p)
+                           (let [token-args (a/parse-operand-list p)]
+                             (a/resolve-operands p token-args (vec (repeat (count token-args) token-ty)) (a/get-current-location p) state)
+                             (a/parse-rsquare p)
+                             (count token-args))
+                           0)
+        ;; Parse async value operands (%value as %unwrapped : !async.value<!type>).
+        args-loc (a/get-current-location p)
+        parsed (or (a/parse-comma-separated-list
+                    p :optional-paren
+                    (fn []
+                      (let [value-arg (a/parse-operand p)
+                            _ (a/parse-keyword p "as")
+                            unwrapped (a/parse-argument p)
+                            _ (a/parse-colon p)
+                            value-type (a/parse-type p)]
+                        [value-arg (assoc unwrapped :type (value-type-of p value-type)) value-type])))
+                   [])]
+    (a/resolve-operands p (mapv first parsed) (mapv #(nth % 2) parsed) args-loc state)
+    ;; Add derived `operandSegmentSizes` attribute based on parsed operands.
+    (a/add-attribute! state "operandSegmentSizes" (b/dense-i32-array [num-dependencies (count parsed)]))
+    ;; Parse the types of results returned from the async execute op.
+    (let [result-types (a/parse-optional-arrow-type-list p)]
+      ;; Async execute first result is always a completion token.
+      (a/add-type! state token-ty)
+      (a/add-types! state result-types)
+      ;; Parse operation attributes.
+      (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p))
+      ;; Parse asynchronous region.
+      (a/add-region! state (a/parse-region p (mapv second parsed))))))
+
+(defn- print-execute
+  ;; mlir/lib/Dialect/Async/IR/Async.cpp: ExecuteOp::print
+  [q op]
+  (let [[n-deps n-ops] (b/array-values (a/op-attr op "operandSegmentSizes"))
+        operands (vec (a/op-operands op))
+        types (vec (a/op-operand-types op))
+        deps (subvec operands 0 n-deps)
+        body-operands (subvec operands n-deps (+ n-deps n-ops))
+        body-types (subvec types n-deps (+ n-deps n-ops))
+        r (first (a/op-regions op))
+        entry (second r)
+        args (when entry (mapv first (nth entry 2)))]
+    ;; [%tokens,...]
+    (when (seq deps)
+      (a/print-string q " [")
+      (a/print-operands q deps)
+      (a/print-string q "]"))
+    ;; (%value as %unwrapped: !async.value<!arg.type>, ...)
+    (when (seq body-operands)
+      (a/print-string q " (")
+      (doseq [[i v] (map-indexed vector body-operands)]
+        (when (pos? i) (a/print-string q ", "))
+        (a/print-operand q v)
+        (a/print-string q " as ")
+        (when args (a/print-operand q (nth args i)))
+        (a/print-string q ": ")
+        (a/print-type q (nth body-types i)))
+      (a/print-string q ")"))
+    ;; -> (!async.value<!return.type>, ...)
+    (a/print-optional-arrow-type-list q (rest (a/op-result-types op)))
+    (a/print-optional-attr-dict-with-keyword q (a/op-attrs op) ["operandSegmentSizes"])
+    (a/print-string q " ")
+    (a/print-region q r false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<AwaitResultType>(type($operand), type($result)) (async.await)
+
+(defn- parse-await-result-type
+  ;; mlir/lib/Dialect/Async/IR/Async.cpp: parseAwaitResultType
+  [p & _]
+  (let [operand-type (a/parse-type p)]
+    ;; Add unwrapped async.value type to the returned values types.
+    [operand-type (value-type-of p operand-type)]))
+
+(defn- print-await-result-type
+  ;; mlir/lib/Dialect/Async/IR/Async.cpp: printAwaitResultType
+  [q _op operand-type _result-type]
+  (a/print-type q operand-type))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-op! "async.execute" {:parse parse-execute :print print-execute})
+;; mlir/lib/Dialect/Async/IR/Async.cpp: FuncOp::parse, FuncOp::print (ml_program.func's code)
+(a/register-op! "async.func" {:parse fl/parse-funclike :print fl/print-funclike})
+(a/register-directive! "async.AwaitResultType" {:parse parse-await-result-type :print print-await-result-type})

@@ -1,0 +1,270 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/renamer/IdentifierConverter.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.renamer)
+
+(import '(decompiler.main.extern IIdentifierRenamer IIdentifierRenamer$Type)
+        '(decompiler.struct StructClass StructContext StructField StructMethod)
+        '(decompiler.struct.gen FieldDescriptor MethodDescriptor NewClassNameBuilder)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.io IOException)
+        '(java.util ArrayList HashSet LinkedHashMap LinkedList List Map Set))
+
+(defclass ^:public IdentifierConverter
+  :implements [NewClassNameBuilder]
+
+  (field ^:private ^:final ^StructContext context)
+
+  (field ^:private ^:final ^IIdentifierRenamer helper)
+
+  (field ^:private ^:final ^PoolInterceptor interceptor)
+
+  (field ^:private ^{:tag (List ClassWrapperNode)} rootClasses (^:diamond ArrayList.))
+
+  (field ^:private ^{:tag (List ClassWrapperNode)} rootInterfaces (^:diamond ArrayList.))
+
+  (field ^:private ^{:tag (Map String (Map String String))} interfaceNameMaps
+    (^:diamond LinkedHashMap.))
+
+  (constructor ^:public [this ^StructContext context ^IIdentifierRenamer helper
+                         ^PoolInterceptor interceptor]
+    (set! (.-context this) context)
+    (set! (.-helper this) helper)
+    (set! (.-interceptor this) interceptor))
+
+  (method ^:public rename ^void [this]
+    (try
+      (.buildInheritanceTree this)
+      (.renameAllClasses this)
+      (.renameInterfaces this)
+      (.renameClasses this)
+      (.reloadContext (.-context this))
+      (catch IOException ex (throw (RuntimeException. "Renaming failed with exception!" ex)))))
+
+  (method ^:private renameClasses ^void [this]
+    (let [^{:tag (List ClassWrapperNode)} lstClasses
+            (IdentifierConverter/getReversePostOrderListIterative (.-rootClasses this))
+          ^{:tag (Map String (Map String String))} classNameMaps (^:diamond LinkedHashMap.)]
+      (for-each [^ClassWrapperNode node lstClasses]
+        (let [cl (.getClassStruct node)
+              ^{:tag (Map String String)} names (^:diamond LinkedHashMap.)]
+          (when (some? (.-superClass cl))
+            (let [^{:tag (Map String String)} mapClass (cast
+                                                         Map
+                                                         (.get
+                                                           classNameMaps
+                                                           (.getString (.-superClass cl))))]
+              (when (some? mapClass) (.putAll names mapClass))))
+          (for-each [^String ifName (.getInterfaceNames cl)]
+            (let [^{:tag (Map String String)} mapInt (cast
+                                                       Map
+                                                       (.get (.-interfaceNameMaps this) ifName))]
+              (if (nil? mapInt)
+                  (let [clintr (.getClass (.-context this) ifName)]
+                    (when (some? clintr) (.putAll names (.processExternalInterface this clintr))))
+                  (.putAll names mapInt))))
+          (.renameClassIdentifiers this cl names)
+          (when-not (.isEmpty (.getSubclasses node))
+            (.put classNameMaps (.-qualifiedName cl) names))))))
+
+  (method ^:private processExternalInterface ^{:tag (Map String String)} [this ^StructClass cl]
+    (let [^{:tag (Map String String)} names (^:diamond LinkedHashMap.)]
+      (for-each [^String ifName (.getInterfaceNames cl)]
+        (let [^{:tag (Map String String)} mapInt (cast Map (.get (.-interfaceNameMaps this) ifName))]
+          (if (nil? mapInt)
+              (let [clintr (.getClass (.-context this) ifName)]
+                (when (some? clintr) (.putAll names (.processExternalInterface this clintr))))
+              (.putAll names mapInt))))
+      (.renameClassIdentifiers this cl names)
+      names))
+
+  (method ^:private renameInterfaces ^void [this]
+    (let [^{:tag (List ClassWrapperNode)} lstInterfaces
+            (IdentifierConverter/getReversePostOrderListIterative (.-rootInterfaces this))
+          ^{:tag (Map String (Map String String))} interfaceNameMaps (^:diamond LinkedHashMap.)]
+      (for-each [^ClassWrapperNode node lstInterfaces]
+        (let [cl (.getClassStruct node)
+              ^{:tag (Map String String)} names (^:diamond LinkedHashMap.)]
+          (for-each [^String ifName (.getInterfaceNames cl)]
+            (let [^{:tag (Map String String)} mapInt (cast Map (.get interfaceNameMaps ifName))]
+              (when (some? mapInt) (.putAll names mapInt))))
+          (.renameClassIdentifiers this cl names)
+          (.put interfaceNameMaps (.-qualifiedName cl) names)))
+      (set! (.-interfaceNameMaps this) interfaceNameMaps)))
+
+  (method ^:private renameAllClasses ^void [this]
+    (let [^{:tag (List ClassWrapperNode)} lstAllClasses (^:diamond ArrayList.
+                                                          (IdentifierConverter/getReversePostOrderListIterative
+                                                            (.-rootInterfaces this)))]
+      (.addAll lstAllClasses
+               (IdentifierConverter/getReversePostOrderListIterative (.-rootClasses this)))
+      (for-each [^ClassWrapperNode node lstAllClasses] (.renameClass this (.getClassStruct node)))))
+
+  (method ^:private renameClass ^void [this ^StructClass cl]
+    (when (.isOwn cl)
+      (let [classOldFullName (.-qualifiedName cl)
+            clSimpleName (ConverterHelper/getSimpleClassName classOldFullName)]
+        (when (.toBeRenamed (.-helper this)
+                            IIdentifierRenamer$Type/ELEMENT_CLASS
+                            clSimpleName
+                            nil
+                            nil)
+          (let [^:mutable ^String classNewFullName nil]
+            (loop []
+              (let [classname (.getNextClassName
+                                (.-helper this)
+                                classOldFullName
+                                (ConverterHelper/getSimpleClassName classOldFullName))]
+                (set! classNewFullName
+                      (ConverterHelper/replaceSimpleClassName classOldFullName classname)))
+              (when (.hasClass (.-context this) classNewFullName) (recur)))
+            (.addName (.-interceptor this) classOldFullName classNewFullName))))))
+
+  (method ^:private renameClassIdentifiers ^void [this ^StructClass cl
+                                                  ^{:tag (Map String String)} names]
+    (let [classOldFullName (.-qualifiedName cl)
+          ^:mutable classNewFullName (.getName (.-interceptor this) classOldFullName)]
+      (when (nil? classNewFullName) (set! classNewFullName classOldFullName))
+      (let [^{:tag (HashSet String)} setMethodNames (^:diamond HashSet.)]
+        (for-each [^StructMethod md (.getMethods cl)] (.add setMethodNames (.getName md)))
+        (let [^{:tag (VBStyleCollection StructMethod String)} methods (.getMethods cl)]
+          (loop [^int i 0]
+            (when (< i (.size methods))
+              (let [mt (cast StructMethod (.get methods i))
+                    key (cast String (.getKey methods i))
+                    isPrivate (.hasModifier mt 2)
+                    ^:mutable name (.getName mt)]
+                (cond
+                  (and (.isOwn cl) (not (.hasModifier mt 256)))
+                    (if (.toBeRenamed (.-helper this)
+                                      IIdentifierRenamer$Type/ELEMENT_METHOD
+                                      classOldFullName
+                                      name
+                                      (.getDescriptor mt))
+                        (do
+                          (if (and (not isPrivate) (.containsKey names key))
+                              (set! name (cast String (.get names key)))
+                              (do
+                                (loop []
+                                  (set! name
+                                        (.getNextMethodName
+                                          (.-helper this)
+                                          classOldFullName
+                                          name
+                                          (.getDescriptor mt)))
+                                  (when (.contains setMethodNames name) (recur)))
+                                (when-not isPrivate (.put names key name))))
+                          (.addName (.-interceptor this)
+                                    (java-str classOldFullName
+                                              " "
+                                              (.getName mt)
+                                              " "
+                                              (.getDescriptor mt))
+                                    (java-str classNewFullName
+                                              " "
+                                              name
+                                              " "
+                                              (.buildNewDescriptor this false (.getDescriptor mt))))
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                  (not isPrivate) (do (.put names key name) (recur (unchecked-inc-int i)))
+                  :else (recur (unchecked-inc-int i))))))
+          (when (.isOwn cl)
+            (let [^{:tag (HashSet String)} setFieldNames (^:diamond HashSet.)]
+              (for-each [^StructField fd (.getFields cl)] (.add setFieldNames (.getName fd)))
+              (for-each [^StructField fd (.getFields cl)]
+                (when (.toBeRenamed (.-helper this)
+                                    IIdentifierRenamer$Type/ELEMENT_FIELD
+                                    classOldFullName
+                                    (.getName fd)
+                                    (.getDescriptor fd))
+                  (let [^:mutable ^String newName nil]
+                    (loop []
+                      (set! newName
+                            (.getNextFieldName (.-helper this)
+                                               classOldFullName
+                                               (.getName fd)
+                                               (.getDescriptor fd)))
+                      (when (.contains setFieldNames newName) (recur)))
+                    (.addName (.-interceptor this)
+                              (java-str classOldFullName " " (.getName fd) " " (.getDescriptor fd))
+                              (java-str classNewFullName
+                                        " "
+                                        newName
+                                        " "
+                                        (.buildNewDescriptor this true (.getDescriptor fd)))))))))))))
+
+  (method ^:public buildNewClassname ^String [this ^String className]
+    (.getName (.-interceptor this) className))
+
+  (method ^:private buildNewDescriptor ^String [this ^boolean isField ^String descriptor]
+    (let [^String newDescriptor (if isField
+                                    (.buildNewDescriptor
+                                      (FieldDescriptor/parseDescriptor descriptor)
+                                      this)
+                                    (.buildNewDescriptor
+                                      (MethodDescriptor/parseDescriptor descriptor)
+                                      this))]
+      (if (some? newDescriptor) newDescriptor descriptor)))
+
+  (method ^:private ^:static getReversePostOrderListIterative ^{:tag (List ClassWrapperNode)} [^{:tag (List ClassWrapperNode)} roots]
+    (let [^{:tag (List ClassWrapperNode)} res (^:diamond ArrayList.)
+          ^{:tag (LinkedList ClassWrapperNode)} stackNode (^:diamond LinkedList.)
+          ^{:tag (LinkedList Integer)} stackIndex (^:diamond LinkedList.)
+          ^{:tag (Set ClassWrapperNode)} setVisited (^:diamond HashSet.)]
+      (for-each [^ClassWrapperNode root roots]
+        (.add stackNode root)
+        (.add stackIndex (Integer/valueOf 0)))
+      (while (not (.isEmpty stackNode))
+        (let [node (cast ClassWrapperNode (.getLast stackNode))
+              ^:mutable index (.intValue (cast Integer (.removeLast stackIndex)))]
+          (.add setVisited node)
+          (let [^{:tag (List ClassWrapperNode)} lstSubs (.getSubclasses node)]
+            (while (< index (.size lstSubs))
+              (let [sub (cast ClassWrapperNode (.get lstSubs index))]
+                (when-not (.contains setVisited sub)
+                  (.add stackIndex (Integer/valueOf (unchecked-add-int index 1)))
+                  (.add stackNode sub)
+                  (.add stackIndex (Integer/valueOf 0))
+                  (break)))
+              (set! index (unchecked-inc-int index)))
+            (when (== index (.size lstSubs)) (.add res 0 node) (.removeLast stackNode)))))
+      res))
+
+  (method ^:private buildInheritanceTree ^void [this]
+    (let [^{:tag (Map String ClassWrapperNode)} nodes (^:diamond LinkedHashMap.)
+          ^{:tag (List StructClass)} classes (.getOwnClasses (.-context this))
+          ^{:tag (List ClassWrapperNode)} rootClasses (^:diamond ArrayList.)
+          ^{:tag (List ClassWrapperNode)} rootInterfaces (^:diamond ArrayList.)]
+      (for-each [^StructClass cl classes]
+        (let [^{:tag (LinkedList StructClass)} stack (^:diamond LinkedList.)
+              ^{:tag (LinkedList ClassWrapperNode)} stackSubNodes (^:diamond LinkedList.)]
+          (.add stack cl)
+          (.add stackSubNodes nil)
+          (while (not (.isEmpty stack))
+            (let [clStr (cast StructClass (.removeFirst stack))
+                  child (cast ClassWrapperNode (.removeFirst stackSubNodes))
+                  ^:mutable node (cast ClassWrapperNode (.get nodes (.-qualifiedName clStr)))
+                  isNewNode (nil? node)]
+              (when isNewNode
+                (.put nodes (.-qualifiedName clStr) (set! node (ClassWrapperNode. clStr))))
+              (when (some? child) (.addSubclass node child))
+              (when-not isNewNode (break))
+              (let [isInterface (.hasModifier clStr 512)
+                    ^:mutable found_parent false]
+                (cond
+                  isInterface
+                    (for-each [^String ifName (.getInterfaceNames clStr)]
+                      (let [clParent (.getClass (.-context this) ifName)]
+                        (when (some? clParent)
+                          (.add stack clParent)
+                          (.add stackSubNodes node)
+                          (set! found_parent true))))
+                  (some? (.-superClass clStr))
+                    (let [clParent (.getClass (.-context this) (.getString (.-superClass clStr)))]
+                      (when (some? clParent)
+                        (.add stack clParent)
+                        (.add stackSubNodes node)
+                        (set! found_parent true))))
+                (when-not found_parent (.add (if isInterface rootInterfaces rootClasses) node)))))))
+      (set! (.-rootClasses this) rootClasses)
+      (set! (.-rootInterfaces this) rootInterfaces))))

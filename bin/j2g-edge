@@ -1,0 +1,256 @@
+#!/bin/bash
+# j2g's edge (doc/STANDALONE-NOTES.md, S2): jdk/edge.edn, what j2g knows of the classes outside
+# the forms (the JDK's classes jrt hand-writes or the world does not hold, the cut classes,
+# Arbace's runtime classes the sources name), as data. j2g reads it by default and then loads no
+# class, reflects on none and runs no ASM (arbace.j2g.edge; arbace.classes.env's *declared*), and
+# writes what its run asked of it beside its output (OUT/edge-asked.edn: arbace.classes.env/*asked*,
+# arbace.j2g.edge/*asked*).
+#
+# Since 2026-11-30 (the user's decision of 2026-11-29, "j2g's edge without the JVM"; doc/go/J2G-SPEC.md,
+# "As built: the own recorder") the edge is recorded without the JVM: the questions the gate's build's two
+# j2g runs asked (the program's and the test build's, ARBACE_GATE_EXES/KEY20/amd64/{j2g,j2g-tests}/edge-asked.edn,
+# bin/arbace-go --gate-build) answered from the platform's class files (jdk/javac/platform.sha256's, bin/javac-vendor
+# platform) on the tools' host by test/j2g/edge_own.ae (j2g.edge-own: A8c's declarations, arbace.j2g.outside, by
+# arbace.repr.java.classfile; the modules' descriptors; HotSpot's JFR methods of the event classes), as
+# bin/jrt-convert's edge step reads the JDK's classes since JN7. Kept recorded, the JVM's alone: HotSpot's order of
+# getDeclaredMethods (:method-order, and the order of a CDS-archived class's :info and :generics methods) and the
+# answers about Arbace's classes of the frozen jar (:cut, :member-types of arbace.*), taken from jdk/edge.edn, the
+# recorder checking they cover what the runs asked. The frozen JVM Arbace (bin/lib/frozen.bash: its jar, with j2g
+# and the Java forms' front end loaded from the checkout's sources) records them, the oracle tier's: --jvm.
+#
+# Usage: bin/j2g-edge verify|update [--jvm] | trace
+#   verify   the own record into $J2G_EDGE_WORK/edge.edn, compared with jdk/edge.edn (diff): the edge is what
+#            the platform's class files answer to what j2g asked, byte for byte; then the negative control
+#            (GTS81 (a)): jdk/edge.edn with one answer changed must differ from the record
+#   update   the own record written into jdk/edge.edn (then, when it changed, bin/javac-vendor edge: javac's
+#            edge and its provenance's :jdk-edge, derived from it, rewritten: GTS36 (b); J2G_EDGE_JAVAC=0 not);
+#            after a change to what j2g asks of its edge (arbace/lang's or the JDK forms' references outside the
+#            world, j2g, the Java forms' analysis) commit jdk/edge.edn with it, after a gate build of the change
+#            (the questions are its runs'); a question the kept records do not cover is a problem: update --jvm
+#   --jvm    (the oracle tier, by hand) the frozen JVM's: bin/j2g --record-edge for the builds' two worlds, the
+#            program (bin/j2g --program) and the test build (--program --input FIXTURES), merged; verify --jvm
+#            compares it with jdk/edge.edn, update --jvm writes it (HotSpot's orders re-recorded)
+#   trace    bin/j2g --program (with the edge) on the frozen JVM under JFR's method tracing of the JVM's
+#            reflection (Class.forName, getDeclared*, getMethods ..., annotations, enum
+#            constants, record components, Field.get, the class path's resources, the module
+#            layer, RT's class loading) and of ASM's classes (ClassReader, ClassWriter, the
+#            visitors, Type, TypeReference): fails when any traced call is made inside j2g's
+#            run by j2g itself (test/j2g/edge_trace.ae): the JVM's own machinery (linkage,
+#            stack traces, class constants), the runtime on j2g's own objects (Reflector's
+#            member lookup for untyped interop, protocol dispatch) and TypeReference's
+#            arithmetic (the analysis's type annotation targets: no class file;
+#            arbace.classes.go on the Go build) are counted apart; with
+#            J2G_EDGE_TRACE_ARGS=--jvm-reflection it lists what the edge replaces. The
+#            recording and the listing: $J2G_EDGE_WORK/trace.jfr, trace-j2g.txt
+# Environment: J2G_EDGE_WORK (default .tmp/j2g-edge; refused inside the checkout but under .tmp/, and in another checkout
+# of the checkout), J2G_EDGE_ASKED (the own record's questions: edge-asked.edn files, space-separated, in place of the
+# gate's build's: e.g. target/arbace-go/j2g/edge-asked.edn and target/arbace-go/j2g-tests/edge-asked.edn after
+# bin/arbace-go --build --build-tests), ARBACE_GATE_CACHE (the gate's build, bin/lib/gate-cache.bash); --jvm and trace:
+# the frozen jar is checked against its pin (bin/lib/frozen.bash), J2G_FIXTURES (the suite's Java fixtures as
+# Java forms: default the committed test/java-fixtures/forms), J2G_JVM_OPTS (j2g's JVM options,
+# default -Xmx12g), J2G_EDGE_LOCK_WAIT (seconds a record waits for the work directory's lock, default 3600),
+# JRT_CONV (as bin/j2g's).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+cd "$root"
+# the work directory first (audit 041, finding 3): J2G_EDGE_WORK=jdk would make record write jdk/edge.edn
+# itself and verify compare it with itself, so a directory holding or inside a tracked file is refused
+work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir J2G_EDGE_WORK "${J2G_EDGE_WORK:-$root/.tmp/j2g-edge}") || exit 2
+case "$work" in /*) ;; *) work=$root/$work ;; esac
+work=$(readlink -m "$work")
+# physical against physical (a checkout reached through a symlink has a logical $root that the resolved
+# work never starts with): inside the checkout only under .tmp/ (report 046, finding 1)
+rootp=$(cd "$root" && pwd -P)
+case "$work/" in
+  "$rootp/.tmp/"*) ;;
+  "$rootp/"*)
+    echo "j2g-edge: J2G_EDGE_WORK $work lies in the checkout outside .tmp/: record would write and delete files there (use a directory under .tmp/)" >&2
+    exit 2 ;;
+esac
+# a checkout nested under .tmp/ (a worktree, the clean run's clone) or reached from outside is another
+# tree's tracked files: the nearest existing ancestor must belong to this checkout's repository (report 050)
+anc=$work
+while [ ! -d "$anc" ]; do anc=$(dirname "$anc"); done
+top=$(git -C "$anc" rev-parse --show-toplevel 2>&1) && top=$(cd "$top" && pwd -P) || top=
+rtop=$(git -C "$rootp" rev-parse --show-toplevel 2>&1) && rtop=$(cd "$rtop" && pwd -P) || rtop=
+if [ -n "$top" ] && [ "$top" != "$rtop" ]; then
+  echo "j2g-edge: J2G_EDGE_WORK $work lies in another checkout ($top): record would write and delete files there" >&2
+  exit 2
+fi
+# a tree that is not a repository's root (a git archive extracted under another checkout) takes that
+# checkout as its own: there only a work directory under its own .tmp/ is accepted (report 055, finding 4)
+if [ -n "$top" ] && [ "$rtop" != "$rootp" ]; then
+  case "$work/" in
+    "$rootp/.tmp/"*) ;;
+    *) echo "j2g-edge: J2G_EDGE_WORK $work lies in the checkout $top, and this tree ($rootp) is not its root: use a directory under $rootp/.tmp/" >&2
+       exit 2 ;;
+  esac
+fi
+verb=${1:-}; jvm=
+[ "${2:-}" = --jvm ] && jvm=1
+case $verb/$jvm in
+  verify/1|update/1|trace/)
+    . bin/lib/frozen.bash
+    frozen_jar > "$TMPDIR/j2g-edge.quiet" || exit 1 ;;
+esac
+# j2g ARGS...: j2g on the frozen JVM Arbace (bin/j2g runs it on the Go executable)
+j2g() {
+  # shellcheck disable=SC2086
+  frozen_java tools -Xss64m ${J2G_JVM_OPTS:--Xmx12g} --add-modules ALL-SYSTEM -- -m arbace.j2g.main "$@"
+}
+mkdir -p "$work"
+
+fixtures() {
+  local fx=${J2G_FIXTURES:-$root/test/java-fixtures/forms}
+  [ -d "$fx" ] || { echo "j2g-edge: no fixtures $fx" >&2; return 1; }
+  (cd "$fx" && pwd)
+}
+
+# record OUT: the edge of the builds' two j2g runs into OUT
+record() {
+  local out=$1 fx
+  fx=$(fixtures) || return 1
+  # one record at a time in a work directory (the gate's step and a hand-run verify or update share
+  # it), and none of the previous run's files left to be merged if j2g exits 0 without writing
+  # (audit 041, finding 5)
+  exec 8> "$work/.lock" || { echo "j2g-edge: cannot open $work/.lock" >&2; return 1; }
+  local wait=${J2G_EDGE_LOCK_WAIT:-3600}
+  case $wait in ''|*[!0-9]*) echo "j2g-edge: J2G_EDGE_LOCK_WAIT=$wait is not a number of seconds" >&2; return 1 ;; esac   # (busybox's flock has no -w: polled)
+  until flock -n 8; do
+    wait=$((wait - 1))
+    [ "$wait" -gt 0 ] || { echo "j2g-edge: $work is locked by another record" >&2; return 1; }
+    sleep 1
+  done
+  rm -f "$work/edge-program.edn" "$work/edge-tests.edn" "$work/edge.edn"
+  echo "== j2g --program --record-edge (on the frozen JVM Arbace)" >&2
+  j2g --program --record-edge "$work/edge-program.edn" --out "$work/j2g" > "$work/record-program.log" 2>&1 ||
+    { tail -20 "$work/record-program.log" >&2; return 1; }
+  echo "== j2g --program --input $fx --record-edge" >&2
+  j2g --program --input "$fx" --record-edge "$work/edge-tests.edn" --out "$work/j2g-tests" > "$work/record-tests.log" 2>&1 ||
+    { tail -20 "$work/record-tests.log" >&2; return 1; }
+  frozen_java tools -Xss64m -Xmx4g -- -m arbace.j2g.edge merge "$out" \
+    "$work/edge-program.edn" "$work/edge-tests.edn"
+}
+
+# own OUT: the own record (test/j2g/edge_own.ae) of the gate's build's questions into OUT
+own() {
+  local out=$1 asked cache f
+  . "$root/bin/lib/tools.bash"
+  if [ -n "${J2G_EDGE_ASKED:-}" ]; then
+    asked=$J2G_EDGE_ASKED
+  else
+    . "$root/bin/lib/gate-cache.bash"
+    echo "== the gate's build (bin/arbace-go --gate-build): its j2g runs' questions" >&2
+    "$root/bin/arbace-go" --gate-build > "$work/gate-build.log" 2>&1 \
+      || { tail -20 "$work/gate-build.log" >&2; echo "j2g-edge: bin/arbace-go --gate-build failed" >&2; return 1; }
+    cache=$(arbace_gate_cache "$root") || return 1
+    asked="$cache/amd64/j2g/edge-asked.edn $cache/amd64/j2g-tests/edge-asked.edn"
+  fi
+  for f in $asked; do
+    [ -f "$f" ] || { echo "j2g-edge: no $f (a build by a j2g that writes no edge-asked.edn: build again)" >&2; return 1; }
+  done
+  echo "== the platform (bin/javac-vendor platform)" >&2
+  "$root/bin/javac-vendor" platform "$work/platform" > "$work/platform.log" 2>&1 \
+    || { tail -20 "$work/platform.log" >&2; echo "j2g-edge: bin/javac-vendor platform failed" >&2; return 1; }
+  rm -f "$out"
+  echo "== the own record (test/j2g/edge_own.ae, on the tools' host)" >&2
+  # shellcheck disable=SC2086
+  arbace_tool -p "$root/test" -m j2g.edge-own record "$work/platform" "$root/jdk/edge.edn" "$out" $asked
+}
+
+# the methods traced: the JVM's reflection and class loading, and ASM's objects
+traced=(
+  java.lang.Class::forName java.lang.Class::getDeclaredMethods java.lang.Class::getDeclaredFields
+  java.lang.Class::getDeclaredConstructors java.lang.Class::getDeclaredMethod
+  java.lang.Class::getDeclaredField java.lang.Class::getDeclaredConstructor
+  java.lang.Class::getMethods java.lang.Class::getFields java.lang.Class::getConstructors
+  java.lang.Class::getMethod java.lang.Class::getField java.lang.Class::getConstructor
+  java.lang.Class::getTypeParameters java.lang.Class::getGenericSuperclass
+  java.lang.Class::getGenericInterfaces java.lang.Class::getAnnotation
+  java.lang.Class::isAnnotationPresent java.lang.Class::getEnumConstants
+  java.lang.Class::getRecordComponents java.lang.Class::getNestHost
+  java.lang.Class::getDeclaringClass java.lang.Class::getInterfaces
+  java.lang.Class::getResourceAsStream java.lang.ClassLoader::getResourceAsStream
+  java.lang.ClassLoader::getResource java.lang.ModuleLayer::boot java.lang.reflect.Field::get
+  arbace.lang.RT::classForName arbace.lang.RT::classForNameNonLoading
+  'arbace.asm.ClassReader::<init>' 'arbace.asm.ClassWriter::<init>' 'arbace.asm.ClassVisitor::<init>'
+  'arbace.asm.MethodVisitor::<init>' 'arbace.asm.FieldVisitor::<init>'
+  'arbace.asm.AnnotationVisitor::<init>' 'arbace.asm.Type::<init>' 'arbace.asm.TypeReference::<init>')
+
+trace() {
+  local filter jfr=$work/trace.jfr
+  filter=$(IFS=';'; echo "${traced[*]}")
+  echo "== j2g --program ${J2G_EDGE_TRACE_ARGS:-} under JFR's method tracing" >&2
+  rm -f "$jfr"
+  # shellcheck disable=SC2086
+  # j2g's futures (par-mapv's, the analysis', the report's) run on executor threads whose stacks hold no
+  # frame of arbace.j2g.main$run: they carry the conveyed arbace.j2g.model/*run* and put the marker frame
+  # arbace.j2g.model$on_run_thread under their bodies, which the classifier counts (GTS113 (b)); the jobs
+  # are j2g's default
+  J2G_JVM_OPTS="${J2G_JVM_OPTS:--Xmx12g} -XX:FlightRecorderOptions:stackdepth=2048 -XX:StartFlightRecording:method-trace=$filter,maxsize=0,filename=$jfr" \
+    j2g --program ${J2G_EDGE_TRACE_ARGS:-} --out "$work/j2g-trace" > "$work/trace-j2g.log" 2>&1 ||
+    { tail -20 "$work/trace-j2g.log" >&2; return 1; }
+  # each traced call inside j2g's run, by what made it (test/j2g/edge_trace.ae)
+  frozen_java test -Xmx4g -- -m j2g.edge-trace "$jfr" "$work/trace-j2g.txt"
+  local status=$?
+  if [ -s "$work/trace-j2g.txt" ]; then head -40 "$work/trace-j2g.txt"; fi
+  return $status
+}
+
+case $verb/$jvm in
+  update/*)
+    if [ -n "$jvm" ]; then record "$work/edge.edn" || exit 1; else own "$work/edge.edn" || exit 1; fi
+    if cmp -s "$work/edge.edn" jdk/edge.edn; then echo "j2g-edge: jdk/edge.edn unchanged"; exit 0; fi
+    cp "$work/edge.edn" jdk/edge.edn
+    echo "j2g-edge: jdk/edge.edn updated"
+    # GTS36 (b): what is derived from it rewritten in the same commit: javac's edge (jdk/javac/edge.edn,
+    # recorded less jdk/edge.edn) and jdk/javac/provenance.edn's :jdk-edge, by bin/javac-vendor edge
+    # (its own record since 2026-11-30, on javac's tool build's questions; update --jvm: the frozen JVM's, edge --jvm);
+    # J2G_EDGE_JAVAC=0 leaves them, and says what to run
+    if [ "${J2G_EDGE_JAVAC:-1}" = 0 ]; then
+      echo "j2g-edge: jdk/javac/edge.edn and jdk/javac/provenance.edn's :jdk-edge are now stale: run bin/javac-vendor edge (or bin/javac-vendor convert) before committing" >&2
+    else
+      "$root/bin/javac-vendor" edge ${jvm:+--jvm} || { echo "j2g-edge: bin/javac-vendor edge failed: jdk/javac/edge.edn and its provenance's :jdk-edge are stale" >&2; exit 1; }
+      echo "j2g-edge: jdk/javac/edge.edn and jdk/javac/provenance.edn's :jdk-edge rewritten (bin/javac-vendor edge): commit them with jdk/edge.edn"
+    fi
+    ;;
+  verify/1)
+    record "$work/edge.edn" || exit 1
+    if diff "$work/edge.edn" jdk/edge.edn > "$work/verify.diff"; then
+      echo "j2g-edge: jdk/edge.edn is the JVM's answer (verify --jvm passed)"
+    else
+      head -40 "$work/verify.diff"
+      echo "j2g-edge: jdk/edge.edn differs from the JVM's answer ($work/verify.diff): bin/j2g-edge update --jvm" >&2
+      exit 1
+    fi
+    ;;
+  verify/)
+    own "$work/edge.edn"; st=$?
+    if [ $st -ne 0 ] && [ ! -f "$work/edge.edn" ]; then echo "j2g-edge: the own record failed" >&2; exit 1; fi
+    if diff "$work/edge.edn" jdk/edge.edn > "$work/verify.diff"; then
+      echo "   jdk/edge.edn is the own record, byte for byte"
+    else
+      head -40 "$work/verify.diff"
+      echo "j2g-edge: jdk/edge.edn differs from the platform's answer ($work/verify.diff): bin/j2g-edge update" >&2
+      exit 1
+    fi
+    [ $st -eq 0 ] || { echo "j2g-edge: the kept records do not cover the questions (above): bin/j2g-edge update --jvm, the oracle tier" >&2; exit 1; }
+    # the negative control (GTS81 (a)): jdk/edge.edn with one answer changed (test/j2g/edge_own.ae's control: a
+    # class's :info flags, an :exists answer dropped) must differ from the record
+    arbace_tool -p "$root/test" -m j2g.edge-own control "$work/platform" "$root/jdk/edge.edn" "$work/control.edn" \
+      > "$work/control.log" 2>&1 || { cat "$work/control.log" >&2; echo "j2g-edge: the control's edge was not written" >&2; exit 1; }
+    if diff -q "$work/edge.edn" "$work/control.edn" > /dev/null; then
+      echo "j2g-edge: control passed (an edge with a wrong answer is the own record): the check proves nothing" >&2
+      exit 1
+    fi
+    echo "   control: $(head -1 "$work/control.log"), differs from the record, as it must"
+    echo "j2g-edge: jdk/edge.edn is the platform's answer to what j2g asked (verify passed)"
+    ;;
+  trace/)
+    trace || { echo "j2g-edge: j2g's run used the JVM's reflection or ASM ($work/trace-j2g.txt)" >&2; exit 1; }
+    echo "j2g-edge: trace passed: j2g's run neither reflects on classes nor runs ASM"
+    ;;
+  *) echo "usage: bin/j2g-edge verify|update [--jvm] | trace" >&2; exit 2 ;;
+esac

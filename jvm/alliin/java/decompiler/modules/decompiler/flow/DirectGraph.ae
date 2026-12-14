@@ -1,0 +1,100 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/flow/DirectGraph.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.flow)
+
+(import '(decompiler.modules.decompiler ValidationHelper)
+        '(decompiler.modules.decompiler.exps Exprent)
+        '(decompiler.modules.decompiler.stats DummyExitStatement)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util ArrayDeque ArrayList Deque HashMap HashSet LinkedList List Set)
+        '(java.util.function Predicate))
+
+(defclass ^:public DirectGraph
+  (field ^:public ^:final ^{:tag (VBStyleCollection DirectNode String)} nodes
+    (^:diamond VBStyleCollection.))
+
+  (field ^:public ^:final ^{:tag (List DirectNode)} extraNodes (^:diamond ArrayList.))
+
+  (field ^:public ^DirectNode first)
+
+  (field ^:public ^:final ^{:tag (HashMap String String)} mapNegIfBranch (^:diamond HashMap.))
+
+  (field ^:public ^:final ^{:tag (HashMap String String)} mapFinallyMonitorExceptionPathExits
+    (^:diamond HashMap.))
+
+  (method ^:public sortReversePostOrder ^void [this]
+    (let [^{:tag (Deque DirectNode)} res (^:diamond ArrayDeque.)]
+      (DirectGraph/addToReversePostOrderListIterative (.-first this) res)
+      (when-not (== (.size res) (.size (.-nodes this)))
+        (let [^{:tag (Set DirectNode)} a (^:diamond HashSet. (.-nodes this))
+              ^{:tag (Set DirectNode)} b (^:diamond HashSet. res)]
+          (.removeAll a b)
+          (.removeIf a
+                     (lambda Predicate ^boolean [^DirectNode s]
+                       (instance? DummyExitStatement (.-statement s))))
+          (for-each [^DirectNode nd a] (.add (.-extraNodes this) nd) (.addFirst res nd))))
+      (.clear (.-nodes this))
+      (for-each [^DirectNode node res] (.addWithKey (.-nodes this) node (.-id node)))))
+
+  (method ^:private ^:static addToReversePostOrderListIterative ^void [^DirectNode root
+                                                                       ^{:tag (Deque (? super DirectNode))} lst]
+    (let [^{:tag (LinkedList DirectNode)} stackNode (^:diamond LinkedList.)
+          ^{:tag (LinkedList Integer)} stackIndex (^:diamond LinkedList.)
+          ^{:tag (HashSet DirectNode)} setVisited (^:diamond HashSet.)]
+      (.add stackNode root)
+      (.add stackIndex (Integer/valueOf 0))
+      (while (not (.isEmpty stackNode))
+        (let [node (cast DirectNode (.getLast stackNode))
+              ^:mutable index (.intValue (cast Integer (.removeLast stackIndex)))]
+          (.add setVisited node)
+          (while (< index (.size (.getSuccessors node DirectEdgeType/REGULAR)))
+            (let [succ (.getDestination
+                         (cast DirectEdge (.get (.getSuccessors node DirectEdgeType/REGULAR) index)))]
+              (when-not (.contains setVisited succ)
+                (.add stackIndex (Integer/valueOf (unchecked-add-int index 1)))
+                (.add stackNode succ)
+                (.add stackIndex (Integer/valueOf 0))
+                (break))
+              (set! index (unchecked-inc-int index))))
+          (when (== index (.size (.getSuccessors node DirectEdgeType/REGULAR)))
+            (.addFirst lst node)
+            (.removeLast stackNode))))))
+
+  (method ^:public iterateExprents ^boolean [this ^ExprentIterator iter]
+    (let [^{:tag (LinkedList DirectNode)} stack (^:diamond LinkedList.)]
+      (.add stack (.-first this))
+      (let [^{:tag (HashSet DirectNode)} setVisited (^:diamond HashSet.)]
+        (while (not (.isEmpty stack))
+          (let [node (cast DirectNode (.removeFirst stack))]
+            (when-not (.contains setVisited node)
+              (.add setVisited node)
+              (let [^:mutable ^int i 0]
+                (while (< i (.size (.-exprents node)))
+                  (let [expr (cast Exprent (.get (.-exprents node) i))]
+                    (if (nil? expr)
+                        (ValidationHelper/validateTrue
+                          false
+                          (java-str "Null exprent in node " node))
+                        (let [res (.processExprent iter expr)]
+                          (when (== res 1) (return false))
+                          (when (== res 2)
+                            (.remove (.-exprents node) i)
+                            (set! i (unchecked-dec-int i))))))
+                  (set! i (unchecked-inc-int i))))
+              (for-each [^DirectEdge suc (.getSuccessors node DirectEdgeType/REGULAR)]
+                (.add stack (.getDestination suc))))))
+        true)))
+
+  (method ^:public iterateExprentsDeep ^boolean [this ^ExprentIterator itr]
+    (.iterateExprents this
+                      (lambda ExprentIterator ^int [^Exprent exprent]
+                        (for-each [^Exprent expr (.getAllExprents exprent true true)]
+                          (let [res (.processExprent itr expr)]
+                            (when (== res 1) (return res))
+                            (when-not (== res 0)
+                              (throw (IllegalStateException.
+                                       (java-str "Unsupported operation: " res))))))
+                        0)))
+
+  (defclass ^:public ^:interface ExprentIterator
+    (method processExprent ^int [this ^Exprent var1])))

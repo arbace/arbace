@@ -1,0 +1,150 @@
+# jsi selfcheck weak (doc/js/SPEC.md §12, JS5.4): WeakMap, WeakSet, WeakRef, FinalizationRegistry, CanBeHeldWeakly
+# (symbols-as-weakmap-keys), the agent's [[KeptAlive]] (AddToKeptObjects, ClearKeptObjects) and the host's collection, a case
+# a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262, never from an
+# engine. A case that depends on the collection holds strongly what must stay and asks after $262.gc (Agent.Collect: Go's
+# collector run until a cycle releases nothing, every weak pointer to an unreachable value cleared on return) only about what
+# no strong path reaches: the outcome never depends on when Go's collector runs by itself. The ops slRun: selfchecksloppy.ae's;
+# hostRun: selfcheckhost.ae's (the script, then the queue drained: [[KeptAlive]] cleared before the drain's first job and after
+# each); genLive: selfcheckgen.ae's; weakCollect, weakKept, weakEntries: selfcheckcoll.ae's. A log's entries are joined with ",".
+
+# CanBeHeldWeakly: an object, or a symbol Symbol.for did not register (a well-known symbol can)
+cbhw-object slRun "var wm = new WeakMap(); var k = {}; wm.set(k, 1); wm.get(k)" => 1
+cbhw-function slRun "var wm = new WeakMap(); wm.set(Math.max, 2); wm.get(Math.max)" => 2
+cbhw-array slRun "var ws = new WeakSet(); var a = []; ws.add(a); ws.has(a)" => true
+cbhw-proxy-own slRun "var t = {}; var p = new Proxy(t, {}); var wm = new WeakMap([[p, 'p']]); [wm.get(p), wm.has(t)].join()" => "p,false"
+cbhw-symbol slRun "var wm = new WeakMap(); var s = Symbol('s'); wm.set(s, 3); [wm.get(s), wm.has(Symbol('s'))].join()" => "3,false"
+cbhw-well-known slRun "var wm = new WeakMap(); wm.set(Symbol.iterator, 4); wm.get(Symbol.iterator)" => 4
+cbhw-registered slRun "try { new WeakMap().set(Symbol.for('r'), 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-registered-has slRun "new WeakMap().has(Symbol.for('r'))" => false
+cbhw-registered-get slRun "new WeakMap().get(Symbol.for('r'))" => undefined
+cbhw-registered-delete slRun "new WeakMap().delete(Symbol.for('r'))" => false
+cbhw-number slRun "try { new WeakMap().set(1, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-string slRun "try { new WeakSet().add('s'); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-null slRun "try { new WeakSet().add(null); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-undefined slRun "try { new WeakMap().set(undefined, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-primitive-has slRun "var ws = new WeakSet(); [ws.has(1), ws.has('a'), ws.delete(true), ws.has(undefined)].join()" => "false,false,false,false"
+cbhw-weakref-registered slRun "try { new WeakRef(Symbol.for('x')); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-weakref-primitive slRun "try { new WeakRef(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+cbhw-weakref-symbol slRun "var s = Symbol('t'); new WeakRef(s).deref() === s" => true
+cbhw-weakref-well-known slRun "new WeakRef(Symbol.hasInstance).deref() === Symbol.hasInstance" => true
+
+# WeakMap (the constructor and WeakMap.prototype)
+wm-new-only slRun "try { WeakMap(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wm-iterable slRun "var a = {}, b = {}; var wm = new WeakMap([[a, 1], [b, 2]]); [wm.get(a), wm.get(b)].join()" => "1,2"
+wm-iterable-bad-key-closes slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { value: [1, 1], done: false }; }, return() { closed++; return {}; } }; } }; var n; try { new WeakMap(it); } catch (e) { n = e.constructor.name; } [n, closed].join()" => "TypeError,1"
+wm-uses-set slRun "var log = []; var set = WeakMap.prototype.set; WeakMap.prototype.set = function (k, v) { log.push(v); return set.call(this, k, v); }; new WeakMap([[{}, 1], [{}, 2]]); WeakMap.prototype.set = set; log.join()" => "1,2"
+wm-set-returns slRun "var wm = new WeakMap(); wm.set({}, 1) === wm" => true
+wm-set-again slRun "var wm = new WeakMap(); var k = {}; wm.set(k, 1); wm.set(k, 2); wm.get(k)" => 2
+wm-delete slRun "var wm = new WeakMap(); var k = {}; wm.set(k, 1); [wm.delete(k), wm.has(k), wm.delete(k)].join()" => "true,false,false"
+wm-two-maps-one-key slRun "var a = new WeakMap(), b = new WeakMap(); var k = {}; a.set(k, 'a'); b.set(k, 'b'); a.delete(k); [a.has(k), b.get(k)].join()" => "false,b"
+wm-many-keys slRun "var wm = new WeakMap(); var ks = []; for (var i = 0; i < 500; i++) { ks.push({}); wm.set(ks[i], i); } var t = 0; for (var i = 0; i < 500; i++) t += wm.get(ks[i]); t" => 124750
+wm-on-map slRun "try { WeakMap.prototype.get.call(new Map(), {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wm-on-weakset slRun "try { WeakMap.prototype.has.call(new WeakSet(), {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wm-no-size slRun "['size' in WeakMap.prototype, 'clear' in WeakMap.prototype, Symbol.iterator in WeakMap.prototype].join()" => "false,false,false"
+wm-tostringtag slRun "Object.prototype.toString.call(new WeakMap())" => "[object WeakMap]"
+wm-lengths slRun "[WeakMap.length, WeakMap.prototype.set.length, WeakMap.prototype.getOrInsert.length, WeakMap.prototype.getOrInsertComputed.length].join()" => "0,2,2,2"
+wm-subclass slRun "class W extends WeakMap {} var w = new W(); var k = {}; w.set(k, 1); [w instanceof WeakMap, w.get(k)].join()" => "true,1"
+wm-upsert-insert slRun "var wm = new WeakMap(); var k = {}; [wm.getOrInsert(k, 1), wm.getOrInsert(k, 2), wm.get(k)].join()" => "1,1,1"
+wm-upsert-bad-key slRun "try { new WeakMap().getOrInsert(1, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wm-upsert-computed slRun "var wm = new WeakMap(); var k = {}; [wm.getOrInsertComputed(k, function (key) { return key === k; }), wm.get(k)].join()" => "true,true"
+wm-upsert-computed-not-callable slRun "try { new WeakMap().getOrInsertComputed({}, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wm-upsert-computed-sets-again slRun "var wm = new WeakMap(); var k = {}; var r = wm.getOrInsertComputed(k, function () { wm.set(k, 'inner'); return 'outer'; }); [r, wm.get(k)].join()" => "outer,outer"
+wm-upsert-computed-throws slRun "var wm = new WeakMap(); var k = {}; try { wm.getOrInsertComputed(k, function () { throw 1; }); } catch (e) {} wm.has(k)" => false
+wm-upsert-computed-present slRun "var n = 0; var k = {}; var wm = new WeakMap([[k, 1]]); [wm.getOrInsertComputed(k, function () { n++; }), n].join()" => "1,0"
+
+# WeakSet (the constructor and WeakSet.prototype)
+ws-new-only slRun "try { WeakSet(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+ws-iterable slRun "var a = {}; var ws = new WeakSet([a, a]); [ws.has(a), ws.has({})].join()" => "true,false"
+ws-uses-add slRun "var n = 0; var add = WeakSet.prototype.add; WeakSet.prototype.add = function (v) { n++; return add.call(this, v); }; new WeakSet([{}, {}]); WeakSet.prototype.add = add; n" => 2
+ws-add-returns slRun "var ws = new WeakSet(); ws.add({}) === ws" => true
+ws-delete slRun "var ws = new WeakSet(); var o = {}; ws.add(o); [ws.delete(o), ws.has(o), ws.delete(o)].join()" => "true,false,false"
+ws-add-twice-one-entry slRun "var ws = new WeakSet(); var o = {}; ws.add(o); ws.add(o); ws.delete(o); ws.has(o)" => false
+ws-on-weakmap slRun "try { WeakSet.prototype.add.call(new WeakMap(), {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+ws-tostringtag slRun "Object.prototype.toString.call(new WeakSet())" => "[object WeakSet]"
+ws-symbol slRun "var ws = new WeakSet(); var s = Symbol(); ws.add(s); ws.has(s)" => true
+ws-map-and-set-same-key slRun "var ws = new WeakSet(), wm = new WeakMap(); var k = {}; ws.add(k); wm.set(k, 1); ws.delete(k); [ws.has(k), wm.get(k)].join()" => "false,1"
+
+# WeakRef (the constructor, WeakRef.prototype.deref, WeakRefDeref)
+wr-new-only slRun "try { WeakRef({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wr-deref-same slRun "var o = {}; new WeakRef(o).deref() === o" => true
+wr-deref-incompatible slRun "try { WeakRef.prototype.deref.call({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+wr-tostringtag slRun "Object.prototype.toString.call(new WeakRef({}))" => "[object WeakRef]"
+wr-lengths slRun "[WeakRef.length, WeakRef.prototype.deref.length, FinalizationRegistry.length].join()" => "1,0,1"
+wr-proto-newtarget slRun "class R extends WeakRef {} var r = new R({}); [r instanceof R, typeof r.deref()].join()" => "true,object"
+wr-proto-fallback-realm hostRun "var r = $262.createRealm(); var N = r.evalScript('(function () {})'); N.prototype = null; Object.getPrototypeOf(Reflect.construct(WeakRef, [{}], N)) === r.global.WeakRef.prototype" => true
+fr-no-cleanup-some slRun "'cleanupSome' in FinalizationRegistry.prototype" => false
+
+# [[KeptAlive]]: a WeakRef's target and a deref's result kept until the script or the job ends, then collectable
+kept-cleared-after-script hostRun "new WeakRef({}); 0" ; weakKept => 0
+kept-same-script hostRun "var w; (function () { w = new WeakRef({}); })(); $262.gc(); w.deref() !== undefined" => true
+kept-next-script hostRun "var w; (function () { w = new WeakRef({}); })(); 0" ; hostRun "$262.gc(); w.deref() === undefined" => true
+kept-deref-keeps hostRun "var t = {}; var w = new WeakRef(t); 0" ; hostRun "w.deref(); t = null; $262.gc(); w.deref() !== undefined" => true
+kept-deref-then-cleared hostRun "var t = {}; var w = new WeakRef(t); 0" ; hostRun "w.deref(); t = null; 0" ; hostRun "$262.gc(); w.deref()" => undefined
+kept-strong-survives hostRun "var t = {}; var w = new WeakRef(t); 0" ; hostRun "$262.gc(); w.deref() === t" => true
+kept-cleared-before-job hostRun "var w, out; (function () { w = new WeakRef({}); })(); Promise.resolve().then(function () { $262.gc(); out = w.deref(); }); 0" ; hostRun "out" => undefined
+kept-in-job hostRun "var out; Promise.resolve().then(function () { var w = new WeakRef({}); $262.gc(); out = w.deref() !== undefined; }); 0" ; hostRun "out" => true
+kept-cleared-between-jobs hostRun "var w, out; Promise.resolve().then(function () { w = new WeakRef({}); }).then(function () { $262.gc(); out = w.deref(); }); 0" ; hostRun "out" => undefined
+kept-symbol-collected hostRun "var w; (function () { w = new WeakRef(Symbol('gone')); })(); 0" ; hostRun "$262.gc(); w.deref()" => undefined
+kept-well-known-never hostRun "var w = new WeakRef(Symbol.iterator); 0" ; hostRun "$262.gc(); w.deref() === Symbol.iterator" => true
+
+# the weak collections' entries: a key's value lives while the key and the collection both live, and no longer
+eph-dead-key-frees-value hostRun "var wm = new WeakMap(), vr; (function () { var v = {}; vr = new WeakRef(v); wm.set({}, v); })(); 0" ; hostRun "$262.gc(); vr.deref() === undefined" => true
+eph-live-key-keeps-value hostRun "var wm = new WeakMap(), k = {}, vr; (function () { var v = {}; vr = new WeakRef(v); wm.set(k, v); })(); 0" ; hostRun "$262.gc(); vr.deref() === wm.get(k)" => true
+eph-value-reaches-key hostRun "var wm = new WeakMap(), kr; (function () { var k = {}; kr = new WeakRef(k); wm.set(k, { back: k }); })(); 0" ; hostRun "$262.gc(); kr.deref()" => undefined
+eph-dead-map-frees-value hostRun "var k = {}, vr; (function () { var v = {}; vr = new WeakRef(v); new WeakMap().set(k, v); })(); 0" ; hostRun "$262.gc(); vr.deref()" => undefined
+eph-dead-map-entry-dropped hostRun "var k = {}; (function () { var a = new WeakMap(); a.set(k, 1); })(); var b = new WeakMap(); b.set(k, 2); $262.gc(); 0" ; weakEntries (hostRun "k") => 1
+eph-live-maps-entries hostRun "var k = {}, a = new WeakMap(), b = new WeakSet(); a.set(k, 1); b.add(k); $262.gc(); 0" ; weakEntries (hostRun "k") => 2
+eph-deleted-entry hostRun "var k = {}, a = new WeakMap(); a.set(k, 1); a.delete(k); 0" ; weakEntries (hostRun "k") => 0
+eph-chain-freed hostRun "var vr; (function () { var m1 = new WeakMap(), m2 = new WeakMap(); var k1 = {}, k2 = {}, v = {}; vr = new WeakRef(v); m1.set(k1, k2); m2.set(k2, v); })(); 0" ; hostRun "$262.gc(); vr.deref()" => undefined
+eph-chain-kept hostRun "var m1 = new WeakMap(), m2 = new WeakMap(), k1 = {}, vr; (function () { var k2 = {}, v = {}; vr = new WeakRef(v); m1.set(k1, k2); m2.set(k2, v); })(); 0" ; hostRun "$262.gc(); vr.deref() === m2.get(m1.get(k1))" => true
+eph-symbol-key-freed hostRun "var wm = new WeakMap(), vr; (function () { var v = {}; vr = new WeakRef(v); wm.set(Symbol('k'), v); })(); 0" ; hostRun "$262.gc(); vr.deref()" => undefined
+eph-well-known-key-map-dead hostRun "var vr; (function () { var v = {}; vr = new WeakRef(v); new WeakMap().set(Symbol.unscopables, v); })(); 0" ; hostRun "$262.gc(); vr.deref()" => undefined
+eph-well-known-key-kept hostRun "var wm = new WeakMap(); wm.set(Symbol.match, { m: 1 }); 0" ; hostRun "$262.gc(); wm.get(Symbol.match).m" => 1
+eph-weakset-member-freed hostRun "var ws = new WeakSet(), r; (function () { var o = {}; r = new WeakRef(o); ws.add(o); })(); 0" ; hostRun "$262.gc(); r.deref()" => undefined
+eph-proxy-key-freed hostRun "var wm = new WeakMap(), vr; (function () { var v = {}; vr = new WeakRef(v); wm.set(new Proxy({}, {}), v); })(); 0" ; hostRun "$262.gc(); vr.deref()" => undefined
+
+# FinalizationRegistry: register, unregister, and the cleanup job HostEnqueueFinalizationRegistryCleanupJob queues, run by the
+# drain after the script (never while a script is on the stack), the cells whose target is collected removed and the
+# callback called with each one's held value in the cells' order
+fr-new-only slRun "try { FinalizationRegistry(function () {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-callback-not-callable slRun "try { new FinalizationRegistry({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-register-result slRun "new FinalizationRegistry(function () {}).register({}, 1)" => undefined
+fr-register-same-target-held slRun "var o = {}; try { new FinalizationRegistry(function () {}).register(o, o); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-register-same-symbol-held slRun "var s = Symbol(); try { new FinalizationRegistry(function () {}).register(s, s); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-register-primitive slRun "try { new FinalizationRegistry(function () {}).register(1, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-register-registered-symbol slRun "try { new FinalizationRegistry(function () {}).register(Symbol.for('q'), 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-register-bad-token slRun "try { new FinalizationRegistry(function () {}).register({}, 1, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-register-undefined-token slRun "new FinalizationRegistry(function () {}).register({}, 1, undefined)" => undefined
+fr-register-token-is-target slRun "var o = {}; new FinalizationRegistry(function () {}).register(o, 1, o)" => undefined
+fr-unregister-result slRun "var f = new FinalizationRegistry(function () {}); var t = {}; f.register({}, 1, t); f.register({}, 2, t); [f.unregister(t), f.unregister(t), f.unregister({})].join()" => "true,false,false"
+fr-unregister-bad-token slRun "try { new FinalizationRegistry(function () {}).unregister(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-unregister-registered-symbol slRun "try { new FinalizationRegistry(function () {}).unregister(Symbol.for('q')); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-unregister-symbol-token slRun "var f = new FinalizationRegistry(function () {}); var s = Symbol(); f.register({}, 1, s); f.unregister(s)" => true
+fr-on-other slRun "try { FinalizationRegistry.prototype.register.call(new WeakRef({}), {}, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fr-tostringtag slRun "Object.prototype.toString.call(new FinalizationRegistry(function () {}))" => "[object FinalizationRegistry]"
+fr-lengths slRun "[FinalizationRegistry.prototype.register.length, FinalizationRegistry.prototype.unregister.length].join()" => "2,1"
+fr-cleanup-after-script hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register({}, 'a'); })(); $262.gc(); log.join()" => ""
+fr-cleanup-ran hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register({}, 'a'); })(); $262.gc(); 0" ; hostRun "log.join()" => "a"
+fr-cleanup-no-gc hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register({}, 'a'); })(); 0" ; hostRun "log.join()" => ""
+fr-cleanup-order hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register({}, 'a'); f.register({}, 'b'); f.register({}, 'c'); })(); $262.gc(); 0" ; hostRun "log.join()" => "a,b,c"
+fr-cleanup-live-not-called hostRun "var log = [], keep = {}; var f = new FinalizationRegistry(function (h) { log.push(h); }); f.register(keep, 'kept'); (function () { f.register({}, 'gone'); })(); $262.gc(); 0" ; hostRun "log.join()" => "gone"
+fr-cleanup-unregistered hostRun "var log = [], tok = {}; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register({}, 'a', tok); })(); f.unregister(tok); $262.gc(); 0" ; hostRun "log.join()" => ""
+fr-cleanup-once hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register({}, 'a'); })(); $262.gc(); $262.gc(); 0" ; hostRun "$262.gc(); 0" ; hostRun "log.join()" => "a"
+fr-cleanup-same-target-twice hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { var o = {}; f.register(o, 1); f.register(o, 2); })(); $262.gc(); 0" ; hostRun "log.join()" => "1,2"
+fr-cleanup-symbol-target hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); (function () { f.register(Symbol('t'), 'sym'); })(); $262.gc(); 0" ; hostRun "log.join()" => "sym"
+fr-cleanup-held-object hostRun "var got; var f = new FinalizationRegistry(function (h) { got = h.tag; }); (function () { f.register({}, { tag: 'held' }); })(); $262.gc(); 0" ; hostRun "got" => "held"
+fr-cleanup-this hostRun "var t = 'unset'; var f = new FinalizationRegistry(function () { 'use strict'; t = this; }); (function () { f.register({}, 0); })(); $262.gc(); 0" ; hostRun "t" => undefined
+fr-cleanup-args hostRun "var n; var f = new FinalizationRegistry(function () { n = arguments.length; }); (function () { f.register({}, 0); })(); $262.gc(); 0" ; hostRun "n" => 1
+fr-cleanup-throw hostRun "var f = new FinalizationRegistry(function (h) { throw h; }); (function () { f.register({}, 7); })(); $262.gc(); 0" => throws 7
+fr-cleanup-after-promise-jobs hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); }); Promise.resolve().then(function () { log.push('job'); }); (function () { f.register({}, 'cleanup'); })(); $262.gc(); 0" ; hostRun "log.join()" => "job,cleanup"
+fr-cleanup-registers-in-callback hostRun "var log = []; var f = new FinalizationRegistry(function (h) { log.push(h); if (h == 'a') f.register({}, 'b'); }); (function () { f.register({}, 'a'); })(); $262.gc(); 0" ; hostRun "$262.gc(); 0" ; hostRun "log.join()" => "a,b"
+fr-cleanup-realm hostRun "var r = $262.createRealm(); var log = []; r.global.log = log; var f = r.evalScript('new FinalizationRegistry(function (h) { log.push(h); })'); (function () { f.register({}, 'other'); })(); $262.gc(); 0" ; hostRun "log.join()" => "other"
+fr-registry-dead-no-call hostRun "var log = []; (function () { var f = new FinalizationRegistry(function (h) { log.push(h); }); f.register({}, 'a'); })(); $262.gc(); 0" ; hostRun "$262.gc(); log.join()" => ""
+
+# the host's collection: Agent.Collect, also the suspended coroutines whose generator is collected stopped at once
+gc-result hostRun "$262.gc()" => undefined
+gc-fresh-one-cycle weakCollect => 1
+gc-kept-empty weakKept => 0
+gc-generator-released hostRun "(function () { var g = (function* () { yield 1; })(); g.next(); })(); $262.gc(); 0" ; genLive => 0
+gc-generator-kept hostRun "var g = (function* () { yield 1; })(); g.next(); $262.gc(); 0" ; genLive => 1
+gc-generator-frees-weak hostRun "var vr; (function () { var g = (function* () { var o = {}; vr = new WeakRef(o); yield o; })(); g.next(); })(); 0" ; hostRun "$262.gc(); vr.deref()" => undefined

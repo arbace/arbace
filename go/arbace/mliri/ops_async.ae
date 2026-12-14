@@ -1,0 +1,281 @@
+(in-ns 'go.arbace.mliri) ^{:go/comments [[7 1 "// The async dialect (queue 633, N4; doc/mlir/MLIRI.md §4, \"Async\"): async.execute, async.func and the runtime's tokens, values"] [8 1 "// and groups, as -async-to-async-runtime, -async-func-to-async-runtime and AsyncRuntime.cpp make them at llvmorg-23.1.5, in"] [9 1 "// DECISION 633-N4 (c)'s order: one task after another, each to its end, the submitting code first. async.execute's body is"] [10 1 "// queued at the execute (the frame's values as they are then: the body's captures) and the queue is run in submission order,"] [11 1 "// the first task whose dependencies and operands are available first, whenever the code waits on a token, value or group not"] [12 1 "// yet available, and before the entry returns (AsyncRuntime's destructor waits for its thread pool). An async.func runs at"] [13 1 "// its call, in the caller (the coroutine starts in the caller and suspends only at an await of what is not available, which"] [14 1 "// the queue makes available). In a coroutine (an execute's body or an async.func's, not the functions they call) a failed"] [15 1 "// cf.assert sets the coroutine's token and values to the error state (AssertOpLowering) and so does an await of an operand in"] [16 1 "// the error state; outside, such an await is cf.assert's \"Awaited async operand is in error state\"."] [18 1 "// aObj is an !async.token or !async.value<T>: available or not, in the error state or not, the value."] [24 1 "// aGroup is an !async.group: its size (the tokens it waits for) and the tokens added to it."] [51 1 "// aTask is an async.execute's body waiting in the queue."] [54 16 "// the frame at the execute"] [55 16 "// the tokens it depends on"] [56 16 "// the async values its body takes"] [61 1 "// asyncFault is a coroutine's error: a failed cf.assert, or an await of an operand in the error state."] [99 1 "// waitFor runs the queue's tasks until `ready` holds (DECISION 633-N4 (c)); the control --async-no-wait goes on at once."] [121 1 "// coroutine runs `body` as a coroutine's: true when it ended, false when it set its results to the error state."] [165 1 "// await waits for an async operand; in a coroutine an operand in the error state ends it in the error state, outside it is"] [166 1 "// cf.assert's failure."] [182 1 "// asyncResults makes an execute's or a call's results: a token or a value for each result type."] [269 2 "// the runtime's await blocks without checking the error state; is_error reads it"]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[127 20] [128 30] [245 27]]} (go/file "ops_async.go" :imports [
+
+
+    ^{:go/apos {1 [4 2]} :go/pos {:lparen [3 8] :rparen [5 1] :tok-pos [3 1]}} [strings "strings"]])
+
+
+;; The async dialect (queue 633, N4; doc/mlir/MLIRI.md §4, "Async"): async.execute, async.func and the runtime's tokens, values
+;; and groups, as -async-to-async-runtime, -async-func-to-async-runtime and AsyncRuntime.cpp make them at llvmorg-23.1.5, in
+;; DECISION 633-N4 (c)'s order: one task after another, each to its end, the submitting code first. async.execute's body is
+;; queued at the execute (the frame's values as they are then: the body's captures) and the queue is run in submission order,
+;; the first task whose dependencies and operands are available first, whenever the code waits on a token, value or group not
+;; yet available, and before the entry returns (AsyncRuntime's destructor waits for its thread pool). An async.func runs at
+;; its call, in the caller (the coroutine starts in the caller and suspends only at an await of what is not available, which
+;; the queue makes available). In a coroutine (an execute's body or an async.func's, not the functions they call) a failed
+;; cf.assert sets the coroutine's token and values to the error state (AssertOpLowering) and so does an await of an operand in
+;; the error state; outside, such an await is cf.assert's "Awaited async operand is in error state".
+
+
+^{:go/pos {:doc [18 1] :tok-pos [19 1]}} (go/type ^{:go/pos {:name-pos [19 6]}} aObj "aObj is an !async.token or !async.value<T>: available or not, in the error state or not, the value.\n" ^{:go/pos {:lbrace [19 18] :rbrace [22 1] :struct [19 11]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [20 13]}} bool :go/pos {:name-pos [20 2]}} ready ^{:tag ^{:go/pos {:name-pos [20 13]}} bool :go/pos {:name-pos [20 9]}} err
+    ^{:tag ^{:go/pos {:name-pos [21 13]}} Val :go/pos {:name-pos [21 2]}} V))
+
+
+
+^{:go/pos {:doc [24 1] :tok-pos [25 1]}} (go/type ^{:go/pos {:name-pos [25 6]}} aGroup "aGroup is an !async.group: its size (the tokens it waits for) and the tokens added to it.\n" ^{:go/pos {:lbrace [25 20] :rbrace [28 1] :struct [25 13]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [26 10]}} int64 :go/pos {:name-pos [26 2]}} size
+    ^{:tag ^{:go/pos {:lbrack [27 10]}} (slice ^{:go/pos {:star [27 12]}} (* ^{:go/pos {:name-pos [27 13]}} aObj)) :go/pos {:name-pos [27 2]}} members))
+
+
+^{:go/apos {5 [39 9]} :go/pos {:func [30 1] :lbrace [30 31] :rbrace [40 1] :return [39 2]}} (go/method ^{:go/pos {:name-pos [30 18]}} ready ^{:tag ^{:go/pos {:name-pos [30 26]}} bool :go/pos {:closing [30 24] :opening [30 23] :recv-closing [30 16] :recv-opening [30 6]}} [^{:tag ^{:go/pos {:star [30 9]}} (* ^{:go/pos {:name-pos [30 10]}} aGroup) :go/pos {:name-pos [30 7]}} g]
+  ^{:go/pos {:if [31 2] :lbrace [31 36] :rbrace [33 2]}} (when ^{:go/pos {:op-pos [31 27]}} (< ^{:go/pos {:lparen [31 10] :rparen [31 25]}} (conv ^{:go/pos {:name-pos [31 5]}} int64 ^{:go/pos {:lparen [31 14] :rparen [31 24]}} (^{:go/pos {:name-pos [31 11]}} len ^{:go/pos {:dot [31 16] :name-pos [31 17]}} (.-members ^{:go/pos {:name-pos [31 15]}} g))) ^{:go/pos {:dot [31 30] :name-pos [31 31]}} (.-size ^{:go/pos {:name-pos [31 29]}} g))
+    ^{:go/apos {1 [32 10]} :go/pos {:return [32 3]}} (return false))
+
+  ^{:go/pos {:for [34 2] :lbrace [34 30] :range [34 14] :rbrace [38 2] :tok-pos [34 11]}} (range [^{:go/pos {:name-pos [34 6]}} _ ^{:go/pos {:name-pos [34 9]}} t ^{:go/pos {:dot [34 21] :name-pos [34 22]}} (.-members ^{:go/pos {:name-pos [34 20]}} g)]
+    ^{:go/pos {:if [35 3] :lbrace [35 15] :rbrace [37 3]}} (when ^{:go/pos {:op-pos [35 6]}} (not ^{:go/pos {:dot [35 8] :name-pos [35 9]}} (.-ready ^{:go/pos {:name-pos [35 7]}} t))
+      ^{:go/apos {1 [36 11]} :go/pos {:return [36 4]}} (return false)))
+
+
+  true)
+
+
+^{:go/apos {4 [48 9]} :go/pos {:func [42 1] :lbrace [42 29] :rbrace [49 1] :return [48 2]}} (go/method ^{:go/pos {:name-pos [42 18]}} err ^{:tag ^{:go/pos {:name-pos [42 24]}} bool :go/pos {:closing [42 22] :opening [42 21] :recv-closing [42 16] :recv-opening [42 6]}} [^{:tag ^{:go/pos {:star [42 9]}} (* ^{:go/pos {:name-pos [42 10]}} aGroup) :go/pos {:name-pos [42 7]}} g]
+  ^{:go/pos {:for [43 2] :lbrace [43 30] :range [43 14] :rbrace [47 2] :tok-pos [43 11]}} (range [^{:go/pos {:name-pos [43 6]}} _ ^{:go/pos {:name-pos [43 9]}} t ^{:go/pos {:dot [43 21] :name-pos [43 22]}} (.-members ^{:go/pos {:name-pos [43 20]}} g)]
+    ^{:go/pos {:if [44 3] :lbrace [44 23] :rbrace [46 3]}} (when ^{:go/pos {:op-pos [44 14]}} (and ^{:go/pos {:dot [44 7] :name-pos [44 8]}} (.-ready ^{:go/pos {:name-pos [44 6]}} t) ^{:go/pos {:dot [44 18] :name-pos [44 19]}} (.-err ^{:go/pos {:name-pos [44 17]}} t))
+      ^{:go/apos {1 [45 11]} :go/pos {:return [45 4]}} (return true)))
+
+
+  false)
+
+
+
+^{:go/pos {:doc [51 1] :tok-pos [52 1]}} (go/type ^{:go/pos {:name-pos [52 6]}} aTask "aTask is an async.execute's body waiting in the queue.\n" ^{:go/pos {:lbrace [52 19] :rbrace [59 1] :struct [52 12]}} (struct
+    ^{:tag ^{:go/pos {:star [53 8]}} (* ^{:go/pos {:name-pos [53 9]}} Op) :go/pos {:name-pos [53 2]}} o
+    ^{:tag ^{:go/pos {:lbrack [54 8]}} (slice ^{:go/pos {:name-pos [54 10]}} Val) :go/pos {:name-pos [54 2]}} fr ; the frame at the execute
+    ^{:tag ^{:go/pos {:lbrack [55 8]}} (slice ^{:go/pos {:star [55 10]}} (* ^{:go/pos {:name-pos [55 11]}} aObj)) :go/pos {:name-pos [55 2]}} deps ; the tokens it depends on
+    ^{:tag ^{:go/pos {:lbrack [56 8]}} (slice ^{:go/pos {:star [56 10]}} (* ^{:go/pos {:name-pos [56 11]}} aObj)) :go/pos {:name-pos [56 2]}} opnds ; the async values its body takes
+    ^{:tag ^{:go/pos {:star [57 8]}} (* ^{:go/pos {:name-pos [57 9]}} aObj) :go/pos {:name-pos [57 2]}} tok
+    ^{:tag ^{:go/pos {:lbrack [58 8]}} (slice ^{:go/pos {:star [58 10]}} (* ^{:go/pos {:name-pos [58 11]}} aObj)) :go/pos {:name-pos [58 2]}} vals))
+
+
+
+^{:go/pos {:doc [61 1] :tok-pos [62 1]}} (go/type ^{:go/pos {:name-pos [62 6]}} asyncFault "asyncFault is a coroutine's error: a failed cf.assert, or an await of an operand in the error state.\n" ^{:go/pos {:lbrace [62 23] :rbrace [62 24] :struct [62 17]}} (struct))
+
+^{:go/apos {5 [75 9]} :go/pos {:func [64 1] :lbrace [64 33] :rbrace [76 1] :return [75 2]}} (go/method ^{:go/pos {:name-pos [64 17]}} runnable ^{:tag ^{:go/pos {:name-pos [64 28]}} bool :go/pos {:closing [64 26] :opening [64 25] :recv-closing [64 15] :recv-opening [64 6]}} [^{:tag ^{:go/pos {:star [64 9]}} (* ^{:go/pos {:name-pos [64 10]}} aTask) :go/pos {:name-pos [64 7]}} t]
+  ^{:go/pos {:for [65 2] :lbrace [65 27] :range [65 14] :rbrace [69 2] :tok-pos [65 11]}} (range [^{:go/pos {:name-pos [65 6]}} _ ^{:go/pos {:name-pos [65 9]}} d ^{:go/pos {:dot [65 21] :name-pos [65 22]}} (.-deps ^{:go/pos {:name-pos [65 20]}} t)]
+    ^{:go/pos {:if [66 3] :lbrace [66 15] :rbrace [68 3]}} (when ^{:go/pos {:op-pos [66 6]}} (not ^{:go/pos {:dot [66 8] :name-pos [66 9]}} (.-ready ^{:go/pos {:name-pos [66 7]}} d))
+      ^{:go/apos {1 [67 11]} :go/pos {:return [67 4]}} (return false)))
+
+
+  ^{:go/pos {:for [70 2] :lbrace [70 28] :range [70 14] :rbrace [74 2] :tok-pos [70 11]}} (range [^{:go/pos {:name-pos [70 6]}} _ ^{:go/pos {:name-pos [70 9]}} d ^{:go/pos {:dot [70 21] :name-pos [70 22]}} (.-opnds ^{:go/pos {:name-pos [70 20]}} t)]
+    ^{:go/pos {:if [71 3] :lbrace [71 15] :rbrace [73 3]}} (when ^{:go/pos {:op-pos [71 6]}} (not ^{:go/pos {:dot [71 8] :name-pos [71 9]}} (.-ready ^{:go/pos {:name-pos [71 7]}} d))
+      ^{:go/apos {1 [72 11]} :go/pos {:return [72 4]}} (return false)))
+
+
+  true)
+
+
+^{:go/apos {5 [86 9]} :go/pos {:func [78 1] :lbrace [78 29] :rbrace [87 1] :return [86 2]}} (go/func ^{:go/pos {:name-pos [78 6]}} asyncReady ^{:tag ^{:go/pos {:name-pos [78 24]}} bool :go/pos {:closing [78 22] :opening [78 16]}} [^{:tag ^{:go/pos {:name-pos [78 19]}} Val :go/pos {:name-pos [78 17]}} v]
+  ^{:go/pos {:guard-dot [79 17] :guard-lparen [79 18] :guard-rparen [79 23] :guard-tok [79 11] :lbrace [79 25] :rbrace [84 2] :switch [79 2]}} (type-switch [^{:go/pos {:name-pos [79 9]}} x ^{:go/pos {:dot [79 15] :name-pos [79 16]}} (.-R ^{:go/pos {:name-pos [79 14]}} v)]
+    ^{:go/pos {:case [80 2] :colon [80 12]}} (case [^{:go/pos {:star [80 7]}} (* ^{:go/pos {:name-pos [80 8]}} aObj)]
+      ^{:go/pos {:return [81 3]}} (return ^{:go/pos {:dot [81 11] :name-pos [81 12]}} (.-ready ^{:go/pos {:name-pos [81 10]}} x)))
+    ^{:go/pos {:case [82 2] :colon [82 14]}} (case [^{:go/pos {:star [82 7]}} (* ^{:go/pos {:name-pos [82 8]}} aGroup)]
+      ^{:go/pos {:return [83 3]}} (return ^{:go/pos {:dot [83 11] :lparen [83 17] :name-pos [83 12] :rparen [83 18]}} (.ready ^{:go/pos {:name-pos [83 10]}} x))))
+
+  ^{:go/apos {1 [85 7]} :go/pos {:lparen [85 6] :rparen [85 43]}} (^{:go/pos {:name-pos [85 2]}} fail "async: not a token, value or group")
+  false)
+
+
+^{:go/apos {4 [96 9]} :go/pos {:func [89 1] :lbrace [89 27] :rbrace [97 1] :return [96 2]}} (go/func ^{:go/pos {:name-pos [89 6]}} asyncErr ^{:tag ^{:go/pos {:name-pos [89 22]}} bool :go/pos {:closing [89 20] :opening [89 14]}} [^{:tag ^{:go/pos {:name-pos [89 17]}} Val :go/pos {:name-pos [89 15]}} v]
+  ^{:go/pos {:guard-dot [90 17] :guard-lparen [90 18] :guard-rparen [90 23] :guard-tok [90 11] :lbrace [90 25] :rbrace [95 2] :switch [90 2]}} (type-switch [^{:go/pos {:name-pos [90 9]}} x ^{:go/pos {:dot [90 15] :name-pos [90 16]}} (.-R ^{:go/pos {:name-pos [90 14]}} v)]
+    ^{:go/pos {:case [91 2] :colon [91 12]}} (case [^{:go/pos {:star [91 7]}} (* ^{:go/pos {:name-pos [91 8]}} aObj)]
+      ^{:go/pos {:return [92 3]}} (return ^{:go/pos {:dot [92 11] :name-pos [92 12]}} (.-err ^{:go/pos {:name-pos [92 10]}} x)))
+    ^{:go/pos {:case [93 2] :colon [93 14]}} (case [^{:go/pos {:star [93 7]}} (* ^{:go/pos {:name-pos [93 8]}} aGroup)]
+      ^{:go/pos {:return [94 3]}} (return ^{:go/pos {:dot [94 11] :lparen [94 15] :name-pos [94 12] :rparen [94 16]}} (.err ^{:go/pos {:name-pos [94 10]}} x))))
+
+  false)
+
+
+
+^{:go/pos {:doc [99 1] :func [100 1] :lbrace [100 46] :rbrace [119 1]}} (go/method ^{:go/pos {:name-pos [100 19]}} waitFor "waitFor runs the queue's tasks until `ready` holds (DECISION 633-N4 (c)); the control --async-no-wait goes on at once.\n" ^{:go/pos {:closing [100 44] :opening [100 26] :recv-closing [100 17] :recv-opening [100 6]}} [^{:tag ^{:go/pos {:star [100 9]}} (* ^{:go/pos {:name-pos [100 10]}} Machine) :go/pos {:name-pos [100 7]}} m ^{:tag ^{:go/pos {:func [100 33]}} (func ^{:go/pos {:closing [100 38] :opening [100 37]}} [] [^{:go/pos {:name-pos [100 40]}} bool]) :go/pos {:name-pos [100 27]}} ready]
+  ^{:go/pos {:for [101 2] :lbrace [101 15] :rbrace [118 2]}} (while ^{:go/pos {:op-pos [101 6]}} (not ^{:go/pos {:lparen [101 12] :rparen [101 13]}} (^{:go/pos {:name-pos [101 7]}} ready))
+    ^{:go/pos {:if [102 3] :lbrace [102 25] :rbrace [104 3]}} (when ^{:go/pos {:dot [102 12] :name-pos [102 13]}} (.-AsyncNoWait ^{:go/pos {:dot [102 7] :name-pos [102 8]}} (.-Opts ^{:go/pos {:name-pos [102 6]}} m))
+      ^{:go/pos {:return [103 4]}} (return))
+
+    (let ^{:go/apos {1 [105 8]}} [^{:go/pos {:name-pos [105 3] :tok-pos [105 5]}} i -1]
+      ^{:go/pos {:for [106 3] :lbrace [106 26] :range [106 15] :rbrace [111 3] :tok-pos [106 12]}} (range [^{:go/pos {:name-pos [106 7]}} k ^{:go/pos {:name-pos [106 10]}} t ^{:go/pos {:dot [106 22] :name-pos [106 23]}} (.-aq ^{:go/pos {:name-pos [106 21]}} m)]
+        ^{:go/pos {:if [107 4] :lbrace [107 20] :rbrace [110 4]}} (when ^{:go/pos {:dot [107 8] :lparen [107 17] :name-pos [107 9] :rparen [107 18]}} (.runnable ^{:go/pos {:name-pos [107 7]}} t)
+          ^{:go/pos {:tok-pos [108 7]}} (set! ^{:go/pos {:name-pos [108 5]}} i ^{:go/pos {:name-pos [108 9]}} k)
+          ^{:go/pos {:tok-pos [109 5]}} (break)))
+
+
+      ^{:go/pos {:if [112 3] :lbrace [112 12] :rbrace [114 3]}} (when ^{:go/apos {2 [112 10]} :go/pos {:op-pos [112 8]}} (< ^{:go/pos {:name-pos [112 6]}} i 0)
+        ^{:go/apos {1 [113 9]} :go/pos {:lparen [113 8] :rparen [113 73]}} (^{:go/pos {:name-pos [113 4]}} fail "async: an await that no queued task makes available (deadlock)"))
+
+      (let [^{:go/pos {:name-pos [115 3] :tok-pos [115 5]}} t ^{:go/pos {:lbrack [115 12] :rbrack [115 14]}} (aget ^{:go/pos {:dot [115 9] :name-pos [115 10]}} (.-aq ^{:go/pos {:name-pos [115 8]}} m) ^{:go/pos {:name-pos [115 13]}} i)]
+        ^{:go/pos {:tok-pos [116 8]}} (set! ^{:go/pos {:dot [116 4] :name-pos [116 5]}} (.-aq ^{:go/pos {:name-pos [116 3]}} m) ^{:go/pos {:ellipsis [116 39] :lparen [116 16] :rparen [116 42]}} (^{:go/pos {:name-pos [116 10]}} append ^{:go/pos {:lbrack [116 21] :rbrack [116 26]}} (subslice ^{:go/pos {:dot [116 18] :name-pos [116 19]}} (.-aq ^{:go/pos {:name-pos [116 17]}} m) _ ^{:go/pos {:name-pos [116 23]}} i ^{:go/pos {:name-pos [116 25]}} i) (spread ^{:go/pos {:lbrack [116 33] :rbrack [116 38]}} (subslice ^{:go/pos {:dot [116 30] :name-pos [116 31]}} (.-aq ^{:go/pos {:name-pos [116 29]}} m) ^{:go/apos {2 [116 36]} :go/pos {:op-pos [116 35]}} (+ ^{:go/pos {:name-pos [116 34]}} i 1)))))
+        ^{:go/pos {:dot [117 4] :lparen [117 12] :name-pos [117 5] :rparen [117 14]}} (.runTask ^{:go/pos {:name-pos [117 3]}} m ^{:go/pos {:name-pos [117 13]}} t)))))
+
+
+
+
+^{:go/pos {:doc [121 1] :func [122 1] :lbrace [122 52] :rbrace [136 1] :return [135 2]}} (go/method ^{:go/pos {:name-pos [122 19]}} coroutine "coroutine runs `body` as a coroutine's: true when it ended, false when it set its results to the error state.\n" ^{:go/pos {:closing [122 40] :opening [122 28] :recv-closing [122 17] :recv-opening [122 6]}} [^{:tag ^{:go/pos {:star [122 9]}} (* ^{:go/pos {:name-pos [122 10]}} Machine) :go/pos {:name-pos [122 7]}} m ^{:tag ^{:go/pos {:func [122 34]}} (func ^{:go/pos {:closing [122 39] :opening [122 38]}} []) :go/pos {:name-pos [122 29]}} body] :results ^{:go/pos {:closing [122 50] :opening [122 42]}} [^{:tag ^{:go/pos {:name-pos [122 46]}} bool :go/pos {:name-pos [122 43]}} ok]
+  ^{:go/apos {5 [135 9]}} (let [^{:go/pos {:name-pos [123 2] :tok-pos [123 8]}} saved ^{:go/pos {:dot [123 12] :name-pos [123 13]}} (.-coro ^{:go/pos {:name-pos [123 11]}} m)]
+    ^{:go/apos {2 [124 11]} :go/pos {:tok-pos [124 9]}} (set! ^{:go/pos {:dot [124 3] :name-pos [124 4]}} (.-coro ^{:go/pos {:name-pos [124 2]}} m) 1)
+    ^{:go/pos {:defer [125 2]}} (defer ^{:go/pos {:lparen [133 3] :rparen [133 4]}} (^{:go/pos {:func [125 8] :lbrace [125 15] :rbrace [133 2]}} (fn ^{:go/pos {:closing [125 13] :opening [125 12]}} []
+          ^{:go/pos {:tok-pos [126 10]}} (set! ^{:go/pos {:dot [126 4] :name-pos [126 5]}} (.-coro ^{:go/pos {:name-pos [126 3]}} m) ^{:go/pos {:name-pos [126 12]}} saved)
+          ^{:go/pos {:if [127 3] :lbrace [127 31] :rbrace [132 3]}} (when [^{:go/pos {:name-pos [127 6] :tok-pos [127 8]}} r ^{:go/pos {:lparen [127 18] :rparen [127 19]}} (^{:go/pos {:name-pos [127 11]}} recover)] ^{:go/apos {2 [127 27]} :go/pos {:op-pos [127 24]}} (!= ^{:go/pos {:name-pos [127 22]}} r nil)
+            ^{:go/pos {:if [128 4] :lbrace [128 36] :rbrace [130 4]}} (when [^{:go/pos {:tok-pos [128 13]}} (values ^{:go/pos {:name-pos [128 7]}} _ ^{:go/pos {:name-pos [128 10]}} is) ^{:go/pos {:dot [128 17] :lparen [128 18] :rparen [128 29]}} (assert ^{:go/pos {:name-pos [128 19]}} asyncFault ^{:go/pos {:name-pos [128 16]}} r)] ^{:go/pos {:op-pos [128 32]}} (not ^{:go/pos {:name-pos [128 33]}} is)
+              ^{:go/pos {:lparen [129 10] :rparen [129 12]}} (^{:go/pos {:name-pos [129 5]}} panic ^{:go/pos {:name-pos [129 11]}} r))
+
+            ^{:go/apos {2 [131 9]} :go/pos {:tok-pos [131 7]}} (set! ^{:go/pos {:name-pos [131 4]}} ok false)))))
+
+
+    ^{:go/pos {:lparen [134 6] :rparen [134 7]}} (^{:go/pos {:name-pos [134 2]}} body)
+    true))
+
+
+^{:go/pos {:func [138 1] :lbrace [138 37] :rbrace [163 1]}} (go/method ^{:go/pos {:name-pos [138 19]}} runTask ^{:go/pos {:closing [138 35] :opening [138 26] :recv-closing [138 17] :recv-opening [138 6]}} [^{:tag ^{:go/pos {:star [138 9]}} (* ^{:go/pos {:name-pos [138 10]}} Machine) :go/pos {:name-pos [138 7]}} m ^{:tag ^{:go/pos {:star [138 29]}} (* ^{:go/pos {:name-pos [138 30]}} aTask) :go/pos {:name-pos [138 27]}} t]
+  ^{:go/pos {:tok-pos [139 10]}} (inc! ^{:go/pos {:dot [139 3] :name-pos [139 4]}} (.-inTask ^{:go/pos {:name-pos [139 2]}} m))
+  ^{:go/pos {:defer [140 2]}} (defer ^{:go/pos {:lparen [140 29] :rparen [140 30]}} (^{:go/pos {:func [140 8] :lbrace [140 15] :rbrace [140 28]}} (fn ^{:go/pos {:closing [140 13] :opening [140 12]}} [] ^{:go/pos {:tok-pos [140 25]}} (dec! ^{:go/pos {:dot [140 18] :name-pos [140 19]}} (.-inTask ^{:go/pos {:name-pos [140 17]}} m)))))
+  (let ^{:go/apos {3 [142 12]}} [^{:tag ^{:go/pos {:lbrack [141 10]}} (slice ^{:go/pos {:name-pos [141 12]}} Val) :go/pos {:name-pos [141 6] :tok-pos [141 2]}} res (zero ^{:go/pos {:lbrack [141 10]}} (slice ^{:go/pos {:name-pos [141 12]}} Val))
+      ^{:go/pos {:name-pos [142 2] :tok-pos [142 9]}} failed false]
+    ^{:go/pos {:for [143 2] :lbrace [143 27] :range [143 14] :rbrace [145 2] :tok-pos [143 11]}} (range [^{:go/pos {:name-pos [143 6]}} _ ^{:go/pos {:name-pos [143 9]}} d ^{:go/pos {:dot [143 21] :name-pos [143 22]}} (.-deps ^{:go/pos {:name-pos [143 20]}} t)]
+      ^{:go/pos {:tok-pos [144 10]}} (set! ^{:go/pos {:name-pos [144 3]}} failed ^{:go/pos {:op-pos [144 19]}} (or ^{:go/pos {:name-pos [144 12]}} failed ^{:go/pos {:dot [144 23] :name-pos [144 24]}} (.-err ^{:go/pos {:name-pos [144 22]}} d))))
+
+    ^{:go/pos {:for [146 2] :lbrace [146 28] :range [146 14] :rbrace [148 2] :tok-pos [146 11]}} (range [^{:go/pos {:name-pos [146 6]}} _ ^{:go/pos {:name-pos [146 9]}} d ^{:go/pos {:dot [146 21] :name-pos [146 22]}} (.-opnds ^{:go/pos {:name-pos [146 20]}} t)]
+      ^{:go/pos {:tok-pos [147 10]}} (set! ^{:go/pos {:name-pos [147 3]}} failed ^{:go/pos {:op-pos [147 19]}} (or ^{:go/pos {:name-pos [147 12]}} failed ^{:go/pos {:dot [147 23] :name-pos [147 24]}} (.-err ^{:go/pos {:name-pos [147 22]}} d))))
+
+    ^{:go/pos {:if [149 2] :lbrace [149 13] :rbrace [155 2]}} (when ^{:go/pos {:op-pos [149 5]}} (not ^{:go/pos {:name-pos [149 6]}} failed)
+      (let [^{:go/pos {:name-pos [150 3] :tok-pos [150 8]}} args ^{:go/pos {:lparen [150 15] :rparen [150 35]}} (^{:go/pos {:name-pos [150 11]}} make ^{:go/pos {:lbrack [150 16]}} (slice ^{:go/pos {:name-pos [150 18]}} Val) ^{:go/pos {:lparen [150 26] :rparen [150 34]}} (^{:go/pos {:name-pos [150 23]}} len ^{:go/pos {:dot [150 28] :name-pos [150 29]}} (.-opnds ^{:go/pos {:name-pos [150 27]}} t)))]
+        ^{:go/pos {:for [151 3] :lbrace [151 29] :range [151 15] :rbrace [153 3] :tok-pos [151 12]}} (range [^{:go/pos {:name-pos [151 7]}} i ^{:go/pos {:name-pos [151 10]}} d ^{:go/pos {:dot [151 22] :name-pos [151 23]}} (.-opnds ^{:go/pos {:name-pos [151 21]}} t)]
+          ^{:go/pos {:lbrack [152 8] :rbrack [152 10] :tok-pos [152 12]}} (aset ^{:go/pos {:name-pos [152 4]}} args ^{:go/pos {:name-pos [152 9]}} i ^{:go/pos {:dot [152 15] :name-pos [152 16]}} (.-V ^{:go/pos {:name-pos [152 14]}} d)))
+
+        ^{:go/pos {:tok-pos [154 10]}} (set! ^{:go/pos {:name-pos [154 3]}} failed ^{:go/pos {:op-pos [154 12]}} (not ^{:go/pos {:dot [154 14] :lparen [154 24] :name-pos [154 15] :rparen [154 84]}} (.coroutine ^{:go/pos {:name-pos [154 13]}} m ^{:go/pos {:func [154 25] :lbrace [154 32] :rbrace [154 83]}} (fn ^{:go/pos {:closing [154 30] :opening [154 29]}} [] ^{:go/pos {:tok-pos [154 41]}} (set! (values ^{:go/pos {:name-pos [154 34]}} res ^{:go/pos {:name-pos [154 39]}} _) ^{:go/pos {:dot [154 44] :lparen [154 54] :name-pos [154 45] :rparen [154 81]}} (.runRegion ^{:go/pos {:name-pos [154 43]}} m ^{:go/pos {:dot [154 56] :name-pos [154 57]}} (.-fr ^{:go/pos {:name-pos [154 55]}} t) ^{:go/apos {2 [154 73]} :go/pos {:lbrack [154 72] :rbrack [154 74]}} (aget ^{:go/pos {:dot [154 64] :name-pos [154 65]}} (.-Regions ^{:go/pos {:dot [154 62] :name-pos [154 63]}} (.-o ^{:go/pos {:name-pos [154 61]}} t)) 0) ^{:go/pos {:name-pos [154 77]}} args))))))))
+
+    ^{:go/pos {:tok-pos [156 25]}} (set! (values ^{:go/pos {:dot [156 7] :name-pos [156 8]}} (.-ready ^{:go/pos {:dot [156 3] :name-pos [156 4]}} (.-tok ^{:go/pos {:name-pos [156 2]}} t)) ^{:go/pos {:dot [156 20] :name-pos [156 21]}} (.-err ^{:go/pos {:dot [156 16] :name-pos [156 17]}} (.-tok ^{:go/pos {:name-pos [156 15]}} t))) ^{:go/apos {1 [156 27]}} (values true ^{:go/pos {:name-pos [156 33]}} failed))
+    ^{:go/pos {:for [157 2] :lbrace [157 27] :range [157 14] :rbrace [162 2] :tok-pos [157 11]}} (range [^{:go/pos {:name-pos [157 6]}} i ^{:go/pos {:name-pos [157 9]}} v ^{:go/pos {:dot [157 21] :name-pos [157 22]}} (.-vals ^{:go/pos {:name-pos [157 20]}} t)]
+      ^{:go/pos {:tok-pos [158 18]}} (set! (values ^{:go/pos {:dot [158 4] :name-pos [158 5]}} (.-ready ^{:go/pos {:name-pos [158 3]}} v) ^{:go/pos {:dot [158 13] :name-pos [158 14]}} (.-err ^{:go/pos {:name-pos [158 12]}} v)) ^{:go/apos {1 [158 20]}} (values true ^{:go/pos {:name-pos [158 26]}} failed))
+      ^{:go/pos {:if [159 3] :lbrace [159 30] :rbrace [161 3]}} (when ^{:go/pos {:op-pos [159 14]}} (and ^{:go/pos {:op-pos [159 6]}} (not ^{:go/pos {:name-pos [159 7]}} failed) ^{:go/pos {:op-pos [159 19]}} (< ^{:go/pos {:name-pos [159 17]}} i ^{:go/pos {:lparen [159 24] :rparen [159 28]}} (^{:go/pos {:name-pos [159 21]}} len ^{:go/pos {:name-pos [159 25]}} res)))
+        ^{:go/pos {:tok-pos [160 8]}} (set! ^{:go/pos {:dot [160 5] :name-pos [160 6]}} (.-V ^{:go/pos {:name-pos [160 4]}} v) ^{:go/pos {:lbrack [160 13] :rbrack [160 15]}} (aget ^{:go/pos {:name-pos [160 10]}} res ^{:go/pos {:name-pos [160 14]}} i))))))
+
+
+
+
+
+
+^{:go/pos {:doc [165 1] :func [167 1] :lbrace [167 32] :rbrace [175 1]}} (go/method ^{:go/pos {:name-pos [167 19]}} await "await waits for an async operand; in a coroutine an operand in the error state ends it in the error state, outside it is\ncf.assert's failure.\n" ^{:go/pos {:closing [167 30] :opening [167 24] :recv-closing [167 17] :recv-opening [167 6]}} [^{:tag ^{:go/pos {:star [167 9]}} (* ^{:go/pos {:name-pos [167 10]}} Machine) :go/pos {:name-pos [167 7]}} m ^{:tag ^{:go/pos {:name-pos [167 27]}} Val :go/pos {:name-pos [167 25]}} v]
+  ^{:go/pos {:dot [168 3] :lparen [168 11] :name-pos [168 4] :rparen [168 48]}} (.waitFor ^{:go/pos {:name-pos [168 2]}} m ^{:go/pos {:func [168 12] :lbrace [168 24] :rbrace [168 47] :return [168 26]}} (fn ^{:tag ^{:go/pos {:name-pos [168 19]}} bool :go/pos {:closing [168 17] :opening [168 16]}} [] ^{:go/pos {:lparen [168 43] :rparen [168 45]}} (^{:go/pos {:name-pos [168 33]}} asyncReady ^{:go/pos {:name-pos [168 44]}} v)))
+  ^{:go/pos {:if [169 2] :lbrace [169 17] :rbrace [174 2]}} (when ^{:go/pos {:lparen [169 13] :rparen [169 15]}} (^{:go/pos {:name-pos [169 5]}} asyncErr ^{:go/pos {:name-pos [169 14]}} v)
+    ^{:go/pos {:if [170 3] :lbrace [170 17] :rbrace [172 3]}} (when ^{:go/apos {2 [170 15]} :go/pos {:op-pos [170 13]}} (> ^{:go/pos {:dot [170 7] :name-pos [170 8]}} (.-coro ^{:go/pos {:name-pos [170 6]}} m) 0)
+      ^{:go/pos {:lparen [171 9] :rparen [171 22]}} (^{:go/pos {:name-pos [171 4]}} panic ^{:go/pos {:lbrace [171 20] :rbrace [171 21]}} (lit ^{:go/pos {:name-pos [171 10]}} asyncFault)))
+
+    ^{:go/apos {2 [173 18]} :go/pos {:dot [173 4] :lparen [173 17] :name-pos [173 5] :rparen [173 59]}} (.assertFailed ^{:go/pos {:name-pos [173 3]}} m "Awaited async operand is in error state")))
+
+
+
+^{:go/pos {:func [177 1] :lbrace [177 41] :rbrace [180 1] :return [179 2]}} (go/func ^{:go/pos {:name-pos [177 6]}} isAsync ^{:tag ^{:go/pos {:name-pos [177 36]}} bool :go/pos {:closing [177 34] :opening [177 13]}} [^{:tag ^{:go/pos {:star [177 16]}} (* ^{:go/pos {:name-pos [177 17]}} Type) :go/pos {:name-pos [177 14]}} t ^{:tag ^{:go/pos {:name-pos [177 28]}} string :go/pos {:name-pos [177 23]}} kind]
+  ^{:go/pos {:tok-pos [178 4]}} (set! ^{:go/pos {:name-pos [178 2]}} t ^{:go/pos {:dot [178 7] :lparen [178 9] :name-pos [178 8] :rparen [178 10]}} (.R ^{:go/pos {:name-pos [178 6]}} t))
+  ^{:go/ops [[179 24] [179 48]] :go/pos {:op-pos [179 48]}} (and ^{:go/pos {:op-pos [179 13]}} (== ^{:go/pos {:dot [179 10] :name-pos [179 11]}} (.-K ^{:go/pos {:name-pos [179 9]}} t) ^{:go/pos {:name-pos [179 16]}} TOpaque) ^{:go/apos {2 [179 40]} :go/pos {:op-pos [179 37]}} (== ^{:go/pos {:dot [179 28] :name-pos [179 29]}} (.-Dialect ^{:go/pos {:name-pos [179 27]}} t) "async") ^{:go/pos {:lparen [179 68] :rparen [179 81]}} (^{:go/pos {:dot [179 58] :name-pos [179 59] :x-pos [179 51]}} strings/HasPrefix ^{:go/pos {:dot [179 70] :name-pos [179 71]}} (.-Data ^{:go/pos {:name-pos [179 69]}} t) ^{:go/pos {:name-pos [179 77]}} kind)))
+
+
+
+^{:go/pos {:doc [182 1] :func [183 1] :lbrace [183 62] :rbrace [197 1]}} (go/func ^{:go/pos {:name-pos [183 6]}} asyncResults "asyncResults makes an execute's or a call's results: a token or a value for each result type.\n" ^{:go/pos {:closing [183 34] :opening [183 18]}} [^{:tag ^{:go/pos {:lbrack [183 22]}} (slice ^{:go/pos {:name-pos [183 24]}} Val) :go/pos {:name-pos [183 19]}} fr ^{:tag ^{:go/pos {:star [183 31]}} (* ^{:go/pos {:name-pos [183 32]}} Op) :go/pos {:name-pos [183 29]}} o] :results ^{:go/pos {:closing [183 60] :opening [183 36]}} [^{:tag ^{:go/pos {:star [183 41]}} (* ^{:go/pos {:name-pos [183 42]}} aObj) :go/pos {:name-pos [183 37]}} tok ^{:tag ^{:go/pos {:lbrack [183 53]}} (slice ^{:go/pos {:star [183 55]}} (* ^{:go/pos {:name-pos [183 56]}} aObj)) :go/pos {:name-pos [183 48]}} vals]
+  ^{:go/pos {:for [184 2] :lbrace [184 27] :range [184 14] :rbrace [192 2] :tok-pos [184 11]}} (range [^{:go/pos {:name-pos [184 6]}} i ^{:go/pos {:name-pos [184 9]}} t ^{:go/pos {:dot [184 21] :name-pos [184 22]}} (.-OutT ^{:go/pos {:name-pos [184 20]}} o)]
+    (let [^{:go/pos {:name-pos [185 3] :tok-pos [185 5]}} x ^{:go/pos {:op-pos [185 8]}} (addr ^{:go/pos {:lbrace [185 13] :rbrace [185 14]}} (lit ^{:go/pos {:name-pos [185 9]}} aObj))]
+      ^{:go/pos {:else-lbrace [188 10] :else-rbrace [190 3] :if [186 3] :lbrace [186 40] :rbrace [188 3]}} (if ^{:go/pos {:op-pos [186 26]}} (and ^{:go/apos {2 [186 17]} :go/pos {:lparen [186 13] :rparen [186 24]}} (^{:go/pos {:name-pos [186 6]}} isAsync ^{:go/pos {:name-pos [186 14]}} t "token") ^{:go/apos {2 [186 36]} :go/pos {:op-pos [186 33]}} (== ^{:go/pos {:name-pos [186 29]}} tok nil))
+        ^{:go/pos {:tok-pos [187 8]}} (set! ^{:go/pos {:name-pos [187 4]}} tok ^{:go/pos {:name-pos [187 10]}} x)
+
+        ^{:go/pos {:tok-pos [189 9]}} (set! ^{:go/pos {:name-pos [189 4]}} vals ^{:go/pos {:lparen [189 17] :rparen [189 25]}} (^{:go/pos {:name-pos [189 11]}} append ^{:go/pos {:name-pos [189 18]}} vals ^{:go/pos {:name-pos [189 24]}} x)))
+
+      ^{:go/pos {:lbrack [191 5] :rbrack [191 14] :tok-pos [191 16]}} (aset ^{:go/pos {:name-pos [191 3]}} fr ^{:go/pos {:lbrack [191 11] :rbrack [191 13]}} (aget ^{:go/pos {:dot [191 7] :name-pos [191 8]}} (.-Res ^{:go/pos {:name-pos [191 6]}} o) ^{:go/pos {:name-pos [191 12]}} i) ^{:go/acolon {2 [191 23]} :go/apos {2 [191 22]} :go/pos {:lbrace [191 21] :rbrace [191 26]}} (lit ^{:go/pos {:name-pos [191 18]}} Val :R ^{:go/pos {:name-pos [191 25]}} x))))
+
+  ^{:go/pos {:if [193 2] :lbrace [193 16] :rbrace [195 2]}} (when ^{:go/apos {2 [193 12]} :go/pos {:op-pos [193 9]}} (== ^{:go/pos {:name-pos [193 5]}} tok nil)
+    ^{:go/pos {:tok-pos [194 7]}} (set! ^{:go/pos {:name-pos [194 3]}} tok ^{:go/pos {:op-pos [194 9]}} (addr ^{:go/pos {:lbrace [194 14] :rbrace [194 15]}} (lit ^{:go/pos {:name-pos [194 10]}} aObj))))
+
+  ^{:go/pos {:return [196 2]}} (return))
+
+
+^{:go/pos {:func [199 1] :lbrace [199 13] :rbrace [283 1]}} (go/func ^{:go/pos {:name-pos [199 6]}} init ^{:go/pos {:closing [199 11] :opening [199 10]}} []
+  ^{:go/apos {1 [200 6]} :go/pos {:lparen [200 5] :rparen [203 3]}} (^{:go/pos {:name-pos [200 2]}} reg "async.yield" ^{:go/pos {:func [200 21] :lbrace [200 60] :rbrace [203 2] :return [202 3]}} (fn ^{:tag ^{:go/pos {:name-pos [200 55]}} flow :go/pos {:closing [200 53] :opening [200 25]}} [^{:tag ^{:go/pos {:star [200 28]}} (* ^{:go/pos {:name-pos [200 29]}} Machine) :go/pos {:name-pos [200 26]}} m ^{:tag ^{:go/pos {:lbrack [200 41]}} (slice ^{:go/pos {:name-pos [200 43]}} Val) :go/pos {:name-pos [200 38]}} fr ^{:tag ^{:go/pos {:star [200 50]}} (* ^{:go/pos {:name-pos [200 51]}} Op) :go/pos {:name-pos [200 48]}} o]
+      ^{:go/pos {:tok-pos [201 11]}} (set! ^{:go/pos {:dot [201 4] :name-pos [201 5]}} (.-yield ^{:go/pos {:name-pos [201 3]}} m) ^{:go/apos {4 [201 27]} :go/pos {:dot [201 14] :lparen [201 19] :name-pos [201 15] :rparen [201 41]}} (.args ^{:go/pos {:name-pos [201 13]}} m ^{:go/pos {:name-pos [201 20]}} fr ^{:go/pos {:name-pos [201 24]}} o 0 ^{:go/pos {:lparen [201 33] :rparen [201 40]}} (^{:go/pos {:name-pos [201 30]}} len ^{:go/pos {:dot [201 35] :name-pos [201 36]}} (.-Args ^{:go/pos {:name-pos [201 34]}} o))))
+      ^{:go/pos {:name-pos [202 10]}} fYield))
+
+  ^{:go/apos {1 [204 6]} :go/pos {:lparen [204 5] :rparen [207 3]}} (^{:go/pos {:name-pos [204 2]}} reg "async.return" ^{:go/pos {:func [204 22] :lbrace [204 61] :rbrace [207 2] :return [206 3]}} (fn ^{:tag ^{:go/pos {:name-pos [204 56]}} flow :go/pos {:closing [204 54] :opening [204 26]}} [^{:tag ^{:go/pos {:star [204 29]}} (* ^{:go/pos {:name-pos [204 30]}} Machine) :go/pos {:name-pos [204 27]}} m ^{:tag ^{:go/pos {:lbrack [204 42]}} (slice ^{:go/pos {:name-pos [204 44]}} Val) :go/pos {:name-pos [204 39]}} fr ^{:tag ^{:go/pos {:star [204 51]}} (* ^{:go/pos {:name-pos [204 52]}} Op) :go/pos {:name-pos [204 49]}} o]
+      ^{:go/pos {:tok-pos [205 9]}} (set! ^{:go/pos {:dot [205 4] :name-pos [205 5]}} (.-ret ^{:go/pos {:name-pos [205 3]}} m) ^{:go/apos {4 [205 25]} :go/pos {:dot [205 12] :lparen [205 17] :name-pos [205 13] :rparen [205 39]}} (.args ^{:go/pos {:name-pos [205 11]}} m ^{:go/pos {:name-pos [205 18]}} fr ^{:go/pos {:name-pos [205 22]}} o 0 ^{:go/pos {:lparen [205 31] :rparen [205 38]}} (^{:go/pos {:name-pos [205 28]}} len ^{:go/pos {:dot [205 33] :name-pos [205 34]}} (.-Args ^{:go/pos {:name-pos [205 32]}} o))))
+      ^{:go/pos {:name-pos [206 10]}} fReturn))
+
+  ^{:go/apos {1 [208 6]} :go/pos {:lparen [208 5] :rparen [222 3]}} (^{:go/pos {:name-pos [208 2]}} reg "async.execute" ^{:go/pos {:func [208 23] :lbrace [208 62] :rbrace [222 2] :return [221 3]}} (fn ^{:tag ^{:go/pos {:name-pos [208 57]}} flow :go/pos {:closing [208 55] :opening [208 27]}} [^{:tag ^{:go/pos {:star [208 30]}} (* ^{:go/pos {:name-pos [208 31]}} Machine) :go/pos {:name-pos [208 28]}} m ^{:tag ^{:go/pos {:lbrack [208 43]}} (slice ^{:go/pos {:name-pos [208 45]}} Val) :go/pos {:name-pos [208 40]}} fr ^{:tag ^{:go/pos {:star [208 52]}} (* ^{:go/pos {:name-pos [208 53]}} Op) :go/pos {:name-pos [208 50]}} o]
+      (let [^{:go/pos {:tok-pos [209 10]}} (values ^{:go/pos {:name-pos [209 3]}} d0 ^{:go/pos {:name-pos [209 7]}} d1) ^{:go/apos {2 [209 24]} :go/pos {:lparen [209 20] :rparen [209 25]}} (^{:go/pos {:name-pos [209 13]}} segment ^{:go/pos {:name-pos [209 21]}} o 0)
+          ^{:go/pos {:tok-pos [210 10]}} (values ^{:go/pos {:name-pos [210 3]}} b0 ^{:go/pos {:name-pos [210 7]}} b1) ^{:go/apos {2 [210 24]} :go/pos {:lparen [210 20] :rparen [210 25]}} (^{:go/pos {:name-pos [210 13]}} segment ^{:go/pos {:name-pos [210 21]}} o 1)
+          ^{:go/pos {:name-pos [211 3] :tok-pos [211 5]}} t ^{:go/pos {:op-pos [211 8]}} (addr ^{:go/acolon {2 [211 16]} :go/apos {2 [211 15]} :go/pos {:lbrace [211 14] :rbrace [211 19]}} (lit ^{:go/pos {:name-pos [211 9]}} aTask :o ^{:go/pos {:name-pos [211 18]}} o))]
+        ^{:go/pos {:for [212 3] :lbrace [212 35] :range [212 15] :rbrace [214 3] :tok-pos [212 12]}} (range [^{:go/pos {:name-pos [212 7]}} _ ^{:go/pos {:name-pos [212 10]}} a ^{:go/pos {:lbrack [212 27] :rbrack [212 33]}} (subslice ^{:go/pos {:dot [212 22] :name-pos [212 23]}} (.-Args ^{:go/pos {:name-pos [212 21]}} o) ^{:go/pos {:name-pos [212 28]}} d0 ^{:go/pos {:name-pos [212 31]}} d1)]
+          ^{:go/pos {:tok-pos [213 11]}} (set! ^{:go/pos {:dot [213 5] :name-pos [213 6]}} (.-deps ^{:go/pos {:name-pos [213 4]}} t) ^{:go/pos {:lparen [213 19] :rparen [213 43]}} (^{:go/pos {:name-pos [213 13]}} append ^{:go/pos {:dot [213 21] :name-pos [213 22]}} (.-deps ^{:go/pos {:name-pos [213 20]}} t) ^{:go/pos {:dot [213 35] :lparen [213 36] :rparen [213 42]}} (assert ^{:go/pos {:star [213 37]}} (* ^{:go/pos {:name-pos [213 38]}} aObj) ^{:go/pos {:dot [213 33] :name-pos [213 34]}} (.-R ^{:go/pos {:lbrack [213 30] :rbrack [213 32]}} (aget ^{:go/pos {:name-pos [213 28]}} fr ^{:go/pos {:name-pos [213 31]}} a))))))
+
+        ^{:go/pos {:for [215 3] :lbrace [215 35] :range [215 15] :rbrace [217 3] :tok-pos [215 12]}} (range [^{:go/pos {:name-pos [215 7]}} _ ^{:go/pos {:name-pos [215 10]}} a ^{:go/pos {:lbrack [215 27] :rbrack [215 33]}} (subslice ^{:go/pos {:dot [215 22] :name-pos [215 23]}} (.-Args ^{:go/pos {:name-pos [215 21]}} o) ^{:go/pos {:name-pos [215 28]}} b0 ^{:go/pos {:name-pos [215 31]}} b1)]
+          ^{:go/pos {:tok-pos [216 12]}} (set! ^{:go/pos {:dot [216 5] :name-pos [216 6]}} (.-opnds ^{:go/pos {:name-pos [216 4]}} t) ^{:go/pos {:lparen [216 20] :rparen [216 45]}} (^{:go/pos {:name-pos [216 14]}} append ^{:go/pos {:dot [216 22] :name-pos [216 23]}} (.-opnds ^{:go/pos {:name-pos [216 21]}} t) ^{:go/pos {:dot [216 37] :lparen [216 38] :rparen [216 44]}} (assert ^{:go/pos {:star [216 39]}} (* ^{:go/pos {:name-pos [216 40]}} aObj) ^{:go/pos {:dot [216 35] :name-pos [216 36]}} (.-R ^{:go/pos {:lbrack [216 32] :rbrack [216 34]}} (aget ^{:go/pos {:name-pos [216 30]}} fr ^{:go/pos {:name-pos [216 33]}} a))))))
+
+        ^{:go/pos {:tok-pos [218 17]}} (set! (values ^{:go/pos {:dot [218 4] :name-pos [218 5]}} (.-tok ^{:go/pos {:name-pos [218 3]}} t) ^{:go/pos {:dot [218 11] :name-pos [218 12]}} (.-vals ^{:go/pos {:name-pos [218 10]}} t)) ^{:go/pos {:lparen [218 31] :rparen [218 37]}} (^{:go/pos {:name-pos [218 19]}} asyncResults ^{:go/pos {:name-pos [218 32]}} fr ^{:go/pos {:name-pos [218 36]}} o))
+        ^{:go/pos {:tok-pos [219 8]}} (set! ^{:go/pos {:dot [219 4] :name-pos [219 5]}} (.-fr ^{:go/pos {:name-pos [219 3]}} t) ^{:go/pos {:ellipsis [219 31] :lparen [219 16] :rparen [219 34]}} (^{:go/pos {:name-pos [219 10]}} append ^{:go/apos {2 [219 23]} :go/pos {:lparen [219 22] :rparen [219 26]}} (conv ^{:go/pos {:lbrack [219 17]}} (slice ^{:go/pos {:name-pos [219 19]}} Val) nil) (spread ^{:go/pos {:name-pos [219 29]}} fr)))
+        ^{:go/pos {:tok-pos [220 8]}} (set! ^{:go/pos {:dot [220 4] :name-pos [220 5]}} (.-aq ^{:go/pos {:name-pos [220 3]}} m) ^{:go/pos {:lparen [220 16] :rparen [220 24]}} (^{:go/pos {:name-pos [220 10]}} append ^{:go/pos {:dot [220 18] :name-pos [220 19]}} (.-aq ^{:go/pos {:name-pos [220 17]}} m) ^{:go/pos {:name-pos [220 23]}} t))
+        ^{:go/pos {:name-pos [221 10]}} fNext)))
+
+  ^{:go/apos {1 [223 6]} :go/pos {:lparen [223 5] :rparen [240 3]}} (^{:go/pos {:name-pos [223 2]}} reg "async.call" ^{:go/pos {:func [223 20] :lbrace [223 59] :rbrace [240 2] :return [239 3]}} (fn ^{:tag ^{:go/pos {:name-pos [223 54]}} flow :go/pos {:closing [223 52] :opening [223 24]}} [^{:tag ^{:go/pos {:star [223 27]}} (* ^{:go/pos {:name-pos [223 28]}} Machine) :go/pos {:name-pos [223 25]}} m ^{:tag ^{:go/pos {:lbrack [223 40]}} (slice ^{:go/pos {:name-pos [223 42]}} Val) :go/pos {:name-pos [223 37]}} fr ^{:tag ^{:go/pos {:star [223 49]}} (* ^{:go/pos {:name-pos [223 50]}} Op) :go/pos {:name-pos [223 47]}} o]
+      (let [^{:go/pos {:name-pos [224 3] :tok-pos [224 10]}} callee ^{:go/apos {2 [224 21]} :go/pos {:lparen [224 17] :rparen [224 29]}} (^{:go/pos {:name-pos [224 13]}} attr ^{:go/pos {:name-pos [224 18]}} o "callee")
+          ^{:go/pos {:name-pos [225 3] :tok-pos [225 5]}} f ^{:go/pos {:lbrack [225 15] :rbrack [225 47]}} (aget ^{:go/pos {:dot [225 9] :name-pos [225 10]}} (.-Funcs ^{:go/pos {:name-pos [225 8]}} m) ^{:go/pos {:lbrack [225 27] :rbrack [225 46]}} (aget ^{:go/pos {:dot [225 22] :name-pos [225 23]}} (.-Syms ^{:go/pos {:name-pos [225 16]}} callee) ^{:go/apos {2 [225 45]} :go/pos {:op-pos [225 44]}} (- ^{:go/pos {:lparen [225 31] :rparen [225 43]}} (^{:go/pos {:name-pos [225 28]}} len ^{:go/pos {:dot [225 38] :name-pos [225 39]}} (.-Syms ^{:go/pos {:name-pos [225 32]}} callee)) 1)))]
+        ^{:go/pos {:if [226 3] :lbrace [226 15] :rbrace [228 3]}} (when ^{:go/apos {2 [226 11]} :go/pos {:op-pos [226 8]}} (== ^{:go/pos {:name-pos [226 6]}} f nil)
+          ^{:go/apos {1 [227 9]} :go/pos {:lparen [227 8] :rparen [227 66]}} (^{:go/pos {:name-pos [227 4]}} fail "async.call to an undefined function @%s" ^{:go/apos {2 [227 64]} :go/pos {:lbrack [227 63] :rbrack [227 65]}} (aget ^{:go/pos {:dot [227 58] :name-pos [227 59]}} (.-Syms ^{:go/pos {:name-pos [227 52]}} callee) 0)))
+
+        (let [^{:go/pos {:tok-pos [229 13]}} (values ^{:go/pos {:name-pos [229 3]}} tok ^{:go/pos {:name-pos [229 8]}} vals) ^{:go/pos {:lparen [229 28] :rparen [229 34]}} (^{:go/pos {:name-pos [229 16]}} asyncResults ^{:go/pos {:name-pos [229 29]}} fr ^{:go/pos {:name-pos [229 33]}} o)
+            ^{:tag ^{:go/pos {:lbrack [230 11]}} (slice ^{:go/pos {:name-pos [230 13]}} Val) :go/pos {:name-pos [230 7] :tok-pos [230 3]}} res (zero ^{:go/pos {:lbrack [230 11]}} (slice ^{:go/pos {:name-pos [230 13]}} Val))
+            ^{:go/pos {:name-pos [231 3] :tok-pos [231 6]}} ok ^{:go/pos {:dot [231 10] :lparen [231 20] :name-pos [231 11] :rparen [231 78]}} (.coroutine ^{:go/pos {:name-pos [231 9]}} m ^{:go/pos {:func [231 21] :lbrace [231 28] :rbrace [231 77]}} (fn ^{:go/pos {:closing [231 26] :opening [231 25]}} [] ^{:go/pos {:tok-pos [231 34]}} (set! ^{:go/pos {:name-pos [231 30]}} res ^{:go/pos {:dot [231 37] :lparen [231 42] :name-pos [231 38] :rparen [231 75]}} (.call ^{:go/pos {:name-pos [231 36]}} m ^{:go/pos {:name-pos [231 43]}} f ^{:go/apos {4 [231 60]} :go/pos {:dot [231 47] :lparen [231 52] :name-pos [231 48] :rparen [231 74]}} (.args ^{:go/pos {:name-pos [231 46]}} m ^{:go/pos {:name-pos [231 53]}} fr ^{:go/pos {:name-pos [231 57]}} o 0 ^{:go/pos {:lparen [231 66] :rparen [231 73]}} (^{:go/pos {:name-pos [231 63]}} len ^{:go/pos {:dot [231 68] :name-pos [231 69]}} (.-Args ^{:go/pos {:name-pos [231 67]}} o)))))))]
+          ^{:go/pos {:tok-pos [232 22]}} (set! (values ^{:go/pos {:dot [232 6] :name-pos [232 7]}} (.-ready ^{:go/pos {:name-pos [232 3]}} tok) ^{:go/pos {:dot [232 17] :name-pos [232 18]}} (.-err ^{:go/pos {:name-pos [232 14]}} tok)) ^{:go/apos {1 [232 24]}} (values true ^{:go/pos {:op-pos [232 30]}} (not ^{:go/pos {:name-pos [232 31]}} ok)))
+          ^{:go/pos {:for [233 3] :lbrace [233 26] :range [233 15] :rbrace [238 3] :tok-pos [233 12]}} (range [^{:go/pos {:name-pos [233 7]}} i ^{:go/pos {:name-pos [233 10]}} v ^{:go/pos {:name-pos [233 21]}} vals]
+            ^{:go/pos {:tok-pos [234 19]}} (set! (values ^{:go/pos {:dot [234 5] :name-pos [234 6]}} (.-ready ^{:go/pos {:name-pos [234 4]}} v) ^{:go/pos {:dot [234 14] :name-pos [234 15]}} (.-err ^{:go/pos {:name-pos [234 13]}} v)) ^{:go/apos {1 [234 21]}} (values true ^{:go/pos {:op-pos [234 27]}} (not ^{:go/pos {:name-pos [234 28]}} ok)))
+            ^{:go/pos {:if [235 4] :lbrace [235 26] :rbrace [237 4]}} (when ^{:go/pos {:op-pos [235 10]}} (and ^{:go/pos {:name-pos [235 7]}} ok ^{:go/pos {:op-pos [235 15]}} (< ^{:go/pos {:name-pos [235 13]}} i ^{:go/pos {:lparen [235 20] :rparen [235 24]}} (^{:go/pos {:name-pos [235 17]}} len ^{:go/pos {:name-pos [235 21]}} res)))
+              ^{:go/pos {:tok-pos [236 9]}} (set! ^{:go/pos {:dot [236 6] :name-pos [236 7]}} (.-V ^{:go/pos {:name-pos [236 5]}} v) ^{:go/pos {:lbrack [236 14] :rbrack [236 16]}} (aget ^{:go/pos {:name-pos [236 11]}} res ^{:go/pos {:name-pos [236 15]}} i))))
+
+
+          ^{:go/pos {:name-pos [239 10]}} fNext))))
+
+  ^{:go/apos {1 [241 6]} :go/pos {:lparen [241 5] :rparen [250 3]}} (^{:go/pos {:name-pos [241 2]}} reg "async.await" ^{:go/pos {:func [241 21] :lbrace [241 60] :rbrace [250 2] :return [249 3]}} (fn ^{:tag ^{:go/pos {:name-pos [241 55]}} flow :go/pos {:closing [241 53] :opening [241 25]}} [^{:tag ^{:go/pos {:star [241 28]}} (* ^{:go/pos {:name-pos [241 29]}} Machine) :go/pos {:name-pos [241 26]}} m ^{:tag ^{:go/pos {:lbrack [241 41]}} (slice ^{:go/pos {:name-pos [241 43]}} Val) :go/pos {:name-pos [241 38]}} fr ^{:tag ^{:go/pos {:star [241 50]}} (* ^{:go/pos {:name-pos [241 51]}} Op) :go/pos {:name-pos [241 48]}} o]
+      (let [^{:go/pos {:name-pos [242 3] :tok-pos [242 5]}} v ^{:go/pos {:lbrack [242 10] :rbrack [242 20]}} (aget ^{:go/pos {:name-pos [242 8]}} fr ^{:go/apos {2 [242 18]} :go/pos {:lbrack [242 17] :rbrack [242 19]}} (aget ^{:go/pos {:dot [242 12] :name-pos [242 13]}} (.-Args ^{:go/pos {:name-pos [242 11]}} o) 0))]
+        ^{:go/pos {:dot [243 4] :lparen [243 10] :name-pos [243 5] :rparen [243 12]}} (.await ^{:go/pos {:name-pos [243 3]}} m ^{:go/pos {:name-pos [243 11]}} v)
+        ^{:go/pos {:if [244 3] :lbrace [244 21] :rbrace [248 3]}} (when ^{:go/apos {2 [244 19]} :go/pos {:op-pos [244 17]}} (> ^{:go/pos {:lparen [244 9] :rparen [244 15]}} (^{:go/pos {:name-pos [244 6]}} len ^{:go/pos {:dot [244 11] :name-pos [244 12]}} (.-Res ^{:go/pos {:name-pos [244 10]}} o)) 0)
+          ^{:go/pos {:if [245 4] :lbrace [245 32] :rbrace [247 4]}} (when [^{:go/pos {:tok-pos [245 13]}} (values ^{:go/pos {:name-pos [245 7]}} x ^{:go/pos {:name-pos [245 10]}} ok) ^{:go/pos {:dot [245 19] :lparen [245 20] :rparen [245 26]}} (assert ^{:go/pos {:star [245 21]}} (* ^{:go/pos {:name-pos [245 22]}} aObj) ^{:go/pos {:dot [245 17] :name-pos [245 18]}} (.-R ^{:go/pos {:name-pos [245 16]}} v))] ^{:go/pos {:name-pos [245 29]}} ok
+            ^{:go/pos {:lbrack [246 7] :rbrack [246 16] :tok-pos [246 18]}} (aset ^{:go/pos {:name-pos [246 5]}} fr ^{:go/apos {2 [246 14]} :go/pos {:lbrack [246 13] :rbrack [246 15]}} (aget ^{:go/pos {:dot [246 9] :name-pos [246 10]}} (.-Res ^{:go/pos {:name-pos [246 8]}} o) 0) ^{:go/pos {:dot [246 21] :name-pos [246 22]}} (.-V ^{:go/pos {:name-pos [246 20]}} x))))
+
+
+        ^{:go/pos {:name-pos [249 10]}} fNext)))
+
+  ^{:go/apos {1 [251 6]} :go/pos {:lparen [251 5] :rparen [254 3]}} (^{:go/pos {:name-pos [251 2]}} reg "async.await_all" ^{:go/pos {:func [251 25] :lbrace [251 64] :rbrace [254 2] :return [253 3]}} (fn ^{:tag ^{:go/pos {:name-pos [251 59]}} flow :go/pos {:closing [251 57] :opening [251 29]}} [^{:tag ^{:go/pos {:star [251 32]}} (* ^{:go/pos {:name-pos [251 33]}} Machine) :go/pos {:name-pos [251 30]}} m ^{:tag ^{:go/pos {:lbrack [251 45]}} (slice ^{:go/pos {:name-pos [251 47]}} Val) :go/pos {:name-pos [251 42]}} fr ^{:tag ^{:go/pos {:star [251 54]}} (* ^{:go/pos {:name-pos [251 55]}} Op) :go/pos {:name-pos [251 52]}} o]
+      ^{:go/pos {:dot [252 4] :lparen [252 10] :name-pos [252 5] :rparen [252 24]}} (.await ^{:go/pos {:name-pos [252 3]}} m ^{:go/pos {:lbrack [252 13] :rbrack [252 23]}} (aget ^{:go/pos {:name-pos [252 11]}} fr ^{:go/apos {2 [252 21]} :go/pos {:lbrack [252 20] :rbrack [252 22]}} (aget ^{:go/pos {:dot [252 15] :name-pos [252 16]}} (.-Args ^{:go/pos {:name-pos [252 14]}} o) 0)))
+      ^{:go/pos {:name-pos [253 10]}} fNext))
+
+  ^{:go/apos {1 [255 6]} :go/pos {:lparen [255 5] :rparen [258 3]}} (^{:go/pos {:name-pos [255 2]}} reg "async.create_group" ^{:go/pos {:func [255 28] :lbrace [255 67] :rbrace [258 2] :return [257 3]}} (fn ^{:tag ^{:go/pos {:name-pos [255 62]}} flow :go/pos {:closing [255 60] :opening [255 32]}} [^{:tag ^{:go/pos {:star [255 35]}} (* ^{:go/pos {:name-pos [255 36]}} Machine) :go/pos {:name-pos [255 33]}} m ^{:tag ^{:go/pos {:lbrack [255 48]}} (slice ^{:go/pos {:name-pos [255 50]}} Val) :go/pos {:name-pos [255 45]}} fr ^{:tag ^{:go/pos {:star [255 57]}} (* ^{:go/pos {:name-pos [255 58]}} Op) :go/pos {:name-pos [255 55]}} o]
+      ^{:go/pos {:lbrack [256 5] :rbrack [256 14] :tok-pos [256 16]}} (aset ^{:go/pos {:name-pos [256 3]}} fr ^{:go/apos {2 [256 12]} :go/pos {:lbrack [256 11] :rbrack [256 13]}} (aget ^{:go/pos {:dot [256 7] :name-pos [256 8]}} (.-Res ^{:go/pos {:name-pos [256 6]}} o) 0) ^{:go/acolon {2 [256 23]} :go/apos {2 [256 22]} :go/pos {:lbrace [256 21] :rbrace [256 62]}} (lit ^{:go/pos {:name-pos [256 18]}} Val :R ^{:go/pos {:op-pos [256 25]}} (addr ^{:go/acolon {2 [256 37]} :go/apos {2 [256 33]} :go/pos {:lbrace [256 32] :rbrace [256 61]}} (lit ^{:go/pos {:name-pos [256 26]}} aGroup :size ^{:go/pos {:lparen [256 44] :rparen [256 60]}} (conv ^{:go/pos {:name-pos [256 39]}} int64 ^{:go/pos {:dot [256 58] :name-pos [256 59]}} (.-U ^{:go/pos {:lbrack [256 47] :rbrack [256 57]}} (aget ^{:go/pos {:name-pos [256 45]}} fr ^{:go/apos {2 [256 55]} :go/pos {:lbrack [256 54] :rbrack [256 56]}} (aget ^{:go/pos {:dot [256 49] :name-pos [256 50]}} (.-Args ^{:go/pos {:name-pos [256 48]}} o) 0))))))))
+      ^{:go/pos {:name-pos [257 10]}} fNext))
+
+  ^{:go/apos {1 [259 6]} :go/pos {:lparen [259 5] :rparen [268 3]}} (^{:go/pos {:name-pos [259 2]}} reg "async.add_to_group" ^{:go/pos {:func [259 28] :lbrace [259 67] :rbrace [268 2] :return [267 3]}} (fn ^{:tag ^{:go/pos {:name-pos [259 62]}} flow :go/pos {:closing [259 60] :opening [259 32]}} [^{:tag ^{:go/pos {:star [259 35]}} (* ^{:go/pos {:name-pos [259 36]}} Machine) :go/pos {:name-pos [259 33]}} m ^{:tag ^{:go/pos {:lbrack [259 48]}} (slice ^{:go/pos {:name-pos [259 50]}} Val) :go/pos {:name-pos [259 45]}} fr ^{:tag ^{:go/pos {:star [259 57]}} (* ^{:go/pos {:name-pos [259 58]}} Op) :go/pos {:name-pos [259 55]}} o]
+      (let [^{:go/pos {:tok-pos [260 8]}} (values ^{:go/pos {:name-pos [260 3]}} t ^{:go/pos {:name-pos [260 6]}} _) ^{:go/pos {:dot [260 26] :lparen [260 27] :rparen [260 33]}} (assert ^{:go/pos {:star [260 28]}} (* ^{:go/pos {:name-pos [260 29]}} aObj) ^{:go/pos {:dot [260 24] :name-pos [260 25]}} (.-R ^{:go/pos {:lbrack [260 13] :rbrack [260 23]}} (aget ^{:go/pos {:name-pos [260 11]}} fr ^{:go/apos {2 [260 21]} :go/pos {:lbrack [260 20] :rbrack [260 22]}} (aget ^{:go/pos {:dot [260 15] :name-pos [260 16]}} (.-Args ^{:go/pos {:name-pos [260 14]}} o) 0))))
+          ^{:go/pos {:tok-pos [261 8]}} (values ^{:go/pos {:name-pos [261 3]}} g ^{:go/pos {:name-pos [261 6]}} _) ^{:go/pos {:dot [261 26] :lparen [261 27] :rparen [261 35]}} (assert ^{:go/pos {:star [261 28]}} (* ^{:go/pos {:name-pos [261 29]}} aGroup) ^{:go/pos {:dot [261 24] :name-pos [261 25]}} (.-R ^{:go/pos {:lbrack [261 13] :rbrack [261 23]}} (aget ^{:go/pos {:name-pos [261 11]}} fr ^{:go/apos {2 [261 21]} :go/pos {:lbrack [261 20] :rbrack [261 22]}} (aget ^{:go/pos {:dot [261 15] :name-pos [261 16]}} (.-Args ^{:go/pos {:name-pos [261 14]}} o) 1))))]
+        ^{:go/pos {:if [262 3] :lbrace [262 27] :rbrace [264 3]}} (when ^{:go/pos {:op-pos [262 15]}} (or ^{:go/apos {2 [262 11]} :go/pos {:op-pos [262 8]}} (== ^{:go/pos {:name-pos [262 6]}} t nil) ^{:go/apos {2 [262 23]} :go/pos {:op-pos [262 20]}} (== ^{:go/pos {:name-pos [262 18]}} g nil))
+          ^{:go/apos {1 [263 9]} :go/pos {:lparen [263 8] :rparen [263 59]}} (^{:go/pos {:name-pos [263 4]}} fail "async.add_to_group: a token and a group expected"))
+
+        ^{:go/pos {:lbrack [265 5] :rbrack [265 14] :tok-pos [265 16]}} (aset ^{:go/pos {:name-pos [265 3]}} fr ^{:go/apos {2 [265 12]} :go/pos {:lbrack [265 11] :rbrack [265 13]}} (aget ^{:go/pos {:dot [265 7] :name-pos [265 8]}} (.-Res ^{:go/pos {:name-pos [265 6]}} o) 0) ^{:go/acolon {2 [265 23]} :go/apos {2 [265 22]} :go/pos {:lbrace [265 21] :rbrace [265 47]}} (lit ^{:go/pos {:name-pos [265 18]}} Val :U ^{:go/pos {:lparen [265 31] :rparen [265 46]}} (conv ^{:go/pos {:name-pos [265 25]}} uint64 ^{:go/pos {:lparen [265 35] :rparen [265 45]}} (^{:go/pos {:name-pos [265 32]}} len ^{:go/pos {:dot [265 37] :name-pos [265 38]}} (.-members ^{:go/pos {:name-pos [265 36]}} g)))))
+        ^{:go/pos {:tok-pos [266 13]}} (set! ^{:go/pos {:dot [266 4] :name-pos [266 5]}} (.-members ^{:go/pos {:name-pos [266 3]}} g) ^{:go/pos {:lparen [266 21] :rparen [266 34]}} (^{:go/pos {:name-pos [266 15]}} append ^{:go/pos {:dot [266 23] :name-pos [266 24]}} (.-members ^{:go/pos {:name-pos [266 22]}} g) ^{:go/pos {:name-pos [266 33]}} t))
+        ^{:go/pos {:name-pos [267 10]}} fNext)))
+
+  ;; the runtime's await blocks without checking the error state; is_error reads it
+  ^{:go/apos {1 [270 6]} :go/pos {:lparen [270 5] :rparen [274 3]}} (^{:go/pos {:name-pos [270 2]}} reg "async.runtime.await" ^{:go/pos {:func [270 29] :lbrace [270 68] :rbrace [274 2] :return [273 3]}} (fn ^{:tag ^{:go/pos {:name-pos [270 63]}} flow :go/pos {:closing [270 61] :opening [270 33]}} [^{:tag ^{:go/pos {:star [270 36]}} (* ^{:go/pos {:name-pos [270 37]}} Machine) :go/pos {:name-pos [270 34]}} m ^{:tag ^{:go/pos {:lbrack [270 49]}} (slice ^{:go/pos {:name-pos [270 51]}} Val) :go/pos {:name-pos [270 46]}} fr ^{:tag ^{:go/pos {:star [270 58]}} (* ^{:go/pos {:name-pos [270 59]}} Op) :go/pos {:name-pos [270 56]}} o]
+      (let [^{:go/pos {:name-pos [271 3] :tok-pos [271 5]}} v ^{:go/pos {:lbrack [271 10] :rbrack [271 20]}} (aget ^{:go/pos {:name-pos [271 8]}} fr ^{:go/apos {2 [271 18]} :go/pos {:lbrack [271 17] :rbrack [271 19]}} (aget ^{:go/pos {:dot [271 12] :name-pos [271 13]}} (.-Args ^{:go/pos {:name-pos [271 11]}} o) 0))]
+        ^{:go/pos {:dot [272 4] :lparen [272 12] :name-pos [272 5] :rparen [272 49]}} (.waitFor ^{:go/pos {:name-pos [272 3]}} m ^{:go/pos {:func [272 13] :lbrace [272 25] :rbrace [272 48] :return [272 27]}} (fn ^{:tag ^{:go/pos {:name-pos [272 20]}} bool :go/pos {:closing [272 18] :opening [272 17]}} [] ^{:go/pos {:lparen [272 44] :rparen [272 46]}} (^{:go/pos {:name-pos [272 34]}} asyncReady ^{:go/pos {:name-pos [272 45]}} v)))
+        ^{:go/pos {:name-pos [273 10]}} fNext)))
+
+  ^{:go/apos {1 [275 6]} :go/pos {:lparen [275 5] :rparen [282 3]}} (^{:go/pos {:name-pos [275 2]}} reg "async.runtime.is_error" ^{:go/pos {:func [275 32] :lbrace [275 71] :rbrace [282 2] :return [281 3]}} (fn ^{:tag ^{:go/pos {:name-pos [275 66]}} flow :go/pos {:closing [275 64] :opening [275 36]}} [^{:tag ^{:go/pos {:star [275 39]}} (* ^{:go/pos {:name-pos [275 40]}} Machine) :go/pos {:name-pos [275 37]}} m ^{:tag ^{:go/pos {:lbrack [275 52]}} (slice ^{:go/pos {:name-pos [275 54]}} Val) :go/pos {:name-pos [275 49]}} fr ^{:tag ^{:go/pos {:star [275 61]}} (* ^{:go/pos {:name-pos [275 62]}} Op) :go/pos {:name-pos [275 59]}} o]
+      ^{:go/pos {:else-lbrace [278 10] :else-rbrace [280 3] :if [276 3] :lbrace [276 30] :rbrace [278 3]}} (if ^{:go/pos {:lparen [276 14] :rparen [276 28]}} (^{:go/pos {:name-pos [276 6]}} asyncErr ^{:go/pos {:lbrack [276 17] :rbrack [276 27]}} (aget ^{:go/pos {:name-pos [276 15]}} fr ^{:go/apos {2 [276 25]} :go/pos {:lbrack [276 24] :rbrack [276 26]}} (aget ^{:go/pos {:dot [276 19] :name-pos [276 20]}} (.-Args ^{:go/pos {:name-pos [276 18]}} o) 0)))
+        ^{:go/pos {:lbrack [277 6] :rbrack [277 15] :tok-pos [277 17]}} (aset ^{:go/pos {:name-pos [277 4]}} fr ^{:go/apos {2 [277 13]} :go/pos {:lbrack [277 12] :rbrack [277 14]}} (aget ^{:go/pos {:dot [277 8] :name-pos [277 9]}} (.-Res ^{:go/pos {:name-pos [277 7]}} o) 0) ^{:go/acolon {2 [277 24]} :go/apos {2 [277 23] 3 [277 26]} :go/pos {:lbrace [277 22] :rbrace [277 27]}} (lit ^{:go/pos {:name-pos [277 19]}} Val :U 1))
+
+        ^{:go/pos {:lbrack [279 6] :rbrack [279 15] :tok-pos [279 17]}} (aset ^{:go/pos {:name-pos [279 4]}} fr ^{:go/apos {2 [279 13]} :go/pos {:lbrack [279 12] :rbrack [279 14]}} (aget ^{:go/pos {:dot [279 8] :name-pos [279 9]}} (.-Res ^{:go/pos {:name-pos [279 7]}} o) 0) ^{:go/acolon {2 [279 24]} :go/apos {2 [279 23] 3 [279 26]} :go/pos {:lbrace [279 22] :rbrace [279 27]}} (lit ^{:go/pos {:name-pos [279 19]}} Val :U 0)))
+
+      ^{:go/pos {:name-pos [281 10]}} fNext)))

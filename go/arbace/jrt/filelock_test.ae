@@ -1,0 +1,113 @@
+;; jrt's tests: the host's file locks under FileChannel.lock and tryLock (filelock_linux.ae; g3-jrt-1203), through
+;; HostFiles' natives as overlay/jdk/java.base/sun/nio/ch/FileChannelImpl.java calls them, held by this process and
+;; asked by another one (this test binary run again, TestHostFileLockChild).
+(in-ns 'go.arbace.jrt)
+
+(go/file "filelock_test.go"
+  :build ["//go:build linux"]
+  :imports [[exec "os/exec"] [os "os"] [filepath "path/filepath"] [strings "strings"] [syscall "syscall"]
+            [testing "testing"]])
+
+(go/func lockOpen "lockOpen is a handle of the file at path, opened read and write (created when missing).\n"
+  ^int32 [^{:tag (* testing/T)} t ^string path]
+  (let [(values fd err) (syscall/Open path (bit-or syscall/O_RDWR syscall/O_CREAT syscall/O_CLOEXEC) 0644)]
+    (when (!= err nil)
+      (.Fatalf t "open %s: %v" path err))
+    (HostFiles_Adopt0_I_String__I_native (conv int32 fd) (Str path))))
+
+(go/func lockChild
+  "lockChild is what another process says of its lock requests on path: each of \"x:pos:size\" and \"s:pos:size\" (an
+exclusive or a shared lock of [pos, pos + size), size 0 the rest of the file) a line \"true\" or \"false\" in order.\n"
+  ^string [^{:tag (* testing/T)} t ^string path ^{:tag (slice string)} reqs]
+  (let [cmd (exec/Command (aget os/Args 0) "-test.run=^TestHostFileLockChild$")]
+    (set! (.-Env cmd) (append (os/Environ) (+ "ARBACE_LOCK_CHILD=" path "|" (strings/Join reqs ","))))
+    (let [(values out err) (.Output cmd)]
+      (when (!= err nil)
+        ;; the arm64 tests run under qemu-user, which cannot start the test binary as a child
+        (when (strings/Contains (.Error err) "exec format error")
+          (.Skipf t "no second process: %v" err))
+        (.Fatalf t "child: %v: %s" err out))
+      (let [r ""]
+        (range [_ line (strings/Split (conv string out) "\n")]
+          (when (strings/HasPrefix line "lock ")
+            (set! r (+ r (subslice line 5) ","))))
+        r))))
+
+(go/func TestHostFileLockChild
+  "The other process: not a test unless TestHostFileLock runs it, and then it prints whether each lock was taken.\n"
+  [^{:tag (* testing/T)} t]
+  (let [spec (os/Getenv "ARBACE_LOCK_CHILD")]
+    (when (== spec "")
+      (return))
+    (let [parts (strings/SplitN spec "|" 2)
+          h (lockOpen t (aget parts 0))]
+      (range [_ r (strings/Split (aget parts 1) ",")]
+        (let [f (strings/Split r ":")
+              pos (parseInt64 (aget f 1))
+              size (parseInt64 (aget f 2))]
+          (when (== size 0)
+            (set! size 9223372036854775807))
+          (let [ok (HostFiles_Lock0_I_J_J_Z__Z_native h pos size (== (aget f 0) "s"))
+                said "lock false\n"]
+            (when ok
+              (set! said "lock true\n"))
+            (.WriteString os/Stdout said)))))))
+
+(go/func parseInt64 ^int64 [^string s]
+  (let [^int64 n 0]
+    (range [_ c s]
+      (set! n (+ (* n 10) (conv int64 (- c 48)))))
+    n))
+
+(go/func TestHostFileLock
+  "A lock this process holds is refused to another process (an exclusive one to every request over its range, a shared one
+to exclusive requests only), ranges apart do not conflict, a released lock is free again, and closing a second descriptor
+of the file does not release the lock (an open file description lock; the process's own would).\n"
+  [^{:tag (* testing/T)} t]
+  (let [path (filepath/Join (.TempDir t) "a.lock")
+        h (lockOpen t path)
+        h2 (lockOpen t path)]
+    ;; exclusive over the whole file
+    (when (not (HostFiles_Lock0_I_J_J_Z__Z_native h 0 9223372036854775807 false))
+      (.Fatal t "the first exclusive lock refused"))
+    (let [got (lockChild t path (lit (slice string) "x:0:0" "s:0:0" "x:50:10"))]
+      (when (!= got "false,false,false,")
+        (.Errorf t "another process under an exclusive lock: %s" got)))
+    ;; closing another descriptor of the file keeps it
+    (HostFiles_Close0_I__V_native h2)
+    (let [got (lockChild t path (lit (slice string) "x:0:0"))]
+      (when (!= got "false,")
+        (.Errorf t "after a second descriptor's close: %s" got)))
+    (HostFiles_Unlock0_I_J_J__V_native h 0 9223372036854775807)
+    (let [got (lockChild t path (lit (slice string) "x:0:0"))]
+      (when (!= got "true,")
+        (.Errorf t "after the release: %s" got)))
+    ;; a shared range and an exclusive one beside it
+    (when (not (HostFiles_Lock0_I_J_J_Z__Z_native h 0 10 true))
+      (.Fatal t "the shared lock refused"))
+    (when (not (HostFiles_Lock0_I_J_J_Z__Z_native h 20 5 false))
+      (.Fatal t "the exclusive lock beside it refused"))
+    (let [got (lockChild t path (lit (slice string) "s:0:10" "x:0:10" "s:20:5" "x:10:10" "x:25:0"))]
+      (when (!= got "true,false,false,true,true,")
+        (.Errorf t "ranges: %s" got)))
+    (HostFiles_Close0_I__V_native h)
+    (let [got (lockChild t path (lit (slice string) "x:0:0"))]
+      (when (!= got "true,")
+        (.Errorf t "after the close: %s" got)))))
+
+(go/func TestIsTerminal
+  "TestIsTerminal: java.io.Console's ttyStatus asks isatty (console_linux.ae): /dev/null is no terminal, a pseudo-terminal's master is (skipped where the host has none, qemu-user's, a box's).\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values fd err) (syscall/Open "/dev/null" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+    (when (!= err nil)
+      (.Fatalf t "open /dev/null: %v" err))
+    (when (isTerminal (conv int fd))
+      (.Errorf t "/dev/null is a terminal"))
+    (syscall/Close fd))
+  (let [(values pfd perr) (syscall/Open "/dev/ptmx" (bit-or syscall/O_RDWR syscall/O_NOCTTY syscall/O_CLOEXEC) 0)]
+    (if (!= perr nil)
+      (.Skipf t "no /dev/ptmx: %v" perr)
+      (do
+        (when (not (isTerminal (conv int pfd)))
+          (.Errorf t "a pseudo-terminal is not a terminal"))
+        (syscall/Close pfd)))))

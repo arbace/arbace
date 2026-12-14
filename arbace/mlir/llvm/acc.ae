@@ -1,0 +1,226 @@
+(ns arbace.mlir.llvm.acc
+  "The OpenACC dialect's translation to LLVM IR (queue 633, track Q5; doc/mlir/TRANSLATE.md, \"Q5: offloading\"): a port at
+  llvmorg-23.1.5 of mlir/lib/Target/LLVMIR/Dialect/OpenACC/OpenACCToLLVMIRTranslation.cpp: acc.data, acc.enter_data,
+  acc.exit_data and acc.update as the offloading runtime's __tgt_target_data_{begin,end,update}_mapper calls, built by
+  OpenMPIRBuilder's createMapperAllocas and emitMapperCall (arbace.mlir.llvm.ompb); the data clause ops nothing."
+  (:require [arbace.mlir.llvm :as l]
+            [arbace.mlir.llvm.ir :as ir :refer [fail refuse]]
+            [arbace.mlir.llvm.cfg :as cfg]
+            [arbace.mlir.llvm.debug :as dbg]
+            [arbace.mlir.llvm.ompb :as ompb]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private create-flag 0x000)
+(def ^:private device-copyin-flag 0x001)
+(def ^:private host-copyout-flag 0x002)
+(def ^:private present-flag 0x1000)
+(def ^:private delete-flag 0x008)
+(def ^:private hold-flag 0x2000)
+(def ^:private default-device -1)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The enclosing function's values: their definitions and their uses
+
+(defn- ops-of
+  "The ops of a region tree, in pre-order (textual order)."
+  [regions]
+  (mapcat (fn [r] (mapcat (fn [b] (mapcat (fn [o] (cons o (ops-of (l/op-regions o)))) (l/mlir-block-ops b)))
+                          (l/region-blocks r)))
+          regions))
+
+(defn- func-op
+  "Operation::getParentOfType<LLVM::LLVMFuncOp>: the llvm.func being converted."
+  []
+  (let [nm (:name @l/*fn*)]
+    (or (some (fn [o] (when (and (= "llvm.func" (l/op-name o)) (= nm (l/attr o :sym_name))) o))
+              (cons nil (ops-of [(list 'region (apply list 'block nil [] (:ops @l/*m*)))])))
+        (fail (str "the llvm.func " nm " not found")))))
+
+(defn- defining-op
+  "Value::getDefiningOp in the function: the op whose results include `v`, nil for a block argument."
+  [fop v]
+  (some (fn [o] (when (some #(= v %) (l/op-results o)) o)) (ops-of (l/op-regions fop))))
+
+(defn- value-loc
+  "Value::getLoc: a block argument's location, else its defining op's."
+  [fop v]
+  (if-let [o (defining-op fop v)]
+    (l/op-loc o)
+    (or (some (fn [b] (some (fn [a] (when (= v (first a)) (l/arg-loc a))) (l/mlir-block-args b)))
+              (mapcat (fn [r] (l/region-blocks r))
+                      (cons (first (l/op-regions fop)) (mapcat l/op-regions (ops-of (l/op-regions fop))))))
+        (fail (str "the value " v " not found")))))
+
+(defn- users
+  "Value::getUses' owners: the ops using `v`, the newest use first (the parser's use list: each use put at its front)."
+  [fop v]
+  (reverse (mapcat (fn [o] (repeat (count (filter #(= v %) (l/op-operands o))) o)) (ops-of (l/op-regions fop)))))
+
+(defn- var-ptr "A data clause op's varPtr (its first operand)." [o] (first (l/op-operands o)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The mapper's arrays
+
+(defn- source-location-info!
+  "createSourceLocationInfo: the ident_t of the op's location (;FILE;FUNCTION;LINE;COLUMN;;, the enclosing function's name)."
+  [o]
+  (let [loc (l/op-loc o)
+        fname (:name @l/*fn*)]
+    (if (and (seq? loc) (= 'file-loc (first loc)))
+      (let [[_ file line col] loc]
+        (ompb/ident! (ompb/srcloc-str! (str ";" file ";" fname ";" line ";" col ";;")) 0 0))
+      (refuse (str "OpenACC: an op's location " (pr-str loc) " (createSourceLocStrFromLocation's printed location)")))))
+
+(defn- mapper-allocas!
+  "OpenMPIRBuilder::createMapperAllocas at the function entry's first insertion point: [N x ptr] .offload_baseptrs and
+  .offload_ptrs, [N x i64] .offload_sizes; the builder back at its point."
+  [n]
+  (let [ip (cfg/ip) loc l/*cur-loc*
+        entry (first (:blocks @l/*fn*))
+        _ (cfg/restore-ip! [entry (cfg/first-id entry)])
+        a (list 'array n 'ptr) s (list 'array n 'i64)
+        r {:base (ompb/alloca! a ".offload_baseptrs") :ptrs (ompb/alloca! a ".offload_ptrs") :sizes (ompb/alloca! s ".offload_sizes")}]
+    (cfg/restore-ip! ip)
+    (set! l/*cur-loc* loc)
+    r))
+
+(defn- process-operands!
+  "processOperands: each pointer operand stored into the arrays at the next index (its size getSizeInBytes: the size of a
+  pointer), its flag and its name (createMappingInformation of its location) noted. `acc` an atom {:flags :names :index}."
+  [fop o vars n flag allocas acc]
+  (let [ap (list 'array n 'ptr) ai (list 'array n 'i64)]
+    (doseq [v vars]
+      (let [lv (l/value-of v)
+            _ (when-not (= 'ptr (:t lv))
+                (fail (str "'" (l/op-name o) "' op Data operand must be legalized before translation.Unsupported type")))
+            size (ompb/size-of (:t lv))
+            i (:index @acc)]
+        (ompb/store! lv (ompb/inbounds-gep2! ap (:base allocas) 0 i nil))
+        (ompb/store! lv (ompb/inbounds-gep2! ap (:ptrs allocas) 0 i nil))
+        (ompb/store! size (ompb/inbounds-gep2! ai (:sizes allocas) 0 i nil))
+        (swap! acc #(-> % (update :flags conj flag) (update :names conj (ompb/mapping-information! (value-loc fop v)))
+                        (update :index inc)))))))
+
+(defn- mapper-call!
+  "OpenMPIRBuilder::emitMapperCall: the runtime function called with the ident, the device, the operands' count, the arrays'
+  first elements, the map types and names, and no mappers."
+  [rtl ident maptypes mapnames allocas n]
+  (let [ap (list 'array n 'ptr) ai (list 'array n 'i64)
+        bp (ompb/inbounds-gep2! ap (:base allocas) 0 0 nil)
+        p (ompb/inbounds-gep2! ap (:ptrs allocas) 0 0 nil)
+        s (ompb/inbounds-gep2! ai (:sizes allocas) 0 0 nil)]
+    ;; the control's broken rule :omp: the device 0, not kDefaultDevice
+    (ompb/runtime-call! rtl [ident (ir/c-int 'i64 (if (ir/*broken* :omp) 0 default-device)) (ir/c-int 'i32 n) bp p s maptypes mapnames
+                             (ir/c-null 'ptr)]
+                        nil)))
+
+(defn- maps!
+  "createOffloadMaptypes and createOffloadMapnames of the noted flags and names (their CreateConstInBoundsGEP2_32 at 0, 0: the
+  globals)."
+  [acc]
+  [(ompb/create-offload-maptypes! (:flags @acc) ".offload_maptypes")
+   (ompb/create-offload-mapnames! (:names @acc) ".offload_mapnames")])
+
+(defn- data-operands
+  "The op's data clause operands (dataOperands, its operand segment)."
+  [o]
+  (let [seg (l/attr o :operandSegmentSizes)
+        opds (vec (l/op-operands o))]
+    (if (nil? seg)
+      opds
+      (let [names ({"acc.data" [:ifCond :async :waitOperands :dataClauseOperands]
+                    "acc.enter_data" [:ifCond :asyncOperand :waitDevnum :waitOperands :dataClauseOperands]
+                    "acc.exit_data" [:ifCond :asyncOperand :waitDevnum :waitOperands :dataClauseOperands]
+                    "acc.update" [:ifCond :asyncOperand :waitOperands :dataClauseOperands]} (l/op-name o))
+            sizes (l/dense-i32 seg)]
+        (when-not (= (count names) (count sizes)) (refuse (str "OpenACC: " (l/op-name o) "'s operand segments")))
+        (let [k (.indexOf ^java.util.List names :dataClauseOperands)
+              start (reduce + 0 (take k sizes))]
+          (subvec opds start (+ start (long (nth sizes k)))))))))
+
+(defn- dev-ptr-uses
+  "The varPtrs of the getdeviceptr operands whose result an acc.delete (`kind` \"acc.delete\") or acc.copyout uses, a use each."
+  [fop ops kind]
+  (vec (for [d ops :let [dop (defining-op fop d)] :when (and dop (= "acc.getdeviceptr" (l/op-name dop)))
+             u (users fop (first (l/op-results dop))) :when (= kind (l/op-name u))]
+         (var-ptr dop))))
+
+(defn- defined-by [fop ops kind]
+  (vec (for [d ops :let [dop (defining-op fop d)] :when (and dop (= kind (l/op-name dop)))] (var-ptr dop))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The ops
+
+(defn- convert-standalone!
+  "convertStandaloneDataOp: enter_data (create as alloc, copyin as to), exit_data (delete, copyout as from), update (the host's
+  getdeviceptr as from, update_device as to): the arrays filled, one mapper call."
+  [o]
+  (let [fop (func-op)
+        ident (source-location-info! o)
+        rtl ({"acc.enter_data" "__tgt_target_data_begin_mapper" "acc.exit_data" "__tgt_target_data_end_mapper"
+              "acc.update" "__tgt_target_data_update_mapper"} (l/op-name o))
+        _ (ompb/runtime-function! rtl)
+        ops (data-operands o)
+        n (count ops)
+        allocas (mapper-allocas! n)
+        acc (atom {:flags [] :names [] :index 0})
+        groups (case (l/op-name o)
+                 "acc.enter_data" (let [c (defined-by fop ops "acc.create") i (defined-by fop ops "acc.copyin") t (+ (count c) (count i))]
+                                    [[c t create-flag] [i t device-copyin-flag]])
+                 "acc.exit_data" (let [d (dev-ptr-uses fop ops "acc.delete") c (dev-ptr-uses fop ops "acc.copyout") t (+ (count d) (count c))]
+                                   [[d t delete-flag] [c t host-copyout-flag]])
+                 "acc.update" (let [f (defined-by fop ops "acc.getdeviceptr") t (defined-by fop ops "acc.update_device")]
+                                [[f (count f) host-copyout-flag] [t (count t) device-copyin-flag]]))]
+    (doseq [[vars t flag] groups] (process-operands! fop o vars t flag allocas acc))
+    (let [[mt mn] (maps! acc)]
+      (mapper-call! rtl ident mt mn allocas n))))
+
+(defn- convert-data!
+  "convertDataOp: the arrays filled (copyin, delete, copyout, create, present, each with the hold flag), the begin call, the
+  region's blocks (acc.data, after the function's blocks) converted with a branch to acc.end_data, there the end call."
+  [o]
+  (let [fop (func-op)
+        fnrec l/*fn*
+        ident (source-location-info! o)
+        _ (ompb/runtime-function! "__tgt_target_data_begin_mapper")
+        _ (ompb/runtime-function! "__tgt_target_data_end_mapper")
+        ops (data-operands o)
+        n (count ops)
+        allocas (mapper-allocas! n)
+        acc (atom {:flags [] :names [] :index 0})
+        copyout (dev-ptr-uses fop ops "acc.copyout")
+        deletes (dev-ptr-uses fop ops "acc.delete")
+        copyin (defined-by fop ops "acc.copyin")
+        create (defined-by fop ops "acc.create")
+        _ (when (seq (defined-by fop ops "acc.present"))
+            (refuse "OpenACC: acc.data's present operand (convertDataOp's present: the null CreateOp's varPtr)"))
+        t (+ (count copyin) (count copyout) (count create) (count deletes))]
+    (doseq [[vars flag] [[copyin (bit-or device-copyin-flag hold-flag)] [deletes delete-flag]
+                         [copyout (bit-or host-copyout-flag hold-flag)] [create (bit-or create-flag hold-flag)]]]
+      (process-operands! fop o vars t flag allocas acc))
+    (let [[mt mn] (maps! acc)
+          _ (mapper-call! "__tgt_target_data_begin_mapper" ident mt mn allocas n)
+          region (first (l/op-regions o))
+          blocks (l/region-blocks region)
+          bmap (reduce (fn [m b] (assoc m (l/mlir-block-name b) (cfg/create-block! fnrec "acc.data" nil))) {} blocks)
+          _ (cfg/emit-br! (bmap (l/mlir-block-name (first blocks))) true)
+          end (cfg/create-block! fnrec "acc.end_data" nil)]
+      (l/convert-blocks! blocks bmap
+                         (fn [b]
+                           (let [t (last (l/mlir-block-ops b))]
+                             (when (#{"acc.terminator" "acc.yield"} (l/op-name t))
+                               (binding [l/*cur-loc* (dbg/translate-loc (l/op-loc t) (:sp @fnrec))]
+                                 (cfg/emit-br! end true))))))
+      (cfg/set-ip-end! end)
+      (mapper-call! "__tgt_target_data_end_mapper" ident mt mn allocas n))))
+
+(defn convert-op!
+  [o]
+  (let [nm (l/op-name o)]
+    (case nm
+      "acc.data" (convert-data! o)
+      ("acc.enter_data" "acc.exit_data" "acc.update") (convert-standalone! o)
+      ("acc.terminator" "acc.yield") (when (seq (l/op-operands o)) (fail "unexpected OpenACC terminator with operands"))
+      ("acc.create" "acc.copyin" "acc.copyout" "acc.delete" "acc.update_device" "acc.getdeviceptr") nil
+      (refuse (str "the operation " nm)))))

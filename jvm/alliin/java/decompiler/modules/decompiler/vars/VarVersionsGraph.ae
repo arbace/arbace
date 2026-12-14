@@ -1,0 +1,175 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/vars/VarVersionsGraph.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.vars)
+
+(import '(decompiler.modules.decompiler ValidationHelper)
+        '(decompiler.modules.decompiler.decompose GenericDominatorEngine IGraph IGraphNode)
+        '(decompiler.struct.attr StructLocalVariableTableAttribute$LocalVariable)
+        '(decompiler.util.collections ListStack VBStyleCollection)
+        '(java.util ArrayDeque ArrayList Collection Comparator Deque HashMap HashSet List Map Set)
+        '(java.util.function Function))
+
+(defclass ^:public VarVersionsGraph
+  (field ^:public ^:final ^{:tag (VBStyleCollection VarVersionNode VarVersionPair)} nodes
+    (^:diamond VBStyleCollection.))
+
+  (field ^:private ^GenericDominatorEngine engine)
+
+  (method ^:public createNode ^VarVersionNode [this ^VarVersionPair ver]
+    (.createNode this ver nil))
+
+  (method ^:public createNode ^VarVersionNode [this ^VarVersionPair ver
+                                               ^StructLocalVariableTableAttribute$LocalVariable lvt]
+    (let [node (VarVersionNode. (.-var ver) (.-version ver) lvt)]
+      (.addWithKey (.-nodes this) node ver)
+      node))
+
+  (method ^:public isDominatorSet ^boolean [this ^VarVersionNode node
+                                            ^{:tag (Set VarVersionNode)} domnodes]
+    (cond
+      (== (.size domnodes) 1)
+        (.isDominator (.-engine this) node (cast IGraphNode (.next (.iterator domnodes))))
+      (.contains domnodes node) true
+      :else
+        (let [^{:tag (Set VarVersionNode)} seen (^:diamond HashSet.)
+              ^{:tag (Deque VarVersionNode)} lstNodes (^:diamond ArrayDeque.)]
+          (.add lstNodes node)
+          (while (not (.isEmpty lstNodes))
+            (let [nd (cast VarVersionNode (.pollFirst lstNodes))]
+              (when (.add seen nd)
+                (when (.isEmpty (.-predecessors nd)) (return false))
+                (for-each [^VarVersionNode pred (.-predecessors nd)]
+                  (when (and (not (.contains seen pred)) (not (.contains domnodes pred)))
+                    (.addLast lstNodes pred))))))
+          true)))
+
+  (method ^:public initDominators ^void [this]
+    (let [^:final ^{:tag (Set VarVersionNode)} roots (^:diamond HashSet.)]
+      (for-each [^VarVersionNode node (.-nodes this)]
+        (when (.isEmpty (.-predecessors node)) (.add roots node)))
+      (when ValidationHelper/VALIDATE
+        (let [^{:tag (Set VarVersionNode)} reached (VarVersionsGraph/rootReachability roots)]
+          (ValidationHelper/validateTrue (== (.size (.-nodes this)) (.size reached))
+                                         "Cyclic roots detected")
+          (when-not (== (.size (.-nodes this)) (.size reached))
+            (let [^{:tag (Set VarVersionNode)} intersection (^:diamond HashSet. (.-nodes this))]
+              (.removeAll intersection reached)
+              (let [^{:tag (Map Integer (List Integer))} varMap (^:diamond HashMap.)
+                    ^{:tag (Set VarVersionNode)} visited (^:diamond HashSet.)]
+                (for-each [^VarVersionNode node intersection]
+                  (when-not (.contains visited node)
+                    (let [^{:tag (Set VarVersionNode)} found (.findReachableNodes this node)]
+                      (.addAll visited found)
+                      (for-each [^VarVersionNode foundNode found]
+                        (.add (cast List
+                                    (.computeIfAbsent
+                                      varMap
+                                      (Integer/valueOf (.-var foundNode))
+                                      (lambda Function ^List [^Integer k] (^:diamond ArrayList.))))
+                              (Integer/valueOf (.-version foundNode)))))))
+                (for-each [^Integer var (.keySet varMap)]
+                  (.sort (cast List (.get varMap var)) (Comparator/naturalOrder))
+                  (let [pair (VarVersionPair. var
+                                              (.intValue
+                                                (cast
+                                                  Integer
+                                                  (.get (cast List (.get varMap var)) 0))))]
+                    (.add roots (cast VarVersionNode (.getWithKey (.-nodes this) pair))))))))))
+      (set!
+        (.-engine this)
+        (GenericDominatorEngine.
+          (anon IGraph []
+            (method ^:public getReversePostOrderList ^{:tag (List (? extends IGraphNode))} [this]
+              (VarVersionsGraph/getReversedPostOrder roots))
+
+            (method ^:public getRoots ^{:tag (Set (? extends IGraphNode))} [this]
+              roots))))
+      (.initialize (.-engine this))))
+
+  (method ^:private findReachableNodes ^{:tag (Set VarVersionNode)} [this ^VarVersionNode start]
+    (let [^{:tag (Set VarVersionNode)} visited (^:diamond HashSet.)
+          ^{:tag (ListStack VarVersionNode)} stack (^:diamond ListStack.)]
+      (.add stack start)
+      (while (not (.isEmpty stack))
+        (let [node (cast VarVersionNode (.pop stack))]
+          (when (.add visited node) (.addAll stack (.-successors node)))))
+      visited))
+
+  (method ^:public ^:static rootReachability ^{:tag (Set VarVersionNode)} [^{:tag (Set VarVersionNode)} roots]
+    (let [^{:tag (Set VarVersionNode)} visited (^:diamond HashSet.)
+          ^{:tag (ListStack VarVersionNode)} stack (^:diamond ListStack. roots)]
+      (while (not (.isEmpty stack))
+        (let [node (cast VarVersionNode (.pop stack))]
+          (when (.add visited node) (.addAll stack (.-successors node)))))
+      visited))
+
+  (method ^:public areVarsAnalogous ^boolean [this ^int varBase ^int varCheck]
+    (let [^{:tag (Deque VarVersionNode)} stack (^:diamond ArrayDeque.)
+          ^{:tag (Set VarVersionNode)} visited (^:diamond HashSet.)
+          start (cast VarVersionNode (.getWithKey (.-nodes this) (VarVersionPair. varBase 1)))]
+      (.add stack start)
+      (while (not (.isEmpty stack))
+        (let [node (cast VarVersionNode (.removeFirst stack))]
+          (ValidationHelper/validateTrue
+            (and (nil? (.-phantomParentNode node)) (nil? (.-phantomNode node)))
+            "`areVarsAnalogous` should not be called after ppmm or operator assignments resugaring")
+          (when-not (.contains visited node)
+            (.add visited node)
+            (let [analog (cast VarVersionNode
+                               (.getWithKey (.-nodes this)
+                                            (VarVersionPair. varCheck (.-version node))))]
+              (when (nil? analog) (return false))
+              (when-not (== (.size (.-successors node)) (.size (.-successors analog)))
+                (return false))
+              (for-each [^VarVersionNode dest (.-successors node)]
+                (.add stack dest)
+                (let [sucAnalog (cast VarVersionNode
+                                      (.getWithKey
+                                        (.-nodes this)
+                                        (VarVersionPair. varCheck (.-version dest))))]
+                  (when (nil? sucAnalog) (return false))))))))
+      true))
+
+  (method ^:private ^:static getReversedPostOrder ^{:tag (List VarVersionNode)} [^{:tag (Collection VarVersionNode)} roots]
+    (let [^{:tag (List VarVersionNode)} lst (^:diamond ArrayList.)
+          ^{:tag (Set VarVersionNode)} setVisited (^:diamond HashSet.)
+          ^{:tag (Deque VarVersionNode)} stackNode (^:diamond ArrayDeque.)
+          ^{:tag (Deque Integer)} stackIndex (^:diamond ArrayDeque.)
+          ^{:tag (List VarVersionNode)} lstSuccs (^:diamond ArrayList.)]
+      (for-each [^VarVersionNode root roots]
+        (let [^{:tag (List VarVersionNode)} lstTemp (^:diamond ArrayList.)]
+          (VarVersionsGraph/addToReversePostOrderListIterative
+            root
+            lstTemp
+            setVisited
+            stackNode
+            stackIndex
+            lstSuccs)
+          (.addAll lst lstTemp)))
+      lst))
+
+  (method ^:private ^:static addToReversePostOrderListIterative ^void [^VarVersionNode root
+                                                                       ^{:tag (List (? super VarVersionNode))} lst
+                                                                       ^{:tag (Set (? super VarVersionNode))} setVisited
+                                                                       ^{:tag (Deque VarVersionNode)} stackNode
+                                                                       ^{:tag (Deque Integer)} stackIndex
+                                                                       ^{:tag (List VarVersionNode)} lstSuccs]
+    (.clear stackNode)
+    (.clear stackIndex)
+    (.add stackNode root)
+    (.add stackIndex (Integer/valueOf 0))
+    (while (not (.isEmpty stackNode))
+      (let [node (cast VarVersionNode (.peekLast stackNode))
+            ^:mutable index (.intValue (cast Integer (.removeLast stackIndex)))]
+        (.add setVisited node)
+        (.clear lstSuccs)
+        (.addAll lstSuccs (.-successors node))
+        (while (< index (.size lstSuccs))
+          (let [succ (cast VarVersionNode (.get lstSuccs index))]
+            (when-not (.contains setVisited succ)
+              (.add stackIndex (Integer/valueOf (unchecked-add-int index 1)))
+              (.add stackNode succ)
+              (.add stackIndex (Integer/valueOf 0))
+              (break))
+            (set! index (unchecked-inc-int index))))
+        (when (== index (.size lstSuccs)) (.add lst 0 node) (.removeLast stackNode))))))

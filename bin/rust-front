@@ -1,0 +1,1536 @@
+#!/bin/bash
+# The Rust front end's trial (doc/rust/FRONTEND-SURVEY.md, "As built: RF1-RF3 (trial, 2026-11-05)"; doc/rust/MIR.md): RF1's oracles
+# from the helper's new modes (tools/rsdump/mirdata.rs), RF2's MIR forms check, RF3's first slice (arbace.rust.back.*: code generation
+# to LLVM forms, the collector's traversal) and its judges. Light: one process per program, each under 2 GiB. Needs the helper
+# (bin/repr-rust helper) and rustc 1.99.1; evaluated from the checkout on the tools' host (ARBACE_HOST_EXE), RUSTC_BOOTSTRAP=1 set here.
+#
+#   bin/rust-front collect-check [--crates] [--ours] [NAME...]
+#                          RF7: arbace.rust.front.collect (generics, types, signatures, clauses, ADTs, impls) over the HIR of
+#                          arbace.rust.front.lower against the helper's --iface (front-oracles' NAME.iface.edn), item by item
+#                          (COLLECT_VERBOSE=1: each program's differing items; COLLECT_DUMP=DIR: our items); --ours: the pipeline;
+#                          --crates: over the crates' oracles of `crates`
+#   bin/rust-front typeck-check [--crates] [--ours] [NAME...]
+#                          RF9: arbace.rust.front.typeck's facts (each expression's type and adjustments, each binding's type and
+#                          mode) against the helper's --typeck (front-oracles' NAME.tc.edn), fact by fact (TYPECK_VERBOSE=1)
+#   bin/rust-front crates CRATE-DIR...
+#                          RF7 on ordinary crates (a Cargo registry's sources): src/lib.rs at its edition through the helper's
+#                          front oracles into .tmp/rust-front/crates/, then collect-check over the helper's crates
+#   bin/rust-front oracles [-o DIR] [--next-solver] FILE.rs...
+#                          rsdump rustc's --mir (rustc's -Zunpretty=mir text), --mir-data (the forms), --census,
+#                          --iface per file into DIR/NAME.{mir.txt,mir.edn,census.edn,iface.edn} (default
+#                          .tmp/rust-front/oracles); --next-solver: -Znext-solver=globally, into DIR/next/
+#   bin/rust-front corpus  the synthetic corpus and the samples (test/rust/synthetic, sample, eval) through oracles and again with
+#                          the next solver; the solvers' MIR compared
+#   bin/rust-front mir-check [NAME...]
+#                          RF2: each body of the oracles' MIR forms read and printed back (arbace.rust.front.mir) equal to the
+#                          oracle's text (all of .tmp/rust-front/oracles without names); a negative control must differ
+#   bin/rust-front codegen-check FILE.rs...
+#                          RF3: no_std programs (test/rust/front/*.rs: `// rf: overflow-checks` turns the checks on) through
+#                          arbace.rust.back.codegen, each function against rustc's IR after the normalizer; then the programs built from
+#                          our IR (rsi's lowering to C, gcc) against rustc's executables' exit statuses
+#   bin/rust-front coverage FILE.rs...
+#                          RF3: the mono items rustc collects (the helper's --mono-mir; COVERAGE_REDUMP=1 makes the dumps again),
+#                          each function codegen'd and judged against rustc's IR; per program NAME.coverage.edn in
+#                          .tmp/rust-front/mono/, the refusals ranked (CG_SYM=SYMBOL prints that function's two normal forms)
+#   bin/rust-front collect FILE.rs...
+#                          RF3: arbace.rust.back.collect's item set of each program against rustc's
+#   bin/rust-front run FILE.rs [-- ARG...]
+#                          RF3, what `bin/rsi run --front mir` runs: a no_std program's LLVM forms lowered by bin/rsi lower and
+#                          compiled by gcc -O0; the exit status is the program's (125: the front takes no part of it)
+#   bin/rust-front run-native FILE.rs
+#                          RF3: a std program whose own unit is the front's IR, linked with the host's native std as rsi's native-std
+#                          leg links (bin/lib/rsi/link, RSI_FRONT_IR); status, stdout and stderr against the program built by rustc
+#   bin/rust-front build-oracles [FILE.rs...]
+#                          RF10's oracle: rustc's built MIR and after each pass to runtime MIR's cleanup (-Zdump-mir=built|SimplifyCfg-initial|PromoteTemps|...|SimplifyCfg-pre-optimizations, RF_DUMP_MIR; the helper as rustc) of each program, the flags
+#                          `run` builds it with (panic=abort for a no_std program without its own personality, overflow checks
+#                          off unless `// rf: overflow-checks`), into .tmp/rust-front/built/NAME/ (default: test/rust/front/a[0-9]*.rs)
+#   bin/rust-front build-check [--run] [NAME...]
+#                          RF10: arbace.rust.front.build's MIR (THIR and MIR building over the pipeline's HIR and typeck results)
+#                          printed against rustc's built MIR text, body by body (BUILD_VERBOSE=1: the first differing lines;
+#                          BUILD_DUMP=DIR: our texts; BUILD_PASS=NAME: through arbace.rust.front.passes' pipeline to that pass, each pass judged against rustc's MIR after it;
+#                          BUILD_FIRST=1: each body's first pass where it is not equal); a negative control must differ
+#   bin/rust-front run-built FILE.rs...
+#                          RF10: each no_std program (test/rust/front/a[0-9]*.rs) run from Arbace's MIR: the record (the oracle tier:
+#                          the helper's --mono-mir dump and rustc's executable's exit status, made once into .tmp/rust-front/
+#                          run-built/NAME/), then with rustc, rustdoc and cargo on PATH stubs exiting 99 (RF10_STUBS=0: not):
+#                          the pipeline's built MIR of the program's own bodies through arbace.rust.front.build-run (the record's
+#                          bodies replaced), arbace.rust.back.codegen, rsi's lowering and gcc -O0, the run's status against rustc's;
+#                          since RFP36 (c), RFP40 (c) one session (RF_RUN_BATCH=0: as before): every program's pipeline, mono-check,
+#                          codegen and lowering in one process, ci's node programs in one more, cirun a program (RF_BATCH_CONTROL,
+#                          RF_BATCH_MONO_CONTROL: the essential step's controls)
+#   bin/rust-front capture-oracles [FILE.rs...]
+#                          RFP20 (a)'s oracle: each closure's kind, minimal captures and fake reads (the helper's --captures,
+#                          upvar.rs's closure_min_captures) into .tmp/rust-front/front/NAME.cap.edn (default: the files of
+#                          front-oracles that have a closure)
+#   bin/rust-front capture-check [NAME...]
+#                          RFP20 (a): arbace.rust.front.build's port of upvar.rs and expr_use_visitor.rs (each closure's kind,
+#                          captured places, capture kinds, mutability and fake reads) against capture-oracles, closure by
+#                          closure (CAPTURE_VERBOSE=1: each difference); a negative control must differ
+#   bin/rust-front front-oracles [FILE.rs...]
+#                          RF4-RF6's oracles (tools/rsdump/front.rs): the helper's --expanded crate and --resolve paths per file
+#                          into .tmp/rust-front/front/NAME.{exp,res}.edn, rustc's -Zunpretty=hir text (the helper as rustc,
+#                          RF6) into NAME.hir.txt, the helper's --iface (RF7) and --typeck (RF9) into NAME.iface.edn and
+#                          NAME.tc.edn, and once std's names and macros (--std-names) into std-names.edn and std's interface
+#                          (--std-iface, RF9) into std-iface.edn, each pinned by its digest in test/rust/front/ (default: the
+#                          synthetic corpus, test/rust/sample, eval and front)
+#   bin/rust-front expand-check [FILE.rs...]
+#                          RF4: arbace.rust.front.expand's crate of each file against the helper's --expanded, spans and syntax
+#                          contexts set aside, per item; a negative control (EXPAND_VERBOSE=1: the first differences; EXPAND_SPANS=1:
+#                          the root file's spans at context 0 kept; EXPAND_DUMP=DIR: our crates written there; EXPAND_TRACE=1)
+#   bin/rust-front exe-build   RF14a (RF14A-NOTES.md, bin/lib/repr-rust/compiled.bash): the front compiled, an executable of
+#                          bin/arbace-go --build-program whose src/ is arbace/rust and arbace/repr/rust (c2j, j2g, Go's build; heavy,
+#                          about 24 GiB: run it as HEAVY_MEM_GIB=24 bin/heavy-lock bin/rust-front exe-build), kept by the key of the front's
+#                          sources in the main checkout's .tmp/rust-front-exe; prints its path. RF_EXE=compiled (or an executable's
+#                          absolute path) runs every verb's Arbace processes on it (arbace_tool's host) in place of stage 0, evaluated:
+#                          the outputs the same, the front compiled; unset, the default, as before
+#   bin/rust-front pack-compare-test   queue 443: the instance judge's pure cases (test/rust/front/pack_compare_test.ae)
+#   bin/rust-front rsi-probe SAMPLE REGEX
+#                          queue 600g (55g): rsi-build --native-lib SAMPLE's native plan for the roots REGEX finds (def, record
+#                          name or def+args) and a crossed control, each pack-compared against the record's instance; ends after
+#                          the plan; prints the roots' and the control's lines (RF_PROBE_WORK: default $work/rsi-probe; RF_PACK_DUMP:
+#                          both sides; RF_PACK_DUMP_PRE=1: before o0-normalize too). The program's collection kept by key
+#                          (RF_PROBE_STATE_DIR, default $work/rsi-probe-state, written by --native-lib runs): a later probe at
+#                          that key builds no body (std: 8.5 minutes cold, 3 warm); RF_PROBE_STATE=reuse: the newest
+#                          state of the same program and record, whatever else changed (named); RF_PROBE_CODEGEN=1: on to
+#                          codegen and rsi's lowering (cold), every other library body the record's: front.tsv's line;
+#                          RF_PROBE_ROUNDS=1 (queue 632b): on through the rounds (shims, glue, later plans), then each library
+#                          body of the record REGEX finds native or the record's (`rounds-fate` lines) and their count, the probe's N
+#   bin/rust-front lib-unit census|keys CRATE|keys --from-census CENSUS [OUT]|inline-keys CRATE [--record]|export CRATE [--add]|build CRATE|compare CRATE [NAME...]|own [CRATE...]
+#                          C6, RUST-90 S5 (doc/rust/FRONTEND-SURVEY.md, "C6: the library lowered by Arbace, the plan (write-ahead)",
+#                          "As built: C6's first slice"; arbace.rust.front.lib-unit): census: the closure of std's IR (rsi's std build
+#                          at test/rust/runtime/ir.sha256: RSI_STD_DIR's, the checkout's or the main checkout's .tmp/rsi/std/ir, else
+#                          the oracle store's rust-std-ir) from the samples' IR (test/rust/ir/samples.tar.xz; NAME... of intrinsics
+#                          panics std threads unwind vectors: the eval cell's five and, since queue 600c slice 21c, threads.rs), by crate and kind; keys: CRATE's items in it as export keys;
+#                          export: their bodies built from source (lib-export --keys); build: each item at its identity as CRATE's own
+#                          unit compiles it (build-run's lib-unit: mono's facts with CRATE the local crate, named by the IR's crate
+#                          identities); compare: codegen's define of each against std's IR's of its symbol, after RF3's normalizer, a
+#                          crossed control; all in .tmp/rust-front/lib-unit/, light (each step under 2.5 GiB); C6-4: inline-keys CRATE
+#                          adds the #[inline(always)] callees the builds wanted to CRATE's next export, `export core --add` exports only
+#                          the keys the export lacks (their module files) and appends them; build takes RF_CORE_ATTRS (core-attrs');
+#                          queue 566 (566-1 (a)): every export reads the committed wanted keys, test/rust/front/lib-unit-CRATE-keys.txt
+#                          (inline-keys also takes `lib-unit l2|const wanted`; --record merges the cache's into that list), and
+#                          LIB_UNIT_DIR names another cache directory; queue 586 (C6 L4.1): compare writes CRATE's equal defines
+#                          (CRATE-own.edn), own [CRATE...] the own copy of std's IR from them (own/: ir/, own.tsv, check.tsv,
+#                          base.sha256, ir.sha256), each copied unit read back equal to rustc's up to names, a crossed control;
+#                          then L4.2: RSI_STD_DIR=.tmp/rust-front/lib-unit/own RSI_RUNTIME_DIR=.tmp/rsi/runtime-own bin/rsi runtime-ci;
+#                          queue 600k: export's (core-check, alloc-check --export), build's, compare's and own's processes take
+#                          bin/lib/repr-rust/gomem.bash's GOMEMLIMIT and GOGC (LIB_UNIT_GOMEMLIMIT, LIB_UNIT_GOGC; outside the gate a
+#                          quarter of MemAvailable within 1800-4500MiB and GOGC 200, not the caller's GOMEMLIMIT or GOGC; the gate's as before)
+#   bin/rust-front std-names-native
+#                          C4-1 (a) (doc/rust/FRONTEND-SURVEY.md, "As built: C4-1"; arbace.rust.front.std-names): std's names (the
+#                          helper's std-names.edn's forms) from the crates' sources: core's, alloc's, std_detect's and std's module
+#                          files expanded and scanned (items, imports, macros, lang items; .tmp/rust-front/names/), the imports resolved
+#                          across the crates, the reached modules written as std-names forms, compared fact by fact with the helper's
+#   bin/rust-front inline-test   C6-4: the always-inliner's pure cases (test/rust/front/inline_test.ae)
+#   bin/rust-front type-id-check   524-1 (a): mono's type_id_hash (TypeId::of's constants, rustc's ported) against every TypeId::of
+#                          constant of the pack rust-front-rsi, a program-local ADT's refused, the crossed control differing
+#                          (test/rust/front/type_id_check.ae), light
+#   bin/rust-front rind-test   RIND5: collect's `[..].len()` constant and simd_swizzle!'s block (test/rust/front/swizzle1.rs, main
+#                          built), test/rust/front/rind_test.ae
+#   bin/rust-front auto-test   queue 600k: typeck's auto traits (holds?: Send, Sync, Unpin, UnwindSafe) of test/rust/front/auto1.rs's
+#                          parameter types against rustc 1.99.1's answers (test/rust/front/auto_test.ae; the host's review of 600e-76)
+#   bin/rust-front resolve-check [--ours] [NAME...]
+#                          RF5: arbace.rust.front.resolve over the helper's expanded crates (front-oracles' NAME.exp.edn)
+#                          against its HIR paths (NAME.res.edn), per span; the root file's text from test/rust/*/NAME.rs
+#                          (RESOLVE_VERBOSE=1: each program's first differences; RESOLVE_NO_SOURCE=1: without it); --ours: the
+#                          crates arbace.rust.front.expand makes from the sources in place of the helper's (the pipeline)
+#   bin/rust-front hir-check [--ours] [NAME...]
+#                          RF6: arbace.rust.front.lower (AST to HIR) over the helper's expanded crates and resolutions, printed by
+#                          arbace.rust.front.hir-pretty, against rustc's -Zunpretty=hir text (front-oracles' NAME.hir.txt) byte for
+#                          byte (HIR_VERBOSE=1: each program's first differing line; HIR_DUMP=DIR: our texts); --ours: the pipeline
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path # the user's ruling of 2026-12-10: gcc and g++ 15.2.0 at their pin (the tree bin/repr-c gcc take extracts, else the host's when at the pin)
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path # the pinned rustc's tree first on PATH (RIND11 (a))
+helper=$root/.tmp/repr-rust/rsdump
+work=$root/.tmp/rust-front
+export RUSTC_BOOTSTRAP=1
+. "$root/bin/lib/repr-rust/front-records.bash"
+. "$root/bin/lib/repr-rust/gomem.bash"   # queue 600k: rf_gomemlimit, rf_gogc (the long processes' GOMEMLIMIT and GOGC)
+# RF14a: RF_EXE=compiled (or an executable's absolute path): arbace_tool's host the compiled front (bin/lib/repr-rust/compiled.bash's
+# rf_exe_path: refused when its arbace/rust and arbace/repr/rust are not the checkout's), every Arbace process of this script on it
+. "$root/bin/lib/repr-rust/compiled.bash"
+if [ -n "${RF_EXE:-}" ] && [ "${1:-}" != exe-build ]; then
+  rf_exe=$(rf_exe_path) || exit 1
+  eval "$(declare -f arbace_tool | sed '1s/^arbace_tool /arbace_tool_evaluated /')"
+  arbace_tool() { ARBACE_HOST_EXE=$rf_exe arbace_tool_evaluated "$@"; }
+  echo "rust-front: RF_EXE: the front compiled, $rf_exe" >&2
+fi
+# rf_libsrc_take: rust-src's library/ (what arbace.rust.front.mono reads core's attributes from) extracted from the pinned apk when
+# $libsrc is missing (bin/repr-rust src-take: the apk from the main checkout's .tmp/repr-rust/apks, checked against
+# tools/rsdump/apks.sha256, never downloaded); RF_MONO_LIB names another tree and is taken as it is. 1 with the message when absent
+rf_libsrc_take() {
+  [ -z "${RF_MONO_LIB:-}" ] || return 0
+  [ -d "$libsrc" ] || "$root/bin/repr-rust" src-take >&2 || true
+  [ -d "$libsrc" ]
+}
+# RF11: rsi's std build's sysroot (bin/rsi check's $sb/sysroot: RSI_STD_DIR, else this checkout's .tmp/rsi/std, else the main
+# checkout's, read in place); prints it, 1 with the message when absent
+rf11_rsi_sysroot() {
+  local d=${RSI_STD_DIR:-$root/.tmp/rsi/std} m
+  if [ -z "${RSI_STD_DIR:-}" ] && [ ! -d "$d/sysroot" ]; then
+    m=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd); d=$m/.tmp/rsi/std
+  fi
+  [ -d "$d/sysroot" ] || { echo "rust-front: no rsi std build's sysroot in $d (bin/rsi std-build, by hand)" >&2; return 1; }
+  echo "$d/sysroot"
+}
+# the judges' oracle data from the packs (RFP23 (b), bin/lib/repr-rust/front-records.bash): a front directory holding std's
+# names and interface and the programs' captures, linked from the staged packs; prints it
+# queue 600e (board 600e-13): the directory is front.KEY (KEY the staged packs' paths' digest), made under a temporary name and
+# renamed into place, never changed after, and front a symlink to it swapped by rename(2), so that parallel rsi-builds of one
+# checkout, which share $work/records, never see it half made or removed under them (2026-12-04: five started at once rewrote
+# it in turn); a front.KEY another run made meanwhile is kept
+records_front() {
+  local std cap d=$work/records/front f k t
+  std=$(rfr_stage std) || return 1
+  cap=$(rfr_stage captures) || return 1
+  k=$(printf '%s\n%s\n' "$std" "$cap" | sha256sum | cut -c1-16)
+  mkdir -p "$work/records"
+  if [ ! -d "$d.$k" ]; then
+    t=$(mktemp -d "$d.$k.tmp.XXXXXX") || return 1
+    ln -s "$std/std-names.edn" "$std/std-iface.edn" "$t/"
+    for f in "$cap"/*.cap.edn; do ln -s "$f" "$t/"; done
+    mv -T "$t" "$d.$k" 2>/dev/null || rm -rf "$t"
+  fi
+  if [ "$(readlink "$d" 2>/dev/null)" != "front.$k" ]; then
+    [ -d "$d" ] && [ ! -L "$d" ] && rm -rf "$d"   # the earlier layout's real directory, once
+    t=$(mktemp -u "$d.lnk.XXXXXX"); ln -s "front.$k" "$t" && mv -T "$t" "$d"
+  fi
+  echo "$d"
+}
+# queue 600e (board 600e-2): c2-census.tsv's fifth column, the row's class: its why (the fourth) normalized to the kind of
+# its first difference (the pack-compare's: block or local count, a local's type, a statement by its head and the differing
+# part's, `statement (assign/scalar)`), or the plan's refusal (no export holds the def, no record's instance, an unwritten type)
+c2_class() {
+  awk -F'\t' 'BEGIN { OFS = "\t" }
+    { w = $4; c = w
+      if (!sub(/^differs from the record.s instance: /, "differs: ", c)) sub(/^.* differs from the record.s instance: /, "differs: ", c)
+      if (w ~ /^no native body of /) c = "no export holds the def"
+      else if (w ~ /: no record.s instance to judge/) c = "no record'"'"'s instance to judge"
+      else if (w ~ /.s built MIR differs from rustc.s/) c = "built MIR differs from rustc'"'"'s"
+      else if (w ~ /^a type its forms do not write/) { c = w; sub(/^a type its forms do not write \(other "?/, "unwritten type ", c); sub(/"?\)$/, "", c) }
+      else if (w ~ /^an unevaluated constant of a local def id/) c = "an unevaluated constant of a local def id"
+      else if (c ~ /^differs: /) {
+        if (c ~ /^differs: blocks [0-9]+ against [0-9]+/) c = "differs: block count"
+        else if (c ~ /^differs: locals [0-9]+ against [0-9]+/) c = "differs: local count"
+        else if (c ~ /^differs: local [0-9]+: /) c = "differs: a local'"'"'s type"
+        else if (c ~ /^differs: statement [0-9]+ \([^)]*\): /) { k = c; sub(/^differs: statement [0-9]+ \(/, "", k); sub(/\): .*/, "", k); c = "differs: statement " k }
+        else if (c ~ /^differs: statement [0-9]+: /) c = "differs: statement"
+        else if (c ~ /^differs: statements [0-9]+ against /) c = "differs: statement count"
+        else if (c ~ /^differs: a block.s cleanup flag/) c = "differs: a block'"'"'s cleanup flag"
+        else if (c ~ /^differs: the compare: /) c = "differs: the compare failed"
+        else if (c ~ /^differs: the record.s drop of /) c = "differs: the record'"'"'s drop runs glue, ours none"
+        else { c = substr(c, 1, 50) }
+      } else { c = substr(w, 1, 50) }
+      gsub(/[0-9]+/, "N", c)
+      print $1, $2, $3, $4, c }'
+}
+oracles() {
+  local out=$work/oracles solver="" f n
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -o) out=$2; shift 2 ;;
+      --next-solver) solver="-Znext-solver=globally"; shift ;;
+      *) break ;;
+    esac
+  done
+  [ -n "$solver" ] && out=$out/next
+  mkdir -p "$out"
+  for f in "$@"; do
+    n=$(basename "$f" .rs)
+    f=$(realpath "$f")
+    local ed=2024 ct=bin
+    grep -q "fn main" "$f" || ct=lib
+    [ "$n" = edition2015 ] && ed=2015
+    (ulimit -v 4000000; cd "$out" && "$helper" rustc --mir "$n.mir.txt" --mir-data "$n.mir.edn" --census "$n.census.edn" --iface "$n.iface.edn" \
+       -- --edition $ed --crate-type $ct -A warnings $solver -o "$n.bin" "$f" > "$n.log" 2>&1) || { echo "oracles: $f failed (see $out/$n.log)" >&2; rm -f "$out/$n.mir.txt"; }
+    rm -f "$out/$n.bin"
+  done
+}
+# RF4-RF5's oracles (tools/rsdump/front.rs): the expanded crate, each path's resolution, std's names and macros
+front_oracles() {
+  local out=$work/front f n
+  mkdir -p "$out"
+  for f in "$@"; do
+    n=$(basename "$f" .rs)
+    f=$(realpath "$f")
+    local ed=2024 ct=bin
+    grep -q "fn main" "$f" || ct=lib
+    [ "$n" = edition2015 ] && ed=2015
+    local pf=""
+    grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
+    (ulimit -v 4000000; cd "$out" && "$helper" rustc --expanded "$n.exp.edn" --resolve "$n.res.edn" --iface "$n.iface.edn" --typeck "$n.tc.edn" \
+       -- --edition $ed --crate-type $ct -A warnings $pf -o "$n.bin" "$f" > "$n.log" 2>&1) || echo "front-oracles: $f failed (see $out/$n.log)" >&2
+    # RF6's oracle: rustc's -Zunpretty=hir text, by the helper as rustc
+    (ulimit -v 4000000; cd "$out" && "$helper" rustc -- --edition $ed --crate-type $ct -A warnings $pf -Zunpretty=hir -o "$n.hir.txt" "$f" > "$n.hir.log" 2>&1) ||
+      { echo "front-oracles: $f: no HIR text (see $out/$n.hir.log)" >&2; rm -f "$out/$n.hir.txt"; }
+    rm -f "$out/$n.bin"
+  done
+  if [ ! -s "$out/std-names.edn" ]; then
+    printf 'fn main() {}\n' > "$out/empty.rs"
+    (ulimit -v 4000000; cd "$out" && "$helper" rustc --std-names std-names.edn -- --edition 2024 --crate-type bin -A warnings -o empty.bin empty.rs > std-names.log 2>&1) ||
+      { echo "front-oracles: std's names failed (see $out/std-names.log)" >&2; rm -f "$out/std-names.edn"; }
+    rm -f "$out/empty.bin"
+  fi
+  # RF9: std's interface for type checking (--std-iface), once
+  if [ ! -s "$out/std-iface.edn" ]; then
+    printf 'fn main() {}\n' > "$out/empty.rs"
+    (ulimit -v 4000000; cd "$out" && "$helper" rustc --std-iface std-iface.edn -- --edition 2024 --crate-type bin -A warnings -o empty.bin empty.rs > std-iface.log 2>&1) ||
+      { echo "front-oracles: std's interface failed (see $out/std-iface.log)" >&2; rm -f "$out/std-iface.edn"; }
+    rm -f "$out/empty.bin"
+  fi
+  if [ -s "$out/std-iface.edn" ] && ! (cd "$out" && sha256sum -c --quiet "$root/test/rust/front/std-iface.sha256" > /dev/null 2>&1); then
+    echo "front-oracles: $out/std-iface.edn differs from test/rust/front/std-iface.sha256's digest" >&2
+  fi
+  # std's names and macros are pinned by their digest (RFS4: std's interface as pinned helper data)
+  if [ -s "$out/std-names.edn" ] && ! (cd "$out" && sha256sum -c --quiet "$root/test/rust/front/std-names.sha256" > /dev/null 2>&1); then
+    echo "front-oracles: $out/std-names.edn differs from test/rust/front/std-names.sha256's digest" >&2
+  fi
+}
+# RF10's oracle: rustc's built MIR, per body, with the flags `run` uses
+build_oracles() {
+  local out=$work/built f n
+  mkdir -p "$out"
+  for f in "$@"; do
+    n=$(basename "$f" .rs); f=$(realpath "$f")
+    local pf="" oc=-Coverflow-checks=off ct=bin
+    grep -q '^#!\[no_std\]' "$f" && ! grep -q eh_personality "$f" && pf="-C panic=abort"
+    grep -q '^// rf: overflow-checks' "$f" && oc=-Coverflow-checks=on
+    grep -q "fn main" "$f" || ct=lib
+    rm -rf "${out:?}/$n"; mkdir -p "$out/$n"
+    (ulimit -v 4000000; cd "$out" && "$helper" rustc -- --edition 2024 --crate-type $ct -A warnings -C opt-level=0 -C debuginfo=0 $pf $oc \
+       -Zdump-mir="${RF_DUMP_MIR:-built|SimplifyCfg-initial|PromoteTemps|SimplifyCfg-promote-consts|ImpossibleClauses|CleanupPostBorrowck|RemoveNoopLandingPads|SimplifyCfg-post-analysis|Derefer|AddCallGuards|PostAnalysisNormalize|Subtyper|ElaborateDrops|AbortUnwindingCalls|AddMovesForPackedDrops|EraseDerefTemps|ElaborateBoxDerefs|StateTransform|LowerIntrinsics|RemovePlaceMention|SimplifyCfg-pre-optimizations}" -Zdump-mir-dir="$n" -o "$n.bin" "$f" > "$n.log" 2>&1) || echo "build-oracles: $f failed (see $out/$n.log)" >&2
+    rm -f "$out/$n.bin"
+    # RFP31 (a): the judge reads the .after.mir dumps alone (each pass's .before.mir is the previous pass's .after.mir)
+    find "$out/$n" -name '*.before.mir' -delete
+  done
+}
+# RFP20 (a)'s oracle: the closures' captures
+capture_oracles() {
+  local out=$work/front f n
+  mkdir -p "$out"
+  for f in "$@"; do
+    grep -q '|' "$f" || continue
+    n=$(basename "$f" .rs); f=$(realpath "$f")
+    local ed=2024 ct=bin pf=""
+    grep -q "fn main" "$f" || ct=lib
+    [ "$n" = edition2015 ] && ed=2015
+    grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
+    (ulimit -v 2000000; cd "$out" && "$helper" rustc --captures "$n.cap.edn" -- --edition $ed --crate-type $ct -A warnings $pf -o "$n.cap.bin" "$f" > "$n.cap.log" 2>&1) ||
+      { echo "capture-oracles: $f failed (see $out/$n.cap.log)" >&2; rm -f "$out/$n.cap.edn"; }
+    rm -f "$out/$n.cap.bin"
+  done
+}
+front_files() {
+  if [ $# -gt 0 ]; then echo "$@"; else ls "$root"/test/rust/synthetic/*.rs "$root"/test/rust/sample/*.rs "$root"/test/rust/eval/*.rs "$root"/test/rust/front/*.rs; fi
+}
+case ${1:-} in
+  resolve-check)
+    # RF5: arbace.rust.front.resolve over the helper's expanded crates against its HIR paths (front-oracles first)
+    shift
+    ours=()
+    [ "${1:-}" = --ours ] && { ours=(--ours); shift; }
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then
+      names=($(cd "$work/front" && ls *.res.edn | sed 's/\.res\.edn$//'))
+    fi
+    cd "$root" && arbace_tool -m arbace.rust.front.resolve-check "$work/front" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  hir-check)
+    # RF6: arbace.rust.front.lower and arbace.rust.front.hir-pretty against rustc's -Zunpretty=hir (front-oracles first)
+    shift
+    ours=()
+    [ "${1:-}" = --ours ] && { ours=(--ours); shift; }
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then
+      names=($(cd "$work/front" && ls *.hir.txt | sed 's/\.hir\.txt$//'))
+    fi
+    cd "$root" && arbace_tool -m arbace.rust.front.hir-check "$work/front" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  collect-check)
+    # RF7: arbace.rust.front.collect over arbace.rust.front.lower's HIR against the helper's --iface (front-oracles first)
+    shift
+    dir=$work/front
+    [ "${1:-}" = --crates ] && { dir=$work/crates; shift; }
+    ours=()
+    [ "${1:-}" = --ours ] && { ours=(--ours); shift; }
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then
+      names=($(cd "$dir" && ls *.iface.edn | sed 's/\.iface\.edn$//'))
+    fi
+    cd "$root" && arbace_tool -m arbace.rust.front.collect-check "$dir" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  typeck-check)
+    # RF9: arbace.rust.front.typeck over RF7's collection against the helper's --typeck (front-oracles first)
+    shift
+    dir=$work/front
+    [ "${1:-}" = --crates ] && { dir=$work/crates; shift; }
+    [ "${1:-}" = --dir ] && { dir=$2; shift 2; }
+    ours=()
+    [ "${1:-}" = --ours ] && { ours=(--ours); shift; }
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then
+      names=($(cd "$dir" && ls *.tc.edn | sed 's/\.tc\.edn$//'))
+    fi
+    cd "$root" && arbace_tool -m arbace.rust.front.typeck-check "$dir" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  crates)
+    # RF7 on ordinary crates: each crate directory's src/lib.rs (its Cargo.toml's edition, no features) through the helper's
+    # --expanded, --resolve and --iface into .tmp/rust-front/crates/NAME.*, NAME.src naming the root file; then collect-check
+    # over the helper's crates (out-of-line modules are the helper's: the pipeline is not run)
+    shift
+    out=$work/crates; mkdir -p "$out"
+    [ -s "$work/front/std-names.edn" ] || front_oracles "$root/test/rust/front/a1.rs"
+    ln -sf "$work/front/std-names.edn" "$out/std-names.edn"
+    [ -s "$work/front/std-iface.edn" ] && ln -sf "$work/front/std-iface.edn" "$out/std-iface.edn"
+    names=()
+    for d in "$@"; do
+      d=$(realpath "$d"); n=$(basename "$d"); f=$d/src/lib.rs
+      [ -f "$f" ] || { echo "crates: $d: no src/lib.rs" >&2; continue; }
+      ed=$(grep -m1 '^edition' "$d/Cargo.toml" | grep -o '20[0-9][0-9]'); ed=${ed:-2015}
+      cn=$(echo "$n" | sed -E 's/-[0-9][0-9.]*.*$//; s/-/_/g')
+      (ulimit -v 4000000; cd "$out" && "$helper" rustc --expanded "$n.exp.edn" --resolve "$n.res.edn" --iface "$n.iface.edn" --typeck "$n.tc.edn" \
+         -- --edition "$ed" --crate-type lib --crate-name "$cn" -A warnings --emit=metadata -o "$n.rmeta" "$f" > "$n.log" 2>&1) ||
+        { echo "crates: $n: the helper failed (see $out/$n.log)" >&2; rm -f "$out/$n.iface.edn"; continue; }
+      rm -f "$out/$n.rmeta"
+      echo "$f" > "$out/$n.src"; echo "$ed" > "$out/$n.edition"
+      names+=("$n")
+    done
+    cd "$root" && arbace_tool -m arbace.rust.front.collect-check "$out" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  oracles) shift; oracles "$@" ;;
+  run-built)
+    # RFP23 (b): the record (the helper's --mono-mir dump, rustc's executable's status and output) from the pack rust-front-mono
+    # (test/rust/records/; --records: only from it, a program it lacks or whose key moved fails), else (a program not recorded,
+    # or RF_LIVE=1) made live by the helper into .tmp/rust-front/run-built/NAME/ (the oracle tier's way, by hand). The lowered C runs
+    # on ci (bin/ci run: no C compiler; RF10_CC=gcc: gcc -O0, as before)
+    # RF12-P6: --native-core (before --records): core's bodies from bin/rust-front core-export's file where equal to rustc's built
+    # MIR and their closure is, drop glue's simple shims natively, the record's bodies the fallback (RF_CORE_NATIVE)
+    shift
+    [ "${1:-}" = --native-core ] && { shift; export RF_CORE_NATIVE=$work/core/native-core.edn
+      [ -s "$RF_CORE_NATIVE" ] || { echo "run-built: no $RF_CORE_NATIVE (bin/rust-front core-export)"; exit 1; }; }
+    strict=0; [ "${1:-}" = --records ] && { strict=1; shift; }
+    [ $# -gt 0 ] || set -- "$root"/test/rust/front/a[0-9]*.rs
+    stubs=$work/stubs; mkdir -p "$stubs"
+    for t in rustc rustdoc cargo gcc cc clang; do
+      [ "$t" = gcc ] && [ "${RF10_CC:-ci}" = gcc ] && continue
+      printf '#!/bin/sh\necho "stub $0 called" >> "%s/stubs.log"\nexit 99\n' "$stubs" > "$stubs/$t"; chmod +x "$stubs/$t"; done
+    [ "${RF10_CC:-ci}" = gcc ] && rm -f "$stubs/gcc"
+    : > "$stubs/stubs.log"
+    ran=0 ok=0 bad=0 fd=$work/front libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    # RFP36 (c), RFP40 (c): one session (the default with the native facts on ci; RF_RUN_BATCH=0: a process a stage a program,
+    # as before): every program's pipeline, mono-check, codegen and lowering in one process (arbace.rust.front.build-run's
+    # batch), the lowered C read and built by ci in one session (arbace.rust.front.ci-batch), each run on cirun.
+    # RF_BATCH_CONTROL=NAME: the run's control (every Add a Sub) too, run as _control/NAME; RF_BATCH_MONO_CONTROL="A B":
+    # mono-check's crossed control; mono-check's lines in .tmp/rust-front/run-built/mono.log and mono-control.log
+    batch=0 specs=() bnames=(); declare -A srcs
+    [ "${RF_RUN_BATCH:-1}" = 1 ] && [ "${RF_MONO:-native}" != pack ] && [ "${RF10_CC:-ci}" != gcc ] && batch=1
+    if [ "${RF_LIVE:-0}" != 1 ]; then fd=$(records_front) || { [ $strict = 1 ] && exit 1; fd=$work/front; }; fi
+    for f in "$@"; do
+      f=$(realpath "$f"); n=$(basename "$f" .rs); out=$work/run-built/$n; mkdir -p "$out"; rel=${f#"$root"/}
+      ab=""; grep -q '^#!\[no_std\]' "$f" && ! grep -q eh_personality "$f" && ab=--panic-abort
+      src=live
+      if [ "${RF_LIVE:-0}" != 1 ] && rs=$(rfr_stage mono "$rel" 2>"$out/records.err"); then
+        cp "$rs/$n/$n.record.edn" "$out/$n.record.edn"; cp "$rs/$n/status" "$out/$n.status"; cp "$rs/$n/stdout" "$out/rustc.out"; src=pack
+      elif [ $strict = 1 ]; then
+        cat "$out/records.err"; echo "run-built: $n: no record in the pack rust-front-mono (bin/rust-front records make mono, on the host with rustc)"; bad=1; continue
+      else
+        [ "${RF_LIVE:-0}" = 1 ] || { cat "$out/records.err" >&2; echo "run-built: $n: not in the pack, the record made live" >&2; }
+        rm -rf "$out/live"; rfr_live mono "$rel" "$out/live" || { echo "run-built: $n: the record failed"; bad=1; continue; }
+        sed "s|@ROOT@/|$root/|g" "$out/live/$n/$n.record.edn" > "$out/$n.record.edn"; cp "$out/live/$n/status" "$out/$n.status"; cp "$out/live/$n/stdout" "$out/rustc.out"
+      fi
+      want=$(cat "$out/$n.status")
+      if [ "$batch" = 1 ]; then specs+=("$n${ab:+:abort}"); bnames+=("$n"); srcs[$n]=$src; continue; fi
+      # the program's own bodies from our MIR, with no Rust toolchain (and no C compiler but RF10_CC=gcc) on PATH
+      sp=$PATH; [ "${RF10_STUBS:-1}" = 1 ] && sp=$stubs:$PATH
+      rm -f "$out/$n.mono.edn" "$out/$n.ours.ll" "$out/$n.ours.c" "$out/$n.exe"
+      # RFP23 (c): the run's facts from arbace.rust.front.mono (core's crate identity test/rust/front/std-crates.edn, core's attributes
+      # from rust-src's library/); RF_MONO=pack: every fact from the record, as RFP23 (b) built it
+      mono_crates="" 
+      if [ "${RF_MONO:-native}" != pack ]; then
+        rf_libsrc_take || { echo "run-built: no $libsrc (bin/repr-rust corpus fetch; RF_MONO=pack takes every fact from the record)"; bad=1; continue; }
+        mono_crates=$root/test/rust/front/std-crates.edn
+      fi
+      (cd "$root" && if [ -n "$mono_crates" ]; then export RF_MONO_CRATES=$mono_crates RF_MONO_LIB=$libsrc; fi; PATH=$sp arbace_tool -m arbace.rust.front.build-run "$fd" "$out/$n.record.edn" "$out/$n.mono.edn" "$n" $ab 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$out/build-run.log")
+      grep '^build-run: .*: facts native' "$out/build-run.log" || true
+      tail -1 "$out/build-run.log"
+      (cd "$root" && PATH=$sp arbace_tool -m arbace.rust.back.check --emit-mono "$out" "$n" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$out/emit.log")
+      [ -f "$out/$n.ours.ll" ] || { echo "run-built: $n: codegen refused ($(tail -1 "$out/emit.log"))"; bad=1; continue; }
+      (cd "$root" && PATH=$sp "$root/bin/rsi" lower "$out/$n.ours.ll" -o "$out/$n.ours.c" > "$out/lower.log" 2>&1)
+      printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\n' > "$out/driver.c"
+      if [ "${RF10_CC:-ci}" = gcc ]; then
+        PATH=$sp gcc -std=gnu23 -O0 -w -fno-builtin -fno-strict-aliasing -ffp-contract=off "$out/$n.ours.c" "$out/driver.c" -o "$out/$n.exe" > "$out/gcc.log" 2>&1
+        [ -x "$out/$n.exe" ] || { echo "run-built: $n: gcc refused the lowered C ($out/gcc.log)"; bad=1; continue; }
+        "$out/$n.exe" > "$out/ours.out" 2>&1; got=$?
+      else
+        (cd "$root" && PATH=$sp "$root/bin/ci" run --std gnu23 "$out/$n.ours.c" "$out/driver.c") > "$out/ours.out" 2> "$out/ci.log"; got=$?
+      fi
+      ran=$((ran+1))
+      if [ "$got" = "$want" ] && cmp -s "$out/ours.out" "$out/rustc.out"; then ok=$((ok+1)); echo "run-built: $n: status $got, as rustc's executable (the record from the $src)"; else echo "run-built: $n: rustc's status $want, ours $got (the record from the $src)"; fi
+    done
+    if [ "$batch" = 1 ] && [ ${#bnames[@]} -gt 0 ]; then
+      bw=$work/run-built sp=$PATH; [ "${RF10_STUBS:-1}" = 1 ] && sp=$stubs:$PATH
+      rm -f "$bw/mono.log" "$bw/mono-control.log"; rm -rf "$bw/_control"
+      rf_libsrc_take || { echo "run-built: no $libsrc (bin/repr-rust corpus fetch; RF_MONO=pack takes every fact from the record)"; exit 1; }
+      bo=(); [ -n "${RF_BATCH_CONTROL:-}" ] && bo+=(--control "$RF_BATCH_CONTROL")
+      [ -n "${RF_BATCH_MONO_CONTROL:-}" ] && bo+=(--mono-control $RF_BATCH_MONO_CONTROL)
+      for n in "${bnames[@]}"; do rm -f "$bw/$n/$n.mono.edn" "$bw/$n/$n.ours.ll" "$bw/$n/$n.ours.c" "$bw/$n/$n.nodes"; done
+      (cd "$root" && export RF_MONO_LIB=$libsrc; PATH=$sp arbace_tool -m arbace.rust.front.build-run batch "$root/test/rust/front/std-crates.edn" "$fd" "$bw" "${bo[@]}" "${specs[@]}" 2>&1 |
+         grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$bw/batch.log")
+      grep -E '^build-run: .*: facts native|^build-run: .* bodies ours|^run-built: .*(refused|failed)' "$bw/batch.log" || true
+      printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\n' > "$bw/driver.c"
+      : > "$bw/ci.list"; ids=()
+      for id in "${bnames[@]}" ${RF_BATCH_CONTROL:+_control/$RF_BATCH_CONTROL}; do
+        n=$(basename "$id")
+        grep -q "^run-built: $id: ready$" "$bw/batch.log" || { [ "${id%%/*}" = _control ] || bad=1; continue; }
+        printf '%s\t%s\t%s\t%s\n' "$id" "$bw/$id/$n.nodes" "$bw/$id/$n.ours.c" "$bw/driver.c" >> "$bw/ci.list"; ids+=("$id")
+      done
+      # ci's session: as bin/ci run (the sysroot, ci's changed namespaces evaluated from the checkout by RT.toolSource, musl
+      # prepared, cirun built), every program's node program in one process
+      # (RIND4 (a): on C's target as c_sysroot names it, Arbace's c/target by default, gcc's test/c/host under ARBACE_C_TARGET=gcc)
+      (. "$root/bin/lib/repr-c/sysroot.bash"
+       c_sysroot && "$root/bin/ci" musl prepare && "$root/bin/ci" cirun-build --ensure &&
+         cd "$root" && PATH=$sp arbace_tool -m arbace.rust.front.ci-batch "$ARBACE_C_HOST" "$bw/ci.list") 2>&1 |
+         grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' > "$bw/ci-batch.log"
+      cirun=${CIRUN:-$root/.tmp/ci/cirun}
+      for id in "${ids[@]}"; do
+        n=$(basename "$id"); d=$bw/$id
+        if ! grep -q "^ci-batch: $id ok$" "$bw/ci-batch.log"; then
+          echo "run-built: $id: ci refused the lowered C ($(grep "^ci-batch: $id " "$bw/ci-batch.log" || tail -1 "$bw/ci-batch.log"))"; [ "${id%%/*}" = _control ] || bad=1; continue; fi
+        PATH=$sp "$cirun" "$d/$n.nodes" > "$d/ours.out" 2> "$d/ci.log"; got=$?
+        want=$(cat "$bw/$n/$n.status")
+        if [ "${id%%/*}" = _control ]; then
+          if [ "$got" = "$want" ] && cmp -s "$d/ours.out" "$bw/$n/rustc.out"; then echo "run-built: $id: status $got, as rustc's executable (the control did not differ)"
+          else echo "run-built: $id: rustc's status $want, ours $got (the control: every Add a Sub)"; fi
+          continue
+        fi
+        ran=$((ran+1))
+        if [ "$got" = "$want" ] && cmp -s "$d/ours.out" "$bw/$n/rustc.out"; then ok=$((ok+1)); echo "run-built: $n: status $got, as rustc's executable (the record from the ${srcs[$n]})"; else echo "run-built: $n: rustc's status $want, ours $got (the record from the ${srcs[$n]})"; fi
+      done
+    fi
+    echo "run-built: $ok of $ran programs from Arbace's MIR give rustc's status and output; stub calls: $(wc -l < "$stubs/stubs.log")"
+    [ $bad = 0 ] ;;
+  build-oracles) shift; if [ $# -eq 0 ]; then set -- "$root"/test/rust/front/a[0-9]*.rs; fi; build_oracles "$@" ;;
+  build-check)
+    # RF10: our built MIR against rustc's (build-oracles first)
+    # --records (RFP24 (b)): std's data and rustc's MIR from the packs rust-front-std and rust-front-built, no helper
+    shift
+    fd=$work/front bd=$work/built
+    if [ "${1:-}" = --records ]; then
+      shift; fd=$(records_front) || exit 1
+      bd=$(rfr_stage built $(for a in "$@"; do echo test/rust/front/$a.rs; done)) || exit 1
+    fi
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then names=($(cd "$bd" && ls -d */ | tr -d /)); fi
+    cd "$root" && arbace_tool -m arbace.rust.front.build-check "$fd" "$bd" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  front-oracles) shift; front_oracles $(front_files "$@") ;;
+  capture-oracles) shift; capture_oracles $(front_files "$@") ;;
+  capture-check)
+    shift
+    fd=$work/front
+    if [ "${1:-}" = --records ]; then shift; fd=$(records_front) || exit 1; fi
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then names=($(cd "$fd" && ls *.cap.edn | sed 's/\.cap\.edn$//')); fi
+    cd "$root" && arbace_tool -m arbace.rust.front.capture-check "$fd" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  mono-check)
+    # RFP23 (c): arbace.rust.front.mono's native facts (items, symbols, callees and their locations, function constants', statics'
+    # and lang items' symbols, layouts) against the pack rust-front-mono's record, entry by entry (MONO_VERBOSE=1: each
+    # difference); --control: each program's facts against the next one's record, which must differ
+    shift
+    ctl=""; [ "${1:-}" = --control ] && { ctl=--control; shift; }
+    [ $# -gt 0 ] || set -- "$root"/test/rust/front/a[0-9]*.rs
+    fd=$(records_front) || exit 1
+    md=$work/mono-check; mkdir -p "$md"; names=()
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "mono-check: no $libsrc (bin/repr-rust corpus fetch)"; exit 1; }
+    for f in "$@"; do
+      f=$(realpath "$f"); n=$(basename "$f" .rs); rel=${f#"$root"/}
+      rs=$(rfr_stage mono "$rel") || { echo "mono-check: $n: no record in the pack rust-front-mono"; exit 1; }
+      mkdir -p "$md/$n"; cp "$rs/$n/$n.record.edn" "$md/$n/$n.record.edn"; names+=("$n")
+    done
+    cd "$root" && arbace_tool -m arbace.rust.front.mono-check "$fd" "$root/test/rust/front/std-crates.edn" "$libsrc" "$md" $ctl "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  std-iface-native)
+    # C4 (doc/rust/FRONTEND-SURVEY.md, "As built: C4's switch"): std's interface assembled from the crates' native passes alone
+    # (core's whole pass: alloc-check --crate core --pass's file, CORE_NATIVE_IFACE, not core-check's CORE_IFACE_ONLY supplement; alloc's: the pass of
+    # alloc-iface or lib-export, native-iface-nodebug.edn or alloc-iface.edn; std's: bin/rust-front std-iface's std-iface.edn) into
+    # $work/std-iface-native.edn, then each crate's facts compared with the helper's std-iface, fact by fact (alloc-check --compare)
+    shift; filt='^Reflection warning|recur arg|^Auto-boxing'
+    cn=${CORE_NATIVE_IFACE:-$work/core/native-iface.edn}
+    an=${ALLOC_NATIVE_IFACE:-$(ls "$work/alloc/alloc-iface.edn" "$work/alloc/native-iface-nodebug.edn" "$work/alloc/native-iface.edn" 2>/dev/null | head -1)}
+    sn=${STD_NATIVE_IFACE:-$work/std/std-iface.edn}
+    for f in "$cn" "$an" "$sn"; do [ -n "$f" ] && [ -s "$f" ] || { echo "std-iface-native: a crate's native interface is missing ($f): core-check's whole pass, alloc-iface, std-iface" >&2; exit 1; }; done
+    fd=$(records_front) || exit 1
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2400MiB} arbace_tool -m arbace.rust.front.alloc-check --assemble "$work/std-iface-native.edn" "core=$cn" "alloc=$an" "std=$sn" 2>&1 | grep -v -E "$filt" | tee "$work/std-iface-native.assemble.log" || exit 1
+    # queue 542: core's file must be core's whole pass (alloc-check --crate core --pass: about 17,000 functions), not core-check's
+    # supplement of the same default name (CORE_IFACE_ONLY's native-iface.edn: about 1,100, what the helper's interface lacks)
+    nf=$(sed -n 's/^alloc-iface: --assemble: core from .*: \([0-9]*\) fns.*/\1/p' "$work/std-iface-native.assemble.log")
+    if [ "${nf:-0}" -lt "${CORE_IFACE_MIN_FNS:-10000}" ]; then
+      rm -f "$work/std-iface-native.edn"
+      echo "std-iface-native: $cn holds ${nf:-0} of core's functions: core-check's supplement, not core's whole pass (alloc-check --crate core --pass; CORE_NATIVE_IFACE=FILE names it)" >&2; exit 1
+    fi
+    st=0
+    for c in core alloc std; do
+      cp "$work/std-iface-native.edn" "$work/std-iface-native-$c.edn"
+      GOMEMLIMIT=${GOMEMLIMIT:-2400MiB} arbace_tool -m arbace.rust.front.alloc-check --crate "$c" --compare "$fd" "$work/std-iface-native-$c.edn" 2>&1 | grep -v -E "$filt" | sed "s/^/$c: /"
+      grep -q -E '(differ|missing)[^0-9]*[1-9]' "$work/std-iface-native-$c.edn.report" 2>/dev/null && st=1
+      rm -f "$work/std-iface-native-$c.edn"
+    done
+    exit $st ;;
+  std-names-native)
+    # C4-1 (a) (doc/rust/FRONTEND-SURVEY.md, "As built: C4-1"): std's names assembled from the crates' own sources
+    # (arbace.rust.front.std-names): core's, alloc's, std_detect's and std's module files expanded by the native expansion, each
+    # crate with its dependencies' macros from the names assembled before it, their items and imports scanned into $work/names/,
+    # the imports resolved across the crates, the reached modules written as std-names forms ($work/names/std-names.edn; the
+    # generics and supertraits from std-iface-native.edn, the aliases from the passes' native maps, NAMES_NATIVE_MAPS, a comma
+    # list), then compared fact by fact with the helper's std-names (the pack rust-front-std); a crate's scan kept until removed
+    shift; filt='^Reflection warning|recur arg|^Auto-boxing'
+    nw=$work/names; mkdir -p "$nw"
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "std-names-native: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    fd=$(records_front) || exit 1
+    iface=${NAMES_IFACE:-$work/std-iface-native.edn}
+    maps=${NAMES_NATIVE_MAPS:-$work/core/native-iface.edn,$work/alloc/native-iface-nodebug.edn,$work/std/native-iface-nodebug.edn}
+    [ -s "$iface" ] || { echo "std-names-native: no $iface (bin/rust-front std-iface-native)"; exit 1; }
+    sn() { (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3000MiB} arbace_tool -m arbace.rust.front.std-names "$@" 2>&1 | grep --line-buffered -v -E "$filt"); }
+    prev=() names=""
+    for c in core alloc std_detect std; do
+      case $c in
+        core) cl=$work/core/lib; cm=$work/core/modules.txt; ci=$work/core/index.edn ;;
+        std_detect) cl=$libsrc; cm=$nw/std_detect-modules.txt; ci=$nw/std_detect-index.edn ;;
+        *) cl=$libsrc; cm=$work/$c/modules.txt; ci=$work/$c/index.edn ;;
+      esac
+      [ "$c" = std_detect ] || [ -s "$cm" ] || { echo "std-names-native: no $cm (the crate's interface pass lists it)"; exit 1; }
+      [ -s "$nw/$c.edn" ] || sn scan "$c" "$cl" "$cm" "$ci" "$nw/$c.edn" $names || exit 1
+      prev+=("$nw/$c.edn")
+      [ "$c" = std ] && break
+      sn assemble "$nw/names-to-$c.edn" "$iface" "$maps" "${prev[@]}" || exit 1
+      names=$nw/names-to-$c.edn
+    done
+    sn assemble "$nw/std-names.edn" "$iface" "$maps" "${prev[@]}" || exit 1
+    sn compare "$fd/std-names.edn" "$nw/std-names.edn" ;;
+  std-crates)
+    # C6-2 (b) (doc/rust/FRONTEND-SURVEY.md, "As built: C6-2"): --native, std's crates' identities computed by Arbace (Cargo's metadata
+    # hash ported, arbace.rust.front.cargo-meta, over the library build's units test/rust/front/std-build-units.edn; no cargo, no
+    # rustc) into .tmp/rust-front/std-crates-native.edn, what rsi-build's runs name std's crates by, held to std-crates-rsi.edn's;
+    # --units, the oracle tier by hand (the pinned cargo and rustc): bin/rsi std-build --units in .tmp/rust-front/std-units, its
+    # unit graph written as test/rust/front/std-build-units.edn and each unit's computed -C metadata held to cargo -v's
+    if [ "${2:-}" = --native ] || [ "${1:-}" = --native ]; then
+      cd "$root" && arbace_tool -m arbace.rust.front.cargo-meta crates test/rust/front/std-build-units.edn "$work/std-crates-native.edn" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' &&
+        arbace_tool -m arbace.rust.front.cargo-meta check-crates test/rust/front/std-build-units.edn test/rust/front/std-crates-rsi.edn 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+      exit "${PIPESTATUS[0]}"
+    fi
+    if [ "${2:-}" = --units ] || [ "${1:-}" = --units ]; then
+      su=$work/std-units; mkdir -p "$work"
+      RSI_STD_DIR=$su "$root/bin/rsi" std-build --units || exit 1
+      # library/Cargo.toml's [profile.release.package.panic_abort] rustflags (the unit graph does not write a profile's rustflags)
+      rustc -vV > "$su/rustc-vv.txt" || exit 1
+      cd "$root" && arbace_tool -m arbace.rust.front.cargo-meta units "$su/unit-graph.json" "$su/rustc-vv.txt" test/rust/front/std-build-units.edn "$su/library" all "panic_abort=-Cpanic=abort" &&
+        arbace_tool -m arbace.rust.front.cargo-meta ids test/rust/front/std-build-units.edn "$su/metadata.txt" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' | tail -5
+      exit "${PIPESTATUS[0]}"
+    fi
+    # RFP23 (c): std's crates' identities (each rmeta's CrateRoot: StableCrateId, svh; the compiler's version) read from the sysroot
+    # (the oracle tier's, by hand where rustc's sysroot is) into test/rust/front/std-crates.edn; --check compares. RF11: --rsi, rsi's
+    # std build's sysroot (bin/rsi std-build, RSI_STD_DIR/sysroot: rlibs, no .rmeta files; the main checkout's when this checkout
+    # has none) into test/rust/front/std-crates-rsi.edn, what rsi check --front own's runs name std's crates by (an rlib without
+    # Cargo's -C metadata suffix, the pinned build's libstd.rlib, taken too)
+    shift
+    sl=${RUST_SYSROOT_LIB:-$work/../repr-rust/sysroot/lib/rustlib/x86_64-alpine-linux-musl/lib}
+    base=std-crates
+    if [ "${1:-}" = --rsi ]; then
+      shift; base=std-crates-rsi; sl=$(rf11_rsi_sysroot)/lib/rustlib/x86_64-alpine-linux-musl/lib || exit 1
+    fi
+    mkdir -p "$work"; out=$root/test/rust/front/$base.edn; [ "${1:-}" = --check ] && out=$work/$base.edn
+    cd "$root" && arbace_tool -e "(require '[arbace.rust.front.mono :as m])
+      (let [lib \"$sl\" fs (sort (let [all (seq (.list (java.io.File. lib))) m (filter #(re-matches #\"lib(core|alloc|std)-[0-9a-f]+\\.rmeta\" %) all)] (if (seq m) m (filter #(re-matches #\"lib(core|alloc|std)(-[0-9a-f]+)?\\.rlib\" %) all))))
+            rs (for [f fs] [(second (re-find #\"^lib([a-z]+)[-.]\" f)) f (m/read-rmeta-root (str lib \"/\" f))])]
+        (spit \"$out\" (str \";; std's crates as the front end's runs name them (RFP23 (c), doc/rust/FRONTEND-SURVEY.md, \\\"As built: RFP23 (c)\\\"): each crate's\\n;; StableCrateId as its .rmeta's CrateRoot records it and the compiler's version (cfg_version) from the rmeta's header, read by\\n;; arbace.rust.front.mono/read-rmeta-root from the sysroot of rustc 1.99.1 (Alpine's rust 1.99.1-r0); \`bin/rust-front std-crates\`\\n;; writes it, \`std-crates --check\` compares it with the sysroot's (by hand, where the sysroot is)\\n\"
+          \"{:cfg-version \" (pr-str (subs (:version (nth (first rs) 2)) 6)) \"\\n :triple \" (pr-str (:triple (nth (first rs) 2)))
+          \"\\n :crates {\" (apply str (interpose \"\\n          \" (for [[n f r] (sort-by #(case (first %) \"core\" 0 \"alloc\" 1 2) rs)] (str (pr-str n) \" {:stable-crate-id \" (pr-str (:stable-crate-id r)) \" :svh \" (pr-str (:svh r)) \" :file \" (pr-str f) \"}\")))) \"}}\\n\")))" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' || true
+    [ -s "$out" ] || exit 1
+    if [ "${1:-}" = --check ]; then
+      if cmp -s "$out" "$root/test/rust/front/$base.edn"; then echo "std-crates: the sysroot's crates as test/rust/front/$base.edn records them"
+      else diff "$root/test/rust/front/$base.edn" "$out"; echo "std-crates: FAIL: the sysroot's crates differ"; exit 1; fi
+    else echo "std-crates: wrote $out"; fi ;;
+  lib-unit)
+    shift; sub=${1:-}; shift || true
+    # queue 566 (566-1 (a), the user's): LIB_UNIT_DIR another cache directory (a fresh cache rebuilt from the committed lists)
+    lu=${LIB_UNIT_DIR:-$work/lib-unit}; mkdir -p "$lu"
+    # 566-1 (a): the keys the builds wanted (the always-inliner's, a static's or a constant's evaluation's, L2's) committed as test
+    # data, test/rust/front/lib-unit-CRATE-keys.txt, read by every export beside CRATE-keys.txt and the cache's CRATE-inline-keys.txt
+    lib_wanted() { [ -s "$root/test/rust/front/lib-unit-$1-keys.txt" ] && echo "$root/test/rust/front/lib-unit-$1-keys.txt"; }
+    # std's IR at the pin: rsi's std build, here or in the main checkout, else the oracle store's pack rust-std-ir
+    lib_std_ir() {
+      local m d; m=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
+      for d in ${RSI_STD_DIR:+"$RSI_STD_DIR/ir"} "$root/.tmp/rsi/std/ir" "$m/.tmp/rsi/std/ir" "$m"/.tmp/rsi/std-*/ir \
+               $(. "$root/test/oracle-records/oracle.bash" && ls -d "$(oracle_store)"/unpacked/*/rust-std-ir 2>/dev/null); do
+        [ -d "$d" ] && (cd "$d" && sha256sum -c --quiet "$root/test/rust/runtime/ir.sha256" > /dev/null 2>&1) && { echo "$d"; return 0; }
+      done
+      echo "lib-unit: no std IR at test/rust/runtime/ir.sha256 (bin/rsi std-build, or the oracle store's rust-std-ir)" >&2; return 1
+    }
+    lib_samples() { # the samples' IR (rustc's, the pack test/rust/ir/samples.tar.xz) as NAME=x.ll,shim.ll specs
+      local s=$lu/samples n
+      if ! (cd "$s" 2>/dev/null && sha256sum -c --quiet "$root/test/rust/ir/samples.sha256" > /dev/null 2>&1); then
+        rm -rf "$s"; mkdir -p "$s"; tar -xJf "$root/test/rust/ir/samples.tar.xz" -C "$s" || return 1
+      fi
+      [ $# -gt 0 ] || set -- intrinsics panics std threads unwind vectors
+      for n in "$@"; do echo "$n=$s/test%rust%eval%$n.rs/x.ll,$s/test%rust%eval%$n.rs/shim.ll"; done
+      # queue 600g (slice 30g): LIB_UNIT_CASES, an own-std list (CASE TAB DIR, rsi check's cases), adds every case's IR beside
+      # the six samples, so `keys` takes the items only those cases call (the synthetic cases' panic_const_shl_overflow,
+      # fmt::num's hex impls, int_sqrt's panic: core's keys of the six alone left them never exported, never built, rustc's)
+      if [ -n "${LIB_UNIT_CASES:-}" ]; then
+        awk -F'\t' '$2 != "" && $2 != "/nonexistent" { n = $1; gsub(/[\/.%]/, "_", n); print n "=" $2 "/x.ll," $2 "/shim.ll" }' "$LIB_UNIT_CASES" |
+          while IFS= read -r l; do d=${l#*=}; [ -s "${d%%,*}" ] && echo "$l"; done
+      fi
+    }
+    filt='^Reflection warning|recur arg|^Auto-boxing'
+    case $sub in
+      census)
+        std=$(lib_std_ir) || exit 1; mapfile -t specs < <(lib_samples "$@") || exit 1
+        cd "$root" && LIB_UNIT_TSV=$lu/census.tsv GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.rust.front.lib-unit census "$std" "${specs[@]}" 2>&1 | grep -v -E "$filt" | tee "$lu/census.txt" ;;
+      # queue 600e (slice 33e, decision 600-9): each unit crate's L2 targets from the census's TSV (`census` above, with
+      # LIB_UNIT_CASES the 74 cases' closures beside the six samples, as 0a0fc8246 gave the keys): the TSV's symbols by the crate
+      # of the unit that defines them, with the committed list's lines kept (600f's union of the seven closures), `LC_ALL=C sort
+      # -u`, into $lu/CRATE-targets.txt; `--record` writes test/rust/front/lib-unit-CRATE-targets.txt (the main line's, at a slice)
+      targets)
+        [ -s "$lu/census.tsv" ] || { echo "lib-unit targets: no $lu/census.tsv (LIB_UNIT_CASES=LIST bin/rust-front lib-unit census)" >&2; exit 1; }
+        for c in $(cut -f1 "$lu/census.tsv" | LC_ALL=C sort -u); do
+          t=$root/test/rust/front/lib-unit-$c-targets.txt
+          { awk -F'\t' -v c="$c" '$1 == c { print $6 }' "$lu/census.tsv"; [ -s "$t" ] && cat "$t"; } | LC_ALL=C sort -u > "$lu/$c-targets.txt"
+          old=$( [ -s "$t" ] && grep -c . "$t" || echo 0 )
+          echo "lib-unit targets: $c $old -> $(grep -c . "$lu/$c-targets.txt")"
+          if [ "${1:-}" = --record ]; then cp "$lu/$c-targets.txt" "$t"; fi
+        done ;;
+      keys)
+        # queue 600e (board 600e-5): `keys --from-census CENSUS [OUT]`: a census's "no export holds the def" rows (rsi-build's
+        # c2-census.tsv, `no native body of DEF`; or a proposals file's COUNT, CRATE, NAME rows, matched by name through the
+        # interface: LIB_UNIT_IFACE, `:`-separated, else std-iface-native.edn, else the helper's std/std-iface.edn) mapped to
+        # export keys by crate (arbace.rust.front.census-keys): OUT (default $lu/from-census)/CRATE-keys-add.txt the keys no list
+        # holds (the committed test/rust/front/lib-unit-CRATE-keys.txt, LIB_UNIT_KEY_LISTS another directory of them, and the
+        # cache's), for the crate owner's `export CRATE --add` once merged into the committed list; rows.tsv, unresolved.tsv (the
+        # ambiguous rows with their candidates and the unmapped, listed, never guessed); no export runs
+        if [ "${1:-}" = --from-census ]; then
+          cen=${2:?lib-unit keys --from-census CENSUS [OUT]}; out=${3:-$lu/from-census}
+          [ -s "$cen" ] || { echo "lib-unit keys --from-census: no $cen" >&2; exit 1; }
+          cen=$(readlink -f "$cen"); out=$(readlink -m "$out")
+          ifs=()
+          if [ -n "${LIB_UNIT_IFACE:-}" ]; then IFS=: read -r -a ifs <<< "$LIB_UNIT_IFACE"
+          else for f in "$work/std-iface-native.edn" "$work/std/std-iface.edn"; do [ -s "$f" ] && { ifs=("$f"); break; }; done; fi
+          cd "$root" && arbace_tool -m arbace.rust.front.census-keys "$cen" "$out" "$(readlink -f "${LIB_UNIT_KEY_LISTS:-$root/test/rust/front}")" "$lu" "${ifs[@]}" 2>&1 | grep -v -E "$filt"
+          exit "${PIPESTATUS[0]}"
+        fi
+        c=${1:?lib-unit keys CRATE}; shift; std=$(lib_std_ir) || exit 1; mapfile -t specs < <(lib_samples "$@") || exit 1
+        cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.rust.front.lib-unit keys "$std" "$c" "$lu/$c-keys.txt" "${specs[@]}" 2>&1 | grep -v -E "$filt" | tail -1 ;;
+      export)
+        c=${1:?lib-unit export CRATE}; [ -s "$lu/$c-keys.txt" ] || { echo "lib-unit: no $lu/$c-keys.txt (bin/rust-front lib-unit keys $c)" >&2; exit 1; }
+        . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; rf_libsrc_take || exit 1
+        sort -u "$lu/$c-keys.txt" $( [ -s "$lu/$c-inline-keys.txt" ] && echo "$lu/$c-inline-keys.txt") $(lib_wanted "$c") > "$lu/$c-export-keys.txt"
+        if [ "$c" = core ]; then
+          # rust-c6c: the interface's extra files lib-unit's callees need beside core-iface-extra.txt's (ub_checks.rs)
+          export CORE_IFACE_EXTRA=${CORE_IFACE_EXTRA:-test/rust/front/lib-unit-iface-extra.txt}
+          # core's items through core-check's module run at their keys (CORE_EXPORT_KEYS: no oracle, without debug assertions as rsi's
+          # std build; the module files owning the keys, each key's longest module path), its interface over those files and the extras
+          m=$(core_modules) || exit 1; lib=$(core_lib) || exit 1
+          # queue 600g (board item 13): core-check's pass cache, CORE_PASS_CACHE (core_check.ae): the interface passes' facts and
+          # each module file's body-pass facts, which no key changes, kept in CORE_CACHE_DIR as pass-KEY.edn, KEY over the code
+          # (arbace/rust, repr/rust), core's module files' contents and list, the helper's interface and names, the index, the
+          # extras' lists and settings. A whole export or an `--add` at a kept key skips the interface passes and runs only
+          # the module files owning a key it exports, the others' facts the cache's in their order: the bodies byte for byte the
+          # whole run's, an `--add` in minutes where it read all of them (Decision 600-12's 162 files, an hour); the newest 3
+          # kept; CORE_PASS_CACHE=none: not kept. (queue 600g, board item 18: the interface passes over every module file but
+          # stdarch's AVX-512 and AMX ones, so the key names no run's files: a key in a module file no earlier run read adds
+          # that file's facts to the cache, which stays warm; before, the run's files were in the key and such an `--add` was
+          # cold, 45 to 51 minutes)
+          core_pass_cache() {
+            local fd cd=${CORE_CACHE_DIR:-$work/core} k
+            fd=$(records_front) || return 1
+            k=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
+                   cut -d' ' -f2 "$m" | xargs cat | sha256sum; sha256sum < "$m"
+                   for f in "$fd/std-iface.edn" "$fd/std-names.edn" "$cd/index.edn" "$root/${CORE_IFACE_EXTRA:-}" "$root/test/rust/front/core-iface-extra.txt"; do
+                     [ -f "$f" ] && sha256sum < "$f"; done
+                   echo "pass cache 2: the interface over every module file but stdarch's AVX-512 and AMX ones"
+                   env | grep -E '^CORE_(IFACE|IFACE_FILES|IFACE_EXTRA|DEBUG_ASSERTIONS)=' | LC_ALL=C sort; } | sha256sum | cut -c1-24)
+            echo "$cd/pass-$k.edn"
+          }
+          pass_prune() { ls -t "${CORE_CACHE_DIR:-$work/core}"/pass-*.edn 2>/dev/null | tail -n +4 | while read -r o; do rm -f "$o"; done; }
+          # C6-4: `export core --add`: only the keys the export lacks (the callees a later build wanted), over their own module
+          # files, their bodies appended to the export (a module run over fewer files: the interface pass of those files and the
+          # extras; the export's other bodies kept as they were)
+          if [ "${2:-}" = --add ] && [ -s "$lu/native-core-items.edn" ]; then
+            sed -n 's/^(core\/body {:key "\([^"]*\)".*/\1/p' "$lu/native-core-items.edn" | sort -u > "$lu/core-export-have.txt"
+            comm -23 "$lu/core-export-keys.txt" "$lu/core-export-have.txt" > "$lu/core-export-add.txt"
+            [ -s "$lu/core-export-add.txt" ] || { echo "lib-unit export core --add: no key to add"; exit 0; }
+            # (Decision 600-12, queue 600c slice 38c: over the module files a whole export reads, those owning any of the
+            # export's keys, not the new keys' alone: a new key's body names other modules' items, char's EscapeUnicode::new
+            # escape's EscapeIterInner, core_arch's _mm_* intrinsics their simd types; only the new keys exported)
+            files=$(cd "$root" && arbace_tool -e "(require '[arbace.rust.front.alloc-check :as a] '[arbace.string :as str])
+              (let [ms (a/read-modules \"$m\") by (into {} (for [x ms] [(:path x) (:file x)]))
+                    ks (for [l (str/split-lines (slurp \"$lu/core-export-keys.txt\")) :when (seq l)] (str \"core::\" (str/replace l \"-\" \"::\")))]
+                (doseq [f (sort (distinct (keep #(get by (a/owner (map :path ms) %)) ks)))] (println f)))" 2>&1 | grep -v -E "$filt")
+            [ -n "$files" ] || { echo "lib-unit export core --add: no module file owns the keys" >&2; exit 1; }
+            echo "lib-unit export core --add: $(wc -l < "$lu/core-export-add.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
+            rm -f "$lu/native-core-items-add.edn"
+            if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache) || exit 1; export CORE_PASS_CACHE
+              echo "lib-unit export core --add: the pass cache $( [ -s "$CORE_PASS_CACHE" ] && echo kept || echo "made by this run"), $CORE_PASS_CACHE"
+            else unset CORE_PASS_CACHE; fi
+            # shellcheck disable=SC2086
+            CORE_EXPORT_KEYS=$lu/core-export-add.txt CORE_EXPORT=$lu/native-core-items-add.edn core_check --records $files | tee "$lu/core-export-add.log" | grep -E '^core-check: (the |export|total)|refused' | tail -20
+            [ -s "$lu/native-core-items-add.edn" ] || { echo "lib-unit export core --add: no body exported"; exit 0; }
+            echo "lib-unit export core --add: $(grep -c '^(core/body' "$lu/native-core-items-add.edn") bodies added"
+            # (queue 600l, slice 33b: the added bodies checked; the export's earlier ones may predate export-line)
+            rf_export_positions "$lu/native-core-items-add.edn" "lib-unit export core --add" || exit 1
+            cat "$lu/native-core-items-add.edn" >> "$lu/native-core-items.edn"
+            pass_prune
+            exit 0
+          fi
+          files=$(cd "$root" && arbace_tool -e "(require '[arbace.rust.front.alloc-check :as a] '[arbace.string :as str])
+            (let [ms (a/read-modules \"$m\") by (into {} (for [x ms] [(:path x) (:file x)]))
+                  ks (for [l (str/split-lines (slurp \"$lu/core-export-keys.txt\")) :when (seq l)] (str \"core::\" (str/replace l \"-\" \"::\")))]
+              (doseq [f (sort (distinct (keep #(get by (a/owner (map :path ms) %)) ks)))] (println f)))" 2>&1 | grep -v -E "$filt")
+          [ -n "$files" ] || { echo "lib-unit export core: no module file owns the keys" >&2; exit 1; }
+          echo "lib-unit export core: $(wc -l < "$lu/core-export-keys.txt") keys in $(printf '%s\n' "$files" | wc -l) module files"
+          rm -f "$lu/native-core-items.edn"
+          if [ "${CORE_PASS_CACHE:-}" != none ]; then CORE_PASS_CACHE=$(core_pass_cache) || exit 1; export CORE_PASS_CACHE
+          else unset CORE_PASS_CACHE; fi
+          # shellcheck disable=SC2086
+          CORE_EXPORT_KEYS=$lu/core-export-keys.txt CORE_EXPORT=$lu/native-core-items.edn core_check --records $files | grep -E '^core-check: (the |export|total)|refused' | tail -20
+          [ -s "$lu/native-core-items.edn" ] && echo "lib-unit export core: $(grep -c '^(core/body' "$lu/native-core-items.edn") bodies"
+          [ ! -s "$lu/native-core-items.edn" ] || rf_export_positions "$lu/native-core-items.edn" "lib-unit export core" || exit 1
+          pass_prune
+          exit 0
+        fi
+        # queue 600: std's export reads the backtrace crates' facts (DEPS_BACKTRACE=1: backtrace_rs' symbolizer names addr2line's,
+        # gimli's and object's items; DEPS_BACKTRACE=0 not)
+        if [ "$c" = std ]; then export DEPS_BACKTRACE=${DEPS_BACKTRACE:-1}; [ "$DEPS_BACKTRACE" = 0 ] && unset DEPS_BACKTRACE; fi
+        lib_export --keys "$lu/$c-export-keys.txt" "$c" "$lu/native-$c-items.edn"; exit $? ;;
+      inline-keys)
+        # C6-4: the keys of CRATE's `#[inline(always)]` callees the builds wanted (each build's log: `lib-unit inline wanted DEF`,
+        # any crate's build: an item of alloc inlines core's), added to CRATE's keys for its next export
+        # ($lu/CRATE-inline-keys.txt, which the export reads beside CRATE-keys.txt; the build's items stay CRATE-keys.txt's);
+        # queue 566 (566-1 (a)): L2's and a constant's evaluation's wanted keys too (`lib-unit l2 wanted`, `lib-unit const wanted`),
+        # and `--record` merges the cache's into the committed list, test/rust/front/lib-unit-CRATE-keys.txt
+        c=${1:?lib-unit inline-keys CRATE}; touch "$lu/$c-inline-keys.txt"
+        { cat "$lu/$c-inline-keys.txt"; cat "$lu"/*-build.log 2>/dev/null | sed -n -E "s/^lib-unit (inline|l2|const) wanted ($c::[^ ]*).*/\2/p" | sed "s/^$c:://; s/::/-/g"; } | sort -u > "$lu/$c-inline-keys.txt.new"
+        mv "$lu/$c-inline-keys.txt.new" "$lu/$c-inline-keys.txt"
+        echo "lib-unit inline-keys: $c: $(wc -l < "$lu/$c-inline-keys.txt") keys the builds wanted"
+        if [ "${2:-}" = --record ]; then
+          kf=$root/test/rust/front/lib-unit-$c-keys.txt
+          sort -u "$lu/$c-inline-keys.txt" $( [ -s "$kf" ] && echo "$kf") > "$kf.new" && mv "$kf.new" "$kf"
+          echo "lib-unit inline-keys: $c: $(wc -l < "$kf") keys in test/rust/front/lib-unit-$c-keys.txt"
+        fi ;;
+      build)
+        c=${1:?lib-unit build CRATE}; std=$(lib_std_ir) || exit 1
+        [ -s "$lu/native-$c-items.edn" ] || { echo "lib-unit: no $lu/native-$c-items.edn (bin/rust-front lib-unit export $c)" >&2; exit 1; }
+        # the crates' identities the compare's IR names them by (each unit's codegen unit name: CRATE.STABLE-CRATE-ID-cgu.N), the
+        # compiler's version and triple std-crates-rsi.edn's
+        # queue 542 (C6): the other crates' identities (libc's, unwind's, the backtrace crates': the foreign functions' and the
+        # dependencies' items name them) computed by Cargo's metadata hash ported (std-crates --native), core's, alloc's and std's
+        # the IR's units' as before
+        "$0" std-crates --native > "$lu/std-crates-native.log" 2>&1 || { cat "$lu/std-crates-native.log"; exit 1; }
+        cd "$root" && arbace_tool -e "(let [b (update (read-string (slurp \"test/rust/front/std-crates-rsi.edn\")) :crates merge (:crates (read-string (slurp \"$work/std-crates-native.edn\"))))
+              ids (into {} (for [d [\"core\" \"alloc\" \"std\"] :let [f (first (sort (.list (java.io.File. (str \"$std/\" d)))))]]
+                             [d {:stable-crate-id (second (re-find #\"\\.([0-9a-f]{16})-cgu\" f)) :unit f}]))]
+          (spit \"$lu/crates.edn\" (pr-str (update b :crates merge ids))))" || exit 1
+        sed "s/^/$c-/; s/-/::/g" "$lu/$c-keys.txt" > "$lu/$c-defs.txt"
+        fd=$(records_front) || exit 1
+        libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; rf_libsrc_take || exit 1
+        # the environment: a synthetic program (its pipeline sets std's interface and names up), at rsi's plan's edition
+        # C6-4: the other crates' exports beside CRATE's, whose `#[inline(always)]` items CRATE's inline (core's into alloc's)
+        nat=$lu/native-$c-items.edn
+        for o in core alloc std; do [ "$o" != "$c" ] && [ -s "$lu/native-$o-items.edn" ] && nat=$nat:$lu/native-$o-items.edn; done
+        # C6-4: core's macro-made functions' attributes (int_impl!'s and uint_impl!'s methods: cast_unsigned's and wrapping_add's
+        # #[inline(always)], checked_ilog10's #[inline], ilog2's #[track_caller]), as rsi-build gives them (RF_CORE_ATTRS; `none`:
+        # not); bin/rust-front core-attrs' file when there is one (its key aside: it names the attributes after expansion), else
+        # made by it
+        if [ "${RF_CORE_ATTRS:-}" = none ]; then unset RF_CORE_ATTRS
+        elif [ -z "${RF_CORE_ATTRS:-}" ]; then
+          if [ ! -s "$work/core/core-attrs.edn" ]; then ( . "$root/bin/lib/repr-rust/core-build.bash"; core_attrs ) || exit 1; fi
+          export RF_CORE_ATTRS=$work/core/core-attrs.edn
+        fi
+        # queue 542 (C6): std's dependencies' native facts (libc's foreign functions, hashbrown's items: std/deps' passes) where the
+        # run's interface has none, as rsi-build's RF_EXTRA_IFACE gives them (an explicit RF_EXTRA_IFACE kept); round 4: and std's and
+        # alloc's own passes (their crate-private ADTs' layouts: fs::File, the futex Mutex and RwLock, FileAttr) and core's whole pass
+        # when kept as core/core-whole-iface.edn (alloc-check --crate core --pass: core::sync::atomic's private Align1..Align8)
+        # (queue 600: std's build too by default, as its export: its symbolizer's instances name the backtrace crates' types)
+        case $c in adler2|memchr|rustc_demangle|miniz_oxide|object|gimli|addr2line) bt=1 ;; std) bt=${LIB_UNIT_BACKTRACE:-1} ;; *) bt=${LIB_UNIT_BACKTRACE:-0} ;; esac
+        # queue 600: and the backtrace crates' exports beside (their generic bodies and their opaque types' hidden types: std's
+        # symbolizer's instances of addr2line's find_frames)
+        if [ "$bt" = 1 ]; then
+          for o in adler2 memchr rustc_demangle miniz_oxide object gimli addr2line; do [ "$o" != "$c" ] && [ -s "$lu/native-$o-items.edn" ] && nat=$nat:$lu/native-$o-items.edn; done
+        fi
+        # (queue 600e, slice 31e: and std's build libc's export, the #[inline] items std's unit copies: abort.rs'
+        # `libc::unix::{impl#86}::default`, timespec's Default, which sleep and Timespec::to_timespec call)
+        if [ "$c" = std ]; then
+          for o in libc; do [ -s "$lu/native-$o-items.edn" ] && nat=$nat:$lu/native-$o-items.edn; done
+        fi
+        if [ -z "${RF_EXTRA_IFACE:-}" ]; then
+          xi=""; for f in "$work/std/deps/libc-iface.edn" "$work/std/deps/hashbrown-iface.edn" "$work/std/deps/unwind-iface.edn" "$work/std/native-iface-nodebug.edn" "$work/alloc/native-iface-nodebug.edn" "$work/core/core-whole-iface.edn"; do [ -s "$f" ] && xi=$xi${xi:+:}$f; done
+          # queue 561 (C6 L3): a backtrace crate's build (or LIB_UNIT_BACKTRACE=1, std's) also reads the backtrace crates' facts
+          # made so far (bin/rust-front std-iface --deps with DEPS_BACKTRACE)
+          if [ "$bt" = 1 ]; then
+            for f in adler2 memchr rustc_demangle miniz_oxide object gimli addr2line; do f=$work/std/deps/$f-iface.edn; [ -s "$f" ] && xi=$xi${xi:+:}$f; done
+          fi
+          # (queue 600, slice 23: panic_abort's build reads its own pass's facts)
+          [ "$c" = panic_abort ] && [ -s "$work/std/deps/panic_abort-iface.edn" ] && xi=$xi${xi:+:}$work/std/deps/panic_abort-iface.edn
+          # (queue 600, Decision 600-11 (b): panic_unwind's likewise)
+          [ "$c" = panic_unwind ] && [ -s "$work/std/deps/panic_unwind-iface.edn" ] && xi=$xi${xi:+:}$work/std/deps/panic_unwind-iface.edn
+          [ -n "$xi" ] && export RF_EXTRA_IFACE=$xi
+        fi
+        # rust-c6c: the crates' module lists (a module path in the type namespace beside a function of its name)
+        lm=""; for o in core alloc std; do [ -s "$work/$o/modules.txt" ] && lm=$lm${lm:+:}$work/$o/modules.txt; done
+        # queue 561 (C6 L3): a backtrace crate's build: those crates' module paths and their ADTs' and aliases' paths, in the type
+        # namespace (mono's ext-value-ns? would print an upper-case name std's names do not list, adler2's U32X4, as a value)
+        if [ "${bt:-0}" = 1 ]; then
+          (cd "$root" && arbace_tool -e "(doseq [c [\"adler2\" \"memchr\" \"rustc_demangle\" \"miniz_oxide\" \"object\" \"gimli\" \"addr2line\"]
+                :let [d \"$work/std/deps/\" mf (java.io.File. (str d c \"-modules.edn\")) nf (java.io.File. (str d c \"-iface.edn\"))]
+                :when (and (.exists mf) (.exists nf))]
+            (doseq [m (read-string (slurp mf))] (println (:path m)))
+            (let [n (read-string (slurp nf))] (doseq [p (sort (concat (keys (:adts n)) (keys (:aliases n))))] (println p))))" 2>&1 | grep -v -E "$filt") > "$lu/backtrace-types.txt" || exit 1
+          lm=$lm${lm:+:}$lu/backtrace-types.txt
+        fi
+        # queue 600 (C6 L2 grown to the whole closure): the closure's defines in CRATE's units, test/rust/front/lib-unit-CRATE-targets.txt
+        # (since 600f the union of synthetic/abort.rs's and the six eval cases' closures; `bin/rust-front lib-unit census` with LIB_UNIT_TSV), L2 followed
+        # transitively to them (LIB_UNIT_L2_TARGETS; an explicit one kept, `none` the one-level LIB_UNIT_L2)
+        if [ -z "${LIB_UNIT_L2_TARGETS:-}" ] && [ -s "$root/test/rust/front/lib-unit-$c-targets.txt" ]; then export LIB_UNIT_L2_TARGETS=$root/test/rust/front/lib-unit-$c-targets.txt; fi
+        [ "${LIB_UNIT_L2_TARGETS:-}" = none ] && unset LIB_UNIT_L2_TARGETS
+        # queue 600e (slice 17e): the upstream crates' exported defines, the symbols core's and alloc's IR defines outside internal and
+        # private linkage (mono's *upstream-defs*: an `#[inline(never)]` generic instance an upstream crate exports is that crate's,
+        # Instance::upstream_monomorphization), made from the std IR the compare reads (LIB_UNIT_UPSTREAM_DEFS an override; `none`: not)
+        if [ -z "${LIB_UNIT_UPSTREAM_DEFS:-}" ]; then
+          cat "$std"/core/*.ll "$std"/alloc/*.ll | grep '^define' | grep -v -E '^define (internal|private) ' \
+            | sed -E 's/.* @("?)([^"( ]+)\1\(.*/\2/' | sort -u > "$lu/upstream-defs.txt" || exit 1
+          export LIB_UNIT_UPSTREAM_DEFS=$lu/upstream-defs.txt
+        fi
+        [ "${LIB_UNIT_UPSTREAM_DEFS:-}" = none ] && unset LIB_UNIT_UPSTREAM_DEFS
+        cd "$root" && RF_LIB_MODULES=$lm RF_CORE_NATIVE=$nat RF_MONO_LIB=$libsrc RF_EDITION=2021 RF_OVERFLOW_CHECKS=1 BUILD_PASS=SimplifyCfg-pre-optimizations \
+          GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-2000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") GOMAXPROCS=${GOMAXPROCS:-3} \
+          arbace_tool -m arbace.rust.front.build-run lib-unit "$lu/crates.edn" "$fd" abort "$c" "$lu/$c-defs.txt" "$lu/$c-unit.edn" 2>&1 | grep -v -E "$filt" | tee "$lu/$c-build.log" | tail -3 ;;
+      compare)
+        c=${1:?lib-unit compare CRATE}; std=$(lib_std_ir) || exit 1
+        [ -s "$lu/$c-unit.edn" ] || { echo "lib-unit: no $lu/$c-unit.edn (bin/rust-front lib-unit build $c)" >&2; exit 1; }
+        # queue 586 (C6 L4.1): the equal defines' forms into $lu/CRATE-own.edn, lib-unit own's input
+        cd "$root" && LIB_UNIT_OWN=${LIB_UNIT_OWN:-$lu/$c-own.edn} GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-1500MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.lib-unit compare "$std" "$c" "$lu/$c-unit.edn" 2>&1 | grep -a -v -E "$filt" | tee "$lu/$c-compare.log" | grep -a -v '^lib-unit equal ' ;;
+      own)
+        # queue 586 (C6 L4.1, 581-1 (a)): the own copy of std's IR in $lu/own: each define the crates' compares judged equal
+        # ($lu/CRATE-own.edn) spliced into its unit, rustc's kept for the rest (own/ir/CRATE/UNIT.ll, own/own.tsv: crate, unit,
+        # symbol, own|rustc, why), each copied unit read back and its defines' normal forms held to rustc's (own/check.tsv), with
+        # a crossed control; own/base.sha256 the pin, own/ir.sha256 the copy's own: bin/rsi takes it as RSI_STD_DIR (L4.2)
+        std=$(lib_std_ir) || exit 1; o=$lu/own
+        mapfile -t owns < <(for c in "${@:-}"; do [ -n "$c" ] && echo "$lu/$c-own.edn"; done; [ $# -gt 0 ] || ls "$lu"/*-own.edn 2>/dev/null)
+        [ ${#owns[@]} -gt 0 ] || { echo "lib-unit own: no $lu/CRATE-own.edn (bin/rust-front lib-unit compare CRATE)" >&2; exit 1; }
+        rm -rf "$o"; mkdir -p "$o"
+        cd "$root" && GOMEMLIMIT=$(rf_gomemlimit "${LIB_UNIT_GOMEMLIMIT:-}" "${GOMEMLIMIT:-3000MiB}") GOGC=$(rf_gogc "${LIB_UNIT_GOGC:-}") arbace_tool -m arbace.rust.front.lib-unit own "$std" "$o" "${owns[@]}" 2>&1 | grep -a -v -E "$filt" | tee "$o/own.log"
+        st=${PIPESTATUS[0]}
+        (cd "$o/ir" && find . -name '*.ll' | LC_ALL=C sort | sed 's|^\./||' | while read -r f; do printf '%s  %s\n' "$(sha256sum < "$f" | cut -d' ' -f1)" "$f"; done) > "$o/ir.sha256"
+        cp "$root/test/rust/runtime/ir.sha256" "$o/base.sha256"
+        exit "$st" ;;
+      *) echo "usage: bin/rust-front lib-unit census|targets [--record]|keys CRATE|keys --from-census CENSUS [OUT]|inline-keys CRATE|export CRATE|build CRATE|compare CRATE [NAME...]|own [CRATE...]" >&2; exit 2 ;;
+    esac ;;
+  c2-classes)
+    # queue 600e (board 600e-2): an existing c2-census.tsv (four columns, or five) classed again by c2_class: its class table
+    # (count, class) on stdout; a census of an older run classes its pack-compare statements without their heads
+    # (`differs: statement`)
+    shift; f=${1:?c2-classes CENSUS.tsv}
+    cut -f1-4 "$f" | c2_class | cut -f5 | LC_ALL=C sort | uniq -c | sort -rn | awk '{c=$1; $1=""; print c "\t" substr($0, 2)}' ;;
+  exe-build)
+    # RF14a: the compiled front (bin/lib/repr-rust/compiled.bash's rf_exe_build; heavy: under bin/heavy-lock)
+    rf_exe_build ;;
+  pack-compare-test)
+    # queue 443: build-run's pack-compare (the instance judge of alloc's and std's bodies), pure cases, light (no pack, no library)
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-500MiB} arbace_tool -p "$root/test" -m rust.front.pack-compare-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  inline-test)
+    # C6-4 (doc/rust/FRONTEND-SURVEY.md, "C6-4's next slice: LLVM's AlwaysInliner over our forms"): arbace.rust.back.inline's pure
+    # cases (test/rust/front/inline_test.ae), light
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-500MiB} arbace_tool -p "$root/test" -m rust.front.inline-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  type-id-check)
+    # 524-1 (a) (rust-c3x): TypeId::of's constants by mono/type-id-hash held to the pack rust-front-rsi's, light (only the TypeId
+    # forms of each record read)
+    rs=$(rfr_stage rsi) || exit 1
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; . "$root/bin/lib/repr-rust/core-build.bash"; rf_libsrc_take || exit 1
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-800MiB} arbace_tool -p "$root/test" -m rust.front.type-id-check "$rs" "$libsrc" "$root/test/rust/front/std-crates-rsi.edn" 2>&1 |
+      grep -v -E '^Reflection warning|recur arg|^Auto-boxing'; exit "${PIPESTATUS[0]}" ;;
+  auto-test)
+    # queue 600k: test/rust/front/auto_test.ae over the pack rust-front-std's names and interface: auto1.rs's `goals` parameters'
+    # auto traits by typeck's holds?, each against rustc's answer (`&mut T: Send`, the coinductive cycles, the crate's own impls)
+    shift
+    fd=$(records_front) || exit 1
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.auto-test "$fd" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$|lex.ae|expand_format' ;;
+  rind-test)
+    # RIND5 (doc/rust/FRONTEND-SURVEY.md, "As built: RIND5's swizzle"): test/rust/front/rind_test.ae over the pack rust-front-std's
+    # names and interface: lower-const-arg's `[..].len()` and its negative case, then test/rust/front/swizzle1.rs's main built
+    shift
+    fd=$(records_front) || exit 1
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "rind-test: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    cd "$root" && RF_MONO_LIB=$libsrc GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.rind-test "$fd" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$|lex.ae|expand_format' ;;
+  essential)
+    # RFP24 (b), RFP27 (a), RFP30 (a) (the pass judge), RFP36 (c), RFP40 (c) (the runs one session, mono-check in it): the
+    # essential step's check, no helper, no rustc, no C compiler (stubs exiting 99 first on PATH, their
+    # log empty): build-check over test/rust/front/a[0-9]*.rs, capture-check over the closures program and test/rust/front/, run-built
+    # over a[0-9]*.rs, every oracle fact from the packs (--records); the summary lines held to test/rust/front/essential-known.txt
+    # (--record rewrites it, by hand), each judge's negative control differing (build-check's and capture-check's crossed pairs,
+    # run-built's RF10_CONTROL=1 on a1: every Add a Sub, its status must differ)
+    shift
+    rec=0; [ "${1:-}" = --record ] && rec=1
+    ess=$work/essential; mkdir -p "$ess"; st=0
+    stubs=$work/stubs; mkdir -p "$stubs"
+    for t in rustc rustdoc cargo gcc cc clang; do printf '#!/bin/sh\necho "stub $0 called" >> "%s/stubs.log"\nexit 99\n' "$stubs" > "$stubs/$t"; chmod +x "$stubs/$t"; done
+    : > "$stubs/stubs.log"
+    export PATH=$stubs:$PATH
+    "$0" build-check --records > "$ess/build.log" 2>&1 || { echo "rust-front essential: FAIL: build-check exited $? ($ess/build.log)"; st=1; }
+    # RFP30 (a): the pass judge, our bodies through the 21 passes to runtime MIR's SimplifyCfg-pre-optimizations, each pass
+    # against rustc's MIR after it (the pack rust-front-built's .after.mir files)
+    BUILD_PASS=SimplifyCfg-pre-optimizations "$0" build-check --records > "$ess/pass.log" 2>&1 || { echo "rust-front essential: FAIL: the pass judge exited $? ($ess/pass.log)"; st=1; }
+    "$0" capture-check --records > "$ess/capture.log" 2>&1 || { echo "rust-front essential: FAIL: capture-check exited $? ($ess/capture.log)"; st=1; }
+    # ci's musl forms current (a reread when repr/c or the target moved: bin/lib/ci/musl's key), before the runs read them
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold > "$ess/musl.log" 2>&1 || { echo "rust-front essential: FAIL: bin/ci musl ensure ($ess/musl.log)"; st=1; }
+    # RFP36 (c), RFP40 (c): the seven runs as one session (run-built's batch), the run's control (RF10_CONTROL's every Add a Sub,
+    # on a1) and RFP23 (c)'s mono-check of the same pipeline runs (the native facts against the record) with its crossed
+    # control (a1 and a2 against each other's records) in it
+    rm -f "$ess/mono.log" "$ess/mono-control.log"
+    RF10_STUBS=1 RF_BATCH_CONTROL=a1 RF_BATCH_MONO_CONTROL="a1 a2" "$0" run-built --records > "$ess/run.log" 2>&1 || { echo "rust-front essential: FAIL: run-built exited $? ($ess/run.log)"; st=1; }
+    grep '^run-built: _control/a1: ' "$ess/run.log" | sed 's|_control/a1|a1|' > "$ess/control.log"
+    cp "$work/run-built/mono.log" "$ess/mono.log" 2>&1 || echo "rust-front essential: FAIL: no mono-check log ($work/run-built/mono.log)"
+    cp "$work/run-built/mono-control.log" "$ess/mono-control.log" 2>&1 || echo "rust-front essential: FAIL: no mono-check control log ($work/run-built/mono-control.log)"
+    grep -q '^mono-check: [0-9]* programs: ' "$ess/mono.log" || { echo "rust-front essential: FAIL: mono-check's summary missing ($ess/mono.log)"; st=1; }
+    calls=$(wc -l < "$stubs/stubs.log")
+    { grep -h -E '^(build-check: .* after built,|build-check: .* after [A-Za-z-]+,|capture-check: |run-built: [0-9]+ of |mono-check: [0-9]+ programs: )' "$ess/build.log" "$ess/pass.log" "$ess/capture.log" "$ess/run.log" "$ess/mono.log" | sed 's/; stub calls: [0-9]*$//'; } > "$ess/summary.txt"
+    cat "$ess/summary.txt"
+    for l in build pass capture; do
+      if grep -q 'differs, as it must' "$ess/$l.log"; then echo "rust-front essential: $l control: differs, as it must"
+      else echo "rust-front essential: FAIL: $l's negative control did not differ ($ess/$l.log)"; st=1; fi
+    done
+    if grep -q '^run-built: a1: status' "$ess/control.log" || ! grep -q "^run-built: a1: rustc's status" "$ess/control.log"; then
+      echo "rust-front essential: FAIL: run-built's control (RF10_CONTROL=1, a1) did not differ ($ess/control.log)"; st=1
+    else echo "rust-front essential: run control: $(grep "^run-built: a1:" "$ess/control.log"), differs, as it must"; fi
+    if grep -q '^mono-check: 2 programs (control): .* 0 of\|^mono-check: 2 programs (control)' "$ess/mono-control.log" && [ "$(grep -c '^   ' "$ess/mono-control.log")" -gt 0 ]; then
+      echo "rust-front essential: mono control: $(grep -c '^   ' "$ess/mono-control.log") facts of a1 and a2 against each other's records differ, as they must"
+    else echo "rust-front essential: FAIL: mono-check's control did not differ ($ess/mono-control.log)"; st=1; fi
+    [ "$calls" = 0 ] || { echo "rust-front essential: FAIL: $calls calls of a stubbed toolchain ($stubs/stubs.log)"; st=1; }
+    known=$root/test/rust/front/essential-known.txt
+    if [ $rec = 1 ]; then
+      [ $st = 0 ] || { echo "rust-front essential: not recorded: the run failed"; exit 1; }
+      { echo "# bin/rust-front essential's summary lines (RFP24 (b), RFP27 (a)): the gate step rust-front-essential holds the run to them"
+        echo "# line for line; rewritten by hand with bin/rust-front essential --record (a commit of its own)"
+        cat "$ess/summary.txt"; } > "$known"
+      echo "rust-front essential: recorded $known"
+    elif grep -v '^#' "$known" > "$ess/known.txt"; diff "$ess/known.txt" "$ess/summary.txt" > "$ess/known.diff" 2>&1; then
+      echo "rust-front essential: the summary equals test/rust/front/essential-known.txt"
+    else
+      echo "rust-front essential: FAIL: the summary differs from test/rust/front/essential-known.txt:"; cat "$ess/known.diff"; st=1
+    fi
+    [ $st = 0 ] && echo "rust-front essential: passed (stub calls: $calls)"
+    exit $st ;;
+  records)
+    # RFP23 (b): make (by hand, on the host with rustc), verify (the oracle tier), stage KIND (the checked directory)
+    shift
+    case ${1:-} in
+      make) shift; rfr_make "$@" ;;
+      verify) shift; rfr_verify "$@" ;;
+      stage) shift; rfr_stage "$@" ;;
+      *) echo "rust-front records: make [KIND...] | verify [KIND...] [--sample N] | stage KIND (KIND: std built captures mono)" >&2; exit 2 ;;
+    esac ;;
+  core-oracle) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_oracle ;;
+  core-records) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; . "$root/test/oracle-records/oracle.bash"; [ "${1:-}" = make ] || { echo "usage: bin/rust-front core-records make" >&2; exit 2; }; core_records_make ;;
+  core-essential) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_essential "$@"; exit $? ;;
+  core-attrs) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_attrs; exit $? ;;
+  core-export) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_export "$@"; exit $? ;;
+  alloc-iface) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; alloc_iface "$@"; exit $? ;;
+  lib-export) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; rf_libsrc_take || exit 1; lib_export "$@"; exit $? ;;
+  std-iface) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; std_iface "$@"; exit $? ;;
+  core-check) shift; . "$root/bin/lib/repr-rust/core-build.bash"; libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; core_check "$@" ;;
+  expand-check)
+    shift
+    [ -s "$work/front/std-names.edn" ] || front_oracles
+    cd "$root" && arbace_tool -m arbace.rust.front.expand-check "$work/front" "$work/front/std-names.edn" $(front_files "$@") 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  corpus)
+    files=$(ls "$root"/test/rust/synthetic/*.rs "$root"/test/rust/sample/*.rs "$root"/test/rust/eval/*.rs)
+    oracles $files
+    oracles --next-solver $files
+    ok=0 bad=0 same=0 diff=0
+    for f in $files; do
+      n=$(basename "$f" .rs)
+      if [ -f "$work/oracles/$n.mir.txt" ]; then
+        ok=$((ok+1))
+        if [ -f "$work/oracles/next/$n.mir.txt" ] && cmp -s "$work/oracles/$n.mir.txt" "$work/oracles/next/$n.mir.txt"; then same=$((same+1)); else diff=$((diff+1)); echo "next solver differs: $n"; fi
+      else bad=$((bad+1)); echo "no oracle: $n"; fi
+    done
+    echo "oracles: $ok built, $bad failed; next solver: $same same MIR, $diff differ"
+    ;;
+  mir-check)
+    shift
+    names=("$@")
+    if [ ${#names[@]} -eq 0 ]; then
+      names=($(cd "$work/oracles" && ls *.mir.txt | sed 's/\.mir\.txt$//'))
+    fi
+    cd "$root" && arbace_tool -m arbace.rust.front.mir-check "$work/oracles" "${names[@]}" ;;
+  run)
+    # RF3, bin/rsi run --front mir: a program through the helper's mono items (rustc's collector, for now), arbace.rust.back.codegen's
+    # LLVM forms, rsi's lowering (bin/rsi lower: LLVM forms to C), gcc -O0 and the run; the exit status is the program's. Only what
+    # the codegen takes (no_std programs with an extern "C" main, today): else status 125 with the refusal's reason
+    shift
+    f=$(realpath "$1"); shift; [ "${1:-}" = -- ] && shift
+    n=$(basename "$f" .rs); out=$work/run/$n; mkdir -p "$out"
+    pf=""; grep -q '^#!\[no_std\]' "$f" && ! grep -q eh_personality "$f" && pf="-C panic=abort"
+    oc=-Coverflow-checks=off; grep -q '^// rf: overflow-checks' "$f" && oc=-Coverflow-checks=on
+    (cd "$out" && "$helper" rustc --mono-mir "$n.mono.edn" -- --edition 2024 --crate-type bin -A warnings -C opt-level=0 -C debuginfo=0 $pf $oc -Zshare-generics=no -o "$n.bin" "$f" > "$n.log" 2>&1) || { echo "rust-front run: the helper failed ($out/$n.log)" >&2; exit 1; }
+    cd "$root"
+    arbace_tool -m arbace.rust.back.check --emit-mono "$out" "$n" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >&2
+    [ -f "$out/$n.ours.ll" ] || { echo "rust-front run: unsupported by the front (see above)" >&2; exit 125; }
+    "$root/bin/rsi" lower "$out/$n.ours.ll" -o "$out/$n.ours.c" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >&2
+    printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\n' > "$out/driver.c"
+    gcc -std=gnu23 -O0 -w -fno-builtin -fno-strict-aliasing -ffp-contract=off "$out/$n.ours.c" "$out/driver.c" -o "$out/$n.exe" 2>&1 | head -5 >&2
+    [ -x "$out/$n.exe" ] || { echo "rust-front run: gcc refused the lowered C" >&2; exit 125; }
+    "$out/$n.exe" "$@"; exit $? ;;
+  rsi-probe)
+    # queue 600g (55g): one instance's pack-compare without a whole run. rsi-build --native-lib of SAMPLE with RF_PROBE=REGEX: the
+    # native plan's roots whose def, record name or def+args REGEX finds, plus one root of another def as the crossed control,
+    # each pack-compared against the record's instance (RF_PACK_DUMP: both sides, post-o0-normalize); the run ends after the
+    # plan (no judge, no codegen, no census). Its own work dir, RF_PROBE_WORK (default $work/rsi-probe: a finished rsi-build's
+    # is never written), rsi-build's output in RF_PROBE_WORK.log; LIB_UNIT_DIR as rsi-build's. Prints the lines `rsi-probe:
+    # SAMPLE: pack-compare[-CRATE] equal|differs NAME (WHY)`, the plan's for each root and the control's; the callees' in batch.log.
+    # Board item 5: a kept state of SAMPLE's collection at the run's key (RF_PROBE_STATE_DIR, rsi-build's) skips the bodies and
+    # the collection, about 5 of std's 8 minutes; RF_PROBE_STATE=reuse takes the newest of the same program and record.
+    # Board item 8: RF_PROBE_CODEGEN=1, a codegen check without the whole run (the plan's other roots the record's)
+    shift; sample=${1:?usage: bin/rust-front rsi-probe SAMPLE REGEX}; re=${2:?usage: bin/rust-front rsi-probe SAMPLE REGEX}
+    pw=${RF_PROBE_WORK:-$work/rsi-probe}; mkdir -p "$pw"
+    RF_PROBE=$re RF11_WORK=$pw bash "$0" rsi-build --native-lib "$sample" > "$pw.log" 2>&1
+    grep -a -q '^rsi-probe: [0-9]* root' "$pw/batch.log" 2>/dev/null || { tail -20 "$pw.log"; echo "rsi-probe: the run did not reach the plan ($pw.log, $pw/batch.log)"; exit 1; }
+    grep -a '^rsi-probe: ' "$pw/batch.log" | grep -a -v -E '^rsi-probe: [^ ]*: pack-compare-[a-z0-9_]+-callee '
+    echo "rsi-probe: $(grep -a -c -E '^rsi-probe: [^ ]*: pack-compare-[a-z0-9_]+-callee ' "$pw/batch.log") callees' lines in $pw/batch.log"
+    # queue 600g (board item 8): RF_PROBE_CODEGEN=1 goes on past the plan (no kept state: the program's bodies are built) to codegen
+    # and rsi's lowering, the probed roots native, every other library body the record's: the program's front.tsv line and
+    # codegen's fallbacks to the record's bodies
+    if [ -n "${RF_PROBE_CODEGEN:-}" ]; then
+      sed "s/^/rsi-probe: $sample: codegen: /" "$pw/front.tsv"
+      if [ -s "$pw/$sample/$sample.codegen-fallback.txt" ]; then sed "s/^/rsi-probe: $sample: codegen's fallback: /" "$pw/$sample/$sample.codegen-fallback.txt"; fi
+    fi ;;
+  rsi-build)
+    # RF11 (doc/rust/FRONTEND-SURVEY.md, "As built: RF11 (first slice)"): rsi's cases (bin/rsi list's samples and synthetic corpus,
+    # default all; NAME... their stems) from the front end's own MIR, for bin/rsi check --front own: each program through the
+    # pipeline (the native reader, expansion, resolution, lowering, collection, typeck, MIR building and the ported passes to
+    # runtime MIR, BUILD_PASS=SimplifyCfg-pre-optimizations) at rsi's plan's edition and rustc's debug defaults (overflow checks
+    # on, panic=unwind), arbace.rust.front.mono's facts (std's crates: test/rust/front/std-crates-rsi.edn, rsi's std build's),
+    # the module (std's instances' bodies and the facts mono refuses from the pack rust-front-rsi: RF12's part), codegen with
+    # std's functions declared (linked from std's lowered library, as rustc's codegen unit declares them) and rsi's lowering as
+    # a check; one process (the batch), with rustc, rustdoc, cargo, gcc, cc and clang stubs exiting 99 first on PATH. Writes
+    # .tmp/rust-front/rsi/NAME/NAME.ours.ll (the program's codegen unit) and .tmp/rust-front/rsi/front.tsv: ID<TAB>own|pack<TAB>why
+    # (own: every body of the program's own from our MIR and the module through codegen and the lowering)
+    shift
+    # RUST-90 S4 (C2, doc/rust/FRONTEND-SURVEY.md, "As built: S4's first slice"): --native-core takes core's bodies from `bin/rust-front
+    # core-export --rsi`'s file where equal to rustc's built MIR (RF_CORE_NATIVE; build-run's native-core-plan), the record's the fallback
+    # queue 443: with alloc's and std's bodies from `bin/rust-front lib-export --rsi alloc|std` beside core's where made (each
+    # instance judged against the record's at the run: pack-compare, the record's the fallback)
+    # queue 600 (rust-host-pack, the switch from the pack, 600-7's third part): --native-lib takes, beside --native-core's
+    # exports where made, lib-unit's exports (LIB_UNIT_DIR, else .tmp/rust-front/lib-unit: native-CRATE-items.edn, C6 L2's
+    # bodies, every crate of std's closure), lib-unit's body winning for a def both hold; each instance is still judged at the
+    # run against the record's (pack-compare, alloc's, std's and the other crates' :judge :instance; core's export equal to
+    # rustc's built MIR as before), the record's body kept where it differs, so C2 falls row by row as the slices land
+    # Decision 600-15 (queue 600, 2026-12-05): --native-lib no longer takes --native-core's 11-24 exports (core-export --rsi's
+    # core/native-core-rsi.edn, --rsi-outside's core/native-core-rsi-outside.edn, lib-export --rsi's std/native-std-rsi.edn and
+    # alloc's when made): bodies of older code, judged at the instance where lib-unit had no key (intrinsics' merge_tree_scale_factor,
+    # an `(unevaluated "2")` without its :consts); their 374 defs lib-unit keys instead (core 323, std 51). The ctfe files stay;
+    # --native-core alone takes the rsi files as before
+    # queue 600e (board 600e-4): fail fast without the crates' native interface, which the run's RF_EXTRA_IFACE is made of under the
+    # helper's interface (queue 600 H2, below): without it the crates' crate-private facts are absent and the run's census is not
+    # comparable with one that has them (600c's s38c and 600e's s42, 2026-12-04: vectors.rs's hashbrown types printed without their
+    # arguments); RF_NO_EXTRA_IFACE=1 runs without them on purpose (as RF_EXTRA_IFACE=none), an explicit RF_EXTRA_IFACE or
+    # RF_NATIVE_IFACE=1 needs no file
+    if [ -z "${RF_EXTRA_IFACE:-}" ] && [ "${RF_NATIVE_IFACE:-0}" != 1 ] && [ "${RF_NO_EXTRA_IFACE:-0}" != 1 ] && [ ! -s "$work/std-iface-native.edn" ]; then
+      echo "rsi-build: no $work/std-iface-native.edn, the crates' native interface (RF_EXTRA_IFACE): make it with bin/rust-front std-iface-native (or copy a checkout's: it holds no paths), or run without the crates' crate-private facts with RF_NO_EXTRA_IFACE=1" >&2
+      exit 1
+    fi
+    native_lib=
+    if [ "${1:-}" = --native-lib ]; then shift; native_lib=1
+      lu=${LIB_UNIT_DIR:-$work/lib-unit}
+      ls "$lu"/native-*-items.edn > /dev/null 2>&1 || { echo "rsi-build: --native-lib: no $lu/native-*-items.edn (bin/rust-front lib-unit export CRATE)"; exit 1; }
+      set -- --native-core-lib "$@"
+    fi
+    if [ "${1:-}" = --native-core ] || [ "${1:-}" = --native-core-lib ]; then
+      [ "$1" = --native-core ] && { [ -s "$work/core/native-core-rsi.edn" ] || { echo "rsi-build: no $work/core/native-core-rsi.edn (bin/rust-front core-export --rsi)"; exit 1; }; }
+      shift; RF_CORE_NATIVE=
+      # (Decision 600-15: --native-lib without the rsi files, above)
+      if [ -z "$native_lib" ]; then
+        RF_CORE_NATIVE=$work/core/native-core-rsi.edn
+        # queue 448: core's defs outside rust-core-built's modules (core-export --rsi-outside), judged at the instance
+        [ -s "$work/core/native-core-rsi-outside.edn" ] && RF_CORE_NATIVE=$RF_CORE_NATIVE:$work/core/native-core-rsi-outside.edn
+        for c in alloc std; do [ -s "$work/$c/native-$c-rsi.edn" ] && RF_CORE_NATIVE=$RF_CORE_NATIVE:$work/$c/native-$c-rsi.edn; done
+      fi
+      # queue 542: the const fns the programs' CTFE calls (std's LocalKey::new, LazyStorage::new: no record's instance names
+      # them; the run logs them `ctfe wanted DEF`), exported by `bin/rust-front lib-export --keys KEYS std
+      # .tmp/rust-front/std/native-std-ctfe.edn` (KEYS: their keys, body-key's)
+      for c in alloc std; do [ -s "$work/$c/native-$c-ctfe.edn" ] && RF_CORE_NATIVE=${RF_CORE_NATIVE:+$RF_CORE_NATIVE:}$work/$c/native-$c-ctfe.edn; done
+      export RF_CORE_NATIVE
+      # (--native-lib: lib-unit's exports last, so that native-core-map's later file wins for a def; core's first)
+      if [ -n "$native_lib" ]; then
+        for f in "$lu/native-core-items.edn" $(ls "$lu"/native-*-items.edn | grep -v '/native-core-items.edn$'); do
+          [ -s "$f" ] && RF_CORE_NATIVE=${RF_CORE_NATIVE:+$RF_CORE_NATIVE:}$f
+        done
+        echo "rsi-build: --native-lib: $(tr ':' '\n' <<< "$RF_CORE_NATIVE" | grep -c .) export files, lib-unit's from $lu" >&2
+      fi
+    else
+      # queue 600g (slice 25g): under the plain configuration the same const fns for the CTFE alone (RF_CTFE_NATIVE: no instance
+      # takes them), so a program's own constants evaluate (threads.rs' `const LOCAL: LocalKey<..>` by LocalKey::new, its
+      # thread-locals' initializers by LazyStorage::new); RF_CTFE_NATIVE=none: not
+      if [ -z "${RF_CTFE_NATIVE:-}" ]; then
+        for c in core alloc std; do [ -s "$work/$c/native-$c-ctfe.edn" ] && RF_CTFE_NATIVE=${RF_CTFE_NATIVE:+$RF_CTFE_NATIVE:}$work/$c/native-$c-ctfe.edn; done
+        # (and lib-unit's core and alloc exports, every const fn of theirs the evaluation reaches: RefCell::new, UnsafeCell::new,
+        # MaybeUninit::uninit under LazyStorage::new)
+        for c in core alloc; do [ -s "$work/lib-unit/native-$c-items.edn" ] && RF_CTFE_NATIVE=${RF_CTFE_NATIVE:+$RF_CTFE_NATIVE:}$work/lib-unit/native-$c-items.edn; done
+        [ -n "${RF_CTFE_NATIVE:-}" ] && export RF_CTFE_NATIVE
+      fi
+      [ "${RF_CTFE_NATIVE:-}" = none ] && unset RF_CTFE_NATIVE
+    fi
+    rw=${RF11_WORK:-$work/rsi}; mkdir -p "$rw"; rm -f "$rw/front.tsv" "$rw/inputs.tsv"
+    stubs=$work/stubs; mkdir -p "$stubs"
+    for t in rustc rustdoc cargo gcc cc clang; do printf '#!/bin/sh\necho "stub $0 called" >> "%s/stubs.log"\nexit 99\n' "$stubs" > "$stubs/$t"; chmod +x "$stubs/$t"; done
+    : > "$stubs/stubs.log"
+    plan=$(rfr_rsi_list) || exit 1
+    rs=$(rfr_stage rsi) || { echo "rsi-build: the pack rust-front-rsi is not current (bin/rust-front records make rsi, on the host with rustc)"; exit 1; }
+    fd=$(records_front) || exit 1
+    # C4 (doc/rust/FRONTEND-SURVEY.md, "As built: C4's switch"): RF_NATIVE_IFACE=1, std's interface and its crates' identities
+    # Arbace's own: the interface assembled from the crates' native passes ($work/std-iface-native.edn, bin/rust-front
+    # std-iface-native) in place of the helper's std-iface.edn, and the StableCrateIds computed (bin/rust-front std-crates --native,
+    # Cargo's metadata hash ported) in place of std-crates-rsi.edn's (the rlibs'); the inputs written to $rw/inputs.tsv
+    crates=$root/test/rust/front/std-crates-rsi.edn c4=""
+    # C4-1 (a): RF_NATIVE_NAMES=FILE, std's names assembled natively (arbace.rust.front.std-names: the crates' sources scanned, their
+    # imports resolved; bin/rust-front std-names-native) in place of the helper's std-names.edn, with or without RF_NATIVE_IFACE;
+    # C4 own when both are native (C6-5 (a), the user 2026-11-22: the library build's 36 units are the build's description, data
+    # like std.edn): the words begin "own", which the case inputs' writer counts own; one of them the helper's, not own
+    if [ "${RF_NATIVE_IFACE:-0}" = 1 ] || [ -n "${RF_NATIVE_NAMES:-}" ]; then
+      # (queue 600e, board 600e-13: the run's own, under its RF11_WORK, not $work/records' shared one)
+      nfd=$rw/front-native; rm -rf "$nfd"; mkdir -p "$nfd"
+      for f in "$fd"/*; do ln -s "$(readlink -f "$f")" "$nfd/"; done
+      words=()
+      if [ "${RF_NATIVE_IFACE:-0}" = 1 ]; then
+        [ -s "$work/std-iface-native.edn" ] || { echo "rsi-build: no $work/std-iface-native.edn (bin/rust-front std-iface-native)"; exit 1; }
+        "$0" std-crates --native > "$rw/std-crates-native.log" 2>&1 || { cat "$rw/std-crates-native.log"; exit 1; }
+        crates=$work/std-crates-native.edn
+        rm -f "$nfd/std-iface.edn"; ln -s "$work/std-iface-native.edn" "$nfd/std-iface.edn"
+        words+=("std's interface from the crates' native passes" "the StableCrateIds by Cargo's metadata hash ported")
+      fi
+      if [ -n "${RF_NATIVE_NAMES:-}" ]; then
+        [ -s "$RF_NATIVE_NAMES" ] || { echo "rsi-build: no $RF_NATIVE_NAMES (bin/rust-front std-names-native)"; exit 1; }
+        rm -f "$nfd/std-names.edn"; ln -s "$(readlink -f "$RF_NATIVE_NAMES")" "$nfd/std-names.edn"
+        words+=("std's names from the crates' sources")
+      fi
+      [ "${RF_NATIVE_IFACE:-0}" = 1 ] || words+=("std's interface the helper's")
+      [ -n "${RF_NATIVE_NAMES:-}" ] || words+=("std-names.edn the helper's")
+      fd=$nfd
+      c4=$(IFS=,; printf '%s' "${words[*]}" | sed 's/,/, /g')
+      if [ "${RF_NATIVE_IFACE:-0}" = 1 ] && [ -n "${RF_NATIVE_NAMES:-}" ]; then c4="own: $c4 (the library build's units its description, C6-5 (a))"; fi
+    fi
+    # queue 600 H2: under the helper's interface, the crates' native interface ($work/std-iface-native.edn, bin/rust-front
+    # std-iface-native) as RF_EXTRA_IFACE when present, with std's dependencies' passes (std/deps' hashbrown, libc and unwind, as
+    # lib-unit's and the 11-29 record's RF_EXTRA_IFACE): their facts where the helper's has none (the crate-private items the helper
+    # does not dump: core::str::pattern's MultiCharEq impls, which decide std.rs's drop_glue::<SplitWhitespace>, hashbrown's
+    # map::Iter, std.rs's drop_glue::<hash_map::Iter<..>>, and mpmc's `impl Context`, which names threads.rs's thread-local
+    # CONTEXT); an explicit RF_EXTRA_IFACE kept, `none`: not
+    if [ -z "${RF_EXTRA_IFACE:-}" ] && [ "${RF_NATIVE_IFACE:-0}" != 1 ] && [ "${RF_NO_EXTRA_IFACE:-0}" != 1 ] && [ -s "$work/std-iface-native.edn" ]; then
+      xi=$work/std-iface-native.edn
+      for f in hashbrown libc unwind; do [ -s "$work/std/deps/$f-iface.edn" ] && xi=$xi:$work/std/deps/$f-iface.edn; done
+      export RF_EXTRA_IFACE=$xi
+      c4="${c4:-the helper's std-iface.edn and std-crates-rsi.edn (the rlibs')}, with the crates' native interface's facts where it has none"
+    fi
+    [ "${RF_EXTRA_IFACE:-}" = none ] && unset RF_EXTRA_IFACE
+    # queue 600e (board 600e-3): the interface the run takes, said in its log (inputs.tsv's c4 alone before): under the helper's
+    # interface without RF_EXTRA_IFACE the crate-private facts above are absent, so two checkouts' censuses are not the same run's
+    # (a checkout without it: vectors.rs's hashbrown RustcEntry and map::Iter printed without their arguments, std's 6 "a local's
+    # type" differs of 600e's s42); since board 600e-4 only on purpose (RF_NO_EXTRA_IFACE=1, RF_EXTRA_IFACE=none), checked above
+    echo "rsi-build: the interface: ${c4:-the helper's std-iface.edn and std-crates-rsi.edn (the rlibs')}"
+    if [ -z "${RF_EXTRA_IFACE:-}" ] && [ "${RF_NATIVE_IFACE:-0}" != 1 ]; then
+      echo "rsi-build: no RF_EXTRA_IFACE (RF_NO_EXTRA_IFACE=1 or RF_EXTRA_IFACE=none): the crates' crate-private facts (hashbrown's, libc's, unwind's, core's and std's private items) absent"
+    fi
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "rsi-build: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    specs=() ids=() eds=() skipped=0
+    # RFP45 (a): with RF_RSI_UI=N the UI suite's sampled run programs too (rfr_rsi_list; their records in the pack, made at night),
+    # named by rfr_name, read in the UI corpus's source root (RF_SRC_ROOT: a batch an edition and a root)
+    while IFS=$'\x1f' read -r id file ed _; do
+      n=$(rfr_name "$id")
+      if [ $# -gt 0 ]; then printf ' %s ' "$*" | grep -q " $n " || continue; fi
+      [ -f "$rs/$n/$n.record.edn" ] || { echo "rsi-build: $id: no record in the pack rust-front-rsi (bin/rust-front records make rsi with RF_RSI_UI)" >&2; skipped=$((skipped+1)); continue; }
+      rm -rf "${rw:?}/$n"; mkdir -p "$rw/$n"; ln -s "$rs/$n/$n.record.edn" "$rw/$n/$n.record.edn"
+      specs+=("$n=$file"); ids+=("$id"); eds+=("$ed $(rfr_rsi_dir "$id")")
+    done <<< "$plan"
+    [ ${#specs[@]} -gt 0 ] || { echo "rsi-build: no program of rsi's plan named"; exit 1; }
+    ed=$(printf '%s\n' "${eds[@]}" | sort -u)
+    [ "$(printf '%s\n' "$ed" | wc -l)" = 1 ] || { echo "rsi-build: the programs' editions or source roots differ ($ed): one batch an edition and a root (name the programs)"; exit 1; }
+    srcdir=${ed#* }; ed=${ed%% *}
+    # RF11_BATCH programs a process (default 6): the pipeline's caches grow with the programs it builds, and a process near its
+    # GOMEMLIMIT spends its cores collecting (the first whole run: 2.0 GB and every core at the end in one process)
+    # RF19: the macro-made core functions' attributes (bin/rust-front core-attrs, kept by its key; RF_CORE_ATTRS=none: not)
+    if [ "${RF_CORE_ATTRS:-}" != none ]; then
+      ( . "$root/bin/lib/repr-rust/core-build.bash"; core_attrs ) >> "$rw/core-attrs.log" 2>&1 || { echo "rsi-build: bin/rust-front core-attrs failed ($rw/core-attrs.log)"; exit 1; }
+      export RF_CORE_ATTRS=$work/core/core-attrs.edn
+    else unset RF_CORE_ATTRS; fi
+    # queue 600 H2: the upstream crates' exported defines, the symbols the std IR the program links (bin/rsi's: RSI_STD_DIR's, else
+    # the pinned build's, test/rust/runtime/ir.sha256) defines outside internal and private linkage, as lib-unit's
+    # LIB_UNIT_UPSTREAM_DEFS is made: an `#[inline(never)]` generic instance an upstream crate exports is that crate's
+    # (Instance::upstream_monomorphization; panic-assert-eq.rs's `assert_failed::<i32, i32>`, std's); RF_UPSTREAM_DEFS an
+    # override, `none`: not (the instance then the program's, declared and not collected)
+    if [ -z "${RF_UPSTREAM_DEFS:-}" ]; then
+      sir=""
+      if [ -n "${RSI_STD_DIR:-}" ] && [ -d "$RSI_STD_DIR/ir" ]; then sir=$RSI_STD_DIR/ir
+      else
+        m=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
+        for d in "$root/.tmp/rsi/std/ir" "$m/.tmp/rsi/std/ir" "$m"/.tmp/rsi/std-*/ir \
+                 $(. "$root/test/oracle-records/oracle.bash" && ls -d "$(oracle_store)"/unpacked/*/rust-std-ir 2>/dev/null); do
+          [ -d "$d" ] && (cd "$d" && sha256sum -c --quiet "$root/test/rust/runtime/ir.sha256" > /dev/null 2>&1) && { sir=$d; break; }
+        done
+      fi
+      if [ -n "$sir" ]; then
+        cat "$sir"/*/*.ll | grep '^define' | grep -v -E '^define (internal|private) ' \
+          | sed -E 's/.* @("?)([^"( ]+)\1\(.*/\2/' | LC_ALL=C sort -u > "$rw/upstream-defs.txt" || exit 1
+        export RF_UPSTREAM_DEFS=$rw/upstream-defs.txt
+        echo "rsi-build: the upstream crates' exported defines from $sir ($(wc -l < "$rw/upstream-defs.txt"))"
+      else echo "rsi-build: no std IR at test/rust/runtime/ir.sha256 (bin/rsi std-build): no upstream instance known" >&2; fi
+    fi
+    [ "${RF_UPSTREAM_DEFS:-}" = none ] && unset RF_UPSTREAM_DEFS
+    # queue 600g (board item 5): rsi-probe's kept state, each program's collection as the plan reads it (its roots, the closures'
+    # upvars and kinds), by a key over the code (arbace/rust, repr/rust), the program's source and record, the interfaces,
+    # crates, exports, upstream defines and core attributes the run reads and its settings: RF_PROBE_STATE_DIR (default
+    # $work/rsi-probe-state; `none`: not kept) holds N.KEY.edn, written by a --native-lib run (rsi-build's or rsi-probe's) that
+    # finds none, with N.KEY.inputs, what the key covers; rsi-probe at a kept key builds no body and collects nothing (the
+    # front, the interface and the plan alone). RF_PROBE_STATE=reuse: rsi-probe takes the newest state of the same program
+    # and record whatever else changed (named on the standard error), for a change that leaves the collection as it was (a
+    # fix of the instances, the compare or the exports); the newest 4 states of a program kept
+    psd=${RF_PROBE_STATE_DIR:-$work/rsi-probe-state}
+    if [ -n "$native_lib" ] && [ "$psd" != none ]; then
+      mkdir -p "$psd"; export RF_PROBE_STATE_DIR=$psd
+      pin=$( { (cd "$root" && find arbace/rust arbace/repr/rust arbace/repr/rust.ae -name '*.ae' | LC_ALL=C sort | xargs sha256sum)
+               for f in "$crates" "$fd"/* $(tr ':' '\n' <<< "${RF_CORE_NATIVE:-}") $(tr ':' '\n' <<< "${RF_EXTRA_IFACE:-}") \
+                        ${RF_UPSTREAM_DEFS:-} ${RF_CORE_ATTRS:-} ${RF_STD_EXPORTS:-} $(tr ':' '\n' <<< "${RF_CTFE_NATIVE:-}"); do
+                 [ -f "$f" ] && printf '%s  %s\n' "$(sha256sum < "$f" | cut -c1-64)" "${f##*/}"
+               done
+               printf 'setting %s\n' "edition $ed" "root $srcdir" "library $libsrc"
+               # (the variables naming the files above by path are left out: a file is in the key by its contents, so a
+               # probe in another work dir, whose upstream-defs.txt is its own copy, finds the state)
+               env | grep -E '^RF_[A-Z_]*=' | grep -v -E '^RF_(PROBE|PROBE_WORK|PROBE_ROUNDS|PROBE_STATE|PROBE_STATE_DIR|PACK_DUMP|PACK_DUMP_PRE|MEM_TRACE|FACT_TRACE|CORE_NATIVE|EXTRA_IFACE|UPSTREAM_DEFS|CORE_ATTRS|STD_EXPORTS|CTFE_NATIVE)=' | LC_ALL=C sort | sed 's/^/setting /'; } )
+      for sp in "${specs[@]}"; do
+        n=${sp%%=*} pf=$srcdir/${sp#*=} rec=$rw/${sp%%=*}/${sp%%=*}.record.edn
+        lines=$(printf '%s\n%s  program %s\n%s  record %s\n' "$pin" "$(sha256sum < "$pf" | cut -c1-64)" "${pf#"$root"/}" "$(sha256sum < "$rec" | cut -c1-64)" "$n.record.edn")
+        key=$(printf '%s\n' "$lines" | sha256sum | cut -c1-24) want=$key
+        printf '%s\n' "$lines" > "$psd/$n.$key.inputs"
+        if [ "${RF_PROBE_STATE:-}" = reuse ] && [ -n "${RF_PROBE:-}" ] && [ ! -f "$psd/$n.$key.edn" ]; then
+          pl=$(grep '  program ' <<< "$lines") rl=$(grep '  record ' <<< "$lines")
+          for o in $(ls -t "$psd/$n".*.edn 2>/dev/null); do ok=${o%.edn}; ok=${ok##*.}
+            if grep -qxF "$pl" "$psd/$n.$ok.inputs" 2>/dev/null && grep -qxF "$rl" "$psd/$n.$ok.inputs"; then
+              echo "rsi-probe: $n: RF_PROBE_STATE=reuse: the state $ok, made with other inputs: $(diff "$psd/$n.$ok.inputs" "$psd/$n.$key.inputs" | sed -n 's/^> //p' | sed -E 's/^[0-9a-f]{64}  //; s|.*/||' | paste -sd' ' - | cut -c1-600)" >&2
+              want=$ok; break
+            fi
+          done
+        fi
+        echo "$want" > "$psd/$n.want"
+      done
+    else unset RF_PROBE_STATE_DIR; fi
+    : > "$rw/batch.log"; : > "$rw/mono-all.log"; bsz=${RF11_BATCH:-6}
+    # queue 600k: each batch process's soft memory limit (GOMEMLIMIT). RF11_GOMEMLIMIT when set; else, outside the gate, a quarter of
+    # MemAvailable at the run's start, at least 1800MiB and at most 4500MiB: a sample's batch holds 4 to 7 GB live, and under the
+    # old fixed 1800MiB its collector ran back to back (600c's std probe: two hours of codegen at about 45% CPU, 8.4 GB resident).
+    # Under the gate (GATE_STEP_MEM_GIB) 1800MiB as before, capped at the step's admission by bin/gate-policy mem; in a cgroup with a
+    # memory.max (bin/heavy-lock's job group) at most 80% of it, so that the collector works before the group's hard limit
+    # (the rule shared since with lib-unit's verbs and std-assemble: bin/lib/repr-rust/gomem.bash)
+    gml=$(rf_gomemlimit "${RF11_GOMEMLIMIT:-}" "$("$root/bin/gate-policy" mem 1800MiB)")
+    # queue 600k: and its GOGC, RF11_GOGC when set, else 200 (jrt's own default, DefaultGOGC), not the caller's: the lines' env.sh
+    # sets GOGC=50 for every tool, which made a batch's collector run at 1.5 times the live heap, four times as often (unwind's
+    # probe: 314 s of CPU against 216 at 200, the soft limit above bounding the heap either way)
+    ggc=$(rf_gogc "${RF11_GOGC:-}")
+    echo "rsi-build: GOMEMLIMIT $gml, GOGC $ggc for each batch process (RF11_GOMEMLIMIT: ${RF11_GOMEMLIMIT:-unset}, RF11_GOGC: ${RF11_GOGC:-unset})"
+    for ((i = 0; i < ${#specs[@]}; i += bsz)); do
+      (cd "$root" && PATH=$stubs:$PATH BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=$ed RF_OVERFLOW_CHECKS=1 RF_MONO_LIB=$libsrc RF_SRC_ROOT=$srcdir GOMEMLIMIT=$gml GOGC=$ggc GOMAXPROCS=${RF11_PROCS:-4} \
+         arbace_tool -m arbace.rust.front.build-run batch "$crates" "$fd" "$rw" --std "${specs[@]:$i:$bsz}" 2>&1 |
+         grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >> "$rw/batch.log")
+      # RF14: each batch's mono-check of its programs' native facts against their records (the batch rewrites mono.log)
+      grep -v '^mono-check: [0-9]* programs: ' "$rw/mono.log" >> "$rw/mono-all.log" 2>&1
+    done
+    own=0
+    for i in "${!ids[@]}"; do
+      id=${ids[$i]} n=$(rfr_name "$id")
+      why=$(grep -m1 "^run-built: $n: " "$rw/batch.log" | sed "s/^run-built: $n: //")
+      [ -n "$why" ] || why="the pipeline did not report ($rw/batch.log)"
+      if [ "$why" = ready ]; then
+        nrec=$(grep '^record ' "$rw/$n/build-run.log" | grep -v -E "\((core|alloc|std|hashbrown)'s body" | wc -l)
+        if [ "$nrec" = 0 ]; then echo "$id	own	$(grep -m1 "^build-run: $n: facts" "$rw/$n/build-run.log" | sed "s/^build-run: $n: //")"; own=$((own+1))
+        else echo "$id	pack	$nrec of the program's bodies not ours: $(grep '^record ' "$rw/$n/build-run.log" | grep -v -E "\((core|alloc|std|hashbrown)'s body" | head -1 | cut -c1-200)"; fi
+      else echo "$id	pack	$why" | cut -c1-400; fi
+      # the module's forms are the record's size: kept with RF11_KEEP=1
+      [ "${RF11_KEEP:-0}" = 1 ] || rm -f "$rw/$n/$n.mono.edn" "$rw/$n/$n.ours.c"
+    done > "$rw/front.tsv"
+    # C4: the inputs the run read (the case inputs' writer, arbace.rust.check/write-case-inputs, reads WORK/front/CORPUS/inputs.tsv)
+    for id in "${ids[@]}"; do printf '%s\tc4\t%s\n' "$id" "${c4:-the helper's std-iface.edn and std-crates-rsi.edn (the rlibs')}"; done > "$rw/inputs.tsv"
+    cut -f2,3 "$rw/front.tsv" | sed -E 's/ \(.*//; s/^own\t.*/own/' | sort | uniq -c | sort -rn
+    # (board item 5: the newest 4 probe states of each program kept, and the inputs of a key whose state is kept or wanted)
+    if [ -n "${RF_PROBE_STATE_DIR:-}" ]; then
+      for sp in "${specs[@]}"; do n=${sp%%=*}
+        ls -t "$psd/$n".*.edn 2>/dev/null | tail -n +5 | while read -r o; do rm -f "$o" "${o%.edn}.inputs"; done
+        for i in "$psd/$n".*.inputs; do [ -f "$i" ] || continue; k=${i%.inputs}; k=${k##*.}
+          [ -f "${i%.inputs}.edn" ] || [ "$k" = "$(cat "$psd/$n.want" 2>/dev/null)" ] || rm -f "$i"; done
+      done
+    fi
+    # S4: with --native-core, each program's core roots taken natively and judged against the record's instance (pack-compare)
+    if [ -n "${RF_CORE_NATIVE:-}" ]; then
+      for id in "${ids[@]}"; do n=$(rfr_name "$id"); l=$rw/$n/build-run.log; [ -f "$l" ] || continue
+        echo "rsi-build: $n: core roots native $(grep -c '^native .*core.s body built by Arbace' "$l"), from the pack $(grep -c "^record .*(core's body" "$l");" \
+             "against the record: $(grep '^pack-compare [a-z0-9-]* ' "$l" | grep -v '^pack-compare control' | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')" \
+             "$(grep -m1 '^pack-compare control ' "$l" | sed 's/^pack-compare //')"
+        # queue 443: alloc's and std's roots, judged at the instance (taken only when equal to the record's, up to -O0's passes)
+        for c in alloc std; do
+          echo "rsi-build: $n: $c roots native $(grep -c "^native .*($c's body built by Arbace" "$l"), from the pack $(grep -c "^record .*($c's body" "$l");" \
+               "against the record: $(grep "^pack-compare-$c " "$l" | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')" \
+               "callees judged: $(grep "^pack-compare-$c-callee " "$l" | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')"
+        done
+        grep -m1 '^pack-compare control-instance' "$l" | sed "s/^pack-compare /rsi-build: $n: /"
+        # queue 600 (rust-host-pack): RF_NATIVE_CONTROL=1's perturbed roots, every one of which must differ
+        [ -n "${RF_NATIVE_CONTROL:-}" ] && echo "rsi-build: $n: native control (perturbed roots): differ $(grep -c '^native-control differs' "$l"), PASSED (a bug) $(grep -c '^native-control PASSED' "$l")"
+        # queue 448: core's instance-judged roots (core-export --rsi-outside), the roots collected through the record's library
+        # bodies, the bodies built natively and those codegen refused (the record's body of the symbol taken: codegen-fallback)
+        echo "rsi-build: $n: core judged at the instance: $(grep '^pack-compare-core ' "$l" | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')" \
+             "callees judged: $(grep '^pack-compare-core-callee ' "$l" | cut -d' ' -f2 | sort | uniq -c | awk '{printf "%s %s, ", $2, $1}')"
+        nb=$(grep -m1 "^build-run: $n: facts" "$rw/batch.log" | sed -n 's/.*built natively \([0-9]*\).*/\1/p')
+        cf=0; [ -f "$rw/$n/$n.codegen-fallback.txt" ] && cf=$(wc -l < "$rw/$n/$n.codegen-fallback.txt")
+        echo "rsi-build: $n: library bodies built natively ${nb:-0}, codegen's fallback to the record's ${cf}; $(grep -m1 '^rec-items: ' "$l" | sed 's/^rec-items: //')"
+        # 443-4 (b): the native bodies refused at plan time for a constant left unevaluated by a def id (the record's kept)
+        u=$(grep -E '^record(-kept)? .*an unevaluated constant of a local def id' "$l" | sed -E 's/^record(-kept)? ([^(]*) \(.*/\2/' | LC_ALL=C sort -u | paste -sd';' -)
+        echo "rsi-build: $n: refused at plan time (an unevaluated constant of a def id): $(grep -c -E '^record(-kept)? .*an unevaluated constant of a local def id' "$l")${u:+: $u}"
+      done
+    fi
+    # queue 600 (rust-host-pack, the switch's census, 600-7): each program's library bodies left the pack's (C2's rows), by
+    # program, crate, name and why (the plan's refusal: no export holds the def, the instance differs from the record's, ...),
+    # into WORK/c2-census.tsv: the defs no export holds are key proposals for lib-unit's lists, the instances that differ rows
+    # for the VM's claims file
+    if [ -n "${RF_CORE_NATIVE:-}" ]; then
+      for id in "${ids[@]}"; do n=$(rfr_name "$id"); l=$rw/$n/build-run.log; [ -f "$l" ] || continue
+        grep -E "^record .* \(([a-z0-9_]+)'s body: " "$l" | sed -E "s/^record (.*) \(([a-z0-9_]+)'s body: (.*)\)$/$n\t\2\t\1\t\3/"
+      done | c2_class > "$rw/c2-census.tsv"
+      # queue 600e (board 600e-2): the class table, the census's rows by their class (the fifth column), most first
+      cut -f5 "$rw/c2-census.tsv" | LC_ALL=C sort | uniq -c | sort -rn | awk '{c=$1; $1=""; print c "\t" substr($0, 2)}' > "$rw/c2-classes.tsv"
+      echo "rsi-build: c2 census: $(wc -l < "$rw/c2-census.tsv") library bodies from the pack ($rw/c2-census.tsv, by class $rw/c2-classes.tsv): $(head -8 "$rw/c2-classes.tsv" |
+        awk -F'\t' '{printf "%s%s %d", (n++ ? "; " : ""), $2, $1}')"
+    fi
+    echo "rsi-build: $own of ${#ids[@]} programs from Arbace's MIR (the rest from rustc's IR packs); stub calls: $(wc -l < "$stubs/stubs.log"); $skipped skipped (no record in the pack)" ;;
+  rsi-native)
+    # RF11, by hand (the oracle tier's way: rustc as the linker driver, clang for the shim, gcc): the day's run of rsi-build's
+    # modules where std's lowered library (bin/rsi runtime-ci, the ci leg's: about four hours to make) is not at hand: each own
+    # program's codegen unit (.tmp/rust-front/rsi/NAME/NAME.ours.ll) in place of rustc's (bin/lib/rsi/link's RSI_FRONT_IR, rsi's
+    # lowering with --native-std, gcc -O0), linked by rustc with rsi's std build's rlibs, run as bin/rsi check runs a program
+    # (env -i, an empty standard input, its outputs normalized as run-program's), its status and outputs' digests against the
+    # judge's recorded run (test/rust/ref-rustc-1.99.1.edn). Not a check of the gate's: bin/rsi check --front own is (the ci leg)
+    shift
+    rw=${RF11_WORK:-$work/rsi}; sys=$(rf11_rsi_sysroot) || exit 1
+    rt=$work/rt
+    if [ ! -f "$rt/native.o" ] || [ ! -f "$rt/try.o" ]; then
+      mkdir -p "$rt"
+      (cd "$root" && arbace_tool -m arbace.cpp.lower lower-rt "$root/arbace/rust/rt/native.c.ae" "$rt/native.c" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >&2)
+      gcc -std=gnu23 -O0 -w -fno-builtin -fno-strict-aliasing -ffp-contract=off -c "$rt/native.c" -o "$rt/native.o" || exit 1
+      rustc --sysroot "$sys" --edition 2024 --crate-type=lib --emit=obj -Copt-level=0 -Cdebuginfo=0 "$root/test/rust/runtime/native/try.rs" -o "$rt/try.o" 2> "$rt/try.log" || { cat "$rt/try.log"; exit 1; }
+    fi
+    . "$root/bin/lib/rsi/plan.bash"
+    : > "$rw/empty"; ran=0 ok=0
+    while IFS=$'\t' read -r id mode _; do
+      [ "$mode" = own ] || continue
+      n=$(rfr_name "$id")
+      if [ $# -gt 0 ]; then printf ' %s ' "$*" | grep -q " $n " || continue; fi
+      [ -f "$rw/$n/$n.ours.ll" ] || { echo "rsi-native: $n: front.tsv says own but $rw/$n/$n.ours.ll is missing"; ran=$((ran+1)); continue; }
+      d=$rw/$n/native; rm -rf "$d"; mkdir -p "$d/low" "$d/run"
+      ed=$(rfr_rsi_list | awk -F'\x1f' -v id="$id" '$1 == id {print $3; exit}')
+      (cd "$root" && RSI_LOW="$d/low" RSI_RT="$rt" RSI_FRONT_IR="$rw/$n/$n.ours.ll" RSI_KEEP=1 rustc --sysroot "$sys" --edition "$ed" -A unused -A internal_features -Cdebuginfo=0 \
+         -Zshare-generics=no -C codegen-units=1 -C save-temps --emit=llvm-ir,link -C linker="$root/bin/lib/rsi/link" -C linker-flavor=gcc "$id" -o "$d/prog" > "$d/link.log" 2>&1) ||
+        { echo "rsi-native: $n: the link failed ($(grep -v '^ *$' "$d/link.log" | tail -1 | cut -c1-200))"; ran=$((ran+1)); continue; }
+      { (cd "$d/run" && env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$d/run" timeout 60 "$d/prog" < "$rw/empty" > "$d/out" 2> "$d/err"); } 2> "$d/signal.log"; st=$?
+      plan_norm "$d/out" "$d/err"
+      ref=$(grep -F "{:id \"$id\" " "$root/test/rust/ref-rustc-1.99.1.edn" | head -1)
+      want_st=$(printf '%s' "$ref" | sed -n 's/.* :status \([0-9a-z]*\) .*/\1/p')
+      want_out=$(printf '%s' "$ref" | sed -n 's/.* :stdout "\([0-9a-f]*\)".*/\1/p')
+      want_err=$(printf '%s' "$ref" | sed -n 's/.* :stderr "\([0-9a-f]*\)".*/\1/p')
+      got_out=$(sha256sum < "$d/out" | cut -c1-64) got_err=$(sha256sum < "$d/err" | cut -c1-64)
+      ran=$((ran+1))
+      if [ "$st" = "$want_st" ] && [ "$got_out" = "$want_out" ] && [ "$got_err" = "$want_err" ]; then ok=$((ok+1)); echo "rsi-native: $n: status $st, stdout and stderr as rustc's recorded run"
+      else echo "rsi-native: $n: rustc's recorded status $want_st, ours $st$([ "$got_out" = "$want_out" ] || echo ", stdout differs")$([ "$got_err" = "$want_err" ] || echo ", stderr differs") ($d)"; fi
+    done < "$rw/front.tsv"
+    echo "rsi-native: $ok of $ran own programs give rustc's recorded run (the native leg, by hand)" ;;
+  run-native)
+    # RF3: a program whose own unit is the front's IR, linked with the host's native std as rsi's native-std leg links the
+    # oracle's (bin/lib/rsi/link, RSI_FRONT_IR): the unit lowered by rsi's lowering, gcc -O0; status and stdout against the
+    # program built by rustc alone
+    shift
+    f=$(realpath "$1"); n=$(basename "$f" .rs); out=$work/native/$n; mkdir -p "$out"
+    rt=$work/rt
+    if [ ! -f "$rt/native.o" ]; then
+      mkdir -p "$rt"
+      GCC_FLAGS="-std=gnu23 -O0 -w -fno-builtin -fno-strict-aliasing -ffp-contract=off"
+      (cd "$root" && arbace_tool -m arbace.cpp.lower lower-rt "$root/arbace/rust/rt/native.c.ae" "$rt/native.c" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >&2)
+      gcc $GCC_FLAGS -c "$rt/native.c" -o "$rt/native.o"
+      rustc --edition 2024 --crate-type=lib --emit=obj -Copt-level=0 -Cdebuginfo=0 "$root/test/rust/runtime/native/try.rs" -o "$rt/try.o" 2> "$rt/try.log"
+    fi
+    (cd "$out" && "$helper" rustc --mono-mir "$n.mono.edn" -- --edition 2024 --crate-type bin -A warnings -C opt-level=0 -C debuginfo=0 -Zshare-generics=no -o "$n.h.bin" "$f" > "$n.log" 2>&1) || { echo "run-native: the helper failed ($out/$n.log)" >&2; exit 1; }
+    cd "$root"
+    arbace_tool -m arbace.rust.back.check --emit-mono "$out" "$n" --native 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >&2
+    [ -f "$out/$n.ours.ll" ] || { echo "run-native: unsupported by the front (see above)" >&2; exit 125; }
+    rm -rf "$out/low"; mkdir -p "$out/low"
+    (cd "$(dirname "$f")" && RSI_LOW="$out/low" RSI_RT="$rt" RSI_FRONT_IR="$out/$n.ours.ll" RSI_KEEP=1 rustc --edition 2024 -A warnings -C opt-level=0 -C debuginfo=0 -Zshare-generics=no \
+       -C codegen-units=1 -C save-temps --emit=llvm-ir,link -C linker="$root/bin/lib/rsi/link" -C linker-flavor=gcc "$f" -o "$out/$n.front.bin" > "$out/link.log" 2>&1) || { echo "run-native: the link failed ($out/link.log)" >&2; tail -5 "$out/link.log" >&2; exit 125; }
+    (cd "$(dirname "$f")" && rustc --edition 2024 -A warnings -C opt-level=0 -C debuginfo=0 "$f" -o "$out/$n.rustc.bin" 2>/dev/null)
+    "$out/$n.rustc.bin" > "$out/rustc.out" 2> "$out/rustc.err"; a=$?
+    "$out/$n" > "$out/front.out" 2> "$out/front.err"; b=$?
+    # the thread ids a panic prints are run-program's normalization too (RR5)
+    norm() { sed -E "s/^(thread '[^']*') \([0-9]+\)/\1 (N)/" "$1"; }
+    if [ "$a" = "$b" ] && cmp -s "$out/rustc.out" "$out/front.out" && [ "$(norm "$out/rustc.err")" = "$(norm "$out/front.err")" ]; then echo "run-native: $n: status $b, stdout and stderr equal to rustc's"; else echo "run-native: $n: rustc $a, front $b (outputs in $out)"; exit 1; fi ;;
+  collect)
+    # RF3: the collector slice (arbace.rust.back.collect) over each program's mono dump (made by `coverage` or this verb), its
+    # set of items against rustc's
+    shift
+    out=$work/mono; mkdir -p "$out"
+    names=()
+    for f in "$@"; do
+      n=$(basename "$f" .rs); names+=("$n"); f=$(realpath "$f")
+      pf=""; grep -q '^#!\[no_std\]' "$f" && ! grep -q eh_personality "$f" && pf="-C panic=abort"
+      [ -f "$out/$n.mono.edn" ] ||
+      (ulimit -v 4000000; cd "$out" && "$helper" rustc --mono-mir "$n.mono.edn" -- --edition 2024 --crate-type bin -A warnings \
+         -C opt-level=0 -C debuginfo=0 $pf -Zshare-generics=no --emit=llvm-ir -o "$n.ll" "$f" > "$n.log" 2>&1) || echo "collect: $f: rustc failed" >&2
+    done
+    cd "$root" && arbace_tool -m arbace.rust.back.collect "$out" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+  coverage)
+    # RF3's coverage: the mono items rustc collects for each program (the helper's --mono-mir: monomorphic MIR, symbols, resolved
+    # callees) through arbace.rust.back.codegen, each function judged against rustc's own IR of the same symbol
+    shift
+    out=$work/mono; mkdir -p "$out"
+    names=()
+    for f in "$@"; do
+      n=$(basename "$f" .rs); names+=("$n"); f=$(realpath "$f")
+      # the flags a program's first lines ask for: a no_std program without its own eh_personality is built with panic=abort
+      pf=""; grep -q '^#!\[no_std\]' "$f" && ! grep -q eh_personality "$f" && pf="-C panic=abort"
+      [ -f "$out/$n.mono.edn" ] && [ "${COVERAGE_REDUMP:-}" != 1 ] ||
+      (ulimit -v 4000000; cd "$out" && "$helper" rustc --mono-mir "$n.mono.edn" -- --edition 2024 --crate-type bin -A warnings \
+         -C opt-level=0 -C debuginfo=0 -C no-prepopulate-passes $pf -Zshare-generics=no --emit=llvm-ir -o "$n.ll" "$f" > "$n.log" 2>&1) || { echo "coverage: $f: rustc failed ($out/$n.log)" >&2; }
+    done
+    cd "$root"
+    for n in "${names[@]}"; do
+      GOMEMLIMIT=1500MiB arbace_tool -m arbace.rust.back.coverage "$out" "$n" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    done
+    arbace_tool -m arbace.rust.back.coverage --summary "$out" ;;
+  codegen-check)
+    # RF3: no_std programs (test/rust/front/*.rs) through rustc's IR and MIR, then arbace.rust.back.codegen's forms judged
+    shift
+    out=$work/rf3; mkdir -p "$out"
+    names=()
+    for f in "$@"; do
+      n=$(basename "$f" .rs); names+=("$n"); f=$(realpath "$f")
+      oc=-Coverflow-checks=off; grep -q '^// rf: overflow-checks' "$f" && oc=-Coverflow-checks=on
+      (ulimit -v 4000000; cd "$out" && "$helper" rustc --mir "$n.mir.txt" --mir-data "$n.mir.edn" -- --edition 2024 --crate-type bin -A warnings \
+         -C opt-level=0 -C debuginfo=0 -C no-prepopulate-passes -C panic=abort $oc -Zshare-generics=no --emit=llvm-ir -o "$n.ll" "$f" > "$n.log" 2>&1) || { echo "codegen-check: $f: rustc failed ($out/$n.log)" >&2; }
+    done
+    cd "$root" && arbace_tool -m arbace.rust.back.check "$out" "${names[@]}" || st=1
+    rm -f "$out"/*.ours.ll
+    # the run: our IR assembled and linked by clang against musl, the exit status against rustc's own executable's
+    arbace_tool -m arbace.rust.back.check --emit "$out" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' >&2
+    ran=0 okrun=0
+    for n in "${names[@]}"; do
+      f=$(ls "$root"/test/rust/front/$n.rs)
+      [ -f "$out/$n.ours.ll" ] || { echo "run: $n: not run (a function is unsupported)"; continue; }
+      oc=-Coverflow-checks=off; grep -q '^// rf: overflow-checks' "$f" && oc=-Coverflow-checks=on
+      ( cd "$out" && RUSTC_BOOTSTRAP=1 rustc --edition 2024 -A warnings -C opt-level=0 -C panic=abort $oc --crate-type bin "$f" -o "$n.rustc.bin" >> "$n.log" 2>&1 \
+        && clang -w "$n.ours.ll" -o "$n.ours.bin" >> "$n.log" 2>&1 ) || { echo "run: $n: build failed ($out/$n.log)"; continue; }
+      "$out/$n.rustc.bin"; a=$?
+      "$out/$n.ours.bin"; b=$?
+      ran=$((ran+1)); if [ "$a" = "$b" ]; then okrun=$((okrun+1)); else echo "run: $n: rustc's status $a, ours $b"; fi
+    done
+    echo "codegen-run: $okrun of $ran programs give the status rustc's executable gives"
+    exit ${st:-0} ;;
+  *) sed -n '2,/^root=/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac

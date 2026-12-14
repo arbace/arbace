@@ -1,0 +1,569 @@
+;; method-member-of? and its helpers reimplement, for the native model, jdk26u
+;; (https://github.com/openjdk/jdk26u at baf63fbe42b8758448fee570a9d9bb914272d259)'s
+;; src/jdk.compiler/share/classes/com/sun/tools/javac/code/Symbol.java (MethodSymbol.isInheritedIn,
+;; isInheritedIn, hiddenInInternal, isMemberOf), whose notice follows (LICENSE.md, "OpenJDK (jdk26u)"):
+;;
+;; Copyright (c) 1999, 2025, Oracle and/or its affiliates. All rights reserved.
+;; DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+;;
+;; This code is free software; you can redistribute it and/or modify it
+;; under the terms of the GNU General Public License version 2 only, as
+;; published by the Free Software Foundation.  Oracle designates this
+;; particular file as subject to the "Classpath" exception as provided
+;; by Oracle in the LICENSE file that accompanied this code.
+;;
+;; This code is distributed in the hope that it will be useful, but WITHOUT
+;; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+;; FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+;; version 2 for more details (a copy is included in the LICENSE file that
+;; accompanied this code).
+;;
+;; You should have received a copy of the GNU General Public License version
+;; 2 along with this work; if not, write to the Free Software Foundation,
+;; Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+;;
+;; Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+;; or visit www.oracle.com if you need additional information or have any
+;; questions.
+
+(ns arbace.repr.java.nattr
+  "The native attribution provider (doc/classes/JAVA-FRONTEND-SURVEY.md, \"As built: JN9a\"): the scope
+  and declarations tiers' facts answered without javac, from the native parser's trees
+  (arbace.repr.java.scope's walk over arbace.repr.java.decls's declarations, with the platform's
+  class files), behind arbace.repr.java.attr; and their check against javac on Arbace's answers,
+  fact by fact.
+
+  Each fact the provider answers is asked of javac too (its twin's answer, by position): both are
+  rendered as data (`jdata-*`, `ndata-*`: symbols by their identity and declared properties, types
+  structurally, annotation values) and compared, the outcome counted by fact (:equal, :differ;
+  :declined when the provider leaves a fact of its tiers to javac: an inferred type, a diamond), the
+  first differences kept with their positions. The converter is then given the native answer itself
+  and reads it through arbace.repr.java.model (JFS75 (b), \"As built: JFS75 (b)\"): the native model's
+  symbols, types and annotation values; javac's symbol of a declaration of the unit met in a higher
+  tier's answer is its native twin's (`canon`); the model's reads are counted (`read!`), and the
+  reads the native tiers cannot answer find javac's symbol of the declaration (rl-class, rl-method,
+  rl-local, rl-field: by the declaration's twin, or by name), not built ones."
+  (:require [arbace.repr.java.decls :as d]
+            [arbace.repr.java.scope :as sc]
+            [arbace.repr.java.javac-hook :as hook]
+            [arbace.string :as str])
+  (:import [java.util IdentityHashMap]))
+
+(set! *warn-on-reflection* true)
+
+;;; ------------------------------------------------------------------------------------------
+;;; The provider of a unit
+
+(defn provider
+  "The provider for native unit `uctx` (entered in its registry) paired with javac's unit by `index`
+  (arbace.repr.java.attr/index's); its answers walked now. `check` an atom of the run's outcomes
+  {fact {outcome n}}, `diffs` an atom of the first differences."
+  [uctx index check diffs]
+  (let [ans (sc/walk-unit uctx)
+        ^IdentityHashMap tw (:twins index)
+        sym->native (IdentityHashMap.)]
+    ;; javac's declarations' symbols -> their native nodes (javac's half's, JN10: twins only with javac)
+    (when tw (hook/call-fixed! :nattr/sym->native tw sym->native))
+    (doto {:uctx uctx :reg (:reg uctx) :ans ans :twins tw :sym->native sym->native :check check :diffs diffs
+     :file (:file uctx) :reads (java.util.HashMap.) :etypes (IdentityHashMap.) :choices (IdentityHashMap.)
+     :checked (IdentityHashMap.) :polys (IdentityHashMap.) :pmts (IdentityHashMap.) :args-checked (IdentityHashMap.) :lambdas (IdentityHashMap.) :mrefs (IdentityHashMap.) :mref-kinds (IdentityHashMap.) :pattern-components (IdentityHashMap.)
+     :local-flats (java.util.HashMap.) :flat-locals (java.util.HashMap.) :record-anns (IdentityHashMap.)}
+      (as-> p (let [^java.util.Map m (:memo uctx)] (locking m (.put m :provider (java.lang.ref.WeakReference. p))))))))
+
+(defn provider-of
+  "The provider of native unit `uctx` (once made: a weak reference in its memo, the registry keeping
+  its units)."
+  [uctx]
+  (when uctx
+    (let [^java.util.Map m (:memo uctx)]
+      (some-> ^java.lang.ref.WeakReference (locking m (.get m :provider)) .get))))
+
+(defn answer
+  "The native answers of node `t` (a name the walk could not resolve looked up again: :retry-lookup)."
+  [p t]
+  (let [a (.get ^IdentityHashMap (:ans p) t)]
+    (if-let [r (:retry-lookup a)]
+      (if-let [[k x] @r] (assoc a k x) a)
+      a)))
+
+(defn- answer0 "The native answers of node `t`." [p t] (.get ^IdentityHashMap (:ans p) t))
+
+(def ^:private keep-declined? (some? (System/getenv "REPR_JAVA_ATTR_DECLINED")))
+
+(def ^:dynamic *max-diffs* (if keep-declined? 100000 400))
+
+(defn decline-reason
+  "A decline's reason as a key (JFS100 (b)): its message without the names it gives (after a colon,
+  a name or tag ending it)."
+  [why]
+  (if-not (string? why)
+    "-"
+    (let [w (str/replace why #"^repr/java decls: declined: " "")
+          w (first (str/split w #": " 2))]
+      (str/replace w #"^(no symbol|no field|no operator|an expression|no environment for) .*$" "$1"))))
+
+(defn record!
+  "Count outcome `o` (:equal, :differ, :declined) of fact `id` (a decline also by its reason, under
+  :why/<fact>, JFS100 (b)); keep a difference's data."
+  [p id o t ndata jdata]
+  (swap! (:check p) update-in [id o] (fnil inc 0))
+  (when (= o :declined)
+    (swap! (:check p) update-in [(keyword "why" (str (namespace id) "." (name id))) (decline-reason ndata)] (fnil inc 0)))
+  (when (or (= o :differ) (and (= o :declined) keep-declined?))
+    (swap! (:diffs p) (fn [ds] (if (< (count ds) *max-diffs*)
+                                 (conj ds {:fact id :file (:file p) :pos (:pos t) :tag (:tag t)
+                                           :native ndata :javac jdata})
+                                 ds)))))
+
+;;; ------------------------------------------------------------------------------------------
+;;; Data: javac's answers and the native ones, rendered alike
+
+(def CMASK
+  (bit-or 0xfff d/SYNTHETIC d/ANNOTATION d/ENUM d/DEPRECATED d/DEFAULT d/SEALED d/NON_SEALED
+          d/DEPRECATED_ANNOTATION d/DEPRECATED_REMOVAL d/RECORD))
+(def MMASK
+  (bit-or 0xfff d/SYNTHETIC d/DEPRECATED d/VARARGS d/DEFAULT d/DEPRECATED_ANNOTATION d/DEPRECATED_REMOVAL
+          d/RECORD d/BRIDGE d/COMPACT_RECORD_CONSTRUCTOR d/GENERATEDCONSTR d/ANONCONSTR))
+(def FMASK
+  (bit-or 0xfff d/SYNTHETIC d/ENUM d/DEPRECATED d/HASINIT d/DEPRECATED_ANNOTATION d/DEPRECATED_REMOVAL
+          d/RECORD d/GENERATED_MEMBER))
+(def LMASK (bit-or 0xfff d/PARAMETER d/HASINIT d/VARARGS d/UNION))
+
+(defn jcid "A javac class symbol's identity: its flat name; a local class's its declaration's position (javac's half's)." [p c]
+  (hook/call-fixed! :nattr/jcid p c))
+
+(defn ncid "A native class symbol's identity (jcid's)." [c]
+  (if (d/local-class? c) [:local (:pos (:tree c))] (:flat c)))
+
+(declare jtype jcompound ntype ncompound)
+
+(def ^:dynamic *unit-file*
+  "The file of the unit whose facts are rendered (a method of another file's source is named as a
+  class file's is, as javac's side names it: jtvar-owner), nil: every source method by position."
+  nil)
+
+(defn- ntvar-owner [o]
+  (case (:sk o)
+    :class (ncid o)
+    :method (if-let [t (and (:tree o)
+                            (or (nil? *unit-file*) (= *unit-file* (:file (:uctx (:owner o)))))
+                            (:tree o))]
+              [:m (:pos t)]
+              [:m (ncid (:owner o)) (:name o)])
+    [:owner (str o)]))
+
+(defn jtype
+  "javac type `t` as data (javac's half's)."
+  [p t]
+  (when t (hook/call-fixed! :nattr/jtype p t)))
+
+(defn ntype
+  "Native type `t` (arbace.repr.java.decls's) as data."
+  [t]
+  (cond
+    (nil? t) nil
+    (keyword? t) t
+    :else
+    (case (:k t)
+      :class (if-let [alts (:union-alts t)]
+               [:union (mapv ntype alts)]
+               [:class (ncid (:c t)) (mapv ntype (:args t)) (some-> (:outer t) ntype) (mapv ncompound (:anns t))])
+      :array [:array (ntype (:e t)) (mapv ncompound (:anns t))]
+      :tvar (if (:captured (:tv t))
+              [:captured]
+              [:tvar (:name (:tv t)) (ntvar-owner (:owner (:tv t))) (mapv ncompound (:anns t))])
+      :wild [:wild (:bk t) (when (:t t) (ntype (:t t)))]
+      :inter (if-let [alts (:union-alts t)] [:union (mapv ntype alts)] [:inter (mapv ntype (:ts t))])
+      :union [:union (mapv ntype (:ts t))]
+      :null :null
+      [:other t])))
+
+(defn const-data [k v]
+  [k (case k
+       (:int :short :char :byte :boolean) (str (long v))
+       :long (str (long v))
+       :float (str (Float/floatToIntBits (unchecked-float v)))
+       :double (str (Double/doubleToLongBits (double v)))
+       (str v))])
+
+(defn jcompound "javac's annotation compound `c` as data (javac's half's)." [p c] (hook/call-fixed! :nattr/jcompound p c))
+
+(defn- nvalue [v]
+  (cond
+    (:const v) (into [:const] (apply const-data (:const v)))
+    (:class v) [:class (ntype (:class v))]
+    (:enum v) [:enum (ncid (:enum v)) (:name v)]
+    (:array v) [:array (mapv nvalue (:values v))]
+    (:compound v) (ncompound (:compound v))
+    :else [:error]))
+
+(defn ncompound [c]
+  (when c [:ann (ncid (:c c)) (mapv (fn [[n v]] [n (nvalue v)]) (:values c))]))
+
+(defn- ntparams [tvs] (mapv (fn [tv] [(:name tv) (mapv ntype (d/tvar-bounds tv))]) tvs))
+
+(defn jlocal-id "javac's local `s` as data (javac's half's)." [p s] (hook/call-fixed! :nattr/jlocal-id p s))
+
+(defn nlocal-id [e] [:local (:pos (:decl e))])
+
+(defn jdata
+  "javac's symbol `s` as data (a declaration's: its identity, flags and declared type; javac's half's)."
+  [p s decl?]
+  (when (some? s) (hook/call-fixed! :nattr/jdata p s decl?)))
+
+(defn ndata-local
+  "Native local entry `e` as data (jdata's of its symbol); its type nil when inferred (var, an
+  implicit lambda parameter)."
+  [e]
+  (let [d (:decl e)
+        t (d/vartype-of (:env e) d)
+        fl (let [fl (if (= :binding (:kind e))
+                        ;; a BindingSymbol's: its modifiers' flags, HASINIT
+                        (bit-or (long (get-in d [:mods :flags])) d/HASINIT)
+                        (d/check-flags :var (get-in d [:mods :flags]) {:owner-kind :local}))
+                   fl (if (:init d) (bit-or fl d/HASINIT) fl)
+                   fl (if (= :resource (:kind e)) (bit-or fl d/FINAL) fl)
+                   fl (if (= :TYPEUNION (get-in d [:vartype :tag])) (bit-or fl d/FINAL d/UNION) fl)]
+               fl)]
+    [:local (nlocal-id e) (:name e) (bit-and (long fl) LMASK) (ntype t)]))
+
+(defn ndata-field "Native field `f` as data (jdata's of its symbol)." [f]
+  [:field (ncid (:owner f)) (:name f) (bit-and (d/field-flags f) (long FMASK)) (ntype (d/field-type f))])
+
+(defn ndata-method "Native method `m` as data (jdata's of its symbol)." [p m]
+  (let [mt (d/method-type m)
+        d (:tree m)]
+    [:method (ncid (:owner m)) (:name m) (bit-and (d/method-flags m) (long MMASK))
+     [:mt (ntparams (:tparams mt)) (mapv ntype (:params mt)) (ntype (:ret mt)) (mapv ntype (:throws mt))]
+     (mapv :name (:params d))
+     (when-let [dv (:defaultValue d)]
+       (nvalue (d/annotation-value (d/method-env m) (:ret mt) dv)))]))
+
+(defn ndata-class
+  "Native class `c` as data (jdata's of its symbol); nil for an anonymous class of a diamond, whose
+  supertype is inferred."
+  [c]
+  [:class (ncid c) (bit-and (d/class-flags c) (long CMASK)) (ntparams (d/class-tparams c))
+   (ntype (d/class-supertype c)) (mapv ntype (d/class-interfaces c))])
+
+;;; ------------------------------------------------------------------------------------------
+;;; javac's symbols of native declarations (the model's bridges, arbace.repr.java.model/javac-of)
+
+(defn twin-of [p n]
+  (when d/*no-javac* (d/javac-needed! "javac's symbol of a native one"))
+  (.get ^IdentityHashMap (:twins p) n))
+
+(defn rl-class
+  "javac's class symbol for native class `c`: its declaration's twin (a class of this unit), else
+  Symtab's of its module and flat name (javac's half's)."
+  [p c]
+  (hook/call-fixed! :nattr/rl-class p c))
+
+(defn rl-method "javac's method symbol for native method `m` (javac's half's)." [p m] (hook/call-fixed! :nattr/rl-method p m))
+
+(defn rl-local
+  "javac's variable symbol for native local entry `e`: its declaration's twin's (javac's half's)."
+  [p e]
+  (hook/call-fixed! :nattr/rl-local p e))
+
+(defn rl-field "javac's field symbol for native field `f` (javac's half's)." [p f] (hook/call-fixed! :nattr/rl-field p f))
+
+;;; ------------------------------------------------------------------------------------------
+;;; The model behind the answers (JFS75 (b), arbace.repr.java.model): the unit's symbols native
+
+(defn canon
+  "`s` in the native model when it is javac's symbol of a declaration of this unit (its declaration's
+  twin's native symbol: a local entry, a field, a method, a class), else `s`."
+  [p s]
+  (if (hook/jsym? s)
+    (if-let [n (.get ^IdentityHashMap (:sym->native p) s)]
+      (let [a (answer p n)] (or (:local a) (:field a) (:method a) (:class a) s))
+      s)
+    s))
+
+(defn read!
+  "Count the model's read `k` answered as `o` (:native, :javac, :bridge) in the unit's provider."
+  [p k o]
+  (let [^java.util.HashMap m (:reads p)
+        kk [k o]]
+    (.put m kk (unchecked-inc (long (or (.get m kk) 0))))))
+
+(defn reads
+  "The provider's model reads: {read {outcome n}}."
+  [p]
+  (reduce (fn [acc [[k o] n]] (assoc-in acc [k o] n)) {} (:reads p)))
+
+(defn local-flags
+  "Native local entry `e`'s flags as javac's: its modifiers' (Check.checkFlags), HASINIT, a resource's
+  FINAL, a multi-catch parameter's FINAL | UNION; a pattern variable's (a BindingSymbol's) its
+  modifiers' with HASINIT."
+  ^long [e]
+  (let [d (:decl e)
+        fl (if (= :binding (:kind e))
+             (bit-or (long (get-in d [:mods :flags])) d/HASINIT)
+             (d/check-flags :var (get-in d [:mods :flags]) {:owner-kind :local}))
+        fl (if (:init d) (bit-or fl d/HASINIT) fl)
+        fl (if (= :resource (:kind e)) (bit-or fl d/FINAL) fl)
+        fl (if (= :TYPEUNION (get-in d [:vartype :tag])) (bit-or fl d/FINAL d/UNION) fl)]
+    fl))
+
+(defn strip-anns "Native type `t` without its type annotations, at every level." [t]
+  (if (map? t)
+    (cond-> t
+      (contains? t :anns) (assoc :anns [])
+      (:args t) (update :args #(mapv strip-anns %))
+      (:outer t) (update :outer strip-anns)
+      (:e t) (update :e strip-anns)
+      (:t t) (update :t strip-anns)
+      (:ts t) (update :ts #(mapv strip-anns %)))
+    t))
+
+(defn sub-class?
+  "ClassSymbol.isSubClass of native classes: `c` is `base` or a subclass of it (through the superclass
+  chain, and the chain's interfaces when `base` is an interface)."
+  [c base]
+  (or (identical? c base)
+      (loop [t (d/this-type c)]
+        (if (and (map? t) (= :class (:k t)))
+          (if (if (d/interface? base)
+                (some #(sub-class? (:c %) base) (filter #(= :class (:k %)) (d/interfaces t)))
+                (identical? (:c t) base))
+            true
+            (recur (d/supertype t)))
+          false))))
+
+(defn- accessible-in?
+  "Symbol.isAccessibleIn of native field `s` in class `c`."
+  [s c]
+  (let [fl (d/field-flags s)
+        o (:owner s)]
+    (case (int (bit-and fl 7))
+      1 true
+      2 (identical? o c)
+      4 (not (d/interface? c))
+      0 (loop [sup c]
+          (cond
+            (or (nil? sup) (identical? sup o)) (not (d/interface? c))
+            (not= (:pkg sup) (:pkg o)) false
+            :else (recur (let [st (d/supertype (d/this-type sup))] (when (and (map? st) (= :class (:k st))) (:c st))))))
+      true)))
+
+(defn- hidden-internal
+  "Symbol.hiddenInInternal of native field `s` from class `cur`: `s`, the field hiding it, or nil."
+  [s cur]
+  (if (identical? cur (:owner s))
+    s
+    (or (first (d/fields-named cur (:name s)))
+        (let [t (d/this-type cur)]
+          (reduce (fn [hidden st]
+                    (if (and (map? st) (= :class (:k st)))
+                      (let [x (hidden-internal s (:c st))]
+                        (cond (identical? x s) (reduced s) x x :else hidden))
+                      hidden))
+                  nil (cons (d/supertype t) (d/interfaces t)))))))
+
+(defn field-member-of?
+  "Symbol.isMemberOf of native field `s` in native class `c`: its owner, or a subclass of it that
+  inherits it (accessible) and does not hide it."
+  [s c]
+  (or (identical? (:owner s) c)
+      (and (sub-class? c (:owner s)) (accessible-in? s c)
+           (identical? s (hidden-internal s c)))))
+
+(defn retention
+  "Types.getRetention of native annotation class `c`: the value of its @Retention (\"SOURCE\",
+  \"CLASS\", \"RUNTIME\"), \"CLASS\" when it has none."
+  [c]
+  (d/memo c :retention
+          (fn []
+            (let [n (if (:src c)
+                      (when-let [a (first (filter #(d/annotation-is? (d/base-env c) % "java.lang.annotation.Retention")
+                                                  (get-in (:tree c) [:mods :annotations])))]
+                        (let [v (some (fn [[n v]] (when (= "value" n) v)) (:values (d/annotation-compound (d/base-env c) a false)))]
+                          (:name v)))
+                      (when-let [a (first (filter #(= "Ljava/lang/annotation/Retention;" (:type %)) (:annotations (:cf c))))]
+                        (let [v (get (:values a) "value")] (when (= \e (:tag v)) (:name v)))))]
+              (if (#{"SOURCE" "CLASS" "RUNTIME"} n) n "CLASS")))))
+
+(defn repeatable-container
+  "The containing annotation class of native annotation class `c`, the value of its @Repeatable (as
+  Annotate.getContainingType reads it), or nil when it has none."
+  [c]
+  (d/memo c :repeatable-container
+          (fn []
+            (if (:src c)
+              (when-let [a (first (filter #(d/annotation-is? (d/base-env c) % "java.lang.annotation.Repeatable")
+                                          (get-in (:tree c) [:mods :annotations])))]
+                (let [v (some (fn [[n v]] (when (= "value" n) v)) (:values (d/annotation-compound (d/base-env c) a false)))
+                      t (:class v)]
+                  (when (= :class (:k t)) (:c t))))
+              (when-let [a (first (filter #(= "Ljava/lang/annotation/Repeatable;" (:type %)) (:annotations (:cf c))))]
+                (let [v (get (:values a) "value")
+                      ^String desc (:class v)]
+                  (when (and (= \c (:tag v)) desc (str/starts-with? desc "L") (str/ends-with? desc ";"))
+                    (d/class-named (:reg c) (str/replace (subs desc 1 (dec (count desc))) "/" ".")))))))))
+;;; ------------------------------------------------------------------------------------------
+;;; The members and types tiers' answers as data ("As built: JN9b")
+
+(defn name-data
+  "The native symbol a name in code denotes as data (jname-data's): a field by owner and name, a
+  class as a declaration's, a package by name."
+  [s]
+  (case (:sk s)
+    :field [:field (ncid (:owner s)) (:name s) 0 nil]
+    :class (ndata-class s)
+    :package [:package (:name s)]
+    ;; a type variable: as javac's TypeVariableSymbol prints (jdata's :other)
+    :tvar [:other (:name s)]
+    [:other (str s)]))
+
+(defn jname-data "javac's symbol of a name in code as data (javac's half's)." [p s] (hook/call-fixed! :nattr/jname-data p s))
+
+(defn nconst-type
+  "A native constant expression's type as data: its type and its constant ([kind value], nil for
+  none); `t` a type or {:k :ctype :t type :const [k v]}."
+  [t]
+  (if (and (map? t) (= :ctype (:k t)))
+    [(ntype (:t t)) (apply const-data (:const t))]
+    [(ntype t) nil]))
+
+(defn jconst-type "javac's type `t` with its constant as data (nconst-type's; javac's half's)." [p t] (hook/call-fixed! :nattr/jconst-type p t))
+
+(defn nmtype-data "A native instantiated method type as data: [:mt params ret throws]." [mt]
+  [:mt (mapv ntype (:params mt)) (ntype (:ret mt)) (mapv ntype (:throws mt))])
+
+(defn jmtype-data "javac's method type as data (nmtype-data's; javac's half's)." [p t] (hook/call-fixed! :nattr/jmtype-data p t))
+
+(defn nop-data "A native operator symbol as data: [:operator name params ret]." [o]
+  (let [mt (d/method-type o)]
+    [:operator (:name o) (mapv ntype (:params mt)) (ntype (:ret mt))]))
+
+(defn jop-data "javac's operator symbol as data (nop-data's; javac's half's)." [p o] (hook/call-fixed! :nattr/jop-data p o))
+
+;;; A class's members (JFS79): the native class's against javac's ClassSymbol.members()
+
+(defn- nerased-key [t]
+  (let [t (d/erasure t)]
+    (cond
+      (keyword? t) (name t)
+      (= :array (:k t)) [:array (nerased-key (:e t))]
+      (= :class (:k t)) (ncid (:c t))
+      :else (str t))))
+
+(defn jmembers-data
+  "javac's class `c`'s members as data (nmembers-data's; javac's half's)."
+  [p c]
+  (hook/call-fixed! :nattr/jmembers-data p c))
+
+(defn nmembers-data "Native class `c`'s members as data (jmembers-data's)." [c]
+  (let [ms (d/members-all c)]
+    (into #{}
+          (concat
+           (for [m (:methods ms)]
+             (let [mt (d/method-type m)]
+               [:m (:name m) (bit-and (d/method-flags m) (long MMASK)) (mapv nerased-key (:params mt)) (nerased-key (:ret mt))]))
+           (for [f (:fields ms)] [:f (:name f) (bit-and (d/field-flags f) (long FMASK))])
+           (for [[n _] (:classes ms)] [:c n])))))
+
+(def anon-ctor-hook
+  "The overload tier's anonymous class constructor (fn [p c], arbace.repr.java.expr's), for the
+  members fact (JFS103 (b))."
+  (atom nil))
+
+(defn check-members!
+  "The fact :enter/members of class declaration `t` (native class `c`, javac's `js`): its members by
+  name, flags and erased signature, javac's TypeEnter's generated ones included, an anonymous class's
+  constructor the overload tier's (JFS103 (b); declined where that is)."
+  [p t c js]
+  (when (hook/jclass-sym? js)
+    (let [nd (try (binding [d/*anon-ctor* (when-let [h @anon-ctor-hook] #(h p %))] (nmembers-data c))
+                  (catch Throwable e
+                    (if (:arbace.repr.java.decls/decline (ex-data e)) ::declined [:failed (str e)])))]
+      (if (identical? nd ::declined)
+        (record! p :enter/members :declined t (str "an anonymous class's constructor") nil)
+        (let [jd (jmembers-data p js)]
+          (record! p :enter/members (if (= nd jd) :equal :differ) t
+                   (if (set? nd) (vec (remove (into #{} jd) nd)) nd) (vec (remove (into #{} (when (set? nd) nd)) jd))))))))
+
+;;; Symbol.isMemberOf of a method (JFS90)
+
+(defn- method-inherited-in?
+  "MethodSymbol.isInheritedIn of native method `m` in class `c` (Symbol.isInheritedIn, a public
+  interface method not static)."
+  [m c]
+  (let [fl (d/method-flags m)
+        o (:owner m)]
+    (case (int (bit-and fl 7))
+      1 (or (not (d/interface? o)) (identical? c o) (not (d/has? fl d/STATIC)))
+      2 (identical? o c)
+      4 (not (d/interface? c))
+      0 (loop [sup c]
+          (cond
+            (or (nil? sup) (identical? sup o)) (not (d/interface? c))
+            (not= (:pkg sup) (:pkg o)) false
+            :else (recur (let [st (d/supertype (d/this-type sup))] (when (and (map? st) (= :class (:k st))) (:c st))))))
+      true)))
+
+(defn- erased-params [m] (mapv nerased-key (:params (d/method-type m))))
+
+(defn- method-hidden
+  "Symbol.hiddenInInternal of native method `m` from class `cur`: `m`, a static method of the same
+  name and erased parameters that hides it, or nil."
+  [m cur]
+  (if (identical? cur (:owner m))
+    m
+    (or (first (filter #(and (= (:name m) (:name %)) (d/has? (d/method-flags %) d/STATIC)
+                             (= (erased-params m) (erased-params %)))
+                       (:methods (d/members cur))))
+        (let [t (d/this-type cur)]
+          (reduce (fn [hidden st]
+                    (if (and (map? st) (= :class (:k st)))
+                      (let [x (method-hidden m (:c st))]
+                        (cond (identical? x m) (reduced m) x x :else hidden))
+                      hidden))
+                  nil (cons (d/supertype t) (d/interfaces t)))))))
+
+(defn method-member-of?
+  "Symbol.isMemberOf of native method `m` in native class `c`: its owner, or a subclass that inherits
+  it and does not hide it."
+  [m c]
+  (or (identical? (:owner m) c)
+      (and (sub-class? c (:owner m)) (method-inherited-in? m c)
+           (identical? m (method-hidden m c)))))
+
+;;; The overload tier's answers as data ("As built: JN9c")
+
+(defn nmethod-id
+  "A native method chosen by overload resolution as data: [:method owner name erased-params] (the
+  owner a clone's: a static import's, an interface's Object method's)."
+  [m]
+  [:method (ncid (:owner m)) (:name m) (mapv nerased-key (:params (d/method-type m)))])
+
+(defn jmethod-id "javac's method symbol as data (nmethod-id's; javac's half's)." [p s]
+  (when s (hook/call-fixed! :nattr/jmethod-id p s)))
+
+;;; The platform classes' members (JFS106 (b)): the class files the run read against javac's ClassSymbols
+
+(defn check-platform-members!
+  "The fact :enter/platform-members: each platform class (read from its class file) whose members the
+  run's native provider has read, once per registry, its members by name, flags and erased signature
+  against javac's ClassSymbol of the same module and flat name (ClassReader's members)."
+  [p]
+  (let [reg (:reg p)
+        ^java.util.Map done (d/memo reg :platform-members-checked #(java.util.concurrent.ConcurrentHashMap.))]
+    (doseq [c (vec (.values ^java.util.Map (:classes reg)))
+            :when (and (instance? java.util.Map (:memo c)) (= :class (:sk c)) (not (:src c))
+                       (.containsKey ^java.util.Map (:memo c) :members))
+            :when (nil? (.putIfAbsent done c true))]
+      ;; a member whose signature names a class file's local class (a lambda method's) declined
+      (let [nd (try (nmembers-data c) (catch Throwable e [:failed (str "a class file's local class" (when keep-declined? (str ": " e)))]))
+            jd (try (jmembers-data p (rl-class p c)) (catch Throwable e [:failed (str e)]))]
+        (record! p :enter/platform-members
+                 (cond (and (vector? nd) (= :failed (first nd))) :declined
+                       (= nd jd) :equal
+                       :else :differ)
+                 {:pos (:flat c) :tag :CLASS}
+                 (cond (set? nd) (vec (remove (into #{} (when (set? jd) jd)) nd))
+                       (vector? nd) (second nd)
+                       :else nd)
+                 (if (set? jd) (vec (remove (into #{} (when (set? nd) nd)) jd)) jd))))))

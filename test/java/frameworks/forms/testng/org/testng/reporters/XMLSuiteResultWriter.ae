@@ -1,0 +1,285 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/reporters/XMLSuiteResultWriter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.reporters)
+
+(import '(java.io File)
+        '(java.util ArrayList Collections Comparator List Map Map$Entry Properties Set)
+        '(java.util.function Function)
+        '(org.testng IResultMap ISuiteResult ITestResult Reporter)
+        '(org.testng.annotations Test)
+        '(org.testng.collections Lists Maps Sets)
+        '(org.testng.internal Utils)
+        '(org.testng.util Strings TimeUtils))
+
+(defclass ^:public XMLSuiteResultWriter
+  (field ^:private ^:final ^XMLReporterConfig config)
+
+  (field ^:private ^:final ^ICustomizeXmlReport customizer)
+
+  (constructor ^:public [this ^XMLReporterConfig config ^ICustomizeXmlReport customizer]
+    (set! (.-config this) config)
+    (set! (.-customizer this) customizer))
+
+  (method ^:public writeSuiteResult ^void [this ^XMLStringBuffer xmlBuffer ^ISuiteResult suiteResult]
+    (if (not (== XMLReporterConfig/FF_LEVEL_SUITE_RESULT (.getFileFragmentationLevel config)))
+        (.writeAllToBuffer this xmlBuffer suiteResult)
+        (let [parentDir (java-str (.getOutputDirectory config)
+                                  File/separatorChar
+                                  (.getName (.getSuite (.getTestContext suiteResult))))
+              file (.referenceSuiteResult this xmlBuffer parentDir suiteResult)
+              suiteXmlBuffer (XMLStringBuffer.)]
+          (.writeAllToBuffer this suiteXmlBuffer suiteResult)
+          (Utils/writeUtf8File (.getParent (.getAbsoluteFile file))
+                               (.getName file)
+                               (.toXML suiteXmlBuffer)))))
+
+  (method ^:private writeAllToBuffer ^void [this ^XMLStringBuffer xmlBuffer
+                                            ^ISuiteResult suiteResult]
+    (.push xmlBuffer XMLReporterConfig/TAG_TEST (.getSuiteResultAttributes this suiteResult))
+    (let [^{:tag (Set ITestResult)} testResults (Sets/newHashSet)
+          testContext (.getTestContext suiteResult)]
+      (.addAllTestResults this testResults (.getPassedTests testContext))
+      (.addAllTestResults this testResults (.getFailedTests testContext))
+      (.addAllTestResults this testResults (.getSkippedTests testContext))
+      (.addAllTestResults this testResults (.getPassedConfigurations testContext))
+      (.addAllTestResults this testResults (.getSkippedConfigurations testContext))
+      (.addAllTestResults this testResults (.getFailedConfigurations testContext))
+      (.addAllTestResults this testResults (.getFailedButWithinSuccessPercentageTests testContext))
+      (.addTestResults this xmlBuffer testResults)
+      (.pop xmlBuffer)))
+
+  (method ^:private addAllTestResults ^void [this ^{:tag (Set ITestResult)} testResults
+                                             ^IResultMap resultMap]
+    (when (some? resultMap)
+      (let [^{:tag (List ITestResult)} allResults (^:diamond ArrayList. (.getAllResults resultMap))]
+        (.sort (ArrayList. allResults)
+               (lambda Comparator ^int [^ITestResult o1 ^ITestResult o2]
+                 (unchecked-int (unchecked-subtract (.getStartMillis o1) (.getStartMillis o2)))))
+        (.addAll testResults allResults))))
+
+  (method ^:private referenceSuiteResult ^File [this ^XMLStringBuffer xmlBuffer ^String parentDir
+                                                ^ISuiteResult suiteResult]
+    (let [attrs (Properties.)
+          suiteResultName (java-str (.getName (.getTestContext suiteResult)) ".xml")]
+      (.setProperty attrs XMLReporterConfig/ATTR_URL suiteResultName)
+      (.addEmptyElement xmlBuffer XMLReporterConfig/TAG_TEST attrs)
+      (File. (java-str parentDir File/separatorChar suiteResultName))))
+
+  (method ^:private getSuiteResultAttributes ^Properties [this ^ISuiteResult suiteResult]
+    (let [attributes (Properties.)
+          tc (.getTestContext suiteResult)]
+      (.setProperty attributes XMLReporterConfig/ATTR_NAME (.getName tc))
+      (XMLReporter/addDurationAttributes config attributes (.getStartDate tc) (.getEndDate tc))
+      attributes))
+
+  (method ^:private addTestResults ^void [this ^XMLStringBuffer xmlBuffer
+                                          ^{:tag (Set ITestResult)} testResults]
+    (let [^{:tag (Map String (List ITestResult))} testsGroupedByClass (.buildTestClassGroups
+                                                                        this
+                                                                        testResults)]
+      (for-each [^{:tag (Map$Entry String (List ITestResult))} result (.entrySet
+                                                                        testsGroupedByClass)]
+        (let [attributes (Properties.)
+              className (cast String (.getKey result))]
+          (if (.isSplitClassAndPackageNames config)
+              (let [dot (.lastIndexOf className \.)]
+                (.setProperty attributes
+                              XMLReporterConfig/ATTR_NAME
+                              ^String (if (> dot -1)
+                                          (.substring className (unchecked-add-int dot 1))
+                                          className))
+                (.setProperty attributes
+                              XMLReporterConfig/ATTR_PACKAGE
+                              ^String (if (> dot -1) (.substring className 0 dot) "[default]")))
+              (.setProperty attributes XMLReporterConfig/ATTR_NAME className))
+          (.push xmlBuffer XMLReporterConfig/TAG_CLASS attributes)
+          (let [^{:tag (List ITestResult)} sortedResults (cast List (.getValue result))]
+            (Collections/sort sortedResults)
+            (for-each [^ITestResult testResult sortedResults]
+              (.addTestResult this xmlBuffer testResult))
+            (.pop xmlBuffer))))))
+
+  (method ^:private buildTestClassGroups ^{:tag (Map String (List ITestResult))} [this
+                                                                                  ^{:tag (Set ITestResult)} testResults]
+    (let [^{:tag (Map String (List ITestResult))} map (Maps/newHashMap)]
+      (for-each [^ITestResult result testResults]
+        (let [className (.getName (.getTestClass result))
+              ^{:tag (List ITestResult)} list (cast
+                                                List
+                                                (.computeIfAbsent
+                                                  map
+                                                  className
+                                                  (lambda Function ^List [^String k]
+                                                    (Lists/newArrayList))))]
+          (.add list result)))
+      map))
+
+  (method ^:private addTestResult ^void [this ^XMLStringBuffer xmlBuffer ^ITestResult testResult]
+    (let [attribs (.getTestResultAttributes this testResult)]
+      (.setProperty attribs
+                    XMLReporterConfig/ATTR_STATUS
+                    (.getStatusString this (.getStatus testResult)))
+      (when (.wasRetried testResult)
+        (.setProperty attribs XMLReporterConfig/ATTR_RETRIED (.toString Boolean/TRUE)))
+      (.push xmlBuffer XMLReporterConfig/TAG_TEST_METHOD attribs)
+      (.addTestMethodParams this xmlBuffer testResult)
+      (.addTestResultException this xmlBuffer testResult)
+      (.addTestResultOutput this xmlBuffer testResult)
+      (when (.isGenerateTestResultAttributes config)
+        (.addTestResultAttributes this xmlBuffer testResult))
+      (.addCustomTagsFor customizer xmlBuffer testResult)
+      (.pop xmlBuffer)))
+
+  (method ^:private getStatusString ^String [this ^int testResultStatus]
+    (switch testResultStatus
+      ITestResult/SUCCESS "PASS"
+      ITestResult/FAILURE "FAIL"
+      ITestResult/SKIP "SKIP"
+      ITestResult/SUCCESS_PERCENTAGE_FAILURE "SUCCESS_PERCENTAGE_FAILURE"
+      (throw (AssertionError. (java-str "Unexpected value: " testResultStatus)))))
+
+  (method ^:private getTestResultAttributes ^Properties [this ^ITestResult testResult]
+    (let [attributes (Properties.)]
+      (when-not (.isTest (.getMethod testResult))
+        (.setProperty attributes XMLReporterConfig/ATTR_IS_CONFIG "true"))
+      (.setProperty attributes XMLReporterConfig/ATTR_NAME (.getMethodName (.getMethod testResult)))
+      (let [testInstanceName (.getTestName testResult)]
+        (when (some? testInstanceName)
+          (.setProperty attributes XMLReporterConfig/ATTR_TEST_INSTANCE_NAME testInstanceName))
+        (let [description (.getDescription (.getMethod testResult))]
+          (when-not (Utils/isStringEmpty description)
+            (.setProperty attributes XMLReporterConfig/ATTR_DESC description))
+          (.setProperty attributes
+                        XMLReporterConfig/ATTR_METHOD_SIG
+                        (.removeClassName this (.toString (.getMethod testResult))))
+          (let [startTime (TimeUtils/formatTimeInLocalOrSpecifiedTimeZone
+                            (.getStartMillis testResult)
+                            (.getTimestampFormat config))
+                endTime (TimeUtils/formatTimeInLocalOrSpecifiedTimeZone
+                          (.getEndMillis testResult)
+                          (.getTimestampFormat config))]
+            (.setProperty attributes XMLReporterConfig/ATTR_STARTED_AT startTime)
+            (.setProperty attributes XMLReporterConfig/ATTR_FINISHED_AT endTime)
+            (let [duration (unchecked-subtract (.getEndMillis testResult)
+                                               (.getStartMillis testResult))
+                  strDuration (Long/toString duration)]
+              (.setProperty attributes XMLReporterConfig/ATTR_DURATION_MS strDuration)
+              (when (.isGenerateGroupsAttribute config)
+                (let [groupNamesStr (Utils/arrayToString (.getGroups (.getMethod testResult)))]
+                  (when-not (Utils/isStringEmpty groupNamesStr)
+                    (.setProperty attributes XMLReporterConfig/ATTR_GROUPS groupNamesStr))))
+              (when (.isGenerateDependsOnMethods config)
+                (let [dependsOnStr (Utils/arrayToString
+                                     (.getMethodsDependedUpon (.getMethod testResult)))]
+                  (when-not (Utils/isStringEmpty dependsOnStr)
+                    (.setProperty attributes XMLReporterConfig/ATTR_DEPENDS_ON_METHODS dependsOnStr))))
+              (when (.isGenerateDependsOnGroups config)
+                (let [dependsOnStr (Utils/arrayToString
+                                     (.getGroupsDependedUpon (.getMethod testResult)))]
+                  (when-not (Utils/isStringEmpty dependsOnStr)
+                    (.setProperty attributes XMLReporterConfig/ATTR_DEPENDS_ON_GROUPS dependsOnStr))))
+              (let [cm (.getConstructorOrMethod (.getMethod testResult))
+                    ^:mutable ^Test testAnnotation nil]
+                (when (some? (.getMethod cm))
+                  (set! testAnnotation (cast Test (.getAnnotation (.getMethod cm) Test)))
+                  (when (some? testAnnotation)
+                    (let [dataProvider (.dataProvider testAnnotation)]
+                      (when-not (Strings/isNullOrEmpty dataProvider)
+                        (.setProperty attributes XMLReporterConfig/ATTR_DATA_PROVIDER dataProvider)))))
+                attributes)))))))
+
+  (method ^:private removeClassName ^String [this ^String methodSignature]
+    (let [firstParanthesisPos (.indexOf methodSignature "(")
+          dotAferClassPos (.lastIndexOf (.substring methodSignature 0 firstParanthesisPos) ".")]
+      (.substring methodSignature (unchecked-add-int dotAferClassPos 1))))
+
+  (method ^:public addTestMethodParams ^void [this ^XMLStringBuffer xmlBuffer
+                                              ^ITestResult testResult]
+    (let [parameters (.getParameters testResult)]
+      (when (and (some? parameters) (> (alength parameters) 0))
+        (.push xmlBuffer XMLReporterConfig/TAG_PARAMS)
+        (loop [^int i 0]
+          (when (< i (alength parameters))
+            (.addParameter this xmlBuffer (aget parameters i) i)
+            (recur (unchecked-inc-int i))))
+        (.pop xmlBuffer))))
+
+  (method ^:private addParameter ^void [this ^XMLStringBuffer xmlBuffer parameter ^int i]
+    (let [attrs (Properties.)]
+      (.setProperty attrs XMLReporterConfig/ATTR_INDEX (String/valueOf i))
+      (.push xmlBuffer XMLReporterConfig/TAG_PARAM attrs)
+      (if (nil? parameter)
+          (let [valueAttrs (Properties.)]
+            (.setProperty valueAttrs XMLReporterConfig/ATTR_IS_NULL "true")
+            (.addEmptyElement xmlBuffer XMLReporterConfig/TAG_PARAM_VALUE valueAttrs))
+          (do
+            (.push xmlBuffer XMLReporterConfig/TAG_PARAM_VALUE)
+            (.addCDATA xmlBuffer (.toString parameter))
+            (.pop xmlBuffer)))
+      (.pop xmlBuffer)))
+
+  (method ^:private addTestResultException ^void [this ^XMLStringBuffer xmlBuffer
+                                                  ^ITestResult testResult]
+    (let [exception (.getThrowable testResult)]
+      (when (some? exception)
+        (let [exceptionAttrs (Properties.)]
+          (.setProperty exceptionAttrs
+                        XMLReporterConfig/ATTR_CLASS
+                        (.getName (.getClass exception)))
+          (.push xmlBuffer XMLReporterConfig/TAG_EXCEPTION exceptionAttrs)
+          (when-not (Utils/isStringEmpty (.getMessage exception))
+            (.push xmlBuffer XMLReporterConfig/TAG_MESSAGE)
+            (.addCDATA xmlBuffer (.getMessage exception))
+            (.pop xmlBuffer))
+          (let [level (.calculateStackTraceLevels this testResult)]
+            (switch level
+              SHORT
+                (do
+                  (.push xmlBuffer XMLReporterConfig/TAG_SHORT_STACKTRACE)
+                  (.addCDATA xmlBuffer (Utils/shortStackTrace exception false))
+                  (.pop xmlBuffer))
+              FULL
+                (do
+                  (.push xmlBuffer XMLReporterConfig/TAG_FULL_STACKTRACE)
+                  (.addCDATA xmlBuffer (Utils/longStackTrace exception false))
+                  (.pop xmlBuffer))
+              nil)
+            (.pop xmlBuffer))))))
+
+  (method ^:private calculateStackTraceLevels ^XMLReporterConfig$StackTraceLevels [this
+                                                                                   ^ITestResult testResult]
+    (let [^:mutable stackTraceoutputMethod (.getStackTraceOutput config)]
+      (when (.isSuccess testResult)
+        (set! stackTraceoutputMethod (.getStackTraceOutputLevelForPassedTests config)))
+      stackTraceoutputMethod))
+
+  (method ^:private addTestResultOutput ^void [this ^XMLStringBuffer xmlBuffer
+                                               ^ITestResult testResult]
+    (.push xmlBuffer XMLReporterConfig/TAG_REPORTER_OUTPUT)
+    (let [^{:tag (List String)} output (Reporter/getOutput testResult)]
+      (for-each [^String line output]
+        (when (some? line)
+          (.push xmlBuffer XMLReporterConfig/TAG_LINE)
+          (.addCDATA xmlBuffer line)
+          (.pop xmlBuffer)))
+      (.pop xmlBuffer)))
+
+  (method ^:private addTestResultAttributes ^void [this ^XMLStringBuffer xmlBuffer
+                                                   ^ITestResult testResult]
+    (when (and (some? (.getAttributeNames testResult))
+               (> (.size (.getAttributeNames testResult)) 0))
+      (.push xmlBuffer XMLReporterConfig/TAG_ATTRIBUTES)
+      (for-each [^String attrName (.getAttributeNames testResult)]
+        (when (some? attrName)
+          (let [attrValue (.getAttribute testResult attrName)
+                attributeAttrs (Properties.)]
+            (.setProperty attributeAttrs XMLReporterConfig/ATTR_NAME attrName)
+            (if (nil? attrValue)
+                (do
+                  (.setProperty attributeAttrs XMLReporterConfig/ATTR_IS_NULL "true")
+                  (.addEmptyElement xmlBuffer XMLReporterConfig/TAG_ATTRIBUTE attributeAttrs))
+                (do
+                  (.push xmlBuffer XMLReporterConfig/TAG_ATTRIBUTE attributeAttrs)
+                  (.addCDATA xmlBuffer (.toString attrValue))
+                  (.pop xmlBuffer))))))
+      (.pop xmlBuffer))))

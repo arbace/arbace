@@ -1,0 +1,66 @@
+;; bin/bytecode-check's class files made from committed sources (doc/classes/CLASSFILE-CROP-SURVEY.md, JVS12; "As built: JV0,
+;; JV1"): the classes no javac makes, written into DIR. A script, run on the tools' host by bin/repr-jvm corpus make
+;; bytecode-check (which first compiles test/bytecode/java's Hello.java and T2.java by javac on Arbace into DIR, and Plain.java
+;; into PLAIN, with javac's default options: the JDK javac's class files, byte for byte), as
+;;
+;;   EXE test/jvm/bytecode.ae DIR PLAIN JDK26U
+;;
+;; - the verifier rows' classes (test/bytecode/check.ae's verifier-cases), from the bytes jdk26u's tests spell out at the
+;;   platform's pin, read in place under JDK26U as the tests build them: VerifyStackForExceptionHandlers' A and B (their
+;;   long arrays, less the EXTRA bytes), VerifyProtectedConstructor's A.A (AA) and its B.B at versions 49 (B49) and 50 with
+;;   the name changed to C.C (C50), DefaultMethodRegressionTests' I and C (their byte arrays);
+;; - J, GenJsr's jsr/ret class (test/bytecode/java/GenJsr.java, which runs on the JDK's java.lang.classfile): its JVM forms
+;;   committed, test/jvm/fixtures/J.ae, printed by repr/jvm (recorded from GenJsr's output on the JDK by hand, the oracle);
+;; - Plain49: javac on Arbace's Plain.class (PLAIN/Plain.class) with its version set to 49.0 in its JVM forms (a 49.0 class
+;;   ignores the StackMapTable it keeps).
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.bytecode
+  (:require [arbace.repr.jvm :as jvm]
+            [arbace.string :as str]))
+
+(defn- longs->bytes ^bytes [xs]
+  (let [bb (java.nio.ByteBuffer/allocate (* 8 (count xs)))]
+    (doseq [x xs] (.putLong bb (long x)))
+    (.array bb)))
+
+(defn- long-blocks [^String src]
+  (for [[_ body extra] (re-seq #"(?s)long\[\] cls_data = \{(.*?)\};\s*final int EXTRA = (\d+);" src)]
+    [(mapv #(Long/parseUnsignedLong (subs % 2 (dec (count %))) 16) (re-seq #"0x[0-9a-fA-F]{16}L" body))
+     (Long/parseLong extra)]))
+
+(defn- byte-block
+  "The byte array `byte NAME[] = { ... };` of a test's source."
+  ^bytes [^String src ^String nm]
+  (let [[_ body] (re-find (re-pattern (str "(?s)byte " nm "\\[\\] = \\{(.*?)\\};")) src)]
+    (byte-array (map #(unchecked-byte (Long/parseLong (subs % 2) 16)) (re-seq #"0x[0-9a-fA-F]{2}" body)))))
+
+(defn- trim ^bytes [^bytes b ^long extra] (java.util.Arrays/copyOf b (int (- (alength b) extra))))
+
+(defn make [^String dir ^String plain ^String jdk]
+  (let [vdir (str jdk "/test/hotspot/jtreg/runtime/verifier/")
+        stack (vec (long-blocks (slurp (str vdir "VerifyStackForExceptionHandlers.java"))))
+        prot (vec (long-blocks (slurp (str vdir "VerifyProtectedConstructor.java"))))
+        dm (slurp (str vdir "defaultMethods/DefaultMethodRegressionTests.java"))
+        out (fn [nm ^bytes b] (jvm/spit-bytes (str dir "/" nm ".class") b))
+        block (fn [bs i] (let [[ls extra] (nth bs i)] (trim (longs->bytes ls) extra)))]
+    (when (or (not= 2 (count stack)) (not= 2 (count prot)))
+      (throw (ex-info "jvm.bytecode: the verifier tests' arrays are not the pin's" {:stack (count stack) :prot (count prot)})))
+    (out "A" (block stack 0))
+    (out "B" (block stack 1))
+    (out "AA" (block prot 0))
+    ;; checkClassVersion(49), then (50) for its second call: cf_bytes[7] the version, cf_bytes[61] and [63] B.B to C.C
+    (let [b49 (block prot 1) c50 (aclone ^bytes b49)]
+      (aset-byte b49 7 49)
+      (aset-byte c50 7 50)
+      (aset-byte c50 61 (unchecked-byte (inc (aget c50 61))))
+      (aset-byte c50 63 (unchecked-byte (inc (aget c50 63))))
+      (out "B49" b49)
+      (out "C50" c50))
+    (out "I" (byte-block dm "I_bytes"))
+    (out "C" (byte-block dm "C_bytes"))
+    (out "J" (jvm/encode (jvm/parse (slurp "test/jvm/fixtures/J.ae"))))
+    (let [f (vec (jvm/decode (jvm/slurp-bytes (str plain "/Plain.class"))))]
+      (out "Plain49" (jvm/encode (apply list (assoc f 1 (assoc (nth f 1) :major 49 :minor 0))))))))
+
+(let [[dir plain jdk] *command-line-args*] (make dir plain jdk))

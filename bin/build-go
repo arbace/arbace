@@ -1,0 +1,78 @@
+#!/bin/bash
+# The program build (arbace.build.go, doc/go/BUILD.md): a Go program held as Go forms, printed by
+# repr/go's printer into a module and built by Go's toolchain (TamaGo's go1.27.1) into a static
+# executable. Until 2026-10-17 bin/g2a build (arbace.g2a.build).
+#
+#   bin/build-go [--arch amd64|arm64] [--goos linux|tamago|darwin] [-o OUT] [--overlay FILE]
+#                [--root ROOT]... [OPTIONS] DIR
+#                        build the program DIR into a static linux/ARCH executable, or with
+#                        --goos tamago a box guest (TamaGo's goos module as GOOSPKG, from Go's
+#                        module cache; doc/go/BOX-NOTES.md); --root adds another source root's
+#                        packages (the box's, box/); --goos-dir DIR takes the goos module from
+#                        DIR (printed from tamago/: bin/tamago-vendor) instead of the module
+#                        cache. The options: arbace.build.go's
+#   bin/build-go --print-only --work W [--tests] [--module PATH] DIR
+#                        print DIR's module into W/mod without building (a library; --tests
+#                        with its _test files), as bin/jrt does; --module std: the standard
+#                        library at GOROOT/src's paths
+#   bin/build-go test [--arch amd64|arm64]... [PROG...]
+#                        the build's tests (bin/lib/build-go/test): the programs of
+#                        test/build/go built, checked static, reproducible and run
+#   bin/build-go mutant-test [--build]
+#                        the mutant's unit tests (bin/lib/build-go/mutant-test, no Go build); --build
+#                        also hello and its mutants (test/build/mutants) built and run: each mutant
+#                        must fail a run
+#   bin/build-go ... --mutant FILE DIR
+#                        one function's body rewritten in DIR's forms by the named rewrite FILE
+#                        records (a program's sensitivity control, doc/go/BUILD.md, "A mutant";
+#                        what was done in OUT.mutant.edn)
+#
+# With --print-cache DIR the build holds DIR/.lock shared while it runs (queue 485): the cache's prunes take it exclusive.
+# Environment: ARBACE_GOROOT, the TamaGo Go tree (default /root/tamago-go); REPR_GO_EXE, the Go
+# executable that runs arbace.build.go (bin/lib/repr-go-host.bash: default the tools' host).
+# The build in bounded steps (doc/go/BUILD.md, "The build in bounded steps"): the printer exits before
+# go build starts (arbace.build.go --go-cmd); the printer under GOMEMLIMIT ARBACE_PRINT_GOMEMLIMIT
+# (default 10GiB, bin/gate-policy mem), its forms read package by package within ARBACE_PRINT_BUDGET_MB
+# (ARBACE_PRINT_JOBS threads); go build under bin/lib/go-build.bash's policy (ARBACE_GO_BUILD_PROCS,
+# bin/lib/go-toolexec's ARBACE_GO_BUDGET_MB, ARBACE_GO_C, ARBACE_GO_BIG_MB, ARBACE_GO_BIG_C, ARBACE_GO_BIG_GOGC;
+# ARBACE_GO_BUILD_TIMES=FILE: each compile's seconds and peak). ARBACE_BUILD_CHUNKS=0: the print and
+# go build as before 2026-11-20 (but the printer still exits before go build).
+set -euo pipefail
+export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+case ${1:-} in
+  test) shift; exec "$root/bin/lib/build-go/test" "$@" ;;
+  mutant-test) shift; exec "$root/bin/lib/build-go/mutant-test" "$@" ;;
+  ""|-h|--help) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+. "$root/bin/lib/repr-go-host.bash"
+# queue 485: the print cache (--print-cache DIR) held shared, DIR/.lock, for the whole build: its prunes (bin/lib/gocache.bash's
+# build_go_print_cache_trim, the gate's caches_prune by test/gate/caches.edn's row, :lock) take it exclusive or leave the cache
+# alone, so that no entry a running build has read is removed under it (night 11-20: a NoSuchFileException in the cache)
+pc="" prev=""
+for a in "$@"; do [ "$prev" = --print-cache ] && pc=$a; prev=$a; done
+if [ -n "$pc" ]; then
+  mkdir -p "$pc"
+  exec 9>> "$pc/.lock"
+  flock -s 9
+fi
+# the build in bounded steps (doc/go/BUILD.md, 2026-11-20): the printer (arbace.build.go) prints the
+# module and writes go build's command (--go-cmd), then exits; go build runs after it, under the
+# compile's memory policy (bin/lib/go-build.bash), so that the printer's heap and the compilers' are
+# never resident at once. --print-only builds nothing: as before
+for a in "$@"; do [ "$a" = --print-only ] && repr_go_exec arbace.build.go "$@"; done
+. "$root/bin/lib/go-build.bash"
+plan=$(mktemp "$TMPDIR/build-go-plan.XXXXXX") || exit 1
+trap 'rm -f "$plan"' EXIT
+st=0
+if [ "${ARBACE_BUILD_CHUNKS:-1}" = 0 ]; then
+  repr_go_run arbace.build.go --go-cmd "$plan" "$@" || st=$?
+else
+  # the printer's collector held to ARBACE_PRINT_GOMEMLIMIT (default 10GiB, capped by the gate's admission:
+  # bin/gate-policy mem), not to a GOMEMLIMIT the caller set for another stage
+  GOMEMLIMIT=${ARBACE_PRINT_GOMEMLIMIT:-$("$root/bin/gate-policy" mem 10GiB)} repr_go_run arbace.build.go --go-cmd "$plan" "$@" || st=$?
+fi
+[ $st = 0 ] || exit $st
+go_build_plan "$plan"

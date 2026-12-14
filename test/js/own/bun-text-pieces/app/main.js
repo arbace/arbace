@@ -1,0 +1,6 @@
+// A body's text() and json() whole and in pieces, by the host's UTF-8 decoder: a mark at the start alone, sequences split between
+// chunks, truncated and malformed ones, a string chunk and empty chunks between. Each whole case stands beside TextDecoder's text.
+const cases = [[0xef,0xbb,0xbf,0x61],[0xef,0xbb,0xbf,0xef,0xbb,0xbf,0x61],[0xff,0xfe,0x61,0],[0xc3],[0xc3,0x28],[0xe2,0x82],[0xe2,0x28,0xa1],[0xf0,0x9f,0x98,0x80],[0xf0,0x9f,0x98],[0xed,0xa0,0x80],[0xf4,0x90,0x80,0x80],[0xc0,0x80],[0,0x41],[0xf8,0x88,0x80,0x80,0x80],[]];
+for (const c of cases) console.log(JSON.stringify(await new Response(new Uint8Array(c)).text()), JSON.stringify(new TextDecoder().decode(new Uint8Array(c))));
+console.log(await new Response(new Uint8Array([0xef,0xbb,0xbf,0x7b,0x22,0x61,0x22,0x3a,0x31,0x7d])).json());
+for (const c of cases) console.log(JSON.stringify(await new Response(new ReadableStream({ start(k) { for (const x of c) { k.enqueue(new Uint8Array([x])); k.enqueue(new Uint8Array(0)); } k.enqueue("﻿s"); k.enqueue(new Uint8Array(c)); k.close(); } })).text()));

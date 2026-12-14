@@ -1,0 +1,778 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/util/DotExporter.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.util)
+
+(import '(decompiler.code.cfg BasicBlock ControlFlowGraph ExceptionRangeCFG)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.main.rels DecompileRecord)
+        '(decompiler.modules.decompiler ExprProcessor StatEdge)
+        '(decompiler.modules.decompiler.decompose DominatorEngine)
+        '(decompiler.modules.decompiler.flow DirectEdge DirectEdgeType DirectGraph DirectNode)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              DummyExitStatement
+                                              GeneralStatement
+                                              IfStatement
+                                              RootStatement
+                                              Statement)
+        '(decompiler.modules.decompiler.vars VarVersionNode VarVersionPair VarVersionsGraph)
+        '(decompiler.struct StructMethod)
+        '(decompiler.util.collections FastSparseSetFactory$FastSparseSet SFormsFastMapDirect)
+        '(java.io BufferedOutputStream File FileOutputStream)
+        '(java.util ArrayList HashMap HashSet List Map Map$Entry Set))
+
+(defclass ^:public DotExporter
+  (field ^:private ^:static ^:final ^String DOTS_FOLDER (System/getProperty "DOT_EXPORT_DIR" nil))
+
+  (field ^:private ^:static ^:final ^String DOTS_ERROR_FOLDER
+    (System/getProperty "DOT_ERROR_EXPORT_DIR" nil))
+
+  (field ^:public ^:static ^:final ^boolean DUMP_DOTS
+    (and (some? DOTS_FOLDER) (not (.isEmpty (.trim DOTS_FOLDER)))))
+
+  (field ^:public ^:static ^:final ^boolean DUMP_ERROR_DOTS
+    (and (some? DOTS_ERROR_FOLDER) (not (.isEmpty (.trim DOTS_ERROR_FOLDER)))))
+
+  (field ^:private ^:static ^:final ^boolean DARK_MODE false)
+
+  (field ^:private ^:static ^:final ^String THEME_HEADER "")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_ERROR "coral4")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_INFO "lightblue")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_NEWSTAT "lawngreen")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_NEWSTAT_CHILDREN "pink")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_OLDSTAT "orange")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_SUCCESS "lawngreen")
+
+  (field ^:public ^:static ^:final ^String BG_DOM_WARN "tan4")
+
+  (field ^:private ^:static ^:final ^String BG_VAR_CATCH "gold")
+
+  (field ^:private ^:static ^:final ^String BG_VAR_DEAD_READ "gray59")
+
+  (field ^:private ^:static ^:final ^String BG_VAR_PARAM "skyblue1")
+
+  (field ^:private ^:static ^:final ^String BG_VAR_WRITE "palegreen1")
+
+  (field ^:private ^:static ^:final ^String FG_BLACK "black")
+
+  (field ^:private ^:static ^:final ^String FG_BLUE "blue")
+
+  (field ^:private ^:static ^:final ^String FG_GREEN "green")
+
+  (field ^:private ^:static ^:final ^String FG_ORANGE "orange")
+
+  (field ^:private ^:static ^:final ^String FG_PINK "pink")
+
+  (field ^:private ^:static ^:final ^String FG_PURPLE "purple")
+
+  (field ^:private ^:static ^:final ^String FG_RED "red")
+
+  (field ^:private ^:static ^:final ^boolean EXTENDED_MODE false)
+
+  (field ^:private ^:static ^:final ^boolean STATEMENT_LR_MODE false)
+
+  (field ^:private ^:static ^:final ^boolean SAME_RANK_MODE false)
+
+  (method ^:private ^:static statToDot ^String [^Statement stat ^String name]
+    (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+      (DotExporter/statToDot stat name nil)))
+
+  (method ^:private ^:static statToDot ^String [^Statement stat ^String name
+                                                ^{:tag (Map Statement String)} extraProps]
+    (let [buffer (StringBuffer.)
+          ^{:tag (Set Integer)} visitedNodes (^:diamond HashSet.)
+          ^{:tag (Set Integer)} exits (^:diamond HashSet.)
+          ^{:tag (Set Integer)} referenced (^:diamond HashSet.)]
+      (.append buffer (java-str "digraph " name " {\r\n"))
+      (.append buffer "")
+      (let [^{:tag (List Statement)} stats (^:diamond ArrayList.)]
+        (.add stats stat)
+        (DotExporter/findAllStats stats stat)
+        (let [^:mutable ^DummyExitStatement exit nil]
+          (when (instance? RootStatement stat)
+            (set! exit (.getDummyExit (cast RootStatement stat)))
+            (.add stats exit))
+          (let [^{:tag (Map StatEdge String)} extraData (^:diamond HashMap.)
+                ^{:tag (Set StatEdge)} extraDataSeen (^:diamond HashSet.)]
+            (for-each [^Statement st stats]
+              (when-instance [^IfStatement ifs st]
+                (when (some? (.getIfEdge ifs))
+                  (.put extraData (.getIfEdge ifs) (java-str "If Edge of " (.-id ifs))))
+                (when (some? (.getElseEdge ifs))
+                  (.put extraData (.getElseEdge ifs) (java-str "Else Edge of " (.-id ifs))))))
+            (for-each [^Statement st stats]
+              (let [sourceId (java-str (.-id st)
+                                       (if (.isEmpty (.getSuccessorEdges st 2)) "" "000000"))
+                    ^:mutable edges false]
+                (for-each [^StatEdge edge (.getSuccessorEdges st Integer/MIN_VALUE)]
+                  (let [destId (java-str (.-id (.getDestination edge))
+                                         (if (.isEmpty
+                                               (.getSuccessorEdges (.getDestination edge) 2))
+                                             ""
+                                             "000000"))
+                        ^:mutable edgeType (DotExporter/getEdgeType edge)
+                        meta (DotExporter/getEdgeMeta edge)]
+                    (for-each [^{:tag (Map$Entry StatEdge String)} entry (.entrySet extraData)]
+                      (when (and (== (.-id (.getSource edge))
+                                     (.-id (.getSource (cast StatEdge (.getKey entry)))))
+                                 (== (.-id (.getDestination edge))
+                                     (.-id (.getDestination (cast StatEdge (.getKey entry))))))
+                        (set! edgeType
+                              (if (nil? edgeType)
+                                  (cast String (.getValue entry))
+                                  (java-str edgeType " (" (cast String (.getValue entry)) ")")))
+                        (.add extraDataSeen (cast StatEdge (.getKey entry)))))
+                    (when (some? (.-closure edge))
+                      (set! edgeType
+                            (if (nil? edgeType)
+                                (java-str "Closure: " (.-id (.-closure edge)))
+                                (java-str edgeType " (Closure: " (.-id (.-closure edge)) ")"))))
+                    (.append buffer
+                             (java-str sourceId
+                                       "->"
+                                       destId
+                                       (if (some? edgeType)
+                                           (java-str "[label=\"" edgeType "\", " meta "]")
+                                           (java-str "[" meta "]"))
+                                       ";\n"))
+                    (when (or (== (.getType edge) 32) (== (.getType edge) 4))
+                      (.add exits (Integer/valueOf (.-id (.getDestination edge)))))
+                    (.add referenced (Integer/valueOf (.-id (.getDestination edge))))
+                    (set! edges true)))
+                (for-each [^StatEdge edge (.getSuccessorEdges st 2)]
+                  (let [destId (java-str (.-id (.getDestination edge))
+                                         (if (.isEmpty
+                                               (.getSuccessorEdges (.getDestination edge) 2))
+                                             ""
+                                             "000000"))]
+                    (.append buffer (java-str sourceId " -> " destId " [style=dotted];\r\n"))
+                    (.add referenced (Integer/valueOf (.-id (.getDestination edge))))
+                    (set! edges true)))
+                (let [^:mutable foundFirst false
+                      isIf (instance? IfStatement st)
+                      ^:mutable foundIf false
+                      ^:mutable foundElse false]
+                  (for-each [^Statement s (.getStats st)]
+                    (when-not (instance? DummyExitStatement s)
+                      (let [destId (java-str (.-id s)
+                                             (if (.isEmpty (.getSuccessorEdges s 2)) "" "000000"))
+                            ^:mutable label ""]
+                        (when (identical? s (.getFirst st))
+                          (set! label "First")
+                          (set! foundFirst true))
+                        (when-instance [^IfStatement ifs st]
+                          (when (identical? s (.getIfstat ifs))
+                            (set! label "If stat")
+                            (set! foundIf true))
+                          (when (identical? s (.getElsestat ifs))
+                            (set! label "Else stat")
+                            (set! foundElse true)))
+                        (.append buffer
+                                 (java-str sourceId
+                                           " -> "
+                                           destId
+                                           " [arrowhead=vee,color=red"
+                                           (if (not (.equals label ""))
+                                               (java-str ",fontcolor=red,label=\"" label "\"")
+                                               "")
+                                           "];\r\n"))
+                        (.add referenced (Integer/valueOf (.-id s))))))
+                  (when (and (not foundFirst) (some? (.getFirst st)))
+                    (let [destId (java-str (.-id (.getFirst st))
+                                           (if (.isEmpty (.getSuccessorEdges (.getFirst st) 2))
+                                               ""
+                                               "000000"))]
+                      (.append
+                        buffer
+                        (java-str
+                          sourceId
+                          "->"
+                          destId
+                          " [arrowhead=vee,color=red,fontcolor=red,label=\"Dangling First statement!\"];\r\n"))))
+                  (when isIf
+                    (when (and (not foundIf) (some? (.getIfstat (cast IfStatement st))))
+                      (let [destId (java-str (.-id (.getIfstat (cast IfStatement st)))
+                                             (if (.isEmpty (.getSuccessorEdges (.getFirst st) 2))
+                                                 ""
+                                                 "000000"))]
+                        (.append
+                          buffer
+                          (java-str
+                            sourceId
+                            "->"
+                            destId
+                            " [arrowhead=vee,color=red,fontcolor=red,label=\"Dangling If statement!\"];\r\n"))))
+                    (when (and (not foundElse) (some? (.getElsestat (cast IfStatement st))))
+                      (let [destId (java-str (.-id (.getElsestat (cast IfStatement st)))
+                                             (if (.isEmpty
+                                                   (.getSuccessorEdges
+                                                     (.getElsestat (cast IfStatement st))
+                                                     2))
+                                                 ""
+                                                 "000000"))]
+                        (.append
+                          buffer
+                          (java-str
+                            sourceId
+                            "->"
+                            destId
+                            " [arrowhead=vee,color=red,fontcolor=red,label=\"Dangling Else statement!\"];\r\n")))))
+                  (.add visitedNodes (Integer/valueOf (.-id st)))
+                  (let [^String extra (if (and (some? extraProps) (.containsKey extraProps st))
+                                          (java-str "," (cast String (.get extraProps st)))
+                                          "")
+                        node (java-str sourceId
+                                       " [shape=box,label=\""
+                                       (.-id st)
+                                       " ("
+                                       (DotExporter/getStatType st)
+                                       ")\\n"
+                                       (DotExporter/toJava st)
+                                       "\""
+                                       (if (identical? st stat) ",color=red" "")
+                                       extra
+                                       "];\n")]
+                    (.append buffer node)))))
+            (for-each [^Statement st stats]
+              (for-each [^StatEdge pred (.getAllPredecessorEdges st)]
+                (when-not (.contains referenced (Integer/valueOf (.-id (.getSource pred))))
+                  (let [^:mutable edgeType (DotExporter/getEdgeType pred)
+                        meta (DotExporter/getEdgeMeta pred)]
+                    (.add referenced (Integer/valueOf (.-id (.getSource pred))))
+                    (.add referenced (Integer/valueOf (.-id (.getDestination pred))))
+                    (when (some? (.-closure pred))
+                      (set! edgeType
+                            (if (nil? edgeType)
+                                (java-str "Closure: " (.-id (.-closure pred)))
+                                (java-str edgeType " (Closure: " (.-id (.-closure pred)) ")"))))
+                    (.append buffer
+                             (java-str (.-id (.getSource pred))
+                                       "->"
+                                       (.-id (.getDestination pred))
+                                       (if (some? edgeType)
+                                           (java-str "[label=\"" edgeType "\", " meta "]")
+                                           (java-str "[" meta "]"))
+                                       ";\n"))))))
+            (when (some? exit)
+              (.append buffer
+                       (java-str (.-id exit)
+                                 " [color=green,label=\""
+                                 (.-id exit)
+                                 " (Canonical Return)\"];\n"))
+              (.remove referenced (Integer/valueOf (.-id exit))))
+            (.removeAll referenced visitedNodes)
+            (for-each [^Integer integer referenced]
+              (.append buffer
+                       (java-str integer
+                                 " [color=red,label=\""
+                                 integer
+                                 " (Unknown statement!)\"];\r\n")))
+            (for-each [^StatEdge labelEdge (.keySet extraData)]
+              (when-not (.contains extraDataSeen labelEdge)
+                (let [src (java-str (.-id (.getSource labelEdge))
+                                    (if (.isEmpty (.getSuccessorEdges (.getSource labelEdge) 2))
+                                        ""
+                                        "000000"))
+                      destId (java-str (.-id (.getDestination labelEdge))
+                                       (if (.isEmpty
+                                             (.getSuccessorEdges (.getDestination labelEdge) 2))
+                                           ""
+                                           "000000"))
+                      label (java-str "Floating extra edge: ("
+                                      (cast String (.get extraData labelEdge))
+                                      ")")]
+                  (.append buffer
+                           (java-str src
+                                     " -> "
+                                     destId
+                                     " [arrowhead=vee,color=purple,fontcolor=red,label=\""
+                                     label
+                                     "\"];\r\n")))))
+            (.append buffer "}")
+            (.toString buffer))))))
+
+  (method ^:private ^:static statementHierarchy ^String [^Statement stat]
+    (let [buffer (StringBuffer.)]
+      (.append buffer "digraph G {\r\n")
+      (.append buffer "")
+      (.append buffer "subgraph cluster_root {\r\n")
+      (.append buffer
+               (java-str (.-id stat)
+                         " [shape=box,label=\""
+                         (.-id stat)
+                         " ("
+                         (DotExporter/getStatType stat)
+                         ")\r\n"
+                         (DotExporter/toJava stat)
+                         "\"];\r\n"))
+      (DotExporter/recursivelyGraphStatement buffer stat)
+      (.append buffer "}\r\n")
+      (.append buffer "}")
+      (.toString buffer)))
+
+  (method ^:private ^:static recursivelyGraphStatement ^void [^StringBuffer buffer
+                                                              ^Statement statement]
+    (.append buffer (java-str "subgraph cluster_" (.-id statement) " {\r\n"))
+    (.append buffer
+             (java-str "label=\""
+                       (.-id statement)
+                       " ("
+                       (DotExporter/getStatType statement)
+                       ")\r\n"
+                       (DotExporter/toJava statement)
+                       "\";\r\n"))
+    (for-each [^Statement stat (.getStats statement)]
+      (.append buffer
+               (java-str (.-id stat)
+                         " [shape=box,label=\""
+                         (.-id stat)
+                         " ("
+                         (DotExporter/getStatType stat)
+                         ")\r\n"
+                         (DotExporter/toJava stat)
+                         "\"];\r\n"))
+      (DotExporter/recursivelyGraphStatement buffer stat))
+    (.append buffer "}\r\n"))
+
+  (method ^:private ^:static toJava ^String [^Statement statement]
+    (try
+      (let [^:mutable java (.replace (.replace (.replace
+                                                 (.convertToStringAndAllowDataDiscard
+                                                   (.toJava statement))
+                                                 "\""
+                                                 "\\\"")
+                                               "\r"
+                                               "")
+                                     "\n"
+                                     "\\l")]
+        (when (and (instance? BasicBlockStatement statement)
+                   (or (nil? (.getExprents statement)) (.isEmpty (.getExprents statement))))
+          (set! java
+                (java-str "<"
+                          (if (nil? (.getExprents statement)) "null" "empty")
+                          " basic block>\\n"
+                          java)))
+        java)
+      (catch Throwable t "Could not get content")))
+
+  (method ^:private ^:static getEdgeType ^String [^StatEdge edge]
+    (switch (.getType edge)
+      1 nil
+      2 "Exception"
+      4 "Break"
+      8 "Continue"
+      32 "Finally Exit"
+      "Unknown Edge (composite?)"))
+
+  (method ^:private ^:static getEdgeMeta ^String [^StatEdge edge]
+    (switch (.getType edge)
+      1 "weight=1, color=black"
+      2 "weight=1, color=orange, style=dashed"
+      4 "weight=0.4, color=blue"
+      8 "weight=0.2, color=green"
+      32 "weight=1, color=orange, style=dotted"
+      "weight=1, color=purple"))
+
+  (method ^:private ^:static getStatType ^String [^Statement st]
+    (switch (.-type st)
+      GENERAL (if (.isPlaceholder (cast GeneralStatement st)) "General (Placeholder)" "General")
+      IF "If"
+      DO "Do"
+      SWITCH "Switch"
+      TRY_CATCH "Try Catch"
+      BASIC_BLOCK (java-str "Basic Block #" (.getId (.getBlock (cast BasicBlockStatement st))))
+      SYNCHRONIZED "Synchronized"
+      CATCH_ALL "Catch All"
+      ROOT "Root"
+      DUMMY_EXIT "Dummy Exit"
+      SEQUENCE "Sequence"
+      "Unknown"))
+
+  (method ^:private ^:static findAllStats ^void [^{:tag (List Statement)} list ^Statement root]
+    (for-each [^Statement stat (.getStats root)]
+      (when-not (.contains list stat) (.add list stat))
+      (when-instance [^IfStatement ifs stat]
+        (when (and (some? (.getIfstat ifs)) (not (.contains list (.getIfstat ifs))))
+          (.add list (.getIfstat ifs)))
+        (when (and (some? (.getElsestat ifs)) (not (.contains list (.getElsestat ifs))))
+          (.add list (.getElsestat ifs))))
+      (DotExporter/findAllStats list stat)))
+
+  (method ^:private ^:static cfgToDot ^String [^String name ^ControlFlowGraph graph
+                                               ^boolean showMultipleEdges]
+    (let [buffer (StringBuffer.)]
+      (.append buffer (java-str "digraph " name " {\r\n"))
+      (.append buffer "")
+      (for-each [^BasicBlock block (.getBlocks graph)]
+        (.append buffer
+                 (java-str (.getId block)
+                           " [shape=box,label=\"Block "
+                           (.getId block)
+                           "\n"
+                           (.getSeq block)
+                           "\"];\r\n"))
+        (let [^:mutable ^{:tag (List BasicBlock)} suc (.getSuccs block)
+              ^:mutable ^{:tag (List BasicBlock)} preds (.getPreds block)]
+          (for-each [^BasicBlock basicBlock suc]
+            (.append buffer (java-str (.getId block) " -> " (.getId basicBlock) ";\r\n")))
+          (set! suc (.getSuccExceptions block))
+          (set! preds (.getPredExceptions block))
+          (loop [^int j 0]
+            (when (< j (.size suc))
+              (.append buffer
+                       (java-str (.getId block)
+                                 " -> "
+                                 (.getId (cast BasicBlock (.get suc j)))
+                                 " [style=dotted];\r\n"))
+              (recur (unchecked-inc-int j))))))
+      (loop [^int i 0]
+        (when (< i (.size (.getExceptions graph)))
+          (let [ex (cast ExceptionRangeCFG (.get (.getExceptions graph) i))]
+            (.append buffer
+                     (java-str "subgraph cluster_ex_"
+                               i
+                               " {\r\n\tlabel=\"Exception range for Block "
+                               (.getId (.getHandler ex))
+                               " \";\r\n"))
+            (for-each [^BasicBlock bb (.getProtectedRange ex)]
+              (.append buffer (java-str "\t" (.getId bb) ";\r\n")))
+            (.append buffer "\t}\r\n")
+            (recur (unchecked-inc-int i)))))
+      (.append buffer "}")
+      (.toString buffer)))
+
+  (method ^:private ^:static decompileRecordToDot ^String [^DecompileRecord decompileRecord]
+    (let [builder (StringBuilder.)
+          ^{:tag (List String)} names (.getNames decompileRecord)
+          size (.size names)]
+      (.append builder "digraph decompileRecord {\n")
+      (.append builder "")
+      (loop [^int i 0]
+        (when (< i size)
+          (.append (.append (.append (.append (.append builder "\t") i) " [label=\"")
+                            (cast String (.get names i)))
+                   "\"];\n")
+          (recur (unchecked-inc-int i))))
+      (.append builder "\n")
+      (loop [^int i 0]
+        (when (< i (unchecked-subtract-int size 1))
+          (.append (.append (.append (.append (.append builder "\t") i) " -> ")
+                            (unchecked-add-int i 1))
+                   ";\n")
+          (recur (unchecked-inc-int i))))
+      (.append builder "}")
+      (.toString builder)))
+
+  (method ^:private ^:static varsToDot ^String [^VarVersionsGraph graph
+                                                ^{:tag (Map VarVersionPair VarVersionPair)} varAssignmentMap]
+    (let [builder (StringBuilder.)]
+      (.append builder "digraph G {\r\n")
+      (.append builder "")
+      (for-each [^VarVersionNode node (.-nodes graph)]
+        (DotExporter/appendNode builder node)
+        (if (nil? (.-state node))
+            (.append builder " [shape=box, style=dashed, ")
+            (switch (.-state node)
+              PHI (.append builder " [shape=oval,")
+              READ (.append builder " [shape=box, ")
+              WRITE (.append builder " [shape=box, style=filled, fillcolor=palegreen1, ")
+              PHANTOM (.append builder " [shape=box; style=dotted, ")
+              DEAD_READ (.append builder " [shape=box, style=filled, fillcolor=gray59, ")
+              PARAM (.append builder " [shape=box, style=filled, fillcolor=skyblue1, ")
+              CATCH (.append builder " [shape=box, style=filled, fillcolor=gold, ")))
+        (.append (.append (.append (.append (.append builder "label=\"") (.-var node)) "_")
+                          (.-version node))
+                 "\"];\r\n")
+        (for-each [^VarVersionNode dest (.-successors node)]
+          (DotExporter/appendNode builder node)
+          (.append builder "->")
+          (DotExporter/appendNode builder dest)
+          (.append builder ";\r\n"))
+        (when (some? (.-phantomNode node))
+          (DotExporter/appendNode builder node)
+          (.append builder "->")
+          (DotExporter/appendNode builder (.-phantomNode node))
+          (.append builder " [style=dotted];\r\n")))
+      (when (some? varAssignmentMap)
+        (for-each [^{:tag (Map$Entry VarVersionPair VarVersionPair)} entry (.entrySet
+                                                                             varAssignmentMap)]
+          (let [to (cast VarVersionPair (.getKey entry))
+                from (cast VarVersionPair (.getValue entry))]
+            (DotExporter/appendNode builder from)
+            (.append builder "->")
+            (DotExporter/appendNode builder to)
+            (.append builder " [color=green];\r\n"))))
+      (.append builder "}")
+      (.toString builder)))
+
+  (method ^:private ^:static appendNode ^void [^StringBuilder builder ^VarVersionNode node]
+    (DotExporter/appendNode builder (.asPair node)))
+
+  (method ^:private ^:static appendNode ^void [^StringBuilder builder ^VarVersionPair pair]
+    (if (< (.-var pair) 0)
+        (.append (.append (.append (.append builder "varM") (unchecked-negate-int (.-var pair)))
+                          "_")
+                 (.-version pair))
+        (.append (.append (.append (.append builder "var") (.-var pair)) "_") (.-version pair))))
+
+  (method ^:private ^:static domEngineToDot ^String [^DominatorEngine doms]
+    (let [builder (StringBuilder.)]
+      (.append builder "digraph G {\r\n")
+      (.append builder "")
+      (let [^{:tag (Set Integer)} nodes (^:diamond HashSet.)]
+        (for-each [^Integer key (.getLstKeys (.getOrderedIDoms doms))]
+          (.add nodes key)
+          (.add nodes (cast Integer (.getWithKey (.getOrderedIDoms doms) key)))
+          (.append builder
+                   (java-str "x" (.getWithKey (.getOrderedIDoms doms) key) " -> x" key ";\n")))
+        (for-each [^Integer nd nodes] (.append builder (java-str "x" nd "[label=\"" nd "\"];\n")))
+        (.append builder "}")
+        (.toString builder))))
+
+  (method ^:private ^:static digraphToDot ^String [^DirectGraph graph
+                                                   ^{:tag (Map String SFormsFastMapDirect)} vars]
+    (let [buffer (StringBuffer.)]
+      (.append buffer "digraph G {\r\n")
+      (.append buffer "")
+      (for-each [^DirectNode block (.-nodes graph)]
+        (let [label (StringBuilder.
+                      (java-str (.-id block)
+                                " in statement "
+                                (.-id (.-statement block))
+                                " "
+                                (DotExporter/getStatType (.-statement block))))]
+          (.append label "\\n")
+          (.append label
+                   ^String (if (some? (.-block block))
+                               (DotExporter/toJava (.-block block))
+                               "null block"))
+          (when (nil? (.-block block))
+            (let [buf (ExprProcessor/listToJava (.-exprents block) 0)]
+              (.append label "\\n")
+              (.append label (.convertToStringAndAllowDataDiscard buf))))
+          (when (and (some? vars) (.containsKey vars (.-id block)))
+            (let [map (cast SFormsFastMapDirect (.get vars (.-id block)))
+                  ^{:tag (List (Map$Entry Integer (FastSparseSetFactory$FastSparseSet Integer)))} lst
+                    (.entryList map)]
+              (when (some? lst)
+                (for-each [^{:tag (Map$Entry Integer (FastSparseSetFactory$FastSparseSet Integer))} entry
+                             lst]
+                  (.append (.append label "\\n") (.getKey entry))
+                  (let [^{:tag (Set Integer)} set (.toPlainSet
+                                                    (cast
+                                                      FastSparseSetFactory$FastSparseSet
+                                                      (.getValue entry)))]
+                    (.append (.append label "=") set))))))
+          (.append buffer (java-str "x" (.-id block) " [shape=box,label=\"" label "\"];\r\n"))
+          (for-each [^DirectEdgeType type DirectEdgeType/TYPES]
+            (for-each [^DirectEdge dest (.getSuccessors block type)]
+              (.append buffer
+                       (java-str "x"
+                                 (.-id block)
+                                 " -> x"
+                                 (.-id (.getDestination dest))
+                                 (if (identical? type DirectEdgeType/EXCEPTION) "[style=dotted]" "")
+                                 ";\r\n"))))
+          (when (some? (.-tryFinally block))
+            (.append buffer
+                     (java-str "x"
+                               (.-id block)
+                               " -> x"
+                               (.-id (.-tryFinally block))
+                               "[color=blue];\r\n")))))
+      (.append buffer "}")
+      (.toString buffer)))
+
+  (method ^:private ^:static getFile ^File [^String folder ^StructMethod mt ^String suffix]
+    (DotExporter/getFile folder mt "" suffix))
+
+  (method ^:private ^:static getFile ^File [^:mutable ^String folder ^StructMethod mt
+                                            ^String subdirectory ^String suffix]
+    (when (and (not (.endsWith folder "/")) (not (.endsWith folder "\\")))
+      (set! folder (java-str folder "/")))
+    (let [root (File. (java-str folder
+                                (.getClassQualifiedName mt)
+                                (if (.isEmpty subdirectory) "" (java-str "/" subdirectory))))]
+      (when-not (.isDirectory root) (.mkdirs root))
+      (let [count (.getCounterAndIncrement (DecompilerContext/getCounterContainer) 3)]
+        (File. root
+               (java-str (.replace (.replace (.getName mt) \< \.) \> \_)
+                         (.replace (.getDescriptor mt) \/ \.)
+                         "_"
+                         count
+                         "_"
+                         suffix
+                         ".dot")))))
+
+  (method ^:private ^:static getFile ^File [^:mutable ^String folder ^String name]
+    (when (and (not (.endsWith folder "/")) (not (.endsWith folder "\\")))
+      (set! folder (java-str folder "/")))
+    (let [root (File. folder)]
+      (when-not (.isDirectory root) (.mkdirs root))
+      (File. root (java-str name ".dot"))))
+
+  (method ^:public ^:static toDotFile ^void [^DirectGraph dgraph ^StructMethod mt ^String suffix]
+    (DotExporter/toDotFile dgraph mt suffix nil))
+
+  (method ^:public ^:static toDotFile ^void [^DirectGraph dgraph ^StructMethod mt ^String suffix
+                                             ^{:tag (Map String SFormsFastMapDirect)} vars]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream.
+                    (FileOutputStream. (DotExporter/getFile DOTS_FOLDER mt suffix)))]
+          (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+            (.write out (.getBytes (DotExporter/digraphToDot dgraph vars))))
+          (.close out))
+        (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static errorToDotFile ^void [^DirectGraph dgraph ^StructMethod mt
+                                                  ^String suffix]
+    (DotExporter/errorToDotFile dgraph mt suffix nil))
+
+  (method ^:public ^:static errorToDotFile ^void [^DirectGraph dgraph ^StructMethod mt
+                                                  ^String suffix
+                                                  ^{:tag (Map String SFormsFastMapDirect)} vars]
+    (cond
+      DUMP_DOTS (DotExporter/toDotFile dgraph mt suffix vars)
+      DUMP_ERROR_DOTS
+        (try
+          (let [out (BufferedOutputStream.
+                      (FileOutputStream. (DotExporter/getFile DOTS_ERROR_FOLDER mt suffix)))]
+            (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+              (.write out (.getBytes (DotExporter/digraphToDot dgraph vars))))
+            (.close out))
+          (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static toDotFile ^void [^Statement stat ^StructMethod mt ^String suffix]
+    (DotExporter/toDotFile stat mt "" suffix))
+
+  (method ^:public ^:static toDotFile ^void [^Statement stat ^StructMethod mt ^String subdirectory
+                                             ^String suffix]
+    (DotExporter/toDotFile stat mt subdirectory suffix nil))
+
+  (method ^:public ^:static toDotFile ^void [^Statement stat ^StructMethod mt ^String subdirectory
+                                             ^String suffix
+                                             ^{:tag (Map Statement String)} extraProps]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream.
+                    (FileOutputStream. (DotExporter/getFile DOTS_FOLDER mt subdirectory suffix)))]
+          (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+            (.write out (.getBytes (DotExporter/statToDot stat suffix extraProps))))
+          (.close out))
+        (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static statementHierarchyToDot ^void [^Statement stat ^StructMethod mt
+                                                           ^String suffix]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream.
+                    (FileOutputStream. (DotExporter/getFile DOTS_FOLDER mt suffix)))]
+          (.write out (.getBytes (DotExporter/statementHierarchy stat)))
+          (.close out))
+        (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static toDotFile ^void [^Statement stat ^String name]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream. (FileOutputStream. (DotExporter/getFile DOTS_FOLDER name)))]
+          (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+            (.write out (.getBytes (DotExporter/statToDot stat name))))
+          (.close out))
+        (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static errorToDotFile ^void [^Statement stat ^StructMethod mt ^String suffix]
+    (cond
+      DUMP_DOTS (DotExporter/toDotFile stat mt suffix)
+      DUMP_ERROR_DOTS
+        (try
+          (let [out (BufferedOutputStream.
+                      (FileOutputStream. (DotExporter/getFile DOTS_ERROR_FOLDER mt suffix)))]
+            (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+              (.write out (.getBytes (DotExporter/statToDot stat suffix))))
+            (.close out))
+          (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static errorToDotFile ^void [^Statement stat ^String name]
+    (cond
+      DUMP_DOTS (DotExporter/toDotFile stat name)
+      DUMP_ERROR_DOTS
+        (try
+          (let [out (BufferedOutputStream.
+                      (FileOutputStream. (DotExporter/getFile DOTS_ERROR_FOLDER name)))]
+            (with-resources [^:final lock (.lock (DecompilerContext/getImportCollector))]
+              (.write out (.getBytes (DotExporter/statToDot stat name))))
+            (.close out))
+          (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static toDotFile ^void [^VarVersionsGraph graph ^StructMethod mt ^String suffix
+                                             ^{:tag (Map VarVersionPair VarVersionPair)} varAssignmentMap]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream.
+                    (FileOutputStream. (DotExporter/getFile DOTS_FOLDER mt suffix)))]
+          (.write out (.getBytes (DotExporter/varsToDot graph varAssignmentMap)))
+          (.close out))
+        (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static errorToDotFile ^void [^VarVersionsGraph graph ^StructMethod mt
+                                                  ^String suffix
+                                                  ^{:tag (Map VarVersionPair VarVersionPair)} varAssignmentMap]
+    (cond
+      DUMP_DOTS (DotExporter/toDotFile graph mt suffix varAssignmentMap)
+      DUMP_ERROR_DOTS
+        (try
+          (let [out (BufferedOutputStream.
+                      (FileOutputStream. (DotExporter/getFile DOTS_ERROR_FOLDER mt suffix)))]
+            (.write out (.getBytes (DotExporter/varsToDot graph varAssignmentMap)))
+            (.close out))
+          (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static toDotFile ^void [^DecompileRecord decompileRecord ^StructMethod mt
+                                             ^String suffix ^:mutable ^boolean error]
+    (if error
+        (if DUMP_DOTS (set! error false) (when-not DUMP_ERROR_DOTS (return)))
+        (when-not DUMP_DOTS (return)))
+    (try
+      (let [out (BufferedOutputStream.
+                  (FileOutputStream.
+                    (DotExporter/getFile ^String (if error DOTS_ERROR_FOLDER DOTS_FOLDER) mt suffix)))]
+        (.write out (.getBytes (DotExporter/decompileRecordToDot decompileRecord)))
+        (.close out))
+      (catch Exception e (.printStackTrace e))))
+
+  (method ^:public ^:static toDotFile ^void [^ControlFlowGraph graph ^StructMethod mt ^String suffix
+                                             ^boolean showMultipleEdges]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream.
+                    (FileOutputStream. (DotExporter/getFile DOTS_FOLDER mt suffix)))]
+          (.write out (.getBytes (DotExporter/cfgToDot suffix graph showMultipleEdges)))
+          (.close out))
+        (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static errorToDotFile ^void [^ControlFlowGraph graph ^StructMethod mt
+                                                  ^String suffix]
+    (cond
+      DUMP_DOTS (DotExporter/toDotFile graph mt suffix true)
+      DUMP_ERROR_DOTS
+        (try
+          (let [out (BufferedOutputStream.
+                      (FileOutputStream. (DotExporter/getFile DOTS_ERROR_FOLDER mt suffix)))]
+            (.write out (.getBytes (DotExporter/cfgToDot suffix graph true)))
+            (.close out))
+          (catch Exception e (.printStackTrace e)))))
+
+  (method ^:public ^:static toDotFile ^void [^DominatorEngine doms ^StructMethod mt ^String suffix]
+    (when DUMP_DOTS
+      (try
+        (let [out (BufferedOutputStream.
+                    (FileOutputStream. (DotExporter/getFile DOTS_FOLDER mt suffix)))]
+          (.write out (.getBytes (DotExporter/domEngineToDot doms)))
+          (.close out))
+        (catch Exception e (.printStackTrace e))))))

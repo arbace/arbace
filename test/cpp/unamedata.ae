@@ -1,0 +1,95 @@
+;; cpp-read-tail5 (the user 2026-11-29): the C++ front end's Unicode names table, arbace/cpp/unamedata.ae, generated from the Unicode
+;; Character Database 16.0.0's UnicodeData.txt and NameAliases.txt as pinned by test/scheme/ucd.edn (fetched into the main checkout's
+;; .tmp/scheme/ucd-16.0.0 by `bin/repr-scheme ucd fetch`; each file is checked against its pin here), for C++23's named-universal-character
+;; \N{NAME} ([lex.universal.char]/3, P2071R2: a character's Name property or a formal name alias of type control, correction or
+;; alternate). Data only, no name written by hand:
+;;   names    UnicodeData.txt's field 1 of every line whose name is not `<...>`, sorted by code point, one line each `CP K SUFFIX`:
+;;            front-coded, the name the previous line's first K characters followed by SUFFIX; the names whose text is a prefix and
+;;            the code point's own hexadecimal digits (`CJK COMPATIBILITY IDEOGRAPH-F900`) are left to `ranges` instead;
+;;   ranges   `R LO HI PREFIX`: each run of consecutive code points named PREFIX and their own hexadecimal digits (Unicode 16.0.0 4.8,
+;;            NR2), from the names above and from UnicodeData.txt's `<CJK Ideograph..., First>`/`Last>` and `<Tangut Ideograph...,
+;;            First>`/`Last>` pairs (Table 4-8: CJK UNIFIED IDEOGRAPH-, TANGUT IDEOGRAPH-); `H LO HI`, the `<Hangul Syllable, First>`
+;;            and `Last>` pair, whose names are NR1's (3.12, arbace.cpp.uname);
+;;   aliases  NameAliases.txt's lines `CP TYPE ALIAS`, every type kept (the lookup takes control, correction and alternate).
+;; `gen DIR OUT` writes the file, `check DIR FILE` regenerates it and compares byte for byte. Read with the Clojure reader.
+(ns cpp.unamedata
+  (:require [arbace.string :as str]))
+
+(defn- sha256 ^String [^java.io.File f]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")
+        b (java.nio.file.Files/readAllBytes (.toPath f))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md b)))))
+
+(defn- pinned! [^String dir ^String path]
+  (let [pins (:files (read-string (slurp "test/scheme/ucd.edn")))
+        f (java.io.File. (str dir "/" path))
+        h (sha256 f)]
+    (when-not (= h (get pins path))
+      (throw (ex-info (str f " is not test/scheme/ucd.edn's " path " (SHA-256 " h ")") {})))
+    (slurp f)))
+
+(defn- hex ^long [^String s] (Long/parseLong (str/trim s) 16))
+(defn- hx ^String [^long n] (format "%04X" n))
+
+(def ^:private nr2-ranges
+  "Unicode 16.0.0's Table 4-8 (Name Derivation Rule Prefix Strings): the prefix of the code point ranges UnicodeData.txt gives as
+  `<LABEL, First>` and `<LABEL, Last>`, by the label's start; NR1 for the Hangul syllables; the other ranges (surrogates, private use)
+  have no name."
+  [["CJK Ideograph" "CJK UNIFIED IDEOGRAPH-"] ["Tangut Ideograph" "TANGUT IDEOGRAPH-"]])
+
+(defn- lit
+  "A string literal of the lines `ls`, one a line of the file (no name holds a quote or a backslash)."
+  ^String [ls]
+  (let [t (str (str/join "\n" ls) "\n")]
+    (when (re-find #"[\"\\]" t) (throw (ex-info "unamedata: a quote or a backslash in the data" {})))
+    (str "\"" t "\"")))
+
+(defn text ^String [^String dir]
+  (let [ud (pinned! dir "UnicodeData.txt")
+        na (pinned! dir "NameAliases.txt")
+        rows (for [^String l (str/split-lines ud) :when (not (str/blank? l))]
+               (let [f (str/split l #";" -1)] [(hex (nth f 0)) (nth f 1)]))
+        ;; the First/Last pairs
+        firsts (into {} (for [[cp ^String n] rows :let [[_ lab] (re-matches #"<(.*), First>" n)] :when lab] [lab cp]))
+        pairs (sort (for [[cp ^String n] rows :let [[_ lab] (re-matches #"<(.*), Last>" n)] :when lab] [(firsts lab) cp lab]))
+        derived (keep (fn [[lo hi ^String lab]]
+                        (cond (= lab "Hangul Syllable") (str "H " (hx lo) " " (hx hi))
+                              :else (when-let [p (some (fn [[l p]] (when (str/starts-with? lab l) p)) nr2-ranges)]
+                                      [lo hi p])))
+                      pairs)
+        named (filter (fn [[_ ^String n]] (not (str/starts-with? n "<"))) rows)
+        own-hex (fn [[cp ^String n]] (when-let [[_ p h] (re-matches #"(.*-)([0-9A-F]{4,6})" n)] (when (= h (hx cp)) p)))
+        ;; the runs of NR2-shaped names
+        runs (reduce (fn [acc [cp :as r]]
+                       (if-let [p (own-hex r)]
+                         (let [[lo hi q] (peek acc)]
+                           (if (and q (= q p) (= hi (dec (long cp)))) (conj (pop acc) [lo cp p]) (conj acc [cp cp p])))
+                         acc))
+                     [] named)
+        plain (remove own-hex named)
+        ranges (sort-by (fn [x] (if (string? x) (hex (second (str/split x #" "))) (first x)))
+                        (concat (filter string? derived) (remove string? derived) runs))
+        names (loop [rs plain prev "" out (transient [])]
+                (if-let [[cp ^String n] (first rs)]
+                  (let [k (loop [k 0] (if (and (< k (count prev)) (< k (count n)) (= (.charAt ^String prev (int k)) (.charAt n (int k)))) (recur (inc k)) k))]
+                    (recur (rest rs) n (conj! out (str (hx cp) " " k " " (subs n k)))))
+                  (persistent! out)))
+        aliases (for [^String l (str/split-lines na) :when (not (or (str/blank? l) (str/starts-with? l "#")))]
+                  (let [[c a t] (map str/trim (str/split l #";"))] (str (hx (hex c)) " " t " " a)))]
+    (str ";; The C++ front end's Unicode names table (C++23's named-universal-character \\N{NAME}, arbace.cpp.uname), generated by\n"
+         ";; test/cpp/unamedata.ae from the Unicode Character Database 16.0.0's UnicodeData.txt and NameAliases.txt (pinned by\n"
+         ";; test/scheme/ucd.edn); `test/cpp/unamedata.ae check` regenerates and compares. Do not edit. names: `CP K SUFFIX` a line, the\n"
+         ";; name the previous line's first K characters and SUFFIX; ranges: `R LO HI PREFIX` (the names PREFIX and the code point's\n"
+         ";; hexadecimal digits) and `H LO HI` (the Hangul syllables); aliases: `CP TYPE ALIAS`. Read with the Clojure reader.\n"
+         "(ns arbace.cpp.unamedata)\n\n"
+         "(def names\n" (lit names) ")\n\n"
+         "(def ranges\n" (lit (map (fn [x] (if (string? x) x (let [[lo hi p] x] (str "R " (hx lo) " " (hx hi) " " p)))) ranges)) ")\n\n"
+         "(def aliases\n" (lit aliases) ")\n")))
+
+(defn -main [verb dir out]
+  (let [t (text dir)]
+    (case verb
+      "gen" (do (spit out t) (println "unamedata: wrote" out (count t) "chars"))
+      "check" (let [ok (= t (slurp out))] (println "unamedata:" (if ok "the committed file regenerates byte for byte" "DIFFERS")) (System/exit (if ok 0 1))))))
+
+(apply -main *command-line-args*)

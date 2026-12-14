@@ -1,0 +1,253 @@
+diff --git a/decompiler/modules/decompiler/MergeHelper.java b/decompiler/modules/decompiler/MergeHelper.java
+index 63f39c1..a2a62c3 100644
+--- a/decompiler/modules/decompiler/MergeHelper.java
++++ b/decompiler/modules/decompiler/MergeHelper.java
+@@ -3468,7 +3468,7 @@ public class MergeHelper {
+         }
+ 
+         if (stat instanceof DoStatement loop) {
+-            res |= loop.getScopedDeclarations().isEmpty() ? bareInitHole(loop) || bodyInitHole(loop) : scopedInitHole(loop);
++            res |= loop.getScopedDeclarations().isEmpty() ? bareInitHole(loop) || bodyInitHole(loop) || bodyTopHole(loop) : scopedInitHole(loop);
+         }
+ 
+         return res;
+@@ -3608,6 +3608,94 @@ public class MergeHelper {
+         }
+     }
+ 
++    private static boolean bodyTopHole(DoStatement loop) {
++        if (loop.getLooptype() != DoStatement.Type.INFINITE || !(loop.getFirst() instanceof SequenceStatement body) || body.getStats().size() < 2) {
++            return false;
++        }
++
++        Statement first = body.getFirst();
++        if (!(first instanceof DoStatement)) {
++            return false;
++        }
++
++        BitSet range = new BitSet();
++        loop.getOffset(range);
++        if (range.isEmpty()) {
++            return false;
++        }
++
++        int head = range.nextSetBit(0);
++        Map<VarExprent, List<Exprent>> taken = new LinkedHashMap<>();
++        Deque<Statement> stack = new ArrayDeque<>();
++        stack.push(loop.getFirst());
++
++        while (!stack.isEmpty()) {
++            Statement stat = stack.pop();
++            List<Exprent> exprents = stat.getExprents();
++            if (exprents != null) {
++                for (Exprent exprent : exprents) {
++                    if (exprent instanceof VarExprent bare && bare.isDefinition()) {
++                        StructLocalVariableTableAttribute.LocalVariable lvt = bare.getLVT();
++                        if (lvt == null || lvt.getStart() < head || readOutsideLoop(loop, bare, bare.getIndex())) {
++                            return false;
++                        }
++
++                        taken.put(bare, exprents);
++                    }
++                }
++            }
++
++            for (Statement st : stat.getStats()) {
++                stack.push(st);
++            }
++        }
++
++        if (taken.size() < 2) {
++            return false;
++        }
++
++        List<VarExprent> order = new ArrayList<>(taken.keySet());
++        order.sort(Comparator.comparingInt(v -> declarationStart(v)));
++        boolean contradicts = false;
++        int previous = -1;
++
++        for (VarExprent bare : order) {
++            int slot = bare.getLVT().getVersion().var;
++            if (previous >= 0 && slot < previous) {
++                contradicts = true;
++            }
++
++            previous = slot;
++        }
++
++        if (!contradicts) {
++            return false;
++        }
++
++        List<VarExprent> declarations = new ArrayList<>(taken.keySet());
++        declarations.sort(Comparator.comparingInt(v -> v.getLVT().getVersion().var));
++        int lowest = declarations.get(0).getLVT().getVersion().var;
++
++        for (int i = 0; i < declarations.size(); i++) {
++            if (declarations.get(i).getLVT().getVersion().var != lowest + i) {
++                return false;
++            }
++        }
++
++        for (Entry<VarExprent, List<Exprent>> en : taken.entrySet()) {
++            en.getValue().remove(en.getKey());
++        }
++
++        first.getVarDefinitions().addAll(0, declarations);
++        return true;
++    }
++
++    private static int declarationStart(VarExprent bare) {
++        BitSet own = new BitSet();
++        bare.getBytecodeRange(own);
++        return own.isEmpty() ? Integer.MAX_VALUE : own.nextSetBit(0);
++    }
++
+     private static boolean bodyInitHole(DoStatement loop) {
+         if (loop.getLooptype() != DoStatement.Type.INFINITE) {
+             return false;
+@@ -3657,32 +3745,66 @@ public class MergeHelper {
+             }
+         }
+ 
++        int lowest = Integer.MAX_VALUE;
++
++        for (VarExprent bare : taken.keySet()) {
++            lowest = Math.min(lowest, bare.getLVT().getVersion().var);
++        }
++
++        Map<Exprent, List<Exprent>> lead = new LinkedHashMap<>();
+         Statement parent = loop.getParent();
+         if (parent instanceof SequenceStatement) {
+             List<Statement> stats = parent.getStats();
+             int at = stats.indexOf(loop);
+             if (at > 0 && stats.get(at - 1).getExprents() != null) {
+-                for (Exprent exprent : stats.get(at - 1).getExprents()) {
++                List<Exprent> before = stats.get(at - 1).getExprents();
++
++                for (Exprent exprent : before) {
+                     if (exprent instanceof AssignmentExprent assignment && assignment.getLeft() instanceof VarExprent declared && declared.isDefinition()) {
+-                        others.add(declared.getDefinitionType());
++                        StructLocalVariableTableAttribute.LocalVariable lvt = declared.getLVT();
++                        if (lvt != null && type != null && loop.isStraightBackEdge() && type.equals(declared.getDefinitionType()) && lvt.getVersion().var < lowest && ownsSlotAlone(loop, lvt) && !names.contains(lvt.getName())) {
++                            names.add(lvt.getName());
++                            lead.put(exprent, before);
++                        } else {
++                            others.add(declared.getDefinitionType());
++                        }
+                     }
+                 }
+             }
+         }
+ 
++        if (!lead.isEmpty()) {
++            Set<Integer> slots = new HashSet<>();
++
++            for (Exprent exprent : lead.keySet()) {
++                slots.add(scopedVar(exprent).getLVT().getVersion().var);
++            }
++
++            for (int slot = lowest - lead.size(); slot < lowest; slot++) {
++                if (!slots.contains(slot)) {
++                    return false;
++                }
++            }
++        }
++
+         others.remove(type);
+         boolean unpinned = taken.size() == 1 && loop.isStraightBackEdge() && taken.values().iterator().next() == bodyBlock(loop);
+-        if (taken.size() < 2 && !unpinned || !others.isEmpty() && !unpinned) {
++        if (taken.size() < 2 && !unpinned && lead.isEmpty() || !others.isEmpty() && !unpinned) {
+             return false;
+         }
+ 
+-        List<VarExprent> declarations = new ArrayList<>(taken.keySet());
+-        declarations.sort(Comparator.comparingInt(v -> v.getLVT().getVersion().var));
++        List<Exprent> declarations = new ArrayList<>(lead.keySet());
++        declarations.addAll(taken.keySet());
++        declarations.sort(Comparator.comparingInt(e -> scopedVar(e).getLVT().getVersion().var));
+ 
+         for (Entry<VarExprent, List<Exprent>> en : taken.entrySet()) {
+             en.getValue().remove(en.getKey());
+         }
+ 
++        for (Entry<Exprent, List<Exprent>> en : lead.entrySet()) {
++            en.getValue().remove(en.getKey());
++        }
++
+         loop.getScopedDeclarations().addAll(declarations);
+         return true;
+     }
+diff --git a/decompiler/modules/decompiler/decompose/DomHelper.java b/decompiler/modules/decompiler/decompose/DomHelper.java
+index 9679fc7..7063560 100644
+--- a/decompiler/modules/decompiler/decompose/DomHelper.java
++++ b/decompiler/modules/decompiler/decompose/DomHelper.java
+@@ -474,7 +474,7 @@ public final class DomHelper implements GraphParser {
+                 Statement head = stats.getWithKey(headid);
+                 Set<Integer> setExtPosts = mapExtPost.get(headid);
+ 
+-                for (int postId : preferGotoTargets(stats, posts)) {
++                for (int postId : preferHeadExit(stats, head, preferGotoTargets(stats, posts))) {
+                     if (postId == headid || setExtPosts.contains(postId)) {
+                         Statement post = stats.getWithKey(postId);
+                         if (post != null) {
+@@ -861,6 +861,59 @@ public final class DomHelper implements GraphParser {
+         }
+     }
+ 
++    private static List<Integer> preferHeadExit(VBStyleCollection<Statement, Integer> stats, Statement head, List<Integer> posts) {
++        if (!(head instanceof BasicBlockStatement basichead) || posts.size() < 2 || basichead.getBlock().size() == 0 || basichead.getBlock().getSuccs().size() != 2) {
++            return posts;
++        } else {
++            int start = basichead.getBlock().getStartInstruction();
++            int back = 0;
++
++            for (BasicBlock pred : basichead.getBlock().getPreds()) {
++                if (pred.size() > 0 && pred.getStartInstruction() > start) {
++                    back++;
++                }
++            }
++
++            if (back < 2) {
++                return posts;
++            }
++
++            int exit = -1;
++
++            for (BasicBlock succ : basichead.getBlock().getSuccs()) {
++                if (succ.size() > 0 && succ.getStartInstruction() > exit) {
++                    exit = succ.getStartInstruction();
++                }
++            }
++
++            if (exit < 0) {
++                return posts;
++            }
++
++            for (int postId : posts) {
++                Statement post = stats.getWithKey(postId);
++                if (post != null) {
++                    Set<Integer> starts = new HashSet<>();
++                    collectBlockStarts(post, starts);
++                    if (starts.contains(exit)) {
++                        List<Integer> ordered = new ArrayList<>();
++                        ordered.add(postId);
++
++                        for (int other : posts) {
++                            if (other != postId) {
++                                ordered.add(other);
++                            }
++                        }
++
++                        return ordered;
++                    }
++                }
++            }
++
++            return posts;
++        }
++    }
++
+     private static List<Integer> preferGotoTargets(VBStyleCollection<Statement, Integer> stats, List<Integer> posts) {
+         if (posts.size() < 2) {
+             return posts;

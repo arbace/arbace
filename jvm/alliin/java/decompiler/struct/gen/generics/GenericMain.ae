@@ -1,0 +1,137 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/gen/generics/GenericMain.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct.gen.generics)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.decompiler CancelationManager$CanceledException)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.util TextUtil)
+        '(java.util ArrayList List))
+
+(defclass ^:public ^:final GenericMain
+  (field ^:private ^:static ^:final ^String/1 typeNames
+    (new String/1 ["byte" "char" "double" "float" "int" "long" "short" "boolean"]))
+
+  (method ^:public ^:static parseClassSignature ^GenericClassDescriptor [^String qualifiedName
+                                                                         ^:mutable ^String signature]
+    (let [original signature]
+      (try
+        (let [descriptor (GenericClassDescriptor.)]
+          (set! signature
+                (GenericMain/parseFormalParameters
+                  signature
+                  (.-fparameters descriptor)
+                  (.-fbounds descriptor)))
+          (let [superCl (GenericType/getNextType signature)]
+            (set! (.-superclass descriptor) (GenericType/parse superCl))
+            (set! signature (.substring signature (.length superCl)))
+            (while (> (.length signature) 0)
+              (let [superIf (GenericType/getNextType signature)]
+                (.add (.-superinterfaces descriptor) (GenericType/parse superIf))
+                (set! signature (.substring signature (.length superIf)))))
+            (let [buf (StringBuilder.)]
+              (.append (.append (.append buf \L) qualifiedName) \<)
+              (for-each [^String t (.-fparameters descriptor)]
+                (.append (.append (.append buf \T) t) \;))
+              (.append buf ">;")
+              (set! (.-genericType descriptor)
+                    (cast GenericType (GenericType/parse (.toString buf))))
+              descriptor)))
+        (catch CancelationManager$CanceledException e (throw e))
+        (catch RuntimeException e
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Invalid signature: " original)
+                         IAlliinLogger$Severity/WARN)
+          nil))))
+
+  (method ^:public ^:static parseFieldSignature ^GenericFieldDescriptor [^String signature]
+    (try
+      (GenericFieldDescriptor. (GenericType/parse signature))
+      (catch CancelationManager$CanceledException e (throw e))
+      (catch RuntimeException e
+        (.writeMessage (DecompilerContext/getLogger)
+                       (java-str "Invalid signature: " signature)
+                       IAlliinLogger$Severity/WARN)
+        nil)))
+
+  (method ^:public ^:static parseMethodSignature ^GenericMethodDescriptor [^:mutable ^String signature]
+    (let [original signature]
+      (try
+        (let [^{:tag (List String)} typeParameters (^:diamond ArrayList.)
+              ^{:tag (List (List VarType))} typeParameterBounds (^:diamond ArrayList.)]
+          (set! signature
+                (GenericMain/parseFormalParameters signature typeParameters typeParameterBounds))
+          (let [to (.indexOf signature ")")
+                ^:mutable parameters (.substring signature 1 to)]
+            (set! signature (.substring signature (unchecked-add-int to 1)))
+            (let [^{:tag (List VarType)} parameterTypes (^:diamond ArrayList.)]
+              (while (> (.length parameters) 0)
+                (let [par (GenericType/getNextType parameters)]
+                  (.add parameterTypes (GenericType/parse par))
+                  (set! parameters (.substring parameters (.length par)))))
+              (let [ret (GenericType/getNextType signature)
+                    returnType (GenericType/parse ret)]
+                (set! signature (.substring signature (.length ret)))
+                (let [^{:tag (List VarType)} exceptionTypes (^:diamond ArrayList.)]
+                  (when (> (.length signature) 0)
+                    (let [exceptions (.split signature "\\^")]
+                      (loop [^int i 1]
+                        (when (< i (alength exceptions))
+                          (.add exceptionTypes (GenericType/parse (aget exceptions i)))
+                          (recur (unchecked-inc-int i))))))
+                  (GenericMethodDescriptor. typeParameters
+                                            typeParameterBounds
+                                            parameterTypes
+                                            returnType
+                                            exceptionTypes))))))
+        (catch CancelationManager$CanceledException e (throw e))
+        (catch RuntimeException e
+          (.writeMessage (DecompilerContext/getLogger)
+                         (java-str "Invalid signature: " original)
+                         IAlliinLogger$Severity/WARN)
+          nil))))
+
+  (method ^:private ^:static parseFormalParameters ^String [^:mutable ^String signature
+                                                            ^{:tag (List String)} parameters
+                                                            ^{:tag (List (List VarType))} bounds]
+    (if (not (== (.charAt signature 0) \<))
+        signature
+        (let [^:mutable ^int counter 1
+              ^:mutable ^int index 1]
+          (while (< index (.length signature))
+            (switch (.charAt signature index)
+              \< (set! counter (unchecked-inc-int counter))
+              \> (when (== (set! counter (unchecked-dec-int counter)) 0) (break))
+              nil)
+            (set! index (unchecked-inc-int index)))
+          (let [^:mutable value (.substring signature 1 index)]
+            (set! signature (.substring signature (unchecked-add-int index 1)))
+            (while (> (.length value) 0)
+              (let [to (.indexOf value ":")
+                    param (.substring value 0 to)]
+                (set! value (.substring value (unchecked-add-int to 1)))
+                (loop [^{:tag (List VarType)} lstBounds (^:diamond ArrayList.)]
+                  (when (== (.charAt value 0) \:) (set! value (.substring value 1)))
+                  (let [bound (GenericType/getNextType value)]
+                    (.add lstBounds (GenericType/parse bound))
+                    (set! value (.substring value (.length bound)))
+                    (if (or (== (.length value) 0) (not (== (.charAt value 0) \:)))
+                        (do (.add parameters param) (.add bounds lstBounds))
+                        (do (set! value (.substring value 1)) (recur lstBounds)))))))
+            signature))))
+
+  (method ^:public ^:static getGenericCastTypeName ^String [^GenericType type]
+    (let [s (StringBuilder. (GenericMain/getTypeName type))]
+      (TextUtil/append s "[]" (.-arrayDim type))
+      (.toString s)))
+
+  (method ^:private ^:static getTypeName ^String [^GenericType type]
+    (let [tp (.-type type)]
+      (if (> (.ordinal tp) (.ordinal CodeType/BOOLEAN))
+          (cond
+            (identical? tp CodeType/VOID) "void"
+            (identical? tp CodeType/GENVAR) (.-value type)
+            (identical? tp CodeType/OBJECT) (.getCastName type)
+            :else (throw (RuntimeException. (java-str "Invalid type: " type))))
+          (aget typeNames (.ordinal tp))))))

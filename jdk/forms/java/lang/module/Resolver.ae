@@ -1,0 +1,566 @@
+;; Converted from jdk26u src/java.base/share/classes/java/lang/module/Resolver.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.lang.module)
+
+(import '(java.io PrintStream)
+        '(java.net URI)
+        '(java.util ArrayDeque
+                    ArrayList
+                    Arrays
+                    Collection
+                    Deque
+                    HashMap
+                    HashSet
+                    HexFormat
+                    LinkedHashSet
+                    List
+                    Map
+                    Map$Entry
+                    Optional
+                    Set)
+        '(java.util.function Consumer Function Predicate Supplier)
+        '(java.util.stream Collectors Stream)
+        '(jdk.internal.module ModuleReferenceImpl ModuleTarget))
+
+(defclass ^:final Resolver
+  (field ^:private ^:final ^ModuleFinder beforeFinder)
+
+  (field ^:private ^:final ^{:tag (List Configuration)} parents)
+
+  (field ^:private ^:final ^ModuleFinder afterFinder)
+
+  (field ^:private ^:final ^PrintStream traceOutput)
+
+  (field ^:private ^:final ^{:tag (Map String ModuleReference)} nameToReference
+    (^:diamond HashMap.))
+
+  (field ^:private ^boolean haveAllAutomaticModules)
+
+  (field ^:private ^String targetPlatform)
+
+  (method targetPlatform ^String [this] targetPlatform)
+
+  (constructor [this ^ModuleFinder beforeFinder ^{:tag (List Configuration)} parents
+                ^ModuleFinder afterFinder ^PrintStream traceOutput]
+    (set! (.-beforeFinder this) beforeFinder)
+    (set! (.-parents this) parents)
+    (set! (.-afterFinder this) afterFinder)
+    (set! (.-traceOutput this) traceOutput)
+    (for-each [^Configuration parent parents]
+      (let [value (.targetPlatform parent)]
+        (when (some? value)
+          (if (nil? targetPlatform)
+              (set! targetPlatform value)
+              (when-not (.equals value targetPlatform)
+                (let [msg (java-str "Parents have conflicting constraints on target  platform: "
+                                    targetPlatform
+                                    ", "
+                                    value)]
+                  (throw (IllegalArgumentException. msg)))))))))
+
+  (method resolve ^Resolver [this ^{:tag (Collection String)} roots]
+    (let [^{:tag (Deque ModuleDescriptor)} q (^:diamond ArrayDeque.)]
+      (for-each [^String root roots]
+        (let [^:mutable mref (.findWithBeforeFinder this root)]
+          (when (nil? mref)
+            (when (some? (.findInParent this root)) (continue))
+            (set! mref (.findWithAfterFinder this root))
+            (when (nil? mref) (Resolver/findFail "Module %s not found" root)))
+          (when (.isTracing this) (.trace this "root %s" (.nameAndInfo this mref)))
+          (.addFoundModule this mref)
+          (.push q (.descriptor mref))))
+      (.resolve this q)
+      this))
+
+  (method ^:private resolve ^{:tag (Set ModuleDescriptor)} [this ^{:tag (Deque ModuleDescriptor)} q]
+    (let [^{:tag (Set ModuleDescriptor)} resolved (^:diamond HashSet.)]
+      (while (not (.isEmpty q))
+        (let [descriptor (cast ModuleDescriptor (.poll q))]
+          (java-assert (.containsKey nameToReference (.name descriptor)))
+          (when (and (.isAutomatic descriptor) (not haveAllAutomaticModules))
+            (.forEach (.addFoundAutomaticModules this)
+                      (lambda Consumer ^void [^ModuleReference mref]
+                        (let [other (.descriptor mref)]
+                          (.offer q other)
+                          (when (.isTracing this)
+                            (.trace this
+                                    "%s requires %s"
+                                    (.name descriptor)
+                                    (.nameAndInfo this mref))))))
+            (set! haveAllAutomaticModules true))
+          (for-each [^ModuleDescriptor$Requires requires (.requires descriptor)]
+            (when-not (.contains (.modifiers requires) ModuleDescriptor$Requires$Modifier/STATIC)
+              (let [dn (.name requires)
+                    ^:mutable mref (.findWithBeforeFinder this dn)]
+                (when (nil? mref)
+                  (when (some? (.findInParent this dn)) (continue))
+                  (set! mref (.findWithAfterFinder this dn))
+                  (when (nil? mref)
+                    (Resolver/findFail "Module %s not found, required by %s" dn (.name descriptor))))
+                (when (and (.isTracing this) (not (.equals dn "java.base")))
+                  (.trace this "%s requires %s" (.name descriptor) (.nameAndInfo this mref)))
+                (when-not (.containsKey nameToReference dn)
+                  (.addFoundModule this mref)
+                  (.offer q (.descriptor mref))))))
+          (.add resolved descriptor)))
+      resolved))
+
+  (method bind ^Resolver [this] (.bind this true))
+
+  (method bind ^Resolver [this ^boolean bindIncubatorModules]
+    (let [^{:tag (Map String (Set ModuleReference))} availableProviders (^:diamond HashMap.)]
+      (for-each [^ModuleReference mref (.findAll this)]
+        (let [descriptor (.descriptor mref)
+              ^:mutable ^boolean candidate false]
+          (if (and (not bindIncubatorModules) (instance? ModuleReferenceImpl mref))
+              (let [mres (.moduleResolution (cast ModuleReferenceImpl mref))]
+                (set! candidate (or (nil? mres) (= (.hasIncubatingWarning mres) false))))
+              (set! candidate true))
+          (when (and candidate (not (.isEmpty (.provides descriptor))))
+            (for-each [^ModuleDescriptor$Provides provides (.provides descriptor)]
+              (let [sn (.service provides)
+                    ^:mutable ^{:tag (Set ModuleReference)} providers (cast
+                                                                        Set
+                                                                        (.get availableProviders sn))]
+                (when (nil? providers)
+                  (set! providers (^:diamond HashSet.))
+                  (.put availableProviders sn providers))
+                (.add providers mref))))))
+      (let [^{:tag (Deque ModuleDescriptor)} q (^:diamond ArrayDeque.)
+            ^{:tag (Set ModuleDescriptor)} initialConsumers (if (nil? (ModuleLayer/boot))
+                                                                (^:diamond HashSet.)
+                                                                (cast
+                                                                  Set
+                                                                  (.collect
+                                                                    (.flatMap
+                                                                      (.distinct
+                                                                        (.flatMap
+                                                                          (.stream parents)
+                                                                          (method-ref
+                                                                            Function
+                                                                            ^Stream [Configuration]
+                                                                            Configuration/.configurations)))
+                                                                      (lambda Function ^Stream [^Configuration c]
+                                                                        (.stream (.descriptors c))))
+                                                                    (Collectors/toSet))))]
+        (for-each [^ModuleReference mref (.values nameToReference)]
+          (.add initialConsumers (.descriptor mref)))
+        (let [^:mutable ^{:tag (Set ModuleDescriptor)} candidateConsumers initialConsumers]
+          (loop []
+            (for-each [^ModuleDescriptor descriptor candidateConsumers]
+              (when-not (.isEmpty (.uses descriptor))
+                (let [^:mutable ^{:tag (Set ModuleDescriptor)} modulesToBind nil]
+                  (when (.isTracing this) (set! modulesToBind (^:diamond HashSet.)))
+                  (for-each [^String service (.uses descriptor)]
+                    (let [^{:tag (Set ModuleReference)} mrefs (cast
+                                                                Set
+                                                                (.get availableProviders service))]
+                      (when (some? mrefs)
+                        (for-each [^ModuleReference mref mrefs]
+                          (let [provider (.descriptor mref)]
+                            (when-not (.equals provider descriptor)
+                              (when (and (.isTracing this) (.add modulesToBind provider))
+                                (.trace this
+                                        "%s binds %s"
+                                        (.name descriptor)
+                                        (.nameAndInfo this mref)))
+                              (let [pn (.name provider)]
+                                (when-not (.containsKey nameToReference pn)
+                                  (.addFoundModule this mref)
+                                  (.push q provider))))))))))))
+            (set! candidateConsumers (.resolve this q))
+            (when-not (.isEmpty candidateConsumers) (recur)))
+          this))))
+
+  (method ^:private addFoundAutomaticModules ^{:tag (Set ModuleReference)} [this]
+    (let [^{:tag (Set ModuleReference)} result (^:diamond HashSet.)]
+      (.forEach (.findAll this)
+                (lambda Consumer ^void [^ModuleReference mref]
+                  (let [mn (.name (.descriptor mref))]
+                    (when (and (.isAutomatic (.descriptor mref))
+                               (not (.containsKey nameToReference mn)))
+                      (.addFoundModule this mref)
+                      (.add result mref)))))
+      result))
+
+  (method ^:private addFoundModule ^void [this ^ModuleReference mref]
+    (let [mn (.name (.descriptor mref))]
+      (when (instance? ModuleReferenceImpl mref)
+        (let [target (.moduleTarget (cast ModuleReferenceImpl mref))]
+          (when (some? target) (.checkTargetPlatform this mn target))))
+      (.put nameToReference mn mref)))
+
+  (method ^:private checkTargetPlatform ^void [this ^String mn ^ModuleTarget target]
+    (let [value (.targetPlatform target)]
+      (when (some? value)
+        (if (nil? targetPlatform)
+            (set! targetPlatform value)
+            (when-not (.equals value targetPlatform)
+              (Resolver/findFail
+                "Module %s has constraints on target platform (%s) that conflict with other modules: %s"
+                mn
+                value
+                targetPlatform))))))
+
+  (method finish ^{:tag (Map ResolvedModule (Set ResolvedModule))} [this ^Configuration cf]
+    (.detectCycles this)
+    (.checkHashes this)
+    (let [^{:tag (Map ResolvedModule (Set ResolvedModule))} graph (.makeGraph this cf)]
+      (.checkExportSuppliers this graph)
+      graph))
+
+  (method ^:private detectCycles ^void [this]
+    (set! visited (^:diamond HashSet.))
+    (set! visitPath (^:diamond LinkedHashSet.))
+    (for-each [^ModuleReference mref (.values nameToReference)] (.visit this (.descriptor mref)))
+    (.clear visited))
+
+  (field ^:private ^{:tag (Set ModuleDescriptor)} visited)
+
+  (field ^:private ^{:tag (Set ModuleDescriptor)} visitPath)
+
+  (method ^:private visit ^void [this ^ModuleDescriptor descriptor]
+    (when-not (.contains visited descriptor)
+      (let [added (.add visitPath descriptor)]
+        (when-not added
+          (Resolver/resolveFail "Cycle detected: %s" (.cycleAsString this descriptor)))
+        (for-each [^ModuleDescriptor$Requires requires (.requires descriptor)]
+          (let [dn (.name requires)
+                mref (cast ModuleReference (.get nameToReference dn))]
+            (when (some? mref)
+              (let [other (.descriptor mref)]
+                (when-not (identical? other descriptor) (.visit this other))))))
+        (.remove visitPath descriptor)
+        (.add visited descriptor))))
+
+  (method ^:private cycleAsString ^String [this ^ModuleDescriptor descriptor]
+    (let [^{:tag (List ModuleDescriptor)} list (^:diamond ArrayList. visitPath)]
+      (.add list descriptor)
+      (let [index (.indexOf list descriptor)]
+        (cast String
+              (.collect (.map (.skip (.stream list) index)
+                              (method-ref Function
+                                          ^String [ModuleDescriptor]
+                                          ModuleDescriptor/.name))
+                        (Collectors/joining " -> "))))))
+
+  (method ^:private checkHashes ^void [this]
+    (for-each [^ModuleReference mref (.values nameToReference)]
+      (when-not (not (instance? ModuleReferenceImpl mref))
+        (let [hashes (.recordedHashes (cast ModuleReferenceImpl mref))]
+          (when (some? hashes)
+            (let [descriptor (.descriptor mref)
+                  algorithm (.algorithm hashes)]
+              (for-each [^String dn (.names hashes)]
+                (let [^:mutable mref2 (cast ModuleReference (.get nameToReference dn))]
+                  (when (nil? mref2)
+                    (let [resolvedModule (.findInParent this dn)]
+                      (when (some? resolvedModule) (set! mref2 (.reference resolvedModule)))))
+                  (when (some? mref2)
+                    (when-not (instance? ModuleReferenceImpl mref2)
+                      (Resolver/findFail "Unable to compute the hash of module %s" dn))
+                    (let [other (cast ModuleReferenceImpl mref2)]
+                      (when (some? other)
+                        (let [recordedHash (.hashFor hashes dn)
+                              actualHash (.computeHash other algorithm)]
+                          (when (nil? actualHash)
+                            (Resolver/findFail "Unable to compute the hash of module %s" dn))
+                          (when-not (Arrays/equals recordedHash actualHash)
+                            (let [hex (HexFormat/of)]
+                              (Resolver/findFail
+                                "Hash of %s (%s) differs to expected hash (%s) recorded in %s"
+                                dn
+                                (.formatHex hex actualHash)
+                                (.formatHex hex recordedHash)
+                                (.name descriptor))))))))))))))))
+
+  (method ^:private makeGraph ^{:tag (Map ResolvedModule (Set ResolvedModule))} [this
+                                                                                 ^Configuration cf]
+    (let [moduleCount (.size nameToReference)
+          ^{:tag (Map ResolvedModule (Set ResolvedModule))} g1 (HashMap/newHashMap moduleCount)
+          ^{:tag (Map ResolvedModule (Set ResolvedModule))} g2 (if (nil? (ModuleLayer/boot))
+                                                                   (HashMap/newHashMap moduleCount)
+                                                                   (cast
+                                                                     Map
+                                                                     (.collect
+                                                                       (.flatMap
+                                                                         (.distinct
+                                                                           (.flatMap
+                                                                             (.stream parents)
+                                                                             (method-ref
+                                                                               Function
+                                                                               ^Stream [Configuration]
+                                                                               Configuration/.configurations)))
+                                                                         (lambda Function ^Stream [^Configuration c]
+                                                                           (.flatMap
+                                                                             (.stream (.modules c))
+                                                                             (lambda Function ^Stream [^ResolvedModule m1]
+                                                                               (.map
+                                                                                 (.flatMap
+                                                                                   (.filter
+                                                                                     (.stream
+                                                                                       (.requires
+                                                                                         (.descriptor
+                                                                                           m1)))
+                                                                                     (lambda Predicate ^boolean [^ModuleDescriptor$Requires r]
+                                                                                       (.contains
+                                                                                         (.modifiers
+                                                                                           r)
+                                                                                         ModuleDescriptor$Requires$Modifier/TRANSITIVE)))
+                                                                                   (lambda Function ^Stream [^ModuleDescriptor$Requires r]
+                                                                                     (let [^{:tag (Optional ResolvedModule)} m2
+                                                                                             (.findModule
+                                                                                               c
+                                                                                               (.name
+                                                                                                 r))]
+                                                                                       (java-assert (or
+                                                                                                      (.isPresent
+                                                                                                        m2)
+                                                                                                      (.contains
+                                                                                                        (.modifiers
+                                                                                                          r)
+                                                                                                        ModuleDescriptor$Requires$Modifier/STATIC)))
+                                                                                       (.stream m2))))
+                                                                                 (lambda Function ^Map$Entry [^ResolvedModule m2]
+                                                                                   (Map/entry m1 m2)))))))
+                                                                       (Collectors/groupingBy
+                                                                         (method-ref
+                                                                           Function
+                                                                           ^ResolvedModule [Map$Entry]
+                                                                           Map$Entry/.getKey)
+                                                                         (method-ref
+                                                                           Supplier
+                                                                           ^HashMap []
+                                                                           HashMap/new)
+                                                                         (Collectors/mapping
+                                                                           (method-ref
+                                                                             Function
+                                                                             ^ResolvedModule [Map$Entry]
+                                                                             Map$Entry/.getValue)
+                                                                           (Collectors/toSet))))))]
+      (let [^{:tag (Map String ResolvedModule)} nameToResolved (HashMap/newHashMap moduleCount)]
+        (for-each [^ModuleReference mref (.values nameToReference)]
+          (let [descriptor (.descriptor mref)
+                name (.name descriptor)
+                m1 (.computeIfAbsent this nameToResolved name cf mref)
+                ^{:tag (Set ResolvedModule)} reads (^:diamond HashSet.)
+                ^{:tag (Set ResolvedModule)} requiresTransitive (^:diamond HashSet.)]
+            (for-each [^ModuleDescriptor$Requires requires (.requires descriptor)]
+              (let [dn (.name requires)
+                    ^:mutable ^ResolvedModule m2 nil
+                    mref2 (cast ModuleReference (.get nameToReference dn))]
+                (if (some? mref2)
+                    (set! m2 (.computeIfAbsent this nameToResolved dn cf mref2))
+                    (do
+                      (set! m2 (.findInParent this dn))
+                      (when (nil? m2)
+                        (java-assert (.contains (.modifiers requires)
+                                                ModuleDescriptor$Requires$Modifier/STATIC))
+                        (continue))
+                      (when (.isAutomatic (.descriptor m2))
+                        (.forEach (.filter (.stream (.reads m2))
+                                           (lambda Predicate ^boolean [^ResolvedModule d]
+                                             (.isAutomatic (.descriptor d))))
+                                  (method-ref Consumer [ResolvedModule] reads Set/.add)))))
+                (.add reads m2)
+                (when (.contains (.modifiers requires)
+                                 ModuleDescriptor$Requires$Modifier/TRANSITIVE)
+                  (.add requiresTransitive m2))))
+            (when (.isAutomatic descriptor)
+              (for-each [^ModuleReference mref2 (.values nameToReference)]
+                (let [descriptor2 (.descriptor mref2)
+                      name2 (.name descriptor2)]
+                  (when-not (.equals name name2)
+                    (let [m2 (.computeIfAbsent this nameToResolved name2 cf mref2)]
+                      (.add reads m2)
+                      (when (.isAutomatic descriptor2) (.add requiresTransitive m2))))))
+              (for-each [^Configuration parent parents]
+                (.forEach (.flatMap (.map (.configurations parent)
+                                          (method-ref
+                                            Function
+                                            ^Set [Configuration]
+                                            Configuration/.modules))
+                                    (method-ref Function ^Stream [Set] Set/.stream))
+                          (lambda Consumer ^void [^ResolvedModule m]
+                            (.add reads m)
+                            (when (.isAutomatic (.descriptor (.reference m)))
+                              (.add requiresTransitive m))))))
+            (.put g1 m1 reads)
+            (.put g2 m1 requiresTransitive)))
+        (let [^:mutable ^boolean changed false
+              ^{:tag (List ResolvedModule)} toAdd (^:diamond ArrayList.)]
+          (loop []
+            (set! changed false)
+            (for-each [^{:tag (Map$Entry ResolvedModule (Set ResolvedModule))} e (.entrySet g1)]
+              (let [m1 (cast ResolvedModule (.getKey e))]
+                (when-not (.isAutomatic (.descriptor m1))
+                  (let [^{:tag (Set ResolvedModule)} m1Reads (cast Set (.getValue e))]
+                    (for-each [^ResolvedModule m2 m1Reads]
+                      (let [^{:tag (Set ResolvedModule)} m2RequiresTransitive (cast
+                                                                                Set
+                                                                                (.get g2 m2))]
+                        (when (some? m2RequiresTransitive)
+                          (for-each [^ResolvedModule m3 m2RequiresTransitive]
+                            (when-not (.contains m1Reads m3) (.add toAdd m3))))))
+                    (when-not (.isEmpty toAdd)
+                      (.addAll m1Reads toAdd)
+                      (.clear toAdd)
+                      (set! changed true))))))
+            (when changed (recur)))
+          g1))))
+
+  (method ^:private computeIfAbsent ^ResolvedModule [this ^{:tag (Map String ResolvedModule)} map
+                                                     ^String name ^Configuration cf
+                                                     ^ModuleReference mref]
+    (let [^:mutable m (cast ResolvedModule (.get map name))]
+      (when (nil? m) (set! m (ResolvedModule. cf mref)) (.put map name m))
+      m))
+
+  (method ^:private checkExportSuppliers ^void [this
+                                                ^{:tag (Map ResolvedModule (Set ResolvedModule))} graph]
+    (for-each [^{:tag (Map$Entry ResolvedModule (Set ResolvedModule))} e (.entrySet graph)]
+      (let [descriptor1 (.descriptor (cast ResolvedModule (.getKey e)))
+            name1 (.name descriptor1)
+            ^{:tag (Set String)} names (^:diamond HashSet.)]
+        (.add names name1)
+        (let [^{:tag (Map String ModuleDescriptor)} packageToExporter (^:diamond HashMap.)
+              ^{:tag (Set String)} packages (.packages descriptor1)]
+          (for-each [^String pn packages] (.put packageToExporter pn descriptor1))
+          (let [^{:tag (Set ResolvedModule)} reads (cast Set (.getValue e))]
+            (for-each [^ResolvedModule endpoint reads]
+              (let [descriptor2 (.descriptor endpoint)
+                    name2 (.name descriptor2)]
+                (when (and (not (identical? descriptor2 descriptor1)) (not (.add names name2)))
+                  (if (.equals name2 name1)
+                      (Resolver/resolveFail "Module %s reads another module named %s" name1 name1)
+                      (Resolver/resolveFail "Module %s reads more than one module named %s"
+                                            name1
+                                            name2)))
+                (if (.isAutomatic descriptor2)
+                    (when-not (identical? descriptor2 descriptor1)
+                      (for-each [^String source (.packages descriptor2)]
+                        (let [supplier (cast ModuleDescriptor
+                                             (.putIfAbsent packageToExporter source descriptor2))]
+                          (when (some? supplier)
+                            (.failTwoSuppliers this descriptor1 source descriptor2 supplier)))))
+                    (for-each [^ModuleDescriptor$Exports export (.exports descriptor2)]
+                      (when (.isQualified export)
+                        (when-not (.contains (.targets export) (.name descriptor1)) (continue)))
+                      (let [source (.source export)
+                            supplier (cast ModuleDescriptor
+                                           (.putIfAbsent packageToExporter source descriptor2))]
+                        (when (some? supplier)
+                          (.failTwoSuppliers this descriptor1 source descriptor2 supplier)))))))
+            (when-not (.isAutomatic descriptor1)
+              (for-each [^String service (.uses descriptor1)]
+                (let [pn (Resolver/packageName service)]
+                  (when (and (not (.containsKey packageToExporter pn))
+                             (not (.requiresStaticMissingModule this descriptor1 reads)))
+                    (Resolver/resolveFail
+                      "Module %s uses %s but does not read a module that exports %s to %s"
+                      (.name descriptor1)
+                      service
+                      pn
+                      (.name descriptor1)))))
+              (for-each [^ModuleDescriptor$Provides provides (.provides descriptor1)]
+                (let [pn (Resolver/packageName (.service provides))]
+                  (when (and (not (.containsKey packageToExporter pn))
+                             (not (.requiresStaticMissingModule this descriptor1 reads)))
+                    (Resolver/resolveFail
+                      "Module %s provides %s but does not read a module that exports %s to %s"
+                      (.name descriptor1)
+                      (.service provides)
+                      pn
+                      (.name descriptor1)))))))))))
+
+  (method ^:private requiresStaticMissingModule ^boolean [this ^ModuleDescriptor descriptor
+                                                          ^{:tag (Set ResolvedModule)} reads]
+    (let [^{:tag (Set String)} moduleNames (cast
+                                             Set
+                                             (.collect
+                                               (.map
+                                                 (.stream reads)
+                                                 (method-ref
+                                                   Function
+                                                   ^String [ResolvedModule]
+                                                   ResolvedModule/.name))
+                                               (Collectors/toSet)))]
+      (for-each [^ModuleDescriptor$Requires r (.requires descriptor)]
+        (when (and (.contains (.modifiers r) ModuleDescriptor$Requires$Modifier/STATIC)
+                   (not (.contains moduleNames (.name r))))
+          (return true)))
+      (for-each [^ResolvedModule rm reads]
+        (for-each [^ModuleDescriptor$Requires r (.requires (.descriptor rm))]
+          (when (and (and (.contains (.modifiers r) ModuleDescriptor$Requires$Modifier/STATIC)
+                          (.contains (.modifiers r) ModuleDescriptor$Requires$Modifier/TRANSITIVE))
+                     (not (.contains moduleNames (.name r))))
+            (return true))))
+      false))
+
+  (method ^:private failTwoSuppliers ^void [this ^ModuleDescriptor descriptor ^String source
+                                            ^:mutable ^ModuleDescriptor supplier1
+                                            ^:mutable ^ModuleDescriptor supplier2]
+    (when (identical? supplier2 descriptor)
+      (let [tmp supplier1] (set! supplier1 supplier2) (set! supplier2 tmp)))
+    (if (identical? supplier1 descriptor)
+        (Resolver/resolveFail "Module %s contains package %s, module %s exports package %s to %s"
+                              (.name descriptor)
+                              source
+                              (.name supplier2)
+                              source
+                              (.name descriptor))
+        (Resolver/resolveFail "Modules %s and %s export package %s to module %s"
+                              (.name supplier1)
+                              (.name supplier2)
+                              source
+                              (.name descriptor))))
+
+  (method ^:private findInParent ^ResolvedModule [this ^String mn]
+    (for-each [^Configuration parent parents]
+      (let [^{:tag (Optional ResolvedModule)} om (.findModule parent mn)]
+        (when (.isPresent om) (return (cast ResolvedModule (.get om))))))
+    nil)
+
+  (method ^:private findWithBeforeFinder ^ModuleReference [this ^String mn]
+    (cast ModuleReference (.orElse (.find beforeFinder mn) nil)))
+
+  (method ^:private findWithAfterFinder ^ModuleReference [this ^String mn]
+    (cast ModuleReference (.orElse (.find afterFinder mn) nil)))
+
+  (method ^:private findAll ^{:tag (Set ModuleReference)} [this]
+    (let [^{:tag (Set ModuleReference)} beforeModules (.findAll beforeFinder)
+          ^{:tag (Set ModuleReference)} afterModules (.findAll afterFinder)]
+      (cond
+        (.isEmpty afterModules) beforeModules
+        (and (and (.isEmpty beforeModules) (== (.size parents) 1))
+             (identical? (.get parents 0) (Configuration/empty)))
+          afterModules
+        :else
+          (let [^{:tag (Set ModuleReference)} result (^:diamond HashSet. beforeModules)]
+            (for-each [^ModuleReference mref afterModules]
+              (let [name (.name (.descriptor mref))]
+                (when (and (.isEmpty (.find beforeFinder name)) (nil? (.findInParent this name)))
+                  (.add result mref))))
+            result))))
+
+  (method ^:private ^:static packageName ^String [^String cn]
+    (let [index (.lastIndexOf cn ".")] (if (== index -1) "" (.substring cn 0 index))))
+
+  (method ^:private ^:static findFail ^void [^String fmt & ^Object/1 args]
+    (let [msg (String/format fmt args)] (throw (FindException. msg))))
+
+  (method ^:private ^:static resolveFail ^void [^String fmt & ^Object/1 args]
+    (let [msg (String/format fmt args)] (throw (ResolutionException. msg))))
+
+  (method ^:private isTracing ^boolean [this] (some? traceOutput))
+
+  (method ^:private trace ^void [this ^String fmt & ^Object/1 args]
+    (when (some? traceOutput) (.format traceOutput fmt args) (.println traceOutput)))
+
+  (method ^:private nameAndInfo ^String [this ^ModuleReference mref]
+    (let [descriptor (.descriptor mref)
+          sb (StringBuilder. (.name descriptor))]
+      (.ifPresent (.location mref)
+                  (lambda Consumer ^void [^URI uri] (.append sb (java-str " " uri))))
+      (when (.isAutomatic descriptor) (.append sb " automatic"))
+      (.toString sb))))

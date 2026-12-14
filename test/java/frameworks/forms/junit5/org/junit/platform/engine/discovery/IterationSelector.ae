@@ -1,0 +1,133 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/discovery/IterationSelector.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.discovery)
+
+(import '(java.util ArrayList Arrays Collections List Objects Optional SortedSet TreeSet)
+        '(java.util.function BiFunction Function Supplier)
+        '(java.util.regex Pattern)
+        '(java.util.stream Collectors IntStream)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons.util Preconditions StringUtils ToStringBuilder)
+        '(org.junit.platform.engine DiscoverySelector DiscoverySelectorIdentifier))
+
+(defclass ^:public ^{API {:status API$Status/MAINTAINED :since "1.13.3"}} IterationSelector
+  :implements [DiscoverySelector]
+
+  (field ^:private ^:final ^DiscoverySelector parentSelector)
+
+  (field ^:private ^:final ^{:tag (SortedSet Integer)} iterationIndices)
+
+  (constructor [this ^DiscoverySelector parentSelector & ^int/1 iterationIndices]
+    (set! (.-parentSelector this) parentSelector)
+    (set! (.-iterationIndices this) (.toSortedSet this iterationIndices)))
+
+  (method ^:private toSortedSet ^{:tag (SortedSet Integer)} [this ^int/1 iterationIndices]
+    (cast
+      SortedSet
+      (.collect (.boxed (Arrays/stream iterationIndices))
+                (Collectors/collectingAndThen
+                  (Collectors/toCollection (method-ref Supplier ^TreeSet [] TreeSet/new))
+                  (method-ref Function ^SortedSet [TreeSet] Collections/unmodifiableSortedSet)))))
+
+  (method ^:public getParentSelector ^DiscoverySelector [this]
+    (.-parentSelector this))
+
+  (method ^:public getIterationIndices ^{:tag (SortedSet Integer)} [this]
+    (.-iterationIndices this))
+
+  (method ^:public equals ^boolean [this o]
+    (cond
+      (identical? this o) true
+      (or (nil? o) (not (identical? (.getClass this) (.getClass o)))) false
+      :else
+        (let [that (cast IterationSelector o)]
+          (and (.equals (.-parentSelector this) (.-parentSelector that))
+               (.equals (.-iterationIndices this) (.-iterationIndices that))))))
+
+  (method ^:public hashCode ^int [this]
+    (Objects/hash (.-parentSelector this) (.-iterationIndices this)))
+
+  (method ^:public toString ^String [this]
+    (.toString (.append (.append (ToStringBuilder. this) "parentSelector" (.-parentSelector this))
+                        "iterationIndices"
+                        (.-iterationIndices this))))
+
+  (method ^:public toIdentifier ^{:tag (Optional DiscoverySelectorIdentifier)} [this]
+    (.map
+      (.toIdentifier (.-parentSelector this))
+      (lambda Function ^DiscoverySelectorIdentifier [^DiscoverySelectorIdentifier parentSelectorString]
+        (DiscoverySelectorIdentifier/create IdentifierParser/PREFIX
+                                            (String/format
+                                              "%s[%s]"
+                                              (new
+                                                Object/1
+                                                [parentSelectorString
+                                                 (.formatIterationIndicesAsRanges this)]))))))
+
+  (method ^:private formatIterationIndicesAsRanges ^String [this]
+    (letclass [(Range
+                 (field ^:final ^int start)
+
+                 (field ^int end)
+
+                 (constructor [this ^int start]
+                   (set! (.-start this) start)
+                   (set! (.-end this) start)))]
+      (let [^{:tag (List Range)} ranges (^:diamond ArrayList.)
+            ^:mutable current (Range. (.intValue (cast Integer (.first (.-iterationIndices this)))))]
+        (.add ranges current)
+        (for-each [^int n (.tailSet (.-iterationIndices this)
+                                    (unchecked-add-int (.-start current) 1))]
+          (if (== n (unchecked-add-int (.-end current) 1))
+              (set! (.-end current) n)
+              (do (set! current (Range. n)) (.add ranges current))))
+        (cast String
+              (.collect (.map (.stream ranges)
+                              (lambda Function ^String [^Range range]
+                                (cond
+                                  (== (.-start range) (.-end range))
+                                    (String/valueOf (.-start range))
+                                  (== (.-start range) (unchecked-subtract-int (.-end range) 1))
+                                    (java-str (.-start range) "," (.-end range))
+                                  :else (java-str (.-start range) ".." (.-end range)))))
+                        (Collectors/joining ","))))))
+
+  (defclass ^:public ^:static ^{API {:status API$Status/INTERNAL :since "1.11"}} IdentifierParser
+    :implements [DiscoverySelectorIdentifierParser]
+
+    (field ^:public ^:static ^:final ^String PREFIX "iteration")
+
+    (field ^:private ^:static ^:final ^Pattern PATTERN
+      (Pattern/compile
+        "(?<parentIdentifier>.+)\\[(?<indices>(\\d+)(\\.\\.\\d+)?(\\s*,\\s*(\\d+)(\\.\\.\\d+)?)*)]"))
+
+    (constructor ^:public [this])
+
+    (method ^:public getPrefix ^String [this] PREFIX)
+
+    (method ^:public parse ^{:tag (Optional IterationSelector)} [this
+                                                                 ^DiscoverySelectorIdentifier identifier
+                                                                 ^DiscoverySelectorIdentifierParser$Context context]
+      (let [matcher (.matcher PATTERN (.getValue identifier))]
+        (Preconditions/condition (.matches matcher)
+                                 "Invalid format: must be IDENTIFIER[INDEX(,INDEX)*]")
+        (.map (.parse context (.group matcher "parentIdentifier"))
+              (lambda Function ^IterationSelector [^DiscoverySelector parent]
+                (let [iterationIndices (.toArray
+                                         (.flatMapToInt
+                                           (Arrays/stream (.split (.group matcher "indices") ","))
+                                           (method-ref
+                                             Function
+                                             ^IntStream [String]
+                                             this
+                                             IdentifierParser/.parseIndexDefinition)))]
+                  (DiscoverySelectors/selectIteration parent iterationIndices))))))
+
+    (method ^:private parseIndexDefinition ^IntStream [this ^String value]
+      (cast IntStream
+            (.map (StringUtils/splitIntoTwo ".." value)
+                  (lambda Function ^IntStream [^String index]
+                    (IntStream/of (Integer/parseInt index)))
+                  (lambda BiFunction ^IntStream [^String firstIndex ^String lastIndex]
+                    (IntStream/rangeClosed (Integer/parseInt firstIndex)
+                                           (Integer/parseInt lastIndex))))))))

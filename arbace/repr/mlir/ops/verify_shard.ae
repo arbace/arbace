@@ -1,0 +1,297 @@
+(ns arbace.repr.mlir.ops.verify-shard
+  "The Shard dialect's verifiers (queue 633, track D-verify; doc/mlir/VERIFY.md, \"D-verify: tier 2's C++ verifiers\"): hand
+  ports at llvmorg-23.1.5 of mlir/lib/Dialect/Shard/IR/ShardOps.cpp's GridOp::verify (:409-422), ShardingOp::verify
+  (:529-565) and the ops' SymbolUserOpInterface verifySymbolUses (GridShapeOp :428-446, ShardingOp :572-611,
+  ProcessMultiIndexOp :906-924, ProcessLinearIndexOp :949-956, NeighborsLinearIndicesOp :972-979, AllGatherOp :1186-1196,
+  AllReduceOp :1212-1215, AllSliceOp :1238-1246, AllToAllOp :1277-1286, BroadcastOp :1302-1315, GatherOp :1331-1346, RecvOp
+  :1362-1374, ReduceOp :1389-1401, ReduceScatterOp :1417-1427, ScatterOp :1443-1458, SendOp :1474-1485, ShiftOp :1500-1514,
+  UpdateHaloOp :1531-1539), line by line, in the C++'s order and with its messages, with the helpers they call
+  (getGridAndVerify :148-158, isUnique :160-175, verifyGridAxes :177-196, getGridAndVerifyAxes :199-210, verifyInGroupDevice
+  :1014-1038, verifyDimensionCompatibility :1040-1054, verifyGatherOperandAndResultShape :1056-1081,
+  verifyAllToAllOperandAndResultShape :1083-1126, verifyScatterOrSliceOperandAndResultShape :1128-1164, DimensionSize's / and *
+  :49-74; mlir/include/mlir/Dialect/Shard/IR/ShardOps.h:122-130 getGridOrNull, :155-169 collectiveProcessGroupSize). The
+  symbol uses run where MLIR runs them, after the symbol table's ops (:verify-symbol-uses). A check the forms cannot answer
+  (no section's forms to look the grid up in) is skipped, never guessed. Loading it registers the ports (verify-util/port!).
+  Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/Shard/IR/ShardOps.cpp: ")
+
+(def ^:private dyn Long/MIN_VALUE)                  ; ShapedType::kDynamic
+(defn- dynamic? [^long d] (= d Long/MIN_VALUE))
+
+(defn- n "An element of an array or an IntegerAttr as a long." ^long [x] (long (if (number? x) x (c/int-value x))))
+
+(defn- int-list "A DenseI64/I16ArrayAttr's elements (empty when the attribute is absent: the default `{}`)." [op ^String nm]
+  (mapv n (or (c/array-values (c/get-attr op nm)) [])))
+
+(defn- dims "A ranked shaped type's dimensions, kDynamic for `?`." [t] (mapv #(if (= '? %) dyn (long %)) (c/shape t)))
+
+(defn- grid-shape "GridOp::getShape." [grid] (int-list grid "shape"))
+
+;; ShardOps.cpp:62-74: DimensionSize's operator/ and operator*
+(defn- dim-div ^long [^long a ^long b] (if (or (dynamic? a) (dynamic? b)) dyn (quot a b)))
+(defn- dim-mul ^long [^long a ^long b] (if (or (dynamic? a) (dynamic? b)) dyn (* a b)))
+
+(defn- collective-process-group-size
+  ;; ShardOps.h:155-169: collectiveProcessGroupSize
+  ^long [axes shape]
+  (loop [[a & more :as as] (seq axes) res 1]
+    (if-not as
+      res
+      (let [s (long (nth shape a))] (if (dynamic? s) dyn (recur more (* res s)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the grid symbol and the grid axes
+
+(defn- grid-or-null
+  ;; ShardOps.h:122-130: getGridOrNull (lookupNearestSymbolFrom<shard::GridOp>: a symbol of another op is none)
+  [op]
+  (let [s (c/get-attr op "grid")]
+    (when s (let [g (vu/lookup-symbol op s)] (when (and g (= "shard.grid" (asm/op-name g))) g)))))
+
+(defn- grid-and-verify
+  ;; ShardOps.cpp:148-158: getGridAndVerify; [grid nil] or [nil MSG]
+  [op]
+  (if-let [g (grid-or-null op)]
+    [g nil]
+    [nil (str "Undefined required grid symbol \"" (let [s (c/get-attr op "grid")] (if (seq? s) (second s) "")) "\".")]))
+
+(defn- verify-grid-axes
+  ;; ShardOps.cpp:160-196: isUnique over the sorted axes, then each axis in bounds
+  [axes grid]
+  (let [sorted (sort axes)]
+    (if (some true? (map = sorted (rest sorted)))
+      "Grid axes contains duplicate elements."
+      (let [rank (count (grid-shape grid))]
+        (some (fn [^long a]
+                (when (or (>= a rank) (neg? a))
+                  (str "0-based grid axis index " a " is out of bounds. The referenced grid \"" (c/get-attr grid "sym_name")
+                       "\" is of rank " rank ".")))
+              axes)))))
+
+(defn- grid-and-verify-axes
+  ;; ShardOps.cpp:199-210: getGridAndVerifyAxes, over the op's grid_axes; [grid nil] or [nil MSG]
+  [op]
+  (let [[g err] (grid-and-verify op)]
+    (cond err [nil err]
+          :else (if-let [e (verify-grid-axes (int-list op "grid_axes") g)] [nil e] [g nil]))))
+
+(defn- symbol-uses
+  "A verifySymbolUses port: (f op grid) after getGridAndVerifyAxes; skipped without the section's forms."
+  [f]
+  (fn [op]
+    (when (vu/known?)
+      (let [[g err] (grid-and-verify-axes op)] (or err (f op g))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shard.grid, shard.sharding
+
+(defn- verify-grid
+  ;; ShardOps.cpp:409-422: GridOp::verify
+  [op]
+  (let [shape (int-list op "shape")]
+    (cond (<= (count shape) 0) (c/op-error op "rank of grid is expected to be a positive integer")
+          (some #(and (neg? (long %)) (not (dynamic? %))) shape)
+          (c/op-error op "dimension size of a grid is expected to be non-negative or dynamic"))))
+
+(defn- split-axes "GridAxesArrayAttr::getAxes: each tensor axis's grid axes." [op]
+  (let [x (c/get-attr op "split_axes")
+        axes (when (and (seq? x) (= 'dialect-attr (first x))) (:axes (nth x 3)))]
+    (mapv #(mapv n %) axes)))
+
+(defn- verify-sharding
+  ;; ShardOps.cpp:529-565: ShardingOp::verify
+  [op]
+  (let [axes (split-axes op) halos (int-list op "static_halo_sizes") offsets (int-list op "static_sharded_dims_offsets")]
+    (or (loop [[a & more :as as] (seq (apply concat axes)) visited #{}]
+          (when as
+            (cond (neg? (long a)) "grid axis is expected to be non-negative"
+                  (contains? visited a) "grid axis duplicated"
+                  :else (recur more (conj visited a)))))
+        (when (and (seq halos) (seq offsets)) (c/op-error op "halo sizes and shard offsets are mutually exclusive"))
+        (when (seq halos)
+          (let [num-split (count (remove empty? axes))]
+            (when (not= (count halos) (* 2 num-split)) "halo sizes must be specified for all split axes."))))))
+
+(defn- sharding-symbol-uses
+  ;; ShardOps.cpp:572-611: ShardingOp::verifySymbolUses
+  [op]
+  (when (vu/known?)
+    (let [[g err] (grid-and-verify op)]
+      (or err
+          (let [shape (grid-shape g) offsets (int-list op "static_sharded_dims_offsets")]
+            (if (and (some dynamic? shape) (seq offsets))
+              "sharded dims offsets are not allowed for device grids with dynamic shape."
+              (when (seq offsets)
+                (loop [[inner & more :as as] (seq (split-axes op)) pos 0]
+                  (when as
+                    (if (empty? inner)
+                      (recur more pos)
+                      (let [num-shards (long (reduce + 0 (map #(nth shape %) inner)))
+                            e (loop [i 0 off 0]
+                                (when (<= i num-shards)
+                                  (if (<= (count offsets) (+ pos i))
+                                    "sharded dims offsets has wrong size."
+                                    (let [v (long (nth offsets (+ pos i)))]
+                                      (if-not (dynamic? v)
+                                        (if (< v off) "sharded dims offsets must be non-decreasing." (recur (inc i) v))
+                                        (recur (inc i) off))))))]
+                        (or e (recur more (+ pos num-shards 1))))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the index ops
+
+(defn- results-count-check
+  ;; GridShapeOp :428-446 and ProcessMultiIndexOp :906-924: the axes, then the results' count
+  [op]
+  (when (vu/known?)
+    (let [[g err] (grid-and-verify op)]
+      (or err
+          (let [axes (int-list op "axes")]
+            (or (verify-grid-axes axes g)
+                (let [expected (if (empty? axes) (count (grid-shape g)) (count axes))
+                      got (count (asm/op-result-types op))]
+                  (when (not= got expected)
+                    (str "Unexpected number of results " got ". Expected " expected ".")))))))))
+
+(defn- grid-only
+  ;; ProcessLinearIndexOp :949-956, NeighborsLinearIndicesOp :972-979, UpdateHaloOp :1531-1539: getGridAndVerify alone
+  [op]
+  (when (vu/known?) (second (grid-and-verify op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the collective communication ops
+
+(defn- verify-in-group-device
+  ;; ShardOps.cpp:1014-1038: verifyInGroupDevice
+  [^String device-name device grid-axes shape]
+  (if (not= (count device) (count grid-axes))
+    (str "In-group device \"" device-name "\" has unexpected multi-index size " (count device) ". Expected " (count grid-axes) ".")
+    (some (fn [i]
+            (let [d (long (nth device i)) s (long (nth shape (nth grid-axes i)))]
+              (when (and (not (dynamic? d)) (not (dynamic? s)) (<= s d))
+                (str "Out of bounds coordinate " i " for in-group device \"" device-name "\". Got " d
+                     ", but expected value in the range [0, " (dec s) "]."))))
+          (range (count device)))))
+
+(defn- verify-dimension-compatibility
+  ;; ShardOps.cpp:1040-1054: verifyDimensionCompatibility
+  [^long expected ^long result-dim ^long axis]
+  (when (and (not (dynamic? result-dim)) (not= expected result-dim))
+    (str "Dimension size mismatch for result axis " axis ". Expected " (if (dynamic? expected) "dynamic" expected)
+         ", but got " result-dim ".")))
+
+(defn- operand-type [op] (first (asm/op-operand-types op)))
+(defn- result-type [op] (first (asm/op-result-types op)))
+
+(defn- verify-gather-shapes
+  ;; ShardOps.cpp:1056-1081: verifyGatherOperandAndResultShape
+  [op ^long gather-axis grid-axes shape]
+  (let [od (dims (operand-type op)) rd (dims (result-type op)) rank (count rd)]
+    (if (or (neg? gather-axis) (>= gather-axis rank))
+      (str "Gather axis " gather-axis " is out of bounds [0, " rank ").")
+      (let [group (collective-process-group-size grid-axes shape)]
+        (some (fn [axis]
+                (let [o (long (nth od axis)) r (long (nth rd axis dyn))]
+                  (verify-dimension-compatibility (if (= axis gather-axis) (dim-mul group o) o) r axis)))
+              (range (count od)))))))
+
+(defn- verify-all-to-all-shapes
+  ;; ShardOps.cpp:1083-1126: verifyAllToAllOperandAndResultShape
+  [op ^long split ^long concat grid-axes shape]
+  (let [od (dims (operand-type op)) rd (dims (result-type op))]
+    (or (some (fn [^long axis]
+                (when (or (and (not= axis split) (not= axis concat)) (= split concat))
+                  (verify-dimension-compatibility (nth od axis) (nth rd axis) axis)))
+              (range (count od)))
+        (when (not= split concat)
+          (let [group (collective-process-group-size grid-axes shape)
+                oc (long (nth od concat)) os (long (nth od split))
+                exp-concat (dim-mul oc group)
+                exp-split (dim-div os group)
+                exp-split (if (and (not (dynamic? exp-split)) (not= 0 (rem os group))) dyn exp-split)]
+            (or (verify-dimension-compatibility exp-concat (nth rd concat) concat)
+                (verify-dimension-compatibility exp-split (nth rd split) split)))))))
+
+(defn- verify-scatter-or-slice-shapes
+  ;; ShardOps.cpp:1128-1164: verifyScatterOrSliceOperandAndResultShape
+  [op ^long tensor-axis grid-axes shape]
+  (let [od (dims (operand-type op)) rd (dims (result-type op))]
+    (or (some (fn [^long axis]
+                (when (not= axis tensor-axis) (verify-dimension-compatibility (nth od axis) (nth rd axis) axis)))
+              (range (count od)))
+        (let [group (collective-process-group-size grid-axes shape)
+              os (long (nth od tensor-axis))]
+          (if (and (not (dynamic? os)) (not (dynamic? group)) (not= 0 (rem os group)))
+            (str "Operand dimension size " os " is not divisible by collective device group size " group " for tensor axis "
+                 tensor-axis ".")
+            (verify-dimension-compatibility (dim-div os group) (nth rd tensor-axis) tensor-axis))))))
+
+(defn- axis-attr "An IndexAttr's value (getSExtValue)." ^long [op ^String nm] (n (c/get-attr op nm)))
+
+(defn- in-group [op ^String attr g] (verify-in-group-device attr (int-list op attr) (int-list op "grid_axes") (grid-shape g)))
+
+(defn- all-gather [op g]
+  ;; AllGatherOp::verifySymbolUses :1186-1196
+  (verify-gather-shapes op (axis-attr op "gather_axis") (int-list op "grid_axes") (grid-shape g)))
+
+(defn- all-slice [op g]
+  ;; AllSliceOp::verifySymbolUses :1238-1246
+  (verify-scatter-or-slice-shapes op (axis-attr op "slice_axis") (int-list op "grid_axes") (grid-shape g)))
+
+(defn- all-to-all [op g]
+  ;; AllToAllOp::verifySymbolUses :1277-1286
+  (verify-all-to-all-shapes op (axis-attr op "split_axis") (axis-attr op "concat_axis") (int-list op "grid_axes") (grid-shape g)))
+
+(defn- gather [op g]
+  ;; GatherOp::verifySymbolUses :1331-1346
+  (or (in-group op "root" g)
+      (verify-gather-shapes op (axis-attr op "gather_axis") (int-list op "grid_axes") (grid-shape g))))
+
+(defn- recv [op g]
+  ;; RecvOp::verifySymbolUses :1362-1374 (the source optional)
+  (when (some? (c/get-attr op "source")) (in-group op "source" g)))
+
+(defn- reduce-scatter [op g]
+  ;; ReduceScatterOp::verifySymbolUses :1417-1427
+  (verify-scatter-or-slice-shapes op (axis-attr op "scatter_dim") (int-list op "grid_axes") (grid-shape g)))
+
+(defn- scatter [op g]
+  ;; ScatterOp::verifySymbolUses :1443-1458
+  (or (in-group op "root" g)
+      (verify-scatter-or-slice-shapes op (axis-attr op "scatter_dim") (int-list op "grid_axes") (grid-shape g))))
+
+(defn- shift [op _g]
+  ;; ShiftOp::verifySymbolUses :1500-1514 (getZExtValue of the index attribute)
+  (let [a (axis-attr op "shift_axis")]
+    (when-not (some #(= a (long %)) (int-list op "grid_axes"))
+      (str "Invalid shift axis " (Long/toUnsignedString a) ". It must be one of the grouping grid axes."))))
+
+(defn- reg-uses [nm f lines] (vu/port! nm {:verify-symbol-uses f :cpp [(str cpp lines)] :by "D-verify"}))
+
+(vu/port! "shard.grid" {:verify verify-grid :cpp [(str cpp "GridOp::verify (:409-422)")] :by "D-verify"})
+(vu/port! "shard.sharding" {:verify verify-sharding :verify-symbol-uses sharding-symbol-uses
+                            :cpp [(str cpp "ShardingOp::verify (:529-565)") (str cpp "ShardingOp::verifySymbolUses (:572-611)")]
+                            :by "D-verify"})
+(reg-uses "shard.grid_shape" results-count-check "GridShapeOp::verifySymbolUses (:428-446)")
+(reg-uses "shard.process_multi_index" results-count-check "ProcessMultiIndexOp::verifySymbolUses (:906-924)")
+(reg-uses "shard.process_linear_index" grid-only "ProcessLinearIndexOp::verifySymbolUses (:949-956)")
+(reg-uses "shard.neighbors_linear_indices" grid-only "NeighborsLinearIndicesOp::verifySymbolUses (:972-979)")
+(reg-uses "shard.update_halo" grid-only "UpdateHaloOp::verifySymbolUses (:1531-1539)")
+(reg-uses "shard.all_gather" (symbol-uses all-gather) "AllGatherOp::verifySymbolUses (:1186-1196)")
+(reg-uses "shard.all_reduce" (symbol-uses (fn [_ _] nil)) "AllReduceOp::verifySymbolUses (:1212-1215)")
+(reg-uses "shard.all_slice" (symbol-uses all-slice) "AllSliceOp::verifySymbolUses (:1238-1246)")
+(reg-uses "shard.all_to_all" (symbol-uses all-to-all) "AllToAllOp::verifySymbolUses (:1277-1286)")
+(reg-uses "shard.broadcast" (symbol-uses #(in-group %1 "root" %2)) "BroadcastOp::verifySymbolUses (:1302-1315)")
+(reg-uses "shard.gather" (symbol-uses gather) "GatherOp::verifySymbolUses (:1331-1346)")
+(reg-uses "shard.recv" (symbol-uses recv) "RecvOp::verifySymbolUses (:1362-1374)")
+(reg-uses "shard.reduce" (symbol-uses #(in-group %1 "root" %2)) "ReduceOp::verifySymbolUses (:1389-1401)")
+(reg-uses "shard.reduce_scatter" (symbol-uses reduce-scatter) "ReduceScatterOp::verifySymbolUses (:1417-1427)")
+(reg-uses "shard.scatter" (symbol-uses scatter) "ScatterOp::verifySymbolUses (:1443-1458)")
+(reg-uses "shard.send" (symbol-uses #(in-group %1 "destination" %2)) "SendOp::verifySymbolUses (:1474-1485)")
+(reg-uses "shard.shift" (symbol-uses shift) "ShiftOp::verifySymbolUses (:1500-1514)")

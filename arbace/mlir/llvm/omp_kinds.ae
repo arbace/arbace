@@ -1,0 +1,261 @@
+(ns arbace.mlir.llvm.omp-kinds
+  "The OpenMP runtime's table of the translation (doc/mlir/TRANSLATE.md, \"Q4: OpenMP\"; queue 633, track Q4), made from the pin's
+  llvm/include/llvm/Frontend/OpenMP/OMPKinds.def as OpenMPIRBuilder includes it, its attribute names from
+  llvm/include/llvm/IR/Attributes.td: mlir/omp-runtime.edn.
+
+  The .def is read as the preprocessor reads it for OpenMPIRBuilder: the `#if 0` blocks dropped, the comments and the
+  `#define` lines skipped, each invocation of the macros the builder defines (`__OMP_TYPE` ... `__OMP_RTL_ATTRS`,
+  `__OMP_IDENT_FLAG`, `__OMP_CANCEL_KIND`, `__OMP_PROC_BIND_KIND`) taken with its arguments split at their top-level commas.
+
+  - :structs, OMP_STRUCT_TYPE's named structs in their order: the name, packed, the fields' types;
+  - :functions, OMP_RTL's runtime functions in their order (getOrCreateRuntimeFunction's FunctionType): the name, the return
+    type, the parameters' types, varargs; and OMP_RTL_ATTRS's attribute sets (addAttributes) as OpenMPIRBuilder makes them with
+    its option openmp-ir-builder-optimistic-attributes off (cl::init(false)): :fn-attrs, :ret-attrs, :param-attrs. An
+    extension attribute (signext, zeroext) is kept as the .def gives it: addAttrSet makes it the target's (TargetLibraryInfo's
+    getExtAttrForI32Param, getExtAttrForI32Return), the translation's part; SizeTyExt is (:if-intptr-below-64 [:zeroext]).
+  - :ident-flags, :cancel-kinds, :proc-bind-kinds: the enums' values.
+
+  A type is i1 ... i64, i63, double or void; :ptr (a pointer in the default target address space), :fnptr (in the program
+  address space), :size (the data layout's pointer-sized integer), [:array T N], [:struct NAME].
+
+  `-main`: `table DEF ATTRIBUTES-TD OUT` writes the table, `check DEF ATTRIBUTES-TD FILE [CONTROL]` makes it again and
+  compares, a CONTROL copy with one value changed required to differ (bin/repr-mlir translate omp-runtime [--record])."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The preprocessor's part
+
+(defn- strip-comments
+  "The text without its /* */ and // comments (outside string literals), each comment a space."
+  ^String [^String s]
+  (let [b (StringBuilder.) n (long (count s))]
+    (loop [i (long 0) in-str false]
+      (if (>= i n)
+        (str b)
+        (let [c (.charAt s i)
+              c2 (when (< (inc i) n) (.charAt s (inc i)))]
+          (cond
+            in-str (do (.append b c)
+                       (cond (= c \\) (do (when c2 (.append b ^char c2)) (recur (+ i 2) true))
+                             (= c \") (recur (inc i) false)
+                             :else (recur (inc i) true)))
+            (= c \") (do (.append b c) (recur (inc i) true))
+            (and (= c \/) (= c2 \*)) (let [e (.indexOf s "*/" (int (+ i 2)))]
+                                       (.append b " ")
+                                       (recur (long (if (neg? e) n (+ e 2))) false))
+            (and (= c \/) (= c2 \/)) (let [e (.indexOf s "\n" (int i))]
+                                       (recur (long (if (neg? e) n e)) false))
+            :else (do (.append b c) (recur (inc i) false))))))))
+
+(defn- preprocess
+  "The lines the builder's includes see: `#if 0` ... `#endif` dropped, every directive line (with its continuations) blank."
+  ^String [^String text]
+  (let [lines (str/split-lines (strip-comments text))
+        out (java.util.ArrayList.)]
+    (loop [ls (seq lines) skip (long 0) cont false]
+      (if-let [l (first ls)]
+        (let [t (str/trim l)
+              cont' (str/ends-with? t "\\")]
+          (cond
+            cont (do (.add out "") (recur (next ls) skip cont'))
+            (str/starts-with? t "#")
+            (let [d (str/trim (subs t 1))]
+              (.add out "")
+              (cond
+                (pos? skip) (recur (next ls) (long (cond (re-find #"^if" d) (inc skip) (re-find #"^endif" d) (dec skip) :else skip)) cont')
+                (re-find #"^if\s+0\b" d) (recur (next ls) 1 cont')
+                :else (recur (next ls) 0 cont')))
+            (pos? skip) (do (.add out "") (recur (next ls) skip false))
+            :else (do (.add out l) (recur (next ls) 0 false))))
+        (str/join "\n" (vec out))))))
+
+(defn- split-args
+  "A macro's argument text split at its top-level commas, each trimmed; a last empty argument dropped (`__OMP_RTL(F, false, Int32, )`)."
+  [^String s]
+  (let [parts (java.util.ArrayList.) b (StringBuilder.)]
+    (loop [i 0 depth 0 in-str false]
+      (if (>= i (count s))
+        (do (.add parts (str/trim (str b)))
+            (let [v (vec parts)] (if (= "" (peek v)) (pop v) v)))
+        (let [c (.charAt s i)]
+          (cond
+            in-str (do (.append b c) (recur (inc i) depth (not (= c \"))))
+            (= c \") (do (.append b c) (recur (inc i) depth true))
+            (#{\( \{ \[} c) (do (.append b c) (recur (inc i) (inc depth) false))
+            (#{\) \} \]} c) (do (.append b c) (recur (inc i) (dec depth) false))
+            (and (= c \,) (zero? depth)) (do (.add parts (str/trim (str b))) (.setLength b 0) (recur (inc i) depth false))
+            :else (do (.append b c) (recur (inc i) depth false))))))))
+
+(defn- balanced-end
+  "The index after the `)` closing the `(` at i."
+  ^long [^String s ^long i]
+  (loop [j (inc i) depth 1 in-str false]
+    (let [c (.charAt s j)]
+      (cond
+        in-str (recur (inc j) depth (not (= c \")))
+        (= c \") (recur (inc j) depth true)
+        (= c \() (recur (inc j) (inc depth) false)
+        (= c \)) (if (= 1 depth) (inc j) (recur (inc j) (dec depth) false))
+        :else (recur (inc j) depth false)))))
+
+(def ^:private macros
+  #{"__OMP_TYPE" "__OMP_PTR_TYPE" "OMP_TYPE" "__OMP_ARRAY_TYPE" "__OMP_STRUCT_TYPE" "__OMP_FUNCTION_TYPE" "__OMP_RTL"
+    "__OMP_ATTRS_SET" "__OMP_RTL_ATTRS" "__OMP_IDENT_FLAG" "__OMP_CANCEL_KIND" "__OMP_PROC_BIND_KIND"})
+
+(defn invocations
+  "The macros' invocations in the preprocessed text, in order: [MACRO [ARG ...]]."
+  [^String text]
+  (let [m (re-matcher #"\b([A-Z_]+)\s*\(" text)]
+    (loop [from 0 acc []]
+      (if (and (< from (count text)) (.find m (int from)))
+        (let [nm (.group m 1)
+              open (dec (.end m))]
+          (if (macros nm)
+            (let [e (balanced-end text open)]
+              (recur e (conj acc [nm (split-args (subs text (inc open) (dec e)))])))
+            (recur (.end m) acc)))
+        acc))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The types
+
+(defn- int-type [n] (symbol (str "i" n)))
+
+(defn- type-init
+  "OMP_TYPE's initial value: the C++ expression's type."
+  [^String e]
+  (or (when-let [[_ n] (re-matches #"Type::get(\w+)Ty\(Ctx\)" e)]
+        (case n "Void" 'void "Double" 'double
+              (if-let [[_ w] (re-matches #"Int(\d+)" n)] (int-type w) (throw (ex-info (str "OMP_TYPE " e) {})))))
+      (when-let [[_ w] (re-matches #"Type::getIntNTy\(Ctx,\s*(\d+)\)" e)] (int-type w))
+      (when (re-matches #"PointerType::get\(Ctx,\s*DefaultTargetAS\)" e) :ptr)
+      (when (re-matches #"PointerType::get\(Ctx,\s*M\.getDataLayout\(\)\.getProgramAddressSpace\(\)\)" e) :fnptr)
+      (when (re-matches #"M\.getDataLayout\(\)\.getIntPtrType\(Ctx\)" e) :size)
+      (throw (ex-info (str "OMP_TYPE's initial value " e) {}))))
+
+(defn- type-env
+  "initializeTypes: each type name of the .def (VarName, VarNameTy, VarNamePtr, VarNamePtrTy) to its type; the structs in order."
+  [invs]
+  (reduce
+   (fn [{:keys [env] :as st} [nm args]]
+     (let [ty (fn [a] (or (get env a) (throw (ex-info (str "the type " a " in " nm " " args) {}))))]
+       (case nm
+         "__OMP_TYPE" (let [[v] args] (assoc-in st [:env v] (type-init (str "Type::get" v "Ty(Ctx)"))))
+         "__OMP_PTR_TYPE" (assoc-in st [:env (first args)] :ptr)
+         "OMP_TYPE" (let [[v init] args] (assoc-in st [:env v] (type-init init)))
+         "__OMP_ARRAY_TYPE" (let [[v el n] args]
+                              (-> st (assoc-in [:env (str v "Ty")] [:array (ty el) (Long/parseLong n)])
+                                  (assoc-in [:env (str v "PtrTy")] :ptr)))
+         "__OMP_STRUCT_TYPE" (let [[v sn packed & fields] args
+                                   sname (str "struct." sn)]
+                               (-> st (assoc-in [:env v] [:struct sname])
+                                   (assoc-in [:env (str v "Ptr")] :ptr)
+                                   (update :structs conj [sname {:packed (= packed "true") :fields (mapv ty fields)}])))
+         "__OMP_FUNCTION_TYPE" (let [[v] args] (-> st (assoc-in [:env v] :fn-type) (assoc-in [:env (str v "Ptr")] :fnptr)))
+         st)))
+   {:env {} :structs []}
+   invs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The attributes
+
+(defn attribute-names
+  "Attributes.td's enum attributes: the record's name to the attribute's (`def NoUnwind : EnumAttr<\"nounwind\", ...`)."
+  [^String td]
+  (into {} (for [[_ r a] (re-seq #"(?m)^def\s+(\w+)\s*:\s*EnumAttr<\"([^\"]+)\"" td)] [r (keyword a)])))
+
+(defn- attr-expr
+  "An attribute set's C++ expression (OptimisticAttributes off) as a vector of attributes."
+  [names sets ^String e]
+  (let [e (str/trim e)
+        ev #(attr-expr names sets %)]
+    (or (when-let [[_ _ els] (re-matches #"(?s)OptimisticAttributes\s*\?(.*?):\s*(AttributeSet\(.*\))" e)]
+          ;; the ternary's false branch: the text after the `:` at depth 0 of the true branch
+          (ev els))
+        (when-let [[_ inner] (re-matches #"(?s)AttributeSet\((.*)\)" e)]
+          (vec (mapcat ev (split-args inner))))
+        (when-let [[_ k] (re-matches #"EnumAttr\((\w+)\)" e)]
+          [(or (get names k) (throw (ex-info (str "the attribute " k " (not an EnumAttr of Attributes.td)") {})))])
+        (when (= e "NoCaptureAttr") [(list :captures "none")])
+        (when-let [[_ n] (re-matches #"AllocSizeAttr\((\d+),\s*std::nullopt\)" e)] [(list :allocsize n)])
+        (when-let [[_ ks] (re-matches #"(?s)AllocKindAttr\((.*)\)" e)]
+          ;; Attribute::getAsString: allockind("PARTS"), the parts in the order alloc, realloc, free, uninitialized, zeroed, aligned
+          (let [ks (set (map #(str/lower-case (str/trim (str/replace % "AllocFnKind::" ""))) (str/split ks #"\|")))]
+            [(list :allockind (str "\"" (str/join "," (filter ks ["alloc" "realloc" "free" "uninitialized" "zeroed" "aligned"])) "\""))]))
+        (when-let [[_ f] (re-matches #"AllocFamilyAttr\(\"([^\"]*)\"\)" e)] [["alloc-family" f]])
+        (when-let [[_ _] (re-matches #"(?s)M\.getDataLayout\(\)\.getIntPtrType\(Ctx\)->getBitWidth\(\)\s*<\s*64\s*\?(.*):(.*)" e)]
+          ;; SizeTyExt: zeroext when the pointer-sized integer is narrower than 64 bits
+          [(list :if-intptr-below-64 (let [[_ t] (re-matches #"(?s).*\?\s*(AttributeSet\([^?]*?\))\s*:.*" e)] (ev t)))])
+        (get sets e)
+        (throw (ex-info (str "the attribute set " e) {})))))
+
+(defn- attr-sets
+  "OMP_ATTRS_SET's named sets."
+  [names invs]
+  (reduce (fn [sets [nm [v e]]] (if (= nm "__OMP_ATTRS_SET") (assoc sets v (attr-expr names sets e)) sets)) {} invs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The table
+
+(defn table
+  "The table: {:structs :functions :ident-flags :cancel-kinds :proc-bind-kinds}."
+  [^String def-text ^String attributes-td]
+  (let [invs (invocations (preprocess def-text))
+        {:keys [env structs]} (type-env invs)
+        ty (fn [a] (or (get env a) (throw (ex-info (str "the type " a) {}))))
+        names (attribute-names attributes-td)
+        sets (attr-sets names invs)
+        aset #(attr-expr names sets %)
+        attrs (into {} (for [[nm [f fa ra pa]] invs :when (= nm "__OMP_RTL_ATTRS")]
+                         [f {:fn-attrs (aset fa) :ret-attrs (aset ra)
+                             :param-attrs (let [[_ inner] (re-matches #"(?s)ParamAttrs\((.*)\)" pa)]
+                                            (mapv aset (split-args inner)))}]))
+        fns (vec (for [[nm [f va rt & ps]] invs :when (= nm "__OMP_RTL") :when (not= f "__last")]
+                   [f (merge {:varargs (= va "true") :ret (ty rt) :params (mapv ty ps)}
+                             (get attrs f {:fn-attrs [] :ret-attrs [] :param-attrs []}))]))
+        kinds (fn [mac] (vec (for [[nm [k v]] invs :when (= nm mac)] [k (Long/decode v)])))]
+    {:structs structs :functions fns
+     :ident-flags (kinds "__OMP_IDENT_FLAG") :cancel-kinds (kinds "__OMP_CANCEL_KIND") :proc-bind-kinds (kinds "__OMP_PROC_BIND_KIND")}))
+
+(def ^:private header
+  (str ";; mlir/omp-runtime.edn: the OpenMP runtime of the omp dialect's translation (doc/mlir/TRANSLATE.md, \"Q4: OpenMP\"), made by\n"
+       ";; bin/repr-mlir translate omp-runtime (arbace.mlir.llvm.omp-kinds) from llvm-project 23.1.5's\n"
+       ";; llvm/include/llvm/Frontend/OpenMP/OMPKinds.def and llvm/include/llvm/IR/Attributes.td; do not edit\n"))
+
+(defn table-text ^String [t]
+  (let [sb (StringBuilder. ^String header)
+        section (fn [k es last?]
+                  (.append sb (str " " (pr-str k) "\n ["))
+                  (doseq [[i [n v]] (map-indexed vector es)]
+                    (.append sb (str (if (zero? i) "" "\n  ") (pr-str [n (if (map? v) (into (sorted-map) v) v)]))))
+                  (.append sb (if last? "]}\n" "]\n")))]
+    (.append sb "{\n")
+    (section :structs (:structs t) false)
+    (section :functions (:functions t) false)
+    (section :ident-flags (:ident-flags t) false)
+    (section :cancel-kinds (:cancel-kinds t) false)
+    (section :proc-bind-kinds (:proc-bind-kinds t) true)
+    (str sb)))
+
+(defn -main [& args]
+  (let [[verb d atd f] args
+        t0 (System/currentTimeMillis)
+        text (table-text (table (slurp-text d) (slurp-text atd)))]
+    (case verb
+      "table" (do (with-open [o (java.io.FileOutputStream. ^String f)] (.write o (.getBytes text java.nio.charset.StandardCharsets/UTF_8)))
+                  (println (str "omp-runtime: " f " written (" (count (str/split-lines text)) " lines, " (- (System/currentTimeMillis) t0) " ms)")))
+      ;; check DEF TD FILE [CONTROL]: FILE must be the table, CONTROL (a copy with one value changed) must not
+      "check" (let [control (nth args 4 nil)]
+                (if (= text (slurp-text f))
+                  (println (str "omp-runtime: " f " is the table the pin's OMPKinds.def makes (" (- (System/currentTimeMillis) t0) " ms)"))
+                  (do (println (str "FAIL: omp-runtime: " f " differs from the table the pin's OMPKinds.def makes"))
+                      (System/exit 1)))
+                (when control
+                  (if (= text (slurp-text control))
+                    (do (println (str "FAIL: control: " control " (one value changed) is taken for the table")) (System/exit 1))
+                    (println (str "control: " control " (one value changed) differs from the table, as it must"))))))))

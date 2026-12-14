@@ -1,0 +1,2422 @@
+#!/bin/bash
+# oi, the interpreter of OCaml's Lambda (doc/ocaml/OCAML-SURVEY.md, O5; "As built: O5 (write-ahead)"):
+# the package arbace/oi (go/arbace/oi.ae, go/arbace/oi/*.ae: Go forms) runs the Lambda dumps of
+# tools/ocdump (the oracle's bytecode translation, simplified as ocamlc compiles it: OC52, OC60),
+# the stdlib's own Lambda first (built in dependency order, OC51 (c)). Until the package is listed in
+# goi's table and the shipped program carries it (the heavy list), its driver is a small Go program
+# built from the forms printed by repr/go with TamaGo's go (test/ocaml/oi/cmd.ae, OC62).
+#
+#   bin/oi stdlib [--ocamlc]       oi's library (TY18, doc/ocaml/TYPER.md): the stdlib of the pinned tarball (bin/repr-ocaml
+#                                  corpus fetch) typed and translated natively (Arbace's typer, no ocamlc, no ocdump) in the link
+#                                  order its units' dependencies give, with the flags of stdlib/Compflags, into .tmp/oi/lib/ (order.txt
+#                                  the link order); the testsuite's lib/testing too (.tmp/oi/testlib/). --ocamlc (or OI_STDLIB=ocamlc
+#                                  for every command): the oracle's path, built by ocamlc in the order of stdlib/StdlibModules and
+#                                  its Lambda dumped by ocdump, into .tmp/oi/lib-ocamlc/ and testlib-ocamlc/
+#   bin/oi build                   the driver: go/arbace/oi's forms and test/ocaml/oi/cmd.ae printed by
+#                                  repr/go and built by TamaGo's go into .tmp/oi/bin/oi (kept by the forms'
+#                                  hash); OI_GO_SRC=DIR builds from a Go tree instead (development)
+#   bin/oi test                    go vet and go test on the printed package (its _test files' forms; the golden
+#                                  data in test/ocaml/oi/testdata/)
+#   bin/oi run [--ocdump] FILE.ml [ARG...]
+#                                  FILE run on oi with the stdlib: typed and translated by Arbace (run-native's path, the default since
+#                                  2026-11-07); --ocdump: its Lambda dumped by the oracle's ocdump
+#   bin/oi typer-check [--record] [NAME...]
+#                                  the native front end (doc/ocaml/TYPER.md; bin/lib/oi/typer.bash): test/ocaml/typer/'s samples
+#                                  typed and translated to Lambda by Arbace, their signatures and Lambda against the oracle's,
+#                                  then run on oi against the toplevel's outputs
+#   bin/oi depend [-depend] ARG... `ocamlc -depend ARG...` (ocamldep's ARG...) on oi in the current directory (queue 478): OCaml's
+#                                  driver/makedepend.ml (test/ocaml/depend/ocamldep.ml: no -pp, no -ppx) typed natively and run on
+#                                  compiler-libs' units; the run corpus's tests of `commandline = "-depend ..."` run it (header.awk's
+#                                  depend mode), judged by their own .reference
+#   bin/oi run-native FILE.ml [ARG...]
+#                                  FILE typed and translated by Arbace (no ocamlc, no ocdump: TY18), run on oi with the native library
+#   bin/oi stdlib-check [UNIT...]  the native library (bin/oi stdlib) against the oracle's (bin/oi stdlib --ocamlc, built if missing):
+#                                  each unit typed afresh and equal to ocamlc's Lambda, the library's files the same bytes, the same
+#                                  set of units, lib/testing equal, the typer's samples run on it
+#   bin/oi repl                    the toplevel: phrases on stdin, each typed and lowered by the oracle,
+#                                  run on oi, its values printed with their types (OC12 (a))
+#   bin/oi repl --native, repl-check --native
+#                                  the same on the native path (TYPER.md, T11): each phrase typed and translated by Arbace's
+#                                  typer (bin/lib/oi/phrase-native), run on the native library; no ocamlc
+#   bin/oi repl-check              test/ocaml/oi/session.ml through the toplevel, the output equal to the ocaml
+#                                  toplevel's recorded in test/ocaml/oi/session.ref
+#   bin/oi corpus                  the run corpus: the testsuite's .ml files with a .reference, each
+#                                  header read (bin/lib/oi/header.awk): run, or a class (.tmp/oi/corpus.tsv)
+#   bin/oi record-ref [--jobs N] [--only RE]
+#                                  ocamlc's runs of the run corpus recorded as data: status and the
+#                                  output's digest (stdout and stderr in one file, as ocamltest), and
+#                                  whether it equals the .reference, and ocamlopt's beside it
+#                                  (test/ocaml/ref-ocaml55.edn)
+#   bin/oi check [--record] [--jobs N] [--only RE | --only-list FILE] [--native|--ocdump]
+#                                  every program of the run corpus run on oi against the recorded runs:
+#                                  pass, or fail with a reason; judged against test/ocaml/check-oi.edn
+#                                  (--record rewrites it) and test/ocaml/divergences.edn (every non-pass
+#                                  in a class) by test/ocaml/oi_check.ae on stage 0; --ocdump this oracle's path,
+#                                  --native the native one (bin/lib/oi/typer.bash); OI_CHECK_DEFAULT=native|ocdump the
+#                                  path without either (TY24 (a): native, the default since 2026-11-07); each program with an own verdict
+#                                  (bin/oi own-verdicts) judged by it, the others by ocamlc's recorded run
+#   bin/oi table-check             oi listed in goi's table (OC165 (a), OC170; "As built: the embedding's gaps"): go/arbace/gotable.edn
+#                                  lists arbace/oi, goi's checker checks the package in the table's four configurations
+#                                  (linux and tamago, amd64 and arm64) without an error, and the generator (arbace.go.table)
+#                                  tables a list of oi alone (.tmp/oi/table/); on stage 0, no executable built (test/ocaml/table_check.ae;
+#                                  about 4 minutes, 3 GB)
+#   bin/oi own-verdicts [--check]  the judged corpora's split (the user's decision of 2026-11-07): the programs judged by their own
+#                                  verdict (ocamltest's: the header's exit status, the .reference or no output; test/ocaml/own-verdict.edn
+#                                  the exceptions) and by the recorded run, the own verdicts against the records (no run); --check
+#                                  fails on a disagreement or a stale exception
+#   bin/oi pins [--attest]         the pins of the known files (kind "status ") against test/ocaml/pins-attested.tsv, the digests of the runs they were
+#                                  made for (no run); --attest writes it from the last runs' rows
+#   bin/oi divergences [--aot]     the recorded results judged against the classes alone (no runs)
+#   bin/oi reap-switch [--apply]   OC185 (a): each native record (check-oi-native.edn ...) against its oracle twin's passes; --apply, when
+#                                  none has fewer, moves REAP's eval and AOT cells to them (test/ocaml/oc185.ae)
+#   bin/oi aot-lib                 AOT (O6, OC7 (a)): the stdlib's Lambda (bin/oi stdlib's) translated by
+#                                  arbace.o2j into Java forms over the runtime jdk/ocaml/, into .tmp/o6/lib/
+#                                  (kept by the translator's, the runtime's and the stdlib's key)
+#   bin/oi aot-clib                the compiled level's library (o2j clib): the stdlib's units and, after them, the libraries outside it
+#                                  (unix, threads, compiler-libs, lib/testing: OT26 (a)) translated once into ocaml.u, .tmp/o6/clib/
+#   bin/oi aot-run FILE.ml [ARG...]
+#                                  FILE's Lambda translated with the stdlib's and run at the light level: the
+#                                  Java forms defined by the Java forms' interpreter on stage 0 (test/ocaml/o2j/run.ae)
+#   bin/oi check --aot [--record] [--jobs N] [--only RE]
+#                                  the run corpus translated and run at the light level, many programs a process
+#                                  (OC88), against ocamlopt's recorded runs and oi's: test/ocaml/check-aot.edn,
+#                                  classes test/ocaml/divergences-aot.edn, by test/ocaml/o2j_check.ae; the compiled
+#                                  level (j2g, bin/build-go) is the heavy list's (survey, "As built: O6 (write-ahead)"); the OI column is oi's
+#                                  rows for the same programs from the same oi build (.tmp/oi/check.tsv when its key is current, else a run);
+#                                  a program stopped by the batch's wall-clock limit runs again alone under limited_cpu (OI_TIMEOUT seconds of
+#                                  CPU, the wall cap four times), the programs with an environment likewise; a timeout is the speed class only for
+#                                  the programs of test/ocaml/aot-slow.edn (oi's: oi-slow.edn); a recorded program with no row is GONE;
+#                                  O2J_KEEP=1 keeps each program's Lambda dump (.tmp/o6/run/ID/U.ae) after its row
+#   bin/oi check --aot --level compiled [--record] [--only RE | --only-list FILE]
+#                                  OT9's first fix (doc/ocaml/DEFERRED-TRIAGE.md, "As built: OT9's first fix"): the compiled level, the
+#                                  programs translated by o2j (clib, cprogs: a package ocaml.p<N> a program) and by j2g over the JDK's forms
+#                                  alone, in shards of O2J_SHARD programs (default 8) built by bin/build-go, each run alone; against ocamlopt's
+#                                  runs and oi's: test/ocaml/check-aot-compiled.edn, classes divergences-aot-compiled.edn (O2J_KEEP=1 keeps the
+#                                  shards' executables); bin/oi divergences --compiled judges its record alone
+#   bin/oi suite corpus|record-ref|check [--aot] [--record]|divergences [--aot]|actions|roles|expect|rollup [--record]
+#                                  O7 (survey, "As built: O7 (write-ahead)"; bin/lib/oi/suite.bash, testsuite.bash): the
+#                                  programs of the testsuite O5's corpus does not hold (no .reference, or ocamltest's modules:
+#                                  bin/lib/oi/actions.awk) and the opam set's (test/ocaml/opam-programs.tsv) as a second corpus of
+#                                  unit lists, run at oi's level and the light AOT level (test/ocaml/{ref,check}-suite*.edn,
+#                                  divergences-suite*.edn); roles: every .ml/.mli of testsuite/ a role and an action; expect: the
+#                                  expect action on the host's tool (test/ocaml/ref-expect.edn); rollup: every file in a result or
+#                                  a class (test/ocaml/testsuite-results.edn, divergences-testsuite.edn), from the records, no runs (roles
+#                                  regenerated each time); expect is a check against ref-expect.edn (--record rewrites it, from a whole run)
+#                                  and its negative control (GTS81 (a), test/ocaml/controls.txt): a test's final correction
+#                                  compared with another test's text must differ, else the check fails and nothing is recorded
+#
+#   bin/oi judges-test [--no-expect] [--fixtures|--oracle]  O8: the judges' and levels' tests (test/ocaml/*_test.bash), the dumps' determinism (two runs) and
+#                                  the expect check (suite expect), as the gate's ocaml-judges step; --no-expect (GT9) leaves out the expect
+#                                  action's whole runs (suite expect, judges_test's two whole-run cases), the clean run's
+#
+# Environment: O2J_JOBS (check --aot's processes, default 2), O2J_LOAD_ALLOWANCE (CPU seconds the rerun of a program that timed out gets beyond OI_TIMEOUT, default 20; `bin/oi aot-cpu` prints the limits, `bin/oi key` and `suite key` the key of oi's rows), O2J_GOMEMLIMIT and O2J_GOGC (the light level's runs, default 2500MiB and off: DECISION 453-1 (a), queue 467; Go's collector was 60-70% of their CPU over the library's live heap at 1500MiB, DECISION 397-1 (a)'s; the translator's and the compiled programs' 900MiB), OI_JOBS (default 3), OI_TIMEOUT (seconds a program, default 120; a program of test/ocaml/oi-cpu-caps.tsv its own when larger), OI_GOMEMLIMIT (default
+# 400MiB: the light tier), ARBACE_HOST_EXE (stage 0 for the judgment and repr/go's print).
+set -euo pipefail
+# `bin/oi stdlib --ocamlc`: the library of the oracle's path (ocamlc and ocdump), in lib-ocamlc beside the native one
+if [ "${1:-}" = stdlib ] && [ "${2:-}" = --ocamlc ]; then OI_STDLIB=ocamlc; fi
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/limit.bash"
+# the host's big-job lock around a compiled shard's build-go alone when asked (ARBACE_HEAVY_CMD; bin/j2g takes it around
+# its own run): the compiled check holds the lock a shard at a time, never for its whole run (2026-11-22, def838bc9)
+. "$root/bin/lib/heavy.bash"
+# the user's ruling after queue 637 (2026-12-10): the OCaml the oracle's paths run (ocamlc, ocamlopt, ocamlrun, the ocaml toplevel,
+# ocdump's compiler-libs) is 5.5.0 at its pin, the tree `bin/repr-ocaml ocaml take` extracts, first on PATH when it is taken
+. "$root/bin/lib/repr-ocaml/ocaml-pin.bash"; ocaml_pin_path
+
+OI_DIR=$root/.tmp/oi
+OCD=$root/.tmp/ocdump/ocdump
+OCDUMP_KEY=${OI_OCDUMP_KEY:-$root/.tmp/ocdump/key}
+# the opam packages' pins (version, URL, hashes) as `bin/repr-ocaml corpus fetch` wrote them: the content of the suite's opam rows
+OPAM_PINS=${OI_OPAM_PINS:-$root/.tmp/repr-ocaml/opam-pins.txt}
+TOP=$root/.tmp/repr-ocaml/ocaml-5.5.0
+# oi's library (TY18, doc/ocaml/TYPER.md): made by Arbace's own typer and translation (native, the default), or by ocamlc and ocdump
+# (OI_STDLIB=ocamlc, or `bin/oi stdlib --ocamlc`: the oracle and the comparison), each in directories of its own; the other libraries'
+# units (ocaml-libs4's: unix, threads, str, compiler-libs) beside it, made the same way (cmd_stdlib_native's libs_native,
+# cmd_stdlib_ocamlc's libs_ocamlc)
+OI_STDLIB=${OI_STDLIB:-native}
+case $OI_STDLIB in
+  native) LS="" ;;
+  ocamlc) LS=-ocamlc ;;
+  *) echo "oi: OI_STDLIB is native or ocamlc" >&2; exit 2 ;;
+esac
+LIB=$OI_DIR/lib$LS
+TESTLIB=$OI_DIR/testlib$LS
+ORACLE_LIB=$OI_DIR/lib-ocamlc
+# the Unix library's unit (OT9's second fix, OT10 (b)): otherlibs/unix's unix.ml of the pinned tarball, its Lambda dumped by bin/oi stdlib,
+# loaded only by the programs whose header says `include unix`
+UNIXLIB=$OI_DIR/unixlib$LS
+# the threads library's units (OT9's fifth fix): otherlibs/systhreads' thread.ml and event.ml, loaded by the programs that include systhreads
+THREADLIB=$OI_DIR/threadlib$LS
+# the Str library's unit (DEFERRED-TRIAGE §3 item 10): otherlibs/str's str.ml, loaded by the programs that include str; its matcher is
+# oi's ext_str_re (strstubs.c's re_match) and the runtime's ExtStrRe
+STRLIB=$OI_DIR/strlib$LS
+# the Runtime_events library's unit (OC219 (a)): otherlibs/runtime_events' runtime_events.ml, loaded by the programs that include
+# runtime_events; its externals are oi's ext_runtime_events and the runtime's ExtRtEvents
+RELIB=$OI_DIR/relib$LS
+# the Dynlink library's units (OC220 (a), its first part): otherlibs/dynlink's dynlink_types, dynlink_platform_intf and dynlink_common, and
+# dynlink.ml Arbace's own platform (test/ocaml/dynlink/dynlink.ml: the main program's units oi's unit table, caml_oi_dynlink_units; no
+# plugin loaded yet) against the tarball's dynlink.mli, loaded by the programs that include dynlink (at oi's level: header.awk)
+DYNLIB=$OI_DIR/dynlib$LS
+# compiler-libs' units (OT9's eighth fix, as far as the triage's list needs): the tarball's utils/ modules the programs of `include config`
+# and `include ocamlcommon` name (Config from config.fixed.ml and config.common.ml.in, the magic numbers the host's), in link order
+COMPLIB=$OI_DIR/complib$LS
+# OT21 (b): ocamlcommon's utils/ and parsing/ in its link order (the tarball's Makefile, utils_SOURCES and parsing_SOURCES; utils/domainstate,
+# generated by the C preprocessor and needed by the back ends alone, left out), parser.ml the tarball's generated one (boot/menhir) and
+# lexer.ml ocamllex's; a program links the units its dump requires and theirs (complib_need), as ocamlc links from ocamlcommon.cma
+# queue 480 (ocamldoc on oi): then typing/ with file_formats' cmi_format and cmt_format (typing_SOURCES' order), lambda/'s debuginfo
+# and lambda (Typeopt's), and driver/'s pparse, compenv, main_args and compmisc (comp_SOURCES'), as ocamldoc links them from ocamlcommon
+# queue 529 (the toplevel on oi, DECISION 528-7 (a)): the rest of lambda/ (lambda_SOURCES' order; runtimedef.ml generated from the
+# tarball's runtime/caml/fail.h and runtime/primitives by its own scripts, as the Makefile does) and comp_SOURCES' bytecomp/ units but
+# opcodes (generated by make_opcodes, needed by the bytecode back end alone): the toplevel's Translmod, Simplif, Printlambda, Symtable
+COMPLIB_UNITS="config build_path_prefix_map format_doc misc identifiable numbers arg_helper local_store load_path clflags profile terminfo ccomp warnings consistbl linkdeps strongly_connected_components targetint int_replace_polymorphic_compare binutils lazy_backtrack diffing diffing_with_keys stable_matching compression location unit_info asttypes longident docstrings syntaxerr ast_helper ast_iterator builtin_attributes camlinternalMenhirLib parser lexer pprintast parse printast ast_mapper attr_helper ast_invariants depend ident path primitive type_immediacy shape types data_types rawprinttyp gprinttyp btype oprint subst predef datarepr cmi_format persistent_env env errortrace typedtree signature_group printtyped ctype out_type printtyp errortrace_report includeclass mtype envaux includecore tast_iterator tast_mapper stypes shape_reduce cmt_format cmt2annot untypeast includemod signature_matching includemod_errorprinter typetexp printpat patterns parmatch typedecl_properties typedecl_variance typedecl_unboxed typedecl_immediacy typedecl_separability typeopt typedecl value_rec_check typecore typeclass typemod debuginfo lambda pparse compenv main_args compmisc printlambda switch matching value_rec_compiler translobj translattribute translprim translcore translclass translmod tmc simplif runtimedef meta bytesections dll symtable"
+# the interfaces without an implementation (cmi only)
+COMPLIB_MLI_ONLY="parsetree annot value_rec_types outcometree cmo_format cmx_format cmxs_format instruct"
+# complib_mli_first UNIT: the interfaces without an implementation ocamlc compiles before UNIT (the oracle's path)
+complib_mli_first() { case $1 in docstrings) echo parsetree ;; ident) echo annot value_rec_types ;; shape) echo outcometree ;; meta) echo instruct ;; symtable) echo cmo_format ;; esac; }
+export UNIXLIB THREADLIB STRLIB RELIB DYNLIB COMPLIB COMPLIB_UNITS
+EXE=$OI_DIR/bin/oi
+TESTS=$TOP/testsuite/tests
+REFS=$root/test/ocaml/ref-ocaml55.edn
+RESULTS=$root/test/ocaml/check-oi.edn
+CLASSES=$root/test/ocaml/divergences.edn
+GO=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
+JOBS=${OI_JOBS:-3}
+TIMEOUT=${OI_TIMEOUT:-120}
+export GOMEMLIMIT=${OI_GOMEMLIMIT:-400MiB}
+# the light tier: one thread of Go a program (JOBS programs at once)
+export GOMAXPROCS=${OI_GOMAXPROCS:-1}
+
+die() { echo "oi: $*" >&2; exit 2; }
+
+# a program's libraries (its header's includes, header.awk's INCS: testing, unix, systhreads): inc_I INCS, the dump's -I flags; inc_units INCS,
+# the library units it is run with, in link order (Unix, then Thread and Event, then the testsuite's Testing), one a line; inc_ref C INCS DIR,
+# the reference compiler C's (ocamlc or ocamlopt) libraries for a program compiled in DIR (OT9's third fix: one place for both corpora)
+inc_I() { case " $1 " in *" unix "*) printf -- '-I %s ' "$UNIXLIB" ;; esac; case " $1 " in *" systhreads "*) printf -- '-I %s ' "$THREADLIB" ;; esac
+  case " $1 " in *" str "*) printf -- '-I %s ' "$STRLIB" ;; esac
+  case " $1 " in *" runtime_events "*) printf -- '-I %s ' "$RELIB" ;; esac
+  case " $1 " in *" dynlink "*) printf -- '-I %s ' "$DYNLIB" ;; esac
+  case " $1 " in *" complib "*) printf -- '-I %s ' "$COMPLIB" ;; esac
+  case " $1 " in *" testing "*) printf -- '-I %s ' "$TESTLIB" ;; esac; }
+inc_units() { local incs=$1 m; shift
+  case " $incs " in *" unix "*) echo "$UNIXLIB/Unix.ae"; echo "$UNIXLIB/UnixLabels.ae" ;; esac
+  case " $incs " in *" systhreads "*) echo "$THREADLIB/Thread.ae"; echo "$THREADLIB/Event.ae" ;; esac
+  case " $incs " in *" str "*) echo "$STRLIB/Str.ae" ;; esac
+  case " $incs " in *" runtime_events "*) echo "$RELIB/Runtime_events.ae" ;; esac
+  case " $incs " in *" dynlink "*) for m in Dynlink_types Dynlink_platform_intf Dynlink_common Dynlink; do echo "$DYNLIB/$m.ae"; done ;; esac
+  case " $incs " in *" complib "*) if [ $# -gt 0 ]; then complib_need "$@"
+    else for m in $COMPLIB_UNITS; do echo "$COMPLIB/$(echo "${m:0:1}" | tr a-z A-Z)${m:1}.ae"; done; fi ;; esac
+  case " $incs " in *" testing "*) if [ "${NATIVE:-0}" = 1 ]; then echo "${TESTLIB_NATIVE:-$TESTLIB}/Testing.ae"; else echo "$TESTLIB/Testing.ae"; fi ;; esac; }
+# inc_dirs INCS: the native typer's --include directories of a program's libraries (their sources' .mli), colon-separated
+inc_dirs() { local x=""
+  case " $1 " in *" unix "*) x="$x:$UNIXLIB" ;; esac; case " $1 " in *" systhreads "*) x="$x:$THREADLIB:$UNIXLIB" ;; esac
+  case " $1 " in *" str "*) x="$x:$STRLIB" ;; esac; case " $1 " in *" runtime_events "*) x="$x:$RELIB" ;; esac; case " $1 " in *" dynlink "*) x="$x:$DYNLIB" ;; esac; case " $1 " in *" complib "*) x="$x:$COMPLIB" ;; esac
+  case " $1 " in *" testing "*) x="$x:${TESTLIB_NATIVE:-$TESTLIB}" ;; esac
+  echo "${x#:}"; }
+# lib_missing UNIT...: the first library unit (a Lambda file of inc_units) that is not there, with the reason libs_native gave
+# (DIR/failed.txt), as "LIBRARY-UNIT: REASON"; nothing when every one is there
+lib_missing() { local f m
+  for f in "$@"; do
+    [ -f "$f" ] && continue
+    m=$(basename "$f" .ae); m="$(echo "${m:0:1}" | tr A-Z a-z)${m:1}"
+    echo "library unit $m not built natively: $(awk -F'\t' -v m="$m" '$1 == m { print $2; exit }' "$(dirname "$f")/failed.txt" 2>&1 | head -c 160)"
+    return 0
+  done; }
+inc_ref() {
+  local c=$1 incs=$2 d=$3 x=""
+  case " $incs " in *" unix "*) if [ "$c" = ocamlc ]; then x="-I +unix unix.cma"; else x="-I +unix unix.cmxa"; fi ;; esac
+  case " $incs " in *" systhreads "*) if [ "$c" = ocamlc ]; then x="$x -I +threads threads.cma"; else x="$x -I +threads threads.cmxa"; fi ;; esac
+  case " $incs " in *" str "*) if [ "$c" = ocamlc ]; then x="$x -I +str str.cma"; else x="$x -I +str str.cmxa"; fi ;; esac
+  case " $incs " in *" runtime_events "*) if [ "$c" = ocamlc ]; then x="$x -I +runtime_events runtime_events.cma"; else x="$x -I +runtime_events runtime_events.cmxa"; fi ;; esac
+  case " $incs " in *" dynlink "*) if [ "$c" = ocamlc ]; then x="$x -I +dynlink dynlink.cma"; else x="$x -I +dynlink dynlink.cmxa"; fi ;; esac
+  case " $incs " in *" complib "*) if [ "$c" = ocamlc ]; then x="$x -I +compiler-libs ocamlcommon.cma"; else x="$x -I +compiler-libs ocamlcommon.cmxa"; fi ;; esac
+  case " $incs " in *" testing "*)
+    if [ "$c" = ocamlc ]; then x="$x -I $TESTLIB $TESTLIB/testing.cmo"
+    else mkdir -p "$d/optlib" && cp "$TESTLIB/testing.ml" "$TESTLIB/testing.mli" "$d/optlib/" && x="$x -I $d/optlib $d/optlib/testing.mli $d/optlib/testing.ml"; fi ;;
+  esac
+  echo "$x"
+}
+# run_redirected ENV OUT CMD...: CMD with ENV's variables (NAME=VALUE words), its standard output and error into OUT, but for ENV's
+# @stdin=null (the standard input an empty file, OUT.stdin) and @stderr=null (the standard error discarded into OUT.stderr): the header's
+# stdin = "/dev/null" and stderr = "/dev/null" (header.awk), for every runner of a program (oi, the references, the AOT levels)
+run_redirected() {
+  local e=$1 out=$2 kv i=0 n=0; shift 2
+  local v=()
+  # (@cstubs=FILES: the program's C stubs, the runner's own concern: oi_one's cstubs_nodes)
+  # (@helper=, @runs=, @hook=: header.awk's helper mode, oi_one's too)
+  # (@stdin=FILE: a data file of the run's directory, the current one, as the standard input: OC194 (a)'s tool-lexyacc/calc)
+  local sin="$out.stdin"
+  for kv in $e; do case $kv in @stdin=null) i=1 ;; @stdin=*) i=2; sin=${kv#@stdin=} ;; @stderr=null) n=1 ;; @*) ;; *) v+=("$kv") ;; esac; done
+  [ $i = 1 ] && : > "$out.stdin"
+  [ $i = 2 ] && i=1
+  # (a subshell exports the variables: CMD may be a shell function)
+  case $i$n in
+    00) ( for kv in "${v[@]}"; do export "$kv"; done; "$@" ) > "$out" 2>&1 ;;
+    01) ( for kv in "${v[@]}"; do export "$kv"; done; "$@" ) > "$out" 2> "$out.stderr" ;;
+    10) ( for kv in "${v[@]}"; do export "$kv"; done; "$@" ) < "$sin" > "$out" 2>&1 ;;
+    11) ( for kv in "${v[@]}"; do export "$kv"; done; "$@" ) < "$sin" > "$out" 2> "$out.stderr" ;;
+  esac
+}
+# depend_of ENV: 1 when ENV is a row of header.awk's depend mode (@depend=1, queue 478), else nothing
+depend_of() { case " $1 " in *" @depend=1 "*) echo 1 ;; esac; }
+export -f depend_of
+# env_vars ENV: ENV less its @ redirections
+env_vars() { local kv; for kv in $1; do case $kv in @*) ;; *) printf '%s ' "$kv" ;; esac; done; }
+# dump_required DUMP: the units a Lambda dump requires (its lambda-program's list, ocamlc's required globals), one a line
+# (the vector after lambda-program's name and size: on lines of its own in ocdump's dumps, on the first line in the native typer's)
+dump_required() { awk '!on { i = index($0, "["); if (!i) next; on = 1; $0 = substr($0, i) }
+  on { j = index($0, "]"); s = j ? substr($0, 1, j) : $0
+       while (match(s, /"[^"]*"/)) { print substr(s, RSTART + 1, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) }
+       if (j) exit }' "$1"; }
+# complib_need DUMP...: compiler-libs' units the dumps require and those they require, in COMPLIB_UNITS' order (OT21 (b): ocamlc links a
+# unit of ocamlcommon.cma when a linked unit requires it)
+complib_need() {
+  local -A seen=(); local q=() u m M f
+  for f in "$@"; do while read -r u; do [ -n "$u" ] && q+=("$u"); done <<< "$(dump_required "$f")"; done
+  while [ ${#q[@]} -gt 0 ]; do
+    u=${q[0]}; q=("${q[@]:1}")
+    [ -n "${seen[$u]:-}" ] && continue
+    # a unit of compiler-libs whose Lambda the native library lacks (libs_native's failed.txt) is still listed: lib_missing names it
+    seen[$u]=1
+    [ -f "$COMPLIB/$u.ae" ] || continue
+    while read -r m; do [ -n "$m" ] && q+=("$m"); done <<< "$(dump_required "$COMPLIB/$u.ae")"
+  done
+  for m in $COMPLIB_UNITS; do M="$(echo "${m:0:1}" | tr a-z A-Z)${m:1}"; [ -n "${seen[$M]:-}" ] && echo "$COMPLIB/$M.ae"; done
+  return 0
+}
+# cstubs_nodes DIR FILES: the node program of a test's C stubs (FILES, comma-separated, in DIR) linked with oi's C runtime and musl by
+# test/ocaml/capi/cnodes.ae on the tools' host (the C API on ci), in .tmp/oi/cstubs/KEY.nodes, KEY the stubs', the runtime's and the
+# headers' sources and the target's; built once (a lock around the build: jobs of one check share it); its path on stdout. cstubs_nodes DIR
+# FILES --program: a C program of its own (a test's helper, OC201 (a)), linked with musl alone, for oi cmain
+cstubs_nodes() {
+  local dir=$1 files k out f mode=${3:-} incs=""
+  files=$(echo "$2" | tr ',' ' ')
+  # (queue 547) a word -IDIR of FILES (relative to DIR or absolute) is an include directory of the stubs (time_now's config.h, which
+  # jst-config's rule makes, and jane-street-headers' include/); its headers are in the key
+  for f in $files; do case $f in -I*) incs="$incs $f" ;; esac; done
+  files=$(for f in $files; do case $f in -I*) ;; *) echo "$f" ;; esac; done)
+  k=$( { for f in $files; do sha256sum < "$dir/$f"; done
+         for f in $incs; do (cd "$dir" && find "${f#-I}" -maxdepth 1 -name '*.h' -type f | LC_ALL=C sort | xargs -r cat) | sha256sum; done
+         (cd "$root" && find test/ocaml/capi -type f | LC_ALL=C sort | xargs sha256sum); echo "${ARBACE_C_TARGET:-arbace} $mode"; } | sha256sum | cut -c1-20)
+  out=$OI_DIR/cstubs/$k.nodes
+  mkdir -p "$OI_DIR/cstubs"
+  (
+    flock 8
+    if [ ! -s "$out" ]; then
+      . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold > "$OI_DIR/cstubs/$k.musl.log" 2>&1 || { cat "$OI_DIR/cstubs/$k.musl.log" >&2; exit 1; }
+      ( . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+        cd "$dir" && ARBACE_PATH=$root "$(arbace_exe)" "$root/test/ocaml/capi/cnodes.ae" "$root" "$out.new" $mode $incs $files ) || exit 1
+      mv "$out.new" "$out"
+    fi
+  ) 8> "$OI_DIR/cstubs/build.lock" || return 1
+  echo "$out"
+}
+export -f inc_I inc_units inc_dirs lib_missing inc_ref dump_required complib_need run_redirected env_vars cstubs_nodes
+
+# ocamltest's hooks (OC203 (a), doc/ocaml/OCAML-SURVEY.md "As built: OC203-OC205"): a test's TEST.run and TEST.check-program-output in
+# the source directory run in place of the actions run and check-program-output (ocamltest's main.ml install_hook, actions.ml's run),
+# as actions_helpers.ml's run_hook runs them: `sh HOOK`, in the test's build directory, with ocamltest's environment, its exit status 0
+# a pass, 125 a skip, else a failure. header.awk names them in the run's environment (@hook=run, @check=check-program-output); every
+# runner (oi's, the references', the AOT levels') runs them through these functions.
+# hook_vars ID D OUT: that environment, NAME=VALUE words for run_redirected: main.ml's initial environment (reference,
+# test_source_directory, test_build_directory, test_file), the action's output OUT, the response file run_hook names
+# (ocamltest_response: its modifiers are not applied, a non-empty response is a note of the row), builtin_actions.ml's exit status
+# variables and testsuite/Makefile's SORT (the host's sort)
+hook_vars() {
+  local id=$1 d=$2 out=$3
+  printf 'reference=%s test_source_directory=%s test_build_directory=%s test_file=%s output=%s ocamltest_response=%s TEST_PASS=0 TEST_FAIL=1 TEST_SKIP=125 SORT=sort' \
+    "$TESTS/$id.reference" "$(dirname "$TESTS/$id")" "$d" "$(basename "$id").ml" "$out" "$d/ocamltest.response"
+}
+# prog_script FILE CMD...: FILE, the hook's ${program}: a script that execs CMD... with its own arguments after (exec'd, so a hook's $!
+# is the program's pid)
+prog_script() { local f=$1 a; shift; { printf '#!/bin/sh\nexec'; for a in "$@"; do printf ' %q' "$a"; done; printf ' "$@"\n'; } > "$f"; chmod +x "$f"; }
+# hook_run ID D OUT ENV CMD...: the run hook in D (its program D/program, prog_script's), OUT its ${output}, its own standard output and
+# error into OUT.hook, CMD... the runner's limits before `sh HOOK` (limited_cpu CPU WALL); its exit status the run's
+hook_run() {
+  local id=$1 d=$2 out=$3 env=$4; shift 4
+  : > "$out"; : > "$d/ocamltest.response"
+  (cd "$d" && run_redirected "$env $(hook_vars "$id" "$d" "$out") program=$d/program" "$out.hook" "$@" sh "$TESTS/$id.run")
+}
+# hook_check ID D OUT ENV: the check hook on OUT (the run's output); OUT then holds the check's verdict, "check-program-output: pass"
+# (own_verdicts' verdict of such a test), "skip" or "fail (exit N)", the program's output kept as OUT.program
+hook_check() {
+  local id=$1 d=$2 out=$3 env=$4 st=0 v
+  (cd "$d" && run_redirected "$env $(hook_vars "$id" "$d" "$out")" "$out.check" sh "$TESTS/$id.check-program-output") || st=$?
+  case $st in 0) v=pass ;; 125) v=skip ;; *) v="fail (exit $st)" ;; esac
+  mv "$out" "$out.program"; printf 'check-program-output: %s\n' "$v" > "$out"
+}
+# hook_note D OUT: the response a hook wrote (not applied), for the row's note
+hook_note() { [ -s "$1/ocamltest.response" ] && printf 'hook response not applied: %s' "$(head -c 100 "$1/ocamltest.response" | tr '\n\t' '  ')"; return 0; }
+export -f hook_vars prog_script hook_run hook_check hook_note
+
+# OC197 (a) (the user 2026-11-09): a test whose main file is a .mll (tool-lexyacc/csets, mpr7760, chars, warnings/mnemonics): ocamltest's
+# ocamllex action before the program's (its ocamllex_flags: -q), the native ocamllex's (OC186 (a); OI_OCAMLLEX=host the host's), the .ml then
+# typed and run as the others'. test_src ID: the test's main file; mll_gen D BASE: D/BASE.ml from D/BASE.mll when there is one (status 0,
+# else 1 with the row's reason on the standard output)
+test_src() { if [ -f "$TESTS/$1.ml" ] || [ ! -f "$TESTS/$1.mll" ]; then echo "$TESTS/$1.ml"; else echo "$TESTS/$1.mll"; fi; }
+mll_gen() {
+  local d=$1 base=$2
+  [ -f "$d/$base.mll" ] || return 0
+  if [ "${OI_OCAMLLEX:-native}" = host ]; then (cd "$d" && ocamllex -q "$base.mll") > "$d/ocamllex.log" 2>&1
+  else (cd "$d" && "$root/bin/repr-ocaml" ocamllex -q "$base.mll") > "$d/ocamllex.log" 2>&1; fi \
+    || { echo "dump: ocamllex: $(tail -1 "$d/ocamllex.log" | head -c 200 | tr '\t' ' ')"; return 1; }
+  [ -f "$d/$base.ml" ] || { echo "dump: ocamllex: no $base.ml"; return 1; }
+}
+export -f test_src mll_gen
+
+# oi's own level runs a program under limited_cpu: TIMEOUT seconds of CPU and a wall cap of four times that, as o2j_cpu (re-review 042's finding 1:
+# twice was a load band: a program needing more than half the cap in CPU timed out on a host slowed twofold)
+oi_wall() { echo $((TIMEOUT * 4)); }
+# oi_status STATUS CPU: the status of a run read as a timeout (124): the wall cap's 124, SIGXCPU's 152, and 137 (SIGKILL: `ulimit -t` kills with
+# SIGKILL when the soft and the hard limit are equal, and a Go program would ignore a SIGXCPU before it) only when the run's own CPU seconds
+# (user + system of the children, oi_cpu_secs) reach four fifths of TIMEOUT. The kernel's RLIMIT_CPU clock runs ahead of the one `times` reports
+# under load (re-review 056's finding 1: the kill landed at 86 to 89 % of the limit on an overcommitted host), so the margin is proportional; an OOM
+# kill or any other SIGKILL below four fifths of the limit stays a failure, whatever the host's load made of the wall time
+oi_status() {
+  case $1 in
+    152) echo 124 ;;
+    137) if [ "$(echo "$2 >= $TIMEOUT * 0.8" | bc)" = 1 ]; then echo 124; else echo 137; fi ;;
+    *) echo "$1" ;;
+  esac
+}
+# oi_cpu_secs T0 T1: the CPU seconds the children of this shell used between two `times > FILE` (user + system of the children, line 2); a comma
+# locale's times read, the sum printed in the C locale (a comma-locale awk would print "121,25", which oi_status's bc rejects: re-review 072, row 1b)
+oi_cpu_secs() {
+  LC_ALL=C awk 'function s(t,  a) { gsub(/,/, ".", t); split(t, a, "m"); sub(/s$/, "", a[2]); return a[1] * 60 + a[2] }
+       FNR == 2 { n++; t[n] = s($1) + s($2) } END { printf "%.2f\n", t[2] - t[1] }' "$1" "$2"
+}
+# oi_limit_kill STATUS CPU WALL [CAP]: whether a limit stopped the run (review 300's finding 1): SIGXCPU's 152; 137 as oi_status reads it (CPU
+# seconds at four fifths of TIMEOUT); 124 only when the run's wall seconds reach nine tenths of the wall cap CAP (default oi_wall), the cap
+# timeout(1) answers 124 at. A program's own exit status 124 earlier (cmdliner's Cmd.Exit.cli_error) is its status, compared as any other
+# with the reference's, and its row carries no "timeout" note
+oi_limit_kill() {
+  case $1 in
+    152) return 0 ;;
+    137) [ "$(oi_status 137 "$2")" = 124 ] ;;
+    124) [ "$(echo "$3 >= ${4:-$(oi_wall)} * 0.9" | bc)" = 1 ] ;;
+    *) return 1 ;;
+  esac
+}
+export -f oi_wall oi_status oi_cpu_secs oi_limit_kill
+
+arbace_exe() {
+  if [ -n "${ARBACE_HOST_EXE:-}" ]; then echo "$ARBACE_HOST_EXE"; return; fi
+  local arch main
+  case $(uname -m) in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+  if [ -x "$root/target/seed/$arch/arbace" ]; then echo "$root/target/seed/$arch/arbace"; return; fi
+  main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)
+  if [ -x "$main/target/seed/$arch/arbace" ]; then echo "$main/target/seed/$arch/arbace"; return; fi
+  die "no stage 0 (bin/seed --build, or ARBACE_HOST_EXE)"
+}
+
+need_tree() {
+  "$root/bin/repr-ocaml" ocdump-build > "$OI_DIR/ocdump-build.log" 2>&1 || { cat "$OI_DIR/ocdump-build.log" >&2; die "ocdump"; }
+  "$root/bin/repr-ocaml" corpus fetch > "$OI_DIR/fetch.log" 2>&1 || { cat "$OI_DIR/fetch.log" >&2; die "corpus fetch"; }
+  oracle_testlib
+  oracle_libs
+}
+
+# the sources of the program-free steps: the tarball alone (no ocamlc, no ocdump)
+need_source() {
+  "$root/bin/repr-ocaml" corpus fetch > "$OI_DIR/fetch.log" 2>&1 || { cat "$OI_DIR/fetch.log" >&2; die "corpus fetch"; }
+}
+
+# the testsuite's lib/testing as ocamlc compiles it (testing.cmi and testing.cmo in TESTLIB, which the oracle's dumps and runs of the
+# programs that use it take with -I): the native library's TESTLIB has its Lambda and gets these when the oracle runs
+oracle_testlib() {
+  [ -f "$TESTLIB/testing.cmo" ] && return 0
+  mkdir -p "$TESTLIB"
+  cp "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TESTLIB/"
+  (cd "$TESTLIB" && ocamlc -w -a -c testing.mli testing.ml)
+}
+
+# ---- the stdlib ----
+
+# the flags stdlib/Compflags gives a target (those that change the typing or the translation)
+stdlib_flags() {
+  case $1 in
+    stdlib.*) echo "-nopervasives -no-alias-deps" ;;
+    camlinternalFormatBasics*) echo "-nopervasives" ;;
+    *Labels.cm[ox]|stdlib__Float.cm[ox]) echo "-nolabels -no-alias-deps" ;;
+    stdlib__Oo.cmi) echo "-no-principal" ;;
+    *) echo "" ;;
+  esac
+}
+
+# a part of a key that cannot be had fails the key (re-review 042's finding 4: a failing part ended the group early and the key was the hash of
+# what came before, so a different limit or corpus gave the same key)
+stdlib_key() {
+  local k s
+  k=$(cat "$OCDUMP_KEY") || { echo "oi: key: cannot read ocdump's key $OCDUMP_KEY" >&2; return 1; }
+  s=$(sha256sum "$TOP/stdlib/"*.ml "$TOP/stdlib/"*.mli "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TOP/otherlibs/unix/unix.mli" "$TOP/otherlibs/unix/unix_unix.ml" "$TOP/otherlibs/unix/unixLabels.mli" "$TOP/otherlibs/unix/unixLabels.ml" "$TOP/otherlibs/systhreads/thread.ml" "$TOP/otherlibs/systhreads/thread.mli" "$TOP/otherlibs/systhreads/event.ml" "$TOP/otherlibs/systhreads/event.mli" "$TOP/otherlibs/str/str.ml" "$TOP/otherlibs/str/str.mli" "$TOP/otherlibs/runtime_events/runtime_events.ml" "$TOP/otherlibs/runtime_events/runtime_events.mli" "$TOP"/otherlibs/dynlink/dynlink.mli "$TOP"/otherlibs/dynlink/dynlink_types.ml* "$TOP"/otherlibs/dynlink/dynlink_platform_intf.ml "$TOP"/otherlibs/dynlink/dynlink_common.ml* "$root/test/ocaml/dynlink/dynlink.ml" "$TOP"/utils/*.ml* "$TOP"/parsing/*.ml*) || { echo "oi: key: the stdlib's sources cannot be read" >&2; return 1; }
+  { echo "$k"; echo "$s"; cat "$0"; } | sha256sum | cut -d' ' -f1
+}
+
+cmd_stdlib() {
+  if [ "$OI_STDLIB" = ocamlc ]; then cmd_stdlib_ocamlc; else cmd_stdlib_native; fi
+}
+
+# the stdlib's sources prepared as stdlib/Makefile does (sys.ml from sys.ml.in, the module aliases of stdlib.ml and the *Labels.mli expanded)
+# in the directory B, no compiler
+stdlib_prepare() {
+  local b=$1
+  rm -rf "$b"; mkdir -p "$b"
+  cp "$TOP"/stdlib/*.ml "$TOP"/stdlib/*.mli "$TOP"/stdlib/expand_module_aliases.awk "$b/"
+  sed -e 's/@configure_input@/generated by bin\/oi stdlib from sys.ml.in/' -e 's/@VERSION@/5.5.0/' \
+      -e 's/@OCAML_DEVELOPMENT_VERSION@/false/' -e 's/@OCAML_VERSION_MAJOR@/5/' -e 's/@OCAML_VERSION_MINOR@/5/' \
+      -e 's/@OCAML_VERSION_PATCHLEVEL@/0/' -e 's/@OCAML_RELEASE_EXTRA@/None/' "$TOP/stdlib/sys.ml.in" > "$b/sys.ml"
+  (cd "$b" && for f in stdlib.ml stdlib.mli *Labels.mli; do awk -f expand_module_aliases.awk "$f" > "$f.pp" && mv "$f.pp" "$f"; done)
+  # STDLIB_MODULE_BASENAMES: the set of the library's units (their order is computed natively, from their dependencies)
+  sed -n '/^STDLIB_MODULE_BASENAMES = /,/^$/p' "$TOP/stdlib/StdlibModules" | tr -d '\\' | tail -n +2 | tr -s ' \n' '\n\n' | sed '/^$/d' > "$b/bases.txt"
+}
+
+# the native library's key: the sources, the typer's and the reader's forms, the stage 0 they run on, this script
+native_key() {
+  local s t e
+  s=$(sha256sum "$TOP/stdlib/"*.ml "$TOP/stdlib/"*.mli "$TOP/stdlib/StdlibModules" "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TOP/otherlibs/unix/unix.mli" "$TOP/otherlibs/unix/unix_unix.ml" "$TOP/otherlibs/unix/unixLabels.mli" "$TOP/otherlibs/unix/unixLabels.ml" "$TOP/otherlibs/systhreads/thread.ml" "$TOP/otherlibs/systhreads/thread.mli" "$TOP/otherlibs/systhreads/event.ml" "$TOP/otherlibs/systhreads/event.mli" "$TOP/otherlibs/str/str.ml" "$TOP/otherlibs/str/str.mli" "$TOP/otherlibs/runtime_events/runtime_events.ml" "$TOP/otherlibs/runtime_events/runtime_events.mli" "$TOP"/otherlibs/dynlink/dynlink.mli "$TOP"/otherlibs/dynlink/dynlink_types.ml* "$TOP"/otherlibs/dynlink/dynlink_platform_intf.ml "$TOP"/otherlibs/dynlink/dynlink_common.ml* "$root/test/ocaml/dynlink/dynlink.ml" "$TOP"/utils/*.ml* "$TOP"/parsing/*.ml* "$TOP"/typing/*.ml* "$TOP"/file_formats/*.ml* "$TOP"/lambda/*.ml* "$TOP"/bytecomp/*.ml* "$TOP"/driver/*.ml* "$TOP/build-aux/ocaml_version.m4") || { echo "oi: key: the stdlib's sources cannot be read" >&2; return 1; }
+  # compiler-libs' lexer.ml: the native ocamllex's (OC186 (a), its sources among the typer's forms below) or the host's (OI_OCAMLLEX=host)
+  s="$s ocamllex=${OI_OCAMLLEX:-native}"
+  t=$(cat "$root"/arbace/repr/ocaml/*.ae "$root"/arbace/repr/ocaml/typer/*.ae | sha256sum) || return 1
+  e=$(sha256sum "$(arbace_exe)" | cut -d' ' -f1) || return 1
+  { echo native; echo "$s"; echo "$t"; echo "$e"; cat "$0"; } | sha256sum | cut -d' ' -f1
+}
+
+# the native library (TY18): the stdlib's units and the testsuite's lib/testing typed and translated by Arbace (arbace.repr.ocaml.typer
+# stdlib-build) in the link order its units' dependencies give, no ocamlc and no ocdump; the key and the directory as the oracle path's
+cmd_stdlib_native() {
+  mkdir -p "$OI_DIR"; need_source
+  local key; key=$(native_key)
+  if [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$key" ]; then echo "oi: stdlib up to date ($LIB)"; return 0; fi
+  local b=$OI_DIR/stdlib-native-build
+  stdlib_prepare "$b"
+  rm -rf "$LIB" "$TESTLIB"; mkdir -p "$LIB" "$TESTLIB"
+  cp "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$b/"
+  cp "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TESTLIB/"
+  # --debug (OC226, OC217's second stage): the stdlib's and the other libraries' units with -g, as their Makefiles' COMPFLAGS
+  typer_ns stdlib-build --debug --dir "$b" --out "$LIB" --bases "$b/bases.txt" --testing testing --testing-out "$TESTLIB" > "$OI_DIR/stdlib-build.log" || { tail -20 "$OI_DIR/stdlib-build.log" >&2; die "stdlib: native build failed"; }
+  tail -1 "$OI_DIR/stdlib-build.log"
+  libs_native
+  echo "$key" > "$LIB/key"
+  echo "oi: stdlib: $(wc -l < "$LIB/order.txt") units, $(du -sh "$LIB" | cut -f1) of Lambda, in $LIB (native)"
+}
+
+cmd_stdlib_ocamlc() {
+  mkdir -p "$OI_DIR"; need_tree
+  local key; key=$(stdlib_key)
+  if [ -f "$LIB/key" ] && [ "$(cat "$LIB/key")" = "$key" ]; then echo "oi: stdlib up to date ($LIB)"; return 0; fi
+  local b=$OI_DIR/stdlib-build
+  stdlib_prepare "$b"
+  rm -rf "$LIB" "$TESTLIB"; mkdir -p "$LIB" "$TESTLIB"
+  # the link order: stdlib/StdlibModules' STDLIB_MODULE_BASENAMES, then std_exit
+  local mods
+  mods=$(sed -n '/^STDLIB_MODULE_BASENAMES = /,/^$/p' "$TOP/stdlib/StdlibModules" | tr -d '\\' | tail -n +2)
+  : > "$b/order.txt"
+  local m p
+  for m in $mods; do
+    case $m in stdlib|camlinternal*) p=$m ;; *) p=stdlib__$(echo "${m:0:1}" | tr a-z A-Z)${m:1} ;; esac
+    echo "$m $p" >> "$b/order.txt"
+  done
+  # compile in passes until every interface and implementation compiles (the .cmi the dumps type against)
+  local pass left log=$b/compile.log
+  : > "$log"
+  for pass in 1 2 3 4 5 6 7 8; do
+    left=0
+    while read -r m p; do
+      if [ -f "$b/$m.mli" ] && [ ! -f "$b/$p.cmi" ]; then
+        (cd "$b" && ocamlc -strict-sequence -absname -w -a -nostdlib -principal $(stdlib_flags "$p.cmi") -I . -o "$p.cmi" -c "$m.mli") >> "$log" 2>&1 || left=$((left + 1))
+      fi
+      if [ ! -f "$b/$p.cmo" ]; then
+        if [ ! -f "$b/$m.mli" ] || [ -f "$b/$p.cmi" ]; then
+          (cd "$b" && ocamlc -strict-sequence -absname -w -a -nostdlib -principal $(stdlib_flags "$p.cmo") -I . -o "$p.cmo" -c "$m.ml") >> "$log" 2>&1 || left=$((left + 1))
+        else
+          left=$((left + 1))
+        fi
+      fi
+    done < "$b/order.txt"
+    [ "$left" = 0 ] && break
+  done
+  [ "$left" = 0 ] || { tail -20 "$log" >&2; die "stdlib: $left files do not compile"; }
+  # the Lambda dumps, by unit name (Stdlib, Stdlib__List, CamlinternalFormat ...)
+  : > "$LIB/order.txt"
+  while read -r m p; do
+    local u
+    case $p in stdlib) u=Stdlib ;; stdlib__*) u=Stdlib__${p#stdlib__} ;; camlinternal*) u=Camlinternal${p#camlinternal} ;; esac
+    (cd "$b" && "$OCD" --mode lambda --simplify -nostdlib -principal -strict-sequence $(stdlib_flags "$p.cmo") -I . --prefix "$p" --file "$m.ml" "$m.ml") > "$LIB/$u.ae"
+    if grep -q '^(ocaml/error' "$LIB/$u.ae"; then cat "$LIB/$u.ae" >&2; die "stdlib: the dump of $m.ml is an error"; fi
+    echo "$u" >> "$LIB/order.txt"
+  done < "$b/order.txt"
+  # std_exit (linked last by ocamlc): its init is do_at_exit, which oi runs itself after the program
+  # the testsuite's lib/testing, against the installed stdlib (as the programs are)
+  cp "$TOP/testsuite/lib/testing.ml" "$TOP/testsuite/lib/testing.mli" "$TESTLIB/"
+  (cd "$TESTLIB" && ocamlc -w -a -c testing.mli testing.ml && "$OCD" --mode lambda --simplify -I . --prefix testing --file testing.ml testing.ml > Testing.ae)
+  libs_ocamlc
+  echo "$key" > "$LIB/key"
+  echo "oi: stdlib: $(wc -l < "$LIB/order.txt") units, $(du -sh "$LIB" | cut -f1) of Lambda, in $LIB"
+}
+
+# ---- the other libraries (ocaml-libs4: unix, threads, str, compiler-libs) ----
+#
+# LIB_UNITS: each library's units in link order, "DIR-VARIABLE UNIT-BASE FLAGS INCLUDES" (INCLUDES: the other libraries' directory
+# variables its interfaces need, systhreads/Makefile's -I otherlibs/unix); compiler-libs' units are COMPLIB_UNITS
+LIB_UNITS="UNIXLIB unix -nolabels -
+UNIXLIB unixLabels -nolabels -
+THREADLIB thread - UNIXLIB
+THREADLIB event - UNIXLIB
+STRLIB str - -
+RELIB runtime_events - -
+DYNLIB dynlink_types - -
+DYNLIB dynlink_platform_intf - -
+DYNLIB dynlink_common - -
+DYNLIB dynlink - -"
+
+# libs_sources: the libraries' sources of the pinned tarball in their directories (UNIXLIB, THREADLIB, STRLIB, COMPLIB), as otherlibs'
+# Makefiles and ocamlcommon's take them: unix.ml is unix_unix.ml (the Unix implementation), config.ml config.fixed.ml (the bootstrap
+# configuration) and config.common.ml.in with the magic numbers of build-aux/ocaml_version.m4 (equal to the host's ocamlc -config, OT21 (b)),
+# parser.ml boot/menhir's with its MenhirLib renamed as the Makefile does, lexer.ml generated from parsing/lexer.mll by the native ocamllex
+# (bin/repr-ocaml ocamllex, OC186 (a): byte for byte the host's ocamllex's, bin/repr-ocaml ocamllex-check; OI_OCAMLLEX=host: the host's)
+libs_sources() {
+  rm -rf "$UNIXLIB" "$THREADLIB" "$STRLIB" "$RELIB" "$DYNLIB"; mkdir -p "$UNIXLIB" "$THREADLIB" "$STRLIB" "$RELIB" "$DYNLIB"
+  cp "$TOP/otherlibs/unix/unix.mli" "$TOP/otherlibs/unix/unixLabels.mli" "$TOP/otherlibs/unix/unixLabels.ml" "$UNIXLIB/"
+  cp "$TOP/otherlibs/unix/unix_unix.ml" "$UNIXLIB/unix.ml"
+  cp "$TOP/otherlibs/systhreads/thread.ml" "$TOP/otherlibs/systhreads/thread.mli" "$TOP/otherlibs/systhreads/event.ml" "$TOP/otherlibs/systhreads/event.mli" "$THREADLIB/"
+  cp "$TOP/otherlibs/str/str.ml" "$TOP/otherlibs/str/str.mli" "$STRLIB/"
+  cp "$TOP/otherlibs/runtime_events/runtime_events.ml" "$TOP/otherlibs/runtime_events/runtime_events.mli" "$RELIB/"
+  # Dynlink (OC220 (a)): dynlink_platform_intf.mli is its .ml, as the Makefile makes it; dynlink.ml Arbace's platform
+  cp "$TOP"/otherlibs/dynlink/dynlink_types.ml* "$TOP"/otherlibs/dynlink/dynlink_common.ml* "$TOP/otherlibs/dynlink/dynlink_platform_intf.ml" "$TOP/otherlibs/dynlink/dynlink.mli" "$DYNLIB/"
+  cp "$TOP/otherlibs/dynlink/dynlink_platform_intf.ml" "$DYNLIB/dynlink_platform_intf.mli"; cp "$root/test/ocaml/dynlink/dynlink.ml" "$DYNLIB/"
+  complib_sources
+}
+
+# the magic numbers' sed expressions, from build-aux/ocaml_version.m4 (MAGIC_NUMBER__PREFIX, the kind's letter, MAGIC_NUMBER__VERSION; the
+# clambda kinds of cmx and cmxa, as configure picks without flambda)
+magic_sed() {
+  local m4=$TOP/build-aux/ocaml_version.m4 pre ver k
+  pre=$(sed -n 's/^m4_define(\[MAGIC_NUMBER__PREFIX\], \[\(.*\)\])$/\1/p' "$m4")
+  ver=$(sed -n 's/^m4_define(\[MAGIC_NUMBER__VERSION\], \[\(.*\)\])$/\1/p' "$m4")
+  [ -n "$pre" ] && [ -n "$ver" ] || die "stdlib: the magic numbers of $m4"
+  for k in EXEC:X CMI:I CMO:O CMA:A CMX:Y CMXA:Z AST_IMPL:M AST_INTF:N CMXS:D CMT:T LINEAR:L; do
+    printf -- '-e s/@%s_MAGIC_NUMBER@/%s%s%s/ ' "${k%%:*}" "$pre" "${k#*:}" "$ver"
+  done
+}
+
+complib_sources() {
+  local U=$TOP/utils P=$TOP/parsing B=$TOP/boot/menhir m
+  rm -rf "$COMPLIB"; mkdir -p "$COMPLIB"
+  { cat "$U/config.fixed.ml"
+    sed -e '/@configure_input@/d' $(magic_sed) "$U/config.common.ml.in"
+  } > "$COMPLIB/config.ml"
+  # the generated parser (OT21 (b)): boot/menhir's (taken from the pinned tarball when the tree lacks it)
+  if [ ! -f "$B/parser.ml" ]; then
+    tar -xJf "$(cd "$root" && bin/repr-ocaml corpus fetch | sed -n 's/^ocaml-5.5.0: \(.*\) (sha256 ok).*/\1/p')" -C "$TOP" --strip-components=1 \
+      ocaml-5.5.0/boot/menhir/parser.ml ocaml-5.5.0/boot/menhir/parser.mli ocaml-5.5.0/boot/menhir/menhirLib.ml ocaml-5.5.0/boot/menhir/menhirLib.mli \
+      || die "stdlib: boot/menhir's parser from the tarball"
+  fi
+  for m in $COMPLIB_UNITS $COMPLIB_MLI_ONLY; do
+    case $m in
+      config) cp "$U/config.mli" "$COMPLIB/" ;;
+      camlinternalMenhirLib) cp "$B/menhirLib.ml" "$COMPLIB/$m.ml"; { echo '[@@@ocaml.warning "-67"]'; cat "$B/menhirLib.mli"; } > "$COMPLIB/$m.mli" ;;
+      parser) sed 's/MenhirLib/CamlinternalMenhirLib/g' "$B/parser.ml" > "$COMPLIB/parser.ml"; sed 's/MenhirLib/CamlinternalMenhirLib/g' "$B/parser.mli" > "$COMPLIB/parser.mli" ;;
+      # lexer.ml is ocamllex's output: the native ocamllex's by default (OC186 (a), no host tool), the host's with OI_OCAMLLEX=host;
+      # the two are the same bytes (bin/repr-ocaml ocamllex-check --host)
+      lexer) cp "$P/lexer.mli" "$COMPLIB/"
+        if [ "${OI_OCAMLLEX:-native}" = host ]; then ocamllex -q -o "$COMPLIB/lexer.ml" "$P/lexer.mll" || die "stdlib: ocamllex parsing/lexer.mll"
+        else "$root/bin/repr-ocaml" ocamllex -q -o "$COMPLIB/lexer.ml" "$P/lexer.mll" || die "stdlib: the native ocamllex on parsing/lexer.mll"; fi ;;
+      # (queue 529) lambda/runtimedef.ml as the Makefile makes it: runtime/gen_primitives.sh over runtime_BYTECODE_C_SOURCES (Unix's),
+      # then lambda/generate_runtimedef.sh over runtime/caml/fail.h and that list
+      runtimedef) cp "$TOP/lambda/runtimedef.mli" "$COMPLIB/"
+        local cs; cs=$(sed -n '/^runtime_COMMON_C_SOURCES = /,/^$/p;/^runtime_BYTECODE_ONLY_C_SOURCES = /,/^$/p' "$TOP/Makefile" | grep -v = | tr -d '\\' | sed 's/\$(UNIX_OR_WIN32)/unix/' | tr -s ' \n' '\n\n' | grep . | sed 's|^|runtime/|; s|$|.c|')
+        (cd "$TOP" && sh runtime/gen_primitives.sh "$COMPLIB/primitives" $cs) && sh "$TOP/lambda/generate_runtimedef.sh" "$TOP/runtime/caml/fail.h" "$COMPLIB/primitives" > "$COMPLIB/runtimedef.ml" \
+          || die "stdlib: lambda/runtimedef.ml" ;;
+      *) local sd; for sd in "$U" "$P" "$TOP/typing" "$TOP/file_formats" "$TOP/lambda" "$TOP/bytecomp" "$TOP/driver"; do
+           if [ -f "$sd/$m.mli" ]; then cp "$sd/$m.mli" "$COMPLIB/"; [ -f "$sd/$m.ml" ] && cp "$sd/$m.ml" "$COMPLIB/"; break; fi
+         done ;;
+    esac
+  done
+  return 0
+}
+
+# lib_dir VAR: the directory of a library's variable (UNIXLIB ...), "" for -
+lib_dir() { case $1 in -) ;; *) echo "${!1}" ;; esac; }
+
+# libs_ocamlc: the libraries compiled by ocamlc against the installed stdlib (as the programs are) and their Lambda dumped by ocdump (the
+# oracle's library, OI_STDLIB=ocamlc); their .cmi the ones the oracle's dumps type the programs against (-I DIR, inc_I)
+libs_ocamlc() {
+  libs_sources
+  local v m fl inc I
+  while read -r v m fl inc; do
+    [ "$fl" = - ] && fl=""; I=""; [ "$inc" != - ] && I="-I $(lib_dir "$inc")"
+    (cd "$(lib_dir "$v")" && ocamlc -w -a $fl $I -c "$m.mli" "$m.ml" \
+       && "$OCD" --mode lambda --simplify $fl $I -I . --prefix "$m" --file "$m.ml" "$m.ml" > "$(echo "${m:0:1}" | tr a-z A-Z)${m:1}.ae") \
+      || die "stdlib: the library unit $m.ml"
+  done <<< "$LIB_UNITS"
+  [ -f "$COMPLIB/lexer.ml" ] || die "stdlib: no ocamllex for parsing/lexer.mll"
+  (cd "$COMPLIB" && for m in $COMPLIB_UNITS; do
+     M="$(echo "${m:0:1}" | tr a-z A-Z)${m:1}"
+     # the interfaces the parser's units need first (parsetree.mli after asttypes and longident)
+     for x in $(complib_mli_first "$m"); do ocamlc -w -a -strict-sequence -I . -c "$x.mli" || exit 1; done
+     ocamlc -w -a -strict-sequence -I . -c "$m.mli" "$m.ml" && "$OCD" --mode lambda --simplify -I . --prefix "$m" --file "$m.ml" "$m.ml" > "$M.ae" || { echo "complib: $m" >&2; exit 1; }
+     if grep -q '^(ocaml/error' "$M.ae"; then head -c 400 "$M.ae" >&2; exit 1; fi
+   done) || die "stdlib: compiler-libs' utils/ and parsing/"
+}
+
+# libs_native: the libraries typed and translated by Arbace's typer against the native stdlib (each unit coerced to its .mli, --intf, the
+# -I directories its library's Makefile gives), no ocamlc and no ocdump; a unit the typer refuses is listed in DIR/failed.txt with its
+# error and its Lambda left out (a program that loads it is a typer note: oi_one's lib_missing), the rest built
+libs_native() {
+  libs_sources
+  local v m fl inc d nf incs log=$OI_DIR/libs-native.log tasks=$OI_DIR/libs-native.tasks
+  : > "$log"; : > "$tasks"
+  rm -f "$UNIXLIB/failed.txt" "$THREADLIB/failed.txt" "$STRLIB/failed.txt" "$RELIB/failed.txt" "$DYNLIB/failed.txt" "$COMPLIB/failed.txt"
+  while read -r v m fl inc; do
+    d=$(lib_dir "$v"); nf=-; [ "$fl" = -nolabels ] && nf=--nolabels
+    incs=$d; [ "$inc" != - ] && incs="$d:$(lib_dir "$inc")"
+    printf '%s %s %s %s\n' "$d" "$m" "$incs" "$nf" >> "$tasks"
+  done <<< "$LIB_UNITS"
+  for m in $COMPLIB_UNITS; do
+    if [ ! -f "$COMPLIB/$m.ml" ]; then echo "$m	no $m.ml (parsing/lexer.mll's ocamllex failed)" >> "$COMPLIB/failed.txt"; continue; fi
+    printf '%s %s %s -\n' "$COMPLIB" "$m" "$COMPLIB" >> "$tasks"
+  done
+  # the units are typed independently (each reads the others' interfaces, not their Lambda): OI_LIB_JOBS processes at once (default 3);
+  # a refusal is the typer's verdict (failed.txt), a unit not written (queue 539b: a full disk, a killed process) leaves the library
+  # incomplete: the build fails and its key is not written, so the next run builds it again
+  rm -f "$OI_DIR/libs-native.broken"
+  export -f lib_unit_native typer_ns typer_err_text arbace_exe native_dir die; export OI_DIR OI_STDLIB root
+  xargs -a "$tasks" -r -L 1 -P "${OI_LIB_JOBS:-3}" bash -c 'lib_unit_native "$1" "$2" "$3" "$4" || true' _
+  if [ -s "$OI_DIR/libs-native.broken" ]; then cat "$OI_DIR/libs-native.broken" >&2; die "stdlib: library units not written ($OI_DIR/libs-native.broken)"; fi
+  local ok bad; ok=$(grep -c ' built ' "$log" || true); bad=$(cat "$UNIXLIB/failed.txt" "$THREADLIB/failed.txt" "$STRLIB/failed.txt" "$RELIB/failed.txt" "$DYNLIB/failed.txt" "$COMPLIB/failed.txt" 2>&1 | grep -c '	' || true)
+  echo "oi: stdlib: the other libraries natively: $ok units built, $bad refused ($log; DIR/failed.txt)"
+}
+
+# lib_unit_native DIR BASE INCLUDES [--nolabels]: DIR/BASE.ml typed and translated natively into DIR/Base.ae, or listed in DIR/failed.txt
+lib_unit_native() {
+  local d=$1 m=$2 incs=$3 nf=${4:-} M t0
+  [ "$nf" = - ] && nf=""
+  M="$(echo "${m:0:1}" | tr a-z A-Z)${m:1}"; t0=$(date +%s)
+  # a unit the typer does not finish in OI_LIB_TIMEOUT seconds (default 240) is refused as one it rejects
+  if (cd "$d" && OI_TYPER_TIMEOUT=${OI_LIB_TIMEOUT:-240} typer_ns lambda --simplify --debug --intf --stdlib "$(native_dir)" --include "$incs" $nf --file "$m.ml" "$m.ml" > "$M.ae.new" 2> "$m.typer.err"); then
+    if [ -s "$d/$M.ae.new" ] && mv "$d/$M.ae.new" "$d/$M.ae"; then echo "$d/$M built $(( $(date +%s) - t0 )) s" >> "$OI_DIR/libs-native.log"; return 0; fi
+    echo "$d/$M: typed, but its Lambda not written" >> "$OI_DIR/libs-native.broken"; return 2
+  fi
+  rm -f "$d/$M.ae.new"
+  # (queue 539b) the host's failure, not the typer's verdict: the unit is not refused, the build is broken
+  if grep -qa 'No space left on device\|Cannot allocate memory\|Killed' "$d/$m.typer.err" 2>/dev/null || [ ! -s "$d/$m.typer.err" ]; then
+    echo "$d/$M: not written: $(typer_err_text "$d/$m.typer.err" 2>/dev/null)" >> "$OI_DIR/libs-native.broken"; return 2
+  fi
+  printf '%s\t%s\n' "$m" "$(typer_err_text "$d/$m.typer.err")" >> "$d/failed.txt"
+  echo "$d/$M FAIL $(( $(date +%s) - t0 )) s: $(typer_err_text "$d/$m.typer.err")" >> "$OI_DIR/libs-native.log"; return 1
+}
+
+# typer_err_text FILE: a typer error's message alone (Arbace's "Execution error (CLASS) at NS/FN (FILE:LINE)." and "Full report at: FILE"
+# left out), on one line, at most 200 bytes
+typer_err_text() {
+  grep -a -v '^\s*at \|^Full report at:\|^/.*\.edn$\|^$' "$1" | sed 's/^Execution error ([A-Za-z.]*) at [^ ]* ([^)]*)\.$//; s/^Execution error ([A-Za-z.]*) at [^ ]* ([^)]*)\. //' | tr '\n\t' '  ' | sed 's/^ *//; s/  */ /g; s/ *$//' | head -c 200
+}
+
+export -f typer_err_text
+
+# oracle_libs: the oracle's dumps against the native libraries' directories (OI_STDLIB native, need_tree): their interfaces' .cmi compiled by
+# ocamlc there (as oracle_testlib's testing.cmi), so ocdump types a program against the same interfaces the native library was made from
+oracle_libs() {
+  [ "$OI_STDLIB" = native ] || return 0
+  [ -f "$COMPLIB/.cmi-done" ] && return 0
+  [ -d "$UNIXLIB" ] || return 0
+  local v m fl inc I
+  while read -r v m fl inc; do
+    [ "$fl" = - ] && fl=""; I=""; [ "$inc" != - ] && I="-I $(lib_dir "$inc")"
+    (cd "$(lib_dir "$v")" && ocamlc -w -a $fl $I -c "$m.mli") || die "oracle: the library interface $m.mli"
+  done <<< "$LIB_UNITS"
+  (cd "$COMPLIB" && for m in $COMPLIB_UNITS; do
+     for x in $(complib_mli_first "$m"); do ocamlc -w -a -strict-sequence -I . -c "$x.mli" || exit 1; done
+     ocamlc -w -a -strict-sequence -I . -c "$m.mli" || exit 1
+   done) || die "oracle: compiler-libs' interfaces"
+  : > "$COMPLIB/.cmi-done"
+}
+
+# ---- the driver ----
+
+forms_key() {
+  if [ -n "${OI_GO_SRC:-}" ]; then
+    find "$OI_GO_SRC" -name '*.go' -not -name '*_test.go' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1
+  else
+    # the C API (go/arbace/oicapi) and ci's back end it loads the stubs into (go/arbace/ci, go/arbace/crt) are the driver's too
+    { find "$root/go/arbace/oi" "$root/go/arbace/oicapi" "$root/go/arbace/ci" "$root/go/arbace/crt" "$root/test/ocaml/oi" -type f | LC_ALL=C sort | xargs sha256sum
+      sha256sum "$root/go/arbace/oi.ae" "$root/go/arbace/oicapi.ae" "$root/go/arbace/ci.ae" "$root/go/arbace/crt.ae"; } | sha256sum | cut -d' ' -f1
+  fi
+}
+
+cmd_build() {
+  mkdir -p "$OI_DIR/bin"
+  local key; key=$(forms_key)
+  if [ -x "$EXE" ] && [ "$(cat "$OI_DIR/bin/key" 2>&1)" = "$key" ]; then return 0; fi
+  local mod=$OI_DIR/mod
+  rm -rf "$mod"; mkdir -p "$mod/oi/cmd/oi" "$mod/oicapi" "$mod/ci" "$mod/crt"
+  printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
+  if [ -n "${OI_GO_SRC:-}" ]; then
+    cp "$OI_GO_SRC"/oi/*.go "$mod/oi/"; rm -f "$mod"/oi/*_test.go
+    cp "$OI_GO_SRC"/oi/cmd/oi/*.go "$mod/oi/cmd/oi/"
+    for p in oicapi ci crt; do cp "$OI_GO_SRC/$p"/*.go "$mod/$p/"; rm -f "$mod/$p"/*_test.go; done
+  else
+    local exe; exe=$(arbace_exe)
+    ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/go/arbace/oi.ae" "$mod/oi" > "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print go/arbace/oi"; }
+    ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/test/ocaml/oi/cmd.ae" "$mod/oi/cmd/oi" >> "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print the driver"; }
+    local p
+    for p in oicapi ci crt; do
+      ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/go/arbace/$p.ae" "$mod/$p" >> "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print go/arbace/$p"; }
+    done
+  fi
+  mkdir -p "$mod/oi/testdata"; cp "$root/test/ocaml/oi/testdata/"* "$mod/oi/testdata/"
+  (cd "$mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" build -trimpath -o "$EXE" ./oi/cmd/oi) || die "go build"
+  echo "$key" > "$OI_DIR/bin/key"
+}
+
+# the package's own tests (its _test files' forms), go vet and go test on the printed package
+cmd_test() {
+  cmd_build
+  (cd "$OI_DIR/mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" vet ./oi/... && \
+    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi)
+}
+
+# dump OUT FILE.ml [FLAGS...]: FILE's Lambda as ocamlc would compile it with FLAGS
+dump() {
+  local out=$1 file=$2; shift 2
+  (cd "$(dirname "$file")" && "$OCD" --mode lambda --simplify "$@" --prefix "$(basename "$file" .ml)" --file "$(basename "$file")" "$(basename "$file")") > "$out"
+}
+
+cmd_run() {
+  [ $# -ge 1 ] || die "usage: bin/oi run FILE.ml [ARG...]"
+  local file=$1; shift
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_build
+  local d; d=$(mktemp -d "$OI_DIR/run.XXXXXX")
+  local u; u=$(basename "$file" .ml); u=$(echo "${u:0:1}" | tr a-z A-Z)${u:1}
+  dump "$d/$u.ae" "$(cd "$(dirname "$file")" && pwd)/$(basename "$file")" -I .
+  if grep -q '^(ocaml/error' "$d/$u.ae"; then cat "$d/$u.ae" >&2; rm -rf "$d"; exit 2; fi
+  local st=0
+  "$EXE" run "$LIB" "$d/$u.ae" -- "$@" || st=$?
+  rm -rf "$d"
+  exit $st
+}
+
+# depend (queue 478, DECISION 476-1 (a)): `ocamlc -depend ARGS` (or ocamldep's ARGS) run on oi in the current directory: the depend program
+# (test/ocaml/depend/ocamldep.ml, OCaml's driver/makedepend.ml on compiler-libs' units) typed natively once a library and source (kept in
+# .tmp/oi/depend by their key), run with the native library and the compiler-libs units it links (complib_need); its status oi's
+cmd_depend() {
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_build
+  local w=$OI_DIR/depend key
+  key=$({ native_key; sha256sum < "$root/test/ocaml/depend/ocamldep.ml"; } | sha256sum | cut -d' ' -f1)
+  if [ ! -f "$w/Ocamldep.ae" ] || [ "$(cat "$w/key" 2>/dev/null)" != "$key" ]; then
+    rm -rf "$w"; mkdir -p "$w"; cp "$root/test/ocaml/depend/ocamldep.ml" "$w/"
+    local why; why=$(NATIVE=1 oi_dump "$w" ocamldep "" complib) || { rm -f "$w/Ocamldep.ae"; die "depend: $why"; }
+    echo "$key" > "$w/key"
+  fi
+  local units; units=$(inc_units complib "$w/Ocamldep.ae" | tr '\n' ' ')
+  local miss; miss=$(lib_missing $units); [ -z "$miss" ] || die "depend: $miss"
+  # shellcheck disable=SC2086
+  exec "$EXE" run "$LIB" $units "$w/Ocamldep.ae" -- "$@"
+}
+
+# ocamldoc (queue 480, DECISION 478-2 (a)): bin/lib/oi/ocamldoc.bash (outside this script, so its edits leave native_key alone)
+. "$root/bin/lib/oi/ocamldoc.bash"
+# ocamltest's other tools on oi (queue 511): bin/lib/oi/tools.bash, header.awk's tool mode (@tool=NAME), outside this script as ocamldoc's
+. "$root/bin/lib/oi/tools.bash"
+# the run corpus and the selection (2026-11-24, ocaml-aot): bin/lib/oi/corpus.bash, outside this script as ocamldoc's
+. "$root/bin/lib/oi/corpus.bash"
+
+# the recorded session: test/ocaml/oi/session.ml through the toplevel, its output against the ocaml
+# toplevel's (test/ocaml/oi/session.ref, recorded by ocaml -noprompt -nopromptcont, the banner left out)
+cmd_repl_check() {
+  local out=$OI_DIR/session${1:+-native}.out
+  "$0" repl ${1:-} < "$root/test/ocaml/oi/session.ml" > "$out" 2>&1 || true
+  if cmp -s "$out" "$root/test/ocaml/oi/session.ref"; then
+    echo "oi: repl-check: $(grep -c ';;' "$root/test/ocaml/oi/session.ml") phrases, the output equal to the ocaml toplevel's"
+  else
+    diff "$root/test/ocaml/oi/session.ref" "$out" | head -40 || true; die "repl-check: the output differs from test/ocaml/oi/session.ref"
+  fi
+}
+
+cmd_repl() {
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_build
+  local w; w=$(mktemp -d "$OI_DIR/repl.XXXXXX")
+  local st=0 lib=$LIB phrase=$root/bin/lib/oi/phrase
+  # --native (T11, doc/ocaml/TYPER.md): each phrase typed and translated by Arbace's typer, run on the native library
+  if [ "${1:-}" = --native ]; then
+    lib=${OI_LIB_NATIVE:-$LIB}; phrase=$root/bin/lib/oi/phrase-native
+    [ -f "$lib/order.txt" ] || die "repl --native: no library $lib (bin/oi stdlib)"
+    export ARBACE_HOST_EXE=$(arbace_exe) OI_TYPER_STDLIB=$(native_dir)
+  fi
+  "$EXE" repl "$lib" "$w" "$phrase" || st=$?
+  rm -rf "$w"
+  exit $st
+}
+
+# ---- the corpus ----
+
+# cmd_corpus (the run corpus, .tmp/oi/corpus.tsv): bin/lib/oi/corpus.bash, outside this script as ocamldoc's
+opts() {
+  # TY24 (a) (doc/ocaml/TYPER.md): the path bin/oi check takes without --native or --ocdump, OI_CHECK_DEFAULT: native (the
+  # switch made on ocaml-90, 2026-11-07; the night's whole-corpus record before it reaches next), ocdump the oracle's path
+  ONLY=""; ONLY_LIST=""; RECORD=0; AOT=0; LEVEL=light; NATIVE=0
+  case ${OI_CHECK_DEFAULT:-native} in native) NATIVE=1 ;; ocdump) ;; *) die "OI_CHECK_DEFAULT is native or ocdump" ;; esac
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --jobs) JOBS=$2; OPT_JOBS=$2; shift 2 ;;
+      --only) ONLY=$2; shift 2 ;;
+      # O8: the programs of a list file (one id a line, # comments): the gate's essential subsets and GT8.4's rotation (its absolute path:
+      # the typer's runs read it from the programs' directories)
+      --only-list) ONLY_LIST=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); ONLY="(list $2)"; [ -f "$ONLY_LIST" ] || die "--only-list: no file $2"; shift 2 ;;
+      --native) NATIVE=1; shift ;;
+      --ocdump) NATIVE=0; shift ;;
+      --record) RECORD=1; shift ;;
+      --aot) AOT=1; shift ;;
+      # the AOT level (OT8 (a)): light (the Java forms interpreted on stage 0, OC87) or compiled (j2g and bin/build-go, OC93 (a))
+      --level) LEVEL=$2; case $2 in light|compiled) ;; *) die "--level light|compiled" ;; esac; shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+}
+
+# select_from, selected: bin/lib/oi/corpus.bash
+# need_selection FILE: a selection (--only, --only-list) whose rows in FILE are none is an error, not a check of nothing (queue 539b:
+# --only's ERE is matched from an id's start, ^[^TAB]*(RE), so an anchored '^...$' took nothing and the check passed on 0 programs)
+need_selection() {
+  [ -s "$1" ] && return 0
+  { [ -z "${ONLY:-}" ] && [ -z "${ONLY_LIST:-}" ]; } && return 0
+  die "the selection (${ONLY_LIST:+--only-list $ONLY_LIST}${ONLY_LIST:-${ONLY:+--only $ONLY}}) takes no program of the corpus (--only's ERE is matched as ^[^TAB]*(RE))"
+}
+
+# ref_one ID FLAGS INCS ARGS ENV: compile and run the original with ocamlc and ocamlopt
+ref_one() {
+  local id=$1 flags=$2 incs=$3 args=$4 env=$5
+  local d=$OI_DIR/ref/$id src; src=$(test_src "$id")
+  rm -rf "$d"; mkdir -p "$d"
+  cp "$src" "$d/"
+  local base; base=$(basename "$id")
+  local line=""
+  for c in ocamlc ocamlopt; do
+    local ext=byte cst=0 st=0 extra
+    [ $c = ocamlopt ] && ext=opt
+    # each compiler's program built and run in a directory of its own: a test's files (realpath's test_dir, append's file) left by one
+    # run are not the other's (OT9's fixes)
+    local r=$d/$ext; mkdir -p "$r"; cp "$src" "$r/"
+    mll_gen "$r" "$base" > "$d/$c.log" || { line="$line	compile-error	-	0"; continue; }
+    extra=$(inc_ref $c "$incs" "$r")
+    (cd "$r" && $c -w -a $flags $extra "$base.ml" -o "$base.$ext") > "$d/$c.log" 2>&1 || cst=$?
+    if [ $cst != 0 ]; then line="$line	compile-error	-	0"; continue; fi
+    case " $env " in
+      *" @hook=run "*) prog_script "$r/program" "$r/$base.$ext" $args; hook_run "$id" "$r" "$d/$ext.out" "$env" timeout "$TIMEOUT" || st=$? ;;
+      *) (cd "$r" && run_redirected "$env" "$d/$ext.out" timeout "$TIMEOUT" "./$base.$ext" $args) || st=$? ;;
+    esac
+    case " $env " in *" @check=check-program-output "*) hook_check "$id" "$r" "$d/$ext.out" "$env" ;; esac
+    line="$line	$st	$(sha256sum < "$d/$ext.out" | cut -d' ' -f1)	$(wc -c < "$d/$ext.out")"
+  done
+  local same=false
+  [ -f "$TESTS/$id.reference" ] && cmp -s "$d/byte.out" "$TESTS/$id.reference" && same=true
+  printf '%s%s\t%s\n' "$id" "$line" "$same"
+}
+
+cmd_record_ref() {
+  opts "$@"; cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_corpus > "$OI_DIR/corpus.log"; need_tree
+  export -f ref_one; export OI_DIR TESTS TESTLIB UNIXLIB TIMEOUT
+  local out=$OI_DIR/ref.tsv
+  # (a test that builds a helper program, header.awk's helper mode, has no reference run: ref_one builds the test's program alone, and
+  # its own verdict judges it)
+  selected | awk -F'\t' '$2 == "run" && $6 !~ /@helper=/ { printf "%s%c%s%c%s%c%s%c%s%c", $1, 0, $3, 0, $4, 0, $5, 0, $6, 0 }' | xargs -0 -r -n 5 -P "$JOBS" bash -c 'ref_one "$@"' _ > "$out.new"
+  LC_ALL=C sort "$out.new" > "$out"; rm -f "$out.new"
+  "$(arbace_exe)" "$root/test/ocaml/oi_check.ae" "record-ref${ONLY:+-only}" "$out" "$OI_DIR/corpus.tsv" "$REFS"
+}
+
+# oi_one ID FLAGS INCS ARGS ENV: dump and run on oi; "ID<TAB>STATUS<TAB>SHA<TAB>BYTES<TAB>SECONDS<TAB>NOTE"
+# oi_dump D BASE FLAGS INCS: BASE.ml (in D) dumped as Lambda into D/U.ae (U the module's name), by the native typer (NATIVE=1) or
+# ocdump; status 0, else 1 with the row's reason (dump: ...) on the standard output
+oi_dump() {
+  local d=$1 base=$2 flags=$3 incs=$4 own=${5:-}
+  local u; u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}
+  local I; I=$(inc_I "$incs")
+  if [ "${NATIVE:-0}" = 1 ]; then
+    # T11 (doc/ocaml/TYPER.md): typed and translated by Arbace's typer, no ocamlc; the flags it does not model are a note of the row
+    local nf="" f
+    for f in $flags; do
+      case $f in
+        -nolabels) nf="$nf --nolabels" ;;
+        -unsafe) nf="$nf --unsafe" ;;
+        -safer-matching) nf="$nf --safer-matching" ;;
+        # -g (OC217 (a)): the debugging events a bytecode backtrace reads, in the Lambda oi runs
+        -g) nf="$nf --debug" ;;
+        # the format parser's legacy behaviour (Clflags.strict_formats false) is the port's only one (typer/fmt.ae)
+        -no-strict-formats) ;;
+        *) echo "dump: typer: flag $f not modelled"; return 1 ;;
+      esac
+    done
+    # the program's libraries (ocaml-libs4's unix, threads, str, compiler-libs and the testsuite's testing) by their sources' interfaces
+    local inc=""; [ -n "$incs" ] && inc="--include $(inc_dirs "$incs")"
+    # (queue 523) the test's own units typed before it (OWN, its directory: their .cmi.ae files)
+    [ -n "$own" ] && { if [ -n "$inc" ]; then inc="$inc:$own"; else inc="--include $own"; fi; }
+    if ! (cd "$d" && typer_ns lambda --simplify --stdlib "$(native_dir)" $inc $nf --file "$base.ml" "$base.ml" > "$u.ae" 2> "typer-$base.err"); then
+      # the error's message alone: Arbace's "Execution error (CLASS) at NS/FN (FILE:LINE)." and "Full report at: FILE" left out
+      echo "dump: typer: $(typer_err_text "$d/typer-$base.err")"; return 1
+    fi
+  else
+    (cd "$d" && "$OCD" --mode lambda --simplify $flags $I --prefix "$base" --file "$base.ml" "$base.ml" > "$u.ae")
+  fi
+  if grep -q '^(ocaml/error' "$d/$u.ae"; then
+    echo "dump: $(head -c 200 "$d/$u.ae" | tr '\n\t' '  ')"; return 1
+  fi
+  return 0
+}
+
+# oi_helper ID D NAME:FILE,... FLAGS INCS (OC201 (a), doc/ocaml/OCAML-SURVEY.md "As built: OC199-OC201"): a helper program the test's
+# header builds (header.awk's helper mode), written into the run's directory D as the executable NAME the test runs: C files alone, a C
+# program, read and linked by ci (test/ocaml/capi/cnodes.ae --program, Arbace's own C target, as the C stubs are) and run by oi's driver
+# (oi cmain: ci with the process's getpid and kill the host's, go/arbace/oicapi's RunMain; tools/cirun's crt refuses a kill of another pid);
+# C files and one .ml, an OCaml program dumped as the test's program is and run by oi with its C stubs on ci (OI_CSTUBS). Status 0, else
+# 1 with the row's reason on the standard output
+oi_helper() {
+  local id=$1 d=$2 spec=$3 flags=$4 incs=$5
+  local name=${spec%%:*} files f cs="" ml="" nodes src; src=$(dirname "$TESTS/$id")
+  files=$(echo "${spec#*:}" | tr ',' ' ')
+  for f in $files; do case $f in *.c) cs="$cs${cs:+,}$f" ;; *.ml) ml=${f%.ml} ;; esac; done
+  if [ -z "$ml" ]; then
+    nodes=$(cstubs_nodes "$src" "$cs" --program 2> "$d/helper-$name.err") \
+      || { echo "helper: $name: $(grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/helper-$name.err" | tail -1 | head -c 200 | tr '\t' ' ')"; return 1; }
+    printf '#!/bin/sh\nexec %q cmain %q "$@"\n' "$EXE" "$nodes" > "$d/$name"
+  else
+    cp "$src/$ml.ml" "$d/"
+    local why; why=$(oi_dump "$d" "$ml" "$flags" "$incs") || { echo "helper: $name: $why"; return 1; }
+    local u; u=$(echo "${ml:0:1}" | tr a-z A-Z)${ml:1}
+    local units; units=$(inc_units "$incs" "$d/$u.ae" | tr '\n' ' ')
+    local miss; miss=$(lib_missing $units)
+    [ -z "$miss" ] || { echo "helper: $name: dump: typer: $miss"; return 1; }
+    # (an OCaml helper of no C file, OC204 (a): no stubs)
+    nodes=""
+    if [ -n "$cs" ]; then
+      nodes=$(cstubs_nodes "$src" "$cs" 2> "$d/helper-$name.err") \
+        || { echo "helper: $name: cstubs: $(grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/helper-$name.err" | tail -1 | head -c 200 | tr '\t' ' ')"; return 1; }
+    fi
+    local lib=$LIB; [ "${NATIVE:-0}" = 1 ] && lib=${LIB_NATIVE:-$LIB}
+    { printf '#!/bin/sh\n'; [ -z "$nodes" ] || printf 'OI_CSTUBS=%q; export OI_CSTUBS\n' "$nodes"; printf 'exec %q run %q' "$EXE" "$lib"
+      for f in $units; do printf ' %q' "$f"; done
+      printf ' %q -- "$@"\n' "$d/$u.ae"; } > "$d/$name"
+  fi
+  chmod +x "$d/$name"
+}
+export -f oi_dump oi_helper
+
+# oi_depend_prog ID D COPY (queue 478, DECISION 476-1 (a); header.awk's depend mode): the test's readonly files and subdirectories (COPY,
+# comma-separated) copied into the run's directory D, and the depend program (test/ocaml/depend/ocamldep.ml: OCaml's driver/makedepend.ml
+# as `ocamlc -depend` runs it, on compiler-libs' units) dumped as a program of the row's path is (oi_dump: natively, or by ocdump on the
+# oracle's path) in D/_depend, its Lambda the row's program D/U.ae (U the test's unit: the dump names its own, Ocamldep). Status 0, else 1
+# with the row's reason
+oi_depend_prog() {
+  local id=$1 d=$2 copy=$3 src f u why
+  src=$(dirname "$TESTS/$id"); u=$(basename "$id"); u=$(echo "${u:0:1}" | tr a-z A-Z)${u:1}
+  for f in $(echo "$copy" | tr ',' ' '); do cp -r "$src/$f" "$d/"; done
+  mkdir -p "$d/_depend"; cp "$root/test/ocaml/depend/ocamldep.ml" "$d/_depend/"
+  why=$(oi_dump "$d/_depend" ocamldep "" complib) || { echo "depend: $why"; return 1; }
+  mv "$d/_depend/Ocamldep.ae" "$d/$u.ae"
+}
+export -f oi_depend_prog
+
+# oi_dynlink ID D FLAGS INCS STEPS MAIN COPY (OC220 (a)'s loader, doc/ocaml/OCAML-SURVEY.md "As built: OC220's loader"; header.awk's dynlink
+# mode): the test's readonly files and subdirectories (COPY) copied into the run's directory D, then its ocamlc steps (STEPS, DIR/FILE in
+# order): each .ml typed and translated natively in its directory (the earlier units' interfaces there: its .mli, coerced to it, else the
+# signature as data, --cmi-out), its interface imports beside it (--imports-out), and its .cmo written as test/ocaml/dynlink/dynlink.ml's
+# loader reads a plugin (OI-CMO 1, the imports, the Lambda); an .mli is read by the units that need it. MAIN, the main program's units
+# (DIR/UNIT), linked as ocamlc's link step takes them: their imports into D/dynlink.imports (OI_DYNLINK_IMPORTS, the executable's CRC
+# table), their Lambda files but the last's (the test's own, oi_one's) printed, one a line. Status 0, else 1 with the row's reason
+# oi_mods ID D FLAGS INCS FILE,... (queue 523): the test's own OCaml units (header.awk's @mods), each typed natively in D in their order,
+# its interface written for the units after it and the program (--cmi-out), the next typed against D; their Lambda files on the standard
+# output, space-separated, in that order. Status 1 with the row's reason on the standard output
+oi_mods() {
+  local id=$1 d=$2 flags=$3 incs=$4 mods=$5 src f b U nf="" extra inc out=""
+  src=$(dirname "$TESTS/$id")
+  [ "${NATIVE:-0}" = 1 ] || { echo "modules: the test's own units on the native path alone"; return 1; }
+  for f in $flags; do
+    case $f in -nolabels) nf="$nf --nolabels" ;; -unsafe) nf="$nf --unsafe" ;; -safer-matching) nf="$nf --safer-matching" ;; -g) nf="$nf --debug" ;; -no-strict-formats) ;;
+      *) echo "dump: typer: flag $f not modelled"; return 1 ;; esac
+  done
+  for f in $(echo "$mods" | tr ',' ' '); do
+    b=${f%.ml}; U=$(echo "${b:0:1}" | tr a-z A-Z)${b:1}
+    cp "$src/$f" "$d/"; [ -f "$src/$b.mli" ] && cp "$src/$b.mli" "$d/"
+    inc="$d"; [ -n "$incs" ] && inc="$inc:$(inc_dirs "$incs")"
+    if [ -f "$d/$b.mli" ]; then extra=--intf; else extra="--cmi-out $d/$b.cmi.ae"; fi
+    if ! (cd "$d" && typer_ns lambda --simplify --stdlib "$(native_dir)" --include "$inc" $nf $extra --file "$f" "$f" > "$U.ae" 2> "typer-$b.err"); then
+      echo "dump: typer $f: $(typer_err_text "$d/typer-$b.err")"; return 1
+    fi
+    if grep -q '^(ocaml/error' "$d/$U.ae"; then echo "dump: $f: $(head -c 200 "$d/$U.ae" | tr '\n\t' '  ')"; return 1; fi
+    out="$out $d/$U.ae"
+  done
+  echo "${out# }"
+}
+export -f oi_mods
+
+oi_dynlink() {
+  local id=$1 d=$2 flags=$3 incs=$4 steps=$5 main=$6 copy=$7 dlls=${8:-} cmas=${9:-} src f dir file b U nf="" extra inc e n u
+  src=$(dirname "$TESTS/$id")
+  [ "${NATIVE:-0}" = 1 ] || { echo "dynlink: plugins on the native path alone"; return 1; }
+  for f in $flags; do
+    case $f in -nolabels) nf="$nf --nolabels" ;; -unsafe) nf="$nf --unsafe" ;; -safer-matching) nf="$nf --safer-matching" ;; -g) nf="$nf --debug" ;; -no-strict-formats) ;;
+      *) echo "dump: typer: flag $f not modelled"; return 1 ;; esac
+  done
+  for f in $(echo "$copy" | tr ',' ' '); do cp -r "$src/$f" "$d/"; done
+  for f in $(echo "$steps" | tr ',' ' '); do
+    case $f in *.mli) continue ;; esac
+    dir=$(dirname "$f"); file=$(basename "$f"); b=${file%.ml}; U=$(echo "${b:0:1}" | tr a-z A-Z)${b:1}
+    inc="$d/$dir"; [ -n "$incs" ] && inc="$inc:$(inc_dirs "$incs")"
+    if [ -f "$d/$dir/$b.mli" ]; then extra=--intf; else extra="--cmi-out $d/$dir/$b.cmi.ae"; fi
+    if ! (cd "$d/$dir" && typer_ns lambda --simplify --stdlib "$(native_dir)" --include "$inc" $nf $extra --imports-out "$b.imports" --file "$file" "$file" > "$U.ae" 2> "typer-$b.err"); then
+      echo "dump: typer $f: $(typer_err_text "$d/$dir/typer-$b.err")"; return 1
+    fi
+    if grep -q '^(ocaml/error' "$d/$dir/$U.ae"; then echo "dump: $f: $(head -c 200 "$d/$dir/$U.ae" | tr '\n\t' '  ')"; return 1; fi
+    { echo "OI-CMO 1"; sed 's/^/import /' "$d/$dir/$b.imports"; echo lambda; cat "$d/$dir/$U.ae"; } > "$d/$dir/$b.cmo"
+  done
+  # (queue 576) ocamlmklib's libraries (DLLS NAME:C+C,..., CMAS NAME:UNIT+UNIT,...): dllNAME.so the line "OI-DLL 1" and its C files (their
+  # stubs the run's, OI_CSTUBS), NAME.cma the line "OI-CMA 1", its dllib -lNAME as ocamlmklib records it, then each unit's .cmo
+  # ("unit LENGTH" and the text), as test/ocaml/dynlink/dynlink.ml's loader reads a library
+  for e in $(echo "$dlls" | tr ',' ' '); do
+    n=${e%%:*}; { echo "OI-DLL 1"; for f in $(echo "${e#*:}" | tr '+' ' '); do echo "c $f"; done; } > "$d/dll$n.so"
+  done
+  for e in $(echo "$cmas" | tr ',' ' '); do
+    n=${e%%:*}
+    { echo "OI-CMA 1"; echo "dllib -l$n"
+      for u in $(echo "${e#*:}" | tr '+' ' '); do
+        [ -f "$d/$u.cmo" ] || { echo "dynlink: $n.cma's unit $u was not compiled"; return 1; }
+        echo "unit $(wc -c < "$d/$u.cmo")"; cat "$d/$u.cmo"
+      done; } > "$d/$n.cma" || { echo "dynlink: $n.cma's unit was not compiled"; return 1; }
+  done
+  : > "$d/dynlink.imports"
+  local ms; ms=$(echo "$main" | tr ',' ' '); local last=${ms##* } m
+  for m in $ms; do
+    dir=$(dirname "$m"); b=$(basename "$m"); U=$(echo "${b:0:1}" | tr a-z A-Z)${b:1}
+    [ -f "$d/$dir/$U.ae" ] || { echo "dynlink: the main program's unit $m was not compiled"; return 1; }
+    cat "$d/$dir/$b.imports" >> "$d/dynlink.imports"
+    [ "$m" = "$last" ] || echo "$d/$dir/$U.ae"
+  done
+}
+export -f oi_dynlink typer_err_text
+
+oi_one() {
+  local id=$1 flags=$2 incs=$3 args=$4 env=$5
+  # (2026-11-24, the user: per-row CPU caps as Haskell's HES97 (a)) a program of test/ocaml/oi-cpu-caps.tsv runs under its own CPU limit,
+  # about 1.5 times the CPU it took measured alone, when that is above TIMEOUT; oi_wall, oi_status and oi_limit_kill read the local TIMEOUT
+  local cap; cap=$(awk -F'\t' -v id="$id" -v t="$TIMEOUT" '!/^#/ && $1 == id && $2 + 0 > t { t = $2 + 0 } END { print t }' "$root/test/ocaml/oi-cpu-caps.tsv")
+  local TIMEOUT=$cap
+  local d=${RUN_DIR:-$OI_DIR/run}/$id src; src=$(test_src "$id")
+  rm -rf "$d"; mkdir -p "$d"
+  local base; base=$(basename "$id")
+  local u; u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}
+  local units=""
+  cp "$src" "$d/"
+  local why; why=$(mll_gen "$d" "$base") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$why"; return; }
+  # a test that builds plugins (header.awk's dynlink mode, OC220 (a)'s loader): its units built by its ocamlc steps, the main program's
+  # before the test's own
+  local dyn="" dynmain="" dyncopy="" dyndll="" dyncma="" dynruns="" mains="" kv
+  for kv in $env; do case $kv in @dyn=*) dyn=${kv#@dyn=} ;; @dynmain=*) dynmain=${kv#@dynmain=} ;; @dyncopy=*) dyncopy=${kv#@dyncopy=} ;;
+    @dyndll=*) dyndll=${kv#@dyndll=} ;; @dyncma=*) dyncma=${kv#@dyncma=} ;; @dynruns=*) dynruns=${kv#@dynruns=} ;; esac; done
+  if [ -n "$dyn" ]; then
+    mains=$(oi_dynlink "$id" "$d" "$flags" "$incs" "$dyn" "$dynmain" "$dyncopy" "$dyndll" "$dyncma") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$mains"; return; }
+    mains=$(echo "$mains" | tr '\n' ' ')
+    env="$env OI_DYNLINK_IMPORTS=$d/dynlink.imports"
+  elif [ -n "$(depend_of "$env")" ]; then
+    # (header.awk's depend mode, queue 478: the row's program is the depend program, the test's files its input)
+    why=$(oi_depend_prog "$id" "$d" "$dyncopy") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$why"; return; }
+  elif [ -n "$(ocamldoc_of "$env")" ]; then
+    # (header.awk's ocamldoc mode, queue 480: the row's program is ocamldoc's, the test's file and plugins its input)
+    args=$(oi_ocamldoc_prog "$id" "$d" "$(plugins_of "$env")") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$args"; return; }
+    env="$env OI_DYNLINK_IMPORTS=$ODOC/main.imports"
+  elif [ -n "$(tool_of "$env")" ]; then
+    # (header.awk's tool mode, queue 511: the row's program is the tool's (bin/lib/oi/tools.bash), the test's files its input)
+    why=$(oi_tool_prog "$(tool_of "$env")" "$id" "$d" "$dyncopy" "$env") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$why"; return; }
+    # (queue 529) a tool's own units (the toplevel's: oi_tool_prog writes D/tool.units, one a line, in link order) before its program
+    [ -f "$d/tool.units" ] && mains="$(tr '\n' ' ' < "$d/tool.units")"
+  else
+    # (queue 523) the test's own OCaml units (header.awk's @mods=FILE,...: modules beside C stubs), typed in their order before the program
+    local mods="" own=""
+    for kv in $env; do case $kv in @mods=*) mods=${kv#@mods=} ;; esac; done
+    if [ -n "$mods" ]; then
+      own=$(oi_mods "$id" "$d" "$flags" "$incs" "$mods") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$own"; return; }
+      mains="$own "; own=$d
+    fi
+    why=$(oi_dump "$d" "$base" "$flags" "$incs" "$own") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$why"; return; }
+  fi
+  if [ -n "$(ocamldoc_of "$env")" ]; then units="$(tr '\n' ' ' < "$ODOC/units.txt")"
+  else units="$(inc_units "$incs" "$d/$u.ae" | tr '\n' ' ')$mains"; fi
+  local miss; miss=$(lib_missing $units)
+  if [ -n "$miss" ]; then printf '%s\t-\t-\t0\t0\tdump: typer: %s\n' "$id" "$miss"; return; fi
+  # the program's own C stubs: their node program built by ci (cached by the sources' key), loaded by oi beside the program; the helper
+  # programs its header builds (OC201 (a)), the runs beyond the first, the run hook (header.awk's helper mode)
+  local cs="" kv hk="" ck="" runs="" hs=()
+  for kv in $env; do case $kv in @cstubs=*) cs=${kv#@cstubs=} ;; @helper=*) hs+=("${kv#@helper=}") ;; @runs=*) runs=${kv#@runs=} ;; @hook=*) hk=${kv#@hook=} ;; @check=*) ck=${kv#@check=} ;; esac; done
+  if [ -n "$cs" ]; then
+    local nodes
+    if ! nodes=$(cstubs_nodes "$(dirname "$TESTS/$id")" "$cs" 2> "$d/cnodes.err"); then
+      printf '%s\t-\t-\t0\t0\tcstubs: %s\n' "$id" "$(grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/cnodes.err" | tail -1 | head -c 200 | tr '\t' ' ')"; return
+    fi
+    env="$env OI_CSTUBS=$nodes"
+  fi
+  local h
+  for h in "${hs[@]}"; do
+    why=$(oi_helper "$id" "$d" "$h" "$flags" "$incs") || { printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$why"; return; }
+  done
+  local st=0 t0 t1
+  t0=$(date +%s.%N); times > "$d/cpu0"
+  local lib=$LIB; [ "${NATIVE:-0}" = 1 ] && lib=${LIB_NATIVE:-$LIB}
+  local rs; rs=$(runscript_of "$env")
+  if [ -n "$hk" ]; then
+    # ocamltest's hook TEST.run in place of the run action (hook_run; OC203 (a)): its program oi on the dump
+    prog_script "$d/program" "$EXE" run "$lib" $units "$d/$u.ae" -- $args
+    hook_run "$id" "$d" "$d/oi.out" "$env" limited_cpu "$TIMEOUT" "$(oi_wall)" || st=$?
+  elif [ -n "$rs" ]; then
+    # header.awk's complete-exe mode (queue 528): the test's script runs ./NAME, oi on the dump (bin/lib/oi/tools.bash's runscript_of)
+    prog_script "$d/${rs#*:}" "$EXE" run "$lib" $units "$d/$u.ae" -- $args
+    (cd "$d" && run_redirected "$env" "$d/oi.out" limited_cpu "$TIMEOUT" "$(oi_wall)" sh "$(dirname "$TESTS/$id")/${rs%%:*}") || st=$?
+  else
+    (cd "$d" && run_redirected "$env" "$d/oi.out" limited_cpu "$TIMEOUT" "$(oi_wall)" "$EXE" run "$lib" $units "$u.ae" -- $args) || st=$?
+  fi
+  # the runs beyond the first (cloexec's arguments execv, then create_process), each judged against the same verdict as the first
+  # (ocamltest's check-program-output after each run): the row is the first run whose status or output differs from the first's, else the first
+  local r i=1 rst
+  for r in $(echo "$runs" | tr ',' ' '); do
+    i=$((i + 1)); rst=0
+    if [ -n "$hk" ]; then
+      prog_script "$d/program" "$EXE" run "$lib" $units "$d/$u.ae" -- $r
+      hook_run "$id" "$d" "$d/oi.out.$i" "$env" limited_cpu "$TIMEOUT" "$(oi_wall)" || rst=$?
+    else
+      (cd "$d" && run_redirected "$env" "$d/oi.out.$i" limited_cpu "$TIMEOUT" "$(oi_wall)" "$EXE" run "$lib" $units "$u.ae" -- $r) || rst=$?
+    fi
+    if [ "$rst" != "$st" ] || ! cmp -s "$d/oi.out" "$d/oi.out.$i"; then
+      mv "$d/oi.out" "$d/oi.out.1"; cp "$d/oi.out.$i" "$d/oi.out"; st=$rst; break
+    fi
+  done
+  # (queue 576, header.awk's dynlink mode) the further programs the test links of its units and ocamlmklib's libraries (@dynruns=
+  # REF:ITEM+ITEM,...: a unit, or NAME.cma its units, -linkall), each run once and judged against its own reference REF.reference as
+  # ocamltest's check-program-output judges it; the first that differs (status not 0, or its output not the reference) is the row's
+  local dr ditem dfiles dn=0 dnote="" dst U2 dref
+  for dr in $(echo "$dynruns" | tr ',' ' '); do
+    dn=$((dn + 1)); dref=${dr%%:*}; dfiles=""
+    for ditem in $(echo "${dr#*:}" | tr '+' ' '); do
+      case $ditem in
+        *.cma) local ce cu; for ce in $(echo "$dyncma" | tr ',' ' '); do [ "${ce%%:*}" = "${ditem%.cma}" ] || continue
+                 for cu in $(echo "${ce#*:}" | tr '+' ' '); do dfiles="$dfiles $(echo "${cu:0:1}" | tr a-z A-Z)${cu:1}.ae"; done; done ;;
+        *) dfiles="$dfiles $(echo "${ditem:0:1}" | tr a-z A-Z)${ditem:1}.ae" ;;
+      esac
+    done
+    dst=0
+    (cd "$d" && run_redirected "$env" "$d/oi.out.$dref" limited_cpu "$TIMEOUT" "$(oi_wall)" "$EXE" run "$lib" $(inc_units "$incs" | tr '\n' ' ') $dfiles --) || dst=$?
+    if [ "$dst" != 0 ] || ! cmp -s "$d/oi.out.$dref" "$(dirname "$TESTS/$id")/$dref.reference"; then
+      mv "$d/oi.out" "$d/oi.out.main"; cp "$d/oi.out.$dref" "$d/oi.out"; st=$dst
+      dnote="the program $dref (run $((dn + 1))) differs from $dref.reference"; break
+    fi
+  done
+  t1=$(date +%s.%N); times > "$d/cpu1"
+  [ -z "$(ocamldoc_of "$env")" ] || ocamldoc_output "$id" "$d" "$d/oi.out"
+  [ -z "$(tool_of "$env")" ] || tool_output "$(tool_of "$env")" "$id" "$d" "$d/oi.out"
+  local note=""
+  note=$(cat "$d/oi.out" ${hk:+"$d/oi.out.hook"} | grep -a -m1 -o 'oi: .*' | head -c 300 | tr '\t' ' ' || true)
+  [ -n "$note" ] || note=$(hook_note "$d")
+  # the check hook in place of the comparison with the reference (OC203 (a)): the row's output its verdict
+  [ -z "$ck" ] || hook_check "$id" "$d" "$d/oi.out" "$env"
+  local cpu; cpu=$(oi_cpu_secs "$d/cpu0" "$d/cpu1")
+  oi_limit_kill "$st" "$cpu" "$(echo "$t1 - $t0" | bc)" && note="timeout ${TIMEOUT}s"
+  st=$(oi_status "$st" "$cpu")
+  [ "$i" -gt 1 ] && [ -f "$d/oi.out.1" ] && note="run $i (arguments $r) differs from run 1${note:+; $note}"
+  [ -z "$dnote" ] || note="$dnote${note:+; $note}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$d/oi.out" | cut -d' ' -f1)" "$(wc -c < "$d/oi.out")" "$(echo "$t1 - $t0" | bc)" "$note"
+  # keep the outputs that differ, drop the dumps (large)
+  rm -f "$d"/*.ae
+}
+
+# the key of an oi run: the driver's forms and the stdlib's (which holds ocdump's and this script's), so a check.tsv written
+# by another oi is not read as the current one's (the AOT levels' OI column, review 008's finding 1)
+# plus every other input of a row (re-review 030's finding 3): the limits (OI_TIMEOUT, OI_GOMEMLIMIT, OI_GOMAXPROCS), the library bin/lib/oi/
+# (suite.bash runs the suite's rows), bin/lib/limit.bash, the opam pins (re-review 042's finding 4) and the corpus file CORPUS (each program's flags, arguments and environment)
+oi_key() {
+  local f s p l c
+  f=$(forms_key) || { echo "oi: key: the driver's forms cannot be hashed" >&2; return 1; }
+  # the native path's rows: the library's and the typer's key (native_key), no ocdump; the oracle's: ocdump's and its library's
+  if [ "${NATIVE:-0}" = 1 ]; then s="native $(native_key)" || return 1; else s=$(stdlib_key) || return 1; fi
+  # the opam pins only for the suite's corpus (the program corpus reads no opam tree: a pin bump must not rerun its 309 rows)
+  p=""
+  if [ "$1" = "$S/corpus.tsv" ]; then
+    p=$(cat "$OPAM_PINS") || { echo "oi: key: the opam pins $OPAM_PINS cannot be read (bin/repr-ocaml corpus fetch)" >&2; return 1; }
+  fi
+  l=$(sha256sum "$root"/bin/lib/oi/* "$root/bin/lib/limit.bash" "$root/test/ocaml/oi-cpu-caps.tsv") || { echo "oi: key: bin/lib cannot be hashed" >&2; return 1; }
+  c=$(sha256sum < "$1") || { echo "oi: key: the corpus $1 cannot be read" >&2; return 1; }
+  printf '%s\n' "$f" "$s" "timeout=$TIMEOUT gomemlimit=$GOMEMLIMIT gomaxprocs=$GOMAXPROCS" "$p" "$l" "$c" | sha256sum | cut -d' ' -f1
+}
+
+# oi_rows_for CHECK OUT SELECTED ONE-FN NFIELDS CORPUS: oi's rows of the selected run programs (SELECTED: a corpus file) into OUT: CHECK's
+# (bin/oi check's, or the suite's) rows when its key file is the current oi_key, and a run of the programs it does not hold
+oi_rows_for() {
+  local check=$1 out=$2 sel=$3 fn=$4 n=$5 corpus=$6
+  local key; key=$(oi_key "$corpus") || die "key: a part of oi's key cannot be had"
+  if [ -f "$check" ] && [ "$(cat "$check.key" 2>&1)" = "$key" ]; then cp "$check" "$out"; else : > "$out"; fi
+  awk -F'\t' -v n="$n" -v o="$out" 'FILENAME == o { have[$1] = 1; next } $2 == "run" && !($1 in have) {
+    printf "%s%c", $1, 0; for (i = 3; i <= n + 2; i++) printf "%s%c", $i, 0 }' "$out" "$sel" |
+    xargs -0 -r -n "$((n + 1))" -P "$JOBS" bash -c "$fn"' "$@"' _ >> "$out"
+}
+
+# table-check: oi listed in goi's table (OC170), checked on stage 0 without an executable (test/ocaml/table_check.ae)
+cmd_table_check() {
+  local w=$OI_DIR/table exe cfgs=()
+  rm -rf "$w"; mkdir -p "$w"
+  exe=$(arbace_exe)
+  ARBACE_HOST_EXE=$exe "$root/bin/goi" table-configs > "$w/configs.txt" || die "table-check: the configurations"
+  mapfile -t cfgs < "$w/configs.txt"
+  [ ${#cfgs[@]} = 8 ] || die "table-check: bin/goi table-configs gave ${#cfgs[@]} arguments, not 8"
+  (cd "$root" && ARBACE_PATH="$root" GOMEMLIMIT=${OI_TABLE_GOMEMLIMIT:-3000MiB} \
+     "$exe" "$root/test/ocaml/table_check.ae" "$root/go/arbace/gotable.edn" "$w/out" "${cfgs[@]}") 2>&1 \
+    | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; } | tee "$w/table-check.log"
+  return "${PIPESTATUS[0]}"
+}
+
+cmd_check() {
+  opts "$@"
+  if [ "$AOT" = 1 ] && [ "$LEVEL" = compiled ]; then cmd_check_compiled; return; fi
+  if [ "$AOT" = 1 ]; then cmd_check_aot; return; fi
+  if [ "$NATIVE" = 1 ]; then cmd_check_native; return; fi
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_corpus > "$OI_DIR/corpus.log"; need_tree; cmd_build
+  # (cstubs_nodes, the C API's build, runs stage 0 from the checkout)
+  export -f oi_one limited_cpu arbace_exe; export OI_DIR TESTS TESTLIB UNIXLIB TIMEOUT EXE LIB OCD GOMEMLIMIT root
+  local out=$OI_DIR/check.tsv
+  selected > "$OI_DIR/selected.tsv"; need_selection "$OI_DIR/selected.tsv"; export OI_SELECTED=$OI_DIR/selected.tsv
+  awk -F'\t' '$2 == "run" { printf "%s%c%s%c%s%c%s%c%s%c", $1, 0, $3, 0, $4, 0, $5, 0, $6, 0 }' "$OI_SELECTED" | xargs -0 -r -n 5 -P "$JOBS" bash -c 'oi_one "$@"' _ > "$out.new"
+  LC_ALL=C sort "$out.new" > "$out"; rm -f "$out.new"; oi_key "$OI_DIR/corpus.tsv" > "$out.key"
+  local mode=judge; [ "$RECORD" = 1 ] && mode=record
+  { [ -n "$ONLY" ] || [ -n "$ONLY_LIST" ]; } && mode=$mode-only
+  # (own_verdicts' refusal stops the check: OI_OWN=$(...) before a command would not)
+  local own; own=$(own_verdicts oi) || exit $?
+  OI_OWN=$own "$(arbace_exe)" "$root/test/ocaml/oi_check.ae" "$mode" "$out" "$OI_DIR/corpus.tsv" "$REFS" "$RESULTS" "$CLASSES"
+}
+
+# own_verdicts LEVEL [CORPUS [TAG]]: the run programs' own verdicts (the user's decision of 2026-11-07: a test's own verdict is a judge
+# no toolchain made) into $OI_DIR/own-TAG-LEVEL.tsv, its path printed: "ID STATUS SHA256 BYTES [OTHER]" (OTHER: the digest of the
+# text ocamltest's CRLF normalisation also takes, crlf_other, OC210 (a)), ocamltest's verdict read from the
+# tarball: the exit status the test's header expects (exit_status, default 0) and its .reference, or no output when it has none
+# (ocamltest/filecompare.ml's check_file: a missing reference is an empty one). No own verdict: a program not of the testsuite (the
+# opam set's but test/ocaml/opam-verdicts.tsv's) and test/ocaml/own-verdict.edn's entries for LEVEL (oi or aot): those are judged
+# by the recorded run (a native-only test at oi's level since OC209 (a) by its .reference, the user 2026-11-10). CORPUS defaults to the run corpus's corpus.tsv.
+# crlf_other FILE (OC210 (a), the user 2026-11-10): ocamltest/filecompare.ml's compare_text_files normalises CRLF: when one text's
+# first line ends CR LF and the other's does not, each terminated line of the first must end CR LF and is compared without its CR
+# (a final line without LF kept as it is, its CR too). So an output equals FILE (the .reference, whose first line ends LF) when it is
+# FILE, or FILE with a CR before each LF; and FILE whose first line ends CR LF and every terminated line too is equalled by its text
+# without those CRs. This prints that other text, nothing when there is none (no LF, or a CR LF reference with a line that does not)
+crlf_other() {
+  local f=$1 endnl=0
+  [ -s "$f" ] || return 0
+  [ "$(tail -c1 "$f" | od -An -tx1 | tr -d ' ')" = 0a ] && endnl=1
+  if head -n1 "$f" | od -An -tx1 | tr -s ' \n' ' ' | grep -q '0d 0a *$'; then
+    # a CR LF reference: the text without the CRs of its terminated lines, when every one ends CR LF
+    awk -v endnl=$endnl 'BEGIN { ORS = "" } { l[NR] = $0 } END {
+      for (i = 1; i <= NR; i++) { t = (i < NR || endnl); if (t) { if (l[i] !~ /\r$/) exit; sub(/\r$/, "", l[i]) } }
+      for (i = 1; i <= NR; i++) { print l[i]; if (i < NR || endnl) print "\n" } }' "$f"
+  elif [ "$(wc -l < "$f")" -gt 0 ]; then
+    awk -v endnl=$endnl 'BEGIN { ORS = "" } { l[NR] = $0 } END { for (i = 1; i <= NR; i++) { print l[i]; if (i < NR || endnl) print "\r\n" } }' "$f"
+  fi
+}
+
+# golden_check (the user's decision of 2026-11-20: reviewed golden files, JCS361 (a)'s way, as C++'s cpp.selfref takes them): the
+# opam set's golden lines (test/ocaml/opam-verdicts.tsv's kind golden) against their reviews, test/ocaml/opam/golden.edn (an entry's
+# first line holds its :id, its :status and its :file). A golden file is a verdict only with its review, and a review only with its
+# golden file: a golden line without a review, whose review gives another status or another file, or whose file is missing, and a
+# review without its golden line, are refused, the check stopped (own_verdicts dies; its callers stop on its status)
+golden_check() {
+  local v=$root/test/ocaml/opam-verdicts.tsv g=$root/test/ocaml/opam/golden.edn bad
+  [ -f "$g" ] || g=/dev/null
+  bad=$(awk -F'\t' -v gfile="$g" -v opam="$root/test/ocaml/opam" '
+    BEGIN {
+      while ((getline l < gfile) > 0) {
+        if (l !~ /\{:id "/) continue
+        id = l; sub(/.*\{:id "/, "", id); sub(/".*/, "", id)
+        st = ""; if (match(l, /:status [0-9]+/)) st = substr(l, RSTART + 8, RLENGTH - 8)
+        f = ""; if (match(l, /:file "[^"]*"/)) f = substr(l, RSTART + 7, RLENGTH - 8)
+        if (st == "" || f == "") { print "the review of " id " gives no :status or no :file on its first line"; continue }
+        if (id in rst) print id " reviewed twice"
+        rst[id] = st; rfile[id] = f
+      }
+    }
+    /^#/ || $3 != "golden" { next }
+    { seen[$1] = 1
+      if (!($1 in rst)) print "the golden line " $1 " has no review in test/ocaml/opam/golden.edn"
+      else if (rst[$1] != $2) print "the golden line " $1 " gives status " $2 ", its review " rst[$1]
+      else if (rfile[$1] != $4) print "the golden line " $1 " names " $4 ", its review " rfile[$1]
+      if ((getline x < (opam "/" $4)) < 0) print "the golden line " $1 ": no file test/ocaml/opam/" $4
+      close(opam "/" $4) }
+    END { for (id in rst) if (!(id in seen)) print "the review of " id " has no golden line in test/ocaml/opam-verdicts.tsv" }' "$v")
+  [ -z "$bad" ] || die "own verdicts: reviewed golden files refused (the user's decision of 2026-11-20): $(printf '%s\n' "$bad" | LC_ALL=C sort | paste -sd';' | sed 's/;/; /g')"
+}
+
+own_verdicts() {
+  local lv=$1 corpus=${2:-$OI_DIR/corpus.tsv} out=$OI_DIR/own-${3:-run}-$1.tsv id kind rest st ref hdr empty
+  golden_check
+  empty=$(printf '' | sha256sum | cut -d' ' -f1)
+  if [ -n "${OWN_NO_EXCEPT:-}" ]; then : > "$out.except"
+  else awk -v lv=":$lv" '/^ \[/ { split($0, q, "\""); if (index($0, lv)) print q[2] }' "$root/test/ocaml/own-verdict.edn" > "$out.except"; fi
+  : > "$out.new"
+  while IFS=$'\t' read -r id kind rest; do
+    # the opam set's (test/ocaml/opam-verdicts.tsv): a package's test by its exit status alone ("*": any output), a program of
+    # Arbace's (load.ml) by its file, one whose text prints nothing by no output, a demonstration by its reviewed golden file (since
+    # 2026-11-20, as a file: golden_check holds it to its review); the others by the recorded run
+    case $id in opam/*)
+      [ "$kind" = run ] || continue
+      local ov; ov=$(awk -F'\t' -v id="$id" '$1 == id { print $2 "\t" $3 "\t" $4; exit }' "$root/test/ocaml/opam-verdicts.tsv")
+      [ -n "$ov" ] || continue
+      local ost okind oarg; IFS=$'\t' read -r ost okind oarg <<< "$ov"
+      case $okind in
+        status) printf '%s\t%s\t*\t0\n' "$id" "$ost" >> "$out.new" ;;
+        file|golden) printf '%s\t%s\t%s\t%s\n' "$id" "$ost" "$(sha256sum < "$root/test/ocaml/opam/$oarg" | cut -d' ' -f1)" "$(wc -c < "$root/test/ocaml/opam/$oarg")" >> "$out.new" ;;
+        empty) printf '%s\t%s\t%s\t0\n' "$id" "$ost" "$empty" >> "$out.new" ;;
+        *) die "test/ocaml/opam-verdicts.tsv: $id: the kind $okind" ;;
+      esac
+      continue ;;
+    esac
+    [ "$kind" = run ] && { [ -f "$TESTS/$id.ml" ] || [ -f "$TESTS/$id.mll" ]; } || continue
+    grep -qxF "$id" "$out.except" && continue
+    # the test's block, `(* TEST ... *)` (at the top, or at the end after a TEST_BELOW); since OC209 (a) (the user, 2026-11-10) a
+    # native-only test (`native;`, no `bytecode`) is judged at oi's level by its .reference too, those that test what the native
+    # back end alone does listed in test/ocaml/own-verdict.edn
+    hdr=$(awk '!t && /^\(\* TEST([ \t]|$)/ { t = 1 } t { print } t && /\*\)/ { exit }' "$(test_src "$id")")
+    st=$(printf '%s\n' "$hdr" | awk '/exit_status *= *"[0-9]+"/ { match($0, /"[0-9]+"/); print substr($0, RSTART + 1, RLENGTH - 2); exit }')
+    ref=$TESTS/$id.reference
+    # a test whose check is its hook (OC203 (a)): the hook's pass, as hook_check writes it
+    if [ -f "$TESTS/$id.check-program-output" ]; then
+      printf '%s\t%s\t%s\t%s\n' "$id" "${st:-0}" "$(printf 'check-program-output: pass\n' | sha256sum | cut -d' ' -f1)" "$(printf 'check-program-output: pass\n' | wc -c)" >> "$out.new"
+    elif [ -f "$ref" ]; then
+      # OC210 (a): the other text ocamltest's compare_text_files takes as the .reference (its CRLF normalisation), a fifth column
+      printf '%s\t%s\t%s\t%s' "$id" "${st:-0}" "$(sha256sum < "$ref" | cut -d' ' -f1)" "$(wc -c < "$ref")" >> "$out.new"
+      local alt; alt=$(crlf_other "$ref" | sha256sum | cut -d' ' -f1)
+      [ "$alt" = "$empty" ] || printf '\t%s' "$alt" >> "$out.new"
+      printf '\n' >> "$out.new"
+    else printf '%s\t%s\t%s\t0\n' "$id" "${st:-0}" "$empty" >> "$out.new"; fi
+  done < "$corpus"
+  mv "$out.new" "$out"; rm -f "$out.except"
+  echo "$out"
+}
+
+cmd_divergences() {
+  cmd_pins || return 1
+  # the compiled level's record (OT9's first fix) against its classes
+  if [ "${1:-}" = --compiled ]; then
+    "$(arbace_exe)" "$root/test/ocaml/o2j_check.ae" divergences "$C2_RESULTS" "$C2_CLASSES"; return
+  fi
+  if [ "${1:-}" = --aot ]; then
+    "$(arbace_exe)" "$root/test/ocaml/o2j_check.ae" divergences "$root/test/ocaml/check-aot.edn" "$root/test/ocaml/divergences-aot.edn"; return
+  fi
+  "$(arbace_exe)" "$root/test/ocaml/oi_check.ae" divergences "$RESULTS" "$CLASSES"
+}
+
+
+# own-verdicts (the user's decision of 2026-11-07): each judged corpus's share of programs judged by their own verdict, and the own
+# verdicts against the recorded runs (no run): a program whose own verdict differs from its level's recorded run (ocamlc's at oi's
+# level, ocamlopt's at the AOT level) is DISAGREE: the two judges would part on a run equal to the record. With --check, a disagreement
+# or a stale entry of test/ocaml/own-verdict.edn (its recorded run equals its own verdict) fails.
+refs_rows() { # REFS.edn TOOL -> ID STATUS SHA
+  grep '^ {:test' "$1" | sed -E "s/.*:test \"([^\"]*)\".*:$2 \{:status \"([^\"]*)\", :sha256 \"([^\"]*)\".*/\1\t\2\t\3/"
+}
+cmd_own_verdicts() {
+  local check=0 bad=0; [ "${1:-}" = --check ] && check=1
+  need_source; cmd_corpus > "$OI_DIR/corpus.log"; cmd_suite_corpus > "$S/corpus.log"
+  local c lv tool refs corpus tag own n runs ag dis
+  for c in run:oi:ocamlc suite:oi:ocamlc run:aot:ocamlopt suite:aot:ocamlopt; do
+    IFS=: read -r tag lv tool <<< "$c"
+    if [ "$tag" = run ]; then refs=$REFS; corpus=$OI_DIR/corpus.tsv; else refs=$SUITE_REFS; corpus=$S/corpus.tsv; fi
+    own=$(own_verdicts "$lv" "$corpus" "$tag") || exit $?
+    refs_rows "$refs" "$tool" > "$OI_DIR/own-refs.tsv"
+    runs=$(awk -F'\t' '$2 == "run"' "$corpus" | wc -l); n=$(wc -l < "$own")
+    : > "$OI_DIR/own-disagree.txt"
+    read -r ag dis <<< "$(awk -F'\t' -v dfile="$OI_DIR/own-disagree.txt" 'NR == FNR { st[$1] = $2; sh[$1] = $3; next }
+      { if (!($1 in st)) next; if (st[$1] == $2 && (sh[$1] == $3 || $3 == "*" || ($5 != "" && sh[$1] == $5))) a++; else { d++; print "DISAGREE " $1 ": own verdict status " $2 ", the recorded run " st[$1] > dfile } }
+      END { print a + 0, d + 0 }' "$OI_DIR/own-refs.tsv" "$own")"
+    echo "oi: own-verdicts: $tag corpus at $lv's level: $n of $runs run programs by their own verdict, $((runs - n)) by $tool's recorded run; own = recorded on $ag, $dis differ"
+    cat "$OI_DIR/own-disagree.txt" >&2
+    [ "$dis" = 0 ] || bad=1
+  done
+  # the exceptions' staleness: a listed program whose recorded run equals what own_verdicts would give it
+  local id lvs
+  awk '/^ \[/ { split($0, q, "\""); l = ""; if (index($0, ":oi")) l = l " oi"; if (index($0, ":aot")) l = l " aot"; print q[2] "\t" l }' "$root/test/ocaml/own-verdict.edn" |
+  while IFS=$'\t' read -r id lvs; do
+    for lv in $lvs; do
+      tool=ocamlc; [ "$lv" = aot ] && tool=ocamlopt
+      local r e; r=$(refs_rows "$REFS" "$tool" | awk -F'\t' -v id="$id" '$1 == id { print $2 "\t" $3 }')
+      e=$(printf '%s\trun\n' "$id" > "$OI_DIR/own-one.tsv"; ( OWN_NO_EXCEPT=1 own_verdicts "$lv" "$OI_DIR/own-one.tsv" one > "$OI_DIR/own-one.out" ); cut -f2,3 "$OI_DIR/own-one-$lv.tsv")
+      if [ -n "$e" ] && [ "$r" = "$e" ]; then echo "STALE $id ($lv): its recorded run equals its own verdict (test/ocaml/own-verdict.edn)"; fi
+    done
+  done | tee "$OI_DIR/own-stale.txt"
+  [ -s "$OI_DIR/own-stale.txt" ] && bad=1
+  [ "$check" = 1 ] && [ "$bad" = 1 ] && die "own-verdicts: the own verdicts and the records part, or an exception is stale"
+  return 0
+}
+
+# ---- AOT: o2j (O6)
+
+O2J=$root/.tmp/o6
+O2J_LIB=$O2J/lib
+O2J_RT=$root/jdk/ocaml/ocaml/rt
+
+o2j_key() {
+  { cat "$LIB/key"; cat "$root/arbace/o2j.ae" "$root/test/ocaml/o2j/tool.ae" "$root/jdk/ocaml/ocaml/rt.ae" "$O2J_RT"/*.ae | sha256sum; } | sha256sum | cut -d' ' -f1
+}
+
+# the key of an AOT run's rows (re-review 056's finding 2): the translator, the runtime and the stdlib (o2j_key), the limits of the level and the
+# corpus file; written beside check-aot.tsv (bin/oi check --aot) and the suite's, read by `bin/oi pins --attest`
+aot_key() { printf '%s\n' "$(o2j_key)" "timeout=$TIMEOUT load=${O2J_LOAD_ALLOWANCE:-20}" "$(sha256sum < "$1")" "$(sha256sum < "$root/test/ocaml/aot-cpu-caps.tsv")" | sha256sum | cut -d' ' -f1; }
+# o2j_cap ID: the AOT light level's CPU limit of ID, the larger of TIMEOUT and its row of test/ocaml/aot-cpu-caps.tsv
+o2j_cap() { awk -F'\t' -v id="$1" -v t="$TIMEOUT" '!/^#/ && $1 == id && $2 + 0 > t { t = $2 + 0 } END { print t }' "$root/test/ocaml/aot-cpu-caps.tsv"; }
+
+# the checkout's arbace.o2j (test/ocaml/o2j/tool.ae: -m arbace.o2j ran the host's embedded copy)
+o2j() {
+  ARBACE_PATH=$root O2J_RT=$O2J_RT O2J_SRC=$root/arbace/o2j.ae GOMEMLIMIT=${O2J_GOMEMLIMIT:-900MiB} GOMAXPROCS=1 "$(arbace_exe)" "$root/test/ocaml/o2j/tool.ae" "$@"
+}
+
+cmd_aot_lib() {
+  cmd_stdlib > "$OI_DIR/stdlib.log"
+  local key; key=$(o2j_key)
+  if [ -f "$O2J_LIB/key" ] && [ "$(cat "$O2J_LIB/key")" = "$key" ]; then echo "oi: aot-lib up to date ($O2J_LIB)"; return 0; fi
+  rm -rf "$O2J_LIB"; mkdir -p "$O2J_LIB"
+  o2j lib "$LIB" "$O2J_LIB" > "$O2J/lib-missing.txt"
+  echo "$key" > "$O2J_LIB/key"
+  echo "oi: aot-lib: $(ls "$O2J_LIB" | grep -c '\.ae$') units, $(du -sh "$O2J_LIB" | cut -f1); the runtime lacks $(awk -F'\t' '/^missing/{print $3}' "$O2J/lib-missing.txt" | sort -u | wc -l) of the externals and primitives they name ($O2J/lib-missing.txt)"
+}
+
+o2j_run() {
+  ARBACE_PATH=$root/jdk/ocaml TMPDIR=$O2J/tmp GOMEMLIMIT=${O2J_GOMEMLIMIT:-2500MiB} GOGC=${O2J_GOGC:-off} GOMAXPROCS=1 "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae" "$@"
+}
+
+# o2j_run_cpu CPU WALL ARGS...: o2j_run with the project's limits (bin/lib/limit.bash, limited_cpu): CPU seconds of CPU time (the kernel
+# counts all the process's threads, so the host's load barely moves it), and WALL seconds as a cap for a program that waits; a run
+# killed by either is status 137 or 124 (the callers' "timeout"). O2J_ARGV0 is the program's argv.(0) (test/ocaml/o2j/run.ae)
+o2j_run_cpu() {
+  local cpu=$1 wall=$2; shift 2
+  limited_cpu "$cpu" "$wall" env ARBACE_PATH="$root/jdk/ocaml" TMPDIR="$O2J/tmp" GOMEMLIMIT="${O2J_GOMEMLIMIT:-2500MiB}" GOGC="${O2J_GOGC:-off}" GOMAXPROCS=1 \
+    O2J_SRC="$root/arbace/o2j.ae" O2J_RT="$O2J_RT" "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae" "$@"
+}
+
+# the AOT level's limit: TIMEOUT seconds of CPU a program (the wall time of a quiet host, one thread of Go) plus O2J_LOAD_ALLOWANCE (default 20,
+# the library's load, about 10 CPU seconds, which the single-process rerun pays and the batch's program does not: re-review 030's finding 5), the
+# wall cap four times it
+o2j_cpu() { local c=$((TIMEOUT + ${O2J_LOAD_ALLOWANCE:-20})); echo "$c $((c * 4))"; }
+
+# hook_sleep DIR (oc-design, the user's decision of 2026-11-28): DIR/sleep, the light level's sleep for a run hook (lib-threads' signal.run
+# and delayintr.run: `${program} > ${output} & pid=$!; sleep 2; ./sigint $pid`): it waits for the program's start (O2J_READY_FILE,
+# written by test/ocaml/o2j/run.ae before the program's main, its units defined: about 10 to 20 s of stage 0's interpreter, which a
+# program of ocamlopt's does not take), at most 600 s, then sleeps as asked with the system's sleep
+hook_sleep() {
+  mkdir -p "$1"
+  cat > "$1/sleep.new" <<'EOS'
+#!/bin/sh
+# bin/oi's hook_sleep: a run hook's sleep at the light level counts from the program's start (O2J_READY_FILE)
+if [ -n "${O2J_READY_FILE:-}" ]; then
+  n=0
+  while [ ! -e "$O2J_READY_FILE" ] && [ $n -lt 6000 ]; do /bin/sleep 0.1; n=$((n + 1)); done
+fi
+exec /bin/sleep "$@"
+EOS
+  chmod +x "$1/sleep.new"; mv "$1/sleep.new" "$1/sleep"
+}
+
+# o2j_alone ID OUT FILES ARGV0 ARGS...: one program alone in a process under o2j_cpu's limits; "timeout" for the status a limit kills with
+o2j_alone() {
+  local id=$1 out=$2 files=$3 argv0=$4 st=0 t0 t1; shift 4
+  # (2026-11-25, the user's per-row CPU caps of 2026-11-24 extended to the AOT light level, the coordinator's call) a program of
+  # test/ocaml/aot-cpu-caps.tsv runs alone under its own limit, about 1.5 times the CPU it took measured alone, when above TIMEOUT
+  # (o2j_cpu adds O2J_LOAD_ALLOWANCE to it as to TIMEOUT); the batch's wall limit stops it first, then it runs here
+  # (the cap read before the local TIMEOUT shadows the check's: set -u)
+  local cap; cap=$(o2j_cap "$id")
+  local TIMEOUT=$cap
+  t0=$(date +%s.%N)
+  case " ${OI_REDIR:-} " in
+    *" @hook=run "*)
+      # the run hook (OC203 (a)): its program o2j's run of the program, under the limits o2j_run_cpu sets (the hook under the CPU cap)
+      # (oc-design, the user's decision of 2026-11-28) the program's load is not its time: run.ae writes D/o2j.ready once its units
+      # are defined and its light host is up, and the hook's `sleep N` (hook_sleep's, first on its PATH) counts from then
+      local d; d=$(dirname "$out")
+      rm -f "$d/o2j.ready"
+      prog_script "$d/program" env ARBACE_PATH="$root/jdk/ocaml" TMPDIR="$O2J/tmp" GOMEMLIMIT="${O2J_GOMEMLIMIT:-2500MiB}" GOGC="${O2J_GOGC:-off}" GOMAXPROCS=1 \
+        O2J_ARGV0="$argv0" O2J_READY_FILE="$d/o2j.ready" "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae" $(cat "$files") -- "$@"
+      hook_sleep "$O2J/hookbin"
+      hook_run "$id" "$d" "$out" "$OI_REDIR PATH=$O2J/hookbin:$PATH O2J_READY_FILE=$d/o2j.ready" limited_cpu $(o2j_cpu) || st=$? ;;
+    *" @runscript="*)
+      # header.awk's complete-exe mode (queue 528): the test's script runs ./NAME, o2j's run of the program
+      local d rs; d=$(dirname "$out"); rs=$(runscript_of "$OI_REDIR")
+      prog_script "$d/${rs#*:}" env ARBACE_PATH="$root/jdk/ocaml" TMPDIR="$O2J/tmp" GOMEMLIMIT="${O2J_GOMEMLIMIT:-2500MiB}" GOGC="${O2J_GOGC:-off}" GOMAXPROCS=1 \
+        O2J_ARGV0="$argv0" "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae" $(cat "$files") -- "$@"
+      (cd "$d" && run_redirected "$OI_REDIR" "$out" limited_cpu $(o2j_cpu) sh "$(dirname "$TESTS/$id")/${rs%%:*}") || st=$? ;;
+    *) (cd "$(dirname "$out")" && O2J_ARGV0=$argv0 run_redirected "${OI_REDIR:-}" "$out" o2j_run_cpu $(o2j_cpu) $(cat "$files") -- "$@") || st=$? ;;
+  esac
+  case " ${OI_REDIR:-} " in *" @check=check-program-output "*) hook_check "$id" "$(dirname "$out")" "$out" "$OI_REDIR" ;; esac
+  t1=$(date +%s.%N)
+  # 137 and 152 the limits' kills (o2j_alone has no CPU measure: a 137 is read as the CPU limit's); 124 the wall cap's only when the wall
+  # seconds reach it (oi_limit_kill), else the program's own exit status (review 300's finding 1)
+  case $st in 137|152) st=timeout ;; 124) oi_limit_kill 124 0 "$(echo "$t1 - $t0" | bc)" "$(o2j_cpu | cut -d' ' -f2)" && st=timeout ;; esac
+  printf '%s\t%s\t%s\n' "$id" "$st" "$(echo "$t1 - $t0" | bc)"
+}
+
+# o2j_env_runs BL RES: the programs of BL (batch.list: ID OUT FILES ARGV0 ARGS... ENV) that have an environment, each alone
+# (the batch shares one process), under o2j_cpu's limits, their results appended to RES (ID, status, seconds); argv.(0) the
+# program's dump as the other rows' (review 008's finding 6)
+o2j_env_runs() {
+  local bl=$1 res=$2
+  awk -F'\t' '$NF != "" { a = ""; for (i = 5; i < NF; i++) a = a (a == "" ? "" : " ") $i; print $1 "\037" $2 "\037" $3 "\037" $4 "\037" a "\037" $NF }' "$bl" |
+  while IFS=$'\037' read -r id out files argv0 args env; do
+    local row; row=$( for kv in $(env_vars "$env"); do export "$kv"; done; OI_REDIR=$env; o2j_alone "$id" "$out" "$files" "$argv0" $args )
+    # (oc-tail, header.awk's dynlink mode at the light level) a dynlink test's further programs (D/dynruns.txt), each run once after the
+    # main one and judged against its own reference REF.reference; the first that differs (status not 0, or its output) is the row's
+    local d drf drfiles drow
+    d=$(dirname "$out")
+    if [ -s "$d/dynruns.txt" ] && [ "$(echo "$row" | cut -f2)" = 0 ]; then
+      while IFS=$'\t' read -r drf drfiles; do
+        [ -f "$d/dynrun/$drf/out/files.txt" ] || { echo "dynlink: the program $drf was not translated" >> "$out"; row=$(printf '%s\t125\t0' "$id"); break; }
+        drow=$( for kv in $(env_vars "$env"); do export "$kv"; done; o2j_alone "$id" "$d/o2j.out.$drf" "$d/dynrun/$drf/out/files.txt" "$argv0" < /dev/null )
+        if [ "$(echo "$drow" | cut -f2)" != 0 ] || ! cmp -s "$d/o2j.out.$drf" "$(dirname "$TESTS/$id")/$drf.reference"; then
+          mv "$out" "$out.main"; cp "$d/o2j.out.$drf" "$out"; row=$drow; break
+        fi
+      done < "$d/dynruns.txt"
+    fi
+    echo "$row" >> "$res"
+    # (header.awk's ocamldoc mode, queue 480: the row's output TEST.result, ocamldoc's own output judged beside it)
+    [ -z "$(ocamldoc_of "$env")" ] || ocamldoc_output "$id" "$(dirname "$out")" "$out"
+    # (header.awk's objinfo mode at this level, queue 528: the compiler's output judged beside the tool's)
+    [ -z "$(tool_of "$env")" ] || tool_output "$(tool_of "$env")" "$id" "$(dirname "$out")" "$out"
+    # (header.awk's ocamlopt-alone mode with check-ocamlopt.byte-output, queue 533: the native typer's warnings)
+    [ -z "$(compout_of "$env")" ] || compout_output "$id" "$(dirname "$out")" "$out"
+  done
+}
+
+# o2j_helpers ID D FLAGS INCS ENV (OC206 (a), the user 2026-11-09): the OCaml helper programs of the test's header (ENV's @helper=NAME:FILE.ml,
+# header.awk's helper mode at aot=1: OCaml alone) dumped as the test's program is, each into D/helper/NAME; their names printed, one a line
+o2j_helpers() {
+  local id=$1 d=$2 flags=$3 incs=$4 env=$5 kv name ml
+  for kv in $env; do
+    case $kv in @helper=*) ;; *) continue ;; esac
+    kv=${kv#@helper=}; name=${kv%%:*}; ml=${kv#*:}; ml=${ml%.ml}
+    # (burst 2026-11-23) a helper of C alone (lib-threads' sigint.c): built on ci as oi's (oi_helper: its own program, the level's
+    # program runs it as ./NAME); a build that fails makes the test's row
+    case ",${kv#*:}," in *.ml,*) ;; *)
+      local why; why=$(oi_helper "$id" "$d" "$kv" "$flags" "$incs") || echo "$why" > "$d/helper.why"
+      continue ;;
+    esac
+    rm -rf "$d/helper/$name"; mkdir -p "$d/helper/$name"
+    cp "$(dirname "$TESTS/$id")/$ml.ml" "$d/helper/$name/"
+    o2j_dump_file "$d/helper/$name" "$ml" "$flags" "$incs"
+    echo "$name $ml"
+  done
+}
+
+cmd_aot_run() {
+  [ $# -ge 1 ] || die "usage: bin/oi aot-run FILE.ml [ARG...]"
+  local file=$1; shift
+  cmd_aot_lib > "$O2J/aot-lib.log"
+  mkdir -p "$O2J/tmp"
+  local d; d=$(mktemp -d "$O2J/run.XXXXXX")
+  local u; u=$(basename "$file" .ml); u=$(echo "${u:0:1}" | tr a-z A-Z)${u:1}
+  dump "$d/$u.ae" "$(cd "$(dirname "$file")" && pwd)/$(basename "$file")" -I .
+  if grep -q '^(ocaml/error' "$d/$u.ae"; then cat "$d/$u.ae" >&2; rm -rf "$d"; exit 2; fi
+  o2j prog "$O2J_LIB" "$d/out" "$d/$u.ae" > "$d/translate.log"
+  local st=0
+  o2j_run $(cat "$d/out/files.txt") -- "$@" || st=$?
+  rm -rf "$d"
+  exit $st
+}
+
+# o2j_dump ID FLAGS INCS [ENV]: the program's Lambda (as oi_one dumps it) into .tmp/o6/run/ID/; a test that builds plugins (ENV's @dyn=,
+# header.awk's dynlink mode at the light level, queue 373) as oi_one's: its units typed and their .cmo written by oi_dynlink, the main
+# program's units but the test's own listed in D/dynmains.txt (translated with the program), the plugins' (the other units) in
+# D/dynplugins.txt (the compiled level's registry, queue 373-1), a refusal the dump's error form
+o2j_dump() {
+  local id=$1 flags=$2 incs=$3 env=${4:-}
+  local d=$O2J/run/$id src; src=$(test_src "$id")
+  rm -rf "$d"; mkdir -p "$d"
+  local base; base=$(basename "$id")
+  local u; u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}
+  cp "$src" "$d/"
+  local why; why=$(mll_gen "$d" "$base") || { printf '(ocaml/error "%s")\n' "${why#dump: }" > "$d/$u.ae"; return 0; }
+  local dyn="" dynmain="" dyncopy="" dyndll="" dyncma="" dynruns="" kv
+  for kv in $env; do case $kv in @dyn=*) dyn=${kv#@dyn=} ;; @dynmain=*) dynmain=${kv#@dynmain=} ;; @dyncopy=*) dyncopy=${kv#@dyncopy=} ;;
+    @dyndll=*) dyndll=${kv#@dyndll=} ;; @dyncma=*) dyncma=${kv#@dyncma=} ;; @dynruns=*) dynruns=${kv#@dynruns=} ;; esac; done
+  if [ -n "$dyn" ]; then
+    if ! why=$(oi_dynlink "$id" "$d" "$flags" "$incs" "$dyn" "$dynmain" "$dyncopy" "$dyndll" "$dyncma"); then
+      printf '(ocaml/error "%s")\n' "$(echo "${why#dump: }" | tr '\n"\\' '   ' | head -c 200)" > "$d/$u.ae"; return 0
+    fi
+    printf '%s\n' "$why" | sed '/^$/d' > "$d/dynmains.txt"
+    # (oc-tail, header.awk's dynlink mode with ocamlmklib's libraries at the light level, lib-dynlink-bytecode) the further programs
+    # (@dynruns=REF:ITEM+ITEM,...: a unit, or NAME.cma its units, linked whole): REF and their units' Lambda files a line, translated
+    # with the program and run after it (o2j_env_runs), each judged against REF.reference as oi_one judges them
+    : > "$d/dynruns.txt"
+    local dr ditem dfiles ce cu
+    for dr in $(echo "$dynruns" | tr ',' ' '); do
+      dfiles=""
+      for ditem in $(echo "${dr#*:}" | tr '+' ' '); do
+        case $ditem in
+          *.cma) for ce in $(echo "$dyncma" | tr ',' ' '); do [ "${ce%%:*}" = "${ditem%.cma}" ] || continue
+                   for cu in $(echo "${ce#*:}" | tr '+' ' '); do dfiles="$dfiles $d/$(echo "${cu:0:1}" | tr a-z A-Z)${cu:1}.ae"; done; done ;;
+          *) dfiles="$dfiles $d/$(echo "${ditem:0:1}" | tr a-z A-Z)${ditem:1}.ae" ;;
+        esac
+      done
+      printf '%s\t%s\n' "${dr%%:*}" "${dfiles# }" >> "$d/dynruns.txt"
+    done
+    # each plugin a .cmxs too, the native alternative's file (this level's Sys.backend_type is Native: pr4229 loads client.cmxs), the same
+    # Lambda the runtime's loader reads
+    local f; for f in $(find "$d" -name '*.cmo'); do cp "$f" "${f%.cmo}.cmxs"; done
+    local m b mains=" "; : > "$d/dynplugins.txt"
+    for m in $(echo "$dynmain" | tr ',' ' '); do mains="$mains$(dirname "$m")/$(basename "$m") "; done
+    for f in $(echo "$dyn" | tr ',' ' '); do
+      case $f in *.mli) continue ;; esac
+      b=$(basename "$f" .ml)
+      case $mains in *" $(dirname "$f")/$b "*) continue ;; esac
+      echo "$d/$(dirname "$f")/$(echo "${b:0:1}" | tr a-z A-Z)${b:1}.ae" >> "$d/dynplugins.txt"
+    done
+    return 0
+  fi
+  # header.awk's ocamldoc mode (queue 480): ocamldoc's program as oi_one's (oi_ocamldoc_prog: the build, the plugins' .cmo, a .cmxs each
+  # too, the file Dynlink.adapt_filename names at this level), its units but odoc.ml's in D/dynmains.txt, the run's arguments in
+  # D/ocamldoc.args
+  if [ -n "$(ocamldoc_of "$env")" ]; then
+    if ! why=$(oi_ocamldoc_prog "$id" "$d" "$(plugins_of "$env")"); then
+      printf '(ocaml/error "%s")\n' "$(echo "${why#dump: }" | tr '\n"\\' '   ' | head -c 200)" > "$d/$u.ae"; return 0
+    fi
+    echo "$why" > "$d/ocamldoc.args"; cp "$ODOC/units.txt" "$d/dynmains.txt"
+    local f; for f in "$d"/*.cmo; do cp "$f" "${f%.cmo}.cmxs"; done
+    # (burst 2026-11-23) the plugins' Lambda, the compiled level's registry (the light level loads the .cmxs' Lambda itself)
+    : > "$d/dynplugins.txt"
+    for f in $(plugins_of "$env" | tr ',' ' '); do f=${f%.ml}; echo "$d/$(echo "${f:0:1}" | tr a-z A-Z)${f:1}.ae" >> "$d/dynplugins.txt"; done
+    return 0
+  fi
+  # header.awk's objinfo mode at this level (queue 528, DECISION 528-8 (a)): oiobjinfo translated as the row's program (oi_tool_prog's
+  # preparation, the test's files and the standard library's .cmi beside it)
+  if [ -n "$(tool_of "$env")" ]; then
+    why=$(oi_tool_prog "$(tool_of "$env")" "$id" "$d" "$dyncopy" "$env" o2j) || printf '(ocaml/error "%s")\n' "$(echo "${why#dump: }" | tr '\n"\\' '   ' | head -c 200)" > "$d/$u.ae"
+    return 0
+  fi
+  # header.awk's depend mode (queue 478): the depend program translated as the row's program (oi_depend_prog's, at this level's dump)
+  if [ -n "$(depend_of "$env")" ]; then
+    local f; for f in $(echo "$dyncopy" | tr ',' ' '); do cp -r "$(dirname "$src")/$f" "$d/"; done
+    mkdir -p "$d/_depend"; cp "$root/test/ocaml/depend/ocamldep.ml" "$d/_depend/"
+    o2j_dump_file "$d/_depend" ocamldep "" complib
+    mv "$d/_depend/Ocamldep.ae" "$d/$u.ae"
+    return 0
+  fi
+  # header.awk's ocamlopt-alone mode with the compiler's output judged (queue 533, DECISION 528-R1 (a); @compout=1, @w=SPEC,...): the
+  # native typer runs with the test's -w, its warnings (D/typer.err) the compiler's output o2j_env_runs judges (compout_output); ocdump
+  # reports no warnings, so the oracle's path refuses the row
+  if [ -n "$(compout_of "$env")" ] && [ "${NATIVE:-0}" != 1 ]; then
+    printf '(ocaml/error "%s")\n' "the compiler's output (check-ocamlopt.byte-output) is the native typer's: ocdump reports no warnings" > "$d/$u.ae"; return 0
+  fi
+  # (burst 2026-11-23) the AOT levels' generated program (header.awk's gen mode: unboxed-primitive-args): the test's script run on oi
+  # for each of its arguments, its output a file of the run directory (ocamltest's `ocaml` action with compiler_output), then the
+  # generated main unit dumped as the test's program (test.ml is its header alone), its C stubs built from the run directory (D/cstubs.here)
+  local gen=""; for kv in $env; do case $kv in @gen=*) gen=${kv#@gen=} ;; esac; done
+  if [ -n "$gen" ]; then
+    why=$(gen_prog "$id" "$d" "$gen" "$env") || { printf '(ocaml/error "%s")\n' "$(echo "${why#dump: }" | tr '\n"\\' '   ' | head -c 200)" > "$d/$u.ae"; return 0; }
+  fi
+  # (burst 2026-11-23) the test's own OCaml units (header.awk's @mods=FILE,...: modules beside C stubs, the gc-roots tests) at the AOT
+  # levels: typed in their order before the program (oi_mods, as oi_one's), translated with it (D/dynmains.txt), the program typed
+  # against their interfaces
+  local mods=""; for kv in $env; do case $kv in @mods=*) mods=${kv#@mods=} ;; esac; done
+  if [ -n "$mods" ]; then
+    local own
+    own=$(oi_mods "$id" "$d" "$flags" "$incs" "$mods") || { printf '(ocaml/error "%s")\n' "$(echo "${own#dump: }" | tr '\n"\\' '   ' | head -c 200)" > "$d/$u.ae"; return 0; }
+    printf '%s\n' $own > "$d/dynmains.txt"
+    o2j_dump_file "$d" "$base" "$flags" "$incs" "$(wspec_of "$env")" "$d"
+    return 0
+  fi
+  o2j_dump_file "$d" "$base" "$flags" "$incs" "$(wspec_of "$env")"
+}
+
+# gen_prog ID D GEN ENV (burst 2026-11-23): header.awk's gen mode (@gen=SCRIPT:ARG>OUT,...): SCRIPT (the test's, ocaml_script_as_argument)
+# run on oi once an ARG, its standard output D/OUT (compiler_output); the readonly files (@dyncopy) copied beside; the generated main
+# (@genmain=FILE) becomes D/BASE.ml, the program; D/cstubs.here marks the C stubs as the run directory's. Status 1 with the reason
+gen_prog() {
+  local id=$1 d=$2 gen=$3 env=$4 src base sc g a o f main=""
+  src=$(dirname "$TESTS/$id"); base=$(basename "$id")
+  for kv in $env; do case $kv in @dyncopy=*) for f in $(echo "${kv#@dyncopy=}" | tr ',' ' '); do cp "$src/$f" "$d/"; done ;; @genmain=*) main=${kv#@genmain=} ;; esac; done
+  sc=${gen%%:*}; cp "$src/$sc" "$d/"
+  local S; S=$(echo "${sc:0:1}" | tr a-z A-Z)${sc:1}; S=${S%.ml}
+  o2j_dump_file "$d" "${sc%.ml}" "" ""
+  grep -q '^(ocaml/error' "$d/$S.ae" && { echo "gen: $sc: $(head -c 160 "$d/$S.ae" | tr '\n\t' '  ')"; return 1; }
+  local lib=${LIB_NATIVE:-$LIB}
+  for g in $(echo "${gen#*:}" | tr ',' ' '); do
+    a=${g%%>*}; o=${g#*>}
+    # shellcheck disable=SC2046
+    (cd "$d" && limited_cpu "$TIMEOUT" "$(oi_wall)" "$EXE" run "$lib" "$S.ae" -- "$a") > "$d/$o" 2> "$d/gen-$a.err" \
+      || { echo "gen: $sc $a on oi: $(head -c 160 "$d/gen-$a.err" | tr '\n\t' '  ')"; return 1; }
+  done
+  rm -f "$d/$S.ae"
+  [ -n "$main" ] && [ -f "$d/$main" ] || { echo "gen: no generated main $main"; return 1; }
+  cp "$d/$main" "$d/$base.ml"; : > "$d/cstubs.here"
+  return 0
+}
+export -f gen_prog
+
+# compout_of ENV: 1 when ENV is a row whose compiler's output is judged (header.awk's @compout=1, queue 533), else nothing; wspec_of ENV:
+# its -w specs (@w=SPEC,...), as one -w of the native typer (arbace.repr.ocaml.typer splits it at the commas)
+compout_of() { case " $1 " in *" @compout=1 "*) echo 1 ;; esac; }
+wspec_of() { local kv; for kv in $1; do case $kv in @w=*) echo "${kv#@w=}" ;; esac; done; }
+# compout_output ID D OUT: the compiler's output, the native typer's warnings (D/typer.err), judged as ocamltest's check-ocamlopt.byte-output
+# judges ocamlopt's against TEST.compilers.reference (none: no output); when they differ, appended to the row's output OUT, so the row fails
+compout_output() {
+  local id=$1 d=$2 out=$3 ref=$TESTS/$1.compilers.reference
+  [ -f "$d/typer.err" ] || : > "$d/typer.err"
+  if [ -f "$ref" ]; then cmp -s "$ref" "$d/typer.err" || { echo "oi: the compiler's output differs from $(basename "$ref"):"; cat "$d/typer.err"; } >> "$out"
+  elif [ -s "$d/typer.err" ]; then { echo "oi: the compiler's output (no $(basename "$id").compilers.reference):"; cat "$d/typer.err"; } >> "$out"; fi
+  return 0
+}
+export -f compout_of wspec_of compout_output
+
+# o2j_dump_file D BASE FLAGS INCS [WSPEC]: D/BASE.ml's Lambda into D/U.ae (U its module), natively or by ocdump; a refusal is the dump's
+# error form; WSPEC (queue 533): the native typer's -w, its warnings in D/typer.err
+o2j_dump_file() {
+  local d=$1 base=$2 flags=$3 incs=$4 wspec=${5:-} own=${6:-}
+  local u; u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}
+  local I; I=$(inc_I "$incs")
+  if [ "${NATIVE:-0}" = 1 ]; then
+    # TY24 (a): typed and translated by Arbace's typer, as oi_one's native path (no ocamlc, no ocdump); a refusal is the dump's error form
+    local nf="" f bad=""
+    for f in $flags; do
+      case $f in -nolabels) nf="$nf --nolabels" ;; -unsafe) nf="$nf --unsafe" ;; -safer-matching) nf="$nf --safer-matching" ;; -g) nf="$nf --debug" ;; -no-strict-formats) ;; *) bad=$f ;; esac
+    done
+    local inc=""; [ -n "$incs" ] && inc="--include $(inc_dirs "$incs")"
+    # (burst 2026-11-23) OWN: the test's own units' directory (header.awk's @mods, typed before the program by oi_mods)
+    if [ -n "$own" ]; then if [ -n "$inc" ]; then inc="$inc:$own"; else inc="--include $own"; fi; fi
+    [ -n "$wspec" ] && nf="$nf -w $wspec"
+    if [ -n "$bad" ]; then printf '(ocaml/error "typer: flag %s not modelled")\n' "$bad" > "$d/$u.ae"
+    elif ! (cd "$d" && typer_ns lambda --simplify --stdlib "$(native_dir)" $inc $nf --file "$base.ml" "$base.ml" > "$u.ae" 2> typer.err); then
+      printf '(ocaml/error "typer: %s")\n' "$(grep -a -v '^\s*at \|^Full report at:\|^/.*\.edn$\|^$' "$d/typer.err" | sed 's/^Execution error ([A-Za-z.]*) at [^ ]* ([^)]*)\.$//; s/^Execution error ([A-Za-z.]*) at [^ ]* ([^)]*)\. //' | tr '\n\t"\\' '    ' | sed 's/^ *//; s/  */ /g; s/ *$//' | head -c 200)" > "$d/$u.ae"
+    fi
+    return 0
+  fi
+  (cd "$d" && "$OCD" --mode lambda --simplify $flags $I --prefix "$base" --file "$base.ml" "$base.ml" > "$u.ae" 2> "dump.log")
+  rm -f "$d/$base.cmi" "$d/$base.cmo"
+}
+
+# o2j_shard LIST RESULTS: LIST's programs in batches (run.ae --batch), again after a timeout or a
+# crash for the programs left, the one that stopped the batch written with its status
+o2j_shard() {
+  local list=$1 res=$2 left=$1.left st
+  cp "$list" "$left"
+  : > "$res"
+  while [ -s "$left" ]; do
+    st=0
+    o2j_run --batch "$left" "$res" "$TIMEOUT" "$O2J_LIB/" > "$left.log" 2>&1 || st=$?
+    # a program the batch stopped at its wall-clock limit again alone under the CPU limit: a loaded host (the process shared with
+    # the others, two shards at once) slows the wall time, not the CPU time it needs (review 008's finding 2)
+    if [ "$st" = 3 ]; then
+      local tid; tid=$(awk -F'\t' '$2 == "timeout" { id = $1 } END { print id }' "$res")
+      if [ -n "$tid" ]; then
+        local tl; tl=$(awk -F'\t' -v id="$tid" '$1 == id' "$list" | head -1)
+        grep -v -F "$tid$(printf '\t')timeout" "$res" > "$res.new" || true; mv "$res.new" "$res"
+        local tid2 out files argv0 args
+        IFS=$'\t' read -r tid2 out files argv0 args <<< "$tl"
+        o2j_alone "$tid" "$out" "$files" "$argv0" $(echo "$args" | tr '\t' ' ') >> "$res"
+      fi
+    fi
+    # the programs of left without a result
+    awk -F'\t' 'NR==FNR { done[$1] = 1; next } !($1 in done)' "$res" "$left" > "$left.new"
+    # status 4: a program left domains running, the batch ended after its row (test/ocaml/o2j/run.ae); the rest in a new process
+    if [ "$st" != 0 ] && [ "$st" != 3 ] && [ "$st" != 4 ] && [ -s "$left.new" ]; then
+      printf '%s\tcrash %s\t0\n' "$(head -1 "$left.new" | cut -f1)" "$st" >> "$res"
+      tail -5 "$left.log" | tr '\n\t' '  ' >> "$O2J/crash.log"; echo >> "$O2J/crash.log"
+      tail -n +2 "$left.new" > "$left"
+    else
+      mv "$left.new" "$left"
+    fi
+  done
+  rm -f "$left" "$left.new" "$left.log"
+}
+
+cmd_check_aot() {
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_corpus > "$OI_DIR/corpus.log"; cmd_aot_lib > "$O2J/aot-lib.log"; cmd_build
+  [ "$NATIVE" = 1 ] || need_tree
+  # the native path (TY24 (a)): the programs typed by Arbace's typer, oi's column too; the library is bin/oi stdlib's
+  LIB_NATIVE=$LIB; TESTLIB_NATIVE=$TESTLIB; RUN_DIR=$OI_DIR/run-native
+  export OI_TYPER_THREADS=${OI_TYPER_THREADS:-1} OI_TYPER_GOMEMLIMIT=${OI_TYPER_GOMEMLIMIT:-1200MiB}
+  export -f typer_ns arbace_exe die native_dir; export NATIVE LIB_NATIVE TESTLIB_NATIVE RUN_DIR OI_STDLIB root TOP
+  # oi's rows for the same programs, from this oi build (review 008's finding 1)
+  export -f oi_one limited_cpu; export OI_DIR TESTS TESTLIB UNIXLIB TIMEOUT EXE LIB OCD GOMEMLIMIT
+  mkdir -p "$O2J"; selected > "$O2J/selected.tsv"; need_selection "$O2J/selected.tsv"; export OI_SELECTED=$O2J/selected.tsv
+  local oirows=$OI_DIR/check.tsv; [ "$NATIVE" = 1 ] && oirows=$OI_DIR/check-native.tsv
+  oi_rows_for "$oirows" "$O2J/oi.tsv" "$O2J/selected.tsv" oi_one 4 "$OI_DIR/corpus.tsv"
+  local jobs=${O2J_JOBS:-2}
+  [ -n "${OPT_JOBS:-}" ] && jobs=$OPT_JOBS
+  mkdir -p "$O2J/tmp" "$O2J/run"; : > "$O2J/crash.log"
+  export -f o2j_dump o2j_dump_file o2j_helpers; export O2J TESTS TESTLIB UNIXLIB OCD
+  selected | awk -F'\t' '$2 == "run" { printf "%s%c%s%c%s%c%s%c", $1, 0, $3, 0, $4, 0, $6, 0 }' | xargs -0 -r -n 4 -P 4 bash -c 'o2j_dump "$@"' _
+  # the OCaml helper programs (OC206 (a)): dumped beside their tests, translated with them, run at this level
+  selected | awk -F'\t' '$2 == "run" && $6 ~ /@helper=/ { printf "%s%c%s%c%s%c%s%c", $1, 0, $3, 0, $4, 0, $6, 0 }' |
+    xargs -0 -r -n 4 bash -c 'o2j_helpers "$1" "$O2J/run/$1" "$2" "$3" "$4" > "$O2J/run/$1/helpers.txt"' _
+  # translate: one stage 0 process for all
+  local tl=$O2J/translate.list bl=$O2J/batch.list
+  : > "$tl"; : > "$bl"
+  # (\037 between the fields: read collapses empty fields between tabs)
+  selected | awk -F'\t' '$2 == "run"' | tr '\t' '\037' | while IFS=$'\037' read -r id kind flags incs args env; do
+    local base u d; base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}; d=$O2J/run/$id
+    if grep -q '^(ocaml/error' "$d/$u.ae"; then continue; fi
+    # (a plugin test's main program units before its own, queue 373; its run reads the program's interface digests)
+    local dm=""; [ -s "$d/dynmains.txt" ] && dm=$(sed 's/$/\t/' "$d/dynmains.txt" | tr -d '\n')
+    case " $env " in *" @dyn="*) env="$env OI_DYNLINK_IMPORTS=$d/dynlink.imports" ;; esac
+    # the program's own C stubs (queue 413): their node program built by ci as oi's (cstubs_nodes), OI_CSTUBS in the run's environment
+    # with the driver that serves them (OI_CAPI_SERVER, its `oi capi`: the runtime's CApi spawns it); a build that fails is the row
+    local cs="" kv nodes
+    rm -f "$d/cstubs.why"
+    for kv in $env; do case $kv in @cstubs=*) cs=${kv#@cstubs=} ;; esac; done
+    if [ -n "$cs" ]; then
+      local csdir; csdir=$(dirname "$TESTS/$id"); [ -f "$d/cstubs.here" ] && csdir=$d
+      if nodes=$(cstubs_nodes "$csdir" "$cs" 2> "$d/cnodes.err"); then env="$env OI_CSTUBS=$nodes OI_CAPI_SERVER=$EXE"
+      else echo "cstubs: $(grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/cnodes.err" | tail -1 | head -c 200 | tr '\t' ' ')" > "$d/cstubs.why"; continue; fi
+    fi
+    # (header.awk's ocamldoc mode, queue 480: ocamldoc's arguments and its program's interface digests)
+    if [ -n "$(ocamldoc_of "$env")" ]; then args=$(cat "$d/ocamldoc.args"); env="$env OI_DYNLINK_IMPORTS=$ODOC/main.imports"; fi
+    printf '%s\t%s%s%s\n' "$d/out" "$(inc_units "$incs" "$d/$u.ae" | sed 's/$/\t/' | tr -d '\n')" "$dm" "$d/$u.ae" >> "$tl"
+    # (oc-tail) the further programs of a dynlink test (D/dynruns.txt): each its units over the program's included ones, D/dynrun/REF/out
+    local drf drfiles
+    if [ -s "$d/dynruns.txt" ]; then
+      while IFS=$'\t' read -r drf drfiles; do
+        mkdir -p "$d/dynrun/$drf"
+        printf '%s\t%s%s\n' "$d/dynrun/$drf/out" "$(inc_units "$incs" "$d/$u.ae" | sed 's/$/\t/' | tr -d '\n')" "$(echo "$drfiles" | tr ' ' '\t')" >> "$tl"
+      done < "$d/dynruns.txt"
+    fi
+    local hn hm hu
+    if [ -s "$d/helpers.txt" ]; then
+      while read -r hn hm; do
+        hu=$(echo "${hm:0:1}" | tr a-z A-Z)${hm:1}
+        grep -q '^(ocaml/error' "$d/helper/$hn/$hu.ae" && continue
+        printf '%s\t%s%s\n' "$d/helper/$hn/out" "$(inc_units "$incs" "$d/helper/$hn/$hu.ae" | sed 's/$/\t/' | tr -d '\n')" "$d/helper/$hn/$hu.ae" >> "$tl"
+      done < "$d/helpers.txt"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$d/o2j.out" "$d/out/files.txt" "$d/$u.ae" "$(echo "$args" | tr ' ' '\t')" "$env" >> "$bl"
+  done
+  o2j progs "$O2J_LIB" "$tl" > "$O2J/translate.log" 2>&1 || { tail -5 "$O2J/translate.log"; die "translate"; }
+  # each helper an executable of the test's directory, its program's run at this level (argv.(0) the path it was called by)
+  selected | awk -F'\t' '$2 == "run" && $6 ~ /@helper=/ {print $1}' | while read -r id; do
+    local d=$O2J/run/$id hn hm
+    [ -s "$d/helpers.txt" ] || continue
+    while read -r hn hm; do
+      [ -f "$d/helper/$hn/out/files.txt" ] || continue
+      { printf '#!/bin/sh\nO2J_ARGV0=$0; export O2J_ARGV0\nexec env ARBACE_PATH=%q TMPDIR=%q GOMEMLIMIT=%q GOGC=%q GOMAXPROCS=1 %q %q' "$root/jdk/ocaml" "$O2J/tmp" "${O2J_GOMEMLIMIT:-2500MiB}" "${O2J_GOGC:-off}" "$(arbace_exe)" "$root/test/ocaml/o2j/run.ae"
+        for f in $(cat "$d/helper/$hn/out/files.txt"); do printf ' %q' "$f"; done
+        printf ' -- "$@"\n'; } > "$d/$hn"
+      chmod +x "$d/$hn"
+    done < "$d/helpers.txt"
+  done
+  # the programs with an environment run alone; the rest in shards
+  local i
+  awk -F'\t' '$NF == ""' "$bl" | sed 's/\t$//' > "$bl.batch"
+  rm -f "$O2J"/shard.*
+  split -n "l/$jobs" -d "$bl.batch" "$O2J/shard."
+  for i in "$O2J"/shard.[0-9]*; do o2j_shard "$i" "$i.res" & done
+  wait
+  cat "$O2J"/shard.*.res > "$O2J/results.tsv"
+  o2j_env_runs "$bl" "$O2J/results.tsv"
+  # check.tsv as oi's: ID STATUS SHA BYTES SECONDS NOTE
+  local out=$O2J/check-aot.tsv
+  : > "$out.new"
+  selected | awk -F'\t' '$2 == "run" {print $1}' | while read -r id; do
+    local base u d r st secs note=""; base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}; d=$O2J/run/$id
+    if grep -q '^(ocaml/error' "$d/$u.ae"; then
+      printf '%s\t-\t-\t0\t0\tdump: %s\n' "$id" "$(head -c 200 "$d/$u.ae" | tr '\n\t' '  ')" >> "$out.new"; continue
+    fi
+    r=$(grep -m1 -F "refused	$d/out	" "$O2J/translate.log" | cut -f3 || true)
+    if [ -n "$r" ]; then printf '%s\t-\t-\t0\t0\trefused: %s\n' "$id" "$r" >> "$out.new"; continue; fi
+    # a helper the typer or o2j refused (OC206 (a)): the test's row
+    local hn hm hu hw=""
+    if [ -s "$d/helpers.txt" ]; then
+      while read -r hn hm; do
+        hu=$(echo "${hm:0:1}" | tr a-z A-Z)${hm:1}
+        if grep -q '^(ocaml/error' "$d/helper/$hn/$hu.ae"; then hw="dump: helper: $hn: $(head -c 160 "$d/helper/$hn/$hu.ae" | tr '\n\t' '  ')"; break; fi
+        r=$(grep -m1 -F "refused	$d/helper/$hn/out	" "$O2J/translate.log" | cut -f3 || true)
+        if [ -n "$r" ]; then hw="refused: helper $hn: $r"; break; fi
+      done < "$d/helpers.txt"
+    fi
+    if [ -n "$hw" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$hw" >> "$out.new"; continue; fi
+    if [ -s "$d/cstubs.why" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$(cat "$d/cstubs.why")" >> "$out.new"; continue; fi
+    st=$(awk -F'\t' -v id="$id" '$1 == id {print $2}' "$O2J/results.tsv" | head -1)
+    secs=$(awk -F'\t' -v id="$id" '$1 == id {print $3}' "$O2J/results.tsv" | head -1)
+    [ -f "$d/o2j.out" ] || : > "$d/o2j.out"
+    note=$(grep -a -m1 -o 'o2j: .*' "$d/o2j.out" | head -c 300 | tr '\t' ' ' || true)
+    case $st in timeout) note="timeout ${TIMEOUT}s of CPU"; st=124 ;; crash*) note="$st"; st=125 ;; "") note="no result"; st=125 ;; esac
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$d/o2j.out" | cut -d' ' -f1)" "$(wc -c < "$d/o2j.out")" "$secs" "$note" >> "$out.new"
+    # the program's Lambda dump, judged: kept under O2J_KEEP=1 (queue 453-4 (a): a row profiled or retranslated without dumping it again)
+    [ "${O2J_KEEP:-}" = 1 ] || rm -f "$d/$u.ae"
+  done
+  LC_ALL=C sort "$out.new" > "$out"; rm -f "$out.new"; aot_key "$OI_DIR/corpus.tsv" > "$out.key"
+  local mode=judge; [ "$RECORD" = 1 ] && mode=record
+  { [ -n "$ONLY" ] || [ -n "$ONLY_LIST" ]; } && mode=$mode-only
+  # the native path's record is test/ocaml/check-aot-native.edn once the night's --record writes it; until then the native rows are
+  # judged against the oracle path's check-aot.edn (a row that differs a CHANGED line), and --record writes the native record
+  local res=$root/test/ocaml/check-aot.edn
+  if [ "$NATIVE" = 1 ] && { [ -f "$root/test/ocaml/check-aot-native.edn" ] || [ "$RECORD" = 1 ]; }; then
+    res=$root/test/ocaml/check-aot-native.edn
+    if [ ! -f "$res" ]; then cp "$root/test/ocaml/check-aot.edn" "$res"; fi
+    grep -q '^judge check-aot-native\.edn ' "$root/test/ocaml/controls.txt" || sed -n 's/^judge check-aot\.edn /judge check-aot-native.edn /p' "$root/test/ocaml/controls.txt" >> "$root/test/ocaml/controls.txt"
+  fi
+  local own; own=$(own_verdicts aot) || exit $?
+  OI_OWN=$own "$(arbace_exe)" "$root/test/ocaml/o2j_check.ae" "$mode" "$out" "$OI_DIR/corpus.tsv" "$REFS" "$O2J/oi.tsv" \
+    "$res" "$root/test/ocaml/divergences-aot.edn"
+}
+
+
+# ---- AOT's compiled level (OT9's first fix, doc/ocaml/DEFERRED-TRIAGE.md "As built: OT9's first fix"; OC92 (a), OC93 (a))
+#
+# The run corpus's programs translated by o2j in the compiled style (each program's units in a package ocaml.p<N>, the library's
+# units in ocaml.u, `clib`/`cprogs`), in shards of O2J_SHARD programs (default 8: a shard's j2g stays under 2 GiB); a shard is one Go
+# program: the runtime jdk/ocaml/, the library units its programs link and theirs, the dispatcher ocaml.u.Shard (`o2j shard`), and
+# the main package test/ocaml/o2j/main, translated by bin/j2g over the JDK's forms alone (--jdk: no Arbace runtime, so no compiled
+# namespaces and no base build) and built by bin/build-go; a shard whose j2g or build fails is split in two until the program that
+# fails is alone (its row "refused: j2g ..." or "refused: build ..."). Each program then runs alone (O2J_PROG=p<N>) under
+# limited_cpu (OI_TIMEOUT seconds of CPU, the wall cap four times), one Go thread; rows as the light level's, judged by
+# test/ocaml/o2j_check.ae against ocamlopt's runs and oi's into test/ocaml/check-aot-compiled.edn, classes
+# test/ocaml/divergences-aot-compiled.edn, known test/ocaml/aot-compiled-known.edn
+C2=$O2J/compiled
+C2_LIB=$O2J/clib
+C2_RESULTS=$root/test/ocaml/check-aot-compiled.edn
+C2_CLASSES=$root/test/ocaml/divergences-aot-compiled.edn
+# the shards' architecture: the host's, where the programs run (queue 396: on an arm64 host an amd64 shard exits 126); O2J_ARCH overrides
+C2_ARCH=${O2J_ARCH:-$(case $(uname -m) in aarch64|arm64) echo arm64 ;; *) echo amd64 ;; esac)}
+
+cmd_aot_clib() {
+  cmd_stdlib > "$OI_DIR/stdlib.log"
+  local key; key=$(o2j_key)
+  if [ -f "$C2_LIB/key" ] && [ "$(cat "$C2_LIB/key")" = "$key" ]; then return 0; fi
+  rm -rf "$C2_LIB"; mkdir -p "$C2_LIB"
+  # the libraries outside the stdlib translated once into ocaml.u after it (OT26 (a), OT25 (b)): unix, threads, compiler-libs' units
+  # and lib/testing; a program links those its header includes (cprogs' @UNIT entries) and those they need
+  # (and Dynlink's units, queue 373-1: the compiled level's plugins)
+  o2j clib "$LIB" "$C2_LIB" $(inc_units "unix systhreads str runtime_events dynlink complib testing") > "$O2J/clib-missing.txt"
+  echo "$key" > "$C2_LIB/key"
+}
+
+# c2_build SHARD-DIR PKG...: the shard's Go program SHARD-DIR/prog from the programs PKG... (the cprogs list's rows); status 1 and
+# SHARD-DIR/why (j2g's or the build's failure) when it does not build
+c2_build() {
+  local s=$1; shift
+  local p od
+  rm -rf "$s/forms" "$s/j2g" "$s/prog"; mkdir -p "$s/forms/ocaml/rt" "$s/forms/ocaml/u"
+  # a shard of programs with C stubs (C2_CAPI=1, OC215 (a)): the main with the C API (c2_capi_main's tree after the plain one)
+  local capi_main=""; [ "${C2_CAPI:-0}" = 1 ] && capi_main="--main $C2/capi-main"
+  cp "$O2J_RT"/*.ae "$s/forms/ocaml/rt/"
+  for p in "$@"; do
+    od=$(awk -F'\t' -v p="ocaml.$p" '$1 == p {print $2}' "$C2/cprogs.list")
+    mkdir -p "$s/forms/ocaml/$p"
+    while read -r f; do
+      case $f in "$C2_LIB"/*) cp "$f" "$s/forms/ocaml/u/" ;; *) cp "$f" "$s/forms/ocaml/$p/" ;; esac
+    done < "$od/files.txt"
+  done
+  o2j shard "$s/forms" $(printf 'ocaml.%s ' "$@") > "$s/shard.log" 2>&1 || { echo "o2j shard: $(tail -1 "$s/shard.log")" > "$s/why"; return 1; }
+  # (burst 2026-11-23) Properties.setProperty a root: j2g's System.getProperties (its support code) calls it, which reachability does
+  # not see; a program that reaches java.nio.file's default file system (Paths.get: ExtSys's read_directory, compiler-libs' Load_path)
+  # initializes StaticProperty through it
+  (cd "$root" && J2G_GO_EXE=$(arbace_exe) GOMAXPROCS=${O2J_BUILD_PROCS:-4} J2G_JOBS=2 GOMEMLIMIT=${O2J_J2G_MEM:-1700MiB} \
+     /usr/bin/time -f '%e s %M KB' -o "$s/j2g.time" bin/j2g --jdk jdk/forms --input "$s/forms" --root 'ocaml.u.Shard#main' --root 'java.util.Properties#setProperty' --main test/ocaml/o2j/main $capi_main --out "$s/j2g") > "$s/j2g.log" 2>&1 \
+    || { echo "j2g: $(grep -v '^\s' "$s/j2g.log" | tail -1 | head -c 200)" > "$s/why"; return 1; }
+  # a class of the program's that j2g could not analyze (its report's failures name ocaml/ classes) is the shard's failure
+  if grep -q '"class ocaml/[^"]*failed analysis' "$s/j2g/report.edn"; then
+    echo "j2g: $(grep -o '"class ocaml/[^"]*: analysis failed[^"]*"' "$s/j2g/report.edn" | sort -u | head -1 | head -c 200)" > "$s/why"; return 1
+  fi
+  (cd "$root" && REPR_GO_EXE=$(arbace_exe) GOMAXPROCS=${O2J_BUILD_PROCS:-4} GOFLAGS=-p=2 GOMEMLIMIT=1800MiB GOCACHE=$O2J/gocache \
+     heavy_run /usr/bin/time -f '%e s %M KB' -o "$s/build.time" bin/build-go --line-file --arch "$C2_ARCH" --work "$s/work" -o "$s/prog" --overlay "$C2_OVERLAY" --root "$root/x509roots" \
+     --main arbace/cmd/ocamlprog "$s/j2g/prog") > "$s/build.log" 2>&1 \
+    || { echo "build: $(grep -v '^\s' "$s/build.log" | tail -1 | head -c 200)" > "$s/why"; return 1; }
+  rm -rf "$s/work" "$s/forms"
+}
+
+# c2_shard SHARD-DIR PKG...: built, or split in two halves until each part builds or is one program (written to C2/refused.tsv)
+c2_shard() {
+  local s=$1; shift
+  echo "oi: compiled: shard $(basename "$s"), $# programs" >&2
+  # O2J_PLAN_ONLY=1: the shards planned, not built (their programs and bytes in C2/plan.tsv)
+  if [ "${O2J_PLAN_ONLY:-}" = 1 ]; then printf '%s\t%s\n' "$(basename "$s")" "$*" >> "$C2/plan.tsv"; return 0; fi
+  if c2_build "$s" "$@"; then printf '%s\t%s\n' "$s/prog" "$*" >> "$C2/built.tsv"; return 0; fi
+  if [ $# = 1 ]; then printf '%s\t%s\n' "$1" "$(cat "$s/why")" >> "$C2/refused.tsv"; return 0; fi
+  local h=$(($# / 2))
+  c2_shard "${s}a" "${@:1:$h}"
+  c2_shard "${s}b" "${@:$((h + 1))}"
+}
+
+# c2_tool_units FILE (burst 2026-11-23): a tool's units (one path a line) as cprogs.list's fields, each followed by a tab: a unit of the
+# libraries clib translated (the stdlib's, unix, threads, str, runtime_events, dynlink, compiler-libs, testing) @UNIT, any other its path
+c2_tool_units() {
+  local f dir
+  while read -r f; do
+    [ -n "$f" ] || continue; dir=$(dirname "$f")
+    case $dir in
+      "${LIB_NATIVE:-$LIB}"|"$LIB"|"$UNIXLIB"|"$THREADLIB"|"$STRLIB"|"$RELIB"|"$DYNLIB"|"$COMPLIB"|"${TESTLIB_NATIVE:-$TESTLIB}"|"$TESTLIB") printf '@%s\t' "$(basename "$f" .ae)" ;;
+      *) printf '%s\t' "$f" ;;
+    esac
+  done < "$1"
+}
+
+# c2_bytes PKG DIR: the bytes of program PKG's translated forms (DIR/out) and of the library units it links (cprogs.list's row)
+c2_bytes() {
+  local n u t=0
+  n=$(du -sb "$2/out" 2>/dev/null | cut -f1); t=${n:-0}
+  for u in $(awk -F'\t' -v p="$1" '$1 == p { for (i = 3; i < NF; i++) print $i }' "$C2/cprogs.list"); do
+    n=$(du -sb "$C2_LIB/${u#@}.ae" 2>/dev/null | cut -f1); t=$((t + ${n:-0}))
+  done
+  echo "$t"
+}
+
+# c2_measure SHARD-DIR BYTES: the shard's row of C2/shards.tsv (its bytes, j2g's and the build's wall seconds and peak KB)
+c2_measure() {
+  printf '%s\t%s\t%s\t%s\n' "$(basename "$1")" "$2" "$(cat "$1/j2g.time" 2>/dev/null | tr '\n' ' ')" "$(cat "$1/build.time" 2>/dev/null | tr '\n' ' ')" >> "$C2/shards.tsv"
+}
+
+# c2_programs OUT: the programs of C2/cprogs.list (PKG OUT-DIR UNIT..., tabs) and C2/progs.tsv (ID PKG DIR ARGS ENV ARGV0, by \037: read
+# collapses empty fields between tabs) translated
+# (o2j cprogs), built in shards and each run alone, its row appended to OUT (ID STATUS SHA BYTES SECONDS NOTE)
+c2_programs() {
+  local outnew=$1 id p d args env a0
+  o2j cprogs "$C2_LIB" "$C2/cprogs.list" > "$C2/translate.log" 2>&1 || { tail -5 "$C2/translate.log"; die "translate"; }
+  # the shards (programs o2j refused stay out)
+  : > "$C2/built.tsv"; : > "$C2/refused.tsv"
+  # OT20 (b): a shard ends at O2J_SHARD programs or, when O2J_SHARD_BYTES is set, before its programs' translated forms (their
+  # out directories, the library units they link counted once a program) pass that many bytes; each shard's bytes and its j2g's and
+  # build's peaks are written to C2/shards.tsv, the measure a cap is chosen by
+  # OT25 (a): a shard holds at most O2J_SHARD_UNIX programs that include unix (default 3: their Sock and ExtProc reach java.net's and
+  # ProcessBuilder's JDK classes, 6.1 GB for five such programs)
+  local size=${O2J_SHARD:-8} cap=${O2J_SHARD_BYTES:-0} ucap=${O2J_SHARD_UNIX:-3} k=0 pkgs=() bytes=0 b nu=0 hasu
+  : > "$C2/shards.tsv"
+  # OC215 (a): the programs with C stubs (the ninth field 1) in shards of their own, built with the C API's main (C2_CAPI)
+  local hps hp capi shcapi=0
+  while IFS=$'\037' read -r id p d args env a0 hasu hps capi; do
+    grep -q -F "refused	$d/out	" "$C2/translate.log" && continue
+    [ -s "$d/helper.why" ] && continue
+    capi=${capi:-0}
+    b=$(c2_bytes "$p" "$d")
+    if [ ${#pkgs[@]} -gt 0 ] && { { [ "$cap" -gt 0 ] && [ $((bytes + b)) -gt "$cap" ]; } || { [ "$hasu" = 1 ] && [ "$nu" -ge "$ucap" ]; } || [ "$capi" != "$shcapi" ]; }; then
+      k=$((k + 1)); C2_CAPI=$shcapi c2_shard "$C2/s$k" "${pkgs[@]}"; c2_measure "$C2/s$k" "$bytes"; pkgs=(); bytes=0; nu=0
+    fi
+    shcapi=$capi
+    pkgs+=("$p"); bytes=$((bytes + b)); [ "$hasu" = 1 ] && nu=$((nu + 1))
+    # its helpers' packages beside it (OC206 (a)): the same shard, one program
+    for hp in $hps; do pkgs+=("${hp%%:*}"); done
+    if [ ${#pkgs[@]} = "$size" ]; then k=$((k + 1)); C2_CAPI=$shcapi c2_shard "$C2/s$k" "${pkgs[@]}"; c2_measure "$C2/s$k" "$bytes"; pkgs=(); bytes=0; nu=0; fi
+  done < "$C2/progs.tsv"
+  if [ ${#pkgs[@]} -gt 0 ]; then k=$((k + 1)); C2_CAPI=$shcapi c2_shard "$C2/s$k" "${pkgs[@]}"; c2_measure "$C2/s$k" "$bytes"; fi
+  if [ "${O2J_PLAN_ONLY:-}" = 1 ]; then echo "oi: compiled: $k shards planned (O2J_PLAN_ONLY): $C2/plan.tsv, $C2/shards.tsv" >&2; return 0; fi
+  # the runs: each program alone, in its directory (C2/run/ID), argv.(0) its dump as the light level's
+  local prog st t0 t1 note r kv
+  while IFS=$'\037' read -r id p d args env a0 hasu hps capi; do
+    if [ -s "$d/helper.why" ]; then printf '%s\t-\t-\t0\t0\t%s\n' "$id" "$(cat "$d/helper.why")" >> "$outnew"; continue; fi
+    r=$(grep -m1 -F "refused	$d/out	" "$C2/translate.log" | cut -f3 || true)
+    [ -n "$r" ] || r=$(awk -F'\t' -v p="$p" '$1 == p {print $2}' "$C2/refused.tsv" | head -1)
+    for hp in $hps; do
+      [ -n "$r" ] && break
+      r=$(grep -m1 -F "refused	$d/helper/${hp#*:}/out	" "$C2/translate.log" | cut -f3 || true)
+      [ -n "$r" ] || r=$(awk -F'\t' -v p="${hp%%:*}" '$1 == p {print $2}' "$C2/refused.tsv" | head -1)
+      [ -n "$r" ] && r="helper ${hp#*:}: $r"
+    done
+    if [ -n "$r" ]; then printf '%s\t-\t-\t0\t0\trefused: %s\n' "$id" "$r" >> "$outnew"; continue; fi
+    prog=$(awk -F'\t' -v p="$p" '{ n = split($2, a, " "); for (i = 1; i <= n; i++) if (a[i] == p) print $1 }' "$C2/built.tsv" | head -1)
+    # each helper the test's directory's executable: the shard's program, O2J_PROG naming the helper's package (OC206 (a))
+    for hp in $hps; do
+      printf '#!/bin/sh\nO2J_ARGV0=$0; export O2J_ARGV0\nexec env O2J_PROG=%q GOMAXPROCS=1 GOMEMLIMIT=%q %q "$@"\n' "${hp%%:*}" "${O2J_GOMEMLIMIT:-900MiB}" "$prog" > "$d/${hp#*:}"
+      chmod +x "$d/${hp#*:}"
+    done
+    st=0; t0=$(date +%s.%N); times > "$d/cpu0"
+    case " $env " in
+      *" @hook=run "*)
+        # the run hook (OC203 (a)): its program the shard's, O2J_PROG naming the program
+        prog_script "$d/program" env O2J_PROG="$p" O2J_ARGV0="$a0" GOMAXPROCS=1 GOMEMLIMIT="${O2J_GOMEMLIMIT:-900MiB}" "$prog" $args
+        hook_run "$id" "$d" "$d/o2j.out" "$env" limited_cpu "$TIMEOUT" "$(oi_wall)" || st=$? ;;
+      *) (cd "$d" && O2J_PROG=$p O2J_ARGV0=$a0 GOMAXPROCS=1 GOMEMLIMIT=${O2J_GOMEMLIMIT:-900MiB} \
+           run_redirected "$env" "$d/o2j.out" limited_cpu "$TIMEOUT" "$(oi_wall)" "$prog" $args) || st=$? ;;
+    esac
+    case " $env " in *" @check=check-program-output "*) hook_check "$id" "$d" "$d/o2j.out" "$env" ;; esac
+    # (burst 2026-11-23, 528-8 (a): header.awk's objinfo mode at this level, the compiler's output judged beside the tool's, as
+    # o2j_env_runs' at the light level)
+    [ -z "$(tool_of "$env")" ] || tool_output "$(tool_of "$env")" "$id" "$d" "$d/o2j.out"
+    [ -z "$(ocamldoc_of "$env")" ] || ocamldoc_output "$id" "$d" "$d/o2j.out"
+    t1=$(date +%s.%N); times > "$d/cpu1"
+    local cpu; cpu=$(oi_cpu_secs "$d/cpu0" "$d/cpu1")
+    note=$(grep -a -m1 -o 'o2j: .*' "$d/o2j.out" | head -c 300 | tr '\t' ' ' || true)
+    oi_limit_kill "$st" "$cpu" "$(echo "$t1 - $t0" | bc)" && note="timeout ${TIMEOUT}s of CPU"
+    st=$(oi_status "$st" "$cpu")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$d/o2j.out" | cut -d' ' -f1)" "$(wc -c < "$d/o2j.out")" "$(echo "$t1 - $t0" | bc)" "$note" >> "$outnew"
+  done < "$C2/progs.tsv"
+}
+
+# c2_capi_main: C2/capi-main, the main's tree with the C API (OC215 (a)): test/ocaml/o2j/capi (capi.go and the package's listing with
+# it) and the packages arbace/oi and arbace/oicapi as Go forms (j2g copies ci and crt into every program itself)
+c2_capi_main() {
+  local m=$C2/capi-main p
+  rm -rf "$m"; mkdir -p "$m/go/arbace"
+  cp -r "$root/test/ocaml/o2j/capi/go" "$m/"
+  for p in oi oicapi; do
+    cp "$root/go/arbace/$p.ae" "$m/go/arbace/"
+    mkdir -p "$m/go/arbace/$p"; cp "$root/go/arbace/$p"/*.ae "$m/go/arbace/$p/"
+  done
+}
+
+cmd_check_compiled() {
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_corpus > "$OI_DIR/corpus.log"; cmd_aot_clib; cmd_build
+  # the native path (TY24 (a), as the light level's: OC202): the programs typed by Arbace's typer (o2j_dump's), oi's column too
+  if [ "$NATIVE" = 1 ]; then
+    LIB_NATIVE=$LIB; TESTLIB_NATIVE=$TESTLIB; RUN_DIR=$OI_DIR/run-native
+    export OI_TYPER_THREADS=${OI_TYPER_THREADS:-1} OI_TYPER_GOMEMLIMIT=${OI_TYPER_GOMEMLIMIT:-1200MiB}
+    export -f typer_ns arbace_exe die native_dir o2j_dump o2j_dump_file; export NATIVE LIB_NATIVE TESTLIB_NATIVE RUN_DIR OI_STDLIB root TOP
+  fi
+  export -f oi_one limited_cpu arbace_exe o2j_dump_file o2j_helpers; export OI_DIR TESTS TESTLIB UNIXLIB TIMEOUT EXE LIB OCD GOMEMLIMIT root
+  mkdir -p "$O2J"; rm -rf "$C2"; mkdir -p "$C2/run"
+  selected > "$C2/selected.tsv"; need_selection "$C2/selected.tsv"; export OI_SELECTED=$C2/selected.tsv
+  local oirows=$OI_DIR/check.tsv; [ "$NATIVE" = 1 ] && oirows=$OI_DIR/check-native.tsv
+  oi_rows_for "$oirows" "$C2/oi.tsv" "$C2/selected.tsv" oi_one 4 "$OI_DIR/corpus.tsv"
+  C2_OVERLAY=$(cd "$root" && ARBACE_HOST_EXE=$(arbace_exe) bin/jrt overlay | tail -1) || die "bin/jrt overlay"
+  c2_capi_main
+  # the dumps, as the light level's (o2j_dump), into C2/run/ID
+  local id kind flags incs args env base u d n=0
+  : > "$C2/cprogs.list"; : > "$C2/progs.tsv"
+  while IFS=$'\037' read -r id kind flags incs args env; do
+    base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}; d=$C2/run/$id
+    if [ "$NATIVE" = 1 ]; then
+      (O2J=$C2 o2j_dump "$id" "$flags" "$incs" "$env")
+    else
+      rm -rf "$d"; mkdir -p "$d"; cp "$(test_src "$id")" "$d/"
+      mll_gen "$d" "$base" > "$d/ocamllex.why" || printf '(ocaml/error "%s")\n' "$(sed 's/^dump: //' "$d/ocamllex.why")" > "$d/$u.ae"
+      [ -f "$d/$u.ae" ] || (cd "$d" && "$OCD" --mode lambda --simplify $flags $(inc_I "$incs") --prefix "$base" --file "$base.ml" "$base.ml" > "$u.ae" 2> dump.log) || true
+      rm -f "$d/$base.cmi" "$d/$base.cmo"
+    fi
+    grep -q '^(ocaml/error' "$d/$u.ae" && continue
+    n=$((n + 1))
+    local pn=$n
+    # the library units of its includes from ocaml.u (@UNIT: clib translated them once, OT26 (a)), not translated into its package
+    # (a plugin test's main program units before its own and its plugins as +DUMP, the registry's, queue 373-1; its run reads the
+    # program's interface digests)
+    local dm=""
+    # (burst 2026-11-23) the main units of clib's libraries as @UNIT (ocamldoc's: compiler-libs, unix, str, dynlink), the others its own
+    [ -s "$d/dynmains.txt" ] && dm=$(c2_tool_units "$d/dynmains.txt")
+    [ -s "$d/dynplugins.txt" ] && dm="$dm$(sed 's/^/+/; s/$/\t/' "$d/dynplugins.txt" | tr -d '\n')"
+    case " $env " in *" @dyn="*) env="$env OI_DYNLINK_IMPORTS=$d/dynlink.imports" ;; esac
+    # (burst 2026-11-23, 528-8 (a)) header.awk's ocamldoc mode at this level: the run's arguments (o2j_dump's D/ocamldoc.args) and the
+    # program's interface digests for Dynlink's checks of the plugins (the registry's: D/dynplugins.txt)
+    if [ -n "$(ocamldoc_of "$env")" ]; then args=$(cat "$d/ocamldoc.args"); env="$env OI_DYNLINK_IMPORTS=$ODOC/main.imports"; fi
+    # (burst 2026-11-23, 528-8 (a)) a tool's own units (oi_tool_prog's D/tool.units, in link order: dumpobj's) in place of its includes':
+    # those of clib's libraries as @UNIT, the tool's others translated into its package
+    if [ -s "$d/tool.units" ]; then
+      printf 'ocaml.p%s\t%s\t%s%s%s\n' "$n" "$d/out" "$(c2_tool_units "$d/tool.units")" "$dm" "$d/$u.ae" >> "$C2/cprogs.list"
+    else
+    printf 'ocaml.p%s\t%s\t%s%s%s\n' "$n" "$d/out" "$(inc_units "$incs" "$d/$u.ae" | sed -e 's|.*/|@|' -e 's/\.ae$/\t/' | tr -d '\n')" "$dm" "$d/$u.ae" >> "$C2/cprogs.list"
+    fi
+    # the OCaml helpers of its header (OC206 (a)): a package each, in the test's shard, named by the helper's executable (pN:NAME, the eighth
+    # field); a helper refused by the dump makes the test's row (C2/run/ID/helper.why)
+    local hps="" hn hm hu
+    rm -f "$d/helper.why"
+    case $env in *@helper=*)
+      (O2J=$C2 NATIVE=${NATIVE:-0} o2j_helpers "$id" "$d" "$flags" "$incs" "$env") > "$d/helpers.txt"
+      while read -r hn hm; do
+        hu=$(echo "${hm:0:1}" | tr a-z A-Z)${hm:1}
+        if grep -q '^(ocaml/error' "$d/helper/$hn/$hu.ae"; then echo "dump: helper: $hn: $(head -c 160 "$d/helper/$hn/$hu.ae" | tr '\n\t' '  ')" > "$d/helper.why"; break; fi
+        n=$((n + 1))
+        printf 'ocaml.p%s\t%s\t%s%s\n' "$n" "$d/helper/$hn/out" "$(inc_units "$incs" "$d/helper/$hn/$hu.ae" | sed -e 's|.*/|@|' -e 's/\.ae$/\t/' | tr -d '\n')" "$d/helper/$hn/$hu.ae" >> "$C2/cprogs.list"
+        hps="$hps${hps:+ }p$n:$hn"
+      done < "$d/helpers.txt" ;;
+    esac
+    # the program's own C stubs (OC215 (a)): their node program built by ci as oi's (cstubs_nodes), OI_CSTUBS in the run's
+    # environment, the ninth field 1 (a shard of its own, with the C API's main); a build that fails is the program's row
+    local cs="" kv capi=0 nodes
+    for kv in $env; do case $kv in @cstubs=*) cs=${kv#@cstubs=} ;; esac; done
+    if [ -n "$cs" ] && [ ! -s "$d/helper.why" ]; then
+      local csdir; csdir=$(dirname "$TESTS/$id"); [ -f "$d/cstubs.here" ] && csdir=$d
+      if nodes=$(cstubs_nodes "$csdir" "$cs" 2> "$d/cnodes.err"); then env="$env OI_CSTUBS=$nodes"; capi=1
+      else echo "cstubs: $(grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/cnodes.err" | tail -1 | head -c 200 | tr '\t' ' ')" > "$d/helper.why"; fi
+    fi
+    # the seventh field: 1 for a program that includes unix (OT25 (a): at most O2J_SHARD_UNIX of them a shard)
+    printf '%s\037p%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$id" "$pn" "$d" "$args" "$env" "$d/$u.ae" "$(case " $incs " in *" unix "*) echo 1 ;; *) echo 0 ;; esac)" "$hps" "$capi" >> "$C2/progs.tsv"
+  done < <(awk -F'\t' '$2 == "run"' "$C2/selected.tsv" | tr '\t' '\037')
+  local out=$C2/check.tsv
+  : > "$out.new"
+  c2_programs "$out.new"
+  [ "${O2J_PLAN_ONLY:-}" = 1 ] && return 0
+  # the dumps the oracle refused
+  awk -F'\t' '$2 == "run" {print $1}' "$C2/selected.tsv" | while read -r id; do
+    base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}; d=$C2/run/$id
+    if [ -f "$d/$u.ae" ] && grep -q '^(ocaml/error' "$d/$u.ae"; then
+      printf '%s\t-\t-\t0\t0\tdump: %s\n' "$id" "$(head -c 200 "$d/$u.ae" | tr '\n\t' '  ')" >> "$out.new"
+    fi
+  done
+  LC_ALL=C sort "$out.new" > "$out"; rm -f "$out.new"
+  [ "${O2J_KEEP:-}" = 1 ] || rm -f "$C2"/s*/prog
+  local mode=judge; [ "$RECORD" = 1 ] && mode=record
+  [ -n "$ONLY" ] && mode=$mode-only
+  # the native path's record (OC202): test/ocaml/check-aot-compiled-native.edn once a --record writes it, the oracle path's until then
+  local res=$C2_RESULTS
+  if [ "$NATIVE" = 1 ] && { [ -f "$root/test/ocaml/check-aot-compiled-native.edn" ] || [ "$RECORD" = 1 ]; }; then
+    res=$root/test/ocaml/check-aot-compiled-native.edn
+    [ -f "$res" ] || cp "$C2_RESULTS" "$res"
+  fi
+  # (the tests' own verdicts, as the light level's: a plugin test has no ocamlopt run of its own; queue 373-1)
+  local own; own=$(own_verdicts aot) || exit $?
+  OI_OWN=$own O2J_LEVEL=compiled O2J_KNOWN=$root/test/ocaml/aot-compiled-known.edn O2J_SLOW=$root/test/ocaml/aot-compiled-slow.edn \
+    "$(arbace_exe)" "$root/test/ocaml/o2j_check.ae" "$mode" "$out" "$OI_DIR/corpus.tsv" "$REFS" "$C2/oi.tsv" "$res" "$C2_CLASSES"
+}
+
+# ---- the pins' evidence (re-review 049's finding 5, 056's finding 2): a known entry of kind "status " carries a prefix of the output's sha256; the
+# digests of the runs the pins were checked against are committed in test/ocaml/pins-attested.tsv (LEVEL ID STATUS SHA256, level oi or aot; lines
+# starting with # say which commit and which keys of runs they come from), written by `bin/oi pins --attest` from the rows of runs whose key file
+# is the current key (oi: .tmp/oi/check.tsv, .tmp/o7/check.tsv with oi_key; aot: .tmp/o6/check-aot.tsv, .tmp/o7/aot/check.tsv with aot_key; a
+# missing or stale file is skipped and said) and checked, no run, by `bin/oi pins`, which `bin/oi divergences` and `suite divergences` run: every
+# pin has an attested row whose digest starts with it, and no attested row lacks a pin; a header key unlike the current key of a run present is noted
+PINS_ATTESTED=${OI_PINS_ATTESTED:-$root/test/ocaml/pins-attested.tsv}
+pins_of() { # LEVEL KNOWN.edn: LEVEL, ID and SHA prefix of each pin
+  awk -F'"' -v lv="$1" '/^ \[/ && $6 == "status " && $8 != "" { printf "%s\t%s\t%s\n", lv, $2, $8 }' "$2"
+}
+pins_all() { pins_of oi "${OI_KNOWN_DIR:-$root/test/ocaml}/oi-known.edn"; pins_of aot "${OI_KNOWN_DIR:-$root/test/ocaml}/aot-known.edn"; }
+# pins_runs LEVEL: "FILE TAG" for each rows file of the level whose key file is the current key (TAG: level, corpus and the key's first 12 digits)
+pins_runs() {
+  local lv=$1 spec f c k want t=${OI_PINS_RUNS:-$root/.tmp}
+  if [ "$lv" = oi ]; then set -- "$t/oi/check.tsv:$t/oi/corpus.tsv:program" "$t/o7/check.tsv:$t/o7/corpus.tsv:suite"
+  else set -- "$t/o6/check-aot.tsv:$t/oi/corpus.tsv:program" "$t/o7/aot/check.tsv:$t/o7/corpus.tsv:suite"; fi
+  for spec in "$@"; do
+    f=${spec%%:*}; c=${spec#*:}; c=${c%%:*}; k=${spec##*:}
+    if [ ! -f "$f" ] || [ ! -f "$f.key" ] || [ ! -f "$c" ]; then echo "oi: pins: $lv $k run skipped: $f or its key is missing" >&2; continue; fi
+    # OI_PINS_FAKE_KEY: the key every run must carry (a test of --attest that fabricates its runs: no tree, no stage 0)
+    if [ -n "${OI_PINS_FAKE_KEY:-}" ]; then want=$OI_PINS_FAKE_KEY
+    elif [ "$lv" = oi ]; then want=$(oi_key "$c"); else want=$(aot_key "$c"); fi
+    if [ "$(cat "$f.key")" != "$want" ]; then echo "oi: pins: $lv $k run skipped: $f was made by another key" >&2; continue; fi
+    echo "$f $lv-$k=${want:0:12}"
+  done
+}
+# pins_header_note: the keys the attested file's first line names against the current keys of the runs present (re-review 072's finding 2): a run
+# whose corpus file is there and whose current key can be had, and differs from the header's, is said, a note on stderr, not a failure (the rows
+# may still be the same: re-attest after a run of the current key)
+pins_header_note() {
+  local h tag k lv run c cur t=${OI_PINS_RUNS:-$root/.tmp}
+  h=$(head -1 "$PINS_ATTESTED")
+  case $h in '# attested '*', keys of the runs:'*) ;; *) echo "oi: pins: note: the first line of $PINS_ATTESTED names no keys of runs (bin/oi pins --attest writes them)" >&2; return 0 ;; esac
+  for tag in ${h#*, keys of the runs:}; do
+    k=${tag#*=}; run=${tag%%=*}; lv=${run%%-*}; run=${run#*-}
+    case $run in program) c=$t/oi/corpus.tsv ;; suite) c=$t/o7/corpus.tsv ;; *) continue ;; esac
+    [ -f "$c" ] || continue
+    if [ -n "${OI_PINS_FAKE_KEY:-}" ]; then cur=$OI_PINS_FAKE_KEY
+    elif [ "$lv" = oi ]; then cur=$(oi_key "$c" 2>/dev/null) || continue
+    else [ -r "$LIB/key" ] || continue; cur=$(aot_key "$c" 2>/dev/null) || continue; fi
+    [ "${cur:0:12}" = "$k" ] || echo "oi: pins: note: the attested rows of the $lv $run run come from key $k, the current key is ${cur:0:12}: they may be stale (a run of the current key, then bin/oi pins --attest)" >&2
+  done
+  return 0
+}
+cmd_pins() {
+  local pl=$OI_DIR/pins.list; pins_all | LC_ALL=C sort > "$pl"
+  [ -s "$pl" ] || die "pins: no pin found in the known files"
+  if [ "${1:-}" = --attest ]; then
+    local lv id sha st row bad=0 files tags="" f t files_oi files_aot
+    : > "$PINS_ATTESTED.new"
+    files_oi=$(pins_runs oi) || true; files_aot=$(pins_runs aot) || true
+    tags=$(printf '%s\n%s\n' "$files_oi" "$files_aot" | awk 'NF { printf " %s", $2 }')
+    while IFS=$'\t' read -r lv id sha; do
+      if [ "$lv" = oi ]; then files=$files_oi; else files=$files_aot; fi
+      row=""
+      while read -r f t; do
+        [ -n "$f" ] || continue
+        row=$(awk -F'\t' -v id="$id" '$1 == id { print $2 "\t" $3; exit }' "$f") || true
+        [ -n "$row" ] && break
+      done <<< "$files"
+      [ -n "$row" ] || { echo "pins: $lv $id: no row in a run of the current key" >&2; bad=1; continue; }
+      st=${row%%$'\t'*}; row=${row#*$'\t'}
+      case $row in "$sha"*) printf '%s\t%s\t%s\t%s\n' "$lv" "$id" "$st" "$row" >> "$PINS_ATTESTED.new" ;; *) echo "pins: $lv $id: the run's digest $row does not start with the pin $sha" >&2; bad=1 ;; esac
+    done < "$pl"
+    [ "$bad" = 0 ] || { rm -f "$PINS_ATTESTED.new"; die "pins: not attested"; }
+    { echo "# attested $(git -C "$root" describe --match 'arbace-*' --always --dirty 2>/dev/null || echo unknown), keys of the runs:$tags"
+      LC_ALL=C sort "$PINS_ATTESTED.new"; } > "$PINS_ATTESTED"; rm -f "$PINS_ATTESTED.new"
+    echo "oi: pins: $(grep -vc '^#' "$PINS_ATTESTED") attested in $PINS_ATTESTED"; return 0
+  fi
+  [ -r "$PINS_ATTESTED" ] || die "pins: $PINS_ATTESTED cannot be read (bin/oi pins --attest)"
+  local n=0 lv id sha rest bad=0
+  while IFS=$'\t' read -r lv id sha; do
+    n=$((n + 1))
+    awk -F'\t' -v lv="$lv" -v id="$id" -v sha="$sha" '$0 !~ /^#/ && $1 == lv && $2 == id && index($4, sha) == 1 { f = 1 } END { exit !f }' "$PINS_ATTESTED" || { echo "PIN $lv $id: no attested digest starts with $sha" >&2; bad=1; }
+  done < "$pl"
+  while IFS=$'\t' read -r lv id rest; do
+    case $lv in '#'*) continue ;; esac
+    awk -F'\t' -v lv="$lv" -v id="$id" '$1 == lv && $2 == id { f = 1 } END { exit !f }' "$pl" || { echo "STALE $lv $id: attested, but no longer pinned" >&2; bad=1; }
+  done < "$PINS_ATTESTED"
+  [ "$bad" = 0 ] || { echo "oi: pins: not attested" >&2; return 1; }
+  pins_header_note
+  echo "oi: pins: $n pins, each attested by a recorded digest"
+}
+
+# ---- O8: the tests of the judges and levels as one verb (OC120 (b), OC130 (b), OC112 (b): the gate's ocaml-judges step)
+# test/ocaml/*_test.bash on stage 0 (ARBACE_HOST_EXE, else the checkout's), the dumps' determinism over two runs, then the expect
+# check against test/ocaml/ref-expect.edn; each runs, the first failure's status returned
+cmd_judges_test() {
+  local exe t rc=0 noexp="" part=all; exe=$(arbace_exe); export ARBACE_HOST_EXE=$exe
+  # GT9 (GTS222's budget): --no-expect leaves out the whole runs of the expect action (suite expect and judges_test's two whole-run
+  # cases: about 9 minutes of the 9.5); the --only cases of it stay, the whole run is the clean run's.
+  # OC181 (a) (the user, 2026-11-07): --fixtures, the judges' own tests on synthetic inputs, no toolchain (the gate's ocaml-judges, on no
+  # :ocaml host): judges_test without the expect action's cases, repr_levels_test without its ocdump cases, floors_test, oi_key_test,
+  # aot_oi_column_test, rollup_native_test; --oracle, the parts that run the host's toolchain (the oracle tier's ocaml-oracle): the dumps' determinism (ocdump
+  # twice), judges_test and repr_levels_test whole (their expect and ocdump cases) and the expect check (suite expect)
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --no-expect) noexp=1 ;;
+      --fixtures) part=fixtures ;;
+      --oracle) part=oracle ;;
+      *) die "judges-test: unknown option $1" ;;
+    esac
+    shift
+  done
+  [ -z "$noexp" ] || export OI_JUDGES_NO_EXPECT=1
+  if [ "$part" != oracle ]; then
+    [ "$part" = fixtures ] && export OI_JUDGES_NO_HOST=1
+    for t in judges_test repr_levels_test floors_test oi_key_test aot_oi_column_test rollup_native_test; do
+      echo "== $t"; bash "$root/test/ocaml/$t.bash" || { echo "FAIL $t"; rc=1; }
+    done
+    unset OI_JUDGES_NO_HOST
+  fi
+  [ "$part" = fixtures ] && return $rc
+  if [ "$part" = oracle ]; then
+    # the two files whole (their fixture cases with the toolchain's: cheap beside the expect runs)
+    echo "== judges_test (with the expect action's cases)"; bash "$root/test/ocaml/judges_test.bash" || { echo "FAIL judges_test"; rc=1; }
+    echo "== repr_levels_test (with the ocdump cases)"; bash "$root/test/ocaml/repr_levels_test.bash" || { echo "FAIL repr_levels_test"; rc=1; }
+  fi
+  echo "== dumps_determinism_test 2"; bash "$root/test/ocaml/dumps_determinism_test.bash" 2 || { echo "FAIL dumps_determinism_test"; rc=1; }
+  if [ -n "$noexp" ]; then echo "== suite expect: left out (--no-expect)"
+  else echo "== suite expect"; cmd_suite expect || { echo "FAIL suite expect"; rc=1; }; fi
+  return $rc
+}
+
+# ---- the suite (O7)
+. "$root/bin/lib/oi/suite.bash"
+. "$root/bin/lib/oi/ppx.bash"
+# ---- the native front end (doc/ocaml/TYPER.md)
+. "$root/bin/lib/oi/typer.bash"
+# the directories the verbs redirect into before they run (re-review 042 and 049: `bin/oi key` and `suite key` open .tmp/oi/corpus.log and
+# .tmp/o7/corpus.log before cmd_corpus's mkdir)
+mkdir -p "$OI_DIR" "$S" "$O2J"
+
+cmd=${1:-}
+[ -n "$cmd" ] || { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2; }
+shift
+case $cmd in
+  stdlib) [ $# -eq 0 ] || [ "$1" = --ocamlc ] || die "usage: bin/oi stdlib [--ocamlc]"; cmd_stdlib ;;
+  build) cmd_build ;;
+  test) cmd_test ;;
+  run) if [ "${1:-}" = --ocdump ]; then shift; cmd_run "$@"; else cmd_run_native "$@"; fi ;;
+  run-native) cmd_run_native "$@" ;;
+  depend) cmd_depend "$@" ;;
+  typer-check) cmd_typer_check "$@" ;;
+  objinfo-check) cmd_objinfo_check "$@" ;;
+  stdlib-check) cmd_stdlib_check "$@" ;;
+  typer-probe) cmd_typer_probe "$@" ;;
+  repl) cmd_repl "$@" ;;
+  repl-check) cmd_repl_check "$@" ;;
+  corpus) cmd_corpus ;;
+  # the key of the default path's rows (OI_CHECK_DEFAULT: native, TY24 (a); ocdump the oracle's)
+  key) [ "${OI_CHECK_DEFAULT:-native}" = native ] && NATIVE=1; cmd_corpus > "$OI_DIR/corpus.log"; oi_key "$OI_DIR/corpus.tsv" ;;
+  record-ref) cmd_record_ref "$@" ;;
+  check) cmd_check "$@" ;;
+  table-check) cmd_table_check ;;
+  divergences) cmd_divergences "$@" ;;
+  # OC185 (a): REAP's eval and AOT cells to the native records once each has no fewer passes (test/ocaml/oc185.ae; --apply edits
+  # test/reap/cells.edn and test/crops/independence.edn)
+  reap-switch) (cd "$root" && "$(arbace_exe)" "$root/test/ocaml/oc185.ae" "$([ "${2:-}" = --apply ] && echo apply || echo compare)") ;;
+  aot-cpu) o2j_cpu ;;
+  pins) cmd_pins "$@" ;;
+  own-verdicts) cmd_own_verdicts "$@" ;;
+  oi-limits) echo "$TIMEOUT $(oi_wall)" ;;
+  oi-status) oi_status "$@" ;;
+  oi-limit-kill) if oi_limit_kill "$@"; then echo timeout; else echo own; fi ;;
+  oi-cpu) oi_cpu_secs "$@" ;;
+  aot-lib) cmd_aot_lib ;;
+  aot-clib) cmd_aot_clib; echo "oi: aot-clib: $(wc -l < "$O2J/clib-missing.txt") missing externals lines, in $C2_LIB" ;;
+  aot-run) cmd_aot_run "$@" ;;
+  suite) cmd_suite "$@" ;;
+  ppx) cmd_ppx "$@" ;;
+  judges-test) cmd_judges_test "$@" ;;
+  *) die "unknown command $cmd" ;;
+esac

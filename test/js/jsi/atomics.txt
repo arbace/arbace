@@ -1,0 +1,209 @@
+# jsi selfcheck atomics (doc/js/SPEC.md §12, JS5.6b): the Atomics object (ValidateIntegerTypedArray,
+# ValidateAtomicAccess, RevalidateAtomicAccess, AtomicReadModifyWrite over NumericToRawBytes and RawBytesToNumeric,
+# compareExchange, load, store, isLockFree, pause), DoWait (Atomics.wait and Atomics.waitAsync: the not-equal and
+# timed-out results, the async fast path, the promise of %Promise%), Atomics.notify (the waiter list's order, the count),
+# [[CanBlock]], and test262's agents ($262.agent: start, broadcast, receiveBroadcast, report, getReport, sleep,
+# monotonicNow) with the host's setTimeout, a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header).
+# Each EXPECTED is written from ECMA-262 (the bytes from two's complement and the modular conversions ToInt8 to
+# ToBigUint64) and from test262's INTERPRETING.md for $262.agent, never from an engine. The ops slRun: selfchecksloppy.ae's;
+# hostRun: selfcheckhost.ae's (the host's globals: $262.agent, setTimeout); atmEvents, atmCannotBlock: selfcheckatm.ae's
+# (the agent's event loop; an agent whose [[CanBlock]] is false). A case's agents are stopped and joined at its end. The
+# timing cases wait at most a few hundred milliseconds: a timeout's result is ECMA-262's whatever the timing, an agent's
+# order is made by the shared memory itself (a counter the main agent waits on), never by a sleep alone.
+
+# the object: its [[Prototype]], @@toStringTag, not a constructor, its functions' lengths
+obj-proto slRun "Object.getPrototypeOf(Atomics) === Object.prototype" => true
+obj-tag slRun "Object.prototype.toString.call(Atomics)" => "[object Atomics]"
+obj-tag-desc slRun "var d = Object.getOwnPropertyDescriptor(Atomics, Symbol.toStringTag); [d.writable, d.enumerable, d.configurable].join()" => "false,false,true"
+obj-not-callable slRun "Atomics()" => throws TypeError
+obj-not-constructor slRun "new Atomics()" => throws TypeError
+obj-global-desc slRun "var d = Object.getOwnPropertyDescriptor(this, 'Atomics'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+obj-lengths slRun "['add', 'and', 'compareExchange', 'exchange', 'isLockFree', 'load', 'notify', 'or', 'pause', 'store', 'sub', 'wait', 'waitAsync', 'xor'].map(function (n) { return Atomics[n].length; }).join()" => "3,3,4,3,1,2,3,3,0,3,3,4,4,3"
+obj-method-desc slRun "var d = Object.getOwnPropertyDescriptor(Atomics, 'add'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+obj-names slRun "Atomics.compareExchange.name + Atomics.waitAsync.name" => "compareExchangewaitAsync"
+obj-method-not-ctor slRun "new Atomics.add()" => throws TypeError
+
+# ValidateIntegerTypedArray and ValidateAtomicAccess: the element types, the index, the order of the conversions
+va-not-ta slRun "Atomics.load([1], 0)" => throws TypeError
+va-float slRun "Atomics.load(new Float64Array(new SharedArrayBuffer(8)), 0)" => throws TypeError
+va-float16 slRun "Atomics.add(new Float16Array(new SharedArrayBuffer(8)), 0, 1)" => throws TypeError
+va-clamped slRun "Atomics.store(new Uint8ClampedArray(new SharedArrayBuffer(8)), 0, 1)" => throws TypeError
+va-detached hostRun "var t = new Int32Array(4); $262.detachArrayBuffer(t.buffer); Atomics.load(t, 0)" => throws TypeError
+va-index-range slRun "Atomics.load(new Int32Array(new SharedArrayBuffer(8)), 2)" => throws RangeError
+va-index-negative slRun "Atomics.load(new Int32Array(new SharedArrayBuffer(8)), -1)" => throws RangeError
+va-index-fraction slRun "var t = new Int32Array(new SharedArrayBuffer(8)); t[1] = 5; Atomics.load(t, 1.9)" => 5
+va-index-string slRun "var t = new Int32Array(new SharedArrayBuffer(8)); t[1] = 5; Atomics.load(t, '1')" => 5
+va-index-undefined slRun "var t = new Int32Array(new SharedArrayBuffer(8)); t[0] = 3; Atomics.load(t)" => 3
+va-index-before-value slRun "var log = []; try { Atomics.store(new Int32Array(new SharedArrayBuffer(8)), 9, { valueOf() { log.push('v'); return 1; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "RangeError"
+va-type-before-index slRun "var log = []; try { Atomics.load(new Float32Array(4), { valueOf() { log.push('i'); return 0; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+va-non-shared-ok slRun "var t = new Int16Array(2); Atomics.store(t, 1, 7); Atomics.load(t, 1)" => 7
+va-bigint-value slRun "Atomics.store(new BigInt64Array(new SharedArrayBuffer(8)), 0, 1)" => throws TypeError
+va-number-value-bigint slRun "Atomics.store(new Int32Array(new SharedArrayBuffer(8)), 0, 1n)" => throws TypeError
+va-out-of-bounds slRun "var b = new ArrayBuffer(8, { maxByteLength: 8 }); var t = new Int32Array(b, 4, 1); b.resize(4); Atomics.load(t, 0)" => throws TypeError
+va-revalidate slRun "var b = new ArrayBuffer(8, { maxByteLength: 8 }); var t = new Int32Array(b); Atomics.store(t, 1, { valueOf() { b.resize(4); return 1; } })" => throws RangeError
+va-revalidate-detach hostRun "var t = new Int32Array(2); Atomics.store(t, 0, { valueOf() { $262.detachArrayBuffer(t.buffer); return 1; } })" => throws TypeError
+va-tracking-index slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); var t = new Int32Array(b); b.grow(16); Atomics.store(t, 3, 9); Atomics.load(t, 3)" => 9
+
+# the read-modify-write functions: the old value, the new one modulo the element's size
+rmw-add slRun "var t = new Int32Array(new SharedArrayBuffer(8)); t[0] = 5; [Atomics.add(t, 0, 2), t[0]].join()" => "5,7"
+rmw-add-wrap-int8 slRun "var t = new Int8Array(new SharedArrayBuffer(4)); t[3] = 127; [Atomics.add(t, 3, 1), t[3]].join()" => "127,-128"
+rmw-add-wrap-uint8 slRun "var t = new Uint8Array(new SharedArrayBuffer(4)); t[1] = 255; [Atomics.add(t, 1, 2), t[1]].join()" => "255,1"
+rmw-add-wrap-uint16 slRun "var t = new Uint16Array(new SharedArrayBuffer(4)); [Atomics.add(t, 1, -1), t[1]].join()" => "0,65535"
+rmw-add-uint32 slRun "var t = new Uint32Array(new SharedArrayBuffer(4)); t[0] = 4294967295; [Atomics.add(t, 0, 1), t[0]].join()" => "4294967295,0"
+rmw-add-big slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); t[0] = 9223372036854775807n; [Atomics.add(t, 0, 1n), t[0]].join()" => "9223372036854775807,-9223372036854775808"
+rmw-add-biguint slRun "var t = new BigUint64Array(new SharedArrayBuffer(16)); [Atomics.add(t, 1, -1n), t[1]].join()" => "0,18446744073709551615"
+rmw-sub slRun "var t = new Int16Array(new SharedArrayBuffer(4)); t[0] = -32768; [Atomics.sub(t, 0, 1), t[0]].join()" => "-32768,32767"
+rmw-sub-big slRun "var t = new BigUint64Array(new SharedArrayBuffer(8)); [Atomics.sub(t, 0, 1n), t[0]].join()" => "0,18446744073709551615"
+rmw-and slRun "var t = new Uint8Array(new SharedArrayBuffer(4)); t[2] = 0b1100; [Atomics.and(t, 2, 0b1010), t[2]].join()" => "12,8"
+rmw-or slRun "var t = new Int32Array(new SharedArrayBuffer(4)); t[0] = 1; [Atomics.or(t, 0, -2147483648), t[0]].join()" => "1,-2147483647"
+rmw-xor slRun "var t = new Int8Array(new SharedArrayBuffer(4)); t[0] = 15; [Atomics.xor(t, 0, -1), t[0]].join()" => "15,-16"
+rmw-xor-big slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); t[0] = 5n; [Atomics.xor(t, 0, -1n), t[0]].join()" => "5,-6"
+rmw-exchange slRun "var t = new Uint16Array(new SharedArrayBuffer(4)); t[1] = 9; [Atomics.exchange(t, 1, 70000), t[1]].join()" => "9,4464"
+rmw-exchange-big slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); [Atomics.exchange(t, 0, 2n ** 64n + 3n), t[0]].join()" => "0,3"
+rmw-value-fraction slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.add(t, 0, 2.9); t[0]" => 2
+rmw-value-nan slRun "var t = new Int32Array(new SharedArrayBuffer(4)); t[0] = 4; Atomics.add(t, 0, NaN); t[0]" => 4
+rmw-value-infinity slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.exchange(t, 0, Infinity); t[0]" => 0
+rmw-value-string slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.add(t, 0, '12'); t[0]" => 12
+rmw-value-big-string slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); Atomics.add(t, 0, '12'); t[0]" => 12n
+rmw-value-symbol slRun "Atomics.add(new Int32Array(new SharedArrayBuffer(4)), 0, Symbol())" => throws TypeError
+rmw-neighbours slRun "var b = new SharedArrayBuffer(8); var u = new Uint8Array(b); u.set([1, 2, 3, 4, 5, 6, 7, 8]); Atomics.add(u, 5, 10); Atomics.sub(new Uint16Array(b), 1, 1); u.join()" => "1,2,2,4,5,16,7,8"
+rmw-le-bytes slRun "var b = new SharedArrayBuffer(8); Atomics.store(new Uint32Array(b), 1, 0x01020304); new Uint8Array(b).join()" => "0,0,0,0,4,3,2,1"
+rmw-offset slRun "var b = new SharedArrayBuffer(16); var t = new Int32Array(b, 8, 2); Atomics.add(t, 1, 3); new Int32Array(b)[3]" => 3
+rmw-non-shared slRun "var t = new Uint8Array(4); t[0] = 250; [Atomics.add(t, 0, 10), t[0]].join()" => "250,4"
+rmw-non-shared-big slRun "var t = new BigInt64Array(1); [Atomics.sub(t, 0, 1n), t[0]].join()" => "0,-1"
+
+# compareExchange: replaced only when the element's bytes equal the expected value's
+cx-equal slRun "var t = new Int32Array(new SharedArrayBuffer(4)); t[0] = 3; [Atomics.compareExchange(t, 0, 3, 9), t[0]].join()" => "3,9"
+cx-not-equal slRun "var t = new Int32Array(new SharedArrayBuffer(4)); t[0] = 3; [Atomics.compareExchange(t, 0, 4, 9), t[0]].join()" => "3,3"
+cx-modular-expected slRun "var t = new Uint8Array(new SharedArrayBuffer(4)); t[0] = 255; [Atomics.compareExchange(t, 0, -1, 1), t[0]].join()" => "255,1"
+cx-int8-expected slRun "var t = new Int8Array(new SharedArrayBuffer(4)); t[0] = -1; [Atomics.compareExchange(t, 0, 255, 2), t[0]].join()" => "-1,2"
+cx-big slRun "var t = new BigUint64Array(new SharedArrayBuffer(8)); t[0] = 7n; [Atomics.compareExchange(t, 0, 2n ** 64n + 7n, 1n), t[0]].join()" => "7,1"
+cx-uint16 slRun "var t = new Uint16Array(new SharedArrayBuffer(4)); t[1] = 65535; [Atomics.compareExchange(t, 1, -1, 0), t[1]].join()" => "65535,0"
+cx-order slRun "var log = []; var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.compareExchange(t, 0, { valueOf() { log.push('e'); return 0; } }, { valueOf() { log.push('r'); return 1; } }); log.push(t[0]); log.join()" => "e,r,1"
+cx-neighbours slRun "var b = new SharedArrayBuffer(4); var u = new Uint8Array(b); u.set([9, 9, 9, 9]); Atomics.compareExchange(u, 2, 9, 1); u.join()" => "9,9,1,9"
+
+# load and store: store's result is the converted value (ToIntegerOrInfinity, -0 as +0), not the stored bits
+ld-int8 slRun "var b = new SharedArrayBuffer(4); new Uint8Array(b)[1] = 200; Atomics.load(new Int8Array(b), 1)" => -56
+ld-uint32 slRun "var b = new SharedArrayBuffer(4); new Int32Array(b)[0] = -1; Atomics.load(new Uint32Array(b), 0)" => 4294967295
+ld-big slRun "var b = new SharedArrayBuffer(8); new Int32Array(b)[1] = -1; Atomics.load(new BigInt64Array(b), 0)" => -4294967296n
+st-result slRun "Atomics.store(new Int32Array(new SharedArrayBuffer(4)), 0, 3.7)" => 3
+st-result-wrap slRun "Atomics.store(new Int8Array(new SharedArrayBuffer(4)), 0, 300)" => 300
+st-stored-wrap slRun "var t = new Int8Array(new SharedArrayBuffer(4)); Atomics.store(t, 0, 300); t[0]" => 44
+st-result-neg-zero slRun "Object.is(Atomics.store(new Int32Array(new SharedArrayBuffer(4)), 0, -0), 0)" => true
+st-result-infinity slRun "Atomics.store(new Int32Array(new SharedArrayBuffer(4)), 0, -Infinity)" => -Infinity
+st-result-string slRun "Atomics.store(new Int32Array(new SharedArrayBuffer(4)), 0, '5')" => 5
+st-result-big slRun "Atomics.store(new BigUint64Array(new SharedArrayBuffer(8)), 0, -1n)" => -1n
+st-stored-big slRun "var t = new BigUint64Array(new SharedArrayBuffer(8)); Atomics.store(t, 0, -1n); t[0]" => 18446744073709551615n
+
+# isLockFree and pause
+lf-1 slRun "Atomics.isLockFree(1)" => true
+lf-2 slRun "Atomics.isLockFree(2)" => true
+lf-4 slRun "Atomics.isLockFree(4)" => true
+lf-8 slRun "Atomics.isLockFree(8)" => true
+lf-3 slRun "Atomics.isLockFree(3)" => false
+lf-0 slRun "Atomics.isLockFree(0)" => false
+lf-string slRun "Atomics.isLockFree('4')" => true
+lf-fraction slRun "Atomics.isLockFree(4.5)" => true
+lf-symbol slRun "Atomics.isLockFree(Symbol())" => throws TypeError
+pause-none slRun "Atomics.pause()" => undefined
+pause-int slRun "Atomics.pause(5)" => undefined
+pause-neg-zero slRun "Atomics.pause(-0)" => undefined
+pause-negative slRun "Atomics.pause(-3)" => undefined
+pause-fraction slRun "Atomics.pause(1.5)" => throws TypeError
+pause-nan slRun "Atomics.pause(NaN)" => throws TypeError
+pause-infinity slRun "Atomics.pause(Infinity)" => throws TypeError
+pause-string slRun "Atomics.pause('1')" => throws TypeError
+pause-object slRun "Atomics.pause({ valueOf() { return 1; } })" => throws TypeError
+
+# wait: the types it takes, not-equal, timed-out, the timeout's conversion
+wt-not-equal slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(t, 0, 1)" => "not-equal"
+wt-timed-out slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(t, 0, 0, 0)" => "timed-out"
+wt-timed-out-short slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(t, 0, 0, 5)" => "timed-out"
+wt-negative-timeout slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(t, 0, 0, -10)" => "timed-out"
+wt-nan-before-value slRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(t, 0, 5, NaN)" => "not-equal"
+wt-big slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); Atomics.wait(t, 0, 0n, 0)" => "timed-out"
+wt-big-not-equal slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); Atomics.wait(t, 0, 1n, 0)" => "not-equal"
+wt-value-modular slRun "var t = new Int32Array(new SharedArrayBuffer(4)); t[0] = -1; Atomics.wait(t, 0, 4294967295, 0)" => "timed-out"
+wt-big-modular slRun "var t = new BigInt64Array(new SharedArrayBuffer(8)); t[0] = -1n; Atomics.wait(t, 0, 2n ** 64n - 1n, 0)" => "timed-out"
+wt-uint32 slRun "Atomics.wait(new Uint32Array(new SharedArrayBuffer(4)), 0, 0, 0)" => throws TypeError
+wt-biguint slRun "Atomics.wait(new BigUint64Array(new SharedArrayBuffer(8)), 0, 0n, 0)" => throws TypeError
+wt-int16 slRun "Atomics.wait(new Int16Array(new SharedArrayBuffer(4)), 0, 0, 0)" => throws TypeError
+wt-non-shared slRun "Atomics.wait(new Int32Array(4), 0, 0, 0)" => throws TypeError
+wt-non-shared-before-index slRun "var log = []; try { Atomics.wait(new Int32Array(4), { valueOf() { log.push('i'); return 0; } }, 0, 0); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+wt-index-range slRun "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 1, 0, 0)" => throws RangeError
+wt-order slRun "var log = []; var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.wait(t, { valueOf() { log.push('i'); return 0; } }, { valueOf() { log.push('v'); return 1; } }, { valueOf() { log.push('t'); return 0; } }); log.join()" => "i,v,t"
+wt-timeout-symbol slRun "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Symbol())" => throws TypeError
+wt-cannot-block atmCannotBlock ; slRun "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0)" => throws TypeError
+wt-cannot-block-not-equal-too atmCannotBlock ; slRun "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 0)" => throws TypeError
+wt-cannot-block-async-ok atmCannotBlock ; slRun "Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0).value" => "timed-out"
+
+# waitAsync: the result object, the fast path, the promise
+wa-not-equal slRun "var r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 1); [r.async, r.value].join()" => "false,not-equal"
+wa-zero slRun "var r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0); [r.async, r.value].join()" => "false,timed-out"
+wa-negative slRun "var r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, -1); [r.async, r.value].join()" => "false,timed-out"
+wa-keys slRun "Object.keys(Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0)).join()" => "async,value"
+wa-proto slRun "Object.getPrototypeOf(Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 0)) === Object.prototype" => true
+wa-async-promise slRun "var r = Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); [r.async, r.value instanceof Promise].join()" => "true,true"
+wa-non-shared slRun "Atomics.waitAsync(new Int32Array(4), 0, 0, 0)" => throws TypeError
+wa-uint32 slRun "Atomics.waitAsync(new Uint32Array(new SharedArrayBuffer(4)), 0, 0, 0)" => throws TypeError
+wa-big slRun "var r = Atomics.waitAsync(new BigInt64Array(new SharedArrayBuffer(8)), 0, 1n); [r.async, r.value].join()" => "false,not-equal"
+wa-timeout-resolves hostRun "var log = []; Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10).value.then(function (v) { log.push(v); })" ; atmEvents ; hostRun "log.join()" => "timed-out"
+wa-notify-own hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var log = []; Atomics.waitAsync(t, 0, 0).value.then(function (v) { log.push(v); }); log.push(Atomics.notify(t, 0))" ; atmEvents ; hostRun "log.join()" => "1,ok"
+wa-notify-before-timeout hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var log = []; Atomics.waitAsync(t, 0, 0, 100000).value.then(function (v) { log.push(v); }); Atomics.notify(t, 0)" ; atmEvents ; hostRun "log.join()" => "ok"
+wa-notify-order hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var log = []; for (var k = 0; k < 3; k++) (function (k) { Atomics.waitAsync(t, 0, 0).value.then(function (v) { log.push(k + v); }); })(k); log.push(Atomics.notify(t, 0, 2)); log.push(Atomics.notify(t, 0))" ; atmEvents ; hostRun "log.join()" => "2,1,0ok,1ok,2ok"
+wa-notify-index hostRun "var t = new Int32Array(new SharedArrayBuffer(8)); var log = []; Atomics.waitAsync(t, 1, 0, 20).value.then(function (v) { log.push(v); }); log.push(Atomics.notify(t, 0))" ; atmEvents ; hostRun "log.join()" => "0,timed-out"
+wa-resolved-later hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var log = []; Atomics.waitAsync(t, 0, 0).value.then(function (v) { log.push(v); }); Atomics.notify(t, 0); log.push('sync'); log.join()" => "sync"
+wa-timeout-not-notified hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var log = []; Atomics.waitAsync(t, 0, 0, 5).value.then(function (v) { log.push(v); })" ; atmEvents ; hostRun "log.push(Atomics.notify(t, 0)); log.join()" => "timed-out,0"
+
+# notify: the count's conversion, a non-shared buffer, the count it returns
+nt-none slRun "Atomics.notify(new Int32Array(new SharedArrayBuffer(4)), 0)" => 0
+nt-count-negative slRun "Atomics.notify(new Int32Array(new SharedArrayBuffer(4)), 0, -5)" => 0
+nt-non-shared slRun "Atomics.notify(new Int32Array(4), 0, 1)" => 0
+nt-non-shared-big slRun "Atomics.notify(new BigInt64Array(4), 0)" => 0
+nt-uint32 slRun "Atomics.notify(new Uint32Array(new SharedArrayBuffer(4)), 0)" => throws TypeError
+nt-index-range slRun "Atomics.notify(new Int32Array(new SharedArrayBuffer(4)), 1)" => throws RangeError
+nt-count-symbol slRun "Atomics.notify(new Int32Array(new SharedArrayBuffer(4)), 0, Symbol())" => throws TypeError
+nt-count-order slRun "var log = []; Atomics.notify(new Int32Array(new SharedArrayBuffer(4)), { valueOf() { log.push('i'); return 0; } }, { valueOf() { log.push('c'); return 1; } }); log.join()" => "i,c"
+nt-count-zero hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var log = []; Atomics.waitAsync(t, 0, 0, 5).value.then(function (v) { log.push(v); }); log.push(Atomics.notify(t, 0, 0))" ; atmEvents ; hostRun "log.join()" => "0,timed-out"
+nt-count-fraction hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); var n = 0; Atomics.waitAsync(t, 0, 0); Atomics.waitAsync(t, 0, 0); Atomics.notify(t, 0, 1.9)" => 1
+nt-count-undefined hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(t, 0, 0); Atomics.waitAsync(t, 0, 0); Atomics.notify(t, 0, undefined)" => 2
+nt-count-infinity hostRun "var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(t, 0, 0); Atomics.waitAsync(t, 0, 0); Atomics.notify(t, 0, Infinity)" => 2
+nt-big hostRun "var t = new BigInt64Array(new SharedArrayBuffer(16)); Atomics.waitAsync(t, 1, 0n); Atomics.notify(t, 1)" => 1
+nt-other-view hostRun "var b = new SharedArrayBuffer(8); Atomics.waitAsync(new Int32Array(b), 1, 0); Atomics.notify(new Int32Array(b, 4), 0)" => 1
+nt-other-index hostRun "var b = new SharedArrayBuffer(8); Atomics.waitAsync(new Int32Array(b), 1, 0, 5); Atomics.notify(new Int32Array(b), 0)" => 0
+
+# the agents: start, broadcast, report and getReport, sleep, monotonicNow, a blocking wait woken by another agent
+ag-report hostRun "$262.agent.start('$262.agent.report(42); $262.agent.leaving();'); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "42"
+ag-report-string hostRun "$262.agent.start('$262.agent.report(1.5)'); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); typeof r" => "string"
+ag-getreport-empty hostRun "$262.agent.getReport()" => null
+ag-getreport-once hostRun "$262.agent.start('$262.agent.report(1)'); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); $262.agent.sleep(20); [r, $262.agent.getReport()].join()" => "1,"
+ag-reports-in-order hostRun "$262.agent.start('$262.agent.report(1); $262.agent.report(2); $262.agent.report(3);'); var rs = []; while (rs.length < 3) { var r = $262.agent.getReport(); if (r == null) $262.agent.sleep(1); else rs.push(r); } rs.join()" => "1,2,3"
+ag-broadcast-block hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab) { new Int32Array(sab)[1] = 7; $262.agent.report(new Int32Array(sab)[0]); });'); var t = new Int32Array(new SharedArrayBuffer(8)); t[0] = 5; $262.agent.broadcast(t.buffer); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); [r, t[1]].join()" => "5,7"
+ag-broadcast-number hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab, n) { $262.agent.report(typeof n + n); });'); $262.agent.broadcast(new SharedArrayBuffer(4), 3); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "number3"
+ag-broadcast-bigint hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab, n) { $262.agent.report(typeof n + n); });'); $262.agent.broadcast(new SharedArrayBuffer(4), 2n ** 70n); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "bigint1180591620717411303424"
+ag-broadcast-new-object hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab) { $262.agent.report(sab instanceof SharedArrayBuffer && sab.byteLength); });'); $262.agent.broadcast(new SharedArrayBuffer(12)); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "12"
+ag-broadcast-not-shared hostRun "$262.agent.broadcast(new ArrayBuffer(4))" => throws TypeError
+ag-broadcast-all hostRun "for (var k = 0; k < 3; k++) $262.agent.start('$262.agent.receiveBroadcast(function (sab) { Atomics.add(new Int32Array(sab), 0, 1); });'); var t = new Int32Array(new SharedArrayBuffer(4)); $262.agent.broadcast(t.buffer); while (Atomics.load(t, 0) != 3) ; Atomics.load(t, 0)" => 3
+ag-broadcast-none hostRun "$262.agent.broadcast(new SharedArrayBuffer(4))" => undefined
+ag-broadcast-ended hostRun "$262.agent.start('1'); $262.agent.sleep(10); $262.agent.broadcast(new SharedArrayBuffer(4))" => undefined
+ag-wait-notified hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab) { var t = new Int32Array(sab); Atomics.add(t, 1, 1); $262.agent.report(Atomics.wait(t, 0, 0)); });'); var t = new Int32Array(new SharedArrayBuffer(8)); $262.agent.broadcast(t.buffer); while (Atomics.load(t, 1) != 1) ; var n = 0; while ((n = Atomics.notify(t, 0)) == 0) $262.agent.sleep(1); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); [n, r].join()" => "1,ok"
+ag-wait-timeout hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab) { $262.agent.report(Atomics.wait(new Int32Array(sab), 0, 0, 10)); });'); $262.agent.broadcast(new SharedArrayBuffer(4)); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "timed-out"
+ag-wait-not-equal hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab) { $262.agent.report(Atomics.wait(new Int32Array(sab), 0, 1)); });'); $262.agent.broadcast(new SharedArrayBuffer(4)); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "not-equal"
+ag-notify-count hostRun "for (var k = 0; k < 3; k++) $262.agent.start('$262.agent.receiveBroadcast(function (sab) { var t = new Int32Array(sab); Atomics.add(t, 1, 1); $262.agent.report(Atomics.wait(t, 0, 0, 2000)); });'); var t = new Int32Array(new SharedArrayBuffer(8)); $262.agent.broadcast(t.buffer); while (Atomics.load(t, 1) != 3) ; var n = 0; while (n < 2) n += Atomics.notify(t, 0, 2 - n); var rs = []; while (rs.length < 3) { var r = $262.agent.getReport(); if (r == null) $262.agent.sleep(1); else rs.push(r); } [n, rs.sort().join()].join()" => "2,ok,ok,timed-out"
+ag-waitasync-other-agent hostRun "var log = []; $262.agent.start('$262.agent.receiveBroadcast(function (sab) { var t = new Int32Array(sab); while (Atomics.notify(t, 0) == 0) $262.agent.sleep(1); });'); var t = new Int32Array(new SharedArrayBuffer(4)); Atomics.waitAsync(t, 0, 0).value.then(function (v) { log.push(v); }); $262.agent.broadcast(t.buffer)" ; atmEvents ; hostRun "log.join()" => "ok"
+ag-agent-waitasync hostRun "$262.agent.start('$262.agent.receiveBroadcast(function (sab) { var t = new Int32Array(sab); Atomics.waitAsync(t, 0, 0, 10).value.then(function (v) { $262.agent.report(v); }); });'); $262.agent.broadcast(new SharedArrayBuffer(4)); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "timed-out"
+ag-agent-throw hostRun "$262.agent.start('throw 1;'); $262.agent.start('$262.agent.report(2)'); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "2"
+ag-agent-realm hostRun "$262.agent.start('$262.agent.report(typeof $262.agent.receiveBroadcast + typeof SharedArrayBuffer)'); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "functionfunction"
+ag-agent-own-globals hostRun "var shared = 1; $262.agent.start('$262.agent.report(typeof shared)'); var r; while ((r = $262.agent.getReport()) == null) $262.agent.sleep(1); r" => "undefined"
+ag-sleep hostRun "var t0 = $262.agent.monotonicNow(); $262.agent.sleep(20); $262.agent.monotonicNow() - t0 >= 20" => true
+ag-monotonic hostRun "var a = $262.agent.monotonicNow(); var b = $262.agent.monotonicNow(); [typeof a, b >= a, a >= 0].join()" => "number,true,true"
+ag-leaving hostRun "$262.agent.leaving()" => undefined
+ag-receive-not-callable hostRun "$262.agent.receiveBroadcast(1)" => throws TypeError
+ag-keys hostRun "Object.keys($262.agent).join()" => "start,broadcast,receiveBroadcast,report,getReport,sleep,leaving,monotonicNow"
+
+# the host's setTimeout: called on the event loop, in the order of the times
+to-called hostRun "var log = []; setTimeout(function () { log.push('t'); }, 0); log.push('s')" ; atmEvents ; hostRun "log.join()" => "s,t"
+to-order hostRun "var log = []; setTimeout(function () { log.push(2); }, 30); setTimeout(function () { log.push(1); }, 1)" ; atmEvents ; hostRun "log.join()" => "1,2"
+to-jobs-between hostRun "var log = []; setTimeout(function () { Promise.resolve().then(function () { log.push('job'); }); log.push('t1'); }, 1); setTimeout(function () { log.push('t2'); }, 40)" ; atmEvents ; hostRun "log.join()" => "t1,job,t2"
+to-not-callable hostRun "setTimeout(1, 0)" => throws TypeError
+to-throw hostRun "setTimeout(function () { throw new RangeError('x'); }, 0)" ; atmEvents => throws RangeError

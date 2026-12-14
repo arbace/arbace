@@ -1,0 +1,715 @@
+;; C6-4 (doc/rust/FRONTEND-SURVEY.md, "C6-4's next slice: LLVM's AlwaysInliner over our forms"): the one transformation of
+;; LLVM's -O0 pipeline (llvm/lib/Passes/PassBuilderPipelines.cpp's buildO0DefaultPipeline: AlwaysInlinerPass, no lifetime
+;; intrinsics) over the LLVM forms our codegen writes, after llvm/lib/Transforms/IPO/AlwaysInliner.cpp (AlwaysInlineImpl),
+;; llvm/lib/Transforms/Utils/InlineFunction.cpp (InlineFunctionImpl, HandleInlinedLandingPad) and
+;; llvm/lib/Transforms/Utils/CloneFunction.cpp (CloneAndPruneIntoFromInst, PruningFunctionCloner::CloneBlock), of the
+;; llvm-project in rustc-1.99.1-src.tar.xz (LLVM 23; Apache-2.0 WITH LLVM-exception, LICENSE.md, "LLVM (clang)").
+
+(ns arbace.rust.back.inline
+  "LLVM's AlwaysInliner over define forms (arbace.repr.llvm's): each call of an `alwaysinline` function the module defines
+  replaced by the function's body, as InlineFunction clones it (arguments mapped, constants folded, branches on constants
+  pruned, blocks merged), the inlined functions dropped.
+
+    (inline-module DEFINES ALWAYS)   DEFINES the module's define forms in order, ALWAYS the set of `alwaysinline` symbols:
+                                     the defines after inlining, the inlined ones that nothing calls any more left out"
+  (:refer-clojure :exclude [label])
+  (:require [arbace.string :as str]))
+
+(defn- local? [x] (and (symbol? x) (nil? (namespace x)) (str/starts-with? (name x) "%")))
+
+(defn- def-parts
+  "[sym ret params opts-vector body] of a define form"
+  [f]
+  (let [v (vec f) i (.indexOf ^java.util.List v :body)]
+    [(nth v 1) (nth v 2) (nth v 3) (vec (concat (subvec v 4 i) (subvec v (+ i 2)))) (vec (nth v (inc i)))]))
+
+(defn- make-def [sym ret params opts body] (apply list 'llvm/define sym ret params (concat opts [:body (vec body)])))
+
+(defn- label [b] (second b))
+(defn- insts [b] (vec (drop 2 b)))
+(defn- block [l is] (list* 'block l is))
+
+(defn- res-of [i] (when (and (seq? i) (= '= (first i))) (second i)))
+(defn- op-of [i] (if (and (seq? i) (= '= (first i))) (nth i 2) i))
+(defn- with-op [i op] (if (res-of i) (list '= (res-of i) op) op))
+(defn- opname [i] (let [o (op-of i)] (when (seq? o) (first o))))
+
+(defn kv-after
+  "The value after keyword K in the form X's elements"
+  [x k]
+  (let [v (vec x) i (.indexOf ^java.util.List v k)] (when (>= i 0) (nth v (inc i) nil))))
+
+(def ^:dynamic *const-globals*
+  "queue 600c: within inline-module, {SYMBOL [TYPE VALUE]} of the module's constant globals with a definitive initializer (an
+  internal `constant`), whose loads in a clone InstSimplify folds (const-globals)"
+  nil)
+
+(defn const-globals
+  "queue 600c: GLOBALS' (llvm/global forms) constant ones with an initializer, for *const-globals*: {SYMBOL [TYPE VALUE]}"
+  [globals]
+  (into {} (for [g globals :when (and (seq? g) (= 'llvm/global (first g)))
+                 :let [[_ sy ty v] g] :when (and (not (keyword? v)) (some? v) (true? (kv-after g :constant))
+                                                 (not (#{:external :extern_weak} (kv-after g :linkage))))]
+             [sy [ty v]])))
+
+(def ^:dynamic *useq*
+  "rust-c6c: within inline-module, an atom counting the call instructions' creation: each call or invoke carries `:useq N` (its
+  place in its callee's use list, LLVM's newest first: Value::users), a clone's calls and an invoke made of a call fresh numbers"
+  nil)
+
+(defn- set-useq
+  "The call or invoke op O with `:useq N` (replaced when it has one)"
+  [o n]
+  (let [v (vec o) i (.indexOf ^java.util.List v :useq)]
+    (apply list (if (pos? i) (assoc v (inc i) n) (conj v :useq n)))))
+
+(defn- strip-cseq [o]
+  (let [v (vec o) i (.indexOf ^java.util.List v :cseq)]
+    (if (pos? i) (apply list (concat (subvec v 0 i) (subvec v (+ i 2)))) o)))
+
+(defn- strip-useq [o]
+  (let [v (vec o) i (.indexOf ^java.util.List v :useq)]
+    (if (pos? i) (apply list (concat (subvec v 0 i) (subvec v (+ i 2)))) o)))
+
+(defn successors
+  "A terminator's successor labels, in its order"
+  [t]
+  (let [o (op-of t)]
+    (case (opname t)
+      br (if (= 2 (count o)) [(second o)] [(nth o 3) (nth o 4)])
+      switch (into [(nth o 3)] (map #(nth % 2) (nth o 4)))
+      invoke [(kv-after o :to) (kv-after o :unwind)]
+      [])))
+
+(defn- subst [x m]
+  (cond (symbol? x) (get m x x)
+        (seq? x) (apply list (map #(subst % m) x))
+        (vector? x) (mapv #(subst % m) x)
+        :else x))
+
+(defn- relabel-term
+  "A terminator with successor label FROM replaced by TO"
+  [t from to]
+  (let [o (op-of t)
+        r (fn [l] (if (= l from) to l))
+        o2 (case (first o)
+             br (if (= 2 (count o)) (list 'br (r (second o))) (list 'br (nth o 1) (nth o 2) (r (nth o 3)) (r (nth o 4))))
+             switch (list 'switch (nth o 1) (nth o 2) (r (nth o 3)) (mapv (fn [[t c l]] [t c (r l)]) (nth o 4)))
+             invoke (apply list (map (fn [x] (if (= x from) to x)) o))
+             o)]
+    (with-op t o2)))
+
+(defn- phi-relabel
+  "Each phi of block B whose incoming label is FROM given TO"
+  [b from to]
+  (block (label b) (map (fn [i] (if (= 'phi (opname i))
+                                  (let [o (op-of i)] (with-op i (apply list 'phi (second o) (map (fn [[v l]] [v (if (= l from) to l)]) (drop 2 o)))))
+                                  i))
+                        (insts b))))
+
+;; ---------------------------------------------------------------------------------------------
+;; ConstantFoldInstruction: an integer operation of constant operands (the cases rustc's -O0 code reaches)
+
+(defn- int-bits [t] (when (symbol? t) (when-let [[_ n] (re-matches #"i(\d+)" (name t))] (Long/parseLong n))))
+
+(defn- const-int [x] (cond (integer? x) (biginteger x) (= 'true x) BigInteger/ONE (= 'false x) BigInteger/ZERO :else nil))
+
+(defn- wrap [^BigInteger v bits] (.and v (.subtract (.shiftLeft BigInteger/ONE (int bits)) BigInteger/ONE)))
+(defn- signed [^BigInteger v bits] (let [u (wrap v bits)] (if (.testBit u (int (dec bits))) (.subtract u (.shiftLeft BigInteger/ONE (int bits))) u)))
+
+(defn- out-int
+  "An integer of BITS as the forms write it: i1 as true/false, the rest signed (LLVM's printing)"
+  [^BigInteger v bits]
+  (if (= 1 bits) (if (.testBit v 0) 'true 'false)
+      (let [s (signed v bits)] (if (< (.bitLength s) 64) (.longValue s) s))))
+
+(defn- fold
+  "The constant an instruction folds to, or nil"
+  [i]
+  (let [o (op-of i)]
+    (when (seq? o)
+      (let [nm (first o) xs (vec (rest o))
+            flags (set (take-while keyword? xs)) ys (vec (drop-while keyword? xs))]
+        (case nm
+          (add sub mul and or xor shl lshr ashr udiv sdiv urem srem)
+          (let [[t a b] ys bits (int-bits t) a (const-int a) b (const-int b)]
+            (when (and bits a b)
+              (let [ua (wrap a bits) ub (wrap b bits) sa (signed a bits) sb (signed b bits)
+                    r (case nm
+                        add (.add ua ub) sub (.subtract ua ub) mul (.multiply ua ub)
+                        and (.and ua ub) or (.or ua ub) xor (.xor ua ub)
+                        shl (when (< (.longValue ub) bits) (.shiftLeft ua (int (.longValue ub))))
+                        lshr (when (< (.longValue ub) bits) (.shiftRight ua (int (.longValue ub))))
+                        ashr (when (< (.longValue ub) bits) (.shiftRight sa (int (.longValue ub))))
+                        udiv (when (pos? (.signum ub)) (.divide ua ub))
+                        sdiv (when (pos? (.signum (.abs sb))) (.divide sa sb))
+                        urem (when (pos? (.signum ub)) (.mod ua ub))
+                        srem (when (pos? (.signum (.abs sb))) (.remainder sa sb)))
+                    ;; a flagged overflow is poison (left unfolded: LLVM folds it to poison, which rustc's -O0 code does not reach)
+                    over (and r (or (and (:nuw flags) (#{'add 'mul 'shl} nm) (not= r (wrap r bits)))
+                                    (and (:nuw flags) (= 'sub nm) (neg? (.signum ^BigInteger r)))
+                                    (and (:nsw flags) (#{'add 'sub 'mul} nm)
+                                         (not= (signed (case nm add (.add sa sb) sub (.subtract sa sb) mul (.multiply sa sb)) bits)
+                                               (case nm add (.add sa sb) sub (.subtract sa sb) mul (.multiply sa sb))))))]
+                (when (and r (not over)) (out-int (wrap r bits) bits)))))
+          icmp (let [[pred] (filter #{:eq :ne :ult :ule :ugt :uge :slt :sle :sgt :sge} xs)
+                     [t a b] ys bits (int-bits t) a (const-int a) b (const-int b)]
+                 (when (and pred bits a b)
+                   (let [ua (wrap a bits) ub (wrap b bits) sa (signed a bits) sb (signed b bits)
+                         c (case pred :eq (= ua ub) :ne (not= ua ub) :ult (neg? (compare ua ub)) :ule (<= (compare ua ub) 0)
+                                 :ugt (pos? (compare ua ub)) :uge (>= (compare ua ub) 0) :slt (neg? (compare sa sb))
+                                 :sle (<= (compare sa sb) 0) :sgt (pos? (compare sa sb)) :sge (>= (compare sa sb) 0))]
+                     (if c 'true 'false))))
+          (zext sext trunc)
+          (let [[t a t2] ys b1 (int-bits t) b2 (int-bits t2) a (const-int a)]
+            (when (and b1 b2 a)
+              (out-int (wrap (if (= nm 'sext) (signed a b1) (wrap a b1)) b2) b2)))
+          select (let [[[_ c] [_ a] [_ b]] ys] (case c true a false b nil))
+          ;; rust-c6c: ConstantFoldCastInstruction's inttoptr of a constant integer: 0 the null pointer, another the constant
+          ;; expression (an inlined `without_provenance_mut(0)` is `ptr null` in std's IR: stack_overflow's null,
+          ;; read_encoded_pointer)
+          inttoptr (let [[t a t2] ys bits (int-bits t) a (const-int a)]
+                     (when (and bits a (= 'ptr t2))
+                       (if (zero? (.signum ^BigInteger (wrap a bits))) 'null (list 'inttoptr t (out-int (wrap a bits) bits) 'ptr))))
+          nil)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; CloneAndPruneIntoFromInst
+
+(defn- preds-of [blocks] (frequencies (mapcat #(successors (peek (insts %))) blocks)))
+
+(defn simplify-phis
+  "BLOCKS with each phi whose incoming values are one value (the phi itself aside) replaced by that value (InstSimplify's
+  simplifyPHINode), in order"
+  [blocks]
+  (loop [bs blocks]
+    (let [hit (first (for [b bs i (insts b) :when (= 'phi (opname i))
+                           :let [r (res-of i) vs (distinct (remove #{r} (map first (drop 2 (op-of i)))))]
+                           :when (= 1 (count vs))]
+                       [i r (first vs)]))]
+      (if-let [[i r v] hit]
+        (recur (mapv (fn [b] (subst (block (label b) (remove #(identical? % i) (insts b))) {r v})) bs))
+        bs))))
+
+(defn- const-val? [v]
+  (or (number? v) (contains? #{'true 'false 'null 'poison 'undef 'zeroinitializer} v)
+      (and (symbol? v) (= "g" (namespace v)))
+      (and (seq? v) (contains? #{'struct 'inttoptr 'fp 'getelementptr 'ptrtoint} (first v)))))
+
+(defn- const-struct [elts]
+  (cond (every? #(contains? #{0 'false 'null 'zeroinitializer} (second %)) elts) 'zeroinitializer
+        (every? #(= 'poison (second %)) elts) 'poison
+        (and (seq elts) (every? #(= 'undef (second %)) elts)) 'undef   ; (queue 600: ConstantStruct::get's all-undef case)
+        :else (apply list 'struct elts)))
+
+(defn simplify-aggregates
+  "InstSimplify's simplifyInsertValueInst and simplifyExtractValueInst (llvm/lib/Analysis/InstructionSimplify.cpp) over the
+  clone's instructions in order, as CloneAndPruneIntoFromInst's last loop runs simplifyInstruction on each (its uses replaced, the
+  instruction then dead and erased): insertvalue of constants a constant struct, of poison its aggregate, `insertvalue poison,
+  (extractvalue y, n), n` and `insertvalue y, (extractvalue y, n), n` y; extractvalue of a constant its element, through a chain
+  of insertvalues the inserted value at its index. OUTER: the caller's definitions (result -> op), which the clone's operands may
+  name (an inlined pair rebuilt from the caller's extractvalues is the caller's pair). [blocks substitution]"
+  [blocks outer]
+  (let [defs (volatile! (into (or outer {}) (for [b blocks i (insts b) :when (res-of i)] [(res-of i) (op-of i)])))
+        sub (volatile! {})
+        rv (fn rv [x] (if-let [y (get @sub x)] (rv y) x))
+        def-of (fn [x] (when (symbol? x) (get @defs x)))
+        simplify
+        (fn [o]
+          (case (first o)
+            insertvalue
+            (let [[_ [ty agg] [vty v] & idx] o idx (vec idx)]
+              (cond
+                (and (const-val? agg) (const-val? v) (seq? ty) (= 'struct (first ty)) (= 1 (count idx)))
+                (let [ets (vec (rest ty)) n (first idx)
+                      base (cond (= 'poison agg) (mapv (fn [t] [t 'poison]) ets)
+                                 (and (seq? agg) (= 'struct (first agg))) (vec (rest agg))
+                                 :else nil)]
+                  (when (and base (< n (count base))) (const-struct (assoc base n [(nth ets n) v]))))
+                (= 'poison v) agg
+                :else (let [e (def-of v)]
+                        (when (and (seq? e) (= 'extractvalue (first e)))
+                          (let [[_ [ety y] & eidx] e]
+                            (when (and (= ety ty) (= (vec eidx) idx))
+                              (cond (= 'poison agg) y
+                                    (= agg y) y
+                                    :else nil)))))))
+            extractvalue
+            (let [[_ [ty agg] & idx] o idx (vec idx)]
+              (cond
+                (and (seq? agg) (= 'struct (first agg)) (= 1 (count idx))) (second (nth (vec (rest agg)) (first idx) nil))
+                (= 'poison agg) 'poison
+                :else (loop [x agg seen #{}]
+                        (let [e (def-of x)]
+                          (when (and (seq? e) (= 'insertvalue (first e)) (not (seen x)))
+                            (let [[_ [_ a] [_ v] & iidx] e iidx (vec iidx) m (min (count iidx) (count idx))]
+                              (if (= (subvec iidx 0 m) (subvec idx 0 m))
+                                (when (= (count idx) (count iidx)) v)
+                                (recur a (conj seen x)))))))))
+            ;; C6-4 (rust-c6c): simplifyGEPInst's `getelementptr P, 0 -> P` (every index a constant zero, a pointer's GEP): an
+            ;; inlined `ptr.add(start)` at start 0 is the pointer (std's IR's trim_right, memrchr_aligned, TwoWaySearcher::new:
+            ;; `insertvalue {ptr, i64} poison, ptr %p, 0` where ours kept `gep inbounds nuw i8, ptr %p, i64 0`); checked against
+            ;; the host's opt -passes='default<O0>' (LLVM 23.1.5): the clone's GEP folded, the caller's own kept
+            getelementptr
+            (let [vs (filter vector? o) [base & idx] vs]
+              (when (and base (= 'ptr (first base)) (seq idx) (every? #(contains? #{0 'zeroinitializer} (second %)) idx))
+                (second base)))
+            ;; queue 600 (C6): simplifyMulInst's and simplifyAddInst's identities, `mul X, 1 -> X`, `add X, 0 -> X` (either side),
+            ;; `sub X, 0 -> X`: an inlined ptr::copy_nonoverlapping::<u8>'s `count * size_of::<u8>()` is the count (std's IR's
+            ;; realloc_fallback memcpys `min(old, new)` bytes, ours multiplied it by 1 first)
+            ;; (queue 600d: simplifyDivInst's `X / 1 -> X`, sdiv and udiv: an inlined ptr::offset_from::<u8>'s exact division by
+            ;; the size, memchr's Pointer::distance)
+            (mul add sub sdiv udiv)
+            (let [[_ a b] (remove keyword? (rest o)) unit (if ('#{mul sdiv udiv} (first o)) 1 0)]
+              (cond (and (integer? b) (== unit b) (not (integer? a))) a
+                    (and ('#{mul add} (first o)) (integer? a) (== unit a) (not (integer? b))) b
+                    :else nil))
+            ;; queue 600e (slice 22e): simplifyXorInst's simplifyAssociativeBinOp, `(A ^ C1) ^ C2` A when C1 ^ C2 is zero: an
+            ;; inlined merge_up's `!is_l as usize` of its `is_l = !is_less(..)` is the comparison itself (bidirectional_merge's
+            ;; `zext i1 %cmp`, where ours kept `xor (xor %cmp, true), true`)
+            xor
+            (let [[_ ty a c2] (remove keyword? o) e (def-of a)]
+              (when (and (symbol? a) (seq? e) (= 'xor (first e)) (some? (const-int c2)))
+                (let [[_ ety x c1] (remove keyword? e)]
+                  (when (and (= ety ty) (some? (const-int c1)) (not (const-val? x))
+                             (zero? (.signum ^BigInteger (.xor ^BigInteger (const-int c1) ^BigInteger (const-int c2)))))
+                    x))))
+            ;; queue 600d: simplifyCastInst's eliminable cast pair, `trunc (zext X to iN) to T` X when X is a T: an inlined
+            ;; Result::unwrap's switch on its discriminant, `trunc nuw i64 (zext i1 %tag)`, is the tag (rustc_demangle's legacy
+            ;; Display::fmt; checked with the host's rustc at -C opt-level=0: `br i1 %2` on the inlined `zext i1 %2`)
+            trunc
+            (let [[_ fty x tty] (remove keyword? o) e (def-of x)]
+              (when (and (symbol? x) (seq? e) (= 'zext (first e)))
+                (let [[_ zty zx zto] (remove keyword? e)]
+                  (when (and (= zto fty) (= zty tty)) zx))))
+            ;; queue 600c: simplifyLoadInst's ConstantFoldLoadFromConstPtr: a load from a constant global the module defines
+            ;; (*const-globals*), of its own type, is its initializer: an inlined write_quad's `&DECIMAL_PAIRS[..]` is the
+            ;; static's pointer to its bytes (std's IR's _fmt_inner), the caller's own loads kept
+            load
+            (let [[_ ty [pty p]] (remove keyword? o)]
+              (when (and *const-globals* (= 'ptr pty) (symbol? p) (= "g" (namespace p)) (not (some #{:volatile} o)))
+                (when-let [[gty v] (get *const-globals* p)]
+                  (when (= gty ty) v))))
+            ;; queue 600c: simplifyICmpWithConstant's unsigned range of the left operand (computeConstantRange's
+            ;; setLimitsForBinOp: `urem X, C` [0, C), `and X, C` [0, C], `lshr X, C` [0, MAX >> C], `udiv X, C` [0, MAX / C]),
+            ;; the comparison with a constant true or false over the whole range: an inlined write_quad's
+            ;; `assert_unchecked(quad < 10_000)` of the caller's `remain % 10_000` is `true` (std's IR's u128 _fmt_inner)
+            icmp
+            (let [pred (first (filter keyword? (rest o))) [_ ty a b] (remove keyword? o)
+                  bits (when (symbol? ty) (some-> (re-matches #"i(\d+)" (name ty)) second parse-long))
+                  [pred a b] (if (and (integer? a) (not (integer? b)))
+                               [(get {:ult :ugt :ugt :ult :ule :uge :uge :ule :eq :eq :ne :ne} pred) b a]
+                               [pred a b])
+                  e (def-of a)
+                  hi (when (and bits (<= bits 64) (integer? b) (seq? e) (symbol? a))
+                       (let [[eop ety x c] (remove keyword? e) mx (.subtract (.shiftLeft (biginteger 1) (int bits)) (biginteger 1))]
+                         (when (and (= ety ty) (integer? c) (not (integer? x)))
+                           (let [c (biginteger c)]
+                             (case eop
+                               urem (when (pos? (.signum c)) (dec c))
+                               and (when (>= (.signum c) 0) c)
+                               lshr (when (< -1 c bits) (.shiftRight mx (int c)))
+                               udiv (when (pos? (.signum c)) (.divide mx c))
+                               nil)))))]
+              (when (and hi (>= b 0))
+                (let [b (biginteger b)]
+                  (case pred
+                    :ult (when (< hi b) 'true)
+                    :ule (when (<= hi b) 'true)
+                    :ugt (when (<= hi b) 'false)
+                    :uge (when (< hi b) 'false)
+                    :eq (when (< hi b) 'false)
+                    :ne (when (< hi b) 'true)
+                    nil))))
+            nil))]
+    (doseq [b blocks i (insts b) :let [r (res-of i)] :when (and r (#{'insertvalue 'extractvalue 'getelementptr 'mul 'add 'sub 'sdiv 'udiv 'trunc 'icmp 'load 'xor} (opname i)))]
+      (let [o (subst (op-of i) (into {} (for [[k _] @sub] [k (rv k)])))]
+        (vswap! defs assoc r o)
+        (when-let [v (simplify o)]
+          (vswap! sub assoc r v))))
+    (let [m (into {} (for [[k _] @sub] [k (rv k)]))]
+      [(mapv (fn [b] (subst (block (label b) (remove #(contains? m (res-of %)) (insts b))) m)) blocks) m])))
+
+(defn clone-prune
+  "The callee's blocks (BODY) cloned with VMAP (its parameters -> the call's operands), every other name of its own FRESH:
+  [blocks vmap] after CloneBlock's folding (an instruction of constant operands folded away, a branch or a switch on a constant
+  cloned as a branch to its one successor), the blocks reached alone in the callee's order, the phis pruned to their
+  predecessors (none: poison), ConstantFoldTerminator's one-target branch, dead blocks deleted, and each unconditional branch to
+  a block of one predecessor merged"
+  [body vmap fresh & [outer]]
+  (let [locals (distinct (concat (map label body) (keep res-of (mapcat insts body))))
+        vm (volatile! (merge (into {} (for [x locals] [x (fresh x)])) vmap))
+        by (into {} (map (juxt label identity) body))
+        cloned (volatile! {})
+        clone-block
+        (fn [old]
+          (let [is (insts (by old)) term (peek is) out (volatile! [])]
+            (doseq [i (pop is)]
+              (if (= 'phi (opname i))
+                (vswap! out conj [:phi i])
+                (let [i2 (subst i @vm) c (fold i2)
+                      ;; rust-c6c: a cloned call is a new use of its callee (CloneAndPruneFunctionInto's order: the worklist's)
+                      i2 (if (and *useq* (#{'call 'invoke} (opname i2))) (with-op i2 (set-useq (op-of i2) (swap! *useq* inc))) i2)]
+                  ;; (queue 600g: a fold to `false` too: the reader's 'false is the boolean, so `(and c ..)` dropped it and kept
+                  ;; `icmp eq i64 1, 0`, MaybeUninit::zeroed's inlined write_bytes)
+                  (if (and (some? c) (res-of i))
+                    (vswap! vm assoc (res-of i) c)
+                    (vswap! out conj i2)))))
+            (let [o (op-of term) t2 (subst term @vm) o2 (op-of t2)
+                  [t3 succ] (case (first o)
+                              br (if (and (= 5 (count o)) (contains? #{'true 'false} (nth o2 2)))
+                                   (let [l (if (= 'true (nth o2 2)) (nth o 3) (nth o 4))] [(list 'br (get @vm l)) [l]])
+                                   [t2 (successors term)])
+                              switch (if-let [c (const-int (nth o2 2))]
+                                       (let [l (or (some (fn [[_ k l]] (when (= (const-int k) c) l)) (nth o 4)) (nth o 3))]
+                                         [(list 'br (get @vm l)) [l]])
+                                       [t2 (successors term)])
+                              [t2 (successors term)])]
+              (vswap! out conj t3)
+              (vswap! cloned assoc old @out)
+              succ)))]
+    ;; CloneWorklist: a stack from the entry (each block's successors pushed, the last popped first)
+    (loop [todo [(label (first body))]]
+      (when-let [old (peek todo)]
+        (if (contains? @cloned old)
+          (recur (pop todo))
+          (recur (into (pop todo) (clone-block old))))))
+    (let [order (filter #(contains? @cloned %) (map label body))
+          blocks (vec (for [old order] (block (get @vm old) (get @cloned old))))
+          preds (preds-of blocks)
+          ;; the phis: each incoming edge of a cloned predecessor that still branches here (as often as it does); none: poison
+          blocks (mapv (fn [old b]
+                         (let [n-of (frequencies (for [ob order :when (some #{(get @vm old)} (successors (peek (insts (block nil (get @cloned ob))))))
+                                                       x (successors (peek (insts (block nil (get @cloned ob)))))
+                                                       :when (= x (get @vm old))] (get @vm ob)))]
+                           (block (label b)
+                                  (keep (fn [x]
+                                          (if (and (vector? x) (= :phi (first x)))
+                                            (let [i (second x) o (op-of i)
+                                                  seen (volatile! {})
+                                                  ins (keep (fn [[v l]]
+                                                              (let [nl (get @vm l) c (get @seen nl 0)]
+                                                                (when (and (contains? @cloned l) (< c (get n-of nl 0)))
+                                                                  (vswap! seen assoc nl (inc c))
+                                                                  [(subst v @vm) nl])))
+                                                            (drop 2 o))]
+                                              (if (empty? ins)
+                                                (do (vswap! vm assoc (res-of i) 'poison) nil)
+                                                (list '= (get @vm (res-of i)) (apply list 'phi (subst (second o) @vm) ins))))
+                                            x))
+                                        (insts b)))))
+                       order blocks)
+          ;; the phis' poison in the code after them
+          blocks (mapv #(subst % (into {} (filter (fn [[_ v]] (= 'poison v)) @vm))) blocks)
+          ;; simplifyInstruction over the clone, its phi rule: a phi whose incoming values are one value (itself aside) is it
+          blocks (simplify-phis blocks)
+          ;; C6-4: and its aggregate rules (an inlined `MaybeUninit::slice_assume_init_ref`'s pair rebuilt from the caller's is
+          ;; the caller's pair: `extractvalue %4, 0` again where ours rebuilt it with insertvalue)
+          [blocks agg-sub] (simplify-aggregates blocks outer)
+          _ (vswap! vm (fn [m] (into {} (for [[k v] m] [k (get agg-sub v v)]))))
+          ;; queue 600g (slice 37g): simplifyICmpInst's isImpliedByDomCondition: a comparison in a block whose single
+          ;; predecessor branches on the same comparison (the same predicate and operands) is that edge's constant, `true` on
+          ;; the true edge, `false` on the false one: core's inlined bitset_search, `chunk_idx_map[chunk_map_idx]`'s bounds
+          ;; check under its `if chunk_map_idx < chunk_idx_map.len()` (std's IR's unicode lowercase/uppercase::lookup)
+          [blocks dom-sub] (let [defs (into {} (for [b blocks i (insts b) :let [r (res-of i)] :when r] [r (op-of i)]))
+                                 pred-of (into {} (for [b blocks :let [t (op-of (peek (insts b)))]
+                                                        :when (and (= 'br (first t)) (= 5 (count t)) (not= (nth t 3) (nth t 4)))
+                                                        [l v] [[(nth t 3) true] [(nth t 4) false]]]
+                                                    [l [(label b) (nth t 2) v]]))
+                                 pc (preds-of blocks)
+                                 sub (into {} (for [b blocks :let [l (label b) [_ c v] (get pred-of l)]
+                                                    :when (and c (= 1 (get pc l)) (seq? (get defs c)) (= 'icmp (first (get defs c))))
+                                                    i (insts b) :let [r (res-of i)]
+                                                    :when (and r (not= r c) (= 'icmp (opname i)) (= (op-of i) (get defs c)))]
+                                                [r (if v 'true 'false)]))]
+                             [(if (seq sub)
+                                (mapv (fn [b] (subst (block (label b) (remove #(contains? sub (res-of %)) (insts b))) sub)) blocks)
+                                blocks)
+                              sub])
+          _ (when (seq dom-sub) (vswap! vm (fn [m] (into {} (for [[k v] m] [k (get dom-sub v v)])))))
+          ;; ConstantFoldTerminator's constant condition: `br i1 true|false` a branch to its one target, the other target's
+          ;; phis losing this block's incoming value (removePredecessor)
+          blocks (let [dropped (volatile! [])
+                       bs (mapv (fn [b] (let [t (peek (insts b)) o (op-of t)]
+                                          (if (and (= 'br (first o)) (= 5 (count o)) (#{'true 'false} (nth o 2)) (not= (nth o 3) (nth o 4)))
+                                            (let [[keep-l drop-l] (if (= 'true (nth o 2)) [(nth o 3) (nth o 4)] [(nth o 4) (nth o 3)])]
+                                              (vswap! dropped conj [(label b) drop-l])
+                                              (block (label b) (conj (pop (insts b)) (list 'br keep-l))))
+                                            b)))
+                                blocks)]
+                   (reduce (fn [bs [from to]]
+                             (mapv (fn [b] (if (= to (label b))
+                                             (block (label b)
+                                                    (map (fn [i] (if (= 'phi (opname i))
+                                                                   (let [o (op-of i) ins (drop 2 o)
+                                                                         [pre post] (split-with #(not= from (second %)) ins)]
+                                                                     (with-op i (apply list 'phi (second o) (concat pre (rest post)))))
+                                                                   i))
+                                                         (insts b)))
+                                             b))
+                                   bs))
+                           bs @dropped))
+          ;; ConstantFoldTerminator: a conditional branch of one target unconditional
+          blocks (mapv (fn [b] (let [t (peek (insts b)) o (op-of t)]
+                                 (if (and (= 'br (first o)) (= 5 (count o)) (= (nth o 3) (nth o 4)))
+                                   (block (label b) (conj (pop (insts b)) (list 'br (nth o 3))))
+                                   b)))
+                       blocks)
+          ;; dead blocks deleted, then each unconditional branch to a block of one predecessor merged
+          by-l (fn [bs l] (some #(when (= l (label %)) %) bs))
+          reach (loop [todo [(label (first blocks))] seen #{}]
+                  (if-let [l (peek todo)]
+                    (if (seen l) (recur (pop todo) seen)
+                        (recur (into (pop todo) (successors (peek (insts (by-l blocks l))))) (conj seen l)))
+                    seen))
+          blocks (filterv #(reach (label %)) blocks)
+          blocks (loop [bs blocks i 0]
+                   (if (>= i (count bs))
+                     bs
+                     (let [b (nth bs i) o (op-of (peek (insts b)))]
+                       (if (and (= 'br (first o)) (= 2 (count o)))
+                         (let [d (second o)]
+                           (if (and (= 1 (get (preds-of bs) d)) (not= d (label (first bs))) (not= d (label b)))
+                             (let [db (by-l bs d)
+                                   merged (block (label b) (concat (pop (insts b)) (insts db)))
+                                   bs (vec (keep (fn [x] (cond (= (label x) (label b)) merged (= (label x) d) nil :else x)) bs))]
+                               (recur (mapv #(phi-relabel % d (label b)) bs) i))
+                             (recur bs (inc i))))
+                         (recur bs (inc i))))))]
+      [blocks @vm])))
+
+;; ---------------------------------------------------------------------------------------------
+;; HandleInlinedLandingPad: an invoke's call site
+
+(def ^:dynamic *nounwind?*
+  "Whether a call of a symbol cannot unwind (CallBase::doesNotThrow): LLVM's intrinsics by default; lib-unit's compare binds the
+  callees' facts (:can-unwind)"
+  (fn [sym] (and (symbol? sym) (str/starts-with? (name sym) "llvm."))))
+
+(defn- lp-of "A block's landingpad instruction (its first non-phi)" [b] (first (remove #(= 'phi (opname %)) (insts b))))
+
+(defn- lp-clauses "A landingpad op's clauses and its cleanup flag" [o] [(vec (filter seq? (drop 2 o))) (boolean (some #{:cleanup} o))])
+
+(defn- through-invoke
+  "The cloned BLOCKS of a callee inlined at an invoke (unwinding to LP, whose block in the caller is LPB): each inlined landingpad
+  given the outer one's clauses (and its cleanup), each call that may unwind made an invoke to LP with the rest of its block split
+  off (changeToInvokeAndSplitBasicBlock), each `resume` a branch to LP's body (LandingPadInliningInfo::forwardResume, the outer
+  landing pad split after its landingpad once): [blocks new-lp-block body-block-or-nil], the new predecessors' incoming values
+  added to LP's phis (and its body's)"
+  [blocks lp lpb invoke-label fresh]
+  (let [outer-lp (lp-of lpb) [oclauses ocleanup] (lp-clauses (op-of outer-lp))
+        lp-phis (filterv #(= 'phi (opname %)) (insts lpb))
+        ;; the phis' values for the invoke's edge (UnwindDestPHIValues)
+        uvals (mapv (fn [i] (some (fn [[v l]] (when (= l invoke-label) v)) (drop 2 (op-of i)))) lp-phis)
+        inner-lps (set (keep #(let [t (op-of (peek (insts %)))] (when (= 'invoke (first t)) (kv-after t :unwind))) blocks))
+        ;; the inlined landingpads: the outer clauses after their own, the cleanup flag joined
+        blocks (mapv (fn [b] (if (inner-lps (label b))
+                               (let [l (lp-of b) o (op-of l) [cl cu] (lp-clauses o)]
+                                 (block (label b) (map #(if (identical? % l)
+                                                          (with-op l (apply list (concat [(first o) (second o)] (when (or cu ocleanup) [:cleanup]) cl oclauses)))
+                                                          %)
+                                                       (insts b))))
+                               b))
+                     blocks)
+        ;; the calls that may unwind: invokes, each block split after its first one (the split block named after the call)
+        new-preds (volatile! [])
+        ;; (queue 600e, slice 24e: each split block's name unique, as LLVM's value names are: two result-less calls split in one
+        ;; inlined body were both `%.noexc`, and the return block's removal by its label took the other with it: an inlined
+        ;; mem::zeroed's assume_init call lost at an invoke's site, signal_handler's `sigaction` never initialized)
+        used (volatile! #{})
+        uniq (fn [base] (loop [k 0] (let [nm (if (zero? k) base (symbol (str (name base) k)))]
+                                      (if (@used nm) (recur (inc k)) (do (vswap! used conj nm) nm)))))
+        split-block (fn split-block [b]
+                      (let [is (insts b)
+                            j (first (keep-indexed (fn [j i] (let [o (op-of i)]
+                                                               (when (and (= 'call (first o)) (not (*nounwind?* (nth o 2 nil)))) j)))
+                                                   (pop is)))]
+                        (if (nil? j)
+                          [b]
+                          (let [i (nth is j) o (op-of i) nl (uniq (fresh (symbol (str (if (res-of i) (name (res-of i)) "%") ".noexc"))))
+                                ;; rust-c6c: the invoke's destinations right after its arguments, its other attributes after them, as
+                                ;; codegen writes an invoke (`:to .. :unwind .. :ret-attrs ..`: std's args' check_language_ub)
+                                inv (with-op i (apply list (concat ['invoke] (take 3 (rest o)) [:to nl :unwind lp] (drop 3 (rest o)))))
+                                ;; rust-c6c: changeToInvokeAndSplitBasicBlock makes a new instruction, a new use
+                                inv (if *useq* (with-op inv (set-useq (op-of inv) (swap! *useq* inc))) inv)]
+                            (vswap! new-preds conj (label b))
+                            (into [(block (label b) (conj (subvec is 0 j) inv))]
+                                  (split-block (block nl (subvec is (inc j)))))))))
+        blocks (vec (mapcat split-block blocks))
+        ;; the resumes: branches to the outer landing pad's body
+        resumes (filterv #(= 'resume (opname (peek (insts %)))) blocks)
+        body-l (when (seq resumes) (fresh (symbol (str (name lp) ".body"))))
+        phi-names (mapv #(fresh (symbol (str (name (res-of %)) ".lpad-body"))) lp-phis)
+        eh (when body-l (fresh (symbol "%eh.lpad-body")))
+        blocks (mapv (fn [b] (if (some #(= (label b) (label %)) resumes)
+                               (block (label b) (conj (pop (insts b)) (list 'br body-l)))
+                               b))
+                     blocks)
+        add-incoming (fn [phi-i v l] (with-op phi-i (concat (op-of phi-i) [[v l]])))
+        ;; the outer landing pad's phis: the split calls' edges
+        lpb2 (block (label lpb) (map (fn [i] (if-let [k (first (keep-indexed (fn [k p] (when (identical? p i) k)) lp-phis))]
+                                               (reduce (fn [i src] (add-incoming i (nth uvals k) src)) i @new-preds)
+                                               i))
+                                     (insts lpb)))
+        [lpb3 body]
+        (if-not body-l
+          [lpb2 nil]
+          (let [is (insts lpb2) j (inc (.indexOf ^java.util.List (vec is) (lp-of lpb2)))
+                ren (merge (zipmap (map res-of lp-phis) phi-names) {(res-of outer-lp) eh})
+                body-phis (concat (map (fn [nm p v0] (apply list '= nm [(apply list 'phi (second (op-of p)) [[(res-of p) (label lpb2)]])]))
+                                       phi-names lp-phis uvals)
+                                  [(list '= eh (list 'phi (second (op-of outer-lp)) [(res-of outer-lp) (label lpb2)]))])
+                ;; each resume's edge: the invoke's phi values, its exception value
+                body-phis (map (fn [i] (let [k (.indexOf ^java.util.List (vec phi-names) (res-of i))]
+                                         (reduce (fn [i rb] (let [v (if (neg? k)
+                                                                     (let [o (op-of (peek (insts (some #(when (= (label %) (label rb)) %) resumes))))] (nth o 2))
+                                                                     (nth uvals k))]
+                                                              (add-incoming i v (label rb))))
+                                                 i resumes)))
+                               body-phis)]
+            [(block (label lpb2) (concat (subvec (vec is) 0 j) [(list 'br body-l)]))
+             (block body-l (concat body-phis (map #(subst % ren) (subvec (vec is) j))))]))
+        ren (when body-l (merge (zipmap (map res-of lp-phis) phi-names) {(res-of outer-lp) eh}))]
+    [blocks lpb3 body ren]))
+
+;; ---------------------------------------------------------------------------------------------
+;; InlineFunctionImpl (a call; an invoke's unwinding: HandleInlinedLandingPad)
+
+(def ^:private counter (atom 0))
+
+(defn- static-alloca? [i] (and (= 'alloca (opname i)) (not (some #{:inalloca} (op-of i)))))
+
+(defn- uses? [blocks x]
+  (some (fn [b] (some (fn [i] (let [f (op-of i)] (boolean (some #{x} (tree-seq coll? seq f))))) (insts b))) blocks))
+
+(defn inline-call
+  "The caller's blocks with the call at [block-index inst-index] inlined from the callee define form"
+  [caller-blocks bi ii callee]
+  (let [[csym _ params _ cbody] (def-parts callee)
+        k (swap! counter inc)
+        b (nth caller-blocks bi) is (insts b) call (nth is ii) co (op-of call)
+        invoke? (= 'invoke (first co))
+        args (first (filter vector? (drop 2 co)))
+        vmap (into {} (map (fn [p a] [(peek p) (peek a)]) params args))
+        fresh (fn [x] (symbol (str (name x) ".i" k)))
+        [blocks _] (clone-prune cbody vmap fresh (into {} (for [cb caller-blocks i (insts cb) :when (res-of i)] [(res-of i) (op-of i)])))
+        ;; the static allocas of the cloned entry block, used, to the caller's entry block's start
+        entry (first blocks)
+        allocas (filterv #(and (static-alloca? %) (uses? blocks (res-of %))) (insts entry))
+        dead (filterv #(and (static-alloca? %) (not (uses? blocks (res-of %)))) (insts entry))
+        blocks (assoc blocks 0 (block (label entry) (remove (set (concat allocas dead)) (insts entry))))
+        ;; an invoke's call site: its unwinding given to the inlined code (HandleInlinedLandingPad), the original edge to the
+        ;; landing pad gone (removePredecessor)
+        lp (when invoke? (kv-after co :unwind))
+        lpb (when invoke? (some #(when (= lp (label %)) %) caller-blocks))
+        _ (when (and invoke? (nil? lpb)) (throw (ex-info "inline: the invoke's landing pad is not in the caller" {:callee csym})))
+        [blocks lpb3 lp-body ren] (if invoke? (through-invoke blocks lp lpb (label b) fresh) [blocks nil nil nil])
+        lpb3 (when lpb3 (block (label lpb3) (map (fn [i] (if (= 'phi (opname i))
+                                                           (let [o (op-of i)] (with-op i (apply list 'phi (second o) (remove #(= (label b) (second %)) (drop 2 o)))))
+                                                           i))
+                                                 (insts lpb3))))
+        rets (filterv #(= 'ret (opname (peek (insts %)))) blocks)
+        r (res-of call)
+        ret-val (fn [rb] (let [o (op-of (peek (insts rb)))] (when (= 3 (count o)) (nth o 2))))
+        exit (symbol (str "%" (name csym) ".exit" k))
+        before (subvec is 0 ii)
+        ;; an invoke: a branch to its normal destination after the inlined code (InlineFunction's CreatedBranchToNormalDest)
+        after (if invoke? [(list 'br (kv-after co :to))] (subvec is (inc ii)))
+        caller (vec caller-blocks)]
+    (let [[out val]
+          (if (and (= 1 (count blocks)) (= 1 (count rets)))
+            ;; one block ending in a return: the callee's body spliced into the calling block
+            [[(block (label b) (concat before (pop (insts (first blocks))) after))] (ret-val (first blocks))]
+            (let [n (count rets)
+                  phi-val (when (and r (> n 1)) (symbol (str (name r) ".phi" k)))
+                  ;; each return a branch to the exit block; one return: its block's code spliced into the exit block
+                  one (when (= 1 n) (first rets))
+                  blocks (vec (keep (fn [x]
+                                      (cond (and one (= (label x) (label one))) nil
+                                            (some #(= (label x) (label %)) rets) (block (label x) (conj (pop (insts x)) (list 'br exit)))
+                                            :else x))
+                                    blocks))
+                  blocks (if one (mapv #(block (label %) (map (fn [i] (if (= (peek (insts %)) i) (relabel-term i (label one) exit) i)) (insts %))) blocks) blocks)
+                  ;; the exit's phi of one value is that value (InlineFunction's last simplifyInstruction)
+                  rvals (distinct (map ret-val rets))
+                  phi-val (when (and phi-val (> (count rvals) 1)) phi-val)
+                  exit-code (concat (when one (pop (insts one)))
+                                    (when phi-val [(list '= phi-val (apply list 'phi (second co) (map (fn [rb] [(ret-val rb) (label rb)]) rets)))])
+                                    after)
+                  ;; the cloned entry block's code into the calling block (InlineFunction's last splice), its label then the
+                  ;; calling block's
+                  e (first blocks) ent (label e)
+                  ;; the inlined entry spliced in: when the one return was in the entry block, the exit code follows
+                  head (block (label b) (concat before (if e (insts e) [(list 'br exit)])))
+                  rest-blocks (mapv #(phi-relabel % ent (label b)) (rest blocks))
+                  exit-block (phi-relabel (block exit exit-code) ent (label b))]
+              [(vec (concat [head] rest-blocks [exit-block])) (cond phi-val phi-val one (ret-val one) (seq rets) (first rvals))]))
+          ;; the call's users take the returned value (no return: poison)
+          sub (if r {r (or val 'poison)} {})
+          out (mapv #(subst % sub) out)
+          ;; the calling block's successors' phis: the block's terminator now ends the last of OUT
+          last-label (label (peek out))
+          caller2 (vec (concat (subvec caller 0 bi) out (subvec caller (inc bi))))
+          caller2 (if (not= last-label (label b))
+                    (mapv (fn [x] (if (some #(= (label x) (label %)) out) x (phi-relabel x (label b) last-label))) caller2)
+                    caller2)
+          caller2 (mapv #(subst % sub) caller2)
+          ;; the landing pad split (its body after it), the uses of its phis and landingpad value elsewhere renamed
+          caller2 (if-not lpb3
+                    caller2
+                    (vec (mapcat (fn [x] (cond (= (label x) (label lpb3)) (cons lpb3 (when lp-body [lp-body]))
+                                               :else [(if ren (subst x ren) x)]))
+                                 caller2)))
+          e0 (first caller2)]
+      ;; the allocas at the very start of the caller's entry block
+      (assoc caller2 0 (block (label e0) (concat allocas (insts e0)))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; AlwaysInlineImpl
+
+(declare callee-of)
+
+(defn callees "The symbols a define form calls" [f] (let [[_ _ _ _ body] (def-parts f)] (set (keep callee-of (mapcat insts body)))))
+
+(defn- callee-of [i] (let [o (op-of i)] (when (#{'call 'invoke} (first o)) (let [c (nth o 2 nil)] (when (and (symbol? c) (= "g" (namespace c))) c)))))
+
+(defn inline-module
+  "DEFINES after the always-inliner: each function of ALWAYS (a set of symbols) the module defines, in the module's order,
+  inlined at each of its call sites (the latest first: a use list's order), then dropped when nothing calls it"
+  [defines always]
+  (binding [*useq* (atom 0)]
+  (let [map-calls (fn [f g] (let [[sym ret params opts body] (def-parts f)]
+                              (make-def sym ret params opts (mapv (fn [b] (block (label b) (map (fn [i] (if (#{'call 'invoke} (opname i)) (with-op i (g (op-of i))) i)) (insts b)))) body))))
+        ;; rust-c6c: every call numbered in the module's order (codegen's: the items in symbol order, each body in order), so that
+        ;; a callee's call sites are taken newest first, as F.users() lists them: a call a clone made is newer than the caller's own
+        ;; within a body in codegen's creation order (`:cseq`, codegen's *call-seq*: rustc's reverse postorder), else the layout's
+        number (fn [f] (let [[_ _ _ _ body] (def-parts f)
+                             cs (for [b body i (insts b) :when (#{'call 'invoke} (opname i))] (op-of i))
+                             order (sort-by (fn [[k o]] [(or (kv-after o :cseq) k)]) (map-indexed vector cs))
+                             nums (into {} (for [[k _] order] [k (swap! *useq* inc)]))
+                             ctr (volatile! -1)]
+                         (map-calls f (fn [o] (let [k (vswap! ctr inc)] (set-useq (strip-cseq o) (get nums k)))))))
+        fs (volatile! (mapv number defines))
+        idx (fn [s] (first (keep-indexed (fn [i f] (when (= s (second f)) i)) @fs)))
+        useq-of (fn [i] (or (kv-after (op-of i) :useq) 0))]
+    (doseq [s (map second defines) :when (contains? always s)]
+      (when-let [ci (idx s)]
+        (let [callee (nth @fs ci)]
+          ;; the call sites: every define's calls of S, the newest first (AlwaysInlinerPass: F.users(), Value's use list)
+          (loop []
+            (let [sites (for [[fi f] (map-indexed vector @fs) :when (not= fi ci)
+                              :let [[_ _ _ _ body] (def-parts f)]
+                              [bi b] (map-indexed vector body) [ii i] (map-indexed vector (insts b))
+                              :when (= s (callee-of i))]
+                          [(useq-of i) fi bi ii])]
+              (when-let [[_ fi bi ii] (when (seq sites) (apply max-key first sites))]
+                (let [[sym ret params opts body] (def-parts (nth @fs fi))
+                      ;; queue 600d: InlineFunctionImpl gives a caller without a personality the callee's (whether or not the
+                      ;; call unwinds: legacy Display::fmt's inlined Result::unwrap, rust_eh_personality)
+                      cp (kv-after (nth (def-parts callee) 3) :personality)
+                      opts (if (and cp (not (kv-after opts :personality))) (conj opts :personality cp) opts)]
+                  (vswap! fs assoc fi (make-def sym ret params opts (inline-call body bi ii callee))))
+                (recur)))))))
+    ;; the inlined functions nothing calls any more removed (isDefTriviallyDead)
+    (let [called (set (for [f @fs :let [[_ _ _ _ body] (def-parts f)] b body i (insts b) :let [c (callee-of i)] :when c] c))]
+      (vec (for [f @fs :when (not (and (contains? always (second f)) (not (called (second f)))))] (map-calls f strip-useq)))))))

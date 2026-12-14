@@ -1,0 +1,98 @@
+(ns arbace.mlir.corpus.runs
+  "The RUN lines of an MLIR lit test, as the corpus' classifier reads them (doc/mlir/CORPUS.md, \"The RUN-line classifier\"), on
+  lit's own reader, `arbace.mlir.lit` (queue 633, track J; before it this namespace had a reader of its own): the keywords, their
+  continuations and the DEFINE:/REDEFINE: substitutions are `arbace.mlir.lit.script`'s (`parse-script`, `apply-substitutions`),
+  a RUN line is split into commands by lit's shell lexer and parser (`arbace.mlir.lit.shell`'s `parse`), and what `env`, `not`
+  and `!` put before the tool is `shell/strip-prefix`'s, the one `_executeShCmd` function the runner uses too. What the classifier
+  asks differently from a run is kept apart: a line is read as lit would refuse it when its last continuation is unterminated
+  (`:unterminated-ok?`), every `%if` takes its first branch (`:first-branch`: the kind a line has when its feature holds), the
+  `%s` stays as it is, and a line the shell parser rejects has no commands. `mlir-opt`'s options are told from its passes by the
+  tables of `arbace.mlir.corpus`."
+  (:require [arbace.mlir.lit.script :as ls]
+            [arbace.mlir.lit.shell :as sh]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn script
+  "The lit keywords of TEXT (a string of one char a byte), in the order lit takes them: {:script [directive ...], :requires [...],
+  :unsupported [...], :xfail [...], :allow-retries [...]}. A script directive is {:kw \"RUN:\"|\"DEFINE:\"|\"REDEFINE:\", :line N,
+  :end-line N, :text S, :directive D} with the continuation lines joined as lit joins them (:line the first line, :end-line the
+  last; :directive lit's own: {:kind :run :command ...} or {:kind :subst :name :value ...})."
+  [^String text]
+  (let [st (ls/parse-script (.getBytes text java.nio.charset.StandardCharsets/ISO_8859_1) {:require-script? false :unterminated-ok? true})]
+    {:script (mapv (fn [d] {:kw (:keyword d) :line (:start d) :end-line (:end d)
+                            :text (if (= :run (:kind d)) (:command d) (:body d)) :directive d})
+                   (:script st))
+     :requires (vec (:requires st)) :unsupported (vec (:unsupported st)) :xfail (vec (:xfails st))
+     :allow-retries (vec (:allow-retries st))}))
+
+(defn run-lines
+  "The RUN lines of SCRIPT (the :script of `script`) with lit's substitutions of the DEFINE: and REDEFINE: lines before each
+  applied (`apply-substitutions`: none of the suite's, so `%s` stays), `%if` taking its first branch: [{:line :end-line :text
+  :has-if}]."
+  [scr]
+  (let [ds (mapv :directive scr)
+        out (ls/apply-substitutions ds [] :first-branch nil)
+        runs (filterv #(= "RUN:" (:kw %)) scr)]
+    (mapv (fn [r [_ cmd]] {:line (:line r) :end-line (:end-line r) :text cmd :has-if (.contains ^String (:text r) "%if")})
+          runs out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a shell line into its commands (lit's ShUtil lexer and parser)
+
+(defn- word [w] (if (map? w) (:glob w) w))
+
+(defn- flatten-tree [t sep]
+  (cond
+    (:seq t) (concat (flatten-tree (:lhs t) sep) (flatten-tree (:rhs t) (:seq t)))
+    :else (map-indexed (fn [i c] {:sep (if (zero? i) sep "|") :words (mapv word (:args c))
+                                  :redirs (mapv (fn [[op arg]] [(pr-str op) (word arg)]) (:redirects c))})
+                       (:pipeline t))))
+
+(defn commands
+  "The commands of the shell line S as lit's shell reads it: [{:sep \"|\" or the operator before it or nil, :words [...],
+  :redirs [[op target]...]}]. A line lit's parser rejects has none."
+  [^String s]
+  (try (vec (flatten-tree (sh/parse s false) nil))
+       (catch arbace.lang.ExceptionInfo e
+         (if (= :parse-error (:lit (ex-data e))) [] (throw e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a stage: its tool and options
+
+(defn unwrap
+  "A command's words less what lit takes off the front (`not`, `not --crash`, `!`, `env A=B`: `shell/strip-prefix`):
+  {:not N :tool T :args [...]}. :tool is the first word's last path component."
+  [words]
+  (let [pre (try (sh/strip-prefix {:args words} (vec words) {})
+                 (catch arbace.lang.ExceptionInfo e
+                   (if (= :internal-shell-error (:lit (ex-data e))) {:args [] :not-count (count (filter #{"not" "!"} words))} (throw e))))
+        args (vec (:args pre))
+        w (first args)]
+    {:not (or (:not-count pre) 0)
+     :tool (when w (let [i (.lastIndexOf ^String w "/")] (if (neg? i) w (subs w (inc i)))))
+     :args (vec (rest args))}))
+
+(def value-options
+  "The options that take their value as the next word when written without `=` (cl::ValueRequired): -o and the like."
+  #{"o" "pass-pipeline" "debug-only" "p"})
+
+(defn options
+  "The options of an mlir tool's ARGS: [{:name :value :raw}] for each `-x`/`--x[=v]` and the input files [\"%s\" ...] as {:file}."
+  [args]
+  (loop [as (seq args) out []]
+    (if-not as
+      out
+      (let [^String a (first as)]
+        (cond
+          (= a "-") (recur (next as) (conj out {:file "-"}))
+          (and (.startsWith a "-") (> (.length a) 1))
+          (let [body (if (.startsWith a "--") (subs a 2) (subs a 1))
+                eq (.indexOf body "=")
+                name (if (neg? eq) body (subs body 0 eq))
+                v (when-not (neg? eq) (subs body (inc eq)))]
+            (if (and (nil? v) (contains? value-options name) (next as))
+              (recur (nnext as) (conj out {:name name :value (second as) :raw a}))
+              (recur (next as) (conj out {:name name :value v :raw a}))))
+          :else (recur (next as) (conj out {:file a})))))))

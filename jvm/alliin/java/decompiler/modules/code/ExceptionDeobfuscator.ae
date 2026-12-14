@@ -1,0 +1,366 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/code/ExceptionDeobfuscator.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.code)
+
+(import '(decompiler.code BytecodeVersion Instruction InstructionSequence)
+        '(decompiler.code.cfg BasicBlock ControlFlowGraph ExceptionRangeCFG)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.modules.decompiler.decompose GenericDominatorEngine IGraph IGraphNode)
+        '(decompiler.struct StructClass)
+        '(decompiler.util InterpreterUtil)
+        '(java.util ArrayList
+                    Collection
+                    Collections
+                    HashMap
+                    HashSet
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Set)
+        '(java.util.function Function))
+
+(defclass ^:public ^:final ExceptionDeobfuscator
+  (method ^:public ^:static restorePopRanges ^void [^ControlFlowGraph graph]
+    (let [^{:tag (List Range)} lstRanges (^:diamond ArrayList.)]
+      (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+        (let [^:mutable found false]
+          (for-each [^Range arr lstRanges]
+            (when (and (identical? (.-handler arr) (.getHandler range))
+                       (InterpreterUtil/equalObjects
+                         (.getUniqueExceptionsString range)
+                         (.-uniqueStr arr)))
+              (.addAll (.-protectedRange arr) (.getProtectedRange range))
+              (set! found true)
+              (break)))
+          (when-not found
+            (.add lstRanges
+                  (Range. (.getHandler range)
+                          (.getUniqueExceptionsString range)
+                          (^:diamond HashSet. (.getProtectedRange range))
+                          range)))))
+      (for-each [^Range range lstRanges]
+        (when (some? (.-uniqueStr range))
+          (let [^:mutable handler (.-handler range)
+                ^:mutable seq (.getSeq handler)]
+            (when (> (.length seq) 0)
+              (let [firstinstr (.getInstr seq 0)]
+                (when (or (== (.-opcode firstinstr) 87) (== (.-opcode firstinstr) 58))
+                  (let [^{:tag (Set BasicBlock)} setrange (^:diamond HashSet.
+                                                            (.-protectedRange range))]
+                    (for-each [^Range range_super lstRanges]
+                      (when-not (identical? range range_super)
+                        (let [^{:tag (Set BasicBlock)} setrange_super (^:diamond HashSet.
+                                                                        (.-protectedRange
+                                                                          range_super))]
+                          (when (and (and (not (.contains setrange (.-handler range_super)))
+                                          (not (.contains setrange_super handler)))
+                                     (or (nil? (.-uniqueStr range_super))
+                                         (.containsAll setrange_super setrange)))
+                            (if (nil? (.-uniqueStr range_super))
+                                (.retainAll setrange_super setrange)
+                                (.removeAll setrange_super setrange))
+                            (when-not (.isEmpty setrange_super)
+                              (let [^:mutable newblock handler]
+                                (when (> (.length seq) 1)
+                                  (set! newblock
+                                        (BasicBlock.
+                                          (set! (.-last_id graph)
+                                                (unchecked-inc-int (.-last_id graph)))))
+                                  (let [newseq (InstructionSequence.)]
+                                    (.addInstruction newseq (.clone firstinstr))
+                                    (.setSeq newblock newseq)
+                                    (.addWithKey
+                                      (.getBlocks graph)
+                                      newblock
+                                      (Integer/valueOf (.-id newblock)))
+                                    (let [^{:tag (List BasicBlock)} lstTemp (^:diamond ArrayList.)]
+                                      (.addAll lstTemp (.getPreds handler))
+                                      (.addAll lstTemp (.getPredExceptions handler))
+                                      (for-each [^BasicBlock pred lstTemp]
+                                        (.replaceSuccessor pred handler newblock))
+                                      (for-each [^ExceptionRangeCFG range_ext (.getExceptions graph)]
+                                        (if (identical? (.getHandler range_ext) handler)
+                                            (.setHandler range_ext newblock)
+                                            (when (.contains (.getProtectedRange range_ext) handler)
+                                              (.addSuccessorException
+                                                newblock
+                                                (.getHandler range_ext))
+                                              (.add (.getProtectedRange range_ext) newblock))))
+                                      (.addSuccessor newblock handler)
+                                      (when (identical? (.getFirst graph) handler)
+                                        (.setFirst graph newblock))
+                                      (.removeInstruction seq 0))))
+                                (.addSuccessorException newblock (.-handler range_super))
+                                (.add (.getProtectedRange (.-rangeCFG range_super)) newblock)
+                                (set! handler (.getHandler (.-rangeCFG range)))
+                                (set! seq (.getSeq handler)))))))))))))))))
+
+  (method ^:public ^:static insertEmptyExceptionHandlerBlocks ^void [^ControlFlowGraph graph]
+    (let [^{:tag (Set BasicBlock)} setVisited (^:diamond HashSet.)]
+      (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+        (let [handler (.getHandler range)]
+          (when-not (.contains setVisited handler)
+            (.add setVisited handler)
+            (let [emptyblock (BasicBlock. (set! (.-last_id graph)
+                                                (unchecked-inc-int (.-last_id graph))))]
+              (.addWithKey (.getBlocks graph) emptyblock (Integer/valueOf (.-id emptyblock)))
+              (for-each [^BasicBlock pred (^:diamond ArrayList. (.getPredExceptions handler))]
+                (.replaceSuccessor pred handler emptyblock))
+              (for-each [^ExceptionRangeCFG range_ext (.getExceptions graph)]
+                (if (identical? (.getHandler range_ext) handler)
+                    (.setHandler range_ext emptyblock)
+                    (when (.contains (.getProtectedRange range_ext) handler)
+                      (.addSuccessorException emptyblock (.getHandler range_ext))
+                      (.add (.getProtectedRange range_ext) emptyblock))))
+              (.addSuccessor emptyblock handler)
+              (when (identical? (.getFirst graph) handler) (.setFirst graph emptyblock))))))))
+
+  (method ^:public ^:static removeEmptyRanges ^void [^ControlFlowGraph graph]
+    (let [^{:tag (List ExceptionRangeCFG)} lstRanges (.getExceptions graph)]
+      (loop [^int i (unchecked-subtract-int (.size lstRanges) 1)]
+        (when (>= i 0)
+          (let [range (cast ExceptionRangeCFG (.get lstRanges i))
+                ^:mutable isEmpty true]
+            (for-each [^BasicBlock block (.getProtectedRange range)]
+              (when-not (.isEmpty (.getSeq block)) (set! isEmpty false) (break)))
+            (if isEmpty
+                (do
+                  (for-each [^BasicBlock block (.getProtectedRange range)]
+                    (.removeSuccessorException block (.getHandler range)))
+                  (.remove lstRanges i)
+                  (.addComment graph "$AL: Removed empty exception range")
+                  (recur (unchecked-dec-int i)))
+                (recur (unchecked-dec-int i))))))))
+
+  (method ^:public ^:static removeCircularRanges ^void [^:final ^ControlFlowGraph graph]
+    (let [engine (GenericDominatorEngine.
+                   (anon IGraph []
+                     (method ^:public getReversePostOrderList ^{:tag (List (? extends IGraphNode))} [this]
+                       (.getReversePostOrder graph))
+
+                     (method ^:public getRoots ^{:tag (Set (? extends IGraphNode))} [this]
+                       (^:diamond HashSet. (Collections/singletonList (.getFirst graph))))))]
+      (.initialize engine)
+      (let [^{:tag (List ExceptionRangeCFG)} lstRanges (.getExceptions graph)]
+        (loop [^int i (unchecked-subtract-int (.size lstRanges) 1)]
+          (when (>= i 0)
+            (let [range (cast ExceptionRangeCFG (.get lstRanges i))
+                  handler (.getHandler range)
+                  ^{:tag (List BasicBlock)} rangeList (.getProtectedRange range)]
+              (if (.contains rangeList handler)
+                  (let [^{:tag (List BasicBlock)} lstRemBlocks
+                          (ExceptionDeobfuscator/getReachableBlocksRestricted
+                            (.getHandler range)
+                            range
+                            engine)]
+                    (when (or (< (.size lstRemBlocks) (.size rangeList)) (== (.size rangeList) 1))
+                      (for-each [^BasicBlock block lstRemBlocks]
+                        (.removeSuccessorException block handler)
+                        (.remove rangeList block)))
+                    (if (.isEmpty rangeList)
+                        (do (.remove lstRanges i) (recur (unchecked-dec-int i)))
+                        (recur (unchecked-dec-int i))))
+                  (recur (unchecked-dec-int i)))))))))
+
+  (method ^:private ^:static getReachableBlocksRestricted ^{:tag (List BasicBlock)} [^BasicBlock start
+                                                                                     ^ExceptionRangeCFG range
+                                                                                     ^GenericDominatorEngine engine]
+    (let [^{:tag (List BasicBlock)} lstRes (^:diamond ArrayList.)
+          ^{:tag (LinkedList BasicBlock)} stack (^:diamond LinkedList.)
+          ^{:tag (Set BasicBlock)} setVisited (^:diamond HashSet.)]
+      (.addFirst stack start)
+      (while (not (.isEmpty stack))
+        (let [block (cast BasicBlock (.removeFirst stack))]
+          (.add setVisited block)
+          (when (and (.contains (.getProtectedRange range) block) (.isDominator engine block start))
+            (.add lstRes block)
+            (let [^{:tag (List BasicBlock)} lstSuccs (^:diamond ArrayList. (.getSuccs block))]
+              (.addAll lstSuccs (.getSuccExceptions block))
+              (for-each [^BasicBlock succ lstSuccs]
+                (when-not (.contains setVisited succ) (.add stack succ)))))))
+      lstRes))
+
+  (method ^:public ^:static hasObfuscatedExceptions ^boolean [^ControlFlowGraph graph]
+    (let [^{:tag (Map BasicBlock (Set BasicBlock))} mapRanges (^:diamond HashMap.)]
+      (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+        (.addAll (cast Set
+                       (.computeIfAbsent
+                         mapRanges
+                         (.getHandler range)
+                         (lambda Function ^Set [^BasicBlock k] (^:diamond HashSet.))))
+                 (.getProtectedRange range)))
+      (for-each [^{:tag (Map$Entry BasicBlock (Set BasicBlock))} ent (.entrySet mapRanges)]
+        (let [^{:tag (Set BasicBlock)} setEntries (^:diamond HashSet.)]
+          (for-each [^BasicBlock block (cast Set (.getValue ent))]
+            (let [^{:tag (Set BasicBlock)} setTemp (^:diamond HashSet. (.getPreds block))]
+              (.removeAll setTemp (cast Collection (.getValue ent)))
+              (when-not (.isEmpty setTemp) (.add setEntries block))))
+          (when (.contains (cast Set (.getValue ent)) (.getFirst graph))
+            (.add setEntries (.getFirst graph)))
+          (when (and (not (.isEmpty setEntries)) (> (.size setEntries) 1)) (return true))))
+      false))
+
+  (method ^:public ^:static handleMultipleEntryExceptionRanges ^boolean [^:final ^ControlFlowGraph graph]
+    (let [engine (GenericDominatorEngine.
+                   (anon IGraph []
+                     (method ^:public getReversePostOrderList ^{:tag (List (? extends IGraphNode))} [this]
+                       (.getReversePostOrder graph))
+
+                     (method ^:public getRoots ^{:tag (Set (? extends IGraphNode))} [this]
+                       (^:diamond HashSet. (Collections/singletonList (.getFirst graph))))))]
+      (.initialize engine)
+      (let [^:mutable ^boolean found false
+            ^:mutable ^boolean splitted false]
+        (loop []
+          (set! found false)
+          (set! splitted false)
+          (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+            (let [^{:tag (Set BasicBlock)} setEntries (ExceptionDeobfuscator/getRangeEntries range)]
+              (when (> (.size setEntries) 1)
+                (set! found true)
+                (when (ExceptionDeobfuscator/splitExceptionRange range setEntries graph engine)
+                  (set! splitted true)
+                  (.addComment
+                    graph
+                    "$AL: Handled exception range with multiple entry points by splitting it")
+                  (break)))))
+          (when splitted (recur)))
+        (not found))))
+
+  (method ^:private ^:static getRangeEntries ^{:tag (Set BasicBlock)} [^ExceptionRangeCFG range]
+    (let [^{:tag (Set BasicBlock)} setEntries (^:diamond HashSet.)
+          ^{:tag (Set BasicBlock)} setRange (^:diamond HashSet. (.getProtectedRange range))]
+      (for-each [^BasicBlock block (.getProtectedRange range)]
+        (let [^{:tag (Set BasicBlock)} setPreds (^:diamond HashSet. (.getPreds block))]
+          (.removeAll setPreds setRange)
+          (when-not (.isEmpty setPreds) (.add setEntries block))))
+      setEntries))
+
+  (method ^:private ^:static splitExceptionRange ^boolean [^ExceptionRangeCFG range
+                                                           ^{:tag (Set BasicBlock)} setEntries
+                                                           ^ControlFlowGraph graph
+                                                           ^GenericDominatorEngine engine]
+    (for-each [^BasicBlock entry setEntries]
+      (let [^{:tag (List BasicBlock)} lstSubrangeBlocks
+              (ExceptionDeobfuscator/getReachableBlocksRestricted entry range engine)]
+        (when (and (not (.isEmpty lstSubrangeBlocks))
+                   (< (.size lstSubrangeBlocks) (.size (.getProtectedRange range))))
+          (let [subRange (ExceptionRangeCFG. lstSubrangeBlocks
+                                             (.getHandler range)
+                                             (.getExceptionTypes range))]
+            (.add (.getExceptions graph) subRange)
+            (.removeAll (.getProtectedRange range) lstSubrangeBlocks)
+            (return true)))
+        (.writeMessage (DecompilerContext/getLogger)
+                       "Inconsistency found while splitting protected range"
+                       IAlliinLogger$Severity/WARN)))
+    false)
+
+  (method ^:public ^:static insertDummyExceptionHandlerBlocks ^void [^ControlFlowGraph graph
+                                                                     ^BytecodeVersion bytecode_version]
+    (let [^{:tag (Map BasicBlock (List ExceptionRangeCFG))} mapRanges (^:diamond HashMap.)]
+      (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+        (.add (cast List
+                    (.computeIfAbsent
+                      mapRanges
+                      (.getHandler range)
+                      (lambda Function ^List [^BasicBlock k] (^:diamond ArrayList.))))
+              range))
+      (for-each [^{:tag (Map$Entry BasicBlock (List ExceptionRangeCFG))} ent (.entrySet mapRanges)]
+        (let [handler (cast BasicBlock (.getKey ent))
+              ^{:tag (List ExceptionRangeCFG)} ranges (cast List (.getValue ent))]
+          (when-not (== (.size ranges) 1)
+            (if (not (DecompilerContext/getOption "old-try-dedup"))
+                (do
+                  (loop [^int i 1]
+                    (when (< i (.size ranges))
+                      (let [range (cast ExceptionRangeCFG (.get ranges i))
+                            newBlock (BasicBlock.
+                                       (set! (.-last_id graph)
+                                             (unchecked-inc-int (.-last_id graph))))]
+                        (.setSeq newBlock (.clone (.getSeq handler)))
+                        (.addWithKey (.getBlocks graph) newBlock (Integer/valueOf (.-id newBlock)))
+                        (let [^{:tag (List BasicBlock)} lstPredExceptions (^:diamond ArrayList.
+                                                                            (.getPredExceptions
+                                                                              handler))]
+                          (.retainAll lstPredExceptions (.getProtectedRange range))
+                          (for-each [^BasicBlock pred lstPredExceptions]
+                            (.replaceSuccessor pred handler newBlock))
+                          (.setHandler range newBlock)
+                          (for-each [^BasicBlock succ (.getSuccs handler)]
+                            (.addSuccessor newBlock succ))
+                          (for-each [^BasicBlock succ (.getSuccExceptions handler)]
+                            (.addSuccessorException newBlock succ)
+                            (let [excRange (.getExceptionRange graph succ handler)]
+                              (.add (.getProtectedRange excRange) newBlock)))
+                          (recur (unchecked-inc-int i))))))
+                  (when-not (ExceptionDeobfuscator/isMatchException handler)
+                    (.addComment
+                      graph
+                      "$AL: Duplicated exception handlers to handle obfuscated exceptions")))
+                (for-each [^ExceptionRangeCFG range ranges]
+                  (let [seq (InstructionSequence.)]
+                    (.addInstruction seq
+                                     (Instruction/create
+                                       16
+                                       false
+                                       1
+                                       bytecode_version
+                                       (new int/1 [0])
+                                       -1
+                                       1))
+                    (.addInstruction seq (Instruction/create 87 false 1 bytecode_version nil -1 1))
+                    (let [dummyBlock (BasicBlock.
+                                       (set! (.-last_id graph)
+                                             (unchecked-inc-int (.-last_id graph))))]
+                      (.setSeq dummyBlock seq)
+                      (.addWithKey (.getBlocks graph)
+                                   dummyBlock
+                                   (Integer/valueOf (.-id dummyBlock)))
+                      (let [^{:tag (List BasicBlock)} lstPredExceptions (^:diamond ArrayList.
+                                                                          (.getPredExceptions
+                                                                            handler))]
+                        (.retainAll lstPredExceptions (.getProtectedRange range))
+                        (for-each [^BasicBlock pred lstPredExceptions]
+                          (.replaceSuccessor pred handler dummyBlock))
+                        (.setHandler range dummyBlock)
+                        (let [^{:tag (Set BasicBlock)} commonHandlers (^:diamond HashSet.
+                                                                        (.getSuccExceptions handler))]
+                          (for-each [^BasicBlock pred lstPredExceptions]
+                            (.retainAll commonHandlers (.getSuccExceptions pred)))
+                          (for-each [^BasicBlock commonHandler commonHandlers]
+                            (let [commonRange (.getExceptionRange graph commonHandler handler)]
+                              (.addSuccessorException dummyBlock commonHandler)
+                              (.add (.getProtectedRange commonRange) dummyBlock)))
+                          (.addSuccessor dummyBlock handler)
+                          (.addComment
+                            graph
+                            "$AL: Inserted dummy exception handlers to handle obfuscated exceptions"))))))))))))
+
+  (method ^:private ^:static isMatchException ^boolean [^BasicBlock block]
+    (let [cl (cast StructClass
+                   (DecompilerContext/getContextProperty DecompilerContext/CURRENT_CLASS))]
+      (for-each [^Instruction instr (.getSeq block)]
+        (when (and (== (.-opcode instr) 187)
+                   (.equals "java/lang/MatchException"
+                            (.getString (.getPrimitiveConstant (.getPool cl) (.operand instr 0)))))
+          (return true)))
+      false))
+
+  (defclass ^:private ^:static ^:final Range
+    (field ^:private ^:final ^BasicBlock handler)
+
+    (field ^:private ^:final ^String uniqueStr)
+
+    (field ^:private ^:final ^{:tag (Set BasicBlock)} protectedRange)
+
+    (field ^:private ^:final ^ExceptionRangeCFG rangeCFG)
+
+    (constructor ^:private [this ^BasicBlock handler ^String uniqueStr
+                            ^{:tag (Set BasicBlock)} protectedRange ^ExceptionRangeCFG rangeCFG]
+      (set! (.-handler this) handler)
+      (set! (.-uniqueStr this) uniqueStr)
+      (set! (.-protectedRange this) protectedRange)
+      (set! (.-rangeCFG this) rangeCFG))))

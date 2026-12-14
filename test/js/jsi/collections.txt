@@ -1,0 +1,252 @@
+# jsi selfcheck collections (doc/js/SPEC.md §12, JS5.4): Map, Set, their iterators, Map.groupBy, the set methods and upsert,
+# a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262 (the
+# clause in the section's comment), never from an engine: a walk's order is the List's, entries appended at its end and a
+# deleted entry's key set to empty, each walk going by index. The ops slRun: selfchecksloppy.ae's; collList, collCursors:
+# selfcheckcoll.ae's. A log's entries are joined with "," (undefined joins as the empty string: Array.prototype.join).
+
+# SameValueZero and CanonicalizeKeyedCollectionKey: -0 stored as +0, NaN one key, strings by their code units,
+# objects and symbols by identity
+szv-neg-zero-get slRun "var m = new Map([[0, 'a']]); m.get(-0)" => "a"
+szv-neg-zero-set-key slRun "var m = new Map(); m.set(-0, 1); Object.is(m.keys().next().value, 0)" => true
+szv-neg-zero-set-not-neg slRun "var m = new Map(); m.set(-0, 1); Object.is(m.keys().next().value, -0)" => false
+szv-neg-zero-one-entry slRun "var m = new Map(); m.set(-0, 1); m.set(0, 2); [m.size, m.get(-0)].join()" => "1,2"
+szv-set-neg-zero slRun "var s = new Set([-0]); Object.is([...s][0], 0)" => true
+szv-set-neg-zero-has slRun "var s = new Set([0]); s.has(-0)" => true
+szv-ctor-neg-zero slRun "var m = new Map([[-0, 'z']]); 1 / [...m.keys()][0]" => Infinity
+szv-nan-one-key slRun "var m = new Map(); m.set(NaN, 1); m.set(0 / 0, 2); [m.size, m.get(NaN)].join()" => "1,2"
+szv-nan-has slRun "new Set([NaN]).has(Number('x'))" => true
+szv-string-content slRun "var m = new Map(); m.set('ab', 1); m.get('a' + 'b')" => 1
+szv-string-rope slRun "var a = 'x'.repeat(40), b = 'y'.repeat(40); var m = new Map([[a + b, 1]]); m.get('x'.repeat(40) + 'y'.repeat(40))" => 1
+szv-string-wide slRun "var m = new Map([['\\u0100\\u0101', 1]]); m.get(String.fromCharCode(256, 257))" => 1
+szv-string-wide-vs-latin slRun "var m = new Map([['\\u00e9', 1]]); [m.get(String.fromCharCode(0xe9)), m.has('e\\u0301')].join()" => "1,false"
+szv-string-lone-surrogate slRun "var m = new Map([['\\ud800', 1]]); [m.get(String.fromCharCode(0xd800)), m.has('\\udc00')].join()" => "1,false"
+szv-string-not-number slRun "var m = new Map([['1', 's']]); [m.get(1), m.get('1')].join()" => ",s"
+szv-objects-identity slRun "var m = new Map(); m.set({}, 1); m.get({})" => undefined
+szv-object-same slRun "var o = {}; var m = new Map([[o, 1]]); m.get(o)" => 1
+szv-symbol-identity slRun "var s = Symbol('k'); var m = new Map([[s, 1]]); [m.get(s), m.get(Symbol('k'))].join()" => "1,"
+szv-registered-symbol slRun "var m = new Map([[Symbol.for('k'), 1]]); m.get(Symbol.for('k'))" => 1
+szv-undefined-key slRun "var m = new Map([[undefined, 'u']]); [m.get(), m.has(undefined), m.has(null)].join()" => "u,true,false"
+szv-null-key slRun "new Map([[null, 'n']]).get(null)" => "n"
+szv-booleans slRun "var m = new Map([[true, 1], [false, 0]]); [m.get(true), m.get(false), m.size].join()" => "1,0,2"
+szv-number-vs-wrapper slRun "var m = new Map([[1, 'p']]); m.get(new Number(1))" => undefined
+szv-many-keys slRun "var m = new Map(); for (var i = 0; i < 1000; i++) m.set('k' + i, i); var t = 0; for (var i = 0; i < 1000; i++) t += m.get('k' + i); [m.size, t].join()" => "1000,499500"
+szv-float-keys slRun "var m = new Map([[0.1 + 0.2, 'a'], [0.3, 'b']]); [m.size, m.get(0.30000000000000004)].join()" => "2,a"
+szv-infinity slRun "var m = new Map([[Infinity, 1], [-Infinity, 2]]); [m.get(1 / 0), m.get(-1 / 0)].join()" => "1,2"
+
+# insertion order: a key set again keeps its place; deleted and set again goes to the end
+order-insertion slRun "var m = new Map([['b', 1], ['a', 2], [3, 3]]); [...m.keys()].join()" => "b,a,3"
+order-reset-keeps-place slRun "var m = new Map([['a', 1], ['b', 2]]); m.set('a', 9); [...m].join('|')" => "a,9|b,2"
+order-readd-to-end slRun "var m = new Map([['a', 1], ['b', 2]]); m.delete('a'); m.set('a', 3); [...m.keys()].join()" => "b,a"
+order-set-readd-to-end slRun "var s = new Set([1, 2, 3]); s.delete(1); s.add(1); [...s].join()" => "2,3,1"
+order-set-add-twice slRun "var s = new Set([1, 2]); s.add(1); [...s].join()" => "1,2"
+order-clear-then-add slRun "var m = new Map([[1, 1], [2, 2]]); m.clear(); m.set(3, 3); [...m.keys()].join()" => "3"
+
+# mutation during iteration (CreateMapIterator's and CreateSetIterator's closures, Map.prototype.forEach, Set.prototype.forEach): the List walked by index, its length read
+# at each step
+iter-added-visited slRun "var m = new Map([[1, 1]]); var log = []; for (var [k] of m) { log.push(k); if (k < 4) m.set(k + 1, 0); } log.join()" => "1,2,3,4"
+iter-deleted-skipped slRun "var m = new Map([[1, 1], [2, 2], [3, 3]]); var log = []; for (var [k] of m) { log.push(k); m.delete(2); } log.join()" => "1,3"
+iter-deleted-before-not-revisited slRun "var s = new Set([1, 2, 3]); var log = []; for (var v of s) { log.push(v); if (v == 2) s.delete(1); } log.join()" => "1,2,3"
+iter-readd-visited-again slRun "var s = new Set([1, 2]); var log = []; for (var v of s) { log.push(v); if (log.length == 1) { s.delete(1); s.add(1); } } log.join()" => "1,2,1"
+iter-readd-current-later slRun "var m = new Map([['a', 1], ['b', 2]]); var log = []; for (var [k] of m) { log.push(k); if (log.length == 1) { m.delete('a'); m.set('a', 3); } } log.join()" => "a,b,a"
+iter-clear-ends slRun "var s = new Set([1, 2, 3]); var log = []; for (var v of s) { log.push(v); s.clear(); } log.join()" => "1"
+iter-clear-then-add-visited slRun "var s = new Set([1, 2, 3]); var log = []; for (var v of s) { log.push(v); if (v == 1) { s.clear(); s.add(7); } } log.join()" => "1,7"
+iter-clear-all-then-new slRun "var m = new Map([[1, 1], [2, 2]]); var it = m.keys(); it.next(); m.clear(); m.set(5, 5); m.set(6, 6); [...it].join()" => "5,6"
+iter-delete-all-then-add slRun "var s = new Set([1, 2, 3]); var it = s.values(); it.next(); s.delete(2); s.delete(3); s.add(4); [...it].join()" => "4"
+iter-done-sticky slRun "var s = new Set([1]); var it = s.values(); it.next(); it.next(); s.add(2); var r = it.next(); [r.value, r.done].join()" => ",true"
+iter-done-sticky-map slRun "var m = new Map(); var it = m.entries(); var r1 = it.next(); m.set(1, 1); var r2 = it.next(); [r1.done, r2.done].join()" => "true,true"
+iter-not-started-sees-added slRun "var s = new Set(); var it = s.values(); s.add('x'); it.next().value" => "x"
+iter-two-iterators slRun "var s = new Set([1, 2]); var a = s.values(), b = s.values(); a.next(); [a.next().value, b.next().value].join()" => "2,1"
+iter-foreach-added slRun "var m = new Map([[1, 'a']]); var log = []; m.forEach(function (v, k) { log.push(k); if (k < 3) m.set(k + 1, 'x'); }); log.join()" => "1,2,3"
+iter-foreach-deleted slRun "var s = new Set([1, 2, 3]); var log = []; s.forEach(function (v) { log.push(v); s.delete(3); }); log.join()" => "1,2"
+iter-foreach-clear slRun "var s = new Set([1, 2, 3]); var log = []; s.forEach(function (v) { log.push(v); s.clear(); }); log.join()" => "1"
+iter-foreach-readd slRun "var s = new Set([1, 2]); var log = []; s.forEach(function (v) { log.push(v); if (log.length == 1) { s.delete(1); s.add(1); } }); log.join()" => "1,2,1"
+
+# a live iterator across compaction (coll.go: the List compacted once its deleted entries are over 16 and outnumber the live
+# ones; each live walk's cursor moved back by the empty entries before it). 100 entries less 80: compacted at the 51st deletion
+# (51 empty, 49 live) and at the 25th after it (25, 24), the List 24 entries long, 4 of them empty
+compact-shortens-list slRun "var s = new Set(); for (var i = 0; i < 100; i++) s.add(i); for (var i = 0; i < 80; i++) s.delete(i); s" ; collList (slRun "s") => 24
+compact-not-below-threshold slRun "var s = new Set(); for (var i = 0; i < 20; i++) s.add(i); for (var i = 0; i < 10; i++) s.delete(i); 0" ; collList (slRun "s") => 20
+compact-iterator-continues slRun "var s = new Set(); for (var i = 0; i < 100; i++) s.add(i); var it = s.values(); for (var i = 0; i < 50; i++) it.next(); for (var i = 0; i < 90; i++) if (i != 60) s.delete(i); [...it].join()" => "60,90,91,92,93,94,95,96,97,98,99"
+compact-iterator-list-short slRun "var s = new Set(); for (var i = 0; i < 100; i++) s.add(i); globalThis.it = s.values(); for (var i = 0; i < 50; i++) it.next(); for (var i = 0; i < 90; i++) if (i != 60) s.delete(i); 0" ; collList (slRun "s") => 24
+compact-iterator-at-deleted slRun "var m = new Map(); for (var i = 0; i < 64; i++) m.set(i, i); var it = m.keys(); for (var i = 0; i < 10; i++) it.next(); for (var i = 0; i < 64; i++) if (i % 8) m.delete(i); [...it].join()" => "16,24,32,40,48,56"
+compact-iterator-before-start slRun "var s = new Set(); for (var i = 0; i < 64; i++) s.add(i); var it = s.values(); for (var i = 0; i < 60; i++) s.delete(i); [...it].join()" => "60,61,62,63"
+compact-iterator-at-end slRun "var s = new Set(); for (var i = 0; i < 64; i++) s.add(i); var it = s.values(); for (var i = 0; i < 64; i++) it.next(); for (var i = 0; i < 60; i++) s.delete(i); s.add('new'); [...it].join()" => "new"
+compact-foreach-continues slRun "var s = new Set(); for (var i = 0; i < 64; i++) s.add(i); var log = []; s.forEach(function (v) { log.push(v); if (v == 1) for (var i = 2; i < 62; i++) s.delete(i); }); log.join()" => "0,1,62,63"
+compact-two-iterators slRun "var s = new Set(); for (var i = 0; i < 64; i++) s.add(i); var a = s.values(), b = s.values(); for (var i = 0; i < 30; i++) a.next(); for (var i = 0; i < 50; i++) if (i != 40) s.delete(i); [b.next().value, a.next().value, a.next().value].join()" => "40,40,50"
+compact-keeps-lookup slRun "var m = new Map(); for (var i = 0; i < 100; i++) m.set('k' + i, i); for (var i = 0; i < 90; i++) m.delete('k' + i); [m.get('k95'), m.has('k5'), m.size].join()" => "95,false,10"
+compact-then-readd slRun "var s = new Set(); for (var i = 0; i < 64; i++) s.add(i); for (var i = 0; i < 60; i++) s.delete(i); s.add(0); [...s].join()" => "60,61,62,63,0"
+cursor-done-detached slRun "var s = new Set([1, 2]); globalThis.it = s.values(); [...it]; 0" ; collCursors (slRun "s") => 0
+cursor-live-kept slRun "var s = new Set([1, 2]); globalThis.it = s.values(); it.next(); 0" ; collCursors (slRun "s") => 1
+cursor-foreach-detached slRun "var s = new Set([1, 2]); s.forEach(function () {}); 0" ; collCursors (slRun "s") => 0
+cursor-foreach-throw-detached slRun "var s = new Set([1, 2]); try { s.forEach(function () { throw 1; }); } catch (e) {} 0" ; collCursors (slRun "s") => 0
+cursor-clear-resets slRun "var s = new Set([1, 2, 3]); globalThis.it = s.values(); it.next(); it.next(); s.clear(); s.add(9); s.add(8); [...it].join()" => "9,8"
+# CollectionIterator.Remaining (a host's preview: Bun's inspect of a Map or Set Iterator, JS11.4): what the iterator's next
+# steps give, by the same walk, taking none of them (collRemaining: selfcheckcoll.ae's)
+remaining-set-rest slRun "var s = new Set([1, 2, 3, 4]); globalThis.it = s.values(); it.next(); it" ; collRemaining (slRun "it") => "2;3;4"
+remaining-set-no-step slRun "var s = new Set([1, 2, 3, 4]); globalThis.it = s.values(); it.next(); it" ; collRemaining (slRun "it") ; slRun "[...it].join()" => "2,3,4"
+remaining-set-live slRun "var s = new Set([1, 2, 3, 4]); globalThis.it = s.values(); it.next(); s.delete(3); s.add(5); it" ; collRemaining (slRun "it") => "2;4;5"
+remaining-map-entries slRun "var m = new Map([['a', 1], ['b', 2], ['c', 3]]); globalThis.it = m.entries(); it.next(); it" ; collRemaining (slRun "it") => "b,2;c,3"
+remaining-map-keys slRun "var m = new Map([['a', 1], ['b', 2]]); globalThis.it = m.keys(); it" ; collRemaining (slRun "it") => "a;b"
+remaining-map-values slRun "var m = new Map([['a', 1], ['b', 2]]); globalThis.it = m.values(); it.next(); it" ; collRemaining (slRun "it") => "2"
+remaining-set-entries slRun "var s = new Set(['x', 'y']); globalThis.it = s.entries(); it" ; collRemaining (slRun "it") => "x,x;y,y"
+remaining-done slRun "var s = new Set([1]); globalThis.it = s.values(); it.next(); it.next(); s.add(2); it" ; collRemaining (slRun "it") => ""
+
+# Map (the constructor and Map.prototype): the constructor, AddEntriesFromIterable, the methods' results
+map-new-only slRun "try { Map(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-new-no-args slRun "new Map().size" => 0
+map-new-null slRun "new Map(null).size" => 0
+map-entry-not-object slRun "try { new Map([1]); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-entry-string slRun "try { new Map(['ab']); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-entry-array-like slRun "var m = new Map([{ 0: 'k', 1: 'v', length: 0 }]); m.get('k')" => "v"
+map-entry-short slRun "var m = new Map([['k']]); [m.has('k'), m.get('k')].join()" => "true,"
+map-uses-set slRun "var log = []; var set = Map.prototype.set; Map.prototype.set = function (k, v) { log.push(k); return set.call(this, k, v); }; new Map([[1, 1], [2, 2]]); Map.prototype.set = set; log.join()" => "1,2"
+map-set-read-once slRun "var n = 0; var set = Map.prototype.set; Object.defineProperty(Map.prototype, 'set', { get: function () { n++; return set; }, configurable: true }); new Map([[1, 1], [2, 2]]); n" => 1
+map-set-not-callable slRun "var set = Map.prototype.set; Map.prototype.set = 1; try { new Map([]); 'no throw' } catch (e) { e.constructor.name } finally { Map.prototype.set = set; }" => "TypeError"
+map-set-not-read-without-iterable slRun "var set = Map.prototype.set; Map.prototype.set = 1; try { new Map(); 'no throw' } catch (e) { e.constructor.name } finally { Map.prototype.set = set; }" => "no throw"
+map-ctor-closes-on-throw slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { new Map(it); } catch (e) {} closed" => 1
+map-ctor-closes-on-adder-throw slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { value: [1, 1], done: false }; }, return() { closed++; return {}; } }; } }; var M = class extends Map { set() { throw new RangeError(); } }; var name; try { new M(it); } catch (e) { name = e.constructor.name; } [name, closed].join()" => "RangeError,1"
+map-ctor-get-throws-closes slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { value: { get 0() { throw 9; } }, done: false }; }, return() { closed++; return {}; } }; } }; var x; try { new Map(it); } catch (e) { x = e; } [x, closed].join()" => "9,1"
+map-ctor-next-throws-no-close slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { throw 7; }, return() { closed++; return {}; } }; } }; var x; try { new Map(it); } catch (e) { x = e; } [x, closed].join()" => "7,0"
+map-proto-from-newtarget slRun "class M extends Map {} var m = new M(); [m instanceof M, m instanceof Map].join()" => "true,true"
+map-proto-fallback-realm hostRun "var r = $262.createRealm(); var N = r.evalScript('(function () {})'); N.prototype = null; Object.getPrototypeOf(Reflect.construct(Map, [], N)) === r.global.Map.prototype" => true
+map-set-returns-map slRun "var m = new Map(); m.set(1, 2) === m" => true
+map-delete-result slRun "var m = new Map([[1, 1]]); [m.delete(1), m.delete(1), m.size].join()" => "true,false,0"
+map-has-result slRun "var m = new Map([[1, undefined]]); [m.has(1), m.has(2), m.get(1)].join()" => "true,false,"
+map-clear-result slRun "var m = new Map([[1, 1]]); [m.clear(), m.size].join()" => ",0"
+map-size-getter slRun "var d = Object.getOwnPropertyDescriptor(Map.prototype, 'size'); [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join()" => "function,,false,true,get size"
+map-size-incompatible slRun "var d = Object.getOwnPropertyDescriptor(Map.prototype, 'size'); try { d.get.call(new Set()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-method-on-set slRun "try { Map.prototype.get.call(new Set([1]), 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-method-on-weakmap slRun "try { Map.prototype.has.call(new WeakMap(), {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-method-on-object slRun "try { Map.prototype.set.call({}, 1, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-iterator-is-entries slRun "Map.prototype[Symbol.iterator] === Map.prototype.entries" => true
+map-entries-pairs slRun "var m = new Map([['a', 1]]); var e = m.entries().next().value; [Array.isArray(e), e.join()].join()" => "true,a,1"
+map-entries-fresh-arrays slRun "var m = new Map([['a', 1]]); var a = m.entries().next().value, b = m.entries().next().value; a !== b" => true
+map-values slRun "[...new Map([[1, 'a'], [2, 'b']]).values()].join()" => "a,b"
+map-foreach-args slRun "var m = new Map([['k', 'v']]); var log = []; m.forEach(function (v, k, map) { log.push(v, k, map === m, this.t); }, { t: 'this' }); log.join()" => "v,k,true,this"
+map-foreach-not-callable slRun "try { new Map().forEach(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-foreach-result slRun "new Map([[1, 1]]).forEach(function () {})" => undefined
+map-tostringtag slRun "[Object.prototype.toString.call(new Map()), Map.prototype[Symbol.toStringTag]].join()" => "[object Map],Map"
+map-length slRun "[Map.length, Map.name, Map.prototype.set.length, Map.prototype.get.length, Map.prototype.forEach.length].join()" => "0,Map,2,1,1"
+map-species slRun "var d = Object.getOwnPropertyDescriptor(Map, Symbol.species); [d.get.call(5), d.get.name, d.set].join()" => "5,get [Symbol.species],"
+map-prototype-desc slRun "var d = Object.getOwnPropertyDescriptor(Map, 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,false"
+map-global-desc slRun "var d = Object.getOwnPropertyDescriptor(globalThis, 'Map'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+map-iterator-proto slRun "var ip = Object.getPrototypeOf(new Map().keys()); [Object.getPrototypeOf(ip) === Object.getPrototypeOf(Object.getPrototypeOf([].values())), ip[Symbol.toStringTag], ip.next.length].join()" => "true,Map Iterator,0"
+map-iterator-next-on-set-iterator slRun "var next = Object.getPrototypeOf(new Map().keys()).next; try { next.call(new Set().values()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-iterator-next-on-object slRun "var next = Object.getPrototypeOf(new Map().keys()).next; try { next.call({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-iterator-result-shape slRun "var r = new Map([[1, 2]]).values().next(); [Object.keys(r).join(), r.value, r.done].join()" => "value,done,2,false"
+map-iterator-realm hostRun "var r = $262.createRealm(); var m = new r.global.Map([[1, 1]]); var it = Map.prototype.keys.call(m); Object.getPrototypeOf(it) === Object.getPrototypeOf(new Map().keys())" => true
+map-keys-on-non-map slRun "try { Map.prototype.keys.call([]); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+map-subclass-set-override slRun "class M extends Map { set(k, v) { return super.set(k, v * 2); } } new M([[1, 1]]).get(1)" => 2
+
+# Map.groupBy (GroupBy with zero coercion)
+groupby-basic slRun "var g = Map.groupBy([1, 2, 3, 4, 5], function (x) { return x % 2 ? 'odd' : 'even'; }); [...g.keys()].join() + '|' + g.get('odd').join()" => "odd,even|1,3,5"
+groupby-neg-zero slRun "var g = Map.groupBy([1, 2], function (x) { return x == 1 ? -0 : 0; }); [g.size, Object.is([...g.keys()][0], 0), g.get(0).join()].join()" => "1,true,1,2"
+groupby-object-keys slRun "var a = {}, b = {}; var g = Map.groupBy([1, 2, 3], function (x) { return x == 2 ? b : a; }); [g.size, g.get(a).join(), g.get(b).join()].join('|')" => "2|1,3|2"
+groupby-index slRun "var log = []; Map.groupBy(['a', 'b'], function (v, i) { log.push(v + i); return 0; }); log.join()" => "a0,b1"
+groupby-callback-not-callable slRun "try { Map.groupBy([], 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+groupby-null slRun "try { Map.groupBy(null, function () {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+groupby-result-map slRun "var g = Map.groupBy([], function () {}); [g instanceof Map, Object.getPrototypeOf(g) === Map.prototype, g.size].join()" => "true,true,0"
+groupby-string-iterable slRun "var g = Map.groupBy('aba', function (c) { return c; }); g.get('a').length" => 2
+groupby-no-coercion slRun "var g = Map.groupBy([1, 2], function (x) { return x == 1 ? 1 : '1'; }); g.size" => 2
+groupby-throw-closes slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; try { Map.groupBy(it, function () { throw 1; }); } catch (e) {} closed" => 1
+groupby-length slRun "Map.groupBy.length" => 2
+
+# upsert: getOrInsert and getOrInsertComputed (the callback's key canonicalized; the List searched again after it)
+upsert-get-present slRun "var m = new Map([['k', 1]]); [m.getOrInsert('k', 2), m.get('k')].join()" => "1,1"
+upsert-insert slRun "var m = new Map(); [m.getOrInsert('k', 2), m.get('k'), m.size].join()" => "2,2,1"
+upsert-insert-order slRun "var m = new Map([['a', 1]]); m.getOrInsert('b', 2); [...m.keys()].join()" => "a,b"
+upsert-neg-zero slRun "var m = new Map(); m.getOrInsert(-0, 'z'); Object.is([...m.keys()][0], 0)" => true
+upsert-undefined-value slRun "var m = new Map(); [m.getOrInsert('k'), m.has('k')].join()" => ",true"
+upsert-computed-present-no-call slRun "var n = 0; var m = new Map([['k', 1]]); [m.getOrInsertComputed('k', function () { n++; return 2; }), n].join()" => "1,0"
+upsert-computed-insert slRun "var m = new Map(); [m.getOrInsertComputed('k', function (key) { return key + '!'; }), m.get('k')].join()" => "k!,k!"
+upsert-computed-key-canonical slRun "var m = new Map(); var r = m.getOrInsertComputed(-0, function (key) { return Object.is(key, 0); }); r" => true
+upsert-computed-this-undefined slRun "'use strict'; var m = new Map(); m.getOrInsertComputed(1, function () { 'use strict'; return this; })" => undefined
+upsert-computed-not-callable slRun "try { new Map().getOrInsertComputed(1, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+upsert-computed-not-callable-key-present slRun "try { new Map([[1, 1]]).getOrInsertComputed(1, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+upsert-computed-callback-sets slRun "var m = new Map(); var r = m.getOrInsertComputed('k', function () { m.set('k', 'inner'); m.set('j', 1); return 'outer'; }); [r, m.get('k'), [...m.keys()].join('')].join()" => "outer,outer,kj"
+upsert-computed-callback-deletes slRun "var m = new Map([['a', 1]]); m.getOrInsertComputed('k', function () { m.set('k', 0); m.delete('k'); return 5; }); [...m].join('|')" => "a,1|k,5"
+upsert-computed-throw-no-entry slRun "var m = new Map(); try { m.getOrInsertComputed('k', function () { throw 1; }); } catch (e) {} m.has('k')" => false
+upsert-computed-callback-clears slRun "var m = new Map([['a', 1]]); m.getOrInsertComputed('k', function () { m.clear(); return 2; }); [...m].join('|')" => "k,2"
+upsert-on-set slRun "try { Map.prototype.getOrInsert.call(new Set(), 1, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+upsert-lengths slRun "[Map.prototype.getOrInsert.length, Map.prototype.getOrInsertComputed.length].join()" => "2,2"
+
+# Set (the constructor and Set.prototype)
+set-new-only slRun "try { Set(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+set-from-iterable slRun "[...new Set('hello')].join('')" => "helo"
+set-uses-add slRun "var log = []; var add = Set.prototype.add; Set.prototype.add = function (v) { log.push(v); return add.call(this, v); }; new Set([1, 1, 2]); Set.prototype.add = add; log.join()" => "1,1,2"
+set-add-not-callable slRun "var add = Set.prototype.add; Set.prototype.add = 1; try { new Set([1]); 'no throw' } catch (e) { e.constructor.name } finally { Set.prototype.add = add; }" => "TypeError"
+set-ctor-closes slRun "var closed = 0; var it = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; var S = class extends Set { add() { throw 2; } }; try { new S(it); } catch (e) {} closed" => 1
+set-add-returns-set slRun "var s = new Set(); s.add(1) === s" => true
+set-delete-has slRun "var s = new Set([1]); [s.has(1), s.delete(1), s.has(1), s.delete(1)].join()" => "true,true,false,false"
+set-keys-is-values slRun "[Set.prototype.keys === Set.prototype.values, Set.prototype[Symbol.iterator] === Set.prototype.values].join()" => "true,true"
+set-entries-pairs slRun "var e = new Set(['a']).entries().next().value; [e.length, e[0], e[1]].join()" => "2,a,a"
+set-foreach-args slRun "var s = new Set(['x']); var log = []; s.forEach(function (a, b, c) { log.push(a, b, c === s); }); log.join()" => "x,x,true"
+set-tostringtag slRun "[Object.prototype.toString.call(new Set()), Object.prototype.toString.call(new Set().values())].join()" => "[object Set],[object Set Iterator]"
+set-lengths slRun "[Set.length, Set.prototype.add.length, Set.prototype.union.length, Set.prototype.isSubsetOf.length].join()" => "0,1,1,1"
+set-method-on-map slRun "try { Set.prototype.add.call(new Map(), 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+set-size slRun "var s = new Set([1, 2, 2, 3]); s.delete(1); s.size" => 2
+set-species slRun "Object.getOwnPropertyDescriptor(Set, Symbol.species).get.call('x')" => "x"
+
+# GetSetRecord: size read and converted, then has and keys read, their TypeErrors and RangeError in that order
+gsr-order slRun "var log = []; var o = { get size() { log.push('size'); return { valueOf() { log.push('valueOf'); return 1; } }; }, get has() { log.push('has'); return function () { return false; }; }, get keys() { log.push('keys'); return function () { log.push('call keys'); return { next() { return { done: true }; } }; }; } }; new Set([1]).union(o); log.join()" => "size,valueOf,has,keys,call keys"
+gsr-not-object slRun "try { new Set().union([1, 2].values ? 5 : 0); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-array-no-size slRun "try { new Set().union([1]); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-size-undefined slRun "try { new Set().union({ has() {}, keys() {} }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-size-nan-before-has slRun "var log = []; try { new Set().union({ size: NaN, get has() { log.push('has'); } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+gsr-size-negative slRun "try { new Set().union({ size: -1, has() {}, keys() {} }); 'no throw' } catch (e) { e.constructor.name }" => "RangeError"
+gsr-size-negative-fraction slRun "new Set([1]).union({ size: -0.5, has() {}, keys() { return [].values(); } }).size" => 1
+gsr-size-string slRun "new Set([1]).union({ size: '2', has() {}, keys() { return [3].values(); } }).size" => 2
+gsr-size-infinity slRun "new Set([1]).isSubsetOf({ size: Infinity, has() { return true; }, keys() {} })" => true
+gsr-size-bigint-throws slRun "try { new Set().union({ size: { valueOf() { return Symbol(); } }, has() {}, keys() {} }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-has-not-callable slRun "var log = []; try { new Set().union({ size: 0, has: 1, get keys() { log.push('keys'); } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+gsr-keys-not-callable slRun "try { new Set().union({ size: 0, has() {}, keys: 1 }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-keys-result-not-object slRun "try { new Set().union({ size: 0, has() {}, keys() { return 1; } }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-keys-next-not-callable slRun "try { new Set().union({ size: 0, has() {}, keys() { return { next: 1 }; } }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gsr-receiver-checked-first slRun "var log = []; try { Set.prototype.union.call({}, { get size() { log.push('size'); } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+gsr-map-is-set-like slRun "[...new Set([1]).union(new Map([[2, 'b']]))].join()" => "1,2"
+
+# the set methods with a logging set-like argument: which of has and keys each calls, by the sizes
+sm-union slRun "[...new Set([1, 2]).union(new Set([2, 3]))].join()" => "1,2,3"
+sm-union-order slRun "[...new Set([3, 1]).union(new Set([2, 1, 4]))].join()" => "3,1,2,4"
+sm-union-no-has slRun "var log = []; var o = { size: 1, has(v) { log.push('has'); }, keys() { log.push('keys'); return [5].values(); } }; [...new Set([1]).union(o)].join() + '|' + log.join()" => "1,5|keys"
+sm-union-neg-zero slRun "var s = new Set([1]).union({ size: 1, has() {}, keys() { return [-0].values(); } }); Object.is([...s][1], 0)" => true
+sm-union-new-set-proto slRun "class S extends Set {} var r = new S([1]).union(new Set()); [r instanceof S, Object.getPrototypeOf(r) === Set.prototype].join()" => "false,true"
+sm-union-result-distinct slRun "var s = new Set([1]); var r = s.union(new Set()); [r !== s, r.size].join()" => "true,1"
+sm-union-keys-called-before-copy slRun "var s = new Set([1]); var r = s.union({ size: 0, has() {}, keys() { s.add(2); return [].values(); } }); [...r].join()" => "1,2"
+sm-union-keys-throw slRun "try { new Set().union({ size: 0, has() {}, keys() { return { next() { throw 4; } }; } }); } catch (e) { e }" => 4
+sm-intersection-this-smaller slRun "var log = []; var o = { size: 10, has(v) { log.push('has ' + v); return v != 2; }, keys() { log.push('keys'); } }; [...new Set([1, 2, 3]).intersection(o)].join() + '|' + log.join()" => "1,3|has 1,has 2,has 3"
+sm-intersection-this-larger slRun "var log = []; var o = { size: 1, has(v) { log.push('has'); }, keys() { log.push('keys'); return [3, 9, 1].values(); } }; [...new Set([1, 2, 3]).intersection(o)].join() + '|' + log.join()" => "3,1|keys"
+sm-intersection-equal-size-uses-has slRun "var log = []; var o = { size: 2, has(v) { log.push('has'); return true; }, keys() { log.push('keys'); } }; [...new Set([1, 2]).intersection(o)].join() + '|' + log.join()" => "1,2|has,has"
+sm-intersection-has-adds slRun "var s = new Set([1, 2]); var r = s.intersection({ size: 10, has(v) { if (v == 1) s.add(3); return true; }, keys() {} }); [...r].join()" => "1,2,3"
+sm-intersection-has-readds slRun "var s = new Set([1, 2]); var once = 0; var r = s.intersection({ size: 10, has(v) { if (v == 1 && !once++) { s.delete(1); s.add(1); } return true; }, keys() {} }); [...r].join()" => "1,2"
+sm-intersection-has-deletes slRun "var s = new Set([1, 2, 3]); var r = s.intersection({ size: 10, has(v) { s.delete(2); return true; }, keys() {} }); [...r].join()" => "1,3"
+sm-intersection-has-truthy slRun "[...new Set([1, 2]).intersection({ size: 5, has(v) { return v == 1 ? 'yes' : 0; }, keys() {} })].join()" => "1"
+sm-intersection-keys-dupes slRun "[...new Set([1, 2, 3]).intersection({ size: 1, has() {}, keys() { return [2, 2, 1].values(); } })].join()" => "2,1"
+sm-intersection-keys-neg-zero slRun "var r = new Set([0, 1]).intersection({ size: 1, has() {}, keys() { return [-0].values(); } }); Object.is([...r][0], 0)" => true
+sm-intersection-lying-size slRun "var r = new Set([1, 2, 3]).intersection({ size: 0, has() { return true; }, keys() { return [1, 2, 3, 4].values(); } }); [...r].join()" => "1,2,3"
+sm-difference-this-smaller slRun "var log = []; var o = { size: 5, has(v) { log.push(v); return v == 2; }, keys() { log.push('keys'); } }; [...new Set([1, 2, 3]).difference(o)].join() + '|' + log.join()" => "1,3|1,2,3"
+sm-difference-this-larger slRun "var log = []; var o = { size: 1, has() { log.push('has'); }, keys() { log.push('keys'); return [2, 7].values(); } }; [...new Set([1, 2, 3]).difference(o)].join() + '|' + log.join()" => "1,3|keys"
+sm-difference-has-mutates-this slRun "var s = new Set([1, 2, 3]); var r = s.difference({ size: 5, has(v) { s.add(9); s.delete(3); return false; }, keys() {} }); [[...r].join(), [...s].join()].join('|')" => "1,2,3|1,2,9"
+sm-difference-copy-before-keys slRun "var s = new Set([1, 2]); var r = s.difference({ size: 0, has() {}, keys() { s.add(5); return [1].values(); } }); [...r].join()" => "2"
+sm-symdiff slRun "[...new Set([1, 2, 3]).symmetricDifference(new Set([3, 4, 1]))].join()" => "2,4"
+sm-symdiff-keys-only slRun "var log = []; var o = { size: 100, has() { log.push('has'); }, keys() { log.push('keys'); return [2, 5].values(); } }; [...new Set([1, 2]).symmetricDifference(o)].join() + '|' + log.join()" => "1,5|keys"
+sm-symdiff-dupes slRun "[...new Set([1]).symmetricDifference({ size: 2, has() {}, keys() { return [5, 5, 1, 1].values(); } })].join()" => "5"
+sm-symdiff-this-changed-during-keys slRun "var s = new Set([1]); var r = s.symmetricDifference({ size: 2, has() {}, keys() { var a = [2, 3], i = 0; return { next() { if (i == 1) s.add(3); return i < a.length ? { value: a[i++], done: false } : { done: true }; } }; } }); [...r].join()" => "1,2"
+sm-subset-true slRun "new Set([1, 2]).isSubsetOf(new Set([1, 2, 3]))" => true
+sm-subset-false slRun "new Set([1, 4]).isSubsetOf(new Set([1, 2, 3]))" => false
+sm-subset-larger-no-calls slRun "var log = []; var r = new Set([1, 2, 3]).isSubsetOf({ size: 2, get has() { log.push('get has'); return function () { log.push('has'); }; }, keys() { log.push('keys'); } }); [r, log.join()].join('|')" => "false|get has"
+sm-subset-stops-early slRun "var log = []; var r = new Set([1, 2, 3]).isSubsetOf({ size: 3, has(v) { log.push(v); return v != 2; }, keys() {} }); [r, log.join()].join('|')" => "false|1,2"
+sm-subset-has-adds slRun "var s = new Set([1]); var log = []; s.isSubsetOf({ size: 9, has(v) { log.push(v); if (v == 1) s.add(2); return true; }, keys() {} }); log.join()" => "1,2"
+sm-subset-empty slRun "new Set().isSubsetOf({ size: 0, has() { throw 1; }, keys() { throw 2; } })" => true
+sm-superset-true slRun "new Set([1, 2, 3]).isSupersetOf(new Set([3, 1]))" => true
+sm-superset-smaller slRun "var log = []; var r = new Set([1]).isSupersetOf({ size: 2, has() {}, keys() { log.push('keys'); } }); [r, log.join()].join('|')" => "false|"
+sm-superset-closes slRun "var log = []; var r = new Set([1]).isSupersetOf({ size: 1, has() {}, keys() { var i = 0; return { next() { log.push('next'); return { value: i++ ? 1 : 5, done: false }; }, return() { log.push('return'); return {}; } }; } }); [r, log.join()].join('|')" => "false|next,return"
+sm-superset-done-no-close slRun "var log = []; var r = new Set([1, 2]).isSupersetOf({ size: 1, has() {}, keys() { var a = [1]; var i = 0; return { next() { return i < a.length ? { value: a[i++], done: false } : { done: true }; }, return() { log.push('return'); } }; } }); [r, log.join()].join('|')" => "true|"
+sm-superset-return-throws slRun "try { new Set([1]).isSupersetOf({ size: 1, has() {}, keys() { return { next() { return { value: 9, done: false }; }, return() { throw 8; } }; } }); } catch (e) { e }" => 8
+sm-superset-return-non-object slRun "try { new Set([1]).isSupersetOf({ size: 1, has() {}, keys() { return { next() { return { value: 9, done: false }; }, return() { return 1; } }; } }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+sm-superset-neg-zero slRun "new Set([0]).isSupersetOf({ size: 1, has() {}, keys() { return [-0].values(); } })" => true
+sm-disjoint-has-path slRun "var log = []; var r = new Set([1, 2]).isDisjointFrom({ size: 5, has(v) { log.push(v); return v == 2; }, keys() {} }); [r, log.join()].join('|')" => "false|1,2"
+sm-disjoint-keys-path slRun "var log = []; var r = new Set([1, 2, 3]).isDisjointFrom({ size: 1, has() { log.push('has'); }, keys() { return { next() { log.push('next'); return { value: 2, done: false }; }, return() { log.push('return'); return {}; } }; } }); [r, log.join()].join('|')" => "false|next,return"
+sm-disjoint-true slRun "new Set([1, 2]).isDisjointFrom(new Set([3]))" => true
+sm-disjoint-has-mutates slRun "var s = new Set([1]); var log = []; var r = s.isDisjointFrom({ size: 5, has(v) { log.push(v); if (v == 1) s.add(2); return false; }, keys() {} }); [r, log.join()].join('|')" => "true|1,2"
+sm-wrong-order-would-differ slRun "var log = []; var o = { get size() { log.push('size'); return 3; }, get has() { log.push('has'); return function (v) { log.push('has(' + v + ')'); return true; }; }, get keys() { log.push('keys'); return function () { log.push('keys()'); }; } }; new Set([1]).isSubsetOf(o); log.join()" => "size,has,keys,has(1)"

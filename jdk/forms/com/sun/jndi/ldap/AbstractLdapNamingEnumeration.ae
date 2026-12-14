@@ -1,0 +1,198 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/AbstractLdapNamingEnumeration.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.toolkit.ctx Continuation)
+        '(java.util NoSuchElementException Vector)
+        '(javax.naming LimitExceededException
+                       Name
+                       NameClassPair
+                       NamingEnumeration
+                       NamingException
+                       PartialResultException)
+        '(javax.naming.directory Attributes)
+        '(javax.naming.ldap Control))
+
+(defclass ^:abstract AbstractLdapNamingEnumeration
+  :implements [(NamingEnumeration T) (ReferralEnumeration T)]
+  :type-params [(T extends NameClassPair)]
+
+  (field ^:protected ^Name listArg)
+
+  (field ^:private ^boolean cleaned false)
+
+  (field ^:private ^LdapResult res)
+
+  (field ^:private ^LdapClient enumClnt)
+
+  (field ^:private ^Continuation cont)
+
+  (field ^:private ^{:tag (Vector LdapEntry)} entries nil)
+
+  (field ^:private ^int limit 0)
+
+  (field ^:private ^int posn 0)
+
+  (field ^:protected ^LdapCtx homeCtx)
+
+  (field ^:private ^LdapReferralException refEx nil)
+
+  (field ^:private ^NamingException errEx nil)
+
+  (constructor :throws [NamingException] [this ^LdapCtx homeCtx ^LdapResult answer ^Name listArg
+                                          ^Continuation cont]
+    (when (and (and (and (and (and (not (== (.-status answer) LdapClient/LDAP_SUCCESS))
+                                   (not (== (.-status answer) LdapClient/LDAP_SIZE_LIMIT_EXCEEDED)))
+                              (not (== (.-status answer) LdapClient/LDAP_TIME_LIMIT_EXCEEDED)))
+                         (not (== (.-status answer) LdapClient/LDAP_ADMIN_LIMIT_EXCEEDED)))
+                    (not (== (.-status answer) LdapClient/LDAP_REFERRAL)))
+               (not (== (.-status answer) LdapClient/LDAP_PARTIAL_RESULTS)))
+      (let [e (NamingException.
+                (LdapClient/getErrorMessage (.-status answer) (.-errorMessage answer)))]
+        (throw (.fillInException cont e))))
+    (set! res answer)
+    (set! entries (.-entries answer))
+    (set! limit (if (nil? entries) 0 (.size entries)))
+    (set! (.-listArg this) listArg)
+    (set! (.-cont this) cont)
+    (when (some? (.-refEx answer)) (set! refEx (.-refEx answer)))
+    (set! (.-homeCtx this) homeCtx)
+    (.incEnumCount homeCtx)
+    (set! enumClnt (.-clnt homeCtx)))
+
+  (method ^:public ^:final nextElement ^T [this]
+    (try (.next this) (catch NamingException e (.cleanup this) nil)))
+
+  (method ^:public ^:final hasMoreElements ^boolean [this]
+    (try (.hasMore this) (catch NamingException e (.cleanup this) false)))
+
+  (method ^:private getNextBatch :throws [NamingException] ^void [this]
+    (set! res (.getSearchReply homeCtx enumClnt res))
+    (if (nil? res)
+        (set! limit (set! posn 0))
+        (do
+          (set! entries (.-entries res))
+          (set! limit (if (nil? entries) 0 (.size entries)))
+          (set! posn 0)
+          (when (or (not (== (.-status res) LdapClient/LDAP_SUCCESS))
+                    (and (== (.-status res) LdapClient/LDAP_SUCCESS) (some? (.-referrals res))))
+            (try
+              (.processReturnCode homeCtx res listArg)
+              (catch [LimitExceededException PartialResultException] e (.setNamingException this e))))
+          (when (some? (.-refEx res))
+            (if (nil? refEx)
+                (set! refEx (.-refEx res))
+                (set! refEx (.appendUnprocessedReferrals refEx (.-refEx res))))
+            (set! (.-refEx res) nil))
+          (when (some? (.-resControls res)) (set! (.-respCtls homeCtx) (.-resControls res))))))
+
+  (field ^:private ^boolean more true)
+
+  (field ^:private ^boolean hasMoreCalled false)
+
+  (method ^:public ^:final hasMore :throws [NamingException] ^boolean [this]
+    (if hasMoreCalled
+        more
+        (do (set! hasMoreCalled true) (if (not more) false (set! more (.hasMoreImpl this))))))
+
+  (method ^:public ^:final next :throws [NamingException] ^T [this]
+    (when-not hasMoreCalled (.hasMore this))
+    (set! hasMoreCalled false)
+    (.nextImpl this))
+
+  (method ^:private hasMoreImpl :throws [NamingException] ^boolean [this]
+    (when (== posn limit) (.getNextBatch this))
+    (if (< posn limit)
+        true
+        (try
+          (.hasMoreReferrals this)
+          (catch [LdapReferralException LimitExceededException PartialResultException] e
+            (.cleanup this)
+            (throw e))
+          (catch NamingException e
+            (.cleanup this)
+            (let [pre (PartialResultException.)] (.setRootCause pre e) (throw pre))))))
+
+  (method ^:private nextImpl :throws [NamingException] ^T [this]
+    (try
+      (.nextAux this)
+      (catch NamingException e (.cleanup this) (throw (.fillInException cont e)))))
+
+  (method ^:private nextAux :throws [NamingException] ^T [this]
+    (when (== posn limit) (.getNextBatch this))
+    (when (>= posn limit)
+      (.cleanup this)
+      (throw (NoSuchElementException. "invalid enumeration handle")))
+    (let [result (cast LdapEntry
+                       (.elementAt entries
+                                   (let [old-1 posn] (set! posn (unchecked-inc-int posn)) old-1)))]
+      (.createItem this (.-DN result) (.-attributes result) (.-respCtls result))))
+
+  (method ^:protected ^:final getAtom ^String [this ^String dn]
+    (try
+      (let [^Name parsed (LdapName. dn)] (.get parsed (unchecked-subtract-int (.size parsed) 1)))
+      (catch NamingException e dn)))
+
+  (method ^:protected ^:abstract createItem :throws [NamingException] ^T [this ^String dn
+                                                                          ^Attributes attrs
+                                                                          ^{:tag (Vector Control)} respCtls])
+
+  (method ^:public appendUnprocessedReferrals ^void [this ^LdapReferralException ex]
+    (if (some? refEx)
+        (set! refEx (.appendUnprocessedReferrals refEx ex))
+        (set! refEx (.appendUnprocessedReferrals ex refEx))))
+
+  (method ^:final setNamingException ^void [this ^NamingException e]
+    (set! errEx e))
+
+  (method ^:protected ^:abstract getReferredResults :throws [NamingException] ^{:tag (AbstractLdapNamingEnumeration (? extends NameClassPair))} [this
+                                                                                                                                                 ^LdapReferralContext refCtx])
+
+  (method ^:protected ^:final hasMoreReferrals :throws [NamingException] ^boolean [this]
+    (if (and (and (some? refEx) (not (instance? LimitExceededException errEx)))
+             (or (.hasMoreReferrals refEx) (.hasMoreReferralExceptions refEx)))
+        (do
+          (when (== (.-handleReferrals homeCtx) LdapClient/LDAP_REF_THROW)
+            (throw (cast NamingException (.fillInStackTrace refEx))))
+          (while true
+            (let [refCtx (cast LdapReferralContext
+                               (.getReferralContext refEx (.-envprops homeCtx) (.-reqCtls homeCtx)))]
+              (try
+                (.update this (.getReferredResults this refCtx))
+                (break)
+                (catch LdapReferralException re
+                  (let [namingException (.getNamingException re)]
+                    (cond
+                      (instance? LimitExceededException namingException)
+                        (do (set! errEx namingException) (break))
+                      (nil? errEx) (set! errEx namingException))
+                    (set! refEx re)))
+                (finally (.close refCtx)))))
+          (.hasMoreImpl this))
+        (do (.cleanup this) (when (some? errEx) (throw errEx)) false)))
+
+  (method ^:protected update ^void [this
+                                    ^{:tag (AbstractLdapNamingEnumeration (? extends NameClassPair))} ne]
+    (.decEnumCount homeCtx)
+    (set! homeCtx (.-homeCtx ne))
+    (set! enumClnt (.-enumClnt ne))
+    (set! (.-homeCtx ne) nil)
+    (set! posn (.-posn ne))
+    (set! limit (.-limit ne))
+    (set! res (.-res ne))
+    (set! entries (.-entries ne))
+    (set! refEx (.-refEx ne))
+    (set! listArg (.-listArg ne))
+    (when (or (nil? errEx) (instance? LimitExceededException (.-errEx ne)))
+      (set! errEx (.-errEx ne))))
+
+  (method ^:protected ^:final finalize ^void [this] (.cleanup this))
+
+  (method ^:protected ^:final cleanup ^void [this]
+    (when-not cleaned
+      (when (some? enumClnt) (.clearSearchReply enumClnt res (.-reqCtls homeCtx)))
+      (set! enumClnt nil)
+      (set! cleaned true)
+      (when (some? homeCtx) (.decEnumCount homeCtx) (set! homeCtx nil))))
+
+  (method ^:public ^:final close ^void [this] (.cleanup this)))

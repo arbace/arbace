@@ -1,0 +1,347 @@
+(ns arbace.j2g.edge
+  "j2g's edge (doc/STANDALONE-NOTES.md, S2): what j2g knows of the classes outside the forms
+  (the JDK's classes jrt hand-writes or the world does not hold, the cut classes, Arbace's
+  runtime classes on the JVM), as data instead of the JVM's reflection and ASM. The declaration
+  file (jdk/edge.edn, Clojure-reader data) is written by recording what one j2g run asks the
+  JVM (--record-edge: arbace.classes.env's facets, and j2g's own questions below), and read back
+  by every other run, which then loads no class and reflects on nothing (arbace.classes.env's
+  *declared*). bin/j2g-edge updates and verifies it.
+
+  The file: {:classes {internal-name {:exists true :info class-info facet value ...}}
+  :method-order {internal-name {method-name [[param binary names] ...]}} :cut {internal-name
+  {:methods :fields :ctors}} :exists #{binary-name} :member-types {internal-name
+  [internal-name]} :unexported #{package}}."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.types :as t]
+            [arbace.classes.env :as env]))
+
+(declare info-value canonical)
+
+(def ^:dynamic *edge*
+  "The declared edge being used (sealed: no reflection), or nil."
+  nil)
+
+(def ^:dynamic *recording*
+  "nil, or an atom of j2g's own sections being recorded: {section {key value}}."
+  nil)
+
+(def ^:dynamic *asked*
+  "nil, or an atom of j2g's own questions a run with the edge asked of it (edge-asked.edn, which
+  bin/j2g-edge's own recorder answers from the platform's class files): {section {k what}}, what true,
+  or for :method-order the overloads asked ({name [desc ...]})."
+  nil)
+
+(defn- asked! [section k what]
+  (when *asked* (swap! *asked* assoc-in [section k] what)))
+
+(defn jvm
+  "j2g's question k of section about the JVM: with an edge, its declared answer (nil when it has
+  none); else (f) on this JVM, recorded when not nil. `what` (default true) is what *asked* notes
+  of the question (the overloads of a :method-order question)."
+  ([section k f] (jvm section k f true))
+  ([section k f what]
+   (if *edge*
+     (do (asked! section k what)
+         (get-in *edge* [section k]))
+     (let [v (f)]
+       (when (and *recording* (some? v)) (swap! *recording* assoc-in [section k] v))
+       v))))
+
+(defn jvm?
+  "A yes-or-no question k of section (a set in the edge: the keys answered yes)."
+  [section k f]
+  (if *edge*
+    (do (asked! section k true)
+        (contains? (get *edge* section) k))
+    (let [v (boolean (f))]
+      (when (and *recording* v) (swap! *recording* update section (fnil conj #{}) k))
+      v)))
+
+;; ---------------------------------------------------------------------------------------
+;; writing: Clojure-reader data, one class per entry, a member per line; strings with \uXXXX
+;; escapes outside printable ASCII
+
+(defn- pr-string [^String s]
+  (let [sb (StringBuilder. "\"")]
+    (dotimes [i (count s)]
+      (let [c (.charAt s i)]
+        (cond (= c \") (.append sb "\\\"")
+              (= c \\) (.append sb "\\\\")
+              (<= 0x20 (int c) 0x7e) (.append sb c)
+              :else (.append sb (format "\\u%04x" (int c))))))
+    (str (.append sb "\""))))
+
+(defn- pr-double [^double d]
+  (cond (Double/isNaN d) "##NaN"
+        (= d Double/POSITIVE_INFINITY) "##Inf"
+        (= d Double/NEGATIVE_INFINITY) "##-Inf"
+        :else (Double/toString d)))
+
+(defn pr-data
+  "x as Clojure-reader text: maps with their keys sorted, sets sorted, every sequence a vector."
+  [x]
+  (cond
+    (nil? x) "nil"
+    (boolean? x) (str x)
+    (string? x) (pr-string x)
+    (keyword? x) (str x)
+    (symbol? x) (str x)
+    (or (instance? Long x) (instance? Integer x) (instance? Short x) (instance? Byte x)) (str x)
+    (or (instance? Double x) (instance? Float x)) (pr-double (double x))
+    (instance? Character x) (str (int (char x)))
+    (map? x) (str "{" (str/join " " (for [[k v] (sort-by (comp pr-data key) x)] (str (pr-data k) " " (pr-data v)))) "}")
+    (set? x) (str "#{" (str/join " " (sort (map pr-data x))) "}")
+    (sequential? x) (str "[" (str/join " " (map pr-data x)) "]")
+    :else (throw (ex-info (str "j2g edge: cannot write " (pr-str (class x))) {:x x}))))
+
+(defn- const-data
+  "A constant value as data: a char as its code (read back by its descriptor)."
+  [v]
+  (if (instance? Character v) (long (int (char v))) v))
+
+(defn- ann-data
+  "Annotation values ({:const {:val v :type d}} ...) with chars as codes."
+  [x]
+  (cond (and (map? x) (contains? x :const) (map? (:const x)))
+        (update-in x [:const :val] const-data)
+        (map? x) (into {} (map (fn [[k v]] [k (ann-data v)]) x))
+        (sequential? x) (mapv ann-data x)
+        :else x))
+
+(def archived-classes
+  "The classes of the running JDK's default CDS archive (its lib/classlist, the archive's
+  input; internal names), when the JVM maps the archive (java.vm.info says sharing), else
+  #{}. HotSpot sorts a class's methods by the address of their name's Symbol, so the order of
+  getDeclaredMethods, a name's overloads included, varies from one JVM process to the next
+  for a class it loads and parses (Arbace's own, the JDK's outside the archive); an archived
+  class keeps the order of the archive, fixed for the JDK build."
+  (delay
+    (let [f (io/file (System/getProperty "java.home") "lib" "classlist")]
+      (if (and (.isFile f) (str/includes? (str (System/getProperty "java.vm.info")) "sharing"))
+        (into #{} (remove #(re-find #"[\s@#]" %)) (str/split-lines (slurp f)))
+        (do (binding [*out* *err*]
+              (println "j2g: warning: the JVM does not use the JDK's CDS archive: member tables order"
+                       "every class's overloads by descriptor"))
+            #{})))))
+
+(defn- method-key
+  "The order of the methods of a class outside the JDK's CDS archive in the edge: by name, then
+  descriptor (getDeclaredMethods's order varies from one process to the next for them; an
+  archived class's methods keep the JVM's order, on which j2g's output depends)."
+  [m]
+  [(:name m) (:desc m)])
+
+(defn- info-data
+  "A class info of reflection (env/reflect-info) as data: no Class, no :owner (the class's
+  name), the delayed annotations forced, the methods in method-key's order; what reflect-info
+  always has left out: a field's nil :const, a method's empty :throws, :annotations and
+  :param-annotations (a constructor has neither)."
+  [info]
+  (-> (dissoc info :class)
+      (update :fields (fn [fs] (mapv #(cond-> (-> % (dissoc :owner) (update :const const-data))
+                                        (nil? (:const %)) (dissoc :const))
+                                     fs)))
+      (update :methods (fn [ms]
+                         (mapv (fn [m]
+                                 (let [a (when (contains? m :annotations) (ann-data (force (:annotations m))))
+                                       pa (when (contains? m :param-annotations)
+                                            (mapv (comp ann-data force) (:param-annotations m)))]
+                                   (cond-> (dissoc m :owner :annotations :param-annotations)
+                                     (empty? (:throws m)) (dissoc :throws)
+                                     (seq a) (assoc :annotations a)
+                                     (some seq pa) (assoc :param-annotations pa))))
+                               ms)))))
+
+(defn- class-entry-text [n facets]
+  (let [info (:info facets)
+        rest-text (pr-data (dissoc facets :info))]
+    (str (pr-data n) "\n  "
+         (if info
+           (str "{:info {"
+                (str/join "\n          "
+                          (for [[k v] (sort-by (comp pr-data key) info)]
+                            (case k
+                              (:fields :methods)
+                              (str (pr-data k) " [" (str/join "\n            " (map pr-data v)) "]")
+                              (str (pr-data k) " " (pr-data v)))))
+                "}"
+                (let [more (dissoc facets :info)]
+                  (when (seq more) (str "\n   " (subs rest-text 1 (dec (count rest-text))))))
+                "}")
+           rest-text))))
+
+(defn edge-text
+  "The edge's file text."
+  [{:keys [classes] :as edge}]
+  (str ";; j2g's edge (doc/STANDALONE-NOTES.md, S2): the classes outside the forms as j2g sees them\n"
+       ";; on the JVM, written by bin/j2g-edge update (bin/j2g --record-edge); do not edit.\n"
+       "{:classes\n {"
+       (str/join "\n  " (for [[n facets] (sort-by key classes)] (class-entry-text n facets)))
+       "}\n"
+       (str/join (for [[k v] (sort-by key (dissoc edge :classes))]
+                   (str " " (pr-data k) "\n "
+                        (if (map? v)
+                          (str "{" (str/join "\n  " (for [[kk vv] (sort-by (comp pr-data key) v)] (str (pr-data kk) " " (pr-data vv)))) "}")
+                          (pr-data v))
+                        "\n")))
+       "}\n"))
+
+(defn recorded-edge
+  "The edge of what this run recorded: env's facets with each class's info and generics (by
+  reflection, now: generics-of, env/reflect-generics by default), and j2g's sections. The
+  generics of every class with an info (AT9, h-java-aot-triage, the user 2026-11-17): a program
+  that extends or implements an edge class (a jtreg test's Thread.UncaughtExceptionHandler,
+  CountDownLatch, Semaphore) asks the analysis its generics, which the recorded runs never asked;
+  a facet the run asked is kept as asked."
+  ([env-rec j2g-rec] (recorded-edge env-rec j2g-rec env/reflect-generics))
+  ([env-rec j2g-rec generics-of]
+   (let [classes (binding [env/*recorded* nil]
+                   (into {} (for [[n facets] env-rec
+                                  :let [c (when-not (str/starts-with? n "[") (env/load-class n))]]
+                              [n (canonical n (cond-> facets
+                                                c (assoc :info (info-data (env/reflect-info c)))
+                                                (and c (not (contains? facets :generics))) (assoc :generics (generics-of c))))])))]
+     (merge {:classes classes} j2g-rec))))
+
+(defn merge-edges
+  "The union of edges (the same JVM answers: their entries agree)."
+  [edges]
+  (apply merge-with (fn [a b] (cond (set? a) (into a b)
+                                    (map? a) (merge-with (fn [x y] (if (and (map? x) (map? y)) (merge x y) y)) a b)
+                                    :else b))
+         edges))
+
+;; ---------------------------------------------------------------------------------------
+;; reading
+
+(defn- coerce-const [desc v]
+  (when (some? v)
+    (case desc
+      "I" (int v) "J" (long v) "S" (short v) "B" (byte v) "C" (char (int v))
+      "F" (float v) "D" (double v) "Z" (boolean v)
+      v)))
+
+(defn- ann-value [x]
+  (cond (and (map? x) (map? (:const x)) (contains? (:const x) :val))
+        (update-in x [:const :val] #(coerce-const (get-in x [:const :type]) %))
+        (map? x) (into {} (map (fn [[k v]] [k (ann-value v)]) x))
+        (vector? x) (mapv ann-value x)
+        :else x))
+
+(defn- info-value
+  "A declared class info in env's own shape (reflect-info's): owners, int flags, constants of
+  their field's type, annotations delayed, what info-data leaves out restored."
+  [info]
+  (let [n (:name info)]
+    (-> info
+        (update :flags int)
+        (update :fields (fn [fs] (mapv #(-> % (assoc :owner n) (update :flags int)
+                                            (assoc :const (coerce-const (:desc %) (:const %))))
+                                       fs)))
+        (update :methods (fn [ms]
+                           (mapv (fn [m]
+                                   (let [m (-> m (assoc :owner n) (update :flags int) (update :throws #(or % [])))]
+                                     (if (= "<init>" (:name m))
+                                       m
+                                       (let [a (ann-value (or (:annotations m) []))
+                                             pa (or (some-> (:param-annotations m) ann-value)
+                                                    (vec (repeat (count (first (t/parse-method-desc (:desc m)))) [])))]
+                                         (assoc m
+                                                :annotations (delay a)
+                                                :param-annotations (map (fn [x] (delay x)) pa))))))
+                                 ms))))))
+
+(defn- generics-value [g]
+  (when g
+    (update g :methods (fn [ms] (map #(update % :flags int) ms)))))
+
+(defn- canonical
+  "A class's facets with the methods of its info and generics in method-key's order when the
+  class is outside the JDK's CDS archive."
+  [n facets]
+  (if (contains? @archived-classes n)
+    facets
+    (cond-> facets
+      (:info facets) (update-in [:info :methods] #(vec (sort-by method-key %)))
+      (:generics facets) (update-in [:generics :methods] #(vec (sort-by method-key %))))))
+
+(defn facets-value
+  "A class's facets as the edge's file holds them (data) in env's shape (env/*declared*'s): its
+  info and generics read back (also arbace.j2g.outside's declarations, made as data from class
+  files)."
+  [facets]
+  (cond-> facets
+    (:info facets) (update :info info-value)
+    (contains? facets :generics) (update :generics generics-value)))
+
+(defn read-edge
+  "The edge of file f, ready for binding: :classes in env's shape (env/*declared*). With
+  several files, their union (merge-edges): the tool build's, jdk/edge.edn and the edge of
+  javac's world, jdk/javac/edge.edn (doc/classes/JAVA-FRONTEND-SURVEY.md, JFS14)."
+  [f & more]
+  (let [rd (fn [f] (binding [*read-eval* false] (read-string (slurp f))))
+        e (if (seq more) (merge-edges (map rd (cons f more))) (rd f))]
+    (update e :classes
+            (fn [cs]
+              (into {} (for [[n facets] cs]
+                         [n (facets-value facets)]))))))
+
+(defn read-edge-data
+  "The edge of file f as data, as edge-text writes it (its infos in info-data's form)."
+  [f]
+  (let [e (binding [*read-eval* false] (read-string (slurp f)))]
+    (update e :classes
+            (fn [cs]
+              (into {} (for [[n facets] cs]
+                         [n (canonical n (cond-> facets
+                                           (:info facets) (update :info (comp info-data info-value))))]))))))
+
+(defn asked-text
+  "edge-asked.edn's text: what a run with the edge asked of it, which bin/j2g-edge's own recorder
+  (test/j2g/edge_own.ae) answers from the platform's class files as --record-edge answers it from the
+  JVM. `classes` env/*asked*'s map (internal name -> atom of facets), `sections` *asked*'s value."
+  [classes sections]
+  (let [cs (into (sorted-map) (for [[n a] classes] [n (into (sorted-set) @a)]))
+        secs (into (sorted-map)
+                   (for [[k m] sections]
+                     [k (if (every? true? (vals m)) (into (sorted-set) (keys m)) (into (sorted-map) m))]))]
+    (str ";; What j2g's run asked of its edge (arbace.classes.env/*asked*, arbace.j2g.edge/*asked*), answered by\n"
+         ";; bin/j2g-edge verify from the platform's class files (test/j2g/edge_own.ae); written by j2g.\n"
+         "{:classes\n {"
+         (str/join "\n  " (for [[n fs] cs] (str (pr-data n) " " (pr-data fs))))
+         "}"
+         (str/join (for [[k v] secs]
+                     (str "\n " (pr-data k) "\n "
+                          (if (map? v)
+                            (str "{" (str/join "\n  " (for [[kk vv] v] (str (pr-data kk) " " (pr-data vv)))) "}")
+                            (pr-data v)))))
+         "}\n")))
+
+(defn write-edge! [f edge]
+  (io/make-parents f)
+  (spit f (edge-text edge)))
+
+(defn subtract-edge
+  "What edge e holds beyond edge base: each section's entries that base lacks or answers
+  otherwise (a class's entry whole), so that (merge-edges [base (subtract-edge e base)]) is
+  (merge-edges [base e]): the edge of javac's world beside jdk/edge.edn (bin/javac-vendor)."
+  [e base]
+  (into {} (for [[k v] e
+                 :let [b (get base k)
+                       d (cond (set? v) (set (remove #(contains? (or b #{}) %) v))
+                               (map? v) (into {} (remove (fn [[k2 v2]] (= v2 (get b k2))) v))
+                               :else (when (not= v b) v))]
+                 :when (if (coll? d) (seq d) (some? d))]
+             [k d])))
+
+(defn -main
+  "merge OUT IN...: writes the union of the edges IN to OUT. subtract OUT IN BASE: writes what
+  edge IN holds beyond edge BASE to OUT (subtract-edge)."
+  [cmd & args]
+  (case cmd
+    "merge" (let [[out & ins] args]
+              (write-edge! out (merge-edges (map read-edge-data ins))))
+    "subtract" (let [[out in base] args]
+                 (write-edge! out (subtract-edge (read-edge-data in) (read-edge-data base))))
+    (throw (ex-info (str "j2g edge: unknown command " cmd) {}))))

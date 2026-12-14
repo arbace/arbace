@@ -1,0 +1,192 @@
+(ns arbace.repr.mlir.ops.verify-tier2b
+  "Tier 2's smaller C++ verifiers (queue 633, track D-verify; doc/mlir/VERIFY.md, \"D-verify: tier 2's C++ verifiers\"):
+  hand ports at llvmorg-23.1.5, line by line, in the C++'s order and with its messages, of
+  - mlir/lib/Dialect/Async/IR/Async.cpp: FuncOp::verify (:339-362), ReturnOp::verify (:411-427);
+  - mlir/lib/Dialect/PDL/IR/PDL.cpp: PatternOp::verifyRegions (:315-384) with visit (:62-84);
+  - mlir/lib/Dialect/Shape/IR/Shape.cpp: ShapeDialect::verifyOperationAttribute (:168-216, on E1g's registry);
+  - mlir/lib/Dialect/Traits.cpp: OpTrait::impl::verifyCompatibleOperandBroadcast (:228-275) with getBroadcastedShape
+    (:59-113), isCompatibleInferredReturnShape (:194-207) and getShapeString (:209-226), ResultsBroadcastableShape's
+    verifyTrait, registered here for test.broadcastable only (the trait's other ops are tosa's: track M's);
+  - mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface (:29-), E1e's port in
+    arbace.repr.mlir.ops.verify-linalg, registered here for test.destination_style_op.
+  A check that needs the IR around the op is skipped without the section's forms. Loading it registers the ports
+  (verify-util/port!). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-linalg]
+            [arbace.repr.mlir.ops.verify-util :as vu]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- dtype? [t d mn] (and (seq? t) (= 'dialect-type (first t)) (= d (nth t 1)) (= mn (nth t 2))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; async.func, async.return
+
+(defn- verify-async-func
+  ;; Async.cpp:339-362: FuncOp::verify
+  [op]
+  (let [rs (vec (c/fn-results (c/get-attr op "function_type")))]
+    (if (empty? rs)
+      (c/op-error op (str "result is expected to be at least of size 1, but got " (count rs)))
+      (some (fn [i] (let [t (nth rs i)]
+                      (cond (not (or (dtype? t "async" "token") (dtype? t "async" "value")))
+                            (c/op-error op (str "result type must be async value type or async token type, but got " (vu/quoted t)))
+                            (and (dtype? t "async" "token") (not= 0 i))
+                            (c/op-error op (str " results' (optional) async token type is expected to appear as the 1st return value, but got " (inc i))))))
+            (range (count rs))))))
+
+(defn- verify-async-return
+  ;; Async.cpp:411-427: ReturnOp::verify (the parent async.func; isStateful: its first result a token)
+  [op]
+  (when-let [f (vu/parent-of-type op "async.func")]
+    (let [rs (vec (c/fn-results (c/get-attr f "function_type")))
+          rs (if (dtype? (first rs) "async" "token") (subvec rs 1) rs)]
+      (when (every? #(dtype? % "async" "value") rs)
+        (when (not= (vec (asm/op-operand-types op)) (mapv #(:valueType (nth % 3)) rs))
+          (c/op-error op "operand types do not match the types returned from the parent FuncOp"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; pdl.pattern
+
+(defn- pdl-op? [o] (str/starts-with? (asm/op-name o) "pdl."))
+
+(defn- visit!
+  ;; PDL.cpp:62-84: visit
+  [^java.util.Set visited o]
+  (when (and o (= "pdl.pattern" (some-> (vu/parent-op o) asm/op-name)) (not= "pdl.rewrite" (asm/op-name o))
+             (.add visited (vu/form-of o)))
+    (case (asm/op-name o)
+      "pdl.operation" (doseq [v (vu/var-values o "operandValues")] (visit! visited (vu/defining-op v)))
+      ("pdl.result" "pdl.results") (doseq [v (vu/var-values o "parent")] (visit! visited (vu/defining-op v)))
+      nil)
+    (doseq [r (vu/op-results o) u (vu/users-of r)] (visit! visited u))))
+
+(defn- verify-pattern-regions
+  ;; PDL.cpp:315-384: PatternOp::verifyRegions
+  [op]
+  (let [blk (second (first (asm/op-regions op))) ops (drop 3 blk) term (last ops)]
+    (cond
+      (or (nil? term) (not= "pdl.rewrite" (asm/op-name term)))
+      {:message (c/op-error op "expected body to terminate with `pdl.rewrite`") :notes [[term "see terminator defined here"]]}
+      :else
+      (or (some (fn walk [o]
+                  (if-not (pdl-op? o)
+                    {:message (c/op-error op "expected only `pdl` operations within the pattern body")
+                     :notes [[o "see non-`pdl` operation defined here"]]}
+                    (some walk (for [r (asm/op-regions o) b (rest r) x (drop 3 b)] x))))
+                ops)
+          (when-not (some #(= "pdl.operation" (asm/op-name %)) ops)
+            (c/op-error op "the pattern must contain at least one `pdl.operation`"))
+          (when (vu/known?)
+            (let [visited (java.util.HashSet.)]
+              (loop [xs ops first? true]
+                (when-let [o (first xs)]
+                  (if-not (and (#{"pdl.operand" "pdl.operands" "pdl.result" "pdl.results" "pdl.operation"} (asm/op-name o))
+                               (some (fn [u] (or (= "pdl.rewrite" (asm/op-name u))
+                                                 (= "pdl.rewrite" (some-> (vu/parent-op u) asm/op-name))))
+                                     (mapcat vu/users-of (vu/op-results o))))
+                    (recur (rest xs) first?)
+                    (cond first? (do (visit! visited o) (recur (rest xs) false))
+                          (not (.contains visited (vu/form-of o)))
+                          {:message (c/op-error op "the operations must form a connected component")
+                           :notes [[o "see a disconnected value / operation here"]]}
+                          :else (recur (rest xs) false)))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; shape.lib
+
+(defn- lookup-in "SymbolTable::lookupSymbolIn(op, @name) of a flat reference: the op of the table's body named so." [table sym]
+  (when (and (seq? sym) (= 'sym (first sym)) (= 2 (count sym)))
+    (some #(when (= (second sym) (c/get-attr % "sym_name")) %) (for [r (asm/op-regions table) b (rest r) o (drop 3 b)] o))))
+
+(asm/register-op-attribute-verifier!
+ "shape"
+ ;; Shape.cpp:168-216: ShapeDialect::verifyOperationAttribute (op->emitError: the message alone)
+ (fn [op ^String nm _]
+   (vu/with-aliases-resolved
+    (fn [o]
+      (when (= "shape.lib" nm)
+        (let [v (c/get-attr o nm) sym? #(and (seq? %) (= 'sym (first %)))]
+          (cond
+            (not (asm/op-has-trait? (asm/op-name o) "::mlir::OpTrait::SymbolTable"))
+            "shape.lib attribute may only be on op implementing SymbolTable"
+            (sym? v) (let [s (lookup-in o v)]
+                       (cond (nil? s) (str "shape function library " (c/attribute-text v) " not found")
+                             (not= "shape.function_library" (asm/op-name s))
+                             (str (c/attribute-text v) " required to be shape function library")))
+            (vector? v) (loop [xs v seen #{}]
+                          (when-let [x (first xs)]
+                            (if-not (sym? x)
+                              "only SymbolRefAttr allowed in shape.lib attribute array"
+                              (let [lib (lookup-in o x)]
+                                (if-not (and lib (= "shape.function_library" (asm/op-name lib)))
+                                  (str (c/attribute-text x) " does not refer to FunctionLibraryOp")
+                                  (let [names (sort (map name (keys (c/get-attr lib "mapping"))))
+                                        dup (first (filter seen names))]
+                                    (if dup
+                                      (str "only one op to shape mapping allowed, found multiple for `" dup "`")
+                                      (recur (rest xs) (into seen names)))))))))
+            :else "only SymbolRefAttr or array of SymbolRefAttrs allowed as shape.lib attribute"))))
+    op)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; ResultsBroadcastableShape
+
+(defn- dyn? [d] (= '? d))
+
+(defn- broadcasted-shape
+  ;; Traits.cpp:59-113: getBroadcastedShape (nil: incompatible); a dynamic dimension `?`
+  [s1 s2]
+  (let [s1 (vec s1) s2 (vec s2) n1 (count s1) n2 (count s2)
+        r (transient (if (> n1 n2) s1 s2))
+        n (max n1 n2)]
+    (loop [k 1]
+      (if (or (> k n1) (> k n2))
+        (persistent! r)
+        (let [a (nth s1 (- n1 k)) b (nth s2 (- n2 k)) ir (- n k)
+              gt1 #(and (not (dyn? %)) (> (long %) 1))]
+          (if (or (dyn? a) (dyn? b))
+            (do (assoc! r ir (cond (gt1 a) a (gt1 b) b (= 1 a) b (= 1 b) a :else '?)) (recur (inc k)))
+            (cond (or (= a b) (= 1 b)) (do (assoc! r ir a) (recur (inc k)))
+                  (= 1 a) (do (assoc! r ir b) (recur (inc k)))
+                  :else nil)))))))
+
+(defn- compatible-inferred? "Traits.cpp:194-207: isCompatibleInferredReturnShape." [inferred existing]
+  (and (= (count inferred) (count existing))
+       (every? true? (map (fn [i e] (or (dyn? e) (dyn? i) (= i e))) inferred existing))))
+
+(defn- shape-string "Traits.cpp:209-226: getShapeString." [s] (str "'" (str/join "x" (map str s)) "'"))
+
+(defn verify-compatible-operand-broadcast
+  "Traits.cpp:228-275: OpTrait::impl::verifyCompatibleOperandBroadcast (public: the trait's other ops may register it)."
+  [op]
+  (let [ins (asm/op-operand-types op) outs (asm/op-result-types op)
+        tensor? #(and (seq? %) (= 'tensor (first %))) vector? #(and (seq? %) (= 'vector (first %)))
+        ranked? #(and (tensor? %) (not= '* (second %)))]
+    (if (and (some tensor? (concat ins outs)) (some vector? (concat ins outs)))
+      "cannot broadcast vector with tensor"
+      (let [ranked (filter ranked? ins)]
+        (when (seq ranked)
+          (let [shape (reduce (fn [s t] (or (broadcasted-shape s (second t)) (reduced nil))) (vec (second (first ranked))) ranked)]
+            (if (nil? shape)
+              (c/op-error op "operands don't have broadcast-compatible shapes")
+              (some (fn [t] (let [s (vec (second t)) suffix (subvec s (max 0 (- (count s) (count shape))))]
+                              (when-not (compatible-inferred? shape suffix)
+                                (c/op-error op (str "result type " (shape-string s)
+                                                    " not broadcast compatible with broadcasted operands's shapes " (shape-string shape))))))
+                    (filter ranked? outs)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(def ^:private verify-dps @#'arbace.repr.mlir.ops.verify-linalg/verify-dps)
+
+(vu/port! "async.func" {:verify verify-async-func :by "D-verify" :cpp ["mlir/lib/Dialect/Async/IR/Async.cpp: FuncOp::verify (:339-362)"]})
+(vu/port! "async.return" {:verify verify-async-return :by "D-verify" :cpp ["mlir/lib/Dialect/Async/IR/Async.cpp: ReturnOp::verify (:411-427)"]})
+(vu/port! "pdl.pattern" {:verify-regions verify-pattern-regions :by "D-verify"
+                         :cpp ["mlir/lib/Dialect/PDL/IR/PDL.cpp: PatternOp::verifyRegions (:315-384), visit (:62-84)"]})
+(vu/port! "test.broadcastable" {:verify verify-compatible-operand-broadcast :by "D-verify"
+                                :cpp ["mlir/lib/Dialect/Traits.cpp: OpTrait::impl::verifyCompatibleOperandBroadcast (:228-275)"]})
+(vu/port! "test.destination_style_op" {:verify-regions verify-dps :by "D-verify"
+                                       :cpp ["mlir/lib/Interfaces/DestinationStyleOpInterface.cpp: detail::verifyDestinationStyleOpInterface"]})

@@ -1,0 +1,139 @@
+(ns arbace.repr.mlir.bytecode-llvm
+  "The LLVM dialect's bytecode encodings (doc/mlir/BYTECODE.md, ML7; queue 633 L2): mlir/include/mlir/Dialect/LLVMIR/
+  LLVMDialectBytecode.td at llvmorg-23.1.5 as data (mlir/bytecode-llvm.edn, made by arbace.repr.mlir.bytecode-td as
+  BytecodeDialectGen.cpp reads it: the 19 attributes LLVMDialectBytecodeInterface writes with an encoding of its own, the
+  debug-info attributes and loop_annotation; its types none), with mlir/lib/Dialect/LLVMIR/IR/LLVMDialectBytecode.cpp's
+  helpers (readOptionalArrayRef/writeOptionalArrayRef: a bool, then a list of optional attributes or varints;
+  readOptionalInt/writeOptionalInt: a varint with a flag) interpreted by the reader and the writer. This namespace maps an
+  entry's members to the attribute's parameters as the forms hold them (track F's forms: arbace.repr.mlir.attrs over
+  mlir/ods.edn, LLVMAttrDefs.td's parameters) and back:
+  - a DWARF parameter (LLVM_DITagParameter, _DILanguageParameter, _DIEncodingParameter, _DICallingConventionParameter,
+    _DIOperationEncodingParameter) is a varint, its form the DWARF name (llvm::dwarf::TagString and the like,
+    arbace.repr.mlir.attrs.dwarf), absent for 0;
+  - an EnumClassFlag member (`_rawflags`, `_rawEmissionKind`, ...) is the enum's value, its LocalVar the parameter (a bit
+    enum's strings, an int enum's case string);
+  - the rest as F's fields: integers, booleans, strings, attributes (forms, nil when absent), lists.
+  A parameter's form is left out when the attribute's printer would not print it (an optional one at its default: 0,
+  false, absent, empty), as MLIR's generated struct printer does."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.attrs.dwarf :as dwarf]
+            [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken*
+  "The negative controls' knob (test/mlir/controls-bytecode.edn's :broken): :array-ref-flag, the writer leaves out
+  writeOptionalArrayRef's presence bool; :dwarf-name, the reader names a DWARF value by the next one. Empty: as MLIR."
+  #{})
+
+(def table
+  "mlir/bytecode-llvm.edn (under ARBACE_ROOT, as the builtin table)."
+  (delay (read-string (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str (or (System/getenv "ARBACE_ROOT") ".") "/mlir/bytecode-llvm.edn"))))
+                               java.nio.charset.StandardCharsets/UTF_8))))
+
+(defn- def-of [entry] (or (a/def-for-class (:name entry) "llvm") (throw (ex-info (str "no ODS def for " (:name entry)) {}))))
+
+(def ^:private by-mnemonic
+  (delay (into {} (for [e (:attributes @table)] [(:mnemonic (def-of e)) e]))))
+
+(defn entry-of-code "The table's entry of an attribute code, nil when none." [^long code]
+  (let [es (:attributes @table)] (when (< -1 code (count es)) (nth es code))))
+
+(defn entry-of-mnemonic "The table's entry of an `#llvm.MNEMONIC` attribute, nil when it has no encoding of its own." [^String m]
+  (get @by-mnemonic m))
+
+(defn mnemonic-of ^String [entry] (:mnemonic (def-of entry)))
+
+(def ^:private dwarf-tables
+  {"LLVM_DITagParameter" dwarf/tag "LLVM_DILanguageParameter" dwarf/lang "LLVM_DIEncodingParameter" dwarf/ate
+   "LLVM_DICallingConventionParameter" dwarf/cc "LLVM_DIOperationEncodingParameter" dwarf/op})
+
+(def ^:private dwarf-names
+  ;; TagString and the like: a value's name (Dwarf.def lists each value once)
+  (delay (into {} (for [[k t] dwarf-tables] [k (into {} (for [[n v] t] [(long v) n]))]))))
+
+(defn- raw-of
+  "The EnumClassFlag member a LocalVar parameter reads: `(($_var = (DIFlags)_rawflags), true)` -> \"_rawflags\"."
+  [m]
+  (second (re-find #"\(\(\$_var = \([A-Za-z:]+\)(_raw[A-Za-z]+)\), true\)" (or (:parser m) ""))))
+
+(defn- params-of [entry] (:parameters (def-of entry)))
+
+(defn- field [entry prm] (:print-field (a/param-info (def-of entry) prm)))
+
+(defn- default-raw?
+  "A member's raw value is the parameter's default value (OptionalParameter's `T()`: absent, 0, false, empty), the
+  generated struct printer's `!(getX() == T())`: an attribute's only when absent (a BoolAttr `false` is printed), a
+  `std::optional<unsigned>`'s only when absent (`0` is printed)."
+  [f v]
+  (cond (nil? v) true
+        (#{:attr :opt-attr :type :opt-int} (:f f)) false
+        (vector? v) (empty? v)
+        (boolean? v) (false? v)
+        (number? v) (zero? (long v))
+        :else false))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading: the members' values to the parameters' forms
+
+(defn- param-form
+  "A member's value as the parameter's form."
+  [entry prm v]
+  (let [f (field entry prm)]
+    (cond
+      (dwarf-tables (:def prm)) (when-not (zero? (long v))
+                                  (or (get-in @dwarf-names [(:def prm) (if (*broken* :dwarf-name) (inc (long v)) (long v))])
+                                      (io/fail! (str "unknown DWARF value " v " for " (:name prm)))))
+      (= :enum (:f f)) (let [e (:enum f)]
+                         (if (= :bit (:kind e))
+                           (a/stringify-bits e (long v))
+                           (or (some #(when (= (long v) (long (or (:value %) 0))) (:string %)) (a/enum-cases e))
+                               (io/fail! (str "unknown " (:class-name e) " value " v)))))
+      :else v)))
+
+(defn params-form
+  "The parameters' map of the attribute an entry's members (`env`, by member name) make (its builder), each parameter the
+  printer prints."
+  [entry ^java.util.Map env]
+  (let [locals (into {} (keep (fn [m] (when-let [r (raw-of m)] [(:name m) r])) (:members entry)))]
+    (into {}
+          (for [prm (params-of entry)
+                :let [nm (:name prm)
+                      k (or (locals nm) nm)
+                      _ (when-not (.containsKey env k) (throw (ex-info (str "no member " k " of " (:name entry)) {})))
+                      v (.get env k)]
+                :when (or (not (:optional prm)) (not (default-raw? (field entry prm) v)))]
+            [(keyword nm) (param-form entry prm v)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; writing: the parameters' forms to the members' values
+
+(defn- member-value
+  "A parameter's form as its member's value (nil an absent one)."
+  [entry prm v]
+  (let [f (field entry prm)]
+    (cond
+      (dwarf-tables (:def prm)) (if (nil? v) 0 (long (or (get (dwarf-tables (:def prm)) v)
+                                                          (throw (ex-info (str "unknown DWARF name " v) {})))))
+      (= :enum (:f f)) (let [e (:enum f)]
+                         (cond (nil? v) 0
+                               (= :bit (:kind e)) (a/bits-value e (if (string? v) [v] v))
+                               :else (long (or (:value (a/symbolize-int e v)) (throw (ex-info (str "unknown " (:class-name e) " case " v) {}))))))
+      (and (= :int (:f f)) (= "bool" (:cpp f))) (boolean v)
+      (= :int (:f f)) (if (nil? v) 0 v)
+      :else v)))
+
+(defn member-values
+  "The members' values (by member name) of an attribute's parameters' map: a raw EnumClassFlag member the value of the
+  parameter its LocalVar names; nested attributes stay forms (nil when absent)."
+  [entry params]
+  (let [prms (into {} (for [p (params-of entry)] [(:name p) p]))
+        raw->param (into {} (keep (fn [m] (when-let [r (raw-of m)] [r (:name m)])) (:members entry)))]
+    (into {}
+          (for [m (:members entry)
+                :let [nm (:name m)]
+                :when (not (raw-of m))
+                :let [pn (get raw->param nm nm)
+                      prm (or (prms pn) (throw (ex-info (str "no parameter " pn " of " (:name entry)) {})))]]
+            [nm (member-value entry prm (get params (keyword pn)))]))))

@@ -1,0 +1,208 @@
+alliin 6b82f937's decompiler, Arbace's patch 0018 (the decompiler route's t03755, t06063, the census of 2026-12-11's pattern M;
+bin/javad applies the series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+A switch last in a loop's body:
+- its last case, case 66: x; break;, falls out of the switch to the loop's update with no jump (javac's break to the next
+  instruction dropped), but its jump was made explicit while the empty default followed it, and printed as continue;, which
+  compiles to a goto: once hideDefaultSwitchEdges drops the default, fallOutOfLastCase makes the case's jump implicit again
+  when its block does not end in a goto;
+- an exit written after the switch inside the loop (for (...) { switch (v) { case red: if (i == 0) continue; break; ... }
+  throw new Error(); }) was put after the loop, reached by labelled breaks, and copied into the default: absorbLoopExits takes
+  a switch that is the loop's whole body as its anchor (isSpliceable), its own exit sunk into its cases' continues
+  (collectFallOut over the cases' jumps, collectExits) and a regular edge to the exit after it; a case's if (c) continue;
+  break; then has its jumps swapped back to javac's way, the condition jumping to the break (continueFirst).
+  collectFallOut takes a switch's case exits only for the switch that is the loop's whole body: a switch with other statements
+  after it in the body (String.translateEscapes: a case's break past its default's throw) keeps its breaks (the nine's java.base,
+  source-repros' SwitchLastInLoopControl).
+
+
+The series' text is in the decompiler's normal form (JV7, 2026-12-11): the tree it makes is the patched decompiler's own output
+for that tree's class files (javac -g), so that check self holds the 281 sources byte for byte and its fixpoint. Each change of
+that form is carried by the patch that last touched its lines, or, for a file whose forms would leave a tree of the series
+that javac refuses, by the last patch that changes the file; every tree of the series compiles. The comments the patches wrote
+and some spellings (constants folded, nested classes qualified, imports) are the printer's.
+--- a/decompiler/modules/decompiler/LabelHelper.java
++++ b/decompiler/modules/decompiler/LabelHelper.java
+@@ -547,6 +547,36 @@ public final class LabelHelper {
+         }
+     }
+ 
++    private static void fallOutOfLastCase(SwitchStatement swst, StatEdge out) {
++        RootStatement root = swst.getTopParent();
++        List<Statement> cases = swst.getCaseStatements();
++        if (root == null || cases.isEmpty() || out == null) {
++            return;
++        }
++
++        FullInstructionSequence seq = root.mt.getInstructionSequence();
++        Statement last = cases.get(cases.size() - 1);
++
++        while (last instanceof SequenceStatement && !last.getStats().isEmpty()) {
++            last = last.getStats().getLast();
++        }
++
++        List<StatEdge> edges = last.getAllSuccessorEdges();
++        if (seq == null || !(last instanceof BasicBlockStatement block) || block.getBlock().getInstrOldOffsets().isEmpty() || edges.size() != 1) {
++            return;
++        }
++
++        StatEdge edge = edges.get(0);
++        if (!edge.explicit || edge.getType() != 4 && edge.getType() != 8 || edge.getDestination() != out.getDestination() || edge.getType() != out.getType() || swst.containsStatement(edge.getDestination())) {
++            return;
++        }
++
++        Integer index = seq.offsetToIndex().get(Integer.valueOf(block.getBlock().getEndInstruction()));
++        if (index != null && !(seq.getInstr(index) instanceof JumpInstruction jump && (jump.opcode == 167 || jump.opcode == 200))) {
++            edge.explicit = false;
++        }
++    }
++
+     private static Integer indexAfterOffset(FullInstructionSequence seq, int offset) {
+         Integer found = null;
+ 
+@@ -720,6 +750,7 @@ public final class LabelHelper {
+                         if (lstEdges.isEmpty()) {
+                             swst.getCaseStatements().remove(last);
+                             swst.getCaseEdges().remove(last);
++                            fallOutOfLastCase(swst, swst.getDefaultEdge());
+                         }
+ 
+                         res = true;
+--- a/decompiler/modules/decompiler/LoopExtractHelper.java
++++ b/decompiler/modules/decompiler/LoopExtractHelper.java
+@@ -13,6 +13,7 @@ import decompiler.modules.decompiler.stats.DummyExitStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+ import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.SequenceStatement;
++import decompiler.modules.decompiler.stats.SwitchStatement;
+ import decompiler.modules.decompiler.stats.Statement;
+ import decompiler.struct.attr.StructLocalVariableTableAttribute;
+ import decompiler.util.StartEndPair;
+@@ -102,6 +103,12 @@ public final class LoopExtractHelper {
+                         merge.add(anchor);
+                         merge.addAll(tails);
+ 
++                        boolean sunk = anchor instanceof SwitchStatement && !anchor.getAllSuccessorEdges().isEmpty();
++                        if (sunk) {
++                            // the switch's own exit sunk into its cases' jumps, the exit after it reached by falling out
++                            sinkContinues(anchor, loop, true);
++                        }
++
+                         for (Statement st : tails) {
+                             parent.getStats().removeWithKey(Integer.valueOf(st.id));
+                         }
+@@ -116,7 +123,15 @@ public final class LoopExtractHelper {
+                             anchor.addSuccessor(edge);
+                         }
+ 
++                        if (sunk) {
++                            anchor.addSuccessor(new StatEdge(StatEdge.TYPE_REGULAR, anchor, tail));
++                        }
++
+                         for (StatEdge edge : new ArrayList<>(tail.getAllPredecessorEdges())) {
++                            if (sunk && edge.getSource() == anchor) {
++                                continue;
++                            }
++
+                             if (edge.getType() == 1 && !loop.containsStatement(edge.getSource())) {
+                                 StatEdge exit = tail.getFirstSuccessor();
+                                 edge.getSource().changeEdgeNode(Statement.EdgeDirection.FORWARD, edge, exit.getDestination());
+@@ -127,6 +142,12 @@ public final class LoopExtractHelper {
+                             }
+                         }
+ 
++                        if (sunk) {
++                            for (Statement group : ((SwitchStatement)anchor).getCaseStatements()) {
++                                continueFirst(group, tail, loop);
++                            }
++                        }
++
+                         return true;
+                     }
+                 }
+@@ -136,6 +157,37 @@ public final class LoopExtractHelper {
+         return ret;
+     }
+ 
++    // a case's if (c) continue; break; as javac wrote it, the condition jumping to the break (Arbace's patch 0018): the
++    // continue sunk into the if's way on, the break its jump, swapped and the condition negated
++    private static void continueFirst(Statement stat, Statement tail, DoStatement loop) {
++        if (stat instanceof IfStatement ifs && ifs.iftype == 0 && ifs.getIfstat() == null && ifs.getHeadexprent() instanceof IfExprent cond) {
++            StatEdge jump = ifs.getIfEdge();
++            List<StatEdge> outs = ifs.getAllSuccessorEdges();
++            if (jump != null && jump.getType() == 4 && jump.getDestination() == tail && outs.size() == 1 && outs.get(0).getType() == 8 && outs.get(0).getDestination() == loop && outs.get(0).explicit) {
++                StatEdge out = outs.get(0);
++                Statement head = ifs.getFirst();
++                Statement closure = jump.closure;
++                Statement loopClosure = out.closure;
++                head.removeSuccessor(jump);
++                ifs.removeSuccessor(out);
++                StatEdge cont = new StatEdge(8, head, loop, loopClosure);
++                cont.explicit = true;
++                head.addSuccessor(cont);
++                ifs.setIfEdge(cont);
++                StatEdge brk = new StatEdge(4, ifs, tail, closure);
++                brk.explicit = true;
++                ifs.addSuccessor(brk);
++                cond.negateIf();
++            }
++
++            return;
++        }
++
++        if (stat instanceof SequenceStatement seq && !seq.getStats().isEmpty()) {
++            continueFirst(seq.getStats().getLast(), tail, loop);
++        }
++    }
++
+     public static boolean dropDeadContinues(Statement stat) {
+         boolean ret = false;
+ 
+@@ -283,12 +335,36 @@ public final class LoopExtractHelper {
+             return collectFallOut(seq.getStats().getLast(), exit, ends, false);
+         } else if (stat instanceof BasicBlockStatement) {
+             ends.add(stat);
++            return true;
++        } else if (stat instanceof SwitchStatement sw && root && sw.getParent() instanceof DoStatement body && body.getFirst() == sw) {
++            // a switch's way out is each case's own jump to the exit (Arbace's patch 0018), for a loop whose body is the switch
++            // alone (t06063's); elsewhere, String.translateEscapes' switch in an if in its loop, a case's break reaches the
++            // statement after the switch, not the loop's exit
++            for (Statement group : sw.getCaseStatements()) {
++                collectExits(group, exit, ends);
++            }
++
+             return true;
+         } else {
+             return false;
+         }
+     }
+ 
++    private static void collectExits(Statement stat, StatEdge exit, List<Statement> ends) {
++        for (StatEdge edge : stat.getAllSuccessorEdges()) {
++            if (matches(edge, exit)) {
++                ends.add(stat);
++                break;
++            }
++        }
++
++        if (!(stat instanceof DoStatement)) {
++            for (Statement st : stat.getStats()) {
++                collectExits(st, exit, ends);
++            }
++        }
++    }
++
+     private static DoStatement holderLoop(Statement holder) {
+         if (holder instanceof DoStatement loop) {
+             return loop;
+@@ -392,6 +468,10 @@ public final class LoopExtractHelper {
+         Statement parent = stat.getParent();
+         if (parent instanceof SequenceStatement) {
+             return true;
++        } else if (parent instanceof DoStatement loop && loop.getFirst() == stat && stat instanceof SwitchStatement) {
++            // a loop whose body is a switch alone, the exit written after it inside the loop (Arbace's patch 0018, the
++            // decompiler route's t06063: for (...) { switch (v) { case red: if (i == 0) continue; break; ... } throw ...; })
++            return true;
+         } else {
+             return parent instanceof IfStatement holder && (holder.getIfstat() == stat || holder.getElsestat() == stat);
+         }

@@ -1,0 +1,113 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11SecureRandom.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.io IOException InvalidObjectException ObjectInputStream)
+        '(java.security NoSuchAlgorithmException ProviderException SecureRandom SecureRandomSpi)
+        '(sun.security.pkcs11.wrapper PKCS11Exception))
+
+(defclass ^:final P11SecureRandom
+  :extends SecureRandomSpi
+
+  (field ^:private ^:static ^:final ^long serialVersionUID -8939510236124553291)
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:volatile ^SecureRandom mixRandom)
+
+  (field ^:private ^byte/1 mixBuffer)
+
+  (field ^:private ^int buffered)
+
+  (field ^:private ^:static ^:final ^long MAX_IBUFFER_TIME 100)
+
+  (field ^:private ^:static ^:final ^int IBUFFER_SIZE 32)
+
+  (field ^:private ^:transient ^byte/1 iBuffer (new byte/1 IBUFFER_SIZE))
+
+  (field ^:private ^:transient ^int ibuffered 0)
+
+  (field ^:private ^:transient ^long lastRead 0)
+
+  (constructor [this ^Token token] (set! (.-token this) token))
+
+  (method ^:protected ^:synchronized engineSetSeed ^void [this ^byte/1 seed]
+    (let [^:mutable ^Session session nil]
+      (try
+        (set! session (.getOpSession token))
+        (.C_SeedRandom (.-p11 token) (.id session) seed)
+        (catch PKCS11Exception e
+          (let [^:mutable random mixRandom]
+            (if (some? random)
+                (.setSeed random seed)
+                (try
+                  (set! mixBuffer (new byte/1 20))
+                  (set! random (SecureRandom/getInstance "SHA1PRNG"))
+                  (.setSeed random seed)
+                  (set! mixRandom random)
+                  (catch NoSuchAlgorithmException ee (throw (ProviderException. ee)))))))
+        (finally (.releaseSession token session)))))
+
+  (method ^:protected engineNextBytes ^void [this ^byte/1 bytes]
+    (when-not (== (alength bytes) 0)
+      (if (<= (alength bytes) IBUFFER_SIZE)
+          (let [^:mutable ^int ofs 0]
+            (locking iBuffer
+              (while (< ofs (alength bytes))
+                (let [time (System/currentTimeMillis)]
+                  (when (or (== ibuffered 0)
+                            (not (< (unchecked-subtract time lastRead) MAX_IBUFFER_TIME)))
+                    (set! lastRead time)
+                    (.implNextBytes this iBuffer)
+                    (set! ibuffered IBUFFER_SIZE))
+                  (while (and (< ofs (alength bytes)) (> ibuffered 0))
+                    (aset bytes
+                          ofs
+                          (aget iBuffer
+                                (unchecked-subtract-int
+                                  IBUFFER_SIZE
+                                  (let [old-1 ibuffered]
+                                    (set! ibuffered (unchecked-dec-int ibuffered))
+                                    old-1))))
+                    (set! ofs (unchecked-inc-int ofs)))))))
+          (.implNextBytes this bytes))))
+
+  (method ^:protected engineGenerateSeed ^byte/1 [this ^int numBytes]
+    (let [b (new byte/1 numBytes)] (.engineNextBytes this b) b))
+
+  (method ^:private mix ^void [this ^byte/1 b]
+    (let [random mixRandom]
+      (when (some? random)
+        (locking this
+          (let [^:mutable ^int ofs 0
+                ^:mutable len (alength b)]
+            (while (> (let [old-2 len] (set! len (unchecked-dec-int len)) old-2) 0)
+              (when (== buffered 0)
+                (.nextBytes random mixBuffer)
+                (set! buffered (alength mixBuffer)))
+              (aset b
+                    ofs
+                    (unchecked-byte
+                      (bit-xor-int (aget b ofs)
+                                   (aget mixBuffer
+                                         (unchecked-subtract-int (alength mixBuffer) buffered)))))
+              (set! ofs (unchecked-inc-int ofs))
+              (set! buffered (unchecked-dec-int buffered))))))))
+
+  (method ^:private implNextBytes ^void [this ^byte/1 bytes]
+    (let [^:mutable ^Session session nil]
+      (try
+        (set! session (.getOpSession token))
+        (.C_GenerateRandom (.-p11 token) (.id session) bytes)
+        (.mix this bytes)
+        (catch PKCS11Exception e (throw (ProviderException. "nextBytes() failed" e)))
+        (finally (.releaseSession token session)))))
+
+  (method ^:private readObject :throws [IOException ClassNotFoundException] ^void [this
+                                                                                   ^ObjectInputStream in]
+    (.defaultReadObject in)
+    (when (nil? token) (throw (InvalidObjectException. "token is null")))
+    (when (some? mixBuffer) (set! mixBuffer (.clone mixBuffer)))
+    (set! iBuffer (new byte/1 IBUFFER_SIZE))
+    (set! ibuffered 0)
+    (set! lastRead 0)))

@@ -1,0 +1,446 @@
+(ns arbace.mlir.synth.num
+  "The synthetic corpus's arithmetic (doc/mlir/SYNTH.md; doc/mlir/MLIR-SURVEY.md §7.5, ML8, MLS10 (a)): every expected value of a
+  generated program is computed here from the op's definition at llvmorg-23.1.5, never from a run, and never by mliri's code
+  (go/arbace/mliri). Integers are exact (Clojure's BigInt and ratios), a value of width w is its signed representative; a float
+  is an exact value ({:k :fin :r RATIO}, a zero, an infinity or a NaN with its sign or :any), its operations IEEE 754's on exact
+  rationals, each result rounded once to its type by arbace.repr.mlir.apfloat's round-rational (Arbace's own APFloat port, not
+  mliri's Go one); the runner utilities' printing (printI64, printU64, printF32's and printF64's %g, std::ostream's float) is
+  written out from C's definition of %g. `*break*` holds the negative controls' broken rules (test/mlir/controls-synth.edn)."
+  (:require [arbace.repr.mlir.apfloat :as af]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *break*
+  "The generator's rules broken on purpose, for the negative controls (test/mlir/controls-synth.edn): :divsi-floor (divsi
+  rounds toward negative infinity), :minnumf-nan (minnumf returns a NaN when one operand is a NaN). Empty: the definitions."
+  #{})
+
+(defn broken? [k] (contains? *break* k))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; integers: a value of width w is its signed representative (two's complement); i1's are 0 and -1
+
+(defn big [x] (bigint x))
+(defn pow2 [n] (bigint (.shiftLeft (biginteger 1) (int n))))
+(defn smin [w] (- (pow2 (dec w))))
+(defn smax [w] (dec (pow2 (dec w))))
+(defn umax [w] (dec (pow2 w)))
+(defn u "x's unsigned representative at width w." [w x] (mod (big x) (pow2 w)))
+(defn s "x's signed representative at width w (the value wrapped)." [w x]
+  (let [v (u w x)] (if (>= v (pow2 (dec w))) (- v (pow2 w)) v)))
+(defn fits-s? [w x] (<= (smin w) x (smax w)))
+(defn fits-u? [w x] (<= 0 x (umax w)))
+
+(defn- band [a b] (bigint (.and (biginteger a) (biginteger b))))
+(defn- bor [a b] (bigint (.or (biginteger a) (biginteger b))))
+(defn- bxor [a b] (bigint (.xor (biginteger a) (biginteger b))))
+
+(defn floor-div [a b] (let [q (quot a b)] (if (and (not= 0 (rem a b)) (not= (neg? a) (neg? b))) (dec q) q)))
+(defn ceil-div [a b] (let [q (quot a b)] (if (and (not= 0 (rem a b)) (= (neg? a) (neg? b))) (inc q) q)))
+
+(defn int-op
+  "The integer op `op` (a keyword: arith's name without its dialect) of a and b at width w: the result's signed
+  representative, or nil where the op's definition makes it poison or undefined behaviour (never generated)."
+  [op w a b]
+  (let [a (big a) b (big b) ua (u w a) ub (u w b)]
+    (case op
+      :addi (s w (+ a b))
+      :subi (s w (- a b))
+      :muli (s w (* a b))
+      ;; ArithOps.td:642: rounds toward zero; division by zero and min / -1 undefined
+      :divsi (when-not (or (zero? b) (and (= a (smin w)) (= b -1)))
+               (s w (if (broken? :divsi-floor) (floor-div a b) (quot a b))))
+      :divui (when-not (zero? ub) (s w (quot ua ub)))
+      :ceildivsi (when-not (or (zero? b) (and (= a (smin w)) (= b -1))) (s w (ceil-div a b)))
+      :ceildivui (when-not (zero? ub) (s w (ceil-div ua ub)))
+      :floordivsi (when-not (or (zero? b) (and (= a (smin w)) (= b -1))) (s w (floor-div a b)))
+      ;; srem's overflow (min % -1) is undefined (LangRef.md:11040)
+      :remsi (when-not (or (zero? b) (and (= a (smin w)) (= b -1))) (s w (rem a b)))
+      :remui (when-not (zero? ub) (s w (rem ua ub)))
+      :andi (s w (band ua ub))
+      :ori (s w (bor ua ub))
+      :xori (s w (bxor ua ub))
+      ;; ArithOps.td:935-1020: a shift by the width or more is poison; the amount is unsigned
+      :shli (when (< ub w) (s w (* ua (pow2 ub))))
+      :shrsi (when (< ub w) (s w (floor-div a (pow2 ub))))
+      :shrui (when (< ub w) (s w (quot ua (pow2 ub))))
+      :minsi (min a b)
+      :maxsi (max a b)
+      :minui (s w (min ua ub))
+      :maxui (s w (max ua ub)))))
+
+(defn flags-ok?
+  "Whether op's result at width w with the flags (a set of :nsw :nuw :exact) is defined (LangRef.md's add, sub, mul, shl,
+  sdiv, udiv, lshr, ashr; ArithOps.td's overflow and exact flags): the exact result in range, nothing shifted out."
+  [op w flags a b]
+  (let [a (big a) b (big b) ua (u w a) ub (u w b)]
+    (and (some? (int-op op w a b))
+         (every? (fn [f]
+                   (case [op f]
+                     [:addi :nsw] (fits-s? w (+ a b)) [:addi :nuw] (fits-u? w (+ ua ub))
+                     [:subi :nsw] (fits-s? w (- a b)) [:subi :nuw] (fits-u? w (- ua ub))
+                     [:muli :nsw] (fits-s? w (* a b)) [:muli :nuw] (fits-u? w (* ua ub))
+                     ;; shl nsw: no bit shifted out that disagrees with the result's sign bit; nuw: no non-zero bit
+                     [:shli :nsw] (fits-s? w (* a (pow2 ub))) [:shli :nuw] (fits-u? w (* ua (pow2 ub)))
+                     [:divsi :exact] (zero? (rem a b)) [:divui :exact] (zero? (rem ua ub))
+                     [:shrsi :exact] (zero? (mod a (pow2 ub))) [:shrui :exact] (zero? (mod ua (pow2 ub)))
+                     false))
+                 flags))))
+
+(defn cmpi
+  "arith.cmpi's predicate (ArithOps.td:1878, CmpIPredicate) on a and b at width w: true or false."
+  [pred w a b]
+  (let [ua (u w a) ub (u w b)]
+    (case pred
+      :eq (= a b) :ne (not= a b)
+      :slt (< a b) :sle (<= a b) :sgt (> a b) :sge (>= a b)
+      :ult (< ua ub) :ule (<= ua ub) :ugt (> ua ub) :uge (>= ua ub))))
+
+(defn int-print
+  "vector.print of an integer of width w (ConvertVectorToLLVM.cpp:1676-1703): i1 zero-extended, a narrower signless integer
+  sign-extended, printI64's %ld; index printU64's %lu."
+  [w x]
+  (cond (= w :index) (str (u 64 x))
+        (= w 1) (str (u 1 x))
+        :else (str (s w x))))
+
+(defn int-lit
+  "An integer constant's spelling in MLIR at width w (i1 as true or false)."
+  [w x]
+  (if (= w 1) (if (zero? (u 1 x)) "false" "true") (str (if (= w :index) (s 64 x) (s w x)))))
+
+(defn int-edges
+  "The edge values of width w: 0, 1, -1, 2, -2, the minimum and maximum and their neighbours, the alternating bit patterns."
+  [w]
+  (let [alt (reduce + (for [i (range 0 w 2)] (pow2 i)))]
+    (vec (distinct (map #(s w %) [0 1 -1 2 -2 (smin w) (smax w) (inc (smin w)) (dec (smax w)) alt (bxor alt (umax w))])))))
+
+(defn ctlz [w x] (let [v (u w x)] (- w (.bitLength (biginteger v)))))
+(defn cttz [w x] (let [v (u w x)] (if (zero? v) w (.getLowestSetBit (biginteger v)))))
+(defn ctpop [w x] (.bitCount (biginteger (u w x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; floats: {:k :fin :r R} (R a non-zero rational), {:k :zero :neg B}, {:k :inf :neg B}, {:k :nan :neg B|:any}; a zero's
+;; :neg may be :any too (minnumf's and maxnumf's mixed zeros: either)
+
+(defn sem [t] (or (af/semantics (name t)) (throw (ex-info (str "synth: not a float type: " t) {}))))
+(defn- num-of [r] (if (ratio? r) (numerator r) (bigint r)))
+(defn- den-of [r] (if (ratio? r) (denominator r) 1N))
+(defn- rabs [r] (if (neg? r) (- r) r))
+
+(def nan {:k :nan :neg :any})
+(defn qnan [neg] {:k :nan :neg neg})
+(defn inf [neg] {:k :inf :neg neg})
+(defn zero [neg] {:k :zero :neg neg})
+(defn fin [r] (if (zero? r) (zero false) {:k :fin :r r}))
+(defn nan? [v] (= :nan (:k v)))
+(defn neg-of [v] (if (= :fin (:k v)) (neg? (:r v)) (:neg v)))
+
+(defn from-bits
+  "The value of float type t's bit pattern (initFromIEEEAPInt through apfloat's decode)."
+  [t bits]
+  (let [sm (sem t) d (af/decode sm (biginteger bits))]
+    (case (:cat d)
+      :nan {:k :nan :neg (boolean (:neg d))}
+      :inf (inf (boolean (:neg d)))
+      :zero (zero (boolean (:neg d)))
+      (let [e (- (long (:exp d)) (dec (long (:prec sm))))
+            m (bigint (:sig d))
+            r (if (neg? e) (/ m (pow2 (- e))) (* m (pow2 e)))]
+        (fin (if (:neg d) (- r) r))))))
+
+(defn round
+  "The exact value v rounded to float type t (rmNearestTiesToEven; an overflow as handleOverflow makes it: an infinity, a NaN
+  where the type has none, the largest finite value where it has neither): apfloat's round-rational."
+  [t v]
+  (let [nf (:nonfinite (sem t))]
+    (case (:k v)
+      :fin (let [r (:r v) sm (sem t)
+                 x (from-bits t (af/round-rational sm (neg? r) (biginteger (num-of (rabs r))) (biginteger (den-of r))))]
+             ;; a NaN result's sign is not determined (LangRef.md:4222)
+             (if (nan? x) nan x))
+      :zero (if (= :negative-zero (:nan (sem t))) (zero false) v)
+      ;; makeInf (APFloat.cpp:4560): a NaN where the type has no infinity; FiniteOnly's llvm_unreachable never generated
+      :inf (case nf :ieee v :nan-only nan (throw (ex-info (str "synth: an infinity in " t ", which has none") {})))
+      :nan (if (= nf :finite-only) (throw (ex-info (str "synth: a NaN in " t ", which has none") {})) nan))))
+
+(defn defined-in?
+  "Whether the exact result v has a value in type t: not an infinity or a NaN of a FiniteOnly type (APFloat's
+  llvm_unreachable, APFloat.cpp:4561)."
+  [t v]
+  (or (not= :finite-only (:nonfinite (sem t))) (not (#{:inf :nan} (:k v)))))
+
+(defn to-bits
+  "Float type t's bit pattern of the representable value v (a NaN quiet; one of :any sign positive)."
+  [t v]
+  (let [sm (sem t)]
+    (case (:k v)
+      :nan (bigint (@#'af/nan-bits sm (true? (:neg v))))
+      :inf (bigint (@#'af/inf-bits sm (:neg v)))
+      :zero (bigint (@#'af/zero-bits sm (true? (:neg v))))
+      (let [r (:r v)
+            b (af/round-rational sm (neg? r) (biginteger (num-of (rabs r))) (biginteger (den-of r)))]
+        (when-not (= v (from-bits t b)) (throw (ex-info (str "synth: not representable in " t ": " r) {})))
+        (bigint b)))))
+
+(defn representable? [t v] (or (not= :fin (:k v)) (= v (round t v))))
+
+;; exact operations (unrounded), IEEE 754's special cases
+
+(defn fneg [v] (case (:k v) :fin (fin (- (:r v))) :nan (if (= :any (:neg v)) v (assoc v :neg (not (:neg v)))) (assoc v :neg (not (true? (:neg v))))))
+(defn fabs [v] (case (:k v) :fin (fin (rabs (:r v))) (assoc v :neg false)))
+(defn copysign [a b] (let [n (neg-of b)] (if (= :any n) (throw (ex-info "synth: copysign from a NaN of no known sign" {}))
+                                              (if (= n (true? (neg-of (fabs a)))) (fabs a) (fneg (fabs a))))))
+
+(defn- xor-neg [a b] (not= (true? (neg-of a)) (true? (neg-of b))))
+
+(defn add-exact [a b]
+  (cond
+    (or (nan? a) (nan? b)) nan
+    (= :inf (:k a) (:k b)) (if (= (:neg a) (:neg b)) a nan)
+    (= :inf (:k a)) a
+    (= :inf (:k b)) b
+    (= :zero (:k a) (:k b)) (zero (and (:neg a) (:neg b)))
+    (= :zero (:k a)) b
+    (= :zero (:k b)) a
+    :else (fin (+ (:r a) (:r b)))))
+
+(defn mul-exact [a b]
+  (cond
+    (or (nan? a) (nan? b)) nan
+    (or (and (= :inf (:k a)) (= :zero (:k b))) (and (= :zero (:k a)) (= :inf (:k b)))) nan
+    (or (= :inf (:k a)) (= :inf (:k b))) (inf (xor-neg a b))
+    (or (= :zero (:k a)) (= :zero (:k b))) (zero (xor-neg a b))
+    :else (fin (* (:r a) (:r b)))))
+
+(defn div-exact [a b]
+  (cond
+    (or (nan? a) (nan? b)) nan
+    (and (= :inf (:k a)) (= :inf (:k b))) nan
+    (and (= :zero (:k a)) (= :zero (:k b))) nan
+    (= :inf (:k a)) (inf (xor-neg a b))
+    (= :inf (:k b)) (zero (xor-neg a b))
+    (= :zero (:k b)) (inf (xor-neg a b))
+    (= :zero (:k a)) (zero (xor-neg a b))
+    :else (fin (/ (:r a) (:r b)))))
+
+(defn rem-exact
+  "fmod (frem, LangRef.md:11093; arith.remf, ArithOps.td:1337: the sign of the dividend)."
+  [a b]
+  (cond
+    (or (nan? a) (nan? b)) nan
+    (= :inf (:k a)) nan
+    (= :zero (:k b)) nan
+    (= :zero (:k a)) a
+    (= :inf (:k b)) a
+    :else (let [q (quot (/ (:r a) (:r b)) 1)
+                r (- (:r a) (* q (:r b)))]
+            (if (zero? r) (zero (neg? (:r a))) (fin r)))))
+
+(defn add [t a b] (round t (add-exact a b)))
+(defn sub [t a b] (round t (add-exact a (fneg b))))
+(defn mul [t a b] (round t (mul-exact a b)))
+(defn div [t a b] (round t (div-exact a b)))
+(defn frem [t a b] (round t (rem-exact a b)))
+(defn fma [t a b c] (round t (add-exact (mul-exact a b) c)))
+
+(defn- isqrt [n]
+  (let [n (biginteger n)]
+    (if (< (.signum n) 1)
+      0N
+      (loop [x (.shiftLeft java.math.BigInteger/ONE (int (inc (quot (.bitLength n) 2))))]
+        (let [y (.shiftRight (.add x (.divide n x)) 1)]
+          (if (>= (.compareTo y x) 0) (bigint x) (recur y)))))))
+
+(defn sqrt
+  "IEEE 754's squareRoot, correctly rounded to t (llvm.sqrt, LangRef.md:16293)."
+  [t v]
+  (case (:k v)
+    :nan nan
+    :zero v
+    :inf (if (:neg v) nan v)
+    (let [r (:r v)]
+      (if (neg? r)
+        nan
+        ;; sqrt(n/d) = sqrt(n*d)/d; scaled by 4^k so the integer root has well over p+2 bits, a remainder made a half
+        (let [n (num-of r) d (den-of r) p (long (:prec (sem t)))
+              k (max 0 (quot (- (+ (* 2 p) 8) (.bitLength (biginteger (* n d)))) 2))
+              k (+ k 2)
+              m (* n d (pow2 (* 2 k)))
+              q (isqrt m)
+              exact (= (* q q) m)]
+          (round t (fin (if exact (/ q (* d (pow2 k))) (/ (inc (* 2 q)) (* 2 d (pow2 k)))))))))))
+
+(defn fcmp
+  "The comparison of a and b: :lt :eq :gt or :un (unordered); zeros equal."
+  [a b]
+  (if (or (nan? a) (nan? b))
+    :un
+    (let [key (fn [v] (case (:k v) :zero 0 :fin (:r v) :inf (if (:neg v) -1 1)))]
+      (cond
+        (and (= :inf (:k a)) (= :inf (:k b))) (compare (key a) (key b))
+        (= :inf (:k a)) (if (:neg a) :lt :gt)
+        (= :inf (:k b)) (if (:neg b) :gt :lt)
+        :else (let [c (compare (key a) (key b))] (cond (neg? c) :lt (pos? c) :gt :else :eq))))))
+
+(defn- cmp-kw [c] (if (keyword? c) c (cond (neg? c) :lt (pos? c) :gt :else :eq)))
+
+(defn cmpf
+  "arith.cmpf's predicate (ArithOps.td:1958, CmpFPredicate: o* ordered, u* unordered or): true or false."
+  [pred a b]
+  (let [c (cmp-kw (fcmp a b))]
+    (boolean
+     (case pred
+      :false false :true true
+      :oeq (= c :eq) :ogt (= c :gt) :oge (#{:gt :eq} c) :olt (= c :lt) :ole (#{:lt :eq} c) :one (#{:lt :gt} c)
+      :ord (not= c :un)
+      :ueq (#{:un :eq} c) :ugt (#{:un :gt} c) :uge (#{:un :gt :eq} c) :ult (#{:un :lt} c) :ule (#{:un :lt :eq} c)
+      :une (not= c :eq) :uno (= c :un)))))
+
+(defn- lesser [a b] (let [c (cmp-kw (fcmp a b))]
+                      (cond (= c :lt) a (= c :gt) b
+                            ;; equal: -0 below +0
+                            (and (= :zero (:k a)) (true? (:neg a))) a
+                            :else b)))
+(defn- greater [a b] (let [c (cmp-kw (fcmp a b))]
+                       (cond (= c :gt) a (= c :lt) b
+                             (and (= :zero (:k a)) (false? (:neg a))) a
+                             :else b)))
+(defn- mixed-zeros? [a b] (and (= :zero (:k a) (:k b)) (not= (:neg a) (:neg b))))
+
+(defn fmin-op
+  "minimumf, maximumf (ArithOps.td:1155, 1217: a NaN gives a NaN, -0 below +0), minnumf, maxnumf (ArithOps.td:1175, 1237: a
+  NaN gives the other operand, mixed zeros either of them)."
+  [op a b]
+  (case op
+    :minimumf (if (or (nan? a) (nan? b)) nan (lesser a b))
+    :maximumf (if (or (nan? a) (nan? b)) nan (greater a b))
+    (:minnumf :maxnumf)
+    (cond (and (nan? a) (nan? b)) nan
+          (and (broken? :minnumf-nan) (= op :minnumf) (or (nan? a) (nan? b))) nan
+          (nan? a) b
+          (nan? b) a
+          (mixed-zeros? a b) (zero :any)
+          :else (if (= op :minnumf) (lesser a b) (greater a b)))))
+
+(defn convert
+  "extf, truncf (rmNearestTiesToEven), the value of type `from` in type `to`; a NaN's sign not determined (LangRef.md:4222)."
+  [to v]
+  (if (nan? v) nan (round to v)))
+
+(defn trunc-int
+  "fptosi, fptoui (LangRef.md:12676, 12711): the value truncated toward zero, or nil when it does not fit (poison)."
+  [signed w v]
+  (case (:k v)
+    :zero 0N
+    :fin (let [q (bigint (quot (:r v) 1))]
+           (when (if signed (fits-s? w q) (fits-u? w q)) q))
+    nil))
+
+(defn round-int-op
+  "floor, ceil, trunc, round (half away from zero), roundeven (half to even): llvm.floor etc. (LangRef.md:17618-17850)."
+  [op v]
+  (case (:k v)
+    :fin (let [r (:r v)
+               fl (floor-div (num-of r) (den-of r))
+               frac (- r fl)
+               res (case op
+                     :floor fl
+                     :ceil (if (zero? frac) fl (inc fl))
+                     :trunc (bigint (quot r 1))
+                     :round (let [a (rabs r) f (floor-div (num-of a) (den-of a)) g (- a f)
+                                  m (if (>= g 1/2) (inc f) f)]
+                              (if (neg? r) (- m) m))
+                     :roundeven (let [c (compare frac 1/2)]
+                                  (cond (neg? c) fl (pos? c) (inc fl) (even? fl) fl :else (inc fl))))]
+           ;; a zero result keeps the operand's sign (IEEE 754's roundToIntegral)
+           (if (zero? res) (zero (neg? r)) (fin res)))
+    (:zero :inf) v
+    nan))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; printing: C's %g (precision 6, ISO C 7.21.6.1) of a double, as printF32, printF64, printApFloat and std::ostream's float
+;; write it (CRunnerUtils.cpp:54-66, Float16bits.cpp:142-150, 199-209, APFloatWrappers.cpp:83-90); glibc's: an exact tie rounds to
+;; even, a NaN with its sign bit set prints -nan
+
+(defn- pow10 [k] (if (neg? k) (/ 1 (.pow (biginteger 10) (int (- k)))) (bigint (.pow (biginteger 10) (int k)))))
+
+(defn- round-half-even [q]
+  (let [f (floor-div (num-of q) (den-of q)) g (- q f) c (compare g 1/2)]
+    (cond (neg? c) f (pos? c) (inc f) (even? f) f :else (inc f))))
+
+(defn fmt-g
+  "%g of the non-zero rational r (an exact double)."
+  ^String [r]
+  (let [neg (neg? r) a (rabs r)
+        e0 (long (Math/floor (* 0.30102999566398 (- (.bitLength (biginteger (num-of a))) (.bitLength (biginteger (den-of a)))))))
+        e10 (loop [e e0] (cond (< a (pow10 e)) (recur (dec e)) (>= a (pow10 (inc e))) (recur (inc e)) :else e))
+        dd (round-half-even (/ a (pow10 (- e10 5))))
+        [dd x] (if (>= dd 1000000) [(quot dd 10) (inc e10)] [dd e10])
+        ds (str dd)
+        strip (fn [^String m] (if (str/includes? m ".") (let [m (str/replace m #"0+$" "")] (str/replace m #"\.$" "")) m))
+        body (if (and (>= x -4) (< x 6))
+               (if (>= x 0)
+                 (strip (str (subs ds 0 (inc x)) "." (subs ds (inc x))))
+                 (strip (str "0." (apply str (repeat (dec (- x)) "0")) ds)))
+               (str (strip (str (subs ds 0 1) "." (subs ds 1))) "e" (if (neg? x) "-" "+")
+                    (let [ex (str (Math/abs (long x)))] (if (< (count ex) 2) (str "0" ex) ex))))]
+    (str (if neg "-" "") body)))
+
+(defn float-print
+  "vector.print of a float value (its CHECK text: a NaN or a zero whose sign the definition leaves open as {{-?}})."
+  ^String [v]
+  (case (:k v)
+    :nan (case (:neg v) true "-nan" false "nan" "{{-?}}nan")
+    :inf (if (:neg v) "-inf" "inf")
+    :zero (case (:neg v) true "-0" false "0" "{{-?}}0")
+    (fmt-g (:r v))))
+
+;; float constants: a short exact decimal, else the bit pattern in hex (Parser::parseFloatFromIntegerLiteral)
+
+(defn- exact-decimal
+  "The exact decimal expansion of a dyadic rational r (its denominator a power of two), or nil past 24 characters."
+  [r]
+  (let [n (num-of (rabs r)) d (den-of r)
+        k (dec (.bitLength (biginteger d)))
+        digits (str (* n (.pow (biginteger 5) (int k))))
+        digits (if (< (count digits) (inc k)) (str (apply str (repeat (- (inc k) (count digits)) "0")) digits) digits)
+        ip (subs digits 0 (- (count digits) k))
+        fp (str/replace (subs digits (- (count digits) k)) #"0+$" "")
+        t (str (if (neg? r) "-" "") ip "." (if (= "" fp) "0" fp))]
+    (when (<= (count t) 24) t)))
+
+(defn hex-bits [t bits]
+  (let [w (long (:bits (sem t))) nd (quot (+ w 3) 4)
+        h (.toUpperCase (.toString (biginteger bits) 16))]
+    (str "0x" (apply str (repeat (- nd (count h)) "0")) h)))
+
+(defn float-lit
+  "A float constant's spelling for type t: a short exact decimal (the parser reads it as a double, exact, then converts it,
+  exact), else its bits in hex."
+  [t v]
+  (case (:k v)
+    :zero (if (true? (:neg v)) "-0.0" "0.0")
+    :fin (or (exact-decimal (:r v)) (hex-bits t (to-bits t v)))
+    (hex-bits t (to-bits t v))))
+
+;; a float type's edge values
+
+(defn largest [t] (from-bits t (@#'af/largest-bits (sem t) false)))
+(defn smallest-normal [t] (let [sm (sem t)] (fin (if (neg? (long (:min sm))) (/ 1 (pow2 (- (long (:min sm))))) (pow2 (:min sm))))))
+(defn smallest [t] (let [sm (sem t)] (if (:denormals sm) (fin (/ (:r (smallest-normal t)) (pow2 (dec (long (:prec sm)))))) (smallest-normal t))))
+(defn has-inf? [t] (= :ieee (:nonfinite (sem t))))
+(defn has-nan? [t] (not= :finite-only (:nonfinite (sem t))))
+(defn has-neg-zero? [t] (not= :negative-zero (:nan (sem t))))
+
+(defn float-edges
+  "Type t's edge values: zeros, ±1, 1.5, 1/3 rounded, the largest and smallest normal and denormal, infinities and a NaN
+  where the type has them."
+  [t]
+  (let [r (fn [x] (round t (fin x)))]
+    (vec (distinct (concat [(zero false)] (when (has-neg-zero? t) [(zero true)])
+                           [(fin 1) (fin -1) (r 3/2) (r 1/3) (largest t) (fneg (largest t)) (smallest-normal t) (smallest t)
+                            (fneg (smallest t))]
+                           (when (has-inf? t) [(inf false) (inf true)])
+                           (when (has-nan? t) [(qnan false)]))))))

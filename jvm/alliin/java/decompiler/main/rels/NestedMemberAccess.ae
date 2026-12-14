@@ -1,0 +1,357 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/NestedMemberAccess.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.rels)
+
+(import '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.main.collectors VarNamesCollector)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             InvocationExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge DirectEdgeType DirectNode)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct.gen MethodDescriptor)
+        '(decompiler.util InterpreterUtil)
+        '(java.util HashMap HashSet LinkedList List Map))
+
+(defclass ^:public NestedMemberAccess
+  (field ^:private ^boolean noSynthFlag)
+
+  (field ^:private ^:final ^{:tag (Map MethodWrapper MethodAccess)} mapMethodType
+    (^:diamond HashMap.))
+
+  (method ^:public propagateMemberAccess ^void [this ^ClassesProcessor$ClassNode root]
+    (when-not (.isEmpty (.-nested root))
+      (set! (.-noSynthFlag this) (DecompilerContext/getOption "synthetic-not-set"))
+      (.computeMethodTypes this root)
+      (.eliminateStaticAccess this root)))
+
+  (method ^:private computeMethodTypes ^void [this ^ClassesProcessor$ClassNode node]
+    (when-not (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)
+      (for-each [^ClassesProcessor$ClassNode nd (.-nested node)] (.computeMethodTypes this nd))
+      (for-each [^MethodWrapper method (.getMethods (.getWrapper node))]
+        (.computeMethodType this node method))))
+
+  (method ^:private computeMethodType ^void [this ^ClassesProcessor$ClassNode node
+                                             ^MethodWrapper method]
+    (let [^:mutable type MethodAccess/NORMAL]
+      (when (some? (.-root method))
+        (let [graph (.getOrBuildGraph method)
+              mt (.-methodStruct method)]
+          (when (and (and (or (.-noSynthFlag this) (.isSynthetic mt)) (.hasModifier mt 8))
+                     (== (.size (.-nodes graph)) 2))
+            (cond
+              (== (.size (.-exprents (.-first graph))) 1)
+                (let [exprent (cast Exprent (.get (.-exprents (.-first graph)) 0))
+                      mtdesc (MethodDescriptor/parseDescriptor (.getDescriptor mt))
+                      parcount (alength (.-params mtdesc))
+                      ^:mutable exprCore exprent]
+                  (when-instance [^ExitExprent exexpr exprent]
+                    (when (identical? (.getExitType exexpr) ExitExprent$Type/RETURN)
+                      (when (some? (.getValue exexpr)) (set! exprCore (.getValue exexpr)))))
+                  (switch (.-type exprCore)
+                    FIELD
+                      (let [fexpr (cast FieldExprent exprCore)]
+                        (when (and (and (or (and (== parcount 1) (not (.isStatic fexpr)))
+                                            (and (== parcount 0) (.isStatic fexpr)))
+                                        (.equals
+                                          (.getClassname fexpr)
+                                          (.-qualifiedName (.-classStruct node))))
+                                   (or (.isStatic fexpr)
+                                       (and (instance? VarExprent (.getInstance fexpr))
+                                            (== (.getIndex (cast VarExprent (.getInstance fexpr)))
+                                                0))))
+                          (set! type MethodAccess/FIELD_GET)))
+                    VAR
+                      (when (and (== parcount 1)
+                                 (not (== (.getIndex (cast VarExprent exprCore)) 0)))
+                        (set! type MethodAccess/FIELD_GET))
+                    FUNCTION
+                      (let [functionExprent (cast FunctionExprent exprCore)]
+                        (when (and (.isPPMM (.getFuncType functionExprent))
+                                   (instance? FieldExprent
+                                              (.get (.getLstOperands functionExprent) 0)))
+                          (set! type MethodAccess/FUNCTION)))
+                    INVOCATION (set! type MethodAccess/METHOD)
+                    ASSIGNMENT
+                      (let [asexpr (cast AssignmentExprent exprCore)]
+                        (when (and (instance? FieldExprent (.getLeft asexpr))
+                                   (instance? VarExprent (.getRight asexpr)))
+                          (let [fexpras (cast FieldExprent (.getLeft asexpr))]
+                            (when (and (and (and
+                                              (or
+                                                (and (== parcount 2) (not (.isStatic fexpras)))
+                                                (and (== parcount 1) (.isStatic fexpras)))
+                                              (.equals
+                                                (.getClassname fexpras)
+                                                (.-qualifiedName (.-classStruct node))))
+                                            (or (.isStatic fexpras)
+                                                (and
+                                                  (instance? VarExprent (.getInstance fexpras))
+                                                  (==
+                                                    (.getIndex
+                                                      (cast VarExprent (.getInstance fexpras)))
+                                                    0))))
+                                       (== (.getIndex (cast VarExprent (.getRight asexpr)))
+                                           (unchecked-subtract-int parcount 1)))
+                              (set! type MethodAccess/FIELD_SET))))))
+                  (when (identical? type MethodAccess/METHOD)
+                    (set! type MethodAccess/NORMAL)
+                    (let [invexpr (cast InvocationExprent exprCore)
+                          isStatic (.isStatic invexpr)]
+                      (when (or (and isStatic (== (.size (.getLstParameters invexpr)) parcount))
+                                (and (and (and (not isStatic)
+                                               (instance? VarExprent (.getInstance invexpr)))
+                                          (== (.getIndex (cast VarExprent (.getInstance invexpr)))
+                                              0))
+                                     (== (.size (.getLstParameters invexpr))
+                                         (unchecked-subtract-int parcount 1))))
+                        (let [^:mutable equalpars true
+                              ^:mutable ^int index (if isStatic 0 1)]
+                          (loop [^int i 0]
+                            (when (< i (.size (.getLstParameters invexpr)))
+                              (let [parexpr (cast Exprent (.get (.getLstParameters invexpr) i))]
+                                (if (or (not (instance? VarExprent parexpr))
+                                        (not (== (.getIndex (cast VarExprent parexpr)) index)))
+                                    (set! equalpars false)
+                                    (do
+                                      (set! index
+                                            (unchecked-add-int
+                                              index
+                                              (.-stackSize
+                                                (aget
+                                                  (.-params mtdesc)
+                                                  (unchecked-add-int i (if isStatic 0 1))))))
+                                      (recur (unchecked-inc-int i)))))))
+                          (when equalpars (set! type MethodAccess/METHOD)))))))
+              (== (.size (.-exprents (.-first graph))) 2)
+                (let [exprentFirst (cast Exprent (.get (.-exprents (.-first graph)) 0))
+                      exprentSecond (cast Exprent (.get (.-exprents (.-first graph)) 1))]
+                  (when (and (instance? AssignmentExprent exprentFirst)
+                             (instance? ExitExprent exprentSecond))
+                    (let [mtdesc (MethodDescriptor/parseDescriptor (.getDescriptor mt))
+                          parcount (alength (.-params mtdesc))
+                          asexpr (cast AssignmentExprent exprentFirst)]
+                      (when (and (instance? FieldExprent (.getLeft asexpr))
+                                 (instance? VarExprent (.getRight asexpr)))
+                        (let [fexpras (cast FieldExprent (.getLeft asexpr))]
+                          (when (and (and (and (or
+                                                 (and (== parcount 2) (not (.isStatic fexpras)))
+                                                 (and (== parcount 1) (.isStatic fexpras)))
+                                               (.equals
+                                                 (.getClassname fexpras)
+                                                 (.-qualifiedName (.-classStruct node))))
+                                          (or (.isStatic fexpras)
+                                              (and
+                                                (instance? VarExprent (.getInstance fexpras))
+                                                (==
+                                                  (.getIndex
+                                                    (cast VarExprent (.getInstance fexpras)))
+                                                  0))))
+                                     (== (.getIndex (cast VarExprent (.getRight asexpr)))
+                                         (unchecked-subtract-int parcount 1)))
+                            (let [exexpr (cast ExitExprent exprentSecond)]
+                              (when (and (and (and
+                                                (identical?
+                                                  (.getExitType exexpr)
+                                                  ExitExprent$Type/RETURN)
+                                                (some? (.getValue exexpr)))
+                                              (instance? VarExprent (.getValue exexpr)))
+                                         (== (.getIndex (cast VarExprent (.getRight asexpr)))
+                                             (unchecked-subtract-int parcount 1)))
+                                (set! type MethodAccess/FIELD_SET)))))))))))))
+      (if (identical? type MethodAccess/NORMAL)
+          (.remove (.-mapMethodType this) method)
+          (.put (.-mapMethodType this) method type))))
+
+  (method ^:private eliminateStaticAccess ^void [this ^ClassesProcessor$ClassNode node]
+    (when-not (identical? (.-type node) ClassesProcessor$ClassNode$Type/LAMBDA)
+      (for-each [^MethodWrapper meth (.getMethods (.getWrapper node))]
+        (when (some? (.-root meth))
+          (let [^:mutable replaced false
+                graph (.getOrBuildGraph meth)
+                ^{:tag (HashSet DirectNode)} setVisited (^:diamond HashSet.)
+                ^{:tag (LinkedList DirectNode)} stack (^:diamond LinkedList.)]
+            (.add stack (.-first graph))
+            (while (not (.isEmpty stack))
+              (let [nd (cast DirectNode (.removeFirst stack))]
+                (when-not (.contains setVisited nd)
+                  (.add setVisited nd)
+                  (loop [^int i 0]
+                    (when (< i (.size (.-exprents nd)))
+                      (let [exprent (cast Exprent (.get (.-exprents nd) i))]
+                        (set! replaced
+                              (let [a-1 replaced
+                                    b-2 (.replaceInvocations this node meth exprent)]
+                                (or a-1 b-2)))
+                        (if (instance? InvocationExprent exprent)
+                            (let [ret (.replaceAccessExprent
+                                        this
+                                        node
+                                        meth
+                                        (cast InvocationExprent exprent))]
+                              (if (some? ret)
+                                  (do
+                                    (.set (.-exprents nd) i ret)
+                                    (set! replaced true)
+                                    (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i))))
+                            (recur (unchecked-inc-int i))))))
+                  (for-each [^DirectEdge suc (.getSuccessors nd DirectEdgeType/REGULAR)]
+                    (.add stack (.getDestination suc))))))
+            (when replaced (.computeMethodType this node meth)))))
+      (for-each [^ClassesProcessor$ClassNode child (.-nested node)]
+        (.eliminateStaticAccess this child))))
+
+  (method ^:private replaceInvocations ^boolean [this ^ClassesProcessor$ClassNode caller
+                                                 ^MethodWrapper meth ^Exprent exprent]
+    (let [^:mutable res false]
+      (for-each [^Exprent expr (.getAllExprents exprent)]
+        (set! res (let [a-3 res b-4 (.replaceInvocations this caller meth expr)] (or a-3 b-4))))
+      (let [^:mutable ^boolean found false]
+        (loop []
+          (set! found false)
+          (for-each [^Exprent expr (.getAllExprents exprent)]
+            (when (instance? InvocationExprent expr)
+              (let [newexpr (.replaceAccessExprent this caller meth (cast InvocationExprent expr))]
+                (when (some? newexpr)
+                  (.replaceExprent exprent expr newexpr)
+                  (set! found true)
+                  (set! res true)
+                  (break)))))
+          (when found (recur)))
+        res)))
+
+  (method ^:private ^:static sameTree ^boolean [^:mutable ^ClassesProcessor$ClassNode caller
+                                                ^:mutable ^ClassesProcessor$ClassNode callee]
+    (if (.equals (.-qualifiedName (.-classStruct caller)) (.-qualifiedName (.-classStruct callee)))
+        false
+        (do
+          (while (some? (.-parent caller)) (set! caller (.-parent caller)))
+          (while (some? (.-parent callee)) (set! callee (.-parent callee)))
+          (identical? caller callee))))
+
+  (method ^:private replaceAccessExprent ^Exprent [this ^ClassesProcessor$ClassNode caller
+                                                   ^MethodWrapper methdest
+                                                   ^InvocationExprent invexpr]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                           (.getClassname invexpr)))
+          ^:mutable ^MethodWrapper methsource nil]
+      (when (and (some? node) (some? (.getWrapper node)))
+        (set! methsource
+              (.getMethodWrapper (.getWrapper node)
+                                 (.getName invexpr)
+                                 (.getStringDescriptor invexpr))))
+      (when (and (some? methsource) (.containsKey (.-mapMethodType this) methsource))
+        (when-not (and (and (.equals (.-qualifiedName (.-classStruct node))
+                                     (.-qualifiedName (.-classStruct caller)))
+                            (.equals (.getName (.-methodStruct methsource))
+                                     (.getName (.-methodStruct methdest))))
+                       (.equals (.getDescriptor (.-methodStruct methsource))
+                                (.getDescriptor (.-methodStruct methdest))))
+          (let [type (cast MethodAccess (.get (.-mapMethodType this) methsource))]
+            (when-not (not (NestedMemberAccess/sameTree caller node))
+              (let [graph (.getOrBuildGraph methsource)
+                    ^:mutable source (cast Exprent (.get (.-exprents (.-first graph)) 0))
+                    ^:mutable ^Exprent retexprent nil]
+                (switch type
+                  FIELD_GET
+                    (let [exsource (cast ExitExprent source)]
+                      (if (instance? VarExprent (.getValue exsource))
+                          (let [var (cast VarExprent (.getValue exsource))
+                                varname (.getVarName (.-varproc methsource) (VarVersionPair. var))]
+                            (when-not (.contains (.-setOuterVarNames methdest) varname)
+                              (let [vnc (VarNamesCollector.)]
+                                (.addName vnc varname)
+                                (.refreshVarNames (.-varproc methdest) vnc)
+                                (.add (.-setOuterVarNames methdest) varname)))
+                            (let [index (.getCounterAndIncrement (.-counter methdest) 2)
+                                  ret (VarExprent. index (.getVarType var) (.-varproc methdest))]
+                              (.setVarName (.-varproc methdest) (VarVersionPair. index 0) varname)
+                              (set! retexprent ret)))
+                          (let [ret (cast FieldExprent (.copy (.getValue exsource)))]
+                            (when-not (.isStatic ret)
+                              (.replaceExprent ret
+                                               (.getInstance ret)
+                                               (cast Exprent (.get (.getLstParameters invexpr) 0))))
+                            (set! retexprent ret))))
+                  FIELD_SET
+                    (let [^AssignmentExprent ret (if-instance [^ExitExprent extex source]
+                                                   (cast
+                                                     AssignmentExprent
+                                                     (.copy (.getValue extex)))
+                                                   (cast AssignmentExprent (.copy source)))]
+                      (let [fexpr (cast FieldExprent (.getLeft ret))]
+                        (if (.isStatic fexpr)
+                            (.replaceExprent ret
+                                             (.getRight ret)
+                                             (cast Exprent (.get (.getLstParameters invexpr) 0)))
+                            (do
+                              (.replaceExprent ret
+                                               (.getRight ret)
+                                               (cast Exprent (.get (.getLstParameters invexpr) 1)))
+                              (.replaceExprent fexpr
+                                               (.getInstance fexpr)
+                                               (cast Exprent (.get (.getLstParameters invexpr) 0)))))
+                        (set! (.-bytecode (.getLeft ret)) nil)
+                        (set! (.-bytecode (.getRight ret)) nil)
+                        (set! retexprent ret)))
+                  METHOD
+                    (do
+                      (when (instance? ExitExprent source)
+                        (set! source (.getValue (cast ExitExprent source))))
+                      (let [invret (cast InvocationExprent (.copy source))
+                            ^:mutable ^int index 0]
+                        (when-not (.isStatic invret)
+                          (.replaceExprent invret
+                                           (.getInstance invret)
+                                           (cast Exprent (.get (.getLstParameters invexpr) 0)))
+                          (set! index 1))
+                        (loop [^int i 0]
+                          (when (< i (.size (.getLstParameters invret)))
+                            (.replaceExprent invret
+                                             (cast Exprent (.get (.getLstParameters invret) i))
+                                             (cast
+                                               Exprent
+                                               (.get
+                                                 (.getLstParameters invexpr)
+                                                 (unchecked-add-int i index))))
+                            (recur (unchecked-inc-int i))))
+                        (set! retexprent invret)))
+                  FUNCTION (set! retexprent (NestedMemberAccess/replaceFunction invexpr source)))
+                (when (some? retexprent)
+                  (set! (.-bytecode retexprent) nil)
+                  (.addBytecodeOffsets retexprent (.-bytecode invexpr))
+                  (let [^:mutable hide true]
+                    (when (or (identical? (.-type node) ClassesProcessor$ClassNode$Type/ROOT)
+                              (not (== (bit-and-int (.-access node) 8) 0)))
+                      (let [mt (.-methodStruct methsource)]
+                        (when-not (.isSynthetic mt) (set! hide false))))
+                    (when hide
+                      (.add (.getHiddenMembers (.getWrapper node))
+                            (InterpreterUtil/makeUniqueKey
+                              (.getName invexpr)
+                              (.getStringDescriptor invexpr))))))
+                retexprent)))))))
+
+  (method ^:private ^:static replaceFunction ^Exprent [^InvocationExprent invexpr ^Exprent source]
+    (let [functionExprent (cast FunctionExprent (.copy (.getValue (cast ExitExprent source))))
+          ^{:tag (List Exprent)} lstParameters (.getLstParameters invexpr)
+          fieldExprent (cast FieldExprent (.get (.getLstOperands functionExprent) 0))]
+      (if (.isStatic fieldExprent)
+          (when-not (not (.isEmpty lstParameters)) ^Exprent functionExprent)
+          (when-not (not (== (.size lstParameters) 1))
+            (.replaceExprent fieldExprent
+                             (.getInstance fieldExprent)
+                             (cast Exprent (.get lstParameters 0)))
+            functionExprent))))
+
+  (defclass ^:private ^:enum MethodAccess
+    (constants NORMAL FIELD_GET FIELD_SET METHOD FUNCTION)))

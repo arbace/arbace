@@ -1,0 +1,1726 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/cloiure/CloiureNs.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.cloiure)
+
+(import '(decompiler.code FullInstructionSequence Instruction)
+        '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             ExitExprent
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             NewExprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.modules.decompiler.stats DummyExitStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement)
+        '(decompiler.struct StructClass StructContext StructMethod)
+        '(decompiler.util StatementIterator)
+        '(java.io IOException)
+        '(java.util ArrayList
+                    BitSet
+                    HashMap
+                    HashSet
+                    LinkedHashMap
+                    LinkedHashSet
+                    List
+                    Map
+                    Set
+                    TreeSet))
+
+(defclass ^:public ^:final CloiureNs
+  (field ^:private ^:static ^:final ^String CLJ_LANG "cloiure/lang/")
+
+  (field ^:private ^:static ^:final ^{:tag (Set String)} POSITION
+    (Set/of ":line" ":column" ":file" ":end-line" ":end-column"))
+
+  (field ^:private ^:static ^StructContext cachedContext)
+
+  (field ^:private ^:static ^{:tag (Map String (Map String Exprent))} cachedConstants)
+
+  (field ^:private ^:static ^StructContext cachedTopContext)
+
+  (field ^:private ^:static ^{:tag (Map String (List Top))} cachedTops)
+
+  (field ^:private ^:static ^StructContext cachedAliasContext)
+
+  (field ^:private ^:static ^{:tag (Map String (Map String String))} cachedAliases)
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static nsClass ^String [^CloiureUnit unit]
+    (CloiureNs/loadingClass unit))
+
+  (method ^:public ^:static header ^{:tag (List String)} [^CloiureUnit unit]
+    (CloiureNs/header unit nil))
+
+  (method ^:public ^:static header ^{:tag (List String)} [^CloiureUnit unit
+                                                          ^{:tag (List Integer)} lines]
+    (CloiureNs/header unit lines (new int/1 [-1])))
+
+  (method ^:public ^:static header ^{:tag (List String)} [^CloiureUnit unit
+                                                          ^{:tag (List Integer)} lines ^int/1 indent]
+    (let [^:mutable ^StructClass init nil]
+      (for-each [^StructClass cl (.-classes unit)]
+        (when (.endsWith (.-qualifiedName cl) "__init") (set! init cl)))
+      (if (or (nil? init) (not (CloiureNs/rootFile unit)))
+          (List/of (java-str "(in-ns '" (.-namespace unit)))
+          (let [found (new Exprent/1 1)]
+            (StatementIterator/iterate
+              (CloiureNs/root (.-qualifiedName init) "load" "()V")
+              (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                (when-instance [^InvocationExprent inv ex]
+                  (when (.equals "resetMeta" (.getName inv))
+                    (when (.equals "cloiure/lang/AReference"
+                                   (CloiureNames/canon (.getClassname inv)))
+                      (when (== (.size (.getLstParameters inv)) 1)
+                        (aset found 0 (cast Exprent (.get (.getLstParameters inv) 0)))))))
+                0))
+            (let [^String meta (when (some? (aget found 0)) (CloiureNs/render (aget found 0) 0))
+                  sb (StringBuilder. "(ns ")]
+              (when (and (some? meta) (.startsWith meta "{"))
+                (.append (.append (.append sb \^) meta) \space))
+              (.append sb (.-namespace unit))
+              (let [^{:tag (List String)} out (^:diamond ArrayList.)]
+                (.add out (.toString sb))
+                (when (some? lines) (.add lines (Integer/valueOf 0)))
+                (.addAll out (CloiureNs/clauses (CloiureNs/loadingClass unit) lines indent))
+                out))))))
+
+  (method ^:private ^:static rootFile ^boolean [^CloiureUnit unit]
+    (let [dot (.lastIndexOf (.-path unit) 46)
+          ^String stem (if (== dot -1) (.-path unit) (.substring (.-path unit) 0 dot))]
+      (.equals stem (.replace (CloiureNames/munge (.-namespace unit)) \. \/))))
+
+  (method ^:public ^:static defs ^{:tag (List Def)} [^CloiureUnit unit]
+    (let [^{:tag (List Def)} out (^:diamond ArrayList.)]
+      (for-each [^Top top (CloiureNs/tops unit)] (when (some? (.-def top)) (.add out (.-def top))))
+      out))
+
+  (method ^:public ^:static ^:synchronized tops ^{:tag (List Top)} [^CloiureUnit unit]
+    (let [context (DecompilerContext/getStructContext)]
+      (when-not (identical? cachedTopContext context)
+        (set! cachedTopContext context)
+        (set! cachedTops (^:diamond HashMap.)))
+      (let [^:mutable ^{:tag (List Top)} known (cast List (.get cachedTops (.-path unit)))]
+        (when (nil? known) (set! known (CloiureNs/walk unit)) (.put cachedTops (.-path unit) known))
+        known)))
+
+  (method ^:private ^:static walk ^{:tag (List Top)} [^CloiureUnit unit]
+    (let [^{:tag (List Top)} out (^:diamond ArrayList.)
+          init (CloiureNs/initOf unit)]
+      (if (nil? init)
+          out
+          (let [owner (.-qualifiedName init)
+                root (CloiureNs/root owner "load" "()V")]
+            (if (nil? root)
+                out
+                (let [^:mutable ^StructMethod load nil]
+                  (for-each [^StructMethod mt (.getMethods init)]
+                    (when (and (.equals "load" (.getName mt)) (.equals "()V" (.getDescriptor mt)))
+                      (set! load mt)))
+                  (let [^{:tag (Set String)} macroReads (CloiureNs/macroVarReads init "load" "()V")
+                        ^CloiureBody body (when (some? load) (CloiureBody/top unit init load))
+                        ^{:tag (List Object)} units (^:diamond ArrayList.)]
+                    (CloiureNs/flatten root units)
+                    (let [^{:tag (Map Integer String)} aliases (^:diamond HashMap.)
+                          ^{:tag (List Def)} defs (^:diamond ArrayList.)
+                          ^{:tag (Map Integer String)} protocols (^:diamond HashMap.)
+                          ^{:tag (Set Integer)} expansion (^:diamond HashSet.)]
+                      (CloiureBody/clearPlacements)
+                      (CloiureForms/scan units owner unit protocols expansion)
+                      (let [^{:tag (Map String Integer)} shaped (^:diamond HashMap.
+                                                                  (CloiureBody/placements))
+                            ^{:tag (Map String (TreeSet Integer))} shapedSeconds (^:diamond HashMap.
+                                                                                   (CloiureBody/seconds))
+                            ^{:tag (Set String)} shapedExact (^:diamond HashSet.
+                                                               (CloiureBody/exact))
+                            ^int/1 loadLines (if (nil? load)
+                                                 (new int/1 0)
+                                                 (CloiureWriter/rawLines load))
+                            ^:mutable ^int mark 0
+                            ^:mutable ^int markLine -1
+                            ^{:tag (Set String)} reached (^:diamond HashSet.)]
+                        (loop [^int index 0]
+                          (when (< index (.size units))
+                            (let [item (.get units index)]
+                              (CloiureNs/settle out mark markLine)
+                              (set! mark (.size out))
+                              (set! markLine (CloiureNs/itemLine units index loadLines))
+                              (CloiureBody/clearPlacements)
+                              (CloiureBody/clearSplits)
+                              (CloiureBody/available reached)
+                              (let [protocol (cast String (.get protocols (Integer/valueOf index)))]
+                                (cond
+                                  (some? protocol)
+                                    (let [proto (Top.)]
+                                      (set! (.-form proto) protocol)
+                                      (set! (.-places proto) shaped)
+                                      (set! (.-seconds proto) shapedSeconds)
+                                      (set! (.-exact proto) shapedExact)
+                                      (.add out proto)
+                                      (recur (unchecked-inc-int index)))
+                                  (.contains expansion (Integer/valueOf index))
+                                    (recur (unchecked-inc-int index))
+                                  (instance? Statement item)
+                                    (let [st (cast Statement item)]
+                                      (if (CloiureNs/skipStat st)
+                                          (recur (unchecked-inc-int index))
+                                          (let [top (Top.)]
+                                            (set!
+                                              (.-form top)
+                                              (when (some? body) (.renderStat body st)))
+                                            (set!
+                                              (.-reason top)
+                                              (when-not (some? (.-form top))
+                                                (if (nil? body)
+                                                    "no statement tree for load()"
+                                                    (.reason body))))
+                                            (.add out top)
+                                            (recur (unchecked-inc-int index)))))
+                                  :else
+                                    (let [raw (cast Exprent item)
+                                          ^:mutable ex (CloiureNs/strip raw)]
+                                      (when-instance [^AssignmentExprent as ex]
+                                        (when-instance [^VarExprent lv (.getLeft as)]
+                                          (let [held (CloiureNs/held
+                                                       (.getRight as)
+                                                       owner
+                                                       unit
+                                                       aliases)]
+                                            (when (some? held)
+                                              (.put aliases (Integer/valueOf (.getIndex lv)) held)
+                                              (continue (unchecked-inc-int index)))
+                                            (.remove aliases (Integer/valueOf (.getIndex lv)))
+                                            (set! ex (CloiureNs/strip (.getRight as))))))
+                                      (when-instance [^InvocationExprent inv ex]
+                                        (when (.equals
+                                                "cloiure/lang/Var"
+                                                (CloiureNames/canon (.getClassname inv)))
+                                          (when (some? (.getInstance inv))
+                                            (when (and
+                                                    (.equals "set" (.getName inv))
+                                                    (== (.size (.getLstParameters inv)) 1))
+                                              (.add out (CloiureNs/setForm body inv))
+                                              (continue (unchecked-inc-int index)))
+                                            (let [name (CloiureNs/held
+                                                         (.getInstance inv)
+                                                         owner
+                                                         unit
+                                                         aliases)]
+                                              (when (some? name)
+                                                (let [before (.size defs)]
+                                                  (CloiureNs/record
+                                                    defs
+                                                    name
+                                                    inv
+                                                    body
+                                                    macroReads
+                                                    loadLines
+                                                    (CloiureNames/dialect (.-path unit)))
+                                                  (when (> (.size defs) before)
+                                                    (let [top (Top.)]
+                                                      (set!
+                                                        (.-def top)
+                                                        (cast
+                                                          Def
+                                                          (.get
+                                                            defs
+                                                            (unchecked-subtract-int (.size defs) 1))))
+                                                      (.add reached (.-name (.-def top)))
+                                                      (.add out top)))
+                                                  (continue (unchecked-inc-int index))))))))
+                                      (if (CloiureNs/skipExprent ex unit)
+                                          (recur (unchecked-inc-int index))
+                                          (let [top (Top.)]
+                                            (set!
+                                              (.-form top)
+                                              (when (some? body) (.render body ex)))
+                                            (set!
+                                              (.-reason top)
+                                              (when-not (some? (.-form top))
+                                                (if (nil? body)
+                                                    "no statement tree for load()"
+                                                    (.reason body))))
+                                            (when (nil? (.-form top))
+                                              (set! (.-defs top) (CloiureNs/interns ex unit)))
+                                            (.add out top)
+                                            (recur (unchecked-inc-int index))))))))))
+                        (CloiureNs/settle out mark markLine)
+                        (CloiureBody/available nil)
+                        (CloiureForms/merge out)
+                        (loop [^int nulls (if (nil? load) 0 (CloiureNs/trailingNulls init load))]
+                          (when (> nulls 0)
+                            (let [comment (Top.)]
+                              (set! (.-form comment) "(comment)")
+                              (.add out comment)
+                              (recur (unchecked-dec-int nulls)))))
+                        (let [^{:tag (Set String)} seen (^:diamond HashSet.)]
+                          (loop [^int i (unchecked-subtract-int (.size defs) 1)]
+                            (when (>= i 0)
+                              (let [def (cast Def (.get defs i))]
+                                (if (and (some? (.-bound def)) (not (.add seen (.-bound def))))
+                                    (do (set! (.-bound def) nil) (recur (unchecked-dec-int i)))
+                                    (recur (unchecked-dec-int i))))))
+                          out))))))))))
+
+  (method ^:private ^:static trailingNulls ^int [^StructClass cl ^StructMethod mt]
+    (try (.expandData mt cl) (catch IOException var6 (return 0)))
+    (let [seq (.getInstructionSequence mt)]
+      (if (nil? seq)
+          0
+          (let [^:mutable ^int nulls 0
+                ^:mutable ^int last -1]
+            (for-each [^Instruction instr seq]
+              (when-not (== (.-opcode instr) 177)
+                (set! nulls (if (== (.-opcode instr) 1) (unchecked-add-int nulls 1) 0)))
+              (set! last (.-opcode instr)))
+            (if (== last 177) nulls 0)))))
+
+  (method ^:private ^:static settle ^void [^{:tag (List Top)} out ^int mark ^int line]
+    (when-not (>= mark (.size out))
+      (let [^{:tag (Map String Integer)} places (^:diamond HashMap. (CloiureBody/placements))
+            ^{:tag (Map String (TreeSet Integer))} seconds (^:diamond HashMap.
+                                                             (CloiureBody/seconds))
+            ^{:tag (Set String)} exact (^:diamond HashSet. (CloiureBody/exact))
+            ^{:tag (Set String)} splits (^:diamond HashSet. (CloiureBody/splits))
+            ^{:tag (Set String)} merges (^:diamond HashSet. (CloiureBody/merges))
+            ^{:tag (Map String String)} unbound (^:diamond HashMap. (CloiureBody/unbound))]
+        (loop [^int k mark]
+          (when (< k (.size out))
+            (let [top (cast Top (.get out k))]
+              (set! (.-line top) line)
+              (let [^int declared (if (or (nil? (.-def top)) (some? (.-bound (.-def top))))
+                                      0
+                                      (CloiureNs/declaredLine (.-metaPairs (.-def top))))]
+                (when (and (> declared 0) (or (<= line 0) (< declared line)))
+                  (set! (.-declared top) declared))
+                (if (nil? (.-places top))
+                    (do
+                      (set! (.-places top) places)
+                      (set! (.-seconds top) seconds)
+                      (set! (.-exact top) exact)
+                      (set! (.-splits top) splits)
+                      (set! (.-merges top) merges)
+                      (set! (.-unbound top) unbound)
+                      (recur (unchecked-inc-int k)))
+                    (recur (unchecked-inc-int k))))))))))
+
+  (method ^:private ^:static declaredLine ^int [^{:tag (List String/1)} pairs]
+    (if (nil? pairs)
+        0
+        (do
+          (for-each [^String/1 pair pairs]
+            (when (.equals ":line" (aget pair 0))
+              (let [^:mutable ^int line 0]
+                (loop [^int i 0]
+                  (when (< i (.length (aget pair 1)))
+                    (when-not (Character/isDigit (.charAt (aget pair 1) i)) (return 0))
+                    (set! line
+                          (unchecked-add-int (unchecked-multiply-int line 10)
+                                             (unchecked-subtract-int (.charAt (aget pair 1) i) \0)))
+                    (recur (unchecked-inc-int i))))
+                (return line))))
+          0)))
+
+  (method ^:static varPosition ^int/1 [^{:tag (List String/1)} pairs]
+    (when (some? pairs)
+      (let [^:mutable ^int line 0
+            ^:mutable ^int column 0]
+        (for-each [^String/1 pair pairs]
+          (cond
+            (.equals ":line" (aget pair 0)) (set! line (CloiureNs/digits (aget pair 1)))
+            (.equals ":column" (aget pair 0)) (set! column (CloiureNs/digits (aget pair 1)))))
+        (when (and (> line 0) (> column 0)) (new int/1 [line column])))))
+
+  (method ^:private ^:static digits ^int [^String text]
+    (let [^:mutable ^int out 0]
+      (loop [^int i 0]
+        (when (< i (.length text))
+          (when-not (Character/isDigit (.charAt text i)) (return 0))
+          (set! out
+                (unchecked-add-int (unchecked-multiply-int out 10)
+                                   (unchecked-subtract-int (.charAt text i) \0)))
+          (recur (unchecked-inc-int i))))
+      out))
+
+  (method ^:private ^:static itemLine ^int [^{:tag (List Object)} units ^int index ^int/1 raw]
+    (let [^:mutable line (CloiureNs/itemLine (.get units index) raw)]
+      (when (and (and (and (< line 0) (< (unchecked-add-int index 1) (.size units)))
+                      (CloiureNs/varCall (.get units index) "setMeta"))
+                 (CloiureNs/varCall (.get units (unchecked-add-int index 1)) "bindRoot"))
+        (set! line (CloiureNs/itemLine (.get units (unchecked-add-int index 1)) raw)))
+      line))
+
+  (method ^:private ^:static varCall ^boolean [item ^String name]
+    (if-instance [^Exprent ex item]
+      (if-instance [^InvocationExprent inv (CloiureNs/strip ex)]
+        (if (.equals name (.getName inv))
+            (if (.equals "cloiure/lang/Var" (CloiureNames/canon (.getClassname inv)))
+                (some? (.getInstance inv))
+                false)
+            false)
+        false)
+      false))
+
+  (method ^:private ^:static itemLine ^int [item ^int/1 raw]
+    (if (< (alength raw) 2)
+        -1
+        (let [range (BitSet.)]
+          (if-instance [^Statement st item]
+            (CloiureNs/collectRange st range)
+            (when-instance [^Exprent ex item] (.getBytecodeRange ex range)))
+          (let [first (.nextSetBit range 0)
+                last (unchecked-subtract-int (.length range) 1)]
+            (if (< first 0)
+                -1
+                (let [^:mutable at Integer/MAX_VALUE
+                      ^:mutable ^int line -1]
+                  (loop [^int i 0]
+                    (if (< (unchecked-add-int i 1) (alength raw))
+                        (if (and (and (and (>= (aget raw i) first) (<= (aget raw i) last))
+                                      (< (aget raw i) at))
+                                 (> (aget raw (unchecked-add-int i 1)) 0))
+                            (do
+                              (set! at (aget raw i))
+                              (set! line (aget raw (unchecked-add-int i 1)))
+                              (recur (unchecked-add-int i 2)))
+                            (recur (unchecked-add-int i 2)))
+                        nil))
+                  line))))))
+
+  (method ^:private ^:static collectRange ^void [^Statement st ^BitSet out]
+    (when (some? st)
+      (when (some? (.getExprents st))
+        (for-each [^Exprent e (.getExprents st)] (.getBytecodeRange e out)))
+      (for-each [^Exprent e (.getStatExprents st)] (.getBytecodeRange e out))
+      (for-each [^Statement c (.getStats st)] (CloiureNs/collectRange c out))))
+
+  (method ^:private ^:static flatten ^void [^Statement st ^{:tag (List Object)} out]
+    (when (some? st)
+      (cond
+        (some? (.getExprents st)) (.addAll out (.getExprents st))
+        (or (instance? RootStatement st) (instance? SequenceStatement st))
+          (for-each [^Statement child (.getStats st)] (CloiureNs/flatten child out))
+        :else (when-not (instance? DummyExitStatement st) (.add out st)))))
+
+  (method ^:private ^:static setForm ^Top [^CloiureBody body ^InvocationExprent inv]
+    (let [top (Top.)
+          ^:mutable ^String target (when (some? body) (.render body (.getInstance inv)))]
+      (when (and (some? target) (.startsWith target "#'"))
+        (set! target (.substring target 2))
+        (when (.startsWith (CloiureNames/canon target) "cloiure.core/")
+          (set! target (.substring target (.length "cloiure.core/")))))
+      (if (nil? target)
+          (do
+            (set! (.-reason top) (if (nil? body) "no statement tree for load()" (.reason body)))
+            top)
+          (let [value (.render body (cast Exprent (.get (.getLstParameters inv) 0)))]
+            (if (nil? value)
+                (do (set! (.-reason top) (.reason body)) top)
+                (do (set! (.-form top) (java-str "(set! " target " " value ")")) top))))))
+
+  (method ^:private ^:static skipStat ^boolean [^Statement st]
+    (let [locking (new boolean/1 1)]
+      (StatementIterator/iterate st
+                                 (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                                   (when-instance [^InvocationExprent inv ex]
+                                     (when (.equals
+                                             "cloiure/lang/LockingTransaction"
+                                             (CloiureNames/canon (.getClassname inv)))
+                                       (aset locking 0 true)))
+                                   0))
+      (aget locking 0)))
+
+  (method ^:private ^:static skipExprent ^boolean [^Exprent ex ^CloiureUnit unit]
+    (if (or (instance? ExitExprent ex) (instance? ConstExprent ex))
+        true
+        (if-instance [^InvocationExprent inv ex]
+          (if (or (.equals "in-ns" (CloiureNs/coreFn inv)) (CloiureNs/isStub inv))
+              true
+              (let [instance (CloiureNs/strip (.getInstance inv))]
+                (if (.equals "invoke" (.getName inv))
+                    (if-instance [^NewExprent ne instance]
+                      (if (some? (.-value (.getNewType ne)))
+                          (CloiureNs/isLoading (.-value (.getNewType ne)))
+                          false)
+                      false)
+                    false)))
+          false)))
+
+  (method ^:private ^:static isStub ^boolean [^InvocationExprent inv]
+    (if (and (.equals "setDynamic" (.getName inv)) (some? (.getInstance inv)))
+        (if-instance [^InvocationExprent inner (CloiureNs/strip (.getInstance inv))]
+          (CloiureNs/isStub inner)
+          (and (and (and (.isStatic inv) (.equals "intern" (.getName inv)))
+                    (.equals "cloiure/lang/Var" (CloiureNames/canon (.getClassname inv))))
+               (== (.size (.getLstParameters inv)) 2)))
+        (and (and (and (.isStatic inv) (.equals "intern" (.getName inv)))
+                  (.equals "cloiure/lang/Var" (CloiureNames/canon (.getClassname inv))))
+             (== (.size (.getLstParameters inv)) 2))))
+
+  (method ^:public ^:static referenced ^{:tag (Set String)} [^String owner ^CloiureUnit unit]
+    (let [^{:tag (Set String)} out (^:diamond LinkedHashSet.)]
+      (for-each [^StructClass cl (.-classes unit)]
+        (when (or (.equals (.-qualifiedName cl) owner)
+                  (.startsWith (.-qualifiedName cl) (java-str owner "$")))
+          (for-each [^Exprent value (.values (CloiureNs/constants (.-qualifiedName cl)))]
+            (let [v (CloiureNs/strip value)]
+              (when-instance [^InvocationExprent inv v]
+                (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname inv)))
+                  (when (.equals "var" (.getName inv))
+                    (when (== (.size (.getLstParameters inv)) 2)
+                      (let [ns (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 0)))
+                            name (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 1)))]
+                        (when (and (some? name) (.equals (.-namespace unit) ns)) (.add out name)))))))))))
+      out))
+
+  (method ^:public ^:static interned ^{:tag (Set String)} [^CloiureUnit unit]
+    (let [^{:tag (Set String)} out (^:diamond LinkedHashSet.)]
+      (for-each [^StructClass cl (.-classes unit)]
+        (for-each [^Exprent value (.values (CloiureNs/constants (.-qualifiedName cl)))]
+          (let [v (CloiureNs/strip value)]
+            (when-instance [^InvocationExprent inv v]
+              (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname inv)))
+                (when (.equals "var" (.getName inv))
+                  (when (== (.size (.getLstParameters inv)) 2)
+                    (let [ns (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 0)))
+                          name (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 1)))]
+                      (when (and (some? name) (.equals (.-namespace unit) ns)) (.add out name))))))))))
+      out))
+
+  (method ^:private ^:static held ^String [^Exprent e ^String owner ^CloiureUnit unit
+                                           ^{:tag (Map Integer String)} aliases]
+    (let [^:mutable v (CloiureNs/strip e)]
+      (when-instance [^AssignmentExprent as v] (set! v (CloiureNs/strip (.getRight as))))
+      (while (instance? InvocationExprent v)
+        (let [chained (cast InvocationExprent v)]
+          (if (and (and (and (.equals "cloiure/lang/Var"
+                                      (CloiureNames/canon (.getClassname chained)))
+                             (some? (.getInstance chained)))
+                        (some? (.getStringDescriptor chained)))
+                   (.endsWith (CloiureNames/canon (.getStringDescriptor chained))
+                              ")Lcloiure/lang/Var;"))
+              (set! v (CloiureNs/strip (.getInstance chained)))
+              (break))))
+      (if-instance [^VarExprent lv v]
+        (cast String (.get aliases (Integer/valueOf (.getIndex lv))))
+        (when-instance [^FieldExprent f v]
+          (when (.isStatic f) (when (.equals owner (.getClassname f)) (CloiureNs/varOf f unit)))))))
+
+  (method ^:private ^:static interns ^{:tag (List Def)} [^Exprent item ^CloiureUnit unit]
+    (let [v (CloiureNs/strip item)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (not (.equals "invoke" (.getName inv)))
+          (when (some? (.getInstance inv))
+            (let [target (CloiureNs/strip (.getInstance inv))]
+              (when-instance [^NewExprent ne target]
+                (when-not (not (== (.-arrayDim (.getNewType ne)) 0))
+                  (when (some? (.-value (.getNewType ne)))
+                    (let [owner (.-value (.getNewType ne))
+                          ^:mutable root (CloiureNs/root
+                                           owner
+                                           "invokeStatic"
+                                           "()Ljava/lang/Object;")]
+                      (when (nil? root)
+                        (set! root (CloiureNs/root owner "invoke" "()Ljava/lang/Object;")))
+                      (when (some? root)
+                        (let [holder (.getClass (DecompilerContext/getStructContext) owner)
+                              ^{:tag (Set String)} reads (if (nil? holder)
+                                                             ^Set (^:diamond HashSet.)
+                                                             (CloiureNs/macroVarReads
+                                                               holder
+                                                               "invokeStatic"
+                                                               "()Ljava/lang/Object;"))
+                              ^{:tag (List Def)} found (^:diamond ArrayList.)
+                              ^{:tag (Map Integer String)} aliases (^:diamond HashMap.)]
+                          (StatementIterator/iterate
+                            root
+                            (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                              (when-instance [^AssignmentExprent as ex]
+                                (when-instance [^VarExprent lv (.getLeft as)]
+                                  (let [alias (CloiureNs/held (.getRight as) owner unit aliases)]
+                                    (if (some? alias)
+                                        (.put aliases (Integer/valueOf (.getIndex lv)) alias)
+                                        (.remove aliases (Integer/valueOf (.getIndex lv)))))))
+                              (when-instance [^InvocationExprent call ex]
+                                (when (.equals "cloiure/lang/Var"
+                                               (CloiureNames/canon (.getClassname call)))
+                                  (when (some? (.getInstance call))
+                                    (let [name (CloiureNs/held
+                                                 (.getInstance call)
+                                                 owner
+                                                 unit
+                                                 aliases)]
+                                      (when (some? name)
+                                        (CloiureNs/record
+                                          found
+                                          name
+                                          call
+                                          nil
+                                          reads
+                                          (new int/1 0)
+                                          (CloiureNames/dialect (.-path unit))))))))
+                              0))
+                          (let [^{:tag (Map String Def)} last (^:diamond LinkedHashMap.)]
+                            (for-each [^Def def found]
+                              (when (or (some? (.-bound def))
+                                        (not (.containsKey last (.-name def))))
+                                (.put last (.-name def) def)))
+                            (when-not (.isEmpty last) ^List (^:diamond ArrayList. (.values last))))))))))))))))
+
+  (method ^:private ^:static record ^void [^{:tag (List Def)} out ^String name
+                                           ^InvocationExprent inv ^CloiureBody body
+                                           ^{:tag (Set String)} reads ^int/1 raw ^String dialect]
+    (let [^{:tag (List Exprent)} args (.getLstParameters inv)
+          ^Def last (when-not (.isEmpty out)
+                      (cast Def (.get out (unchecked-subtract-int (.size out) 1))))]
+      (switch (.getName inv)
+        "setMeta"
+          (let [def (Def. name)]
+            (set! (.-meta def)
+                  (when (== (.size args) 1) (CloiureNs/metaMap (cast Exprent (.get args 0)) body)))
+            (set!
+              (.-metaPairs def)
+              (when (== (.size args) 1) (CloiureNs/metaPairs (cast Exprent (.get args 0)) body)))
+            (set! (.-arglistsAt def)
+                  (when (== (.size args) 1) (CloiureNs/arglistsAt (cast Exprent (.get args 0)))))
+            (set! (.-attrsAt def)
+                  (if (== (.size args) 1) (CloiureNs/itemLine (.get args 0) raw) -1))
+            (set! (.-bareArglists def)
+                  (and (== (.size args) 1) (CloiureNs/arglistsBare (cast Exprent (.get args 0)))))
+            (when (and (.-bareArglists def) (some? (.-meta def)))
+              (let [bare (.indexOf (.-meta def) ":arglists '(")]
+                (when (>= bare 0)
+                  (set! (.-meta def)
+                        (java-str (.substring (.-meta def) 0 (unchecked-add-int bare 11))
+                                  "#=("
+                                  dialect
+                                  ".core/list "
+                                  (.substring (.-meta def) (unchecked-add-int bare 12)))))))
+            (when (and (some? (.-meta def)) (CloiureNs/docLast (.-metaPairs def)))
+              (let [spot (.lastIndexOf (.-meta def) " :doc ")]
+                (when (and (> spot 0) (.endsWith (.-meta def) "}"))
+                  (set! (.-docTail def)
+                        (.substring (.-meta def)
+                                    (unchecked-add-int spot 6)
+                                    (unchecked-subtract-int (.length (.-meta def)) 1)))
+                  (set! (.-meta def) (java-str (.substring (.-meta def) 0 spot) "}")))))
+            (set! (.-pinText def) (^:diamond ArrayList.))
+            (set! (.-pinAt def) (^:diamond ArrayList.))
+            (when (== (.size args) 1)
+              (CloiureNs/metaPins (cast Exprent (.get args 0)) (.-pinText def) (.-pinAt def)))
+            (let [^Object/1 pin (when (== (.size args) 1)
+                                  (CloiureNs/argPin (cast Exprent (.get args 0))))]
+              (set! (.-argPin def)
+                    (when (some? pin)
+                      (new int/1 [(cast Integer (aget pin 1)) (cast Integer (aget pin 2))])))
+              (set! (.-argPinText def) (when (some? pin) (cast String (aget pin 0))))
+              (.add out def)))
+        "bindRoot"
+          (when (and (and (some? last) (.equals (.-name last) name)) (== (.size args) 1))
+            (set! (.-bound last) (CloiureNs/bound (cast Exprent (.get args 0))))
+            (set! (.-valueAt last) (CloiureNs/itemLine (.get args 0) raw))
+            (set! (.-staticField last)
+                  (if-instance [^FieldExprent fe (CloiureNs/strip (cast Exprent (.get args 0)))]
+                    (.isStatic fe)
+                    false))
+            (when (some? body)
+              (set! (.-value last) (.render body (cast Exprent (.get args 0))))
+              (set! (.-reason last) (when-not (some? (.-value last)) (.reason body)))
+              (set! (.-places last) (^:diamond HashMap. (CloiureBody/placements)))
+              (set! (.-seconds last) (^:diamond HashMap. (CloiureBody/seconds)))
+              (set! (.-exact last) (^:diamond HashSet. (CloiureBody/exact)))
+              (set! (.-splits last) (^:diamond HashSet. (CloiureBody/splits)))
+              (set! (.-merges last) (^:diamond HashSet. (CloiureBody/merges)))
+              (set! (.-unbound last) (^:diamond HashMap. (CloiureBody/unbound)))))
+        "setMacro"
+          (when (and (some? last) (.equals (.-name last) name))
+            (set! (.-macro last) true)
+            (set! (.-varRead last) (.contains reads (CloiureNs/fieldOf (.getInstance inv))))
+            (set! (.-tailAt last) (CloiureNs/itemLine inv raw))))))
+
+  (method ^:static metaPairs ^{:tag (List String/1)} [^Exprent e ^CloiureBody body]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (and (not (.equals "map" (.getName inv)))
+                       (not (.equals "mapUniqueKeys" (.getName inv))))
+          (when-not (.isEmpty (.getLstParameters inv))
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (when-not (or (nil? items) (not (== (unchecked-remainder-int (.size items) 2) 0)))
+                (let [^{:tag (List String/1)} out (^:diamond ArrayList.)]
+                  (loop [^int i 0]
+                    (when (< (unchecked-add-int i 1) (.size items))
+                      (let [key (CloiureNs/render (cast Exprent (.get items i)) 0)
+                            value (CloiureNs/metaValue
+                                    (cast Exprent (.get items (unchecked-add-int i 1)))
+                                    body)]
+                        (if (and (some? key) (some? value))
+                            (do
+                              (.add out (new String/1 [key value]))
+                              (recur (unchecked-add-int i 2)))
+                            (recur (unchecked-add-int i 2))))))
+                  out))))))))
+
+  (method ^:static arglistsAt ^int/1 [^Exprent e]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (and (not (.equals "map" (.getName inv)))
+                       (not (.equals "mapUniqueKeys" (.getName inv))))
+          (when-not (.isEmpty (.getLstParameters inv))
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (when-not (or (nil? items) (not (== (unchecked-remainder-int (.size items) 2) 0)))
+                (loop [^int i 0]
+                  (if (< (unchecked-add-int i 1) (.size items))
+                      (if (.equals ":arglists" (CloiureNs/render (cast Exprent (.get items i)) 0))
+                          (let [value (CloiureNs/resolve
+                                        (CloiureNs/strip
+                                          (cast Exprent (.get items (unchecked-add-int i 1))))
+                                        0)]
+                            (if-instance [^InvocationExprent meta value]
+                              (if (.equals "withMeta" (.getName meta))
+                                  (if (== (.size (.getLstParameters meta)) 1)
+                                      (let [line (CloiureNs/position
+                                                   (cast Exprent (.get (.getLstParameters meta) 0))
+                                                   ":line ")
+                                            column (CloiureNs/position
+                                                     (cast
+                                                       Exprent
+                                                       (.get (.getLstParameters meta) 0))
+                                                     ":column ")]
+                                        (if (and (> line 0) (> column 1))
+                                            (return (new int/1 [line column]))
+                                            (recur (unchecked-add-int i 2))))
+                                      (recur (unchecked-add-int i 2)))
+                                  (recur (unchecked-add-int i 2)))
+                              (recur (unchecked-add-int i 2))))
+                          (recur (unchecked-add-int i 2)))
+                      nil))
+                nil)))))))
+
+  (method ^:static arglistsBare ^boolean [^Exprent e]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (if-instance [^InvocationExprent inv v]
+        (cond
+          (and (not (.equals "map" (.getName inv))) (not (.equals "mapUniqueKeys" (.getName inv))))
+            false
+          (.isEmpty (.getLstParameters inv)) false
+          :else
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (if (or (nil? items) (not (== (unchecked-remainder-int (.size items) 2) 0)))
+                  false
+                  (do
+                    (loop [^int i 0]
+                      (if (< (unchecked-add-int i 1) (.size items))
+                          (if (.equals ":arglists"
+                                       (CloiureNs/render (cast Exprent (.get items i)) 0))
+                              (let [value (CloiureNs/resolve
+                                            (CloiureNs/strip
+                                              (cast Exprent (.get items (unchecked-add-int i 1))))
+                                            0)]
+                                (return (not (if-instance [^InvocationExprent meta value]
+                                               (.equals "withMeta" (.getName meta))
+                                               false))))
+                              (recur (unchecked-add-int i 2)))
+                          nil))
+                    false))))
+        false)))
+
+  (method ^:private ^:static docLast ^boolean [^{:tag (List String/1)} pairs]
+    (if (nil? pairs)
+        false
+        (let [^:mutable ^int file -1
+              ^:mutable ^int doc -1]
+          (loop [^int i 0]
+            (when (< i (.size pairs))
+              (cond
+                (.equals ":file" (aget (cast String/1 (.get pairs i)) 0))
+                  (do (set! file i) (recur (unchecked-inc-int i)))
+                (.equals ":doc" (aget (cast String/1 (.get pairs i)) 0))
+                  (do (set! doc i) (recur (unchecked-inc-int i)))
+                :else (recur (unchecked-inc-int i)))))
+          (and (>= file 0) (> doc file)))))
+
+  (method ^:static inlineReads ^{:tag (Set String)} [^CloiureUnit unit]
+    (let [^{:tag (Set String)} out (^:diamond HashSet.)
+          cl (CloiureNs/initOf unit)]
+      (if (nil? cl)
+          out
+          (let [^:mutable ^StructMethod mt nil]
+            (for-each [^StructMethod candidate (.getMethods cl)]
+              (when (and (.equals "load" (.getName candidate))
+                         (.equals "()V" (.getDescriptor candidate)))
+                (set! mt candidate)))
+            (if (nil? mt)
+                out
+                (let [^:mutable seq (.getInstructionSequence mt)]
+                  (when (nil? seq)
+                    (try (.expandData mt cl) (catch IOException var9 (return out)))
+                    (set! seq (.getInstructionSequence mt)))
+                  (if (nil? seq)
+                      out
+                      (do
+                        (loop [^int i 1]
+                          (if (< i (.length seq))
+                              (if (and (== (.-opcode (.getInstr seq i)) 178)
+                                       (== (.-opcode (.getInstr seq (unchecked-subtract-int i 1)))
+                                           185))
+                                  (let [link (.getLinkConstant
+                                               (.getPool cl)
+                                               (.operand (.getInstr seq i) 0))]
+                                    (if (and (some? link)
+                                             (.equals "Lcloiure/lang/Var;" (.-descriptor link)))
+                                        (let [held (CloiureNs/strip
+                                                     (CloiureNs/constant
+                                                       (.-qualifiedName cl)
+                                                       (.-elementname link)))]
+                                          (if-instance [^InvocationExprent call held]
+                                            (if (.equals "var" (.getName call))
+                                                (if (== (.size (.getLstParameters call)) 2)
+                                                    (let [named (CloiureNs/string
+                                                                  (cast
+                                                                    Exprent
+                                                                    (.get
+                                                                      (.getLstParameters call)
+                                                                      1)))]
+                                                      (if (some? named)
+                                                          (do
+                                                            (.add out named)
+                                                            (recur (unchecked-inc-int i)))
+                                                          (recur (unchecked-inc-int i))))
+                                                    (recur (unchecked-inc-int i)))
+                                                (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i))))
+                                        (recur (unchecked-inc-int i))))
+                                  (recur (unchecked-inc-int i)))
+                              nil))
+                        out))))))))
+
+  (method ^:static metaPins ^void [^Exprent e ^{:tag (List String)} texts ^{:tag (List int/1)} spots]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when (or (.equals "map" (.getName inv)) (.equals "mapUniqueKeys" (.getName inv)))
+          (when-not (.isEmpty (.getLstParameters inv))
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (when (and (some? items) (== (unchecked-remainder-int (.size items) 2) 0))
+                (loop [^int i 0]
+                  (when (< (unchecked-add-int i 1) (.size items))
+                    (let [key (CloiureNs/render (cast Exprent (.get items i)) 0)]
+                      (if (and (some? key) (not (.contains POSITION key)))
+                          (let [^{:tag (List Object/1)} found (^:diamond ArrayList.)]
+                            (CloiureNs/pins
+                              (CloiureNs/resolve
+                                (CloiureNs/strip
+                                  (cast Exprent (.get items (unchecked-add-int i 1))))
+                                0)
+                              found
+                              0)
+                            (for-each [^Object/1 one found]
+                              (.add texts (cast String (aget one 0)))
+                              (.add spots
+                                    (new int/1
+                                         [(cast Integer (aget one 1)) (cast Integer (aget one 2))])))
+                            (recur (unchecked-add-int i 2)))
+                          (recur (unchecked-add-int i 2)))))))))))))
+
+  (method ^:static argPin ^Object/1 [^Exprent e]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (and (not (.equals "map" (.getName inv)))
+                       (not (.equals "mapUniqueKeys" (.getName inv))))
+          (when-not (.isEmpty (.getLstParameters inv))
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (when-not (or (nil? items) (not (== (unchecked-remainder-int (.size items) 2) 0)))
+                (loop [^int i 0]
+                  (if (< (unchecked-add-int i 1) (.size items))
+                      (if (.equals ":arglists" (CloiureNs/render (cast Exprent (.get items i)) 0))
+                          (let [^{:tag (List Object/1)} found (^:diamond ArrayList.)]
+                            (CloiureNs/pins
+                              (CloiureNs/resolve
+                                (CloiureNs/strip
+                                  (cast Exprent (.get items (unchecked-add-int i 1))))
+                                0)
+                              found
+                              0)
+                            (return (when (== (.size found) 1) (cast Object/1 (.get found 0)))))
+                          (recur (unchecked-add-int i 2)))
+                      nil))
+                nil)))))))
+
+  (method ^:private ^:static pins ^void [^Exprent e ^{:tag (List Object/1)} out ^int depth]
+    (when (and (some? e) (<= depth 24))
+      (when-instance [^InvocationExprent inv e]
+        (when (.equals "withMeta" (.getName inv))
+          (when (== (.size (.getLstParameters inv)) 1)
+            (when (some? (.getInstance inv))
+              (let [line (CloiureNs/position (cast Exprent (.get (.getLstParameters inv) 0))
+                                             ":line ")
+                    column (CloiureNs/position (cast Exprent (.get (.getLstParameters inv) 0))
+                                               ":column ")
+                    ^String text (when (and (> line 0) (> column 0))
+                                   (CloiureNs/render (.getInstance inv) 0))]
+                (when (and (and (some? text) (not (.isEmpty text))) (== (.charAt text 0) \())
+                  (.add out (new Object/1 [text (Integer/valueOf line) (Integer/valueOf column)]))))))))
+      (for-each [^Exprent kid (.getAllExprents e)]
+        (CloiureNs/pins kid out (unchecked-add-int depth 1)))))
+
+  (method ^:private ^:static metaValue ^String [^Exprent e ^CloiureBody body]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname inv)))
+          (when (or (.equals "classForName" (.getName inv))
+                    (.equals "classForNameNonLoading" (.getName inv)))
+            (when (== (.size (.getLstParameters inv)) 1)
+              (let [cls (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 0)))]
+                (when (some? cls) (return cls)))))))
+      (let [text (CloiureNs/render e 0)]
+        (cond
+          (some? text) (if (CloiureBody/literalData text) text (java-str "'" text))
+          (some? body)
+            (let [out (.render body e)]
+              (when (some? out)
+                (let [sugared (CloiureSugar/backquote out)] (if (some? sugared) sugared out))))))))
+
+  (method ^:private ^:static tagMeta ^String [^Exprent e]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (and (not (.equals "map" (.getName inv)))
+                       (not (.equals "mapUniqueKeys" (.getName inv))))
+          (when-not (.isEmpty (.getLstParameters inv))
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (when-not (or (nil? items) (not (== (unchecked-remainder-int (.size items) 2) 0)))
+                (let [^:mutable ^String tag nil]
+                  (loop [^int i 0]
+                    (when (< (unchecked-add-int i 1) (.size items))
+                      (let [key (CloiureNs/render (cast Exprent (.get items i)) 0)]
+                        (when (nil? key) (return nil))
+                        (if (not (.contains POSITION key))
+                            (do
+                              (when (or (not (.equals ":tag" key)) (some? tag)) (return nil))
+                              (set! tag
+                                    (CloiureNs/render
+                                      (cast Exprent (.get items (unchecked-add-int i 1)))
+                                      0))
+                              (if (nil? tag) (return nil) (recur (unchecked-add-int i 2))))
+                            (recur (unchecked-add-int i 2))))))
+                  tag))))))))
+
+  (method ^:static metaMap ^String [^Exprent e] (CloiureNs/metaMap e nil))
+
+  (method ^:static metaMap ^String [^Exprent e ^CloiureBody body]
+    (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (and (not (.equals "map" (.getName inv)))
+                       (not (.equals "mapUniqueKeys" (.getName inv))))
+          (when-not (.isEmpty (.getLstParameters inv))
+            (let [^{:tag (List Exprent)} items (CloiureNs/varargs (.getLstParameters inv) 0)]
+              (when-not (or (nil? items) (not (== (unchecked-remainder-int (.size items) 2) 0)))
+                (let [sb (StringBuilder. "{")]
+                  (loop [^int i 0]
+                    (when (< (unchecked-add-int i 1) (.size items))
+                      (let [key (CloiureNs/render (cast Exprent (.get items i)) 0)
+                            value (CloiureNs/metaValue
+                                    (cast Exprent (.get items (unchecked-add-int i 1)))
+                                    body)]
+                        (if (or (or (nil? key) (nil? value)) (.contains POSITION key))
+                            (recur (unchecked-add-int i 2))
+                            (do
+                              (when (> (.length sb) 1) (.append sb \space))
+                              (.append (.append (.append sb key) \space) value)
+                              (recur (unchecked-add-int i 2)))))))
+                  (when-not (== (.length sb) 1) (.toString (.append sb \})))))))))))
+
+  (method ^:private ^:static bound ^String [^Exprent e]
+    (let [v (CloiureNs/strip e)]
+      (when-instance [^NewExprent ne v]
+        (when (== (.-arrayDim (.getNewType ne)) 0) (.-value (.getNewType ne))))))
+
+  (method ^:private ^:static fieldOf ^String [^Exprent e]
+    (let [v (CloiureNs/strip e)]
+      (when-instance [^FieldExprent f v] (when (.isStatic f) (.getName f)))))
+
+  (method ^:private ^:static varOf ^String [^FieldExprent f ^CloiureUnit unit]
+    (let [value (CloiureNs/resolve f 0)]
+      (when-instance [^InvocationExprent inv value]
+        (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname inv)))
+          (when (.equals "var" (.getName inv))
+            (when (== (.size (.getLstParameters inv)) 2)
+              (let [ns (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 0)))
+                    name (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 1)))]
+                (when (.equals (.-namespace unit) ns) name))))))))
+
+  (method ^:public ^:static excluded ^{:tag (Set String)} [^CloiureUnit unit]
+    (let [^{:tag (Set String)} out (^:diamond HashSet.)
+          loading (CloiureNs/loadingClass unit)]
+      (if (nil? loading)
+          out
+          (do
+            (StatementIterator/iterate
+              (CloiureNs/root loading "invoke" "()Ljava/lang/Object;")
+              (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                (when-instance [^InvocationExprent inv ex]
+                  (when (.equals "refer" (CloiureNs/coreFn inv))
+                    (let [^{:tag (List Exprent)} args (CloiureNs/tail inv 1)]
+                      (when (some? args)
+                        (loop [^int i 0]
+                          (when (< (unchecked-add-int i 1) (.size args))
+                            (let [key (CloiureNs/render (cast Exprent (.get args i)) 0)
+                                  value (CloiureNs/render
+                                          (cast Exprent (.get args (unchecked-add-int i 1)))
+                                          0)]
+                              (when (.equals ":only" key) (.add out "*"))
+                              (if (and (and (or (or (.equals ":exclude" key) (.equals ":only" key))
+                                                (.equals ":rename" key))
+                                            (some? value))
+                                       (> (.length value) 2))
+                                  (do
+                                    (for-each [^String name (.split
+                                                              (.substring
+                                                                value
+                                                                1
+                                                                (unchecked-subtract-int
+                                                                  (.length value)
+                                                                  1))
+                                                              " ")]
+                                      (when-not (.isEmpty name) (.add out name)))
+                                    (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i))))))))))
+                0))
+            out))))
+
+  (method ^:private ^:static loadingClass ^String [^CloiureUnit unit]
+    (let [^:mutable ^StructClass init nil]
+      (for-each [^StructClass cl (.-classes unit)]
+        (when (.endsWith (.-qualifiedName cl) "__init") (set! init cl)))
+      (when (some? init)
+        (let [loading (new String/1 1)]
+          (StatementIterator/iterate (CloiureNs/root (.-qualifiedName init) "load" "()V")
+                                     (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                                       (when-instance [^NewExprent ne ex]
+                                         (when (== (.-arrayDim (.getNewType ne)) 0)
+                                           (when (some? (.-value (.getNewType ne)))
+                                             (when (CloiureNs/isLoading (.-value (.getNewType ne)))
+                                               (aset loading 0 (.-value (.getNewType ne)))))))
+                                       0))
+          (aget loading 0)))))
+
+  (method ^:private ^:static isLoading ^boolean [^String name]
+    (and (not (== (.indexOf name "$loading__") -1)) (not (== (.indexOf name "__auto____") -1))))
+
+  (method ^:private ^:static clauses ^{:tag (List String)} [^String loading
+                                                            ^{:tag (List Integer)} lines
+                                                            ^int/1 indent]
+    (let [^{:tag (List String)} out (^:diamond ArrayList.)]
+      (if (nil? loading)
+          out
+          (let [^{:tag (List Integer)} pending (^:diamond ArrayList.)
+                ^{:tag (List String)} imports (^:diamond ArrayList.)]
+            (StatementIterator/iterate
+              (CloiureNs/root loading "invoke" "()Ljava/lang/Object;")
+              (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                (if-instance [^InvocationExprent inv ex]
+                  (if (and (and (.equals "importClass" (.getName inv))
+                                (.equals "cloiure/lang/Namespace"
+                                         (CloiureNames/canon (.getClassname inv))))
+                           (== (.size (.getLstParameters inv)) 1))
+                      (let [cls (CloiureNs/imported (cast Exprent (.get (.getLstParameters inv) 0)))]
+                        (when (some? cls)
+                          (when (.isEmpty imports) (.add pending (Integer/valueOf 0)))
+                          (.add imports cls))
+                        0)
+                      (let [fn (CloiureNs/coreFn inv)]
+                        (if (nil? fn)
+                            0
+                            (do
+                              (CloiureNs/flush imports out pending)
+                              (let [^{:tag (List Exprent)} args (CloiureNs/tail
+                                                                  inv
+                                                                  (if (.equals "refer" fn) 1 0))]
+                                (if (nil? args)
+                                    0
+                                    (let [^{:tag (List String)} rendered (^:diamond ArrayList.)]
+                                      (for-each [^Exprent a args]
+                                        (let [text (CloiureNs/render a 0)]
+                                          (when (nil? text) (return 0))
+                                          (.add rendered text)))
+                                      (let [before (.size out)]
+                                        (if (.equals "refer" fn)
+                                            (when-not (.isEmpty rendered)
+                                              (.add
+                                                out
+                                                (CloiureNs/clause
+                                                  (java-str
+                                                    ":refer-"
+                                                    (CloiureNames/dialect loading))
+                                                  rendered))
+                                              (.add
+                                                pending
+                                                (Integer/valueOf (CloiureNs/metaLine args))))
+                                            (when (and
+                                                    (or
+                                                      (or (.equals "require" fn) (.equals "use" fn))
+                                                      (.equals "load" fn))
+                                                    (not (.isEmpty rendered)))
+                                              (.add
+                                                out
+                                                (CloiureNs/clause (java-str ":" fn) rendered))
+                                              (.add
+                                                pending
+                                                (Integer/valueOf (CloiureNs/metaLine args)))))
+                                        (when (and (< (aget indent 0) 0) (> (.size out) before))
+                                          (aset indent
+                                                0
+                                                (CloiureNs/clauseIndent
+                                                  args
+                                                  (cast
+                                                    String
+                                                    (.get
+                                                      out
+                                                      (unchecked-subtract-int (.size out) 1))))))
+                                        0))))))))
+                  0)))
+            (CloiureNs/flush imports out pending)
+            (when (some? lines)
+              (loop [^int i 0]
+                (when (< i (.size out))
+                  (.add lines
+                        ^Integer (if (< i (.size pending))
+                                     (cast Integer (.get pending i))
+                                     (Integer/valueOf 0)))
+                  (recur (unchecked-inc-int i)))))
+            out))))
+
+  (method ^:private ^:static flush ^void [^{:tag (List String)} imports ^{:tag (List String)} out
+                                          ^{:tag (List Integer)} pending]
+    (when-not (.isEmpty imports) (.add out (CloiureNs/clause ":import" imports)) (.clear imports)))
+
+  (method ^:private ^:static metaLine ^int [^{:tag (List Exprent)} args]
+    (let [^:mutable ^int best 0]
+      (for-each [^Exprent a args] (set! best (CloiureNs/metaLine a 0 best)))
+      best))
+
+  (method ^:private ^:static metaLine ^int [^Exprent e ^int depth ^:mutable ^int best]
+    (if (> depth 8)
+        best
+        (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+          (when-instance [^InvocationExprent inv v]
+            (when (.equals "withMeta" (.getName inv))
+              (when (== (.size (.getLstParameters inv)) 1)
+                (let [at (CloiureNs/position (cast Exprent (.get (.getLstParameters inv) 0))
+                                             ":line ")]
+                  (when (and (> at 0) (or (== best 0) (< at best))) (set! best at))))))
+          (for-each [^Exprent sub (.getAllExprents v)]
+            (set! best (CloiureNs/metaLine sub (unchecked-add-int depth 1) best)))
+          best)))
+
+  (method ^:private ^:static clauseIndent ^int [^{:tag (List Exprent)} args ^String clause]
+    (for-each [^Exprent a args]
+      (let [indent (CloiureNs/clauseIndent a 0 clause)] (when (>= indent 0) (return indent))))
+    -1)
+
+  (method ^:private ^:static clauseIndent ^int [^Exprent e ^int depth ^String clause]
+    (if (> depth 8)
+        -1
+        (let [v (CloiureNs/resolve (CloiureNs/strip e) 0)]
+          (when-instance [^InvocationExprent inv v]
+            (when (.equals "withMeta" (.getName inv))
+              (when (== (.size (.getLstParameters inv)) 1)
+                (let [column (CloiureNs/position
+                               (cast Exprent (.get (.getLstParameters inv) 0))
+                               ":column ")
+                      inner (CloiureNs/render (.getInstance inv) 1)
+                      ^int offset (if (nil? inner) -1 (.indexOf clause inner))]
+                  (when (and (and (> column 0) (>= offset 0)) (> column offset))
+                    (return (unchecked-subtract-int (unchecked-subtract-int column 1) offset)))))))
+          (for-each [^Exprent sub (.getAllExprents v)]
+            (let [indent (CloiureNs/clauseIndent sub (unchecked-add-int depth 1) clause)]
+              (when (>= indent 0) (return indent))))
+          -1)))
+
+  (method ^:private ^:static position ^int [^Exprent meta ^String key]
+    (let [text (CloiureNs/render meta 0)]
+      (if (nil? text)
+          0
+          (let [at (.indexOf text key)]
+            (if (< at 0)
+                0
+                (let [^:mutable ^int line 0]
+                  (loop [^int i (unchecked-add-int at (.length key))]
+                    (when (and (< i (.length text)) (Character/isDigit (.charAt text i)))
+                      (set! line
+                            (unchecked-add-int (unchecked-multiply-int line 10)
+                                               (unchecked-subtract-int (.charAt text i) \0)))
+                      (recur (unchecked-inc-int i))))
+                  line))))))
+
+  (method ^:private ^:static clause ^String [^String head ^{:tag (List String)} items]
+    (let [sb (.append (StringBuilder. "(") head)]
+      (for-each [^String item items] (.append (.append sb \space) item))
+      (.toString (.append sb \)))))
+
+  (method ^:private ^:static imported ^String [^Exprent e]
+    (let [v (CloiureNs/strip e)]
+      (when-instance [^InvocationExprent inv v]
+        (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname inv)))
+          (when (or (.equals "classForNameNonLoading" (.getName inv))
+                    (.equals "classForName" (.getName inv)))
+            (when (== (.size (.getLstParameters inv)) 1)
+              (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 0)))))))))
+
+  (method ^:static coreFn ^String [^InvocationExprent inv]
+    (if (and (.equals "invokeStatic" (.getName inv))
+             (.startsWith (CloiureNames/canon (.getClassname inv)) "cloiure/core$"))
+        (let [segment (.substring (.getClassname inv) (.length "cloiure/core$"))]
+          (when (== (.indexOf segment "$") -1) (CloiureNames/demunge segment (Map/of))))
+        (when-not (not (.equals "invoke" (.getName inv)))
+          (let [instance (CloiureNs/strip (.getInstance inv))]
+            (when-instance [^InvocationExprent root instance]
+              (when-not (not (.equals "getRawRoot" (.getName root)))
+                (let [value (CloiureNs/resolve (CloiureNs/strip (.getInstance root)) 0)]
+                  (when-instance [^InvocationExprent var value]
+                    (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname var)))
+                      (when (.equals "var" (.getName var))
+                        (when (== (.size (.getLstParameters var)) 2)
+                          (when (.equals "cloiure.core"
+                                         (CloiureNames/canon
+                                           (CloiureNs/string
+                                             (cast Exprent (.get (.getLstParameters var) 0)))))
+                            (CloiureNs/string (cast Exprent (.get (.getLstParameters var) 1)))))))))))))))
+
+  (method ^:private ^:static tail ^{:tag (List Exprent)} [^InvocationExprent inv ^int from]
+    (let [^{:tag (List Exprent)} args (.getLstParameters inv)]
+      (when-not (< (.size args) from)
+        (if (not (.equals "invokeStatic" (.getName inv)))
+            (.subList args from (.size args))
+            (when-not (not (== (.size args) (unchecked-add-int from 1)))
+              (let [seq (CloiureNs/resolve (CloiureNs/strip (cast Exprent (.get args from))) 0)]
+                (if-instance [^ConstExprent c seq]
+                  (if (nil? (.getValue c))
+                      (List/of)
+                      (when-instance [^InvocationExprent inner seq]
+                        (when (.equals "cloiure/lang/ArraySeq"
+                                       (CloiureNames/canon (.getClassname inner)))
+                          (when (.equals "create" (.getName inner))
+                            (CloiureNs/varargs (.getLstParameters inner) 0)))))
+                  (when-instance [^InvocationExprent inner seq]
+                    (when (.equals "cloiure/lang/ArraySeq"
+                                   (CloiureNames/canon (.getClassname inner)))
+                      (when (.equals "create" (.getName inner))
+                        (CloiureNs/varargs (.getLstParameters inner) 0)))))))))))
+
+  (method ^:static render ^String [^Exprent e ^int depth]
+    (when-not (> depth 8)
+      (let [v (CloiureNs/resolve (CloiureNs/strip e) depth)]
+        (if-instance [^ConstExprent c v]
+          (let [value (.getValue c)]
+            (if (nil? value)
+                "nil"
+                (if-instance [^String s value]
+                  (CloiureBody/quote s)
+                  (cond
+                    (instance? Boolean value) (.toString value)
+                    (or (or (or (instance? Integer value) (instance? Long value))
+                            (instance? Double value))
+                        (instance? Float value))
+                      (.toString value)))))
+          (if-instance [^FieldExprent f v]
+            (if (.isStatic f)
+                (let [simple (CloiureNs/simple (.getClassname f))]
+                  (cond
+                    (.equals "java/lang/Boolean" (.getClassname f))
+                      (cond
+                        (.equals "TRUE" (.getName f)) "true"
+                        (.equals "FALSE" (.getName f)) "false")
+                    (and (.equals "PersistentList" simple) (.equals "EMPTY" (.getName f))) "()"
+                    (and (.equals "PersistentVector" simple) (.equals "EMPTY" (.getName f))) "[]"))
+                (when-instance [^InvocationExprent inv v]
+                  (let [simple (CloiureNs/simple (.getClassname inv))
+                        name (.getName inv)
+                        ^{:tag (List Exprent)} args (.getLstParameters inv)]
+                    (cond
+                      (and (.equals "withMeta" name) (== (.size args) 1))
+                        (let [inner (CloiureNs/render
+                                      (.getInstance inv)
+                                      (unchecked-add-int depth 1))
+                              tag (CloiureNs/tagMeta (cast Exprent (.get args 0)))]
+                          (if (or (nil? inner) (nil? tag)) inner (java-str "^" tag " " inner)))
+                      (and (.equals "valueOf" name) (== (.size args) 1))
+                        (CloiureNs/render (cast Exprent (.get args 0)) (unchecked-add-int depth 1))
+                      (and (.equals "Symbol" simple) (.equals "intern" name))
+                        (if (== (.size args) 1)
+                            (CloiureNs/string (cast Exprent (.get args 0)))
+                            (when-not (not (== (.size args) 2))
+                              (let [ns (CloiureNs/string (cast Exprent (.get args 0)))
+                                    sym (CloiureNs/string (cast Exprent (.get args 1)))]
+                                (when (some? sym) (if (nil? ns) sym (java-str ns "/" sym))))))
+                      (and (and (.equals "RT" simple) (.equals "keyword" name)) (== (.size args) 2))
+                        (let [ns (CloiureNs/string (cast Exprent (.get args 0)))
+                              sym (CloiureNs/string (cast Exprent (.get args 1)))]
+                          (when (some? sym)
+                            (if (nil? ns) (java-str ":" sym) (java-str ":" ns "/" sym))))
+                      (and (and (or (or (.equals "RT" simple) (.equals "PersistentArrayMap" simple))
+                                    (.equals "PersistentHashMap" simple))
+                                (or (or (or (.equals "map" name) (.equals "mapUniqueKeys" name))
+                                        (.equals "createAsIfByAssoc" name))
+                                    (.equals "createWithCheck" name)))
+                           (not (.isEmpty args)))
+                        (CloiureNs/join (CloiureNs/varargs args depth) depth "{" "}")
+                      (and (and (or (.equals "RT" simple) (.equals "LazilyPersistentVector" simple))
+                                (or (.equals "vector" name) (.equals "createOwning" name)))
+                           (not (.isEmpty args)))
+                        (CloiureNs/join (CloiureNs/varargs args depth) depth "[" "]")
+                      (and (.equals "Tuple" simple) (.equals "create" name))
+                        (CloiureNs/join args depth "[" "]")
+                      (and (and (.equals "PersistentList" simple) (.equals "create" name))
+                           (== (.size args) 1))
+                        (CloiureNs/join (CloiureNs/elements (cast Exprent (.get args 0)) depth)
+                                        depth
+                                        "("
+                                        ")")
+                      (and (and (or (.equals "RT" simple) (.equals "PersistentHashSet" simple))
+                                (or (.equals "set" name) (.equals "createWithCheck" name)))
+                           (not (.isEmpty args)))
+                        (CloiureNs/join (CloiureNs/varargs args depth) depth "#{" "}")))))
+            (when-instance [^InvocationExprent inv v]
+              (let [simple (CloiureNs/simple (.getClassname inv))
+                    name (.getName inv)
+                    ^{:tag (List Exprent)} args (.getLstParameters inv)]
+                (cond
+                  (and (.equals "withMeta" name) (== (.size args) 1))
+                    (let [inner (CloiureNs/render (.getInstance inv) (unchecked-add-int depth 1))
+                          tag (CloiureNs/tagMeta (cast Exprent (.get args 0)))]
+                      (if (or (nil? inner) (nil? tag)) inner (java-str "^" tag " " inner)))
+                  (and (.equals "valueOf" name) (== (.size args) 1))
+                    (CloiureNs/render (cast Exprent (.get args 0)) (unchecked-add-int depth 1))
+                  (and (.equals "Symbol" simple) (.equals "intern" name))
+                    (if (== (.size args) 1)
+                        (CloiureNs/string (cast Exprent (.get args 0)))
+                        (when-not (not (== (.size args) 2))
+                          (let [ns (CloiureNs/string (cast Exprent (.get args 0)))
+                                sym (CloiureNs/string (cast Exprent (.get args 1)))]
+                            (when (some? sym) (if (nil? ns) sym (java-str ns "/" sym))))))
+                  (and (and (.equals "RT" simple) (.equals "keyword" name)) (== (.size args) 2))
+                    (let [ns (CloiureNs/string (cast Exprent (.get args 0)))
+                          sym (CloiureNs/string (cast Exprent (.get args 1)))]
+                      (when (some? sym) (if (nil? ns) (java-str ":" sym) (java-str ":" ns "/" sym))))
+                  (and (and (or (or (.equals "RT" simple) (.equals "PersistentArrayMap" simple))
+                                (.equals "PersistentHashMap" simple))
+                            (or (or (or (.equals "map" name) (.equals "mapUniqueKeys" name))
+                                    (.equals "createAsIfByAssoc" name))
+                                (.equals "createWithCheck" name)))
+                       (not (.isEmpty args)))
+                    (CloiureNs/join (CloiureNs/varargs args depth) depth "{" "}")
+                  (and (and (or (.equals "RT" simple) (.equals "LazilyPersistentVector" simple))
+                            (or (.equals "vector" name) (.equals "createOwning" name)))
+                       (not (.isEmpty args)))
+                    (CloiureNs/join (CloiureNs/varargs args depth) depth "[" "]")
+                  (and (.equals "Tuple" simple) (.equals "create" name))
+                    (CloiureNs/join args depth "[" "]")
+                  (and (and (.equals "PersistentList" simple) (.equals "create" name))
+                       (== (.size args) 1))
+                    (CloiureNs/join (CloiureNs/elements (cast Exprent (.get args 0)) depth)
+                                    depth
+                                    "("
+                                    ")")
+                  (and (and (or (.equals "RT" simple) (.equals "PersistentHashSet" simple))
+                            (or (.equals "set" name) (.equals "createWithCheck" name)))
+                       (not (.isEmpty args)))
+                    (CloiureNs/join (CloiureNs/varargs args depth) depth "#{" "}")))))))))
+
+  (method ^:private ^:static join ^String [^{:tag (List Exprent)} items ^int depth ^String open
+                                           ^String close]
+    (when (some? items)
+      (let [sb (StringBuilder. open)]
+        (loop [^int i 0]
+          (when (< i (.size items))
+            (let [text (CloiureNs/render (cast Exprent (.get items i)) (unchecked-add-int depth 1))]
+              (when (nil? text) (return nil))
+              (when (> i 0) (.append sb \space))
+              (.append sb text)
+              (recur (unchecked-inc-int i)))))
+        (.toString (.append sb close)))))
+
+  (method ^:private ^:static varargs ^{:tag (List Exprent)} [^{:tag (List Exprent)} args ^int depth]
+    (when (== (.size args) 1)
+      (let [^{:tag (List Exprent)} spread (CloiureNs/elements (cast Exprent (.get args 0)) depth)]
+        (when (some? spread) (return spread))))
+    args)
+
+  (method ^:private ^:static elements ^{:tag (List Exprent)} [^Exprent e ^int depth]
+    (when-not (> depth 8)
+      (let [v (CloiureNs/resolve (CloiureNs/strip e) depth)]
+        (if-instance [^NewExprent ne v]
+          (if (> (.-arrayDim (.getNewType ne)) 0)
+              (if (nil? (.getLstArrayElements ne)) (List/of) (.getLstArrayElements ne))
+              (when-instance [^InvocationExprent inv v]
+                (when (.equals "java/util/Arrays" (.getClassname inv))
+                  (when (.equals "asList" (.getName inv))
+                    (when (== (.size (.getLstParameters inv)) 1)
+                      (CloiureNs/elements (cast Exprent (.get (.getLstParameters inv) 0))
+                                          (unchecked-add-int depth 1)))))))
+          (when-instance [^InvocationExprent inv v]
+            (when (.equals "java/util/Arrays" (.getClassname inv))
+              (when (.equals "asList" (.getName inv))
+                (when (== (.size (.getLstParameters inv)) 1)
+                  (CloiureNs/elements (cast Exprent (.get (.getLstParameters inv) 0))
+                                      (unchecked-add-int depth 1))))))))))
+
+  (method ^:static callArgs ^{:tag (List Exprent)} [^InvocationExprent inv ^int fixed]
+    (let [^{:tag (List Exprent)} args (.getLstParameters inv)]
+      (if (not (.equals "invokeStatic" (.getName inv)))
+          (when (>= (.size args) fixed) args)
+          (when-not (not (== (.size args) (unchecked-add-int fixed 1)))
+            (let [^{:tag (List Exprent)} rest (CloiureNs/tail inv fixed)]
+              (when (some? rest)
+                (let [^{:tag (List Exprent)} out (^:diamond ArrayList. (.subList args 0 fixed))]
+                  (.addAll out rest)
+                  out)))))))
+
+  (method ^:static varName ^String [^Exprent e ^String owner ^CloiureUnit unit]
+    (let [^:mutable v (CloiureNs/strip e)]
+      (when-instance [^InvocationExprent inv v]
+        (when (some? (.getInstance inv))
+          (when (or (.equals "getRawRoot" (.getName inv)) (.equals "get" (.getName inv)))
+            (when (.isEmpty (.getLstParameters inv)) (set! v (.getInstance inv))))))
+      (CloiureNs/held v owner unit (Map/of))))
+
+  (method ^:static holdsVar ^boolean [^String className ^String namespace ^String name]
+    (for-each [^Exprent value (.values (CloiureNs/constants className))]
+      (let [v (CloiureNs/strip value)]
+        (when-instance [^InvocationExprent inv v]
+          (when (.equals "cloiure/lang/RT" (CloiureNames/canon (.getClassname inv)))
+            (when (.equals "var" (.getName inv))
+              (when (== (.size (.getLstParameters inv)) 2)
+                (when (.equals namespace
+                               (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 0))))
+                  (when (.equals name
+                                 (CloiureNs/string (cast Exprent (.get (.getLstParameters inv) 1))))
+                    (return true)))))))))
+    false)
+
+  (method ^:static mapEntries ^{:tag (List Exprent)} [^Exprent e ^int depth]
+    (when-not (or (nil? e) (> depth 8))
+      (let [v (CloiureNs/resolve (CloiureNs/strip e) depth)]
+        (when-instance [^InvocationExprent inv v]
+          (let [simple (CloiureNs/simple (.getClassname inv))
+                name (.getName inv)]
+            (when-not (and (and (not (.equals "RT" simple))
+                                (not (.equals "PersistentArrayMap" simple)))
+                           (not (.equals "PersistentHashMap" simple)))
+              (when-not (and (and (and (not (.equals "map" name))
+                                       (not (.equals "mapUniqueKeys" name)))
+                                  (not (.equals "createAsIfByAssoc" name)))
+                             (not (.equals "createWithCheck" name)))
+                (let [^{:tag (List Exprent)} items (if (.isEmpty (.getLstParameters inv))
+                                                       (List/of)
+                                                       (CloiureNs/varargs
+                                                         (.getLstParameters inv)
+                                                         depth))]
+                  (when (and (some? items) (== (unchecked-remainder-int (.size items) 2) 0)) items)))))))))
+
+  (method ^:static listItems ^{:tag (List Exprent)} [^Exprent e ^int depth]
+    (when-not (or (nil? e) (> depth 8))
+      (let [v (CloiureNs/resolve (CloiureNs/strip e) depth)]
+        (when-instance [^FieldExprent f v]
+          (when (.isStatic f)
+            (when (.equals "PersistentList" (CloiureNs/simple (.getClassname f)))
+              (when (.equals "EMPTY" (.getName f)) (return (List/of))))))
+        (when-instance [^InvocationExprent inv v]
+          (when (.equals "PersistentList" (CloiureNs/simple (.getClassname inv)))
+            (when (.equals "create" (.getName inv))
+              (when (== (.size (.getLstParameters inv)) 1)
+                (CloiureNs/elements (cast Exprent (.get (.getLstParameters inv) 0)) depth))))))))
+
+  (method ^:static constant ^Exprent [^String className ^String fieldName]
+    (cast Exprent (.get (CloiureNs/constants className) fieldName)))
+
+  (method ^:public ^:static rootAlias ^String [^CloiureUnit unit ^String var]
+    (when (some? var) (cast String (.get (CloiureNs/aliases unit) var))))
+
+  (method ^:private ^:static ^:synchronized aliases ^{:tag (Map String String)} [^CloiureUnit unit]
+    (let [context (DecompilerContext/getStructContext)]
+      (when-not (identical? cachedAliasContext context)
+        (set! cachedAliasContext context)
+        (set! cachedAliases (^:diamond HashMap.)))
+      (let [^{:tag (Map String String)} known (cast Map (.get cachedAliases (.-path unit)))]
+        (if (some? known)
+            known
+            (let [^{:tag (Map String String)} out (^:diamond HashMap.)
+                  init (CloiureNs/initOf unit)
+                  ^RootStatement root (when (some? init)
+                                        (CloiureNs/root (.-qualifiedName init) "load" "()V"))]
+              (when (some? root)
+                (let [owner (.-qualifiedName init)
+                      ^{:tag (Map Integer String)} locals (^:diamond HashMap.)]
+                  (StatementIterator/iterate root
+                                             (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                                               (when-instance [^AssignmentExprent as ex]
+                                                 (when-instance [^VarExprent lv (.getLeft as)]
+                                                   (let [alias (CloiureNs/held
+                                                                 (.getRight as)
+                                                                 owner
+                                                                 unit
+                                                                 locals)]
+                                                     (if (some? alias)
+                                                         (.put
+                                                           locals
+                                                           (Integer/valueOf (.getIndex lv))
+                                                           alias)
+                                                         (.remove
+                                                           locals
+                                                           (Integer/valueOf (.getIndex lv)))))))
+                                               (when-instance [^InvocationExprent inv ex]
+                                                 (when (.equals "bindRoot" (.getName inv))
+                                                   (when (.equals
+                                                           "cloiure/lang/Var"
+                                                           (CloiureNames/canon (.getClassname inv)))
+                                                     (when (some? (.getInstance inv))
+                                                       (when (== (.size (.getLstParameters inv)) 1)
+                                                         (let [name (CloiureNs/held
+                                                                      (.getInstance inv)
+                                                                      owner
+                                                                      unit
+                                                                      locals)
+                                                               source (CloiureNs/dynamicRoot
+                                                                        (cast
+                                                                          Exprent
+                                                                          (.get
+                                                                            (.getLstParameters inv)
+                                                                            0))
+                                                                        owner)]
+                                                           (when (and
+                                                                   (and (some? name) (some? source))
+                                                                   (not (.containsKey out source)))
+                                                             (.put out source name))))))))
+                                               0))))
+              (.put cachedAliases (.-path unit) out)
+              out)))))
+
+  (method ^:private ^:static dynamicRoot ^String [^Exprent e ^String owner]
+    (let [v (CloiureNs/strip e)]
+      (when-instance [^InvocationExprent inv v]
+        (when-not (not (.equals "get" (.getName inv)))
+          (when (some? (.getInstance inv))
+            (when-not (not (.isEmpty (.getLstParameters inv)))
+              (when-not (not (.equals "cloiure/lang/Var" (CloiureNames/canon (.getClassname inv))))
+                (let [target (CloiureNs/strip (.getInstance inv))]
+                  (when-instance [^FieldExprent f target]
+                    (when-not (not (.isStatic f))
+                      (when-not (not (.equals owner (.getClassname f)))
+                        (let [value (CloiureNs/resolve f 0)]
+                          (when-instance [^InvocationExprent made value]
+                            (when-not (not (.equals
+                                             "cloiure/lang/RT"
+                                             (CloiureNames/canon (.getClassname made))))
+                              (when-not (not (.equals "var" (.getName made)))
+                                (when-not (not (== (.size (.getLstParameters made)) 2))
+                                  (let [ns (CloiureNs/string
+                                             (cast Exprent (.get (.getLstParameters made) 0)))
+                                        name (CloiureNs/string
+                                               (cast Exprent (.get (.getLstParameters made) 1)))]
+                                    (when (and (some? ns) (some? name))
+                                      (java-str (CloiureNames/canon ns) "/" name)))))))))))))))))))
+
+  (method ^:static initOf ^StructClass [^CloiureUnit unit]
+    (let [^:mutable ^StructClass init nil]
+      (for-each [^StructClass cl (.-classes unit)]
+        (when (.endsWith (.-qualifiedName cl) "__init") (set! init cl)))
+      init))
+
+  (method ^:static resolve ^Exprent [^Exprent e ^int depth]
+    (if (> depth 8)
+        e
+        (if-instance [^FieldExprent f e]
+          (if (not (.isStatic f))
+              e
+              (let [value (cast Exprent (.get (CloiureNs/constants (.getClassname f)) (.getName f)))]
+                (if (nil? value)
+                    e
+                    (CloiureNs/resolve (CloiureNs/strip value) (unchecked-add-int depth 1)))))
+          e)))
+
+  (method ^:static strip ^Exprent [^Exprent e]
+    (let [^:mutable v e
+          ^:mutable ^FunctionExprent f nil]
+      (while (instance? FunctionExprent v)
+        (set! f (cast FunctionExprent v))
+        (if (identical? (.getFuncType f) FunctionExprent$FunctionType/CAST)
+            (set! v (cast Exprent (.get (.getLstOperands f) 0)))
+            (break)))
+      v))
+
+  (method ^:private ^:static simple ^String [^String className]
+    (if (and (some? className) (.startsWith (CloiureNames/canon className) "cloiure/lang/"))
+        (.substring className (.length "cloiure/lang/"))
+        ""))
+
+  (method ^:private ^:static string ^String [^Exprent e]
+    (when-instance [^ConstExprent c e] (when-instance [^String s (.getValue c)] s)))
+
+  (method ^:private ^:static ^:synchronized constants ^{:tag (Map String Exprent)} [^String className]
+    (let [context (DecompilerContext/getStructContext)]
+      (when-not (identical? cachedContext context)
+        (set! cachedContext context)
+        (set! cachedConstants (^:diamond HashMap.)))
+      (let [^{:tag (Map String Exprent)} known (cast Map (.get cachedConstants className))]
+        (if (some? known)
+            known
+            (let [^{:tag (Map String Exprent)} out (^:diamond HashMap.)
+                  node (cast ClassesProcessor$ClassNode
+                             (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                   className))]
+              (when (some? node)
+                (for-each [^StructMethod mt (.getMethods (.-classStruct node))]
+                  (when (and (.equals "()V" (.getDescriptor mt))
+                             (or (.equals (.getName mt) "<clinit>")
+                                 (.startsWith (.getName mt) "__init")))
+                    (StatementIterator/iterate
+                      (CloiureNs/root className (.getName mt) "()V")
+                      (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                        (when-instance [^AssignmentExprent as ex]
+                          (when-instance [^FieldExprent f (.getLeft as)]
+                            (when (.isStatic f)
+                              (when (.equals className (.getClassname f))
+                                (.put out (.getName f) (.getRight as))))))
+                        0)))))
+              (.put cachedConstants className out)
+              out)))))
+
+  (method ^:static root ^RootStatement [^String className ^String name ^String descriptor]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor)) className))]
+      (when (some? node)
+        (let [wrapper (.getWrapper node)]
+          (when (some? wrapper)
+            (let [mw (.getMethodWrapper wrapper name descriptor)] (when (some? mw) (.-root mw))))))))
+
+  (method ^:static macroVarReads ^{:tag (Set String)} [^StructClass cl ^String name
+                                                       ^String descriptor]
+    (let [^{:tag (Set String)} out (^:diamond HashSet.)
+          ^:mutable ^StructMethod mt nil]
+      (for-each [^StructMethod candidate (.getMethods cl)]
+        (when (and (.equals name (.getName candidate))
+                   (.equals descriptor (.getDescriptor candidate)))
+          (set! mt candidate)))
+      (if (nil? mt)
+          out
+          (let [^:mutable seq (.getInstructionSequence mt)
+                live (some? seq)]
+            (when-not live
+              (try (.expandData mt cl) (catch IOException var10 (return out)))
+              (set! seq (.getInstructionSequence mt)))
+            (when (some? seq)
+              (loop [^int i 0]
+                (when (< i (.length seq))
+                  (let [in (.getInstr seq i)]
+                    (if (== (.-opcode in) 182)
+                        (let [link (.getLinkConstant (.getPool cl) (.operand in 0))]
+                          (if (and (some? link) (.equals "setMacro" (.-elementname link)))
+                              (let [held (CloiureNs/varField cl seq i -1)]
+                                (if (and (some? held)
+                                         (.equals held (CloiureNs/varField cl seq i 1)))
+                                    (do (.add out held) (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i))))
+                              (recur (unchecked-inc-int i))))
+                        (recur (unchecked-inc-int i)))))))
+            (when-not live (.releaseResources mt))
+            out))))
+
+  (method ^:private ^:static varField ^String [^StructClass cl ^FullInstructionSequence seq ^int at
+                                               ^int step]
+    (loop [^int i (unchecked-add-int at step)]
+      (when (and (>= i 0) (< i (.length seq)))
+        (let [in (.getInstr seq i)]
+          (when (== (.-opcode in) 178)
+            (let [link (.getLinkConstant (.getPool cl) (.operand in 0))]
+              (return (when (and (some? link) (.equals "Lcloiure/lang/Var;" (.-descriptor link)))
+                        (.-elementname link)))))
+          (if (and (not (== (.-opcode in) 1)) (not (== (.-opcode in) 192)))
+              (return nil)
+              (recur (unchecked-add-int i step))))))
+    nil)
+
+  (defclass ^:public ^:static ^:final Top
+    (field ^:public ^Def def)
+
+    (field ^:public ^{:tag (List Def)} defs)
+
+    (field ^:public ^String form)
+
+    (field ^:public ^String reason)
+
+    (field ^:public ^int line)
+
+    (field ^:public ^int declared)
+
+    (field ^:public ^{:tag (List String)} also)
+
+    (field ^:public ^{:tag (Map String Integer)} places)
+
+    (field ^:public ^{:tag (Map String (TreeSet Integer))} seconds)
+
+    (field ^:public ^{:tag (Set String)} exact)
+
+    (field ^:public ^{:tag (Set String)} splits)
+
+    (field ^:public ^{:tag (Set String)} merges)
+
+    (field ^:public ^{:tag (Map String String)} unbound))
+
+  (defclass ^:public ^:static ^:final Def
+    (field ^:public ^:final ^String name)
+
+    (field ^:public ^String meta)
+
+    (field ^:public ^{:tag (List String/1)} metaPairs)
+
+    (field ^:public ^int/1 arglistsAt)
+
+    (field ^:public ^{:tag (List String)} pinText)
+
+    (field ^:public ^{:tag (List int/1)} pinAt)
+
+    (field ^:public ^int/1 argPin)
+
+    (field ^:public ^String argPinText)
+
+    (field ^:public ^String bound)
+
+    (field ^:public ^String value)
+
+    (field ^:public ^String reason)
+
+    (field ^:public ^boolean macro)
+
+    (field ^:public ^boolean varRead)
+
+    (field ^:public ^String docTail)
+
+    (field ^:public ^int attrsAt)
+
+    (field ^:public ^int tailAt)
+
+    (field ^:public ^int valueAt)
+
+    (field ^:public ^boolean staticField)
+
+    (field ^:public ^boolean bareArglists)
+
+    (field ^:public ^{:tag (Map String Integer)} places)
+
+    (field ^:public ^{:tag (Map String (TreeSet Integer))} seconds)
+
+    (field ^:public ^{:tag (Set String)} exact)
+
+    (field ^:public ^{:tag (Set String)} splits)
+
+    (field ^:public ^{:tag (Set String)} merges)
+
+    (field ^:public ^{:tag (Map String String)} unbound)
+
+    (constructor ^:private [this ^String name] (set! (.-name this) name))))

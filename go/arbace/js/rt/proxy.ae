@@ -1,0 +1,699 @@
+(in-ns 'go.arbace.js.rt) ^{:go/comments [[3 1 "// The Proxy exotic object (ECMA-262 §10.5; doc/js/SPEC.md §11.5.4, JS4.5d): every essential internal method calls its"] [4 1 "// trap, looked up afresh on the handler at each call (GetMethod), and holds the target to the invariants of §6.1.7.3 by"] [5 1 "// the checks §10.5 writes, in its order; a revoked proxy (its target and handler null) throws a TypeError from each."] [6 1 "// ProxyCreate (§10.5.14) gives a *Proxy, or a *CallableProxy when the target is callable ([[Call]], §10.5.12), or a"] [7 1 "// *ConstructorProxy when it is a constructor too ([[Construct]], §10.5.13), so that IsCallable and IsConstructor (Go's"] [8 1 "// interfaces Callable and Constructor) answer for a proxy as for its target at its creation. A proxy has no ordinary"] [9 1 "// storage: OrdinaryOf gives nil, and OrdinarySetPrototypeOf's loop stops at one (§10.1.2.1 step 7.b.i). Each"] [10 1 "// internal method counts one level of the call depth (depth.go), so a proxy reached again through its target or its"] [11 1 "// handler ends in the RangeError."] [13 1 "// Proxy is a Proxy exotic object: [[ProxyTarget]] and [[ProxyHandler]], both nil once revoked."] [17 17 "// the selfcheck's negative control alone (ProxyCreateUnchecked): §10.5's invariant checks skipped"] [18 2 "// priv is the proxy's own [[PrivateElements]] (private.go; JS5.3), never its target's"] [20 2 "// weak is the proxy's own weak storage (weak.go; JS5.4), never its target's: a proxy is a key of its own"] [24 1 "// CallableProxy is a Proxy whose target is callable: it has [[Call]]."] [27 1 "// ConstructorProxy is a Proxy whose target is a constructor: it has [[Call]] and [[Construct]]."] [32 1 "// AsProxy is the Proxy exotic object v is (nil when v is not one)."] [40 1 "// ProxyTarget is [[ProxyTarget]] (nil: revoked)."] [43 1 "// ProxyHandler is [[ProxyHandler]] (nil: revoked)."] [46 1 "// Revoke is Proxy.revocable's revoker's steps 2.f-g (§28.2.2.1.1): the target and the handler set to null."] [49 1 "// ProxyCreate is §10.5.14's."] [54 1 "// ProxyCreateUnchecked is ProxyCreate with §10.5's invariant checks skipped (a violation ignored, the method going on as"] [55 1 "// if it held): jsi selfcheck's negative control alone, which shows that the cases see the checks. Never ECMA-262's."] [82 1 "// trap is each internal method's first steps: ValidateNonRevokedProxy (§10.5.15), then the target, the handler and"] [83 1 "// ? GetMethod(handler, name). ok is false when abrupt; trap is nil when the handler has none (GetMethod's undefined)."] [100 1 "// violated is an invariant check that failed: a TypeError thrown (true), or nothing for an unchecked proxy (false: the"] [101 1 "// method goes on)."] [110 1 "// callTrap is ? Call(trap, handler, args)."] [115 1 "// GetPrototypeOf is §10.5.1's."] [157 1 "// SetPrototypeOf is §10.5.2's."] [195 1 "// IsExtensible is §10.5.3's."] [223 1 "// PreventExtensions is §10.5.4's."] [253 1 "// GetOwnProperty is §10.5.5's."] [321 1 "// DefineOwnProperty is §10.5.6's."] [373 1 "// HasProperty is §10.5.7's."] [412 1 "// Get is §10.5.8's."] [446 1 "// Set is §10.5.9's."] [480 1 "// Delete is §10.5.10's."] [517 1 "// OwnPropertyKeys is §10.5.11's."] [592 1 "// Call is §10.5.12's."] [609 1 "// Construct is §10.5.13's (newTarget nil: the proxy itself)."] [637 1 "// valueKey is the key of a property key value (a *String or a *Symbol)."] [645 1 "// CreateListFromArrayLike is §7.3.20's: keys true is validElementTypes property-key (every element a String or a Symbol),"] [646 1 "// else all."] [676 1 "// ProxyIsArray is IsArray (§7.2.2) with its step 3: a proxy's answer is its target's, a revoked proxy's a TypeError."] [677 1 "// IsArray (exotic.go) calls it for a proxy."] [689 1 "// ProxyFunctionRealm is GetFunctionRealm (§7.3.24) with its step 3: a proxy's realm is its target's, a revoked proxy's a"] [690 1 "// TypeError (nil). GetFunctionRealm (realm.go) calls it for a proxy."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[34 45] [639 25] [658 14] [658 21] [679 21] [679 31] [692 21] [692 31]]} (go/file "proxy.go" :imports [])
+
+;; The Proxy exotic object (ECMA-262 §10.5; doc/js/SPEC.md §11.5.4, JS4.5d): every essential internal method calls its
+;; trap, looked up afresh on the handler at each call (GetMethod), and holds the target to the invariants of §6.1.7.3 by
+;; the checks §10.5 writes, in its order; a revoked proxy (its target and handler null) throws a TypeError from each.
+;; ProxyCreate (§10.5.14) gives a *Proxy, or a *CallableProxy when the target is callable ([[Call]], §10.5.12), or a
+;; *ConstructorProxy when it is a constructor too ([[Construct]], §10.5.13), so that IsCallable and IsConstructor (Go's
+;; interfaces Callable and Constructor) answer for a proxy as for its target at its creation. A proxy has no ordinary
+;; storage: OrdinaryOf gives nil, and OrdinarySetPrototypeOf's loop stops at one (§10.1.2.1 step 7.b.i). Each
+;; internal method counts one level of the call depth (depth.go), so a proxy reached again through its target or its
+;; handler ends in the RangeError.
+
+
+^{:go/pos {:doc [13 1] :tok-pos [14 1]}} (go/type ^{:go/pos {:name-pos [14 6]}} Proxy "Proxy is a Proxy exotic object: [[ProxyTarget]] and [[ProxyHandler]], both nil once revoked.\n" ^{:go/pos {:lbrace [14 19] :rbrace [22 1] :struct [14 12]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [15 12]}} Object :go/pos {:name-pos [15 2]}} target
+    ^{:tag ^{:go/pos {:name-pos [16 12]}} Object :go/pos {:name-pos [16 2]}} handler
+    ^{:tag ^{:go/pos {:name-pos [17 12]}} bool :go/pos {:name-pos [17 2]}} unchecked ; the selfcheck's negative control alone (ProxyCreateUnchecked): §10.5's invariant checks skipped
+
+    ^{:tag ^{:go/pos {:star [19 7]}} (* ^{:go/pos {:name-pos [19 8]}} privElems) :doc "priv is the proxy's own [[PrivateElements]] (private.go; JS5.3), never its target's\n" :go/pos {:name-pos [19 2]}} priv
+
+    ^{:tag ^{:go/pos {:star [21 7]}} (* ^{:go/pos {:name-pos [21 8]}} weakSlots) :doc "weak is the proxy's own weak storage (weak.go; JS5.4), never its target's: a proxy is a key of its own\n" :go/pos {:name-pos [21 2]}} weak))
+
+
+
+^{:go/pos {:doc [24 1] :tok-pos [25 1]}} (go/type ^{:go/pos {:name-pos [25 6]}} CallableProxy "CallableProxy is a Proxy whose target is callable: it has [[Call]].\n" ^{:go/pos {:lbrace [25 26] :rbrace [25 34] :struct [25 20]}} (struct ^{:go/pos {:name-pos [25 28]}} Proxy))
+
+
+^{:go/pos {:doc [27 1] :tok-pos [28 1]}} (go/type ^{:go/pos {:name-pos [28 6]}} ConstructorProxy "ConstructorProxy is a Proxy whose target is a constructor: it has [[Call]] and [[Construct]].\n" ^{:go/pos {:lbrace [28 29] :rbrace [28 45] :struct [28 23]}} (struct ^{:go/pos {:name-pos [28 31]}} CallableProxy))
+
+^{:go/pos {:func [30 1] :lbrace [30 32] :rbrace [30 43] :return [30 34]}} (go/method ^{:go/pos {:name-pos [30 17]}} proxy ^{:tag ^{:go/pos {:star [30 25]}} (* ^{:go/pos {:name-pos [30 26]}} Proxy) :go/pos {:closing [30 23] :opening [30 22] :recv-closing [30 15] :recv-opening [30 6]}} [^{:tag ^{:go/pos {:star [30 9]}} (* ^{:go/pos {:name-pos [30 10]}} Proxy) :go/pos {:name-pos [30 7]}} p] ^{:go/pos {:name-pos [30 41]}} p)
+
+
+^{:go/apos {5 [37 9]} :go/pos {:doc [32 1] :func [33 1] :lbrace [33 30] :rbrace [38 1] :return [37 2]}} (go/func ^{:go/pos {:name-pos [33 6]}} AsProxy "AsProxy is the Proxy exotic object v is (nil when v is not one).\n" ^{:tag ^{:go/pos {:star [33 23]}} (* ^{:go/pos {:name-pos [33 24]}} Proxy) :go/pos {:closing [33 21] :opening [33 13]}} [^{:tag ^{:go/pos {:name-pos [33 16]}} Value :go/pos {:name-pos [33 14]}} v]
+  ^{:go/pos {:if [34 2] :lbrace [34 50] :rbrace [36 2]}} (when [^{:go/pos {:tok-pos [34 11]}} (values ^{:go/pos {:name-pos [34 5]}} x ^{:go/pos {:name-pos [34 8]}} ok) ^{:go/pos {:dot [34 15] :lparen [34 16] :rparen [34 44]}} (assert ^{:go/pos {:interface [34 17] :lbrace [34 26] :rbrace [34 43]}} (interface (^{:go/pos {:name-pos [34 28]}} proxy ^{:tag ^{:go/pos {:star [34 36]}} (* ^{:go/pos {:name-pos [34 37]}} Proxy) :go/pos {:closing [34 34] :opening [34 33]}} [])) ^{:go/pos {:name-pos [34 14]}} v)] ^{:go/pos {:name-pos [34 47]}} ok
+    ^{:go/pos {:return [35 3]}} (return ^{:go/pos {:dot [35 11] :lparen [35 17] :name-pos [35 12] :rparen [35 18]}} (.proxy ^{:go/pos {:name-pos [35 10]}} x)))
+
+  nil)
+
+
+
+^{:go/pos {:doc [40 1] :func [41 1] :lbrace [41 38] :rbrace [41 56] :return [41 40]}} (go/method ^{:go/pos {:name-pos [41 17]}} ProxyTarget "ProxyTarget is [[ProxyTarget]] (nil: revoked).\n" ^{:tag ^{:go/pos {:name-pos [41 31]}} Object :go/pos {:closing [41 29] :opening [41 28] :recv-closing [41 15] :recv-opening [41 6]}} [^{:tag ^{:go/pos {:star [41 9]}} (* ^{:go/pos {:name-pos [41 10]}} Proxy) :go/pos {:name-pos [41 7]}} p] ^{:go/pos {:dot [41 48] :name-pos [41 49]}} (.-target ^{:go/pos {:name-pos [41 47]}} p))
+
+
+^{:go/pos {:doc [43 1] :func [44 1] :lbrace [44 39] :rbrace [44 58] :return [44 41]}} (go/method ^{:go/pos {:name-pos [44 17]}} ProxyHandler "ProxyHandler is [[ProxyHandler]] (nil: revoked).\n" ^{:tag ^{:go/pos {:name-pos [44 32]}} Object :go/pos {:closing [44 30] :opening [44 29] :recv-closing [44 15] :recv-opening [44 6]}} [^{:tag ^{:go/pos {:star [44 9]}} (* ^{:go/pos {:name-pos [44 10]}} Proxy) :go/pos {:name-pos [44 7]}} p] ^{:go/pos {:dot [44 49] :name-pos [44 50]}} (.-handler ^{:go/pos {:name-pos [44 48]}} p))
+
+
+^{:go/pos {:doc [46 1] :func [47 1] :lbrace [47 26] :rbrace [47 59]}} (go/method ^{:go/pos {:name-pos [47 17]}} Revoke "Revoke is Proxy.revocable's revoker's steps 2.f-g (§28.2.2.1.1): the target and the handler set to null.\n" ^{:go/pos {:closing [47 24] :opening [47 23] :recv-closing [47 15] :recv-opening [47 6]}} [^{:tag ^{:go/pos {:star [47 9]}} (* ^{:go/pos {:name-pos [47 10]}} Proxy) :go/pos {:name-pos [47 7]}} p] ^{:go/pos {:tok-pos [47 48]}} (set! (values ^{:go/pos {:dot [47 29] :name-pos [47 30]}} (.-target ^{:go/pos {:name-pos [47 28]}} p) ^{:go/pos {:dot [47 39] :name-pos [47 40]}} (.-handler ^{:go/pos {:name-pos [47 38]}} p)) ^{:go/apos {1 [47 50] 2 [47 55]}} (values nil nil)))
+
+
+^{:go/pos {:doc [49 1] :func [50 1] :lbrace [50 59] :rbrace [52 1] :return [51 2]}} (go/func ^{:go/pos {:name-pos [50 6]}} ProxyCreate "ProxyCreate is §10.5.14's.\n" ^{:tag ^{:go/pos {:name-pos [50 52]}} Object :go/pos {:closing [50 50] :opening [50 17]}} [^{:tag ^{:go/pos {:star [50 21]}} (* ^{:go/pos {:name-pos [50 22]}} Agent) :go/pos {:name-pos [50 18]}} ag ^{:tag ^{:go/pos {:name-pos [50 45]}} Value :go/pos {:name-pos [50 29]}} target ^{:tag ^{:go/pos {:name-pos [50 45]}} Value :go/pos {:name-pos [50 37]}} handler]
+  ^{:go/apos {4 [51 42]} :go/pos {:lparen [51 20] :rparen [51 47]}} (^{:go/pos {:name-pos [51 9]}} proxyCreate ^{:go/pos {:name-pos [51 21]}} ag ^{:go/pos {:name-pos [51 25]}} target ^{:go/pos {:name-pos [51 33]}} handler false))
+
+
+
+
+^{:go/pos {:doc [54 1] :func [56 1] :lbrace [56 68] :rbrace [58 1] :return [57 2]}} (go/func ^{:go/pos {:name-pos [56 6]}} ProxyCreateUnchecked "ProxyCreateUnchecked is ProxyCreate with §10.5's invariant checks skipped (a violation ignored, the method going on as\nif it held): jsi selfcheck's negative control alone, which shows that the cases see the checks. Never ECMA-262's.\n" ^{:tag ^{:go/pos {:name-pos [56 61]}} Object :go/pos {:closing [56 59] :opening [56 26]}} [^{:tag ^{:go/pos {:star [56 30]}} (* ^{:go/pos {:name-pos [56 31]}} Agent) :go/pos {:name-pos [56 27]}} ag ^{:tag ^{:go/pos {:name-pos [56 54]}} Value :go/pos {:name-pos [56 38]}} target ^{:tag ^{:go/pos {:name-pos [56 54]}} Value :go/pos {:name-pos [56 46]}} handler]
+  ^{:go/apos {4 [57 42]} :go/pos {:lparen [57 20] :rparen [57 46]}} (^{:go/pos {:name-pos [57 9]}} proxyCreate ^{:go/pos {:name-pos [57 21]}} ag ^{:go/pos {:name-pos [57 25]}} target ^{:go/pos {:name-pos [57 33]}} handler true))
+
+
+^{:go/pos {:func [60 1] :lbrace [60 75] :rbrace [80 1] :return [79 2]}} (go/func ^{:go/pos {:name-pos [60 6]}} proxyCreate ^{:tag ^{:go/pos {:name-pos [60 68]}} Object :go/pos {:closing [60 66] :opening [60 17]}} [^{:tag ^{:go/pos {:star [60 21]}} (* ^{:go/pos {:name-pos [60 22]}} Agent) :go/pos {:name-pos [60 18]}} ag ^{:tag ^{:go/pos {:name-pos [60 45]}} Value :go/pos {:name-pos [60 29]}} target ^{:tag ^{:go/pos {:name-pos [60 45]}} Value :go/pos {:name-pos [60 37]}} handler ^{:tag ^{:go/pos {:name-pos [60 62]}} bool :go/pos {:name-pos [60 52]}} unchecked]
+  (let [^{:go/pos {:tok-pos [61 8]}} (values ^{:go/pos {:name-pos [61 2]}} t ^{:go/pos {:name-pos [61 5]}} ok) ^{:go/pos {:dot [61 17] :lparen [61 18] :rparen [61 25]}} (assert ^{:go/pos {:name-pos [61 19]}} Object ^{:go/pos {:name-pos [61 11]}} target)]
+    ^{:go/pos {:if [62 2] :lbrace [62 9] :rbrace [64 2]}} (when ^{:go/pos {:op-pos [62 5]}} (not ^{:go/pos {:name-pos [62 6]}} ok)
+      ^{:go/pos {:return [63 3]}} (return ^{:go/apos {3 [63 34]} :go/pos {:lparen [63 18] :rparen [63 94]}} (^{:go/pos {:name-pos [63 10]}} objThrow ^{:go/pos {:name-pos [63 19]}} ag ^{:go/pos {:name-pos [63 23]}} TypeError "Cannot create proxy with a non-object as target or handler")))
+
+    (let [^{:go/pos {:tok-pos [65 8]}} (values ^{:go/pos {:name-pos [65 2]}} h ^:assign ^{:go/pos {:name-pos [65 5]}} ok) ^{:go/pos {:dot [65 18] :lparen [65 19] :rparen [65 26]}} (assert ^{:go/pos {:name-pos [65 20]}} Object ^{:go/pos {:name-pos [65 11]}} handler)]
+      ^{:go/pos {:if [66 2] :lbrace [66 9] :rbrace [68 2]}} (when ^{:go/pos {:op-pos [66 5]}} (not ^{:go/pos {:name-pos [66 6]}} ok)
+        ^{:go/pos {:return [67 3]}} (return ^{:go/apos {3 [67 34]} :go/pos {:lparen [67 18] :rparen [67 94]}} (^{:go/pos {:name-pos [67 10]}} objThrow ^{:go/pos {:name-pos [67 19]}} ag ^{:go/pos {:name-pos [67 23]}} TypeError "Cannot create proxy with a non-object as target or handler")))
+
+      ^{:go/pos {:lbrace [69 9] :rbrace [78 2] :switch [69 2]}} (switch
+        ^{:go/pos {:case [70 2] :colon [70 23]}} (case [^{:go/pos {:lparen [70 20] :rparen [70 22]}} (^{:go/pos {:name-pos [70 7]}} IsConstructor ^{:go/pos {:name-pos [70 21]}} t)]
+          (let [^{:go/pos {:name-pos [71 3] :tok-pos [71 5]}} p ^{:go/pos {:op-pos [71 8]}} (addr ^{:go/pos {:lbrace [71 25] :rbrace [71 26]}} (lit ^{:go/pos {:name-pos [71 9]}} ConstructorProxy))]
+            ^{:go/pos {:tok-pos [72 36]}} (set! (values ^{:go/via [CallableProxy Proxy] :go/pos {:dot [72 4] :name-pos [72 5]}} (.-target ^{:go/pos {:name-pos [72 3]}} p) ^{:go/via [CallableProxy Proxy] :go/pos {:dot [72 14] :name-pos [72 15]}} (.-handler ^{:go/pos {:name-pos [72 13]}} p) ^{:go/via [CallableProxy Proxy] :go/pos {:dot [72 25] :name-pos [72 26]}} (.-unchecked ^{:go/pos {:name-pos [72 24]}} p)) (values ^{:go/pos {:name-pos [72 38]}} t ^{:go/pos {:name-pos [72 41]}} h ^{:go/pos {:name-pos [72 44]}} unchecked))
+            ^{:go/pos {:return [73 3]}} (return ^{:go/pos {:name-pos [73 10]}} p)))
+        ^{:go/pos {:case [74 2] :colon [74 20]}} (case [^{:go/pos {:lparen [74 17] :rparen [74 19]}} (^{:go/pos {:name-pos [74 7]}} IsCallable ^{:go/pos {:name-pos [74 18]}} t)]
+          (let [^{:go/pos {:name-pos [75 3] :tok-pos [75 5]}} p ^{:go/pos {:op-pos [75 8]}} (addr ^{:go/pos {:lbrace [75 22] :rbrace [75 23]}} (lit ^{:go/pos {:name-pos [75 9]}} CallableProxy))]
+            ^{:go/pos {:tok-pos [76 36]}} (set! (values ^{:go/via [Proxy] :go/pos {:dot [76 4] :name-pos [76 5]}} (.-target ^{:go/pos {:name-pos [76 3]}} p) ^{:go/via [Proxy] :go/pos {:dot [76 14] :name-pos [76 15]}} (.-handler ^{:go/pos {:name-pos [76 13]}} p) ^{:go/via [Proxy] :go/pos {:dot [76 25] :name-pos [76 26]}} (.-unchecked ^{:go/pos {:name-pos [76 24]}} p)) (values ^{:go/pos {:name-pos [76 38]}} t ^{:go/pos {:name-pos [76 41]}} h ^{:go/pos {:name-pos [76 44]}} unchecked))
+            ^{:go/pos {:return [77 3]}} (return ^{:go/pos {:name-pos [77 10]}} p))))
+
+      ^{:go/pos {:op-pos [79 9]}} (addr ^{:go/acolon {2 [79 22] 4 [79 34] 6 [79 48]} :go/apos {2 [79 16] 4 [79 27] 6 [79 39]} :go/pos {:lbrace [79 15] :rbrace [79 59]}} (lit ^{:go/pos {:name-pos [79 10]}} Proxy :target ^{:go/pos {:name-pos [79 24]}} t :handler ^{:go/pos {:name-pos [79 36]}} h :unchecked ^{:go/pos {:name-pos [79 50]}} unchecked)))))
+
+
+
+
+^{:go/pos {:doc [82 1] :func [84 1] :lbrace [84 92] :rbrace [98 1]}} (go/method ^{:go/pos {:name-pos [84 17]}} trap "trap is each internal method's first steps: ValidateNonRevokedProxy (§10.5.15), then the target, the handler and\n? GetMethod(handler, name). ok is false when abrupt; trap is nil when the handler has none (GetMethod's undefined).\n" ^{:go/pos {:closing [84 44] :opening [84 21] :recv-closing [84 15] :recv-opening [84 6]}} [^{:tag ^{:go/pos {:star [84 9]}} (* ^{:go/pos {:name-pos [84 10]}} Proxy) :go/pos {:name-pos [84 7]}} p ^{:tag ^{:go/pos {:star [84 25]}} (* ^{:go/pos {:name-pos [84 26]}} Agent) :go/pos {:name-pos [84 22]}} ag ^{:tag ^{:go/pos {:name-pos [84 38]}} string :go/pos {:name-pos [84 33]}} name] :results ^{:go/pos {:closing [84 90] :opening [84 46]}} [^{:tag ^{:go/pos {:name-pos [84 63]}} Object :go/pos {:name-pos [84 47]}} target ^{:tag ^{:go/pos {:name-pos [84 63]}} Object :go/pos {:name-pos [84 55]}} handler ^{:tag ^{:go/pos {:name-pos [84 76]}} Value :go/pos {:name-pos [84 71]}} trap ^{:tag ^{:go/pos {:name-pos [84 86]}} bool :go/pos {:name-pos [84 83]}} ok]
+  ^{:go/pos {:if [85 2] :lbrace [85 22] :rbrace [88 2]}} (when ^{:go/apos {2 [85 18]} :go/pos {:op-pos [85 15]}} (== ^{:go/pos {:dot [85 6] :name-pos [85 7]}} (.-handler ^{:go/pos {:name-pos [85 5]}} p) nil)
+    ^{:go/pos {:dot [86 5] :lparen [86 11] :name-pos [86 6] :rparen [86 83]}} (.Throw ^{:go/pos {:name-pos [86 3]}} ag ^{:go/pos {:name-pos [86 12]}} TypeError ^{:go/apos {1 [86 23] 3 [86 47]} :go/ops [[86 41] [86 46]] :go/pos {:op-pos [86 46]}} (+ "Cannot perform '" ^{:go/pos {:name-pos [86 42]}} name "' on a proxy that has been revoked"))
+    ^{:go/apos {1 [87 10] 2 [87 15] 3 [87 20] 4 [87 25]} :go/pos {:return [87 3]}} (return nil nil nil false))
+
+  ^{:go/pos {:tok-pos [89 18]}} (set! (values ^{:go/pos {:name-pos [89 2]}} target ^{:go/pos {:name-pos [89 10]}} handler) (values ^{:go/pos {:dot [89 21] :name-pos [89 22]}} (.-target ^{:go/pos {:name-pos [89 20]}} p) ^{:go/pos {:dot [89 31] :name-pos [89 32]}} (.-handler ^{:go/pos {:name-pos [89 30]}} p)))
+  ^{:go/pos {:tok-pos [90 7]}} (set! ^{:go/pos {:name-pos [90 2]}} trap ^{:go/pos {:lparen [90 18] :rparen [90 43]}} (^{:go/pos {:name-pos [90 9]}} GetMethod ^{:go/pos {:name-pos [90 19]}} ag ^{:go/pos {:name-pos [90 23]}} handler ^{:go/pos {:lparen [90 37] :rparen [90 42]}} (^{:go/pos {:name-pos [90 32]}} KeyOf ^{:go/pos {:name-pos [90 38]}} name)))
+  ^{:go/pos {:if [91 2] :lbrace [91 17] :rbrace [93 2]}} (when ^{:go/pos {:dot [91 7] :lparen [91 14] :name-pos [91 8] :rparen [91 15]}} (.Abrupt ^{:go/pos {:name-pos [91 5]}} ag)
+    ^{:go/apos {1 [92 10] 2 [92 15] 3 [92 20] 4 [92 25]} :go/pos {:return [92 3]}} (return nil nil nil false))
+
+  ^{:go/pos {:if [94 2] :lbrace [94 35] :rbrace [96 2]}} (when ^{:go/pos {:op-pos [94 18]}} (== ^{:go/pos {:lparen [94 11] :rparen [94 16]}} (^{:go/pos {:name-pos [94 5]}} TypeOf ^{:go/pos {:name-pos [94 12]}} trap) ^{:go/pos {:name-pos [94 21]}} TypeUndefined)
+    ^{:go/apos {2 [95 10]} :go/pos {:tok-pos [95 8]}} (set! ^{:go/pos {:name-pos [95 3]}} trap nil))
+
+  ^{:go/apos {4 [97 32]} :go/pos {:return [97 2]}} (return ^{:go/pos {:name-pos [97 9]}} target ^{:go/pos {:name-pos [97 17]}} handler ^{:go/pos {:name-pos [97 26]}} trap true))
+
+
+
+
+^{:go/apos {6 [107 9]} :go/pos {:doc [100 1] :func [102 1] :lbrace [102 54] :rbrace [108 1] :return [107 2]}} (go/method ^{:go/pos {:name-pos [102 17]}} violated "violated is an invariant check that failed: a TypeError thrown (true), or nothing for an unchecked proxy (false: the\nmethod goes on).\n" ^{:tag ^{:go/pos {:name-pos [102 49]}} bool :go/pos {:closing [102 47] :opening [102 25] :recv-closing [102 15] :recv-opening [102 6]}} [^{:tag ^{:go/pos {:star [102 9]}} (* ^{:go/pos {:name-pos [102 10]}} Proxy) :go/pos {:name-pos [102 7]}} p ^{:tag ^{:go/pos {:star [102 29]}} (* ^{:go/pos {:name-pos [102 30]}} Agent) :go/pos {:name-pos [102 26]}} ag ^{:tag ^{:go/pos {:name-pos [102 41]}} string :go/pos {:name-pos [102 37]}} msg]
+  ^{:go/pos {:if [103 2] :lbrace [103 17] :rbrace [105 2]}} (when ^{:go/pos {:dot [103 6] :name-pos [103 7]}} (.-unchecked ^{:go/pos {:name-pos [103 5]}} p)
+    ^{:go/apos {1 [104 10]} :go/pos {:return [104 3]}} (return false))
+
+  ^{:go/pos {:dot [106 4] :lparen [106 10] :name-pos [106 5] :rparen [106 71]}} (.Throw ^{:go/pos {:name-pos [106 2]}} ag ^{:go/pos {:name-pos [106 11]}} TypeError ^{:go/apos {1 [106 22]} :go/pos {:op-pos [106 67]}} (+ "'proxy' trap result violates an invariant: " ^{:go/pos {:name-pos [106 68]}} msg))
+  true)
+
+
+
+^{:go/pos {:doc [110 1] :func [111 1] :lbrace [111 75] :rbrace [113 1] :return [112 2]}} (go/func ^{:go/pos {:name-pos [111 6]}} callTrap "callTrap is ? Call(trap, handler, args).\n" ^{:tag ^{:go/pos {:name-pos [111 69]}} Value :go/pos {:closing [111 67] :opening [111 14]}} [^{:tag ^{:go/pos {:star [111 18]}} (* ^{:go/pos {:name-pos [111 19]}} Agent) :go/pos {:name-pos [111 15]}} ag ^{:tag ^{:go/pos {:name-pos [111 31]}} Value :go/pos {:name-pos [111 26]}} trap ^{:tag ^{:go/pos {:name-pos [111 46]}} Object :go/pos {:name-pos [111 38]}} handler & ^{:tag ^{:go/pos {:ellipsis [111 59]}} (slice ^{:go/pos {:name-pos [111 62]}} Value) :go/pos {:name-pos [111 54]}} args]
+  ^{:go/pos {:lparen [112 13] :rparen [112 37]}} (^{:go/pos {:name-pos [112 9]}} Call ^{:go/pos {:name-pos [112 14]}} ag ^{:go/pos {:name-pos [112 18]}} trap ^{:go/pos {:name-pos [112 24]}} handler ^{:go/pos {:name-pos [112 33]}} args))
+
+
+
+^{:go/pos {:doc [115 1] :func [116 1] :lbrace [116 50] :rbrace [155 1] :return [154 2]}} (go/method ^{:go/pos {:name-pos [116 17]}} GetPrototypeOf "GetPrototypeOf is §10.5.1's.\n" ^{:tag ^{:go/pos {:name-pos [116 43]}} Object :go/pos {:closing [116 41] :opening [116 31] :recv-closing [116 15] :recv-opening [116 6]}} [^{:tag ^{:go/pos {:star [116 9]}} (* ^{:go/pos {:name-pos [116 10]}} Proxy) :go/pos {:name-pos [116 7]}} p ^{:tag ^{:go/pos {:star [116 35]}} (* ^{:go/pos {:name-pos [116 36]}} Agent) :go/pos {:name-pos [116 32]}} ag]
+  ^{:go/pos {:if [117 2] :lbrace [117 20] :rbrace [119 2]}} (when ^{:go/pos {:op-pos [117 5]}} (not ^{:go/pos {:dot [117 8] :lparen [117 17] :name-pos [117 9] :rparen [117 18]}} (.exDeeper ^{:go/pos {:name-pos [117 6]}} ag))
+    ^{:go/apos {1 [118 10]} :go/pos {:return [118 3]}} (return nil))
+
+  ^{:go/pos {:defer [120 2]}} (defer ^{:go/pos {:dot [120 10] :lparen [120 22] :name-pos [120 11] :rparen [120 23]}} (.exShallower ^{:go/pos {:name-pos [120 8]}} ag))
+  (let [^{:go/pos {:tok-pos [121 28]}} (values ^{:go/pos {:name-pos [121 2]}} target ^{:go/pos {:name-pos [121 10]}} handler ^{:go/pos {:name-pos [121 19]}} trap ^{:go/pos {:name-pos [121 25]}} ok) ^{:go/apos {3 [121 42]} :go/pos {:dot [121 32] :lparen [121 37] :name-pos [121 33] :rparen [121 58]}} (.trap ^{:go/pos {:name-pos [121 31]}} p ^{:go/pos {:name-pos [121 38]}} ag "getPrototypeOf")]
+    ^{:go/pos {:if [122 2] :lbrace [122 9] :rbrace [124 2]}} (when ^{:go/pos {:op-pos [122 5]}} (not ^{:go/pos {:name-pos [122 6]}} ok)
+      ^{:go/apos {1 [123 10]} :go/pos {:return [123 3]}} (return nil))
+
+    ^{:go/pos {:if [125 2] :lbrace [125 17] :rbrace [127 2]}} (when ^{:go/apos {2 [125 13]} :go/pos {:op-pos [125 10]}} (== ^{:go/pos {:name-pos [125 5]}} trap nil)
+      ^{:go/pos {:return [126 3]}} (return ^{:go/pos {:dot [126 16] :lparen [126 31] :name-pos [126 17] :rparen [126 34]}} (.GetPrototypeOf ^{:go/pos {:name-pos [126 10]}} target ^{:go/pos {:name-pos [126 32]}} ag)))
+
+    (let [^{:go/pos {:name-pos [128 2] :tok-pos [128 4]}} r ^{:go/pos {:lparen [128 15] :rparen [128 41]}} (^{:go/pos {:name-pos [128 7]}} callTrap ^{:go/pos {:name-pos [128 16]}} ag ^{:go/pos {:name-pos [128 20]}} trap ^{:go/pos {:name-pos [128 26]}} handler ^{:go/pos {:name-pos [128 35]}} target)]
+      ^{:go/pos {:if [129 2] :lbrace [129 17] :rbrace [131 2]}} (when ^{:go/pos {:dot [129 7] :lparen [129 14] :name-pos [129 8] :rparen [129 15]}} (.Abrupt ^{:go/pos {:name-pos [129 5]}} ag)
+        ^{:go/apos {1 [130 10]} :go/pos {:return [130 3]}} (return nil))
+
+      (let [^{:tag ^{:go/pos {:name-pos [132 19]}} Object :go/pos {:name-pos [132 6] :tok-pos [132 2]}} handlerProto (zero ^{:go/pos {:name-pos [132 19]}} Object)]
+        ^{:go/pos {:guard-dot [133 15] :guard-lparen [133 16] :guard-rparen [133 21] :guard-tok [133 11] :lbrace [133 23] :rbrace [139 2] :switch [133 2]}} (type-switch [^{:go/pos {:name-pos [133 9]}} x ^{:go/pos {:name-pos [133 14]}} r]
+          ^{:go/pos {:case [134 2] :colon [134 11]}} (case [^{:go/pos {:name-pos [134 7]}} Null])
+          ^{:go/pos {:case [135 2] :colon [135 13]}} (case [^{:go/pos {:name-pos [135 7]}} Object]
+            ^{:go/pos {:tok-pos [136 16]}} (set! ^{:go/pos {:name-pos [136 3]}} handlerProto ^{:go/pos {:name-pos [136 18]}} x))
+          ^{:go/pos {:case [137 2] :colon [137 9]}} (default
+            ^{:go/pos {:return [138 3]}} (return ^{:go/apos {3 [138 34]} :go/pos {:lparen [138 18] :rparen [138 100]}} (^{:go/pos {:name-pos [138 10]}} objThrow ^{:go/pos {:name-pos [138 19]}} ag ^{:go/pos {:name-pos [138 23]}} TypeError "'getPrototypeOf' on proxy: trap returned neither object nor null"))))
+
+        (let [^{:go/pos {:name-pos [140 2] :tok-pos [140 6]}} ext ^{:go/pos {:dot [140 15] :lparen [140 28] :name-pos [140 16] :rparen [140 31]}} (.IsExtensible ^{:go/pos {:name-pos [140 9]}} target ^{:go/pos {:name-pos [140 29]}} ag)]
+          ^{:go/pos {:if [141 2] :lbrace [141 17] :rbrace [143 2]}} (when ^{:go/pos {:dot [141 7] :lparen [141 14] :name-pos [141 8] :rparen [141 15]}} (.Abrupt ^{:go/pos {:name-pos [141 5]}} ag)
+            ^{:go/apos {1 [142 10]} :go/pos {:return [142 3]}} (return nil))
+
+          ^{:go/pos {:if [144 2] :lbrace [144 9] :rbrace [146 2]}} (when ^{:go/pos {:name-pos [144 5]}} ext
+            ^{:go/pos {:return [145 3]}} (return ^{:go/pos {:name-pos [145 10]}} handlerProto))
+
+          (let [^{:go/pos {:name-pos [147 2] :tok-pos [147 14]}} targetProto ^{:go/pos {:dot [147 23] :lparen [147 38] :name-pos [147 24] :rparen [147 41]}} (.GetPrototypeOf ^{:go/pos {:name-pos [147 17]}} target ^{:go/pos {:name-pos [147 39]}} ag)]
+            ^{:go/pos {:if [148 2] :lbrace [148 17] :rbrace [150 2]}} (when ^{:go/pos {:dot [148 7] :lparen [148 14] :name-pos [148 8] :rparen [148 15]}} (.Abrupt ^{:go/pos {:name-pos [148 5]}} ag)
+              ^{:go/apos {1 [149 10]} :go/pos {:return [149 3]}} (return nil))
+
+            ^{:go/pos {:if [151 2] :lbrace [151 107] :rbrace [153 2]}} (when ^{:go/pos {:op-pos [151 44]}} (and ^{:go/pos {:op-pos [151 5]}} (not ^{:go/pos {:lparen [151 16] :rparen [151 42]}} (^{:go/pos {:name-pos [151 6]}} sameObject ^{:go/pos {:name-pos [151 17]}} handlerProto ^{:go/pos {:name-pos [151 31]}} targetProto)) ^{:go/apos {3 [151 62]} :go/pos {:dot [151 48] :lparen [151 57] :name-pos [151 49] :rparen [151 105]}} (.violated ^{:go/pos {:name-pos [151 47]}} p ^{:go/pos {:name-pos [151 58]}} ag "getPrototypeOf of a non-extensible target"))
+              ^{:go/apos {1 [152 10]} :go/pos {:return [152 3]}} (return nil))
+
+            ^{:go/pos {:name-pos [154 9]}} handlerProto))))))
+
+
+
+^{:go/pos {:doc [157 1] :func [158 1] :lbrace [158 58] :rbrace [193 1] :return [192 2]}} (go/method ^{:go/pos {:name-pos [158 17]}} SetPrototypeOf "SetPrototypeOf is §10.5.2's.\n" ^{:tag ^{:go/pos {:name-pos [158 53]}} bool :go/pos {:closing [158 51] :opening [158 31] :recv-closing [158 15] :recv-opening [158 6]}} [^{:tag ^{:go/pos {:star [158 9]}} (* ^{:go/pos {:name-pos [158 10]}} Proxy) :go/pos {:name-pos [158 7]}} p ^{:tag ^{:go/pos {:star [158 35]}} (* ^{:go/pos {:name-pos [158 36]}} Agent) :go/pos {:name-pos [158 32]}} ag ^{:tag ^{:go/pos {:name-pos [158 45]}} Object :go/pos {:name-pos [158 43]}} v]
+  ^{:go/pos {:if [159 2] :lbrace [159 20] :rbrace [161 2]}} (when ^{:go/pos {:op-pos [159 5]}} (not ^{:go/pos {:dot [159 8] :lparen [159 17] :name-pos [159 9] :rparen [159 18]}} (.exDeeper ^{:go/pos {:name-pos [159 6]}} ag))
+    ^{:go/apos {1 [160 10]} :go/pos {:return [160 3]}} (return false))
+
+  ^{:go/pos {:defer [162 2]}} (defer ^{:go/pos {:dot [162 10] :lparen [162 22] :name-pos [162 11] :rparen [162 23]}} (.exShallower ^{:go/pos {:name-pos [162 8]}} ag))
+  (let [^{:go/pos {:tok-pos [163 28]}} (values ^{:go/pos {:name-pos [163 2]}} target ^{:go/pos {:name-pos [163 10]}} handler ^{:go/pos {:name-pos [163 19]}} trap ^{:go/pos {:name-pos [163 25]}} ok) ^{:go/apos {3 [163 42]} :go/pos {:dot [163 32] :lparen [163 37] :name-pos [163 33] :rparen [163 58]}} (.trap ^{:go/pos {:name-pos [163 31]}} p ^{:go/pos {:name-pos [163 38]}} ag "setPrototypeOf")]
+    ^{:go/pos {:if [164 2] :lbrace [164 9] :rbrace [166 2]}} (when ^{:go/pos {:op-pos [164 5]}} (not ^{:go/pos {:name-pos [164 6]}} ok)
+      ^{:go/apos {1 [165 10]} :go/pos {:return [165 3]}} (return false))
+
+    ^{:go/pos {:if [167 2] :lbrace [167 17] :rbrace [169 2]}} (when ^{:go/apos {2 [167 13]} :go/pos {:op-pos [167 10]}} (== ^{:go/pos {:name-pos [167 5]}} trap nil)
+      ^{:go/pos {:return [168 3]}} (return ^{:go/pos {:dot [168 16] :lparen [168 31] :name-pos [168 17] :rparen [168 37]}} (.SetPrototypeOf ^{:go/pos {:name-pos [168 10]}} target ^{:go/pos {:name-pos [168 32]}} ag ^{:go/pos {:name-pos [168 36]}} v)))
+
+    (let [^{:tag ^{:go/pos {:name-pos [170 9]}} Value :go/pos {:name-pos [170 6] :tok-pos [170 2]}} vv ^{:go/pos {:lbrace [170 21] :rbrace [170 22]}} (lit ^{:go/pos {:name-pos [170 17]}} Null)]
+      ^{:go/pos {:if [171 2] :lbrace [171 14] :rbrace [173 2]}} (when ^{:go/apos {2 [171 10]} :go/pos {:op-pos [171 7]}} (!= ^{:go/pos {:name-pos [171 5]}} v nil)
+        ^{:go/pos {:tok-pos [172 6]}} (set! ^{:go/pos {:name-pos [172 3]}} vv ^{:go/pos {:name-pos [172 8]}} v))
+
+      (let [^{:go/pos {:name-pos [174 2] :tok-pos [174 4]}} r ^{:go/pos {:lparen [174 15] :rparen [174 45]}} (^{:go/pos {:name-pos [174 7]}} callTrap ^{:go/pos {:name-pos [174 16]}} ag ^{:go/pos {:name-pos [174 20]}} trap ^{:go/pos {:name-pos [174 26]}} handler ^{:go/pos {:name-pos [174 35]}} target ^{:go/pos {:name-pos [174 43]}} vv)]
+        ^{:go/pos {:if [175 2] :lbrace [175 34] :rbrace [177 2]}} (when ^{:go/pos {:op-pos [175 17]}} (or ^{:go/pos {:dot [175 7] :lparen [175 14] :name-pos [175 8] :rparen [175 15]}} (.Abrupt ^{:go/pos {:name-pos [175 5]}} ag) ^{:go/pos {:op-pos [175 20]}} (not ^{:go/pos {:lparen [175 30] :rparen [175 32]}} (^{:go/pos {:name-pos [175 21]}} ToBoolean ^{:go/pos {:name-pos [175 31]}} r)))
+          ^{:go/apos {1 [176 10]} :go/pos {:return [176 3]}} (return false))
+
+        (let [^{:go/pos {:name-pos [178 2] :tok-pos [178 6]}} ext ^{:go/pos {:dot [178 15] :lparen [178 28] :name-pos [178 16] :rparen [178 31]}} (.IsExtensible ^{:go/pos {:name-pos [178 9]}} target ^{:go/pos {:name-pos [178 29]}} ag)]
+          ^{:go/pos {:if [179 2] :lbrace [179 17] :rbrace [181 2]}} (when ^{:go/pos {:dot [179 7] :lparen [179 14] :name-pos [179 8] :rparen [179 15]}} (.Abrupt ^{:go/pos {:name-pos [179 5]}} ag)
+            ^{:go/apos {1 [180 10]} :go/pos {:return [180 3]}} (return false))
+
+          ^{:go/pos {:if [182 2] :lbrace [182 9] :rbrace [184 2]}} (when ^{:go/pos {:name-pos [182 5]}} ext
+            ^{:go/apos {1 [183 10]} :go/pos {:return [183 3]}} (return true))
+
+          ^{:go/apos {4 [192 9]}} (let [^{:go/pos {:name-pos [185 2] :tok-pos [185 14]}} targetProto ^{:go/pos {:dot [185 23] :lparen [185 38] :name-pos [185 24] :rparen [185 41]}} (.GetPrototypeOf ^{:go/pos {:name-pos [185 17]}} target ^{:go/pos {:name-pos [185 39]}} ag)]
+            ^{:go/pos {:if [186 2] :lbrace [186 17] :rbrace [188 2]}} (when ^{:go/pos {:dot [186 7] :lparen [186 14] :name-pos [186 8] :rparen [186 15]}} (.Abrupt ^{:go/pos {:name-pos [186 5]}} ag)
+              ^{:go/apos {1 [187 10]} :go/pos {:return [187 3]}} (return false))
+
+            ^{:go/pos {:if [189 2] :lbrace [189 96] :rbrace [191 2]}} (when ^{:go/pos {:op-pos [189 33]}} (and ^{:go/pos {:op-pos [189 5]}} (not ^{:go/pos {:lparen [189 16] :rparen [189 31]}} (^{:go/pos {:name-pos [189 6]}} sameObject ^{:go/pos {:name-pos [189 17]}} v ^{:go/pos {:name-pos [189 20]}} targetProto)) ^{:go/apos {3 [189 51]} :go/pos {:dot [189 37] :lparen [189 46] :name-pos [189 38] :rparen [189 94]}} (.violated ^{:go/pos {:name-pos [189 36]}} p ^{:go/pos {:name-pos [189 47]}} ag "setPrototypeOf of a non-extensible target"))
+              ^{:go/apos {1 [190 10]} :go/pos {:return [190 3]}} (return false))
+
+            true))))))
+
+
+
+^{:go/pos {:doc [195 1] :func [196 1] :lbrace [196 46] :rbrace [221 1] :return [220 2]}} (go/method ^{:go/pos {:name-pos [196 17]}} IsExtensible "IsExtensible is §10.5.3's.\n" ^{:tag ^{:go/pos {:name-pos [196 41]}} bool :go/pos {:closing [196 39] :opening [196 29] :recv-closing [196 15] :recv-opening [196 6]}} [^{:tag ^{:go/pos {:star [196 9]}} (* ^{:go/pos {:name-pos [196 10]}} Proxy) :go/pos {:name-pos [196 7]}} p ^{:tag ^{:go/pos {:star [196 33]}} (* ^{:go/pos {:name-pos [196 34]}} Agent) :go/pos {:name-pos [196 30]}} ag]
+  ^{:go/pos {:if [197 2] :lbrace [197 20] :rbrace [199 2]}} (when ^{:go/pos {:op-pos [197 5]}} (not ^{:go/pos {:dot [197 8] :lparen [197 17] :name-pos [197 9] :rparen [197 18]}} (.exDeeper ^{:go/pos {:name-pos [197 6]}} ag))
+    ^{:go/apos {1 [198 10]} :go/pos {:return [198 3]}} (return false))
+
+  ^{:go/pos {:defer [200 2]}} (defer ^{:go/pos {:dot [200 10] :lparen [200 22] :name-pos [200 11] :rparen [200 23]}} (.exShallower ^{:go/pos {:name-pos [200 8]}} ag))
+  (let [^{:go/pos {:tok-pos [201 28]}} (values ^{:go/pos {:name-pos [201 2]}} target ^{:go/pos {:name-pos [201 10]}} handler ^{:go/pos {:name-pos [201 19]}} trap ^{:go/pos {:name-pos [201 25]}} ok) ^{:go/apos {3 [201 42]} :go/pos {:dot [201 32] :lparen [201 37] :name-pos [201 33] :rparen [201 56]}} (.trap ^{:go/pos {:name-pos [201 31]}} p ^{:go/pos {:name-pos [201 38]}} ag "isExtensible")]
+    ^{:go/pos {:if [202 2] :lbrace [202 9] :rbrace [204 2]}} (when ^{:go/pos {:op-pos [202 5]}} (not ^{:go/pos {:name-pos [202 6]}} ok)
+      ^{:go/apos {1 [203 10]} :go/pos {:return [203 3]}} (return false))
+
+    ^{:go/pos {:if [205 2] :lbrace [205 17] :rbrace [207 2]}} (when ^{:go/apos {2 [205 13]} :go/pos {:op-pos [205 10]}} (== ^{:go/pos {:name-pos [205 5]}} trap nil)
+      ^{:go/pos {:return [206 3]}} (return ^{:go/pos {:dot [206 16] :lparen [206 29] :name-pos [206 17] :rparen [206 32]}} (.IsExtensible ^{:go/pos {:name-pos [206 10]}} target ^{:go/pos {:name-pos [206 30]}} ag)))
+
+    (let [^{:go/pos {:name-pos [208 2] :tok-pos [208 4]}} r ^{:go/pos {:lparen [208 15] :rparen [208 41]}} (^{:go/pos {:name-pos [208 7]}} callTrap ^{:go/pos {:name-pos [208 16]}} ag ^{:go/pos {:name-pos [208 20]}} trap ^{:go/pos {:name-pos [208 26]}} handler ^{:go/pos {:name-pos [208 35]}} target)]
+      ^{:go/pos {:if [209 2] :lbrace [209 17] :rbrace [211 2]}} (when ^{:go/pos {:dot [209 7] :lparen [209 14] :name-pos [209 8] :rparen [209 15]}} (.Abrupt ^{:go/pos {:name-pos [209 5]}} ag)
+        ^{:go/apos {1 [210 10]} :go/pos {:return [210 3]}} (return false))
+
+      (let [^{:go/pos {:name-pos [212 2] :tok-pos [212 9]}} result ^{:go/pos {:lparen [212 21] :rparen [212 23]}} (^{:go/pos {:name-pos [212 12]}} ToBoolean ^{:go/pos {:name-pos [212 22]}} r)
+          ^{:go/pos {:name-pos [213 2] :tok-pos [213 15]}} targetResult ^{:go/pos {:dot [213 24] :lparen [213 37] :name-pos [213 25] :rparen [213 40]}} (.IsExtensible ^{:go/pos {:name-pos [213 18]}} target ^{:go/pos {:name-pos [213 38]}} ag)]
+        ^{:go/pos {:if [214 2] :lbrace [214 17] :rbrace [216 2]}} (when ^{:go/pos {:dot [214 7] :lparen [214 14] :name-pos [214 8] :rparen [214 15]}} (.Abrupt ^{:go/pos {:name-pos [214 5]}} ag)
+          ^{:go/apos {1 [215 10]} :go/pos {:return [215 3]}} (return false))
+
+        ^{:go/pos {:if [217 2] :lbrace [217 88] :rbrace [219 2]}} (when ^{:go/pos {:op-pos [217 28]}} (and ^{:go/pos {:op-pos [217 12]}} (!= ^{:go/pos {:name-pos [217 5]}} result ^{:go/pos {:name-pos [217 15]}} targetResult) ^{:go/apos {3 [217 46]} :go/pos {:dot [217 32] :lparen [217 41] :name-pos [217 33] :rparen [217 86]}} (.violated ^{:go/pos {:name-pos [217 31]}} p ^{:go/pos {:name-pos [217 42]}} ag "isExtensible differs from the target's"))
+          ^{:go/apos {1 [218 10]} :go/pos {:return [218 3]}} (return false))
+
+        ^{:go/pos {:name-pos [220 9]}} result))))
+
+
+
+^{:go/pos {:doc [223 1] :func [224 1] :lbrace [224 51] :rbrace [251 1] :return [250 2]}} (go/method ^{:go/pos {:name-pos [224 17]}} PreventExtensions "PreventExtensions is §10.5.4's.\n" ^{:tag ^{:go/pos {:name-pos [224 46]}} bool :go/pos {:closing [224 44] :opening [224 34] :recv-closing [224 15] :recv-opening [224 6]}} [^{:tag ^{:go/pos {:star [224 9]}} (* ^{:go/pos {:name-pos [224 10]}} Proxy) :go/pos {:name-pos [224 7]}} p ^{:tag ^{:go/pos {:star [224 38]}} (* ^{:go/pos {:name-pos [224 39]}} Agent) :go/pos {:name-pos [224 35]}} ag]
+  ^{:go/pos {:if [225 2] :lbrace [225 20] :rbrace [227 2]}} (when ^{:go/pos {:op-pos [225 5]}} (not ^{:go/pos {:dot [225 8] :lparen [225 17] :name-pos [225 9] :rparen [225 18]}} (.exDeeper ^{:go/pos {:name-pos [225 6]}} ag))
+    ^{:go/apos {1 [226 10]} :go/pos {:return [226 3]}} (return false))
+
+  ^{:go/pos {:defer [228 2]}} (defer ^{:go/pos {:dot [228 10] :lparen [228 22] :name-pos [228 11] :rparen [228 23]}} (.exShallower ^{:go/pos {:name-pos [228 8]}} ag))
+  (let [^{:go/pos {:tok-pos [229 28]}} (values ^{:go/pos {:name-pos [229 2]}} target ^{:go/pos {:name-pos [229 10]}} handler ^{:go/pos {:name-pos [229 19]}} trap ^{:go/pos {:name-pos [229 25]}} ok) ^{:go/apos {3 [229 42]} :go/pos {:dot [229 32] :lparen [229 37] :name-pos [229 33] :rparen [229 61]}} (.trap ^{:go/pos {:name-pos [229 31]}} p ^{:go/pos {:name-pos [229 38]}} ag "preventExtensions")]
+    ^{:go/pos {:if [230 2] :lbrace [230 9] :rbrace [232 2]}} (when ^{:go/pos {:op-pos [230 5]}} (not ^{:go/pos {:name-pos [230 6]}} ok)
+      ^{:go/apos {1 [231 10]} :go/pos {:return [231 3]}} (return false))
+
+    ^{:go/pos {:if [233 2] :lbrace [233 17] :rbrace [235 2]}} (when ^{:go/apos {2 [233 13]} :go/pos {:op-pos [233 10]}} (== ^{:go/pos {:name-pos [233 5]}} trap nil)
+      ^{:go/pos {:return [234 3]}} (return ^{:go/pos {:dot [234 16] :lparen [234 34] :name-pos [234 17] :rparen [234 37]}} (.PreventExtensions ^{:go/pos {:name-pos [234 10]}} target ^{:go/pos {:name-pos [234 35]}} ag)))
+
+    (let [^{:go/pos {:name-pos [236 2] :tok-pos [236 4]}} r ^{:go/pos {:lparen [236 15] :rparen [236 41]}} (^{:go/pos {:name-pos [236 7]}} callTrap ^{:go/pos {:name-pos [236 16]}} ag ^{:go/pos {:name-pos [236 20]}} trap ^{:go/pos {:name-pos [236 26]}} handler ^{:go/pos {:name-pos [236 35]}} target)]
+      ^{:go/pos {:if [237 2] :lbrace [237 17] :rbrace [239 2]}} (when ^{:go/pos {:dot [237 7] :lparen [237 14] :name-pos [237 8] :rparen [237 15]}} (.Abrupt ^{:go/pos {:name-pos [237 5]}} ag)
+        ^{:go/apos {1 [238 10]} :go/pos {:return [238 3]}} (return false))
+
+      (let [^{:go/pos {:name-pos [240 2] :tok-pos [240 9]}} result ^{:go/pos {:lparen [240 21] :rparen [240 23]}} (^{:go/pos {:name-pos [240 12]}} ToBoolean ^{:go/pos {:name-pos [240 22]}} r)]
+        ^{:go/pos {:if [241 2] :lbrace [241 12] :rbrace [249 2]}} (when ^{:go/pos {:name-pos [241 5]}} result
+          (let [^{:go/pos {:name-pos [242 3] :tok-pos [242 7]}} ext ^{:go/pos {:dot [242 16] :lparen [242 29] :name-pos [242 17] :rparen [242 32]}} (.IsExtensible ^{:go/pos {:name-pos [242 10]}} target ^{:go/pos {:name-pos [242 30]}} ag)]
+            ^{:go/pos {:if [243 3] :lbrace [243 18] :rbrace [245 3]}} (when ^{:go/pos {:dot [243 8] :lparen [243 15] :name-pos [243 9] :rparen [243 16]}} (.Abrupt ^{:go/pos {:name-pos [243 6]}} ag)
+              ^{:go/apos {1 [244 11]} :go/pos {:return [244 4]}} (return false))
+
+            ^{:go/pos {:if [246 3] :lbrace [246 78] :rbrace [248 3]}} (when ^{:go/pos {:op-pos [246 10]}} (and ^{:go/pos {:name-pos [246 6]}} ext ^{:go/apos {3 [246 28]} :go/pos {:dot [246 14] :lparen [246 23] :name-pos [246 15] :rparen [246 76]}} (.violated ^{:go/pos {:name-pos [246 13]}} p ^{:go/pos {:name-pos [246 24]}} ag "preventExtensions true of an extensible target"))
+              ^{:go/apos {1 [247 11]} :go/pos {:return [247 4]}} (return false))))
+
+
+        ^{:go/pos {:name-pos [250 9]}} result))))
+
+
+
+^{:go/pos {:doc [253 1] :func [254 1] :lbrace [254 63] :rbrace [319 1]}} (go/method ^{:go/pos {:name-pos [254 17]}} GetOwnProperty "GetOwnProperty is §10.5.5's.\n" ^{:go/pos {:closing [254 48] :opening [254 31] :recv-closing [254 15] :recv-opening [254 6]}} [^{:tag ^{:go/pos {:star [254 9]}} (* ^{:go/pos {:name-pos [254 10]}} Proxy) :go/pos {:name-pos [254 7]}} p ^{:tag ^{:go/pos {:star [254 35]}} (* ^{:go/pos {:name-pos [254 36]}} Agent) :go/pos {:name-pos [254 32]}} ag ^{:tag ^{:go/pos {:name-pos [254 45]}} Key :go/pos {:name-pos [254 43]}} k] :results ^{:go/pos {:closing [254 61] :opening [254 50]}} [^{:go/pos {:name-pos [254 51]}} Desc ^{:go/pos {:name-pos [254 57]}} bool]
+  ^{:go/pos {:if [255 2] :lbrace [255 20] :rbrace [257 2]}} (when ^{:go/pos {:op-pos [255 5]}} (not ^{:go/pos {:dot [255 8] :lparen [255 17] :name-pos [255 9] :rparen [255 18]}} (.exDeeper ^{:go/pos {:name-pos [255 6]}} ag))
+    ^{:go/apos {2 [256 18]} :go/pos {:return [256 3]}} (return ^{:go/pos {:lbrace [256 14] :rbrace [256 15]}} (lit ^{:go/pos {:name-pos [256 10]}} Desc) false))
+
+  ^{:go/pos {:defer [258 2]}} (defer ^{:go/pos {:dot [258 10] :lparen [258 22] :name-pos [258 11] :rparen [258 23]}} (.exShallower ^{:go/pos {:name-pos [258 8]}} ag))
+  (let [^{:go/pos {:tok-pos [259 28]}} (values ^{:go/pos {:name-pos [259 2]}} target ^{:go/pos {:name-pos [259 10]}} handler ^{:go/pos {:name-pos [259 19]}} trap ^{:go/pos {:name-pos [259 25]}} ok) ^{:go/apos {3 [259 42]} :go/pos {:dot [259 32] :lparen [259 37] :name-pos [259 33] :rparen [259 68]}} (.trap ^{:go/pos {:name-pos [259 31]}} p ^{:go/pos {:name-pos [259 38]}} ag "getOwnPropertyDescriptor")]
+    ^{:go/pos {:if [260 2] :lbrace [260 9] :rbrace [262 2]}} (when ^{:go/pos {:op-pos [260 5]}} (not ^{:go/pos {:name-pos [260 6]}} ok)
+      ^{:go/apos {2 [261 18]} :go/pos {:return [261 3]}} (return ^{:go/pos {:lbrace [261 14] :rbrace [261 15]}} (lit ^{:go/pos {:name-pos [261 10]}} Desc) false))
+
+    ^{:go/pos {:if [263 2] :lbrace [263 17] :rbrace [265 2]}} (when ^{:go/apos {2 [263 13]} :go/pos {:op-pos [263 10]}} (== ^{:go/pos {:name-pos [263 5]}} trap nil)
+      ^{:go/pos {:return [264 3]}} (return ^{:go/pos {:dot [264 16] :lparen [264 31] :name-pos [264 17] :rparen [264 37]}} (.GetOwnProperty ^{:go/pos {:name-pos [264 10]}} target ^{:go/pos {:name-pos [264 32]}} ag ^{:go/pos {:name-pos [264 36]}} k)))
+
+    (let [^{:go/pos {:name-pos [266 2] :tok-pos [266 4]}} r ^{:go/pos {:lparen [266 15] :rparen [266 52]}} (^{:go/pos {:name-pos [266 7]}} callTrap ^{:go/pos {:name-pos [266 16]}} ag ^{:go/pos {:name-pos [266 20]}} trap ^{:go/pos {:name-pos [266 26]}} handler ^{:go/pos {:name-pos [266 35]}} target ^{:go/pos {:dot [266 44] :lparen [266 50] :name-pos [266 45] :rparen [266 51]}} (.Value ^{:go/pos {:name-pos [266 43]}} k))]
+      ^{:go/pos {:if [267 2] :lbrace [267 17] :rbrace [269 2]}} (when ^{:go/pos {:dot [267 7] :lparen [267 14] :name-pos [267 8] :rparen [267 15]}} (.Abrupt ^{:go/pos {:name-pos [267 5]}} ag)
+        ^{:go/apos {2 [268 18]} :go/pos {:return [268 3]}} (return ^{:go/pos {:lbrace [268 14] :rbrace [268 15]}} (lit ^{:go/pos {:name-pos [268 10]}} Desc) false))
+
+      (let [^{:go/pos {:tok-pos [270 14]}} (values ^{:go/pos {:name-pos [270 2]}} _ ^{:go/pos {:name-pos [270 5]}} isObject) ^{:go/pos {:dot [270 18] :lparen [270 19] :rparen [270 26]}} (assert ^{:go/pos {:name-pos [270 20]}} Object ^{:go/pos {:name-pos [270 17]}} r)]
+        ^{:go/pos {:if [271 2] :lbrace [271 45] :rbrace [274 2]}} (when ^{:go/pos {:op-pos [271 15]}} (and ^{:go/pos {:op-pos [271 5]}} (not ^{:go/pos {:name-pos [271 6]}} isObject) ^{:go/pos {:op-pos [271 28]}} (!= ^{:go/pos {:lparen [271 24] :rparen [271 26]}} (^{:go/pos {:name-pos [271 18]}} TypeOf ^{:go/pos {:name-pos [271 25]}} r) ^{:go/pos {:name-pos [271 31]}} TypeUndefined))
+          ^{:go/apos {3 [272 23]} :go/pos {:dot [272 5] :lparen [272 11] :name-pos [272 6] :rparen [272 104]}} (.Throw ^{:go/pos {:name-pos [272 3]}} ag ^{:go/pos {:name-pos [272 12]}} TypeError "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined")
+          ^{:go/apos {2 [273 18]} :go/pos {:return [273 3]}} (return ^{:go/pos {:lbrace [273 14] :rbrace [273 15]}} (lit ^{:go/pos {:name-pos [273 10]}} Desc) false))
+
+        (let [^{:go/pos {:tok-pos [275 24]}} (values ^{:go/pos {:name-pos [275 2]}} targetDesc ^{:go/pos {:name-pos [275 14]}} targetHas) ^{:go/pos {:dot [275 33] :lparen [275 48] :name-pos [275 34] :rparen [275 54]}} (.GetOwnProperty ^{:go/pos {:name-pos [275 27]}} target ^{:go/pos {:name-pos [275 49]}} ag ^{:go/pos {:name-pos [275 53]}} k)]
+          ^{:go/pos {:if [276 2] :lbrace [276 17] :rbrace [278 2]}} (when ^{:go/pos {:dot [276 7] :lparen [276 14] :name-pos [276 8] :rparen [276 15]}} (.Abrupt ^{:go/pos {:name-pos [276 5]}} ag)
+            ^{:go/apos {2 [277 18]} :go/pos {:return [277 3]}} (return ^{:go/pos {:lbrace [277 14] :rbrace [277 15]}} (lit ^{:go/pos {:name-pos [277 10]}} Desc) false))
+
+          ^{:go/pos {:if [279 2] :lbrace [279 15] :rbrace [294 2]}} (when ^{:go/pos {:op-pos [279 5]}} (not ^{:go/pos {:name-pos [279 6]}} isObject)
+            ^{:go/pos {:if [280 3] :lbrace [280 17] :rbrace [282 3]}} (when ^{:go/pos {:op-pos [280 6]}} (not ^{:go/pos {:name-pos [280 7]}} targetHas)
+              ^{:go/apos {2 [281 19]} :go/pos {:return [281 4]}} (return ^{:go/pos {:lbrace [281 15] :rbrace [281 16]}} (lit ^{:go/pos {:name-pos [281 11]}} Desc) false))
+
+            ^{:go/pos {:if [283 3] :lbrace [283 96] :rbrace [285 3]}} (when ^{:go/pos {:op-pos [283 31]}} (and ^{:go/pos {:op-pos [283 6]}} (not ^{:go/pos {:dot [283 17] :name-pos [283 18]}} (.-Configurable ^{:go/pos {:name-pos [283 7]}} targetDesc)) ^{:go/apos {3 [283 49]} :go/pos {:dot [283 35] :lparen [283 44] :name-pos [283 36] :rparen [283 94]}} (.violated ^{:go/pos {:name-pos [283 34]}} p ^{:go/pos {:name-pos [283 45]}} ag "a non-configurable property reported absent"))
+              ^{:go/apos {2 [284 19]} :go/pos {:return [284 4]}} (return ^{:go/pos {:lbrace [284 15] :rbrace [284 16]}} (lit ^{:go/pos {:name-pos [284 11]}} Desc) false))
+
+            (let [^{:go/pos {:name-pos [286 3] :tok-pos [286 7]}} ext ^{:go/pos {:dot [286 16] :lparen [286 29] :name-pos [286 17] :rparen [286 32]}} (.IsExtensible ^{:go/pos {:name-pos [286 10]}} target ^{:go/pos {:name-pos [286 30]}} ag)]
+              ^{:go/pos {:if [287 3] :lbrace [287 18] :rbrace [289 3]}} (when ^{:go/pos {:dot [287 8] :lparen [287 15] :name-pos [287 9] :rparen [287 16]}} (.Abrupt ^{:go/pos {:name-pos [287 6]}} ag)
+                ^{:go/apos {2 [288 19]} :go/pos {:return [288 4]}} (return ^{:go/pos {:lbrace [288 15] :rbrace [288 16]}} (lit ^{:go/pos {:name-pos [288 11]}} Desc) false))
+
+              ^{:go/pos {:if [290 3] :lbrace [290 86] :rbrace [292 3]}} (when ^{:go/pos {:op-pos [290 11]}} (and ^{:go/pos {:op-pos [290 6]}} (not ^{:go/pos {:name-pos [290 7]}} ext) ^{:go/apos {3 [290 29]} :go/pos {:dot [290 15] :lparen [290 24] :name-pos [290 16] :rparen [290 84]}} (.violated ^{:go/pos {:name-pos [290 14]}} p ^{:go/pos {:name-pos [290 25]}} ag "a property of a non-extensible target reported absent"))
+                ^{:go/apos {2 [291 19]} :go/pos {:return [291 4]}} (return ^{:go/pos {:lbrace [291 15] :rbrace [291 16]}} (lit ^{:go/pos {:name-pos [291 11]}} Desc) false))
+
+              ^{:go/apos {2 [293 18]} :go/pos {:return [293 3]}} (return ^{:go/pos {:lbrace [293 14] :rbrace [293 15]}} (lit ^{:go/pos {:name-pos [293 10]}} Desc) false)))
+
+          (let [^{:go/pos {:name-pos [295 2] :tok-pos [295 6]}} ext ^{:go/pos {:dot [295 15] :lparen [295 28] :name-pos [295 16] :rparen [295 31]}} (.IsExtensible ^{:go/pos {:name-pos [295 9]}} target ^{:go/pos {:name-pos [295 29]}} ag)]
+            ^{:go/pos {:if [296 2] :lbrace [296 17] :rbrace [298 2]}} (when ^{:go/pos {:dot [296 7] :lparen [296 14] :name-pos [296 8] :rparen [296 15]}} (.Abrupt ^{:go/pos {:name-pos [296 5]}} ag)
+              ^{:go/apos {2 [297 18]} :go/pos {:return [297 3]}} (return ^{:go/pos {:lbrace [297 14] :rbrace [297 15]}} (lit ^{:go/pos {:name-pos [297 10]}} Desc) false))
+
+            (let [^{:go/pos {:name-pos [299 2] :tok-pos [299 13]}} resultDesc ^{:go/pos {:lparen [299 36] :rparen [299 42]}} (^{:go/pos {:name-pos [299 16]}} ToPropertyDescriptor ^{:go/pos {:name-pos [299 37]}} ag ^{:go/pos {:name-pos [299 41]}} r)]
+              ^{:go/pos {:if [300 2] :lbrace [300 17] :rbrace [302 2]}} (when ^{:go/pos {:dot [300 7] :lparen [300 14] :name-pos [300 8] :rparen [300 15]}} (.Abrupt ^{:go/pos {:name-pos [300 5]}} ag)
+                ^{:go/apos {2 [301 18]} :go/pos {:return [301 3]}} (return ^{:go/pos {:lbrace [301 14] :rbrace [301 15]}} (lit ^{:go/pos {:name-pos [301 10]}} Desc) false))
+
+              ^{:go/pos {:tok-pos [303 13]}} (set! ^{:go/pos {:name-pos [303 2]}} resultDesc ^{:go/pos {:lparen [303 41] :rparen [303 52]}} (^{:go/pos {:name-pos [303 15]}} CompletePropertyDescriptor ^{:go/pos {:name-pos [303 42]}} resultDesc))
+              ^{:go/pos {:if [304 2] :lbrace [305 65] :rbrace [307 2]}} (when ^{:go/pos {:op-pos [304 81]}} (and ^{:go/pos {:op-pos [304 5]}} (not ^{:go/pos {:lparen [304 36] :rparen [304 79]}} (^{:go/pos {:name-pos [304 6]}} IsCompatiblePropertyDescriptor ^{:go/pos {:name-pos [304 37]}} ag ^{:go/pos {:name-pos [304 41]}} ext ^{:go/pos {:name-pos [304 46]}} resultDesc ^{:go/pos {:name-pos [304 58]}} targetDesc ^{:go/pos {:name-pos [304 70]}} targetHas))
+                  ^{:go/apos {3 [305 18]} :go/pos {:dot [305 4] :lparen [305 13] :name-pos [305 5] :rparen [305 63]}} (.violated ^{:go/pos {:name-pos [305 3]}} p ^{:go/pos {:name-pos [305 14]}} ag "a descriptor incompatible with the target's"))
+                ^{:go/apos {2 [306 18]} :go/pos {:return [306 3]}} (return ^{:go/pos {:lbrace [306 14] :rbrace [306 15]}} (lit ^{:go/pos {:name-pos [306 10]}} Desc) false))
+
+              ^{:go/pos {:if [308 2] :lbrace [308 30] :rbrace [317 2]}} (when ^{:go/pos {:op-pos [308 5]}} (not ^{:go/pos {:dot [308 16] :name-pos [308 17]}} (.-Configurable ^{:go/pos {:name-pos [308 6]}} resultDesc))
+                ^{:go/pos {:if [309 3] :lbrace [310 104] :rbrace [312 3]}} (when ^{:go/pos {:op-pos [309 46]}} (and ^:go/paren ^{:go/parens [[[309 6] [309 44]]] :go/pos {:op-pos [309 18]}} (or ^{:go/pos {:op-pos [309 7]}} (not ^{:go/pos {:name-pos [309 8]}} targetHas) ^{:go/pos {:dot [309 31] :name-pos [309 32]}} (.-Configurable ^{:go/pos {:name-pos [309 21]}} targetDesc))
+                    ^{:go/apos {3 [310 19]} :go/pos {:dot [310 5] :lparen [310 14] :name-pos [310 6] :rparen [310 102]}} (.violated ^{:go/pos {:name-pos [310 4]}} p ^{:go/pos {:name-pos [310 15]}} ag "a property reported non-configurable that is configurable or absent on the target"))
+                  ^{:go/apos {2 [311 19]} :go/pos {:return [311 4]}} (return ^{:go/pos {:lbrace [311 15] :rbrace [311 16]}} (lit ^{:go/pos {:name-pos [311 11]}} Desc) false))
+
+                ^{:go/pos {:if [313 3] :lbrace [314 86] :rbrace [316 3]}} (when ^{:go/ops [[313 34] [313 58] [313 81]] :go/pos {:op-pos [313 81]}} (and ^{:go/pos {:dot [313 16] :lparen [313 20] :name-pos [313 17] :rparen [313 32]}} (.Has ^{:go/pos {:name-pos [313 6]}} resultDesc ^{:go/pos {:name-pos [313 21]}} HasWritable) ^{:go/pos {:op-pos [313 37]}} (not ^{:go/pos {:dot [313 48] :name-pos [313 49]}} (.-Writable ^{:go/pos {:name-pos [313 38]}} resultDesc)) ^{:go/pos {:dot [313 71] :name-pos [313 72]}} (.-Writable ^{:go/pos {:name-pos [313 61]}} targetDesc)
+                    ^{:go/apos {3 [314 19]} :go/pos {:dot [314 5] :lparen [314 14] :name-pos [314 6] :rparen [314 84]}} (.violated ^{:go/pos {:name-pos [314 4]}} p ^{:go/pos {:name-pos [314 15]}} ag "a property reported non-writable that is writable on the target"))
+                  ^{:go/apos {2 [315 19]} :go/pos {:return [315 4]}} (return ^{:go/pos {:lbrace [315 15] :rbrace [315 16]}} (lit ^{:go/pos {:name-pos [315 11]}} Desc) false)))
+
+
+              ^{:go/apos {2 [318 21]} :go/pos {:return [318 2]}} (return ^{:go/pos {:name-pos [318 9]}} resultDesc true))))))))
+
+
+
+^{:go/pos {:doc [321 1] :func [322 1] :lbrace [322 66] :rbrace [371 1] :return [370 2]}} (go/method ^{:go/pos {:name-pos [322 17]}} DefineOwnProperty "DefineOwnProperty is §10.5.6's.\n" ^{:tag ^{:go/pos {:name-pos [322 61]}} bool :go/pos {:closing [322 59] :opening [322 34] :recv-closing [322 15] :recv-opening [322 6]}} [^{:tag ^{:go/pos {:star [322 9]}} (* ^{:go/pos {:name-pos [322 10]}} Proxy) :go/pos {:name-pos [322 7]}} p ^{:tag ^{:go/pos {:star [322 38]}} (* ^{:go/pos {:name-pos [322 39]}} Agent) :go/pos {:name-pos [322 35]}} ag ^{:tag ^{:go/pos {:name-pos [322 48]}} Key :go/pos {:name-pos [322 46]}} k ^{:tag ^{:go/pos {:name-pos [322 55]}} Desc :go/pos {:name-pos [322 53]}} d]
+  ^{:go/pos {:if [323 2] :lbrace [323 20] :rbrace [325 2]}} (when ^{:go/pos {:op-pos [323 5]}} (not ^{:go/pos {:dot [323 8] :lparen [323 17] :name-pos [323 9] :rparen [323 18]}} (.exDeeper ^{:go/pos {:name-pos [323 6]}} ag))
+    ^{:go/apos {1 [324 10]} :go/pos {:return [324 3]}} (return false))
+
+  ^{:go/pos {:defer [326 2]}} (defer ^{:go/pos {:dot [326 10] :lparen [326 22] :name-pos [326 11] :rparen [326 23]}} (.exShallower ^{:go/pos {:name-pos [326 8]}} ag))
+  (let [^{:go/pos {:tok-pos [327 28]}} (values ^{:go/pos {:name-pos [327 2]}} target ^{:go/pos {:name-pos [327 10]}} handler ^{:go/pos {:name-pos [327 19]}} trap ^{:go/pos {:name-pos [327 25]}} ok) ^{:go/apos {3 [327 42]} :go/pos {:dot [327 32] :lparen [327 37] :name-pos [327 33] :rparen [327 58]}} (.trap ^{:go/pos {:name-pos [327 31]}} p ^{:go/pos {:name-pos [327 38]}} ag "defineProperty")]
+    ^{:go/pos {:if [328 2] :lbrace [328 9] :rbrace [330 2]}} (when ^{:go/pos {:op-pos [328 5]}} (not ^{:go/pos {:name-pos [328 6]}} ok)
+      ^{:go/apos {1 [329 10]} :go/pos {:return [329 3]}} (return false))
+
+    ^{:go/pos {:if [331 2] :lbrace [331 17] :rbrace [333 2]}} (when ^{:go/apos {2 [331 13]} :go/pos {:op-pos [331 10]}} (== ^{:go/pos {:name-pos [331 5]}} trap nil)
+      ^{:go/pos {:return [332 3]}} (return ^{:go/pos {:dot [332 16] :lparen [332 34] :name-pos [332 17] :rparen [332 43]}} (.DefineOwnProperty ^{:go/pos {:name-pos [332 10]}} target ^{:go/pos {:name-pos [332 35]}} ag ^{:go/pos {:name-pos [332 39]}} k ^{:go/pos {:name-pos [332 42]}} d)))
+
+    (let [^{:go/pos {:name-pos [334 2] :tok-pos [334 10]}} descObj ^{:go/apos {3 [334 43]} :go/pos {:lparen [334 35] :rparen [334 47]}} (^{:go/pos {:name-pos [334 13]}} FromPropertyDescriptor ^{:go/pos {:name-pos [334 36]}} ag ^{:go/pos {:name-pos [334 40]}} d true)
+        ^{:go/pos {:name-pos [335 2] :tok-pos [335 4]}} r ^{:go/pos {:lparen [335 15] :rparen [335 61]}} (^{:go/pos {:name-pos [335 7]}} callTrap ^{:go/pos {:name-pos [335 16]}} ag ^{:go/pos {:name-pos [335 20]}} trap ^{:go/pos {:name-pos [335 26]}} handler ^{:go/pos {:name-pos [335 35]}} target ^{:go/pos {:dot [335 44] :lparen [335 50] :name-pos [335 45] :rparen [335 51]}} (.Value ^{:go/pos {:name-pos [335 43]}} k) ^{:go/pos {:name-pos [335 54]}} descObj)]
+      ^{:go/pos {:if [336 2] :lbrace [336 34] :rbrace [338 2]}} (when ^{:go/pos {:op-pos [336 17]}} (or ^{:go/pos {:dot [336 7] :lparen [336 14] :name-pos [336 8] :rparen [336 15]}} (.Abrupt ^{:go/pos {:name-pos [336 5]}} ag) ^{:go/pos {:op-pos [336 20]}} (not ^{:go/pos {:lparen [336 30] :rparen [336 32]}} (^{:go/pos {:name-pos [336 21]}} ToBoolean ^{:go/pos {:name-pos [336 31]}} r)))
+        ^{:go/apos {1 [337 10]} :go/pos {:return [337 3]}} (return false))
+
+      (let [^{:go/pos {:tok-pos [339 24]}} (values ^{:go/pos {:name-pos [339 2]}} targetDesc ^{:go/pos {:name-pos [339 14]}} targetHas) ^{:go/pos {:dot [339 33] :lparen [339 48] :name-pos [339 34] :rparen [339 54]}} (.GetOwnProperty ^{:go/pos {:name-pos [339 27]}} target ^{:go/pos {:name-pos [339 49]}} ag ^{:go/pos {:name-pos [339 53]}} k)]
+        ^{:go/pos {:if [340 2] :lbrace [340 17] :rbrace [342 2]}} (when ^{:go/pos {:dot [340 7] :lparen [340 14] :name-pos [340 8] :rparen [340 15]}} (.Abrupt ^{:go/pos {:name-pos [340 5]}} ag)
+          ^{:go/apos {1 [341 10]} :go/pos {:return [341 3]}} (return false))
+
+        (let [^{:go/pos {:name-pos [343 2] :tok-pos [343 6]}} ext ^{:go/pos {:dot [343 15] :lparen [343 28] :name-pos [343 16] :rparen [343 31]}} (.IsExtensible ^{:go/pos {:name-pos [343 9]}} target ^{:go/pos {:name-pos [343 29]}} ag)]
+          ^{:go/pos {:if [344 2] :lbrace [344 17] :rbrace [346 2]}} (when ^{:go/pos {:dot [344 7] :lparen [344 14] :name-pos [344 8] :rparen [344 15]}} (.Abrupt ^{:go/pos {:name-pos [344 5]}} ag)
+            ^{:go/apos {1 [345 10]} :go/pos {:return [345 3]}} (return false))
+
+          ^{:go/apos {6 [370 9]}} (let [^{:go/pos {:name-pos [347 2] :tok-pos [347 21]}} settingConfigFalse ^{:go/pos {:op-pos [347 47]}} (and ^{:go/pos {:dot [347 25] :lparen [347 29] :name-pos [347 26] :rparen [347 45]}} (.Has ^{:go/pos {:name-pos [347 24]}} d ^{:go/pos {:name-pos [347 30]}} HasConfigurable) ^{:go/pos {:op-pos [347 50]}} (not ^{:go/pos {:dot [347 52] :name-pos [347 53]}} (.-Configurable ^{:go/pos {:name-pos [347 51]}} d)))]
+            ^{:go/pos {:if [348 2] :lbrace [348 16] :rbrace [356 2]}} (when ^{:go/pos {:op-pos [348 5]}} (not ^{:go/pos {:name-pos [348 6]}} targetHas)
+              ^{:go/pos {:if [349 3] :lbrace [349 76] :rbrace [351 3]}} (when ^{:go/pos {:op-pos [349 11]}} (and ^{:go/pos {:op-pos [349 6]}} (not ^{:go/pos {:name-pos [349 7]}} ext) ^{:go/apos {3 [349 29]} :go/pos {:dot [349 15] :lparen [349 24] :name-pos [349 16] :rparen [349 74]}} (.violated ^{:go/pos {:name-pos [349 14]}} p ^{:go/pos {:name-pos [349 25]}} ag "a property added to a non-extensible target"))
+                ^{:go/apos {1 [350 11]} :go/pos {:return [350 4]}} (return false))
+
+              ^{:go/pos {:if [352 3] :lbrace [352 95] :rbrace [354 3]}} (when ^{:go/pos {:op-pos [352 25]}} (and ^{:go/pos {:name-pos [352 6]}} settingConfigFalse ^{:go/apos {3 [352 43]} :go/pos {:dot [352 29] :lparen [352 38] :name-pos [352 30] :rparen [352 93]}} (.violated ^{:go/pos {:name-pos [352 28]}} p ^{:go/pos {:name-pos [352 39]}} ag "a non-configurable property absent on the target"))
+                ^{:go/apos {1 [353 11]} :go/pos {:return [353 4]}} (return false))
+
+              ^{:go/apos {1 [355 10]} :go/pos {:return [355 3]}} (return true))
+
+            ^{:go/pos {:if [357 2] :lbrace [358 65] :rbrace [360 2]}} (when ^{:go/pos {:op-pos [357 67]}} (and ^{:go/pos {:op-pos [357 5]}} (not ^{:go/apos {5 [357 61]} :go/pos {:lparen [357 36] :rparen [357 65]}} (^{:go/pos {:name-pos [357 6]}} IsCompatiblePropertyDescriptor ^{:go/pos {:name-pos [357 37]}} ag ^{:go/pos {:name-pos [357 41]}} ext ^{:go/pos {:name-pos [357 46]}} d ^{:go/pos {:name-pos [357 49]}} targetDesc true))
+                ^{:go/apos {3 [358 18]} :go/pos {:dot [358 4] :lparen [358 13] :name-pos [358 5] :rparen [358 63]}} (.violated ^{:go/pos {:name-pos [358 3]}} p ^{:go/pos {:name-pos [358 14]}} ag "a descriptor incompatible with the target's"))
+              ^{:go/apos {1 [359 10]} :go/pos {:return [359 3]}} (return false))
+
+            ^{:go/pos {:if [361 2] :lbrace [362 76] :rbrace [364 2]}} (when ^{:go/ops [[361 24] [361 51]] :go/pos {:op-pos [361 51]}} (and ^{:go/pos {:name-pos [361 5]}} settingConfigFalse ^{:go/pos {:dot [361 37] :name-pos [361 38]}} (.-Configurable ^{:go/pos {:name-pos [361 27]}} targetDesc)
+                ^{:go/apos {3 [362 18]} :go/pos {:dot [362 4] :lparen [362 13] :name-pos [362 5] :rparen [362 74]}} (.violated ^{:go/pos {:name-pos [362 3]}} p ^{:go/pos {:name-pos [362 14]}} ag "a non-configurable property configurable on the target"))
+              ^{:go/apos {1 [363 10]} :go/pos {:return [363 3]}} (return false))
+
+            ^{:go/pos {:if [365 2] :lbrace [367 98] :rbrace [369 2]}} (when ^{:go/ops [[365 35] [365 63] [365 86] [366 22] [366 37]] :go/pos {:op-pos [366 37]}} (and ^{:go/pos {:dot [365 15] :lparen [365 32] :name-pos [365 16] :rparen [365 33]}} (.IsDataDescriptor ^{:go/pos {:name-pos [365 5]}} targetDesc) ^{:go/pos {:op-pos [365 38]}} (not ^{:go/pos {:dot [365 49] :name-pos [365 50]}} (.-Configurable ^{:go/pos {:name-pos [365 39]}} targetDesc)) ^{:go/pos {:dot [365 76] :name-pos [365 77]}} (.-Writable ^{:go/pos {:name-pos [365 66]}} targetDesc)
+                ^{:go/pos {:dot [366 4] :lparen [366 8] :name-pos [366 5] :rparen [366 20]}} (.Has ^{:go/pos {:name-pos [366 3]}} d ^{:go/pos {:name-pos [366 9]}} HasWritable) ^{:go/pos {:op-pos [366 25]}} (not ^{:go/pos {:dot [366 27] :name-pos [366 28]}} (.-Writable ^{:go/pos {:name-pos [366 26]}} d))
+                ^{:go/apos {3 [367 18]} :go/pos {:dot [367 4] :lparen [367 13] :name-pos [367 5] :rparen [367 96]}} (.violated ^{:go/pos {:name-pos [367 3]}} p ^{:go/pos {:name-pos [367 14]}} ag "a non-configurable property made non-writable that is writable on the target"))
+              ^{:go/apos {1 [368 10]} :go/pos {:return [368 3]}} (return false))
+
+            true))))))
+
+
+
+^{:go/pos {:doc [373 1] :func [374 1] :lbrace [374 52] :rbrace [410 1] :return [409 2]}} (go/method ^{:go/pos {:name-pos [374 17]}} HasProperty "HasProperty is §10.5.7's.\n" ^{:tag ^{:go/pos {:name-pos [374 47]}} bool :go/pos {:closing [374 45] :opening [374 28] :recv-closing [374 15] :recv-opening [374 6]}} [^{:tag ^{:go/pos {:star [374 9]}} (* ^{:go/pos {:name-pos [374 10]}} Proxy) :go/pos {:name-pos [374 7]}} p ^{:tag ^{:go/pos {:star [374 32]}} (* ^{:go/pos {:name-pos [374 33]}} Agent) :go/pos {:name-pos [374 29]}} ag ^{:tag ^{:go/pos {:name-pos [374 42]}} Key :go/pos {:name-pos [374 40]}} k]
+  ^{:go/pos {:if [375 2] :lbrace [375 20] :rbrace [377 2]}} (when ^{:go/pos {:op-pos [375 5]}} (not ^{:go/pos {:dot [375 8] :lparen [375 17] :name-pos [375 9] :rparen [375 18]}} (.exDeeper ^{:go/pos {:name-pos [375 6]}} ag))
+    ^{:go/apos {1 [376 10]} :go/pos {:return [376 3]}} (return false))
+
+  ^{:go/pos {:defer [378 2]}} (defer ^{:go/pos {:dot [378 10] :lparen [378 22] :name-pos [378 11] :rparen [378 23]}} (.exShallower ^{:go/pos {:name-pos [378 8]}} ag))
+  (let [^{:go/pos {:tok-pos [379 28]}} (values ^{:go/pos {:name-pos [379 2]}} target ^{:go/pos {:name-pos [379 10]}} handler ^{:go/pos {:name-pos [379 19]}} trap ^{:go/pos {:name-pos [379 25]}} ok) ^{:go/apos {3 [379 42]} :go/pos {:dot [379 32] :lparen [379 37] :name-pos [379 33] :rparen [379 47]}} (.trap ^{:go/pos {:name-pos [379 31]}} p ^{:go/pos {:name-pos [379 38]}} ag "has")]
+    ^{:go/pos {:if [380 2] :lbrace [380 9] :rbrace [382 2]}} (when ^{:go/pos {:op-pos [380 5]}} (not ^{:go/pos {:name-pos [380 6]}} ok)
+      ^{:go/apos {1 [381 10]} :go/pos {:return [381 3]}} (return false))
+
+    ^{:go/pos {:if [383 2] :lbrace [383 17] :rbrace [385 2]}} (when ^{:go/apos {2 [383 13]} :go/pos {:op-pos [383 10]}} (== ^{:go/pos {:name-pos [383 5]}} trap nil)
+      ^{:go/pos {:return [384 3]}} (return ^{:go/pos {:dot [384 16] :lparen [384 28] :name-pos [384 17] :rparen [384 34]}} (.HasProperty ^{:go/pos {:name-pos [384 10]}} target ^{:go/pos {:name-pos [384 29]}} ag ^{:go/pos {:name-pos [384 33]}} k)))
+
+    (let [^{:go/pos {:name-pos [386 2] :tok-pos [386 4]}} r ^{:go/pos {:lparen [386 15] :rparen [386 52]}} (^{:go/pos {:name-pos [386 7]}} callTrap ^{:go/pos {:name-pos [386 16]}} ag ^{:go/pos {:name-pos [386 20]}} trap ^{:go/pos {:name-pos [386 26]}} handler ^{:go/pos {:name-pos [386 35]}} target ^{:go/pos {:dot [386 44] :lparen [386 50] :name-pos [386 45] :rparen [386 51]}} (.Value ^{:go/pos {:name-pos [386 43]}} k))]
+      ^{:go/pos {:if [387 2] :lbrace [387 17] :rbrace [389 2]}} (when ^{:go/pos {:dot [387 7] :lparen [387 14] :name-pos [387 8] :rparen [387 15]}} (.Abrupt ^{:go/pos {:name-pos [387 5]}} ag)
+        ^{:go/apos {1 [388 10]} :go/pos {:return [388 3]}} (return false))
+
+      (let [^{:go/pos {:name-pos [390 2] :tok-pos [390 9]}} result ^{:go/pos {:lparen [390 21] :rparen [390 23]}} (^{:go/pos {:name-pos [390 12]}} ToBoolean ^{:go/pos {:name-pos [390 22]}} r)]
+        ^{:go/pos {:if [391 2] :lbrace [391 13] :rbrace [408 2]}} (when ^{:go/pos {:op-pos [391 5]}} (not ^{:go/pos {:name-pos [391 6]}} result)
+          (let [^{:go/pos {:tok-pos [392 25]}} (values ^{:go/pos {:name-pos [392 3]}} targetDesc ^{:go/pos {:name-pos [392 15]}} targetHas) ^{:go/pos {:dot [392 34] :lparen [392 49] :name-pos [392 35] :rparen [392 55]}} (.GetOwnProperty ^{:go/pos {:name-pos [392 28]}} target ^{:go/pos {:name-pos [392 50]}} ag ^{:go/pos {:name-pos [392 54]}} k)]
+            ^{:go/pos {:if [393 3] :lbrace [393 18] :rbrace [395 3]}} (when ^{:go/pos {:dot [393 8] :lparen [393 15] :name-pos [393 9] :rparen [393 16]}} (.Abrupt ^{:go/pos {:name-pos [393 6]}} ag)
+              ^{:go/apos {1 [394 11]} :go/pos {:return [394 4]}} (return false))
+
+            ^{:go/pos {:if [396 3] :lbrace [396 16] :rbrace [407 3]}} (when ^{:go/pos {:name-pos [396 6]}} targetHas
+              ^{:go/pos {:if [397 4] :lbrace [397 97] :rbrace [399 4]}} (when ^{:go/pos {:op-pos [397 32]}} (and ^{:go/pos {:op-pos [397 7]}} (not ^{:go/pos {:dot [397 18] :name-pos [397 19]}} (.-Configurable ^{:go/pos {:name-pos [397 8]}} targetDesc)) ^{:go/apos {3 [397 50]} :go/pos {:dot [397 36] :lparen [397 45] :name-pos [397 37] :rparen [397 95]}} (.violated ^{:go/pos {:name-pos [397 35]}} p ^{:go/pos {:name-pos [397 46]}} ag "a non-configurable property reported absent"))
+                ^{:go/apos {1 [398 12]} :go/pos {:return [398 5]}} (return false))
+
+              (let [^{:go/pos {:name-pos [400 4] :tok-pos [400 8]}} ext ^{:go/pos {:dot [400 17] :lparen [400 30] :name-pos [400 18] :rparen [400 33]}} (.IsExtensible ^{:go/pos {:name-pos [400 11]}} target ^{:go/pos {:name-pos [400 31]}} ag)]
+                ^{:go/pos {:if [401 4] :lbrace [401 19] :rbrace [403 4]}} (when ^{:go/pos {:dot [401 9] :lparen [401 16] :name-pos [401 10] :rparen [401 17]}} (.Abrupt ^{:go/pos {:name-pos [401 7]}} ag)
+                  ^{:go/apos {1 [402 12]} :go/pos {:return [402 5]}} (return false))
+
+                ^{:go/pos {:if [404 4] :lbrace [404 87] :rbrace [406 4]}} (when ^{:go/pos {:op-pos [404 12]}} (and ^{:go/pos {:op-pos [404 7]}} (not ^{:go/pos {:name-pos [404 8]}} ext) ^{:go/apos {3 [404 30]} :go/pos {:dot [404 16] :lparen [404 25] :name-pos [404 17] :rparen [404 85]}} (.violated ^{:go/pos {:name-pos [404 15]}} p ^{:go/pos {:name-pos [404 26]}} ag "a property of a non-extensible target reported absent"))
+                  ^{:go/apos {1 [405 12]} :go/pos {:return [405 5]}} (return false))))))
+
+
+
+        ^{:go/pos {:name-pos [409 9]}} result))))
+
+
+
+^{:go/pos {:doc [412 1] :func [413 1] :lbrace [413 61] :rbrace [444 1] :return [443 2]}} (go/method ^{:go/pos {:name-pos [413 17]}} Get "Get is §10.5.8's.\n" ^{:tag ^{:go/pos {:name-pos [413 55]}} Value :go/pos {:closing [413 53] :opening [413 20] :recv-closing [413 15] :recv-opening [413 6]}} [^{:tag ^{:go/pos {:star [413 9]}} (* ^{:go/pos {:name-pos [413 10]}} Proxy) :go/pos {:name-pos [413 7]}} p ^{:tag ^{:go/pos {:star [413 24]}} (* ^{:go/pos {:name-pos [413 25]}} Agent) :go/pos {:name-pos [413 21]}} ag ^{:tag ^{:go/pos {:name-pos [413 34]}} Key :go/pos {:name-pos [413 32]}} k ^{:tag ^{:go/pos {:name-pos [413 48]}} Value :go/pos {:name-pos [413 39]}} receiver]
+  ^{:go/pos {:if [414 2] :lbrace [414 20] :rbrace [416 2]}} (when ^{:go/pos {:op-pos [414 5]}} (not ^{:go/pos {:dot [414 8] :lparen [414 17] :name-pos [414 9] :rparen [414 18]}} (.exDeeper ^{:go/pos {:name-pos [414 6]}} ag))
+    ^{:go/apos {1 [415 10]} :go/pos {:return [415 3]}} (return nil))
+
+  ^{:go/pos {:defer [417 2]}} (defer ^{:go/pos {:dot [417 10] :lparen [417 22] :name-pos [417 11] :rparen [417 23]}} (.exShallower ^{:go/pos {:name-pos [417 8]}} ag))
+  (let [^{:go/pos {:tok-pos [418 28]}} (values ^{:go/pos {:name-pos [418 2]}} target ^{:go/pos {:name-pos [418 10]}} handler ^{:go/pos {:name-pos [418 19]}} trap ^{:go/pos {:name-pos [418 25]}} ok) ^{:go/apos {3 [418 42]} :go/pos {:dot [418 32] :lparen [418 37] :name-pos [418 33] :rparen [418 47]}} (.trap ^{:go/pos {:name-pos [418 31]}} p ^{:go/pos {:name-pos [418 38]}} ag "get")]
+    ^{:go/pos {:if [419 2] :lbrace [419 9] :rbrace [421 2]}} (when ^{:go/pos {:op-pos [419 5]}} (not ^{:go/pos {:name-pos [419 6]}} ok)
+      ^{:go/apos {1 [420 10]} :go/pos {:return [420 3]}} (return nil))
+
+    ^{:go/pos {:if [422 2] :lbrace [422 17] :rbrace [424 2]}} (when ^{:go/apos {2 [422 13]} :go/pos {:op-pos [422 10]}} (== ^{:go/pos {:name-pos [422 5]}} trap nil)
+      ^{:go/pos {:return [423 3]}} (return ^{:go/pos {:dot [423 16] :lparen [423 20] :name-pos [423 17] :rparen [423 36]}} (.Get ^{:go/pos {:name-pos [423 10]}} target ^{:go/pos {:name-pos [423 21]}} ag ^{:go/pos {:name-pos [423 25]}} k ^{:go/pos {:name-pos [423 28]}} receiver)))
+
+    (let [^{:go/pos {:name-pos [425 2] :tok-pos [425 4]}} r ^{:go/pos {:lparen [425 15] :rparen [425 62]}} (^{:go/pos {:name-pos [425 7]}} callTrap ^{:go/pos {:name-pos [425 16]}} ag ^{:go/pos {:name-pos [425 20]}} trap ^{:go/pos {:name-pos [425 26]}} handler ^{:go/pos {:name-pos [425 35]}} target ^{:go/pos {:dot [425 44] :lparen [425 50] :name-pos [425 45] :rparen [425 51]}} (.Value ^{:go/pos {:name-pos [425 43]}} k) ^{:go/pos {:name-pos [425 54]}} receiver)]
+      ^{:go/pos {:if [426 2] :lbrace [426 17] :rbrace [428 2]}} (when ^{:go/pos {:dot [426 7] :lparen [426 14] :name-pos [426 8] :rparen [426 15]}} (.Abrupt ^{:go/pos {:name-pos [426 5]}} ag)
+        ^{:go/apos {1 [427 10]} :go/pos {:return [427 3]}} (return nil))
+
+      (let [^{:go/pos {:tok-pos [429 24]}} (values ^{:go/pos {:name-pos [429 2]}} targetDesc ^{:go/pos {:name-pos [429 14]}} targetHas) ^{:go/pos {:dot [429 33] :lparen [429 48] :name-pos [429 34] :rparen [429 54]}} (.GetOwnProperty ^{:go/pos {:name-pos [429 27]}} target ^{:go/pos {:name-pos [429 49]}} ag ^{:go/pos {:name-pos [429 53]}} k)]
+        ^{:go/pos {:if [430 2] :lbrace [430 17] :rbrace [432 2]}} (when ^{:go/pos {:dot [430 7] :lparen [430 14] :name-pos [430 8] :rparen [430 15]}} (.Abrupt ^{:go/pos {:name-pos [430 5]}} ag)
+          ^{:go/apos {1 [431 10]} :go/pos {:return [431 3]}} (return nil))
+
+        ^{:go/pos {:if [433 2] :lbrace [433 43] :rbrace [442 2]}} (when ^{:go/pos {:op-pos [433 15]}} (and ^{:go/pos {:name-pos [433 5]}} targetHas ^{:go/pos {:op-pos [433 18]}} (not ^{:go/pos {:dot [433 29] :name-pos [433 30]}} (.-Configurable ^{:go/pos {:name-pos [433 19]}} targetDesc)))
+          ^{:go/pos {:if [434 3] :lbrace [435 85] :rbrace [437 3]}} (when ^{:go/ops [[434 36] [434 60] [434 95]] :go/pos {:op-pos [434 95]}} (and ^{:go/pos {:dot [434 16] :lparen [434 33] :name-pos [434 17] :rparen [434 34]}} (.IsDataDescriptor ^{:go/pos {:name-pos [434 6]}} targetDesc) ^{:go/pos {:op-pos [434 39]}} (not ^{:go/pos {:dot [434 50] :name-pos [434 51]}} (.-Writable ^{:go/pos {:name-pos [434 40]}} targetDesc)) ^{:go/pos {:op-pos [434 63]}} (not ^{:go/pos {:lparen [434 73] :rparen [434 93]}} (^{:go/pos {:name-pos [434 64]}} SameValue ^{:go/pos {:name-pos [434 74]}} r ^{:go/pos {:dot [434 87] :name-pos [434 88]}} (.-Value ^{:go/pos {:name-pos [434 77]}} targetDesc)))
+              ^{:go/apos {3 [435 19]} :go/pos {:dot [435 5] :lparen [435 14] :name-pos [435 6] :rparen [435 83]}} (.violated ^{:go/pos {:name-pos [435 4]}} p ^{:go/pos {:name-pos [435 15]}} ag "a value other than a non-writable, non-configurable property's"))
+            ^{:go/apos {1 [436 11]} :go/pos {:return [436 4]}} (return nil))
+
+          ^{:go/pos {:if [438 3] :lbrace [439 79] :rbrace [441 3]}} (when ^{:go/ops [[438 40] [438 83] [438 113]] :go/pos {:op-pos [438 113]}} (and ^{:go/pos {:dot [438 16] :lparen [438 37] :name-pos [438 17] :rparen [438 38]}} (.IsAccessorDescriptor ^{:go/pos {:name-pos [438 6]}} targetDesc) ^{:go/pos {:op-pos [438 66]}} (== ^{:go/pos {:lparen [438 49] :rparen [438 64]}} (^{:go/pos {:name-pos [438 43]}} TypeOf ^{:go/pos {:dot [438 60] :name-pos [438 61]}} (.-Get ^{:go/pos {:name-pos [438 50]}} targetDesc)) ^{:go/pos {:name-pos [438 69]}} TypeUndefined) ^{:go/pos {:op-pos [438 96]}} (!= ^{:go/pos {:lparen [438 92] :rparen [438 94]}} (^{:go/pos {:name-pos [438 86]}} TypeOf ^{:go/pos {:name-pos [438 93]}} r) ^{:go/pos {:name-pos [438 99]}} TypeUndefined)
+              ^{:go/apos {3 [439 19]} :go/pos {:dot [439 5] :lparen [439 14] :name-pos [439 6] :rparen [439 77]}} (.violated ^{:go/pos {:name-pos [439 4]}} p ^{:go/pos {:name-pos [439 15]}} ag "a value for a non-configurable accessor without a getter"))
+            ^{:go/apos {1 [440 11]} :go/pos {:return [440 4]}} (return nil)))
+
+
+        ^{:go/pos {:name-pos [443 9]}} r))))
+
+
+
+^{:go/pos {:doc [446 1] :func [447 1] :lbrace [447 69] :rbrace [478 1] :return [477 2]}} (go/method ^{:go/pos {:name-pos [447 17]}} Set "Set is §10.5.9's.\n" ^{:tag ^{:go/pos {:name-pos [447 64]}} bool :go/pos {:closing [447 62] :opening [447 20] :recv-closing [447 15] :recv-opening [447 6]}} [^{:tag ^{:go/pos {:star [447 9]}} (* ^{:go/pos {:name-pos [447 10]}} Proxy) :go/pos {:name-pos [447 7]}} p ^{:tag ^{:go/pos {:star [447 24]}} (* ^{:go/pos {:name-pos [447 25]}} Agent) :go/pos {:name-pos [447 21]}} ag ^{:tag ^{:go/pos {:name-pos [447 34]}} Key :go/pos {:name-pos [447 32]}} k ^{:tag ^{:go/pos {:name-pos [447 41]}} Value :go/pos {:name-pos [447 39]}} v ^{:tag ^{:go/pos {:name-pos [447 57]}} Value :go/pos {:name-pos [447 48]}} receiver]
+  ^{:go/pos {:if [448 2] :lbrace [448 20] :rbrace [450 2]}} (when ^{:go/pos {:op-pos [448 5]}} (not ^{:go/pos {:dot [448 8] :lparen [448 17] :name-pos [448 9] :rparen [448 18]}} (.exDeeper ^{:go/pos {:name-pos [448 6]}} ag))
+    ^{:go/apos {1 [449 10]} :go/pos {:return [449 3]}} (return false))
+
+  ^{:go/pos {:defer [451 2]}} (defer ^{:go/pos {:dot [451 10] :lparen [451 22] :name-pos [451 11] :rparen [451 23]}} (.exShallower ^{:go/pos {:name-pos [451 8]}} ag))
+  (let [^{:go/pos {:tok-pos [452 28]}} (values ^{:go/pos {:name-pos [452 2]}} target ^{:go/pos {:name-pos [452 10]}} handler ^{:go/pos {:name-pos [452 19]}} trap ^{:go/pos {:name-pos [452 25]}} ok) ^{:go/apos {3 [452 42]} :go/pos {:dot [452 32] :lparen [452 37] :name-pos [452 33] :rparen [452 47]}} (.trap ^{:go/pos {:name-pos [452 31]}} p ^{:go/pos {:name-pos [452 38]}} ag "set")]
+    ^{:go/pos {:if [453 2] :lbrace [453 9] :rbrace [455 2]}} (when ^{:go/pos {:op-pos [453 5]}} (not ^{:go/pos {:name-pos [453 6]}} ok)
+      ^{:go/apos {1 [454 10]} :go/pos {:return [454 3]}} (return false))
+
+    ^{:go/pos {:if [456 2] :lbrace [456 17] :rbrace [458 2]}} (when ^{:go/apos {2 [456 13]} :go/pos {:op-pos [456 10]}} (== ^{:go/pos {:name-pos [456 5]}} trap nil)
+      ^{:go/pos {:return [457 3]}} (return ^{:go/pos {:dot [457 16] :lparen [457 20] :name-pos [457 17] :rparen [457 39]}} (.Set ^{:go/pos {:name-pos [457 10]}} target ^{:go/pos {:name-pos [457 21]}} ag ^{:go/pos {:name-pos [457 25]}} k ^{:go/pos {:name-pos [457 28]}} v ^{:go/pos {:name-pos [457 31]}} receiver)))
+
+    (let [^{:go/pos {:name-pos [459 2] :tok-pos [459 4]}} r ^{:go/pos {:lparen [459 15] :rparen [459 65]}} (^{:go/pos {:name-pos [459 7]}} callTrap ^{:go/pos {:name-pos [459 16]}} ag ^{:go/pos {:name-pos [459 20]}} trap ^{:go/pos {:name-pos [459 26]}} handler ^{:go/pos {:name-pos [459 35]}} target ^{:go/pos {:dot [459 44] :lparen [459 50] :name-pos [459 45] :rparen [459 51]}} (.Value ^{:go/pos {:name-pos [459 43]}} k) ^{:go/pos {:name-pos [459 54]}} v ^{:go/pos {:name-pos [459 57]}} receiver)]
+      ^{:go/pos {:if [460 2] :lbrace [460 34] :rbrace [462 2]}} (when ^{:go/pos {:op-pos [460 17]}} (or ^{:go/pos {:dot [460 7] :lparen [460 14] :name-pos [460 8] :rparen [460 15]}} (.Abrupt ^{:go/pos {:name-pos [460 5]}} ag) ^{:go/pos {:op-pos [460 20]}} (not ^{:go/pos {:lparen [460 30] :rparen [460 32]}} (^{:go/pos {:name-pos [460 21]}} ToBoolean ^{:go/pos {:name-pos [460 31]}} r)))
+        ^{:go/apos {1 [461 10]} :go/pos {:return [461 3]}} (return false))
+
+      ^{:go/apos {4 [477 9]}} (let [^{:go/pos {:tok-pos [463 24]}} (values ^{:go/pos {:name-pos [463 2]}} targetDesc ^{:go/pos {:name-pos [463 14]}} targetHas) ^{:go/pos {:dot [463 33] :lparen [463 48] :name-pos [463 34] :rparen [463 54]}} (.GetOwnProperty ^{:go/pos {:name-pos [463 27]}} target ^{:go/pos {:name-pos [463 49]}} ag ^{:go/pos {:name-pos [463 53]}} k)]
+        ^{:go/pos {:if [464 2] :lbrace [464 17] :rbrace [466 2]}} (when ^{:go/pos {:dot [464 7] :lparen [464 14] :name-pos [464 8] :rparen [464 15]}} (.Abrupt ^{:go/pos {:name-pos [464 5]}} ag)
+          ^{:go/apos {1 [465 10]} :go/pos {:return [465 3]}} (return false))
+
+        ^{:go/pos {:if [467 2] :lbrace [467 43] :rbrace [476 2]}} (when ^{:go/pos {:op-pos [467 15]}} (and ^{:go/pos {:name-pos [467 5]}} targetHas ^{:go/pos {:op-pos [467 18]}} (not ^{:go/pos {:dot [467 29] :name-pos [467 30]}} (.-Configurable ^{:go/pos {:name-pos [467 19]}} targetDesc)))
+          ^{:go/pos {:if [468 3] :lbrace [469 85] :rbrace [471 3]}} (when ^{:go/ops [[468 36] [468 60] [468 95]] :go/pos {:op-pos [468 95]}} (and ^{:go/pos {:dot [468 16] :lparen [468 33] :name-pos [468 17] :rparen [468 34]}} (.IsDataDescriptor ^{:go/pos {:name-pos [468 6]}} targetDesc) ^{:go/pos {:op-pos [468 39]}} (not ^{:go/pos {:dot [468 50] :name-pos [468 51]}} (.-Writable ^{:go/pos {:name-pos [468 40]}} targetDesc)) ^{:go/pos {:op-pos [468 63]}} (not ^{:go/pos {:lparen [468 73] :rparen [468 93]}} (^{:go/pos {:name-pos [468 64]}} SameValue ^{:go/pos {:name-pos [468 74]}} v ^{:go/pos {:dot [468 87] :name-pos [468 88]}} (.-Value ^{:go/pos {:name-pos [468 77]}} targetDesc)))
+              ^{:go/apos {3 [469 19]} :go/pos {:dot [469 5] :lparen [469 14] :name-pos [469 6] :rparen [469 83]}} (.violated ^{:go/pos {:name-pos [469 4]}} p ^{:go/pos {:name-pos [469 15]}} ag "a non-writable, non-configurable property set to another value"))
+            ^{:go/apos {1 [470 11]} :go/pos {:return [470 4]}} (return false))
+
+          ^{:go/pos {:if [472 3] :lbrace [473 71] :rbrace [475 3]}} (when ^{:go/ops [[472 40] [472 83]] :go/pos {:op-pos [472 83]}} (and ^{:go/pos {:dot [472 16] :lparen [472 37] :name-pos [472 17] :rparen [472 38]}} (.IsAccessorDescriptor ^{:go/pos {:name-pos [472 6]}} targetDesc) ^{:go/pos {:op-pos [472 66]}} (== ^{:go/pos {:lparen [472 49] :rparen [472 64]}} (^{:go/pos {:name-pos [472 43]}} TypeOf ^{:go/pos {:dot [472 60] :name-pos [472 61]}} (.-Set ^{:go/pos {:name-pos [472 50]}} targetDesc)) ^{:go/pos {:name-pos [472 69]}} TypeUndefined)
+              ^{:go/apos {3 [473 19]} :go/pos {:dot [473 5] :lparen [473 14] :name-pos [473 6] :rparen [473 69]}} (.violated ^{:go/pos {:name-pos [473 4]}} p ^{:go/pos {:name-pos [473 15]}} ag "a non-configurable accessor without a setter set"))
+            ^{:go/apos {1 [474 11]} :go/pos {:return [474 4]}} (return false)))
+
+
+        true))))
+
+
+
+^{:go/pos {:doc [480 1] :func [481 1] :lbrace [481 47] :rbrace [515 1] :return [514 2]}} (go/method ^{:go/pos {:name-pos [481 17]}} Delete "Delete is §10.5.10's.\n" ^{:tag ^{:go/pos {:name-pos [481 42]}} bool :go/pos {:closing [481 40] :opening [481 23] :recv-closing [481 15] :recv-opening [481 6]}} [^{:tag ^{:go/pos {:star [481 9]}} (* ^{:go/pos {:name-pos [481 10]}} Proxy) :go/pos {:name-pos [481 7]}} p ^{:tag ^{:go/pos {:star [481 27]}} (* ^{:go/pos {:name-pos [481 28]}} Agent) :go/pos {:name-pos [481 24]}} ag ^{:tag ^{:go/pos {:name-pos [481 37]}} Key :go/pos {:name-pos [481 35]}} k]
+  ^{:go/pos {:if [482 2] :lbrace [482 20] :rbrace [484 2]}} (when ^{:go/pos {:op-pos [482 5]}} (not ^{:go/pos {:dot [482 8] :lparen [482 17] :name-pos [482 9] :rparen [482 18]}} (.exDeeper ^{:go/pos {:name-pos [482 6]}} ag))
+    ^{:go/apos {1 [483 10]} :go/pos {:return [483 3]}} (return false))
+
+  ^{:go/pos {:defer [485 2]}} (defer ^{:go/pos {:dot [485 10] :lparen [485 22] :name-pos [485 11] :rparen [485 23]}} (.exShallower ^{:go/pos {:name-pos [485 8]}} ag))
+  (let [^{:go/pos {:tok-pos [486 28]}} (values ^{:go/pos {:name-pos [486 2]}} target ^{:go/pos {:name-pos [486 10]}} handler ^{:go/pos {:name-pos [486 19]}} trap ^{:go/pos {:name-pos [486 25]}} ok) ^{:go/apos {3 [486 42]} :go/pos {:dot [486 32] :lparen [486 37] :name-pos [486 33] :rparen [486 58]}} (.trap ^{:go/pos {:name-pos [486 31]}} p ^{:go/pos {:name-pos [486 38]}} ag "deleteProperty")]
+    ^{:go/pos {:if [487 2] :lbrace [487 9] :rbrace [489 2]}} (when ^{:go/pos {:op-pos [487 5]}} (not ^{:go/pos {:name-pos [487 6]}} ok)
+      ^{:go/apos {1 [488 10]} :go/pos {:return [488 3]}} (return false))
+
+    ^{:go/pos {:if [490 2] :lbrace [490 17] :rbrace [492 2]}} (when ^{:go/apos {2 [490 13]} :go/pos {:op-pos [490 10]}} (== ^{:go/pos {:name-pos [490 5]}} trap nil)
+      ^{:go/pos {:return [491 3]}} (return ^{:go/pos {:dot [491 16] :lparen [491 23] :name-pos [491 17] :rparen [491 29]}} (.Delete ^{:go/pos {:name-pos [491 10]}} target ^{:go/pos {:name-pos [491 24]}} ag ^{:go/pos {:name-pos [491 28]}} k)))
+
+    (let [^{:go/pos {:name-pos [493 2] :tok-pos [493 4]}} r ^{:go/pos {:lparen [493 15] :rparen [493 52]}} (^{:go/pos {:name-pos [493 7]}} callTrap ^{:go/pos {:name-pos [493 16]}} ag ^{:go/pos {:name-pos [493 20]}} trap ^{:go/pos {:name-pos [493 26]}} handler ^{:go/pos {:name-pos [493 35]}} target ^{:go/pos {:dot [493 44] :lparen [493 50] :name-pos [493 45] :rparen [493 51]}} (.Value ^{:go/pos {:name-pos [493 43]}} k))]
+      ^{:go/pos {:if [494 2] :lbrace [494 34] :rbrace [496 2]}} (when ^{:go/pos {:op-pos [494 17]}} (or ^{:go/pos {:dot [494 7] :lparen [494 14] :name-pos [494 8] :rparen [494 15]}} (.Abrupt ^{:go/pos {:name-pos [494 5]}} ag) ^{:go/pos {:op-pos [494 20]}} (not ^{:go/pos {:lparen [494 30] :rparen [494 32]}} (^{:go/pos {:name-pos [494 21]}} ToBoolean ^{:go/pos {:name-pos [494 31]}} r)))
+        ^{:go/apos {1 [495 10]} :go/pos {:return [495 3]}} (return false))
+
+      (let [^{:go/pos {:tok-pos [497 24]}} (values ^{:go/pos {:name-pos [497 2]}} targetDesc ^{:go/pos {:name-pos [497 14]}} targetHas) ^{:go/pos {:dot [497 33] :lparen [497 48] :name-pos [497 34] :rparen [497 54]}} (.GetOwnProperty ^{:go/pos {:name-pos [497 27]}} target ^{:go/pos {:name-pos [497 49]}} ag ^{:go/pos {:name-pos [497 53]}} k)]
+        ^{:go/pos {:if [498 2] :lbrace [498 17] :rbrace [500 2]}} (when ^{:go/pos {:dot [498 7] :lparen [498 14] :name-pos [498 8] :rparen [498 15]}} (.Abrupt ^{:go/pos {:name-pos [498 5]}} ag)
+          ^{:go/apos {1 [499 10]} :go/pos {:return [499 3]}} (return false))
+
+        ^{:go/pos {:if [501 2] :lbrace [501 16] :rbrace [503 2]}} (when ^{:go/pos {:op-pos [501 5]}} (not ^{:go/pos {:name-pos [501 6]}} targetHas)
+          ^{:go/apos {1 [502 10]} :go/pos {:return [502 3]}} (return true))
+
+        ^{:go/pos {:if [504 2] :lbrace [504 96] :rbrace [506 2]}} (when ^{:go/pos {:op-pos [504 30]}} (and ^{:go/pos {:op-pos [504 5]}} (not ^{:go/pos {:dot [504 16] :name-pos [504 17]}} (.-Configurable ^{:go/pos {:name-pos [504 6]}} targetDesc)) ^{:go/apos {3 [504 48]} :go/pos {:dot [504 34] :lparen [504 43] :name-pos [504 35] :rparen [504 94]}} (.violated ^{:go/pos {:name-pos [504 33]}} p ^{:go/pos {:name-pos [504 44]}} ag "a non-configurable property reported deleted"))
+          ^{:go/apos {1 [505 10]} :go/pos {:return [505 3]}} (return false))
+
+        ^{:go/apos {4 [514 9]}} (let [^{:go/pos {:name-pos [507 2] :tok-pos [507 6]}} ext ^{:go/pos {:dot [507 15] :lparen [507 28] :name-pos [507 16] :rparen [507 31]}} (.IsExtensible ^{:go/pos {:name-pos [507 9]}} target ^{:go/pos {:name-pos [507 29]}} ag)]
+          ^{:go/pos {:if [508 2] :lbrace [508 17] :rbrace [510 2]}} (when ^{:go/pos {:dot [508 7] :lparen [508 14] :name-pos [508 8] :rparen [508 15]}} (.Abrupt ^{:go/pos {:name-pos [508 5]}} ag)
+            ^{:go/apos {1 [509 10]} :go/pos {:return [509 3]}} (return false))
+
+          ^{:go/pos {:if [511 2] :lbrace [511 86] :rbrace [513 2]}} (when ^{:go/pos {:op-pos [511 10]}} (and ^{:go/pos {:op-pos [511 5]}} (not ^{:go/pos {:name-pos [511 6]}} ext) ^{:go/apos {3 [511 28]} :go/pos {:dot [511 14] :lparen [511 23] :name-pos [511 15] :rparen [511 84]}} (.violated ^{:go/pos {:name-pos [511 13]}} p ^{:go/pos {:name-pos [511 24]}} ag "a property of a non-extensible target reported deleted"))
+            ^{:go/apos {1 [512 10]} :go/pos {:return [512 3]}} (return false))
+
+          true)))))
+
+
+
+^{:go/pos {:doc [517 1] :func [518 1] :lbrace [518 50] :rbrace [590 1] :return [589 2]}} (go/method ^{:go/pos {:name-pos [518 17]}} OwnPropertyKeys "OwnPropertyKeys is §10.5.11's.\n" ^{:tag ^{:go/pos {:lbrack [518 44]}} (slice ^{:go/pos {:name-pos [518 46]}} Key) :go/pos {:closing [518 42] :opening [518 32] :recv-closing [518 15] :recv-opening [518 6]}} [^{:tag ^{:go/pos {:star [518 9]}} (* ^{:go/pos {:name-pos [518 10]}} Proxy) :go/pos {:name-pos [518 7]}} p ^{:tag ^{:go/pos {:star [518 36]}} (* ^{:go/pos {:name-pos [518 37]}} Agent) :go/pos {:name-pos [518 33]}} ag]
+  ^{:go/pos {:if [519 2] :lbrace [519 20] :rbrace [521 2]}} (when ^{:go/pos {:op-pos [519 5]}} (not ^{:go/pos {:dot [519 8] :lparen [519 17] :name-pos [519 9] :rparen [519 18]}} (.exDeeper ^{:go/pos {:name-pos [519 6]}} ag))
+    ^{:go/apos {1 [520 10]} :go/pos {:return [520 3]}} (return nil))
+
+  ^{:go/pos {:defer [522 2]}} (defer ^{:go/pos {:dot [522 10] :lparen [522 22] :name-pos [522 11] :rparen [522 23]}} (.exShallower ^{:go/pos {:name-pos [522 8]}} ag))
+  (let [^{:go/pos {:tok-pos [523 28]}} (values ^{:go/pos {:name-pos [523 2]}} target ^{:go/pos {:name-pos [523 10]}} handler ^{:go/pos {:name-pos [523 19]}} trap ^{:go/pos {:name-pos [523 25]}} ok) ^{:go/apos {3 [523 42]} :go/pos {:dot [523 32] :lparen [523 37] :name-pos [523 33] :rparen [523 51]}} (.trap ^{:go/pos {:name-pos [523 31]}} p ^{:go/pos {:name-pos [523 38]}} ag "ownKeys")]
+    ^{:go/pos {:if [524 2] :lbrace [524 9] :rbrace [526 2]}} (when ^{:go/pos {:op-pos [524 5]}} (not ^{:go/pos {:name-pos [524 6]}} ok)
+      ^{:go/apos {1 [525 10]} :go/pos {:return [525 3]}} (return nil))
+
+    ^{:go/pos {:if [527 2] :lbrace [527 17] :rbrace [529 2]}} (when ^{:go/apos {2 [527 13]} :go/pos {:op-pos [527 10]}} (== ^{:go/pos {:name-pos [527 5]}} trap nil)
+      ^{:go/pos {:return [528 3]}} (return ^{:go/pos {:dot [528 16] :lparen [528 32] :name-pos [528 17] :rparen [528 35]}} (.OwnPropertyKeys ^{:go/pos {:name-pos [528 10]}} target ^{:go/pos {:name-pos [528 33]}} ag)))
+
+    (let [^{:go/pos {:name-pos [530 2] :tok-pos [530 4]}} r ^{:go/pos {:lparen [530 15] :rparen [530 41]}} (^{:go/pos {:name-pos [530 7]}} callTrap ^{:go/pos {:name-pos [530 16]}} ag ^{:go/pos {:name-pos [530 20]}} trap ^{:go/pos {:name-pos [530 26]}} handler ^{:go/pos {:name-pos [530 35]}} target)]
+      ^{:go/pos {:if [531 2] :lbrace [531 17] :rbrace [533 2]}} (when ^{:go/pos {:dot [531 7] :lparen [531 14] :name-pos [531 8] :rparen [531 15]}} (.Abrupt ^{:go/pos {:name-pos [531 5]}} ag)
+        ^{:go/apos {1 [532 10]} :go/pos {:return [532 3]}} (return nil))
+
+      (let [^{:go/pos {:name-pos [534 2] :tok-pos [534 7]}} list ^{:go/apos {3 [534 41]} :go/pos {:lparen [534 33] :rparen [534 45]}} (^{:go/pos {:name-pos [534 10]}} CreateListFromArrayLike ^{:go/pos {:name-pos [534 34]}} ag ^{:go/pos {:name-pos [534 38]}} r true)]
+        ^{:go/pos {:if [535 2] :lbrace [535 17] :rbrace [537 2]}} (when ^{:go/pos {:dot [535 7] :lparen [535 14] :name-pos [535 8] :rparen [535 15]}} (.Abrupt ^{:go/pos {:name-pos [535 5]}} ag)
+          ^{:go/apos {1 [536 10]} :go/pos {:return [536 3]}} (return nil))
+
+        (let [^{:go/pos {:name-pos [538 2] :tok-pos [538 13]}} trapResult ^{:go/pos {:lparen [538 20] :rparen [538 37]}} (^{:go/pos {:name-pos [538 16]}} make ^{:go/pos {:lbrack [538 21]}} (slice ^{:go/pos {:name-pos [538 23]}} Key) ^{:go/pos {:lparen [538 31] :rparen [538 36]}} (^{:go/pos {:name-pos [538 28]}} len ^{:go/pos {:name-pos [538 32]}} list))
+            ^{:go/pos {:name-pos [539 2] :tok-pos [539 16]}} uncheckedKeys ^{:go/pos {:lparen [539 23] :rparen [539 47]}} (^{:go/pos {:name-pos [539 19]}} make ^{:go/pos {:map [539 24]}} (map ^{:go/pos {:name-pos [539 28]}} Key ^{:go/pos {:name-pos [539 32]}} bool) ^{:go/pos {:lparen [539 41] :rparen [539 46]}} (^{:go/pos {:name-pos [539 38]}} len ^{:go/pos {:name-pos [539 42]}} list))]
+          ^{:go/pos {:for [540 2] :lbrace [540 25] :range [540 14] :rbrace [547 2] :tok-pos [540 11]}} (range [^{:go/pos {:name-pos [540 6]}} i ^{:go/pos {:name-pos [540 9]}} v ^{:go/pos {:name-pos [540 20]}} list]
+            (let [^{:go/pos {:name-pos [541 3] :tok-pos [541 5]}} k ^{:go/pos {:lparen [541 16] :rparen [541 18]}} (^{:go/pos {:name-pos [541 8]}} valueKey ^{:go/pos {:name-pos [541 17]}} v)]
+              ^{:go/pos {:if [542 3] :lbrace [542 23] :rbrace [545 3]}} (when ^{:go/pos {:lbrack [542 19] :rbrack [542 21]}} (aget ^{:go/pos {:name-pos [542 6]}} uncheckedKeys ^{:go/pos {:name-pos [542 20]}} k)
+                ^{:go/apos {3 [543 24]} :go/pos {:dot [543 6] :lparen [543 12] :name-pos [543 7] :rparen [543 77]}} (.Throw ^{:go/pos {:name-pos [543 4]}} ag ^{:go/pos {:name-pos [543 13]}} TypeError "'ownKeys' on proxy: trap returned duplicate entries")
+                ^{:go/apos {1 [544 11]} :go/pos {:return [544 4]}} (return nil))
+
+              ^{:go/pos {:tok-pos [546 35]}} (set! (values ^{:go/pos {:lbrack [546 13] :rbrack [546 15]}} (aget ^{:go/pos {:name-pos [546 3]}} trapResult ^{:go/pos {:name-pos [546 14]}} i) ^{:go/pos {:lbrack [546 31] :rbrack [546 33]}} (aget ^{:go/pos {:name-pos [546 18]}} uncheckedKeys ^{:go/pos {:name-pos [546 32]}} k)) ^{:go/apos {2 [546 40]}} (values ^{:go/pos {:name-pos [546 37]}} k true))))
+
+          (let [^{:go/pos {:name-pos [548 2] :tok-pos [548 6]}} ext ^{:go/pos {:dot [548 15] :lparen [548 28] :name-pos [548 16] :rparen [548 31]}} (.IsExtensible ^{:go/pos {:name-pos [548 9]}} target ^{:go/pos {:name-pos [548 29]}} ag)]
+            ^{:go/pos {:if [549 2] :lbrace [549 17] :rbrace [551 2]}} (when ^{:go/pos {:dot [549 7] :lparen [549 14] :name-pos [549 8] :rparen [549 15]}} (.Abrupt ^{:go/pos {:name-pos [549 5]}} ag)
+              ^{:go/apos {1 [550 10]} :go/pos {:return [550 3]}} (return nil))
+
+            (let [^{:go/pos {:name-pos [552 2] :tok-pos [552 13]}} targetKeys ^{:go/pos {:dot [552 22] :lparen [552 38] :name-pos [552 23] :rparen [552 41]}} (.OwnPropertyKeys ^{:go/pos {:name-pos [552 16]}} target ^{:go/pos {:name-pos [552 39]}} ag)]
+              ^{:go/pos {:if [553 2] :lbrace [553 17] :rbrace [555 2]}} (when ^{:go/pos {:dot [553 7] :lparen [553 14] :name-pos [553 8] :rparen [553 15]}} (.Abrupt ^{:go/pos {:name-pos [553 5]}} ag)
+                ^{:go/apos {1 [554 10]} :go/pos {:return [554 3]}} (return nil))
+
+              (let [^{:go/pos {:tok-pos [556 2]}} (values ^{:tag ^{:go/pos {:lbrack [556 36]}} (slice ^{:go/pos {:name-pos [556 38]}} Key) :go/pos {:name-pos [556 6]}} configurable ^{:tag ^{:go/pos {:lbrack [556 36]}} (slice ^{:go/pos {:name-pos [556 38]}} Key) :go/pos {:name-pos [556 20]}} nonconfigurable) (zero ^{:go/pos {:lbrack [556 36]}} (slice ^{:go/pos {:name-pos [556 38]}} Key))]
+                ^{:go/pos {:for [557 2] :lbrace [557 31] :range [557 14] :rbrace [567 2] :tok-pos [557 11]}} (range [^{:go/pos {:name-pos [557 6]}} _ ^{:go/pos {:name-pos [557 9]}} k ^{:go/pos {:name-pos [557 20]}} targetKeys]
+                  (let [^{:go/pos {:tok-pos [558 10]}} (values ^{:go/pos {:name-pos [558 3]}} d ^{:go/pos {:name-pos [558 6]}} has) ^{:go/pos {:dot [558 19] :lparen [558 34] :name-pos [558 20] :rparen [558 40]}} (.GetOwnProperty ^{:go/pos {:name-pos [558 13]}} target ^{:go/pos {:name-pos [558 35]}} ag ^{:go/pos {:name-pos [558 39]}} k)]
+                    ^{:go/pos {:if [559 3] :lbrace [559 18] :rbrace [561 3]}} (when ^{:go/pos {:dot [559 8] :lparen [559 15] :name-pos [559 9] :rparen [559 16]}} (.Abrupt ^{:go/pos {:name-pos [559 6]}} ag)
+                      ^{:go/apos {1 [560 11]} :go/pos {:return [560 4]}} (return nil))
+
+                    ^{:go/pos {:else-lbrace [564 10] :else-rbrace [566 3] :if [562 3] :lbrace [562 29] :rbrace [564 3]}} (if ^{:go/pos {:op-pos [562 10]}} (and ^{:go/pos {:name-pos [562 6]}} has ^{:go/pos {:op-pos [562 13]}} (not ^{:go/pos {:dot [562 15] :name-pos [562 16]}} (.-Configurable ^{:go/pos {:name-pos [562 14]}} d)))
+                      ^{:go/pos {:tok-pos [563 20]}} (set! ^{:go/pos {:name-pos [563 4]}} nonconfigurable ^{:go/pos {:lparen [563 28] :rparen [563 47]}} (^{:go/pos {:name-pos [563 22]}} append ^{:go/pos {:name-pos [563 29]}} nonconfigurable ^{:go/pos {:name-pos [563 46]}} k))
+
+                      ^{:go/pos {:tok-pos [565 17]}} (set! ^{:go/pos {:name-pos [565 4]}} configurable ^{:go/pos {:lparen [565 25] :rparen [565 41]}} (^{:go/pos {:name-pos [565 19]}} append ^{:go/pos {:name-pos [565 26]}} configurable ^{:go/pos {:name-pos [565 40]}} k)))))
+
+
+                ^{:go/pos {:if [568 2] :lbrace [568 38] :rbrace [570 2]}} (when ^{:go/pos {:op-pos [568 9]}} (and ^{:go/pos {:name-pos [568 5]}} ext ^{:go/apos {2 [568 36]} :go/pos {:op-pos [568 33]}} (== ^{:go/pos {:lparen [568 15] :rparen [568 31]}} (^{:go/pos {:name-pos [568 12]}} len ^{:go/pos {:name-pos [568 16]}} nonconfigurable) 0))
+                  ^{:go/pos {:return [569 3]}} (return ^{:go/pos {:name-pos [569 10]}} trapResult))
+
+                ^{:go/pos {:for [571 2] :lbrace [571 36] :range [571 14] :rbrace [576 2] :tok-pos [571 11]}} (range [^{:go/pos {:name-pos [571 6]}} _ ^{:go/pos {:name-pos [571 9]}} k ^{:go/pos {:name-pos [571 20]}} nonconfigurable]
+                  ^{:go/pos {:if [572 3] :lbrace [572 91] :rbrace [574 3]}} (when ^{:go/pos {:op-pos [572 24]}} (and ^{:go/pos {:op-pos [572 6]}} (not ^{:go/pos {:lbrack [572 20] :rbrack [572 22]}} (aget ^{:go/pos {:name-pos [572 7]}} uncheckedKeys ^{:go/pos {:name-pos [572 21]}} k)) ^{:go/apos {3 [572 42]} :go/pos {:dot [572 28] :lparen [572 37] :name-pos [572 29] :rparen [572 89]}} (.violated ^{:go/pos {:name-pos [572 27]}} p ^{:go/pos {:name-pos [572 38]}} ag "a non-configurable key of the target left out"))
+                    ^{:go/apos {1 [573 11]} :go/pos {:return [573 4]}} (return nil))
+
+                  ^{:go/pos {:lparen [575 9] :rparen [575 26]}} (^{:go/pos {:name-pos [575 3]}} delete ^{:go/pos {:name-pos [575 10]}} uncheckedKeys ^{:go/pos {:name-pos [575 25]}} k))
+
+                ^{:go/pos {:if [577 2] :lbrace [577 9] :rbrace [579 2]}} (when ^{:go/pos {:name-pos [577 5]}} ext
+                  ^{:go/pos {:return [578 3]}} (return ^{:go/pos {:name-pos [578 10]}} trapResult))
+
+                ^{:go/pos {:for [580 2] :lbrace [580 33] :range [580 14] :rbrace [585 2] :tok-pos [580 11]}} (range [^{:go/pos {:name-pos [580 6]}} _ ^{:go/pos {:name-pos [580 9]}} k ^{:go/pos {:name-pos [580 20]}} configurable]
+                  ^{:go/pos {:if [581 3] :lbrace [581 87] :rbrace [583 3]}} (when ^{:go/pos {:op-pos [581 24]}} (and ^{:go/pos {:op-pos [581 6]}} (not ^{:go/pos {:lbrack [581 20] :rbrack [581 22]}} (aget ^{:go/pos {:name-pos [581 7]}} uncheckedKeys ^{:go/pos {:name-pos [581 21]}} k)) ^{:go/apos {3 [581 42]} :go/pos {:dot [581 28] :lparen [581 37] :name-pos [581 29] :rparen [581 85]}} (.violated ^{:go/pos {:name-pos [581 27]}} p ^{:go/pos {:name-pos [581 38]}} ag "a key of a non-extensible target left out"))
+                    ^{:go/apos {1 [582 11]} :go/pos {:return [582 4]}} (return nil))
+
+                  ^{:go/pos {:lparen [584 9] :rparen [584 26]}} (^{:go/pos {:name-pos [584 3]}} delete ^{:go/pos {:name-pos [584 10]}} uncheckedKeys ^{:go/pos {:name-pos [584 25]}} k))
+
+                ^{:go/pos {:if [586 2] :lbrace [586 88] :rbrace [588 2]}} (when ^{:go/pos {:op-pos [586 28]}} (and ^{:go/apos {2 [586 26]} :go/pos {:op-pos [586 24]}} (> ^{:go/pos {:lparen [586 8] :rparen [586 22]}} (^{:go/pos {:name-pos [586 5]}} len ^{:go/pos {:name-pos [586 9]}} uncheckedKeys) 0) ^{:go/apos {3 [586 46]} :go/pos {:dot [586 32] :lparen [586 41] :name-pos [586 33] :rparen [586 86]}} (.violated ^{:go/pos {:name-pos [586 31]}} p ^{:go/pos {:name-pos [586 42]}} ag "a key added to a non-extensible target"))
+                  ^{:go/apos {1 [587 10]} :go/pos {:return [587 3]}} (return nil))
+
+                ^{:go/pos {:name-pos [589 9]}} trapResult))))))))
+
+
+
+^{:go/pos {:doc [592 1] :func [593 1] :lbrace [593 73] :rbrace [607 1] :return [606 2]}} (go/method ^{:go/pos {:name-pos [593 25]}} Call "Call is §10.5.12's.\n" ^{:tag ^{:go/pos {:name-pos [593 67]}} Value :go/pos {:closing [593 65] :opening [593 29] :recv-closing [593 23] :recv-opening [593 6]}} [^{:tag ^{:go/pos {:star [593 9]}} (* ^{:go/pos {:name-pos [593 10]}} CallableProxy) :go/pos {:name-pos [593 7]}} p ^{:tag ^{:go/pos {:star [593 33]}} (* ^{:go/pos {:name-pos [593 34]}} Agent) :go/pos {:name-pos [593 30]}} ag ^{:tag ^{:go/pos {:name-pos [593 46]}} Value :go/pos {:name-pos [593 41]}} this ^{:tag ^{:go/pos {:lbrack [593 58]}} (slice ^{:go/pos {:name-pos [593 60]}} Value) :go/pos {:name-pos [593 53]}} args]
+  ^{:go/pos {:if [594 2] :lbrace [594 20] :rbrace [596 2]}} (when ^{:go/pos {:op-pos [594 5]}} (not ^{:go/pos {:dot [594 8] :lparen [594 17] :name-pos [594 9] :rparen [594 18]}} (.exDeeper ^{:go/pos {:name-pos [594 6]}} ag))
+    ^{:go/apos {1 [595 10]} :go/pos {:return [595 3]}} (return nil))
+
+  ^{:go/pos {:defer [597 2]}} (defer ^{:go/pos {:dot [597 10] :lparen [597 22] :name-pos [597 11] :rparen [597 23]}} (.exShallower ^{:go/pos {:name-pos [597 8]}} ag))
+  (let [^{:go/pos {:tok-pos [598 28]}} (values ^{:go/pos {:name-pos [598 2]}} target ^{:go/pos {:name-pos [598 10]}} handler ^{:go/pos {:name-pos [598 19]}} trap ^{:go/pos {:name-pos [598 25]}} ok) ^{:go/via [Proxy] :go/apos {3 [598 42]} :go/pos {:dot [598 32] :lparen [598 37] :name-pos [598 33] :rparen [598 49]}} (.trap ^{:go/pos {:name-pos [598 31]}} p ^{:go/pos {:name-pos [598 38]}} ag "apply")]
+    ^{:go/pos {:if [599 2] :lbrace [599 9] :rbrace [601 2]}} (when ^{:go/pos {:op-pos [599 5]}} (not ^{:go/pos {:name-pos [599 6]}} ok)
+      ^{:go/apos {1 [600 10]} :go/pos {:return [600 3]}} (return nil))
+
+    ^{:go/pos {:if [602 2] :lbrace [602 17] :rbrace [604 2]}} (when ^{:go/apos {2 [602 13]} :go/pos {:op-pos [602 10]}} (== ^{:go/pos {:name-pos [602 5]}} trap nil)
+      ^{:go/pos {:return [603 3]}} (return ^{:go/pos {:lparen [603 14] :rparen [603 37]}} (^{:go/pos {:name-pos [603 10]}} Call ^{:go/pos {:name-pos [603 15]}} ag ^{:go/pos {:name-pos [603 19]}} target ^{:go/pos {:name-pos [603 27]}} this ^{:go/pos {:name-pos [603 33]}} args)))
+
+    (let [^{:go/pos {:name-pos [605 2] :tok-pos [605 11]}} argArray ^{:go/pos {:lparen [605 33] :rparen [605 42]}} (^{:go/pos {:name-pos [605 14]}} CreateArrayFromList ^{:go/pos {:name-pos [605 34]}} ag ^{:go/pos {:name-pos [605 38]}} args)]
+      ^{:go/pos {:lparen [606 17] :rparen [606 59]}} (^{:go/pos {:name-pos [606 9]}} callTrap ^{:go/pos {:name-pos [606 18]}} ag ^{:go/pos {:name-pos [606 22]}} trap ^{:go/pos {:name-pos [606 28]}} handler ^{:go/pos {:name-pos [606 37]}} target ^{:go/pos {:name-pos [606 45]}} this ^{:go/pos {:name-pos [606 51]}} argArray))))
+
+
+
+^{:go/pos {:doc [609 1] :func [610 1] :lbrace [610 88] :rbrace [635 1] :return [634 2]}} (go/method ^{:go/pos {:name-pos [610 28]}} Construct "Construct is §10.5.13's (newTarget nil: the proxy itself).\n" ^{:tag ^{:go/pos {:name-pos [610 81]}} Object :go/pos {:closing [610 79] :opening [610 37] :recv-closing [610 26] :recv-opening [610 6]}} [^{:tag ^{:go/pos {:star [610 9]}} (* ^{:go/pos {:name-pos [610 10]}} ConstructorProxy) :go/pos {:name-pos [610 7]}} p ^{:tag ^{:go/pos {:star [610 41]}} (* ^{:go/pos {:name-pos [610 42]}} Agent) :go/pos {:name-pos [610 38]}} ag ^{:tag ^{:go/pos {:lbrack [610 54]}} (slice ^{:go/pos {:name-pos [610 56]}} Value) :go/pos {:name-pos [610 49]}} args ^{:tag ^{:go/pos {:name-pos [610 73]}} Object :go/pos {:name-pos [610 63]}} newTarget]
+  ^{:go/pos {:if [611 2] :lbrace [611 20] :rbrace [613 2]}} (when ^{:go/pos {:op-pos [611 5]}} (not ^{:go/pos {:dot [611 8] :lparen [611 17] :name-pos [611 9] :rparen [611 18]}} (.exDeeper ^{:go/pos {:name-pos [611 6]}} ag))
+    ^{:go/apos {1 [612 10]} :go/pos {:return [612 3]}} (return nil))
+
+  ^{:go/pos {:defer [614 2]}} (defer ^{:go/pos {:dot [614 10] :lparen [614 22] :name-pos [614 11] :rparen [614 23]}} (.exShallower ^{:go/pos {:name-pos [614 8]}} ag))
+  ^{:go/pos {:if [615 2] :lbrace [615 22] :rbrace [617 2]}} (when ^{:go/apos {2 [615 18]} :go/pos {:op-pos [615 15]}} (== ^{:go/pos {:name-pos [615 5]}} newTarget nil)
+    ^{:go/pos {:tok-pos [616 13]}} (set! ^{:go/pos {:name-pos [616 3]}} newTarget ^{:go/pos {:name-pos [616 15]}} p))
+
+  (let [^{:go/pos {:tok-pos [618 28]}} (values ^{:go/pos {:name-pos [618 2]}} target ^{:go/pos {:name-pos [618 10]}} handler ^{:go/pos {:name-pos [618 19]}} trap ^{:go/pos {:name-pos [618 25]}} ok) ^{:go/via [CallableProxy Proxy] :go/apos {3 [618 42]} :go/pos {:dot [618 32] :lparen [618 37] :name-pos [618 33] :rparen [618 53]}} (.trap ^{:go/pos {:name-pos [618 31]}} p ^{:go/pos {:name-pos [618 38]}} ag "construct")]
+    ^{:go/pos {:if [619 2] :lbrace [619 9] :rbrace [621 2]}} (when ^{:go/pos {:op-pos [619 5]}} (not ^{:go/pos {:name-pos [619 6]}} ok)
+      ^{:go/apos {1 [620 10]} :go/pos {:return [620 3]}} (return nil))
+
+    ^{:go/pos {:if [622 2] :lbrace [622 17] :rbrace [624 2]}} (when ^{:go/apos {2 [622 13]} :go/pos {:op-pos [622 10]}} (== ^{:go/pos {:name-pos [622 5]}} trap nil)
+      ^{:go/pos {:return [623 3]}} (return ^{:go/pos {:lparen [623 19] :rparen [623 61]}} (^{:go/pos {:name-pos [623 10]}} Construct ^{:go/pos {:name-pos [623 20]}} ag ^{:go/pos {:dot [623 30] :lparen [623 31] :rparen [623 43]}} (assert ^{:go/pos {:name-pos [623 32]}} Constructor ^{:go/pos {:name-pos [623 24]}} target) ^{:go/pos {:name-pos [623 46]}} args ^{:go/pos {:name-pos [623 52]}} newTarget)))
+
+    (let [^{:go/pos {:name-pos [625 2] :tok-pos [625 11]}} argArray ^{:go/pos {:lparen [625 33] :rparen [625 42]}} (^{:go/pos {:name-pos [625 14]}} CreateArrayFromList ^{:go/pos {:name-pos [625 34]}} ag ^{:go/pos {:name-pos [625 38]}} args)
+        ^{:go/pos {:name-pos [626 2] :tok-pos [626 4]}} r ^{:go/pos {:lparen [626 15] :rparen [626 62]}} (^{:go/pos {:name-pos [626 7]}} callTrap ^{:go/pos {:name-pos [626 16]}} ag ^{:go/pos {:name-pos [626 20]}} trap ^{:go/pos {:name-pos [626 26]}} handler ^{:go/pos {:name-pos [626 35]}} target ^{:go/pos {:name-pos [626 43]}} argArray ^{:go/pos {:name-pos [626 53]}} newTarget)]
+      ^{:go/pos {:if [627 2] :lbrace [627 17] :rbrace [629 2]}} (when ^{:go/pos {:dot [627 7] :lparen [627 14] :name-pos [627 8] :rparen [627 15]}} (.Abrupt ^{:go/pos {:name-pos [627 5]}} ag)
+        ^{:go/apos {1 [628 10]} :go/pos {:return [628 3]}} (return nil))
+
+      (let [^{:go/pos {:tok-pos [630 14]}} (values ^{:go/pos {:name-pos [630 2]}} o ^{:go/pos {:name-pos [630 5]}} isObject) ^{:go/pos {:dot [630 18] :lparen [630 19] :rparen [630 26]}} (assert ^{:go/pos {:name-pos [630 20]}} Object ^{:go/pos {:name-pos [630 17]}} r)]
+        ^{:go/pos {:if [631 2] :lbrace [631 15] :rbrace [633 2]}} (when ^{:go/pos {:op-pos [631 5]}} (not ^{:go/pos {:name-pos [631 6]}} isObject)
+          ^{:go/pos {:return [632 3]}} (return ^{:go/apos {3 [632 34]} :go/pos {:lparen [632 18] :rparen [632 82]}} (^{:go/pos {:name-pos [632 10]}} objThrow ^{:go/pos {:name-pos [632 19]}} ag ^{:go/pos {:name-pos [632 23]}} TypeError "'construct' on proxy: trap returned non-object")))
+
+        ^{:go/pos {:name-pos [634 9]}} o))))
+
+
+
+^{:go/pos {:doc [637 1] :func [638 1] :lbrace [638 28] :rbrace [643 1] :return [642 2]}} (go/func ^{:go/pos {:name-pos [638 6]}} valueKey "valueKey is the key of a property key value (a *String or a *Symbol).\n" ^{:tag ^{:go/pos {:name-pos [638 24]}} Key :go/pos {:closing [638 22] :opening [638 14]}} [^{:tag ^{:go/pos {:name-pos [638 17]}} Value :go/pos {:name-pos [638 15]}} v]
+  ^{:go/pos {:if [639 2] :lbrace [639 30] :rbrace [641 2]}} (when [^{:go/pos {:tok-pos [639 11]}} (values ^{:go/pos {:name-pos [639 5]}} s ^{:go/pos {:name-pos [639 8]}} ok) ^{:go/pos {:dot [639 15] :lparen [639 16] :rparen [639 24]}} (assert ^{:go/pos {:star [639 17]}} (* ^{:go/pos {:name-pos [639 18]}} Symbol) ^{:go/pos {:name-pos [639 14]}} v)] ^{:go/pos {:name-pos [639 27]}} ok
+    ^{:go/pos {:return [640 3]}} (return ^{:go/pos {:lparen [640 19] :rparen [640 21]}} (^{:go/pos {:name-pos [640 10]}} SymbolKey ^{:go/pos {:name-pos [640 20]}} s)))
+
+  ^{:go/pos {:lparen [642 18] :rparen [642 30]}} (^{:go/pos {:name-pos [642 9]}} StringKey ^{:go/pos {:dot [642 20] :lparen [642 21] :rparen [642 29]}} (assert ^{:go/pos {:star [642 22]}} (* ^{:go/pos {:name-pos [642 23]}} String) ^{:go/pos {:name-pos [642 19]}} v)))
+
+
+
+
+^{:go/pos {:doc [645 1] :func [647 1] :lbrace [647 69] :rbrace [674 1] :return [673 2]}} (go/func ^{:go/pos {:name-pos [647 6]}} CreateListFromArrayLike "CreateListFromArrayLike is §7.3.20's: keys true is validElementTypes property-key (every element a String or a Symbol),\nelse all.\n" ^{:tag ^{:go/pos {:lbrack [647 61]}} (slice ^{:go/pos {:name-pos [647 63]}} Value) :go/pos {:closing [647 59] :opening [647 29]}} [^{:tag ^{:go/pos {:star [647 33]}} (* ^{:go/pos {:name-pos [647 34]}} Agent) :go/pos {:name-pos [647 30]}} ag ^{:tag ^{:go/pos {:name-pos [647 43]}} Value :go/pos {:name-pos [647 41]}} v ^{:tag ^{:go/pos {:name-pos [647 55]}} bool :go/pos {:name-pos [647 50]}} keys]
+  (let [^{:go/pos {:tok-pos [648 8]}} (values ^{:go/pos {:name-pos [648 2]}} o ^{:go/pos {:name-pos [648 5]}} ok) ^{:go/pos {:dot [648 12] :lparen [648 13] :rparen [648 20]}} (assert ^{:go/pos {:name-pos [648 14]}} Object ^{:go/pos {:name-pos [648 11]}} v)]
+    ^{:go/pos {:if [649 2] :lbrace [649 9] :rbrace [652 2]}} (when ^{:go/pos {:op-pos [649 5]}} (not ^{:go/pos {:name-pos [649 6]}} ok)
+      ^{:go/apos {3 [650 23]} :go/pos {:dot [650 5] :lparen [650 11] :name-pos [650 6] :rparen [650 69]}} (.Throw ^{:go/pos {:name-pos [650 3]}} ag ^{:go/pos {:name-pos [650 12]}} TypeError "CreateListFromArrayLike called on non-object")
+      ^{:go/apos {1 [651 10]} :go/pos {:return [651 3]}} (return nil))
+
+    (let [^{:go/pos {:name-pos [653 2] :tok-pos [653 4]}} n ^{:go/pos {:lparen [653 24] :rparen [653 30]}} (^{:go/pos {:name-pos [653 7]}} LengthOfArrayLike ^{:go/pos {:name-pos [653 25]}} ag ^{:go/pos {:name-pos [653 29]}} o)]
+      ^{:go/pos {:if [654 2] :lbrace [654 17] :rbrace [656 2]}} (when ^{:go/pos {:dot [654 7] :lparen [654 14] :name-pos [654 8] :rparen [654 15]}} (.Abrupt ^{:go/pos {:name-pos [654 5]}} ag)
+        ^{:go/apos {1 [655 10]} :go/pos {:return [655 3]}} (return nil))
+
+      (let [^{:tag ^{:go/pos {:lbrack [657 11]}} (slice ^{:go/pos {:name-pos [657 13]}} Value) :go/pos {:name-pos [657 6] :tok-pos [657 2]}} list (zero ^{:go/pos {:lbrack [657 11]}} (slice ^{:go/pos {:name-pos [657 13]}} Value))]
+        ^{:go/pos {:for [658 2] :lbrace [658 27] :rbrace [672 2]}} (for ^{:go/apos {1 [658 11]}} [^{:go/pos {:name-pos [658 6] :tok-pos [658 8]}} i 0.0] ^{:go/pos {:op-pos [658 18]}} (< ^{:go/pos {:name-pos [658 16]}} i ^{:go/pos {:name-pos [658 20]}} n) ^{:go/pos {:tok-pos [658 24]}} (inc! ^{:go/pos {:name-pos [658 23]}} i)
+          (let [^{:go/pos {:name-pos [659 3] :tok-pos [659 8]}} next ^{:go/pos {:lparen [659 14] :rparen [659 50]}} (^{:go/pos {:name-pos [659 11]}} Get ^{:go/pos {:name-pos [659 15]}} ag ^{:go/pos {:name-pos [659 19]}} o ^{:go/pos {:lparen [659 31] :rparen [659 49]}} (^{:go/pos {:name-pos [659 22]}} StringKey ^{:go/pos {:lparen [659 46] :rparen [659 48]}} (^{:go/pos {:name-pos [659 32]}} NumberToString ^{:go/pos {:name-pos [659 47]}} i)))]
+            ^{:go/pos {:if [660 3] :lbrace [660 18] :rbrace [662 3]}} (when ^{:go/pos {:dot [660 8] :lparen [660 15] :name-pos [660 9] :rparen [660 16]}} (.Abrupt ^{:go/pos {:name-pos [660 6]}} ag)
+              ^{:go/apos {1 [661 11]} :go/pos {:return [661 4]}} (return nil))
+
+            ^{:go/pos {:if [663 3] :lbrace [663 11] :rbrace [670 3]}} (when ^{:go/pos {:name-pos [663 6]}} keys
+              ^{:go/pos {:guard-dot [664 15] :guard-lparen [664 16] :guard-rparen [664 21] :lbrace [664 23] :rbrace [669 4] :switch [664 4]}} (type-switch ^{:go/pos {:name-pos [664 11]}} next
+                ^{:go/pos {:case [665 4] :colon [665 25]}} (case [^{:go/pos {:star [665 9]}} (* ^{:go/pos {:name-pos [665 10]}} String) ^{:go/pos {:star [665 18]}} (* ^{:go/pos {:name-pos [665 19]}} Symbol)])
+                ^{:go/pos {:case [666 4] :colon [666 11]}} (default
+                  ^{:go/pos {:dot [667 7] :lparen [667 13] :name-pos [667 8] :rparen [667 97]}} (.Throw ^{:go/pos {:name-pos [667 5]}} ag ^{:go/pos {:name-pos [667 14]}} TypeError ^{:go/apos {1 [667 25] 3 [667 66]} :go/ops [[667 52] [667 65]] :go/pos {:op-pos [667 65]}} (+ "CreateListFromArrayLike: " ^{:go/pos {:lparen [667 59] :rparen [667 64]}} (^{:go/pos {:name-pos [667 53]}} Typeof ^{:go/pos {:name-pos [667 60]}} next) " is not a valid property name"))
+                  ^{:go/apos {1 [668 12]} :go/pos {:return [668 5]}} (return nil))))
+
+
+            ^{:go/pos {:tok-pos [671 8]}} (set! ^{:go/pos {:name-pos [671 3]}} list ^{:go/pos {:lparen [671 16] :rparen [671 27]}} (^{:go/pos {:name-pos [671 10]}} append ^{:go/pos {:name-pos [671 17]}} list ^{:go/pos {:name-pos [671 23]}} next))))
+
+        ^{:go/pos {:name-pos [673 9]}} list))))
+
+
+
+
+^{:go/pos {:doc [676 1] :func [678 1] :lbrace [678 44] :rbrace [687 1] :return [686 2]}} (go/func ^{:go/pos {:name-pos [678 6]}} ProxyIsArray "ProxyIsArray is IsArray (§7.2.2) with its step 3: a proxy's answer is its target's, a revoked proxy's a TypeError.\nIsArray (exotic.go) calls it for a proxy.\n" ^{:tag ^{:go/pos {:name-pos [678 39]}} bool :go/pos {:closing [678 37] :opening [678 18]}} [^{:tag ^{:go/pos {:star [678 22]}} (* ^{:go/pos {:name-pos [678 23]}} Agent) :go/pos {:name-pos [678 19]}} ag ^{:tag ^{:go/pos {:name-pos [678 32]}} Value :go/pos {:name-pos [678 30]}} v]
+  ^{:go/pos {:for [679 2] :lbrace [679 48] :rbrace [685 2]}} (for [^{:go/pos {:name-pos [679 6] :tok-pos [679 8]}} p ^{:go/pos {:lparen [679 18] :rparen [679 20]}} (^{:go/pos {:name-pos [679 11]}} AsProxy ^{:go/pos {:name-pos [679 19]}} v)] ^{:go/apos {2 [679 28]} :go/pos {:op-pos [679 25]}} (!= ^{:go/pos {:name-pos [679 23]}} p nil) ^{:go/pos {:tok-pos [679 35]}} (set! ^{:go/pos {:name-pos [679 33]}} p ^{:go/pos {:lparen [679 44] :rparen [679 46]}} (^{:go/pos {:name-pos [679 37]}} AsProxy ^{:go/pos {:name-pos [679 45]}} v))
+    ^{:go/pos {:if [680 3] :lbrace [680 23] :rbrace [683 3]}} (when ^{:go/apos {2 [680 19]} :go/pos {:op-pos [680 16]}} (== ^{:go/pos {:dot [680 7] :name-pos [680 8]}} (.-handler ^{:go/pos {:name-pos [680 6]}} p) nil)
+      ^{:go/apos {3 [681 24]} :go/pos {:dot [681 6] :lparen [681 12] :name-pos [681 7] :rparen [681 83]}} (.Throw ^{:go/pos {:name-pos [681 4]}} ag ^{:go/pos {:name-pos [681 13]}} TypeError "Cannot perform 'IsArray' on a proxy that has been revoked")
+      ^{:go/apos {1 [682 11]} :go/pos {:return [682 4]}} (return false))
+
+    ^{:go/pos {:tok-pos [684 5]}} (set! ^{:go/pos {:name-pos [684 3]}} v ^{:go/pos {:dot [684 8] :name-pos [684 9]}} (.-target ^{:go/pos {:name-pos [684 7]}} p)))
+
+  ^{:go/pos {:lparen [686 16] :rparen [686 22]}} (^{:go/pos {:name-pos [686 9]}} IsArray ^{:go/pos {:name-pos [686 17]}} ag ^{:go/pos {:name-pos [686 21]}} v))
+
+
+
+
+^{:go/pos {:doc [689 1] :func [691 1] :lbrace [691 53] :rbrace [700 1] :return [699 2]}} (go/func ^{:go/pos {:name-pos [691 6]}} ProxyFunctionRealm "ProxyFunctionRealm is GetFunctionRealm (§7.3.24) with its step 3: a proxy's realm is its target's, a revoked proxy's a\nTypeError (nil). GetFunctionRealm (realm.go) calls it for a proxy.\n" ^{:tag ^{:go/pos {:star [691 46]}} (* ^{:go/pos {:name-pos [691 47]}} Realm) :go/pos {:closing [691 44] :opening [691 24]}} [^{:tag ^{:go/pos {:star [691 28]}} (* ^{:go/pos {:name-pos [691 29]}} Agent) :go/pos {:name-pos [691 25]}} ag ^{:tag ^{:go/pos {:name-pos [691 38]}} Object :go/pos {:name-pos [691 36]}} f]
+  ^{:go/pos {:for [692 2] :lbrace [692 48] :rbrace [698 2]}} (for [^{:go/pos {:name-pos [692 6] :tok-pos [692 8]}} p ^{:go/pos {:lparen [692 18] :rparen [692 20]}} (^{:go/pos {:name-pos [692 11]}} AsProxy ^{:go/pos {:name-pos [692 19]}} f)] ^{:go/apos {2 [692 28]} :go/pos {:op-pos [692 25]}} (!= ^{:go/pos {:name-pos [692 23]}} p nil) ^{:go/pos {:tok-pos [692 35]}} (set! ^{:go/pos {:name-pos [692 33]}} p ^{:go/pos {:lparen [692 44] :rparen [692 46]}} (^{:go/pos {:name-pos [692 37]}} AsProxy ^{:go/pos {:name-pos [692 45]}} f))
+    ^{:go/pos {:if [693 3] :lbrace [693 23] :rbrace [696 3]}} (when ^{:go/apos {2 [693 19]} :go/pos {:op-pos [693 16]}} (== ^{:go/pos {:dot [693 7] :name-pos [693 8]}} (.-handler ^{:go/pos {:name-pos [693 6]}} p) nil)
+      ^{:go/apos {3 [694 24]} :go/pos {:dot [694 6] :lparen [694 12] :name-pos [694 7] :rparen [694 92]}} (.Throw ^{:go/pos {:name-pos [694 4]}} ag ^{:go/pos {:name-pos [694 13]}} TypeError "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked")
+      ^{:go/apos {1 [695 11]} :go/pos {:return [695 4]}} (return nil))
+
+    ^{:go/pos {:tok-pos [697 5]}} (set! ^{:go/pos {:name-pos [697 3]}} f ^{:go/pos {:dot [697 8] :name-pos [697 9]}} (.-target ^{:go/pos {:name-pos [697 7]}} p)))
+
+  ^{:go/pos {:lparen [699 25] :rparen [699 31]}} (^{:go/pos {:name-pos [699 9]}} GetFunctionRealm ^{:go/pos {:name-pos [699 26]}} ag ^{:go/pos {:name-pos [699 30]}} f))

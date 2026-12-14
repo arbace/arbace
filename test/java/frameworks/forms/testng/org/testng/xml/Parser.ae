@@ -1,0 +1,162 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/xml/Parser.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.xml)
+
+(import '(java.io File FileInputStream IOException InputStream)
+        '(java.net URI)
+        '(java.util ArrayDeque Arrays Collection Collections List Map Queue ServiceLoader)
+        '(org.testng.collections Lists Maps))
+
+(defclass ^:public Parser
+  (field ^:public ^:static ^:final ^String TESTNG_DTD "testng-1.0.dtd")
+
+  (field ^:public ^:static ^:final ^String OLD_TESTNG_DTD_URL
+    (java-str "https://beust.com/testng/" TESTNG_DTD))
+
+  (field ^:private ^:static ^:final ^String HTTPS_OLD_TESTNG_DTD_URL
+    (java-str "https://beust.com/testng/" TESTNG_DTD))
+
+  (field ^:public ^:static ^:final ^String TESTNG_DTD_URL
+    (java-str "https://testng.org/" TESTNG_DTD))
+
+  (field ^:public ^:static ^:final ^String HTTPS_TESTNG_DTD_URL
+    (java-str "https://testng.org/" TESTNG_DTD))
+
+  (field ^:private ^:static ^:final ^{:tag (List String)} URLS
+    (Collections/unmodifiableList
+      (Arrays/asList
+        (new String/1
+             [OLD_TESTNG_DTD_URL HTTPS_OLD_TESTNG_DTD_URL TESTNG_DTD_URL HTTPS_TESTNG_DTD_URL]))))
+
+  (field ^:public ^:static ^:final ^String DEFAULT_FILENAME "testng.xml")
+
+  (field ^:private ^:static ^:final ^ISuiteParser DEFAULT_FILE_PARSER (SuiteXmlParser.))
+
+  (field ^:private ^:static ^:final ^{:tag (List ISuiteParser)} PARSERS (Lists/newArrayList))
+
+  (static-initializer
+    (let [^{:tag (ServiceLoader ISuiteParser)} suiteParserLoader (ServiceLoader/load ISuiteParser)]
+      (for-each [^ISuiteParser parser suiteParserLoader] (.add PARSERS parser))))
+
+  (method ^:static isUnRecognizedPublicId ^boolean [^String publicId]
+    (not (.contains URLS publicId)))
+
+  (field ^:private ^String m_fileName)
+
+  (field ^:private ^InputStream m_inputStream)
+
+  (field ^:private ^IPostProcessor m_postProcessor)
+
+  (field ^:private ^boolean m_loadClasses true)
+
+  (constructor ^:public [this ^String fileName] (.init this fileName nil))
+
+  (constructor ^:public [this] (.init this nil nil))
+
+  (constructor ^:public [this ^InputStream is] (.init this nil is))
+
+  (method ^:private init ^void [this ^String fileName ^InputStream is]
+    (set! m_fileName (if (some? fileName) fileName DEFAULT_FILENAME))
+    (set! m_inputStream is))
+
+  (method ^:public setPostProcessor ^void [this ^IPostProcessor processor]
+    (set! m_postProcessor processor))
+
+  (method ^:public setLoadClasses ^void [this ^boolean loadClasses]
+    (set! m_loadClasses loadClasses))
+
+  (method ^:private ^:static getParser ^IFileParser [^String fileName]
+    (for-each [^ISuiteParser parser PARSERS] (when (.accept parser fileName) (return parser)))
+    DEFAULT_FILE_PARSER)
+
+  (method ^:public parse :throws [IOException] ^{:tag (Collection XmlSuite)} [this]
+    (let [^{:tag (List String)} processedSuites (Lists/newArrayList)
+          ^:mutable ^XmlSuite resultSuite nil
+          ^{:tag (List String)} toBeParsed (Lists/newArrayList)
+          ^:mutable ^{:tag (List String)} toBeAdded (Lists/newArrayList)
+          ^:mutable ^{:tag (List String)} toBeRemoved (Lists/newArrayList)]
+      (when (some? m_fileName)
+        (let [^:mutable uri (Parser/constructURI m_fileName)]
+          (when (or (nil? uri) (nil? (.getScheme uri))) (set! uri (.toURI (File. m_fileName))))
+          (if (.equalsIgnoreCase "file" (.getScheme uri))
+              (let [mainFile (File. uri)] (.add toBeParsed (.getCanonicalPath mainFile)))
+              (.add toBeParsed (.toString uri)))))
+      (let [^{:tag (Map String (Queue XmlSuite))} childToParentMap (Maps/newHashMap)]
+        (while (not (.isEmpty toBeParsed))
+          (for-each [^String currentFile toBeParsed]
+            (let [^:mutable ^File parentFile nil
+                  ^:mutable ^InputStream inputStream nil]
+              (when (Parser/hasFileScheme currentFile)
+                (let [currFile (File. currentFile)]
+                  (set! parentFile (.getParentFile currFile))
+                  (set! inputStream
+                        (if (some? m_inputStream)
+                            m_inputStream
+                            ^InputStream (FileInputStream. currFile)))))
+              (let [^{:tag (IFileParser XmlSuite)} fileParser (Parser/getParser currentFile)
+                    currentXmlSuite (cast XmlSuite
+                                          (.parse fileParser currentFile inputStream m_loadClasses))]
+                (.setParsed currentXmlSuite true)
+                (.add processedSuites currentFile)
+                (.add toBeRemoved currentFile)
+                (when (.containsKey childToParentMap currentFile)
+                  (let [parentSuite (cast
+                                      XmlSuite
+                                      (.remove (cast Queue (.get childToParentMap currentFile))))]
+                    (.setParentSuite currentXmlSuite parentSuite)
+                    (.add (.getChildSuites parentSuite) currentXmlSuite)))
+                (when (nil? resultSuite) (set! resultSuite currentXmlSuite))
+                (let [^{:tag (List String)} suiteFiles (.getSuiteFiles currentXmlSuite)]
+                  (when-not (.isEmpty suiteFiles)
+                    (for-each [^String path suiteFiles]
+                      (let [^:mutable canonicalPath path]
+                        (when (Parser/hasFileScheme path)
+                          (if (and (some? parentFile) (.exists (File. parentFile path)))
+                              (set! canonicalPath (.getCanonicalPath (File. parentFile path)))
+                              (set! canonicalPath (.getCanonicalPath (File. path)))))
+                        (when-not (.contains processedSuites canonicalPath)
+                          (.add toBeAdded canonicalPath)
+                          (if (.containsKey childToParentMap canonicalPath)
+                              (.add (cast Queue (.get childToParentMap canonicalPath))
+                                    currentXmlSuite)
+                              (let [^{:tag (Queue XmlSuite)} parentQueue (^:diamond ArrayDeque.)]
+                                (.add parentQueue currentXmlSuite)
+                                (.put childToParentMap canonicalPath parentQueue)))))))))))
+          (.removeAll toBeParsed toBeRemoved)
+          (set! toBeRemoved (Lists/newArrayList))
+          (.addAll toBeParsed toBeAdded)
+          (set! toBeAdded (Lists/newArrayList)))
+        (let [^{:tag (List XmlSuite)} resultList (Lists/newArrayList)]
+          (.add resultList resultSuite)
+          (if (some? m_postProcessor) (.process m_postProcessor resultList) resultList)))))
+
+  (method ^:public ^:static hasFileScheme ^boolean [^String uri]
+    (let [constructedURI (Parser/constructURI uri)]
+      (if (nil? constructedURI)
+          true
+          (let [scheme (.getScheme constructedURI)]
+            (or (nil? scheme) (.equalsIgnoreCase "file" scheme))))))
+
+  (method ^:public parseToList :throws [IOException] ^{:tag (List XmlSuite)} [this]
+    (Lists/newArrayList (.parse this)))
+
+  (method ^:public ^:static parse :throws [IOException] ^{:tag (Collection XmlSuite)} [^String suite
+                                                                                       ^IPostProcessor processor]
+    (.parse (Parser/newParser suite processor)))
+
+  (method ^:public ^:static parse :throws [IOException] ^{:tag (Collection XmlSuite)} [^InputStream is
+                                                                                       ^IPostProcessor processor]
+    (.parse (Parser/newParser is processor)))
+
+  (method ^:public ^:static canParse ^boolean [^String fileName]
+    (for-each [^ISuiteParser parser PARSERS] (when (.accept parser fileName) (return true)))
+    (.accept DEFAULT_FILE_PARSER fileName))
+
+  (method ^:private ^:static newParser ^Parser [^String path ^IPostProcessor processor]
+    (let [result (Parser. path)] (.setPostProcessor result processor) result))
+
+  (method ^:private ^:static newParser ^Parser [^InputStream is ^IPostProcessor processor]
+    (let [result (Parser. is)] (.setPostProcessor result processor) result))
+
+  (method ^:private ^:static constructURI ^URI [^String text]
+    (try (URI/create text) (catch Exception e nil))))

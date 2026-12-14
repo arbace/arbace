@@ -1,0 +1,689 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/VarExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.code Instruction)
+        '(decompiler.main ClassWriter ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.main.rels MethodWrapper)
+        '(decompiler.modules.decompiler ExprProcessor)
+        '(decompiler.modules.decompiler.sforms SFormsConstructor VarMapHolder)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.modules.decompiler.vars CheckTypesResult
+                                             VarProcessor
+                                             VarTypeProcessor$FinalType
+                                             VarVersionPair)
+        '(decompiler.struct.attr StructGeneralAttribute
+                                 StructLocalVariableTableAttribute$LocalVariable
+                                 StructLocalVariableTypeTableAttribute)
+        '(decompiler.struct.gen CodeType MethodDescriptor TypeFamily VarType)
+        '(decompiler.struct.gen.generics GenericMain GenericType)
+        '(decompiler.struct.match IMatchable$MatchProperties MatchEngine MatchNode)
+        '(decompiler.util InterpreterUtil Pair TextBuffer)
+        '(java.util Arrays BitSet List Map)
+        '(java.util.function BinaryOperator Function Predicate)
+        '(java.util.stream Collectors))
+
+(defclass ^:public VarExprent
+  :extends Exprent
+  :implements [Pattern]
+
+  (field ^:public ^:static ^:final ^int STACK_BASE 10000)
+
+  (field ^:public ^:static ^:final ^String VAR_NAMELESS_ENCLOSURE "<VAR_NAMELESS_ENCLOSURE>")
+
+  (field ^:private ^:static ^:final ^boolean FORCE_VARVER_NAME false)
+
+  (field ^:private ^int index)
+
+  (field ^:private ^VarType varType)
+
+  (field ^:private ^boolean definition false)
+
+  (field ^:private ^VarType inferredDefinitionType nil)
+
+  (field ^:private ^:final ^VarProcessor processor)
+
+  (field ^:private ^int version 0)
+
+  (field ^:private ^boolean classDef false)
+
+  (field ^:private ^boolean stack false)
+
+  (field ^:private ^StructLocalVariableTableAttribute$LocalVariable lvt nil)
+
+  (field ^:private ^Instruction backing nil)
+
+  (field ^:private ^boolean isEffectivelyFinal false)
+
+  (field ^:private ^boolean writingPattern false)
+
+  (field ^:private ^boolean unnamed false)
+
+  (field ^:private ^VarType boundType)
+
+  (field ^:private ^boolean isIntersectionType false)
+
+  (field ^:private ^boolean isCatchTempVar false)
+
+  (constructor ^:public [this ^int index ^VarType varType ^VarProcessor processor]
+    (this. index varType processor nil))
+
+  (constructor ^:public [this ^int index ^VarType varType ^VarProcessor processor ^BitSet bytecode]
+    (super. Exprent$Type/VAR)
+    (set! (.-index this) index)
+    (set! (.-varType this) varType)
+    (set! (.-processor this) processor)
+    (.addBytecodeOffsets this bytecode))
+
+  (method ^:public getExprType ^VarType [this] (.getVarType this))
+
+  (method ^:public getInferredExprType ^VarType [this ^VarType upperBound]
+    (if (or (nil? (.-lvt this)) (nil? (.getSignature (.-lvt this))))
+        (do
+          (when (some? (.-lvt this))
+            (let [erasedEntry (.getVarType (.-lvt this))
+                  refinedEntry (.targetTypedParameter this erasedEntry)]
+              (return (if (some? refinedEntry) refinedEntry erasedEntry))))
+          (when (some? (.-processor this))
+            (let [generic (.getGenericParamType (.-processor this)
+                                                (.-index this)
+                                                (.getVarType this))]
+              (when (some? generic) (return generic))
+              (let [sourced (.sourcedType this)] (when (some? sourced) (return sourced))))))
+        (try
+          (return (GenericType/parse (.getSignature (.-lvt this))))
+          (catch StringIndexOutOfBoundsException ex (.printStackTrace ex))))
+    (.getVarType this))
+
+  (method ^:public getExprentUse ^int [this] 3)
+
+  (method ^:public getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} lst]
+    lst)
+
+  (method ^:public copy ^Exprent [this]
+    (let [var (VarExprent. (.-index this) (.getVarType this) (.-processor this) (.-bytecode this))]
+      (.setDefinition var (.-definition this))
+      (.setVersion var (.-version this))
+      (.setClassDef var (.-classDef this))
+      (.setStack var (.-stack this))
+      (.setLVT var (.-lvt this))
+      (.setEffectivelyFinal var (.-isEffectivelyFinal this))
+      (.setCatchTempVar var (.-isCatchTempVar this))
+      var))
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [buffer (TextBuffer.)]
+      (.addBytecodeMapping buffer (.-bytecode this))
+      (if (.-classDef this)
+          (let [child (cast ClassesProcessor$ClassNode
+                            (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                  (.-value (.-varType this))))]
+            (.writeClass (ClassWriter.) child buffer indent))
+          (let [varVersion (.getVarVersionPair this)]
+            (when (.-definition this)
+              (when (and (and (not (.-writingPattern this)) (some? (.-processor this)))
+                         (identical? (.getVarFinal (.-processor this) varVersion)
+                                     VarTypeProcessor$FinalType/EXPLICIT_FINAL))
+                (.append buffer "final "))
+              (let [definitionType (.getDefinitionVarType this)
+                    name (ExprProcessor/getCastTypeName definitionType)]
+                (cond
+                  (or (.equals name "<unrepresentable>") (.-isIntersectionType this))
+                    (.append buffer "var")
+                  (.-writingPattern this)
+                    (.appendCastTypeName buffer
+                                         (ExprProcessor/getPatternCastTypeName definitionType)
+                                         definitionType)
+                  :else (.appendCastTypeName buffer definitionType))
+                (.append buffer " ")))
+            (let [name (.getName this)
+                  ^:mutable method (cast MethodWrapper
+                                         (DecompilerContext/getContextProperty
+                                           DecompilerContext/CURRENT_METHOD_WRAPPER))]
+              (if (or (nil? method) (and (.equals "this" name) (== (.-index this) 0)))
+                  (let [^:mutable ^String thisVar nil]
+                    (when (some? (.-processor this))
+                      (set! thisVar
+                            (cast
+                              String
+                              (.get (.getThisVars (.-processor this)) (.getVarVersionPair this)))))
+                    (if (and (some? thisVar) (.contains name ".this"))
+                        (let [i (.indexOf name ".this")]
+                          (.appendClass buffer
+                                        (VarExprent/qualifierFor thisVar (.substring name 0 i))
+                                        false
+                                        thisVar)
+                          (.append buffer ".")
+                          (.writeName this buffer (.substring name (unchecked-add-int i 1))))
+                        (.writeName this buffer name)))
+                  (let [^:mutable varIndex (.-index this)
+                        ^:mutable ^String thisVar nil]
+                    (when (some? (.-processor this))
+                      (let [^:mutable ^{:tag (Pair String VarVersionPair)} source (.getVarSource
+                                                                                    (.-processor
+                                                                                      this)
+                                                                                    (.getVarVersionPair
+                                                                                      this))]
+                        (let [node (cast ClassesProcessor$ClassNode
+                                         (DecompilerContext/getContextProperty
+                                           DecompilerContext/CURRENT_CLASS_NODE))]
+                          (while (and (some? source) (some? node))
+                            (let [^:mutable ^MethodWrapper found nil]
+                              (loop [scope node]
+                                (when (and (some? scope) (nil? found))
+                                  (set! found
+                                        (when (some? (.getWrapper scope))
+                                          (cast MethodWrapper
+                                                (.getWithKey
+                                                  (.getMethods (.getWrapper scope))
+                                                  (cast String (.-a source))))))
+                                  (recur (.-parent scope))))
+                              (when (nil? found) (break))
+                              (set! method found)
+                              (set! varIndex (.-var (cast VarVersionPair (.-b source)))))
+                            (set! source
+                                  (when (some? (.-varproc method))
+                                    (.getVarSource
+                                      (.-varproc method)
+                                      (cast VarVersionPair (.-b source)))))))
+                        (set! thisVar
+                              (cast String
+                                    (.get (.getThisVars (.-processor this))
+                                          (.getVarVersionPair this))))))
+                    (let [^:mutable param false
+                          descriptor (MethodDescriptor/parseDescriptor
+                                       (.getDescriptor (.-methodStruct method)))]
+                      (when (some? (.-varproc method))
+                        (let [originalIndex (.getVarOriginalIndex (.-varproc method) varIndex)
+                              ^int i (if (some? originalIndex) (.intValue originalIndex) varIndex)
+                              paramsSize (cast Integer
+                                               (.reduce
+                                                 (.map
+                                                   (Arrays/stream (.-params descriptor))
+                                                   (lambda Function ^Integer [^VarType v]
+                                                     (Integer/valueOf (.-stackSize v))))
+                                                 (Integer/valueOf 0)
+                                                 (method-ref
+                                                   BinaryOperator
+                                                   ^Integer [Integer Integer]
+                                                   Integer/sum)))]
+                          (set! param
+                                (<= i
+                                    (unchecked-subtract-int
+                                      paramsSize
+                                      (if (.hasModifier (.-methodStruct method) 8) 1 0))))))
+                      (if (and (some? thisVar) (.contains name ".this"))
+                          (let [i (.indexOf name ".this")]
+                            (.appendClass buffer
+                                          (VarExprent/qualifierFor thisVar (.substring name 0 i))
+                                          false
+                                          thisVar)
+                            (.append buffer ".")
+                            (.writeName this buffer (.substring name (unchecked-add-int i 1))))
+                          (let [^:mutable writeName name]
+                            (when (and (not (VarExprent/isValidName name))
+                                       (not (.contains name ".this")))
+                              (set! writeName (.getVarVerName this (.getVarVersionPair this))))
+                            (.appendVariable buffer
+                                             writeName
+                                             (.-definition this)
+                                             param
+                                             (.-qualifiedName (.-classStruct method))
+                                             (.getName (.-methodStruct method))
+                                             descriptor
+                                             varIndex
+                                             name)
+                            (when-not (.equals writeName name)
+                              (.append (.append (.append buffer "/* $AL was: ") name) " */"))))))))))
+      buffer))
+
+  (method ^:private writeName ^void [this ^TextBuffer buffer ^String name]
+    (let [^:mutable writeName name]
+      (when-not (VarExprent/isValidName name)
+        (set! writeName (.getVarVerName this (.getVarVersionPair this))))
+      (.append buffer writeName)
+      (when-not (.equals writeName name)
+        (.append (.append (.append buffer "/* $AL was: ") name) " */"))))
+
+  (method ^:private ^:static isValidName ^boolean [^String name]
+    (if (.equals name "<VAR_NAMELESS_ENCLOSURE>")
+        true
+        (do
+          (loop [^int i 0]
+            (when (< i (.length name))
+              (let [c (.charAt name i)]
+                (if (or (and (== i 0) (not (Character/isJavaIdentifierStart c)))
+                        (and (> i 0) (not (Character/isJavaIdentifierPart c))))
+                    (return false)
+                    (recur (unchecked-inc-int i))))))
+          true)))
+
+  (method ^:public getVarVersionPair ^VarVersionPair [this]
+    (VarVersionPair. (.-index this) (.-version this)))
+
+  (method ^:public getDefinitionType ^String [this]
+    (let [name (ExprProcessor/getCastTypeName (.getDefinitionVarType this))]
+      (if (.equals name "<unrepresentable>") "var" name)))
+
+  (method ^:public setInferredDefinitionType ^void [this ^VarType type]
+    (set! (.-inferredDefinitionType this)
+          (if (nil? (.-processor this)) type (.raise (.-processor this) (.-index this) type))))
+
+  (method ^:public getUnraisedDefinitionVarType ^VarType [this]
+    (let [type (.getDefinitionVarType this)]
+      (when (and (and (some? (.-processor this)) (some? type)) (not (.isGeneric type)))
+        (let [original (.getRaisedFrom (.-processor this) (.-index this))]
+          (when (and (some? original)
+                     (.equals (.raise (.-processor this) (.-index this) original) type))
+            (return original))))
+      type))
+
+  (method ^:public getDefinitionVarType ^VarType [this]
+    (if (some? (.-inferredDefinitionType this))
+        (.-inferredDefinitionType this)
+        (do
+          (when (DecompilerContext/getOption "use-lvt-names")
+            (when (some? (.-lvt this))
+              (when (and (DecompilerContext/getOption "decompile-generics")
+                         (some? (.getSignature (.-lvt this))))
+                (let [descriptor (GenericMain/parseFieldSignature (.getSignature (.-lvt this)))]
+                  (when (some? descriptor)
+                    (.verifyLoosely descriptor (.getVarType (.-lvt this)))
+                    (return (.-type descriptor)))))
+              (return (.getVarType this)))
+            (let [method (cast MethodWrapper
+                               (DecompilerContext/getContextProperty
+                                 DecompilerContext/CURRENT_METHOD_WRAPPER))]
+              (when (some? method)
+                (let [^:mutable ^Integer originalIndex nil]
+                  (when (some? (.-processor this))
+                    (set! originalIndex (.getVarOriginalIndex (.-processor this) (.-index this))))
+                  (let [^int visibleOffset (if (nil? (.-bytecode this))
+                                               -1
+                                               (.length (.-bytecode this)))]
+                    (when (some? originalIndex)
+                      (let [^:mutable ^VarType type nil
+                            lvt (.getLocalVariableAttr (.-methodStruct method))]
+                        (when (some? lvt)
+                          (let [descriptor (.getDescriptor lvt originalIndex visibleOffset)]
+                            (when (some? descriptor) (set! type (VarType. descriptor)))))
+                        (when (DecompilerContext/getOption "decompile-generics")
+                          (let [lvtSignatures (cast
+                                                StructLocalVariableTypeTableAttribute
+                                                (.getAttribute
+                                                  (.-methodStruct method)
+                                                  StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TYPE_TABLE))]
+                            (when (some? lvtSignatures)
+                              (let [signature (.getSignature
+                                                lvtSignatures
+                                                originalIndex
+                                                visibleOffset)]
+                                (when (some? signature)
+                                  (let [descriptor (GenericMain/parseFieldSignature signature)]
+                                    (when (some? descriptor)
+                                      (when (some? type) (.verifyLoosely descriptor type))
+                                      (return (.-type descriptor)))))))))
+                        (when (some? type) (return type)))))))))
+          (.getVarType this))))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^VarExprent ve o]
+          (and (and (== (.-index this) (.getIndex ve)) (== (.-version this) (.getVersion ve)))
+               (InterpreterUtil/equalObjects (.getVarType this) (.getVarType ve)))
+          false)))
+
+  (method ^:public equalsVersions ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^VarExprent ve o]
+          (and (== (.-index this) (.getIndex ve)) (== (.-version this) (.getVersion ve)))
+          false)))
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (.measureBytecode this values))
+
+  (method ^:public getIndex ^int [this] (.-index this))
+
+  (method ^:public setIndex ^void [this ^int index]
+    (set! (.-index this) index))
+
+  (method ^:public getVarType ^VarType [this]
+    (if (and (DecompilerContext/getOption "use-lvt-names") (some? (.-lvt this)))
+        (VarType. (.getDescriptor (.-lvt this)))
+        (let [^:mutable ^VarType vt nil]
+          (when (some? (.-processor this))
+            (let [name (.getVarName (.-processor this) (.getVarVersionPair this))]
+              (set! vt (cast VarType (.get (cast Map (.get Exprent/inferredLambdaTypes)) name)))
+              (when (nil? vt)
+                (set! vt (.getVarType (.-processor this) (.getVarVersionPair this)))
+                (when (.containsKey (.getThisVars (.-processor this)) (.getVarVersionPair this))
+                  (let [qaulName (cast String
+                                       (.get (.getThisVars (.-processor this))
+                                             (.getVarVersionPair this)))
+                        cls (.getClass (DecompilerContext/getStructContext) qaulName)]
+                    (if (or (nil? cls) (nil? (.getSignature cls)))
+                        (when (nil? vt) (set! vt (VarType. CodeType/OBJECT 0 qaulName)))
+                        (set! vt (.-genericType (.getSignature cls)))))))))
+          (when (or (nil? vt)
+                    (and (and (some? (.-varType this))
+                              (not (identical? (.-type (.-varType this)) CodeType/UNKNOWN)))
+                         (not (VarExprent/widenedPrimitive (.-varType this) vt))))
+            (set! vt (.-varType this)))
+          (when (and (and (and (some? (.-processor this)) (some? vt)) (not (.isGeneric vt)))
+                     (identical? (.-type vt) CodeType/OBJECT))
+            (let [definition (.getDefinitionType (.-processor this) (.-index this))]
+              (when (and (and (some? definition) (== (.-arrayDim vt) (.-arrayDim definition)))
+                         (.equals (.-value vt) (.-value definition)))
+                (return definition))))
+          (if (nil? vt) VarType/VARTYPE_UNKNOWN vt))))
+
+  (method ^:private targetTypedParameter ^VarType [this ^VarType erasedEntry]
+    (when-not (or (or (nil? (.-processor this))
+                      (not (identical? (.-type erasedEntry) CodeType/OBJECT)))
+                  (.isGeneric erasedEntry))
+      (let [sourceName (.getVarName (.-processor this) (.getVarVersionPair this))
+            ^:mutable ^VarType targetTyped (when (some? sourceName)
+                                             (cast
+                                               VarType
+                                               (.get
+                                                 (cast Map (.get Exprent/inferredLambdaTypes))
+                                                 sourceName)))]
+        (when (nil? targetTyped)
+          (set! targetTyped (.getVarType (.-processor this) (.getVarVersionPair this))))
+        (when-instance [^GenericType targetGeneric targetTyped]
+          (when-not (.isEmpty (.getArguments targetGeneric))
+            (when (and (and (identical? (.-type targetTyped) (.-type erasedEntry))
+                            (== (.-arrayDim targetTyped) (.-arrayDim erasedEntry)))
+                       (.equals (.-value targetTyped) (.-value erasedEntry)))
+              targetTyped))))))
+
+  (method ^:private sourcedName ^String [this ^VarVersionPair pair]
+    (let [inherited (cast String (.get (.getInheritedNames (.-processor this)) pair))]
+      (when-not (or (or (nil? inherited) (.contains inherited ".this"))
+                    (not (.equals inherited (.getVarName (.-processor this) pair))))
+        (let [^:mutable node (cast ClassesProcessor$ClassNode
+                                   (DecompilerContext/getContextProperty
+                                     DecompilerContext/CURRENT_CLASS_NODE))
+              ^:mutable ^{:tag (Pair String VarVersionPair)} source (.getVarSource
+                                                                      (.-processor this)
+                                                                      pair)
+              ^:mutable ^String name nil]
+          (loop [^int depth 0]
+            (when (and (and (some? source) (some? node)) (< depth 8))
+              (let [^:mutable ^MethodWrapper method nil]
+                (loop [scope node]
+                  (when (and (some? scope) (nil? method))
+                    (set! method
+                          (when (some? (.getWrapper scope))
+                            (cast MethodWrapper
+                                  (.getWithKey (.getMethods (.getWrapper scope))
+                                               (cast String (.-a source))))))
+                    (if (some? method)
+                        (do (set! node scope) (recur (.-parent scope)))
+                        (recur (.-parent scope)))))
+                (when-not (or (nil? method) (nil? (.-varproc method)))
+                  (let [clashing (.getClashingName
+                                   (.-varproc method)
+                                   (cast VarVersionPair (.-b source)))]
+                    (when (VarExprent/renamedFrom inherited clashing) (set! name clashing))
+                    (set! source
+                          (.getVarSource (.-varproc method) (cast VarVersionPair (.-b source))))
+                    (recur (unchecked-inc-int depth)))))))
+          (when (and (some? name) (not (.equals name inherited))) name)))))
+
+  (method ^:private ^:static renamedFrom ^boolean [^String inherited ^String clashing]
+    (if (or (or (nil? clashing) (<= (.length clashing) (.length inherited)))
+            (not (.startsWith clashing inherited)))
+        false
+        (do
+          (loop [^int i (.length inherited)]
+            (if (< i (.length clashing))
+                (if (not (== (.charAt clashing i) \x)) (return false) (recur (unchecked-inc-int i)))
+                nil))
+          true)))
+
+  (method ^:private sourcedType ^VarType [this]
+    (let [own (.getVarType this)]
+      (when-not (or (or (nil? own) (not (identical? (.-type own) CodeType/OBJECT)))
+                    (.isGeneric own))
+        (let [^:mutable node (cast ClassesProcessor$ClassNode
+                                   (DecompilerContext/getContextProperty
+                                     DecompilerContext/CURRENT_CLASS_NODE))
+              ^:mutable ^{:tag (Pair String VarVersionPair)} source (.getVarSource
+                                                                      (.-processor this)
+                                                                      (.getVarVersionPair this))]
+          (loop [^int depth 0]
+            (when (and (and (some? source) (some? node)) (< depth 8))
+              (let [^:mutable ^MethodWrapper method nil]
+                (loop [scope node]
+                  (when (and (some? scope) (nil? method))
+                    (set! method
+                          (when (some? (.getWrapper scope))
+                            (cast MethodWrapper
+                                  (.getWithKey (.getMethods (.getWrapper scope))
+                                               (cast String (.-a source))))))
+                    (if (some? method)
+                        (do (set! node scope) (recur (.-parent scope)))
+                        (recur (.-parent scope)))))
+                (when (or (nil? method) (nil? (.-varproc method))) (return nil))
+                (let [type (.getVarType (.-varproc method) (cast VarVersionPair (.-b source)))]
+                  (when (and (and (and (some? type) (.isGeneric type))
+                                  (== (.-arrayDim type) (.-arrayDim own)))
+                             (.equals (.-value type) (.-value own)))
+                    (return type))
+                  (let [^{:tag (Pair String VarVersionPair)} next (.getVarSource
+                                                                    (.-varproc method)
+                                                                    (cast
+                                                                      VarVersionPair
+                                                                      (.-b source)))]
+                    (if (nil? next)
+                        (do (set! node (.-parent node)) (set! source nil))
+                        (do (set! source next) (recur (unchecked-inc-int depth)))))))))
+          nil))))
+
+  (method ^:private ^:static widenedPrimitive ^boolean [^VarType own ^VarType current]
+    (if (and (and (and (.equals VarType/VARTYPE_OBJECT own) (== (.-arrayDim own) 0))
+                  (identical? (.-type current) CodeType/OBJECT))
+             (or (> (.-arrayDim current) 0) (not (.equals VarType/VARTYPE_OBJECT current))))
+        true
+        (and (and (and (and (and (== (.-arrayDim own) 0) (== (.-arrayDim current) 0))
+                            (identical? (.-typeFamily own) TypeFamily/INTEGER))
+                       (identical? (.-typeFamily current) TypeFamily/INTEGER))
+                  (not (.equals own current)))
+             (.higherInLatticeThan current own))))
+
+  (method ^:public setVarType ^void [this ^VarType varType]
+    (set! (.-varType this) varType))
+
+  (method ^:public isDefinition ^boolean [this] (.-definition this))
+
+  (method ^:public setDefinition ^void [this ^boolean definition]
+    (set! (.-definition this) definition))
+
+  (method ^:public getProcessor ^VarProcessor [this] (.-processor this))
+
+  (method ^:public getVersion ^int [this] (.-version this))
+
+  (method ^:public setVersion ^void [this ^int version]
+    (set! (.-version this) version))
+
+  (method ^:public isClassDef ^boolean [this] (.-classDef this))
+
+  (method ^:public setClassDef ^void [this ^boolean classDef]
+    (set! (.-classDef this) classDef))
+
+  (method ^:public isStack ^boolean [this] (.-stack this))
+
+  (method ^:public setStack ^void [this ^boolean stack]
+    (set! (.-stack this) stack))
+
+  (method ^:public getBackingInstr ^Instruction [this] (.-backing this))
+
+  (method ^:public setBackingInstr ^void [this ^Instruction backing]
+    (set! (.-backing this) backing))
+
+  (method ^:public setLVT ^void [this ^StructLocalVariableTableAttribute$LocalVariable var]
+    (set! (.-lvt this) var)
+    (when (and (some? (.-processor this)) (some? (.-lvt this)))
+      (.setVarType (.-processor this) (.getVarVersionPair this) (.getVarType (.-lvt this)))))
+
+  (method ^:public getLVT ^StructLocalVariableTableAttribute$LocalVariable [this]
+    (.-lvt this))
+
+  (method ^:public setEffectivelyFinal ^void [this ^boolean isEffectivelyFinal]
+    (set! (.-isEffectivelyFinal this) isEffectivelyFinal))
+
+  (method ^:public isEffectivelyFinal ^boolean [this]
+    (.-isEffectivelyFinal this))
+
+  (method ^:public setWritingPattern ^void [this]
+    (set! (.-writingPattern this) true))
+
+  (method ^:private ^:static qualifierFor ^String [^String qualifiedName ^String simpleName]
+    (let [shortName (.getShortName (DecompilerContext/getImportCollector)
+                                   (.replace qualifiedName \/ \.))]
+      (if (and (some? shortName) (.endsWith shortName simpleName)) shortName simpleName)))
+
+  (method ^:public setUnnamed ^void [this] (set! (.-unnamed this) true))
+
+  (method ^:public getName ^String [this]
+    (if (.-unnamed this)
+        "_"
+        (let [pair (.getVarVersionPair this)]
+          (when (some? (.-processor this))
+            (let [clashingName (.getClashingName (.-processor this) pair)]
+              (when (some? clashingName) (return clashingName))
+              (let [sourcedName (.sourcedName this pair)]
+                (when (some? sourcedName) (return sourcedName)))))
+          (if (and (DecompilerContext/getOption "use-lvt-names") (some? (.-lvt this)))
+              (let [^String renamed (when (some? (.-processor this))
+                                      (.getVarName (.-processor this) pair))]
+                (if (VarExprent/renamedForClash (.getName (.-lvt this)) renamed)
+                    renamed
+                    (.getName (.-lvt this))))
+              (do
+                (when (some? (.-processor this))
+                  (let [ret (.getVarName (.-processor this) pair)] (when (some? ret) (return ret))))
+                (.getVarVerName this pair))))))
+
+  (method ^:private ^:static renamedForClash ^boolean [^String name ^String renamed]
+    (if (or (or (or (nil? renamed) (nil? name)) (<= (.length renamed) (.length name)))
+            (not (.startsWith renamed name)))
+        false
+        (do
+          (loop [^int i (.length name)]
+            (if (< i (.length renamed))
+                (if (not (== (.charAt renamed i) \x)) (return false) (recur (unchecked-inc-int i)))
+                nil))
+          true)))
+
+  (method ^:private getVarVerName ^String [this ^VarVersionPair pair]
+    (if (== (.-version pair) 0)
+        (java-str "var" (.-var pair))
+        (java-str "var" (.-var pair) "_" (.-version this))))
+
+  (method ^:public setBoundType ^void [this ^VarType boundType]
+    (set! (.-boundType this) boundType))
+
+  (method ^:public checkExprTypeBounds ^CheckTypesResult [this]
+    (if (nil? (.-lvt this))
+        (let [^StructLocalVariableTableAttribute$LocalVariable slot (when (some? (.-processor this))
+                                                                      (.getSlotVariable
+                                                                        (.-processor this)
+                                                                        (.-index this)
+                                                                        (if (nil? (.-bytecode this))
+                                                                            -1
+                                                                            (.length
+                                                                              (.-bytecode this)))))]
+          (when-not (and (nil? slot) (nil? (.-boundType this)))
+            (let [ret (CheckTypesResult.)]
+              (when (some? (.-boundType this)) (.addExprLowerBound ret this (.-boundType this)))
+              (when (some? slot) (.addExprLowerBound ret this (.getVarType slot)))
+              ret)))
+        (let [ret (CheckTypesResult.)] (.addExprLowerBound ret this (.getVarType (.-lvt this))) ret)))
+
+  (method ^:public isVarReferenced ^boolean [this ^Statement stat & ^VarExprent/1 whitelist]
+    (if (nil? (.getExprents stat))
+        (do
+          (for-each [^Statement st (.getStats stat)]
+            (when (.isVarReferenced this st whitelist) (return true)))
+          (for-each [^Exprent exp (.getStatExprents stat)]
+            (when (.isVarReferenced this exp whitelist) (return true))))
+        (for-each [^Exprent exp (.getExprents stat)]
+          (when (.isVarReferenced this exp whitelist) (return true))))
+    false)
+
+  (method ^:public isVarReferenced ^boolean [this ^Exprent exp & ^VarExprent/1 whitelist]
+    (let [^{:tag (List Exprent)} lst (.getAllExprents exp true)]
+      (.add lst exp)
+      (for-each [^Exprent var (cast List
+                                    (.collect (.filter
+                                                (.stream lst)
+                                                (lambda Predicate ^boolean [^Exprent e]
+                                                  (and
+                                                    (and
+                                                      (not (identical? e this))
+                                                      (instance? VarExprent e))
+                                                    (.equals
+                                                      (.getVarVersionPair this)
+                                                      (.getVarVersionPair (cast VarExprent e))))))
+                                              (Collectors/toList)))]
+        (let [^:mutable allowed false]
+          (for-each [^VarExprent white whitelist]
+            (when (identical? var white) (set! allowed true) (break)))
+          (when-not allowed (return true))))
+      false))
+
+  (method ^:public allowNewlineAfterQualifier ^boolean [this] false)
+
+  (method ^:public processSforms ^void [this ^SFormsConstructor sFormsConstructor
+                                        ^VarMapHolder varMaps ^Statement stat ^boolean calcLiveVars]
+    (.varRead sFormsConstructor varMaps stat calcLiveVars this))
+
+  (method ^:public toString ^String [this]
+    (java-str "VarExprent["
+              (.-index this)
+              ","
+              (.-version this)
+              (if (.-definition this) " Def" "")
+              "]: {"
+              (.toString super)
+              "}"))
+
+  (method ^:public setIntersectionType ^void [this ^boolean intersection]
+    (set! (.-isIntersectionType this) intersection))
+
+  (method ^:public isIntersectionType ^boolean [this]
+    (.-isIntersectionType this))
+
+  (method ^:public setCatchTempVar ^void [this ^boolean catchVar]
+    (set! (.-isCatchTempVar this) catchVar))
+
+  (method ^:public isCatchTempVar ^boolean [this] (.-isCatchTempVar this))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (.match super matchNode engine)
+        (let [rule (.getRawRule matchNode IMatchable$MatchProperties/EXPRENT_VAR_INDEX)]
+          (cond
+            (nil? rule) true
+            (.isVariable rule)
+              (.checkAndSetVariableValue engine
+                                         (cast String (.-value rule))
+                                         (Integer/valueOf (.-index this)))
+            :else (== (.-index this) (Integer/valueOf (cast String (.-value rule))))))
+        false))
+
+  (method ^:public getPatternVars ^{:tag (List VarExprent)} [this]
+    (List/of this))
+
+  (defclass ^:public DefinitionLocker
+    :implements [AutoCloseable]
+
+    (field ^boolean isDef (.isDefinition VarExprent/this))
+
+    (constructor ^:public [this] (.setDefinition VarExprent/this false))
+
+    (method ^:public close ^void [this]
+      (.setDefinition VarExprent/this (.-isDef this)))))

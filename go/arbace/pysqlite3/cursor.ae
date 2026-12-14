@@ -1,0 +1,987 @@
+(in-ns 'go.arbace.pysqlite3) ^{:go/comments [[7 1 "/* cursor.c */"] [19 22 "// the connection's Python object"] [31 22 "// a subclass's instance wrapping this Cursor"] [73 1 "// cursor_finalize is cursor_dealloc's reset (queue 241): a cursor's death resets its statement, so the statement"] [74 1 "// cache's copy no longer holds the table's lock (test_regression's test_table_lock_cursor_dealloc)."] [145 5 "/* Converter names are split at '(' and blanks. This allows 'INTEGER NOT NULL' to be treated as\n\t\t\t\t   'INTEGER' and 'NUMBER(10)' to be treated as 'NUMBER', for example. In other words, it will work as\n\t\t\t\t   people expect it to work.*/"] [181 1 "// column bytes: sqlite3_column_blob/text, then sqlite3_column_bytes (nil, false: NULL)"] [195 1 "/*\n * Returns a row from the currently active SQLite statement\n *\n * Precondidition:\n * - sqlite3_step() has been called before and it returned SQLITE_ROW.\n */"] [213 3 "/*\n\t\t * Note, sqlite3_column_bytes() must come after sqlite3_column_blob() or sqlite3_column_text().\n\t\t *\n\t\t * See https://sqlite.org/c3ref/column_blob.html for details.\n\t\t */"] [266 5 "/* coltype == SQLITE_BLOB */"] [285 1 "// check_cursor checks if a cursor object is usable."] [393 1 "/* returns 0 if the object is one of Python's internal ones that don't need to be adapted */"] [432 3 "/* parameters passed as sequence */"] [458 5 "// PyList_GetItemRef: the list as it is now (an adapter may mutate it)"] [477 3 "/* parameters passed as dictionary */"] [483 34 "/* skip first char (the colon) */"] [501 1 "// Len is len(o)."] [546 3 "/* sequence or iterator */"] [557 2 "/* reset description */"] [561 3 "// Reset pending statements on this cursor."] [590 2 "/* We start a transaction implicitly before a DML statement. SELECT is the only exception. See #9924. */"] [611 3 "// a write's commit is SQLite's at its end, held back by another statement still stepping: CPython's dead cursors"] [612 3 "// have reset theirs by now (queue 550)"] [619 5 "/* there was an error that occurred in a user-defined callback */"] [624 4 "// no exception when the database has none (a NULL statement, \"\": sqlite3_step's misuse): the execution"] [625 4 "// ends as a success, lastrowid left as it was"] [664 1 "// tpName is Py_TYPE(o)->tp_name: the module's types with their module, a Python subclass its name."] [673 1 "// printError is PyErr_Print: sys.excepthook with the exception."] [694 1 "// formatFromCause is _PyErr_FormatFromCause: a new exception whose __cause__ (and __context__) is cause."] [714 2 "// Commit if needed"] [762 21 "// GH-80254: Prevent recursive use of cursors."] [776 71 "// nil: the iteration ends"] [808 1 "// uint32Arg is clinic's uint32 converter (PyLong_AsUInt32)."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[53 37] [66 50] [76 25] [113 19] [113 26] [168 7] [168 27] [206 12] [206 25] [279 25] [293 49] [296 53] [346 44] [435 34] [437 40] [450 13] [450 29] [457 34] [467 66] [471 48] [475 42] [478 20] [478 44] [491 39] [503 28] [519 30] [547 53] [593 47] [607 60] [618 25] [629 46] [636 21] [636 34] [697 29] [705 30] [755 30] [788 37] [794 50] [797 54] [912 37] [954 24]]} (go/file "cursor.go" :imports [
+
+
+    ^{:go/apos {1 [4 4]} :go/pos {:lparen [3 8] :rparen [5 1] :tok-pos [3 1]}} [^{:go/pos {:name-pos [4 2]}} . "arbace/py"]])
+
+
+;; /* cursor.c */
+
+^{:go/pos {:lparen [9 7] :rparen [15 1] :tok-pos [9 1]}} (go/const
+  [^{:val 0 :go/pos {:name-pos [10 2]}} TYPE_LONG ^{:go/pos {:name-pos [10 14]}} iota]
+  [^{:val 1 :go/pos {:name-pos [11 2]}} TYPE_FLOAT]
+  [^{:val 2 :go/pos {:name-pos [12 2]}} TYPE_UNICODE]
+  [^{:val 3 :go/pos {:name-pos [13 2]}} TYPE_BUFFER]
+  [^{:val 4 :go/pos {:name-pos [14 2]}} TYPE_UNKNOWN])
+
+
+^{:go/pos {:tok-pos [17 1]}} (go/type ^{:go/pos {:name-pos [17 6]}} Cursor ^{:go/pos {:lbrace [17 20] :rbrace [32 1] :struct [17 13]}} (struct
+    ^{:tag ^{:go/pos {:star [18 15]}} (* ^{:go/pos {:name-pos [18 16]}} Connection) :go/pos {:name-pos [18 2]}} connection
+    ^{:tag ^{:go/pos {:name-pos [19 15]}} Object :go/pos {:name-pos [19 2]}} connObj ; the connection's Python object
+    ^{:tag ^{:go/pos {:name-pos [20 15]}} Object :go/pos {:name-pos [20 2]}} description
+    ^{:tag ^{:go/pos {:lbrack [21 15]}} (slice ^{:go/pos {:name-pos [21 17]}} Object) :go/pos {:name-pos [21 2]}} row_cast_map
+    ^{:tag ^{:go/pos {:name-pos [22 15]}} bool :go/pos {:name-pos [22 2]}} has_cast_map
+    ^{:tag ^{:go/pos {:name-pos [23 15]}} uint32 :go/pos {:name-pos [23 2]}} arraysize
+    ^{:tag ^{:go/pos {:name-pos [24 15]}} Object :go/pos {:name-pos [24 2]}} lastrowid
+    ^{:tag ^{:go/pos {:name-pos [25 15]}} int64 :go/pos {:name-pos [25 2]}} rowcount
+    ^{:tag ^{:go/pos {:name-pos [26 15]}} Object :go/pos {:name-pos [26 2]}} row_factory
+    ^{:tag ^{:go/pos {:star [27 15]}} (* ^{:go/pos {:name-pos [27 16]}} Statement) :go/pos {:name-pos [27 2]}} statement
+    ^{:tag ^{:go/pos {:name-pos [28 15]}} bool :go/pos {:name-pos [28 2]}} closed
+    ^{:tag ^{:go/pos {:name-pos [29 15]}} bool :go/pos {:name-pos [29 2]}} locked
+    ^{:tag ^{:go/pos {:name-pos [30 15]}} bool :go/pos {:name-pos [30 2]}} initialized
+    ^{:tag ^{:go/pos {:name-pos [31 15]}} Object :go/pos {:name-pos [31 2]}} pyobj)) ; a subclass's instance wrapping this Cursor
+
+
+^{:go/pos {:func [34 1] :lbrace [34 29] :rbrace [34 49] :return [34 31]}} (go/method ^{:go/pos {:name-pos [34 16]}} Type ^{:tag ^{:go/pos {:star [34 23]}} (* ^{:go/pos {:name-pos [34 24]}} Type) :go/pos {:closing [34 21] :opening [34 20] :recv-closing [34 14] :recv-opening [34 6]}} [^{:go/pos {:star [34 7]}} (* ^{:go/pos {:name-pos [34 8]}} Cursor)] ^{:go/pos {:name-pos [34 38]}} CursorType)
+
+^{:go/pos {:func [36 1] :lbrace [36 29] :rbrace [36 67] :return [36 31]}} (go/func ^{:go/pos {:name-pos [36 6]}} curs ^{:tag ^{:go/pos {:star [36 21]}} (* ^{:go/pos {:name-pos [36 22]}} Cursor) :go/pos {:closing [36 19] :opening [36 10]}} [^{:tag ^{:go/pos {:name-pos [36 13]}} Object :go/pos {:name-pos [36 11]}} o] ^{:go/pos {:dot [36 56] :lparen [36 57] :rparen [36 65]}} (assert ^{:go/pos {:star [36 58]}} (* ^{:go/pos {:name-pos [36 59]}} Cursor) ^{:go/pos {:lparen [36 53] :rparen [36 55]}} (^{:go/pos {:name-pos [36 38]}} ExtBuiltinValue ^{:go/pos {:name-pos [36 54]}} o)))
+
+^{:go/pos {:func [38 1] :lbrace [38 34] :rbrace [43 1] :return [42 2]}} (go/method ^{:go/pos {:name-pos [38 21]}} obj ^{:tag ^{:go/pos {:name-pos [38 27]}} Object :go/pos {:closing [38 25] :opening [38 24] :recv-closing [38 19] :recv-opening [38 6]}} [^{:tag ^{:go/pos {:star [38 12]}} (* ^{:go/pos {:name-pos [38 13]}} Cursor) :go/pos {:name-pos [38 7]}} self]
+  ^{:go/pos {:if [39 2] :lbrace [39 23] :rbrace [41 2]}} (when ^{:go/apos {2 [39 19]} :go/pos {:op-pos [39 16]}} (!= ^{:go/pos {:dot [39 9] :name-pos [39 10]}} (.-pyobj ^{:go/pos {:name-pos [39 5]}} self) nil)
+    ^{:go/pos {:return [40 3]}} (return ^{:go/pos {:dot [40 14] :name-pos [40 15]}} (.-pyobj ^{:go/pos {:name-pos [40 10]}} self)))
+
+  ^{:go/pos {:name-pos [42 9]}} self)
+
+
+^{:go/apos {4 [49 9]} :go/pos {:func [45 1] :lbrace [45 45] :rbrace [50 1] :return [49 2]}} (go/func ^{:go/pos {:name-pos [45 6]}} check_cursor_locked ^{:tag ^{:go/pos {:name-pos [45 39]}} error :go/pos {:closing [45 37] :opening [45 25]}} [^{:tag ^{:go/pos {:star [45 30]}} (* ^{:go/pos {:name-pos [45 31]}} Cursor) :go/pos {:name-pos [45 26]}} cur]
+  ^{:go/pos {:if [46 2] :lbrace [46 16] :rbrace [48 2]}} (when ^{:go/pos {:dot [46 8] :name-pos [46 9]}} (.-locked ^{:go/pos {:name-pos [46 5]}} cur)
+    ^{:go/pos {:return [47 3]}} (return ^{:go/apos {2 [47 40]} :go/pos {:lparen [47 15] :rparen [47 79]}} (^{:go/pos {:name-pos [47 10]}} Raise ^{:go/pos {:dot [47 21] :name-pos [47 22]}} (.-ProgrammingError ^{:go/pos {:name-pos [47 16]}} state) "Recursive use of cursors not allowed.")))
+
+  nil)
+
+
+^{:go/apos {16 [70 9]} :go/pos {:func [52 1] :lbrace [52 68] :rbrace [71 1] :return [70 2]}} (go/func ^{:go/pos {:name-pos [52 6]}} pysqlite_cursor_init_impl ^{:tag ^{:go/pos {:name-pos [52 62]}} error :go/pos {:closing [52 60] :opening [52 31]}} [^{:tag ^{:go/pos {:star [52 37]}} (* ^{:go/pos {:name-pos [52 38]}} Cursor) :go/pos {:name-pos [52 32]}} self ^{:tag ^{:go/pos {:name-pos [52 54]}} Object :go/pos {:name-pos [52 46]}} connObj]
+  ^{:go/pos {:if [53 2] :lbrace [53 50] :rbrace [55 2]}} (when [^{:go/pos {:name-pos [53 5] :tok-pos [53 9]}} err ^{:go/pos {:lparen [53 31] :rparen [53 36]}} (^{:go/pos {:name-pos [53 12]}} check_cursor_locked ^{:go/pos {:name-pos [53 32]}} self)] ^{:go/apos {2 [53 46]} :go/pos {:op-pos [53 43]}} (!= ^{:go/pos {:name-pos [53 39]}} err nil)
+    ^{:go/pos {:return [54 3]}} (return ^{:go/pos {:name-pos [54 10]}} err))
+
+  ^{:go/pos {:tok-pos [56 18]}} (set! ^{:go/pos {:dot [56 6] :name-pos [56 7]}} (.-connection ^{:go/pos {:name-pos [56 2]}} self) ^{:go/pos {:lparen [56 24] :rparen [56 32]}} (^{:go/pos {:name-pos [56 20]}} conn ^{:go/pos {:name-pos [56 25]}} connObj))
+  ^{:go/pos {:tok-pos [57 15]}} (set! ^{:go/pos {:dot [57 6] :name-pos [57 7]}} (.-connObj ^{:go/pos {:name-pos [57 2]}} self) ^{:go/pos {:name-pos [57 17]}} connObj)
+  ^{:go/apos {2 [58 19]} :go/pos {:tok-pos [58 17]}} (set! ^{:go/pos {:dot [58 6] :name-pos [58 7]}} (.-statement ^{:go/pos {:name-pos [58 2]}} self) nil)
+  ^{:go/pos {:tok-pos [59 39]}} (set! (values ^{:go/pos {:dot [59 6] :name-pos [59 7]}} (.-row_cast_map ^{:go/pos {:name-pos [59 2]}} self) ^{:go/pos {:dot [59 25] :name-pos [59 26]}} (.-has_cast_map ^{:go/pos {:name-pos [59 21]}} self)) ^{:go/apos {1 [59 41] 2 [59 46]}} (values nil false))
+  ^{:go/pos {:tok-pos [60 19]}} (set! ^{:go/pos {:dot [60 6] :name-pos [60 7]}} (.-description ^{:go/pos {:name-pos [60 2]}} self) ^{:go/pos {:name-pos [60 21]}} None)
+  ^{:go/pos {:tok-pos [61 17]}} (set! ^{:go/pos {:dot [61 6] :name-pos [61 7]}} (.-lastrowid ^{:go/pos {:name-pos [61 2]}} self) ^{:go/pos {:name-pos [61 19]}} None)
+  ^{:go/apos {2 [62 19]} :go/pos {:tok-pos [62 17]}} (set! ^{:go/pos {:dot [62 6] :name-pos [62 7]}} (.-arraysize ^{:go/pos {:name-pos [62 2]}} self) 1)
+  ^{:go/apos {2 [63 16]} :go/pos {:tok-pos [63 14]}} (set! ^{:go/pos {:dot [63 6] :name-pos [63 7]}} (.-closed ^{:go/pos {:name-pos [63 2]}} self) false)
+  ^{:go/apos {2 [64 18]} :go/pos {:tok-pos [64 16]}} (set! ^{:go/pos {:dot [64 6] :name-pos [64 7]}} (.-rowcount ^{:go/pos {:name-pos [64 2]}} self) -1)
+  ^{:go/pos {:tok-pos [65 19]}} (set! ^{:go/pos {:dot [65 6] :name-pos [65 7]}} (.-row_factory ^{:go/pos {:name-pos [65 2]}} self) ^{:go/pos {:name-pos [65 21]}} None)
+  ^{:go/pos {:if [66 2] :lbrace [66 63] :rbrace [68 2]}} (when [^{:go/pos {:name-pos [66 5] :tok-pos [66 9]}} err ^{:go/pos {:lparen [66 33] :rparen [66 49]}} (^{:go/pos {:name-pos [66 12]}} pysqlite_check_thread ^{:go/pos {:dot [66 38] :name-pos [66 39]}} (.-connection ^{:go/pos {:name-pos [66 34]}} self))] ^{:go/apos {2 [66 59]} :go/pos {:op-pos [66 56]}} (!= ^{:go/pos {:name-pos [66 52]}} err nil)
+    ^{:go/pos {:return [67 3]}} (return ^{:go/pos {:name-pos [67 10]}} err))
+
+  ^{:go/apos {2 [69 21]} :go/pos {:tok-pos [69 19]}} (set! ^{:go/pos {:dot [69 6] :name-pos [69 7]}} (.-initialized ^{:go/pos {:name-pos [69 2]}} self) true)
+  nil)
+
+
+
+
+^{:go/pos {:doc [73 1] :func [75 1] :lbrace [75 32] :rbrace [80 1]}} (go/func ^{:go/pos {:name-pos [75 6]}} cursor_finalize "cursor_finalize is cursor_dealloc's reset (queue 241): a cursor's death resets its statement, so the statement\ncache's copy no longer holds the table's lock (test_regression's test_table_lock_cursor_dealloc).\n" ^{:go/pos {:closing [75 30] :opening [75 21]}} [^{:tag ^{:go/pos {:name-pos [75 24]}} Object :go/pos {:name-pos [75 22]}} o]
+  ^{:go/pos {:if [76 2] :lbrace [76 52] :rbrace [79 2]}} (when [^{:go/pos {:tok-pos [76 11]}} (values ^{:go/pos {:name-pos [76 5]}} c ^{:go/pos {:name-pos [76 8]}} ok) ^{:go/pos {:dot [76 15] :lparen [76 16] :rparen [76 24]}} (assert ^{:go/pos {:star [76 17]}} (* ^{:go/pos {:name-pos [76 18]}} Cursor) ^{:go/pos {:name-pos [76 14]}} o)] ^{:go/pos {:op-pos [76 30]}} (and ^{:go/pos {:name-pos [76 27]}} ok ^{:go/apos {2 [76 48]} :go/pos {:op-pos [76 45]}} (!= ^{:go/pos {:dot [76 34] :name-pos [76 35]}} (.-statement ^{:go/pos {:name-pos [76 33]}} c) nil))
+    ^{:go/pos {:lparen [77 13] :rparen [77 25]}} (^{:go/pos {:name-pos [77 3]}} stmt_reset ^{:go/pos {:dot [77 15] :name-pos [77 16]}} (.-statement ^{:go/pos {:name-pos [77 14]}} c))
+    ^{:go/apos {2 [78 17]} :go/pos {:tok-pos [78 15]}} (set! ^{:go/pos {:dot [78 4] :name-pos [78 5]}} (.-statement ^{:go/pos {:name-pos [78 3]}} c) nil)))
+
+
+
+^{:go/pos {:func [82 1] :lbrace [82 40] :rbrace [88 1] :return [87 2]}} (go/func ^{:go/pos {:name-pos [82 6]}} stmt_reset ^{:tag ^{:go/pos {:name-pos [82 34]}} int32 :go/pos {:closing [82 32] :opening [82 16]}} [^{:tag ^{:go/pos {:star [82 22]}} (* ^{:go/pos {:name-pos [82 23]}} Statement) :go/pos {:name-pos [82 17]}} self]
+  (let [^{:go/pos {:name-pos [83 2] :tok-pos [83 5]}} rc ^{:go/pos {:lparen [83 13] :rparen [83 23]}} (conv ^{:go/pos {:name-pos [83 8]}} int32 ^{:go/pos {:name-pos [83 14]}} SQLITE_OK)]
+    ^{:go/pos {:if [84 2] :lbrace [84 34] :rbrace [86 2]}} (when ^{:go/pos {:op-pos [84 18]}} (and ^{:go/apos {2 [84 16]} :go/pos {:op-pos [84 13]}} (!= ^{:go/pos {:dot [84 9] :name-pos [84 10]}} (.-st ^{:go/pos {:name-pos [84 5]}} self) 0) ^{:go/pos {:op-pos [84 21]}} (not ^{:go/pos {:dot [84 26] :lparen [84 31] :name-pos [84 27] :rparen [84 32]}} (.gone ^{:go/pos {:name-pos [84 22]}} self)))
+      ^{:go/pos {:tok-pos [85 6]}} (set! ^{:go/pos {:name-pos [85 3]}} rc ^{:go/apos {1 [85 14]} :go/pos {:lparen [85 13] :rparen [85 45]}} (^{:go/pos {:name-pos [85 8]}} calli "sqlite3_reset" ^{:go/pos {:lparen [85 36] :rparen [85 44]}} (conv ^{:go/pos {:name-pos [85 31]}} int64 ^{:go/pos {:dot [85 41] :name-pos [85 42]}} (.-st ^{:go/pos {:name-pos [85 37]}} self)))))
+
+    ^{:go/pos {:name-pos [87 9]}} rc))
+
+
+^{:go/pos {:func [90 1] :lbrace [90 78] :rbrace [104 1] :return [103 2]}} (go/func ^{:go/pos {:name-pos [90 6]}} _pysqlite_get_converter ^{:go/pos {:closing [90 60] :opening [90 29]}} [^{:tag ^{:go/pos {:star [90 33]}} (* ^{:go/pos {:name-pos [90 34]}} pysqlite_state) :go/pos {:name-pos [90 30]}} st ^{:tag ^{:go/pos {:lbrack [90 54]}} (slice ^{:go/pos {:name-pos [90 56]}} byte) :go/pos {:name-pos [90 50]}} key] :results ^{:go/pos {:closing [90 76] :opening [90 62]}} [^{:go/pos {:name-pos [90 63]}} Object ^{:go/pos {:name-pos [90 71]}} error]
+  (let [^{:go/pos {:tok-pos [91 9]}} (values ^{:go/pos {:name-pos [91 2]}} k ^{:go/pos {:name-pos [91 5]}} err) ^{:go/pos {:lparen [91 20] :rparen [91 24]}} (^{:go/pos {:name-pos [91 12]}} fromUTF8 ^{:go/pos {:name-pos [91 21]}} key)]
+    ^{:go/pos {:if [92 2] :lbrace [92 16] :rbrace [94 2]}} (when ^{:go/apos {2 [92 12]} :go/pos {:op-pos [92 9]}} (!= ^{:go/pos {:name-pos [92 5]}} err nil)
+      ^{:go/apos {1 [93 10]} :go/pos {:return [93 3]}} (return nil ^{:go/pos {:name-pos [93 15]}} err))
+
+    (let [^{:go/pos {:tok-pos [95 10]}} (values ^{:go/pos {:name-pos [95 2]}} up ^:assign ^{:go/pos {:name-pos [95 6]}} err) ^{:go/pos {:lparen [95 20] :rparen [95 39]}} (^{:go/pos {:name-pos [95 13]}} GetAttr ^{:go/pos {:name-pos [95 21]}} k ^{:go/apos {1 [95 31]} :go/pos {:lparen [95 30] :rparen [95 38]}} (^{:go/pos {:name-pos [95 24]}} NewStr "upper"))]
+      ^{:go/pos {:if [96 2] :lbrace [96 16] :rbrace [98 2]}} (when ^{:go/apos {2 [96 12]} :go/pos {:op-pos [96 9]}} (!= ^{:go/pos {:name-pos [96 5]}} err nil)
+        ^{:go/apos {1 [97 10]} :go/pos {:return [97 3]}} (return nil ^{:go/pos {:name-pos [97 15]}} err))
+
+      (let [^{:go/pos {:tok-pos [99 18]}} (values ^{:go/pos {:name-pos [99 2]}} upcase_key ^:assign ^{:go/pos {:name-pos [99 14]}} err) ^{:go/apos {2 [99 30] 3 [99 35]} :go/pos {:lparen [99 25] :rparen [99 38]}} (^{:go/pos {:name-pos [99 21]}} Call ^{:go/pos {:name-pos [99 26]}} up nil nil)]
+        ^{:go/pos {:if [100 2] :lbrace [100 16] :rbrace [102 2]}} (when ^{:go/apos {2 [100 12]} :go/pos {:op-pos [100 9]}} (!= ^{:go/pos {:name-pos [100 5]}} err nil)
+          ^{:go/apos {1 [101 10]} :go/pos {:return [101 3]}} (return nil ^{:go/pos {:name-pos [101 15]}} err))
+
+        ^{:go/pos {:dot [103 22] :lparen [103 26] :name-pos [103 23] :rparen [103 37]}} (.Get ^{:go/pos {:dot [103 11] :name-pos [103 12]}} (.-converters ^{:go/pos {:name-pos [103 9]}} st) ^{:go/pos {:name-pos [103 27]}} upcase_key)))))
+
+
+^{:go/pos {:func [106 1] :lbrace [106 54] :rbrace [162 1] :return [161 2]}} (go/func ^{:go/pos {:name-pos [106 6]}} pysqlite_build_row_cast_map ^{:tag ^{:go/pos {:name-pos [106 48]}} error :go/pos {:closing [106 46] :opening [106 33]}} [^{:tag ^{:go/pos {:star [106 39]}} (* ^{:go/pos {:name-pos [106 40]}} Cursor) :go/pos {:name-pos [106 34]}} self]
+  ^{:go/pos {:if [107 2] :lbrace [107 39] :rbrace [109 2]}} (when ^{:go/apos {2 [107 37]} :go/pos {:op-pos [107 34]}} (== ^{:go/pos {:dot [107 20] :name-pos [107 21]}} (.-detect_types ^{:go/pos {:dot [107 9] :name-pos [107 10]}} (.-connection ^{:go/pos {:name-pos [107 5]}} self)) 0)
+    ^{:go/apos {1 [108 10]} :go/pos {:return [108 3]}} (return nil))
+
+  ^{:go/pos {:tok-pos [110 39]}} (set! (values ^{:go/pos {:dot [110 6] :name-pos [110 7]}} (.-row_cast_map ^{:go/pos {:name-pos [110 2]}} self) ^{:go/pos {:dot [110 25] :name-pos [110 26]}} (.-has_cast_map ^{:go/pos {:name-pos [110 21]}} self)) ^{:go/apos {2 [110 53]}} (values ^{:go/pos {:lbrace [110 49] :rbrace [110 50]}} (lit ^{:go/pos {:lbrack [110 41]}} (slice ^{:go/pos {:name-pos [110 43]}} Object)) true))
+  ^{:go/apos {3 [161 9]}} (let [^{:go/pos {:name-pos [111 2] :tok-pos [111 7]}} stmt ^{:go/pos {:lparen [111 15] :rparen [111 33]}} (conv ^{:go/pos {:name-pos [111 10]}} int64 ^{:go/pos {:dot [111 30] :name-pos [111 31]}} (.-st ^{:go/pos {:dot [111 20] :name-pos [111 21]}} (.-statement ^{:go/pos {:name-pos [111 16]}} self)))
+      ^{:go/pos {:name-pos [112 2] :tok-pos [112 4]}} n ^{:go/apos {1 [112 13]} :go/pos {:lparen [112 12] :rparen [112 41]}} (^{:go/pos {:name-pos [112 7]}} calli "sqlite3_column_count" ^{:go/pos {:name-pos [112 37]}} stmt)]
+    ^{:go/pos {:for [113 2] :lbrace [113 32] :rbrace [160 2]}} (for [^{:go/pos {:name-pos [113 6] :tok-pos [113 8]}} i ^{:go/apos {2 [113 17]} :go/pos {:lparen [113 16] :rparen [113 18]}} (conv ^{:go/pos {:name-pos [113 11]}} int32 0)] ^{:go/pos {:op-pos [113 23]}} (< ^{:go/pos {:name-pos [113 21]}} i ^{:go/pos {:name-pos [113 25]}} n) ^{:go/pos {:tok-pos [113 29]}} (inc! ^{:go/pos {:name-pos [113 28]}} i)
+      (let [^{:tag ^{:go/pos {:name-pos [114 17]}} Object :go/pos {:name-pos [114 7] :tok-pos [114 3]}} converter (zero ^{:go/pos {:name-pos [114 17]}} Object)]
+        ^{:go/pos {:if [115 3] :lbrace [115 55] :rbrace [136 3]}} (when ^{:go/apos {2 [115 53]} :go/pos {:op-pos [115 50]}} (!= ^{:go/pos {:op-pos [115 34]}} (bit-and ^{:go/pos {:dot [115 21] :name-pos [115 22]}} (.-detect_types ^{:go/pos {:dot [115 10] :name-pos [115 11]}} (.-connection ^{:go/pos {:name-pos [115 6]}} self)) ^{:go/pos {:name-pos [115 35]}} PARSE_COLNAMES) 0)
+          (let [^{:go/pos {:name-pos [116 4] :tok-pos [116 6]}} p ^{:go/pos {:lparen [116 15] :rparen [116 59]}} (conv ^{:go/pos {:name-pos [116 9]}} uint64 ^{:go/apos {1 [116 21]} :go/pos {:lparen [116 20] :rparen [116 58]}} (^{:go/pos {:name-pos [116 16]}} call "sqlite3_column_name" ^{:go/pos {:name-pos [116 44]}} stmt ^{:go/pos {:lparen [116 55] :rparen [116 57]}} (conv ^{:go/pos {:name-pos [116 50]}} int64 ^{:go/pos {:name-pos [116 56]}} i)))]
+            ^{:go/pos {:if [117 4] :lbrace [117 14] :rbrace [120 4]}} (when ^{:go/apos {2 [117 12]} :go/pos {:op-pos [117 9]}} (== ^{:go/pos {:name-pos [117 7]}} p 0)
+              ^{:go/pos {:tok-pos [118 42]}} (set! (values ^{:go/pos {:dot [118 9] :name-pos [118 10]}} (.-row_cast_map ^{:go/pos {:name-pos [118 5]}} self) ^{:go/pos {:dot [118 28] :name-pos [118 29]}} (.-has_cast_map ^{:go/pos {:name-pos [118 24]}} self)) ^{:go/apos {1 [118 44] 2 [118 49]}} (values nil false))
+              ^{:go/pos {:return [119 5]}} (return ^{:go/pos {:lparen [119 20] :rparen [119 21]}} (^{:go/pos {:name-pos [119 12]}} noMemory)))
+
+            (let ^{:go/apos {3 [122 18]}} [^{:go/pos {:name-pos [121 4] :tok-pos [121 12]}} colname ^{:go/pos {:lparen [121 21] :rparen [121 30]}} (conv ^{:go/pos {:lbrack [121 15]}} (slice ^{:go/pos {:name-pos [121 17]}} byte) ^{:go/pos {:lparen [121 27] :rparen [121 29]}} (^{:go/pos {:name-pos [121 22]}} gostr ^{:go/pos {:name-pos [121 28]}} p))
+                ^{:go/pos {:name-pos [122 4] :tok-pos [122 15]}} type_start -1]
+              ^{:go/pos {:for [123 4] :lbrace [123 32] :range [123 18] :rbrace [135 4] :tok-pos [123 15]}} (range [^{:go/pos {:name-pos [123 8]}} pos ^{:go/pos {:name-pos [123 13]}} c ^{:go/pos {:name-pos [123 24]}} colname]
+                ^{:go/cond [[[124 5] [124 17] [126 5]] [[126 12] [126 43] [134 5]]] :go/pos {:if [124 5]}} (cond ^{:go/apos {2 [124 13]} :go/pos {:op-pos [124 10]}} (== ^{:go/pos {:name-pos [124 8]}} c \[)
+                  ^{:go/pos {:tok-pos [125 17]}} (set! ^{:go/pos {:name-pos [125 6]}} type_start ^{:go/apos {2 [125 25]} :go/pos {:op-pos [125 23]}} (+ ^{:go/pos {:name-pos [125 19]}} pos 1))
+                  ^{:go/pos {:op-pos [126 24]}} (and ^{:go/apos {2 [126 20]} :go/pos {:op-pos [126 17]}} (== ^{:go/pos {:name-pos [126 15]}} c \]) ^{:go/apos {2 [126 41]} :go/pos {:op-pos [126 38]}} (>= ^{:go/pos {:name-pos [126 27]}} type_start 0))
+                  (let [^{:tag ^{:go/pos {:name-pos [127 14]}} error :go/pos {:name-pos [127 10] :tok-pos [127 6]}} err (zero ^{:go/pos {:name-pos [127 14]}} error)]
+                    ^{:go/pos {:tok-pos [128 21]}} (set! (values ^{:go/pos {:name-pos [128 6]}} converter ^{:go/pos {:name-pos [128 17]}} err) ^{:go/pos {:lparen [128 46] :rparen [128 93]}} (^{:go/pos {:name-pos [128 23]}} _pysqlite_get_converter ^{:go/pos {:dot [128 62] :name-pos [128 63]}} (.-state ^{:go/pos {:dot [128 51] :name-pos [128 52]}} (.-connection ^{:go/pos {:name-pos [128 47]}} self)) ^{:go/pos {:lbrack [128 77] :rbrack [128 92]}} (subslice ^{:go/pos {:name-pos [128 70]}} colname ^{:go/pos {:name-pos [128 78]}} type_start ^{:go/pos {:name-pos [128 89]}} pos)))
+                    ^{:go/pos {:if [129 6] :lbrace [129 20] :rbrace [132 6]}} (when ^{:go/apos {2 [129 16]} :go/pos {:op-pos [129 13]}} (!= ^{:go/pos {:name-pos [129 9]}} err nil)
+                      ^{:go/pos {:tok-pos [130 44]}} (set! (values ^{:go/pos {:dot [130 11] :name-pos [130 12]}} (.-row_cast_map ^{:go/pos {:name-pos [130 7]}} self) ^{:go/pos {:dot [130 30] :name-pos [130 31]}} (.-has_cast_map ^{:go/pos {:name-pos [130 26]}} self)) ^{:go/apos {1 [130 46] 2 [130 51]}} (values nil false))
+                      ^{:go/pos {:return [131 7]}} (return ^{:go/pos {:name-pos [131 14]}} err))
+
+                    ^{:go/pos {:tok-pos [133 6]}} (break)))))))
+
+
+
+        ^{:go/pos {:if [137 3] :lbrace [137 76] :rbrace [155 3]}} (when ^{:go/pos {:op-pos [137 23]}} (and ^{:go/apos {2 [137 19]} :go/pos {:op-pos [137 16]}} (== ^{:go/pos {:name-pos [137 6]}} converter nil) ^{:go/apos {2 [137 74]} :go/pos {:op-pos [137 71]}} (!= ^{:go/pos {:op-pos [137 54]}} (bit-and ^{:go/pos {:dot [137 41] :name-pos [137 42]}} (.-detect_types ^{:go/pos {:dot [137 30] :name-pos [137 31]}} (.-connection ^{:go/pos {:name-pos [137 26]}} self)) ^{:go/pos {:name-pos [137 55]}} PARSE_DECLTYPES) 0))
+          (let [^{:go/pos {:name-pos [138 4] :tok-pos [138 6]}} p ^{:go/pos {:lparen [138 15] :rparen [138 63]}} (conv ^{:go/pos {:name-pos [138 9]}} uint64 ^{:go/apos {1 [138 21]} :go/pos {:lparen [138 20] :rparen [138 62]}} (^{:go/pos {:name-pos [138 16]}} call "sqlite3_column_decltype" ^{:go/pos {:name-pos [138 48]}} stmt ^{:go/pos {:lparen [138 59] :rparen [138 61]}} (conv ^{:go/pos {:name-pos [138 54]}} int64 ^{:go/pos {:name-pos [138 60]}} i)))]
+            ^{:go/pos {:if [139 4] :lbrace [139 14] :rbrace [154 4]}} (when ^{:go/apos {2 [139 12]} :go/pos {:op-pos [139 9]}} (!= ^{:go/pos {:name-pos [139 7]}} p 0)
+              (let ^{:go/apos {3 [141 12]}} [^{:go/pos {:name-pos [140 5] :tok-pos [140 14]}} decltype ^{:go/pos {:lparen [140 23] :rparen [140 32]}} (conv ^{:go/pos {:lbrack [140 17]}} (slice ^{:go/pos {:name-pos [140 19]}} byte) ^{:go/pos {:lparen [140 29] :rparen [140 31]}} (^{:go/pos {:name-pos [140 24]}} gostr ^{:go/pos {:name-pos [140 30]}} p))
+                  ^{:go/pos {:name-pos [141 5] :tok-pos [141 9]}} pos 0]
+                ^{:go/pos {:for [142 5] :lbrace [142 77] :rbrace [144 5]}} (while ^{:go/ops [[142 29] [142 53]] :go/pos {:op-pos [142 53]}} (and ^{:go/pos {:op-pos [142 13]}} (< ^{:go/pos {:name-pos [142 9]}} pos ^{:go/pos {:lparen [142 18] :rparen [142 27]}} (^{:go/pos {:name-pos [142 15]}} len ^{:go/pos {:name-pos [142 19]}} decltype)) ^{:go/apos {2 [142 49]} :go/pos {:op-pos [142 46]}} (!= ^{:go/pos {:lbrack [142 40] :rbrack [142 44]}} (aget ^{:go/pos {:name-pos [142 32]}} decltype ^{:go/pos {:name-pos [142 41]}} pos) \space) ^{:go/apos {2 [142 73]} :go/pos {:op-pos [142 70]}} (!= ^{:go/pos {:lbrack [142 64] :rbrack [142 68]}} (aget ^{:go/pos {:name-pos [142 56]}} decltype ^{:go/pos {:name-pos [142 65]}} pos) \())
+                  ^{:go/pos {:tok-pos [143 9]}} (inc! ^{:go/pos {:name-pos [143 6]}} pos))
+
+                ;; /* Converter names are split at '(' and blanks. This allows 'INTEGER NOT NULL' to be treated as
+                ;; 'INTEGER' and 'NUMBER(10)' to be treated as 'NUMBER', for example. In other words, it will work as
+                ;; people expect it to work.*/
+                (let [^{:tag ^{:go/pos {:name-pos [148 13]}} error :go/pos {:doc [145 5] :name-pos [148 9] :tok-pos [148 5]}} err (zero ^{:go/pos {:name-pos [148 13]}} error)]
+                  ^{:go/pos {:tok-pos [149 20]}} (set! (values ^{:go/pos {:name-pos [149 5]}} converter ^{:go/pos {:name-pos [149 16]}} err) ^{:go/pos {:lparen [149 45] :rparen [149 83]}} (^{:go/pos {:name-pos [149 22]}} _pysqlite_get_converter ^{:go/pos {:dot [149 61] :name-pos [149 62]}} (.-state ^{:go/pos {:dot [149 50] :name-pos [149 51]}} (.-connection ^{:go/pos {:name-pos [149 46]}} self)) ^{:go/pos {:lbrack [149 77] :rbrack [149 82]}} (subslice ^{:go/pos {:name-pos [149 69]}} decltype _ ^{:go/pos {:name-pos [149 79]}} pos)))
+                  ^{:go/pos {:if [150 5] :lbrace [150 19] :rbrace [153 5]}} (when ^{:go/apos {2 [150 15]} :go/pos {:op-pos [150 12]}} (!= ^{:go/pos {:name-pos [150 8]}} err nil)
+                    ^{:go/pos {:tok-pos [151 43]}} (set! (values ^{:go/pos {:dot [151 10] :name-pos [151 11]}} (.-row_cast_map ^{:go/pos {:name-pos [151 6]}} self) ^{:go/pos {:dot [151 29] :name-pos [151 30]}} (.-has_cast_map ^{:go/pos {:name-pos [151 25]}} self)) ^{:go/apos {1 [151 45] 2 [151 50]}} (values nil false))
+                    ^{:go/pos {:return [152 6]}} (return ^{:go/pos {:name-pos [152 13]}} err)))))))
+
+
+
+        ^{:go/pos {:if [156 3] :lbrace [156 23] :rbrace [158 3]}} (when ^{:go/apos {2 [156 19]} :go/pos {:op-pos [156 16]}} (== ^{:go/pos {:name-pos [156 6]}} converter nil)
+          ^{:go/pos {:tok-pos [157 14]}} (set! ^{:go/pos {:name-pos [157 4]}} converter ^{:go/pos {:name-pos [157 16]}} None))
+
+        ^{:go/pos {:tok-pos [159 21]}} (set! ^{:go/pos {:dot [159 7] :name-pos [159 8]}} (.-row_cast_map ^{:go/pos {:name-pos [159 3]}} self) ^{:go/pos {:lparen [159 29] :rparen [159 58]}} (^{:go/pos {:name-pos [159 23]}} append ^{:go/pos {:dot [159 34] :name-pos [159 35]}} (.-row_cast_map ^{:go/pos {:name-pos [159 30]}} self) ^{:go/pos {:name-pos [159 49]}} converter))))
+
+    nil))
+
+
+^{:go/pos {:func [164 1] :lbrace [164 80] :rbrace [179 1] :return [178 2]}} (go/func ^{:go/pos {:name-pos [164 6]}} _pysqlite_build_column_name ^{:go/pos {:closing [164 62] :opening [164 33]}} [^{:tag ^{:go/pos {:star [164 39]}} (* ^{:go/pos {:name-pos [164 40]}} Cursor) :go/pos {:name-pos [164 34]}} self ^{:tag ^{:go/pos {:lbrack [164 56]}} (slice ^{:go/pos {:name-pos [164 58]}} byte) :go/pos {:name-pos [164 48]}} colname] :results ^{:go/pos {:closing [164 78] :opening [164 64]}} [^{:go/pos {:name-pos [164 65]}} Object ^{:go/pos {:name-pos [164 73]}} error]
+  (let [^{:go/pos {:name-pos [165 2] :tok-pos [165 4]}} n ^{:go/pos {:lparen [165 10] :rparen [165 18]}} (^{:go/pos {:name-pos [165 7]}} len ^{:go/pos {:name-pos [165 11]}} colname)]
+    ^{:go/pos {:if [166 2] :lbrace [166 54] :rbrace [177 2]}} (when ^{:go/apos {2 [166 52]} :go/pos {:op-pos [166 49]}} (!= ^{:go/pos {:op-pos [166 33]}} (bit-and ^{:go/pos {:dot [166 20] :name-pos [166 21]}} (.-detect_types ^{:go/pos {:dot [166 9] :name-pos [166 10]}} (.-connection ^{:go/pos {:name-pos [166 5]}} self)) ^{:go/pos {:name-pos [166 34]}} PARSE_COLNAMES) 0)
+      (let ^{:go/apos {1 [167 10]}} [^{:go/pos {:name-pos [167 3] :tok-pos [167 7]}} pos 0]
+        ^{:go/pos {:for [168 3] :lbrace [168 35] :rbrace [175 3]}} (for [] ^{:go/pos {:op-pos [168 13]}} (< ^{:go/pos {:name-pos [168 9]}} pos ^{:go/pos {:lparen [168 18] :rparen [168 26]}} (^{:go/pos {:name-pos [168 15]}} len ^{:go/pos {:name-pos [168 19]}} colname)) ^{:go/pos {:tok-pos [168 32]}} (inc! ^{:go/pos {:name-pos [168 29]}} pos)
+          ^{:go/pos {:if [169 4] :lbrace [169 27] :rbrace [174 4]}} (when ^{:go/apos {2 [169 23]} :go/pos {:op-pos [169 20]}} (== ^{:go/pos {:lbrack [169 14] :rbrack [169 18]}} (aget ^{:go/pos {:name-pos [169 7]}} colname ^{:go/pos {:name-pos [169 15]}} pos) \[)
+            ^{:go/pos {:if [170 5] :lbrace [170 42] :rbrace [172 5]}} (when ^{:go/pos {:op-pos [170 17]}} (and ^{:go/apos {2 [170 15]} :go/pos {:op-pos [170 12]}} (!= ^{:go/pos {:name-pos [170 8]}} pos 0) ^{:go/apos {2 [170 38]} :go/pos {:op-pos [170 35]}} (== ^{:go/pos {:lbrack [170 27] :rbrack [170 33]}} (aget ^{:go/pos {:name-pos [170 20]}} colname ^{:go/apos {2 [170 32]} :go/pos {:op-pos [170 31]}} (- ^{:go/pos {:name-pos [170 28]}} pos 1)) \space))
+              ^{:go/pos {:tok-pos [171 9]}} (dec! ^{:go/pos {:name-pos [171 6]}} pos))
+
+            ^{:go/pos {:tok-pos [173 5]}} (break)))
+
+
+        ^{:go/pos {:tok-pos [176 5]}} (set! ^{:go/pos {:name-pos [176 3]}} n ^{:go/pos {:name-pos [176 7]}} pos)))
+
+    ^{:go/pos {:lparen [178 17] :rparen [178 29]}} (^{:go/pos {:name-pos [178 9]}} fromUTF8 ^{:go/pos {:lbrack [178 25] :rbrack [178 28]}} (subslice ^{:go/pos {:name-pos [178 18]}} colname _ ^{:go/pos {:name-pos [178 27]}} n))))
+
+
+
+^{:go/pos {:doc [181 1] :func [182 1] :lbrace [182 65] :rbrace [193 1]}} (go/func ^{:go/pos {:name-pos [182 6]}} columnBytes "column bytes: sqlite3_column_blob/text, then sqlite3_column_bytes (nil, false: NULL)\n" ^{:go/pos {:closing [182 48] :opening [182 17]}} [^{:tag ^{:go/pos {:name-pos [182 23]}} int64 :go/pos {:name-pos [182 18]}} stmt ^{:tag ^{:go/pos {:name-pos [182 32]}} int64 :go/pos {:name-pos [182 30]}} i ^{:tag ^{:go/pos {:name-pos [182 44]}} bool :go/pos {:name-pos [182 39]}} text] :results ^{:go/pos {:closing [182 63] :opening [182 50]}} [^{:go/pos {:lbrack [182 51]}} (slice ^{:go/pos {:name-pos [182 53]}} byte) ^{:go/pos {:name-pos [182 59]}} bool]
+  (let ^{:go/apos {1 [183 8]}} [^{:go/pos {:name-pos [183 2] :tok-pos [183 5]}} fn "sqlite3_column_blob"]
+    ^{:go/pos {:if [184 2] :lbrace [184 10] :rbrace [186 2]}} (when ^{:go/pos {:name-pos [184 5]}} text
+      ^{:go/apos {2 [185 8]} :go/pos {:tok-pos [185 6]}} (set! ^{:go/pos {:name-pos [185 3]}} fn "sqlite3_column_text"))
+
+    (let [^{:go/pos {:name-pos [187 2] :tok-pos [187 4]}} p ^{:go/pos {:lparen [187 13] :rparen [187 31]}} (conv ^{:go/pos {:name-pos [187 7]}} uint64 ^{:go/pos {:lparen [187 18] :rparen [187 30]}} (^{:go/pos {:name-pos [187 14]}} call ^{:go/pos {:name-pos [187 19]}} fn ^{:go/pos {:name-pos [187 23]}} stmt ^{:go/pos {:name-pos [187 29]}} i))]
+      ^{:go/pos {:if [188 2] :lbrace [188 12] :rbrace [190 2]}} (when ^{:go/apos {2 [188 10]} :go/pos {:op-pos [188 7]}} (== ^{:go/pos {:name-pos [188 5]}} p 0)
+        ^{:go/apos {1 [189 10] 2 [189 15]} :go/pos {:return [189 3]}} (return nil false))
+
+      (let [^{:go/pos {:name-pos [191 2] :tok-pos [191 4]}} n ^{:go/pos {:lparen [191 13] :rparen [191 52]}} (conv ^{:go/pos {:name-pos [191 7]}} uint64 ^{:go/apos {1 [191 20]} :go/pos {:lparen [191 19] :rparen [191 51]}} (^{:go/pos {:name-pos [191 14]}} calli "sqlite3_column_bytes" ^{:go/pos {:name-pos [191 44]}} stmt ^{:go/pos {:name-pos [191 50]}} i))]
+        ^{:go/apos {2 [192 25]} :go/pos {:return [192 2]}} (return ^{:go/pos {:dot [192 12] :lparen [192 17] :name-pos [192 13] :rparen [192 22]}} (.Read ^{:go/pos {:name-pos [192 9]}} lib ^{:go/pos {:name-pos [192 18]}} p ^{:go/pos {:name-pos [192 21]}} n) true)))))
+
+
+
+
+
+
+
+
+^{:go/pos {:doc [195 1] :func [201 1] :lbrace [201 60] :rbrace [283 1]}} (go/func ^{:go/pos {:name-pos [201 6]}} _pysqlite_fetch_one_row " * Returns a row from the currently active SQLite statement\n *\n * Precondidition:\n * - sqlite3_step() has been called before and it returned SQLITE_ROW.\n" ^{:go/pos {:closing [201 42] :opening [201 29]}} [^{:tag ^{:go/pos {:star [201 35]}} (* ^{:go/pos {:name-pos [201 36]}} Cursor) :go/pos {:name-pos [201 30]}} self] :results ^{:go/pos {:closing [201 58] :opening [201 44]}} [^{:go/pos {:name-pos [201 45]}} Object ^{:go/pos {:name-pos [201 53]}} error]
+  (let [^{:go/pos {:name-pos [202 2] :tok-pos [202 7]}} stmt ^{:go/pos {:lparen [202 15] :rparen [202 33]}} (conv ^{:go/pos {:name-pos [202 10]}} int64 ^{:go/pos {:dot [202 30] :name-pos [202 31]}} (.-st ^{:go/pos {:dot [202 20] :name-pos [202 21]}} (.-statement ^{:go/pos {:name-pos [202 16]}} self)))
+      ^{:go/pos {:name-pos [203 2] :tok-pos [203 10]}} numcols ^{:go/pos {:lparen [203 16] :rparen [203 50]}} (conv ^{:go/pos {:name-pos [203 13]}} int ^{:go/apos {1 [203 23]} :go/pos {:lparen [203 22] :rparen [203 49]}} (^{:go/pos {:name-pos [203 17]}} calli "sqlite3_data_count" ^{:go/pos {:name-pos [203 45]}} stmt))
+      ^{:go/pos {:name-pos [204 2] :tok-pos [204 6]}} row ^{:go/pos {:lparen [204 13] :rparen [204 31]}} (^{:go/pos {:name-pos [204 9]}} make ^{:go/pos {:lbrack [204 14]}} (slice ^{:go/pos {:name-pos [204 16]}} Object) ^{:go/pos {:name-pos [204 24]}} numcols)
+      ^{:go/pos {:name-pos [205 2] :tok-pos [205 5]}} db ^{:go/pos {:lparen [205 13] :rparen [205 32]}} (conv ^{:go/pos {:name-pos [205 8]}} int64 ^{:go/pos {:dot [205 29] :name-pos [205 30]}} (.-db ^{:go/pos {:dot [205 18] :name-pos [205 19]}} (.-connection ^{:go/pos {:name-pos [205 14]}} self)))]
+    ^{:go/pos {:for [206 2] :lbrace [206 31] :rbrace [278 2]}} (for ^{:go/apos {1 [206 11]}} [^{:go/pos {:name-pos [206 6] :tok-pos [206 8]}} i 0] ^{:go/pos {:op-pos [206 16]}} (< ^{:go/pos {:name-pos [206 14]}} i ^{:go/pos {:name-pos [206 18]}} numcols) ^{:go/pos {:tok-pos [206 28]}} (inc! ^{:go/pos {:name-pos [206 27]}} i)
+      (let [^{:tag ^{:go/pos {:name-pos [207 17]}} Object :go/pos {:name-pos [207 7] :tok-pos [207 3]}} converter ^{:go/pos {:name-pos [207 26]}} None]
+        ^{:go/pos {:if [208 3] :lbrace [208 91] :rbrace [210 3]}} (when ^{:go/ops [[208 40] [208 61]] :go/pos {:op-pos [208 61]}} (and ^{:go/apos {2 [208 38]} :go/pos {:op-pos [208 35]}} (!= ^{:go/pos {:dot [208 21] :name-pos [208 22]}} (.-detect_types ^{:go/pos {:dot [208 10] :name-pos [208 11]}} (.-connection ^{:go/pos {:name-pos [208 6]}} self)) 0) ^{:go/pos {:dot [208 47] :name-pos [208 48]}} (.-has_cast_map ^{:go/pos {:name-pos [208 43]}} self) ^{:go/pos {:op-pos [208 66]}} (< ^{:go/pos {:name-pos [208 64]}} i ^{:go/pos {:lparen [208 71] :rparen [208 89]}} (^{:go/pos {:name-pos [208 68]}} len ^{:go/pos {:dot [208 76] :name-pos [208 77]}} (.-row_cast_map ^{:go/pos {:name-pos [208 72]}} self))))
+          ^{:go/pos {:tok-pos [209 14]}} (set! ^{:go/pos {:name-pos [209 4]}} converter ^{:go/pos {:lbrack [209 33] :rbrack [209 35]}} (aget ^{:go/pos {:dot [209 20] :name-pos [209 21]}} (.-row_cast_map ^{:go/pos {:name-pos [209 16]}} self) ^{:go/pos {:name-pos [209 34]}} i)))
+
+        (let [^{:tag ^{:go/pos {:name-pos [211 17]}} Object :go/pos {:name-pos [211 7] :tok-pos [211 3]}} converted (zero ^{:go/pos {:name-pos [211 17]}} Object)
+            ^{:tag ^{:go/pos {:name-pos [212 11]}} error :go/pos {:name-pos [212 7] :tok-pos [212 3]}} err (zero ^{:go/pos {:name-pos [212 11]}} error)]
+          ;; /*
+          ;; * Note, sqlite3_column_bytes() must come after sqlite3_column_blob() or sqlite3_column_text().
+          ;; *
+          ;; * See https://sqlite.org/c3ref/column_blob.html for details.
+          ;; */
+          ^{:go/pos {:else-lbrace [228 10] :else-rbrace [273 3] :if [218 3] :lbrace [218 24] :rbrace [228 3]}} (if ^{:go/pos {:op-pos [218 16]}} (!= ^{:go/pos {:name-pos [218 6]}} converter ^{:go/pos {:name-pos [218 19]}} None)
+            (let [^{:go/pos {:tok-pos [219 13]}} (values ^{:go/pos {:name-pos [219 4]}} blob ^{:go/pos {:name-pos [219 10]}} ok) ^{:go/apos {3 [219 44]} :go/pos {:lparen [219 27] :rparen [219 49]}} (^{:go/pos {:name-pos [219 16]}} columnBytes ^{:go/pos {:name-pos [219 28]}} stmt ^{:go/pos {:lparen [219 39] :rparen [219 41]}} (conv ^{:go/pos {:name-pos [219 34]}} int64 ^{:go/pos {:name-pos [219 40]}} i) false)]
+              ^{:go/pos {:else-lbrace [225 11] :else-rbrace [227 4] :if [220 4] :lbrace [220 11] :rbrace [225 4]}} (if ^{:go/pos {:op-pos [220 7]}} (not ^{:go/pos {:name-pos [220 8]}} ok) ^{:go/pos {:lbrace [220 11] :rbrace [225 4]}} (do
+                  ^{:go/pos {:if [221 5] :lbrace [221 53] :rbrace [223 5]}} (when ^{:go/pos {:op-pos [221 37]}} (== ^{:go/apos {1 [221 14]} :go/pos {:lparen [221 13] :rparen [221 35]}} (^{:go/pos {:name-pos [221 8]}} calli "sqlite3_errcode" ^{:go/pos {:name-pos [221 33]}} db) ^{:go/pos {:name-pos [221 40]}} SQLITE_NOMEM)
+                    ^{:go/apos {1 [222 13]} :go/pos {:return [222 6]}} (return nil ^{:go/pos {:lparen [222 26] :rparen [222 27]}} (^{:go/pos {:name-pos [222 18]}} noMemory)))
+
+                  ^{:go/pos {:tok-pos [224 15]}} (set! ^{:go/pos {:name-pos [224 5]}} converted ^{:go/pos {:name-pos [224 17]}} None))
+
+                ^{:go/pos {:tok-pos [226 20]}} (set! (values ^{:go/pos {:name-pos [226 5]}} converted ^{:go/pos {:name-pos [226 16]}} err) ^{:go/apos {3 [226 64]} :go/pos {:lparen [226 26] :rparen [226 67]}} (^{:go/pos {:name-pos [226 22]}} Call ^{:go/pos {:name-pos [226 27]}} converter ^{:go/pos {:lbrace [226 46] :rbrace [226 61]}} (lit ^{:go/pos {:lbrack [226 38]}} (slice ^{:go/pos {:name-pos [226 40]}} Object) ^{:go/pos {:lparen [226 55] :rparen [226 60]}} (^{:go/pos {:name-pos [226 47]}} NewBytes ^{:go/pos {:name-pos [226 56]}} blob)) nil))))
+
+
+            (let [^{:go/pos {:name-pos [229 4] :tok-pos [229 12]}} coltype ^{:go/apos {1 [229 21]} :go/pos {:lparen [229 20] :rparen [229 58]}} (^{:go/pos {:name-pos [229 15]}} calli "sqlite3_column_type" ^{:go/pos {:name-pos [229 44]}} stmt ^{:go/pos {:lparen [229 55] :rparen [229 57]}} (conv ^{:go/pos {:name-pos [229 50]}} int64 ^{:go/pos {:name-pos [229 56]}} i))]
+              ^{:go/pos {:lbrace [230 19] :rbrace [272 4] :switch [230 4]}} (switch ^{:go/pos {:name-pos [230 11]}} coltype
+                ^{:go/pos {:case [231 4] :colon [231 20]}} (case [^{:go/pos {:name-pos [231 9]}} SQLITE_NULL]
+                  ^{:go/pos {:tok-pos [232 15]}} (set! ^{:go/pos {:name-pos [232 5]}} converted ^{:go/pos {:name-pos [232 17]}} None))
+                ^{:go/pos {:case [233 4] :colon [233 23]}} (case [^{:go/pos {:name-pos [233 9]}} SQLITE_INTEGER]
+                  ^{:go/pos {:tok-pos [234 15]}} (set! ^{:go/pos {:name-pos [234 5]}} converted ^{:go/pos {:lparen [234 23] :rparen [234 68]}} (^{:go/pos {:name-pos [234 17]}} NewInt ^{:go/apos {1 [234 29]} :go/pos {:lparen [234 28] :rparen [234 67]}} (^{:go/pos {:name-pos [234 24]}} call "sqlite3_column_int64" ^{:go/pos {:name-pos [234 53]}} stmt ^{:go/pos {:lparen [234 64] :rparen [234 66]}} (conv ^{:go/pos {:name-pos [234 59]}} int64 ^{:go/pos {:name-pos [234 65]}} i)))))
+                ^{:go/pos {:case [235 4] :colon [235 21]}} (case [^{:go/pos {:name-pos [235 9]}} SQLITE_FLOAT]
+                  ^{:go/pos {:tok-pos [236 15]}} (set! ^{:go/pos {:name-pos [236 5]}} converted ^{:go/pos {:lparen [236 25] :rparen [236 81]}} (^{:go/pos {:name-pos [236 17]}} NewFloat ^{:go/pos {:lparen [236 33] :rparen [236 80]}} (^{:go/pos {:name-pos [236 26]}} bitsf64 ^{:go/apos {1 [236 39]} :go/pos {:lparen [236 38] :rparen [236 79]}} (^{:go/pos {:name-pos [236 34]}} call "pysqlite_column_double" ^{:go/pos {:name-pos [236 65]}} stmt ^{:go/pos {:lparen [236 76] :rparen [236 78]}} (conv ^{:go/pos {:name-pos [236 71]}} int64 ^{:go/pos {:name-pos [236 77]}} i))))))
+                ^{:go/pos {:case [237 4] :colon [237 20]}} (case [^{:go/pos {:name-pos [237 9]}} SQLITE_TEXT]
+                  (let [^{:go/pos {:tok-pos [238 14]}} (values ^{:go/pos {:name-pos [238 5]}} text ^{:go/pos {:name-pos [238 11]}} ok) ^{:go/apos {3 [238 45]} :go/pos {:lparen [238 28] :rparen [238 49]}} (^{:go/pos {:name-pos [238 17]}} columnBytes ^{:go/pos {:name-pos [238 29]}} stmt ^{:go/pos {:lparen [238 40] :rparen [238 42]}} (conv ^{:go/pos {:name-pos [238 35]}} int64 ^{:go/pos {:name-pos [238 41]}} i) true)]
+                    ^{:go/pos {:if [239 5] :lbrace [239 60] :rbrace [241 5]}} (when ^{:go/pos {:op-pos [239 12]}} (and ^{:go/pos {:op-pos [239 8]}} (not ^{:go/pos {:name-pos [239 9]}} ok) ^{:go/pos {:op-pos [239 44]}} (== ^{:go/apos {1 [239 21]} :go/pos {:lparen [239 20] :rparen [239 42]}} (^{:go/pos {:name-pos [239 15]}} calli "sqlite3_errcode" ^{:go/pos {:name-pos [239 40]}} db) ^{:go/pos {:name-pos [239 47]}} SQLITE_NOMEM))
+                      ^{:go/apos {1 [240 13]} :go/pos {:return [240 6]}} (return nil ^{:go/pos {:lparen [240 26] :rparen [240 27]}} (^{:go/pos {:name-pos [240 18]}} noMemory)))
+
+                    (let [^{:go/pos {:name-pos [242 5] :tok-pos [242 8]}} tf ^{:go/pos {:dot [242 26] :name-pos [242 27]}} (.-text_factory ^{:go/pos {:dot [242 15] :name-pos [242 16]}} (.-connection ^{:go/pos {:name-pos [242 11]}} self))]
+                      ^{:go/cond [[[243 5] [243 22] [258 5]] [[258 12] [258 31] [260 5]] [[260 12] [260 35] [262 5]] [nil [262 12] [264 5]]] :go/pos {:if [243 5]}} (cond ^{:go/pos {:op-pos [243 11]}} (== ^{:go/pos {:name-pos [243 8]}} tf ^{:go/pos {:name-pos [243 14]}} StrType) ^{:go/pos {:lbrace [243 22] :rbrace [258 5]}} (do
+                          ^{:go/pos {:tok-pos [244 21]}} (set! (values ^{:go/pos {:name-pos [244 6]}} converted ^{:go/pos {:name-pos [244 17]}} err) ^{:go/pos {:lparen [244 31] :rparen [244 36]}} (^{:go/pos {:name-pos [244 23]}} fromUTF8 ^{:go/pos {:name-pos [244 32]}} text))
+                          ^{:go/pos {:if [245 6] :lbrace [245 58] :rbrace [257 6]}} (when ^{:go/pos {:op-pos [245 20]}} (and ^{:go/apos {2 [245 16]} :go/pos {:op-pos [245 13]}} (!= ^{:go/pos {:name-pos [245 9]}} err nil) ^{:go/pos {:lparen [245 28] :rparen [245 56]}} (^{:go/pos {:name-pos [245 23]}} isErr ^{:go/pos {:name-pos [245 29]}} err ^{:go/pos {:name-pos [245 34]}} UnicodeDecodeErrorType))
+                            (let [^{:go/pos {:name-pos [246 7] :tok-pos [246 15]}} colname ^{:go/pos {:lparen [246 23] :rparen [246 75]}} (^{:go/pos {:name-pos [246 18]}} gostr ^{:go/pos {:lparen [246 30] :rparen [246 74]}} (conv ^{:go/pos {:name-pos [246 24]}} uint64 ^{:go/apos {1 [246 36]} :go/pos {:lparen [246 35] :rparen [246 73]}} (^{:go/pos {:name-pos [246 31]}} call "sqlite3_column_name" ^{:go/pos {:name-pos [246 59]}} stmt ^{:go/pos {:lparen [246 70] :rparen [246 72]}} (conv ^{:go/pos {:name-pos [246 65]}} int64 ^{:go/pos {:name-pos [246 71]}} i))))
+                                ^{:go/pos {:name-pos [247 7] :tok-pos [247 11]}} buf ^{:go/apos {1 [247 14] 3 [247 63] 5 [247 96]} :go/ops [[247 51] [247 61] [247 79] [247 94]] :go/pos {:op-pos [247 94]}} (+ "Could not decode to UTF-8 column '" ^{:go/pos {:name-pos [247 53]}} colname "' with text '" ^{:go/pos {:lparen [247 87] :rparen [247 92]}} (conv ^{:go/pos {:name-pos [247 81]}} string ^{:go/pos {:name-pos [247 88]}} text) "'")]
+                              ^{:go/pos {:if [248 7] :lbrace [248 25] :rbrace [250 7]}} (when ^{:go/apos {2 [248 21]} :go/pos {:op-pos [248 19]}} (> ^{:go/pos {:lparen [248 13] :rparen [248 17]}} (^{:go/pos {:name-pos [248 10]}} len ^{:go/pos {:name-pos [248 14]}} buf) 198)
+                                ^{:go/pos {:tok-pos [249 12]}} (set! ^{:go/pos {:name-pos [249 8]}} buf ^{:go/apos {3 [249 19]} :go/pos {:lbrack [249 17] :rbrack [249 22]}} (subslice ^{:go/pos {:name-pos [249 14]}} buf _ 198)))
+
+                              (let [^{:go/pos {:tok-pos [251 15]}} (values ^{:go/pos {:name-pos [251 7]}} msg ^{:go/pos {:name-pos [251 12]}} e2) ^{:go/apos {2 [251 50] 3 [251 59]} :go/pos {:lparen [251 36] :rparen [251 68]}} (^{:go/pos {:name-pos [251 18]}} ExtCodecDecodeText ^{:go/pos {:lparen [251 43] :rparen [251 47]}} (conv ^{:go/pos {:lbrack [251 37]}} (slice ^{:go/pos {:name-pos [251 39]}} byte) ^{:go/pos {:name-pos [251 44]}} buf) "ascii" "replace")]
+                                ^{:go/pos {:else-lbrace [254 14] :else-rbrace [256 7] :if [252 7] :lbrace [252 20] :rbrace [254 7]}} (if ^{:go/apos {2 [252 16]} :go/pos {:op-pos [252 13]}} (!= ^{:go/pos {:name-pos [252 10]}} e2 nil)
+                                  ^{:go/pos {:tok-pos [253 12]}} (set! ^{:go/pos {:name-pos [253 8]}} err ^{:go/apos {2 [253 44]} :go/pos {:lparen [253 19] :rparen [253 71]}} (^{:go/pos {:name-pos [253 14]}} Raise ^{:go/pos {:dot [253 25] :name-pos [253 26]}} (.-OperationalError ^{:go/pos {:name-pos [253 20]}} state) "Could not decode to UTF-8"))
+
+                                  ^{:go/pos {:tok-pos [255 12]}} (set! ^{:go/pos {:name-pos [255 8]}} err ^{:go/pos {:lparen [255 22] :rparen [255 64]}} (^{:go/pos {:name-pos [255 14]}} ExtRaise ^{:go/pos {:lparen [255 35] :rparen [255 63]}} (^{:go/pos {:name-pos [255 23]}} NewException ^{:go/pos {:dot [255 41] :name-pos [255 42]}} (.-OperationalError ^{:go/pos {:name-pos [255 36]}} state) ^{:go/pos {:name-pos [255 60]}} msg))))))))
+
+
+                        ^{:go/pos {:op-pos [258 18]}} (== ^{:go/pos {:name-pos [258 15]}} tf ^{:go/pos {:name-pos [258 21]}} BytesType)
+                        ^{:go/pos {:tok-pos [259 16]}} (set! ^{:go/pos {:name-pos [259 6]}} converted ^{:go/pos {:lparen [259 26] :rparen [259 31]}} (^{:go/pos {:name-pos [259 18]}} NewBytes ^{:go/pos {:name-pos [259 27]}} text))
+                        ^{:go/pos {:op-pos [260 18]}} (== ^{:go/pos {:name-pos [260 15]}} tf ^{:go/pos {:name-pos [260 21]}} ByteArrayType)
+                        ^{:go/pos {:tok-pos [261 16]}} (set! ^{:go/pos {:name-pos [261 6]}} converted ^{:go/pos {:lparen [261 30] :rparen [261 59]}} (^{:go/pos {:name-pos [261 18]}} NewByteArray ^{:go/pos {:ellipsis [261 55] :lparen [261 37] :rparen [261 58]}} (^{:go/pos {:name-pos [261 31]}} append ^{:go/apos {2 [261 45]} :go/pos {:lparen [261 44] :rparen [261 48]}} (conv ^{:go/pos {:lbrack [261 38]}} (slice ^{:go/pos {:name-pos [261 40]}} byte) nil) (spread ^{:go/pos {:name-pos [261 51]}} text)))) :else
+
+                        ^{:go/pos {:tok-pos [263 21]}} (set! (values ^{:go/pos {:name-pos [263 6]}} converted ^{:go/pos {:name-pos [263 17]}} err) ^{:go/apos {3 [263 58]} :go/pos {:lparen [263 27] :rparen [263 61]}} (^{:go/pos {:name-pos [263 23]}} Call ^{:go/pos {:name-pos [263 28]}} tf ^{:go/pos {:lbrace [263 40] :rbrace [263 55]}} (lit ^{:go/pos {:lbrack [263 32]}} (slice ^{:go/pos {:name-pos [263 34]}} Object) ^{:go/pos {:lparen [263 49] :rparen [263 54]}} (^{:go/pos {:name-pos [263 41]}} NewBytes ^{:go/pos {:name-pos [263 50]}} text)) nil))))))
+
+                ^{:go/pos {:case [265 4] :colon [265 11]}} (default
+                  ;; /* coltype == SQLITE_BLOB */
+                  (let [^{:go/pos {:tok-pos [267 14]}} (values ^{:go/pos {:name-pos [267 5]}} blob ^{:go/pos {:name-pos [267 11]}} ok) ^{:go/apos {3 [267 45]} :go/pos {:lparen [267 28] :rparen [267 50]}} (^{:go/pos {:name-pos [267 17]}} columnBytes ^{:go/pos {:name-pos [267 29]}} stmt ^{:go/pos {:lparen [267 40] :rparen [267 42]}} (conv ^{:go/pos {:name-pos [267 35]}} int64 ^{:go/pos {:name-pos [267 41]}} i) false)]
+                    ^{:go/pos {:if [268 5] :lbrace [268 60] :rbrace [270 5]}} (when ^{:go/pos {:op-pos [268 12]}} (and ^{:go/pos {:op-pos [268 8]}} (not ^{:go/pos {:name-pos [268 9]}} ok) ^{:go/pos {:op-pos [268 44]}} (== ^{:go/apos {1 [268 21]} :go/pos {:lparen [268 20] :rparen [268 42]}} (^{:go/pos {:name-pos [268 15]}} calli "sqlite3_errcode" ^{:go/pos {:name-pos [268 40]}} db) ^{:go/pos {:name-pos [268 47]}} SQLITE_NOMEM))
+                      ^{:go/apos {1 [269 13]} :go/pos {:return [269 6]}} (return nil ^{:go/pos {:lparen [269 26] :rparen [269 27]}} (^{:go/pos {:name-pos [269 18]}} noMemory)))
+
+                    ^{:go/pos {:tok-pos [271 15]}} (set! ^{:go/pos {:name-pos [271 5]}} converted ^{:go/pos {:lparen [271 25] :rparen [271 30]}} (^{:go/pos {:name-pos [271 17]}} NewBytes ^{:go/pos {:name-pos [271 26]}} blob)))))))
+
+
+          ^{:go/pos {:if [274 3] :lbrace [274 17] :rbrace [276 3]}} (when ^{:go/apos {2 [274 13]} :go/pos {:op-pos [274 10]}} (!= ^{:go/pos {:name-pos [274 6]}} err nil)
+            ^{:go/apos {1 [275 11]} :go/pos {:return [275 4]}} (return nil ^{:go/pos {:name-pos [275 16]}} err))
+
+          ^{:go/pos {:lbrack [277 6] :rbrack [277 8] :tok-pos [277 10]}} (aset ^{:go/pos {:name-pos [277 3]}} row ^{:go/pos {:name-pos [277 7]}} i ^{:go/pos {:name-pos [277 12]}} converted))))
+
+    ^{:go/pos {:if [279 2] :lbrace [279 38] :rbrace [281 2]}} (when [^{:go/pos {:name-pos [279 5] :tok-pos [279 9]}} err ^{:go/pos {:lparen [279 23] :rparen [279 24]}} (^{:go/pos {:name-pos [279 12]}} takePending)] ^{:go/apos {2 [279 34]} :go/pos {:op-pos [279 31]}} (!= ^{:go/pos {:name-pos [279 27]}} err nil)
+      ^{:go/apos {1 [280 10]} :go/pos {:return [280 3]}} (return nil ^{:go/pos {:name-pos [280 15]}} err))
+
+    ^{:go/apos {2 [282 27]} :go/pos {:return [282 2]}} (return ^{:go/pos {:ellipsis [282 21] :lparen [282 17] :rparen [282 24]}} (^{:go/pos {:name-pos [282 9]}} NewTuple (spread ^{:go/pos {:name-pos [282 18]}} row)) nil)))
+
+
+
+^{:go/pos {:doc [285 1] :func [286 1] :lbrace [286 38] :rbrace [300 1] :return [299 2]}} (go/func ^{:go/pos {:name-pos [286 6]}} check_cursor "check_cursor checks if a cursor object is usable.\n" ^{:tag ^{:go/pos {:name-pos [286 32]}} error :go/pos {:closing [286 30] :opening [286 18]}} [^{:tag ^{:go/pos {:star [286 23]}} (* ^{:go/pos {:name-pos [286 24]}} Cursor) :go/pos {:name-pos [286 19]}} cur]
+  ^{:go/pos {:if [287 2] :lbrace [287 22] :rbrace [289 2]}} (when ^{:go/pos {:op-pos [287 5]}} (not ^{:go/pos {:dot [287 9] :name-pos [287 10]}} (.-initialized ^{:go/pos {:name-pos [287 6]}} cur))
+    ^{:go/pos {:return [288 3]}} (return ^{:go/apos {2 [288 40]} :go/pos {:lparen [288 15] :rparen [288 74]}} (^{:go/pos {:name-pos [288 10]}} Raise ^{:go/pos {:dot [288 21] :name-pos [288 22]}} (.-ProgrammingError ^{:go/pos {:name-pos [288 16]}} state) "Base Cursor.__init__ not called.")))
+
+  ^{:go/pos {:if [290 2] :lbrace [290 16] :rbrace [292 2]}} (when ^{:go/pos {:dot [290 8] :name-pos [290 9]}} (.-closed ^{:go/pos {:name-pos [290 5]}} cur)
+    ^{:go/pos {:return [291 3]}} (return ^{:go/apos {2 [291 55]} :go/pos {:lparen [291 15] :rparen [291 91]}} (^{:go/pos {:name-pos [291 10]}} Raise ^{:go/pos {:dot [291 36] :name-pos [291 37]}} (.-ProgrammingError ^{:go/pos {:dot [291 30] :name-pos [291 31]}} (.-state ^{:go/pos {:dot [291 19] :name-pos [291 20]}} (.-connection ^{:go/pos {:name-pos [291 16]}} cur))) "Cannot operate on a closed cursor.")))
+
+  ^{:go/pos {:if [293 2] :lbrace [293 62] :rbrace [295 2]}} (when [^{:go/pos {:name-pos [293 5] :tok-pos [293 9]}} err ^{:go/pos {:lparen [293 33] :rparen [293 48]}} (^{:go/pos {:name-pos [293 12]}} pysqlite_check_thread ^{:go/pos {:dot [293 37] :name-pos [293 38]}} (.-connection ^{:go/pos {:name-pos [293 34]}} cur))] ^{:go/apos {2 [293 58]} :go/pos {:op-pos [293 55]}} (!= ^{:go/pos {:name-pos [293 51]}} err nil)
+    ^{:go/pos {:return [294 3]}} (return ^{:go/pos {:name-pos [294 10]}} err))
+
+  ^{:go/pos {:if [296 2] :lbrace [296 66] :rbrace [298 2]}} (when [^{:go/pos {:name-pos [296 5] :tok-pos [296 9]}} err ^{:go/pos {:lparen [296 37] :rparen [296 52]}} (^{:go/pos {:name-pos [296 12]}} pysqlite_check_connection ^{:go/pos {:dot [296 41] :name-pos [296 42]}} (.-connection ^{:go/pos {:name-pos [296 38]}} cur))] ^{:go/apos {2 [296 62]} :go/pos {:op-pos [296 59]}} (!= ^{:go/pos {:name-pos [296 55]}} err nil)
+    ^{:go/pos {:return [297 3]}} (return ^{:go/pos {:name-pos [297 10]}} err))
+
+  ^{:go/pos {:lparen [299 28] :rparen [299 32]}} (^{:go/pos {:name-pos [299 9]}} check_cursor_locked ^{:go/pos {:name-pos [299 29]}} cur))
+
+
+^{:go/pos {:func [302 1] :lbrace [302 48] :rbrace [315 1] :return [314 2]}} (go/func ^{:go/pos {:name-pos [302 6]}} begin_transaction ^{:tag ^{:go/pos {:name-pos [302 42]}} error :go/pos {:closing [302 40] :opening [302 23]}} [^{:tag ^{:go/pos {:star [302 29]}} (* ^{:go/pos {:name-pos [302 30]}} Connection) :go/pos {:name-pos [302 24]}} self]
+  ^{:go/apos {5 [314 9]}} (let [^{:go/pos {:name-pos [303 2] :tok-pos [303 6]}} sql ^{:go/apos {1 [303 9]} :go/pos {:op-pos [303 18]}} (+ "BEGIN " ^{:go/pos {:dot [303 24] :name-pos [303 25]}} (.-isolation_level ^{:go/pos {:name-pos [303 20]}} self))
+      ^{:go/pos {:name-pos [304 2] :tok-pos [304 4]}} p ^{:go/pos {:lparen [304 11] :rparen [304 15]}} (^{:go/pos {:name-pos [304 7]}} cstr ^{:go/pos {:name-pos [304 12]}} sql)
+      ^{:go/pos {:tok-pos [305 19]}} (values ^{:go/pos {:name-pos [305 2]}} rc ^{:go/pos {:name-pos [305 6]}} statement ^{:go/pos {:name-pos [305 17]}} _) ^{:go/apos {3 [305 42]} :go/pos {:lparen [305 29] :rparen [305 44]}} (^{:go/pos {:name-pos [305 22]}} prepare ^{:go/pos {:dot [305 34] :name-pos [305 35]}} (.-db ^{:go/pos {:name-pos [305 30]}} self) ^{:go/pos {:name-pos [305 39]}} p -1)]
+    ^{:go/pos {:if [306 2] :lbrace [306 21] :rbrace [309 2]}} (when ^{:go/pos {:op-pos [306 8]}} (== ^{:go/pos {:name-pos [306 5]}} rc ^{:go/pos {:name-pos [306 11]}} SQLITE_OK)
+      ^{:go/apos {1 [307 8]} :go/pos {:lparen [307 7] :rparen [307 40]}} (^{:go/pos {:name-pos [307 3]}} call "sqlite3_step" ^{:go/pos {:lparen [307 29] :rparen [307 39]}} (conv ^{:go/pos {:name-pos [307 24]}} int64 ^{:go/pos {:name-pos [307 30]}} statement))
+      ^{:go/pos {:tok-pos [308 6]}} (set! ^{:go/pos {:name-pos [308 3]}} rc ^{:go/apos {1 [308 14]} :go/pos {:lparen [308 13] :rparen [308 50]}} (^{:go/pos {:name-pos [308 8]}} calli "sqlite3_finalize" ^{:go/pos {:lparen [308 39] :rparen [308 49]}} (conv ^{:go/pos {:name-pos [308 34]}} int64 ^{:go/pos {:name-pos [308 40]}} statement))))
+
+    ^{:go/pos {:dot [310 5] :lparen [310 10] :name-pos [310 6] :rparen [310 12]}} (.Free ^{:go/pos {:name-pos [310 2]}} lib ^{:go/pos {:name-pos [310 11]}} p)
+    ^{:go/pos {:if [311 2] :lbrace [311 21] :rbrace [313 2]}} (when ^{:go/pos {:op-pos [311 8]}} (!= ^{:go/pos {:name-pos [311 5]}} rc ^{:go/pos {:name-pos [311 11]}} SQLITE_OK)
+      ^{:go/pos {:return [312 3]}} (return ^{:go/pos {:lparen [312 15] :rparen [312 66]}} (^{:go/pos {:name-pos [312 10]}} errOr ^{:go/pos {:lparen [312 33] :rparen [312 53]}} (^{:go/pos {:name-pos [312 16]}} set_error_from_db ^{:go/pos {:dot [312 38] :name-pos [312 39]}} (.-state ^{:go/pos {:name-pos [312 34]}} self) ^{:go/pos {:dot [312 50] :name-pos [312 51]}} (.-db ^{:go/pos {:name-pos [312 46]}} self)) ^{:go/pos {:dot [312 60] :name-pos [312 61]}} (.-state ^{:go/pos {:name-pos [312 56]}} self))))
+
+    nil))
+
+
+^{:go/pos {:func [317 1] :lbrace [317 83] :rbrace [327 1]}} (go/func ^{:go/pos {:name-pos [317 6]}} get_statement_from_cache ^{:go/pos {:closing [317 61] :opening [317 30]}} [^{:tag ^{:go/pos {:star [317 36]}} (* ^{:go/pos {:name-pos [317 37]}} Cursor) :go/pos {:name-pos [317 31]}} self ^{:tag ^{:go/pos {:name-pos [317 55]}} Object :go/pos {:name-pos [317 45]}} operation] :results ^{:go/pos {:closing [317 81] :opening [317 63]}} [^{:go/pos {:star [317 64]}} (* ^{:go/pos {:name-pos [317 65]}} Statement) ^{:go/pos {:name-pos [317 76]}} error]
+  (let [^{:go/pos {:tok-pos [318 9]}} (values ^{:go/pos {:name-pos [318 2]}} r ^{:go/pos {:name-pos [318 5]}} err) ^{:go/apos {3 [318 71]} :go/pos {:lparen [318 16] :rparen [318 74]}} (^{:go/pos {:name-pos [318 12]}} Call ^{:go/pos {:dot [318 32] :name-pos [318 33]}} (.-statement_cache ^{:go/pos {:dot [318 21] :name-pos [318 22]}} (.-connection ^{:go/pos {:name-pos [318 17]}} self)) ^{:go/pos {:lbrace [318 58] :rbrace [318 68]}} (lit ^{:go/pos {:lbrack [318 50]}} (slice ^{:go/pos {:name-pos [318 52]}} Object) ^{:go/pos {:name-pos [318 59]}} operation) nil)]
+    ^{:go/pos {:if [319 2] :lbrace [319 16] :rbrace [321 2]}} (when ^{:go/apos {2 [319 12]} :go/pos {:op-pos [319 9]}} (!= ^{:go/pos {:name-pos [319 5]}} err nil)
+      ^{:go/apos {1 [320 10]} :go/pos {:return [320 3]}} (return nil ^{:go/pos {:name-pos [320 15]}} err))
+
+    (let [^{:go/pos {:tok-pos [322 8]}} (values ^{:go/pos {:name-pos [322 2]}} s ^{:go/pos {:name-pos [322 5]}} ok) ^{:go/pos {:dot [322 12] :lparen [322 13] :rparen [322 24]}} (assert ^{:go/pos {:star [322 14]}} (* ^{:go/pos {:name-pos [322 15]}} Statement) ^{:go/pos {:name-pos [322 11]}} r)]
+      ^{:go/pos {:if [323 2] :lbrace [323 9] :rbrace [325 2]}} (when ^{:go/pos {:op-pos [323 5]}} (not ^{:go/pos {:name-pos [323 6]}} ok)
+        ^{:go/apos {1 [324 10]} :go/pos {:return [324 3]}} (return nil ^{:go/apos {2 [324 36]} :go/pos {:lparen [324 20] :rparen [324 84]}} (^{:go/pos {:name-pos [324 15]}} Raise ^{:go/pos {:name-pos [324 21]}} TypeErrorType "the statement cache did not return a statement")))
+
+      ^{:go/apos {2 [326 12]} :go/pos {:return [326 2]}} (return ^{:go/pos {:name-pos [326 9]}} s nil))))
+
+
+^{:go/pos {:func [329 1] :lbrace [329 98] :rbrace [391 1]}} (go/func ^{:go/pos {:name-pos [329 6]}} bind_param ^{:go/pos {:closing [329 81] :opening [329 16]}} [^{:tag ^{:go/pos {:star [329 20]}} (* ^{:go/pos {:name-pos [329 21]}} pysqlite_state) :go/pos {:name-pos [329 17]}} st ^{:tag ^{:go/pos {:star [329 42]}} (* ^{:go/pos {:name-pos [329 43]}} Statement) :go/pos {:name-pos [329 37]}} self ^{:tag ^{:go/pos {:name-pos [329 58]}} int32 :go/pos {:name-pos [329 54]}} pos ^{:tag ^{:go/pos {:name-pos [329 75]}} Object :go/pos {:name-pos [329 65]}} parameter] :results ^{:go/pos {:closing [329 96] :opening [329 83]}} [^{:go/pos {:name-pos [329 84]}} int32 ^{:go/pos {:name-pos [329 91]}} error]
+  (let [^{:go/pos {:name-pos [330 2] :tok-pos [330 7]}} stmt ^{:go/pos {:lparen [330 15] :rparen [330 23]}} (conv ^{:go/pos {:name-pos [330 10]}} int64 ^{:go/pos {:dot [330 20] :name-pos [330 21]}} (.-st ^{:go/pos {:name-pos [330 16]}} self))]
+    ^{:go/pos {:if [331 2] :lbrace [331 23] :rbrace [333 2]}} (when ^{:go/pos {:op-pos [331 15]}} (== ^{:go/pos {:name-pos [331 5]}} parameter ^{:go/pos {:name-pos [331 18]}} None)
+      ^{:go/apos {2 [332 56]} :go/pos {:return [332 3]}} (return ^{:go/apos {1 [332 16]} :go/pos {:lparen [332 15] :rparen [332 53]}} (^{:go/pos {:name-pos [332 10]}} calli "sqlite3_bind_null" ^{:go/pos {:name-pos [332 37]}} stmt ^{:go/pos {:lparen [332 48] :rparen [332 52]}} (conv ^{:go/pos {:name-pos [332 43]}} int64 ^{:go/pos {:name-pos [332 49]}} pos)) nil))
+
+    (let [^{:tag ^{:go/pos {:name-pos [334 16]}} int :go/pos {:name-pos [334 6] :tok-pos [334 2]}} paramtype (zero ^{:go/pos {:name-pos [334 16]}} int)
+        ^{:tag ^{:go/pos {:lbrack [335 10]}} (slice ^{:go/pos {:name-pos [335 12]}} byte) :go/pos {:name-pos [335 6] :tok-pos [335 2]}} buf (zero ^{:go/pos {:lbrack [335 10]}} (slice ^{:go/pos {:name-pos [335 12]}} byte))]
+      ^{:go/pos {:lbrace [336 9] :rbrace [354 2] :switch [336 2]}} (switch
+        ^{:go/pos {:case [337 2] :colon [337 23]}} (case [^{:go/pos {:lparen [337 12] :rparen [337 22]}} (^{:go/pos {:name-pos [337 7]}} isInt ^{:go/pos {:name-pos [337 13]}} parameter)]
+          ^{:go/pos {:tok-pos [338 13]}} (set! ^{:go/pos {:name-pos [338 3]}} paramtype ^{:go/pos {:name-pos [338 15]}} TYPE_LONG))
+        ^{:go/pos {:case [339 2] :colon [339 25]}} (case [^{:go/pos {:lparen [339 14] :rparen [339 24]}} (^{:go/pos {:name-pos [339 7]}} isFloat ^{:go/pos {:name-pos [339 15]}} parameter)]
+          ^{:go/pos {:tok-pos [340 13]}} (set! ^{:go/pos {:name-pos [340 3]}} paramtype ^{:go/pos {:name-pos [340 15]}} TYPE_FLOAT))
+        ^{:go/pos {:case [341 2] :colon [341 23]}} (case [^{:go/pos {:lparen [341 12] :rparen [341 22]}} (^{:go/pos {:name-pos [341 7]}} isStr ^{:go/pos {:name-pos [341 13]}} parameter)]
+          ^{:go/pos {:tok-pos [342 13]}} (set! ^{:go/pos {:name-pos [342 3]}} paramtype ^{:go/pos {:name-pos [342 15]}} TYPE_UNICODE))
+        ^{:go/pos {:case [343 2] :colon [343 9]}} (default
+          (let [^{:tag ^{:go/pos {:name-pos [344 10]}} bool :go/pos {:name-pos [344 7] :tok-pos [344 3]}} ok (zero ^{:go/pos {:name-pos [344 10]}} bool)
+              ^{:tag ^{:go/pos {:name-pos [345 12]}} error :go/pos {:name-pos [345 7] :tok-pos [345 3]}} berr (zero ^{:go/pos {:name-pos [345 12]}} error)]
+            ^{:go/pos {:else-lbrace [351 10] :else-rbrace [353 3] :if [346 3] :lbrace [346 49] :rbrace [351 3]}} (if [^{:go/pos {:tok-pos [346 20]}} (set! (values ^{:go/pos {:name-pos [346 6]}} buf ^{:go/pos {:name-pos [346 11]}} ok ^{:go/pos {:name-pos [346 15]}} berr) ^{:go/pos {:lparen [346 33] :rparen [346 43]}} (^{:go/pos {:name-pos [346 22]}} checkBuffer ^{:go/pos {:name-pos [346 34]}} parameter))] ^{:go/pos {:name-pos [346 46]}} ok ^{:go/pos {:lbrace [346 49] :rbrace [351 3]}} (do
+                ^{:go/pos {:if [347 4] :lbrace [347 19] :rbrace [349 4]}} (when ^{:go/apos {2 [347 15]} :go/pos {:op-pos [347 12]}} (!= ^{:go/pos {:name-pos [347 7]}} berr nil)
+                  ^{:go/pos {:return [348 5]}} (return ^{:go/pos {:name-pos [348 12]}} SQLITE_ERROR ^{:go/pos {:name-pos [348 26]}} berr))
+
+                ^{:go/pos {:tok-pos [350 14]}} (set! ^{:go/pos {:name-pos [350 4]}} paramtype ^{:go/pos {:name-pos [350 16]}} TYPE_BUFFER))
+
+              ^{:go/pos {:tok-pos [352 14]}} (set! ^{:go/pos {:name-pos [352 4]}} paramtype ^{:go/pos {:name-pos [352 16]}} TYPE_UNKNOWN)))))
+
+
+      ^{:go/pos {:lbrace [355 19] :rbrace [388 2] :switch [355 2]}} (switch ^{:go/pos {:name-pos [355 9]}} paramtype
+        ^{:go/pos {:case [356 2] :colon [356 16]}} (case [^{:go/pos {:name-pos [356 7]}} TYPE_LONG]
+          (let [^{:go/pos {:tok-pos [357 14]}} (values ^{:go/pos {:name-pos [357 3]}} value ^{:go/pos {:name-pos [357 10]}} err) ^{:go/pos {:lparen [357 40] :rparen [357 50]}} (^{:go/pos {:name-pos [357 17]}} _pysqlite_long_as_int64 ^{:go/pos {:name-pos [357 41]}} parameter)]
+            ^{:go/pos {:if [358 3] :lbrace [358 17] :rbrace [360 3]}} (when ^{:go/apos {2 [358 13]} :go/pos {:op-pos [358 10]}} (!= ^{:go/pos {:name-pos [358 6]}} err nil)
+              ^{:go/pos {:return [359 4]}} (return ^{:go/pos {:name-pos [359 11]}} SQLITE_ERROR ^{:go/pos {:name-pos [359 25]}} err))
+
+            ^{:go/apos {2 [361 64]} :go/pos {:return [361 3]}} (return ^{:go/apos {1 [361 16]} :go/pos {:lparen [361 15] :rparen [361 61]}} (^{:go/pos {:name-pos [361 10]}} calli "sqlite3_bind_int64" ^{:go/pos {:name-pos [361 38]}} stmt ^{:go/pos {:lparen [361 49] :rparen [361 53]}} (conv ^{:go/pos {:name-pos [361 44]}} int64 ^{:go/pos {:name-pos [361 50]}} pos) ^{:go/pos {:name-pos [361 56]}} value) nil)))
+        ^{:go/pos {:case [362 2] :colon [362 17]}} (case [^{:go/pos {:name-pos [362 7]}} TYPE_FLOAT]
+          (let [^{:go/pos {:tok-pos [363 14]}} (values ^{:go/pos {:name-pos [363 3]}} value ^{:go/pos {:name-pos [363 10]}} err) ^{:go/pos {:lparen [363 24] :rparen [363 34]}} (^{:go/pos {:name-pos [363 17]}} ToFloat ^{:go/pos {:name-pos [363 25]}} parameter)]
+            ^{:go/pos {:if [364 3] :lbrace [364 17] :rbrace [366 3]}} (when ^{:go/apos {2 [364 13]} :go/pos {:op-pos [364 10]}} (!= ^{:go/pos {:name-pos [364 6]}} err nil)
+              ^{:go/pos {:return [365 4]}} (return ^{:go/pos {:name-pos [365 11]}} SQLITE_ERROR ^{:go/pos {:name-pos [365 25]}} err))
+
+            ^{:go/apos {2 [367 75]} :go/pos {:return [367 3]}} (return ^{:go/apos {1 [367 16]} :go/pos {:lparen [367 15] :rparen [367 72]}} (^{:go/pos {:name-pos [367 10]}} calli "pysqlite_bind_double" ^{:go/pos {:name-pos [367 40]}} stmt ^{:go/pos {:lparen [367 51] :rparen [367 55]}} (conv ^{:go/pos {:name-pos [367 46]}} int64 ^{:go/pos {:name-pos [367 52]}} pos) ^{:go/pos {:lparen [367 65] :rparen [367 71]}} (^{:go/pos {:name-pos [367 58]}} f64bits ^{:go/pos {:name-pos [367 66]}} value)) nil)))
+        ^{:go/pos {:case [368 2] :colon [368 19]}} (case [^{:go/pos {:name-pos [368 7]}} TYPE_UNICODE]
+          (let [^{:go/pos {:tok-pos [369 10]}} (values ^{:go/pos {:name-pos [369 3]}} s ^{:go/pos {:name-pos [369 6]}} err) ^{:go/pos {:lparen [369 17] :rparen [369 27]}} (^{:go/pos {:name-pos [369 13]}} utf8 ^{:go/pos {:name-pos [369 18]}} parameter)]
+            ^{:go/pos {:if [370 3] :lbrace [370 17] :rbrace [372 3]}} (when ^{:go/apos {2 [370 13]} :go/pos {:op-pos [370 10]}} (!= ^{:go/pos {:name-pos [370 6]}} err nil)
+              ^{:go/pos {:return [371 4]}} (return ^{:go/pos {:name-pos [371 11]}} SQLITE_ERROR ^{:go/pos {:name-pos [371 25]}} err))
+
+            ^{:go/pos {:if [373 3] :lbrace [373 23] :rbrace [375 3]}} (when ^{:go/pos {:op-pos [373 13]}} (> ^{:go/pos {:lparen [373 9] :rparen [373 11]}} (^{:go/pos {:name-pos [373 6]}} len ^{:go/pos {:name-pos [373 10]}} s) ^{:go/pos {:name-pos [373 15]}} INT_MAX)
+              ^{:go/pos {:return [374 4]}} (return ^{:go/pos {:name-pos [374 11]}} SQLITE_ERROR ^{:go/apos {2 [374 50]} :go/pos {:lparen [374 30] :rparen [374 84]}} (^{:go/pos {:name-pos [374 25]}} Raise ^{:go/pos {:name-pos [374 31]}} OverflowErrorType "string longer than INT_MAX bytes")))
+
+            (let [^{:go/pos {:name-pos [376 3] :tok-pos [376 5]}} p ^{:go/pos {:lparen [376 12] :rparen [376 14]}} (^{:go/pos {:name-pos [376 8]}} cbuf ^{:go/pos {:name-pos [376 13]}} s)
+                ^{:go/pos {:name-pos [377 3] :tok-pos [377 6]}} rc ^{:go/apos {1 [377 15]} :go/pos {:lparen [377 14] :rparen [377 95]}} (^{:go/pos {:name-pos [377 9]}} calli "sqlite3_bind_text" ^{:go/pos {:name-pos [377 36]}} stmt ^{:go/pos {:lparen [377 47] :rparen [377 51]}} (conv ^{:go/pos {:name-pos [377 42]}} int64 ^{:go/pos {:name-pos [377 48]}} pos) ^{:go/pos {:lparen [377 59] :rparen [377 61]}} (conv ^{:go/pos {:name-pos [377 54]}} int64 ^{:go/pos {:name-pos [377 60]}} p) ^{:go/pos {:lparen [377 69] :rparen [377 76]}} (conv ^{:go/pos {:name-pos [377 64]}} int64 ^{:go/pos {:lparen [377 73] :rparen [377 75]}} (^{:go/pos {:name-pos [377 70]}} len ^{:go/pos {:name-pos [377 74]}} s)) ^{:go/pos {:name-pos [377 79]}} SQLITE_TRANSIENT)]
+              ^{:go/pos {:dot [378 6] :lparen [378 11] :name-pos [378 7] :rparen [378 13]}} (.Free ^{:go/pos {:name-pos [378 3]}} lib ^{:go/pos {:name-pos [378 12]}} p)
+              ^{:go/apos {2 [379 14]} :go/pos {:return [379 3]}} (return ^{:go/pos {:name-pos [379 10]}} rc nil))))
+        ^{:go/pos {:case [380 2] :colon [380 18]}} (case [^{:go/pos {:name-pos [380 7]}} TYPE_BUFFER]
+          ^{:go/pos {:if [381 3] :lbrace [381 25] :rbrace [383 3]}} (when ^{:go/pos {:op-pos [381 15]}} (> ^{:go/pos {:lparen [381 9] :rparen [381 13]}} (^{:go/pos {:name-pos [381 6]}} len ^{:go/pos {:name-pos [381 10]}} buf) ^{:go/pos {:name-pos [381 17]}} INT_MAX)
+            ^{:go/pos {:return [382 4]}} (return ^{:go/pos {:name-pos [382 11]}} SQLITE_ERROR ^{:go/apos {2 [382 50]} :go/pos {:lparen [382 30] :rparen [382 82]}} (^{:go/pos {:name-pos [382 25]}} Raise ^{:go/pos {:name-pos [382 31]}} OverflowErrorType "BLOB longer than INT_MAX bytes")))
+
+          (let [^{:go/pos {:name-pos [384 3] :tok-pos [384 5]}} p ^{:go/pos {:lparen [384 12] :rparen [384 16]}} (^{:go/pos {:name-pos [384 8]}} cbuf ^{:go/pos {:name-pos [384 13]}} buf)
+              ^{:go/pos {:name-pos [385 3] :tok-pos [385 6]}} rc ^{:go/apos {1 [385 15]} :go/pos {:lparen [385 14] :rparen [385 97]}} (^{:go/pos {:name-pos [385 9]}} calli "sqlite3_bind_blob" ^{:go/pos {:name-pos [385 36]}} stmt ^{:go/pos {:lparen [385 47] :rparen [385 51]}} (conv ^{:go/pos {:name-pos [385 42]}} int64 ^{:go/pos {:name-pos [385 48]}} pos) ^{:go/pos {:lparen [385 59] :rparen [385 61]}} (conv ^{:go/pos {:name-pos [385 54]}} int64 ^{:go/pos {:name-pos [385 60]}} p) ^{:go/pos {:lparen [385 69] :rparen [385 78]}} (conv ^{:go/pos {:name-pos [385 64]}} int64 ^{:go/pos {:lparen [385 73] :rparen [385 77]}} (^{:go/pos {:name-pos [385 70]}} len ^{:go/pos {:name-pos [385 74]}} buf)) ^{:go/pos {:name-pos [385 81]}} SQLITE_TRANSIENT)]
+            ^{:go/pos {:dot [386 6] :lparen [386 11] :name-pos [386 7] :rparen [386 13]}} (.Free ^{:go/pos {:name-pos [386 3]}} lib ^{:go/pos {:name-pos [386 12]}} p)
+            ^{:go/apos {2 [387 14]} :go/pos {:return [387 3]}} (return ^{:go/pos {:name-pos [387 10]}} rc nil))))
+
+      ^{:go/pos {:return [389 2]}} (return ^{:go/pos {:name-pos [389 9]}} SQLITE_ERROR ^{:go/apos {2 [389 51]} :go/pos {:lparen [389 29] :rparen [390 27]}} (^{:go/pos {:name-pos [389 23]}} Raisef ^{:go/pos {:dot [389 32] :name-pos [389 33]}} (.-ProgrammingError ^{:go/pos {:name-pos [389 30]}} st) "Error binding parameter %d: type '%s' is not supported"
+          ^{:go/pos {:name-pos [390 3]}} pos ^{:go/pos {:lparen [390 16] :rparen [390 26]}} (^{:go/pos {:name-pos [390 8]}} typeName ^{:go/pos {:name-pos [390 17]}} parameter))))))
+
+
+
+^{:go/pos {:doc [393 1] :func [394 1] :lbrace [394 54] :rbrace [400 1] :return [399 2]}} (go/func ^{:go/pos {:name-pos [394 6]}} need_adapt " returns 0 if the object is one of Python's internal ones that don't need to be adapted\n" ^{:tag ^{:go/pos {:name-pos [394 49]}} bool :go/pos {:closing [394 47] :opening [394 16]}} [^{:tag ^{:go/pos {:star [394 20]}} (* ^{:go/pos {:name-pos [394 21]}} pysqlite_state) :go/pos {:name-pos [394 17]}} st ^{:tag ^{:go/pos {:name-pos [394 41]}} Object :go/pos {:name-pos [394 37]}} obj]
+  ^{:go/pos {:if [395 2] :lbrace [395 24] :rbrace [397 2]}} (when ^{:go/pos {:dot [395 7] :name-pos [395 8]}} (.-BaseTypeAdapted ^{:go/pos {:name-pos [395 5]}} st)
+    ^{:go/apos {1 [396 10]} :go/pos {:return [396 3]}} (return true))
+
+  (let [^{:go/pos {:name-pos [398 2] :tok-pos [398 4]}} t ^{:go/pos {:dot [398 10] :lparen [398 15] :name-pos [398 11] :rparen [398 16]}} (.Type ^{:go/pos {:name-pos [398 7]}} obj)]
+    ^{:go/pos {:op-pos [399 9]}} (not ^{:go/ops [[399 24] [399 42] [399 58]] :go/parens [[[399 10] [399 79]]] :go/pos {:op-pos [399 58]}} (or ^{:go/pos {:op-pos [399 13]}} (== ^{:go/pos {:name-pos [399 11]}} t ^{:go/pos {:name-pos [399 16]}} IntType) ^{:go/pos {:op-pos [399 29]}} (== ^{:go/pos {:name-pos [399 27]}} t ^{:go/pos {:name-pos [399 32]}} FloatType) ^{:go/pos {:op-pos [399 47]}} (== ^{:go/pos {:name-pos [399 45]}} t ^{:go/pos {:name-pos [399 50]}} StrType) ^{:go/pos {:op-pos [399 63]}} (== ^{:go/pos {:name-pos [399 61]}} t ^{:go/pos {:name-pos [399 66]}} ByteArrayType)))))
+
+
+^{:go/pos {:func [402 1] :lbrace [402 32] :rbrace [405 1] :return [404 2]}} (go/func ^{:go/pos {:name-pos [402 6]}} isSequence ^{:tag ^{:go/pos {:name-pos [402 27]}} bool :go/pos {:closing [402 25] :opening [402 16]}} [^{:tag ^{:go/pos {:name-pos [402 19]}} Object :go/pos {:name-pos [402 17]}} o]
+  (let [^{:go/pos {:tok-pos [403 9]}} (values ^{:go/pos {:name-pos [403 2]}} _ ^{:go/pos {:name-pos [403 5]}} err) ^{:go/pos {:lparen [403 19] :rparen [403 51]}} (^{:go/pos {:name-pos [403 12]}} GetAttr ^{:go/pos {:dot [403 21] :lparen [403 26] :name-pos [403 22] :rparen [403 27]}} (.Type ^{:go/pos {:name-pos [403 20]}} o) ^{:go/apos {1 [403 37]} :go/pos {:lparen [403 36] :rparen [403 50]}} (^{:go/pos {:name-pos [403 30]}} NewStr "__getitem__"))]
+    ^{:go/pos {:op-pos [404 20]}} (and ^{:go/apos {2 [404 16]} :go/pos {:op-pos [404 13]}} (== ^{:go/pos {:name-pos [404 9]}} err nil) ^{:go/pos {:op-pos [404 23]}} (not ^{:go/pos {:lparen [404 30] :rparen [404 32]}} (^{:go/pos {:name-pos [404 24]}} isDict ^{:go/pos {:name-pos [404 31]}} o)))))
+
+
+^{:go/pos {:func [407 1] :lbrace [407 84] :rbrace [499 1] :return [498 2]}} (go/func ^{:go/pos {:name-pos [407 6]}} bind_parameters ^{:tag ^{:go/pos {:name-pos [407 78]}} error :go/pos {:closing [407 76] :opening [407 21]}} [^{:tag ^{:go/pos {:star [407 25]}} (* ^{:go/pos {:name-pos [407 26]}} pysqlite_state) :go/pos {:name-pos [407 22]}} st ^{:tag ^{:go/pos {:star [407 47]}} (* ^{:go/pos {:name-pos [407 48]}} Statement) :go/pos {:name-pos [407 42]}} self ^{:tag ^{:go/pos {:name-pos [407 70]}} Object :go/pos {:name-pos [407 59]}} parameters]
+  ^{:go/apos {3 [498 9]}} (let [^{:go/pos {:name-pos [408 2] :tok-pos [408 20]}} num_params_needed ^{:go/apos {1 [408 29]} :go/pos {:lparen [408 28] :rparen [408 75]}} (^{:go/pos {:name-pos [408 23]}} calli "sqlite3_bind_parameter_count" ^{:go/pos {:lparen [408 66] :rparen [408 74]}} (conv ^{:go/pos {:name-pos [408 61]}} int64 ^{:go/pos {:dot [408 71] :name-pos [408 72]}} (.-st ^{:go/pos {:name-pos [408 67]}} self)))
+      ^{:go/pos {:name-pos [409 2] :tok-pos [409 10]}} bindOne ^{:go/pos {:func [409 13] :lbrace [409 57] :rbrace [428 2] :return [427 3]}} (fn ^{:tag ^{:go/pos {:name-pos [409 51]}} error :go/pos {:closing [409 49] :opening [409 17]}} [^{:tag ^{:go/pos {:name-pos [409 22]}} int32 :go/pos {:name-pos [409 18]}} pos ^{:tag ^{:go/pos {:name-pos [409 43]}} Object :go/pos {:name-pos [409 29]}} current_param]
+        (let [^{:go/pos {:name-pos [410 3] :tok-pos [410 11]}} adapted ^{:go/pos {:name-pos [410 14]}} current_param]
+          ^{:go/pos {:if [411 3] :lbrace [411 36] :rbrace [417 3]}} (when ^{:go/pos {:lparen [411 16] :rparen [411 34]}} (^{:go/pos {:name-pos [411 6]}} need_adapt ^{:go/pos {:name-pos [411 17]}} st ^{:go/pos {:name-pos [411 21]}} current_param)
+            (let [^{:tag ^{:go/pos {:name-pos [412 12]}} error :go/pos {:name-pos [412 8] :tok-pos [412 4]}} err (zero ^{:go/pos {:name-pos [412 12]}} error)]
+              ^{:go/pos {:tok-pos [413 17]}} (set! (values ^{:go/pos {:name-pos [413 4]}} adapted ^{:go/pos {:name-pos [413 13]}} err) ^{:go/pos {:lparen [413 48] :rparen [413 102]}} (^{:go/pos {:name-pos [413 19]}} pysqlite_microprotocols_adapt ^{:go/pos {:name-pos [413 49]}} st ^{:go/pos {:name-pos [413 53]}} current_param ^{:go/pos {:name-pos [413 68]}} PrepareProtocolType ^{:go/pos {:name-pos [413 89]}} current_param))
+              ^{:go/pos {:if [414 4] :lbrace [414 18] :rbrace [416 4]}} (when ^{:go/apos {2 [414 14]} :go/pos {:op-pos [414 11]}} (!= ^{:go/pos {:name-pos [414 7]}} err nil)
+                ^{:go/pos {:return [415 5]}} (return ^{:go/pos {:name-pos [415 12]}} err))))
+
+
+          ^{:go/apos {3 [427 10]}} (let [^{:go/pos {:tok-pos [418 11]}} (values ^{:go/pos {:name-pos [418 3]}} rc ^{:go/pos {:name-pos [418 7]}} err) ^{:go/pos {:lparen [418 24] :rparen [418 47]}} (^{:go/pos {:name-pos [418 14]}} bind_param ^{:go/pos {:name-pos [418 25]}} st ^{:go/pos {:name-pos [418 29]}} self ^{:go/pos {:name-pos [418 35]}} pos ^{:go/pos {:name-pos [418 40]}} adapted)]
+            ^{:go/pos {:if [419 3] :lbrace [419 22] :rbrace [426 3]}} (when ^{:go/pos {:op-pos [419 9]}} (!= ^{:go/pos {:name-pos [419 6]}} rc ^{:go/pos {:name-pos [419 12]}} SQLITE_OK)
+              (let [^{:go/pos {:name-pos [420 4] :tok-pos [420 7]}} db ^{:go/pos {:lparen [420 16] :rparen [420 58]}} (conv ^{:go/pos {:name-pos [420 10]}} uint64 ^{:go/apos {1 [420 22]} :go/pos {:lparen [420 21] :rparen [420 57]}} (^{:go/pos {:name-pos [420 17]}} call "sqlite3_db_handle" ^{:go/pos {:lparen [420 48] :rparen [420 56]}} (conv ^{:go/pos {:name-pos [420 43]}} int64 ^{:go/pos {:dot [420 53] :name-pos [420 54]}} (.-st ^{:go/pos {:name-pos [420 49]}} self))))
+                  ^{:go/pos {:name-pos [421 4] :tok-pos [421 6]}} e ^{:go/pos {:lparen [421 26] :rparen [421 33]}} (^{:go/pos {:name-pos [421 9]}} set_error_from_db ^{:go/pos {:name-pos [421 27]}} st ^{:go/pos {:name-pos [421 31]}} db)]
+                ^{:go/pos {:if [422 4] :lbrace [422 16] :rbrace [424 4]}} (when ^{:go/apos {2 [422 12]} :go/pos {:op-pos [422 9]}} (== ^{:go/pos {:name-pos [422 7]}} e nil)
+                  ^{:go/pos {:return [423 5]}} (return ^{:go/pos {:name-pos [423 12]}} err))
+
+                ^{:go/pos {:return [425 4]}} (return ^{:go/pos {:lparen [425 16] :rparen [425 23]}} (^{:go/pos {:name-pos [425 11]}} chain ^{:go/pos {:name-pos [425 17]}} e ^{:go/pos {:name-pos [425 20]}} err))))
+
+            nil)))
+
+      ^{:go/pos {:tok-pos [429 18]}} (values ^{:go/pos {:name-pos [429 2]}} _ ^{:go/pos {:name-pos [429 5]}} isTupleExact) ^{:go/pos {:dot [429 31] :lparen [429 32] :rparen [429 39]}} (assert ^{:go/pos {:star [429 33]}} (* ^{:go/pos {:name-pos [429 34]}} Tuple) ^{:go/pos {:name-pos [429 21]}} parameters)
+      ^{:go/pos {:tok-pos [430 17]}} (values ^{:go/pos {:name-pos [430 2]}} _ ^{:go/pos {:name-pos [430 5]}} isListExact) ^{:go/pos {:dot [430 30] :lparen [430 31] :rparen [430 37]}} (assert ^{:go/pos {:star [430 32]}} (* ^{:go/pos {:name-pos [430 33]}} List) ^{:go/pos {:name-pos [430 20]}} parameters)]
+    ^{:go/pos {:if [431 2] :lbrace [431 84] :rbrace [475 2]}} (if ^{:go/ops [[431 18] [431 33]] :go/pos {:op-pos [431 33]}} (or ^{:go/pos {:name-pos [431 5]}} isTupleExact ^{:go/pos {:name-pos [431 21]}} isListExact ^:go/paren ^{:go/parens [[[431 36] [431 82]]] :go/pos {:op-pos [431 57]}} (and ^{:go/pos {:op-pos [431 37]}} (not ^{:go/pos {:lparen [431 44] :rparen [431 55]}} (^{:go/pos {:name-pos [431 38]}} isDict ^{:go/pos {:name-pos [431 45]}} parameters)) ^{:go/pos {:lparen [431 70] :rparen [431 81]}} (^{:go/pos {:name-pos [431 60]}} isSequence ^{:go/pos {:name-pos [431 71]}} parameters)))
+      ;; /* parameters passed as sequence */
+      (let [^{:tag ^{:go/pos {:lbrack [433 13]}} (slice ^{:go/pos {:name-pos [433 15]}} Object) :go/pos {:doc [432 3] :name-pos [433 7] :tok-pos [433 3]}} items (zero ^{:go/pos {:lbrack [433 13]}} (slice ^{:go/pos {:name-pos [433 15]}} Object))
+          ^{:tag ^{:go/pos {:name-pos [434 18]}} int :go/pos {:name-pos [434 7] :tok-pos [434 3]}} num_params (zero ^{:go/pos {:name-pos [434 18]}} int)]
+        ^{:go/pos {:if [435 3] :lbrace [435 39] :rbrace [437 3]}} (if [^{:go/pos {:tok-pos [435 12]}} (values ^{:go/pos {:name-pos [435 6]}} t ^{:go/pos {:name-pos [435 9]}} ok) ^{:go/pos {:dot [435 25] :lparen [435 26] :rparen [435 33]}} (assert ^{:go/pos {:star [435 27]}} (* ^{:go/pos {:name-pos [435 28]}} Tuple) ^{:go/pos {:name-pos [435 15]}} parameters)] ^{:go/pos {:name-pos [435 36]}} ok
+          ^{:go/pos {:tok-pos [436 22]}} (set! (values ^{:go/pos {:name-pos [436 4]}} items ^{:go/pos {:name-pos [436 11]}} num_params) (values ^{:go/pos {:dot [436 25] :name-pos [436 26]}} (.-Items ^{:go/pos {:name-pos [436 24]}} t) ^{:go/pos {:lparen [436 36] :rparen [436 44]}} (^{:go/pos {:name-pos [436 33]}} len ^{:go/pos {:dot [436 38] :name-pos [436 39]}} (.-Items ^{:go/pos {:name-pos [436 37]}} t))))
+          ^{:go/pos {:else-lbrace [439 10] :else-rbrace [445 3] :if [437 10] :lbrace [437 45] :rbrace [439 3]}} (if [^{:go/pos {:tok-pos [437 19]}} (values ^{:go/pos {:name-pos [437 13]}} l ^{:go/pos {:name-pos [437 16]}} ok) ^{:go/pos {:dot [437 32] :lparen [437 33] :rparen [437 39]}} (assert ^{:go/pos {:star [437 34]}} (* ^{:go/pos {:name-pos [437 35]}} List) ^{:go/pos {:name-pos [437 22]}} parameters)] ^{:go/pos {:name-pos [437 42]}} ok
+            ^{:go/pos {:tok-pos [438 22]}} (set! (values ^{:go/pos {:name-pos [438 4]}} items ^{:go/pos {:name-pos [438 11]}} num_params) (values ^{:go/pos {:dot [438 25] :name-pos [438 26]}} (.-Items ^{:go/pos {:name-pos [438 24]}} l) ^{:go/pos {:lparen [438 36] :rparen [438 44]}} (^{:go/pos {:name-pos [438 33]}} len ^{:go/pos {:dot [438 38] :name-pos [438 39]}} (.-Items ^{:go/pos {:name-pos [438 37]}} l))))
+
+            (let [^{:go/pos {:tok-pos [440 11]}} (values ^{:go/pos {:name-pos [440 4]}} n ^{:go/pos {:name-pos [440 7]}} err) ^{:go/pos {:lparen [440 17] :rparen [440 28]}} (^{:go/pos {:name-pos [440 14]}} Len ^{:go/pos {:name-pos [440 18]}} parameters)]
+              ^{:go/pos {:if [441 4] :lbrace [441 18] :rbrace [443 4]}} (when ^{:go/apos {2 [441 14]} :go/pos {:op-pos [441 11]}} (!= ^{:go/pos {:name-pos [441 7]}} err nil)
+                ^{:go/pos {:return [442 5]}} (return ^{:go/pos {:name-pos [442 12]}} err))
+
+              ^{:go/pos {:tok-pos [444 15]}} (set! ^{:go/pos {:name-pos [444 4]}} num_params ^{:go/pos {:name-pos [444 17]}} n))))
+
+        ^{:go/pos {:if [446 3] :lbrace [446 43] :rbrace [449 3]}} (when ^{:go/pos {:op-pos [446 17]}} (!= ^{:go/pos {:name-pos [446 6]}} num_params ^{:go/pos {:lparen [446 23] :rparen [446 41]}} (conv ^{:go/pos {:name-pos [446 20]}} int ^{:go/pos {:name-pos [446 24]}} num_params_needed))
+          ^{:go/pos {:return [447 4]}} (return ^{:go/apos {2 [447 39]} :go/pos {:lparen [447 17] :rparen [448 34]}} (^{:go/pos {:name-pos [447 11]}} Raisef ^{:go/pos {:dot [447 20] :name-pos [447 21]}} (.-ProgrammingError ^{:go/pos {:name-pos [447 18]}} st) "Incorrect number of bindings supplied. The current statement uses %d, and there are %d supplied."
+              ^{:go/pos {:name-pos [448 5]}} num_params_needed ^{:go/pos {:name-pos [448 24]}} num_params)))
+
+        ^{:go/pos {:for [450 3] :lbrace [450 35] :rbrace [474 3]}} (for ^{:go/apos {1 [450 12]}} [^{:go/pos {:name-pos [450 7] :tok-pos [450 9]}} i 0] ^{:go/pos {:op-pos [450 17]}} (< ^{:go/pos {:name-pos [450 15]}} i ^{:go/pos {:name-pos [450 19]}} num_params) ^{:go/pos {:tok-pos [450 32]}} (inc! ^{:go/pos {:name-pos [450 31]}} i)
+          (let [^{:go/pos {:name-pos [451 4] :tok-pos [451 9]}} name ^{:go/pos {:lparen [451 18] :rparen [451 82]}} (conv ^{:go/pos {:name-pos [451 12]}} uint64 ^{:go/apos {1 [451 24]} :go/pos {:lparen [451 23] :rparen [451 81]}} (^{:go/pos {:name-pos [451 19]}} call "sqlite3_bind_parameter_name" ^{:go/pos {:lparen [451 60] :rparen [451 68]}} (conv ^{:go/pos {:name-pos [451 55]}} int64 ^{:go/pos {:dot [451 65] :name-pos [451 66]}} (.-st ^{:go/pos {:name-pos [451 61]}} self)) ^{:go/pos {:lparen [451 76] :rparen [451 80]}} (conv ^{:go/pos {:name-pos [451 71]}} int64 ^{:go/apos {2 [451 79]} :go/pos {:op-pos [451 78]}} (+ ^{:go/pos {:name-pos [451 77]}} i 1))))]
+            ^{:go/pos {:if [452 4] :lbrace [452 45] :rbrace [455 4]}} (when ^{:go/pos {:op-pos [452 17]}} (and ^{:go/apos {2 [452 15]} :go/pos {:op-pos [452 12]}} (!= ^{:go/pos {:name-pos [452 7]}} name 0) ^{:go/apos {2 [452 41]} :go/pos {:op-pos [452 38]}} (!= ^{:go/pos {:dot [452 25] :lparen [452 31] :name-pos [452 26] :rparen [452 36]}} (.Load8 ^{:go/pos {:dot [452 23] :name-pos [452 24]}} (.-M ^{:go/pos {:name-pos [452 20]}} lib) ^{:go/pos {:name-pos [452 32]}} name) \?))
+              ^{:go/pos {:return [453 5]}} (return ^{:go/apos {2 [453 40]} :go/pos {:lparen [453 18] :rparen [454 22]}} (^{:go/pos {:name-pos [453 12]}} Raisef ^{:go/pos {:dot [453 21] :name-pos [453 22]}} (.-ProgrammingError ^{:go/pos {:name-pos [453 19]}} st) "Binding %d ('%s') is a named parameter, but you supplied a sequence which requires nameless (qmark) placeholders."
+                  ^{:go/apos {2 [454 8]} :go/pos {:op-pos [454 7]}} (+ ^{:go/pos {:name-pos [454 6]}} i 1) ^{:go/pos {:lparen [454 16] :rparen [454 21]}} (^{:go/pos {:name-pos [454 11]}} gostr ^{:go/pos {:name-pos [454 17]}} name))))
+
+            (let [^{:tag ^{:go/pos {:name-pos [456 22]}} Object :go/pos {:name-pos [456 8] :tok-pos [456 4]}} current_param (zero ^{:go/pos {:name-pos [456 22]}} Object)]
+              ^{:go/pos {:if [457 4] :lbrace [457 39] :rbrace [463 4]}} (if [^{:go/pos {:tok-pos [457 13]}} (values ^{:go/pos {:name-pos [457 7]}} l ^{:go/pos {:name-pos [457 10]}} ok) ^{:go/pos {:dot [457 26] :lparen [457 27] :rparen [457 33]}} (assert ^{:go/pos {:star [457 28]}} (* ^{:go/pos {:name-pos [457 29]}} List) ^{:go/pos {:name-pos [457 16]}} parameters)] ^{:go/pos {:name-pos [457 36]}} ok ^{:go/pos {:lbrace [457 39] :rbrace [463 4]}} (do
+                  ;; PyList_GetItemRef: the list as it is now (an adapter may mutate it)
+                  ^{:go/pos {:if [459 5] :lbrace [459 26] :rbrace [461 5]}} (when ^{:go/pos {:op-pos [459 10]}} (>= ^{:go/pos {:name-pos [459 8]}} i ^{:go/pos {:lparen [459 16] :rparen [459 24]}} (^{:go/pos {:name-pos [459 13]}} len ^{:go/pos {:dot [459 18] :name-pos [459 19]}} (.-Items ^{:go/pos {:name-pos [459 17]}} l)))
+                    ^{:go/pos {:return [460 6]}} (return ^{:go/apos {2 [460 35]} :go/pos {:lparen [460 18] :rparen [460 60]}} (^{:go/pos {:name-pos [460 13]}} Raise ^{:go/pos {:name-pos [460 19]}} IndexErrorType "list index out of range")))
+
+                  ^{:go/pos {:tok-pos [462 19]}} (set! ^{:go/pos {:name-pos [462 5]}} current_param ^{:go/pos {:lbrack [462 28] :rbrack [462 30]}} (aget ^{:go/pos {:dot [462 22] :name-pos [462 23]}} (.-Items ^{:go/pos {:name-pos [462 21]}} l) ^{:go/pos {:name-pos [462 29]}} i)))
+                ^{:go/pos {:else-lbrace [465 11] :else-rbrace [470 4] :if [463 11] :lbrace [463 27] :rbrace [465 4]}} (if ^{:go/apos {2 [463 23]} :go/pos {:op-pos [463 20]}} (!= ^{:go/pos {:name-pos [463 14]}} items nil)
+                  ^{:go/pos {:tok-pos [464 19]}} (set! ^{:go/pos {:name-pos [464 5]}} current_param ^{:go/pos {:lbrack [464 26] :rbrack [464 28]}} (aget ^{:go/pos {:name-pos [464 21]}} items ^{:go/pos {:name-pos [464 27]}} i))
+
+                  (let [^{:tag ^{:go/pos {:name-pos [466 13]}} error :go/pos {:name-pos [466 9] :tok-pos [466 5]}} err (zero ^{:go/pos {:name-pos [466 13]}} error)]
+                    ^{:go/pos {:if [467 5] :lbrace [467 79] :rbrace [469 5]}} (when [^{:go/pos {:tok-pos [467 27]}} (set! (values ^{:go/pos {:name-pos [467 8]}} current_param ^{:go/pos {:name-pos [467 23]}} err) ^{:go/pos {:lparen [467 36] :rparen [467 65]}} (^{:go/pos {:name-pos [467 29]}} GetItem ^{:go/pos {:name-pos [467 37]}} parameters ^{:go/pos {:lparen [467 55] :rparen [467 64]}} (^{:go/pos {:name-pos [467 49]}} NewInt ^{:go/pos {:lparen [467 61] :rparen [467 63]}} (conv ^{:go/pos {:name-pos [467 56]}} int64 ^{:go/pos {:name-pos [467 62]}} i))))] ^{:go/apos {2 [467 75]} :go/pos {:op-pos [467 72]}} (!= ^{:go/pos {:name-pos [467 68]}} err nil)
+                      ^{:go/pos {:return [468 6]}} (return ^{:go/pos {:name-pos [468 13]}} err)))))
+
+
+              ^{:go/pos {:if [471 4] :lbrace [471 61] :rbrace [473 4]}} (when [^{:go/pos {:name-pos [471 7] :tok-pos [471 11]}} err ^{:go/pos {:lparen [471 21] :rparen [471 47]}} (^{:go/pos {:name-pos [471 14]}} bindOne ^{:go/pos {:lparen [471 27] :rparen [471 31]}} (conv ^{:go/pos {:name-pos [471 22]}} int32 ^{:go/apos {2 [471 30]} :go/pos {:op-pos [471 29]}} (+ ^{:go/pos {:name-pos [471 28]}} i 1)) ^{:go/pos {:name-pos [471 34]}} current_param)] ^{:go/apos {2 [471 57]} :go/pos {:op-pos [471 54]}} (!= ^{:go/pos {:name-pos [471 50]}} err nil)
+                ^{:go/pos {:return [472 5]}} (return ^{:go/pos {:name-pos [472 12]}} err))))))
+
+
+      ^{:go/pos {:else-lbrace [495 9] :else-rbrace [497 2] :if [475 9] :lbrace [475 47] :rbrace [495 2]}} (if [^{:go/pos {:tok-pos [475 18]}} (values ^{:go/pos {:name-pos [475 12]}} d ^{:go/pos {:name-pos [475 15]}} ok) ^{:go/pos {:lparen [475 30] :rparen [475 41]}} (^{:go/pos {:name-pos [475 21]}} ExtAsDict ^{:go/pos {:name-pos [475 31]}} parameters)] ^{:go/pos {:name-pos [475 44]}} ok ^{:go/pos {:lbrace [475 47] :rbrace [495 2]}} (do
+          ^{:go/pos {:tok-pos [476 5]}} (set! ^{:go/pos {:name-pos [476 3]}} _ ^{:go/pos {:name-pos [476 7]}} d)
+          ;; /* parameters passed as dictionary */
+          ^{:go/pos {:for [478 3] :lbrace [478 50] :rbrace [494 3]}} (for [^{:go/pos {:name-pos [478 7] :tok-pos [478 9]}} i ^{:go/apos {2 [478 18]} :go/pos {:lparen [478 17] :rparen [478 19]}} (conv ^{:go/pos {:name-pos [478 12]}} int32 1)] ^{:go/pos {:op-pos [478 24]}} (<= ^{:go/pos {:name-pos [478 22]}} i ^{:go/pos {:name-pos [478 27]}} num_params_needed) ^{:go/pos {:tok-pos [478 47]}} (inc! ^{:go/pos {:name-pos [478 46]}} i)
+            (let [^{:go/pos {:name-pos [479 4] :tok-pos [479 7]}} np ^{:go/pos {:lparen [479 16] :rparen [479 78]}} (conv ^{:go/pos {:name-pos [479 10]}} uint64 ^{:go/apos {1 [479 22]} :go/pos {:lparen [479 21] :rparen [479 77]}} (^{:go/pos {:name-pos [479 17]}} call "sqlite3_bind_parameter_name" ^{:go/pos {:lparen [479 58] :rparen [479 66]}} (conv ^{:go/pos {:name-pos [479 53]}} int64 ^{:go/pos {:dot [479 63] :name-pos [479 64]}} (.-st ^{:go/pos {:name-pos [479 59]}} self)) ^{:go/pos {:lparen [479 74] :rparen [479 76]}} (conv ^{:go/pos {:name-pos [479 69]}} int64 ^{:go/pos {:name-pos [479 75]}} i)))]
+              ^{:go/pos {:if [480 4] :lbrace [480 15] :rbrace [482 4]}} (when ^{:go/apos {2 [480 13]} :go/pos {:op-pos [480 10]}} (== ^{:go/pos {:name-pos [480 7]}} np 0)
+                ^{:go/pos {:return [481 5]}} (return ^{:go/apos {2 [481 40]} :go/pos {:lparen [481 18] :rparen [481 122]}} (^{:go/pos {:name-pos [481 12]}} Raisef ^{:go/pos {:dot [481 21] :name-pos [481 22]}} (.-ProgrammingError ^{:go/pos {:name-pos [481 19]}} st) "Binding %d has no name, but you supplied a dictionary (which has only names)." ^{:go/pos {:name-pos [481 121]}} i)))
+
+              (let [^{:go/pos {:name-pos [483 4] :tok-pos [483 17]}} binding_name ^{:go/apos {2 [483 30]} :go/pos {:lbrack [483 29] :rbrack [483 32]}} (subslice ^{:go/pos {:lparen [483 25] :rparen [483 28]}} (^{:go/pos {:name-pos [483 20]}} gostr ^{:go/pos {:name-pos [483 26]}} np) 1) ; /* skip first char (the colon) */
+                  ^{:go/pos {:tok-pos [484 23]}} (values ^{:go/pos {:name-pos [484 4]}} current_param ^{:go/pos {:name-pos [484 19]}} err) ^{:go/pos {:lparen [484 33] :rparen [484 66]}} (^{:go/pos {:name-pos [484 26]}} GetItem ^{:go/pos {:name-pos [484 34]}} parameters ^{:go/pos {:lparen [484 52] :rparen [484 65]}} (^{:go/pos {:name-pos [484 46]}} NewStr ^{:go/pos {:name-pos [484 53]}} binding_name))]
+                ^{:go/pos {:if [485 4] :lbrace [485 18] :rbrace [490 4]}} (when ^{:go/apos {2 [485 14]} :go/pos {:op-pos [485 11]}} (!= ^{:go/pos {:name-pos [485 7]}} err nil)
+                  ^{:go/pos {:if [486 5] :lbrace [486 33] :rbrace [488 5]}} (when ^{:go/pos {:lparen [486 13] :rparen [486 31]}} (^{:go/pos {:name-pos [486 8]}} isErr ^{:go/pos {:name-pos [486 14]}} err ^{:go/pos {:name-pos [486 19]}} KeyErrorType)
+                    ^{:go/pos {:return [487 6]}} (return ^{:go/apos {2 [487 41]} :go/pos {:lparen [487 19] :rparen [487 110]}} (^{:go/pos {:name-pos [487 13]}} Raisef ^{:go/pos {:dot [487 22] :name-pos [487 23]}} (.-ProgrammingError ^{:go/pos {:name-pos [487 20]}} st) "You did not supply a value for binding parameter :%s." ^{:go/pos {:name-pos [487 98]}} binding_name)))
+
+                  ^{:go/pos {:return [489 5]}} (return ^{:go/pos {:name-pos [489 12]}} err))
+
+                ^{:go/pos {:if [491 4] :lbrace [491 52] :rbrace [493 4]}} (when [^{:go/pos {:name-pos [491 7] :tok-pos [491 11]}} err ^{:go/pos {:lparen [491 21] :rparen [491 38]}} (^{:go/pos {:name-pos [491 14]}} bindOne ^{:go/pos {:name-pos [491 22]}} i ^{:go/pos {:name-pos [491 25]}} current_param)] ^{:go/apos {2 [491 48]} :go/pos {:op-pos [491 45]}} (!= ^{:go/pos {:name-pos [491 41]}} err nil)
+                  ^{:go/pos {:return [492 5]}} (return ^{:go/pos {:name-pos [492 12]}} err))))))
+
+
+
+        ^{:go/pos {:return [496 3]}} (return ^{:go/apos {2 [496 37]} :go/pos {:lparen [496 15] :rparen [496 73]}} (^{:go/pos {:name-pos [496 10]}} Raise ^{:go/pos {:dot [496 18] :name-pos [496 19]}} (.-ProgrammingError ^{:go/pos {:name-pos [496 16]}} st) "parameters are of unsupported type"))))
+
+    nil))
+
+
+
+^{:go/pos {:doc [501 1] :func [502 1] :lbrace [502 33] :rbrace [516 1]}} (go/func ^{:go/pos {:name-pos [502 6]}} Len "Len is len(o).\n" ^{:go/pos {:closing [502 18] :opening [502 9]}} [^{:tag ^{:go/pos {:name-pos [502 12]}} Object :go/pos {:name-pos [502 10]}} o] :results ^{:go/pos {:closing [502 31] :opening [502 20]}} [^{:go/pos {:name-pos [502 21]}} int ^{:go/pos {:name-pos [502 26]}} error]
+  ^{:go/pos {:if [503 2] :lbrace [503 39] :rbrace [505 2]}} (when [^{:go/pos {:name-pos [503 5] :tok-pos [503 7]}} f ^{:go/pos {:dot [503 24] :name-pos [503 25]}} (.-Len ^{:go/pos {:dot [503 18] :name-pos [503 19]}} (.-Slots ^{:go/pos {:dot [503 11] :lparen [503 16] :name-pos [503 12] :rparen [503 17]}} (.Type ^{:go/pos {:name-pos [503 10]}} o)))] ^{:go/apos {2 [503 35]} :go/pos {:op-pos [503 32]}} (!= ^{:go/pos {:name-pos [503 30]}} f nil)
+    ^{:go/pos {:return [504 3]}} (return ^{:go/pos {:lparen [504 11] :rparen [504 13]}} (^{:go/pos {:name-pos [504 10]}} f ^{:go/pos {:name-pos [504 12]}} o)))
+
+  (let [^{:go/pos {:tok-pos [506 9]}} (values ^{:go/pos {:name-pos [506 2]}} m ^{:go/pos {:name-pos [506 5]}} err) ^{:go/pos {:lparen [506 19] :rparen [506 40]}} (^{:go/pos {:name-pos [506 12]}} GetAttr ^{:go/pos {:name-pos [506 20]}} o ^{:go/apos {1 [506 30]} :go/pos {:lparen [506 29] :rparen [506 39]}} (^{:go/pos {:name-pos [506 23]}} NewStr "__len__"))]
+    ^{:go/pos {:if [507 2] :lbrace [507 16] :rbrace [509 2]}} (when ^{:go/apos {2 [507 12]} :go/pos {:op-pos [507 9]}} (!= ^{:go/pos {:name-pos [507 5]}} err nil)
+      ^{:go/apos {1 [508 10]} :go/pos {:return [508 3]}} (return 0 ^{:go/apos {2 [508 35]} :go/pos {:lparen [508 19] :rparen [508 82]}} (^{:go/pos {:name-pos [508 13]}} Raisef ^{:go/pos {:name-pos [508 20]}} TypeErrorType "object of type '%s' has no len()" ^{:go/pos {:lparen [508 79] :rparen [508 81]}} (^{:go/pos {:name-pos [508 71]}} typeName ^{:go/pos {:name-pos [508 80]}} o))))
+
+    (let [^{:go/pos {:tok-pos [510 9]}} (values ^{:go/pos {:name-pos [510 2]}} r ^:assign ^{:go/pos {:name-pos [510 5]}} err) ^{:go/apos {2 [510 20] 3 [510 25]} :go/pos {:lparen [510 16] :rparen [510 28]}} (^{:go/pos {:name-pos [510 12]}} Call ^{:go/pos {:name-pos [510 17]}} m nil nil)]
+      ^{:go/pos {:if [511 2] :lbrace [511 16] :rbrace [513 2]}} (when ^{:go/apos {2 [511 12]} :go/pos {:op-pos [511 9]}} (!= ^{:go/pos {:name-pos [511 5]}} err nil)
+        ^{:go/apos {1 [512 10]} :go/pos {:return [512 3]}} (return 0 ^{:go/pos {:name-pos [512 13]}} err))
+
+      (let [^{:go/pos {:tok-pos [514 9]}} (values ^{:go/pos {:name-pos [514 2]}} v ^:assign ^{:go/pos {:name-pos [514 5]}} err) ^{:go/apos {2 [514 23]} :go/pos {:lparen [514 19] :rparen [514 26]}} (^{:go/pos {:name-pos [514 12]}} asSsize ^{:go/pos {:name-pos [514 20]}} r nil)]
+        ^{:go/pos {:return [515 2]}} (return ^{:go/pos {:lparen [515 12] :rparen [515 14]}} (conv ^{:go/pos {:name-pos [515 9]}} int ^{:go/pos {:name-pos [515 13]}} v) ^{:go/pos {:name-pos [515 17]}} err)))))
+
+
+^{:go/pos {:func [518 1] :lbrace [518 133] :rbrace [539 1]}} (go/func ^{:go/pos {:name-pos [518 6]}} _pysqlite_query_execute ^{:go/pos {:closing [518 115] :opening [518 29]}} [^{:tag ^{:go/pos {:star [518 35]}} (* ^{:go/pos {:name-pos [518 36]}} Cursor) :go/pos {:name-pos [518 30]}} self ^{:tag ^{:go/pos {:name-pos [518 52]}} Object :go/pos {:name-pos [518 44]}} selfObj ^{:tag ^{:go/pos {:name-pos [518 69]}} bool :go/pos {:name-pos [518 60]}} multiple ^{:tag ^{:go/pos {:name-pos [518 85]}} Object :go/pos {:name-pos [518 75]}} operation ^{:tag ^{:go/pos {:name-pos [518 109]}} Object :go/pos {:name-pos [518 93]}} second_argument] :results ^{:go/pos {:closing [518 131] :opening [518 117]}} [^{:go/pos {:name-pos [518 118]}} Object ^{:go/pos {:name-pos [518 126]}} error]
+  ^{:go/pos {:if [519 2] :lbrace [519 43] :rbrace [521 2]}} (when [^{:go/pos {:name-pos [519 5] :tok-pos [519 9]}} err ^{:go/pos {:lparen [519 24] :rparen [519 29]}} (^{:go/pos {:name-pos [519 12]}} check_cursor ^{:go/pos {:name-pos [519 25]}} self)] ^{:go/apos {2 [519 39]} :go/pos {:op-pos [519 36]}} (!= ^{:go/pos {:name-pos [519 32]}} err nil)
+    ^{:go/apos {1 [520 10]} :go/pos {:return [520 3]}} (return nil ^{:go/pos {:name-pos [520 15]}} err))
+
+  (let [^{:go/pos {:name-pos [522 2] :tok-pos [522 6]}} err ^{:go/pos {:lparen [522 22] :rparen [522 65]}} (^{:go/pos {:name-pos [522 9]}} query_execute ^{:go/pos {:name-pos [522 23]}} self ^{:go/pos {:name-pos [522 29]}} multiple ^{:go/pos {:name-pos [522 39]}} operation ^{:go/pos {:name-pos [522 50]}} second_argument)]
+    ^{:go/apos {2 [523 16]} :go/pos {:tok-pos [523 14]}} (set! ^{:go/pos {:dot [523 6] :name-pos [523 7]}} (.-locked ^{:go/pos {:name-pos [523 2]}} self) false)
+    ^{:go/pos {:if [524 2] :lbrace [524 16] :rbrace [526 2]}} (when ^{:go/apos {2 [524 12]} :go/pos {:op-pos [524 9]}} (== ^{:go/pos {:name-pos [524 5]}} err nil)
+      ^{:go/pos {:tok-pos [525 7]}} (set! ^{:go/pos {:name-pos [525 3]}} err ^{:go/pos {:lparen [525 20] :rparen [525 21]}} (^{:go/pos {:name-pos [525 9]}} takePending)))
+
+    ^{:go/pos {:if [527 2] :lbrace [527 16] :rbrace [534 2]}} (when ^{:go/apos {2 [527 12]} :go/pos {:op-pos [527 9]}} (!= ^{:go/pos {:name-pos [527 5]}} err nil)
+      ^{:go/pos {:if [528 3] :lbrace [528 28] :rbrace [531 3]}} (when ^{:go/apos {2 [528 24]} :go/pos {:op-pos [528 21]}} (!= ^{:go/pos {:dot [528 10] :name-pos [528 11]}} (.-statement ^{:go/pos {:name-pos [528 6]}} self) nil)
+        ^{:go/pos {:lparen [529 14] :rparen [529 29]}} (^{:go/pos {:name-pos [529 4]}} stmt_reset ^{:go/pos {:dot [529 19] :name-pos [529 20]}} (.-statement ^{:go/pos {:name-pos [529 15]}} self))
+        ^{:go/apos {2 [530 21]} :go/pos {:tok-pos [530 19]}} (set! ^{:go/pos {:dot [530 8] :name-pos [530 9]}} (.-statement ^{:go/pos {:name-pos [530 4]}} self) nil))
+
+      ^{:go/apos {2 [532 19]} :go/pos {:tok-pos [532 17]}} (set! ^{:go/pos {:dot [532 7] :name-pos [532 8]}} (.-rowcount ^{:go/pos {:name-pos [532 3]}} self) -1)
+      ^{:go/apos {1 [533 10]} :go/pos {:return [533 3]}} (return nil ^{:go/pos {:name-pos [533 15]}} err))
+
+    ^{:go/pos {:if [535 2] :lbrace [535 88] :rbrace [537 2]}} (when ^{:go/pos {:op-pos [535 27]}} (and ^{:go/apos {2 [535 23]} :go/pos {:op-pos [535 20]}} (!= ^{:go/pos {:dot [535 9] :name-pos [535 10]}} (.-statement ^{:go/pos {:name-pos [535 5]}} self) nil) ^{:go/apos {2 [535 86]} :go/pos {:op-pos [535 83]}} (== ^{:go/apos {1 [535 36]} :go/pos {:lparen [535 35] :rparen [535 81]}} (^{:go/pos {:name-pos [535 30]}} calli "sqlite3_stmt_busy" ^{:go/pos {:lparen [535 62] :rparen [535 80]}} (conv ^{:go/pos {:name-pos [535 57]}} int64 ^{:go/pos {:dot [535 77] :name-pos [535 78]}} (.-st ^{:go/pos {:dot [535 67] :name-pos [535 68]}} (.-statement ^{:go/pos {:name-pos [535 63]}} self)))) 0))
+      ^{:go/apos {2 [536 20]} :go/pos {:tok-pos [536 18]}} (set! ^{:go/pos {:dot [536 7] :name-pos [536 8]}} (.-statement ^{:go/pos {:name-pos [536 3]}} self) nil))
+
+    ^{:go/apos {2 [538 18]} :go/pos {:return [538 2]}} (return ^{:go/pos {:name-pos [538 9]}} selfObj nil)))
+
+
+^{:go/pos {:func [541 1] :lbrace [541 97] :rbrace [662 1] :return [661 2]}} (go/func ^{:go/pos {:name-pos [541 6]}} query_execute ^{:tag ^{:go/pos {:name-pos [541 91]}} error :go/pos {:closing [541 89] :opening [541 19]}} [^{:tag ^{:go/pos {:star [541 25]}} (* ^{:go/pos {:name-pos [541 26]}} Cursor) :go/pos {:name-pos [541 20]}} self ^{:tag ^{:go/pos {:name-pos [541 43]}} bool :go/pos {:name-pos [541 34]}} multiple ^{:tag ^{:go/pos {:name-pos [541 59]}} Object :go/pos {:name-pos [541 49]}} operation ^{:tag ^{:go/pos {:name-pos [541 83]}} Object :go/pos {:name-pos [541 67]}} second_argument]
+  ^{:go/apos {2 [542 16]} :go/pos {:tok-pos [542 14]}} (set! ^{:go/pos {:dot [542 6] :name-pos [542 7]}} (.-locked ^{:go/pos {:name-pos [542 2]}} self) true)
+  (let [^{:tag ^{:go/pos {:name-pos [543 22]}} Object :go/pos {:name-pos [543 6] :tok-pos [543 2]}} parameters_iter (zero ^{:go/pos {:name-pos [543 22]}} Object)
+      ^{:tag ^{:go/pos {:name-pos [544 10]}} error :go/pos {:name-pos [544 6] :tok-pos [544 2]}} err (zero ^{:go/pos {:name-pos [544 10]}} error)]
+    ^{:go/pos {:else-lbrace [550 9] :else-rbrace [555 2] :if [545 2] :lbrace [545 14] :rbrace [550 2]}} (if ^{:go/pos {:name-pos [545 5]}} multiple
+      ;; /* sequence or iterator */
+      ^{:go/pos {:if [547 3] :lbrace [547 66] :rbrace [549 3]}} (when [^{:go/pos {:tok-pos [547 27]}} (set! (values ^{:go/pos {:name-pos [547 6]}} parameters_iter ^{:go/pos {:name-pos [547 23]}} err) ^{:go/pos {:lparen [547 36] :rparen [547 52]}} (^{:go/pos {:name-pos [547 29]}} GetIter ^{:go/pos {:name-pos [547 37]}} second_argument))] ^{:go/apos {2 [547 62]} :go/pos {:op-pos [547 59]}} (!= ^{:go/pos {:name-pos [547 55]}} err nil)
+        ^{:go/pos {:return [548 4]}} (return ^{:go/pos {:name-pos [548 11]}} err))
+
+      ^{:go/pos {:lbrace [550 9] :rbrace [555 2]}} (do
+        ^{:go/pos {:if [551 3] :lbrace [551 29] :rbrace [553 3]}} (when ^{:go/apos {2 [551 25]} :go/pos {:op-pos [551 22]}} (== ^{:go/pos {:name-pos [551 6]}} second_argument nil)
+          ^{:go/pos {:tok-pos [552 20]}} (set! ^{:go/pos {:name-pos [552 4]}} second_argument ^{:go/pos {:lparen [552 30] :rparen [552 31]}} (^{:go/pos {:name-pos [552 22]}} NewTuple)))
+
+        ^{:go/pos {:tok-pos [554 22]}} (set! (values ^{:go/pos {:name-pos [554 3]}} parameters_iter ^{:go/pos {:name-pos [554 20]}} _) ^{:go/pos {:lparen [554 31] :rparen [554 56]}} (^{:go/pos {:name-pos [554 24]}} GetIter ^{:go/pos {:lparen [554 39] :rparen [554 55]}} (^{:go/pos {:name-pos [554 32]}} NewList ^{:go/pos {:name-pos [554 40]}} second_argument)))))
+
+
+    ;; /* reset description */
+    ^{:go/pos {:tok-pos [558 19]}} (set! ^{:go/pos {:dot [558 6] :name-pos [558 7]}} (.-description ^{:go/pos {:name-pos [558 2]}} self) ^{:go/pos {:name-pos [558 21]}} None)
+
+    ^{:go/pos {:if [560 2] :lbrace [560 27] :rbrace [563 2]}} (when ^{:go/apos {2 [560 23]} :go/pos {:op-pos [560 20]}} (!= ^{:go/pos {:dot [560 9] :name-pos [560 10]}} (.-statement ^{:go/pos {:name-pos [560 5]}} self) nil)
+      ;; Reset pending statements on this cursor.
+      ^{:go/pos {:lparen [562 13] :rparen [562 28]}} (^{:go/pos {:name-pos [562 3]}} stmt_reset ^{:go/pos {:dot [562 18] :name-pos [562 19]}} (.-statement ^{:go/pos {:name-pos [562 14]}} self)))
+
+
+    (let [^{:go/pos {:tok-pos [565 12]}} (values ^{:go/pos {:name-pos [565 2]}} stmt ^:assign ^{:go/pos {:name-pos [565 8]}} err) ^{:go/pos {:lparen [565 39] :rparen [565 55]}} (^{:go/pos {:name-pos [565 15]}} get_statement_from_cache ^{:go/pos {:name-pos [565 40]}} self ^{:go/pos {:name-pos [565 46]}} operation)]
+      ^{:go/pos {:tok-pos [566 17]}} (set! ^{:go/pos {:dot [566 6] :name-pos [566 7]}} (.-statement ^{:go/pos {:name-pos [566 2]}} self) ^{:go/pos {:name-pos [566 19]}} stmt)
+      ^{:go/pos {:if [567 2] :lbrace [567 16] :rbrace [569 2]}} (when ^{:go/apos {2 [567 12]} :go/pos {:op-pos [567 9]}} (!= ^{:go/pos {:name-pos [567 5]}} err nil)
+        ^{:go/pos {:return [568 3]}} (return ^{:go/pos {:name-pos [568 10]}} err))
+
+
+      ^{:go/apos {9 [661 9]}} (let [^{:go/pos {:name-pos [571 2] :tok-pos [571 5]}} st ^{:go/pos {:dot [571 23] :name-pos [571 24]}} (.-state ^{:go/pos {:dot [571 12] :name-pos [571 13]}} (.-connection ^{:go/pos {:name-pos [571 8]}} self))]
+        ^{:go/pos {:if [572 2] :lbrace [572 79] :rbrace [574 2]}} (when ^{:go/pos {:op-pos [572 14]}} (and ^{:go/pos {:name-pos [572 5]}} multiple ^{:go/apos {2 [572 77]} :go/pos {:op-pos [572 74]}} (!= ^{:go/apos {1 [572 23]} :go/pos {:lparen [572 22] :rparen [572 72]}} (^{:go/pos {:name-pos [572 17]}} calli "sqlite3_stmt_readonly" ^{:go/pos {:lparen [572 53] :rparen [572 71]}} (conv ^{:go/pos {:name-pos [572 48]}} int64 ^{:go/pos {:dot [572 68] :name-pos [572 69]}} (.-st ^{:go/pos {:dot [572 58] :name-pos [572 59]}} (.-statement ^{:go/pos {:name-pos [572 54]}} self)))) 0))
+          ^{:go/pos {:return [573 3]}} (return ^{:go/apos {2 [573 37]} :go/pos {:lparen [573 15] :rparen [573 85]}} (^{:go/pos {:name-pos [573 10]}} Raise ^{:go/pos {:dot [573 18] :name-pos [573 19]}} (.-ProgrammingError ^{:go/pos {:name-pos [573 16]}} st) "executemany() can only execute DML statements.")))
+
+
+        ^{:go/pos {:if [576 2] :lbrace [576 63] :rbrace [581 2]}} (when ^{:go/apos {2 [576 61]} :go/pos {:op-pos [576 58]}} (!= ^{:go/apos {1 [576 11]} :go/pos {:lparen [576 10] :rparen [576 56]}} (^{:go/pos {:name-pos [576 5]}} calli "sqlite3_stmt_busy" ^{:go/pos {:lparen [576 37] :rparen [576 55]}} (conv ^{:go/pos {:name-pos [576 32]}} int64 ^{:go/pos {:dot [576 52] :name-pos [576 53]}} (.-st ^{:go/pos {:dot [576 42] :name-pos [576 43]}} (.-statement ^{:go/pos {:name-pos [576 38]}} self)))) 0)
+          ^{:go/pos {:tok-pos [577 23]}} (set! (values ^{:go/pos {:dot [577 7] :name-pos [577 8]}} (.-statement ^{:go/pos {:name-pos [577 3]}} self) ^{:go/pos {:name-pos [577 19]}} err) ^{:go/pos {:lparen [577 50] :rparen [577 77]}} (^{:go/pos {:name-pos [577 25]}} pysqlite_statement_create ^{:go/pos {:dot [577 55] :name-pos [577 56]}} (.-connection ^{:go/pos {:name-pos [577 51]}} self) ^{:go/pos {:name-pos [577 68]}} operation))
+          ^{:go/pos {:if [578 3] :lbrace [578 17] :rbrace [580 3]}} (when ^{:go/apos {2 [578 13]} :go/pos {:op-pos [578 10]}} (!= ^{:go/pos {:name-pos [578 6]}} err nil)
+            ^{:go/pos {:return [579 4]}} (return ^{:go/pos {:name-pos [579 11]}} err)))
+
+
+
+        ^{:go/pos {:lparen [583 12] :rparen [583 27]}} (^{:go/pos {:name-pos [583 2]}} stmt_reset ^{:go/pos {:dot [583 17] :name-pos [583 18]}} (.-statement ^{:go/pos {:name-pos [583 13]}} self))
+        ^{:go/pos {:else-lbrace [586 9] :else-rbrace [588 2] :if [584 2] :lbrace [584 27] :rbrace [586 2]}} (if ^{:go/pos {:dot [584 19] :name-pos [584 20]}} (.-is_dml ^{:go/pos {:dot [584 9] :name-pos [584 10]}} (.-statement ^{:go/pos {:name-pos [584 5]}} self))
+          ^{:go/apos {2 [585 19]} :go/pos {:tok-pos [585 17]}} (set! ^{:go/pos {:dot [585 7] :name-pos [585 8]}} (.-rowcount ^{:go/pos {:name-pos [585 3]}} self) 0)
+
+          ^{:go/apos {2 [587 19]} :go/pos {:tok-pos [587 17]}} (set! ^{:go/pos {:dot [587 7] :name-pos [587 8]}} (.-rowcount ^{:go/pos {:name-pos [587 3]}} self) -1))
+
+
+        ;; /* We start a transaction implicitly before a DML statement. SELECT is the only exception. See #9924. */
+        ^{:go/pos {:if [591 2] :lbrace [592 92] :rbrace [596 2]}} (when ^{:go/ops [[591 53] [591 92] [592 25]] :go/pos {:op-pos [592 25]}} (and ^{:go/pos {:op-pos [591 32]}} (== ^{:go/pos {:dot [591 20] :name-pos [591 21]}} (.-autocommit ^{:go/pos {:dot [591 9] :name-pos [591 10]}} (.-connection ^{:go/pos {:name-pos [591 5]}} self)) ^{:go/pos {:name-pos [591 35]}} AUTOCOMMIT_LEGACY) ^{:go/pos {:dot [591 71] :name-pos [591 72]}} (.-has_isolation_level ^{:go/pos {:dot [591 60] :name-pos [591 61]}} (.-connection ^{:go/pos {:name-pos [591 56]}} self))
+            ^{:go/pos {:dot [592 17] :name-pos [592 18]}} (.-is_dml ^{:go/pos {:dot [592 7] :name-pos [592 8]}} (.-statement ^{:go/pos {:name-pos [592 3]}} self)) ^{:go/apos {2 [592 90]} :go/pos {:op-pos [592 87]}} (!= ^{:go/apos {1 [592 34]} :go/pos {:lparen [592 33] :rparen [592 85]}} (^{:go/pos {:name-pos [592 28]}} calli "sqlite3_get_autocommit" ^{:go/pos {:lparen [592 65] :rparen [592 84]}} (conv ^{:go/pos {:name-pos [592 60]}} int64 ^{:go/pos {:dot [592 81] :name-pos [592 82]}} (.-db ^{:go/pos {:dot [592 70] :name-pos [592 71]}} (.-connection ^{:go/pos {:name-pos [592 66]}} self)))) 0))
+          ^{:go/pos {:if [593 3] :lbrace [593 60] :rbrace [595 3]}} (when [^{:go/pos {:name-pos [593 6] :tok-pos [593 10]}} err ^{:go/pos {:lparen [593 30] :rparen [593 46]}} (^{:go/pos {:name-pos [593 13]}} begin_transaction ^{:go/pos {:dot [593 35] :name-pos [593 36]}} (.-connection ^{:go/pos {:name-pos [593 31]}} self))] ^{:go/apos {2 [593 56]} :go/pos {:op-pos [593 53]}} (!= ^{:go/pos {:name-pos [593 49]}} err nil)
+            ^{:go/pos {:return [594 4]}} (return ^{:go/pos {:name-pos [594 11]}} err)))
+
+
+
+        ^{:go/pos {:for [598 2] :lbrace [598 6] :rbrace [656 2]}} (while true
+          (let [^{:go/pos {:tok-pos [599 19]}} (values ^{:go/pos {:name-pos [599 3]}} parameters ^{:go/pos {:name-pos [599 15]}} err) ^{:go/pos {:lparen [599 26] :rparen [599 42]}} (^{:go/pos {:name-pos [599 22]}} Next ^{:go/pos {:name-pos [599 27]}} parameters_iter)]
+            ^{:go/pos {:if [600 3] :lbrace [600 17] :rbrace [602 3]}} (when ^{:go/apos {2 [600 13]} :go/pos {:op-pos [600 10]}} (!= ^{:go/pos {:name-pos [600 6]}} err nil)
+              ^{:go/pos {:return [601 4]}} (return ^{:go/pos {:name-pos [601 11]}} err))
+
+            ^{:go/pos {:if [603 3] :lbrace [603 24] :rbrace [605 3]}} (when ^{:go/apos {2 [603 20]} :go/pos {:op-pos [603 17]}} (== ^{:go/pos {:name-pos [603 6]}} parameters nil)
+              ^{:go/pos {:tok-pos [604 4]}} (break))
+
+
+            ^{:go/pos {:if [607 3] :lbrace [607 73] :rbrace [609 3]}} (when [^{:go/pos {:name-pos [607 6] :tok-pos [607 10]}} err ^{:go/pos {:lparen [607 28] :rparen [607 59]}} (^{:go/pos {:name-pos [607 13]}} bind_parameters ^{:go/pos {:name-pos [607 29]}} st ^{:go/pos {:dot [607 37] :name-pos [607 38]}} (.-statement ^{:go/pos {:name-pos [607 33]}} self) ^{:go/pos {:name-pos [607 49]}} parameters)] ^{:go/apos {2 [607 69]} :go/pos {:op-pos [607 66]}} (!= ^{:go/pos {:name-pos [607 62]}} err nil)
+              ^{:go/pos {:return [608 4]}} (return ^{:go/pos {:name-pos [608 11]}} err))
+
+
+            ;; a write's commit is SQLite's at its end, held back by another statement still stepping: CPython's dead cursors
+            ;; have reset theirs by now (queue 550)
+            ^{:go/pos {:if [613 3] :lbrace [613 68] :rbrace [615 3]}} (when ^{:go/apos {2 [613 66]} :go/pos {:op-pos [613 63]}} (== ^{:go/apos {1 [613 12]} :go/pos {:lparen [613 11] :rparen [613 61]}} (^{:go/pos {:name-pos [613 6]}} calli "sqlite3_stmt_readonly" ^{:go/pos {:lparen [613 42] :rparen [613 60]}} (conv ^{:go/pos {:name-pos [613 37]}} int64 ^{:go/pos {:dot [613 57] :name-pos [613 58]}} (.-st ^{:go/pos {:dot [613 47] :name-pos [613 48]}} (.-statement ^{:go/pos {:name-pos [613 43]}} self)))) 0)
+              ^{:go/pos {:lparen [614 22] :rparen [614 64]}} (^{:go/pos {:name-pos [614 4]}} reset_dead_cursors ^{:go/pos {:dot [614 27] :name-pos [614 28]}} (.-connection ^{:go/pos {:name-pos [614 23]}} self) ^{:go/pos {:lparen [614 45] :rparen [614 63]}} (conv ^{:go/pos {:name-pos [614 40]}} int64 ^{:go/pos {:dot [614 60] :name-pos [614 61]}} (.-st ^{:go/pos {:dot [614 50] :name-pos [614 51]}} (.-statement ^{:go/pos {:name-pos [614 46]}} self)))))
+
+            (let [^{:go/pos {:name-pos [616 3] :tok-pos [616 6]}} rc ^{:go/apos {1 [616 15]} :go/pos {:lparen [616 14] :rparen [616 55]}} (^{:go/pos {:name-pos [616 9]}} calli "sqlite3_step" ^{:go/pos {:lparen [616 36] :rparen [616 54]}} (conv ^{:go/pos {:name-pos [616 31]}} int64 ^{:go/pos {:dot [616 51] :name-pos [616 52]}} (.-st ^{:go/pos {:dot [616 41] :name-pos [616 42]}} (.-statement ^{:go/pos {:name-pos [616 37]}} self))))]
+              ^{:go/pos {:if [617 3] :lbrace [617 44] :rbrace [627 3]}} (when ^{:go/pos {:op-pos [617 24]}} (and ^{:go/pos {:op-pos [617 9]}} (!= ^{:go/pos {:name-pos [617 6]}} rc ^{:go/pos {:name-pos [617 12]}} SQLITE_DONE) ^{:go/pos {:op-pos [617 30]}} (!= ^{:go/pos {:name-pos [617 27]}} rc ^{:go/pos {:name-pos [617 33]}} SQLITE_ROW))
+                ^{:go/pos {:if [618 4] :lbrace [618 36] :rbrace [623 4]}} (when [^{:go/pos {:name-pos [618 7] :tok-pos [618 9]}} e ^{:go/pos {:lparen [618 23] :rparen [618 24]}} (^{:go/pos {:name-pos [618 12]}} takePending)] ^{:go/apos {2 [618 32]} :go/pos {:op-pos [618 29]}} (!= ^{:go/pos {:name-pos [618 27]}} e nil)
+                  ;; /* there was an error that occurred in a user-defined callback */
+                  ^{:go/pos {:if [620 5] :lbrace [620 38] :rbrace [622 5]}} (when ^{:go/pos {:dot [620 10] :name-pos [620 11]}} (.-enable_callback_tracebacks ^{:go/pos {:name-pos [620 8]}} st)
+                    ^{:go/pos {:lparen [621 16] :rparen [621 18]}} (^{:go/pos {:name-pos [621 6]}} printError ^{:go/pos {:name-pos [621 17]}} e)))
+
+
+                ;; no exception when the database has none (a NULL statement, "": sqlite3_step's misuse): the execution
+                ;; ends as a success, lastrowid left as it was
+                ^{:go/pos {:return [626 4]}} (return ^{:go/pos {:lparen [626 28] :rparen [626 51]}} (^{:go/pos {:name-pos [626 11]}} set_error_from_db ^{:go/pos {:name-pos [626 29]}} st ^{:go/pos {:dot [626 48] :name-pos [626 49]}} (.-db ^{:go/pos {:dot [626 37] :name-pos [626 38]}} (.-connection ^{:go/pos {:name-pos [626 33]}} self)))))
+
+
+              ^{:go/pos {:if [629 3] :lbrace [629 59] :rbrace [631 3]}} (when [^{:go/pos {:name-pos [629 6] :tok-pos [629 10]}} err ^{:go/pos {:lparen [629 40] :rparen [629 45]}} (^{:go/pos {:name-pos [629 13]}} pysqlite_build_row_cast_map ^{:go/pos {:name-pos [629 41]}} self)] ^{:go/apos {2 [629 55]} :go/pos {:op-pos [629 52]}} (!= ^{:go/pos {:name-pos [629 48]}} err nil)
+                ^{:go/pos {:return [630 4]}} (return ^{:go/apos {2 [630 48]} :go/pos {:lparen [630 26] :rparen [630 88]}} (^{:go/pos {:name-pos [630 11]}} formatFromCause ^{:go/pos {:dot [630 29] :name-pos [630 30]}} (.-OperationalError ^{:go/pos {:name-pos [630 27]}} st) "Error while building row_cast_map" ^{:go/pos {:name-pos [630 85]}} err)))
+
+
+              (let [^{:go/pos {:name-pos [633 3] :tok-pos [633 11]}} numcols ^{:go/apos {1 [633 20]} :go/pos {:lparen [633 19] :rparen [633 68]}} (^{:go/pos {:name-pos [633 14]}} calli "sqlite3_column_count" ^{:go/pos {:lparen [633 49] :rparen [633 67]}} (conv ^{:go/pos {:name-pos [633 44]}} int64 ^{:go/pos {:dot [633 64] :name-pos [633 65]}} (.-st ^{:go/pos {:dot [633 54] :name-pos [633 55]}} (.-statement ^{:go/pos {:name-pos [633 50]}} self))))]
+                ^{:go/pos {:if [634 3] :lbrace [634 46] :rbrace [648 3]}} (when ^{:go/pos {:op-pos [634 31]}} (and ^{:go/pos {:op-pos [634 23]}} (== ^{:go/pos {:dot [634 10] :name-pos [634 11]}} (.-description ^{:go/pos {:name-pos [634 6]}} self) ^{:go/pos {:name-pos [634 26]}} None) ^{:go/apos {2 [634 44]} :go/pos {:op-pos [634 42]}} (> ^{:go/pos {:name-pos [634 34]}} numcols 0))
+                  (let [^{:go/pos {:name-pos [635 4] :tok-pos [635 9]}} desc ^{:go/pos {:lparen [635 16] :rparen [635 34]}} (^{:go/pos {:name-pos [635 12]}} make ^{:go/pos {:lbrack [635 17]}} (slice ^{:go/pos {:name-pos [635 19]}} Object) ^{:go/pos {:name-pos [635 27]}} numcols)]
+                    ^{:go/pos {:for [636 4] :lbrace [636 40] :rbrace [646 4]}} (for [^{:go/pos {:name-pos [636 8] :tok-pos [636 10]}} i ^{:go/apos {2 [636 19]} :go/pos {:lparen [636 18] :rparen [636 20]}} (conv ^{:go/pos {:name-pos [636 13]}} int32 0)] ^{:go/pos {:op-pos [636 25]}} (< ^{:go/pos {:name-pos [636 23]}} i ^{:go/pos {:name-pos [636 27]}} numcols) ^{:go/pos {:tok-pos [636 37]}} (inc! ^{:go/pos {:name-pos [636 36]}} i)
+                      (let [^{:go/pos {:name-pos [637 5] :tok-pos [637 7]}} p ^{:go/pos {:lparen [637 16] :rparen [637 80]}} (conv ^{:go/pos {:name-pos [637 10]}} uint64 ^{:go/apos {1 [637 22]} :go/pos {:lparen [637 21] :rparen [637 79]}} (^{:go/pos {:name-pos [637 17]}} call "sqlite3_column_name" ^{:go/pos {:lparen [637 50] :rparen [637 68]}} (conv ^{:go/pos {:name-pos [637 45]}} int64 ^{:go/pos {:dot [637 65] :name-pos [637 66]}} (.-st ^{:go/pos {:dot [637 55] :name-pos [637 56]}} (.-statement ^{:go/pos {:name-pos [637 51]}} self))) ^{:go/pos {:lparen [637 76] :rparen [637 78]}} (conv ^{:go/pos {:name-pos [637 71]}} int64 ^{:go/pos {:name-pos [637 77]}} i)))]
+                        ^{:go/pos {:if [638 5] :lbrace [638 15] :rbrace [640 5]}} (when ^{:go/apos {2 [638 13]} :go/pos {:op-pos [638 10]}} (== ^{:go/pos {:name-pos [638 8]}} p 0)
+                          ^{:go/pos {:return [639 6]}} (return ^{:go/pos {:lparen [639 21] :rparen [639 22]}} (^{:go/pos {:name-pos [639 13]}} noMemory)))
+
+                        (let [^{:go/pos {:tok-pos [641 22]}} (values ^{:go/pos {:name-pos [641 5]}} column_name ^{:go/pos {:name-pos [641 18]}} err) ^{:go/pos {:lparen [641 52] :rparen [641 75]}} (^{:go/pos {:name-pos [641 25]}} _pysqlite_build_column_name ^{:go/pos {:name-pos [641 53]}} self ^{:go/pos {:lparen [641 65] :rparen [641 74]}} (conv ^{:go/pos {:lbrack [641 59]}} (slice ^{:go/pos {:name-pos [641 61]}} byte) ^{:go/pos {:lparen [641 71] :rparen [641 73]}} (^{:go/pos {:name-pos [641 66]}} gostr ^{:go/pos {:name-pos [641 72]}} p)))]
+                          ^{:go/pos {:if [642 5] :lbrace [642 19] :rbrace [644 5]}} (when ^{:go/apos {2 [642 15]} :go/pos {:op-pos [642 12]}} (!= ^{:go/pos {:name-pos [642 8]}} err nil)
+                            ^{:go/pos {:return [643 6]}} (return ^{:go/pos {:name-pos [643 13]}} err))
+
+                          ^{:go/pos {:lbrack [645 9] :rbrack [645 11] :tok-pos [645 13]}} (aset ^{:go/pos {:name-pos [645 5]}} desc ^{:go/pos {:name-pos [645 10]}} i ^{:go/pos {:lparen [645 23] :rparen [645 71]}} (^{:go/pos {:name-pos [645 15]}} NewTuple ^{:go/pos {:name-pos [645 24]}} column_name ^{:go/pos {:name-pos [645 37]}} None ^{:go/pos {:name-pos [645 43]}} None ^{:go/pos {:name-pos [645 49]}} None ^{:go/pos {:name-pos [645 55]}} None ^{:go/pos {:name-pos [645 61]}} None ^{:go/pos {:name-pos [645 67]}} None)))))
+
+                    ^{:go/pos {:tok-pos [647 21]}} (set! ^{:go/pos {:dot [647 8] :name-pos [647 9]}} (.-description ^{:go/pos {:name-pos [647 4]}} self) ^{:go/pos {:ellipsis [647 36] :lparen [647 31] :rparen [647 39]}} (^{:go/pos {:name-pos [647 23]}} NewTuple (spread ^{:go/pos {:name-pos [647 32]}} desc)))))
+
+
+                ^{:go/pos {:if [650 3] :lbrace [650 24] :rbrace [655 3]}} (when ^{:go/pos {:op-pos [650 9]}} (== ^{:go/pos {:name-pos [650 6]}} rc ^{:go/pos {:name-pos [650 12]}} SQLITE_DONE)
+                  ^{:go/pos {:if [651 4] :lbrace [651 29] :rbrace [653 4]}} (when ^{:go/pos {:dot [651 21] :name-pos [651 22]}} (.-is_dml ^{:go/pos {:dot [651 11] :name-pos [651 12]}} (.-statement ^{:go/pos {:name-pos [651 7]}} self))
+                    ^{:go/pos {:tok-pos [652 19]}} (set! ^{:go/pos {:dot [652 9] :name-pos [652 10]}} (.-rowcount ^{:go/pos {:name-pos [652 5]}} self) + ^{:go/pos {:lparen [652 27] :rparen [652 79]}} (conv ^{:go/pos {:name-pos [652 22]}} int64 ^{:go/apos {1 [652 34]} :go/pos {:lparen [652 33] :rparen [652 78]}} (^{:go/pos {:name-pos [652 28]}} calli "sqlite3_changes" ^{:go/pos {:lparen [652 58] :rparen [652 77]}} (conv ^{:go/pos {:name-pos [652 53]}} int64 ^{:go/pos {:dot [652 74] :name-pos [652 75]}} (.-db ^{:go/pos {:dot [652 63] :name-pos [652 64]}} (.-connection ^{:go/pos {:name-pos [652 59]}} self)))))))
+
+                  ^{:go/pos {:lparen [654 14] :rparen [654 29]}} (^{:go/pos {:name-pos [654 4]}} stmt_reset ^{:go/pos {:dot [654 19] :name-pos [654 20]}} (.-statement ^{:go/pos {:name-pos [654 15]}} self)))))))
+
+
+
+        ^{:go/pos {:if [658 2] :lbrace [658 15] :rbrace [660 2]}} (when ^{:go/pos {:op-pos [658 5]}} (not ^{:go/pos {:name-pos [658 6]}} multiple)
+          ^{:go/pos {:tok-pos [659 18]}} (set! ^{:go/pos {:dot [659 7] :name-pos [659 8]}} (.-lastrowid ^{:go/pos {:name-pos [659 3]}} self) ^{:go/pos {:lparen [659 26] :rparen [659 87]}} (^{:go/pos {:name-pos [659 20]}} NewInt ^{:go/apos {1 [659 32]} :go/pos {:lparen [659 31] :rparen [659 86]}} (^{:go/pos {:name-pos [659 27]}} call "sqlite3_last_insert_rowid" ^{:go/pos {:lparen [659 66] :rparen [659 85]}} (conv ^{:go/pos {:name-pos [659 61]}} int64 ^{:go/pos {:dot [659 82] :name-pos [659 83]}} (.-db ^{:go/pos {:dot [659 71] :name-pos [659 72]}} (.-connection ^{:go/pos {:name-pos [659 67]}} self)))))))
+
+        nil))))
+
+
+
+^{:go/pos {:doc [664 1] :func [665 1] :lbrace [665 30] :rbrace [671 1] :return [670 2]}} (go/func ^{:go/pos {:name-pos [665 6]}} tpName "tpName is Py_TYPE(o)->tp_name: the module's types with their module, a Python subclass its name.\n" ^{:tag ^{:go/pos {:name-pos [665 23]}} string :go/pos {:closing [665 21] :opening [665 12]}} [^{:tag ^{:go/pos {:name-pos [665 15]}} Object :go/pos {:name-pos [665 13]}} o]
+  (let [^{:go/pos {:name-pos [666 2] :tok-pos [666 4]}} t ^{:go/pos {:dot [666 8] :lparen [666 13] :name-pos [666 9] :rparen [666 14]}} (.Type ^{:go/pos {:name-pos [666 7]}} o)]
+    ^{:go/pos {:if [667 2] :lbrace [667 29] :rbrace [669 2]}} (when ^{:go/pos {:op-pos [667 14]}} (== ^{:go/pos {:dot [667 6] :name-pos [667 7]}} (.-Module ^{:go/pos {:name-pos [667 5]}} t) ^{:go/pos {:name-pos [667 17]}} MODULE_NAME)
+      ^{:go/pos {:return [668 3]}} (return ^{:go/apos {2 [668 24]} :go/ops [[668 22] [668 28]] :go/pos {:op-pos [668 28]}} (+ ^{:go/pos {:name-pos [668 10]}} MODULE_NAME "." ^{:go/pos {:dot [668 31] :name-pos [668 32]}} (.-Name ^{:go/pos {:name-pos [668 30]}} t))))
+
+    ^{:go/pos {:dot [670 10] :name-pos [670 11]}} (.-Name ^{:go/pos {:name-pos [670 9]}} t)))
+
+
+
+^{:go/pos {:doc [673 1] :func [674 1] :lbrace [674 28] :rbrace [692 1]}} (go/func ^{:go/pos {:name-pos [674 6]}} printError "printError is PyErr_Print: sys.excepthook with the exception.\n" ^{:go/pos {:closing [674 26] :opening [674 16]}} [^{:tag ^{:go/pos {:name-pos [674 21]}} error :go/pos {:name-pos [674 17]}} err]
+  (let [^{:go/pos {:tok-pos [675 8]}} (values ^{:go/pos {:name-pos [675 2]}} r ^{:go/pos {:name-pos [675 5]}} ok) ^{:go/pos {:dot [675 14] :lparen [675 15] :rparen [675 23]}} (assert ^{:go/pos {:star [675 16]}} (* ^{:go/pos {:name-pos [675 17]}} Raised) ^{:go/pos {:name-pos [675 11]}} err)]
+    ^{:go/pos {:if [676 2] :lbrace [676 9] :rbrace [678 2]}} (when ^{:go/pos {:op-pos [676 5]}} (not ^{:go/pos {:name-pos [676 6]}} ok)
+      ^{:go/pos {:return [677 3]}} (return))
+
+    (let [^{:go/pos {:tok-pos [679 10]}} (values ^{:go/pos {:name-pos [679 2]}} sysm ^{:go/pos {:name-pos [679 8]}} e) ^{:go/apos {1 [679 29]} :go/pos {:lparen [679 28] :rparen [679 34]}} (^{:go/pos {:name-pos [679 13]}} ExtImportModule "sys")]
+      ^{:go/pos {:if [680 2] :lbrace [680 14] :rbrace [682 2]}} (when ^{:go/apos {2 [680 10]} :go/pos {:op-pos [680 7]}} (!= ^{:go/pos {:name-pos [680 5]}} e nil)
+        ^{:go/pos {:return [681 3]}} (return))
+
+      (let [^{:go/pos {:tok-pos [683 10]}} (values ^{:go/pos {:name-pos [683 2]}} hook ^:assign ^{:go/pos {:name-pos [683 8]}} e) ^{:go/pos {:lparen [683 20] :rparen [683 47]}} (^{:go/pos {:name-pos [683 13]}} GetAttr ^{:go/pos {:name-pos [683 21]}} sysm ^{:go/apos {1 [683 34]} :go/pos {:lparen [683 33] :rparen [683 46]}} (^{:go/pos {:name-pos [683 27]}} NewStr "excepthook"))]
+        ^{:go/pos {:if [684 2] :lbrace [684 14] :rbrace [686 2]}} (when ^{:go/apos {2 [684 10]} :go/pos {:op-pos [684 7]}} (!= ^{:go/pos {:name-pos [684 5]}} e nil)
+          ^{:go/pos {:return [685 3]}} (return))
+
+        (let [^{:go/pos {:tok-pos [687 8]}} (values ^{:go/pos {:name-pos [687 2]}} tb ^{:go/pos {:name-pos [687 6]}} _) ^{:go/pos {:lparen [687 18] :rparen [687 49]}} (^{:go/pos {:name-pos [687 11]}} GetAttr ^{:go/pos {:dot [687 20] :name-pos [687 21]}} (.-Exc ^{:go/pos {:name-pos [687 19]}} r) ^{:go/apos {1 [687 33]} :go/pos {:lparen [687 32] :rparen [687 48]}} (^{:go/pos {:name-pos [687 26]}} NewStr "__traceback__"))]
+          ^{:go/pos {:if [688 2] :lbrace [688 15] :rbrace [690 2]}} (when ^{:go/apos {2 [688 11]} :go/pos {:op-pos [688 8]}} (== ^{:go/pos {:name-pos [688 5]}} tb nil)
+            ^{:go/pos {:tok-pos [689 6]}} (set! ^{:go/pos {:name-pos [689 3]}} tb ^{:go/pos {:name-pos [689 8]}} None))
+
+          ^{:go/apos {3 [691 43]} :go/pos {:lparen [691 6] :rparen [691 46]}} (^{:go/pos {:name-pos [691 2]}} Call ^{:go/pos {:name-pos [691 7]}} hook ^{:go/pos {:lbrace [691 21] :rbrace [691 40]}} (lit ^{:go/pos {:lbrack [691 13]}} (slice ^{:go/pos {:name-pos [691 15]}} Object) ^{:go/pos {:dot [691 27] :name-pos [691 28]}} (.-T ^{:go/pos {:dot [691 23] :name-pos [691 24]}} (.-Exc ^{:go/pos {:name-pos [691 22]}} r)) ^{:go/pos {:dot [691 32] :name-pos [691 33]}} (.-Exc ^{:go/pos {:name-pos [691 31]}} r) ^{:go/pos {:name-pos [691 38]}} tb) nil))))))
+
+
+
+^{:go/pos {:doc [694 1] :func [695 1] :lbrace [695 62] :rbrace [702 1] :return [701 2]}} (go/func ^{:go/pos {:name-pos [695 6]}} formatFromCause "formatFromCause is _PyErr_FormatFromCause: a new exception whose __cause__ (and __context__) is cause.\n" ^{:tag ^{:go/pos {:name-pos [695 56]}} error :go/pos {:closing [695 54] :opening [695 21]}} [^{:tag ^{:go/pos {:star [695 24]}} (* ^{:go/pos {:name-pos [695 25]}} Type) :go/pos {:name-pos [695 22]}} t ^{:tag ^{:go/pos {:name-pos [695 35]}} string :go/pos {:name-pos [695 31]}} msg ^{:tag ^{:go/pos {:name-pos [695 49]}} error :go/pos {:name-pos [695 43]}} cause]
+  (let [^{:go/pos {:name-pos [696 2] :tok-pos [696 4]}} e ^{:go/pos {:lparen [696 19] :rparen [696 34]}} (^{:go/pos {:name-pos [696 7]}} NewException ^{:go/pos {:name-pos [696 20]}} t ^{:go/pos {:lparen [696 29] :rparen [696 33]}} (^{:go/pos {:name-pos [696 23]}} NewStr ^{:go/pos {:name-pos [696 30]}} msg))]
+    ^{:go/pos {:if [697 2] :lbrace [697 34] :rbrace [700 2]}} (when [^{:go/pos {:tok-pos [697 11]}} (values ^{:go/pos {:name-pos [697 5]}} r ^{:go/pos {:name-pos [697 8]}} ok) ^{:go/pos {:dot [697 19] :lparen [697 20] :rparen [697 28]}} (assert ^{:go/pos {:star [697 21]}} (* ^{:go/pos {:name-pos [697 22]}} Raised) ^{:go/pos {:name-pos [697 14]}} cause)] ^{:go/pos {:name-pos [697 31]}} ok
+      ^{:go/pos {:tok-pos [698 11]}} (set! ^{:go/pos {:dot [698 4] :name-pos [698 5]}} (.-Cause ^{:go/pos {:name-pos [698 3]}} e) ^{:go/pos {:dot [698 14] :name-pos [698 15]}} (.-Exc ^{:go/pos {:name-pos [698 13]}} r))
+      ^{:go/pos {:tok-pos [699 13]}} (set! ^{:go/pos {:dot [699 4] :name-pos [699 5]}} (.-Context ^{:go/pos {:name-pos [699 3]}} e) ^{:go/pos {:dot [699 16] :name-pos [699 17]}} (.-Exc ^{:go/pos {:name-pos [699 15]}} r)))
+
+    ^{:go/pos {:lparen [701 17] :rparen [701 19]}} (^{:go/pos {:name-pos [701 9]}} ExtRaise ^{:go/pos {:name-pos [701 18]}} e)))
+
+
+^{:go/pos {:func [704 1] :lbrace [704 90] :rbrace [752 1]}} (go/func ^{:go/pos {:name-pos [704 6]}} pysqlite_cursor_executescript_impl ^{:go/pos {:closing [704 72] :opening [704 40]}} [^{:tag ^{:go/pos {:star [704 46]}} (* ^{:go/pos {:name-pos [704 47]}} Cursor) :go/pos {:name-pos [704 41]}} self ^{:tag ^{:go/pos {:lbrack [704 66]}} (slice ^{:go/pos {:name-pos [704 68]}} byte) :go/pos {:name-pos [704 55]}} sql_script] :results ^{:go/pos {:closing [704 88] :opening [704 74]}} [^{:go/pos {:name-pos [704 75]}} Object ^{:go/pos {:name-pos [704 83]}} error]
+  ^{:go/pos {:if [705 2] :lbrace [705 43] :rbrace [707 2]}} (when [^{:go/pos {:name-pos [705 5] :tok-pos [705 9]}} err ^{:go/pos {:lparen [705 24] :rparen [705 29]}} (^{:go/pos {:name-pos [705 12]}} check_cursor ^{:go/pos {:name-pos [705 25]}} self)] ^{:go/apos {2 [705 39]} :go/pos {:op-pos [705 36]}} (!= ^{:go/pos {:name-pos [705 32]}} err nil)
+    ^{:go/apos {1 [706 10]} :go/pos {:return [706 3]}} (return nil ^{:go/pos {:name-pos [706 15]}} err))
+
+  (let [^{:go/pos {:name-pos [708 2] :tok-pos [708 10]}} sql_len ^{:go/pos {:lparen [708 16] :rparen [708 27]}} (^{:go/pos {:name-pos [708 13]}} len ^{:go/pos {:name-pos [708 17]}} sql_script)
+      ^{:go/pos {:name-pos [709 2] :tok-pos [709 13]}} max_length ^{:go/apos {1 [709 22] 4 [709 91]} :go/pos {:lparen [709 21] :rparen [709 93]}} (^{:go/pos {:name-pos [709 16]}} calli "sqlite3_limit" ^{:go/pos {:lparen [709 44] :rparen [709 63]}} (conv ^{:go/pos {:name-pos [709 39]}} int64 ^{:go/pos {:dot [709 60] :name-pos [709 61]}} (.-db ^{:go/pos {:dot [709 49] :name-pos [709 50]}} (.-connection ^{:go/pos {:name-pos [709 45]}} self))) ^{:go/pos {:name-pos [709 66]}} SQLITE_LIMIT_SQL_LENGTH -1)]
+    ^{:go/pos {:if [710 2] :lbrace [710 50] :rbrace [712 2]}} (when ^{:go/pos {:op-pos [710 21]}} (> ^{:go/pos {:lparen [710 11] :rparen [710 19]}} (conv ^{:go/pos {:name-pos [710 5]}} uint64 ^{:go/pos {:name-pos [710 12]}} sql_len) ^{:go/pos {:lparen [710 29] :rparen [710 48]}} (conv ^{:go/pos {:name-pos [710 23]}} uint64 ^{:go/pos {:lparen [710 36] :rparen [710 47]}} (conv ^{:go/pos {:name-pos [710 30]}} uint32 ^{:go/pos {:name-pos [710 37]}} max_length)))
+      ^{:go/apos {1 [711 10]} :go/pos {:return [711 3]}} (return nil ^{:go/apos {2 [711 54]} :go/pos {:lparen [711 20] :rparen [711 81]}} (^{:go/pos {:name-pos [711 15]}} Raise ^{:go/pos {:dot [711 42] :name-pos [711 43]}} (.-DataError ^{:go/pos {:dot [711 36] :name-pos [711 37]}} (.-state ^{:go/pos {:dot [711 25] :name-pos [711 26]}} (.-connection ^{:go/pos {:name-pos [711 21]}} self))) "query string is too large")))
+
+
+    ;; Commit if needed
+    (let [^{:go/pos {:name-pos [715 2] :tok-pos [715 5]}} db ^{:go/pos {:dot [715 23] :name-pos [715 24]}} (.-db ^{:go/pos {:dot [715 12] :name-pos [715 13]}} (.-connection ^{:go/pos {:name-pos [715 8]}} self))
+        ^{:go/pos {:name-pos [716 2] :tok-pos [716 7]}} fail ^{:go/pos {:func [716 10] :lbrace [716 33] :rbrace [718 2]}} (fn ^{:go/pos {:closing [716 15] :opening [716 14]}} [] :results ^{:go/pos {:closing [716 31] :opening [716 17]}} [^{:go/pos {:name-pos [716 18]}} Object ^{:go/pos {:name-pos [716 26]}} error]
+          ^{:go/apos {1 [717 10]} :go/pos {:return [717 3]}} (return nil ^{:go/pos {:lparen [717 20] :rparen [717 88]}} (^{:go/pos {:name-pos [717 15]}} errOr ^{:go/pos {:lparen [717 38] :rparen [717 64]}} (^{:go/pos {:name-pos [717 21]}} set_error_from_db ^{:go/pos {:dot [717 54] :name-pos [717 55]}} (.-state ^{:go/pos {:dot [717 43] :name-pos [717 44]}} (.-connection ^{:go/pos {:name-pos [717 39]}} self)) ^{:go/pos {:name-pos [717 62]}} db) ^{:go/pos {:dot [717 82] :name-pos [717 83]}} (.-state ^{:go/pos {:dot [717 71] :name-pos [717 72]}} (.-connection ^{:go/pos {:name-pos [717 67]}} self)))))]
+
+      ^{:go/pos {:if [719 2] :lbrace [719 104] :rbrace [726 2]}} (when ^{:go/pos {:op-pos [719 53]}} (and ^{:go/pos {:op-pos [719 32]}} (== ^{:go/pos {:dot [719 20] :name-pos [719 21]}} (.-autocommit ^{:go/pos {:dot [719 9] :name-pos [719 10]}} (.-connection ^{:go/pos {:name-pos [719 5]}} self)) ^{:go/pos {:name-pos [719 35]}} AUTOCOMMIT_LEGACY) ^{:go/apos {2 [719 102]} :go/pos {:op-pos [719 99]}} (== ^{:go/apos {1 [719 62]} :go/pos {:lparen [719 61] :rparen [719 97]}} (^{:go/pos {:name-pos [719 56]}} calli "sqlite3_get_autocommit" ^{:go/pos {:lparen [719 93] :rparen [719 96]}} (conv ^{:go/pos {:name-pos [719 88]}} int64 ^{:go/pos {:name-pos [719 94]}} db)) 0))
+        (let [^{:go/pos {:name-pos [720 3] :tok-pos [720 5]}} p ^{:go/apos {1 [720 13]} :go/pos {:lparen [720 12] :rparen [720 21]}} (^{:go/pos {:name-pos [720 8]}} cstr "COMMIT")
+            ^{:go/pos {:name-pos [721 3] :tok-pos [721 6]}} rc ^{:go/apos {1 [721 15] 4 [721 52] 5 [721 55] 6 [721 58]} :go/pos {:lparen [721 14] :rparen [721 59]}} (^{:go/pos {:name-pos [721 9]}} calli "sqlite3_exec" ^{:go/pos {:lparen [721 36] :rparen [721 39]}} (conv ^{:go/pos {:name-pos [721 31]}} int64 ^{:go/pos {:name-pos [721 37]}} db) ^{:go/pos {:lparen [721 47] :rparen [721 49]}} (conv ^{:go/pos {:name-pos [721 42]}} int64 ^{:go/pos {:name-pos [721 48]}} p) 0 0 0)]
+          ^{:go/pos {:dot [722 6] :lparen [722 11] :name-pos [722 7] :rparen [722 13]}} (.Free ^{:go/pos {:name-pos [722 3]}} lib ^{:go/pos {:name-pos [722 12]}} p)
+          ^{:go/pos {:if [723 3] :lbrace [723 22] :rbrace [725 3]}} (when ^{:go/pos {:op-pos [723 9]}} (!= ^{:go/pos {:name-pos [723 6]}} rc ^{:go/pos {:name-pos [723 12]}} SQLITE_OK)
+            ^{:go/pos {:return [724 4]}} (return ^{:go/pos {:lparen [724 15] :rparen [724 16]}} (^{:go/pos {:name-pos [724 11]}} fail)))))
+
+
+
+      (let [^{:go/pos {:name-pos [728 2] :tok-pos [728 9]}} script ^{:go/pos {:lparen [728 19] :rparen [728 30]}} (^{:go/pos {:name-pos [728 12]}} cstring ^{:go/pos {:name-pos [728 20]}} sql_script)]
+        ^{:go/pos {:defer [729 2]}} (defer ^{:go/pos {:dot [729 11] :lparen [729 16] :name-pos [729 12] :rparen [729 23]}} (.Free ^{:go/pos {:name-pos [729 8]}} lib ^{:go/pos {:name-pos [729 17]}} script))
+        (let [^{:go/pos {:name-pos [730 2] :tok-pos [730 6]}} pos ^{:go/pos {:name-pos [730 9]}} script]
+          ^{:go/pos {:for [731 2] :lbrace [731 6] :rbrace [750 2]}} (while true
+            (let [^{:go/pos {:tok-pos [732 18]}} (values ^{:go/pos {:name-pos [732 3]}} rc ^{:go/pos {:name-pos [732 7]}} stmt ^{:go/pos {:name-pos [732 13]}} tail) ^{:go/pos {:lparen [732 28] :rparen [732 54]}} (^{:go/pos {:name-pos [732 21]}} prepare ^{:go/pos {:name-pos [732 29]}} db ^{:go/pos {:name-pos [732 33]}} pos ^{:go/apos {2 [732 53]} :go/pos {:op-pos [732 52]}} (+ ^{:go/pos {:lparen [732 43] :rparen [732 51]}} (conv ^{:go/pos {:name-pos [732 38]}} int64 ^{:go/pos {:name-pos [732 44]}} sql_len) 1))]
+              ^{:go/pos {:if [733 3] :lbrace [733 22] :rbrace [741 3]}} (when ^{:go/pos {:op-pos [733 9]}} (== ^{:go/pos {:name-pos [733 6]}} rc ^{:go/pos {:name-pos [733 12]}} SQLITE_OK)
+                ^{:go/pos {:for [734 4] :lbrace [734 8] :rbrace [739 4]}} (while true
+                  ^{:go/pos {:tok-pos [735 8]}} (set! ^{:go/pos {:name-pos [735 5]}} rc ^{:go/apos {1 [735 16]} :go/pos {:lparen [735 15] :rparen [735 43]}} (^{:go/pos {:name-pos [735 10]}} calli "sqlite3_step" ^{:go/pos {:lparen [735 37] :rparen [735 42]}} (conv ^{:go/pos {:name-pos [735 32]}} int64 ^{:go/pos {:name-pos [735 38]}} stmt)))
+                  ^{:go/pos {:if [736 5] :lbrace [736 25] :rbrace [738 5]}} (when ^{:go/pos {:op-pos [736 11]}} (!= ^{:go/pos {:name-pos [736 8]}} rc ^{:go/pos {:name-pos [736 14]}} SQLITE_ROW)
+                    ^{:go/pos {:tok-pos [737 6]}} (break)))
+
+
+                ^{:go/pos {:tok-pos [740 7]}} (set! ^{:go/pos {:name-pos [740 4]}} rc ^{:go/apos {1 [740 15]} :go/pos {:lparen [740 14] :rparen [740 46]}} (^{:go/pos {:name-pos [740 9]}} calli "sqlite3_finalize" ^{:go/pos {:lparen [740 40] :rparen [740 45]}} (conv ^{:go/pos {:name-pos [740 35]}} int64 ^{:go/pos {:name-pos [740 41]}} stmt))))
+
+              ^{:go/pos {:if [742 3] :lbrace [742 22] :rbrace [744 3]}} (when ^{:go/pos {:op-pos [742 9]}} (!= ^{:go/pos {:name-pos [742 6]}} rc ^{:go/pos {:name-pos [742 12]}} SQLITE_OK)
+                ^{:go/pos {:return [743 4]}} (return ^{:go/pos {:lparen [743 15] :rparen [743 16]}} (^{:go/pos {:name-pos [743 11]}} fail)))
+
+              ^{:go/pos {:if [745 3] :lbrace [745 29] :rbrace [747 3]}} (when ^{:go/apos {2 [745 27]} :go/pos {:op-pos [745 24]}} (== ^{:go/pos {:dot [745 11] :lparen [745 17] :name-pos [745 12] :rparen [745 22]}} (.Load8 ^{:go/pos {:dot [745 9] :name-pos [745 10]}} (.-M ^{:go/pos {:name-pos [745 6]}} lib) ^{:go/pos {:name-pos [745 18]}} tail) 0)
+                ^{:go/pos {:tok-pos [746 4]}} (break))
+
+              ^{:go/pos {:tok-pos [748 11]}} (set! ^{:go/pos {:name-pos [748 3]}} sql_len - ^{:go/pos {:lparen [748 17] :rparen [748 28]}} (conv ^{:go/pos {:name-pos [748 14]}} int ^{:go/pos {:op-pos [748 23]}} (- ^{:go/pos {:name-pos [748 18]}} tail ^{:go/pos {:name-pos [748 25]}} pos)))
+              ^{:go/pos {:tok-pos [749 7]}} (set! ^{:go/pos {:name-pos [749 3]}} pos ^{:go/pos {:name-pos [749 9]}} tail)))
+
+          ^{:go/apos {2 [751 21]} :go/pos {:return [751 2]}} (return ^{:go/pos {:dot [751 13] :lparen [751 17] :name-pos [751 14] :rparen [751 18]}} (.obj ^{:go/pos {:name-pos [751 9]}} self) nil))))))
+
+
+^{:go/pos {:func [754 1] :lbrace [754 61] :rbrace [785 1]}} (go/func ^{:go/pos {:name-pos [754 6]}} pysqlite_cursor_iternext ^{:go/pos {:closing [754 43] :opening [754 30]}} [^{:tag ^{:go/pos {:star [754 36]}} (* ^{:go/pos {:name-pos [754 37]}} Cursor) :go/pos {:name-pos [754 31]}} self] :results ^{:go/pos {:closing [754 59] :opening [754 45]}} [^{:go/pos {:name-pos [754 46]}} Object ^{:go/pos {:name-pos [754 54]}} error]
+  ^{:go/pos {:if [755 2] :lbrace [755 43] :rbrace [757 2]}} (when [^{:go/pos {:name-pos [755 5] :tok-pos [755 9]}} err ^{:go/pos {:lparen [755 24] :rparen [755 29]}} (^{:go/pos {:name-pos [755 12]}} check_cursor ^{:go/pos {:name-pos [755 25]}} self)] ^{:go/apos {2 [755 39]} :go/pos {:op-pos [755 36]}} (!= ^{:go/pos {:name-pos [755 32]}} err nil)
+    ^{:go/apos {1 [756 10]} :go/pos {:return [756 3]}} (return nil ^{:go/pos {:name-pos [756 15]}} err))
+
+  ^{:go/pos {:if [758 2] :lbrace [758 27] :rbrace [760 2]}} (when ^{:go/apos {2 [758 23]} :go/pos {:op-pos [758 20]}} (== ^{:go/pos {:dot [758 9] :name-pos [758 10]}} (.-statement ^{:go/pos {:name-pos [758 5]}} self) nil)
+    ^{:go/apos {1 [759 10] 2 [759 15]} :go/pos {:return [759 3]}} (return nil nil))
+
+  (let [^{:go/pos {:name-pos [761 2] :tok-pos [761 7]}} stmt ^{:go/pos {:dot [761 24] :name-pos [761 25]}} (.-st ^{:go/pos {:dot [761 14] :name-pos [761 15]}} (.-statement ^{:go/pos {:name-pos [761 10]}} self))]
+    ^{:go/apos {2 [762 16]} :go/pos {:tok-pos [762 14]}} (set! ^{:go/pos {:dot [762 6] :name-pos [762 7]}} (.-locked ^{:go/pos {:name-pos [762 2]}} self) true) ; GH-80254: Prevent recursive use of cursors.
+    (let [^{:go/pos {:tok-pos [763 11]}} (values ^{:go/pos {:name-pos [763 2]}} row ^{:go/pos {:name-pos [763 7]}} err) ^{:go/pos {:lparen [763 37] :rparen [763 42]}} (^{:go/pos {:name-pos [763 14]}} _pysqlite_fetch_one_row ^{:go/pos {:name-pos [763 38]}} self)]
+      ^{:go/apos {2 [764 16]} :go/pos {:tok-pos [764 14]}} (set! ^{:go/pos {:dot [764 6] :name-pos [764 7]}} (.-locked ^{:go/pos {:name-pos [764 2]}} self) false)
+      ^{:go/pos {:if [765 2] :lbrace [765 16] :rbrace [767 2]}} (when ^{:go/apos {2 [765 12]} :go/pos {:op-pos [765 9]}} (!= ^{:go/pos {:name-pos [765 5]}} err nil)
+        ^{:go/apos {1 [766 10]} :go/pos {:return [766 3]}} (return nil ^{:go/pos {:name-pos [766 15]}} err))
+
+      (let [^{:go/pos {:name-pos [768 2] :tok-pos [768 5]}} rc ^{:go/apos {1 [768 14]} :go/pos {:lparen [768 13] :rparen [768 41]}} (^{:go/pos {:name-pos [768 8]}} calli "sqlite3_step" ^{:go/pos {:lparen [768 35] :rparen [768 40]}} (conv ^{:go/pos {:name-pos [768 30]}} int64 ^{:go/pos {:name-pos [768 36]}} stmt))]
+        ^{:go/cond [[[769 2] [769 23] [775 2]] [[775 9] [775 29] [780 2]]] :go/pos {:if [769 2]}} (cond ^{:go/pos {:op-pos [769 8]}} (== ^{:go/pos {:name-pos [769 5]}} rc ^{:go/pos {:name-pos [769 11]}} SQLITE_DONE) ^{:go/pos {:lbrace [769 23] :rbrace [775 2]}} (do
+            ^{:go/pos {:if [770 3] :lbrace [770 28] :rbrace [772 3]}} (when ^{:go/pos {:dot [770 20] :name-pos [770 21]}} (.-is_dml ^{:go/pos {:dot [770 10] :name-pos [770 11]}} (.-statement ^{:go/pos {:name-pos [770 6]}} self))
+              ^{:go/pos {:tok-pos [771 18]}} (set! ^{:go/pos {:dot [771 8] :name-pos [771 9]}} (.-rowcount ^{:go/pos {:name-pos [771 4]}} self) ^{:go/pos {:lparen [771 25] :rparen [771 77]}} (conv ^{:go/pos {:name-pos [771 20]}} int64 ^{:go/apos {1 [771 32]} :go/pos {:lparen [771 31] :rparen [771 76]}} (^{:go/pos {:name-pos [771 26]}} calli "sqlite3_changes" ^{:go/pos {:lparen [771 56] :rparen [771 75]}} (conv ^{:go/pos {:name-pos [771 51]}} int64 ^{:go/pos {:dot [771 72] :name-pos [771 73]}} (.-db ^{:go/pos {:dot [771 61] :name-pos [771 62]}} (.-connection ^{:go/pos {:name-pos [771 57]}} self)))))))
+
+            ^{:go/pos {:lparen [773 13] :rparen [773 28]}} (^{:go/pos {:name-pos [773 3]}} stmt_reset ^{:go/pos {:dot [773 18] :name-pos [773 19]}} (.-statement ^{:go/pos {:name-pos [773 14]}} self))
+            ^{:go/apos {2 [774 20]} :go/pos {:tok-pos [774 18]}} (set! ^{:go/pos {:dot [774 7] :name-pos [774 8]}} (.-statement ^{:go/pos {:name-pos [774 3]}} self) nil))
+          ^{:go/pos {:op-pos [775 15]}} (!= ^{:go/pos {:name-pos [775 12]}} rc ^{:go/pos {:name-pos [775 18]}} SQLITE_ROW)
+          (let [^{:go/pos {:name-pos [776 3] :tok-pos [776 7]}} err ^{:go/pos {:lparen [776 27] :rparen [776 69]}} (^{:go/pos {:name-pos [776 10]}} set_error_from_db ^{:go/pos {:dot [776 43] :name-pos [776 44]}} (.-state ^{:go/pos {:dot [776 32] :name-pos [776 33]}} (.-connection ^{:go/pos {:name-pos [776 28]}} self)) ^{:go/pos {:dot [776 66] :name-pos [776 67]}} (.-db ^{:go/pos {:dot [776 55] :name-pos [776 56]}} (.-connection ^{:go/pos {:name-pos [776 51]}} self)))] ; nil: the iteration ends
+            ^{:go/pos {:lparen [777 13] :rparen [777 28]}} (^{:go/pos {:name-pos [777 3]}} stmt_reset ^{:go/pos {:dot [777 18] :name-pos [777 19]}} (.-statement ^{:go/pos {:name-pos [777 14]}} self))
+            ^{:go/apos {2 [778 20]} :go/pos {:tok-pos [778 18]}} (set! ^{:go/pos {:dot [778 7] :name-pos [778 8]}} (.-statement ^{:go/pos {:name-pos [778 3]}} self) nil)
+            ^{:go/apos {1 [779 10]} :go/pos {:return [779 3]}} (return nil ^{:go/pos {:name-pos [779 15]}} err)))
+
+        ^{:go/pos {:if [781 2] :lbrace [781 30] :rbrace [783 2]}} (when ^{:go/pos {:op-pos [781 22]}} (!= ^{:go/pos {:dot [781 9] :name-pos [781 10]}} (.-row_factory ^{:go/pos {:name-pos [781 5]}} self) ^{:go/pos {:name-pos [781 25]}} None)
+          ^{:go/pos {:return [782 3]}} (return ^{:go/apos {3 [782 60]} :go/pos {:lparen [782 14] :rparen [782 63]}} (^{:go/pos {:name-pos [782 10]}} Call ^{:go/pos {:dot [782 19] :name-pos [782 20]}} (.-row_factory ^{:go/pos {:name-pos [782 15]}} self) ^{:go/pos {:lbrace [782 41] :rbrace [782 57]}} (lit ^{:go/pos {:lbrack [782 33]}} (slice ^{:go/pos {:name-pos [782 35]}} Object) ^{:go/pos {:dot [782 46] :lparen [782 50] :name-pos [782 47] :rparen [782 51]}} (.obj ^{:go/pos {:name-pos [782 42]}} self) ^{:go/pos {:name-pos [782 54]}} row) nil)))
+
+        ^{:go/apos {2 [784 14]} :go/pos {:return [784 2]}} (return ^{:go/pos {:name-pos [784 9]}} row nil)))))
+
+
+^{:go/pos {:func [787 1] :lbrace [787 63] :rbrace [806 1]}} (go/func ^{:go/pos {:name-pos [787 6]}} pysqlite_cursor_close_impl ^{:go/pos {:closing [787 45] :opening [787 32]}} [^{:tag ^{:go/pos {:star [787 38]}} (* ^{:go/pos {:name-pos [787 39]}} Cursor) :go/pos {:name-pos [787 33]}} self] :results ^{:go/pos {:closing [787 61] :opening [787 47]}} [^{:go/pos {:name-pos [787 48]}} Object ^{:go/pos {:name-pos [787 56]}} error]
+  ^{:go/pos {:if [788 2] :lbrace [788 50] :rbrace [790 2]}} (when [^{:go/pos {:name-pos [788 5] :tok-pos [788 9]}} err ^{:go/pos {:lparen [788 31] :rparen [788 36]}} (^{:go/pos {:name-pos [788 12]}} check_cursor_locked ^{:go/pos {:name-pos [788 32]}} self)] ^{:go/apos {2 [788 46]} :go/pos {:op-pos [788 43]}} (!= ^{:go/pos {:name-pos [788 39]}} err nil)
+    ^{:go/apos {1 [789 10]} :go/pos {:return [789 3]}} (return nil ^{:go/pos {:name-pos [789 15]}} err))
+
+  ^{:go/pos {:if [791 2] :lbrace [791 28] :rbrace [793 2]}} (when ^{:go/apos {2 [791 24]} :go/pos {:op-pos [791 21]}} (== ^{:go/pos {:dot [791 9] :name-pos [791 10]}} (.-connection ^{:go/pos {:name-pos [791 5]}} self) nil)
+    ^{:go/apos {1 [792 10]} :go/pos {:return [792 3]}} (return nil ^{:go/apos {2 [792 45]} :go/pos {:lparen [792 20] :rparen [792 79]}} (^{:go/pos {:name-pos [792 15]}} Raise ^{:go/pos {:dot [792 26] :name-pos [792 27]}} (.-ProgrammingError ^{:go/pos {:name-pos [792 21]}} state) "Base Cursor.__init__ not called.")))
+
+  ^{:go/pos {:if [794 2] :lbrace [794 63] :rbrace [796 2]}} (when [^{:go/pos {:name-pos [794 5] :tok-pos [794 9]}} err ^{:go/pos {:lparen [794 33] :rparen [794 49]}} (^{:go/pos {:name-pos [794 12]}} pysqlite_check_thread ^{:go/pos {:dot [794 38] :name-pos [794 39]}} (.-connection ^{:go/pos {:name-pos [794 34]}} self))] ^{:go/apos {2 [794 59]} :go/pos {:op-pos [794 56]}} (!= ^{:go/pos {:name-pos [794 52]}} err nil)
+    ^{:go/apos {1 [795 10]} :go/pos {:return [795 3]}} (return nil ^{:go/pos {:name-pos [795 15]}} err))
+
+  ^{:go/pos {:if [797 2] :lbrace [797 67] :rbrace [799 2]}} (when [^{:go/pos {:name-pos [797 5] :tok-pos [797 9]}} err ^{:go/pos {:lparen [797 37] :rparen [797 53]}} (^{:go/pos {:name-pos [797 12]}} pysqlite_check_connection ^{:go/pos {:dot [797 42] :name-pos [797 43]}} (.-connection ^{:go/pos {:name-pos [797 38]}} self))] ^{:go/apos {2 [797 63]} :go/pos {:op-pos [797 60]}} (!= ^{:go/pos {:name-pos [797 56]}} err nil)
+    ^{:go/apos {1 [798 10]} :go/pos {:return [798 3]}} (return nil ^{:go/pos {:name-pos [798 15]}} err))
+
+  ^{:go/pos {:if [800 2] :lbrace [800 27] :rbrace [803 2]}} (when ^{:go/apos {2 [800 23]} :go/pos {:op-pos [800 20]}} (!= ^{:go/pos {:dot [800 9] :name-pos [800 10]}} (.-statement ^{:go/pos {:name-pos [800 5]}} self) nil)
+    ^{:go/pos {:lparen [801 13] :rparen [801 28]}} (^{:go/pos {:name-pos [801 3]}} stmt_reset ^{:go/pos {:dot [801 18] :name-pos [801 19]}} (.-statement ^{:go/pos {:name-pos [801 14]}} self))
+    ^{:go/apos {2 [802 20]} :go/pos {:tok-pos [802 18]}} (set! ^{:go/pos {:dot [802 7] :name-pos [802 8]}} (.-statement ^{:go/pos {:name-pos [802 3]}} self) nil))
+
+  ^{:go/apos {2 [804 16]} :go/pos {:tok-pos [804 14]}} (set! ^{:go/pos {:dot [804 6] :name-pos [804 7]}} (.-closed ^{:go/pos {:name-pos [804 2]}} self) true)
+  ^{:go/apos {2 [805 15]} :go/pos {:return [805 2]}} (return ^{:go/pos {:name-pos [805 9]}} None nil))
+
+
+
+^{:go/pos {:doc [808 1] :func [809 1] :lbrace [809 42] :rbrace [822 1]}} (go/func ^{:go/pos {:name-pos [809 6]}} uint32Arg "uint32Arg is clinic's uint32 converter (PyLong_AsUInt32).\n" ^{:go/pos {:closing [809 24] :opening [809 15]}} [^{:tag ^{:go/pos {:name-pos [809 18]}} Object :go/pos {:name-pos [809 16]}} o] :results ^{:go/pos {:closing [809 40] :opening [809 26]}} [^{:go/pos {:name-pos [809 27]}} uint32 ^{:go/pos {:name-pos [809 35]}} error]
+  (let [^{:go/pos {:tok-pos [810 9]}} (values ^{:go/pos {:name-pos [810 2]}} i ^{:go/pos {:name-pos [810 5]}} err) ^{:go/pos {:lparen [810 17] :rparen [810 19]}} (^{:go/pos {:name-pos [810 12]}} Index ^{:go/pos {:name-pos [810 18]}} o)]
+    ^{:go/pos {:if [811 2] :lbrace [811 16] :rbrace [813 2]}} (when ^{:go/apos {2 [811 12]} :go/pos {:op-pos [811 9]}} (!= ^{:go/pos {:name-pos [811 5]}} err nil)
+      ^{:go/apos {1 [812 10]} :go/pos {:return [812 3]}} (return 0 ^{:go/pos {:name-pos [812 13]}} err))
+
+    ^{:go/pos {:if [814 2] :lbrace [814 18] :rbrace [816 2]}} (when ^{:go/apos {2 [814 16]} :go/pos {:op-pos [814 14]}} (< ^{:go/pos {:dot [814 6] :lparen [814 11] :name-pos [814 7] :rparen [814 12]}} (.Sign ^{:go/pos {:name-pos [814 5]}} i) 0)
+      ^{:go/apos {1 [815 10]} :go/pos {:return [815 3]}} (return 0 ^{:go/apos {2 [815 35]} :go/pos {:lparen [815 18] :rparen [815 64]}} (^{:go/pos {:name-pos [815 13]}} Raise ^{:go/pos {:name-pos [815 19]}} ValueErrorType "Cannot convert negative int")))
+
+    (let [^{:go/pos {:tok-pos [817 8]}} (values ^{:go/pos {:name-pos [817 2]}} v ^{:go/pos {:name-pos [817 5]}} ok) ^{:go/pos {:dot [817 12] :lparen [817 18] :name-pos [817 13] :rparen [817 19]}} (.Int64 ^{:go/pos {:name-pos [817 11]}} i)]
+      ^{:go/pos {:if [818 2] :lbrace [818 24] :rbrace [820 2]}} (when ^{:go/pos {:op-pos [818 9]}} (or ^{:go/pos {:op-pos [818 5]}} (not ^{:go/pos {:name-pos [818 6]}} ok) ^{:go/pos {:op-pos [818 14]}} (> ^{:go/pos {:name-pos [818 12]}} v ^{:go/apos {2 [818 22]} :go/pos {:op-pos [818 21]}} (- ^{:go/apos {1 [818 16] 2 [818 19]} :go/pos {:op-pos [818 17]}} (<< 1 32) 1)))
+        ^{:go/apos {1 [819 10]} :go/pos {:return [819 3]}} (return 0 ^{:go/apos {2 [819 38]} :go/pos {:lparen [819 18] :rparen [819 85]}} (^{:go/pos {:name-pos [819 13]}} Raise ^{:go/pos {:name-pos [819 19]}} OverflowErrorType "Python int too large to convert to C uint32_t")))
+
+      ^{:go/apos {2 [821 20]} :go/pos {:return [821 2]}} (return ^{:go/pos {:lparen [821 15] :rparen [821 17]}} (conv ^{:go/pos {:name-pos [821 9]}} uint32 ^{:go/pos {:name-pos [821 16]}} v) nil))))
+
+
+^{:go/pos {:func [824 1] :lbrace [824 19] :rbrace [989 1]}} (go/func ^{:go/pos {:name-pos [824 6]}} initCursor ^{:go/pos {:closing [824 17] :opening [824 16]}} []
+  (let [^{:go/pos {:name-pos [825 2] :tok-pos [825 4]}} t ^{:go/pos {:name-pos [825 7]}} CursorType]
+    ^{:go/apos {2 [826 15]} :go/pos {:lparen [826 11] :rparen [826 65]}} (^{:go/pos {:name-pos [826 2]}} AddToDict ^{:go/pos {:name-pos [826 12]}} t "__doc__" ^{:go/apos {1 [826 33]} :go/pos {:lparen [826 32] :rparen [826 64]}} (^{:go/pos {:name-pos [826 26]}} NewStr "SQLite database cursor class."))
+    ^{:go/pos {:tok-pos [827 14]}} (set! ^{:go/pos {:dot [827 9] :name-pos [827 10]}} (.-New ^{:go/pos {:dot [827 3] :name-pos [827 4]}} (.-Slots ^{:go/pos {:name-pos [827 2]}} t)) ^{:go/pos {:func [827 16] :lbrace [827 73] :rbrace [831 2]}} (fn ^{:go/pos {:closing [827 55] :opening [827 20]}} [^{:tag ^{:go/pos {:star [827 24]}} (* ^{:go/pos {:name-pos [827 25]}} Type) :go/pos {:name-pos [827 21]}} tt ^{:tag ^{:go/pos {:lbrack [827 36]}} (slice ^{:go/pos {:name-pos [827 38]}} Object) :go/pos {:name-pos [827 31]}} args ^{:tag ^{:go/pos {:lbrack [827 49]}} (slice ^{:go/pos {:star [827 51]}} (* ^{:go/pos {:name-pos [827 52]}} Str)) :go/pos {:name-pos [827 46]}} kw] :results ^{:go/pos {:closing [827 71] :opening [827 57]}} [^{:go/pos {:name-pos [827 58]}} Object ^{:go/pos {:name-pos [827 66]}} error]
+        (let [^{:go/pos {:name-pos [828 3] :tok-pos [828 5]}} c ^{:go/pos {:op-pos [828 8]}} (addr ^{:go/pos {:lbrace [828 15] :rbrace [828 16]}} (lit ^{:go/pos {:name-pos [828 9]}} Cursor))]
+          ^{:go/pos {:lparen [829 17] :rparen [829 36]}} (^{:go/pos {:name-pos [829 3]}} TrackFinalizer ^{:go/pos {:name-pos [829 18]}} c ^{:go/pos {:name-pos [829 21]}} cursor_finalize)
+          ^{:go/apos {2 [830 13]} :go/pos {:return [830 3]}} (return ^{:go/pos {:name-pos [830 10]}} c nil))))
+
+    ^{:go/pos {:tok-pos [832 15]}} (set! ^{:go/pos {:dot [832 9] :name-pos [832 10]}} (.-Init ^{:go/pos {:dot [832 3] :name-pos [832 4]}} (.-Slots ^{:go/pos {:name-pos [832 2]}} t)) ^{:go/pos {:func [832 17] :lbrace [832 64] :rbrace [847 2] :return [846 3]}} (fn ^{:tag ^{:go/pos {:name-pos [832 58]}} error :go/pos {:closing [832 56] :opening [832 21]}} [^{:tag ^{:go/pos {:name-pos [832 24]}} Object :go/pos {:name-pos [832 22]}} o ^{:tag ^{:go/pos {:lbrack [832 37]}} (slice ^{:go/pos {:name-pos [832 39]}} Object) :go/pos {:name-pos [832 32]}} args ^{:tag ^{:go/pos {:lbrack [832 50]}} (slice ^{:go/pos {:star [832 52]}} (* ^{:go/pos {:name-pos [832 53]}} Str)) :go/pos {:name-pos [832 47]}} kw]
+        (let [^{:go/pos {:name-pos [833 3] :tok-pos [833 8]}} self ^{:go/pos {:lparen [833 15] :rparen [833 17]}} (^{:go/pos {:name-pos [833 11]}} curs ^{:go/pos {:name-pos [833 16]}} o)]
+          ^{:go/pos {:if [834 3] :lbrace [834 18] :rbrace [836 3]}} (when ^{:go/apos {2 [834 16]} :go/pos {:op-pos [834 14]}} (> ^{:go/pos {:lparen [834 9] :rparen [834 12]}} (^{:go/pos {:name-pos [834 6]}} len ^{:go/pos {:name-pos [834 10]}} kw) 0)
+            ^{:go/pos {:return [835 4]}} (return ^{:go/apos {2 [835 32]} :go/pos {:lparen [835 16] :rparen [835 69]}} (^{:go/pos {:name-pos [835 11]}} Raise ^{:go/pos {:name-pos [835 17]}} TypeErrorType "Cursor() takes no keyword arguments")))
+
+          ^{:go/pos {:if [837 3] :lbrace [837 21] :rbrace [839 3]}} (when ^{:go/apos {2 [837 19]} :go/pos {:op-pos [837 16]}} (!= ^{:go/pos {:lparen [837 9] :rparen [837 14]}} (^{:go/pos {:name-pos [837 6]}} len ^{:go/pos {:name-pos [837 10]}} args) 1)
+            ^{:go/pos {:return [838 4]}} (return ^{:go/apos {2 [838 33]} :go/pos {:lparen [838 17] :rparen [838 80]}} (^{:go/pos {:name-pos [838 11]}} Raisef ^{:go/pos {:name-pos [838 18]}} TypeErrorType "Cursor expected 1 argument, got %d" ^{:go/pos {:lparen [838 74] :rparen [838 79]}} (^{:go/pos {:name-pos [838 71]}} len ^{:go/pos {:name-pos [838 75]}} args))))
+
+          ^{:go/pos {:if [840 3] :lbrace [840 43] :rbrace [842 3]}} (when ^{:go/pos {:op-pos [840 6]}} (not ^{:go/pos {:lparen [840 17] :rparen [840 41]}} (^{:go/pos {:name-pos [840 7]}} IsInstance ^{:go/apos {2 [840 23]} :go/pos {:lbrack [840 22] :rbrack [840 24]}} (aget ^{:go/pos {:name-pos [840 18]}} args 0) ^{:go/pos {:name-pos [840 27]}} ConnectionType))
+            ^{:go/pos {:return [841 4]}} (return ^{:go/apos {1 [841 23] 2 [841 33]} :go/pos {:lparen [841 22] :rparen [841 81]}} (^{:go/pos {:name-pos [841 11]}} badArgument "Cursor" "argument 1" ^{:go/apos {2 [841 59]} :go/pos {:op-pos [841 58]}} (+ ^{:go/pos {:name-pos [841 47]}} MODULE_NAME ".Connection") ^{:go/apos {2 [841 79]} :go/pos {:lbrack [841 78] :rbrack [841 80]}} (aget ^{:go/pos {:name-pos [841 74]}} args 0))))
+
+          ^{:go/pos {:if [843 3] :lbrace [843 24] :rbrace [845 3]}} (when ^{:go/pos {:op-pos [843 8]}} (!= ^{:go/pos {:name-pos [843 6]}} o ^{:go/pos {:lparen [843 17] :rparen [843 22]}} (conv ^{:go/pos {:name-pos [843 11]}} Object ^{:go/pos {:name-pos [843 18]}} self))
+            ^{:go/pos {:tok-pos [844 15]}} (set! ^{:go/pos {:dot [844 8] :name-pos [844 9]}} (.-pyobj ^{:go/pos {:name-pos [844 4]}} self) ^{:go/pos {:name-pos [844 17]}} o))
+
+          ^{:go/pos {:lparen [846 35] :rparen [846 49]}} (^{:go/pos {:name-pos [846 10]}} pysqlite_cursor_init_impl ^{:go/pos {:name-pos [846 36]}} self ^{:go/apos {2 [846 47]} :go/pos {:lbrack [846 46] :rbrack [846 48]}} (aget ^{:go/pos {:name-pos [846 42]}} args 0)))))
+
+    ^{:go/pos {:tok-pos [848 15]}} (set! ^{:go/pos {:dot [848 9] :name-pos [848 10]}} (.-Iter ^{:go/pos {:dot [848 3] :name-pos [848 4]}} (.-Slots ^{:go/pos {:name-pos [848 2]}} t)) ^{:go/pos {:func [848 17] :lbrace [848 48] :rbrace [848 64]}} (fn ^{:go/pos {:closing [848 30] :opening [848 21]}} [^{:tag ^{:go/pos {:name-pos [848 24]}} Object :go/pos {:name-pos [848 22]}} o] :results ^{:go/pos {:closing [848 46] :opening [848 32]}} [^{:go/pos {:name-pos [848 33]}} Object ^{:go/pos {:name-pos [848 41]}} error] ^{:go/apos {2 [848 60]} :go/pos {:return [848 50]}} (return ^{:go/pos {:name-pos [848 57]}} o nil)))
+    ^{:go/pos {:tok-pos [849 15]}} (set! ^{:go/pos {:dot [849 9] :name-pos [849 10]}} (.-Next ^{:go/pos {:dot [849 3] :name-pos [849 4]}} (.-Slots ^{:go/pos {:name-pos [849 2]}} t)) ^{:go/pos {:func [849 17] :lbrace [849 48] :rbrace [849 91] :return [849 50]}} (fn ^{:go/pos {:closing [849 30] :opening [849 21]}} [^{:tag ^{:go/pos {:name-pos [849 24]}} Object :go/pos {:name-pos [849 22]}} o] :results ^{:go/pos {:closing [849 46] :opening [849 32]}} [^{:go/pos {:name-pos [849 33]}} Object ^{:go/pos {:name-pos [849 41]}} error] ^{:go/pos {:lparen [849 81] :rparen [849 89]}} (^{:go/pos {:name-pos [849 57]}} pysqlite_cursor_iternext ^{:go/pos {:lparen [849 86] :rparen [849 88]}} (^{:go/pos {:name-pos [849 82]}} curs ^{:go/pos {:name-pos [849 87]}} o))))
+    (let [^{:go/pos {:name-pos [850 2] :tok-pos [850 4]}} m ^{:go/pos {:func [850 7] :lbrace [850 75] :rbrace [850 99]}} (fn ^{:go/pos {:closing [850 73] :opening [850 11]}} [^{:tag ^{:go/pos {:name-pos [850 17]}} string :go/pos {:name-pos [850 12]}} name ^{:tag ^{:go/pos {:func [850 27]}} (func ^{:go/pos {:closing [850 56] :opening [850 31]}} [^{:tag ^{:go/pos {:lbrack [850 37]}} (slice ^{:go/pos {:name-pos [850 39]}} Object) :go/pos {:name-pos [850 32]}} args ^{:tag ^{:go/pos {:lbrack [850 50]}} (slice ^{:go/pos {:star [850 52]}} (* ^{:go/pos {:name-pos [850 53]}} Str)) :go/pos {:name-pos [850 47]}} kw] ^{:go/pos {:closing [850 72] :opening [850 58]}} [^{:go/pos {:name-pos [850 59]}} Object ^{:go/pos {:name-pos [850 67]}} error]) :go/pos {:name-pos [850 25]}} f] ^{:go/pos {:lparen [850 86] :rparen [850 97]}} (^{:go/pos {:name-pos [850 77]}} AddMethod ^{:go/pos {:name-pos [850 87]}} t ^{:go/pos {:name-pos [850 90]}} name ^{:go/pos {:name-pos [850 96]}} f))
+        ^{:go/pos {:name-pos [851 2] :tok-pos [851 9]}} noArgs ^{:go/pos {:func [851 12] :lbrace [851 65] :rbrace [858 2]}} (fn ^{:go/pos {:closing [851 63] :opening [851 16]}} [^{:tag ^{:go/pos {:name-pos [851 22]}} string :go/pos {:name-pos [851 17]}} name ^{:tag ^{:go/pos {:func [851 32]}} (func ^{:go/pos {:closing [851 46] :opening [851 36]}} [^{:tag ^{:go/pos {:star [851 39]}} (* ^{:go/pos {:name-pos [851 40]}} Cursor) :go/pos {:name-pos [851 37]}} c] ^{:go/pos {:closing [851 62] :opening [851 48]}} [^{:go/pos {:name-pos [851 49]}} Object ^{:go/pos {:name-pos [851 57]}} error]) :go/pos {:name-pos [851 30]}} f]
+          ^{:go/pos {:lparen [852 4] :rparen [857 4]}} (^{:go/pos {:name-pos [852 3]}} m ^{:go/pos {:name-pos [852 5]}} name ^{:go/pos {:func [852 11] :lbrace [852 58] :rbrace [857 3] :return [856 4]}} (fn ^{:go/pos {:closing [852 40] :opening [852 15]}} [^{:tag ^{:go/pos {:lbrack [852 21]}} (slice ^{:go/pos {:name-pos [852 23]}} Object) :go/pos {:name-pos [852 16]}} args ^{:tag ^{:go/pos {:lbrack [852 34]}} (slice ^{:go/pos {:star [852 36]}} (* ^{:go/pos {:name-pos [852 37]}} Str)) :go/pos {:name-pos [852 31]}} kw] :results ^{:go/pos {:closing [852 56] :opening [852 42]}} [^{:go/pos {:name-pos [852 43]}} Object ^{:go/pos {:name-pos [852 51]}} error]
+              ^{:go/pos {:if [853 4] :lbrace [853 37] :rbrace [855 4]}} (when ^{:go/pos {:op-pos [853 19]}} (or ^{:go/apos {2 [853 17]} :go/pos {:op-pos [853 15]}} (> ^{:go/pos {:lparen [853 10] :rparen [853 13]}} (^{:go/pos {:name-pos [853 7]}} len ^{:go/pos {:name-pos [853 11]}} kw) 0) ^{:go/apos {2 [853 35]} :go/pos {:op-pos [853 32]}} (!= ^{:go/pos {:lparen [853 25] :rparen [853 30]}} (^{:go/pos {:name-pos [853 22]}} len ^{:go/pos {:name-pos [853 26]}} args) 1))
+                ^{:go/apos {1 [854 12]} :go/pos {:return [854 5]}} (return nil ^{:go/apos {2 [854 39]} :go/pos {:lparen [854 23] :rparen [854 117]}} (^{:go/pos {:name-pos [854 17]}} Raisef ^{:go/pos {:name-pos [854 24]}} TypeErrorType "%s.Cursor.%s() takes no arguments (%d given)" ^{:go/pos {:name-pos [854 87]}} MODULE_NAME ^{:go/pos {:name-pos [854 100]}} name ^{:go/apos {2 [854 116]} :go/pos {:op-pos [854 115]}} (- ^{:go/pos {:lparen [854 109] :rparen [854 114]}} (^{:go/pos {:name-pos [854 106]}} len ^{:go/pos {:name-pos [854 110]}} args) 1))))
+
+              ^{:go/pos {:lparen [856 12] :rparen [856 26]}} (^{:go/pos {:name-pos [856 11]}} f ^{:go/pos {:lparen [856 17] :rparen [856 25]}} (^{:go/pos {:name-pos [856 13]}} curs ^{:go/apos {2 [856 23]} :go/pos {:lbrack [856 22] :rbrack [856 24]}} (aget ^{:go/pos {:name-pos [856 18]}} args 0))))))]
+
+
+      ^{:go/apos {1 [859 9]} :go/pos {:lparen [859 8] :rparen [859 44]}} (^{:go/pos {:name-pos [859 2]}} noArgs "close" ^{:go/pos {:name-pos [859 18]}} pysqlite_cursor_close_impl)
+      (let [^{:go/pos {:name-pos [860 2] :tok-pos [860 7]}} exec ^{:go/pos {:func [860 10] :lbrace [860 39] :rbrace [884 2]}} (fn ^{:go/pos {:closing [860 37] :opening [860 14]}} [^{:tag ^{:go/pos {:name-pos [860 20]}} string :go/pos {:name-pos [860 15]}} name ^{:tag ^{:go/pos {:name-pos [860 33]}} bool :go/pos {:name-pos [860 28]}} many]
+            ^{:go/pos {:lparen [861 4] :rparen [883 4]}} (^{:go/pos {:name-pos [861 3]}} m ^{:go/pos {:name-pos [861 5]}} name ^{:go/pos {:func [861 11] :lbrace [861 58] :rbrace [883 3] :return [882 4]}} (fn ^{:go/pos {:closing [861 40] :opening [861 15]}} [^{:tag ^{:go/pos {:lbrack [861 21]}} (slice ^{:go/pos {:name-pos [861 23]}} Object) :go/pos {:name-pos [861 16]}} args ^{:tag ^{:go/pos {:lbrack [861 34]}} (slice ^{:go/pos {:star [861 36]}} (* ^{:go/pos {:name-pos [861 37]}} Str)) :go/pos {:name-pos [861 31]}} kw] :results ^{:go/pos {:closing [861 56] :opening [861 42]}} [^{:go/pos {:name-pos [861 43]}} Object ^{:go/pos {:name-pos [861 51]}} error]
+                ^{:go/pos {:if [862 4] :lbrace [862 19] :rbrace [864 4]}} (when ^{:go/apos {2 [862 17]} :go/pos {:op-pos [862 15]}} (> ^{:go/pos {:lparen [862 10] :rparen [862 13]}} (^{:go/pos {:name-pos [862 7]}} len ^{:go/pos {:name-pos [862 11]}} kw) 0)
+                  ^{:go/apos {1 [863 12]} :go/pos {:return [863 5]}} (return nil ^{:go/apos {2 [863 39]} :go/pos {:lparen [863 23] :rparen [863 78]}} (^{:go/pos {:name-pos [863 17]}} Raisef ^{:go/pos {:name-pos [863 24]}} TypeErrorType "%s() takes no keyword arguments" ^{:go/pos {:name-pos [863 74]}} name)))
+
+                (let [^{:go/pos {:name-pos [865 4] :tok-pos [865 6]}} n ^{:go/apos {2 [865 21]} :go/pos {:op-pos [865 19]}} (- ^{:go/pos {:lparen [865 12] :rparen [865 17]}} (^{:go/pos {:name-pos [865 9]}} len ^{:go/pos {:name-pos [865 13]}} args) 1)]
+                  ^{:go/pos {:if [866 4] :lbrace [866 22] :rbrace [868 4]}} (when ^{:go/pos {:op-pos [866 12]}} (and ^{:go/pos {:name-pos [866 7]}} many ^{:go/apos {2 [866 20]} :go/pos {:op-pos [866 17]}} (!= ^{:go/pos {:name-pos [866 15]}} n 2))
+                    ^{:go/apos {1 [867 12]} :go/pos {:return [867 5]}} (return nil ^{:go/apos {2 [867 39]} :go/pos {:lparen [867 23] :rparen [867 81]}} (^{:go/pos {:name-pos [867 17]}} Raisef ^{:go/pos {:name-pos [867 24]}} TypeErrorType "%s expected 2 arguments, got %d" ^{:go/pos {:name-pos [867 74]}} name ^{:go/pos {:name-pos [867 80]}} n)))
+
+                  ^{:go/pos {:if [869 4] :lbrace [869 33] :rbrace [874 4]}} (when ^{:go/pos {:op-pos [869 13]}} (and ^{:go/pos {:op-pos [869 7]}} (not ^{:go/pos {:name-pos [869 8]}} many) ^:go/paren ^{:go/parens [[[869 16] [869 31]]] :go/pos {:op-pos [869 23]}} (or ^{:go/apos {2 [869 21]} :go/pos {:op-pos [869 19]}} (< ^{:go/pos {:name-pos [869 17]}} n 1) ^{:go/apos {2 [869 30]} :go/pos {:op-pos [869 28]}} (> ^{:go/pos {:name-pos [869 26]}} n 2)))
+                    ^{:go/pos {:if [870 5] :lbrace [870 14] :rbrace [872 5]}} (when ^{:go/apos {2 [870 12]} :go/pos {:op-pos [870 10]}} (< ^{:go/pos {:name-pos [870 8]}} n 1)
+                      ^{:go/apos {1 [871 13]} :go/pos {:return [871 6]}} (return nil ^{:go/apos {2 [871 40]} :go/pos {:lparen [871 24] :rparen [871 90]}} (^{:go/pos {:name-pos [871 18]}} Raisef ^{:go/pos {:name-pos [871 25]}} TypeErrorType "%s expected at least 1 argument, got %d" ^{:go/pos {:name-pos [871 83]}} name ^{:go/pos {:name-pos [871 89]}} n)))
+
+                    ^{:go/apos {1 [873 12]} :go/pos {:return [873 5]}} (return nil ^{:go/apos {2 [873 39]} :go/pos {:lparen [873 23] :rparen [873 89]}} (^{:go/pos {:name-pos [873 17]}} Raisef ^{:go/pos {:name-pos [873 24]}} TypeErrorType "%s expected at most 2 arguments, got %d" ^{:go/pos {:name-pos [873 82]}} name ^{:go/pos {:name-pos [873 88]}} n)))
+
+                  ^{:go/pos {:if [875 4] :lbrace [875 23] :rbrace [877 4]}} (when ^{:go/pos {:op-pos [875 7]}} (not ^{:go/pos {:lparen [875 13] :rparen [875 21]}} (^{:go/pos {:name-pos [875 8]}} isStr ^{:go/apos {2 [875 19]} :go/pos {:lbrack [875 18] :rbrack [875 20]}} (aget ^{:go/pos {:name-pos [875 14]}} args 1)))
+                    ^{:go/apos {1 [876 12]} :go/pos {:return [876 5]}} (return nil ^{:go/apos {2 [876 35] 3 [876 49]} :go/pos {:lparen [876 28] :rparen [876 63]}} (^{:go/pos {:name-pos [876 17]}} badArgument ^{:go/pos {:name-pos [876 29]}} name "argument 1" "str" ^{:go/apos {2 [876 61]} :go/pos {:lbrack [876 60] :rbrack [876 62]}} (aget ^{:go/pos {:name-pos [876 56]}} args 1))))
+
+                  (let [^{:tag ^{:go/pos {:name-pos [878 15]}} Object :go/pos {:name-pos [878 8] :tok-pos [878 4]}} params (zero ^{:go/pos {:name-pos [878 15]}} Object)]
+                    ^{:go/pos {:if [879 4] :lbrace [879 13] :rbrace [881 4]}} (when ^{:go/apos {2 [879 11]} :go/pos {:op-pos [879 9]}} (> ^{:go/pos {:name-pos [879 7]}} n 1)
+                      ^{:go/pos {:tok-pos [880 12]}} (set! ^{:go/pos {:name-pos [880 5]}} params ^{:go/apos {2 [880 19]} :go/pos {:lbrack [880 18] :rbrack [880 20]}} (aget ^{:go/pos {:name-pos [880 14]}} args 2)))
+
+                    ^{:go/pos {:lparen [882 34] :rparen [882 80]}} (^{:go/pos {:name-pos [882 11]}} _pysqlite_query_execute ^{:go/pos {:lparen [882 39] :rparen [882 47]}} (^{:go/pos {:name-pos [882 35]}} curs ^{:go/apos {2 [882 45]} :go/pos {:lbrack [882 44] :rbrack [882 46]}} (aget ^{:go/pos {:name-pos [882 40]}} args 0)) ^{:go/apos {2 [882 55]} :go/pos {:lbrack [882 54] :rbrack [882 56]}} (aget ^{:go/pos {:name-pos [882 50]}} args 0) ^{:go/pos {:name-pos [882 59]}} many ^{:go/apos {2 [882 70]} :go/pos {:lbrack [882 69] :rbrack [882 71]}} (aget ^{:go/pos {:name-pos [882 65]}} args 1) ^{:go/pos {:name-pos [882 74]}} params))))))]
+
+
+        ^{:go/apos {1 [885 7] 2 [885 18]} :go/pos {:lparen [885 6] :rparen [885 23]}} (^{:go/pos {:name-pos [885 2]}} exec "execute" false)
+        ^{:go/apos {1 [886 7] 2 [886 22]} :go/pos {:lparen [886 6] :rparen [886 26]}} (^{:go/pos {:name-pos [886 2]}} exec "executemany" true)
+        ^{:go/apos {1 [887 4]} :go/pos {:lparen [887 3] :rparen [896 3]}} (^{:go/pos {:name-pos [887 2]}} m "executescript" ^{:go/pos {:func [887 21] :lbrace [887 68] :rbrace [896 2] :return [895 3]}} (fn ^{:go/pos {:closing [887 50] :opening [887 25]}} [^{:tag ^{:go/pos {:lbrack [887 31]}} (slice ^{:go/pos {:name-pos [887 33]}} Object) :go/pos {:name-pos [887 26]}} args ^{:tag ^{:go/pos {:lbrack [887 44]}} (slice ^{:go/pos {:star [887 46]}} (* ^{:go/pos {:name-pos [887 47]}} Str)) :go/pos {:name-pos [887 41]}} kw] :results ^{:go/pos {:closing [887 66] :opening [887 52]}} [^{:go/pos {:name-pos [887 53]}} Object ^{:go/pos {:name-pos [887 61]}} error]
+            ^{:go/pos {:if [888 3] :lbrace [888 36] :rbrace [890 3]}} (when ^{:go/pos {:op-pos [888 18]}} (or ^{:go/apos {2 [888 16]} :go/pos {:op-pos [888 14]}} (> ^{:go/pos {:lparen [888 9] :rparen [888 12]}} (^{:go/pos {:name-pos [888 6]}} len ^{:go/pos {:name-pos [888 10]}} kw) 0) ^{:go/apos {2 [888 34]} :go/pos {:op-pos [888 31]}} (!= ^{:go/pos {:lparen [888 24] :rparen [888 29]}} (^{:go/pos {:name-pos [888 21]}} len ^{:go/pos {:name-pos [888 25]}} args) 2))
+              ^{:go/apos {1 [889 11]} :go/pos {:return [889 4]}} (return nil ^{:go/apos {2 [889 38]} :go/pos {:lparen [889 22] :rparen [889 129]}} (^{:go/pos {:name-pos [889 16]}} Raisef ^{:go/pos {:name-pos [889 23]}} TypeErrorType "%s.Cursor.executescript() takes exactly one argument (%d given)" ^{:go/pos {:name-pos [889 105]}} MODULE_NAME ^{:go/apos {2 [889 128]} :go/pos {:op-pos [889 127]}} (- ^{:go/pos {:lparen [889 121] :rparen [889 126]}} (^{:go/pos {:name-pos [889 118]}} len ^{:go/pos {:name-pos [889 122]}} args) 1))))
+
+            (let [^{:go/pos {:tok-pos [891 15]}} (values ^{:go/pos {:name-pos [891 3]}} script ^{:go/pos {:name-pos [891 11]}} err) ^{:go/apos {1 [891 25] 2 [891 42]} :go/pos {:lparen [891 24] :rparen [891 61]}} (^{:go/pos {:name-pos [891 18]}} strArg "executescript" "argument" ^{:go/apos {2 [891 59]} :go/pos {:lbrack [891 58] :rbrack [891 60]}} (aget ^{:go/pos {:name-pos [891 54]}} args 1))]
+              ^{:go/pos {:if [892 3] :lbrace [892 17] :rbrace [894 3]}} (when ^{:go/apos {2 [892 13]} :go/pos {:op-pos [892 10]}} (!= ^{:go/pos {:name-pos [892 6]}} err nil)
+                ^{:go/apos {1 [893 11]} :go/pos {:return [893 4]}} (return nil ^{:go/pos {:name-pos [893 16]}} err))
+
+              ^{:go/pos {:lparen [895 44] :rparen [895 66]}} (^{:go/pos {:name-pos [895 10]}} pysqlite_cursor_executescript_impl ^{:go/pos {:lparen [895 49] :rparen [895 57]}} (^{:go/pos {:name-pos [895 45]}} curs ^{:go/apos {2 [895 55]} :go/pos {:lbrack [895 54] :rbrack [895 56]}} (aget ^{:go/pos {:name-pos [895 50]}} args 0)) ^{:go/pos {:name-pos [895 60]}} script))))
+
+        ^{:go/apos {1 [897 9]} :go/pos {:lparen [897 8] :rparen [903 3]}} (^{:go/pos {:name-pos [897 2]}} noArgs "fetchone" ^{:go/pos {:func [897 21] :lbrace [897 53] :rbrace [903 2]}} (fn ^{:go/pos {:closing [897 35] :opening [897 25]}} [^{:tag ^{:go/pos {:star [897 28]}} (* ^{:go/pos {:name-pos [897 29]}} Cursor) :go/pos {:name-pos [897 26]}} c] :results ^{:go/pos {:closing [897 51] :opening [897 37]}} [^{:go/pos {:name-pos [897 38]}} Object ^{:go/pos {:name-pos [897 46]}} error]
+            (let [^{:go/pos {:tok-pos [898 12]}} (values ^{:go/pos {:name-pos [898 3]}} row ^{:go/pos {:name-pos [898 8]}} err) ^{:go/pos {:lparen [898 39] :rparen [898 41]}} (^{:go/pos {:name-pos [898 15]}} pysqlite_cursor_iternext ^{:go/pos {:name-pos [898 40]}} c)]
+              ^{:go/pos {:if [899 3] :lbrace [899 31] :rbrace [901 3]}} (when ^{:go/pos {:op-pos [899 17]}} (and ^{:go/apos {2 [899 13]} :go/pos {:op-pos [899 10]}} (== ^{:go/pos {:name-pos [899 6]}} row nil) ^{:go/apos {2 [899 27]} :go/pos {:op-pos [899 24]}} (== ^{:go/pos {:name-pos [899 20]}} err nil))
+                ^{:go/apos {2 [900 17]} :go/pos {:return [900 4]}} (return ^{:go/pos {:name-pos [900 11]}} None nil))
+
+              ^{:go/pos {:return [902 3]}} (return ^{:go/pos {:name-pos [902 10]}} row ^{:go/pos {:name-pos [902 15]}} err))))
+
+        ^{:go/apos {1 [904 4]} :go/pos {:lparen [904 3] :rparen [929 3]}} (^{:go/pos {:name-pos [904 2]}} m "fetchmany" ^{:go/pos {:func [904 17] :lbrace [904 64] :rbrace [929 2]}} (fn ^{:go/pos {:closing [904 46] :opening [904 21]}} [^{:tag ^{:go/pos {:lbrack [904 27]}} (slice ^{:go/pos {:name-pos [904 29]}} Object) :go/pos {:name-pos [904 22]}} args ^{:tag ^{:go/pos {:lbrack [904 40]}} (slice ^{:go/pos {:star [904 42]}} (* ^{:go/pos {:name-pos [904 43]}} Str)) :go/pos {:name-pos [904 37]}} kw] :results ^{:go/pos {:closing [904 62] :opening [904 48]}} [^{:go/pos {:name-pos [904 49]}} Object ^{:go/pos {:name-pos [904 57]}} error]
+            (let [^{:go/pos {:tok-pos [905 10]}} (values ^{:go/pos {:name-pos [905 3]}} a ^{:go/pos {:name-pos [905 6]}} err) ^{:go/apos {1 [905 23] 5 [905 68] 6 [905 71] 7 [905 74]} :go/pos {:lparen [905 22] :rparen [905 75]}} (^{:go/pos {:name-pos [905 13]}} parseArgs "fetchmany" ^{:go/apos {2 [905 41]} :go/pos {:lbrack [905 40] :rbrack [905 43]}} (subslice ^{:go/pos {:name-pos [905 36]}} args 1) ^{:go/pos {:name-pos [905 46]}} kw ^{:go/apos {2 [905 59]} :go/pos {:lbrace [905 58] :rbrace [905 65]}} (lit ^{:go/pos {:lbrack [905 50]}} (slice ^{:go/pos {:name-pos [905 52]}} string) "size") 0 1 0)]
+              ^{:go/pos {:if [906 3] :lbrace [906 17] :rbrace [908 3]}} (when ^{:go/apos {2 [906 13]} :go/pos {:op-pos [906 10]}} (!= ^{:go/pos {:name-pos [906 6]}} err nil)
+                ^{:go/apos {1 [907 11]} :go/pos {:return [907 4]}} (return nil ^{:go/pos {:name-pos [907 16]}} err))
+
+              (let [^{:go/pos {:name-pos [909 3] :tok-pos [909 8]}} self ^{:go/pos {:lparen [909 15] :rparen [909 23]}} (^{:go/pos {:name-pos [909 11]}} curs ^{:go/apos {2 [909 21]} :go/pos {:lbrack [909 20] :rbrack [909 22]}} (aget ^{:go/pos {:name-pos [909 16]}} args 0))
+                  ^{:go/pos {:name-pos [910 3] :tok-pos [910 11]}} maxrows ^{:go/pos {:dot [910 18] :name-pos [910 19]}} (.-arraysize ^{:go/pos {:name-pos [910 14]}} self)]
+                ^{:go/pos {:if [911 3] :lbrace [911 18] :rbrace [915 3]}} (when ^{:go/apos {2 [911 14]} :go/pos {:op-pos [911 11]}} (!= ^{:go/apos {2 [911 8]} :go/pos {:lbrack [911 7] :rbrack [911 9]}} (aget ^{:go/pos {:name-pos [911 6]}} a 0) nil)
+                  ^{:go/pos {:if [912 4] :lbrace [912 50] :rbrace [914 4]}} (when [^{:go/pos {:tok-pos [912 20]}} (set! (values ^{:go/pos {:name-pos [912 7]}} maxrows ^{:go/pos {:name-pos [912 16]}} err) ^{:go/pos {:lparen [912 31] :rparen [912 36]}} (^{:go/pos {:name-pos [912 22]}} uint32Arg ^{:go/apos {2 [912 34]} :go/pos {:lbrack [912 33] :rbrack [912 35]}} (aget ^{:go/pos {:name-pos [912 32]}} a 0)))] ^{:go/apos {2 [912 46]} :go/pos {:op-pos [912 43]}} (!= ^{:go/pos {:name-pos [912 39]}} err nil)
+                    ^{:go/apos {1 [913 12]} :go/pos {:return [913 5]}} (return nil ^{:go/pos {:name-pos [913 17]}} err)))
+
+
+                (let [^{:go/pos {:name-pos [916 3] :tok-pos [916 8]}} list ^{:go/pos {:lbrace [916 19] :rbrace [916 20]}} (lit ^{:go/pos {:lbrack [916 11]}} (slice ^{:go/pos {:name-pos [916 13]}} Object))]
+                  ^{:go/pos {:for [917 3] :lbrace [917 19] :rbrace [927 3]}} (while ^{:go/apos {2 [917 17]} :go/pos {:op-pos [917 15]}} (> ^{:go/pos {:name-pos [917 7]}} maxrows 0)
+                    (let [^{:go/pos {:tok-pos [918 13]}} (values ^{:go/pos {:name-pos [918 4]}} row ^{:go/pos {:name-pos [918 9]}} err) ^{:go/pos {:lparen [918 40] :rparen [918 45]}} (^{:go/pos {:name-pos [918 16]}} pysqlite_cursor_iternext ^{:go/pos {:name-pos [918 41]}} self)]
+                      ^{:go/pos {:if [919 4] :lbrace [919 18] :rbrace [921 4]}} (when ^{:go/apos {2 [919 14]} :go/pos {:op-pos [919 11]}} (!= ^{:go/pos {:name-pos [919 7]}} err nil)
+                        ^{:go/apos {1 [920 12]} :go/pos {:return [920 5]}} (return nil ^{:go/pos {:name-pos [920 17]}} err))
+
+                      ^{:go/pos {:if [922 4] :lbrace [922 18] :rbrace [924 4]}} (when ^{:go/apos {2 [922 14]} :go/pos {:op-pos [922 11]}} (== ^{:go/pos {:name-pos [922 7]}} row nil)
+                        ^{:go/pos {:tok-pos [923 5]}} (break))
+
+                      ^{:go/pos {:tok-pos [925 9]}} (set! ^{:go/pos {:name-pos [925 4]}} list ^{:go/pos {:lparen [925 17] :rparen [925 27]}} (^{:go/pos {:name-pos [925 11]}} append ^{:go/pos {:name-pos [925 18]}} list ^{:go/pos {:name-pos [925 24]}} row))
+                      ^{:go/pos {:tok-pos [926 11]}} (dec! ^{:go/pos {:name-pos [926 4]}} maxrows)))
+
+                  ^{:go/apos {2 [928 28]} :go/pos {:return [928 3]}} (return ^{:go/pos {:ellipsis [928 22] :lparen [928 17] :rparen [928 25]}} (^{:go/pos {:name-pos [928 10]}} NewList (spread ^{:go/pos {:name-pos [928 18]}} list)) nil))))))
+
+        ^{:go/apos {1 [930 9]} :go/pos {:lparen [930 8] :rparen [943 3]}} (^{:go/pos {:name-pos [930 2]}} noArgs "fetchall" ^{:go/pos {:func [930 21] :lbrace [930 53] :rbrace [943 2]}} (fn ^{:go/pos {:closing [930 35] :opening [930 25]}} [^{:tag ^{:go/pos {:star [930 28]}} (* ^{:go/pos {:name-pos [930 29]}} Cursor) :go/pos {:name-pos [930 26]}} c] :results ^{:go/pos {:closing [930 51] :opening [930 37]}} [^{:go/pos {:name-pos [930 38]}} Object ^{:go/pos {:name-pos [930 46]}} error]
+            (let [^{:go/pos {:name-pos [931 3] :tok-pos [931 8]}} list ^{:go/pos {:lbrace [931 19] :rbrace [931 20]}} (lit ^{:go/pos {:lbrack [931 11]}} (slice ^{:go/pos {:name-pos [931 13]}} Object))]
+              ^{:go/pos {:for [932 3] :lbrace [932 7] :rbrace [941 3]}} (while true
+                (let [^{:go/pos {:tok-pos [933 13]}} (values ^{:go/pos {:name-pos [933 4]}} row ^{:go/pos {:name-pos [933 9]}} err) ^{:go/pos {:lparen [933 40] :rparen [933 42]}} (^{:go/pos {:name-pos [933 16]}} pysqlite_cursor_iternext ^{:go/pos {:name-pos [933 41]}} c)]
+                  ^{:go/pos {:if [934 4] :lbrace [934 18] :rbrace [936 4]}} (when ^{:go/apos {2 [934 14]} :go/pos {:op-pos [934 11]}} (!= ^{:go/pos {:name-pos [934 7]}} err nil)
+                    ^{:go/apos {1 [935 12]} :go/pos {:return [935 5]}} (return nil ^{:go/pos {:name-pos [935 17]}} err))
+
+                  ^{:go/pos {:if [937 4] :lbrace [937 18] :rbrace [939 4]}} (when ^{:go/apos {2 [937 14]} :go/pos {:op-pos [937 11]}} (== ^{:go/pos {:name-pos [937 7]}} row nil)
+                    ^{:go/pos {:tok-pos [938 5]}} (break))
+
+                  ^{:go/pos {:tok-pos [940 9]}} (set! ^{:go/pos {:name-pos [940 4]}} list ^{:go/pos {:lparen [940 17] :rparen [940 27]}} (^{:go/pos {:name-pos [940 11]}} append ^{:go/pos {:name-pos [940 18]}} list ^{:go/pos {:name-pos [940 24]}} row))))
+
+              ^{:go/apos {2 [942 28]} :go/pos {:return [942 3]}} (return ^{:go/pos {:ellipsis [942 22] :lparen [942 17] :rparen [942 25]}} (^{:go/pos {:name-pos [942 10]}} NewList (spread ^{:go/pos {:name-pos [942 18]}} list)) nil))))
+
+        ^{:go/apos {1 [944 4]} :go/pos {:lparen [944 3] :rparen [949 3]}} (^{:go/pos {:name-pos [944 2]}} m "setinputsizes" ^{:go/pos {:func [944 21] :lbrace [944 68] :rbrace [949 2]}} (fn ^{:go/pos {:closing [944 50] :opening [944 25]}} [^{:tag ^{:go/pos {:lbrack [944 31]}} (slice ^{:go/pos {:name-pos [944 33]}} Object) :go/pos {:name-pos [944 26]}} args ^{:tag ^{:go/pos {:lbrack [944 44]}} (slice ^{:go/pos {:star [944 46]}} (* ^{:go/pos {:name-pos [944 47]}} Str)) :go/pos {:name-pos [944 41]}} kw] :results ^{:go/pos {:closing [944 66] :opening [944 52]}} [^{:go/pos {:name-pos [944 53]}} Object ^{:go/pos {:name-pos [944 61]}} error]
+            ^{:go/pos {:if [945 3] :lbrace [945 36] :rbrace [947 3]}} (when ^{:go/pos {:op-pos [945 18]}} (or ^{:go/apos {2 [945 16]} :go/pos {:op-pos [945 14]}} (> ^{:go/pos {:lparen [945 9] :rparen [945 12]}} (^{:go/pos {:name-pos [945 6]}} len ^{:go/pos {:name-pos [945 10]}} kw) 0) ^{:go/apos {2 [945 34]} :go/pos {:op-pos [945 31]}} (!= ^{:go/pos {:lparen [945 24] :rparen [945 29]}} (^{:go/pos {:name-pos [945 21]}} len ^{:go/pos {:name-pos [945 25]}} args) 2))
+              ^{:go/apos {1 [946 11]} :go/pos {:return [946 4]}} (return nil ^{:go/apos {2 [946 38]} :go/pos {:lparen [946 22] :rparen [946 129]}} (^{:go/pos {:name-pos [946 16]}} Raisef ^{:go/pos {:name-pos [946 23]}} TypeErrorType "%s.Cursor.setinputsizes() takes exactly one argument (%d given)" ^{:go/pos {:name-pos [946 105]}} MODULE_NAME ^{:go/apos {2 [946 128]} :go/pos {:op-pos [946 127]}} (- ^{:go/pos {:lparen [946 121] :rparen [946 126]}} (^{:go/pos {:name-pos [946 118]}} len ^{:go/pos {:name-pos [946 122]}} args) 1))))
+
+            ^{:go/apos {2 [948 16]} :go/pos {:return [948 3]}} (return ^{:go/pos {:name-pos [948 10]}} None nil)))
+
+        ^{:go/apos {1 [950 4]} :go/pos {:lparen [950 3] :rparen [961 3]}} (^{:go/pos {:name-pos [950 2]}} m "setoutputsize" ^{:go/pos {:func [950 21] :lbrace [950 68] :rbrace [961 2]}} (fn ^{:go/pos {:closing [950 50] :opening [950 25]}} [^{:tag ^{:go/pos {:lbrack [950 31]}} (slice ^{:go/pos {:name-pos [950 33]}} Object) :go/pos {:name-pos [950 26]}} args ^{:tag ^{:go/pos {:lbrack [950 44]}} (slice ^{:go/pos {:star [950 46]}} (* ^{:go/pos {:name-pos [950 47]}} Str)) :go/pos {:name-pos [950 41]}} kw] :results ^{:go/pos {:closing [950 66] :opening [950 52]}} [^{:go/pos {:name-pos [950 53]}} Object ^{:go/pos {:name-pos [950 61]}} error]
+            ^{:go/pos {:if [951 3] :lbrace [951 18] :rbrace [953 3]}} (when ^{:go/apos {2 [951 16]} :go/pos {:op-pos [951 14]}} (> ^{:go/pos {:lparen [951 9] :rparen [951 12]}} (^{:go/pos {:name-pos [951 6]}} len ^{:go/pos {:name-pos [951 10]}} kw) 0)
+              ^{:go/apos {1 [952 11]} :go/pos {:return [952 4]}} (return nil ^{:go/apos {2 [952 37]} :go/pos {:lparen [952 21] :rparen [952 81]}} (^{:go/pos {:name-pos [952 16]}} Raise ^{:go/pos {:name-pos [952 22]}} TypeErrorType "setoutputsize() takes no keyword arguments")))
+
+            ^{:go/pos {:if [954 3] :lbrace [954 41] :rbrace [959 3]}} (when [^{:go/pos {:name-pos [954 6] :tok-pos [954 8]}} n ^{:go/apos {2 [954 23]} :go/pos {:op-pos [954 21]}} (- ^{:go/pos {:lparen [954 14] :rparen [954 19]}} (^{:go/pos {:name-pos [954 11]}} len ^{:go/pos {:name-pos [954 15]}} args) 1)] ^{:go/pos {:op-pos [954 32]}} (or ^{:go/apos {2 [954 30]} :go/pos {:op-pos [954 28]}} (< ^{:go/pos {:name-pos [954 26]}} n 1) ^{:go/apos {2 [954 39]} :go/pos {:op-pos [954 37]}} (> ^{:go/pos {:name-pos [954 35]}} n 2))
+              ^{:go/pos {:if [955 4] :lbrace [955 13] :rbrace [957 4]}} (when ^{:go/apos {2 [955 11]} :go/pos {:op-pos [955 9]}} (< ^{:go/pos {:name-pos [955 7]}} n 1)
+                ^{:go/apos {1 [956 12]} :go/pos {:return [956 5]}} (return nil ^{:go/apos {2 [956 39]} :go/pos {:lparen [956 23] :rparen [956 94]}} (^{:go/pos {:name-pos [956 17]}} Raisef ^{:go/pos {:name-pos [956 24]}} TypeErrorType "setoutputsize expected at least 1 argument, got %d" ^{:go/pos {:name-pos [956 93]}} n)))
+
+              ^{:go/apos {1 [958 11]} :go/pos {:return [958 4]}} (return nil ^{:go/apos {2 [958 38]} :go/pos {:lparen [958 22] :rparen [958 93]}} (^{:go/pos {:name-pos [958 16]}} Raisef ^{:go/pos {:name-pos [958 23]}} TypeErrorType "setoutputsize expected at most 2 arguments, got %d" ^{:go/pos {:name-pos [958 92]}} n)))
+
+            ^{:go/apos {2 [960 16]} :go/pos {:return [960 3]}} (return ^{:go/pos {:name-pos [960 10]}} None nil)))
+
+        (let [^{:go/pos {:name-pos [962 2] :tok-pos [962 4]}} g ^{:go/pos {:func [962 7] :lbrace [962 51] :rbrace [964 2]}} (fn ^{:go/pos {:closing [962 49] :opening [962 11]}} [^{:tag ^{:go/pos {:name-pos [962 17]}} string :go/pos {:name-pos [962 12]}} name ^{:tag ^{:go/pos {:func [962 27]}} (func ^{:go/pos {:closing [962 41] :opening [962 31]}} [^{:tag ^{:go/pos {:star [962 34]}} (* ^{:go/pos {:name-pos [962 35]}} Cursor) :go/pos {:name-pos [962 32]}} c] [^{:go/pos {:name-pos [962 43]}} Object]) :go/pos {:name-pos [962 25]}} f]
+              ^{:go/apos {4 [963 81]} :go/pos {:lparen [963 12] :rparen [963 84]}} (^{:go/pos {:name-pos [963 3]}} AddGetSet ^{:go/pos {:name-pos [963 13]}} t ^{:go/pos {:name-pos [963 16]}} name ^{:go/pos {:func [963 22] :lbrace [963 53] :rbrace [963 78]}} (fn ^{:go/pos {:closing [963 35] :opening [963 26]}} [^{:tag ^{:go/pos {:name-pos [963 29]}} Object :go/pos {:name-pos [963 27]}} o] :results ^{:go/pos {:closing [963 51] :opening [963 37]}} [^{:go/pos {:name-pos [963 38]}} Object ^{:go/pos {:name-pos [963 46]}} error] ^{:go/apos {2 [963 74]} :go/pos {:return [963 55]}} (return ^{:go/pos {:lparen [963 63] :rparen [963 71]}} (^{:go/pos {:name-pos [963 62]}} f ^{:go/pos {:lparen [963 68] :rparen [963 70]}} (^{:go/pos {:name-pos [963 64]}} curs ^{:go/pos {:name-pos [963 69]}} o)) nil)) nil))]
+
+          ^{:go/apos {1 [965 4]} :go/pos {:lparen [965 3] :rparen [965 69]}} (^{:go/pos {:name-pos [965 2]}} g "connection" ^{:go/pos {:func [965 18] :lbrace [965 41] :rbrace [965 68] :return [965 43]}} (fn ^{:tag ^{:go/pos {:name-pos [965 34]}} Object :go/pos {:closing [965 32] :opening [965 22]}} [^{:tag ^{:go/pos {:star [965 25]}} (* ^{:go/pos {:name-pos [965 26]}} Cursor) :go/pos {:name-pos [965 23]}} c] ^{:go/pos {:lparen [965 56] :rparen [965 66]}} (^{:go/pos {:name-pos [965 50]}} orNone ^{:go/pos {:dot [965 58] :name-pos [965 59]}} (.-connObj ^{:go/pos {:name-pos [965 57]}} c))))
+          ^{:go/apos {1 [966 4]} :go/pos {:lparen [966 3] :rparen [966 74]}} (^{:go/pos {:name-pos [966 2]}} g "description" ^{:go/pos {:func [966 19] :lbrace [966 42] :rbrace [966 73] :return [966 44]}} (fn ^{:tag ^{:go/pos {:name-pos [966 35]}} Object :go/pos {:closing [966 33] :opening [966 23]}} [^{:tag ^{:go/pos {:star [966 26]}} (* ^{:go/pos {:name-pos [966 27]}} Cursor) :go/pos {:name-pos [966 24]}} c] ^{:go/pos {:lparen [966 57] :rparen [966 71]}} (^{:go/pos {:name-pos [966 51]}} orNone ^{:go/pos {:dot [966 59] :name-pos [966 60]}} (.-description ^{:go/pos {:name-pos [966 58]}} c))))
+          ^{:go/apos {1 [967 4]} :go/pos {:lparen [967 3] :rparen [967 70]}} (^{:go/pos {:name-pos [967 2]}} g "lastrowid" ^{:go/pos {:func [967 17] :lbrace [967 40] :rbrace [967 69] :return [967 42]}} (fn ^{:tag ^{:go/pos {:name-pos [967 33]}} Object :go/pos {:closing [967 31] :opening [967 21]}} [^{:tag ^{:go/pos {:star [967 24]}} (* ^{:go/pos {:name-pos [967 25]}} Cursor) :go/pos {:name-pos [967 22]}} c] ^{:go/pos {:lparen [967 55] :rparen [967 67]}} (^{:go/pos {:name-pos [967 49]}} orNone ^{:go/pos {:dot [967 57] :name-pos [967 58]}} (.-lastrowid ^{:go/pos {:name-pos [967 56]}} c))))
+          ^{:go/apos {1 [968 4]} :go/pos {:lparen [968 3] :rparen [968 68]}} (^{:go/pos {:name-pos [968 2]}} g "rowcount" ^{:go/pos {:func [968 16] :lbrace [968 39] :rbrace [968 67] :return [968 41]}} (fn ^{:tag ^{:go/pos {:name-pos [968 32]}} Object :go/pos {:closing [968 30] :opening [968 20]}} [^{:tag ^{:go/pos {:star [968 23]}} (* ^{:go/pos {:name-pos [968 24]}} Cursor) :go/pos {:name-pos [968 21]}} c] ^{:go/pos {:lparen [968 54] :rparen [968 65]}} (^{:go/pos {:name-pos [968 48]}} NewInt ^{:go/pos {:dot [968 56] :name-pos [968 57]}} (.-rowcount ^{:go/pos {:name-pos [968 55]}} c))))
+          ^{:go/apos {2 [969 15]} :go/pos {:lparen [969 11] :rparen [980 4]}} (^{:go/pos {:name-pos [969 2]}} AddGetSet ^{:go/pos {:name-pos [969 12]}} t "arraysize" ^{:go/pos {:func [969 28] :lbrace [969 59] :rbrace [969 106]}} (fn ^{:go/pos {:closing [969 41] :opening [969 32]}} [^{:tag ^{:go/pos {:name-pos [969 35]}} Object :go/pos {:name-pos [969 33]}} o] :results ^{:go/pos {:closing [969 57] :opening [969 43]}} [^{:go/pos {:name-pos [969 44]}} Object ^{:go/pos {:name-pos [969 52]}} error] ^{:go/apos {2 [969 102]} :go/pos {:return [969 61]}} (return ^{:go/pos {:lparen [969 74] :rparen [969 99]}} (^{:go/pos {:name-pos [969 68]}} NewInt ^{:go/pos {:lparen [969 80] :rparen [969 98]}} (conv ^{:go/pos {:name-pos [969 75]}} int64 ^{:go/pos {:dot [969 88] :name-pos [969 89]}} (.-arraysize ^{:go/pos {:lparen [969 85] :rparen [969 87]}} (^{:go/pos {:name-pos [969 81]}} curs ^{:go/pos {:name-pos [969 86]}} o)))) nil))
+            ^{:go/pos {:func [970 3] :lbrace [970 27] :rbrace [980 3] :return [979 4]}} (fn ^{:tag ^{:go/pos {:name-pos [970 21]}} error :go/pos {:closing [970 19] :opening [970 7]}} [^{:tag ^{:go/pos {:name-pos [970 13]}} Object :go/pos {:name-pos [970 8]}} o ^{:tag ^{:go/pos {:name-pos [970 13]}} Object :go/pos {:name-pos [970 11]}} v]
+              ^{:go/pos {:if [971 4] :lbrace [971 16] :rbrace [973 4]}} (when ^{:go/apos {2 [971 12]} :go/pos {:op-pos [971 9]}} (== ^{:go/pos {:name-pos [971 7]}} v nil)
+                ^{:go/pos {:return [972 5]}} (return ^{:go/apos {2 [972 39]} :go/pos {:lparen [972 18] :rparen [972 107]}} (^{:go/pos {:name-pos [972 12]}} Raisef ^{:go/pos {:name-pos [972 19]}} AttributeErrorType "attribute 'arraysize' of '%s' objects cannot be deleted" ^{:go/pos {:lparen [972 104] :rparen [972 106]}} (^{:go/pos {:name-pos [972 98]}} tpName ^{:go/pos {:name-pos [972 105]}} o))))
+
+              ^{:go/apos {4 [979 11]}} (let [^{:go/pos {:tok-pos [974 11]}} (values ^{:go/pos {:name-pos [974 4]}} n ^{:go/pos {:name-pos [974 7]}} err) ^{:go/pos {:lparen [974 23] :rparen [974 25]}} (^{:go/pos {:name-pos [974 14]}} uint32Arg ^{:go/pos {:name-pos [974 24]}} v)]
+                ^{:go/pos {:if [975 4] :lbrace [975 18] :rbrace [977 4]}} (when ^{:go/apos {2 [975 14]} :go/pos {:op-pos [975 11]}} (!= ^{:go/pos {:name-pos [975 7]}} err nil)
+                  ^{:go/pos {:return [976 5]}} (return ^{:go/pos {:name-pos [976 12]}} err))
+
+                ^{:go/pos {:tok-pos [978 22]}} (set! ^{:go/pos {:dot [978 11] :name-pos [978 12]}} (.-arraysize ^{:go/pos {:lparen [978 8] :rparen [978 10]}} (^{:go/pos {:name-pos [978 4]}} curs ^{:go/pos {:name-pos [978 9]}} o)) ^{:go/pos {:name-pos [978 24]}} n)
+                nil)))
+
+          ^{:go/apos {2 [981 15]} :go/pos {:lparen [981 11] :rparen [988 4]}} (^{:go/pos {:name-pos [981 2]}} AddGetSet ^{:go/pos {:name-pos [981 12]}} t "row_factory" ^{:go/pos {:func [981 30] :lbrace [981 61] :rbrace [981 103]}} (fn ^{:go/pos {:closing [981 43] :opening [981 34]}} [^{:tag ^{:go/pos {:name-pos [981 37]}} Object :go/pos {:name-pos [981 35]}} o] :results ^{:go/pos {:closing [981 59] :opening [981 45]}} [^{:go/pos {:name-pos [981 46]}} Object ^{:go/pos {:name-pos [981 54]}} error] ^{:go/apos {2 [981 99]} :go/pos {:return [981 63]}} (return ^{:go/pos {:lparen [981 76] :rparen [981 96]}} (^{:go/pos {:name-pos [981 70]}} orNone ^{:go/pos {:dot [981 84] :name-pos [981 85]}} (.-row_factory ^{:go/pos {:lparen [981 81] :rparen [981 83]}} (^{:go/pos {:name-pos [981 77]}} curs ^{:go/pos {:name-pos [981 82]}} o))) nil))
+            ^{:go/apos {4 [987 11]} :go/pos {:func [982 3] :lbrace [982 27] :rbrace [988 3] :return [987 4]}} (fn ^{:tag ^{:go/pos {:name-pos [982 21]}} error :go/pos {:closing [982 19] :opening [982 7]}} [^{:tag ^{:go/pos {:name-pos [982 13]}} Object :go/pos {:name-pos [982 8]}} o ^{:tag ^{:go/pos {:name-pos [982 13]}} Object :go/pos {:name-pos [982 11]}} v]
+              ^{:go/pos {:if [983 4] :lbrace [983 16] :rbrace [985 4]}} (when ^{:go/apos {2 [983 12]} :go/pos {:op-pos [983 9]}} (== ^{:go/pos {:name-pos [983 7]}} v nil)
+                ^{:go/pos {:return [984 5]}} (return ^{:go/apos {2 [984 38]} :go/pos {:lparen [984 17] :rparen [984 75]}} (^{:go/pos {:name-pos [984 12]}} Raise ^{:go/pos {:name-pos [984 18]}} AttributeErrorType "cannot delete row_factory attribute")))
+
+              ^{:go/pos {:tok-pos [986 24]}} (set! ^{:go/pos {:dot [986 11] :name-pos [986 12]}} (.-row_factory ^{:go/pos {:lparen [986 8] :rparen [986 10]}} (^{:go/pos {:name-pos [986 4]}} curs ^{:go/pos {:name-pos [986 9]}} o)) ^{:go/pos {:name-pos [986 26]}} v)
+              nil)))))))

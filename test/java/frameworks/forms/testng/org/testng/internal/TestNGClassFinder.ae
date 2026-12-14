@@ -1,0 +1,236 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/TestNGClassFinder.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect Constructor Method Modifier)
+        '(java.util Arrays List Map Map$Entry Set)
+        '(java.util.function Function)
+        '(org.testng DataProviderHolder
+                     IClass
+                     IInstanceInfo
+                     ITestContext
+                     ITestObjectFactory
+                     TestNGException)
+        '(org.testng.annotations IAnnotation IObjectFactoryAnnotation)
+        '(org.testng.collections Lists Maps)
+        '(org.testng.internal.annotations AnnotationHelper IAnnotationFinder)
+        '(org.testng.xml XmlClass))
+
+(defclass ^:public TestNGClassFinder
+  :extends BaseClassFinder
+
+  (field ^:private ^:static ^:final ^String PREFIX "[TestNGClassFinder]")
+
+  (field ^:private ^:final ^ITestContext m_testContext)
+
+  (field ^:private ^:final ^{:tag (Map (Class ?) (List Object))} m_instanceMap (Maps/newHashMap))
+
+  (field ^:private ^:final ^DataProviderHolder holder)
+
+  (field ^:private ^:final ^ITestObjectFactory objectFactory)
+
+  (field ^:private ^:final ^IAnnotationFinder annotationFinder)
+
+  (field ^:private ^String m_factoryCreationFailedMessage nil)
+
+  (method ^:public getFactoryCreationFailedMessage ^String [this]
+    m_factoryCreationFailedMessage)
+
+  (constructor ^:public [this ^ClassInfoMap cim ^{:tag (Map (Class ?) (List Object))} instanceMap
+                         ^IConfiguration configuration ^ITestContext testContext
+                         ^DataProviderHolder holder]
+    (when (nil? instanceMap) (throw (IllegalArgumentException. "instanceMap must not be null")))
+    (set! m_testContext testContext)
+    (set! (.-holder this) holder)
+    (set! annotationFinder (.getAnnotationFinder configuration))
+    (let [^{:tag (Set (Class ?))} allClasses (.getClasses cim)]
+      (if (nil? (.getObjectFactory configuration))
+          (set! objectFactory (.createObjectFactory this allClasses))
+          (set! objectFactory (.getObjectFactory configuration)))
+      (for-each [^{:tag (Class ?)} cls allClasses]
+        (.processClass this cim instanceMap configuration cls))
+      (for-each [^{:tag (Map$Entry (Class ?) (List Object))} entry (.entrySet m_instanceMap)]
+        (let [^{:tag (Class ?)} clazz (cast Class (.getKey entry))]
+          (for-each [instance (cast List (.getValue entry))]
+            (let [ic (.getIClass this clazz)] (when (some? ic) (.addInstance ic instance))))))))
+
+  (method ^:private processClass ^void [this ^ClassInfoMap cim
+                                        ^{:tag (Map (Class ?) (List Object))} instanceMap
+                                        ^IConfiguration configuration ^{:tag (Class ?)} cls]
+    (cond
+      (nil? cls) (Utils/log PREFIX 5 "[WARN] FOUND NULL CLASS")
+      (TestNGClassFinder/isNotTestNGClass cls annotationFinder)
+        (Utils/log PREFIX 3 (java-str "SKIPPING CLASS " cls " no TestNG annotations found"))
+      :else
+        (let [^{:tag (List Object)} allInstances (cast List (.get instanceMap cls))
+              thisInstance (when (and (some? allInstances) (not (.isEmpty allInstances)))
+                             (.get allInstances 0))]
+          (cond
+            (and (nil? thisInstance) (Modifier/isAbstract (.getModifiers cls)))
+              (Utils/log ""
+                         5
+                         (java-str
+                           "[WARN] Found an abstract class with no valid instance attached: "
+                           cls))
+            (and (nil? thisInstance) (.isAnonymousClass cls))
+              (Utils/log ""
+                         5
+                         (java-str "[WARN] Found an anonymous class with no valid instance attached"
+                                   cls))
+            :else
+              (let [ic (.findOrCreateIClass this
+                                            m_testContext
+                                            cls
+                                            (.getXmlClass cim cls)
+                                            thisInstance
+                                            annotationFinder
+                                            objectFactory)]
+                (when (some? ic)
+                  (.putIClass this cls ic)
+                  (let [^{:tag (List ConstructorOrMethod)} factoryMethods
+                          (ClassHelper/findDeclaredFactoryMethods cls annotationFinder)]
+                    (for-each [^ConstructorOrMethod factoryMethod factoryMethods]
+                      (.processMethod this configuration ic factoryMethod)))))))))
+
+  (method ^:private processMethod ^void [this ^IConfiguration configuration ^IClass ic
+                                         ^ConstructorOrMethod factoryMethod]
+    (when-not (not (.getEnabled factoryMethod))
+      (let [moreClasses (.processFactory this ic factoryMethod)]
+        (when-not (.isEmpty moreClasses)
+          (let [finder (TestNGClassFinder. moreClasses
+                                           m_instanceMap
+                                           configuration
+                                           m_testContext
+                                           (DataProviderHolder.))]
+            (for-each [^IClass ic2 (.findTestClasses finder)]
+              (.putIClass this (.getRealClass ic2) ic2)))))))
+
+  (method ^:private ^:static excludeFactory ^boolean [^FactoryMethod fm ^ITestContext ctx]
+    (and (not (== (alength (.getGroups fm)) 0))
+         (.containsAll (.getExcludedGroups (.getCurrentXmlTest ctx))
+                       (Arrays/asList (.getGroups fm)))))
+
+  (method ^:private processFactory ^ClassInfoMap [this ^IClass ic ^ConstructorOrMethod factoryMethod]
+    (let [theseInstances (.getInstances ic false)
+          instance (when-not (== (alength theseInstances) 0) (aget theseInstances 0))
+          fm (FactoryMethod. factoryMethod
+                             instance
+                             annotationFinder
+                             m_testContext
+                             objectFactory
+                             holder)
+          moreClasses (ClassInfoMap.)]
+      (if (TestNGClassFinder/excludeFactory fm m_testContext)
+          moreClasses
+          (let [^:mutable ^int i 0]
+            (for-each [o (.invoke fm)]
+              (when (nil? o)
+                (throw (TestNGException.
+                         (java-str "The factory " fm " returned a null instanceat index " i))))
+              (let [^:mutable ^{:tag (Class ?)} oneMoreClass nil
+                    objToInspect (IParameterInfo/embeddedInstance o)]
+                (if (.isAssignableFrom IInstanceInfo (.getClass objToInspect))
+                    (let [^{:tag (IInstanceInfo ?)} ii (cast IInstanceInfo objToInspect)]
+                      (.addInstance this ii)
+                      (set! oneMoreClass (.getInstanceClass ii)))
+                    (do (.addInstance this o) (set! oneMoreClass (.getClass objToInspect))))
+                (when-not (.classExists this oneMoreClass) (.addClass moreClasses oneMoreClass))
+                (set! i (unchecked-inc-int i))))
+            (set! (.-m_factoryCreationFailedMessage this) (.getFactoryCreationFailedMessage fm))
+            moreClasses))))
+
+  (method ^:private createObjectFactory ^ITestObjectFactory [this ^{:tag (Set (Class ?))} allClasses]
+    (let [^:mutable ^ITestObjectFactory objectFactory nil]
+      (set! objectFactory (ObjectFactoryImpl.))
+      (for-each [^{:tag (Class ?)} cls allClasses]
+        (try
+          (when (some? cls)
+            (let [^:mutable ^Method/1 ms nil]
+              (try
+                (set! ms (.getMethods cls))
+                (catch NoClassDefFoundError e
+                  (Utils/log PREFIX
+                             5
+                             (java-str "[WARN] Can't link and determine methods of "
+                                       cls
+                                       "("
+                                       (.getMessage e)
+                                       ")"))
+                  (set! ms (new Method/1 0))))
+              (for-each [^Method m ms]
+                (let [a (.findAnnotation annotationFinder m IObjectFactoryAnnotation)]
+                  (when (some? a)
+                    (when-not (.isAssignableFrom ITestObjectFactory (.getReturnType m))
+                      (throw (TestNGException.
+                               (java-str "Return type of " m " is not IObjectFactory"))))
+                    (try
+                      (let [instance (.newInstance cls)]
+                        (if (and (> (alength (.getParameterTypes m)) 0)
+                                 (.equals (aget (.getParameterTypes m) 0) ITestContext))
+                            (set! objectFactory
+                                  (cast ITestObjectFactory (.invoke m instance m_testContext)))
+                            (set! objectFactory (cast ITestObjectFactory (.invoke m instance))))
+                        (return objectFactory))
+                      (catch Exception ex
+                        (throw (TestNGException.
+                                 (java-str "Error creating object factory: " cls)
+                                 ex)))))))))
+          (catch NoClassDefFoundError e
+            (Utils/log PREFIX
+                       1
+                       (java-str "Unable to read methods on class "
+                                 (.getName cls)
+                                 " - unable to resolve class reference "
+                                 (.getMessage e)))
+            (for-each [^XmlClass xmlClass (.getXmlClasses (.getCurrentXmlTest m_testContext))]
+              (when (and (.loadClasses xmlClass) (.equals (.getName xmlClass) (.getName cls)))
+                (throw e))))))
+      objectFactory))
+
+  (method ^:private ^:static isNotTestNGClass ^boolean [^{:tag (Class ?)} c
+                                                        ^IAnnotationFinder annotationFinder]
+    (not (TestNGClassFinder/isTestNGClass c annotationFinder)))
+
+  (method ^:private ^:static isTestNGClass ^boolean [^{:tag (Class ?)} c
+                                                     ^IAnnotationFinder annotationFinder]
+    (let [^:mutable ^{:tag (Class ?)} cls c
+          ^:mutable result false]
+      (try
+        (for-each [^{:tag (Class (? extends IAnnotation))} annotation
+                     (AnnotationHelper/getAllAnnotations)]
+          (set! cls c)
+          (while (some? cls)
+            (for-each [^Method m (ClassHelper/getAvailableMethods cls)]
+              (let [ma (.findAnnotation annotationFinder cls m annotation)]
+                (when (some? ma) (set! result true))))
+            (let [a (.findAnnotation annotationFinder cls annotation)]
+              (when (some? a) (set! result true))
+              (for-each [^Constructor ctor (.getConstructors cls)]
+                (let [ca (.findAnnotation annotationFinder ctor annotation)]
+                  (when (some? ca) (set! result true)))))
+            (set! cls (.getSuperclass cls))))
+        result
+        (catch NoClassDefFoundError e
+          (Utils/log PREFIX
+                     1
+                     (java-str "Unable to read methods on class "
+                               (.getName cls)
+                               " - unable to resolve class reference "
+                               (.getMessage e)))
+          false))))
+
+  (method ^:private addInstance :type-params [T] ^void [this ^{:tag (IInstanceInfo T)} ii]
+    (.addInstance this (.getInstanceClass ii) (.getInstance ii)))
+
+  (method ^:private addInstance ^void [this o]
+    (.addInstance this (.getClass (IParameterInfo/embeddedInstance o)) o))
+
+  (method ^:private addInstance :type-params [T (S extends T)] ^void [this ^{:tag (Class S)} clazz
+                                                                      ^T instance]
+    (let [^{:tag (List Object)} instances (cast List
+                                                (.computeIfAbsent
+                                                  m_instanceMap
+                                                  clazz
+                                                  (lambda Function ^List [^Class key]
+                                                    (Lists/newArrayList))))]
+      (.add instances instance))))

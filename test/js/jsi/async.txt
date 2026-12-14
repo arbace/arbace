@@ -1,0 +1,166 @@
+# jsi selfcheck async (doc/js/SPEC.md §11.4.4, §12, JS5.2a): async functions, arrows and methods, await, %AsyncFunction% and
+# the coroutines a suspended async body holds, a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header).
+# Each EXPECTED is written from ECMA-262 (the clause in the section's comment), never from an engine: a log's order is the order
+# of the jobs the clauses queue, worked out job by job. The ops slRun, slStrict: selfchecksloppy.ae's (the script, then the queue
+# drained); hostRun: selfcheckhost.ae's; asyncHold, asyncPending, asyncDrain, asyncJobs: selfcheckasync.ae's; genBase,
+# genGoroutines, genLive, genCollect, genRelease: selfcheckgen.ae's (an async body's coroutine counted as a generator's). A log's
+# entries are joined with ",".
+
+# a call (§15.8.4 EvaluateAsyncFunctionBody, §27.7.5.1 AsyncFunctionStart): a new promise of the function's realm, the body run
+# at once up to its first await; FunctionDeclarationInstantiation's throw and the body's throw reject the promise
+call-returns-promise slRun "async function f() {} Object.getPrototypeOf(f()) === Promise.prototype" => true
+call-new-promise-each slRun "async function f() {} f() !== f()" => true
+call-body-sync slRun "var log = []; async function f() { log.push('body'); } f(); log.push('after'); log.join()" => "body,after"
+call-runs-to-await slRun "var log = []; async function f() { log.push(1); await 0; log.push(3); } f(); log.push(2); log.join()" => "1,2"
+call-resumes-later slRun "var log = []; async function f() { log.push(1); await 0; log.push(3); } f(); log.push(2); 0" ; slRun "log.join()" => "1,2,3"
+call-fulfils-return slRun "var r; async function f() { return 4; } f().then(function (v) { r = v; }); 0" ; slRun "r" => 4
+call-fulfils-undefined slRun "var r = 0; async function f() {} f().then(function (v) { r = v; }); 0" ; slRun "r" => undefined
+call-throw-no-sync-throw slRun "async function f() { throw 1; } try { f(); 'no throw' } catch (e) { 'threw' }" => "no throw"
+call-throw-rejects slRun "var r; async function f() { throw 'e'; } f().catch(function (e) { r = e; }); 0" ; slRun "r" => "e"
+call-throw-after-await-rejects slRun "var r; async function f() { await 0; throw 'late'; } f().catch(function (e) { r = e; }); 0" ; slRun "r" => "late"
+call-params-throw-rejects slRun "var r; async function f(a = (function () { throw 'p'; })()) {} try { f().catch(function (e) { r = e; }); } catch (e) { r = 'sync ' + e; } 0" ; slRun "r" => "p"
+call-pattern-throw-rejects slRun "var r; async function f({ a }) {} f().catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+call-params-sync slRun "var log = []; async function f(a = log.push('param')) { log.push('body'); } f(); log.push('after'); log.join()" => "param,body,after"
+call-arguments slRun "var r; async function f() { r = arguments.length; } f(1, 2, 3); r" => 3
+call-arguments-mapped slRun "var r; async function f(a) { a = 9; r = arguments[0]; } f(1); r" => 9
+call-this-sloppy slRun "var r; async function f() { r = this; } f(); r === this" => true
+call-this-strict slStrict "var r = 0; async function f() { r = this; } f(); r" => undefined
+call-this-call slRun "var r; async function f() { r = this.v; } f.call({ v: 6 }); r" => 6
+call-rest slRun "var r; async function f(...a) { r = a.join(); } f(1, 2); r" => "1,2"
+call-not-constructor slRun "async function f() {} try { new f(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+call-reject-reason-identity slRun "var o = {}, r; async function f() { throw o; } f().catch(function (e) { r = e === o; }); 0" ; slRun "r" => true
+call-return-thenable slRun "var r; async function f() { return { then: function (g) { g('t'); } }; } f().then(function (v) { r = v; }); 0" ; slRun "r" => "t"
+call-return-rejected slRun "var r; async function f() { return Promise.reject('x'); } f().catch(function (e) { r = e; }); 0" ; slRun "r" => "x"
+call-self-resolution slRun "var r, p; async function f() { await null; return p; } p = f(); p.catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+call-recursive slRun "var r; async function f(n) { return n == 0 ? 0 : n + await f(n - 1); } f(4).then(function (v) { r = v; }); 0" ; slRun "r" => 10
+call-reentrant-concurrent slRun "var log = []; async function f(x) { log.push(x + 1); await 0; log.push(x + 2); await 0; log.push(x + 3); } f('a'); f('b'); 0" ; slRun "log.join()" => "a1,b1,a2,b2,a3,b3"
+call-return-after-await slRun "var r; async function f() { var x = await 2; return x * 3; } f().then(function (v) { r = v; }); 0" ; slRun "r" => 6
+
+# await (§27.7.5.3): PromiseResolve(%Promise%, value), then the body resumed by a reaction job with the value or the reason
+await-value slRun "var r; async function f() { r = await 5; } f(); 0" ; slRun "r" => 5
+await-undefined slRun "var r = 0; async function f() { r = await undefined; } f(); 0" ; slRun "r" => undefined
+await-promise-value slRun "var r; async function f() { r = await Promise.resolve('p'); } f(); 0" ; slRun "r" => "p"
+await-rejected-throws slRun "var r; async function f() { try { await Promise.reject('no'); } catch (e) { r = 'caught ' + e; } } f(); 0" ; slRun "r" => "caught no"
+await-rejected-uncaught slRun "var r; async function f() { await Promise.reject('no'); r = 'after'; } f().catch(function (e) { r = 'rejected ' + e; }); 0" ; slRun "r" => "rejected no"
+await-finally-runs slRun "var log = []; async function f() { try { await Promise.reject(1); } finally { log.push('finally'); } } f().catch(function (e) { log.push('rejected ' + e); }); 0" ; slRun "log.join()" => "finally,rejected 1"
+await-in-finally slRun "var log = []; async function f() { try { return 1; } finally { log.push(await 'f'); } } f().then(function (v) { log.push('v' + v); }); 0" ; slRun "log.join()" => "f,v1"
+await-in-loop slRun "var r = 0; async function f() { for (var i = 0; i < 5; i++) r += await i; } f(); 0" ; slRun "r" => 10
+await-in-expression-order slRun "var log = []; async function f() { return [log.push('a'), await (log.push('b'), 'x'), log.push('c')].join(); } var r; f().then(function (v) { r = v; }); log.push('sync'); 0" ; slRun "log.join() + '|' + r" => "a,b,sync,c|1,x,4"
+await-locals-kept slRun "var r; async function f() { let a = 1; const b = 2; var c = await 3; r = a + b + c; } f(); 0" ; slRun "r" => 6
+await-closure-sees-later slRun "var r; async function f() { var i = 0; var g = function () { return i; }; await 0; i = 7; return g; } f().then(function (g) { r = g(); }); 0" ; slRun "r" => 7
+await-in-switch slRun "var r; async function f(k) { switch (await k) { case 1: return 'one'; default: return 'other'; } } f(1).then(function (v) { r = v; }); 0" ; slRun "r" => "one"
+await-in-catch-param-default slRun "var r; async function f() { try { throw {}; } catch ({ a = await 'd' }) { r = a; } } f(); 0" ; slRun "r" => "d"
+await-in-template slRun "var r; async function f() { return `${await 'x'}!`; } f().then(function (v) { r = v; }); 0" ; slRun "r" => "x!"
+await-in-call-args slRun "var r; async function f() { return Math.max(await 1, await 3, 2); } f().then(function (v) { r = v; }); 0" ; slRun "r" => 3
+await-in-with slRun "var r; async function f() { with ({ a: 4 }) { r = a + await 1; } } f(); 0" ; slRun "r" => 5
+await-in-labeled-continue slRun "var r = []; async function f() { outer: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { if (await j == 1) continue outer; r.push(i + '' + j); } } } f(); 0" ; slRun "r.join()" => "00,10,20"
+await-thenable-then-args slRun "var a; async function f() { await { then: function () { a = [arguments.length, typeof arguments[0], typeof arguments[1]].join(); } }; } f(); 0" ; slRun "a" => "2,function,function"
+await-thenable-throws slRun "var r; async function f() { try { await { then: function () { throw 't'; } }; } catch (e) { r = 'caught ' + e; } } f(); 0" ; slRun "r" => "caught t"
+await-thenable-get-sync slRun "var log = []; async function f() { await { get then() { log.push('get'); } }; } f(); log.push('after'); log.join()" => "get,after"
+await-constructor-read-sync slRun "var log = []; var p = Promise.resolve(); Object.defineProperty(p, 'constructor', { get: function () { log.push('ctor'); return Promise; } }); async function f() { await p; } f(); log.push('after'); log.join()" => "ctor,after"
+await-never-settles slRun "var r = 'suspended'; async function f() { await new Promise(function () {}); r = 'resumed'; } f(); 0" ; slRun "r" => "suspended"
+await-settled-later slRun "var res, r = 'suspended'; async function f() { r = await new Promise(function (g) { res = g; }); } f(); 0" ; slRun "res('v'); 0" ; slRun "r" => "v"
+await-each-once slRun "var n = 0; var t = { then: function (g) { n++; g(); g(); } }; async function f() { await t; await t; } f(); 0" ; slRun "n" => 2
+
+# the ticks (§27.7.5.3, §27.2.1.3.2): an await of a value or a native promise resumes one job later; a thenable takes its then
+# job first, a promise of another constructor is wrapped (its then job too); a returned promise resolves the result two jobs later
+tick-await-value slRun "var log = []; async function f() { await 1; log.push('f'); } f(); Promise.resolve().then(function () { log.push('a'); }); 0" ; slRun "log.join()" => "f,a"
+tick-await-promise slRun "var log = []; var p = Promise.resolve(); async function f() { await p; log.push('f'); } f(); p.then(function () { log.push('a'); }); 0" ; slRun "log.join()" => "f,a"
+tick-await-promise-registered-after slRun "var log = []; var p = Promise.resolve(); p.then(function () { log.push('a'); }); async function f() { await p; log.push('f'); } f(); 0" ; slRun "log.join()" => "a,f"
+tick-await-thenable slRun "var log = []; var t = { then: function (g) { log.push('then'); g('v'); } }; (async function () { log.push(await t); })(); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }).then(function () { log.push('c'); }); 0" ; slRun "log.join()" => "then,a,v,b,c"
+tick-await-wrapped-promise slRun "var log = []; var p = Promise.resolve('v'); p.constructor = Object; (async function () { log.push(await p); })(); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }).then(function () { log.push('c'); }); 0" ; slRun "log.join()" => "a,b,v,c"
+tick-await-subclass-wrapped slRun "var log = []; class P extends Promise {} var p = P.resolve('v'); (async function () { log.push(await p); })(); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }).then(function () { log.push('c'); }); 0" ; slRun "log.join()" => "a,b,v,c"
+tick-return-value slRun "var log = []; async function f() { return 1; } f().then(function () { log.push('f'); }); Promise.resolve().then(function () { log.push('a'); }); 0" ; slRun "log.join()" => "f,a"
+tick-return-promise slRun "var log = []; async function f() { return Promise.resolve(); } f().then(function () { log.push('f'); }); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }).then(function () { log.push('c'); }); 0" ; slRun "log.join()" => "a,b,f,c"
+tick-return-await-promise slRun "var log = []; async function f() { return await Promise.resolve(); } f().then(function () { log.push('f'); }); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }).then(function () { log.push('c'); }); 0" ; slRun "log.join()" => "a,f,b,c"
+tick-throw-before-await slRun "var log = []; async function f() { throw 1; } f().catch(function () { log.push('f'); }); Promise.resolve().then(function () { log.push('a'); }); 0" ; slRun "log.join()" => "f,a"
+tick-throw-after-await slRun "var log = []; async function f() { await 0; throw 1; } f().catch(function () { log.push('f'); }); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }); 0" ; slRun "log.join()" => "a,f,b"
+tick-nested slRun "var log = []; async function a() { log.push('a1'); await b(); log.push('a2'); } async function b() { log.push('b1'); await null; log.push('b2'); } a(); log.push('s'); 0" ; slRun "log.join()" => "a1,b1,s,b2,a2"
+tick-jobs-count asyncJobs "(async function () { await 1; await 2; })(); 0" => "reaction@0,reaction@0"
+tick-jobs-thenable asyncJobs "(async function () { await { then: function (g) { g(); } }; })(); 0" => "thenable@0,reaction@0"
+tick-jobs-rejected-thenable asyncJobs "(async function () { try { await { then: function (g, j) { j(); } }; } catch (e) {} })(); 0" => "thenable@0,reaction@0"
+tick-jobs-pending asyncHold "(async function () { await 1; })(); 0" ; asyncPending => 1
+
+# realms (§10.2.1.1, §27.2.2.1): the promise of the function's realm, the await's reactions of the realm running at the await
+realm-promise hostRun "var r = $262.createRealm(); var f = r.evalScript('(async function () {})'); [f() instanceof Promise, f() instanceof r.global.Promise].join()" => "false,true"
+realm-reject-error hostRun "var r = $262.createRealm(); var f = r.evalScript('(async function () { null.x; })'); var out; f().catch(function (e) { out = [e instanceof TypeError, e instanceof r.global.TypeError].join(); }); 0" ; hostRun "out" => "false,true"
+realm-resume-job asyncJobs "var r = $262.createRealm(); r.evalScript('(async function () { await 1; })')(); 0" => "reaction@1"
+realm-resume-job-main asyncJobs "(async function () { await 1; })(); 0" => "reaction@0"
+realm-await-other-promise asyncJobs "var r = $262.createRealm(); var p = Promise.resolve(); r.evalScript('(async function (p) { await p; })')(p); 0" => "thenable@0,reaction@0,reaction@1"
+realm-await-own-promise asyncJobs "var r = $262.createRealm(); var p = r.evalScript('Promise.resolve()'); r.evalScript('(async function (p) { await p; })')(p); 0" => "reaction@1"
+realm-self-resolution hostRun "var r = $262.createRealm(); var out; r.evalScript('var p; async function f() { await null; return p; } p = f();'); r.global.p.catch(function (e) { out = [e instanceof TypeError, e instanceof r.global.TypeError].join(); }); 0" ; hostRun "out" => "false,true"
+
+# what holds a suspended body (§9.5, doc/js/SPEC.md §12): the awaited promise's reactions alone; a body whose promise is
+# collected unsettled is stopped (no finally runs), one whose promise is reachable stays, and the run's end stops the rest
+coro-live-suspended slRun "var keep = new Promise(function () {}); (async function () { await keep; })(); 0" ; genLive => 1
+coro-done-not-live slRun "(async function () { await 1; })(); 0" ; genLive => 0
+coro-never-awaits-not-live slRun "(async function () {})(); 0" ; genLive => 0
+coro-collected slRun "for (var i = 0; i < 200; i++) (async function () { await new Promise(function () {}); })(); 0" ; genCollect 0 => 0
+coro-collected-no-finally slRun "for (var i = 0; i < 200; i++) (async function () { try { await new Promise(function () {}); } finally { globalThis.ran = 1; } })(); 0" ; genCollect 0 ; slRun "typeof ran" => "undefined"
+coro-kept-by-promise slRun "var keep = []; for (var i = 0; i < 20; i++) (async function () { var p = new Promise(function () {}); keep.push(p); await p; })(); 0" ; genCollect 0 => 20
+coro-kept-then-resumed-runs slRun "var rs = [], n = 0; for (var i = 0; i < 20; i++) (async function () { await new Promise(function (g) { rs.push(g); }); n++; })(); 0" ; genCollect 0 ; slRun "rs.forEach(function (g) { g(); }); 0" ; slRun "n" => 20
+coro-release-count slRun "var keep = []; for (var i = 0; i < 7; i++) (async function () { var p = new Promise(function () {}); keep.push(p); await p; })(); 0" ; genRelease => 7
+coro-release-no-finally slRun "var keep; (async function () { try { keep = new Promise(function () {}); await keep; } finally { globalThis.ran = 1; } })(); 0" ; genRelease ; slRun "typeof ran" => "undefined"
+coro-release-goroutines slRun "(async function () { await new Promise(function () {}); })(); 0" ; genRelease ; genBase ; slRun "var keep = []; for (var i = 0; i < 50; i++) (async function () { var p = new Promise(function () {}); keep.push(p); await p; })(); 0" ; genRelease ; genGoroutines => 0
+coro-property-in-job slRun "var got; (async function () { await 1; got = /\\p{scx=Latn}/u.exec('a')[0]; })(); 0" ; genCollect 0 ; slRun "got" => "a"
+
+# async arrows (§15.9) and async methods (§15.8): this, arguments and super from the enclosing code, no prototype
+arrow-returns-promise slRun "var f = async () => 1; f() instanceof Promise" => true
+arrow-this-lexical slRun "var r; function o() { return (async () => this.v)(); } o.call({ v: 3 }).then(function (v) { r = v; }); 0" ; slRun "r" => 3
+arrow-arguments-lexical slRun "var r; function o() { return (async () => arguments[0])(); } o(8).then(function (v) { r = v; }); 0" ; slRun "r" => 8
+arrow-this-after-await slRun "var r; function o() { return (async () => { await 0; return this.v; })(); } o.call({ v: 'late' }).then(function (v) { r = v; }); 0" ; slRun "r" => "late"
+arrow-not-constructor slRun "var f = async () => {}; try { new f(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+arrow-no-prototype slRun "Object.prototype.hasOwnProperty.call(async () => {}, 'prototype')" => false
+arrow-single-param slRun "var r; var f = async x => x * 2; f(4).then(function (v) { r = v; }); 0" ; slRun "r" => 8
+arrow-proto slRun "Object.getPrototypeOf(async () => {}) === Object.getPrototypeOf(async function () {})" => true
+arrow-name slRun "var f = async () => {}; f.name" => "f"
+method-object slRun "var r; var o = { v: 2, async m() { return this.v + await 1; } }; o.m().then(function (v) { r = v; }); 0" ; slRun "r" => 3
+method-object-super slRun "var r; var o = { __proto__: { x: 'sx' }, async m() { await 0; return super.x; } }; o.m().then(function (v) { r = v; }); 0" ; slRun "r" => "sx"
+method-class slRun "var r; class C { async m() { return 'c'; } } new C().m().then(function (v) { r = v; }); 0" ; slRun "r" => "c"
+method-class-static slRun "var r; class C { static async m() { return this === C; } } C.m().then(function (v) { r = v; }); 0" ; slRun "r" => true
+method-class-super slRun "var r; class B { x() { return 'bx'; } } class C extends B { async m() { await 0; return super.x(); } } new C().m().then(function (v) { r = v; }); 0" ; slRun "r" => "bx"
+method-not-constructor slRun "var o = { async m() {} }; try { new o.m(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+method-no-prototype slRun "var o = { async m() {} }; Object.prototype.hasOwnProperty.call(o.m, 'prototype')" => false
+method-name slRun "var o = { async m() {} }; o.m.name" => "m"
+method-computed-name slRun "var o = { async ['a' + 'b']() {} }; o.ab.name" => "ab"
+method-proto slRun "class C { async m() {} } Object.getPrototypeOf(C.prototype.m) === Object.getPrototypeOf(async function () {})" => true
+fn-expression-name slRun "var f = async function g() { return typeof g; }; var r; f().then(function (v) { r = v; }); 0" ; slRun "r" => "function"
+fn-length slRun "(async function (a, b = 1, c) {}).length" => 1
+fn-no-prototype slRun "Object.prototype.hasOwnProperty.call(async function () {}, 'prototype')" => false
+fn-tostring-kind slRun "Object.prototype.toString.call(async function () {})" => "[object AsyncFunction]"
+fn-typeof slRun "typeof async function () {}" => "function"
+
+# %AsyncFunction% (§27.7.1, §27.7.2) and %AsyncFunction.prototype% (§27.7.3); CreateDynamicFunction's async kind (§20.2.1.1.1)
+af-not-global slRun "typeof AsyncFunction" => "undefined"
+af-name slRun "Object.getPrototypeOf(async function () {}).constructor.name" => "AsyncFunction"
+af-length slRun "Object.getPrototypeOf(async function () {}).constructor.length" => 1
+af-proto-is-function slRun "Object.getPrototypeOf(Object.getPrototypeOf(async function () {}).constructor) === Function" => true
+af-prototype-desc slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; var d = Object.getOwnPropertyDescriptor(AF, 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,false"
+af-prototype-proto slRun "Object.getPrototypeOf(Object.getPrototypeOf(async function () {})) === Function.prototype" => true
+af-prototype-constructor-desc slRun "var AFP = Object.getPrototypeOf(async function () {}); var d = Object.getOwnPropertyDescriptor(AFP, 'constructor'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,true"
+af-prototype-tag slRun "var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(async function () {}), Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "AsyncFunction,false,false,true"
+af-prototype-no-prototype slRun "Object.prototype.hasOwnProperty.call(Object.getPrototypeOf(async function () {}), 'prototype')" => false
+af-call-makes-async slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; var f = AF('a', 'return a'); [Object.getPrototypeOf(f) === AF.prototype, f(1) instanceof Promise].join()" => "true,true"
+af-new-makes-async slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; Object.getPrototypeOf(new AF('')) === AF.prototype" => true
+af-await-in-body slRun "var r; var AF = Object.getPrototypeOf(async function () {}).constructor; AF('a', 'return await a')(5).then(function (v) { r = v; }); 0" ; slRun "r" => 5
+af-await-param-error slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; try { AF('await', ''); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+af-await-body-error slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; try { AF('var await;'); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+af-yield-identifier-sloppy slRun "var r; var AF = Object.getPrototypeOf(async function () {}).constructor; AF('var yield = 2; return yield;')().then(function (v) { r = v; }); 0" ; slRun "r" => 2
+af-body-injection slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; try { AF('}, function () {'); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+af-source-text slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; String(AF('a', 'b', 'return a'))" => "async function anonymous(a,b\u000A) {\u000Areturn a\u000A}"
+af-name-anonymous slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; AF('').name" => "anonymous"
+af-no-prototype-property slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; Object.prototype.hasOwnProperty.call(AF(''), 'prototype')" => false
+af-dyn-not-constructor slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; try { new (AF(''))(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+af-dyn-global-scope slRun "var x = 'global'; function o() { var x = 'local'; var AF = Object.getPrototypeOf(async function () {}).constructor; return AF('return x')(); } var r; o().then(function (v) { r = v; }); 0" ; slRun "r" => "global"
+af-new-target-proto slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; function N() {} N.prototype = {}; Object.getPrototypeOf(Reflect.construct(AF, [''], N)) === N.prototype" => true
+af-new-target-realm-fallback hostRun "var r = $262.createRealm(); var AF = Object.getPrototypeOf(async function () {}).constructor; var N = r.evalScript('(function () {})'); N.prototype = null; Object.getPrototypeOf(Reflect.construct(AF, [''], N)) === r.evalScript('Object.getPrototypeOf(async function () {})')" => true
+af-realm hostRun "var r = $262.createRealm(); var RAF = r.evalScript('Object.getPrototypeOf(async function () {}).constructor'); var f = RAF(''); [RAF !== Object.getPrototypeOf(async function () {}).constructor, f() instanceof r.global.Promise].join()" => "true,true"
+af-subclass slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; class S extends AF {} var f = new S('return 1'); [f instanceof S, Object.getPrototypeOf(f) === S.prototype].join()" => "true,true"
+af-tostring-function-tag slRun "var AF = Object.getPrototypeOf(async function () {}).constructor; Object.prototype.toString.call(AF(''))" => "[object AsyncFunction]"
+
+# early errors the front end gives for await and async (§15.8.1, §15.9.1): checked here as rejections of the script
+early-await-binding slRun "async function f() { var await; }" => rejected SyntaxError
+early-await-param slRun "async function f(await) {}" => rejected SyntaxError
+early-await-in-param-default slRun "async function f(a = await 1) {}" => rejected SyntaxError
+early-await-in-nested-function slRun "async function f() { function g() { await 1; } }" => rejected SyntaxError
+early-await-identifier-outside slRun "var await = 3; await" => 3

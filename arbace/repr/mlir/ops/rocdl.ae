@@ -1,0 +1,47 @@
+(ns arbace.repr.mlir.ops.rocdl
+  "rocdl's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp at
+  llvmorg-23.1.5: the custom directive CachePolicy (parseCachePolicy, parseCachePolicyEnum, printCachePolicy,
+  printCachePolicyEnum), its enums parsed by EnumsGen's FieldParser (arbace.repr.mlir.attrs, track F's port). Loading it
+  registers it."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as attrs]
+            [arbace.repr.mlir.ops.common :as c]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private families
+  "The policy families: [keyword, the enum's ODS def, the EnumAttr's mnemonic] (mlir/include/mlir/Dialect/LLVMIR/ROCDLAttrs.td:
+  ROCDL_PreGfx12CachePolicyAttr, ROCDL_Gfx942CachePolicyAttr, ROCDL_Gfx12CachePolicyAttr, ROCDL_Gfx12AtomicCachePolicyAttr)."
+  [["pre_gfx12" "ROCDL_PreGfx12CachePolicy" "pre_gfx12_cache_policy"]
+   ["gfx942" "ROCDL_Gfx942CachePolicy" "gfx942_cache_policy"]
+   ["gfx12" "ROCDL_Gfx12CachePolicy" "gfx12_cache_policy"]
+   ["gfx12_atomic" "ROCDL_Gfx12AtomicCachePolicy" "gfx12_atomic_cache_policy"]])
+
+(defn- parse-cache-policy
+  ;; mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp: parseCachePolicy and parseCachePolicyEnum: a 32-bit integer (an i32
+  ;; IntegerAttr), or a family keyword and `<` the enum's value `>` (EnumAttrT::get)
+  [p & _]
+  (if-let [raw-value (asm/parse-optional-integer p)]
+    [(list 'int (long raw-value) 'i32)]
+    (let [loc (c/current-location p)
+          policy-family (asm/parse-optional-keyword p (mapv first families))]
+      (when-not policy-family
+        (c/emit-error! p loc "expected cache policy family 'pre_gfx12', 'gfx942', 'gfx12', 'gfx12_atomic', or a 32-bit integer"))
+      (let [[_ enum-def mnemonic] (first (filter #(= policy-family (first %)) families))
+            e (attrs/enum-by-def enum-def)]
+        (asm/parse-less p)
+        (let [v (attrs/parse-enum-field p e false)]
+          (asm/parse-greater p)
+          [(list 'dialect-attr "rocdl" mnemonic {:value v})])))))
+
+(defn- print-cache-policy
+  ;; mlir/lib/Dialect/LLVMIR/IR/ROCDLDialect.cpp: printCachePolicy, printCachePolicyEnum: the integer zero-extended, or
+  ;; `family<value>` (the enum's operator<<)
+  [q _op cache-policy]
+  (let [a (c/resolve-attr-alias q cache-policy)]
+    (if (and (seq? a) (= 'int (first a)))
+      (asm/print-string q (str (bit-and (long (second a)) 0xFFFFFFFF)))
+      (let [[family enum-def] (first (filter #(= (nth a 2) (nth % 2)) families))]
+        (asm/print-string q (str family "<" (attrs/enum-operator-text (attrs/enum-by-def enum-def) (:value (nth a 3))) ">"))))))
+
+(asm/register-directive! "rocdl.CachePolicy" {:parse parse-cache-policy :print print-cache-policy})

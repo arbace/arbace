@@ -1,0 +1,386 @@
+(ns gate.audit
+  "bin/gate --audit's comparison (doc/GATE-SURVEY.md, GT4, GTS8 (a), \"As built: GT4, GT6\"): the paths
+  a step's command touched under strace (OP<TAB>PATH lines, test/gate/audit.awk's) against the inputs
+  the step declares in test/gate/steps.edn.
+
+  -main ROOT PLANDIR STEP PATHS [LOADED]
+      PLANDIR holds files.sha256 (the checkout's files, bin/gate's) and hosts.edn; prints the report
+      and exits 1 when the step read a file of the checkout it does not declare (an open or an execve
+      of a file the step's key does not cover); a directory listed with no declared file below it is
+      advisory; since queue 023 (report 022, finding 6) also when it wrote a checked-in file (not in its
+  :audit-known), or read a tree outside the checkout that the keys know only by a pin or host it does not
+  declare ($GOROOT/test, TamaGo's go, jdk26u, a JDK's java or javac run: outside-problems). LOADED (GT5, GTS4 (c)): the namespaces the step's Arbace processes loaded, one
+      scriptbase a line (ARBACE_LOADED_LOG, RT.load): the audit fails on one of its :never-loads
+
+  Since GT5 a step's :uses cover the inputs of the steps they name (their outputs, in its key, are
+  a function of them), and a program host (:prog, :javac-prog) covers only the rest of what the
+  executables are built from (the build's scripts, bin/lib, overlay/go, x509roots, the pins): the
+  sources are in the program's units.
+
+  A file is declared when the step's :inputs select it (groups expanded, the last rule that matches
+  wins), it is one of the step's :pins, or it is the gate's own logic (every key holds that). Not
+  counted: what the step wrote or derived (.tmp/, target/), .git/ (the commit is not in a key; the
+  version stamp is its business), files that are not in the checkout's table. A file only stat'ed is
+  listed apart (its existence, not its content, was asked). Reads outside the checkout are
+  summarized by directory: the pinned roots (TamaGo's go, the JDK build tree) belong to :pins.
+
+  Since GT7's fix round (doc/GATE-SURVEY.md, \"As built: GT7's fix round\") the reducer marks a read by
+  sha256sum H (hashed only). A file hashed only, not otherwise read, is covered (advisory, listed)
+  where the hash is an identity check: :prog's full key (gate_key's files, the steps' and their :uses
+  producers' hosts: their tools compute the executables' runtime and compiled namespaces' keys, GT5's
+  design keys the step by the program's units instead), or a build's inner cache key (javac-tool's
+  reader_key hashes jdk/javac/ to keep the compiled reader by key). Until GTS87 (a) :javac-prog's too
+  (arbace_javac_key's files: repr_java_host hashed the tool's sources to check that the tool is the
+  checkout's); since, bin/gate hands the steps the key (GATE_JAVAC_KEY) and nothing hashes them. Read by
+  any other process it is a read."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [gate.plan :as plan])
+  (:import (java.io File PushbackReader)))
+
+(defn- read-file [^String f]
+  (with-open [r (PushbackReader. (io/reader f))]
+    (read r)))
+
+(def ^:private expand @#'gate.plan/expand)
+(def ^:private matching @#'gate.plan/matching)
+(def ^:private files-table @#'gate.plan/files-table)
+
+;; what a host's identity covers: the files its key (bin/arbace-go's gate_key, bin/lib/javac-key.bash's
+;; arbace_javac_key, the pins) is a hash of. A step on that host reads them (the build's sources, the
+;; scripts that build) without declaring them again.
+(def ^:private seed-pins ["seed/arbace-seed-go.tar.xz.sha256" "seed/goroot.sha256"])
+(def ^:private build-scripts ["bin/arbace-go" "bin/j2g" "bin/repr-go" "bin/build-go" "bin/jrt" "bin/seed" "bin/goi"])
+;; PYS30 (a) (the keys commit, doc/GATE-SURVEY.md, "As built: GT9 (write-ahead)"): bin/lib/version.bash's arbace_crop_paths, the one
+;; list every key leaves out, as rules taken back out of each host's files (after its own, so they win); test/gate/gate-key-crops-test.bash
+;; checks the two lists alike
+(def crop-rules
+  ["!arbace/repr/haskell.ae" "!arbace/repr/haskell/" "!arbace/repr/rust.ae" "!arbace/repr/rust/" "!arbace/repr/ocaml.ae" "!arbace/repr/ocaml/"
+   "!arbace/rust.ae" "!arbace/rust/" "!arbace/llvm/" "!arbace/repr/asm.ae" "!arbace/repr/asm/" "!arbace/asm/" "!asm/riscv64/go/"
+   ;; the TableGen the assembly and MLIR crops share (MLS6 (a))
+   "!arbace/tablegen.ae"
+   "!arbace/repr/wasm.ae" "!arbace/repr/wasm/" "!arbace/wasm/"
+   "!arbace/repr/jvm.ae" "!arbace/repr/jvm/" "!arbace/jvm/"
+   ;; W2 (doc/W-WINDOW.md): repr/scheme, arbace/scheme, repr/cpp, repr/llvm, arbace/cpp, repr/python and arbace/python embedded;
+   ;; not C++'s oracle check tools (W-P4 (a))
+   "!arbace/repr/cpp/ncheck.ae" "!arbace/repr/cpp/tcheck.ae" "!arbace/repr/llvm/mutate.ae" "!arbace/repr/llvm/expect.ae"
+   ;; W2: oi, scm, scminterp, py and libm copied into the program (out of the runtime key alone, arbace_runtime_not)
+   "!go/arbace/oicapi.ae" "!go/arbace/oicapi/" "!go/arbace/expat.ae" "!go/arbace/expat/" "!go/arbace/pyexpat.ae" "!go/arbace/pyexpat/"
+   "!go/arbace/hs.ae" "!go/arbace/hs/"
+   "!go/arbace/x86i.ae" "!go/arbace/x86i/" "!go/arbace/emu.ae" "!go/arbace/emu/" "!go/arbace/a64i.ae" "!go/arbace/a64i/" "!go/arbace/rv64i.ae" "!go/arbace/rv64i/"
+   "!go/arbace/cix86.ae" "!go/arbace/cix86/"
+   "!go/arbace/wai.ae" "!go/arbace/wai/"
+   ;; queue 521 (DECISION 521-2 (b)): clib and pyctypes listed in goi's table, out of this list; py-speed-1126: pybz2, pylzma
+   ;; and pyzstd too
+   "!go/arbace/pyssl.ae" "!go/arbace/pyssl/" "!go/arbace/pysqlite3.ae" "!go/arbace/pysqlite3/"
+   "!jdk/ocaml/"
+   "!bin/lib/oi/" "!bin/lib/repr-cpp/" "!bin/lib/cppi/" "!bin/lib/rsi/" "!bin/lib/hsi/" "!bin/lib/si/" "!bin/lib/pyi/"
+   "!bin/lib/repr-haskell/" "!bin/lib/repr-rust/" "!bin/lib/repr-ocaml/" "!bin/lib/repr-scheme/" "!bin/lib/repr-python/"
+   "!bin/lib/repr-llvm/" "!bin/lib/crops/" "!bin/lib/repr-wasm/" "!bin/lib/wai/" "!bin/lib/rv64i/" "!bin/lib/rv64i-torture/"
+   ;; MLIR (doc/mlir/MLIR-SURVEY.md §12.2, MLS21 (a))
+   "!arbace/repr/mlir.ae" "!arbace/repr/mlir/" "!arbace/mlir/" "!arbace/filecheck.ae" "!arbace/filecheck/" "!go/arbace/mliri.ae" "!go/arbace/mliri/"
+   "!bin/lib/repr-mlir/" "!bin/lib/mliri/"
+   ;; JavaScript (doc/js/JS-SURVEY.md §13.2, JS0)
+   "!arbace/repr/js.ae" "!arbace/repr/js/" "!arbace/js.ae" "!arbace/js/" "!go/arbace/js.ae" "!go/arbace/js/" "!go/arbace/jsi.ae" "!go/arbace/jsi/"
+   "!bin/lib/repr-js/" "!bin/lib/jsi/"])
+
+(def ^:private host-files
+  {:gate (concat ["arbace/" "!arbace/repr/java.ae" "!arbace/repr/java/" "!arbace/repr/haskell.ae" "!arbace/repr/haskell/"
+                  "!arbace/repr/rust.ae" "!arbace/repr/rust/"
+                  "!arbace/repr/ocaml.ae" "!arbace/repr/ocaml/"
+                  ;; (W2: repr/scheme, arbace/scheme, repr/python, arbace/python, repr/cpp, repr/llvm and arbace/cpp embedded)
+                  "go/" "overlay/" "!overlay/jdk/javac/" "jdk/" "!jdk/javac/"
+                  ;; queue 038 (054): as gate_key (arbace_embedded_sources and its find): c23's arbace/c and repr/c.ae,
+                  ;; JN10's java.base pack jdk/platform/
+                  "!jdk/platform/" "!jdk/provenance.edn" "x509roots/" "bin/lib/" "!bin/lib/repr-java/" "!bin/lib/repr-haskell/"
+                  "!bin/lib/repr-rust/" "!bin/lib/repr-c/" "test/java-fixtures/" "!test/java-fixtures/provenance.edn"
+                  "tamago/goroot/" "tools/godump/"
+                  ;; queue 111: as gate_key, the crops' files no build reads
+                  "!bin/lib/ci/" "!bin/lib/oi/" "!bin/lib/repr-cpp/" "!jdk/ocaml/"
+                  ;; JO1 (JDO10 (a)): jdk26u's resolver, keyed with the platform's pin, as gate_key and the javac keys leave it
+                  "!bin/lib/jdk26u.bash"
+                  ;; GG2 (doc/GREAT-GREAT-SURVEY.md §3.2): arbace-2026's history by pin, its pins its content (commits and tree ids),
+                  ;; read by no build
+                  "!bin/lib/arbace2026.bash"
+                  ;; C9: ci, cinterp and crt (go/arbace/{ci,cinterp,crt}) are read since j2g copies them into the program
+                  ;; HE4a: hsi's Go forms and scripts, evaluated from the checkout (HES19 (a))
+                  "!bin/lib/hsi/" "!go/arbace/hs.ae" "!go/arbace/hs/"
+                  ;; the embedding's gaps (SC240, OC170): oi, scm and scminterp copied into the program; si's psyntax.pp
+                  ;; generated into its resources (bin/lib/version.bash's arbace_embedded_resources)
+                  ;; W2 (doc/W-WINDOW.md): pyi's py and the musl libm port it imports, copied into the program and listed in
+                  ;; goi's table (PYS28 (a)), are read too
+                  "scheme/psyntax/psyntax.pp.ae"]
+                 crop-rules seed-pins build-scripts)
+   :javac (concat ["arbace/" "go/" "overlay/" "jdk/" "!jdk/provenance.edn" "!jdk/javac/provenance.edn" "x509roots/"
+                   "bin/lib/" "!bin/lib/repr-java/" "!bin/lib/repr-go/" "!bin/lib/repr-clojure/" "!bin/lib/repr-haskell/"
+                   "!bin/lib/repr-rust/" "!bin/lib/frozen.bash" "!bin/lib/jdk26u.bash" "!bin/lib/arbace2026.bash" "tamago/goroot/" "tools/godump/"
+                   ;; GTS72 (a): the tool build's own command. (The re-seed after the backlog, the user 2026-11-03, left the
+                   ;; crops' Go forms out; since W2 the embedded ones, oi, scm, scminterp, py and libm, are copied into javac's
+                   ;; tool too, W-P3 (a): the rest are crop-rules')
+                   "bin/javac-vendor"]
+                  crop-rules seed-pins build-scripts)
+   ;; GT5: the program hosts' rest (bin/arbace-go's gate_rest_key, bin/lib/javac-key.bash's
+   ;; arbace_javac_rest_key)
+   :prog (concat ["overlay/" "!overlay/jdk/" "x509roots/" "bin/lib/" "!bin/lib/repr-java/" "!bin/lib/repr-haskell/"
+                  "!bin/lib/repr-rust/" "!bin/lib/repr-c/" "!bin/lib/ci/" "!bin/lib/oi/" "!bin/lib/repr-cpp/" "!bin/lib/hsi/"
+                  "!bin/lib/jdk26u.bash" "!bin/lib/arbace2026.bash"] crop-rules seed-pins build-scripts)
+   :javac-prog (concat ["overlay/" "!overlay/jdk/" "x509roots/" "bin/lib/" "!bin/lib/repr-java/" "!bin/lib/repr-go/"
+                        "!bin/lib/repr-clojure/" "!bin/lib/repr-haskell/" "!bin/lib/repr-rust/" "!bin/lib/frozen.bash"
+                        "!bin/lib/jdk26u.bash" "!bin/lib/arbace2026.bash" "bin/javac-vendor"]
+                       crop-rules seed-pins build-scripts)
+   ;; GTS53 (a): stage 0 is built from the seed's tar (its SHA-256 pin is in the identity, bin/seed --check holds it to it); since
+   ;; GG1 (doc/GREAT-GREAT-SURVEY.md §2.2) the tar is out of the checkout (the main checkout's .tmp/seeds/, scratch to the audit),
+   ;; fetched from the places the .url file lists: a hint, never the trust, so not in the identity
+   :stage0 (concat seed-pins ["seed/arbace-seed-go.tar.xz.url" "bin/seed" "bin/lib/seed-go.bash"])
+   :frozen ["test/oracle/frozen-jar.sha256"]
+   :go [] :jdk [] :gcc []})
+
+;; GT7's fix round: the full key whose files a host's identity check hashes. GTS87 (a): only :prog's (the
+;; executables' keys its tools compute: bin/lib/version.bash's arbace_runtime_key and arbace_aot_key, through
+;; bin/lib/program.bash's program_base and bin/java-check; gate_key), and :gate's, whose files are its own host
+;; files anyway; :javac-prog's served only arbace_javac_fresh (repr_java_host, bin/javac-vendor check --from),
+;; which since GTS71 (c) compares the tool's key with the one bin/gate hands the steps (GATE_JAVAC_KEY) and
+;; hashes nothing: a :javac-prog step's read of the tool's sources by sha256sum is a read like any other
+(def ^:private identity-host {:prog :gate :gate :gate})
+
+(defn- parent [^String p] (let [i (.lastIndexOf p "/")] (if (pos? i) (subs p 0 i) "")))
+
+(defn- grouped
+  "undeclared paths as lines: a directory with more than 6 of them is one line with its count and
+  the first three"
+  [paths]
+  (let [byd (group-by parent paths)]
+    (mapcat (fn [[d ps]]
+              (if (> (count ps) 6)
+                [(str "   " d "/ (" (count ps) " files: " (str/join ", " (map #(subs % (inc (count d))) (take 3 ps))) ", ...)")]
+                (map #(str "   " %) ps)))
+            (sort-by key byd))))
+
+(def ^:private system-roots
+  ["/usr/" "/lib/" "/lib64/" "/bin/" "/sbin/" "/etc/" "/proc/" "/sys/" "/dev/" "/run/" "/var/" "/opt/"
+   "/root/.cache/go-build/" "/root/.config/" "/root/go/pkg/"])
+
+;; queue 023, report 022 finding 6: what the audit fails on beyond the undeclared reads of the checkout
+(defn failing-writes
+  "the checked-in files the step wrote (opened for writing) that its :audit-known does not list: a step that
+  rewrites a tracked file changes its neighbours' inputs while they run, and its own key's"
+  [wrote known]
+  (sort (remove #(contains? known %) wrote)))
+
+;; JOP6 (a): the pin is the own platform's (jdk/javac/platform.sha256's "# kind: own" line)
+(defn own-pin? [root]
+  (let [f (java.io.File. (str root "/jdk/javac/platform.sha256"))]
+    (boolean (and (.exists f) (some #{"# kind: own"} (str/split-lines (slurp f)))))))
+
+(defn outside-problems
+  "the reads outside the checkout whose tree is known to the keys only by a pin or a host the step does not
+  declare: [[NEED N EXAMPLE] ...]. OPS {path #{op}}; GOROOT TamaGo's (its test/ needs
+  seed/goroot-test.sha256, the rest :go or seed/goroot.sha256), JDK26U jdk26u (jdk/javac/platform.sha256)
+  but JDK-HOME, the JDK the steps run (bin/lib/java26.bash's, inside jdk26u's build tree since 2026-11-02), whose files
+  the host :jdk keys by its release file; a JDK's java or javac executed needs :jdk, the host's gcc or its cc1 :gcc. DECLARED? a checkout file the step (or a :uses producer, a
+  host) declares; HOSTS the step's and its producers' hosts. BUILD-BANNED (JOP6 (a), doc/classes/JAVA-FRONTEND-SURVEY.md, \"Own
+  platform\"): true when the pin is the own platform's and the step is not the oracle tier's: then a read under jdk26u's build/
+  (but JDK-HOME, the frozen JVM's) fails, the build tree being only the oracle tier's reference. LOCAL (JO1,
+  doc/JDK-OPTIONAL-SURVEY.md): the local checkout bin/lib/jdk26u.bash passed over (ARBACE_JDK26U_CHECKOUT, /root/jdk26u) when
+  JDK26U, the tree the gate resolved, is another: a read under it but JDK-HOME is a path the resolver did not give"
+  ([ops goroot jdk26u jdk-home declared? hosts] (outside-problems ops goroot jdk26u jdk-home declared? hosts false nil))
+  ([ops goroot jdk26u jdk-home declared? hosts build-banned] (outside-problems ops goroot jdk26u jdk-home declared? hosts build-banned nil))
+  ([ops ^String goroot ^String jdk26u ^String jdk-home declared? hosts build-banned ^String local]
+  (let [under? (fn [^String p ^String r] (and (seq r) (or (= p r) (str/starts-with? p (str r "/")))))
+        hs (set hosts)
+        needs (for [[^String p o] ops
+                    ;; an exec or open that found nothing (a PATH search's misses, e.g. /root/tamago-go/bin/bash) read no tree
+                    :when (.exists (java.io.File. p))
+                    :let [need (cond
+                                 (and (o "X") (re-find #"/bin/javac?$" p) (not (under? p goroot)))
+                                 (when-not (hs :jdk) ":jdk (a JDK's java or javac run)")
+                                 ;; the user, 2026-11-02: the host's gcc (C's reference) is the host :gcc
+                                 (and (o "X") (re-find #"/(gcc[-0-9.]*|cc1)$" p) (not (under? p goroot)))
+                                 (when-not (hs :gcc) ":gcc (the host's gcc or its cc1 run)")
+                                 (not (or (o "R") (o "X") (o "D"))) nil
+                                 (under? p (str goroot "/test"))
+                                 (when-not (declared? "seed/goroot-test.sha256") "the pin seed/goroot-test.sha256 ($GOROOT/test)")
+                                 (under? p goroot)
+                                 (when-not (or (hs :go) (declared? "seed/goroot.sha256")) "the host :go or the pin seed/goroot.sha256 (TamaGo's go)")
+                                 ;; the directories down to the JDK (/root, jdk26u's tree, its build/...): passed through, no tree
+                                 ;; read (every step opens /root)
+                                 (str/starts-with? jdk-home (str p "/")) nil
+                                 (under? p jdk-home)
+                                 (when-not (hs :jdk) ":jdk (the JDK's files)")
+                                 (and build-banned (seq jdk26u) (under? p (str jdk26u "/build")))
+                                 ":phase :oracle (the JDK build tree, read with the own platform's pin: JOP6 (a))"
+                                 (under? p jdk26u)
+                                 (when-not (declared? "jdk/javac/platform.sha256") "the pin jdk/javac/platform.sha256 (jdk26u)")
+                                 (and (seq local) (not= local jdk26u) (under? p local))
+                                 (str "jdk26u's tree as bin/lib/jdk26u.bash resolves it (" jdk26u "), not the local checkout " local " (JO1)"))]
+                    :when need]
+                [need p])]
+    (vec (for [[need ps] (sort-by key (group-by first needs))]
+           [need (count ps) (first (sort (map second ps)))])))))
+
+(defn -main [root plandir nm paths-file & [loaded-file]]
+  (let [{:keys [groups steps]} (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))
+        steps (plan/expand-parts steps)
+        by-name (into {} (map (juxt (comp str :name) identity) steps))
+        ;; a rotated check (GT8.4: NAME.PART.sub, NAME.PART.sK) is its part's declaration over its list
+        step (or (by-name nm) (by-name (str/replace nm #"\.(sub|s[0-9]+)$" "")))
+        _ (when-not step (println (str "gate audit: no step " nm)) (System/exit 2))
+        files (files-table (str plandir "/files.sha256"))
+        cache (atom {})
+        ;; GD3 (GDS9 (a)): the step's load closure, as the planner keys it: its arbace/ files outside the closure are not
+        ;; declared (a read of one fails the audit: test/gate/loads.edn is stale, bin/gate --loads-update), and on a program
+        ;; host the families it never loaded join its :never-loads (a load of one fails it)
+        step (plan/with-loads root files (atom {}) (plan/read-loads root) step)
+        never (:never-loads step)
+        rules (into (vec (expand groups (:inputs step))) (plan/never-rules never))
+        ;; the producers of its :uses: their inputs and hosts (GT5)
+        prods (keep #(by-name (first (str/split (str %) #"/" 2))) (:uses step))
+        own (into (set (filter #(plan/in-closure? step %) (matching cache (keys files) rules)))
+                  (matching cache (keys files) (expand {} (vec (mapcat host-files (:hosts step))))))
+        selected (reduce into own
+                         (for [p prods]
+                           (into (matching cache (keys files) (expand groups (:inputs p)))
+                                 (matching cache (keys files) (expand {} (vec (mapcat host-files (:hosts p))))))))
+        loaded (when (and loaded-file (.isFile (File. (str loaded-file))))
+                 (into (sorted-set) (remove str/blank? (str/split-lines (slurp (str loaded-file))))))
+        ;; a namespace of :never-loads loaded (its scriptbase that prefix's path, or below it)
+        unloadable (sort (for [l loaded
+                               :when (some #(let [p (plan/ns-path (str %))] (or (= l p) (str/starts-with? l (str p "/")))) never)]
+                           l))
+        ;; the gate's logic, and the heavy lock's command (GATE_HEAVY_CMD, the tools' ARBACE_HEAVY_CMD: it
+        ;; takes the lock and runs the command, it decides nothing; GT7's clean audit found it in every
+        ;; :inner step)
+        ;; GT7's fix round: what a hashed-only read (H) may be covered by: the identity checks of the
+        ;; step's hosts and its producers' (their full keys), and every file for a build (its inner caches)
+        id-hosts (distinct (keep identity-host (concat (:hosts step) (mapcat :hosts prods))))
+        hashable (into #{} (matching cache (keys files) (expand {} (vec (mapcat host-files id-hosts)))))
+        build? (= :build (:kind step))
+        hashed (atom [])
+        implicit (set (concat ["bin/lib/gate-run.bash" "test/gate/plan.ae" "bin/heavy-lock" plan/epoch-file plan/loads-file
+                               ;; GG2 (doc/GREAT-GREAT-SURVEY.md §3.2): arbace-2026's resolver, its pins its content: what it serves
+                               ;; is checked by commit and tree id, as jdk26u's resolver is by the platform's pin; and the rotation's
+                               ;; ancestor list (GGS12 (a)), read with git rev-list HEAD
+                               "bin/lib/arbace2026.bash" "test/gate/ancestors-arbace-2026.txt"] (:pins step)
+                              ;; JO1: the platform's pin keys jdk26u's resolver with it (gate.plan)
+                              (when (some #{"jdk/javac/platform.sha256"} (:pins step)) ["bin/lib/jdk26u.bash"])))
+        ;; GT7's fix round: a step's :audit-known, reads its key is known to miss (a proposal decides them):
+        ;; reported, not failing
+        known-gaps (set (map str (:audit-known step)))
+        declared? (fn [f] (or (contains? selected f) (contains? implicit f)))
+        dirs (into #{} (mapcat (fn [f] (take-while seq (iterate parent (parent f)))) (keys files)))
+        sel-dirs (into #{} (mapcat (fn [f] (take-while seq (iterate parent (parent f)))) (concat selected implicit)))
+        lines (remove str/blank? (str/split-lines (slurp paths-file)))
+        ops (reduce (fn [m l] (let [[op p] (str/split l #"\t" 2)] (update m p (fnil conj #{}) op))) {} lines)
+        prefix (str root "/")
+        under (fn [p] (when (str/starts-with? p prefix) (subs p (count prefix))))
+        in-root (keep (fn [[p o]] (when-let [r (under p)] [r o])) ops)
+        read-files (atom #{})
+        undecl-read (atom []) undecl-stat (atom []) undecl-dir (atom [])
+        wrote (atom []) scratch (atom 0) git (atom 0) other (atom 0)]
+    (doseq [[r o] in-root]
+      (cond
+        (or (str/starts-with? r ".tmp/") (str/starts-with? r "target/") (= r ".tmp") (= r "target")) (swap! scratch inc)
+        (or (str/starts-with? r ".git/") (= r ".git")) (swap! git inc)
+        (contains? files r)
+        (cond
+          (or (o "R") (o "X")) (do (swap! read-files conj r)
+                                   (when-not (declared? r) (swap! undecl-read conj r)))
+          (o "H") (do (swap! read-files conj r)
+                      (when-not (declared? r)
+                        (if (or build? (contains? hashable r)) (swap! hashed conj r) (swap! undecl-read conj r))))
+          (o "W") (swap! wrote conj r)
+          (o "S") (do (swap! read-files conj r)
+                      (when-not (declared? r) (swap! undecl-stat conj r))))
+        (contains? dirs r)
+        (when (and (o "D") (not (contains? sel-dirs r))) (swap! undecl-dir conj r))
+        :else (swap! other inc)))
+    ;; outside the checkout
+    (let [outside (remove (fn [[p _]] (or (str/starts-with? p prefix) (= p (subs prefix 0 (dec (count prefix)))))) ops)
+          outside (remove (fn [[p _]] (some #(str/starts-with? p %) system-roots)) outside)
+          outside (filter (fn [[_ o]] (or (o "R") (o "X") (o "D"))) outside)
+          roots (frequencies (map (fn [[p _]] (let [w (remove str/blank? (str/split p #"/"))]
+                                               (str "/" (str/join "/" (take 3 w)))))
+                                  outside))]
+      (println (str "== audit " nm ": " (count selected) " declared files (+ " (count (:pins step)) " pins), "
+                    (count in-root) " paths of the checkout touched: " (count @read-files) " tracked files read, "
+                    @scratch " in .tmp/ or target/, " @git " in .git/"))
+      (let [k (sort (filter known-gaps @undecl-read))]
+        (when (seq k)
+          (println (str "KNOWN GAPS (the table's :audit-known: reads the step's key misses, not failing it): " (count k)))
+          (doseq [l k] (println (str "   " l)))))
+      (swap! undecl-read #(vec (remove known-gaps %)))
+      (let [u (sort @undecl-read)]
+        (println (str "UNDECLARED reads (opened or executed): " (count u)))
+        (doseq [l (grouped u)] (println l))
+        ;; the same by the first two components of the path: what rule would cover them
+        (when (seq u)
+          (println (str "   by directory: "
+                        (str/join ", " (map (fn [[d n]] (str d "/ " n))
+                                            (sort-by (comp - val) (frequencies (map #(str/join "/" (take 2 (str/split % #"/"))) u)))))))))
+      ;; a directory listing (a find, a tree walk) depends on the set of files: advisory, since a new file
+      ;; in a listed directory changes no key; the topmost directories are listed
+      (let [all (set @undecl-dir)
+            top (sort (remove #(contains? all (parent %)) all))]
+        (when (seq top)
+          (println (str "directory listings, no declared file below (advisory): " (count all) " directories, topmost: "
+                        (str/join ", " (take 12 top)) (when (> (count top) 12) ", ...")))))
+      (when (seq @hashed)
+        (println (str "hashed only, covered (" (if build? "a build's inner cache keys" (str "the identity checks of " (str/join " " (map str id-hosts))))
+                      "; advisory): " (count @hashed) " files, by directory: "
+                      (str/join ", " (map (fn [[d n]] (str d "/ " n))
+                                          (take 8 (sort-by (comp - val) (frequencies (map #(str/join "/" (take 2 (str/split % #"/"))) @hashed)))))))))
+      (when (seq @undecl-stat)
+        (println (str "stat only, undeclared (their existence, not their content): " (count @undecl-stat) " files")))
+      (when (seq @wrote)
+        (println (str "written checked-in files: " (count @wrote)
+                      (when (seq (filter known-gaps @wrote)) " (some in :audit-known, not failing)")))
+        (doseq [l (grouped (sort @wrote))] (println l)))
+      (when (seq roots)
+        (println "outside the checkout (read):")
+        (doseq [[r n] (sort-by key roots)] (println (str "   " r " (" n " paths)"))))
+      ;; declared rules whose files the step never read: candidates to narrow
+      (let [idle (for [[inc? pat] rules
+                       :when inc?
+                       :let [m (matching cache (keys files) [[true pat]])
+                             n (count (filter @read-files m))]
+                       :when (and (pos? (count m)) (zero? n))]
+                   (str "   " pat " (" (count m) " files)"))]
+        (when (seq idle)
+          (println (str "declared, never read (candidates to narrow): " (count idle)))
+          (doseq [l idle] (println l))))
+      ;; GT5: files read that only its :uses' producers declare: sound when the step reads them to make
+      ;; the producers' output again (a cache keyed by them, as Java's levels read through the read's
+      ;; cache), not when it reads them for their own sake; advisory, to be looked at
+      (let [via (sort (remove #(or (contains? own %) (contains? implicit %)) (filter selected @read-files)))]
+        (when (seq via)
+          (println (str "read through its :uses' producers (covered by their keys; advisory): " (count via) " files"))
+          (doseq [l (take 12 (grouped via))] (println l))))
+      ;; GT5: the namespaces loaded, against :never-loads
+      (when loaded
+        (println (str "namespaces loaded: " (count loaded)
+                      (when (seq never) (str "; never-loads " (str/join " " (map str never)) ": "
+                                             (if (seq unloadable) (str (count unloadable) " LOADED: " (str/join ", " (take 12 unloadable)))
+                                                 "none loaded"))))))
+      (when (and (seq never) (not loaded))
+        (println "namespaces loaded: no record (ARBACE_LOADED_LOG: an executable before GT5 does not write it)"))
+      ;; queue 023, report 022 finding 6: a tracked file written, an outside tree read without its pin or host
+      (let [wbad (failing-writes @wrote known-gaps)
+            obad (outside-problems ops (or (System/getenv "ARBACE_GOROOT") "/root/tamago-go")
+                                   ;; JO1: the tree the gate resolved and exported (bin/lib/jdk26u.bash, gate_env); none: no jdk26u here
+                                   (or (System/getenv "JDK") "")
+                                   (or (System/getenv "ARBACE_FROZEN_JAVA_HOME")
+                                       (when-let [j (System/getenv "JDK")] (str j "/build/linux-x86_64-server-release/images/jdk"))
+                                       "")
+                                   declared? (concat (:hosts step) (mapcat :hosts prods))
+                                   (and (own-pin? root) (not= :oracle (:phase step)))
+                                   (or (System/getenv "ARBACE_JDK26U_CHECKOUT") "/root/jdk26u"))]
+        (when (seq obad)
+          (println (str "UNDECLARED outside the checkout (a tree the keys know by a pin or host the step lacks): " (count obad)))
+          (doseq [[need n ex] obad] (println (str "   " need ": " n " paths, e.g. " ex))))
+        (let [bad (+ (count @undecl-read) (count unloadable) (count wbad) (count obad))]
+          (println (if (zero? bad) (str "audit " nm ": ok")
+                       (str "audit " nm ": " (count @undecl-read) " undeclared"
+                            (when (seq wbad) (str ", " (count wbad) " checked-in files written"))
+                            (when (seq obad) (str ", " (count obad) " outside trees undeclared"))
+                            (when (seq unloadable) (str ", " (count unloadable) " never-loads loaded")))))
+          (System/exit (if (zero? bad) 0 1)))))))

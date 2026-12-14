@@ -1,0 +1,1754 @@
+(ns crops.score
+  "bin/crops-score (doc/CROPS-SCORE.md): each crop's completeness, maturity and independence as
+  percentages, from the recorded results alone (no runs), like bin/reap. The tree scored is the
+  checkout (default) or a ref's (--ref REF: read by git show, no checkout); --newest scores each
+  crop on its newest held branch (test/crops/crops.edn's :branches, the newest ref with the crop's
+  REAP row).
+
+  Completeness: per cell (read, eval, AOT, print) pass / (pass + by design + deferred + pending) of
+  the tree's REAP matrix record, test/reap/matrix.edn (bin/reap's judging of the checks' records,
+  which bin/reap keeps equal to them; --judge recomputes the checkout's with reap.main's own
+  judging and fails on a difference); a cell not checked, or a crop with no row, counts 0 and is
+  flagged; the crop's is the mean of its four cells.
+  Maturity: the checklist of doc/CROPS-SCORE.md, each item an equal share, each measured on the
+  tree: the four cells recorded, none unclassed, negative controls of the cells' check families
+  (test/crops/crops.edn's :controls rules), gate steps (essential and --full, test/gate/steps.edn,
+  half for a GT9 fragment test/gate/crops/CROP.edn only), a REAP row, records without an absolute
+  path.
+  Independence: per stage (read, eval, AOT, print, judge) the reviewed facts of
+  test/crops/independence.edn (1, 0.5, 0), cross-checked with the tree's gate steps: a stage whose
+  named steps run on a toolchain host (:hosts, outside the oracle tier; crops.edn's :host-uses the
+  exempt uses) scores 0 whatever the claim, and the disagreement is flagged; on the checkout also
+  (the independence audit, 2026-11-09) (a) a claim above 0 whose steps run a script that reads a
+  toolchain's files by path (crops.edn's :toolchain-reads) and (b) a claim above 0.5 whose cell's
+  record says in its header that a live helper wrote it (:helper-records) score 0, refuted; (c) a
+  claim above 0 that no step of the tree runs is flagged unverified (its score kept).
+
+  -main [--ref REF | --newest] [--crop C] [--tsv] [--input FILE]... [--judge] [--strict]"
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io])
+  (:import (java.io File)))
+
+(def ^:dynamic *root* ".")
+
+(def levels [:read :eval :aot :print])
+(def stages [:read :eval :aot :print :judge])
+(def level-names {:read "read" :eval "eval" :aot "AOT" :print "print" :judge "judge"})
+
+;; ---- the tree: the checkout or a ref
+
+(defn- sh
+  "Runs CMD in the checkout; {:exit :out}."
+  [& cmd]
+  (let [pb (ProcessBuilder. ^java.util.List (vec cmd))]
+    (.directory pb (File. ^String *root*))
+    (.redirectErrorStream pb false)
+    (let [p (.start pb) out (slurp (.getInputStream p))]
+      {:exit (.waitFor p) :out out})))
+
+(defn- git [& args] (apply sh "git" "-C" *root* args))
+
+(def ^:private trees (atom {}))
+
+(defn- tree
+  "A ref's tree (its files by git ls-tree, once a ref), or the checkout's (nil: its files asked one by one, so that the
+  gate's audit sees only the files the scores read)."
+  [ref]
+  (if ref
+    (or (@trees ref)
+        (let [r (git "ls-tree" "-r" "--name-only" ref)]
+          (when-not (zero? (:exit r)) (throw (ex-info (str "crops-score: no ref " ref) {})))
+          ((swap! trees assoc ref {:ref ref :files (set (remove str/blank? (str/split-lines (:out r))))}) ref)))
+    {:ref nil}))
+
+(defn- has? [t f]
+  (if (:ref t) (contains? (:files t) f) (.isFile (File. ^String (str *root* "/" f)))))
+
+(defn- fragment-files [t]
+  (sort (if (:ref t)
+          (filter #(re-matches #"test/gate/crops/[^/]+\.edn" %) (:files t))
+          (for [^File x (or (seq (.listFiles (File. ^String (str *root* "/test/gate/crops")))) [])
+                :when (re-matches #"[^/]+\.edn" (.getName x))]
+            (str "test/gate/crops/" (.getName x))))))
+
+(def ^:private cache (atom {}))
+
+(defn- text
+  "F's text in tree T, or nil."
+  [t f]
+  (when (has? t f)
+    (let [k [(:ref t) f]]
+      (or (@cache k)
+          (let [s (if (:ref t)
+                    (let [r (git "show" (str (:ref t) ":" f))] (when (zero? (:exit r)) (:out r)))
+                    (let [x (File. ^String (str *root* "/" f))] (when (.isFile x) (slurp x))))]
+            (swap! cache assoc k s)
+            s)))))
+
+;; queue 507: the control of --self-test-ref, a reader that hands a ref's tree one input as the working tree has it (nil: none)
+(def ^:dynamic *leak* nil)
+
+(defn- edn [t f]
+  (if-let [x (and (:ref t) *leak* (*leak* f))]
+    x
+    (when-let [s (text t f)] (read-string s))))
+
+(defn- edn-forms
+  "Every form of F's text in tree T (a file of one form a line, bin/hsi check's), or nil."
+  [t f]
+  (when-let [s (text t f)] (read-string (str "[" s "\n]"))))
+
+(defn- read-file [f]
+  (read-string (slurp (if (str/starts-with? f "/") f (str *root* "/" f)))))
+
+;; ---- the REAP row
+
+(defn- matrix
+  "The tree's matrix records by cell, with --input's records over them."
+  [t inputs]
+  (merge (into {} (for [r (edn t "test/reap/matrix.edn")] [(:cell r) (assoc r :from "test/reap/matrix.edn")]))
+         (into {} (for [[f rs] inputs r rs] [(:cell r) (assoc r :from f)]))))
+
+;; A cell's cases: pass + design + deferred. bin/reap counts :pending as the entries whose class is :decided :pending
+;; (test/reap/main.ae's cell record), each already summed under its kind (:design, :deferred, :na or :budget), so :pending
+;; is a part of those, not a fourth kind (the 2026-12-11 fix: it was added again, Java's eval 3,292 cases for 3,284;
+;; doc/CROPS-SCORE.md, "As built: pending within its kind").
+(defn- cases [r] (+ (:pass r 0) (:design r 0) (:deferred r 0)))
+
+(defn- cell-score [r]
+  (cond (nil? r) {:score 0.0 :flag "no row"}
+        (not (:checked r)) {:score 0.0 :flag "no check yet"}
+        (zero? (cases r)) {:score 0.0 :flag "no case"}
+        (and (seq (remove :absent (:sources r))) (every? #(nil? (:pass %)) (remove :absent (:sources r))))
+        {:score (double (/ (:pass r) (cases r))) :flag "passes not recorded: its sources record only their non-passes"}
+        :else {:score (double (/ (:pass r) (cases r)))}))
+
+(defn- meant
+  "CSP4 (a cell's completeness of what is meant to pass): pass / (pass + deferred), by design out; a pending class is counted
+  within its kind (cases), so a pending one of kind :design would stay out with the rest of by design."
+  [r]
+  ;; (2026-12-11: no pending class of kind :design in the tree: the matrix's cells with pending, Java's eval, AOT and print,
+  ;; have :design 0; their pending classes are of kinds :interp, :analysis and :repr-java, all counted :deferred)
+  (let [d (+ (:pass r 0) (:deferred r 0))]
+    (if (and r (:checked r) (pos? d)) (double (/ (:pass r) d)) 0.0)))
+
+(defn- completeness [crop m]
+  (let [cells (for [l levels :let [r (m [crop l])]] (merge {:level l :record r :meant (meant r)} (cell-score r)))]
+    {:cells cells :score (/ (reduce + (map :score cells)) (count levels))
+     :meant (/ (reduce + (map :meant cells)) (count levels))}))
+
+;; ---- maturity
+
+(defn- cells-spec [t] (edn t "test/reap/cells.edn"))
+
+(defn- crop-sources
+  "The crop's cells' sources in the tree's test/reap/cells.edn, each with its :level."
+  [spec crop]
+  (for [l levels s (get-in spec [:cells [crop l] :sources])] (assoc s :level l)))
+
+(defn- record-files [t sources]
+  (distinct (for [s sources k [:file :results :known :ref-runs :ref :same-cases :upstream]
+                  :let [f (get s k)] :when (and (string? f) (has? t f))]
+              f)))
+
+(defn- steps-of
+  "Every step of the tree: test/gate/steps.edn's (:where :steps) and the GT9 fragments'
+  test/gate/crops/*.edn (:where :fragment), each with its crop of the table's :crops."
+  [t]
+  (let [spec (edn t "test/gate/steps.edn")
+        crop-of (into {} (for [[c ns] (:crops spec) n ns] [(str n) c]))
+        main (for [s (:steps spec)] (assoc s :where :steps :crop (crop-of (str (:name s)))))
+        frags (for [f (fragment-files t)
+                    :let [s (text t f)
+                          sec (fn [nm] (second (re-find (re-pattern (str "(?s);;@ " nm "\n(.*?)(?:\n;;@ |\\z)")) s)))
+                          steps (when-let [x (sec "steps")] (read-string (str "[" x "\n]")))
+                          crops (when-let [x (sec "crops")] (read-string (str "{" x "\n}")))
+                          fc (into {} (for [[c ns] crops n ns] [(str n) c]))]
+                    st steps]
+                (assoc st :where :fragment :file f :crop (fc (str (:name st)))))]
+    (let [named (set (map #(str (:name %)) main))]
+      ;; a fragment's step whose name steps.edn has is the planner's: steps.edn's wins (the fragment's is a merge's draft)
+      (concat main (remove #(named (str (:name %))) frags)))))
+
+(defn- crop-steps [cfg steps]
+  (filter (fn [s] (let [n (str (:name s))]
+                    (and (or (= (:id cfg) (:crop s)) (and (:steps cfg) (re-find (:steps cfg) n)))
+                         (not (and (:exclude-steps cfg) (re-find (:exclude-steps cfg) n))))))
+          steps))
+
+(defn- item [id title value evidence] {:id id :title title :value (double value) :evidence evidence})
+
+(defn- maturity [t cfg config m steps]
+  (let [crop (:id cfg)
+        spec (cells-spec t)
+        row? (some #{crop} (:languages spec))
+        sources (crop-sources spec crop)
+        checks (remove #(or (= :beside (:role %)) (:until %)) sources)
+        recs (for [l levels :let [r (m [crop l])] :when r] r)
+        checked (filter :checked recs)
+        unclassed (for [r checked s (:sources r)
+                        :when (and (not (:absent s)) (not= (:not s) (reduce + (map second (:classes s)))))]
+                    (str (name (second (:cell r))) ": " (:name s)))
+        covered (fn [s] (some (fn [rule]
+                                (and (re-find (:source rule) (:name s))
+                                     (when-let [x (text t (:file rule))]
+                                       (if (:match rule) (re-find (:match rule) x) true))
+                                     rule))
+                              (:controls cfg)))
+        ctl (for [s checks] [s (covered s)])
+        cs (crop-steps cfg steps)
+        live (remove #(= :oracle (:phase %)) cs)
+        in-steps (filter #(= :steps (:where %)) live)
+        part (fn [ph] (cond (some #(= ph (:phase %)) in-steps) 0.5
+                            (some #(= ph (:phase %)) live) 0.25
+                            :else 0))
+        files (record-files t sources)
+        abs (for [f files :let [x (some-> (text t f) (#(reduce (fn [a r] (str/replace a r "")) % (:abs-path-allow config))))
+                               hit (when x (re-find (:abs-path config) x))]
+                  :when hit]
+              (str f " (" (if (string? hit) hit (first hit)) ")"))
+        items [(item :cells "the four cells recorded" (/ (count checked) 4)
+                     (str (count checked) " of 4 cells checked in test/reap/matrix.edn"
+                          (when-let [x (seq (remove #(:checked (m [crop %])) levels))]
+                            (str "; not: " (str/join ", " (map level-names x))))))
+               (item :classed "every non-pass in a class" (if (and (seq checked) (empty? unclassed)) 1 0)
+                     (cond (empty? checked) "no checked cell"
+                           (seq unclassed) (str "unclassed: " (str/join "; " unclassed))
+                           :else (str "every source's classes sum to its non-passes"
+                                      (let [p (reduce + (map #(:pending % 0) checked))]
+                                        (when (pos? p) (str "; " p " pending the user's decision"))))))
+               (item :controls "negative controls for its check families"
+                     (if (seq checks) (/ (count (filter second ctl)) (count checks)) 0)
+                     (if (empty? checks) "no check family (no REAP row)"
+                         (str (count (filter second ctl)) " of " (count checks) " check families"
+                              (when-let [x (seq (remove second ctl))]
+                                (str "; none for: " (str/join "; " (map #(str (level-names (:level (first %))) " " (:name (first %))) x))))
+                              (when-let [x (seq (distinct (keep #(:file (second %)) ctl)))]
+                                (str "; controls " (str/join ", " x))))))
+               (item :gate "gate steps: essential and --full" (+ (part :essential) (part :full))
+                     (if (empty? cs) "no step in test/gate/steps.edn or test/gate/crops/"
+                         (str (str/join ", " (for [ph [:essential :full :oracle]
+                                                   :let [x (filter #(= ph (:phase %)) cs)] :when (seq x)]
+                                               (str (count x) " " (name ph)
+                                                    (let [fr (count (filter #(= :fragment (:where %)) x))]
+                                                      (when (pos? fr) (str " (" fr " in a GT9 fragment only)"))))))
+                              (when (empty? in-steps) "; none planned in test/gate/steps.edn"))))
+               (item :reap "a REAP row (test/reap/cells.edn)" (if row? 1 0)
+                     (if row? (str "row " crop ", " (count sources) " sources") "no row"))
+               (item :pins "records reproducible (no host or path in a record)"
+                     (if (seq files) (/ (- (count files) (count abs)) (count files)) 0)
+                     (cond (empty? files) "no record"
+                           (seq abs) (str (count abs) " of " (count files) " records hold an absolute path: " (str/join "; " abs))
+                           :else (str (count files) " records, no absolute path")))]]
+    {:items items :score (/ (reduce + (map :value items)) (count items))}))
+
+;; ---- independence
+
+;; The user's decision of 2026-11-07 (doc/CROPS-SCORE.md, "Decided (the user, 2026-11-07)"): a stage whose cases are judged
+;; partly by their own verdict (1) and partly by a recorded reference (0.5), or live (0), scores the case-weighted mean. The
+;; facts give the counts as :cases {CHECK [N SCORE] ...} (Scheme's) or :mixed {:own N :jdk-record M} (Java's: own 1, the
+;; JDK's record 0.5); with neither, the fact's stated :score stands.
+(defn- mixed-score [f]
+  (cond (and (map? (:cases f)) (number? (get-in f [:cases :self])) (number? (get-in f [:cases :recorded])))
+        ;; C's form (c-indep-b1): {:self N :recorded M}, (N + 0.5 M) / (N + M)
+        (let [o (get-in f [:cases :self]) r (get-in f [:cases :recorded]) n (+ o r)]
+          (when (pos? n) [(double (/ (+ o (* 0.5 r)) n)) n]))
+        (map? (:cases f))
+        (let [cs (vals (:cases f)) n (reduce + (map first cs))]
+          (when (pos? n) [(double (/ (reduce + (map (fn [[k v]] (* k v)) cs)) n)) n]))
+        (and (number? (get-in f [:mixed :own])) (number? (get-in f [:mixed :jdk-record])))
+        (let [o (get-in f [:mixed :own]) j (get-in f [:mixed :jdk-record]) n (+ o j)]
+          (when (pos? n) [(double (/ (+ o (* 0.5 j)) n)) n]))))
+
+;; ---- RFP53 (a) (the user, 2026-11-10; doc/CROPS-SCORE.md, "Decided (the user, 2026-11-10)"): a case's own inputs
+
+(defn- own-case? [inputs m] (and (map? m) (every? #(= :own (get m %)) inputs)))
+
+(defn- input-rows
+  "HF10-P29 (a): a record of inputs' rows as [ID {INPUT VALUE ...}]: one vector of such rows (RFP53's), or one map a case
+  with its :id beside its inputs (bin/hsi check's lines: {:id ... :libs :own ...})."
+  [forms]
+  (let [rows (if (and (= 1 (count forms)) (vector? (first forms)) (every? vector? (first forms))) (first forms) forms)]
+    (vec (for [r rows] (if (map? r) [(:id r) r] r)))))
+
+(defn interim?
+  "HF10-P29 (a): a record whose first line marks it INTERIM (\";; INTERIM\": not one run's outcome) counts no case."
+  [s]
+  (boolean (and s (str/starts-with? s ";; INTERIM"))))
+
+(defn rfp53-counts
+  "RFP53 (a): of the cell's case ids IDS (TOTAL cases as test/reap/matrix.edn counts them), the cases whose every input of INPUTS
+  is :own in ROWS ([ID {INPUT VALUE ...}] a case): {:self N :recorded M}, M every other case of the cell (no row, or an input not
+  :own: 0.5, RFP43 (a)); a row whose id is not the cell's counts nothing. JOP13 (a): an id the cell's records hold twice (a
+  test at two checks of one cell, Java's read and classes) is two cases, as test/reap/matrix.edn counts them (at most TOTAL)."
+  [ids rows inputs total]
+  (let [own (set (for [r rows :when (and (vector? r) (own-case? inputs (second r)))] (first r)))
+        n (min total (count (filter own ids)))]
+    {:self n :recorded (max 0 (- total n))}))
+
+(defn rfp53-counts-out
+  "The user, 2026-11-21: rfp53-counts with the cases of the set OUT (a fact's :out-of-cases ids) left out of the cell's ids and of
+  its TOTAL (each distinct one the cell holds once), own or not."
+  [ids rows inputs total out]
+  (rfp53-counts (remove out ids) rows inputs (- total (count (distinct (filter out ids))))))
+
+(defn source-file
+  "The record a cell's source S is read from in tree T, as bin/reap's hsi-pick reads it (HF10-P31 (a)): its :own-file's :file
+  once that file is there and not marked INTERIM, else its :file. (Lane 2, 2026-11-20: Haskell's eval cell counts the 950 programs
+  of check-hsi-own.edn, the pack's check-hsi.edn 909; the ids were the pack's, so the 38 own programs only the own record holds
+  counted 0.5)"
+  [t s]
+  (let [o (get-in s [:own-file :file])]
+    (if (and (string? o) (has? t o) (not (interim? (text t o)))) o (:file s))))
+
+(defn row-result
+  "A record's vector row's result: its first keyword after the id (Java's rows are [ID NAME RESULT REASON], java-design-1122: the
+  second element its jtreg name), else its second element (a string RESULT, OCaml's)."
+  [r]
+  (or (first (filter keyword? (rest r))) (second r)))
+
+(defn- cell-rows
+  "The rows of the cell's sources' records as [ID RESULT]: each vector row's first element and its result (row-result), a map
+  row's :id and :result."
+  [t crop st]
+  ;; (JOP13 (a): not a source :role :beside, whose rows the matrix does not count as the cell's cases)
+  (for [s (get-in (cells-spec t) [:cells [crop st] :sources]) :let [f (source-file t s)] :when (and (string? f) (has? t f) (not= :beside (:role s)))
+        ;; (bin/hsi check's records: one map a program, HF10-P29 (a))
+        r (if (= :hsi-check (:reader s)) (edn-forms t f) (edn t f)) :when (or (vector? r) (and (map? r) (:id r)))]
+    (if (map? r) [(:id r) (:result r)] [(first r) (row-result r)])))
+
+(defn- cell-ids
+  "The ids of the cell's cases: the first element of each row of its sources' records."
+  [t crop st]
+  (map first (cell-rows t crop st)))
+
+(defn na-ids
+  "497-3 (a): the ids the :kind :na classes of CLASSES (a classes file's forms) name in :tests (hsi's classes: in :ids)."
+  [classes]
+  (set (for [c classes :when (and (map? c) (= :na (:kind c))) id (concat (:tests c) (:ids c))] id)))
+
+(defn na-cases
+  "The user's counting decisions of 2026-11-22 (second round): of ROWS ([ID RESULT] the cell's), the ids NA (an :na class's) names
+  whose row does not pass: the cases reap counts n/a, outside both denominators (a row that passes is a pass whatever names it)."
+  [rows na]
+  (set (for [[id res] rows :when (and (contains? na id) (not= :pass res))] id)))
+
+(defn- cell-na-ids
+  "The ids the :na classes of cell [CROP ST]'s classes files (test/reap/cells.edn: the cell's, its sources' and their :own-file's)
+  name in :tests or :ids; a class that takes its rows by :match alone names none."
+  [t crop st]
+  (let [c (get-in (cells-spec t) [:cells [crop st]])
+        files (distinct (for [x (concat [(:classes c)] (map :classes (:sources c)) (map #(get-in % [:own-file :classes]) (:sources c)))
+                              f (if (sequential? x) x [x]) :when (and (string? f) (has? t f))]
+                          f))]
+    (into #{} (mapcat #(na-ids (edn t %)) files))))
+
+(defn- case-inputs
+  "A fact's :case-inputs {:file F} (crops.edn's :own-inputs names the crop's inputs): {:self N :recorded M :note ...} counted
+  from F and the cell's record, or {:note ...} alone (the stated score stands) when the cell or F is not recorded yet."
+  [t config m crop st f]
+  (when-let [file (get-in f [:case-inputs :file])]
+    (let [inputs (map first (get-in config [:own-inputs crop :inputs]))
+          r (m [crop st])]
+      (cond (empty? inputs) {:note (str "RFP53 (a): crops.edn names no :own-inputs for " (name crop) ", the stated score")}
+            (not (and r (:checked r))) {:note "RFP53 (a): the cell has no record yet, the stated score"}
+            (not (has? t file)) {:note (str "RFP53 (a): no " file " yet, the stated score")}
+            (interim? (text t file)) {:note (str "HF10-P29 (a): " file " is marked INTERIM (not one run's outcome), the stated score")}
+            :else (let [rows (cell-rows t crop st)
+                        ;; (the user, 2026-11-22, second round: the cases reap counts n/a, an :na class's ids that do not pass,
+                        ;; are none of the cell's cases (test/reap/matrix.edn's total leaves them out): their ids leave too, so an
+                        ;; :out-of-cases id that is n/a is not taken out twice (Haskell's all.T skips T24809 and T4262))
+                        ;; (2026-12-11, not done: the ids of :na classes that take their rows by :match alone stay among
+                        ;; ids; dropping them would need bin/reap's matcher, which classifies each source's reasons by its own
+                        ;; reader (test/reap/main.ae), rows cell-rows does not keep: a second matcher. Their effect: the ids
+                        ;; exceed the cell's total by those cases (Java's eval, 4 of the 68 n/a), so rfp53-counts' (min total
+                        ;; ...) caps the own count, and such an id that is not own could be counted in an own one's place)
+                        na (na-cases rows (cell-na-ids t crop st))
+                        ids (remove na (map first rows))
+                        ;; (the user, 2026-11-21: a fact's :out-of-cases file's ids leave the cell's cases, own or not, as the
+                        ;; total with them; an out id the cell does not hold counts nothing)
+                        oc (get-in f [:out-of-cases :file])
+                        out (if (and oc (has? t oc) (map? (edn t oc))) (set (keys (edn t oc))) #{})
+                        gone (count (distinct (filter out ids)))
+                        ;; queue 596, DECISION 596-1 (a) (the user, 2026-11-26): :case-inputs' :from-other {:file F2 :inputs [K ...]},
+                        ;; a run's record on another configuration (Rust's on the own copy of std's IR) giving those inputs of the
+                        ;; cases it holds; absent (or INTERIM), the file's own values as before
+                        {of :file oks :inputs} (get-in f [:case-inputs :from-other])
+                        other (when (and of (has? t of) (not (interim? (text t of)))) (into {} (input-rows (edn-forms t of))))
+                        rows-in (cond->> (input-rows (edn-forms t file))
+                                  other (mapv (fn [[id m]] [id (if-let [o (get other id)] (merge m (select-keys o oks)) m)])))
+                        c (rfp53-counts-out ids rows-in inputs (cases r) out)]
+                    (assoc c :note (str "RFP53 (a): " (:self c) " of " (+ (:self c) (:recorded c)) " cases own in all "
+                                        (count inputs) " inputs (" file (when other (str "; " (str/join "," (map name oks)) " from " of)) "), the rest 0.5"
+                                        (when (seq na) (str "; " (count na) " n/a (the cell's :na classes)"))
+                                        (when (pos? gone) (str "; " gone " cases out of the judge's by " oc)))))))))
+
+;; ---- CP333 (b) (the user, 2026-11-09; doc/cpp/CPP-SURVEY.md, "Decided (2026-11-09, the user: CP325-CP337, P23)"): C++'s eval and AOT
+;; stages the mean of the programs' split and the runtime's, a program by Arbace's own route still linking a runtime of clang's IR.
+;; A fact's :mean-with {:of TEXT :file F :inputs [K ...] :cases {...}} is that other part: counted from F's rows (every row a case,
+;; own when each input of :inputs is :own, RFP53 (a)'s rule; an INTERIM record counts none) when F is in the tree, else its stated
+;; :cases; the stage is the mean of the cell's case-weighted score and the part's. It applies only to a stage counted from its cases
+;; (a stated :score stands alone, the part with it).
+
+(defn part-counts
+  "A :mean-with part's counts from its record's ROWS ([ID {INPUT VALUE}]): every row a case, own when each of INPUTS is :own."
+  [rows inputs]
+  (rfp53-counts (map first rows) rows inputs (count rows)))
+
+(defn mean-with-part
+  "The :mean-with part P of a fact in tree T: [score cases note], or nil when it has neither a readable file nor :cases."
+  [t p]
+  (let [file (:file p)]
+    (cond (and file (has? t file) (not (interim? (text t file))))
+          (let [c (part-counts (input-rows (edn-forms t file)) (or (:inputs p) [:ir]))]
+            (when-let [[sc n] (mixed-score {:cases c})] [sc n (str (:self c) " of " n " own, " file)]))
+          (map? (:cases p)) (when-let [[sc n] (mixed-score p)] [sc n "its stated cases"]))))
+
+(defn with-part
+  "CP333 (b): the stage's case-weighted score MIXED of N cases and the part [score cases note]: [mean (N + cases) note]."
+  [mixed n part]
+  (let [[ps pn note] part]
+    [(/ (+ mixed ps) 2.0) (+ n pn) note ps]))
+;; ---- 345-1 (a) (the user, 2026-11-18; queues 345, 351): a fact's :count-from {:file F :result R :own K :rest L} counts two of its
+;; :cases from a results record F ([ID RESULT REASON] rows, one vector): K the rows whose result is R, L every other row, each with
+;; the weight the fact states for it (K 1, L 0.5 when none), so a stage counted from a record cannot fall behind it (C++'s read: the
+;; dg check's own front end's passes, test/cpp/check-dg-own-linux-amd64.edn, 823 stated while the record held 950); a missing or
+;; INTERIM record leaves the stated cases
+
+(defn count-from-cases
+  "345-1 (a): CASES with SPEC's :own key the number of ROWS whose second element is SPEC's :result and its :rest key the other
+  rows', each weight kept from CASES (1 and 0.5 when CASES has none)."
+  [cases spec rows]
+  (let [{:keys [result own rest]} spec
+        n (count (filter #(= result (second %)) rows))]
+    (assoc cases own [n (or (second (get cases own)) 1)] rest [(- (count rows) n) (or (second (get cases rest)) 0.5)])))
+
+(defn count-from-problem
+  "Queue 378 (the main host's review of 351, item 3): why the record's ROWS cannot be counted for CASES and SPEC, or nil: a record
+  with no row, or with fewer rows than the stated cases of SPEC's :own and :rest keys (a truncated record, not marked INTERIM),
+  would count as a stage whose every case is its own (an empty record gave :dg-own [0 1] and C++'s read 1.0)."
+  [cases spec rows]
+  (let [stated (+ (long (or (first (get cases (:own spec))) 0)) (long (or (first (get cases (:rest spec))) 0)))
+        n (count rows)]
+    (cond (zero? n) "no row (an empty record, not marked INTERIM)"
+          (< n stated) (str n " rows, fewer than the " stated " cases stated (a truncated record, not marked INTERIM)")
+          :else nil)))
+
+;; ---- 497-3 (a) (the main session, 2026-11-20; the user's rule of 2026-11-20): a :count-from's :out CLASSES leaves out of the
+;; counted rows the cases the judge counts out, the ids its :kind :na classes name in :tests (C++'s dg :undefined-expectation:
+;; expected errors no conforming front end owes), as reap leaves them out of the cell's denominator; their runs stay in the record.
+;; (The user's counting decisions of 2026-11-22, second round: a row the record passes stays counted, as reap counts it a pass
+;; (its classify sees only the non-passes): C++'s :musl-libc names Wnull-conversion-1.C, which the own front end passes)
+
+(defn- count-from
+  "345-1 (a): fact F's :count-from in tree T: {:cases ... :note ...}, {:note ...} alone (the stated cases stand), {:refused ...
+  :note ...} (queue 378: the record refused, the stated cases standing and the claim refuted), or nil."
+  [t f]
+  (when-let [spec (:count-from f)]
+    (let [file (:file spec)]
+      (cond (not (has? t file)) {:note (str "345-1 (a): no " file ", the stated cases")}
+            (interim? (text t file)) {:note (str "345-1 (a): " file " is marked INTERIM, the stated cases")}
+            :else (let [rows (filter #(and (vector? %) (string? (first %))) (input-rows (edn-forms t file)))
+                        bad (count-from-problem (:cases f) spec rows)
+                        ;; (497-3 (a): the judge's counted-out cases left out, after the record's own check)
+                        out (when-let [cf (:out spec)] (when (has? t cf) (na-ids (edn t cf))))
+                        ;; (a row that passes stays: reap counts it a pass, na-cases)
+                        out (when (seq out) (na-cases (map (fn [r] [(first r) (second r)]) rows) out))
+                        ;; (cpp-rind, the user's decision of 2026-11-24: the fact's :out-of-cases ids, each with its reason, leave the
+                        ;; counted rows as the :na classes' do, a row the record passes kept: C++'s dialect rows only clang's dumps pass)
+                        oc (get-in f [:out-of-cases :file])
+                        ocm (when (and oc (has? t oc)) (edn t oc))
+                        oc-out (when (map? ocm) (na-cases (map (fn [r] [(first r) (second r)]) rows) (set (keys ocm))))
+                        n-oc (count (remove (or out #{}) oc-out))
+                        out (if (seq oc-out) (into (or out #{}) oc-out) out)
+                        kept (if (seq out) (remove #(contains? out (first %)) rows) rows)
+                        c (count-from-cases (:cases f) spec kept)]
+                    (if bad
+                      {:refused (str "345-1 (a): " file " refused: " bad) :note (str "345-1 (a): " file " refused, the stated cases")}
+                      {:cases c :note (str "345-1 (a): " (first (get c (:own spec))) " of " (count kept) " " (name (:result spec))
+                                         " rows counted from " file
+                                         (when (< (+ (count kept) n-oc) (count rows)) (str " (" (- (count rows) (count kept) n-oc) " n/a by " (:out spec) ")"))
+                                         (when (pos? n-oc) (str " (" n-oc " out of the judge's by " oc ")")))}))))))
+
+;; ---- JOP7 (a) (the user, 2026-11-17; taken overnight, round 52): a fact's :requires-line {:file F :line L :why W} holds the
+;; stage at 0.5 at most until F has the line L exactly (Java's: jdk/javac/platform.sha256's "# kind: own", the own platform's
+;; pin, JOP2 (a)): a claim above 0.5 on a tree whose F lacks it is refuted, so the facts cannot move ahead of the switch
+
+(defn requires-line-problem
+  "The refutation of fact F's :requires-line against S, the text of its :file (nil: no file), or nil when F names none or S
+  holds the line. JCS50 (b): :requires-line may be a vector of such maps, each its own file (Java's: the platform's pin and the
+  ct.sym's, jdk/javac/ct-sym.sha256's \"# kind: own\"); S is then a function of a file to its text (a string or nil: the text of
+  every file), the first one lacking its line refuting."
+  [f s]
+  (let [r (:requires-line f)
+        reqs (cond (map? r) [r] (sequential? r) r)
+        text-of (if (ifn? s) s (constantly s))]
+    (first (for [{:keys [file line why]} reqs
+                 :let [t (text-of file)]
+                 :when (not (and t (some #{line} (str/split-lines t))))]
+             (str file " has no line " (pr-str line) (when why (str " (" why ")")) ": held at 0.5")))))
+
+;; ---- c-cpp-golden (the user, 2026-11-20): a case whose expected output is undefined, unspecified or host-dependent, or that is
+;; refused by design, leaves the judge's cases (as the n/a cases and Haskell's D435-3 (a)), its run still counted in completeness. A
+;; fact's :out-of-cases {:file F :cases N}: F is the crop judge's list of them, {ID {:kind K :levels [L ...] :why W}}, and N the
+;; cases its stated :cases leave out; every entry needs a kind of out-kinds, its levels and a written reason, and the levels summed
+;; must be N, else the claim is refuted and held at 0.5: nothing leaves without a reason. The crop's own judge refuses an entry
+;; with a verdict of its own (test/c/selfref.ae, test/cpp/selfref.ae: a defined output cannot be counted out, with their controls)
+
+(def out-kinds #{:undefined :unspecified :constraint :implementation-defined :host :by-design})
+
+(defn out-of-cases-problem
+  "c-cpp-golden: why fact F's :out-of-cases cannot stand against M, its :file read (nil: no file), or nil when F names none or
+  M accounts for its cases."
+  [f m]
+  (when-let [{:keys [file cases]} (:out-of-cases f)]
+    (if-not (map? m)
+      (str "no " file " (a map of the cases out of the judge's): held at 0.5")
+      (let [bad (for [[id e] (sort-by (comp str key) m)
+                      :when (not (and (string? id) (map? e) (out-kinds (:kind e)) (seq (:levels e))
+                                      (every? #{:read :eval :aot :print} (:levels e)) (not (str/blank? (str (:why e))))))]
+                  id)
+            n (reduce + (map (comp count :levels) (vals m)))]
+        (cond (seq bad) (str file ": " (count bad) " entries without a kind, their levels and a written reason (" (first bad) "): held at 0.5")
+              (not= n cases) (str file " accounts for " n " cases, the fact leaves " cases " out: held at 0.5"))))))
+
+;; ---- JOP13 (a) (taken overnight, round 52; doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JOP13 (a)"): a fact's
+;; :requires-record {:file F :why W} holds the stage at 0.5 at most until F exists, is one run's outcome (not INTERIM) and has a
+;; row for every case of the cell (Java's: test/java/sources.edn, the source sets javac on Arbace made, a row a test), so a
+;; stated score cannot count a record that is missing or covers only some tests; with it, :case-inputs counts the cases
+
+(defn requires-record-problem
+  "The refutation of fact F's :requires-record against S, the text of its :file (nil: no file), ROWS its rows ([ID ...]) and
+  IDS the cell's case ids, or nil when F names none or the record covers every case."
+  [f s rows ids]
+  (when-let [{:keys [file why]} (:requires-record f)]
+    (let [have (set (map first (filter vector? rows)))
+          ids (distinct ids)
+          missing (remove have ids)]
+      (cond (nil? s) (str "no " file (when why (str " (" why ")")) ": held at 0.5")
+            (interim? s) (str file " is marked INTERIM: held at 0.5")
+            (empty? ids) (str file ": the cell has no recorded case to cover: held at 0.5")
+            (seq missing) (str file " covers " (- (count ids) (count missing)) " of " (count ids) " of the cell's tests (none for "
+                               (first missing) (when (next missing) ", ...") ")" (when why (str " (" why ")")) ": held at 0.5")))))
+
+;; ---- D625-2 (a) (the user, 2026-12-08; queue 625's finding 6): a class's :decided names a decision of the user's, not a bare
+;; "the user": a citation (the user with a date, \"the user, 2026-11-22\", \"the user 2026-12-07\", \"the user's decision of
+;; 2026-11-22\"), and no pending wording (\"a decision for the user\", \"the user's to confirm\", \"awaiting\", \"proposed\", \"a
+;; proposal\") that no citation of the user's after it settles: a proposal settled later is cited, after it, by the decision
+;; that settled it
+
+(def ^:private user-citation #"the user[^;.]{0,40}?\d{4}-\d\d-\d\d")
+(def ^:private pending-wording #"(?i)\bfor the user\b|\bto confirm\b|\bawaiting\b|\bproposed\b|\ba proposal\b|\bpending the user")
+
+(defn decided-problems
+  "D625-2 (a): the problems of class C's :decided (WHERE names the class): none when it cites a decision of the user's with its
+  date and holds no pending wording."
+  [where c]
+  (let [d (str (:decided c))]
+    (concat
+     (when-not (re-find user-citation d) [(str where ": :decided names no decision of the user")])
+     ;; (a pending word with a citation of the user's after it is a proposal the cited decision settled: kept as its history)
+     (let [m (re-matcher pending-wording d)
+           last-w (loop [w nil] (if (.find m) (recur [(.group m) (.end m)]) w))]
+       (when (and last-w (not (re-find user-citation (subs d (second last-w)))))
+         [(str where ": :decided holds pending wording (" (pr-str (first last-w)) ") that no decision of the user's after it settles")])))))
+
+;; ---- OC222 (a) (the user, 2026-11-10): a class of :kind :na is ocamltest's own skip on the pinned configuration
+
+(defn na-class-problems
+  "The problems of class C of FILE (:kind :na) under OC222 (a)'s rule, or the user's n/a decisions' (:reasons, queue 528), CONF its :config file read (nil when absent): :skips
+  {PROGRAM ACTION} covering :programs exactly, each ACTION one of CONF's :actions and failing on CONF's :config, and :match
+  taking only the rows outside the run corpus (\"^class \": a program that runs and fails is never :na)."
+  ([file c conf] (na-class-problems file c conf nil))
+  ([file c conf rules]
+  (let [skips (:skips c) progs (:programs c) where (str file ": class " (:id c) " (:na)")]
+    (cond
+          ;; RVS103 (a), RVS104 (a) (the user, 2026-12-07; asm-riscv64's R1, R2): a class keyed by a :rule of the crop's
+          ;; :na-rules :rules: the rule named there, a :decided naming the user's decision, its :match only among the rule's
+          ;; :marks (the reasons the check writes under the key), or, with no :match, the class among the rule's :assigned (the
+          ;; classes the check's own code assigns only under the key); no :ids, :id-match or :tests (no list of cases)
+          (contains? c :rule)
+          (let [r (get rules (:rule c)) marks (set (map str (:marks r)))]
+            (concat
+             (when-not r [(str where ": its :rule " (:rule c) " is not among crops.edn's :na-rules :rules of the crop")])
+             (when (:keyed r) [(str where ": its :rule " (:rule c) " is keyed (:keyed true): the class needs its :na-key and :record")])
+             (decided-problems where c)
+             (when (some c [:ids :id-match :tests :programs]) [(str where ": a :rule class names cases (:ids, :id-match, :tests or :programs)")])
+             (when r
+               (if (seq (:match c))
+                 (for [re (:match c) :when (not (marks (str re)))]
+                   (str where ": :match " (pr-str (str re)) " is not among the rule " (:rule c) "'s :marks"))
+                 (when-not (some #{(:id c)} (:assigned r))
+                   [(str where ": the rule " (:rule c) " assigns no class " (:id c) " (:assigned)")])))))
+          ;; (the same decisions: in a crop with :rules, an :na class without a :rule is one the user decided case by case
+          ;; before, its :decided naming the decision)
+          (and rules (not (contains? c :reasons)) (not (contains? c :skips)))
+          (decided-problems where c)
+          ;; the user's n/a decisions (queue 528's list, 2026-11-22: 528-1, 528-2, 528-9, 528-10, 528-11, 528-14, 528-15): a class
+          ;; with :reasons {PROGRAM REASON}, a written reason per case (the judge cases' rule of 2026-11-20), covering :programs
+          ;; exactly, and a :decided naming the user's decision; no :skips (those are OC222 (a)'s)
+          (contains? c :reasons)
+          (let [rs (:reasons c)]
+            (concat
+             (when-not (map? rs) [(str where ": :reasons is not a map {PROGRAM REASON}")])
+             (when (empty? progs) [(str where " lists no :programs")])
+             (when skips [(str where " has both :reasons and :skips")])
+             (decided-problems where c)
+             (when (map? rs)
+               (concat
+                (for [p progs :when (not (contains? rs p))] (str where ": " p " has no reason"))
+                (for [p (keys rs) :when (not (some #{p} progs))] (str where ": " p " is in :reasons, not in :programs"))
+                (for [[p r] rs :when (str/blank? (str r))] (str where ": " p "'s reason is empty"))))))
+          (not (map? skips)) [(str where " has no :skips (OC222 (a): ocamltest's own skip on the pinned configuration)")]
+          (nil? conf) [(str where ": its :config " (pr-str (:config c)) " is not there")]
+          :else (concat
+                 (when (empty? progs) [(str where " lists no :programs")])
+                 (when (seq (:tests c)) [(str where " takes :tests (only :programs with :skips)")])
+                 (for [re (:match c) :when (not (str/starts-with? (str re) "^class "))]
+                   (str where ": :match " (pr-str (str re)) " takes rows a run judged (only \"^class \" rows)"))
+                 (for [p progs :when (not (contains? skips p))] (str where ": " p " names no skipping action"))
+                 (for [p (keys skips) :when (not (some #{p} progs))] (str where ": " p " is in :skips, not in :programs"))
+                 (for [[p a] skips :let [req (get-in conf [:actions a])]
+                       :when (or (nil? req) (= (get-in conf [:config (:key req)]) (:passes req)))]
+                   (if req
+                     (str where ": " p "'s action " a " passes on the pinned configuration (" (:key req) " " (:passes req) "): ocamltest runs it")
+                     (str where ": " p "'s action " a " is not among " (:config c) "'s :actions"))))))))
+
+;; ---- RVS104-RVS106 (a) (the user, 2026-12-07; doc/asm/RISCV64-SURVEY.md, "Plan to 100% completeness"): a class of the torture
+;; packs' records that is :na by a key, never by a list. :na-key names the verdict of a record that must hold for every row of the
+;; record in the class (a vector: any of them); the class's :controls are rows with their own key data that the key must refuse.
+;;   :native-no-link     R3: the same producer's native build (bin/rv64i-torture native's record) does not link either, and leaves
+;;                       undefined every symbol the AOT row names
+;;   :native-same-status R4: the producer's program run natively exits with the status rv64i's run did, and the triage
+;;                       (torture-run-triage.edn) puts the row in this class with a written reason; and (D625-1 (a), the user
+;;                       2026-12-08) a row of a pack whose producer's release (gcc16's 16) the native record's header names for
+;;                       no producer records its native producer per row, the triage's fifth field {:native-producer P}: P one
+;;                       of the header's producers, of the pack's producer (gcc16's \"gcc\"), its nearest native release
+;;   :ub                 R5: an entry {:kind :undefined} for the program in :ub-files (C's selfref-out.edn by its corpus id,
+;;                       torture-execute/ID.c; the crop's own torture-ub.edn by ID)
+;;   :dg-skip            R2: the program's own dg-skip-if, recorded in its pack's manifest, names an option of :dg-skip-options and
+;;                       the row's pack is a level of :dg-skip-levels (the producers' defaults there)
+;;   :go-build-excludes  R2 (RV9+, RVS104 (a)): a $GOROOT/test program's row [ID CLASS "//go:build EXPR"] (a goroot record's three
+;;                       fields, read as [ID :fail CLASS DETAIL]) whose EXPR is false under the class's :tags, the target's (the check
+;;                       holds the detail to the line the program's source holds: judge.ae's key-problem, its control goroot-5/-4)
+
+(defn- torture-id [rid] (let [i (str/index-of rid "/")] (if i (subs rid (inc i)) rid)))
+(defn- torture-pack [rid] (let [i (str/index-of rid "/")] (when i (subs rid 0 i))))
+(defn- row-syms [^String reason]
+  (when-let [[_ x] (re-find #"undefined symbol: ([^(]*)" (str reason))]
+    (set (remove str/blank? (map str/trim (str/split x #","))))))
+(defn- row-exit [^String reason] (when-let [[_ n] (re-find #"^exit (\d+)" (str reason))] (Long/parseLong n)))
+
+(defn go-build-value
+  "The value of a //go:build expression E (&&, ||, !, parentheses, tags) with the tags of TAGS true, every other false."
+  [e tags]
+  (let [toks (re-seq #"&&|\|\||!|\(|\)|[A-Za-z0-9_.]+" (str e))]
+    (letfn [(ev [ts] (let [[a r] (ev-and ts)]
+                       (loop [a a r r] (if (= (first r) "||") (let [[b r2] (ev-and (rest r))] (recur (or a b) r2)) [a r]))))
+            (ev-and [ts] (let [[a r] (ev-un ts)]
+                           (loop [a a r r] (if (= (first r) "&&") (let [[b r2] (ev-un (rest r))] (recur (and a b) r2)) [a r]))))
+            (ev-un [ts] (case (first ts)
+                          "!" (let [[a r] (ev-un (rest ts))] [(not a) r])
+                          "(" (let [[a r] (ev (rest ts))] [a (rest r)])
+                          [(contains? tags (first ts)) (rest ts)]))]
+      (boolean (first (ev toks))))))
+
+(defn native-producer-ok?
+  "D625-1 (a) (the user, 2026-12-08): R4's \"same producer\" for row ID, TR its triage row, HDR the native record's header (its
+  \";;\" lines): a pack named FAMILY RELEASE- (gcc16-torture-O2) whose RELEASE no version of HDR starts with (gcc 16.2 is not
+  packaged natively; the header's gcc is 15.2.0) needs TR's fifth field {:native-producer P}, P a producer HDR names and of the
+  pack's FAMILY; a pack whose release HDR names (clang23's 23.1.7), or with no release in its name, needs none."
+  [id tr hdr]
+  (let [[_ fam rel] (re-find #"^([a-z]+)(\d+)-" (str (torture-pack id)))
+        np (:native-producer (let [x (nth tr 4 nil)] (when (map? x) x)))]
+    (cond (nil? rel) true
+          (re-find (re-pattern (str "(?<![0-9.])" rel "\\.[0-9]+\\.[0-9]+")) (str hdr)) true
+          :else (boolean (and (string? np) (str/includes? (str hdr) np) (str/starts-with? np fam))))))
+
+(defn na-key-holds?
+  "Whether key K holds for record row R ([ID :fail CLASS REASON]) of class C, D the key data: {:native {ID ROW} :triage {ID ROW}
+  :ub #{CORPUS-ID ...} :skips {PACK {ID [TEXT ...]}}}."
+  [k r c d]
+  (let [[id _ cls reason] r]
+    (case k
+      :native-no-link (let [[_ st syms] (get-in d [:native id]) want (row-syms reason)
+                            have (set (map str/trim (str/split (str syms) #",")))]
+                        (boolean (and (= :no-link st) (seq want) (every? have want))))
+      :native-same-status (let [[_ st] (get-in d [:native id]) [_ ex tc why] (get-in d [:triage id]) e (row-exit reason)]
+                            (boolean (and (integer? st) e (= st e) (= ex e) (= tc cls) (not (str/blank? (str why)))
+                                          (native-producer-ok? id (get-in d [:triage id]) (:producers d)))))
+      :ub (boolean (contains? (:ub d) (torture-id id)))
+      :go-build-excludes (let [e (when (str/starts-with? (str reason) "//go:build ") (subs (str reason) 11))]
+                           (boolean (and e (seq (:tags c)) (not (go-build-value e (set (:tags c)))))))
+      :dg-skip (let [lv (some #(when (str/ends-with? (str (torture-pack id)) (str "-" %)) %) (:dg-skip-levels c))]
+                 (boolean (and lv (some (fn [x] (some #(str/includes? x (str "\"" % "\"")) (:dg-skip-options c)))
+                                        (get-in d [:skips (torture-pack id) (torture-id id)])))))
+      false)))
+
+(defn- na-key-data [t c]
+  (let [rows (fn [f] (when f (let [x (edn-forms t f)] (into {} (for [r x :when (vector? r)] [(first r) r])))))
+        selfref (when-let [m (edn t "test/c/selfref-out.edn")]
+                  (for [[k v] m :when (and (= :undefined (:kind v)) (str/starts-with? k "torture-execute/"))]
+                    (str/replace (subs k (count "torture-execute/")) #"\.c$" "")))
+        own (for [f (:ub-files c) :when (not= f "test/c/selfref-out.edn") [k v] (edn t f) :when (= :undefined (:kind v))] k)]
+    {:native (rows (:native c)) :triage (rows (:triage c))
+     :producers (when (:native c) (str/join "\n" (filter #(str/starts-with? % ";;") (str/split-lines (str (text t (:native c)))))))
+     :ub (set (concat (when (some #{"test/c/selfref-out.edn"} (:ub-files c)) selfref) own))
+     :skips (into {} (for [f (when (:manifests c) (:manifests c))
+                           :let [m (edn t f)] :when m]
+                       [(:pack m) (reduce (fn [a {:keys [id text]}] (update a id (fnil conj []) text)) {} (:dg-skip-if m))]))}))
+
+(defn na-keyed-problems
+  "The problems of class C of FILE (:na by :na-key): a row of its :record in the class for which no key holds, a key unknown, a
+  control the key does not refuse, or no :decided naming the user."
+  [t file c rules]
+  (let [where (str file ": class " (:id c) " (:na by key)")
+        ks (let [k (:na-key c)] (if (sequential? k) k [k]))
+        ;; a key both implemented here and named by the crop's :na-rules :rules with :keyed true
+        known (set (filter #(:keyed (get rules %)) [:native-no-link :native-same-status :ub :dg-skip :go-build-excludes]))
+        rec (:record c)
+        ;; a record of one form a line, a map's :programs, or one vector of rows (a goroot record's [ID CLASS DETAIL], read as
+        ;; [ID :fail CLASS DETAIL])
+        all (when (and rec (has? t rec))
+              (let [x (edn t rec)] (cond (map? x) (:programs x) (and (vector? x) (every? vector? x)) x :else (edn-forms t rec))))
+        norm (fn [r] (if (and (vector? r) (= 3 (count r)) (keyword? (nth r 1))) [(nth r 0) :fail (nth r 1) (nth r 2)] r))
+        rows (filter #(and (vector? %) (= (:id c) (nth % 2 nil))) (map norm all))
+        d (na-key-data t c)
+        holds? (fn [r d] (some #(na-key-holds? % r c d) ks))]
+    (concat
+     (decided-problems where c)
+     (for [k ks :when (not (known k))] (str where ": the key " k " is none of the crop's keyed rules " (sort known)))
+     (when-not (and rec (has? t rec)) [(str where ": its :record " (pr-str rec) " is not there")])
+     (for [r rows :when (not (holds? r d))] (str where ": " (first r) ": no key holds (" (str/join ", " (map name ks)) ")"))
+     (when (empty? (:controls c)) [(str where ": no negative control")])
+     (for [{:keys [row native triage ub skips]} (:controls c)
+           :let [d2 (cond-> d native (assoc-in [:native (first native)] native) triage (assoc-in [:triage (first triage)] triage)
+                            ub (assoc :ub (set ub)) skips (assoc :skips skips))]
+           :when (holds? row d2)]
+       (str where ": its control " (first row) " is taken: the key refuses nothing")))))
+
+(defn keyed-record-problem
+  "Queue 625: a keyed class C of classes file FILE holds the rows of its :record to its key, so that :record must be a record whose
+  rows FILE classes: the :file of one of the crop's cell sources whose classes (the source's :classes, else its cell's) include
+  FILE, RECS {FILE #{RECORD ...}}. Else the key checks another record's rows (none, or not the counted ones), and the class's
+  counted rows leave the denominator unchecked (a :record naming the AOT record for a run class gave 0 rows and no problem)."
+  [file c recs]
+  (when (and (:record c) (not (contains? (get recs file) (:record c))))
+    (str file ": class " (:id c) " (:na by key): its :record " (pr-str (:record c)) " is no counted source's :file that this file"
+         " classes (" (if-let [r (seq (sort (get recs file)))] (str/join ", " r) "none") "): its key would check rows the matrix does not count")))
+
+(defn budget-class-problems
+  "D625-2 (a) (the user, 2026-12-08): the problems of class C of FILE (:budget): its :decided a decision of the user's; D625-3 (a)
+  (the user, 2026-12-08): a class whose :match takes a run's timeout names its :programs, each with its measured :seconds (RISC-V's
+  budget.edn's form, RVS110 (a)), and each in its :budget file (the runner's limits) when it names one, so that a hang of another
+  program is in no class (before, WebAssembly's :go-speed took every \"timeout: \" row out of the denominator)."
+  [t file c]
+  (let [where (str file ": class " (:id c) " (:budget)") ps (:programs c) secs (:seconds c)]
+    (concat
+     (decided-problems where c)
+     (when (and (some #(re-find #"timeout" (str %)) (:match c)) (empty? ps))
+       [(str where ": its :match takes every timeout: name its :programs, each with its measured :seconds (D625-3 (a))")])
+     (when (seq ps)
+       (concat
+        (for [p ps :when (not (and (number? (get secs p)) (pos? (get secs p))))] (str where ": " p " has no measured :seconds"))
+        (for [p (keys secs) :when (not (some #{p} ps))] (str where ": " p " is in :seconds, not in :programs"))
+        (when-let [b (:budget c)]
+          (let [m (when (has? t b) (edn t b))]
+            (if-not (map? m)
+              [(str where ": its :budget " b " is not there")]
+              (for [p ps :when (not (some #(or (= p %) (str/ends-with? p (str "/" %))) (keys m)))] (str where ": " p " has no limit in " b))))))))))
+
+(defn- na-problems
+  "OC222 (a): the problems of every :na class in the crop's cells' classes, for a crop with crops.edn's :na-rules."
+  [t config crop]
+  (when (get-in config [:na-rules crop])
+    (let [spec (cells-spec t)
+          files (distinct (for [l levels :let [c (get-in spec [:cells [crop l]])]
+                                x (cons (:classes c) (map :classes (:sources c)))
+                                f (if (sequential? x) x [x]) :when (string? f)]
+                            f))
+          ;; (queue 625: each classes file's counted records, the :file of each source not :beside that it classes)
+          recs (reduce (fn [m [f r]] (update m f (fnil conj #{}) r)) {}
+                       (for [l levels :let [c (get-in spec [:cells [crop l]])]
+                             s (:sources c) :when (and (string? (:file s)) (not= :beside (:role s)))
+                             x [(or (:classes s) (:classes c))] f (if (sequential? x) x [x]) :when (string? f)]
+                         [f (:file s)]))]
+      (doall (for [f files :when (has? t f) c (edn t f) :when (and (map? c) (#{:na :budget} (or (:kind c) (:status c))))
+                   ;; one dispatch, both rule checks kept beside each other: a class with an :na-key (RVS104-RVS106 (a), keyed on
+                   ;; a record row by row) by na-keyed-problems, every other :na class (a :rule's, RVS103/RVS104 (a); the user's
+                   ;; earlier decisions; OC222's skips) by na-class-problems
+                   p (cond
+                       ;; D625-2 (a): a :budget class (outside the denominator as :na is) by the user's decision
+                       (= :budget (or (:kind c) (:status c)))
+                       (budget-class-problems t f c)
+                       (contains? c :na-key)
+                       (concat (when-let [x (keyed-record-problem f c recs)] [x])
+                               (na-keyed-problems t f c (get-in config [:na-rules crop :rules])))
+                       :else
+                       (na-class-problems f c (when-let [cf (:config c)] (when (has? t cf) (edn t cf)))
+                                          (get-in config [:na-rules crop :rules])))]
+               p)))))
+
+;; ---- the cross-checks beyond the steps' hosts (the independence audit, 2026-11-09; the user's ruling (5))
+
+;; (a) the files a step runs: the scripts its command names, and every file of bin/ or test/ those name by the root
+;; ($root/..., (str root "/...")), to a depth of 4, each with the file that named it (its referrer)
+(def ^:private cmd-file-re #"(?:^|[\s\"'(=])((?:bin|test)/[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)*)")
+(def ^:private ref-file-re #"(?:\$\{?root\}?\"?|\(str root \")/((?:bin|test)/[A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)*)")
+
+(defn- code-file?
+  "A file the step runs that the rules read: a script of bin/, a .bash, .sh or .ae file of bin/ or test/ (not data: .edn, .txt,
+  .tsv, .sha256; not the helpers' sources under tools/)."
+  [f]
+  (and (re-find #"^(bin|test)/" f)
+       (or (re-find #"\.(bash|sh|ae)$" f) (and (re-find #"^bin/" f) (not (re-find #"\.[a-z0-9]+$" f))))))
+
+(defn- step-files
+  "The files step S runs (its :cmd's scripts and what they name by the root, to depth 4) as [file referrer] pairs."
+  [t s]
+  (loop [todo (for [[_ f] (re-seq cmd-file-re (str (:cmd s))) :when (has? t f)] [f nil]) seen {} depth 0]
+    (if (or (empty? todo) (> depth 4))
+      (vec seen)
+      (let [new (remove #(contains? seen (first %)) todo)
+            seen (into seen new)
+            next (distinct (for [[f _] new :let [x (when (code-file? f) (text t f))] :when x
+                                 [_ g] (re-seq ref-file-re x)
+                                 :let [g (str/replace g #"[.]+$" "")]
+                                 :when (and (not (contains? seen g)) (has? t g))]
+                             [g f]))]
+        (recur next seen (inc depth))))))
+
+(defn- toolchain-reads
+  "(a): the steps' files that read a toolchain's files by path (crops.edn's :toolchain-reads: a rule's :reads in the file's
+  text), unless the file or its referrer matches the rule's :unless (the sysroot that replaces them); [step rule file]."
+  [t config live]
+  (for [s live [f by] (step-files t s) :when (code-file? f) rule (:toolchain-reads config)
+        :let [x (text t f)]
+        :when (and x (re-find (:reads rule) x)
+                   (not (re-find (:unless rule) x))
+                   (not (and by (some->> (text t by) (re-find (:unless rule))))))]
+    [(:name s) rule f]))
+
+;; (b) a cell's record written by a live helper: a sentence of its header (its leading comment lines) naming a helper's path
+;; (crops.edn's :helper-records :names) that is not a comparison with the helper or a pin (:ok)
+(defn- record-header [t f]
+  (when-let [x (text t f)]
+    (->> (str/split-lines x) (take 60) (take-while #(or (re-find #"^\s*(;;|#)" %) (str/blank? %) (re-find #"^\s*[\[{]\s*$" %)))
+         (filter #(re-find #"^\s*(;;|#)" %))
+         (map #(str/replace % #"^\s*(;;+|#+)\s?" ""))
+         (str/join " "))))
+
+(defn- helper-records
+  "(b): the records of the cell [CROP STAGE] whose header says a live helper wrote them; [file sentence]."
+  [t config crop st]
+  (let [spec (cells-spec t)
+        {:keys [names ok]} (:helper-records config)
+        files (record-files t (get-in spec [:cells [crop st] :sources]))]
+    (for [f files :let [h (record-header t f)] :when h
+          sentence (str/split h #"(?<=[.;])\s+")
+          :when (and (re-find names sentence) (not (re-find ok sentence)))]
+      [f (str/trim sentence)])))
+
+(defn- independence [t cfg config ind steps m]
+  (let [crop (:id cfg)
+        facts (get (:facts ind) crop)
+        ;; the tree's own :at for its name, and (a ref) the checkout's: its reviewed facts of a held ref, by the ref's name
+        at (merge (get-in facts [:at (or (:ref t) "checkout")])
+                  (when (:ref t) (get-in (:checkout ind) [crop :at (:ref t)])))
+        tool-hosts (set (:toolchain-hosts config))
+        ;; a host use that is not the toolchain's (crops.edn's :host-uses: a step's java -version alone, the frozen jar's JVM)
+        exempt? (fn [s h] (some (fn [u] (and (= h (:host u))
+                                             (or (and (:steps u) (re-find (:steps u) (str (:name s))))
+                                                 (and (:with-host u) (some #{(:with-host u)} (:hosts s))
+                                                      (not (and (:unless-steps u) (re-find (:unless-steps u) (str (:name s)))))))))
+                                (:host-uses config)))
+        by-name (group-by #(str (:name %)) steps)
+        rows (for [st stages
+                   :let [f (merge (get-in facts [:stages st]) (get at st))
+                         ci (case-inputs t config m crop st f)
+                         f (if (:self ci) (assoc f :cases (select-keys ci [:self :recorded]) :rfp53 true) f)
+                         cf (count-from t f)
+                         f (if (:cases cf) (assoc f :cases (:cases cf)) f)
+                         named (mapcat #(by-name (str %)) (:steps f))
+                         live (remove #(= :oracle (:phase %)) named)
+                         hosted (for [s live h (:hosts s) :when (and (tool-hosts h) (not (exempt? s h)))] [(:name s) h])
+                         ;; (queue 507: on a ref too, read through git, so --ref REF scores as the checkout at REF does)
+                         reads (toolchain-reads t config live)
+                         helped (when (some #{st} levels) (helper-records t config crop st))
+                         [mixed nmixed] (mixed-score f)
+                         part (when (and mixed (:mean-with f)) (mean-with-part t (:mean-with f)))
+                         [mixed nmixed part-note part-score] (if part (with-part mixed nmixed part) [mixed nmixed])
+                         stated (:score f)
+                         claim (if mixed (/ (Math/round (* 1000.0 mixed)) 1000.0) stated)
+                         refuted-reads (and (seq reads) claim (pos? claim))
+                         refuted-helper (and (seq helped) claim (> claim 0.5))
+                         unpinned (when (and claim (> claim 0.5)) (requires-line-problem f (fn [file] (when file (text t file)))))
+                         ;; queue 378: a :count-from record refused (no row, fewer rows than stated) holds the stage at 0.5
+                         unpinned (or unpinned (when (and claim (> claim 0.5)) (:refused cf)))
+                         ;; c-cpp-golden: the cases out of the judge's, each with its reason, or the stage held at 0.5
+                         out-file (get-in f [:out-of-cases :file])
+                         unpinned (or unpinned (when (and claim (> claim 0.5) out-file) (out-of-cases-problem f (edn t out-file))))
+                         ;; JOP13 (a): the record the stage consumes must exist and cover the cell's cases
+                         unpinned (or unpinned
+                                      (when (and claim (> claim 0.5) (:requires-record f))
+                                        (let [rf (get-in f [:requires-record :file]) s (when (has? t rf) (text t rf))]
+                                          (requires-record-problem f s (when (and s (not (interim? s))) (input-rows (edn-forms t rf)))
+                                                                   (cell-ids t crop st)))))
+                         unverified (and claim (pos? claim) (empty? live))
+                         score (cond (nil? claim) 0.0
+                                     (and (seq hosted) (pos? claim)) 0.0
+                                     refuted-reads 0.0
+                                     refuted-helper 0.0
+                                     unpinned 0.5
+                                     :else (double claim))
+                         check (cond (nil? claim) "no fact (test/crops/independence.edn)"
+                                     (seq hosted) (str (if (pos? claim) "CLAIM REFUTED: " "steps agree: ")
+                                                       (str/join ", " (for [[n h] hosted] (str n " on " h))))
+                                     refuted-reads (str "CLAIM REFUTED: "
+                                                        (str/join ", " (distinct (for [[n rule fl] reads] (str n " runs " fl ", which reads " (:what rule)
+                                                                                                                " (no " (:instead rule) ")")))))
+                                     refuted-helper (str "CLAIM REFUTED: the cell's record written by a live helper: "
+                                                         (str/join "; " (distinct (for [[fl sn] helped] (str fl " (\"" sn "\")")))))
+                                     unpinned (str "CLAIM REFUTED: " unpinned)
+                                     (seq live) (if (zero? claim)
+                                                  (str "claim 0 though " (str/join ", " (map :name live)) " name no toolchain host")
+                                                  (str "steps agree: " (str/join ", " (map :name live)) " on no toolchain host"))
+                                     (seq (:steps f)) (str "UNVERIFIED: its :steps (" (str/join ", " (:steps f)) ") are not the tree's steps outside the oracle tier")
+                                     (pos? claim) "UNVERIFIED: no :steps (no step of the tree runs it)"
+                                     :else "claimed (no step of the tree runs it)")
+                         check (if (:note ci) (str check "; " (:note ci)) check)
+                         check (if (:note cf) (str check "; " (:note cf)) check)
+                         check (if (and out-file (not unpinned))
+                                 (str check "; " (get-in f [:out-of-cases :cases]) " cases out of the judge's (" out-file ", each with its reason)")
+                                 check)
+                         check (if mixed
+                                 (str check (if part-note
+                                              (str "; CP333 (b): the mean of the cell's case-weighted score and " (get-in f [:mean-with :of] "its other part")
+                                                   "'s (" (format "%.3f" (double part-score)) ": " part-note "), " nmixed " cases")
+                                              (str "; the case-weighted mean of " nmixed " cases"))
+                                      (when (and (number? stated) (> (Math/abs (- (double stated) mixed)) 0.005))
+                                        (str " (the fact states " stated ")")))
+                                 check)]]
+               {:stage st :score score :fact f :check check :unverified (boolean (and unverified (not (str/starts-with? check "CLAIM REFUTED"))))})]
+    {:stages rows :score (/ (reduce + (map :score rows)) (count rows))
+     :facts-of (cond (nil? (:ref t)) "the checkout"
+                     (:fallback ind) (str "the checkout's test/crops/independence.edn (" (:ref t) " has none)"
+                                          (when at (str ", its :at for " (:ref t))))
+                     (seq (get-in (:checkout ind) [crop :at (:ref t)])) (str (:ref t) ", with the checkout's :at for " (:ref t))
+                     :else (:ref t))
+     :refuted (filter #(str/starts-with? (:check %) "CLAIM REFUTED") rows)
+     :unverified (filter :unverified rows)}))
+
+;; ---- the newest held branch
+
+(defn- newest-ref [cfg]
+  (let [out (:out (git "for-each-ref" "--sort=-committerdate" "--format=%(refname:short)" "refs/remotes/mac"))
+        refs (filter #(and (:branches cfg) (re-find (:branches cfg) %)) (str/split-lines out))]
+    (first (filter (fn [r] (let [t (tree r)]
+                             (some #{(:id cfg)} (:languages (cells-spec t)))))
+                   refs))))
+
+;; ---- output
+
+(defn- pct [x] (format "%.1f%%" (* 100.0 (double x))))
+
+(def ^:private crops-file "test/crops/crops.edn")
+(def ^:private independence-file "test/crops/independence.edn")
+
+(defn- tree-inputs
+  "Queue 507: tree T's test/crops/crops.edn and independence.edn, read through T (git show for a ref, as every other input),
+  each the checkout's (CONFIG, IND) only when T has none (a held ref older than the file, said in :facts-of):
+  {:config C :ind {:facts I :checkout IND :fallback B}}."
+  [t config ind]
+  (let [c (edn t crops-file) i (edn t independence-file)]
+    {:config (or c config) :ind {:facts (or i ind) :checkout ind :fallback (nil? i)}}))
+
+(defn- score-crop [cfg config ind ref inputs]
+  (let [t (tree ref)
+        {config :config ind :ind} (tree-inputs t config ind)
+        cfg (or (first (filter #(= (:id cfg) (:id %)) (:crops config))) cfg)
+        m (matrix t inputs)
+        steps (steps-of t)]
+    {:crop cfg :ref (or ref "checkout")
+     :completeness (completeness (:id cfg) m)
+     :maturity (maturity t cfg config m steps)
+     :independence (independence t cfg config ind steps m)
+     :na-problems (na-problems t config (:id cfg))}))
+
+(defn- cell-text [c]
+  (let [r (:record c)]
+    (str (level-names (:level c)) " " (pct (:score c)) " (" (pct (:meant c)) " without by design)"
+         (if r (str " (" (:pass r) " pass / " (:design r) " design / " (:deferred r) " deferred / " (:pending r) " pending"
+                   (when (pos? (:na r 0)) (str "; " (:na r) " n/a, outside both denominators")) ")") "")
+         (when (:flag c) (str " [" (:flag c) "]")))))
+
+(defn- print-details [s]
+  (let [cfg (:crop s)]
+    (println (str "## " (:name cfg) " (" (:ref s) ")"))
+    (println (str "completeness " (pct (get-in s [:completeness :score])) "; " (pct (get-in s [:completeness :meant]))
+                  " of what is meant to pass (by design out, CSP4):"))
+    (doseq [c (get-in s [:completeness :cells])] (println (str "   " (cell-text c))))
+    (println (str "maturity " (pct (get-in s [:maturity :score])) ":"))
+    (doseq [i (get-in s [:maturity :items])]
+      (println (str "   " (pct (:value i)) "  " (:title i) ": " (:evidence i))))
+    (println (str "independence " (pct (get-in s [:independence :score])) " (facts of " (get-in s [:independence :facts-of]) "):"))
+    (doseq [r (get-in s [:independence :stages]) :let [f (:fact r)]]
+      (println (str "   " (level-names (:stage r)) " " (let [x (double (:score r))] (if (== x (Math/rint x)) (str x) (format "%.3f" x))) ": " (or (:tool f) "?")
+                    (when (seq (:host f)) (str "; host " (str/join " " (map name (:host f)))))
+                    (when (:why f) (str "; " (:why f)))
+                    (let [{:keys [self recorded]} (:cases f)]
+                      (when (and (number? self) (number? recorded) (not (:rfp53 f)))
+                        (str "; " self " cases by their own verdict, " recorded " by a toolchain's record: (" self " + 0.5 x " recorded ") / " (+ self recorded))))
+                    " [" (:check r) "]")))
+    (println)))
+
+(defn- tsv [scores]
+  (println (str/join "\t" (concat ["crop" "ref" "completeness" "maturity" "independence" "completeness-meant"]
+                                  (for [l levels k ["pass" "design" "deferred" "pending"]] (str (name l) "-" k))
+                                  (map #(str "m-" (name %)) [:cells :classed :controls :gate :reap :pins])
+                                  (map #(str "i-" (name %)) stages))))
+  (doseq [s scores]
+    (println (str/join "\t" (concat [(name (get-in s [:crop :id])) (:ref s)
+                                     (format "%.3f" (get-in s [:completeness :score]))
+                                     (format "%.3f" (get-in s [:maturity :score]))
+                                     (format "%.3f" (get-in s [:independence :score]))
+                                     (format "%.3f" (get-in s [:completeness :meant]))]
+                                    (for [c (get-in s [:completeness :cells]) k [:pass :design :deferred :pending]]
+                                      (if (:record c) (get (:record c) k 0) ""))
+                                    (map #(format "%.2f" (:value %)) (get-in s [:maturity :items]))
+                                    (map #(str (:score %)) (get-in s [:independence :stages])))))))
+
+(defn- table [scores]
+  (println "| crop | ref | completeness | (without by design) | maturity | independence |")
+  (println "|---|---|---|---|---|---|")
+  (doseq [s scores]
+    (println (str "| " (get-in s [:crop :name]) " | " (:ref s) " | " (pct (get-in s [:completeness :score]))
+                  " | " (pct (get-in s [:completeness :meant])) " | " (pct (get-in s [:maturity :score])) " | " (pct (get-in s [:independence :score])) " |"))))
+
+(defn- judge-check
+  "--judge: the checkout's matrix judged afresh by reap.main (its readers and judging), against
+  test/reap/matrix.edn; the differences."
+  []
+  (require 'reap.main)
+  (let [spec (read-file "test/reap/cells.edn")
+        judge @(ns-resolve 'reap.main 'judge-cell)
+        record @(ns-resolve 'reap.main 'cell-record)
+        old (into {} (for [r (read-file "test/reap/matrix.edn")] [(:cell r) r]))]
+    (with-bindings {(ns-resolve (quote reap.main) (quote *root*)) *root*}
+      (doall
+       (for [[k c] (:cells spec)
+             :let [r (record k (judge c)) o (old k)]
+             :when (not= (select-keys r [:checked :pass :design :deferred :pending])
+                         (select-keys o [:checked :pass :design :deferred :pending]))]
+         (str (pr-str k) ": judged " (pr-str (select-keys r [:pass :design :deferred :pending]))
+              ", recorded " (pr-str (select-keys o [:pass :design :deferred :pending]))))))))
+
+;; ---- the record (CSP1 (b)): test/crops/scores.edn, the checkout's scores; any difference fails until --record writes it
+
+(def ^:private scores-file "test/crops/scores.edn")
+
+(defn- f4 [x] (format "%.4f" (double x)))
+
+(defn- score-line
+  "A crop's scores as its record's line: the three (and CSP4's), each cell's counts, each item, each stage."
+  [s]
+  (str " {:crop " (get-in s [:crop :id])
+       " :completeness " (f4 (get-in s [:completeness :score])) " :meant " (f4 (get-in s [:completeness :meant]))
+       " :maturity " (f4 (get-in s [:maturity :score])) " :independence " (f4 (get-in s [:independence :score]))
+       "\n  :cells " (pr-str (vec (for [c (get-in s [:completeness :cells]) :let [r (:record c)]]
+                                   [(:level c) (boolean (:checked r)) (:pass r 0) (:design r 0) (:deferred r 0) (:pending r 0)])))
+       "\n  :items " (pr-str (vec (for [i (get-in s [:maturity :items])] [(:id i) (symbol (f4 (:value i)))])))
+       "\n  :stages " (pr-str (vec (for [r (get-in s [:independence :stages])] [(:stage r) (symbol (f4 (:score r)))]))) "}"))
+
+(defn- scores-text [scores]
+  (str ";; bin/crops-score's record (doc/CROPS-SCORE.md, CSP1 (b), the user's decision of 2026-11-06): the checkout's scores per\n"
+       ";; crop, as bin/crops-score computes them from the records (completeness, CSP4's without by design, maturity,\n"
+       ";; independence; each cell's checked, pass, design, deferred, pending; each maturity item; each stage). bin/crops-score\n"
+       ";; fails on any difference from it (the gate's crops-score step), so that every change of a score is made on purpose;\n"
+       ";; bin/crops-score --record writes it. Read with the Clojure reader.\n"
+       "[\n" (str/join "\n" (map score-line scores)) "\n]\n"))
+
+(defn- record-lines
+  "The record's lines by crop: the crop's id and its text, as score-line writes it."
+  []
+  (let [f (File. ^String (str *root* "/" scores-file))]
+    (when (.isFile f)
+      (into {} (for [[_ id body] (re-seq #"(?ms)^ \{:crop :([a-z][a-z0-9-]*) (.*?)\}$" (slurp f))]
+                 [(keyword id) (str " {:crop :" id " " body "}")])))))
+
+(defn- record-diffs [scores]
+  (let [old (record-lines)]
+    (if-not old
+      [(str "no " scores-file " (bin/crops-score --record writes it)")]
+      (for [s scores :let [id (get-in s [:crop :id]) now (score-line s) was (old id)]
+            :when (not= now was)]
+        (str scores-file ": " (name id) (if was (str " differs:\n      now " (str/replace now "\n" " ") "\n      was " (str/replace was "\n" " "))
+                                            " not recorded"))))))
+
+;; ---- the rulings' own tests (fabricated cases; run by --self-test and by every --judge): each ruling's number as its plan
+;; computes it, and a negative control each that must not pass
+
+(defn- counting-1122-tests
+  "The user's counting decisions of 2026-11-22 (doc/CROPS-SCORE.md, \"Decided (the user, 2026-11-22)\"): bin/reap's three rules
+  (reap.main's own functions on fabricated cases), the n/a kinds' and the cases out's numbers, each with a control that fails when
+  its rule is broken."
+  []
+  (require 'reap.main)
+  (let [r (fn [s] @(ns-resolve 'reap.main s))
+        classify (r 'classify) annotate (r 'py-ref-annotate) ov-pass? (r 'own-verdict-pass?) pick (r 'own-elsewhere-pick)
+        kind-of (r 'kind-of) rsum (r 'sum)
+        ;; Python: :ref-outcomes, the methods skipped on pyi and on CPython's recorded run
+        pcls [{:id :both :kind :na :ref-outcomes [:skipped] :match [#"^skipped( |$)" #"^import SkipTest: "]}
+              {:id :sbt :kind :design :match [#"^skipped( |$)" #"^import SkipTest: "]}]
+        pe (fn [o] {:id "m/t" :result :skipped :reason "requires x" :ref-outcome o})
+        ann (annotate {:entries [{:id "m/a"} {:id "m/b"}]} {"m/a" :skipped})
+        ;; Python's four :rejected files by their own tests' verdicts
+        k3131 {:class :rejected :error 'SyntaxError :message "invalid character '€' (U+20AC)"}
+        k3120 {:class :rejected :error 'SyntaxError :message "Non-UTF-8 code starting with '\\xf6' on line 1, but no encoding declared"}
+        ;; C, CR1 (a): a file known only in classes where the reference is wrong, passed by another check's own verdict
+        rw {:id :embed :reference-wrong true}
+        ces [{:id "gcc-c23 a.c" :class rw} {:id "gcc-c23 b.c" :class rw} {:id "gcc-c23 c.c" :class {:id :eval-depth}}
+             {:id "run d.c" :class rw} {:id "gcc-c23 e.c" :class rw} {:id "gcc-c23 e.c" :class {:id :eval-depth}}]
+        crecs [{"gcc-c23/a.c" :pass "gcc-c23/b.c" :fail "gcc-c23/c.c" :pass "gcc-c23/e.c" :pass} {"run/d.c" :pass}]
+        cpicked (pick ces crecs " ")
+        cctl (pick (mapv #(assoc % :class rw) ces) crecs " ")
+        ;; the n/a kinds: out of reap's sums; the crops' completeness before and after
+        nes [{:n 5 :kind :na} {:n 4 :kind :design}]
+        cell (fn [[p d f na]] {:checked true :pass p :design d :deferred f :pending 0 :na (or na 0)})
+        compl (fn [cs] (format "%.4f" (:score (completeness :x (into {} (map (fn [l c] [[:x l] (cell c)]) levels cs))))))
+        ;; Haskell: 3 more programs out of eval's judged cases (910 own, 9 at 0.5, 31 out before)
+        hids (mapv str (range 950))
+        hrows (vec (for [i (range 950)] [(hids i) {:libs (if (< i 910) :own :pack)}]))
+        out31 (set (subvec hids 919))
+        out34 (into out31 [(hids 910) (hids 911) (hids 912)])
+        hs (fn [out] (format "%.5f" (first (mixed-score {:cases (rfp53-counts-out hids hrows [:libs] 950 out)}))))
+        hmap (into {} (for [id out34] [id {:kind (if (= id (hids 912)) :implementation-defined :by-design) :levels [:eval] :why "a reason"}]))]
+    (concat
+     (when-not (= :both (:id (classify pcls (pe :skipped)))) ["1122 Python: a method CPython's run skipped too not taken by :ref-outcomes"])
+     (when-not (= :sbt (:id (classify pcls (pe :ok)))) ["1122 Python control (CPython ran it) passed: taken by :ref-outcomes [:skipped]"])
+     (when-not (= :sbt (:id (classify pcls (pe nil)))) ["1122 Python control (no reference outcome) passed: taken by :ref-outcomes"])
+     (when-not (= [:skipped nil] (mapv :ref-outcome (:entries ann))) [(str "1122 Python: py-ref-annotate gave " (pr-str (:entries ann)))])
+     (when-not (= ["0.9485" "0.9615"] [(compl [[3702 34 0] [39204 5490 3627] [150 0 1] [2796 4 0]])
+                                       (compl [[3706 30 0] [39204 2719 3627 2771] [150 0 1] [2796 0 0 4]])])
+       ["1122 Python: completeness not 0.9485 to 0.9615"])
+     (when-not (ov-pass? k3131 [{:kind "SyntaxError" :exact "invalid character '€' (U+20AC)"}]) ["1122 Python: badsyntax_3131's own verdict refused"])
+     (when-not (ov-pass? k3120 [{:kind "SyntaxError" :lower-contains "utf-8"}]) ["1122 Python: badsyntax_pep3120's own verdict refused"])
+     (when-not (ov-pass? k3131 [{:kind "SyntaxError"} {:kind "SyntaxError" :contains "U+20AC"}]) ["1122 Python: two met expectations refused"])
+     (when (ov-pass? k3131 [{:kind "SyntaxError" :exact "invalid character '$' (U+0024)"}]) ["1122 Python control (another message) passed"])
+     (when (ov-pass? k3131 [{:kind "IndentationError"}]) ["1122 Python control (another class) passed"])
+     (when (ov-pass? k3120 [{:kind "SyntaxError" :lower-contains "latin-1"}]) ["1122 Python control (a word the message lacks) passed"])
+     (when (ov-pass? k3131 [{:kind "SyntaxError"} {:kind "SyntaxError" :exact "x"}]) ["1122 Python control (one of two expectations unmet) passed"])
+     (when (ov-pass? k3131 []) ["1122 Python control (no expectation: not judged) passed"])
+     (when-not (= {"gcc-c23 a.c" 0 "run d.c" 1} cpicked) [(str "1122 C (CR1 (a)): picked " (pr-str cpicked) ", not a.c by the dg check and d.c by its run")])
+     (when (contains? cctl "gcc-c23 b.c") ["1122 C control (the dg verdict fails) passed"])
+     (when (contains? cpicked "gcc-c23 c.c") ["1122 C control (a class where the reference is not wrong) passed"])
+     (when (contains? cpicked "gcc-c23 e.c") ["1122 C control (one of the file's entries deferred) passed"])
+     (when-not (contains? cctl "gcc-c23 c.c") ["1122 C: the control's file marked :reference-wrong not picked"])
+     (when-not (= ["0.9861" "0.9927"] [(compl [[5328 137 10] [2324 35 0] [2333 26 0] [4842 2 12]])
+                                       (compl [[5460 5 10] [2324 30 0 5] [2333 26 0] [4842 2 12]])])
+       ["1122 C: completeness not 0.9861 to 0.9927"])
+     (when-not (and (= :na (kind-of {} {:kind :na})) (= 4 (rsum :design nes)) (= 5 (rsum :na nes))) ["1122: an :na class counted in reap's by design"])
+     (when-not (= ["0.9890" "0.9908"] [(compl [[12158 137 0] [1781 52 1] [1696 1 0] [2584 9 0]])
+                                       (compl [[12158 137 0 67] [1781 38 1 18] [1696 1 0 141] [2584 9 0 129]])])
+       ["1122 Go: completeness not 0.9890 to 0.9908"])
+     (when-not (= ["0.9989" "0.9998"] [(compl [[25255 0 0] [138 0 0] [108 0 0] [195651 861 2]])
+                                       (compl [[25255 0 0] [138 0 0] [108 0 0] [195651 138 2 723]])])
+       ["1122 x86-64: completeness not 0.9989 to 0.9998"])
+     (when (= (compl [[25255 0 0] [138 0 0] [108 0 0] [195651 138 2 723]]) (compl [[25255 0 0] [138 0 0] [108 0 0] [195651 861 2 0]]))
+       ["1122 x86-64 control (the 723 by design) passed"])
+     (when-not (= ["0.99510" "0.99672"] [(hs out31) (hs out34)]) [(str "1122 Haskell: eval " (hs out31) " to " (hs out34) ", not 0.99510 to 0.99672")])
+     (when-let [p (out-of-cases-problem {:out-of-cases {:file "test/haskell/eval-out.edn" :cases 34}} hmap)] [(str "1122 Haskell: the 34 refused: " p)])
+     (when-not (out-of-cases-problem {:out-of-cases {:file "test/haskell/eval-out.edn" :cases 31}} hmap) ["1122 Haskell control (34 listed, 31 stated) passed"]))))
+
+(defn- counting-1122b-tests
+  "The user's counting decisions of 2026-11-22, second round (doc/CROPS-SCORE.md, \"Decided (the user, 2026-11-22): the second
+  questions\"): C++'s :gcc-dialect, :gxx-only-rules and :musl-libc, Python's :fork, :testinternalcapi and :venv-and-build, Haskell's
+  :process and :skipped :kind :na; the crops' completeness before and after, the n/a ids out of the stages' counted cases (a row that
+  passes kept, an n/a id not taken out twice), each with a control that fails when its rule is broken."
+  []
+  (let [cell (fn [[p d f na]] {:checked true :pass p :design d :deferred f :pending 0 :na (or na 0)})
+        compl (fn [cs] (format "%.4f" (:score (completeness :x (into {} (map (fn [l c] [[:x l] (cell c)]) levels cs))))))
+        ;; na-ids: an :na class's :tests and (hsi's) :ids, not a :design class's
+        nids (na-ids [{:id :p :kind :na :ids ["x1"]} {:id :q :kind :design :ids ["y1"] :tests ["y2"]} {:id :r :kind :na :tests ["z1"]} '(not-a-class)])
+        ;; na-cases: of the cell's rows, the n/a ids that do not pass (reap classes only the non-passes)
+        nrows [["a" :fail] ["b" :pass] ["c" :skipped] ["d" :fail]]
+        ncases (na-cases nrows #{"a" "b" "c"})
+        ;; (java-design-1122) Java's rows [ID NAME RESULT REASON]: row-result reads RESULT, not the name; the control, the
+        ;; second element as the result, takes the passing row for an n/a case
+        jrows [["t1" "a/A.java" :pass ""] ["t2" "a/B.java" :timeout "20 s"] ["t3" "a/C.java" :fail "x"]]
+        jcases (na-cases (map (fn [r] [(first r) (row-result r)]) jrows) #{"t1" "t2"})
+        jctl (na-cases (map (fn [r] [(first r) (second r)]) jrows) #{"t1" "t2"})
+        ;; C++'s read, counted from the own record (count-from's :out): 10 rows, 4 pass; an :na class names one passing row and two
+        ;; failing ones: 8 counted, 4 own; the control, every named row out (497-3 (a)'s rule before), 7 counted, 3 own
+        crows (vec (for [i (range 10)] [(str "f" i) (if (< i 4) :pass :fail) "r"]))
+        cna #{"f0" "f5" "f6"}
+        cspec {:result :pass :own :dg-own :rest :dg-clang}
+        ccount (fn [out] (count-from-cases {:dg-own [0 1] :dg-clang [0 0.5]} cspec (vec (remove #(contains? out (first %)) crows))))
+        cgood (ccount (na-cases (map (fn [r] [(first r) (second r)]) crows) cna))
+        cctl (ccount cna)
+        ;; Haskell's eval stage: 950 programs, 3 n/a (two of them on eval-out.edn before), the matrix's cases 947; out 32 after
+        ;; (34 before); 915 counted, all own; the control, the n/a ids kept among the ids with out at 34: 913 (two taken out twice)
+        hids (mapv #(str "p" %) (range 950))
+        hrows (vec (for [id hids] [id {:libs :own}]))
+        hna #{(hids 947) (hids 948) (hids 949)}
+        out32 (set (subvec hids 915 947))
+        out34 (into out32 [(hids 948) (hids 949)])
+        hgood (rfp53-counts-out (remove hna hids) hrows [:libs] 947 out32)
+        hgood34 (rfp53-counts-out (remove hna hids) hrows [:libs] 947 out34)
+        hctl (rfp53-counts-out hids hrows [:libs] 947 out34)]
+    (concat
+     (when-not (= #{"x1" "z1"} nids) [(str "1122b: na-ids gave " (pr-str nids) ", not the :na classes' :ids and :tests")])
+     (when (some #{"y1" "y2"} nids) ["1122b control (a :design class's ids) passed: taken as n/a"])
+     (when-not (= #{"a" "c"} ncases) [(str "1122b: na-cases gave " (pr-str ncases) ", not the named non-passes")])
+     (when (contains? ncases "b") ["1122b control (a passing row an :na class names) passed: taken out"])
+     (when (contains? ncases "d") ["1122b control (a row no :na class names) passed: taken out"])
+     (when-not (= #{"t2"} jcases) [(str "1122b Java rows: na-cases gave " (pr-str jcases) ", not t2 alone")])
+     (when-not (= #{"t1" "t2"} jctl) ["1122b Java rows control (the name as the result) did not take the passing t1"])
+     (when-not (= {:dg-own [4 1] :dg-clang [4 0.5]} cgood) [(str "1122b C++: counted " (pr-str cgood) ", not 4 own of 8")])
+     (when (= cgood cctl) ["1122b C++ control (the passing row taken out too) passed"])
+     (when-not (= "0.788" (format "%.3f" (first (mixed-score {:cases {:tokens [1934 1] :dg-own [1699 1] :dg-clang [2683 0.5]}}))))
+       ["1122b C++: the read stage not 0.788"])
+     (when-not (= {:self 915 :recorded 0} hgood) [(str "1122b Haskell: eval " (pr-str hgood) ", not 915 of 915")])
+     (when-not (= hgood hgood34) ["1122b Haskell: an out id that is n/a taken out twice with the n/a ids left out"])
+     (when (= hgood hctl) ["1122b Haskell control (the n/a ids kept, out at 34) passed"])
+     (when-not (= ["0.9614" "0.9675"] [(compl [[5665 311 517 38] [81 1 0] [81 1 0] [3885 0 10]])
+                                       (compl [[5665 135 517 214] [81 1 0] [81 1 0] [3885 0 10]])])
+       ["1122b C++: completeness not 0.9614 to 0.9675"])
+     (when (= (compl [[5665 135 517 214] [81 1 0] [81 1 0] [3885 0 10]]) (compl [[5665 311 517 214] [81 1 0] [81 1 0] [3885 0 10]]))
+       ["1122b C++ control (the 176 still by design) passed"])
+     (when-not (= ["0.9615" "0.9651"] [(compl [[3706 30 0] [39204 2719 3627 2771] [150 0 1] [2796 0 0 4]])
+                                       (compl [[3706 30 0] [39204 1981 3627 3509] [150 0 1] [2796 0 0 4]])])
+       ["1122b Python: completeness not 0.9615 to 0.9651"])
+     (when-not (= ["0.9835" "0.9842"] [(compl [[2690 0 0] [894 34 22] [138 0 1] [1345 0 0]])
+                                       (compl [[2690 0 0] [894 31 22 3] [138 0 1] [1345 0 0]])])
+       ["1122b Haskell: completeness not 0.9835 to 0.9842"]))))
+
+(defn- counting-1122c-tests
+  "The user's counting decisions of 2026-11-22 on py-capi's and c-tails' questions (doc/CROPS-SCORE.md, \"Decided (the user,
+  2026-11-22): the third questions\"): Python's n/a classes keyed on the record's verdicts (reap.main's classify on fabricated rows
+  with the classes' own :match), and C's CT1 (tools/ppref's reference agrees, the token check's own :known row \"pp ref\"), each with
+  a control that fails when its rule is broken."
+  []
+  (require 'reap.main)
+  (let [r (fn [s] @(ns-resolve 'reap.main s))
+        classify (r 'classify) rec (r 'own-elsewhere-record) pick (r 'own-elsewhere-pick)
+        cls [{:id :cpython-only :kind :na :match [#"^skipped implementation detail specific to cpython" #"^skipped the module 'xxsubtype' is internal$"]}
+             {:id :capi-singletons :kind :na :match [#"^failure b'' is not b''$"]}
+             {:id :capi-gc-tracked :kind :na :match [#"^failure False is not true : \((<NULL>|\[1\]),\)$"]}
+             {:id :testinternalcapi-absent :kind :na :match [#"^skipped .*_testinternalcapi" #"^import .*_testinternalcapi"]}
+             {:id :testcapi :kind :deferred :match [#"need _testcapi" #"^skipped need _testcapi"]}
+             {:id :rest :kind :deferred :match [#"."]}]
+        cid (fn [res reason] (:id (classify cls {:id "m/t" :result res :reason reason})))
+        ;; C: the token check's rows; ppref's agreement is a :known row whose reason says "pp ref"
+        rows [["sqlite sqlite3.c" :known "lex equal, pp ref, gcc -"] ["tcc-pp 13.S" :known "lex differ, pp ref, gcc -"]
+              ["gcc-c23 x.c" :known "lex equal, pp gcc, gcc -"] ["gcc-c23 y.c" :fail "pp differ"] ["gcc-c23 z.c" :pass "ok"]]
+        rw {:id :has-gnu :reference-wrong true}
+        es [{:id "sqlite sqlite3.c" :class rw} {:id "tcc-pp 13.S" :class rw} {:id "gcc-c23 x.c" :class rw} {:id "gcc-c23 y.c" :class rw}]
+        recs [(rec rows "pp ref" " ")]
+        picked (pick es recs " ")
+        plain (pick es [(rec rows nil " ")] " ")
+        notrw (pick (mapv #(assoc % :class {:id :other}) es) recs " ")
+        compl (fn [cs] (format "%.4f" (:score (completeness :x (into {} (map (fn [l c] [[:x l] {:checked true :pass (nth c 0) :design (nth c 1) :deferred (nth c 2) :pending 0 :na (or (nth c 3 nil) 0)}]) levels cs))))))]
+    (concat
+     (when-not (= :testinternalcapi-absent (cid :skipped "requires _testinternalcapi")) ["1122c Python: a skip naming _testinternalcapi not n/a"])
+     (when-not (= :testinternalcapi-absent (cid :import "SkipTest: No module named '_testinternalcapi'")) ["1122c Python: an import SkipTest naming it not n/a"])
+     (when-not (= :testinternalcapi-absent (cid :import "ModuleNotFoundError: No module named '_testinternalcapi'")) ["1122c Python: an import error naming it not n/a"])
+     (when (= :testinternalcapi-absent (cid :failure "_testinternalcapi.x raised")) ["1122c Python control (a failure naming it) passed: taken as n/a"])
+     (when (= :testinternalcapi-absent (cid :skipped "need _testcapi")) ["1122c Python control (a skip naming only _testcapi) passed: taken as n/a"])
+     (when-not (= :cpython-only (cid :skipped "the module 'xxsubtype' is internal")) ["1122c Python: the xxsubtype skip not n/a"])
+     (when (= :cpython-only (cid :skipped "requires xxsubtype module")) ["1122c Python control (another xxsubtype skip) passed"])
+     (when-not (= :capi-singletons (cid :failure "b'' is not b''")) ["1122c Python: `b'' is not b''` not n/a"])
+     (when (= :capi-singletons (cid :failure "b'x' is not b''")) ["1122c Python control (another bytes comparison) passed"])
+     (when-not (= :capi-gc-tracked (cid :failure "False is not true : ([1],)")) ["1122c Python: gc.is_tracked's failure not n/a"])
+     (when (= :capi-gc-tracked (cid :failure "False is not true : (1,)")) ["1122c Python control (another tuple) passed"])
+     (when-not (= ["0.9651" "0.9689"] [(compl [[3706 30 0] [39204 1981 3627 3509] [150 0 1] [2796 0 0 4]])
+                                       (compl [[3706 30 0] [39204 1972 2863 4282] [150 0 1] [2796 0 0 4]])])
+       ["1122c Python: n/a rows not out of both denominators"])
+     (when-not (= {"sqlite sqlite3.c" 0 "tcc-pp 13.S" 0} picked) [(str "1122c C (CT1): picked " (pr-str picked) ", not sqlite3.c and 13.S by pp ref")])
+     (when (contains? picked "gcc-c23 x.c") ["1122c C control (a row judged by gcc, not by the reference) passed"])
+     (when (contains? picked "gcc-c23 y.c") ["1122c C control (a failing row) passed"])
+     (when (seq plain) [(str "1122c C control (no :reason-re: the record's results taken as they are) picked " (pr-str plain))])
+     (when (seq notrw) ["1122c C control (a class where the reference is not wrong) passed"]))))
+
+(defn- other-level-1123-tests
+  "OCaml's AOT cell at the level a case needs (burst 2026-11-23, 528-8 (a)'s rule; reap.main's other-level-pick on fabricated
+  rows): a classed light-level non-pass the compiled level's record passes is a pass; its controls: a case of an :na class, a case
+  the compiled record fails or lacks, and an unclassed entry stay."
+  []
+  (require 'reap.main)
+  (let [pick @(ns-resolve 'reap.main 'other-level-pick)
+        rec @(ns-resolve 'reap.main 'other-level-record)
+        m (rec [["a/slow" "pass" "" "same"] ["a/na" "pass" "" "same"] ["a/fail" "fail" "x" "-"] ["a/none" "pass"]])
+        es [{:id "a/slow" :class {:id :light-speed :kind :light}} {:id "a/na" :class {:id :na-fork :kind :na}}
+            {:id "a/fail" :class {:id :gc :kind :deferred}} {:id "a/gone" :class {:id :gc :kind :deferred}} {:id "a/none" :class nil}]
+        p (pick es m)]
+    (concat
+     (when-not (contains? p "a/slow") ["1123 OCaml: a light-speed case the compiled level passes not a pass"])
+     (when (contains? p "a/na") ["1123 OCaml control (an :na class's case) passed"])
+     (when (contains? p "a/fail") ["1123 OCaml control (the compiled level fails it) passed"])
+     (when (contains? p "a/gone") ["1123 OCaml control (no compiled row) passed"])
+     (when (contains? p "a/none") ["1123 OCaml control (an unclassed entry) passed"]))))
+
+(defn- elsewhere-1207-tests
+  "riscv64's print cell (RVS107 (a), the user 2026-12-07; reap.main's own-elsewhere-case-pick on fabricated records): a case of a
+  class marked :elsewhere passes where the other check's record leaves it unmet in no class; its controls: the other record failing
+  the case (a tampered or crossed verdict), a class not marked, a file whose records state different numbers of cases, an entry whose
+  count its ids do not make, a file the other record lacks."
+  []
+  (require 'reap.main)
+  (let [pick @(ns-resolve 'reap.main 'own-elsewhere-case-pick)
+        fx {:id :fixup :elsewhere :print-level} st {:id :same-bits}
+        ids {"enc/a" {:stated 5 :unmet {:fixup ["1/0" "2/0" "3/0"] :same-bits ["4/0"]}}
+             "enc/b" {:stated 2 :unmet {:fixup ["7/0"]}} "enc/c" {:stated 1 :unmet {:fixup ["9/0"]}}
+             "enc/d" {:stated 1 :unmet {:fixup ["5/0"]}}}
+        other {"enc/a" {:stated 5 :unmet {:mismatch ["2/0"]}} "enc/b" {:stated 3 :unmet {}} "enc/c" {:stated 1 :unmet {}}}
+        es [{:id "enc/a" :class fx :n 3} {:id "enc/a" :class st :n 1} {:id "enc/b" :class fx :n 1} {:id "enc/c" :class fx :n 2}
+            {:id "enc/d" :class fx :n 1}]
+        {:keys [picked problems]} (pick es ids other)]
+    (concat
+     (when-not (= ["1/0" "3/0"] (get picked ["enc/a" :fixup])) [(str "1207 riscv64: picked " (pr-str picked) ", not enc/a's 1/0 and 3/0")])
+     (when (some #{"2/0"} (get picked ["enc/a" :fixup])) ["1207 riscv64 control (the other record fails the case) passed"])
+     (when (contains? picked ["enc/a" :same-bits]) ["1207 riscv64 control (a class not marked :elsewhere) passed"])
+     (when (contains? picked ["enc/b" :fixup]) ["1207 riscv64 control (records stating different numbers of cases) passed"])
+     (when (contains? picked ["enc/c" :fixup]) ["1207 riscv64 control (an entry's count its ids do not make) passed"])
+     (when (contains? picked ["enc/d" :fixup]) ["1207 riscv64 control (a file the other record lacks) passed"])
+     (when-not (= 3 (count problems)) [(str "1207 riscv64: problems " (pr-str problems) ", not the three controls'")]))))
+
+(defn self-test
+  "The failures of the rulings' tests (empty when every test passes and every control fails as it must)."
+  []
+  (let [inputs [:c1 :c2 :c3 :c4 :c5 :c6 :c7]
+        own (zipmap inputs (repeat :own))
+        ids (for [i (range 1 74)] (format "test/rust/x/c%02d.rs" i))
+        rows (vec (concat (for [id (take 37 ids)] [id own])
+                          (for [id (drop 37 ids)] [id (assoc own :c6 "pack: std's IR (Cargo, rustc, clang)")])
+                          [["test/rust/x/outside.rs" own]]))
+        indep (fn [counts]
+                (let [[e] (mixed-score {:cases counts})
+                      [j] (mixed-score {:cases {:self 66692 :recorded 146}})]
+                  (format "%.1f" (* 100.0 (/ (+ 1 e e 1 j) 5)))))
+        c37 (rfp53-counts ids rows inputs 73)
+        ;; HF10-P29 (a): bin/hsi check --libs own's lines, one map a program, counted as :libs :own; the control the same
+        ;; programs on the pack; an INTERIM record counts none
+        hs-ids (for [i (range 1 11)] (format "samples/P%02d" i))
+        hs-own (rfp53-counts hs-ids (input-rows (concat (for [id (take 4 hs-ids)] {:id id :result :pass :libs :own})
+                                                        (for [id (drop 4 hs-ids)] {:id id :result :pass :libs :pack})))
+                             [:libs] 10)
+        hs-ctl (rfp53-counts hs-ids (input-rows (for [id hs-ids] {:id id :result :pass :libs :pack})) [:libs] 10)
+        ;; lane 2 (2026-11-20): a source's cases are read from its :own-file once that is there (and not INTERIM), as bin/reap
+        ;; reads it; the control, an own file not there, keeps the source's :file
+        sf-src {:file "test/haskell/check-hsi.edn" :own-file {:file "test/crops/score.ae"}}
+        sf-own (source-file {:ref nil} sf-src)
+        sf-ctl (source-file {:ref nil} (assoc-in sf-src [:own-file :file] "test/crops/no-such-record.edn"))
+        ;; the control: the same 37 cases with C7 test/c/host (ci on gcc's recorded host): none own, the stage 0.5
+        ctl-rows (vec (for [[id m] rows] [id (if (= m own) (assoc m :c7 "test/c/host") m)]))
+        ctl (rfp53-counts ids ctl-rows inputs 73)
+        conf {:config {"architecture" "amd64" "system" "linux" "os_type" "Unix" "tsan" "false" "flambda" "false" "with_frame_pointers" "false"}
+              :actions {"tsan" {:key "tsan" :passes "true"} "arch_amd64" {:key "architecture" :passes "amd64"}
+                        "target-windows" {:key "os_type" :passes "Win32"}}}
+        cls (fn [skips & kv] (merge {:id :config-skipped :kind :na :config "c.edn" :skips skips :programs (vec (keys skips))
+                                           :match [#"^class header: "]} (apply hash-map kv)))
+        good (na-class-problems "d.edn" (cls {"tsan/a" "tsan" "lib-filename/windows" "target-windows"}) conf)
+        controls {"an amd64 program on amd64" (na-class-problems "d.edn" (cls {"native-debugger/linux-gdb-amd64" "arch_amd64"}) conf)
+                  "an action not recorded" (na-class-problems "d.edn" (cls {"x/y" "arch_s390x"}) conf)
+                  "a program with no action" (na-class-problems "d.edn" (cls {"tsan/a" "tsan"} :programs ["tsan/a" "tsan/b"]) conf)
+                  "a run's failure taken" (na-class-problems "d.edn" (cls {"tsan/a" "tsan"} :match [#"^fail "]) conf)
+                  "no :skips" (na-class-problems "d.edn" (dissoc (cls {"tsan/a" "tsan"}) :skips) conf)
+                  "no configuration" (na-class-problems "d.edn" (cls {"tsan/a" "tsan"}) nil)}
+        ;; RVS103 (a), RVS104 (a) (asm-riscv64's R1 and R2): a :rule class against the crop's :rules; its controls: a :match
+        ;; outside the rule's marks (a judged run's reason), a class the rule does not assign, a rule not in :rules, a list of
+        ;; cases, no decision of the user
+        rv-rules {:no-stated-verdict {:marks [#"^unchecked: "] :assigned [:no-text]} :requires-asserts {:assigned [:mc-dump]}
+                  :go-build-excludes {:keyed true}}
+        rv (fn [& kv] (merge {:id :unchecked-prefix :status :na :rule :no-stated-verdict :match [#"^unchecked: "]
+                              :decided "the user, 2026-12-07 (RVS103 (a))"} (apply hash-map kv)))
+        rv-good (concat (na-class-problems "e.edn" (rv) nil rv-rules)
+                        (na-class-problems "e.edn" (rv :id :no-text :match nil) nil rv-rules)
+                        (na-class-problems "e.edn" (rv :id :mc-dump :rule :requires-asserts :match nil) nil rv-rules))
+        ;; (queue 625: each control refused for its own reason, the words of the problem it must raise: before, "a keyed rule as
+        ;; a :rule class" was refused by :assigned alone, and a mutant without the :keyed check passed the self-test)
+        rv-controls {"a judged run's reason taken" ["is not among the rule" (na-class-problems "e.edn" (rv :match [#"^rejected: "]) nil rv-rules)]
+                     "a class the rule does not assign" ["assigns no class" (na-class-problems "e.edn" (rv :id :fixup :match nil) nil rv-rules)]
+                     "a rule not in :rules" ["is not among crops.edn's :na-rules" (na-class-problems "e.edn" (rv :rule :anything) nil rv-rules)]
+                     ;; RV9+ (RVS104 (a)): R2's goroot rule is keyed; a :rule class naming it (no key, no record) is refused
+                     "a keyed rule as a :rule class" ["is keyed (:keyed true)" (na-class-problems "e.edn" (rv :id :not-riscv64 :rule :go-build-excludes :match nil) nil rv-rules)]
+                     "a list of cases" ["names cases" (na-class-problems "e.edn" (rv :ids ["mc-riscv/a:1"]) nil rv-rules)]
+                     "no decision of the user" [":decided names no decision" (na-class-problems "e.edn" (rv :decided "RV3") nil rv-rules)]
+                     "an unkeyed class with no decision" [":decided names no decision" (na-class-problems "e.edn" {:id :x :kind :na :decided "RV5"} nil rv-rules)]}
+        ;; D625-2 (a) (the user, 2026-12-08): :decided cites a decision of the user's with its date, no pending wording that no
+        ;; later citation settles; the controls are the texts queue 625 found (x86-64's :ambiguous, Python's :forkserver-preload,
+        ;; WebAssembly's :go-speed) and the bare "the user" the old check took
+        dec-good ["the user, 2026-11-23 (proposal C): n/a" "the user's 535-3 (a), 2026-11-23 (queue 545)"
+                  "HE5; n/a since the user's decision of 2026-11-22 (doc/JOURNAL.md)" "RVS106 (a), the user 2026-12-07"
+                  "queue 220's report (proposed; CPython's own failure); the user, 2026-11-23 (proposal I)"]
+        dec-controls {"a decision for the user" ["pending wording" "AX3 (AXS34); left the _REV forms (471): a decision for the user, 2026-11-22"]
+                      "the user's to confirm" ["pending wording" "queue 535 (proposed n/a; the user's to confirm)"]
+                      "awaiting the user" ["pending wording" "the user, 2026-12-01 (D1 (a)); D2 awaiting the user's answer"]
+                      "a proposal" ["names no decision" "WA5 (a proposal: WAS35)"]
+                      "a bare \"the user\"" ["names no decision" "the user's"]}
+        dec-bad (concat (for [d dec-good :let [v (decided-problems "x.edn" {:decided d})] :when (seq v)] (str "D625-2: a cited decision refused: " (first v)))
+                        (for [[k [why d]] dec-controls :let [v (decided-problems "x.edn" {:decided d})]
+                              :when (not (some #(str/includes? % why) v))]
+                          (str "D625-2 control passed (" k "): " (pr-str d) (when (seq v) (str " refused, not for \"" why "\": " (first v)))))
+                        (when (empty? (budget-class-problems nil "w.edn" {:id :go-speed :kind :budget :decided "WA5 (a proposal: WAS35)"}))
+                          ["D625-2 control passed: a :budget class naming a proposal"])
+                        ;; D625-3 (a): a :budget class taking timeouts lists its programs with their measured seconds; the controls,
+                        ;; every timeout taken (finding 8) and a program without its seconds
+                        (let [bc {:id :go-speed :kind :budget :decided "D625-3 (a), the user 2026-12-08" :match [#"^timeout: "]
+                                  :programs ["go/a.go"] :seconds {"go/a.go" 400.5}}
+                              good (budget-class-problems nil "w.edn" bc)
+                              ctl1 (budget-class-problems nil "w.edn" (dissoc bc :programs :seconds))
+                              ctl2 (budget-class-problems nil "w.edn" (assoc bc :programs ["go/a.go" "go/b.go"]))]
+                          (concat (when (seq good) [(str "D625-3: a listed :budget class refused: " (first good))])
+                                  (when-not (some #(str/includes? % "takes every timeout") ctl1) ["D625-3 control passed: a :budget class taking every timeout"])
+                                  (when-not (some #(str/includes? % "has no measured :seconds") ctl2) ["D625-3 control passed: a program without its measured seconds"]))))
+        ;; (D625-2 (a), queue 625's finding 4: na-keyed-problems as a whole, on the tree's own class :gcc-version: its :decided check
+        ;; and its control checks, which a mutant could remove with every other test passing)
+        nk-t {:ref nil}
+        nk-c (first (filter #(= :gcc-version (:id %)) (edn nk-t "test/asm/rv64i/torture-run-divergences.edn")))
+        nk-rules {:native-same-status {:keyed true}}
+        nk (fn [c] (vec (na-keyed-problems nk-t "f.edn" c nk-rules)))
+        nk-held (first (filter #(and (vector? %) (= :gcc-version (nth % 2 nil))) (edn-forms nk-t "test/asm/rv64i/torture-run-results.edn")))
+        nk-bad (if (nil? nk-c)
+                 ["D625-2: test/asm/rv64i/torture-run-divergences.edn has no class :gcc-version for na-keyed-problems' tests"]
+                 (concat (when (seq (nk nk-c)) [(str "D625-2: na-keyed-problems refused the tree's :gcc-version: " (first (nk nk-c)))])
+                         (for [[k why c] [["no decision of the user" ":decided names no decision" (assoc nk-c :decided "RVS106 (a)")]
+                                          ["no negative control" "no negative control" (assoc nk-c :controls [])]
+                                          ["a control the key takes" "is taken" (assoc nk-c :controls [{:row nk-held}])]]
+                               :when (not (some #(str/includes? % why) (nk c)))]
+                           (str "D625-2 control passed (na-keyed-problems, " k ")"))))
+        ;; the keyed rules (RVS104-RVS106 (a), R2-R5, and RV9+'s R2 on $GOROOT/test): per key a made-up row that must be refused,
+        ;; beside the same row with the data that makes it hold (the refusal not vacuous)
+        kc {:dg-skip-levels ["O2"] :dg-skip-options ["-O2"] :tags ["linux" "riscv64" "gc"]}
+        ;; (queue 625: the O0 pack's program states the same skip, so that the :dg-skip control below is refused by its level alone)
+        kd {:native {"p/a" ["p/a" :no-link "foo"] "p/b" ["p/b" 1] "p/f" ["p/f" 1] "p/g" ["p/g" 1] "p/h" ["p/h" 1]
+                     "gcc16-torture-O2/k" ["gcc16-torture-O2/k" 1] "gcc16-torture-O2/l" ["gcc16-torture-O2/l" 1]
+                     "gcc16-torture-O2/m" ["gcc16-torture-O2/m" 1] "gcc16-torture-O2/n" ["gcc16-torture-O2/n" 1]
+                     "clang23-torture-O2/o" ["clang23-torture-O2/o" 1]}
+            :triage {"p/b" ["p/b" 1 :gcc-only "the reason"] "p/f" ["p/f" 2 :gcc-only "the reason"] "p/g" ["p/g" 1 :gcc-version "the reason"]
+                     "p/h" ["p/h" 1 :gcc-only " "]
+                     ;; (D625-1 (a): gcc16's packs, built natively by gcc 15.2.0, each row its native producer)
+                     "gcc16-torture-O2/k" ["gcc16-torture-O2/k" 1 :gcc-version "the reason" {:native-producer "gcc (Alpine 15.2.0) 15.2.0"}]
+                     "gcc16-torture-O2/l" ["gcc16-torture-O2/l" 1 :gcc-version "the reason"]
+                     "gcc16-torture-O2/m" ["gcc16-torture-O2/m" 1 :gcc-version "the reason" {:native-producer "Alpine clang version 23.1.7"}]
+                     "gcc16-torture-O2/n" ["gcc16-torture-O2/n" 1 :gcc-version "the reason" {:native-producer "gcc (Alpine 16.2.0) 16.2.0"}]
+                     "clang23-torture-O2/o" ["clang23-torture-O2/o" 1 :gcc-only "the reason"]}
+            :producers ";; ... Producers: Alpine clang version 23.1.7; gcc (Alpine 15.2.0) 15.2.0 (for gcc16);\n;; musl 1.2.6 (static)." 
+            :ub #{"c"}
+            :skips {"gcc16-torture-O2" {"d" ["{ dg-skip-if \"\" { *-*-* } { \"-O2\" } }"]}
+                    "gcc16-torture-O0" {"d" ["{ dg-skip-if \"\" { *-*-* } { \"-O2\" } }"]}}}
+        keyed {:native-no-link [["p/a" :fail :no-link "undefined symbol: foo"] ["p/a" :fail :no-link "undefined symbol: foo, bar"]]
+               :native-same-status [["p/b" :fail :gcc-only "exit 1"] ["p/b" :fail :gcc-only "exit 2"]]
+               :ub [["gcc16-torture-O0/c" :fail :ub "exit 1"] ["gcc16-torture-O0/e" :fail :ub "exit 1"]]
+               :dg-skip [["gcc16-torture-O2/d" :fail :skip "exit 1"] ["gcc16-torture-O0/d" :fail :skip "exit 1"]]
+               :go-build-excludes [["a.go" :fail :not-riscv64 "//go:build amd64 && (linux || darwin)"]
+                                   ["a.go" :fail :not-riscv64 "//go:build amd64 || (linux && !arm64)"]]}
+        ;; (queue 625: R4's other three conditions, each the only one a row fails: the triage's exit status, its class, its reason)
+        keyed-more {"R4: the triage's exit not the run's" [:native-same-status ["p/f" :fail :gcc-only "exit 1"]]
+                    "R4: the triage's class not the row's" [:native-same-status ["p/g" :fail :gcc-only "exit 1"]]
+                    "R4: the triage's reason blank" [:native-same-status ["p/h" :fail :gcc-only "exit 1"]]
+                    ;; (D625-1 (a): a gcc16 row with no native producer, with another producer's, with one the header does not name)
+                    "R4: a gcc16 row without its native producer" [:native-same-status ["gcc16-torture-O2/l" :fail :gcc-version "exit 1"]]
+                    "R4: a gcc16 row's native producer not gcc" [:native-same-status ["gcc16-torture-O2/m" :fail :gcc-version "exit 1"]]
+                    "R4: a gcc16 row's native producer not the header's" [:native-same-status ["gcc16-torture-O2/n" :fail :gcc-version "exit 1"]]}
+        ;; (D625-1 (a): the holding rows beside those controls, a gcc16 row with its native producer and a clang23 row with none)
+        keyed-good {"R4: a gcc16 row with gcc 15.2's native producer" [:native-same-status ["gcc16-torture-O2/k" :fail :gcc-version "exit 1"]]
+                    "R4: a clang23 row, its release the header's" [:native-same-status ["clang23-torture-O2/o" :fail :gcc-only "exit 1"]]}
+        ;; (queue 625: a keyed class's :record a counted record its file classes; the control, a run class naming the AOT record)
+        kr-recs {"r.edn" #{"run.edn"} "a.edn" #{"aot.edn"}}
+        kr-good (keyed-record-problem "r.edn" {:id :gcc-only :na-key :native-same-status :record "run.edn"} kr-recs)
+        kr-ctl (keyed-record-problem "r.edn" {:id :gcc-only :na-key :native-same-status :record "aot.edn"} kr-recs)
+        keyed-problems (concat (when kr-good [(str "keyed :record: a counted record refused: " kr-good)])
+                               (when-not kr-ctl ["keyed :record control passed: a class whose :record its file does not class"])
+                               (for [[k [good _]] keyed :when (not (na-key-holds? k good kc kd))] (str "keyed " k ": its holding row refused"))
+                               (for [[k [_ bad]] keyed :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed: a made-up row taken"))
+                               (for [[n [k bad]] keyed-more :when (na-key-holds? k bad kc kd)] (str "keyed " k " control passed (" n "): a made-up row taken"))
+                               (for [[n [k good]] keyed-good :when (not (na-key-holds? k good kc kd))] (str "keyed " k " (" n "): its holding row refused")))
+        cell (fn [p d f na] {:checked true :pass p :design d :deferred f :pending 0 :na na})
+        compl (fn [m] (format "%.1f" (* 100.0 (:score (completeness :ocaml m)))))
+        before {[:ocaml :read] (cell 3082 80 0 0) [:ocaml :eval] (cell 477 195 4 0) [:ocaml :aot] (cell 419 191 66 0) [:ocaml :print] (cell 3080 0 2 0)}
+        after (assoc before [:ocaml :eval] (cell 477 162 4 33) [:ocaml :aot] (cell 419 158 66 33))
+        ;; CP333 (b) (queue 324): 60 of C++'s 82 programs by Arbace's own IR, the runtime's 198 units the pack's: (60 + 0.5 x 22) / 82 =
+        ;; 0.866 and 0.5, the stage 0.683; with libsupc++'s 62 and CP348's 13 units own, 0.689 and 0.778; the control the same
+        ;; runtime with its units' :ir a string (the pack's): it must not count one own
+        cpp-ids (for [i (range 82)] (format "gxx-dg-run/p%02d.C" i))
+        cpp-rows (vec (for [[i id] (map-indexed vector cpp-ids)] [id {:ir (if (< i 60) :own "pack: cpp-ir-gxx-dg-run")}]))
+        cpp-c (rfp53-counts cpp-ids cpp-rows [:ir] 82)
+        units (for [i (range 198)] (format "u%03d" i))
+        rt-pack (part-counts (vec (for [u units] [u {:ir "pack: cpp-runtime-ir"}])) [:ir])
+        rt-75 (part-counts (vec (for [[i u] (map-indexed vector units)] [u {:ir (if (< i 75) :own "pack: cpp-runtime-ir")}])) [:ir])
+        cpp-stage (fn [rc] (let [[m n] (mixed-score {:cases cpp-c}) [ps pn] (mixed-score {:cases rc})] (format "%.3f" (first (with-part m n [ps pn ""])))))
+        ;; CP400 (a), CP401 (a) (n-cpp-indep, taken overnight, round 52): C++'s cell of 81 cases, 50 own
+        ;; in :ir and :ci-target, 20 on clang's pack, 11 with no row; its runtime 62 of 198 units own (the :mean-with part): the stage
+        ;; the mean of (50 + 0.5 x 31) / 81 and (62 + 0.5 x 136) / 198, 0.733; the control: the same with ci on gcc's recorded
+        ;; test/c/host, none own, the runtime's units too: 0.5
+        cx-in [:ir :ci-target]
+        cx-own {:ir :own :ci-target :own}
+        cx-ids (for [i (range 1 82)] (format "gxx-dg-run/p%02d.C" i))
+        cx-rows (vec (concat (for [id (take 50 cx-ids)] [id cx-own])
+                             (for [id (take 20 (drop 50 cx-ids))] [id (assoc cx-own :ir "pack: cpp-ir-gxx-dg-run")])))
+        cx-rt (vec (for [i (range 198)] [(str "u" i) (if (< i 62) cx-own (assoc cx-own :ir "pack: cpp-runtime-ir"))]))
+        cx-stage (fn [rows rt] (let [[m n] (mixed-score {:cases (rfp53-counts cx-ids rows cx-in 81)})
+                                     [ps pn] (mixed-score {:cases (part-counts rt cx-in)})]
+                                 (format "%.3f" (first (with-part m n [ps pn ""])))))
+        cx-host (fn [rows] (vec (for [[id m] rows] [id (assoc m :ci-target "gcc's recorded answers, test/c/host")])))
+        cx-good (cx-stage cx-rows cx-rt)
+        cx-ctl (cx-stage (cx-host cx-rows) (cx-host cx-rt))
+        ;; JOP7 (a): the own pin holds the line; the build tree's pin, and a pin that only mentions it, refute the claim
+        req {:score 1 :requires-line {:file "jdk/javac/platform.sha256" :line "# kind: own"}}
+        own-pin "# The platform of javac on Arbace\n# kind: own\nabc  java.base\n"
+        build-pin "# The platform of javac on Arbace (JFS15 (b)): jdk26u's build tree\nabc  java.base\n"
+        near-pin "# kind: own (not yet: the switch night writes it)\nabc  java.base\n"
+        ;; JOP13 (a): Java's read cell of 10 cases, 4 tests at read and classes each and 2 golden-diagnostics tests; the own
+        ;; record's rows with :platform and :sources :own count 10 of 10 (1.0); the control, the same rows on the build tree's
+        ;; platform, 0 (0.5); one test own counts twice (read and classes); the guard: a record covering every test passes, one
+        ;; without a test, no record and an INTERIM one hold the stage at 0.5
+        jv-in [:platform :sources]
+        jv-ids (concat ["t1" "t2" "t3" "t4"] ["t1" "t2" "t3" "t4"] ["d1" "d2"])
+        jv-rows (vec (for [id ["t1" "t2" "t3" "t4" "d1" "d2"]] [id {:sources :own :platform :own}]))
+        jv-build (vec (for [[id m] jv-rows] [id (assoc m :platform "jdk26u's build tree (jdk/javac/platform.sha256)")]))
+        jv-own (rfp53-counts jv-ids jv-rows jv-in 10)
+        jv-ctl (rfp53-counts jv-ids jv-build jv-in 10)
+        jv-one (rfp53-counts jv-ids [["t1" {:sources :own :platform :own}]] jv-in 10)
+        jv-f {:score 1 :requires-record {:file "test/java/sources.edn"}}
+        jv-text ";; the own record\n[]\n"
+        ;; 345-1 (a): C++'s read counted from the dg own record: 950 :pass of 4,564 rows beside the token check's 1,931 give
+        ;; (1931 + 950 + 0.5 x 3614) / 6495 = 0.722; the control, the record with one pass turned :fail, must move the count
+        cf-spec {:file "x.edn" :result :pass :own :dg-own :rest :dg-clang}
+        cf-cases {:tokens [1931 1] :dg-own [823 1] :dg-clang [3741 0.5]}
+        cf-rows (vec (for [i (range 4564)] [(str "gxx-dg/f" i ".C") (if (< i 950) :pass :fail) "r"]))
+        cf-good (count-from-cases cf-cases cf-spec cf-rows)
+        cf-ctl (count-from-cases cf-cases cf-spec (assoc cf-rows 0 ["gxx-dg/f0.C" :fail "r"]))
+        ;; queue 378: the record refused when empty or shorter than the stated cases (823 + 3741 = 4564); the full one counted
+        cf-empty (count-from-problem cf-cases cf-spec [])
+        cf-short (count-from-problem cf-cases cf-spec (subvec cf-rows 0 4000))
+        cf-full (count-from-problem cf-cases cf-spec cf-rows)
+        ;; c-cpp-golden: the cases out of the judge's, each with its kind, levels and reason, summed to the fact's
+        oc-f {:score 1 :out-of-cases {:file "x/out.edn" :cases 4}}
+        oc-m {"c/ub.c" {:kind :undefined :levels [:eval :aot] :why "a null pointer to atoi"}
+              "c/bf.c" {:kind :implementation-defined :levels [:eval :aot] :why "a bit-field's type"}}
+        ;; 497-3 (a): the ids of the :na classes counted out, five of the 3,614 failing rows: (1931 + 950 + 0.5 x 3609) / 6490;
+        ;; the control, the same class :deferred, counts none out
+        na-cls [{:id :u :kind :na :tests (vec (for [i (range 950 955)] (str "gxx-dg/f" i ".C")))} {:id :d :kind :deferred :tests ["gxx-dg/f956.C"]}]
+        na-out (na-ids na-cls)
+        cf-na (count-from-cases cf-cases cf-spec (vec (remove #(contains? na-out (first %)) cf-rows)))
+        na-ctl (na-ids (assoc-in na-cls [0 :kind] :deferred))
+        ;; 502-2 (a) (queue 504): a second :na class (:host-dependent-expectation's template/nontype10.C beside
+        ;; :undefined-expectation's five) counted out by the same :out, six rows: 3,608 at 0.5; the control, that class
+        ;; :design (:musl-libc's kind, where nontype10 was), counts its row in again
+        na2-cls (conj na-cls {:id :h :kind :na :tests ["gxx-dg/f957.C"]})
+        na2-out (na-ids na2-cls)
+        cf-na2 (count-from-cases cf-cases cf-spec (vec (remove #(contains? na2-out (first %)) cf-rows)))
+        na2-ctl (na-ids (assoc-in na2-cls [2 :kind] :design))]
+    (concat
+     (counting-1122-tests)
+     (counting-1122b-tests)
+     (counting-1122c-tests)
+     (other-level-1123-tests)
+     (elsewhere-1207-tests)
+     (when-let [p (out-of-cases-problem oc-f oc-m)] [(str "c-cpp-golden: a list with its reasons refused: " p)])
+     (when (out-of-cases-problem {:score 1} nil) ["c-cpp-golden: a fact without :out-of-cases refuted"])
+     (when-not (out-of-cases-problem oc-f (assoc-in oc-m ["c/bf.c" :why] " ")) ["c-cpp-golden control (an entry with no written reason) passed"])
+     (when-not (out-of-cases-problem oc-f (assoc-in oc-m ["c/bf.c" :kind] :defined)) ["c-cpp-golden control (an entry of no out kind) passed"])
+     (when-not (out-of-cases-problem oc-f (assoc oc-m "c/x.c" {:kind :undefined :levels [:eval] :why "one more"})) ["c-cpp-golden control (5 cases listed, 4 stated) passed"])
+     (when-not (out-of-cases-problem oc-f nil) ["c-cpp-golden control (no list file) passed"])
+     (when-not (= c37 {:self 37 :recorded 36}) [(str "RFP53: 37 of 73 own counted " (pr-str c37))])
+     (when-not (= "90.1" (indep c37)) [(str "RFP53: 37 of 73 own gives " (indep c37) ", the plan 90.1")])
+     (when-not (= "80.0" (indep {:self 0 :recorded 73})) [(str "RFP53: none own gives " (indep {:self 0 :recorded 73}) ", not 80.0")])
+     (when-not (= ctl {:self 0 :recorded 73}) [(str "RFP53 control (C7 test/c/host) passed: counted " (pr-str ctl))])
+     (when-not (= hs-own {:self 4 :recorded 6}) [(str "HF10-P29: 4 of 10 :libs :own counted " (pr-str hs-own))])
+     (when-not (= hs-ctl {:self 0 :recorded 10}) [(str "HF10-P29 control (every program :libs :pack) passed: counted " (pr-str hs-ctl))])
+     (when-not (and (interim? ";; INTERIM (review)\n{:id \"a\"}") (not (interim? ";; hsi's check\n;; INTERIM"))) ["HF10-P29: the INTERIM mark misread"])
+     (when-not (= (rfp53-counts-out ["a" "b" "c" "d"] [["a" {:libs :own}] ["b" {:libs :pack}]] [:libs] 4 #{"d" "x"}) {:self 1 :recorded 2})
+       ["HS-out: 1 own, b and c recorded, d out gives something else"])
+     (when (= (rfp53-counts-out ["a" "b" "c" "d"] [["a" {:libs :own}] ["b" {:libs :pack}]] [:libs] 4 #{}) {:self 1 :recorded 2})
+       ["HS-out control (no case out) counted as with d out"])
+     (when-not (= "test/crops/score.ae" sf-own) [(str "HF10-P31: a whole :own-file not read for the cell's ids: " sf-own)])
+     (when-not (= "test/haskell/check-hsi.edn" sf-ctl) [(str "HF10-P31 control (an own file not there) passed: " sf-ctl)])
+     (when (= "90.1" (indep ctl)) ["RFP53 control (C7 test/c/host) reached 90.1"])
+     (when-not (= "0.733" cx-good) [(str "CP401: C++'s 50 of 81 own with the runtime's 62 of 198 gives " cx-good ", expected 0.733")])
+     (when-not (= "0.500" cx-ctl) [(str "CP401 control (ci on test/c/host) passed: the stage " cx-ctl ", not 0.500")])
+     (when (seq good) [(str "OC222: a valid :na class refused: " (first good))])
+     (for [[k v] controls :when (empty? v)] (str "OC222 control passed: " k))
+     (when (seq rv-good) [(str "RVS103: a valid :rule class refused: " (first rv-good))])
+     (for [[k [why v]] rv-controls :when (not (some #(str/includes? % why) v))]
+       (str "RVS103 control passed: " k (when (seq v) (str " (refused, but not for \"" why "\": " (first v) ")"))))
+     keyed-problems
+     dec-bad
+     nk-bad
+     (when-not (= cpp-c {:self 60 :recorded 22}) [(str "CP333 (b): 60 of 82 programs own counted " (pr-str cpp-c))])
+     (when-not (= rt-pack {:self 0 :recorded 198}) [(str "CP333 (b) control (every unit the pack's) passed: counted " (pr-str rt-pack))])
+     (when-not (= "0.683" (cpp-stage rt-pack)) [(str "CP333 (b): 60 of 82 own on the pack's runtime gives " (cpp-stage rt-pack) ", the plan 0.683")])
+     (when-not (= "0.778" (cpp-stage rt-75)) [(str "CP333 (b): with 75 runtime units own gives " (cpp-stage rt-75) ", the plan 0.778")])
+     (when (requires-line-problem req own-pin) [(str "JOP7: the own pin refused: " (requires-line-problem req own-pin))])
+     (when (requires-line-problem {:score 1} build-pin) ["JOP7: a fact without :requires-line refuted"])
+     (when-not (requires-line-problem req build-pin) ["JOP7 control (the build tree's pin) passed"])
+     (when-not (requires-line-problem req near-pin) ["JOP7 control (a pin that only mentions the line) passed"])
+     (when-not (requires-line-problem req nil) ["JOP7 control (no pin file) passed"])
+     ;; JCS50 (b): two pins, both own, pass; the ct.sym's a build pin (the control) is refuted
+     (let [req2 {:score 1 :requires-line [{:file "jdk/javac/platform.sha256" :line "# kind: own"}
+                                          {:file "jdk/javac/ct-sym.sha256" :line "# kind: own"}]}
+           own-ct "# The ct.sym of javac on Arbace's --release N, Arbace's own\n# kind: own\nabc  ct.sym\n"
+           build-ct "# The ct.sym of javac on Arbace's --release N: the JDK build's\nabc  ct.sym\n"]
+       (concat
+        (when (requires-line-problem req2 {"jdk/javac/platform.sha256" own-pin "jdk/javac/ct-sym.sha256" own-ct})
+          [(str "JCS50: the two own pins refused: " (requires-line-problem req2 {"jdk/javac/platform.sha256" own-pin "jdk/javac/ct-sym.sha256" own-ct}))])
+        (when-not (requires-line-problem req2 {"jdk/javac/platform.sha256" own-pin "jdk/javac/ct-sym.sha256" build-ct})
+          ["JCS50 control (the ct.sym's build pin) passed"])))
+     (when-not (= jv-own {:self 10 :recorded 0}) [(str "JOP13: 10 of 10 Java cases own counted " (pr-str jv-own))])
+     (when-not (= "1.000" (format "%.3f" (first (mixed-score {:cases jv-own})))) ["JOP13: 10 of 10 own does not give 1"])
+     (when-not (= jv-ctl {:self 0 :recorded 10}) [(str "JOP13 control (the build tree's platform) passed: counted " (pr-str jv-ctl))])
+     (when-not (= jv-one {:self 2 :recorded 8}) [(str "JOP13: one test at read and classes counted " (pr-str jv-one) ", not 2 cases")])
+     (when (requires-record-problem jv-f jv-text jv-rows jv-ids) [(str "JOP13: a covering record refused: " (requires-record-problem jv-f jv-text jv-rows jv-ids))])
+     (when (requires-record-problem {:score 1} nil [] jv-ids) ["JOP13: a fact without :requires-record refuted"])
+     (when-not (requires-record-problem jv-f jv-text (pop jv-rows) jv-ids) ["JOP13 control (a record without d2) passed"])
+     (when-not (requires-record-problem jv-f nil [] jv-ids) ["JOP13 control (no record) passed"])
+     (when-not (requires-record-problem jv-f (str ";; INTERIM\n" jv-text) jv-rows jv-ids) ["JOP13 control (an INTERIM record) passed"])
+     (when-not (requires-record-problem jv-f jv-text jv-rows []) ["JOP13 control (a cell with no case) passed"])
+     (when-not (= (:dg-own cf-good) [950 1]) [(str "345-1: 950 own passes counted " (pr-str (:dg-own cf-good)))])
+     (when-not (= "0.722" (format "%.3f" (first (mixed-score {:cases cf-good})))) [(str "345-1: C++'s read from the record gives " (format "%.3f" (first (mixed-score {:cases cf-good}))) ", not 0.722")])
+     (when (= (:dg-own cf-ctl) (:dg-own cf-good)) ["345-1 control (one pass turned :fail) passed: the count did not move"])
+     (when cf-full [(str "378: the full record refused: " cf-full)])
+     (when-not (= (:dg-clang cf-na) [3609 0.5]) [(str "497-3: five n/a rows left out counted " (pr-str (:dg-clang cf-na)))])
+     (when-not (= "0.7220" (format "%.4f" (first (mixed-score {:cases cf-na})))) [(str "497-3: C++'s read without the n/a rows gives " (format "%.4f" (first (mixed-score {:cases cf-na}))) ", not 0.7220")])
+     (when (seq na-ctl) ["497-3 control (the class :deferred) passed: ids counted out"])
+     (when-not (= (:dg-clang cf-na2) [3608 0.5]) [(str "502-2: six n/a rows of two classes left out counted " (pr-str (:dg-clang cf-na2)))])
+     (when (contains? na2-ctl "gxx-dg/f957.C") ["502-2 control (the second class :design) passed: its id counted out"])
+     (when-not cf-empty ["378 control (an empty record) passed: counted as a stage of its own cases"])
+     (when-not cf-short ["378 control (a record of 4,000 rows for 4,564 stated) passed: counted"])
+     (when-not (and (= "82.5" (compl before)) (= "84.2" (compl after)))
+       [(str "OC222: completeness " (compl before) " to " (compl after) ", expected 82.5 to 84.2 (+1.7)")]))))
+
+;; ---- queue 507 (2026-11-20): --self-test-ref, the checkout's table against --ref HEAD's at the same commit, stage by stage. A
+;; ref's every input is read through git (ls-tree, show), crops.edn and independence.edn among them since 507 (before, both were the
+;; invoking checkout's working tree: --ref 6f2292ab8 from a checkout at 54f42ca70 gave C++'s independence 91.9, the checkout 93.7);
+;; the control hands the ref's tree independence.edn as a working tree behind its commit has it, and the tables must then differ
+
+(defn- stage-table
+  "A crop's scores as --self-test-ref compares them: each cell, each maturity item, each independence stage, its OC222 problems."
+  [s]
+  (concat
+   (for [c (get-in s [:completeness :cells]) :let [r (:record c)]]
+     [:completeness (:level c) (:score c) (:meant c) (:flag c) (select-keys r [:checked :pass :design :deferred :pending :na])])
+   (for [i (get-in s [:maturity :items])] [:maturity (:id i) (:value i) (:evidence i)])
+   (for [r (get-in s [:independence :stages])] [:independence (:stage r) (:score r) (:check r)])
+   [[:oc222 :problems (vec (:na-problems s))]]))
+
+(defn table-diffs
+  "The differences of two runs' scores AS and BS (a crop's line each, crops in order), row by row of stage-table."
+  [as bs]
+  (let [ids (fn [ss] (map #(get-in % [:crop :id]) ss))]
+    (if (not= (ids as) (ids bs))
+      [(str "the crops " (pr-str (ids as)) " against " (pr-str (ids bs)))]
+      (for [[a b] (map vector as bs) [x y] (map vector (stage-table a) (stage-table b)) :when (not= x y)]
+        (str (name (get-in a [:crop :id])) " " (name (first x)) " " (name (second x)) ": " (pr-str (vec (drop 2 x)))
+             " against " (pr-str (vec (drop 2 y))))))))
+
+(defn- leaked-independence
+  "The control's input: the working tree's independence.edn (read-file, as the reader before queue 507 read it for a ref), as a
+  working tree behind its commit has it: the first stage (crops.edn's order) stated above 0 with no counted cases, stated 0.
+  [[CROP STAGE] facts]."
+  [config]
+  (let [ind (read-file independence-file)
+        counted [:cases :mixed :count-from :case-inputs :mean-with]
+        cs (for [c (map :id (:crops config)) st stages :let [f (get-in ind [c :stages st])]
+                 :when (and (number? (:score f)) (pos? (:score f)) (not-any? #(contains? f %) counted))]
+             [c st])]
+    (when-let [[c st] (first cs)] [[c st] (assoc-in ind [c :stages st :score] 0)])))
+
+(defn self-test-ref
+  "Queue 507: the failures of --ref HEAD against the checkout (empty when the tree is clean, every crop's every row is equal and
+  the control, independence.edn read from a working tree behind the commit, differs as it must)."
+  []
+  (let [dirty (:out (git "status" "--porcelain"))]
+    (if-not (str/blank? dirty)
+      [(str "the tree is not clean (git status --porcelain, " (count (str/split-lines dirty)) " lines): --ref HEAD scores the commit, the checkout its working tree")]
+      (let [config (read-file crops-file)
+            ind (read-file independence-file)
+            run (fn [ref] (let [listed (if ref (:config (tree-inputs (tree ref) config ind)) config)]
+                            (doall (for [c (:crops listed)] (score-crop c config ind ref [])))))
+            here (run nil)
+            at-head (run "HEAD")
+            [[crop st] leaked] (leaked-independence config)
+            ctl (binding [*leak* (fn [f] (when (= f independence-file) leaked))] (run "HEAD"))
+            d (table-diffs here at-head)
+            dc (table-diffs here ctl)]
+        (println (str "crops-score: --self-test-ref: " (count here) " crops, " (count (mapcat stage-table here)) " rows; --ref HEAD "
+                      (if (empty? d) "equal to the checkout, row by row" (str (count d) " rows differ"))
+                      "; the control (" independence-file " from a working tree behind HEAD, " (name crop) " " (name st)
+                      " stated 0): " (count dc) " rows differ" (when (seq dc) (str ", " (first dc)))))
+        (concat (map #(str "--ref HEAD differs: " %) d)
+                (when (nil? crop) ["control: no stage stated above 0 to change"])
+                (when (empty? dc) [(str "control (" independence-file " from the working tree, " (name crop) " " (name st) " stated 0) passed: the tables equal")]))))))
+
+(defn- parse-args [args]
+  (loop [o {:inputs []} [a & r] args]
+    (case a
+      nil o
+      "--ref" (recur (assoc o :ref (first r)) (rest r))
+      "--crop" (recur (assoc o :crop (keyword (first r))) (rest r))
+      "--input" (recur (update o :inputs conj (first r)) (rest r))
+      "--newest" (recur (assoc o :newest true) r)
+      "--tsv" (recur (assoc o :tsv true) r)
+      "--judge" (recur (assoc o :judge true) r)
+      "--strict" (recur (assoc o :strict true) r)
+      "--record" (recur (assoc o :record true) r)
+      "--self-test" (recur (assoc o :self-test true) r)
+      (throw (ex-info (str "crops-score: unknown argument " a) {})))))
+
+(defn -main [& args]
+  (binding [*root* (or (System/getenv "CROPS_ROOT") ".")]
+    (when (some #{"--self-test-ref"} args)
+      (let [fails (self-test-ref)]
+        (doseq [x fails] (println (str "   FAIL " x)))
+        (println (str "crops-score: self-test-ref (queue 507): " (if (empty? fails) "--ref HEAD equals the checkout, the control fails as it must" (str (count fails) " failures"))))
+        (shutdown-agents)
+        (System/exit (if (empty? fails) 0 1))))
+    (when (some #{"--self-test"} args)
+      (let [fails (self-test)]
+        (doseq [x fails] (println (str "   FAIL " x)))
+        (println (str "crops-score: self-test (RFP53 (a), OC222 (a), HF10-P29 (a), CP333 (b), CP401 (a), JOP7 (a), JCS50 (b), JOP13 (a), 345-1 (a), 378, c-cpp-golden, 497-3 (a), 502-2 (a), RVS103 (a) and RVS104 (a), D625-1 (a), D625-2 (a), D625-3 (a), the counting decisions of 2026-11-22): " (if (empty? fails) "every test passes, every control fails as it must" (str (count fails) " failures"))))
+        (shutdown-agents)
+        (System/exit (if (empty? fails) 0 1))))
+    (let [o (parse-args args)
+          config (read-file crops-file)
+          ind (read-file independence-file)
+          inputs (for [f (:inputs o) :let [x (read-file f)]] [f (if (map? x) (:cells x) x)])
+          ;; (queue 507: --ref REF's crops are REF's crops.edn's, read through git; --newest's the checkout's, each on its ref)
+          listed (if (and (:ref o) (not (:newest o))) (:config (tree-inputs (tree (:ref o)) config ind)) config)
+          cfgs (filter #(or (nil? (:crop o)) (= (:crop o) (:id %))) (:crops listed))
+          _ (when (empty? cfgs) (throw (ex-info (str "crops-score: no crop " (:crop o)) {})))
+          scores (doall (for [c cfgs]
+                          (score-crop c config ind (if (:newest o) (or (newest-ref c) (:ref o)) (:ref o)) inputs)))
+          refuted (for [s scores r (get-in s [:independence :refuted])]
+                    (str (get-in s [:crop :name]) " " (level-names (:stage r)) " (" (:ref s) "): " (:check r)))
+          unverified (for [s scores r (get-in s [:independence :unverified])]
+                       (str (get-in s [:crop :name]) " " (level-names (:stage r)) " (" (:ref s) "): " (:check r)))
+          own? (and (nil? (:ref o)) (not (:newest o)) (empty? (:inputs o)))
+          _ (when (and (:record o) (not (and own? (nil? (:crop o)))))
+              (throw (ex-info "crops-score: --record records the checkout's scores of every crop (no --ref, --newest, --input, --crop)" {})))
+          judged (when (:judge o) (concat (map #(str "test/reap/matrix.edn: " %) (judge-check))
+                                          (map #(str "self-test: " %) (self-test))))
+          na (for [s scores p (:na-problems s)] (str "n/a rules (OC222 (a), D625-2 (a)): " p))
+          diffs (when (and own? (not (:record o))) (record-diffs scores))
+          problems (concat judged na (when (:strict o) refuted) diffs)]
+      (when (and (:record o) (empty? judged) (empty? na) (or (not (:strict o)) (empty? refuted)))
+        (spit (str *root* "/" scores-file) (scores-text scores))
+        (println (str "crops-score: wrote " scores-file)))
+      (if (:tsv o)
+        (tsv scores)
+        (do (println "crops-score: completeness, maturity and independence per crop (doc/CROPS-SCORE.md),")
+            (println "             from the recorded results alone")
+            (println)
+            (table scores)
+            (println)
+            (doseq [s scores] (print-details s))
+            (println (str "crops-score: " (count scores) " crops; " (count refuted) " facts refuted by the gate's steps"
+                          (when (seq refuted) " (scored 0, or held at 0.5 by a :requires-line)") "; " (count problems) " problems"))
+            (doseq [x refuted] (println (str "   refuted: " x)))
+            ;; (c): a stage scored above 0 that no step of the tree runs: flagged, its score kept (not a problem)
+            (println (str "crops-score: " (count unverified) " facts above 0 unverified (no step of the tree outside the oracle tier runs them)"))
+            (doseq [x unverified] (println (str "   unverified: " x)))))
+      (doseq [p problems] (binding [*out* *err*] (println (str "   " p))))
+      (shutdown-agents)
+      (System/exit (if (empty? problems) 0 1)))))

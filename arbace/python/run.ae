@@ -1,0 +1,375 @@
+(ns arbace.python.run
+  "pyi's host side of a run and of the REPL (PY5e; doc/python/PYI-SPEC.md §7.6, §9): the compiler the runtime calls
+  back (go.arbace.py/SetCompiler) for an import, exec, eval, compile and each interactive statement, and the run's
+  configuration (go.arbace.py/Configure: sys.argv, sys.path). Evaluated from the checkout on stage 0, as
+  arbace.python is (PYS18 (a)).
+
+  The compiler: source text read by the native reader (PY9; before it the helper, tools/pydump/pydump.py tree --full),
+  converted (arbace.repr.python.convert) and compiled (arbace.python.compile); the IR's text, or
+  \"SyntaxError: MESSAGE\", or for mode single \"incomplete\" (codeop's rule). The modes are the compiler's
+  (arbace.python.compile/compile-source: exec; eval, the expression's value returned; single, each expression statement
+  displayed by print-expr, sys.displayhook). Compiled code is kept by the SHA-256 of the mode, the source and the
+  compiler's sources, in WORK/ir-cache."
+  (:require [arbace.python.compile :as pc]
+            [arbace.python.scope :as sc]
+            [arbace.repr.python.convert :as cv]
+            [arbace.string :as str])
+  (:import [java.io File]
+           [java.security MessageDigest]))
+
+(def ^:private root (or (System/getenv "PYI_ROOT") "."))
+(def ^:private work (or (System/getenv "PYI_WORK") (str root "/.tmp/repr-python/pyi")))
+
+(defn- hex [^bytes bs] (apply str (map #(format "%02x" (bit-and (int %) 0xff)) bs)))
+
+(defn- sha256 [^String s]
+  (let [md (MessageDigest/getInstance "SHA-256")]
+    (hex (.digest md (.getBytes s "UTF-8")))))
+
+(def ^:private compiler-digest
+  ;; the reader's version (queue 237: REPR_PYTHON_VERSION=3.15 reads by parser315) a part of the key under 3.15, so a
+  ;; 3.14 answer is never a 3.15 one; 3.14's keys as before
+  (delay (sha256 (apply str (when (= "3.15" (System/getenv "REPR_PYTHON_VERSION")) "REPR_PYTHON_VERSION=3.15\u0000")
+                        (for [f (concat ["arbace/python/compile.ae" "arbace/python/ir.ae" "arbace/python/scope.ae"
+                                             "arbace/python/run.ae" "arbace/python/libpatch.ae"]
+                                            ;; the native reader (PY9): arbace/repr/python's namespaces
+                                            (sort (for [^File x (.listFiles (File. (str root "/arbace/repr/python")))
+                                                        :when (.endsWith (.getName x) ".ae")]
+                                                    (str "arbace/repr/python/" (.getName x)))))
+                                  :let [ff (File. (str root "/" f))] :when (.exists ff)]
+                              (str f "\u0000" (slurp ff) "\u0000"))))))
+
+(def ^:private counter (atom 0))
+
+(defn- with-reader-warnings
+  "F's answer after the reader's warnings F's reading made (arbace.repr.python.astjson/warnings-prefix; queue 228)"
+  [f]
+  (let [ws (atom [])
+        r (with-bindings {(requiring-resolve 'arbace.repr.python.lex/*warnings*) ws} (f ws))]
+    (str ((requiring-resolve 'arbace.repr.python.astjson/warnings-prefix) @ws) r)))
+
+(defn- keep-compile-warnings!
+  "The compiler's warnings made before its SyntaxError e (ex-data :warnings, [MSG L O EL EO]) join the reader's, emitted
+  ahead of the error (queue 228)"
+  [e]
+  (when-let [ws (var-get (requiring-resolve 'arbace.repr.python.lex/*warnings*))]
+    (doseq [[msg l o el eo] (:warnings (ex-data e))]
+      (swap! ws conj {:category "SyntaxWarning" :msg msg :lineno l :error ["SyntaxError" msg l o el eo nil]}))))
+
+(defn- read-dump
+  "The native reader's forms of source (PY9: arbace.repr.python.astjson/read-forms, mode :full, as the helper's
+  tools/pydump/pydump.py tree --full gave them): the module's forms or its (python/error ...)"
+  [source]
+  ((requiring-resolve 'arbace.repr.python.astjson/read-forms) source))
+
+(defn- node-head [x] (when (seq? x) (first x)))
+
+(def ^:private incomplete-messages
+  [#"was never closed" #"^expected an indented block" #"unexpected EOF" #"^unterminated triple-quoted"
+   #"incomplete input"])
+
+(def ^:private compound-heads
+  '#{if for async-for while function-def async-function-def class-def try try-star with async-with match})
+
+(defn- incomplete?
+  "codeop's rule, approximated: a reader error of input that goes on, or a compound statement (or a line ending in a
+  backslash) not yet ended by a blank line"
+  [source form]
+  (let [lines (str/split-lines source)
+        last-blank (boolean (re-find #"\n[ \t]*\n$" (str "\n" source)))]
+    (if (cv/error-form? form)
+      (boolean (some #(re-find % (str (nth form 2))) incomplete-messages))
+      (and (not last-blank)
+           (or (contains? compound-heads (node-head (last (second form))))
+               (re-find #"\\$" (last lines)))))))
+
+(defn- syntax-error
+  "The compiler's answer for a SyntaxError: \"TYPE: MSG\" (SyntaxError, IndentationError or TabError), then after NULs
+  its line, offset, end line and end offset when known (CPython's 1-based offsets; the runtime makes the exception's
+  fields of them), then its kind, p (the parser's: TEXT, the helper's text of the line, follows, empty for None), m
+  (p with the SyntaxError's _metadata line and column before the text, reader-kind) or c (the compiler's: CPython's
+  text is the line of the file when it reads, PyErr_ProgramTextObject)"
+  ([msg] (str "SyntaxError: " msg))
+  ([msg loc] (syntax-error "SyntaxError" msg loc "c" nil))
+  ([typ msg loc kind text]
+   (str (if (#{"SyntaxError" "IndentationError" "TabError"} typ) typ "SyntaxError") ": " msg
+        (apply str (map #(str "\u0000" (if (nil? %) "" %)) (take 4 (concat loc (repeat nil)))))
+        "\u0000" kind (when (and (not= kind "c") (some? text)) (str "\u0000" text)))))
+
+(declare reader-loc reader-kind reader-text)
+
+(defn- reader-error
+  "The compiler's answer for the reader's error form: the parser's MemoryError past MAXSTACK (py-speed-1126,
+  arbace.repr.python.peg/enter: \"MemoryError: Parser stack overflowed - Python source too complex to parse\", as
+  _Pypegen_stack_overflow raises it), else its SyntaxError"
+  [form]
+  (if (= "MemoryError" (str (second form)))
+    (str "MemoryError: " (nth form 2))
+    (syntax-error (str (second form)) (nth form 2) (reader-loc form) (reader-kind form) (reader-text form))))
+
+(defn- reader-text
+  "A reader error's :text, the helper's SyntaxError text, or nil"
+  [form]
+  (second (drop-while #(not= :text %) form)))
+
+(defn- reader-kind
+  "A reader error's kind for syntax-error: p, or with the parser's :metadata (the last statement's line and column, the
+  SyntaxError's _metadata; queue 202c) m and them"
+  [form]
+  (if-let [[l c] (second (drop-while #(not= :metadata %) form))] (str "m\u0000" l "\u0000" c) "p"))
+
+(defn- reader-loc
+  "A reader error's location: its :pos, the helper's SyntaxError fields as CPython gives them (lineno, offset,
+  end_lineno, end_offset)"
+  [form]
+  (second (drop-while #(not= :pos %) form)))
+
+(defn- native-answer
+  "compile()'s PyCF_ONLY_AST (mode \"ast:MODE:FLAGS:FEATURE:OPTIMIZE\") and _tokenize's tokens (mode \"tokenize:EXTRA\"):
+  the native reader's answers (PY9, arbace.repr.python.astjson/compile-answer; tools/pyi/ast_json.py's form)"
+  [mode file source]
+  ((requiring-resolve 'arbace.repr.python.astjson/compile-answer) mode file source))
+
+(defn- single-error
+  "compile()'s mode single as CPython parses it, the native reader's answer (arbace.repr.python.astjson/single-error):
+  nil, or the SyntaxError as the compiler's answer"
+  [source]
+  ((requiring-resolve 'arbace.repr.python.astjson/single-error) source))
+
+(defn- eval-error
+  "compile()'s mode eval as CPython parses it, the native reader's answer (arbace.repr.python.astjson/eval-error): nil, or
+  the SyntaxError as the compiler's answer"
+  [source]
+  ((requiring-resolve 'arbace.repr.python.astjson/eval-error) source))
+
+(defn error-answer
+  "The compiler's answer for the main module that does not compile (queue 223; bin/pyi run): the reader's error form,
+  else the compiler's SyntaxError (an ex-info), as compile-uncached answers compile(); a file's decoding error names the
+  file as the tokenizer's does when it reads one (helpers.c's \" in file \")"
+  [form ex file]
+  (if (and form (= "MemoryError" (str (second form))))
+    (reader-error form)
+  (if form
+    (let [msg (str (nth form 2))
+          msg (if-let [[_ a b] (and file (re-matches #"(?s)(Non-UTF-8 code starting with '\\x[0-9a-f]{2}')( on line .*)" msg))]
+                (str a " in file " file b)
+                msg)]
+      (syntax-error (str (second form)) msg (reader-loc form) (reader-kind form) (reader-text form)))
+    (let [d (ex-data ex)]
+      (keep-compile-warnings! ex)
+      (syntax-error (:msg d) (when (:lineno d) [(:lineno d) (:offset d) (:end-lineno d) (:end-offset d)]))))))
+
+(def ^:private too-deep-to-compile "RecursionError: maximum recursion depth exceeded during compilation")
+
+(def ^:private too-deep-to-parse
+  "The answer for a source nested too deep for the reader (queue 289): the parser's MemoryError, as pegen's
+  _Pypegen_stack_overflow raises it past MAXSTACK (Parser/pegen_errors.c), not a Go panic's SystemError"
+  "MemoryError: Parser stack overflowed - Python source too complex to parse")
+
+(defn- compile-uncached [mode source]
+  ;; mode single-complete: compile()'s single without PyCF_ALLOW_INCOMPLETE_INPUT, codeop's rule not applied (PY7)
+  ;; mode single parsed as CPython parses it (queue 203: Py_single_input's start rule, one statement, then pegen's
+  ;; bad_single_statement): "multiple statements found ..." ahead of codeop's rule (CPython's parser stops after the
+  ;; first statement, so the rest may be incomplete or broken), the parser's other errors after it
+  ;; MODE+await: PyCF_ALLOW_TOP_LEVEL_AWAIT
+  ;; MODE+incomplete, MODE+dedent: the parser's flags, its error first (codeop's _maybe_compile asks them)
+  ;; MODE+O1, MODE+O2: compile()'s optimize (py-core-1124), the last suffix
+  (cond
+    (re-find #"\+O[12]$" mode)
+    (binding [pc/*optimize* (- (int (last mode)) (int \0))] (compile-uncached (subs mode 0 (- (count mode) 3)) source))
+    (str/ends-with? mode "+await")
+    (binding [sc/*top-level-await* true] (compile-uncached (subs mode 0 (- (count mode) 6)) source))
+    (or (str/includes? mode "+incomplete") (str/includes? mode "+dedent"))
+    (let [base (first (str/split mode #"\+"))
+          ws (atom [])
+          e (with-bindings {(requiring-resolve 'arbace.repr.python.lex/*warnings*) ws}
+              ((requiring-resolve 'arbace.repr.python.astjson/flags-error) source
+               (keyword (first (str/split base #"-"))) (str/includes? mode "+incomplete") (str/includes? mode "+dedent")))]
+      ;; the parser's error with the warnings its reading made; else the compile, which reads (and warns) again
+      (if e
+        (str ((requiring-resolve 'arbace.repr.python.astjson/warnings-prefix) @ws) e)
+        (compile-uncached base source)))
+    :else
+  (with-reader-warnings
+   (fn [ws]
+  (let [form (read-dump source)
+        lex-warnings (requiring-resolve 'arbace.repr.python.lex/*warnings*)
+        incomplete-rule? (= mode "single")
+        single? (#{"single" "single-complete"} mode)
+        single-err (when single? (with-bindings {lex-warnings nil} (single-error source)))
+        mode (if (= mode "single-complete") "single" mode)
+        ;; mode eval is read as a module: anything but one expression statement is the eval rule's error (queue 228)
+        eval-err (when (and (= mode "eval")
+                            (or (cv/error-form? form)
+                                (not (and (= 1 (count (second form))) (= 'expr (node-head (first (second form))))))))
+                   (with-bindings {lex-warnings nil} (eval-error source)))]
+    (cond
+      eval-err eval-err
+      (and single-err (str/starts-with? single-err "SyntaxError: multiple statements found")) single-err
+      (and incomplete-rule? (incomplete? source form)) "incomplete"
+      single-err single-err
+      (cv/error-form? form) (reader-error form)
+      :else
+      (try ((resolve 'arbace.python/ir-text) (pc/compile-source form (keyword mode)))
+           ;; nested too deep for the compiler's recursion (queue 289): CPython's compiler raises RecursionError
+           ;; (Python/compile.c's _Py_EnterRecursiveCall " during compilation"), not a Go panic's SystemError
+           (catch StackOverflowError _ too-deep-to-compile)
+           (catch Throwable e
+             (if (= 'SyntaxError (:class (ex-data e)))
+               (do (keep-compile-warnings! e)
+               (syntax-error (:msg (ex-data e)) (let [d (ex-data e)] (when (:lineno d) [(:lineno d) (:offset d) (:end-lineno d) (:end-offset d)]))))
+               (str "SystemError: pyi's compiler: " (str/replace (str (.getMessage e)) #"\n" " ")))))))))))
+
+;; ---- _symtable (queue 465): the symbol table of a source, from the compiler's own scope analysis (arbace.python.scope)
+
+(defn- json-str [^StringBuilder sb ^String s]
+  (.append sb \")
+  (dotimes [i (.length s)]
+    (let [c (.charAt s i)]
+      (case c
+        \" (.append sb "\\\"")
+        \\ (.append sb "\\\\")
+        (if (or (< (int c) 0x20) (> (int c) 0x7e))
+          (.append sb (format "\\u%04x" (int c)))
+          (.append sb c)))))
+  (.append sb \"))
+
+(def ^:private block-types
+  "_Py_block_ty (Include/internal/pycore_symtable.h): the scope table's block types"
+  {:function 0 :class 1 :module 2 :annotation 3 :type-alias 4 :type-parameters 5 :type-variable 6})
+
+(defn- block-json [^StringBuilder sb b]
+  (let [m @b
+        syms (:symbols m)
+        names (concat (:order m) (remove (set (:order m)) (sort (keys syms))))]
+    (.append sb "{\"type\":") (.append sb (str (block-types (:type m))))
+    (.append sb ",\"name\":") (json-str sb (str (:name m)))
+    (.append sb ",\"lineno\":") (.append sb (str (or (:lineno m) 0)))
+    (.append sb ",\"nested\":") (.append sb (if (:nested m) "1" "0"))
+    (.append sb ",\"symbols\":[")
+    (doseq [[i k] (map-indexed vector (filter #(contains? syms %) names))]
+      (when (pos? i) (.append sb ","))
+      (.append sb "[") (json-str sb (str k)) (.append sb ",") (.append sb (str (get syms k))) (.append sb "]"))
+    (.append sb "],\"varnames\":[")
+    (doseq [[i v] (map-indexed vector (:varnames m))]
+      (when (pos? i) (.append sb ","))
+      (json-str sb (str v)))
+    (.append sb "],\"children\":[")
+    (doseq [[i c] (map-indexed vector (:children m))]
+      (when (pos? i) (.append sb ","))
+      (block-json sb c))
+    (.append sb "]}")))
+
+(defn- symtable-answer
+  "_symtable.symtable's answer (mode \"symtable:START\", START exec, eval or single): \"SYMTABLE:\" and the top block as
+  JSON (each block's type, name, lineno, nested, symbols in their order with their final flags, varnames, children), as
+  Python/symtable.c's _Py_SymtableStringObjectFlags builds it: the source parsed by START's rule, then the two passes;
+  else the parser's or the table's SyntaxError, as compile-uncached answers it"
+  [start source]
+  (with-reader-warnings
+   (fn [_]
+     (let [form (read-dump source)
+           lex-warnings (requiring-resolve 'arbace.repr.python.lex/*warnings*)
+           start-err (case start
+                       "eval" (when (or (cv/error-form? form)
+                                        (not (and (= 1 (count (second form))) (= 'expr (node-head (first (second form)))))))
+                                (with-bindings {lex-warnings nil} (eval-error source)))
+                       "single" (with-bindings {lex-warnings nil} (single-error source))
+                       nil)]
+       (cond
+         start-err start-err
+         (cv/error-form? form) (reader-error form)
+         :else
+         (try (let [sb (StringBuilder. "SYMTABLE:")]
+                (block-json sb (:top (sc/analyze form)))
+                (str sb))
+              (catch StackOverflowError _ too-deep-to-compile)
+              (catch Throwable e
+                (if (= 'SyntaxError (:class (ex-data e)))
+                  (let [d (ex-data e)]
+                    (syntax-error (:msg d) (when (:lineno d) [(:lineno d) (:offset d) (:end-lineno d) (:end-offset d)])))
+                  (str "SystemError: pyi's symtable: " (str/replace (str (.getMessage e)) #"\n" " "))))))))))
+
+(defn main-answer
+  "The main module's answer (bin/pyi run): the reader's warnings of TEXT-OF's reading, then its answer (queue 228);
+  READ gives the dump, ANSWER the answer of its forms"
+  [read answer]
+  (with-reader-warnings (fn [_] (answer (read)))))
+
+(defn compile-source
+  "go.arbace.py's compiler (SetCompiler): MODE exec, eval or single; FILE names the source in messages only"
+  [mode file source]
+  ;; queue 535: pyi's Lib patches (arbace.python.libpatch) compile a patched text, kept under the key of the source as given
+  ;; (the runtime's own lookup of this cache, go/arbace/py's aot.go, keys the text it has; libpatch.ae is in the digest);
+  ;; the patches' control (PYI_LIB_PATCHES=0) of a patched source is not kept
+  (let [key (sha256 (str mode "\u0000" @compiler-digest "\u0000" source))
+        ;; py-os-1124: the runtime's optimization level (-O, -OO, PYTHONOPTIMIZE, compile()'s optimize) as the mode's +opt1
+        ;; or +opt2, the compiler's *optimize* (the key above keeps the whole mode)
+        opt (if-let [[_ n] (re-find #"\+opt([12])" mode)] (Long/parseLong n) 0)
+        ;; the inherited future features (+futA annotations, +futB barry_as_FLUFL; py-os-1124)
+        fut (cond-> #{} (str/includes? mode "+futA") (conj "annotations") (str/includes? mode "+futB") (conj "barry_as_FLUFL"))
+        mode (str/replace mode #"\+opt[12]|\+fut[AB]" "")
+        unpatched? ((requiring-resolve 'arbace.python.libpatch/withheld?) mode file source)
+        source ((requiring-resolve 'arbace.python.libpatch/patch) mode file source)
+        cf (File. (str work "/ir-cache/" (subs key 0 2) "/" key))]
+    (if (and (not unpatched?) (.exists cf))
+      (slurp cf)
+      (let [r (try (cond
+                     (or (str/starts-with? mode "ast:") (str/starts-with? mode "tokenize:") (= mode "source-error"))
+                     (native-answer mode file source)
+                     (str/starts-with? mode "symtable:") (symtable-answer (subs mode 9) source)
+                     :else (with-bindings {#'pc/*optimize* opt
+                                           (requiring-resolve 'arbace.python.scope/*inherited-features*) fut
+                                           (requiring-resolve 'arbace.repr.python.native/*barry*) (contains? fut "barry_as_FLUFL")}
+                             (compile-uncached mode source)))
+                   (catch StackOverflowError _ too-deep-to-parse))]
+        (when (and (not unpatched?)
+                   (or (str/starts-with? r "{") (str/starts-with? r "AST:") (str/starts-with? r "TOK:") (= r "incomplete")
+                       (str/starts-with? r "SyntaxError: ") (str/starts-with? r "\u0001")))
+          (.mkdirs (.getParentFile cf))
+          (let [tmp (File. (str (.getPath cf) ".tmp" (swap! counter inc)))]
+            (spit tmp r)
+            (.renameTo tmp cf)))
+        r))))
+
+(defn require-runtime!
+  "Requires the runtime go.arbace.py: the executable's compiled copy (goi's table lists it since W2's re-seed), or, when
+  bin/pyi found the checkout's go/arbace/py (or the libm port it imports) other than the executable's
+  (ARBACE_GOI_FROM_SOURCE, bin/pyi's runtime_from_source; the user's DECISION of 2026-11-17, Mac task 317), the
+  checkout's interpreted by goi (arbace.go.repl/require-source!), its imports among those paths too"
+  []
+  (when (System/getenv "ARBACE_GOI_FROM_SOURCE")
+    (when ((requiring-resolve 'arbace.go.repl/from-source?) "arbace/py")
+      ((requiring-resolve 'arbace.go.repl/require-source!) "arbace/py")))
+  (require 'go.arbace.py))
+
+(defn- runtime-fn [sym]
+  (require-runtime!)
+  (or (resolve (symbol "go.arbace.py" (name sym))) (throw (ex-info (str "no go.arbace.py/" sym) {}))))
+
+(defn- panic-text
+  "A throwable as the runtime's SystemErrors name it (go.arbace.py/SetPanicText): its class and message, then each cause's"
+  [^Throwable e]
+  (str/join "; caused by "
+            (for [^Throwable c (take 4 (take-while some? (iterate #(.getCause ^Throwable %) e)))]
+              (str (.getName (class c)) (when-let [m (.getMessage c)] (str ": " m))))))
+
+(defn install!
+  "Before RunModule or Repl: the compiler, sys.argv (ARGV) and sys.path (PATH)"
+  [argv path]
+  ((runtime-fn 'SetCompiler) (fn [mode file source] (compile-source mode file source)))
+  ;; a built-in module whose Go package is loaded on its first import (pyexpat: go.arbace.pyexpat over go.arbace.expat,
+  ;; queue 202e), so a run that never imports it does not load expat's forms
+  ((runtime-fn 'SetPackageLoader) (fn [ns] (require (symbol ns))))
+  ;; a Go panic's value named in the runtime's SystemErrors (py-eval-1122): an exception of the host's code under one of
+  ;; these callbacks is a throwable, which %v printed as its struct and stack of PCs; by its class and message (and its
+  ;; cause's), "" for any other value (%v). Resolved, not runtime-fn: a runtime compiled before SetPanicText has none
+  (when-let [f (resolve 'go.arbace.py/SetPanicText)]
+    (f (fn [p] (if (instance? Throwable p) (panic-text p) ""))))
+  ((runtime-fn 'Configure) (str/join "\u0000" argv) (str/join "\u0000" path)))
+
+(defn repl
+  "The REPL on the standard streams (go.arbace.py/Repl); sys.path is ['' LIB SITE...]"
+  [lib & [site]]
+  (install! [""] (concat (cond-> [""] lib (conj lib)) site))
+  ((runtime-fn 'Repl)))

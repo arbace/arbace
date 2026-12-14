@@ -1,0 +1,32 @@
+;; By hand, never in a gate (doc/mlir/LIT.md, "23.1.7 against the pin"): arbace.mlir.lit.tools/tool-split-file against the host's split-file
+;; (LLVM 23.1.7) on the cases test/mlir/lit-ref/host-diff.sh writes: the output tree, the status and the messages equal.
+(require '[arbace.mlir.lit.tools :as tools] '[arbace.mlir.lit.shell :as sh] '[arbace.string :as str])
+(import '(java.io File))
+(def base (System/getenv "LIT_DIFF_DIR"))
+(defn rm-rf [^File f] (when (.exists f) (when (.isDirectory f) (doseq [c (.listFiles f)] (rm-rf c))) (.delete f)))
+(defn tree [^String d]
+  (let [root (File. d)]
+    (if-not (.exists root) "<none>"
+      (let [acc (atom [])]
+        ((fn walk [^File f] (if (.isDirectory f) (doseq [c (sort-by #(.getName ^File %) (.listFiles f))] (walk c))
+                              (swap! acc conj (str (subs (.getPath f) (inc (count d))) "=" (pr-str (sh/->str (sh/read-file (.getPath f))))))))
+         root)
+        (str/join ";" @acc)))))
+(defn host [args cwd]
+  (let [pb (ProcessBuilder. ^java.util.List (into [(str (or (System/getenv "LLVM_BIN") "/usr/lib/llvm23/bin") "/split-file")] args))]
+    (.directory pb (File. ^String cwd))
+    (let [p (.start pb) err (slurp (.getErrorStream p)) _ (slurp (.getInputStream p)) rc (.waitFor p)]
+      [rc err])))
+(doseq [c (sort (map #(subs % 0 (- (count %) 3)) (filter #(.endsWith ^String % ".in") (.list (File. base)))))
+        flags [[] ["--no-leading-lines"] ["--leading-lines"]]]
+  (let [in (str base "/" c ".in") oh (str base "/out-host") oa (str base "/out-arb")]
+    (rm-rf (File. oh)) (rm-rf (File. oa))
+    (let [[hrc herr] (host (concat flags [in oh]) base)
+          r (try (tools/tool-split-file {:cwd base :env {} :stdin sh/empty-bytes} (concat ["split-file"] flags [in oa]))
+                 (catch Throwable e {:exit -1 :stderr (sh/utf8 (str "THREW " (ex-message e)))}))
+          arc (:exit r) aerr (sh/->str (:stderr r))
+          norm (fn [s d] (str/replace s d "OUT"))
+          ht (tree oh) at (tree oa)
+          same (and (= (if (zero? hrc) 0 1) (if (zero? arc) 0 1)) (= ht at) (= (norm herr oh) (norm aerr oa)))]
+      (println (if same "same" "DIFF") c flags)
+      (when-not same (println "   host" hrc (pr-str (norm herr oh)) ht) (println "   arb " arc (pr-str (norm aerr oa)) at)))))

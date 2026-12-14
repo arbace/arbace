@@ -1,0 +1,939 @@
+#!/bin/bash
+# Run Clojure's upstream test suite against a Clojure, by default the frozen baseline clojure/
+# on the JVM (CLOJURE_SRC; extracted from the freeze tag into .tmp/frozen/, bin/lib/tools.bash),
+# or against Arbace's Go build (CLOJURE_TESTS_GO), and compare the outcome with the recorded
+# reference, test/baseline-results.edn (the Go build's: test/arbace-go-results.edn). Writes
+# only under .tmp/clojure-tests/.
+#
+# Usage: bin/clojure-tests [-j JOBS] [--no-generative|--generative] [--only FILE] [NAMESPACE...]
+#        bin/clojure-tests --aot [--essential | --list FILE] [-j JOBS] [--no-generative|--generative] [--only FILE] [NAMESPACE...]
+#        bin/clojure-tests --java-fixtures verify|update|OUT
+#        bin/clojure-tests --divergences [RESULTS]
+#        bin/clojure-tests --jdk-extra-build   (round 53 (1): the eval level's test executable with java.xml, below)
+#        bin/clojure-tests --jdk-extra-plan [--essential | --list FILE]   (D343-2: --aot's java.xml selection, a dry run)
+#   -j JOBS          parallel test processes (default: number of CPUs)
+#   --no-generative  skip the test.generative phase (upstream's `ant test-generative`)
+#   --generative     run it (the default, with CLOJURE_TESTS_GO too)
+#   NAMESPACE...     run only these test namespaces (the totals then cover only them)
+#   --only FILE      the same for the namespaces listed in FILE, one a line (blank and # lines ignored;
+#                    the ids of the committed record, test/arbace-go-results.edn's :namespaces; GT8.4's
+#                    rotation): a partial run, judged only on what ran: no namespace of the reference is
+#                    reported "not listed", no test.generative; the control (test/clojure/controls.edn,
+#                    subject clojure.test-clojure.macros) is judged when its subject is listed, else
+#                    "not judged, ... not run" (left, not a failure); with --aot --essential the control
+#                    stays strict. Failure lines: "  NAMESPACE - why" under "REGRESSIONS against"
+#                    (without them, a namespace of the reference that the listing does not
+#                    find, and that it does not skip, is a regression: "not listed")
+#   --divergences [RESULTS]  the suite's results RESULTS (a run's RUN/results.edn; default the
+#                    reference, test/arbace-go-results.edn) judged per test against the Clojure
+#                    levels' classes (test/clojure/divergences*.edn; doc/FULL-SUPPORT-SURVEY.md, REAP1,
+#                    RPS3): every test, spec or namespace that does not pass or does not run in a
+#                    class, by design or deferred (test/reap/main.ae, bin/reap's), or the exit status 1;
+#                    no run, seconds
+#   --aot            Clojure's AOT level (doc/FULL-SUPPORT-SURVEY.md, REAP3, RPS4 (a)): the suite
+#                    translated as for CLOJURE_TESTS_GO, its namespaces and test libraries
+#                    prepared and compiled by c2j with the runtime's on the gate's test build (every
+#                    embedded namespace prepared first, RPS48 (b): the program's runtime the shipped one's)
+#                    (bin/arbace-go --gate-build's arbace-tests; the runner's compile mode, the
+#                    suite's sources recorded by test/suite_aot_hook.ae), j2g and bin/build-go
+#                    making the program with the suite's Java fixtures (as the test build:
+#                    RUN/aot-build/arbace-aot, cached by the key of what it is made from; j2g's
+#                    whole-program run, about 20 GiB: a heavy command), and each test namespace run
+#                    on it, loaded through its compiled loader (the hook's compiled mode), against
+#                    test/arbace-go-aot-results.edn (CLOJURE_TESTS_RUN defaults to aot; the sources c2j
+#                    does not compile must be its :not-compiled, the namespaces that do not load while
+#                    compiling its :not-loaded, and a source a run loads from source for want of a
+#                    compiled loader is a regression unless it names it in :not-compiled or
+#                    :evaluated); then the
+#                    two levels compared (the runner's levels mode: what passes at one level and
+#                    not at the other, against test/arbace-go-results.edn, and both levels' totals
+#                    against upstream's, test/baseline-results.edn: a finding, RPS16, not a
+#                    regression). CLOJURE_TESTS_AOT_EXES: a directory holding the executables
+#                    (arbace, arbace-tests) to compile and translate with in place of the gate's
+#                    (measurements: tools changed in the checkout are loaded from it)
+#   --aot --essential  the essential gate's subset (REAP8, RPS40 (b)): the namespaces of
+#                    test/clojure/essential-aot.txt compiled alone (with their test libraries and the
+#                    runtime's namespaces they load) into their own program (CLOJURE_TESTS_RUN
+#                    defaults to aot-essential, cached by its key as --aot's), each run on it against
+#                    the same reference, less the subset's own skipped tests
+#                    (test/clojure/essential-aot-skipped.edn: transducers' seq-and-transducer,
+#                    RPS74 (b)); no test.generative, no levels compared; its work module and j2g
+#                    tree removed after the build (RPS77 (b))
+#   --aot --list FILE  a part of the suite (FILE's namespaces, one a line) compiled alone as --essential's
+#                    subset, against the whole AOT reference (CLOJURE_TESTS_RUN defaults to aot-list): the record
+#                    of a change that touches those namespaces alone
+#   --java-fixtures OUT  only convert the suite's Java fixtures (test/java), renamed as for
+#                    the Go build, into Java forms under OUT with repr/java (bin/repr-java, on
+#                    javac's tool executable, its only host since JN6; run CLOJURE_TESTS_RUN,
+#                    default java-fixtures; javac's class path CLOJURE_SRC, default the
+#                    runtime's declarations, bin/repr-java declarations; no JVM): the forms
+#                    committed in test/java-fixtures/forms
+#                    (test/java-fixtures/README.md), which bin/arbace-go --build-tests
+#                    translates into the Go build's test executable. Each file's first line
+#                    names its source as clojure/clojure's path, not the scratch copy's, so
+#                    that the output does not depend on where it was made
+#   --java-fixtures verify  the same into RUN/fixtures/forms, with the provenance
+#                    (RUN/fixtures/provenance.edn: clojure/clojure's commit, the platform javac
+#                    on Arbace attributes the sources against by its pin, the converters'
+#                    versions and repr/java's host,
+#                    the counts),
+#                    compared byte for byte with test/java-fixtures (diff -r, README.md
+#                    aside; RUN/fixtures.diff; the provenance's host, the tool that wrote it,
+#                    reported, not compared: bin/lib/repr-java/host.bash's repr_java_provenance_same):
+#                    the committed forms are the conversion's output (bin/gate --full)
+#   --java-fixtures update  the same, then test/java-fixtures/forms and provenance.edn
+#                    replaced by them: after a change to what the conversion reads (repr/java,
+#                    repr/clojure, the suite's revision, the classes the fixtures name), commit them with it
+# Environment:
+#   CLOJURE_SRC             class path of the Clojure under test: its Java classes and .clj
+#                           sources (default: .tmp/frozen, whose clojure/ is the baseline)
+#   CLOJURE_TESTS_RUN       name of the run, its files go to .tmp/clojure-tests/RUN
+#                           (default: baseline)
+#   CLOJURE_TESTS_EXPECTED  the reference results (default: test/baseline-results.edn, the
+#                           frozen baseline's, with spec stubbed out; with CLOJURE_TESTS_GO
+#                           test/arbace-go-results.edn)
+#   CLOJURE_TESTS_GO_EXTRA  (round 53 (1)) the test executable with java.xml (--jdk-extra-build's) that runs
+#                           test/clojure/jdk-extra/namespaces.txt's namespaces at the eval level; --aot's program takes
+#                           java.xml itself (test/clojure/jdk-extra/java-xml.edn, by bin/java-project on javac's tool,
+#                           REPR_JAVA_EXE) when it compiles one of them; CLOJURE_TESTS_JDK_EXTRA=0: neither
+#   CLOJURE_TESTS_GEN_MSEC  test.generative run time in ms (default 60000, as upstream)
+#   CLOJURE_TESTS_TIMEOUT   per-process timeout in seconds (default 900); the reference's
+#                           :timeouts {ns seconds} gives single namespaces their own (the Go
+#                           build's: a namespace slower there than the default allows)
+#   CLOJURE_TESTS_GO        the Go build (B1a, doc/go/EVAL-NOTES.md, "Phase 2C"): the command that
+#                           runs it, e.g. target/arbace-go/amd64/arbace-tests or
+#                           "qemu-aarch64 target/arbace-go/arm64/arbace-tests". Rename mode: the
+#                           Clojure under test is Arbace's, renamed clojure.* -> arbace.*
+#                           (doc/VENDOR-NOTES.md); the suite, its test libraries, the runner and
+#                           the names used here are translated alike by repr/clojure (doc/REPR-CLOJURE.md;
+#                           bin/repr-clojure read --in-place --keep-ext) into RUN/suite and .tmp/clojure-tests/lib-arbace/
+#                           (the test namespaces keep their names, so the reference applies). The
+#                           test namespaces (step 5) and test.generative (step 6) run on it, each
+#                           in its own process, the renamed suite and test libraries on ARBACE_PATH;
+#                           repr/clojure, the listing and the report run on the tools' host, the Go
+#                           executable of bin/lib/host.bash (ARBACE_HOST_EXE, else stage 0): no
+#                           JVM at all. Steps 3 and 4 are skipped: the Go build loads no class
+#                           files, so the AOT fixtures load from source, and the Java fixtures
+#                           (test/java) are translated into the executable: it must be the test
+#                           build, bin/arbace-go --build-tests's target/arbace-go/<arch>/arbace-tests
+#                           (checked); the reference is test/arbace-go-results.edn (the default
+#                           CLOJURE_TESTS_EXPECTED; CLOJURE_TESTS_RUN defaults to go). Each
+#                           process loads every test namespace first, as upstream does: about
+#                           a minute; GOGC defaults to 400 for them (half the CPU time of the
+#                           default 100, about 650 MB resident each instead of 300)
+# (Until standalone S4 the renamed suite also ran on Arbace's JVM stages, CLOJURE_TESTS_RENAME
+# and CLOJURE_TESTS_PRECOMPILED with CLOJURE_SRC=target/stageN, against test/arbace-results.edn;
+# the JVM Arbace left main with S4, and with it those runs.)
+#
+# Steps, mirroring upstream's build.xml and pom.xml at the pinned revision:
+#   1. fetch     clojure/clojure at $rev into RUN/clojure (only test/ and src/script/ are used)
+#   2. deps      the pure-Clojure test libraries from Maven Central, checked by SHA-1
+#   3. build     (the baseline) AOT-compile the Clojure namespaces of the Clojure under test with direct linking
+#                into RUN/classes (ant compile-clojure). Needed: AOT test fixtures compiled with
+#                direct linking call clojure.core's fn classes, which must exist as class files.
+#   4. fixtures  (the baseline) javac test/java and AOT-compile the fixture namespaces into
+#                RUN/clojure/target/test-classes (ant compile-tests)
+#   5. test      each test namespace in its own process (ant test-example), in parallel: each
+#                requires all test namespaces first, as upstream's single JVM does, then runs
+#                the tests of its namespace
+#   6. gen       the test.generative specs (ant test-generative)
+#   7. report    per-namespace counts and totals; regressions against the reference; the
+#                negative controls (GTS81 (a), test/clojure/controls.edn, CLOJURE_TESTS_CONTROLS): a
+#                namespace's result judged by the same regressions against another's expected result,
+#                which must find it worse; one that passes, or has no expected reference, fails (the
+#                control differs by its test count, 10 against 9: it catches a report that passes
+#                everything, not one that ignores failures and errors, review 001, finding 7)
+# Results: RUN/results.edn (same shape as the reference), logs in RUN/out/.
+# Exit status: 0 when nothing regressed, 1 otherwise.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+. "$root/bin/lib/java26.bash" # the JDK: ARBACE_FROZEN_JAVA_HOME, the baseline's alone (below, after the modes)
+. "$root/bin/lib/gate-cache.bash" # arbace_gate_cache: --aot's default executables, ARBACE_GATE_EXES/KEY20
+. "$root/bin/lib/program.bash" # --aot's j2g and build-go calls, as --build-program's (RPS97 (b))
+. "$root/bin/lib/cover.bash" # ARBACE_COVER_DIR: the cover build, a GOCOVERDIR per namespace (GT8.3)
+base=$root/.tmp/clojure-tests
+# Round 53 (1) (the user, 2026-11-17: java.xml stays out of the shipped world): the suite's XML namespaces
+# (test/clojure/jdk-extra/namespaces.txt) take java.xml per program through bin/java-project's :jdk-extra
+# (doc/go/BUILD.md, "A JDK module as the program's world extension"): the plan test/clojure/jdk-extra/java-xml.edn,
+# read by bin/java-project read on javac's tool (REPR_JAVA_EXE) into .tmp/clojure-tests/jdk-extra/java-project (each
+# step cached by its key), its forms, resources and outside.args (the variants) added to j2g's arguments of the
+# suite's programs: --aot's (aot_build) and the eval level's extended test executable (--jdk-extra-build). Neither
+# bin/arbace-go, bin/lib nor the test build changes: gate_key does not move. CLOJURE_TESTS_JDK_EXTRA=0: none;
+# CLOJURE_TESTS_JDK_EXTRA_CHUNK: java-project's --chunk (default 20: each read process under 0.85 GiB, measured)
+# CLOJURE_TESTS_GO_EXTRA made absolute: each namespace's process runs in the suite's directory (a relative path there ran nothing:
+# exit 127, the --full step suite-go-xml's own path)
+case ${CLOJURE_TESTS_GO_EXTRA:-} in ''|/*) ;; *) CLOJURE_TESTS_GO_EXTRA=$root/$CLOJURE_TESTS_GO_EXTRA; export CLOJURE_TESTS_GO_EXTRA ;; esac
+jx_plan=$root/test/clojure/jdk-extra/java-xml.edn
+jx_nss=$root/test/clojure/jdk-extra/namespaces.txt
+jx_work=$base/jdk-extra/java-project
+jx_args=() jx_digest=
+# D343-1 (a) (queue 343, H1; the user, 2026-11-18): j2g's edges for the suite's java.xml, jdk/edge.edn and javac's
+# tool world's jdk/javac/edge.edn, as javac's tool build passes them (bin/javac-vendor). The 246's headers, members and
+# code name classes outside the set and the shipped world (javax.xml.XMLConstants, SAXTransformerFactory,
+# CharConversionException, PrimeNumberSequenceGenerator, ...: 61 in the headers and members alone), every one of them in
+# javac's edge; without it j2g refuses the classes naming them (J2G-SPEC §4.1, JCS69 (b)): 80 of the SAX part's 221 by
+# bin/j2g --analyze-only, SAXParserFactoryImpl, AbstractSAXParser, XMLEntityManager and JdkXmlUtils among them; with it 0
+jx_edges=(--edge "$root/jdk/edge.edn" --edge "$root/jdk/javac/edge.edn")
+# jx_wanted FILE: one of namespaces.txt's namespaces is in FILE (a list a line), and CLOJURE_TESTS_JDK_EXTRA is not 0
+jx_wanted() {
+  [ "${CLOJURE_TESTS_JDK_EXTRA:-1}" != 0 ] || return 1
+  grep -v '^#' "$jx_nss" | grep . | grep -qFx -f - "$1"
+}
+# jdk_extra_read: the plan read (bin/java-project read --no-classes), then jx_args (j2g's arguments, as
+# bin/arbace-go --build-program gives a program's :java ones, and jx_edges) and jx_digest (what they are: the forms,
+# the resources, outside.args' text, the edges' bytes)
+jdk_extra_read() {
+  local d
+  mkdir -p "$base/jdk-extra"
+  echo "== bin/java-project read $jx_plan $jx_work --no-classes --chunk ${CLOJURE_TESTS_JDK_EXTRA_CHUNK:-20}"
+  "$root/bin/java-project" read "$jx_plan" "$jx_work" --no-classes --chunk "${CLOJURE_TESTS_JDK_EXTRA_CHUNK:-20}" \
+    > "$base/jdk-extra/java-project.log" 2>&1 \
+    || { tail -20 "$base/jdk-extra/java-project.log"; echo "clojure-tests: java.xml (:jdk-extra) not read ($base/jdk-extra/java-project.log)" >&2; return 1; }
+  grep '^  ' "$base/jdk-extra/java-project.log" || true
+  jx_args=(--java-namespaces "$jx_work/forms.all")
+  for d in $(cd "$jx_work/resources.jars" && ls -d */ 2>&1 | tr -d / | LC_ALL=C sort); do
+    [ -d "$jx_work/resources.jars/$d" ] && jx_args+=(--resources "$jx_work/resources.jars/$d")
+  done
+  if [ -s "$jx_work/outside.args" ]; then mapfile -t -O "${#jx_args[@]}" jx_args < "$jx_work/outside.args"; fi
+  jx_args+=("${jx_edges[@]}" --input "$jx_work/forms.all")
+  jx_digest=$( { (cd "$jx_work" && find forms.all resources.jars -type f | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
+                 cat "$jx_work/outside.args"; sha256sum "$root/jdk/edge.edn" "$root/jdk/javac/edge.edn"; } | sha256sum | cut -c1-64)
+}
+# --jdk-extra-build: the eval level's extended test executable, the test build's program (the suite's Java
+# fixtures and the gate's compiled namespaces, test/java-fixtures/forms and ARBACE_GATE_EXES/KEY20/amd64/aot, as
+# bin/arbace-go --build-tests translates them) with java.xml (:jdk-extra), by j2g on the gate's executable and
+# bin/build-go: .tmp/clojure-tests/jdk-extra/eval-build/arbace-tests-extra, cached by key, printed. A heavy
+# command (j2g's whole-program run). CLOJURE_TESTS_GO_EXTRA=THAT runs namespaces.txt's namespaces at the eval
+# level on it (each namespace its own process), the others on CLOJURE_TESTS_GO
+# jdk_extra_build EXES: that executable (jx_exe), from EXES (arbace, aot/ and aot.key: the gate's build), after
+# jdk_extra_read; cached in .tmp/clojure-tests/jdk-extra/eval-build by its key
+jdk_extra_build() {
+  local exes=$1 eb=$base/jdk-extra/eval-build key
+  mkdir -p "$eb"
+  key=$( { sha256sum < "$exes/arbace"; cat "$exes/aot.key"; echo "$jx_digest"
+           (cd "$root" && find test/java-fixtures/forms -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+            sha256sum bin/clojure-tests bin/lib/program.bash; bin/arbace-go --gate-key); } | sha256sum | cut -c1-64)
+  jx_exe=$eb/arbace-tests-extra
+  if [ -x "$jx_exe" ] && [ "$(cat "$eb/key" 2>&1)" = "$key" ]; then
+    echo "clojure-tests --jdk-extra-build: the cached executable (key ${key:0:12}): $jx_exe"; return 0
+  fi
+  rm -rf "$eb/key" "$jx_exe" "$eb/j2g" "$eb/work"
+  echo "== bin/j2g --program --input test/java-fixtures/forms --input $exes/aot ${jx_args[*]} (on $exes/arbace)"
+  program_j2g "$exes/arbace" "$eb/j2g.log" "$eb/j2g" --input "$root/test/java-fixtures/forms" --input "$exes/aot" "${jx_args[@]}" \
+    || { tail -20 "$eb/j2g.log"; echo "clojure-tests --jdk-extra-build: j2g failed ($eb/j2g.log)" >&2; return 1; }
+  grep '^j2g: .*classes analyzed\|^j2g: error' "$eb/j2g.log" | head -20 || true
+  program_build_go "$exes/arbace" amd64 "$eb/work" "$jx_exe" "$eb/build.log" "$eb/j2g/prog" \
+    || { grep -v '^==' "$eb/build.log" | tail -20; echo "clojure-tests --jdk-extra-build: the build failed ($eb/build.log)" >&2; return 1; }
+  rm -rf "$eb/work" "$eb/j2g"
+  echo "$key" > "$eb/key"
+  echo "clojure-tests --jdk-extra-build: $jx_exe ($(stat -c %s "$jx_exe") bytes)"
+}
+# jx_compile_list ESS OUT: what --aot compiles, as far as java.xml is concerned, into OUT: the essential list ESS's
+# namespaces, or with none (the whole suite) namespaces.txt's own, which the whole suite holds
+jx_compile_list() {
+  if [ -n "$1" ]; then grep -v '^#' "$1" | grep . > "$2" || true; else grep -v '^#' "$jx_nss" | grep . > "$2" || true; fi
+}
+# D343-2 (a) (queue 343, H2; the user, 2026-11-18): --aot compiles the suite on the extended test executable when
+# it compiles a namespace of namespaces.txt (jx_wanted), else on the test build: the compile analyzes reflect's
+# invoke-checks-accessibility, whose javax.xml.stream.XMLInputFactory the test build's world lacks (a syntax error,
+# ClassNotFoundException, on the shipped world; SAXParserFactory resolves there as a cut class)
+if [ "${1:-}" = --jdk-extra-build ]; then
+  exes=${CLOJURE_TESTS_AOT_EXES:-}
+  eb=$base/jdk-extra/eval-build
+  mkdir -p "$eb"
+  if [ -z "$exes" ]; then
+    (cd "$root" && bin/arbace-go --gate-build) > "$eb/gate-build.log" 2>&1 \
+      || { tail -20 "$eb/gate-build.log"; echo "clojure-tests --jdk-extra-build: bin/arbace-go --gate-build failed" >&2; exit 1; }
+    exes=$(arbace_gate_cache "$root")/amd64
+  fi
+  program_aot_current "$exes/aot" \
+    || { echo "clojure-tests --jdk-extra-build: $exes/aot is not the checkout's compiled namespaces" >&2; exit 1; }
+  jdk_extra_read || exit 1
+  jdk_extra_build "$exes" || exit 1
+  exit 0
+fi
+# --jdk-extra-plan [--essential | --list FILE]: a dry run of --aot's java.xml selection (no read, no build): whether
+# the program takes java.xml, the executable that compiles the suite, and the edges j2g gets (jx_wanted,
+# jx_compile_list and jx_edges, as aot_build uses them); --list FILE: FILE's namespaces as the compiled ones
+if [ "${1:-}" = --jdk-extra-plan ]; then
+  pl=
+  case ${2:-} in
+    --essential) ess=$root/test/clojure/essential-aot.txt ;;
+    --list) pl=${3:-}
+            [ -n "$pl" ] || { echo "usage: bin/clojure-tests --jdk-extra-plan [--essential | --list FILE]" >&2; exit 2; }
+            [ -f "$pl" ] || { echo "clojure-tests --jdk-extra-plan: no list $pl" >&2; exit 2; } ;;
+    "") ess= ;;
+    *) echo "usage: bin/clojure-tests --jdk-extra-plan [--essential | --list FILE]" >&2; exit 2 ;;
+  esac
+  mkdir -p "$base/jdk-extra"
+  l=$base/jdk-extra/plan-nss.txt
+  if [ -n "$pl" ]; then cp "$pl" "$l"; else jx_compile_list "${ess:-}" "$l"; fi
+  if jx_wanted "$l"; then
+    echo "java.xml: read ($(grep -v '^#' "$jx_nss" | grep . | grep -Fx -f - "$l" | tr '\n' ' ')compiled)"
+    echo "compile host: the extended test executable ($base/jdk-extra/eval-build/arbace-tests-extra)"
+    echo "j2g edges: ${jx_edges[*]}"
+  else
+    echo "java.xml: none"
+    echo "compile host: the test build (CLOJURE_TESTS_AOT_EXES/arbace-tests)"
+  fi
+  exit 0
+fi
+if [ "${1:-}" = --divergences ]; then
+  . "$root/bin/lib/tools.bash"
+  results=${2:-$root/test/arbace-go-results.edn}
+  case $results in /*) ;; *) results=$PWD/$results ;; esac
+  REAP_ROOT=$root arbace_tool -p "$root/test" -m reap.main --suite "$results"
+  exit $?
+fi
+java_fixtures= fixtures_mode=
+if [ "${1:-}" = --java-fixtures ]; then
+  java_fixtures=${2:?usage: bin/clojure-tests --java-fixtures verify|update|OUT}
+  case $java_fixtures in
+    verify|update) fixtures_mode=$java_fixtures java_fixtures= ;;
+    /*) ;;
+    *) java_fixtures=$PWD/$java_fixtures ;;
+  esac
+  . "$root/bin/lib/repr-java/host.bash"
+  : "${CLOJURE_TESTS_RUN:=java-fixtures}"
+  # javac's class path for the runtime the fixtures name (arbace.lang.IFn): the checkout's runtime
+  # declarations compiled by javac on Arbace (bin/repr-java declarations; the survey's JFS6, JFS27;
+  # until JN6, with REPR_JAVA_HOST=jvm, the frozen jar)
+  if [ -z "${CLOJURE_SRC:-}" ]; then
+    CLOJURE_SRC=$("$root/bin/repr-java" declarations "$base/${CLOJURE_TESTS_RUN}/declarations") || exit 1
+  fi
+  unset CLOJURE_TESTS_GO
+  set --
+fi
+# --aot: the compiled suite's program is the Go build under test (built in step 3)
+aot=
+if [ "${1:-}" = --aot ]; then
+  aot=1; shift
+  # --essential: REAP8's subset (RPS40 (b)), its own run and program
+  ess_list=
+  if [ "${1:-}" = --essential ]; then ess_list=$root/test/clojure/essential-aot.txt; shift; : "${CLOJURE_TESTS_RUN:=aot-essential}"; fi
+  # --list FILE (clj-1123, 2026-11-23): a part of the suite, its namespaces one a line, compiled alone as --essential's
+  # subset is (its own program, cached by key), against the whole AOT reference (no overlay of skipped tests, no strict
+  # controls): the record of a change that touches those namespaces alone, without the whole suite's compile
+  if [ "${1:-}" = --list ]; then
+    [ -f "${2:-}" ] || { echo "clojure-tests --aot --list FILE: no such file: ${2:-}" >&2; exit 2; }
+    ess_list=$(cd "$(dirname "$2")" && pwd)/$(basename "$2") ess_part=1; shift 2; : "${CLOJURE_TESTS_RUN:=aot-list}"
+  fi
+  : "${CLOJURE_TESTS_RUN:=aot}" "${CLOJURE_TESTS_EXPECTED:=$root/test/arbace-go-aot-results.edn}"
+  CLOJURE_TESTS_GO=$base/$CLOJURE_TESTS_RUN/aot-build/arbace-aot
+  CLOJURE_TESTS_AOT=$root/test/suite_aot_hook.ae
+  export CLOJURE_TESTS_AOT CLOJURE_TESTS_EXPECTED
+fi
+# GT8.3, GTS206 (a) (doc/GATE-SURVEY.md; bin/lib/cover.bash, bin/cover): under ARBACE_COVER_DIR each test
+# namespace's process runs with its GOCOVERDIR, ARBACE_COVER_DIR/clojure/NS (--aot: clojure-aot/NS); the
+# eval level on the cover build's test executable (cover_exe arbace-tests, whatever CLOJURE_TESTS_GO names),
+# --aot's program built with the cover flags (cover_go_flags; its key and its run, aot-cover, apart); the
+# listing, the report and test.generative are no test's and run without a GOCOVERDIR; the run CLOJURE_TESTS_RUN
+# defaults to cover (aot-cover, aot-essential-cover)
+cover_tool=${CLOJURE_TESTS_COVER_TOOL:-clojure}
+if [ -n "${ARBACE_COVER_DIR:-}" ] && [ "${1:-}" != --run-one ]; then
+  if [ -n "$aot" ]; then
+    cover_tool=clojure-aot
+    CLOJURE_TESTS_RUN=$CLOJURE_TESTS_RUN-cover; CLOJURE_TESTS_GO=$base/$CLOJURE_TESTS_RUN/aot-build/arbace-aot
+  elif [ -z "$java_fixtures$fixtures_mode" ]; then
+    CLOJURE_TESTS_GO=$(cover_exe "$root" arbace-tests) || exit 1
+    : "${CLOJURE_TESTS_RUN:=cover}"
+  fi
+  CLOJURE_TESTS_COVER_TOOL=$cover_tool; export CLOJURE_TESTS_COVER_TOOL
+  echo "clojure-tests: coverage into $ARBACE_COVER_DIR/$cover_tool (${CLOJURE_TESTS_GO:-})" >&2
+fi
+# ess_filter FILE: with --aot --essential, FILE's namespaces (a list in the suite's order) cut to
+# test/clojure/essential-aot.txt's, each of which must be there
+ess_filter() {
+  [ -n "${ess_list:-}" ] || return 0
+  grep -v '^#' "$ess_list" | grep . > "$1.ess"
+  grep -Fx -f "$1.ess" "$1" > "$1.cut" || true
+  [ "$(wc -l < "$1.cut")" = "$(wc -l < "$1.ess")" ] \
+    || { echo "clojure-tests --aot --essential: $(basename "$ess_list") names namespaces the suite does not run: $(grep -Fxv -f "$1.cut" "$1.ess" | tr '\n' ' ')" >&2; return 1; }
+  mv "$1.cut" "$1"; rm -f "$1.ess"
+}
+# rename mode (the Clojure under test is Arbace's): the Go build and the Java fixtures
+rename=
+go_exe=${CLOJURE_TESTS_GO:-}
+if [ -n "$go_exe" ]; then
+  : "${CLOJURE_TESTS_RUN:=go}" "${CLOJURE_TESTS_EXPECTED:=$root/test/arbace-go-results.edn}"
+  export CLOJURE_TESTS_GO
+fi
+[ -n "$go_exe$java_fixtures$fixtures_mode" ] && rename=arbace
+# The JDK (Java 26, bin/lib/java26.bash) for the baseline alone, the frozen clojure/ on the JVM (java, javac: steps 3-7);
+# the Go modes (CLOJURE_TESTS_GO, --aot, --jdk-extra-build) and --java-fixtures (repr/java on javac's tool) start no JVM and
+# no JDK tool, --divergences and --jdk-extra-plan neither (2026-11-30: until then every mode but --jdk-extra-plan and --run-one
+# checked it, java -version, since 2026-11-02). --run-one neither: its parent checked the JDK and exported its PATH and
+# ARBACE_FROZEN_JAVA_HOME, and a check in each of the -j processes started at once failed once: n-all4's essential gate,
+# 2026-11-19, clojure.test-clojure.api's process ended at the check's "is Java unknown", the namespace no result
+if [ -z "$rename" ] && [ "${1:-}" != --run-one ]; then arbace_use_java26 || exit 1; fi
+run=${CLOJURE_TESTS_RUN:-baseline}
+work=$base/$run
+src=$work/clojure
+suite=$src
+[ -n "$rename" ] && suite=$work/suite
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+. "$root/bin/lib/limit.bash" # limited: CPU-time limits with a wall cap (GT6)
+# repr_clojure ARGS... (bin/repr-clojure read ARGS...), on the tools' host
+repr_clojure() { arbace_tool "${repr_clojure_sources[@]}" -m arbace.repr.clojure read "$@"; }
+# Translate a tree in place for the Clojure under test: the suite's and libraries' files keep
+# their names (.clj, .cljc, .java), as the reference results name them
+repr_clojure_tree() { repr_clojure -q --in-place --keep-ext "$1"; }
+# Translate standard input (clojure.* -> arbace.*) in rename mode.
+rn() { if [ -n "$rename" ]; then repr_clojure --stdin; else cat; fi; }
+rev=98d735fab02f337cee654cb0629bddc09883a75a
+runner=$root/test/run_clojure_tests.clj
+[ -n "$rename" ] && runner=$work/run_clojure_tests.clj
+expected=${CLOJURE_TESTS_EXPECTED:-$root/test/baseline-results.edn}
+clojure_src=${CLOJURE_SRC:-}
+if [ -z "$clojure_src" ] && [ -z "$go_exe" ]; then clojure_src=$(frozen_clojure); fi
+gen_msec=${CLOJURE_TESTS_GEN_MSEC:-60000}
+timeout_s=${CLOJURE_TESTS_TIMEOUT:-900}
+
+# Test-scoped dependencies of upstream's pom.xml (mvn dependency:tree -Dscope=test), minus:
+# spec.alpha and core.specs.alpha (the baseline stubs spec out; Arbace vendors them as
+# arbace.spec.* and arbace.core.specs.alpha, doc/VENDOR-NOTES.md), and jaxws-api with its four
+# dependencies (used only by annotations/java_8.clj and java_9.clj, loaded on Java 8 to 10).
+deps="
+org/clojure/test.generative/1.1.1 fd928b91ee8b61ca22396275cdbb69b857c430d1
+org/clojure/tools.namespace/1.5.1 1ae9cc0309598c7df8551d2754f9cb22b922f6fa
+org/clojure/java.classpath/1.1.1 bb1bf2e836a3d387ab1cc7be32a8648f0c7f6448
+org/clojure/tools.reader/1.6.0 f38c62efb86b436661f12b69f0dbe2092ac0df85
+org/clojure/data.generators/1.1.1 15ddedaccca52fbf6c14821c6d04d0a6b3aacc9d
+org/clojure/test.check/1.1.3 6241f491c7bf138d9339ed928bdc2410310817ae
+"
+
+# build.xml compile-clojure.
+core_nss="clojure.core clojure.core.protocols clojure.core.server clojure.main clojure.set
+clojure.edn clojure.xml clojure.zip clojure.inspector clojure.walk clojure.stacktrace
+clojure.template clojure.test clojure.test.tap clojure.test.junit clojure.pprint clojure.java.io
+clojure.repl clojure.java.browse clojure.java.javadoc clojure.java.shell clojure.java.process
+clojure.java.browse-ui clojure.java.basis.impl clojure.java.basis clojure.string clojure.data
+clojure.reflect clojure.datafy clojure.instant clojure.uuid clojure.core.reducers clojure.math
+clojure.tools.deps.interop clojure.repl.deps"
+
+# build.xml compile-tests, plus clojure.test-clojure.compilation.examples: compilation.clj
+# compiles it into target/test-classes when loaded, which every parallel JVM does; compiled once
+# beforehand, the JVMs load the class files instead of all rewriting them at once.
+fixture_nss="clojure.test-clojure.protocols.examples clojure.test-clojure.proxy.examples
+clojure.test-clojure.genclass.examples clojure.test-clojure.compilation.load-ns
+clojure.test-clojure.annotations"
+extra_fixture_nss="clojure.test-clojure.compilation.examples"
+
+jar_of() { echo "$base/lib/$(basename "$(dirname "$1")")-$(basename "$1").jar"; }
+# In rename mode a library is its jar extracted and renamed, in lib-arbace/NAME/.
+lib_of() {
+  if [ -n "$rename" ]; then local j; j=$(jar_of "$1"); j=${j##*/}; echo "$base/lib-$rename/${j%.jar}"
+  else jar_of "$1"; fi
+}
+libcp() {
+  local cp="" coord sha
+  while read -r coord sha; do
+    if [ -n "$coord" ]; then cp="$cp$(lib_of "$coord"):"; fi
+  done <<< "$deps"
+  echo "$cp"
+}
+
+# Upstream's test class path: maven.test.classpath (the test libraries), target/test-classes,
+# test, then the build (here: the AOT classes, then the Clojure under test).
+test_cp() { echo "$(libcp)$suite/target/test-classes:$suite/test:$work/classes:$clojure_src"; }
+# The Go build's ARBACE_PATH: the test libraries, then the suite's sources, then the stand-ins
+# of namespaces the Go build leaves out that test namespaces require (test/suite-go:
+# arbace.inspector, for java-interop's ns form)
+go_path() { local cp; cp=$(libcp); echo "$cp$suite/test:$root/test/suite-go"; }
+# go_run TIMEOUT ARG...: the Go build, in the suite, on the suite's ARBACE_PATH
+go_run() {
+  local t=$1; shift
+  # shellcheck disable=SC2086
+  (cd "$suite" && ARBACE_PATH=$(go_path) TMPDIR=$work/tmp GOGC=${GOGC:-400} limited_cpu $((t * 2)) $((t * 4)) $go_exe "$@")
+}
+# host_run ARG...: the tools' host (bin/lib/host.bash), in the suite, on the suite's ARBACE_PATH:
+# the listing and the report with the Go build, whatever the build under test
+host_run() {
+  local exe
+  exe=$(arbace_host_exe) || return 1
+  (cd "$suite" && ARBACE_PATH=$(go_path) TMPDIR=$work/tmp "$exe" "$@")
+}
+
+# The names of the Clojure under test, renamed in rename mode (computed once, passed on to the
+# --run-one processes).
+if [ -z "${CLOJURE_TESTS_NAMES:-}" ]; then
+  CLOJURE_TESTS_NAMES=$(echo "clojure.main clojure.lang.Compile clojure.compiler.direct-linking clojure.compile.path" | rn)
+  export CLOJURE_TESTS_NAMES
+fi
+read -r main_class compile_class direct_prop path_prop <<< "$CLOJURE_TESTS_NAMES"
+# Arbace's main class is arbace.lang.Main, not the renamed clojure.main (doc/VENDOR-NOTES.md)
+if [ -n "$rename" ] && [ "$main_class" = "$rename.main" ]; then main_class=$rename.lang.Main; fi
+
+jvm_props=(-Djava.awt.headless=true -D$direct_prop=true
+           -Djava.io.tmpdir="$work/tmp")
+
+# Internal entry point: run one namespace (called in parallel by xargs).
+if [ "${1:-}" = "--run-one" ]; then
+  ns=$2
+  cd "$suite"
+  # the reference's timeout for this namespace, if it has one
+  t=$(awk -v n="$ns" '$1 == n { print $2 }' "$work/timeouts.txt" 2> "$root/.tmp/clojure-tests.err")
+  timeout_s=${t:-$timeout_s}
+  status=0
+  if [ -n "$go_exe" ]; then
+    # round 53 (1): at the eval level a namespace of test/clojure/jdk-extra/namespaces.txt runs on the extended test
+    # executable when CLOJURE_TESTS_GO_EXTRA names it (bin/clojure-tests --jdk-extra-build), the others on CLOJURE_TESTS_GO
+    if [ -n "${CLOJURE_TESTS_GO_EXTRA:-}" ] && [ -z "${CLOJURE_TESTS_AOT:-}" ] && grep -v '^#' "$jx_nss" | grep -qFx -- "$ns"; then
+      go_exe=$CLOJURE_TESTS_GO_EXTRA
+    fi
+    start=$(date +%s%N)
+    [ -z "${ARBACE_COVER_DIR:-}" ] || export "$(cover_env "$cover_tool" "$ns")"
+    go_run "$timeout_s" "$runner" run "$ns" "$work/out/$ns.edn" "$work/namespaces.txt" "$expected" \
+      > "$work/out/$ns.log" 2>&1 || status=$?
+    unset GOCOVERDIR
+    cover_settle "$cover_tool" "$ns"
+    printf '%-62s exit %s %6d ms\n' "$ns" "$status" $(( ($(date +%s%N) - start) / 1000000 )) | tee "$work/out/$ns.time"
+    exit 0
+  fi
+  timeout "$timeout_s" java -cp "$(test_cp)" "${jvm_props[@]}" $main_class "$runner" \
+    run "$ns" "$work/out/$ns.edn" "$work/namespaces.txt" "$expected" > "$work/out/$ns.log" 2>&1 || status=$?
+  printf '%-62s exit %s\n' "$ns" "$status"
+  exit 0
+fi
+
+jobs=$(nproc)
+generative=1
+only=() only_files=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    -j) jobs=$2; shift 2 ;;
+    --no-generative) generative=0; shift ;;
+    --generative) generative=1; shift ;;
+    --only) [ -f "${2:-}" ] || { echo "--only FILE: no such file: ${2:-}" >&2; exit 2; }
+            only_files+=("$2"); shift 2 ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) only+=("$1"); shift ;;
+  esac
+done
+# --only FILE (GT8.4): the namespaces of FILE (one a line, blank and # lines ignored) as NAMESPACE arguments; a
+# partial run (the totals, the report and the controls as with NAMESPACE arguments)
+for f in ${only_files[@]+"${only_files[@]}"}; do
+  n=0
+  while IFS= read -r l; do
+    l=${l#"${l%%[![:space:]]*}"}; l=${l%%[[:space:]]*}
+    case $l in ''|'#'*) ;; *) only+=("$l"); n=$((n + 1)) ;; esac
+  done < "$f"
+  [ $n -gt 0 ] || { echo "--only $f: no namespace listed" >&2; exit 2; }
+done
+[ -z "${ess_list:-}" ] || generative=0
+
+step() { echo "== $*"; }
+
+# 1. fetch
+if [ "$(git -C "$src" rev-parse HEAD 2> "$root/.tmp/clojure-tests.err" || true)" != "$rev" ]; then
+  step "fetch clojure/clojure $rev"
+  mkdir -p "$src"
+  git -C "$src" init -q
+  git -C "$src" remote add origin https://github.com/clojure/clojure 2> "$root/.tmp/clojure-tests.err" || true
+  git -C "$src" fetch -q --depth 1 origin "$rev"
+  git -C "$src" checkout -q -f FETCH_HEAD
+fi
+# Undo what earlier runs left in the checkout (the tests write under test/).
+git -C "$src" checkout -q -f "$rev"
+git -C "$src" clean -q -f -d test
+
+# Rename mode: the renamed copy of the suite (test/ and src/script/) and of the runner.
+if [ -n "$rename" ]; then
+  step "[$run] rename the suite into $suite"
+  rm -rf "$suite"
+  mkdir -p "$suite/src"
+  cp -r "$src/test" "$suite/"
+  cp -r "$src/src/script" "$suite/src/"
+  find "$src" -maxdepth 1 -type f -exec cp {} "$suite/" \;   # readme.txt, read by a test
+  repr_clojure_tree "$suite"
+  # Renaming artifact: clojure.pprint is one character longer than arbace.pprint, and
+  # test_pretty.clj's expected layouts align continuation lines under "[clojure.pprint :only (".
+  sed -i '/\[arbace\.pprint :only/,/]/ s/^ \(  *[a-z]\)/\1/' \
+    "$suite/test/clojure/test_clojure/pprint/test_pretty.clj"
+  # (test-proxy-method-order's IProxy methods, __{init,update,get}ArbaceFnMappings in Arbace,
+  # are repr/clojure's rule :proxy-methods)
+  rn < "$root/test/run_clojure_tests.clj" > "$runner"
+fi
+
+# --java-fixtures: the renamed test/java as Java forms (repr/java), for the Go build's test build
+# (committed in test/java-fixtures: its README.md)
+if [ -n "$java_fixtures$fixtures_mode" ]; then
+  committed=$root/test/java-fixtures
+  [ -n "$fixtures_mode" ] && java_fixtures=$work/fixtures/forms
+  step "[$run] convert the Java fixtures (test/java) into $java_fixtures with repr/java"
+  rm -rf "$java_fixtures"
+  # javac's class path: the Clojure under test (the fixtures name arbace.lang.IFn and the
+  # Java API): the runtime's declarations by default
+  # the read (JFS120 (b), doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN9f"): without javac by
+  # default, a file that falls back read by javac (counted in the log's "no javac:" line)
+  ro=$(repr_java_vendor_read_opts) || exit 1
+  "$root/bin/repr-java" read $ro \
+    --javac -cp --javac "$clojure_src" "$java_fixtures" "$suite/test/java" > "$work/java-fixtures.log" 2>&1 \
+    || { cat "$work/java-fixtures.log"; exit 1; }
+  grep -q ' 0 failed, 0 javac errors' "$work/java-fixtures.log" || { cat "$work/java-fixtures.log"; exit 1; }
+  repr_java_nojavac_take "$java_fixtures" "$work/java-fixtures.log.d"
+  grep '^no javac: ' "$work/java-fixtures.log"
+  tail -1 "$work/java-fixtures.log"
+  # the first line's source: clojure/clojure's path of the file (as repr/java's --origins does for
+  # bin/jrt-convert), not the renamed scratch copy's under $suite
+  find "$java_fixtures" -name '*.ae' -exec sed -i \
+    "1s|^;; Converted from $suite/test/java/\(.*\) by arbace\.repr\.java\.|;; Converted from clojure/clojure test/java/\1, renamed by repr/clojure, by arbace.repr.java.|" {} +
+  if grep -rlF "$root" "$java_fixtures"; then echo "the forms above name the checkout ($root)"; exit 1; fi
+  [ -n "$fixtures_mode" ] || exit 0
+  # the provenance: what the forms are made from, nothing of the run's place or time
+  {
+    echo ";; The provenance of test/java-fixtures/ (its README.md): what bin/clojure-tests"
+    echo ";; --java-fixtures made the forms from. Written by its update; its verify compares it."
+    echo "{:clojure {:repo \"https://github.com/clojure/clojure\" :commit \"$rev\" :path \"test/java\"}"
+    echo " :jdk \"$(repr_java_platform)\""
+    echo " :converter {:repr-java \"$(repr_java_reader_hash)\""
+    echo "             :read :$(repr_java_vendor_read)"
+    echo "             :repr-clojure \"$(cd "$root" && find arbace/repr/clojure.ae arbace/repr/clojure -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-64)\""
+    echo "             :host \"$(repr_java_host)\"}"
+    echo " :files {:sources $(find "$suite/test/java" -name '*.java' | wc -l) :forms $(find "$java_fixtures" -name '*.ae' | wc -l)}}"
+  } > "$work/fixtures/provenance.edn"
+  if [ "$fixtures_mode" = verify ]; then
+    # the provenance but its host (the tool that wrote it, JFS32): reported
+    if diff -r -x README.md -x provenance.edn "$committed" "$work/fixtures" > "$work/fixtures.diff" &&
+       repr_java_provenance_same "$committed/provenance.edn" "$work/fixtures/provenance.edn"; then
+      echo "verify: test/java-fixtures is the conversion, byte for byte ($(find "$java_fixtures" -name '*.ae' | wc -l) forms files; the provenance's host $(grep -o ':host "[^ ]* [0-9a-f]\{12\}' "$committed/provenance.edn" | cut -c8-), this run's $(grep -o ':host "[^ ]* [0-9a-f]\{12\}' "$work/fixtures/provenance.edn" | cut -c8-))"
+      exit 0
+    fi
+    diff -r -x README.md "$committed" "$work/fixtures" > "$work/fixtures.diff"
+    echo "verify: test/java-fixtures differs from a fresh conversion ($work/fixtures.diff: $(wc -l < "$work/fixtures.diff") lines)"
+    head -40 "$work/fixtures.diff"
+    exit 1
+  fi
+  mkdir -p "$committed"
+  rm -rf "$committed/forms"
+  cp -r "$java_fixtures" "$committed/forms" && cp "$work/fixtures/provenance.edn" "$committed/" || exit 1
+  echo "update: test/java-fixtures written ($(find "$committed/forms" -name '*.ae' | wc -l) forms files): commit it"
+  exit 0
+fi
+
+# 2. deps (shared by concurrent runs, as bin/gate makes them: one at a time)
+# repr/clojure's stamp: its sources and, in rename mode, the tools' host that runs it (its reader and
+# printer are the host's: a host of another runtime may translate otherwise)
+repr_clojure_stamp=$( { cat "$root"/arbace/repr/clojure.ae "$root"/arbace/repr/clojure/*.ae
+                        [ -z "$rename" ] || sha256sum < "$(arbace_host_exe)"; } | sha256sum | cut -c1-64)
+mkdir -p "$base/lib"
+exec 9> "$base/lib.lock"
+flock 9
+while read -r coord sha; do
+  [ -z "$coord" ] && continue
+  jar=$(jar_of "$coord")
+  if ! echo "$sha  $jar" | sha1sum -c --status 2> "$root/.tmp/clojure-tests.err"; then
+    step "download $coord"
+    curl -sfL -o "$jar" "https://repo1.maven.org/maven2/$coord/$(basename "$jar")"
+    echo "$sha  $jar" | sha1sum -c --quiet
+    # the translated copy is stale (not in plain mode: lib_of is then the jar itself)
+    [ -z "$rename" ] || rm -rf "$(lib_of "$coord")"
+  fi
+  lib=$(lib_of "$coord")
+  # translated again when repr/clojure or the tools' host changed (repr_clojure_stamp, in
+  # lib-arbace/NAME.repr-clojure)
+  if [ -n "$rename" ] && { [ ! -d "$lib" ] || [ "$(cat "$lib.repr-clojure" 2> "$root/.tmp/clojure-tests.err")" != "$repr_clojure_stamp" ]; }; then
+    step "translate $coord into $lib with repr/clojure"
+    rm -rf "$lib" "$lib.tmp"
+    mkdir -p "$lib.tmp"
+    unzip -q "$jar" -d "$lib.tmp"
+    repr_clojure_tree "$lib.tmp"
+    mv "$lib.tmp" "$lib"
+    echo "$repr_clojure_stamp" > "$lib.repr-clojure"
+  fi
+done <<< "$deps"
+flock -u 9
+
+# aot_sources_check AB: the compiling's log AB/compile.log against the reference: the sources c2j
+# did not compile (they load from source) must be its :not-compiled, and the namespaces that did not
+# load while recording (never recorded, so never compiled: they would run evaluated, judged as the
+# AOT level) its :not-loaded (optional {ns reason}, none when absent)
+aot_sources_check() {
+  local ab=$1 kind key bad
+  for kind in "not compiled" "not loaded"; do
+    key=${kind/ /-} bad=
+    { grep "^aot: $kind: " "$ab/compile.log" || true; } | cut -d' ' -f4 | LC_ALL=C sort > "$ab/$key.txt"
+    host_run -e "(doseq [s (sort-by str (keys (:$key (read-string (slurp \"$expected\")))))] (println s))" \
+      > "$ab/$key-expected.txt" || return 1
+    if [ -n "${ess_list:-}" ]; then
+      # the essential subset compiles and loads a part of the suite: its log may lack reference entries
+      # (sources it never loads), but every source it names must be the reference's (report 060, finding 8:
+      # equality failed a good run whenever the reference named a source outside the subset). One way: a
+      # reference entry for a source of the subset that now compiles is caught by the whole run (equality)
+      LC_ALL=C sort "$ab/$key-expected.txt" > "$ab/$key-expected.sorted"
+      LC_ALL=C comm -13 "$ab/$key-expected.sorted" "$ab/$key.txt" > "$ab/$key.diff"
+      [ ! -s "$ab/$key.diff" ] || bad=1
+    elif ! diff "$ab/$key-expected.txt" "$ab/$key.txt" > "$ab/$key.diff"; then
+      bad=1
+    fi
+    if [ -n "$bad" ]; then
+      cat "$ab/$key.diff"
+      case $kind in
+        "not compiled") echo "clojure-tests --aot: the sources c2j does not compile are not the reference's :not-compiled ($ab/compile.log)" >&2 ;;
+        *) echo "clojure-tests --aot: the namespaces that did not load while compiling (they would run evaluated) are not the reference's :not-loaded ($ab/compile.log)" >&2 ;;
+      esac
+      return 1
+    fi
+  done
+}
+
+# aot_build: --aot's program (step 3): the gate's executables (bin/arbace-go --gate-build), the
+# suite compiled on its test build (the runner's compile mode), j2g on its executable (the
+# checkout's runtime, as bin/diffcheck's), bin/build-go; cached in RUN/aot-build by the key of the
+# executables, the translated suite and libraries, the hook, the runner, the reference (its skipped
+# tests are not compiled), this script, and gate_key (bin/arbace-go --gate-key: what the executables
+# are built from, which j2g's and the build's steps read too: the build's scripts, overlay/, go/,
+# jdk/, x509roots, Go's version; executables built byte for byte alike from changed inputs keep
+# their hash)
+aot_build() {
+  local ab=$work/aot-build gexe texe key t0
+  mkdir -p "$ab"
+  local exes=${CLOJURE_TESTS_AOT_EXES:-}
+  if [ -z "$exes" ]; then
+    (cd "$root" && bin/arbace-go --gate-build) > "$ab/gate-build.log" 2>&1 \
+      || { tail -20 "$ab/gate-build.log"; echo "clojure-tests --aot: bin/arbace-go --gate-build failed" >&2; return 1; }
+    exes=$(arbace_gate_cache "$root")/amd64
+    # the build's compiled namespaces are the checkout's (bin/lib/program.bash's test, the base's, RPS161 (b))
+    program_aot_current "$exes/aot" \
+      || { echo "clojure-tests --aot: $exes/aot is not the checkout's compiled namespaces (key $(cat "$exes/aot.key" 2>/dev/null))" >&2; return 1; }
+  fi
+  gexe=$exes/arbace texe=$exes/arbace-tests
+  # round 53 (1): java.xml (:jdk-extra) when a namespace that needs it is compiled: the whole suite, or an
+  # essential list naming one (jx_wanted; CLOJURE_TESTS_JDK_EXTRA=0 none)
+  jx_args=() jx_digest=
+  local jx_list=$ab/jdk-extra-nss.txt
+  jx_compile_list "${ess_list:-}" "$jx_list"
+  if jx_wanted "$jx_list"; then
+    jdk_extra_read || return 1
+    # D343-2 (a): the compiling's host the extended test executable (its key's texe hash below)
+    jdk_extra_build "$exes" || return 1
+    texe=$jx_exe
+    echo "   the suite compiled on the extended test executable (java.xml): $texe"
+  fi
+  key=$( { sha256sum < "$gexe"; sha256sum < "$texe"; echo "jdk-extra $jx_digest"
+           (cd "$suite" && find test src -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
+           echo "$repr_clojure_stamp $deps"
+           (cd "$root" && sha256sum test/suite_aot_hook.ae test/run_clojure_tests.clj bin/clojure-tests bin/lib/program.bash "$expected" ${ess_list:+"$ess_list"}
+            # under coverage the cover flags' and the hook's sources too (GT8.3)
+            [ -z "${ARBACE_COVER_DIR:-}" ] || sha256sum bin/lib/cover.bash tools/covsubset/hook/cover.go
+            # the checkout's tools (c2j, j2g, ...), which the executables load from it when they differ
+            find arbace test/suite-go test/java-fixtures -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+            bin/arbace-go --gate-key); } \
+         | sha256sum | cut -c1-64)
+  if [ -x "$ab/arbace-aot" ] && [ -f "$ab/key" ] && [ "$(cat "$ab/key")" = "$key" ]; then
+    echo "   the cached program (key ${key:0:12})"; return 0
+  fi
+  rm -rf "$ab/key" "$ab/arbace-aot" "$ab/aot" "$ab/j2g"
+  host_run "$runner" list test "$expected" > "$ab/namespaces.txt" || return 1
+  ess_filter "$ab/namespaces.txt" || return 1
+  # what the compiling requires: the whole suite's after every embedded namespace of the runtime,
+  # prepared first as bin/diffcheck's compiling does, so that the program's runtime is the shipped
+  # build's (RPS48 (b)); the essential subset's alone, with the runtime's namespaces it loads
+  # (RPS40 (b))
+  if [ -z "${ess_list:-}" ]; then
+    ARBACE_PATH=$root "$gexe" -e '(require (quote arbace.j2g.embed) (quote arbace.string))
+(doseq [[p text] (sort (arbace.j2g.embed/sources "."))
+        :when (and (arbace.string/starts-with? p "arbace/") (arbace.string/ends-with? p ".ae") (re-find #"(?m)^\(ns( |$)" text))]
+  (println (-> (subs p 0 (- (count p) 3)) (arbace.string/replace "/" ".") (arbace.string/replace "_" "-"))))' > "$ab/runtime-nss.txt" \
+      || { echo "clojure-tests --aot: the runtime's namespaces not listed" >&2; return 1; }
+    cat "$ab/runtime-nss.txt" "$ab/namespaces.txt" > "$ab/compile-nss.txt"
+  else
+    cp "$ab/namespaces.txt" "$ab/compile-nss.txt"
+  fi
+  # a fixture a test requires at run time, not a test namespace (the reference skips it as upstream's
+  # run leaves it out), compiled with its test's namespace so that its load goes through a compiled loader
+  # too: ns-libs's require-as-alias-then-load-later requires ns-libs-load-later (an :evaluated source
+  # otherwise, a regression since suite_aot_hook.ae counts them, d35ee61b)
+  if grep -qx clojure.test-clojure.ns-libs "$ab/namespaces.txt"; then
+    echo clojure.test-clojure.ns-libs-load-later >> "$ab/compile-nss.txt"
+  fi
+  # compilation's clj-1208 (CLJ-1208) makes compilation.load-ns's deftype, declared :load-ns true, before that
+  # namespace is loaded, its static initializer loading it (c2j's emit-deftype-class!): the fixture compiled
+  # just before compilation, so that the class exists when clj-1208 is analyzed; the run does not load it
+  if grep -qx clojure.test-clojure.compilation "$ab/namespaces.txt"; then
+    awk '$0 == "clojure.test-clojure.compilation" { print "clojure.test-clojure.compilation.load-ns" } { print }' \
+      "$ab/compile-nss.txt" > "$ab/compile-nss.tmp" && mv "$ab/compile-nss.tmp" "$ab/compile-nss.txt"
+  fi
+  t0=$(date +%s)
+  # the compiling holds every embedded namespace's and the suite's analyzed units, then c2j's classes (41,828 with
+  # java.xml): under GOGC 400 alone it reached 40 GB on 2026-11-22 (clj-rows, the extended test executable), so it
+  # runs under the build's compile_memlimit (bin/lib/program.bash: GOMEMLIMIT 16GiB, capped by the gate's admission),
+  # as bin/arbace-go's host compilation of the same namespaces does
+  (cd "$suite" && env GOGC=${GOGC:-400} $(compile_memlimit) ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 \
+     ARBACE_PREPARE="$ab/compile.image" ARBACE_PATH="$(go_path):$root" ARBACE_AOT_ROOT="$root" TMPDIR=$work/tmp \
+     "$texe" "$runner" compile "$ab/compile-nss.txt" "$ab/aot" "$expected") > "$ab/compile.log" 2>&1 \
+    || { tail -20 "$ab/compile.log"; echo "clojure-tests --aot: the compiling failed ($ab/compile.log)" >&2; return 1; }
+  grep '^aot:' "$ab/compile.log" | head -40
+  [ -f "$ab/aot/packages.edn" ] || { echo "clojure-tests --aot: nothing compiled ($ab/compile.log)" >&2; return 1; }
+  aot_sources_check "$ab" || return 1
+  echo "   compiled: $(( $(date +%s) - t0 )) s"
+  t0=$(date +%s)
+  program_j2g "$gexe" "$ab/j2g.log" "$ab/j2g" --input "$root/test/java-fixtures/forms" --input "$ab/aot" ${jx_args[@]+"${jx_args[@]}"} \
+    || { tail -20 "$ab/j2g.log"; echo "clojure-tests --aot: j2g failed ($ab/j2g.log)" >&2; return 1; }
+  grep '^j2g: .*classes analyzed\|^j2g: error' "$ab/j2g.log" | head -20
+  echo "   j2g: $(( $(date +%s) - t0 )) s"
+  t0=$(date +%s)
+  local cflags=() f
+  if [ -n "${ARBACE_COVER_DIR:-}" ]; then
+    cover_go_flags "$root" "$ab/j2g/prog" "$ab/work" "$(program_overlay)" "$ab/cover-overlay.json" > "$ab/cover-flags.txt" || return 1
+    while IFS= read -r f; do cflags+=("$f"); done < "$ab/cover-flags.txt"
+  fi
+  program_build_go "$gexe" amd64 "$ab/work" "$ab/arbace-aot" "$ab/build.log" "$ab/j2g/prog" ${cflags[@]+"${cflags[@]}"} \
+    || { grep -v '^==' "$ab/build.log" | tail -20; echo "clojure-tests --aot: the build failed ($ab/build.log)" >&2; return 1; }
+  echo "   build-go: $(( $(date +%s) - t0 )) s"
+  # the essential subset's work module and j2g tree removed (RPS77 (b)): a cache hit reads only the
+  # program and its key, a miss translates and prints anew (repr/go's print cache warm), as the Java
+  # subset's (bin/java-check --essential-compiled)
+  [ -z "${ess_list:-}" ] || rm -rf "$ab/work" "$ab/j2g"
+  echo "$key" > "$ab/key"
+}
+
+# 3. build
+rm -rf "${work:?}/classes" "${suite:?}/target" "${work:?}/tmp"
+mkdir -p "$work/classes" "$suite/target/test-classes" "$work/tmp"
+# --aot --essential: the subset's reference (RPS74 (b)), the AOT reference with
+# test/clojure/essential-aot-skipped.edn's tests skipped too (each skipped test's namespace one
+# test less, its :failing entry gone, its :pass the same), written into RUN/expected-essential.edn
+# and passed on to the namespaces' processes; the subset's program is keyed by it (aot_build)
+if [ -n "${ess_list:-}" ] && [ -z "${ess_part:-}" ]; then
+  ess_overlay=$root/test/clojure/essential-aot-skipped.edn
+  host_run -e "(let [r (read-string (slurp \"$expected\")) o (read-string (slurp \"$ess_overlay\"))
+      r (reduce-kv (fn [r n ts]
+                     (let [new (remove #(contains? (get-in r [:skipped-tests n]) %) (keys ts))
+                           qs (map #(symbol (str n) (str %)) new)]
+                       (-> r (update-in [:skipped-tests n] merge ts)
+                           (update-in [:namespaces n] #(cond-> (update % :test - (count new))
+                                                         (:failing %) (update :failing (fn [f] (apply dissoc f qs))))))))
+                   r o)]
+  (spit \"$work/expected-essential.edn\" (pr-str r)))" || { echo "clojure-tests --aot --essential: the subset's reference not written" >&2; exit 1; }
+  expected=$work/expected-essential.edn CLOJURE_TESTS_EXPECTED=$work/expected-essential.edn
+  export CLOJURE_TESTS_EXPECTED
+  echo "   the subset's reference: $expected (the AOT reference less $(basename "$ess_overlay")'s tests, RPS74 (b))"
+fi
+# CDR16 (a) (the user, 2026-11-23): the eval reference records namespaces.txt's java.xml rows from the extended test
+# executable (CLOJURE_TESTS_GO_EXTRA, --jdk-extra-build's; the --full step suite-go-xml); a run of it without that
+# executable skips them: the reference overlaid with test/clojure/jdk-extra/eval-plain.edn (its namespaces skipped and out of
+# :namespaces, its tests skipped, their namespace one test and the test's assertions less), RUN/expected-plain.edn
+if [ -n "$go_exe" ] && [ -z "$aot" ] && [ -z "${CLOJURE_TESTS_GO_EXTRA:-}" ] && [ "$expected" = "$root/test/arbace-go-results.edn" ]; then
+  plain_overlay=$root/test/clojure/jdk-extra/eval-plain.edn
+  host_run -e "(let [r (read-string (slurp \"$expected\")) o (read-string (slurp \"$plain_overlay\"))
+      r (reduce-kv (fn [r n why] (-> r (assoc-in [:skipped n] why) (update :namespaces dissoc n))) r (:skipped o))
+      r (reduce-kv (fn [r n ts]
+                     (reduce-kv (fn [r t {:keys [reason pass]}]
+                                  (if (contains? (get-in r [:skipped-tests n]) t)
+                                    r
+                                    (-> r (assoc-in [:skipped-tests n t] reason)
+                                        (update-in [:namespaces n] #(-> % (update :test dec) (update :pass - pass))))))
+                                r ts))
+                   r (:skipped-tests o))]
+  (spit \"$work/expected-plain.edn\" (pr-str r)))" || { echo "clojure-tests: the reference without java.xml's rows not written" >&2; exit 1; }
+  expected=$work/expected-plain.edn CLOJURE_TESTS_EXPECTED=$work/expected-plain.edn
+  export CLOJURE_TESTS_EXPECTED
+  echo "   the reference without the extended executable: $expected (test/arbace-go-results.edn less $(basename "$plain_overlay")'s rows, CDR16 (a))"
+fi
+if [ -n "$aot" ]; then
+  step "[$run] the suite compiled by c2j with the runtime's namespaces, the program built by j2g and bin/build-go ($go_exe)"
+  aot_build || exit 1
+elif [ -n "$go_exe" ]; then
+  step "[$run] nothing to compile: the Go build holds its namespaces, prepared in its image"
+else
+  step "[$run] AOT-compile the Clojure under test into $work/classes"
+  # shellcheck disable=SC2086
+  java -cp "$work/classes:$clojure_src" -D$path_prop="$work/classes" \
+    "${jvm_props[@]}" $compile_class $(echo $core_nss | rn) > "$work/build.log" 2>&1 \
+    || { cat "$work/build.log"; exit 1; }
+fi
+
+# 4. fixtures
+if [ -n "$go_exe" ]; then
+  step "[$run] no fixtures to compile: the Go build loads no class files; its test build holds the Java fixtures"
+  if ! go_run 120 -e '(Class/forName "arbace.test.SwissArmy")' > "$work/fixtures.log" 2>&1; then
+    cat "$work/fixtures.log"
+    echo "CLOJURE_TESTS_GO: $go_exe lacks the suite's Java fixtures (test/java); run the suite on the" \
+      "test build: bin/arbace-go --build-tests, then target/arbace-go/<arch>/arbace-tests" >&2
+    exit 1
+  fi
+else
+step "[$run] compile the test fixtures into $suite/target/test-classes"
+# shellcheck disable=SC2046
+javac -nowarn -g --release 17 -encoding UTF-8 -cp "$work/classes:$clojure_src" \
+  -d "$suite/target/test-classes" $(find "$suite/test/java" -name '*.java') > "$work/fixtures.log" 2>&1 \
+  || { cat "$work/fixtures.log"; exit 1; }
+# shellcheck disable=SC2086
+(cd "$suite" && java -cp "$(test_cp)" -D$path_prop=target/test-classes \
+  "${jvm_props[@]}" $compile_class $fixture_nss $extra_fixture_nss) >> "$work/fixtures.log" 2>&1 \
+  || { cat "$work/fixtures.log"; exit 1; }
+fi
+
+# 5. test
+rm -rf "${work:?}/out"
+mkdir -p "$work/out"
+if [ -n "$go_exe" ]; then
+  host_run "$runner" list test "$expected" "$work/timeouts.txt" > "$work/namespaces.txt"
+else
+  (cd "$suite" && java -cp "$(test_cp)" $main_class "$runner" list test "$expected" "$work/timeouts.txt") \
+    > "$work/namespaces.txt"
+fi
+ess_filter "$work/namespaces.txt" || exit 1
+if [ ${#only[@]} -gt 0 ]; then
+  printf '%s\n' "${only[@]}" > "$work/selected.txt"
+else
+  cp "$work/namespaces.txt" "$work/selected.txt"
+fi
+step "[$run] run $(wc -l < "$work/selected.txt") test namespaces, $jobs at a time (logs in $work/out)$([ -n "$go_exe" ] && echo ", on $go_exe")"
+export CLOJURE_SRC=$clojure_src CLOJURE_TESTS_RUN=$run CLOJURE_TESTS_TIMEOUT=$timeout_s
+xargs -P "$jobs" -n 1 "$0" --run-one < "$work/selected.txt" | grep -v ' exit 0$' || true
+# a namespace that timed out among the others (its CPU limit or its wall cap, GT6: bin/lib/limit.bash)
+# runs again alone, the second run standing (GTS16 (a): the quiet retry)
+if [ -n "$go_exe" ]; then
+  cat "$work"/out/*.time 2> "$root/.tmp/clojure-tests.err" | awk '$2 == "exit" && ($3 == 124 || $3 == 137 || $3 == 152) { print $1 }' > "$work/timeouts.again"
+  if [ -s "$work/timeouts.again" ]; then
+    step "[$run] $(wc -l < "$work/timeouts.again") timed out, run again one at a time: $(tr '\n' ' ' < "$work/timeouts.again")"
+    xargs -P 1 -n 1 "$0" --run-one < "$work/timeouts.again" | grep -v ' exit 0$' || true
+  fi
+fi
+
+# 6. gen
+if [ $generative = 1 ] && [ ${#only[@]} -eq 0 ]; then
+  step "[$run] run the test.generative specs for ${gen_msec}ms (log in $work/out/generative.log)"
+  status=0
+  if [ -n "$go_exe" ]; then
+    # test.generative's run time: its runner reads the property, which the Go build cannot be
+    # given on its command line
+    go_run "$timeout_s" -e "(System/setProperty \"clojure.test.generative.msec\" \"$gen_msec\")" \
+      "$runner" generative test "$work/out/generative.edn" "$work/namespaces.txt" "$expected" > "$work/out/generative.log" 2>&1 || status=$?
+  else
+  (cd "$suite" && timeout "$timeout_s" java -cp "$(test_cp)" "${jvm_props[@]}" \
+    -Dclojure.test.generative.msec="$gen_msec" $main_class "$runner" \
+    generative test "$work/out/generative.edn") > "$work/out/generative.log" 2>&1 || status=$?
+  fi
+  [ $status = 0 ] || echo "test.generative exit $status"
+fi
+
+# 7. report
+# GTS81 (a): the negative controls the report judges (a namespace's result against another's expected)
+export CLOJURE_TESTS_CONTROLS=$root/test/clojure/controls.edn
+# --essential judges its controls too: a subject the subset lacks fails the report (report 060, finding 5)
+[ -z "${ess_list:-}" ] || [ -n "${ess_part:-}" ] || export CLOJURE_TESTS_CONTROLS_STRICT=1
+# whole: the whole list ran (no NAMESPACE arguments, not --essential's subset), so a namespace of the
+# reference that was not listed (and is not skipped) is a regression (the runner's report)
+whole=
+[ ${#only[@]} -gt 0 ] || [ -n "${ess_list:-}" ] || whole=whole
+if [ -n "$aot" ]; then
+  status=0
+  host_run "$runner" report "$work/out" "$expected" "$work/results.edn" "$(tr '\n' ' ' < "$work/selected.txt")" $whole || status=$?
+  [ -z "${ess_list:-}" ] || exit $status
+  step "[$run] the two levels: $work/results.edn (AOT) against test/arbace-go-results.edn (eval)"
+  host_run "$runner" levels "$work/results.edn" "$root/test/arbace-go-results.edn" "$root/test/baseline-results.edn" \
+    | tee "$work/levels.txt"
+  exit $status
+elif [ -n "$go_exe" ]; then
+  host_run "$runner" report "$work/out" "$expected" "$work/results.edn" "$(tr '\n' ' ' < "$work/selected.txt")" $whole
+else
+  (cd "$suite" && java -cp "$(test_cp)" $main_class "$runner" report "$work/out" "$expected" \
+    "$work/results.edn" "$(tr '\n' ' ' < "$work/selected.txt")" $whole)
+fi

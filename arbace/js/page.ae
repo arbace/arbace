@@ -1,0 +1,531 @@
+(ns arbace.js.page
+  "The page world's judge (doc/js/SPEC.md §16.3; JS7.1): a page build's app run by `jsi page` on the page world, judged by its
+  authors' statements in test/js/web/APP/expected/: the run's status 0 and nothing on standard error; its console
+  (standard output) byte for byte want.out; and when the app states frames (frames.edn, the format of
+  test/wasm/js/scene/expected/frames.edn: :frames, :input, :expect [{:frame N :writes [[K [F ...]] ...]} ...]), the recording
+  (jsi page --record, waidriver gojs's FRAMES.EDN format) has frame 0 and :frames frames, no UNKNOWN line (a member the page
+  reached that the world's table lacks), each stated frame's K-th queue.writeBuffer's first float32s within 1e-5 of the
+  statement, each stated frame's K-th copyExternalImageToTexture's bitmap's first bytes within TOL of :images
+  [[K [U8 ...] TOL]] (JS7.2), then each frame's digest (the SHA-256 of its lines) equal to digests.edn's (a run's, written
+  by --record).
+
+    check WORK RESULTS CLASSES CONTROLS MODE
+            WORK/plan.tsv's lines ID<TAB>APP<TAB>RUN<TAB>MODE<TAB>ARG: a row (MODE self) or a control of CONTROLS (test/js/
+            controls-page.txt, `ID SUBJECT MODE [ARG...]`): self (the run judged by its app's statements), shift K (frame N's
+            statement judged against the recording's frame N+K), vs OTHER (judged by OTHER's want.out and frames), digit F K I
+            (the statement of frame F's write K with its I-th float's last digit raised by one, modulo 10), input FILE and drop
+            KIND.MEMBER (the run with another input script, or without a member of the table, judged by the app's own
+            statements), args ARG... and storage FILE (JS7.2: the run with more of jsi page's options, or with localStorage
+            from expected/FILE, judged likewise); RUN the run's directory under WORK (status, out, err, frames.edn). A
+            _control/ line must judge :fail, a _check/ line :pass. The rows [page/APP RESULT REASON] sorted into
+            WORK/results.edn, every one not :pass in a class of CLASSES; MODE record: RESULTS and each app's digests.edn written
+            from a run whose every statement holds, check: held to RESULTS and the digests. JS7.8: classed (the subject's row
+            judged self with a class of its own ID added to CLASSES, which the rule below must catch), and MODE essential
+            (test/js/essential-page.txt's rows alone, each held to the record's row of its ID). In every verb a class names its
+            rows by :ids (goi's format; :match its REASON else), and a row that passes or is :recorded named by a class's :ids
+            fails the check: nothing passing is classed.
+    wasm WORK RESULTS CLASSES MODE
+            JS8.1 (bin/jsi wasm --check, bin/lib/jsi/wasm.bash): jsi.wasm in a page judged run by run against native jsi's
+            run of the same files there: WORK/rows.tsv (ID<TAB>pass|fail<TAB>REASON, the IDs wasm/...) and WORK/controls.tsv
+            (ID<TAB>held|BROKEN<TAB>REASON, test/js/controls-wasm.txt's); the rows held to RESULTS' wasm/ rows, every one not
+            :pass in a class of CLASSES; MODE record: RESULTS' wasm/ rows written from a run whose controls hold. Each verb
+            keeps the other's rows of RESULTS as they are. JS8.2: WORK/plan.tsv, when it exists, check's plan for
+            the apps jsi.wasm ran on the page's objects (the scene): rows wasm/APP judged by the app's own statements, the
+            digests always (digests.edn, the page/ row's: wasm never writes them), and their controls (shift, self).
+    samples WORK RESULTS CLASSES CONTROLS MODE
+            JS7.7 (bin/jsi page --samples, bin/lib/jsi/samples.bash): the samples of test/js/web/samples.edn run on the page
+            world, WORK/plan.tsv's rows [sample/NAME RESULT REASON]: :recorded when the run ran (status 0, nothing on standard
+            error, its frames, no member the world lacks: a dictionary key the IDL does not define stays a line of the
+            stream) and its stream, the console's and each frame's SHA-256, is test/js/web/samples/NAME/digests.edn's; :fail
+            with its first missing piece, every one in a class of CLASSES; CONTROLS (test/js/controls-samples.txt) must judge
+            :fail; MODE record: the sample/ rows and the digests written from a run whose controls hold, only: no record.
+            Each verb keeps the other verbs' rows of RESULTS as they are.
+
+  No engine: the statements are the apps' own, jsi's runs the only runs."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- exists? [^String path] (.exists (java.io.File. path)))
+
+(defn- lines-of [path] (remove #(or (= "" (str/trim %)) (.startsWith ^String (str/trim %) "#")) (str/split-lines (slurp-text path))))
+
+(defn- floats-of [line]
+  (when-let [m (re-find #"f32\[([^\]]*)\]" line)]
+    (mapv #(Double/parseDouble %) (remove empty? (str/split (second m) #" ")))))
+
+(defn- writes [frame] (vec (filter #(str/includes? % ".writeBuffer(") (:lines frame))))
+
+(defn- copies [frame] (vec (filter #(str/includes? % ".copyExternalImageToTexture(") (:lines frame))))
+
+(defn- bytes-of [line]
+  (when-let [m (re-find #"<bitmap [^>]*u8\[([^\]]*)\]" line)]
+    (mapv #(Long/parseLong %) (remove empty? (str/split (second m) #" ")))))
+
+(defn- first-diff-line [^String a ^String b]
+  (let [as (str/split-lines a) bs (str/split-lines b)]
+    (inc (or (first (for [i (range (max (count as) (count bs))) :when (not= (get as i) (get bs i))] i)) (count as)))))
+
+(defn- raise-digit
+  "the decimal text of x with its last digit raised by one modulo 10"
+  [x]
+  (let [^String s (let [t (str (double x))] (if (.endsWith t ".0") (subs t 0 (- (count t) 2)) t))
+        c (.charAt s (dec (count s)))]
+    (Double/parseDouble (str (subs s 0 (dec (count s))) (char (+ 48 (mod (inc (- (int c) 48)) 10)))))))
+
+(defn frames-problems
+  "the recording against the statement (exp, frames.edn read) and the digests (a map frame -> SHA-256, nil: not judged);
+  shift: frame N's statement judged against the recording's frame N+shift"
+  [rec exp digests shift]
+  (let [by (into {} (map (fn [f] [(:frame f) f]) rec))
+        ps (atom [])
+        fail! (fn [s] (swap! ps conj s))]
+    (when (not= (count rec) (inc (:frames exp)))
+      (fail! (str "the recording has " (count rec) " frames, the statement " (inc (:frames exp)) " (frame 0 and " (:frames exp) ")")))
+    (doseq [f rec l (:lines f) :when (.startsWith ^String l "UNKNOWN ")]
+      (fail! (str "frame " (:frame f) ": " l)))
+    (doseq [{:keys [frame] is :images} (:expect exp) :when is]
+      (if-let [f (by (+ frame shift))]
+        (let [fc (copies f)]
+          (doseq [[k want tol] is]
+            (let [got (some-> (get fc k) bytes-of)]
+              (cond
+                (nil? got) (fail! (str "frame " frame ": no copy " k " of a bitmap"))
+                (< (count got) (count want)) (fail! (str "frame " frame ": copy " k " has " (count got) " bytes, " (count want) " stated"))
+                :else (doseq [i (range (count want))]
+                        (when (> (Math/abs (- (long (nth got i)) (long (nth want i)))) (long (or tol 0)))
+                          (fail! (str "frame " frame ": copy " k " byte " i ": " (nth got i) ", stated " (nth want i)))))))))
+        (fail! (str "frame " frame ": not recorded"))))
+    (doseq [{:keys [frame] ws :writes} (:expect exp) :when ws]
+      (let [f (by (+ frame shift))]
+        (if-not f
+          (fail! (str "frame " frame ": not recorded"))
+          (let [fw (writes f)]
+            (doseq [[k want] ws]
+              (let [got (some-> (get fw k) floats-of)]
+                (cond
+                  (nil? got) (fail! (str "frame " frame ": no write " k " with floats"))
+                  (< (count got) (count want)) (fail! (str "frame " frame ": write " k " has " (count got) " floats, " (count want) " stated"))
+                  :else (doseq [i (range (count want))]
+                          (when (> (Math/abs (- (double (nth got i)) (double (nth want i)))) 1e-5)
+                            (fail! (str "frame " frame ": write " k " float " i ": " (nth got i) ", stated " (nth want i))))))))))))
+    (when digests
+      (when (empty? digests) (fail! "no digests recorded"))
+      (doseq [[n d] (sort digests)]
+        (let [f (by (+ n shift))]
+          (when (not= d (:digest f))
+            (fail! (str "frame " n ": digest " (:digest f) ", recorded " d))))))
+    @ps))
+
+(defn- expected-dir [app] (str "test/js/web/" app "/expected"))
+
+(defn judge
+  "a run's verdict [RESULT REASON] by an app's statements: app names the statements (test/js/web/APP/expected/), run the
+  run's directory; opts :shift, :digit [F K I], :record (the digests not judged)"
+  [app run opts]
+  (let [ed (expected-dir app)
+        st (str/trim (slurp-text (str run "/status")))
+        err (slurp-text (str run "/err"))
+        out (slurp-text (str run "/out"))
+        want (slurp-text (str ed "/want.out"))
+        fpath (str ed "/frames.edn")]
+    (cond
+      (not= st "0") [:fail (str "status " st ": " (first (str/split-lines (str err " "))))]
+      (seq err) [:fail (str "standard error not empty: " (first (str/split-lines err)))]
+      (not= out want) [:fail (str "the console differs from want.out at line " (first-diff-line out want))]
+      (not (exists? fpath)) [:pass ""]
+      :else
+      (let [exp (read-string (slurp-text fpath))
+            exp (if-let [[f k i] (:digit opts)]
+                  (update exp :expect (fn [es] (mapv (fn [e] (if (= (:frame e) f)
+                                                               (update e :writes (fn [ws] (mapv (fn [[kk fs]] (if (= kk k) [kk (update fs i raise-digit)] [kk fs])) ws)))
+                                                               e)) es)))
+                  exp)
+            rp (str run "/frames.edn")
+            rec (if (exists? rp) (read-string (slurp-text rp)) [])
+            dp (str ed "/digests.edn")
+            digests (when-not (:record opts) (if (exists? dp) (read-string (slurp-text dp)) {}))
+            ps (frames-problems rec exp digests (or (:shift opts) 0))]
+        (if (empty? ps) [:pass ""] [:fail (str "frames: " (first ps) (when (next ps) (str " (" (count ps) " problems)")))])))))
+
+(defn- digests-text [app rec]
+  (str ";; the frames' digests of test/js/web/" app "'s run on jsi's page world (bin/jsi page --check --record; doc/js/SPEC.md §16.3):\n"
+       ";; each frame's recorded lines' SHA-256, frame 0 the setup's. Written from a run that meets expected/frames.edn's statements;\n"
+       ";; read by arbace.js.page. Read with the Clojure reader.\n"
+       "{\n" (apply str (for [f rec] (str " " (:frame f) " " (pr-str (:digest f)) "\n"))) "}\n"))
+
+(defn- classes-of [path]
+  (vec (for [c (read-string (slurp-text path))] (assoc c :match (let [m (:match c)] (if (sequential? m) (vec m) [m]))))))
+
+(defn- class-of
+  "a row's class (JS7.8: goi's format, the first class whose :ids names the row, else the first whose :match finds its
+  REASON), nil for a row that passes or is :recorded"
+  [classes [id result reason]]
+  (when-not (#{:pass :recorded} result)
+    (or (some (fn [c] (when (some #{id} (:ids c)) (:id c))) classes)
+        (some (fn [c] (when (some #(re-find % (str reason)) (:match c)) (:id c))) classes))))
+
+(defn- classed-passing
+  "JS7.8: nothing passing is classed: a problem for each row of rows that passes or is :recorded and that a class's :ids names
+  (a class left behind by a fix)"
+  [classes rows]
+  (vec (for [[id result] rows :when (#{:pass :recorded} result) c classes :when (some #{id} (:ids c))]
+         (str "class " (:id c) " names " id ", which is " (name result)))))
+
+(defn- classed-verdict
+  "the control `classed` (JS7.8): the subject's row (its verdict [RESULT REASON], id its ID) with a class naming it added to
+  classes; :fail when the rule that nothing passing is classed finds it (the subject passes, so the class is caught), else
+  :pass (the subject does not pass, or the rule missed it)"
+  [classes id [v reason]]
+  (let [ps (classed-passing (conj classes {:id :control-classed :ids [id]}) [[id v reason]])]
+    (if (seq ps) [:fail (first ps)] [:pass (str id " " (name v) (when (seq reason) (str ": " reason)) ": not caught")])))
+
+(defn- results-text [rows]
+  (str ";; The page world's record (doc/js/SPEC.md §16.3; JS7.1, queue 663): one row a page build's app run by `jsi page` on jsi's\n"
+       ";; page world, [page/APP RESULT REASON], judged by arbace.js.page by the app's own statements (test/js/web/APP/expected/:\n"
+       ";; want.out, and frames.edn's stated writes and digests.edn's digests when the app has frames). Every row not :pass is in a\n"
+       ";; class of test/js/divergences-page.edn; the negative controls are test/js/controls-page.txt's. Written by\n"
+       ";; `bin/jsi page --check --record`. JS8.1: the rows [wasm/ID RESULT REASON], jsi.wasm in a page (bin/jsi wasm --check) judged\n"
+       ";; run by run against native jsi's run of the same files, written by `bin/jsi wasm --check --record`. JS7.7: the rows\n"
+       ";; [sample/NAME RESULT REASON], webgpu-samples' samples of test/js/web/samples.edn run on the page world, :recorded when\n"
+       ";; their stream is test/js/web/samples/NAME/digests.edn's, written by `bin/jsi page --samples --record`. Each verb keeps\n"
+       ";; the other's rows. JS8.2: [wasm/scene], the scene run by jsi.wasm on the page's objects,\n"
+       ";; judged by its own statements as page/scene is. Read with the Clojure reader.\n"
+       ";; (verdict own)\n"
+       "[\n" (apply str (for [r rows] (str (pr-str r) "\n"))) "]\n"))
+
+(defn- page-row? [r] (.startsWith ^String (first r) "page/"))
+
+(defn- sample-row? [r] (.startsWith ^String (first r) "sample/"))
+
+(defn- wasm-row? [r] (.startsWith ^String (first r) "wasm/"))
+
+(defn- record-rows
+  "RESULTS' rows (none when it does not exist)"
+  [path]
+  (if (exists? path) (read-string (slurp-text path)) []))
+
+(defn- merged-text
+  "RESULTS' text with the rows of one verb (keep? false) replaced by rows, the other's kept"
+  [path keep? rows]
+  (results-text (vec (sort-by first (concat (filter keep? (record-rows path)) rows)))))
+
+(defn- plan-verdict
+  "a plan line's verdict [RESULT REASON]: [ID APP RUN MODE ARG], RUN the run's directory under work"
+  [work record [id app run m arg]]
+  (let [rd (str work "/" run)
+        [a b c] (str/split (str arg) #" ")]
+    (case m
+      ("self" "input" "drop" "args" "storage") (judge app rd {:record record})
+      "shift" (judge app rd {:record record :shift (Long/parseLong a)})
+      "vs" (judge a rd {:record record})
+      "digit" (judge app rd {:record record :digit [(Long/parseLong a) (Long/parseLong b) (Long/parseLong c)]})
+      [:none (str "unknown mode " m)])))
+
+(defn- read-plan [path]
+  (if (exists? path)
+    (vec (for [^String l (str/split-lines (slurp-text path)) :when (not= "" l)] (vec (.split l "\t" -1))))
+    []))
+
+;; JS8.3: the engine switch (bin/jsi wasm --check's engine/ rows, bin/lib/jsi/wasm.bash's jsi_wasm_engine)
+
+(defn- engine-row? [r] (.startsWith ^String (first r) "engine/"))
+
+(defn- engine-verdict
+  "an engine plan line's verdict [RESULT REASON]: [ID APP RUN MODE ARG], the page build's index.html run through the engine
+  switch (?engine=arbace) on the page world; first the run's evidence that jsi.wasm ran it, RUN/wasm.log (the shim's
+  --wasm-log: each module WebAssembly compiled, BYTES<TAB>SHA-256) holding WORK/engine.want's line (the page's jsi.wasm, its
+  engine.edn's :bytes and :sha256), else :fail (the app ran on the browser's engine); then the app's own statements as
+  plan-verdict's MODE judges them (self, shift K)"
+  [work record [id app run m arg :as p]]
+  (let [rd (str work "/" run)
+        want (str/trim (slurp-text (str work "/engine.want")))
+        log (str rd "/wasm.log")
+        ran (and (exists? log) (some #(= want %) (str/split-lines (slurp-text log))))]
+    (cond
+      (= m "BROKEN") [:none (str "broken: " arg)]
+      (not ran)
+      [:fail (str "jsi.wasm (" (str/replace want "\t" " ") ") never compiled: the app ran on the browser's engine")]
+      :else
+      (plan-verdict work record p))))
+
+(defn engine
+  "the engine switch's rows and controls: WORK/plan.tsv's lines [ID APP RUN MODE ARG] judged by engine-verdict, rows engine/APP,
+  the other lines the controls (a _check/ must pass, a _control/ fail), every one of CONTROLS planned; RESULTS' engine/ rows
+  compared (MODE record: written, the other verbs' rows kept)"
+  [work results-path classes-path controls-path mode]
+  (let [record (= mode "record")
+        plan (read-plan (str work "/plan.tsv"))
+        rows (vec (sort-by first (for [p plan :when (engine-row? p)] (into [(first p)] (engine-verdict work record p)))))
+        ctl (vec (for [p plan :when (not (engine-row? p))]
+                   (let [id (first p) want (if (.startsWith ^String id "_check/") :pass :fail) [v reason] (engine-verdict work record p)]
+                     [id (= v want) (str (nth p 1) " " (nth p 3) (when (seq (nth p 4)) (str " " (nth p 4))) " judged " (name v)
+                                         (when (seq reason) (str ": " reason)) ", must " (name want))])))
+        classes (classes-of classes-path)
+        unclassed (vec (for [r rows :when (and (not= :pass (second r)) (nil? (class-of classes r)))] r))
+        stale (classed-passing classes rows)
+        _ (doseq [s stale] (println (str "jsi engine: CLASSED PASSING: " s)))
+        planned-ctl (count (lines-of controls-path))
+        ok (and (seq rows) (empty? unclassed) (empty? stale) (every? second ctl) (some #(.startsWith ^String (first %) "_control/") ctl)
+                (= planned-ctl (count ctl)))
+        summary {:rows (count rows) :pass (count (filter #(= :pass (second %)) rows))
+                 :fail (count (filter #(= :fail (second %)) rows)) :controls (count ctl) :controls-held (count (filter second ctl))}]
+    (spit-text (str work "/results.edn") (results-text rows))
+    (doseq [r rows :when (not= :pass (second r))] (println (str "jsi engine: " (first r) " " (name (second r)) ": " (nth r 2))))
+    (doseq [r unclassed] (println (str "jsi engine: UNCLASSED " (first r))))
+    (doseq [[id held reason] ctl] (println (str "jsi engine: " (if held "held" "BROKEN") " " id ": " reason)))
+    (when (not= planned-ctl (count ctl)) (println (str "jsi engine: " planned-ctl " controls listed, " (count ctl) " judged")))
+    (println (str "jsi engine: " (pr-str summary)))
+    (cond
+      record (if ok
+               (do (spit-text results-path (merged-text results-path (complement engine-row?) rows))
+                   (println (str "jsi engine: recorded " results-path)))
+               (do (println "jsi engine: not recorded: the check fails") (System/exit 1)))
+      (not ok) (System/exit 1)
+      :else
+      (let [want (vec (filter engine-row? (record-rows results-path)))]
+        (when (not= want rows)
+          (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+            (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+              (println (str "jsi engine: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+          (System/exit 1))))
+    (System/exit 0)))
+
+(defn- control-of
+  "a control's plan line judged: [ID HELD REASON] (a _check/ must pass, a _control/ fail); MODE classed (JS7.8): the
+  subject's row page/APP judged self, then classed-verdict over classes"
+  [work record classes p]
+  (let [id (first p) want (if (.startsWith ^String id "_check/") :pass :fail)
+        [v reason] (if (= "classed" (nth p 3))
+                     (classed-verdict classes (str "page/" (nth p 1)) (plan-verdict work record (assoc p 3 "self")))
+                     (plan-verdict work record p))]
+    [id (= v want) (str (nth p 1) " " (nth p 3) (when (seq (nth p 4)) (str " " (nth p 4))) " judged " (name v)
+                        (when (seq reason) (str ": " reason)) ", must " (name want))]))
+
+(defn check [work results-path classes-path controls-path mode]
+  (let [record (= mode "record")
+        plan (read-plan (str work "/plan.tsv"))
+        verdict (fn [p] (plan-verdict work record p))
+        rows (vec (sort-by first (for [p plan :when (.startsWith ^String (first p) "page/")] (into [(first p)] (verdict p)))))
+        classes (classes-of classes-path)
+        ctl (vec (for [p plan :when (not (.startsWith ^String (first p) "page/"))] (control-of work record classes p)))
+        unclassed (vec (for [r rows :when (and (not= :pass (second r)) (nil? (class-of classes r)))] r))
+        stale (classed-passing classes rows)
+        ctl-bad (remove second ctl)
+        nctl (count (filter #(.startsWith ^String (first %) "_control/") ctl))
+        planned-ctl (count (lines-of controls-path))
+        ok (and (empty? unclassed) (empty? stale) (empty? ctl-bad) (pos? nctl) (= planned-ctl (count ctl)))
+        summary {:rows (count rows) :pass (count (filter #(= :pass (second %)) rows))
+                 :fail (count (filter #(= :fail (second %)) rows)) :controls (count ctl) :controls-held (count (filter second ctl))}
+        text (results-text rows)]
+    (spit-text (str work "/results.edn") text)
+    (doseq [r rows :when (not= :pass (second r))] (println (str "jsi page: " (first r) " " (name (second r)) ": " (nth r 2))))
+    (doseq [r unclassed] (println (str "jsi page: UNCLASSED " (first r))))
+    (doseq [s stale] (println (str "jsi page: CLASSED PASSING: " s)))
+    (doseq [[id held reason] ctl] (println (str "jsi page: " (if held "held" "BROKEN") " " id ": " reason)))
+    (when (not= planned-ctl (count ctl)) (println (str "jsi page: " planned-ctl " controls listed, " (count ctl) " judged")))
+    (println (str "jsi page: " (pr-str summary)))
+    (cond
+      record
+      (if (and ok (every? #(= :pass (second %)) rows))
+        (do (doseq [p plan :when (and (.startsWith ^String (first p) "page/") (exists? (str (expected-dir (nth p 1)) "/frames.edn")))]
+              (let [rec (read-string (slurp-text (str work "/" (nth p 2) "/frames.edn")))]
+                (spit-text (str (expected-dir (nth p 1)) "/digests.edn") (digests-text (nth p 1) rec))
+                (println (str "jsi page: recorded " (count rec) " digests into " (expected-dir (nth p 1)) "/digests.edn"))))
+            (spit-text results-path (merged-text results-path (complement page-row?) rows))
+            (println (str "jsi page: recorded " results-path)))
+        (do (println "jsi page: not recorded: the check fails") (System/exit 1)))
+      (not ok) (System/exit 1)
+      (not (exists? results-path)) (do (println (str "jsi page: no record " results-path " (--record writes it)")) (System/exit 1))
+      :else
+      ;; MODE essential (JS7.8, test/js/essential-page.txt): the record's rows of the IDs run, each listed ID run
+      (let [ids (set (map first rows))
+            want (vec (filter #(and (page-row? %) (or (not= mode "essential") (ids (first %)))) (record-rows results-path)))]
+        (when (not= want rows)
+          (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+            (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+              (println (str "jsi page: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+          (System/exit 1))))
+    (System/exit 0)))
+
+(defn- tsv [path] (vec (for [^String l (str/split-lines (slurp-text path)) :when (not= "" l)] (vec (.split l "\t" -1)))))
+
+(defn wasm [work results-path classes-path mode]
+  (let [record (= mode "record")
+        ;; JS8.2: WORK/plan.tsv, check's plan: an app run by jsi.wasm judged by its own statements (the digests always: the
+        ;; page/ row's), its rows wasm/APP and its controls
+        plan (read-plan (str work "/plan.tsv"))
+        rows (vec (sort-by first (concat (for [[id res reason] (tsv (str work "/rows.tsv"))] [id (keyword res) (or reason "")])
+                                         (for [p plan :when (.startsWith ^String (first p) "wasm/")] (into [(first p)] (plan-verdict work false p))))))
+        ctl (vec (concat (tsv (str work "/controls.tsv"))
+                         (for [p plan :when (not (.startsWith ^String (first p) "wasm/"))]
+                           (let [[id held reason] (control-of work false (classes-of classes-path) p)] [id (if held "held" "BROKEN") reason]))))
+        classes (classes-of classes-path)
+        unclassed (vec (for [r rows :when (and (not= :pass (second r)) (nil? (class-of classes r)))] r))
+        stale (classed-passing classes rows)
+        _ (doseq [s stale] (println (str "jsi wasm: CLASSED PASSING: " s)))
+        broken (remove #(= "held" (second %)) ctl)
+        ok (and (empty? unclassed) (empty? stale) (empty? broken) (some #(.startsWith ^String (first %) "_control/") ctl)
+                (every? #(.startsWith ^String (first %) "wasm/") rows))
+        summary {:rows (count rows) :pass (count (filter #(= :pass (second %)) rows))
+                 :fail (count (filter #(= :fail (second %)) rows)) :controls (count ctl)
+                 :controls-held (count (filter #(= "held" (second %)) ctl))}]
+    (spit-text (str work "/results.edn") (results-text rows))
+    (doseq [r rows :when (not= :pass (second r))] (println (str "jsi wasm: " (first r) " " (name (second r)) ": " (nth r 2))))
+    (doseq [r unclassed] (println (str "jsi wasm: UNCLASSED " (first r))))
+    (doseq [[id held reason] ctl] (println (str "jsi wasm: " held " " id ": " reason)))
+    (println (str "jsi wasm: " (pr-str summary)))
+    (cond
+      record (if ok
+               (do (spit-text results-path (merged-text results-path (complement wasm-row?) rows))
+                   (println (str "jsi wasm: recorded " results-path)))
+               (do (println "jsi wasm: not recorded: the check fails") (System/exit 1)))
+      (not ok) (System/exit 1)
+      :else
+      (let [want (vec (filter wasm-row? (record-rows results-path)))]
+        (when (not= want rows)
+          (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+            (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+              (println (str "jsi wasm: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+          (System/exit 1))))
+    (System/exit 0)))
+
+;; JS7.7: the samples' streams (bin/jsi page --samples, bin/lib/jsi/samples.bash)
+
+(defn- sample-dir [nm] (str "test/js/web/samples/" nm))
+
+(defn- sha256 ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))
+
+(defn- member-unknown?
+  "an UNKNOWN line of a member the world does not provide (a dictionary key the IDL does not define stays in the stream: the
+  user's ruling of 2026-12-12)"
+  [^String l]
+  (and (.startsWith l "UNKNOWN ") (not (re-find #": \S+ has no member " l))))
+
+(defn judge-sample
+  "a sample's run's verdict [RESULT REASON]: run the run's directory (build, status, out, err, frames.edn), frames the
+  frames it ran, digests the stream's recorded digests ({:console SHA :frames {N SHA}}; nil: not judged, the record's run).
+  :recorded when it ran (status 0, nothing on standard error, frame 0 and the frames, no member the world lacks) and its
+  stream is the recorded one; :fail with its first missing piece else."
+  [run frames digests]
+  (let [build (str run "/build")]
+    (if (exists? build)
+      [:fail (str "the build stopped: " (str/trim (slurp-text build)))]
+      (let [st (str/trim (slurp-text (str run "/status")))
+            err (slurp-text (str run "/err"))
+            out (slurp-text (str run "/out"))
+            rp (str run "/frames.edn")
+            rec (if (exists? rp) (read-string (slurp-text rp)) [])
+            missing (first (for [f rec l (:lines f) :when (member-unknown? l)] l))
+            err1 (first (str/split-lines (str err " ")))]
+        (cond
+          (not= st "0") [:fail (str "status " st ": " (if missing (str "first missing: " missing "; then " err1) err1))]
+          missing [:fail (str "first missing: " missing)]
+          (seq err) [:fail (str "standard error not empty: " err1)]
+          (not= (count rec) (inc frames)) [:fail (str "the recording has " (count rec) " frames, " (inc frames) " run")]
+          (nil? digests) [:recorded ""]
+          (empty? digests) [:fail "no recorded stream (bin/jsi page --samples --record records it)"]
+          (not= (:console digests) (sha256 out)) [:fail "the console differs from the recorded stream's"]
+          :else
+          (if-let [n (first (for [f rec :when (not= (:digest f) (get (:frames digests) (:frame f)))] (:frame f)))]
+            [:fail (str "frame " n ": the digest differs from the recorded stream's")]
+            [:recorded ""]))))))
+
+(defn- run-digests
+  "a run's stream as digests (judge-sample's form), nil when it has none: the controls judge by the runs of the same work"
+  [rd]
+  (when (exists? (str rd "/frames.edn"))
+    {:console (sha256 (slurp-text (str rd "/out")))
+     :frames (into {} (map (juxt :frame :digest) (read-string (slurp-text (str rd "/frames.edn")))))}))
+
+(defn- sample-digests [nm]
+  (let [p (str (sample-dir nm) "/digests.edn")] (when (exists? p) (read-string (slurp-text p)))))
+
+(defn- sample-digests-text [nm out rec]
+  (str ";; the stream of webgpu-samples' " nm " on jsi's page world (bin/jsi page --samples --record; doc/js/SPEC.md §16.3, JS7.7):\n"
+       ";; the console's SHA-256 and each frame's recorded lines' SHA-256, frame 0 the setup's. The sample states nothing to\n"
+       ";; judge by: this is its run's record, a later run held to it. Read by arbace.js.page. Read with the Clojure reader.\n"
+       "{:console " (pr-str (sha256 out)) "\n :frames {\n"
+       (apply str (for [f rec] (str "  " (:frame f) " " (pr-str (:digest f)) "\n"))) " }}\n"))
+
+(defn samples
+  "the samples' rows and controls: WORK/plan.tsv's lines ID<TAB>SAMPLE<TAB>RUN<TAB>MODE<TAB>FRAMES[<TAB>ARG]; MODE self (a
+  row sample/NAME), vs OTHER (the run judged by OTHER's stream, its run in WORK), drop, nobody (a run with a member of
+  the table left out, or without its index.html's body, judged by the subject's own run's stream in WORK), list (WORK/RUN/status the list check's on a list
+  with the sample flipped in: 0 judged :recorded). A _control/ line must judge :fail."
+  [work results-path classes-path controls-path mode]
+  (let [record (= mode "record") only (= mode "only")
+        classes (classes-of classes-path)
+        plan (vec (for [^String l (str/split-lines (slurp-text (str work "/plan.tsv"))) :when (not= "" l)] (vec (.split l "\t" -1))))
+        verdict (fn [[id nm run m frames arg]]
+                  (let [rd (str work "/" run) n (Long/parseLong frames)]
+                    (case m
+                      "self" (judge-sample rd n (when-not record (or (sample-digests nm) {})))
+                      ("drop" "nobody") (judge-sample rd n (or (run-digests (str work "/runs/" nm)) {}))
+                      "vs" (judge-sample rd n (or (run-digests (str work "/runs/" arg)) {}))
+                      "list" (if (= "0" (str/trim (slurp-text (str rd "/status"))))
+                               [:recorded ""]
+                               [:fail (str/trim (slurp-text (str rd "/out")))])
+                      ;; JS7.8: the subject's own row sample/NAME judged self, then a class naming it added
+                      "classed" (classed-verdict classes (str "sample/" nm)
+                                                 (judge-sample rd n (when-not record (or (sample-digests nm) {}))))
+                      [:none (str "unknown mode " m)])))
+        rows (vec (sort-by first (for [p plan :when (.startsWith ^String (first p) "sample/")] (into [(first p)] (verdict p)))))
+        ctl (vec (for [p plan :when (not (.startsWith ^String (first p) "sample/"))]
+                   (let [id (first p) [v reason] (verdict p)]
+                     [id (= v :fail) (str (nth p 1) " " (nth p 3) (when (seq (get p 5)) (str " " (get p 5))) " judged " (name v)
+                                          (when (seq reason) (str ": " reason)) ", must fail")])))
+        unclassed (vec (for [r rows :when (and (not (#{:pass :recorded} (second r))) (nil? (class-of classes r)))] r))
+        stale (classed-passing classes rows)
+        _ (doseq [s stale] (println (str "jsi page: CLASSED PASSING: " s)))
+        ctl-bad (remove second ctl)
+        planned-ctl (count (lines-of controls-path))
+        ok (and (empty? unclassed) (empty? stale) (or only (and (empty? ctl-bad) (pos? (count ctl)) (= planned-ctl (count ctl)))))
+        summary {:rows (count rows) :recorded (count (filter #(= :recorded (second %)) rows))
+                 :fail (count (filter #(= :fail (second %)) rows)) :controls (count ctl) :controls-held (count (filter second ctl))}]
+    (spit-text (str work "/results.edn") (results-text rows))
+    (doseq [r rows :when (not= :recorded (second r))]
+      (println (str "jsi page: " (first r) " " (name (second r)) " (" (or (some-> (class-of classes r) name) "unclassed") "): " (nth r 2))))
+    (doseq [r unclassed] (println (str "jsi page: UNCLASSED " (first r))))
+    (doseq [[id held reason] ctl] (println (str "jsi page: " (if held "held" "BROKEN") " " id ": " reason)))
+    (when (not= planned-ctl (count ctl)) (println (str "jsi page: " planned-ctl " controls listed, " (count ctl) " judged")))
+    (println (str "jsi page: samples " (pr-str summary)))
+    (cond
+      record
+      (if ok
+        (do (doseq [p plan]
+              (let [nm (nth p 1) rd (str work "/" (nth p 2))]
+                (when (and (.startsWith ^String (first p) "sample/")
+                           (= :recorded (first (judge-sample rd (Long/parseLong (nth p 4)) nil))))
+                  (spit-text (str (sample-dir nm) "/digests.edn")
+                             (sample-digests-text nm (slurp-text (str rd "/out")) (read-string (slurp-text (str rd "/frames.edn"))))))))
+            (spit-text results-path (merged-text results-path (complement sample-row?) rows))
+            (println (str "jsi page: recorded " results-path " and the streams' digests under test/js/web/samples/")))
+        (do (println "jsi page: not recorded: the check fails") (System/exit 1)))
+      (not ok) (System/exit 1)
+      only nil
+      :else
+      (let [want (vec (filter sample-row? (record-rows results-path)))]
+        (when (not= want rows)
+          (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+            (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+              (println (str "jsi page: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+          (System/exit 1))))
+    (System/exit 0)))
+
+(defn -main [verb & args]
+  (case verb
+    "engine" (apply engine args) ; JS8.3
+    "check" (apply check args)
+    "wasm" (apply wasm args)
+    "samples" (apply samples args)
+    (do (println (str "arbace.js.page: unknown verb " verb)) (System/exit 2))))

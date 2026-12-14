@@ -1,0 +1,99 @@
+;; jrt: jdk.internal.misc.VM and CDS, the two VM services the translated JDK classes call
+;; (JRT-SOURCES.md, the shim edge: VM.getSavedProperty and isBooted, CDS.initializeFromArchive
+;; and getRandomSeedForDumping). Added with j2g (doc/go/J2G-NOTES.md): Integer$IntegerCache's
+;; and the other caches' static initializers call them.
+(in-ns 'go.arbace.jrt)
+
+(go/file "vm.go"
+  :imports [[sync "sync"]])
+
+(go/type VM "VM is jdk.internal.misc.VM: the VM's state, as the translated classes ask for it.\n"
+  (struct Object))
+
+(go/var VM_class
+  (Define (addr (lit ClassInfo :Name "jdk.internal.misc.VM" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Object_class :Go "arbace/jrt.VM"))))
+
+(go/func VM_GetSavedProperty_String__String
+  "VM_GetSavedProperty_String__String is VM.getSavedProperty: the system properties saved at the
+VM's start for the JDK's internal use. There are none: the caches it configures
+(java.lang.Integer.IntegerCache.high) keep their defaults, as on a JVM started without -D.\n"
+  ^{:tag (* String)} [^{:tag (* String)} key]
+  nil)
+
+(go/func VM_GetNanoTimeAdjustment_J__J
+  "VM_GetNanoTimeAdjustment_J__J is VM.getNanoTimeAdjustment (java.time.Clock's system clock;
+JRT-NOTES.md, \"Time\"): the host's wall clock as nanoseconds from the second offset, or -1 when
+that is more than 2^32 seconds away (the JDK's sentinel, after which Clock takes a new offset).
+The host's clock has Go's precision, nanoseconds on Linux, as the JDK's clock_gettime.\n"
+  ^int64 [^int64 offset]
+  (let [now (.Now (CurrentHost))
+        diff (- (.Unix now) offset)]
+    (when (or (> diff 4294967296) (< diff -4294967296))
+      (return -1))
+    (+ (* diff 1000000000) (conv int64 (.Nanosecond now)))))
+
+(go/func VM_IsBooted__Z "VM_IsBooted__Z is VM.isBooted: the program runs after initialization.\n"
+  ^bool []
+  true)
+
+(go/func VM_IsDirectMemoryPageAligned__Z
+  "VM_IsDirectMemoryPageAligned__Z is VM.isDirectMemoryPageAligned (java-ffm-1127: SegmentFactories' native segments,
+the foreign memory API's arenas): false, as on a JVM started without -Dsun.nio.PageAlignDirectMemory=true (the JDK
+reads it from the saved properties, which jrt has none of: VM_GetSavedProperty_String__String).\n"
+  ^bool []
+  false)
+
+(go/type CDS "CDS is jdk.internal.misc.CDS: class data sharing, which jrt has not.\n"
+  (struct Object))
+
+(go/var CDS_class
+  (Define (addr (lit ClassInfo :Name "jdk.internal.misc.CDS" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Object_class :Go "arbace/jrt.CDS"))))
+
+(go/func CDS_InitializeFromArchive_Class__V
+  "CDS_InitializeFromArchive_Class__V is CDS.initializeFromArchive: nothing archived, so the
+class initializes its statics itself, as on a JVM without an archive.\n"
+  [^{:tag (* Class)} c])
+
+(go/func CDS_GetRandomSeedForDumping__J "CDS_GetRandomSeedForDumping__J is CDS.getRandomSeedForDumping: 0, not dumping.\n"
+  ^int64 []
+  0)
+
+;; ghidra-job4-1203: the members the Ghidra demo's programs reach beyond these (job 3's j2g report: sun.management's
+;; MemoryImpl, the Kerberos replay cache's DflCache, jdk.internal.util.ReferencedKeyMap)
+
+(go/func VM_GetFinalRefCount__I
+  "VM_GetFinalRefCount__I is VM.getFinalRefCount (MemoryMXBean.getObjectPendingFinalizationCount): the objects pending
+for finalization. jdk26u counts the FinalReferences enqueued and not yet taken by the thread \"Finalizer\"
+(ReferenceQueue's enqueue and poll0, VM.addFinalRefCount); jrt's are the objects queued for it (finalize.ae's
+finalQueue: Go found them unreachable, their finalize() not yet started).\n"
+  ^int32 []
+  (.Lock finalMu)
+  (defer (.Unlock finalMu))
+  (conv int32 (len finalQueue)))
+
+(go/func VM_Geteuid__J
+  "VM_Geteuid__J is VM.geteuid: the process's effective user ID, -1 when it is not available (the box: no operating
+system; management_linux.ae's and management_tamago.ae's hostEuid).\n"
+  ^int64 []
+  (hostEuid))
+
+(go/func CDS_IsSingleThreadVM__Z
+  "CDS_IsSingleThreadVM__Z is CDS.isSingleThreadVM: whether the VM dumps a static archive (in one thread); never,
+as CDS_GetRandomSeedForDumping__J says.\n"
+  ^bool []
+  false)
+
+(go/var ^{:tag sync/Mutex} cdsKeepMu)
+(go/var ^{:doc "cdsKeepAlive: CDS.keepAlive's objects, kept reachable for the program's life (cdsKeepMu)\n"
+          :tag (slice any)} cdsKeepAlive)
+
+(go/func CDS_KeepAlive_O__V
+  "CDS_KeepAlive_O__V is CDS.keepAlive (ReferencedKeyMap.prepareForAOTCache, which the JVM calls only while it dumps
+an archive, never here): the object kept reachable for the program's life, as jdk26u adds it to its keepAliveList
+(its assertions that the VM is dumping are off, as the JDK's system assertions by default).\n"
+  [^any s]
+  (.Lock cdsKeepMu)
+  (set! cdsKeepAlive (append cdsKeepAlive s))
+  (.Unlock cdsKeepMu))

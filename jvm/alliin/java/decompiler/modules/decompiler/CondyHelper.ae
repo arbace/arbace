@@ -1,0 +1,187 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/CondyHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps ConstExprent
+                                             Exprent
+                                             FieldExprent
+                                             InvocationExprent
+                                             InvocationExprent$InvocationType
+                                             InvocationExprent$Type)
+        '(decompiler.struct StructClass)
+        '(decompiler.struct.attr StructBootstrapMethodsAttribute StructGeneralAttribute)
+        '(decompiler.struct.consts LinkConstant PooledConstant PrimitiveConstant)
+        '(decompiler.struct.gen FieldDescriptor MethodDescriptor VarType)
+        '(java.util Arrays Collections List))
+
+(defclass ^:public CondyHelper
+  (field ^:private ^:static ^:final ^String CONSTANT_BOOTSTRAPS_CLASS
+    "java/lang/invoke/ConstantBootstraps")
+
+  (method ^:public ^:static simplifyCondy ^Exprent [^InvocationExprent condyExpr]
+    (if (not (identical? (.getInvocationType condyExpr)
+                         InvocationExprent$InvocationType/CONSTANT_DYNAMIC))
+        condyExpr
+        (let [method (.getBootstrapMethod condyExpr)]
+          (if (not (.equals "java/lang/invoke/ConstantBootstraps" (.-classname method)))
+              condyExpr
+              (switch (.-elementname method)
+                "nullConstant" (.setWasCondy (ConstExprent. VarType/VARTYPE_NULL nil nil) true)
+                "primitiveClass"
+                  (do
+                    (let [desc (.getName condyExpr)]
+                      (when (and (== (.length desc) 1) (.contains "ZCBSIJFDV" desc))
+                        (let [type (VarType. desc false)]
+                          (return (.setWasCondy (ConstExprent.
+                                                  VarType/VARTYPE_CLASS
+                                                  (ExprProcessor/getCastTypeName type)
+                                                  nil)
+                                                true)))))
+                    condyExpr)
+                "enumConstant"
+                  (let [typeName (.-value (.getExprType condyExpr))]
+                    (FieldExprent. (.getName condyExpr)
+                                   typeName
+                                   true
+                                   nil
+                                   (FieldDescriptor/parseDescriptor (java-str "L" typeName ";"))
+                                   nil
+                                   false
+                                   true))
+                "getStaticFinal"
+                  (let [^{:tag (List PooledConstant)} constArgs (.getBootstrapArguments condyExpr)
+                        fieldType (.-value (.getExprType condyExpr))
+                        ^:mutable ^String ownerClass nil]
+                    (if (== (.size constArgs) 1)
+                        (let [ownerName (cast PooledConstant (.get constArgs 0))]
+                          (when-not (instance? PrimitiveConstant ownerName) (return condyExpr))
+                          (set! ownerClass (.toString (.-value (cast PrimitiveConstant ownerName)))))
+                        (do
+                          (when-not (identical? (.-type (.getExprType condyExpr))
+                                                (.-type VarType/VARTYPE_OBJECT))
+                            (return condyExpr))
+                          (set! ownerClass fieldType)))
+                    (FieldExprent. (.getName condyExpr)
+                                   ownerClass
+                                   true
+                                   nil
+                                   (FieldDescriptor/parseDescriptor fieldType)
+                                   nil
+                                   false
+                                   true))
+                ("fieldVarHandle" "staticFieldVarHandle")
+                  (if (DecompilerContext/getOption "decompile-complex-constant-dynamic")
+                      (let [isStatic (.startsWith (.-elementname method) "static")
+                            ^{:tag (List PooledConstant)} constArgsx (.getBootstrapArguments
+                                                                       condyExpr)
+                            fieldName (.getName condyExpr)]
+                        (if (and (== (.size constArgsx) 2)
+                                 (instance? PrimitiveConstant (.get constArgsx 0)))
+                            (let [ownerClassx (.getString
+                                                (cast PrimitiveConstant (.get constArgsx 0)))]
+                              (CondyHelper/constructVarHandle
+                                fieldName
+                                ownerClassx
+                                (cast PooledConstant (.get constArgsx 1))
+                                isStatic))
+                            condyExpr))
+                      condyExpr)
+                "arrayVarHandle"
+                  (if (DecompilerContext/getOption "decompile-complex-constant-dynamic")
+                      (let [^{:tag (List PooledConstant)} constArgsx (.getBootstrapArguments
+                                                                       condyExpr)]
+                        (if (not (== (.size constArgsx) 1))
+                            ^Exprent condyExpr
+                            ^Exprent (CondyHelper/constructArrayVarHandleExprent
+                                       (cast PooledConstant (.get constArgsx 0)))))
+                      condyExpr)
+                condyExpr)))))
+
+  (method ^:private ^:static constructVarHandle ^Exprent [^String fieldName ^String fieldOwner
+                                                          ^PooledConstant fieldType
+                                                          ^boolean isStatic]
+    (let [^Exprent lookupExprent (CondyHelper/constructLookupExprent)
+          ownerClassClass (VarType. fieldOwner false)
+          ^Exprent ownerClassConst (ConstExprent.
+                                     VarType/VARTYPE_CLASS
+                                     (ExprProcessor/getCastTypeName ownerClassClass)
+                                     nil)
+          ^Exprent fieldNameConst (ConstExprent. VarType/VARTYPE_STRING fieldName nil)
+          fieldTypeConst (CondyHelper/toClassExprent fieldType)]
+      (CondyHelper/constructFindVarHandleExprent
+        isStatic
+        lookupExprent
+        ownerClassConst
+        fieldNameConst
+        fieldTypeConst)))
+
+  (method ^:private ^:static toClassExprent ^Exprent [^PooledConstant constant]
+    (let [^:mutable ^Exprent constExpr nil]
+      (if (instance? PrimitiveConstant constant)
+          (let [fieldTypeClass (VarType. (.getString (cast PrimitiveConstant constant)) false)]
+            (set! constExpr
+                  (ConstExprent. VarType/VARTYPE_CLASS
+                                 (ExprProcessor/getCastTypeName fieldTypeClass)
+                                 nil)))
+          (set! constExpr (CondyHelper/toCondyExprent (cast LinkConstant constant))))
+      constExpr))
+
+  (method ^:private ^:static toCondyExprent ^Exprent [^LinkConstant fieldType]
+    (let [cl (cast StructClass
+                   (DecompilerContext/getContextProperty DecompilerContext/CURRENT_CLASS))
+          bootstrap (cast StructBootstrapMethodsAttribute
+                          (.getAttribute cl StructGeneralAttribute/ATTRIBUTE_BOOTSTRAP_METHODS))
+          ^:mutable ^LinkConstant bootstrapMethod nil
+          ^:mutable ^{:tag (List PooledConstant)} constArgs nil]
+      (when (some? bootstrap)
+        (set! bootstrapMethod (.getMethodReference bootstrap (.-index1 fieldType)))
+        (set! constArgs (.getMethodArguments bootstrap (.-index1 fieldType))))
+      (let [arg (InvocationExprent. 18 fieldType bootstrapMethod constArgs nil nil)
+            fieldTypeConst (CondyHelper/simplifyCondy arg)]
+        (when (instance? ConstExprent fieldTypeConst)
+          (.setWasCondy (cast ConstExprent fieldTypeConst) false))
+        fieldTypeConst)))
+
+  (method ^:private ^:static constructLookupExprent ^InvocationExprent []
+    (let [exprent (InvocationExprent.)]
+      (.setName exprent "lookup")
+      (.setClassname exprent "java/lang/invoke/MethodHandles")
+      (let [desc "()Ljava/lang/invoke/MethodHandles$Lookup;"]
+        (.setStringDescriptor exprent desc)
+        (.setDescriptor exprent (MethodDescriptor/parseDescriptor desc))
+        (.setFunctype exprent InvocationExprent$Type/GENERAL)
+        (.setStatic exprent true)
+        exprent)))
+
+  (method ^:private ^:static constructFindVarHandleExprent ^InvocationExprent [^boolean isStatic
+                                                                               ^Exprent lookup
+                                                                               ^Exprent ownerClass
+                                                                               ^Exprent fieldName
+                                                                               ^Exprent fieldClass]
+    (let [exprent (InvocationExprent.)]
+      (.setName exprent ^String (if isStatic "findStaticVarHandle" "findVarHandle"))
+      (.setClassname exprent "java/lang/invoke/MethodHandles$Lookup")
+      (let [desc
+              "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"]
+        (.setStringDescriptor exprent desc)
+        (.setDescriptor exprent (MethodDescriptor/parseDescriptor desc))
+        (.setFunctype exprent InvocationExprent$Type/GENERAL)
+        (.setStatic exprent false)
+        (.setInstance exprent lookup)
+        (.setLstParameters exprent
+                           (Arrays/asList (new Exprent/1 [ownerClass fieldName fieldClass])))
+        (.markWasLazyCondy exprent))))
+
+  (method ^:private ^:static constructArrayVarHandleExprent ^InvocationExprent [^PooledConstant classConst]
+    (let [exprent (InvocationExprent.)]
+      (.setName exprent "arrayElementVarHandle")
+      (.setClassname exprent "java/lang/invoke/MethodHandles")
+      (let [desc "(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"]
+        (.setStringDescriptor exprent desc)
+        (.setDescriptor exprent (MethodDescriptor/parseDescriptor desc))
+        (.setFunctype exprent InvocationExprent$Type/GENERAL)
+        (.setStatic exprent true)
+        (let [classExpr (CondyHelper/toClassExprent classConst)]
+          (.setLstParameters exprent (Collections/singletonList classExpr))
+          (.markWasLazyCondy exprent))))))

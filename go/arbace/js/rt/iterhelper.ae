@@ -1,0 +1,737 @@
+(in-ns 'go.arbace.js.rt) ^{:go/comments [[3 1 "// Iterator Helper objects (ECMA-262's %IteratorHelperPrototype% and the lazy helpers of Iterator.prototype; doc/js/SPEC.md"] [4 1 "// §12; JS5.8). ECMA-262 writes each helper as an abstract closure run by CreateIteratorFromClosure, a generator whose"] [5 1 "// brand is \"Iterator Helper\": its Yield suspends it, GeneratorResume and GeneratorResumeAbrupt resume it, and"] [6 1 "// [[GeneratorState]] is suspended-start, suspended-yield, executing or completed. jsi writes each closure as a step"] [7 1 "// function that runs to its next Yield (the value) or to its end (done; abrupt through the agent's register), and a"] [8 1 "// return function that is the closure's answer to a return completion at its Yield (IfAbruptCloseIterator, or flatMap's"] [9 1 "// inner then outer close, or IteratorCloseAll). No coroutine is needed: a helper's state between two steps is its"] [10 1 "// captured variables, as an Array Iterator's is."] [11 1 "//"] [12 1 "// [[UnderlyingIterators]] (iterator-sequencing and joint-iteration's generalisation of [[UnderlyingIterator]]) is the list"] [13 1 "// return() closes in reverse order (IteratorCloseAll) when the helper is still in suspended-start: one record for the"] [14 1 "// Iterator.prototype helpers, none for Iterator.concat, the open ones for Iterator.zip and zipKeyed (the list the closure"] [15 1 "// itself keeps up to date)."] [17 1 "// The [[GeneratorState]] of an Iterator Helper."] [25 1 "// itrHelper is an Iterator Helper object."] [29 38 "// [[UnderlyingIterators]]"] [30 38 "// to the next Yield: its value, or done (abrupt: the register)"] [31 38 "// the closure's handling of a return completion at its Yield"] [34 1 "// itrNewHelper is CreateIteratorFromClosure(closure, \"Iterator Helper\", %IteratorHelperPrototype%) with its"] [35 1 "// [[UnderlyingIterators]]."] [42 1 "// itrHelperOf is RequireInternalSlot(this, [[UnderlyingIterators]])."] [52 1 "// itrHelperNext is %IteratorHelperPrototype%.next ( ): GeneratorResume(this, undefined, \"Iterator Helper\")."] [77 1 "// itrHelperReturn is %IteratorHelperPrototype%.return ( ): in suspended-start the helper completed and its underlying"] [78 1 "// iterators closed (IteratorCloseAll), else GeneratorResumeAbrupt with a return completion."] [105 1 "// itrCloseAll is IteratorCloseAll ( iters, completion ): each closed in reverse order, the completion threaded through"] [106 1 "// (CtlThrow with the agent's register holding the value)."] [114 1 "// itrStep is IteratorStep: the iterator's next called, done read (the value never read)."] [135 1 "// itrCloseOne is the closure's IfAbruptCloseIterator(completion, iterated) for a return completion at its Yield."] [140 1 "// itrMapper is the receiver of a helper that takes a callback, validated: the record, or nil (abrupt)."] [145 1 "// itrMap is Iterator.prototype.map ( mapper )."] [167 1 "// itrFilter is Iterator.prototype.filter ( predicate )."] [193 1 "// itrLimit is take's and drop's limit: ToNumber (its throw closing the receiver), NaN, a negative integer or one above"] [194 1 "// 2^53 - 1 (+Infinity allowed) a RangeError"] [195 1 "// (closing it), then the record; nil when abrupt."] [218 1 "// itrTake is Iterator.prototype.take ( limit )."] [240 1 "// itrDrop is Iterator.prototype.drop ( limit )."] [263 1 "// itrFlatMap is Iterator.prototype.flatMap ( mapper ): each mapped value flattened (GetIteratorFlattenable,"] [264 1 "// reject-primitives); a return at a Yield closes the inner iterator, then the outer (the inner's throw closing the outer"] [265 1 "// with it)."] [311 1 "// itrSize is chunks' and windows' size: a Number never coerced, integral (else a TypeError), from 1 to 2^32 - 1 (else a"] [312 1 "// RangeError), the receiver closed on either; ok false when abrupt."] [328 1 "// itrChunks is Iterator.prototype.chunks ( chunkSize ) (iterator-chunking): arrays of chunkSize values, the last one"] [329 1 "// shorter when the values run out."] [372 1 "// itrWindows is Iterator.prototype.windows ( windowSize [ , undersized ] ) (iterator-chunking): sliding windows of"] [373 1 "// windowSize values, each a fresh array; undersized \"only-full\" (the default) or \"allow-partial\", which yields the values"] [374 1 "// once when they are fewer than windowSize."] [434 1 "// iteratorConcat is Iterator.concat ( ...items ) (iterator-sequencing): each item an object with a callable @@iterator,"] [435 1 "// read once here; each opened in turn when the previous one is done, its values yielded in fresh results."] [487 1 "// itrRemove takes r out of the list (the open iterators)."] [498 1 "// itrZipMode is GetOptionsObject's options, their \"mode\" and, in mode \"longest\", their \"padding\": the mode, the padding"] [499 1 "// option and ok."] [538 1 "// iteratorZip is Iterator.zip ( iterables [ , options ] ) (joint-iteration)."] [607 1 "// iteratorZipKeyed is Iterator.zipKeyed ( iterables [ , options ] ) (joint-iteration): the iterables' own enumerable"] [608 1 "// properties whose values are not undefined, in [[OwnPropertyKeys]] order; each result a null-prototype object."] [672 1 "// itrZip is IteratorZip ( iters, mode, padding, finishResults ): the helper whose [[UnderlyingIterators]] is the list of"] [673 1 "// the open iterators, kept by the closure."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[108 25] [108 33] [210 35] [361 27] [423 27] [440 28] [469 30] [527 47] [530 31] [541 32] [596 29] [653 31] [685 13] [685 20] [710 17] [710 24]]} (go/file "iterhelper.go" :imports [])
+
+;; Iterator Helper objects (ECMA-262's %IteratorHelperPrototype% and the lazy helpers of Iterator.prototype; doc/js/SPEC.md
+;; §12; JS5.8). ECMA-262 writes each helper as an abstract closure run by CreateIteratorFromClosure, a generator whose
+;; brand is "Iterator Helper": its Yield suspends it, GeneratorResume and GeneratorResumeAbrupt resume it, and
+;; [[GeneratorState]] is suspended-start, suspended-yield, executing or completed. jsi writes each closure as a step
+;; function that runs to its next Yield (the value) or to its end (done; abrupt through the agent's register), and a
+;; return function that is the closure's answer to a return completion at its Yield (IfAbruptCloseIterator, or flatMap's
+;; inner then outer close, or IteratorCloseAll). No coroutine is needed: a helper's state between two steps is its
+;; captured variables, as an Array Iterator's is.
+;;
+;; [[UnderlyingIterators]] (iterator-sequencing and joint-iteration's generalisation of [[UnderlyingIterator]]) is the list
+;; return() closes in reverse order (IteratorCloseAll) when the helper is still in suspended-start: one record for the
+;; Iterator.prototype helpers, none for Iterator.concat, the open ones for Iterator.zip and zipKeyed (the list the closure
+;; itself keeps up to date).
+
+
+^{:go/pos {:doc [17 1] :lparen [18 7] :rparen [23 1] :tok-pos [18 1]}} (go/const "The [[GeneratorState]] of an Iterator Helper.\n"
+  [^{:tag ^{:go/pos {:name-pos [19 11]}} uint8 :val 0 :go/pos {:name-pos [19 2]}} itrStart ^{:go/pos {:name-pos [19 19]}} iota]
+  [^{:val 1 :go/pos {:name-pos [20 2]}} itrYield]
+  [^{:val 2 :go/pos {:name-pos [21 2]}} itrRunning]
+  [^{:val 3 :go/pos {:name-pos [22 2]}} itrDone])
+
+
+
+^{:go/pos {:doc [25 1] :tok-pos [26 1]}} (go/type ^{:go/pos {:name-pos [26 6]}} itrHelper "itrHelper is an Iterator Helper object.\n" ^{:go/pos {:lbrace [26 23] :rbrace [32 1] :struct [26 16]}} (struct
+    ^{:go/pos {:name-pos [27 2]}} Ordinary
+    ^{:tag ^{:go/pos {:name-pos [28 8]}} uint8 :go/pos {:name-pos [28 2]}} state
+    ^{:tag ^{:go/pos {:star [29 8]}} (* ^{:go/pos {:lbrack [29 9]}} (slice ^{:go/pos {:star [29 11]}} (* ^{:go/pos {:name-pos [29 12]}} IteratorRecord))) :go/pos {:name-pos [29 2]}} under ; [[UnderlyingIterators]]
+    ^{:tag ^{:go/pos {:func [30 8]}} (func ^{:go/pos {:closing [30 22] :opening [30 12]}} [^{:tag ^{:go/pos {:star [30 16]}} (* ^{:go/pos {:name-pos [30 17]}} Agent) :go/pos {:name-pos [30 13]}} ag] ^{:go/pos {:closing [30 36] :opening [30 24]}} [^{:go/pos {:name-pos [30 25]}} Value ^{:go/pos {:name-pos [30 32]}} bool]) :go/pos {:name-pos [30 2]}} step ; to the next Yield: its value, or done (abrupt: the register)
+    ^{:tag ^{:go/pos {:func [31 8]}} (func ^{:go/pos {:closing [31 22] :opening [31 12]}} [^{:tag ^{:go/pos {:star [31 16]}} (* ^{:go/pos {:name-pos [31 17]}} Agent) :go/pos {:name-pos [31 13]}} ag]) :go/pos {:name-pos [31 2]}} ret)) ; the closure's handling of a return completion at its Yield
+
+
+
+
+^{:go/pos {:doc [34 1] :func [36 1] :lbrace [36 123] :rbrace [40 1] :return [39 2]}} (go/func ^{:go/pos {:name-pos [36 6]}} itrNewHelper "itrNewHelper is CreateIteratorFromClosure(closure, \"Iterator Helper\", %IteratorHelperPrototype%) with its\n[[UnderlyingIterators]].\n" ^{:tag ^{:go/pos {:star [36 112]}} (* ^{:go/pos {:name-pos [36 113]}} itrHelper) :go/pos {:closing [36 110] :opening [36 18]}} [^{:tag ^{:go/pos {:star [36 22]}} (* ^{:go/pos {:name-pos [36 23]}} Agent) :go/pos {:name-pos [36 19]}} ag ^{:tag ^{:go/pos {:lbrack [36 36]}} (slice ^{:go/pos {:star [36 38]}} (* ^{:go/pos {:name-pos [36 39]}} IteratorRecord)) :go/pos {:name-pos [36 30]}} under ^{:tag ^{:go/pos {:func [36 60]}} (func ^{:go/pos {:closing [36 74] :opening [36 64]}} [^{:tag ^{:go/pos {:star [36 68]}} (* ^{:go/pos {:name-pos [36 69]}} Agent) :go/pos {:name-pos [36 65]}} ag] ^{:go/pos {:closing [36 88] :opening [36 76]}} [^{:go/pos {:name-pos [36 77]}} Value ^{:go/pos {:name-pos [36 84]}} bool]) :go/pos {:name-pos [36 55]}} step ^{:tag ^{:go/pos {:func [36 95]}} (func ^{:go/pos {:closing [36 109] :opening [36 99]}} [^{:tag ^{:go/pos {:star [36 103]}} (* ^{:go/pos {:name-pos [36 104]}} Agent) :go/pos {:name-pos [36 100]}} ag]) :go/pos {:name-pos [36 91]}} ret]
+  (let [^{:go/pos {:name-pos [37 2] :tok-pos [37 4]}} h ^{:go/pos {:op-pos [37 7]}} (addr ^{:go/acolon {2 [37 23] 4 [37 37] 6 [37 48]} :go/apos {2 [37 18] 4 [37 33] 6 [37 45]} :go/pos {:lbrace [37 17] :rbrace [37 53]}} (lit ^{:go/pos {:name-pos [37 8]}} itrHelper :under ^{:go/pos {:op-pos [37 25]}} (addr ^{:go/pos {:name-pos [37 26]}} under) :step ^{:go/pos {:name-pos [37 39]}} step :ret ^{:go/pos {:name-pos [37 50]}} ret))]
+    ^{:go/via [Ordinary] :go/pos {:dot [38 3] :lparen [38 16] :name-pos [38 4] :rparen [38 76]}} (.initOrdinary ^{:go/pos {:name-pos [38 2]}} h ^{:go/pos {:name-pos [38 17]}} ag ^{:go/pos {:name-pos [38 21]}} h ^{:go/pos {:dot [38 32] :lparen [38 42] :name-pos [38 33] :rparen [38 75]}} (.Intrinsic ^{:go/pos {:dot [38 26] :name-pos [38 27]}} (.-Realm ^{:go/pos {:name-pos [38 24]}} ag) ^{:go/pos {:name-pos [38 43]}} IntrinsicIteratorHelperPrototype))
+    ^{:go/pos {:name-pos [39 9]}} h))
+
+
+
+^{:go/pos {:doc [42 1] :func [43 1] :lbrace [43 67] :rbrace [50 1] :return [49 2]}} (go/func ^{:go/pos {:name-pos [43 6]}} itrHelperOf "itrHelperOf is RequireInternalSlot(this, [[UnderlyingIterators]]).\n" ^{:tag ^{:go/pos {:star [43 56]}} (* ^{:go/pos {:name-pos [43 57]}} itrHelper) :go/pos {:closing [43 54] :opening [43 17]}} [^{:tag ^{:go/pos {:star [43 21]}} (* ^{:go/pos {:name-pos [43 22]}} Agent) :go/pos {:name-pos [43 18]}} ag ^{:tag ^{:go/pos {:name-pos [43 34]}} Value :go/pos {:name-pos [43 29]}} this ^{:tag ^{:go/pos {:name-pos [43 48]}} string :go/pos {:name-pos [43 41]}} method]
+  (let [^{:go/pos {:tok-pos [44 8]}} (values ^{:go/pos {:name-pos [44 2]}} h ^{:go/pos {:name-pos [44 5]}} ok) ^{:go/pos {:dot [44 15] :lparen [44 16] :rparen [44 27]}} (assert ^{:go/pos {:star [44 17]}} (* ^{:go/pos {:name-pos [44 18]}} itrHelper) ^{:go/pos {:name-pos [44 11]}} this)]
+    ^{:go/pos {:if [45 2] :lbrace [45 9] :rbrace [48 2]}} (when ^{:go/pos {:op-pos [45 5]}} (not ^{:go/pos {:name-pos [45 6]}} ok)
+      ^{:go/pos {:dot [46 5] :lparen [46 11] :name-pos [46 6] :rparen [46 112]}} (.Throw ^{:go/pos {:name-pos [46 3]}} ag ^{:go/pos {:name-pos [46 12]}} TypeError ^{:go/apos {1 [46 23] 3 [46 59]} :go/ops [[46 51] [46 58]] :go/pos {:op-pos [46 58]}} (+ "%IteratorHelperPrototype%." ^{:go/pos {:name-pos [46 52]}} method " called on an object that is not an Iterator Helper"))
+      ^{:go/apos {1 [47 10]} :go/pos {:return [47 3]}} (return nil))
+
+    ^{:go/pos {:name-pos [49 9]}} h))
+
+
+
+^{:go/pos {:doc [52 1] :func [53 1] :lbrace [53 70] :rbrace [75 1] :return [74 2]}} (go/func ^{:go/pos {:name-pos [53 6]}} itrHelperNext "itrHelperNext is %IteratorHelperPrototype%.next ( ): GeneratorResume(this, undefined, \"Iterator Helper\").\n" ^{:tag ^{:go/pos {:name-pos [53 64]}} Value :go/pos {:closing [53 62] :opening [53 19]}} [^{:tag ^{:go/pos {:star [53 23]}} (* ^{:go/pos {:name-pos [53 24]}} Agent) :go/pos {:name-pos [53 20]}} ag ^{:tag ^{:go/pos {:name-pos [53 36]}} Value :go/pos {:name-pos [53 31]}} this ^{:tag ^{:go/pos {:lbrack [53 45]}} (slice ^{:go/pos {:name-pos [53 47]}} Value) :go/pos {:name-pos [53 43]}} _ ^{:tag ^{:go/pos {:name-pos [53 56]}} Object :go/pos {:name-pos [53 54]}} _]
+  (let [^{:go/pos {:name-pos [54 2] :tok-pos [54 4]}} h ^{:go/apos {3 [54 29]} :go/pos {:lparen [54 18] :rparen [54 35]}} (^{:go/pos {:name-pos [54 7]}} itrHelperOf ^{:go/pos {:name-pos [54 19]}} ag ^{:go/pos {:name-pos [54 23]}} this "next")]
+    ^{:go/pos {:if [55 2] :lbrace [55 14] :rbrace [57 2]}} (when ^{:go/apos {2 [55 10]} :go/pos {:op-pos [55 7]}} (== ^{:go/pos {:name-pos [55 5]}} h nil)
+      ^{:go/apos {1 [56 10]} :go/pos {:return [56 3]}} (return nil))
+
+    ^{:go/pos {:lbrace [58 17] :rbrace [63 2] :switch [58 2]}} (switch ^{:go/pos {:dot [58 10] :name-pos [58 11]}} (.-state ^{:go/pos {:name-pos [58 9]}} h)
+      ^{:go/pos {:case [59 2] :colon [59 17]}} (case [^{:go/pos {:name-pos [59 7]}} itrRunning]
+        ^{:go/pos {:return [60 3]}} (return ^{:go/apos {3 [60 30]} :go/pos {:dot [60 12] :lparen [60 18] :name-pos [60 13] :rparen [60 70]}} (.Throw ^{:go/pos {:name-pos [60 10]}} ag ^{:go/pos {:name-pos [60 19]}} TypeError "the Iterator Helper is already running")))
+      ^{:go/pos {:case [61 2] :colon [61 14]}} (case [^{:go/pos {:name-pos [61 7]}} itrDone]
+        ^{:go/pos {:return [62 3]}} (return ^{:go/apos {3 [62 43]} :go/pos {:lparen [62 25] :rparen [62 47]}} (^{:go/pos {:name-pos [62 10]}} arrayIterResult ^{:go/pos {:name-pos [62 26]}} ag ^{:go/pos {:lbrace [62 39] :rbrace [62 40]}} (lit ^{:go/pos {:name-pos [62 30]}} Undefined) true))))
+
+    ^{:go/pos {:tok-pos [64 10]}} (set! ^{:go/pos {:dot [64 3] :name-pos [64 4]}} (.-state ^{:go/pos {:name-pos [64 2]}} h) ^{:go/pos {:name-pos [64 12]}} itrRunning)
+    (let [^{:go/pos {:tok-pos [65 10]}} (values ^{:go/pos {:name-pos [65 2]}} v ^{:go/pos {:name-pos [65 5]}} done) ^{:go/pos {:lparen [65 19] :rparen [65 22]}} (^{:go/pos {:dot [65 14] :name-pos [65 15]}} (.-step ^{:go/pos {:name-pos [65 13]}} h) ^{:go/pos {:name-pos [65 20]}} ag)]
+      ^{:go/pos {:if [66 2] :lbrace [66 25] :rbrace [72 2]}} (when ^{:go/pos {:op-pos [66 17]}} (or ^{:go/pos {:dot [66 7] :lparen [66 14] :name-pos [66 8] :rparen [66 15]}} (.Abrupt ^{:go/pos {:name-pos [66 5]}} ag) ^{:go/pos {:name-pos [66 20]}} done)
+        ^{:go/pos {:tok-pos [67 11]}} (set! ^{:go/pos {:dot [67 4] :name-pos [67 5]}} (.-state ^{:go/pos {:name-pos [67 3]}} h) ^{:go/pos {:name-pos [67 13]}} itrDone)
+        ^{:go/pos {:if [68 3] :lbrace [68 18] :rbrace [70 3]}} (when ^{:go/pos {:dot [68 8] :lparen [68 15] :name-pos [68 9] :rparen [68 16]}} (.Abrupt ^{:go/pos {:name-pos [68 6]}} ag)
+          ^{:go/apos {1 [69 11]} :go/pos {:return [69 4]}} (return nil))
+
+        ^{:go/pos {:return [71 3]}} (return ^{:go/apos {3 [71 43]} :go/pos {:lparen [71 25] :rparen [71 47]}} (^{:go/pos {:name-pos [71 10]}} arrayIterResult ^{:go/pos {:name-pos [71 26]}} ag ^{:go/pos {:lbrace [71 39] :rbrace [71 40]}} (lit ^{:go/pos {:name-pos [71 30]}} Undefined) true)))
+
+      ^{:go/pos {:tok-pos [73 10]}} (set! ^{:go/pos {:dot [73 3] :name-pos [73 4]}} (.-state ^{:go/pos {:name-pos [73 2]}} h) ^{:go/pos {:name-pos [73 12]}} itrYield)
+      ^{:go/apos {3 [74 32]} :go/pos {:lparen [74 24] :rparen [74 37]}} (^{:go/pos {:name-pos [74 9]}} arrayIterResult ^{:go/pos {:name-pos [74 25]}} ag ^{:go/pos {:name-pos [74 29]}} v false))))
+
+
+
+
+^{:go/pos {:doc [77 1] :func [79 1] :lbrace [79 72] :rbrace [103 1] :return [102 2]}} (go/func ^{:go/pos {:name-pos [79 6]}} itrHelperReturn "itrHelperReturn is %IteratorHelperPrototype%.return ( ): in suspended-start the helper completed and its underlying\niterators closed (IteratorCloseAll), else GeneratorResumeAbrupt with a return completion.\n" ^{:tag ^{:go/pos {:name-pos [79 66]}} Value :go/pos {:closing [79 64] :opening [79 21]}} [^{:tag ^{:go/pos {:star [79 25]}} (* ^{:go/pos {:name-pos [79 26]}} Agent) :go/pos {:name-pos [79 22]}} ag ^{:tag ^{:go/pos {:name-pos [79 38]}} Value :go/pos {:name-pos [79 33]}} this ^{:tag ^{:go/pos {:lbrack [79 47]}} (slice ^{:go/pos {:name-pos [79 49]}} Value) :go/pos {:name-pos [79 45]}} _ ^{:tag ^{:go/pos {:name-pos [79 58]}} Object :go/pos {:name-pos [79 56]}} _]
+  (let [^{:go/pos {:name-pos [80 2] :tok-pos [80 4]}} h ^{:go/apos {3 [80 29]} :go/pos {:lparen [80 18] :rparen [80 37]}} (^{:go/pos {:name-pos [80 7]}} itrHelperOf ^{:go/pos {:name-pos [80 19]}} ag ^{:go/pos {:name-pos [80 23]}} this "return")]
+    ^{:go/pos {:if [81 2] :lbrace [81 14] :rbrace [83 2]}} (when ^{:go/apos {2 [81 10]} :go/pos {:op-pos [81 7]}} (== ^{:go/pos {:name-pos [81 5]}} h nil)
+      ^{:go/apos {1 [82 10]} :go/pos {:return [82 3]}} (return nil))
+
+    ^{:go/pos {:lbrace [84 17] :rbrace [95 2] :switch [84 2]}} (switch ^{:go/pos {:dot [84 10] :name-pos [84 11]}} (.-state ^{:go/pos {:name-pos [84 9]}} h)
+      ^{:go/pos {:case [85 2] :colon [85 15]}} (case [^{:go/pos {:name-pos [85 7]}} itrStart]
+        ^{:go/pos {:tok-pos [86 11]}} (set! ^{:go/pos {:dot [86 4] :name-pos [86 5]}} (.-state ^{:go/pos {:name-pos [86 3]}} h) ^{:go/pos {:name-pos [86 13]}} itrDone)
+        ^{:go/pos {:if [87 3] :lbrace [87 55] :rbrace [89 3]}} (when ^{:go/pos {:op-pos [87 43]}} (== ^{:go/pos {:lparen [87 17] :rparen [87 41]}} (^{:go/pos {:name-pos [87 6]}} itrCloseAll ^{:go/pos {:name-pos [87 18]}} ag ^{:go/pos {:star [87 22]}} @^{:go/pos {:dot [87 24] :name-pos [87 25]}} (.-under ^{:go/pos {:name-pos [87 23]}} h) ^{:go/pos {:name-pos [87 32]}} CtlNormal) ^{:go/pos {:name-pos [87 46]}} CtlThrow)
+          ^{:go/apos {1 [88 11]} :go/pos {:return [88 4]}} (return nil))
+
+        ^{:go/pos {:return [90 3]}} (return ^{:go/apos {3 [90 43]} :go/pos {:lparen [90 25] :rparen [90 47]}} (^{:go/pos {:name-pos [90 10]}} arrayIterResult ^{:go/pos {:name-pos [90 26]}} ag ^{:go/pos {:lbrace [90 39] :rbrace [90 40]}} (lit ^{:go/pos {:name-pos [90 30]}} Undefined) true)))
+      ^{:go/pos {:case [91 2] :colon [91 17]}} (case [^{:go/pos {:name-pos [91 7]}} itrRunning]
+        ^{:go/pos {:return [92 3]}} (return ^{:go/apos {3 [92 30]} :go/pos {:dot [92 12] :lparen [92 18] :name-pos [92 13] :rparen [92 70]}} (.Throw ^{:go/pos {:name-pos [92 10]}} ag ^{:go/pos {:name-pos [92 19]}} TypeError "the Iterator Helper is already running")))
+      ^{:go/pos {:case [93 2] :colon [93 14]}} (case [^{:go/pos {:name-pos [93 7]}} itrDone]
+        ^{:go/pos {:return [94 3]}} (return ^{:go/apos {3 [94 43]} :go/pos {:lparen [94 25] :rparen [94 47]}} (^{:go/pos {:name-pos [94 10]}} arrayIterResult ^{:go/pos {:name-pos [94 26]}} ag ^{:go/pos {:lbrace [94 39] :rbrace [94 40]}} (lit ^{:go/pos {:name-pos [94 30]}} Undefined) true))))
+
+    ^{:go/pos {:tok-pos [96 10]}} (set! ^{:go/pos {:dot [96 3] :name-pos [96 4]}} (.-state ^{:go/pos {:name-pos [96 2]}} h) ^{:go/pos {:name-pos [96 12]}} itrRunning)
+    ^{:go/pos {:lparen [97 7] :rparen [97 10]}} (^{:go/pos {:dot [97 3] :name-pos [97 4]}} (.-ret ^{:go/pos {:name-pos [97 2]}} h) ^{:go/pos {:name-pos [97 8]}} ag)
+    ^{:go/pos {:tok-pos [98 10]}} (set! ^{:go/pos {:dot [98 3] :name-pos [98 4]}} (.-state ^{:go/pos {:name-pos [98 2]}} h) ^{:go/pos {:name-pos [98 12]}} itrDone)
+    ^{:go/pos {:if [99 2] :lbrace [99 17] :rbrace [101 2]}} (when ^{:go/pos {:dot [99 7] :lparen [99 14] :name-pos [99 8] :rparen [99 15]}} (.Abrupt ^{:go/pos {:name-pos [99 5]}} ag)
+      ^{:go/apos {1 [100 10]} :go/pos {:return [100 3]}} (return nil))
+
+    ^{:go/apos {3 [102 42]} :go/pos {:lparen [102 24] :rparen [102 46]}} (^{:go/pos {:name-pos [102 9]}} arrayIterResult ^{:go/pos {:name-pos [102 25]}} ag ^{:go/pos {:lbrace [102 38] :rbrace [102 39]}} (lit ^{:go/pos {:name-pos [102 29]}} Undefined) true)))
+
+
+
+
+^{:go/pos {:doc [105 1] :func [107 1] :lbrace [107 67] :rbrace [112 1] :return [111 2]}} (go/func ^{:go/pos {:name-pos [107 6]}} itrCloseAll "itrCloseAll is IteratorCloseAll ( iters, completion ): each closed in reverse order, the completion threaded through\n(CtlThrow with the agent's register holding the value).\n" ^{:tag ^{:go/pos {:name-pos [107 63]}} Ctl :go/pos {:closing [107 61] :opening [107 17]}} [^{:tag ^{:go/pos {:star [107 21]}} (* ^{:go/pos {:name-pos [107 22]}} Agent) :go/pos {:name-pos [107 18]}} ag ^{:tag ^{:go/pos {:lbrack [107 35]}} (slice ^{:go/pos {:star [107 37]}} (* ^{:go/pos {:name-pos [107 38]}} IteratorRecord)) :go/pos {:name-pos [107 29]}} iters ^{:tag ^{:go/pos {:name-pos [107 58]}} Ctl :go/pos {:name-pos [107 54]}} ctl]
+  ^{:go/pos {:for [108 2] :lbrace [108 39] :rbrace [110 2]}} (for [^{:go/pos {:name-pos [108 6] :tok-pos [108 8]}} i ^{:go/apos {2 [108 24]} :go/pos {:op-pos [108 22]}} (- ^{:go/pos {:lparen [108 14] :rparen [108 20]}} (^{:go/pos {:name-pos [108 11]}} len ^{:go/pos {:name-pos [108 15]}} iters) 1)] ^{:go/apos {2 [108 32]} :go/pos {:op-pos [108 29]}} (>= ^{:go/pos {:name-pos [108 27]}} i 0) ^{:go/pos {:tok-pos [108 36]}} (dec! ^{:go/pos {:name-pos [108 35]}} i)
+    ^{:go/pos {:tok-pos [109 7]}} (set! ^{:go/pos {:name-pos [109 3]}} ctl ^{:go/pos {:lparen [109 28] :rparen [109 46]}} (^{:go/pos {:name-pos [109 9]}} IteratorCloseAbrupt ^{:go/pos {:name-pos [109 29]}} ag ^{:go/pos {:lbrack [109 38] :rbrack [109 40]}} (aget ^{:go/pos {:name-pos [109 33]}} iters ^{:go/pos {:name-pos [109 39]}} i) ^{:go/pos {:name-pos [109 43]}} ctl)))
+
+  ^{:go/pos {:name-pos [111 9]}} ctl)
+
+
+
+^{:go/pos {:doc [114 1] :func [115 1] :lbrace [115 49] :rbrace [133 1] :return [132 2]}} (go/func ^{:go/pos {:name-pos [115 6]}} itrStep "itrStep is IteratorStep: the iterator's next called, done read (the value never read).\n" ^{:tag ^{:go/pos {:name-pos [115 44]}} bool :go/pos {:closing [115 42] :opening [115 13]}} [^{:tag ^{:go/pos {:star [115 17]}} (* ^{:go/pos {:name-pos [115 18]}} Agent) :go/pos {:name-pos [115 14]}} ag ^{:tag ^{:go/pos {:star [115 27]}} (* ^{:go/pos {:name-pos [115 28]}} IteratorRecord) :go/pos {:name-pos [115 25]}} r]
+  (let [^{:go/pos {:name-pos [116 2] :tok-pos [116 6]}} res ^{:go/apos {4 [116 38]} :go/pos {:lparen [116 13] :rparen [116 41]}} (^{:go/pos {:name-pos [116 9]}} Call ^{:go/pos {:name-pos [116 14]}} ag ^{:go/pos {:dot [116 19] :name-pos [116 20]}} (.-Next ^{:go/pos {:name-pos [116 18]}} r) ^{:go/pos {:dot [116 27] :name-pos [116 28]}} (.-Iterator ^{:go/pos {:name-pos [116 26]}} r) nil)]
+    ^{:go/pos {:if [117 2] :lbrace [117 17] :rbrace [120 2]}} (when ^{:go/pos {:dot [117 7] :lparen [117 14] :name-pos [117 8] :rparen [117 15]}} (.Abrupt ^{:go/pos {:name-pos [117 5]}} ag)
+      ^{:go/apos {2 [118 12]} :go/pos {:tok-pos [118 10]}} (set! ^{:go/pos {:dot [118 4] :name-pos [118 5]}} (.-Done ^{:go/pos {:name-pos [118 3]}} r) true)
+      ^{:go/apos {1 [119 10]} :go/pos {:return [119 3]}} (return true))
+
+    (let [^{:go/pos {:tok-pos [121 8]}} (values ^{:go/pos {:name-pos [121 2]}} o ^{:go/pos {:name-pos [121 5]}} ok) ^{:go/pos {:dot [121 14] :lparen [121 15] :rparen [121 22]}} (assert ^{:go/pos {:name-pos [121 16]}} Object ^{:go/pos {:name-pos [121 11]}} res)]
+      ^{:go/pos {:if [122 2] :lbrace [122 9] :rbrace [126 2]}} (when ^{:go/pos {:op-pos [122 5]}} (not ^{:go/pos {:name-pos [122 6]}} ok)
+        ^{:go/apos {2 [123 12]} :go/pos {:tok-pos [123 10]}} (set! ^{:go/pos {:dot [123 4] :name-pos [123 5]}} (.-Done ^{:go/pos {:name-pos [123 3]}} r) true)
+        ^{:go/pos {:dot [124 5] :lparen [124 11] :name-pos [124 6] :rparen [124 83]}} (.Throw ^{:go/pos {:name-pos [124 3]}} ag ^{:go/pos {:name-pos [124 12]}} TypeError ^{:go/apos {1 [124 23] 3 [124 64]} :go/ops [[124 41] [124 63]] :go/pos {:op-pos [124 63]}} (+ "Iterator result " ^{:go/pos {:lparen [124 54] :rparen [124 62]}} (^{:go/pos {:name-pos [124 42]}} ToStringSafe ^{:go/pos {:name-pos [124 55]}} ag ^{:go/pos {:name-pos [124 59]}} res) " is not an object"))
+        ^{:go/apos {1 [125 10]} :go/pos {:return [125 3]}} (return true))
+
+      ^{:go/apos {3 [132 9]}} (let [^{:go/pos {:name-pos [127 2] :tok-pos [127 7]}} done ^{:go/pos {:lparen [127 13] :rparen [127 34]}} (^{:go/pos {:name-pos [127 10]}} Get ^{:go/pos {:name-pos [127 14]}} ag ^{:go/pos {:name-pos [127 18]}} o ^{:go/apos {1 [127 27]} :go/pos {:lparen [127 26] :rparen [127 33]}} (^{:go/pos {:name-pos [127 21]}} KeyOf "done"))]
+        ^{:go/pos {:if [128 2] :lbrace [128 36] :rbrace [131 2]}} (when ^{:go/pos {:op-pos [128 17]}} (or ^{:go/pos {:dot [128 7] :lparen [128 14] :name-pos [128 8] :rparen [128 15]}} (.Abrupt ^{:go/pos {:name-pos [128 5]}} ag) ^{:go/pos {:lparen [128 29] :rparen [128 34]}} (^{:go/pos {:name-pos [128 20]}} ToBoolean ^{:go/pos {:name-pos [128 30]}} done))
+          ^{:go/apos {2 [129 12]} :go/pos {:tok-pos [129 10]}} (set! ^{:go/pos {:dot [129 4] :name-pos [129 5]}} (.-Done ^{:go/pos {:name-pos [129 3]}} r) true)
+          ^{:go/apos {1 [130 10]} :go/pos {:return [130 3]}} (return true))
+
+        false))))
+
+
+
+^{:go/pos {:doc [135 1] :func [136 1] :lbrace [136 54] :rbrace [138 1] :return [137 2]}} (go/func ^{:go/pos {:name-pos [136 6]}} itrCloseOne "itrCloseOne is the closure's IfAbruptCloseIterator(completion, iterated) for a return completion at its Yield.\n" ^{:tag ^{:go/pos {:func [136 38]}} (func ^{:go/pos {:closing [136 52] :opening [136 42]}} [^{:tag ^{:go/pos {:star [136 46]}} (* ^{:go/pos {:name-pos [136 47]}} Agent) :go/pos {:name-pos [136 43]}} ag]) :go/pos {:closing [136 36] :opening [136 17]}} [^{:tag ^{:go/pos {:star [136 21]}} (* ^{:go/pos {:name-pos [136 22]}} IteratorRecord) :go/pos {:name-pos [136 18]}} it]
+  ^{:go/pos {:func [137 9] :lbrace [137 25] :rbrace [137 49]}} (fn ^{:go/pos {:closing [137 23] :opening [137 13]}} [^{:tag ^{:go/pos {:star [137 17]}} (* ^{:go/pos {:name-pos [137 18]}} Agent) :go/pos {:name-pos [137 14]}} ag] ^{:go/pos {:lparen [137 40] :rparen [137 47]}} (^{:go/pos {:name-pos [137 27]}} IteratorClose ^{:go/pos {:name-pos [137 41]}} ag ^{:go/pos {:name-pos [137 45]}} it)))
+
+
+
+^{:go/pos {:doc [140 1] :func [141 1] :lbrace [141 80] :rbrace [143 1] :return [142 2]}} (go/func ^{:go/pos {:name-pos [141 6]}} itrMapper "itrMapper is the receiver of a helper that takes a callback, validated: the record, or nil (abrupt).\n" ^{:tag ^{:go/pos {:star [141 64]}} (* ^{:go/pos {:name-pos [141 65]}} IteratorRecord) :go/pos {:closing [141 62] :opening [141 15]}} [^{:tag ^{:go/pos {:star [141 19]}} (* ^{:go/pos {:name-pos [141 20]}} Agent) :go/pos {:name-pos [141 16]}} ag ^{:tag ^{:go/pos {:name-pos [141 32]}} Value :go/pos {:name-pos [141 27]}} this ^{:tag ^{:go/pos {:name-pos [141 42]}} Value :go/pos {:name-pos [141 39]}} fn ^{:tag ^{:go/pos {:name-pos [141 56]}} string :go/pos {:name-pos [141 49]}} method]
+  ^{:go/pos {:lparen [142 20] :rparen [142 41]}} (^{:go/pos {:name-pos [142 9]}} itrCallback ^{:go/pos {:name-pos [142 21]}} ag ^{:go/pos {:name-pos [142 25]}} this ^{:go/pos {:name-pos [142 31]}} fn ^{:go/pos {:name-pos [142 35]}} method))
+
+
+
+^{:go/pos {:doc [145 1] :func [146 1] :lbrace [146 66] :rbrace [165 1] :return [153 2]}} (go/func ^{:go/pos {:name-pos [146 6]}} itrMap "itrMap is Iterator.prototype.map ( mapper ).\n" ^{:tag ^{:go/pos {:name-pos [146 60]}} Value :go/pos {:closing [146 58] :opening [146 12]}} [^{:tag ^{:go/pos {:star [146 16]}} (* ^{:go/pos {:name-pos [146 17]}} Agent) :go/pos {:name-pos [146 13]}} ag ^{:tag ^{:go/pos {:name-pos [146 29]}} Value :go/pos {:name-pos [146 24]}} this ^{:tag ^{:go/pos {:lbrack [146 41]}} (slice ^{:go/pos {:name-pos [146 43]}} Value) :go/pos {:name-pos [146 36]}} args ^{:tag ^{:go/pos {:name-pos [146 52]}} Object :go/pos {:name-pos [146 50]}} _]
+  (let [^{:go/pos {:name-pos [147 2] :tok-pos [147 9]}} mapper ^{:go/apos {2 [147 22]} :go/pos {:lparen [147 15] :rparen [147 23]}} (^{:go/pos {:name-pos [147 12]}} Arg ^{:go/pos {:name-pos [147 16]}} args 0)
+      ^{:go/pos {:name-pos [148 2] :tok-pos [148 5]}} it ^{:go/apos {4 [148 36]} :go/pos {:lparen [148 17] :rparen [148 41]}} (^{:go/pos {:name-pos [148 8]}} itrMapper ^{:go/pos {:name-pos [148 18]}} ag ^{:go/pos {:name-pos [148 22]}} this ^{:go/pos {:name-pos [148 28]}} mapper "map")]
+    ^{:go/pos {:if [149 2] :lbrace [149 15] :rbrace [151 2]}} (when ^{:go/apos {2 [149 11]} :go/pos {:op-pos [149 8]}} (== ^{:go/pos {:name-pos [149 5]}} it nil)
+      ^{:go/apos {1 [150 10]} :go/pos {:return [150 3]}} (return nil))
+
+    (let ^{:go/apos {1 [152 13]}} [^{:go/pos {:name-pos [152 2] :tok-pos [152 10]}} counter 0.0]
+      ^{:go/pos {:lparen [153 21] :rparen [164 20]}} (^{:go/pos {:name-pos [153 9]}} itrNewHelper ^{:go/pos {:name-pos [153 22]}} ag ^{:go/pos {:lbrace [153 43] :rbrace [153 46]}} (lit ^{:go/pos {:lbrack [153 26]}} (slice ^{:go/pos {:star [153 28]}} (* ^{:go/pos {:name-pos [153 29]}} IteratorRecord)) ^{:go/pos {:name-pos [153 44]}} it) ^{:go/pos {:func [153 49] :lbrace [153 79] :rbrace [164 2]}} (fn ^{:go/pos {:closing [153 63] :opening [153 53]}} [^{:tag ^{:go/pos {:star [153 57]}} (* ^{:go/pos {:name-pos [153 58]}} Agent) :go/pos {:name-pos [153 54]}} ag] :results ^{:go/pos {:closing [153 77] :opening [153 65]}} [^{:go/pos {:name-pos [153 66]}} Value ^{:go/pos {:name-pos [153 73]}} bool]
+          (let [^{:go/pos {:tok-pos [154 11]}} (values ^{:go/pos {:name-pos [154 3]}} v ^{:go/pos {:name-pos [154 6]}} done) ^{:go/pos {:lparen [154 31] :rparen [154 38]}} (^{:go/pos {:name-pos [154 14]}} IteratorStepValue ^{:go/pos {:name-pos [154 32]}} ag ^{:go/pos {:name-pos [154 36]}} it)]
+            ^{:go/pos {:if [155 3] :lbrace [155 26] :rbrace [157 3]}} (when ^{:go/pos {:op-pos [155 18]}} (or ^{:go/pos {:dot [155 8] :lparen [155 15] :name-pos [155 9] :rparen [155 16]}} (.Abrupt ^{:go/pos {:name-pos [155 6]}} ag) ^{:go/pos {:name-pos [155 21]}} done)
+              ^{:go/apos {1 [156 11] 2 [156 16]} :go/pos {:return [156 4]}} (return nil true))
+
+            (let [^{:go/pos {:name-pos [158 3] :tok-pos [158 5]}} m ^{:go/pos {:lparen [158 12] :rparen [158 57]}} (^{:go/pos {:name-pos [158 8]}} Call ^{:go/pos {:name-pos [158 13]}} ag ^{:go/pos {:name-pos [158 17]}} mapper ^{:go/pos {:lbrace [158 34] :rbrace [158 35]}} (lit ^{:go/pos {:name-pos [158 25]}} Undefined) ^{:go/pos {:lbrace [158 45] :rbrace [158 56]}} (lit ^{:go/pos {:lbrack [158 38]}} (slice ^{:go/pos {:name-pos [158 40]}} Value) ^{:go/pos {:name-pos [158 46]}} v ^{:go/pos {:name-pos [158 49]}} counter))]
+              ^{:go/pos {:if [159 3] :lbrace [159 25] :rbrace [161 3]}} (when ^{:go/pos {:lparen [159 16] :rparen [159 23]}} (^{:go/pos {:name-pos [159 6]}} itrClosing ^{:go/pos {:name-pos [159 17]}} ag ^{:go/pos {:name-pos [159 21]}} it)
+                ^{:go/apos {1 [160 11] 2 [160 16]} :go/pos {:return [160 4]}} (return nil true))
+
+              ^{:go/pos {:tok-pos [162 10]}} (inc! ^{:go/pos {:name-pos [162 3]}} counter)
+              ^{:go/apos {2 [163 13]} :go/pos {:return [163 3]}} (return ^{:go/pos {:name-pos [163 10]}} m false))))
+        ^{:go/pos {:lparen [164 16] :rparen [164 19]}} (^{:go/pos {:name-pos [164 5]}} itrCloseOne ^{:go/pos {:name-pos [164 17]}} it)))))
+
+
+
+^{:go/pos {:doc [167 1] :func [168 1] :lbrace [168 69] :rbrace [191 1] :return [175 2]}} (go/func ^{:go/pos {:name-pos [168 6]}} itrFilter "itrFilter is Iterator.prototype.filter ( predicate ).\n" ^{:tag ^{:go/pos {:name-pos [168 63]}} Value :go/pos {:closing [168 61] :opening [168 15]}} [^{:tag ^{:go/pos {:star [168 19]}} (* ^{:go/pos {:name-pos [168 20]}} Agent) :go/pos {:name-pos [168 16]}} ag ^{:tag ^{:go/pos {:name-pos [168 32]}} Value :go/pos {:name-pos [168 27]}} this ^{:tag ^{:go/pos {:lbrack [168 44]}} (slice ^{:go/pos {:name-pos [168 46]}} Value) :go/pos {:name-pos [168 39]}} args ^{:tag ^{:go/pos {:name-pos [168 55]}} Object :go/pos {:name-pos [168 53]}} _]
+  (let [^{:go/pos {:name-pos [169 2] :tok-pos [169 7]}} pred ^{:go/apos {2 [169 20]} :go/pos {:lparen [169 13] :rparen [169 21]}} (^{:go/pos {:name-pos [169 10]}} Arg ^{:go/pos {:name-pos [169 14]}} args 0)
+      ^{:go/pos {:name-pos [170 2] :tok-pos [170 5]}} it ^{:go/apos {4 [170 34]} :go/pos {:lparen [170 17] :rparen [170 42]}} (^{:go/pos {:name-pos [170 8]}} itrMapper ^{:go/pos {:name-pos [170 18]}} ag ^{:go/pos {:name-pos [170 22]}} this ^{:go/pos {:name-pos [170 28]}} pred "filter")]
+    ^{:go/pos {:if [171 2] :lbrace [171 15] :rbrace [173 2]}} (when ^{:go/apos {2 [171 11]} :go/pos {:op-pos [171 8]}} (== ^{:go/pos {:name-pos [171 5]}} it nil)
+      ^{:go/apos {1 [172 10]} :go/pos {:return [172 3]}} (return nil))
+
+    (let ^{:go/apos {1 [174 13]}} [^{:go/pos {:name-pos [174 2] :tok-pos [174 10]}} counter 0.0]
+      ^{:go/pos {:lparen [175 21] :rparen [190 20]}} (^{:go/pos {:name-pos [175 9]}} itrNewHelper ^{:go/pos {:name-pos [175 22]}} ag ^{:go/pos {:lbrace [175 43] :rbrace [175 46]}} (lit ^{:go/pos {:lbrack [175 26]}} (slice ^{:go/pos {:star [175 28]}} (* ^{:go/pos {:name-pos [175 29]}} IteratorRecord)) ^{:go/pos {:name-pos [175 44]}} it) ^{:go/pos {:func [175 49] :lbrace [175 79] :rbrace [190 2]}} (fn ^{:go/pos {:closing [175 63] :opening [175 53]}} [^{:tag ^{:go/pos {:star [175 57]}} (* ^{:go/pos {:name-pos [175 58]}} Agent) :go/pos {:name-pos [175 54]}} ag] :results ^{:go/pos {:closing [175 77] :opening [175 65]}} [^{:go/pos {:name-pos [175 66]}} Value ^{:go/pos {:name-pos [175 73]}} bool]
+          ^{:go/pos {:for [176 3] :lbrace [176 7] :rbrace [189 3]}} (while true
+            (let [^{:go/pos {:tok-pos [177 12]}} (values ^{:go/pos {:name-pos [177 4]}} v ^{:go/pos {:name-pos [177 7]}} done) ^{:go/pos {:lparen [177 32] :rparen [177 39]}} (^{:go/pos {:name-pos [177 15]}} IteratorStepValue ^{:go/pos {:name-pos [177 33]}} ag ^{:go/pos {:name-pos [177 37]}} it)]
+              ^{:go/pos {:if [178 4] :lbrace [178 27] :rbrace [180 4]}} (when ^{:go/pos {:op-pos [178 19]}} (or ^{:go/pos {:dot [178 9] :lparen [178 16] :name-pos [178 10] :rparen [178 17]}} (.Abrupt ^{:go/pos {:name-pos [178 7]}} ag) ^{:go/pos {:name-pos [178 22]}} done)
+                ^{:go/apos {1 [179 12] 2 [179 17]} :go/pos {:return [179 5]}} (return nil true))
+
+              (let [^{:go/pos {:name-pos [181 4] :tok-pos [181 8]}} sel ^{:go/pos {:lparen [181 15] :rparen [181 58]}} (^{:go/pos {:name-pos [181 11]}} Call ^{:go/pos {:name-pos [181 16]}} ag ^{:go/pos {:name-pos [181 20]}} pred ^{:go/pos {:lbrace [181 35] :rbrace [181 36]}} (lit ^{:go/pos {:name-pos [181 26]}} Undefined) ^{:go/pos {:lbrace [181 46] :rbrace [181 57]}} (lit ^{:go/pos {:lbrack [181 39]}} (slice ^{:go/pos {:name-pos [181 41]}} Value) ^{:go/pos {:name-pos [181 47]}} v ^{:go/pos {:name-pos [181 50]}} counter))]
+                ^{:go/pos {:if [182 4] :lbrace [182 26] :rbrace [184 4]}} (when ^{:go/pos {:lparen [182 17] :rparen [182 24]}} (^{:go/pos {:name-pos [182 7]}} itrClosing ^{:go/pos {:name-pos [182 18]}} ag ^{:go/pos {:name-pos [182 22]}} it)
+                  ^{:go/apos {1 [183 12] 2 [183 17]} :go/pos {:return [183 5]}} (return nil true))
+
+                ^{:go/pos {:tok-pos [185 11]}} (inc! ^{:go/pos {:name-pos [185 4]}} counter)
+                ^{:go/pos {:if [186 4] :lbrace [186 22] :rbrace [188 4]}} (when ^{:go/pos {:lparen [186 16] :rparen [186 20]}} (^{:go/pos {:name-pos [186 7]}} ToBoolean ^{:go/pos {:name-pos [186 17]}} sel)
+                  ^{:go/apos {2 [187 15]} :go/pos {:return [187 5]}} (return ^{:go/pos {:name-pos [187 12]}} v false))))))
+
+
+        ^{:go/pos {:lparen [190 16] :rparen [190 19]}} (^{:go/pos {:name-pos [190 5]}} itrCloseOne ^{:go/pos {:name-pos [190 17]}} it)))))
+
+
+
+
+
+^{:go/pos {:doc [193 1] :func [196 1] :lbrace [196 93] :rbrace [216 1]}} (go/func ^{:go/pos {:name-pos [196 6]}} itrLimit "itrLimit is take's and drop's limit: ToNumber (its throw closing the receiver), NaN, a negative integer or one above\n2^53 - 1 (+Infinity allowed) a RangeError\n(closing it), then the record; nil when abrupt.\n" ^{:go/pos {:closing [196 64] :opening [196 14]}} [^{:tag ^{:go/pos {:star [196 18]}} (* ^{:go/pos {:name-pos [196 19]}} Agent) :go/pos {:name-pos [196 15]}} ag ^{:tag ^{:go/pos {:name-pos [196 31]}} Value :go/pos {:name-pos [196 26]}} this ^{:tag ^{:go/pos {:name-pos [196 44]}} Value :go/pos {:name-pos [196 38]}} limit ^{:tag ^{:go/pos {:name-pos [196 58]}} string :go/pos {:name-pos [196 51]}} method] :results ^{:go/pos {:closing [196 91] :opening [196 66]}} [^{:go/pos {:star [196 67]}} (* ^{:go/pos {:name-pos [196 68]}} IteratorRecord) ^{:go/pos {:name-pos [196 84]}} float64]
+  (let [^{:go/pos {:name-pos [197 2] :tok-pos [197 4]}} o ^{:go/pos {:lparen [197 14] :rparen [197 31]}} (^{:go/pos {:name-pos [197 7]}} itrThis ^{:go/pos {:name-pos [197 15]}} ag ^{:go/pos {:name-pos [197 19]}} this ^{:go/pos {:name-pos [197 25]}} method)]
+    ^{:go/pos {:if [198 2] :lbrace [198 14] :rbrace [200 2]}} (when ^{:go/apos {2 [198 10]} :go/pos {:op-pos [198 7]}} (== ^{:go/pos {:name-pos [198 5]}} o nil)
+      ^{:go/apos {1 [199 10] 2 [199 15]} :go/pos {:return [199 3]}} (return nil 0))
+
+    (let [^{:go/pos {:name-pos [201 2] :tok-pos [201 4]}} n ^{:go/pos {:lparen [201 15] :rparen [201 25]}} (^{:go/pos {:name-pos [201 7]}} ToNumber ^{:go/pos {:name-pos [201 16]}} ag ^{:go/pos {:name-pos [201 20]}} limit)]
+      ^{:go/pos {:if [202 2] :lbrace [202 17] :rbrace [205 2]}} (when ^{:go/pos {:dot [202 7] :lparen [202 14] :name-pos [202 8] :rparen [202 15]}} (.Abrupt ^{:go/pos {:name-pos [202 5]}} ag)
+        ^{:go/pos {:lparen [203 22] :rparen [203 84]}} (^{:go/pos {:name-pos [203 3]}} IteratorCloseAbrupt ^{:go/pos {:name-pos [203 23]}} ag ^{:go/pos {:op-pos [203 27]}} (addr ^{:go/acolon {2 [203 51] 4 [203 60]} :go/apos {2 [203 43] 4 [203 56]} :go/pos {:lbrace [203 42] :rbrace [203 73]}} (lit ^{:go/pos {:name-pos [203 28]}} IteratorRecord :Iterator ^{:go/pos {:name-pos [203 53]}} o :Next ^{:go/pos {:lbrace [203 71] :rbrace [203 72]}} (lit ^{:go/pos {:name-pos [203 62]}} Undefined))) ^{:go/pos {:name-pos [203 76]}} CtlThrow)
+        ^{:go/apos {1 [204 10] 2 [204 15]} :go/pos {:return [204 3]}} (return nil 0))
+
+      ^{:go/pos {:if [206 2] :lbrace [206 12] :rbrace [209 2]}} (when ^{:go/pos {:op-pos [206 7]}} (!= ^{:go/pos {:name-pos [206 5]}} n ^{:go/pos {:name-pos [206 10]}} n)
+        ^{:go/pos {:lparen [207 10] :rparen [207 79]}} (^{:go/pos {:name-pos [207 3]}} itrFail ^{:go/pos {:name-pos [207 11]}} ag ^{:go/pos {:name-pos [207 15]}} o ^{:go/pos {:name-pos [207 18]}} RangeError ^{:go/apos {1 [207 30] 3 [207 59]} :go/ops [[207 51] [207 58]] :go/pos {:op-pos [207 58]}} (+ "Iterator.prototype." ^{:go/pos {:name-pos [207 52]}} method ": the limit is NaN"))
+        ^{:go/apos {1 [208 10] 2 [208 15]} :go/pos {:return [208 3]}} (return nil 0))
+
+      ^{:go/pos {:if [210 2] :lbrace [210 79] :rbrace [213 2]}} (when [^{:go/pos {:tok-pos [210 7]}} (set! ^{:go/pos {:name-pos [210 5]}} n ^{:go/pos {:lparen [210 28] :rparen [210 34]}} (^{:go/pos {:name-pos [210 9]}} ToIntegerOrInfinity ^{:go/pos {:name-pos [210 29]}} ag ^{:go/pos {:name-pos [210 33]}} n))] ^{:go/pos {:op-pos [210 43]}} (or ^{:go/apos {2 [210 41]} :go/pos {:op-pos [210 39]}} (< ^{:go/pos {:name-pos [210 37]}} n 0) ^:go/paren ^{:go/parens [[[210 46] [210 77]]] :go/pos {:op-pos [210 56]}} (and ^{:go/pos {:op-pos [210 49]}} (!= ^{:go/pos {:name-pos [210 47]}} n ^{:go/pos {:name-pos [210 52]}} inf) ^{:go/pos {:op-pos [210 61]}} (> ^{:go/pos {:name-pos [210 59]}} n ^{:go/pos {:name-pos [210 63]}} maxSafeInteger)))
+        ^{:go/pos {:lparen [211 10] :rparen [211 102]}} (^{:go/pos {:name-pos [211 3]}} itrFail ^{:go/pos {:name-pos [211 11]}} ag ^{:go/pos {:name-pos [211 15]}} o ^{:go/pos {:name-pos [211 18]}} RangeError ^{:go/apos {1 [211 30] 3 [211 59]} :go/ops [[211 51] [211 58]] :go/pos {:op-pos [211 58]}} (+ "Iterator.prototype." ^{:go/pos {:name-pos [211 52]}} method ": the limit is negative or above 2^53 - 1"))
+        ^{:go/apos {1 [212 10] 2 [212 15]} :go/pos {:return [212 3]}} (return nil 0))
+
+      (let [^{:go/pos {:name-pos [214 2] :tok-pos [214 5]}} it ^{:go/pos {:lparen [214 17] :rparen [214 23]}} (^{:go/pos {:name-pos [214 8]}} itrDirect ^{:go/pos {:name-pos [214 18]}} ag ^{:go/pos {:name-pos [214 22]}} o)]
+        ^{:go/pos {:return [215 2]}} (return ^{:go/pos {:name-pos [215 9]}} it ^{:go/pos {:name-pos [215 13]}} n)))))
+
+
+
+^{:go/pos {:doc [218 1] :func [219 1] :lbrace [219 67] :rbrace [238 1] :return [224 2]}} (go/func ^{:go/pos {:name-pos [219 6]}} itrTake "itrTake is Iterator.prototype.take ( limit ).\n" ^{:tag ^{:go/pos {:name-pos [219 61]}} Value :go/pos {:closing [219 59] :opening [219 13]}} [^{:tag ^{:go/pos {:star [219 17]}} (* ^{:go/pos {:name-pos [219 18]}} Agent) :go/pos {:name-pos [219 14]}} ag ^{:tag ^{:go/pos {:name-pos [219 30]}} Value :go/pos {:name-pos [219 25]}} this ^{:tag ^{:go/pos {:lbrack [219 42]}} (slice ^{:go/pos {:name-pos [219 44]}} Value) :go/pos {:name-pos [219 37]}} args ^{:tag ^{:go/pos {:name-pos [219 53]}} Object :go/pos {:name-pos [219 51]}} _]
+  (let [^{:go/pos {:tok-pos [220 16]}} (values ^{:go/pos {:name-pos [220 2]}} it ^{:go/pos {:name-pos [220 6]}} remaining) ^{:go/apos {4 [220 52]} :go/pos {:lparen [220 27] :rparen [220 58]}} (^{:go/pos {:name-pos [220 19]}} itrLimit ^{:go/pos {:name-pos [220 28]}} ag ^{:go/pos {:name-pos [220 32]}} this ^{:go/apos {2 [220 48]} :go/pos {:lparen [220 41] :rparen [220 49]}} (^{:go/pos {:name-pos [220 38]}} Arg ^{:go/pos {:name-pos [220 42]}} args 0) "take")]
+    ^{:go/pos {:if [221 2] :lbrace [221 15] :rbrace [223 2]}} (when ^{:go/apos {2 [221 11]} :go/pos {:op-pos [221 8]}} (== ^{:go/pos {:name-pos [221 5]}} it nil)
+      ^{:go/apos {1 [222 10]} :go/pos {:return [222 3]}} (return nil))
+
+    ^{:go/pos {:lparen [224 21] :rparen [237 20]}} (^{:go/pos {:name-pos [224 9]}} itrNewHelper ^{:go/pos {:name-pos [224 22]}} ag ^{:go/pos {:lbrace [224 43] :rbrace [224 46]}} (lit ^{:go/pos {:lbrack [224 26]}} (slice ^{:go/pos {:star [224 28]}} (* ^{:go/pos {:name-pos [224 29]}} IteratorRecord)) ^{:go/pos {:name-pos [224 44]}} it) ^{:go/pos {:func [224 49] :lbrace [224 79] :rbrace [237 2]}} (fn ^{:go/pos {:closing [224 63] :opening [224 53]}} [^{:tag ^{:go/pos {:star [224 57]}} (* ^{:go/pos {:name-pos [224 58]}} Agent) :go/pos {:name-pos [224 54]}} ag] :results ^{:go/pos {:closing [224 77] :opening [224 65]}} [^{:go/pos {:name-pos [224 66]}} Value ^{:go/pos {:name-pos [224 73]}} bool]
+        ^{:go/pos {:if [225 3] :lbrace [225 21] :rbrace [228 3]}} (when ^{:go/apos {2 [225 19]} :go/pos {:op-pos [225 16]}} (== ^{:go/pos {:name-pos [225 6]}} remaining 0)
+          ^{:go/pos {:lparen [226 17] :rparen [226 24]}} (^{:go/pos {:name-pos [226 4]}} IteratorClose ^{:go/pos {:name-pos [226 18]}} ag ^{:go/pos {:name-pos [226 22]}} it)
+          ^{:go/apos {1 [227 11] 2 [227 16]} :go/pos {:return [227 4]}} (return nil true))
+
+        ^{:go/pos {:if [229 3] :lbrace [229 23] :rbrace [231 3]}} (when ^{:go/pos {:op-pos [229 16]}} (!= ^{:go/pos {:name-pos [229 6]}} remaining ^{:go/pos {:name-pos [229 19]}} inf)
+          ^{:go/pos {:tok-pos [230 13]}} (dec! ^{:go/pos {:name-pos [230 4]}} remaining))
+
+        (let [^{:go/pos {:tok-pos [232 11]}} (values ^{:go/pos {:name-pos [232 3]}} v ^{:go/pos {:name-pos [232 6]}} done) ^{:go/pos {:lparen [232 31] :rparen [232 38]}} (^{:go/pos {:name-pos [232 14]}} IteratorStepValue ^{:go/pos {:name-pos [232 32]}} ag ^{:go/pos {:name-pos [232 36]}} it)]
+          ^{:go/pos {:if [233 3] :lbrace [233 26] :rbrace [235 3]}} (when ^{:go/pos {:op-pos [233 18]}} (or ^{:go/pos {:dot [233 8] :lparen [233 15] :name-pos [233 9] :rparen [233 16]}} (.Abrupt ^{:go/pos {:name-pos [233 6]}} ag) ^{:go/pos {:name-pos [233 21]}} done)
+            ^{:go/apos {1 [234 11] 2 [234 16]} :go/pos {:return [234 4]}} (return nil true))
+
+          ^{:go/apos {2 [236 13]} :go/pos {:return [236 3]}} (return ^{:go/pos {:name-pos [236 10]}} v false)))
+      ^{:go/pos {:lparen [237 16] :rparen [237 19]}} (^{:go/pos {:name-pos [237 5]}} itrCloseOne ^{:go/pos {:name-pos [237 17]}} it))))
+
+
+
+^{:go/pos {:doc [240 1] :func [241 1] :lbrace [241 67] :rbrace [261 1] :return [246 2]}} (go/func ^{:go/pos {:name-pos [241 6]}} itrDrop "itrDrop is Iterator.prototype.drop ( limit ).\n" ^{:tag ^{:go/pos {:name-pos [241 61]}} Value :go/pos {:closing [241 59] :opening [241 13]}} [^{:tag ^{:go/pos {:star [241 17]}} (* ^{:go/pos {:name-pos [241 18]}} Agent) :go/pos {:name-pos [241 14]}} ag ^{:tag ^{:go/pos {:name-pos [241 30]}} Value :go/pos {:name-pos [241 25]}} this ^{:tag ^{:go/pos {:lbrack [241 42]}} (slice ^{:go/pos {:name-pos [241 44]}} Value) :go/pos {:name-pos [241 37]}} args ^{:tag ^{:go/pos {:name-pos [241 53]}} Object :go/pos {:name-pos [241 51]}} _]
+  (let [^{:go/pos {:tok-pos [242 16]}} (values ^{:go/pos {:name-pos [242 2]}} it ^{:go/pos {:name-pos [242 6]}} remaining) ^{:go/apos {4 [242 52]} :go/pos {:lparen [242 27] :rparen [242 58]}} (^{:go/pos {:name-pos [242 19]}} itrLimit ^{:go/pos {:name-pos [242 28]}} ag ^{:go/pos {:name-pos [242 32]}} this ^{:go/apos {2 [242 48]} :go/pos {:lparen [242 41] :rparen [242 49]}} (^{:go/pos {:name-pos [242 38]}} Arg ^{:go/pos {:name-pos [242 42]}} args 0) "drop")]
+    ^{:go/pos {:if [243 2] :lbrace [243 15] :rbrace [245 2]}} (when ^{:go/apos {2 [243 11]} :go/pos {:op-pos [243 8]}} (== ^{:go/pos {:name-pos [243 5]}} it nil)
+      ^{:go/apos {1 [244 10]} :go/pos {:return [244 3]}} (return nil))
+
+    ^{:go/pos {:lparen [246 21] :rparen [260 20]}} (^{:go/pos {:name-pos [246 9]}} itrNewHelper ^{:go/pos {:name-pos [246 22]}} ag ^{:go/pos {:lbrace [246 43] :rbrace [246 46]}} (lit ^{:go/pos {:lbrack [246 26]}} (slice ^{:go/pos {:star [246 28]}} (* ^{:go/pos {:name-pos [246 29]}} IteratorRecord)) ^{:go/pos {:name-pos [246 44]}} it) ^{:go/pos {:func [246 49] :lbrace [246 79] :rbrace [260 2]}} (fn ^{:go/pos {:closing [246 63] :opening [246 53]}} [^{:tag ^{:go/pos {:star [246 57]}} (* ^{:go/pos {:name-pos [246 58]}} Agent) :go/pos {:name-pos [246 54]}} ag] :results ^{:go/pos {:closing [246 77] :opening [246 65]}} [^{:go/pos {:name-pos [246 66]}} Value ^{:go/pos {:name-pos [246 73]}} bool]
+        ^{:go/pos {:for [247 3] :lbrace [247 21] :rbrace [254 3]}} (while ^{:go/apos {2 [247 19]} :go/pos {:op-pos [247 17]}} (> ^{:go/pos {:name-pos [247 7]}} remaining 0)
+          ^{:go/pos {:if [248 4] :lbrace [248 24] :rbrace [250 4]}} (when ^{:go/pos {:op-pos [248 17]}} (!= ^{:go/pos {:name-pos [248 7]}} remaining ^{:go/pos {:name-pos [248 20]}} inf)
+            ^{:go/pos {:tok-pos [249 14]}} (dec! ^{:go/pos {:name-pos [249 5]}} remaining))
+
+          ^{:go/pos {:if [251 4] :lbrace [251 23] :rbrace [253 4]}} (when ^{:go/pos {:lparen [251 14] :rparen [251 21]}} (^{:go/pos {:name-pos [251 7]}} itrStep ^{:go/pos {:name-pos [251 15]}} ag ^{:go/pos {:name-pos [251 19]}} it)
+            ^{:go/apos {1 [252 12] 2 [252 17]} :go/pos {:return [252 5]}} (return nil true)))
+
+
+        (let [^{:go/pos {:tok-pos [255 11]}} (values ^{:go/pos {:name-pos [255 3]}} v ^{:go/pos {:name-pos [255 6]}} done) ^{:go/pos {:lparen [255 31] :rparen [255 38]}} (^{:go/pos {:name-pos [255 14]}} IteratorStepValue ^{:go/pos {:name-pos [255 32]}} ag ^{:go/pos {:name-pos [255 36]}} it)]
+          ^{:go/pos {:if [256 3] :lbrace [256 26] :rbrace [258 3]}} (when ^{:go/pos {:op-pos [256 18]}} (or ^{:go/pos {:dot [256 8] :lparen [256 15] :name-pos [256 9] :rparen [256 16]}} (.Abrupt ^{:go/pos {:name-pos [256 6]}} ag) ^{:go/pos {:name-pos [256 21]}} done)
+            ^{:go/apos {1 [257 11] 2 [257 16]} :go/pos {:return [257 4]}} (return nil true))
+
+          ^{:go/apos {2 [259 13]} :go/pos {:return [259 3]}} (return ^{:go/pos {:name-pos [259 10]}} v false)))
+      ^{:go/pos {:lparen [260 16] :rparen [260 19]}} (^{:go/pos {:name-pos [260 5]}} itrCloseOne ^{:go/pos {:name-pos [260 17]}} it))))
+
+
+
+
+
+^{:go/pos {:doc [263 1] :func [266 1] :lbrace [266 70] :rbrace [309 1] :return [274 2]}} (go/func ^{:go/pos {:name-pos [266 6]}} itrFlatMap "itrFlatMap is Iterator.prototype.flatMap ( mapper ): each mapped value flattened (GetIteratorFlattenable,\nreject-primitives); a return at a Yield closes the inner iterator, then the outer (the inner's throw closing the outer\nwith it).\n" ^{:tag ^{:go/pos {:name-pos [266 64]}} Value :go/pos {:closing [266 62] :opening [266 16]}} [^{:tag ^{:go/pos {:star [266 20]}} (* ^{:go/pos {:name-pos [266 21]}} Agent) :go/pos {:name-pos [266 17]}} ag ^{:tag ^{:go/pos {:name-pos [266 33]}} Value :go/pos {:name-pos [266 28]}} this ^{:tag ^{:go/pos {:lbrack [266 45]}} (slice ^{:go/pos {:name-pos [266 47]}} Value) :go/pos {:name-pos [266 40]}} args ^{:tag ^{:go/pos {:name-pos [266 56]}} Object :go/pos {:name-pos [266 54]}} _]
+  (let [^{:go/pos {:name-pos [267 2] :tok-pos [267 9]}} mapper ^{:go/apos {2 [267 22]} :go/pos {:lparen [267 15] :rparen [267 23]}} (^{:go/pos {:name-pos [267 12]}} Arg ^{:go/pos {:name-pos [267 16]}} args 0)
+      ^{:go/pos {:name-pos [268 2] :tok-pos [268 5]}} it ^{:go/apos {4 [268 36]} :go/pos {:lparen [268 17] :rparen [268 45]}} (^{:go/pos {:name-pos [268 8]}} itrMapper ^{:go/pos {:name-pos [268 18]}} ag ^{:go/pos {:name-pos [268 22]}} this ^{:go/pos {:name-pos [268 28]}} mapper "flatMap")]
+    ^{:go/pos {:if [269 2] :lbrace [269 15] :rbrace [271 2]}} (when ^{:go/apos {2 [269 11]} :go/pos {:op-pos [269 8]}} (== ^{:go/pos {:name-pos [269 5]}} it nil)
+      ^{:go/apos {1 [270 10]} :go/pos {:return [270 3]}} (return nil))
+
+    (let ^{:go/apos {1 [272 13]}} [^{:go/pos {:name-pos [272 2] :tok-pos [272 10]}} counter 0.0
+        ^{:tag ^{:go/pos {:star [273 12]}} (* ^{:go/pos {:name-pos [273 13]}} IteratorRecord) :go/pos {:name-pos [273 6] :tok-pos [273 2]}} inner (zero ^{:go/pos {:star [273 12]}} (* ^{:go/pos {:name-pos [273 13]}} IteratorRecord))]
+      ^{:go/pos {:lparen [274 21] :rparen [308 3]}} (^{:go/pos {:name-pos [274 9]}} itrNewHelper ^{:go/pos {:name-pos [274 22]}} ag ^{:go/pos {:lbrace [274 43] :rbrace [274 46]}} (lit ^{:go/pos {:lbrack [274 26]}} (slice ^{:go/pos {:star [274 28]}} (* ^{:go/pos {:name-pos [274 29]}} IteratorRecord)) ^{:go/pos {:name-pos [274 44]}} it) ^{:go/pos {:func [274 49] :lbrace [274 79] :rbrace [302 2]}} (fn ^{:go/pos {:closing [274 63] :opening [274 53]}} [^{:tag ^{:go/pos {:star [274 57]}} (* ^{:go/pos {:name-pos [274 58]}} Agent) :go/pos {:name-pos [274 54]}} ag] :results ^{:go/pos {:closing [274 77] :opening [274 65]}} [^{:go/pos {:name-pos [274 66]}} Value ^{:go/pos {:name-pos [274 73]}} bool]
+          ^{:go/pos {:for [275 3] :lbrace [275 7] :rbrace [301 3]}} (while true
+            ^{:go/pos {:if [276 4] :lbrace [276 20] :rbrace [290 4]}} (when ^{:go/apos {2 [276 16]} :go/pos {:op-pos [276 13]}} (== ^{:go/pos {:name-pos [276 7]}} inner nil)
+              (let [^{:go/pos {:tok-pos [277 13]}} (values ^{:go/pos {:name-pos [277 5]}} v ^{:go/pos {:name-pos [277 8]}} done) ^{:go/pos {:lparen [277 33] :rparen [277 40]}} (^{:go/pos {:name-pos [277 16]}} IteratorStepValue ^{:go/pos {:name-pos [277 34]}} ag ^{:go/pos {:name-pos [277 38]}} it)]
+                ^{:go/pos {:if [278 5] :lbrace [278 28] :rbrace [280 5]}} (when ^{:go/pos {:op-pos [278 20]}} (or ^{:go/pos {:dot [278 10] :lparen [278 17] :name-pos [278 11] :rparen [278 18]}} (.Abrupt ^{:go/pos {:name-pos [278 8]}} ag) ^{:go/pos {:name-pos [278 23]}} done)
+                  ^{:go/apos {1 [279 13] 2 [279 18]} :go/pos {:return [279 6]}} (return nil true))
+
+                (let [^{:go/pos {:name-pos [281 5] :tok-pos [281 12]}} mapped ^{:go/pos {:lparen [281 19] :rparen [281 64]}} (^{:go/pos {:name-pos [281 15]}} Call ^{:go/pos {:name-pos [281 20]}} ag ^{:go/pos {:name-pos [281 24]}} mapper ^{:go/pos {:lbrace [281 41] :rbrace [281 42]}} (lit ^{:go/pos {:name-pos [281 32]}} Undefined) ^{:go/pos {:lbrace [281 52] :rbrace [281 63]}} (lit ^{:go/pos {:lbrack [281 45]}} (slice ^{:go/pos {:name-pos [281 47]}} Value) ^{:go/pos {:name-pos [281 53]}} v ^{:go/pos {:name-pos [281 56]}} counter))]
+                  ^{:go/pos {:if [282 5] :lbrace [282 27] :rbrace [284 5]}} (when ^{:go/pos {:lparen [282 18] :rparen [282 25]}} (^{:go/pos {:name-pos [282 8]}} itrClosing ^{:go/pos {:name-pos [282 19]}} ag ^{:go/pos {:name-pos [282 23]}} it)
+                    ^{:go/apos {1 [283 13] 2 [283 18]} :go/pos {:return [283 6]}} (return nil true))
+
+                  (let [^{:go/pos {:name-pos [285 5] :tok-pos [285 8]}} in ^{:go/apos {3 [285 38]} :go/pos {:lparen [285 25] :rparen [285 43]}} (^{:go/pos {:name-pos [285 11]}} itrFlattenable ^{:go/pos {:name-pos [285 26]}} ag ^{:go/pos {:name-pos [285 30]}} mapped false)]
+                    ^{:go/pos {:if [286 5] :lbrace [286 27] :rbrace [288 5]}} (when ^{:go/pos {:lparen [286 18] :rparen [286 25]}} (^{:go/pos {:name-pos [286 8]}} itrClosing ^{:go/pos {:name-pos [286 19]}} ag ^{:go/pos {:name-pos [286 23]}} it)
+                      ^{:go/apos {1 [287 13] 2 [287 18]} :go/pos {:return [287 6]}} (return nil true))
+
+                    ^{:go/pos {:tok-pos [289 11]}} (set! ^{:go/pos {:name-pos [289 5]}} inner ^{:go/pos {:name-pos [289 13]}} in)))))
+
+            (let [^{:go/pos {:tok-pos [291 13]}} (values ^{:go/pos {:name-pos [291 4]}} iv ^{:go/pos {:name-pos [291 8]}} done) ^{:go/pos {:lparen [291 33] :rparen [291 43]}} (^{:go/pos {:name-pos [291 16]}} IteratorStepValue ^{:go/pos {:name-pos [291 34]}} ag ^{:go/pos {:name-pos [291 38]}} inner)]
+              ^{:go/pos {:if [292 4] :lbrace [292 26] :rbrace [294 4]}} (when ^{:go/pos {:lparen [292 17] :rparen [292 24]}} (^{:go/pos {:name-pos [292 7]}} itrClosing ^{:go/pos {:name-pos [292 18]}} ag ^{:go/pos {:name-pos [292 22]}} it)
+                ^{:go/apos {1 [293 12] 2 [293 17]} :go/pos {:return [293 5]}} (return nil true))
+
+              ^{:go/pos {:if [295 4] :lbrace [295 12] :rbrace [299 4]}} (when ^{:go/pos {:name-pos [295 7]}} done
+                ^{:go/apos {2 [296 13]} :go/pos {:tok-pos [296 11]}} (set! ^{:go/pos {:name-pos [296 5]}} inner nil)
+                ^{:go/pos {:tok-pos [297 12]}} (inc! ^{:go/pos {:name-pos [297 5]}} counter)
+                ^{:go/pos {:tok-pos [298 5]}} (continue))
+
+              ^{:go/apos {2 [300 15]} :go/pos {:return [300 4]}} (return ^{:go/pos {:name-pos [300 11]}} iv false))))
+
+        ^{:go/pos {:func [302 5] :lbrace [302 21] :rbrace [308 2]}} (fn ^{:go/pos {:closing [302 19] :opening [302 9]}} [^{:tag ^{:go/pos {:star [302 13]}} (* ^{:go/pos {:name-pos [302 14]}} Agent) :go/pos {:name-pos [302 10]}} ag]
+          ^{:go/pos {:lparen [303 16] :rparen [303 26]}} (^{:go/pos {:name-pos [303 3]}} IteratorClose ^{:go/pos {:name-pos [303 17]}} ag ^{:go/pos {:name-pos [303 21]}} inner)
+          ^{:go/pos {:if [304 3] :lbrace [304 25] :rbrace [306 3]}} (when ^{:go/pos {:lparen [304 16] :rparen [304 23]}} (^{:go/pos {:name-pos [304 6]}} itrClosing ^{:go/pos {:name-pos [304 17]}} ag ^{:go/pos {:name-pos [304 21]}} it)
+            ^{:go/pos {:return [305 4]}} (return))
+
+          ^{:go/pos {:lparen [307 16] :rparen [307 23]}} (^{:go/pos {:name-pos [307 3]}} IteratorClose ^{:go/pos {:name-pos [307 17]}} ag ^{:go/pos {:name-pos [307 21]}} it))))))
+
+
+
+
+
+^{:go/pos {:doc [311 1] :func [313 1] :lbrace [313 71] :rbrace [326 1]}} (go/func ^{:go/pos {:name-pos [313 6]}} itrSize "itrSize is chunks' and windows' size: a Number never coerced, integral (else a TypeError), from 1 to 2^32 - 1 (else a\nRangeError), the receiver closed on either; ok false when abrupt.\n" ^{:go/pos {:closing [313 57] :opening [313 13]}} [^{:tag ^{:go/pos {:star [313 17]}} (* ^{:go/pos {:name-pos [313 18]}} Agent) :go/pos {:name-pos [313 14]}} ag ^{:tag ^{:go/pos {:name-pos [313 27]}} Object :go/pos {:name-pos [313 25]}} o ^{:tag ^{:go/pos {:name-pos [313 37]}} Value :go/pos {:name-pos [313 35]}} v ^{:tag ^{:go/pos {:name-pos [313 51]}} string :go/pos {:name-pos [313 44]}} method] :results ^{:go/pos {:closing [313 69] :opening [313 59]}} [^{:go/pos {:name-pos [313 60]}} int ^{:go/pos {:name-pos [313 65]}} bool]
+  (let [^{:go/pos {:tok-pos [314 11]}} (values ^{:go/pos {:name-pos [314 2]}} n ^{:go/pos {:name-pos [314 5]}} isNum) ^{:go/pos {:dot [314 15] :lparen [314 16] :rparen [314 24]}} (assert ^{:go/pos {:name-pos [314 17]}} float64 ^{:go/pos {:name-pos [314 14]}} v)]
+    ^{:go/pos {:lbrace [315 9] :rbrace [324 2] :switch [315 2]}} (switch
+      ^{:go/pos {:case [316 2] :colon [316 13]}} (case [^{:go/pos {:op-pos [316 7]}} (not ^{:go/pos {:name-pos [316 8]}} isNum)]
+        ^{:go/pos {:lparen [317 10] :rparen [317 86]}} (^{:go/pos {:name-pos [317 3]}} itrFail ^{:go/pos {:name-pos [317 11]}} ag ^{:go/pos {:name-pos [317 15]}} o ^{:go/pos {:name-pos [317 18]}} TypeError ^{:go/apos {1 [317 29] 3 [317 58]} :go/ops [[317 50] [317 57]] :go/pos {:op-pos [317 57]}} (+ "Iterator.prototype." ^{:go/pos {:name-pos [317 51]}} method ": the size is not a Number")))
+      ^{:go/pos {:case [318 2] :colon [318 22]}} (case [^{:go/pos {:op-pos [318 7]}} (not ^{:go/pos {:lparen [318 19] :rparen [318 21]}} (^{:go/pos {:name-pos [318 8]}} itrIntegral ^{:go/pos {:name-pos [318 20]}} n))]
+        ^{:go/pos {:lparen [319 10] :rparen [319 96]}} (^{:go/pos {:name-pos [319 3]}} itrFail ^{:go/pos {:name-pos [319 11]}} ag ^{:go/pos {:name-pos [319 15]}} o ^{:go/pos {:name-pos [319 18]}} TypeError ^{:go/apos {1 [319 29] 3 [319 58]} :go/ops [[319 50] [319 57]] :go/pos {:op-pos [319 57]}} (+ "Iterator.prototype." ^{:go/pos {:name-pos [319 51]}} method ": the size is not an integral Number")))
+      ^{:go/pos {:case [320 2] :colon [320 30]}} (case [^{:go/pos {:op-pos [320 13]}} (or ^{:go/apos {2 [320 11]} :go/pos {:op-pos [320 9]}} (< ^{:go/pos {:name-pos [320 7]}} n 1) ^{:go/apos {2 [320 20]} :go/pos {:op-pos [320 18]}} (> ^{:go/pos {:name-pos [320 16]}} n 4294967295))]
+        ^{:go/pos {:lparen [321 10] :rparen [321 87]}} (^{:go/pos {:name-pos [321 3]}} itrFail ^{:go/pos {:name-pos [321 11]}} ag ^{:go/pos {:name-pos [321 15]}} o ^{:go/pos {:name-pos [321 18]}} RangeError ^{:go/apos {1 [321 30] 3 [321 59]} :go/ops [[321 51] [321 58]] :go/pos {:op-pos [321 58]}} (+ "Iterator.prototype." ^{:go/pos {:name-pos [321 52]}} method ": the size is out of range")))
+      ^{:go/pos {:case [322 2] :colon [322 9]}} (default
+        ^{:go/apos {2 [323 18]} :go/pos {:return [323 3]}} (return ^{:go/pos {:lparen [323 13] :rparen [323 15]}} (conv ^{:go/pos {:name-pos [323 10]}} int ^{:go/pos {:name-pos [323 14]}} n) true)))
+
+    ^{:go/apos {1 [325 9] 2 [325 12]} :go/pos {:return [325 2]}} (return 0 false)))
+
+
+
+
+^{:go/pos {:doc [328 1] :func [330 1] :lbrace [330 69] :rbrace [370 1] :return [344 2]}} (go/func ^{:go/pos {:name-pos [330 6]}} itrChunks "itrChunks is Iterator.prototype.chunks ( chunkSize ) (iterator-chunking): arrays of chunkSize values, the last one\nshorter when the values run out.\n" ^{:tag ^{:go/pos {:name-pos [330 63]}} Value :go/pos {:closing [330 61] :opening [330 15]}} [^{:tag ^{:go/pos {:star [330 19]}} (* ^{:go/pos {:name-pos [330 20]}} Agent) :go/pos {:name-pos [330 16]}} ag ^{:tag ^{:go/pos {:name-pos [330 32]}} Value :go/pos {:name-pos [330 27]}} this ^{:tag ^{:go/pos {:lbrack [330 44]}} (slice ^{:go/pos {:name-pos [330 46]}} Value) :go/pos {:name-pos [330 39]}} args ^{:tag ^{:go/pos {:name-pos [330 55]}} Object :go/pos {:name-pos [330 53]}} _]
+  (let [^{:go/pos {:name-pos [331 2] :tok-pos [331 4]}} o ^{:go/apos {3 [331 25]} :go/pos {:lparen [331 14] :rparen [331 33]}} (^{:go/pos {:name-pos [331 7]}} itrThis ^{:go/pos {:name-pos [331 15]}} ag ^{:go/pos {:name-pos [331 19]}} this "chunks")]
+    ^{:go/pos {:if [332 2] :lbrace [332 14] :rbrace [334 2]}} (when ^{:go/apos {2 [332 10]} :go/pos {:op-pos [332 7]}} (== ^{:go/pos {:name-pos [332 5]}} o nil)
+      ^{:go/apos {1 [333 10]} :go/pos {:return [333 3]}} (return nil))
+
+    (let [^{:go/pos {:tok-pos [335 11]}} (values ^{:go/pos {:name-pos [335 2]}} size ^{:go/pos {:name-pos [335 8]}} ok) ^{:go/apos {4 [335 43]} :go/pos {:lparen [335 21] :rparen [335 51]}} (^{:go/pos {:name-pos [335 14]}} itrSize ^{:go/pos {:name-pos [335 22]}} ag ^{:go/pos {:name-pos [335 26]}} o ^{:go/apos {2 [335 39]} :go/pos {:lparen [335 32] :rparen [335 40]}} (^{:go/pos {:name-pos [335 29]}} Arg ^{:go/pos {:name-pos [335 33]}} args 0) "chunks")]
+      ^{:go/pos {:if [336 2] :lbrace [336 9] :rbrace [338 2]}} (when ^{:go/pos {:op-pos [336 5]}} (not ^{:go/pos {:name-pos [336 6]}} ok)
+        ^{:go/apos {1 [337 10]} :go/pos {:return [337 3]}} (return nil))
+
+      (let [^{:go/pos {:name-pos [339 2] :tok-pos [339 5]}} it ^{:go/pos {:lparen [339 17] :rparen [339 23]}} (^{:go/pos {:name-pos [339 8]}} itrDirect ^{:go/pos {:name-pos [339 18]}} ag ^{:go/pos {:name-pos [339 22]}} o)]
+        ^{:go/pos {:if [340 2] :lbrace [340 15] :rbrace [342 2]}} (when ^{:go/apos {2 [340 11]} :go/pos {:op-pos [340 8]}} (== ^{:go/pos {:name-pos [340 5]}} it nil)
+          ^{:go/apos {1 [341 10]} :go/pos {:return [341 3]}} (return nil))
+
+        (let ^{:go/apos {1 [343 11]}} [^{:go/pos {:name-pos [343 2] :tok-pos [343 8]}} ended false]
+          ^{:go/pos {:lparen [344 21] :rparen [369 3]}} (^{:go/pos {:name-pos [344 9]}} itrNewHelper ^{:go/pos {:name-pos [344 22]}} ag ^{:go/pos {:lbrace [344 43] :rbrace [344 46]}} (lit ^{:go/pos {:lbrack [344 26]}} (slice ^{:go/pos {:star [344 28]}} (* ^{:go/pos {:name-pos [344 29]}} IteratorRecord)) ^{:go/pos {:name-pos [344 44]}} it) ^{:go/pos {:func [344 49] :lbrace [344 79] :rbrace [365 2]}} (fn ^{:go/pos {:closing [344 63] :opening [344 53]}} [^{:tag ^{:go/pos {:star [344 57]}} (* ^{:go/pos {:name-pos [344 58]}} Agent) :go/pos {:name-pos [344 54]}} ag] :results ^{:go/pos {:closing [344 77] :opening [344 65]}} [^{:go/pos {:name-pos [344 66]}} Value ^{:go/pos {:name-pos [344 73]}} bool]
+              ^{:go/pos {:if [345 3] :lbrace [345 12] :rbrace [347 3]}} (when ^{:go/pos {:name-pos [345 6]}} ended
+                ^{:go/apos {1 [346 11] 2 [346 16]} :go/pos {:return [346 4]}} (return nil true))
+
+              (let [^{:tag ^{:go/pos {:lbrack [348 11]}} (slice ^{:go/pos {:name-pos [348 13]}} Value) :go/pos {:name-pos [348 7] :tok-pos [348 3]}} buf (zero ^{:go/pos {:lbrack [348 11]}} (slice ^{:go/pos {:name-pos [348 13]}} Value))]
+                ^{:go/pos {:for [349 3] :lbrace [349 7] :rbrace [364 3]}} (while true
+                  (let [^{:go/pos {:tok-pos [350 12]}} (values ^{:go/pos {:name-pos [350 4]}} v ^{:go/pos {:name-pos [350 7]}} done) ^{:go/pos {:lparen [350 32] :rparen [350 39]}} (^{:go/pos {:name-pos [350 15]}} IteratorStepValue ^{:go/pos {:name-pos [350 33]}} ag ^{:go/pos {:name-pos [350 37]}} it)]
+                    ^{:go/pos {:if [351 4] :lbrace [351 19] :rbrace [353 4]}} (when ^{:go/pos {:dot [351 9] :lparen [351 16] :name-pos [351 10] :rparen [351 17]}} (.Abrupt ^{:go/pos {:name-pos [351 7]}} ag)
+                      ^{:go/apos {1 [352 12] 2 [352 17]} :go/pos {:return [352 5]}} (return nil true))
+
+                    ^{:go/pos {:if [354 4] :lbrace [354 12] :rbrace [360 4]}} (when ^{:go/pos {:name-pos [354 7]}} done
+                      ^{:go/pos {:if [355 5] :lbrace [355 22] :rbrace [357 5]}} (when ^{:go/apos {2 [355 20]} :go/pos {:op-pos [355 17]}} (== ^{:go/pos {:lparen [355 11] :rparen [355 15]}} (^{:go/pos {:name-pos [355 8]}} len ^{:go/pos {:name-pos [355 12]}} buf) 0)
+                        ^{:go/apos {1 [356 13] 2 [356 18]} :go/pos {:return [356 6]}} (return nil true))
+
+                      ^{:go/apos {2 [358 13]} :go/pos {:tok-pos [358 11]}} (set! ^{:go/pos {:name-pos [358 5]}} ended true)
+                      ^{:go/apos {2 [359 42]} :go/pos {:return [359 5]}} (return ^{:go/pos {:lparen [359 31] :rparen [359 39]}} (^{:go/pos {:name-pos [359 12]}} CreateArrayFromList ^{:go/pos {:name-pos [359 32]}} ag ^{:go/pos {:name-pos [359 36]}} buf) false))
+
+                    ^{:go/pos {:if [361 4] :lbrace [361 46] :rbrace [363 4]}} (when [^{:go/pos {:tok-pos [361 11]}} (set! ^{:go/pos {:name-pos [361 7]}} buf ^{:go/pos {:lparen [361 19] :rparen [361 26]}} (^{:go/pos {:name-pos [361 13]}} append ^{:go/pos {:name-pos [361 20]}} buf ^{:go/pos {:name-pos [361 25]}} v))] ^{:go/pos {:op-pos [361 38]}} (== ^{:go/pos {:lparen [361 32] :rparen [361 36]}} (^{:go/pos {:name-pos [361 29]}} len ^{:go/pos {:name-pos [361 33]}} buf) ^{:go/pos {:name-pos [361 41]}} size)
+                      ^{:go/apos {2 [362 42]} :go/pos {:return [362 5]}} (return ^{:go/pos {:lparen [362 31] :rparen [362 39]}} (^{:go/pos {:name-pos [362 12]}} CreateArrayFromList ^{:go/pos {:name-pos [362 32]}} ag ^{:go/pos {:name-pos [362 36]}} buf) false))))))
+
+
+            ^{:go/pos {:func [365 5] :lbrace [365 21] :rbrace [369 2]}} (fn ^{:go/pos {:closing [365 19] :opening [365 9]}} [^{:tag ^{:go/pos {:star [365 13]}} (* ^{:go/pos {:name-pos [365 14]}} Agent) :go/pos {:name-pos [365 10]}} ag]
+              ^{:go/pos {:if [366 3] :lbrace [366 13] :rbrace [368 3]}} (when ^{:go/pos {:op-pos [366 6]}} (not ^{:go/pos {:name-pos [366 7]}} ended)
+                ^{:go/pos {:lparen [367 17] :rparen [367 24]}} (^{:go/pos {:name-pos [367 4]}} IteratorClose ^{:go/pos {:name-pos [367 18]}} ag ^{:go/pos {:name-pos [367 22]}} it)))))))))
+
+
+
+
+
+
+
+^{:go/pos {:doc [372 1] :func [375 1] :lbrace [375 70] :rbrace [432 1] :return [404 2]}} (go/func ^{:go/pos {:name-pos [375 6]}} itrWindows "itrWindows is Iterator.prototype.windows ( windowSize [ , undersized ] ) (iterator-chunking): sliding windows of\nwindowSize values, each a fresh array; undersized \"only-full\" (the default) or \"allow-partial\", which yields the values\nonce when they are fewer than windowSize.\n" ^{:tag ^{:go/pos {:name-pos [375 64]}} Value :go/pos {:closing [375 62] :opening [375 16]}} [^{:tag ^{:go/pos {:star [375 20]}} (* ^{:go/pos {:name-pos [375 21]}} Agent) :go/pos {:name-pos [375 17]}} ag ^{:tag ^{:go/pos {:name-pos [375 33]}} Value :go/pos {:name-pos [375 28]}} this ^{:tag ^{:go/pos {:lbrack [375 45]}} (slice ^{:go/pos {:name-pos [375 47]}} Value) :go/pos {:name-pos [375 40]}} args ^{:tag ^{:go/pos {:name-pos [375 56]}} Object :go/pos {:name-pos [375 54]}} _]
+  (let [^{:go/pos {:name-pos [376 2] :tok-pos [376 4]}} o ^{:go/apos {3 [376 25]} :go/pos {:lparen [376 14] :rparen [376 34]}} (^{:go/pos {:name-pos [376 7]}} itrThis ^{:go/pos {:name-pos [376 15]}} ag ^{:go/pos {:name-pos [376 19]}} this "windows")]
+    ^{:go/pos {:if [377 2] :lbrace [377 14] :rbrace [379 2]}} (when ^{:go/apos {2 [377 10]} :go/pos {:op-pos [377 7]}} (== ^{:go/pos {:name-pos [377 5]}} o nil)
+      ^{:go/apos {1 [378 10]} :go/pos {:return [378 3]}} (return nil))
+
+    (let [^{:go/pos {:tok-pos [380 11]}} (values ^{:go/pos {:name-pos [380 2]}} size ^{:go/pos {:name-pos [380 8]}} ok) ^{:go/apos {4 [380 43]} :go/pos {:lparen [380 21] :rparen [380 52]}} (^{:go/pos {:name-pos [380 14]}} itrSize ^{:go/pos {:name-pos [380 22]}} ag ^{:go/pos {:name-pos [380 26]}} o ^{:go/apos {2 [380 39]} :go/pos {:lparen [380 32] :rparen [380 40]}} (^{:go/pos {:name-pos [380 29]}} Arg ^{:go/pos {:name-pos [380 33]}} args 0) "windows")]
+      ^{:go/pos {:if [381 2] :lbrace [381 9] :rbrace [383 2]}} (when ^{:go/pos {:op-pos [381 5]}} (not ^{:go/pos {:name-pos [381 6]}} ok)
+        ^{:go/apos {1 [382 10]} :go/pos {:return [382 3]}} (return nil))
+
+      (let ^{:go/apos {1 [384 13]}} [^{:go/pos {:name-pos [384 2] :tok-pos [384 10]}} partial false]
+        ^{:go/pos {:guard-dot [385 26] :guard-lparen [385 27] :guard-rparen [385 32] :guard-tok [385 11] :lbrace [385 34] :rbrace [397 2] :switch [385 2]}} (type-switch [^{:go/pos {:name-pos [385 9]}} u ^{:go/apos {2 [385 24]} :go/pos {:lparen [385 17] :rparen [385 25]}} (^{:go/pos {:name-pos [385 14]}} Arg ^{:go/pos {:name-pos [385 18]}} args 1)]
+          ^{:go/pos {:case [386 2] :colon [386 16]}} (case [^{:go/pos {:name-pos [386 7]}} Undefined])
+          ^{:go/pos {:case [387 2] :colon [387 14]}} (case [^{:go/pos {:star [387 7]}} (* ^{:go/pos {:name-pos [387 8]}} String)]
+            ^{:go/pos {:lbrace [388 23] :rbrace [394 3] :switch [388 3]}} (switch ^{:go/pos {:dot [388 11] :lparen [388 20] :name-pos [388 12] :rparen [388 21]}} (.GoString ^{:go/pos {:name-pos [388 10]}} u)
+              ^{:go/pos {:case [389 3] :colon [389 19]}} (case ^{:go/apos {0 [389 8]}} ["only-full"])
+              ^{:go/pos {:case [390 3] :colon [390 23]}} (case ^{:go/apos {0 [390 8]}} ["allow-partial"]
+                ^{:go/apos {2 [391 14]} :go/pos {:tok-pos [391 12]}} (set! ^{:go/pos {:name-pos [391 4]}} partial true))
+              ^{:go/pos {:case [392 3] :colon [392 10]}} (default
+                ^{:go/pos {:return [393 4]}} (return ^{:go/apos {4 [393 37]} :go/pos {:lparen [393 18] :rparen [393 119]}} (^{:go/pos {:name-pos [393 11]}} itrFail ^{:go/pos {:name-pos [393 19]}} ag ^{:go/pos {:name-pos [393 23]}} o ^{:go/pos {:name-pos [393 26]}} TypeError "Iterator.prototype.windows: undersized is not \"only-full\" or \"allow-partial\"")))))
+
+          ^{:go/pos {:case [395 2] :colon [395 9]}} (default
+            ^{:go/pos {:return [396 3]}} (return ^{:go/apos {4 [396 36]} :go/pos {:lparen [396 17] :rparen [396 92]}} (^{:go/pos {:name-pos [396 10]}} itrFail ^{:go/pos {:name-pos [396 18]}} ag ^{:go/pos {:name-pos [396 22]}} o ^{:go/pos {:name-pos [396 25]}} TypeError "Iterator.prototype.windows: undersized is not a String"))))
+
+        (let [^{:go/pos {:name-pos [398 2] :tok-pos [398 5]}} it ^{:go/pos {:lparen [398 17] :rparen [398 23]}} (^{:go/pos {:name-pos [398 8]}} itrDirect ^{:go/pos {:name-pos [398 18]}} ag ^{:go/pos {:name-pos [398 22]}} o)]
+          ^{:go/pos {:if [399 2] :lbrace [399 15] :rbrace [401 2]}} (when ^{:go/apos {2 [399 11]} :go/pos {:op-pos [399 8]}} (== ^{:go/pos {:name-pos [399 5]}} it nil)
+            ^{:go/apos {1 [400 10]} :go/pos {:return [400 3]}} (return nil))
+
+          (let ^{:go/apos {3 [403 11]}} [^{:tag ^{:go/pos {:lbrack [402 10]}} (slice ^{:go/pos {:name-pos [402 12]}} Value) :go/pos {:name-pos [402 6] :tok-pos [402 2]}} buf (zero ^{:go/pos {:lbrack [402 10]}} (slice ^{:go/pos {:name-pos [402 12]}} Value))
+              ^{:go/pos {:name-pos [403 2] :tok-pos [403 8]}} ended false]
+            ^{:go/pos {:lparen [404 21] :rparen [431 3]}} (^{:go/pos {:name-pos [404 9]}} itrNewHelper ^{:go/pos {:name-pos [404 22]}} ag ^{:go/pos {:lbrace [404 43] :rbrace [404 46]}} (lit ^{:go/pos {:lbrack [404 26]}} (slice ^{:go/pos {:star [404 28]}} (* ^{:go/pos {:name-pos [404 29]}} IteratorRecord)) ^{:go/pos {:name-pos [404 44]}} it) ^{:go/pos {:func [404 49] :lbrace [404 79] :rbrace [427 2]}} (fn ^{:go/pos {:closing [404 63] :opening [404 53]}} [^{:tag ^{:go/pos {:star [404 57]}} (* ^{:go/pos {:name-pos [404 58]}} Agent) :go/pos {:name-pos [404 54]}} ag] :results ^{:go/pos {:closing [404 77] :opening [404 65]}} [^{:go/pos {:name-pos [404 66]}} Value ^{:go/pos {:name-pos [404 73]}} bool]
+                ^{:go/pos {:if [405 3] :lbrace [405 12] :rbrace [407 3]}} (when ^{:go/pos {:name-pos [405 6]}} ended
+                  ^{:go/apos {1 [406 11] 2 [406 16]} :go/pos {:return [406 4]}} (return nil true))
+
+                ^{:go/pos {:for [408 3] :lbrace [408 7] :rbrace [426 3]}} (while true
+                  (let [^{:go/pos {:tok-pos [409 12]}} (values ^{:go/pos {:name-pos [409 4]}} v ^{:go/pos {:name-pos [409 7]}} done) ^{:go/pos {:lparen [409 32] :rparen [409 39]}} (^{:go/pos {:name-pos [409 15]}} IteratorStepValue ^{:go/pos {:name-pos [409 33]}} ag ^{:go/pos {:name-pos [409 37]}} it)]
+                    ^{:go/pos {:if [410 4] :lbrace [410 19] :rbrace [412 4]}} (when ^{:go/pos {:dot [410 9] :lparen [410 16] :name-pos [410 10] :rparen [410 17]}} (.Abrupt ^{:go/pos {:name-pos [410 7]}} ag)
+                      ^{:go/apos {1 [411 12] 2 [411 17]} :go/pos {:return [411 5]}} (return nil true))
+
+                    ^{:go/pos {:if [413 4] :lbrace [413 12] :rbrace [419 4]}} (when ^{:go/pos {:name-pos [413 7]}} done
+                      ^{:go/pos {:if [414 5] :lbrace [414 51] :rbrace [417 5]}} (when ^{:go/ops [[414 16] [414 32]] :go/pos {:op-pos [414 32]}} (and ^{:go/pos {:name-pos [414 8]}} partial ^{:go/apos {2 [414 30]} :go/pos {:op-pos [414 28]}} (> ^{:go/pos {:lparen [414 22] :rparen [414 26]}} (^{:go/pos {:name-pos [414 19]}} len ^{:go/pos {:name-pos [414 23]}} buf) 0) ^{:go/pos {:op-pos [414 44]}} (< ^{:go/pos {:lparen [414 38] :rparen [414 42]}} (^{:go/pos {:name-pos [414 35]}} len ^{:go/pos {:name-pos [414 39]}} buf) ^{:go/pos {:name-pos [414 46]}} size))
+                        ^{:go/apos {2 [415 14]} :go/pos {:tok-pos [415 12]}} (set! ^{:go/pos {:name-pos [415 6]}} ended true)
+                        ^{:go/apos {2 [416 43]} :go/pos {:return [416 6]}} (return ^{:go/pos {:lparen [416 32] :rparen [416 40]}} (^{:go/pos {:name-pos [416 13]}} CreateArrayFromList ^{:go/pos {:name-pos [416 33]}} ag ^{:go/pos {:name-pos [416 37]}} buf) false))
+
+                      ^{:go/apos {1 [418 12] 2 [418 17]} :go/pos {:return [418 5]}} (return nil true))
+
+                    ^{:go/pos {:if [420 4] :lbrace [420 24] :rbrace [422 4]}} (when ^{:go/pos {:op-pos [420 16]}} (== ^{:go/pos {:lparen [420 10] :rparen [420 14]}} (^{:go/pos {:name-pos [420 7]}} len ^{:go/pos {:name-pos [420 11]}} buf) ^{:go/pos {:name-pos [420 19]}} size)
+                      ^{:go/pos {:tok-pos [421 9]}} (set! ^{:go/pos {:name-pos [421 5]}} buf ^{:go/pos {:ellipsis [421 39] :lparen [421 17] :rparen [421 42]}} (^{:go/pos {:name-pos [421 11]}} append ^{:go/apos {2 [421 26]} :go/pos {:lparen [421 25] :rparen [421 29]}} (conv ^{:go/pos {:lbrack [421 18]}} (slice ^{:go/pos {:name-pos [421 20]}} Value) nil) (spread ^{:go/apos {2 [421 36]} :go/pos {:lbrack [421 35] :rbrack [421 38]}} (subslice ^{:go/pos {:name-pos [421 32]}} buf 1)))))
+
+                    ^{:go/pos {:if [423 4] :lbrace [423 46] :rbrace [425 4]}} (when [^{:go/pos {:tok-pos [423 11]}} (set! ^{:go/pos {:name-pos [423 7]}} buf ^{:go/pos {:lparen [423 19] :rparen [423 26]}} (^{:go/pos {:name-pos [423 13]}} append ^{:go/pos {:name-pos [423 20]}} buf ^{:go/pos {:name-pos [423 25]}} v))] ^{:go/pos {:op-pos [423 38]}} (== ^{:go/pos {:lparen [423 32] :rparen [423 36]}} (^{:go/pos {:name-pos [423 29]}} len ^{:go/pos {:name-pos [423 33]}} buf) ^{:go/pos {:name-pos [423 41]}} size)
+                      ^{:go/apos {2 [424 67]} :go/pos {:return [424 5]}} (return ^{:go/pos {:lparen [424 31] :rparen [424 64]}} (^{:go/pos {:name-pos [424 12]}} CreateArrayFromList ^{:go/pos {:name-pos [424 32]}} ag ^{:go/pos {:ellipsis [424 60] :lparen [424 42] :rparen [424 63]}} (^{:go/pos {:name-pos [424 36]}} append ^{:go/apos {2 [424 51]} :go/pos {:lparen [424 50] :rparen [424 54]}} (conv ^{:go/pos {:lbrack [424 43]}} (slice ^{:go/pos {:name-pos [424 45]}} Value) nil) (spread ^{:go/pos {:name-pos [424 57]}} buf))) false)))))
+
+
+              ^{:go/pos {:func [427 5] :lbrace [427 21] :rbrace [431 2]}} (fn ^{:go/pos {:closing [427 19] :opening [427 9]}} [^{:tag ^{:go/pos {:star [427 13]}} (* ^{:go/pos {:name-pos [427 14]}} Agent) :go/pos {:name-pos [427 10]}} ag]
+                ^{:go/pos {:if [428 3] :lbrace [428 13] :rbrace [430 3]}} (when ^{:go/pos {:op-pos [428 6]}} (not ^{:go/pos {:name-pos [428 7]}} ended)
+                  ^{:go/pos {:lparen [429 17] :rparen [429 24]}} (^{:go/pos {:name-pos [429 4]}} IteratorClose ^{:go/pos {:name-pos [429 18]}} ag ^{:go/pos {:name-pos [429 22]}} it))))))))))
+
+
+
+
+
+
+^{:go/pos {:doc [434 1] :func [436 1] :lbrace [436 71] :rbrace [485 1] :return [454 2]}} (go/func ^{:go/pos {:name-pos [436 6]}} iteratorConcat "iteratorConcat is Iterator.concat ( ...items ) (iterator-sequencing): each item an object with a callable @@iterator,\nread once here; each opened in turn when the previous one is done, its values yielded in fresh results.\n" ^{:tag ^{:go/pos {:name-pos [436 65]}} Value :go/pos {:closing [436 63] :opening [436 20]}} [^{:tag ^{:go/pos {:star [436 24]}} (* ^{:go/pos {:name-pos [436 25]}} Agent) :go/pos {:name-pos [436 21]}} ag ^{:tag ^{:go/pos {:name-pos [436 34]}} Value :go/pos {:name-pos [436 32]}} _ ^{:tag ^{:go/pos {:lbrack [436 46]}} (slice ^{:go/pos {:name-pos [436 48]}} Value) :go/pos {:name-pos [436 41]}} args ^{:tag ^{:go/pos {:name-pos [436 57]}} Object :go/pos {:name-pos [436 55]}} _]
+  (let-type [^{:go/pos {:name-pos [437 7] :tok-pos [437 2]}} iterable ^{:go/pos {:lbrace [437 22] :rbrace [437 43] :struct [437 16]}} (struct ^{:tag ^{:go/pos {:name-pos [437 37]}} Value :go/pos {:name-pos [437 24]}} method ^{:tag ^{:go/pos {:name-pos [437 37]}} Value :go/pos {:name-pos [437 32]}} item)]
+    (let [^{:go/pos {:name-pos [438 2] :tok-pos [438 8]}} items ^{:go/apos {2 [438 28]} :go/pos {:lparen [438 15] :rparen [438 40]}} (^{:go/pos {:name-pos [438 11]}} make ^{:go/pos {:lbrack [438 16]}} (slice ^{:go/pos {:name-pos [438 18]}} iterable) 0 ^{:go/pos {:lparen [438 34] :rparen [438 39]}} (^{:go/pos {:name-pos [438 31]}} len ^{:go/pos {:name-pos [438 35]}} args))]
+      ^{:go/pos {:for [439 2] :lbrace [439 28] :range [439 17] :rbrace [451 2] :tok-pos [439 14]}} (range [^{:go/pos {:name-pos [439 6]}} _ ^{:go/pos {:name-pos [439 9]}} item ^{:go/pos {:name-pos [439 23]}} args]
+        ^{:go/pos {:if [440 3] :lbrace [440 34] :rbrace [442 3]}} (when [^{:go/pos {:tok-pos [440 12]}} (values ^{:go/pos {:name-pos [440 6]}} _ ^{:go/pos {:name-pos [440 9]}} ok) ^{:go/pos {:dot [440 19] :lparen [440 20] :rparen [440 27]}} (assert ^{:go/pos {:name-pos [440 21]}} Object ^{:go/pos {:name-pos [440 15]}} item)] ^{:go/pos {:op-pos [440 30]}} (not ^{:go/pos {:name-pos [440 31]}} ok)
+          ^{:go/pos {:return [441 4]}} (return ^{:go/pos {:dot [441 13] :lparen [441 19] :name-pos [441 14] :rparen [441 93]}} (.Throw ^{:go/pos {:name-pos [441 11]}} ag ^{:go/pos {:name-pos [441 20]}} TypeError ^{:go/apos {1 [441 31] 3 [441 74]} :go/ops [[441 50] [441 73]] :go/pos {:op-pos [441 73]}} (+ "Iterator.concat: " ^{:go/pos {:lparen [441 63] :rparen [441 72]}} (^{:go/pos {:name-pos [441 51]}} ToStringSafe ^{:go/pos {:name-pos [441 64]}} ag ^{:go/pos {:name-pos [441 68]}} item) " is not an object"))))
+
+        (let [^{:go/pos {:name-pos [443 3] :tok-pos [443 5]}} m ^{:go/pos {:lparen [443 17] :rparen [443 50]}} (^{:go/pos {:name-pos [443 8]}} GetMethod ^{:go/pos {:name-pos [443 18]}} ag ^{:go/pos {:name-pos [443 22]}} item ^{:go/pos {:lparen [443 37] :rparen [443 49]}} (^{:go/pos {:name-pos [443 28]}} SymbolKey ^{:go/pos {:name-pos [443 38]}} SymIterator))]
+          ^{:go/pos {:if [444 3] :lbrace [444 18] :rbrace [446 3]}} (when ^{:go/pos {:dot [444 8] :lparen [444 15] :name-pos [444 9] :rparen [444 16]}} (.Abrupt ^{:go/pos {:name-pos [444 6]}} ag)
+            ^{:go/apos {1 [445 11]} :go/pos {:return [445 4]}} (return nil))
+
+          ^{:go/pos {:if [447 3] :lbrace [447 33] :rbrace [449 3]}} (when ^{:go/pos {:op-pos [447 16]}} (== ^{:go/pos {:lparen [447 12] :rparen [447 14]}} (^{:go/pos {:name-pos [447 6]}} TypeOf ^{:go/pos {:name-pos [447 13]}} m) ^{:go/pos {:name-pos [447 19]}} TypeUndefined)
+            ^{:go/pos {:return [448 4]}} (return ^{:go/pos {:dot [448 13] :lparen [448 19] :name-pos [448 14] :rparen [448 92]}} (.Throw ^{:go/pos {:name-pos [448 11]}} ag ^{:go/pos {:name-pos [448 20]}} TypeError ^{:go/apos {1 [448 31] 3 [448 74]} :go/ops [[448 50] [448 73]] :go/pos {:op-pos [448 73]}} (+ "Iterator.concat: " ^{:go/pos {:lparen [448 63] :rparen [448 72]}} (^{:go/pos {:name-pos [448 51]}} ToStringSafe ^{:go/pos {:name-pos [448 64]}} ag ^{:go/pos {:name-pos [448 68]}} item) " is not iterable"))))
+
+          ^{:go/pos {:tok-pos [450 9]}} (set! ^{:go/pos {:name-pos [450 3]}} items ^{:go/pos {:lparen [450 17] :rparen [450 42]}} (^{:go/pos {:name-pos [450 11]}} append ^{:go/pos {:name-pos [450 18]}} items ^{:go/pos {:lbrace [450 33] :rbrace [450 41]}} (lit ^{:go/pos {:name-pos [450 25]}} iterable ^{:go/pos {:name-pos [450 34]}} m ^{:go/pos {:name-pos [450 37]}} item)))))
+
+      (let ^{:go/apos {1 [452 9]}} [^{:go/pos {:name-pos [452 2] :tok-pos [452 6]}} idx 0
+          ^{:tag ^{:go/pos {:star [453 10]}} (* ^{:go/pos {:name-pos [453 11]}} IteratorRecord) :go/pos {:name-pos [453 6] :tok-pos [453 2]}} cur (zero ^{:go/pos {:star [453 10]}} (* ^{:go/pos {:name-pos [453 11]}} IteratorRecord))]
+        ^{:go/apos {2 [454 26]} :go/pos {:lparen [454 21] :rparen [484 47]}} (^{:go/pos {:name-pos [454 9]}} itrNewHelper ^{:go/pos {:name-pos [454 22]}} ag nil ^{:go/pos {:func [454 31] :lbrace [454 61] :rbrace [484 2]}} (fn ^{:go/pos {:closing [454 45] :opening [454 35]}} [^{:tag ^{:go/pos {:star [454 39]}} (* ^{:go/pos {:name-pos [454 40]}} Agent) :go/pos {:name-pos [454 36]}} ag] :results ^{:go/pos {:closing [454 59] :opening [454 47]}} [^{:go/pos {:name-pos [454 48]}} Value ^{:go/pos {:name-pos [454 55]}} bool]
+            ^{:go/pos {:for [455 3] :lbrace [455 7] :rbrace [483 3]}} (while true
+              ^{:go/pos {:if [456 4] :lbrace [456 18] :rbrace [472 4]}} (when ^{:go/apos {2 [456 14]} :go/pos {:op-pos [456 11]}} (== ^{:go/pos {:name-pos [456 7]}} cur nil)
+                ^{:go/pos {:if [457 5] :lbrace [457 26] :rbrace [459 5]}} (when ^{:go/pos {:op-pos [457 12]}} (>= ^{:go/pos {:name-pos [457 8]}} idx ^{:go/pos {:lparen [457 18] :rparen [457 24]}} (^{:go/pos {:name-pos [457 15]}} len ^{:go/pos {:name-pos [457 19]}} items))
+                  ^{:go/apos {1 [458 13] 2 [458 18]} :go/pos {:return [458 6]}} (return nil true))
+
+                (let [^{:go/pos {:name-pos [460 5] :tok-pos [460 10]}} iter ^{:go/apos {4 [460 58]} :go/pos {:lparen [460 17] :rparen [460 61]}} (^{:go/pos {:name-pos [460 13]}} Call ^{:go/pos {:name-pos [460 18]}} ag ^{:go/pos {:dot [460 32] :name-pos [460 33]}} (.-method ^{:go/pos {:lbrack [460 27] :rbrack [460 31]}} (aget ^{:go/pos {:name-pos [460 22]}} items ^{:go/pos {:name-pos [460 28]}} idx)) ^{:go/pos {:dot [460 51] :name-pos [460 52]}} (.-item ^{:go/pos {:lbrack [460 46] :rbrack [460 50]}} (aget ^{:go/pos {:name-pos [460 41]}} items ^{:go/pos {:name-pos [460 47]}} idx)) nil)]
+                  ^{:go/pos {:if [461 5] :lbrace [461 20] :rbrace [463 5]}} (when ^{:go/pos {:dot [461 10] :lparen [461 17] :name-pos [461 11] :rparen [461 18]}} (.Abrupt ^{:go/pos {:name-pos [461 8]}} ag)
+                    ^{:go/apos {1 [462 13] 2 [462 18]} :go/pos {:return [462 6]}} (return nil true))
+
+                  (let [^{:go/pos {:tok-pos [464 11]}} (values ^{:go/pos {:name-pos [464 5]}} o ^{:go/pos {:name-pos [464 8]}} ok) ^{:go/pos {:dot [464 18] :lparen [464 19] :rparen [464 26]}} (assert ^{:go/pos {:name-pos [464 20]}} Object ^{:go/pos {:name-pos [464 14]}} iter)]
+                    ^{:go/pos {:if [465 5] :lbrace [465 12] :rbrace [468 5]}} (when ^{:go/pos {:op-pos [465 8]}} (not ^{:go/pos {:name-pos [465 9]}} ok)
+                      ^{:go/pos {:dot [466 8] :lparen [466 14] :name-pos [466 9] :rparen [466 101]}} (.Throw ^{:go/pos {:name-pos [466 6]}} ag ^{:go/pos {:name-pos [466 15]}} TypeError ^{:go/apos {1 [466 26] 3 [466 82]} :go/ops [[466 58] [466 81]] :go/pos {:op-pos [466 81]}} (+ "Iterator.concat: the iterator " ^{:go/pos {:lparen [466 71] :rparen [466 80]}} (^{:go/pos {:name-pos [466 59]}} ToStringSafe ^{:go/pos {:name-pos [466 72]}} ag ^{:go/pos {:name-pos [466 76]}} iter) " is not an object"))
+                      ^{:go/apos {1 [467 13] 2 [467 18]} :go/pos {:return [467 6]}} (return nil true))
+
+                    ^{:go/pos {:if [469 5] :lbrace [469 43] :rbrace [471 5]}} (when [^{:go/pos {:tok-pos [469 12]}} (set! ^{:go/pos {:name-pos [469 8]}} cur ^{:go/pos {:lparen [469 23] :rparen [469 29]}} (^{:go/pos {:name-pos [469 14]}} itrDirect ^{:go/pos {:name-pos [469 24]}} ag ^{:go/pos {:name-pos [469 28]}} o))] ^{:go/apos {2 [469 39]} :go/pos {:op-pos [469 36]}} (== ^{:go/pos {:name-pos [469 32]}} cur nil)
+                      ^{:go/apos {1 [470 13] 2 [470 18]} :go/pos {:return [470 6]}} (return nil true)))))
+
+
+              (let [^{:go/pos {:tok-pos [473 12]}} (values ^{:go/pos {:name-pos [473 4]}} v ^{:go/pos {:name-pos [473 7]}} done) ^{:go/pos {:lparen [473 32] :rparen [473 40]}} (^{:go/pos {:name-pos [473 15]}} IteratorStepValue ^{:go/pos {:name-pos [473 33]}} ag ^{:go/pos {:name-pos [473 37]}} cur)]
+                ^{:go/pos {:if [474 4] :lbrace [474 19] :rbrace [476 4]}} (when ^{:go/pos {:dot [474 9] :lparen [474 16] :name-pos [474 10] :rparen [474 17]}} (.Abrupt ^{:go/pos {:name-pos [474 7]}} ag)
+                  ^{:go/apos {1 [475 12] 2 [475 17]} :go/pos {:return [475 5]}} (return nil true))
+
+                ^{:go/pos {:if [477 4] :lbrace [477 12] :rbrace [481 4]}} (when ^{:go/pos {:name-pos [477 7]}} done
+                  ^{:go/apos {2 [478 11]} :go/pos {:tok-pos [478 9]}} (set! ^{:go/pos {:name-pos [478 5]}} cur nil)
+                  ^{:go/pos {:tok-pos [479 8]}} (inc! ^{:go/pos {:name-pos [479 5]}} idx)
+                  ^{:go/pos {:tok-pos [480 5]}} (continue))
+
+                ^{:go/apos {2 [482 14]} :go/pos {:return [482 4]}} (return ^{:go/pos {:name-pos [482 11]}} v false))))
+
+          ^{:go/pos {:func [484 5] :lbrace [484 21] :rbrace [484 46]}} (fn ^{:go/pos {:closing [484 19] :opening [484 9]}} [^{:tag ^{:go/pos {:star [484 13]}} (* ^{:go/pos {:name-pos [484 14]}} Agent) :go/pos {:name-pos [484 10]}} ag] ^{:go/pos {:lparen [484 36] :rparen [484 44]}} (^{:go/pos {:name-pos [484 23]}} IteratorClose ^{:go/pos {:name-pos [484 37]}} ag ^{:go/pos {:name-pos [484 41]}} cur)))))))
+
+
+
+^{:go/pos {:doc [487 1] :func [488 1] :lbrace [488 60] :rbrace [496 1]}} (go/func ^{:go/pos {:name-pos [488 6]}} itrRemove "itrRemove takes r out of the list (the open iterators).\n" ^{:go/pos {:closing [488 58] :opening [488 15]}} [^{:tag ^{:go/pos {:star [488 21]}} (* ^{:go/pos {:lbrack [488 22]}} (slice ^{:go/pos {:star [488 24]}} (* ^{:go/pos {:name-pos [488 25]}} IteratorRecord))) :go/pos {:name-pos [488 16]}} list ^{:tag ^{:go/pos {:star [488 43]}} (* ^{:go/pos {:name-pos [488 44]}} IteratorRecord) :go/pos {:name-pos [488 41]}} r]
+  (let [^{:go/pos {:name-pos [489 2] :tok-pos [489 4]}} l ^{:go/pos {:star [489 7]}} @^{:go/pos {:name-pos [489 8]}} list]
+    ^{:go/pos {:for [490 2] :lbrace [490 22] :range [490 14] :rbrace [495 2] :tok-pos [490 11]}} (range [^{:go/pos {:name-pos [490 6]}} i ^{:go/pos {:name-pos [490 9]}} x ^{:go/pos {:name-pos [490 20]}} l]
+      ^{:go/pos {:if [491 3] :lbrace [491 13] :rbrace [494 3]}} (when ^{:go/pos {:op-pos [491 8]}} (== ^{:go/pos {:name-pos [491 6]}} x ^{:go/pos {:name-pos [491 11]}} r)
+        ^{:go/pos {:tok-pos [492 10]}} (set! ^{:go/pos {:star [492 4]}} @^{:go/pos {:name-pos [492 5]}} list ^{:go/pos {:ellipsis [492 35] :lparen [492 18] :rparen [492 38]}} (^{:go/pos {:name-pos [492 12]}} append ^{:go/pos {:lbrack [492 20] :rbrack [492 25]}} (subslice ^{:go/pos {:name-pos [492 19]}} l _ ^{:go/pos {:name-pos [492 22]}} i ^{:go/pos {:name-pos [492 24]}} i) (spread ^{:go/pos {:lbrack [492 29] :rbrack [492 34]}} (subslice ^{:go/pos {:name-pos [492 28]}} l ^{:go/apos {2 [492 32]} :go/pos {:op-pos [492 31]}} (+ ^{:go/pos {:name-pos [492 30]}} i 1)))))
+        ^{:go/pos {:return [493 4]}} (return)))))
+
+
+
+
+
+
+^{:go/pos {:doc [498 1] :func [500 1] :lbrace [500 80] :rbrace [536 1]}} (go/func ^{:go/pos {:name-pos [500 6]}} itrZipMode "itrZipMode is GetOptionsObject's options, their \"mode\" and, in mode \"longest\", their \"padding\": the mode, the padding\noption and ok.\n" ^{:go/pos {:closing [500 56] :opening [500 16]}} [^{:tag ^{:go/pos {:star [500 20]}} (* ^{:go/pos {:name-pos [500 21]}} Agent) :go/pos {:name-pos [500 17]}} ag ^{:tag ^{:go/pos {:name-pos [500 36]}} Value :go/pos {:name-pos [500 28]}} options ^{:tag ^{:go/pos {:name-pos [500 50]}} string :go/pos {:name-pos [500 43]}} method] :results ^{:go/pos {:closing [500 78] :opening [500 58]}} [^{:go/pos {:name-pos [500 59]}} string ^{:go/pos {:name-pos [500 67]}} Value ^{:go/pos {:name-pos [500 74]}} bool]
+  (let [^{:tag ^{:go/pos {:name-pos [501 11]}} Object :go/pos {:name-pos [501 6] :tok-pos [501 2]}} opts (zero ^{:go/pos {:name-pos [501 11]}} Object)]
+    ^{:go/pos {:guard-dot [502 21] :guard-lparen [502 22] :guard-rparen [502 27] :guard-tok [502 11] :lbrace [502 29] :rbrace [509 2] :switch [502 2]}} (type-switch [^{:go/pos {:name-pos [502 9]}} o ^{:go/pos {:name-pos [502 14]}} options]
+      ^{:go/pos {:case [503 2] :colon [503 16]}} (case [^{:go/pos {:name-pos [503 7]}} Undefined])
+      ^{:go/pos {:case [504 2] :colon [504 13]}} (case [^{:go/pos {:name-pos [504 7]}} Object]
+        ^{:go/pos {:tok-pos [505 8]}} (set! ^{:go/pos {:name-pos [505 3]}} opts ^{:go/pos {:name-pos [505 10]}} o))
+      ^{:go/pos {:case [506 2] :colon [506 9]}} (default
+        ^{:go/pos {:dot [507 5] :lparen [507 11] :name-pos [507 6] :rparen [507 75]}} (.Throw ^{:go/pos {:name-pos [507 3]}} ag ^{:go/pos {:name-pos [507 12]}} TypeError ^{:go/apos {1 [507 23] 3 [507 42]} :go/ops [[507 34] [507 41]] :go/pos {:op-pos [507 41]}} (+ "Iterator." ^{:go/pos {:name-pos [507 35]}} method ": the options are not an object"))
+        ^{:go/apos {1 [508 10] 2 [508 14] 3 [508 19]} :go/pos {:return [508 3]}} (return "" nil false)))
+
+    (let [^{:go/pos {:tok-pos [510 16]}} (values ^{:go/pos {:name-pos [510 2]}} mode ^{:go/pos {:name-pos [510 8]}} padding) ^{:go/apos {1 [510 19]}} (values "shortest" ^{:go/pos {:lparen [510 36] :rparen [510 48]}} (conv ^{:go/pos {:name-pos [510 31]}} Value ^{:go/pos {:lbrace [510 46] :rbrace [510 47]}} (lit ^{:go/pos {:name-pos [510 37]}} Undefined)))]
+      ^{:go/pos {:if [511 2] :lbrace [511 17] :rbrace [513 2]}} (when ^{:go/apos {2 [511 13]} :go/pos {:op-pos [511 10]}} (== ^{:go/pos {:name-pos [511 5]}} opts nil)
+        ^{:go/apos {3 [512 25]} :go/pos {:return [512 3]}} (return ^{:go/pos {:name-pos [512 10]}} mode ^{:go/pos {:name-pos [512 16]}} padding true))
+
+      (let [^{:go/pos {:name-pos [514 2] :tok-pos [514 4]}} m ^{:go/pos {:lparen [514 10] :rparen [514 34]}} (^{:go/pos {:name-pos [514 7]}} Get ^{:go/pos {:name-pos [514 11]}} ag ^{:go/pos {:name-pos [514 15]}} opts ^{:go/apos {1 [514 27]} :go/pos {:lparen [514 26] :rparen [514 33]}} (^{:go/pos {:name-pos [514 21]}} KeyOf "mode"))]
+        ^{:go/pos {:if [515 2] :lbrace [515 17] :rbrace [517 2]}} (when ^{:go/pos {:dot [515 7] :lparen [515 14] :name-pos [515 8] :rparen [515 15]}} (.Abrupt ^{:go/pos {:name-pos [515 5]}} ag)
+          ^{:go/apos {1 [516 10] 2 [516 14] 3 [516 19]} :go/pos {:return [516 3]}} (return "" nil false))
+
+        ^{:go/pos {:if [518 2] :lbrace [518 32] :rbrace [525 2]}} (when ^{:go/pos {:op-pos [518 15]}} (!= ^{:go/pos {:lparen [518 11] :rparen [518 13]}} (^{:go/pos {:name-pos [518 5]}} TypeOf ^{:go/pos {:name-pos [518 12]}} m) ^{:go/pos {:name-pos [518 18]}} TypeUndefined)
+          (let [^{:go/pos {:tok-pos [519 9]}} (values ^{:go/pos {:name-pos [519 3]}} s ^{:go/pos {:name-pos [519 6]}} ok) ^{:go/pos {:dot [519 13] :lparen [519 14] :rparen [519 22]}} (assert ^{:go/pos {:star [519 15]}} (* ^{:go/pos {:name-pos [519 16]}} String) ^{:go/pos {:name-pos [519 12]}} m)]
+            ^{:go/pos {:if [520 3] :lbrace [520 99] :rbrace [523 3]}} (when ^{:go/pos {:op-pos [520 10]}} (or ^{:go/pos {:op-pos [520 6]}} (not ^{:go/pos {:name-pos [520 7]}} ok) ^:go/paren ^{:go/ops [[520 41] [520 70]] :go/parens [[[520 13] [520 97]]] :go/pos {:op-pos [520 70]}} (and ^{:go/apos {2 [520 30]} :go/pos {:op-pos [520 27]}} (!= ^{:go/pos {:dot [520 15] :lparen [520 24] :name-pos [520 16] :rparen [520 25]}} (.GoString ^{:go/pos {:name-pos [520 14]}} s) "shortest") ^{:go/apos {2 [520 60]} :go/pos {:op-pos [520 57]}} (!= ^{:go/pos {:dot [520 45] :lparen [520 54] :name-pos [520 46] :rparen [520 55]}} (.GoString ^{:go/pos {:name-pos [520 44]}} s) "longest") ^{:go/apos {2 [520 89]} :go/pos {:op-pos [520 86]}} (!= ^{:go/pos {:dot [520 74] :lparen [520 83] :name-pos [520 75] :rparen [520 84]}} (.GoString ^{:go/pos {:name-pos [520 73]}} s) "strict")))
+              ^{:go/pos {:dot [521 6] :lparen [521 12] :name-pos [521 7] :rparen [521 98]}} (.Throw ^{:go/pos {:name-pos [521 4]}} ag ^{:go/pos {:name-pos [521 13]}} TypeError ^{:go/apos {1 [521 24] 3 [521 43]} :go/ops [[521 35] [521 42]] :go/pos {:op-pos [521 42]}} (+ "Iterator." ^{:go/pos {:name-pos [521 36]}} method ": mode is not \"shortest\", \"longest\" or \"strict\""))
+              ^{:go/apos {1 [522 11] 2 [522 15] 3 [522 20]} :go/pos {:return [522 4]}} (return "" nil false))
+
+            ^{:go/pos {:tok-pos [524 8]}} (set! ^{:go/pos {:name-pos [524 3]}} mode ^{:go/pos {:dot [524 11] :lparen [524 20] :name-pos [524 12] :rparen [524 21]}} (.GoString ^{:go/pos {:name-pos [524 10]}} s))))
+
+        ^{:go/pos {:if [526 2] :lbrace [526 23] :rbrace [534 2]}} (when ^{:go/apos {2 [526 13]} :go/pos {:op-pos [526 10]}} (== ^{:go/pos {:name-pos [526 5]}} mode "longest")
+          ^{:go/pos {:if [527 3] :lbrace [527 61] :rbrace [529 3]}} (when [^{:go/pos {:tok-pos [527 14]}} (set! ^{:go/pos {:name-pos [527 6]}} padding ^{:go/pos {:lparen [527 19] :rparen [527 46]}} (^{:go/pos {:name-pos [527 16]}} Get ^{:go/pos {:name-pos [527 20]}} ag ^{:go/pos {:name-pos [527 24]}} opts ^{:go/apos {1 [527 36]} :go/pos {:lparen [527 35] :rparen [527 45]}} (^{:go/pos {:name-pos [527 30]}} KeyOf "padding")))] ^{:go/pos {:dot [527 51] :lparen [527 58] :name-pos [527 52] :rparen [527 59]}} (.Abrupt ^{:go/pos {:name-pos [527 49]}} ag)
+            ^{:go/apos {1 [528 11] 2 [528 15] 3 [528 20]} :go/pos {:return [528 4]}} (return "" nil false))
+
+          ^{:go/pos {:if [530 3] :lbrace [530 73] :rbrace [533 3]}} (when [^{:go/pos {:tok-pos [530 12]}} (values ^{:go/pos {:name-pos [530 6]}} _ ^{:go/pos {:name-pos [530 9]}} ok) ^{:go/pos {:dot [530 22] :lparen [530 23] :rparen [530 30]}} (assert ^{:go/pos {:name-pos [530 24]}} Object ^{:go/pos {:name-pos [530 15]}} padding)] ^{:go/pos {:op-pos [530 37]}} (and ^{:go/pos {:op-pos [530 33]}} (not ^{:go/pos {:name-pos [530 34]}} ok) ^{:go/pos {:op-pos [530 56]}} (!= ^{:go/pos {:lparen [530 46] :rparen [530 54]}} (^{:go/pos {:name-pos [530 40]}} TypeOf ^{:go/pos {:name-pos [530 47]}} padding) ^{:go/pos {:name-pos [530 59]}} TypeUndefined))
+            ^{:go/pos {:dot [531 6] :lparen [531 12] :name-pos [531 7] :rparen [531 71]}} (.Throw ^{:go/pos {:name-pos [531 4]}} ag ^{:go/pos {:name-pos [531 13]}} TypeError ^{:go/apos {1 [531 24] 3 [531 43]} :go/ops [[531 35] [531 42]] :go/pos {:op-pos [531 42]}} (+ "Iterator." ^{:go/pos {:name-pos [531 36]}} method ": padding is not an object"))
+            ^{:go/apos {1 [532 11] 2 [532 15] 3 [532 20]} :go/pos {:return [532 4]}} (return "" nil false)))
+
+
+        ^{:go/apos {3 [535 24]} :go/pos {:return [535 2]}} (return ^{:go/pos {:name-pos [535 9]}} mode ^{:go/pos {:name-pos [535 15]}} padding true)))))
+
+
+
+^{:go/pos {:doc [538 1] :func [539 1] :lbrace [539 68] :rbrace [605 1] :return [602 2]}} (go/func ^{:go/pos {:name-pos [539 6]}} iteratorZip "iteratorZip is Iterator.zip ( iterables [ , options ] ) (joint-iteration).\n" ^{:tag ^{:go/pos {:name-pos [539 62]}} Value :go/pos {:closing [539 60] :opening [539 17]}} [^{:tag ^{:go/pos {:star [539 21]}} (* ^{:go/pos {:name-pos [539 22]}} Agent) :go/pos {:name-pos [539 18]}} ag ^{:tag ^{:go/pos {:name-pos [539 31]}} Value :go/pos {:name-pos [539 29]}} _ ^{:tag ^{:go/pos {:lbrack [539 43]}} (slice ^{:go/pos {:name-pos [539 45]}} Value) :go/pos {:name-pos [539 38]}} args ^{:tag ^{:go/pos {:name-pos [539 54]}} Object :go/pos {:name-pos [539 52]}} _]
+  (let [^{:go/pos {:name-pos [540 2] :tok-pos [540 12]}} iterables ^{:go/apos {2 [540 25]} :go/pos {:lparen [540 18] :rparen [540 26]}} (^{:go/pos {:name-pos [540 15]}} Arg ^{:go/pos {:name-pos [540 19]}} args 0)]
+    ^{:go/pos {:if [541 2] :lbrace [541 38] :rbrace [543 2]}} (when [^{:go/pos {:tok-pos [541 11]}} (values ^{:go/pos {:name-pos [541 5]}} _ ^{:go/pos {:name-pos [541 8]}} ok) ^{:go/pos {:dot [541 23] :lparen [541 24] :rparen [541 31]}} (assert ^{:go/pos {:name-pos [541 25]}} Object ^{:go/pos {:name-pos [541 14]}} iterables)] ^{:go/pos {:op-pos [541 34]}} (not ^{:go/pos {:name-pos [541 35]}} ok)
+      ^{:go/pos {:return [542 3]}} (return ^{:go/apos {3 [542 30]} :go/pos {:dot [542 12] :lparen [542 18] :name-pos [542 13] :rparen [542 77]}} (.Throw ^{:go/pos {:name-pos [542 10]}} ag ^{:go/pos {:name-pos [542 19]}} TypeError "Iterator.zip: the iterables are not an object")))
+
+    (let [^{:go/pos {:tok-pos [544 19]}} (values ^{:go/pos {:name-pos [544 2]}} mode ^{:go/pos {:name-pos [544 8]}} padOpt ^{:go/pos {:name-pos [544 16]}} ok) ^{:go/apos {3 [544 51]} :go/pos {:lparen [544 32] :rparen [544 56]}} (^{:go/pos {:name-pos [544 22]}} itrZipMode ^{:go/pos {:name-pos [544 33]}} ag ^{:go/apos {2 [544 47]} :go/pos {:lparen [544 40] :rparen [544 48]}} (^{:go/pos {:name-pos [544 37]}} Arg ^{:go/pos {:name-pos [544 41]}} args 1) "zip")]
+      ^{:go/pos {:if [545 2] :lbrace [545 9] :rbrace [547 2]}} (when ^{:go/pos {:op-pos [545 5]}} (not ^{:go/pos {:name-pos [545 6]}} ok)
+        ^{:go/apos {1 [546 10]} :go/pos {:return [546 3]}} (return nil))
+
+      (let [^{:tag ^{:go/pos {:lbrack [548 12]}} (slice ^{:go/pos {:star [548 14]}} (* ^{:go/pos {:name-pos [548 15]}} IteratorRecord)) :go/pos {:name-pos [548 6] :tok-pos [548 2]}} iters (zero ^{:go/pos {:lbrack [548 12]}} (slice ^{:go/pos {:star [548 14]}} (* ^{:go/pos {:name-pos [548 15]}} IteratorRecord)))
+          ^{:go/pos {:name-pos [549 2] :tok-pos [549 8]}} input ^{:go/pos {:lparen [549 22] :rparen [549 36]}} (^{:go/pos {:name-pos [549 11]}} GetIterator ^{:go/pos {:name-pos [549 23]}} ag ^{:go/pos {:name-pos [549 27]}} iterables)]
+        ^{:go/pos {:if [550 2] :lbrace [550 17] :rbrace [552 2]}} (when ^{:go/pos {:dot [550 7] :lparen [550 14] :name-pos [550 8] :rparen [550 15]}} (.Abrupt ^{:go/pos {:name-pos [550 5]}} ag)
+          ^{:go/apos {1 [551 10]} :go/pos {:return [551 3]}} (return nil))
+
+        ^{:go/pos {:for [553 2] :lbrace [553 6] :rbrace [568 2]}} (while true
+          (let [^{:go/pos {:tok-pos [554 14]}} (values ^{:go/pos {:name-pos [554 3]}} next ^{:go/pos {:name-pos [554 9]}} done) ^{:go/pos {:lparen [554 34] :rparen [554 44]}} (^{:go/pos {:name-pos [554 17]}} IteratorStepValue ^{:go/pos {:name-pos [554 35]}} ag ^{:go/pos {:name-pos [554 39]}} input)]
+            ^{:go/pos {:if [555 3] :lbrace [555 18] :rbrace [558 3]}} (when ^{:go/pos {:dot [555 8] :lparen [555 15] :name-pos [555 9] :rparen [555 16]}} (.Abrupt ^{:go/pos {:name-pos [555 6]}} ag)
+              ^{:go/pos {:lparen [556 15] :rparen [556 35]}} (^{:go/pos {:name-pos [556 4]}} itrCloseAll ^{:go/pos {:name-pos [556 16]}} ag ^{:go/pos {:name-pos [556 20]}} iters ^{:go/pos {:name-pos [556 27]}} CtlThrow)
+              ^{:go/apos {1 [557 11]} :go/pos {:return [557 4]}} (return nil))
+
+            ^{:go/pos {:if [559 3] :lbrace [559 11] :rbrace [561 3]}} (when ^{:go/pos {:name-pos [559 6]}} done
+              ^{:go/pos {:tok-pos [560 4]}} (break))
+
+            (let [^{:go/pos {:name-pos [562 3] :tok-pos [562 6]}} it ^{:go/apos {3 [562 34]} :go/pos {:lparen [562 23] :rparen [562 39]}} (^{:go/pos {:name-pos [562 9]}} itrFlattenable ^{:go/pos {:name-pos [562 24]}} ag ^{:go/pos {:name-pos [562 28]}} next false)]
+              ^{:go/pos {:if [563 3] :lbrace [563 18] :rbrace [566 3]}} (when ^{:go/pos {:dot [563 8] :lparen [563 15] :name-pos [563 9] :rparen [563 16]}} (.Abrupt ^{:go/pos {:name-pos [563 6]}} ag)
+                ^{:go/pos {:lparen [564 15] :rparen [564 72]}} (^{:go/pos {:name-pos [564 4]}} itrCloseAll ^{:go/pos {:name-pos [564 16]}} ag ^{:go/pos {:ellipsis [564 58] :lparen [564 26] :rparen [564 61]}} (^{:go/pos {:name-pos [564 20]}} append ^{:go/pos {:lbrace [564 44] :rbrace [564 50]}} (lit ^{:go/pos {:lbrack [564 27]}} (slice ^{:go/pos {:star [564 29]}} (* ^{:go/pos {:name-pos [564 30]}} IteratorRecord)) ^{:go/pos {:name-pos [564 45]}} input) (spread ^{:go/pos {:name-pos [564 53]}} iters)) ^{:go/pos {:name-pos [564 64]}} CtlThrow)
+                ^{:go/apos {1 [565 11]} :go/pos {:return [565 4]}} (return nil))
+
+              ^{:go/pos {:tok-pos [567 9]}} (set! ^{:go/pos {:name-pos [567 3]}} iters ^{:go/pos {:lparen [567 17] :rparen [567 27]}} (^{:go/pos {:name-pos [567 11]}} append ^{:go/pos {:name-pos [567 18]}} iters ^{:go/pos {:name-pos [567 25]}} it)))))
+
+        (let [^{:go/pos {:name-pos [569 2] :tok-pos [569 10]}} padding ^{:go/pos {:lparen [569 17] :rparen [569 37]}} (^{:go/pos {:name-pos [569 13]}} make ^{:go/pos {:lbrack [569 18]}} (slice ^{:go/pos {:name-pos [569 20]}} Value) ^{:go/pos {:lparen [569 30] :rparen [569 36]}} (^{:go/pos {:name-pos [569 27]}} len ^{:go/pos {:name-pos [569 31]}} iters))]
+          ^{:go/pos {:for [570 2] :lbrace [570 25] :range [570 11] :rbrace [572 2] :tok-pos [570 8]}} (range [^{:go/pos {:name-pos [570 6]}} i ^{:go/pos {:name-pos [570 17]}} padding]
+            ^{:go/pos {:lbrack [571 10] :rbrack [571 12] :tok-pos [571 14]}} (aset ^{:go/pos {:name-pos [571 3]}} padding ^{:go/pos {:name-pos [571 11]}} i ^{:go/pos {:lbrace [571 25] :rbrace [571 26]}} (lit ^{:go/pos {:name-pos [571 16]}} Undefined)))
+
+          ^{:go/pos {:if [573 2] :lbrace [573 58] :rbrace [601 2]}} (when ^{:go/pos {:op-pos [573 23]}} (and ^{:go/apos {2 [573 13]} :go/pos {:op-pos [573 10]}} (== ^{:go/pos {:name-pos [573 5]}} mode "longest") ^{:go/pos {:op-pos [573 41]}} (!= ^{:go/pos {:lparen [573 32] :rparen [573 39]}} (^{:go/pos {:name-pos [573 26]}} TypeOf ^{:go/pos {:name-pos [573 33]}} padOpt) ^{:go/pos {:name-pos [573 44]}} TypeUndefined))
+            (let [^{:go/pos {:name-pos [574 3] :tok-pos [574 7]}} pit ^{:go/pos {:lparen [574 21] :rparen [574 32]}} (^{:go/pos {:name-pos [574 10]}} GetIterator ^{:go/pos {:name-pos [574 22]}} ag ^{:go/pos {:name-pos [574 26]}} padOpt)]
+              ^{:go/pos {:if [575 3] :lbrace [575 18] :rbrace [578 3]}} (when ^{:go/pos {:dot [575 8] :lparen [575 15] :name-pos [575 9] :rparen [575 16]}} (.Abrupt ^{:go/pos {:name-pos [575 6]}} ag)
+                ^{:go/pos {:lparen [576 15] :rparen [576 35]}} (^{:go/pos {:name-pos [576 4]}} itrCloseAll ^{:go/pos {:name-pos [576 16]}} ag ^{:go/pos {:name-pos [576 20]}} iters ^{:go/pos {:name-pos [576 27]}} CtlThrow)
+                ^{:go/apos {1 [577 11]} :go/pos {:return [577 4]}} (return nil))
+
+              (let ^{:go/apos {1 [579 12]}} [^{:go/pos {:name-pos [579 3] :tok-pos [579 9]}} using true]
+                ^{:go/pos {:for [580 3] :lbrace [580 26] :range [580 12] :rbrace [594 3] :tok-pos [580 9]}} (range [^{:go/pos {:name-pos [580 7]}} i ^{:go/pos {:name-pos [580 18]}} padding]
+                  ^{:go/pos {:if [581 4] :lbrace [581 14] :rbrace [583 4]}} (when ^{:go/pos {:op-pos [581 7]}} (not ^{:go/pos {:name-pos [581 8]}} using)
+                    ^{:go/pos {:tok-pos [582 5]}} (break))
+
+                  (let [^{:go/pos {:tok-pos [584 12]}} (values ^{:go/pos {:name-pos [584 4]}} v ^{:go/pos {:name-pos [584 7]}} done) ^{:go/pos {:lparen [584 32] :rparen [584 40]}} (^{:go/pos {:name-pos [584 15]}} IteratorStepValue ^{:go/pos {:name-pos [584 33]}} ag ^{:go/pos {:name-pos [584 37]}} pit)]
+                    ^{:go/pos {:if [585 4] :lbrace [585 19] :rbrace [588 4]}} (when ^{:go/pos {:dot [585 9] :lparen [585 16] :name-pos [585 10] :rparen [585 17]}} (.Abrupt ^{:go/pos {:name-pos [585 7]}} ag)
+                      ^{:go/pos {:lparen [586 16] :rparen [586 36]}} (^{:go/pos {:name-pos [586 5]}} itrCloseAll ^{:go/pos {:name-pos [586 17]}} ag ^{:go/pos {:name-pos [586 21]}} iters ^{:go/pos {:name-pos [586 28]}} CtlThrow)
+                      ^{:go/apos {1 [587 12]} :go/pos {:return [587 5]}} (return nil))
+
+                    ^{:go/pos {:else-lbrace [591 11] :else-rbrace [593 4] :if [589 4] :lbrace [589 12] :rbrace [591 4]}} (if ^{:go/pos {:name-pos [589 7]}} done
+                      ^{:go/apos {2 [590 13]} :go/pos {:tok-pos [590 11]}} (set! ^{:go/pos {:name-pos [590 5]}} using false)
+
+                      ^{:go/pos {:lbrack [592 12] :rbrack [592 14] :tok-pos [592 16]}} (aset ^{:go/pos {:name-pos [592 5]}} padding ^{:go/pos {:name-pos [592 13]}} i ^{:go/pos {:name-pos [592 18]}} v))))
+
+
+                ^{:go/pos {:if [595 3] :lbrace [595 12] :rbrace [600 3]}} (when ^{:go/pos {:name-pos [595 6]}} using
+                  ^{:go/pos {:if [596 4] :lbrace [596 43] :rbrace [599 4]}} (when [^{:go/pos {:lparen [596 20] :rparen [596 28]}} (^{:go/pos {:name-pos [596 7]}} IteratorClose ^{:go/pos {:name-pos [596 21]}} ag ^{:go/pos {:name-pos [596 25]}} pit)] ^{:go/pos {:dot [596 33] :lparen [596 40] :name-pos [596 34] :rparen [596 41]}} (.Abrupt ^{:go/pos {:name-pos [596 31]}} ag)
+                    ^{:go/pos {:lparen [597 16] :rparen [597 36]}} (^{:go/pos {:name-pos [597 5]}} itrCloseAll ^{:go/pos {:name-pos [597 17]}} ag ^{:go/pos {:name-pos [597 21]}} iters ^{:go/pos {:name-pos [597 28]}} CtlThrow)
+                    ^{:go/apos {1 [598 12]} :go/pos {:return [598 5]}} (return nil))))))
+
+
+
+          ^{:go/pos {:lparen [602 15] :rparen [604 3]}} (^{:go/pos {:name-pos [602 9]}} itrZip ^{:go/pos {:name-pos [602 16]}} ag ^{:go/pos {:name-pos [602 20]}} iters ^{:go/pos {:name-pos [602 27]}} mode ^{:go/pos {:name-pos [602 33]}} padding ^{:go/pos {:func [602 42] :lbrace [602 81] :rbrace [604 2] :return [603 3]}} (fn ^{:tag ^{:go/pos {:name-pos [602 75]}} Value :go/pos {:closing [602 73] :opening [602 46]}} [^{:tag ^{:go/pos {:star [602 50]}} (* ^{:go/pos {:name-pos [602 51]}} Agent) :go/pos {:name-pos [602 47]}} ag ^{:tag ^{:go/pos {:lbrack [602 66]}} (slice ^{:go/pos {:name-pos [602 68]}} Value) :go/pos {:name-pos [602 58]}} results]
+              ^{:go/pos {:lparen [603 29] :rparen [603 41]}} (^{:go/pos {:name-pos [603 10]}} CreateArrayFromList ^{:go/pos {:name-pos [603 30]}} ag ^{:go/pos {:name-pos [603 34]}} results))))))))
+
+
+
+
+
+^{:go/pos {:doc [607 1] :func [609 1] :lbrace [609 73] :rbrace [670 1] :return [663 2]}} (go/func ^{:go/pos {:name-pos [609 6]}} iteratorZipKeyed "iteratorZipKeyed is Iterator.zipKeyed ( iterables [ , options ] ) (joint-iteration): the iterables' own enumerable\nproperties whose values are not undefined, in [[OwnPropertyKeys]] order; each result a null-prototype object.\n" ^{:tag ^{:go/pos {:name-pos [609 67]}} Value :go/pos {:closing [609 65] :opening [609 22]}} [^{:tag ^{:go/pos {:star [609 26]}} (* ^{:go/pos {:name-pos [609 27]}} Agent) :go/pos {:name-pos [609 23]}} ag ^{:tag ^{:go/pos {:name-pos [609 36]}} Value :go/pos {:name-pos [609 34]}} _ ^{:tag ^{:go/pos {:lbrack [609 48]}} (slice ^{:go/pos {:name-pos [609 50]}} Value) :go/pos {:name-pos [609 43]}} args ^{:tag ^{:go/pos {:name-pos [609 59]}} Object :go/pos {:name-pos [609 57]}} _]
+  (let [^{:go/pos {:tok-pos [610 16]}} (values ^{:go/pos {:name-pos [610 2]}} iterables ^{:go/pos {:name-pos [610 13]}} ok) ^{:go/pos {:dot [610 31] :lparen [610 32] :rparen [610 39]}} (assert ^{:go/pos {:name-pos [610 33]}} Object ^{:go/apos {2 [610 29]} :go/pos {:lparen [610 22] :rparen [610 30]}} (^{:go/pos {:name-pos [610 19]}} Arg ^{:go/pos {:name-pos [610 23]}} args 0))]
+    ^{:go/pos {:if [611 2] :lbrace [611 9] :rbrace [613 2]}} (when ^{:go/pos {:op-pos [611 5]}} (not ^{:go/pos {:name-pos [611 6]}} ok)
+      ^{:go/pos {:return [612 3]}} (return ^{:go/apos {3 [612 30]} :go/pos {:dot [612 12] :lparen [612 18] :name-pos [612 13] :rparen [612 82]}} (.Throw ^{:go/pos {:name-pos [612 10]}} ag ^{:go/pos {:name-pos [612 19]}} TypeError "Iterator.zipKeyed: the iterables are not an object")))
+
+    (let [^{:go/pos {:tok-pos [614 19]}} (values ^{:go/pos {:name-pos [614 2]}} mode ^{:go/pos {:name-pos [614 8]}} padOpt ^:assign ^{:go/pos {:name-pos [614 16]}} ok) ^{:go/apos {3 [614 51]} :go/pos {:lparen [614 32] :rparen [614 61]}} (^{:go/pos {:name-pos [614 22]}} itrZipMode ^{:go/pos {:name-pos [614 33]}} ag ^{:go/apos {2 [614 47]} :go/pos {:lparen [614 40] :rparen [614 48]}} (^{:go/pos {:name-pos [614 37]}} Arg ^{:go/pos {:name-pos [614 41]}} args 1) "zipKeyed")]
+      ^{:go/pos {:if [615 2] :lbrace [615 9] :rbrace [617 2]}} (when ^{:go/pos {:op-pos [615 5]}} (not ^{:go/pos {:name-pos [615 6]}} ok)
+        ^{:go/apos {1 [616 10]} :go/pos {:return [616 3]}} (return nil))
+
+      (let [^{:tag ^{:go/pos {:lbrack [618 12]}} (slice ^{:go/pos {:star [618 14]}} (* ^{:go/pos {:name-pos [618 15]}} IteratorRecord)) :go/pos {:name-pos [618 6] :tok-pos [618 2]}} iters (zero ^{:go/pos {:lbrack [618 12]}} (slice ^{:go/pos {:star [618 14]}} (* ^{:go/pos {:name-pos [618 15]}} IteratorRecord)))
+          ^{:tag ^{:go/pos {:lbrack [619 11]}} (slice ^{:go/pos {:name-pos [619 13]}} Key) :go/pos {:name-pos [619 6] :tok-pos [619 2]}} keys (zero ^{:go/pos {:lbrack [619 11]}} (slice ^{:go/pos {:name-pos [619 13]}} Key))
+          ^{:go/pos {:name-pos [620 2] :tok-pos [620 6]}} all ^{:go/pos {:dot [620 18] :lparen [620 34] :name-pos [620 19] :rparen [620 37]}} (.OwnPropertyKeys ^{:go/pos {:name-pos [620 9]}} iterables ^{:go/pos {:name-pos [620 35]}} ag)]
+        ^{:go/pos {:if [621 2] :lbrace [621 17] :rbrace [623 2]}} (when ^{:go/pos {:dot [621 7] :lparen [621 14] :name-pos [621 8] :rparen [621 15]}} (.Abrupt ^{:go/pos {:name-pos [621 5]}} ag)
+          ^{:go/apos {1 [622 10]} :go/pos {:return [622 3]}} (return nil))
+
+        ^{:go/pos {:for [624 2] :lbrace [624 24] :range [624 14] :rbrace [648 2] :tok-pos [624 11]}} (range [^{:go/pos {:name-pos [624 6]}} _ ^{:go/pos {:name-pos [624 9]}} k ^{:go/pos {:name-pos [624 20]}} all]
+          (let [^{:go/pos {:tok-pos [625 10]}} (values ^{:go/pos {:name-pos [625 3]}} d ^{:go/pos {:name-pos [625 6]}} has) ^{:go/pos {:dot [625 22] :lparen [625 37] :name-pos [625 23] :rparen [625 43]}} (.GetOwnProperty ^{:go/pos {:name-pos [625 13]}} iterables ^{:go/pos {:name-pos [625 38]}} ag ^{:go/pos {:name-pos [625 42]}} k)]
+            ^{:go/pos {:if [626 3] :lbrace [626 18] :rbrace [629 3]}} (when ^{:go/pos {:dot [626 8] :lparen [626 15] :name-pos [626 9] :rparen [626 16]}} (.Abrupt ^{:go/pos {:name-pos [626 6]}} ag)
+              ^{:go/pos {:lparen [627 15] :rparen [627 35]}} (^{:go/pos {:name-pos [627 4]}} itrCloseAll ^{:go/pos {:name-pos [627 16]}} ag ^{:go/pos {:name-pos [627 20]}} iters ^{:go/pos {:name-pos [627 27]}} CtlThrow)
+              ^{:go/apos {1 [628 11]} :go/pos {:return [628 4]}} (return nil))
+
+            ^{:go/pos {:if [630 3] :lbrace [630 28] :rbrace [632 3]}} (when ^{:go/pos {:op-pos [630 11]}} (or ^{:go/pos {:op-pos [630 6]}} (not ^{:go/pos {:name-pos [630 7]}} has) ^{:go/pos {:op-pos [630 14]}} (not ^{:go/pos {:dot [630 16] :name-pos [630 17]}} (.-Enumerable ^{:go/pos {:name-pos [630 15]}} d)))
+              ^{:go/pos {:tok-pos [631 4]}} (continue))
+
+            (let [^{:go/pos {:name-pos [633 3] :tok-pos [633 5]}} v ^{:go/pos {:lparen [633 11] :rparen [633 28]}} (^{:go/pos {:name-pos [633 8]}} Get ^{:go/pos {:name-pos [633 12]}} ag ^{:go/pos {:name-pos [633 16]}} iterables ^{:go/pos {:name-pos [633 27]}} k)]
+              ^{:go/pos {:if [634 3] :lbrace [634 18] :rbrace [637 3]}} (when ^{:go/pos {:dot [634 8] :lparen [634 15] :name-pos [634 9] :rparen [634 16]}} (.Abrupt ^{:go/pos {:name-pos [634 6]}} ag)
+                ^{:go/pos {:lparen [635 15] :rparen [635 35]}} (^{:go/pos {:name-pos [635 4]}} itrCloseAll ^{:go/pos {:name-pos [635 16]}} ag ^{:go/pos {:name-pos [635 20]}} iters ^{:go/pos {:name-pos [635 27]}} CtlThrow)
+                ^{:go/apos {1 [636 11]} :go/pos {:return [636 4]}} (return nil))
+
+              ^{:go/pos {:if [638 3] :lbrace [638 33] :rbrace [640 3]}} (when ^{:go/pos {:op-pos [638 16]}} (== ^{:go/pos {:lparen [638 12] :rparen [638 14]}} (^{:go/pos {:name-pos [638 6]}} TypeOf ^{:go/pos {:name-pos [638 13]}} v) ^{:go/pos {:name-pos [638 19]}} TypeUndefined)
+                ^{:go/pos {:tok-pos [639 4]}} (continue))
+
+              ^{:go/pos {:tok-pos [641 8]}} (set! ^{:go/pos {:name-pos [641 3]}} keys ^{:go/pos {:lparen [641 16] :rparen [641 24]}} (^{:go/pos {:name-pos [641 10]}} append ^{:go/pos {:name-pos [641 17]}} keys ^{:go/pos {:name-pos [641 23]}} k))
+              (let [^{:go/pos {:name-pos [642 3] :tok-pos [642 6]}} it ^{:go/apos {3 [642 31]} :go/pos {:lparen [642 23] :rparen [642 36]}} (^{:go/pos {:name-pos [642 9]}} itrFlattenable ^{:go/pos {:name-pos [642 24]}} ag ^{:go/pos {:name-pos [642 28]}} v false)]
+                ^{:go/pos {:if [643 3] :lbrace [643 18] :rbrace [646 3]}} (when ^{:go/pos {:dot [643 8] :lparen [643 15] :name-pos [643 9] :rparen [643 16]}} (.Abrupt ^{:go/pos {:name-pos [643 6]}} ag)
+                  ^{:go/pos {:lparen [644 15] :rparen [644 35]}} (^{:go/pos {:name-pos [644 4]}} itrCloseAll ^{:go/pos {:name-pos [644 16]}} ag ^{:go/pos {:name-pos [644 20]}} iters ^{:go/pos {:name-pos [644 27]}} CtlThrow)
+                  ^{:go/apos {1 [645 11]} :go/pos {:return [645 4]}} (return nil))
+
+                ^{:go/pos {:tok-pos [647 9]}} (set! ^{:go/pos {:name-pos [647 3]}} iters ^{:go/pos {:lparen [647 17] :rparen [647 27]}} (^{:go/pos {:name-pos [647 11]}} append ^{:go/pos {:name-pos [647 18]}} iters ^{:go/pos {:name-pos [647 25]}} it))))))
+
+        (let [^{:go/pos {:name-pos [649 2] :tok-pos [649 10]}} padding ^{:go/pos {:lparen [649 17] :rparen [649 37]}} (^{:go/pos {:name-pos [649 13]}} make ^{:go/pos {:lbrack [649 18]}} (slice ^{:go/pos {:name-pos [649 20]}} Value) ^{:go/pos {:lparen [649 30] :rparen [649 36]}} (^{:go/pos {:name-pos [649 27]}} len ^{:go/pos {:name-pos [649 31]}} iters))]
+          ^{:go/pos {:for [650 2] :lbrace [650 25] :range [650 11] :rbrace [652 2] :tok-pos [650 8]}} (range [^{:go/pos {:name-pos [650 6]}} i ^{:go/pos {:name-pos [650 17]}} padding]
+            ^{:go/pos {:lbrack [651 10] :rbrack [651 12] :tok-pos [651 14]}} (aset ^{:go/pos {:name-pos [651 3]}} padding ^{:go/pos {:name-pos [651 11]}} i ^{:go/pos {:lbrace [651 25] :rbrace [651 26]}} (lit ^{:go/pos {:name-pos [651 16]}} Undefined)))
+
+          ^{:go/pos {:if [653 2] :lbrace [653 57] :rbrace [662 2]}} (when [^{:go/pos {:tok-pos [653 13]}} (values ^{:go/pos {:name-pos [653 5]}} pad ^{:go/pos {:name-pos [653 10]}} ok) ^{:go/pos {:dot [653 22] :lparen [653 23] :rparen [653 30]}} (assert ^{:go/pos {:name-pos [653 24]}} Object ^{:go/pos {:name-pos [653 16]}} padOpt)] ^{:go/pos {:op-pos [653 51]}} (and ^{:go/apos {2 [653 41]} :go/pos {:op-pos [653 38]}} (== ^{:go/pos {:name-pos [653 33]}} mode "longest") ^{:go/pos {:name-pos [653 54]}} ok)
+            ^{:go/pos {:for [654 3] :lbrace [654 26] :range [654 15] :rbrace [661 3] :tok-pos [654 12]}} (range [^{:go/pos {:name-pos [654 7]}} i ^{:go/pos {:name-pos [654 10]}} k ^{:go/pos {:name-pos [654 21]}} keys]
+              (let [^{:go/pos {:name-pos [655 4] :tok-pos [655 6]}} v ^{:go/pos {:lparen [655 12] :rparen [655 23]}} (^{:go/pos {:name-pos [655 9]}} Get ^{:go/pos {:name-pos [655 13]}} ag ^{:go/pos {:name-pos [655 17]}} pad ^{:go/pos {:name-pos [655 22]}} k)]
+                ^{:go/pos {:if [656 4] :lbrace [656 19] :rbrace [659 4]}} (when ^{:go/pos {:dot [656 9] :lparen [656 16] :name-pos [656 10] :rparen [656 17]}} (.Abrupt ^{:go/pos {:name-pos [656 7]}} ag)
+                  ^{:go/pos {:lparen [657 16] :rparen [657 36]}} (^{:go/pos {:name-pos [657 5]}} itrCloseAll ^{:go/pos {:name-pos [657 17]}} ag ^{:go/pos {:name-pos [657 21]}} iters ^{:go/pos {:name-pos [657 28]}} CtlThrow)
+                  ^{:go/apos {1 [658 12]} :go/pos {:return [658 5]}} (return nil))
+
+                ^{:go/pos {:lbrack [660 11] :rbrack [660 13] :tok-pos [660 15]}} (aset ^{:go/pos {:name-pos [660 4]}} padding ^{:go/pos {:name-pos [660 12]}} i ^{:go/pos {:name-pos [660 17]}} v))))
+
+
+          ^{:go/pos {:lparen [663 15] :rparen [669 3]}} (^{:go/pos {:name-pos [663 9]}} itrZip ^{:go/pos {:name-pos [663 16]}} ag ^{:go/pos {:name-pos [663 20]}} iters ^{:go/pos {:name-pos [663 27]}} mode ^{:go/pos {:name-pos [663 33]}} padding ^{:go/pos {:func [663 42] :lbrace [663 81] :rbrace [669 2] :return [668 3]}} (fn ^{:tag ^{:go/pos {:name-pos [663 75]}} Value :go/pos {:closing [663 73] :opening [663 46]}} [^{:tag ^{:go/pos {:star [663 50]}} (* ^{:go/pos {:name-pos [663 51]}} Agent) :go/pos {:name-pos [663 47]}} ag ^{:tag ^{:go/pos {:lbrack [663 66]}} (slice ^{:go/pos {:name-pos [663 68]}} Value) :go/pos {:name-pos [663 58]}} results]
+              (let [^{:go/pos {:name-pos [664 3] :tok-pos [664 5]}} o ^{:go/apos {2 [664 33]} :go/pos {:lparen [664 28] :rparen [664 36]}} (^{:go/pos {:name-pos [664 8]}} OrdinaryObjectCreate ^{:go/pos {:name-pos [664 29]}} ag nil)]
+                ^{:go/pos {:for [665 3] :lbrace [665 26] :range [665 15] :rbrace [667 3] :tok-pos [665 12]}} (range [^{:go/pos {:name-pos [665 7]}} i ^{:go/pos {:name-pos [665 10]}} k ^{:go/pos {:name-pos [665 21]}} keys]
+                  ^{:go/pos {:lparen [666 29] :rparen [666 50]}} (^{:go/pos {:name-pos [666 4]}} CreateDataPropertyOrThrow ^{:go/pos {:name-pos [666 30]}} ag ^{:go/pos {:name-pos [666 34]}} o ^{:go/pos {:name-pos [666 37]}} k ^{:go/pos {:lbrack [666 47] :rbrack [666 49]}} (aget ^{:go/pos {:name-pos [666 40]}} results ^{:go/pos {:name-pos [666 48]}} i)))
+
+                ^{:go/pos {:name-pos [668 10]}} o))))))))
+
+
+
+
+
+^{:go/pos {:doc [672 1] :func [674 1] :lbrace [675 55] :rbrace [738 1] :return [737 2]}} (go/func ^{:go/pos {:name-pos [674 6]}} itrZip "itrZip is IteratorZip ( iters, mode, padding, finishResults ): the helper whose [[UnderlyingIterators]] is the list of\nthe open iterators, kept by the closure.\n" ^{:tag ^{:go/pos {:name-pos [675 49]}} Value :go/pos {:closing [675 47] :opening [674 12]}} [^{:tag ^{:go/pos {:star [674 16]}} (* ^{:go/pos {:name-pos [674 17]}} Agent) :go/pos {:name-pos [674 13]}} ag ^{:tag ^{:go/pos {:lbrack [674 30]}} (slice ^{:go/pos {:star [674 32]}} (* ^{:go/pos {:name-pos [674 33]}} IteratorRecord)) :go/pos {:name-pos [674 24]}} iters ^{:tag ^{:go/pos {:name-pos [674 54]}} string :go/pos {:name-pos [674 49]}} mode ^{:tag ^{:go/pos {:lbrack [674 70]}} (slice ^{:go/pos {:name-pos [674 72]}} Value) :go/pos {:name-pos [674 62]}} padding
+    ^{:tag ^{:go/pos {:func [675 9]}} (func ^{:go/pos {:closing [675 40] :opening [675 13]}} [^{:tag ^{:go/pos {:star [675 17]}} (* ^{:go/pos {:name-pos [675 18]}} Agent) :go/pos {:name-pos [675 14]}} ag ^{:tag ^{:go/pos {:lbrack [675 33]}} (slice ^{:go/pos {:name-pos [675 35]}} Value) :go/pos {:name-pos [675 25]}} results] [^{:go/pos {:name-pos [675 42]}} Value]) :go/pos {:name-pos [675 2]}} finish]
+  (let [^{:go/pos {:name-pos [676 2] :tok-pos [676 4]}} n ^{:go/pos {:lparen [676 10] :rparen [676 16]}} (^{:go/pos {:name-pos [676 7]}} len ^{:go/pos {:name-pos [676 11]}} iters)]
+    ^{:go/pos {:tok-pos [677 8]}} (set! ^{:go/pos {:name-pos [677 2]}} iters ^{:go/pos {:ellipsis [677 46] :lparen [677 16] :rparen [677 49]}} (^{:go/pos {:name-pos [677 10]}} append ^{:go/apos {2 [677 35]} :go/pos {:lparen [677 34] :rparen [677 38]}} (conv ^{:go/pos {:lbrack [677 17]}} (slice ^{:go/pos {:star [677 19]}} (* ^{:go/pos {:name-pos [677 20]}} IteratorRecord)) nil) (spread ^{:go/pos {:name-pos [677 41]}} iters)))
+    (let [^{:go/pos {:name-pos [678 2] :tok-pos [678 4]}} h ^{:go/apos {3 [678 66] 4 [678 71]} :go/pos {:lparen [678 19] :rparen [678 74]}} (^{:go/pos {:name-pos [678 7]}} itrNewHelper ^{:go/pos {:name-pos [678 20]}} ag ^{:go/pos {:ellipsis [678 60] :lparen [678 30] :rparen [678 63]}} (^{:go/pos {:name-pos [678 24]}} append ^{:go/apos {2 [678 49]} :go/pos {:lparen [678 48] :rparen [678 52]}} (conv ^{:go/pos {:lbrack [678 31]}} (slice ^{:go/pos {:star [678 33]}} (* ^{:go/pos {:name-pos [678 34]}} IteratorRecord)) nil) (spread ^{:go/pos {:name-pos [678 55]}} iters)) nil nil)
+        ^{:go/pos {:name-pos [679 2] :tok-pos [679 7]}} open ^{:go/pos {:dot [679 11] :name-pos [679 12]}} (.-under ^{:go/pos {:name-pos [679 10]}} h)]
+      ^{:go/pos {:tok-pos [680 9]}} (set! ^{:go/pos {:dot [680 3] :name-pos [680 4]}} (.-step ^{:go/pos {:name-pos [680 2]}} h) ^{:go/pos {:func [680 11] :lbrace [680 41] :rbrace [735 2]}} (fn ^{:go/pos {:closing [680 25] :opening [680 15]}} [^{:tag ^{:go/pos {:star [680 19]}} (* ^{:go/pos {:name-pos [680 20]}} Agent) :go/pos {:name-pos [680 16]}} ag] :results ^{:go/pos {:closing [680 39] :opening [680 27]}} [^{:go/pos {:name-pos [680 28]}} Value ^{:go/pos {:name-pos [680 35]}} bool]
+          ^{:go/pos {:if [681 3] :lbrace [681 13] :rbrace [683 3]}} (when ^{:go/apos {2 [681 11]} :go/pos {:op-pos [681 8]}} (== ^{:go/pos {:name-pos [681 6]}} n 0)
+            ^{:go/apos {1 [682 11] 2 [682 16]} :go/pos {:return [682 4]}} (return nil true))
+
+          (let [^{:go/pos {:name-pos [684 3] :tok-pos [684 11]}} results ^{:go/apos {2 [684 28]} :go/pos {:lparen [684 18] :rparen [684 32]}} (^{:go/pos {:name-pos [684 14]}} make ^{:go/pos {:lbrack [684 19]}} (slice ^{:go/pos {:name-pos [684 21]}} Value) 0 ^{:go/pos {:name-pos [684 31]}} n)]
+            ^{:go/pos {:for [685 3] :lbrace [685 26] :rbrace [733 3]}} (for ^{:go/apos {1 [685 12]}} [^{:go/pos {:name-pos [685 7] :tok-pos [685 9]}} i 0] ^{:go/pos {:op-pos [685 17]}} (< ^{:go/pos {:name-pos [685 15]}} i ^{:go/pos {:name-pos [685 19]}} n) ^{:go/pos {:tok-pos [685 23]}} (inc! ^{:go/pos {:name-pos [685 22]}} i)
+              (let [^{:go/pos {:name-pos [686 4] :tok-pos [686 7]}} it ^{:go/pos {:lbrack [686 15] :rbrack [686 17]}} (aget ^{:go/pos {:name-pos [686 10]}} iters ^{:go/pos {:name-pos [686 16]}} i)
+                  ^{:tag ^{:go/pos {:name-pos [687 15]}} Value :go/pos {:name-pos [687 8] :tok-pos [687 4]}} result (zero ^{:go/pos {:name-pos [687 15]}} Value)]
+                ^{:go/pos {:else-lbrace [690 11] :else-rbrace [731 4] :if [688 4] :lbrace [688 17] :rbrace [690 4]}} (if ^{:go/apos {2 [688 13]} :go/pos {:op-pos [688 10]}} (== ^{:go/pos {:name-pos [688 7]}} it nil)
+                  ^{:go/pos {:tok-pos [689 12]}} (set! ^{:go/pos {:name-pos [689 5]}} result ^{:go/pos {:lbrack [689 21] :rbrack [689 23]}} (aget ^{:go/pos {:name-pos [689 14]}} padding ^{:go/pos {:name-pos [689 22]}} i))
+
+                  (let [^{:go/pos {:tok-pos [691 13]}} (values ^{:go/pos {:name-pos [691 5]}} v ^{:go/pos {:name-pos [691 8]}} done) ^{:go/pos {:lparen [691 33] :rparen [691 40]}} (^{:go/pos {:name-pos [691 16]}} IteratorStepValue ^{:go/pos {:name-pos [691 34]}} ag ^{:go/pos {:name-pos [691 38]}} it)]
+                    ^{:go/pos {:if [692 5] :lbrace [692 20] :rbrace [696 5]}} (when ^{:go/pos {:dot [692 10] :lparen [692 17] :name-pos [692 11] :rparen [692 18]}} (.Abrupt ^{:go/pos {:name-pos [692 8]}} ag)
+                      ^{:go/pos {:lparen [693 15] :rparen [693 24]}} (^{:go/pos {:name-pos [693 6]}} itrRemove ^{:go/pos {:name-pos [693 16]}} open ^{:go/pos {:name-pos [693 22]}} it)
+                      ^{:go/pos {:lparen [694 17] :rparen [694 37]}} (^{:go/pos {:name-pos [694 6]}} itrCloseAll ^{:go/pos {:name-pos [694 18]}} ag ^{:go/pos {:star [694 22]}} @^{:go/pos {:name-pos [694 23]}} open ^{:go/pos {:name-pos [694 29]}} CtlThrow)
+                      ^{:go/apos {1 [695 13] 2 [695 18]} :go/pos {:return [695 6]}} (return nil true))
+
+                    ^{:go/pos {:tok-pos [697 12]}} (set! ^{:go/pos {:name-pos [697 5]}} result ^{:go/pos {:name-pos [697 14]}} v)
+                    ^{:go/pos {:if [698 5] :lbrace [698 13] :rbrace [730 5]}} (when ^{:go/pos {:name-pos [698 8]}} done
+                      ^{:go/pos {:lparen [699 15] :rparen [699 24]}} (^{:go/pos {:name-pos [699 6]}} itrRemove ^{:go/pos {:name-pos [699 16]}} open ^{:go/pos {:name-pos [699 22]}} it)
+                      ^{:go/pos {:lbrace [700 18] :rbrace [724 6] :switch [700 6]}} (switch ^{:go/pos {:name-pos [700 13]}} mode
+                        ^{:go/pos {:case [701 6] :colon [701 21]}} (case ^{:go/apos {0 [701 11]}} ["shortest"]
+                          ^{:go/pos {:lparen [702 18] :rparen [702 39]}} (^{:go/pos {:name-pos [702 7]}} itrCloseAll ^{:go/pos {:name-pos [702 19]}} ag ^{:go/pos {:star [702 23]}} @^{:go/pos {:name-pos [702 24]}} open ^{:go/pos {:name-pos [702 30]}} CtlNormal)
+                          ^{:go/apos {1 [703 14] 2 [703 19]} :go/pos {:return [703 7]}} (return nil true))
+                        ^{:go/pos {:case [704 6] :colon [704 19]}} (case ^{:go/apos {0 [704 11]}} ["strict"]
+                          ^{:go/pos {:if [705 7] :lbrace [705 17] :rbrace [709 7]}} (when ^{:go/apos {2 [705 15]} :go/pos {:op-pos [705 12]}} (!= ^{:go/pos {:name-pos [705 10]}} i 0)
+                            ^{:go/apos {3 [706 28]} :go/pos {:dot [706 10] :lparen [706 16] :name-pos [706 11] :rparen [706 93]}} (.Throw ^{:go/pos {:name-pos [706 8]}} ag ^{:go/pos {:name-pos [706 17]}} TypeError "Iterator.zip: the iterators are not of the same length (strict)")
+                            ^{:go/pos {:lparen [707 19] :rparen [707 39]}} (^{:go/pos {:name-pos [707 8]}} itrCloseAll ^{:go/pos {:name-pos [707 20]}} ag ^{:go/pos {:star [707 24]}} @^{:go/pos {:name-pos [707 25]}} open ^{:go/pos {:name-pos [707 31]}} CtlThrow)
+                            ^{:go/apos {1 [708 15] 2 [708 20]} :go/pos {:return [708 8]}} (return nil true))
+
+                          ^{:go/pos {:for [710 7] :lbrace [710 30] :rbrace [722 7]}} (for ^{:go/apos {1 [710 16]}} [^{:go/pos {:name-pos [710 11] :tok-pos [710 13]}} k 1] ^{:go/pos {:op-pos [710 21]}} (< ^{:go/pos {:name-pos [710 19]}} k ^{:go/pos {:name-pos [710 23]}} n) ^{:go/pos {:tok-pos [710 27]}} (inc! ^{:go/pos {:name-pos [710 26]}} k)
+                            ^{:go/pos {:else-lbrace [717 15] :else-rbrace [721 8] :if [711 8] :lbrace [711 33] :rbrace [717 8]}} (if ^{:go/pos {:lparen [711 18] :rparen [711 31]}} (^{:go/pos {:name-pos [711 11]}} itrStep ^{:go/pos {:name-pos [711 19]}} ag ^{:go/pos {:lbrack [711 28] :rbrack [711 30]}} (aget ^{:go/pos {:name-pos [711 23]}} iters ^{:go/pos {:name-pos [711 29]}} k)) ^{:go/pos {:lbrace [711 33] :rbrace [717 8]}} (do
+                                ^{:go/pos {:lparen [712 18] :rparen [712 33]}} (^{:go/pos {:name-pos [712 9]}} itrRemove ^{:go/pos {:name-pos [712 19]}} open ^{:go/pos {:lbrack [712 30] :rbrack [712 32]}} (aget ^{:go/pos {:name-pos [712 25]}} iters ^{:go/pos {:name-pos [712 31]}} k))
+                                ^{:go/pos {:if [713 9] :lbrace [713 24] :rbrace [716 9]}} (when ^{:go/pos {:dot [713 14] :lparen [713 21] :name-pos [713 15] :rparen [713 22]}} (.Abrupt ^{:go/pos {:name-pos [713 12]}} ag)
+                                  ^{:go/pos {:lparen [714 21] :rparen [714 41]}} (^{:go/pos {:name-pos [714 10]}} itrCloseAll ^{:go/pos {:name-pos [714 22]}} ag ^{:go/pos {:star [714 26]}} @^{:go/pos {:name-pos [714 27]}} open ^{:go/pos {:name-pos [714 33]}} CtlThrow)
+                                  ^{:go/apos {1 [715 17] 2 [715 22]} :go/pos {:return [715 10]}} (return nil true)))
+
+                              ^{:go/pos {:lbrace [717 15] :rbrace [721 8]}} (do
+                                ^{:go/apos {3 [718 29]} :go/pos {:dot [718 11] :lparen [718 17] :name-pos [718 12] :rparen [718 94]}} (.Throw ^{:go/pos {:name-pos [718 9]}} ag ^{:go/pos {:name-pos [718 18]}} TypeError "Iterator.zip: the iterators are not of the same length (strict)")
+                                ^{:go/pos {:lparen [719 20] :rparen [719 40]}} (^{:go/pos {:name-pos [719 9]}} itrCloseAll ^{:go/pos {:name-pos [719 21]}} ag ^{:go/pos {:star [719 25]}} @^{:go/pos {:name-pos [719 26]}} open ^{:go/pos {:name-pos [719 32]}} CtlThrow)
+                                ^{:go/apos {1 [720 16] 2 [720 21]} :go/pos {:return [720 9]}} (return nil true))))
+
+
+                          ^{:go/apos {1 [723 14] 2 [723 19]} :go/pos {:return [723 7]}} (return nil true)))
+
+                      ^{:go/pos {:if [725 6] :lbrace [725 25] :rbrace [727 6]}} (when ^{:go/apos {2 [725 23]} :go/pos {:op-pos [725 20]}} (== ^{:go/pos {:lparen [725 12] :rparen [725 18]}} (^{:go/pos {:name-pos [725 9]}} len ^{:go/pos {:star [725 13]}} @^{:go/pos {:name-pos [725 14]}} open) 0)
+                        ^{:go/apos {1 [726 14] 2 [726 19]} :go/pos {:return [726 7]}} (return nil true))
+
+                      ^{:go/apos {3 [728 17]} :go/pos {:lbrack [728 11] :rbrack [728 13] :tok-pos [728 15]}} (aset ^{:go/pos {:name-pos [728 6]}} iters ^{:go/pos {:name-pos [728 12]}} i nil)
+                      ^{:go/pos {:tok-pos [729 13]}} (set! ^{:go/pos {:name-pos [729 6]}} result ^{:go/pos {:lbrack [729 22] :rbrack [729 24]}} (aget ^{:go/pos {:name-pos [729 15]}} padding ^{:go/pos {:name-pos [729 23]}} i)))))
+
+
+                ^{:go/pos {:tok-pos [732 12]}} (set! ^{:go/pos {:name-pos [732 4]}} results ^{:go/pos {:lparen [732 20] :rparen [732 36]}} (^{:go/pos {:name-pos [732 14]}} append ^{:go/pos {:name-pos [732 21]}} results ^{:go/pos {:name-pos [732 30]}} result))))
+
+            ^{:go/apos {2 [734 31]} :go/pos {:return [734 3]}} (return ^{:go/pos {:lparen [734 16] :rparen [734 28]}} (^{:go/pos {:name-pos [734 10]}} finish ^{:go/pos {:name-pos [734 17]}} ag ^{:go/pos {:name-pos [734 21]}} results) false))))
+
+      ^{:go/pos {:tok-pos [736 8]}} (set! ^{:go/pos {:dot [736 3] :name-pos [736 4]}} (.-ret ^{:go/pos {:name-pos [736 2]}} h) ^{:go/pos {:func [736 10] :lbrace [736 26] :rbrace [736 62]}} (fn ^{:go/pos {:closing [736 24] :opening [736 14]}} [^{:tag ^{:go/pos {:star [736 18]}} (* ^{:go/pos {:name-pos [736 19]}} Agent) :go/pos {:name-pos [736 15]}} ag] ^{:go/pos {:lparen [736 39] :rparen [736 60]}} (^{:go/pos {:name-pos [736 28]}} itrCloseAll ^{:go/pos {:name-pos [736 40]}} ag ^{:go/pos {:star [736 44]}} @^{:go/pos {:name-pos [736 45]}} open ^{:go/pos {:name-pos [736 51]}} CtlNormal)))
+      ^{:go/pos {:name-pos [737 9]}} h)))

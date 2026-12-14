@@ -1,0 +1,156 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/toolkit/dir/ContextEnumerator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.toolkit.dir)
+
+(import '(java.util NoSuchElementException)
+        '(javax.naming Binding Context NamingEnumeration NamingException)
+        '(javax.naming.directory SearchControls))
+
+(defclass ^:public ContextEnumerator
+  :implements [(NamingEnumeration Binding)]
+
+  (field ^:private ^:static ^boolean debug false)
+
+  (field ^:private ^{:tag (NamingEnumeration Binding)} children nil)
+
+  (field ^:private ^Binding currentChild nil)
+
+  (field ^:private ^boolean currentReturned false)
+
+  (field ^:private ^Context root)
+
+  (field ^:private ^ContextEnumerator currentChildEnum nil)
+
+  (field ^:private ^boolean currentChildExpanded false)
+
+  (field ^:private ^boolean rootProcessed false)
+
+  (field ^:private ^int scope SearchControls/SUBTREE_SCOPE)
+
+  (field ^:private ^String contextName "")
+
+  (constructor :throws [NamingException] ^:public [this ^Context context]
+    (this. context SearchControls/SUBTREE_SCOPE))
+
+  (constructor :throws [NamingException] ^:public [this ^Context context ^int scope]
+    (this. context scope "" (not (== scope SearchControls/ONELEVEL_SCOPE))))
+
+  (constructor :throws [NamingException] ^:protected [this ^Context context ^int scope
+                                                      ^String contextName ^boolean returnSelf]
+    (when (nil? context) (throw (IllegalArgumentException. "null context passed")))
+    (set! root context)
+    (when-not (== scope SearchControls/OBJECT_SCOPE)
+      (set! children (.getImmediateChildren this context)))
+    (set! (.-scope this) scope)
+    (set! (.-contextName this) contextName)
+    (set! rootProcessed (not returnSelf))
+    (.prepNextChild this))
+
+  (method ^:protected getImmediateChildren :throws [NamingException] ^{:tag (NamingEnumeration Binding)} [this
+                                                                                                          ^Context ctx]
+    (.listBindings ctx ""))
+
+  (method ^:protected newEnumerator :throws [NamingException] ^ContextEnumerator [this ^Context ctx
+                                                                                  ^int scope
+                                                                                  ^String contextName
+                                                                                  ^boolean returnSelf]
+    (ContextEnumerator. ctx scope contextName returnSelf))
+
+  (method ^:public hasMore :throws [NamingException] ^boolean [this]
+    (or (not rootProcessed)
+        (and (not (== scope SearchControls/OBJECT_SCOPE)) (.hasMoreDescendants this))))
+
+  (method ^:public hasMoreElements ^boolean [this]
+    (try (.hasMore this) (catch NamingException e false)))
+
+  (method ^:public nextElement ^Binding [this]
+    (try (.next this) (catch NamingException e (throw (NoSuchElementException. (.toString e))))))
+
+  (method ^:public next :throws [NamingException] ^Binding [this]
+    (cond
+      (not rootProcessed)
+        (do (set! rootProcessed true) (Binding. "" (.getName (.getClass root)) root true))
+      (and (not (== scope SearchControls/OBJECT_SCOPE)) (.hasMoreDescendants this))
+        (.getNextDescendant this)
+      :else (throw (NoSuchElementException.))))
+
+  (method ^:public close :throws [NamingException] ^void [this]
+    (set! root nil))
+
+  (method ^:private hasMoreChildren :throws [NamingException] ^boolean [this]
+    (and (some? children) (.hasMore children)))
+
+  (method ^:private getNextChild :throws [NamingException] ^Binding [this]
+    (let [oldBinding (cast Binding (.next children))
+          ^:mutable ^Binding newBinding nil]
+      (if (and (.isRelative oldBinding) (not (.isEmpty contextName)))
+          (let [parser (.getNameParser root "")
+                newName (.parse parser contextName)]
+            (.add newName (.getName oldBinding))
+            (when debug (.println System/out (java-str "ContextEnumerator: adding " newName)))
+            (set! newBinding
+                  (Binding. (.toString newName)
+                            (.getClassName oldBinding)
+                            (.getObject oldBinding)
+                            (.isRelative oldBinding))))
+          (do
+            (when debug (.println System/out "ContextEnumerator: using old binding"))
+            (set! newBinding oldBinding)))
+      newBinding))
+
+  (method ^:private hasMoreDescendants :throws [NamingException] ^boolean [this]
+    (cond
+      (not currentReturned)
+        (do
+          (when debug
+            (.println System/out (java-str "hasMoreDescendants returning " (some? currentChild))))
+          (some? currentChild))
+      (and currentChildExpanded (.hasMore currentChildEnum))
+        (do (when debug (.println System/out "hasMoreDescendants returning true")) true)
+      :else
+        (do
+          (when debug (.println System/out "hasMoreDescendants returning hasMoreChildren"))
+          (.hasMoreChildren this))))
+
+  (method ^:private getNextDescendant :throws [NamingException] ^Binding [this]
+    (cond
+      (not currentReturned)
+        (do
+          (when debug (.println System/out "getNextDescendant: simple case"))
+          (set! currentReturned true)
+          currentChild)
+      (and currentChildExpanded (.hasMore currentChildEnum))
+        (do
+          (when debug (.println System/out "getNextDescendant: expanded case"))
+          (.next currentChildEnum))
+      :else
+        (do
+          (when debug (.println System/out "getNextDescendant: next case"))
+          (.prepNextChild this)
+          (.getNextDescendant this))))
+
+  (method ^:private prepNextChild :throws [NamingException] ^void [this]
+    (if (.hasMoreChildren this)
+        (do
+          (try
+            (set! currentChild (.getNextChild this))
+            (set! currentReturned false)
+            (catch NamingException e
+              (when debug (.println System/out e))
+              (when debug (.printStackTrace e))))
+          (if (and (== scope SearchControls/SUBTREE_SCOPE)
+                   (instance? Context (.getObject currentChild)))
+              (do
+                (set! currentChildEnum
+                      (.newEnumerator this
+                                      (cast Context (.getObject currentChild))
+                                      scope
+                                      (.getName currentChild)
+                                      false))
+                (set! currentChildExpanded true)
+                (when debug (.println System/out "prepNextChild: expanded")))
+              (do
+                (set! currentChildExpanded false)
+                (set! currentChildEnum nil)
+                (when debug (.println System/out "prepNextChild: normal")))))
+        (set! currentChild nil))))

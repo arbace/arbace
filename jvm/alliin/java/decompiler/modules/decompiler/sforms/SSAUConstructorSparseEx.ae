@@ -1,0 +1,205 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/sforms/SSAUConstructorSparseEx.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.sforms)
+
+(import '(decompiler.modules.decompiler ValidationHelper)
+        '(decompiler.modules.decompiler.exps FieldExprent VarExprent)
+        '(decompiler.modules.decompiler.stats RootStatement Statement)
+        '(decompiler.modules.decompiler.vars VarVersionNode
+                                             VarVersionNode$State
+                                             VarVersionPair
+                                             VarVersionsGraph)
+        '(decompiler.struct StructMethod)
+        '(decompiler.util.collections FastSparseSetFactory$FastSparseSet SFormsFastMapDirect)
+        '(java.util HashMap HashSet Iterator Map Set))
+
+(defclass ^:public SSAUConstructorSparseEx
+  :extends SFormsConstructor
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair VarVersionPair)} varAssignmentMap
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map VarVersionPair Integer)} mapVersionFirstRange
+    (^:diamond HashMap.))
+
+  (field ^:final ^VarVersionsGraph ssuVersions (VarVersionsGraph.))
+
+  (field ^:private ^:final ^{:tag (Map Integer Integer)} mapFieldVars (^:diamond HashMap.))
+
+  (field ^:private ^int fieldVarCounter -1)
+
+  (constructor ^:public [this] (super. true true))
+
+  (method ^:public splitVariables ^void [this ^RootStatement root ^StructMethod mt]
+    (.splitVariables super root mt)
+    (.ssaStatements this (.-dgraph this) (^:diamond HashSet.) true mt 999999)
+    (.initDominators (.-ssuVersions this))
+    (ValidationHelper/validateVarVersionsGraph (.-ssuVersions this) root (.-varAssignmentMap this)))
+
+  (method ^:public getNode ^VarVersionNode [this ^VarExprent var]
+    (.getNode this (.getVarVersionPair var)))
+
+  (method ^:private getNode ^VarVersionNode [this ^VarVersionPair pair]
+    (cast VarVersionNode (.getWithKey (.-nodes (.-ssuVersions this)) pair)))
+
+  (method ^:private getNode ^VarVersionNode [this ^int var ^int version]
+    (.getNode this (VarVersionPair. var version)))
+
+  (method ^:public getOrCreatePhantom ^VarVersionPair [this ^VarVersionPair pair]
+    (let [varNode (.getNode this pair)]
+      (if (nil? (.-phantomNode varNode))
+          (let [phantomNode (.createNewNode this (.-var varNode) nil VarVersionNode$State/PHANTOM)]
+            (set! (.-phantomNode varNode) phantomNode)
+            (set! (.-phantomParentNode phantomNode) varNode)
+            (.asPair phantomNode))
+          (do
+            (ValidationHelper/validateTrue
+              (identical? (.-state (.-phantomNode varNode)) VarVersionNode$State/PHANTOM)
+              "Expected phantom node to be PHANTOM")
+            (.asPair (.-phantomNode varNode))))))
+
+  (method ^:public markDirectAssignment ^void [this ^VarVersionPair varVersionPair
+                                               ^VarVersionPair rightPair]
+    (.put (.-varAssignmentMap this) varVersionPair rightPair))
+
+  (method varReadSingleVersion ^void [this ^Statement stat ^boolean calcLiveVars
+                                      ^VarExprent varExprent ^SFormsFastMapDirect varMap
+                                      ^int lastVersion]
+    (let [varIndex (.getIndex varExprent)
+          currentVersion (.getVersion varExprent)]
+      (when (== currentVersion 0)
+        (let [previousNode (.getNode this varIndex lastVersion)
+              useNode (.createRead this previousNode stat)]
+          (.setVersion varExprent (.-version useNode))))
+      (.updateLiveMap this (VarVersionPair. varIndex currentVersion) varMap calcLiveVars)
+      (.setCurrentVar varMap varExprent)))
+
+  (method varReadMultipleVersions ^void [this ^Statement stat ^boolean calcLiveVars
+                                         ^VarExprent varExprent ^SFormsFastMapDirect varMap
+                                         ^{:tag (FastSparseSetFactory$FastSparseSet Integer)} versions]
+    (let [varIndex (.getIndex varExprent)
+          ^:mutable currentVersion (.getVersion varExprent)]
+      (when (== currentVersion 0)
+        (let [node (.createNewNode this varIndex stat VarVersionNode$State/PHI)]
+          (set! currentVersion (.-version node))
+          (.setVersion varExprent currentVersion)))
+      (.updateLiveMap this (VarVersionPair. varIndex currentVersion) varMap calcLiveVars)
+      (.setCurrentVar varMap varExprent)
+      (.createOrUpdatePhiNode this (VarVersionPair. varIndex currentVersion) versions stat)))
+
+  (method ^:private createOrUpdatePhiNode ^void [this ^VarVersionPair phivar
+                                                 ^{:tag (FastSparseSetFactory$FastSparseSet Integer)} vers
+                                                 ^Statement stat]
+    (let [^{:tag (Set Integer)} oldNodes (^:diamond HashSet.)
+          phiNode (cast VarVersionNode (.getWithKey (.-nodes (.-ssuVersions this)) phivar))]
+      (ValidationHelper/validateTrue (nil? (.-phantomParentNode phiNode))
+                                     "phi node can't be a phantom node")
+      (cond
+        (.isEmpty (.-predecessors phiNode))
+          (ValidationHelper/validateTrue (identical? (.-state phiNode) VarVersionNode$State/PHI)
+                                         "Phi node has the wrong state?")
+        (== (.size (.-predecessors phiNode)) 1)
+          (do
+            (ValidationHelper/validateTrue (identical? (.-state phiNode) VarVersionNode$State/READ)
+                                           "Trying to convert a non read node into a phi node")
+            (set! (.-state phiNode) VarVersionNode$State/PHI)
+            (.removeSuccessor (.getSinglePredecessor phiNode) phiNode)
+            (.clear (.-predecessors phiNode)))
+        :else
+          (do
+            (ValidationHelper/validateTrue (identical? (.-state phiNode) VarVersionNode$State/PHI)
+                                           "Phi node has the wrong state?")
+            (loop [^{:tag (Iterator VarVersionNode)} iterator (.iterator (.-predecessors phiNode))]
+              (when (.hasNext iterator)
+                (let [source (cast VarVersionNode (.next iterator))]
+                  (ValidationHelper/validateTrue
+                    (identical? (.-state source) VarVersionNode$State/READ)
+                    "Phi node is reading from a non READ node")
+                  (let [verssrc (.-version (.getSinglePredecessor source))]
+                    (if (.contains vers (Integer/valueOf verssrc))
+                        (do (.add oldNodes (Integer/valueOf verssrc)) (recur iterator))
+                        (do
+                          (.removeSuccessor source phiNode)
+                          (.remove iterator)
+                          (set! (.-state source) VarVersionNode$State/DEAD_READ)
+                          (recur iterator)))))))))
+      (for-each [^int ver vers]
+        (when-not (.contains oldNodes (Integer/valueOf ver))
+          (let [preNode (cast VarVersionNode
+                              (.getWithKey (.-nodes (.-ssuVersions this))
+                                           (VarVersionPair. (.-var phivar) ver)))
+                tempNode (.createRead this preNode stat)]
+            (SSAUConstructorSparseEx/makeReadEdge phiNode tempNode))))))
+
+  (method ^:private createRead ^VarVersionNode [this ^VarVersionNode node ^Statement stat]
+    (let [read (.createNewNode this (.-var node) stat VarVersionNode$State/READ)]
+      (SSAUConstructorSparseEx/makeReadEdge read node)
+      read))
+
+  (method ^:private createNewNode ^VarVersionNode [this ^int var ^Statement stat
+                                                   ^VarVersionNode$State state]
+    (let [version (.getNextFreeVersion this var stat)
+          node (.createNode (.-ssuVersions this) (VarVersionPair. var version))]
+      (set! (.-state node) state)
+      node))
+
+  (method ^:public getFieldIndex ^Integer [this ^FieldExprent field]
+    (if (.containsKey (.-mapFieldVars this) (Integer/valueOf (.-id field)))
+        (cast Integer (.get (.-mapFieldVars this) (Integer/valueOf (.-id field))))
+        (let [index (let [old-1 (.-fieldVarCounter this)]
+                      (set! (.-fieldVarCounter this) (unchecked-dec-int (.-fieldVarCounter this)))
+                      old-1)]
+          (.put (.-mapFieldVars this) (Integer/valueOf (.-id field)) (Integer/valueOf index))
+          (.createNode (.-ssuVersions this) (VarVersionPair. index 1))
+          (Integer/valueOf index))))
+
+  (method ^:protected getNextFreeVersion ^int [this ^int var ^Statement stat]
+    (let [nextVersion (.getNextFreeVersion super var stat)]
+      (when (some? stat)
+        (let [firstRange (SSAUConstructorSparseEx/getFirstProtectedRange stat)]
+          (when (some? firstRange)
+            (.put (.-mapVersionFirstRange this)
+                  (VarVersionPair. var nextVersion)
+                  (Integer/valueOf (.-id firstRange))))))
+      nextVersion))
+
+  (method ^:public getSsuVersions ^VarVersionsGraph [this]
+    (.-ssuVersions this))
+
+  (method ^:public getLiveVarVersionsMap ^SFormsFastMapDirect [this ^VarVersionPair varVersion]
+    (let [node (cast VarVersionNode (.getWithKey (.-nodes (.-ssuVersions this)) varVersion))]
+      (when (some? node)
+        (if (nil? (.-live node)) (SFormsFastMapDirect. (.-factory this)) (.-live node)))))
+
+  (method ^:public getMapVersionFirstRange ^{:tag (Map VarVersionPair Integer)} [this]
+    (.-mapVersionFirstRange this))
+
+  (method ^:public getMapFieldVars ^{:tag (Map Integer Integer)} [this]
+    (.-mapFieldVars this))
+
+  (method ^:public getVarAssignmentMap ^{:tag (Map VarVersionPair VarVersionPair)} [this]
+    (.-varAssignmentMap this))
+
+  (method ^:protected onAssignment ^void [this ^VarVersionPair varVersionPair
+                                          ^SFormsFastMapDirect varMap ^boolean calcLiveVars]
+    (.updateLiveMap this varVersionPair varMap calcLiveVars))
+
+  (method ^:private updateLiveMap ^void [this ^VarVersionPair varVersionPair
+                                         ^SFormsFastMapDirect varMap ^boolean calcLiveVars]
+    (when calcLiveVars
+      (let [node (.getNode this varVersionPair)] (set! (.-live node) (.getCopy varMap)))))
+
+  (method initVersion ^void [this ^VarExprent varExprent ^Statement stat]
+    (when (== (.getVersion varExprent) 0)
+      (let [node (.createNewNode this (.getIndex varExprent) stat VarVersionNode$State/WRITE)]
+        (.setVersion varExprent (.-version node)))))
+
+  (method ^:public initParameter ^void [this ^int varIndex ^SFormsFastMapDirect varMap
+                                        ^boolean isCatch]
+    (let [node (.createNewNode this
+                               varIndex
+                               (.-root this)
+                               ^VarVersionNode$State (if isCatch
+                                                         VarVersionNode$State/CATCH
+                                                         VarVersionNode$State/PARAM))]
+      (.setCurrentVar varMap node))))

@@ -1,0 +1,140 @@
+;; Converted from overlay/jdk/java.base/java/nio/Bits.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.nio)
+
+(import '(java.util.concurrent.atomic AtomicLong)
+        '(jdk.internal.jrt BufferPool)
+        '(jdk.internal.misc Unsafe))
+
+(defclass Bits
+  (constructor ^:private [this])
+
+  (method ^:static swap ^short [^short x] (Short/reverseBytes x))
+
+  (method ^:static swap ^char [^char x] (Character/reverseBytes x))
+
+  (method ^:static swap ^int [^int x] (Integer/reverseBytes x))
+
+  (method ^:static swap ^long [^long x] (Long/reverseBytes x))
+
+  (field ^:private ^:static ^:final ^Unsafe UNSAFE (Unsafe/getUnsafe))
+
+  (field ^:private ^:static ^int PAGE_SIZE -1)
+
+  (method ^:static pageSize ^int []
+    (when (== PAGE_SIZE -1) (set! PAGE_SIZE (.pageSize UNSAFE)))
+    PAGE_SIZE)
+
+  (method ^:static pageCount ^long [^long size]
+    (unchecked-divide (unchecked-subtract (unchecked-add size (long (Bits/pageSize))) 1)
+                      (Bits/pageSize)))
+
+  (field ^:private ^:static ^boolean UNALIGNED true)
+
+  (method ^:static unaligned ^boolean [] UNALIGNED)
+
+  (field ^:private ^:static ^:volatile ^long MAX_MEMORY (.maxMemory (Runtime/getRuntime)))
+
+  (field ^:private ^:static ^:final ^AtomicLong RESERVED_MEMORY (AtomicLong.))
+
+  (field ^:private ^:static ^:final ^AtomicLong TOTAL_CAPACITY (AtomicLong.))
+
+  (field ^:private ^:static ^:final ^AtomicLong COUNT (AtomicLong.))
+
+  (field ^:private ^:static ^:volatile ^boolean MEMORY_LIMIT_SET)
+
+  (field ^:private ^:static ^:final ^long INITIAL_SLEEP 1)
+
+  (field ^:private ^:static ^:final ^int MAX_SLEEPS 9)
+
+  (field ^:private ^:static ^:final RESERVE_SLOWPATH_LOCK (Object.))
+
+  (field ^:private ^:static ^int RESERVE_GC_EPOCH 0)
+
+  (method ^:static reserveMemory ^void [^long size ^long cap]
+    (when-not MEMORY_LIMIT_SET
+      (set! MAX_MEMORY (.maxMemory (Runtime/getRuntime)))
+      (set! MEMORY_LIMIT_SET true))
+    (when-not (Bits/tryReserveMemory size cap)
+      (let [^:mutable interrupted false]
+        (try
+          (let [^:mutable ^int cleanedEpoch -1]
+            (while true
+              (locking RESERVE_SLOWPATH_LOCK
+                (when (== RESERVE_GC_EPOCH cleanedEpoch)
+                  (set! RESERVE_GC_EPOCH (Integer/max 0 (unchecked-add-int RESERVE_GC_EPOCH 1)))
+                  (System/gc)
+                  (break))
+                (set! cleanedEpoch RESERVE_GC_EPOCH))
+              (try
+                (when (Bits/tryReserveOrClean size cap) (return))
+                (catch InterruptedException e (set! interrupted true) (set! cleanedEpoch -1)))))
+          (let [^:mutable ^int sleeps 0]
+            (while true
+              (try
+                (cond
+                  (Bits/tryReserveOrClean size cap) (return)
+                  (< sleeps MAX_SLEEPS)
+                    (do
+                      (Thread/sleep (bit-shift-left INITIAL_SLEEP sleeps))
+                      (set! sleeps (unchecked-inc-int sleeps)))
+                  :else
+                    (throw (OutOfMemoryError.
+                             (java-str "Cannot reserve "
+                                       size
+                                       " bytes of direct buffer memory (allocated: "
+                                       (.get RESERVED_MEMORY)
+                                       ", limit: "
+                                       MAX_MEMORY
+                                       ")"))))
+                (catch InterruptedException e (set! interrupted true)))))
+          (finally (when interrupted (.interrupt (Thread/currentThread))))))))
+
+  (method ^:private ^:static tryReserveOrClean :throws [InterruptedException] ^boolean [^long size
+                                                                                        ^long cap]
+    (let [^:mutable progressing true]
+      (while true
+        (cond
+          (Bits/tryReserveMemory size cap) (return true)
+          (BufferCleaner/tryCleaning) (set! progressing true)
+          (not progressing) (return false)
+          :else (do (Thread/sleep 1) (set! progressing false))))))
+
+  (method ^:private ^:static tryReserveMemory ^boolean [^long size ^long cap]
+    (let [^:mutable ^long totalCap 0]
+      (while (<= cap (unchecked-subtract MAX_MEMORY (set! totalCap (.get TOTAL_CAPACITY))))
+        (when (.compareAndSet TOTAL_CAPACITY totalCap (unchecked-add totalCap cap))
+          (.addAndGet RESERVED_MEMORY size)
+          (.incrementAndGet COUNT)
+          (return true)))
+      false))
+
+  (method ^:static unreserveMemory ^void [^long size ^long cap]
+    (let [cnt (.decrementAndGet COUNT)
+          reservedMem (.addAndGet RESERVED_MEMORY (unchecked-negate size))
+          totalCap (.addAndGet TOTAL_CAPACITY (unchecked-negate cap))]
+      (java-assert (and (and (>= cnt 0) (>= reservedMem 0)) (>= totalCap 0)))))
+
+  (field ^:static ^:final ^BufferPool BUFFER_POOL
+    (anon BufferPool []
+      (method ^:public getName ^String [this] "direct")
+
+      (method ^:public getCount ^long [this] (.get Bits/COUNT))
+
+      (method ^:public getTotalCapacity ^long [this]
+        (.get Bits/TOTAL_CAPACITY))
+
+      (method ^:public getMemoryUsed ^long [this] (.get Bits/RESERVED_MEMORY))))
+
+  (field ^:static ^:final ^int JNI_COPY_TO_ARRAY_THRESHOLD 6)
+
+  (field ^:static ^:final ^int JNI_COPY_FROM_ARRAY_THRESHOLD 6)
+
+  (field ^:static ^:final ^long UNSAFE_SET_THRESHOLD (unchecked-multiply-int 1024 1024))
+
+  (method ^:static setMemory ^void [^long srcAddr ^long count ^byte value]
+    (let [^:mutable offset 0]
+      (while (< offset count)
+        (let [len (Math/min UNSAFE_SET_THRESHOLD (unchecked-subtract count offset))]
+          (.setMemory UNSAFE (unchecked-add srcAddr offset) len value)
+          (set! offset (unchecked-add offset len)))))))

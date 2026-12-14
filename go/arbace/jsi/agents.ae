@@ -1,0 +1,305 @@
+(in-ns 'go.arbace.jsi) ^{:go/comments [[3 1 "// test262's agents (INTERPRETING.md at its pin, \"$262.agent\"; doc/js/SPEC.md §12; JS5.6b): the host's side of shared"] [4 1 "// memory. A run's main agent and the agents $262.agent.start makes form one cluster (rt's Cluster: made by the main agent"] [5 1 "// when it first needs one, its wall limit rt's DefaultWallLimit), each agent a goroutine of the cluster's with an agent, a"] [6 1 "// realm and a unit cache of its own ([[CanBlock]] true for every one: jsi's host can block, JSS39 (a)); what crosses"] [7 1 "// between them is the Shared Data Block of a broadcast SharedArrayBuffer (a new SharedArrayBuffer object in the"] [8 1 "// receiver's realm), Go strings (a started agent's source, a report) and numbers (a broadcast's Number, or a BigInt copied):"] [9 1 "// never an rt object or value of another agent's."] [10 1 "//"] [11 1 "// $262.agent, on the main agent's realms and on every started agent's:"] [12 1 "//"] [13 1 "//\tstart(source)          an agent started on a goroutine of its own: source (ToString) evaluated as a script of its new"] [14 1 "//\t                       realm, its job queue drained, then its event loop (rt's RunEvents) while it waits for anything:"] [15 1 "//\t                       a broadcast once receiveBroadcast registered a callback, an async waiter, a timer; undefined"] [16 1 "//\tbroadcast(sab[, num])  the block and the number (a Number, a BigInt; undefined absent) posted to every started agent"] [17 1 "//\t                       still running, which calls its receiveBroadcast callback with a SharedArrayBuffer of its own"] [18 1 "//\t                       over the block; it returns once every one has taken it (or has ended); a TypeError when sab is"] [19 1 "//\t                       not a SharedArrayBuffer"] [20 1 "//\treceiveBroadcast(f)    f registered as the agent's broadcast callback (its event loop then waits for broadcasts)"] [21 1 "//\treport(value)          ToString(value) queued for the main agent"] [22 1 "//\tgetReport()            the oldest report not yet taken, as a String, else null"] [23 1 "//\tsleep(ms)              the agent suspended for ToNumber(ms) milliseconds (rt's Sleep)"] [24 1 "//\tleaving()              undefined (the agent's end is its event loop's)"] [25 1 "//\tmonotonicNow()         the cluster's clock in milliseconds since it was made"] [26 1 "//"] [27 1 "// and the global setTimeout(callback, delay) on every realm: callback called with no arguments on the agent's event loop"] [28 1 "// once ToNumber(delay) milliseconds passed (an rt timer, which the loop waits for), a host's choice so atomicsHelper.js"] [29 1 "// does not define its own over Date.now (JS6's). A started agent's print discards its output."] [30 1 "//"] [31 1 "// A run's end (endShared): the cluster stopped (an agent waiting, sleeping or running aborts at its next wait, sleep or"] [32 1 "// 1024th step), the main agent's waiters and timers taken away, then the cluster's goroutines joined, at most agtJoin; one"] [33 1 "// that does not end then makes the run's line an abort and the process exit after it (the shard's runs that are left are"] [34 1 "// retried alone by bin/lib/jsi/check.bash)."] [48 1 "// agtJoin is how long a run's end waits for its stopped agents."] [51 1 "// agtCluster is the host's state of a cluster: its started agents and the reports."] [58 1 "// agtChild is a started agent: its rt agent and host (another goroutine reaches them only through the agent's Post) and"] [59 1 "// done, closed when its goroutine ends."] [66 1 "// agtHostMu guards the clusters' Host fields as they are made."] [69 1 "// agtOf is the host's state of the agent's cluster."] [80 1 "// agtBroadcast is a broadcast's message: the block and the number (nil: undefined; a float64 or a *big.Int, copied)."] [86 1 "// agtStart starts an agent of the cluster on the source."] [114 1 "// agtDeliver is a broadcast's message at the receiving agent (an event on its goroutine): its callback called with a new"] [115 1 "// SharedArrayBuffer over the block and the number."] [130 1 "// agtBroadcastAll posts the message to every started agent still running and waits until each took it or ended."] [154 1 "// agent262 is the realm's $262.agent object."] [240 1 "// defineSetTimeout defines the realm's global setTimeout."] [262 1 "// endShared is the run's end for shared memory: the main agent's cluster stopped and its part left (rt's EndShared), then"] [263 1 "// the cluster's goroutines joined; an agent still running after agtJoin is the run's failure and the process's end"] [264 1 "// (agtStuck: the caller's line printed first). Nothing when the run never used shared memory."] [274 1 "// agtStuck ends the process after a run whose agents did not stop (its line written)."] [283 1 "// endCaseShared is a selfcheck case's end for shared memory, as a run's (its agents stopped and joined)."] [291 1 "// agtCount is run-batch's --goroutines: the process's goroutines counted before the runs and after them (stderr)."] [294 1 "// agtGoroutines is the process's goroutine count."] [297 1 "// agtSettled is the goroutine count once it is at most want, or after 200 ms (a goroutine that has signalled its end may"] [298 1 "// not have returned yet)."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[107 46] [276 44] [301 12] [301 33]]} (go/file "agents.go" :imports [
+
+    ;; test262's agents (INTERPRETING.md at its pin, "$262.agent"; doc/js/SPEC.md §12; JS5.6b): the host's side of shared
+    ;; memory. A run's main agent and the agents $262.agent.start makes form one cluster (rt's Cluster: made by the main agent
+    ;; when it first needs one, its wall limit rt's DefaultWallLimit), each agent a goroutine of the cluster's with an agent, a
+    ;; realm and a unit cache of its own ([[CanBlock]] true for every one: jsi's host can block, JSS39 (a)); what crosses
+    ;; between them is the Shared Data Block of a broadcast SharedArrayBuffer (a new SharedArrayBuffer object in the
+    ;; receiver's realm), Go strings (a started agent's source, a report) and numbers (a broadcast's Number, or a BigInt copied):
+    ;; never an rt object or value of another agent's.
+    ;;
+    ;; $262.agent, on the main agent's realms and on every started agent's:
+    ;;
+    ;;	start(source)          an agent started on a goroutine of its own: source (ToString) evaluated as a script of its new
+    ;;	                       realm, its job queue drained, then its event loop (rt's RunEvents) while it waits for anything:
+    ;;	                       a broadcast once receiveBroadcast registered a callback, an async waiter, a timer; undefined
+    ;;	broadcast(sab[, num])  the block and the number (a Number, a BigInt; undefined absent) posted to every started agent
+    ;;	                       still running, which calls its receiveBroadcast callback with a SharedArrayBuffer of its own
+    ;;	                       over the block; it returns once every one has taken it (or has ended); a TypeError when sab is
+    ;;	                       not a SharedArrayBuffer
+    ;;	receiveBroadcast(f)    f registered as the agent's broadcast callback (its event loop then waits for broadcasts)
+    ;;	report(value)          ToString(value) queued for the main agent
+    ;;	getReport()            the oldest report not yet taken, as a String, else null
+    ;;	sleep(ms)              the agent suspended for ToNumber(ms) milliseconds (rt's Sleep)
+    ;;	leaving()              undefined (the agent's end is its event loop's)
+    ;;	monotonicNow()         the cluster's clock in milliseconds since it was made
+    ;;
+    ;; and the global setTimeout(callback, delay) on every realm: callback called with no arguments on the agent's event loop
+    ;; once ToNumber(delay) milliseconds passed (an rt timer, which the loop waits for), a host's choice so atomicsHelper.js
+    ;; does not define its own over Date.now (JS6's). A started agent's print discards its output.
+    ;;
+    ;; A run's end (endShared): the cluster stopped (an agent waiting, sleeping or running aborts at its next wait, sleep or
+    ;; 1024th step), the main agent's waiters and timers taken away, then the cluster's goroutines joined, at most agtJoin; one
+    ;; that does not end then makes the run's line an abort and the process exit after it (the shard's runs that are left are
+    ;; retried alone by bin/lib/jsi/check.bash).
+
+
+    ^{:go/apos {1 [37 2]} :go/pos {:lparen [36 8] :rparen [46 1] :tok-pos [36 1]}} [fmt "fmt"]
+    ^{:go/apos {1 [38 2]}} [io "io"]
+    ^{:go/apos {1 [39 2]}} [big "math/big"]
+    ^{:go/apos {1 [40 2]}} [os "os"]
+    ^{:go/apos {1 [41 2]}} [runtime "runtime"]
+    ^{:go/apos {1 [42 2]}} [sync "sync"]
+    ^{:go/apos {1 [43 2]}} [time "time"]
+
+    ^{:go/apos {1 [45 2]}} [rt "arbace/js/rt"]])
+
+
+
+^{:go/pos {:doc [48 1] :tok-pos [49 1]}} (go/const ^{:val 10000000000 :doc "agtJoin is how long a run's end waits for its stopped agents.\n" :go/pos {:name-pos [49 7]}} agtJoin ^{:go/apos {1 [49 17]} :go/pos {:op-pos [49 20]}} (* 10 ^{:go/pos {:dot [49 26] :name-pos [49 27] :x-pos [49 22]}} time/Second))
+
+
+^{:go/pos {:doc [51 1] :tok-pos [52 1]}} (go/type ^{:go/pos {:name-pos [52 6]}} agtCluster "agtCluster is the host's state of a cluster: its started agents and the reports.\n" ^{:go/pos {:lbrace [52 24] :rbrace [56 1] :struct [52 17]}} (struct
+    ^{:tag ^{:go/pos {:dot [53 14] :name-pos [53 15] :x-pos [53 10]}} sync/Mutex :go/pos {:name-pos [53 2]}} mu
+    ^{:tag ^{:go/pos {:lbrack [54 10]}} (slice ^{:go/pos {:star [54 12]}} (* ^{:go/pos {:name-pos [54 13]}} agtChild)) :go/pos {:name-pos [54 2]}} agents
+    ^{:tag ^{:go/pos {:lbrack [55 10]}} (slice ^{:go/pos {:name-pos [55 12]}} string) :go/pos {:name-pos [55 2]}} reports))
+
+
+
+
+^{:go/pos {:doc [58 1] :tok-pos [60 1]}} (go/type ^{:go/pos {:name-pos [60 6]}} agtChild "agtChild is a started agent: its rt agent and host (another goroutine reaches them only through the agent's Post) and\ndone, closed when its goroutine ends.\n" ^{:go/pos {:lbrace [60 22] :rbrace [64 1] :struct [60 15]}} (struct
+    ^{:tag ^{:go/pos {:star [61 7]}} (* ^{:go/pos {:dot [61 10] :name-pos [61 11] :x-pos [61 8]}} rt/Agent) :go/pos {:name-pos [61 2]}} ag
+    ^{:tag ^{:go/pos {:star [62 7]}} (* ^{:go/pos {:name-pos [62 8]}} host) :go/pos {:name-pos [62 2]}} h
+    ^{:tag ^{:go/pos {:begin [63 7]}} (chan ^{:go/pos {:lbrace [63 18] :rbrace [63 19] :struct [63 12]}} (struct)) :go/pos {:name-pos [63 2]}} done))
+
+
+
+^{:go/pos {:doc [66 1] :tok-pos [67 1]}} (go/var ^{:tag ^{:go/pos {:dot [67 19] :name-pos [67 20] :x-pos [67 15]}} sync/Mutex :doc "agtHostMu guards the clusters' Host fields as they are made.\n" :go/pos {:name-pos [67 5]}} agtHostMu)
+
+
+^{:go/pos {:doc [69 1] :func [70 1] :lbrace [70 38] :rbrace [78 1] :return [77 2]}} (go/func ^{:go/pos {:name-pos [70 6]}} agtOf "agtOf is the host's state of the agent's cluster.\n" ^{:tag ^{:go/pos {:star [70 26]}} (* ^{:go/pos {:name-pos [70 27]}} agtCluster) :go/pos {:closing [70 24] :opening [70 11]}} [^{:tag ^{:go/pos {:star [70 15]}} (* ^{:go/pos {:dot [70 18] :name-pos [70 19] :x-pos [70 16]}} rt/Agent) :go/pos {:name-pos [70 12]}} ag]
+  (let [^{:go/pos {:name-pos [71 2] :tok-pos [71 4]}} c ^{:go/pos {:dot [71 9] :lparen [71 22] :name-pos [71 10] :rparen [71 23]}} (.AgentCluster ^{:go/pos {:name-pos [71 7]}} ag)]
+    ^{:go/pos {:dot [72 11] :lparen [72 16] :name-pos [72 12] :rparen [72 17]}} (.Lock ^{:go/pos {:name-pos [72 2]}} agtHostMu)
+    ^{:go/pos {:defer [73 2]}} (defer ^{:go/pos {:dot [73 17] :lparen [73 24] :name-pos [73 18] :rparen [73 25]}} (.Unlock ^{:go/pos {:name-pos [73 8]}} agtHostMu))
+    ^{:go/pos {:if [74 2] :lbrace [74 19] :rbrace [76 2]}} (when ^{:go/apos {2 [74 15]} :go/pos {:op-pos [74 12]}} (== ^{:go/pos {:dot [74 6] :name-pos [74 7]}} (.-Host ^{:go/pos {:name-pos [74 5]}} c) nil)
+      ^{:go/pos {:tok-pos [75 10]}} (set! ^{:go/pos {:dot [75 4] :name-pos [75 5]}} (.-Host ^{:go/pos {:name-pos [75 3]}} c) ^{:go/pos {:op-pos [75 12]}} (addr ^{:go/pos {:lbrace [75 23] :rbrace [75 24]}} (lit ^{:go/pos {:name-pos [75 13]}} agtCluster))))
+
+    ^{:go/pos {:dot [77 15] :lparen [77 16] :rparen [77 28]}} (assert ^{:go/pos {:star [77 17]}} (* ^{:go/pos {:name-pos [77 18]}} agtCluster) ^{:go/pos {:dot [77 10] :name-pos [77 11]}} (.-Host ^{:go/pos {:name-pos [77 9]}} c))))
+
+
+
+^{:go/pos {:doc [80 1] :tok-pos [81 1]}} (go/type ^{:go/pos {:name-pos [81 6]}} agtBroadcast "agtBroadcast is a broadcast's message: the block and the number (nil: undefined; a float64 or a *big.Int, copied).\n" ^{:go/pos {:lbrace [81 26] :rbrace [84 1] :struct [81 19]}} (struct
+    ^{:tag ^{:go/pos {:star [82 6]}} (* ^{:go/pos {:dot [82 9] :name-pos [82 10] :x-pos [82 7]}} rt/SharedBlock) :go/pos {:name-pos [82 2]}} blk
+    ^{:tag ^{:go/pos {:name-pos [83 6]}} any :go/pos {:name-pos [83 2]}} num))
+
+
+
+^{:go/pos {:doc [86 1] :func [87 1] :lbrace [87 45] :rbrace [112 1]}} (go/func ^{:go/pos {:name-pos [87 6]}} agtStart "agtStart starts an agent of the cluster on the source.\n" ^{:go/pos {:closing [87 43] :opening [87 14]}} [^{:tag ^{:go/pos {:star [87 22]}} (* ^{:go/pos {:dot [87 25] :name-pos [87 26] :x-pos [87 23]}} rt/Agent) :go/pos {:name-pos [87 15]}} parent ^{:tag ^{:go/pos {:name-pos [87 37]}} string :go/pos {:name-pos [87 33]}} src]
+  (let [^{:go/pos {:name-pos [88 2] :tok-pos [88 5]}} hc ^{:go/pos {:lparen [88 13] :rparen [88 20]}} (^{:go/pos {:name-pos [88 8]}} agtOf ^{:go/pos {:name-pos [88 14]}} parent)
+      ^{:go/pos {:name-pos [89 2] :tok-pos [89 4]}} c ^{:go/pos {:dot [89 13] :lparen [89 26] :name-pos [89 14] :rparen [89 27]}} (.AgentCluster ^{:go/pos {:name-pos [89 7]}} parent)
+      ^{:go/pos {:name-pos [90 2] :tok-pos [90 5]}} ag ^{:go/pos {:lparen [90 16] :rparen [90 17]}} (^{:go/pos {:name-pos [90 8]}} newAgent)]
+    ^{:go/apos {3 [91 20]} :go/pos {:dot [91 4] :lparen [91 16] :name-pos [91 5] :rparen [91 24]}} (.JoinCluster ^{:go/pos {:name-pos [91 2]}} ag ^{:go/pos {:name-pos [91 17]}} c true)
+    (let [^{:go/pos {:name-pos [92 2] :tok-pos [92 5]}} ch ^{:go/pos {:op-pos [92 8]}} (addr ^{:go/acolon {2 [92 20] 4 [92 30]} :go/apos {2 [92 18] 4 [92 26]} :go/pos {:lbrace [92 17] :rbrace [92 51]}} (lit ^{:go/pos {:name-pos [92 9]}} agtChild :ag ^{:go/pos {:name-pos [92 22]}} ag :done ^{:go/pos {:lparen [92 36] :rparen [92 50]}} (^{:go/pos {:name-pos [92 32]}} make ^{:go/pos {:begin [92 37]}} (chan ^{:go/pos {:lbrace [92 48] :rbrace [92 49] :struct [92 42]}} (struct)))))
+        ^{:go/pos {:name-pos [93 2] :tok-pos [93 4]}} h ^{:go/pos {:op-pos [93 7]}} (addr ^{:go/acolon {2 [93 16] 4 [93 35] 6 [93 59]} :go/apos {2 [93 13] 4 [93 30] 6 [93 54]} :go/pos {:lbrace [93 12] :rbrace [93 63]}} (lit ^{:go/pos {:name-pos [93 8]}} host :out ^{:go/pos {:dot [93 20] :name-pos [93 21] :x-pos [93 18]}} io/Discard :cache ^{:go/pos {:op-pos [93 37]}} (addr ^{:go/pos {:lbrace [93 50] :rbrace [93 51]}} (lit ^{:go/pos {:dot [93 40] :name-pos [93 41] :x-pos [93 38]}} rt/UnitCache)) :child ^{:go/pos {:name-pos [93 61]}} ch))]
+      ^{:go/pos {:tok-pos [94 7]}} (set! ^{:go/pos {:dot [94 4] :name-pos [94 5]}} (.-h ^{:go/pos {:name-pos [94 2]}} ch) ^{:go/pos {:name-pos [94 9]}} h)
+      ^{:go/pos {:dot [95 7] :lparen [95 12] :name-pos [95 8] :rparen [95 13]}} (.Lock ^{:go/pos {:dot [95 4] :name-pos [95 5]}} (.-mu ^{:go/pos {:name-pos [95 2]}} hc))
+      ^{:go/pos {:tok-pos [96 12]}} (set! ^{:go/pos {:dot [96 4] :name-pos [96 5]}} (.-agents ^{:go/pos {:name-pos [96 2]}} hc) ^{:go/pos {:lparen [96 20] :rparen [96 34]}} (^{:go/pos {:name-pos [96 14]}} append ^{:go/pos {:dot [96 23] :name-pos [96 24]}} (.-agents ^{:go/pos {:name-pos [96 21]}} hc) ^{:go/pos {:name-pos [96 32]}} ch))
+      ^{:go/pos {:dot [97 7] :lparen [97 14] :name-pos [97 8] :rparen [97 15]}} (.Unlock ^{:go/pos {:dot [97 4] :name-pos [97 5]}} (.-mu ^{:go/pos {:name-pos [97 2]}} hc))
+      ^{:go/pos {:dot [98 3] :lparen [98 6] :name-pos [98 4] :rparen [111 3]}} (.Go ^{:go/pos {:name-pos [98 2]}} c ^{:go/pos {:func [98 7] :lbrace [98 14] :rbrace [111 2]}} (fn ^{:go/pos {:closing [98 12] :opening [98 11]}} []
+          ^{:go/pos {:defer [99 3]}} (defer ^{:go/pos {:lparen [99 14] :rparen [99 22]}} (^{:go/pos {:name-pos [99 9]}} close ^{:go/pos {:dot [99 17] :name-pos [99 18]}} (.-done ^{:go/pos {:name-pos [99 15]}} ch)))
+          ^{:go/pos {:tok-pos [100 14]}} (set! ^{:go/pos {:dot [100 7] :name-pos [100 8]}} (.-Units ^{:go/pos {:dot [100 5] :name-pos [100 6]}} (.-M ^{:go/pos {:name-pos [100 3]}} ag)) ^{:go/pos {:dot [100 17] :name-pos [100 18]}} (.-cache ^{:go/pos {:name-pos [100 16]}} h))
+          ^{:go/pos {:defer [101 3]}} (defer ^{:go/pos {:lparen [105 4] :rparen [105 5]}} (^{:go/pos {:func [101 9] :lbrace [101 16] :rbrace [105 3]}} (fn ^{:go/pos {:closing [101 14] :opening [101 13]}} []
+                ^{:go/pos {:dot [102 6] :lparen [102 19] :name-pos [102 7] :rparen [102 20]}} (.LeaveCluster ^{:go/pos {:name-pos [102 4]}} ag)
+                ^{:go/pos {:dot [103 6] :lparen [103 24] :name-pos [103 7] :rparen [103 25]}} (.ReleaseCoroutines ^{:go/pos {:name-pos [103 4]}} ag)
+                ^{:go/pos {:dot [104 6] :lparen [104 15] :name-pos [104 7] :rparen [104 16]}} (.DropJobs ^{:go/pos {:name-pos [104 4]}} ag))))
+
+          ^{:go/pos {:dot [106 4] :lparen [106 10] :name-pos [106 5] :rparen [106 13]}} (.realm ^{:go/pos {:name-pos [106 3]}} h ^{:go/pos {:name-pos [106 11]}} ag)
+          ^{:go/pos {:if [107 3] :lbrace [107 58] :rbrace [109 3]}} (when [^{:go/pos {:name-pos [107 6] :tok-pos [107 10]}} out ^{:go/apos {4 [107 33] 5 [107 40]} :go/pos {:dot [107 14] :lparen [107 23] :name-pos [107 15] :rparen [107 45]}} (.evalFile ^{:go/pos {:name-pos [107 13]}} h ^{:go/pos {:name-pos [107 24]}} ag ^{:go/pos {:name-pos [107 28]}} src false false)] ^{:go/apos {2 [107 55]} :go/pos {:op-pos [107 52]}} (!= ^{:go/pos {:name-pos [107 48]}} out "")
+            ^{:go/pos {:return [108 4]}} (return))
+
+          ^{:go/apos {2 [110 16]} :go/pos {:dot [110 5] :lparen [110 15] :name-pos [110 6] :rparen [110 19]}} (.RunEvents ^{:go/pos {:name-pos [110 3]}} ag nil))))))
+
+
+
+
+
+^{:go/pos {:doc [114 1] :func [116 1] :lbrace [116 57] :rbrace [128 1]}} (go/method ^{:go/pos {:name-pos [116 16]}} agtDeliver "agtDeliver is a broadcast's message at the receiving agent (an event on its goroutine): its callback called with a new\nSharedArrayBuffer over the block and the number.\n" ^{:go/pos {:closing [116 55] :opening [116 26] :recv-closing [116 14] :recv-opening [116 6]}} [^{:tag ^{:go/pos {:star [116 9]}} (* ^{:go/pos {:name-pos [116 10]}} host) :go/pos {:name-pos [116 7]}} h ^{:tag ^{:go/pos {:star [116 30]}} (* ^{:go/pos {:dot [116 33] :name-pos [116 34] :x-pos [116 31]}} rt/Agent) :go/pos {:name-pos [116 27]}} ag ^{:tag ^{:go/pos {:name-pos [116 43]}} agtBroadcast :go/pos {:name-pos [116 41]}} m]
+  ^{:go/pos {:if [117 2] :lbrace [117 23] :rbrace [119 2]}} (when ^{:go/apos {2 [117 19]} :go/pos {:op-pos [117 16]}} (== ^{:go/pos {:dot [117 6] :name-pos [117 7]}} (.-callback ^{:go/pos {:name-pos [117 5]}} h) nil)
+    ^{:go/pos {:return [118 3]}} (return))
+
+  (let [^{:tag ^{:go/pos {:dot [120 12] :name-pos [120 13] :x-pos [120 10]}} rt/Value :go/pos {:name-pos [120 6] :tok-pos [120 2]}} num ^{:go/pos {:lbrace [120 33] :rbrace [120 34]}} (lit ^{:go/pos {:dot [120 23] :name-pos [120 24] :x-pos [120 21]}} rt/Undefined)]
+    ^{:go/pos {:guard-dot [121 19] :guard-lparen [121 20] :guard-rparen [121 25] :guard-tok [121 11] :lbrace [121 27] :rbrace [126 2] :switch [121 2]}} (type-switch [^{:go/pos {:name-pos [121 9]}} x ^{:go/pos {:dot [121 15] :name-pos [121 16]}} (.-num ^{:go/pos {:name-pos [121 14]}} m)]
+      ^{:go/pos {:case [122 2] :colon [122 14]}} (case [^{:go/pos {:name-pos [122 7]}} float64]
+        ^{:go/pos {:tok-pos [123 7]}} (set! ^{:go/pos {:name-pos [123 3]}} num ^{:go/pos {:name-pos [123 9]}} x))
+      ^{:go/pos {:case [124 2] :colon [124 15]}} (case [^{:go/pos {:star [124 7]}} (* ^{:go/pos {:dot [124 11] :name-pos [124 12] :x-pos [124 8]}} big/Int)]
+        ^{:go/pos {:tok-pos [125 7]}} (set! ^{:go/pos {:name-pos [125 3]}} num ^{:go/pos {:lparen [125 21] :rparen [125 23]}} (^{:go/pos {:dot [125 11] :name-pos [125 12] :x-pos [125 9]}} rt/NewBigInt ^{:go/pos {:name-pos [125 22]}} x))))
+
+    ^{:go/pos {:lparen [127 9] :rparen [127 93]}} (^{:go/pos {:dot [127 4] :name-pos [127 5] :x-pos [127 2]}} rt/Call ^{:go/pos {:name-pos [127 10]}} ag ^{:go/pos {:dot [127 15] :name-pos [127 16]}} (.-callback ^{:go/pos {:name-pos [127 14]}} h) ^{:go/pos {:lbrace [127 38] :rbrace [127 39]}} (lit ^{:go/pos {:dot [127 28] :name-pos [127 29] :x-pos [127 26]}} rt/Undefined) ^{:go/pos {:lbrace [127 52] :rbrace [127 92]}} (lit ^{:go/pos {:lbrack [127 42]}} (slice ^{:go/pos {:dot [127 46] :name-pos [127 47] :x-pos [127 44]}} rt/Value) ^{:go/pos {:lparen [127 76] :rparen [127 86]}} (^{:go/pos {:dot [127 55] :name-pos [127 56] :x-pos [127 53]}} rt/NewSharedArrayBuffer ^{:go/pos {:name-pos [127 77]}} ag ^{:go/pos {:dot [127 82] :name-pos [127 83]}} (.-blk ^{:go/pos {:name-pos [127 81]}} m)) ^{:go/pos {:name-pos [127 89]}} num))))
+
+
+
+^{:go/pos {:doc [130 1] :func [131 1] :lbrace [131 52] :rbrace [152 1]}} (go/func ^{:go/pos {:name-pos [131 6]}} agtBroadcastAll "agtBroadcastAll posts the message to every started agent still running and waits until each took it or ended.\n" ^{:go/pos {:closing [131 50] :opening [131 21]}} [^{:tag ^{:go/pos {:star [131 25]}} (* ^{:go/pos {:dot [131 28] :name-pos [131 29] :x-pos [131 26]}} rt/Agent) :go/pos {:name-pos [131 22]}} ag ^{:tag ^{:go/pos {:name-pos [131 38]}} agtBroadcast :go/pos {:name-pos [131 36]}} m]
+  (let [^{:go/pos {:name-pos [132 2] :tok-pos [132 5]}} hc ^{:go/pos {:lparen [132 13] :rparen [132 16]}} (^{:go/pos {:name-pos [132 8]}} agtOf ^{:go/pos {:name-pos [132 14]}} ag)
+      ^{:go/pos {:name-pos [133 2] :tok-pos [133 4]}} c ^{:go/pos {:dot [133 9] :lparen [133 22] :name-pos [133 10] :rparen [133 23]}} (.AgentCluster ^{:go/pos {:name-pos [133 7]}} ag)]
+    ^{:go/pos {:dot [134 7] :lparen [134 12] :name-pos [134 8] :rparen [134 13]}} (.Lock ^{:go/pos {:dot [134 4] :name-pos [134 5]}} (.-mu ^{:go/pos {:name-pos [134 2]}} hc))
+    (let [^{:go/pos {:name-pos [135 2] :tok-pos [135 9]}} agents ^{:go/pos {:ellipsis [135 46] :lparen [135 18] :rparen [135 49]}} (^{:go/pos {:name-pos [135 12]}} append ^{:go/apos {2 [135 31]} :go/pos {:lparen [135 30] :rparen [135 34]}} (conv ^{:go/pos {:lbrack [135 19]}} (slice ^{:go/pos {:star [135 21]}} (* ^{:go/pos {:name-pos [135 22]}} agtChild)) nil) (spread ^{:go/pos {:dot [135 39] :name-pos [135 40]}} (.-agents ^{:go/pos {:name-pos [135 37]}} hc)))]
+      ^{:go/pos {:dot [136 7] :lparen [136 14] :name-pos [136 8] :rparen [136 15]}} (.Unlock ^{:go/pos {:dot [136 4] :name-pos [136 5]}} (.-mu ^{:go/pos {:name-pos [136 2]}} hc))
+      ^{:go/pos {:for [137 2] :lbrace [137 28] :range [137 15] :rbrace [151 2] :tok-pos [137 12]}} (range [^{:go/pos {:name-pos [137 6]}} _ ^{:go/pos {:name-pos [137 9]}} ch ^{:go/pos {:name-pos [137 21]}} agents]
+        (let [^{:go/pos {:name-pos [138 3] :tok-pos [138 9]}} taken ^{:go/pos {:lparen [138 16] :rparen [138 30]}} (^{:go/pos {:name-pos [138 12]}} make ^{:go/pos {:begin [138 17]}} (chan ^{:go/pos {:lbrace [138 28] :rbrace [138 29] :struct [138 22]}} (struct)))
+            ^{:tag ^{:go/pos {:dot [139 16] :name-pos [139 17] :x-pos [139 12]}} sync/Once :go/pos {:name-pos [139 7] :tok-pos [139 3]}} once (zero ^{:go/pos {:dot [139 16] :name-pos [139 17] :x-pos [139 12]}} sync/Once)]
+          ^{:go/pos {:dot [140 8] :lparen [140 13] :name-pos [140 9] :rparen [143 4]}} (.Post ^{:go/pos {:dot [140 5] :name-pos [140 6]}} (.-ag ^{:go/pos {:name-pos [140 3]}} ch) ^{:go/pos {:func [140 14] :lbrace [140 32] :rbrace [143 3]}} (fn ^{:go/pos {:closing [140 30] :opening [140 18]}} [^{:tag ^{:go/pos {:star [140 21]}} (* ^{:go/pos {:dot [140 24] :name-pos [140 25] :x-pos [140 22]}} rt/Agent) :go/pos {:name-pos [140 19]}} a]
+              ^{:go/pos {:dot [141 8] :lparen [141 11] :name-pos [141 9] :rparen [141 35]}} (.Do ^{:go/pos {:name-pos [141 4]}} once ^{:go/pos {:func [141 12] :lbrace [141 19] :rbrace [141 34]}} (fn ^{:go/pos {:closing [141 17] :opening [141 16]}} [] ^{:go/pos {:lparen [141 26] :rparen [141 32]}} (^{:go/pos {:name-pos [141 21]}} close ^{:go/pos {:name-pos [141 27]}} taken)))
+              ^{:go/pos {:dot [142 8] :lparen [142 19] :name-pos [142 9] :rparen [142 24]}} (.agtDeliver ^{:go/pos {:dot [142 6] :name-pos [142 7]}} (.-h ^{:go/pos {:name-pos [142 4]}} ch) ^{:go/pos {:name-pos [142 20]}} a ^{:go/pos {:name-pos [142 23]}} m)))
+
+          ^{:go/pos {:lbrace [144 10] :rbrace [150 3] :select [144 3]}} (select
+            ^{:go/pos {:case [145 3] :colon [145 15]}} (case ^{:go/pos {:op-pos [145 8]}} (<! ^{:go/pos {:name-pos [145 10]}} taken))
+            ^{:go/pos {:case [146 3] :colon [146 17]}} (case ^{:go/pos {:op-pos [146 8]}} (<! ^{:go/pos {:dot [146 12] :name-pos [146 13]}} (.-done ^{:go/pos {:name-pos [146 10]}} ch)))
+            ^{:go/pos {:case [147 3] :colon [147 18]}} (case ^{:go/pos {:op-pos [147 8]}} (<! ^{:go/pos {:dot [147 11] :lparen [147 16] :name-pos [147 12] :rparen [147 17]}} (.Done ^{:go/pos {:name-pos [147 10]}} c))
+              (let [^{:go/pos {:tok-pos [148 11]}} (values ^{:go/pos {:name-pos [148 4]}} _ ^{:go/pos {:name-pos [148 7]}} why) ^{:go/pos {:dot [148 15] :lparen [148 23] :name-pos [148 16] :rparen [148 24]}} (.Stopped ^{:go/pos {:name-pos [148 14]}} c)]
+                ^{:go/pos {:lparen [149 9] :rparen [149 32]}} (^{:go/pos {:name-pos [149 4]}} panic ^{:go/pos {:op-pos [149 10]}} (addr ^{:go/acolon {2 [149 26]} :go/apos {2 [149 20]} :go/pos {:lbrace [149 19] :rbrace [149 31]}} (lit ^{:go/pos {:dot [149 13] :name-pos [149 14] :x-pos [149 11]}} rt/Abort :Reason ^{:go/pos {:name-pos [149 28]}} why)))))))))))
+
+
+
+
+
+^{:go/pos {:doc [154 1] :func [155 1] :lbrace [155 62] :rbrace [238 1] :return [237 2]}} (go/method ^{:go/pos {:name-pos [155 16]}} agent262 "agent262 is the realm's $262.agent object.\n" ^{:tag ^{:go/pos {:dot [155 54] :name-pos [155 55] :x-pos [155 52]}} rt/Object :go/pos {:closing [155 50] :opening [155 24] :recv-closing [155 14] :recv-opening [155 6]}} [^{:tag ^{:go/pos {:star [155 9]}} (* ^{:go/pos {:name-pos [155 10]}} host) :go/pos {:name-pos [155 7]}} h ^{:tag ^{:go/pos {:star [155 28]}} (* ^{:go/pos {:dot [155 31] :name-pos [155 32] :x-pos [155 29]}} rt/Agent) :go/pos {:name-pos [155 25]}} ag ^{:tag ^{:go/pos {:star [155 41]}} (* ^{:go/pos {:dot [155 44] :name-pos [155 45] :x-pos [155 42]}} rt/Realm) :go/pos {:name-pos [155 39]}} r]
+  (let [^{:go/pos {:name-pos [156 2] :tok-pos [156 4]}} o ^{:go/pos {:lparen [156 30] :rparen [156 75]}} (^{:go/pos {:dot [156 9] :name-pos [156 10] :x-pos [156 7]}} rt/OrdinaryObjectCreate ^{:go/pos {:name-pos [156 31]}} ag ^{:go/pos {:dot [156 36] :lparen [156 46] :name-pos [156 37] :rparen [156 74]}} (.Intrinsic ^{:go/pos {:name-pos [156 35]}} r ^{:go/pos {:dot [156 49] :name-pos [156 50] :x-pos [156 47]}} rt/IntrinsicObjectPrototype))
+      ^{:go/pos {:name-pos [157 2] :tok-pos [157 5]}} fn ^{:go/pos {:func [157 8] :lbrace [157 56] :rbrace [159 2]}} (fn ^{:go/pos {:closing [157 54] :opening [157 12]}} [^{:tag ^{:go/pos {:name-pos [157 18]}} string :go/pos {:name-pos [157 13]}} name ^{:tag ^{:go/pos {:name-pos [157 33]}} int :go/pos {:name-pos [157 26]}} length ^{:tag ^{:go/pos {:dot [157 42] :name-pos [157 43] :x-pos [157 40]}} rt/BuiltinFunc :go/pos {:name-pos [157 38]}} f]
+        ^{:go/pos {:lparen [158 24] :rparen [158 122]}} (^{:go/pos {:dot [158 5] :name-pos [158 6] :x-pos [158 3]}} rt/CreateDataProperty ^{:go/pos {:name-pos [158 25]}} ag ^{:go/pos {:name-pos [158 29]}} o ^{:go/pos {:lparen [158 40] :rparen [158 45]}} (^{:go/pos {:dot [158 34] :name-pos [158 35] :x-pos [158 32]}} rt/KeyOf ^{:go/pos {:name-pos [158 41]}} name) ^{:go/apos {6 [158 111] 7 [158 116]} :go/pos {:lparen [158 72] :rparen [158 121]}} (^{:go/pos {:dot [158 50] :name-pos [158 51] :x-pos [158 48]}} rt/CreateBuiltinFunction ^{:go/pos {:name-pos [158 73]}} ag ^{:go/pos {:name-pos [158 77]}} r ^{:go/pos {:name-pos [158 80]}} f ^{:go/pos {:name-pos [158 83]}} length ^{:go/pos {:lparen [158 103] :rparen [158 108]}} (^{:go/pos {:dot [158 93] :name-pos [158 94] :x-pos [158 91]}} rt/NewString ^{:go/pos {:name-pos [158 104]}} name) nil false)))]
+
+    ^{:go/apos {2 [160 5] 3 [160 14]} :go/pos {:lparen [160 4] :rparen [167 3]}} (go/call ^{:go/pos {:name-pos [160 2]}} fn "start" 1 ^{:go/pos {:func [160 17] :lbrace [160 87] :rbrace [167 2] :return [166 3]}} (fn ^{:tag ^{:go/pos {:dot [160 80] :name-pos [160 81] :x-pos [160 78]}} rt/Value :go/pos {:closing [160 76] :opening [160 21]}} [^{:tag ^{:go/pos {:star [160 25]}} (* ^{:go/pos {:dot [160 28] :name-pos [160 29] :x-pos [160 26]}} rt/Agent) :go/pos {:name-pos [160 22]}} ag ^{:tag ^{:go/pos {:dot [160 40] :name-pos [160 41] :x-pos [160 38]}} rt/Value :go/pos {:name-pos [160 36]}} _ ^{:tag ^{:go/pos {:lbrack [160 53]}} (slice ^{:go/pos {:dot [160 57] :name-pos [160 58] :x-pos [160 55]}} rt/Value) :go/pos {:name-pos [160 48]}} args ^{:tag ^{:go/pos {:dot [160 69] :name-pos [160 70] :x-pos [160 67]}} rt/Object :go/pos {:name-pos [160 65]}} _]
+        (let [^{:go/pos {:name-pos [161 3] :tok-pos [161 5]}} s ^{:go/pos {:lparen [161 19] :rparen [161 39]}} (^{:go/pos {:dot [161 10] :name-pos [161 11] :x-pos [161 8]}} rt/ToString ^{:go/pos {:name-pos [161 20]}} ag ^{:go/apos {2 [161 37]} :go/pos {:lparen [161 30] :rparen [161 38]}} (^{:go/pos {:dot [161 26] :name-pos [161 27] :x-pos [161 24]}} rt/Arg ^{:go/pos {:name-pos [161 31]}} args 0))]
+          ^{:go/pos {:if [162 3] :lbrace [162 18] :rbrace [164 3]}} (when ^{:go/pos {:dot [162 8] :lparen [162 15] :name-pos [162 9] :rparen [162 16]}} (.Abrupt ^{:go/pos {:name-pos [162 6]}} ag)
+            ^{:go/apos {1 [163 11]} :go/pos {:return [163 4]}} (return nil))
+
+          ^{:go/pos {:lparen [165 11] :rparen [165 28]}} (^{:go/pos {:name-pos [165 3]}} agtStart ^{:go/pos {:name-pos [165 12]}} ag ^{:go/pos {:dot [165 17] :lparen [165 26] :name-pos [165 18] :rparen [165 27]}} (.GoString ^{:go/pos {:name-pos [165 16]}} s))
+          ^{:go/pos {:lbrace [166 22] :rbrace [166 23]}} (lit ^{:go/pos {:dot [166 12] :name-pos [166 13] :x-pos [166 10]}} rt/Undefined))))
+
+    ^{:go/apos {2 [168 5] 3 [168 18]} :go/pos {:lparen [168 4] :rparen [189 3]}} (go/call ^{:go/pos {:name-pos [168 2]}} fn "broadcast" 2 ^{:go/pos {:func [168 21] :lbrace [168 91] :rbrace [189 2] :return [188 3]}} (fn ^{:tag ^{:go/pos {:dot [168 84] :name-pos [168 85] :x-pos [168 82]}} rt/Value :go/pos {:closing [168 80] :opening [168 25]}} [^{:tag ^{:go/pos {:star [168 29]}} (* ^{:go/pos {:dot [168 32] :name-pos [168 33] :x-pos [168 30]}} rt/Agent) :go/pos {:name-pos [168 26]}} ag ^{:tag ^{:go/pos {:dot [168 44] :name-pos [168 45] :x-pos [168 42]}} rt/Value :go/pos {:name-pos [168 40]}} _ ^{:tag ^{:go/pos {:lbrack [168 57]}} (slice ^{:go/pos {:dot [168 61] :name-pos [168 62] :x-pos [168 59]}} rt/Value) :go/pos {:name-pos [168 52]}} args ^{:tag ^{:go/pos {:dot [168 73] :name-pos [168 74] :x-pos [168 71]}} rt/Object :go/pos {:name-pos [168 69]}} _]
+        (let [^{:go/pos {:tok-pos [169 9]}} (values ^{:go/pos {:name-pos [169 3]}} b ^{:go/pos {:name-pos [169 6]}} ok) ^{:go/pos {:dot [169 27] :lparen [169 28] :rparen [169 44]}} (assert ^{:go/pos {:star [169 29]}} (* ^{:go/pos {:dot [169 32] :name-pos [169 33] :x-pos [169 30]}} rt/ArrayBuffer) ^{:go/apos {2 [169 25]} :go/pos {:lparen [169 18] :rparen [169 26]}} (^{:go/pos {:dot [169 14] :name-pos [169 15] :x-pos [169 12]}} rt/Arg ^{:go/pos {:name-pos [169 19]}} args 0))]
+          ^{:go/pos {:if [170 3] :lbrace [170 30] :rbrace [172 3]}} (when ^{:go/pos {:op-pos [170 10]}} (or ^{:go/pos {:op-pos [170 6]}} (not ^{:go/pos {:name-pos [170 7]}} ok) ^{:go/apos {2 [170 26]} :go/pos {:op-pos [170 23]}} (== ^{:go/pos {:dot [170 14] :lparen [170 20] :name-pos [170 15] :rparen [170 21]}} (.Block ^{:go/pos {:name-pos [170 13]}} b) nil))
+            ^{:go/pos {:return [171 4]}} (return ^{:go/apos {3 [171 34]} :go/pos {:dot [171 13] :lparen [171 19] :name-pos [171 14] :rparen [171 97]}} (.Throw ^{:go/pos {:name-pos [171 11]}} ag ^{:go/pos {:dot [171 22] :name-pos [171 23] :x-pos [171 20]}} rt/TypeError "$262.agent.broadcast: the argument is not a SharedArrayBuffer")))
+
+          (let [^{:go/pos {:name-pos [173 3] :tok-pos [173 5]}} m ^{:go/acolon {2 [173 24]} :go/apos {2 [173 21]} :go/pos {:lbrace [173 20] :rbrace [173 35]}} (lit ^{:go/pos {:name-pos [173 8]}} agtBroadcast :blk ^{:go/pos {:dot [173 27] :lparen [173 33] :name-pos [173 28] :rparen [173 34]}} (.Block ^{:go/pos {:name-pos [173 26]}} b))]
+            ^{:go/pos {:guard-dot [174 30] :guard-lparen [174 31] :guard-rparen [174 36] :guard-tok [174 12] :lbrace [174 38] :rbrace [186 3] :switch [174 3]}} (type-switch [^{:go/pos {:name-pos [174 10]}} x ^{:go/apos {2 [174 28]} :go/pos {:lparen [174 21] :rparen [174 29]}} (^{:go/pos {:dot [174 17] :name-pos [174 18] :x-pos [174 15]}} rt/Arg ^{:go/pos {:name-pos [174 22]}} args 1)]
+              ^{:go/pos {:case [175 3] :colon [175 15]}} (case [^{:go/pos {:name-pos [175 8]}} float64]
+                ^{:go/pos {:tok-pos [176 10]}} (set! ^{:go/pos {:dot [176 5] :name-pos [176 6]}} (.-num ^{:go/pos {:name-pos [176 4]}} m) ^{:go/pos {:name-pos [176 12]}} x))
+              ^{:go/pos {:case [177 3] :colon [177 18]}} (case [^{:go/pos {:star [177 8]}} (* ^{:go/pos {:dot [177 11] :name-pos [177 12] :x-pos [177 9]}} rt/BigInt)]
+                ^{:go/pos {:tok-pos [178 10]}} (set! ^{:go/pos {:dot [178 5] :name-pos [178 6]}} (.-num ^{:go/pos {:name-pos [178 4]}} m) ^{:go/pos {:dot [178 24] :lparen [178 28] :name-pos [178 25] :rparen [178 36]}} (.Set ^{:go/pos {:lparen [178 15] :rparen [178 23]}} (^{:go/pos {:name-pos [178 12]}} new ^{:go/pos {:dot [178 19] :name-pos [178 20] :x-pos [178 16]}} big/Int) ^{:go/pos {:dot [178 30] :lparen [178 34] :name-pos [178 31] :rparen [178 35]}} (.Int ^{:go/pos {:name-pos [178 29]}} x))))
+              ^{:go/pos {:case [179 3] :colon [179 20]}} (case [^{:go/pos {:dot [179 10] :name-pos [179 11] :x-pos [179 8]}} rt/Undefined])
+              ^{:go/pos {:case [180 3] :colon [180 10]}} (default
+                (let [^{:go/pos {:name-pos [181 4] :tok-pos [181 6]}} n ^{:go/pos {:lparen [181 20] :rparen [181 26]}} (^{:go/pos {:dot [181 11] :name-pos [181 12] :x-pos [181 9]}} rt/ToNumber ^{:go/pos {:name-pos [181 21]}} ag ^{:go/pos {:name-pos [181 25]}} x)]
+                  ^{:go/pos {:if [182 4] :lbrace [182 19] :rbrace [184 4]}} (when ^{:go/pos {:dot [182 9] :lparen [182 16] :name-pos [182 10] :rparen [182 17]}} (.Abrupt ^{:go/pos {:name-pos [182 7]}} ag)
+                    ^{:go/apos {1 [183 12]} :go/pos {:return [183 5]}} (return nil))
+
+                  ^{:go/pos {:tok-pos [185 10]}} (set! ^{:go/pos {:dot [185 5] :name-pos [185 6]}} (.-num ^{:go/pos {:name-pos [185 4]}} m) ^{:go/pos {:name-pos [185 12]}} n))))
+
+            ^{:go/pos {:lparen [187 18] :rparen [187 24]}} (^{:go/pos {:name-pos [187 3]}} agtBroadcastAll ^{:go/pos {:name-pos [187 19]}} ag ^{:go/pos {:name-pos [187 23]}} m)
+            ^{:go/pos {:lbrace [188 22] :rbrace [188 23]}} (lit ^{:go/pos {:dot [188 12] :name-pos [188 13] :x-pos [188 10]}} rt/Undefined)))))
+
+    ^{:go/apos {2 [190 5] 3 [190 25]} :go/pos {:lparen [190 4] :rparen [200 3]}} (go/call ^{:go/pos {:name-pos [190 2]}} fn "receiveBroadcast" 1 ^{:go/pos {:func [190 28] :lbrace [190 98] :rbrace [200 2] :return [199 3]}} (fn ^{:tag ^{:go/pos {:dot [190 91] :name-pos [190 92] :x-pos [190 89]}} rt/Value :go/pos {:closing [190 87] :opening [190 32]}} [^{:tag ^{:go/pos {:star [190 36]}} (* ^{:go/pos {:dot [190 39] :name-pos [190 40] :x-pos [190 37]}} rt/Agent) :go/pos {:name-pos [190 33]}} ag ^{:tag ^{:go/pos {:dot [190 51] :name-pos [190 52] :x-pos [190 49]}} rt/Value :go/pos {:name-pos [190 47]}} _ ^{:tag ^{:go/pos {:lbrack [190 64]}} (slice ^{:go/pos {:dot [190 68] :name-pos [190 69] :x-pos [190 66]}} rt/Value) :go/pos {:name-pos [190 59]}} args ^{:tag ^{:go/pos {:dot [190 80] :name-pos [190 81] :x-pos [190 78]}} rt/Object :go/pos {:name-pos [190 76]}} _]
+        (let [^{:go/pos {:name-pos [191 3] :tok-pos [191 5]}} f ^{:go/apos {2 [191 21]} :go/pos {:lparen [191 14] :rparen [191 22]}} (^{:go/pos {:dot [191 10] :name-pos [191 11] :x-pos [191 8]}} rt/Arg ^{:go/pos {:name-pos [191 15]}} args 0)]
+          ^{:go/pos {:if [192 3] :lbrace [192 24] :rbrace [194 3]}} (when ^{:go/pos {:op-pos [192 6]}} (not ^{:go/pos {:lparen [192 20] :rparen [192 22]}} (^{:go/pos {:dot [192 9] :name-pos [192 10] :x-pos [192 7]}} rt/IsCallable ^{:go/pos {:name-pos [192 21]}} f))
+            ^{:go/pos {:return [193 4]}} (return ^{:go/apos {3 [193 34]} :go/pos {:dot [193 13] :lparen [193 19] :name-pos [193 14] :rparen [193 93]}} (.Throw ^{:go/pos {:name-pos [193 11]}} ag ^{:go/pos {:dot [193 22] :name-pos [193 23] :x-pos [193 20]}} rt/TypeError "$262.agent.receiveBroadcast: the argument is not callable")))
+
+          ^{:go/pos {:if [195 3] :lbrace [195 42] :rbrace [197 3]}} (when ^{:go/pos {:op-pos [195 21]}} (and ^{:go/apos {2 [195 17]} :go/pos {:op-pos [195 14]}} (!= ^{:go/pos {:dot [195 7] :name-pos [195 8]}} (.-child ^{:go/pos {:name-pos [195 6]}} h) nil) ^{:go/apos {2 [195 38]} :go/pos {:op-pos [195 35]}} (== ^{:go/pos {:dot [195 25] :name-pos [195 26]}} (.-callback ^{:go/pos {:name-pos [195 24]}} h) nil))
+            ^{:go/pos {:dot [196 6] :lparen [196 11] :name-pos [196 7] :rparen [196 12]}} (.Hold ^{:go/pos {:name-pos [196 4]}} ag))
+
+          ^{:go/pos {:tok-pos [198 14]}} (set! ^{:go/pos {:dot [198 4] :name-pos [198 5]}} (.-callback ^{:go/pos {:name-pos [198 3]}} h) ^{:go/pos {:name-pos [198 16]}} f)
+          ^{:go/pos {:lbrace [199 22] :rbrace [199 23]}} (lit ^{:go/pos {:dot [199 12] :name-pos [199 13] :x-pos [199 10]}} rt/Undefined))))
+
+    ^{:go/apos {2 [201 5] 3 [201 15]} :go/pos {:lparen [201 4] :rparen [211 3]}} (go/call ^{:go/pos {:name-pos [201 2]}} fn "report" 1 ^{:go/pos {:func [201 18] :lbrace [201 88] :rbrace [211 2] :return [210 3]}} (fn ^{:tag ^{:go/pos {:dot [201 81] :name-pos [201 82] :x-pos [201 79]}} rt/Value :go/pos {:closing [201 77] :opening [201 22]}} [^{:tag ^{:go/pos {:star [201 26]}} (* ^{:go/pos {:dot [201 29] :name-pos [201 30] :x-pos [201 27]}} rt/Agent) :go/pos {:name-pos [201 23]}} ag ^{:tag ^{:go/pos {:dot [201 41] :name-pos [201 42] :x-pos [201 39]}} rt/Value :go/pos {:name-pos [201 37]}} _ ^{:tag ^{:go/pos {:lbrack [201 54]}} (slice ^{:go/pos {:dot [201 58] :name-pos [201 59] :x-pos [201 56]}} rt/Value) :go/pos {:name-pos [201 49]}} args ^{:tag ^{:go/pos {:dot [201 70] :name-pos [201 71] :x-pos [201 68]}} rt/Object :go/pos {:name-pos [201 66]}} _]
+        (let [^{:go/pos {:name-pos [202 3] :tok-pos [202 5]}} s ^{:go/pos {:lparen [202 19] :rparen [202 39]}} (^{:go/pos {:dot [202 10] :name-pos [202 11] :x-pos [202 8]}} rt/ToString ^{:go/pos {:name-pos [202 20]}} ag ^{:go/apos {2 [202 37]} :go/pos {:lparen [202 30] :rparen [202 38]}} (^{:go/pos {:dot [202 26] :name-pos [202 27] :x-pos [202 24]}} rt/Arg ^{:go/pos {:name-pos [202 31]}} args 0))]
+          ^{:go/pos {:if [203 3] :lbrace [203 18] :rbrace [205 3]}} (when ^{:go/pos {:dot [203 8] :lparen [203 15] :name-pos [203 9] :rparen [203 16]}} (.Abrupt ^{:go/pos {:name-pos [203 6]}} ag)
+            ^{:go/apos {1 [204 11]} :go/pos {:return [204 4]}} (return nil))
+
+          (let [^{:go/pos {:name-pos [206 3] :tok-pos [206 6]}} hc ^{:go/pos {:lparen [206 14] :rparen [206 17]}} (^{:go/pos {:name-pos [206 9]}} agtOf ^{:go/pos {:name-pos [206 15]}} ag)]
+            ^{:go/pos {:dot [207 8] :lparen [207 13] :name-pos [207 9] :rparen [207 14]}} (.Lock ^{:go/pos {:dot [207 5] :name-pos [207 6]}} (.-mu ^{:go/pos {:name-pos [207 3]}} hc))
+            ^{:go/pos {:tok-pos [208 14]}} (set! ^{:go/pos {:dot [208 5] :name-pos [208 6]}} (.-reports ^{:go/pos {:name-pos [208 3]}} hc) ^{:go/pos {:lparen [208 22] :rparen [208 47]}} (^{:go/pos {:name-pos [208 16]}} append ^{:go/pos {:dot [208 25] :name-pos [208 26]}} (.-reports ^{:go/pos {:name-pos [208 23]}} hc) ^{:go/pos {:dot [208 36] :lparen [208 45] :name-pos [208 37] :rparen [208 46]}} (.GoString ^{:go/pos {:name-pos [208 35]}} s)))
+            ^{:go/pos {:dot [209 8] :lparen [209 15] :name-pos [209 9] :rparen [209 16]}} (.Unlock ^{:go/pos {:dot [209 5] :name-pos [209 6]}} (.-mu ^{:go/pos {:name-pos [209 3]}} hc))
+            ^{:go/pos {:lbrace [210 22] :rbrace [210 23]}} (lit ^{:go/pos {:dot [210 12] :name-pos [210 13] :x-pos [210 10]}} rt/Undefined)))))
+
+    ^{:go/apos {2 [212 5] 3 [212 18]} :go/pos {:lparen [212 4] :rparen [222 3]}} (go/call ^{:go/pos {:name-pos [212 2]}} fn "getReport" 0 ^{:go/pos {:func [212 21] :lbrace [212 88] :rbrace [222 2] :return [221 3]}} (fn ^{:tag ^{:go/pos {:dot [212 81] :name-pos [212 82] :x-pos [212 79]}} rt/Value :go/pos {:closing [212 77] :opening [212 25]}} [^{:tag ^{:go/pos {:star [212 29]}} (* ^{:go/pos {:dot [212 32] :name-pos [212 33] :x-pos [212 30]}} rt/Agent) :go/pos {:name-pos [212 26]}} ag ^{:tag ^{:go/pos {:dot [212 44] :name-pos [212 45] :x-pos [212 42]}} rt/Value :go/pos {:name-pos [212 40]}} _ ^{:tag ^{:go/pos {:lbrack [212 54]}} (slice ^{:go/pos {:dot [212 58] :name-pos [212 59] :x-pos [212 56]}} rt/Value) :go/pos {:name-pos [212 52]}} _ ^{:tag ^{:go/pos {:dot [212 70] :name-pos [212 71] :x-pos [212 68]}} rt/Object :go/pos {:name-pos [212 66]}} _]
+        (let [^{:go/pos {:name-pos [213 3] :tok-pos [213 6]}} hc ^{:go/pos {:lparen [213 14] :rparen [213 17]}} (^{:go/pos {:name-pos [213 9]}} agtOf ^{:go/pos {:name-pos [213 15]}} ag)]
+          ^{:go/pos {:dot [214 8] :lparen [214 13] :name-pos [214 9] :rparen [214 14]}} (.Lock ^{:go/pos {:dot [214 5] :name-pos [214 6]}} (.-mu ^{:go/pos {:name-pos [214 3]}} hc))
+          ^{:go/pos {:defer [215 3]}} (defer ^{:go/pos {:dot [215 14] :lparen [215 21] :name-pos [215 15] :rparen [215 22]}} (.Unlock ^{:go/pos {:dot [215 11] :name-pos [215 12]}} (.-mu ^{:go/pos {:name-pos [215 9]}} hc)))
+          ^{:go/pos {:if [216 3] :lbrace [216 27] :rbrace [218 3]}} (when ^{:go/apos {2 [216 25]} :go/pos {:op-pos [216 22]}} (== ^{:go/pos {:lparen [216 9] :rparen [216 20]}} (^{:go/pos {:name-pos [216 6]}} len ^{:go/pos {:dot [216 12] :name-pos [216 13]}} (.-reports ^{:go/pos {:name-pos [216 10]}} hc)) 0)
+            ^{:go/pos {:return [217 4]}} (return ^{:go/pos {:lbrace [217 18] :rbrace [217 19]}} (lit ^{:go/pos {:dot [217 13] :name-pos [217 14] :x-pos [217 11]}} rt/Null)))
+
+          (let [^{:go/pos {:name-pos [219 3] :tok-pos [219 5]}} s ^{:go/apos {2 [219 19]} :go/pos {:lbrack [219 18] :rbrack [219 20]}} (aget ^{:go/pos {:dot [219 10] :name-pos [219 11]}} (.-reports ^{:go/pos {:name-pos [219 8]}} hc) 0)]
+            ^{:go/pos {:tok-pos [220 14]}} (set! ^{:go/pos {:dot [220 5] :name-pos [220 6]}} (.-reports ^{:go/pos {:name-pos [220 3]}} hc) ^{:go/apos {2 [220 27]} :go/pos {:lbrack [220 26] :rbrack [220 29]}} (subslice ^{:go/pos {:dot [220 18] :name-pos [220 19]}} (.-reports ^{:go/pos {:name-pos [220 16]}} hc) 1))
+            ^{:go/pos {:lparen [221 22] :rparen [221 24]}} (^{:go/pos {:dot [221 12] :name-pos [221 13] :x-pos [221 10]}} rt/NewString ^{:go/pos {:name-pos [221 23]}} s)))))
+
+    ^{:go/apos {2 [223 5] 3 [223 14]} :go/pos {:lparen [223 4] :rparen [230 3]}} (go/call ^{:go/pos {:name-pos [223 2]}} fn "sleep" 1 ^{:go/pos {:func [223 17] :lbrace [223 87] :rbrace [230 2] :return [229 3]}} (fn ^{:tag ^{:go/pos {:dot [223 80] :name-pos [223 81] :x-pos [223 78]}} rt/Value :go/pos {:closing [223 76] :opening [223 21]}} [^{:tag ^{:go/pos {:star [223 25]}} (* ^{:go/pos {:dot [223 28] :name-pos [223 29] :x-pos [223 26]}} rt/Agent) :go/pos {:name-pos [223 22]}} ag ^{:tag ^{:go/pos {:dot [223 40] :name-pos [223 41] :x-pos [223 38]}} rt/Value :go/pos {:name-pos [223 36]}} _ ^{:tag ^{:go/pos {:lbrack [223 53]}} (slice ^{:go/pos {:dot [223 57] :name-pos [223 58] :x-pos [223 55]}} rt/Value) :go/pos {:name-pos [223 48]}} args ^{:tag ^{:go/pos {:dot [223 69] :name-pos [223 70] :x-pos [223 67]}} rt/Object :go/pos {:name-pos [223 65]}} _]
+        (let [^{:go/pos {:name-pos [224 3] :tok-pos [224 6]}} ms ^{:go/pos {:lparen [224 20] :rparen [224 40]}} (^{:go/pos {:dot [224 11] :name-pos [224 12] :x-pos [224 9]}} rt/ToNumber ^{:go/pos {:name-pos [224 21]}} ag ^{:go/apos {2 [224 38]} :go/pos {:lparen [224 31] :rparen [224 39]}} (^{:go/pos {:dot [224 27] :name-pos [224 28] :x-pos [224 25]}} rt/Arg ^{:go/pos {:name-pos [224 32]}} args 0))]
+          ^{:go/pos {:if [225 3] :lbrace [225 18] :rbrace [227 3]}} (when ^{:go/pos {:dot [225 8] :lparen [225 15] :name-pos [225 9] :rparen [225 16]}} (.Abrupt ^{:go/pos {:name-pos [225 6]}} ag)
+            ^{:go/apos {1 [226 11]} :go/pos {:return [226 4]}} (return nil))
+
+          ^{:go/pos {:dot [228 5] :lparen [228 11] :name-pos [228 6] :rparen [228 14]}} (.Sleep ^{:go/pos {:name-pos [228 3]}} ag ^{:go/pos {:name-pos [228 12]}} ms)
+          ^{:go/pos {:lbrace [229 22] :rbrace [229 23]}} (lit ^{:go/pos {:dot [229 12] :name-pos [229 13] :x-pos [229 10]}} rt/Undefined))))
+
+    ^{:go/apos {2 [231 5] 3 [231 16]} :go/pos {:lparen [231 4] :rparen [233 3]}} (go/call ^{:go/pos {:name-pos [231 2]}} fn "leaving" 0 ^{:go/pos {:func [231 19] :lbrace [231 86] :rbrace [233 2] :return [232 3]}} (fn ^{:tag ^{:go/pos {:dot [231 79] :name-pos [231 80] :x-pos [231 77]}} rt/Value :go/pos {:closing [231 75] :opening [231 23]}} [^{:tag ^{:go/pos {:star [231 27]}} (* ^{:go/pos {:dot [231 30] :name-pos [231 31] :x-pos [231 28]}} rt/Agent) :go/pos {:name-pos [231 24]}} ag ^{:tag ^{:go/pos {:dot [231 42] :name-pos [231 43] :x-pos [231 40]}} rt/Value :go/pos {:name-pos [231 38]}} _ ^{:tag ^{:go/pos {:lbrack [231 52]}} (slice ^{:go/pos {:dot [231 56] :name-pos [231 57] :x-pos [231 54]}} rt/Value) :go/pos {:name-pos [231 50]}} _ ^{:tag ^{:go/pos {:dot [231 68] :name-pos [231 69] :x-pos [231 66]}} rt/Object :go/pos {:name-pos [231 64]}} _]
+        ^{:go/pos {:lbrace [232 22] :rbrace [232 23]}} (lit ^{:go/pos {:dot [232 12] :name-pos [232 13] :x-pos [232 10]}} rt/Undefined)))
+
+    ^{:go/apos {2 [234 5] 3 [234 21]} :go/pos {:lparen [234 4] :rparen [236 3]}} (go/call ^{:go/pos {:name-pos [234 2]}} fn "monotonicNow" 0 ^{:go/pos {:func [234 24] :lbrace [234 91] :rbrace [236 2] :return [235 3]}} (fn ^{:tag ^{:go/pos {:dot [234 84] :name-pos [234 85] :x-pos [234 82]}} rt/Value :go/pos {:closing [234 80] :opening [234 28]}} [^{:tag ^{:go/pos {:star [234 32]}} (* ^{:go/pos {:dot [234 35] :name-pos [234 36] :x-pos [234 33]}} rt/Agent) :go/pos {:name-pos [234 29]}} ag ^{:tag ^{:go/pos {:dot [234 47] :name-pos [234 48] :x-pos [234 45]}} rt/Value :go/pos {:name-pos [234 43]}} _ ^{:tag ^{:go/pos {:lbrack [234 57]}} (slice ^{:go/pos {:dot [234 61] :name-pos [234 62] :x-pos [234 59]}} rt/Value) :go/pos {:name-pos [234 55]}} _ ^{:tag ^{:go/pos {:dot [234 73] :name-pos [234 74] :x-pos [234 71]}} rt/Object :go/pos {:name-pos [234 69]}} _]
+        ^{:go/pos {:dot [235 27] :lparen [235 31] :name-pos [235 28] :rparen [235 32]}} (.Now ^{:go/pos {:dot [235 12] :lparen [235 25] :name-pos [235 13] :rparen [235 26]}} (.AgentCluster ^{:go/pos {:name-pos [235 10]}} ag))))
+
+    ^{:go/pos {:name-pos [237 9]}} o))
+
+
+
+^{:go/pos {:doc [240 1] :func [241 1] :lbrace [241 60] :rbrace [260 1]}} (go/method ^{:go/pos {:name-pos [241 16]}} defineSetTimeout "defineSetTimeout defines the realm's global setTimeout.\n" ^{:go/pos {:closing [241 58] :opening [241 32] :recv-closing [241 14] :recv-opening [241 6]}} [^{:tag ^{:go/pos {:star [241 9]}} (* ^{:go/pos {:name-pos [241 10]}} host) :go/pos {:name-pos [241 7]}} h ^{:tag ^{:go/pos {:star [241 36]}} (* ^{:go/pos {:dot [241 39] :name-pos [241 40] :x-pos [241 37]}} rt/Agent) :go/pos {:name-pos [241 33]}} ag ^{:tag ^{:go/pos {:star [241 49]}} (* ^{:go/pos {:dot [241 52] :name-pos [241 53] :x-pos [241 50]}} rt/Realm) :go/pos {:name-pos [241 47]}} r]
+  (let [^{:go/pos {:name-pos [242 2] :tok-pos [242 4]}} f ^{:go/apos {4 [258 5] 6 [258 36] 7 [258 41]} :go/pos {:lparen [242 31] :rparen [258 46]}} (^{:go/pos {:dot [242 9] :name-pos [242 10] :x-pos [242 7]}} rt/CreateBuiltinFunction ^{:go/pos {:name-pos [242 32]}} ag ^{:go/pos {:name-pos [242 36]}} r ^{:go/pos {:func [242 39] :lbrace [242 109] :rbrace [258 2] :return [257 3]}} (fn ^{:tag ^{:go/pos {:dot [242 102] :name-pos [242 103] :x-pos [242 100]}} rt/Value :go/pos {:closing [242 98] :opening [242 43]}} [^{:tag ^{:go/pos {:star [242 47]}} (* ^{:go/pos {:dot [242 50] :name-pos [242 51] :x-pos [242 48]}} rt/Agent) :go/pos {:name-pos [242 44]}} ag ^{:tag ^{:go/pos {:dot [242 62] :name-pos [242 63] :x-pos [242 60]}} rt/Value :go/pos {:name-pos [242 58]}} _ ^{:tag ^{:go/pos {:lbrack [242 75]}} (slice ^{:go/pos {:dot [242 79] :name-pos [242 80] :x-pos [242 77]}} rt/Value) :go/pos {:name-pos [242 70]}} args ^{:tag ^{:go/pos {:dot [242 91] :name-pos [242 92] :x-pos [242 89]}} rt/Object :go/pos {:name-pos [242 87]}} _]
+          (let [^{:go/pos {:name-pos [243 3] :tok-pos [243 6]}} cb ^{:go/apos {2 [243 22]} :go/pos {:lparen [243 15] :rparen [243 23]}} (^{:go/pos {:dot [243 11] :name-pos [243 12] :x-pos [243 9]}} rt/Arg ^{:go/pos {:name-pos [243 16]}} args 0)]
+            ^{:go/pos {:if [244 3] :lbrace [244 25] :rbrace [246 3]}} (when ^{:go/pos {:op-pos [244 6]}} (not ^{:go/pos {:lparen [244 20] :rparen [244 23]}} (^{:go/pos {:dot [244 9] :name-pos [244 10] :x-pos [244 7]}} rt/IsCallable ^{:go/pos {:name-pos [244 21]}} cb))
+              ^{:go/pos {:return [245 4]}} (return ^{:go/apos {3 [245 34]} :go/pos {:dot [245 13] :lparen [245 19] :name-pos [245 14] :rparen [245 76]}} (.Throw ^{:go/pos {:name-pos [245 11]}} ag ^{:go/pos {:dot [245 22] :name-pos [245 23] :x-pos [245 20]}} rt/TypeError "setTimeout: the callback is not callable")))
+
+            (let [^{:go/pos {:name-pos [247 3] :tok-pos [247 6]}} ms ^{:go/pos {:lparen [247 20] :rparen [247 40]}} (^{:go/pos {:dot [247 11] :name-pos [247 12] :x-pos [247 9]}} rt/ToNumber ^{:go/pos {:name-pos [247 21]}} ag ^{:go/apos {2 [247 38]} :go/pos {:lparen [247 31] :rparen [247 39]}} (^{:go/pos {:dot [247 27] :name-pos [247 28] :x-pos [247 25]}} rt/Arg ^{:go/pos {:name-pos [247 32]}} args 1))]
+              ^{:go/pos {:if [248 3] :lbrace [248 18] :rbrace [250 3]}} (when ^{:go/pos {:dot [248 8] :lparen [248 15] :name-pos [248 9] :rparen [248 16]}} (.Abrupt ^{:go/pos {:name-pos [248 6]}} ag)
+                ^{:go/apos {1 [249 11]} :go/pos {:return [249 4]}} (return nil))
+
+              ^{:go/pos {:if [251 3] :lbrace [251 25] :rbrace [253 3]}} (when ^{:go/pos {:op-pos [251 15]}} (or ^{:go/pos {:op-pos [251 9]}} (!= ^{:go/pos {:name-pos [251 6]}} ms ^{:go/pos {:name-pos [251 12]}} ms) ^{:go/apos {2 [251 23]} :go/pos {:op-pos [251 21]}} (< ^{:go/pos {:name-pos [251 18]}} ms 0))
+                ^{:go/apos {2 [252 9]} :go/pos {:tok-pos [252 7]}} (set! ^{:go/pos {:name-pos [252 4]}} ms 0))
+
+              ^{:go/pos {:dot [254 5] :lparen [254 15] :name-pos [254 6] :rparen [256 4]}} (.AfterFunc ^{:go/pos {:name-pos [254 3]}} ag ^{:go/pos {:lparen [254 29] :rparen [254 58]}} (conv ^{:go/pos {:dot [254 20] :name-pos [254 21] :x-pos [254 16]}} time/Duration ^{:go/pos {:op-pos [254 32]}} (* ^{:go/pos {:name-pos [254 30]}} ms ^{:go/pos {:lparen [254 40] :rparen [254 57]}} (conv ^{:go/pos {:name-pos [254 33]}} float64 ^{:go/pos {:dot [254 45] :name-pos [254 46] :x-pos [254 41]}} time/Millisecond))) ^{:go/pos {:func [254 61] :lbrace [254 80] :rbrace [256 3]}} (fn ^{:go/pos {:closing [254 78] :opening [254 65]}} [^{:tag ^{:go/pos {:star [254 69]}} (* ^{:go/pos {:dot [254 72] :name-pos [254 73] :x-pos [254 70]}} rt/Agent) :go/pos {:name-pos [254 66]}} ag]
+                  ^{:go/apos {4 [255 36]} :go/pos {:lparen [255 11] :rparen [255 39]}} (^{:go/pos {:dot [255 6] :name-pos [255 7] :x-pos [255 4]}} rt/Call ^{:go/pos {:name-pos [255 12]}} ag ^{:go/pos {:name-pos [255 16]}} cb ^{:go/pos {:lbrace [255 32] :rbrace [255 33]}} (lit ^{:go/pos {:dot [255 22] :name-pos [255 23] :x-pos [255 20]}} rt/Undefined) nil)))
+
+              ^{:go/pos {:lbrace [257 22] :rbrace [257 23]}} (lit ^{:go/pos {:dot [257 12] :name-pos [257 13] :x-pos [257 10]}} rt/Undefined))))
+        2 ^{:go/apos {1 [258 21]} :go/pos {:lparen [258 20] :rparen [258 33]}} (^{:go/pos {:dot [258 10] :name-pos [258 11] :x-pos [258 8]}} rt/NewString "setTimeout") nil false)]
+    ^{:go/pos {:lparen [259 26] :rparen [259 98]}} (^{:go/pos {:dot [259 4] :name-pos [259 5] :x-pos [259 2]}} rt/DefinePropertyOrThrow ^{:go/pos {:name-pos [259 27]}} ag ^{:go/pos {:dot [259 32] :name-pos [259 33]}} (.-Global ^{:go/pos {:name-pos [259 31]}} r) ^{:go/apos {1 [259 50]} :go/pos {:lparen [259 49] :rparen [259 62]}} (^{:go/pos {:dot [259 43] :name-pos [259 44] :x-pos [259 41]}} rt/KeyOf "setTimeout") ^{:go/apos {2 [259 80] 3 [259 86] 4 [259 93]} :go/pos {:lparen [259 76] :rparen [259 97]}} (^{:go/pos {:dot [259 67] :name-pos [259 68] :x-pos [259 65]}} rt/DataDesc ^{:go/pos {:name-pos [259 77]}} f true false true))))
+
+
+
+
+
+^{:go/pos {:doc [262 1] :func [265 1] :lbrace [265 53] :rbrace [272 1] :return [271 2]}} (go/method ^{:go/pos {:name-pos [265 16]}} endShared "endShared is the run's end for shared memory: the main agent's cluster stopped and its part left (rt's EndShared), then\nthe cluster's goroutines joined; an agent still running after agtJoin is the run's failure and the process's end\n(agtStuck: the caller's line printed first). Nothing when the run never used shared memory.\n" ^{:go/pos {:closing [265 38] :opening [265 25] :recv-closing [265 14] :recv-opening [265 6]}} [^{:tag ^{:go/pos {:star [265 9]}} (* ^{:go/pos {:name-pos [265 10]}} host) :go/pos {:name-pos [265 7]}} h ^{:tag ^{:go/pos {:star [265 29]}} (* ^{:go/pos {:dot [265 32] :name-pos [265 33] :x-pos [265 30]}} rt/Agent) :go/pos {:name-pos [265 26]}} ag] :results ^{:go/pos {:closing [265 51] :opening [265 40]}} [^{:tag ^{:go/pos {:name-pos [265 47]}} bool :go/pos {:name-pos [265 41]}} stuck]
+  (let [^{:go/pos {:name-pos [266 2] :tok-pos [266 4]}} c ^{:go/pos {:dot [266 9] :lparen [266 23] :name-pos [266 10] :rparen [266 24]}} (.SharedCluster ^{:go/pos {:name-pos [266 7]}} ag)]
+    ^{:go/pos {:if [267 2] :lbrace [267 14] :rbrace [269 2]}} (when ^{:go/apos {2 [267 10]} :go/pos {:op-pos [267 7]}} (== ^{:go/pos {:name-pos [267 5]}} c nil)
+      ^{:go/apos {1 [268 10]} :go/pos {:return [268 3]}} (return false))
+
+    ^{:go/pos {:dot [270 4] :lparen [270 14] :name-pos [270 5] :rparen [270 15]}} (.EndShared ^{:go/pos {:name-pos [270 2]}} ag)
+    ^{:go/pos {:op-pos [271 9]}} (not ^{:go/pos {:dot [271 11] :lparen [271 16] :name-pos [271 12] :rparen [271 24]}} (.Join ^{:go/pos {:name-pos [271 10]}} c ^{:go/pos {:name-pos [271 17]}} agtJoin))))
+
+
+
+^{:go/pos {:doc [274 1] :func [275 1] :lbrace [275 28] :rbrace [281 1]}} (go/func ^{:go/pos {:name-pos [275 6]}} agtStuck "agtStuck ends the process after a run whose agents did not stop (its line written).\n" ^{:go/pos {:closing [275 26] :opening [275 14]}} [^{:tag ^{:go/pos {:dot [275 19] :name-pos [275 20] :x-pos [275 17]}} io/Writer :go/pos {:name-pos [275 15]}} w]
+  ^{:go/pos {:if [276 2] :lbrace [276 49] :rbrace [278 2]}} (when [^{:go/pos {:tok-pos [276 11]}} (values ^{:go/pos {:name-pos [276 5]}} f ^{:go/pos {:name-pos [276 8]}} ok) ^{:go/pos {:dot [276 15] :lparen [276 16] :rparen [276 43]}} (assert ^{:go/pos {:interface [276 17] :lbrace [276 26] :rbrace [276 42]}} (interface (^{:go/pos {:name-pos [276 28]}} Flush ^{:tag ^{:go/pos {:name-pos [276 36]}} error :go/pos {:closing [276 34] :opening [276 33]}} [])) ^{:go/pos {:name-pos [276 14]}} w)] ^{:go/pos {:name-pos [276 46]}} ok
+    ^{:go/pos {:dot [277 4] :lparen [277 10] :name-pos [277 5] :rparen [277 11]}} (.Flush ^{:go/pos {:name-pos [277 3]}} f))
+
+  ^{:go/apos {2 [279 26]} :go/pos {:lparen [279 14] :rparen [279 76]}} (^{:go/pos {:dot [279 5] :name-pos [279 6] :x-pos [279 2]}} fmt/Fprintln ^{:go/pos {:dot [279 17] :name-pos [279 18] :x-pos [279 15]}} os/Stderr "jsi: a run's agents did not stop within" ^{:go/pos {:name-pos [279 69]}} agtJoin)
+  ^{:go/apos {1 [280 10]} :go/pos {:lparen [280 9] :rparen [280 11]}} (^{:go/pos {:dot [280 4] :name-pos [280 5] :x-pos [280 2]}} os/Exit 1))
+
+
+
+^{:go/pos {:doc [283 1] :func [284 1] :lbrace [284 34] :rbrace [289 1]}} (go/func ^{:go/pos {:name-pos [284 6]}} endCaseShared "endCaseShared is a selfcheck case's end for shared memory, as a run's (its agents stopped and joined).\n" ^{:go/pos {:closing [284 32] :opening [284 19]}} [^{:tag ^{:go/pos {:star [284 23]}} (* ^{:go/pos {:dot [284 26] :name-pos [284 27] :x-pos [284 24]}} rt/Agent) :go/pos {:name-pos [284 20]}} ag]
+  ^{:go/pos {:if [285 2] :lbrace [285 29] :rbrace [288 2]}} (when ^{:go/pos {:dot [285 14] :lparen [285 24] :name-pos [285 15] :rparen [285 27]}} (.endShared ^{:go/parens [[[285 5] [285 13]]] :go/pos {:op-pos [285 6]}} (addr ^{:go/pos {:lbrace [285 11] :rbrace [285 12]}} (lit ^{:go/pos {:name-pos [285 7]}} host)) ^{:go/pos {:name-pos [285 25]}} ag)
+    ^{:go/apos {2 [286 27]} :go/pos {:lparen [286 15] :rparen [286 88]}} (^{:go/pos {:dot [286 6] :name-pos [286 7] :x-pos [286 3]}} fmt/Fprintln ^{:go/pos {:dot [286 18] :name-pos [286 19] :x-pos [286 16]}} os/Stderr "jsi selfcheck: a case's agents did not stop within" ^{:go/pos {:name-pos [286 81]}} agtJoin)
+    ^{:go/apos {1 [287 11]} :go/pos {:lparen [287 10] :rparen [287 12]}} (^{:go/pos {:dot [287 5] :name-pos [287 6] :x-pos [287 3]}} os/Exit 1)))
+
+
+
+
+^{:go/pos {:doc [291 1] :tok-pos [292 1]}} (go/var ^{:tag ^{:go/pos {:name-pos [292 14]}} bool :doc "agtCount is run-batch's --goroutines: the process's goroutines counted before the runs and after them (stderr).\n" :go/pos {:name-pos [292 5]}} agtCount)
+
+
+^{:go/pos {:doc [294 1] :func [295 1] :lbrace [295 26] :rbrace [295 58] :return [295 28]}} (go/func ^{:go/pos {:name-pos [295 6]}} agtGoroutines "agtGoroutines is the process's goroutine count.\n" ^{:tag ^{:go/pos {:name-pos [295 22]}} int :go/pos {:closing [295 20] :opening [295 19]}} [] ^{:go/pos {:lparen [295 55] :rparen [295 56]}} (^{:go/pos {:dot [295 42] :name-pos [295 43] :x-pos [295 35]}} runtime/NumGoroutine))
+
+
+
+^{:go/pos {:doc [297 1] :func [299 1] :lbrace [299 31] :rbrace [306 1] :return [305 2]}} (go/func ^{:go/pos {:name-pos [299 6]}} agtSettled "agtSettled is the goroutine count once it is at most want, or after 200 ms (a goroutine that has signalled its end may\nnot have returned yet).\n" ^{:tag ^{:go/pos {:name-pos [299 27]}} int :go/pos {:closing [299 25] :opening [299 16]}} [^{:tag ^{:go/pos {:name-pos [299 22]}} int :go/pos {:name-pos [299 17]}} want]
+  (let [^{:go/pos {:name-pos [300 2] :tok-pos [300 4]}} n ^{:go/pos {:lparen [300 20] :rparen [300 21]}} (^{:go/pos {:name-pos [300 7]}} agtGoroutines)]
+    ^{:go/pos {:for [301 2] :lbrace [301 39] :rbrace [304 2]}} (for ^{:go/apos {1 [301 11]}} [^{:go/pos {:name-pos [301 6] :tok-pos [301 8]}} i 0] ^{:go/pos {:op-pos [301 22]}} (and ^{:go/apos {2 [301 18]} :go/pos {:op-pos [301 16]}} (< ^{:go/pos {:name-pos [301 14]}} i 200) ^{:go/pos {:op-pos [301 27]}} (> ^{:go/pos {:name-pos [301 25]}} n ^{:go/pos {:name-pos [301 29]}} want)) ^{:go/pos {:tok-pos [301 36]}} (inc! ^{:go/pos {:name-pos [301 35]}} i)
+      ^{:go/pos {:lparen [302 13] :rparen [302 30]}} (^{:go/pos {:dot [302 7] :name-pos [302 8] :x-pos [302 3]}} time/Sleep ^{:go/pos {:dot [302 18] :name-pos [302 19] :x-pos [302 14]}} time/Millisecond)
+      ^{:go/pos {:tok-pos [303 5]}} (set! ^{:go/pos {:name-pos [303 3]}} n ^{:go/pos {:lparen [303 20] :rparen [303 21]}} (^{:go/pos {:name-pos [303 7]}} agtGoroutines)))
+
+    ^{:go/pos {:name-pos [305 9]}} n))

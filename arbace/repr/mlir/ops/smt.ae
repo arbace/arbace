@@ -1,0 +1,168 @@
+(ns arbace.repr.mlir.ops.smt
+  "SMT's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P; doc/mlir/OPS-P.md): hand ports
+  at llvmorg-23.1.5 of mlir/lib/Dialect/SMT/IR/SMTOps.cpp's EqOp and DistinctOp (parseSameOperandTypeVariadicToBoolOp),
+  RepeatOp and IntConstantOp (parse, print, getAsmResultNames), with the APInt that AsmParser's parseInteger(APInt&) reads
+  (mlir/lib/AsmParser/Parser.cpp: Parser::parseOptionalInteger; llvm/lib/Support/StringRef.cpp: StringRef::consumeInteger),
+  over the custom-syntax API of arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them. Apache-2.0 WITH
+  LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.lex :as l])
+  (:import [java.math BigInteger]))
+
+(set! *warn-on-reflection* true)
+
+(defn- bool-type [p] (a/parse-type-text p "!smt.bool"))
+(defn- int-type [p] (a/parse-type-text p "!smt.int"))
+(defn- bv-type [p w] (a/parse-type-text p (str "!smt.bv<" w ">")))
+(defn- bv-width "BitVectorType::getWidth, nil for another type." [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "smt" (nth t 1)) (= "bv" (nth t 2))) (long (:width (nth t 3)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; APInt as AsmParser reads it: [bit-width unsigned-value]
+
+(defn- consume-integer-width
+  ";; llvm/lib/Support/StringRef.cpp: StringRef::consumeInteger(Radix, APInt&) from a default APInt (1 bit): the width it
+  gives, 64 for nothing but zeroes, else Log2Radix times the digits after the leading zeroes."
+  ^long [^String digits ^long log2-radix]
+  (let [s (.replaceFirst digits "^0+" "")]
+    (if (= "" s) 64 (max 1 (* log2-radix (.length s))))))
+
+(defn- long-or-bigint "A value as the reader holds integers (asm's int-token-value): a long below 64 bits, else a bigint."
+  [^BigInteger v]
+  (if (< (.bitLength v) 64) (.longValue v) (bigint v)))
+
+(defn parse-apint
+  ";; mlir/lib/AsmParser/Parser.cpp: Parser::parseOptionalInteger(APInt&) through AsmParser::parseInteger(APInt&): [width
+  value] with value the APInt's bits as an unsigned integer; `expected integer value` when no integer follows."
+  [p]
+  (cond
+    ;; Parse `false` and `true` keywords as 0 and 1 respectively (the default APInt's one bit).
+    (l/consume-kw-if! p "false") [1 0]
+    (l/consume-kw-if! p "true") [1 1]
+    :else
+    (let [negative (l/consume-if! p :minus)]
+      (when-not (l/is? p :int) (a/emit-error p (l/tstart p) "expected integer value"))
+      (let [^String sp (l/spelling p)
+            hex? (and (> (.length sp) 1) (= \x (.charAt sp 1)))
+            digits (if hex? (subs sp 2) sp)
+            ;; Log2Radix is 4 for 10 and for 16
+            w0 (consume-integer-width digits 4)
+            v (BigInteger. digits (int (if hex? 16 10)))
+            _ (l/consume! p)
+            ;; Make sure we have a zero at the top so we return the right signedness.
+            w (if (.testBit v (int (dec w0))) (inc w0) w0)]
+        ;; Process the negative sign if present.
+        [w (long-or-bigint (if negative (.mod (.negate v) (.shiftLeft BigInteger/ONE (int w))) v))]))))
+
+(defn- apint-signed
+  "APInt::print(OS, isSigned=true) of [width value]."
+  [[w v]]
+  (let [w (long w) b (biginteger v)]
+    (long-or-bigint (if (.testBit b (int (dec w))) (.subtract b (.shiftLeft BigInteger/ONE (int w))) b))))
+
+(defn- num-str [x] (let [s (str x)] (if (.endsWith s "N") (subs s 0 (dec (.length s))) s)))
+
+(defn- ui-type [^long w] (symbol (str "ui" w)))
+(defn- int-attr-apint "An IntegerAttr form `(int V uiW)` as [W V], nil for another." [x]
+  (when (and (seq? x) (= 'int (first x)) (= 3 (count x)))
+    (let [t (name (nth x 2))]
+      (when (.startsWith t "ui") [(Long/parseLong (subs t 2)) (nth x 1)]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; smt.eq, smt.distinct
+
+(defn- parse-same-operand-type-variadic-to-bool-op
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: parseSameOperandTypeVariadicToBoolOp
+  [p state]
+  (let [inputs (a/parse-operand-list p)
+        loc (a/get-current-location p)]
+    (a/add-attributes! state (a/parse-optional-attr-dict p))
+    (a/parse-colon p)
+    (let [t (a/parse-type p)]
+      (a/add-type! state (bool-type p))
+      (a/resolve-operands p inputs (vec (repeat (count inputs) t)) loc state))))
+
+(defn- print-same-operand-type-variadic-to-bool-op
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: EqOp::print, DistinctOp::print
+  [q op]
+  (a/print-string q " ")
+  (a/print-operands q (a/op-operands op))
+  (a/print-optional-attr-dict q (a/op-attrs op))
+  (a/print-string q " : ")
+  (a/print-type q (first (a/op-operand-types op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; smt.bv.repeat
+
+(defn- parse-repeat
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: RepeatOp::parse
+  [p state]
+  (let [count-loc (a/get-current-location p)
+        [_ cnt :as ap] (parse-apint p)]
+    (a/parse-keyword p "times")
+    (when-not (pos? (apint-signed ap)) (a/emit-error p count-loc "integer must be positive"))
+    (let [input-loc (a/get-current-location p)
+          input (a/parse-operand p)]
+      (a/add-attributes! state (a/parse-optional-attr-dict p))
+      (a/parse-colon p)
+      (let [input-type (a/parse-type p)]
+        (a/resolve-operand p input input-type state)
+        (let [w (bv-width input-type)]
+          (when-not w (a/emit-error p input-loc "input must have bit-vector type"))
+          ;; Make sure no assertions can trigger and no silent overflows can happen. Bit-width is stored as 'int64_t'
+          ;; parameter in 'BitVectorType'
+          (when (> (.bitLength (biginteger cnt)) 63) (a/emit-error p count-loc "integer must fit into 63 bits"))
+          (let [result-bw (* (bigint w) (bigint cnt))]
+            (when (> (.bitLength (biginteger result-bw)) 63)
+              (a/emit-error p count-loc "result bit-width (provided integer times bit-width of the input type) must fit into 63 bits"))
+            (a/add-type! state (bv-type p (num-str result-bw)))))))))
+
+(defn- print-repeat
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: RepeatOp::print (RepeatOp::getCount: the result's width over the input's)
+  [q op]
+  (let [in-t (first (a/op-operand-types op))
+        cnt (quot (long (bv-width (first (a/op-result-types op)))) (long (bv-width in-t)))]
+    (a/print-string q (str " " cnt " times "))
+    (a/print-operand q (first (a/op-operands op)))
+    (a/print-optional-attr-dict q (a/op-attrs op))
+    (a/print-string q " : ")
+    (a/print-type q in-t)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; smt.int.constant
+
+(defn- parse-int-constant
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: IntConstantOp::parse
+  ;; IntegerAttr::get(ctx, APSInt(value)): an unsigned APSInt, its type ui<width> (DECISION 633-P2: the attribute as the C++
+  ;; builds it, the width parseInteger's).
+  [p state]
+  (let [[w v] (parse-apint p)]
+    (a/add-attribute! state "value" (list 'int v (ui-type w)))
+    (a/add-attributes! state (a/parse-optional-attr-dict p))
+    (a/add-type! state (int-type p))))
+
+(defn- int-constant-value-str [op]
+  (let [v (a/op-attr op "value")
+        ap (int-attr-apint v)]
+    (cond ap (num-str (apint-signed ap))
+          (and (seq? v) (= 'int (first v))) (num-str (second v))
+          :else (str v))))
+
+(defn- print-int-constant
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: IntConstantOp::print
+  [q op]
+  (a/print-string q (str " " (int-constant-value-str op)))
+  (a/print-optional-attr-dict q (a/op-attrs op) ["value"]))
+
+(defn- int-constant-result-names
+  ;; mlir/lib/Dialect/SMT/IR/SMTOps.cpp: IntConstantOp::getAsmResultNames: "c" << getValue() (APInt's signed print)
+  [op]
+  [[0 (str "c" (int-constant-value-str op))]])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-op! "smt.eq" {:parse parse-same-operand-type-variadic-to-bool-op :print print-same-operand-type-variadic-to-bool-op})
+(a/register-op! "smt.distinct" {:parse parse-same-operand-type-variadic-to-bool-op :print print-same-operand-type-variadic-to-bool-op})
+(a/register-op! "smt.bv.repeat" {:parse parse-repeat :print print-repeat})
+(a/register-op! "smt.int.constant" {:parse parse-int-constant :print print-int-constant :asm-result-names int-constant-result-names})

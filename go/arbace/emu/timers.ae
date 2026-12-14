@@ -1,0 +1,292 @@
+;; The interval timers (setitimer, getitimer) and the POSIX timers (timer_create, timer_settime, timer_gettime, timer_getoverrun,
+;; timer_delete) of a machine's process (RV7, review 612 F3; doc/asm/RISCV64-SURVEY.md, "As built: RV7, the Linux layer's fixes
+;; (612)"), shared by rv64i and a64i: Go's CPU profiler arms timer_create(CLOCK_THREAD_CPUTIME_ID, SIGEV_THREAD_ID) on each M and
+;; setitimer(ITIMER_PROF) for the process (runtime/os_linux.go:634-706, signal_unix.go:280-312), and musl's alarm and setitimer use
+;; the itimers. The layouts are Linux's generic 64-bit ones, riscv64's and arm64's alike: struct itimerval (two timevals),
+;; struct itimerspec (two timespecs), struct sigevent (sigev_value 8, sigev_signo 4, sigev_notify 4, the thread's id at 16: Go's
+;; defs_linux_riscv64.go:140-163, musl's src/time/timer_create.c:10-17). What no source fixes is Arbace's choice, written as one:
+;;   - the CPU clocks count instructions, one nanosecond each (a 1 GHz CPU retiring an instruction a cycle): a thread's its own
+;;     instructions, the process's all its threads'; deterministic, unlike the wall time the machine's run takes;
+;;   - the timers are looked at every quantum of a running thread's instructions (the machine's), so a wall-clock timer's signal waits
+;;     for a thread that runs;
+;;   - a timer's signal carries its si_code (SI_TIMER -2, an itimer's SI_KERNEL 0x80), not its si_timerid, si_overrun or si_value.
+(in-ns 'go.arbace.emu) (go/file "timers.go" :imports [
+    [time "time"]])
+
+
+(go/const "Linux's numbers of the timers: the clocks (linux/time.h), sigev_notify's (asm-generic/siginfo.h), si_codes, TIMER_ABSTIME, the
+itimers' signals (SIGALRM, SIGVTALRM, SIGPROF).
+"
+  [^{:val 0} clockRealtime 0]
+  [^{:val 2} clockProcessCPU 2]
+  [^{:val 3} clockThreadCPU 3]
+  [^{:val 0} SigevSignal 0]
+  [^{:val 1} SigevNone 1]
+  [^{:val 4} SigevThreadID 4]
+  [^{:val -2} SiTimer -2]
+  [^{:val 128} SiKernel 128]
+  [^{:val 1} timerAbstime 1]
+  [^{:val 1000000000} nsPerSec 1000000000])
+
+
+(go/type Timer "Timer is one timer: its clock (CLOCK_THREAD_CPUTIME_ID's thread Owner), the signal it sends and to whom (Notify: SIGEV_SIGNAL the
+process, SIGEV_THREAD_ID the thread Tid, SIGEV_NONE nobody), si_code, its next expiry on its clock (Next, nanoseconds; Armed) and its
+interval, the expiries its last signal stood for beyond one (Overrun).
+" (struct
+    ^int Clock
+    ^int Owner
+    ^int Sig
+    ^int Notify
+    ^int Tid
+    ^int32 Code
+    ^bool Armed
+    ^int64 Next
+    ^int64 Interval
+    ^int Overrun))
+
+
+(go/type Fire "Fire is a timer's expiry: its signal, the thread it is for (0: the process), its si_code.\n" (struct
+    ^int Sig
+    ^int Tid
+    ^int32 Code))
+
+
+(go/type Timers "Timers is a process's timers: the three itimers (ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF) and the POSIX ones by id. Now is the
+machine's clock: clock's time in nanoseconds (owner: CLOCK_THREAD_CPUTIME_ID's thread), false for a thread that is gone; IsThread
+whether a thread of the process has the id (SIGEV_THREAD_ID's).
+" (struct
+    ^{:tag (array 3 Timer)} itimer
+    ^{:tag (map int32 (* Timer))} byID
+    ^int32 nextID
+    ^{:tag (func [^int clock ^int owner] [int64 bool])} Now
+    ^{:tag (func [^int tid] [bool])} IsThread))
+
+
+(go/method Active "Active is whether a timer is armed (the machine then looks at them every quantum).\n" ^bool [^{:tag (* Timers)} t]
+  (when (== t nil)
+    (return false))
+
+  (for [i 0] (< i 3) (inc! i)
+    (when (.-Armed (aget (.-itimer t) i))
+      (return true)))
+
+  (range [_ x (.-byID t)]
+    (when (.-Armed x)
+      (return true)))
+
+  false)
+
+
+(go/func knownClock "knownClock is a clock timer_create takes: REALTIME, MONOTONIC, BOOTTIME and TAI (wall), PROCESS_CPUTIME_ID and
+THREAD_CPUTIME_ID (instructions); MONOTONIC_RAW, the coarse clocks, the alarm clocks and other processes' CPU clocks EINVAL (a choice
+for the alarm clocks, which Linux gives only with CAP_WAKE_ALARM).
+" ^bool [^int c]
+  (or (== c 0) (== c 1) (== c 2) (== c 3) (== c 7) (== c 11)))
+
+
+(go/method now "now is x's clock's time (the itimers: ITIMER_REAL MONOTONIC's, the others the process's CPU clock).\n" [^{:tag (* Timers)} t ^{:tag (* Timer)} x] :results [int64 bool]
+  (return ((.-Now t) (.-Clock x) (.-Owner x))))
+
+
+(go/func readPair "readPair reads two (seconds, fraction) pairs at a (itimerval: micro, itimerspec: nano): the interval and the value in
+nanoseconds; false for an unreadable one, EINVAL's bad for a negative or too large fraction or a negative second.
+" [^{:tag (* AS)} a ^uint64 at ^int64 unit] :results [^int64 interval ^int64 value ^bool ok ^bool bad]
+  (let [^{:tag (array 4 int64)} v (zero (array 4 int64))]
+    (for [i 0] (< i 4) (inc! i)
+      (let [(values w r) (.Read a (+ at (conv uint64 (* 8 i))) 8)]
+        (when (not r)
+          (return 0 0 false false))
+
+        (aset v i (conv int64 w))))
+
+    (for [i 0] (< i 4) (set! i + 2)
+      (when (or (< (aget v i) 0) (< (aget v (+ i 1)) 0) (>= (* (aget v (+ i 1)) unit) nsPerSec))
+        (return 0 0 true true)))
+
+    (return (+ (* (aget v 0) nsPerSec) (* (aget v 1) unit)) (+ (* (aget v 2) nsPerSec) (* (aget v 3) unit)) true false)))
+
+
+(go/func writePair "writePair writes the interval and the value (nanoseconds) at a as two (seconds, fraction) pairs in unit.\n" ^bool [^{:tag (* AS)} a ^uint64 at ^int64 unit ^int64 interval ^int64 value]
+  (range [i v (lit (slice int64) interval value)]
+    (when (not (and (.Write a (+ at (conv uint64 (* 16 i))) 8 (conv uint64 (/ v nsPerSec))) (.Write a (+ at (conv uint64 (* 16 i)) 8) 8 (conv uint64 (/ (% v nsPerSec) unit)))))
+      (return false)))
+
+  true)
+
+
+(go/method remaining "remaining is x's time to its next expiry (0: disarmed; at least 1 for one due).\n" ^int64 [^{:tag (* Timers)} t ^{:tag (* Timer)} x]
+  (when (not (.-Armed x))
+    (return 0))
+
+  (let [(values n ok) (.now t x)]
+    (when (or (not ok) (>= n (.-Next x)))
+      (return 1))
+
+    (- (.-Next x) n)))
+
+
+(go/method arm "arm sets x to expire value from now (abs: at value on its clock), then every interval; value 0 disarms it.\n" [^{:tag (* Timers)} t ^{:tag (* Timer)} x ^int64 interval ^int64 value ^bool abs]
+  (set! (values (.-Interval x) (.-Overrun x)) (values interval 0))
+  (when (== value 0)
+    (set! (values (.-Armed x) (.-Next x)) (values false 0))
+    (return))
+
+  (let [(values n _) (.now t x)]
+    (if abs
+      (set! (.-Next x) value)
+      (set! (.-Next x) (+ n value)))
+
+    (set! (.-Armed x) true)))
+
+
+(go/method Syscall "Syscall answers the timers' calls by name (true), or false for another call. tid is the calling thread's.\n" [^{:tag (* Timers)} t ^{:tag (* AS)} a ^string name ^int tid ^{:tag (array 6 uint64)} args] :results [int64 bool]
+  (switch name
+    (case ["setitimer" "getitimer"]
+      (let [which (conv int (conv int32 (aget args 0)))]
+        (when (or (< which 0) (> which 2))
+          (return (- eINVAL) true))
+
+        (let [x (addr (aget (.-itimer t) which))
+              (values cur nw) (values (aget args 1) (aget args 2))]
+          (when (== name "setitimer")
+            (set! (values cur nw) (values (aget args 2) (aget args 1))))
+
+          (set! (values (.-Clock x) (.-Code x)) (values clockProcessCPU SiKernel))
+          (switch which
+            (case [0]
+              (set! (values (.-Clock x) (.-Sig x)) (values 1 14)))
+            (case [1]
+              (set! (.-Sig x) 26))
+            (case [2]
+              (set! (.-Sig x) 27)))
+
+          (let [^int64 ni 0
+                ^int64 nv 0]
+            (when (and (== name "setitimer") (!= nw 0))
+              (let [(values i v ok bad) (readPair a nw 1000)]
+                (when (not ok)
+                  (return (- eFAULT) true))
+
+                (when bad
+                  (return (- eINVAL) true))
+
+                (set! (values ni nv) (values i v))))
+
+            (when (and (!= cur 0) (not (writePair a cur 1000 (.-Interval x) (.remaining t x))))
+              (return (- eFAULT) true))
+
+            (when (== name "setitimer")
+              (.arm t x ni nv false))
+
+            (return 0 true)))))
+    (case ["timer_create"]
+      (let [clock (conv int (conv int32 (aget args 0)))
+            x (addr (lit Timer :Clock clock :Owner tid :Sig 14 :Notify SigevSignal :Code SiTimer))]
+        (when (not (knownClock clock))
+          (return (- eINVAL) true))
+
+        (when (!= (aget args 1) 0)
+          (let [(values sig ok1) (.Read a (+ (aget args 1) 8) 4)
+                (values notify ok2) (.Read a (+ (aget args 1) 12) 4)
+                (values th ok3) (.Read a (+ (aget args 1) 16) 4)]
+            (when (not (and ok1 ok2 ok3))
+              (return (- eFAULT) true))
+
+            (set! (values (.-Sig x) (.-Notify x) (.-Tid x)) (values (conv int (conv int32 sig)) (conv int (conv int32 notify)) (conv int (conv int32 th))))
+            (when (and (!= (.-Notify x) SigevSignal) (!= (.-Notify x) SigevNone) (!= (.-Notify x) SigevThreadID))
+              (return (- eINVAL) true))
+
+            (when (and (!= (.-Notify x) SigevNone) ^:go/paren (or (< (.-Sig x) 1) (> (.-Sig x) 64)))
+              (return (- eINVAL) true))
+
+            (when (and (== (.-Notify x) SigevThreadID) ^:go/paren (or (== (.-IsThread t) nil) (not ((.-IsThread t) (.-Tid x)))))
+              (return (- eINVAL) true))))
+
+        (when (== (.-byID t) nil)
+          (set! (.-byID t) (lit (map int32 (* Timer)))))
+
+        (let [id (.-nextID t)]
+          (when (not (.Write a (aget args 2) 4 (conv uint64 (conv uint32 id))))
+            (return (- eFAULT) true))
+
+          (inc! (.-nextID t))
+          (aset (.-byID t) id x)
+          (return 0 true))))
+    (case ["timer_settime" "timer_gettime" "timer_getoverrun" "timer_delete"]
+      (let [id (conv int32 (aget args 0))
+            x (aget (.-byID t) id)]
+        (when (== x nil)
+          (return (- eINVAL) true))
+
+        (switch name
+          (case ["timer_delete"]
+            (delete (.-byID t) id)
+            (return 0 true))
+          (case ["timer_getoverrun"]
+            (return (conv int64 (.-Overrun x)) true))
+          (case ["timer_gettime"]
+            (when (not (writePair a (aget args 1) 1 (.-Interval x) (.remaining t x)))
+              (return (- eFAULT) true))
+
+            (return 0 true)))
+
+        ;; timer_settime(id, flags, new, old)
+        (let [(values i v ok bad) (readPair a (aget args 2) 1)]
+          (when (not ok)
+            (return (- eFAULT) true))
+
+          (when bad
+            (return (- eINVAL) true))
+
+          (when (and (!= (aget args 3) 0) (not (writePair a (aget args 3) 1 (.-Interval x) (.remaining t x))))
+            (return (- eFAULT) true))
+
+          (.arm t x i v (!= (bit-and (aget args 1) timerAbstime) 0))
+          (return 0 true)))))
+
+  (return 0 false))
+
+
+(go/method Due "Due is the expiries of the timers whose clock has passed their next expiry, looked at by thread tid's quantum: the wall
+clocks', the process's CPU clock's and tid's own CPU clock's (another thread's does not move while tid runs). A periodic timer moves
+on by its intervals (those it missed its Overrun), a one-shot one is disarmed; SIGEV_NONE's expiries send nothing.
+" ^{:tag (slice Fire)} [^{:tag (* Timers)} t ^int tid]
+  (let [^{:tag (slice Fire)} out nil
+        look (fn [^{:tag (* Timer)} x]
+               (when (or (not (.-Armed x)) ^:go/paren (and (== (.-Clock x) clockThreadCPU) (!= (.-Owner x) tid)))
+                 (return))
+
+               (let [(values n ok) (.now t x)]
+                 (when (not ok)
+                   (set! (.-Armed x) false)
+                   (return))
+
+                 (when (< n (.-Next x))
+                   (return))
+
+                 (if (> (.-Interval x) 0)
+                   (let [k (/ (- n (.-Next x)) (.-Interval x))]
+                     (set! (.-Overrun x) (conv int k))
+                     (set! (.-Next x) + (* (+ k 1) (.-Interval x))))
+                   (set! (.-Armed x) false))
+
+                 (switch (.-Notify x)
+                   (case [SigevSignal]
+                     (set! out (append out (lit Fire (.-Sig x) 0 (.-Code x)))))
+                   (case [SigevThreadID]
+                     (set! out (append out (lit Fire (.-Sig x) (.-Tid x) (.-Code x))))))))]
+    (for [i 0] (< i 3) (inc! i)
+      (look (addr (aget (.-itimer t) i))))
+
+    (for [id (conv int32 0)] (< id (.-nextID t)) (inc! id)
+      (when [x (aget (.-byID t) id)] (!= x nil)
+        (look x)))
+
+    out))
+
+
+(go/func WallNow "WallNow is the wall clocks' time for a machine's Now: crt's (the program's clock_gettime), else Go's.\n" [^{:tag (* Kernel)} k ^int clock] :results [int64 bool]
+  (when [(values n ok) (.ClockNs (.-Sys k) clock)] ok
+    (return n true))
+
+  (return (.UnixNano (time/Now)) true))

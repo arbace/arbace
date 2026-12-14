@@ -1,0 +1,286 @@
+(ns arbace.js.samples
+  "JS7.7's subset of webgpu-samples (doc/js/SPEC.md §16.2; JSS68, the user 2026-12-12): which samples of the pinned tree
+  (test/js/corpora.edn's :webgpu-samples) jsi's page world runs, as data held to the tree. Each directory of sample/ is a
+  sample: external (no main.ts: its meta.ts names another repository's code, or an inline index.html), out (it touches a
+  third-party asset, by path and licence: its files' imports and the asset URLs its code names), or in (the repository's own
+  BSD-3 code and the cleared npm packages alone). A sample's files are the closure of its main.ts (and of a worker module it
+  starts) by their relative imports: .ts modules (a specifier tried as itself, then .ts, .js and /index.ts) and the .wgsl
+  files its default imports name; its npm imports the bare specifiers of that closure; its assets the string literals of
+  that closure naming assets/ (served from public/), resolved from the module's directory. The list is
+  test/js/web/samples.edn (written by `facts`, then given each sample's frames; read with the Clojure reader).
+
+    facts TREE LIST OUT     the facts of TREE's samples as LIST's form (its :excluded and each sample's :frames kept), into OUT
+    check TREE LIST         LIST held to TREE: every directory of sample/ listed once and every listed one there; each
+                            listed sample's files, npm imports and assets the tree's; every excluded asset there; a sample in
+                            touches no excluded asset and imports only the cleared packages; a sample out by an asset
+                            touches one, the one its reason names; an external one has no main.ts. Exit 1 on a problem.
+    stage TREE LIST NAME OUT  the app of sample NAME for bin/js page: its files copied from TREE into OUT (their paths kept)
+                            and OUT/page.edn ({:title :entry \"sample/NAME/main.ts\" :npm [...]}), and OUT/body.txt: the body of
+                            its index.html as jsi page's --body lines (body-lines)
+    in LIST                 the samples in, a line NAME<TAB>FRAMES each
+    flip LIST NAME OUT      LIST with NAME listed in (a negative control's list: check must refuse it when NAME is out by an
+                            asset)
+
+  No engine: the samples' text is read, never run here."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- file? [^String tree ^String p] (.isFile (java.io.File. (str tree "/" p))))
+
+(def cleared-npm
+  "the npm packages the user cleared (JSS68, 2026-12-12), read in place by their pins (test/js/corpora.edn's :npm-*)"
+  #{"dat.gui" "wgpu-matrix" "teapot" "stats.js"})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; paths
+
+(defn- dir-of ^String [^String p] (let [i (.lastIndexOf p "/")] (if (neg? i) "" (subs p 0 (inc i)))))
+
+(defn- normalize
+  "DIR (\"\" or ending in /) joined with REL, . and .. resolved; nil when it leaves the tree"
+  [^String dir ^String rel]
+  (loop [acc (vec (remove #{""} (.split dir "/"))) [s & more] (seq (.split rel "/" -1))]
+    (cond (nil? s) (str/join "/" acc)
+          (or (= s ".") (= s "")) (recur acc more)
+          (= s "..") (when (seq acc) (recur (pop acc) more))
+          :else (recur (conj acc s) more))))
+
+(defn- resolve-module
+  "the tree's file a relative specifier names from the module at FROM, or nil"
+  [^String tree ^String from ^String spec]
+  (when-let [p (normalize (dir-of from) spec)]
+    (some #(when (file? tree %) %)
+          (cond (re-find #"\.(ts|wgsl|mjs)$" p) [p]
+                (.endsWith ^String p ".js") [p (str (subs p 0 (- (count p) 3)) ".ts")]
+                :else [(str p ".ts") (str p ".js") (str p "/index.ts")]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a module's references, by its text
+
+(defn- strip-comments
+  "the text with its // and /* */ comments blanked (string literals kept: a // inside one is left alone)"
+  ^String [^String s]
+  (let [sb (StringBuilder.) n (count s)]
+    (loop [i 0 q nil]
+      (if (>= i n)
+        (.toString sb)
+        (let [c (.charAt s i) d (if (< (inc i) n) (.charAt s (inc i)) \space)]
+          (cond
+            q (do (.append sb c)
+                  (cond (= c \\) (do (when (< (inc i) n) (.append sb d)) (recur (+ i 2) q))
+                        (.equals ^Object q c) (recur (inc i) nil)
+                        :else (recur (inc i) q)))
+            (#{\" \' \`} c) (do (.append sb c) (recur (inc i) c))
+            (and (= c \/) (= d \/)) (let [j (let [k (.indexOf s "\n" (int i))] (if (neg? k) n k))] (recur (long j) nil))
+            (and (= c \/) (= d \*)) (let [k (.indexOf s "*/" (int (+ i 2))) j (if (neg? k) n (+ k 2))]
+                                      (.append sb " ") (recur (long j) nil))
+            :else (do (.append sb c) (recur (inc i) nil))))))))
+
+(defn- refs
+  "the module's references: {:imports [spec ...] :workers [spec ...] :assets [string ...]}"
+  [^String text]
+  (let [t (strip-comments text)
+        g (fn [re] (vec (distinct (map second (re-seq re t)))))]
+    {:imports (vec (distinct (concat (g #"(?s)\b(?:import|export)\b[^;'\"`]*?\bfrom\s*['\"]([^'\"]+)['\"]")
+                                     (g #"\bimport\s*['\"]([^'\"]+)['\"]")
+                                     (g #"\bimport\(\s*['\"]([^'\"]+)['\"]\s*\)"))))
+     :workers (g #"new\s+Worker\(\s*new\s+URL\(\s*['\"]([^'\"]+)['\"]")
+     :assets (g #"['\"`]([^'\"`\n]*\bassets/[^'\"`\n]*)['\"`]")}))
+
+(defn- asset-path
+  "the tree's path of an asset URL named in the module at FROM: public/ + the URL resolved from the module's directory (the
+  served sample/NAME/ two levels under the site's root), or nil"
+  [^String from ^String url]
+  (when-let [p (if (.startsWith url "/") (normalize "" url) (normalize (dir-of from) url))]
+    (str "public/" p)))
+
+(defn sample-facts
+  "the facts of sample NAME in TREE: {:name :kind (:external or :code) :files :npm :assets :unresolved}"
+  [^String tree ^String nm]
+  (let [main (str "sample/" nm "/main.ts")]
+    (if-not (file? tree main)
+      {:name nm :kind :external
+       :files (vec (sort (for [^java.io.File f (.listFiles (java.io.File. (str tree "/sample/" nm))) :when (.isFile f)]
+                           (str "sample/" nm "/" (.getName f)))))}
+      (loop [todo [main] seen #{} npm #{} assets #{} bad []]
+        (if-let [[m & more] (seq todo)]
+          (if (contains? seen m)
+            (recur more seen npm assets bad)
+            (if (.endsWith ^String m ".wgsl")
+              (recur more (conj seen m) npm assets bad)
+              (let [r (refs (slurp-text (str tree "/" m)))
+                    rel (fn [^String s] (or (.startsWith s "./") (.startsWith s "../")))
+                    mods (for [s (concat (:imports r) (:workers r)) :when (rel s)] [s (resolve-module tree m s)])
+                    bare (remove rel (:imports r))]
+                (recur (concat more (keep second mods))
+                       (conj seen m)
+                       (into npm bare)
+                       (into assets (keep #(asset-path m %) (:assets r)))
+                       (into bad (for [[s p] mods :when (nil? p)] (str m ": " s)))))))
+          {:name nm :kind :code :files (vec (sort seen)) :npm (vec (sort npm)) :assets (vec (sort assets))
+           :unresolved (vec (sort bad))})))))
+
+(defn sample-names [^String tree]
+  (vec (sort (for [^java.io.File f (.listFiles (java.io.File. (str tree "/sample"))) :when (.isDirectory f)] (.getName f)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the list
+
+(defn- touches
+  "the excluded assets the facts touch (their files and assets), in the list's order"
+  [excluded facts]
+  (let [all (set (concat (:files facts) (:assets facts)))]
+    (vec (for [e excluded :when (all (:path e))] (:path e)))))
+
+(defn- status-of
+  "the facts' status and reason under the excluded assets: [:external why] [:out why] or [:in why]"
+  [excluded f]
+  (cond
+    (= :external (:kind f)) [:external "external: no main.ts (its meta.ts names another repository's code, or an inline index.html)"]
+    (seq (touches excluded f))
+    (let [by (into {} (map (juxt :path identity) excluded))
+          t (touches excluded f)]
+      [:out (str "touches a third-party asset: "
+                 (str/join "; " (for [p t] (str p " (" (:license (by p)) ")"))))])
+    (seq (remove cleared-npm (:npm f))) [:out (str "imports a package not cleared: " (str/join ", " (remove cleared-npm (:npm f))))]
+    :else [:in "the repository's own BSD-3 code, with the cleared npm packages alone"]))
+
+(defn- fmt-vec [xs] (str "[" (str/join " " (map pr-str xs)) "]"))
+
+(defn- sample-text [excluded f old]
+  (let [[st why] (status-of excluded f)]
+    (str " {:name " (pr-str (:name f)) " :status " st "\n"
+         "  :reason " (pr-str why) "\n"
+         (when (= st :out) (str "  :touches " (fmt-vec (touches excluded f)) "\n"))
+         "  :files " (fmt-vec (:files f)) "\n"
+         (when (= :code (:kind f)) (str "  :npm " (fmt-vec (:npm f)) "\n  :assets " (fmt-vec (:assets f)) "\n"))
+         (when (= st :in) (str "  :frames " (or (:frames old) 30) "\n"))
+         " }\n")))
+
+(defn- read-list [^String path] (read-string (slurp-text path)))
+
+(defn facts [^String tree ^String list-path ^String out]
+  (let [l (read-list list-path)
+        old (into {} (map (juxt :name identity) (:samples l)))
+        txt (slurp-text list-path)
+        head (subs txt 0 (.indexOf txt "\n :samples"))
+        fs (for [nm (sample-names tree)] (sample-facts tree nm))]
+    (doseq [f fs :when (seq (:unresolved f))] (println (str "samples: " (:name f) ": unresolved " (:unresolved f))))
+    (spit-text out (str head "\n :samples\n [\n" (apply str (for [f fs] (sample-text (:excluded l) f (old (:name f))))) " ]}\n"))
+    (println (str "samples: " (count fs) " samples written into " out))))
+
+(defn problems
+  "LIST (read) against TREE: the problems' lines"
+  [^String tree l]
+  (let [ps (atom []) p! (fn [s] (swap! ps conj s))
+        names (sample-names tree)
+        listed (map :name (:samples l))
+        excluded (:excluded l)]
+    (doseq [e excluded]
+      (when-not (file? tree (:path e)) (p! (str "the excluded asset " (:path e) " is not in the tree")))
+      (when-not (and (string? (:license e)) (seq (:license e))) (p! (str "the excluded asset " (:path e) " names no licence"))))
+    (doseq [[nm n] (frequencies listed) :when (> n 1)] (p! (str nm ": listed " n " times")))
+    (doseq [nm names :when (not (some #{nm} listed))] (p! (str nm ": a directory of sample/ not listed")))
+    (doseq [nm listed :when (not (some #{nm} names))] (p! (str nm ": listed, not a directory of sample/")))
+    (doseq [s (:samples l) :when (some #{(:name s)} names)]
+      (let [f (sample-facts tree (:name s))
+            [st _] (status-of excluded f)
+            nm (:name s)]
+        (when (seq (:unresolved f)) (p! (str nm ": imports the tree does not have: " (:unresolved f))))
+        (when (not= (:status s) st) (p! (str nm ": listed " (:status s) ", the tree's facts make it " st)))
+        (when (not= (vec (:files s)) (:files f)) (p! (str nm ": its files are not the tree's: listed " (count (:files s)) ", " (count (:files f)) " there")))
+        (when (= :code (:kind f))
+          (when (not= (vec (:npm s)) (:npm f)) (p! (str nm ": its npm imports are not the tree's: " (:npm f))))
+          (when (not= (vec (:assets s)) (:assets f)) (p! (str nm ": its assets are not the tree's: " (:assets f)))))
+        (case (:status s)
+          :in (do (when (seq (touches excluded f)) (p! (str nm ": in, yet it touches " (touches excluded f))))
+                  (when-not (nat-int? (:frames s)) (p! (str nm ": in, with no :frames"))))
+          :out (when-not (or (seq (:touches s)) (re-find #"not cleared" (str (:reason s))))
+                 (p! (str nm ": out with no asset named")))
+          :external (when (= :code (:kind f)) (p! (str nm ": external, yet it has a main.ts")))
+          (p! (str nm ": status " (:status s))))
+        (when (and (= :out (:status s)) (not= (vec (:touches s)) (touches excluded f)))
+          (p! (str nm ": its :touches are not the tree's: " (touches excluded f))))
+        (doseq [t (:touches s) :when (not (str/includes? (str (:reason s)) t))] (p! (str nm ": its reason does not name " t)))))
+    @ps))
+
+(defn check [^String tree ^String list-path]
+  (let [l (read-list list-path)
+        ps (problems tree l)
+        by (group-by :status (:samples l))]
+    (doseq [p ps] (println (str "samples: FAIL " p)))
+    (println (str "samples: " (count (:samples l)) " listed: " (count (:in by)) " in, " (count (:out by)) " out, "
+                  (count (:external by)) " external; " (count (:excluded l)) " excluded assets; "
+                  (if (empty? ps) "held to the tree" (str (count ps) " problems"))))
+    (System/exit (if (empty? ps) 0 1))))
+
+(def ^:private void-tags #{"br" "img" "input" "meta" "link" "hr" "source" "wbr"})
+
+(defn body-lines
+  "The page body's elements of a sample's index.html as jsi page's --body lines (DEPTH TAB TAG TAB ID [TAB TEXT]), in
+  document order, DEPTH 0 a child of <body>: each element's tag, its id and the text right after its start tag (trimmed);
+  comments and <script> elements left out."
+  [^String html]
+  (let [html (str/replace html #"(?s)<!--.*?-->" "")
+        i (.indexOf html "<body")
+        j (.lastIndexOf html "</body>")
+        body (if (and (>= i 0) (> j i)) (subs html (inc (.indexOf html ">" i)) j) "")
+        m (re-matcher #"<(/?)([A-Za-z][A-Za-z0-9-]*)([^>]*)>([^<]*)" body)]
+    (loop [depth 0 skip false out []]
+      (if-not (.find m)
+        out
+        (let [close? (= "/" (.group m 1)) tag (str/lower-case (.group m 2)) attrs (.group m 3)
+              txt (str/trim (str/replace (.group m 4) #"\s+" " "))
+              id (or (second (re-find #"\bid\s*=\s*\"([^\"]*)\"" attrs)) "")]
+          (cond
+            (= tag "script") (recur depth (not close?) out)
+            skip (recur depth skip out)
+            close? (recur (max 0 (dec depth)) skip out)
+            :else (recur (if (or (void-tags tag) (str/ends-with? attrs "/")) depth (inc depth)) skip
+                         (conj out (str depth "\t" tag "\t" id (when (seq txt) (str "\t" txt)))))))))))
+
+(defn stage [^String tree ^String list-path ^String nm ^String out]
+  (let [s (some #(when (= nm (:name %)) %) (:samples (read-list list-path)))]
+    (when-not (= :in (:status s)) (println (str "samples: " nm " is not a sample in")) (System/exit 1))
+    (doseq [p (:files s)]
+      (let [t (java.io.File. (str out "/" p))]
+        (.mkdirs (.getParentFile t))
+        (java.nio.file.Files/copy (.toPath (java.io.File. (str tree "/" p))) (.toPath t)
+                                  ^"[Ljava.nio.file.CopyOption;" (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))))
+    (spit-text (str out "/page.edn")
+               (str ";; the page of webgpu-samples' " nm " (JS7.7), staged by arbace.js.samples from test/js/web/samples.edn; not committed\n"
+                    "{:title " (pr-str (str "webgpu-samples: " nm)) "\n :entry " (pr-str (str "sample/" nm "/main.ts")) "\n"
+                    " :npm " (fmt-vec (:npm s)) "}\n"))
+    (spit-text (str out "/body.txt")
+               (apply str (map #(str % "\n") (body-lines (slurp-text (str tree "/sample/" nm "/index.html"))))))))
+
+(defn in-samples
+  "LIST's samples in, a line NAME TAB FRAMES each"
+  [^String list-path]
+  (doseq [s (:samples (read-list list-path)) :when (= :in (:status s))]
+    (println (str (:name s) "\t" (:frames s)))))
+
+(defn flip
+  "LIST with sample NAME listed in (30 frames, its :touches dropped) into OUT: a negative control's list, which check must
+  refuse when NAME touches an excluded asset"
+  [^String list-path ^String nm ^String out]
+  (let [l (read-list list-path)]
+    (when-not (some #(= nm (:name %)) (:samples l)) (println (str "samples: no sample " nm)) (System/exit 1))
+    (spit-text out (pr-str (update l :samples (fn [ss] (mapv #(if (= nm (:name %)) (-> % (assoc :status :in :frames 30) (dissoc :touches)) %) ss)))))))
+
+(defn -main [verb & args]
+  (case verb
+    "facts" (apply facts args)
+    "check" (apply check args)
+    "stage" (apply stage args)
+    "in" (apply in-samples args)
+    "flip" (apply flip args)
+    (do (println (str "arbace.js.samples: unknown verb " verb)) (System/exit 2))))

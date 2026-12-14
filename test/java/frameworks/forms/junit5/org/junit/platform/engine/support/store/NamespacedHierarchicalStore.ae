@@ -1,0 +1,265 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/store/NamespacedHierarchicalStore.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.store)
+
+(import '(java.util Comparator Map$Entry Objects Optional)
+        '(java.util.concurrent ConcurrentHashMap ConcurrentMap)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(java.util.function Consumer Function Predicate Supplier)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons.util ExceptionUtils
+                                          Preconditions
+                                          ReflectionUtils
+                                          UnrecoverableExceptions)
+        '(org.junit.platform.engine.support.hierarchical
+           ThrowableCollector
+           ThrowableCollector$Executable))
+
+(defclass ^:public ^:final ^{API {:status API$Status/MAINTAINED :since "1.13.3"}} NamespacedHierarchicalStore
+  :implements [AutoCloseable]
+  :type-params [N]
+
+  (field ^:private ^:final ^AtomicInteger insertOrderSequence (AtomicInteger.))
+
+  (field ^:private ^:final ^{:tag (ConcurrentMap (CompositeKey N) StoredValue)} storedValues
+    (^:diamond ConcurrentHashMap. 4))
+
+  (field ^:private ^:final ^{:tag (NamespacedHierarchicalStore N)} parentStore)
+
+  (field ^:private ^:final ^{:tag (CloseAction N)} closeAction)
+
+  (field ^:private ^:volatile ^boolean closed false)
+
+  (constructor ^:public [this ^{:tag (NamespacedHierarchicalStore N)} parentStore]
+    (this. parentStore nil))
+
+  (constructor ^:public [this ^{:tag (NamespacedHierarchicalStore N)} parentStore
+                         ^{:tag (CloseAction N)} closeAction]
+    (set! (.-parentStore this) parentStore)
+    (set! (.-closeAction this) closeAction))
+
+  (method ^:public newChild ^{:tag (NamespacedHierarchicalStore N)} [this]
+    (^:diamond NamespacedHierarchicalStore. this (.-closeAction this)))
+
+  (method ^:public ^{API {:status API$Status/MAINTAINED :since "5.13.3"}} getParent ^{:tag (Optional (NamespacedHierarchicalStore N))} [this]
+    (Optional/ofNullable (.-parentStore this)))
+
+  (method ^:public ^{API {:status API$Status/MAINTAINED :since "1.13.3"}} isClosed ^boolean [this]
+    (.-closed this))
+
+  (method ^:public close ^void [this]
+    (when-not (.-closed this)
+      (try
+        (when (some? (.-closeAction this))
+          (let [throwableCollector (ThrowableCollector.
+                                     (lambda Predicate ^boolean [^Throwable __] false))]
+            (.forEach (.sorted (.filter (.map (.stream (.entrySet (.-storedValues this)))
+                                              (lambda Function ^EvaluatedValue [^Map$Entry e]
+                                                (.evaluateSafely
+                                                  (cast StoredValue (.getValue e))
+                                                  (cast CompositeKey (.getKey e)))))
+                                        (lambda Predicate ^boolean [^EvaluatedValue it]
+                                          (and (some? it) (some? (.-value it)))))
+                               EvaluatedValue/REVERSE_INSERT_ORDER)
+                      (lambda Consumer ^void [^EvaluatedValue it]
+                        (.execute throwableCollector
+                                  (lambda ThrowableCollector$Executable ^void []
+                                    (.close it (.-closeAction this))))))
+            (.assertEmpty throwableCollector)))
+        (finally (set! (.-closed this) true)))))
+
+  (method ^:public get [this ^N namespace key]
+    (let [storedValue (.getStoredValue this (^:diamond CompositeKey. namespace key))]
+      (StoredValue/evaluateIfNotNull storedValue)))
+
+  (method ^:public get :type-params [T] :throws [NamespacedHierarchicalStoreException] ^T [this
+                                                                                           ^N namespace
+                                                                                           key
+                                                                                           ^{:tag (Class T)} requiredType]
+    (let [value (.get this namespace key)] (.castToRequiredType this key value requiredType)))
+
+  (method ^:public getOrComputeIfAbsent :type-params [K V] [this ^N namespace ^K key
+                                                            ^{:tag (Function K V)} defaultCreator]
+    (Preconditions/notNull defaultCreator "defaultCreator must not be null")
+    (let [^{:tag (CompositeKey N)} compositeKey (^:diamond CompositeKey. namespace key)
+          ^:mutable storedValue (.getStoredValue this compositeKey)]
+      (when (nil? storedValue)
+        (set! storedValue
+              (cast StoredValue
+                    (.computeIfAbsent (.-storedValues this)
+                                      compositeKey
+                                      (lambda Function ^StoredValue [^CompositeKey __]
+                                        (.storedValue
+                                          this
+                                          (MemoizingSupplier.
+                                            (lambda Supplier []
+                                              (.rejectIfClosed this)
+                                              (.apply defaultCreator key)))))))))
+      (.evaluate storedValue)))
+
+  (method ^:public getOrComputeIfAbsent :type-params [K V] :throws [NamespacedHierarchicalStoreException] ^V [this
+                                                                                                              ^N namespace
+                                                                                                              ^K key
+                                                                                                              ^{:tag (Function K V)} defaultCreator
+                                                                                                              ^{:tag (Class V)} requiredType]
+    (let [value (.getOrComputeIfAbsent this namespace key defaultCreator)]
+      (.castToRequiredType this key value requiredType)))
+
+  (method ^:public put :throws [NamespacedHierarchicalStoreException] [this ^N namespace key value]
+    (.rejectIfClosed this)
+    (let [oldValue (cast StoredValue
+                         (.put (.-storedValues this)
+                               (^:diamond CompositeKey. namespace key)
+                               (.storedValue this (lambda Supplier [] value))))]
+      (StoredValue/evaluateIfNotNull oldValue)))
+
+  (method ^:public remove [this ^N namespace key]
+    (.rejectIfClosed this)
+    (let [previous (cast StoredValue
+                         (.remove (.-storedValues this) (^:diamond CompositeKey. namespace key)))]
+      (StoredValue/evaluateIfNotNull previous)))
+
+  (method ^:public remove :type-params [T] :throws [NamespacedHierarchicalStoreException] ^T [this
+                                                                                              ^N namespace
+                                                                                              key
+                                                                                              ^{:tag (Class T)} requiredType]
+    (.rejectIfClosed this)
+    (let [value (.remove this namespace key)] (.castToRequiredType this key value requiredType)))
+
+  (method ^:private storedValue ^StoredValue [this ^{:tag (Supplier Object)} value]
+    (StoredValue. (.getAndIncrement (.-insertOrderSequence this)) value))
+
+  (method ^:private getStoredValue ^StoredValue [this ^{:tag (CompositeKey N)} compositeKey]
+    (let [storedValue (cast StoredValue (.get (.-storedValues this) compositeKey))]
+      (cond
+        (some? storedValue) storedValue
+        (some? (.-parentStore this)) (.getStoredValue (.-parentStore this) compositeKey))))
+
+  (method ^:private castToRequiredType :type-params [T] ^T [this key value
+                                                            ^{:tag (Class T)} requiredType]
+    (Preconditions/notNull requiredType "requiredType must not be null")
+    (when (some? value)
+      (if (ReflectionUtils/isAssignableTo value requiredType)
+          (if (.isPrimitive requiredType)
+              (.cast (ReflectionUtils/getWrapperType requiredType) value)
+              (.cast requiredType value))
+          (throw
+            (NamespacedHierarchicalStoreException.
+              (String/format
+                "Object stored under key [%s] is not of required type [%s], but was [%s]: %s"
+                (new Object/1 [key (.getName requiredType) (.getName (.getClass value)) value])))))))
+
+  (method ^:private rejectIfClosed ^void [this]
+    (when (.-closed this)
+      (throw
+        (NamespacedHierarchicalStoreException.
+          "A NamespacedHierarchicalStore cannot be modified or queried after it has been closed"))))
+
+  (defclass ^:private ^:static CompositeKey
+    :type-params [N]
+
+    (field ^:private ^:final ^N namespace)
+
+    (field ^:private ^:final key)
+
+    (constructor ^:private [this ^N namespace key]
+      (set! (.-namespace this) (Preconditions/notNull namespace "namespace must not be null"))
+      (set! (.-key this) (Preconditions/notNull key "key must not be null")))
+
+    (method ^:public equals ^boolean [this o]
+      (cond
+        (identical? this o) true
+        (or (nil? o) (not (identical? (.getClass this) (.getClass o)))) false
+        :else
+          (let [^{:tag (CompositeKey ?)} that (cast CompositeKey o)]
+            (and (.equals (.-namespace this) (.-namespace that))
+                 (.equals (.-key this) (.-key that))))))
+
+    (method ^:public hashCode ^int [this]
+      (Objects/hash (.-namespace this) (.-key this))))
+
+  (defclass ^:private ^:static StoredValue
+    (field ^:private ^:final ^int order)
+
+    (field ^:private ^:final ^{:tag (Supplier Object)} supplier)
+
+    (constructor [this ^int order ^{:tag (Supplier Object)} supplier]
+      (set! (.-order this) order)
+      (set! (.-supplier this) supplier))
+
+    (method ^:private evaluateSafely :type-params [N] ^{:tag (EvaluatedValue N)} [this
+                                                                                  ^{:tag (CompositeKey N)} compositeKey]
+      (try
+        (^:diamond EvaluatedValue. compositeKey (.-order this) (.evaluate this))
+        (catch Throwable t (UnrecoverableExceptions/rethrowIfUnrecoverable t) nil)))
+
+    (method ^:private evaluate [this] (.get (.-supplier this)))
+
+    (method ^:static evaluateIfNotNull [^StoredValue value]
+      (when (some? value) (.evaluate value))))
+
+  (defclass ^:private ^:static EvaluatedValue
+    :type-params [N]
+
+    (field ^:private ^:static ^:final ^{:tag (Comparator (EvaluatedValue ?))} REVERSE_INSERT_ORDER
+      (.reversed
+        (Comparator/comparing (lambda Function ^Integer [^EvaluatedValue it] (.-order it)))))
+
+    (field ^:private ^:final ^{:tag (CompositeKey N)} compositeKey)
+
+    (field ^:private ^:final ^int order)
+
+    (field ^:private ^:final value)
+
+    (constructor ^:private [this ^{:tag (CompositeKey N)} compositeKey ^int order value]
+      (set! (.-compositeKey this) compositeKey)
+      (set! (.-order this) order)
+      (set! (.-value this) value))
+
+    (method ^:private close :throws [Throwable] ^void [this ^{:tag (CloseAction N)} closeAction]
+      (.close closeAction
+              (.-namespace (.-compositeKey this))
+              (.-key (.-compositeKey this))
+              (.-value this))))
+
+  (defclass ^:private ^:static MemoizingSupplier
+    :implements [(Supplier Object)]
+
+    (field ^:private ^:static ^:final NO_VALUE_SET (Object.))
+
+    (field ^:private ^:final ^{:tag (Supplier Object)} delegate)
+
+    (field ^:private ^:volatile value NO_VALUE_SET)
+
+    (constructor ^:private [this ^{:tag (Supplier Object)} delegate]
+      (set! (.-delegate this) delegate))
+
+    (method ^:public get [this]
+      (when (identical? (.-value this) NO_VALUE_SET) (.computeValue this))
+      (when (instance? Failure (.-value this))
+        (throw (ExceptionUtils/throwAsUncheckedException
+                 (.-throwable (cast Failure (.-value this))))))
+      (.-value this))
+
+    (method ^:private ^:synchronized computeValue ^void [this]
+      (try
+        (when (identical? (.-value this) NO_VALUE_SET)
+          (set! (.-value this) (.get (.-delegate this))))
+        (catch Throwable t
+          (set! (.-value this) (Failure. t))
+          (UnrecoverableExceptions/rethrowIfUnrecoverable t))))
+
+    (defclass ^:private ^:static Failure
+      (field ^:private ^:final ^Throwable throwable)
+
+      (constructor ^:public [this ^Throwable throwable]
+        (set! (.-throwable this) throwable))))
+
+  (defclass ^:public ^{FunctionalInterface true} ^:interface CloseAction
+    :type-params [N]
+
+    (method ^:static ^{API {:status API$Status/MAINTAINED :since "1.13.3"}} closeAutoCloseables :type-params [N] ^{:tag (CloseAction N)} []
+      (lambda CloseAction ^void [__ ___ value]
+        (when (instance? AutoCloseable value) (.close (cast AutoCloseable value)))))
+
+    (method close :throws [Throwable] ^void [this ^N namespace key value])))

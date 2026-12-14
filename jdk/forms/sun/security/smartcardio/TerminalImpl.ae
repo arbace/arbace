@@ -1,0 +1,84 @@
+;; Converted from jdk26u src/java.smartcardio/share/classes/sun/security/smartcardio/TerminalImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.smartcardio)
+
+(import '(javax.smartcardio Card CardException CardNotPresentException CardPermission CardTerminal))
+
+(defclass ^:final TerminalImpl
+  :extends CardTerminal
+
+  (field ^:final ^long contextId)
+
+  (field ^:final ^String name)
+
+  (field ^:private ^CardImpl card)
+
+  (constructor [this ^long contextId ^String name]
+    (set! (.-contextId this) contextId)
+    (set! (.-name this) name))
+
+  (method ^:public getName ^String [this] name)
+
+  (method ^:public ^:synchronized connect :throws [CardException] ^Card [this ^String protocol]
+    (let [sm (System/getSecurityManager)]
+      (when (some? sm) (.checkPermission sm (CardPermission. name "connect")))
+      (when (some? card)
+        (if (.isValid card)
+            (let [cardProto (.getProtocol card)]
+              (if (or (.equals protocol "*") (.equalsIgnoreCase protocol cardProto))
+                  (return card)
+                  (throw (CardException.
+                           (java-str "Cannot connect using "
+                                     protocol
+                                     ", connection already established using "
+                                     cardProto)))))
+            (set! card nil)))
+      (try
+        (set! card (CardImpl. this protocol))
+        card
+        (catch PCSCException e
+          (if (or (== (.-code e) PCSC/SCARD_W_REMOVED_CARD)
+                  (== (.-code e) PCSC/SCARD_E_NO_SMARTCARD))
+              (throw (CardNotPresentException. "No card present" e))
+              (throw (CardException. "connect() failed" e)))))))
+
+  (method ^:public isCardPresent :throws [CardException] ^boolean [this]
+    (try
+      (let [status (PCSC/SCardGetStatusChange contextId
+                                              0
+                                              (new int/1 [PCSC/SCARD_STATE_UNAWARE])
+                                              (new String/1 [name]))]
+        (not (== (bit-and-int (aget status 0) PCSC/SCARD_STATE_PRESENT) 0)))
+      (catch PCSCException e (throw (CardException. "isCardPresent() failed" e)))))
+
+  (method ^:private waitForCard :throws [CardException] ^boolean [this ^boolean wantPresent
+                                                                  ^:mutable ^long timeout]
+    (when (< timeout 0) (throw (IllegalArgumentException. "timeout must not be negative")))
+    (when (== timeout 0) (set! timeout PCSC/TIMEOUT_INFINITE))
+    (let [^:mutable status (new int/1 [PCSC/SCARD_STATE_UNAWARE])
+          readers (new String/1 [name])]
+      (try
+        (set! status (PCSC/SCardGetStatusChange contextId 0 status readers))
+        (let [^:mutable present (not (== (bit-and-int (aget status 0) PCSC/SCARD_STATE_PRESENT) 0))]
+          (if (= wantPresent present)
+              true
+              (let [end (unchecked-add (System/currentTimeMillis) timeout)]
+                (while (and (not (= wantPresent present)) (not (== timeout 0)))
+                  (when-not (== timeout PCSC/TIMEOUT_INFINITE)
+                    (set! timeout (Math/max (unchecked-subtract end (System/currentTimeMillis)) 0)))
+                  (set! status (PCSC/SCardGetStatusChange contextId timeout status readers))
+                  (set! present (not (== (bit-and-int (aget status 0) PCSC/SCARD_STATE_PRESENT) 0))))
+                (= wantPresent present))))
+        (catch PCSCException e
+          (if (== (.-code e) PCSC/SCARD_E_TIMEOUT)
+              false
+              (throw (CardException. "waitForCard() failed" e)))))))
+
+  (method ^:public waitForCardPresent :throws [CardException] ^boolean [this ^long timeout]
+    (.waitForCard this true timeout))
+
+  (method ^:public waitForCardAbsent :throws [CardException] ^boolean [this ^long timeout]
+    (.waitForCard this false timeout))
+
+  (method ^:public toString ^String [this]
+    (java-str "PC/SC terminal " name)))

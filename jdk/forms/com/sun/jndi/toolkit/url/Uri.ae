@@ -1,0 +1,216 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/toolkit/url/Uri.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.toolkit.url)
+
+(import '(java.net MalformedURLException URI URISyntaxException)
+        '(jdk.internal.util Exceptions))
+
+(defclass ^:public Uri
+  (defclass ^:public ^:enum ParseMode
+    (constants STRICT COMPAT LEGACY))
+
+  (field ^:protected ^String uri)
+
+  (field ^:protected ^String scheme)
+
+  (field ^:protected ^String host nil)
+
+  (field ^:protected ^int port -1)
+
+  (field ^:protected ^boolean hasAuthority)
+
+  (field ^:protected ^String path)
+
+  (field ^:protected ^String query nil)
+
+  (field ^:protected ^String fragment)
+
+  (constructor :throws [MalformedURLException] ^:public [this ^String uri]
+    (.init this uri))
+
+  (constructor ^:protected [this])
+
+  (method ^:protected parseMode ^ParseMode [this] ParseMode/COMPAT)
+
+  (method ^:protected init :throws [MalformedURLException] ^void [this ^String uri]
+    (set! (.-uri this) uri)
+    (.parse this uri (.parseMode this)))
+
+  (method ^:public getScheme ^String [this] scheme)
+
+  (method ^:public getHost ^String [this] host)
+
+  (method ^:public getPort ^int [this] port)
+
+  (method ^:public getPath ^String [this] path)
+
+  (method ^:public getQuery ^String [this] query)
+
+  (method ^:public toString ^String [this] uri)
+
+  (method ^:private parse :throws [MalformedURLException] ^void [this ^String uri ^ParseMode mode]
+    (switch mode
+      STRICT (.parseStrict this uri)
+      COMPAT (.parseCompat this uri)
+      LEGACY (.parseLegacy this uri)))
+
+  (method ^:private newMalformedURLException ^MalformedURLException [this ^String prefix ^String msg]
+    (MalformedURLException.
+      (java-str prefix
+                (Exceptions/formatMsg
+                  (.prefixWith (Exceptions/filterNonSocketInfo msg)
+                               ^String (if (.isEmpty prefix) "" ": "))))))
+
+  (method ^:private parseStrict :throws [MalformedURLException] ^void [this ^String uri]
+    (try
+      (if (not (.isSchemeOnly this uri))
+          (let [u (URI. uri)]
+            (set! scheme (.getScheme u))
+            (when (nil? scheme) (throw (.newMalformedURLException this "Invalid URI" uri)))
+            (let [auth (.getRawAuthority u)]
+              (set! hasAuthority (some? auth))
+              (when hasAuthority
+                (let [host (.getHost u)
+                      port (.getPort u)]
+                  (when (some? host) (set! (.-host this) host))
+                  (when-not (== port -1) (set! (.-port this) port))
+                  (let [hostport (java-str (if (nil? host) "" host)
+                                           (if (== port -1) "" (java-str ":" port)))]
+                    (when-not (.equals hostport auth)
+                      (throw (.newMalformedURLException this "unsupported authority" auth))))))
+              (set! path (.getRawPath u))
+              (when (some? (.getRawQuery u)) (set! query (java-str "?" (.getRawQuery u))))
+              (when (some? (.getRawFragment u))
+                (when-not (.acceptsFragment this)
+                  (throw (.newMalformedURLException this "URI fragments not supported" uri)))
+                (set! fragment (java-str "#" (.getRawFragment u))))))
+          (let [s (.substring uri 0 (.indexOf uri \:))
+                u (URI. (java-str uri "/"))]
+            (when (or (not (.equals s (.getScheme u)))
+                      (not (.checkSchemeOnly this uri (.getScheme u))))
+              (throw (.newInvalidURISchemeException this uri)))
+            (set! scheme s)
+            (set! path "")))
+      (catch URISyntaxException e
+        (let [mue (.newMalformedURLException this "" (.getMessage e))]
+          (.initCause mue e)
+          (throw mue)))))
+
+  (method ^:private parseCompat :throws [MalformedURLException] ^void [this ^String uri]
+    (let [^:mutable ^int i 0]
+      (set! i (.indexOf uri \:))
+      (let [slash (.indexOf uri \/)
+            ^:mutable qmark (.indexOf uri \?)
+            fmark (.indexOf uri \#)]
+        (when (or (or (or (< i 0) (and (> slash 0) (> i slash))) (and (> qmark 0) (> i qmark)))
+                  (and (> fmark 0) (> i fmark)))
+          (throw (.newMalformedURLException this "Invalid URI" uri)))
+        (when (> fmark -1)
+          (when-not (.acceptsFragment this)
+            (throw (.newMalformedURLException this "URI fragments not supported" uri))))
+        (when (== i (unchecked-subtract-int (.length uri) 1))
+          (when-not (.isSchemeOnly this uri) (throw (.newInvalidURISchemeException this uri))))
+        (set! scheme (.substring uri 0 i))
+        (set! i (unchecked-inc-int i))
+        (set! hasAuthority (.startsWith uri "//" i))
+        (when (and (> fmark -1) (> qmark fmark)) (set! qmark -1))
+        (let [^int endp (cond (> qmark -1) qmark (> fmark -1) fmark :else (.length uri))]
+          (when hasAuthority
+            (set! i (unchecked-add-int i 2))
+            (let [starta i
+                  ^:mutable enda (.indexOf uri \/ i)]
+              (when (or (== enda -1) (and (> qmark -1) (< qmark enda))) (set! enda qmark))
+              (when (or (== enda -1) (and (> fmark -1) (< fmark enda))) (set! enda fmark))
+              (when (< enda 0) (set! enda (.length uri)))
+              (if (.startsWith uri ":" i)
+                  (do
+                    (set! i (unchecked-inc-int i))
+                    (set! host "")
+                    (when (> enda i) (set! port (Integer/parseInt (.substring uri i enda)))))
+                  (try
+                    (let [u (URI. (java-str (.substring uri 0 enda) "/"))
+                          auth (.substring uri starta enda)]
+                      (set! host (.getHost u))
+                      (set! port (.getPort u))
+                      (let [p (.getRawPath u)
+                            q (.getRawQuery u)
+                            f (.getRawFragment u)
+                            ui (.getRawUserInfo u)]
+                        (when (some? ui)
+                          (throw (.newMalformedURLException
+                                   this
+                                   "user info not supported in authority"
+                                   ui)))
+                        (when-not (.equals "/" p)
+                          (throw (.newMalformedURLException this "invalid authority" auth)))
+                        (when (some? q)
+                          (throw (.newMalformedURLException
+                                   this
+                                   "invalid trailing characters in authority '?'"
+                                   (java-str "?" q))))
+                        (when (some? f)
+                          (throw (.newMalformedURLException
+                                   this
+                                   "invalid trailing characters in authority: '#'"
+                                   (java-str "#" f))))
+                        (let [hostport (java-str
+                                         (if (nil? host) "" host)
+                                         (if (== port -1) "" (java-str ":" port)))]
+                          (when-not (.equals auth hostport)
+                            (throw
+                              (.newMalformedURLException
+                                this
+                                "Authority component is not server-based, or contains user info. Unsupported authority"
+                                auth))))))
+                    (catch URISyntaxException e
+                      (let [mue (.newMalformedURLException this "" (.getMessage e))]
+                        (.initCause mue e)
+                        (throw mue)))))
+              (set! i enda)))
+          (set! path (.substring uri i endp))
+          (when (> qmark -1)
+            (if (> fmark -1)
+                (set! query (.substring uri qmark fmark))
+                (set! query (.substring uri qmark))))
+          (when (> fmark -1) (set! fragment (.substring uri fmark)))))))
+
+  (method ^:protected isSchemeOnly ^boolean [this ^String uri] false)
+
+  (method ^:protected checkSchemeOnly ^boolean [this ^String uri ^String scheme]
+    (.equals uri (java-str scheme ":")))
+
+  (method ^:protected newInvalidURISchemeException ^MalformedURLException [this ^String uri]
+    (MalformedURLException. (java-str "Invalid URI scheme: " uri)))
+
+  (method ^:protected acceptsFragment ^boolean [this]
+    (identical? (.parseMode this) ParseMode/LEGACY))
+
+  (method ^:private parseLegacy :throws [MalformedURLException] ^void [this ^String uri]
+    (let [^:mutable ^int i 0]
+      (set! i (.indexOf uri \:))
+      (when (< i 0) (throw (MalformedURLException. (java-str "Invalid URI: " uri))))
+      (set! scheme (.substring uri 0 i))
+      (set! i (unchecked-inc-int i))
+      (set! hasAuthority (.startsWith uri "//" i))
+      (when hasAuthority
+        (set! i (unchecked-add-int i 2))
+        (let [^:mutable slash (.indexOf uri \/ i)]
+          (when (< slash 0) (set! slash (.length uri)))
+          (if (.startsWith uri "[" i)
+              (let [brac (.indexOf uri \] (unchecked-add-int i 1))]
+                (when (or (< brac 0) (> brac slash))
+                  (throw (MalformedURLException. (java-str "Invalid URI: " uri))))
+                (set! host (.substring uri i (unchecked-add-int brac 1)))
+                (set! i (unchecked-add-int brac 1)))
+              (let [colon (.indexOf uri \: i)
+                    ^int hostEnd (if (or (< colon 0) (> colon slash)) slash colon)]
+                (when (< i hostEnd) (set! host (.substring uri i hostEnd)))
+                (set! i hostEnd)))
+          (when (and (< (unchecked-add-int i 1) slash) (.startsWith uri ":" i))
+            (set! i (unchecked-inc-int i))
+            (set! port (Integer/parseInt (.substring uri i slash))))
+          (set! i slash)))
+      (let [qmark (.indexOf uri \? i)]
+        (if (< qmark 0)
+            (set! path (.substring uri i))
+            (do (set! path (.substring uri i qmark)) (set! query (.substring uri qmark))))))))

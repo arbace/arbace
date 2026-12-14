@@ -1,0 +1,196 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/InlineSingleBlockHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.modules.decompiler.stats CatchAllStatement
+                                              CatchStatement
+                                              DoStatement
+                                              DoStatement$Type
+                                              DummyExitStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statement$EdgeDirection
+                                              SwitchStatement
+                                              SynchronizedStatement)
+        '(java.util ArrayList Iterator List))
+
+(defclass ^:public ^:final InlineSingleBlockHelper
+  (method ^:public ^:static inlineSingleBlocks ^boolean [^RootStatement root]
+    (let [^:mutable res false]
+      (let [^:mutable progress true]
+        (while progress
+          (set! progress (InlineSingleBlockHelper/inlineSingleBlocksRec root))
+          (set! res ^:eager (or res progress))))
+      (when res (SequenceHelper/condenseSequences root))
+      res))
+
+  (method ^:private ^:static inlineSingleBlocksRec ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res
+              (let [a-1 res b-2 (InlineSingleBlockHelper/inlineSingleBlocksRec st)] (or a-1 b-2))))
+      (when-instance [^SequenceStatement seq stat]
+        (loop [^int i 1]
+          (if (< i (.size (.getStats seq)))
+              (if (InlineSingleBlockHelper/isInlineable seq i)
+                  (do (InlineSingleBlockHelper/inlineBlock seq i) (return true))
+                  (recur (unchecked-inc-int i)))
+              nil)))
+      res))
+
+  (method ^:private ^:static inlineBlock ^void [^SequenceStatement seq ^int index]
+    (let [first (cast Statement (.get (.getStats seq) index))
+          pre (cast Statement (.get (.getStats seq) (unchecked-subtract-int index 1)))]
+      (.removeSuccessor pre (.getFirstSuccessor pre))
+      (let [edge (cast StatEdge (.get (.getPredecessorEdges first 4) 0))
+            source (.getSource edge)
+            parent (.getParent source)]
+        (.removeSuccessor source edge)
+        (let [^{:tag (List Statement)} lst (^:diamond ArrayList.)]
+          (loop [^int i (unchecked-subtract-int (.size (.getStats seq)) 1)]
+            (when (>= i index)
+              (.add lst 0 (cast Statement (.remove (.getStats seq) i)))
+              (recur (unchecked-dec-int i))))
+          (if (and (and (instance? IfStatement parent) (== (.-iftype (cast IfStatement parent)) 0))
+                   (identical? source (.getFirst parent)))
+              (let [ifparent (cast IfStatement parent)
+                    block (SequenceStatement. lst)]
+                (.setAllParent block)
+                (let [newedge (StatEdge. 1 source block)]
+                  (.addSuccessor source newedge)
+                  (.setIfEdge ifparent newedge)
+                  (.setIfstat ifparent block)
+                  (.addWithKey (.getStats ifparent) block (Integer/valueOf (.-id block)))
+                  (.setParent block ifparent)))
+              (do
+                (.add lst 0 source)
+                (let [block (SequenceStatement. lst)]
+                  (.setAllParent block)
+                  (.replaceStatement parent source block)
+                  (for-each [^StatEdge prededge (.getPredecessorEdges block 8)]
+                    (.removePredecessor block prededge)
+                    (.changeEdgeNode (.getSource prededge)
+                                     Statement$EdgeDirection/FORWARD
+                                     prededge
+                                     source)
+                    (.addPredecessor source prededge)
+                    (.addLabeledEdge source prededge))
+                  (when (instance? SwitchStatement parent)
+                    (.sortEdgesAndNodes (cast SwitchStatement parent)))
+                  (.addSuccessor source (StatEdge. 1 source first))
+                  (let [last (cast Statement
+                                   (.get (.getStats block)
+                                         (unchecked-subtract-int (.size (.getStats block)) 1)))]
+                    (when-not (.hasAnySuccessor last)
+                      (loop [^{:tag (Iterator StatEdge)} iterator (.iterator (.getLabelEdges last))]
+                        (when (.hasNext iterator)
+                          (let [labelEdge (cast StatEdge (.next iterator))]
+                            (if (and (== (.getType labelEdge) 4)
+                                     (MergeHelper/isDirectPath last (.getDestination labelEdge)))
+                                (let [^:mutable closure parent]
+                                  (while (not (MergeHelper/isDirectPath
+                                                closure
+                                                (.getDestination labelEdge)))
+                                    (set! closure (.getParent closure))
+                                    (when (nil? closure)
+                                      (throw (IllegalStateException.
+                                               "Where have we been inlined to?"))))
+                                  (set! (.-closure labelEdge) closure)
+                                  (.remove iterator)
+                                  (recur iterator))
+                                (recur iterator))))))))))))))
+
+  (method ^:public ^:static inlineBlockAt ^boolean [^SequenceStatement seq ^int index]
+    (if (and (and (>= index 1) (< index (.size (.getStats seq))))
+             (InlineSingleBlockHelper/isInlineable seq index))
+        (do (InlineSingleBlockHelper/inlineBlock seq index) true)
+        false))
+
+  (method ^:private ^:static isInlineable ^boolean [^SequenceStatement seq ^int index]
+    (let [first (cast Statement (.get (.getStats seq) index))
+          pre (cast Statement (.get (.getStats seq) (unchecked-subtract-int index 1)))]
+      (if (.hasBasicSuccEdge pre)
+          false
+          (let [^{:tag (List StatEdge)} lst (.getPredecessorEdges first 4)]
+            (when (== (.size lst) 1)
+              (let [edge (cast StatEdge (.get lst 0))]
+                (when (InlineSingleBlockHelper/sameCatchRanges edge)
+                  (when-not (.-canInline edge) (return false))
+                  (when-not (.-explicit edge)
+                    (loop [^int i index]
+                      (if (< i (.size (.getStats seq)))
+                          (if (not (InlineSingleBlockHelper/noExitLabels
+                                     (cast Statement (.get (.getStats seq) i))
+                                     seq))
+                              (return false)
+                              (recur (unchecked-inc-int i)))
+                          nil)))
+                  (when (instance? SwitchStatement (.getParent (.getSource edge)))
+                    (let [swst (cast SwitchStatement (.getParent (.getSource edge)))]
+                      (when (.isEmpty (.getCaseStatements swst)) (return false))
+                      (when (or (DecHelper/breaksToStatement (.getFirst swst) first)
+                                (DecHelper/pastCases (.getFirst swst) first))
+                        (return false))))
+                  (when (and (instance? SwitchStatement pre)
+                             (InlineSingleBlockHelper/isLoopCondition seq index first))
+                    (return false))
+                  (let [noPreSuccessors (not (.hasAnySuccessor pre))]
+                    (if noPreSuccessors (return false) (return true))))))
+            false))))
+
+  (method ^:private ^:static isLoopCondition ^boolean [^SequenceStatement seq ^int index
+                                                       ^Statement first]
+    (if (not (== index (unchecked-subtract-int (.size (.getStats seq)) 1)))
+        false
+        (if-instance [^DoStatement loop (.getParent seq)]
+          (if (identical? (.getLooptype loop) DoStatement$Type/INFINITE)
+              (if (identical? (.getFirst loop) seq)
+                  (if-instance [^IfStatement ifst first]
+                    (cond
+                      (some? (.getIfstat ifst)) false
+                      (some? (.getElsestat ifst)) false
+                      :else
+                        (do
+                          (for-each [^StatEdge edge (.getAllSuccessorEdges first)]
+                            (when (and (== (.getType edge) 8)
+                                       (identical? (.getDestination edge) loop))
+                              (return true)))
+                          false))
+                    false)
+                  false)
+              false)
+          false)))
+
+  (method ^:private ^:static sameCatchRanges ^boolean [^StatEdge edge]
+    (let [^:mutable from (.getSource edge)
+          to (.getDestination edge)]
+      (while true
+        (let [parent (.getParent from)]
+          (when (.containsStatementStrict parent to) (return true))
+          (cond
+            (or (instance? CatchStatement parent) (instance? CatchAllStatement parent))
+              (when (identical? (.getFirst parent) from) (return false))
+            (and (instance? SynchronizedStatement parent)
+                 (identical? (.get (.getStats parent) 1) from))
+              (return false))
+          (set! from parent)))))
+
+  (method ^:private ^:static noExitLabels ^boolean [^Statement block ^Statement sequence]
+    (for-each [^StatEdge edge (.getAllSuccessorEdges block)]
+      (when (and (and (not (== (.getType edge) 1))
+                      (not (instance? DummyExitStatement (.getDestination edge))))
+                 (not (.containsStatementStrict sequence (.getDestination edge))))
+        (return false)))
+    (for-each [^Statement st (.getStats block)]
+      (when-not (InlineSingleBlockHelper/noExitLabels st sequence) (return false)))
+    true)
+
+  (method ^:public ^:static isBreakEdgeLabeled ^boolean [^Statement source ^Statement closure]
+    (if (and (not (instance? DoStatement closure)) (not (instance? SwitchStatement closure)))
+        true
+        (let [parent (.getParent source)]
+          (and (not (identical? parent closure))
+               (or (or (instance? DoStatement parent) (instance? SwitchStatement parent))
+                   (InlineSingleBlockHelper/isBreakEdgeLabeled parent closure)))))))

@@ -1,0 +1,137 @@
+;; A program's start and end: its units' initialisation in link order (the translator's main
+;; class passes them as one Runnable), then Stdlib's at_exit (named "Pervasives.do_at_exit");
+;; an uncaught exception printed as OCaml's runtime prints it (Printexc's handler when the program
+;; links Printexc, else "Fatal error: exception ..."), status 2; exit's status; the runtime's
+;; fatal errors with their message.
+
+(in-ns 'ocaml.rt)
+
+(defclass ^:public ^:final Main
+
+  (method ^:public ^:static run ^int [^String/1 args ^Runnable inits]
+    (set! Rt/argv args)
+    (ExtGc/heapStart)
+    (Gil/lock)
+    ;; Runtime_events (OC219 (a)): the environment read at the start, the ring's file removed at the end
+    (ExtRtEvents/init)
+    (let [^:mutable ^int st 0]
+      (try
+        ;; (ocaml-aot, 2026-11-24) a C program that embeds OCaml: the stubs' own main, which initialises the units (CApi/embed), its
+        ;; status the program's; else the units' initialisation
+        (let [cst (CApi/embed inits)]
+          (when (< cst 0) (.run inits))
+          (Main/atExit)
+          (when (> cst 0) (set! st (unchecked-int cst))))
+        (catch Throwable e (set! st (Main/fail e))))
+      (Main/flushStd)
+      ;; the light level's C API server: the C's stdio flushed after OCaml's (as the compiled level's main, atEnd), queue 413
+      (CApi/finish)
+      (ExtRtEvents/destroy)
+      (Gil/unlock)
+      st))
+
+  ;; the runtime's state as before any program ran (a runner that runs several programs in one
+  ;; process: the next program's units are initialised afresh)
+  ;; the program's units in link order (the runner's files, M__main left out): Dynlink's main program units (OC220 (a) at the AOT
+  ;; levels, queue 355; oi's Program.Units)
+  (field ^:public ^:static ^String/1 units (new String/1 0))
+  (field ^:static ^:final ^java.util.HashSet unitSet (java.util.HashSet.))
+  (method ^:public ^:static setUnits ^void [^String/1 u]
+    (set! units u)
+    (.clear unitSet)
+    (loop [^int i 0] (when (< i (alength u)) (.add unitSet (aget u i)) (recur (unchecked-inc-int i)))))
+  ;; Dynlink's plugins at the light level (queue 373, ExtCore's caml_oi_dynlink_*): the runner's loader (test/ocaml/o2j/run.ae: a
+  ;; Function of [VERB X], "parse" a plugin's Lambda text into [NAME DEPS REFS FORMS INIT], "define" the entry's FORMS into its INIT,
+  ;; a Runnable, "global" a unit's module block or nil), the plugins read (their entries, [NAME DEPS REFS FORMS INIT], by handle), the units they linked, the private ones
+  ;; hidden after their run (oi's Program.globals: a unit is a global when the program or a plugin linked it and it is not hidden)
+  (field ^:public ^:static ^java.util.function.Function loader nil)
+  (method ^:public ^:static setLoader ^void [^java.util.function.Function f] (set! loader f))
+  (field ^:public ^:static ^:final ^java.util.ArrayList plugins (java.util.ArrayList.))
+  (field ^:static ^:final ^java.util.HashSet pluginUnits (java.util.HashSet.))
+  (field ^:static ^:final ^java.util.HashSet hidden (java.util.HashSet.))
+  (method ^:public ^:static defined ^boolean [^String n]
+    (and (not (.contains hidden n)) (or (.contains unitSet n) (.contains pluginUnits n))))
+  (method ^:public ^:static linked ^void [^String n] (.remove hidden n) (.add pluginUnits n))
+  (method ^:public ^:static hide ^void [^String n] (.add hidden n))
+
+  (method ^:public ^:static reset ^void []
+    (.clear Rt/named)
+    (set! exitCode -1)
+    (.clear plugins)
+    (.clear pluginUnits)
+    (.clear hidden)
+    (set! Rt/depth 0)
+    (set! Rt/hopBase 0)
+    (.clear ExtUnix/env)
+    (set! ExtCore/ooId 0)
+    (Effects/reset)
+    (set! ExtThread/seq 0)
+    (set! ExtThread/started 0)
+    (set! ExtThread/made 0)
+    (ExtIo/reset)
+    (ExtRtEvents/reset)
+    (ExtGc/memprofReset)
+    (Bt/reset)
+    (Oi/reset)
+    (set! ExtSys/exeName nil))
+
+  ;; (queue 603) exit in a thread other than the program's main one (a domain's, a fiber a domain resumed, a system thread's): the
+  ;; process ends with its status, as caml_sys_exit ends it from any domain; the batch runner (test/ocaml/o2j/run.ae, batch
+  ;; true) instead takes the status as the program's (exitCode) and ends its process after the program's row (status 4), the main
+  ;; thread left running (parallel/mctest's fourth worker exits from a fiber the second domain resumed; the domain's thread made it
+  ;; its Error result and the main domain went on waiting for work)
+  (field ^:public ^:static ^boolean batch false)
+  (field ^:public ^:static ^int exitCode -1)
+  (method ^:public ^:static otherExit ^void [^int code]
+    (Main/flushStd)
+    (if batch
+      (set! exitCode code)
+      (System/exit code)))
+
+  (method ^:public ^:static atExit ^void []
+    (let [f (.get Rt/named "Pervasives.do_at_exit")]
+      (when (some? f) (Rt/ap1 f Rt/UNIT))))
+
+  (method ^:public ^:static flushStd ^void []
+    (.flush System/out)
+    (.flush System/err))
+
+  (method ^:public ^:static fail ^int [^Throwable e]
+    (cond
+      (instance? Exit e) (.-code (cast Exit e))
+      (instance? Fatal e) (do (Main/flushQuiet)
+                              (.println System/err (.getMessage e))
+                              (.-code (cast Fatal e)))
+      ;; caml_fatal_uncaught_exception after the raise's stash: every slot in flight (Bt, OC217 (a))
+      (instance? Exn e) (do (Bt/stash e 0) (Bt/unwind 0) (Main/uncaught (.-v (cast Exn e))))
+      (instance? StackOverflowError e) (Main/uncaught Rt/Stack_overflow)
+      :else (do (Main/flushQuiet)
+                (.println System/err (java-str "o2j: Java exception " e))
+                (when (some? (System/getenv "O2J_TRACE")) (.printStackTrace e))
+                125)))
+
+  (method ^:static flushQuiet ^void []
+    (try (ExtIo/flushStd) (catch Throwable _ nil))
+    (Main/flushStd))
+
+  (method ^:public ^:static uncaught ^int [exn]
+    (try
+      (let [h (.get Rt/named "Printexc.handle_uncaught_exception")]
+        (if (some? h)
+          (do (Rt/ap2 h exn Rt/FALSE) 2)
+          (let [msg (Rt/formatException exn)
+                act Bt/active
+                kept (Bt/saveBuf)]
+            ;; printexc.c's default_fatal_uncaught_exception: at_exit with the backtraces off, the backtrace kept
+            (set! Bt/active false)
+            (try (Main/atExit) (catch Exn _ nil))
+            (set! Bt/active act)
+            (Bt/restoreBuf kept)
+            (Main/flushStd)
+            (.print System/err (java-str "Fatal error: exception " msg "\n"))
+            (Bt/print)
+            (.flush System/err)
+            2)))
+      (catch Exit x (.-code x))
+      (catch Exn _ 2)
+      (catch Fatal f (.println System/err (.getMessage f)) (.-code f)))))

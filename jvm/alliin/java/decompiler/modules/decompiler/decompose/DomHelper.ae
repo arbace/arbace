@@ -1,0 +1,920 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/decompose/DomHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.decompose)
+
+(import '(decompiler.api.plugin GraphParser)
+        '(decompiler.code FullInstructionSequence Instruction JumpInstruction SwitchInstruction)
+        '(decompiler.code.cfg BasicBlock ControlFlowGraph)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.main.rels MethodProcessor)
+        '(decompiler.modules.decompiler LabelHelper SequenceHelper StatEdge ValidationHelper)
+        '(decompiler.modules.decompiler.deobfuscator IrreducibleCFGDeobfuscator)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              CatchStatement
+                                              DoStatement
+                                              DummyExitStatement
+                                              GeneralStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statement$EdgeDirection
+                                              Statement$LastBasicType
+                                              SwitchStatement
+                                              SynchronizedStatement)
+        '(decompiler.modules.decompiler.vars VarProcessor)
+        '(decompiler.struct StructMethod)
+        '(decompiler.util DotExporter InterpreterUtil)
+        '(decompiler.util.collections VBStyleCollection)
+        '(decompiler.util.collections.fixed FastFixedSet FastFixedSetFactory)
+        '(java.util ArrayDeque
+                    ArrayList
+                    Comparator
+                    Deque
+                    HashMap
+                    HashSet
+                    LinkedHashMap
+                    LinkedHashSet
+                    LinkedList
+                    List
+                    Set)
+        '(java.util.function Function))
+
+(defclass ^:public ^:final DomHelper
+  :implements [GraphParser]
+
+  (method ^:public createStatement ^RootStatement [this ^ControlFlowGraph graph ^StructMethod mt]
+    (DomHelper/parseGraph graph mt 0))
+
+  (method ^:private ^:static graphToStatement ^RootStatement [^ControlFlowGraph graph
+                                                              ^StructMethod mt]
+    (let [^{:tag (VBStyleCollection Statement Integer)} stats (^:diamond VBStyleCollection.)
+          ^{:tag (VBStyleCollection BasicBlock Integer)} blocks (.getBlocks graph)]
+      (for-each [^BasicBlock block blocks]
+        (.addWithKey stats (BasicBlockStatement. block) (Integer/valueOf (.-id block))))
+      (let [firstblock (.getFirst graph)
+            firstst (cast Statement (.getWithKey stats (Integer/valueOf (.-id firstblock))))
+            dummyexit (DummyExitStatement.)]
+        (if (and (<= (.size stats) 1) (not (.isSuccessor firstblock firstblock)))
+            (let [root (RootStatement. firstst dummyexit mt)]
+              (.addSuccessor firstst (StatEdge. 4 firstst dummyexit root))
+              root)
+            (let [^Statement general (GeneralStatement. firstst stats nil)]
+              (for-each [^BasicBlock block blocks]
+                (let [stat (cast Statement (.getWithKey stats (Integer/valueOf (.-id block))))]
+                  (for-each [^BasicBlock succ (.getSuccs block)]
+                    (let [^:mutable stsucc (cast
+                                             Statement
+                                             (.getWithKey stats (Integer/valueOf (.-id succ))))
+                          ^:mutable ^int type 0]
+                      (cond
+                        (identical? stsucc firstst) (do (set! type 8) (set! stsucc general))
+                        (.contains (.getFinallyExits graph) block)
+                          (do (set! type 32) (set! stsucc dummyexit))
+                        (== (.-id succ) (.-id (.getLast graph)))
+                          (do (set! type 4) (set! stsucc dummyexit))
+                        :else (set! type 1))
+                      (.addSuccessor stat
+                                     (StatEdge. type
+                                                stat
+                                                stsucc
+                                                ^Statement (when-not (== type 1) general)))))
+                  (for-each [^BasicBlock succex (.getSuccExceptions block)]
+                    (let [stsuccex (cast Statement
+                                         (.getWithKey stats (Integer/valueOf (.-id succex))))
+                          range (.getExceptionRange graph succex block)]
+                      (when-not (.isCircular range)
+                        (.addSuccessor stat (StatEdge. stat stsuccex (.getExceptionTypes range))))))))
+              (.buildContinueSet general)
+              (.buildMonitorFlags general)
+              (RootStatement. general dummyexit mt))))))
+
+  (method ^:public ^:static calcPostDominators ^{:tag (VBStyleCollection (List Integer) Integer)} [^Statement general]
+    (let [^{:tag (HashMap Statement (FastFixedSet Statement))} lists (^:diamond HashMap.)
+          schelper (StrongConnectivityHelper. general)
+          ^{:tag (List (List Statement))} components (.getComponents schelper)
+          ^{:tag (List Statement)} lstStats (.getPostReversePostOrderList
+                                              general
+                                              (StrongConnectivityHelper/getExitReps components))
+          ^{:tag (FastFixedSetFactory Statement)} factory (FastFixedSetFactory/create lstStats)
+          ^{:tag (FastFixedSet Statement)} setFlagNodes (.createCopiedSet factory)
+          ^{:tag (FastFixedSet Statement)} initSet (.createCopiedSet factory)]
+      (for-each [^{:tag (List Statement)} component components]
+        (let [^:mutable ^{:tag (FastFixedSet Statement)} tmpSet nil]
+          (if (StrongConnectivityHelper/isExitComponent component)
+              (do (set! tmpSet (.createEmptySet factory)) (.addAll tmpSet component))
+              (set! tmpSet (.getCopy initSet)))
+          (for-each [^Statement stat component] (.put lists stat tmpSet))))
+      (loop []
+        (for-each [^Statement stat lstStats]
+          (when (.contains setFlagNodes stat)
+            (.remove setFlagNodes stat)
+            (let [^{:tag (FastFixedSet Statement)} doms (cast FastFixedSet (.get lists stat))
+                  ^{:tag (FastFixedSet Statement)} domsSuccs (.createEmptySet factory)
+                  ^{:tag (List Statement)} successors (.getNeighbours
+                                                        stat
+                                                        1
+                                                        Statement$EdgeDirection/FORWARD)]
+              (loop [^int j 0]
+                (when (< j (.size successors))
+                  (let [succ (cast Statement (.get successors j))
+                        ^{:tag (FastFixedSet Statement)} succlst (cast
+                                                                   FastFixedSet
+                                                                   (.get lists succ))]
+                    (if (== j 0)
+                        (do (.union domsSuccs succlst) (recur (unchecked-inc-int j)))
+                        (do (.intersection domsSuccs succlst) (recur (unchecked-inc-int j)))))))
+              (when-not (.contains domsSuccs stat) (.add domsSuccs stat))
+              (when-not (InterpreterUtil/equalObjects domsSuccs doms)
+                (.put lists stat domsSuccs)
+                (for-each [^Statement pred (.getNeighbours stat 1 Statement$EdgeDirection/BACKWARD)]
+                  (.add setFlagNodes pred))))))
+        (when-not (.isEmpty setFlagNodes) (recur)))
+      (let [^{:tag (VBStyleCollection (List Integer) Integer)} postDominators
+              (^:diamond VBStyleCollection.)
+            ^{:tag (List Statement)} lstRevPost (.getReversePostOrderList general)
+            ^{:tag (HashMap Integer Integer)} mapSortOrder (^:diamond HashMap.)]
+        (loop [^int i 0]
+          (when (< i (.size lstRevPost))
+            (.put mapSortOrder
+                  (Integer/valueOf (.-id (cast Statement (.get lstRevPost i))))
+                  (Integer/valueOf i))
+            (recur (unchecked-inc-int i))))
+        (for-each [^Statement st lstStats]
+          (let [^{:tag (List Integer)} lstPosts (^:diamond ArrayList.)]
+            (for-each [^Statement stt (cast FastFixedSet (.get lists st))]
+              (.add lstPosts (Integer/valueOf (.-id stt))))
+            (.sort lstPosts
+                   (Comparator/comparing
+                     (method-ref Function ^Integer [Integer] mapSortOrder HashMap/.get)))
+            (when (and (> (.size lstPosts) 1)
+                       (== (.intValue (cast Integer (.get lstPosts 0))) (.-id st)))
+              (.add lstPosts (cast Integer (^[int] List/.remove lstPosts 0))))
+            (.addWithKey postDominators lstPosts (Integer/valueOf (.-id st)))))
+        postDominators)))
+
+  (method ^:public ^:static parseGraph ^RootStatement [^ControlFlowGraph graph ^StructMethod mt
+                                                       ^int iteration]
+    (let [root (DomHelper/graphToStatement graph mt)]
+      (.addComments root graph)
+      (let [tracer (DomTracer. (java-str "domhelper_" iteration) mt)]
+        (if (DomHelper/processStatement root root (^:diamond LinkedHashMap.) tracer)
+            (do
+              (.set MethodProcessor/debugCurrentlyDecompiling root)
+              (LabelHelper/lowContinueLabels root (^:diamond LinkedHashSet.))
+              (SequenceHelper/condenseSequences root)
+              (.buildMonitorFlags root)
+              (DomHelper/buildSynchronized root)
+              root)
+            (do
+              (DotExporter/errorToDotFile graph mt "parseGraphFail")
+              (DotExporter/errorToDotFile root mt "parseGraphFailStat")
+              (throw (RuntimeException. "parsing failure!")))))))
+
+  (method ^:public ^:static removeSynchronizedHandler ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-1 res b-2 (DomHelper/removeSynchronizedHandler st)] (or a-1 b-2))))
+      (when (instance? SynchronizedStatement stat)
+        (.removeExc (cast SynchronizedStatement stat))
+        (set! res true))
+      res))
+
+  (method ^:public ^:static buildSynchronized ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-3 res b-4 (DomHelper/buildSynchronized st)] (or a-3 b-4))))
+      (let [^:mutable ^boolean found false]
+        (when (instance? SequenceStatement stat)
+          (loop []
+            (set! found false)
+            (let [^{:tag (List Statement)} lst (.getStats stat)]
+              (loop [^int i 0]
+                (when (< i (unchecked-subtract-int (.size lst) 1))
+                  (let [current (cast Statement (.get lst i))]
+                    (if (.isMonitorEnter current)
+                        (let [^:mutable next (cast Statement (.get lst (unchecked-add-int i 1)))
+                              nextDirect next]
+                          (while (instance? SequenceStatement next) (set! next (.getFirst next)))
+                          (if-instance [^CatchAllStatement ca next]
+                            (let [^:mutable headOk (.containsMonitorExitOrAthrow (.getFirst ca))]
+                              (when-not headOk (set! headOk (DomHelper/hasNoExits (.getFirst ca))))
+                              (when-not headOk (set! headOk (.isFinally ca)))
+                              (when-not headOk (set! headOk (DomHelper/releasedAfter ca)))
+                              (if (and headOk (.containsMonitorExit (.getHandler ca)))
+                                  (do
+                                    (.markMonitorexitDead (.getFirst ca))
+                                    (.markMonitorexitDead (.getHandler ca))
+                                    (for-each [^StatEdge edge (.getSuccessorEdgeView ca 1)]
+                                      (.markMonitorexitDead (.getDestination edge)))
+                                    (for-each [^StatEdge edge (.getSuccessorEdgeView
+                                                                (.getParent ca)
+                                                                1)]
+                                      (.markMonitorexitDead (.getDestination edge)))
+                                    (.removeSuccessor
+                                      current
+                                      (cast StatEdge
+                                            (.get (.getSuccessorEdges current 1073741824) 0)))
+                                    (for-each [^StatEdge edge (.getPredecessorEdges
+                                                                current
+                                                                1073741824)]
+                                      (.removePredecessor current edge)
+                                      (.changeEdgeNode
+                                        (.getSource edge)
+                                        Statement$EdgeDirection/FORWARD
+                                        edge
+                                        nextDirect)
+                                      (.addPredecessor nextDirect edge))
+                                    (.removeWithKey
+                                      (.getStats stat)
+                                      (Integer/valueOf (.-id current)))
+                                    (.setFirst stat (cast Statement (.get (.getStats stat) 0)))
+                                    (let [sync (SynchronizedStatement.
+                                                 current
+                                                 (.getFirst ca)
+                                                 (.getHandler ca))]
+                                      (.setAllParent sync)
+                                      (for-each [^StatEdge edge (^:diamond HashSet.
+                                                                  (.getLabelEdges ca))]
+                                        (.addLabeledEdge sync edge))
+                                      (.addSuccessor current (StatEdge. 1 current (.getFirst ca)))
+                                      (.replaceStatement (.getParent ca) ca sync)
+                                      (set! found true)
+                                      (set! res true)))
+                                  (recur (unchecked-inc-int i))))
+                            (recur (unchecked-inc-int i))))
+                        (recur (unchecked-inc-int i)))))))
+            (when found (recur))))
+        res)))
+
+  (method ^:private ^:static releasedAfter ^boolean [^CatchAllStatement ca]
+    (for-each [^StatEdge edge (.getSuccessorEdgeView ca 1)]
+      (when (.containsMonitorExitOrAthrow (.getDestination edge)) (return true)))
+    false)
+
+  (method ^:private ^:static hasNoExits ^boolean [^Statement head]
+    (let [^{:tag (Deque Statement)} stack (^:diamond ArrayDeque.)]
+      (.add stack head)
+      (while (not (.isEmpty stack))
+        (let [stat (cast Statement (.removeFirst stack))]
+          (for-each [^StatEdge suc (.getSuccessorEdges stat 1073741824)]
+            (when-not (.containsStatement head (.getDestination suc)) (return false)))
+          (.addAll stack (.getStats stat))))
+      true))
+
+  (method ^:private ^:static processStatement ^boolean [^Statement general ^RootStatement root
+                                                        ^:mutable ^{:tag (HashMap Integer (Set Integer))} mapExtPost
+                                                        ^DomTracer tracer]
+    (.info tracer general "process statement")
+    (if (instance? RootStatement general)
+        (let [stat (.getFirst general)]
+          (if (instance? BasicBlockStatement stat)
+              true
+              (let [complete (DomHelper/processStatement stat root mapExtPost tracer)]
+                (when complete (.replaceStatement general stat (.getFirst stat)))
+                complete)))
+        (let [^:mutable mapRefreshed (.isEmpty mapExtPost)
+              ^:mutable relaxed false]
+          (loop [^int mapstage 0]
+            (when (< mapstage 2)
+              (let [^:mutable ^int reducibility 0]
+                (while (< reducibility 5)
+                  (when (> reducibility 0)
+                    (when-not (IrreducibleCFGDeobfuscator/isStatementIrreducible general)
+                      (.error tracer general "Flow not irreducible, but could not decompose")
+                      (if (or (== mapstage 1) mapRefreshed)
+                          (if (not relaxed)
+                              (do
+                                (.warn tracer general "Relaxing the region refusals")
+                                (set! relaxed true)
+                                (set! reducibility -1)
+                                (set! mapExtPost (^:diamond HashMap.))
+                                (set! mapRefreshed true)
+                                (set! reducibility (unchecked-inc-int reducibility))
+                                (continue))
+                              (do
+                                (.writeMessage (DecompilerContext/getLogger)
+                                               "Statement cannot be decomposed although reducible!"
+                                               IAlliinLogger$Severity/ERROR)
+                                (break)))
+                          (break)))
+                    (when-not (IrreducibleCFGDeobfuscator/splitIrreducibleNode general)
+                      (.error tracer general "Could not split irreducible flow")
+                      (.writeMessage (DecompilerContext/getLogger)
+                                     "Irreducible statement cannot be decomposed!"
+                                     IAlliinLogger$Severity/ERROR)
+                      (break))
+                    (.warn tracer general (java-str "Split irreducible flow: " reducibility))
+                    (when (and (== reducibility 4) (or (== mapstage 1) mapRefreshed))
+                      (.writeMessage (DecompilerContext/getLogger)
+                                     "Irreducible statement too complex to be decomposed!"
+                                     IAlliinLogger$Severity/ERROR)
+                      (.error tracer general "Flow too complex to be decomposed!")
+                      (.addComment
+                        root
+                        "$AL: Irreducible bytecode has more than 5 nodes in sequence and was not entirely decomposed"
+                        true))
+                    (.addComment root
+                                 "$AL: Irreducible bytecode was duplicated to produce valid code")
+                    (set! mapExtPost (^:diamond HashMap.))
+                    (set! mapRefreshed true))
+                  (loop [^int i 0]
+                    (when (< i 2)
+                      (let [forceall (not (== i 0))]
+                        (if forceall
+                            (.info tracer general "Force-all iteration")
+                            (.info tracer general "First iteration"))
+                        (while true
+                          (.info tracer general "Find simple statements")
+                          (when (DomHelper/findSimpleStatements general mapExtPost tracer)
+                            (.success tracer general "Found some simple statements")
+                            (set! reducibility 0))
+                          (when (.isPlaceholder (cast GeneralStatement general))
+                            (.success tracer general "All simple statements found")
+                            (return true))
+                          (let [stat (DomHelper/findGeneralStatement
+                                       general
+                                       forceall
+                                       relaxed
+                                       mapExtPost)]
+                            (when (nil? stat)
+                              (.info tracer general "No new general statement found")
+                              (break))
+                            (.successCreated tracer
+                                             general
+                                             (java-str
+                                               "Found general statement: "
+                                               stat
+                                               " ("
+                                               (.getStats stat)
+                                               ")")
+                                             stat)
+                            (let [complete (DomHelper/processStatement
+                                             stat
+                                             root
+                                             ^HashMap (if (identical? (.getFirst general) stat)
+                                                          mapExtPost
+                                                          (^:diamond HashMap.))
+                                             tracer)]
+                              (when-not complete
+                                (.error tracer
+                                        general
+                                        (java-str "General statement processing failed! " stat))
+                                (return false))
+                              (.replaceStatement general stat (.getFirst stat))
+                              (.success tracer
+                                        general
+                                        (java-str "General statement processing success " stat))
+                              (set! mapExtPost (^:diamond HashMap.))
+                              (set! mapRefreshed true)
+                              (set! reducibility 0))))
+                        (recur (unchecked-inc-int i)))))
+                  (set! reducibility (unchecked-inc-int reducibility))))
+              (if mapRefreshed
+                  (.error tracer general "Map already refreshed")
+                  (do
+                    (set! mapExtPost (^:diamond HashMap.))
+                    (.info tracer general "Refreshing map for retry")
+                    (recur (unchecked-inc-int mapstage))))))
+          (.error tracer general "Unable to decompose!")
+          false)))
+
+  (method ^:private ^:static findGeneralStatement ^Statement [^Statement stat ^boolean forceall
+                                                              ^boolean relaxed
+                                                              ^{:tag (HashMap Integer (Set Integer))} mapExtPost]
+    (let [^{:tag (VBStyleCollection Statement Integer)} stats (.getStats stat)]
+      (when (.isEmpty mapExtPost)
+        (let [extpost (FastExtendedPostdominanceHelper.)]
+          (.putAll mapExtPost (.getExtendedPostdominators extpost stat))))
+      (let [^:mutable ^{:tag (VBStyleCollection (List Integer) Integer)} vbPost nil]
+        (if forceall
+            (do
+              (set! vbPost (^:diamond VBStyleCollection.))
+              (for-each [^Statement st (.getPostReversePostOrderList stat)]
+                (let [^{:tag (Set Integer)} set (cast
+                                                  Set
+                                                  (.get mapExtPost (Integer/valueOf (.-id st))))]
+                  (when (some? set)
+                    (let [^{:tag (List Integer)} element (^:diamond ArrayList. (.size set))]
+                      (for-each [^Integer integer set]
+                        (let [s (cast Statement (.getWithKey stats integer))
+                              ^:mutable isSame true]
+                          (when (and (some? s) (.hasSuccessor s 32))
+                            (set! isSame (DomHelper/doesFinallyExitMatch st s)))
+                          (when (or (nil? s) isSame) (.add element integer))))
+                      (.addWithKey vbPost element (Integer/valueOf (.-id st)))))))
+              (let [^{:tag (Set Integer)} setFirst (cast
+                                                     Set
+                                                     (.get
+                                                       mapExtPost
+                                                       (Integer/valueOf (.-id (.getFirst stat)))))]
+                (when (some? setFirst)
+                  (for-each [^int id setFirst]
+                    (let [^:mutable ^{:tag (List Integer)} lst (cast
+                                                                 List
+                                                                 (.getWithKey
+                                                                   vbPost
+                                                                   (Integer/valueOf id)))]
+                      (when (nil? lst)
+                        (.addWithKey vbPost (set! lst (^:diamond ArrayList.)) (Integer/valueOf id)))
+                      (.add lst (Integer/valueOf id)))))))
+            (set! vbPost (DomHelper/calcPostDominators stat)))
+        (loop [^int k 0]
+          (when (< k (.size vbPost))
+            (let [headid (.intValue (cast Integer (.getKey vbPost k)))
+                  ^{:tag (List Integer)} posts (cast List (.get vbPost k))]
+              (if (or (.containsKey mapExtPost (Integer/valueOf headid))
+                      (and (== (.size posts) 1)
+                           (.equals (cast Integer (.get posts 0)) (Integer/valueOf headid))))
+                  (let [head (cast Statement (.getWithKey stats (Integer/valueOf headid)))
+                        ^{:tag (Set Integer)} setExtPosts (cast
+                                                            Set
+                                                            (.get
+                                                              mapExtPost
+                                                              (Integer/valueOf headid)))]
+                    (for-each [^int postId (DomHelper/preferHeadExit
+                                             stats
+                                             head
+                                             (DomHelper/preferGotoTargets stats posts))]
+                      (when (or (== postId headid) (.contains setExtPosts (Integer/valueOf postId)))
+                        (let [post (cast Statement (.getWithKey stats (Integer/valueOf postId)))]
+                          (when (some? post)
+                            (let [same (identical? post head)
+                                  ^{:tag (HashSet Statement)} setNodes (^:diamond LinkedHashSet.)
+                                  ^{:tag (HashSet Statement)} setPreds (^:diamond HashSet.)
+                                  ^{:tag (HashSet Statement)} setHandlers (^:diamond LinkedHashSet.)]
+                              (.add setHandlers head)
+                              (let [^:mutable ^boolean handlerFound false]
+                                (loop []
+                                  (set! handlerFound false)
+                                  (for-each [^Statement handler setHandlers]
+                                    (when-not (.contains setNodes handler)
+                                      (let [^:mutable addHandler (== (.size setNodes) 0)]
+                                        (when-not addHandler
+                                          (let [^{:tag (List Statement)} hdsupp (.getNeighbours
+                                                                                  handler
+                                                                                  2
+                                                                                  Statement$EdgeDirection/BACKWARD)]
+                                            (set!
+                                              addHandler
+                                              (and
+                                                (.containsAll setNodes hdsupp)
+                                                (or
+                                                  (> (.size setNodes) (.size hdsupp))
+                                                  (== (.size setNodes) 1))))))
+                                        (when addHandler
+                                          (let [^{:tag (LinkedList Statement)} lstStack
+                                                  (^:diamond LinkedList.)]
+                                            (.add lstStack handler)
+                                            (while (not (.isEmpty lstStack))
+                                              (let [st (cast
+                                                         Statement
+                                                         (^[int] LinkedList/.remove lstStack 0))]
+                                                (when (and
+                                                        (not (.contains setNodes st))
+                                                        (or same (not (identical? st post))))
+                                                  (.add setNodes st)
+                                                  (when-not (identical? st head)
+                                                    (.addAll
+                                                      setPreds
+                                                      (.getNeighbours
+                                                        st
+                                                        1
+                                                        Statement$EdgeDirection/BACKWARD)))
+                                                  (.addAll
+                                                    lstStack
+                                                    (.getNeighbours
+                                                      st
+                                                      1
+                                                      Statement$EdgeDirection/FORWARD))
+                                                  (.addAll
+                                                    setHandlers
+                                                    (.getNeighbours
+                                                      st
+                                                      2
+                                                      Statement$EdgeDirection/FORWARD)))))
+                                            (set! handlerFound true)
+                                            (.remove setHandlers handler)
+                                            (break))))))
+                                  (when handlerFound (recur)))
+                                (.clear setHandlers)
+                                (for-each [^Statement st setNodes]
+                                  (.addAll setHandlers
+                                           (.getNeighbours st 2 Statement$EdgeDirection/FORWARD)))
+                                (.removeAll setHandlers setNodes)
+                                (set! handlerFound true)
+                                (for-each [^Statement handler setHandlers]
+                                  (let [^{:tag (List Statement)} exceptionRange (.getNeighbours
+                                                                                  handler
+                                                                                  2
+                                                                                  Statement$EdgeDirection/BACKWARD)]
+                                    (when-not (.containsAll exceptionRange setNodes)
+                                      (set! handlerFound false)
+                                      (break))))
+                                (when handlerFound
+                                  (.removeAll setPreds setNodes)
+                                  (when (and (and
+                                               (and
+                                                 (and
+                                                   (.isEmpty setPreds)
+                                                   (or
+                                                     (or
+                                                       (> (.size setNodes) 1)
+                                                       (.contains
+                                                         (.getNeighbours
+                                                           head
+                                                           1
+                                                           Statement$EdgeDirection/BACKWARD)
+                                                         head))
+                                                     (and
+                                                       (and (not same) (instance? IfStatement head))
+                                                       (.contains
+                                                         (.getContinueSet head)
+                                                         (.getBasichead head)))))
+                                                 (< (.size setNodes) (.size stats)))
+                                               (DomHelper/checkSynchronizedCompleteness setNodes))
+                                             (or
+                                               relaxed
+                                               (and
+                                                 (and
+                                                   (not
+                                                     (DomHelper/exitInsideLoop
+                                                       head
+                                                       ^Statement (when-not same post)
+                                                       setNodes))
+                                                   (not
+                                                     (DomHelper/postInsideLoop
+                                                       head
+                                                       ^Statement (when-not same post)
+                                                       setNodes)))
+                                                 (not
+                                                   (DomHelper/postIsCaseGroup
+                                                     head
+                                                     ^Statement (when-not same post))))))
+                                    (let [^Statement res (GeneralStatement.
+                                                           head
+                                                           setNodes
+                                                           ^Statement (when-not same post))]
+                                      (.collapseNodesToStatement stat res)
+                                      (return res))))))))))
+                    (recur (unchecked-inc-int k)))
+                  (recur (unchecked-inc-int k))))))
+        nil)))
+
+  (method ^:private ^:static exitInsideLoop ^boolean [^Statement head ^Statement post
+                                                      ^{:tag (Set Statement)} setNodes]
+    (if (nil? post)
+        false
+        (let [^:mutable loop false
+              ^:mutable shared false]
+          (for-each [^Statement pred (.getNeighbours head 1 Statement$EdgeDirection/BACKWARD)]
+            (when-not (identical? pred head)
+              (when (.contains setNodes pred) (set! loop true))
+              (when (identical? pred post) (set! shared true))))
+          (if (or (not loop) (not shared))
+              false
+              (let [postRange (new int/1 [Integer/MAX_VALUE Integer/MIN_VALUE])]
+                (DomHelper/collectBlockRange post postRange)
+                (if (> (aget postRange 0) (aget postRange 1))
+                    false
+                    (let [headRange (new int/1 [Integer/MAX_VALUE Integer/MIN_VALUE])]
+                      (DomHelper/collectBlockRange head headRange)
+                      (and (<= (aget headRange 0) (aget headRange 1))
+                           (== (aget postRange 0) (aget headRange 1))))))))))
+
+  (method ^:private ^:static postIsCaseGroup ^boolean [^Statement head ^Statement post]
+    (if (or (nil? post) (not (identical? (.getLastBasicType head) Statement$LastBasicType/SWITCH)))
+        false
+        (if-instance [^BasicBlockStatement block head]
+          (let [seq (cast FullInstructionSequence
+                          (DecompilerContext/getContextProperty
+                            DecompilerContext/CURRENT_METHOD_SEQUENCE))
+                dest (.getBasichead post)]
+            (when (and (and (some? seq) (some? dest)) (> (.size (.getBlock dest)) 0))
+              (when-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+                (let [target (.getStartInstruction (.getBlock dest))
+                      def (.getDefaultDestination sw)]
+                  (when (and (and (>= def 0) (< def (.length seq)))
+                             (== (.-startOffset (.getInstr seq def)) target))
+                    (return false))
+                  (for-each [^int index (.getDestinations sw)]
+                    (when (and (and (>= index 0) (< index (.length seq)))
+                               (== (.-startOffset (.getInstr seq index)) target))
+                      (return true))))))
+            false)
+          false)))
+
+  (method ^:private ^:static postInsideLoop ^boolean [^Statement head ^Statement post
+                                                      ^{:tag (Set Statement)} setNodes]
+    (if (nil? post)
+        false
+        (let [^:mutable loop false]
+          (for-each [^Statement pred (.getNeighbours head 1 Statement$EdgeDirection/BACKWARD)]
+            (when (and (not (identical? pred head)) (.contains setNodes pred))
+              (set! loop true)
+              (break)))
+          (if (not loop)
+              false
+              (let [postRange (new int/1 [Integer/MAX_VALUE Integer/MIN_VALUE])]
+                (DomHelper/collectBlockRange post postRange)
+                (if (> (aget postRange 0) (aget postRange 1))
+                    false
+                    (let [basichead (.getBasichead head)]
+                      (if (or (nil? basichead) (== (.size (.getBlock basichead)) 0))
+                          false
+                          (let [^{:tag (Set Integer)} starts (^:diamond HashSet.)]
+                            (for-each [^Statement st setNodes]
+                              (DomHelper/collectBlockStarts st starts))
+                            (for-each [^BasicBlock succ (.getSuccs (.getBlock basichead))]
+                              (when (and (and (> (.size succ) 0)
+                                              (> (.getStartInstruction succ) (aget postRange 0)))
+                                         (or (not
+                                               (.contains
+                                                 starts
+                                                 (Integer/valueOf (.getStartInstruction succ))))
+                                             (DomHelper/swallowedExit
+                                               head
+                                               succ
+                                               post
+                                               (aget postRange 0)
+                                               setNodes)))
+                                (return true)))
+                            false)))))))))
+
+  (method ^:private ^:static swallowedExit ^boolean [^Statement head ^BasicBlock succ
+                                                     ^Statement post ^int postStart
+                                                     ^{:tag (Set Statement)} setNodes]
+    (if (not (.isEmpty (.getSuccessorEdges post 1)))
+        false
+        (let [^{:tag (Set Integer)} inhead (^:diamond HashSet.)]
+          (DomHelper/collectBlockStarts head inhead)
+          (.remove inhead (Integer/valueOf (.getStartInstruction (.getBlock (.getBasichead head)))))
+          (if (not (.contains inhead (Integer/valueOf (.getStartInstruction succ))))
+              false
+              (let [^:mutable past false]
+                (for-each [^Statement st setNodes]
+                  (when-not (identical? st head)
+                    (let [range (new int/1 [Integer/MAX_VALUE Integer/MIN_VALUE])]
+                      (DomHelper/collectBlockRange st range)
+                      (when (and (<= (aget range 0) (aget range 1)) (> (aget range 1) postStart))
+                        (return false))
+                      (when (and (.contains (.getNeighbours st 1 Statement$EdgeDirection/FORWARD)
+                                            head)
+                                 (>= (DomHelper/lastOffset st) postStart))
+                        (set! past true)))))
+                (or past (not (DomHelper/backEdgeFollows head postStart))))))))
+
+  (method ^:private ^:static backEdgeFollows ^boolean [^Statement head ^int postStart]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+      (if (nil? seq)
+          false
+          (let [start (.getStartInstruction (.getBlock (.getBasichead head)))]
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (if (>= (.-startOffset instr) postStart)
+                      (if-instance [^JumpInstruction jump instr]
+                        (if (or (== (.-opcode instr) 167) (== (.-opcode instr) 200))
+                            (if (== (.-startOffset (.getInstr seq (.-destination jump))) start)
+                                (return true)
+                                (recur (unchecked-inc-int i)))
+                            (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))))
+            false))))
+
+  (method ^:private ^:static lastOffset ^int [^Statement stat]
+    (let [^:mutable ^int max -1]
+      (if (instance? BasicBlockStatement stat)
+          (for-each [^int offset (.getInstrOldOffsets (.getBlock (cast BasicBlockStatement stat)))]
+            (set! max (Math/max max offset)))
+          (for-each [^Statement st (.getStats stat)]
+            (set! max (Math/max max (DomHelper/lastOffset st)))))
+      max))
+
+  (method ^:private ^:static collectBlockStarts ^void [^Statement stat ^{:tag (Set Integer)} starts]
+    (if (instance? BasicBlockStatement stat)
+        (let [block (.getBlock (cast BasicBlockStatement stat))]
+          (when (> (.size block) 0) (.add starts (Integer/valueOf (.getStartInstruction block)))))
+        (for-each [^Statement st (.getStats stat)] (DomHelper/collectBlockStarts st starts))))
+
+  (method ^:private ^:static collectBlockRange ^void [^Statement stat ^int/1 range]
+    (if (instance? BasicBlockStatement stat)
+        (let [block (.getBlock (cast BasicBlockStatement stat))]
+          (when (> (.size block) 0)
+            (aset range 0 (Math/min (aget range 0) (.getStartInstruction block)))
+            (aset range 1 (Math/max (aget range 1) (.getEndInstruction block)))))
+        (for-each [^Statement st (.getStats stat)] (DomHelper/collectBlockRange st range))))
+
+  (method ^:private ^:static doesFinallyExitMatch ^boolean [^Statement st ^Statement s]
+    (let [^{:tag (List StatEdge)} finallyExits (.getSuccessorEdgeView s 32)]
+      (ValidationHelper/validateTrue (== (.size finallyExits) 1)
+                                     "Must have just one exit from a finally end block")
+      (for-each [^StatEdge edge finallyExits]
+        (let [finallyEnd (.getSource edge)]
+          (for-each [^StatEdge pred (.getAllPredecessorEdges finallyEnd)]
+            (when (identical? (.getSource pred) st) (return true)))))
+      false))
+
+  (method ^:private ^:static checkSynchronizedCompleteness ^boolean [^{:tag (Set Statement)} setNodes]
+    (for-each [^Statement stat setNodes]
+      (when (.isMonitorEnter stat)
+        (let [^{:tag (List StatEdge)} lstSuccs (.getSuccessorEdges stat 1073741824)]
+          (when (or (not (== (.size lstSuccs) 1))
+                    (not (== (.getType (cast StatEdge (.get lstSuccs 0))) 1)))
+            (return false))
+          (when-not (.contains setNodes (.getDestination (cast StatEdge (.get lstSuccs 0))))
+            (return false)))))
+    true)
+
+  (method ^:private ^:static findSimpleStatements ^boolean [^Statement stat
+                                                            ^{:tag (HashMap Integer (Set Integer))} mapExtPost
+                                                            ^DomTracer tracer]
+    (let [^:mutable success false
+          ^:mutable ^boolean found false]
+      (loop []
+        (set! found false)
+        (for-each [^Statement st (.getPostReversePostOrderList stat)]
+          (let [result (DomHelper/detectStatement st)]
+            (when (some? result)
+              (when (and (and (and (instance? GeneralStatement stat)
+                                   (not (.isPlaceholder (cast GeneralStatement stat))))
+                              (identical? (.getFirst result) (.getFirst stat)))
+                         (== (.size (.getStats stat)) (.size (.getStats result))))
+                (.setPlaceholder (cast GeneralStatement stat) true))
+              (.collapseNodesToStatement stat result)
+              (.successCreated tracer
+                               stat
+                               (java-str "Transformed "
+                                         st
+                                         " to "
+                                         result
+                                         " ("
+                                         (.getStats result)
+                                         ")")
+                               result)
+              (when-not (.isEmpty mapExtPost)
+                (let [^{:tag (HashSet Integer)} setOldNodes (^:diamond HashSet.)]
+                  (for-each [^Statement old (.getStats result)]
+                    (.add setOldNodes (Integer/valueOf (.-id old))))
+                  (let [newid (Integer/valueOf (.-id result))]
+                    (for-each [^int key (^:diamond ArrayList. (.keySet mapExtPost))]
+                      (let [^{:tag (Set Integer)} set (cast
+                                                        Set
+                                                        (.get mapExtPost (Integer/valueOf key)))
+                            oldsize (.size set)]
+                        (.removeAll set setOldNodes)
+                        (cond
+                          (.contains setOldNodes (Integer/valueOf key))
+                            (do
+                              (.addAll (cast Set
+                                             (.computeIfAbsent
+                                               mapExtPost
+                                               newid
+                                               (lambda Function ^Set [^Integer k]
+                                                 (^:diamond LinkedHashSet.))))
+                                       set)
+                              (.remove mapExtPost (Integer/valueOf key)))
+                          (< (.size set) oldsize) (.add set newid)))))))
+              (set! found true)
+              (break))))
+        (when found (set! success true))
+        (when found (recur)))
+      success))
+
+  (method ^:private ^:static detectStatement ^Statement [^Statement head]
+    (let [^:mutable ^Statement res nil]
+      (if (nil? (set! res (DoStatement/isHead head)))
+          (if (nil? (set! res (SwitchStatement/isHead head)))
+              (if (nil? (set! res (IfStatement/isHead head)))
+                  (if (nil? (set! res (SequenceStatement/isHead2Block head)))
+                      (if (nil? (set! res (CatchStatement/isHead head)))
+                          (when (some? (set! res (CatchAllStatement/isHead head))) res)
+                          res)
+                      res)
+                  res)
+              res)
+          res)))
+
+  (method ^:private ^:static preferHeadExit ^{:tag (List Integer)} [^{:tag (VBStyleCollection Statement Integer)} stats
+                                                                    ^Statement head
+                                                                    ^{:tag (List Integer)} posts]
+    (let [varproc (cast VarProcessor
+                        (DecompilerContext/getContextProperty
+                          DecompilerContext/CURRENT_VAR_PROCESSOR))]
+      (if (or (nil? varproc) (not (.hasLVT varproc)))
+          posts
+          (if-instance [^BasicBlockStatement basichead head]
+            (cond
+              (< (.size posts) 2) posts
+              (== (.size (.getBlock basichead)) 0) posts
+              (not (== (.size (.getSuccs (.getBlock basichead))) 2)) posts
+              :else
+                (let [start (.getStartInstruction (.getBlock basichead))
+                      ^:mutable ^int back 0]
+                  (for-each [^BasicBlock pred (.getPreds (.getBlock basichead))]
+                    (when (and (> (.size pred) 0) (> (.getStartInstruction pred) start))
+                      (set! back (unchecked-inc-int back))))
+                  (if (< back 2)
+                      posts
+                      (let [^:mutable ^int exit -1]
+                        (for-each [^BasicBlock succ (.getSuccs (.getBlock basichead))]
+                          (when (and (> (.size succ) 0) (> (.getStartInstruction succ) exit))
+                            (set! exit (.getStartInstruction succ))))
+                        (if (< exit 0)
+                            posts
+                            (do
+                              (for-each [^int postId posts]
+                                (let [post (cast
+                                             Statement
+                                             (.getWithKey stats (Integer/valueOf postId)))]
+                                  (when (some? post)
+                                    (let [^{:tag (Set Integer)} starts (^:diamond HashSet.)]
+                                      (DomHelper/collectBlockStarts post starts)
+                                      (when (.contains starts (Integer/valueOf exit))
+                                        (let [^{:tag (List Integer)} ordered (^:diamond ArrayList.)]
+                                          (.add ordered (Integer/valueOf postId))
+                                          (for-each [^int other posts]
+                                            (when-not (== other postId)
+                                              (.add ordered (Integer/valueOf other))))
+                                          (return ordered)))))))
+                              posts))))))
+            posts))))
+
+  (method ^:private ^:static preferGotoTargets ^{:tag (List Integer)} [^{:tag (VBStyleCollection Statement Integer)} stats
+                                                                       ^{:tag (List Integer)} posts]
+    (if (< (.size posts) 2)
+        posts
+        (let [seq (cast FullInstructionSequence
+                        (DecompilerContext/getContextProperty
+                          DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+          (if (nil? seq)
+              posts
+              (let [^{:tag (List Integer)} targeted (^:diamond ArrayList.)
+                    ^{:tag (List Integer)} rest (^:diamond ArrayList.)]
+                (for-each [^int postId posts]
+                  (let [post (cast Statement (.getWithKey stats (Integer/valueOf postId)))]
+                    (when-not (DomHelper/leavesMethod post) (return posts))
+                    (if (DomHelper/isGotoTarget seq post)
+                        (.add targeted (Integer/valueOf postId))
+                        (.add rest (Integer/valueOf postId)))))
+                (if (or (.isEmpty targeted) (.isEmpty rest))
+                    posts
+                    (do (.addAll targeted rest) targeted)))))))
+
+  (method ^:private ^:static isGotoTarget ^boolean [^FullInstructionSequence seq ^Statement post]
+    (let [block (.getBasichead post)]
+      (if (nil? block)
+          false
+          (let [offset (.getStartInstruction (.getBlock block))
+                ^:mutable jumped false]
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (let [instr (.getInstr seq i)]
+                  (when (and (== (unchecked-add-int (.-startOffset instr) (.-length instr)) offset)
+                             (DomHelper/fallsThrough (.-opcode instr)))
+                    (return false))
+                  (if-instance [^JumpInstruction jump instr]
+                    (if (and (and (>= (.-destination jump) 0)
+                                  (< (.-destination jump) (.length seq)))
+                             (== (.-startOffset (.getInstr seq (.-destination jump))) offset))
+                        (do
+                          (when (and (not (== (.-opcode jump) 167)) (not (== (.-opcode jump) 200)))
+                            (return false))
+                          (set! jumped true)
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                    (if-instance [^SwitchInstruction sw instr]
+                      (do
+                        (when (DomHelper/targetsOffset seq (.getDefaultDestination sw) offset)
+                          (return false))
+                        (for-each [^int dest (.getDestinations sw)]
+                          (when (DomHelper/targetsOffset seq dest offset) (return false)))
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))))))
+            jumped))))
+
+  (method ^:private ^:static targetsOffset ^boolean [^FullInstructionSequence seq ^int index
+                                                     ^int offset]
+    (and (and (>= index 0) (< index (.length seq)))
+         (== (.-startOffset (.getInstr seq index)) offset)))
+
+  (method ^:private ^:static fallsThrough ^boolean [^int opcode]
+    (and (and (and (and (and (and (not (== opcode 167)) (not (== opcode 200)))
+                             (not (== opcode 169)))
+                        (not (== opcode 170)))
+                   (not (== opcode 171)))
+              (not (== opcode 191)))
+         (or (< opcode 172) (> opcode 177))))
+
+  (method ^:private ^:static leavesMethod ^boolean [^Statement post]
+    (if-instance [^BasicBlockStatement block post]
+      (let [^Instruction last (when-not (.isEmpty (.getSeq (.getBlock block)))
+                                (.getLastInstr (.getSeq (.getBlock block))))]
+        (and (some? last)
+             (or (and (>= (.-opcode last) 172) (<= (.-opcode last) 177)) (== (.-opcode last) 191))))
+      false)))

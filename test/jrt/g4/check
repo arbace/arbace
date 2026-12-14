@@ -1,0 +1,77 @@
+#!/bin/bash
+# The Java runtime checks of the Ghidra case study's G4 plan (A29, A33, A34, A35, A36, java.io.Console; doc/go/JRT-NOTES.md, "As built: G4's ..."):
+# each fixture of this directory, a Java program of a package jrtg4 that prints "ok" and exits 0 when its checks hold, read into
+# Java forms by repr/java (no javac: bin/repr-java read --no-javac) and run on an Arbace executable (the interpreter over the
+# runtime's classes: jrt, and the JDK's classes translated), or, with --jdk, compiled and run by jdk26u's JDK as the reference.
+# Light: seconds each, under 1 GB.
+#
+# Usage: test/jrt/g4/check [--jdk] [FIXTURE...]      FIXTURE: scan-jars, daemons, file-store, binder, charsets, atomics, console-null, console-tty (default all)
+# Environment: ARBACE_HOST_EXE (the executable the fixtures run on, and the tools' host; bin/lib/host.bash's default), REPR_JAVA_EXE
+# (javac's tool executable, which bin/repr-java reads with; its key checked unless REPR_JAVA_STALE_OK=1), G4_REAL_JAR (a real jar
+# for scan-jars: default junit 4.13.2's in the main checkout's .tmp/maven, when present).
+# The interpreted run holds what the interpreter's classes can show: binder's Unsafe.allocateInstance part is for translated
+# classes (-Djrt.alloc=false here), the program test/programs/databind's.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+cd "$root"
+jdk=0
+[ "${1:-}" = --jdk ] && { jdk=1; shift; }
+fixtures=${*:-scan-jars daemons file-store binder charsets atomics console-null console-tty}
+work=$root/.tmp/g4-check
+rm -rf "$work"; mkdir -p "$work/tmp"
+export TMPDIR=$work/tmp
+real=${G4_REAL_JAR:-${root%%/.tmp/*}/.tmp/maven/junit/junit/4.13.2/junit-4.13.2.jar}
+props=()
+if [ -f "$real" ]; then
+  unzip -Z1 "$real" > "$work/real.names"
+  props+=("-Djrt.real.jar=$real" "-Djrt.real.names=$work/real.names")
+fi
+if [ $jdk = 1 ]; then
+  . "$root/bin/lib/java26.bash"; arbace_use_java26 || exit 1
+  mkdir -p "$work/classes"; javac -nowarn -d "$work/classes" test/jrt/g4/*.java 2>/dev/null || { echo "javac failed"; exit 1; }
+else
+  mkdir -p "$work/forms"
+  bin/repr-java read --no-javac "$work/forms" test/jrt/g4 > "$work/read.log" 2>&1 || { cat "$work/read.log"; exit 1; }
+  . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || exit 1
+fi
+class() { case $1 in scan-jars) echo ScanJars ;; daemons) echo Daemons ;; file-store) echo FileStore ;; binder) echo Binder ;; charsets) echo Charsets ;; atomics) echo Atomics ;; console-*) echo Consoles ;; esac; }
+status=0
+for f in $fixtures; do
+  c=jrtg4.$(class "$f"); out=$work/$f.out; extra=()
+  case $f in
+    scan-jars) extra=("${props[@]}") ;;
+    file-store) extra=(-Djrt.print.doomed=1) ;;
+    binder) [ $jdk = 1 ] || extra=(-Djrt.alloc=false) ;;
+    console-null) extra=(-Djrt.console=null) ;;
+    console-tty) extra=(-Djrt.console=tty) ;;
+  esac
+  start=$(date +%s)
+  if [ $jdk = 1 ]; then
+    cmd=(timeout 120 java "${extra[@]}" -cp "$work/classes" "$c")
+  elif [ "$f" = daemons ]; then
+    # the program's own end: main returns, the non-daemon thread and the hook run, daemons are not waited for
+    cmd=(env ARBACE_PATH=$work/forms timeout 120 "$exe" -e "(require 'jrtg4) (jrtg4.Daemons/main (into-array String []))")
+  else
+    cmd=(env ARBACE_PATH=$work/forms timeout 120 "$exe" test/java/run.ae "$work/forms" "$c" "${extra[@]}")
+  fi
+  if [ "$f" = console-tty ]; then
+    # both standard streams a pseudo-terminal (script(1), util-linux), the child's status script's (-e)
+    script -qefc "$(printf '%q ' "${cmd[@]}")" /dev/null < /dev/null 2> "$out.err" | tr -d '\r' > "$out"; st=${PIPESTATUS[0]}
+  else
+    "${cmd[@]}" < /dev/null > "$out" 2> "$out.err"; st=$?
+  fi
+  secs=$(( $(date +%s) - start ))
+  want=ok
+  [ "$f" = daemons ] && want=$(printf 'pool: ok\nscheduled: ok\ntimer: ok\nlistener: ok\ncommon: daemon\nfixed: ok\ncached: ok\nmain returns\nnon-daemon done\nhook ran')
+  if [ "$f" = daemons ]; then got=$(cat "$out"); else got=$(grep -v '^\(real jar\|charsets\|doomed\)' "$out" | tail -1); fi
+  verdict=pass
+  [ "$st" = 0 ] && [ "$got" = "$want" ] || verdict=FAIL
+  if [ "$f" = file-store ] && [ $verdict = pass ]; then
+    d=$(sed -n 's/^doomed //p' "$out")
+    [ -n "$d" ] && [ ! -e "$d" ] || { verdict=FAIL; echo "  deleteOnExit: $d still exists"; }
+  fi
+  echo "$verdict  $f (${secs}s, status $st)"
+  if [ $verdict = FAIL ]; then status=1; grep -v '^doomed' "$out" | head -20 | sed 's/^/    /'; head -5 "$out.err" | sed 's/^/    err: /'; fi
+done
+exit $status

@@ -1,0 +1,285 @@
+(ns arbace.filecheck.cl
+  "The part of LLVM's CommandLine library FileCheck's command line goes through (doc/mlir/FILECHECK.md): a port of
+  llvm-project 23.1.5's llvm/lib/Support/CommandLine.cpp for FileCheck's options: cl::ParseCommandLineOptions with an
+  environment variable (FILECHECK_OPTS, tokenized as GNU's shell does), response files (@file), the argument loop
+  (LookupOption, HandlePrefixedOrGroupedOption with one-letter options grouping, ProvideOption, CommaSeparated values,
+  values taken from the next argument), the parsers' errors, LookupNearestOption's suggestion, and the positional
+  check file. Apache-2.0 WITH LLVM-exception.
+
+  The option table holds FileCheck's options (utils/FileCheck/FileCheck.cpp), WithColor's --color, the generic ones
+  (--help and its siblings, --version) and those the Support library registers in every tool, which are accepted
+  and have no effect here."
+  (:require [arbace.filecheck.core :as core]
+            [arbace.filecheck.sm :as sm :refer [w]])
+  (:import [arbace.filecheck.core R]))
+
+(set! *warn-on-reflection* true)
+
+(def options
+  "name -> spec. :kind is :bool, :str, :list (cl::list<std::string>), :enum-list, :uint, :uint-list, :bod
+  (boolOrDefault), :alias, :help, :version, or :ignore (a Support option: its value parsed as :as says, then dropped)."
+  {"check-prefixes" {:kind :list :comma true}
+   "check-prefix" {:kind :alias :of "check-prefixes" :comma true}
+   "comment-prefixes" {:kind :list :comma true}
+   "strict-whitespace" {:kind :bool}
+   "ignore-case" {:kind :bool}
+   "implicit-check-not" {:kind :list}
+   "D" {:kind :list :always-prefix true}
+   "allow-empty" {:kind :bool}
+   "allow-unused-prefixes" {:kind :bool}
+   "match-full-lines" {:kind :bool}
+   "enable-var-scope" {:kind :bool}
+   "allow-deprecated-dag-overlap" {:kind :bool}
+   "v" {:kind :bool}
+   "vv" {:kind :bool}
+   "input-file" {:kind :str}
+   "dump-input" {:kind :enum-list :values {"help" 3 "always" 2 "fail" 1 "never" 0}}
+   "dump-input-filter" {:kind :enum-list :values {"all" 3 "annotation-full" 2 "annotation" 1 "error" 0}}
+   "dump-input-context" {:kind :uint-list}
+   "dump-input-label-width" {:kind :uint}
+   "color" {:kind :bod}
+   "help" {:kind :help :text :help}
+   "h" {:kind :alias :of "help"}
+   "help-hidden" {:kind :help :text :help-hidden}
+   "help-list" {:kind :help :text :help-list}
+   "help-list-hidden" {:kind :help :text :help-list-hidden}
+   "version" {:kind :version}
+   "print-options" {:kind :ignore :as :bool}
+   "print-all-options" {:kind :ignore :as :bool}
+   "crash-diagnostics-dir" {:kind :ignore :as :str}
+   "debug-counter" {:kind :ignore :as :str :comma true}
+   "debug-counter-break-on-last" {:kind :ignore :as :bool}
+   "disable-symbolication" {:kind :ignore :as :bool}
+   "info-output-file" {:kind :ignore :as :str}
+   "print-debug-counter" {:kind :ignore :as :bool}
+   "print-debug-counter-queries" {:kind :ignore :as :bool}
+   "rng-seed" {:kind :ignore :as :ulong}
+   "sort-timers" {:kind :ignore :as :bool}
+   "stats" {:kind :ignore :as :bool}
+   "stats-json" {:kind :ignore :as :bool}
+   "track-memory" {:kind :ignore :as :bool}})
+
+(def nearest-order
+  "The order LookupNearestOption visits the options in (its OptionsMap's, a DenseMap's bucket order): it decides
+  between options at the same edit distance (doc/mlir/FILECHECK.md, \"Did you mean\")."
+  ["v" "D" "h" "vv" "check-prefixes" "check-prefix" "comment-prefixes" "strict-whitespace" "ignore-case"
+   "implicit-check-not" "allow-empty" "allow-unused-prefixes" "match-full-lines" "enable-var-scope"
+   "allow-deprecated-dag-overlap" "input-file" "dump-input" "dump-input-filter" "dump-input-context"
+   "dump-input-label-width" "color" "help" "help-hidden" "help-list" "help-list-hidden" "version" "print-options"
+   "print-all-options" "crash-diagnostics-dir" "debug-counter" "debug-counter-break-on-last" "disable-symbolication"
+   "info-output-file" "print-debug-counter" "print-debug-counter-queries" "rng-seed" "sort-timers" "stats"
+   "stats-json" "track-memory"])
+
+(defn- value-expected
+  "getValueExpectedFlag: :optional or :required."
+  [spec]
+  (case (:kind spec)
+    (:bool :bod :help :version) :optional
+    :alias (value-expected (options (:of spec)))
+    :ignore (if (= (:as spec) :bool) :optional :required)
+    :required))
+
+(defn tokenize-gnu
+  "cl::TokenizeGNUCommandLine."
+  [^String src]
+  (let [n (.length src) ws? #(contains? #{\space \tab \return \newline} %)
+        out (java.util.ArrayList.) tok (StringBuilder.)]
+    (loop [i 0 in-token false]
+      (if (>= i n)
+        (when in-token (.add out (.toString tok)))
+        (let [i (long (if in-token i (loop [i i] (if (and (< i n) (ws? (.charAt src i))) (recur (inc i)) i))))]
+          (if (>= i n)
+            nil
+            (let [c (.charAt src i)]
+              (cond
+                (and (< (inc i) n) (= c \\)) (do (.append tok (.charAt src (inc i))) (recur (+ i 2) true))
+                (or (= c \") (= c \'))
+                (let [j (long (loop [j (inc i)]
+                          (if (and (< j n) (not= (.charAt src j) c))
+                            (let [j (if (and (= (.charAt src j) \\) (not= (inc j) n)) (inc j) j)]
+                              (.append tok (.charAt src j)) (recur (inc j)))
+                            j)))]
+                  (if (>= j n)
+                    (.add out (.toString tok))
+                    (recur (inc j) true)))
+                (ws? c) (do (.add out (.toString tok)) (.setLength tok 0) (recur (inc i) false))
+                :else (do (.append tok c) (recur (inc i) true))))))))
+    (vec out)))
+
+(defn- resolve-file
+  "The file a name (a byte string, one char per byte) names, relative to cwd."
+  ^java.io.File [cwd ^String name]
+  (let [name (String. (.getBytes name java.nio.charset.StandardCharsets/ISO_8859_1) java.nio.charset.StandardCharsets/UTF_8)
+        f (java.io.File. name)] (if (or (.isAbsolute f) (nil? cwd)) f (java.io.File. (str cwd) name))))
+
+(defn- expand-response-files
+  "ExpansionContext::expandResponseFiles: each @file that exists replaced by its tokens, recursively."
+  [args cwd]
+  (loop [out [] args (seq args) depth 0]
+    (if-not args
+      out
+      (let [^String a (first args)]
+        (if (and (.startsWith a "@") (< depth 1000) (.isFile (resolve-file cwd (subs a 1))))
+          (let [bs (java.nio.file.Files/readAllBytes (.toPath (resolve-file cwd (subs a 1))))
+                s (String. bs java.nio.charset.StandardCharsets/ISO_8859_1)
+                s (if (.startsWith s "\u00ef\u00bb\u00bf") (subs s 3) s)]
+            (recur out (concat (tokenize-gnu s) (rest args)) (inc depth)))
+          (recur (conj out a) (next args) depth))))))
+
+(defn- print-arg ^String [^String name] (str (if (> (count name) 1) "--" "-") name))
+
+(defn- opt-error
+  "Option::error: \"FileCheck: for the -X option: Message\"."
+  [errs ^String name msg]
+  (w errs (str "FileCheck: for the " (print-arg name) " option: " msg "\n"))
+  true)
+
+(defn- parse-bool [^String v] (case v ("" "true" "TRUE" "True" "1") true ("false" "FALSE" "False" "0") false nil))
+
+(defn- handle-occurrence
+  "The option's parser and handleOccurrence: true on an error."
+  [state errs ^String name ^String value]
+  (let [spec (options name)
+        v (or value "")]
+    (case (:kind spec)
+      :alias (handle-occurrence state errs (:of spec) value)
+      :bool (let [b (parse-bool v)]
+              (if (nil? b) (opt-error errs name (str "'" v "' is invalid value for boolean argument! Try 0 or 1"))
+                  (do (vswap! state assoc name b) false)))
+      :bod (let [b (parse-bool v)]
+             (if (nil? b) (opt-error errs name (str "'" v "' is invalid value for boolean argument! Try 0 or 1"))
+                 (do (vswap! state assoc name b) false)))
+      :str (do (vswap! state assoc name v) false)
+      :list (do (vswap! state update name (fnil conj []) v) false)
+      :enum-list (if-let [x (get (:values spec) v)]
+                   (do (vswap! state update name (fnil conj []) x) false)
+                   (opt-error errs name (str "Cannot find option named '" v "'!")))
+      (:uint :uint-list)
+      (let [n (core/get-as-uint32 (R. v 0 (count v) 0) 0)]
+        (if (nil? n)
+          (opt-error errs name (str "'" v "' value invalid for uint argument!"))
+          (do (if (= (:kind spec) :uint) (vswap! state assoc name n) (vswap! state update name (fnil conj []) n))
+              false)))
+      :help (let [b (parse-bool v)]
+              (cond (nil? b) (opt-error errs name (str "'" v "' is invalid value for boolean argument! Try 0 or 1"))
+                    b (throw (ex-info "help" {::help (:text spec)}))
+                    :else false))
+      :version (let [b (parse-bool v)]
+                 (cond (nil? b) (opt-error errs name (str "'" v "' is invalid value for boolean argument! Try 0 or 1"))
+                       b (throw (ex-info "version" {::version true}))
+                       :else false))
+      :ignore (case (:as spec)
+                :bool (if (nil? (parse-bool v))
+                        (opt-error errs name (str "'" v "' is invalid value for boolean argument! Try 0 or 1"))
+                        false)
+                :ulong (if (nil? (core/consume-unsigned (R. v 0 (count v) 0) 0))
+                         (opt-error errs name (str "'" v "' value invalid for ulong argument!"))
+                         false)
+                false))))
+
+(defn- comma-separate-and-add
+  "CommaSeparateAndAddOccurrence."
+  [state errs name ^String value]
+  (let [spec (options name)]
+    (if (and (:comma spec) value)
+      (loop [^String v value]
+        (let [p (.indexOf v ",")]
+          (if (neg? p)
+            (handle-occurrence state errs name v)
+            (if (handle-occurrence state errs name (subs v 0 p)) true (recur (subs v (inc p)))))))
+      (handle-occurrence state errs name value))))
+
+(defn- lookup-option
+  "LookupOption: [name value] or nil; a name=value form only for an option that is not AlwaysPrefix."
+  [^String arg]
+  (when-not (empty? arg)
+    (let [eq (.indexOf arg "=")]
+      (if (neg? eq)
+        (when (options arg) [arg nil])
+        (let [nm (subs arg 0 eq) spec (options nm)]
+          (when (and spec (not (:always-prefix spec))) [nm (subs arg (inc eq))]))))))
+
+(defn- grouping? [name] (== 1 (count name)))
+(defn- prefixed-or-grouping? [name] (or (grouping? name) (:always-prefix (options name))))
+
+(defn- option-pred
+  "getOptionPred: the longest prefix of name that is an option satisfying pred, or nil."
+  [^String name pred]
+  (loop [n name]
+    (cond
+      (and (options n) (pred n)) n
+      (> (count n) 1) (recur (subs n 0 (dec (count n))))
+      :else nil)))
+
+(defn- prefixed-or-grouped
+  "HandlePrefixedOrGroupedOption: [name value] or nil; the grouped one-letter options before the last are given
+  their occurrence here."
+  [state errs error-parsing ^String arg]
+  (when (> (count arg) 1)
+    (loop [arg arg opt (option-pred arg prefixed-or-grouping?)]
+      (when opt
+        (let [len (count opt)
+              maybe (when (< len (count arg)) (subs arg len))]
+          (cond
+            (or (nil? maybe) (:always-prefix (options opt))) [opt maybe]
+            (.startsWith ^String maybe "=") [opt (subs maybe 1)]
+            (= (value-expected (options opt)) :required)
+            (do (opt-error errs opt "may not occur within a group!") (vreset! error-parsing true) nil)
+            :else
+            (do (when (handle-occurrence state errs opt nil) (vreset! error-parsing true))
+                (recur maybe (option-pred maybe grouping?)))))))))
+
+(defn- nearest-option
+  "LookupNearestOption: the suggestion's text, or nil."
+  [^String arg]
+  (when-not (empty? arg)
+    (let [eq (.indexOf arg "=") lhs (if (neg? eq) arg (subs arg 0 eq)) rhs (if (neg? eq) "" (subs arg (inc eq)))]
+      (loop [ns nearest-order best nil bd 0]
+        (if-let [nm (first ns)]
+          (let [d (sm/edit-distance nm lhs true bd)]
+            (if (or (nil? best) (< d bd))
+              (recur (rest ns) (if (empty? rhs) nm (str nm "=" rhs)) d)
+              (recur (rest ns) best bd)))
+          best)))))
+
+(defn parse-command-line
+  "cl::ParseCommandLineOptions(argc, argv, \"\", nullptr, nullptr, \"FILECHECK_OPTS\"): {:opts {name value} :positional
+  [...] :error bool}; a --help or --version throws its ex-info."
+  [argv0 args env-opts cwd errs]
+  (let [args (vec (concat (when env-opts (tokenize-gnu env-opts)) args))
+        args (expand-response-files args cwd)
+        n (count args)
+        state (volatile! {})
+        error-parsing (volatile! false)
+        positional (volatile! [])]
+    (loop [i 0 dashdash false]
+      (when (< i n)
+        (let [^String a (args i)]
+          (cond
+            (or (not (.startsWith a "-")) (= a "-") dashdash)
+            (do (vswap! positional conj a) (recur (inc i) dashdash))
+            (= a "--") (recur (inc i) true)
+            :else
+            (let [arg-name (subs a 1)
+                  arg-name (if (.startsWith arg-name "-") (subs arg-name 1) arg-name)
+                  found (or (lookup-option arg-name) (prefixed-or-grouped state errs error-parsing arg-name))]
+              (if-not found
+                (do (w errs (str "FileCheck: Unknown command line argument '" a "'.  Try: '" argv0 " --help'\n"))
+                    (when-let [nr (nearest-option arg-name)]
+                      (w errs (str "FileCheck: Did you mean '" (print-arg nr) "'?\n")))
+                    (vreset! error-parsing true)
+                    (recur (inc i) dashdash))
+                (let [[name value] found
+                      spec (options name)]
+                  (if (and (= (value-expected spec) :required) (nil? value))
+                    (if (or (>= (inc i) n) (:always-prefix spec))
+                      (do (opt-error errs name "requires a value!") (vreset! error-parsing true) (recur (inc i) dashdash))
+                      (do (when (comma-separate-and-add state errs name (args (inc i))) (vreset! error-parsing true))
+                          (recur (+ i 2) dashdash)))
+                    (do (when (comma-separate-and-add state errs name value) (vreset! error-parsing true))
+                        (recur (inc i) dashdash))))))))))
+    (when (> (count @positional) 1)
+      (w errs (str "FileCheck: Too many positional arguments specified!\nCan specify at most 1 positional arguments: See: "
+                   argv0 " --help\n"))
+      (vreset! error-parsing true))
+    {:opts @state :positional @positional :error @error-parsing}))

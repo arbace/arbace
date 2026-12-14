@@ -1,0 +1,549 @@
+#!/bin/bash
+# The round-trip oracle of repr/go over a corpus (doc/go/ROUNDTRIP.md): compares a candidate's Go
+# sources with the originals by tools/gocmp, at the levels tree, export and code.
+#
+# Usage: bin/repr-go check [OPTIONS] CANDIDATE
+#        bin/repr-go check --make identity|reprint|canon DIR
+#        bin/repr-go check --mutations [OPTIONS]
+#
+# CANDIDATE is laid out like GOROOT: CANDIDATE/src/<package dir>/*.go and CANDIDATE/test/....
+# The corpus, for the configuration:
+#   - every package of `go list std` (cmd is not in std) with Go files: GOROOT/src/P against
+#     CANDIDATE/src/P;
+#   - every single-file program of GOROOT/test for the configuration, as `gocmp tests`
+#     selects them (the rule the helper's corpus uses too, bin/repr-go corpus test): in a
+#     directory of Go's test driver, action run, runoutput, build, buildrun, compile or
+#     asmcheck, no other GOEXPERIMENT, matched by go/build (build constraints, file name).
+#     GOROOT/test/F against CANDIDATE/test/F; a program of several files (F,G.go: the
+#     extra files its action line names) against the same files. The list is written to
+#     the work directory (corpus-tests.txt).
+# --list-tests prints that list and exits; --list-errorchecks prints the error tests of one
+# program instead (gocmp tests -errorcheck: action errorcheck or errorcheckwithauto; goi's
+# check, doc/go/GOI-SPEC.md "As built: GR7b").
+# With --dirtests, the corpus is instead GOROOT/test's directory tests for the configuration
+# (gocmp tests -dirs; --list-dirtests prints them): FILE.go whose action is compiledir, rundir,
+# builddir or buildrundir, against CANDIDATE/test/FILE.dir, compared by gocmp -dirtest (both
+# sides compiled package by package as Go's test driver compiles them), at the levels tree,
+# export, code and run (the candidate run, its output compared with FILE.out, when the
+# configuration runs on this machine; ROUNDTRIP.md, "Directory tests").
+# --make writes a candidate made without forms: identity (a copy of the .go files of
+# GOROOT/src and GOROOT/test), reprint (gocmp reprint: go/printer over the trees without
+# comments or positions, the directives kept) or canon (gocmp reprint -canon: reprint after
+# respelling the trees in every way the tree level normalizes).
+# --mutations checks the oracle itself: for each package, and each operation (swap, const,
+# drop), one seeded mutation (gocmp mutate) compared with the original at all levels; reports
+# which levels catch it.
+#
+# Options:
+#   --goos tamago|linux  GOOS (default $REPR_GO_GOOS, else tamago); cgo is off (CGO_ENABLED=0)
+#   --arch amd64|arm64   GOARCH (default $REPR_GO_GOARCH, else amd64); also GOOS/GOARCH, both at once
+#   --levels L,...       tree, export, code (default all three), and run with --dirtests (its
+#                        default: all four)
+#   -j N                 parallel comparisons (default the number of cores)
+#   --only REGEX         only the corpus entries (import paths, test paths) matching REGEX
+#   --no-tests           packages only; --no-packages: tests only
+#   --with-tests         packages with their _test.go files (gocmp -tests: the trees of all
+#                        files, the export data and code of the package and its test
+#                        variants), test-only packages included; work directory GOOS-GOARCH-tests
+#   --controls FILE      the negative controls (GTS81 (a), doc/GATE-SURVEY.md "As built: GTS88 (b)"): lines "KIND SUBJECT REFERENCE"
+#                        (KIND package, test or dirtest; both the corpus entries' paths; # comments; other kinds,
+#                        text, are bin/repr-go roundtrip --text's; package controls are left with --with-tests;
+#                        "embed PACKAGE", --with-tests: the package's candidate with one of the Go files its tests
+#                        embed altered in its text alone, which must fail the code level, the user's decision of
+#                        2026-11-22): the candidate's SUBJECT compared by gocmp with the
+#                        ORIGINAL of REFERENCE, which must fail at the tree level (a dirtest's subject FILE.dir staged
+#                        under the reference's .go names, compared at the tree level alone). A control that passes fails the run
+#                        (exit 1, whatever else); one whose subject is not in the run, or does not pass tree there, is
+#                        left (reported). Rows CONTROL ok|FAILED|left KIND SUBJECT vs REFERENCE
+#   --reference FILE     results to compare with: an entry passing a level there and not here
+#                        is a regression, and so is an entry missing here (default: none; any
+#                        failure fails the run)
+#   --record FILE        also write the results as a reference (without times or paths)
+#   --known FILE         the known differences, with their reasons (test/repr/go/roundtrip-known.edn):
+#                        failing levels listed there are expected (reported, not failures);
+#                        failing levels not listed are unexpected and fail the run (with
+#                        --reference too)
+#   --dirtests           the directory tests only (above); work directory GOOS-GOARCH-dirtests
+#   --list-tests         print the test programs of the corpus for the configuration, exit
+#   --list-dirtests      print the directory tests for the configuration, exit
+#   --list-errorchecks   print the error tests of one program for the configuration, exit
+#   --ops OPS --seed N   for --mutations (default swap,const,drop and 1)
+# Environment: ARBACE_GOROOT (default /root/tamago-go: TamaGo's go1.27.1, which builds linux too),
+# REPR_GO_GOOS (default tamago), REPR_GO_GOARCH; GOCMP_EXEC, a command running the programs of
+# another GOARCH for --dirtests' level run (default for linux/arm64 on amd64: qemu-aarch64, when
+# installed);
+# REPR_GO_GOCMP_FLAGS, more flags for gocmp (e.g. -keep-positions).
+# Output under .tmp/repr-go-check/GOOS-GOARCH/: results.edn (read by the Clojure reader: one
+# entry per line, [:package|:test PATH {:tree :pass ...} "first line of the difference"]),
+# logs/ (gocmp's full output per entry), and a summary table on stdout.
+# Exit status: 0 when no entry fails (or, with --reference, nothing regressed).
+set -uo pipefail
+export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+goos=${REPR_GO_GOOS:-tamago}
+goarch=${REPR_GO_GOARCH:-amd64}
+levels=
+jobs=$(nproc)
+only=
+packages=1
+tests=1
+reference=
+controls=
+record=
+known=
+with_tests=
+dirtests=
+mode=check
+make_kind=
+ops=swap,const,drop
+seed=1
+
+if [ "${1:-}" = "--worker" ]; then
+  # --worker "KIND<tab>PATH<tab>A<tab>B<tab>LOG<tab>MUTDIR": one comparison (through xargs)
+  IFS=$'\t' read -r kind path a b log mutdir <<< "$2"
+  site=
+  if [ -n "$mutdir" ]; then
+    rm -rf "$mutdir"
+    out=$mutdir
+    first=${a%%,*}
+    [ -f "$first" ] && { mkdir -p "$mutdir"; out=$mutdir/$(basename "$first"); }
+    site=$("$GOCMP" mutate -op "$REPR_GO_OP" -seed "$REPR_GO_SEED" "$a" "$out" 2>&1 | tr '\t\n' '  ')
+    case $? in
+      0) b=$out; [ "$first" != "$a" ] && b=$out,${a#*,} ;;
+      4) printf '%s\t%s\tnosite\t\n' "$kind" "$path"; exit 0 ;;
+      *) printf '%s\t%s\terror\t%s\n' "$kind" "$path" "$(echo "$site" | head -1)"; exit 0 ;;
+    esac
+  fi
+  start=$(date +%s%N)
+  dirflag=
+  [ "$kind" = dirtest ] && dirflag=-dirtest
+  "$GOCMP" ${REPR_GO_GOCMP_FLAGS:-} $dirflag -levels "$REPR_GO_LEVELS" "$a" "$b" > "$log" 2>&1
+  status=$?
+  ms=$(( ($(date +%s%N) - start) / 1000000 ))
+  result=$(grep '^RESULT ' "$log" | tail -1 | cut -c8-)
+  [ -n "$result" ] || result="tree=error export=error code=error"
+  # the first line of the first difference, for the results file
+  first=$(grep -v -e '^RESULT ' -e '^[a-z]*: pass$' -e '^[a-z]*: skip$' "$log" | sed -n '2p' | sed 's/^ *//' | tr '\t' ' ' | cut -c1-200)
+  [ -n "$site" ] && first="$site | $first"
+  [ -n "$mutdir" ] && rm -rf "$mutdir"
+  nocompile=0
+  grep -q '^  candidate does not compile' "$log" && nocompile=1
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$kind" "$path" "$result" "$status" "$ms" "$first" "$nocompile"
+  exit 0
+fi
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --goos) goos=$2; shift 2 ;;
+    --arch)
+      case $2 in */*) goos=${2%/*}; goarch=${2#*/} ;; *) goarch=$2 ;; esac
+      shift 2 ;;
+    --levels) levels=$2; shift 2 ;;
+    -j) jobs=$2; shift 2 ;;
+    --only) only=$2; shift 2 ;;
+    --no-tests) tests=0; shift ;;
+    --no-packages) packages=0; shift ;;
+    --with-tests) with_tests=1; shift ;;
+    --dirtests) dirtests=1; shift ;;
+    --reference) reference=$2; shift 2 ;;
+    --controls) controls=$2; shift 2 ;;
+    --record) record=$2; shift 2 ;;
+    --known) known=$2; shift 2 ;;
+    --make) mode=make; make_kind=$2; shift 2 ;;
+    --mutations) mode=mutations; shift ;;
+    --list-tests) mode=list-tests; shift ;;
+    --list-dirtests) mode=list-dirtests; shift ;;
+    --list-errorchecks) mode=list-errorchecks; shift ;;
+    --ops) ops=$2; shift 2 ;;
+    --seed) seed=$2; shift 2 ;;
+    -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+case $goos/$goarch in
+  tamago/amd64|tamago/arm64|linux/amd64|linux/arm64) ;;
+  *) echo "configuration $goos/$goarch: repr/go's are tamago and linux, amd64 and arm64" >&2; exit 2 ;;
+esac
+go=$goroot/bin/go
+[ -x "$go" ] || { echo "no Go toolchain at $goroot (set ARBACE_GOROOT)" >&2; exit 2; }
+if [ -z "$levels" ]; then
+  levels=tree,export,code
+  [ -n "$dirtests" ] && levels=tree,export,code,run
+fi
+if [ -n "$dirtests" ]; then
+  [ -n "$with_tests" ] && { echo "--dirtests or --with-tests, not both" >&2; exit 2; }
+  [ "$mode" = mutations ] && { echo "--mutations: packages and test programs only, not --dirtests" >&2; exit 2; }
+  packages=0
+  tests=0
+fi
+work=$root/.tmp/repr-go-check/$goos-$goarch${with_tests:+-tests}${dirtests:+-dirtests}
+if [ -n "$with_tests" ]; then
+  export REPR_GO_GOCMP_FLAGS="${REPR_GO_GOCMP_FLAGS:-} -tests"
+fi
+mkdir -p "$work"
+
+# gocmp, built for the host
+export GOCMP=$root/.tmp/repr-go-check/bin/gocmp
+(cd "$root/tools/gocmp" && env -u GOOS -u GOARCH GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= \
+   "$go" build -o "$GOCMP" .) || { echo "cannot build tools/gocmp" >&2; exit 2; }
+
+# The configuration of every go command below
+export GOROOT=$goroot GOOS=$goos GOARCH=$goarch CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOCMP_GO=$go
+version=$("$go" env GOVERSION)
+
+# The test programs (one rule for the helper's corpus and the oracle's)
+list_tests() {
+  "$GOCMP" tests "$goroot/test"
+}
+if [ "$mode" = list-tests ]; then
+  list_tests
+  exit
+fi
+list_dirtests() {
+  "$GOCMP" tests -dirs "$goroot/test"
+}
+if [ "$mode" = list-dirtests ]; then
+  list_dirtests
+  exit
+fi
+if [ "$mode" = list-errorchecks ]; then
+  "$GOCMP" tests -errorcheck "$goroot/test"
+  exit
+fi
+
+if [ "$mode" = make ]; then
+  dir=${1:?--make $make_kind needs a directory}
+  mkdir -p "$dir"
+  case $make_kind in
+    identity)
+      (cd "$goroot" && find src test -name '*.go' -print0 | tar --null -T - -cf -) | tar -xf - -C "$dir" ;;
+    reprint|canon)
+      flag=; [ "$make_kind" = canon ] && flag=-canon
+      "$GOCMP" reprint $flag "$goroot/src" "$dir/src" 2> "$dir.copied.txt" &&
+        "$GOCMP" reprint $flag "$goroot/test" "$dir/test" 2>> "$dir.copied.txt"
+      st=$?
+      echo "files copied as they are: $dir.copied.txt"
+      exit $st ;;
+    *) echo "--make identity|reprint|canon" >&2; exit 2 ;;
+  esac
+  exit
+fi
+
+if [ "$mode" = check ]; then
+  cand=$(cd "${1:?usage: bin/repr-go check [OPTIONS] CANDIDATE}" && pwd) || exit 2
+fi
+
+# The corpus
+corpus=$work/corpus.txt
+: > "$corpus"
+if [ $packages = 1 ]; then
+  if [ -n "$with_tests" ]; then
+    filter='{{if or .GoFiles .TestGoFiles .XTestGoFiles}}{{if not .Error}}{{.ImportPath}} {{.Dir}}{{end}}{{end}}'
+  else
+    filter='{{if .GoFiles}}{{if not .Error}}{{.ImportPath}} {{.Dir}}{{end}}{{end}}'
+  fi
+  "$go" list -e -f "$filter" std |
+    while read -r ip dir; do printf 'package\t%s\t%s\n' "$ip" "${dir#$goroot/src/}"; done >> "$corpus"
+fi
+if [ $tests = 1 ]; then
+  tlist=$work/corpus-tests.txt
+  list_tests > "$tlist" || { echo "cannot list the test programs" >&2; exit 2; }
+  while read -r f; do printf 'test\t%s\t%s\n' "${f%%,*}" "$f"; done < "$tlist" >> "$corpus"
+fi
+if [ -n "$dirtests" ]; then
+  dlist=$work/corpus-dirtests.txt
+  list_dirtests > "$dlist" || { echo "cannot list the directory tests" >&2; exit 2; }
+  while read -r f; do printf 'dirtest\t%s\t%s\n' "$f" "$f"; done < "$dlist" >> "$corpus"
+  # the level run of linux/arm64 on an amd64 machine: through qemu's user mode, when installed
+  if [ "$goos" = linux ] && [ "$goarch" = arm64 ] && [ "$(uname -m)" = x86_64 ] && [ -z "${GOCMP_EXEC:-}" ] &&
+     command -v qemu-aarch64 > "$work/qemu.which"; then
+    export GOCMP_EXEC=qemu-aarch64
+  fi
+  # the standard library's importcfg, once for every comparison (gocmp -dirtest)
+  export GOCMP_STDCFG=$work/std.importcfg
+  "$go" list -export -gcflags=all=-d=syncframes=0 -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' std \
+    > "$GOCMP_STDCFG" || { echo "cannot list the standard library's export data" >&2; exit 2; }
+fi
+if [ -n "$only" ]; then
+  awk -F'\t' -v re="$only" '$2 ~ re' "$corpus" > "$corpus.only" && mv "$corpus.only" "$corpus"
+fi
+total=$(wc -l < "$corpus")
+[ "$total" -gt 0 ] || { echo "empty corpus" >&2; exit 2; }
+
+export REPR_GO_LEVELS=$levels REPR_GO_OP= REPR_GO_SEED=$seed
+rm -rf "$work/logs"
+mkdir -p "$work/logs"
+
+# run_corpus TAG: compares every corpus entry, one line per entry into $work/raw-TAG.tsv
+run_corpus() {
+  local tag=$1 mutate=$2
+  awk -F'\t' -v goroot="$goroot" -v cand="${cand:-}" -v logs="$work/logs" -v tag="$tag" \
+      -v mut="$mutate" -v mutroot="$work/mut" '
+    {
+      id = tag "-" $1 "-" $2; gsub(/[\/ ]/, "_", id)
+      if ($1 == "package") { a = goroot "/src/" $3; b = cand "/src/" $3 }
+      else if ($1 == "dirtest") { a = goroot "/test/" $3; d = $3; sub(/\.go$/, ".dir", d); b = cand "/test/" d }
+      else { a = goroot "/test/" $3; b = cand "/test/" $3 }
+      m = (mut == "1") ? mutroot "/" id : ""
+      print $1 "\t" $2 "\t" a "\t" b "\t" logs "/" id ".log\t" m
+    }' "$corpus" |
+    xargs -d '\n' -n 1 -P "$jobs" "$0" --worker > "$work/raw-$tag.tsv"
+}
+
+# summary TSV: prints the table of a raw file
+summary() {
+  awk -F'\t' -v levels="$levels" '
+    BEGIN { n = split(levels, L, ",") }
+    {
+      k = $1; total[k]++; kinds[k] = 1
+      split($3, parts, " ")
+      for (i in parts) { split(parts[i], kv, "="); c[k, kv[1], kv[2]]++ }
+    }
+    END {
+      printf "%-9s %6s", "", "total"
+      for (i = 1; i <= n; i++) printf "  %-26s", L[i] " pass/fail/err/skip"
+      printf "\n"
+      for (k in kinds) {
+        printf "%-9s %6d", k, total[k]
+        for (i = 1; i <= n; i++)
+          printf "  %-26s", sprintf("%d/%d/%d/%d", c[k, L[i], "pass"], c[k, L[i], "fail"], c[k, L[i], "error"], c[k, L[i], "skip"])
+        printf "\n"
+      }
+    }' "$1"
+}
+
+started=$(date +%s)
+if [ "$mode" = mutations ]; then
+  status=0
+  for op in ${ops//,/ }; do
+    export REPR_GO_OP=$op
+    run_corpus "mut-$op" 1
+    raw=$work/raw-mut-$op.tsv
+    echo "== mutation $op (seed $seed)"
+    awk -F'\t' -v levels="$levels" '
+      BEGIN { n = split(levels, L, ",") }
+      $3 == "nosite" { nosite++; next }
+      $3 == "error" { err++; next }
+      {
+        mutated++
+        delete r; split($3, parts, " ")
+        for (i in parts) { split(parts[i], kv, "="); r[kv[1]] = kv[2] }
+        for (i = 1; i <= n; i++) if (r[L[i]] == "fail") caught[L[i]]++
+        if ($7 == 1) nocompile++
+        if (r["tree"] != "fail") { missed++; print "  NOT CAUGHT BY TREE: " $1 " " $2 ": " $6 | "cat 1>&2" }
+      }
+      END {
+        printf "  mutated %d (no site %d, errors %d); candidate does not compile: %d\n", mutated, nosite, err, nocompile
+        for (i = 1; i <= n; i++) printf "  caught by %-6s %d\n", L[i], caught[L[i]]
+        exit missed > 0
+      }' "$raw" || status=1
+  done
+  echo "time: $(( $(date +%s) - started )) s, logs in $work/logs"
+  exit $status
+fi
+
+run_corpus check 0
+raw=$work/raw-check.tsv
+elapsed=$(( $(date +%s) - started ))
+
+# results.edn: one entry per line, sorted
+results=$work/results.edn
+{
+  echo ";; bin/repr-go check results (doc/go/ROUNDTRIP.md). One entry per line:"
+  echo ";; [KIND PATH {LEVEL STATUS ...} FIRST-LINE-OF-DIFFERENCE]"
+  printf '{:config {:goroot "%s" :goos "%s" :goarch "%s" :go "%s"}\n' "$goroot" "$goos" "$goarch" "$version"
+  printf ' :candidate "%s"\n :levels [%s]\n :date "%s"\n :seconds %d\n :results\n [\n' \
+    "$cand" ":${levels//,/ :}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$elapsed"
+  sort -t$'\t' -k1,1 -k2,2 "$raw" | awk -F'\t' '{
+      n = split($3, parts, " "); m = ""
+      for (i = 1; i <= n; i++) { split(parts[i], kv, "="); m = m (i > 1 ? " " : "") ":" kv[1] " :" kv[2] }
+      first = $6; gsub(/\\/, "\\\\\\\\", first); gsub(/"/, "\\\"", first)
+      printf "  [:%s \"%s\" {%s :ms %s} \"%s\"]\n", $1, $2, m, $5, first
+    }'
+  echo " ]}"
+} > "$results"
+
+summary "$raw"
+echo "time: $elapsed s with $jobs jobs; results in ${results#$root/}, logs in ${work#$root/}/logs"
+
+# The negative controls: the subject's candidate against another entry's original, by gocmp, must fail
+ctl_status=0
+run_controls() {
+  [ -n "$controls" ] || return 0
+  [ -f "$controls" ] || { echo "no controls file $controls" >&2; exit 2; }
+  local kind subj ref a b sdir rdir log res st rk n=0 held=0 left=0 bad=0
+  while read -r kind subj ref _; do
+    case $kind in ''|'#'*|text) continue ;; esac
+    n=$((n + 1))
+    # an embed control is a package's (--with-tests: the round trip of the corpus tests); the package controls are the
+    # round trips' without tests (the staged files are the package's own, not its tests')
+    rk=$kind; [ "$kind" = embed ] && rk=package
+    if [ "$kind" = embed ] && { [ -z "$with_tests" ] || [ "${REPR_GO_LEVELS/code/}" = "$REPR_GO_LEVELS" ]; }; then
+      echo "CONTROL left $kind $subj (a package's tests' embedded files: --with-tests at the level code)"; left=$((left + 1)); continue
+    fi
+    if [ "$kind" = package ] && [ -n "$with_tests" ]; then
+      echo "CONTROL left $kind $subj vs $ref (a package control: the round trips without tests)"; left=$((left + 1)); continue
+    fi
+    # the subject must be in the run, passing the tree level
+    if ! awk -F'\t' -v k="$rk" -v s="$subj" '$1 == k && $2 == s && $3 ~ /(^| )tree=pass( |$)/ { f = 1 } END { exit !f }' "$raw"; then
+      echo "CONTROL left $kind $subj vs $ref (the subject is not in this run, or does not pass the tree level)"; left=$((left + 1)); continue
+    fi
+    sdir=$(awk -F'\t' -v k="$rk" -v s="$subj" '$1 == k && $2 == s { print $3; exit }' "$corpus")
+    rdir=$(awk -F'\t' -v k="$rk" -v s="$ref" '$1 == k && $2 == s { print $3; exit }' "$corpus")
+    [ -n "$sdir" ] || sdir=$subj
+    [ -n "$rdir" ] || rdir=$ref
+    case $kind in
+      package)
+        # gocmp pairs a package's files by name: the subject's files are staged under the reference's names, in order
+        a=$goroot/src/$rdir; b=$work/controls/$(echo "$subj-vs-$ref" | tr '/ ' '__')
+        rm -rf "$b"; mkdir -p "$b"
+        mapfile -t sf < <(ls "$cand/src/$sdir" 2> /dev/null | grep '\.go$' | grep -v '_test\.go$' | LC_ALL=C sort)
+        mapfile -t rf < <(ls "$a" 2> /dev/null | grep '\.go$' | grep -v '_test\.go$' | LC_ALL=C sort)
+        if [ ${#sf[@]} -ne ${#rf[@]} ] || [ ${#sf[@]} -eq 0 ]; then
+          echo "CONTROL left $kind $subj vs $ref (the packages' files differ in number: ${#sf[@]} and ${#rf[@]})"; left=$((left + 1)); continue
+        fi
+        for i in "${!sf[@]}"; do cp "$cand/src/$sdir/${sf[$i]}" "$b/${rf[$i]}"; done ;;
+      test) a=$goroot/test/$rdir; b=$cand/test/$sdir ;;
+      dirtest)
+        # a directory test (--dirtests): the subject's printed FILE.dir staged under the reference's FILE.dir's file names,
+        # in order (gocmp -dirtest reads the candidate's files by the original's names), against the reference's FILE.go
+        local sd=${sdir%.go}.dir rd=${rdir%.go}.dir
+        a=$goroot/test/$rdir; b=$work/controls/$(echo "$subj-vs-$ref" | tr '/ ' '__')
+        rm -rf "$b"; mkdir -p "$b"
+        { [ -d "$cand/test/$sd" ] && find "$cand/test/$sd" -maxdepth 1 -name '*.go' -printf '%f\n'; } | LC_ALL=C sort > "$work/controls/subject.ls"
+        { [ -d "$goroot/test/$rd" ] && find "$goroot/test/$rd" -maxdepth 1 -name '*.go' -printf '%f\n'; } | LC_ALL=C sort > "$work/controls/reference.ls"
+        mapfile -t sf < "$work/controls/subject.ls"
+        mapfile -t rf < "$work/controls/reference.ls"
+        if [ ${#sf[@]} -ne ${#rf[@]} ] || [ ${#sf[@]} -eq 0 ]; then
+          echo "CONTROL left $kind $subj vs $ref (the directories' files differ in number: ${#sf[@]} and ${#rf[@]})"; left=$((left + 1)); continue
+        fi
+        for i in "${!sf[@]}"; do cp "$cand/test/$sd/${sf[$i]}" "$b/${rf[$i]}"; done ;;
+      embed)
+        # the user's decision of 2026-11-22 (doc/go/ROUNDTRIP.md, "Tests that embed their own sources"): the package's
+        # candidate with one of the Go files its tests embed (the first of CANDIDATE.embedded.txt's in its directory, the
+        # list bin/repr-go roundtrip --tests printed from mode :full) altered in its text alone, an empty declaration group
+        # appended (the tree level identifies it away), against its own original
+        a=$goroot/src/$sdir; b=$work/controls/embed-$(echo "$subj" | tr '/ ' '__')
+        rm -rf "$b"; mkdir -p "$b"
+        find "$cand/src/$sdir" -maxdepth 1 -type f -exec cp {} "$b/" \;
+        f=$(awk -v d="$sdir/" 'index($0, d) == 1 && index(substr($0, length(d) + 1), "/") == 0 { print substr($0, length(d) + 1); exit }' "$cand.embedded.txt" 2> /dev/null)
+        if [ -z "$f" ] || [ ! -f "$b/$f" ]; then
+          echo "CONTROL left $kind $subj (no embedded Go file of its in ${cand#$root/}.embedded.txt)"; left=$((left + 1)); continue
+        fi
+        printf '\nvar ()\n' >> "$b/$f" ;;
+      *) echo "controls: kind $kind (package, test, dirtest or embed)" >&2; exit 2 ;;
+    esac
+    if [ ! -e "$a" ] || [ ! -e "$b" ]; then
+      echo "CONTROL left $kind $subj vs $ref (no $([ -e "$a" ] || echo "$a")$([ -e "$b" ] || echo " $b"))"; left=$((left + 1)); continue
+    fi
+    log=$work/logs/control-${kind}-$(echo "$subj-vs-$ref" | tr '/ ' '__').log
+    # a directory test's control at the tree level alone, its judgment (the other levels compile and run both sides); an
+    # embed control's at the levels tree and code, judged by the code level (the tree passes: the text alone differs)
+    res=$(REPR_GO_LEVELS=$(case $kind in dirtest) echo tree ;; embed) echo tree,code ;; *) echo "$REPR_GO_LEVELS" ;; esac) \
+          "$0" --worker "$(printf '%s\t%s\t%s\t%s\t%s\t' "$rk" "$subj" "$a" "$b" "$log")")
+    st=$(echo "$res" | cut -f3)
+    if [ "$kind" = embed ]; then
+      case " $st " in
+        *" code=fail "*) echo "CONTROL ok $kind $subj ($st)"; held=$((held + 1)) ;;
+        *) echo "CONTROL FAILED $kind $subj ($st): the code level passes an embedded file's altered text"; bad=$((bad + 1)) ;;
+      esac
+      continue
+    fi
+    case " $st " in
+      *" tree=fail "*) echo "CONTROL ok $kind $subj vs $ref ($st)"; held=$((held + 1)) ;;
+      *) echo "CONTROL FAILED $kind $subj vs $ref ($st): the comparison passes what differs"; bad=$((bad + 1)) ;;
+    esac
+  done < "$controls"
+  echo "controls ($controls): $n, $held hold, $left left, $bad fail"
+  [ "$bad" -eq 0 ] || ctl_status=1
+}
+run_controls
+trap 'rc=$?; [ "$rc" -eq 0 ] && [ "$ctl_status" -ne 0 ] && exit 1' EXIT
+
+# Known differences: lines "kind path level" of FILE's entries [KIND "PATH" [LEVEL ...] "reason"]
+known_levels() {
+  sed -n 's/^ *\[:\([a-z]*\) "\([^"]*\)" \[\([^]]*\)\].*/\1 \2 \3/p' "$1" |
+    awk '{ for (i = 3; i <= NF; i++) print $1, $2, substr($i, 2) }'
+}
+
+# Regressions against a reference, else failures
+key_status() { # FILE: lines "kind path level status"
+  sed -n 's/^  \[:\([a-z]*\) "\([^"]*\)" {\([^}]*\)}.*/\1 \2 \3/p' "$1" |
+    sed 's/ :ms [0-9]*//' |
+    awk '{ for (i = 3; i < NF; i += 2) print $1, $2, substr($i, 2), substr($(i+1), 2) }'
+}
+if [ -n "$record" ]; then
+  # the reference: results.edn without times, dates or the candidate's path
+  {
+    echo ";; The round trip's reference results (bin/repr-go roundtrip, doc/go/ROUNDTRIP.md):"
+    echo ";; an entry and level passing here and not in a later run is a regression."
+    echo ";; One entry per line: [KIND PATH {LEVEL STATUS ...} FIRST-LINE-OF-DIFFERENCE]."
+    printf '{:config {:goos "%s" :goarch "%s" :go "%s"}\n :levels [%s]\n :results\n [\n' \
+      "$goos" "$goarch" "$version" ":${levels//,/ :}"
+    grep '^  \[' "$results" | sed 's/ :ms [0-9]*}/}/'
+    echo " ]}"
+  } > "$record"
+  echo "recorded the reference ${record#$root/}"
+fi
+unexpected=0
+if [ -n "$known" ]; then
+  [ -f "$known" ] || { echo "no known differences file $known" >&2; exit 2; }
+  failing=$(key_status "$results" | awk '$4 == "fail" || $4 == "error" { print $1, $2, $3 }' | sort)
+  listed=$(known_levels "$known" | sort)
+  echo "$failing" > "$work/known.failing"; echo "$listed" > "$work/known.listed"
+  n_known=$(comm -12 "$work/known.failing" "$work/known.listed" | grep -c . || true)
+  unexp=$(comm -23 "$work/known.failing" "$work/known.listed" | grep . || true)
+  fixed=$(comm -13 "$work/known.failing" "$work/known.listed" |
+          while read -r k p l; do key_status "$results" | grep -q "^$k $p $l pass\$" && echo "  $k $p $l"; done)
+  echo "known differences (${known#$root/}): $n_known failing levels as expected"
+  [ -n "$fixed" ] && { echo "known differences that now pass (update ${known#$root/}):"; echo "$fixed"; }
+  if [ -n "$unexp" ]; then
+    unexpected=$(echo "$unexp" | wc -l)
+    echo "$unexpected unexpected failing entry levels; first ones:"
+    echo "$unexp" | head -10 | sed 's/^/  /'
+  fi
+fi
+if [ -n "$reference" ]; then
+  [ -f "$reference" ] || { echo "no reference $reference" >&2; exit 2; }
+  # an entry and level passing in the reference and not here, or missing here (when the
+  # run includes its kind and path), is a regression
+  key_status "$reference" | awk '{print $1"|"$2"|"$3, $4}' | sort > "$work/regress.reference"
+  key_status "$results" | awk '{print $1"|"$2"|"$3, $4}' | sort > "$work/regress.results"
+  regressions=$(join -j1 -a1 -e missing -o 0,1.2,2.2 "$work/regress.reference" "$work/regress.results" |
+                awk -v only="$only" -v packages=$packages -v tests=$tests -v levels=",$levels," '
+                  $2 == "pass" && $3 != "pass" {
+                    split($1, k, "|")
+                    if ($3 == "missing" && ((k[1] == "package" && !packages) || (k[1] == "test" && !tests) ||
+                                            (only != "" && k[2] !~ only) || index(levels, "," k[3] ",") == 0)) next
+                    print "  " k[1] " " k[2] " " k[3] ": " $2 " -> " $3
+                  }')
+  if [ -n "$regressions" ]; then
+    echo "regressions against ${reference#$root/}:"
+    echo "$regressions"
+    exit 1
+  fi
+  echo "no regressions against ${reference#$root/}"
+  # with --known too, a failing level it does not list fails the run as without a reference: a
+  # failing entry new to the corpus, or a recorded failure whose level is not listed
+  if [ "$unexpected" -ne 0 ]; then
+    echo "$unexpected unexpected failing entry levels (not in ${known#$root/})"
+    exit 1
+  fi
+  exit 0
+fi
+if [ -n "$known" ]; then
+  [ "$unexpected" -eq 0 ] || exit 1
+  exit 0
+fi
+failures=$(key_status "$results" | awk '$4 == "fail" || $4 == "error"' | wc -l)
+if [ "$failures" -gt 0 ]; then
+  echo "$failures failing entry levels; first ones:"
+  key_status "$results" | awk '$4 == "fail" || $4 == "error" { print "  " $1, $2, $3 }' | head -10
+  exit 1
+fi
+exit 0

@@ -1,0 +1,820 @@
+;; Converted from overlay/jdk/java.base/java/lang/invoke/VarHandleImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.lang.invoke)
+
+(import '(java.lang.constant ClassDesc)
+        '(java.lang.reflect Array Executable Field)
+        '(java.nio ByteBuffer ByteOrder ReadOnlyBufferException)
+        '(java.util ArrayList Arrays List Objects Optional)
+        '(java.util.function BiFunction Function)
+        '(jdk.internal.access JavaNioAccess SharedSecrets)
+        '(jdk.internal.jrt VarHandleMemory)
+        '(jdk.internal.misc Unsafe)
+        '(jdk.internal.util Preconditions))
+
+(defclass ^:abstract VarHandleImpl
+  :extends VarHandle
+
+  (field ^:static ^:final ^int T_BOOLEAN 0)
+
+  (field ^:static ^:final ^int T_BYTE 1)
+
+  (field ^:static ^:final ^int T_SHORT 2)
+
+  (field ^:static ^:final ^int T_CHAR 3)
+
+  (field ^:static ^:final ^int T_INT 4)
+
+  (field ^:static ^:final ^int T_LONG 5)
+
+  (field ^:static ^:final ^int T_FLOAT 6)
+
+  (field ^:static ^:final ^int T_DOUBLE 7)
+
+  (field ^:static ^:final ^int T_REF 8)
+
+  (field ^:private ^:static ^:final ^Unsafe UNSAFE (Unsafe/getUnsafe))
+
+  (field ^:private ^:static ^:final ^Object/1 LOCKS (new Object/1 64))
+
+  (static-initializer
+    (loop [^int i 0]
+      (when (< i (alength LOCKS)) (aset LOCKS i (Object.)) (recur (unchecked-inc-int i)))))
+
+  (field ^:final ^int tc)
+
+  (field ^:final ^boolean readOnly)
+
+  (constructor [this ^{:tag (Class ?)} varType ^{:tag (array (Class ?))} coordinates ^boolean exact
+                ^boolean readOnly]
+    (super. varType coordinates exact)
+    (set! (.-tc this) (VarHandleImpl/typeCode varType))
+    (set! (.-readOnly this) readOnly))
+
+  (method ^:static typeCode ^int [^{:tag (Class ?)} t]
+    (cond
+      (identical? t Boolean/TYPE) T_BOOLEAN
+      (identical? t Byte/TYPE) T_BYTE
+      (identical? t Short/TYPE) T_SHORT
+      (identical? t Character/TYPE) T_CHAR
+      (identical? t Integer/TYPE) T_INT
+      (identical? t Long/TYPE) T_LONG
+      (identical? t Float/TYPE) T_FLOAT
+      (identical? t Double/TYPE) T_DOUBLE
+      :else T_REF))
+
+  (method ^:static size ^int [^int tc]
+    (switch tc (T_BOOLEAN T_BYTE) 1 (T_SHORT T_CHAR) 2 (T_INT T_FLOAT) 4 8))
+
+  (method supports ^boolean [this ^int op]
+    (cond
+      (== op VarHandleImpl/OP_GET) true
+      readOnly false
+      :else
+        (switch op
+          (VarHandleImpl/OP_SET VarHandleImpl/OP_CAS VarHandleImpl/OP_CMPXCHG VarHandleImpl/OP_SWAP)
+            true
+          VarHandleImpl/OP_ADD (and (>= tc T_BYTE) (<= tc T_DOUBLE))
+          (<= tc T_LONG))))
+
+  (method ^:static bits ^long [^int tc v]
+    (switch tc
+      T_BOOLEAN (if (.booleanValue (cast Boolean v)) 1 0)
+      T_BYTE (cast Byte v)
+      T_SHORT (cast Short v)
+      T_CHAR (cast Character v)
+      T_INT (cast Integer v)
+      T_LONG (cast Long v)
+      T_FLOAT (bit-and (Float/floatToRawIntBits (cast Float v)) 0xffffffff)
+      (Double/doubleToRawLongBits (cast Double v))))
+
+  (method ^:static value [^int tc ^long b]
+    (switch tc
+      T_BOOLEAN (not (== (bit-and b 0xff) 0))
+      T_BYTE (unchecked-byte b)
+      T_SHORT (unchecked-short b)
+      T_CHAR (unchecked-char b)
+      T_INT (unchecked-int b)
+      T_LONG b
+      T_FLOAT (Float/intBitsToFloat (unchecked-int b))
+      (Double/longBitsToDouble b)))
+
+  (method ^:static update [^int tc ^int op old v]
+    (switch tc
+      T_BOOLEAN
+        (let [^boolean x (cast Boolean old)
+              ^boolean y (cast Boolean v)]
+          (cond
+            (== op VarHandleImpl/OP_OR) ^:eager (or x y)
+            (== op VarHandleImpl/OP_AND) ^:eager (and x y)
+            :else ^:eager (not (= x y))))
+      T_FLOAT (unchecked-add-float (cast Float old) (cast Float v))
+      T_DOUBLE (unchecked-add (cast Double old) (cast Double v))
+      T_LONG
+        (let [^long x (cast Long old)
+              ^long y (cast Long v)]
+          (cond
+            (== op VarHandleImpl/OP_ADD) (unchecked-add x y)
+            (== op VarHandleImpl/OP_OR) (bit-or x y)
+            (== op VarHandleImpl/OP_AND) (bit-and x y)
+            :else (bit-xor x y)))
+      (let [x (unchecked-int (VarHandleImpl/bits tc old))
+            y (unchecked-int (VarHandleImpl/bits tc v))
+            ^int z (cond
+                     (== op VarHandleImpl/OP_ADD) (unchecked-add-int x y)
+                     (== op VarHandleImpl/OP_OR) (bit-or-int x y)
+                     (== op VarHandleImpl/OP_AND) (bit-and-int x y)
+                     :else (bit-xor-int x y))]
+        (VarHandleImpl/value tc z))))
+
+  (method ^:static order ^long [^boolean be ^int size ^long b]
+    (if (not be)
+        b
+        (switch size
+          2 (bit-and (Short/reverseBytes (unchecked-short b)) 0xffff)
+          4 (bit-and (Integer/reverseBytes (unchecked-int b)) 0xffffffff)
+          (Long/reverseBytes b))))
+
+  (method ^:final prim [this ^VarHandle$AccessMode m o ^long off ^int size ^boolean be ^Object/1 a
+                        ^int vi]
+    (switch (.-op m)
+      VarHandleImpl/OP_GET
+        (VarHandleImpl/value tc (VarHandleImpl/order be size (VarHandleMemory/get0 o off size)))
+      VarHandleImpl/OP_SET
+        (do
+          (VarHandleMemory/put0 o
+                                off
+                                size
+                                (VarHandleImpl/order be size (VarHandleImpl/bits tc (aget a vi))))
+          nil)
+      VarHandleImpl/OP_CAS
+        (VarHandleMemory/cas0 o
+                              off
+                              size
+                              (VarHandleImpl/order be size (VarHandleImpl/bits tc (aget a vi)))
+                              (VarHandleImpl/order
+                                be
+                                size
+                                (VarHandleImpl/bits tc (aget a (unchecked-add-int vi 1)))))
+      VarHandleImpl/OP_CMPXCHG
+        (VarHandleImpl/value tc
+                             (VarHandleImpl/order
+                               be
+                               size
+                               (VarHandleMemory/cmpXchg0
+                                 o
+                                 off
+                                 size
+                                 (VarHandleImpl/order be size (VarHandleImpl/bits tc (aget a vi)))
+                                 (VarHandleImpl/order
+                                   be
+                                   size
+                                   (VarHandleImpl/bits tc (aget a (unchecked-add-int vi 1)))))))
+      (let [^:mutable cur (VarHandleMemory/get0 o off size)]
+        (while true
+          (let [old (VarHandleImpl/value tc (VarHandleImpl/order be size cur))
+                nv (if (== (.-op m) VarHandleImpl/OP_SWAP)
+                       (aget a vi)
+                       (VarHandleImpl/update tc (.-op m) old (aget a vi)))
+                w (VarHandleMemory/cmpXchg0
+                    o
+                    off
+                    size
+                    cur
+                    (VarHandleImpl/order be size (VarHandleImpl/bits tc nv)))]
+            (when (== w cur) (return old))
+            (set! cur w))))))
+
+  (method ^:final ref [this ^VarHandle$AccessMode m o ^long off ^Object/1 a ^int vi
+                       ^{:tag (Class ?)} store]
+    (switch (.-op m)
+      VarHandleImpl/OP_GET (VarHandleMemory/getRef0 o off)
+      VarHandleImpl/OP_SET
+        (do (VarHandleMemory/putRef0 o off (VarHandleImpl/storeCheck store (aget a vi))) nil)
+      VarHandleImpl/OP_CAS
+        (VarHandleMemory/casRef0 o
+                                 off
+                                 (aget a vi)
+                                 (VarHandleImpl/storeCheck store (aget a (unchecked-add-int vi 1))))
+      VarHandleImpl/OP_CMPXCHG
+        (VarHandleMemory/cmpXchgRef0 o
+                                     off
+                                     (aget a vi)
+                                     (VarHandleImpl/storeCheck
+                                       store
+                                       (aget a (unchecked-add-int vi 1))))
+      (let [x (VarHandleImpl/storeCheck store (aget a vi))]
+        (while true
+          (let [cur (VarHandleMemory/getRef0 o off)]
+            (when (VarHandleMemory/casRef0 o off cur x) (return cur)))))))
+
+  (method ^:static storeCheck [^{:tag (Class ?)} store x]
+    (when (and (and (some? store) (some? x)) (not (.isInstance store x)))
+      (throw (ArrayStoreException.)))
+    x)
+
+  (method ^:final reflect [this ^VarHandle$AccessMode m ^Field f o ^Object/1 a ^int vi]
+    (try
+      (locking (aget LOCKS
+                     (bit-and-int (unchecked-add-int
+                                    (unchecked-multiply-int (System/identityHashCode o) 31)
+                                    (.hashCode f))
+                                  (unchecked-subtract-int (alength LOCKS) 1)))
+        (let [cur (.get f o)]
+          (switch (.-op m)
+            VarHandleImpl/OP_GET cur
+            VarHandleImpl/OP_SET (do (.set f o (aget a vi)) nil)
+            VarHandleImpl/OP_CAS
+              (if (.same this cur (aget a vi))
+                  (do (.set f o (aget a (unchecked-add-int vi 1))) true)
+                  false)
+            VarHandleImpl/OP_CMPXCHG
+              (do
+                (when (.same this cur (aget a vi)) (.set f o (aget a (unchecked-add-int vi 1))))
+                cur)
+            VarHandleImpl/OP_SWAP (do (.set f o (aget a vi)) cur)
+            (do (.set f o (VarHandleImpl/update tc (.-op m) cur (aget a vi))) cur))))
+      (catch IllegalAccessException e (throw (InternalError. e)))))
+
+  (method ^:final same ^boolean [this x y]
+    (if (== tc T_REF) (identical? x y) (== (VarHandleImpl/bits tc x) (VarHandleImpl/bits tc y))))
+
+  (method ^:static field ^VarHandle [^{:tag (Class ?)} receiver ^Field f ^boolean readOnly]
+    (.setAccessible f true)
+    (FieldHandle. receiver f readOnly false))
+
+  (method ^:static staticField ^VarHandle [^Field f ^boolean readOnly]
+    (.setAccessible f true)
+    (StaticFieldHandle. f readOnly false))
+
+  (method ^:static array ^VarHandle [^{:tag (Class ?)} arrayClass]
+    (when-not (.isArray arrayClass)
+      (throw (IllegalArgumentException. (java-str "not an array class: " (.getName arrayClass)))))
+    (ArrayHandle. arrayClass false))
+
+  (method ^:private ^:static viewType ^{:tag (Class ?)} [^{:tag (Class ?)} viewArrayClass]
+    (when-not (.isArray viewArrayClass)
+      (throw
+        (IllegalArgumentException. (java-str "not an array class: " (.getName viewArrayClass)))))
+    (let [^{:tag (Class ?)} c (.getComponentType viewArrayClass)]
+      (if (or (or (or (or (or (identical? c Long/TYPE) (identical? c Integer/TYPE))
+                          (identical? c Short/TYPE))
+                      (identical? c Character/TYPE))
+                  (identical? c Double/TYPE))
+              (identical? c Float/TYPE))
+          c
+          (throw (UnsupportedOperationException.)))))
+
+  (method ^:static byteArrayView ^VarHandle [^{:tag (Class ?)} viewArrayClass ^ByteOrder order]
+    (let [^{:tag (Class ?)} t (VarHandleImpl/viewType viewArrayClass)]
+      (ByteArrayView. t (identical? order ByteOrder/BIG_ENDIAN) false)))
+
+  (method ^:static byteBufferView ^VarHandle [^{:tag (Class ?)} viewArrayClass ^ByteOrder order]
+    (let [^{:tag (Class ?)} t (VarHandleImpl/viewType viewArrayClass)]
+      (ByteBufferView. t (identical? order ByteOrder/BIG_ENDIAN) false)))
+
+  (defclass ^:static ^:final FieldHandle
+    :extends VarHandleImpl
+
+    (field ^:private ^:final ^Field field)
+
+    (field ^:private ^:final ^long key)
+
+    (constructor [this ^{:tag (Class ?)} receiver ^Field field ^boolean readOnly ^boolean exact]
+      (super. (.getType field) (new Class/1 [receiver]) exact readOnly)
+      (set! (.-field this) field)
+      (set! (.-key this) (VarHandleMemory/fieldKey0 (.getDeclaringClass field) (.getName field))))
+
+    (method access [this ^VarHandle$AccessMode m ^Object/1 a]
+      (let [o (aget a 0)]
+        (when (nil? o) (throw (NullPointerException.)))
+        (if (and (>= key 0) (not (VarHandleMemory/isDynamic0 o)))
+            (if (== (.-tc this) FieldHandle/T_REF)
+                (.ref this m o key a 1 nil)
+                (.prim this m o key 0 false a 1))
+            (.reflect this m field o a 1))))
+
+    (method withExact ^VarHandle [this ^boolean exact]
+      (FieldHandle. (aget (.-coordinates this) 0) field (.-readOnly this) exact))
+
+    (method describe ^{:tag (Optional VarHandle$VarHandleDesc)} [this]
+      (let [^{:tag (Optional ClassDesc)} d (.describeConstable (.getDeclaringClass field))
+            ^{:tag (Optional ClassDesc)} t (.describeConstable (.-varType this))]
+        (if (or (.isEmpty d) (.isEmpty t))
+            (Optional/empty)
+            (Optional/of (VarHandle$VarHandleDesc/ofField
+                           (cast ClassDesc (.get d))
+                           (.getName field)
+                           (cast ClassDesc (.get t))))))))
+
+  (defclass ^:static ^:final StaticFieldHandle
+    :extends VarHandleImpl
+
+    (field ^:private ^:final ^Field field)
+
+    (constructor [this ^Field field ^boolean readOnly ^boolean exact]
+      (super. (.getType field) (new Class/1 0) exact readOnly)
+      (set! (.-field this) field))
+
+    (method access [this ^VarHandle$AccessMode m ^Object/1 a]
+      (.reflect this m field nil a 0))
+
+    (method withExact ^VarHandle [this ^boolean exact]
+      (StaticFieldHandle. field (.-readOnly this) exact))
+
+    (method describe ^{:tag (Optional VarHandle$VarHandleDesc)} [this]
+      (let [^{:tag (Optional ClassDesc)} d (.describeConstable (.getDeclaringClass field))
+            ^{:tag (Optional ClassDesc)} t (.describeConstable (.-varType this))]
+        (if (or (.isEmpty d) (.isEmpty t))
+            (Optional/empty)
+            (Optional/of (VarHandle$VarHandleDesc/ofStaticField
+                           (cast ClassDesc (.get d))
+                           (.getName field)
+                           (cast ClassDesc (.get t))))))))
+
+  (defclass ^:static ^:final ArrayHandle
+    :extends VarHandleImpl
+
+    (field ^:private ^:final ^long base)
+
+    (field ^:private ^:final ^int scale)
+
+    (constructor [this ^{:tag (Class ?)} arrayClass ^boolean exact]
+      (super. (.getComponentType arrayClass) (new Class/1 [arrayClass Integer/TYPE]) exact false)
+      (set! (.-base this) (.arrayBaseOffset UNSAFE arrayClass))
+      (set! (.-scale this) (.arrayIndexScale UNSAFE arrayClass)))
+
+    (method access [this ^VarHandle$AccessMode m ^Object/1 a]
+      (let [array (aget a 0)
+            ^int index (cast Integer (aget a 1))
+            n (Array/getLength array)]
+        (Preconditions/checkIndex index n Preconditions/AIOOBE_FORMATTER)
+        (let [^{:tag (Class ?)} store (when (== (.-tc this) ArrayHandle/T_REF)
+                                        (.getComponentType (.getClass array)))
+              off (unchecked-add base (unchecked-multiply (long index) scale))]
+          (if (== (.-tc this) ArrayHandle/T_REF)
+              (.ref this m array off a 2 store)
+              (.prim this m array off scale false a 2)))))
+
+    (method withExact ^VarHandle [this ^boolean exact]
+      (ArrayHandle. (aget (.-coordinates this) 0) exact))
+
+    (method describe ^{:tag (Optional VarHandle$VarHandleDesc)} [this]
+      (.map (.describeConstable (aget (.-coordinates this) 0))
+            (method-ref Function
+                        ^VarHandle$VarHandleDesc [ClassDesc]
+                        VarHandle$VarHandleDesc/ofArray))))
+
+  (defclass ^:static ^:final ByteArrayView
+    :extends VarHandleImpl
+
+    (field ^:private ^:final ^boolean be)
+
+    (field ^:private ^:final ^int size)
+
+    (constructor [this ^{:tag (Class ?)} viewType ^boolean be ^boolean exact]
+      (super. viewType (new Class/1 [byte/1 Integer/TYPE]) exact false)
+      (set! (.-be this) be)
+      (set! (.-size this) (ByteArrayView/size (.-tc this))))
+
+    (method supports ^boolean [this ^int op]
+      (or (== op ByteArrayView/OP_GET) (== op ByteArrayView/OP_SET)))
+
+    (method supports ^boolean [this ^VarHandle$AccessMode m]
+      (or (identical? m VarHandle$AccessMode/GET) (identical? m VarHandle$AccessMode/SET)))
+
+    (method access [this ^VarHandle$AccessMode m ^Object/1 a]
+      (let [ba (cast byte/1 (aget a 0))
+            ^int index (cast Integer (aget a 1))]
+        (Preconditions/checkIndex index
+                                  (unchecked-subtract-int
+                                    (alength ba)
+                                    (unchecked-subtract-int size 1))
+                                  Preconditions/AIOOBE_FORMATTER)
+        (.prim this m ba (unchecked-add (.arrayBaseOffset UNSAFE byte/1) index) size be a 2)))
+
+    (method withExact ^VarHandle [this ^boolean exact]
+      (ByteArrayView. (.-varType this) be exact)))
+
+  (defclass ^:static ^:final ByteBufferView
+    :extends VarHandleImpl
+
+    (field ^:private ^:static ^:final ^JavaNioAccess NIO (SharedSecrets/getJavaNioAccess))
+
+    (field ^:private ^:final ^boolean be)
+
+    (field ^:private ^:final ^int size)
+
+    (constructor [this ^{:tag (Class ?)} viewType ^boolean be ^boolean exact]
+      (super. viewType (new Class/1 [ByteBuffer Integer/TYPE]) exact false)
+      (set! (.-be this) be)
+      (set! (.-size this) (ByteBufferView/size (.-tc this))))
+
+    (method supports ^boolean [this ^int op]
+      (ByteBufferView/viewSupports (.-tc this) op))
+
+    (method access [this ^VarHandle$AccessMode m ^Object/1 a]
+      (let [bb (cast ByteBuffer (Objects/requireNonNull (aget a 0)))
+            ^int index (cast Integer (aget a 1))
+            plain (or (identical? m VarHandle$AccessMode/GET)
+                      (identical? m VarHandle$AccessMode/SET))
+            base (.getBufferBase NIO bb)]
+        (when (and (not plain) (some? base))
+          (throw (IllegalStateException. "Atomic access not supported for a heap buffer")))
+        (when (and (not (== (.-op m) ByteBufferView/OP_GET)) (.isReadOnly bb))
+          (throw (ReadOnlyBufferException.)))
+        (Preconditions/checkIndex index
+                                  (unchecked-subtract-int
+                                    (.limit bb)
+                                    (unchecked-subtract-int size 1))
+                                  Preconditions/IOOBE_FORMATTER)
+        (let [address (unchecked-add (.getBufferAddress NIO bb) index)]
+          (when (and (not plain) (not (== (bit-and address (unchecked-subtract-int size 1)) 0)))
+            (throw (IllegalStateException. (java-str "Misaligned access at address: " address))))
+          (.prim this m base address size be a 2))))
+
+    (method withExact ^VarHandle [this ^boolean exact]
+      (ByteBufferView. (.-varType this) be exact)))
+
+  (method ^:static viewSupports ^boolean [^int tc ^int op]
+    (switch op
+      (VarHandleImpl/OP_GET VarHandleImpl/OP_SET) true
+      (VarHandleImpl/OP_CAS VarHandleImpl/OP_CMPXCHG VarHandleImpl/OP_SWAP)
+        (or (or (or (== tc T_INT) (== tc T_LONG)) (== tc T_FLOAT)) (== tc T_DOUBLE))
+      (or (== tc T_INT) (== tc T_LONG))))
+
+  (defclass ^:static ^:final Indirect
+    :extends VarHandle
+
+    (field ^:final ^VarHandle target)
+
+    (field ^:final ^{:tag (BiFunction VarHandle$AccessMode MethodHandle MethodHandle)} factory)
+
+    (field ^:private ^:final ^MethodHandle/1 adapted
+      (new MethodHandle/1 (alength (VarHandle$AccessMode/values))))
+
+    (constructor [this ^VarHandle target ^{:tag (Class ?)} varType
+                  ^{:tag (array (Class ?))} coordinates
+                  ^{:tag (BiFunction VarHandle$AccessMode MethodHandle MethodHandle)} factory
+                  ^boolean exact]
+      (super. varType coordinates exact)
+      (set! (.-target this) target)
+      (set! (.-factory this) factory))
+
+    (method access [this ^VarHandle$AccessMode m ^Object/1 a]
+      (let [^:mutable h (aget adapted (.ordinal m))]
+        (when (nil? h)
+          (set! h (.asFixedArity (cast MethodHandle (.apply factory m (.toMethodHandle target m)))))
+          (aset adapted (.ordinal m) h))
+        (try
+          (.invokeImpl h a)
+          (catch [RuntimeException Error] e (throw e))
+          (catch Throwable e
+            (throw (IllegalStateException. "Adapter handle threw checked exception" e))))))
+
+    (method supports ^boolean [this ^int op] (.supports target op))
+
+    (method supports ^boolean [this ^VarHandle$AccessMode m]
+      (.supports target m))
+
+    (method withExact ^VarHandle [this ^boolean exact]
+      (Indirect. target (.-varType this) (.-coordinates this) factory exact)))
+
+  (method ^:private ^:static exceptionTypes ^{:tag (array (Class ?))} [^MethodHandle h]
+    (when-instance [^DirectMethodHandle d h]
+      (if-instance [^Executable e (.-member d)] (.getExceptionTypes e) (new Class/1 0))))
+
+  (method ^:private ^:static isCheckedException ^boolean [^{:tag (Class ?)} c]
+    (and (and (.isAssignableFrom Throwable c) (not (.isAssignableFrom RuntimeException c)))
+         (not (.isAssignableFrom Error c))))
+
+  (method ^:private ^:static adaptForCheckedExceptions ^MethodHandle [^MethodHandle target]
+    (let [^{:tag (array (Class ?))} exceptionTypes (VarHandleImpl/exceptionTypes target)]
+      (if (some? exceptionTypes)
+          (do
+            (for-each [^{:tag (Class ?)} c exceptionTypes]
+              (when (VarHandleImpl/isCheckedException c)
+                (throw
+                  (MethodHandleStatics/newIllegalArgumentException
+                    "Cannot adapt a var handle with a method handle which throws checked exceptions"))))
+            target)
+          (let [t (.asFixedArity target)]
+            (MethodHandleImpl/adapter (.type target)
+                                      (lambda MethodHandleImpl$Body [^Object/1 a]
+                                        (try
+                                          (.invokeImpl t a)
+                                          (catch [RuntimeException Error] e (throw e))
+                                          (catch Throwable e
+                                            (throw
+                                              (IllegalStateException.
+                                                "Adapter handle threw checked exception"
+                                                e))))))))))
+
+  (method ^:private ^:static slice ^Object/1 [^Object/1 a ^int from ^int to]
+    (Arrays/copyOfRange a from to))
+
+  (method ^:static filterValue ^VarHandle [^VarHandle target ^MethodHandle pFilterToTarget
+                                           ^MethodHandle pFilterFromTarget]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull pFilterToTarget)
+    (Objects/requireNonNull pFilterFromTarget)
+    (let [filterToTarget (VarHandleImpl/adaptForCheckedExceptions pFilterToTarget)
+          filterFromTarget (VarHandleImpl/adaptForCheckedExceptions pFilterFromTarget)
+          ^{:tag (List (Class ?))} newCoordinates (^:diamond ArrayList. (.coordinateTypes target))
+          ^{:tag (List (Class ?))} additionalCoordinates (^:diamond ArrayList.)
+          fromType (.type filterFromTarget)
+          toType (.type filterToTarget)]
+      (cond
+        (not (== (.parameterCount fromType) (.parameterCount toType)))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   "filterFromTarget and filterToTarget have different arity"
+                   fromType
+                   toType))
+        (< (.parameterCount fromType) 1)
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   "filterFromTarget filter type has wrong arity"
+                   fromType))
+        (< (.parameterCount toType) 1)
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   "filterToTarget filter type has wrong arity"
+                   fromType))
+        (or (not (identical? (.lastParameterType fromType) (.returnType toType)))
+            (not (identical? (.lastParameterType toType) (.returnType fromType))))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   "filterFromTarget and filterToTarget filter types do not match"
+                   fromType
+                   toType))
+        (not (identical? (.varType target) (.lastParameterType fromType)))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   "filterFromTarget filter type does not match target var handle type"
+                   fromType
+                   (.varType target)))
+        (not (identical? (.varType target) (.returnType toType)))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   "filterFromTarget filter type does not match target var handle type"
+                   toType
+                   (.varType target)))
+        (> (.parameterCount fromType) 1)
+          (loop [^int i 0]
+            (if (< i (unchecked-subtract-int (.parameterCount fromType) 1))
+                (if (not (identical? (.parameterType fromType i) (.parameterType toType i)))
+                    (throw (MethodHandleStatics/newIllegalArgumentException
+                             "filterFromTarget and filterToTarget filter types do not match"
+                             fromType
+                             toType))
+                    (do
+                      (.add newCoordinates (.parameterType fromType i))
+                      (.add additionalCoordinates (.parameterType fromType i))
+                      (recur (unchecked-inc-int i))))
+                nil)))
+      (let [nc (.size (.coordinateTypes target))
+            nx (.size additionalCoordinates)
+            to (.asFixedArity filterToTarget)
+            from (.asFixedArity filterFromTarget)]
+        (Indirect. target
+                   (.returnType fromType)
+                   (cast Class/1 (.toArray newCoordinates (new Class/1 0)))
+                   (lambda BiFunction ^MethodHandle [^VarHandle$AccessMode mode
+                                                     ^MethodHandle modeHandle]
+                     (let [mt (.type modeHandle)
+                           nv (unchecked-subtract-int (.parameterCount mt) nc)
+                           ^{:tag (array (Class ?))} ps (.parameterArray mt)
+                           ^{:tag (List (Class ?))} np (^:diamond ArrayList.
+                                                         (.subList (Arrays/asList ps) 0 nc))]
+                       (.addAll np additionalCoordinates)
+                       (loop [^int i 0]
+                         (when (< i nv)
+                           (.add np (.returnType fromType))
+                           (recur (unchecked-inc-int i))))
+                       (let [^{:tag (Class ?)} rt (.returnType mt)
+                             filtered (or (or (== (.-at mode) VarHandleImpl/AT_GET)
+                                              (== (.-at mode) VarHandleImpl/AT_GET_AND_UPDATE))
+                                          (== (.-at mode) VarHandleImpl/AT_COMPARE_AND_EXCHANGE))
+                             nt (MethodType/methodType
+                                  ^Class (if filtered (.returnType fromType) rt)
+                                  np)
+                             h (.asFixedArity modeHandle)]
+                         (MethodHandleImpl/adapter
+                           nt
+                           (lambda MethodHandleImpl$Body [^Object/1 a]
+                             (let [x (VarHandleImpl/slice a nc (unchecked-add-int nc nx))
+                                   b (new Object/1 (unchecked-add-int nc nv))]
+                               (System/arraycopy a 0 b 0 nc)
+                               (loop [^int i 0]
+                                 (when (< i nv)
+                                   (let [fa (Arrays/copyOf x (unchecked-add-int nx 1))]
+                                     (aset fa
+                                           nx
+                                           (aget a (unchecked-add-int (unchecked-add-int nc nx) i)))
+                                     (aset b (unchecked-add-int nc i) (.invokeImpl to fa))
+                                     (recur (unchecked-inc-int i)))))
+                               (let [r (.invokeImpl h b)]
+                                 (if (not filtered)
+                                     r
+                                     (let [fa (Arrays/copyOf x (unchecked-add-int nx 1))]
+                                       (aset fa nx r)
+                                       (.invokeImpl from fa))))))))))
+                   false))))
+
+  (method ^:static filterCoordinates ^VarHandle [^VarHandle target ^int pos &
+                                                 ^MethodHandle/1 filters]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull filters)
+    (let [^{:tag (List (Class ?))} targetCoordinates (.coordinateTypes target)]
+      (cond
+        (or (< pos 0) (>= pos (.size targetCoordinates)))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   (java-str "Invalid position " pos " for coordinate types")
+                   targetCoordinates))
+        (> (unchecked-add-int pos (alength filters)) (.size targetCoordinates))
+          (throw (IllegalArgumentException. "Too many filters")))
+      (if (== (alength filters) 0)
+          target
+          (let [^{:tag (List (Class ?))} newCoordinates (^:diamond ArrayList. targetCoordinates)
+                fs (new MethodHandle/1 (alength filters))]
+            (loop [^int i 0]
+              (when (< i (alength filters))
+                (let [^:mutable filter (cast MethodHandle (Objects/requireNonNull (aget filters i)))]
+                  (set! filter (VarHandleImpl/adaptForCheckedExceptions filter))
+                  (let [filterType (.type filter)]
+                    (if (not (== (.parameterCount filterType) 1))
+                        (throw (MethodHandleStatics/newIllegalArgumentException
+                                 (java-str "Invalid filter type " filterType)))
+                        (when-not (identical? (.get newCoordinates (unchecked-add-int pos i))
+                                              (.returnType filterType))
+                          (throw (MethodHandleStatics/newIllegalArgumentException
+                                   (java-str "Invalid filter type "
+                                             filterType
+                                             " for coordinate type "
+                                             (.get newCoordinates i))))))
+                    (.set newCoordinates
+                          (unchecked-add-int pos i)
+                          (.parameterType (.type (aget filters i)) 0))
+                    (aset fs i filter)
+                    (recur (unchecked-inc-int i))))))
+            (Indirect. target
+                       (.varType target)
+                       (cast Class/1 (.toArray newCoordinates (new Class/1 0)))
+                       (lambda BiFunction ^MethodHandle [^VarHandle$AccessMode mode
+                                                         ^MethodHandle modeHandle]
+                         (MethodHandles/filterArguments modeHandle pos fs))
+                       false)))))
+
+  (method ^:static insertCoordinates ^VarHandle [^VarHandle target ^int pos & ^Object/1 values]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull values)
+    (let [^{:tag (List (Class ?))} targetCoordinates (.coordinateTypes target)]
+      (cond
+        (or (< pos 0) (>= pos (.size targetCoordinates)))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   (java-str "Invalid position " pos " for coordinate types")
+                   targetCoordinates))
+        (> (unchecked-add-int pos (alength values)) (.size targetCoordinates))
+          (throw (IllegalArgumentException. "Too many values")))
+      (if (== (alength values) 0)
+          target
+          (let [^{:tag (List (Class ?))} newCoordinates (^:diamond ArrayList. targetCoordinates)
+                vs (new Object/1 (alength values))]
+            (loop [^int i 0]
+              (when (< i (alength values))
+                (let [^{:tag (Class ?)} pt (cast Class (.get newCoordinates pos))]
+                  (if (.isPrimitive pt)
+                      (let [^{:tag (Class ?)} vp (MethodHandleImpl/unwrapped
+                                                   (.getClass
+                                                     (Objects/requireNonNull (aget values i))))]
+                        (when (or (or (nil? vp) (identical? vp Void/TYPE))
+                                  (and (not (identical? vp pt))
+                                       (not (MethodHandleImpl/widens vp pt))))
+                          (throw (ClassCastException.
+                                   (java-str (MethodHandleImpl/wrapper pt)
+                                             " is not compatible with "
+                                             (.getClass (aget values i))))))
+                        (aset vs i (MethodHandleImpl/convert (aget values i) Object pt false)))
+                      (aset vs i (.cast pt (aget values i))))
+                  (.remove newCoordinates pos)
+                  (recur (unchecked-inc-int i)))))
+            (Indirect. target
+                       (.varType target)
+                       (cast Class/1 (.toArray newCoordinates (new Class/1 0)))
+                       (lambda BiFunction ^MethodHandle [^VarHandle$AccessMode mode
+                                                         ^MethodHandle modeHandle]
+                         (MethodHandles/insertArguments modeHandle pos vs))
+                       false)))))
+
+  (method ^:static permuteCoordinates ^VarHandle [^VarHandle target
+                                                  ^{:tag (List (Class ?))} newCoordinates &
+                                                  ^int/1 reorder]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull newCoordinates)
+    (Objects/requireNonNull reorder)
+    (let [^{:tag (List (Class ?))} targetCoordinates (.coordinateTypes target)]
+      (VarHandleImpl/permuteArgumentChecks reorder
+                                           (MethodType/methodType Void/TYPE newCoordinates)
+                                           (MethodType/methodType Void/TYPE targetCoordinates))
+      (let [^{:tag (array (Class ?))} nc (cast Class/1 (.toArray newCoordinates (new Class/1 0)))
+            r (.clone reorder)]
+        (Indirect. target
+                   (.varType target)
+                   nc
+                   (lambda BiFunction ^MethodHandle [^VarHandle$AccessMode mode
+                                                     ^MethodHandle modeHandle]
+                     (let [mt (.type modeHandle)
+                           values (unchecked-subtract-int
+                                    (.parameterCount mt)
+                                    (.size targetCoordinates))
+                           order (Arrays/copyOf r (unchecked-add-int (alength r) values))]
+                       (loop [^int i 0]
+                         (when (< i values)
+                           (aset order
+                                 (unchecked-add-int (alength r) i)
+                                 (unchecked-add-int (alength nc) i))
+                           (recur (unchecked-inc-int i))))
+                       (let [^{:tag (List (Class ?))} np (^:diamond ArrayList. (Arrays/asList nc))]
+                         (.addAll np
+                                  (.subList (.parameterList mt)
+                                            (.size targetCoordinates)
+                                            (.parameterCount mt)))
+                         (MethodHandles/permuteArguments
+                           modeHandle
+                           (MethodType/methodType (.returnType mt) np)
+                           order))))
+                   false))))
+
+  (method ^:private ^:static permuteArgumentChecks ^void [^int/1 reorder ^MethodType newType
+                                                          ^MethodType oldType]
+    (when-not (identical? (.returnType newType) (.returnType oldType))
+      (throw (MethodHandleStatics/newIllegalArgumentException
+               "return types do not match"
+               oldType
+               newType)))
+    (when-not (== (alength reorder) (.parameterCount oldType))
+      (throw (MethodHandleStatics/newIllegalArgumentException
+               "old type parameter count and reorder array length do not match"
+               oldType
+               (Arrays/toString reorder))))
+    (let [limit (.parameterCount newType)]
+      (loop [^int j 0]
+        (when (< j (alength reorder))
+          (let [i (aget reorder j)]
+            (when (or (< i 0) (>= i limit))
+              (throw (MethodHandleStatics/newIllegalArgumentException
+                       "index is out of bounds for new type"
+                       i
+                       newType)))
+            (let [^{:tag (Class ?)} src (.parameterType newType i)
+                  ^{:tag (Class ?)} dst (.parameterType oldType j)]
+              (if (not (identical? src dst))
+                  (throw (MethodHandleStatics/newIllegalArgumentException
+                           "parameter types do not match after reorder"
+                           oldType
+                           newType))
+                  (recur (unchecked-inc-int j)))))))))
+
+  (method ^:static collectCoordinates ^VarHandle [^VarHandle target ^int pos ^MethodHandle pFilter]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull pFilter)
+    (let [filter (VarHandleImpl/adaptForCheckedExceptions pFilter)
+          ^{:tag (List (Class ?))} targetCoordinates (.coordinateTypes target)]
+      (cond
+        (or (< pos 0) (>= pos (.size targetCoordinates)))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   (java-str "Invalid position " pos " for coordinate types")
+                   targetCoordinates))
+        (and (not (identical? (.returnType (.type filter)) Void/TYPE))
+             (not (identical? (.returnType (.type filter)) (.get targetCoordinates pos))))
+          (throw (MethodHandleStatics/newIllegalArgumentException
+                   (java-str "Invalid filter type "
+                             (.type filter)
+                             " for coordinate type "
+                             (.get targetCoordinates pos)))))
+      (let [^{:tag (List (Class ?))} newCoordinates (^:diamond ArrayList. targetCoordinates)]
+        (when-not (identical? (.returnType (.type filter)) Void/TYPE) (.remove newCoordinates pos))
+        (.addAll newCoordinates pos (.parameterList (.type filter)))
+        (Indirect. target
+                   (.varType target)
+                   (cast Class/1 (.toArray newCoordinates (new Class/1 0)))
+                   (lambda BiFunction ^MethodHandle [^VarHandle$AccessMode mode
+                                                     ^MethodHandle modeHandle]
+                     (MethodHandles/collectArguments modeHandle pos filter))
+                   false))))
+
+  (method ^:static dropCoordinates ^VarHandle [^VarHandle target ^int pos &
+                                               ^{:tag (array (Class ?))} valueTypes]
+    (Objects/requireNonNull target)
+    (Objects/requireNonNull valueTypes)
+    (let [^{:tag (List (Class ?))} targetCoordinates (.coordinateTypes target)]
+      (when (or (< pos 0) (> pos (.size targetCoordinates)))
+        (throw (MethodHandleStatics/newIllegalArgumentException
+                 (java-str "Invalid position " pos " for coordinate types")
+                 targetCoordinates)))
+      (if (== (alength valueTypes) 0)
+          target
+          (let [^{:tag (List (Class ?))} newCoordinates (^:diamond ArrayList. targetCoordinates)]
+            (.addAll newCoordinates pos (List/of valueTypes))
+            (Indirect. target
+                       (.varType target)
+                       (cast Class/1 (.toArray newCoordinates (new Class/1 0)))
+                       (lambda BiFunction ^MethodHandle [^VarHandle$AccessMode mode
+                                                         ^MethodHandle modeHandle]
+                         (MethodHandles/dropArguments modeHandle pos valueTypes))
+                       false))))))

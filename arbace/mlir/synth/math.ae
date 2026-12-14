@@ -1,0 +1,181 @@
+(ns arbace.mlir.synth.math
+  "The synthetic corpus's math family (doc/mlir/SYNTH.md): absf, absi, copysign, ctlz, cttz, ctpop, fpowi where every step is
+  exact, ipowi, sqrt (correctly rounded), floor, ceil, trunc, round, roundeven; libm's transcendentals not generated (SYNTH.md's
+  DECISION 3). Every expectation from arbace.mlir.synth.num."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ftypes [:f16 :bf16 :f32 :f64])
+(def iwidths [1 8 16 32 64 7 33])
+
+(defn- flits [t xs] (map #(n/float-lit t %) xs))
+(defn- ftexts [xs] (map n/float-print xs))
+(defn- ilits [w xs] (map #(n/int-lit w %) xs))
+(defn- itexts [w xs] (map #(n/int-print w %) xs))
+
+(def td "MathOps.td at llvmorg-23.1.5")
+
+(defn- unary-float-program
+  "A unary float op over VALS of type t: one vector, one print."
+  [op t vals f rules & [run]]
+  (let [nn (count vals) vt (p/vty nn t)]
+    {:path (str "math/" (name op) "-" (name t) ".mlir")
+     :text (p/program
+            {:family "math" :title (str "math." (name op) " on " (name t)) :run (or run :llvm)
+             :rules (conj (vec rules) a/print-rule-float (str "the inputs: " (str/join ", " (ftexts vals))))
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (flits t vals)) " : " vt)
+                     (str "%r = math." (name op) " %a : " vt)]
+                    (p/label-print (str (name op) ": ") "%r" vt (p/vec-text nn (ftexts (map f vals)))))})}))
+
+(defn- absf-program [t]
+  (let [vals (vec (distinct (conj (n/float-edges t) (n/qnan true))))]
+    (unary-float-program :absf t vals n/fabs
+                         [(str td ":154 (absf); MathToLLVM.cpp:466 (llvm.fabs); LangRef.md's llvm.fabs: the sign bit cleared, a NaN's too (LangRef.md:4233)")])))
+
+(defn- round-values [t]
+  (let [cand [(n/zero false) (n/zero true) (n/fin 1/2) (n/fin -1/2) (n/fin 3/2) (n/fin -3/2) (n/fin 5/2) (n/fin -5/2)
+              (n/fin 1) (n/fin -1) (n/fin 1/3) (n/fin -2/3) (n/fin 7/4) (n/fin -7/4) (n/fin 49/10) (n/fin -101/10)
+              (n/fin (- 1/2 (/ 1 (n/pow2 (inc (long (:prec (n/sem t))))))))
+              (let [p (long (:prec (n/sem t)))] (n/fin (- (n/pow2 (dec p)) 1/2)))
+              (let [p (long (:prec (n/sem t)))] (n/fin (- 1/2 (n/pow2 (dec p)))))
+              (n/largest t) (n/fneg (n/largest t)) (n/smallest t) (n/fneg (n/smallest t)) (n/inf false) (n/inf true) (n/qnan false)]]
+    (vec (distinct (filter #(n/representable? t %) cand)))))
+
+(defn- round-op-program [op t]
+  (unary-float-program op t (round-values t) #(n/round-int-op op %)
+                       [(str td ":" ({:floor 768 :ceil 377 :trunc 1160 :round 1136 :roundeven 1112} op) " (" (name op) "): "
+                             ({:floor "toward negative infinity" :ceil "toward positive infinity" :trunc "toward zero"
+                               :round "to nearest, halfway cases away from zero" :roundeven "to nearest, halfway cases to even"} op)
+                             "; the sign of a zero result the operand's (LangRef.md's llvm.floor, llvm.ceil, llvm.trunc, llvm.round, llvm.roundeven: as libm's)")
+                        "a NaN operand gives a NaN of no determined sign"]))
+
+(defn- sqrt-program [t]
+  (let [vals (vec (distinct (filter #(n/representable? t %)
+                                    [(n/zero false) (n/zero true) (n/fin 1) (n/fin 2) (n/fin 4) (n/fin 1/4) (n/fin 9/16) (n/fin 3) (n/fin 10)
+                                     (n/round t (n/fin 1/3)) (n/largest t) (n/smallest-normal t) (n/smallest t)
+                                     (n/inf false) (n/fin -1) (n/inf true) (n/qnan false)])))]
+    (unary-float-program :sqrt t vals #(n/sqrt t %)
+                         [(str td ":1049 (sqrt); MathToLLVM.cpp (llvm.sqrt); LangRef.md's llvm.sqrt: IEEE 754's squareRoot, correctly rounded; -0 gives -0, a negative operand a NaN")
+                          "the exact root rounded to nearest even (an irrational root never a tie)"])))
+
+(defn- copysign-program [t]
+  (let [mags (vec (distinct (filter #(n/representable? t %) [(n/zero false) (n/fin 1) (n/fin -3/2) (n/largest t) (n/smallest t)
+                                                              (n/inf false) (n/inf true) (n/qnan false) (n/qnan true)])))
+        signs [(n/fin 1) (n/fin -1) (n/zero false) (n/zero true) (n/inf false) (n/inf true) (n/qnan false) (n/qnan true)]
+        nn (count signs) vt (p/vty nn t)]
+    {:path (str "math/copysign-" (name t) ".mlir")
+     :text (p/program
+            {:family "math" :title (str "math.copysign on " (name t) ", each magnitude with each sign")
+             :rules [(str td ":430 (copysign): the magnitude of the first operand, the sign of the second; LangRef.md's llvm.copysign: the sign bit, a NaN's too (LangRef.md:4233)")
+                     a/print-rule-float (str "signs from: " (str/join ", " (ftexts signs)))]
+             :body (concat
+                    [(str "%s = arith.constant " (p/dense nn (flits t signs)) " : " vt)]
+                    (apply concat
+                           (for [[i m] (map-indexed vector mags)]
+                             (concat
+                              [(str "%m" i " = arith.constant " (p/splat (n/float-lit t m)) " : " vt)
+                               (str "%r" i " = math.copysign %m" i ", %s : " vt)]
+                              (p/label-print (str "copysign " (n/float-print m) ": ") (str "%r" i) vt
+                                             (p/vec-text nn (ftexts (map #(n/copysign m %) signs))))))))})}))
+
+(defn fpowi-steps
+  "math.fpowi's value as MathToFuncs.cpp's __mlir_math_fpowi (MathToFuncs.cpp:384-411) computes it at type t, or nil when a step
+  rounds (the cases the corpus does not generate: LLVM's llvm.powi leaves the order of the products open)."
+  [t b p]
+  (let [ok (fn [x] (when (or (not= :fin (:k x)) (= x (n/round t x))) x))]
+    (if (zero? p)
+      (n/fin 1)
+      (loop [q (Math/abs (long p)) r (n/fin 1) b b]
+        (let [r (if (odd? q) (ok (n/mul-exact r b)) r)
+              q (quot q 2)]
+          (cond (nil? r) nil
+                (zero? q) (if (neg? p) (ok (n/div-exact (n/fin 1) r)) r)
+                :else (when-let [b2 (ok (n/mul-exact b b))] (recur q r b2))))))))
+
+(defn- fpowi-program [t]
+  (let [bases (vec (distinct (filter #(n/representable? t %) [(n/fin 2) (n/fin -2) (n/fin 1/2) (n/fin 3) (n/fin -3) (n/fin 1) (n/fin -1)
+                                                              (n/fin 3/2) (n/zero false) (n/zero true) (n/inf false) (n/inf true) (n/qnan false)])))
+        ps [0 1 2 3 5 8 -1 -2 -3 -5 20 -20]]
+    {:path (str "math/fpowi-" (name t) ".mlir")
+     :text (p/program
+            {:family "math" :title (str "math.fpowi on " (name t) " by i32 powers, the cases whose every step is exact")
+             :run :math
+             :rules [(str td ":1183 (fpowi): base raised to the power")
+                     "MathToFuncs.cpp:384-411 (__mlir_math_fpowi: 1 for a zero power; else the square-and-multiply product, then 1/r for a negative power); a case with a rounded step not generated (SYNTH.md DECISION 3)"
+                     a/print-rule-float]
+             :body (apply concat
+                          (for [[i b] (map-indexed vector bases)
+                                :let [cs (vec (for [q ps :let [r (fpowi-steps t b q)] :when r :when (n/defined-in? t r)] [q (n/round t r)]))
+                                      nn (count cs)]
+                                :when (pos? nn)]
+                            (concat
+                             [(str "%b" i " = arith.constant " (p/splat (n/float-lit t b)) " : " (p/vty nn t))
+                              (str "%p" i " = arith.constant " (p/dense nn (map first cs)) " : " (p/vty nn "i32"))
+                              (str "%r" i " = math.fpowi %b" i ", %p" i " : " (p/vty nn t) ", " (p/vty nn "i32"))]
+                             (p/label-print (str "fpowi " (n/float-print b) " by " (str/join "," (map first cs)) ": ") (str "%r" i) (p/vty nn t)
+                                            (p/vec-text nn (ftexts (map second cs)))))))})}))
+
+(defn ipowi
+  "math.ipowi as MathToFuncs.cpp:157-181's __mlir_math_ipowi computes it at width w, nil for 0 to a negative power (a division by
+  zero: not generated)."
+  [w b p]
+  (cond (zero? p) 1
+        (neg? p) (cond (zero? b) nil (= b 1) 1 (= b -1) (if (odd? p) -1 1) :else 0)
+        :else (n/s w (.pow (biginteger b) (int p)))))
+
+(defn- ipowi-program [w]
+  (let [t (a/ity w)
+        bases (vec (distinct (map #(n/s w %) [0 1 -1 2 -2 3 -3 7 (n/smax w) (n/smin w)])))
+        ps (vec (distinct (filter #(n/fits-s? w %) [0 1 2 3 7 8 (dec w) w 63 -1 -2 -3])))]
+    {:path (str "math/ipowi-i" w ".mlir")
+     :text (p/program
+            {:family "math" :title (str "math.ipowi on i" w)
+             :run :math
+             :rules [(str td ":819 (ipowi)")
+                     "MathToFuncs.cpp:157-181 (__mlir_math_ipowi: 1 for a zero power; for a negative power 1 for base 1, +-1 for base -1, 0 else, base 0 a division by zero: not generated; else the square-and-multiply product, modulo 2^n)"
+                     a/print-rule-int (str "powers: " (str/join ", " ps))]
+             :body (apply concat
+                          (for [[i b] (map-indexed vector bases)
+                                :let [cs (vec (for [q ps :let [r (ipowi w b q)] :when r] [q r]))
+                                      nn (count cs)]
+                                :when (pos? nn)]
+                            (concat
+                             [(str "%b" i " = arith.constant " (p/splat (n/int-lit w b)) " : " (p/vty nn t))
+                              (str "%p" i " = arith.constant " (p/dense nn (ilits w (map first cs))) " : " (p/vty nn t))
+                              (str "%r" i " = math.ipowi %b" i ", %p" i " : " (p/vty nn t))]
+                             (p/label-print (str "ipowi " b ": ") (str "%r" i) (p/vty nn t)
+                                            (p/vec-text nn (itexts w (map second cs)))))))})}))
+
+(defn- int-unary-program [w]
+  (let [t (a/ity w)
+        xs (vec (distinct (concat (n/int-edges w) (map #(n/s w (n/pow2 %)) (range 0 w (max 1 (quot w 4)))) [(n/s w 12) (n/s w 0x50)])))
+        nn (count xs) vt (p/vty nn t)]
+    {:path (str "math/bits-i" w ".mlir")
+     :text (p/program
+            {:family "math" :title (str "math.absi, ctlz, cttz and ctpop on i" w)
+             :rules [(str td ":175 (absi), 595 (ctlz), 615 (cttz), 635 (ctpop)")
+                     "MathToLLVM.cpp:119-164: llvm.abs, llvm.ctlz, llvm.cttz with the flag false: abs of the minimum the minimum, ctlz and cttz of 0 the width (LangRef.md's llvm.abs, llvm.ctlz, llvm.cttz)"
+                     a/print-rule-int (str "the inputs: " (str/join ", " (map str xs)))]
+             :body (concat
+                    [(str "%a = arith.constant " (p/dense nn (ilits w xs)) " : " vt)]
+                    (apply concat
+                           (for [[op f] [[:absi #(n/s w (if (neg? %) (- %) %))] [:ctlz #(n/s w (n/ctlz w %))]
+                                         [:cttz #(n/s w (n/cttz w %))] [:ctpop #(n/s w (n/ctpop w %))]]]
+                             (concat
+                              [(str "%" (name op) " = math." (name op) " %a : " vt)]
+                              (p/label-print (str (name op) ": ") (str "%" (name op)) vt (p/vec-text nn (itexts w (map f xs))))))))})}))
+
+(defn programs []
+  (vec (concat
+        (for [t ftypes] (absf-program t))
+        (for [t ftypes] (copysign-program t))
+        (for [op [:floor :ceil :trunc :round :roundeven] t ftypes] (round-op-program op t))
+        (for [t ftypes] (sqrt-program t))
+        (for [t [:f16 :f32 :f64]] (fpowi-program t))
+        (for [w [8 16 32 64]] (ipowi-program w))
+        (for [w iwidths] (int-unary-program w)))))

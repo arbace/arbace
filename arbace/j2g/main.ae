@@ -1,0 +1,2201 @@
+(ns arbace.j2g.main
+  "bin/j2g: Java forms to Go forms (doc/go/J2G-SPEC.md, doc/go/J2G-NOTES.md).
+
+  bin/j2g [OPTIONS]
+    --out DIR          output directory (default .tmp/j2g/out): DIR/gen/go/... the generated
+                       forms (J2G-SPEC §4.3: the files j2g writes), DIR/prog/ a program root
+                       merging them with jrt's hand-written forms (stand-ins of translated
+                       classes removed), for bin/build-go; DIR/report.edn
+    --lang             input: Arbace's arbace/lang/*.ae (default: both)
+    --jdk DIR          input: the converted JDK closure (default $JRT_CONV, else jdk/forms:
+                       the committed forms, bin/jrt-convert's output; its resource data in the
+                       directory data beside it, jdk/data)
+    --input DIR        input: an extra tree of Java forms files (test fixtures; a tree with a
+                       packages.edn: the compiled namespaces, arbace.c2j, entered in the second
+                       round of the load, w/load-world)
+    --await DIR        --input DIR, read once DIR/aot.edn exists (j2g meanwhile loads and
+                       starts analyzing the other inputs; bin/arbace-go starts j2g while the
+                       host compiles the namespaces into DIR); the output is --input DIR's
+    --slice REGEX      only classes whose internal names match one of the given regexes
+                       (repeatable) are translated; everything else is outside the closed
+                       world and the operations needing it throw (phase 1's slices)
+    --root SPEC        a reachability root: CLASS (all its public members), CLASS#name (its
+                       members named name), CLASS#<init> (its constructors), CLASS$* (the
+                       class and its named nested classes, all their public members);
+                       internal names with / or binary names with . (repeatable)
+    --tests            also copy jrt's test files into the program
+    --main DIR         a main package's forms tree to add to the program (its go/... files)
+    --program          the whole program (J2G-SPEC §10.6): arbace.lang.Main is a root, and
+                       j2g writes the main package arbace/cmd/arbace, whose main makes the
+                       calling goroutine the thread main (jrt.RunMain) and calls
+                       arbace.lang.Main.main(args) (RT's initialization first); build it with
+                       bin/build-go --line-file DIR/prog
+    --entry CLASS      with --program, the main package's main calls CLASS's static
+                       main(String[]) (a root) in place of arbace.lang.Main's: a Java forms
+                       program (bin/arbace-go --build-program, REAP7); no rlwrap
+    --entry-arg ARG    with --program, ARG put before the command line's arguments
+                       (repeated, in order): -m NS for a namespace's -main; no rlwrap
+    --property K=V     with --program, the system property K set to V at the start, before
+                       any class of the program is initialized (repeated, in order; a later
+                       K wins): a program's properties as data (program.edn :properties,
+                       A13 of the Ghidra case study's G1 plan, J2G-SPEC §10.6)
+    --resources DIR[=PREFIX]
+                       with --program, every file under DIR embedded too, at its path relative
+                       to DIR (after PREFIX/ when given), as a directory of the class path: a
+                       user's namespaces (.ae, .clj, .cljc) join the embedded sources, other
+                       files the resource data (bin/arbace-go --build-program, REAP7)
+    --entry-classes NAME=DIR
+                       with --resources, the class-path entry NAME (a --resources directory's
+                       name) holds the classes of the Java forms tree DIR: its listing
+                       (META-INF/arbace/entries) names their class files, p/C.class (A17 of
+                       the Ghidra case study's G2 plan; repeated); its classes under a JDK
+                       prefix in a package neither --jdk's forms nor --outside-platform holds
+                       are the program's own (names/program-classes, J2G-SPEC §4.2)
+    --entry-location NAME=PATH
+                       with --resources, the class-path entry NAME (a --resources directory's
+                       name, with --entry-classes) is at PATH as the JDK's class path would
+                       name it: its translated classes' class files answer getResource under
+                       PATH, jar:file:PATH!/p/C.class for a PATH ending with .jar, else
+                       file:PATH/p/C.class (META-INF/arbace/locations; J2G-SPEC §10.3, \"Class
+                       files by entry location\"; repeated); an entry without one keeps A5's
+                       jar: URL naming the executable
+    --package-manifest MANIFEST=DIR
+                       with --program, a class path jar's manifest (its META-INF/MANIFEST.MF)
+                       and the Java forms tree DIR of the classes it holds: each named package
+                       of those classes defined by the application loader at the start with the
+                       manifest's specification and implementation title, version and vendor
+                       and sealing, as the JDK's class path loader defines a jar's package
+                       (repeated, in the class path's order: a package two jars hold the
+                       first's; bin/arbace-go --build-program gives each :java module with a
+                       binary jar its manifest and its forms; J2G-SPEC §10.3, \"Packages from
+                       a jar's manifest\")
+    --own-roots all|entry
+                       with --program, the program's own classes (nm/own-class?: a user's Java
+                       forms) rooted every member (all, the default: the REPL's world) or only
+                       from the entry, the services, the metadata and the constant reflective
+                       sites (entry; J2G-SPEC §4.1, Roots from a program's metadata)
+    --roots-by RULE    reflective roots by rule (G4's A28; program.edn :java :roots-by, repeatable; RULE an EDN map {:subtype-of
+                       CLASS-or-[CLASS ...] :name-suffixes GLOB-or-[GLOB ...] :concrete BOOL}): every concrete class of the
+                       program's own a subtype of one of the classes whose simple name ends with a line of a resource a glob
+                       matches, or of a file an absolute glob matches (a file of one suffix a line, # comments: Ghidra's
+                       data/ExtensionPoint.manifest) is rooted with
+                       its no-argument constructor and initializer; RULE {:names-in GLOB-or-[GLOB ...]}: every class of the
+                       program's own whose binary or internal name a file the globs match holds (files of the file system,
+                       outside the resources, read as Latin-1: Ghidra's data/*.serial.filter) is rooted with its initializer,
+                       as Class.forName initializes it; the report's :roots-by lists each rule's files and classes
+    --prune            the program's own classes no root reaches pruned before the analysis (G4's A30; program.edn
+                       :prune true; arbace.j2g.prune, J2G-SPEC §4.1, \"Pruning before the analysis\"): a class-level
+                       reachability over their forms (symbols, type hints, constant strings) from the --root and --entry
+                       classes, the metadata, the services, the --roots-by rules (a :names-in rule's files' names
+                       too) and the names the --resources files hold; a pruned class is never analyzed nor translated (its use a stub naming the pruning, a
+                       Class.forName of its name ClassNotFoundException); implies --own-roots entry (with --own-roots all
+                       an error); report.edn's :prune counts and lists them
+    --provides FILE    the world's module provides (default jdk/provides.txt beside --jdk's
+                       forms: bin/jrt provides), the service registry's first providers
+    --edge FILE        the classes outside the forms, as data (default jdk/edge.edn:
+                       doc/STANDALONE-NOTES.md, S2): j2g loads no class, reflects on none and
+                       runs no ASM
+    --record-edge FILE instead, ask the JVM (reflection, class files) and write what this run
+                       asked into FILE (bin/j2g-edge update merges the builds' runs)
+    --jvm-reflection   instead, ask the JVM, without recording (a world the edge does not
+                       cover)
+    --outside-platform DIR
+                       declarations outside the world (A8 of the Ghidra case study's G1 plan,
+                       arbace.j2g.outside; J2G-SPEC §4.1, \"Declarations outside the world\"): a
+                       class of the platform's exploded modules in DIR (bin/repr-java
+                       platform-dir) but java.base's, neither in the forms, jrt nor the edge,
+                       declared from its class file: its uses are J2g_Missing, which throw
+                       when reached, in place of the class naming it refused; since A8c also
+                       java.base's API (java.*, javax.*) the world and the edge lack (members
+                       of a program's own classes alone), an edge class's missing facets from
+                       java.base's class file, and a world class that is a platform class (a
+                       jrt variant: java.awt.Color) completed with the platform class's
+                       interfaces and methods it lacks, those methods throwing
+    --outside-classes DIR[=ORIGIN]
+                       the same (A8b) for a directory of class files, a binary jar on javac's
+                       class path alone (bin/java-project's outside.args), after the platform
+                       and earlier ones (repeatable); report.edn's :outside lists the classes
+    --split on|off|auto
+                       with --program, the program's own classes (nm/own-class?) in a Go package of
+                       their own, arbace/jp, with the generated arbace/jpdyn and its shards for the
+                       objects of classes made at run time (J2G-SPEC §4.2, §5.12, \"As built: the
+                       program's packages\"): on, off, or auto (the default; J2G_SPLIT the same
+                       values): on when their Java forms exceed split-threshold bytes
+                       (J2G_SPLIT_BYTES), else off, the output byte for byte the unsplit one
+    --split-pkg-bytes N
+                       a split program's classes over several packages, jp_1 ... jp_N, along the class
+                       graph's strongly connected components, each at most N bytes of Java forms but a
+                       component bigger alone (J2G-SPEC §4.2, \"As built: stage (c)\"; J2G_SPLIT_PKG_BYTES the
+                       same; default 4 MiB); forms within N stay in one package, jp, stage (b)'s output
+    --analyze-only     the world loaded and analyzed (w/load-world), nothing reached,
+                       translated or written but DIR/report.edn: :analyze-only true, :files,
+                       :classes (analyzed), :analysis-failures (as a translation's report has
+                       them), :variants, :times {:load s}; each failure printed (j2g: analysis
+                       failure CLASS: MSG). No --program embedding. The day's light measurement
+                       of what the analysis refuses (J2G-SPEC §4.1, The analysis alone;
+                       JCS265 (b)): jdk/forms and a batch of tests within 2 GiB"
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.types :as t]
+            [arbace.classes.env :as env]
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.world :as w]
+            [arbace.j2g.jrt :as jrt]
+            [arbace.j2g.model :as m]
+            [arbace.j2g.names :as nm]
+            [arbace.j2g.reach :as r]
+            [arbace.j2g.prune :as prune]
+            [arbace.j2g.access :as acc]
+            [arbace.j2g.code :as c]
+            [arbace.j2g.vh :as vh]
+            [arbace.j2g.decls :as d]
+            [arbace.j2g.out :as out]
+            [arbace.j2g.dyn :as dyn]
+            [arbace.j2g.dyncf :as dyncf]
+            [arbace.j2g.fromfn :as fromfn]
+            [arbace.j2g.checks :as chk]
+            [arbace.j2g.embed :as embed]
+            [arbace.j2g.split :as split]
+            [arbace.j2g.edge :as edge]
+            [arbace.j2g.outside :as outside]
+            [arbace.j2g.zlib :as zlib]
+            [arbace.j2g.meta :as meta]
+            [arbace.repr.go.print :as gp]))
+
+(defn- now [] (System/nanoTime))
+(defn- secs [t0] (/ (Math/round (/ (- (System/nanoTime) t0) 1e7)) 100.0))
+
+(defn- gib [^long b] (/ (Math/round (/ (double b) 1.073741824e7)) 100.0))
+
+(defn- proc-kib
+  "The kB of field k (VmRSS, VmHWM) of /proc/self/status, else 0."
+  [st k]
+  (or (some-> (re-find (re-pattern (str "(?m)^" k ":\\s+(\\d+) kB")) st) second Long/parseLong) 0))
+
+(defn mem!
+  "J2G_MEM set: the collector run (System.gc), then the heap in use (Go's HeapInuse: the live data and
+  its spans' slack), the process's resident set and its peak, printed as j2g: mem WHAT (the phases'
+  memory, doc/go/J2G-SPEC.md §13.6)."
+  [what]
+  (when (System/getenv "J2G_MEM")
+    (let [t0 (now)
+          _ (System/gc)
+          rt (Runtime/getRuntime)
+          heap (- (.totalMemory rt) (.freeMemory rt))
+          st (try (slurp "/proc/self/status") (catch Throwable _ ""))]
+      (println (str "j2g: mem " what ": heap " (gib heap) " GiB after a collection (" (secs t0) " s), rss "
+                    (gib (* 1024 (proc-kib st "VmRSS"))) " GiB, peak rss " (gib (* 1024 (proc-kib st "VmHWM"))) " GiB"))
+      ;; J2G_MEM_EXIT=WHAT: the run ends here (status 0), its last collection this one: the heap profile
+      ;; ARBACE_MEMPROFILE writes at the exit is then the memory of that point
+      (when (= what (System/getenv "J2G_MEM_EXIT"))
+        (println (str "j2g: J2G_MEM_EXIT " what ": the run ends here"))
+        (flush)
+        (System/exit 0)))))
+
+(defn parse-args [args]
+  (loop [[a & more] args opts {:out ".tmp/j2g/out" :slice [] :roots [] :inputs []}]
+    (case a
+      nil opts
+      "--out" (recur (rest more) (assoc opts :out (first more)))
+      "--lang" (recur more (assoc opts :lang true))
+      "--jdk" (recur (rest more) (assoc opts :jdk (first more)))
+      "--input" (recur (rest more) (update opts :inputs conj (first more)))
+      "--await" (recur (rest more) (-> opts (update :inputs conj (first more)) (assoc :await (first more))))
+      "--slice" (recur (rest more) (update opts :slice conj (re-pattern (first more))))
+      "--root" (recur (rest more) (update opts :roots conj (first more)))
+      "--tests" (recur more (assoc opts :tests true))
+      "--main" (recur (rest more) (update opts :mains (fnil conj []) (first more)))
+      ;; goi's table of compiled packages (bin/goi table's output, doc/go/GOI-SPEC.md §6): its
+      ;; package arbace/gotable joins the program root, the main package imports it
+      "--gotable" (recur (rest more) (assoc opts :gotable (first more)))
+      "--program" (recur more (-> opts (assoc :program true) (update :roots conj "arbace.lang.Main#main")))
+      ;; repeated: the union of the edges (the tool build's jdk/edge.edn and jdk/javac/edge.edn)
+      "--edge" (recur (rest more) (update opts :edges (fnil conj []) (first more)))
+      ;; more Go-build variant files: the .ae files of a directory (the tool build's
+      ;; overlay/jdk/javac/variants, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN2")
+      "--variants" (recur (rest more) (update opts :variant-dirs (fnil conj []) (first more)))
+      ;; a package prefix whose classes are named by their binary name (names.ae, qualified?),
+      ;; beside the tool's modules' (a driver's package)
+      "--qualify" (recur (rest more) (update opts :qualify (fnil conj []) (first more)))
+      ;; --program: sources the shipped program leaves out embedded too (a path prefix,
+      ;; embed/sources: javac's tool embeds repr/java's reader, compiled by c2j,
+      ;; doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN4")
+      "--embed" (recur (rest more) (update opts :embed (fnil conj []) (first more)))
+      ;; --program: a user's program (bin/arbace-go --build-program, REAP7): its entry, the
+      ;; arguments before the command line's, its source and resource directories
+      "--entry" (recur (rest more) (-> opts (assoc :entry (first more)) (update :roots conj (str (first more) "#main"))))
+      "--entry-arg" (recur (rest more) (update opts :entry-args (fnil conj []) (first more)))
+      "--property" (let [a (first more) i (when a (.indexOf ^String a "="))]
+                     (when-not (and i (pos? i))
+                       (throw (ex-info (str "j2g: --property K=V, not " (pr-str a)) {})))
+                     (recur (rest more) (update opts :properties (fnil conj []) [(subs a 0 i) (subs a (inc i))])))
+      "--resources" (recur (rest more) (update opts :resources (fnil conj []) (first more)))
+      ;; A17: a class-path entry's classes, NAME=DIR
+      "--entry-classes" (recur (rest more) (update opts :entry-classes (fnil conj []) (first more)))
+      ;; the Ghidra demo's job 4, round 5: a class-path entry's location, NAME=PATH
+      "--entry-location" (recur (rest more) (update opts :entry-locations (fnil conj []) (first more)))
+      ;; a class path jar's manifest and its classes' forms, MANIFEST=DIR (jar-manifest-1201)
+      "--package-manifest" (recur (rest more) (update opts :package-manifests (fnil conj []) (first more)))
+      ;; --program: a Java forms tree's package namespaces embedded as no-op loaders (REAP7b, RPS93)
+      "--java-namespaces" (recur (rest more) (update opts :java-namespaces (fnil conj []) (first more)))
+      "--record-edge" (recur (rest more) (assoc opts :record-edge (first more)))
+      "--jvm-reflection" (recur more (assoc opts :jvm-reflection true))
+      "--analyze-only" (recur more (assoc opts :analyze-only true))
+      "--own-roots" (recur (rest more) (assoc opts :own-roots (keyword (first more))))
+      ;; G4's A30: the program's own classes no root reaches pruned before the analysis (arbace.j2g.prune)
+      "--prune" (recur more (assoc opts :prune true))
+      ;; a program's own classes in packages of their own (split-program): on, off, or auto (by size)
+      "--split" (let [v (first more)]
+                  (when-not (#{"on" "off" "auto"} v)
+                    (throw (ex-info (str "j2g: --split on|off|auto, not " (pr-str v)) {})))
+                  (recur (rest more) (assoc opts :split (keyword v))))
+      ;; the budget of a package of a split program's classes (stage (c), arbace.j2g.split)
+      "--split-pkg-bytes" (recur (rest more) (assoc opts :split-pkg-bytes (Long/parseLong (first more))))
+      "--provides" (recur (rest more) (assoc opts :provides (first more)))
+      ;; reflective roots by rule (G4's A28; meta/rule-roots): one rule as EDN, {:subtype-of C :name-suffixes GLOBS :concrete true},
+      ;; or {:names-in GLOBS} (the names the files hold)
+      "--roots-by" (let [r (read-string (first more))]
+                     (when-not (and (map? r) (or (contains? r :subtype-of) (contains? r :names-in)))
+                       (throw (ex-info (str "j2g: --roots-by takes {:subtype-of C :name-suffixes GLOBS} or {:names-in GLOBS}, not "
+                                            (pr-str r)) {})))
+                     (recur (rest more) (update opts :roots-by (fnil conj []) r)))
+      ;; declarations outside the world (A8, A8b; arbace.j2g.outside): the platform's modules but
+      ;; java.base, then class directories (a binary jar unpacked) named by their origin
+      "--outside-platform" (recur (rest more) (update opts :outside (fnil conj []) (outside/platform-source (first more))))
+      "--outside-classes" (recur (rest more) (update opts :outside (fnil conj []) (outside/parse-spec (first more))))
+      (throw (ex-info (str "j2g: unknown option " a) {})))))
+
+(defn- internal [s] (str/replace s "." "/"))
+
+(defn manifest-classes
+  "The classes the jrt manifest declares (internal names)."
+  [dir]
+  (let [f (io/file dir "manifest.edn")]
+    (if (.isFile f)
+      (set (map #(internal (str %)) (keys (first (w/read-forms f)))))
+      #{})))
+
+(defn jrt-classes
+  "jrt's classes: those its forms register (Define) and those its manifest declares."
+  [scan manifest]
+  (merge
+    (into {} (for [n manifest]
+               [n {:go (nm/go-class-name n) :var (str (nm/go-class-name n) "_class") :standin false :file nil}]))
+    (into {} (for [[jn v] (:classes scan)] [(internal jn) v]))))
+
+(def repl-exports-file "jdk/repl-exports.txt")
+
+(def ^:private repl-exported
+  "The packages of JDK modules that the REPL's world makes visible though the module does not export them
+  (JCS136 (a), JCS142 (a): the tests' @modules java.base/PKG; test/java/check.ae reads the file too), one a line
+  in jdk/repl-exports.txt (read from the working directory as jdk/edge.edn is; none when it is missing)."
+  (delay (let [f (io/file repl-exports-file)]
+           (if (.isFile f)
+             ;; a line MOD/PKG (JCS334 (a): java.net.http's) names the package PKG
+             (set (for [l (str/split-lines (slurp f)) :let [l (str/trim (str/replace l #"#.*$" ""))] :when (seq l)]
+                    (str/replace l #"^[^/]*/" "")))
+             #{}))))
+
+(defn- repl-visible?
+  "Can the REPL name class n's public members (internal name)? Not when n is in a JDK module's
+  package that the module does not export (jdk.internal.misc, sun.nio.cs ...): the JVM refuses
+  such access from Clojure code (IllegalAccessError), so the Go build's REPL world does not root
+  them (J2G-SPEC §10.6; JRT-NOTES.md, \"The JDK's resource data\", amendment RD2). Classes of no
+  JDK module (Arbace's, jrt's own jdk.internal.jrt) are visible, and so are the tool's modules'
+  (nm/qualified?: javac's internal packages, com.sun.tools.javac.*, which repr/java's reader
+  calls on the tool executable; doc/classes/JAVA-FRONTEND-SURVEY.md, JFS17 (a), \"As built:
+  JN4\"): the shipped world holds none of them. And the packages of jdk/repl-exports.txt (the internal
+  packages of the JCA and PKI that jtreg's @modules exports, JCS136 (a))."
+  [^String n]
+  (let [i (.lastIndexOf n "/")
+        pkg (.replace (subs n 0 (max i 0)) \/ \.)]
+    (or (nm/qualified? n)
+        (contains? @repl-exported pkg)
+        ;; the packages a JDK module does not export: the edge's :unexported
+        (not (edge/jvm? :unexported pkg #((requiring-resolve 'arbace.j2g.jvm/unexported?) pkg))))))
+
+(defn- bundle-roots
+  "The public no-argument constructors of the world's concrete ResourceBundle subclasses:
+  ResourceBundle.getBundle makes its bundles by reflection (overlay/jdk's ResourceBundle;
+  javac's messages, doc/classes/JAVA-FRONTEND-SURVEY.md, \"As built: JN2\")."
+  []
+  (let [bundle? (fn [n] (loop [n n i 0]
+                          (cond (or (nil? n) (> i 32)) false
+                                (= n "java/util/ResourceBundle") true
+                                :else (recur (:super (a/decl n)) (inc i)))))]
+    (for [n (sort @(:order a/*unit*))
+          :let [dd (a/decl n)]
+          :when (and dd (not= n "java/util/ResourceBundle")
+                     (not (m/has? (:flags dd) 0x0200)) (not (m/has? (:flags dd) 0x0400))
+                     (bundle? (:super dd))
+                     (some #(and (= "<init>" (:name %)) (= "()V" (:desc %)) (m/has? (:flags %) 1)) (:methods dd)))]
+      [n "<init>" "()V"])))
+
+(defn- root-keys
+  "Method keys of a root spec. CLASS$* is the class and every named class nested in it (the
+  whole of Compiler, say)."
+  [spec]
+  (if (str/ends-with? spec "$*")
+    (let [n (internal (subs spec 0 (- (count spec) 2)))]
+      (mapcat root-keys (cons n (filter #(and (str/starts-with? % (str n "$"))
+                                              (not (re-find #"\$\d" %)))
+                                        @(:order a/*unit*)))))
+  (let [[cls mname] (str/split spec #"#" 2)
+        n (internal cls)
+        dd (a/decl n)]
+    (when-not dd (throw (ex-info (str "j2g: root class not found: " cls) {})))
+    (concat
+      (for [mm (:methods dd)
+            :when (if mname (or (= mname (:name mm)) (= mname (str (:name mm) (:desc mm))))
+                      ;; public, or protected and static (their member tables' entries, JCS112 (a));
+                      ;; every member of a user's class, which its member table lists (JCS117 (a))
+                      (or (m/has? (:flags mm) 1) (and (m/has? (:flags mm) 4) (m/has? (:flags mm) 8))
+                          (and (nm/own-class? n) (not= "<clinit>" (:name mm)))))]
+        [n (:name mm) (:desc mm)])
+      [[n "<clinit>" "()V"]]))))
+
+(def lazy-standins
+  "Replaced stand-ins initialized on first use like any translated class, not eagerly: jrt's
+  hand-written code (but its tests) reads none of their statics, and their initialization needs
+  much of the program initialized first (Locale's: its constants, the default locale from the
+  system properties; JRT-NOTES.md, \"Text and locales\"; sun.security.krb5.Credentials': its S4U2PROXY flag from
+  the security properties, java.security read through java.home, which package initialization is too early for:
+  train-1, 2026-11-23)."
+  #{"java/util/Locale" "java/util/Locale$Category" "sun/security/krb5/Credentials"})
+
+(defn standin-roots
+  "Roots for the translated classes that replace jrt's stand-ins: their static initializer
+  and the members the stand-in defined (jrt's code may use them)."
+  [scan T]
+  (concat
+    (for [n T :let [jc (get (:jrt-classes m/*w*) n)] :when (and jc (:standin jc) (a/decl n))]
+      [n "<clinit>" "()V"])
+  (for [n T
+        :let [jc (get (:jrt-classes m/*w*) n)]
+        :when (and jc (:standin jc))
+        :let [g (m/go-name n)
+              fs (get-in scan [:files (:file jc)])
+              funcs (:funcs fs)
+              meths (get-in fs [:methods g] #{})]
+        mm (:methods (a/decl n))
+        :let [gn (cond (= "<init>" (:name mm)) (nm/new-name g (a/ctor-real-desc n mm))
+                       (m/static? mm) (str g "_" (nm/method-base (:name mm) (:desc mm)))
+                       :else (nm/method-base (:name mm) (:desc mm)))]
+        :when (or (contains? funcs gn) (contains? meths gn))]
+    [n (:name mm) (:desc mm)])))
+
+;; ---------------------------------------------------------------------------------------
+;; filtering jrt's stand-ins
+
+(defn- form-names
+  "Go identifiers a top-level form declares."
+  [f]
+  (when (seq? f)
+    (let [h (when (symbol? (first f)) (name (first f)))]
+      (case h
+        "type" (let [x (second f)] (if (symbol? x) [(name x)] []))
+        "var" (let [x (second f)] (if (symbol? x) [(name x)] []))
+        "func" [(name (second f))]
+        nil))))
+
+(defn- method-recv-type [f]
+  (let [params (first (filter vector? (drop 2 f)))
+        r (first params)
+        tg (when (symbol? r) (:tag (meta r)))]
+    (cond (symbol? tg) (name tg)
+          (and (seq? tg) (= '* (first tg)) (symbol? (second tg))) (name (second tg))
+          :else nil)))
+
+(defn- mentions? [form names-re]
+  (let [hit (volatile! false)]
+    (letfn [(w [x] (cond @hit nil
+                         (symbol? x) (when (re-matches names-re (name x)) (vreset! hit true))
+                         (coll? x) (run! w x)
+                         :else nil))]
+      (w form))
+    @hit))
+
+(defn- filter-init-body [f own-re]
+  (let [[h nm params & body] f]
+    (apply list h nm params (remove #(mentions? % own-re) body))))
+
+(def split-frames-file "jrt's file of isEvalInternal, the frames stack traces leave out." "throwable.ae")
+
+(defn split-frames
+  "jrt's forms of split-frames-file with isEvalInternal's frames of lang's Dyn (arbace/lang.(*DynSub_...) joined by a
+  split program's, arbace/jpdyn's and its shards' (J2G-SPEC §5.12): the frames of the dispatch of objects of
+  classes made at run time stay out of stack traces. Throws when the form is not found (jrt changed)."
+  [forms]
+  (let [mark '(strings/HasPrefix fn "arbace/lang.(*DynSub_")
+        found (atom false)
+        w (fn w [f]
+            (cond (and (seq? f) (= 'or (first f)) (some #(= mark %) f))
+                  (do (reset! found true)
+                      (with-meta (apply list (concat f ['(strings/HasPrefix fn "arbace/jpdyn")])) (meta f)))
+                  (seq? f) (with-meta (apply list (map w f)) (meta f))
+                  (vector? f) (with-meta (mapv w f) (meta f))
+                  :else f))
+        out (doall (map w forms))]
+    (when-not @found
+      (throw (ex-info (str "j2g: a split program: no " (pr-str mark) " in jrt's " split-frames-file) {})))
+    out))
+
+(defn filter-standins* [forms gs]
+  (if (empty? gs)
+    forms
+    (let [alt (str/join "|" (map #(java.util.regex.Pattern/quote %) gs))
+          own-re (re-pattern (str "(" alt ")(_[A-Za-z0-9_]*)?"))
+          drop? (fn [f]
+                  (and (seq? f) (symbol? (first f))
+                       (let [h (name (first f))]
+                         (cond
+                           (= h "method") (some? (some->> (method-recv-type f) (re-matches own-re)))
+                           (#{"type" "var" "func" "const"} h)
+                           (let [nm (first (form-names f))]
+                             (and nm (not= nm "init") (re-matches own-re nm)))
+                           :else false))))
+          ;; groups (go/var [a e] [b e]): the specs of translated classes go
+          group (fn [f]
+                  (if (and (seq? f) (symbol? (first f)) (#{"var" "const" "type"} (name (first f)))
+                           (some vector? (rest f)))
+                    (let [[h & more] f
+                          [doc specs] (if (string? (first more)) [[(first more)] (rest more)] [[] more])
+                          keep (remove (fn [sp] (let [x (first sp)] (and (symbol? x) (re-matches own-re (name x))))) specs)]
+                      (when (seq keep) (apply list h (concat doc keep))))
+                    f))]
+      (vec (for [f forms :when (not (drop? f))
+                 :let [f (group f)] :when f]
+             (if (and (seq? f) (symbol? (first f)) (= "func" (name (first f))) (= 'init (second f)))
+               (filter-init-body f own-re)
+               f))))))
+
+;; ---------------------------------------------------------------------------------------
+
+(defn- write! [f text]
+  (io/make-parents (io/file f))
+  (spit (io/file f) text))
+
+(defn- copy-file! [from to]
+  (io/make-parents (io/file to))
+  (io/copy (io/file from) (io/file to)))
+
+(defn- resource-file
+  "The embedded resource p (bytes b) as it is written: as p.z, zlib-compressed, when that saves
+  a quarter or more (the sources, generics.edn, tzdb.dat), else as it is; jrt's OSHost.Resource
+  inflates a p.z when asked for p (amendment SZ2). [name bytes]."
+  [p ^bytes b]
+  (let [z (zlib/deflate b)]
+    (if (<= (* 4 (alength z)) (* 3 (alength b))) [(str p ".z") z] [p b])))
+
+(defn- write-resources!
+  "Writes the embedded resources ps ([path bytes-fn] in order) under dir, compressed in
+  parallel (resource-file), written in order. Returns the names written."
+  [dir ps]
+  (let [files (m/par-mapv (m/jobs) (fn [[p bf]] (resource-file p (bf))) ps)
+        ;; a name that is another's directory cannot be written beside it (the roots' index once was the copies'
+        ;; directory: ENOTDIR deep in the write, 2026-11-30): refused up front, every clash named
+        clashes (meta/path-clashes (map first files))]
+    (when (seq clashes)
+      (throw (ex-info (str "j2g: embedded resources clash, a file where another needs a directory: "
+                           (str/join ", " (for [[d p] (take 10 clashes)] (str d " (under it: " p ")")))
+                           (when (> (count clashes) 10) (str " and " (- (count clashes) 10) " more")))
+                      {:clashes clashes})))
+    (doall
+      (for [[nme ^bytes data] files]
+        (let [f (io/file dir nme)]
+          (io/make-parents f)
+          (with-open [o (java.io.FileOutputStream. f)] (.write o data))
+          nme)))))
+
+(defn- top-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
+
+(defn- program-package-forms
+  "The main package: main.go and the embedded sources (res/..., EVAL-NOTES.md, \"Loading\")."
+  [embedded]
+  ['(ns go.arbace.cmd.arbace (:require [arbace.go :as go]))
+   (list 'go/package 'main :path "arbace/cmd/arbace" :files ["image.go" "image_types.go" "main.go" "rlwrap_linux.go" "rlwrap_other.go"]
+         :embed-files (conj (vec (for [p embedded] [(str "res/" p) nil])) ["image.bin" nil]))
+   '(load "arbace/image")
+   '(load "arbace/image_types")
+   '(load "arbace/main")
+   '(load "arbace/rlwrap_linux")
+   '(load "arbace/rlwrap_other")])
+
+(defn- property-forms
+  "The system properties set at the start (j2g --property, program.edn :properties): one
+  System.setProperty a pair, in order, after arbace.version and before the image, the host and
+  any class of the program."
+  [properties]
+  (for [[k v] properties]
+    (list 'jrt/System_SetProperty_String_String__String (list 'jrt/Str k) (list 'jrt/Str v))))
+
+(defn- package-forms
+  "The packages the program's jars define (j2g --package-manifest, meta/manifest-packages' [[package attrs
+  jar] ...]): one ClassLoader.definePackage of the application loader a package, its manifest's attributes (an
+  absent one nil), the seal base the jar's name as a String when it is sealed (Package.isSealed: a seal base
+  given), else nil. None: no form."
+  [packages]
+  (when (seq packages)
+    (let [s (fn [v] (if (some? v) (list 'jrt/Str v) nil))]
+      [(apply list 'let '[l (.Self_ClassLoader (jrt/ClassLoader_GetSystemClassLoader__ClassLoader))]
+              (for [[p a jar] packages]
+                (list '.DefinePackage_String_String_String_String_String_String_String_URL__Package 'l (list 'jrt/Str p)
+                      (s (:spec-title a)) (s (:spec-version a)) (s (:spec-vendor a))
+                      (s (:impl-title a)) (s (:impl-version a)) (s (:impl-vendor a))
+                      (if (:sealed a) (list 'jrt/Str jar) nil))))])))
+
+(defn- package-manifests
+  "--package-manifest's jars, MANIFEST=DIR each, as meta/manifest-packages takes them: [[manifest-text
+  class-names jar] ...] in order, jar the manifest file's name less .MF (bin/arbace-go's NNN-MODULE, the class
+  path entry's name)."
+  [opts]
+  (vec (for [spec (:package-manifests opts)
+             :let [i (.indexOf ^String spec "=")
+                   _ (when-not (pos? i) (throw (ex-info (str "j2g: --package-manifest " spec ": not MANIFEST=DIR") {})))
+                   f (io/file (subs spec 0 i))
+                   d (subs spec (inc i))
+                   _ (when-not (.isFile f) (throw (ex-info (str "j2g: --package-manifest " spec ": no file " f) {})))]]
+         [(slurp f) (meta/tree-class-names d) (str/replace (.getName f) #"\.MF$" "")])))
+
+(defn- program-entry-main
+  "A user's program's main (program-main-forms with an entry): Main's start but rlwrap, the
+  command line after entry-args, entry's main (default arbace.lang.Main's)."
+  [entry entry-args properties & [packages]]
+  (let [internal (str/replace (or entry "arbace.lang.Main") "." "/")
+        pkg (nm/pkg-of internal)
+        _ (when-not (or (= :lang pkg) (nm/program-pkg? pkg))
+            (throw (ex-info (str "j2g: --entry " entry ": not a class of the program's Java forms") {})))
+        ;; in lang, or a split program's package (arbace/jp)
+        call (symbol (nm/pkg-name pkg) (nm/static-method-name (nm/go-class-name internal) "main" "([Ljava/lang/String;)V"))
+        n (count entry-args)]
+    (apply list
+     (concat
+     (list 'go/func 'main []
+          '(when (!= arbaceVersion "")
+             (jrt/System_SetProperty_String_String__String (jrt/Str "arbace.version") (jrt/Str arbaceVersion))))
+     (property-forms properties)
+     (package-forms packages)
+     (list
+          '(let [(values sub err) (fs/Sub resources "res")]
+             (when (== err nil)
+               (jrt/SetHost (jrt/ProgramHost sub))))
+          '(setupImage imageData)
+          (concat
+            (list 'let ['args (list 'jrt/NewRefArray 'jrt/String_class (list 'conv 'int32 (list '+ n '(- (len os/Args) 1))))])
+            (for [[i a] (map-indexed vector entry-args)]
+              (list 'aset '(.-A args) i (list 'jrt/Str a)))
+            [(list 'range '[i a (subslice os/Args 1)]
+                   (list 'aset '(.-A args) (list '+ 'i n) '(jrt/Str a)))
+             (list 'let ['status (list 'jrt/RunMain (list 'fn [] (list call 'args)))]
+                   '(finishImage)
+                   '(os/Exit status))]))))))
+
+(defn- program-main-forms
+  "main: first rlwrap for an interactive REPL (execRlwrap, which replaces the process when it
+  applies), then the system property arbace.version from arbaceVersion (when the link set it),
+  then jrt's host for the build's system (jrt.ProgramHost: OSHost, or the box's on TamaGo,
+  doc/go/BOX-NOTES.md),
+  then the command line as a String[], then arbace.lang.Main.main inside jrt.RunMain
+  (the thread main, uncaught exceptions printed as the JVM prints them, status 1), its status
+  the process's. With gotable?, the main package imports goi's table (its registration).
+  With entry (a class's binary name) its static main(String[]) is called in place of Main's,
+  with entry-args (strings) those arguments put before the command line's: a user's program
+  (bin/arbace-go --build-program, REAP7), whose command line is its own (no rlwrap). properties
+  ([K V] pairs, j2g --property) are set after arbace.version, then the packages the jars define
+  (package-forms of packages, j2g --package-manifest)."
+  [gotable? & [entry entry-args properties packages]]
+  [(list 'go/file "main.go" :imports (vec (concat '[[embed "embed"] [fs "io/fs"] [os "os"] [jrt "arbace/jrt"]]
+                                                 ;; lang by name, but blank when the entry is a split program's (its
+                                                 ;; package's main is called, lang's is not)
+                                                 [[(if (and entry (nm/program-pkg? (nm/pkg-of (str/replace entry "." "/")))) '_ 'lang)
+                                                   "arbace/lang"]]
+                                                 (when gotable? '[[_ "arbace/gotable"]])
+                                                 ;; the compiled namespaces' packages, for their classes' registration (S6)
+                                                 (for [p (sort (distinct (vals @nm/compiled-packages)))]
+                                                   ['_ (nm/pkg-path (keyword p))])
+                                                 ;; a split program's packages (J2G-SPEC §4.2): the entry's by name, the
+                                                 ;; others for their registration
+                                                 (let [ep (when entry (nm/pkg-of (str/replace entry "." "/")))]
+                                                   (for [p (sort-by name @nm/program-pkgs)]
+                                                     [(if (= p ep) (symbol (nm/pkg-name p)) '_) (nm/pkg-path p)])))))
+   '(go/var ^{:go/embed ["res"] :tag embed/FS
+              :doc "resources are the namespaces' sources RT.load reads (EVAL-NOTES.md, \"Loading\").\n"}
+      resources)
+   '(go/var ^{:go/embed ["image.bin"] :tag string
+              :doc "imageData is the image of prepared namespaces (EXEC-NOTES.md; image.go): empty until bin/arbace-go --build writes it.\n"}
+      imageData)
+   '(go/var ^{:tag string
+              :doc "arbaceVersion is Arbace's version, the map *arbace-version* reads from the system property arbace.version: empty in j2g's output, set by bin/arbace-go's link (go build -ldflags -X main.arbaceVersion=...).\n"}
+      arbaceVersion)
+   (if (or entry (seq entry-args))
+     (program-entry-main entry entry-args properties packages)
+     (let [[f nm params rlwrap version & body]
+           '(go/func main []
+              (execRlwrap)
+              (when (!= arbaceVersion "")
+                (jrt/System_SetProperty_String_String__String (jrt/Str "arbace.version") (jrt/Str arbaceVersion)))
+              (let [(values sub err) (fs/Sub resources "res")]
+                (when (== err nil)
+                  (jrt/SetHost (jrt/ProgramHost sub))))
+              (setupImage imageData)
+              (let [args (jrt/NewRefArray jrt/String_class (conv int32 (- (len os/Args) 1)))]
+                (range [i a (subslice os/Args 1)]
+                  (aset (.-A args) i (jrt/Str a)))
+                (let [status (jrt/RunMain (fn [] (lang/Main_Main_String1__V args)))]
+                  (finishImage)
+                  (os/Exit status))))]
+       (apply list (concat [f nm params rlwrap version] (property-forms properties) (package-forms packages) body))))])
+
+(defn- source-top
+  "The name a Go file is named after (§4.3): in arbace/lang the Java forms file of top-level
+  class top (FxClasses for the classes of FxClasses.ae, so that --line-file positions name
+  it), in jrt the class (its Java source path)."
+  [world pkg top]
+  (if-let [f (and (not= pkg :jrt) (get (:source-of world) top))]
+    (let [b (.getName (io/file f))]
+      (str (subs top 0 (inc (.lastIndexOf ^String top "/"))) (subs b 0 (- (count b) 3))))
+    top))
+
+;; ---------------------------------------------------------------------------------------
+;; the parallel translation and writing (J2G-SPEC §4.1, "The run in parallel")
+
+(defn- apart
+  "Runs f (forms of class n, the i-th of its kind, tag naming the kind) on its own, with the
+  effects the sequential run has on the package's state recorded rather than applied: its
+  literals named apart (Lit?<tag><i>_k, in first-use order), what it conj'ed into the
+  package's ups, lambdas and cuts and into the races, in order, and its printed output. With
+  catch?, an exception is the result's :error [n message] (a translation's), else it is
+  thrown."
+  [tag i n f catch?]
+  (let [t0 (now)
+        ps {:lits (atom {}) :lit-prefix (str "Lit?" tag i "_")
+            :ups (atom []) :lambdas (atom []) :cuts (atom [])}
+        races (atom [])
+        sw (java.io.StringWriter.)
+        r (binding [c/*pkgstate* ps c/*races* races *out* sw
+                    c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
+            (if catch?
+              (try
+                {:forms (f)}
+                (catch Throwable ex
+                  (println "j2g: error in" n ":" (.getMessage ex))
+                  (when (System/getenv "J2G_TRACE") (.printStackTrace ex))
+                  {:error [n (.getMessage ex)]}))
+              {:forms (f)}))]
+    (assoc r :lits @(:lits ps) :lit-prefix (:lit-prefix ps) :ups @(:ups ps) :lambdas @(:lambdas ps)
+           :cuts @(:cuts ps) :races @races :out (str sw) :secs (secs t0)
+           ;; java-ffm-1127: the lambdas' and method references' literal frames of its forms (out/literal-frames)
+           :frames (when (:forms r) (out/literal-frames n (:forms r))))))
+
+(defn- merge-apart!
+  "Applies to the package state ps (and c/*races*) what result r of apart recorded, as the
+  sequential run would have done it: its printed output, its conj's replayed one by one, its
+  literals named in the package's pool (Lit_n, numbered in order of first use; one an earlier
+  class used keeps its name). Returns renames with r's literals' renames added."
+  [r ps renames]
+  (let [plen (count (:lit-prefix r))
+        conj-all (fn [a xs] (when (seq xs) (swap! a #(reduce conj % xs))))
+        lits (:lits ps)
+        renames (reduce (fn [renames [s sym]]
+                          (let [g (or (get @lits s)
+                                      (let [g (symbol (str "Lit_" (count @lits)))]
+                                        (swap! lits assoc s g)
+                                        g))]
+                            (assoc renames sym g)))
+                        renames
+                        (sort-by #(Long/parseLong (subs (name (val %)) plen)) (:lits r)))]
+    (print (:out r))
+    (conj-all (:ups ps) (:ups r))
+    (conj-all (:lambdas ps) (:lambdas r))
+    (conj-all (:cuts ps) (:cuts r))
+    (when (:frames ps) (conj-all (:frames ps) (:frames r)))
+    (conj-all c/*races* (:races r))
+    renames))
+
+(def stream-min-classes
+  "A --program run of at least this many classes streams its classes' files (J2G_STREAM unset;
+  J2G-SPEC §4.1, \"The run in bounded memory\"): the shipped program's, the tests', javac's tool's,
+  a user's program on the runtime (30,000 to 46,000 classes in 2026-11)."
+  10000)
+
+(def default-window
+  "The classes a window of the streamed run translates at once (J2G_WINDOW): about a twentieth
+  of a whole program, so that the forms in flight stay a small part of the world's memory while
+  the jobs keep busy (a window's longest class alone at its end)."
+  2048)
+
+(defn stream-window
+  "nil (the whole run: every class's forms kept until the end, then the files' texts), or the
+  window of the streamed run: J2G_STREAM=0 the whole run, J2G_STREAM=1 the streamed one, unset
+  the streamed one for a --program run of stream-min-classes classes or more; J2G_WINDOW the
+  window's classes (default default-window)."
+  [opts n-classes]
+  (let [e (System/getenv "J2G_STREAM")
+        w (System/getenv "J2G_WINDOW")]
+    (when (case e
+            "0" false
+            "1" true
+            (and (:program opts) (>= n-classes stream-min-classes)))
+      (if (seq w) (Long/parseLong w) default-window))))
+
+(def split-threshold
+  "The Java forms bytes of a program's own classes over which j2g splits it by default (split-program!): 8 MiB.
+  Every sample of test/programs, the test build's fixtures, Java's compiled level's shards and diffcheck's corpora
+  are far below it (and the shipped and gate builds have no own classes), so their output is the unsplit one; the
+  Ghidra demo's SleighCompile, 28.7 MB of forms, is above it."
+  (* 8 1024 1024))
+
+(defn- split-mode
+  "The run's split mode: --split, else J2G_SPLIT (on, off or auto), else auto."
+  [opts]
+  (let [v (or (:split opts) (some-> (System/getenv "J2G_SPLIT") not-empty keyword) :auto)]
+    (when-not (#{:on :off :auto} v)
+      (throw (ex-info (str "j2g: J2G_SPLIT is on, off or auto, not " (name v)) {})))
+    v))
+
+(defn- split-pkg-bytes
+  "The budget of a package of a split program's classes (stage (c)): --split-pkg-bytes, else J2G_SPLIT_PKG_BYTES, else
+  split/default-pkg-bytes (4 MiB of Java forms)."
+  [opts]
+  (or (:split-pkg-bytes opts)
+      (some-> (System/getenv "J2G_SPLIT_PKG_BYTES") not-empty Long/parseLong)
+      split/default-pkg-bytes))
+
+(defn split-program!
+  "A --program's own classes (nm/own-class? in package lang) in Go packages of their own when the split is on
+  (split-mode: on, or auto and their Java forms over split-threshold bytes, J2G_SPLIT_BYTES): arbace/jp when their
+  forms fit in one package's budget (split-pkg-bytes), else (stage (c), arbace.j2g.split) the class graph's strongly
+  connected components packed into arbace/jp_1 ... jp_N, each package importing only lower ones (one package in all:
+  jp). names' program-packages filled (each top-level class's package) and program-pkgs with them, arbace/jpdyn and
+  dyn's shards (arbace/jpdyn_N) when the world has Dyn (J2G-SPEC §4.2, §5.12, \"As built: the program's packages\",
+  \"As built: stage (c)\"); else both left empty and nothing changes. In m/*w* with :T; reached the reach's methods.
+  Returns the decision for report.edn: {:mode :bytes :threshold :split :classes :packages :pkg-bytes}, with stage (c)'s
+  :graph (split/plan's report) and, for the checks after the translation, ::plan (split/plan's) and ::graph."
+  [opts world T reached]
+  (reset! nm/program-packages {})
+  (reset! nm/program-pkgs #{})
+  (let [own (sort (distinct (for [n T :when (and (nm/own-class? n) (= :lang (nm/pkg-of n)))] (top-of n))))
+        size (memoize (fn [f] (.length (io/file f))))
+        bytes (reduce + 0 (for [f (distinct (keep #(get (:source-of world) %) own))] (size f)))
+        mode (split-mode opts)
+        thr (if-let [e (not-empty (System/getenv "J2G_SPLIT_BYTES"))] (Long/parseLong e) split-threshold)
+        budget (split-pkg-bytes opts)
+        on (boolean (and (:program opts) (seq own)
+                         (case mode :on true :off false :auto (> bytes thr))))
+        ;; stage (c): the graph and its packing only when the forms exceed one package's budget
+        t0 (System/nanoTime)
+        g (when (and on (> bytes budget))
+            (split/class-graph {:tops own :T T :reached reached :file-of #(get (:source-of world) %) :size size
+                                :jobs (m/jobs)}))
+        plan (when g (split/plan g budget))]
+    (when on
+      (reset! nm/program-packages (if plan (:packages plan) (into {} (for [tp own] [tp "jp"]))))
+      (reset! nm/program-pkgs (into #{} (map keyword (vals @nm/program-packages))))
+      (when (dyn/enabled?)
+        (swap! nm/program-pkgs into (cons dyn/jpdyn-pkg (map first (dyn/shards T))))))
+    (when plan
+      (let [r (:report plan)]
+        (println (str "j2g: split: the class graph: " (:nodes r) " nodes, " (:edges r) " edges, " (:components r)
+                      " components, the largest " (:nodes (:largest r)) " nodes (" (:bytes (:largest r)) " bytes, "
+                      (:first (:largest r)) "); " (count (:by-package r)) " packages of at most " budget " bytes ("
+                      (secs t0) " s)"))
+        (doseq [c (:warned r)]
+          (println (str "j2g: warning: split: the component of " (:first c) " (" (:nodes c) " nodes, " (:bytes c)
+                        " bytes of Java forms) would make an object of about " (* split/object-per-forms-byte (:bytes c))
+                        " bytes, near Go's 4 GiB")))))
+    (cond-> {:mode mode :bytes bytes :threshold thr :split on :classes (count own)
+             :packages (vec (sort (map name @nm/program-pkgs)))}
+      on (assoc :pkg-bytes budget)
+      plan (assoc :graph (:report plan) ::plan plan ::graph g))))
+
+(defn- generated-file?
+  "Is fname a file j2g's later steps write (the package files: j2g_classes.go, j2g_strings.go
+  ...), which the streamed run never writes early?"
+  [^String fname]
+  (or (str/starts-with? fname "j2g_") (str/starts-with? fname "reflect_tables_")))
+
+(defn- streamer
+  "The streamed run's writing (J2G-SPEC §4.1, \"The run in bounded memory\"): a fn of [k renames],
+  called by translate-classes after the first k classes of ns are merged, that writes each file
+  whose classes all are (the last of them before k) into gen-dir as the whole run would write it
+  (out/file-text, the renames so far: a class's literals are named once it is merged), the texts
+  in parallel, and drops its forms from files. done holds [pkg fname stem] of each file
+  written, names the Go names each declares ([[pkg kind] fname], checks/collisions')."
+  [ns file-of files gen-dir done names & [imports]]
+  (let [last-of (reduce (fn [acc [i n]] (assoc acc (file-of n) i)) {} (map-indexed vector ns))
+        ;; the files in the order of their last class
+        pending (atom (vec (sort-by #(get last-of %) (remove (fn [[_ fname]] (generated-file? fname)) (keys last-of)))))]
+    (fn [k renames]
+      (let [ready (vec (take-while #(< (get last-of %) k) @pending))
+            _ (swap! pending #(subvec % (count ready)))
+            fs @files
+            to-write (vec (for [key ready :let [forms (get fs key)] :when (seq forms)] [key forms]))]
+        (swap! files #(apply dissoc % ready))
+        (when (seq to-write)
+          ;; the texts in parallel, written in order
+          (let [out (binding [out/*renames* renames]
+                      (m/par-mapv (m/jobs)
+                                  (fn [[[pkg fname] forms]]
+                                    [(out/file-text pkg fname forms) (mapv (fn [x] [[pkg x] fname]) (chk/declared-names forms))
+                                     (when imports (out/file-imports pkg forms))])
+                                  to-write
+                                  ;; the files of most declarations first
+                                  (sort-by #(- (count (second (nth to-write %)))) (range (count to-write)))))]
+            (doseq [[[[pkg fname]] [text nms imps]] (map vector to-write out)]
+              (when imports (swap! imports (fn [m] (reduce #(update-in %1 [pkg %2] (fnil conj []) fname) m imps))))
+              (let [stem (subs fname 0 (- (count fname) 3))]
+                (write! (str gen-dir "/go/arbace/" (nm/pkg-name pkg) "/" stem ".ae") text)
+                (swap! done conj [pkg fname stem])
+                (swap! names into nms)))))))))
+
+(defn translate-classes
+  "Translates the classes ns (in order) in parallel (jobs threads), each apart, and merges what
+  each did, in their order, as the sequential translation would have done it class after
+  class (merge-apart!): the forms into files ([pkg go-file] -> forms; file-of gives a
+  class's), its errors into errors. cost-of estimates a class's translation time (the
+  costliest start first). Returns the renames of the classes' literals (out/*renames*).
+  With :window w (the streamed run, J2G-SPEC §4.1, \"The run in bounded memory\"): the classes w
+  at a time, in their order, each window translated in parallel and merged before the next
+  starts, then (on-merged k renames) called with the classes merged so far (k) and their
+  literals' renames; the merge's order, and so the output, is the whole run's."
+  [ns file-of cost-of pkgstates files errors & [{:keys [window on-merged]}]]
+  (let [ns (vec ns)
+        cnt (count ns)
+        window (max 1 (long (or window cnt)))
+        times (when (System/getenv "J2G_CLASS_TIMES") (atom []))
+        merge-one (fn [renames [n r]]
+                    (let [[pkg fname] (file-of n)
+                          renames (merge-apart! r (get pkgstates pkg) renames)]
+                      (if-let [e (:error r)]
+                        (swap! errors conj e)
+                        (swap! files update [pkg fname] (fnil into []) (:forms r)))
+                      renames))
+        renames (loop [start 0 renames {}]
+                  (if (>= start cnt)
+                    renames
+                    (let [end (min cnt (+ start window))
+                          ;; each class keeps its place i in the whole order (its literals' names apart)
+                          results (m/par-mapv (m/jobs)
+                                              (fn [i] (let [n (nth ns i)]
+                                                        (apart "" i n #(if (m/reflected? n) (d/reflected-forms n) (d/class-forms n)) true)))
+                                              (range start end)
+                                              ;; the costliest first, so that none is left to the end alone
+                                              (sort-by #(- (cost-of (nth ns (+ start %)))) (range (- end start))))
+                          _ (when times (swap! times into (map (fn [i r] [(nth ns i) (:secs r)]) (range start end) results)))
+                          renames (reduce merge-one renames (map vector (subvec ns start end) results))]
+                      (when on-merged (on-merged end renames))
+                      (recur end renames))))]
+    (when times
+      (doseq [[n t] (take 25 (sort-by (comp - second) @times))]
+        (println "j2g: class time" n t)))
+    renames))
+
+(defn- merge-registrations!
+  "Merges the registrations' results rs, in order, into the package state ps (as
+  translate-classes). Returns their literals' renames."
+  [rs ps]
+  (reduce (fn [renames r] (merge-apart! r ps renames)) {} rs))
+
+(defn- registration-forms
+  "The forms of j2g_classes.go of package pkg from its classes' registrations rs."
+  [pkg rs]
+  (let [forms (mapcat :forms rs)
+        code? #(and (seq? %) (= 'j2g/code-decl (first %)))
+        decls (map second (filter code? forms))
+        cd (m/jrt-sym pkg "CodeDecl")]
+    (vec (concat
+          ;; the compiled fns' code classes (SA159): one table of static data, defined
+          ;; first (the package's other classes may name them), linked at init
+          (when (seq decls)
+            [(list 'go/var (with-meta 'j2gCode {:tag (list 'slice cd)}) (apply list 'lit (list 'slice cd) decls))
+             (list 'go/var (with-meta 'j2gCodeDefined {:tag 'bool}) (list (m/jrt-sym pkg "DefineCode") 'j2gCode))
+             (list 'go/func 'init [] (list (m/jrt-sym pkg "LinkCode") 'j2gCode))])
+          (remove code? forms)))))
+
+(defn registrations
+  "The forms of j2g_classes.go of each package pkg of pkg-classes ([pkg classes], in order;
+  out/class-registration of each class, in order), the classes of all the packages in
+  parallel, each apart. Returns [pkg forms results], whose results merge-registrations! merges
+  into the package's state, in order."
+  [pkg-classes]
+  (let [jobs (vec (for [[pkg classes] pkg-classes [i n] (map-indexed vector classes)] [pkg i n]))
+        rs (m/par-mapv (m/jobs) (fn [[pkg i n]] (apart (str "r" (name pkg)) i n #(out/class-registration pkg n) false))
+                       jobs)
+        by-pkg (group-by first (map (fn [[pkg] r] [pkg r]) jobs rs))]
+    (for [[pkg _] pkg-classes]
+      (let [rs (mapv second (get by-pkg pkg))]
+        [pkg (registration-forms pkg rs) rs]))))
+
+(def default-edge "jdk/edge.edn")
+
+(defn- report-str
+  "report.edn's text: the map a key per line, a map or vector with more than one element an
+  element per line, the rest as pr-str prints it (arbace.pprint took half a minute on the
+  program's report, on the critical path at the end of the run)."
+  [report]
+  (let [big? #(and (coll? %) (not (seq? %)) (> (count %) 1))
+        val-str (fn [v]
+                  (cond
+                    (not (big? v)) (pr-str v)
+                    (map? v) (str "{" (str/join ",\n  " (for [[k x] v] (str (pr-str k) " " (pr-str x)))) "}")
+                    (vector? v) (str "[" (str/join "\n  " (map pr-str v)) "]")
+                    :else (pr-str v)))]
+    (str "{" (str/join ",\n " (for [[k v] report
+                                     ;; :outside only with declarations outside the world (A8)
+                                     ;; :split only for a split program
+                                     :when (not (and (#{:outside :split} k) (nil? v)))]
+                                 (str (pr-str k) " " (val-str v)))) "}\n")))
+
+(defn- world-scan
+  "jrt's scan (jrt/scan) with what j2g's support code adds to jrt's hand-written classes in this world: String.format
+  over the translated Formatter, the standard streams, String's regex methods and the rest (run*'s translation; and
+  since F27 the --analyze-only report's J2G_MISSING scan, so that it sees what the translation sees), with the
+  conditions run* writes the support code by: {:scan :slice :in-slice? :jrt-java? :formatter? :streams? :ci-order?
+  :regex? :fjp-support?}."
+  [world opts scan]
+  (let [
+        ;; String.format over the translated Formatter (JRT-NOTES.md: "waiting for j2g"):
+        ;; j2g writes it into jrt's j2g_support when Formatter is translated
+        formatter? (and (contains? @(:compile-set world) "java/util/Formatter")
+                        (or (empty? (:slice opts)) (some #(re-find % "java/util/Formatter") (:slice opts))))
+        slice (:slice opts)
+        in-slice? (fn [n] (or (empty? slice) (some #(re-find % n) slice)))
+        ;; jrt's statics whose values are translated objects (overlay/jdk's jrt classes): the
+        ;; standard streams of System and String.CASE_INSENSITIVE_ORDER, written by j2g into
+        ;; jrt's j2g_support (out/jrt-statics-forms) when their classes are translated
+        jrt-java? (fn [n] (and (contains? @(:compile-set world) n) (in-slice? n)))
+        streams? (jrt-java? "jdk/internal/jrt/StandardStreams")
+        ci-order? (jrt-java? "jdk/internal/jrt/CaseInsensitiveComparator")
+        ;; String.UNICODE_CASEFOLD_ORDER (JBS51 (a)) likewise
+        fc-order? (jrt-java? "jdk/internal/jrt/FoldCaseComparator")
+        ;; String's regex methods over the translated java.util.regex (out/support-forms)
+        regex? (jrt-java? "java/util/regex/Pattern")
+        ;; ForkJoinPool's ExecutorService methods over translated types (out/fjp-support-forms)
+        fjp-support? (and (jrt-java? out/fjp-support-class) (jrt-java? "java/util/concurrent/ExecutorService"))
+        scan (cond-> scan
+               formatter? (update :funcs into ["String_Format_String_O1__String" "String_Format_Locale_String_O1__String"])
+               formatter? (update-in [:methods "String"] (fnil conj #{}) "Formatted_O1__String")
+               (contains? @(:compile-set world) "java/lang/Iterable")
+               (update :funcs conj "String_Join_CharSequence_Iterable__String")
+               (contains? @(:compile-set world) "java/util/Optional")
+               (update-in [:methods "String"] (fnil conj #{}) "DescribeConstable__Optional")
+               ;; Class.describeConstable (out/support-forms, F26), so that a translated call of it is not a stub
+               ;; (java-bytecode-1122: AnnotationTypeMismatchTest's AnAnnotation.class.describeConstable())
+               (and (contains? @(:compile-set world) "java/util/Optional")
+                    (contains? @(:compile-set world) "java/lang/constant/ClassDesc")
+                    (contains? @(:compile-set world) "java/lang/constant/Constable"))
+               (update-in [:methods "Class"] (fnil into #{}) ["DescribeConstable__Optional" "Is_Constable"])
+               ;; Class.getProtectionDomain (out/support-forms; java-tail-1125)
+               (every? @(:compile-set world) out/protection-domain-classes)
+               (update-in [:methods "Class"] (fnil conj #{}) "GetProtectionDomain__ProtectionDomain")
+               ;; Runtime.Version's parts of translated types (out/support-forms; JCS304 (b), JCS293)
+               (and (contains? @(:compile-set world) "java/util/Optional") (not (contains? @(:compile-set world) "java/lang/Runtime$Version")))
+               (update-in [:methods "Runtime_Version"] (fnil into #{}) ["Pre__Optional" "Build__Optional" "Optional__Optional"])
+               (and (contains? @(:compile-set world) "java/util/List") (not (contains? @(:compile-set world) "java/lang/Runtime$Version")))
+               (update-in [:methods "Runtime_Version"] (fnil conj #{}) "Version__List")
+               ;; Class.getResourceAsStream (out/support-forms)
+               (contains? @(:compile-set world) "java/io/ByteArrayInputStream")
+               (update-in [:methods "Class"] (fnil conj #{}) "GetResourceAsStream_String__InputStream")
+               ;; Class.getResource (out/support-forms; F26)
+               (contains? @(:compile-set world) "jdk/internal/jrt/ClassPathResources")
+               (update-in [:methods "Class"] (fnil conj #{}) "GetResource_String__URL")
+               ;; Module.getResourceAsStream and getPackages (out/support-forms; RPS150 (b))
+               (contains? @(:compile-set world) "java/io/ByteArrayInputStream")
+               (update-in [:methods "Module"] (fnil conj #{}) "GetResourceAsStream_String__InputStream")
+               (contains? @(:compile-set world) "java/util/HashSet")
+               (update-in [:methods "Module"] (fnil conj #{}) "GetPackages__Set")
+               ;; Module's getDescriptor, getLayer, canRead, isExported and isOpen (out/support-forms; JB3)
+               (contains? @(:compile-set world) out/module-support-class)
+               (update-in [:methods "Module"] (fnil into #{}) (map (fn [[n d]] (nm/method-base n d)) out/module-support-methods))
+               (contains? @(:compile-set world) "java/util/stream/Stream")
+               (update-in [:methods "String"] (fnil conj #{}) "Lines__Stream")
+               ;; String.transform (out/support-forms; h-java-members)
+               (contains? @(:compile-set world) "java/util/function/Function")
+               (update-in [:methods "String"] (fnil conj #{}) "Transform_Function__O")
+               ;; Class, Method, Constructor and Field's accessFlags (out/support-forms; JCS273)
+               (and (contains? @(:compile-set world) "java/lang/reflect/AccessFlag")
+                    (contains? @(:compile-set world) "jdk/internal/jrt/AccessFlagSupport"))
+               (update :methods (fn [ms] (reduce #(update %1 %2 (fnil conj #{}) "AccessFlags__Set") ms
+                                                 ["Class" "Method" "Constructor" "Field"])))
+               ;; Method and Constructor's getParameters (out/support-forms; JCS280 (a))
+               (contains? @(:compile-set world) "java/lang/reflect/Parameter")
+               (update :methods (fn [ms] (reduce #(update %1 %2 (fnil conj #{}) "GetParameters__Parameter1") ms ["Method" "Constructor"])))
+               ;; their getAnnotated* (out/support-forms; JCS271 (b))
+               (and (contains? @(:compile-set world) "sun/reflect/annotation/TypeAnnotationParser")
+                    (contains? @(:compile-set world) "jdk/internal/jrt/TypeAnnotationSupport"))
+               (update :methods (fn [ms] (reduce (fn [ms [c n]] (update ms c (fnil conj #{}) n)) ms out/type-annotation-methods)))
+               streams? (update :vars into ["System_in" "System_out" "System_err"])
+               streams? (update :funcs into ["System_SetIn_InputStream__V" "System_SetOut_PrintStream__V" "System_SetErr_PrintStream__V"])
+               ci-order? (update :vars conj "String_CASE_INSENSITIVE_ORDER")
+               fc-order? (update :vars conj "String_UNICODE_CASEFOLD_ORDER")
+               regex? (update-in [:methods "String"] (fnil into #{}) (map first out/string-regex-methods))
+               fjp-support? (update-in [:methods "ForkJoinPool"] (fnil into #{})
+                                       (concat (map (fn [[n d]] (nm/method-base n d)) out/fjp-support-methods)
+                                               ;; their Impl_ twins (java-dyn-1211)
+                                               (map (fn [[n d]] (str "Impl_" (nm/method-base n d))) out/fjp-impl-methods)))
+               ;; newTaskFor's Impl_ twins (java-dyn-1211, out/fjp-new-task-for)
+               (and (jrt-java? "java/util/concurrent/AbstractExecutorService") (jrt-java? "java/util/concurrent/RunnableFuture"))
+               (update-in [:methods "ForkJoinPool"] (fnil into #{})
+                          (map (fn [[n d _]] (str "Impl_" (nm/method-base n d))) out/fjp-new-task-for)))]
+    {:scan scan :slice slice :in-slice? in-slice? :jrt-java? jrt-java? :formatter? formatter? :streams? streams?
+     :ci-order? ci-order? :fc-order? fc-order? :regex? regex? :fjp-support? fjp-support?}))
+
+(declare meta-report)
+
+(defn- meta-roots
+  "The roots of a program's metadata (opts' :program-meta, program-meta) in the loaded world (a/*unit*
+  bound): {:roots [spec ...] (unconditional: the metadata's entries without a condition and the
+  reflective sites whose names are constants, in the program's own classes) :conditional [[class
+  [spec ...]] ...] (once class is reached: the services' providers, the conditional metadata)
+  :sites (meta/reflective-sites of the own classes) :absent [spec ...] (a class not in the world)}."
+  [opts]
+  (let [pm (:program-meta opts)
+        own (filter nm/own-class? (sort @(:order a/*unit*)))
+        sites (meta/reflective-sites own)
+        ;; --roots-by (A28): the own classes the rules select, their constructors and initializers
+        by-rule (when (seq (:roots-by opts))
+                  (meta/rule-roots (:roots-by opts) (:rule-suffixes pm) own env/all-supertypes
+                                   #(not (or (env/interface? %) (m/abstract? %)))))
+        uncond (concat (mapcat second (filter (comp nil? first) (:metadata pm)))
+                       (map second (:rooted sites))
+                       (:roots by-rule))
+        [present absent] (meta/present-specs uncond)
+        conds (concat (meta/service-roots (:services pm))
+                      (for [[c specs] (:metadata pm) :when c] [(meta/internal c) specs]))
+        cond-split (for [[c specs] conds] [c (meta/present-specs specs)])]
+    {:roots present
+     :conditional (vec (for [[c [p _]] cond-split :when (seq p)] [c p]))
+     :sites sites
+     :rules (:rules by-rule)
+     ;; a service's provider whose class is absent is reported, not an error: the registry
+     ;; lists it, and ServiceLoader throws ServiceConfigurationError there, as the JDK does
+     :absent (vec (concat absent (mapcat (fn [[_ [_ a]]] a) cond-split)))}))
+
+(defn- analysis-report
+  "--analyze-only (JCS265 (b), J2G-SPEC §4.1, \"The analysis alone\"): the loaded world's
+  analysis failures, printed a line each and written into OUT/report.edn as a translation's report
+  has them (:analysis-failures, [class message] pairs), with the counts and the load's seconds; no
+  reachability, translation or Go. Returns the report (no :errors: the status is 0 whatever
+  failed)."
+  [opts world t-load]
+  (let [failed (vec (:failed world))
+        ;; with --resources: the program's metadata and the roots it gives (J2G-SPEC §4.1, \"Roots from
+        ;; a program's metadata\"), each root's methods as root-keys finds them
+        report (if (:program-meta opts)
+                 (w/with-world world
+                   (let [mr (meta-roots opts)]
+                     (assoc (meta-report (:program-meta opts) (:sites mr) (:absent mr) (:rules mr))
+                            :analyze-only true
+                            :meta-roots {:roots (:roots mr) :conditional (:conditional mr)
+                                         :root-keys (vec (sort (distinct (mapcat root-keys (:roots mr)))))})))
+                 {})
+        report (merge {:analyze-only true
+                       :outside (when (seq (:outside opts)) (outside/report (:outside opts) env/*declared*))
+                       :files (count (:files world))
+                       :classes (count @(:compile-set world))
+                       :analysis-failures failed
+                       :refused-methods (:refused-methods world)
+                       :variants (:variants world)
+                       :prune (:prune world)
+                       :times {:load t-load}}
+                      report)]
+    (doseq [[n msg] failed]
+      (println (str "j2g: analysis failure " n ": " (str/replace (str msg) #"\s+" " "))))
+    (doseq [[n mn md why] (:refused-methods world)]
+      (println (str "j2g: method refused " n "." mn md ": " (str/replace (str why) #"\s+" " "))))
+    ;; J2G_MISSING (a regex of internal names; F27, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F27
+    ;; (write-ahead)"): what the translation of those classes would stub at the operation level (code/missing-reason
+    ;; of every node of their analyzed bodies: a member jrt's hand-written classes lack, a class outside the
+    ;; world), every class of the world counted as translated
+    (let [report (if-let [re (some-> (System/getenv "J2G_MISSING") not-empty re-pattern)]
+                   (let [scan (:scan (world-scan world opts (jrt/scan "go/arbace/jrt")))
+                         jc (jrt-classes scan (manifest-classes "go/arbace/jrt"))
+                         cs (let [c @(:compile-set world)] (set (if (map? c) (keys c) c)))
+                         missing (w/with-world world
+                                   (binding [m/*w* {:jrt scan :jrt-classes jc :T cs
+                                                    :vmethods-cache (atom {}) :trivial-cache (atom {})
+                                                    :erased (:erased world)}]
+                                     (vec (sort (distinct
+                                                  (for [n (sort cs)
+                                                        :when (re-find re n)
+                                                        :let [d (a/decl n)]
+                                                        :when d
+                                                        node (tree-seq (some-fn map? vector? seq?)
+                                                                       #(if (map? %) (vals %) (seq %))
+                                                                       (let [st @(:state d)]
+                                                                         [(:bodies st) (:clinit st) (:init st)]))
+                                                        :when (and (map? node) (:op node))
+                                                        :let [why (try (c/missing-reason node) (catch Exception _ nil))]
+                                                        :when (string? why)]
+                                                    [n why]))))))]
+                     (doseq [[n why] missing] (println (str "j2g: missing in " n ": " why)))
+                     (assoc report :missing missing))
+                   report)]
+    (write! (str (:out opts) "/report.edn") (report-str report))
+    (println (str "j2g: --analyze-only: " (count failed) " analysis failures; " (:out opts) "/report.edn"))
+    report)))
+
+(defn program-meta
+  "A program's discovery metadata (arbace.j2g.meta; J2G-SPEC §4.1, \"Roots from a program's metadata\"):
+  the service registry of the world's provides (opts' :provides, default jdk/provides.txt beside the
+  JDK's forms) and of the META-INF/services files among data ({resource-path File}: the JDK's resource
+  data and the program's resources with their root copies), and the roots of the native-image
+  metadata among them. {:services {svc [[provider kind] ...]} :bad-services [[path line] ...]
+  :metadata [[condition [spec ...]] ...] :metadata-errors [[path msg] ...]}."
+  [opts jdk data]
+  (let [text-fns (into {} (for [[p f] data
+                                :when (or (meta/services-path? p) (meta/metadata-path? p))]
+                            [p #(slurp (io/file f))]))
+        provides (meta/read-provides (or (:provides opts) (str (.getParent (io/file jdk)) "/provides.txt")))
+        svcs (meta/services provides text-fns)
+        md (meta/data-metadata-roots text-fns)
+        ;; --roots-by (A28): each rule's name suffixes, read from the program's resources
+        rule-text (into {} (for [[p f] data :when (not (meta/services-path? p))] [p #(slurp (io/file f))]))]
+    {:services svcs :bad-services (:bad (meta svcs))
+     :metadata md :metadata-errors (:errors (meta md))
+     ;; the fields the metadata registers for reflection (their member tables list them: m/*metadata-fields*)
+     :metadata-fields (meta/data-metadata-fields text-fns)
+     ;; a :names-in rule's input instead: the files outside the resources its globs match and the names they hold
+     :rule-suffixes (vec (for [r (:roots-by opts)]
+                           (if (meta/names-in-rule? r) (meta/names-in-input r) (meta/rule-suffixes r rule-text))))}))
+
+(defn- entry-classes
+  "--entry-classes' classes by entry: {k [internal-name ...]}, k the index of the --resources directory NAME
+  names (an error when none does); read once (run*'s :entry-class-names)."
+  [opts]
+  (if (contains? opts :entry-class-names)
+    (:entry-class-names opts)
+  (let [names (embed/resource-dir-names (:resources opts))]
+    (apply merge-with (comp vec distinct concat) {}
+           (for [spec (:entry-classes opts)
+                 :let [i (.indexOf ^String spec "=")
+                       _ (when-not (pos? i) (throw (ex-info (str "j2g: --entry-classes " spec ": not NAME=DIR") {})))
+                       nm (subs spec 0 i)
+                       k (.indexOf ^java.util.List names nm)]]
+             (if (neg? k)
+               (throw (ex-info (str "j2g: --entry-classes " spec ": no --resources directory " nm) {}))
+               {k (meta/tree-class-names (subs spec (inc i)))}))))))
+
+(defn- entry-locations
+  "--entry-location's locations by entry: {k path}, k the index of the --resources directory NAME names (an error
+  when none does, or when one is named twice); PATH as given (the JDK's class path names an entry by the path given)."
+  [opts]
+  (let [names (embed/resource-dir-names (:resources opts))]
+    (reduce (fn [m spec]
+              (let [i (.indexOf ^String spec "=")
+                    _ (when-not (pos? i) (throw (ex-info (str "j2g: --entry-location " spec ": not NAME=PATH") {})))
+                    nm (subs spec 0 i)
+                    p (subs spec (inc i))
+                    k (.indexOf ^java.util.List names nm)]
+                (cond
+                  (neg? k) (throw (ex-info (str "j2g: --entry-location " spec ": no --resources directory " nm) {}))
+                  (str/blank? p) (throw (ex-info (str "j2g: --entry-location " spec ": no path") {}))
+                  (contains? m k) (throw (ex-info (str "j2g: --entry-location " spec ": " nm " has a location already") {}))
+                  :else (assoc m k p))))
+            {} (:entry-locations opts))))
+
+(defn- program-classes!
+  "names' program-classes set for this run (J2G-SPEC §4.2, \"As built: a program's own classes under the JDK's
+  prefixes\"): of the --entry-classes trees' classes (a program's class path entries), those under a JDK prefix in a
+  package neither the platform (--outside-platform) nor the converted JDK (jdk) holds; empty without --entry-classes.
+  Returns opts with :entry-class-names, the trees' classes read once."
+  [opts jdk]
+  (if (and (:program opts) (seq (:entry-classes opts)))
+    (let [ec (entry-classes opts)
+          pc (nm/program-jdk-like-classes (for [[_ ns] ec n ns] n) jdk
+                                          (for [o (:outside opts) :when (= :platform (:kind o))] (:dir o)))]
+      (reset! nm/program-classes pc)
+      (when (seq pc)
+        (println (str "j2g: " (count pc) " classes of the program's own under the JDK's prefixes, named and placed as the program's ("
+                      (str/join ", " (take 3 (map #(str/replace % "/" ".") (sort pc)))) (when (> (count pc) 3) ", ...") ")")))
+      (assoc opts :entry-class-names ec))
+    (do (reset! nm/program-classes #{}) opts)))
+
+(defn- write-meta-resources!
+  "The generated resources of a program's metadata, written under OUT/meta and returned as
+  {resource-path File} for the embedded data: the service registry (when the world has a
+  ServiceLoader to read it) and the resource roots' index (when a resource has root copies)."
+  [opts pm data]
+  (let [dir (str (:out opts) "/meta")
+        roots (meta/roots-index-text (keys data) (embed/resource-dir-names (:resources opts)))]
+    (merge
+      (let [f (io/file dir "services")]
+        (write! (str f) (meta/services-text (:services pm)))
+        {meta/services-resource f})
+      (when (seq roots)
+        (let [f (io/file dir "roots")]
+          (write! (str f) roots)
+          {meta/roots-resource f}))
+      ;; GH4 (iii): the class path's entries by name, and which resources each has first
+      (when (seq (:resources opts))
+        (let [f (io/file dir "classpath")
+              g (io/file dir "owners")]
+          (write! (str f) (meta/classpath-index-text (embed/resource-dir-names (:resources opts))))
+          (write! (str g) (meta/owners-text (:user-owners opts)))
+          {meta/classpath-resource f meta/owners-resource g}))
+      ;; A17: each entry's listing, its resources, its classes' class files and their directories
+      (when (seq (:resources opts))
+        (let [f (io/file dir "entries")]
+          (write! (str f) (meta/entries-text (meta/entries-listing (:user-owners opts) (keys data)
+                                                                   (entry-classes opts))))
+          {meta/entries-resource f}))
+      ;; the entries' locations (--entry-location): where their class files' URLs point
+      (when (seq (:entry-locations opts))
+        (let [f (io/file dir "locations")]
+          (write! (str f) (meta/locations-text (entry-locations opts)))
+          {meta/locations-resource f})))))
+
+(defn- meta-report
+  "report.edn's part of a program's metadata: the registry, the metadata's roots, the reflective
+  sites, the specs whose class is not in the world, the classes each --roots-by rule selected (G4's A28)."
+  [pm sites absent rules]
+  (cond-> {:services (into (sorted-map) (for [[svc ps] (:services pm)] [svc (vec (for [[p k] ps] (str (name k) " " p)))]))
+   :services-bad-lines (:bad-services pm)
+   :metadata-roots (vec (:metadata pm))
+   :metadata-errors (:metadata-errors pm)
+   :reflective-sites sites
+   :roots-absent (vec (sort (distinct absent)))}
+    (seq rules) (assoc :roots-by rules)))
+
+(defn run*
+  "j2g's run, in the class environment run binds."
+  [opts]
+  (reset! nm/qualified-prefixes (vec (:qualify opts)))
+  ;; --prune (A30) roots the program's own classes from the entry alone: it implies --own-roots entry
+  (when (and (:prune opts) (= :all (:own-roots opts)))
+    (throw (ex-info "j2g: --prune with --own-roots all: every own class would be a root (--prune implies --own-roots entry)" {})))
+  (let [opts (cond-> opts (:prune opts) (assoc :own-roots :entry))
+        t0 (now)
+        ;; a program's own classes under the JDK's prefixes (names/program-classes), set before any name is asked
+        opts (program-classes! opts (or (:jdk opts) (System/getenv "JRT_CONV") "jdk/forms"))
+        ;; GH4 (iii): java.class.path lists the --resources directories' names in order (names only), unless
+        ;; --property sets it
+        opts (let [names (embed/resource-dir-names (:resources opts))]
+               (if (and (:program opts) (seq names)
+                        (not-any? #(= "java.class.path" (first %)) (:properties opts)))
+                 (update opts :properties (fnil conj []) ["java.class.path" (meta/classpath-property names)])
+                 opts))
+        ;; the packages the class path's jars define from their manifests (--package-manifest; jar-manifest-1201)
+        opts (if (and (:program opts) (seq (:package-manifests opts)))
+               (let [ps (meta/manifest-packages (package-manifests opts))]
+                 (println (str "j2g: " (count ps) " packages defined from " (count (:package-manifests opts)) " jar manifests"))
+                 (assoc opts :manifest-packages ps))
+               opts)
+        root-dir "."
+        ;; the converted JDK: --jdk, else $JRT_CONV, else the committed forms (jdk/README.md)
+        jdk (or (:jdk opts) (System/getenv "JRT_CONV") "jdk/forms")
+        opts (if (and (:program opts) (not (:analyze-only opts)))
+               (let [srcs (embed/sources root-dir (:embed opts))
+                     ;; the JDK's resource data, next to the converted JDK (jdk/data)
+                     data (embed/data (str (.getParent (io/file jdk)) "/data"))
+                     ;; the resources generated from the checkout's files (si's psyntax.pp, SC240), the shipped program's: not
+                     ;; javac's tool's (--embed)
+                     data (if (:embed opts) data (merge data (embed/generated root-dir)))
+                     ;; a user's program's directories (--resources, REAP7)
+                     [usrcs udata uowners] (embed/user-resources (:resources opts) (into (set (keys srcs)) (keys data)))
+                     srcs (merge srcs usrcs)
+                     srcs (merge srcs (embed/package-loaders (:java-namespaces opts) (into (set (keys srcs)) (keys data))))
+                     data (merge data udata)
+                     ;; the program's discovery metadata (arbace.j2g.meta): its registry and roots
+                     ;; index embedded, its roots applied below
+                     pm (program-meta opts jdk data)]
+                 (assoc opts :embedded srcs :cut-candidates (sort (embed/cut-candidates srcs))
+                        :user-owners uowners
+                        :embedded-data (merge data (write-meta-resources! (assoc opts :user-owners uowners) pm data))
+                        :program-meta pm))
+               ;; --analyze-only with --resources: the metadata read and reported, nothing embedded
+               (if (and (:analyze-only opts) (seq (:resources opts)))
+                 (let [[_ udata] (embed/user-resources (:resources opts) #{})]
+                   (assoc opts :program-meta (program-meta opts jdk udata)))
+                 opts))
+        ;; the second round's inputs: the compiled namespaces' trees (their packages.edn)
+        late? (fn [i] (or (= i (:await opts)) (.isFile (io/file i "packages.edn"))))
+        compiled-packages! #(reset! nm/compiled-packages
+                                    (apply merge {} (for [i (:inputs opts)
+                                                          :let [f (io/file i "packages.edn")]
+                                                          :when (.isFile f)]
+                                                      (read-string (slurp f)))))
+        _ (compiled-packages!)
+        wait (fn []
+               (when-let [d (:await opts)]
+                 (let [t (now)]
+                   (while (not (.isFile (io/file d "aot.edn")))
+                     (Thread/sleep 100))
+                   (println (str "j2g: " d " ready after " (secs t) " s"))
+                   (compiled-packages!))))
+        inputs (vec (concat
+                      (when (or (:lang opts) (not (:jdk opts)))
+                        ;; --program: the Java API arbace.java.api.Clojure too (a class of
+                        ;; the runtime on the JVM; Clojure's suite calls it by reflection)
+                        [{:root "arbace" :dirs (if (:program opts) ["lang" "java/api"] ["lang"])}])
+                      (when (or (:jdk opts) (not (:lang opts))) (when (.isDirectory (io/file jdk)) [{:root jdk :tree true}]))
+                      (for [i (:inputs opts) :when (not (late? i))] {:root i :tree true})))
+        late-inputs (vec (for [i (:inputs opts) :when (late? i)] {:root i :tree true}))
+        clj-files (fn [dir] (let [d (io/file dir)]
+                              (when (.isDirectory d)
+                                (sort (filter #(str/ends-with? (str %) ".ae") (.listFiles d))))))
+        variant-files (or (:variant-files opts)
+                          (concat
+                            (when (some #(= "arbace" (:root %)) inputs) (clj-files "arbace/lang/go"))
+                            ;; the JDK closure's variants (jrt's, overlay/jdk/variants)
+                            (when (some #(= jdk (:root %)) inputs) (clj-files "overlay/jdk/variants"))
+                            ;; --variants DIR: more, after them
+                            (mapcat clj-files (:variant-dirs opts))))
+        ;; --prune (A30): the first round's own classes no root reaches, never analyzed (arbace.j2g.prune)
+        prune-fn (when (:prune opts)
+                   (fn [names forms]
+                     (prune/prune names forms {:specs (:roots opts) :program-meta (:program-meta opts)
+                                               :roots-by (:roots-by opts) :resources (:resources opts)})))
+        world (w/load-world inputs :variant-files variant-files :late-inputs late-inputs :wait wait :prune prune-fn)
+        _ (when-let [pr (:prune world)]
+            (println (str "j2g: --prune: " (:pruned-classes pr) " of " (:own-classes pr) " own classes pruned ("
+                          (:pruned-tops pr) " of " (:own-tops pr) " top-level) before the analysis, from " (:roots pr)
+                          " roots " (pr-str (:roots-by-kind pr)) " in " (:seconds pr) " s")))
+        _ (doseq [[n c] (sort (:variants world))]
+            (println (str "j2g: variant of " n ": " (:replaced c) " replaced, " (:cut c) " cut, " (:added c) " added")))
+        t-load (secs t0)
+        _ (println (str "j2g: " (count (:files world)) " files, " (count @(:compile-set world)) " classes analyzed in " t-load " s"
+                        (when (pos? (or (:pruned-classes (:prune world)) 0))
+                          (str " (" (:pruned-classes (:prune world)) " of them pruned, not analyzed)"))
+                        (when (seq (:failed world)) (str ", " (count (:failed world)) " failures"))
+                        (when (seq (:refused-methods world)) (str ", " (count (:refused-methods world)) " methods refused alone"))))
+        _ (mem! "load")]
+   (if (:analyze-only opts)
+    ;; --analyze-only: the load's report alone (JCS265 (b))
+    (analysis-report opts world t-load)
+    (let [
+        jrt-dir "go/arbace/jrt"
+        scan (jrt/scan jrt-dir)
+        manifest (manifest-classes jrt-dir)
+        jc (jrt-classes scan manifest)
+        {:keys [scan slice in-slice? jrt-java? formatter? streams? ci-order? fc-order? regex? fjp-support?]}
+        (world-scan world opts scan)
+        cs (:compile-set world)]
+    (w/with-world world
+      (let [wst {:jrt scan :jrt-classes jc :T #{} :vmethods-cache (atom {}) :trivial-cache (atom {})
+                 :erased (:erased world)
+                 ;; the constant VarHandles of the world and the fields they name (§8.5)
+                 :vh (vh/handles @(:order a/*unit*))}
+            _ (println (str "j2g: " (count (:handles (:vh wst))) " constant VarHandles, on "
+                            (count (:fields (:vh wst))) " fields"))
+            t1 (now)
+            ;; the program's metadata (arbace.j2g.meta; J2G-SPEC §4.1, "Roots from a program's metadata")
+            mr (when (:program-meta opts) (meta-roots opts))
+            roots (vec (concat (mapcat root-keys (concat (:roots opts) (when-let [f (:root-fn opts)] (f))
+                                                         (:roots mr)
+                                                         ;; --program: the REPL's world, every public
+                                                         ;; member of every class with Java forms
+                                                         ;; (J2G-SPEC §10.6, EVAL-PLAN.md Q2)
+                                                         (when (:program opts) (filter #(and (a/decl %) (repl-visible? %)
+                                                                                             ;; --own-roots entry: the program's own
+                                                                                             ;; classes from its entry and metadata alone
+                                                                                             (not (and (= :entry (:own-roots opts)) (nm/own-class? %)))
+                                                                                             ;; not a compiled fn's code or a
+                                                                                             ;; reify's (S6): reached by their
+                                                                                             ;; interfaces' calls
+                                                                                             (not (and (nm/compiled-class? %) (str/includes? % "$"))))
+                                                                                       (sort @(:order a/*unit*))))))
+                               ;; what the evaluator's Dyn (j2g_dyn.go) calls
+                               (when (a/decl dyn/api-class) (concat (dyn/roots) (dyn/proxy-roots)))
+                               ;; what a serializable lambda's site and adapter call (JCS169, code/serial-lambda-val)
+                               (when (a/decl c/serial-lambdas)
+                                 (for [[nme desc] c/serial-lambdas-methods] [c/serial-lambdas nme desc]))
+                               (when (a/decl "arbace/lang/RT") (fromfn/roots))
+                               ;; the stubs and skeletons sun.rmi.server.Util's rmiClass names by their class literals
+                               ;; (overlay/jdk/variants/Util.ae) and instantiates by reflection (createStub's
+                               ;; getConstructor(RemoteRef), createSkeleton's newInstance()): a class literal roots the
+                               ;; class, not its initializer nor its constructors, which Constructor.newInstance runs
+                               ;; ("not translated: sun.rmi.transport.DGCImpl_Stub.<clinit>", then ".<init>(Ljava/rmi/server/RemoteRef;)V":
+                               ;; every export of a remote object; queue 517); and the remote references
+                               ;; java.rmi.server.RemoteObject's readObject makes by Class.forName(packagePrefix + "." +
+                               ;; the stream's name).newInstance() ("not translated: sun.rmi.server.UnicastRef.<init>()V":
+                               ;; a stub passed over RMI)
+                               (when (a/decl "sun/rmi/server/Util")
+                                 (for [c ["sun/rmi/transport/DGCImpl_Stub" "sun/rmi/transport/DGCImpl_Skel"
+                                          "sun/rmi/registry/RegistryImpl_Stub" "sun/rmi/registry/RegistryImpl_Skel"
+                                          "sun/rmi/server/UnicastRef" "sun/rmi/server/UnicastRef2"
+                                          "sun/rmi/server/UnicastServerRef" "sun/rmi/server/UnicastServerRef2"]
+                                       :let [d (a/decl c)]
+                                       :when d
+                                       k (cons [c "<clinit>" "()V"]
+                                               (for [mm (:methods d) :when (= "<init>" (:name mm))] [c "<init>" (:desc mm)]))]
+                                   k))
+;; the classes the JAAS and JAXP lookups instantiate by reflection (java-design-1122): sun.security.jgss.ProviderList's
+                               ;; mechanism factories (the SunJGSS provider's GssApiMechanism.OID entries: getConstructor(GSSCaller)
+                               ;; .newInstance) and javax.xml.datatype.FactoryFinder's fallback, the default DatatypeFactory
+                               ;; (Class.forName, getConstructor().newInstance()): each class's initializer and constructors
+                               ;; java-design-1123 (XML in javac's tool world, the user's decision of 2026-11-23): the classes java.xml and
+                               ;; java.xml.crypto instantiate or load by name (FactoryFinder's defaults, Xerces' and Xalan's ObjectFactory, the
+                               ;; XMLDSig provider's services, the XML security library's registered algorithms and resolvers, XSLTC's
+                               ;; runtime classes its translets name), those of their string-named classes the 15 XML tests load on the JDK;
+                               ;; in a world without them (the shipped program) none is declared and :when d drops them
+                               (for [c (concat ["sun/security/jgss/krb5/Krb5MechFactory" "sun/security/jgss/spnego/SpNegoMechFactory"
+                                        "com/sun/org/apache/xerces/internal/jaxp/datatype/DatatypeFactoryImpl"
+                                        "com/sun/org/apache/xalan/internal/lib/ExsltStrings" "com/sun/org/apache/xalan/internal/lib/Extensions"
+                                        "com/sun/org/apache/xalan/internal/xsltc/dom/AbsoluteIterator" "com/sun/org/apache/xalan/internal/xsltc/dom/DOMAdapter"
+                                        "com/sun/org/apache/xalan/internal/xsltc/dom/MultiDOM" "com/sun/org/apache/xalan/internal/xsltc/dom/SAXImpl"
+                                        "com/sun/org/apache/xalan/internal/xsltc/dom/StepIterator" "com/sun/org/apache/xalan/internal/xsltc/runtime/AbstractTranslet"
+                                        "com/sun/org/apache/xalan/internal/xsltc/runtime/BasisLibrary" "com/sun/org/apache/xalan/internal/xsltc/runtime/ErrorMessages"
+                                        "com/sun/org/apache/xalan/internal/xsltc/runtime/StringValueHandler" "com/sun/org/apache/xalan/internal/xsltc/trax/TransformerFactoryImpl"
+                                        "com/sun/org/apache/xerces/internal/dom/CoreDocumentImpl" "com/sun/org/apache/xerces/internal/dom/DocumentImpl"
+                                        "com/sun/org/apache/xerces/internal/impl/dtd/XMLDTDLoader" "com/sun/org/apache/xerces/internal/impl/dv/dtd/DTDDVFactoryImpl"
+                                        "com/sun/org/apache/xerces/internal/impl/dv/dtd/XML11DTDDVFactoryImpl" "com/sun/org/apache/xerces/internal/impl/dv/xs/ExtendedSchemaDVFactoryImpl"
+                                        "com/sun/org/apache/xerces/internal/impl/dv/xs/SchemaDVFactoryImpl" "com/sun/org/apache/xerces/internal/impl/xs/XMLSchemaLoader"
+                                        "com/sun/org/apache/xerces/internal/jaxp/DocumentBuilderFactoryImpl" "com/sun/org/apache/xerces/internal/jaxp/SAXParserFactoryImpl"
+                                        "com/sun/org/apache/xerces/internal/parsers/SAXParser" "com/sun/org/apache/xerces/internal/xni/parser/XMLInputSource"
+                                        "com/sun/org/apache/xml/internal/dtm/ref/DTMAxisIteratorBase" "com/sun/org/apache/xml/internal/security/algorithms/implementations/SignatureDSA"
+                                        "com/sun/org/apache/xml/internal/security/c14n/implementations/Canonicalizer11_OmitComments" "com/sun/org/apache/xml/internal/security/c14n/implementations/Canonicalizer11_WithComments"
+                                        "com/sun/org/apache/xml/internal/security/c14n/implementations/Canonicalizer20010315ExclOmitComments" "com/sun/org/apache/xml/internal/security/c14n/implementations/Canonicalizer20010315ExclWithComments"
+                                        "com/sun/org/apache/xml/internal/security/c14n/implementations/Canonicalizer20010315OmitComments" "com/sun/org/apache/xml/internal/security/c14n/implementations/Canonicalizer20010315WithComments"
+                                        "com/sun/org/apache/xml/internal/security/c14n/implementations/CanonicalizerPhysical" "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/DSAKeyValueResolver"
+                                        "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/ECKeyValueResolver" "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/RSAKeyValueResolver"
+                                        "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/RetrievalMethodResolver" "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/X509CertificateResolver"
+                                        "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/X509IssuerSerialResolver" "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/X509SKIResolver"
+                                        "com/sun/org/apache/xml/internal/security/keys/keyresolver/implementations/X509SubjectNameResolver" "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformBase64Decode"
+                                        "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformC14N" "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformC14N11"
+                                        "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformC14N11_WithComments" "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformC14NExclusive"
+                                        "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformC14NExclusiveWithComments" "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformC14NWithComments"
+                                        "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformEnvelopedSignature" "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformXPath"
+                                        "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformXPath2Filter" "com/sun/org/apache/xml/internal/security/transforms/implementations/TransformXSLT"
+                                        "com/sun/org/apache/xml/internal/security/utils/resolver/implementations/ResolverDirectHTTP" "com/sun/org/apache/xml/internal/security/utils/resolver/implementations/ResolverFragment"
+                                        "com/sun/org/apache/xml/internal/security/utils/resolver/implementations/ResolverLocalFilesystem" "com/sun/org/apache/xml/internal/security/utils/resolver/implementations/ResolverXPointer"
+                                        "com/sun/org/apache/xml/internal/serializer/SerializerBase" "com/sun/org/apache/xml/internal/serializer/ToTextStream"
+                                        "com/sun/org/apache/xml/internal/serializer/ToUnknownStream" "com/sun/org/apache/xml/internal/serializer/ToXMLStream"
+                                        "com/sun/org/apache/xpath/internal/compiler/FunctionTable" "org/jcp/xml/dsig/internal/dom/DOMBase64Transform"
+                                        "org/jcp/xml/dsig/internal/dom/DOMCanonicalXMLC14NMethod" "org/jcp/xml/dsig/internal/dom/DOMEnvelopedTransform"
+                                        "org/jcp/xml/dsig/internal/dom/DOMExcC14NMethod" "org/jcp/xml/dsig/internal/dom/DOMKeyInfoFactory"
+                                        "org/jcp/xml/dsig/internal/dom/DOMXMLSignatureFactory" "org/jcp/xml/dsig/internal/dom/DOMXPathFilter2Transform"
+                                        "org/jcp/xml/dsig/internal/dom/DOMXPathTransform" "org/jcp/xml/dsig/internal/dom/DOMXSLTTransform"
+                                        "org/jcp/xml/dsig/internal/dom/XMLDSigRI"]
+                                       ;; XSLTC's instruction classes, which its Parser makes by name with their
+                                       ;; package-private constructors (m/reflection-root-ctors; java-tail2-1126)
+                                       (sort m/reflection-root-ctors))
+                                     :let [d (a/decl c)]
+                                     :when d
+                                     k (cons [c "<clinit>" "()V"]
+                                             (for [mm (:methods d) :when (= "<init>" (:name mm))] [c "<init>" (:desc mm)]))]
+                                 k)
+                               ;; what ClassLoader's resource helpers call (out/support-forms; m/class-loader-resource-helpers)
+                               (when (and (a/decl "jdk/internal/jrt/ClassPathResources") (m/hand-written? "java/lang/ClassLoader"))
+                                 (for [[nme desc] m/class-loader-resource-helpers
+                                       :when (m/class-loader-resource-ready? nme desc)
+                                       :let [[n d] (m/class-loader-resource-target nme desc)]]
+                                   ["jdk/internal/jrt/ClassPathResources" n d]))
+                               ;; what Class.getResourceAsStream (out/support-forms) makes
+                               (when (a/decl "java/io/ByteArrayInputStream")
+                                 [["java/io/ByteArrayInputStream" "<init>" "([B)V"]])
+                               ;; what accessFlags (out/support-forms; JCS273) calls
+                               (when (and (a/decl "java/lang/reflect/AccessFlag") (a/decl "jdk/internal/jrt/AccessFlagSupport"))
+                                 out/access-flags-roots)
+                               ;; what jrt's annotation members throw for an ExceptionProxy value (annotation.ae's exceptionProxy:
+                               ;; AnnotationParser's mismatches in a class defined from bytes, java-bytecode-1122), a call
+                               ;; no Java code of the world makes (AnnotationInvocationHandler.invoke is jrt's); and javac's own
+                               ;; (AnnotationProxyMaker's, whose annotation proxies a processor defined from bytes calls in javac's
+                               ;; tool world: JCS51's EnsureAnnotationTypeMismatchException, EnsureMirroredTypeException; queue 575)
+                               (for [c ["sun/reflect/annotation/AnnotationTypeMismatchExceptionProxy"
+                                        "sun/reflect/annotation/TypeNotPresentExceptionProxy"
+                                        "sun/reflect/annotation/EnumConstantNotPresentExceptionProxy"
+                                        "com/sun/tools/javac/model/AnnotationProxyMaker$MirroredTypeExceptionProxy"
+                                        "com/sun/tools/javac/model/AnnotationProxyMaker$MirroredTypesExceptionProxy"
+                                        "com/sun/tools/javac/model/AnnotationProxyMaker$ValueVisitor$1AnnotationTypeMismatchExceptionProxy"]
+                                     :when (a/decl c)]
+                                 [c "generateException" "()Ljava/lang/RuntimeException;"])
+                               ;; Method and Constructor's getParameters (out/support-forms; JCS280 (a))
+                               (when (contains? @(:compile-set world) "java/lang/reflect/Parameter")
+                                 out/parameters-roots)
+                               ;; what Class.getProtectionDomain (out/support-forms; java-tail-1125) calls
+                               (when (every? a/decl out/protection-domain-classes)
+                                 out/protection-domain-roots)
+                               ;; what getAnnotated* (out/support-forms; JCS271 (b)) calls
+                               (when (and (a/decl "sun/reflect/annotation/TypeAnnotationParser") (a/decl "jdk/internal/jrt/TypeAnnotationSupport"))
+                                 out/type-annotation-roots)
+                               ;; what System.setProperties (out/support-forms; h-java-members) calls
+                               (when (and (a/decl "java/util/Properties") (a/decl "java/util/Iterator"))
+                                 [["java/util/Properties" "stringPropertyNames" "()Ljava/util/Set;"]
+                                  ["java/util/Properties" "getProperty" "(Ljava/lang/String;)Ljava/lang/String;"]])
+                               ;; what Module.getPackages (out/support-forms) makes
+                               (when (a/decl "java/util/HashSet")
+                                 [["java/util/HashSet" "<init>" "()V"]
+                                  ["java/util/HashSet" "add" "(Ljava/lang/Object;)Z"]])
+                               ;; what Module's getDescriptor, getLayer, canRead, isExported, isOpen and getPackages
+                               ;; (out/support-forms; JB3) call
+                               (when (a/decl out/module-support-class)
+                                 (concat (for [[_ _ hm hd _] out/module-support-methods] [out/module-support-class hm hd])
+                                         [[out/module-support-class "packages" "(Ljava/lang/Module;)Ljava/util/Set;"]]))
+                               (when streams?
+                                 [["jdk/internal/jrt/StandardStreams" "in" "()Ljava/io/InputStream;"]
+                                  ["jdk/internal/jrt/StandardStreams" "out" "()Ljava/io/PrintStream;"]
+                                  ["jdk/internal/jrt/StandardStreams" "err" "()Ljava/io/PrintStream;"]])
+                               (when regex?
+                                 [["java/util/regex/Pattern" "compile" "(Ljava/lang/String;)Ljava/util/regex/Pattern;"]
+                                  ["java/util/regex/Pattern" "split" "(Ljava/lang/CharSequence;I)[Ljava/lang/String;"]
+                                  ["java/util/regex/Pattern" "matcher" "(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;"]
+                                  ["java/util/regex/Pattern" "matches" "(Ljava/lang/String;Ljava/lang/CharSequence;)Z"]
+                                  ["java/util/regex/Matcher" "replaceAll" "(Ljava/lang/String;)Ljava/lang/String;"]
+                                  ["java/util/regex/Matcher" "replaceFirst" "(Ljava/lang/String;)Ljava/lang/String;"]])
+                               (when ci-order?
+                                 [["jdk/internal/jrt/CaseInsensitiveComparator" "<clinit>" "()V"]])
+                               (when fc-order?
+                                 [["jdk/internal/jrt/FoldCaseComparator" "<clinit>" "()V"]])
+                               ;; Runtime.exec's six overloads (out/support-forms; JRT-NOTES.md,
+                               ;; "Processes")
+                               (when (jrt-java? "jdk/internal/jrt/RuntimeExec")
+                                 (for [d ["(Ljava/lang/String;)Ljava/lang/Process;"
+                                          "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;"
+                                          "(Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;"
+                                          "([Ljava/lang/String;)Ljava/lang/Process;"
+                                          "([Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Process;"
+                                          "([Ljava/lang/String;[Ljava/lang/String;Ljava/io/File;)Ljava/lang/Process;"]]
+                                   ["jdk/internal/jrt/RuntimeExec" "exec" d]))
+                               (when fjp-support?
+                                 (map out/fjp-support-key out/fjp-support-methods))
+                               ;; System.inheritedChannel's support function (m/support-call-helpers; JCS201 (a))
+                               (when (jrt-java? "java/nio/channels/spi/SelectorProvider")
+                                 [["java/nio/channels/spi/SelectorProvider" "provider" "()Ljava/nio/channels/spi/SelectorProvider;"]
+                                  ["java/nio/channels/spi/SelectorProvider" "inheritedChannel" "()Ljava/nio/channels/Channel;"]])
+                               ;; Date.toInstant's support function (m/support-call-helpers; JCS77
+                               ;; (a)): Instant.ofEpochMilli, and Timestamp's own toInstant
+                               (when (jrt-java? "java/time/Instant")
+                                 (concat [["java/time/Instant" "ofEpochMilli" "(J)Ljava/time/Instant;"]
+                                          ["java/time/Instant" "toEpochMilli" "()J"]]
+                                         (when (jrt-java? "java/sql/Timestamp")
+                                           [["java/sql/Timestamp" "toInstant" "()Ljava/time/Instant;"]])))
+                               ;; ResourceBundle.getBundle's classes (overlay/jdk's ResourceBundle:
+                               ;; Class.forName, then the public no-argument constructor by
+                               ;; reflection): every concrete bundle class's
+                               (when (a/decl "java/util/ResourceBundle")
+                                 (bundle-roots))
+                               ;; j2g's support for the REPL's reflection (out/support-forms)
+                               (when (contains? @(:compile-set world) "java/util/Optional")
+                                 [["java/util/Optional" "of" "(Ljava/lang/Object;)Ljava/util/Optional;"]
+                                  ;; Runtime.Version's pre, build, optional (out/support-forms; JCS304 (b), JCS293)
+                                  ["java/util/Optional" "empty" "()Ljava/util/Optional;"]
+                                  ["java/lang/Integer" "valueOf" "(I)Ljava/lang/Integer;"]])
+                               ;; Class.describeConstable (out/support-forms, F26; java-bytecode-1122)
+                               (when (contains? @(:compile-set world) "java/lang/constant/ClassDesc")
+                                 [["java/lang/constant/ClassDesc" "ofDescriptor" "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;"]])
+                               ;; Thread.getAllStackTraces (out/support-forms; JCS320 (a)): the map it fills
+                               (when (contains? @(:compile-set world) "java/util/HashMap")
+                                 [["java/util/HashMap" "<init>" "()V"]
+                                  ["java/util/HashMap" "put" "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"]])
+                               ;; Runtime.Version's version (out/support-forms; JCS304 (b), JCS293)
+                               (when (contains? @(:compile-set world) "java/util/List")
+                                 [["java/util/List" "of" "([Ljava/lang/Object;)Ljava/util/List;"]])
+                               (when (contains? @(:compile-set world) "java/util/stream/Stream")
+                                 [["java/util/ArrayList" "<init>" "()V"]
+                                  ["java/util/ArrayList" "add" "(Ljava/lang/Object;)Z"]
+                                  ["java/util/Collection" "stream" "()Ljava/util/stream/Stream;"]])
+                               (when (contains? @(:compile-set world) "java/io/PrintWriter")
+                                 [["java/io/PrintWriter" "print" "(Ljava/lang/String;)V"]])
+                               (when (contains? @(:compile-set world) "java/io/PrintStream")
+                                 [["java/io/PrintStream" "print" "(Ljava/lang/String;)V"]])
+                               (when (and (contains? @(:compile-set world) "java/util/HashMap")
+                                          (contains? @(:compile-set world) "java/util/Collections"))
+                                 [["java/util/HashMap" "<init>" "()V"]
+                                  ["java/util/HashMap" "put" "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"]
+                                  ["java/util/Collections" "unmodifiableMap" "(Ljava/util/Map;)Ljava/util/Map;"]])
+                               (when formatter?
+                                 [["java/util/Formatter" "<init>" "()V"]
+                                  ["java/util/Formatter" "<init>" "(Ljava/util/Locale;)V"]
+                                  ["java/util/Formatter" "format" "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;"]
+                                  ["java/util/Formatter" "toString" "()Ljava/lang/String;"]])))
+            slice? (fn [n] (boolean (in-slice? (top-of n))))
+            ;; the stand-ins the translated classes replace: the members they define are roots
+            ;; too (jrt's own code uses them), to a fixpoint
+            ;; every stand-in j2g can translate (in the slice) is replaced (J2G-SPEC §4.3)
+            standins (vec (for [[n j] jc :when (and (:standin j) (m/translatable? n) (slice? n))] n))
+            ;; each round continues the previous one from the new roots (reach/run's :state)
+            ;; the conditional roots (the services' providers, the conditional metadata) once their
+            ;; class is reached, each once
+            cond-done (atom #{})
+            cond-roots (fn [T]
+                         (vec (for [[c specs] (:conditional mr)
+                                    :when (and (contains? T c) (not (contains? @cond-done [c specs])))
+                                    :let [_ (swap! cond-done conj [c specs])]
+                                    k (mapcat root-keys specs)]
+                                k)))
+            ;; the reach's state (its plans of every scanned node, by node: reach/run's :state) is the
+            ;; rounds' alone; the run keeps the results (J2G-SPEC §4.1, "The run in bounded memory")
+            res (dissoc
+                  (loop [res (binding [m/*w* wst] (r/run {:roots roots :slice? slice? :classes standins})) n 0]
+                    (let [sroots (binding [m/*w* (assoc wst :T (:T res))] (vec (concat (standin-roots scan (:T res)) (cond-roots (:T res)))))
+                          res2 (binding [m/*w* wst] (r/run {:roots sroots :slice? slice? :state (:state res)
+                                                            :fis (binding [m/*w* (assoc wst :T (:T res))] (fromfn/fis (:T res)))}))]
+                      (if (or (= (:T res2) (:T res)) (> n 8)) res2 (recur res2 (inc n)))))
+                  :state)
+            T (:T res)
+            wst (assoc wst :T T :vmethods-cache (atom {}) :trivial-cache (atom {})
+                       ;; the instantiated classes (JCS167: m/serial-super writes the allocation
+                       ;; for deserialization of these alone, whose constructors RTA reached)
+                       :inst (:inst res)
+                       ;; G4's A35: C_Alloc is written (m/alloc-new?) when the program reaches Unsafe.allocateInstance
+                       :alloc? (contains? (:reached res) ["sun/misc/Unsafe" "allocateInstance" "(Ljava/lang/Class;)Ljava/lang/Object;"]))
+            wst (assoc wst :subclass-index (m/make-subclass-index wst))
+            ;; a big program's own classes in packages of their own (J2G-SPEC §4.2): decided before any name by package
+            split (binding [m/*w* wst] (split-program! opts world T (:reached res)))
+            _ (when (:split split)
+                (println (str "j2g: split: the program's " (:classes split) " classes (" (:bytes split) " bytes of Java forms, "
+                              (name (:mode split)) ") in " (str/join ", " (:packages split)))))
+            ;; the world's Go names by package: a cut class whose name one of them has is named Cut_... (m/go-name)
+            wst (assoc wst :taken-go-names (m/taken-go-names wst))
+            ;; built once here rather than by the first threads of the translation to ask
+            _ ((:subclass-index wst))
+            t-reach (secs t1)
+            _ (println (str "j2g: reachability: " (count T) " classes, " (count (:reached res)) " methods reached, "
+                            (count (:unavailable res)) " with missing parts (" t-reach " s)"))
+            _ (mem! "reach")
+            t2 (now)
+            gen-dir (str (:out opts) "/gen")
+            prog-dir (str (:out opts) "/prog")
+            cuts (atom #{})
+            ;; the Go packages: jrt, lang, and the compiled namespaces' (S6, SA142)
+            T-by-pkg (group-by m/pkg T)
+            pkgs (vec (concat [:jrt :lang] (sort (filter nm/compiled-pkg? (keys T-by-pkg)))
+                              ;; a split program's (J2G-SPEC §4.2): arbace/jp, arbace/jpdyn and its shards
+                              (sort-by name @nm/program-pkgs)))
+            shards (binding [m/*w* wst] (when (and (nm/split?) (dyn/enabled?)) (dyn/shards T)))
+            ;; a split program: each generated file's imports, for the import cycle check
+            imports (when (nm/split?) (atom {}))
+            pkgstates (into {} (for [p pkgs] [p {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts cuts
+                                                 :frames (atom [])}]))
+            files (atom {})   ; [pkg go-file] -> forms
+            ;; the streamed run (J2G-SPEC §4.1, "The run in bounded memory"): its window, the files
+            ;; it wrote ([pkg go-file stem]) and the Go names they declare (checks/collisions')
+            window (stream-window opts (count T))
+            streamed (atom [])
+            streamed-names (atom [])
+            errors (atom [])
+            lit-renames (atom {})
+            ;; the steps' times (report.edn's :times :steps)
+            steps (atom [])
+            lap (let [t (atom (now))]
+                  (fn [k] (let [x (now)]
+                            (swap! steps conj [k (/ (Math/round (/ (- x @t) 1e7)) 100.0)])
+                            (reset! t x))))]
+        (binding [m/*w* wst
+                  out/*absent-members* (boolean (:program opts))
+                  m/*metadata-fields* (or (:metadata-fields (:program-meta opts)) {})
+                  d/*reached* (:reached res)
+                  c/*races* (atom #{})]
+          ;; classes, grouped by the file of their top-level class: translated in parallel,
+          ;; each with state of its own, merged in class order (translate-classes); the streamed
+          ;; run (stream-window) a window at a time, each file written once its classes are merged
+          (let [ns (vec (sort T))
+                file-of (fn [n] (let [pkg (m/pkg n)]
+                                  [pkg (out/go-file-name pkg (source-top world pkg (top-of n)))]))]
+            (when window
+              (when (.exists (io/file gen-dir)) (doseq [f (reverse (file-seq (io/file gen-dir)))] (io/delete-file f true)))
+              (println (str "j2g: streamed, " window " classes a window (J2G_STREAM, J2G_WINDOW)")))
+            (reset! lit-renames
+                    (translate-classes ns file-of
+                                       ;; a class's cost, roughly: the size of its Java forms file
+                                       (let [size (memoize (fn [f] (.length (io/file f))))]
+                                         (fn [n] (if-let [f (get (:source-of world) (top-of n))] (size f) 0)))
+                                       pkgstates files errors
+                                       (when window
+                                         {:window window
+                                          :on-merged (streamer ns file-of files gen-dir streamed streamed-names imports)}))))
+          (lap :classes)
+          (mem! "classes")
+          ;; the type of the objects of classes made at run time (J2G-SPEC §5.12)
+          (when (dyn/enabled?)
+            (binding [c/*pkgstate* (get pkgstates :lang)]
+              (swap! files assoc [:lang "j2g_dyn.go"] (vec (dyn/forms T))))
+            ;; a split program: the program interfaces' Dyn (arbace/jpdyn) and the proxies' shards (J2G-SPEC §5.12)
+            (when (nm/split?)
+              (binding [c/*pkgstate* (get pkgstates dyn/jpdyn-pkg)]
+                (swap! files assoc [dyn/jpdyn-pkg "j2g_dyn.go"] (vec (dyn/jpdyn-forms T))))
+              (doseq [[pkg cs] shards]
+                (binding [c/*pkgstate* (get pkgstates pkg)]
+                  (swap! files assoc [pkg "j2g_dynsub.go"]
+                         (vec (dyn/shard-forms T pkg cs (when (dyncf/enabled?) dyncf/cf-entry))))))))
+          ;; the Java forms' host at the REPL (doc/go/CLASSFORMS-REPL.md)
+          (when (and (dyn/enabled?) (dyncf/enabled?))
+            (binding [c/*pkgstate* (get pkgstates :lang)]
+              (swap! files assoc [:lang "j2g_cf.go"] (vec (dyncf/forms T)))))
+          (lap :dyn)
+          ;; FromFn of the functional interfaces (J2G-SPEC §7.11), their adapters with the lambdas'
+          ;; (a split program's own functional interfaces in their package: lang's Go cannot name them)
+          (let [fis (filter #(contains? T %) (fromfn/fis T))]
+            (doseq [[pkg pfis] (sort-by #(name (key %)) (group-by #(if (nm/program-pkg? (m/pkg %)) (m/pkg %) :lang) fis))]
+              (swap! (:lambdas (get pkgstates pkg)) into pfis)
+              (binding [fromfn/*pkg* pkg]
+                (swap! files assoc [pkg "j2g_fromfn.go"] (vec (fromfn/forms pfis))))))
+          (lap :fromfn)
+          ;; adapters of the functional interfaces lambdas target (in the interface's package)
+          (loop [done #{}]
+            (let [todo (doall (distinct (remove done (for [[pkg ps] pkgstates fi @(:lambdas ps)] fi))))]
+              (when (seq todo)
+                (doseq [fi todo]
+                  ;; with markers, the highest package of the interface and its markers (stage (c), names/adapter-pkg)
+                  (let [pkg (nm/adapter-pkg (if (vector? fi) fi [fi]))]
+                    (binding [c/*pkgstate* (get pkgstates pkg)]
+                      (swap! files update [pkg "j2g_lambdas.go"] (fnil into []) (out/adapter-forms pkg fi)))))
+                (recur (into done todo)))))
+          (lap :adapters)
+          ;; per package: registrations first (their member tables may name cut classes of
+          ;; either package), then the literal pool, conversions, frames, support, cut classes
+          (let [regs (registrations (for [pkg pkgs
+                                          :let [classes (vec (sort (get T-by-pkg pkg)))]
+                                          :when (or (seq classes) (= pkg :jrt))]
+                                      [pkg classes]))]
+            (doseq [[pkg forms rs] regs]
+              (swap! lit-renames merge (merge-registrations! rs (get pkgstates pkg)))
+              (swap! files assoc [pkg "j2g_classes.go"] forms)))
+          (lap :registrations)
+          (mem! "registrations")
+          (doseq [pkg pkgs
+                  :let [ps (get pkgstates pkg)
+                        classes (sort (get T-by-pkg pkg))]
+                  :when (or (seq classes) (= pkg :jrt))]
+            (binding [c/*pkgstate* ps]
+              (when-let [fr (out/frames-forms pkg classes)] (swap! files assoc [pkg "j2g_frames.go"] (vec fr)))
+              ;; the classes initialized at start, for jrt.StartCheck (Futamura F4)
+              (when (= pkg :lang)
+                (when-let [sf (out/start-forms pkg (m/start-classes))]
+                  (swap! files assoc [pkg "j2g_start.go"] sf)))
+              (when (= pkg :jrt) (swap! files assoc [pkg "j2g_support.go"] (out/support-forms)))
+              (when (= pkg :jrt)
+                (when-let [tf (out/support-table-forms)]
+                  (swap! files assoc [pkg "reflect_tables_j2g.go"] (vec tf)))))
+            ;; --program: the classes the embedded namespaces name outside the world are cut
+            ;; classes too, so that their imports and hints resolve (EVAL-NOTES.md); found once
+            ;; (with jrt's package), the runtime's packages' alone
+            (when (= pkg :jrt)
+            (let [taken (into (set (map m/go-name T)) (concat (:vars (:jrt m/*w*)) (keys (:types (:jrt m/*w*)))))
+                  taken (into taken (map #(str (m/go-name %) "_class") T))
+                  cands (set (:cut-candidates opts))]
+              (doseq [n (embed/with-member-types (:cut-candidates opts) m/in-world?)
+                      :when (or (not (m/in-world? n))
+                                (and (m/hand-written? n)
+                                     (not (contains? (:vars (:jrt m/*w*)) (str (m/go-name n) "_class")))))
+                      ;; a member type whose Go name another class has (java.sql.Date) is left out (by its
+                      ;; simple name: m/go-name names such a class Cut_..., which a candidate itself takes)
+                      :let [simple #(if (m/in-world? %) (m/go-name %) (nm/go-class-name %))]
+                      :when (or (contains? cands n)
+                                (not (or (taken (simple n)) (taken (str (simple n) "_class"))
+                                         (some #(and (not= % n) (= (simple %) (simple n))) @cuts))))]
+                (swap! cuts conj n))))
+            ;; review-1206: the cut interfaces' superinterfaces outside the world are cut classes too (out/cut-closure), each
+            ;; defined in its own package's file: closed once, before jrt's, the first, is written (a cut found later
+            ;; names only the cuts already closed: cut-forms' cls-i)
+            (when (= pkg :jrt) (swap! cuts out/cut-closure))
+            (swap! files assoc [pkg "j2g_cut.go"]
+                   (vec (concat (out/cut-forms pkg @cuts (filter #(= pkg (m/pkg %)) @cuts))
+                                ;; --program: the cut classes' members, throwing (EVAL-NOTES.md)
+                                (when (:program opts)
+                                  (out/cut-table-forms pkg @cuts (filter #(= pkg (m/pkg %)) @cuts))))))
+            ;; the classes that replace jrt's stand-ins initialize at Go package initialization:
+            ;; jrt's hand-written code reads their statics as the stand-ins' package variables
+            ;; (J2G-NOTES.md, proposed amendment A3)
+            (when (= pkg :jrt)
+              (let [eager (sort (for [n T :let [j (get jc n)]
+                                      :when (and j (:standin j) (a/decl n) (not (m/trivial-init? n))
+                                                 (not (lazy-standins n))
+                                                 (contains? (:reached res) [n "<clinit>" "()V"]))]
+                                  n))]
+                (when (seq eager)
+                  (swap! files assoc [pkg "j2g_init.go"]
+                         [(apply list 'go/func 'init []
+                                 (for [n eager] (list (symbol (str (m/go-name n) "_Init")))))]))))
+            (swap! files assoc [pkg "j2g_strings.go"] (vec (out/strings-forms pkg @(:lits ps))))
+            (swap! files assoc [pkg "j2g_up.go"] (vec (out/ups-forms pkg @(:ups ps)))))
+          (lap :packages)
+          (mem! "packages")
+          (let [t-trans (secs t2)
+                ;; §4.4: duplicate Go names, package-private methods Go would override; §8.3
+                collisions (chk/collisions @files scan @streamed-names)
+                _ (lap :collisions)
+                _ (doseq [c collisions]
+                    (swap! errors conj [(str "Go name " (:name c)) (str "declared more than once in " (name (:pkg c)) ": " (str/join ", " (:sources c)))])
+                    (println (str "j2g: error: Go name " (:name c) " declared more than once in package " (name (:pkg c)) ": " (str/join ", " (:sources c)))))
+                ;; a split program: every package of it written (main.go imports them all), and no import cycle among the
+                ;; packages (J2G-SPEC §4.2)
+                _ (when imports
+                    (let [have (into (set (map first (keys @files))) (map first @streamed))]
+                      (doseq [p (sort-by name @nm/program-pkgs) :when (not (contains? have p))]
+                        (swap! errors conj [(str "package " (name p)) "a split program's package with no file"])
+                        (println (str "j2g: error: the split program's package " (nm/pkg-path p) " has no file")))))
+                _ (when imports
+                    (doseq [[[pkg fname] forms] @files]
+                      (swap! imports (fn [m] (reduce #(update-in %1 [pkg %2] (fnil conj []) fname) m (out/file-imports pkg forms)))))
+                    (doseq [cyc (chk/import-cycles @imports)
+                            :let [text (str/join " -> " (for [[a b f] cyc] (str (name a) " imports " (name b) " (" f ")")))]]
+                      (swap! errors conj ["import cycle" text])
+                      (println (str "j2g: error: import cycle: " text))))
+                ;; stage (c), several packages of the program's classes: every import between them explained by the
+                ;; class graph (an error with J2G_SPLIT_CHECK=1, else a report line), and none of a compiled namespace's
+                ;; package nor of the graph's to a compiled namespace's class (J2G-SPLIT-SCC §1.3, §4, Q8: errors)
+                unexplained (when-let [plan (let [p (::plan split)] (when (> (count (:pkg-nodes p)) 1) p))]
+                              (let [g (::graph split)
+                                    class-pkgs (set (keys (:pkg-nodes plan)))
+                                    file-node (into {} (for [[nd ts] (:tops g) t ts
+                                                             :let [pkg (nm/pkg-of t)]]
+                                                         [[pkg (out/go-file-name pkg (source-top world pkg t))] nd]))
+                                    reach (:reach plan)
+                                    node-reach (fn [nds] (into #{} (mapcat #(get reach %)) nds))
+                                    ;; a package's generated files: its nodes' reach, and its lambda adapters' classes'
+                                    gen-reach (merge-with into
+                                                          (into {} (for [[p nds] (:pkg-nodes plan)] [p (node-reach nds)]))
+                                                          (apply merge-with into
+                                                                 (for [[_ ps] pkgstates k @(:lambdas ps) :when (vector? k)]
+                                                                   {(nm/adapter-pkg k)
+                                                                    (node-reach (keep #(get (:node-of g) (top-of %)) k))})))
+                                    un (chk/unexplained-imports @imports class-pkgs
+                                                                (fn [p f] (if-let [nd (get file-node [p f])]
+                                                                            (get reach nd)
+                                                                            (get gen-reach p #{}))))
+                                    ;; the first name a file of forms writes of the imported package, when its forms are here
+                                    named (fn [p q f] (some #(when (and (symbol? %) (= (name q) (namespace %))) %)
+                                                            (tree-seq coll? seq (get @files [p f]))))
+                                    strict (= "1" (System/getenv "J2G_SPLIT_CHECK"))]
+                                (doseq [[p q f] un
+                                        :let [x (named p q f)
+                                              text (str (name p) "'s " f " imports " (name q) (when x (str " (" x ")"))
+                                                        ", which the class graph does not explain")]]
+                                  (when strict (swap! errors conj ["unexplained import" text]))
+                                  (println (str "j2g: " (if strict "error" "warning") ": split: " text)))
+                                (doseq [[p q f] (chk/compiled-imports @imports (set (map keyword (vals @nm/compiled-packages))) class-pkgs)
+                                        :let [text (str "the compiled namespace's package " (name p) " imports " (name q) " (" f
+                                                        "): not designed with several packages of the program's classes")]]
+                                  (swap! errors conj ["split" text])
+                                  (println (str "j2g: error: split: " text)))
+                                (doseq [[nd cs] (:compiled g)
+                                        :let [text (str "the program's " nd " names the compiled namespaces' " (str/join ", " (take 5 cs))
+                                                        ": not designed with several packages of the program's classes")]]
+                                  (swap! errors conj ["split" text])
+                                  (println (str "j2g: error: split: " text)))
+                                (vec (for [[p q f] un] [(name p) (name q) f]))))
+                pp-overrides (chk/package-private-overrides T)
+                _ (lap :overrides)
+                _ (doseq [o pp-overrides]
+                    (swap! errors conj [(:method o) (str "package-private, redeclared by " (:hidden-by o) " in another package, not renamed apart: " (:reason o) " (J2G-SPEC §4.4)")])
+                    (println (str "j2g: error: package-private " (:method o) " is redeclared by " (:hidden-by o) " in another Java package; Go would override it, and j2g cannot rename it apart: " (:reason o))))
+                races (chk/race-report @c/*races*)
+                _ (lap :checks)
+                t3 (now)
+                replaced (for [n T :let [j (get jc n)] :when (and j (:standin j))] n)
+                ;; report.edn, but its times (report-of), printed beside the writing
+                report-of (fn [times]
+                            {:classes (count T) :reached (count (:reached res))
+                             ;; the classes in the inputs, by Go package
+                             :world (frequencies (map #(name (m/pkg %)) @(:order (:unit world))))
+                             :methods-with-missing-parts (count (:unavailable res))
+                             :translated (vec (sort T))
+                             :replaced-standins (vec (sort replaced))
+                             :unavailable (into (sorted-map) (for [[k v] (:unavailable res)] [(str/join " " k) (vec (sort v))]))
+                             :missing (into (sorted-map) (for [[k v] (:missing res)] [k (count v)]))
+                             :analysis-failures (:failed world)
+                             ;; the methods refused alone, [class name desc why] (J2G-SPEC §4.1, "A method refused alone")
+                             :refused-methods (:refused-methods world)
+                             ;; the declarations outside the world (A8, A8b)
+                             :outside (when (seq (:outside opts)) (outside/report (:outside opts) env/*declared*))
+                             ;; the refused classes, stubbed or dropped (GH6 (iv); J2G-SPEC §4.1)
+                             :refused (meta/refusals (merge (into {} (for [[n msg] (:failed world) :when (a/decl n)] [n msg]))
+                                                            (:failed-classes res))
+                                                     (:unavailable res))
+                             ;; the program's metadata, its roots (J2G-SPEC §4.1)
+                             :metadata (when mr (meta-report (:program-meta opts) (:sites mr) (:absent mr) (:rules mr)))
+                             :variants (:variants world)
+                             ;; --prune (A30): the classes pruned before the analysis
+                             :prune (:prune world)
+                             ;; a split program's packages (J2G-SPEC §4.2; none when not split)
+                             :split (when (:split split) (cond-> (dissoc split ::plan ::graph) unexplained (assoc :unexplained unexplained)))
+                             :errors @errors
+                             ;; §8.3, Q10: non-volatile fields of interface Go type written after
+                             ;; construction without a lock
+                             :race-candidates races
+                             :package-private-overrides pp-overrides
+                             :times times})
+                report-text (future ((m/run-fn #(report-str (report-of ::times)))))
+                ;; write the generated tree
+                _ (when-not window (when (.exists (io/file gen-dir)) (doseq [f (reverse (file-seq (io/file gen-dir)))] (io/delete-file f true))))
+                ;; the files' texts computed in parallel, written in order (the streamed run's
+                ;; written already: [pkg fname stem nil], their text in gen-dir)
+                written (let [to-write (vec (for [[[pkg fname] forms] (sort @files)
+                                                  :when (seq forms)]
+                                              [pkg fname forms]))
+                              _ (when window
+                                  (let [done (set (map (fn [[p f]] [p f]) @streamed))]
+                                    (doseq [[pkg fname] to-write :when (contains? done [pkg fname])]
+                                      (throw (ex-info (str "j2g: " (name pkg) "/" fname " streamed, then written again") {})))))
+                              _ (reset! files {})
+                              texts (binding [out/*renames* @lit-renames]
+                                      (m/par-mapv (m/jobs) (fn [[pkg fname forms]] (out/file-text pkg fname forms)) to-write
+                                                  ;; the files of most declarations first
+                                                  (sort-by #(- (count (nth (nth to-write %) 2))) (range (count to-write)))))
+                              _ (lap :texts)
+                              _ (mem! "texts")]
+                          (into (mapv (fn [[pkg fname stem]] [pkg fname stem nil]) @streamed)
+                                (for [[[pkg fname _] text] (map vector to-write texts)]
+                                  (let [stem (subs fname 0 (- (count fname) 3))
+                                        path (str gen-dir "/go/arbace/" (nm/pkg-name pkg) "/" stem ".ae")]
+                                    (write! path text)
+                                    [pkg fname stem text]))))
+                _ (lap :generated)
+                _ (mem! "generated")
+                ;; the program root: jrt's hand-written files (stand-ins filtered) and the generated ones
+                _ (when (.exists (io/file prog-dir)) (doseq [f (reverse (file-seq (io/file prog-dir)))] (io/delete-file f true)))
+                replaced-by-file (group-by #(:file (get jc %)) replaced)
+                ;; a stand-in file all of whose classes are translated goes as a whole (its
+                ;; helpers refer to the stand-in's own shapes)
+                whole-files (set (for [[fname defined] (group-by :file (vals jc))
+                                       :when (and fname (str/starts-with? fname "standin_"))
+                                       :when (every? (fn [j] (some #(= (:go j) (m/go-name %)) (get replaced-by-file fname))) defined)]
+                                   fname))
+                hw-files (sort (for [^java.io.File f (.listFiles (io/file jrt-dir))
+                                     :let [nme (.getName f)]
+                                     :when (and (str/ends-with? nme ".ae")
+                                                (not (contains? whole-files nme))
+                                                (or (:tests opts) (not (str/ends-with? nme "_test.ae"))))]
+                                 nme))
+                _ (doseq [fname hw-files]
+                    (let [src (str jrt-dir "/" fname)
+                          dst (str prog-dir "/go/arbace/jrt/" fname)
+                          gs (map m/go-name (get replaced-by-file fname))]
+                      (cond
+                        ;; a split program: the proxies' and DynP's dispatch frames (arbace/jpdyn...) hidden from stack
+                        ;; traces as lang's Dyn's are (J2G-SPEC §5.12)
+                        (and (nm/split?) (= fname split-frames-file))
+                        (let [forms (split-frames (filter-standins* (gp/read-forms src) gs))
+                              text (str ";; j2g: " fname " with a split program's Dyn frames (arbace/jpdyn) hidden"
+                                        (when (seq gs) (str ", without the classes j2g translates: " (str/join ", " (sort gs)))) "\n"
+                                        (str/join "\n\n" (map out/form-text forms)) "\n")]
+                          (write! dst text))
+                        (seq gs)
+                        (let [forms (filter-standins* (gp/read-forms src) gs)
+                              text (str ";; j2g: " fname " without the classes j2g translates: " (str/join ", " (sort gs)) "\n"
+                                        (str/join "\n\n" (map out/form-text forms)) "\n")]
+                          (write! dst text))
+                        :else (copy-file! src dst))))
+                ;; goi's back end, hand-written Go forms as jrt's (doc/go/GOI-SPEC.md §1.3): the
+                ;; package arbace/goi, whose natives arbace.lang.GoInterp's are (S32)
+                _ (when (.isFile (io/file "go/arbace/goi.ae"))
+                    (copy-file! "go/arbace/goi.ae" (str prog-dir "/go/arbace/goi.ae"))
+                    (doseq [^java.io.File f (sort (.listFiles (io/file "go/arbace/goi")))
+                            :when (str/ends-with? (.getName f) ".ae")]
+                      (copy-file! f (str prog-dir "/go/arbace/goi/" (.getName f)))))
+                ;; ci's back end (doc/C23-SURVEY.md, CS103): the packages arbace/crt and arbace/ci (std only) and
+                ;; arbace/cinterp, whose natives arbace.lang.CInterp's are, copied as they are; si's (doc/scheme/SCHEME-SURVEY.md,
+                ;; SC61 (a), SC240): arbace/scm (std only) and arbace/scminterp, whose natives arbace.lang.SchemeInterp's are; OCaml's
+                ;; interpreter arbace/oi (std only), which goi's table lists (doc/ocaml/OCAML-SURVEY.md, OC165 (a), OC170); pyi's
+                ;; runtime arbace/py and the libm port it imports, arbace/libm (std only), which goi's table lists (PYS28 (a);
+                ;; doc/python/PYTHON-SURVEY.md, "As built: 214"); their _test files too, as goi's (arbace.build.go prints a
+                ;; package's :files alone); since queue 521 (DECISION 521-2 (b)) the C library host arbace/clib, _ctypes's
+                ;; arbace/pyctypes, the compiled worlds' arbace/clib/worlds and what they import (the world ctypestest's node
+                ;; program and its cf2g package), which goi's table lists: a package's own files, not its subpackages'
+                ;; descriptors (go/arbace/clib/sqlite.ae and the other worlds no listed package imports); since py-speed-1126
+                ;; the glue of _bz2, _lzma and _zstd (arbace/pybz2, pylzma, pyzstd), listed, with the node programs they import
+                _ (doseq [pk ["crt" "ci" "cinterp" "scm" "scminterp" "oi" "libm" "py"
+                              "clib" "clib/ctypestest" "clib/ctypestest/aot" "clib/worlds" "pyctypes"
+                              "clib/bzip2" "clib/xz" "clib/zstd" "pybz2" "pylzma" "pyzstd"]]
+                    (when (.isFile (io/file (str "go/arbace/" pk ".ae")))
+                      (copy-file! (str "go/arbace/" pk ".ae") (str prog-dir "/go/arbace/" pk ".ae"))
+                      (doseq [^java.io.File f (sort (.listFiles (io/file (str "go/arbace/" pk))))
+                              :let [n (.getName f)]
+                              :when (and (.isFile f) (str/ends-with? n ".ae")
+                                         (not (.isDirectory (io/file (str "go/arbace/" pk "/" (subs n 0 (- (count n) 3)))))))]
+                        (copy-file! f (str prog-dir "/go/arbace/" pk "/" n)))))
+                ;; queue 552: the crypto/tls pyi's _ssl imports, vendored with its dependencies (go/arbace/pytls and its
+                ;; internal packages), which goi's table lists
+                _ (when (.isFile (io/file "go/arbace/pytls.ae"))
+                    (copy-file! "go/arbace/pytls.ae" (str prog-dir "/go/arbace/pytls.ae"))
+                    (doseq [^java.io.File f (sort-by #(.getPath ^java.io.File %) (file-seq (io/file "go/arbace/pytls")))
+                            :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))]
+                      (copy-file! f (str prog-dir "/" (.getPath f)))))
+                ;; the package arbace, Go forms' API to Arbace (GOI-SPEC.md §7.3, GR5), which goi
+                ;; imports and the table lists
+                _ (when (.isFile (io/file "go/arbace.ae"))
+                    (copy-file! "go/arbace.ae" (str prog-dir "/go/arbace.ae"))
+                    (copy-file! "go/arbace/api.ae" (str prog-dir "/go/arbace/api.ae"))
+                    ;; its std support, weak's and unique's runtime hooks for goi (GOI-SPEC.md, "Since v1: weak and unique")
+                    (copy-file! "go/arbace/std.ae" (str prog-dir "/go/arbace/std.ae")))
+                ;; repr/go's native reader's packages, which the table lists (GP7,
+                ;; doc/go/GO-PARSER-SURVEY.md): the dumper, gc's syntax errors' driver and the
+                ;; renamed copy of gc's syntax it imports, under go/arbace/repr/
+                _ (doseq [^java.io.File f (sort-by #(.getPath ^java.io.File %) (file-seq (io/file "go/arbace/repr")))
+                          :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))]
+                    (copy-file! f (str prog-dir "/" (.getPath f))))
+                ;; goi's table (--gotable DIR: bin/goi table's output), its files as they are
+                _ (when-let [gt (:gotable opts)]
+                    (copy-file! (io/file gt "go/arbace/gotable.ae") (str prog-dir "/go/arbace/gotable.ae"))
+                    (doseq [^java.io.File f (sort (.listFiles (io/file gt "go/arbace/gotable")))
+                            :when (.isFile f)]
+                      (copy-file! f (str prog-dir "/go/arbace/gotable/" (.getName f)))))
+                _ (lap :hand-written)
+                ;; data files jrt embeds or copies (none expected besides forms)
+                gen-jrt (sort (for [[pkg _ stem] written :when (= pkg :jrt)] stem))
+                gen-lang (sort (for [[pkg _ stem] written :when (= pkg :lang)] stem))
+                ;; the generated files, as written in gen-dir
+                _ (doseq [[pkg _ stem text] written
+                          :let [rel (str "/go/arbace/" (nm/pkg-name pkg) "/" stem ".ae")]]
+                    (if text
+                      (write! (str prog-dir rel) text)
+                      (copy-file! (str gen-dir rel) (str prog-dir rel))))
+                hw-stems (map #(subs % 0 (- (count %) 3)) hw-files)
+                go-names (fn [stems] (vec (sort (map #(str % ".go") stems))))
+                jrt-stems (concat (remove #(str/ends-with? % "_test") hw-stems) gen-jrt)
+                jrt-tests (filter #(str/ends-with? % "_test") hw-stems)]
+            (write! (str prog-dir "/go/arbace/jrt.ae")
+                    (str ";; Generated by j2g: jrt's hand-written files and j2g's translation (J2G-SPEC §4.3).\n"
+                         (out/form-text '(ns go.arbace.jrt (:require [arbace.go :as go]))) "\n\n"
+                         (out/form-text (apply list 'go/package 'jrt :path "arbace/jrt" :files (go-names jrt-stems)
+                                               (when (seq jrt-tests) [:test-files (go-names jrt-tests)]))) "\n\n"
+                         (str/join "\n" (for [s (sort (concat jrt-stems jrt-tests))] (out/form-text (list 'load (str "jrt/" s)))))
+                         "\n"))
+            (doseq [pkg (rest pkgs)
+                    :let [stems (sort (for [[p _ stem] written :when (= p pkg)] stem))
+                          pn (nm/pkg-name pkg)]
+                    :when (seq stems)]
+              (write! (str prog-dir "/go/arbace/" pn ".ae")
+                      (str ";; Generated by j2g (J2G-SPEC §4.2): the package " (nm/pkg-path pkg) ".\n"
+                           (out/form-text (list 'ns (symbol (nm/pkg-ns pkg)) '(:require [arbace.go :as go]))) "\n\n"
+                           (out/form-text (list 'go/package (symbol pn) :path (nm/pkg-path pkg) :files (go-names stems))) "\n\n"
+                           (str/join "\n" (for [s stems] (out/form-text (list 'load (str pn "/" s)))))
+                           "\n")))
+            (write! (str prog-dir "/program.edn") "{:module \"arbace\" :go \"1.27\"}\n")
+            (when (:program opts)
+              ;; the generic signatures of the world, for the Java forms' analysis
+              ;; (doc/go/CLASSFORMS-REPL.md)
+              ;; the embedded namespaces, for bin/arbace-go's image (a source with a line
+              ;; that begins (ns), as named by its path)
+              (write! (str prog-dir "/namespaces.txt")
+                      (str/join (for [[p text] (sort (:embedded opts))
+                                      :when (and (str/starts-with? p "arbace/") (str/ends-with? p ".ae") (re-find #"(?m)^\(ns( |$)" text))]
+                                  (str (-> (subs p 0 (- (count p) 3)) (str/replace "/" ".") (str/replace "_" "-")) "\n"))))
+              (let [res-dir (str prog-dir "/go/arbace/cmd/arbace/res")
+                    written (write-resources!
+                              res-dir
+                              (concat
+                                (for [[p text] (cond-> (:embedded opts)
+                                                 (dyncf/enabled?) (assoc "arbace/classes/generics.edn" (dyncf/generics-text T)))]
+                                  [p #(.getBytes ^String text "UTF-8")])
+                                (for [[p f] (:embedded-data opts)]
+                                  ;; a file's bytes, or bytes generated (embed/generated)
+                                  [p #(if (bytes? f) f (java.nio.file.Files/readAllBytes (.toPath (io/file f))))])))
+                    _ (lap :resources)]
+                (write! (str prog-dir "/go/arbace/cmd/arbace.ae")
+                        (str ";; Generated by j2g --program (J2G-SPEC §10.6): the program's main package.\n"
+                             (str/join "\n" (map out/form-text (program-package-forms (sort written))))
+                             "\n")))
+              ;; the sources are data to repr/go, not forms
+              (write! (str prog-dir "/go/arbace/cmd/arbace/res/.build-go-data")
+                      "The main package's embedded sources (j2g --program): data, not Go forms.\n")
+              (write! (str prog-dir "/go/arbace/cmd/arbace/main.ae")
+                      (str ";; Generated by j2g --program (J2G-SPEC §10.6).\n(in-ns 'go.arbace.cmd.arbace)\n\n"
+                           (str/join "\n\n" (map out/form-text (program-main-forms (some? (:gotable opts)) (:entry opts) (:entry-args opts) (:properties opts)
+                                                                                (:manifest-packages opts)))) "\n"))
+              ;; the image of prepared namespaces (EXEC-NOTES.md): its encoding (hand-written
+              ;; forms of the main package), the program's types, and an empty image, which
+              ;; bin/arbace-go --build replaces
+              (copy-file! (io/file root-dir embed/image-forms) (str prog-dir "/go/arbace/cmd/arbace/image.ae"))
+              ;; the REPL under rlwrap (EXEC-NOTES.md): hand-written forms of the main package
+              (doseq [f embed/rlwrap-forms]
+                (copy-file! (io/file root-dir f) (str prog-dir "/go/arbace/cmd/arbace/" (.getName (io/file f)))))
+              (write! (str prog-dir "/go/arbace/cmd/arbace/image_types.ae")
+                      (str ";; Generated by j2g --program: the program's struct types, by name (EXEC-NOTES.md).\n"
+                           "(in-ns 'go.arbace.cmd.arbace)\n\n"
+                           (str/join "\n\n" (map out/form-text (embed/image-type-forms prog-dir (sort (map name @nm/program-pkgs))))) "\n"))
+              (write! (str prog-dir "/go/arbace/cmd/arbace/image.bin") "")
+              (lap :image-types))
+            (doseq [mdir (:mains opts)]
+              (doseq [^java.io.File f (file-seq (io/file mdir))
+                      :when (.isFile f)
+                      :let [rel (str (.relativize (.toPath (.getCanonicalFile (io/file mdir))) (.toPath (.getCanonicalFile f))))]]
+                (copy-file! f (str prog-dir "/" rel))))
+            ;; the caller's additions to the program root, once it is complete
+            (when-let [after (:after opts)]
+              (after {:prog-dir prog-dir :T T :res res :world world}))
+            (let [report (report-of {:load t-load :reach t-reach :translate t-trans :write (secs t3)
+                                     :steps (do (lap :files) @steps)})]
+              ;; the text printed beside the writing, its times put in
+              (write! (str (:out opts) "/report.edn")
+                      (str/replace @report-text (str ::times) (pr-str (:times report))))
+              (println (str "j2g: steps (s): " (str/join ", " (for [[k v] @steps] (str (name k) " " v)))
+                            " (" (m/jobs) " jobs)"))
+              (mem! "end")
+              (println (str "j2g: translated in " t-trans " s, written in " (secs t3) " s: "
+                            (count written) " files; program root " prog-dir))
+              (println (str "j2g: " (reduce + (map count (vals races))) " candidate two-word race fields in "
+                            (count races) " classes (report.edn :race-candidates); "
+                            (count collisions) " name collisions, " (count pp-overrides) " package-private overrides"))
+              report)))))))))
+
+(def id-floor
+  "Where the runtime's id counter (RT/nextID, gensym's) stands when j2g's run starts. The
+  analyzer and the translator name temporaries by it (arr_100417), so j2g first advances it to
+  this fixed value: its output then depends on its inputs, not on how much code the running
+  Arbace compiled before (j2g's own namespaces load from source, and on the Go executable in
+  other amounts than on the JVM). A round value well above what loading j2g takes
+  (doc/STANDALONE-NOTES.md, SA13)."
+  100000)
+
+(defn- advance-ids!
+  "Advances the runtime's id counter to id-floor (an error when it is past it already)."
+  []
+  (let [v (arbace.lang.RT/nextID)]
+    (when (>= v (dec id-floor))
+      (throw (ex-info (str "j2g: the runtime's id counter (" v ") is at j2g's id-floor (" id-floor
+                           ") already: raise it (j2g's output then names its temporaries afresh)") {})))
+    (loop [x v] (when (< x (dec id-floor)) (recur (arbace.lang.RT/nextID))))))
+
+(defn run
+  "j2g's run (bin/j2g's options as parse-args gives them). The classes outside the forms come
+  from the edge (--edge, default jdk/edge.edn: doc/STANDALONE-NOTES.md, S2), without the JVM's
+  reflection or ASM; --record-edge FILE: from the JVM's reflection, writing the edge of what
+  this run asked into FILE; --jvm-reflection: from the JVM's reflection (the edge unused)."
+  [opts]
+  (advance-ids!)
+  (binding [m/*run* true   ; conveyed by the futures: bin/j2g-edge trace's mark (GTS113 (b))
+            ;; compiled code's VarHandles are J2G-SPEC §8.5's constant handles, not the interpreter's run-time ones: in every
+            ;; branch (train 8: bound in the edge's branch alone, --record-edge on the frozen JVM analyzed ByteArrayAccess,
+            ;; SHA3 and LayoutPath with run-time VarHandles once jdk/forms held jdk.internal.jrt.VarHandles, and failed)
+            a/*runtime-varhandles* false]
+   (cond
+    (:record-edge opts)
+    (let [env-rec (atom {})
+          j2g-rec (atom {})
+          report (binding [env/*recorded* env-rec edge/*recording* j2g-rec]
+                   (run* opts))]
+      (edge/write-edge! (:record-edge opts) (edge/recorded-edge @env-rec @j2g-rec))
+      (println (str "j2g: the edge of this run in " (:record-edge opts) ": " (count @env-rec) " classes"))
+      report)
+
+    (:jvm-reflection opts)
+    (run* opts)
+
+    :else
+    (let [t0 (now)
+          fs (or (seq (:edges opts)) [default-edge])
+          _ (doseq [f fs]
+              (when-not (.isFile (io/file f))
+                (throw (ex-info (str "j2g: no edge " f " (bin/j2g-edge update, or --jvm-reflection)") {}))))
+          e (apply edge/read-edge fs)]
+      (println (str "j2g: the edge " (str/join " + " fs) ": " (count (:classes e)) " classes, read in " (secs t0) " s"))
+      (let [d (if-let [srcs (seq (:outside opts))]
+                (do (println (str "j2g: declarations outside the world from " (count srcs) " sources"
+                                  " (the platform's modules, java.base's API for what the world and the edge lack,"
+                                  " then the class path's)"))
+                    (outside/declared (:classes e) (vec srcs)))
+                (:classes e))]
+      (let [asked (java.util.concurrent.ConcurrentHashMap.)
+            j2g-asked (atom {})
+            report (binding [env/*declared* d
+                             ;; A8c: the world's variants completed from the platform (java.awt.Color's Paint and members)
+                             a/*completion* (when (seq (:outside opts)) (outside/completion d))
+                             edge/*edge* e
+                             ;; what the run asks of the edge (edge-asked.edn)
+                             env/*asked* asked
+                             edge/*asked* j2g-asked
+                             ;; no Java forms sources from the class path (§9.2), as on the Go build
+                             a/*source-lookup* false]
+                     (run* opts))]
+        (when (:out opts)
+          (write! (str (:out opts) "/edge-asked.edn") (edge/asked-text asked @j2g-asked)))
+        report))))))
+
+(defn -main [& args]
+  (let [opts (parse-args args)
+        report (run opts)]
+    (shutdown-agents)
+    (System/exit (if (seq (:errors report)) 1 0))))

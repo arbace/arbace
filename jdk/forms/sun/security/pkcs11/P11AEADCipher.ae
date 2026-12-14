@@ -1,0 +1,632 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11AEADCipher.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.io ByteArrayOutputStream)
+        '(java.nio ByteBuffer)
+        '(java.security AlgorithmParameters
+                        GeneralSecurityException
+                        InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        Key
+                        NoSuchAlgorithmException
+                        ProviderException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec InvalidParameterSpecException)
+        '(java.util Arrays Locale)
+        '(javax.crypto AEADBadTagException
+                       BadPaddingException
+                       Cipher
+                       CipherSpi
+                       IllegalBlockSizeException
+                       NoSuchPaddingException
+                       ShortBufferException)
+        '(javax.crypto.spec GCMParameterSpec IvParameterSpec)
+        '(jdk.internal.access JavaNioAccess SharedSecrets)
+        '(sun.nio.ch DirectBuffer)
+        '(sun.security.jca JCAUtil)
+        '(sun.security.pkcs11.wrapper CK_GCM_PARAMS
+                                      CK_MECHANISM
+                                      CK_SALSA20_CHACHA20_POLY1305_PARAMS
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV))
+
+(defclass ^:final P11AEADCipher
+  :extends CipherSpi
+
+  (field ^:private ^:static ^:final ^JavaNioAccess NIO_ACCESS (SharedSecrets/getJavaNioAccess))
+
+  (defclass ^:private ^:enum Transformation
+    (constants
+      (AES_GCM ["AES" "GCM" "NOPADDING" 16 16])
+      (CHACHA20_POLY1305 ["CHACHA20" "NONE" "NOPADDING" 12 16]))
+
+    (field ^:final ^String keyAlgo)
+
+    (field ^:final ^String mode)
+
+    (field ^:final ^String padding)
+
+    (field ^:final ^int defIvLen)
+
+    (field ^:final ^int defTagLen)
+
+    (constructor [this ^String keyAlgo ^String mode ^String padding ^int defIvLen ^int defTagLen]
+      (set! (.-keyAlgo this) keyAlgo)
+      (set! (.-mode this) mode)
+      (set! (.-padding this) padding)
+      (set! (.-defIvLen this) defIvLen)
+      (set! (.-defTagLen this) defTagLen)))
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^long mechanism)
+
+  (field ^:private ^:final ^Transformation type)
+
+  (field ^:private ^:final ^int fixedKeySize)
+
+  (field ^:private ^Session session nil)
+
+  (field ^:private ^P11Key p11Key nil)
+
+  (field ^:private ^boolean initialized false)
+
+  (field ^:private ^boolean encrypt true)
+
+  (field ^:private ^byte/1 iv nil)
+
+  (field ^:private ^int tagLen -1)
+
+  (field ^:private ^SecureRandom random (JCAUtil/getSecureRandom))
+
+  (field ^:private ^:final ^ByteArrayOutputStream dataBuffer (ByteArrayOutputStream.))
+
+  (field ^:private ^:final ^ByteArrayOutputStream aadBuffer (ByteArrayOutputStream.))
+
+  (field ^:private ^boolean updateCalled false)
+
+  (field ^:private ^boolean requireReinit false)
+
+  (field ^:private ^P11Key lastEncKey nil)
+
+  (field ^:private ^byte/1 lastEncIv nil)
+
+  (constructor :throws [PKCS11Exception NoSuchAlgorithmException] [this ^Token token
+                                                                   ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-mechanism this) mechanism)
+    (let [algoParts (.split algorithm "/")]
+      (cond
+        (.startsWith (aget algoParts 0) "AES")
+          (do
+            (when-not (== (alength algoParts) 3)
+              (throw (AssertionError. (java-str "Invalid Transformation format: " algorithm))))
+            (let [index (.indexOf (aget algoParts 0) \_)]
+              (if (not (== index -1))
+                  (set! fixedKeySize
+                        (bit-shift-right-int
+                          (Integer/parseInt
+                            (.substring (aget algoParts 0) (unchecked-add-int index 1)))
+                          3))
+                  (set! fixedKeySize -1))
+              (set! (.-type this) Transformation/AES_GCM)
+              (.engineSetMode this (aget algoParts 1))
+              (try
+                (.engineSetPadding this (aget algoParts 2))
+                (catch NoSuchPaddingException e (throw (NoSuchAlgorithmException. e))))))
+        (.equals (aget algoParts 0) "ChaCha20-Poly1305")
+          (do
+            (set! fixedKeySize 32)
+            (set! (.-type this) Transformation/CHACHA20_POLY1305)
+            (if (> (alength algoParts) 3)
+                (throw (AssertionError. (java-str "Invalid Transformation format: " algorithm)))
+                (do
+                  (when (> (alength algoParts) 1) (.engineSetMode this (aget algoParts 1)))
+                  (try
+                    (when (> (alength algoParts) 2) (.engineSetPadding this (aget algoParts 2)))
+                    (catch NoSuchPaddingException e (throw (NoSuchAlgorithmException.)))))))
+        :else (throw (AssertionError. (java-str "Unsupported transformation " algorithm))))))
+
+  (method ^:protected engineSetMode :throws [NoSuchAlgorithmException] ^void [this ^String mode]
+    (when-not (.equals (.toUpperCase mode Locale/ENGLISH) (.-mode type))
+      (throw (NoSuchAlgorithmException. (java-str "Unsupported mode " mode)))))
+
+  (method ^:protected engineSetPadding :throws [NoSuchPaddingException] ^void [this ^String padding]
+    (when-not (.equals (.toUpperCase padding Locale/ENGLISH) (.-padding type))
+      (throw (NoSuchPaddingException. (java-str "Unsupported padding " padding)))))
+
+  (method ^:protected engineGetBlockSize ^int [this]
+    (switch type
+      AES_GCM 16
+      CHACHA20_POLY1305 0
+      (throw (AssertionError. (java-str "Unsupported type " type)))))
+
+  (method ^:protected engineGetOutputSize ^int [this ^int inputLen]
+    (.doFinalLength this inputLen))
+
+  (method ^:protected engineGetIV ^byte/1 [this]
+    (when (some? iv) (.clone iv)))
+
+  (method ^:protected engineGetParameters ^AlgorithmParameters [this]
+    (let [^:mutable ^String apAlgo nil
+          ^:mutable ^AlgorithmParameterSpec spec nil]
+      (switch type
+        AES_GCM
+          (do
+            (set! apAlgo "GCM")
+            (when (and (and encrypt (nil? iv)) (== tagLen -1))
+              (set! iv (new byte/1 (.-defIvLen type)))
+              (set! tagLen (.-defTagLen type))
+              (.nextBytes random iv))
+            (when (some? iv) (set! spec (GCMParameterSpec. (bit-shift-left-int tagLen 3) iv))))
+        CHACHA20_POLY1305
+          (do
+            (when (and encrypt (nil? iv))
+              (set! iv (new byte/1 (.-defIvLen type)))
+              (.nextBytes random iv))
+            (set! apAlgo "ChaCha20-Poly1305")
+            (when (some? iv) (set! spec (IvParameterSpec. iv))))
+        (throw (AssertionError. (java-str "Unsupported type " type))))
+      (when (some? spec)
+        (try
+          (let [params (AlgorithmParameters/getInstance apAlgo)]
+            (.init params spec)
+            (return params))
+          (catch GeneralSecurityException e
+            (throw (ProviderException. "Could not encode parameters" e)))))
+      nil))
+
+  (method ^:protected engineInit :throws [InvalidKeyException] ^void [this ^int opmode ^Key key
+                                                                      ^SecureRandom sr]
+    (when (== opmode Cipher/DECRYPT_MODE)
+      (throw (InvalidKeyException. "Parameters required for decryption")))
+    (set! updateCalled false)
+    (try
+      (.implInit this opmode key nil -1 sr)
+      (catch InvalidAlgorithmParameterException e (throw (InvalidKeyException. "init() failed" e)))))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^int opmode
+                                                                                                         ^Key key
+                                                                                                         ^AlgorithmParameterSpec params
+                                                                                                         ^SecureRandom sr]
+    (when (and (== opmode Cipher/DECRYPT_MODE) (nil? params))
+      (throw (InvalidAlgorithmParameterException. "Parameters required for decryption")))
+    (set! updateCalled false)
+    (let [^:mutable ^byte/1 ivValue nil
+          ^:mutable ^int tagLen -1]
+      (switch type
+        AES_GCM
+          (when (some? params)
+            (when-not (instance? GCMParameterSpec params)
+              (throw (InvalidAlgorithmParameterException. "Only GCMParameterSpec is supported")))
+            (set! ivValue (.getIV (cast GCMParameterSpec params)))
+            (set! tagLen (bit-shift-right-int (.getTLen (cast GCMParameterSpec params)) 3)))
+        CHACHA20_POLY1305
+          (when (some? params)
+            (when-not (instance? IvParameterSpec params)
+              (throw (InvalidAlgorithmParameterException. "Only IvParameterSpec is supported")))
+            (set! ivValue (.getIV (cast IvParameterSpec params)))
+            (set! tagLen (.-defTagLen type)))
+        (throw (AssertionError. (java-str "Unsupported type " type))))
+      (.implInit this opmode key ivValue tagLen sr)))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^int opmode
+                                                                                                         ^Key key
+                                                                                                         ^AlgorithmParameters params
+                                                                                                         ^SecureRandom sr]
+    (when (and (== opmode Cipher/DECRYPT_MODE) (nil? params))
+      (throw (InvalidAlgorithmParameterException. "Parameters required for decryption")))
+    (set! updateCalled false)
+    (try
+      (let [^:mutable ^AlgorithmParameterSpec paramSpec nil]
+        (when (some? params)
+          (set! paramSpec
+                (switch type
+                  AES_GCM (.getParameterSpec params GCMParameterSpec)
+                  CHACHA20_POLY1305 (.getParameterSpec params IvParameterSpec)
+                  (throw (MatchException. nil nil)))))
+        (.engineInit this opmode key paramSpec sr))
+      (catch InvalidParameterSpecException ex (throw (InvalidAlgorithmParameterException. ex)))))
+
+  (method ^:private implInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                     ^int opmode
+                                                                                                     ^Key key
+                                                                                                     ^:mutable ^byte/1 iv
+                                                                                                     ^:mutable ^int tagLen
+                                                                                                     ^SecureRandom sr]
+    (.reset this true)
+    (when (and (not (== fixedKeySize -1))
+               (not (== (if (instance? P11Key key)
+                            (bit-shift-right-int (.length (cast P11Key key)) 3)
+                            (alength (.getEncoded key)))
+                        fixedKeySize)))
+      (throw (InvalidKeyException. "Key size is invalid")))
+    (let [newKey (P11SecretKeyFactory/convertKey token key (.-keyAlgo type))]
+      (switch opmode
+        Cipher/ENCRYPT_MODE
+          (do
+            (set! encrypt true)
+            (set! requireReinit (and (Arrays/equals iv lastEncIv) (identical? newKey lastEncKey)))
+            (when requireReinit
+              (throw (InvalidAlgorithmParameterException. "Cannot reuse the same key and iv pair"))))
+        Cipher/DECRYPT_MODE (do (set! encrypt false) (set! requireReinit false))
+        (Cipher/WRAP_MODE Cipher/UNWRAP_MODE)
+          (throw (UnsupportedOperationException. (java-str "Unsupported mode: " opmode)))
+        (throw (AssertionError. (java-str "Unknown mode: " opmode))))
+      (when (some? sr) (set! (.-random this) sr))
+      (when (and (nil? iv) (== tagLen -1))
+        (set! iv (new byte/1 (.-defIvLen type)))
+        (.nextBytes (.-random this) iv)
+        (set! tagLen (.-defTagLen type)))
+      (set! (.-iv this) iv)
+      (set! (.-tagLen this) tagLen)
+      (set! (.-p11Key this) newKey)
+      (try
+        (.initialize this)
+        (catch PKCS11Exception e
+          (when (.match e PKCS11Exception$RV/CKR_MECHANISM_PARAM_INVALID)
+            (throw (InvalidAlgorithmParameterException. "Bad params" e)))
+          (throw (InvalidKeyException. "Could not initialize cipher" e))))))
+
+  (method ^:private cancelOperation ^void [this]
+    (.ensureValid token)
+    (when-not (P11Util/trySessionCancel token
+                                        session
+                                        (if encrypt
+                                            PKCS11Constants/CKF_ENCRYPT
+                                            PKCS11Constants/CKF_DECRYPT))
+      (let [bufLen (.doFinalLength this 0)
+            buffer (new byte/1 bufLen)
+            in (.toByteArray dataBuffer)
+            inLen (alength in)]
+        (try
+          (if encrypt
+              (.C_Encrypt (.-p11 token) (.id session) 0 in 0 inLen 0 buffer 0 bufLen)
+              (.C_Decrypt (.-p11 token) (.id session) 0 in 0 inLen 0 buffer 0 bufLen))
+          (catch PKCS11Exception e
+            (when-not (.match e PKCS11Exception$RV/CKR_OPERATION_NOT_INITIALIZED)
+              (when encrypt (throw (ProviderException. "Cancel failed" e)))))))))
+
+  (method ^:private ensureInitialized :throws [PKCS11Exception] ^void [this]
+    (when (and initialized (> (.size aadBuffer) 0)) (.reset this true))
+    (when-not initialized (.initialize this)))
+
+  (method ^:private initialize :throws [PKCS11Exception] ^void [this]
+    (when (nil? p11Key)
+      (throw (ProviderException. "Operation cannot be performed without calling engineInit first")))
+    (when requireReinit (throw (IllegalStateException. "Must use either different key or iv")))
+    (.ensureValid token)
+    (let [^byte/1 aad (when (> (.size aadBuffer) 0) (.toByteArray aadBuffer))
+          p11KeyID (.getKeyID p11Key)]
+      (try
+        (let [^CK_MECHANISM mechWithParams (switch type
+                                             AES_GCM
+                                               (CK_MECHANISM.
+                                                 mechanism
+                                                 (CK_GCM_PARAMS.
+                                                   (bit-shift-left-int tagLen 3)
+                                                   iv
+                                                   aad))
+                                             CHACHA20_POLY1305
+                                               (CK_MECHANISM.
+                                                 mechanism
+                                                 (CK_SALSA20_CHACHA20_POLY1305_PARAMS. iv aad))
+                                             (throw (MatchException. nil nil)))]
+          (when (nil? session) (set! session (.getOpSession token)))
+          (cond
+            (identical? type Transformation/AES_GCM)
+              (let [cryptokiVersion (.getVersion (.-p11 token))
+                    useNormativeMechFirst (or (> (.-major cryptokiVersion) 2)
+                                              (and
+                                                (== (.-major cryptokiVersion) 2)
+                                                (>= (.-minor cryptokiVersion) 40)))]
+                (if encrypt
+                    (.C_GCMEncryptInitWithRetry (.-p11 token)
+                                                (.id session)
+                                                mechWithParams
+                                                p11KeyID
+                                                useNormativeMechFirst)
+                    (.C_GCMDecryptInitWithRetry (.-p11 token)
+                                                (.id session)
+                                                mechWithParams
+                                                p11KeyID
+                                                useNormativeMechFirst)))
+            encrypt (.C_EncryptInit (.-p11 token) (.id session) mechWithParams p11KeyID)
+            :else (.C_DecryptInit (.-p11 token) (.id session) mechWithParams p11KeyID)))
+        (catch PKCS11Exception e
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (throw e))
+        (finally (.reset dataBuffer) (.reset aadBuffer)))
+      (set! initialized true)))
+
+  (method ^:private doFinalLength ^int [this ^int inLen]
+    (when (< inLen 0) (throw (ProviderException. "Invalid negative input length")))
+    (let [^:mutable result (unchecked-add-int inLen (.size dataBuffer))]
+      (cond
+        encrypt (set! result (unchecked-add-int result tagLen))
+        (identical? type Transformation/CHACHA20_POLY1305)
+          (set! result (unchecked-subtract-int result tagLen)))
+      (^[int int] Math/max result 0)))
+
+  (method ^:private reset ^void [this ^boolean doCancel]
+    (when-not (not initialized)
+      (set! initialized false)
+      (try
+        (when (some? session)
+          (when (and doCancel (.-explicitCancel token)) (.cancelOperation this)))
+        (finally
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (.reset dataBuffer)))))
+
+  (method ^:protected engineUpdate ^byte/1 [this ^byte/1 in ^int inOfs ^int inLen]
+    (set! updateCalled true)
+    (let [n (.implUpdate this in inOfs inLen)] (new byte/1 0)))
+
+  (method ^:protected engineUpdate :throws [ShortBufferException] ^int [this ^byte/1 in ^int inOfs
+                                                                        ^int inLen ^byte/1 out
+                                                                        ^int outOfs]
+    (set! updateCalled true)
+    (.implUpdate this in inOfs inLen)
+    0)
+
+  (method ^:protected engineUpdate :throws [ShortBufferException] ^int [this ^ByteBuffer inBuffer
+                                                                        ^ByteBuffer outBuffer]
+    (set! updateCalled true)
+    (.implUpdate this inBuffer)
+    0)
+
+  (method ^:protected ^:synchronized engineUpdateAAD :throws [IllegalStateException] ^void [this
+                                                                                            ^byte/1 src
+                                                                                            ^int srcOfs
+                                                                                            ^int srcLen]
+    (when (or (or (nil? src) (< srcOfs 0)) (> (unchecked-add-int srcOfs srcLen) (alength src)))
+      (throw (IllegalArgumentException. "Invalid AAD")))
+    (when requireReinit
+      (throw (IllegalStateException. "Must use either different key or iv for encryption")))
+    (when (nil? p11Key) (throw (IllegalStateException. "Need to initialize Cipher first")))
+    (when updateCalled (throw (IllegalStateException. "Update has been called; no more AAD data")))
+    (.write aadBuffer src srcOfs srcLen))
+
+  (method ^:protected engineUpdateAAD :throws [IllegalStateException] ^void [this ^ByteBuffer src]
+    (when (nil? src) (throw (IllegalArgumentException. "Invalid AAD")))
+    (let [srcBytes (new byte/1 (.remaining src))]
+      (.get src srcBytes)
+      (.engineUpdateAAD this srcBytes 0 (alength srcBytes))))
+
+  (method ^:protected engineDoFinal :throws [IllegalBlockSizeException BadPaddingException] ^byte/1 [this
+                                                                                                     ^byte/1 in
+                                                                                                     ^int inOfs
+                                                                                                     ^int inLen]
+    (let [minOutLen (.doFinalLength this inLen)]
+      (try
+        (let [out (new byte/1 minOutLen)
+              n (.engineDoFinal this in inOfs inLen out 0)]
+          (P11Util/convert out 0 n))
+        (catch ShortBufferException e (throw (ProviderException. e)))
+        (finally (set! updateCalled false)))))
+
+  (method ^:protected engineDoFinal :throws [ShortBufferException
+                                             IllegalBlockSizeException
+                                             BadPaddingException] ^int [this ^byte/1 in ^int inOfs
+                                                                        ^int inLen ^byte/1 out
+                                                                        ^int outOfs]
+    (try
+      (.implDoFinal this in inOfs inLen out outOfs (unchecked-subtract-int (alength out) outOfs))
+      (finally (set! updateCalled false))))
+
+  (method ^:protected engineDoFinal :throws [ShortBufferException
+                                             IllegalBlockSizeException
+                                             BadPaddingException] ^int [this ^ByteBuffer inBuffer
+                                                                        ^ByteBuffer outBuffer]
+    (try (.implDoFinal this inBuffer outBuffer) (finally (set! updateCalled false))))
+
+  (method ^:private implUpdate ^int [this ^byte/1 in ^int inOfs ^int inLen]
+    (when (> inLen 0)
+      (set! updateCalled true)
+      (try
+        (.ensureInitialized this)
+        (catch PKCS11Exception e
+          (.reset this false)
+          (throw (ProviderException. "update() failed" e))))
+      (.write dataBuffer in inOfs inLen))
+    0)
+
+  (method ^:private implUpdate ^int [this ^ByteBuffer inBuf]
+    (let [inLen (.remaining inBuf)]
+      (when (> inLen 0)
+        (try
+          (.ensureInitialized this)
+          (catch PKCS11Exception e
+            (.reset this false)
+            (throw (ProviderException. "update() failed" e))))
+        (let [data (new byte/1 inLen)] (.get inBuf data) (.write dataBuffer data 0 (alength data))))
+      0))
+
+  (method ^:private implDoFinal :throws [ShortBufferException
+                                         IllegalBlockSizeException
+                                         BadPaddingException] ^int [this ^:mutable ^byte/1 in
+                                                                    ^:mutable ^int inOfs
+                                                                    ^:mutable ^int inLen ^byte/1 out
+                                                                    ^int outOfs ^int outLen]
+    (let [requiredOutLen (.doFinalLength this inLen)]
+      (when (< outLen requiredOutLen) (throw (ShortBufferException.)))
+      (let [^:mutable doCancel true]
+        (try
+          (.ensureInitialized this)
+          (when (> (.size dataBuffer) 0)
+            (when (and (and (and (some? in) (> inOfs 0)) (> inLen 0))
+                       (< inOfs (unchecked-subtract-int (alength in) inLen)))
+              (.write dataBuffer in inOfs inLen))
+            (set! in (.toByteArray dataBuffer))
+            (set! inOfs 0)
+            (set! inLen (alength in)))
+          (let [^:mutable ^int k 0]
+            (if encrypt
+                (do
+                  (set! k
+                        (.C_Encrypt (.-p11 token)
+                                    (.id session)
+                                    0
+                                    in
+                                    inOfs
+                                    inLen
+                                    0
+                                    out
+                                    outOfs
+                                    outLen))
+                  (set! doCancel false))
+                (do
+                  (when (== inLen 0) (return 0))
+                  (set! k
+                        (.C_Decrypt (.-p11 token)
+                                    (.id session)
+                                    0
+                                    in
+                                    inOfs
+                                    inLen
+                                    0
+                                    out
+                                    outOfs
+                                    outLen))
+                  (set! doCancel false)))
+            k)
+          (catch PKCS11Exception e
+            (set! doCancel false)
+            (.handleException this e)
+            (throw (ProviderException. "doFinal() failed" e)))
+          (finally
+            (when encrypt
+              (set! lastEncKey (.-p11Key this))
+              (set! lastEncIv (.-iv this))
+              (set! requireReinit true))
+            (.reset this doCancel))))))
+
+  (method ^:private implDoFinal :throws [ShortBufferException
+                                         IllegalBlockSizeException
+                                         BadPaddingException] ^int [this ^ByteBuffer inBuffer
+                                                                    ^ByteBuffer outBuffer]
+    (let [outLen (.remaining outBuffer)
+          ^:mutable inLen (.remaining inBuffer)
+          requiredOutLen (.doFinalLength this inLen)]
+      (when (< outLen requiredOutLen) (throw (ShortBufferException.)))
+      (let [^:mutable doCancel true]
+        (.acquireSession NIO_ACCESS inBuffer)
+        (try
+          (.acquireSession NIO_ACCESS outBuffer)
+          (try
+            (try
+              (.ensureInitialized this)
+              (let [^:mutable inAddr 0
+                    ^:mutable ^byte/1 in nil
+                    ^:mutable ^int inOfs 0]
+                (cond
+                  (> (.size dataBuffer) 0)
+                    (do
+                      (when (> inLen 0)
+                        (let [temp (new byte/1 inLen)]
+                          (.get inBuffer temp)
+                          (.write dataBuffer temp 0 (alength temp))))
+                      (set! in (.toByteArray dataBuffer))
+                      (set! inOfs 0)
+                      (set! inLen (alength in)))
+                  (instance? DirectBuffer inBuffer)
+                    (do
+                      (set! inAddr (.getBufferAddress NIO_ACCESS inBuffer))
+                      (set! inOfs (.position inBuffer)))
+                  (.hasArray inBuffer)
+                    (do
+                      (set! in (.array inBuffer))
+                      (set! inOfs (unchecked-add-int (.position inBuffer) (.arrayOffset inBuffer))))
+                  :else (do (set! in (new byte/1 inLen)) (.get inBuffer in)))
+                (let [^:mutable outAddr 0
+                      ^:mutable ^byte/1 outArray nil
+                      ^:mutable ^int outOfs 0]
+                  (cond
+                    (instance? DirectBuffer outBuffer)
+                      (do
+                        (set! outAddr (.getBufferAddress NIO_ACCESS outBuffer))
+                        (set! outOfs (.position outBuffer)))
+                    (.hasArray outBuffer)
+                      (do
+                        (set! outArray (.array outBuffer))
+                        (set! outOfs
+                              (unchecked-add-int (.position outBuffer) (.arrayOffset outBuffer))))
+                    :else (set! outArray (new byte/1 outLen)))
+                  (let [^:mutable ^int k 0]
+                    (if encrypt
+                        (do
+                          (set! k
+                                (.C_Encrypt (.-p11 token)
+                                            (.id session)
+                                            inAddr
+                                            in
+                                            inOfs
+                                            inLen
+                                            outAddr
+                                            outArray
+                                            outOfs
+                                            outLen))
+                          (set! doCancel false))
+                        (do
+                          (when (== inLen 0) (return 0))
+                          (set! k
+                                (.C_Decrypt (.-p11 token)
+                                            (.id session)
+                                            inAddr
+                                            in
+                                            inOfs
+                                            inLen
+                                            outAddr
+                                            outArray
+                                            outOfs
+                                            outLen))
+                          (set! doCancel false)))
+                    (.position inBuffer (.limit inBuffer))
+                    (.position outBuffer (unchecked-add-int (.position outBuffer) k))
+                    k)))
+              (catch PKCS11Exception e
+                (set! doCancel false)
+                (.handleException this e)
+                (throw (ProviderException. "doFinal() failed" e)))
+              (finally
+                (when encrypt
+                  (set! lastEncKey (.-p11Key this))
+                  (set! lastEncIv (.-iv this))
+                  (set! requireReinit true))
+                (.reset this doCancel)))
+            (finally (.releaseSession NIO_ACCESS outBuffer)))
+          (finally (.releaseSession NIO_ACCESS inBuffer))))))
+
+  (method ^:private handleException :throws [ShortBufferException
+                                             IllegalBlockSizeException
+                                             BadPaddingException] ^void [this ^PKCS11Exception e]
+    (cond
+      (.match e PKCS11Exception$RV/CKR_BUFFER_TOO_SMALL)
+        (throw (cast ShortBufferException (.initCause (ShortBufferException.) e)))
+      (or (.match e PKCS11Exception$RV/CKR_DATA_LEN_RANGE)
+          (.match e PKCS11Exception$RV/CKR_ENCRYPTED_DATA_LEN_RANGE))
+        (throw (cast IllegalBlockSizeException
+                     (.initCause (IllegalBlockSizeException. (.toString e)) e)))
+      (or (.match e PKCS11Exception$RV/CKR_ENCRYPTED_DATA_INVALID)
+          (.match e PKCS11Exception$RV/CKR_GENERAL_ERROR))
+        (throw (cast AEADBadTagException (.initCause (AEADBadTagException. (.toString e)) e)))))
+
+  (method ^:protected engineWrap :throws [IllegalBlockSizeException InvalidKeyException] ^byte/1 [this
+                                                                                                  ^Key key]
+    (throw (UnsupportedOperationException. "engineWrap()")))
+
+  (method ^:protected engineUnwrap :throws [InvalidKeyException NoSuchAlgorithmException] ^Key [this
+                                                                                                ^byte/1 wrappedKey
+                                                                                                ^String wrappedKeyAlgorithm
+                                                                                                ^int wrappedKeyType]
+    (throw (UnsupportedOperationException. "engineUnwrap()")))
+
+  (method ^:protected engineGetKeySize :throws [InvalidKeyException] ^int [this ^Key key]
+    (let [n (.length (P11SecretKeyFactory/convertKey token key (.-keyAlgo type)))] n)))

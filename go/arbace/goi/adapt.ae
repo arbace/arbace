@@ -1,0 +1,458 @@
+;; goi: compiled Go calling interpreted code and Arbace (GOI-SPEC.md §6.4, §7.3, §7.5; GR5): the
+;; typed adapters (a real Go func of a function type around a target: an interpreted closure or
+;; method value, an Arbace fn; the table's, one per function type it lists, else
+;; reflect.MakeFunc), the typed calls of the wrappers' methods (GC22), the bridge to Arbace
+;; (arbace.lang.GoBridge, given at initialization: goi cannot import arbace/lang, §1.3), and the
+;; package arbace's hooks (§7.3).
+(in-ns 'go.arbace.goi)
+
+(go/file "adapt.go"
+  :imports [[fmt "fmt"] [reflect "reflect"] [sort "sort"] [strings "strings"] [sync "sync"] [jrt "arbace/jrt"] [arbace "arbace"]])
+
+;; ---------------------------------------------------------------------------------------
+;; The bridge to Arbace: arbace.lang.GoBridge's methods, as j2g names them
+
+(go/type langBridge
+  "langBridge is arbace.lang.GoBridge (GoInterp.ae): what goi asks of Arbace.\n"
+  (interface
+    (Apply_O_O1_I__O1 ^{:tag (* jrt/RefArray)} [^any f ^{:tag (* jrt/RefArray)} args ^int32 nres])
+    (IsFn_O__Z ^bool [^any x])
+    (Keyword_String__O ^any [^{:tag (* jrt/String)} s])
+    (Symbol_String__O ^any [^{:tag (* jrt/String)} s])
+    (FindVar_String__O ^any [^{:tag (* jrt/String)} s])
+    (DerefOf_O__O ^any [^any x])
+    (LongOf_O__J ^int64 [^any x])
+    (DoubleOf_O__D ^float64 [^any x])
+    (Truth_O__Z ^bool [^any x])
+    (SeqOf_O__O ^any [^any x])
+    (FirstOf_O__O ^any [^any x])
+    (NextOf_O__O ^any [^any x])
+    (InvokeMethod_O_String_O1__O ^any [^any obj ^{:tag (* jrt/String)} name ^{:tag (* jrt/RefArray)} args])
+    (FromGo_O__O ^any [^any x])
+    (ReifyOf_O__O1 ^{:tag (* jrt/RefArray)} [^any x])))
+
+(go/var ^{:tag langBridge :doc "bridge is Arbace's GoBridge, set by GoInterp's initialization (init0).\n"} bridge)
+
+(go/func callArbace
+  "callArbace applies Arbace's f (an IFn, a Var, a Symbol or a String naming a var) to Arbace's
+args (goi's markers finished by the bridge: GoInterp.fromGo): with nres < 0 its result as it is;
+else its nres results (nres > 1: the elements of the sequential it returns), each as goi takes
+an Arbace value (GoInterp.toGo). A GoPanic that goi made panics with its Go value again (S50),
+a GoExit is os.Exit's panic again; any other exception goes on as it is (§10.5).\n"
+  ^{:tag (slice any)} [^any f ^{:tag (slice any)} args ^int nres]
+  (when (== bridge nil)
+    (panic (jrt/IllegalStateException_New_String (jrt/Str "goi: Arbace is not initialized"))))
+  (let [r (.Apply_O_O1_I__O1 bridge f (objects args) (conv int32 nres))
+        a (.-A r)]
+    (switch (argInt (aget a 0))
+      (case [1] (panic (aget a 1)))
+      (case [2] (panic (lit exitPanic (conv int (argInt (aget a 1)))))))
+    (subslice a 1)))
+
+(go/func isArbaceFn "isArbaceFn says whether x is an Arbace fn (an IFn that is not a Go func).\n" ^bool [^any x]
+  (when (or (== x nil) (== bridge nil))
+    (return false))
+  (let [(values _ ok) (assert jrt/Object_I x)]
+    (and ok (.IsFn_O__Z bridge x))))
+
+;; ---------------------------------------------------------------------------------------
+;; Targets and typed adapters (§4.6, §6.4, §7.5)
+
+(go/type Target
+  "Target is what a typed adapter calls: Enter takes the frame of one call of signature sig (its
+parameters' and results' slots laid out as slotCounts lays them); RunCall runs it, Leave
+releases it.\n"
+  (interface (Enter ^{:tag (* Frame)} [^{:tag (* Type)} sig])))
+
+(go/type AdapterFunc
+  "AdapterFunc makes a typed adapter: a real Go func of one function type (sig's) calling target t.\n"
+  (func [Target (* Type)] [any]))
+
+(go/var ^{:tag sync/Map :doc "typedAdapters are the table's typed adapters by function type (reflect.Type to AdapterFunc).\n"}
+  typedAdapters)
+
+(go/func RegisterAdapter "RegisterAdapter records the table's typed adapter of function type rt.\n"
+  [^{:tag reflect/Type} rt ^AdapterFunc mk]
+  (.Store typedAdapters rt mk))
+
+(go/func adapterOf "adapterOf is the table's typed adapter of function type rt, or nil.\n" ^AdapterFunc [^{:tag reflect/Type} rt]
+  (let [(values mk ok) (.Load typedAdapters rt)]
+    (when (not ok)
+      (return nil))
+    (assert AdapterFunc mk)))
+
+(go/func takePendRec
+  "takePendRec gives frame nf, entered from compiled code, the panic of a deferred compiled call
+its thread runs (pendRec, once: only the first function entered may recover it).\n"
+  [^{:tag (* Thread)} th ^{:tag (* Frame)} nf]
+  (when (!= (.-pendRec th) nil)
+    (set! (.-rec nf) (.-pendRec th))
+    (set! (.-pendRec th) nil)))
+
+(go/method Enter "Enter is a call of the closure from compiled code: its frame at the thread's next depth, its cells in place.\n"
+  ^{:tag (* Frame)} [^{:tag (* Closure)} c ^{:tag (* Type)} sig]
+  (let [th (CurrentThread)
+        m (.save th)
+        code (.Code (.-F c))
+        nf (.enter th code (.-F c))]
+    (copy (.-C nf) (.-Cells c))
+    (takePendRec th nf)
+    (set! (.-saved nf) m)
+    (set! (.-sig nf) sig)
+    (set! (.-ifn nf) nil)
+    nf))
+
+(go/method Enter "Enter is a call of the interpreted method value from compiled code: its frame, the receiver in its slot.\n"
+  ^{:tag (* Frame)} [^{:tag (* Bound)} b ^{:tag (* Type)} sig]
+  (let [th (CurrentThread)
+        m (.save th)
+        fn (.-Fn (.-M b))
+        code (.Code fn)
+        nf (.enter th code fn)]
+    (.setRecvOf b nf)
+    (takePendRec th nf)
+    (set! (.-saved nf) m)
+    (set! (.-sig nf) sig)
+    (set! (.-ifn nf) nil)
+    nf))
+
+(go/func RunCall "RunCall runs the call of frame fr (an adapter's, Enter's).\n" [^{:tag (* Frame)} fr]
+  (when (!= (.-ifn fr) nil)
+    (.run (.-ifn fr) fr)
+    (return))
+  (run (.Code (.-Fn fr)) fr))
+
+(go/func Leave "Leave releases frame fr after its call: the thread's state restored.\n" [^{:tag (* Frame)} fr]
+  (when (== (.-ifn fr) nil)
+    (.restore (.-Th fr) (.-saved fr))))
+
+(go/func SetArgR "SetArgR writes Go value v (Go memory's) of parameter i into R slot s of fr, as a frame holds it.\n"
+  [^{:tag (* Frame)} fr ^int i ^int32 s ^any v]
+  (aset (.-R fr) s (fromMem (aget (.-Ins (.-sig fr)) i) v)))
+
+(go/func ResR "ResR is R slot s of fr, result i, as Go memory holds it.\n" ^any [^{:tag (* Frame)} fr ^int i ^int32 s]
+  (toMem (aget (.-Outs (.-sig fr)) i) (aget (.-R fr) s)))
+
+(go/func callTargetValues
+  "callTargetValues calls target t of signature sig with reflect.Values (reflect.MakeFunc's
+adapter, without a typed one): its results.\n"
+  ^{:tag (slice reflect/Value)} [^Target t ^{:tag (* Type)} sig ^{:tag (slice reflect/Value)} in]
+  (let [fr (.Enter t sig)
+        (values _ ps rs) (slotCounts sig)]
+    (range [i v in]
+      (let [pt (aget (.-Ins sig) i)]
+        (when (and (.-Variadic sig) (== i (- (len (.-Ins sig)) 1)))
+          (set! pt (descOfRT (.Type v))))
+        (setSlotValue fr (.-K pt) (aget ps i) pt v)))
+    (RunCall fr)
+    (let [out (make (slice reflect/Value) (len rs))]
+      (range [i s rs]
+        (aset out i (slotValue fr (aget (.-Outs sig) i) s)))
+      (Leave fr)
+      out)))
+
+(go/func adaptTarget
+  "adaptTarget is target t as a real Go func of signature sig: the table's typed adapter of its
+type, else reflect.MakeFunc.\n"
+  ^any [^Target t ^{:tag (* Type)} sig]
+  (let [rt (.rt sig)
+        mk (adapterOf rt)]
+    (when (!= mk nil)
+      (return (mk t sig)))
+    (.Interface (reflect/MakeFunc rt (fn ^{:tag (slice reflect/Value)} [^{:tag (slice reflect/Value)} in]
+                                       (callTargetValues t sig in))))))
+
+;; ---------------------------------------------------------------------------------------
+;; Arbace fns as Go funcs (§7.5)
+
+(go/type ifnTarget
+  "ifnTarget is an Arbace fn F called as a Go func of signature sig: its frame's slots (n, the
+parameters' ps and results' rs) hold the arguments and results, converted at the call (§5.6).\n"
+  (struct ^any F ^{:tag (* Type)} sig ^{:tag (array 4 int32)} n ^{:tag (slice int32)} ps ^{:tag (slice int32)} rs))
+
+(go/method Enter ^{:tag (* Frame)} [^{:tag (* ifnTarget)} t ^{:tag (* Type)} sig]
+  (addr (lit Frame :I (make (slice int64) (aget (.-n t) 0)) :F (make (slice float64) (aget (.-n t) 1))
+             :S (make (slice string) (aget (.-n t) 2)) :R (make (slice any) (aget (.-n t) 3))
+             :sig (.-sig t) :ifn t)))
+
+(go/method run
+  "run calls the Arbace fn with the frame's arguments converted to Arbace (a variadic
+parameter's elements as arguments of their own), its results converted back by the result
+types.\n"
+  [^{:tag (* ifnTarget)} t ^{:tag (* Frame)} fr]
+  (let [sig (.-sig t)
+        ins (.-Ins sig)
+        args (make (slice any) 0 (len ins))]
+    (range [i pt ins]
+      (let [v (slotValue fr pt (aget (.-ps t) i))]
+        (if (and (.-Variadic sig) (== i (- (len ins) 1)))
+          (for [j 0] (< j (.Len v)) (inc! j)
+            (set! args (append args (ToArbace (.Index v j)))))
+          (set! args (append args (ToArbace v))))))
+    (let [outs (.-Outs sig)
+          res (callArbace (.-F t) args (len outs))]
+      (range [i ot outs]
+        (setSlotValue fr (.-K ot) (aget (.-rs t) i) ot
+                      (FromArbace (aget res i) (.mem ot) (fmt/Sprintf "result %d of the Arbace fn given as a %s" (+ i 1) (typeName sig))))))))
+
+(go/func sigOf "sigOf is the descriptor of compiled function type rt with its parameters' and results' descriptors.\n"
+  ^{:tag (* Type)} [^{:tag reflect/Type} rt]
+  (let [ins (make (slice (* Type)) (.NumIn rt))
+        outs (make (slice (* Type)) (.NumOut rt))]
+    (for [i 0] (< i (.NumIn rt)) (inc! i) (aset ins i (descOfRT (.In rt i))))
+    (for [i 0] (< i (.NumOut rt)) (inc! i) (aset outs i (descOfRT (.Out rt i))))
+    (TFunc ins outs (.IsVariadic rt))))
+
+(go/func adaptArbaceFn "adaptArbaceFn is Arbace fn f as a Go func of function type rt (§7.5).\n"
+  ^{:tag reflect/Value} [^any f ^{:tag reflect/Type} rt]
+  (let [sig (sigOf rt)
+        (values n ps rs) (slotCounts sig)
+        t (addr (lit ifnTarget :F f :sig sig :n n :ps ps :rs rs))
+        g (adaptTarget t sig)
+        v (reflect/ValueOf g)]
+    (when (!= (.Type v) rt)
+      (return (.Convert v rt)))
+    v))
+
+;; ---------------------------------------------------------------------------------------
+;; The package arbace (§7.3): Go forms calling Arbace
+
+(go/type apiHooks "apiHooks is arbace.Hooks: the package arbace's calls into Arbace.\n" (struct))
+
+(go/func arbaceArgs "arbaceArgs are Go values as Arbace takes them, each by its dynamic type (§5.6).\n"
+  ^{:tag (slice any)} [^{:tag (slice any)} args]
+  (let [out (make (slice any) (len args))]
+    (range [i a args]
+      (aset out i (ContentToArbace a)))
+    out))
+
+(go/method Call ^any [^apiHooks h ^any f ^{:tag (slice any)} args]
+  (aget (callArbace (ContentToArbace f) (arbaceArgs args) -1) 0))
+
+(go/method Invoke ^any [^apiHooks h ^any obj ^string name ^{:tag (slice any)} args]
+  (let [as (arbaceArgs args)]
+    (range [i a as]
+      (aset as i (.FromGo_O__O bridge a)))
+    (.InvokeMethod_O_String_O1__O bridge (.FromGo_O__O bridge (ContentToArbace obj)) (jrt/Str name) (objects as))))
+
+(go/func arb "arb is Go value x as Arbace holds it (by its dynamic type, §5.6), its markers finished.\n"
+  ^any [^any x]
+  (.FromGo_O__O bridge (ContentToArbace x)))
+
+(go/method Str ^any [^apiHooks h ^string s] (jrt/Str s))
+
+(go/method GoStr ^string [^apiHooks h ^any x]
+  (when (== x nil)
+    (return ""))
+  (let [(values s ok) (assert (* jrt/String) x)]
+    (when ok
+      (return (.String s))))
+  (let [(values s ok) (assert string x)]
+    (when ok
+      (return s)))
+  (.String (jrt/ToString x)))
+
+(go/method Kw ^any [^apiHooks h ^string name] (.Keyword_String__O bridge (jrt/Str name)))
+(go/method Sym ^any [^apiHooks h ^string name] (.Symbol_String__O bridge (jrt/Str name)))
+(go/method Var ^any [^apiHooks h ^string name] (.FindVar_String__O bridge (jrt/Str name)))
+(go/method Deref ^any [^apiHooks h ^any x] (.DerefOf_O__O bridge (arb x)))
+
+(go/method Fn ^any [^apiHooks h ^{:tag (func [& (slice any)] [any])} f]
+  (.FromGo_O__O bridge (ContentToArbace f)))
+
+(go/method Long ^int64 [^apiHooks h ^any x] (.LongOf_O__J bridge (arb x)))
+
+(go/method Float64 ^float64 [^apiHooks h ^any x] (.DoubleOf_O__D bridge (arb x)))
+
+(go/method Bool ^bool [^apiHooks h ^any x]
+  (let [(values b ok) (assert bool x)]
+    (when ok
+      (return b)))
+  (.Truth_O__Z bridge (arb x)))
+
+(go/method Seq ^{:tag (func [(func [any] [bool])])} [^apiHooks h ^any coll]
+  (fn [^{:tag (func [any] [bool])} yield]
+    (let [s (.SeqOf_O__O bridge (arb coll))]
+      (while (!= s nil)
+        (when (not (yield (.FirstOf_O__O bridge s)))
+          (return))
+        (set! s (.NextOf_O__O bridge s))))))
+
+(go/func init []
+  (set! arbace/Hooks (lit apiHooks)))
+
+;; ---------------------------------------------------------------------------------------
+;; Arbace objects implementing Go interfaces: reify (G13; GOI-SPEC.md "As built: GR7b")
+;;
+;; An Arbace reify of listed Go interfaces is an arbace.lang.GoReify: goiReify gives
+;; [T f0 f1 ...], T its reify type (one per list of interfaces, ReifyType) and fi the Arbace fn
+;; of T's method i (its sorted key's), the object first. In Go, the object is the content of a
+;; proxy of T (§5.3): in an interface of a listed compiled type, that interface's wrapper; in an
+;; any, the proxy; T's methods are interpreted functions whose code calls the fns.
+
+(go/type ifaceSigs "ifaceSigs are a compiled interface's methods: their names and func types.\n"
+  (struct ^{:tag (slice string)} names ^{:tag (slice reflect/Type)} sigs))
+
+(go/var ^{:tag sync/Map :doc "ifaceMethods are the listed interfaces' methods by reflect type (ifaceSigs), the table's.\n"}
+  ifaceMethods)
+
+(go/func RegisterIfaceMethods
+  "RegisterIfaceMethods records compiled interface type rt's methods (names, func types), the
+table's: goi asks reflect for no type's methods (reflect.Type.Method would keep every exported
+method of the program, S39).\n"
+  [^{:tag reflect/Type} rt ^{:tag (slice string)} names ^{:tag (slice reflect/Type)} sigs]
+  (.Store ifaceMethods rt (lit ifaceSigs names sigs)))
+
+(go/func ifaceMethodsOf "ifaceMethodsOf is compiled interface type rt's methods, or false.\n"
+  [^{:tag reflect/Type} rt] :results [^ifaceSigs m ^bool ok]
+  (when (== rt errorType)
+    (return (lit ifaceSigs (lit (slice string) "Error") (lit (slice reflect/Type) ((inst reflect/TypeFor (func [] [string]))))) true))
+  (let [(values v found) (.Load ifaceMethods rt)]
+    (when (not found)
+      (return))
+    (return (assert ifaceSigs v) true)))
+
+(go/var ^{:tag sync/Mutex} reifyMu)
+
+(go/var ^{:tag (map string (* Type)) :doc "reifyTypes are the reify types by their interfaces' names.
+"}
+  reifyTypes (make (map string (* Type))))
+
+(go/func reifyData
+  "reifyData is the GoReify data of Arbace object x ([T f...]), or nil when x is none.
+"
+  ^{:tag (* jrt/RefArray)} [^any x]
+  (when (or (== x nil) (== bridge nil))
+    (return nil))
+  ;; Arbace's scalars and strings are never one (no call of the bridge for them)
+  (type-switch x
+    (case [(* jrt/String) (* jrt/Long) (* jrt/Double) (* jrt/Boolean) (* jrt/Character) (* jrt/Integer)]
+      (return nil)))
+  (let [(values _ ok) (assert jrt/Object_I x)]
+    (when (not ok)
+      (return nil)))
+  (.ReifyOf_O__O1 bridge x))
+
+(go/func reifyMethodCode
+  "reifyMethodCode is the code of method i (signature sig) of a reify type: it calls the
+object's fn i with the object and the arguments as Arbace takes them (§5.6), its results back
+by the result types; the receiver (the object) in the R slot after the signature's.
+"
+  ^{:tag (* Code)} [^int i ^string name ^{:tag (* Type)} sig]
+  (let [(values n ps rs) (slotCounts sig)
+        recv (aget n 3)]
+    (addr (lit Code :NI (aget n 0) :NF (aget n 1) :NS (aget n 2) :NR (+ recv 1)
+               :Body (fn ^Ctl [^{:tag (* Frame)} fr]
+                       (let [obj (reifyObj (aget (.-R fr) recv))
+                             d (reifyData obj)]
+                         (when (or (== d nil) (<= (len (.-A d)) (+ i 1)))
+                           (panic (jrt/IllegalStateException_New_String (jrt/Str (+ "goi: not an Arbace reify: the receiver of " name)))))
+                         (let [ins (.-Ins sig)
+                               args (make (slice any) 0 (+ (len ins) 1))]
+                           (set! args (append args obj))
+                           (range [j pt ins]
+                             (let [v (slotValue fr pt (aget ps j))]
+                               (if (and (.-Variadic sig) (== j (- (len ins) 1)))
+                                 (for [k 0] (< k (.Len v)) (inc! k)
+                                   (set! args (append args (ToArbace (.Index v k)))))
+                                 (set! args (append args (ToArbace v))))))
+                           (let [outs (.-Outs sig)
+                                 res (callArbace (aget (.-A d) (+ i 1)) args (len outs))]
+                             (range [j ot outs]
+                               (setSlotValue fr (.-K ot) (aget rs j) ot
+                                             (FromArbace (aget res j) (.mem ot) (fmt/Sprintf "result %d of the Arbace reify's %s" (+ j 1) name))))))
+                         0))))))
+
+(go/func ReifyType
+  "ReifyType is the reify type of compiled interfaces its (descriptors): an interpreted named type
+arbace.reify[I...] whose methods are the interfaces' (their union by name, with the same
+signature), its keys sorted; one per list. An interface goi has no wrapper for in the table is
+an error (§6.4).
+"
+  [^{:tag (slice (* Type))} its] :results [^{:tag (* Type)} t ^{:tag (slice string)} keys]
+  (let [names (make (slice string) 0 (len its))]
+    (range [_ it its]
+      (set! names (append names (.String it))))
+    (let [nm (+ "reify[" (strings/Join names ", ") "]")]
+      (.Lock reifyMu)
+      (defer (.Unlock reifyMu))
+      (let [o (aget reifyTypes nm)]
+        (when (!= o nil)
+          (let [ks (make (slice string) 0 (len (.-Methods o)))]
+            (range [k _ (.-Methods o)] (set! ks (append ks k)))
+            (sort/Strings ks)
+            (return o ks))))
+      (let [sigs (make (map string (* Type)))]
+        (range [_ it its]
+          (let [rt (.-RT it)]
+            (when (or (not (.-Compiled it)) (!= (.Kind rt) reflect/Interface))
+              (panic (jrt/IllegalArgumentException_New_String
+                       (jrt/Str (fmt/Sprintf "reify: %s is not an interface of a listed package" (.String it))))))
+            (let [(values ms ok) (ifaceMethodsOf rt)]
+              (when (not ok)
+                (panic (jrt/IllegalArgumentException_New_String
+                         (jrt/Str (fmt/Sprintf "reify: the interface %s has no wrapper in the table" (.String it))))))
+              (range [i nm (.-names ms)]
+                (let [sg (sigOf (aget (.-sigs ms) i))
+                      o (aget sigs nm)]
+                  (when (and (!= o nil) (!= o sg))
+                    (panic (jrt/IllegalArgumentException_New_String
+                             (jrt/Str (fmt/Sprintf "reify: method %s of %s has another signature in another interface" nm (.String it))))))
+                  (aset sigs nm sg))))))
+        (set! keys (make (slice string) 0 (len sigs)))
+        (range [k _ sigs] (set! keys (append keys k)))
+        (sort/Strings keys)
+        ;; a named struct holding the object (GR9a-c): its RT a runtime type of its own whose
+        ;; methods are the interfaces' (the table's stubs reach them)
+        (set! t (TNamed (+ "arbace." nm) "arbace" 0 (conv int reflect/Struct) 0 (len keys) 0))
+        (TSetUnder t reifyUnder (lit (slice string) "O") (lit (slice (* Type)) (TBasic "any")) (lit (slice string) "")
+                   (lit (slice string) "") (lit (slice bool) false))
+        (set! (.-Reify t) true)
+        (let [n (len keys)
+              fns (make (slice (* Func)) n)
+              rks (make (slice int32) n)
+              rss (make (slice int32) n)
+              rts (make (slice (* Type)) n)
+              ss (make (slice (* Type)) n)]
+          (range [i k keys]
+            (let [sg (aget sigs k)
+                  c (reifyMethodCode i k sg)
+                  f (NewFunc (+ nm "." k) "arbace" nil)]
+              (.Store (.-code f) c)
+              (aset fns i f)
+              (aset rks i (conv int32 \R))
+              (aset rss i (- (.-NR c) 1))
+              (aset rts i t)
+              (aset ss i sg)))
+          (TSetMethods t keys fns rks rss rts ss))
+        (aset reifyTypes nm t)
+        (return t keys)))))
+
+(go/var ^{:tag (* Type) :doc "reifyUnder is the reify types' underlying type: struct{O any}, O the Arbace object.\n"}
+  reifyUnder (TStruct (lit (slice string) "O") (lit (slice (* Type)) (TBasic "any")) (lit (slice string) "")
+                      (lit (slice string) "") (lit (slice bool) false)))
+
+(go/func reifyObj "reifyObj is the Arbace object of reify value v (a value of a reify type).\n" ^any [^any v]
+  @(conv (* any) (efaceData v)))
+
+(go/func reifyContent
+  "reifyContent is Arbace object x as a Go value for compiled type rt when x is an Arbace reify:
+a value of its reify type holding it (a Go interface it is stored in gets it through its runtime
+type's methods); ok false when x is none.\n"
+  [^any x ^{:tag reflect/Type} rt ^string what] :results [^any v ^bool ok]
+  (let [d (reifyData x)]
+    (when (== d nil)
+      (return nil false))
+    (let [t (assert (* Type) (aget (.-A d) 0))
+          rv (.Elem (reflect/New (.-RT t)))]
+      (.Set (.Field rv 0) (reflect/ValueOf x))
+      (when (> (.NumMethod rt) 0)
+        (let [(values ms known) (ifaceMethodsOf rt)]
+          (when (not known)
+            (panic (jrt/IllegalArgumentException_New_String
+                     (jrt/Str (fmt/Sprintf "%s: goi cannot give compiled code an Arbace reify as %s: the interface is not in the table" what (.String rt))))))
+          (range [i nm (.-names ms)]
+            (let [e (aget (.-Methods t) nm)]
+              (when (or (== e nil) (!= (.mem (.-Sig e)) (aget (.-sigs ms) i)))
+                (panic (castError what rt x)))))))
+      (return (.Interface rv) true))))

@@ -1,0 +1,1098 @@
+;; jrt: exceptions (J2G-SPEC §7.9): Throwable, the panic and catch machinery, the mapping of
+;; Go's run-time errors, stack traces.
+(in-ns 'go.arbace.jrt)
+
+(go/file "throwable.go"
+  :imports [[os "os"] [reflect "reflect"] [runtime "runtime"] [strconv "strconv"]
+            [strings "strings"] [sync "sync"]])
+
+;; ---------------------------------------------------------------------------------------
+;; Throwable (hand-written, a non-leaf class: Throwable_I, implementations Impl_..., §5.4)
+
+(go/type Throwable_I
+  "Throwable_I is java.lang.Throwable's class interface: every Java exception, the value of
+every panic jrt throws or catches.\n"
+  (interface Object_I
+    (Self_Throwable ^{:tag (* Throwable)} [])
+    (Is_Serializable [])
+    (GetMessage__String ^{:tag (* String)} [])
+    (GetLocalizedMessage__String ^{:tag (* String)} [])
+    (GetCause__Throwable ^Throwable_I [])
+    (InitCause_Throwable__Throwable ^Throwable_I [^Throwable_I cause])
+    (SetCause_Throwable__V [^Throwable_I cause])
+    (FillInStackTrace__Throwable ^Throwable_I [])
+    (GetStackTrace__StackTraceElement1 ^{:tag (* RefArray)} [])
+    (SetStackTrace_StackTraceElement1__V [^{:tag (* RefArray)} trace])
+    (PrintStackTrace__V [])
+    (AddSuppressed_Throwable__V [^Throwable_I e])
+    (GetSuppressed__Throwable1 ^{:tag (* RefArray)} [])))
+
+(go/type Throwable
+  "Throwable is java.lang.Throwable's struct. The stack is captured as program counters when
+the exception is constructed (fillInStackTrace) and mapped to StackTraceElements on first
+use.\n"
+  (struct Object
+          ^{:tag (* String)} detailMessage
+          ^Throwable_I cause
+          ^bool causeSet
+          ^{:tag (slice uintptr)} pcs
+          ^{:tag (* RefArray)} evalTrace
+          ^{:tag (slice GoiFrame)} goiTrace
+          ^{:tag any :doc "the interpreted Java frames when it was made (InterpTrace's snapshot), or nil\n"} interpTrace
+          ^{:tag (* RefArray)} stackTrace
+          ^{:tag (slice Throwable_I)} suppressed
+          ^bool noSuppression
+          ^bool notWritable
+          ^{:tag bool :doc "while writeObject writes (serial_classes.ae): the stackTrace field its sentinel when not writable\n"} serialOut
+          ^{:tag any :doc "the suppressedExceptions field as defaultReadObject read it, until readObject validates it\n"} serialList))
+
+(go/var Throwable_class
+  (Define (addr (lit ClassInfo :Name "java.lang.Throwable" :Kind KindClass :Modifiers AccPublic
+                     :Super Object_class :Interfaces (lit (slice (* Class)) Serializable_class)
+                     :Go "arbace/jrt.Throwable"))))
+
+(go/var ^{:doc "Throwable_jfrTracing is Throwable.jfrTracing: JFR is not part of jrt.\n"
+          :tag bool} Throwable_jfrTracing)
+
+(go/func ThrowableTracer_TraceError_Class_String__V
+  "ThrowableTracer_TraceError_Class_String__V is jdk.internal.event.ThrowableTracer.traceError:
+nothing (no JFR).\n"
+  [^{:tag (* Class)} c ^{:tag (* String)} msg])
+
+(go/func Throwable_New ^{:tag (* Throwable)} []
+  (let [t (addr (lit Throwable))] (.Ctor t t) t))
+(go/func Throwable_New_String ^{:tag (* Throwable)} [^{:tag (* String)} msg]
+  (let [t (addr (lit Throwable))] (.Ctor_String t t msg) t))
+(go/func Throwable_New_String_Throwable ^{:tag (* Throwable)} [^{:tag (* String)} msg ^Throwable_I cause]
+  (let [t (addr (lit Throwable))] (.Ctor_String_Throwable t t msg cause) t))
+(go/func Throwable_New_Throwable ^{:tag (* Throwable)} [^Throwable_I cause]
+  (let [t (addr (lit Throwable))] (.Ctor_Throwable t t cause) t))
+(go/func Throwable_New_String_Throwable_Z_Z ^{:tag (* Throwable)}
+  [^{:tag (* String)} msg ^Throwable_I cause ^bool enableSuppression ^bool writableStackTrace]
+  (let [t (addr (lit Throwable))] (.Ctor_String_Throwable_Z_Z t t msg cause enableSuppression writableStackTrace) t))
+
+;; the constructors' bodies; this is the whole object (§5.4)
+(go/method Ctor [^{:tag (* Throwable)} t ^Throwable_I this]
+  (.FillInStackTrace__Throwable this))
+(go/method Ctor_String [^{:tag (* Throwable)} t ^Throwable_I this ^{:tag (* String)} msg]
+  (.FillInStackTrace__Throwable this)
+  (set! (.-detailMessage t) msg))
+(go/method Ctor_String_Throwable [^{:tag (* Throwable)} t ^Throwable_I this ^{:tag (* String)} msg ^Throwable_I cause]
+  (.FillInStackTrace__Throwable this)
+  (set! (.-detailMessage t) msg)
+  (set! (.-cause t) cause)
+  (set! (.-causeSet t) true))
+(go/method Ctor_Throwable [^{:tag (* Throwable)} t ^Throwable_I this ^Throwable_I cause]
+  (.FillInStackTrace__Throwable this)
+  (when (!= cause nil)
+    (set! (.-detailMessage t) (.ToString__String cause)))
+  (set! (.-cause t) cause)
+  (set! (.-causeSet t) true))
+(go/method Ctor_String_Throwable_Z_Z
+  [^{:tag (* Throwable)} t ^Throwable_I this ^{:tag (* String)} msg ^Throwable_I cause
+   ^bool enableSuppression ^bool writableStackTrace]
+  (if writableStackTrace
+    (.FillInStackTrace__Throwable this)
+    (set! (.-notWritable t) true))
+  (set! (.-detailMessage t) msg)
+  (set! (.-cause t) cause)
+  (set! (.-causeSet t) true)
+  (when (not enableSuppression)
+    (set! (.-noSuppression t) true)))
+
+;; the implementations
+(go/method Impl_GetMessage__String ^{:tag (* String)} [^{:tag (* Throwable)} t ^Throwable_I this]
+  (.-detailMessage t))
+
+(go/method Impl_GetLocalizedMessage__String ^{:tag (* String)} [^{:tag (* Throwable)} t ^Throwable_I this]
+  (.GetMessage__String this))
+
+(go/method Impl_GetCause__Throwable ^Throwable_I [^{:tag (* Throwable)} t ^Throwable_I this]
+  (when (not (.-causeSet t))
+    (return nil))
+  (.-cause t))
+
+(go/method Impl_InitCause_Throwable__Throwable ^Throwable_I
+  [^{:tag (* Throwable)} t ^Throwable_I this ^Throwable_I cause]
+  (when (.-causeSet t)
+    (let [s (Str "a null")]
+      (when (!= cause nil)
+        (set! s (.ToString__String cause)))
+      (panic (IllegalStateException_New_String_Throwable
+               (Concat (Str "Can't overwrite cause with ") s) this))))
+  (when (and (!= cause nil) (== (.Self_Throwable cause) t))
+    (panic (IllegalArgumentException_New_String_Throwable (Str "Self-causation not permitted") this)))
+  (set! (.-cause t) cause)
+  (set! (.-causeSet t) true)
+  this)
+
+(go/method Impl_SetCause_Throwable__V [^{:tag (* Throwable)} t ^Throwable_I this ^Throwable_I cause]
+  (set! (.-cause t) cause)
+  (set! (.-causeSet t) true))
+
+(go/method Impl_ToString__String ^{:tag (* String)} [^{:tag (* Throwable)} t ^Throwable_I this]
+  (let [s (.GetName__String (.GetClass__Class this))
+        m (.GetLocalizedMessage__String this)]
+    (when (== m nil)
+      (return s))
+    (Concat s (Str ": ") m)))
+
+(go/method Impl_FillInStackTrace__Throwable ^Throwable_I [^{:tag (* Throwable)} t ^Throwable_I this]
+  (when (not (.-notWritable t))
+    (set! (.-pcs t) (callers 2))
+    (set! (.-evalTrace t) (evalTrace))
+    (set! (.-goiTrace t) (goiTrace))
+    (set! (.-interpTrace t) (interpTrace))
+    (set! (.-stackTrace t) nil))
+  this)
+
+(go/method Impl_GetStackTrace__StackTraceElement1 ^{:tag (* RefArray)} [^{:tag (* Throwable)} t ^Throwable_I this]
+  (.Copy (.ourStackTrace t)))
+
+(go/method ourStackTrace ^{:tag (* RefArray)} [^{:tag (* Throwable)} t]
+  (when (== (.-stackTrace t) nil)
+    (set! (.-stackTrace t) (javaFrames (.-pcs t) (.-evalTrace t) (.-goiTrace t) (.-interpTrace t))))
+  (.-stackTrace t))
+
+(go/method Impl_SetStackTrace_StackTraceElement1__V
+  [^{:tag (* Throwable)} t ^Throwable_I this ^{:tag (* RefArray)} trace]
+  (let [c (.Copy (NN trace))]
+    (range [i e (.-A c)]
+      (when (== e nil)
+        (panic (NullPointerException_New_String (Str (+ "stackTrace[" (strconv/Itoa i) "]"))))))
+    (when (not (.-notWritable t))
+      (set! (.-stackTrace t) c))))
+
+(go/method Impl_PrintStackTrace__V [^{:tag (* Throwable)} t ^Throwable_I this]
+  (StderrPrint (.String (StackTraceString this))))
+
+(go/method Impl_AddSuppressed_Throwable__V [^{:tag (* Throwable)} t ^Throwable_I this ^Throwable_I e]
+  (when (and (!= e nil) (== (.Self_Throwable e) t))
+    (panic (IllegalArgumentException_New_String_Throwable (Str "Self-suppression not permitted") e)))
+  (when (== e nil)
+    (panic (NullPointerException_New_String (Str "Cannot suppress a null exception."))))
+  (when (not (.-noSuppression t))
+    (set! (.-suppressed t) (append (.-suppressed t) e))))
+
+(go/var ^{:tag (* RefArray)
+          :doc "emptyThrowables is Throwable.EMPTY_THROWABLE_ARRAY: getSuppressed() returns it when there are none, the one
+array each time, as the JDK's (StackTraceSerialization compares the suppressed arrays with Objects.equals).\n"}
+  emptyThrowables (NewRefArray Throwable_class 0))
+
+(go/method Impl_GetSuppressed__Throwable1 ^{:tag (* RefArray)} [^{:tag (* Throwable)} t ^Throwable_I this]
+  (when (== (len (.-suppressed t)) 0) (return emptyThrowables))
+  (let [a (NewRefArray Throwable_class (conv int32 (len (.-suppressed t))))]
+    (range [i e (.-suppressed t)]
+      (aset (.-A a) i e))
+    a))
+
+;; Throwable's own dispatch methods, markers and generated members (§2, §5.4)
+(go/method Self_Throwable ^{:tag (* Throwable)} [^{:tag (* Throwable)} t] t)
+(go/method Is_Serializable [^{:tag (* Throwable)} t])
+(go/method Ref ^any [^{:tag (* Throwable)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Throwable)} t] Throwable_class)
+(go/method Clone__O ^any [^{:tag (* Throwable)} t] (panic (CloneNotSupported t)))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* Throwable)} t] (.Impl_ToString__String t t))
+(go/method GetMessage__String ^{:tag (* String)} [^{:tag (* Throwable)} t] (.Impl_GetMessage__String t t))
+(go/method GetLocalizedMessage__String ^{:tag (* String)} [^{:tag (* Throwable)} t] (.Impl_GetLocalizedMessage__String t t))
+(go/method GetCause__Throwable ^Throwable_I [^{:tag (* Throwable)} t] (.Impl_GetCause__Throwable t t))
+(go/method InitCause_Throwable__Throwable ^Throwable_I [^{:tag (* Throwable)} t ^Throwable_I c] (.Impl_InitCause_Throwable__Throwable t t c))
+(go/method SetCause_Throwable__V [^{:tag (* Throwable)} t ^Throwable_I c] (.Impl_SetCause_Throwable__V t t c))
+(go/method FillInStackTrace__Throwable ^Throwable_I [^{:tag (* Throwable)} t] (.Impl_FillInStackTrace__Throwable t t))
+(go/method GetStackTrace__StackTraceElement1 ^{:tag (* RefArray)} [^{:tag (* Throwable)} t] (.Impl_GetStackTrace__StackTraceElement1 t t))
+(go/method SetStackTrace_StackTraceElement1__V [^{:tag (* Throwable)} t ^{:tag (* RefArray)} a] (.Impl_SetStackTrace_StackTraceElement1__V t t a))
+(go/method PrintStackTrace__V [^{:tag (* Throwable)} t] (.Impl_PrintStackTrace__V t t))
+(go/method AddSuppressed_Throwable__V [^{:tag (* Throwable)} t ^Throwable_I e] (.Impl_AddSuppressed_Throwable__V t t e))
+(go/method GetSuppressed__Throwable1 ^{:tag (* RefArray)} [^{:tag (* Throwable)} t] (.Impl_GetSuppressed__Throwable1 t t))
+
+(go/func Throwable_InstanceOf ^bool [^any x]
+  (let [(values _ ok) (assert Throwable_I x)] ok))
+
+(go/func Throwable_Cast ^Throwable_I [^any x]
+  (when (== x nil)
+    (return nil))
+  (let [(values t ok) (assert Throwable_I x)]
+    (when (not ok)
+      (panic (ClassCast x Throwable_class)))
+    t))
+
+;; ---------------------------------------------------------------------------------------
+;; Printing
+
+(go/var ^{:doc "StderrPrint writes text to the standard error: printStackTrace() and uncaught
+exceptions. Phase 2's System routes it through System.err.\n"}
+  StderrPrint
+  (fn [^string s] (.WriteString os/Stderr s)))
+
+(go/func StackTraceString
+  "StackTraceString is the text printStackTrace prints for t: its toString, its frames, its
+suppressed exceptions and causes, as Java's (\"\\tat \", \"Caused by: \", \"... n more\",
+\"[CIRCULAR REFERENCE: ...]\"), each line ended by \\n.\n"
+  ^{:tag (* String)} [^Throwable_I t]
+  (let [^{:tag (slice uint16)} b nil
+        seen (make (map (* Throwable) bool))]
+    (aset seen (.Self_Throwable t) true)
+    (set! b (appendLine b (StrOfObj t)))
+    (let [trace (.ourStackTrace (.Self_Throwable t))]
+      (range [_ e (.-A trace)]
+        (set! b (appendLine b (Concat (Str "\tat ") (StrOfObj e)))))
+      (range [_ s (.-A (.GetSuppressed__Throwable1 t))]
+        (set! b (printEnclosed b (assert Throwable_I s) trace "Suppressed: " "\t" seen)))
+      (let [c (.GetCause__Throwable t)]
+        (when (!= c nil)
+          (set! b (printEnclosed b c trace "Caused by: " "" seen)))))
+    (newString b)))
+
+(go/func appendLine ^{:tag (slice uint16)} [^{:tag (slice uint16)} b ^{:tag (* String)} s]
+  (append (append b (spread (.-value s))) \newline))
+
+(go/func printEnclosed ^{:tag (slice uint16)}
+  [^{:tag (slice uint16)} b ^Throwable_I t ^{:tag (* RefArray)} enclosing ^string caption
+   ^string prefix ^{:tag (map (* Throwable) bool)} seen]
+  (when (aget seen (.Self_Throwable t))
+    (return (appendLine b (Concat (Str (+ prefix caption "[CIRCULAR REFERENCE: ")) (StrOfObj t) (Str "]")))))
+  (aset seen (.Self_Throwable t) true)
+  (let [trace (.ourStackTrace (.Self_Throwable t))
+        m (- (len (.-A trace)) 1)
+        n (- (len (.-A enclosing)) 1)]
+    (while (and (>= m 0) (>= n 0) (Equals (aget (.-A trace) m) (aget (.-A enclosing) n)))
+      (dec! m)
+      (dec! n))
+    (let [common (- (len (.-A trace)) 1 m)]
+      (set! b (appendLine b (Concat (Str (+ prefix caption)) (StrOfObj t))))
+      (for [i 0] (<= i m) (inc! i)
+        (set! b (appendLine b (Concat (Str (+ prefix "\tat ")) (StrOfObj (aget (.-A trace) i))))))
+      (when (!= common 0)
+        (set! b (appendLine b (Str (+ prefix "\t... " (strconv/Itoa common) " more")))))
+      (range [_ s (.-A (.GetSuppressed__Throwable1 t))]
+        (set! b (printEnclosed b (assert Throwable_I s) trace "Suppressed: " (+ prefix "\t") seen)))
+      (let [c (.GetCause__Throwable t)]
+        (when (!= c nil)
+          (set! b (printEnclosed b c trace "Caused by: " prefix seen))))
+      b)))
+
+(go/func Uncaught
+  "Uncaught prints an exception that left a thread's run as the JVM's default handler does
+(Exception in thread \"NAME\" ...) to the standard error.\n"
+  [^string thread ^Throwable_I t]
+  (StderrPrint (+ "Exception in thread \"" thread "\" " (.String (StackTraceString t)))))
+
+;; ---------------------------------------------------------------------------------------
+;; Throwing and catching (§7.9.1, §7.9.2)
+
+(go/func Thrown
+  "Thrown is the value of (throw e): e, or a new NullPointerException when e is null. j2g
+writes (panic (jrt/Thrown e)).\n"
+  ^Throwable_I [^Throwable_I e]
+  (when (== e nil)
+    (return (NPE)))
+  e)
+
+(go/func Catch
+  "Catch is the deferred function of a try body, (defer (jrt/Catch (addr exc))): it recovers
+a Java exception into *exc, converts a Go run-time error into its Java exception first
+(§7.9.5), and panics again with anything else (a bug).\n"
+  [^{:tag (* Throwable_I)} exc]
+  (let [p (recover)]
+    (when (== p nil)
+      (return))
+    (type-switch [v p]
+      (case [Throwable_I] (set! @exc v))
+      (case [runtime/Error]
+        (let [e (FromRuntimeError v)]
+          (when (== e nil)
+            (panic p))
+          (set! @exc e)))
+      (default (panic p)))))
+
+(go/func FromRuntimeError
+  "FromRuntimeError is the Java exception of a Go run-time error, as Java's implicit checks
+throw it (§7.9.5): a nil dereference is NullPointerException, an index out of range
+ArrayIndexOutOfBoundsException (with Java's message; the length is read from the run-time's
+error value, which Go's message omits for negative indexes), a division by zero
+ArithmeticException(\"/ by zero\"), a failed type assertion ClassCastException, a slice
+range IndexOutOfBoundsException, an impossible allocation OutOfMemoryError; nil for any other.\n"
+  ^Throwable_I [^{:tag runtime/Error} e]
+  (let [msg (.Error e)]
+    (when (strings/HasPrefix msg "runtime error: ")
+      (set! msg (subslice msg (len "runtime error: "))))
+    (when (or (strings/Contains msg "nil pointer dereference")
+              (strings/Contains msg "invalid memory address"))
+      (return (NPE)))
+    (let [(values _ isNil) (assert (* runtime/PanicNilError) e)]
+      (when isNil
+        (return (NPE))))
+    (when (== msg "integer divide by zero")
+      (return (ArithmeticException_New_String (Str "/ by zero"))))
+    (let [(values _ isTA) (assert (* runtime/TypeAssertionError) e)]
+      (when isTA
+        (return (ClassCastException_New_String (Str msg)))))
+    (let [v (reflect/ValueOf e)]
+      (when (and (== (.Kind v) reflect/Struct) (== (.Name (.Type v)) "boundsError"))
+        (let [x (.Int (.FieldByName v "x"))
+              y (.Int (.FieldByName v "y"))
+              code (.Uint (.FieldByName v "code"))]
+          (if (== code 0)
+            (return (IndexOutOfBounds (conv int x) (conv int y)))
+            (return (IndexOutOfBoundsException_New_String (Str msg)))))))
+    (when (strings/Contains msg "out of range")
+      (return (IndexOutOfBoundsException_New_String (Str msg))))
+    (when (strings/HasPrefix msg "makeslice")
+      (return (OutOfMemoryError_New_String (Str "Java heap space"))))
+    nil))
+
+;; ---------------------------------------------------------------------------------------
+;; Stack traces (§7.9.6)
+
+(go/type FrameInfo
+  "FrameInfo maps one Go function to its Java frame: j2g's j2g_frames.go registers one per
+generated function (RegisterFrames). Go is the function's name as runtime.Frame.Function
+gives it (\"arbace/lang.(*PersistentVector).ArrayFor_I__O1\", \"arbace/lang.Util_clinit\",
+\"arbace/lang.(*Delay).Realize__V.func1\"); Class the binary name; Method Java's name
+(\"<init>\", \"<clinit>\", \"lambda$m$0\"); Flags FrameElide for frames Java does not show
+(forwarders, allocation functions, adapters).\n"
+  (struct ^string Go ^string Class ^string Method ^uint8 Flags))
+
+(go/const
+  [^{:tag uint8 :val 1 :doc "FrameElide: the frame is not shown.\n"} FrameElide 1])
+
+(go/var ^{:tag sync/RWMutex} framesMu)
+(go/var ^{:tag (map string FrameInfo)} frameTable (make (map string FrameInfo)))
+(go/var ^{:tag (map string (* Class))} classByGo)
+
+(go/func RegisterFrames
+  "RegisterFrames adds Go functions' Java frames to the table stack traces read.\n"
+  [^{:tag (slice FrameInfo)} fs]
+  (.Lock framesMu)
+  (range [_ f fs]
+    (aset frameTable (.-Go f) f))
+  (.Unlock framesMu))
+
+(go/func lookupFrame [^string goName] :results [^FrameInfo f ^bool ok]
+  (.RLock framesMu)
+  (set! (values f ok) (aget frameTable goName))
+  (.RUnlock framesMu)
+  (return))
+
+(go/func classOfGo
+  "classOfGo: the class whose ClassInfo.Go is name (\"arbace/jrt.String\"), or nil.\n"
+  ^{:tag (* Class)} [^string name]
+  (.RLock registryMu)
+  (let [k (aget compiledByGo name)]
+    (.RUnlock registryMu)
+    (when (!= k nil)
+      (return k)))
+  (.Lock framesMu)
+  (when (== classByGo nil)
+    (set! classByGo (make (map string (* Class))))
+    (.RLock registryMu)
+    (range [_ c registry]
+      (when (!= (.-Go (.-info c)) "")
+        (aset classByGo (.-Go (.-info c)) c)))
+    (.RUnlock registryMu))
+  (let [c (aget classByGo name)]
+    (.Unlock framesMu)
+    c))
+
+(go/func callers
+  "callers: the program counters of the calling goroutine's stack, skip frames left out
+(1024 at most, MaxJavaStackTraceDepth's default).\n"
+  ^{:tag (slice uintptr)} [^int skip]
+  (let [pcs (make (slice uintptr) 64)
+        n (runtime/Callers (+ skip 1) pcs)]
+    (when (== n (len pcs))
+      (set! pcs (make (slice uintptr) 1024))
+      (set! n (runtime/Callers (+ skip 1) pcs)))
+    (subslice pcs _ n)))
+
+(go/func callersAll
+  "callersAll: the program counters of the calling goroutine's whole stack, skip frames left out (a
+walk's: StackWalker's frames are not capped at 1024 as a trace's are; an interpreted call is several Go
+frames).\n"
+  ^{:tag (slice uintptr)} [^int skip]
+  (let [pcs (make (slice uintptr) 256)
+        n (runtime/Callers (+ skip 1) pcs)]
+    (while (== n (len pcs))
+      (set! pcs (make (slice uintptr) (* 4 (len pcs))))
+      (set! n (runtime/Callers (+ skip 1) pcs)))
+    (subslice pcs _ n)))
+
+(go/type jframe
+  "jframe is a Java frame of a trace or a walk: refl a reflection frame (rcall: Method.invoke's or
+Constructor.newInstance's own, one a reflective call), k the frame's class when known (StackWalker's
+getDeclaringClass), hidden a frame of a hidden class (an interpreted lambda's class, java.lang.invoke's
+internals; StackWalker's SHOW_HIDDEN_FRAMES).\n"
+  (struct ^string goName ^string cls ^string method ^string file ^int line ^bool elide ^bool refl
+          ^string src ^bool rcall ^bool hidden ^{:tag (* Class)} k))
+
+(go/func demangle
+  "demangle: the Java frame of a Go function that j2g's table does not list. jrt's own
+methods and package functions follow §4.4's names (Type, Type_Method..., (*Type).Method_..._R,
+Impl_, Ctor..., _New..., _clinit); other Go functions show as their package and name;
+runtime and testing frames and jrt's helpers are elided.\n"
+  ^jframe [^string fn]
+  (let [f (lit jframe :goName fn)
+        slash (strings/LastIndexByte fn \/)
+        dot (strings/IndexByte (subslice fn (+ slash 1)) \.)]
+    (when (< dot 0)
+      (set! (.-elide f) true)
+      (return f))
+    (let [pkg (subslice fn _ (+ slash 1 dot))
+          rest (subslice fn (+ slash 2 dot))
+          typ ""]
+      (when (or (== pkg "runtime") (strings/HasPrefix pkg "runtime/") (== pkg "testing")
+                (strings/HasPrefix pkg "internal/") (== pkg "reflect"))
+        (set! (.-elide f) true)
+        (return f))
+      ;; a function literal (try body): its enclosing function's frame
+      (let [lit (strings/Index rest ".func")]
+        (when (>= lit 0)
+          (set! rest (subslice rest _ lit))))
+      (cond
+        (strings/HasPrefix rest "(*")
+        (let [e (strings/Index rest ").")]
+          (set! typ (subslice rest 2 e))
+          (set! rest (subslice rest (+ e 2))))
+        (strings/HasPrefix rest "(")
+        (let [e (strings/Index rest ").")]
+          (set! typ (subslice rest 1 e))
+          (set! rest (subslice rest (+ e 2)))))
+      (let [^{:tag (* Class)} c nil
+            member rest]
+        (if (!= typ "")
+          (set! c (classOfGo (+ pkg "." typ)))
+          ;; a package function T_m...: the longest prefix naming a class
+          (for [i (len rest)] (> i 0) (dec! i)
+            (when (== (aget rest (- i 1)) \_)
+              (let [k (classOfGo (+ pkg "." (subslice rest _ (- i 1))))]
+                (when (!= k nil)
+                  (set! c k)
+                  (set! member (subslice rest i))
+                  (break))))))
+        (when (== c nil)
+          (if (== pkg "arbace/jrt")
+            (set! (.-elide f) true)
+            (do
+              (set! (.-cls f) (strings/ReplaceAll pkg "/" "."))
+              (when (!= typ "")
+                (set! (.-cls f) (+ (.-cls f) "." typ)))
+              (set! (.-method f) rest)))
+          (return f))
+        (set! (.-cls f) (.GoName c))
+        (set! (.-src f) (.-Source (.-info c)))
+        (cond
+          (strings/HasPrefix member "Impl_") (set! member (subslice member 5))
+          (strings/HasPrefix member "New") (do (set! (.-method f) "<init>") (set! (.-elide f) true) (return f))
+          (strings/HasPrefix member "Ctor") (do (set! (.-method f) "<init>") (return f))
+          (== member "clinit") (do (set! (.-method f) "<clinit>") (return f)))
+        (let [u (strings/Index member "__")]
+          (when (< u 0)
+            (set! (.-elide f) true)
+            (return f))
+          (let [m (subslice member _ u)
+                e (strings/IndexByte m \_)]
+            (when (>= e 0)
+              (set! m (subslice m _ e)))
+            (set! (.-method f) (+ (strings/ToLower (subslice m _ 1)) (subslice m 1)))
+            f))))))
+
+(go/func frameOf ^jframe [^{:tag runtime/Frame} fr]
+  (let [(values info ok) (lookupFrame (.-Function fr))
+        f (lit jframe)]
+    ;; a function literal j2g did not register (a try body): the frame of the innermost registered literal it is in (a
+    ;; lambda's, java-ffm-1127: f.func1.1 in f.func1), else its function's
+    (when (not ok)
+      (let [fnn (.-Function fr)
+            i (strings/Index fnn ".func")]
+        (when (>= i 0)
+          (let [s fnn]
+            (while (and (not ok) (> (strings/LastIndexByte s \.) i))
+              (set! s (subslice s _ (strings/LastIndexByte s \.)))
+              (set! (values info ok) (lookupFrame s))))
+          (when (not ok)
+            (set! (values info ok) (lookupFrame (subslice fnn _ i)))))))
+    (if ok
+      (set! f (lit jframe :goName (.-Function fr) :cls (.-Class info) :method (.-Method info)
+                   :elide (!= (bit-and (.-Flags info) FrameElide) 0)
+                   ;; a class read with its Java lines (its forms' lines the Java source's): its
+                   ;; source file, javac's SourceFile (ClassInfo.Source, j2g's from :java/source)
+                   :src (javaSource (.-Class info))))
+      (set! f (demangle (.-Function fr))))
+    (set! (.-file f) (.-File fr))
+    (when (>= (strings/LastIndexByte (.-file f) \/) 0)
+      (set! (.-file f) (subslice (.-file f) (+ (strings/LastIndexByte (.-file f) \/) 1))))
+    ;; a compiled namespace's class: its source file (the forms file's lines are the source's)
+    (when (!= (.-src f) "")
+      (set! (.-file f) (.-src f)))
+    (set! (.-line f) (.-Line fr))
+    f))
+
+(go/func javaSource
+  "javaSource: the source file of the class named name when it is a Java source's (a .java name:
+a class read with its Java lines), else \"\".\n"
+  ^string [^string name]
+  (.RLock registryMu)
+  (let [c (aget registry name)]
+    (.RUnlock registryMu)
+    (when (or (== c nil) (not (strings/HasSuffix (.-Source (.-info c)) ".java")))
+      (return ""))
+    (.-Source (.-info c))))
+
+(go/func isLiteralOf
+  "isLiteralOf: whether callee is a function literal of fn: fn.funcN, or fn.N when fn is itself
+a literal (Go names a literal nested in a literal f.func1 as f.func1.1).\n"
+  ^bool [^string callee ^string fn]
+  (when (not (strings/HasPrefix callee (+ fn ".")))
+    (return false))
+  (let [r (subslice callee (+ (len fn) 1))]
+    (or (strings/HasPrefix r "func")
+        (and (> (len r) 0) (>= (aget r 0) \0) (<= (aget r 0) \9)))))
+
+(go/func isForwarder
+  "isForwarder: whether fn (pkg.(*T).M) called callee as its implementation (pkg.(*U).Impl_M),
+a dispatch method that forwards (§5.4).\n"
+  ^bool [^string fn ^string callee]
+  (let [i (strings/LastIndexByte fn \.)
+        j (strings/LastIndexByte callee \.)]
+    (and (>= i 0) (>= j 0) (== (subslice callee (+ j 1)) (+ "Impl_" (subslice fn (+ i 1)))))))
+
+(go/func isDefaultForwarder
+  "isDefaultForwarder: whether fn (pkg.(*T).M) called callee as the default method it inherits
+(pkg2.J_M, interface J's package function, which T implements): the forwarder of an inherited
+default method (J2G-SPEC §5.4), which HotSpot has no frame for (MultiThreadStackWalk's Call.walk,
+t04614 compiled; queue 582).\n"
+  ^bool [^string fn ^string callee]
+  (let [i (strings/LastIndexByte fn \.)
+        j (strings/LastIndexByte callee \.)]
+    (when (or (< i 1) (< j 1) (!= (aget fn (- i 1)) \)) (== (aget callee (- j 1)) \)))
+      (return false))
+    (let [m (subslice fn (+ i 1))
+          c (subslice callee (+ j 1))
+          o (strings/Index fn ".(*")]
+      (when (or (< o 0) (<= (len c) (+ (len m) 1)) (not (strings/HasSuffix c (+ "_" m))))
+        (return false))
+      (let [k (classOfGo (+ (subslice callee _ j) "." (subslice c _ (- (len c) (len m) 1))))
+            t (classOfGo (+ (subslice fn _ o) "." (subslice fn (+ o 3) (- i 1))))]
+        (and (!= k nil) (!= t nil) (.IsInterface__Z k) (.assignableFrom k t))))))
+
+(go/var ^{:tag Supplier
+          :doc "EvalTrace, set by the evaluator (Compiler$Evaluator's static initializer), gives
+the evaluated frames of the current thread, innermost first, as a StackTraceElement[]
+(J2G-SPEC §10.7).\n"}
+  EvalTrace)
+
+(go/type GoiFrame
+  "GoiFrame is an interpreted Go frame (goi's, doc/go/GOI-SPEC.md §10.6): its namespace (go.demo),
+the Go function's name as gc names it, its file and line.\n"
+  (struct ^string NS ^string Name ^string File ^int Line))
+
+(go/var ^{:tag (func [] [(slice GoiFrame)])
+          :doc "GoiTrace, set by goi (arbace/goi), gives the current goroutine's interpreted Go frames,
+innermost first (GOI-SPEC.md §10.6).\n"}
+  GoiTrace)
+
+(go/func goiTrace "goiTrace: the interpreted Go frames when an exception is made, or nil.\n"
+  ^{:tag (slice GoiFrame)} []
+  (when (== GoiTrace nil)
+    (return nil))
+  (GoiTrace))
+
+(go/var ^{:tag Supplier
+          :doc "InterpTrace, set by the Java forms' host (Compiler$CFGo$GoHost), gives a snapshot of the
+current thread's interpreted Java frames (Compiler$CF$Rt.snapshot: a Supplier of their description,
+Compiler$CF$Rt.describe), nil when it runs none (queue 416).\n"}
+  InterpTrace)
+
+(go/func interpTrace "interpTrace: the interpreted Java frames' snapshot when an exception is made, or nil.\n"
+  ^any []
+  (when (== InterpTrace nil)
+    (return nil))
+  (.Get__O InterpTrace))
+
+(go/type iframe
+  "iframe is an interpreted Java frame (Compiler$CF$Rt.describe): its class (nil when unknown), the
+class's and the method's names, the source file, the flags: 1 entered from outside the interpreter,
+2 hidden (a lambda's class), 4 a static main(String[]); and the line (-1 when unknown: a class read
+without its Java lines).\n"
+  (struct ^{:tag (* Class)} k ^string cls ^string method ^string file ^int32 flags ^int line))
+
+(go/func strOf ^string [^any x]
+  (let [(values s ok) (assert (* String) x)]
+    (when (and ok (!= s nil))
+      (return (.String s)))
+    ""))
+
+(go/func interpFrames
+  "interpFrames: the interpreted frames of a snapshot (interpTrace's), innermost first, or nil.\n"
+  ^{:tag (slice iframe)} [^any snap]
+  (when (== snap nil)
+    (return nil))
+  (let [(values s ok) (assert Supplier snap)]
+    (when (not ok)
+      (return nil))
+    (let [(values a ok2) (assert (* RefArray) (.Get__O s))
+          ^{:tag (slice iframe)} fs nil]
+      (when (or (not ok2) (== a nil))
+        (return nil))
+      (for [i 0] (< (+ i 5) (len (.-A a))) (set! i (+ i 6))
+        (let [x (.-A a)
+              (values k _) (assert (* Class) (aget x i))
+              (values fl _) (Unbox Prim_int (aget x (+ i 4)))
+              (values f _) (assert int32 fl)
+              (values ln _) (Unbox Prim_int (aget x (+ i 5)))
+              (values l ok3) (assert int32 ln)]
+          (when (not ok3)
+            (set! l -1))
+          (set! fs (append fs (lit iframe :k k :cls (strOf (aget x (+ i 1))) :method (strOf (aget x (+ i 2)))
+                                   :file (strOf (aget x (+ i 3))) :flags f :line (conv int l))))))
+      fs)))
+
+(go/func isInterpEntry
+  "isInterpEntry: whether fn is the interpreter's entry from outside it (Compiler$CF$Meth.invoke, a static
+initializer's Compiler$CF$Klass.runClinit), where the frames it entered go (queue 416).\n"
+  ^bool [^string fn]
+  (and (or (strings/HasPrefix fn "arbace/lang.(*Compiler_CF_Meth).Invoke_")
+           (strings/HasPrefix fn "arbace/lang.(*Compiler_CF_Klass).RunClinit_"))
+       (not (strings/Contains fn ".func"))))
+
+(go/func isInterpInternal
+  "isInterpInternal: whether fn is the interpreter's own (its nodes, frames, methods, the Java forms'
+host; the class files' loader and interpreter, arbace.lang.Bytecode*, whose frames enter it as the forms'
+do: JV4), not shown.\n"
+  ^bool [^string fn]
+  (or (strings/HasPrefix fn "arbace/lang.(*Compiler_CF")
+      (strings/HasPrefix fn "arbace/lang.Compiler_CF")
+      (strings/HasPrefix fn "arbace/lang.(*Bytecode")
+      (strings/HasPrefix fn "arbace/lang.Bytecode")))
+
+(go/func isDirectInvoke
+  "isDirectInvoke: whether fn is the evaluator's direct call of a resolved method
+(Compiler$Evaluator.invokeDirect, its native or its entries), which calls the method's invoker as
+compiled code does: no reflective call's frame of its own; and the interpreter's typed calls of one
+(Compiler$Evaluator.invokeTyped0-3, their natives and their helpers: queue 613).\n"
+  ^bool [^string fn]
+  (or (strings/HasPrefix fn "arbace/jrt.Compiler_Evaluator_InvokeDirect_")
+      (strings/HasPrefix fn "arbace/lang.Compiler_Evaluator_InvokeDirect_")
+      (strings/HasPrefix fn "arbace/jrt.Compiler_Evaluator_InvokeTyped")
+      (strings/HasPrefix fn "arbace/lang.Compiler_Evaluator_InvokeTyped")))
+
+(go/func isReflectCall
+  "isReflectCall: whether fn is Method.invoke's or Constructor.newInstance's own Go method, one a
+reflective call.\n"
+  ^bool [^string fn]
+  (or (== fn "arbace/jrt.(*Method).Invoke_O_O1__O")
+      (== fn "arbace/jrt.(*Constructor).NewInstance_O1__O")))
+
+(go/func evalTrace "evalTrace: the evaluated frames when an exception is made, or nil.\n"
+  ^{:tag (* RefArray)} []
+  (when (== EvalTrace nil)
+    (return nil))
+  (let [(values a _) (assert (* RefArray) (.Get__O EvalTrace))]
+    a))
+
+(go/func isEvalCall
+  "isEvalCall: whether fn is the body of the evaluator's call of an evaluated fn or method
+(the function literal of the try in CodeRun.invokeFn and invokeMethod, Evaluator's before
+doc/go/EVAL-SPEED.md), where the frame is pushed.\n"
+  ^bool [^string fn]
+  (and (or (strings/HasPrefix fn "arbace/lang.Compiler_CodeRun_InvokeFn_")
+           (strings/HasPrefix fn "arbace/lang.Compiler_CodeRun_InvokeMethod_")
+           (strings/HasPrefix fn "arbace/lang.Compiler_Evaluator_InvokeFn_")
+           (strings/HasPrefix fn "arbace/lang.Compiler_Evaluator_InvokeMethod_"))
+       (strings/Contains fn ".func")
+       (not (strings/Contains fn ".func1.")) (not (strings/Contains fn ".func2."))))
+
+(go/func isEvalInterop
+  "isEvalInterop: whether fn is the evaluator's evaluation of a host call (a method, a
+constructor, a field), which it makes by reflection.\n"
+  ^bool [^string fn]
+  (or (strings/HasPrefix fn "arbace/lang.(*Compiler_CodeHost")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_StaticMethodExpr).EvalIn_")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_InstanceMethodExpr).EvalIn_")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_NewExpr).EvalIn_")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_InstanceFieldExpr).EvalIn_")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_AssignExpr).EvalIn_")))
+
+(go/func isReflection
+  "isReflection: whether fn is a reflective call's (Reflector, Method.invoke,
+Constructor.newInstance, Field.get and set).\n"
+  ^bool [^string fn]
+  (or (strings/HasPrefix fn "arbace/lang.Reflector_")
+      (strings/HasPrefix fn "arbace/jrt.(*Method).")
+      (strings/HasPrefix fn "arbace/jrt.(*Constructor).")
+      (strings/HasPrefix fn "arbace/jrt.(*Field).")))
+
+(go/func isEvalInternal
+  "isEvalInternal: whether fn is the evaluator's own (its walk, its fns' dispatch), or a member
+table's invoker (a function literal of a package's init: reflection's call), not shown in stack
+traces.\n"
+  ^bool [^string fn]
+  (or (strings/HasPrefix fn "arbace/lang.Compiler_Evaluator")
+      ;; the closure compiler's nodes and run-time helpers (CompilerCode.ae)
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_Code")
+      (strings/HasPrefix fn "arbace/lang.Compiler_Code")
+      (strings/HasPrefix fn "arbace/jrt.Compiler_CodeRun_")
+      (strings/HasPrefix fn "arbace/jrt.directArgs")
+      (strings/HasPrefix fn "arbace/lang.init.")
+      (strings/HasPrefix fn "arbace/jrt.init.")
+      (strings/Contains fn ").EvalIn_")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_EvalFn).")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_EvalMethod).")
+      (strings/HasPrefix fn "arbace/lang.(*RestFn).")
+      ;; a compiled fn's dispatch to its code (standalone S6, SA141)
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_AOTFn).")
+      (strings/HasPrefix fn "arbace/lang.(*Compiler_AOTRestFn).")
+      (strings/HasPrefix fn "arbace/lang.Compiler_Expr_")
+      ;; the dispatch of objects of classes made at run time (j2g_dyn.go)
+      (strings/HasPrefix fn "arbace/lang.dyn")
+      (strings/HasPrefix fn "arbace/lang.(*Dyn).")
+      ;; their shared core's methods, an interface method's dispatch to the interpreted object's
+      ;; (a System.Logger default method's call of the program's log: LoggerInterfaceTest, t04680)
+      (strings/HasPrefix fn "arbace/lang.(*dynCore).")
+      ;; proxies of a class (DynSub_C)
+      (strings/HasPrefix fn "arbace/lang.(*DynSub_")))
+
+(go/func isThrowableClass ^bool [^string name]
+  (let [c (ForName name)]
+    (and (!= c nil) (.assignableFrom Throwable_class c))))
+
+(go/func rawFrames ^{:tag (slice runtime/Frame)} [^{:tag (slice uintptr)} pcs]
+  (let [^{:tag (slice runtime/Frame)} raw nil
+        frames (runtime/CallersFrames pcs)]
+    (while true
+      (let [(values fr more) (.Next frames)]
+        (set! raw (append raw fr))
+        (when (not more)
+          (break))))
+    (range [i fr raw]
+      (when (== (.-Function fr) "runtime.gopanic")
+        (set! raw (subslice raw (+ i 1)))))
+    raw))
+
+(go/func javaFrames
+  "javaFrames maps captured program counters to Java's StackTraceElement[] (stackFrames).\n"
+  ^{:tag (* RefArray)} [^{:tag (slice uintptr)} pcs ^{:tag (* RefArray)} evals ^{:tag (slice GoiFrame)} goi ^any interp]
+  (let [fs (stackFrames (rawFrames pcs) evals goi (interpFrames interp) false)
+        a (NewRefArray StackTraceElement_class (conv int32 (len fs)))]
+    (range [i f fs]
+      (aset (.-A a) i (frameElement (.-cls f) (.-method f) (.-file f) (conv int32 (.-line f)))))
+    a))
+
+(go/func stackFrames
+  "stackFrames maps Go frames to Java's: the frames up to the last runtime.gopanic dropped (an
+exception made while a run-time error panics), the frames of fillInStackTrace and of the exception's
+constructors dropped at the top, as HotSpot drops them, elided frames left out, a function literal's
+frame merged with the frame of the function that called it; the evaluated frames (evals), goi's (goi)
+and the interpreted Java frames (interp, queue 416) in place of the Go frames of their evaluators, the
+interpreter's reflective calls of compiled code not shown, and no frame below an interpreted
+main(String[]) entered from outside the interpreter (a launch: the JVM's launcher shows none). walk:
+StackWalker's frames (every frame's class looked up, the hidden ones and one frame a reflective call
+marked, the top's exception frames kept).\n"
+  ^{:tag (slice jframe)} [^{:tag (slice runtime/Frame)} raw ^{:tag (* RefArray)} evals ^{:tag (slice GoiFrame)} goi
+                          ^{:tag (slice iframe)} it ^bool walk]
+  (let [^{:tag (slice any)} ev nil
+        ^{:tag (slice jframe)} fs nil
+        top (not walk)
+        stop false
+        ;; the interpreter's frames since the last frame shown popped their reflective call once
+        ;; (java-stack-1124: each of its frames popped again, a reflective call the program made,
+        ;; m.invoke(...), went with the interpreter's own: HiddenFrames, t04613)
+        popped false]
+    (when (!= evals nil)
+      (set! ev (.-A evals)))
+    (range [i fr raw]
+      (when stop
+        (break))
+      (let [f (frameOf fr)]
+        (cond
+          ;; the interpreter's entry: the interpreted frames it entered, innermost first, up to the
+          ;; frame entered there (queue 416)
+          (isInterpEntry (.-Function fr))
+          (while (> (len it) 0)
+            (let [x (aget it 0)]
+              (set! it (subslice it 1))
+              (cond
+                (and (not walk) (!= (bit-and (.-flags x) 2) 0)) (do)
+                (and top (== (.-method x) "<init>") (!= (.-k x) nil) (.assignableFrom Throwable_class (.-k x))) (do)
+                :else
+                (do
+                  (set! top false)
+                  (set! popped false)
+                  (set! fs (append fs (lit jframe :cls (.-cls x) :method (.-method x) :file (.-file x) :line (.-line x)
+                                           :k (.-k x) :hidden (!= (bit-and (.-flags x) 2) 0))))))
+              (when (!= (bit-and (.-flags x) 1) 0)
+                (when (!= (bit-and (.-flags x) 4) 0)
+                  (set! stop true))
+                (break))))
+          ;; the evaluator's direct call of a resolved method (Evaluator.invokeDirect, java-speed-1124:
+          ;; the interpreter's hinted calls of compiled code through the method's invoker, no
+          ;; Method.invoke of its own): the interpreter's frames below it pop nothing, a reflective
+          ;; call above it being the program's (m.invoke(...): TestInferCaller, t05766; HiddenFrames,
+          ;; t04613)
+          (isDirectInvoke (.-Function fr))
+          (set! popped true)
+          ;; the interpreter's own frames; a reflective call it made (a method of compiled code) not shown
+          (isInterpInternal (.-Function fr))
+          (when (not popped)
+            (set! popped true)
+            (let [rc false]
+              (while (and (> (len fs) 0) (.-refl (aget fs (- (len fs) 1))))
+                (when (.-rcall (aget fs (- (len fs) 1)))
+                  (when rc
+                    (break))
+                  (set! rc true))
+                (set! fs (subslice fs _ (- (len fs) 1))))))
+          ;; an evaluated fn's or method's call (the evaluator's try body): its Clojure frame,
+          ;; the evaluator's own frames elided (J2G-SPEC §10.7)
+          (isEvalCall (.-Function fr))
+          (when (> (len ev) 0)
+            (let [e (assert (* StackTraceElement) (aget ev 0))
+                  file ""]
+              (set! ev (subslice ev 1))
+              (set! top false)
+              (set! popped false)
+              (when (!= (.-fileName e) nil)
+                (set! file (.String (.-fileName e))))
+              (set! fs (append fs (lit jframe :cls (.String (.-declaringClass e)) :method (.String (.-methodName e))
+                                       :file file :line (conv int (.-lineNumber e)))))))
+          ;; the evaluator's interop: compiled code calls the method directly, so the
+          ;; reflective call's frames (Reflector, Method.invoke) above it are not shown
+          (isEvalInterop (.-Function fr))
+          (do
+            (while (and (> (len fs) 0) (.-refl (aget fs (- (len fs) 1))))
+              (set! fs (subslice fs _ (- (len fs) 1))))
+            ;; a compiled main the evaluator called (a launch: java-check's run.ae, the compiled
+            ;; level): no frame below it, as below an interpreted main entered from outside the
+            ;; interpreter and the JVM's launcher's (WalkFunction, t04618)
+            (when (and (> (len fs) 0) (== (.-method (aget fs (- (len fs) 1))) "main"))
+              (set! stop true)))
+          ;; an interpreted Go function's run (goi's call body): its Go frame, goi's other
+          ;; frames (its nodes) and the table's (invokers, adapters) elided (GOI-SPEC.md §10.6)
+          (== (.-Function fr) "arbace/goi.run")
+          (when (> (len goi) 0)
+            (let [g (aget goi 0)]
+              (set! goi (subslice goi 1))
+              (set! top false)
+              (set! popped false)
+              (set! fs (append fs (lit jframe :cls (.-NS g) :method (.-Name g) :file (.-File g) :line (.-Line g))))))
+          (or (strings/HasPrefix (.-Function fr) "arbace/goi.") (strings/HasPrefix (.-Function fr) "arbace/goi/")
+              (strings/HasPrefix (.-Function fr) "arbace/gotable."))
+          (do)
+          (isEvalInternal (.-Function fr)) (do)
+          (.-elide f) (do)
+          ;; a forwarder: its callee is the implementation Impl_M of its method M
+          (and (> i 0) (isForwarder (.-Function fr) (.-Function (aget raw (- i 1)))))
+          (do)
+          ;; an inherited default method's forwarder: its callee is the interface's J_M
+          (and (> i 0) (isDefaultForwarder (.-Function fr) (.-Function (aget raw (- i 1)))))
+          (do)
+          ;; the guarded entry of a static method of a class initialized at start: its callee
+          ;; is the method's guard-free entry C_m_NoInit (Futamura F4, arbace/j2g/start.ae)
+          (and (> i 0) (== (.-Function (aget raw (- i 1))) (+ (.-Function fr) "_NoInit")))
+          (do)
+          ;; the caller of a try body's function literal: the literal's frame stands for it
+          (and (> i 0) (isLiteralOf (.-Function (aget raw (- i 1))) (.-Function fr)))
+          (do)
+          (and top (or (== (.-method f) "fillInStackTrace")
+                       (and (== (.-method f) "<init>") (isThrowableClass (.-cls f)))))
+          (do)
+          ;; a walk: one frame a reflective call (Method.invoke's own), not its helpers
+          (and walk (isReflection (.-Function fr)) (not (isReflectCall (.-Function fr))))
+          (do)
+          :else
+          (do
+            (set! top false)
+            (set! popped false)
+            (set! (.-refl f) (isReflection (.-Function fr)))
+            (set! (.-rcall f) (isReflectCall (.-Function fr)))
+            (when walk
+              (set! (.-k f) (ForName (.-cls f)))
+              ;; java.lang.invoke's internals, jrt's own invokers of method handles
+              ;; (jdk.internal.jrt.Invokers: GetCallerClassTest's invokeExact, t04612) and a
+              ;; lambda's class (HiddenFrames, t04613): hidden, as the JVM's hidden classes
+              (set! (.-hidden f) (or (strings/HasPrefix (.-cls f) "java.lang.invoke.")
+                                     (strings/HasPrefix (.-cls f) "jdk.internal.jrt.Invokers")
+                                     (strings/Contains (.-cls f) "$$Lambda"))))
+            (set! fs (append fs f))))))
+    ;; interpreted frames whose entry's Go frame is not among the captured ones (a trace's 1024 Go
+    ;; frames end in the interpreter): the frames below the last captured, in order
+    (while (and (not stop) (> (len it) 0))
+      (let [x (aget it 0)]
+        (set! it (subslice it 1))
+        (when (or walk (== (bit-and (.-flags x) 2) 0))
+          (set! fs (append fs (lit jframe :cls (.-cls x) :method (.-method x) :file (.-file x) :line (.-line x)
+                                   :k (.-k x) :hidden (!= (bit-and (.-flags x) 2) 0)))))
+        (when (== (bit-and (.-flags x) 5) 5)
+          (set! stop true))))
+    (when (and (not walk) (> (len fs) 1024))
+      (set! fs (subslice fs _ 1024)))
+    fs))
+
+(go/func StackWalker_Frames0_I__O1_native
+  "StackWalker_Frames0_I__O1_native is jrt's StackWalker.frames0 (overlay/jdk/java.base/java/lang/
+StackWalker.java; queue 416): the current thread's frames from the caller of the StackWalker method
+that called it (StackWalker's own frames left out), two slots a frame, its Class and its
+StackTraceElement; a frame whose class is not known (an evaluated fn's, goi's) left out; the reflection
+frames when show has bit 1, the hidden frames when it has bit 2.\n"
+  ^{:tag (* RefArray)} [^int32 show]
+  (let [all (stackFrames (rawFrames (callersAll 1)) (evalTrace) (goiTrace) (interpFrames (interpTrace)) true)
+        ^{:tag (slice jframe)} fs nil
+        lead true]
+    (range [_ f all]
+      (when (and lead (strings/HasPrefix (.-cls f) "java.lang.StackWalker"))
+        (continue))
+      (set! lead false)
+      (cond
+        (== (.-k f) nil) (do)
+        (and (.-hidden f) (== (bit-and show 2) 0)) (do)
+        (and (.-refl f) (== (bit-and show 1) 0)) (do)
+        :else (set! fs (append fs f))))
+    (let [a (NewRefArray Object_class (conv int32 (* 2 (len fs))))]
+      (range [i f fs]
+        (aset (.-A a) (* 2 i) (.-k f))
+        (aset (.-A a) (+ (* 2 i) 1) (frameElement (.-cls f) (.-method f) (.-file f) (conv int32 (.-line f)))))
+      a)))
+
+;; ---------------------------------------------------------------------------------------
+;; StackTraceElement (shim, final)
+
+(go/type StackTraceElement
+  "StackTraceElement is java.lang.StackTraceElement, jdk26u's fields (its serial form,
+serial_classes.ae): the class loader's name, the module's name and version, the format (bit 1: the
+loader is a built-in one, its name not shown; bit 2: a JDK module, its version not shown).\n"
+  (struct Object
+          ^{:tag (* String)} classLoaderName
+          ^{:tag (* String)} moduleName
+          ^{:tag (* String)} moduleVersion
+          ^{:tag (* String)} declaringClass
+          ^{:tag (* String)} methodName
+          ^{:tag (* String)} fileName
+          ^int32 lineNumber
+          ^int8 format))
+
+(go/var StackTraceElement_class
+  (Define (addr (lit ClassInfo :Name "java.lang.StackTraceElement" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Serializable_class)
+                     :Go "arbace/jrt.StackTraceElement"))))
+
+;; The cast j2g's dyn slots use for a result of this class (StackWalker$StackFrame's toStackTraceElement, an
+;; interface in the world since jdk/ was regenerated on 2026-11-20).
+(go/func StackTraceElement_Cast ^{:tag (* StackTraceElement)} [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert (* StackTraceElement) x)]
+    (when (not ok) (panic (ClassCast x StackTraceElement_class)))
+    v))
+
+(go/func StackTraceElement_New_String_String_String_I
+  "StackTraceElement_New_String_String_String_I is new StackTraceElement(declaringClass,
+methodName, fileName, lineNumber).\n"
+  ^{:tag (* StackTraceElement)}
+  [^{:tag (* String)} cls ^{:tag (* String)} method ^{:tag (* String)} file ^int32 line]
+  (when (== cls nil)
+    (panic (NullPointerException_New_String (Str "Declaring class is null"))))
+  (when (== method nil)
+    (panic (NullPointerException_New_String (Str "Method name is null"))))
+  (addr (lit StackTraceElement :declaringClass cls :methodName method :fileName file :lineNumber line)))
+
+(go/func StackTraceElement_New_String_String_String_String_String_String_I
+  "StackTraceElement_New_String_String_String_String_String_String_I is new StackTraceElement(classLoaderName,
+moduleName, moduleVersion, declaringClass, methodName, fileName, lineNumber) (jdk26u's, java-design-1122): the
+loader's and the module's names and the version as given, the format 0 (each shown by toString when not empty).\n"
+  ^{:tag (* StackTraceElement)}
+  [^{:tag (* String)} loader ^{:tag (* String)} module ^{:tag (* String)} version
+   ^{:tag (* String)} cls ^{:tag (* String)} method ^{:tag (* String)} file ^int32 line]
+  (let [e (StackTraceElement_New_String_String_String_I cls method file line)]
+    (set! (.-classLoaderName e) loader)
+    (set! (.-moduleName e) module)
+    (set! (.-moduleVersion e) version)
+    e))
+
+(go/method Ref ^any [^{:tag (* StackTraceElement)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* StackTraceElement)} t] StackTraceElement_class)
+(go/method Clone__O ^any [^{:tag (* StackTraceElement)} t] (panic (CloneNotSupported t)))
+(go/method Is_Serializable [^{:tag (* StackTraceElement)} t])
+(go/method GetClassName__String ^{:tag (* String)} [^{:tag (* StackTraceElement)} t] (.-declaringClass t))
+(go/method GetMethodName__String ^{:tag (* String)} [^{:tag (* StackTraceElement)} t] (.-methodName t))
+(go/method GetFileName__String ^{:tag (* String)} [^{:tag (* StackTraceElement)} t] (.-fileName t))
+(go/method GetLineNumber__I ^int32 [^{:tag (* StackTraceElement)} t] (.-lineNumber t))
+(go/method IsNativeMethod__Z ^bool [^{:tag (* StackTraceElement)} t] (== (.-lineNumber t) -2))
+(go/method GetClassLoaderName__String ^{:tag (* String)} [^{:tag (* StackTraceElement)} t] (.-classLoaderName t))
+(go/method GetModuleName__String ^{:tag (* String)} [^{:tag (* StackTraceElement)} t] (.-moduleName t))
+(go/method GetModuleVersion__String ^{:tag (* String)} [^{:tag (* StackTraceElement)} t] (.-moduleVersion t))
+
+(go/func frameElement
+  "frameElement is a frame's StackTraceElement as the JVM fills it (StackTraceElement.of and
+computeFormat): a JDK class's (java., javax., jdk., sun.) in the module java.base of the boot loader,
+its version that of the run time (java.base's, the JDK build's short version: JCS192), the format both bits (shown as java.base/C.m(...)); another class's
+of the application loader \"app\", the format the built-in loader's bit (shown as C.m(...)).\n"
+  ^{:tag (* StackTraceElement)} [^string cls ^string method ^string file ^int32 line]
+  (let [e (StackTraceElement_New_String_String_String_I (Str cls) (Str method) (Str file) line)]
+    (if (or (strings/HasPrefix cls "java.") (strings/HasPrefix cls "javax.")
+            (strings/HasPrefix cls "jdk.") (strings/HasPrefix cls "sun."))
+      (do
+        (set! (.-moduleName e) (Str "java.base"))
+        (set! (.-moduleVersion e) (Str jdkVersionShort))
+        (set! (.-format e) 3))
+      (do
+        (set! (.-classLoaderName e) (Str "app"))
+        (set! (.-format e) 1)))
+    e))
+
+(go/func nonEmpty ^bool [^{:tag (* String)} s] (and (!= s nil) (> (len (.-value s)) 0)))
+
+(go/method ToString__String
+  "ToString__String is jdk26u's StackTraceElement.toString: [loader/][module[@version]/]
+class.method(file:line), the loader's name left out for a built-in loader and the version for a JDK
+module (format), with (Native Method) and (Unknown Source).\n"
+  ^{:tag (* String)} [^{:tag (* StackTraceElement)} t]
+  (let [s ""]
+    (when (and (== (bit-and (.-format t) 1) 0) (nonEmpty (.-classLoaderName t)))
+      (set! s (+ (.String (.-classLoaderName t)) "/")))
+    (when (nonEmpty (.-moduleName t))
+      (set! s (+ s (.String (.-moduleName t))))
+      (when (and (== (bit-and (.-format t) 2) 0) (nonEmpty (.-moduleVersion t)))
+        (set! s (+ s "@" (.String (.-moduleVersion t))))))
+    (when (!= s "")
+      (set! s (+ s "/")))
+    (set! s (+ s (.String (.-declaringClass t)) "." (.String (.-methodName t)) "("))
+    (cond
+      (== (.-lineNumber t) -2) (set! s (+ s "Native Method"))
+      (== (.-fileName t) nil) (set! s (+ s "Unknown Source"))
+      (>= (.-lineNumber t) 0) (set! s (+ s (.String (.-fileName t)) ":" (strconv/Itoa (conv int (.-lineNumber t)))))
+      :else (set! s (+ s (.String (.-fileName t)))))
+    (Str (+ s ")"))))
+
+(go/method Equals_O__Z
+  "Equals_O__Z is jdk26u's StackTraceElement.equals: every field but the format.\n"
+  ^bool [^{:tag (* StackTraceElement)} t ^any o]
+  (let [(values e ok) (assert (* StackTraceElement) o)]
+    (when (or (not ok) (== e nil))
+      (return false))
+    (and (== (.-lineNumber t) (.-lineNumber e))
+         (.Equals_O__Z (.-declaringClass t) (.-declaringClass e))
+         (stringsEqual (.-classLoaderName t) (.-classLoaderName e))
+         (stringsEqual (.-moduleName t) (.-moduleName e))
+         (stringsEqual (.-moduleVersion t) (.-moduleVersion e))
+         (stringsEqual (.-methodName t) (.-methodName e))
+         (stringsEqual (.-fileName t) (.-fileName e)))))
+
+(go/func stringsEqual ^bool [^{:tag (* String)} a ^{:tag (* String)} b]
+  (when (== a nil)
+    (return (== b nil)))
+  (.Equals_O__Z a (.Ref b)))
+
+(go/func stringHash ^int32 [^{:tag (* String)} s]
+  (when (== s nil)
+    (return 0))
+  (.HashCode__I s))
+
+(go/method HashCode__I
+  "HashCode__I is jdk26u's StackTraceElement.hashCode.\n"
+  ^int32 [^{:tag (* StackTraceElement)} t]
+  (let [r (+ (* 31 (.HashCode__I (.-declaringClass t))) (.HashCode__I (.-methodName t)))]
+    (set! r (+ (* 31 r) (stringHash (.-classLoaderName t))))
+    (set! r (+ (* 31 r) (stringHash (.-moduleName t))))
+    (set! r (+ (* 31 r) (stringHash (.-moduleVersion t))))
+    (set! r (+ (* 31 r) (stringHash (.-fileName t))))
+    (+ (* 31 r) (.-lineNumber t))))

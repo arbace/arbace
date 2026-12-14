@@ -1,0 +1,457 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/DecHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code FullInstructionSequence JumpInstruction SwitchInstruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.code DeadCodeHelper)
+        '(decompiler.modules.decompiler.exps Exprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              Statement
+                                              Statement$EdgeDirection
+                                              Statement$LastBasicType
+                                              Statement$StatementType)
+        '(java.util ArrayList BitSet HashSet List Set)
+        '(java.util.function Predicate))
+
+(defclass ^:public ^:final DecHelper
+  (method ^:public ^:static checkStatementExceptions ^boolean [^{:tag (List (? extends Statement))} lst]
+    (let [^{:tag (Set Statement)} all (^:diamond HashSet. lst)
+          ^{:tag (Set Statement)} handlers (^:diamond HashSet.)
+          ^:mutable ^{:tag (Set Statement)} intersection nil]
+      (for-each [^Statement stat lst]
+        (let [^{:tag (Set Statement)} setNew (.getNeighboursSet
+                                               stat
+                                               StatEdge/TYPE_EXCEPTION
+                                               Statement$EdgeDirection/FORWARD)]
+          (if (nil? intersection)
+              (set! intersection setNew)
+              (let [^{:tag (HashSet Statement)} interclone (^:diamond HashSet. intersection)]
+                (.removeAll interclone setNew)
+                (.retainAll intersection setNew)
+                (.removeAll setNew intersection)
+                (.addAll handlers interclone)
+                (.addAll handlers setNew)))))
+      (for-each [^Statement stat handlers]
+        (when (or (not (.contains all stat))
+                  (not (.containsAll all (.getNeighbours stat 2 Statement$EdgeDirection/BACKWARD))))
+          (return false)))
+      (loop [^int i 1]
+        (when (< i (.size lst))
+          (let [stat (cast Statement (.get lst i))]
+            (if (and (not (.isEmpty (.getPredecessorEdges stat 2))) (not (.contains handlers stat)))
+                (return false)
+                (recur (unchecked-inc-int i))))))
+      true))
+
+  (method ^:public ^:static isChoiceStatement ^boolean [^Statement head
+                                                        ^{:tag (List (? super Statement))} lst]
+    (let [^:mutable ^Statement post nil
+          ^{:tag (Set Statement)} setDest (.getNeighboursSet head 1 Statement$EdgeDirection/FORWARD)]
+      (if (.contains setDest head)
+          false
+          (let [^:mutable ^boolean repeat false]
+            (loop []
+              (.clear lst)
+              (set! repeat false)
+              (.remove setDest post)
+              (for-each [^Statement stat setDest]
+                (if (not (identical? (.getLastBasicType stat) Statement$LastBasicType/GENERAL))
+                    (do
+                      (when (or (some? post) (DecHelper/defaultGroupPending head stat))
+                        (return false))
+                      (set! post stat)
+                      (set! repeat true)
+                      (break))
+                    (let [^{:tag (Set Statement)} setPred (.getNeighboursSet
+                                                            stat
+                                                            1
+                                                            Statement$EdgeDirection/BACKWARD)]
+                      (.remove setPred head)
+                      (when (.contains setPred stat) (return false))
+                      (if (or (or (not (.containsAll setDest setPred)) (> (.size setPred) 1))
+                              (DecHelper/breaksToChoiceExit head stat))
+                          (do
+                            (when (some? post) (return false))
+                            (set! post stat)
+                            (set! repeat true)
+                            (break))
+                          (do
+                            (when (== (.size setPred) 1)
+                              (let [^:mutable pred (cast Statement (.next (.iterator setPred)))]
+                                (while (.contains lst pred)
+                                  (let [^{:tag (Set Statement)} setPredTemp (.getNeighboursSet
+                                                                              pred
+                                                                              1
+                                                                              Statement$EdgeDirection/BACKWARD)]
+                                    (.remove setPredTemp head)
+                                    (when (.isEmpty setPredTemp) (break))
+                                    (set! pred (cast Statement (.next (.iterator setPredTemp))))
+                                    (when (identical? pred stat) (return false))))))
+                            (let [^{:tag (List StatEdge)} lstEdges (.getSuccessorEdges
+                                                                     stat
+                                                                     Statement/STATEDGE_DIRECT_ALL)]
+                              (cond
+                                (> (.size lstEdges) 1)
+                                  (let [^{:tag (Set Statement)} setSucc (.getNeighboursSet
+                                                                          stat
+                                                                          1073741824
+                                                                          Statement$EdgeDirection/FORWARD)]
+                                    (.retainAll setSucc setDest)
+                                    (when (> (.size setSucc) 0) (return false))
+                                    (when (some? post) (return false))
+                                    (set! post stat)
+                                    (set! repeat true)
+                                    (break))
+                                (== (.size lstEdges) 1)
+                                  (let [edge (cast StatEdge (.get lstEdges 0))]
+                                    (when (== (.getType edge) 1)
+                                      (let [statd (.getDestination edge)]
+                                        (when (identical? head statd) (return false))
+                                        (when (and
+                                                (not (identical? post statd))
+                                                (not (.contains setDest statd)))
+                                          (when (some? post) (return false))
+                                          (let [^{:tag (Set Statement)} set (.getNeighboursSet
+                                                                              statd
+                                                                              1
+                                                                              Statement$EdgeDirection/BACKWARD)]
+                                            (when (or
+                                                    (and
+                                                      (<= (.size set) 1)
+                                                      (not (DecHelper/pastCases head statd)))
+                                                    (DecHelper/insideCases head statd))
+                                              (return false))
+                                            (set! post statd)
+                                            (set! repeat true)
+                                            (break))))))))))))
+                (.add lst stat))
+              (when repeat (recur)))
+            (.add lst head)
+            (.remove lst post)
+            (.add lst 0 post)
+            true))))
+
+  (method ^:private ^:static defaultGroupPending ^boolean [^Statement head ^Statement stat]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))
+          dest (.getBasichead stat)]
+      (if (or (or (nil? seq) (nil? dest))
+              (not (identical? (.getLastBasicType head) Statement$LastBasicType/SWITCH)))
+          false
+          (if-instance [^BasicBlockStatement block head]
+            (if-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+              (let [target (.getStartInstruction (.getBlock dest))
+                    def (.getDefaultDestination sw)]
+                (if (or (or (< def 0) (>= def (.length seq)))
+                        (not (== (.-startOffset (.getInstr seq def)) target)))
+                    false
+                    (do
+                      (for-each [^int index (.getDestinations sw)]
+                        (when (or (or (< index 0) (>= index (.length seq)))
+                                  (> (.-startOffset (.getInstr seq index)) target))
+                          (return false)))
+                      (let [^:mutable past false]
+                        (loop [^int i 0]
+                          (when (< i (.length seq))
+                            (let [instr (.getInstr seq i)]
+                              (if (and (> (.-startOffset instr) (.-startOffset sw))
+                                       (< (.-startOffset instr) target))
+                                  (if-instance [^JumpInstruction jump instr]
+                                    (if (>= (.-destination jump) 0)
+                                        (if (< (.-destination jump) (.length seq))
+                                            (let [landing (.-startOffset
+                                                            (.getInstr seq (.-destination jump)))]
+                                              (when (== landing target) (return false))
+                                              (set!
+                                                past
+                                                (let [a-1 past b-2 (> landing target)] (or a-1 b-2)))
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i)))
+                                    (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i))))))
+                        past))))
+              false)
+            false))))
+
+  (method ^:private ^:static breaksToChoiceExit ^boolean [^Statement head ^Statement stat]
+    (or (DecHelper/jumpsToBlock head stat true) (DecHelper/breaksPastCases head stat)))
+
+  (method ^:private ^:static breaksPastCases ^boolean [^Statement head ^Statement stat]
+    (let [seq (cast
+                FullInstructionSequence
+                (DecompilerContext/getContextProperty DecompilerContext/CURRENT_METHOD_SEQUENCE))
+          dest (.getBasichead stat)]
+      (if (or (or (nil? seq) (nil? dest))
+              (not (identical? (.getLastBasicType head) Statement$LastBasicType/SWITCH)))
+          false
+          (if-instance [^BasicBlockStatement block head]
+            (if-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+              (DecHelper/jumpsPastCases seq sw (.getStartInstruction (.getBlock dest)))
+              false)
+            false))))
+
+  (method ^:private ^:static jumpsPastCases ^boolean [^FullInstructionSequence seq
+                                                      ^SwitchInstruction sw ^int target]
+    (let [def (.getDefaultDestination sw)]
+      (if (or (or (< def 0) (>= def (.length seq)))
+              (not (== (.-startOffset (.getInstr seq def)) target)))
+          false
+          (let [^:mutable ^int last -1]
+            (for-each [^int index (.getDestinations sw)]
+              (when (and (>= index 0) (< index (.length seq)))
+                (let [at (.-startOffset (.getInstr seq index))]
+                  (when (> at target) (return false))
+                  (when-not (== at target) (set! last (Math/max last at))))))
+            (loop [^int i 0]
+              (when (< i (.length seq))
+                (if-instance [^JumpInstruction jump (.getInstr seq i)]
+                  (if (or (== (.-opcode jump) 167) (== (.-opcode jump) 200))
+                      (if (> (.-startOffset jump) (.-startOffset sw))
+                          (if (< (.-startOffset jump) target)
+                              (if (>= (.-destination jump) 0)
+                                  (if (< (.-destination jump) (.length seq))
+                                      (if (== (.-startOffset (.getInstr seq (.-destination jump)))
+                                              target)
+                                          (if (or
+                                                (< (.-startOffset jump) last)
+                                                (and
+                                                  (< (unchecked-add-int i 1) (.length seq))
+                                                  (==
+                                                    (.-startOffset
+                                                      (.getInstr seq (unchecked-add-int i 1)))
+                                                    target)))
+                                              (return true)
+                                              (recur (unchecked-inc-int i)))
+                                          (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i)))
+                                  (recur (unchecked-inc-int i)))
+                              (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))))
+            false))))
+
+  (method ^:public ^:static jumpsToBlock ^boolean [^Statement head ^Statement stat ^boolean forward]
+    (let [dest (.getBasichead stat)]
+      (and (some? dest)
+           (DecHelper/jumpsToOffset head (.getStartInstruction (.getBlock dest)) forward))))
+
+  (method ^:public ^:static jumpsToOffset ^boolean [^Statement head ^int target ^boolean forward]
+    (if (not (identical? (.getLastBasicType head) Statement$LastBasicType/SWITCH))
+        false
+        (if-instance [^BasicBlockStatement block head]
+          (let [seq (cast FullInstructionSequence
+                          (DecompilerContext/getContextProperty
+                            DecompilerContext/CURRENT_METHOD_SEQUENCE))]
+            (when (and (some? seq) (>= target 0))
+              (when-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+                (for-each [^int index (.getDestinations sw)]
+                  (when (and (>= index 0) (< index (.length seq)))
+                    (when-instance [^JumpInstruction jump (.getInstr seq index)]
+                      (when (or (== (.-opcode jump) 167) (== (.-opcode jump) 200))
+                        (let [jumped (.-destination jump)]
+                          (when (and (and (and (>= jumped 0) (< jumped (.length seq)))
+                                          (== (.-startOffset (.getInstr seq jumped)) target))
+                                     (or (not forward)
+                                         (> target (.-startOffset (.getInstr seq index)))))
+                            (return true)))))))))
+            false)
+          false)))
+
+  (method ^:public ^:static pastCases ^boolean [^Statement head ^Statement stat]
+    (if (not (identical? (.getLastBasicType head) Statement$LastBasicType/SWITCH))
+        false
+        (if-instance [^BasicBlockStatement block head]
+          (let [seq (cast FullInstructionSequence
+                          (DecompilerContext/getContextProperty
+                            DecompilerContext/CURRENT_METHOD_SEQUENCE))
+                dest (.getBasichead stat)]
+            (if (and (some? seq) (some? dest))
+                (if-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+                  (let [target (.getStartInstruction (.getBlock dest))]
+                    (if (<= target (.-startOffset sw))
+                        false
+                        (let [^:mutable ^int last -1
+                              destinations (.getDestinations sw)]
+                          (loop [^int i 0]
+                            (when (<= i (alength destinations))
+                              (let [^int index (if (== i (alength destinations))
+                                                   (.getDefaultDestination sw)
+                                                   (aget destinations i))]
+                                (when (or (< index 0) (>= index (.length seq))) (return false))
+                                (let [at (.-startOffset (.getInstr seq index))]
+                                  (when (>= at target) (return false))
+                                  (set! last (Math/max last at))
+                                  (recur (unchecked-inc-int i))))))
+                          (let [at (cast Integer
+                                         (.get (.offsetToIndex seq) (Integer/valueOf target)))]
+                            (if (or (nil? at)
+                                    (not (DeadCodeHelper/startsWithEmptyStack (.getInstr seq at))))
+                                false
+                                (do
+                                  (loop [^int i 0]
+                                    (when (< i (.length seq))
+                                      (let [instr (.getInstr seq i)]
+                                        (if-instance [^JumpInstruction jump instr]
+                                          (if (or
+                                                (== (.-opcode instr) 167)
+                                                (== (.-opcode instr) 200))
+                                              (if (> (.-startOffset instr) (.-startOffset sw))
+                                                  (if (< (.-startOffset instr) target)
+                                                      (if (>= (.-destination jump) 0)
+                                                          (if (< (.-destination jump) (.length seq))
+                                                              (if (==
+                                                                    (.-startOffset
+                                                                      (.getInstr
+                                                                        seq
+                                                                        (.-destination jump)))
+                                                                    target)
+                                                                  (if (or
+                                                                        (<
+                                                                          (.-startOffset instr)
+                                                                          last)
+                                                                        (and
+                                                                          (<
+                                                                            (unchecked-add-int i 1)
+                                                                            (.length seq))
+                                                                          (==
+                                                                            (.-startOffset
+                                                                              (.getInstr
+                                                                                seq
+                                                                                (unchecked-add-int
+                                                                                  i
+                                                                                  1)))
+                                                                            target)))
+                                                                      (return true)
+                                                                      (recur (unchecked-inc-int i)))
+                                                                  (recur (unchecked-inc-int i)))
+                                                              (recur (unchecked-inc-int i)))
+                                                          (recur (unchecked-inc-int i)))
+                                                      (recur (unchecked-inc-int i)))
+                                                  (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i)))
+                                          (recur (unchecked-inc-int i))))))
+                                  false))))))
+                  false)
+                false))
+          false)))
+
+  (method ^:public ^:static insideCases ^boolean [^Statement head ^Statement stat]
+    (if (not (identical? (.getLastBasicType head) Statement$LastBasicType/SWITCH))
+        false
+        (if-instance [^BasicBlockStatement block head]
+          (let [seq (cast FullInstructionSequence
+                          (DecompilerContext/getContextProperty
+                            DecompilerContext/CURRENT_METHOD_SEQUENCE))
+                dest (.getBasichead stat)]
+            (if (and (some? seq) (some? dest))
+                (if-instance [^SwitchInstruction sw (.getLastInstruction (.getBlock block))]
+                  (let [target (.getStartInstruction (.getBlock dest))]
+                    (if (or (<= target (.-startOffset sw))
+                            (DecHelper/jumpsToOffset head target true))
+                        false
+                        (do
+                          (for-each [^int index (.getDestinations sw)]
+                            (when (and (and (>= index 0) (< index (.length seq)))
+                                       (> (.-startOffset (.getInstr seq index)) target))
+                              (return true)))
+                          (let [def (.getDefaultDestination sw)]
+                            (if (and (and (>= def 0) (< def (.length seq)))
+                                     (> (.-startOffset (.getInstr seq def)) target))
+                                true
+                                (do
+                                  (loop [^int i 0]
+                                    (when (< i (.length seq))
+                                      (let [instr (.getInstr seq i)]
+                                        (if (and
+                                              (> (.-startOffset instr) (.-startOffset sw))
+                                              (< (.-startOffset instr) target))
+                                            (if-instance [^JumpInstruction jump instr]
+                                              (if (or
+                                                    (== (.-opcode instr) 167)
+                                                    (== (.-opcode instr) 200))
+                                                  (if (>= (.-destination jump) 0)
+                                                      (if (< (.-destination jump) (.length seq))
+                                                          (if (>
+                                                                (.-startOffset
+                                                                  (.getInstr
+                                                                    seq
+                                                                    (.-destination jump)))
+                                                                target)
+                                                              (if-instance [^JumpInstruction back
+                                                                              (.getInstr
+                                                                                seq
+                                                                                (.-destination jump))]
+                                                                (if (or
+                                                                      (== (.-opcode back) 167)
+                                                                      (== (.-opcode back) 200))
+                                                                    (if (>= (.-destination back) 0)
+                                                                        (if (<
+                                                                              (.-destination back)
+                                                                              (.length seq))
+                                                                            (if (<=
+                                                                                  (.-startOffset
+                                                                                    (.getInstr
+                                                                                      seq
+                                                                                      (.-destination
+                                                                                        back)))
+                                                                                  (.-startOffset sw))
+                                                                                (return true)
+                                                                                (recur
+                                                                                  (unchecked-inc-int
+                                                                                    i)))
+                                                                            (recur
+                                                                              (unchecked-inc-int i)))
+                                                                        (recur
+                                                                          (unchecked-inc-int i)))
+                                                                    (recur (unchecked-inc-int i)))
+                                                                (recur (unchecked-inc-int i)))
+                                                              (recur (unchecked-inc-int i)))
+                                                          (recur (unchecked-inc-int i)))
+                                                      (recur (unchecked-inc-int i)))
+                                                  (recur (unchecked-inc-int i)))
+                                              (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i))))))
+                                  false))))))
+                  false)
+                false))
+          false)))
+
+  (method ^:public ^:static breaksToStatement ^boolean [^Statement head ^Statement stat]
+    (if (DecHelper/jumpsToBlock head stat false)
+        true
+        (let [offsets (BitSet.)]
+          (.getOffset stat offsets)
+          (DecHelper/jumpsToOffset head (.nextSetBit offsets 0) false))))
+
+  (method ^:public ^:static getUniquePredExceptions ^{:tag (Set Statement)} [^Statement head]
+    (let [^{:tag (Set Statement)} setHandlers (^:diamond HashSet.
+                                                (.getNeighbours
+                                                  head
+                                                  2
+                                                  Statement$EdgeDirection/FORWARD))]
+      (.removeIf setHandlers
+                 (lambda Predicate ^boolean [^Statement statement]
+                   (> (.size (.getPredecessorEdges statement 2)) 1)))
+      setHandlers))
+
+  (method ^:public ^:static invalidHeadMerge ^boolean [^Statement head]
+    (when (DecompilerContext/getOption "try-loop-fix")
+      (let [ifhead (DecHelper/findIfHead head)]
+        (when (and (some? ifhead) (.contains (.getContinueSet head) (.getFirst ifhead)))
+          (return true))))
+    false)
+
+  (method ^:private ^:static findIfHead ^Statement [^:mutable ^Statement head]
+    (while (and (some? head) (not (identical? (.-type head) Statement$StatementType/IF)))
+      (when-not (identical? (.-type head) Statement$StatementType/SEQUENCE) (return nil))
+      (set! head (.getFirst head)))
+    head)
+
+  (method ^:public ^:static copyExprentList ^{:tag (List Exprent)} [^{:tag (List (? extends Exprent))} lst]
+    (let [^{:tag (List Exprent)} ret (^:diamond ArrayList.)]
+      (for-each [^Exprent expr lst] (.add ret (.copy expr)))
+      ret)))

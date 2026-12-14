@@ -1,0 +1,242 @@
+;; Converted from jdk26u src/java.base/share/classes/jdk/internal/module/ModuleReferences.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.module)
+
+(import '(java.io File IOError IOException InputStream UncheckedIOException)
+        '(java.lang.module ModuleReader ModuleReference)
+        '(java.net URI)
+        '(java.nio ByteBuffer)
+        '(java.nio.file FileVisitOption Files Path)
+        '(java.util List Objects Optional)
+        '(java.util.concurrent.locks Lock ReadWriteLock ReentrantReadWriteLock)
+        '(java.util.function Function Predicate Supplier)
+        '(java.util.jar JarEntry JarFile)
+        '(java.util.stream Stream)
+        '(java.util.zip ZipFile)
+        '(jdk.internal.jmod JmodFile JmodFile$Entry JmodFile$Section)
+        '(sun.net.www ParseUtil))
+
+(defclass ModuleReferences
+  (constructor ^:private [this])
+
+  (method ^:private ^:static newModule ^ModuleReference [^ModuleInfo$Attributes attrs ^URI uri
+                                                         ^{:tag (Supplier ModuleReader)} supplier
+                                                         ^ModulePatcher patcher
+                                                         ^ModuleHashes$HashSupplier hasher]
+    (let [^:mutable ^ModuleReference mref (ModuleReferenceImpl.
+                                            (.descriptor attrs)
+                                            uri
+                                            supplier
+                                            nil
+                                            (.target attrs)
+                                            (.recordedHashes attrs)
+                                            hasher
+                                            (.moduleResolution attrs))]
+      (when (some? patcher) (set! mref (.patchIfNeeded patcher mref)))
+      mref))
+
+  (method ^:static newJarModule ^ModuleReference [^ModuleInfo$Attributes attrs
+                                                  ^ModulePatcher patcher ^Path file]
+    (let [uri (.toUri file)
+          fileString (.toString file)
+          ^{:tag (Supplier ModuleReader)} supplier (anon ^:diamond (Supplier ModuleReader) []
+                                                     (method ^:public get ^ModuleReader [this]
+                                                       (JarModuleReader. fileString uri)))
+          ^ModuleHashes$HashSupplier hasher (anon ModuleHashes$HashSupplier []
+                                              (method ^:public generate ^byte/1 [this
+                                                                                 ^String algorithm]
+                                                (ModuleHashes/computeHash supplier algorithm)))]
+      (ModuleReferences/newModule attrs uri supplier patcher hasher)))
+
+  (method ^:static newJModModule ^ModuleReference [^ModuleInfo$Attributes attrs ^Path file]
+    (let [uri (.toUri file)
+          ^{:tag (Supplier ModuleReader)} supplier (lambda Supplier ^ModuleReader []
+                                                     (JModModuleReader. file uri))
+          hasher (lambda ModuleHashes$HashSupplier ^byte/1 [^String a]
+                   (ModuleHashes/computeHash supplier a))]
+      (ModuleReferences/newModule attrs uri supplier nil hasher)))
+
+  (method ^:static newExplodedModule ^ModuleReference [^ModuleInfo$Attributes attrs
+                                                       ^ModulePatcher patcher ^Path dir]
+    (let [^{:tag (Supplier ModuleReader)} supplier (lambda Supplier ^ModuleReader []
+                                                     (ExplodedModuleReader. dir))]
+      (ModuleReferences/newModule attrs (.toUri dir) supplier patcher nil)))
+
+  (defclass ^:abstract ^:static SafeCloseModuleReader
+    :implements [ModuleReader]
+
+    (field ^:private ^:final ^ReadWriteLock lock (ReentrantReadWriteLock.))
+
+    (field ^:private ^:final ^Lock readLock (.readLock lock))
+
+    (field ^:private ^:final ^Lock writeLock (.writeLock lock))
+
+    (field ^:private ^boolean closed)
+
+    (constructor [this])
+
+    (method ^:abstract implFind :throws [IOException] ^{:tag (Optional URI)} [this ^String name])
+
+    (method ^:abstract implOpen :throws [IOException] ^{:tag (Optional InputStream)} [this
+                                                                                      ^String name])
+
+    (method ^:abstract implList :throws [IOException] ^{:tag (Stream String)} [this])
+
+    (method ^:abstract implClose :throws [IOException] ^void [this])
+
+    (method ^:public ^:final find :throws [IOException] ^{:tag (Optional URI)} [this ^String name]
+      (.lock readLock)
+      (try
+        (if (not closed) (.implFind this name) (throw (IOException. "ModuleReader is closed")))
+        (finally (.unlock readLock))))
+
+    (method ^:public ^:final open :throws [IOException] ^{:tag (Optional InputStream)} [this
+                                                                                        ^String name]
+      (.lock readLock)
+      (try
+        (if (not closed) (.implOpen this name) (throw (IOException. "ModuleReader is closed")))
+        (finally (.unlock readLock))))
+
+    (method ^:public ^:final list :throws [IOException] ^{:tag (Stream String)} [this]
+      (.lock readLock)
+      (try
+        (if (not closed) (.implList this) (throw (IOException. "ModuleReader is closed")))
+        (finally (.unlock readLock))))
+
+    (method ^:public ^:final close :throws [IOException] ^void [this]
+      (.lock writeLock)
+      (try (when-not closed (set! closed true) (.implClose this)) (finally (.unlock writeLock)))))
+
+  (defclass ^:static JarModuleReader
+    :extends SafeCloseModuleReader
+
+    (field ^:private ^:final ^JarFile jf)
+
+    (field ^:private ^:final ^URI uri)
+
+    (method ^:static newJarFile ^JarFile [^String path]
+      (try
+        (JarFile. (File. path) true ZipFile/OPEN_READ (JarFile/runtimeVersion))
+        (catch IOException ioe (throw (UncheckedIOException. ioe)))))
+
+    (constructor [this ^String path ^URI uri]
+      (set! (.-jf this) (JarModuleReader/newJarFile path))
+      (set! (.-uri this) uri))
+
+    (method ^:private getEntry ^JarEntry [this ^String name]
+      (.getJarEntry jf (cast String (Objects/requireNonNull name))))
+
+    (method implFind :throws [IOException] ^{:tag (Optional URI)} [this ^:mutable ^String name]
+      (let [je (.getEntry this name)]
+        (if (some? je)
+            (do
+              (when (.isMultiRelease jf) (set! name (.getRealName je)))
+              (when (and (.isDirectory je) (not (.endsWith name "/")))
+                (set! name (java-str name "/")))
+              (let [encodedPath (ParseUtil/encodePath name false)
+                    uris (java-str "jar:" uri "!/" encodedPath)]
+                (Optional/of (URI/create uris))))
+            (Optional/empty))))
+
+    (method implOpen :throws [IOException] ^{:tag (Optional InputStream)} [this ^String name]
+      (let [je (.getEntry this name)]
+        (if (some? je) (Optional/of (.getInputStream jf je)) (Optional/empty))))
+
+    (method implList :throws [IOException] ^{:tag (Stream String)} [this]
+      (let [^{:tag (List String)} names (.toList
+                                          (.map (.versionedStream jf)
+                                                (method-ref
+                                                  Function
+                                                  ^String [JarEntry]
+                                                  JarEntry/.getName)))]
+        (.stream names)))
+
+    (method implClose :throws [IOException] ^void [this] (.close jf)))
+
+  (defclass ^:static JModModuleReader
+    :extends SafeCloseModuleReader
+
+    (field ^:private ^:final ^JmodFile jf)
+
+    (field ^:private ^:final ^URI uri)
+
+    (method ^:static newJmodFile ^JmodFile [^Path path]
+      (try (JmodFile. path) (catch IOException ioe (throw (UncheckedIOException. ioe)))))
+
+    (constructor [this ^Path path ^URI uri]
+      (set! (.-jf this) (JModModuleReader/newJmodFile path))
+      (set! (.-uri this) uri))
+
+    (method ^:private getEntry ^JmodFile$Entry [this ^String name]
+      (Objects/requireNonNull name)
+      (.getEntry jf JmodFile$Section/CLASSES name))
+
+    (method implFind ^{:tag (Optional URI)} [this ^:mutable ^String name]
+      (let [je (.getEntry this name)]
+        (if (some? je)
+            (do
+              (when (and (.isDirectory je) (not (.endsWith name "/")))
+                (set! name (java-str name "/")))
+              (let [encodedPath (ParseUtil/encodePath name false)
+                    uris (java-str "jmod:" uri "!/" encodedPath)]
+                (Optional/of (URI/create uris))))
+            (Optional/empty))))
+
+    (method implOpen :throws [IOException] ^{:tag (Optional InputStream)} [this ^String name]
+      (let [je (.getEntry this name)]
+        (if (some? je) (Optional/of (.getInputStream jf je)) (Optional/empty))))
+
+    (method implList :throws [IOException] ^{:tag (Stream String)} [this]
+      (let [^{:tag (List String)} names (.toList
+                                          (.map (.filter
+                                                  (.stream jf)
+                                                  (lambda Predicate ^boolean [^JmodFile$Entry e]
+                                                    (identical?
+                                                      (.section e)
+                                                      JmodFile$Section/CLASSES)))
+                                                (method-ref
+                                                  Function
+                                                  ^String [JmodFile$Entry]
+                                                  JmodFile$Entry/.name)))]
+        (.stream names)))
+
+    (method implClose :throws [IOException] ^void [this] (.close jf)))
+
+  (defclass ^:static ExplodedModuleReader
+    :implements [ModuleReader]
+
+    (field ^:private ^:final ^Path dir)
+
+    (field ^:private ^:volatile ^boolean closed)
+
+    (constructor [this ^Path dir] (set! (.-dir this) dir))
+
+    (method ^:private ensureOpen :throws [IOException] ^void [this]
+      (when closed (throw (IOException. "ModuleReader is closed"))))
+
+    (method ^:public find :throws [IOException] ^{:tag (Optional URI)} [this ^String name]
+      (.ensureOpen this)
+      (let [path (Resources/toFilePath dir name)]
+        (if (some? path)
+            (try
+              (Optional/of (.toUri path))
+              (catch IOError e (throw (cast IOException (.getCause e)))))
+            (Optional/empty))))
+
+    (method ^:public open :throws [IOException] ^{:tag (Optional InputStream)} [this ^String name]
+      (.ensureOpen this)
+      (let [path (Resources/toFilePath dir name)]
+        (if (some? path) (Optional/of (Files/newInputStream path)) (Optional/empty))))
+
+    (method ^:public read :throws [IOException] ^{:tag (Optional ByteBuffer)} [this ^String name]
+      (.ensureOpen this)
+      (let [path (Resources/toFilePath dir name)]
+        (if (some? path) (Optional/of (ByteBuffer/wrap (Files/readAllBytes path))) (Optional/empty))))
+
+    (method ^:public list :throws [IOException] ^{:tag (Stream String)} [this]
+      (.ensureOpen this)
+      (.filter (.map (Files/walk dir Integer/MAX_VALUE (new FileVisitOption/1 []))
+                     (lambda Function ^String [^Path f] (Resources/toResourceName dir f)))
+               (lambda Predicate ^boolean [^String s] (> (.length s) 0))))
+
+    (method ^:public close ^void [this] (set! closed true))))

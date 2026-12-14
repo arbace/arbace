@@ -1,0 +1,517 @@
+(ns arbace.repr.mlir.ops.gpu
+  "gpu's custom syntax (doc/mlir/OPS-E1.md, E1b): hand ports of mlir/lib/Dialect/GPU/IR/GPUDialect.cpp at llvmorg-23.1.5:
+  WarpExecuteOnLane0Op's parse, print and verify, GPUFuncOp's and LaunchOp's parse and print (with parseAttributions,
+  printAttributions, parseSizeAssignment, printSizeAssignment), and the custom directives of gpu's declarative formats
+  (parseAsyncDependencies, parseLaunchDimType, parseLaunchFuncOperands, parseOffloadingHandler and their printers); since
+  queue 633's E1d GPUFuncOp's verifyType and verifyBody and LaunchOp's verify and verifyRegions. Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]))
+
+(set! *warn-on-reflection* true)
+
+(defn- results-written?
+  "OpAsmParser::getNumResults() != 0 for the operation being parsed: its statement starts before its name (`%r = ` written)."
+  [p]
+  (let [^java.util.ArrayList frames (l/op-frames p)
+        ^objects fr (.get frames (dec (.size frames)))]
+    (not= (long (aget fr 1)) (long (aget fr 2)))))
+
+(def ^:private async-token-text "!gpu.async.token")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; gpu.warp_execute_on_lane_0
+
+(defn- implicit-yield [] (asm/implicit-op '(op [] gpu.yield [] :type (fn [] []))))
+
+(defn- print-warp-execute-on-lane-0
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: WarpExecuteOnLane0Op::print
+  [q op]
+  (let [[laneid & args] (asm/op-operands op)
+        arg-types (rest (asm/op-operand-types op))
+        result-types (asm/op-result-types op)]
+    (asm/print-string q "(")
+    (asm/print-operand q laneid)
+    (asm/print-string q ")")
+    (asm/print-string q (str "[" (c/int-value (c/get-attr op "warp_size")) "]"))
+    (when (seq args)
+      (asm/print-string q " args(")
+      (asm/print-operands q args)
+      (asm/print-string q " : ")
+      (doseq [[i t] (map-indexed vector arg-types)] (when (pos? i) (asm/print-string q ", ")) (asm/print-type q t))
+      (asm/print-string q ")"))
+    (when (seq result-types)
+      (asm/print-string q " -> (")
+      (doseq [[i t] (map-indexed vector result-types)] (when (pos? i) (asm/print-string q ", ")) (asm/print-type q t))
+      (asm/print-string q ")"))
+    (asm/print-string q " ")
+    (asm/print-region q (first (asm/op-regions op)) true (boolean (seq result-types)))
+    (asm/print-optional-attr-dict q (c/get-attrs op) ["warp_size"])))
+
+(defn- parse-warp-execute-on-lane-0
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: WarpExecuteOnLane0Op::parse
+  [p state]
+  ;; Parse predicate operand.
+  (asm/parse-lparen p)
+  (let [lane-id (asm/parse-operand p false)]
+    (asm/parse-rparen p)
+    (asm/parse-lsquare p)
+    (let [warp-size (asm/parse-integer p)]
+      (asm/parse-rsquare p)
+      (asm/add-attribute! state "warp_size" (c/i64-attr warp-size))
+      (asm/resolve-operand p lane-id 'index state)
+      (let [[inputs-loc inputs-operands input-types]
+            (if (asm/parse-optional-keyword p "args")
+              (do (asm/parse-lparen p)
+                  (let [loc (c/current-location p)
+                        ops (vec (asm/parse-operand-list p))
+                        ts (vec (asm/parse-colon-type-list p))]
+                    (asm/parse-rparen p)
+                    [loc ops ts]))
+              [(c/current-location p) [] []])]
+        (asm/resolve-operands p inputs-operands input-types inputs-loc state)
+        ;; Parse optional results type list.
+        (asm/add-types! state (asm/parse-optional-arrow-type-list p))
+        ;; Parse the region.
+        (asm/add-region! state (c/ensure-region-terminator (asm/parse-region p []) (implicit-yield)))
+        ;; Parse the optional attribute list.
+        (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))))))
+
+(defn- verify-distributed-type
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: verifyDistributedType
+  [op expanded distributed warp-size]
+  (when (not= expanded distributed)
+    (if-not (and (c/vector-type? expanded) (c/vector-type? distributed))
+      (c/op-error op "expected vector type for distributed operands.")
+      (if (or (not= (c/rank expanded) (c/rank distributed))
+              (not= (c/element-type expanded) (c/element-type distributed)))
+        (c/op-error op "expected distributed vectors to have same rank and element type.")
+        (let [es (c/shape expanded) ds (c/shape distributed)]
+          (loop [i 0 scales []]
+            (if (< i (count es))
+              (let [e (long (nth es i)) d (long (nth ds i))]
+                (cond (= e d) (recur (inc i) (conj scales 1))
+                      (or (zero? d) (not (zero? (rem e d))))
+                      (c/op-error op (str "expected expanded vector dimension #" i " (" e
+                                          ") to be a multipler of the distributed vector dimension (" d ")"))
+                      :else (recur (inc i) (conj scales (quot e d)))))
+              (when (not= (reduce * 1 scales) (long warp-size))
+                ;; a Type streamed into a Diagnostic prints in quotes
+                (c/op-error op (str "incompatible distribution dimensions from '" (c/type-text expanded) "' to '"
+                                    (c/type-text distributed) "' with warp size = " warp-size))))))))))
+
+(defn- verify-warp-execute-on-lane-0
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: WarpExecuteOnLane0Op::verify
+  [op]
+  (let [region (first (asm/op-regions op))
+        region-args (c/entry-block-args region)
+        args (vec (rest (asm/op-operand-types op)))
+        blk (second region)
+        yield (when blk (last (drop 3 blk)))
+        warp-size (c/int-value (c/get-attr op "warp_size"))
+        results (vec (asm/op-result-types op))]
+    (cond
+      (not= (count args) (count region-args)) (c/op-error op "expected same number op arguments and block arguments.")
+      (not (and (seq? yield) (= "gpu.yield" (asm/op-name yield))))
+      (c/op-error op "expected body to be terminated with 'gpu.yield'")
+      (not= (count (asm/op-operands yield)) (count results))
+      (c/op-error op "expected same number of yield operands and return values.")
+      :else
+      (or (some (fn [[[_ region-type] arg-type]] (verify-distributed-type op region-type arg-type warp-size))
+                (map vector region-args args))
+          (some (fn [[yield-type result-type]] (verify-distributed-type op yield-type result-type warp-size))
+                (map vector (asm/op-operand-types yield) results))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<AsyncDependencies>(type($asyncToken), $asyncDependencies)
+
+(defn- parse-async-dependencies
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: parseAsyncDependencies: (`async`)? (`[` ssa-id-list `]`)?
+  [p & _]
+  (let [loc (c/current-location p)
+        async-token-type (when (asm/parse-optional-keyword p "async")
+                           (when-not (results-written? p)
+                             (c/emit-error! p loc "needs to be named when marked 'async'"))
+                           (c/parse-type-text p async-token-text))]
+    [async-token-type (vec (asm/parse-operand-list p :optional-square))]))
+
+(defn- print-async-dependencies
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: printAsyncDependencies
+  [q _op async-token-type async-dependencies]
+  (when async-token-type (asm/print-string q "async"))
+  (when (seq async-dependencies)
+    (when async-token-type (asm/print-string q " "))
+    ;; llvm::interleaved_array: `[a, b]`
+    (asm/print-string q "[")
+    (asm/print-operands q async-dependencies)
+    (asm/print-string q "]")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<LaunchDimType>(type($gridSizeX), ref($clusterSizeX), type($clusterSizeX), type($clusterSizeY), type($clusterSizeZ))
+
+(defn- parse-launch-dim-type
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: parseLaunchDimType
+  [p _dim-ty cluster-value & _]
+  (let [dim-ty (if (asm/parse-optional-colon p) (asm/parse-type p) 'index)
+        cluster-ty (when (some? cluster-value) dim-ty)]
+    [dim-ty nil cluster-ty cluster-ty cluster-ty]))
+
+(defn- print-launch-dim-type
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: printLaunchDimType
+  [q _op dim-ty & _]
+  (when-not (c/index-type? (b/printer-type-value q dim-ty))
+    (asm/print-string q ": ")
+    (asm/print-type q dim-ty)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<LaunchFuncOperands>($kernelOperands, type($kernelOperands))
+
+(defn- parse-launch-func-operands
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: parseLaunchFuncOperands
+  [p & _]
+  (if-not (asm/parse-optional-keyword p "args")
+    [[] []]
+    (let [names (java.util.ArrayList.) types (java.util.ArrayList.)]
+      (asm/parse-comma-separated-list p :paren
+                                      (fn []
+                                        (.add names (asm/parse-operand p))
+                                        (.add types (asm/parse-colon-type p)))
+                                      " in argument list")
+      [(vec names) (vec types)])))
+
+(defn- print-launch-func-operands
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: printLaunchFuncOperands
+  [q _op operands types]
+  (when (seq operands)
+    (asm/print-string q "args(")
+    (doseq [[i [o t]] (map-indexed vector (map vector operands types))]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-operand q o)
+      (asm/print-string q " : ")
+      (asm/print-type q t))
+    (asm/print-string q ")")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<OffloadingHandler>($offloadingHandler)
+
+(def ^:private default-offloading-handler-text
+  "SelectObjectAttr::get(ctx, nullptr) as its text (mlir/include/mlir/Dialect/GPU/IR/CompilationAttrs.td: GPU_SelectObjectAttr's
+  format `(`<` $target^ `>`)?`, nothing when the target is null)."
+  "#gpu.select_object")
+
+(defn- parse-offloading-handler
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: parseOffloadingHandler
+  [p & _]
+  (let [h (when (asm/parse-optional-less p)
+            (let [a (asm/parse-attribute p)] (asm/parse-greater p) a))]
+    [(or h (c/parse-attribute-text p default-offloading-handler-text))]))
+
+(defn- print-offloading-handler
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: printOffloadingHandler
+  [q _op offloading-handler]
+  (when (not= (c/attribute-text (c/resolve-attr-alias q offloading-handler)) default-offloading-handler-text)
+    (asm/print-string q "<")
+    (asm/print-attribute q offloading-handler)
+    (asm/print-string q ">")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memory attributions (shared by gpu.func and gpu.launch)
+
+(defn- parse-attributions
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: parseAttributions (both overloads): `KEYWORD (args)`, nothing when the keyword
+  ;; is absent. With `allow-attrs` (GPUFuncOp's) [args attribution-attrs]: the ArrayAttr of the arguments' dictionaries
+  ;; when any argument has a non-empty one, else nil.
+  [p ^String keyword allow-attrs]
+  (if-not (asm/parse-optional-keyword p keyword)
+    [[] nil]
+    (let [args (vec (asm/parse-argument-list p :paren true (boolean allow-attrs)))
+          had-attrs (some #(seq (f/argument-attrs %)) args)]
+      [args (when had-attrs (mapv #(or (f/argument-attrs %) {}) args))])))
+
+(defn- print-attributions
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: printAttributions: ` KEYWORD(%v : T {attrs}, ...)`
+  [q ^String keyword values attributes]
+  (when (seq values)
+    (asm/print-string q (str " " keyword "("))
+    (doseq [[i [v t]] (map-indexed vector values)]
+      (when (pos? i) (asm/print-string q ", "))
+      (asm/print-operand q v) (asm/print-string q " : ") (asm/print-type q t)
+      (when-let [attrs (when (and attributes (< (long i) (count attributes))) (nth attributes i))]
+        (asm/print-optional-attr-dict q (c/sorted-pairs attrs) [])))
+    (asm/print-string q ")")))
+
+(defn- workgroup-count [op] (long (or (c/int-value (c/get-attr op "workgroup_attributions")) 0)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; gpu.func
+
+(defn- parse-gpu-func
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: GPUFuncOp::parse
+  [p state]
+  ;; Parse the function name.
+  (asm/add-attribute! state "sym_name" (asm/parse-symbol-name p))
+  (let [signature-location (c/current-location p)
+        {:keys [arguments result-types result-attrs]} (f/parse-function-signature-with-arguments p false)]
+    (when (and (seq arguments) (nil? (:ssa (first arguments))))
+      (c/emit-error! p signature-location "gpu.func requires named arguments"))
+    ;; Construct the function type. More types will be added to the region, but not to the function type.
+    (asm/add-attribute! state "function_type" (c/fn-type (mapv :type arguments) result-types))
+    (f/add-arg-and-result-attrs state (mapv f/argument-attrs arguments) result-attrs "arg_attrs" "res_attrs")
+    ;; Parse workgroup memory attributions.
+    (let [[workgroup workgroup-attrs] (parse-attributions p "workgroup" true)]
+      ;; Store the number of operands we just parsed as the number of workgroup memory attributions.
+      (when (seq workgroup) (asm/add-attribute! state "workgroup_attributions" (c/i64-attr (count workgroup))))
+      (when workgroup-attrs (asm/add-attribute! state "workgroup_attrib_attrs" workgroup-attrs))
+      ;; Parse private memory attributions.
+      (let [[private private-attrs] (parse-attributions p "private" true)]
+        (when private-attrs (asm/add-attribute! state "private_attrib_attrs" private-attrs))
+        ;; Parse the kernel attribute if present.
+        (when (asm/parse-optional-keyword p "kernel") (asm/add-attribute! state "kernel" c/unit-attr))
+        ;; Parse attributes.
+        (doseq [[k v] (asm/parse-optional-attr-dict-with-keyword p)] (asm/add-attribute! state (c/attr-name k) v))
+        ;; Parse the region.
+        (asm/add-region! state (asm/parse-region p (vec (concat arguments workgroup private))))))))
+
+(defn- print-gpu-func
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: GPUFuncOp::print
+  [q op]
+  (asm/print-string q " ")
+  (asm/print-symbol-name q (c/get-attr op "sym_name"))
+  (let [type (b/printer-type-value q (c/get-attr op "function_type"))
+        inputs (c/fn-inputs type)
+        body (first (asm/op-regions op))
+        args (c/entry-block-args body)
+        n-inputs (count inputs)
+        n-workgroup (workgroup-count op)
+        attr-array (fn [nm] (let [a (c/resolve-attr-alias q (c/get-attr op nm))] (when (vector? a) a)))]
+    (f/print-function-signature-of q op inputs false (c/fn-results type))
+    (print-attributions q "workgroup" (take n-workgroup (drop n-inputs args)) (attr-array "workgroup_attrib_attrs"))
+    (print-attributions q "private" (drop (+ n-inputs n-workgroup) args) (attr-array "private_attrib_attrs"))
+    ;; isKernel(): the kernel property or the discardable gpu.kernel
+    (when (or (c/get-attr op "kernel") (c/get-attr op "gpu.kernel")) (asm/print-string q " kernel"))
+    (f/print-function-attributes q op ["workgroup_attributions" "kernel" "gpu.kernel" "function_type" "arg_attrs" "res_attrs"
+                                       "workgroup_attrib_attrs" "private_attrib_attrs"])
+    (asm/print-string q " ")
+    (asm/print-region q body false true)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; gpu.launch
+
+(defn- parse-size-assignment
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: parseSizeAssignment: `(%i, %j, %k) in (%x = %a, %y = %b, %z = %c)`:
+  ;; [indices region-sizes sizes]
+  [p ^String keyword]
+  (let [args (vec (asm/parse-operand-list p :paren))]
+    (asm/parse-keyword p "in")
+    (asm/parse-lparen p)
+    (when (not= 3 (count args))
+      (c/emit-error! p (c/name-loc p) (str keyword " expects 3 arguments, but got " (count args))))
+    (let [pairs (vec (for [i (range 3)]
+                       (do (when (pos? i) (asm/parse-comma p))
+                           (let [region-size (asm/parse-operand p false)]
+                             (asm/parse-equal p)
+                             [region-size (asm/parse-operand p)]))))]
+      (asm/parse-rparen p)
+      [args (mapv first pairs) (mapv second pairs)])))
+
+(defn- parse-launch
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: LaunchOp::parse
+  [p state]
+  (let [;; Parse optional async dependencies.
+        [async-token-type async-dependencies] (parse-async-dependencies p)
+        _ (asm/resolve-operands p async-dependencies (or async-token-type (c/parse-type-text p async-token-text)) state)
+        _ (when (results-written? p)
+            (when-not async-token-type
+              (c/emit-error! p (c/name-loc p) "gpu.launch requires 'async' keyword to return a value"))
+            (asm/add-types! state [async-token-type]))
+        has-cluster (boolean (asm/parse-optional-keyword p "clusters"))
+        ;; Last three segment assigns the cluster size. In the region argument list, this is last 6 arguments.
+        cluster (when has-cluster (parse-size-assignment p "clusters"))
+        _ (asm/parse-keyword p "blocks")
+        blocks (parse-size-assignment p "blocks")
+        _ (asm/parse-keyword p "threads")
+        threads (parse-size-assignment p "threads")
+        ;; sizes: grid, block, cluster; region arguments: block ids, thread ids, grid sizes, block sizes, cluster ids,
+        ;; cluster sizes
+        sizes (vec (concat (nth blocks 2) (nth threads 2) (when cluster (nth cluster 2))))
+        region-args (vec (concat (nth blocks 0) (nth threads 0) (nth blocks 1) (nth threads 1)
+                                 (when cluster (concat (nth cluster 0) (nth cluster 1)))))]
+    (asm/resolve-operands p sizes 'index state)
+    (let [has-dynamic-shared-memory-size (boolean (asm/parse-optional-keyword p "dynamic_shared_memory_size"))]
+      (when has-dynamic-shared-memory-size
+        (asm/resolve-operand p (asm/parse-operand p) 'i32 state))
+      ;; Parse optional module attribute.
+      (when (asm/parse-optional-keyword p "module")
+        (asm/parse-lparen p) (asm/add-attribute! state "module" (asm/parse-attribute p)) (asm/parse-rparen p))
+      ;; Parse optional function attribute.
+      (when (asm/parse-optional-keyword p "function")
+        (asm/parse-lparen p) (asm/add-attribute! state "function" (asm/parse-attribute p)) (asm/parse-rparen p))
+      ;; Parse optional cooperative keyword.
+      (when (asm/parse-optional-keyword p "cooperative") (asm/add-attribute! state "cooperative" c/unit-attr))
+      ;; The region arguments: the launch configuration's, all `index`, then the attributions.
+      (let [region-arguments (mapv (fn [ssa] {:ssa ssa :type 'index}) region-args)
+            [workgroup _] (parse-attributions p "workgroup" false)
+            _ (when (seq workgroup) (asm/add-attribute! state "workgroup_attributions" (c/i64-attr (count workgroup))))
+            [private _] (parse-attributions p "private" false)]
+        (asm/add-region! state (asm/parse-region p (vec (concat region-arguments workgroup private))))
+        (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+        (asm/add-attribute! state "operandSegmentSizes"
+                            (c/dense-i32-array (concat [(count async-dependencies)] (repeat 6 1)
+                                                       (repeat 3 (if has-cluster 1 0))
+                                                       [(if has-dynamic-shared-memory-size 1 0)])))))))
+
+(defn- print-size-assignment
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: printSizeAssignment
+  [q size operands ids]
+  (asm/print-string q "(") (asm/print-operands q ids) (asm/print-string q ") in (")
+  (dotimes [i 3]
+    (when (pos? i) (asm/print-string q ", "))
+    (asm/print-operand q (nth size i)) (asm/print-string q " = ") (asm/print-operand q (nth operands i)))
+  (asm/print-string q ")"))
+
+(defn- print-launch
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: LaunchOp::print
+  [q op]
+  (let [segs (vec (c/array-values (c/resolve-attr-alias q (c/get-attr op "operandSegmentSizes"))))
+        n-deps (long (first segs))
+        operands (vec (asm/op-operands op))
+        deps (subvec operands 0 n-deps)
+        config (subvec operands n-deps)
+        has-cluster (= [1 1 1] (mapv long (subvec segs 7 10)))
+        body (first (asm/op-regions op))
+        args (mapv first (c/entry-block-args body))
+        arg-types (mapv second (c/entry-block-args body))
+        n-config (if has-cluster 18 12)
+        n-workgroup (workgroup-count op)]
+    (when (seq (asm/op-result-types op))
+      (asm/print-string q " async")
+      (when (seq deps) (asm/print-string q " [") (asm/print-operands q deps) (asm/print-string q "]")))
+    ;; Print the launch configuration.
+    (when has-cluster
+      (asm/print-string q " clusters")
+      (print-size-assignment q (subvec args 15 18) (subvec config 6 9) (subvec args 12 15)))
+    (asm/print-string q " blocks")
+    (print-size-assignment q (subvec args 6 9) (subvec config 0 3) (subvec args 0 3))
+    (asm/print-string q " threads")
+    (print-size-assignment q (subvec args 9 12) (subvec config 3 6) (subvec args 3 6))
+    (when (= 1 (long (peek segs)))
+      (asm/print-string q " dynamic_shared_memory_size ")
+      (asm/print-operand q (peek operands)))
+    ;; Print optional module and function attributes.
+    (when-let [m (c/get-attr op "module")] (asm/print-string q " module(") (asm/print-attribute q m) (asm/print-string q ")"))
+    (when-let [fun (c/get-attr op "function")] (asm/print-string q " function(") (asm/print-attribute q fun) (asm/print-string q ")"))
+    (when (c/get-attr op "cooperative") (asm/print-string q " cooperative"))
+    (print-attributions q "workgroup" (map vector (subvec args n-config (+ n-config n-workgroup))
+                                           (subvec arg-types n-config (+ n-config n-workgroup))) nil)
+    (print-attributions q "private" (map vector (subvec args (+ n-config n-workgroup)) (subvec arg-types (+ n-config n-workgroup))) nil)
+    (asm/print-string q " ")
+    (asm/print-region q body false true)
+    (asm/print-optional-attr-dict q (c/get-attrs op) ["operandSegmentSizes" "workgroup_attributions" "cooperative" "module" "function"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+(asm/register-op! "gpu.warp_execute_on_lane_0" {:parse parse-warp-execute-on-lane-0 :print print-warp-execute-on-lane-0
+                                                :verify (c/with-ods-verify verify-warp-execute-on-lane-0)})
+(asm/register-directive! "AsyncDependencies" {:parse parse-async-dependencies :print print-async-dependencies})
+(asm/register-directive! "LaunchDimType" {:parse parse-launch-dim-type :print print-launch-dim-type})
+(asm/register-directive! "LaunchFuncOperands" {:parse parse-launch-func-operands :print print-launch-func-operands})
+(asm/register-directive! "OffloadingHandler" {:parse parse-offloading-handler :print print-offloading-handler})
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verifiers beyond ODS (E1d, queue 633): GPUFuncOp's verifyType and verifyBody under FunctionOpInterface's verifyTrait,
+;; LaunchOp::verify and LaunchOp::verifyRegions (GPUDialect.cpp at the pin)
+
+(defn- verify-attributions
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: verifyAttributions: `args` the attributions' block arguments ([name type]),
+  ;; `memory-space` gpu::AddressSpace's case (stringifyAddressSpace)
+  [op args ^String memory-space]
+  (some (fn [[_ t]]
+          (if-not (and (seq? t) (= 'memref (first t)))
+            (c/op-error op "expected memref type in attribution")
+            ;; We can only verify the address space if it hasn't already been lowered from the AddressSpaceAttr to a
+            ;; target-specific numeric value.
+            (when-let [as (some #(when (and (seq? %) (= 'dialect-attr (first %)) (= "gpu" (second %)) (= "address_space" (nth % 2)))
+                                   (:value (nth % 3 nil)))
+                                (drop 3 t))]
+              (when (not= as memory-space)
+                (c/op-error op (str "expected memory space " memory-space " in attribution"))))))
+        args))
+
+(defn- kernel? "GPUFuncOp::isKernel: the kernel property, or the legacy discardable gpu.kernel." [op]
+  (or (some? (c/get-attr op "kernel")) (some? (c/get-attr op "gpu.kernel"))))
+
+(defn- verify-gpu-func
+  ;; mlir/include/mlir/Interfaces/FunctionInterfaces.h: function_interface_impl::verifyTrait with GPUFuncOp::verifyType
+  ;; and GPUFuncOp::verifyBody (GPUDialect.cpp)
+  [op]
+  (let [t (c/get-attr op "function_type")
+        inputs (when (c/fn-type? t) (vec (c/fn-inputs t)))
+        body (first (asm/op-regions op))]
+    ;; a function_type not a function type fails ODS's constraint (TypeAttrOf<FunctionType>), before the trait
+    (when (c/fn-type? t)
+    (or
+     ;; verifyType
+     (when (and (kernel? op) (seq (c/fn-results t))) (c/op-error op "expected void return type for kernel function"))
+     (f/verify-attr-dicts op (c/get-attr op "arg_attrs") (count inputs) "argument" "arguments")
+     (f/verify-attr-dicts op (c/get-attr op "res_attrs") (count (c/fn-results t)) "result" "results")
+     (when (not= 1 (count (asm/op-regions op))) (c/op-error op "expects one region"))
+     ;; verifyBody
+     (if (or (nil? body) (c/region-empty? body))
+       (c/op-error op "expected body with at least one block")
+       (let [args (vec (c/entry-block-args body))
+             n (count inputs)
+             nwg (workgroup-count op)]
+         (or (when (< (count args) (+ n nwg))
+               (c/op-error op (str "expected at least " (+ n nwg) " arguments to body region")))
+             (some (fn [i]
+                     (let [bt (second (nth args i)) ft (nth inputs i)]
+                       (when (not= ft bt)
+                         ;; a Type streamed into a Diagnostic prints quoted (DiagnosticArgument::print)
+                         (c/op-error op (str "expected body region argument #" i " to be of type '" (c/type-text ft) "', got '"
+                                             (c/type-text bt) "'")))))
+                   (range n))
+             (verify-attributions op (take nwg (drop n args)) "workgroup")
+             (verify-attributions op (drop (+ n nwg) args) "private"))))))))
+
+(defn- verify-launch
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: LaunchOp::verify
+  [op]
+  (let [sizes (vec (map long (c/array-values (c/get-attr op "operandSegmentSizes"))))
+        cluster (mapv #(pos? (long (get sizes % 0))) [7 8 9])]
+    (when (and (not (every? true? cluster)) (some true? cluster)) (c/op-error op "cluster size must be all present"))))
+
+(defn- verify-launch-regions
+  ;; mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: LaunchOp::verifyRegions (asm/verify-failure runs it after the body's ops, as
+  ;; MLIR does)
+  [op]
+  (let [sizes (vec (map long (c/array-values (c/get-attr op "operandSegmentSizes"))))
+        has-cluster (every? #(pos? (long (get sizes % 0))) [7 8 9])
+        body (first (asm/op-regions op))]
+    ;; Kernel launch takes kNumConfigOperands leading operands for grid/block sizes and transforms them into
+    ;; kNumConfigRegionAttributes region arguments for block/thread identifiers and grid/block sizes.
+    (if (or (nil? body) (c/region-empty? body))
+      (c/op-error op "body region is empty")
+      (let [args (vec (c/entry-block-args body))
+            ncfg (+ 12 (if has-cluster 6 0))
+            nwg (workgroup-count op)]
+        (or (when (< (count args) (+ ncfg nwg))
+              (c/op-error op (str "expected at least " (+ ncfg nwg) " region arguments, but got " (count args))))
+            ;; Verify Attributions Address Spaces.
+            (verify-attributions op (take nwg (drop ncfg args)) "workgroup")
+            (verify-attributions op (drop (+ ncfg nwg) args) "private")
+            ;; Block terminators without successors are expected to exit the kernel region and must be `gpu.terminator`
+            ;; (the error is the terminator's own; its note, `in 'gpu.launch' body region`, at the launch).
+            (some (fn [blk]
+                    (when-let [last-op (last (drop 3 blk))]
+                      (when (and (empty? (asm/op-successors last-op)) (not= "gpu.terminator" (asm/op-name last-op)))
+                        "expected 'gpu.terminator' or a terminator with successors")))
+                  (rest body))
+            ;; `getNumResults() == 0 && getAsyncToken()`: getAsyncToken() is the optional result, null without one, so
+            ;; "needs to be named when async keyword is specified" is never emitted at the pin
+            nil)))))
+
+(asm/register-op! "gpu.func" {:parse parse-gpu-func :print print-gpu-func :verify (c/with-ods-verify verify-gpu-func)})
+(asm/register-op! "gpu.launch" {:parse parse-launch :print print-launch :verify (c/with-ods-verify verify-launch)
+                                :verify-regions (fn [op] (c/run-resolved verify-launch-regions op))})

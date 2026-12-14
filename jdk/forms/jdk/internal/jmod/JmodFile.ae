@@ -1,0 +1,127 @@
+;; Converted from jdk26u src/java.base/share/classes/jdk/internal/jmod/JmodFile.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.jmod)
+
+(import '(java.io IOException InputStream OutputStream)
+        '(java.nio.file Files Path)
+        '(java.util Arrays Map)
+        '(java.util.function Function)
+        '(java.util.stream Collectors Stream)
+        '(java.util.zip ZipEntry ZipFile))
+
+(defclass ^:public JmodFile
+  :implements [AutoCloseable]
+
+  (field ^:private ^:static ^:final ^int JMOD_MAJOR_VERSION 0x01)
+
+  (field ^:private ^:static ^:final ^int JMOD_MINOR_VERSION 0x00)
+
+  (field ^:private ^:static ^:final ^byte/1 JMOD_MAGIC_NUMBER
+    (new byte/1 [0x4A 0x4D (unchecked-byte JMOD_MAJOR_VERSION) (unchecked-byte JMOD_MINOR_VERSION)]))
+
+  (method ^:public ^:static checkMagic :throws [IOException] ^void [^Path file]
+    (with-resources [^:final in (Files/newInputStream file)]
+      (let [magic (.readNBytes in 4)]
+        (when-not (== (alength magic) 4)
+          (throw (IOException. (java-str "Invalid JMOD file: " file))))
+        (when (or (not (== (aget magic 0) (aget JMOD_MAGIC_NUMBER 0)))
+                  (not (== (aget magic 1) (aget JMOD_MAGIC_NUMBER 1))))
+          (throw (IOException. (java-str "Invalid JMOD file: " (.toString file)))))
+        (when (or
+                (> (aget magic 2) JMOD_MAJOR_VERSION)
+                (and (== (aget magic 2) JMOD_MAJOR_VERSION) (> (aget magic 3) JMOD_MINOR_VERSION)))
+          (throw (IOException. (java-str "Unsupported jmod version: "
+                                         (aget magic 2)
+                                         "."
+                                         (aget magic 3)
+                                         " in "
+                                         (.toString file))))))))
+
+  (defclass ^:public ^:static ^:enum Section
+    (constants
+      (CLASSES ["classes"])
+      (CONFIG ["conf"])
+      (HEADER_FILES ["include"])
+      (LEGAL_NOTICES ["legal"])
+      (MAN_PAGES ["man"])
+      (NATIVE_LIBS ["lib"])
+      (NATIVE_CMDS ["bin"]))
+
+    (field ^:private ^:final ^String jmodDir)
+
+    (constructor ^:private [this ^String jmodDir]
+      (set! (.-jmodDir this) jmodDir))
+
+    (method ^:public jmodDir ^String [this] jmodDir))
+
+  (defclass ^:public ^:static Entry
+    (field ^:private ^:final ^ZipEntry zipEntry)
+
+    (field ^:private ^:final ^Section section)
+
+    (field ^:private ^:final ^String name)
+
+    (constructor ^:private [this ^ZipEntry e]
+      (let [name (.getName e)
+            i (.indexOf name \/)]
+        (when (<= i 1) (throw (RuntimeException. (java-str "invalid jmod entry: " name))))
+        (set! (.-zipEntry this) e)
+        (set! (.-section this) (Entry/section (.substring name 0 i)))
+        (set! (.-name this) (.substring name (unchecked-add-int i 1)))))
+
+    (method ^:public section ^Section [this] section)
+
+    (method ^:public name ^String [this] name)
+
+    (method ^:public isDirectory ^boolean [this] (.isDirectory zipEntry))
+
+    (method ^:public size ^long [this] (.getSize zipEntry))
+
+    (method ^:public zipEntry ^ZipEntry [this] zipEntry)
+
+    (method ^:public toString ^String [this]
+      (java-str (.jmodDir section) "/" name))
+
+    (field ^:static ^:final ^{:tag (Map String Section)} NAME_TO_SECTION
+      (cast Map
+            (.collect (Arrays/stream (Section/values))
+                      (Collectors/toMap (method-ref Function ^String [Section] Section/.jmodDir)
+                                        (Function/identity)))))
+
+    (method ^:static section ^Section [^String name]
+      (when-not (.containsKey NAME_TO_SECTION name)
+        (throw (IllegalArgumentException. (java-str "invalid section: " name))))
+      (cast Section (.get NAME_TO_SECTION name))))
+
+  (field ^:private ^:final ^Path file)
+
+  (field ^:private ^:final ^ZipFile zipfile)
+
+  (constructor :throws [IOException] ^:public [this ^Path file]
+    (JmodFile/checkMagic file)
+    (set! (.-file this) file)
+    (set! (.-zipfile this) (ZipFile. (.toFile file))))
+
+  (method ^:public ^:static writeMagicNumber :throws [IOException] ^void [^OutputStream os]
+    (.write os JMOD_MAGIC_NUMBER))
+
+  (method ^:public getEntry ^Entry [this ^Section section ^String name]
+    (let [entry (java-str (.jmodDir section) "/" name)
+          ze (.getEntry zipfile entry)]
+      (when (some? ze) (Entry. ze))))
+
+  (method ^:public getInputStream :throws [IOException] ^InputStream [this ^Section section
+                                                                      ^String name]
+    (let [entry (java-str (.jmodDir section) "/" name)
+          e (.getEntry zipfile entry)]
+      (when (nil? e) (throw (IOException. (java-str name " not found: " file))))
+      (.getInputStream zipfile e)))
+
+  (method ^:public getInputStream :throws [IOException] ^InputStream [this ^Entry entry]
+    (.getInputStream zipfile (.zipEntry entry)))
+
+  (method ^:public stream ^{:tag (Stream Entry)} [this]
+    (.map (.stream zipfile) (method-ref Function ^Entry [ZipEntry] Entry/new)))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (when (some? zipfile) (.close zipfile))))

@@ -1,0 +1,129 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/thread/graph/GraphThreadPoolExecutor.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal.thread.graph)
+
+(import '(java.util Comparator List Map)
+        '(java.util.concurrent BlockingQueue ThreadPoolExecutor TimeUnit)
+        '(java.util.function Consumer)
+        '(javax.annotation Nonnull)
+        '(org.testng IDynamicGraph IDynamicGraph$Status TestNGException)
+        '(org.testng.collections Maps)
+        '(org.testng.internal RuntimeBehavior)
+        '(org.testng.internal.thread TestNGThreadFactory)
+        '(org.testng.log4testng Logger)
+        '(org.testng.thread ITestNGThreadPoolExecutor IThreadWorkerFactory IWorker))
+
+(defclass ^:public GraphThreadPoolExecutor
+  :extends ThreadPoolExecutor
+  :implements [ITestNGThreadPoolExecutor]
+  :type-params [T]
+
+  (field ^:private ^:final ^{:tag (IDynamicGraph T)} m_graph)
+
+  (field ^:private ^:final ^{:tag (IThreadWorkerFactory T)} m_factory)
+
+  (field ^:private ^:final ^{:tag (Map T (IWorker T))} mapping (Maps/newConcurrentMap))
+
+  (field ^:private ^:final ^{:tag (Map T T)} upstream (Maps/newConcurrentMap))
+
+  (field ^:private ^:final ^{:tag (Comparator T)} m_comparator)
+
+  (constructor ^:public [this ^String name ^{:tag (IDynamicGraph T)} graph
+                         ^{:tag (IThreadWorkerFactory T)} factory ^int corePoolSize
+                         ^int maximumPoolSize ^long keepAliveTime ^TimeUnit unit
+                         ^{:tag (BlockingQueue Runnable)} workQueue
+                         ^{:tag (Comparator T)} comparator]
+    (super. corePoolSize maximumPoolSize keepAliveTime unit workQueue (TestNGThreadFactory. name))
+    (set! m_graph graph)
+    (set! m_factory factory)
+    (set! m_comparator comparator)
+    (when (.isEmpty (.getFreeNodes m_graph))
+      (throw (TestNGException. (java-str "The graph of methods contains a cycle:" graph)))))
+
+  (method ^:public run ^void [this]
+    (locking m_graph
+      (let [^{:tag (List T)} freeNodes (.getFreeNodes m_graph)]
+        (when (some? m_comparator) (.sort freeNodes m_comparator))
+        (.runNodes this freeNodes))))
+
+  (method ^:private runNodes ^void [this ^{:tag (List T)} freeNodes]
+    (let [^{:tag (List (IWorker T))} workers (.createWorkers m_factory freeNodes)]
+      (.mapNodeToWorker this workers freeNodes)
+      (loop [^int ix 0]
+        (when (< ix (.size workers))
+          (let [^{:tag (IWorker T)} worker (cast IWorker (.get workers ix))]
+            (.mapNodeToParent this freeNodes)
+            (.setStatus this worker IDynamicGraph$Status/RUNNING)
+            (try
+              (.execute this worker)
+              (catch Exception ex
+                (.error (Logger/getLogger GraphThreadPoolExecutor) (.getMessage ex) ex)))
+            (recur (unchecked-inc-int ix)))))))
+
+  (method ^:public afterExecute ^void [this ^Runnable r ^Throwable t]
+    (locking m_graph
+      (.setStatus this (cast IWorker r) (.computeStatus this r))
+      (if (== (.getNodeCount m_graph)
+              (.getNodeCountWithStatus m_graph IDynamicGraph$Status/FINISHED))
+          (.shutdown this)
+          (let [^{:tag (List T)} freeNodes (.getFreeNodes m_graph)]
+            (when (some? m_comparator) (.sort freeNodes m_comparator))
+            (.handleThreadAffinity this freeNodes)
+            (.runNodes this freeNodes)))))
+
+  (method ^:private setStatus ^void [this ^{:tag (IWorker T)} worker ^IDynamicGraph$Status status]
+    (locking m_graph (for-each [m (.getTasks worker)] (.setStatus m_graph m status))))
+
+  (method ^:private computeStatus ^IDynamicGraph$Status [this ^Runnable r]
+    (let [^{:tag (IWorker T)} worker (cast IWorker r)
+          ^:mutable status IDynamicGraph$Status/FINISHED]
+      (when (and (RuntimeBehavior/enforceThreadAffinity) (not (.completed worker)))
+        (set! status IDynamicGraph$Status/READY))
+      status))
+
+  (method ^:private mapNodeToWorker ^void [this ^{:tag (List (IWorker T))} runnables
+                                           ^{:tag (List T)} freeNodes]
+    (when-not (not (RuntimeBehavior/enforceThreadAffinity))
+      (for-each [^{:tag (IWorker T)} runnable runnables]
+        (for-each [freeNode freeNodes]
+          (let [^{:tag (IWorker T)} w (cast IWorker (.get mapping freeNode))]
+            (when (some? w)
+              (let [current (.getThreadIdToRunOn w)] (.setThreadIdToRunOn runnable current)))
+            (.put mapping freeNode runnable))))))
+
+  (method ^:private mapNodeToParent ^void [this ^{:tag (List T)} freeNodes]
+    (when-not (not (RuntimeBehavior/enforceThreadAffinity))
+      (for-each [freeNode freeNodes]
+        (let [^{:tag (List T)} nodes (.getDependenciesFor m_graph freeNode)]
+          (.forEach nodes (lambda Consumer ^void [eachNode] (.put upstream eachNode freeNode)))))))
+
+  (method ^:private handleThreadAffinity ^void [this ^{:tag (List T)} freeNodes]
+    (when-not (not (RuntimeBehavior/enforceThreadAffinity))
+      (for-each [node freeNodes]
+        (let [^T upstreamNode (.get upstream node)]
+          (when (some? upstreamNode)
+            (let [^{:tag (IWorker T)} w (cast IWorker (.get mapping upstreamNode))]
+              (when (some? w)
+                (let [threadId (.getCurrentThreadId w)]
+                  (.put mapping node (PhoneyWorker. threadId))))))))))
+
+  (defclass ^:private PhoneyWorker
+    :implements [(IWorker T)]
+
+    (field ^:private ^long threadId)
+
+    (constructor ^:public [this ^long threadId]
+      (set! (.-threadId this) threadId))
+
+    (method ^:public getTasks ^{:tag (List T)} [this] nil)
+
+    (method ^:public getTimeOut ^long [this] 0)
+
+    (method ^:public getPriority ^int [this] 0)
+
+    (method ^:public compareTo ^int [this ^{Nonnull true} ^{:tag (IWorker T)} o]
+      0)
+
+    (method ^:public run ^void [this])
+
+    (method ^:public getThreadIdToRunOn ^long [this] threadId)))

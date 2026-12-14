@@ -1,0 +1,935 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/ExitExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.main.rels MethodWrapper)
+        '(decompiler.modules.decompiler ExprProcessor ExprProcessor$NullCastType ValidationHelper)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.modules.decompiler.vars CheckTypesResult)
+        '(decompiler.struct.attr StructExceptionsAttribute StructGeneralAttribute)
+        '(decompiler.struct.gen CodeType MethodDescriptor VarType)
+        '(decompiler.struct.gen.generics GenericMethodDescriptor GenericType)
+        '(decompiler.struct.match IMatchable$MatchProperties MatchEngine MatchNode)
+        '(decompiler.util InterpreterUtil TextBuffer)
+        '(java.util BitSet Collections HashSet List Map Set))
+
+(defclass ^:public ExitExprent
+  :extends Exprent
+
+  (field ^:private ^:final ^Type exitType)
+
+  (field ^:private ^Exprent value)
+
+  (field ^:private ^:final ^VarType retType)
+
+  (field ^:private ^:final ^MethodDescriptor methodDescriptor)
+
+  (field ^:private ^VarType upcast)
+
+  (field ^:private ^VarType variablePin)
+
+  (constructor ^:public [this ^Type exitType ^Exprent value ^VarType retType ^BitSet bytecodeOffsets
+                         ^MethodDescriptor methodDescriptor]
+    (super. Exprent$Type/EXIT)
+    (set! (.-exitType this) exitType)
+    (set! (.-value this) value)
+    (set! (.-retType this) retType)
+    (set! (.-methodDescriptor this) methodDescriptor)
+    (.addBytecodeOffsets this bytecodeOffsets)
+    (ValidationHelper/validateExitExprent this))
+
+  (method ^:public copy ^Exprent [this]
+    (ExitExprent. (.-exitType this)
+                  ^Exprent (when (some? (.-value this)) (.copy (.-value this)))
+                  (.-retType this)
+                  (.-bytecode this)
+                  (.-methodDescriptor this)))
+
+  (method ^:public checkExprTypeBounds ^CheckTypesResult [this]
+    (let [result (CheckTypesResult.)]
+      (when (and (identical? (.-exitType this) Type/RETURN)
+                 (not (identical? (.-type (.-retType this)) CodeType/VOID)))
+        (.addExprLowerBound result
+                            (.-value this)
+                            (VarType/findFamilyBottom (.-typeFamily (.-retType this))))
+        (.addExprUpperBound result (.-value this) (.-retType this)))
+      result))
+
+  (method ^:public getAllExprents ^{:tag (List Exprent)} [this ^{:tag (List Exprent)} lst]
+    (when (some? (.-value this)) (.add lst (.-value this)))
+    lst)
+
+  (method ^:private unrelatedVariableArgument ^boolean [this ^VarType ret ^VarType type]
+    (if-instance [^GenericType genRet ret]
+      (if-instance [^GenericType genType type]
+        (cond
+          (not (identical? (.-type ret) CodeType/OBJECT)) false
+          (not (identical? (.-type type) CodeType/OBJECT)) false
+          (not (.equals (.-value ret) (.-value type))) false
+          (not (== (.size (.getArguments genRet)) (.size (.getArguments genType)))) false
+          :else
+            (let [^{:tag (Map VarType (List VarType))} named (.getNamedGenerics this)]
+              (loop [^int i 0]
+                (when (< i (.size (.getArguments genRet)))
+                  (let [a (ExitExprent/stripWildcard (cast VarType (.get (.getArguments genRet) i)))
+                        b (ExitExprent/stripWildcard
+                            (cast VarType (.get (.getArguments genType) i)))]
+                    (if (and (and
+                               (and (and (and (and
+                                                (and
+                                                  (and (some? a) (some? b))
+                                                  (identical? (.-type a) CodeType/GENVAR))
+                                                (identical? (.-type b) CodeType/GENVAR))
+                                              (not (.equals (.-value a) (.-value b))))
+                                         (.containsKey named a))
+                                    (.containsKey named b))
+                               (not (ExitExprent/reachesVariable named a b (^:diamond HashSet.))))
+                             (not (ExitExprent/reachesVariable named b a (^:diamond HashSet.))))
+                        (return true)
+                        (recur (unchecked-inc-int i))))))
+              false))
+        false)
+      false))
+
+  (method ^:private ^:static stripWildcard ^VarType [^VarType type]
+    (if-instance [^GenericType gen type]
+      (if (not (== (.getWildcard gen) 4))
+          (if (not (== (.getWildcard gen) Exprent/BOTH_FLAGS))
+              ^VarType (GenericType. (.-type gen)
+                                     (.-arrayDim gen)
+                                     (.-value gen)
+                                     (.getParent gen)
+                                     (.getArguments gen)
+                                     4)
+              type)
+          type)
+      type))
+
+  (method ^:private ^:static reachesVariable ^boolean [^{:tag (Map VarType (List VarType))} named
+                                                       ^VarType from ^VarType to
+                                                       ^{:tag (Set String)} seen]
+    (if (not (.add seen (.-value from)))
+        false
+        (do
+          (for-each [^VarType bound (cast List (.getOrDefault named from (Collections/emptyList)))]
+            (when (and (and (some? bound) (identical? (.-type bound) CodeType/GENVAR))
+                       (or (.equals (.-value bound) (.-value to))
+                           (ExitExprent/reachesVariable named bound to seen)))
+              (return true)))
+          false)))
+
+  (method ^:public setUpcast ^void [this ^VarType upcast]
+    (set! (.-upcast this) upcast))
+
+  (method ^:public setVariablePin ^void [this ^VarType variablePin]
+    (set! (.-variablePin this) variablePin))
+
+  (method ^:private trustedReturnType ^boolean [this ^VarType ret]
+    (let [method (cast MethodWrapper
+                       (DecompilerContext/getContextProperty
+                         DecompilerContext/CURRENT_METHOD_WRAPPER))
+          ^GenericMethodDescriptor signature (when (some? method)
+                                               (.getSignature (.-methodStruct method)))]
+      (if (or (nil? signature) (nil? (.-returnType signature)))
+          true
+          (if-instance [^GenericType generic ret]
+            (.equalsExact generic (.-returnType signature))
+            (.equals ret (.-returnType signature))))))
+
+  (method ^:private shadowedSelfReturn ^boolean [this ^VarType ret]
+    (if-instance [^GenericType genRet ret]
+      (if-instance [^VarExprent self (.-value this)]
+        (cond
+          (not (== (.getIndex self) 0)) false
+          (.isDefinition self) false
+          :else
+            (let [method (cast MethodWrapper
+                               (DecompilerContext/getContextProperty
+                                 DecompilerContext/CURRENT_METHOD_WRAPPER))
+                  node (cast ClassesProcessor$ClassNode
+                             (DecompilerContext/getContextProperty
+                               DecompilerContext/CURRENT_CLASS_NODE))]
+              (if (or (or (nil? method) (nil? node)) (.hasModifier (.-methodStruct method) 8))
+                  false
+                  (let [signature (.getSignature (.-methodStruct method))
+                        classSignature (.getSignature (.-classStruct node))]
+                    (if (or (or (or (nil? signature) (nil? classSignature))
+                                (.isEmpty (.-typeParameters signature)))
+                            (nil? (.-genericType classSignature)))
+                        false
+                        (let [^{:tag (Set String)} shadowed (^:diamond HashSet.
+                                                              (.-typeParameters signature))]
+                          (.retainAll shadowed (.-fparameters classSignature))
+                          (if (or (.isEmpty shadowed)
+                                  (not (ExitExprent/namesTypeVariable ret shadowed)))
+                              false
+                              (let [self0 (.-genericType classSignature)
+                                    ^VarType view (if (.equals (.-value ret) (.-value self0))
+                                                      ^VarType self0
+                                                      (GenericType/getGenericSuperType self0 ret))]
+                                (and (instance? GenericType view) (.equalsExact genRet view))))))))))
+        false)
+      false))
+
+  (method ^:private ^:static namesTypeVariable ^boolean [^VarType type ^{:tag (Set String)} names]
+    (if (and (identical? (.-type type) CodeType/GENVAR) (.contains names (.-value type)))
+        true
+        (do
+          (when-instance [^GenericType gen type]
+            (for-each [^VarType argument (.getArguments gen)]
+              (when (and (some? argument) (ExitExprent/namesTypeVariable argument names))
+                (return true))))
+          false)))
+
+  (method ^:private upcastNeeded ^boolean [this]
+    (if (or (nil? (.-upcast this)) (nil? (.-value this)))
+        false
+        (let [type (.getInferredExprType (.-value this) nil)]
+          (and (and (and (and (some? type) (identical? (.-type type) CodeType/OBJECT))
+                         (== (.-arrayDim type) 0))
+                    (not (.equals (.-value type) (.-value (.-upcast this)))))
+               (.instanceOf (DecompilerContext/getStructContext)
+                            (.-value type)
+                            (.-value (.-upcast this)))))))
+
+  (method ^:private ^:static needsGenericCast ^boolean [^Exprent value ^VarType ret]
+    (if (or (not (.isGeneric ret))
+            (and (not (identical? (.-type ret) CodeType/OBJECT))
+                 (not (identical? (.-type ret) CodeType/GENVAR))))
+        false
+        (let [type (.getInferredExprType value ret)]
+          (if-instance [^InvocationExprent invocation value]
+            (if (or (.hasCapturedReturn invocation) (.hasUnsatisfiedTarget invocation))
+                true
+                (if-instance [^NewExprent array value]
+                  (if (identical? (.-type ret) CodeType/GENVAR)
+                      (if (> (.-arrayDim ret) 0)
+                          (if (== (.-arrayDim (.getNewType array)) (.-arrayDim ret))
+                              (if (identical? (.-type (.getNewType array)) CodeType/OBJECT)
+                                  (if (not (.isGeneric (.getNewType array)))
+                                      true
+                                      (if-instance [^SwitchExprent switchExpr value]
+                                        (and (not (ExitExprent/hasWildcard ret))
+                                             (not
+                                               (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                                        (if-instance [^FunctionExprent ternary value]
+                                          (cond
+                                            (identical?
+                                              (.getFuncType ternary)
+                                              FunctionExprent$FunctionType/TERNARY)
+                                              (and
+                                                (not (ExitExprent/hasWildcard ret))
+                                                (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                            (and
+                                              (and
+                                                (and
+                                                  (identical? (.-type ret) CodeType/GENVAR)
+                                                  (some? type))
+                                                (identical? (.-type type) CodeType/OBJECT))
+                                              (== (.-arrayDim type) (.-arrayDim ret)))
+                                              true
+                                            (not (instance? FieldExprent value)) false
+                                            :else
+                                              (and
+                                                (and
+                                                  (and
+                                                    (and
+                                                      (and
+                                                        (some? type)
+                                                        (identical? (.-type type) CodeType/OBJECT))
+                                                      (not (.isGeneric type)))
+                                                    (== (.-arrayDim type) (.-arrayDim ret)))
+                                                  (.higherEqualInLatticeThan ret type))
+                                                (not (.equals (.-value ret) (.-value type)))))
+                                          (cond
+                                            (and
+                                              (and
+                                                (and
+                                                  (identical? (.-type ret) CodeType/GENVAR)
+                                                  (some? type))
+                                                (identical? (.-type type) CodeType/OBJECT))
+                                              (== (.-arrayDim type) (.-arrayDim ret)))
+                                              true
+                                            (not (instance? FieldExprent value)) false
+                                            :else
+                                              (and
+                                                (and
+                                                  (and
+                                                    (and
+                                                      (and
+                                                        (some? type)
+                                                        (identical? (.-type type) CodeType/OBJECT))
+                                                      (not (.isGeneric type)))
+                                                    (== (.-arrayDim type) (.-arrayDim ret)))
+                                                  (.higherEqualInLatticeThan ret type))
+                                                (not (.equals (.-value ret) (.-value type))))))))
+                                  (if-instance [^SwitchExprent switchExpr value]
+                                    (and (not (ExitExprent/hasWildcard ret))
+                                         (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                                    (if-instance [^FunctionExprent ternary value]
+                                      (cond
+                                        (identical?
+                                          (.getFuncType ternary)
+                                          FunctionExprent$FunctionType/TERNARY)
+                                          (and (not (ExitExprent/hasWildcard ret))
+                                               (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                        (and (and
+                                               (and
+                                                 (identical? (.-type ret) CodeType/GENVAR)
+                                                 (some? type))
+                                               (identical? (.-type type) CodeType/OBJECT))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                          true
+                                        (not (instance? FieldExprent value)) false
+                                        :else
+                                          (and (and
+                                                 (and
+                                                   (and
+                                                     (and
+                                                       (some? type)
+                                                       (identical? (.-type type) CodeType/OBJECT))
+                                                     (not (.isGeneric type)))
+                                                   (== (.-arrayDim type) (.-arrayDim ret)))
+                                                 (.higherEqualInLatticeThan ret type))
+                                               (not (.equals (.-value ret) (.-value type)))))
+                                      (cond
+                                        (and (and
+                                               (and
+                                                 (identical? (.-type ret) CodeType/GENVAR)
+                                                 (some? type))
+                                               (identical? (.-type type) CodeType/OBJECT))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                          true
+                                        (not (instance? FieldExprent value)) false
+                                        :else
+                                          (and (and
+                                                 (and
+                                                   (and
+                                                     (and
+                                                       (some? type)
+                                                       (identical? (.-type type) CodeType/OBJECT))
+                                                     (not (.isGeneric type)))
+                                                   (== (.-arrayDim type) (.-arrayDim ret)))
+                                                 (.higherEqualInLatticeThan ret type))
+                                               (not (.equals (.-value ret) (.-value type))))))))
+                              (if-instance [^SwitchExprent switchExpr value]
+                                (and (not (ExitExprent/hasWildcard ret))
+                                     (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                                (if-instance [^FunctionExprent ternary value]
+                                  (cond
+                                    (identical? (.getFuncType ternary)
+                                                FunctionExprent$FunctionType/TERNARY)
+                                      (and (not (ExitExprent/hasWildcard ret))
+                                           (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                    (and (and (and
+                                                (identical? (.-type ret) CodeType/GENVAR)
+                                                (some? type))
+                                              (identical? (.-type type) CodeType/OBJECT))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                      true
+                                    (not (instance? FieldExprent value)) false
+                                    :else
+                                      (and (and (and
+                                                  (and
+                                                    (and
+                                                      (some? type)
+                                                      (identical? (.-type type) CodeType/OBJECT))
+                                                    (not (.isGeneric type)))
+                                                  (== (.-arrayDim type) (.-arrayDim ret)))
+                                                (.higherEqualInLatticeThan ret type))
+                                           (not (.equals (.-value ret) (.-value type)))))
+                                  (cond
+                                    (and (and (and
+                                                (identical? (.-type ret) CodeType/GENVAR)
+                                                (some? type))
+                                              (identical? (.-type type) CodeType/OBJECT))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                      true
+                                    (not (instance? FieldExprent value)) false
+                                    :else
+                                      (and (and (and
+                                                  (and
+                                                    (and
+                                                      (some? type)
+                                                      (identical? (.-type type) CodeType/OBJECT))
+                                                    (not (.isGeneric type)))
+                                                  (== (.-arrayDim type) (.-arrayDim ret)))
+                                                (.higherEqualInLatticeThan ret type))
+                                           (not (.equals (.-value ret) (.-value type))))))))
+                          (if-instance [^SwitchExprent switchExpr value]
+                            (and (not (ExitExprent/hasWildcard ret))
+                                 (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                            (if-instance [^FunctionExprent ternary value]
+                              (cond
+                                (identical? (.getFuncType ternary)
+                                            FunctionExprent$FunctionType/TERNARY)
+                                  (and (not (ExitExprent/hasWildcard ret))
+                                       (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                (and (and (and (identical? (.-type ret) CodeType/GENVAR)
+                                               (some? type))
+                                          (identical? (.-type type) CodeType/OBJECT))
+                                     (== (.-arrayDim type) (.-arrayDim ret)))
+                                  true
+                                (not (instance? FieldExprent value)) false
+                                :else
+                                  (and (and (and
+                                              (and
+                                                (and
+                                                  (some? type)
+                                                  (identical? (.-type type) CodeType/OBJECT))
+                                                (not (.isGeneric type)))
+                                              (== (.-arrayDim type) (.-arrayDim ret)))
+                                            (.higherEqualInLatticeThan ret type))
+                                       (not (.equals (.-value ret) (.-value type)))))
+                              (cond
+                                (and (and (and (identical? (.-type ret) CodeType/GENVAR)
+                                               (some? type))
+                                          (identical? (.-type type) CodeType/OBJECT))
+                                     (== (.-arrayDim type) (.-arrayDim ret)))
+                                  true
+                                (not (instance? FieldExprent value)) false
+                                :else
+                                  (and (and (and
+                                              (and
+                                                (and
+                                                  (some? type)
+                                                  (identical? (.-type type) CodeType/OBJECT))
+                                                (not (.isGeneric type)))
+                                              (== (.-arrayDim type) (.-arrayDim ret)))
+                                            (.higherEqualInLatticeThan ret type))
+                                       (not (.equals (.-value ret) (.-value type))))))))
+                      (if-instance [^SwitchExprent switchExpr value]
+                        (and (not (ExitExprent/hasWildcard ret))
+                             (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                        (if-instance [^FunctionExprent ternary value]
+                          (cond
+                            (identical? (.getFuncType ternary) FunctionExprent$FunctionType/TERNARY)
+                              (and (not (ExitExprent/hasWildcard ret))
+                                   (not (ExitExprent/ternaryArmsFit ternary ret)))
+                            (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                      (identical? (.-type type) CodeType/OBJECT))
+                                 (== (.-arrayDim type) (.-arrayDim ret)))
+                              true
+                            (not (instance? FieldExprent value)) false
+                            :else
+                              (and (and (and (and
+                                               (and
+                                                 (some? type)
+                                                 (identical? (.-type type) CodeType/OBJECT))
+                                               (not (.isGeneric type)))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                        (.higherEqualInLatticeThan ret type))
+                                   (not (.equals (.-value ret) (.-value type)))))
+                          (cond
+                            (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                      (identical? (.-type type) CodeType/OBJECT))
+                                 (== (.-arrayDim type) (.-arrayDim ret)))
+                              true
+                            (not (instance? FieldExprent value)) false
+                            :else
+                              (and (and (and (and
+                                               (and
+                                                 (some? type)
+                                                 (identical? (.-type type) CodeType/OBJECT))
+                                               (not (.isGeneric type)))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                        (.higherEqualInLatticeThan ret type))
+                                   (not (.equals (.-value ret) (.-value type))))))))
+                  (if-instance [^SwitchExprent switchExpr value]
+                    (and (not (ExitExprent/hasWildcard ret))
+                         (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                    (if-instance [^FunctionExprent ternary value]
+                      (cond
+                        (identical? (.getFuncType ternary) FunctionExprent$FunctionType/TERNARY)
+                          (and (not (ExitExprent/hasWildcard ret))
+                               (not (ExitExprent/ternaryArmsFit ternary ret)))
+                        (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                  (identical? (.-type type) CodeType/OBJECT))
+                             (== (.-arrayDim type) (.-arrayDim ret)))
+                          true
+                        (not (instance? FieldExprent value)) false
+                        :else
+                          (and (and (and (and (and
+                                                (some? type)
+                                                (identical? (.-type type) CodeType/OBJECT))
+                                              (not (.isGeneric type)))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                    (.higherEqualInLatticeThan ret type))
+                               (not (.equals (.-value ret) (.-value type)))))
+                      (cond
+                        (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                  (identical? (.-type type) CodeType/OBJECT))
+                             (== (.-arrayDim type) (.-arrayDim ret)))
+                          true
+                        (not (instance? FieldExprent value)) false
+                        :else
+                          (and (and (and (and (and
+                                                (some? type)
+                                                (identical? (.-type type) CodeType/OBJECT))
+                                              (not (.isGeneric type)))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                    (.higherEqualInLatticeThan ret type))
+                               (not (.equals (.-value ret) (.-value type)))))))))
+            (if-instance [^NewExprent array value]
+              (if (identical? (.-type ret) CodeType/GENVAR)
+                  (if (> (.-arrayDim ret) 0)
+                      (if (== (.-arrayDim (.getNewType array)) (.-arrayDim ret))
+                          (if (identical? (.-type (.getNewType array)) CodeType/OBJECT)
+                              (if (not (.isGeneric (.getNewType array)))
+                                  true
+                                  (if-instance [^SwitchExprent switchExpr value]
+                                    (and (not (ExitExprent/hasWildcard ret))
+                                         (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                                    (if-instance [^FunctionExprent ternary value]
+                                      (cond
+                                        (identical?
+                                          (.getFuncType ternary)
+                                          FunctionExprent$FunctionType/TERNARY)
+                                          (and (not (ExitExprent/hasWildcard ret))
+                                               (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                        (and (and
+                                               (and
+                                                 (identical? (.-type ret) CodeType/GENVAR)
+                                                 (some? type))
+                                               (identical? (.-type type) CodeType/OBJECT))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                          true
+                                        (not (instance? FieldExprent value)) false
+                                        :else
+                                          (and (and
+                                                 (and
+                                                   (and
+                                                     (and
+                                                       (some? type)
+                                                       (identical? (.-type type) CodeType/OBJECT))
+                                                     (not (.isGeneric type)))
+                                                   (== (.-arrayDim type) (.-arrayDim ret)))
+                                                 (.higherEqualInLatticeThan ret type))
+                                               (not (.equals (.-value ret) (.-value type)))))
+                                      (cond
+                                        (and (and
+                                               (and
+                                                 (identical? (.-type ret) CodeType/GENVAR)
+                                                 (some? type))
+                                               (identical? (.-type type) CodeType/OBJECT))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                          true
+                                        (not (instance? FieldExprent value)) false
+                                        :else
+                                          (and (and
+                                                 (and
+                                                   (and
+                                                     (and
+                                                       (some? type)
+                                                       (identical? (.-type type) CodeType/OBJECT))
+                                                     (not (.isGeneric type)))
+                                                   (== (.-arrayDim type) (.-arrayDim ret)))
+                                                 (.higherEqualInLatticeThan ret type))
+                                               (not (.equals (.-value ret) (.-value type))))))))
+                              (if-instance [^SwitchExprent switchExpr value]
+                                (and (not (ExitExprent/hasWildcard ret))
+                                     (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                                (if-instance [^FunctionExprent ternary value]
+                                  (cond
+                                    (identical? (.getFuncType ternary)
+                                                FunctionExprent$FunctionType/TERNARY)
+                                      (and (not (ExitExprent/hasWildcard ret))
+                                           (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                    (and (and (and
+                                                (identical? (.-type ret) CodeType/GENVAR)
+                                                (some? type))
+                                              (identical? (.-type type) CodeType/OBJECT))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                      true
+                                    (not (instance? FieldExprent value)) false
+                                    :else
+                                      (and (and (and
+                                                  (and
+                                                    (and
+                                                      (some? type)
+                                                      (identical? (.-type type) CodeType/OBJECT))
+                                                    (not (.isGeneric type)))
+                                                  (== (.-arrayDim type) (.-arrayDim ret)))
+                                                (.higherEqualInLatticeThan ret type))
+                                           (not (.equals (.-value ret) (.-value type)))))
+                                  (cond
+                                    (and (and (and
+                                                (identical? (.-type ret) CodeType/GENVAR)
+                                                (some? type))
+                                              (identical? (.-type type) CodeType/OBJECT))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                      true
+                                    (not (instance? FieldExprent value)) false
+                                    :else
+                                      (and (and (and
+                                                  (and
+                                                    (and
+                                                      (some? type)
+                                                      (identical? (.-type type) CodeType/OBJECT))
+                                                    (not (.isGeneric type)))
+                                                  (== (.-arrayDim type) (.-arrayDim ret)))
+                                                (.higherEqualInLatticeThan ret type))
+                                           (not (.equals (.-value ret) (.-value type))))))))
+                          (if-instance [^SwitchExprent switchExpr value]
+                            (and (not (ExitExprent/hasWildcard ret))
+                                 (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                            (if-instance [^FunctionExprent ternary value]
+                              (cond
+                                (identical? (.getFuncType ternary)
+                                            FunctionExprent$FunctionType/TERNARY)
+                                  (and (not (ExitExprent/hasWildcard ret))
+                                       (not (ExitExprent/ternaryArmsFit ternary ret)))
+                                (and (and (and (identical? (.-type ret) CodeType/GENVAR)
+                                               (some? type))
+                                          (identical? (.-type type) CodeType/OBJECT))
+                                     (== (.-arrayDim type) (.-arrayDim ret)))
+                                  true
+                                (not (instance? FieldExprent value)) false
+                                :else
+                                  (and (and (and
+                                              (and
+                                                (and
+                                                  (some? type)
+                                                  (identical? (.-type type) CodeType/OBJECT))
+                                                (not (.isGeneric type)))
+                                              (== (.-arrayDim type) (.-arrayDim ret)))
+                                            (.higherEqualInLatticeThan ret type))
+                                       (not (.equals (.-value ret) (.-value type)))))
+                              (cond
+                                (and (and (and (identical? (.-type ret) CodeType/GENVAR)
+                                               (some? type))
+                                          (identical? (.-type type) CodeType/OBJECT))
+                                     (== (.-arrayDim type) (.-arrayDim ret)))
+                                  true
+                                (not (instance? FieldExprent value)) false
+                                :else
+                                  (and (and (and
+                                              (and
+                                                (and
+                                                  (some? type)
+                                                  (identical? (.-type type) CodeType/OBJECT))
+                                                (not (.isGeneric type)))
+                                              (== (.-arrayDim type) (.-arrayDim ret)))
+                                            (.higherEqualInLatticeThan ret type))
+                                       (not (.equals (.-value ret) (.-value type))))))))
+                      (if-instance [^SwitchExprent switchExpr value]
+                        (and (not (ExitExprent/hasWildcard ret))
+                             (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                        (if-instance [^FunctionExprent ternary value]
+                          (cond
+                            (identical? (.getFuncType ternary) FunctionExprent$FunctionType/TERNARY)
+                              (and (not (ExitExprent/hasWildcard ret))
+                                   (not (ExitExprent/ternaryArmsFit ternary ret)))
+                            (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                      (identical? (.-type type) CodeType/OBJECT))
+                                 (== (.-arrayDim type) (.-arrayDim ret)))
+                              true
+                            (not (instance? FieldExprent value)) false
+                            :else
+                              (and (and (and (and
+                                               (and
+                                                 (some? type)
+                                                 (identical? (.-type type) CodeType/OBJECT))
+                                               (not (.isGeneric type)))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                        (.higherEqualInLatticeThan ret type))
+                                   (not (.equals (.-value ret) (.-value type)))))
+                          (cond
+                            (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                      (identical? (.-type type) CodeType/OBJECT))
+                                 (== (.-arrayDim type) (.-arrayDim ret)))
+                              true
+                            (not (instance? FieldExprent value)) false
+                            :else
+                              (and (and (and (and
+                                               (and
+                                                 (some? type)
+                                                 (identical? (.-type type) CodeType/OBJECT))
+                                               (not (.isGeneric type)))
+                                             (== (.-arrayDim type) (.-arrayDim ret)))
+                                        (.higherEqualInLatticeThan ret type))
+                                   (not (.equals (.-value ret) (.-value type))))))))
+                  (if-instance [^SwitchExprent switchExpr value]
+                    (and (not (ExitExprent/hasWildcard ret))
+                         (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                    (if-instance [^FunctionExprent ternary value]
+                      (cond
+                        (identical? (.getFuncType ternary) FunctionExprent$FunctionType/TERNARY)
+                          (and (not (ExitExprent/hasWildcard ret))
+                               (not (ExitExprent/ternaryArmsFit ternary ret)))
+                        (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                  (identical? (.-type type) CodeType/OBJECT))
+                             (== (.-arrayDim type) (.-arrayDim ret)))
+                          true
+                        (not (instance? FieldExprent value)) false
+                        :else
+                          (and (and (and (and (and
+                                                (some? type)
+                                                (identical? (.-type type) CodeType/OBJECT))
+                                              (not (.isGeneric type)))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                    (.higherEqualInLatticeThan ret type))
+                               (not (.equals (.-value ret) (.-value type)))))
+                      (cond
+                        (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                                  (identical? (.-type type) CodeType/OBJECT))
+                             (== (.-arrayDim type) (.-arrayDim ret)))
+                          true
+                        (not (instance? FieldExprent value)) false
+                        :else
+                          (and (and (and (and (and
+                                                (some? type)
+                                                (identical? (.-type type) CodeType/OBJECT))
+                                              (not (.isGeneric type)))
+                                         (== (.-arrayDim type) (.-arrayDim ret)))
+                                    (.higherEqualInLatticeThan ret type))
+                               (not (.equals (.-value ret) (.-value type))))))))
+              (if-instance [^SwitchExprent switchExpr value]
+                (and (not (ExitExprent/hasWildcard ret))
+                     (not (ExitExprent/armsFit (.getBacking switchExpr) ret)))
+                (if-instance [^FunctionExprent ternary value]
+                  (cond
+                    (identical? (.getFuncType ternary) FunctionExprent$FunctionType/TERNARY)
+                      (and (not (ExitExprent/hasWildcard ret))
+                           (not (ExitExprent/ternaryArmsFit ternary ret)))
+                    (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                              (identical? (.-type type) CodeType/OBJECT))
+                         (== (.-arrayDim type) (.-arrayDim ret)))
+                      true
+                    (not (instance? FieldExprent value)) false
+                    :else
+                      (and (and (and (and (and (some? type)
+                                               (identical? (.-type type) CodeType/OBJECT))
+                                          (not (.isGeneric type)))
+                                     (== (.-arrayDim type) (.-arrayDim ret)))
+                                (.higherEqualInLatticeThan ret type))
+                           (not (.equals (.-value ret) (.-value type)))))
+                  (cond
+                    (and (and (and (identical? (.-type ret) CodeType/GENVAR) (some? type))
+                              (identical? (.-type type) CodeType/OBJECT))
+                         (== (.-arrayDim type) (.-arrayDim ret)))
+                      true
+                    (not (instance? FieldExprent value)) false
+                    :else
+                      (and (and (and (and (and (some? type)
+                                               (identical? (.-type type) CodeType/OBJECT))
+                                          (not (.isGeneric type)))
+                                     (== (.-arrayDim type) (.-arrayDim ret)))
+                                (.higherEqualInLatticeThan ret type))
+                           (not (.equals (.-value ret) (.-value type))))))))))))
+
+  (method ^:private ^:static hasWildcard ^boolean [^VarType type]
+    (cond
+      (not (.isGeneric type)) false
+      (not (== (.getWildcard (cast GenericType type)) 4)) true
+      :else
+        (do
+          (for-each [^VarType argument (.getArguments (cast GenericType type))]
+            (when (or (nil? argument) (ExitExprent/hasWildcard argument)) (return true)))
+          false)))
+
+  (method ^:private ^:static armsFit ^boolean [^Statement stat ^VarType ret]
+    (when (some? (.getExprents stat))
+      (for-each [^Exprent exprent (.getExprents stat)]
+        (when-not (ExitExprent/armFits exprent ret) (return false))))
+    (for-each [^Exprent exprent (.getStatExprents stat)]
+      (when (and (some? exprent) (not (ExitExprent/armFits exprent ret))) (return false)))
+    (for-each [^Statement st (.getStats stat)]
+      (when-not (ExitExprent/armsFit st ret) (return false)))
+    true)
+
+  (method ^:private ^:static armFits ^boolean [^Exprent exprent ^VarType ret]
+    (when-instance [^YieldExprent yield exprent]
+      (let [type (.getInferredExprType (.getContent yield) ret)]
+        (when (and (and (some? type) (not (identical? (.-type type) CodeType/NULL)))
+                   (not (.equals (.toString type) (.toString ret))))
+          (return false))))
+    (for-each [^Exprent child (.getAllExprents exprent)]
+      (when-not (ExitExprent/armFits child ret) (return false)))
+    true)
+
+  (method ^:private ^:static ternaryArmsFit ^boolean [^FunctionExprent ternary ^VarType ret]
+    (if-instance [^GenericType genRet ret]
+      (cond
+        (.isEmpty (.getArguments genRet)) true
+        (not (ExitExprent/mentionsVariable genRet)) true
+        :else
+          (do
+            (loop [^int i 1]
+              (when (< i (.size (.getLstOperands ternary)))
+                (let [type (.getInferredExprType
+                             (cast Exprent (.get (.getLstOperands ternary) i))
+                             ret)]
+                  (if (and (and (and (some? type) (not (identical? (.-type type) CodeType/NULL)))
+                                (not (.equals (.toString type) (.toString ret))))
+                           (or (.equals (.-value ret) (.-value type)) (not (.isGeneric type))))
+                      (return false)
+                      (recur (unchecked-inc-int i))))))
+            true))
+      true))
+
+  (method ^:private ^:static mentionsVariable ^boolean [^GenericType type]
+    (for-each [^GenericType var (.getAllGenericVars type)]
+      (when-not (.isEmpty (.-value var)) (return true)))
+    false)
+
+  (method ^:public toJava ^TextBuffer [this ^int indent]
+    (let [buf (TextBuffer.)]
+      (.addBytecodeMapping buf (.-bytecode this))
+      (if (identical? (.-exitType this) Type/RETURN)
+          (do
+            (.append buf "return")
+            (when-not (identical? (.-type (.-retType this)) CodeType/VOID)
+              (let [^:mutable ret (.-retType this)]
+                (when (and (and (some? (.-methodDescriptor this))
+                                (some? (.-genericInfo (.-methodDescriptor this))))
+                           (some? (.-returnType (.-genericInfo (.-methodDescriptor this)))))
+                  (set! ret (.-returnType (.-genericInfo (.-methodDescriptor this)))))
+                (.append buf \space)
+                (cond
+                  (some? (.-variablePin this))
+                    (ExprProcessor/getCastedExprent
+                      (.-value this)
+                      (.-variablePin this)
+                      buf
+                      indent
+                      ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                      true
+                      false
+                      false)
+                  (.unrelatedVariableArgument this ret (.getInferredExprType (.-value this) nil))
+                    (ExprProcessor/getCastedExprent
+                      (.-value this)
+                      ret
+                      buf
+                      indent
+                      ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                      true
+                      false
+                      false)
+                  (AssignmentExprent/distinctArguments
+                    ret
+                    (.getInferredExprType (.-value this) nil))
+                    (ExprProcessor/getCastedExprent
+                      (.-value this)
+                      (VarType. CodeType/OBJECT (.-arrayDim ret) (.-value ret))
+                      buf
+                      indent
+                      ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                      true
+                      false
+                      false)
+                  (and (.trustedReturnType this ret) (.shadowedSelfReturn this ret))
+                    (ExprProcessor/getCastedExprent
+                      (.-value this)
+                      ret
+                      buf
+                      indent
+                      ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                      true
+                      false
+                      false)
+                  (.upcastNeeded this)
+                    (ExprProcessor/getCastedExprent
+                      (.-value this)
+                      (.-upcast this)
+                      buf
+                      indent
+                      ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                      true
+                      false
+                      false)
+                  :else
+                    (ExprProcessor/getCastedExprent
+                      (.-value this)
+                      ret
+                      buf
+                      indent
+                      ExprProcessor$NullCastType/DONT_CAST_AT_ALL
+                      (ExitExprent/needsGenericCast (.-value this) ret)
+                      false
+                      false
+                      (.trustedReturnType this ret)))))
+            buf)
+          (let [method (cast MethodWrapper
+                             (DecompilerContext/getContextProperty
+                               DecompilerContext/CURRENT_METHOD_WRAPPER))
+                node (cast ClassesProcessor$ClassNode
+                           (DecompilerContext/getContextProperty
+                             DecompilerContext/CURRENT_CLASS_NODE))]
+            (when (and (some? method) (some? node))
+              (let [signature (.getSignature (.-methodStruct method))]
+                (when (some? signature)
+                  (for-each [^VarType thrown (.-exceptionTypes signature)]
+                    (when (and (and (and (some? thrown)
+                                         (identical? (.-type thrown) CodeType/GENVAR))
+                                    (not (instance? NewExprent (.-value this))))
+                               (not (.equals thrown (.getInferredExprType (.-value this) nil))))
+                      (.append buf "throw ")
+                      (ExprProcessor/getCastedExprent
+                        (.-value this)
+                        thrown
+                        buf
+                        indent
+                        ExprProcessor$NullCastType/DONT_CAST
+                        true
+                        false
+                        false)
+                      (return buf))))
+                (let [attr (cast StructExceptionsAttribute
+                                 (.getAttribute (.-methodStruct method)
+                                                StructGeneralAttribute/ATTRIBUTE_EXCEPTIONS))]
+                  (when (some? attr)
+                    (let [^:mutable ^String classname nil]
+                      (loop [^int i 0]
+                        (when (< i (.size (.getThrowsExceptions attr)))
+                          (let [exClassName (.getExcClassname
+                                              attr
+                                              i
+                                              (.getPool (.-classStruct node)))]
+                            (cond
+                              (.equals "java/lang/Throwable" exClassName)
+                                (set! classname exClassName)
+                              (.equals "java/lang/Exception" exClassName)
+                                (do (set! classname exClassName) (recur (unchecked-inc-int i)))
+                              :else (recur (unchecked-inc-int i))))))
+                      (when (some? classname)
+                        (let [exType (VarType. classname true)]
+                          (.append buf "throw ")
+                          (ExprProcessor/getCastedExprent (.-value this) exType buf indent false)
+                          (return buf))))))))
+            (.prepend (.append buf (.toJava (.-value this) indent)) "throw ")))))
+
+  (method ^:public replaceExprent ^void [this ^Exprent oldExpr ^Exprent newExpr]
+    (when (identical? oldExpr (.-value this)) (set! (.-value this) newExpr)))
+
+  (method ^:public equals ^boolean [this o]
+    (if (identical? o this)
+        true
+        (if-instance [^ExitExprent et o]
+          (and (identical? (.-exitType this) (.getExitType et))
+               (InterpreterUtil/equalObjects (.-value this) (.getValue et)))
+          false)))
+
+  (method ^:public getExitType ^Type [this] (.-exitType this))
+
+  (method ^:public getValue ^Exprent [this] (.-value this))
+
+  (method ^:public getRetType ^VarType [this] (.-retType this))
+
+  (method ^:public getMethodDescriptor ^MethodDescriptor [this]
+    (.-methodDescriptor this))
+
+  (method ^:public getBytecodeRange ^void [this ^BitSet values]
+    (ExitExprent/measureBytecode values (.-value this))
+    (.measureBytecode this values))
+
+  (method ^:public match ^boolean [this ^MatchNode matchNode ^MatchEngine engine]
+    (if (not (.match super matchNode engine))
+        false
+        (let [type (cast Type (.getRuleValue matchNode IMatchable$MatchProperties/EXPRENT_EXITTYPE))]
+          (or (nil? type) (identical? (.-exitType this) type)))))
+
+  (defclass ^:public ^:enum Type
+    (constants RETURN THROW)))

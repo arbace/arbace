@@ -1,0 +1,109 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/ExprUtil.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.exps)
+
+(import '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(decompiler.struct StructClass)
+        '(decompiler.struct.attr StructGeneralAttribute
+                                 StructInnerClassesAttribute
+                                 StructInnerClassesAttribute$Entry)
+        '(decompiler.struct.gen CodeType MethodDescriptor)
+        '(java.util ArrayList Collections List Map))
+
+(defclass ^:public ^:final ExprUtil
+  (field ^:public ^:static ^:final ^{:tag (Map String String)} PRIMITIVE_TYPES
+    (Map/of "java/lang/Boolean"
+            "boolean"
+            "java/lang/Byte"
+            "byte"
+            "java/lang/Character"
+            "char"
+            "java/lang/Short"
+            "short"
+            "java/lang/Integer"
+            "int"
+            "java/lang/Long"
+            "long"
+            "java/lang/Float"
+            "float"
+            "java/lang/Double"
+            "double"
+            "java/lang/Void"
+            "void"))
+
+  (method ^:public ^:static getSyntheticParametersMask ^{:tag (List VarVersionPair)} [^String className
+                                                                                      ^String descriptor
+                                                                                      ^int parameters]
+    (let [node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor)) className))]
+      (cond
+        (some? node) (ExprUtil/getSyntheticParametersMask node descriptor parameters)
+        (and (> parameters 0) (some? (ExprUtil/getInnerEnclosingName className descriptor)))
+          (let [^{:tag (List VarVersionPair)} mask (^:diamond ArrayList.
+                                                     (Collections/nCopies parameters nil))]
+            (.set mask 0 (VarVersionPair. -1 0))
+            mask))))
+
+  (method ^:public ^:static getInnerEnclosingName ^String [^String className]
+    (when-not (some? (.get (.getMapRootClasses (DecompilerContext/getClassProcessor)) className))
+      (let [struct (.getClass (DecompilerContext/getStructContext) className)]
+        (when (some? struct)
+          (let [attr (cast StructInnerClassesAttribute
+                           (.getAttribute struct StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+            (when (some? attr)
+              (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries attr)]
+                (when (.equals className (.-innerName entry))
+                  (return (when (and (and (some? (.-enclosingName entry))
+                                          (some? (.-simpleName entry)))
+                                     (== (bit-and-int (.-accessFlags entry) 8) 0))
+                            (.-enclosingName entry)))))
+              nil))))))
+
+  (method ^:public ^:static getInnerEnclosingName ^String [^String className ^String descriptor]
+    (let [enclosingName (ExprUtil/getInnerEnclosingName className)]
+      (when (some? enclosingName)
+        (let [md (MethodDescriptor/parseDescriptor descriptor)]
+          (when (and (and (not (== (alength (.-params md)) 0))
+                          (identical? (.-type (aget (.-params md) 0)) CodeType/OBJECT))
+                     (== (.-arrayDim (aget (.-params md) 0)) 0))
+            (when (.equals enclosingName (.-value (aget (.-params md) 0))) enclosingName))))))
+
+  (method ^:public ^:static getSyntheticParametersMask ^{:tag (List VarVersionPair)} [^ClassesProcessor$ClassNode node
+                                                                                      ^String descriptor
+                                                                                      ^int parameters]
+    (let [^:mutable ^{:tag (List VarVersionPair)} mask nil
+          wrapper (.getWrapper node)]
+      (if (nil? wrapper)
+          (when (and (and (> parameters 0)
+                          (identical? (.-type node) ClassesProcessor$ClassNode$Type/MEMBER))
+                     (not (ExprUtil/isStatic (.-classStruct node))))
+            (set! mask (^:diamond ArrayList. (Collections/nCopies parameters nil)))
+            (.set mask 0 (VarVersionPair. -1 0)))
+          (let [methodWrapper (.getMethodWrapper wrapper "<init>" descriptor)]
+            (when (nil? methodWrapper)
+              (if (DecompilerContext/getOption "ignore-invalid-bytecode")
+                  (return nil)
+                  (throw (RuntimeException.
+                           (java-str "Constructor "
+                                     (.-qualifiedName (.-classStruct node))
+                                     ".<init>"
+                                     descriptor
+                                     " not found")))))
+            (set! mask (.-synthParameters methodWrapper))))
+      mask))
+
+  (method ^:private ^:static isStatic ^boolean [^StructClass struct]
+    (if (.hasModifier struct 8)
+        true
+        (do
+          (when (.hasAttribute struct StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES)
+            (let [attr (cast StructInnerClassesAttribute
+                             (.getAttribute struct StructGeneralAttribute/ATTRIBUTE_INNER_CLASSES))]
+              (for-each [^StructInnerClassesAttribute$Entry entry (.getEntries attr)]
+                (when (and (some? (.-innerName entry))
+                           (.equals (.-innerName entry) (.-qualifiedName struct)))
+                  (return (== (bit-and-int (.-accessFlags entry) 8) 8))))))
+          false))))

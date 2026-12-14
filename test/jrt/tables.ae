@@ -1,0 +1,289 @@
+(ns jrt.tables
+  "jrt's member tables (J2G-SPEC §5.11, doc/go/JRT-NOTES.md, \"The member tables\"): for each
+  class jrt hand-writes, the table of its public members (and protected static methods) that the manifest declares, with
+  their invokers, written exactly as j2g writes the tables of the classes it translates; and
+  java.lang.Object's table, whose invokers call jrt's helpers (§5.8). Reflection on jrt's own
+  classes (String, Math, Class ...) reads them: Compiler resolves (.length s) through
+  String's table. The JDK's classes come from a source, jrt.manifest's (JBS56): the running JDK by
+  reflection or java.base's class files.
+
+  The file it makes, go/arbace/jrt/reflect_tables.ae, is generated and tracked.
+
+  bin/jrt manifest [--api]   regenerates it before the manifest (write!)."
+  (:require [jrt.manifest :as m]
+            [arbace.string :as str]))
+
+;; ---------------------------------------------------------------------------------------
+;; Go types and class expressions of Java types (J2G-SPEC §5.1), from field types (I, [J, La/b/C;)
+
+(def prim-go
+  {"Z" "bool" "B" "int8" "C" "uint16" "S" "int16" "I" "int32" "J" "int64" "F" "float32" "D" "float64"})
+
+(def prim-class
+  {"Z" "Prim_boolean" "B" "Prim_byte" "C" "Prim_char" "S" "Prim_short" "I" "Prim_int" "J" "Prim_long"
+   "F" "Prim_float" "D" "Prim_double" "V" "Prim_void"})
+
+(def prim-array
+  {"Z" "BooleanArray" "B" "ByteArray" "C" "CharArray" "S" "ShortArray" "I" "IntArray" "J" "LongArray"
+   "F" "FloatArray" "D" "DoubleArray"})
+
+(defn go-type
+  "The Go type of the Java type t, as a form's text; nil for Object (any)."
+  [src {:keys [types]} ^String t]
+  (cond
+    (= t "Ljava/lang/Object;") nil
+    (m/prim? t) (prim-go t)
+    (str/starts-with? t "[") (let [e (subs t 1)]
+                               (if (m/prim? e) (str "(* " (prim-array e) ")") "(* RefArray)"))
+    :else (let [bn (m/class-of t)
+                n (m/go-type-name bn)]
+            (cond
+              (m/interface? (:modifiers (m/class-data src bn))) n
+              (contains? types (symbol (str n "_I"))) (str n "_I")
+              :else (str "(* " n ")")))))
+
+(defn class-expr
+  "The expression of the Class object of the type t."
+  [^String t]
+  (cond
+    (m/prim? t) (prim-class t)
+    (str/starts-with? t "[") (str "(.ArrayClass " (class-expr (subs t 1)) ")")
+    :else (str (m/go-type-name (m/class-of t)) "_class")))
+
+(defn arg-expr
+  "Argument i of an invoker, converted to the parameter's Go type."
+  [src defs ^String p i]
+  (let [a (format "(aget args %d)" i)
+        t (go-type src defs p)]
+    (cond
+      (nil? t) a
+      (m/prim? p) (format "(assert %s %s)" t a)
+      :else (format "((inst As %s) %s)" t a))))
+
+(defn receiver-expr [src defs ^String cname]
+  (format "(assert %s this)" (go-type src defs (str "L" (str/replace cname "." "/") ";"))))
+
+(defn params-expr [params]
+  (if (empty? params)
+    "nil"
+    (str "(lit (slice (* Class)) " (str/join " " (map class-expr params)) ")")))
+
+(defn- args [src defs params]
+  (str/join "" (map-indexed (fn [i p] (str " " (arg-expr src defs p i))) params)))
+
+;; ---------------------------------------------------------------------------------------
+;; The typed invokers (java-speed2-1129; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built:
+;; java-speed2-1129"): a method of at most three parameters with a primitive parameter or a primitive
+;; result has a TDisp, its argument k the long jk, the double dk or the object ak by its parameter's
+;; type, its result in the slot of its kind (TRet), as j2g's C_tinvoke cases (arbace.j2g.out) and by
+;; the same rule (jrt's typedMember, j2g's typed-member?).
+
+(defn typed-member? [params ^String ret]
+  (and (<= (count params) 3)
+       (or (some m/prim? params) (and (m/prim? ret) (not= ret "V")))))
+
+(def prim-typed
+  {"Z" "(!= j%d 0)" "B" "(conv int8 j%d)" "C" "(conv uint16 j%d)" "S" "(conv int16 j%d)"
+   "I" "(conv int32 j%d)" "J" "j%d" "F" "(conv float32 d%d)" "D" "d%d"})
+
+(defn typed-arg-expr
+  "Argument i of a typed invoker, converted to the parameter's Go type."
+  [src defs ^String p i]
+  (let [a (format "a%d" i)
+        t (go-type src defs p)]
+    (cond
+      (m/prim? p) (format (prim-typed p) i)
+      (nil? t) a
+      :else (format "((inst As %s) %s)" t a))))
+
+(defn- typed-args [src defs params]
+  (str/join "" (map-indexed (fn [i p] (str " " (typed-arg-expr src defs p i))) params)))
+
+(defn typed-entry
+  "The :TDisp and :TRet of a method of result ret whose typed call is call (a form's text)."
+  [^String ret call]
+  (let [[body k] (cond
+                   (= ret "V") [(str call " (return 0 0.0 nil)") "L"]
+                   (= ret "Z") [(format "(if %s (return 1 0.0 nil) (return 0 0.0 nil))" call) "J"]
+                   (#{"F" "D"} ret) [(format "(return 0 (conv float64 %s) nil)" call) "D"]
+                   (m/prim? ret) [(format "(return (conv int64 %s) 0.0 nil)" call) "J"]
+                   :else [(format "(return 0 0.0 %s)" call) "L"])]
+    (format "\n         :TDisp (fn [^int32 i ^any this ^int64 j0 ^int64 j1 ^int64 j2 ^float64 d0 ^float64 d1 ^float64 d2 ^any a0 ^any a1 ^any a2] :results [int64 float64 any] %s) :TRet \\%s"
+            body k)))
+
+;; ---------------------------------------------------------------------------------------
+;; Entries (a member of jrt.manifest/members)
+
+(declare self-call?)
+
+(defn method-entry [src defs ^String cname {:keys [name desc flags] :as x}]
+  (let [[params ret] (m/parse-desc desc)
+        g (m/method-go-name name desc)
+        t (m/go-type-name cname)
+        static? (m/static? flags)
+        fname (str t "_" g)
+        call-of (fn [as]
+                  (if static?
+                    (format "(%s%s)" (if (contains? (:values defs) fname) fname (str fname "_native")) as)
+                    (format "(.%s %s%s)" g (if (self-call? src defs cname x)
+                                              (format "(.Self_%s %s)" t (receiver-expr src defs cname))
+                                              (receiver-expr src defs cname))
+                            as)))
+        call (call-of (args src defs params))]
+    (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s)%s)"
+            (pr-str name) (params-expr params) (class-expr ret) flags
+            (if (= ret "V") (str call " nil") call)
+            (if (typed-member? params ret) (typed-entry ret (call-of (typed-args src defs params))) ""))))
+
+(defn ctor-entry [src defs ^String cname {:keys [desc flags]}]
+  (let [params (first (m/parse-desc desc))
+        n (str (m/go-type-name cname) "_New" (m/ctor-suffix desc))]
+    (when (contains? (:values defs) n)
+      (format "(lit CtorInfo :Params %s :Modifiers 0x%x\n         :New (fn ^any [^{:tag (slice any)} args] (%s%s)))"
+              (params-expr params) flags n (args src defs params)))))
+
+(defn field-entry [src defs ^String cname {:keys [name desc flags]}]
+  (let [n (str (m/go-type-name cname) "_" name)
+        gt (go-type src defs desc)
+        v (if (nil? gt)
+            "v"
+            (if (m/prim? desc) (format "(assert %s v)" gt) (format "((inst As %s) v)" gt)))]
+    (format "(lit FieldInfo :Name %s :Type %s :Modifiers 0x%x\n         :Get (fn ^any [^any o] %s)%s)"
+            (pr-str name) (class-expr desc) flags n
+            (if (pos? (bit-and flags 0x10)) "" (format "\n         :Set (fn [^any o ^any v] (set! %s %s))" n v)))))
+
+(defn- known-type?
+  "Does jrt's own build know the Java type t (or V): a primitive, Object, an array of one, or a class whose Class
+  object and Go type jrt defines (not a class only the program translates: ProtectionDomain, URL)?"
+  [defs ^String t]
+  (cond
+    (m/prim? t) true
+    (= t "Ljava/lang/Object;") true
+    (str/starts-with? t "[") (known-type? defs (subs t 1))
+    :else (let [n (m/go-type-name (m/class-of t))]
+            (and (contains? (:values defs) (str n "_class"))
+                 (or (contains? (:types defs) (symbol n)) (contains? (:types defs) (symbol (str n "_I"))))))))
+
+(defn self-call?
+  "Is the instance method x of jrt's non-leaf class cname, which its class interface C_I does not declare, a final one
+  of C's struct (jls-jb5-1211): called on the receiver's struct, (.Self_C (assert C_I this)), exactly as no subclass
+  overrides it (ClassLoader's defineClass, findLoadedClass, findSystemClass, resolveClass, setSigners)."
+  [src defs ^String cname {:keys [name desc flags]}]
+  (let [recv (go-type src defs (str "L" (str/replace cname "." "/") ";"))
+        t (m/go-type-name cname)
+        g (m/method-go-name name desc)]
+    (and (str/ends-with? recv "_I")
+         (pos? (bit-and flags 0x10))
+         (not (contains? (:methods defs) [recv g]))
+         (contains? (:methods defs) [recv (str "Self_" t)])
+         (contains? (:methods defs) [t g]))))
+
+(defn protected-instance?
+  "Is the protected instance method x of jrt's class cname in its table (java-fjp2-1211): its types known to jrt's own
+  build, and its receiver's Go type has it: the class interface C_I declares it (a non-leaf class's call is virtual: a
+  subclass's override), or the leaf's struct (its :ok), or since jls-jb5-1211 a final method of the non-leaf's struct
+  (self-call?)."
+  [src defs ^String cname {:keys [name desc] :as x}]
+  (let [[params ret] (m/parse-desc desc)
+        recv (go-type src defs (str "L" (str/replace cname "." "/") ";"))]
+    (and (every? #(known-type? defs %) (cons ret params))
+         (or (not (str/ends-with? recv "_I"))
+             (contains? (:methods defs) [recv (m/method-go-name name desc)])
+             (self-call? src defs cname x)))))
+
+(defn class-table
+  "The init forms setting the member table of the hand-written class cname."
+  [src defs [cname _ non-leaf?]]
+  (let [;; the public members, and the protected methods: the static ones (a subclass's static calls
+        ;; through the analysis: ForkJoinTask.getSurplusQueuedTaskCount; JCS112 (a),
+        ;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JC4c") and since java-fjp2-1211 the
+        ;; instance ones, which a subclass's class files resolve by getDeclaredMethod (arbace.lang.BytecodeCode's
+        ;; worldMethod: JB5ForkJoin's Pool2.pollSubmission(), a NoSuchMethodError before); getMethods
+        ;; lists the public ones alone (publicMethods)
+        ms (filter #(and (:ok %)
+                         (or (m/public? (:flags %))
+                             (and (= :method (:kind %)) (m/protected? (:flags %)) (m/static? (:flags %)))
+                             (and (= :method (:kind %)) (m/protected? (:flags %)) (protected-instance? src defs cname %))))
+                   (m/members src cname non-leaf? defs))
+        of-kind (fn [k] (filter #(= k (:kind %)) ms))
+        ;; by name; a name's overloads in the order the JVM's getMethods gives them, which
+        ;; Reflector's choice among applicable overloads follows (EVAL-NOTES.md), when that
+        ;; order is stable (the source's :order: the class is in the JDK's CDS archive); else, and
+        ;; after it, by descriptor (J2G-SPEC §5.11, RP1, as j2g's tables)
+        order ((:order src) cname)
+        rank (fn [{:keys [name desc]}]
+               (if order
+                 (let [i (.indexOf ^java.util.List (get order name []) desc)] (if (neg? i) Integer/MAX_VALUE i))
+                 0))
+        meths (keep #(method-entry src defs cname %) (sort-by (fn [x] [(:name x) (rank x) (:desc x)]) (of-kind :method)))
+        ctors (keep #(ctor-entry src defs cname %) (sort-by :desc (of-kind :ctor)))
+        fields (keep #(field-entry src defs cname %) (sort-by :name (of-kind :field)))
+        info (str "(.Info " (m/go-type-name cname) "_class)")
+        slice (fn [k xs] (str "(lit (slice " k ")\n        " (str/join "\n        " xs) ")"))]
+    (str "  ;; " cname "\n"
+         (when (seq meths) (format "  (set! (.-Methods %s)\n    %s)\n" info (slice "MethodInfo" meths)))
+         (when (seq ctors) (format "  (set! (.-Ctors %s)\n    %s)\n" info (slice "CtorInfo" ctors)))
+         (when (seq fields) (format "  (set! (.-Fields %s)\n    %s)\n" info (slice "FieldInfo" fields))))))
+
+;; ---------------------------------------------------------------------------------------
+;; java.lang.Object's table
+
+(def object-calls
+  "java.lang.Object's public methods and its protected clone (a declared member that
+  NewInstanceExpr.gatherMethods offers deftype and reify), by name and descriptor, as calls of
+  jrt's helpers (§5.8) on the receiver this."
+  {"equals(Ljava/lang/Object;)Z" "(Equals this (aget args 0))"
+   "getClass()Ljava/lang/Class;" "(GetClass this)"
+   "hashCode()I" "(HashCode this)"
+   "toString()Ljava/lang/String;" "(ToString this)"
+   "notify()V" "(Notify this) nil"
+   "notifyAll()V" "(NotifyAll this) nil"
+   "wait()V" "(Wait this) nil"
+   "wait(J)V" "(WaitTimeout this (assert int64 (aget args 0)) 0) nil"
+   "wait(JI)V" "(WaitTimeout this (assert int64 (aget args 0)) (assert int32 (aget args 1))) nil"
+   "clone()Ljava/lang/Object;" "(.Clone__O (asObject this))"})
+
+(def object-tcalls
+  "The typed calls (typed-entry) of object-calls' methods typed-member? admits."
+  {"equals(Ljava/lang/Object;)Z" "(Equals this a0)"
+   "hashCode()I" "(HashCode this)"
+   "wait(J)V" "(WaitTimeout this j0 0)"
+   "wait(JI)V" "(WaitTimeout this j0 (conv int32 j1))"})
+
+(defn object-table [src]
+  (let [ms (sort-by (juxt :name :desc)
+                    (filter #(object-calls (str (:name %) (:desc %))) (:methods (m/class-data src "java.lang.Object"))))]
+    (str "  ;; java.lang.Object (its methods are jrt's helpers, §5.8)\n"
+         "  (set! (.-Methods (.Info Object_class))\n    (lit (slice MethodInfo)\n        "
+         (str/join "\n        "
+                   (for [{:keys [name desc flags]} ms
+                         :let [[params ret] (m/parse-desc desc)
+                               d (str name desc)]]
+                     (format "(lit MethodInfo :Name %s :Params %s :Return %s :Modifiers 0x%x\n         :Invoke (fn ^any [^any this ^{:tag (slice any)} args] %s)%s)"
+                             (pr-str name) (params-expr params) (class-expr ret)
+                             flags (object-calls d)
+                             (if (typed-member? params ret)
+                               (typed-entry ret (object-tcalls d))
+                               ""))))
+         "))\n"
+         "  (set! (.-Ctors (.Info Object_class))\n    (lit (slice CtorInfo) (lit CtorInfo :Modifiers 0x1 :New (fn ^any [^{:tag (slice any)} args] (Object_New)))))\n")))
+
+(defn- has-class? [defs [cname]]
+  (contains? (:values defs) (str (m/go-type-name cname) "_class")))
+
+(defn text [src defs]
+  (str ";; Generated by test/jrt/tables.ae (bin/jrt manifest); do not edit.\n"
+       ";; The member tables of jrt's hand-written classes (J2G-SPEC §5.11, doc/go/JRT-NOTES.md,\n"
+       ";; \"The member tables\"): their public members the manifest declares, with invokers in the\n"
+       ";; tables' value convention, as j2g writes them for the classes it translates.\n"
+       "(in-ns 'go.arbace.jrt)\n\n"
+       "(go/file \"reflect_tables.go\")\n\n"
+       "(go/func init []\n"
+       (object-table src)
+       (str/join "" (map #(class-table src defs %) (filter #(has-class? defs %) m/hand-written)))
+       ")\n"))
+
+(defn write!
+  "Writes go/arbace/jrt/reflect_tables.ae from source src and jrt's forms' names defs (jrt.manifest/defined)."
+  [src defs]
+  (spit "go/arbace/jrt/reflect_tables.ae" (text src defs)))

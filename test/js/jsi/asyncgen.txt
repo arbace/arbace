@@ -1,0 +1,207 @@
+# jsi selfcheck asyncgen (doc/js/SPEC.md §11.4.4, §12, JS5.2b): async generators and their queue, yield and yield* in them,
+# for await, %AsyncIteratorPrototype%, %AsyncFromSyncIteratorPrototype%, %AsyncGeneratorFunction% and Array.fromAsync, a case a
+# line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262 (the clause in the
+# section's comment), never from an engine: a log's order is the order of the jobs the clauses queue, worked out job by job (a
+# yield's operand and a return's value are awaited first, so a yield always suspends once before it completes a request). The
+# ops slRun: selfchecksloppy.ae's (the script, then the queue drained); hostRun: selfcheckhost.ae's; asyncJobs:
+# selfcheckasync.ae's; genLive, genRelease: selfcheckgen.ae's. A log's entries are joined with ",".
+
+# the intrinsics (§27.4 %AsyncGeneratorFunction%, §27.4.3 its prototype, §27.6.1 %AsyncGeneratorPrototype%, §27.1.3
+# %AsyncIteratorPrototype%)
+agfp-of-function slRun "var AGFP = Object.getPrototypeOf(async function* () {}); AGFP === Object.getPrototypeOf(async function* g() {})" => true
+agfp-proto slRun "Object.getPrototypeOf(Object.getPrototypeOf(async function* () {})) === Function.prototype" => true
+agfp-tag slRun "var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(async function* () {}), Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "AsyncGeneratorFunction,false,false,true"
+agfp-prototype-desc slRun "var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(async function* () {}), 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,true"
+agfp-constructor-desc slRun "var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(async function* () {}), 'constructor'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,true"
+agf-name-length slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; AGF.name + AGF.length" => "AsyncGeneratorFunction1"
+agf-proto-is-function slRun "Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).constructor) === Function" => true
+agf-prototype-desc slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; var d = Object.getOwnPropertyDescriptor(AGF, 'prototype'); [d.value === Object.getPrototypeOf(async function* () {}), d.writable, d.enumerable, d.configurable].join()" => "true,false,false,false"
+agf-not-global slRun "typeof AsyncGeneratorFunction" => "undefined"
+agp-constructor slRun "var AGFP = Object.getPrototypeOf(async function* () {}); AGFP.prototype.constructor === AGFP" => true
+agp-tag slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var d = Object.getOwnPropertyDescriptor(AGP, Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "AsyncGenerator,false,false,true"
+agp-methods slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; ['next', 'return', 'throw'].map(function (k) { return typeof AGP[k] + AGP[k].length + AGP[k].name; }).join()" => "function1next,function1return,function1throw"
+agp-method-desc slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var d = Object.getOwnPropertyDescriptor(AGP, 'throw'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+agp-own-keys slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; Reflect.ownKeys(AGP).map(String).join()" => "constructor,next,return,throw,Symbol(Symbol.toStringTag)"
+aip-of-agp slRun "var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype); [Object.getPrototypeOf(AIP) === Object.prototype, typeof AIP[Symbol.asyncIterator]].join()" => "true,function"
+aip-own-keys slRun "var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype); Reflect.ownKeys(AIP).map(String).join()" => "Symbol(Symbol.asyncIterator),Symbol(Symbol.asyncDispose)"
+aip-returns-this slRun "var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype); var o = {}; AIP[Symbol.asyncIterator].call(o) === o" => true
+aip-name-length slRun "var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype); var f = AIP[Symbol.asyncIterator]; f.name + f.length" => "[Symbol.asyncIterator]0"
+aip-primitive-this slRun "var AIP = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype); AIP[Symbol.asyncIterator].call(3)" => 3
+agp-not-sync-iterator slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; typeof AGP[Symbol.iterator]" => "undefined"
+
+# the functions (§15.6, §10.2.5 MakeConstructor not applied, §15.6.4 their "prototype")
+fn-prototype-desc slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var g = async function* () {}; var d = Object.getOwnPropertyDescriptor(g, 'prototype'); [d.writable, d.enumerable, d.configurable, Object.getPrototypeOf(d.value) === AGP].join()" => "true,false,false,true"
+fn-prototype-fresh slRun "(async function* () {}).prototype !== (async function* () {}).prototype" => true
+fn-prototype-empty slRun "Reflect.ownKeys((async function* () {}).prototype).length" => 0
+fn-not-constructor slRun "var g = async function* () {}; try { new g(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fn-method-prototype slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var o = { async *m() {} }; Object.getPrototypeOf(o.m.prototype) === AGP" => true
+fn-method-not-constructor slRun "var o = { async *m() {} }; try { new o.m(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+fn-computed-method slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var k = 'm'; var o = { async *[k]() {} }; o.m.name + (Object.getPrototypeOf(o.m.prototype) === AGP)" => "mtrue"
+fn-class-method slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; class C { static async *s() {} async *m() {} } [Object.getPrototypeOf(C.s.prototype) === AGP, Object.getPrototypeOf(C.prototype.m.prototype) === AGP].join()" => "true,true"
+fn-proto-of-function slRun "var o = { async *m() {} }; Object.getPrototypeOf(o.m) === Object.getPrototypeOf(async function* () {})" => true
+fn-length-name slRun "async function* g(a, b) {} g.name + g.length" => "g2"
+fn-tostring slRun "async function* g() { yield 1; } String(g)" => "async function* g() { yield 1; }"
+obj-proto-from-prototype slRun "var g = async function* () {}; Object.getPrototypeOf(g()) === g.prototype" => true
+obj-proto-fallback slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var g = async function* () {}; g.prototype = null; Object.getPrototypeOf(g()) === AGP" => true
+obj-proto-fallback-realm hostRun "var r = $262.createRealm(); var g = r.evalScript('(async function* () {})'); g.prototype = 1; Object.getPrototypeOf(g()) === r.evalScript('Object.getPrototypeOf(async function* () {}).prototype')" => true
+obj-tostring slRun "Object.prototype.toString.call((async function* () {})())" => "[object AsyncGenerator]"
+obj-async-iterator-self slRun "var it = (async function* () {})(); it[Symbol.asyncIterator]() === it" => true
+obj-no-own-keys slRun "Reflect.ownKeys((async function* () {})()).length" => 0
+call-no-body slRun "var log = []; async function* g() { log.push('body'); } g(); log.length" => 0
+call-params-run slRun "var log = []; async function* g(a = log.push('param')) { log.push('body'); } g(); log.join()" => "param"
+call-params-throw-sync slRun "async function* g(a = (function () { throw 'p'; })()) {} try { g(); 'no throw' } catch (e) { e }" => "p"
+call-arguments slRun "var r; async function* g() { r = arguments.length; } g(1, 2).next(); r" => 2
+call-this slRun "var r; async function* g() { r = this.v; } g.call({ v: 5 }).next(); r" => 5
+
+# %AsyncGeneratorFunction% (§27.4.1.1 CreateDynamicFunction, kind async-generator)
+agf-call slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; var g = AGF('a', 'yield a * 2;'); var r; g(4).next().then(function (v) { r = v.value; }); Object.getPrototypeOf(g) === AGF.prototype" ; slRun "r" => 8
+agf-new slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; Object.getPrototypeOf(new AGF('')) === AGF.prototype" => true
+agf-source-text slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; String(AGF('a', 'yield a'))" => "async function* anonymous(a\u000A) {\u000Ayield a\u000A}"
+agf-name slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; AGF().name" => "anonymous"
+agf-prototype-property slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var AGF = Object.getPrototypeOf(async function* () {}).constructor; Object.getPrototypeOf(AGF('').prototype) === AGP" => true
+agf-await-and-yield slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; var r; AGF('yield await Promise.resolve(3)')().next().then(function (v) { r = v.value; }); 0" ; slRun "r" => 3
+agf-yield-param-error slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; try { AGF('yield', ''); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+agf-await-param-error slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; try { AGF('await', ''); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+agf-body-injection slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; try { AGF('}, async function* () {'); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+agf-new-target-proto slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; function N() {} N.prototype = {}; Object.getPrototypeOf(Reflect.construct(AGF, [''], N)) === N.prototype" => true
+agf-tostring-tag slRun "var AGF = Object.getPrototypeOf(async function* () {}).constructor; Object.prototype.toString.call(AGF(''))" => "[object AsyncGeneratorFunction]"
+
+# next and the queue (§27.6.1.2, §27.6.3.5 AsyncGeneratorResume, §27.6.3.8 AsyncGeneratorYield: Await(value) first, then the
+# first request completed and, when the queue holds another, the body continued at once with its completion)
+next-promise slRun "Object.getPrototypeOf((async function* () {})().next()) === Promise.prototype" => true
+next-runs-body-sync slRun "var log = []; async function* g() { log.push('body'); } g().next(); log.join()" => "body"
+next-yield-result slRun "var r; async function* g() { yield 1; } g().next().then(function (v) { r = [v.value, v.done, Object.keys(v).join('')].join(); }); 0" ; slRun "r" => "1,false,valuedone"
+next-return-result slRun "var r; async function* g() { return 5; } g().next().then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "5,true"
+next-end-result slRun "var r; async function* g() {} g().next().then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "undefined,true"
+next-after-end slRun "var r; async function* g() {} var it = g(); it.next(); it.next().then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "undefined,true"
+next-value-sent slRun "var r; async function* g() { r = yield 1; } var it = g(); it.next('first'); it.next('second'); 0" ; slRun "r" => "second"
+next-yield-awaits-operand slRun "var r; async function* g() { yield Promise.resolve(3); } g().next().then(function (v) { r = v.value; }); 0" ; slRun "r" => 3
+next-yield-rejected-operand slRun "var r; async function* g() { try { yield Promise.reject('x'); } catch (e) { yield 'caught ' + e; } } g().next().then(function (v) { r = v.value; }); 0" ; slRun "r" => "caught x"
+next-yield-suspends-at-await slRun "var log = []; async function* g() { log.push('s'); yield 1; log.push('m'); yield 2; log.push('e'); } var it = g(); it.next(); it.next(); it.next(); log.join()" => "s"
+next-queued-run-in-order slRun "var log = []; async function* g() { log.push('s'); yield 1; log.push('m'); yield 2; log.push('e'); } var it = g(); it.next(); it.next(); it.next(); 0" ; slRun "log.join()" => "s,m,e"
+next-return-awaits slRun "var r; async function* g() { return Promise.resolve(4); } g().next().then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "4,true"
+next-return-rejected slRun "var r; async function* g() { return Promise.reject('r'); } g().next().catch(function (e) { r = e; }); 0" ; slRun "r" => "r"
+next-return-rejected-catchable slRun "var r; async function* g() { try { return Promise.reject('r'); } catch (e) { yield 'caught ' + e; } } g().next().then(function (v) { r = v.value; }); 0" ; slRun "r" => "caught r"
+next-return-thenable slRun "var r; async function* g() { return { then: function (f) { f('t'); } }; } g().next().then(function (v) { r = v.value; }); 0" ; slRun "r" => "t"
+next-throw-rejects slRun "var r = []; async function* g() { throw 'e'; } var it = g(); it.next().catch(function (e) { r.push(e); }); it.next().then(function (v) { r.push(v.done); }); 0" ; slRun "r.join()" => "e,true"
+next-concurrent slRun "var log = []; async function* g() { yield 1; yield 2; } var it = g(); it.next().then(function (v) { log.push(v.value); }); it.next().then(function (v) { log.push(v.value); }); it.next().then(function (v) { log.push(v.done); }); 0" ; slRun "log.join()" => "1,2,true"
+next-concurrent-awaits slRun "var log = []; async function* g() { await 0; yield 'a'; await 0; yield 'b'; } var it = g(); [it.next(), it.next(), it.next()].forEach(function (p) { p.then(function (v) { log.push(v.value); }); }); 0" ; slRun "log.join()" => "a,b,"
+next-from-inside slRun "var it, r = []; async function* g() { it.next().then(function (v) { r.push('inner' + v.value); }); yield 1; yield 2; } it = g(); it.next().then(function (v) { r.push('outer' + v.value); }); 0" ; slRun "r.join()" => "outer1,inner2"
+next-resolution-sync-at-yield slRun "var log = []; async function* g() { yield 1; log.push('after yield'); } var it = g(); it.next().then(function () { log.push('then'); }); it.next(); 0" ; slRun "log.join()" => "after yield,then"
+next-tick-implicit-return slRun "var log = []; Promise.resolve().then(function () { log.push('t1'); }).then(function () { log.push('t2'); }); (async function* () {})().next().then(function () { log.push('g1'); }); (async function* () { return; })().next().then(function () { log.push('g2'); }); (async function* () { return undefined; })().next().then(function () { log.push('g3'); }); 0" ; slRun "log.join()" => "t1,g1,g2,t2,g3"
+next-yield-result-realm hostRun "var o = $262.createRealm(); var g = o.evalScript('(async function* () { yield 1; })'); var AGP = Object.getPrototypeOf(async function* () {}).prototype; var r; AGP.next.call(g()).then(function (v) { r = Object.getPrototypeOf(v) === o.evalScript('Object.prototype'); }); 0" ; hostRun "r" => true
+next-done-result-realm hostRun "var o = $262.createRealm(); var g = o.evalScript('(async function* () {})'); var AGP = Object.getPrototypeOf(async function* () {}).prototype; var r; AGP.next.call(g()).then(function (v) { r = Object.getPrototypeOf(v) === Object.prototype; }); 0" ; hostRun "r" => true
+next-promise-realm hostRun "var o = $262.createRealm(); var g = o.evalScript('(async function* () {})'); var AGP = Object.getPrototypeOf(async function* () {}).prototype; AGP.next.call(g()) instanceof Promise" => true
+
+# return (§27.6.1.3, §27.6.3.9 AsyncGeneratorAwaitReturn, §27.6.3.7 AsyncGeneratorUnwrapYieldResumption: a return at a yield
+# awaited in the body, a rejection thrown there)
+return-at-start slRun "var log = []; async function* g() { log.push('body'); } g().return(7).then(function (v) { log.push(v.value + ',' + v.done); }); 0" ; slRun "log.join()" => "7,true"
+return-at-start-then-next slRun "var log = []; async function* g() { log.push('body'); } var it = g(); it.return(7); it.next().then(function (v) { log.push(v.value + ',' + v.done); }); 0" ; slRun "log.join()" => "undefined,true"
+return-at-start-awaits slRun "var r; async function* g() {} g().return(Promise.resolve(8)).then(function (v) { r = v.value; }); 0" ; slRun "r" => 8
+return-at-start-rejected slRun "var r; async function* g() {} g().return(Promise.reject('z')).catch(function (e) { r = e; }); 0" ; slRun "r" => "z"
+return-at-start-broken-promise slRun "var r = []; async function* g() {} var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get: function () { throw 'c'; } }); var it = g(); it.return(p).catch(function (e) { r.push(e); }); it.next().then(function (v) { r.push(v.done); }); 0" ; slRun "r.join()" => "c,true"
+return-at-start-not-sync slRun "var r = 'pending'; async function* g() {} g().return(1).then(function () { r = 'settled'; }); r" => "pending"
+return-at-yield-finally slRun "var log = []; async function* g() { try { yield 1; } finally { log.push('fin'); } } var it = g(); it.next(); it.return(5).then(function (v) { log.push(v.value + ',' + v.done); }); 0" ; slRun "log.join()" => "fin,5,true"
+return-at-yield-not-caught slRun "var log = []; async function* g() { try { yield 1; } catch (e) { log.push('caught'); } } var it = g(); it.next(); it.return(5).then(function (v) { log.push(v.value); }); 0" ; slRun "log.join()" => "5"
+return-at-yield-finally-yields slRun "var log = []; async function* g() { try { yield 1; } finally { yield 'f'; } } var it = g(); it.next(); it.return(5).then(function (v) { log.push(v.value + ',' + v.done); }); it.next().then(function (v) { log.push(v.value + ',' + v.done); }); 0" ; slRun "log.join()" => "f,false,5,true"
+return-at-yield-awaited slRun "var r; async function* g() { yield 1; } var it = g(); it.next(); it.return(Promise.resolve(6)).then(function (v) { r = v.value; }); 0" ; slRun "r" => 6
+return-at-yield-rejected-throws slRun "var r; async function* g() { try { yield 1; } catch (e) { yield 'caught ' + e; } } var it = g(); it.next(); it.return(Promise.reject('rj')).then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "caught rj,false"
+return-after-end slRun "var r; async function* g() {} var it = g(); it.next(); it.return(9).then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "9,true"
+return-after-end-thenable slRun "var r; async function* g() {} var it = g(); it.next(); it.return({ then: function (f) { f('th'); } }).then(function (v) { r = v.value; }); 0" ; slRun "r" => "th"
+return-while-executing-queued slRun "var log = []; async function* g() { await 0; log.push('body'); yield 1; } var it = g(); it.next().then(function (v) { log.push('next ' + v.value); }); it.return(2).then(function (v) { log.push('return ' + v.value); }); 0" ; slRun "log.join()" => "body,next 1,return 2"
+
+# throw (§27.6.1.4)
+throw-at-start slRun "var log = []; async function* g() { log.push('body'); } var it = g(); it.throw('t').catch(function (e) { log.push('rejected ' + e); }); it.next().then(function (v) { log.push(v.done); }); 0" ; slRun "log.join()" => "rejected t,true"
+throw-at-yield-caught slRun "var r; async function* g() { try { yield 1; } catch (e) { yield 'c' + e; } } var it = g(); it.next(); it.throw('t').then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "ct,false"
+throw-at-yield-uncaught slRun "var r = []; async function* g() { yield 1; } var it = g(); it.next(); it.throw('t').catch(function (e) { r.push(e); }); it.next().then(function (v) { r.push(v.done); }); 0" ; slRun "r.join()" => "t,true"
+throw-after-end slRun "var r; async function* g() {} var it = g(); it.next(); it.throw('late').catch(function (e) { r = e; }); 0" ; slRun "r" => "late"
+throw-finally-runs slRun "var log = []; async function* g() { try { yield 1; } finally { log.push('fin'); } } var it = g(); it.next(); it.throw('t').catch(function (e) { log.push(e); }); 0" ; slRun "log.join()" => "fin,t"
+
+# the queue after the body completes (§27.6.3.10 AsyncGeneratorDrainQueue): each request settled in turn, a return awaited
+drain-results slRun "var res = []; async function* g() { yield 1; } var it = g(); [it.next(), it.next(), it.return(3), it.throw('x'), it.next()].forEach(function (p, i) { p.then(function (v) { res[i] = v.value + ',' + v.done; }, function (e) { res[i] = 'rejected ' + e; }); }); 0" ; slRun "res.join('|')" => "1,false|undefined,true|3,true|rejected x|undefined,true"
+drain-order slRun "var log = []; async function* g() { yield 1; } var it = g(); [it.next(), it.next(), it.return(3), it.throw('x'), it.next()].forEach(function (p, i) { p.then(function () { log.push(i); }, function () { log.push(i); }); }); 0" ; slRun "log.join()" => "0,1,2,3,4"
+drain-after-throw slRun "var res = []; async function* g() { throw 'e'; } var it = g(); [it.next(), it.next(), it.return(4)].forEach(function (p, i) { p.then(function (v) { res[i] = v.value + ',' + v.done; }, function (e) { res[i] = 'rejected ' + e; }); }); 0" ; slRun "res.join('|')" => "rejected e|undefined,true|4,true"
+drain-return-rejected slRun "var res = []; async function* g() {} var it = g(); [it.next(), it.return(Promise.reject('r')), it.next()].forEach(function (p, i) { p.then(function (v) { res[i] = v.value + ',' + v.done; }, function (e) { res[i] = 'rejected ' + e; }); }); 0" ; slRun "res.join('|')" => "undefined,true|rejected r|undefined,true"
+drain-requests-during-await-return slRun "var res = []; async function* g() {} var it = g(); var p0 = it.return(1); var p1 = it.next(); var p2 = it.throw('t'); [p0, p1, p2].forEach(function (p, i) { p.then(function (v) { res[i] = v.value + ',' + v.done; }, function (e) { res[i] = 'rejected ' + e; }); }); 0" ; slRun "res.join('|')" => "1,true|undefined,true|rejected t"
+
+# AsyncGeneratorValidate (§27.6.3.2): a this value that is not an async generator rejects the promise, never throws
+validate-next-object slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var r; AGP.next.call({}).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+validate-return-undefined slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var r; AGP.return.call(undefined).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+validate-throw-generator slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; var r; AGP.throw.call((function* () {})()).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+validate-no-sync-throw slRun "var AGP = Object.getPrototypeOf(async function* () {}).prototype; try { AGP.next.call(1) instanceof Promise } catch (e) { 'threw' }" => true
+
+# yield* in an async generator (§15.5.5, generatorKind async: the inner results awaited, their values yielded unawaited)
+star-async-gen slRun "var out = []; async function* a() { yield 1; yield 2; return 'r'; } async function* b() { var x = yield* a(); yield x; } (async function () { for await (var v of b()) out.push(v); })(); 0" ; slRun "out.join()" => "1,2,r"
+star-sync-iterable slRun "var out = []; async function* b() { yield* [1, Promise.resolve(2)]; } (async function () { for await (var v of b()) out.push(v); })(); 0" ; slRun "out.join()" => "1,2"
+star-value-sent slRun "var log = []; async function* a() { var x = yield 1; log.push(x); } async function* b() { yield* a(); } var it = b(); it.next('ignored'); it.next('sent'); 0" ; slRun "log.join()" => "sent"
+star-return-forwarded slRun "var log = []; async function* a() { try { yield 1; } finally { log.push('inner fin'); } } async function* b() { try { yield* a(); } finally { log.push('outer fin'); } } var it = b(); it.next(); it.return(5).then(function (v) { log.push(v.value + ',' + v.done); }); 0" ; slRun "log.join()" => "inner fin,outer fin,5,true"
+star-throw-forwarded slRun "var r; async function* a() { try { yield 1; } catch (e) { yield 'c' + e; } } async function* b() { yield* a(); } var it = b(); it.next(); it.throw('t').then(function (v) { r = v.value; }); 0" ; slRun "r" => "ct"
+star-throw-missing-closes slRun "var log = []; var inner = { [Symbol.asyncIterator]: function () { return this; }, next: function () { return { value: 1, done: false }; }, return: function () { log.push('return'); return {}; } }; async function* b() { yield* inner; } var it = b(); it.next(); it.throw('t').catch(function (e) { log.push(e.constructor.name); }); 0" ; slRun "log.join()" => "return,TypeError"
+star-throw-missing-return-rejects slRun "var r; var inner = { [Symbol.asyncIterator]: function () { return this; }, next: function () { return { value: 1, done: false }; }, return: function () { return Promise.reject('r'); } }; async function* b() { yield* inner; } var it = b(); it.next(); it.throw('t').catch(function (e) { r = e; }); 0" ; slRun "r" => "r"
+star-return-missing slRun "var r; var inner = { [Symbol.asyncIterator]: function () { return this; }, next: function () { return { value: 1, done: false }; } }; async function* b() { yield* inner; } var it = b(); it.next(); it.return(Promise.resolve(6)).then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "6,true"
+star-result-not-object slRun "var r; var inner = { [Symbol.asyncIterator]: function () { return { next: function () { return 1; } }; } }; async function* b() { yield* inner; } b().next().catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+star-result-promise-awaited slRun "var r; var inner = { [Symbol.asyncIterator]: function () { return { next: function () { return Promise.resolve({ value: 'p', done: false }); } }; } }; async function* b() { yield* inner; } b().next().then(function (v) { r = v.value; }); 0" ; slRun "r" => "p"
+star-value-not-awaited slRun "var r; var inner = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: Promise.resolve(1), done: false }; } }; } }; async function* b() { yield* inner; } b().next().then(function (v) { r = v.value instanceof Promise; }); 0" ; slRun "r" => true
+star-not-iterable slRun "var r; async function* b() { yield* 5; } b().next().catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+star-async-method-preferred slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { log.push('async'); return { next: function () { return { done: true }; } }; }, [Symbol.iterator]: function () { log.push('sync'); return [][Symbol.iterator](); } }; async function* b() { yield* o; } b().next(); log.join()" => "async"
+star-next-read-once slRun "var n = 0; var it = { get next() { n++; return function () { return { value: 0, done: n > 0 && this.k++ > 1 }; }; }, k: 0 }; var o = { [Symbol.asyncIterator]: function () { return it; } }; async function* b() { yield* o; } (async function () { for await (var x of b()) ; })(); 0" ; slRun "n" => 1
+star-sync-throw-missing slRun "var log = []; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('sync return'); return {}; } }; } }; async function* b() { yield* s; } var it = b(); it.next(); it.throw('t').catch(function (e) { log.push(e.constructor.name); }); 0" ; slRun "log.join()" => "sync return,TypeError"
+star-sync-throw-forwarded slRun "var r; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; }, throw: function (e) { return { value: 'h' + e, done: false }; } }; } }; async function* b() { yield* s; } var it = b(); it.next(); it.throw('t').then(function (v) { r = v.value; }); 0" ; slRun "r" => "ht"
+star-sync-return-missing slRun "var r; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; } }; } }; async function* b() { yield* s; } var it = b(); it.next(); it.return(3).then(function (v) { r = v.value + ',' + v.done; }); 0" ; slRun "r" => "3,true"
+star-sync-return-not-object slRun "var r; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { return 1; } }; } }; async function* b() { yield* s; } var it = b(); it.next(); it.return(3).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+star-sync-next-arg slRun "var log = []; var s = { [Symbol.iterator]: function () { return { next: function () { log.push(arguments.length); return { done: log.length > 1 }; } }; } }; async function* b() { yield* s; } var it = b(); it.next(); it.next(); 0" ; slRun "log.join()" => "1,1"
+
+# for await (§14.7.5.7 ForIn/OfBodyEvaluation, iteratorKind async; §7.4.13 AsyncIteratorClose)
+fa-array slRun "var log = []; (async function () { for await (var x of [1, Promise.resolve(2), 3]) log.push(x); })(); 0" ; slRun "log.join()" => "1,2,3"
+fa-async-gen slRun "var log = []; async function* g() { yield 'a'; yield 'b'; } (async function () { for await (var x of g()) log.push(x); })(); 0" ; slRun "log.join()" => "a,b"
+fa-next-result-awaited slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { var i = 0; return { next: function () { return Promise.resolve({ value: i, done: i++ > 1 }); } }; } }; (async function () { for await (var x of o) log.push(x); })(); 0" ; slRun "log.join()" => "0,1"
+fa-value-not-awaited-async slRun "var r; var o = { [Symbol.asyncIterator]: function () { var i = 0; return { next: function () { return { value: Promise.resolve(1), done: i++ > 0 }; } }; } }; (async function () { for await (var x of o) r = x instanceof Promise; })(); 0" ; slRun "r" => true
+fa-break-closes slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('return'); return {}; } }; } }; (async function () { for await (var x of o) break; log.push('after'); })(); 0" ; slRun "log.join()" => "return,after"
+fa-break-awaits-return slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { return new Promise(function (f) { log.push('return'); Promise.resolve().then(function () { log.push('tick'); f({}); }); }); } }; } }; (async function () { for await (var x of o) break; log.push('after'); })(); 0" ; slRun "log.join()" => "return,tick,after"
+fa-break-return-not-object slRun "var r; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { return 1; } }; } }; (async function () { try { for await (var x of o) break; } catch (e) { r = e.constructor.name; } })(); 0" ; slRun "r" => "TypeError"
+fa-break-return-rejects slRun "var r; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { return Promise.reject('r'); } }; } }; (async function () { try { for await (var x of o) break; } catch (e) { r = e; } })(); 0" ; slRun "r" => "r"
+fa-throw-keeps-error slRun "var r; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { throw 'from return'; } }; } }; (async function () { try { for await (var x of o) throw 'body'; } catch (e) { r = e; } })(); 0" ; slRun "r" => "body"
+fa-throw-return-rejected-ignored slRun "var r; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { return Promise.reject('r'); } }; } }; (async function () { try { for await (var x of o) throw 'body'; } catch (e) { r = e; } })(); 0" ; slRun "r" => "body"
+fa-continue-no-close slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { var i = 0; return { next: function () { return { value: i, done: i++ > 1 }; }, return: function () { log.push('return'); return {}; } }; } }; (async function () { for await (var x of o) { log.push(x); continue; } })(); 0" ; slRun "log.join()" => "0,1"
+fa-continue-outer-closes slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('return'); return {}; } }; } }; (async function () { outer: for (var i = 0; i < 2; i++) { for await (var x of o) continue outer; } log.push('end'); })(); 0" ; slRun "log.join()" => "return,return,end"
+fa-return-closes slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('return'); return {}; } }; } }; (async function () { for await (var x of o) return 'v'; })().then(function (v) { log.push(v); }); 0" ; slRun "log.join()" => "return,v"
+fa-next-not-object slRun "var r; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return 1; } }; } }; (async function () { try { for await (var x of o) ; } catch (e) { r = e.constructor.name; } })(); 0" ; slRun "r" => "TypeError"
+fa-not-iterable slRun "var r; (async function () { try { for await (var x of 5) ; } catch (e) { r = e.constructor.name; } })(); 0" ; slRun "r" => "TypeError"
+fa-method-not-callable slRun "var r; var o = { [Symbol.asyncIterator]: 1 }; (async function () { try { for await (var x of o) ; } catch (e) { r = e.constructor.name; } })(); 0" ; slRun "r" => "TypeError"
+fa-null-method-falls-back slRun "var log = []; var o = { [Symbol.asyncIterator]: null, [Symbol.iterator]: function () { return [7][Symbol.iterator](); } }; (async function () { for await (var x of o) log.push(x); })(); 0" ; slRun "log.join()" => "7"
+fa-destructuring slRun "var log = []; (async function () { for await (var [a, b] of [[1, 2], [3, 4]]) log.push(a + b); })(); 0" ; slRun "log.join()" => "3,7"
+fa-let-per-iteration slRun "var fs = []; (async function () { for await (let x of [1, 2]) fs.push(function () { return x; }); })(); 0" ; slRun "fs.map(function (f) { return f(); }).join()" => "1,2"
+fa-in-async-gen slRun "var out = []; async function* g() { for await (var x of [1, 2]) yield x * 10; } (async function () { for await (var y of g()) out.push(y); })(); 0" ; slRun "out.join()" => "10,20"
+fa-not-sync slRun "var log = []; (async function () { for await (var x of [1]) log.push(x); })(); log.length" => 0
+fa-sync-rejection-closes slRun "var log = []; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: Promise.reject('rj'), done: false }; }, return: function () { log.push('sync return'); return {}; } }; } }; (async function () { try { for await (var x of s) ; } catch (e) { log.push('caught ' + e); } })(); 0" ; slRun "log.join()" => "sync return,caught rj"
+fa-sync-done-rejection-not-closed slRun "var log = []; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: Promise.reject('d'), done: true }; }, return: function () { log.push('sync return'); return {}; } }; } }; (async function () { try { for await (var x of s) ; log.push('end'); } catch (e) { log.push('caught ' + e); } })(); 0" ; slRun "log.join()" => "caught d"
+fa-sync-break-closes slRun "var log = []; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('sync return'); return {}; } }; } }; (async function () { for await (var x of s) break; log.push('after'); })(); 0" ; slRun "log.join()" => "sync return,after"
+fa-sync-no-return slRun "var log = []; var s = { [Symbol.iterator]: function () { return { next: function () { return { value: 1, done: false }; } }; } }; (async function () { for await (var x of s) break; log.push('after'); })(); 0" ; slRun "log.join()" => "after"
+fa-sync-next-throws slRun "var r; var s = { [Symbol.iterator]: function () { return { next: function () { throw 'n'; } }; } }; (async function () { try { for await (var x of s) ; } catch (e) { r = e; } })(); 0" ; slRun "r" => "n"
+fa-sync-broken-promise-closes slRun "var log = []; var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get: function () { throw 'c'; } }); var s = { [Symbol.iterator]: function () { return { next: function () { return { value: p, done: false }; }, return: function () { log.push('sync return'); return {}; } }; } }; (async function () { try { for await (var x of s) ; } catch (e) { log.push('caught ' + e); } })(); 0" ; slRun "log.join()" => "sync return,caught c"
+
+# Array.fromAsync (§23.1.2.2: its async closure run at once up to its first await)
+from-array slRun "var r; Array.fromAsync([1, Promise.resolve(2)]).then(function (a) { r = a.join(); }); 0" ; slRun "r" => "1,2"
+from-array-like slRun "var r; Array.fromAsync({ length: 2, 0: 'a', 1: Promise.resolve('b') }).then(function (a) { r = a.join(); }); 0" ; slRun "r" => "a,b"
+from-async-gen slRun "var r; async function* g() { yield 1; yield 2; } Array.fromAsync(g()).then(function (a) { r = a.join(); }); 0" ; slRun "r" => "1,2"
+from-mapper slRun "var r; Array.fromAsync([1, 2], function (x, k) { return Promise.resolve(x * 10 + k); }).then(function (a) { r = a.join(); }); 0" ; slRun "r" => "10,21"
+from-mapper-this slRun "var r; Array.fromAsync([1], function () { return this.v; }, { v: 'self' }).then(function (a) { r = a[0]; }); 0" ; slRun "r" => "self"
+from-mapper-not-callable slRun "var r; try { Array.fromAsync([], 5).catch(function (e) { r = e.constructor.name; }); } catch (e) { r = 'sync ' + e.constructor.name; } 0" ; slRun "r" => "TypeError"
+from-null-rejects slRun "var r; Array.fromAsync(null).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+from-number-empty slRun "var r; Array.fromAsync(5).then(function (a) { r = Array.isArray(a) + ',' + a.length; }); 0" ; slRun "r" => "true,0"
+from-returns-promise slRun "Array.fromAsync([]) instanceof Promise" => true
+from-name-length slRun "Array.fromAsync.name + Array.fromAsync.length" => "fromAsync1"
+from-this-constructor slRun "var r; function C() { this.c = true; } Array.fromAsync.call(C, [1]).then(function (a) { r = [a.c, a.length, a instanceof C].join(); }); 0" ; slRun "r" => "true,1,true"
+from-this-constructor-length slRun "var r; function C(n) { this.n = n; } Array.fromAsync.call(C, { length: 2, 0: 0, 1: 1 }).then(function (a) { r = a.n + ',' + a.length; }); 0" ; slRun "r" => "2,2"
+from-this-not-constructor slRun "var r; Array.fromAsync.call({}, [1]).then(function (a) { r = Array.isArray(a); }); 0" ; slRun "r" => true
+from-not-sync slRun "var log = []; Array.fromAsync([1], function (x) { log.push('mapped'); return x; }); log.length" => 0
+from-mapper-throw-closes slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('return'); return {}; } }; } }; Array.fromAsync(o, function () { throw 'm'; }).catch(function (e) { log.push('caught ' + e); }); 0" ; slRun "log.join()" => "return,caught m"
+from-mapper-rejection-closes slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { return { value: 1, done: false }; }, return: function () { log.push('return'); return {}; } }; } }; Array.fromAsync(o, function () { return Promise.reject('m'); }).catch(function (e) { log.push('caught ' + e); }); 0" ; slRun "log.join()" => "return,caught m"
+from-next-throw-not-closed slRun "var log = []; var o = { [Symbol.asyncIterator]: function () { return { next: function () { throw 'n'; }, return: function () { log.push('return'); return {}; } }; } }; Array.fromAsync(o).catch(function (e) { log.push('caught ' + e); }); 0" ; slRun "log.join()" => "caught n"
+from-array-like-rejection slRun "var r; Array.fromAsync({ length: 1, 0: Promise.reject('el') }).catch(function (e) { r = e; }); 0" ; slRun "r" => "el"
+
+# the coroutines (doc/js/SPEC.md §12): a suspended async generator's body is live until it completes or the run ends
+coro-suspended-live slRun "var it = (async function* () { yield 1; yield 2; })(); it.next(); 0" ; genLive => 1
+coro-completed-not-live slRun "var it = (async function* () { yield 1; })(); it.next(); it.next(); 0" ; genLive => 0
+coro-return-at-start-not-live slRun "var it = (async function* () { yield 1; })(); it.return(); 0" ; genLive => 0
+coro-release slRun "var it = (async function* () { yield 1; })(); it.next(); 0" ; genRelease => 1

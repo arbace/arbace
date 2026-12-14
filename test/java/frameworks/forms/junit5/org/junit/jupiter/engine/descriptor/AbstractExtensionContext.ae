@@ -1,0 +1,228 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/descriptor/AbstractExtensionContext.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.descriptor)
+
+(import '(java.io IOException)
+        '(java.nio.file Files Path)
+        '(java.util Collections LinkedHashSet List Map Optional Set)
+        '(java.util.function Function Supplier)
+        '(java.util.stream Collectors)
+        '(org.junit.jupiter.api.extension ExecutableInvoker
+                                          Extension
+                                          ExtensionContext
+                                          ExtensionContext$Namespace
+                                          ExtensionContext$Store
+                                          ExtensionContext$Store$CloseableResource
+                                          ExtensionContext$StoreScope
+                                          MediaType)
+        '(org.junit.jupiter.api.function ThrowingConsumer)
+        '(org.junit.jupiter.api.parallel ExecutionMode)
+        '(org.junit.jupiter.engine.config JupiterConfiguration)
+        '(org.junit.jupiter.engine.execution DefaultExecutableInvoker)
+        '(org.junit.jupiter.engine.extension ExtensionContextInternal ExtensionRegistry)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.util Preconditions UnrecoverableExceptions)
+        '(org.junit.platform.engine EngineExecutionListener TestDescriptor TestTag)
+        '(org.junit.platform.engine.reporting FileEntry ReportEntry)
+        '(org.junit.platform.engine.support.hierarchical Node$ExecutionMode)
+        '(org.junit.platform.engine.support.store
+           Namespace
+           NamespacedHierarchicalStore
+           NamespacedHierarchicalStore$CloseAction))
+
+(defclass ^:abstract AbstractExtensionContext
+  :implements [ExtensionContextInternal AutoCloseable]
+  :type-params [(T extends TestDescriptor)]
+
+  (field ^:private ^:static ^:final ^Logger LOGGER
+    (LoggerFactory/getLogger AbstractExtensionContext))
+
+  (field ^:private ^:static ^:final ^ExtensionContext$Namespace CLOSEABLE_RESOURCE_LOGGING_NAMESPACE
+    (ExtensionContext$Namespace/create AbstractExtensionContext "CloseableResourceLogging"))
+
+  (field ^:private ^:final ^ExtensionContext parent)
+
+  (field ^:private ^:final ^EngineExecutionListener engineExecutionListener)
+
+  (field ^:private ^:final ^T testDescriptor)
+
+  (field ^:private ^:final ^{:tag (Set String)} tags)
+
+  (field ^:private ^:final ^JupiterConfiguration configuration)
+
+  (field ^:private ^:final ^ExecutableInvoker executableInvoker)
+
+  (field ^:private ^:final ^ExtensionRegistry extensionRegistry)
+
+  (field ^:private ^:final ^LauncherStoreFacade launcherStoreFacade)
+
+  (field ^:private ^:final ^{:tag (NamespacedHierarchicalStore Namespace)} valuesStore)
+
+  (constructor [this ^ExtensionContext parent ^EngineExecutionListener engineExecutionListener
+                ^T testDescriptor ^JupiterConfiguration configuration
+                ^ExtensionRegistry extensionRegistry ^LauncherStoreFacade launcherStoreFacade]
+    (Preconditions/notNull testDescriptor "TestDescriptor must not be null")
+    (Preconditions/notNull configuration "JupiterConfiguration must not be null")
+    (Preconditions/notNull extensionRegistry "ExtensionRegistry must not be null")
+    (set! (.-executableInvoker this) (DefaultExecutableInvoker. this extensionRegistry))
+    (set! (.-parent this) parent)
+    (set! (.-engineExecutionListener this) engineExecutionListener)
+    (set! (.-testDescriptor this) testDescriptor)
+    (set! (.-configuration this) configuration)
+    (set! (.-extensionRegistry this) extensionRegistry)
+    (set! (.-launcherStoreFacade this) launcherStoreFacade)
+    (set! (.-tags this)
+          (cast
+            Set
+            (.collect (.map (.stream (.getTags testDescriptor))
+                            (method-ref Function ^String [TestTag] TestTag/.getName))
+                      (Collectors/collectingAndThen
+                        (Collectors/toCollection
+                          (method-ref Supplier ^LinkedHashSet [] LinkedHashSet/new))
+                        (method-ref Function ^Set [LinkedHashSet] Collections/unmodifiableSet)))))
+    (set! (.-valuesStore this)
+          (^:diamond NamespacedHierarchicalStore.
+            (.getParentStore this parent)
+            (.createCloseAction this))))
+
+  (method ^:private getParentStore ^{:tag (NamespacedHierarchicalStore Namespace)} [this
+                                                                                    ^ExtensionContext parent]
+    (if (nil? parent)
+        (.getRequestLevelStore (.-launcherStoreFacade this))
+        (.-valuesStore (cast AbstractExtensionContext parent))))
+
+  (method ^:private createCloseAction :type-params [N] ^{:tag (NamespacedHierarchicalStore$CloseAction N)} [this]
+    (let [store (.getSessionLevelStore (.-launcherStoreFacade this)
+                                       CLOSEABLE_RESOURCE_LOGGING_NAMESPACE)]
+      (lambda NamespacedHierarchicalStore$CloseAction ^void [__ ___ value]
+        (let [isAutoCloseEnabled (.isClosingStoredAutoCloseablesEnabled (.-configuration this))]
+          (if (and isAutoCloseEnabled (instance? AutoCloseable value))
+              (.close (cast AutoCloseable value))
+              (when (instance? ExtensionContext$Store$CloseableResource value)
+                (when isAutoCloseEnabled
+                  (.getOrComputeIfAbsent
+                    store
+                    (.getClass value)
+                    (lambda Function ^Boolean [^Class type]
+                      (.warn LOGGER
+                             (lambda Supplier ^String []
+                               (java-str "Type implements CloseableResource but not AutoCloseable: "
+                                         (.getName type))))
+                      true)))
+                (.close (cast ExtensionContext$Store$CloseableResource value))))))))
+
+  (method ^:public close ^void [this] (.close (.-valuesStore this)))
+
+  (method ^:public getUniqueId ^String [this]
+    (.toString (.getUniqueId (.getTestDescriptor this))))
+
+  (method ^:public getDisplayName ^String [this]
+    (.getDisplayName (.getTestDescriptor this)))
+
+  (method ^:public publishReportEntry ^void [this ^{:tag (Map String String)} values]
+    (.reportingEntryPublished (.-engineExecutionListener this)
+                              (.-testDescriptor this)
+                              (ReportEntry/from values)))
+
+  (method ^:public publishFile ^void [this ^String name ^MediaType mediaType
+                                      ^{:tag (ThrowingConsumer Path)} action]
+    (Preconditions/notNull name "name must not be null")
+    (Preconditions/notNull mediaType "mediaType must not be null")
+    (Preconditions/notNull action "action must not be null")
+    (.publishFileEntry this
+                       name
+                       action
+                       (lambda Function ^FileEntry [^Path file]
+                         (Preconditions/condition
+                           (Files/isRegularFile file)
+                           (lambda Supplier ^String []
+                             (java-str "Published path must be a regular file: " file)))
+                         (FileEntry/from file (.toString mediaType)))))
+
+  (method ^:public publishDirectory ^void [this ^String name ^{:tag (ThrowingConsumer Path)} action]
+    (Preconditions/notNull name "name must not be null")
+    (Preconditions/notNull action "action must not be null")
+    (let [^{:tag (ThrowingConsumer Path)} enhancedAction (lambda ThrowingConsumer ^void [^Path path]
+                                                           (when-not (Files/isDirectory path)
+                                                             (Files/createDirectory path))
+                                                           (.accept action path))]
+      (.publishFileEntry this
+                         name
+                         enhancedAction
+                         (lambda Function ^FileEntry [^Path file]
+                           (Preconditions/condition
+                             (Files/isDirectory file)
+                             (lambda Supplier ^String []
+                               (java-str "Published path must be a directory: " file)))
+                           (FileEntry/from file nil)))))
+
+  (method ^:private publishFileEntry ^void [this ^String name ^{:tag (ThrowingConsumer Path)} action
+                                            ^{:tag (Function Path FileEntry)} fileEntryCreator]
+    (let [dir (.createOutputDirectory this)
+          path (.resolve dir name)]
+      (Preconditions/condition (.equals (.getParent path) dir)
+                               (lambda Supplier ^String []
+                                 (java-str "name must not contain path separators: " name)))
+      (try
+        (.accept action path)
+        (catch Throwable t
+          (UnrecoverableExceptions/rethrowIfUnrecoverable t)
+          (throw (JUnitException. "Failed to publish path" t))))
+      (Preconditions/condition (Files/exists path)
+                               (lambda Supplier ^String []
+                                 (java-str "Published path must exist: " path)))
+      (let [fileEntry (cast FileEntry (.apply fileEntryCreator path))]
+        (.fileEntryPublished (.-engineExecutionListener this) (.-testDescriptor this) fileEntry))))
+
+  (method ^:private createOutputDirectory ^Path [this]
+    (try
+      (.createOutputDirectory (.getOutputDirectoryProvider configuration) (.-testDescriptor this))
+      (catch IOException e (throw (JUnitException. "Failed to create output directory" e)))))
+
+  (method ^:public getParent ^{:tag (Optional ExtensionContext)} [this]
+    (Optional/ofNullable (.-parent this)))
+
+  (method ^:public getRoot ^ExtensionContext [this]
+    (if (some? (.-parent this)) (.getRoot (.-parent this)) this))
+
+  (method ^:protected getTestDescriptor ^T [this] (.-testDescriptor this))
+
+  (method ^:public getStore ^ExtensionContext$Store [this ^ExtensionContext$Namespace namespace]
+    (.getStoreAdapter launcherStoreFacade (.-valuesStore this) namespace))
+
+  (method ^:public getStore ^ExtensionContext$Store [this ^ExtensionContext$StoreScope scope
+                                                     ^ExtensionContext$Namespace namespace]
+    (switch scope
+      LAUNCHER_SESSION (return (.getSessionLevelStore launcherStoreFacade namespace))
+      EXECUTION_REQUEST (return (.getRequestLevelStore launcherStoreFacade namespace))
+      EXTENSION_CONTEXT (return (.getStore this namespace)))
+    (throw (JUnitException. (java-str "Unknown StoreScope: " scope))))
+
+  (method ^:public getTags ^{:tag (Set String)} [this]
+    (^:diamond LinkedHashSet. (.-tags this)))
+
+  (method ^:public getConfigurationParameter ^{:tag (Optional String)} [this ^String key]
+    (.getRawConfigurationParameter (.-configuration this) key))
+
+  (method ^:public getConfigurationParameter :type-params [V] ^{:tag (Optional V)} [this ^String key
+                                                                                    ^{:tag (Function String V)} transformer]
+    (.getRawConfigurationParameter (.-configuration this) key transformer))
+
+  (method ^:public getExecutionMode ^ExecutionMode [this]
+    (.toJupiterExecutionMode this (.getPlatformExecutionMode this)))
+
+  (method ^:public getExecutableInvoker ^ExecutableInvoker [this]
+    executableInvoker)
+
+  (method ^:public getExtensions :type-params [(E extends Extension)] ^{:tag (List E)} [this
+                                                                                        ^{:tag (Class E)} extensionType]
+    (.getExtensions extensionRegistry extensionType))
+
+  (method ^:protected ^:abstract getPlatformExecutionMode ^Node$ExecutionMode [this])
+
+  (method ^:private toJupiterExecutionMode ^ExecutionMode [this ^Node$ExecutionMode mode]
+    (switch mode
+      CONCURRENT (return ExecutionMode/CONCURRENT)
+      SAME_THREAD (return ExecutionMode/SAME_THREAD))
+    (throw (JUnitException. (java-str "Unknown ExecutionMode: " mode)))))

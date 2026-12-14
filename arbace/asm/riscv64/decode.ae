@@ -1,0 +1,371 @@
+(ns arbace.asm.riscv64.decode
+  "riscv64's decoder (doc/asm/RISCV64-SURVEY.md §5.1, §14's RV4, \"As built: RV4\"): machine code back to the machine
+  instructions of asm/riscv64/table.edn (RV2: LLVM's RISCV.td read by Arbace's TableGen), as LLVM's RISC-V disassembler
+  decodes them, after llvm-project 23.1.5's lib/Target/RISCV/Disassembler/RISCVDisassembler.cpp (getInstruction's lengths,
+  the decoder tables tried in its order under their feature groups, the operand decoders) and the decoder TableGen's
+  -gen-disassembler makes (utils/TableGen/DecoderEmitter.cpp and Common/InstructionEncoding.cpp: an encoding's fixed bits
+  filter it, a more specific encoding is tried before a less specific one that also matches, a failed predicate tries the
+  next, a decoded operand that fails ends the table; each operand from its field, its tied operand's field, or its
+  constant), Apache-2.0 WITH LLVM-exception, written again in Arbace over the table.
+
+  The instruction's operands are its MCInst's ({:reg NAME}, NAME a register of the table's :regs or nil for NoRegister;
+  {:imm V}), in the MCInst's order: the outs, then the ins, a complex operand's sub-operands in place, a tied operand
+  present. The subtarget is a set of features (`features`: llvm-mc's -triple and -mattr, the CPU's defaults, the
+  implications, updateCZceFeatureImplications); `decode` takes the bytes, an offset and the features and gives {:inst NAME
+  :ops [OPERAND ...] :size N :word W} or {:fail true :size N} (llvm-mc's `invalid instruction encoding`, the bytes it
+  skips)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the table
+
+(def ^:private tables (atom {}))
+
+(defn table
+  "The table at `path` (REPR_ASM_TABLE, else asm/riscv64/table.edn), read once."
+  ([] (table (or (System/getenv "REPR_ASM_TABLE") "asm/riscv64/table.edn")))
+  ([^String path]
+   (or (get @tables path)
+       (let [t (read-string (slurp path))]
+         (swap! tables assoc path t)
+         t))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the subtarget: features by record name
+
+(defn- feature-index
+  "-mattr's names to the feature records: {NAME RECORD} and {RECORD [IMPLIED ...]}."
+  [t]
+  (let [es (concat (:extensions t) (:features t))]
+    [(into {} (for [[r v] es] [(:name v) r]))
+     (into {} (for [[r v] es] [r (vec (:implies v))]))]))
+
+(defn- implied-closure [imp r]
+  (loop [todo [r] seen #{}]
+    (if (empty? todo) seen
+        (let [x (first todo)]
+          (if (seen x) (recur (rest todo) seen) (recur (concat (rest todo) (get imp x)) (conj seen x)))))))
+
+(defn features
+  "The feature set of an llvm-mc (or llvm-objdump) run: the triple's CPU (generic-rv32 or generic-rv64: RISCVMCTargetDesc's
+  createRISCVMCSubtargetInfo), then each -mattr flag in order (+NAME: it and what it implies, MCSubtargetInfo's
+  SetImpliedBits; -NAME: it and what implies it, ClearImpliedBits; a name no feature has is ignored, as llvm-mc warns),
+  then updateCZceFeatureImplications (Zcd from C and D, Zcf from F with C or Zce on RV32, C from Zca with Zcf/Zcd as the
+  rule gives). `rv` is 32 or 64; `mattr` a sequence of \"+name\" or \"-name\"; `cpu` -mcpu's processor (its features in
+  place of the generic one's), or nil."
+  ([t rv mattr] (features t rv mattr nil))
+  ([t rv mattr cpu]
+  (let [[by-name imp] (feature-index t)
+        cpu (or (when cpu (get (:processors t) cpu)) (get (:processors t) (if (= 64 (long rv)) "generic-rv64" "generic-rv32")))
+        fs (reduce (fn [fs r] (into fs (implied-closure imp r))) #{} cpu)
+        fs (reduce (fn [fs ^String flag]
+                     (let [on? (not (str/starts-with? flag "-"))
+                           nm (str/lower-case (str/replace flag #"^[+-]" ""))
+                           r (or (get by-name nm) (get by-name (str/replace nm #"^experimental-" "")))]
+                       (cond (nil? r) fs
+                             on? (into fs (implied-closure imp r))
+                             :else (set (remove (fn [x] (contains? (implied-closure imp x) r)) fs)))))
+                   fs mattr)
+        has (fn [fs f] (contains? fs f))
+        fs (if (and (has fs "FeatureStdExtC") (has fs "FeatureStdExtD") (not (has fs "FeatureStdExtZcd"))
+                    (not (and (has fs "Feature64Bit") (has fs "FeatureStdExtY"))))
+             (into fs (implied-closure imp "FeatureStdExtZcd")) fs)
+        fs (if (and (not (has fs "FeatureStdExtZcf")) (not (has fs "Feature64Bit")) (not (has fs "FeatureStdExtY"))
+                    (has fs "FeatureStdExtF") (or (has fs "FeatureStdExtC") (has fs "FeatureStdExtZce")))
+             (into fs (implied-closure imp "FeatureStdExtZcf")) fs)
+        ;; C from Zca (PR119122's rule): RV32 Zca, with Zcf (or Y) when F, with Zcd (or Y) too when D; RV64 Zca, with Zcd (or Y)
+        ;; when D
+        y (has fs "FeatureStdExtY")
+        c? (and (not (has fs "FeatureStdExtC")) (has fs "FeatureStdExtZca")
+                (if (has fs "Feature64Bit")
+                  (or (not (has fs "FeatureStdExtD")) (has fs "FeatureStdExtZcd") y)
+                  (and (or (not (has fs "FeatureStdExtF")) (has fs "FeatureStdExtZcf") y)
+                       (or (not (has fs "FeatureStdExtD")) (has fs "FeatureStdExtZcd") y))))]
+    (if c? (conj fs "FeatureStdExtC") fs))))
+
+(defn- eval-cond
+  "An AssemblerCondDag (`[OP [ARG NAME] ...]`, OP all_of, any_of or not; ARG a feature's name or a nested dag) over `fs`."
+  [fs node]
+  (let [[op & args] node
+        vs (map (fn [[a _]] (if (vector? a) (eval-cond fs a) (contains? fs a))) args)]
+    (case op
+      "all_of" (every? true? vs)
+      "any_of" (boolean (some true? vs))
+      "not" (not (first vs)))))
+
+(defn pred?
+  "Whether the predicate `p` (a name of the table's :preds) holds under `fs`; a predicate that is not the assembler's (none
+  in :preds) does not restrict the decoder (DecoderEmitter checks AssemblerMatcherPredicates only)."
+  [t fs p]
+  (if-let [c (:cond (get (:preds t) p))] (eval-cond fs c) true))
+
+(defn preds? [t fs ps] (every? #(pred? t fs %) ps))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the operands of an instruction, in the MCInst's order
+
+(def const-operands
+  "The operands whose field the encoding sets to a constant or gives no bits (InstructionEncoding's InitValue, or `bits<0>`
+  with a decoder of no field): their value as the operand decoder gives it from that constant. The table's runs hold the
+  variable bits only, so these come from the .td (llvm-project 23.1.5): VMaskCarryInOp's and VScaleOp's `let vm = 0`
+  (decodeVMaskReg(0): v0), rtzarg's `let frm = FRM_RTZ` (decodeFRMArg(1)), SP's and SPMem's register x2
+  (DecodeSPRegisterClass), GPRX1's x1 and GPRX5's x5 (their two-argument decoders), immthree's 3 and immfour's 4
+  (decodeImmThreeOperand, decodeImmFourOperand). An operand with no field outside this list is the decoder's error
+  (:crash)."
+  {"VMaskCarryInOp" {:reg "V0"} "VScaleOp" {:reg "V0"} "rtzarg" {:imm 1} "SP" {:reg "X2"} "SPMem" {:reg "X2"}
+   "GPRX1" {:reg "X1"} "GPRX5" {:reg "X5"} "immthree" {:imm 3} "immfour" {:imm 4}})
+
+(defn- ties
+  "The Constraints' ties: {LATER-INDEX EARLIER-INDEX} over the operand names `names` (CGIOperandList's ParseConstraint: the
+  operand with the larger index carries the TIED_TO constraint)."
+  [^String cs names]
+  (let [ix (into {} (map-indexed (fn [i n] [n i]) names))]
+    (into {} (for [[_ a b] (re-seq #"\$(\w+)\s*=\s*\$(\w+)" (or cs ""))
+                   :let [i (get ix a) j (get ix b)]
+                   :when (and i j)]
+               [(max i j) (min i j)]))))
+
+(defn mi-operands
+  "The instruction's MCInst operands: [{:name N :type TYPE :tied I}] (TYPE an operand type's name; a complex operand's
+  sub-operands with the type of its MIOperandInfo; :tied the index of the operand it is tied to)."
+  [t insn]
+  (let [ops (vec (mapcat (fn [[nm ty]]
+                           (if (vector? ty)
+                             (let [mi (:mi (get (:operands t) (first ty)))]
+                               (map-indexed (fn [k [_ sub]] {:name sub :type (second (nth mi k)) :parent nm :parent-type (first ty)})
+                                            (rest ty)))
+                             [{:name nm :type ty}]))
+                         (concat (:outs insn) (:ins insn))))
+        tie (ties (:constraints insn) (mapv :name ops))]
+    (vec (map-indexed (fn [i o] (if-let [j (get tie i)] (assoc o :tied j) o)) ops))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the operand decoders (RISCVDisassembler.cpp)
+
+(defn- sext ^long [^long v ^long n] (let [s (- 64 n)] (bit-shift-right (bit-shift-left v s) s)))
+
+(defn- reg-plus
+  "The register FIRST + N in LLVM's register enum, where FIRST is `X8`, `F0_D`, `X0_H`, `V0`, ... (the enum numbers a
+  family consecutively)."
+  [t ^String first ^long n]
+  (let [[_ p k sfx] (re-matches #"([A-Z]+)(\d+)(_[A-Z0-9]+)?" first)
+        r (str p (+ (Long/parseLong k) n) (or sfx ""))]
+    (when (contains? (:regs t) r) r)))
+
+(defn decoder-of
+  "The decoder method of an operand type (InstructionEncoding's findOperandDecoderMethod): the type's DecoderMethod, else
+  its register class's, else Decode<RC>RegisterClass; nil for an operand decoded as its raw field."
+  [t ty]
+  (let [o (get (:operands t) ty)
+        rc (or (:rc o) (when (get (:regclasses t) ty) ty))]
+    (cond (:decoder o) (:decoder o)
+          rc (or (:decoder (get (:regclasses t) rc)) (str "Decode" rc "RegisterClass"))
+          :else nil)))
+
+(defn decode-operand
+  "The operand `v` (the field's value) through the decoder method `m`: {:reg R}, {:imm V}, or nil when the decoder fails."
+  [t fs ^String m ^long v]
+  (let [rv64 (contains? fs "Feature64Bit")
+        rve (contains? fs "FeatureStdExtE")
+        reg (fn [r] (when r {:reg r}))
+        tmpl (fn [] (mapv #(Long/parseLong (str/trim %)) (str/split (second (re-find #"<([^>]*)>" m)) #",")))]
+    (cond
+      (nil? m) {:imm v}
+      (= m "DecodeGPRRegisterClass") (when (and (< v 32) (not (and rve (>= v 16)))) (reg (str "X" v)))
+      (= m "DecodeGPRNoX0RegisterClass") (when (and (not= v 0) (< v 32) (not (and rve (>= v 16)))) (reg (str "X" v)))
+      (= m "DecodeGPRNoX2RegisterClass") (when (and (not= v 2) (< v 32) (not (and rve (>= v 16)))) (reg (str "X" v)))
+      (= m "DecodeGPRNoX31RegisterClass") (when (and (not= v 31) (< v 32) (not (and rve (>= v 16)))) (reg (str "X" v)))
+      (= m "DecodeGPRX1X5RegisterClass") (when (#{1 5} v) (reg (str "X" v)))
+      (= m "DecodeGPRX1RegisterClass") (reg "X1")
+      (= m "DecodeGPRX5RegisterClass") (reg "X5")
+      (= m "DecodeSPRegisterClass") (reg "X2")
+      (= m "DecodeSR07RegisterClass") (when (< v 8) (reg (str "X" (if (< v 2) (+ 8 v) (+ 18 (- v 2))))))
+      (= m "DecodeGPRPairRegisterClass") (when (and (< v 32) (even? v)) (reg (if (zero? v) "X0_Pair" (str "X" v "_X" (inc v)))))
+      (= m "DecodeGPRPairNoX0RegisterClass") (when (and (< v 32) (even? v) (not= v 0)) (reg (str "X" v "_X" (inc v))))
+      (= m "DecodeGPRPairCRegisterClass") (when (and (< v 8) (even? v)) (reg (str "X" (+ 8 v) "_X" (+ 9 v))))
+      (= m "DecodeTRM2RegisterClass") (when (and (<= v 15) (even? v)) (reg (str "T" v)))
+      (= m "DecodeTRM4RegisterClass") (when (and (<= v 15) (zero? (mod v 4))) (reg (str "T" v)))
+      (str/starts-with? m "DecodeSimpleRegisterClass<")
+      (let [[_ first n lim] (re-find #"<RISCV::(\w+),\s*(\d+)(?:,\s*/\*RVELimit=\*/\s*(\d+))?>" m)]
+        (when (and (< v (Long/parseLong n)) (not (and lim rve (>= v (Long/parseLong lim)))))
+          (reg (reg-plus t first v))))
+      (str/starts-with? m "DecodeVectorRegisterClass<")
+      (let [[_ rc n l] (re-find #"<RISCV::VRM(\d)RegClassID,\s*(\d+),\s*(\d+)>" m)
+            l (Long/parseLong l)]
+        (when (and (< v (Long/parseLong n)) (zero? (mod v l))) (reg (str "V" v "M" rc))))
+      (= m "decodeVMaskReg") (case v 0 {:reg "V0"} 1 {:reg nil} nil)
+      (= m "decodeImmThreeOperand") {:imm 3}
+      (= m "decodeImmFourOperand") {:imm 4}
+      (str/starts-with? m "decodeUImmOperandGE<") (let [[_ lb] (tmpl)] (when (>= v lb) {:imm v}))
+      (str/starts-with? m "decodeUImmPlus1OperandGE<") (let [[_ lb] (tmpl)] (when (>= (inc v) lb) {:imm (inc v)}))
+      (str/starts-with? m "decodeUImmPlus1Operand<") {:imm (inc v)}
+      (str/starts-with? m "decodeUImmNonZeroOperand<") (when (not= v 0) {:imm v})
+      (str/starts-with? m "decodeUImmOperand<") {:imm v}
+      (= m "decodeUImmSlistOperand") {:imm (nth [0 1 2 4 8 16 15 31] v)}
+      (= m "decodeUImmLog2XLenOperand") (when (or rv64 (< v 32)) {:imm v})
+      (= m "decodeUImmLog2XLenNonZeroOperand") (when (and (not= v 0) (or rv64 (< v 32))) {:imm v})
+      (= m "decodeUImm7EqXLenOperand") (when (= v (if rv64 64 32)) {:imm v})
+      (= m "decodeImmZibiOperand") {:imm (if (zero? v) -1 v)}
+      (str/starts-with? m "decodeSImmNonZeroOperand<") (let [[n] (tmpl)] (when (not= v 0) {:imm (sext v n)}))
+      (str/starts-with? m "decodeSImmOperandAndLslN<") (let [[tt n] (tmpl)] {:imm (sext (bit-shift-left v n) tt)})
+      (str/starts-with? m "decodeSImmOperand<") (let [[n] (tmpl)] {:imm (sext v n)})
+      (= m "decodeCLUIImmOperand") (when (not= v 0) {:imm (bit-and (sext v 6) 0xfffff)})
+      (= m "decodeFRMArg") (when (#{0 1 2 3 4 7} v) {:imm v})
+      (= m "decodeZcmpRlist") (when (and (>= v 4) (not (and rve (>= v 7)))) {:imm v})
+      (= m "decodeXqccmpRlistS0") (when (and (>= v 5) (not (and rve (>= v 7)))) {:imm v})
+      (= m "DecodeYBNDSWImm") {:imm (cond (zero? v) 4096
+                                          (<= v 255) v
+                                          (<= (bit-and v 0xff) 31) (+ 256 (bit-shift-left (bit-and v 0xf) 4) (bit-shift-left (bit-and (bit-shift-right v 4) 1) 3))
+                                          :else (bit-shift-left (bit-and v 0xff) 4))}
+      :else (throw (ex-info (str "riscv64 decoder: no operand decoder " m) {:decoder m})))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the decoder tables (RISCVDisassembler.cpp's DecoderList16, DecoderList32, DecoderList48: the namespace, the features one
+;; of which enables it (none: always tried), in its order)
+
+(def ^:private xcv ["FeatureVendorXCVbitmanip" "FeatureVendorXCVelw" "FeatureVendorXCVmac" "FeatureVendorXCVmem"
+                    "FeatureVendorXCValu" "FeatureVendorXCVsimd" "FeatureVendorXCVbi"])
+(def ^:private xqci ["FeatureVendorXqcia" "FeatureVendorXqciac" "FeatureVendorXqcibi" "FeatureVendorXqcibm"
+                     "FeatureVendorXqcicli" "FeatureVendorXqcicm" "FeatureVendorXqcics" "FeatureVendorXqcicsr"
+                     "FeatureVendorXqciint" "FeatureVendorXqciio" "FeatureVendorXqcilb" "FeatureVendorXqcili"
+                     "FeatureVendorXqcilia" "FeatureVendorXqcilo" "FeatureVendorXqcilsm" "FeatureVendorXqcisim"
+                     "FeatureVendorXqcisls" "FeatureVendorXqcisync"])
+(def ^:private xsfvector ["FeatureVendorXSfvcp" "FeatureVendorXSfvqmaccdod" "FeatureVendorXSfvqmaccqoq"
+                          "FeatureVendorXSfvfwmaccqqq" "FeatureVendorXSfvfnrclipxfqf" "FeatureVendorXSfmmbase"
+                          "FeatureVendorXSfvfexpa" "FeatureVendorXSfvfexpa64e" "FeatureVendorXSfvfbfexp16e"
+                          "FeatureVendorXSfvfexp16e" "FeatureVendorXSfvfexp32e"])
+(def ^:private xsfsystem ["FeatureVendorXSiFivecdiscarddlone" "FeatureVendorXSiFivecflushdlone"])
+(def ^:private xmips ["FeatureVendorXMIPSLSP" "FeatureVendorXMIPSCMov" "FeatureVendorXMIPSCBOP" "FeatureVendorXMIPSEXECTL"])
+(def ^:private xthead ["FeatureVendorXTHeadBa" "FeatureVendorXTHeadBb" "FeatureVendorXTHeadBs" "FeatureVendorXTHeadCondMov"
+                       "FeatureVendorXTHeadCmo" "FeatureVendorXTHeadFMemIdx" "FeatureVendorXTHeadMac" "FeatureVendorXTHeadMemIdx"
+                       "FeatureVendorXTHeadMemPair" "FeatureVendorXTHeadSync" "FeatureVendorXTHeadVdot"])
+(def ^:private xandes ["FeatureVendorXAndesPerf" "FeatureVendorXAndesBFHCvt" "FeatureVendorXAndesVBFHCvt"
+                       "FeatureVendorXAndesVSIntH" "FeatureVendorXAndesVSIntLoad" "FeatureVendorXAndesVPackFPH"
+                       "FeatureVendorXAndesVDot"])
+
+(def decoder-lists
+  "{SIZE [[NAMESPACE FEATURE-GROUP] ...]}: the namespace \"\" is DecoderTable16/32 (the standard one)."
+  {4 [["XCV" xcv] ["Xqci" xqci] ["XVentana" ["FeatureVendorXVentanaCondOps"]] ["XTHead" xthead] ["XSfvector" xsfvector]
+      ["XSfsystem" xsfsystem] ["XSfcease" ["FeatureVendorXSfcease"]] ["XMIPS" xmips] ["XAndes" xandes]
+      ["XSMT" ["FeatureVendorXSMTVDot" "FeatureVendorXSMTVDotII"]] ["XAIF" ["FeatureVendorXAIFET"]]
+      ["" nil] ["RV32Only" nil] ["Zfinx" nil] ["ZdinxRV32Only" nil]]
+   2 [["Xqci" xqci] ["Xqccmp" ["FeatureVendorXqccmp"]] ["Xqccmt" ["FeatureVendorXqccmt"]] ["Xwchc" ["FeatureVendorXwchc"]]
+      ["Zicfiss" nil] ["" nil] ["RV32Only" nil] ["ZcOverlap" nil]]
+   6 [["Xqci" xqci]]})
+
+(defn- bucket-key
+  "The bits every encoding of a width fixes in practice (the major opcode): a 16-bit's quadrant and funct3, a 32-bit's and a
+  48-bit's low seven bits."
+  ^long [^long size ^long w]
+  (if (= size 2)
+    (bit-or (bit-and w 3) (bit-shift-left (bit-and (bit-shift-right w 13) 7) 2))
+    (bit-and w 0x7f)))
+
+(def ^:private bucket-mask {2 0xe003 4 0x7f 6 0x7f})
+
+(defn- prepare
+  "The decoder's index of table `t`: {[SIZE NAMESPACE] {KEY [INSN ...]}}, each list most specific first (the fixed bits'
+  count, the table's order beside), each INSN {:name :mask :value :fields {FIELD [[FIELD-LO INST-LO WIDTH] ...]} :ops
+  :preds}."
+  [t]
+  (let [rows (for [[n i] (:insns t)
+                   :let [[mask value runs] (:enc i)]
+                   :when mask]
+               {:name n :size (:size i) :ns (or (:decoder-ns i) "") :mask (long mask) :value (long value)
+                :bits (Long/bitCount (long mask))
+                :fields (reduce (fn [m [f flo ilo w]] (update m f (fnil conj []) [flo ilo w])) {} runs)
+                :ops (mi-operands t i) :preds (:preds i)})
+        groups (group-by (juxt :size :ns) rows)]
+    (into {}
+          (for [[k rs] groups
+                :let [size (first k)
+                      bm (long (get bucket-mask size))
+                      rs (sort-by (fn [r] [(- (long (:bits r))) (:name r)]) rs)
+                      ;; each instruction in every bucket its fixed bits allow
+                      keys-of (fn [r]
+                                (let [free (bit-and bm (bit-not (:mask r)))
+                                      base (bit-and bm (:value r) (:mask r))
+                                      bits (filter #(pos? (bit-and free (bit-shift-left 1 %))) (range 16))]
+                                  (for [k (range (bit-shift-left 1 (count bits)))]
+                                    (bucket-key size (reduce (fn [acc [j b]] (if (pos? (bit-and k (bit-shift-left 1 j))) (bit-or acc (bit-shift-left 1 b)) acc))
+                                                             base (map-indexed vector bits))))))]]
+            [k (reduce (fn [m r] (reduce (fn [m kk] (update m kk (fnil conj []) r)) m (keys-of r))) {} rs)]))))
+
+(def ^:private indexes (atom {}))
+(defn- index [t] (or (get @indexes t) (let [x (prepare t)] (swap! indexes assoc t x) x)))
+
+(defn- field-value ^long [runs ^long w]
+  (reduce (fn [^long acc [flo ilo wd]]
+            (bit-or acc (bit-shift-left (bit-and (bit-shift-right w (long ilo)) (dec (bit-shift-left 1 (long wd)))) (long flo))))
+          0 runs))
+
+(defn decode-insn
+  "The instruction `r` (an index row) over the word `w`: {:inst :ops} or nil when an operand's decoder fails."
+  [t fs r ^long w]
+  (let [ops (:ops r)
+        names (mapv :name ops)]
+    (loop [i 0 out []]
+      (if (= i (count ops))
+        {:inst (:name r) :ops out}
+        (let [o (nth ops i)
+              tied-name (when-let [j (or (:tied o) (some (fn [[k x]] (when (= (:tied x) i) k)) (map-indexed vector ops)))]
+                          (nth names j))
+              runs (or (get (:fields r) (:name o)) (when tied-name (get (:fields r) tied-name)))
+              v (cond runs (decode-operand t fs (decoder-of t (:type o)) (field-value runs w))
+                      (contains? const-operands (:type o)) (get const-operands (:type o))
+                      :else (throw (ex-info (str "riscv64 decoder: no field for operand " (:name o) " of " (:name r)) {:insn (:name r)})))]
+          (when v (recur (inc i) (conj out v))))))))
+
+(defn- try-table
+  "The table's answer for the word: a decoded instruction, :fail when its chosen encoding's operand fails, nil when nothing
+  matches (the next table is tried either way)."
+  [t fs idx size ns ^long w]
+  (let [cands (get (get idx [size ns]) (bucket-key size w))]
+    (loop [cs cands]
+      (when-let [r (first cs)]
+        (if (and (= (bit-and w (long (:mask r))) (long (:value r))) (preds? t fs (:preds r)))
+          (or (decode-insn t fs r w) :fail)
+          (recur (rest cs)))))))
+
+(defn- word ^long [bs ^long off ^long n]
+  (loop [k (dec n) v 0] (if (neg? k) v (recur (dec k) (bit-or (bit-shift-left v 8) (bit-and (long (nth bs (+ off k))) 0xff))))))
+
+(defn- try-size [t fs bs ^long off ^long size]
+  (if (< (- (count bs) off) size)
+    {:fail true :size 0}
+    (let [w (word bs off size)
+          idx (index t)
+          r (some (fn [[ns grp]]
+                    (when (or (nil? grp) (some #(contains? fs %) grp))
+                      (let [x (try-table t fs idx size ns w)] (when (map? x) x))))
+                  (get decoder-lists size))]
+      (if r (assoc r :size size :word w) {:fail true :size size :word w}))))
+
+(defn decode
+  "The instruction at `off` of the bytes `bs` under the features `fs` (getInstruction): {:inst :ops :size :word} or {:fail
+  true :size N}."
+  [t fs bs ^long off]
+  (let [b0 (bit-and (long (nth bs off)) 0xff)]
+    (if (not= 3 (bit-and b0 3))
+      (try-size t fs bs off 2)
+      (let [r (try-size t fs bs off 4)]
+        (cond
+          (not (:fail r)) r
+          (not= 0x1c (bit-and b0 0x1c)) {:fail true :size (if (>= (- (count bs) off) 4) 4 0)}
+          (= 0x1f (bit-and b0 0x3f)) (try-size t fs bs off 6)
+          (= 0x3f (bit-and b0 0x7f)) {:fail true :size (if (>= (- (count bs) off) 8) 8 0)}
+          (< (- (count bs) off) 2) {:fail true :size 0}
+          :else (let [nnn (bit-and (bit-shift-right (long (nth bs (inc off))) 4) 7)]
+                  (if (not= nnn 7)
+                    (let [s (+ 10 (* nnn 2))] {:fail true :size (if (< (- (count bs) off) s) 0 s)})
+                    {:fail true :size 0})))))))
+
+(defn decode-all
+  "Every instruction of the bytes, llvm-objdump's way (a failed decode skips its size, at least 2 bytes): [{... :off N}]."
+  [t fs bs]
+  (loop [off 0 out []]
+    (if (>= off (count bs)) out
+        (let [e (assoc (decode t fs bs off) :off off)]
+          (recur (+ off (max 2 (long (:size e)))) (conj out e))))))

@@ -1,0 +1,246 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/hierarchical/NodeTestTask.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.hierarchical)
+
+(import '(java.util ArrayList List Map Set)
+        '(java.util.concurrent CancellationException
+                               CompletableFuture
+                               ConcurrentHashMap
+                               ExecutionException
+                               Future)
+        '(java.util.function BiFunction Consumer Function Supplier)
+        '(java.util.stream Collectors)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.util ExceptionUtils Preconditions UnrecoverableExceptions)
+        '(org.junit.platform.engine EngineExecutionListener
+                                    TestDescriptor
+                                    TestExecutionResult
+                                    UniqueId))
+
+(defclass NodeTestTask
+  :implements [HierarchicalTestExecutorService$TestTask]
+  :type-params [(C extends EngineExecutionContext)]
+
+  (field ^:private ^:static ^:final ^Logger logger (LoggerFactory/getLogger NodeTestTask))
+
+  (field ^:private ^:static ^:final ^Runnable NOOP (lambda Runnable ^void []))
+
+  (field ^:private ^:final ^NodeTestTaskContext taskContext)
+
+  (field ^:private ^:final ^TestDescriptor testDescriptor)
+
+  (field ^:private ^:final ^{:tag (Node C)} node)
+
+  (field ^:private ^:final ^Runnable finalizer)
+
+  (field ^:private ^C parentContext)
+
+  (field ^:private ^C context)
+
+  (field ^:private ^Node$SkipResult skipResult)
+
+  (field ^:private ^boolean started)
+
+  (field ^:private ^ThrowableCollector throwableCollector)
+
+  (constructor [this ^NodeTestTaskContext taskContext ^TestDescriptor testDescriptor]
+    (this. taskContext testDescriptor NOOP))
+
+  (constructor [this ^NodeTestTaskContext taskContext ^TestDescriptor testDescriptor
+                ^Runnable finalizer]
+    (set! (.-taskContext this) taskContext)
+    (set! (.-testDescriptor this) testDescriptor)
+    (set! (.-node this) (NodeUtils/asNode testDescriptor))
+    (set! (.-finalizer this) finalizer))
+
+  (method ^:public getResourceLock ^ResourceLock [this]
+    (.getResourceLock (.getExecutionAdvisor taskContext) testDescriptor))
+
+  (method ^:public getExecutionMode ^Node$ExecutionMode [this]
+    (cast Node$ExecutionMode
+          (.orElseGet (.getForcedExecutionMode (.getExecutionAdvisor taskContext) testDescriptor)
+                      (method-ref Supplier ^Node$ExecutionMode [] node Node/.getExecutionMode))))
+
+  (method ^:public toString ^String [this]
+    (java-str "NodeTestTask [" testDescriptor "]"))
+
+  (method setParentContext ^void [this ^C parentContext]
+    (set! (.-parentContext this) parentContext))
+
+  (method ^:public execute ^void [this]
+    (try
+      (set! throwableCollector (.create (.getThrowableCollectorFactory taskContext)))
+      (.prepare this)
+      (when (.isEmpty throwableCollector) (.checkWhetherSkipped this))
+      (when (and (.isEmpty throwableCollector) (not (.isSkipped skipResult)))
+        (.executeRecursively this))
+      (when (some? context) (.cleanUp this))
+      (.reportCompletion this)
+      (finally
+        (when (Thread/interrupted)
+          (.debug
+            logger
+            (lambda Supplier ^String []
+              (String/format
+                "Execution of TestDescriptor with display name [%s] and unique ID [%s] failed to clear the 'interrupted status' flag for the current thread. JUnit has cleared the flag, but you may wish to investigate why the flag was not cleared by user code."
+                (new Object/1
+                     [(.getDisplayName (.-testDescriptor this))
+                      (.getUniqueId (.-testDescriptor this))])))))
+        (.run finalizer)))
+    (set! context nil))
+
+  (method ^:private prepare ^void [this]
+    (.execute throwableCollector
+              (lambda ThrowableCollector$Executable ^void []
+                (set! context (.prepare node parentContext))))
+    (set! parentContext nil))
+
+  (method ^:private checkWhetherSkipped ^void [this]
+    (.execute throwableCollector
+              (lambda ThrowableCollector$Executable ^void []
+                (set! skipResult (.shouldBeSkipped node context)))))
+
+  (method ^:private executeRecursively ^void [this]
+    (.executionStarted (.getListener taskContext) testDescriptor)
+    (set! started true)
+    (.execute
+      throwableCollector
+      (lambda ThrowableCollector$Executable ^void []
+        (.around
+          node
+          context
+          (lambda Node$Invocation ^void [^EngineExecutionContext ctx]
+            (set! context ctx)
+            (.execute
+              throwableCollector
+              (lambda ThrowableCollector$Executable ^void []
+                (let [^{:tag (List (NodeTestTask C))} children (cast
+                                                                 List
+                                                                 (.collect
+                                                                   (.map
+                                                                     (.stream
+                                                                       (.getChildren testDescriptor))
+                                                                     (lambda Function ^NodeTestTask [^TestDescriptor descriptor]
+                                                                       (^{:type-args [C]} NodeTestTask.
+                                                                         taskContext
+                                                                         descriptor)))
+                                                                   (Collectors/toCollection
+                                                                     (method-ref
+                                                                       Supplier
+                                                                       ^ArrayList []
+                                                                       ArrayList/new))))]
+                  (set! context (.before node context))
+                  (let [^:final ^Node$DynamicTestExecutor dynamicTestExecutor
+                          (DefaultDynamicTestExecutor.)]
+                    (set! context (.execute node context dynamicTestExecutor))
+                    (when-not (.isEmpty children)
+                      (.forEach children
+                                (lambda Consumer ^void [^NodeTestTask child]
+                                  (.setParentContext child context)))
+                      (.invokeAll (.getExecutorService taskContext) children))
+                    (.execute throwableCollector
+                              (method-ref ThrowableCollector$Executable
+                                          dynamicTestExecutor
+                                          Node$DynamicTestExecutor/.awaitFinished))))))
+            (.execute throwableCollector
+                      (lambda ThrowableCollector$Executable ^void [] (.after node context))))))))
+
+  (method ^:private cleanUp ^void [this]
+    (.execute throwableCollector
+              (lambda ThrowableCollector$Executable ^void [] (.cleanUp node context))))
+
+  (method ^:private reportCompletion ^void [this]
+    (if (and (.isEmpty throwableCollector) (.isSkipped skipResult))
+        (do
+          (try
+            (.nodeSkipped node context testDescriptor skipResult)
+            (catch Throwable throwable
+              (UnrecoverableExceptions/rethrowIfUnrecoverable throwable)
+              (.debug logger
+                      throwable
+                      (lambda Supplier ^String []
+                        (String/format "Failed to invoke nodeSkipped() on Node %s"
+                                       (new Object/1 [(.getUniqueId testDescriptor)]))))))
+          (.executionSkipped (.getListener taskContext)
+                             testDescriptor
+                             (cast String (.orElse (.getReason skipResult) "<unknown>"))))
+        (do
+          (when-not started (.executionStarted (.getListener taskContext) testDescriptor))
+          (try
+            (.nodeFinished node context testDescriptor (.toTestExecutionResult throwableCollector))
+            (catch Throwable throwable
+              (UnrecoverableExceptions/rethrowIfUnrecoverable throwable)
+              (.debug logger
+                      throwable
+                      (lambda Supplier ^String []
+                        (String/format "Failed to invoke nodeFinished() on Node %s"
+                                       (new Object/1 [(.getUniqueId testDescriptor)]))))))
+          (.executionFinished (.getListener taskContext)
+                              testDescriptor
+                              (.toTestExecutionResult throwableCollector))
+          (set! throwableCollector nil))))
+
+  (defclass ^:private DefaultDynamicTestExecutor
+    :implements [Node$DynamicTestExecutor]
+
+    (field ^:private ^:final ^{:tag (Map UniqueId DynamicTaskState)} unfinishedTasks
+      (^:diamond ConcurrentHashMap.))
+
+    (method ^:public execute ^void [this ^TestDescriptor testDescriptor]
+      (.execute this testDescriptor (.getListener taskContext)))
+
+    (method ^:public execute ^{:tag (Future ?)} [this ^TestDescriptor testDescriptor
+                                                 ^EngineExecutionListener executionListener]
+      (Preconditions/notNull testDescriptor "testDescriptor must not be null")
+      (Preconditions/notNull executionListener "executionListener must not be null")
+      (.dynamicTestRegistered executionListener testDescriptor)
+      (let [^{:tag (Set ExclusiveResource)} exclusiveResources (.getExclusiveResources
+                                                                 (NodeUtils/asNode testDescriptor))]
+        (if (not (.isEmpty exclusiveResources))
+            (do
+              (.executionStarted executionListener testDescriptor)
+              (let [message (java-str
+                              "Dynamic test descriptors must not declare exclusive resources: "
+                              exclusiveResources)]
+                (.executionFinished executionListener
+                                    testDescriptor
+                                    (TestExecutionResult/failed (JUnitException. message)))
+                (CompletableFuture/completedFuture nil)))
+            (let [uniqueId (.getUniqueId testDescriptor)
+                  ^{:tag (NodeTestTask C)} nodeTestTask (^:diamond NodeTestTask.
+                                                          (.withListener
+                                                            taskContext
+                                                            executionListener)
+                                                          testDescriptor
+                                                          (lambda Runnable ^void []
+                                                            (.remove unfinishedTasks uniqueId)))]
+              (.setParentContext nodeTestTask context)
+              (.put unfinishedTasks uniqueId (DynamicTaskState/unscheduled))
+              (let [^{:tag (Future Void)} future (.submit
+                                                   (.getExecutorService taskContext)
+                                                   nodeTestTask)]
+                (.computeIfPresent unfinishedTasks
+                                   uniqueId
+                                   (lambda BiFunction ^DynamicTaskState [^UniqueId __
+                                                                         ^DynamicTaskState state]
+                                     (DynamicTaskState/scheduled future)))
+                future)))))
+
+    (method ^:public awaitFinished :throws [InterruptedException] ^void [this]
+      (for-each [^DynamicTaskState state (.values unfinishedTasks)]
+        (try
+          (.awaitFinished state)
+          (catch CancellationException ignore)
+          (catch ExecutionException e
+            (throw (ExceptionUtils/throwAsUncheckedException (.getCause e))))))))
+
+  (defclass ^:private ^{FunctionalInterface true} ^:interface DynamicTaskState
+    (field ^DynamicTaskState UNSCHEDULED (lambda DynamicTaskState ^void []))
+
+    (method ^:static unscheduled ^DynamicTaskState [] UNSCHEDULED)
+
+    (method ^:static scheduled ^DynamicTaskState [^{:tag (Future Void)} future]
+      (method-ref DynamicTaskState future Future/.get))
+
+    (method awaitFinished :throws [CancellationException ExecutionException InterruptedException] ^void [this])))

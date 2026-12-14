@@ -1,0 +1,681 @@
+;; Converted from overlay/jdk/java.base/java/nio/file/Files.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.nio.file)
+
+(import '(java.io BufferedReader
+                  BufferedWriter
+                  Closeable
+                  IOException
+                  InputStream
+                  InputStreamReader
+                  OutputStream
+                  OutputStreamWriter
+                  Reader
+                  UncheckedIOException
+                  Writer)
+        '(java.nio.channels Channels FileChannel SeekableByteChannel)
+        '(java.nio.charset Charset)
+        '(java.nio.file.attribute BasicFileAttributeView
+                                  BasicFileAttributes
+                                  FileAttribute
+                                  FileAttributeView
+                                  FileOwnerAttributeView
+                                  FileTime
+                                  PosixFileAttributeView
+                                  PosixFileAttributes
+                                  PosixFilePermission
+                                  UserPrincipal)
+        '(java.nio.file.spi FileSystemProvider FileTypeDetector)
+        '(java.util ArrayList
+                    Arrays
+                    Collections
+                    EnumSet
+                    HashSet
+                    Iterator
+                    List
+                    Map
+                    Objects
+                    Set
+                    Spliterator
+                    Spliterators)
+        '(java.util.function BiPredicate Function Predicate)
+        '(java.util.stream Stream StreamSupport)
+        '(jdk.internal.access JavaLangAccess SharedSecrets)
+        '(jdk.internal.jrt NioStrings)
+        '(jdk.internal.util ArraysSupport)
+        '(sun.nio.ch FileChannelImpl)
+        '(sun.nio.cs UTF_8)
+        '(sun.nio.fs AbstractFileSystemProvider DefaultFileTypeDetector))
+
+(defclass ^:public ^:final Files
+  (field ^:private ^:static ^:final ^int BUFFER_SIZE 8192)
+
+  (constructor ^:private [this])
+
+  (method ^:private ^:static provider ^FileSystemProvider [^Path path]
+    (.provider (.getFileSystem path)))
+
+  (method ^:private ^:static asUncheckedRunnable ^Runnable [^Closeable c]
+    (lambda Runnable ^void []
+      (try (.close c) (catch IOException e (throw (UncheckedIOException. e))))))
+
+  (method ^:public ^:static newInputStream :throws [IOException] ^InputStream [^Path path &
+                                                                               ^OpenOption/1 options]
+    (.newInputStream (Files/provider path) path options))
+
+  (method ^:public ^:static newOutputStream :throws [IOException] ^OutputStream [^Path path &
+                                                                                 ^OpenOption/1 options]
+    (.newOutputStream (Files/provider path) path options))
+
+  (method ^:public ^:static newByteChannel :throws [IOException] ^SeekableByteChannel [^Path path
+                                                                                       ^{:tag (Set (? extends OpenOption))} options
+                                                                                       &
+                                                                                       ^{:tag (array (FileAttribute ?))} attrs]
+    (.newByteChannel (Files/provider path) path options attrs))
+
+  (method ^:public ^:static newByteChannel :throws [IOException] ^SeekableByteChannel [^Path path &
+                                                                                       ^OpenOption/1 options]
+    (let [^:mutable ^{:tag (Set OpenOption)} set nil]
+      (if (== (alength options) 0)
+          (set! set (Collections/emptySet))
+          (do (set! set (^:diamond HashSet.)) (Collections/addAll set options)))
+      (Files/newByteChannel path set (new FileAttribute/1 []))))
+
+  (defclass ^:private ^:static AcceptAllFilter
+    :implements [(DirectoryStream$Filter Path)]
+
+    (constructor ^:private [this])
+
+    (method ^:public accept ^boolean [this ^Path entry] true)
+
+    (field ^:static ^:final ^AcceptAllFilter FILTER (AcceptAllFilter.)))
+
+  (method ^:public ^:static newDirectoryStream :throws [IOException] ^{:tag (DirectoryStream Path)} [^Path dir]
+    (.newDirectoryStream (Files/provider dir) dir AcceptAllFilter/FILTER))
+
+  (method ^:public ^:static newDirectoryStream :throws [IOException] ^{:tag (DirectoryStream Path)} [^Path dir
+                                                                                                     ^String glob]
+    (if (.equals glob "*")
+        (Files/newDirectoryStream dir)
+        (let [fs (.getFileSystem dir)
+              ^:final matcher (.getPathMatcher fs (java-str "glob:" glob))
+              ^{:tag (DirectoryStream$Filter Path)} filter (anon ^:diamond (DirectoryStream$Filter
+                                                                             Path) []
+                                                             (method ^:public accept ^boolean [this
+                                                                                               ^Path entry]
+                                                               (.matches
+                                                                 matcher
+                                                                 (.getFileName entry))))]
+          (.newDirectoryStream (.provider fs) dir filter))))
+
+  (method ^:public ^:static newDirectoryStream :throws [IOException] ^{:tag (DirectoryStream Path)} [^Path dir
+                                                                                                     ^{:tag (DirectoryStream$Filter (? super Path))} filter]
+    (.newDirectoryStream (Files/provider dir) dir filter))
+
+  (field ^:private ^:static ^:final ^{:tag (Set OpenOption)} DEFAULT_CREATE_OPTIONS
+    (Set/of StandardOpenOption/CREATE_NEW StandardOpenOption/WRITE))
+
+  (method ^:public ^:static createFile :throws [IOException] ^Path [^Path path &
+                                                                    ^{:tag (array (FileAttribute ?))} attrs]
+    (.close (Files/newByteChannel path DEFAULT_CREATE_OPTIONS attrs))
+    path)
+
+  (method ^:public ^:static createDirectory :throws [IOException] ^Path [^Path dir &
+                                                                         ^{:tag (array (FileAttribute ?))} attrs]
+    (.createDirectory (Files/provider dir) dir attrs)
+    dir)
+
+  (method ^:public ^:static createDirectories :throws [IOException] ^Path [^Path dir &
+                                                                           ^{:tag (array (FileAttribute ?))} attrs]
+    (try
+      (Files/createAndCheckIsDirectory dir attrs)
+      (return dir)
+      (catch FileAlreadyExistsException x (throw x))
+      (catch IOException x))
+    (let [absDir (.toAbsolutePath dir)
+          ^:mutable parent (.getParent absDir)]
+      (while (some? parent)
+        (try (.checkAccess (Files/provider parent) parent) (break) (catch NoSuchFileException x))
+        (set! parent (.getParent parent)))
+      (when (nil? parent)
+        (throw (FileSystemException. (.toString absDir)
+                                     nil
+                                     "Unable to determine if root directory exists")))
+      (let [^:mutable child parent]
+        (for-each [^Path name (.relativize parent absDir)]
+          (set! child (.resolve child name))
+          (Files/createAndCheckIsDirectory child attrs))
+        dir)))
+
+  (method ^:private ^:static createAndCheckIsDirectory :throws [IOException] ^void [^Path dir &
+                                                                                    ^{:tag (array (FileAttribute ?))} attrs]
+    (try
+      (Files/createDirectory dir attrs)
+      (catch FileAlreadyExistsException x (when-not (Files/isDirectory dir) (throw x)))))
+
+  (method ^:public ^:static createTempFile :throws [IOException] ^Path [^Path dir ^String prefix
+                                                                        ^String suffix &
+                                                                        ^{:tag (array (FileAttribute ?))} attrs]
+    (TempFileHelper/createTempFile (cast Path (Objects/requireNonNull dir)) prefix suffix attrs))
+
+  (method ^:public ^:static createTempFile :throws [IOException] ^Path [^String prefix
+                                                                        ^String suffix &
+                                                                        ^{:tag (array (FileAttribute ?))} attrs]
+    (TempFileHelper/createTempFile nil prefix suffix attrs))
+
+  (method ^:public ^:static createTempDirectory :throws [IOException] ^Path [^Path dir
+                                                                             ^String prefix &
+                                                                             ^{:tag (array (FileAttribute ?))} attrs]
+    (TempFileHelper/createTempDirectory (cast Path (Objects/requireNonNull dir)) prefix attrs))
+
+  (method ^:public ^:static createTempDirectory :throws [IOException] ^Path [^String prefix &
+                                                                             ^{:tag (array (FileAttribute ?))} attrs]
+    (TempFileHelper/createTempDirectory nil prefix attrs))
+
+  (method ^:public ^:static createSymbolicLink :throws [IOException] ^Path [^Path link ^Path target
+                                                                            &
+                                                                            ^{:tag (array (FileAttribute ?))} attrs]
+    (.createSymbolicLink (Files/provider link) link target attrs)
+    link)
+
+  (method ^:public ^:static createLink :throws [IOException] ^Path [^Path link ^Path existing]
+    (.createLink (Files/provider link) link existing)
+    link)
+
+  (method ^:public ^:static delete :throws [IOException] ^void [^Path path]
+    (.delete (Files/provider path) path))
+
+  (method ^:public ^:static deleteIfExists :throws [IOException] ^boolean [^Path path]
+    (.deleteIfExists (Files/provider path) path))
+
+  (method ^:public ^:static copy :throws [IOException] ^Path [^Path source ^Path target &
+                                                              ^CopyOption/1 options]
+    (let [provider (Files/provider source)]
+      (if (identical? (Files/provider target) provider)
+          (.copy provider source target options)
+          (CopyMoveHelper/copyToForeignTarget source target options))
+      target))
+
+  (method ^:public ^:static move :throws [IOException] ^Path [^Path source ^Path target &
+                                                              ^CopyOption/1 options]
+    (let [provider (Files/provider source)]
+      (if (identical? (Files/provider target) provider)
+          (.move provider source target options)
+          (CopyMoveHelper/moveToForeignTarget source target options))
+      target))
+
+  (method ^:public ^:static readSymbolicLink :throws [IOException] ^Path [^Path link]
+    (.readSymbolicLink (Files/provider link) link))
+
+  (method ^:public ^:static getFileStore :throws [IOException] ^FileStore [^Path path]
+    (.getFileStore (Files/provider path) path))
+
+  (method ^:public ^:static isSameFile :throws [IOException] ^boolean [^Path path ^Path path2]
+    (.isSameFile (Files/provider path) path path2))
+
+  (method ^:public ^:static mismatch :throws [IOException] ^long [^Path path ^Path path2]
+    (if (Files/isSameFile path path2)
+        -1
+        (let [buffer1 (new byte/1 BUFFER_SIZE)
+              buffer2 (new byte/1 BUFFER_SIZE)]
+          (with-resources [^:final in1 (Files/newInputStream path)
+                           ^:final in2 (Files/newInputStream path2)]
+            (let [^:mutable totalRead 0]
+              (while true
+                (let [nRead1 (.readNBytes in1 buffer1 0 BUFFER_SIZE)
+                      nRead2 (.readNBytes in2 buffer2 0 BUFFER_SIZE)
+                      i (Arrays/mismatch buffer1 0 nRead1 buffer2 0 nRead2)]
+                  (when (> i -1) (return (unchecked-add totalRead i)))
+                  (when (< nRead1 BUFFER_SIZE) (return -1))
+                  (set! totalRead (unchecked-add totalRead nRead1)))))))))
+
+  (method ^:public ^:static isHidden :throws [IOException] ^boolean [^Path path]
+    (.isHidden (Files/provider path) path))
+
+  (defclass ^:private ^:static FileTypeDetectors
+    (field ^:static ^:final ^FileTypeDetector defaultFileTypeDetector
+      (FileTypeDetectors/createDefaultFileTypeDetector))
+
+    (field ^:static ^:final ^{:tag (List FileTypeDetector)} installedDetectors
+      (FileTypeDetectors/loadInstalledDetectors))
+
+    (method ^:private ^:static createDefaultFileTypeDetector ^FileTypeDetector []
+      (DefaultFileTypeDetector/create))
+
+    (method ^:private ^:static loadInstalledDetectors ^{:tag (List FileTypeDetector)} []
+      (List/of)))
+
+  (method ^:public ^:static probeContentType :throws [IOException] ^String [^Path path]
+    (for-each [^FileTypeDetector detector FileTypeDetectors/installedDetectors]
+      (let [result (.probeContentType detector path)] (when (some? result) (return result))))
+    (.probeContentType FileTypeDetectors/defaultFileTypeDetector path))
+
+  (method ^:public ^:static getFileAttributeView :type-params [(V extends FileAttributeView)] ^V [^Path path
+                                                                                                  ^{:tag (Class V)} type
+                                                                                                  &
+                                                                                                  ^LinkOption/1 options]
+    (.getFileAttributeView (Files/provider path) path type options))
+
+  (method ^:public ^:static readAttributes :type-params [(A extends BasicFileAttributes)] :throws [IOException] ^A [^Path path
+                                                                                                                    ^{:tag (Class A)} type
+                                                                                                                    &
+                                                                                                                    ^LinkOption/1 options]
+    (.readAttributes (Files/provider path) path type options))
+
+  (method ^:public ^:static setAttribute :throws [IOException] ^Path [^Path path ^String attribute
+                                                                      value & ^LinkOption/1 options]
+    (.setAttribute (Files/provider path) path attribute value options)
+    path)
+
+  (method ^:public ^:static getAttribute :throws [IOException] [^Path path ^String attribute &
+                                                                ^LinkOption/1 options]
+    (when (or (>= (.indexOf attribute \*) 0) (>= (.indexOf attribute \,) 0))
+      (throw (IllegalArgumentException. attribute)))
+    (let [^{:tag (Map String Object)} map (Files/readAttributes path attribute options)]
+      (java-assert (== (.size map) 1))
+      (let [^:mutable ^String name nil
+            pos (.indexOf attribute \:)]
+        (if (== pos -1)
+            (set! name attribute)
+            (set! name
+                  (if (== pos (.length attribute))
+                      ""
+                      (.substring attribute (unchecked-add-int pos 1)))))
+        (.get map name))))
+
+  (method ^:public ^:static readAttributes :throws [IOException] ^{:tag (Map String Object)} [^Path path
+                                                                                              ^String attributes
+                                                                                              &
+                                                                                              ^LinkOption/1 options]
+    (.readAttributes (Files/provider path) path attributes options))
+
+  (method ^:public ^:static getPosixFilePermissions :throws [IOException] ^{:tag (Set PosixFilePermission)} [^Path path
+                                                                                                             &
+                                                                                                             ^LinkOption/1 options]
+    (.permissions
+      (cast PosixFileAttributes (Files/readAttributes path PosixFileAttributes options))))
+
+  (method ^:public ^:static setPosixFilePermissions :throws [IOException] ^Path [^Path path
+                                                                                 ^{:tag (Set PosixFilePermission)} perms]
+    (let [view (cast PosixFileAttributeView
+                     (Files/getFileAttributeView path PosixFileAttributeView))]
+      (when (nil? view) (throw (UnsupportedOperationException.)))
+      (.setPermissions view perms)
+      path))
+
+  (method ^:public ^:static getOwner :throws [IOException] ^UserPrincipal [^Path path &
+                                                                           ^LinkOption/1 options]
+    (let [view (cast FileOwnerAttributeView
+                     (Files/getFileAttributeView path FileOwnerAttributeView options))]
+      (when (nil? view) (throw (UnsupportedOperationException.)))
+      (.getOwner view)))
+
+  (method ^:public ^:static setOwner :throws [IOException] ^Path [^Path path ^UserPrincipal owner]
+    (let [view (cast FileOwnerAttributeView
+                     (Files/getFileAttributeView path FileOwnerAttributeView))]
+      (when (nil? view) (throw (UnsupportedOperationException.)))
+      (.setOwner view owner)
+      path))
+
+  (method ^:public ^:static isSymbolicLink ^boolean [^Path path]
+    (try
+      (.isSymbolicLink
+        (Files/readAttributes path
+                              BasicFileAttributes
+                              (new LinkOption/1 [LinkOption/NOFOLLOW_LINKS])))
+      (catch IOException ioe false)))
+
+  (method ^:public ^:static isDirectory ^boolean [^Path path & ^LinkOption/1 options]
+    (try
+      (let [attrs (.readAttributesIfExists (Files/provider path) path BasicFileAttributes options)]
+        (and (some? attrs) (.isDirectory attrs)))
+      (catch IOException ioe false)))
+
+  (method ^:public ^:static isRegularFile ^boolean [^Path path & ^LinkOption/1 options]
+    (try
+      (let [attrs (.readAttributesIfExists (Files/provider path) path BasicFileAttributes options)]
+        (and (some? attrs) (.isRegularFile attrs)))
+      (catch IOException ioe false)))
+
+  (method ^:public ^:static getLastModifiedTime :throws [IOException] ^FileTime [^Path path &
+                                                                                 ^LinkOption/1 options]
+    (.lastModifiedTime (Files/readAttributes path BasicFileAttributes options)))
+
+  (method ^:public ^:static setLastModifiedTime :throws [IOException] ^Path [^Path path
+                                                                             ^FileTime time]
+    (.setTimes (cast BasicFileAttributeView
+                     (Files/getFileAttributeView path BasicFileAttributeView))
+               (cast FileTime (Objects/requireNonNull time))
+               nil
+               nil)
+    path)
+
+  (method ^:public ^:static size :throws [IOException] ^long [^Path path]
+    (.size (Files/readAttributes path BasicFileAttributes (new LinkOption/1 []))))
+
+  (method ^:private ^:static followLinks ^boolean [& ^LinkOption/1 options]
+    (let [^:mutable followLinks true]
+      (for-each [^LinkOption opt options]
+        (if (identical? opt LinkOption/NOFOLLOW_LINKS)
+            (set! followLinks false)
+            (do
+              (when (nil? opt) (throw (NullPointerException.)))
+              (throw (AssertionError. "Should not get here")))))
+      followLinks))
+
+  (method ^:public ^:static exists ^boolean [^Path path & ^LinkOption/1 options]
+    (.exists (Files/provider path) path options))
+
+  (method ^:public ^:static notExists ^boolean [^Path path & ^LinkOption/1 options]
+    (try
+      (if (Files/followLinks options)
+          (.checkAccess (Files/provider path) path)
+          (Files/readAttributes path
+                                BasicFileAttributes
+                                (new LinkOption/1 [LinkOption/NOFOLLOW_LINKS])))
+      false
+      (catch NoSuchFileException x true)
+      (catch IOException x false)))
+
+  (method ^:private ^:static isAccessible ^boolean [^Path path & ^AccessMode/1 modes]
+    (try (.checkAccess (Files/provider path) path modes) true (catch IOException x false)))
+
+  (method ^:public ^:static isReadable ^boolean [^Path path]
+    (let [provider (Files/provider path)]
+      (if-instance [^AbstractFileSystemProvider afsp provider]
+        (.isReadable afsp path)
+        (Files/isAccessible path AccessMode/READ))))
+
+  (method ^:public ^:static isWritable ^boolean [^Path path]
+    (let [provider (Files/provider path)]
+      (if-instance [^AbstractFileSystemProvider afsp provider]
+        (.isWritable afsp path)
+        (Files/isAccessible path AccessMode/WRITE))))
+
+  (method ^:public ^:static isExecutable ^boolean [^Path path]
+    (let [provider (Files/provider path)]
+      (if-instance [^AbstractFileSystemProvider afsp provider]
+        (.isExecutable afsp path)
+        (Files/isAccessible path AccessMode/EXECUTE))))
+
+  (method ^:public ^:static walkFileTree :throws [IOException] ^Path [^Path start
+                                                                      ^{:tag (Set FileVisitOption)} options
+                                                                      ^int maxDepth
+                                                                      ^{:tag (FileVisitor (? super Path))} visitor]
+    (with-resources [^:final walker (FileTreeWalker. options maxDepth)]
+      (let [^:mutable ev (.walk walker start)]
+        (loop []
+          (let [^FileVisitResult result (switch (.type ev)
+                                          ENTRY
+                                            (let [ioe (.ioeException ev)]
+                                              (if (nil? ioe)
+                                                  (do
+                                                    (java-assert (some? (.attributes ev)))
+                                                    (.visitFile visitor (.file ev) (.attributes ev)))
+                                                  (.visitFileFailed visitor (.file ev) ioe)))
+                                          START_DIRECTORY
+                                            (let [res (.preVisitDirectory
+                                                        visitor
+                                                        (.file ev)
+                                                        (.attributes ev))]
+                                              (when (or
+                                                      (identical? res FileVisitResult/SKIP_SUBTREE)
+                                                      (identical? res FileVisitResult/SKIP_SIBLINGS))
+                                                (.pop walker))
+                                              res)
+                                          END_DIRECTORY
+                                            (let [^:mutable res (.postVisitDirectory
+                                                                  visitor
+                                                                  (.file ev)
+                                                                  (.ioeException ev))]
+                                              (when (identical? res FileVisitResult/SKIP_SIBLINGS)
+                                                (set! res FileVisitResult/CONTINUE))
+                                              res)
+                                          (throw (AssertionError. "Should not get here")))]
+            (when-not (identical? (Objects/requireNonNull result) FileVisitResult/CONTINUE)
+              (cond
+                (identical? result FileVisitResult/TERMINATE) (break)
+                (identical? result FileVisitResult/SKIP_SIBLINGS) (.skipRemainingSiblings walker)))
+            (set! ev (.next walker)))
+          (when (some? ev) (recur)))))
+    start)
+
+  (method ^:public ^:static walkFileTree :throws [IOException] ^Path [^Path start
+                                                                      ^{:tag (FileVisitor (? super Path))} visitor]
+    (Files/walkFileTree start (EnumSet/noneOf FileVisitOption) Integer/MAX_VALUE visitor))
+
+  (method ^:public ^:static newBufferedReader :throws [IOException] ^BufferedReader [^Path path
+                                                                                     ^Charset cs]
+    (let [decoder (.newDecoder cs)
+          ^Reader reader (InputStreamReader. (Files/newInputStream path) decoder)]
+      (BufferedReader. reader)))
+
+  (method ^:public ^:static newBufferedReader :throws [IOException] ^BufferedReader [^Path path]
+    (Files/newBufferedReader path UTF_8/INSTANCE))
+
+  (method ^:public ^:static newBufferedWriter :throws [IOException] ^BufferedWriter [^Path path
+                                                                                     ^Charset cs &
+                                                                                     ^OpenOption/1 options]
+    (let [encoder (.newEncoder cs)
+          ^Writer writer (OutputStreamWriter. (Files/newOutputStream path options) encoder)]
+      (BufferedWriter. writer)))
+
+  (method ^:public ^:static newBufferedWriter :throws [IOException] ^BufferedWriter [^Path path &
+                                                                                     ^OpenOption/1 options]
+    (Files/newBufferedWriter path UTF_8/INSTANCE options))
+
+  (method ^:public ^:static copy :throws [IOException] ^long [^InputStream in ^Path target &
+                                                              ^CopyOption/1 options]
+    (Objects/requireNonNull in)
+    (let [^:mutable replaceExisting false]
+      (for-each [^CopyOption opt options]
+        (cond
+          (identical? opt StandardCopyOption/REPLACE_EXISTING) (set! replaceExisting true)
+          (nil? opt) (throw (NullPointerException. "options contains 'null'"))
+          :else (throw (UnsupportedOperationException. (java-str opt " not supported")))))
+      (when replaceExisting (Files/deleteIfExists target))
+      (let [^:mutable ^OutputStream ostream nil]
+        (try
+          (set! ostream
+                (Files/newOutputStream target
+                                       StandardOpenOption/CREATE_NEW
+                                       StandardOpenOption/WRITE))
+          (catch FileAlreadyExistsException x (throw x)))
+        (with-resources [^:final out ostream] (.transferTo in out)))))
+
+  (method ^:public ^:static copy :throws [IOException] ^long [^Path source ^OutputStream out]
+    (Objects/requireNonNull out)
+    (with-resources [^:final in (Files/newInputStream source)] (.transferTo in out)))
+
+  (field ^:private ^:static ^:final ^JavaLangAccess JLA (SharedSecrets/getJavaLangAccess))
+
+  (method ^:private ^:static read :throws [IOException] ^byte/1 [^InputStream source
+                                                                 ^int initialSize]
+    (let [^:mutable capacity initialSize
+          ^:mutable buf (new byte/1 capacity)
+          ^:mutable ^int nread 0
+          ^:mutable ^int n 0]
+      (while true
+        (while (> (set! n (.read source buf nread (unchecked-subtract-int capacity nread))) 0)
+          (set! nread (unchecked-add-int nread n)))
+        (when (or (< n 0) (< (set! n (.read source)) 0)) (break))
+        (set! capacity (Math/max (ArraysSupport/newLength capacity 1 capacity) BUFFER_SIZE))
+        (set! buf (Arrays/copyOf buf capacity))
+        (aset buf nread (unchecked-byte n))
+        (set! nread (unchecked-inc-int nread)))
+      (if (== capacity nread) buf (Arrays/copyOf buf nread))))
+
+  (method ^:public ^:static readAllBytes :throws [IOException] ^byte/1 [^Path path]
+    (with-resources [^:final sbc (Files/newByteChannel path (new OpenOption/1 []))
+                     ^:final in (Channels/newInputStream sbc)]
+      (when (instance? FileChannelImpl sbc) (.setUninterruptible (cast FileChannelImpl sbc)))
+      (let [size (.size sbc)]
+        (when (> size (long Integer/MAX_VALUE))
+          (throw (OutOfMemoryError. "Required array size too large")))
+        (Files/read in (unchecked-int size)))))
+
+  (method ^:public ^:static readString :throws [IOException] ^String [^Path path]
+    (Files/readString path UTF_8/INSTANCE))
+
+  (method ^:public ^:static readString :throws [IOException] ^String [^Path path ^Charset cs]
+    (Objects/requireNonNull path)
+    (Objects/requireNonNull cs)
+    (let [^:mutable ba (Files/readAllBytes path)]
+      (when-not (identical? (.getModule (.getClass path)) (.getModule Object))
+        (set! ba (.clone ba)))
+      (NioStrings/newStringOrThrow ba cs)))
+
+  (method ^:public ^:static readAllLines :throws [IOException] ^{:tag (List String)} [^Path path
+                                                                                      ^Charset cs]
+    (with-resources [^:final reader (Files/newBufferedReader path cs)]
+      (let [^{:tag (List String)} result (^:diamond ArrayList.)]
+        (while true (let [line (.readLine reader)] (when (nil? line) (break)) (.add result line)))
+        result)))
+
+  (method ^:public ^:static readAllLines :throws [IOException] ^{:tag (List String)} [^Path path]
+    (Files/readAllLines path UTF_8/INSTANCE))
+
+  (method ^:public ^:static write :throws [IOException] ^Path [^Path path ^byte/1 bytes &
+                                                               ^OpenOption/1 options]
+    (Objects/requireNonNull bytes)
+    (with-resources [^:final out (Files/newOutputStream path options)]
+      (let [len (alength bytes)
+            ^:mutable rem len]
+        (while (> rem 0)
+          (let [n (Math/min rem BUFFER_SIZE)]
+            (.write out bytes (unchecked-subtract-int len rem) n)
+            (set! rem (unchecked-subtract-int rem n))))))
+    path)
+
+  (method ^:public ^:static write :throws [IOException] ^Path [^Path path
+                                                               ^{:tag (Iterable (? extends CharSequence))} lines
+                                                               ^Charset cs & ^OpenOption/1 options]
+    (Objects/requireNonNull lines)
+    (let [encoder (.newEncoder cs)]
+      (with-resources [^:final out (Files/newOutputStream path options)
+                       ^:final writer (BufferedWriter. (OutputStreamWriter. out encoder))]
+        (for-each [^CharSequence line lines] (.append writer line) (.newLine writer)))
+      path))
+
+  (method ^:public ^:static write :throws [IOException] ^Path [^Path path
+                                                               ^{:tag (Iterable (? extends CharSequence))} lines
+                                                               & ^OpenOption/1 options]
+    (Files/write path lines UTF_8/INSTANCE options))
+
+  (method ^:public ^:static writeString :throws [IOException] ^Path [^Path path ^CharSequence csq &
+                                                                     ^OpenOption/1 options]
+    (Files/writeString path csq UTF_8/INSTANCE options))
+
+  (method ^:public ^:static writeString :throws [IOException] ^Path [^Path path ^CharSequence csq
+                                                                     ^Charset cs &
+                                                                     ^OpenOption/1 options]
+    (Objects/requireNonNull path)
+    (Objects/requireNonNull csq)
+    (Objects/requireNonNull cs)
+    (let [^:mutable bytes (NioStrings/getBytesOrThrow (String/valueOf csq) cs)]
+      (when-not (identical? (.getModule (.getClass path)) (.getModule Object))
+        (set! bytes (.clone bytes)))
+      (Files/write path bytes options)
+      path))
+
+  (method ^:public ^:static list :throws [IOException] ^{:tag (Stream Path)} [^Path dir]
+    (let [^{:tag (DirectoryStream Path)} ds (Files/newDirectoryStream dir)]
+      (try
+        (let [^:final ^{:tag (Iterator Path)} delegate (.iterator ds)
+              ^{:tag (Iterator Path)} iterator (anon ^:diamond (Iterator Path) []
+                                                 (method ^:public hasNext ^boolean [this]
+                                                   (try
+                                                     (.hasNext delegate)
+                                                     (catch DirectoryIteratorException e
+                                                       (throw (UncheckedIOException. (.getCause e))))))
+
+                                                 (method ^:public next ^Path [this]
+                                                   (try
+                                                     (cast Path (.next delegate))
+                                                     (catch DirectoryIteratorException e
+                                                       (throw (UncheckedIOException. (.getCause e)))))))
+              ^{:tag (Spliterator Path)} spliterator (Spliterators/spliteratorUnknownSize
+                                                       iterator
+                                                       Spliterator/DISTINCT)]
+          (cast Stream
+                (.onClose (StreamSupport/stream spliterator false) (Files/asUncheckedRunnable ds))))
+        (catch [Error RuntimeException] e
+          (try
+            (.close ds)
+            (catch IOException ex (try (.addSuppressed e ex) (catch Throwable ignore))))
+          (throw e)))))
+
+  (method ^:public ^:static walk :throws [IOException] ^{:tag (Stream Path)} [^Path start
+                                                                              ^int maxDepth &
+                                                                              ^FileVisitOption/1 options]
+    (let [iterator (FileTreeIterator. start maxDepth options)]
+      (try
+        (let [^{:tag (Spliterator FileTreeWalker$Event)} spliterator
+                (Spliterators/spliteratorUnknownSize iterator Spliterator/DISTINCT)]
+          (.map (cast Stream
+                      (.onClose (StreamSupport/stream spliterator false)
+                                (method-ref Runnable iterator FileTreeIterator/.close)))
+                (lambda Function ^Path [^FileTreeWalker$Event entry] (.file entry))))
+        (catch [Error RuntimeException] e (.close iterator) (throw e)))))
+
+  (method ^:public ^:static walk :throws [IOException] ^{:tag (Stream Path)} [^Path start &
+                                                                              ^FileVisitOption/1 options]
+    (Files/walk start Integer/MAX_VALUE options))
+
+  (method ^:public ^:static find :throws [IOException] ^{:tag (Stream Path)} [^Path start
+                                                                              ^int maxDepth
+                                                                              ^{:tag (BiPredicate Path BasicFileAttributes)} matcher
+                                                                              &
+                                                                              ^FileVisitOption/1 options]
+    (let [iterator (FileTreeIterator. start maxDepth options)]
+      (try
+        (let [^{:tag (Spliterator FileTreeWalker$Event)} spliterator
+                (Spliterators/spliteratorUnknownSize iterator Spliterator/DISTINCT)]
+          (.map (.filter (cast Stream
+                               (.onClose (StreamSupport/stream spliterator false)
+                                         (method-ref Runnable iterator FileTreeIterator/.close)))
+                         (lambda Predicate ^boolean [^FileTreeWalker$Event entry]
+                           (.test matcher (.file entry) (.attributes entry))))
+                (lambda Function ^Path [^FileTreeWalker$Event entry] (.file entry))))
+        (catch [Error RuntimeException] e (.close iterator) (throw e)))))
+
+  (method ^:public ^:static lines :throws [IOException] ^{:tag (Stream String)} [^Path path
+                                                                                 ^Charset cs]
+    (when (and (identical? (.getFileSystem path) (FileSystems/getDefault))
+               (.contains FileChannelLinesSpliterator/SUPPORTED_CHARSETS cs))
+      (let [fc (FileChannel/open path (new OpenOption/1 [StandardOpenOption/READ]))
+            ^{:tag (Stream String)} fcls (Files/createFileChannelLinesStream fc cs)]
+        (when (some? fcls) (return fcls))
+        (.close fc)))
+    (Files/createBufferedReaderLinesStream (Files/newBufferedReader path cs)))
+
+  (method ^:private ^:static createFileChannelLinesStream :throws [IOException] ^{:tag (Stream String)} [^FileChannel fc
+                                                                                                         ^Charset cs]
+    (try
+      (let [length (.size fc)]
+        (when (and (> length 0) (<= length Integer/MAX_VALUE))
+          (let [fcls (FileChannelLinesSpliterator. fc cs 0 (unchecked-int length))]
+            (return (cast Stream
+                          (.onClose (cast Stream
+                                          (.onClose
+                                            (StreamSupport/stream fcls false)
+                                            (Files/asUncheckedRunnable fc)))
+                                    (lambda Runnable ^void [] (.close fcls))))))))
+      (catch [Error RuntimeException IOException] e
+        (try
+          (.close fc)
+          (catch IOException ex (try (.addSuppressed e ex) (catch Throwable ignore))))
+        (throw e)))
+    nil)
+
+  (method ^:private ^:static createBufferedReaderLinesStream ^{:tag (Stream String)} [^BufferedReader br]
+    (try
+      (cast Stream (.onClose (.lines br) (Files/asUncheckedRunnable br)))
+      (catch [Error RuntimeException] e
+        (try
+          (.close br)
+          (catch IOException ex (try (.addSuppressed e ex) (catch Throwable ignore))))
+        (throw e))))
+
+  (method ^:public ^:static lines :throws [IOException] ^{:tag (Stream String)} [^Path path]
+    (Files/lines path UTF_8/INSTANCE)))

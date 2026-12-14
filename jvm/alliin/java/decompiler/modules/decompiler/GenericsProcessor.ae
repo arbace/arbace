@@ -1,0 +1,563 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/GenericsProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.modules.decompiler.exps ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent
+                                             InvocationExprent$Type
+                                             NewExprent)
+        '(decompiler.modules.decompiler.stats Statement)
+        '(decompiler.struct StructClass)
+        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.struct.gen.generics GenericMethodDescriptor GenericType)
+        '(java.util ArrayList HashMap HashSet List Map Map$Entry Set))
+
+(defclass ^:public ^:final GenericsProcessor
+  (method ^:public ^:static qualifyChains ^boolean [^Statement stat]
+    (let [^:mutable res false]
+      (when (some? (.getExprents stat))
+        (for-each [^Exprent exprent (.getExprents stat)]
+          (set! res (let [a-1 res b-2 (GenericsProcessor/qualifyChain exprent)] (or a-1 b-2)))))
+      (for-each [^Exprent exprent (.getStatExprents stat)]
+        (when (some? exprent)
+          (set! res (let [a-3 res b-4 (GenericsProcessor/qualifyChain exprent)] (or a-3 b-4)))))
+      (for-each [^Statement st (.getStats stat)]
+        (set! res (let [a-5 res b-6 (GenericsProcessor/qualifyChains st)] (or a-5 b-6))))
+      res))
+
+  (method ^:private ^:static qualifyChain ^boolean [^Exprent exp]
+    (let [^:mutable res false]
+      (for-each [^Exprent expr (.getAllExprents exp)]
+        (set! res (let [a-7 res b-8 (GenericsProcessor/qualifyChain expr)] (or a-7 b-8))))
+      (when (instance? InvocationExprent exp)
+        (set! res
+              (let [a-9 res
+                    b-10 (GenericsProcessor/qualifyChain (cast InvocationExprent exp))]
+                (or a-9 b-10)))
+        (set! res
+              (let [a-11 res
+                    b-12 (GenericsProcessor/qualifyLambdaTree (cast InvocationExprent exp))]
+                (or a-11 b-12)))
+        (when (and (not (.-forceGenericQualfication (cast InvocationExprent exp)))
+                   (GenericsProcessor/inexactReferencesOnly (cast InvocationExprent exp)))
+          (set! (.-forceGenericQualfication (cast InvocationExprent exp)) true)
+          (set! res true))
+        (set! res
+              (let [a-13 res
+                    b-14 (GenericsProcessor/qualifyAmbiguousArguments (cast InvocationExprent exp))]
+                (or a-13 b-14)))
+        (set! res
+              (let [a-15 res
+                    b-16 (GenericsProcessor/pinChainWitness (cast InvocationExprent exp))]
+                (or a-15 b-16))))
+      (when-instance [^ExitExprent exit exp]
+        (when (identical? (.getExitType exit) ExitExprent$Type/RETURN)
+          (when (some? (.getValue exit))
+            (let [^:mutable ^InvocationExprent chained nil
+                  ^:mutable value (.getValue exit)]
+              (while (instance? InvocationExprent value)
+                (set! chained (cast InvocationExprent value))
+                (when-instance [^InvocationExprent receiver (.getInstance chained)]
+                  (when-not (.-forceGenericQualfication receiver)
+                    (when (GenericsProcessor/capturedFromWildcard receiver)
+                      (set! (.-forceGenericQualfication receiver) true)
+                      (set! res true))))
+                (set! value (.getInstance chained)))))))
+      (when-instance [^NewExprent newExpr exp]
+        (when (some? (.getConstructor newExpr))
+          (set! res
+                (let [a-17 res
+                      b-18 (GenericsProcessor/qualifyLambdaTree (.getConstructor newExpr))]
+                  (or a-17 b-18)))))
+      (when-instance [^FunctionExprent func exp]
+        (when (or (identical? (.getFuncType func) FunctionExprent$FunctionType/EQ)
+                  (identical? (.getFuncType func) FunctionExprent$FunctionType/NE))
+          (for-each [^Exprent operand (.getLstOperands func)]
+            (when-instance [^InvocationExprent invoc operand]
+              (when-not (.-forceGenericQualfication invoc)
+                (when (GenericsProcessor/uninferableFromArguments invoc)
+                  (set! (.-forceGenericQualfication invoc) true)
+                  (set! res true)))))))
+      res))
+
+  (method ^:private ^:static qualifyLambdaTree ^boolean [^InvocationExprent invoc]
+    (if (and (and (not (.-qualifyFromTarget invoc)) (GenericsProcessor/uninformative invoc))
+             (GenericsProcessor/hasLambda invoc))
+        (GenericsProcessor/markTree invoc)
+        false))
+
+  (method ^:private ^:static uninformative ^boolean [^InvocationExprent invoc]
+    (if (and (not (.isStatic invoc))
+             (not (identical? (.getFunctype invoc) InvocationExprent$Type/INIT)))
+        false
+        (do
+          (for-each [^Exprent parameter (.getLstParameters invoc)]
+            (when-not (GenericsProcessor/carriesNoTypes parameter) (return false)))
+          (GenericsProcessor/isGenericCall invoc))))
+
+  (method ^:private ^:static carriesNoTypes ^boolean [^Exprent argument]
+    (if-instance [^NewExprent newExpr argument]
+      (if (.isLambda newExpr)
+          true
+          (if-instance [^FunctionExprent func argument]
+            (if (identical? (.getFuncType func) FunctionExprent$FunctionType/TERNARY)
+                (and (GenericsProcessor/carriesNoTypes
+                       (cast Exprent (.get (.getLstOperands func) 1)))
+                     (GenericsProcessor/carriesNoTypes
+                       (cast Exprent (.get (.getLstOperands func) Exprent/SIDE_EFFECTS_FREE))))
+                (if-instance [^InvocationExprent inner argument]
+                  (GenericsProcessor/uninformative inner)
+                  false))
+            (if-instance [^InvocationExprent inner argument]
+              (GenericsProcessor/uninformative inner)
+              false)))
+      (if-instance [^FunctionExprent func argument]
+        (if (identical? (.getFuncType func) FunctionExprent$FunctionType/TERNARY)
+            (and (GenericsProcessor/carriesNoTypes (cast Exprent (.get (.getLstOperands func) 1)))
+                 (GenericsProcessor/carriesNoTypes
+                   (cast Exprent (.get (.getLstOperands func) Exprent/SIDE_EFFECTS_FREE))))
+            (if-instance [^InvocationExprent inner argument]
+              (GenericsProcessor/uninformative inner)
+              false))
+        (if-instance [^InvocationExprent inner argument]
+          (GenericsProcessor/uninformative inner)
+          false))))
+
+  (method ^:private ^:static hasLambda ^boolean [^InvocationExprent invoc]
+    (for-each [^Exprent parameter (.getLstParameters invoc)]
+      (when-instance [^NewExprent newExpr parameter] (when (.isLambda newExpr) (return true)))
+      (when-instance [^InvocationExprent inner parameter]
+        (when (GenericsProcessor/hasLambda inner) (return true))))
+    false)
+
+  (method ^:private ^:static isGenericCall ^boolean [^InvocationExprent invoc]
+    (.getInferredExprType invoc nil)
+    (if (nil? (.getDesc invoc))
+        false
+        (or (GenericsProcessor/instantiatesGenericClass invoc)
+            (and (some? (.getSignature (.getDesc invoc)))
+                 (not (.isEmpty (.-typeParameters (.getSignature (.getDesc invoc)))))))))
+
+  (method ^:private ^:static instantiatesGenericClass ^boolean [^InvocationExprent invoc]
+    (if (not (identical? (.getFunctype invoc) InvocationExprent$Type/INIT))
+        false
+        (let [cl (.getClass (DecompilerContext/getStructContext) (.getClassname invoc))]
+          (and (and (some? cl) (some? (.getSignature cl)))
+               (not (.isEmpty (.-fparameters (.getSignature cl))))))))
+
+  (method ^:private ^:static markTree ^boolean [^InvocationExprent invoc]
+    (let [^:mutable res (not (.-qualifyFromTarget invoc))]
+      (set! (.-qualifyFromTarget invoc) true)
+      (for-each [^Exprent parameter (.getLstParameters invoc)]
+        (set! res (let [a-19 res b-20 (GenericsProcessor/markArgument parameter)] (or a-19 b-20))))
+      res))
+
+  (method ^:private ^:static markArgument ^boolean [^Exprent argument]
+    (if-instance [^InvocationExprent inner argument]
+      (GenericsProcessor/markTree inner)
+      (if-instance [^FunctionExprent func argument]
+        (if (identical? (.getFuncType func) FunctionExprent$FunctionType/TERNARY)
+            (let [a-21 (GenericsProcessor/markArgument
+                         (cast Exprent (.get (.getLstOperands func) 1)))
+                  b-22 (GenericsProcessor/markArgument
+                         (cast Exprent (.get (.getLstOperands func) 2)))]
+              (or a-21 b-22))
+            false)
+        false)))
+
+  (method ^:private ^:static inexactReferencesOnly ^boolean [^InvocationExprent invoc]
+    (if (not (identical? (.getFunctype invoc) InvocationExprent$Type/GENERAL))
+        false
+        (do
+          (.getInferredExprType invoc nil)
+          (let [mt (.getDesc invoc)]
+            (if (or (or (nil? mt) (nil? (.getSignature mt)))
+                    (.isEmpty (.-typeParameters (.getSignature mt))))
+                false
+                (let [signature (.getSignature mt)]
+                  (if (not (== (.size (.-parameterTypes signature))
+                               (.size (.getLstParameters invoc))))
+                      false
+                      (do
+                        (for-each [^String typeParameter (.-typeParameters signature)]
+                          (let [var (GenericType/parse (java-str "T" typeParameter ";"))
+                                ^:mutable ^int constraining 0
+                                ^:mutable inexact true]
+                            (loop [^int i 0]
+                              (when (and (< i (.size (.-parameterTypes signature))) inexact)
+                                (let [param (cast VarType (.get (.-parameterTypes signature) i))]
+                                  (if (and (.isGeneric param)
+                                           (.contains
+                                             (.getAllGenericVars (cast GenericType param))
+                                             var))
+                                      (do
+                                        (set! constraining (unchecked-inc-int constraining))
+                                        (set! inexact
+                                              (GenericsProcessor/isInexactReference
+                                                (cast Exprent (.get (.getLstParameters invoc) i))
+                                                (cast GenericType param)
+                                                (.-typeParameters signature)))
+                                        (recur (unchecked-inc-int i)))
+                                      (recur (unchecked-inc-int i))))))
+                            (when (and (> constraining 0) inexact) (return true))))
+                        false))))))))
+
+  (method ^:private ^:static isInexactReference ^boolean [^Exprent argument ^GenericType param
+                                                          ^{:tag (List String)} typeParameters]
+    (if-instance [^NewExprent newExpr argument]
+      (if (not (.isMethodReference newExpr))
+          false
+          (let [node (cast ClassesProcessor$ClassNode
+                           (.get (.getMapRootClasses (DecompilerContext/getClassProcessor))
+                                 (.-value (.getNewType newExpr))))]
+            (if (or (nil? node) (nil? (.-lambdaInformation node)))
+                false
+                (let [target (.getClass (DecompilerContext/getStructContext)
+                                        (.-content_class_name (.-lambdaInformation node)))]
+                  (cond
+                    (or (or (nil? target) (nil? (.getSignature target)))
+                        (.isEmpty (.-fparameters (.getSignature target))))
+                      false
+                    (.equals "<init>" (.-content_method_name (.-lambdaInformation node))) true
+                    (or (or (.-is_content_method_static (.-lambdaInformation node))
+                            (nil? (.getConstructor newExpr)))
+                        (some? (.getInstance (.getConstructor newExpr))))
+                      false
+                    :else
+                      (let [^VarType first (when-not (.isEmpty (.getArguments param))
+                                             (cast VarType (.get (.getArguments param) 0)))]
+                        (and (and (and (some? first) (identical? (.-type first) CodeType/GENVAR))
+                                  (.contains typeParameters (.-value first)))
+                             (not (if-instance [^GenericType generic first]
+                                    (not (== (.getWildcard generic) 4))
+                                    false)))))))))
+      false))
+
+  (method ^:private ^:static capturedFromWildcard ^boolean [^InvocationExprent invoc]
+    (if (not (identical? (.getFunctype invoc) InvocationExprent$Type/GENERAL))
+        false
+        (do
+          (.getInferredExprType invoc nil)
+          (let [mt (.getDesc invoc)]
+            (if (or (or (nil? mt) (nil? (.getSignature mt)))
+                    (.isEmpty (.-typeParameters (.getSignature mt))))
+                false
+                (let [signature (.getSignature mt)]
+                  (if (not (== (.size (.-parameterTypes signature))
+                               (.size (.getLstParameters invoc))))
+                      false
+                      (do
+                        (for-each [^String typeParameter (.-typeParameters signature)]
+                          (let [var (GenericType/parse (java-str "T" typeParameter ";"))
+                                ^:mutable captured false]
+                            (loop [^int i 0]
+                              (when (< i (.size (.-parameterTypes signature)))
+                                (let [param (cast VarType (.get (.-parameterTypes signature) i))]
+                                  (if (and (.isGeneric param)
+                                           (.contains
+                                             (.getAllGenericVars (cast GenericType param))
+                                             var))
+                                      (if (not (GenericsProcessor/wildcardOnly
+                                                 (cast GenericType param)
+                                                 var))
+                                          (set! captured false)
+                                          (do
+                                            (set!
+                                              captured
+                                              (GenericsProcessor/hasWildcardArgument
+                                                (.getInferredExprType
+                                                  (cast Exprent (.get (.getLstParameters invoc) i))
+                                                  nil)))
+                                            (recur (unchecked-inc-int i))))
+                                      (recur (unchecked-inc-int i))))))
+                            (when captured (return true))))
+                        false))))))))
+
+  (method ^:private ^:static wildcardOnly ^boolean [^GenericType type ^VarType var]
+    (for-each [^VarType argument (.getArguments type)]
+      (when (and (some? argument) (.isGeneric argument))
+        (let [generic (cast GenericType argument)]
+          (when (.contains (.getAllGenericVars generic) var)
+            (if (== (.getWildcard generic) 4)
+                (return (GenericsProcessor/wildcardOnly generic var))
+                (return true))))))
+    false)
+
+  (method ^:private ^:static hasWildcardArgument ^boolean [^VarType type]
+    (if-instance [^GenericType generic type]
+      (do
+        (for-each [^VarType argument (.getArguments generic)]
+          (when (and (and (some? argument) (.isGeneric argument))
+                     (not (== (.getWildcard (cast GenericType argument)) 4)))
+            (return true)))
+        false)
+      false))
+
+  (method ^:private ^:static qualifyAmbiguousArguments ^boolean [^InvocationExprent invoc]
+    (let [^:mutable res false
+          ^{:tag (List Exprent)} parameters (.getLstParameters invoc)]
+      (loop [^int i 0]
+        (when (< i (.size parameters))
+          (if-instance [^InvocationExprent arg (.get parameters i)]
+            (if (not (.-forceGenericQualfication arg))
+                (if (GenericsProcessor/uninferableFromArguments arg)
+                    (if (.genericallyAmbiguousArgument invoc i)
+                        (do
+                          (set! (.-forceGenericQualfication arg) true)
+                          (set! res true)
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))
+                    (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i)))
+            (recur (unchecked-inc-int i)))))
+      res))
+
+  (method ^:private ^:static pinChainWitness ^boolean [^InvocationExprent invoc]
+    (if (not (identical? (.getFunctype invoc) InvocationExprent$Type/GENERAL))
+        false
+        (if-instance [^InvocationExprent receiverCall (.getInstance invoc)]
+          (do
+            (.getInferredExprType invoc nil)
+            (let [mt (.getDesc invoc)]
+              (if (or (nil? mt) (nil? (.getSignature mt)))
+                  false
+                  (let [owner (.getClass (DecompilerContext/getStructContext) (.getClassname invoc))]
+                    (if (or (or (nil? owner) (nil? (.getSignature owner)))
+                            (.isEmpty (.-fparameters (.getSignature owner))))
+                        false
+                        (let [signature (.getSignature mt)]
+                          (if (not (== (.size (.-parameterTypes signature))
+                                       (.size (.getLstParameters invoc))))
+                              false
+                              (let [^{:tag (Map VarType VarType)} pinning (^:diamond HashMap.)]
+                                (loop [^int i 0]
+                                  (when (< i (.size (.-parameterTypes signature)))
+                                    (let [formal (cast
+                                                   VarType
+                                                   (.get (.-parameterTypes signature) i))]
+                                      (if-instance [^NewExprent lambdaArg (.get
+                                                                            (.getLstParameters
+                                                                              invoc)
+                                                                            i)]
+                                        (if (.isLambda lambdaArg)
+                                            (if (.isGeneric formal)
+                                                (let [actual (.getInstantiatedLambdaType lambdaArg)]
+                                                  (if (and
+                                                        (and (some? actual) (.isGeneric actual))
+                                                        (.equals (.-value formal) (.-value actual)))
+                                                      (let [^{:tag (Map VarType VarType)} bindings
+                                                              (^:diamond HashMap.)]
+                                                        (.mapGenVarsTo
+                                                          (cast GenericType formal)
+                                                          (cast GenericType actual)
+                                                          bindings)
+                                                        (for-each [^{:tag (Map$Entry VarType VarType)} binding
+                                                                     (.entrySet bindings)]
+                                                          (let [bound (cast
+                                                                        VarType
+                                                                        (.getValue binding))]
+                                                            (when (and
+                                                                    (and
+                                                                      (and
+                                                                        (and
+                                                                          (and
+                                                                            (some? bound)
+                                                                            (not
+                                                                              (identical?
+                                                                                (.-type bound)
+                                                                                CodeType/GENVAR)))
+                                                                          (not
+                                                                            (.equals
+                                                                              VarType/VARTYPE_OBJECT
+                                                                              bound)))
+                                                                        (not
+                                                                          (GenericsProcessor/erasedValue
+                                                                            bound)))
+                                                                      (.contains
+                                                                        (.-fparameters
+                                                                          (.getSignature owner))
+                                                                        (.-value
+                                                                          (cast
+                                                                            VarType
+                                                                            (.getKey binding)))))
+                                                                    (not
+                                                                      (.contains
+                                                                        (.-typeParameters signature)
+                                                                        (.-value
+                                                                          (cast
+                                                                            VarType
+                                                                            (.getKey binding))))))
+                                                              (.put
+                                                                pinning
+                                                                (cast VarType (.getKey binding))
+                                                                bound))))
+                                                        (recur (unchecked-inc-int i)))
+                                                      (recur (unchecked-inc-int i))))
+                                                (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))
+                                        (recur (unchecked-inc-int i))))))
+                                (if (.isEmpty pinning)
+                                    false
+                                    (GenericsProcessor/propagateToReceiver
+                                      receiverCall
+                                      owner
+                                      pinning))))))))))
+          false)))
+
+  (method ^:private ^:static propagateToReceiver ^boolean [^InvocationExprent receiverCall
+                                                           ^StructClass owner
+                                                           ^{:tag (Map VarType VarType)} pinning]
+    (if (not (identical? (.getFunctype receiverCall) InvocationExprent$Type/GENERAL))
+        false
+        (do
+          (.getInferredExprType receiverCall nil)
+          (let [mt (.getDesc receiverCall)]
+            (if (or (nil? mt) (nil? (.getSignature mt)))
+                false
+                (let [ret (.-returnType (.getSignature mt))]
+                  (if-instance [^GenericType genRet ret]
+                    (cond
+                      (not (.equals (.-qualifiedName owner) (.-value genRet))) false
+                      (not (== (.-arrayDim genRet) 0)) false
+                      (not (== (.size (.getArguments genRet))
+                               (.size (.-fparameters (.getSignature owner)))))
+                        false
+                      :else
+                        (let [^{:tag (Map VarType VarType)} here (^:diamond HashMap.)
+                              ^{:tag (Map VarType VarType)} next (^:diamond HashMap.)]
+                          (for-each [^{:tag (Map$Entry VarType VarType)} pinned (.entrySet pinning)]
+                            (let [slot (.indexOf
+                                         (.-fparameters (.getSignature owner))
+                                         (.-value (cast VarType (.getKey pinned))))
+                                  ^VarType argument (when-not (< slot 0)
+                                                      (cast
+                                                        VarType
+                                                        (.get (.getArguments genRet) slot)))]
+                              (cond
+                                (or (or (nil? argument)
+                                        (not (identical? (.-type argument) CodeType/GENVAR)))
+                                    (not (== (.-arrayDim argument) 0)))
+                                  (return false)
+                                (.contains (.-typeParameters (.getSignature mt)) (.-value argument))
+                                  (.put here argument (cast VarType (.getValue pinned)))
+                                :else
+                                  (do
+                                    (when (or (not
+                                                (.equals
+                                                  (.-qualifiedName owner)
+                                                  (.getClassname receiverCall)))
+                                              (not
+                                                (.contains
+                                                  (.-fparameters (.getSignature owner))
+                                                  (.-value argument))))
+                                      (return false))
+                                    (.put next argument (cast VarType (.getValue pinned)))))))
+                          (cond
+                            (and (not (.isEmpty here)) (not (.isEmpty next))) false
+                            (not (.isEmpty here))
+                              (if (or
+                                    (not (GenericsProcessor/uninferableFromArguments receiverCall))
+                                    (GenericsProcessor/inferableFromBound (.getSignature mt) here))
+                                  false
+                                  (.pinTypeArguments receiverCall here))
+                            :else
+                              (if-instance [^InvocationExprent inner (.getInstance receiverCall)]
+                                (GenericsProcessor/propagateToReceiver inner owner next)
+                                false))))
+                    false)))))))
+
+  (method ^:private ^:static erasedValue ^boolean [^VarType bound]
+    (if (not (identical? (.-type bound) CodeType/OBJECT))
+        false
+        (let [cls (.getClass (DecompilerContext/getStructContext) (.-value bound))]
+          (if (or (or (nil? cls) (nil? (.getSignature cls)))
+                  (.isEmpty (.-fparameters (.getSignature cls))))
+              false
+              (not (if-instance [^GenericType generic bound]
+                     (not (.isEmpty (.getArguments generic)))
+                     false))))))
+
+  (method ^:private ^:static inferableFromBound ^boolean [^GenericMethodDescriptor signature
+                                                          ^{:tag (Map VarType VarType)} pinned]
+    (for-each [^{:tag (Map$Entry VarType VarType)} entry (.entrySet pinned)]
+      (let [slot (.indexOf (.-typeParameters signature) (.-value (cast VarType (.getKey entry))))]
+        (when (and (>= slot 0) (< slot (.size (.-typeParameterBounds signature))))
+          (for-each [^VarType declaredBound (cast
+                                              List
+                                              (.get (.-typeParameterBounds signature) slot))]
+            (when (and (some? declaredBound) (.equals declaredBound (.getValue entry)))
+              (return true))))))
+    false)
+
+  (method ^:private ^:static uninferableFromArguments ^boolean [^InvocationExprent invoc]
+    (.getInferredExprType invoc nil)
+    (let [mt (.getDesc invoc)]
+      (if (or (nil? mt) (nil? (.getSignature mt)))
+          false
+          (let [signature (.getSignature mt)]
+            (if (and (not (.isEmpty (.-typeParameters signature)))
+                     (.isGeneric (.-returnType signature)))
+                (let [^{:tag (Set VarType)} fromArguments (^:diamond HashSet.)]
+                  (for-each [^VarType param (.-parameterTypes signature)]
+                    (when (.isGeneric param)
+                      (.addAll fromArguments (.getAllGenericVars (cast GenericType param)))))
+                  (for-each [^GenericType var (.getAllGenericVars
+                                                (cast GenericType (.-returnType signature)))]
+                    (when (and (.contains (.-typeParameters signature) (.-value var))
+                               (not (.contains fromArguments var)))
+                      (return true)))
+                  false)
+                false)))))
+
+  (method ^:private ^:static qualifyChain ^boolean [^InvocationExprent invoc]
+    (let [^{:tag (List InvocationExprent)} chain (^:diamond ArrayList.)]
+      (.add chain invoc)
+      (let [^:mutable temp invoc]
+        (while (and (some? (.getInstance temp)) (instance? InvocationExprent (.getInstance temp)))
+          (set! temp (cast InvocationExprent (.getInstance temp)))
+          (.add chain temp))
+        (if (<= (.size chain) 1)
+            false
+            (let [last (cast InvocationExprent
+                             (.get chain (unchecked-subtract-int (.size chain) 1)))
+                  ^:mutable foundLambda false]
+              (for-each [^Exprent parameter (.getLstParameters last)]
+                (when (and (and (instance? NewExprent parameter)
+                                (.isLambda (cast NewExprent parameter)))
+                           (or (not (.isMethodReference (cast NewExprent parameter)))
+                               (.doesClassHaveMethodsNamedSame (cast NewExprent parameter))))
+                  (set! foundLambda true)
+                  (break)))
+              (if (not foundLambda)
+                  false
+                  (do
+                    (.getInferredExprType last nil)
+                    (cond
+                      (nil? (.getDesc last)) false
+                      (nil? (.getSignature (.getDesc last))) false
+                      :else
+                        (let [^{:tag (List String)} baseTypes (.-typeParameters
+                                                                (.getSignature (.getDesc last)))
+                              retType (.-ret (.getDescriptor last))]
+                          (for-each [^InvocationExprent expr chain]
+                            (when-not (.higherEqualInLatticeThan
+                                        (.-ret (.getDescriptor expr))
+                                        retType)
+                              (return false)))
+                          (for-each [^InvocationExprent expr chain]
+                            (.getInferredExprType expr nil)
+                            (let [mt (.getDesc expr)]
+                              (when (nil? mt) (return false))
+                              (let [descriptor (.getSignature mt)]
+                                (when (nil? descriptor) (return false))
+                                (for-each [^String curParam (.-typeParameters descriptor)]
+                                  (when (.contains baseTypes curParam)
+                                    (when (.receiverIsThis last)
+                                      (set! (.-forceGenericQualfication last) true))
+                                    (return true))))))
+                          false))))))))))

@@ -1,0 +1,170 @@
+# jsi selfcheck shared (doc/js/SPEC.md §12, JS5.6b): SharedArrayBuffer (AllocateSharedArrayBuffer, ToIndex's RangeErrors,
+# the options' maxByteLength, a growable buffer's grow, SharedArrayBuffer.prototype's getters, slice with
+# SpeciesConstructor's checks, @@species, @@toStringTag), IsSharedArrayBuffer's TypeErrors in ArrayBuffer.prototype's
+# methods and in DetachArrayBuffer ($262.detachArrayBuffer), and its views: the typed arrays and DataView over a shared
+# block, a length-tracking view following grow, a view of fixed length on a growable buffer (IsTypedArrayFixedLength),
+# a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262 (the
+# bytes from two's complement and the modular conversions), never from an engine. ECMA-262 bounds no buffer: jsi's bound is
+# rt's BufferMaxByteLength (2^28 bytes) for a SharedArrayBuffer too, a growable buffer's maxByteLength reserved up front (the
+# `limit-` cases: the implementation's limit, not the specification's). The ops slRun: selfchecksloppy.ae's; hostRun:
+# selfcheckhost.ae's ($262.detachArrayBuffer).
+
+# the constructor: ToIndex of the length, NewTarget required, the prototype from NewTarget
+ctor-length slRun "new SharedArrayBuffer(8).byteLength" => 8
+ctor-zero slRun "new SharedArrayBuffer(0).byteLength" => 0
+ctor-no-arg slRun "new SharedArrayBuffer().byteLength" => 0
+ctor-undefined slRun "new SharedArrayBuffer(undefined).byteLength" => 0
+ctor-fraction slRun "new SharedArrayBuffer(3.9).byteLength" => 3
+ctor-string slRun "new SharedArrayBuffer('5').byteLength" => 5
+ctor-nan slRun "new SharedArrayBuffer(NaN).byteLength" => 0
+ctor-neg-fraction slRun "new SharedArrayBuffer(-0.5).byteLength" => 0
+ctor-negative slRun "new SharedArrayBuffer(-1)" => throws RangeError
+ctor-too-big-index slRun "new SharedArrayBuffer(2 ** 53)" => throws RangeError
+ctor-infinity slRun "new SharedArrayBuffer(Infinity)" => throws RangeError
+ctor-symbol slRun "new SharedArrayBuffer(Symbol())" => throws TypeError
+ctor-bigint slRun "new SharedArrayBuffer(1n)" => throws TypeError
+ctor-call slRun "SharedArrayBuffer(1)" => throws TypeError
+ctor-zeroed slRun "var u = new Uint8Array(new SharedArrayBuffer(4)); u.join()" => "0,0,0,0"
+ctor-proto slRun "Object.getPrototypeOf(new SharedArrayBuffer(1)) === SharedArrayBuffer.prototype" => true
+ctor-proto-not-ab slRun "SharedArrayBuffer.prototype === ArrayBuffer.prototype" => false
+ctor-proto-proto slRun "Object.getPrototypeOf(SharedArrayBuffer.prototype) === Object.prototype" => true
+ctor-newtarget-proto slRun "function F() {} F.prototype = Array.prototype; Object.getPrototypeOf(Reflect.construct(SharedArrayBuffer, [1], F)) === Array.prototype" => true
+ctor-newtarget-fallback slRun "function F() {} F.prototype = 1; Object.getPrototypeOf(Reflect.construct(SharedArrayBuffer, [1], F)) === SharedArrayBuffer.prototype" => true
+ctor-newtarget-before-alloc slRun "var log = []; var F = function () {}.bind(); Object.defineProperty(F, 'prototype', { get() { log.push('proto'); return SharedArrayBuffer.prototype; } }); try { Reflect.construct(SharedArrayBuffer, [2 ** 40], F); } catch (e) { log.push(e.constructor.name); } log.join()" => "proto,RangeError"
+ctor-length-prop slRun "SharedArrayBuffer.length" => 1
+ctor-name slRun "SharedArrayBuffer.name" => "SharedArrayBuffer"
+ctor-global-desc slRun "var d = Object.getOwnPropertyDescriptor(this, 'SharedArrayBuffer'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+ctor-prototype-desc slRun "var d = Object.getOwnPropertyDescriptor(SharedArrayBuffer, 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,false"
+ctor-constructor slRun "SharedArrayBuffer.prototype.constructor === SharedArrayBuffer" => true
+ctor-tostringtag slRun "Object.prototype.toString.call(new SharedArrayBuffer(1))" => "[object SharedArrayBuffer]"
+ctor-tag-desc slRun "var d = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "SharedArrayBuffer,false,false,true"
+ctor-options-order slRun "var log = []; new SharedArrayBuffer({ valueOf() { log.push('len'); return 1; } }, { get maxByteLength() { log.push('max'); return 2; } }); log.join()" => "len,max"
+ctor-length-first slRun "var log = []; try { new SharedArrayBuffer({ valueOf() { log.push('len'); return -1; } }, { get maxByteLength() { log.push('max'); return 1; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "len,RangeError"
+ctor-species slRun "SharedArrayBuffer[Symbol.species] === SharedArrayBuffer" => true
+ctor-species-getter-name slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer, Symbol.species).get.name" => "get [Symbol.species]"
+ctor-isview slRun "ArrayBuffer.isView(new SharedArrayBuffer(1))" => false
+ctor-isview-ta slRun "ArrayBuffer.isView(new Int8Array(new SharedArrayBuffer(1)))" => true
+ctor-not-instanceof-ab slRun "new SharedArrayBuffer(1) instanceof ArrayBuffer" => false
+
+# growable buffers: GetArrayBufferMaxByteLengthOption, the length above the max a RangeError
+gr-growable slRun "new SharedArrayBuffer(1, { maxByteLength: 4 }).growable" => true
+gr-fixed-not-growable slRun "new SharedArrayBuffer(1).growable" => false
+gr-options-undefined slRun "new SharedArrayBuffer(1, { maxByteLength: undefined }).growable" => false
+gr-options-not-object slRun "new SharedArrayBuffer(1, 5).growable" => false
+gr-max-fixed slRun "new SharedArrayBuffer(3).maxByteLength" => 3
+gr-max slRun "new SharedArrayBuffer(1, { maxByteLength: 9 }).maxByteLength" => 9
+gr-max-equal slRun "new SharedArrayBuffer(4, { maxByteLength: 4 }).byteLength" => 4
+gr-len-above-max slRun "new SharedArrayBuffer(5, { maxByteLength: 4 })" => throws RangeError
+gr-max-negative slRun "new SharedArrayBuffer(0, { maxByteLength: -1 })" => throws RangeError
+gr-max-zero slRun "var b = new SharedArrayBuffer(0, { maxByteLength: 0 }); [b.byteLength, b.maxByteLength, b.growable].join()" => "0,0,true"
+gr-max-fraction slRun "new SharedArrayBuffer(0, { maxByteLength: 2.7 }).maxByteLength" => 2
+gr-grow slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); b.grow(6); b.byteLength" => 6
+gr-grow-returns slRun "new SharedArrayBuffer(2, { maxByteLength: 8 }).grow(3)" => undefined
+gr-grow-same slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); b.grow(2); b.byteLength" => 2
+gr-grow-max slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); b.grow(8); b.byteLength" => 8
+gr-grow-shrink slRun "new SharedArrayBuffer(4, { maxByteLength: 8 }).grow(3)" => throws RangeError
+gr-grow-shrink-keeps slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 8 }); try { b.grow(3); } catch (e) {} b.byteLength" => 4
+gr-grow-above-max slRun "new SharedArrayBuffer(2, { maxByteLength: 8 }).grow(9)" => throws RangeError
+gr-grow-negative slRun "new SharedArrayBuffer(2, { maxByteLength: 8 }).grow(-1)" => throws RangeError
+gr-grow-fixed slRun "new SharedArrayBuffer(2).grow(2)" => throws TypeError
+gr-grow-on-ab slRun "SharedArrayBuffer.prototype.grow.call(new ArrayBuffer(2, { maxByteLength: 8 }), 4)" => throws TypeError
+gr-grow-on-object slRun "SharedArrayBuffer.prototype.grow.call({}, 1)" => throws TypeError
+gr-grow-zeroed slRun "var b = new SharedArrayBuffer(1, { maxByteLength: 4 }); new Uint8Array(b)[0] = 7; b.grow(4); new Uint8Array(b).join()" => "7,0,0,0"
+gr-grow-length-prop slRun "SharedArrayBuffer.prototype.grow.length" => 1
+gr-grow-valueof-first slRun "var b = new SharedArrayBuffer(2); var log = []; try { b.grow({ valueOf() { log.push('v'); return 2; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+gr-grow-index-error slRun "new SharedArrayBuffer(2, { maxByteLength: 8 }).grow(Symbol())" => throws TypeError
+gr-ta-tracks slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); var t = new Int32Array(b); b.grow(12); t.length" => 3
+gr-ta-tracks-offset slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); var t = new Uint16Array(b, 2); b.grow(10); [t.length, t.byteOffset, t.byteLength].join()" => "4,2,8"
+gr-ta-fixed slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); var t = new Uint8Array(b, 0, 2); b.grow(16); t.length" => 2
+gr-ta-fixed-preventext slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); Object.isFrozen(Object.freeze(new Uint8Array(b, 0, 0)))" => true
+gr-ta-tracking-preventext slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); Reflect.preventExtensions(new Uint8Array(b))" => false
+gr-ta-tracking-sealed slRun "var b = new SharedArrayBuffer(0, { maxByteLength: 16 }); Object.seal(new Uint8Array(b))" => throws TypeError
+gr-ta-new-index slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 4 }); var t = new Uint8Array(b); b.grow(4); t[3] = 9; t[3]" => 9
+gr-ta-ctor-length-past slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); new Uint8Array(b, 0, 4)" => throws RangeError
+gr-ta-ctor-after-grow slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); b.grow(8); new Uint8Array(b, 0, 4).length" => 4
+gr-dv-tracks slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); var v = new DataView(b, 1); b.grow(9); v.byteLength" => 8
+gr-dv-fixed slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 16 }); var v = new DataView(b, 1, 2); b.grow(9); v.byteLength" => 2
+gr-dv-get-new slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); var v = new DataView(b); b.grow(8); v.setUint8(7, 5); v.getUint8(7)" => 5
+gr-dv-get-past slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); new DataView(b).getUint8(2)" => throws RangeError
+gr-dv-offset-past slRun "var b = new SharedArrayBuffer(2, { maxByteLength: 8 }); new DataView(b, 3)" => throws RangeError
+gr-subarray-tracks slRun "var b = new SharedArrayBuffer(4, { maxByteLength: 8 }); var s = new Uint8Array(b).subarray(1); b.grow(8); s.length" => 7
+gr-byteLength-getter-after-grow slRun "var b = new SharedArrayBuffer(1, { maxByteLength: 8 }); var g = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get; b.grow(5); g.call(b)" => 5
+limit-fixed slRun "new SharedArrayBuffer(2 ** 28 + 1)" => throws RangeError
+limit-max slRun "new SharedArrayBuffer(0, { maxByteLength: 2 ** 28 + 1 })" => throws RangeError
+limit-max-at-bound slRun "new SharedArrayBuffer(0, { maxByteLength: 2 ** 28 }).maxByteLength" => 268435456
+
+# the prototype's getters: RequireInternalSlot and IsSharedArrayBuffer
+get-bytelength-ab slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get.call(new ArrayBuffer(1))" => throws TypeError
+get-bytelength-object slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get.call({})" => throws TypeError
+get-bytelength-name slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').get.name" => "get byteLength"
+get-bytelength-no-setter slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength').set" => undefined
+get-growable-ab slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable').get.call(new ArrayBuffer(1))" => throws TypeError
+get-maxbytelength-ab slRun "Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'maxByteLength').get.call(new ArrayBuffer(1))" => throws TypeError
+get-proto-bytelength slRun "SharedArrayBuffer.prototype.byteLength" => throws TypeError
+get-desc slRun "var d = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'growable'); [typeof d.get, d.enumerable, d.configurable].join()" => "function,false,true"
+get-keys slRun "Reflect.ownKeys(SharedArrayBuffer.prototype).map(String).join()" => "constructor,byteLength,grow,growable,maxByteLength,slice,Symbol(Symbol.toStringTag)"
+
+# IsSharedArrayBuffer in ArrayBuffer.prototype's methods and DetachArrayBuffer
+ab-bytelength slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-resizable slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'resizable').get.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-maxbytelength slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'maxByteLength').get.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-detached slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-slice slRun "ArrayBuffer.prototype.slice.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-resize slRun "ArrayBuffer.prototype.resize.call(new SharedArrayBuffer(1, { maxByteLength: 4 }), 2)" => throws TypeError
+ab-transfer slRun "ArrayBuffer.prototype.transfer.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-transfer-fixed slRun "ArrayBuffer.prototype.transferToFixedLength.call(new SharedArrayBuffer(1))" => throws TypeError
+ab-slice-species-shared slRun "var a = new ArrayBuffer(4); a.constructor = { [Symbol.species]: function (n) { return new SharedArrayBuffer(n); } }; a.slice(0, 2)" => throws TypeError
+detach-shared hostRun "$262.detachArrayBuffer(new SharedArrayBuffer(4))" => throws TypeError
+detach-shared-keeps hostRun "var b = new SharedArrayBuffer(4); try { $262.detachArrayBuffer(b); } catch (e) {} b.byteLength" => 4
+detach-shared-view hostRun "var b = new SharedArrayBuffer(4); var t = new Int8Array(b); try { $262.detachArrayBuffer(b); } catch (e) {} t.length" => 4
+
+# slice: the relative indices, SpeciesConstructor and its checks, the bytes copied
+sl-all slRun "var b = new SharedArrayBuffer(4); new Uint8Array(b).set([1, 2, 3, 4]); new Uint8Array(b.slice()).join()" => "1,2,3,4"
+sl-range slRun "var b = new SharedArrayBuffer(4); new Uint8Array(b).set([1, 2, 3, 4]); new Uint8Array(b.slice(1, 3)).join()" => "2,3"
+sl-negative slRun "var b = new SharedArrayBuffer(4); new Uint8Array(b).set([1, 2, 3, 4]); new Uint8Array(b.slice(-3, -1)).join()" => "2,3"
+sl-empty slRun "new SharedArrayBuffer(4).slice(3, 1).byteLength" => 0
+sl-past-end slRun "new SharedArrayBuffer(4).slice(2, 100).byteLength" => 2
+sl-shared slRun "new SharedArrayBuffer(4).slice(1) instanceof SharedArrayBuffer" => true
+sl-copy-not-shared-block slRun "var b = new SharedArrayBuffer(2); var c = b.slice(); new Uint8Array(c)[0] = 9; new Uint8Array(b)[0]" => 0
+sl-fixed-from-growable slRun "new SharedArrayBuffer(2, { maxByteLength: 8 }).slice().growable" => false
+sl-ab-receiver slRun "SharedArrayBuffer.prototype.slice.call(new ArrayBuffer(4))" => throws TypeError
+sl-species-ab slRun "var b = new SharedArrayBuffer(4); b.constructor = { [Symbol.species]: function (n) { return new ArrayBuffer(n); } }; b.slice()" => throws TypeError
+sl-species-same slRun "var b = new SharedArrayBuffer(4); b.constructor = { [Symbol.species]: function (n) { return b; } }; b.slice()" => throws TypeError
+sl-species-short slRun "var b = new SharedArrayBuffer(4); b.constructor = { [Symbol.species]: function (n) { return new SharedArrayBuffer(1); } }; b.slice()" => throws TypeError
+sl-species-longer slRun "var b = new SharedArrayBuffer(4); b.constructor = { [Symbol.species]: function (n) { return new SharedArrayBuffer(10); } }; b.slice(0, 2).byteLength" => 10
+sl-species-not-object slRun "var b = new SharedArrayBuffer(4); b.constructor = { [Symbol.species]: function (n) { return 1; } }; b.slice()" => throws TypeError
+sl-species-undefined slRun "var b = new SharedArrayBuffer(4); b.constructor = undefined; b.slice(1).byteLength" => 3
+sl-species-null slRun "var b = new SharedArrayBuffer(4); b.constructor = { [Symbol.species]: null }; b.slice(1) instanceof SharedArrayBuffer" => true
+sl-species-arg slRun "var seen; var b = new SharedArrayBuffer(8); b.constructor = { [Symbol.species]: function (n) { seen = n; return new SharedArrayBuffer(n); } }; b.slice(2, 7); seen" => 5
+sl-order slRun "var log = []; var b = new SharedArrayBuffer(4); b.slice({ valueOf() { log.push('s'); return 0; } }, { valueOf() { log.push('e'); return 1; } }); log.join()" => "s,e"
+sl-length-prop slRun "SharedArrayBuffer.prototype.slice.length" => 2
+
+# the views: the typed arrays and DataView over a shared block, the same bytes through every view
+vw-ta-buffer slRun "var b = new SharedArrayBuffer(4); new Int8Array(b).buffer === b" => true
+vw-ta-two-views slRun "var b = new SharedArrayBuffer(4); new Uint8Array(b)[1] = 255; new Int8Array(b)[1]" => -1
+vw-ta-le slRun "var b = new SharedArrayBuffer(4); new Uint32Array(b)[0] = 0x01020304; new Uint8Array(b).join()" => "4,3,2,1"
+vw-ta-offset slRun "var b = new SharedArrayBuffer(8); var t = new Uint16Array(b, 2, 2); t[1] = 0x0102; new Uint8Array(b).join()" => "0,0,0,0,2,1,0,0"
+vw-ta-offset-misaligned slRun "new Int32Array(new SharedArrayBuffer(8), 2)" => throws RangeError
+vw-ta-length-misaligned slRun "new Int32Array(new SharedArrayBuffer(6))" => throws RangeError
+vw-ta-bigint slRun "var b = new SharedArrayBuffer(8); new BigInt64Array(b)[0] = -1n; new Uint8Array(b)[7]" => 255
+vw-ta-float slRun "var b = new SharedArrayBuffer(8); new Float64Array(b)[0] = 1; new Uint8Array(b)[7]" => 63
+vw-ta-copy-new-ab slRun "var t = new Int8Array(new SharedArrayBuffer(2)); var c = new Int8Array(t); c.buffer instanceof ArrayBuffer" => true
+vw-ta-copy-not-shared slRun "var t = new Int8Array(new SharedArrayBuffer(2)); var c = new Int8Array(t); c[0] = 5; t[0]" => 0
+vw-ta-slice-ab slRun "new Int8Array(new SharedArrayBuffer(4)).slice(1).buffer instanceof ArrayBuffer" => true
+vw-ta-subarray-shared slRun "var b = new SharedArrayBuffer(4); new Int8Array(b).subarray(1).buffer === b" => true
+vw-ta-set-overlap slRun "var b = new SharedArrayBuffer(4); var u = new Uint8Array(b); u.set([1, 2, 3, 4]); u.set(new Uint8Array(b, 0, 3), 1); u.join()" => "1,1,2,3"
+vw-ta-set-overlap-other-obj slRun "var b = new SharedArrayBuffer(8); var u = new Uint16Array(b); u.set([1, 2, 3, 4]); u.set(new Uint8Array(b, 0, 3), 1); u.join()" => "1,1,0,2"
+vw-ta-copywithin slRun "var b = new SharedArrayBuffer(4); var u = new Uint8Array(b); u.set([1, 2, 3, 4]); u.copyWithin(0, 2).join()" => "3,4,3,4"
+vw-ta-fill slRun "new Int16Array(new SharedArrayBuffer(6)).fill(-2).join()" => "-2,-2,-2"
+vw-ta-sort slRun "var u = new Uint8Array(new SharedArrayBuffer(3)); u.set([3, 1, 2]); u.sort().join()" => "1,2,3"
+vw-dv-buffer slRun "var b = new SharedArrayBuffer(4); new DataView(b).buffer === b" => true
+vw-dv-be slRun "var b = new SharedArrayBuffer(4); new DataView(b).setUint16(0, 0x0102); new Uint8Array(b).join()" => "1,2,0,0"
+vw-dv-le slRun "var b = new SharedArrayBuffer(4); new DataView(b).setInt32(0, -2, true); new Uint8Array(b).join()" => "254,255,255,255"
+vw-dv-ta slRun "var b = new SharedArrayBuffer(8); new DataView(b).setFloat32(4, 1.5, true); new Float32Array(b)[1]" => 1.5
+vw-dv-range slRun "new DataView(new SharedArrayBuffer(4)).getInt32(1)" => throws RangeError
+vw-dv-offset slRun "new DataView(new SharedArrayBuffer(4), 5)" => throws RangeError
+vw-ta-from-sab-slice slRun "var b = new SharedArrayBuffer(4); new Uint8Array(b).set([5, 6, 7, 8]); new Uint8Array(b.slice(2)).join()" => "7,8"
+vw-ta-species-ab slRun "var t = new Uint8Array(new SharedArrayBuffer(4)); t.map(function (x) { return x + 1; }).buffer instanceof SharedArrayBuffer" => false
+vw-dv-bytelength-getter slRun "Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(new DataView(new SharedArrayBuffer(6), 2))" => 4
+vw-ta-buffer-getter slRun "var b = new SharedArrayBuffer(4); Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), 'buffer').get.call(new Int8Array(b)) === b" => true
+vw-structured-tag slRun "Object.prototype.toString.call(new Int8Array(new SharedArrayBuffer(1)).buffer)" => "[object SharedArrayBuffer]"

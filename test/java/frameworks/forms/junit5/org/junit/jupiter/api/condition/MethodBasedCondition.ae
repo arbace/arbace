@@ -1,0 +1,128 @@
+;; Converted from junit-jupiter-api-5.13.4-sources.jar!org/junit/jupiter/api/condition/MethodBasedCondition.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.api.condition)
+
+(import '(java.lang.annotation Annotation)
+        '(java.lang.reflect Method)
+        '(java.util Optional)
+        '(java.util.function Function Supplier)
+        '(org.junit.jupiter.api.extension ConditionEvaluationResult
+                                          ExecutionCondition
+                                          ExtensionContext)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.support AnnotationSupport ReflectionSupport)
+        '(org.junit.platform.commons.util ClassLoaderUtils
+                                          Preconditions
+                                          ReflectionUtils
+                                          StringUtils))
+
+(defclass ^:abstract MethodBasedCondition
+  :implements [ExecutionCondition]
+  :type-params [(A extends Annotation)]
+
+  (field ^:private ^:final ^{:tag (Class A)} annotationType)
+
+  (field ^:private ^:final ^{:tag (Function A String)} methodName)
+
+  (field ^:private ^:final ^{:tag (Function A String)} customDisabledReason)
+
+  (constructor [this ^{:tag (Class A)} annotationType ^{:tag (Function A String)} methodName
+                ^{:tag (Function A String)} customDisabledReason]
+    (set! (.-annotationType this) annotationType)
+    (set! (.-methodName this) methodName)
+    (set! (.-customDisabledReason this) customDisabledReason))
+
+  (method ^:public evaluateExecutionCondition ^ConditionEvaluationResult [this
+                                                                          ^ExtensionContext context]
+    (let [^{:tag (Optional A)} annotation (AnnotationSupport/findAnnotation
+                                            (.getElement context)
+                                            (.-annotationType this))]
+      (cast ConditionEvaluationResult
+            (.orElseGet (.map (.map (.map (.map annotation (.-methodName this))
+                                          (lambda Function ^Method [^String methodName]
+                                            (.getConditionMethod this methodName context)))
+                                    (lambda Function ^Boolean [^Method method]
+                                      (.invokeConditionMethod this method context)))
+                              (lambda Function ^ConditionEvaluationResult [^Boolean methodResult]
+                                (.buildConditionEvaluationResult
+                                  this
+                                  methodResult
+                                  (cast Annotation (.get annotation)))))
+                        (method-ref Supplier
+                                    ^ConditionEvaluationResult []
+                                    this
+                                    MethodBasedCondition/.enabledByDefault)))))
+
+  (method getConditionMethod ^Method [this ^String fullyQualifiedMethodName
+                                      ^ExtensionContext context]
+    (let [^{:tag (Class ?)} testClass (.getRequiredTestClass context)]
+      (if (not (.contains fullyQualifiedMethodName "#"))
+          (.findMethod this testClass fullyQualifiedMethodName)
+          (let [methodParts (ReflectionUtils/parseFullyQualifiedMethodName fullyQualifiedMethodName)
+                className (aget methodParts 0)
+                methodName (aget methodParts 1)
+                classLoader (ClassLoaderUtils/getClassLoader testClass)
+                ^{:tag (Class ?)} clazz (cast Class
+                                              (.getOrThrow
+                                                (ReflectionSupport/tryToLoadClass
+                                                  className
+                                                  classLoader)
+                                                (lambda Function ^JUnitException [^Exception cause]
+                                                  (JUnitException.
+                                                    (String/format
+                                                      "Could not load class [%s]"
+                                                      (new Object/1 [className]))
+                                                    cause))))]
+            (.findMethod this clazz methodName)))))
+
+  (method ^:private findMethod ^Method [this ^{:tag (Class ?)} clazz ^String methodName]
+    (cast Method
+          (.orElseGet (ReflectionSupport/findMethod clazz methodName (new Class/1 []))
+                      (lambda Supplier ^Method []
+                        (ReflectionUtils/getRequiredMethod clazz methodName ExtensionContext)))))
+
+  (method ^:private invokeConditionMethod ^boolean [this ^Method method ^ExtensionContext context]
+    (Preconditions/condition (identical? (.getReturnType method) Boolean/TYPE)
+                             (lambda Supplier ^String []
+                               (String/format "Method [%s] must return a boolean"
+                                              (new Object/1 [method]))))
+    (Preconditions/condition
+      (.acceptsExtensionContextOrNoArguments this method)
+      (lambda Supplier ^String []
+        (String/format "Method [%s] must accept either an ExtensionContext or no arguments"
+                       (new Object/1 [method]))))
+    (let [testInstance (.orElse (.getTestInstance context) nil)]
+      (if (== (.getParameterCount method) 0)
+          (.booleanValue (cast Boolean (ReflectionSupport/invokeMethod method testInstance)))
+          (.booleanValue
+            (cast Boolean (ReflectionSupport/invokeMethod method testInstance context))))))
+
+  (method ^:private acceptsExtensionContextOrNoArguments ^boolean [this ^Method method]
+    (let [parameterCount (.getParameterCount method)]
+      (or (== parameterCount 0)
+          (and (== parameterCount 1)
+               (identical? (aget (.getParameterTypes method) 0) ExtensionContext)))))
+
+  (method ^:private buildConditionEvaluationResult ^ConditionEvaluationResult [this
+                                                                               ^boolean methodResult
+                                                                               ^A annotation]
+    (let [^{:tag (Supplier String)} defaultReason (lambda Supplier ^String []
+                                                    (String/format
+                                                      "@%s(\"%s\") evaluated to %s"
+                                                      (new
+                                                        Object/1
+                                                        [(.getSimpleName (.-annotationType this))
+                                                         (.apply (.-methodName this) annotation)
+                                                         methodResult])))]
+      (if (.isEnabled this methodResult)
+          (ConditionEvaluationResult/enabled (cast String (.get defaultReason)))
+          (let [customReason (cast String (.apply (.-customDisabledReason this) annotation))]
+            (if (StringUtils/isNotBlank customReason)
+                (ConditionEvaluationResult/disabled customReason)
+                (ConditionEvaluationResult/disabled (cast String (.get defaultReason))))))))
+
+  (method ^:protected ^:abstract isEnabled ^boolean [this ^boolean methodResult])
+
+  (method ^:private enabledByDefault ^ConditionEvaluationResult [this]
+    (ConditionEvaluationResult/enabled
+      (String/format "@%s is not present" (new Object/1 [(.getSimpleName (.-annotationType this))])))))

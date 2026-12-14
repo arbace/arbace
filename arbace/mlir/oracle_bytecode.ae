@@ -1,0 +1,732 @@
+(ns arbace.mlir.oracle-bytecode
+  "The oracle's bytecode level (queue 633, L6; doc/mlir/ORACLE.md, 'The bundle v2: bytecode'; doc/mlir/BYTECODE.md §13): the
+  bundle v2's runs of Homebrew's mlir-opt 23.1.x over each case it parses, `--emit-bytecode` at the default version and at 5
+  and 0 (modes bd, b5, b0), each file read back by mlir-opt to its generic print (rd, r5, r0), judged from the record:
+  - write: our writer's bytes of the case as mlir-opt holds it after parsing (the implicit module, the parser's locations in
+    the buffer `cases/cNNNNN.mlir` as run.sh passes it, asmprinter/add-locs; mlir-opt's stock registry, without mlir/test/lib:
+    bytecode-dialects/*stock*), at the run's version, with the run's producer (\"MLIR\" and mlir-opt's version), against
+    mlir-opt's, byte for byte;
+  - read: our reader of mlir-opt's bytes to the same normal form (values by their definitions, attributes, types and
+    locations by their entries; arbace.repr.mlir.bytecode/normal-form) and resources as the text reader's forms, located;
+  - again: our writer of what our reader read (its layer: version, producer, use-list orders) to mlir-opt's bytes again.
+  MLIR's own round trip (rX's print against g's, text for text) is counted beside. Nothing here runs mlir-opt. The self-test's
+  stub data (prep) puts our own writer's bytes in mlir-opt's place, labelled SELF-TEST everywhere.
+  -main VERB ARGS: prep, rows, judge."
+  (:require [arbace.string :as str]
+            [arbace.repr.mlir :as r]
+            [arbace.repr.mlir.print :as p]
+            [arbace.repr.mlir.asmprinter :as ap]
+            [arbace.repr.mlir.bytecode :as bc]
+            [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.bytecode-write :as bw]
+            [arbace.repr.mlir.bytecode-read :as br]
+            [arbace.repr.mlir.bytecode-dialects :as bd]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.mlir.held-ir :as hi]
+            [arbace.mlir.oracle :as o]
+            [arbace.mlir.oracle-canonical :as oc]
+            [arbace.repr.mlir.builtin :as b])
+  (:import [java.util.concurrent Executors Callable Future]))
+
+(set! *warn-on-reflection* true)
+
+(def modes
+  "The bundle v2's bytecode runs (bin/lib/repr-mlir/oracle-run-v2.sh, MLIR_ORACLE_BC_VERSIONS \"d 5 0\"): the emitting run, its
+  read-back, the version asked (nil: mlir-opt's default, 6 at 23.1.x: Encoding.h's kVersion) and the rows' prefix."
+  [{:mode "bd" :back "rd" :version nil :row "bc-default"}
+   {:mode "b5" :back "r5" :version 5 :row "bc-v5"}
+   {:mode "b0" :back "r0" :version 0 :row "bc-v0"}])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the record's files
+
+(defn- file? [^String path] (.exists (java.io.File. path)))
+(defn- slurp-opt [^String path] (when (file? path) (r/slurp-latin1 path)))
+(defn- base-of ^String [^String case-path] (second (re-find #"cases/(c\d+)\.mlir" case-path)))
+
+(defn run-of
+  "One run's record: {:rc :out-path :err} (rc trimmed, nil when the run is not in the record)."
+  [^String resdir ^String base ^String mode]
+  (let [b (str resdir "/" base "." mode)]
+    {:rc (some-> (slurp-opt (str b ".rc")) str/trim) :out-path (str b ".out") :err (or (slurp-opt (str b ".err")) "")}))
+
+(defn manifest [^String bundle]
+  (mapv (fn [l] (let [[id cs file sec sha flags ex] (str/split l #"\t" -1)]
+                  {:id id :case cs :flags (if (or (nil? flags) (= flags "-")) #{} (set (str/split flags #","))) :expects (= ex "y")}))
+        (rest (remove str/blank? (str/split-lines (r/slurp-latin1 (str bundle "/manifest.tsv")))))))
+
+(defn producer-of
+  "The producer mlir-opt writes by default (BytecodeWriterConfig's \"MLIR\" LLVM_VERSION_STRING) from its version line
+  (\"LLVM version 23.1.7\")."
+  ^String [^String version-line]
+  (if-let [v (second (re-find #"version (\d+\.\d+\.\d+\S*)" (str version-line)))] (str "MLIR" v) "MLIR?"))
+
+(defn section-at
+  "The bytecode section of `bs` that holds byte `at` (bytecode-io/section-name; the header before the first)."
+  ^String [^bytes bs ^long at]
+  (try
+    (let [rd (io/reader bs)]
+      (io/bytes! rd 4) (io/varint! rd) (io/cstring! rd)
+      (if (< at (io/pos rd))
+        "the header"
+        (loop []
+          (if (io/empty-r? rd)
+            "past the end"
+            (let [start (io/pos rd) [id _ e] (io/section! rd)]
+              (if (< at (long e)) (str "section " (io/section-name id) " (from " start ")") (recur)))))))
+    (catch Throwable _ "an unreadable part")))
+
+(defn compare-bytes
+  "nil when equal, else where the bytes first differ."
+  [^bytes ours ^bytes theirs]
+  (when-let [d (bc/first-diff ours theirs)]
+    (str "bytes differ at " d " (ours " (alength ours) ", theirs " (alength theirs) " bytes), in " (section-at theirs (min (long d) (max 0 (dec (alength theirs))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the case as mlir-opt holds it after parsing
+
+(def ^:dynamic *broken*
+  "The negative controls' switches of the judge's model (test/mlir/controls-oracle-bytecode.edn's :broken, L9; a control binds
+  the writer's, the reader's and bytecode-dialects' with the same set): :first-result-loc (an op at its first result's token)
+  and :no-built-locs (linalg's built regions at their parent's location), asmprinter/add-locs' (L10: its *broken*'s);
+  :no-memo-maps (no verifier side effect, held-ir's :verify-effects off) and :no-inherent-drop (no setInherentAttr drop,
+  held-ir's :inherent-kind off), arbace.mlir.held-ir's (L10); :wrap-root (the located root written in a builtin.module even
+  under --no-implicit-module); :their-read-unchecked (L11: no claim that mlir-opt's own read of the bytes does as ours)."
+  #{})
+
+(def ^:private ap-switches
+  "*broken*'s switches that are asmprinter's (its *broken*: add-locs' rules, L10)."
+  #{:first-result-loc :no-built-locs})
+
+(def ^:private held-switches
+  "*broken*'s switches that turn arbace.mlir.held-ir's models off (L10): ours -> held-ir's."
+  {:no-memo-maps :verify-effects :no-inherent-drop :inherent-kind})
+
+(defn held
+  "The section's reader forms as mlir-opt holds them before it writes bytecode (L10: E1i's arbace.mlir.held-ir/held, in place
+  of L9's own memoized-maps model): the parse's resolution (an error: {:error {:line :col :msg}}), the ops' creation
+  (setInherentAttr's dyn_cast_or_null drops an inherent attribute of another kind), the verifier's side effects (the YAML
+  Linalg ops' `linalg.memoized_indexing_maps`). Under mlir-opt's stock registry (asm/*stock*: Homebrew's, no mlir/test/lib).
+  --emit-bytecode writes the IR with no printer verification (MlirOptMain's writeBytecodeToFile), so the verifier's effects are
+  there unless the parse ran without the verifier: held-ir's `generic?` true. *broken*'s held-switches turn its models off."
+  [^String text forms flags]
+  (binding [asm/*stock* true]
+    (hi/call-with-off (keep held-switches *broken*) #(hi/held text forms flags true))))
+
+(defn located
+  "The section's forms as mlir-opt holds them after parsing the case file (held's): the root operation (the implicit module
+  unless `implicit?` is false; parseSourceFileForTool) with the parser's locations in `buffer` (asmprinter/add-locs, which
+  since L10 holds L9's rules: an op at its name's token, a block argument at its name, linalg's built regions, the implicit
+  module at 0:0), then the file metadata (the resources); nil when the section is not one operation and the implicit module
+  is off (mlir-opt rejects it)."
+  [forms ^String text ^String buffer implicit?]
+  (let [fs (bw/resolve-aliases forms)
+        top (ap/module-of fs implicit?)]
+    (when top
+      (let [made? (not (some #(identical? top %) fs))]
+        (into [(binding [ap/*broken* (into ap/*broken* (filter ap-switches *broken*))] (ap/add-locs top buffer text made?))]
+              (filter #(and (seq? %) (= 'file-metadata (first %))) fs))))))
+
+(defn case-forms
+  "A manifest case read: {:loc FORMS} (located, the IR held as mlir-opt holds it), {:not-read REASON}, or {:refused REASON}
+  when the forms read cannot be located as mlir-opt holds them (an undefined alias, the parse's resolution's error: a text
+  mlir-opt rejects too); :forms the reader's forms."
+  [^String bundle c]
+  (let [text (r/slurp-latin1 (str bundle "/" (:case c)))
+        ;; queue 633, P9: read with K's parse-time checks, as the text judges read (oc/with-parse-time, DECISION 633-M10)
+        rd (try (oc/with-parse-time text #(r/read-section text))
+                (catch Throwable e {:error {:line 0 :col 0 :msg (str "internal: " (.getMessage e))}}))]
+    (cond (:custom rd) {:not-read (str "custom: " (:op (:custom rd)))}
+          (:error rd) {:not-read (str "our reader rejects: line " (:line (:error rd)) ":" (:col (:error rd)) ": " (:msg (:error rd)))}
+          :else (let [h (try (held text (:forms rd) (:flags c)) (catch Throwable e {::refused (str "internal: held-ir: " (.getMessage e))}))
+                      l (when (:forms h)
+                          (try (located (:forms h) text (:case c) (not (contains? (:flags c) "no-implicit-module")))
+                               (catch Throwable e {::refused (.getMessage e)})))]
+                  ;; L10: the parse's resolution's rejection (held-ir) is a refusal: :rejected when mlir-opt rejects the text too,
+                  ;; else a failure (judge-case)
+                  (cond (:error h) {:refused (str "the parse's resolution rejects it: line " (:line (:error h)) ":" (:col (:error h)) ": " (:msg (:error h)))
+                                    :forms (:forms rd)}
+                        (::refused h) {:refused (::refused h) :forms (:forms rd)}
+                        (::refused l) {:refused (::refused l) :forms (:forms rd)}
+                        l {:loc l :forms (:forms rd)}
+                        :else {:not-read "not one operation, and --no-implicit-module"})))))
+
+(defn- root-op [forms] (first (filter #(and (seq? %) (= 'op (first %))) forms)))
+
+(defn write-ours
+  "Our writer's bytes of the located forms: {:bytes} or {:error REASON}."
+  [loc version ^String producer]
+  (let [w (try (bc/write-bc loc nil (cond-> {:producer producer :implicit-module (contains? *broken* :wrap-root)} version (assoc :version version)))
+               (catch Throwable e {:error (str "internal: " (.getMessage e))}))]
+    (cond (and (= :undefined-value (:what (:refuse w))) (:defined-elsewhere (:refuse w)))
+          ;; L11 (D's review): IR whose use the parse left unresolved (-mlir-very-unsafe-disable-verifier-on-parsing's null
+          ;; operand) breaks the writer's contract at the pin, IRNumberingState::getNumber's assert (IRNumbering.h:186-188)
+          {:error (str "refused, the pin's contract (IRNumbering.h:186-188 asserts every operand numbered, `value not numbered`): "
+                       (:error w))}
+          (:refuse w) {:error (str "refused: " (:error w))}
+          (:error w) {:error (str "our writer fails: " (:error w))}
+          :else w)))
+
+(defn- read-normal
+  "The normal form of the root operation bytes read back to, or nil when our reader refuses them."
+  [^bytes bs unreg]
+  (let [back (try (bc/read-bc bs {:allow-unregistered unreg}) (catch Throwable _ {:error "internal"}))]
+    (when-not (or (:refuse back) (:error back))
+      (binding [bw/*ranges* (set (:ranges (:layer back)))] (bc/normal-form (root-op (:forms back)) true)))))
+
+(defn- version-loss?
+  "Whether a read difference at a version below 5 is that version's loss (BytecodeWriter.cpp below kNativePropertiesEncoding:
+  the attribute dictionary alone, no native property): our own bytes of the forms at that version read back to the same normal
+  form as mlir-opt's (`b`), and our bytes at version 5 to the forms' own (`a`)."
+  [loc unreg version ^String producer a b]
+  (and version (< (long version) io/k-native-properties-encoding)
+       (let [ov (write-ours loc version producer) o5 (write-ours loc io/k-native-properties-encoding producer)]
+         (and (:bytes ov) (:bytes o5)
+              (= b (read-normal (:bytes ov) unreg))
+              (= a (read-normal (:bytes o5) unreg))))))
+
+(defn- uselists-difference
+  "When mlir-opt's bytes (read back as `back`) hold other use-list orders than our writer's model of its parse (DECISION
+  633-L16): the in-memory use-lists its file gives (sortUseListOrder over its orders) against the parse's (from the
+  located forms), as bytecode/orders-difference reports them; nil when they agree or cannot be compared. `version` nil:
+  mlir-opt's default (Encoding.h's kVersion)."
+  [loc back version]
+  (when (and (>= (long (or version io/k-version)) io/k-use-list-ordering) (:forms back) (not (:error back)) (not (:refuse back)))
+    (try (bc/orders-difference (bc/use-orders loc nil) (bc/use-orders (:forms back) (:layer back)))
+         (catch Throwable _ nil))))
+
+(defn their-read
+  "What mlir-opt's own read of the same bytes does, set beside ours (L11): `r` the run that read them back (run.sh's rd, r5,
+  r0: `mlir-opt FLAGS --mlir-print-op-generic` on the bytecode run's output), `back` our reader's result on those bytes.
+  :prints when ours prints byte for byte as that run printed (asmprinter's generic print, the case's parse flags, the stock
+  registry: oracle-canonical/our-print's printing of a text, here of what our reader read), :fails when both fail with the
+  same error (ours the reader's, or `vmsg`, the verifier's after the parse: verify-after-read); nil otherwise (no claim; and
+  under *broken*'s :their-read-unchecked)."
+  [back r flags & [vmsg]]
+  (when (and r (:rc r) (not (str/starts-with? (:rc r) "skipped")) (not (contains? *broken* :their-read-unchecked)))
+    (cond
+      (:refuse back) nil
+      (or (:error back) vmsg) (when (and (not= "0" (:rc r))
+                                         (= (str (or (:error back) vmsg)) (second (re-find #"(?m)error: (.*)$" (str (:err r))))))
+                                :fails)
+      (= "0" (:rc r)) (let [ours (try (binding [asm/*stock* true
+                                                b/*allow-unregistered-dialect* (contains? flags "allow-unregistered-dialect")]
+                                        (ap/print-forms (:forms back) (assoc (oc/opts-of flags) :generic? true)))
+                                      (catch Throwable _ nil))]
+                        (when (and ours (= ours (slurp-opt (:out-path r)))) :prints))
+      :else nil)))
+
+(defn- verify-after-read
+  "BytecodeReader::Impl::parseIRSection's verify after the parse (BytecodeReader.cpp:2445 at llvmorg-23.1.5; mlir-opt's
+  config verifies unless -mlir-very-unsafe-disable-verifier-on-parsing): the first error of track M's verifier
+  (arbace.mlir.verify/first-failure, the ops' verifiers) on what our reader read, under the stock registry; nil when it
+  verifies. The judge asks it of a read whose IR differs from the text's (L11): one equal to the IR mlir-opt verified after
+  its text parse verifies alike."
+  [forms]
+  (try (binding [asm/*stock* true] ((requiring-resolve 'arbace.mlir.verify/first-failure) forms))
+       (catch Throwable _ nil)))
+
+(defn judge-bytes
+  "The three checks of mlir-opt's bytes `theirs` against the located forms: {:write :read :again}, each nil when it holds,
+  else its reason; :uselists, when the bytes differ, where mlir-opt's use-list orders differ from our model's (633-L16).
+  With `their` ([r flags back-mode], L11): a read that differs or fails says so when mlir-opt's own read of the same bytes
+  (their-read) does as ours."
+  [loc unreg ^bytes theirs version ^String producer & [[r flags back-mode :as their]]]
+  (let [w (write-ours loc version producer)
+        write (or (:error w) (compare-bytes (:bytes w) theirs))
+        back (try (bc/read-bc theirs {:allow-unregistered unreg}) (catch Throwable e {:error (str "internal: " (.getMessage e))}))
+        alike (fn [k & [vmsg]] (when (and their (= k (their-read back r flags vmsg)))
+                                 (str ", as mlir-opt's own read of the bytes " (if (= k :fails) "fails" "prints them") " (" back-mode ")")))
+        read (cond (:refuse back) (str "refused: " (:error back))
+                   (:error back) (str "our reader fails: " (:error back) (alike :fails))
+                   :else (try
+                           (let [a (bc/normal-form (root-op loc) true)
+                                 b (binding [bw/*ranges* (set (:ranges (:layer back)))] (bc/normal-form (root-op (:forms back)) true))]
+                             (cond (not= a b) (let [vmsg (when (and their (not (contains? flags "mlir-very-unsafe-disable-verifier-on-parsing")))
+                                                           (verify-after-read (:forms back)))]
+                                                (str "forms differ: " (bc/first-difference a b)
+                                                     (when (version-loss? loc unreg version producer a b)
+                                                       (str ", lost at version " version " (our own bytes read alike; kept at version 5)"))
+                                                     (if vmsg
+                                                       (str "; the verifier after the parse fails: " vmsg (alike :fails vmsg))
+                                                       (alike :prints))))
+                                   (bc/resources-difference loc (:forms back)) (str "resources differ: " (bc/resources-difference loc (:forms back)))
+                                   :else nil))
+                           (catch Throwable e (str "internal: " (.getMessage e)))))
+        again (when-not (or (:error back) (:refuse back))
+                (let [w2 (try (bc/write-bc (:forms back) (:layer back) {:implicit-module false}) (catch Throwable e {:error (str "internal: " (.getMessage e))}))]
+                  (cond (:refuse w2) (str "refused: " (:error w2))
+                        (:error w2) (str "our writer fails: " (:error w2))
+                        :else (compare-bytes (:bytes w2) theirs))))]
+    {:write write :read read :again again :uselists (when write (uselists-difference loc back version))}))
+
+(defn verdict
+  "[RESULT REASON] of the three checks."
+  [{:keys [write read again uselists]}]
+  (if (and (nil? write) (nil? read) (nil? again))
+    [:pass ""]
+    [:fail (str/join "; " (concat (when write [(str "write: " write (when uselists (str " (use-list orders differ: " uselists ")")))])
+                                  (when read [(str "read: " read)])
+                                  (when again [(str "again: " again)])))]))
+
+(declare stock-unknown-custom stock-unloaded-op)
+
+(def stock-cause
+  "The words of a :rejected row's reason when the case's operation of mlir/test/lib explains mlir-opt's rejection (L8,
+  633-L18): the judge counts them apart."
+  "an operation of mlir/test/lib's test dialects written in its custom form")
+
+(def stock-dialect-cause
+  "The words of a :rejected row's reason when an operation of a dialect the stock registry does not load explains mlir-opt's
+  rejection (L9: VCIX, bytecode-dialects/stock-absent-dialects): the judge counts them apart."
+  "an operation of a dialect Homebrew's stock mlir-opt does not load (mlir/lib/RegisterAllDialects.cpp:112-160)")
+
+(defn- case-relative
+  "An error's path of a case file as the bundle names it, `cases/cNNNNN.mlir`: v1's g runs pass the case's absolute path on the
+  user's machine, which no record holds (L9: the first record's :rejected reasons named it)."
+  ^String [^String s]
+  (str/replace s #"(?:[^\s:]*/)?(cases/c[0-9]+\.mlir)" "$1"))
+
+(defn rejected-reason
+  "A :rejected row's reason: mlir-opt's exit and first error, and when the case writes an operation of mlir/test/lib in its
+  custom form (stock-unknown-custom, over our reader's `forms` of the case's `text`) why: Homebrew's mlir-opt registers no
+  mlir/test/lib, so its parser knows no such operation (AsmParser/Parser.cpp:2108-2165, `custom op 'NAME' is unknown` or
+  `Dialect `D' not found for custom op 'NAME'`). The cause is claimed only when mlir-opt's errors name that operation; else
+  the operation is named beside (L8, the coordinator's item 3: a reader of a user's run is told why, and not misled)."
+  [forms ^String text g & [unreg]]
+  (let [err (case-relative (str (:err g)))
+        op (when (seq forms) (stock-unknown-custom forms text))
+        named? (and op (re-find (re-pattern (str "custom op '" (java.util.regex.Pattern/quote op) "'")) err))
+        ;; L9: an op of a dialect the stock registry does not load, in a case without --allow-unregistered-dialect
+        uop (when (and (seq forms) (not unreg) (not op)) (stock-unloaded-op forms))
+        unloaded? (and uop (re-find #"operation being parsed with an unregistered dialect|Dialect `[^']*' not found for custom op" err))]
+    (str "mlir-opt rejects the text (exit " (:rc g) "): " (o/first-error err)
+         (cond named? (str "; why: " op " is " stock-cause ", which Homebrew's stock mlir-opt does not register (no mlir/test/lib), "
+                           "so its parser knows no such operation; our reader reads it with mlir/test/lib's ODS: no verdict, no fault")
+               op (str "; the case also writes " op ", " stock-cause ", which Homebrew's stock mlir-opt does not register")
+               unloaded? (str "; why: " uop " is " stock-dialect-cause ", and the case runs without --allow-unregistered-dialect "
+                              "(AsmParser/Parser.cpp:1541-1553): no verdict, no fault")
+               uop (str "; the case also writes " uop ", " stock-dialect-cause)
+               :else ""))))
+
+(defn judge-case
+  "The rows of one case, one per bytecode run of the record: [[ID RESULT REASON] ...]; nil when the case is not in the record
+  (a partial run). Non-failures: :pass, :rejected (mlir-opt rejects the text: no bytecode; G's level judges it; since L11 first,
+  whatever our reader does, which the reason then says: `; ours too: ...` when it rejects the text as well), :not-read (our text
+  reader does not read a case mlir-opt reads: the text judges' failure, no bytes of ours to judge). `g-case`: the case whose
+  text run decides (default `c`; another for the :row controls)."
+  ([^String bundle ^String resdir producer c runs] (judge-case bundle resdir producer c runs c))
+  ([^String bundle ^String resdir producer c runs g-case]
+  (let [base (base-of (:case c))
+        g (run-of resdir (base-of (:case g-case)) "g")]
+    (when (:rc g)
+      (let [cf (case-forms bundle c)
+            unreg (contains? (:flags c) "allow-unregistered-dialect")]
+        (vec (for [{:keys [mode back version row]} modes :when (contains? runs mode)
+                   :let [id (str row "/" (:id c))
+                         b (run-of resdir base mode)]]
+               (cond
+                 ;; L11: mlir-opt's rejection first (before, our reader's own rejection of such a text made it :not-read, as if
+                 ;; ours alone failed: 486 rows a run in the user's record, every one a case that expects errors)
+                 (not= "0" (:rc g)) [id :rejected (str (rejected-reason (:forms cf) (r/slurp-latin1 (str bundle "/" (:case c))) g unreg)
+                                                       (when-let [w (or (:not-read cf) (:refused cf))] (str "; ours too: " w)))]
+                 (:not-read cf) [id :not-read (:not-read cf)]
+                 (:refused cf) [id :fail (str "mlir-opt reads the text, ours refuses its forms: " (:refused cf))]
+                 (nil? (:rc b)) [id :fail "no oracle result for the run"]
+                 (= "timeout" (:rc b)) [id :fail "mlir-opt timed out"]
+                 (not= "0" (:rc b)) (let [w (write-ours (:loc cf) version producer)]
+                                      (if (:error w)
+                                        [id :pass (str "both refuse: theirs (exit " (:rc b) "): " (o/first-error (:err b)) "; ours: " (:error w))]
+                                        [id :fail (str "mlir-opt's writer fails (exit " (:rc b) "): " (o/first-error (:err b)) "; ours writes")]))
+                 :else (into [id] (binding [bd/*stock* true]
+                                    (verdict (judge-bytes (:loc cf) unreg (bc/slurp-bytes (:out-path b)) version producer
+                                                          [(run-of resdir base back) (:flags c) back]))))))))))))
+
+(defn- pmap-in-order [f xs ^long threads]
+  (if (<= threads 1)
+    (mapv f xs)
+    (let [ex (Executors/newFixedThreadPool (int threads))]
+      (try (mapv (fn [^Future fu] (.get fu)) (mapv (fn [x] (.submit ex ^Callable (fn [] (f x)))) xs))
+           (finally (.shutdown ex))))))
+
+(defn env-of [^String resdir]
+  (let [env (or (slurp-opt (str resdir "/env.txt")) "")
+        g (fn [k] (second (re-find (re-pattern (str "(?m)^" k ": (.*)$")) env)))]
+    {:kind (some-> (g "kind") str/trim) :version (g "mlir-opt-version") :bundle (g "bundle")
+     :runs (set (str/split (str/trim (or (g "runs") "g c")) #"\s+"))}))
+
+(defn shard-of
+  "The cases of shard K of N (contiguous runs of the manifest's order)."
+  [cs ^long k ^long n]
+  (let [cnt (count cs) per (quot (+ cnt (dec n)) n)]
+    (subvec cs (min cnt (* k per)) (min cnt (* (inc k) per)))))
+
+(defn rows-main
+  "rows BUNDLE RESULTS OUT [--shard K/N] [--threads T] [--only RE]: the rows of the shard's cases (those whose id RE finds) into OUT
+  (one row a line)."
+  [[bundle resdir out & more]]
+  (let [opt (fn [k] (second (drop-while #(not= k %) more)))
+        [k n] (if-let [s (opt "--shard")] (mapv #(Long/parseLong %) (str/split s #"/")) [0 1])
+        threads (Long/parseLong (or (opt "--threads") "4"))
+        env (env-of resdir)
+        producer (producer-of (:version env))
+        only (some-> (opt "--only") re-pattern)
+        cs (shard-of (manifest bundle) k n)
+        cs (if only (filterv #(re-find only (:id %)) cs) cs)
+        rows (apply concat (pmap-in-order #(try (judge-case bundle resdir producer % (:runs env))
+                                                 (catch Throwable e (for [{:keys [row]} modes] [(str row "/" (:id %)) :fail (str "internal: " (.getMessage e))])))
+                                          cs threads))]
+    (r/spit-latin1 out (apply str (map #(str (pr-str (vec %)) "\n") rows)))
+    (println (str "oracle judge --bytecode: shard " k "/" n ": " (count cs) " cases, " (count rows) " rows"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judgment: classes, MLIR's own round trip, controls, the record
+
+(def non-failures #{:pass :not-read :rejected})
+
+(defn classify
+  "A failing row's class: the first whose :ids holds its id (and, when it has :match too, whose regexps find its text), else
+  the first without :ids whose :match regexps find \"ID REASON\" (goi's format; the id in the text, so that a class can name
+  the version: `^bc-v0/`)."
+  [classes [id result reason]]
+  (when-not (non-failures result)
+    (let [m? (fn [c] (some #(re-find % (str id " " reason)) (:match c)))]
+      ;; L11: a class with both :ids and :match takes a row of its ids whose text its regexps find (the evidence its reason
+      ;; must carry)
+      (or (some (fn [c] (when (and (some #{id} (:ids c)) (or (empty? (:match c)) (m? c))) (:id c))) classes)
+          (some (fn [c] (when (and (empty? (:ids c)) (m? c)) (:id c))) classes)))))
+
+(defn- header [self-test? version producer]
+  (str ";; repr/mlir's oracle level, bytecode (bin/repr-mlir oracle judge --bytecode; doc/mlir/ORACLE.md, the bundle v2; queue 633 L6): one row a\n"
+       ";; case and bytecode run of mlir-opt, ID `bc-default/CASE` (mlir-opt's default version), `bc-v5/CASE`, `bc-v0/CASE`: :pass when our writer's bytes\n"
+       ";; of the case as mlir-opt parsed it equal mlir-opt's (write), our reader reads mlir-opt's bytes to the text reader's forms (read) and our\n"
+       ";; writer writes what it read to mlir-opt's bytes again (again); :fail with the checks that fail, classed in\n"
+       ";; test/mlir/divergences-oracle-bytecode.edn; :not-read (our text reader does not read the case) and :rejected (mlir-opt rejects the\n"
+       ";; text, so no bytecode) are no verdict. Judged from a record of Homebrew's mlir-opt pinned in test/mlir/oracle-pin.edn.\n"
+       (if self-test?
+         ";; SELF-TEST: this is NOT an oracle record. The bytes judged are our own writer's, emitted by a stub in mlir-opt's place.\n"
+         (str ";; mlir-opt: " version ", producer " producer "\n"))
+       ";; Read with the Clojure reader.\n"))
+
+(defn- read-rows [files]
+  (vec (mapcat (fn [f] (map #(binding [*read-eval* false] (read-string %)) (remove str/blank? (str/split-lines (slurp f))))) files)))
+
+(defn mlir-round-trip
+  "MLIR's own round trip over the record: for each bytecode run that mlir-opt read back, its generic print against its print
+  of the text: {mode {:equal N :differ N :unread N}} and the first differing ids."
+  [bundle resdir runs]
+  (let [acc (atom {}) firsts (atom [])]
+    (doseq [c (manifest bundle) {:keys [mode back]} modes :when (contains? runs back)
+            :let [base (base-of (:case c)) g (run-of resdir base "g") rb (run-of resdir base back)]
+            :when (and (= "0" (:rc g)) (:rc rb) (not= "skipped" (:rc rb)))]
+      (let [k (cond (not= "0" (:rc rb)) :unread
+                    (= (slurp (:out-path rb)) (slurp (:out-path g))) :equal
+                    :else :differ)]
+        (when (and (not= k :equal) (< (count @firsts) 5)) (swap! firsts conj (str back "/" (:id c) " " (name k))))
+        (swap! acc update-in [mode k] (fnil inc 0))))
+    [@acc @firsts]))
+
+(declare control-outcome*)
+
+(defn control-outcome
+  "A control's outcome, :holds or :breaks (a negative control holds when its comparison fails; a :same check when it passes),
+  or [:left REASON]. Kinds: :flip-byte (the subject's mlir-opt bytes of :mode with byte :at (default the middle) changed: the
+  three checks must not pass), :foreign-write (the subject's located forms written by ours against :reference's mlir-opt
+  bytes, of :mode or :reference-mode: must differ), :foreign-read (our reader of :reference's mlir-opt bytes against the
+  subject's located forms: must differ), :same (the subject against its own bytes: must pass), :foreign-order (633-L16: in
+  place of mlir-opt's bytes, our writer's of the subject with its first value of two uses or more's use-list reversed: the
+  write check must fail and name the use-list orders), :stock-reason (L8, 633-L18: the subject's :rejected reason, from its
+  text run, must say why, a test op's custom form; with :reference, from the reference's text run, a rejection of another
+  cause, it must not claim that cause), :broken (L9: the subject against its own bytes with the switches of the control's
+  :broken on, the judge's model's, the writer's, the reader's: must fail; each switch undoes one of L9's findings), :row
+  (L11: the subject's row at :mode, judge-case's, with :reference's text run when given: :result with :reason-has in its
+  reason for a check, not for a control, :reference or :broken), :their-read (L11: their-read of the subject's bytes at :mode
+  against its read-back run, :result for a check; against :reference's run, or under :broken, not)."
+  [bundle resdir producer mtext c]
+  (if-let [sw (seq (:broken c))]
+    (let [sw (set sw)]
+      (binding [*broken* sw bw/*broken* sw br/*broken* sw bd/*broken* sw]
+        (control-outcome* bundle resdir producer mtext c)))
+    (control-outcome* bundle resdir producer mtext c)))
+
+(defn- control-outcome*
+  [bundle resdir producer mtext {:keys [kind subject reference mode reference-mode at broken result reason-has]}]
+  (let [cs (mtext subject) cr (mtext (or reference subject))
+        {:keys [version]} (first (filter #(= mode (:mode %)) modes))]
+    (cond
+      (or (nil? cs) (nil? cr))
+      [:left "a case not in the bundle"]
+      ;; L11: the subject's row at MODE, judged with REFERENCE's text run when given: a check must give RESULT with REASON-HAS
+      ;; in its reason, a control (:reference) must not
+      (= kind :row)
+      (let [[[_ res why]] (judge-case bundle resdir producer cs #{mode} cr)
+            hit? (and (= res result) (or (nil? reason-has) (str/includes? (str why) reason-has)))]
+        (cond (nil? res) [:left (str "no row for " subject " at " mode)]
+              (= (boolean (or reference (seq broken))) hit?) :breaks
+              :else :holds))
+      ;; L11: what mlir-opt's own read of the subject's bytes at MODE does beside ours (their-read): RESULT (:prints, :fails)
+      ;; for a check; with REFERENCE's read-back run in its place, or the switches of :broken, not, a control
+      (= kind :their-read)
+      (let [{:keys [back]} (first (filter #(= mode (:mode %)) modes))
+            rb (run-of resdir (base-of (:case cs)) mode)
+            r (run-of resdir (base-of (:case cr)) back)]
+        (if (not= "0" (:rc rb))
+          [:left (str "no bytes of mlir-opt for " subject " (" (or (:rc rb) "no run") ")")]
+          (let [ours (binding [bd/*stock* true]
+                       (try (bc/read-bc (bc/slurp-bytes (:out-path rb)) {:allow-unregistered (contains? (:flags cs) "allow-unregistered-dialect")})
+                            (catch Throwable e {:error (str "internal: " (.getMessage e))})))
+                hit? (= result (their-read ours r (:flags cs)))]
+            (if (= (boolean (or reference (seq broken))) hit?) :breaks :holds))))
+      (= kind :stock-reason)
+      (let [fs (case-forms bundle cs)
+            g (run-of resdir (base-of (:case cr)) "g")]
+        (cond
+          (nil? (:forms fs)) [:left (str "the subject is not read: " (or (:not-read fs) (:refused fs)))]
+          (or (nil? (:rc g)) (= "0" (:rc g))) [:left (str "mlir-opt does not reject " (or reference subject) " (" (or (:rc g) "no run") ")")]
+          :else (let [claims? (str/includes? (rejected-reason (:forms fs) (r/slurp-latin1 (str bundle "/" (:case cs))) g
+                                                              (contains? (:flags cs) "allow-unregistered-dialect"))
+                                             "; why: ")]
+                  ;; a control (a reference's rejection of another cause, or switches that undo the cause: :broken) must
+                  ;; not claim it
+                  (if (= (boolean (or reference (seq broken))) claims?) :breaks :holds))))
+      :else
+      (let [fs (case-forms bundle cs)
+            rb (run-of resdir (base-of (:case cr)) (or reference-mode mode))
+            unreg (contains? (:flags cs) "allow-unregistered-dialect")]
+        (cond
+          (or (:not-read fs) (:refused fs)) [:left (str "the subject is not read: " (or (:not-read fs) (:refused fs)))]
+          (not= "0" (:rc rb)) [:left (str "no bytes of mlir-opt for " (or reference subject) " (" (or (:rc rb) "no run") ")")]
+          :else
+          (binding [bd/*stock* true]
+            (let [theirs (bc/slurp-bytes (:out-path rb))
+                  theirs (case kind
+                           :flip-byte
+                           (let [b (aclone theirs) i (long (cond (nil? at) (quot (alength theirs) 2) (neg? (long at)) (+ (alength theirs) (long at)) :else at))]
+                             (aset b i (unchecked-byte (bit-xor (long (aget b i)) 1))) b)
+                           :foreign-order
+                           (let [o (bc/use-orders (:loc fs) nil)
+                                 [k l] (first o)]
+                             (when k
+                               (:bytes (bc/write-bc (:loc fs) nil (cond-> {:producer producer :implicit-module false :memory-orders (assoc o k (vec (reverse l)))}
+                                                                    version (assoc :version version))))))
+                           theirs)]
+              (if (nil? theirs)
+                [:left "the subject has no value of two uses or more"]
+                (let [j (judge-bytes (:loc fs) unreg theirs version producer)
+                      pass? (= :pass (first (verdict j)))]
+                  (case kind
+                    :same (if pass? :holds :breaks)
+                    :broken (if pass? :breaks :holds)
+                    (:flip-byte :foreign-write) (if (or (:write j) (and (= kind :flip-byte) (or (:read j) (:again j)))) :holds :breaks)
+                    :foreign-read (if (:read j) :holds :breaks)
+                    :foreign-order (if (and (:write j) (:uselists j)) :holds :breaks)))))))))))
+
+(defn judge-main
+  "judge BUNDLE RESULTS CLASSES CONTROLS OUT ROWS... [--self-test] [--record] [--only RE]: with --only (the rows of the cases
+  whose id RE finds, rows-main's) the rows are held to the record's rows of those ids alone, and --record is refused (L9: the
+  self-test's run of the real record's path, bin/lib/repr-mlir/oracle-bytecode.bash)."
+  [args]
+  (let [only (second (drop-while #(not= "--only" %) args))
+        args (if only (let [[a b] (split-with #(not= "--only" %) args)] (concat a (drop 2 b))) args)
+        flags (set (filter #(.startsWith ^String % "--") args))
+        [bundle resdir classes-path controls-path out & row-files] (remove #(.startsWith ^String % "--") args)
+        self-test? (contains? flags "--self-test")
+        record? (contains? flags "--record")
+        _ (when (and only record?) (println "oracle judge --bytecode: --record with --only would write a part of the record; refused") (System/exit 1))
+        env (env-of resdir)
+        label (if self-test? "oracle judge --bytecode (SELF-TEST, not an oracle record)" "oracle judge --bytecode")
+        _ (when (and self-test? (not= (:kind env) "selftest")) (println label ": --self-test but the results' kind is" (:kind env)) (System/exit 1))
+        _ (when (and (not self-test?) (not= (:kind env) "oracle")) (println (str label ": the results' kind is " (:kind env) ", not oracle")) (System/exit 1))
+        producer (producer-of (:version env))
+        rows (vec (sort-by first (read-rows row-files)))
+        classes (bc/read-edn classes-path)
+        failing (remove #(non-failures (second %)) rows)
+        unclassed (remove #(classify classes %) failing)
+        problems (atom (mapv #(str "unclassed: " (first %) " " (nth % 2)) (take 40 unclassed)))]
+    (println (str label ": " (:version env) ", producer " producer ", bundle " (or (:bundle env) "v1") ", runs " (str/join " " (sort (:runs env)))
+                  (when only (str "; the cases whose id " only " finds alone"))))
+    (doseq [{:keys [row]} modes
+            :let [xs (filter #(.startsWith ^String (first %) (str row "/")) rows)] :when (seq xs)]
+      (println (str "  " row ": " (count xs) " rows: " (str/join ", " (map (fn [[k v]] (str v " " (name k))) (sort-by str (frequencies (map second xs))))))))
+    (doseq [[c n] (sort-by str (frequencies (keep #(classify classes %) failing)))] (println (str "  " n " in class " (name c))))
+    ;; L8 (633-L18): the rejections a test op's custom form explains, apart (no verdict, not a failure of either side)
+    (doseq [[cause tail] [[stock-cause ", which Homebrew's stock mlir-opt does not register: no verdict"]
+                          [stock-dialect-cause ", without --allow-unregistered-dialect: no verdict"]]]
+      (let [st (filter #(and (= :rejected (second %)) (str/includes? (str (nth % 2)) (str "; why: ")) (str/includes? (str (nth % 2)) cause)) rows)]
+        (when (seq st)
+          (println (str "  " (count st) " :rejected rows (" (count (distinct (map #(subs (first %) (inc (.indexOf ^String (first %) "/"))) st)))
+                        " cases) because the case writes " cause tail)))))
+    (let [[rt firsts] (mlir-round-trip bundle resdir (:runs env))]
+      (doseq [[m cnt] (sort-by key rt)] (println (str "  MLIR's own round trip, " m " read back: " (str/join ", " (map (fn [[k v]] (str v " " (name k))) (sort-by key cnt))))))
+      (when (seq firsts) (println (str "    first: " (str/join "; " firsts)))))
+    ;; the controls
+    (let [mtext (into {} (map (fn [c] [(:id c) c]) (manifest bundle)))
+          bad (atom 0)]
+      (doseq [c (bc/read-edn controls-path)]
+        (let [res (try (control-outcome bundle resdir producer mtext c) (catch Throwable e [:left (str "internal: " (.getMessage e))]))]
+          ;; a check (`_check/`: :same, :stock-reason without a reference) holds when it passes, a control when it fails
+          (let [check? (.startsWith ^String (:id c) "_check/")]
+            (cond (and (vector? res) self-test? (:expects (mtext (:subject c))))
+                  ;; the stub writes no bytes for a case that expects errors (prep-main): the control runs on the user's record
+                  (println (str (if check? "check " "control ") (:id c) ": skipped in the self-test (its subject expects errors: no stub bytes)"))
+                  (and (vector? res) self-test? (re-find #"^no bytes of mlir-opt" (str (second res))))
+                  ;; L11: the stub's bytes are our writer's, which refuses the subject (print-unsafe-null-operand#0): the user's record's
+                  (println (str (if check? "check " "control ") (:id c) ": skipped in the self-test (our writer refuses its subject: no stub bytes)"))
+                  (vector? res) (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) ": left (" (second res) "): a control that cannot run")))
+                  (= res :holds) (println (str (if check? "check " "control ") (:id c) (if check? ": passes, as it must" ": fails, as it must")))
+                  :else (do (swap! bad inc) (println (str "FAIL: " (if check? "check " "control ") (:id c) (if check? ": does not pass" ": passes"))))))))
+      (when (pos? (long @bad)) (swap! problems conj (str @bad " controls did not behave"))))
+    (if record?
+      (do (r/spit-latin1 out (str (header self-test? (:version env) producer) "[\n" (apply str (map #(str (pr-str %) "\n") rows)) "]\n"))
+          (println (str label ": recorded " (count rows) " rows into " out)))
+      (when-let [old (slurp-opt out)]
+        (let [oldr (into {} (map (fn [[i res why]] [i [res why]]) (binding [*read-eval* false] (read-string (str/replace old #"(?m)^;;.*$" "")))))
+              oldm (into {} (map (fn [[i [res]]] [i res]) oldr))
+              now (into {} (map (fn [[i res]] [i res]) rows))]
+          (doseq [[i res] (sort-by key oldm) :when (and (= res :pass) (not= :pass (now i)) (or (nil? only) (contains? now i)))]
+            (swap! problems conj (str "was :pass, now " (now i) ": " i)))
+          ;; L9: every row as recorded, its result and reason (a stale record is a problem; the self-test's step g2 its control)
+          (doseq [[i res why] rows :let [o (oldr i)] :when (and o (not= o [res why]))]
+            (swap! problems conj (str "differs from the record: " i ": recorded " (pr-str o) ", now " (pr-str [res why]))))
+          (doseq [[i] rows :when (not (contains? oldm i))] (swap! problems conj (str "not recorded: " i))))))
+    (doseq [pr (take 40 @problems)] (println (str "FAIL: " pr)))
+    (if (empty? @problems) (println (str label ": ok")) (do (println (str label ": " (count @problems) " problems")) (System/exit 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the self-test's stub data (never an oracle record)
+
+(defn stock-unknown-custom
+  "The first operation of `forms` that mlir-opt's stock registry lacks (an ODS operation of mlir/test/lib's .td files,
+  bytecode-dialects/*stock*) and that the case's `text` writes in its custom form (its name unquoted, comments aside):
+  Homebrew's mlir-opt rejects such a text (AsmParser: `custom op 'NAME' is unknown`); nil when there is none."
+  [forms ^String text]
+  (let [names (java.util.LinkedHashSet.)
+        code (str/replace text #"//[^\n]*" "")]
+    (letfn [(walk [x] (cond (and (seq? x) (= 'op (first x))) (do (.add names (str (nth x 2))) (doseq [y (drop 3 x)] (walk y)))
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            (map? x) (doseq [y (vals x)] (walk y))
+                            :else nil))]
+      (doseq [f forms] (walk f)))
+    (first (filter (fn [^String n]
+                     (and (bd/registered? n)
+                          (not (binding [bd/*stock* true] (bd/registered? n)))
+                          (re-find (re-pattern (str "(^|[^\"\\w.$-])" (java.util.regex.Pattern/quote n) "(?![\\w.$\"-])")) code)))
+                   names))))
+
+(defn stock-unloaded-op
+  "The first operation of `forms` whose dialect mlir-opt's stock registry does not load (bytecode-dialects/stock-absent-dialects,
+  L9: VCIX, the test dialect), nil when there is none: without --allow-unregistered-dialect Homebrew's mlir-opt rejects its
+  text (AsmParser/Parser.cpp:1541-1553, `operation being parsed with an unregistered dialect`)."
+  [forms]
+  (let [names (java.util.LinkedHashSet.)]
+    (letfn [(walk [x] (cond (and (seq? x) (= 'op (first x))) (do (.add names (str (nth x 2))) (doseq [y (drop 3 x)] (walk y)))
+                            (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                            (map? x) (doseq [y (vals x)] (walk y))
+                            :else nil))]
+      (doseq [f forms] (walk f)))
+    (first (filter (fn [^String n]
+                     (let [i (.indexOf n ".")]
+                       (and (pos? i) (not (binding [bd/*stock* true] (bd/stock-registered-dialect? (subs n 0 i)))))))
+                   names))))
+
+(defn- stub-read-back
+  "The stub's read-back of its own bytes (L11; the runs rd, r5, r0, `mlir-opt FLAGS --mlir-print-op-generic` on the bytecode
+  run's output): our reader's read of them printed as their-read prints ours (generic, the case's parse flags, the stock
+  registry), else our reader's error, exit 1. So a by-design row of the self-test has its evidence as the user's record gives
+  it, by construction (the stub is our own tools). No verifier after the read: a row whose evidence is the verifier's
+  (verify-after-read) has none in the self-test."
+  [^String base ^String mode ^bytes bs flags]
+  (let [unreg (contains? flags "allow-unregistered-dialect")
+        back (try (bc/read-bc bs {:allow-unregistered unreg}) (catch Throwable e {:error (str "internal: " (.getMessage e))}))
+        s (when (and (:forms back) (not (:error back)))
+            (try (binding [asm/*stock* true b/*allow-unregistered-dialect* unreg]
+                   (ap/print-forms (:forms back) (assoc (oc/opts-of flags) :generic? true)))
+                 (catch Throwable _ nil)))
+        f (str base "." mode ".back")]
+    (if s
+      (do (r/spit-latin1 (str f ".out") s) (r/spit-latin1 (str f ".err") "") (r/spit-latin1 (str f ".rc") "0\n"))
+      (do (r/spit-latin1 (str f ".out") "")
+          (r/spit-latin1 (str f ".err") (str "error: " (or (:error back) "SELFTEST: our print fails") "\n"))
+          (r/spit-latin1 (str f ".rc") "1\n")))))
+
+(defn prep-main
+  "prep BUNDLE STUBDATA PRODUCER [--limit N] [--cases FILE] [--shard K/N] [--threads T]: for each case (the first N; those FILE
+  lists, a manifest id a line, as run.sh's --cases), the stub's data: our
+  generic print renamed and wrapped as the synthetic text runs' output (arbace.mlir.oracle's synthetic-rename and
+  wrap-module; exit 1 with a note when the case does not read), and our writer's bytes of the located case at each bytecode
+  run's version with PRODUCER (cNNNNN.bX.mlirbc; cNNNNN.bX.err when our writer fails: the stub exits 1 with it). A case
+  that expects errors (the manifest's expects-errors) is rejected, exit 1, as mlir-opt rejects those its parser or
+  verifier reports: our text reader does not verify, so it reads invalid IR mlir-opt never writes (the first --full
+  self-test: 27 such cases, the types of a value's uses that differ, a hex float out of range, a test op's custom form,
+  ...); the expects-errors cases whose errors are a pass's are judged by the user's record alone. Since L7 also a case that
+  writes an operation of mlir/test/lib in its custom form (stock-unknown-custom): Homebrew's mlir-opt has no such op and
+  rejects the text (the second --full self-test after mlir2-1208 89a108b3f: five cases newly read, transform.test.fuse_consumer
+  and fuse_consumer_using_slice, their native properties written under the stock registry as no mlir-opt writes them). Since
+  L9 also a case without --allow-unregistered-dialect that writes an operation of a dialect the stock registry does not load
+  (stock-unloaded-op: VCIX's), as Homebrew's mlir-opt rejects it."
+  [[bundle stub producer & more]]
+  (let [opt (fn [k] (second (drop-while #(not= k %) more)))
+        limit (Long/parseLong (or (opt "--limit") "0"))
+        [k n] (if-let [s (opt "--shard")] (mapv #(Long/parseLong %) (str/split s #"/")) [0 1])
+        threads (Long/parseLong (or (opt "--threads") "4"))
+        m (manifest bundle)
+        m (if-let [f (opt "--cases")] (let [want (set (str/split-lines (r/slurp-latin1 f)))] (filterv #(want (:id %)) m)) m)
+        cs (shard-of (if (pos? limit) (subvec m 0 (min limit (count m))) m) k n)
+        none (fn [^String base ^String why & [^String error]]
+               (doseq [md ["g" "c"]]
+                 (r/spit-latin1 (str base "." md ".out") "")
+                 (r/spit-latin1 (str base "." md ".err") (str "SELFTEST: no synthetic output (" why ")\nerror: " (or error "selftest") "\n"))
+                 (r/spit-latin1 (str base "." md ".rc") "1\n"))
+               0)
+        counts (pmap-in-order
+                (fn [c]
+                  (let [base (str stub "/" (base-of (:case c)))
+                        text (r/slurp-latin1 (str bundle "/" (:case c)))
+                        rd (try (r/read-section text) (catch Throwable _ nil))
+                        fs (when (:forms rd) (case-forms bundle c))
+                        ours (when (:loc fs) (try (p/section-text (:forms rd)) (catch Throwable _ nil)))]
+                    (cond
+                      (and ours (:expects c))
+                      (do (none base "the stub rejects a case that expects errors, as mlir-opt rejects those its parser or verifier reports") 1)
+                      (and ours (stock-unknown-custom (:forms rd) text))
+                      (let [op (stock-unknown-custom (:forms rd) text)]
+                        ;; AsmParser's words (Parser.cpp:2164), as mlir-opt gives them (L8: the judge's reason reads them)
+                        (none base (str "the stub rejects a case with " op "'s custom form, which the stock registry lacks")
+                              (str "custom op '" op "' is unknown"))
+                        3)
+                      (and ours (not (contains? (:flags c) "allow-unregistered-dialect")) (stock-unloaded-op (:forms rd)))
+                      (let [op (stock-unloaded-op (:forms rd))]
+                        ;; L9: the parser's words (Parser.cpp:1541-1553), as mlir-opt gives them for VCIX's cases
+                        (none base (str "the stub rejects a case with " op ", whose dialect the stock registry does not load")
+                              "operation being parsed with an unregistered dialect. If this is intended, please use -allow-unregistered-dialect with the MLIR tool used")
+                        4)
+                      ours
+                      (let [s (o/wrap-module ours (o/synthetic-rename ours))]
+                        (doseq [md ["g" "c"]] (r/spit-latin1 (str base "." md ".out") s) (r/spit-latin1 (str base "." md ".err") "") (r/spit-latin1 (str base "." md ".rc") "0\n"))
+                        (binding [bd/*stock* true]
+                          (doseq [{:keys [mode version]} modes]
+                            (let [w (write-ours (:loc fs) version producer)]
+                              (if (:bytes w)
+                                (do (bc/spit-bytes (str base "." mode ".mlirbc") (:bytes w))
+                                    (stub-read-back base mode (:bytes w) (:flags c)))
+                                (r/spit-latin1 (str base "." mode ".err") (str "error: SELFTEST: " (:error w) "\n"))))))
+                        2)
+                      :else
+                      (none base (cond (:refused fs) (str "our forms are refused: " (:refused fs))
+                                       (:loc fs) "our print fails"
+                                       :else "this section does not read yet")))))
+                cs threads)]
+    (println (str "oracle selftest --bytecode (SELF-TEST stub data): shard " k "/" n ": " (count cs) " cases, " (count (filter pos? counts)) " read, "
+                  (count (filter #{1} counts)) " of them rejected (they expect errors), " (count (filter #{3} counts))
+                  " rejected (a test op's custom form, which the stock registry lacks), " (count (filter #{4} counts))
+                  " rejected (a dialect the stock registry does not load), " (count (filter #{2} counts)) " with our writer's bytes at "
+                  (str/join ", " (map #(or (some->> (:version %) (str "version ")) "the default") modes))))))
+
+(defn -main [& args]
+  (let [[verb & more] args]
+    (case verb
+      "prep" (prep-main more)
+      "rows" (rows-main more)
+      "judge" (judge-main more)
+      (do (println "arbace.mlir.oracle-bytecode prep BUNDLE STUBDATA PRODUCER [--limit N] [--cases FILE] [--shard K/N] [--threads T] | rows BUNDLE RESULTS OUT [--shard K/N] [--threads T] | judge BUNDLE RESULTS CLASSES CONTROLS OUT ROWS... [--self-test] [--record]")
+          (System/exit 2)))))

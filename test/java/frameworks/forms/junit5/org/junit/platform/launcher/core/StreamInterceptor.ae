@@ -1,0 +1,113 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/core/StreamInterceptor.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.core)
+
+(import '(java.io ByteArrayOutputStream PrintStream)
+        '(java.util ArrayDeque Deque Optional)
+        '(java.util.concurrent ConcurrentLinkedDeque)
+        '(java.util.function Consumer Supplier))
+
+(defclass StreamInterceptor
+  :extends PrintStream
+
+  (field ^:private ^:final ^{:tag (Deque RewindableByteArrayOutputStream)} mostRecentOutputs
+    (^:diamond ConcurrentLinkedDeque.))
+
+  (field ^:private ^:final ^PrintStream originalStream)
+
+  (field ^:private ^:final ^{:tag (Consumer PrintStream)} unregisterAction)
+
+  (field ^:private ^:final ^int maxNumberOfBytesPerThread)
+
+  (field ^:private ^:final ^{:tag (ThreadLocal RewindableByteArrayOutputStream)} output
+    (ThreadLocal/withInitial
+      (method-ref Supplier ^RewindableByteArrayOutputStream [] RewindableByteArrayOutputStream/new)))
+
+  (method ^:static registerStdout ^{:tag (Optional StreamInterceptor)} [^int maxNumberOfBytesPerThread]
+    (StreamInterceptor/register System/out
+                                (method-ref Consumer [PrintStream] System/setOut)
+                                maxNumberOfBytesPerThread))
+
+  (method ^:static registerStderr ^{:tag (Optional StreamInterceptor)} [^int maxNumberOfBytesPerThread]
+    (StreamInterceptor/register System/err
+                                (method-ref Consumer [PrintStream] System/setErr)
+                                maxNumberOfBytesPerThread))
+
+  (method ^:static register ^{:tag (Optional StreamInterceptor)} [^PrintStream originalStream
+                                                                  ^{:tag (Consumer PrintStream)} streamSetter
+                                                                  ^int maxNumberOfBytesPerThread]
+    (if (instance? StreamInterceptor originalStream)
+        (Optional/empty)
+        (let [interceptor (StreamInterceptor. originalStream streamSetter maxNumberOfBytesPerThread)]
+          (.accept streamSetter interceptor)
+          (Optional/of interceptor))))
+
+  (constructor ^:private [this ^PrintStream originalStream
+                          ^{:tag (Consumer PrintStream)} unregisterAction
+                          ^int maxNumberOfBytesPerThread]
+    (super. originalStream)
+    (set! (.-originalStream this) originalStream)
+    (set! (.-unregisterAction this) unregisterAction)
+    (set! (.-maxNumberOfBytesPerThread this) maxNumberOfBytesPerThread))
+
+  (method capture ^void [this]
+    (let [out (cast RewindableByteArrayOutputStream (.get output))]
+      (.mark out)
+      (.pushToTop this out)))
+
+  (method consume ^String [this]
+    (let [out (cast RewindableByteArrayOutputStream (.get output))
+          result (.rewind out)]
+      (when-not (.isMarked out) (.remove mostRecentOutputs out))
+      result))
+
+  (method unregister ^void [this]
+    (.accept unregisterAction originalStream))
+
+  (method ^:public write ^void [this ^int b]
+    (let [out (.getOutput this)]
+      (when (and (some? out) (< (.size out) maxNumberOfBytesPerThread))
+        (.pushToTop this out)
+        (.write out b))
+      (.write super b)))
+
+  (method ^:public write ^void [this ^byte/1 b]
+    (.write this b 0 (alength b)))
+
+  (method ^:public write ^void [this ^byte/1 buf ^int off ^int len]
+    (let [out (.getOutput this)]
+      (when (some? out)
+        (let [actualLength (^[int int] Math/max 0
+                                                (Math/min
+                                                  len
+                                                  (unchecked-subtract-int
+                                                    maxNumberOfBytesPerThread
+                                                    (.size out))))]
+          (when (> actualLength 0) (.pushToTop this out) (.write out buf off actualLength))))
+      (.write super buf off len)))
+
+  (method ^:private pushToTop ^void [this ^RewindableByteArrayOutputStream out]
+    (when-not (.equals out (.peek mostRecentOutputs))
+      (.remove mostRecentOutputs out)
+      (.push mostRecentOutputs out)))
+
+  (method ^:private getOutput ^RewindableByteArrayOutputStream [this]
+    (let [out (cast RewindableByteArrayOutputStream (.get output))]
+      (if (.isMarked out) out (cast RewindableByteArrayOutputStream (.peek mostRecentOutputs)))))
+
+  (defclass ^:static RewindableByteArrayOutputStream
+    :extends ByteArrayOutputStream
+
+    (field ^:private ^:final ^{:tag (Deque Integer)} markedPositions (^:diamond ArrayDeque.))
+
+    (method isMarked ^boolean [this] (not (.isEmpty markedPositions)))
+
+    (method mark ^void [this] (.addFirst markedPositions (.-count this)))
+
+    (method rewind ^String [this]
+      (let [position (cast Integer (.pollFirst markedPositions))]
+        (if (or (nil? position) (== position (.-count this)))
+            ""
+            (let [length (unchecked-subtract-int (.-count this) position)]
+              (set! (.-count this) (unchecked-subtract-int (.-count this) length))
+              (String. (.-buf this) position length)))))))

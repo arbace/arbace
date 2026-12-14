@@ -1,0 +1,784 @@
+;; jrt: Class objects, the class registry, class initialization (J2G-SPEC §5.11, §6.2).
+(in-ns 'go.arbace.jrt)
+
+(go/file "class.go"
+  :imports [[reflect "reflect"] [runtime "runtime"] [strings "strings"] [sync "sync"]
+            [atomic "sync/atomic"]])
+
+;; ---------------------------------------------------------------------------------------
+;; ClassInfo: what j2g's j2g_classes.go registers per class (§5.11)
+
+(go/type Kind "Kind is the kind of a class (ClassInfo.Kind).\n" uint8)
+
+(go/const
+  [^{:tag Kind :val 0} KindClass iota]
+  [^{:val 1} KindInterface]
+  [^{:val 2} KindEnum]
+  [^{:val 3} KindRecord]
+  [^{:val 4} KindAnnotation]
+  [^{:val 5} KindArray]
+  [^{:val 6} KindPrimitive])
+
+(go/const
+  [^{:tag int32 :val 1} AccPublic 0x0001]
+  [^{:tag int32 :val 2} AccPrivate 0x0002]
+  [^{:tag int32 :val 4} AccProtected 0x0004]
+  [^{:tag int32 :val 8} AccStatic 0x0008]
+  [^{:tag int32 :val 16} AccFinal 0x0010]
+  [^{:tag int32 :val 32} AccSynchronized 0x0020]
+  [^{:tag int32 :val 64} AccVolatile 0x0040]
+  [^{:tag int32 :val 64} AccBridge 0x0040]
+  [^{:tag int32 :val 128} AccTransient 0x0080]
+  [^{:tag int32 :val 128} AccVarargs 0x0080]
+  [^{:tag int32 :val 256} AccNative 0x0100]
+  [^{:tag int32 :val 512} AccInterface 0x0200]
+  [^{:tag int32 :val 1024} AccAbstract 0x0400]
+  [^{:tag int32 :val 4096} AccSynthetic 0x1000]
+  [^{:tag int32 :val 8192} AccAnnotation 0x2000]
+  [^{:tag int32 :val 16384} AccEnum 0x4000])
+
+(go/type ClassInfo
+  "ClassInfo describes a class of the closed world (J2G-SPEC §5.11). j2g's j2g_classes.go
+registers one per class with Define at Go package initialization, giving Name, Modifiers,
+Kind, Super, Interfaces, Declaring, Simple and Go; the fields holding functions and member
+tables (IsInstance, Init, Enum, FromFn, SerialNew, Alloc, Fields, Methods, Ctors) may refer to class variables
+of their own package and are therefore set in an init function, through Info (Go rejects
+initialization cycles that Java's classes have). Reflection's use of the member tables is
+phase 2's (JRT-NOTES.md).\n"
+  (struct
+    ^{:tag string :doc "the binary name, \"arbace.lang.PersistentVector$Node\"\n"} Name
+    ^{:tag int32 :doc "java.lang.reflect.Modifier bits\n"} Modifiers
+    ^Kind Kind
+    ^{:tag (* Class) :doc "the superclass; nil for Object, interfaces, primitive types\n"} Super
+    ^{:tag (slice (* Class)) :doc "the direct superinterfaces, in declaration order\n"} Interfaces
+    ^{:tag (* Class) :doc "the enclosing class of a member class\n"} Declaring
+    ^{:tag string :doc "the simple name, when it is not the binary name's last part\n"} Simple
+    ^{:tag string :doc "the Go type's qualified name, \"arbace/lang.PersistentVector_Node\",
+for stack traces (JRT-NOTES.md, \"Stack traces\")\n"} Go
+    ^{:tag string :doc "the source file a compiled namespace's class was compiled from, \"walk.ae\",
+its frames' file in stack traces (standalone S6), or empty\n"} Source
+    ^{:tag bool :doc "the class is sealed (Class.isSealed; JBS54 (a)): j2g's for a translated class its forms declare sealed,
+or an enum with a constant's class body (JLS 8.9), set in the init function; the interpreter's for a class made at run
+time (CFGo.setPermitted)\n"} Sealed
+    ^{:tag (slice (* Class)) :doc "a sealed class's permitted subclasses of the closed world, in the order of javac's
+PermittedSubclasses attribute (JBS54 (a)), set in the init function\n"} Permits
+    ^{:tag (slice string) :doc "a sealed class made at run time: its permitted subclasses by binary name, in the same
+order (the interpreter's, CFGo.setPermitted), resolved by ForName at each Class.getPermittedSubclasses, a name with no
+class left out (as the JVM resolves the attribute's names then, leaving out one it cannot load)\n"} PermitNames
+    ^{:tag (slice FieldInfo)} Fields
+    ^{:tag (slice MethodInfo)} Methods
+    ^{:tag (slice CtorInfo)} Ctors
+    ^{:tag (* MemberTable) :doc "the member table as data, decoded into Fields, Methods and Ctors at their first use (EnsureMembers)\n"} Table
+    ^{:tag (func [any] [bool]) :doc "C_InstanceOf\n"} IsInstance
+    ^{:tag (func []) :doc "C_Init, for Class.forName(name, true, ...)\n"} Init
+    ^{:tag (func [] [(* RefArray)]) :doc "the enum constants in order\n"} Enum
+    ^{:tag (func [any] [any]) :doc "for a functional interface: wraps an IFn into its adapter\n"} FromFn
+    ^{:tag (func [] [any]) :doc "the object made for deserialization (jdk.internal.jrt.SerialAlloc; serial.ae,
+JCS167): nil when the class's objects cannot be (ReflectionFactory.newConstructorForSerialization's null)\n"} SerialNew
+    ^{:tag (func [] [any]) :doc "the object Unsafe.allocateInstance makes (G4's A35; unsafe.ae): the class's zero struct, no constructor run
+(C_Alloc, written by j2g for each instantiated concrete class when the program reaches sun.misc.Unsafe.allocateInstance); nil
+when the class has none\n"} Alloc
+    ^{:tag int64 :doc "the default serialVersionUID computed from the class's declaration (JCS168, arbace.classes.suid:
+j2g's for a translated class with J2G_DEFAULT_SUID=1, the Java forms' host's for an interpreted one), when HasSerialUID\n"} SerialUID
+    ^{:tag bool :doc "SerialUID is set (jdk.internal.jrt.SerialAlloc.defaultSUID; ObjectStreamClass.computeDefaultSUID asks it first)\n"} HasSerialUID
+    ^{:tag string :doc "the RUNTIME-visible declaration annotations, as data (annotation.ae; F14)\n"} Annots
+    ^{:tag (func [] [any]) :doc "for an annotation type j2g translated: a new object of its Go type (annotation.ae)\n"} AnnNew
+    ^{:tag any :doc "a class made at run time's DynClass (arbace/lang's j2g_dyn.go): kept by the class, no table of them
+(java-design-1123: a class a loader defined goes with its loader)\n"} Dyn
+    ^{:tag (* sync/Map) :doc "the class's decoded data by key (annotations, attributes, generic repositories: classCaches),
+kept by the class rather than in tables of every class (java-design-1123)\n"} caches))
+
+(go/type FieldInfo
+  "FieldInfo is one field of a member table (§5.11); Get and Set box and unbox as
+Field.get/set do.\n"
+  (struct ^string Name ^{:tag (* Class)} Type ^int32 Modifiers
+          ^{:tag (func [any] [any])} Get ^{:tag (func [any any])} Set))
+
+(go/type MethodInfo
+  "MethodInfo is one method of a member table (§5.11): Invoke calls it (virtually for an
+instance method) with boxed arguments and returns its boxed result (nil for void).\n"
+  (struct ^string Name ^{:tag (slice (* Class))} Params ^{:tag (* Class)} Return ^int32 Modifiers
+          ^{:tag (atomic/Pointer String) :doc "the interned name, made by Method.getName's first call (S6: compiled code's reflection asks it often, from many threads)\n"} interned
+          ^{:tag (func [any (slice any)] [any])} Invoke
+          ^{:tag (func [int32 any (slice any)] [any]) :doc "when not nil, the member table's dispatch function Invoke calls
+with Index (decodeMembers): the interpreter's typed calls call it directly (java-speed-1129)\n"} Disp
+          ^int32 Index
+          ^{:tag TInvoke :doc "when not nil, the member table's typed invoker, called with Index: the method's arguments
+by their kinds, its result in the slot of TRet's kind (java-speed2-1129; typedMember)\n"} TDisp
+          ^{:tag byte :doc "the kind of TDisp's result: J (Z B C S I J), D (F D) or L (a reference, or void)\n"} TRet))
+
+(go/type TInvoke
+  "TInvoke is a member table's typed invoker (java-speed2-1129, j2g's C_tinvoke; jrt's hand-written tables'
+literals): method i of the table on this, its argument k the long jk (Z B C S I J), the double dk (F D) or
+the object ak by its parameter's type; its result in the slot of its kind (MethodInfo.TRet), the others
+zero. Only the methods typedMember admits have a case.\n"
+  (func [int32 any int64 int64 int64 float64 float64 float64 any any any] [int64 float64 any]))
+
+(go/func typedMember
+  "typedMember: whether a method of parameters ps and result r has a case in its table's typed invoker
+(java-speed2-1129): at most three parameters, and a primitive parameter or a primitive result; as j2g's
+arbace.j2g.out/typed-member? and test/jrt/tables.ae's typed-member? decide it.\n"
+  ^bool [^{:tag (slice (* Class))} ps ^{:tag (* Class)} r]
+  (when (> (len ps) 3)
+    (return false))
+  (when (and (.IsPrimitive__Z r) (!= r Prim_void))
+    (return true))
+  (range [_ p ps]
+    (when (.IsPrimitive__Z p)
+      (return true)))
+  false)
+
+(go/func typedRet
+  "typedRet: the kind of a typed invoker's result for result class r (MethodInfo.TRet).\n"
+  ^byte [^{:tag (* Class)} r]
+  (switch (.-desc r)
+    (case [\Z \B \C \S \I \J] (return \J))
+    (case [\F \D] (return \D)))
+  \L)
+
+(go/type CtorInfo "CtorInfo is one constructor of a member table (§5.11).\n"
+  (struct ^{:tag (slice (* Class))} Params ^int32 Modifiers ^{:tag (func [(slice any)] [any])} New))
+
+;; ---------------------------------------------------------------------------------------
+;; Class
+
+(go/type Class
+  "Class is java.lang.Class (final: *Class). Classes are created by Define (the closed world),
+by ArrayClass (array classes, on demand) and for the primitive types (Prim_int ...).\n"
+  (struct Object
+          ^{:tag (* ClassInfo)} info
+          ^{:tag (* String)} name
+          ^{:tag (* Class)} comp
+          ^byte desc
+          ^{:tag (atomic/Pointer Class)} array
+          ^{:tag ClassLoader_I :doc "the loader that defined the class from bytes (defineclass.ae; definingLoaders before java-design-1123)\n"} loader
+          ^{:tag bool :doc "the class was defined from bytes by loader (nil: the boot loader)\n"} loaderDefined))
+
+(go/var ^{:tag sync/RWMutex} registryMu)
+(go/var ^{:tag (map string (* Class))} registry (make (map string (* Class))))
+
+(go/func Define
+  "Define registers a class of the closed world under its binary name and returns its Class
+object. A second class of the same name is an error.\n"
+  ^{:tag (* Class)} [^{:tag (* ClassInfo)} info]
+  (let [c (addr (lit Class :info info))]
+    (presetClassHash c (.-Name info))
+    (.Lock registryMu)
+    (when (!= (aget registry (.-Name info)) nil)
+      (.Unlock registryMu)
+      (panic (+ "jrt.Define: two classes named " (.-Name info))))
+    (aset registry (.-Name info) c)
+    ;; a compiled namespace's class, which a class made at run time may replace by name (its
+    ;; fn class: SA141), stays known to stack traces by its Go name
+    (when (!= (.-Source info) "")
+      (aset compiledByGo (.-Go info) c))
+    (.Unlock registryMu)
+    c))
+
+(go/type CodeDecl
+  "CodeDecl declares a compiled fn's code class (standalone S6, SA159): j2g writes a compiled
+package's as one table of static data, which DefineCode registers (a class of Object, its
+modifiers, names and source file) at the package's variable initialization, and LinkCode
+completes (its declaring class and interfaces, which may be classes the table defines later or
+other classes of the package) at its init.\n"
+  (struct ^{:tag (* (* Class))} Out ^string Name ^int32 Modifiers ^string Simple ^string Go
+          ^string Source ^{:tag (* (* Class))} Declaring ^{:tag (slice (* (* Class)))} Interfaces))
+
+(go/func DefineCode "DefineCode defines the classes of ds (CodeDecl); its result is not used.\n"
+  ^bool [^{:tag (slice CodeDecl)} ds]
+  (range [i _ ds]
+    (let [d (addr (aget ds i))]
+      (set! (deref (.-Out d))
+            (Define (addr (lit ClassInfo :Name (.-Name d) :Modifiers (.-Modifiers d) :Kind KindClass
+                               :Super Object_class :Simple (.-Simple d) :Go (.-Go d) :Source (.-Source d)))))))
+  true)
+
+(go/func LinkCode "LinkCode sets the declaring classes and the interfaces of ds's classes.\n"
+  [^{:tag (slice CodeDecl)} ds]
+  (range [i _ ds]
+    (let [d (addr (aget ds i))
+          info (.-info (deref (.-Out d)))
+          is (make (slice (* Class)) (len (.-Interfaces d)))]
+      (when (!= (.-Declaring d) nil)
+        (set! (.-Declaring info) (deref (.-Declaring d))))
+      (range [j p (.-Interfaces d)]
+        (aset is j (deref p)))
+      (set! (.-Interfaces info) is))))
+
+(go/var ^{:tag (map string (* Class))
+          :doc "compiledByGo: the compiled namespaces' classes by their Go names (under registryMu).\n"}
+  compiledByGo (make (map string (* Class))))
+
+(go/method Info "Info returns the class's ClassInfo (for attaching member tables at init).\n"
+  ^{:tag (* ClassInfo)} [^{:tag (* Class)} c]
+  (.-info c))
+
+(go/func ForName
+  "ForName looks a class up by its binary name, or an array class by its JVM name
+(\"[I\", \"[Ljava.lang.String;\"), as Class.forName names them; nil when the closed world has
+no such class (V9).\n"
+  ^{:tag (* Class)} [^string name]
+  (when (strings/HasPrefix name "[")
+    (let [(values c rest) (parseArrayName name)]
+      (when (or (== c nil) (!= rest ""))
+        (return nil))
+      (return c)))
+  (.RLock registryMu)
+  (let [c (aget registry name)]
+    (when (== c nil)
+      ;; a class a loader other than the built-in ones defined from bytes, the latest of that name: held weakly
+      ;; (dyn.ae's weakRegistry, java-design-1123)
+      (let [(values w ok) (aget weakRegistry name)]
+        (when ok (set! c (.Value w)))))
+    (.RUnlock registryMu)
+    c))
+
+(go/var ^{:tag sync/Mutex :doc "classCachesMu: the making of a ClassInfo's caches\n"} classCachesMu)
+
+(go/func classCaches
+  "classCaches is info's decoded data by key (annotation.ae, classdata.ae), made at its first use.\n"
+  ^{:tag (* sync/Map)} [^{:tag (* ClassInfo)} info]
+  (.Lock classCachesMu)
+  (defer (.Unlock classCachesMu))
+  (when (== (.-caches info) nil)
+    (set! (.-caches info) (addr (lit sync/Map))))
+  (.-caches info))
+
+(go/func parseArrayName [^string s] :results [^{:tag (* Class)} c ^string rest]
+  (when (== (len s) 0)
+    (return nil ""))
+  (switch (aget s 0)
+    (case [\[]
+      (let [(values e r) (parseArrayName (subslice s 1))]
+        (when (== e nil)
+          (return nil ""))
+        (return (.ArrayClass e) r)))
+    (case [\L]
+      ;; the element class by ForName's lookup: the registry, then a class a loader defined from bytes (weakRegistry;
+      ;; "[Lp.C;" of a class file's class, ObjectInputStream.resolveClass's Class.forName: JV4)
+      (let [i (strings/IndexByte s \;)]
+        (when (< i 0)
+          (return nil ""))
+        (return (ForName (subslice s 1 i)) (subslice s (+ i 1)))))
+    (default
+      (range [_ p primitives]
+        (when (and (== (.-desc p) (aget s 0)) (!= (.-desc p) \V))
+          (return p (subslice s 1))))
+      (return nil ""))))
+
+;; the primitive types
+
+(go/func defPrim ^{:tag (* Class)} [^string name ^byte desc]
+  (let [c (addr (lit Class
+                     :info (addr (lit ClassInfo :Name name :Kind KindPrimitive
+                                      :Modifiers (bit-or AccPublic AccFinal AccAbstract)))
+                     :desc desc))]
+    (presetClassHash c name)
+    c))
+
+(go/var
+  [^{:doc "Prim_boolean ... Prim_void are the primitive types' classes (Integer.TYPE ...).\n"}
+   Prim_boolean (defPrim "boolean" \Z)]
+  [Prim_byte (defPrim "byte" \B)]
+  [Prim_char (defPrim "char" \C)]
+  [Prim_short (defPrim "short" \S)]
+  [Prim_int (defPrim "int" \I)]
+  [Prim_long (defPrim "long" \J)]
+  [Prim_float (defPrim "float" \F)]
+  [Prim_double (defPrim "double" \D)]
+  [Prim_void (defPrim "void" \V)])
+
+(go/var ^{:tag (slice (* Class))} primitives
+  (lit (slice (* Class)) Prim_boolean Prim_byte Prim_char Prim_short Prim_int Prim_long
+       Prim_float Prim_double Prim_void))
+
+(go/func Class_GetPrimitiveClass_String__Class
+  "Class_GetPrimitiveClass_String__Class is Class.getPrimitiveClass (package-private).\n"
+  ^{:tag (* Class)} [^{:tag (* String)} name]
+  (let [n (.String (NN name))]
+    (range [_ p primitives]
+      (when (== (.-Name (.-info p)) n)
+        (return p)))
+    nil))
+
+;; the classes of the object model's own types
+
+(go/var Object_class
+  (Define (addr (lit ClassInfo :Name "java.lang.Object" :Kind KindClass :Modifiers AccPublic
+                     :Go "arbace/jrt.Object"))))
+
+(go/var Class_class
+  (Define (addr (lit ClassInfo :Name "java.lang.Class" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Serializable_class GenericDeclaration_class Type_class AnnotatedElement_class)
+                     :Go "arbace/jrt.Class"))))
+
+;; array classes (§5.9)
+
+(go/method ArrayClass
+  "ArrayClass returns the class of arrays of c (\"[I\", \"[Ljava.lang.String;\"), created on
+first use and then shared.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c]
+  (let [a (.Load (.-array c))]
+    (when (!= a nil)
+      (return a))
+    (let [name ""]
+      (cond
+        (== (.-Kind (.-info c)) KindArray) (set! name (+ "[" (.-Name (.-info c))))
+        (== (.-Kind (.-info c)) KindPrimitive) (set! name (+ "[" (conv string (conv rune (.-desc c)))))
+        :else (set! name (+ "[L" (.-Name (.-info c)) ";")))
+      (let [mods (bit-or (bit-and (.GetModifiers__I c) (bit-or AccPublic AccPrivate AccProtected))
+                         AccAbstract AccFinal)
+            n (addr (lit Class
+                         :info (addr (lit ClassInfo :Name name :Kind KindArray :Modifiers mods
+                                          :Super Object_class
+                                          :Interfaces (lit (slice (* Class)) Cloneable_class Serializable_class)))
+                         :comp c))]
+        (presetClassHash n name)
+        (when (.CompareAndSwap (.-array c) nil n)
+          (return n))
+        (.Load (.-array c))))))
+
+;; ---------------------------------------------------------------------------------------
+;; Class's Java methods
+
+(go/method Ref ^any [^{:tag (* Class)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Class)} t] Class_class)
+(go/method Clone__O ^any [^{:tag (* Class)} t] (panic (CloneNotSupported t)))
+(go/method Is_Serializable [^{:tag (* Class)} t])
+
+(go/method GoName "GoName is the binary name as a Go string.\n"
+  ^string [^{:tag (* Class)} c]
+  (.-Name (.-info c)))
+
+(go/method GetName__String "GetName__String is Class.getName (one String object per class).\n"
+  ^{:tag (* String)} [^{:tag (* Class)} c]
+  (when (== (.-name c) nil)
+    (set! (.-name c) (Intern (.-Name (.-info c)))))
+  (.-name c))
+
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* Class)} c]
+  (cond
+    (.IsPrimitive__Z c) (return (.GetName__String c))
+    (.IsInterface__Z c) (return (Str (+ "interface " (.-Name (.-info c)))))
+    :else (return (Str (+ "class " (.-Name (.-info c)))))))
+
+
+(go/method IsArray__Z ^bool [^{:tag (* Class)} c] (== (.-Kind (.-info c)) KindArray))
+(go/method IsPrimitive__Z ^bool [^{:tag (* Class)} c] (== (.-Kind (.-info c)) KindPrimitive))
+(go/method IsInterface__Z ^bool [^{:tag (* Class)} c]
+  (or (== (.-Kind (.-info c)) KindInterface) (== (.-Kind (.-info c)) KindAnnotation)))
+(go/method IsEnum__Z ^bool [^{:tag (* Class)} c] (== (.-Kind (.-info c)) KindEnum))
+(go/method IsRecord__Z ^bool [^{:tag (* Class)} c] (== (.-Kind (.-info c)) KindRecord))
+(go/method IsAnnotation__Z ^bool [^{:tag (* Class)} c] (== (.-Kind (.-info c)) KindAnnotation))
+(go/method GetModifiers__I
+  "GetModifiers__I is Class.getModifiers: a nested class's InnerClasses flags (F25: the recorded K
+record; classdata.ae), else ClassInfo.Modifiers.\n"
+  ^int32 [^{:tag (* Class)} c]
+  (let [(values fl ok) (.innerFlagsOf c)]
+    (when ok (return (bit-and fl 0x761f))))
+  (.-Modifiers (.-info c)))
+(go/method GetComponentType__Class ^{:tag (* Class)} [^{:tag (* Class)} c] (.-comp c))
+(go/method GetSuperclass__Class ^{:tag (* Class)} [^{:tag (* Class)} c] (.-Super (.-info c)))
+(go/method DesiredAssertionStatus__Z
+  "DesiredAssertionStatus__Z is the assertion status the class's loader gives it when the loader has settings
+(ClassLoader.setClassAssertionStatus ..., classloader.ae; java-design-1122), else false: no class runs with assertions
+enabled (-ea) yet.\n"
+  ^bool [^{:tag (* Class)} c]
+  (let [l (.GetClassLoader__ClassLoader c)]
+    (when (== l nil)
+      (return false))
+    (let [(values st ok) (loaderDesiredAssertionStatus (.Self_ClassLoader l) (.String (.GetName__String c)))]
+      (and ok st))))
+
+(go/method GetInterfaces__Class1 ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [is (.-Interfaces (.-info c))
+        a (NewRefArray Class_class (conv int32 (len is)))]
+    (range [i x is]
+      (aset (.-A a) i x))
+    a))
+
+(go/method IsInstance_O__Z "IsInstance_O__Z is Class.isInstance.\n"
+  ^bool [^{:tag (* Class)} c ^any x]
+  (when (== x nil)
+    (return false))
+  (when (!= (.-IsInstance (.-info c)) nil)
+    (return ((.-IsInstance (.-info c)) x)))
+  (.IsAssignableFrom_Class__Z c (GetClass x)))
+
+(go/method Cast_O__O "Cast_O__O is Class.cast.\n"
+  ^any [^{:tag (* Class)} c ^any x]
+  (when (and (!= x nil) (not (.IsInstance_O__Z c x)))
+    (panic (ClassCastException_New_String
+             (Str (+ "Cannot cast " (.GoName (GetClass x)) " to " (.-Name (.-info c)))))))
+  x)
+
+(go/method IsAssignableFrom_Class__Z "IsAssignableFrom_Class__Z is Class.isAssignableFrom.\n"
+  ^bool [^{:tag (* Class)} c ^{:tag (* Class)} o]
+  (.assignableFrom c (NN o)))
+
+(go/method assignableFrom ^bool [^{:tag (* Class)} c ^{:tag (* Class)} o]
+  (cond
+    (== c o) (return true)
+    (or (.IsPrimitive__Z c) (.IsPrimitive__Z o)) (return false)
+    (== c Object_class) (return true)
+    (.IsArray__Z o)
+    (do
+      (when (.IsArray__Z c)
+        (let [cc (.-comp c)
+              oc (.-comp o)]
+          (when (or (.IsPrimitive__Z cc) (.IsPrimitive__Z oc))
+            (return (== cc oc)))
+          (return (.assignableFrom cc oc))))
+      (return (or (== c Cloneable_class) (== c Serializable_class))))
+    (.IsArray__Z c) (return false))
+  (.inherits o c))
+
+(go/method inherits "inherits: whether c is o or one of its supertypes (o not an array).\n"
+  ^bool [^{:tag (* Class)} o ^{:tag (* Class)} c]
+  (for [s o] (!= s nil) (set! s (.-Super (.-info s)))
+    (when (== s c)
+      (return true))
+    (range [_ i (.-Interfaces (.-info s))]
+      (when (.inherits i c)
+        (return true))))
+  false)
+
+(go/func Class_ForName_String__Class
+  "Class_ForName_String__Class is Class.forName(String): the class, initialized, or
+ClassNotFoundException (V9: the closed world's classes only).\n"
+  ^{:tag (* Class)} [^{:tag (* String)} name]
+  (let [c (ForName (.String (NN name)))]
+    (when (or (== c nil) (.IsPrimitive__Z c))
+      (panic (ClassNotFoundException_New_String name)))
+    (when (!= (.-Init (.-info c)) nil)
+      ((.-Init (.-info c))))
+    c))
+
+;; ---------------------------------------------------------------------------------------
+;; Class initialization (§6.2): JVMS 5.5's procedure
+
+(go/type ClassInit
+  "ClassInit is the initialization state of a class with non-trivial initialization
+(C_init); C_Init is (when (not (.Done C_init)) (.Run C_init C_clinit)).\n"
+  (struct ^{:tag atomic/Uint32} state
+          ^{:tag sync/Mutex} mu
+          ^{:tag (* sync/Cond)} cond
+          ^uint64 owner
+          ^Throwable_I err))
+
+(go/const
+  [^{:tag uint32 :val 0} initNone iota]
+  [^{:val 1} initRunning]
+  [^{:val 2} initDone]
+  [^{:val 3} initFailed])
+
+(go/method Done "Done reports whether the class is initialized: one atomic load.\n"
+  ^bool [^{:tag (* ClassInit)} c]
+  (== (.Load (.-state c)) initDone))
+
+(go/method Run
+  "Run initializes the class with clinit, its static initializer, as JVMS 5.5 says: done →
+return; in progress by the current thread → return (the class is seen half-initialized); in
+progress by another thread → wait for it; failed before → NoClassDefFoundError; otherwise run
+clinit, and on an exception mark the class failed and throw ExceptionInInitializerError
+wrapping it (the exception itself if it is an Error).\n"
+  [^{:tag (* ClassInit)} c ^{:tag (func [])} clinit]
+  (let [me (currentThreadID)]
+    (.Lock (.-mu c))
+    (while true
+      (switch (.Load (.-state c))
+        (case [initDone]
+          (.Unlock (.-mu c))
+          (return))
+        (case [initFailed]
+          (let [e (.-err c)]
+            (.Unlock (.-mu c))
+            (let [ncdfe (NoClassDefFoundError_New_String
+                          (Str (+ "Could not initialize class " (clinitClassName clinit))))]
+              (.InitCause_Throwable__Throwable ncdfe e)
+              (panic ncdfe))))
+        (case [initRunning]
+          (when (== (.-owner c) me)
+            (.Unlock (.-mu c))
+            (return))
+          (when (== (.-cond c) nil)
+            (set! (.-cond c) (sync/NewCond (addr (.-mu c)))))
+          (.Wait (.-cond c)))
+        (default
+          (.Store (.-state c) initRunning)
+          (set! (.-owner c) me)
+          (.Unlock (.-mu c))
+          (when (TraceInit)
+            (.WriteString Stderr (+ "init: " (clinitClassName clinit) "\n")))
+          (let [exc (runCatching clinit)]
+            (.Lock (.-mu c))
+            (set! (.-owner c) 0)
+            (if (== exc nil)
+              (.Store (.-state c) initDone)
+              (do
+                (.Store (.-state c) initFailed)
+                (set! (.-err c) exc)))
+            (when (!= (.-cond c) nil)
+              (.Broadcast (.-cond c)))
+            (.Unlock (.-mu c))
+            (when (== exc nil)
+              (return))
+            (when (Error_InstanceOf exc)
+              (panic exc))
+            (panic (ExceptionInInitializerError_New_Throwable exc))))))))
+
+(go/method Started
+  "Started reports whether the class is initialized or being initialized by the current thread
+(JVMS 5.5: then its code sees it as it is, half-initialized): whether code may use its statics
+without the guard C_Init.\n"
+  ^bool [^{:tag (* ClassInit)} c]
+  (switch (.Load (.-state c))
+    (case [initDone] (return true))
+    (case [initRunning]
+      (.Lock (.-mu c))
+      (let [mine (== (.-owner c) (currentThreadID))]
+        (.Unlock (.-mu c))
+        (return mine))))
+  (return false))
+
+;; ---------------------------------------------------------------------------------------
+;; The classes initialized at start (Futamura F4, doc/FUTAMURA-SURVEY.md, "F4 and F2's j2g fixes
+;; as built"): compiled code (arbace.c2j's classes) calls their static methods and reads their
+;; statics without the guard C_Init. j2g registers them (RegisterStartClasses, from the list
+;; arbace/j2g/start.ae, in the order the program initializes them); a compiled namespace's
+;; loader calls StartCheck before its code runs: the first call initializes those not started
+;; yet, in that order, and stops the program when one is still not started. ARBACE_TRACE_INIT
+;; set: each class's initialization printed as it starts (init: NAME), and the first StartCheck
+;; (init: -- compiled code), what test/j2g/start_classes.ae derives the list from.
+
+(go/var ^{:tag atomic/Int32 :doc "traceInit: 0 not read yet, 1 off, 2 on (ARBACE_TRACE_INIT).\n"} traceInit)
+
+(go/func TraceInit "TraceInit reports whether ARBACE_TRACE_INIT is set (read once).\n" ^bool []
+  (let [t (.Load traceInit)]
+    (when (== t 0)
+      (let [(values _ on) (.Getenv (CurrentHost) "ARBACE_TRACE_INIT")]
+        (set! t 1)
+        (when on
+          (set! t 2))
+        (.Store traceInit t)))
+    (return (== t 2))))
+
+(go/var ^{:tag (slice (* ClassInit))} startInits)
+(go/var ^{:tag (slice (func []))} startFns)
+(go/var ^{:tag (slice string)} startNames)
+(go/var ^{:tag atomic/Bool} startChecked)
+
+(go/func RegisterStartClasses
+  "RegisterStartClasses names the classes initialized at start, in order: their states, their
+C_Init functions and their Go names (j2g's j2g_start.go).\n"
+  [^{:tag (slice (* ClassInit))} cs ^{:tag (slice (func []))} fns ^{:tag (slice string)} names]
+  (set! startInits cs)
+  (set! startFns fns)
+  (set! startNames names))
+
+(go/func StartCheck
+  "StartCheck runs before a compiled namespace's code: the first time, it initializes the
+classes initialized at start whose initialization has not started (in their order: as the
+program would initialize them later, at their first use), then requires each to be started
+(Started); else the program stops (status 70): j2g's list (arbace/j2g/start.ae) no longer says
+what the program initializes.\n"
+  []
+  (when (.Load startChecked)
+    (return))
+  (.Store startChecked true)
+  (when (TraceInit)
+    (.WriteString Stderr "init: -- compiled code\n"))
+  (range [i c startInits]
+    (when (not (.Started c))
+      ((aget startFns i))))
+  (range [i c startInits]
+    (when (not (.Started c))
+      (.WriteString Stderr (+ "arbace: the class " (aget startNames i) " is not initialized before compiled code runs: "
+                              "j2g's list of the classes initialized at start (arbace/j2g/start.ae) is stale\n"))
+      (.Exit (CurrentHost) 70))))
+
+(go/func runCatching [^{:tag (func [])} f] :results [^Throwable_I exc]
+  (defer (Catch (addr exc)))
+  (f)
+  (return))
+
+;; ---------------------------------------------------------------------------------------
+;; The classes a JDK has initialized before a program's own code reaches them (queue 491,
+;; doc/go/JRT-NOTES.md, "Classes initialized at boot"): java.lang.constant's ConstantDescs and
+;; PrimitiveClassDescImpl initialize each other (ConstantDescs' CD_int is PrimitiveClassDescImpl's,
+;; whose constructor reads ConstantDescs' BSM_PRIMITIVE_CLASS and CD_Class), which by JVMS 5.5
+;; (ClassInit.Run) completes only when ConstantDescs is entered first; on a JDK the first
+;; invokedynamic (a lambda, a string concatenation: the metafactories spin their classes with
+;; java.lang.classfile, which reads ConstantDescs) enters it from that side, and the Go build has
+;; no run-time invokedynamic. RunMain initializes them first, those the closed world has.
+
+(go/var ^{:tag (slice string)
+          :doc "bootClasses are the classes RunMain initializes before main (BootInit), by binary name.\n"}
+  bootClasses (lit (slice string) "java.lang.constant.ConstantDescs"))
+
+(go/func BootInit
+  "BootInit initializes the classes of names that the closed world has and whose initialization
+is not trivial, in order, on the current thread. An exception is not thrown: the class is left
+failed (JVMS 5.5), so the program's first use of it throws NoClassDefFoundError with the
+exception as its cause, and a program that never uses it is not affected.\n"
+  [^{:tag (slice string)} names]
+  (range [_ n names]
+    (let [c (ForName n)]
+      (when (and (!= c nil) (!= (.-Init (.-info c)) nil))
+        (set! _ (runCatching (.-Init (.-info c))))))))
+
+(go/func clinitClassName
+  "clinitClassName: the Java class whose static initializer clinit is, from its Go name
+(\"arbace/lang.Util_clinit\") through the frame table, or its Go name.\n"
+  ^string [^{:tag (func [])} clinit]
+  (let [f (runtime/FuncForPC (.Pointer (reflect/ValueOf clinit)))]
+    (when (== f nil)
+      (return "?"))
+    (let [name (.Name f)
+          (values fr ok) (lookupFrame name)]
+      (when ok
+        (return (.-Class fr)))
+      (strings/TrimSuffix name "_clinit"))))
+
+;; ---------------------------------------------------------------------------------------
+;; ClassCastException (§5.7)
+
+(go/func ClassCast
+  "ClassCast is the ClassCastException of a failed cast of x to the class to, with the JVM's
+message: class X cannot be cast to class Y (X and Y are in module java.base of loader
+'bootstrap'), the module and loader as the JVM names them for the JDK's classes (java.base,
+'bootstrap') and Arbace's (unnamed module of loader 'app').\n"
+  ^Throwable_I [^any x ^{:tag (* Class)} to]
+  (let [from (.GoName (GetClass x))
+        target (.GoName to)
+        df (classPlace (GetClass x))
+        dt (classPlace to)
+        s (+ "class " from " cannot be cast to class " target " (")]
+    (if (== df dt)
+      (set! s (+ s from " and " target " are in " df ")"))
+      (set! s (+ s from " is in " df "; " target " is in " dt ")")))
+    (ClassCastException_New_String (Str s))))
+
+(go/func classPlace ^string [^{:tag (* Class)} c]
+  (while (!= (.-comp c) nil)
+    (set! c (.-comp c)))
+  (let [n (.-Name (.-info c))]
+    ;; java.base's two com.sun packages too (SunJCE's, NTLM's: DefaultProviderList, java-misc-1124)
+    (when (or (.IsPrimitive__Z c) (strings/HasPrefix n "java.") (strings/HasPrefix n "javax.")
+              (strings/HasPrefix n "jdk.") (strings/HasPrefix n "sun.")
+              (strings/HasPrefix n "com.sun.crypto.provider.") (strings/HasPrefix n "com.sun.security.ntlm."))
+      (return "module java.base of loader 'bootstrap'"))
+    "unnamed module of loader 'app'"))
+
+(go/func Class_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* Class) x)] ok))
+(go/func Class_Cast ^{:tag (* Class)} [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert (* Class) x)]
+    (when (not ok) (panic (ClassCast x Class_class)))
+    v))
+
+(go/func init
+  "init sets ClassInfo.IsInstance of jrt's hand-written classes (§5.11; after Go's variable
+initialization, which must not see the cycles).\n"
+  []
+  (set! (.-IsInstance (.Info Class_class)) Class_InstanceOf)
+  (set! (.-IsInstance (.Info String_class)) String_InstanceOf)
+  (set! (.-IsInstance (.Info StringBuilder_class)) StringBuilder_InstanceOf)
+  (set! (.-IsInstance (.Info StringBuffer_class)) StringBuffer_InstanceOf)
+  (set! (.-IsInstance (.Info Throwable_class)) Throwable_InstanceOf)
+  (set! (.-IsInstance (.Info Enum_class)) Enum_InstanceOf)
+  (set! (.-IsInstance (.Info Record_class)) Record_InstanceOf))
+
+(go/func aotFieldClass
+  "aotFieldClass is the class of a closed-over value's Go field in a compiled fn's code: the
+primitive type its Go kind is, else Object.\n"
+  ^{:tag (* Class)} [^{:tag reflect/Type} t]
+  (switch (.Kind t)
+    (case [reflect/Bool] (return Prim_boolean))
+    (case [reflect/Int8] (return Prim_byte))
+    (case [reflect/Int16] (return Prim_short))
+    (case [reflect/Uint16] (return Prim_char))
+    (case [reflect/Int32] (return Prim_int))
+    (case [reflect/Int64] (return Prim_long))
+    (case [reflect/Float32] (return Prim_float))
+    (case [reflect/Float64] (return Prim_double)))
+  Object_class)
+
+(go/func AOTFnFields
+  "AOTFnFields gives class c, that of the compiled fns of one code (a Compiler$AOTFn made at run
+time), a field for each closed-over value of the code object body (the fields of its Go struct
+but the header, F_x for x), read through the fn: Field.get of a fn reads the code object's, so
+that a test of locals clearing sees them as it does the JVM's fn class's (RPS41). code answers a
+fn's code object.\n"
+  [^{:tag (* Class)} c ^any body ^{:tag (func [any] [any])} code]
+  (let [t (.Type (reflect/ValueOf body))
+        info (.Info c)]
+    (when (== (.Kind t) reflect/Pointer)
+      (set! t (.Elem t)))
+    (.Store aotBodies c t)
+    (for [i (conv int 0)] (< i (.NumField t)) (inc! i)
+      (let [sf (.Field t i)
+            k i]
+        (when (strings/HasPrefix (.-Name sf) "F_")
+          (set! (.-Fields info)
+                (append (.-Fields info)
+                        (lit FieldInfo :Name (strings/TrimPrefix (.-Name sf) "F_")
+                             :Type (aotFieldClass (.-Type sf)) :Modifiers 0
+                             :Get (fn ^any [^any o]
+                                    (Box (.Interface (.Field (.Elem (reflect/ValueOf (code o))) k))))))))))))
+
+(go/var ^{:tag sync/Map :doc "aotBodies maps the class of the compiled fns of one code (AOTFnFields') to its code object's
+Go struct type (NewAOTBody).\n"} aotBodies)
+
+(go/func AOTValues
+  "AOTValues is the closed-over values of a compiled fn's code object body (the fields of its Go
+struct but the header, F_x for x, in their order, as AOTFnFields lists them), boxed: a compiled fn
+serialized (Compiler$FnSer, Clojure's suite's function-serialization).\n"
+  ^{:tag (* RefArray)} [^any body]
+  (let [v (reflect/ValueOf body)
+        ^{:tag (slice any)} vs nil]
+    (when (== (.Kind v) reflect/Pointer)
+      (set! v (.Elem v)))
+    (let [t (.Type v)]
+      (for [i (conv int 0)] (< i (.NumField t)) (inc! i)
+        (when (strings/HasPrefix (.-Name (.Field t i)) "F_")
+          (set! vs (append vs (Box (.Interface (.Field v i))))))))
+    (RefArrayOf Object_class (spread vs))))
+
+(go/func NewAOTBody
+  "NewAOTBody is a new code object of the compiled fns of class c (AOTFnFields' Go struct type)
+holding the values vs in its F_ fields' order (AOTValues'), each unboxed for a primitive field: a
+compiled fn read back (Compiler$FnSer). nil when c is no such class or vs does not fit the fields.\n"
+  ^any [^{:tag (* Class)} c ^{:tag (* RefArray)} vs]
+  (let [(values x ok) (.Load aotBodies c)]
+    (when (not ok)
+      (return nil))
+    (let [t (assert reflect/Type x)
+          p (reflect/New t)
+          e (.Elem p)
+          n 0
+          k 0]
+      (when (!= vs nil)
+        (set! n (len (.-A vs))))
+      (for [i (conv int 0)] (< i (.NumField t)) (inc! i)
+        (let [sf (.Field t i)]
+          (when (strings/HasPrefix (.-Name sf) "F_")
+            (when (>= k n)
+              (return nil))
+            (let [fc (aotFieldClass (.-Type sf))
+                  v (aget (.-A vs) k)]
+              (inc! k)
+              (if (.IsPrimitive__Z fc)
+                (let [(values pv ok) (Unbox fc v)]
+                  (when (not ok)
+                    (return nil))
+                  (.Set (.Field e i) (.Convert (reflect/ValueOf pv) (.-Type sf))))
+                (when (!= v nil)
+                  (let [rv (reflect/ValueOf v)]
+                    (when (not (.AssignableTo (.Type rv) (.-Type sf)))
+                      (return nil))
+                    (.Set (.Field e i) rv))))))))
+      (when (!= k n)
+        (return nil))
+      (.Interface p))))

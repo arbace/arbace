@@ -1,0 +1,290 @@
+(ns arbace.js.buncheck-aot
+  "Bun's own tests at AOT (doc/js/SPEC.md §17.2's JS11.2; queue 663): bin/jsi bun check --aot's judge.
+
+    WORK TREE RECORD CLASSES EVAL-RECORD EVAL-CLASSES MODE [only]
+            WORK (bin/lib/jsi/bun-aot.bash's): files.tsv, the plan as at eval; runs/ID/{report,status,err,counts}, each file run
+            by its slice's AOT program, counts a line a process (PID STATIC DYNAMIC UNIT: the functions entered on the machine of
+            units known at build, and of units made at run time). Each file's rows as at eval (arbace.js.buncheck's file-rows and
+            reasons), then the AOT rule: a file whose processes entered a function of a unit known at build on the machine
+            (STATIC > 0) passes nothing, its passes failing `interpreted: N functions of UNIT`; a file with a pass and no counts
+            line (its process killed from outside) likewise, `aot: no counts`. Each row against EVAL-RECORD (test/js/check-bun.edn)
+            case for case: a row of eval's result (a row of an :unstable class of EVAL-CLASSES held to its presence) is in eval's
+            class; any other row (another result, or a row eval has not) is a divergence, in a class of CLASSES
+            (test/js/divergences-bun-aot.edn, goi's format: :ids, else :match on REASON), else unclassed. A row of eval's the AOT run
+            has not is a divergence too (WORK/missing.tsv lists every one): in a file a cap stopped (status 124 or 152, out of
+            memory) its REASON is `capped at AOT: not reached: CAP; ...` with eval's time (the trace's); a row the AOT run has
+            and the record has not, in a file a cap stopped (eval's run of it, the trace's, or the AOT run's), `capped at eval:
+            the record has not the row, ...: CAP` (the recorded run stopped sooner); a row eval failed by its
+            timeout that passes at AOT is `timing: eval's run timed out (...)`. The controls of
+            WORK/controls.tsv as eval judges them (arbace.js.buncheck), the subjects' rows under the AOT rule: eval's corpus-* lines
+            run by the controls' program, and as-interpreted (the subject run with its units left on the machine, must differ: the
+            AOT rule refuses it). WORK/rows.tsv (ID RESULT REASON CLASS EVAL-RESULT), WORK/summary.edn; MODE record: RECORD written
+            from a whole run that holds; check: held to RECORD (with only: the files run alone), each row to its result and class
+            (a row of an :unstable class held to its presence; a row one side has not in a file a cap stopped, not held).
+
+  No engine: the verdicts are the tests' own expect calls, the AOT rule rt's counts."
+  (:require [arbace.string :as str]
+            [arbace.js.buncheck :as bc]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- exists? [^String path] (.exists (java.io.File. path)))
+
+(defn- lines [^String path] (if (exists? path) (remove #(= "" %) (str/split-lines (slurp-text path))) []))
+
+(defn- tsv [^String l] (vec (.split l "\t" -1)))
+
+(defn- file-id ^String [^String p] (.replace p "/" "_"))
+
+(def ^:private classify @#'arbace.js.buncheck/classify)
+(def ^:private npm-deps @#'arbace.js.buncheck/npm-deps)
+(def ^:private class-of @#'arbace.js.buncheck/class-of)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the AOT rule
+
+(defn- counts-of
+  "a run's AOT counts summed over its processes: {:static :dynamic :unit :procs}"
+  [dir]
+  (reduce (fn [m l]
+            (let [[_ s d u] (tsv l)
+                  s (Long/parseLong (str/trim (str s))) d (Long/parseLong (str/trim (str d)))]
+              (-> m (update :static + s) (update :dynamic + d) (update :procs inc)
+                  (update :unit #(or % (when (and (pos? s) (seq u)) u))))))
+          {:static 0 :dynamic 0 :unit nil :procs 0}
+          (filter #(re-find #"^\d+\t\d+\t\d+\t" %) (lines (str dir "/counts")))))
+
+(defn- aot-rule
+  "a file's rows under the AOT rule; SHORT: its trace was cut short twice (WORK/trace/short.txt)"
+  [rows c short]
+  (let [why (cond (pos? (:static c)) (str "interpreted: " (:static c) " functions of " (or (:unit c) "a unit known at build")
+                                          " on the machine (the AOT rule" (when short "; its trace was cut short") ")")
+                  (zero? (:procs c)) "aot: no counts (the file's process ended without them)")]
+    (if why
+      (mapv (fn [[i r s :as row]] (if (or (= :pass r) (bc/past-limit? row)) [i :fail why] row)) rows)
+      rows)))
+
+(defn- capped
+  "the cap that stopped a run (the sandbox's wall or CPU cap, the memory cap), or nil; LEVEL names the run (AOT, or eval for the
+  trace's run of the file)"
+  [dir level]
+  (let [st (str/trim (if (exists? (str dir "/status")) (slurp-text (str dir "/status")) "none"))]
+    (cond (= st "124") (str "the sandbox's wall cap (120 s) stopped the file at " level " (status 124)")
+          (= st "152") (str "the sandbox's CPU cap (120 s) stopped the file at " level " (status 152)")
+          (some #(.contains ^String % "fatal error: out of memory") (lines (str dir "/err")))
+          (str "the memory cap (ulimit -v 4 GiB) stopped the file at " level))))
+
+(defn- wall-of
+  "a run's wall (its time file's last line, busybox's `%e %M`)"
+  ^String [dir]
+  (if-let [l (last (lines (str dir "/time")))]
+    (str "took " (first (.split (str/trim l) " ")) " s")
+    "has no time"))
+
+(defn- divergence-reason
+  "the REASON a divergence is classed by: eval's timeout that passes at AOT a timing; a row the record has not, in a file a cap
+  stopped (CAP: at AOT, or eval's run of it, the trace's), `capped at eval: ...` (the AOT run got further than the recorded
+  run: how far a capped file gets depends on the host's load); else its own"
+  [[i r s] e cap]
+  (cond
+    (and e (= :fail (second e)) (= :pass r) (re-find #"TimeoutError: this test timed out" (str (nth e 2))))
+    (str "timing: eval's run timed out (" (nth e 2) "), the AOT run passes")
+    (and (nil? e) cap)
+    (str "capped at eval: the record has not the row, the AOT run reached it: " cap)
+    :else s))
+
+(defn- record-text [rows past]
+  (str ";; Bun's own tests at AOT (doc/js/SPEC.md §17.2's JS11.2, §17.3; queue 663): JS11.1's selection of oven-sh/bun's test/ at\n"
+       ";; bun-v1.4.5, each file's units known at build (the file, the tree's files it loads, the layer's TypeScript, bun:test, the\n"
+       ";; prelude, the glue, the WHATWG classes) built by the Bun driver's js2g into AOT programs, each file run by its program as at\n"
+       ";; eval and each test judged by its own expect calls, then by the AOT rule (a file that entered a function known at build on\n"
+       ";; the machine passes nothing): [ID RESULT REASON] as test/js/check-bun.edn's. Every row eval's verdict (in eval's class) or a\n"
+       ";; divergence in a class of test/js/divergences-bun-aot.edn; the rows of eval's a cap kept the run from (a file the sandbox's wall\n"
+       ";; or CPU cap or the memory cap stopped) absent, :aot-capped there. Written by `bin/jsi bun check --aot --record` from a whole\n"
+       ";; run that holds. Read with the Clojure reader.\n"
+       ";; " (bc/past-text past "\n;;   ") "\n"
+       ";; (verdict own)\n"
+       "[\n" (apply str (for [[i r s] rows] (str "[" (pr-str i) " " r " " (pr-str s) "]\n"))) "]\n"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the trace
+
+(defn short-traces
+  "the paths of FILES-TSV whose run in RUNS (a trace's, RUNS/ID) the host's load cut short, printed a line each: a row EVAL-RECORD
+  passes fails there or is not reached, so units its process loads after that are not in the trace and the AOT rule would refuse
+  the file for `a unit not registered` (serve.test.ts stopped at its cap and setImmediate.test.js's 500 ms race, 2026-12-13)"
+  [files-tsv runs eval-record-path]
+  (let [want (reduce (fn [m [id r]] (if (= :pass r) (update m (first (.split ^String id " > ")) (fnil conj []) id) m)) {}
+                     (if (exists? eval-record-path) (read-string (slurp-text eval-record-path)) []))]
+    (doseq [[p state] (map tsv (lines files-tsv))
+            :let [dir (str runs "/" (file-id p))]
+            :when (and (= state "run") (exists? dir))]
+      (let [pass (set (for [[id r :as row] (bc/file-rows p dir) :when (or (= :pass r) (bc/past-limit? row))] id))]
+        (when-not (every? pass (want p)) (println p))))
+    (flush)
+    (System/exit 0)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn judge [work tree record-path classes-path eval-record-path eval-classes-path mode & [only0]]
+  (let [only (when (seq only0) only0)
+        record (= mode "record")
+        files (map tsv (lines (str work "/files.tsv")))
+        deps (npm-deps tree)
+        short (set (lines (str work "/trace/short.txt")))
+        rows-of (fn [path dir]
+                  (aot-rule (vec (for [[id res reason] (bc/file-rows path dir)]
+                                   [id res (classify deps res reason)]))
+                            (counts-of dir) (short path)))
+        counts (into {} (for [[p state] files :when (= state "run")] [p (counts-of (str work "/runs/" (file-id p)))]))
+        by-file (into {} (for [[p state] files]
+                           [p (if (= state "run")
+                                (rows-of p (str work "/runs/" (file-id p)))
+                                [[(str p " > (load)") :skip (str "expectations.txt: " (subs state (min (count state) 14)))]])]))
+        rows (vec (sort-by first (mapcat val by-file)))
+        past (bc/past-limits rows work)
+        read-file (fn [p] (if (exists? p) (read-string (slurp-text p)) []))
+        classes (vec (read-file classes-path))
+        eclasses (filter #(= :check-bun (:scope %)) (read-file eval-classes-path))
+        unstable (set (mapcat :ids (filter :unstable eclasses)))
+        erows (into {} (map (juxt first identity) (read-file eval-record-path)))
+        ;; each row: eval's verdict (its class eval's) or a divergence (its class the AOT classes')
+        caps (into {} (for [[p state] files :when (= state "run") :let [c (capped (str work "/runs/" (file-id p)) "AOT")] :when c]
+                        [p (str c "; eval's run of the file (the trace's) " (wall-of (str work "/trace/runs/" (file-id p))))]))
+        ;; the cap that stopped eval's run of a file (the trace's), for a row the record has not
+        eval-caps (into {} (for [[p state] files :when (= state "run")
+                                 :let [d (str work "/trace/runs/" (file-id p)) c (capped d "eval")] :when c]
+                             [p (str c " (the trace's run " (wall-of d) ")")]))
+        id-file (fn [^String id] (subs id 0 (.indexOf id " > ")))
+        ;; a pass, or one past Bun's limit in a file whose class (eval's) says so: the same verdict at both levels, as which of them
+        ;; is past it depends on the host's load
+        passes (fn [[_ r :as row]] (or (= :pass r) (bc/either? eclasses row)))
+        judged (vec (for [[i r s :as row] rows
+                          :let [e (erows i)
+                                same (and e (or (unstable i) (= r (second e)) (and (passes row) (passes e))))]]
+                      {:row row :eval (some-> e second) :same (boolean same)
+                       :class (if same
+                                (when (not= :pass r) (or (class-of eclasses row) (class-of eclasses e)))
+                                (class-of classes [i r (divergence-reason row e (when (nil? e)
+                                                                                  (or (eval-caps (id-file i)) (caps (id-file i)))))]))}))
+        cls (into {} (for [j judged :when (:class j)] [(first (:row j)) (:class j)]))
+        unclassed (vec (for [j judged :when (and (nil? (:class j)) (or (not (:same j)) (not= :pass (second (:row j)))))] j))
+        run-files (set (keys by-file))
+        file-of (fn [^String id] (subs id 0 (.indexOf id " > ")))
+        ;; eval's rows this run has not (a whole run: every file; with only: the files run)
+        row-ids (set (map first rows))
+        missing (vec (for [[i e] (sort-by key erows) :when (and (run-files (file-of i)) (not (row-ids i)))]
+                       (let [why (if-let [c (caps (file-of i))]
+                                   (str "capped at AOT: not reached: " c)
+                                   (str "missing at AOT: eval " (name (second e))))]
+                         [e why (class-of classes [i :missing why])])))
+        missing-unclassed (remove #(nth % 2) missing)
+        dup (- (count rows) (count (distinct (map first rows))))
+        ;; the controls, as eval judges them
+        exp-lines (set (map #(first (tsv %)) (lines (str work "/expectations.tsv"))))
+        strip (fn [rs] (set (map (juxt first second) rs)))
+        ctl (vec (for [l (lines (str work "/controls.tsv"))
+                       :let [[cid subj m dir] (tsv l)
+                             check? (.startsWith ^String cid "_check/")]]
+                   (if (.startsWith ^String dir "BROKEN")
+                     [cid "BROKEN" dir]
+                     (let [own (by-file subj)
+                           got (case m
+                                 "other-report" (let [[op] (filter #(= (str work "/runs/" (file-id %)) dir) (keys by-file))]
+                                                  (when op (mapv (fn [[i r s]] [(str subj (subs i (count op))) r s]) (by-file op))))
+                                 "expectations-honoured" nil
+                                 (rows-of subj dir))
+                           differs (case m
+                                     "expectations-ignored" (or (not= "0" (str/trim (if (exists? (str dir "/status")) (slurp-text (str dir "/status")) "none")))
+                                                                (some #(= :fail (second %)) got))
+                                     "expectations-honoured" (not (some #(.contains ^String subj ^String %) exp-lines))
+                                     (or (nil? own) (not= (strip own) (strip got))))
+                           held (if check? (not differs) differs)
+                           c (when (#{"as-interpreted" "self"} m) (counts-of dir))]
+                       [cid (if held "held" "BROKEN")
+                        (str m " " subj ": " (if differs "differs from its own run" "as its own run")
+                             (when c (str " (counts: " (:static c) " known on the machine, " (:dynamic c) " made at run time, "
+                                          (:procs c) " processes)"))
+                             (when (and (nil? own) (not (#{"expectations-ignored" "expectations-honoured"} m))) " (the subject was not run)"))]))))
+        broken (remove #(= "held" (second %)) ctl)
+        tests (remove #(.endsWith ^String (first %) " > (load)") rows)
+        loads (filter #(.endsWith ^String (first %) " > (load)") rows)
+        count-res (fn [rs] (into (sorted-map) (frequencies (map second rs))))
+        cs (vals counts)
+        summary {:files (count files) :run (count counts)
+                 :loaded (count (filter #(= :pass (second %)) loads))
+                 :tests (count-res tests) :rows (count rows)
+                 :eval-verdict (count (filter :same judged))
+                 :divergences (into (sorted-map) (frequencies (map #(or (:class %) :unclassed) (remove :same judged))))
+                 :by-class (into (sorted-map) (frequencies (vals cls)))
+                 :unclassed (+ (count unclassed) (count missing-unclassed))
+                 :missing (into (sorted-map) (frequencies (map #(or (nth % 2) :unclassed) missing)))
+                 :capped-files (count caps)
+                 :aot {:files-interpreted (count (filter #(pos? (:static %)) cs))
+                       :files-without-counts (count (filter #(zero? (:procs %)) cs))
+                       :static (reduce + (map :static cs)) :dynamic (reduce + (map :dynamic cs))
+                       :processes (reduce + (map :procs cs))}
+                 :controls (count ctl) :controls-held (count (filter #(= "held" (second %)) ctl))}
+        ok (and (empty? unclassed) (empty? missing-unclassed) (empty? broken) (zero? dup))]
+    (spit-text (str work "/rows.tsv")
+               (apply str (for [{[i r s] :row e :eval c :class} judged]
+                            (str i "\t" (name r) "\t" s "\t" (if c (name c) "") "\t" (if e (name e) "-") "\n"))))
+    (spit-text (str work "/summary.edn") (with-out-str (prn summary)))
+    (doseq [j (take 30 unclassed)]
+      (println (str "jsi bun check --aot: UNCLASSED " (pr-str (:row j)) " (eval: " (pr-str (:eval j)) ")")))
+    (when (> (count unclassed) 30)
+      (println (str "jsi bun check --aot: ... and " (- (count unclassed) 30) " more unclassed (" work "/rows.tsv)")))
+    (spit-text (str work "/missing.tsv")
+               (apply str (for [[[i r] why c] missing] (str i "\t" (name r) "\t" why "\t" (if c (name c) "") "\n"))))
+    (doseq [[e why] (take 30 missing-unclassed)]
+      (println (str "jsi bun check --aot: MISSING (eval has it) " (pr-str e) ": " why)))
+    (when (seq missing) (println (str "jsi bun check --aot: " (count missing) " rows of eval's missing (" work "/missing.tsv)")))
+    (doseq [[p c] (sort caps)] (println (str "jsi bun check --aot: capped " p ": " c)))
+    (when (pos? dup) (println (str "jsi bun check --aot: " dup " repeated row IDs")))
+    (doseq [[cid h why] ctl] (println (str "jsi bun check --aot: control " h " " cid ": " why)))
+    (println (str "jsi bun check --aot: " (pr-str summary)))
+    (println (str "jsi bun check --aot: " (bc/refusal-text rows record-path)))
+    (println (str "jsi bun check --aot: " (bc/past-text past "\njsi bun check --aot:   ")))
+    (cond
+      record (if (and ok (nil? only))
+               (do (spit-text record-path (record-text rows past)) (println (str "jsi bun check --aot: recorded " record-path)))
+               (do (println "jsi bun check --aot: not recorded: the check fails (or the run is not whole)") (System/exit 1)))
+      (not ok) (System/exit 1)
+      (not (exists? record-path)) (do (println (str "jsi bun check --aot: no record " record-path " (--record writes it)")) (System/exit 1))
+      :else
+      (let [want (vec (filter #(or (nil? only) (run-files (file-of (first %)))) (read-file record-path)))
+            w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))
+            ;; the recorded row's class, as the judge gives it now
+            class-w (fn [[i r :as row]] (let [e (erows i)]
+                                          (if (and e (or (unstable i) (= r (second e)) (and (passes row) (passes e))))
+                                            (when (not= :pass r) (or (class-of eclasses row) (class-of eclasses e)))
+                                            (class-of classes [i r (divergence-reason row e)]))))
+            ;; a row of an :unstable class (eval's, by :ids; the AOT level's, on either side) is held to its presence alone
+            unstable-aot (set (map :id (filter :unstable classes)))
+            loose (fn [id] (or (unstable id) (unstable-aot (cls id)) (some-> (w id) class-w unstable-aot)))
+            held (fn [[i r :as row]] (cond (loose i) [i] (passes row) [i :pass nil] :else [i r (cls i)]))
+            held-w (fn [[i r :as row]] (cond (loose i) [i] (passes row) [i :pass nil] :else [i r (class-w row)]))
+            ids (sort (distinct (concat (keys w) (keys g))))
+            ;; a row one side has not, in a file a cap stopped (now; or then: the record lacks only the rows of eval's a cap kept the
+            ;; recorded run from), is not held: how far a capped file gets depends on the host's load
+            capped-gap (fn [id] (or (and (w id) (not (g id)) (caps (file-of id)))
+                                    (and (g id) (not (w id)) (erows id))))
+            ds (for [id ids :when (and (not= (some-> (w id) held-w) (some-> (g id) held)) (not (capped-gap id)))] id)
+            rs (for [id ids :when (and (w id) (g id) (not (some #{id} ds)) (not= (w id) (g id)))] id)]
+        (when (seq rs)
+          (println (str "jsi bun check --aot: " (count rs) " rows' reasons differ from the record (not held), e.g. " (pr-str (g (first rs))))))
+        (when (seq ds)
+          (doseq [id (take 60 ds)] (println (str "jsi bun check --aot: differs from the record: " (pr-str (w id)) " now " (pr-str (g id)))))
+          (println (str "jsi bun check --aot: " (count ds) " rows differ from " record-path))
+          (System/exit 1))))
+    (System/exit 0)))
+
+(defn -main [& args] (if (= "short-traces" (first args)) (apply short-traces (rest args)) (apply judge args)))

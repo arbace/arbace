@@ -1,0 +1,81 @@
+(ns arbace.mlir.emitc-types
+  "EmitC's type predicates (queue 633, track M, M7; doc/mlir/VERIFY.md, DECISION 633-M28): ports of
+  mlir/lib/Dialect/EmitC/IR/EmitC.cpp at llvmorg-23.1.5, isSupportedEmitCType (:62-94), isSupportedIntegerType (:96-110),
+  isIntegerIndexOrOpaqueType (:112-116), isSupportedFloatType (:118-131) and isPointerWideType, over the reader's forms
+  (EmitCTypes.td's types: structured `(dialect-type \"emitc\" M PARAMS)` or opaque `(opaque-type \"emitc\" BODY)`), for the
+  ODS table's predicates (arbace.mlir.preds) and the ops' verifiers (arbace.repr.mlir.ops.verify-emitc). A body this port
+  cannot read gives ::unknown."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]))
+
+(set! *warn-on-reflection* true)
+
+(defn kind "The emitc type's mnemonic, or nil." [t]
+  (when (and (seq? t) (contains? '#{dialect-type opaque-type} (first t)) (= "emitc" (second t)))
+    (if (= 'dialect-type (first t)) (nth t 2) (re-find #"^[A-Za-z_][A-Za-z0-9_]*" (str (nth t 2))))))
+
+(defn- param [t k]
+  (when (= 'dialect-type (first t)) (let [m (nth t 3 nil)] (when (map? m) (get m k)))))
+
+(defn array-parts
+  "ArrayType's [shape elementType] (EmitCTypes.cpp's ArrayType::parse: `<` dimensions `x` type `>`), ::unknown when the
+  body does not parse here."
+  [t]
+  (if-let [s (param t :shape)]
+    [s (param t :elementType)]
+    (try
+      (let [p (l/state (str (nth t 2)))]
+        (asm/parse-keyword p "array")
+        (asm/parse-less p)
+        (let [ds (asm/parse-dimension-list p false true) et (asm/parse-type p)]
+          (asm/parse-greater p)
+          (if (l/is? p :eof) [ds et] ::unknown)))
+      (catch Exception _ ::unknown))))
+
+(defn- pointee [t]
+  (or (param t :pointee)
+      (try (let [p (l/state (str (nth t 2)))]
+             (asm/parse-keyword p "ptr") (asm/parse-less p)
+             (let [x (asm/parse-type p)] (asm/parse-greater p) (if (l/is? p :eof) x ::unknown)))
+           (catch Exception _ ::unknown))))
+
+(defn- int-width [t] (when (symbol? t) (when-let [[_ w] (re-matches #"(?:i|si|ui)([0-9]+)" (name t))] (Long/parseLong w))))
+(def ^:private float-widths
+  {"bf16" 16 "f16" 16 "tf32" 19 "f32" 32 "f64" 64 "f80" 80 "f128" 128 "f8E5M2" 8 "f8E4M3" 8 "f8E4M3FN" 8 "f8E5M2FNUZ" 8
+   "f8E4M3FNUZ" 8 "f8E4M3B11FNUZ" 8 "f8E3M4" 8 "f4E2M1FN" 4 "f6E2M3FN" 6 "f6E3M2FN" 6 "f8E8M0FNU" 8})
+
+(defn supported-integer? [t] (contains? #{1 8 16 32 64} (int-width t)))
+(defn supported-float?
+  ;; isSupportedFloatType: 16 bits f16 and bf16 alone, 32 and 64 bits any
+  [t]
+  (when (symbol? t)
+    (case (long (get float-widths (name t) -1)) 16 (contains? #{"f16" "bf16"} (name t)) (32 64) true false)))
+
+(defn supported-type?
+  "isSupportedEmitCType: true, false or ::unknown (a body this port cannot read)."
+  [t]
+  (let [k (kind t)]
+    (cond
+      (= k "opaque") true
+      (= k "ptr") (let [x (pointee t)] (if (= ::unknown x) ::unknown (supported-type? x)))
+      (= k "array") (let [ap (array-parts t)]
+                      (if (= ::unknown ap) ::unknown
+                          (let [et (second ap)] (if (= "array" (kind et)) false (supported-type? et)))))
+      (or (= 'index t) (contains? #{"size_t" "ssize_t" "ptrdiff_t"} k)) true
+      (int-width t) (supported-integer? t)
+      (and (symbol? t) (contains? float-widths (name t))) (boolean (supported-float? t))
+      (and (seq? t) (= 'tensor (first t)))
+      (let [s (second t) et (nth t 2)]
+        (cond (or (not (vector? s)) (some #(= '? %) s)) false
+              (= "array" (kind et)) false
+              :else (supported-type? et)))
+      (and (seq? t) (= 'tuple (first t)))
+      (let [rs (map #(if (= "array" (kind %)) false (supported-type? %)) (rest t))]
+        (cond (some false? rs) false (some #(= ::unknown %) rs) ::unknown :else true))
+      :else false)))
+
+(defn pointer-wide? "isPointerWideType: size_t, ssize_t, ptrdiff_t." [t] (contains? #{"size_t" "ssize_t" "ptrdiff_t"} (kind t)))
+(defn integer-index-or-opaque?
+  "isIntegerIndexOrOpaqueType: index or emitc.opaque, a supported integer, a pointer-wide type."
+  [t]
+  (boolean (or (= 'index t) (= "opaque" (kind t)) (supported-integer? t) (pointer-wide? t))))

@@ -1,0 +1,334 @@
+(in-ns 'go.arbace.js.bun.http) ^{:go/comments [[16 1 "// The WebSocket protocol (RFC 6455): the opening handshake's key and accept value (§4.2.2, §1.3), the frames (§5.2), their"] [17 1 "// masking (§5.3), fragmentation (§5.4), the control frames (§5.5) and the closing handshake (§7)."] [19 1 "// wsGUID is §1.3's globally unique identifier."] [22 1 "// AcceptKey is Sec-WebSocket-Accept for a Sec-WebSocket-Key: base64 of SHA-1 of the key and the GUID."] [28 1 "// NewKey is a client's Sec-WebSocket-Key: 16 random bytes in base64 (§4.1)."] [35 1 "// The opcodes (§5.2)."] [45 1 "// CloseError is a protocol failure: the connection closes with Code (§7.4.1: 1002 protocol error, 1007 invalid data, 1009"] [46 1 "// too big)."] [54 1 "// Frame is one frame, its payload unmasked."] [61 1 "// ReadFrame reads a frame (§5.2): masked when masked is true (a server's reading a client's frames), unmasked otherwise; RSV"] [62 1 "// bits must be 0 (no extension negotiated); a control frame is final and at most 125 bytes; max bounds the payload."] [127 1 "// AppendFrame is a frame's bytes (§5.2), masked with a random key when mask is true (a client's)."] [162 1 "// ClosePayload is a Close frame's payload: the status code and the reason (none for code 0, §5.5.1; 1005 and 1006 are never"] [163 1 "// sent, §7.4.1)."] [172 1 "// ParseClose is a received Close frame's code (1005 when it has none) and reason; an invalid one is a protocol error."] [190 1 "// validCloseCode: a code a peer may send (§7.4.1, §7.4.2: 1000-1003, 1007-1011, 1012-1014 registered since, 3000-4999)."] [199 1 "// Event is what a WebSocket connection reports: a message (Text or binary Data), a ping or a pong, or its close (Code, Reason;"] [200 1 "// 1006 when the connection ended without a Close frame)."] [202 16 "// \"message\", \"ping\", \"pong\", \"close\""] [209 1 "// WS is one side of a WebSocket connection: its writes (from any goroutine, serialized) and its read loop."] [215 14 "// a Close frame sent"] [216 2 "// MaxMessage bounds a message's bytes (default 16 MiB, Bun's maxPayloadLength)"] [218 2 "// AutoPong answers a ping with a pong (both of Bun's sides do)"] [220 2 "// Sent counts the bytes written"] [224 1 "// NewWS is a WebSocket over the connection (its reader holding what followed the handshake); client: this side masks."] [229 1 "// Conn is the WebSocket's connection (the sandbox's own: setSocketOptions' buffers, arbace/js/bun)."] [234 1 "// Send writes one frame of a message (fin) or a control frame; false when a Close frame was sent already or the write failed."] [250 1 "// Close starts the closing handshake: a Close frame with the code and the reason (§7.1.2); the read loop ends when the peer"] [251 1 "// answers or the connection ends."] [256 1 "// Terminate closes the connection without the handshake."] [261 1 "// Run reads frames until the connection closes, reporting each event to on (from this goroutine); messages assembled from"] [262 1 "// their fragments (§5.4), text checked as UTF-8 (1007), a ping answered by a pong, a Close answered by a Close (§5.5.1) and"] [263 1 "// the connection then closed by the server (or, on the client, after the server's close)."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[65 36] [88 37] [94 37] [111 39] [116 41]]} (go/file "ws.go" :imports [
+
+
+    ^{:go/apos {1 [4 2]} :go/pos {:lparen [3 8] :rparen [14 1] :tok-pos [3 1]}} [bufio "bufio"]
+    ^{:go/apos {1 [5 2]}} [rand "crypto/rand"]
+    ^{:go/apos {1 [6 2]}} [sha1 "crypto/sha1"]
+    ^{:go/apos {1 [7 2]}} [base64 "encoding/base64"]
+    ^{:go/apos {1 [8 2]}} [binary "encoding/binary"]
+    ^{:go/apos {1 [9 2]}} [errors "errors"]
+    ^{:go/apos {1 [10 2]}} [io "io"]
+    ^{:go/apos {1 [11 2]}} [net "net"]
+    ^{:go/apos {1 [12 2]}} [sync "sync"]
+    ^{:go/apos {1 [13 2]}} [utf8 "unicode/utf8"]])
+
+
+;; The WebSocket protocol (RFC 6455): the opening handshake's key and accept value (§4.2.2, §1.3), the frames (§5.2), their
+;; masking (§5.3), fragmentation (§5.4), the control frames (§5.5) and the closing handshake (§7).
+
+
+^{:go/apos {2 [20 16]} :go/pos {:doc [19 1] :tok-pos [20 1]}} (go/const ^{:val "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" :doc "wsGUID is §1.3's globally unique identifier.\n" :go/pos {:name-pos [20 7]}} wsGUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+
+
+^{:go/pos {:doc [22 1] :func [23 1] :lbrace [23 35] :rbrace [26 1] :return [25 2]}} (go/func ^{:go/pos {:name-pos [23 6]}} AcceptKey "AcceptKey is Sec-WebSocket-Accept for a Sec-WebSocket-Key: base64 of SHA-1 of the key and the GUID.\n" ^{:tag ^{:go/pos {:name-pos [23 28]}} string :go/pos {:closing [23 26] :opening [23 15]}} [^{:tag ^{:go/pos {:name-pos [23 20]}} string :go/pos {:name-pos [23 16]}} key]
+  (let [^{:go/pos {:name-pos [24 2] :tok-pos [24 4]}} h ^{:go/pos {:lparen [24 15] :rparen [24 36]}} (^{:go/pos {:dot [24 11] :name-pos [24 12] :x-pos [24 7]}} sha1/Sum ^{:go/pos {:lparen [24 22] :rparen [24 35]}} (conv ^{:go/pos {:lbrack [24 16]}} (slice ^{:go/pos {:name-pos [24 18]}} byte) ^{:go/pos {:op-pos [24 27]}} (+ ^{:go/pos {:name-pos [24 23]}} key ^{:go/pos {:name-pos [24 29]}} wsGUID)))]
+    ^{:go/pos {:dot [25 27] :lparen [25 42] :name-pos [25 28] :rparen [25 47]}} (.EncodeToString ^{:go/pos {:dot [25 15] :name-pos [25 16] :x-pos [25 9]}} base64/StdEncoding ^{:go/pos {:lbrack [25 44] :rbrack [25 46]}} (subslice ^{:go/pos {:name-pos [25 43]}} h))))
+
+
+
+^{:go/pos {:doc [28 1] :func [29 1] :lbrace [29 22] :rbrace [33 1] :return [32 2]}} (go/func ^{:go/pos {:name-pos [29 6]}} NewKey "NewKey is a client's Sec-WebSocket-Key: 16 random bytes in base64 (§4.1).\n" ^{:tag ^{:go/pos {:name-pos [29 15]}} string :go/pos {:closing [29 13] :opening [29 12]}} []
+  (let [^{:tag ^{:go/apos {1 [30 9]} :go/pos {:lbrack [30 8]}} (array 16 ^{:go/pos {:name-pos [30 12]}} byte) :go/pos {:name-pos [30 6] :tok-pos [30 2]}} b (zero ^{:go/apos {1 [30 9]} :go/pos {:lbrack [30 8]}} (array 16 ^{:go/pos {:name-pos [30 12]}} byte))]
+    ^{:go/pos {:lparen [31 11] :rparen [31 16]}} (^{:go/pos {:dot [31 6] :name-pos [31 7] :x-pos [31 2]}} rand/Read ^{:go/pos {:lbrack [31 13] :rbrack [31 15]}} (subslice ^{:go/pos {:name-pos [31 12]}} b))
+    ^{:go/pos {:dot [32 27] :lparen [32 42] :name-pos [32 28] :rparen [32 47]}} (.EncodeToString ^{:go/pos {:dot [32 15] :name-pos [32 16] :x-pos [32 9]}} base64/StdEncoding ^{:go/pos {:lbrack [32 44] :rbrack [32 46]}} (subslice ^{:go/pos {:name-pos [32 43]}} b))))
+
+
+
+^{:go/pos {:doc [35 1] :lparen [36 7] :rparen [43 1] :tok-pos [36 1]}} (go/const "The opcodes (§5.2).\n"
+  ^{:go/apos {1 [37 15]}} [^{:val 0 :go/pos {:name-pos [37 2]}} OpContinue 0]
+  ^{:go/apos {1 [38 15]}} [^{:val 1 :go/pos {:name-pos [38 2]}} OpText 1]
+  ^{:go/apos {1 [39 15]}} [^{:val 2 :go/pos {:name-pos [39 2]}} OpBinary 2]
+  ^{:go/apos {1 [40 15]}} [^{:val 8 :go/pos {:name-pos [40 2]}} OpClose 8]
+  ^{:go/apos {1 [41 15]}} [^{:val 9 :go/pos {:name-pos [41 2]}} OpPing 9]
+  ^{:go/apos {1 [42 15]}} [^{:val 10 :go/pos {:name-pos [42 2]}} OpPong 10])
+
+
+
+
+^{:go/pos {:doc [45 1] :tok-pos [47 1]}} (go/type ^{:go/pos {:name-pos [47 6]}} CloseError "CloseError is a protocol failure: the connection closes with Code (§7.4.1: 1002 protocol error, 1007 invalid data, 1009\ntoo big).\n" ^{:go/pos {:lbrace [47 24] :rbrace [50 1] :struct [47 17]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [48 7]}} int :go/pos {:name-pos [48 2]}} Code
+    ^{:tag ^{:go/pos {:name-pos [49 7]}} string :go/pos {:name-pos [49 2]}} Msg))
+
+
+^{:go/pos {:func [52 1] :lbrace [52 37] :rbrace [52 52] :return [52 39]}} (go/method ^{:go/pos {:name-pos [52 22]}} Error ^{:tag ^{:go/pos {:name-pos [52 30]}} string :go/pos {:closing [52 28] :opening [52 27] :recv-closing [52 20] :recv-opening [52 6]}} [^{:tag ^{:go/pos {:star [52 9]}} (* ^{:go/pos {:name-pos [52 10]}} CloseError) :go/pos {:name-pos [52 7]}} e] ^{:go/pos {:dot [52 47] :name-pos [52 48]}} (.-Msg ^{:go/pos {:name-pos [52 46]}} e))
+
+
+^{:go/pos {:doc [54 1] :tok-pos [55 1]}} (go/type ^{:go/pos {:name-pos [55 6]}} Frame "Frame is one frame, its payload unmasked.\n" ^{:go/pos {:lbrace [55 19] :rbrace [59 1] :struct [55 12]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [56 10]}} bool :go/pos {:name-pos [56 2]}} Fin
+    ^{:tag ^{:go/pos {:name-pos [57 10]}} int :go/pos {:name-pos [57 2]}} Op
+    ^{:tag ^{:go/pos {:lbrack [58 10]}} (slice ^{:go/pos {:name-pos [58 12]}} byte) :go/pos {:name-pos [58 2]}} Payload))
+
+
+
+
+^{:go/pos {:doc [61 1] :func [63 1] :lbrace [63 73] :rbrace [125 1]}} (go/func ^{:go/pos {:name-pos [63 6]}} ReadFrame "ReadFrame reads a frame (§5.2): masked when masked is true (a server's reading a client's frames), unmasked otherwise; RSV\nbits must be 0 (no extension negotiated); a control frame is final and at most 125 bytes; max bounds the payload.\n" ^{:go/pos {:closing [63 56] :opening [63 15]}} [^{:tag ^{:go/pos {:star [63 19]}} (* ^{:go/pos {:dot [63 25] :name-pos [63 26] :x-pos [63 20]}} bufio/Reader) :go/pos {:name-pos [63 16]}} br ^{:tag ^{:go/pos {:name-pos [63 41]}} bool :go/pos {:name-pos [63 34]}} masked ^{:tag ^{:go/pos {:name-pos [63 51]}} int64 :go/pos {:name-pos [63 47]}} max] :results ^{:go/pos {:closing [63 71] :opening [63 58]}} [^{:go/pos {:name-pos [63 59]}} Frame ^{:go/pos {:name-pos [63 66]}} error]
+  (let [^{:tag ^{:go/apos {1 [64 9]} :go/pos {:lbrack [64 8]}} (array 2 ^{:go/pos {:name-pos [64 11]}} byte) :go/pos {:name-pos [64 6] :tok-pos [64 2]}} h (zero ^{:go/apos {1 [64 9]} :go/pos {:lbrack [64 8]}} (array 2 ^{:go/pos {:name-pos [64 11]}} byte))]
+    ^{:go/pos {:if [65 2] :lbrace [65 49] :rbrace [67 2]}} (when [^{:go/pos {:tok-pos [65 12]}} (values ^{:go/pos {:name-pos [65 5]}} _ ^{:go/pos {:name-pos [65 8]}} err) ^{:go/pos {:lparen [65 26] :rparen [65 35]}} (^{:go/pos {:dot [65 17] :name-pos [65 18] :x-pos [65 15]}} io/ReadFull ^{:go/pos {:name-pos [65 27]}} br ^{:go/pos {:lbrack [65 32] :rbrack [65 34]}} (subslice ^{:go/pos {:name-pos [65 31]}} h))] ^{:go/apos {2 [65 45]} :go/pos {:op-pos [65 42]}} (!= ^{:go/pos {:name-pos [65 38]}} err nil)
+      ^{:go/pos {:return [66 3]}} (return ^{:go/pos {:lbrace [66 15] :rbrace [66 16]}} (lit ^{:go/pos {:name-pos [66 10]}} Frame) ^{:go/pos {:name-pos [66 19]}} err))
+
+    (let [^{:go/pos {:name-pos [68 2] :tok-pos [68 4]}} f ^{:go/acolon {2 [68 16] 4 [68 36]} :go/apos {2 [68 13] 4 [68 34]} :go/pos {:lbrace [68 12] :rbrace [68 52]}} (lit ^{:go/pos {:name-pos [68 7]}} Frame :Fin ^{:go/apos {2 [68 31]} :go/pos {:op-pos [68 28]}} (!= ^{:go/apos {2 [68 23]} :go/atext {2 "0x80"} :go/pos {:op-pos [68 22]}} (bit-and ^{:go/apos {2 [68 20]} :go/pos {:lbrack [68 19] :rbrack [68 21]}} (aget ^{:go/pos {:name-pos [68 18]}} h 0) 0x80) 0) :Op ^{:go/pos {:lparen [68 41] :rparen [68 51]}} (conv ^{:go/pos {:name-pos [68 38]}} int ^{:go/apos {2 [68 49]} :go/pos {:op-pos [68 47]}} (bit-and ^{:go/apos {2 [68 44]} :go/pos {:lbrack [68 43] :rbrack [68 45]}} (aget ^{:go/pos {:name-pos [68 42]}} h 0) 15)))]
+      ^{:go/pos {:if [69 2] :lbrace [69 20] :rbrace [71 2]}} (when ^{:go/apos {2 [69 18]} :go/pos {:op-pos [69 15]}} (!= ^{:go/apos {2 [69 10]} :go/atext {2 "0x70"} :go/pos {:op-pos [69 9]}} (bit-and ^{:go/apos {2 [69 7]} :go/pos {:lbrack [69 6] :rbrack [69 8]}} (aget ^{:go/pos {:name-pos [69 5]}} h 0) 0x70) 0)
+        ^{:go/pos {:return [70 3]}} (return ^{:go/pos {:name-pos [70 10]}} f ^{:go/pos {:op-pos [70 13]}} (addr ^{:go/apos {2 [70 25] 3 [70 31]} :go/pos {:lbrace [70 24] :rbrace [70 51]}} (lit ^{:go/pos {:name-pos [70 14]}} CloseError 1002 "a reserved bit set"))))
+
+      ^{:go/pos {:lbrace [72 14] :rbrace [76 2] :switch [72 2]}} (switch ^{:go/pos {:dot [72 10] :name-pos [72 11]}} (.-Op ^{:go/pos {:name-pos [72 9]}} f)
+        ^{:go/pos {:case [73 2] :colon [73 60]}} (case [^{:go/pos {:name-pos [73 7]}} OpContinue ^{:go/pos {:name-pos [73 19]}} OpText ^{:go/pos {:name-pos [73 27]}} OpBinary ^{:go/pos {:name-pos [73 37]}} OpClose ^{:go/pos {:name-pos [73 46]}} OpPing ^{:go/pos {:name-pos [73 54]}} OpPong])
+        ^{:go/pos {:case [74 2] :colon [74 9]}} (default
+          ^{:go/pos {:return [75 3]}} (return ^{:go/pos {:name-pos [75 10]}} f ^{:go/pos {:op-pos [75 13]}} (addr ^{:go/apos {2 [75 25] 3 [75 31]} :go/pos {:lbrace [75 24] :rbrace [75 50]}} (lit ^{:go/pos {:name-pos [75 14]}} CloseError 1002 "an unknown opcode")))))
+
+      (let [^{:go/pos {:name-pos [77 2] :tok-pos [77 11]}} isMasked ^{:go/apos {2 [77 27]} :go/pos {:op-pos [77 24]}} (!= ^{:go/apos {2 [77 19]} :go/atext {2 "0x80"} :go/pos {:op-pos [77 18]}} (bit-and ^{:go/apos {2 [77 16]} :go/pos {:lbrack [77 15] :rbrack [77 17]}} (aget ^{:go/pos {:name-pos [77 14]}} h 1) 0x80) 0)]
+        ^{:go/pos {:if [78 2] :lbrace [78 24] :rbrace [83 2]}} (when ^{:go/pos {:op-pos [78 14]}} (!= ^{:go/pos {:name-pos [78 5]}} isMasked ^{:go/pos {:name-pos [78 17]}} masked)
+          ^{:go/pos {:if [79 3] :lbrace [79 13] :rbrace [81 3]}} (when ^{:go/pos {:name-pos [79 6]}} masked
+            ^{:go/pos {:return [80 4]}} (return ^{:go/pos {:name-pos [80 11]}} f ^{:go/pos {:op-pos [80 14]}} (addr ^{:go/apos {2 [80 26] 3 [80 32]} :go/pos {:lbrace [80 25] :rbrace [80 61]}} (lit ^{:go/pos {:name-pos [80 15]}} CloseError 1002 "a client's frame not masked"))))
+
+          ^{:go/pos {:return [82 3]}} (return ^{:go/pos {:name-pos [82 10]}} f ^{:go/pos {:op-pos [82 13]}} (addr ^{:go/apos {2 [82 25] 3 [82 31]} :go/pos {:lbrace [82 24] :rbrace [82 56]}} (lit ^{:go/pos {:name-pos [82 14]}} CloseError 1002 "a server's frame masked"))))
+
+        (let [^{:go/pos {:name-pos [84 2] :tok-pos [84 4]}} n ^{:go/pos {:lparen [84 12] :rparen [84 23]}} (conv ^{:go/pos {:name-pos [84 7]}} int64 ^{:go/apos {2 [84 20]} :go/pos {:op-pos [84 18]}} (bit-and ^{:go/apos {2 [84 15]} :go/pos {:lbrack [84 14] :rbrack [84 16]}} (aget ^{:go/pos {:name-pos [84 13]}} h 1) 127))]
+          ^{:go/pos {:lbrace [85 11] :rbrace [102 2] :switch [85 2]}} (switch ^{:go/pos {:name-pos [85 9]}} n
+            ^{:go/pos {:case [86 2] :colon [86 10]}} (case ^{:go/apos {0 [86 7]}} [126]
+              (let [^{:tag ^{:go/apos {1 [87 10]} :go/pos {:lbrack [87 9]}} (array 2 ^{:go/pos {:name-pos [87 12]}} byte) :go/pos {:name-pos [87 7] :tok-pos [87 3]}} b (zero ^{:go/apos {1 [87 10]} :go/pos {:lbrack [87 9]}} (array 2 ^{:go/pos {:name-pos [87 12]}} byte))]
+                ^{:go/pos {:if [88 3] :lbrace [88 50] :rbrace [90 3]}} (when [^{:go/pos {:tok-pos [88 13]}} (values ^{:go/pos {:name-pos [88 6]}} _ ^{:go/pos {:name-pos [88 9]}} err) ^{:go/pos {:lparen [88 27] :rparen [88 36]}} (^{:go/pos {:dot [88 18] :name-pos [88 19] :x-pos [88 16]}} io/ReadFull ^{:go/pos {:name-pos [88 28]}} br ^{:go/pos {:lbrack [88 33] :rbrack [88 35]}} (subslice ^{:go/pos {:name-pos [88 32]}} b))] ^{:go/apos {2 [88 46]} :go/pos {:op-pos [88 43]}} (!= ^{:go/pos {:name-pos [88 39]}} err nil)
+                  ^{:go/pos {:return [89 4]}} (return ^{:go/pos {:name-pos [89 11]}} f ^{:go/pos {:name-pos [89 14]}} err))
+
+                ^{:go/pos {:tok-pos [91 5]}} (set! ^{:go/pos {:name-pos [91 3]}} n ^{:go/pos {:lparen [91 12] :rparen [91 42]}} (conv ^{:go/pos {:name-pos [91 7]}} int64 ^{:go/pos {:dot [91 29] :lparen [91 36] :name-pos [91 30] :rparen [91 41]}} (.Uint16 ^{:go/pos {:dot [91 19] :name-pos [91 20] :x-pos [91 13]}} binary/BigEndian ^{:go/pos {:lbrack [91 38] :rbrack [91 40]}} (subslice ^{:go/pos {:name-pos [91 37]}} b))))))
+            ^{:go/pos {:case [92 2] :colon [92 10]}} (case ^{:go/apos {0 [92 7]}} [127]
+              (let [^{:tag ^{:go/apos {1 [93 10]} :go/pos {:lbrack [93 9]}} (array 8 ^{:go/pos {:name-pos [93 12]}} byte) :go/pos {:name-pos [93 7] :tok-pos [93 3]}} b (zero ^{:go/apos {1 [93 10]} :go/pos {:lbrack [93 9]}} (array 8 ^{:go/pos {:name-pos [93 12]}} byte))]
+                ^{:go/pos {:if [94 3] :lbrace [94 50] :rbrace [96 3]}} (when [^{:go/pos {:tok-pos [94 13]}} (values ^{:go/pos {:name-pos [94 6]}} _ ^{:go/pos {:name-pos [94 9]}} err) ^{:go/pos {:lparen [94 27] :rparen [94 36]}} (^{:go/pos {:dot [94 18] :name-pos [94 19] :x-pos [94 16]}} io/ReadFull ^{:go/pos {:name-pos [94 28]}} br ^{:go/pos {:lbrack [94 33] :rbrack [94 35]}} (subslice ^{:go/pos {:name-pos [94 32]}} b))] ^{:go/apos {2 [94 46]} :go/pos {:op-pos [94 43]}} (!= ^{:go/pos {:name-pos [94 39]}} err nil)
+                  ^{:go/pos {:return [95 4]}} (return ^{:go/pos {:name-pos [95 11]}} f ^{:go/pos {:name-pos [95 14]}} err))
+
+                (let [^{:go/pos {:name-pos [97 3] :tok-pos [97 5]}} u ^{:go/pos {:dot [97 24] :lparen [97 31] :name-pos [97 25] :rparen [97 36]}} (.Uint64 ^{:go/pos {:dot [97 14] :name-pos [97 15] :x-pos [97 8]}} binary/BigEndian ^{:go/pos {:lbrack [97 33] :rbrack [97 35]}} (subslice ^{:go/pos {:name-pos [97 32]}} b))]
+                  ^{:go/pos {:if [98 3] :lbrace [98 17] :rbrace [100 3]}} (when ^{:go/apos {2 [98 15]} :go/pos {:op-pos [98 12]}} (!= ^{:go/apos {2 [98 9]} :go/pos {:op-pos [98 7]}} (>> ^{:go/pos {:name-pos [98 6]}} u 63) 0)
+                    ^{:go/pos {:return [99 4]}} (return ^{:go/pos {:name-pos [99 11]}} f ^{:go/pos {:op-pos [99 14]}} (addr ^{:go/apos {2 [99 26] 3 [99 32]} :go/pos {:lbrace [99 25] :rbrace [99 72]}} (lit ^{:go/pos {:name-pos [99 15]}} CloseError 1002 "a payload length with its high bit set"))))
+
+                  ^{:go/pos {:tok-pos [101 5]}} (set! ^{:go/pos {:name-pos [101 3]}} n ^{:go/pos {:lparen [101 12] :rparen [101 14]}} (conv ^{:go/pos {:name-pos [101 7]}} int64 ^{:go/pos {:name-pos [101 13]}} u))))))
+
+          ^{:go/pos {:if [103 2] :lbrace [103 44] :rbrace [105 2]}} (when ^{:go/pos {:op-pos [103 21]}} (and ^{:go/pos {:op-pos [103 10]}} (>= ^{:go/pos {:dot [103 6] :name-pos [103 7]}} (.-Op ^{:go/pos {:name-pos [103 5]}} f) ^{:go/pos {:name-pos [103 13]}} OpClose) ^:go/paren ^{:go/parens [[[103 24] [103 42]]] :go/pos {:op-pos [103 33]}} (or ^{:go/apos {2 [103 29]} :go/pos {:op-pos [103 27]}} (> ^{:go/pos {:name-pos [103 25]}} n 125) ^{:go/pos {:op-pos [103 36]}} (not ^{:go/pos {:dot [103 38] :name-pos [103 39]}} (.-Fin ^{:go/pos {:name-pos [103 37]}} f))))
+            ^{:go/pos {:return [104 3]}} (return ^{:go/pos {:name-pos [104 10]}} f ^{:go/pos {:op-pos [104 13]}} (addr ^{:go/apos {2 [104 25] 3 [104 31]} :go/pos {:lbrace [104 24] :rbrace [104 84]}} (lit ^{:go/pos {:name-pos [104 14]}} CloseError 1002 "a control frame fragmented or longer than 125 bytes"))))
+
+          ^{:go/pos {:if [106 2] :lbrace [106 24] :rbrace [108 2]}} (when ^{:go/pos {:op-pos [106 13]}} (and ^{:go/apos {2 [106 11]} :go/pos {:op-pos [106 9]}} (> ^{:go/pos {:name-pos [106 5]}} max 0) ^{:go/pos {:op-pos [106 18]}} (> ^{:go/pos {:name-pos [106 16]}} n ^{:go/pos {:name-pos [106 20]}} max))
+            ^{:go/pos {:return [107 3]}} (return ^{:go/pos {:name-pos [107 10]}} f ^{:go/pos {:op-pos [107 13]}} (addr ^{:go/apos {2 [107 25] 3 [107 31]} :go/pos {:lbrace [107 24] :rbrace [107 70]}} (lit ^{:go/pos {:name-pos [107 14]}} CloseError 1009 "a frame larger than the message limit"))))
+
+          (let [^{:tag ^{:go/apos {1 [109 11]} :go/pos {:lbrack [109 10]}} (array 4 ^{:go/pos {:name-pos [109 13]}} byte) :go/pos {:name-pos [109 6] :tok-pos [109 2]}} key (zero ^{:go/apos {1 [109 11]} :go/pos {:lbrack [109 10]}} (array 4 ^{:go/pos {:name-pos [109 13]}} byte))]
+            ^{:go/pos {:if [110 2] :lbrace [110 14] :rbrace [114 2]}} (when ^{:go/pos {:name-pos [110 5]}} isMasked
+              ^{:go/pos {:if [111 3] :lbrace [111 52] :rbrace [113 3]}} (when [^{:go/pos {:tok-pos [111 13]}} (values ^{:go/pos {:name-pos [111 6]}} _ ^{:go/pos {:name-pos [111 9]}} err) ^{:go/pos {:lparen [111 27] :rparen [111 38]}} (^{:go/pos {:dot [111 18] :name-pos [111 19] :x-pos [111 16]}} io/ReadFull ^{:go/pos {:name-pos [111 28]}} br ^{:go/pos {:lbrack [111 35] :rbrack [111 37]}} (subslice ^{:go/pos {:name-pos [111 32]}} key))] ^{:go/apos {2 [111 48]} :go/pos {:op-pos [111 45]}} (!= ^{:go/pos {:name-pos [111 41]}} err nil)
+                ^{:go/pos {:return [112 4]}} (return ^{:go/pos {:name-pos [112 11]}} f ^{:go/pos {:name-pos [112 14]}} err)))
+
+
+            ^{:go/pos {:tok-pos [115 12]}} (set! ^{:go/pos {:dot [115 3] :name-pos [115 4]}} (.-Payload ^{:go/pos {:name-pos [115 2]}} f) ^{:go/pos {:lparen [115 18] :rparen [115 28]}} (^{:go/pos {:name-pos [115 14]}} make ^{:go/pos {:lbrack [115 19]}} (slice ^{:go/pos {:name-pos [115 21]}} byte) ^{:go/pos {:name-pos [115 27]}} n))
+            ^{:go/pos {:if [116 2] :lbrace [116 54] :rbrace [118 2]}} (when [^{:go/pos {:tok-pos [116 12]}} (values ^{:go/pos {:name-pos [116 5]}} _ ^{:go/pos {:name-pos [116 8]}} err) ^{:go/pos {:lparen [116 26] :rparen [116 40]}} (^{:go/pos {:dot [116 17] :name-pos [116 18] :x-pos [116 15]}} io/ReadFull ^{:go/pos {:name-pos [116 27]}} br ^{:go/pos {:dot [116 32] :name-pos [116 33]}} (.-Payload ^{:go/pos {:name-pos [116 31]}} f))] ^{:go/apos {2 [116 50]} :go/pos {:op-pos [116 47]}} (!= ^{:go/pos {:name-pos [116 43]}} err nil)
+              ^{:go/pos {:return [117 3]}} (return ^{:go/pos {:name-pos [117 10]}} f ^{:go/pos {:name-pos [117 13]}} err))
+
+            ^{:go/pos {:if [119 2] :lbrace [119 14] :rbrace [123 2]}} (when ^{:go/pos {:name-pos [119 5]}} isMasked
+              ^{:go/pos {:for [120 3] :lbrace [120 28] :range [120 12] :rbrace [122 3] :tok-pos [120 9]}} (range [^{:go/pos {:name-pos [120 7]}} i ^{:go/pos {:dot [120 19] :name-pos [120 20]}} (.-Payload ^{:go/pos {:name-pos [120 18]}} f)]
+                ^{:go/pos {:tok-pos [121 17]}} (set! ^{:go/pos {:lbrack [121 13] :rbrack [121 15]}} (aget ^{:go/pos {:dot [121 5] :name-pos [121 6]}} (.-Payload ^{:go/pos {:name-pos [121 4]}} f) ^{:go/pos {:name-pos [121 14]}} i) bit-xor ^{:go/pos {:lbrack [121 23] :rbrack [121 27]}} (aget ^{:go/pos {:name-pos [121 20]}} key ^{:go/apos {2 [121 26]} :go/pos {:op-pos [121 25]}} (bit-and ^{:go/pos {:name-pos [121 24]}} i 3)))))
+
+
+            ^{:go/apos {2 [124 12]} :go/pos {:return [124 2]}} (return ^{:go/pos {:name-pos [124 9]}} f nil)))))))
+
+
+
+^{:go/pos {:doc [127 1] :func [128 1] :lbrace [128 80] :rbrace [160 1] :return [159 2]}} (go/func ^{:go/pos {:name-pos [128 6]}} AppendFrame "AppendFrame is a frame's bytes (§5.2), masked with a random key when mask is true (a client's).\n" ^{:tag ^{:go/pos {:lbrack [128 73]}} (slice ^{:go/pos {:name-pos [128 75]}} byte) :go/pos {:closing [128 71] :opening [128 17]}} [^{:tag ^{:go/pos {:lbrack [128 20]}} (slice ^{:go/pos {:name-pos [128 22]}} byte) :go/pos {:name-pos [128 18]}} b ^{:tag ^{:go/pos {:name-pos [128 32]}} bool :go/pos {:name-pos [128 28]}} fin ^{:tag ^{:go/pos {:name-pos [128 41]}} int :go/pos {:name-pos [128 38]}} op ^{:tag ^{:go/pos {:lbrack [128 54]}} (slice ^{:go/pos {:name-pos [128 56]}} byte) :go/pos {:name-pos [128 46]}} payload ^{:tag ^{:go/pos {:name-pos [128 67]}} bool :go/pos {:name-pos [128 62]}} mask]
+  (let [^{:go/pos {:name-pos [129 2] :tok-pos [129 4]}} h ^{:go/pos {:lparen [129 11] :rparen [129 14]}} (conv ^{:go/pos {:name-pos [129 7]}} byte ^{:go/pos {:name-pos [129 12]}} op)]
+    ^{:go/pos {:if [130 2] :lbrace [130 9] :rbrace [132 2]}} (when ^{:go/pos {:name-pos [130 5]}} fin
+      ^{:go/apos {3 [131 8]} :go/atext {3 "0x80"} :go/pos {:tok-pos [131 5]}} (set! ^{:go/pos {:name-pos [131 3]}} h bit-or 0x80))
+
+    ^{:go/pos {:tok-pos [133 4]}} (set! ^{:go/pos {:name-pos [133 2]}} b ^{:go/pos {:lparen [133 12] :rparen [133 17]}} (^{:go/pos {:name-pos [133 6]}} append ^{:go/pos {:name-pos [133 13]}} b ^{:go/pos {:name-pos [133 16]}} h))
+    (let [^{:tag ^{:go/pos {:name-pos [134 8]}} byte :go/pos {:name-pos [134 6] :tok-pos [134 2]}} m (zero ^{:go/pos {:name-pos [134 8]}} byte)]
+      ^{:go/pos {:if [135 2] :lbrace [135 10] :rbrace [137 2]}} (when ^{:go/pos {:name-pos [135 5]}} mask
+        ^{:go/apos {2 [136 7]} :go/atext {2 "0x80"} :go/pos {:tok-pos [136 5]}} (set! ^{:go/pos {:name-pos [136 3]}} m 0x80))
+
+      (let [^{:go/pos {:name-pos [138 2] :tok-pos [138 4]}} n ^{:go/pos {:lparen [138 10] :rparen [138 18]}} (^{:go/pos {:name-pos [138 7]}} len ^{:go/pos {:name-pos [138 11]}} payload)]
+        ^{:go/pos {:lbrace [139 9] :rbrace [147 2] :switch [139 2]}} (switch
+          ^{:go/pos {:case [140 2] :colon [140 14]}} (case [^{:go/apos {2 [140 11]} :go/pos {:op-pos [140 9]}} (< ^{:go/pos {:name-pos [140 7]}} n 126)]
+            ^{:go/pos {:tok-pos [141 5]}} (set! ^{:go/pos {:name-pos [141 3]}} b ^{:go/pos {:lparen [141 13] :rparen [141 26]}} (^{:go/pos {:name-pos [141 7]}} append ^{:go/pos {:name-pos [141 14]}} b ^{:go/pos {:op-pos [141 18]}} (bit-or ^{:go/pos {:name-pos [141 17]}} m ^{:go/pos {:lparen [141 23] :rparen [141 25]}} (conv ^{:go/pos {:name-pos [141 19]}} byte ^{:go/pos {:name-pos [141 24]}} n)))))
+          ^{:go/pos {:case [142 2] :colon [142 16]}} (case [^{:go/apos {2 [142 11]} :go/pos {:op-pos [142 9]}} (< ^{:go/pos {:name-pos [142 7]}} n 65536)]
+            ^{:go/pos {:tok-pos [143 5]}} (set! ^{:go/pos {:name-pos [143 3]}} b ^{:go/pos {:lparen [143 13] :rparen [143 43]}} (^{:go/pos {:name-pos [143 7]}} append ^{:go/pos {:name-pos [143 14]}} b ^{:go/apos {2 [143 19]} :go/pos {:op-pos [143 18]}} (bit-or ^{:go/pos {:name-pos [143 17]}} m 126) ^{:go/pos {:lparen [143 28] :rparen [143 33]}} (conv ^{:go/pos {:name-pos [143 24]}} byte ^{:go/apos {2 [143 32]} :go/pos {:op-pos [143 30]}} (>> ^{:go/pos {:name-pos [143 29]}} n 8)) ^{:go/pos {:lparen [143 40] :rparen [143 42]}} (conv ^{:go/pos {:name-pos [143 36]}} byte ^{:go/pos {:name-pos [143 41]}} n))))
+          ^{:go/pos {:case [144 2] :colon [144 9]}} (default
+            ^{:go/pos {:tok-pos [145 5]}} (set! ^{:go/pos {:name-pos [145 3]}} b ^{:go/pos {:lparen [145 13] :rparen [145 22]}} (^{:go/pos {:name-pos [145 7]}} append ^{:go/pos {:name-pos [145 14]}} b ^{:go/apos {2 [145 19]} :go/pos {:op-pos [145 18]}} (bit-or ^{:go/pos {:name-pos [145 17]}} m 127)))
+            ^{:go/pos {:tok-pos [146 5]}} (set! ^{:go/pos {:name-pos [146 3]}} b ^{:go/pos {:dot [146 23] :lparen [146 36] :name-pos [146 24] :rparen [146 49]}} (.AppendUint64 ^{:go/pos {:dot [146 13] :name-pos [146 14] :x-pos [146 7]}} binary/BigEndian ^{:go/pos {:name-pos [146 37]}} b ^{:go/pos {:lparen [146 46] :rparen [146 48]}} (conv ^{:go/pos {:name-pos [146 40]}} uint64 ^{:go/pos {:name-pos [146 47]}} n)))))
+
+        ^{:go/pos {:if [148 2] :lbrace [148 11] :rbrace [150 2]}} (when ^{:go/pos {:op-pos [148 5]}} (not ^{:go/pos {:name-pos [148 6]}} mask)
+          ^{:go/pos {:return [149 3]}} (return ^{:go/pos {:ellipsis [149 27] :lparen [149 16] :rparen [149 30]}} (^{:go/pos {:name-pos [149 10]}} append ^{:go/pos {:name-pos [149 17]}} b (spread ^{:go/pos {:name-pos [149 20]}} payload))))
+
+        (let [^{:tag ^{:go/apos {1 [151 11]} :go/pos {:lbrack [151 10]}} (array 4 ^{:go/pos {:name-pos [151 13]}} byte) :go/pos {:name-pos [151 6] :tok-pos [151 2]}} key (zero ^{:go/apos {1 [151 11]} :go/pos {:lbrack [151 10]}} (array 4 ^{:go/pos {:name-pos [151 13]}} byte))]
+          ^{:go/pos {:lparen [152 11] :rparen [152 18]}} (^{:go/pos {:dot [152 6] :name-pos [152 7] :x-pos [152 2]}} rand/Read ^{:go/pos {:lbrack [152 15] :rbrack [152 17]}} (subslice ^{:go/pos {:name-pos [152 12]}} key))
+          ^{:go/pos {:tok-pos [153 4]}} (set! ^{:go/pos {:name-pos [153 2]}} b ^{:go/pos {:ellipsis [153 22] :lparen [153 12] :rparen [153 25]}} (^{:go/pos {:name-pos [153 6]}} append ^{:go/pos {:name-pos [153 13]}} b (spread ^{:go/pos {:lbrack [153 19] :rbrack [153 21]}} (subslice ^{:go/pos {:name-pos [153 16]}} key))))
+          (let [^{:go/pos {:name-pos [154 2] :tok-pos [154 8]}} start ^{:go/pos {:lparen [154 14] :rparen [154 16]}} (^{:go/pos {:name-pos [154 11]}} len ^{:go/pos {:name-pos [154 15]}} b)]
+            ^{:go/pos {:tok-pos [155 4]}} (set! ^{:go/pos {:name-pos [155 2]}} b ^{:go/pos {:ellipsis [155 23] :lparen [155 12] :rparen [155 26]}} (^{:go/pos {:name-pos [155 6]}} append ^{:go/pos {:name-pos [155 13]}} b (spread ^{:go/pos {:name-pos [155 16]}} payload)))
+            ^{:go/pos {:for [156 2] :lbrace [156 27] :range [156 11] :rbrace [158 2] :tok-pos [156 8]}} (range [^{:go/pos {:name-pos [156 6]}} i ^{:go/pos {:lbrack [156 18] :rbrack [156 25]}} (subslice ^{:go/pos {:name-pos [156 17]}} b ^{:go/pos {:name-pos [156 19]}} start)]
+              ^{:go/pos {:tok-pos [157 14]}} (set! ^{:go/pos {:lbrack [157 4] :rbrack [157 12]}} (aget ^{:go/pos {:name-pos [157 3]}} b ^{:go/pos {:op-pos [157 10]}} (+ ^{:go/pos {:name-pos [157 5]}} start ^{:go/pos {:name-pos [157 11]}} i)) bit-xor ^{:go/pos {:lbrack [157 20] :rbrack [157 24]}} (aget ^{:go/pos {:name-pos [157 17]}} key ^{:go/apos {2 [157 23]} :go/pos {:op-pos [157 22]}} (bit-and ^{:go/pos {:name-pos [157 21]}} i 3))))
+
+            ^{:go/pos {:name-pos [159 9]}} b))))))
+
+
+
+
+^{:go/pos {:doc [162 1] :func [164 1] :lbrace [164 51] :rbrace [170 1] :return [169 2]}} (go/func ^{:go/pos {:name-pos [164 6]}} ClosePayload "ClosePayload is a Close frame's payload: the status code and the reason (none for code 0, §5.5.1; 1005 and 1006 are never\nsent, §7.4.1).\n" ^{:tag ^{:go/pos {:lbrack [164 44]}} (slice ^{:go/pos {:name-pos [164 46]}} byte) :go/pos {:closing [164 42] :opening [164 18]}} [^{:tag ^{:go/pos {:name-pos [164 24]}} int :go/pos {:name-pos [164 19]}} code ^{:tag ^{:go/pos {:name-pos [164 36]}} string :go/pos {:name-pos [164 29]}} reason]
+  ^{:go/pos {:if [165 2] :lbrace [165 47] :rbrace [167 2]}} (when ^{:go/ops [[165 15] [165 31]] :go/pos {:op-pos [165 31]}} (or ^{:go/apos {2 [165 13]} :go/pos {:op-pos [165 10]}} (== ^{:go/pos {:name-pos [165 5]}} code 0) ^{:go/apos {2 [165 26]} :go/pos {:op-pos [165 23]}} (== ^{:go/pos {:name-pos [165 18]}} code 1005) ^{:go/apos {2 [165 42]} :go/pos {:op-pos [165 39]}} (== ^{:go/pos {:name-pos [165 34]}} code 1006))
+    ^{:go/apos {1 [166 10]} :go/pos {:return [166 3]}} (return nil))
+
+  (let [^{:go/pos {:name-pos [168 2] :tok-pos [168 4]}} b ^{:go/pos {:lbrace [168 13] :rbrace [168 41]}} (lit ^{:go/pos {:lbrack [168 7]}} (slice ^{:go/pos {:name-pos [168 9]}} byte) ^{:go/pos {:lparen [168 18] :rparen [168 28]}} (conv ^{:go/pos {:name-pos [168 14]}} byte ^{:go/apos {2 [168 27]} :go/pos {:op-pos [168 24]}} (>> ^{:go/pos {:name-pos [168 19]}} code 8)) ^{:go/pos {:lparen [168 35] :rparen [168 40]}} (conv ^{:go/pos {:name-pos [168 31]}} byte ^{:go/pos {:name-pos [168 36]}} code))]
+    ^{:go/pos {:ellipsis [169 25] :lparen [169 15] :rparen [169 28]}} (^{:go/pos {:name-pos [169 9]}} append ^{:go/pos {:name-pos [169 16]}} b (spread ^{:go/pos {:name-pos [169 19]}} reason))))
+
+
+
+^{:go/pos {:doc [172 1] :func [173 1] :lbrace [173 48] :rbrace [188 1]}} (go/func ^{:go/pos {:name-pos [173 6]}} ParseClose "ParseClose is a received Close frame's code (1005 when it has none) and reason; an invalid one is a protocol error.\n" ^{:go/pos {:closing [173 25] :opening [173 16]}} [^{:tag ^{:go/pos {:lbrack [173 19]}} (slice ^{:go/pos {:name-pos [173 21]}} byte) :go/pos {:name-pos [173 17]}} p] :results ^{:go/pos {:closing [173 46] :opening [173 27]}} [^{:go/pos {:name-pos [173 28]}} int ^{:go/pos {:name-pos [173 33]}} string ^{:go/pos {:name-pos [173 41]}} error]
+  ^{:go/pos {:if [174 2] :lbrace [174 17] :rbrace [176 2]}} (when ^{:go/apos {2 [174 15]} :go/pos {:op-pos [174 12]}} (== ^{:go/pos {:lparen [174 8] :rparen [174 10]}} (^{:go/pos {:name-pos [174 5]}} len ^{:go/pos {:name-pos [174 9]}} p) 0)
+    ^{:go/apos {1 [175 10] 2 [175 16] 3 [175 20]} :go/pos {:return [175 3]}} (return 1005 "" nil))
+
+  ^{:go/pos {:if [177 2] :lbrace [177 17] :rbrace [179 2]}} (when ^{:go/apos {2 [177 15]} :go/pos {:op-pos [177 12]}} (== ^{:go/pos {:lparen [177 8] :rparen [177 10]}} (^{:go/pos {:name-pos [177 5]}} len ^{:go/pos {:name-pos [177 9]}} p) 1)
+    ^{:go/apos {1 [178 10] 2 [178 13]} :go/pos {:return [178 3]}} (return 0 "" ^{:go/pos {:op-pos [178 17]}} (addr ^{:go/apos {2 [178 29] 3 [178 35]} :go/pos {:lbrace [178 28] :rbrace [178 62]}} (lit ^{:go/pos {:name-pos [178 18]}} CloseError 1002 "a close frame of one byte"))))
+
+  (let [^{:go/pos {:name-pos [180 2] :tok-pos [180 7]}} code ^{:go/pos {:lparen [180 13] :rparen [180 40]}} (conv ^{:go/pos {:name-pos [180 10]}} int ^{:go/pos {:dot [180 30] :lparen [180 37] :name-pos [180 31] :rparen [180 39]}} (.Uint16 ^{:go/pos {:dot [180 20] :name-pos [180 21] :x-pos [180 14]}} binary/BigEndian ^{:go/pos {:name-pos [180 38]}} p))]
+    ^{:go/pos {:if [181 2] :lbrace [181 27] :rbrace [183 2]}} (when ^{:go/pos {:op-pos [181 5]}} (not ^{:go/pos {:lparen [181 20] :rparen [181 25]}} (^{:go/pos {:name-pos [181 6]}} validCloseCode ^{:go/pos {:name-pos [181 21]}} code))
+      ^{:go/apos {1 [182 10] 2 [182 13]} :go/pos {:return [182 3]}} (return 0 "" ^{:go/pos {:op-pos [182 17]}} (addr ^{:go/apos {2 [182 29] 3 [182 35]} :go/pos {:lbrace [182 28] :rbrace [182 58]}} (lit ^{:go/pos {:name-pos [182 18]}} CloseError 1002 "an invalid close code"))))
+
+    ^{:go/pos {:if [184 2] :lbrace [184 24] :rbrace [186 2]}} (when ^{:go/pos {:op-pos [184 5]}} (not ^{:go/pos {:lparen [184 16] :rparen [184 22]}} (^{:go/pos {:dot [184 10] :name-pos [184 11] :x-pos [184 6]}} utf8/Valid ^{:go/apos {2 [184 19]} :go/pos {:lbrack [184 18] :rbrack [184 21]}} (subslice ^{:go/pos {:name-pos [184 17]}} p 2)))
+      ^{:go/apos {1 [185 10] 2 [185 13]} :go/pos {:return [185 3]}} (return 0 "" ^{:go/pos {:op-pos [185 17]}} (addr ^{:go/apos {2 [185 29] 3 [185 35]} :go/pos {:lbrace [185 28] :rbrace [185 61]}} (lit ^{:go/pos {:name-pos [185 18]}} CloseError 1007 "a close reason not UTF-8"))))
+
+    ^{:go/apos {3 [187 30]} :go/pos {:return [187 2]}} (return ^{:go/pos {:name-pos [187 9]}} code ^{:go/pos {:lparen [187 21] :rparen [187 27]}} (conv ^{:go/pos {:name-pos [187 15]}} string ^{:go/apos {2 [187 24]} :go/pos {:lbrack [187 23] :rbrack [187 26]}} (subslice ^{:go/pos {:name-pos [187 22]}} p 2)) nil)))
+
+
+
+^{:go/apos {5 [196 9]} :go/pos {:doc [190 1] :func [191 1] :lbrace [191 33] :rbrace [197 1] :return [196 2]}} (go/func ^{:go/pos {:name-pos [191 6]}} validCloseCode "validCloseCode: a code a peer may send (§7.4.1, §7.4.2: 1000-1003, 1007-1011, 1012-1014 registered since, 3000-4999).\n" ^{:tag ^{:go/pos {:name-pos [191 28]}} bool :go/pos {:closing [191 26] :opening [191 20]}} [^{:tag ^{:go/pos {:name-pos [191 23]}} int :go/pos {:name-pos [191 21]}} c]
+  ^{:go/pos {:lbrace [192 9] :rbrace [195 2] :switch [192 2]}} (switch
+    ^{:go/pos {:case [193 2] :colon [193 77]}} (case [^{:go/pos {:op-pos [193 17]}} (and ^{:go/apos {2 [193 12]} :go/pos {:op-pos [193 9]}} (>= ^{:go/pos {:name-pos [193 7]}} c 1000) ^{:go/apos {2 [193 25]} :go/pos {:op-pos [193 22]}} (<= ^{:go/pos {:name-pos [193 20]}} c 1003)) ^{:go/pos {:op-pos [193 41]}} (and ^{:go/apos {2 [193 36]} :go/pos {:op-pos [193 33]}} (>= ^{:go/pos {:name-pos [193 31]}} c 1007) ^{:go/apos {2 [193 49]} :go/pos {:op-pos [193 46]}} (<= ^{:go/pos {:name-pos [193 44]}} c 1014)) ^{:go/pos {:op-pos [193 65]}} (and ^{:go/apos {2 [193 60]} :go/pos {:op-pos [193 57]}} (>= ^{:go/pos {:name-pos [193 55]}} c 3000) ^{:go/apos {2 [193 73]} :go/pos {:op-pos [193 70]}} (<= ^{:go/pos {:name-pos [193 68]}} c 4999))]
+      ^{:go/apos {1 [194 10]} :go/pos {:return [194 3]}} (return true)))
+
+  false)
+
+
+
+
+^{:go/pos {:doc [199 1] :tok-pos [201 1]}} (go/type ^{:go/pos {:name-pos [201 6]}} Event "Event is what a WebSocket connection reports: a message (Text or binary Data), a ping or a pong, or its close (Code, Reason;\n1006 when the connection ended without a Close frame).\n" ^{:go/pos {:lbrace [201 19] :rbrace [207 1] :struct [201 12]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [202 9]}} string :go/pos {:name-pos [202 2]}} Kind ; "message", "ping", "pong", "close"
+    ^{:tag ^{:go/pos {:name-pos [203 9]}} bool :go/pos {:name-pos [203 2]}} Text
+    ^{:tag ^{:go/pos {:lbrack [204 9]}} (slice ^{:go/pos {:name-pos [204 11]}} byte) :go/pos {:name-pos [204 2]}} Data
+    ^{:tag ^{:go/pos {:name-pos [205 9]}} int :go/pos {:name-pos [205 2]}} Code
+    ^{:tag ^{:go/pos {:name-pos [206 9]}} string :go/pos {:name-pos [206 2]}} Reason))
+
+
+
+^{:go/pos {:doc [209 1] :tok-pos [210 1]}} (go/type ^{:go/pos {:name-pos [210 6]}} WS "WS is one side of a WebSocket connection: its writes (from any goroutine, serialized) and its read loop.\n" ^{:go/pos {:lbrace [210 16] :rbrace [222 1] :struct [210 9]}} (struct
+    ^{:tag ^{:go/pos {:dot [211 12] :name-pos [211 13] :x-pos [211 9]}} net/Conn :go/pos {:name-pos [211 2]}} c
+    ^{:tag ^{:go/pos {:star [212 9]}} (* ^{:go/pos {:dot [212 15] :name-pos [212 16] :x-pos [212 10]}} bufio/Reader) :go/pos {:name-pos [212 2]}} br
+    ^{:tag ^{:go/pos {:name-pos [213 9]}} bool :go/pos {:name-pos [213 2]}} client
+    ^{:tag ^{:go/pos {:dot [214 13] :name-pos [214 14] :x-pos [214 9]}} sync/Mutex :go/pos {:name-pos [214 2]}} mu
+    ^{:tag ^{:go/pos {:name-pos [215 9]}} bool :go/pos {:name-pos [215 2]}} closed ; a Close frame sent
+
+    ^{:tag ^{:go/pos {:name-pos [217 13]}} int64 :doc "MaxMessage bounds a message's bytes (default 16 MiB, Bun's maxPayloadLength)\n" :go/pos {:name-pos [217 2]}} MaxMessage
+
+    ^{:tag ^{:go/pos {:name-pos [219 11]}} bool :doc "AutoPong answers a ping with a pong (both of Bun's sides do)\n" :go/pos {:name-pos [219 2]}} AutoPong
+
+    ^{:tag ^{:go/pos {:name-pos [221 7]}} int64 :doc "Sent counts the bytes written\n" :go/pos {:name-pos [221 2]}} Sent))
+
+
+
+^{:go/pos {:doc [224 1] :func [225 1] :lbrace [225 59] :rbrace [227 1] :return [226 2]}} (go/func ^{:go/pos {:name-pos [225 6]}} NewWS "NewWS is a WebSocket over the connection (its reader holding what followed the handshake); client: this side masks.\n" ^{:tag ^{:go/pos {:star [225 55]}} (* ^{:go/pos {:name-pos [225 56]}} WS) :go/pos {:closing [225 53] :opening [225 11]}} [^{:tag ^{:go/pos {:dot [225 17] :name-pos [225 18] :x-pos [225 14]}} net/Conn :go/pos {:name-pos [225 12]}} c ^{:tag ^{:go/pos {:star [225 27]}} (* ^{:go/pos {:dot [225 33] :name-pos [225 34] :x-pos [225 28]}} bufio/Reader) :go/pos {:name-pos [225 24]}} br ^{:tag ^{:go/pos {:name-pos [225 49]}} bool :go/pos {:name-pos [225 42]}} client]
+  ^{:go/pos {:op-pos [226 9]}} (addr ^{:go/acolon {2 [226 14] 4 [226 21] 6 [226 33] 8 [226 53] 10 [226 73]} :go/apos {2 [226 13] 4 [226 19] 6 [226 27] 8 [226 43] 10 [226 65] 11 [226 75]} :go/pos {:lbrace [226 12] :rbrace [226 79]}} (lit ^{:go/pos {:name-pos [226 10]}} WS :c ^{:go/pos {:name-pos [226 16]}} c :br ^{:go/pos {:name-pos [226 23]}} br :client ^{:go/pos {:name-pos [226 35]}} client :MaxMessage ^{:go/apos {1 [226 55] 2 [226 61]} :go/pos {:op-pos [226 58]}} (<< 16 20) :AutoPong true)))
+
+
+
+^{:go/pos {:doc [229 1] :func [230 1] :lbrace [230 30] :rbrace [232 1] :return [231 2]}} (go/method ^{:go/pos {:name-pos [230 14]}} Conn "Conn is the WebSocket's connection (the sandbox's own: setSocketOptions' buffers, arbace/js/bun).\n" ^{:tag ^{:go/pos {:dot [230 24] :name-pos [230 25] :x-pos [230 21]}} net/Conn :go/pos {:closing [230 19] :opening [230 18] :recv-closing [230 12] :recv-opening [230 6]}} [^{:tag ^{:go/pos {:star [230 9]}} (* ^{:go/pos {:name-pos [230 10]}} WS) :go/pos {:name-pos [230 7]}} w]
+  ^{:go/pos {:dot [231 10] :name-pos [231 11]}} (.-c ^{:go/pos {:name-pos [231 9]}} w))
+
+
+
+^{:go/pos {:doc [234 1] :func [235 1] :lbrace [235 48] :rbrace [248 1] :return [247 2]}} (go/method ^{:go/pos {:name-pos [235 14]}} Send "Send writes one frame of a message (fin) or a control frame; false when a Close frame was sent already or the write failed.\n" ^{:tag ^{:go/pos {:name-pos [235 43]}} bool :go/pos {:closing [235 41] :opening [235 18] :recv-closing [235 12] :recv-opening [235 6]}} [^{:tag ^{:go/pos {:star [235 9]}} (* ^{:go/pos {:name-pos [235 10]}} WS) :go/pos {:name-pos [235 7]}} w ^{:tag ^{:go/pos {:name-pos [235 22]}} int :go/pos {:name-pos [235 19]}} op ^{:tag ^{:go/pos {:lbrack [235 35]}} (slice ^{:go/pos {:name-pos [235 37]}} byte) :go/pos {:name-pos [235 27]}} payload]
+  ^{:go/pos {:dot [236 6] :lparen [236 11] :name-pos [236 7] :rparen [236 12]}} (.Lock ^{:go/pos {:dot [236 3] :name-pos [236 4]}} (.-mu ^{:go/pos {:name-pos [236 2]}} w))
+  ^{:go/pos {:defer [237 2]}} (defer ^{:go/pos {:dot [237 12] :lparen [237 19] :name-pos [237 13] :rparen [237 20]}} (.Unlock ^{:go/pos {:dot [237 9] :name-pos [237 10]}} (.-mu ^{:go/pos {:name-pos [237 8]}} w)))
+  ^{:go/pos {:if [238 2] :lbrace [238 14] :rbrace [240 2]}} (when ^{:go/pos {:dot [238 6] :name-pos [238 7]}} (.-closed ^{:go/pos {:name-pos [238 5]}} w)
+    ^{:go/apos {1 [239 10]} :go/pos {:return [239 3]}} (return false))
+
+  (let [^{:go/pos {:name-pos [241 2] :tok-pos [241 4]}} b ^{:go/apos {1 [241 19] 2 [241 24]} :go/pos {:lparen [241 18] :rparen [241 51]}} (^{:go/pos {:name-pos [241 7]}} AppendFrame nil true ^{:go/pos {:name-pos [241 30]}} op ^{:go/pos {:name-pos [241 34]}} payload ^{:go/pos {:dot [241 44] :name-pos [241 45]}} (.-client ^{:go/pos {:name-pos [241 43]}} w))]
+    ^{:go/pos {:if [242 2] :lbrace [242 19] :rbrace [244 2]}} (when ^{:go/pos {:op-pos [242 8]}} (== ^{:go/pos {:name-pos [242 5]}} op ^{:go/pos {:name-pos [242 11]}} OpClose)
+      ^{:go/apos {2 [243 14]} :go/pos {:tok-pos [243 12]}} (set! ^{:go/pos {:dot [243 4] :name-pos [243 5]}} (.-closed ^{:go/pos {:name-pos [243 3]}} w) true))
+
+    (let [^{:go/pos {:tok-pos [245 9]}} (values ^{:go/pos {:name-pos [245 2]}} n ^{:go/pos {:name-pos [245 5]}} err) ^{:go/pos {:dot [245 15] :lparen [245 21] :name-pos [245 16] :rparen [245 23]}} (.Write ^{:go/pos {:dot [245 13] :name-pos [245 14]}} (.-c ^{:go/pos {:name-pos [245 12]}} w) ^{:go/pos {:name-pos [245 22]}} b)]
+      ^{:go/pos {:tok-pos [246 9]}} (set! ^{:go/pos {:dot [246 3] :name-pos [246 4]}} (.-Sent ^{:go/pos {:name-pos [246 2]}} w) + ^{:go/pos {:lparen [246 17] :rparen [246 19]}} (conv ^{:go/pos {:name-pos [246 12]}} int64 ^{:go/pos {:name-pos [246 18]}} n))
+      ^{:go/apos {2 [247 16]} :go/pos {:op-pos [247 13]}} (== ^{:go/pos {:name-pos [247 9]}} err nil))))
+
+
+
+
+^{:go/pos {:doc [250 1] :func [252 1] :lbrace [252 45] :rbrace [254 1]}} (go/method ^{:go/pos {:name-pos [252 14]}} Close "Close starts the closing handshake: a Close frame with the code and the reason (§7.1.2); the read loop ends when the peer\nanswers or the connection ends.\n" ^{:go/pos {:closing [252 43] :opening [252 19] :recv-closing [252 12] :recv-opening [252 6]}} [^{:tag ^{:go/pos {:star [252 9]}} (* ^{:go/pos {:name-pos [252 10]}} WS) :go/pos {:name-pos [252 7]}} w ^{:tag ^{:go/pos {:name-pos [252 25]}} int :go/pos {:name-pos [252 20]}} code ^{:tag ^{:go/pos {:name-pos [252 37]}} string :go/pos {:name-pos [252 30]}} reason]
+  ^{:go/pos {:dot [253 3] :lparen [253 8] :name-pos [253 4] :rparen [253 44]}} (.Send ^{:go/pos {:name-pos [253 2]}} w ^{:go/pos {:name-pos [253 9]}} OpClose ^{:go/pos {:lparen [253 30] :rparen [253 43]}} (^{:go/pos {:name-pos [253 18]}} ClosePayload ^{:go/pos {:name-pos [253 31]}} code ^{:go/pos {:name-pos [253 37]}} reason)))
+
+
+
+^{:go/pos {:doc [256 1] :func [257 1] :lbrace [257 26] :rbrace [259 1]}} (go/method ^{:go/pos {:name-pos [257 14]}} Terminate "Terminate closes the connection without the handshake.\n" ^{:go/pos {:closing [257 24] :opening [257 23] :recv-closing [257 12] :recv-opening [257 6]}} [^{:tag ^{:go/pos {:star [257 9]}} (* ^{:go/pos {:name-pos [257 10]}} WS) :go/pos {:name-pos [257 7]}} w]
+  ^{:go/pos {:dot [258 5] :lparen [258 11] :name-pos [258 6] :rparen [258 12]}} (.Close ^{:go/pos {:dot [258 3] :name-pos [258 4]}} (.-c ^{:go/pos {:name-pos [258 2]}} w)))
+
+
+
+
+
+^{:go/pos {:doc [261 1] :func [264 1] :lbrace [264 34] :rbrace [337 1]}} (go/method ^{:go/pos {:name-pos [264 14]}} Run "Run reads frames until the connection closes, reporting each event to on (from this goroutine); messages assembled from\ntheir fragments (§5.4), text checked as UTF-8 (1007), a ping answered by a pong, a Close answered by a Close (§5.5.1) and\nthe connection then closed by the server (or, on the client, after the server's close).\n" ^{:go/pos {:closing [264 32] :opening [264 17] :recv-closing [264 12] :recv-opening [264 6]}} [^{:tag ^{:go/pos {:star [264 9]}} (* ^{:go/pos {:name-pos [264 10]}} WS) :go/pos {:name-pos [264 7]}} w ^{:tag ^{:go/pos {:func [264 21]}} (func ^{:go/pos {:closing [264 31] :opening [264 25]}} [^{:go/pos {:name-pos [264 26]}} Event]) :go/pos {:name-pos [264 18]}} on]
+  (let ^{:go/apos {3 [266 11]}} [^{:tag ^{:go/pos {:lbrack [265 10]}} (slice ^{:go/pos {:name-pos [265 12]}} byte) :go/pos {:name-pos [265 6] :tok-pos [265 2]}} msg (zero ^{:go/pos {:lbrack [265 10]}} (slice ^{:go/pos {:name-pos [265 12]}} byte))
+      ^{:go/pos {:name-pos [266 2] :tok-pos [266 8]}} msgOp -1
+      ^{:go/pos {:name-pos [267 2] :tok-pos [267 7]}} fail ^{:go/pos {:func [267 10] :lbrace [267 37] :rbrace [271 2]}} (fn ^{:go/pos {:closing [267 35] :opening [267 14]}} [^{:tag ^{:go/pos {:name-pos [267 20]}} int :go/pos {:name-pos [267 15]}} code ^{:tag ^{:go/pos {:name-pos [267 29]}} string :go/pos {:name-pos [267 25]}} msg]
+        ^{:go/pos {:dot [268 4] :lparen [268 10] :name-pos [268 5] :rparen [268 20]}} (.Close ^{:go/pos {:name-pos [268 3]}} w ^{:go/pos {:name-pos [268 11]}} code ^{:go/pos {:name-pos [268 17]}} msg)
+        ^{:go/pos {:dot [269 6] :lparen [269 12] :name-pos [269 7] :rparen [269 13]}} (.Close ^{:go/pos {:dot [269 4] :name-pos [269 5]}} (.-c ^{:go/pos {:name-pos [269 3]}} w))
+        ^{:go/pos {:lparen [270 5] :rparen [270 51]}} (^{:go/pos {:name-pos [270 3]}} on ^{:go/acolon {2 [270 16] 4 [270 31] 6 [270 45]} :go/apos {2 [270 12] 3 [270 18] 4 [270 27] 6 [270 39]} :go/pos {:lbrace [270 11] :rbrace [270 50]}} (lit ^{:go/pos {:name-pos [270 6]}} Event :Kind "close" :Code ^{:go/pos {:name-pos [270 33]}} code :Reason ^{:go/pos {:name-pos [270 47]}} msg)))]
+
+    ^{:go/pos {:for [272 2] :lbrace [272 6] :rbrace [336 2]}} (while true
+      (let [^{:go/pos {:tok-pos [273 10]}} (values ^{:go/pos {:name-pos [273 3]}} f ^{:go/pos {:name-pos [273 6]}} err) ^{:go/pos {:lparen [273 22] :rparen [273 52]}} (^{:go/pos {:name-pos [273 13]}} ReadFrame ^{:go/pos {:dot [273 24] :name-pos [273 25]}} (.-br ^{:go/pos {:name-pos [273 23]}} w) ^{:go/pos {:op-pos [273 29]}} (not ^{:go/pos {:dot [273 31] :name-pos [273 32]}} (.-client ^{:go/pos {:name-pos [273 30]}} w)) ^{:go/pos {:dot [273 41] :name-pos [273 42]}} (.-MaxMessage ^{:go/pos {:name-pos [273 40]}} w))]
+        ^{:go/pos {:if [274 3] :lbrace [274 17] :rbrace [283 3]}} (when ^{:go/apos {2 [274 13]} :go/pos {:op-pos [274 10]}} (!= ^{:go/pos {:name-pos [274 6]}} err nil)
+          (let [^{:tag ^{:go/pos {:star [275 11]}} (* ^{:go/pos {:name-pos [275 12]}} CloseError) :go/pos {:name-pos [275 8] :tok-pos [275 4]}} ce (zero ^{:go/pos {:star [275 11]}} (* ^{:go/pos {:name-pos [275 12]}} CloseError))]
+            ^{:go/pos {:if [276 4] :lbrace [276 27] :rbrace [279 4]}} (when ^{:go/pos {:lparen [276 16] :rparen [276 25]}} (^{:go/pos {:dot [276 13] :name-pos [276 14] :x-pos [276 7]}} errors/As ^{:go/pos {:name-pos [276 17]}} err ^{:go/pos {:op-pos [276 22]}} (addr ^{:go/pos {:name-pos [276 23]}} ce))
+              ^{:go/pos {:lparen [277 9] :rparen [277 25]}} (^{:go/pos {:name-pos [277 5]}} fail ^{:go/pos {:dot [277 12] :name-pos [277 13]}} (.-Code ^{:go/pos {:name-pos [277 10]}} ce) ^{:go/pos {:dot [277 21] :name-pos [277 22]}} (.-Msg ^{:go/pos {:name-pos [277 19]}} ce))
+              ^{:go/pos {:return [278 5]}} (return))
+
+            ^{:go/pos {:dot [280 7] :lparen [280 13] :name-pos [280 8] :rparen [280 14]}} (.Close ^{:go/pos {:dot [280 5] :name-pos [280 6]}} (.-c ^{:go/pos {:name-pos [280 4]}} w))
+            ^{:go/pos {:lparen [281 6] :rparen [281 39]}} (^{:go/pos {:name-pos [281 4]}} on ^{:go/acolon {2 [281 17] 4 [281 32]} :go/apos {2 [281 13] 3 [281 19] 4 [281 28] 5 [281 34]} :go/pos {:lbrace [281 12] :rbrace [281 38]}} (lit ^{:go/pos {:name-pos [281 7]}} Event :Kind "close" :Code 1006))
+            ^{:go/pos {:return [282 4]}} (return)))
+
+        ^{:go/pos {:lbrace [284 15] :rbrace [335 3] :switch [284 3]}} (switch ^{:go/pos {:dot [284 11] :name-pos [284 12]}} (.-Op ^{:go/pos {:name-pos [284 10]}} f)
+          ^{:go/pos {:case [285 3] :colon [285 14]}} (case [^{:go/pos {:name-pos [285 8]}} OpPing]
+            ^{:go/pos {:if [286 4] :lbrace [286 18] :rbrace [288 4]}} (when ^{:go/pos {:dot [286 8] :name-pos [286 9]}} (.-AutoPong ^{:go/pos {:name-pos [286 7]}} w)
+              ^{:go/pos {:dot [287 6] :lparen [287 11] :name-pos [287 7] :rparen [287 29]}} (.Send ^{:go/pos {:name-pos [287 5]}} w ^{:go/pos {:name-pos [287 12]}} OpPong ^{:go/pos {:dot [287 21] :name-pos [287 22]}} (.-Payload ^{:go/pos {:name-pos [287 20]}} f)))
+
+            ^{:go/pos {:lparen [289 6] :rparen [289 43]}} (^{:go/pos {:name-pos [289 4]}} on ^{:go/acolon {2 [289 17] 4 [289 31]} :go/apos {2 [289 13] 3 [289 19] 4 [289 27]} :go/pos {:lbrace [289 12] :rbrace [289 42]}} (lit ^{:go/pos {:name-pos [289 7]}} Event :Kind "ping" :Data ^{:go/pos {:dot [289 34] :name-pos [289 35]}} (.-Payload ^{:go/pos {:name-pos [289 33]}} f))))
+          ^{:go/pos {:case [290 3] :colon [290 14]}} (case [^{:go/pos {:name-pos [290 8]}} OpPong]
+            ^{:go/pos {:lparen [291 6] :rparen [291 43]}} (^{:go/pos {:name-pos [291 4]}} on ^{:go/acolon {2 [291 17] 4 [291 31]} :go/apos {2 [291 13] 3 [291 19] 4 [291 27]} :go/pos {:lbrace [291 12] :rbrace [291 42]}} (lit ^{:go/pos {:name-pos [291 7]}} Event :Kind "pong" :Data ^{:go/pos {:dot [291 34] :name-pos [291 35]}} (.-Payload ^{:go/pos {:name-pos [291 33]}} f))))
+          ^{:go/pos {:case [292 3] :colon [292 15]}} (case [^{:go/pos {:name-pos [292 8]}} OpClose]
+            (let [^{:go/pos {:tok-pos [293 22]}} (values ^{:go/pos {:name-pos [293 4]}} code ^{:go/pos {:name-pos [293 10]}} reason ^{:go/pos {:name-pos [293 18]}} err) ^{:go/pos {:lparen [293 35] :rparen [293 45]}} (^{:go/pos {:name-pos [293 25]}} ParseClose ^{:go/pos {:dot [293 37] :name-pos [293 38]}} (.-Payload ^{:go/pos {:name-pos [293 36]}} f))]
+              ^{:go/pos {:if [294 4] :lbrace [294 18] :rbrace [298 4]}} (when ^{:go/apos {2 [294 14]} :go/pos {:op-pos [294 11]}} (!= ^{:go/pos {:name-pos [294 7]}} err nil)
+                (let [^{:go/pos {:name-pos [295 5] :tok-pos [295 8]}} ce ^{:go/pos {:dot [295 14] :lparen [295 15] :rparen [295 27]}} (assert ^{:go/pos {:star [295 16]}} (* ^{:go/pos {:name-pos [295 17]}} CloseError) ^{:go/pos {:name-pos [295 11]}} err)]
+                  ^{:go/pos {:lparen [296 9] :rparen [296 25]}} (^{:go/pos {:name-pos [296 5]}} fail ^{:go/pos {:dot [296 12] :name-pos [296 13]}} (.-Code ^{:go/pos {:name-pos [296 10]}} ce) ^{:go/pos {:dot [296 21] :name-pos [296 22]}} (.-Msg ^{:go/pos {:name-pos [296 19]}} ce))
+                  ^{:go/pos {:return [297 5]}} (return)))
+
+              (let [^{:go/pos {:name-pos [299 4] :tok-pos [299 9]}} echo ^{:go/pos {:name-pos [299 12]}} code]
+                ^{:go/pos {:if [300 4] :lbrace [300 20] :rbrace [302 4]}} (when ^{:go/apos {2 [300 15]} :go/pos {:op-pos [300 12]}} (== ^{:go/pos {:name-pos [300 7]}} echo 1005)
+                  ^{:go/apos {2 [301 12]} :go/pos {:tok-pos [301 10]}} (set! ^{:go/pos {:name-pos [301 5]}} echo 0))
+
+                ^{:go/pos {:dot [303 5] :lparen [303 10] :name-pos [303 6] :rparen [303 42]}} (.Send ^{:go/pos {:name-pos [303 4]}} w ^{:go/pos {:name-pos [303 11]}} OpClose ^{:go/apos {2 [303 39]} :go/pos {:lparen [303 32] :rparen [303 41]}} (^{:go/pos {:name-pos [303 20]}} ClosePayload ^{:go/pos {:name-pos [303 33]}} echo ""))
+                ^{:go/pos {:dot [304 7] :lparen [304 13] :name-pos [304 8] :rparen [304 14]}} (.Close ^{:go/pos {:dot [304 5] :name-pos [304 6]}} (.-c ^{:go/pos {:name-pos [304 4]}} w))
+                ^{:go/pos {:lparen [305 6] :rparen [305 55]}} (^{:go/pos {:name-pos [305 4]}} on ^{:go/acolon {2 [305 17] 4 [305 32] 6 [305 46]} :go/apos {2 [305 13] 3 [305 19] 4 [305 28] 6 [305 40]} :go/pos {:lbrace [305 12] :rbrace [305 54]}} (lit ^{:go/pos {:name-pos [305 7]}} Event :Kind "close" :Code ^{:go/pos {:name-pos [305 34]}} code :Reason ^{:go/pos {:name-pos [305 48]}} reason))
+                ^{:go/pos {:return [306 4]}} (return))))
+          ^{:go/pos {:case [307 3] :colon [307 24]}} (case [^{:go/pos {:name-pos [307 8]}} OpText ^{:go/pos {:name-pos [307 16]}} OpBinary]
+            ^{:go/pos {:if [308 4] :lbrace [308 18] :rbrace [311 4]}} (when ^{:go/apos {2 [308 16]} :go/pos {:op-pos [308 13]}} (>= ^{:go/pos {:name-pos [308 7]}} msgOp 0)
+              ^{:go/apos {1 [309 10] 2 [309 16]} :go/pos {:lparen [309 9] :rparen [309 55]}} (^{:go/pos {:name-pos [309 5]}} fail 1002 "a new message inside a fragmented one")
+              ^{:go/pos {:return [310 5]}} (return))
+
+            ^{:go/pos {:tok-pos [312 15]}} (set! (values ^{:go/pos {:name-pos [312 4]}} msgOp ^{:go/pos {:name-pos [312 11]}} msg) (values ^{:go/pos {:dot [312 18] :name-pos [312 19]}} (.-Op ^{:go/pos {:name-pos [312 17]}} f) ^{:go/pos {:dot [312 24] :name-pos [312 25]}} (.-Payload ^{:go/pos {:name-pos [312 23]}} f)))
+            ^{:go/pos {:tok-pos [313 4]}} (fallthrough))
+          ^{:go/pos {:case [314 3] :colon [314 18]}} (case [^{:go/pos {:name-pos [314 8]}} OpContinue]
+            ^{:go/pos {:if [315 4] :lbrace [315 26] :rbrace [325 4]}} (when ^{:go/pos {:op-pos [315 12]}} (== ^{:go/pos {:dot [315 8] :name-pos [315 9]}} (.-Op ^{:go/pos {:name-pos [315 7]}} f) ^{:go/pos {:name-pos [315 15]}} OpContinue)
+              ^{:go/pos {:if [316 5] :lbrace [316 18] :rbrace [319 5]}} (when ^{:go/apos {2 [316 16]} :go/pos {:op-pos [316 14]}} (< ^{:go/pos {:name-pos [316 8]}} msgOp 0)
+                ^{:go/apos {1 [317 11] 2 [317 17]} :go/pos {:lparen [317 10] :rparen [317 51]}} (^{:go/pos {:name-pos [317 6]}} fail 1002 "a continuation outside a message")
+                ^{:go/pos {:return [318 6]}} (return))
+
+              ^{:go/pos {:tok-pos [320 9]}} (set! ^{:go/pos {:name-pos [320 5]}} msg ^{:go/pos {:ellipsis [320 32] :lparen [320 17] :rparen [320 35]}} (^{:go/pos {:name-pos [320 11]}} append ^{:go/pos {:name-pos [320 18]}} msg (spread ^{:go/pos {:dot [320 24] :name-pos [320 25]}} (.-Payload ^{:go/pos {:name-pos [320 23]}} f))))
+              ^{:go/pos {:if [321 5] :lbrace [321 59] :rbrace [324 5]}} (when ^{:go/pos {:op-pos [321 25]}} (and ^{:go/apos {2 [321 23]} :go/pos {:op-pos [321 21]}} (> ^{:go/pos {:dot [321 9] :name-pos [321 10]}} (.-MaxMessage ^{:go/pos {:name-pos [321 8]}} w) 0) ^{:go/pos {:op-pos [321 44]}} (> ^{:go/pos {:lparen [321 33] :rparen [321 42]}} (conv ^{:go/pos {:name-pos [321 28]}} int64 ^{:go/pos {:lparen [321 37] :rparen [321 41]}} (^{:go/pos {:name-pos [321 34]}} len ^{:go/pos {:name-pos [321 38]}} msg)) ^{:go/pos {:dot [321 47] :name-pos [321 48]}} (.-MaxMessage ^{:go/pos {:name-pos [321 46]}} w)))
+                ^{:go/apos {1 [322 11] 2 [322 17]} :go/pos {:lparen [322 10] :rparen [322 50]}} (^{:go/pos {:name-pos [322 6]}} fail 1009 "a message larger than the limit")
+                ^{:go/pos {:return [323 6]}} (return)))
+
+
+            ^{:go/pos {:if [326 4] :lbrace [326 14] :rbrace [328 4]}} (when ^{:go/pos {:op-pos [326 7]}} (not ^{:go/pos {:dot [326 9] :name-pos [326 10]}} (.-Fin ^{:go/pos {:name-pos [326 8]}} f))
+              ^{:go/pos {:tok-pos [327 5]}} (continue))
+
+            ^{:go/pos {:if [329 4] :lbrace [329 43] :rbrace [332 4]}} (when ^{:go/pos {:op-pos [329 23]}} (and ^{:go/pos {:op-pos [329 13]}} (== ^{:go/pos {:name-pos [329 7]}} msgOp ^{:go/pos {:name-pos [329 16]}} OpText) ^{:go/pos {:op-pos [329 26]}} (not ^{:go/pos {:lparen [329 37] :rparen [329 41]}} (^{:go/pos {:dot [329 31] :name-pos [329 32] :x-pos [329 27]}} utf8/Valid ^{:go/pos {:name-pos [329 38]}} msg)))
+              ^{:go/apos {1 [330 10] 2 [330 16]} :go/pos {:lparen [330 9] :rparen [330 42]}} (^{:go/pos {:name-pos [330 5]}} fail 1007 "a text message not UTF-8")
+              ^{:go/pos {:return [331 5]}} (return))
+
+            ^{:go/pos {:lparen [333 6] :rparen [333 63]}} (^{:go/pos {:name-pos [333 4]}} on ^{:go/acolon {2 [333 17] 4 [333 34] 6 [333 57]} :go/apos {2 [333 13] 3 [333 19] 4 [333 30] 6 [333 53]} :go/pos {:lbrace [333 12] :rbrace [333 62]}} (lit ^{:go/pos {:name-pos [333 7]}} Event :Kind "message" :Text ^{:go/pos {:op-pos [333 42]}} (== ^{:go/pos {:name-pos [333 36]}} msgOp ^{:go/pos {:name-pos [333 45]}} OpText) :Data ^{:go/pos {:name-pos [333 59]}} msg))
+            ^{:go/pos {:tok-pos [334 15]}} (set! (values ^{:go/pos {:name-pos [334 4]}} msg ^{:go/pos {:name-pos [334 9]}} msgOp) ^{:go/apos {1 [334 17] 2 [334 22]}} (values nil -1))))))))

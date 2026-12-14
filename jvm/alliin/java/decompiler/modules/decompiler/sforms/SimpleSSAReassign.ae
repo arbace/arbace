@@ -1,0 +1,76 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/sforms/SimpleSSAReassign.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.sforms)
+
+(import '(decompiler.code Instruction)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.decompiler.exps Exprent VarExprent)
+        '(decompiler.modules.decompiler.stats RootStatement Statement)
+        '(decompiler.modules.decompiler.vars VarVersionPair)
+        '(java.util HashMap HashSet Map Set)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(java.util.function Consumer))
+
+(defclass ^:public ^:final SimpleSSAReassign
+  (method ^:public ^:static reassignSSAForm ^{:tag (Map Instruction Integer)} [^SSAConstructorSparseEx ssa
+                                                                               ^RootStatement root]
+    (let [^{:tag (Set Integer)} vers (^:diamond HashSet.)
+          ^{:tag (Map VarVersionPair Integer)} versionLookup (.getSimpleReversePhiLookup ssa)]
+      (SimpleSSAReassign/findAllVars
+        root
+        (lambda Consumer ^void [^VarExprent var]
+          (let [index (.getIndex var)] (when (< index 10000) (.add vers (Integer/valueOf index))))))
+      (let [maxVer (.getCounter (DecompilerContext/getCounterContainer) 2)]
+        (if (.isEmpty vers)
+            (^:diamond HashMap.)
+            (let [counter (AtomicInteger. maxVer)
+                  ^{:tag (Map VarVersionPair Integer)} newVers (^:diamond HashMap.)]
+              (SimpleSSAReassign/findAllVars
+                root
+                (lambda Consumer ^void [^VarExprent var]
+                  (let [vvp (.getVarVersionPair var)
+                        version (.intValue (cast
+                                             Integer
+                                             (.getOrDefault
+                                               versionLookup
+                                               vvp
+                                               (Integer/valueOf (.-version vvp)))))]
+                    (when (and (> version 1) (.contains vers (Integer/valueOf (.-var vvp))))
+                      (let [^:mutable base vvp]
+                        (when-not (== (.-version vvp) version)
+                          (set! base (VarVersionPair. (.-var vvp) version)))
+                        (when-not (.containsKey newVers base)
+                          (.put newVers base (Integer/valueOf (.incrementAndGet counter))))
+                        (when-not (identical? base vvp)
+                          (.put newVers vvp (cast Integer (.get newVers base)))))))))
+              (let [^{:tag (Map Instruction Integer)} rewriteMap (^:diamond HashMap.)]
+                (SimpleSSAReassign/findAllVars root
+                                               (lambda Consumer ^void [^VarExprent var]
+                                                 (let [vvp (.getVarVersionPair var)]
+                                                   (when (.containsKey newVers vvp)
+                                                     (let [newIdx (.intValue
+                                                                    (cast
+                                                                      Integer
+                                                                      (.get newVers vvp)))]
+                                                       (.setIndex var newIdx)
+                                                       (.setVersion var 1)
+                                                       (when (some? (.getBackingInstr var))
+                                                         (.put
+                                                           rewriteMap
+                                                           (.getBackingInstr var)
+                                                           (Integer/valueOf newIdx))))))))
+                rewriteMap))))))
+
+  (method ^:private ^:static findAllVars ^void [^Statement stat ^{:tag (Consumer VarExprent)} action]
+    (if (nil? (.getExprents stat))
+        (do
+          (for-each [^Statement st (.getStats stat)] (SimpleSSAReassign/findAllVars st action))
+          (for-each [^Exprent exprent (.getStatExprents stat)]
+            (SimpleSSAReassign/findAllVars exprent action)))
+        (for-each [^Exprent exprent (.getExprents stat)]
+          (SimpleSSAReassign/findAllVars exprent action))))
+
+  (method ^:private ^:static findAllVars ^void [^Exprent exprent
+                                                ^{:tag (Consumer VarExprent)} action]
+    (for-each [^Exprent expr (.getAllExprents exprent true true)]
+      (when (instance? VarExprent expr) (.accept action (cast VarExprent expr))))))

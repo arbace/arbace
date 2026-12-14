@@ -1,0 +1,181 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/cloiure/CloiureConstants.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.cloiure)
+
+(import '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
+                                             Exprent
+                                             FieldExprent
+                                             FunctionExprent
+                                             FunctionExprent$FunctionType
+                                             InvocationExprent)
+        '(decompiler.modules.decompiler.flow DirectGraph$ExprentIterator)
+        '(decompiler.struct StructContext StructMethod)
+        '(decompiler.util StatementIterator)
+        '(java.util HashMap List Map))
+
+(defclass ^:public ^:final CloiureConstants
+  (field ^:private ^:static ^StructContext cachedContext)
+
+  (field ^:private ^:static ^{:tag (Map String (Map String String))} cachedTables)
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static lookup ^String [^String className ^String fieldName ^CloiureUnit unit]
+    (cast String (.get (CloiureConstants/table className) fieldName)))
+
+  (method ^:private ^:static ^:synchronized table ^{:tag (Map String String)} [^String className]
+    (let [context (DecompilerContext/getStructContext)]
+      (when-not (identical? cachedContext context)
+        (set! cachedContext context)
+        (set! cachedTables (^:diamond HashMap.)))
+      (let [^:mutable ^{:tag (Map String String)} known (cast Map (.get cachedTables className))]
+        (when (nil? known)
+          (set! known (CloiureConstants/build className))
+          (.put cachedTables className known))
+        known)))
+
+  (method ^:private ^:static build ^{:tag (Map String String)} [^String className]
+    (let [^{:tag (Map String String)} out (^:diamond HashMap.)
+          node (cast ClassesProcessor$ClassNode
+                     (.get (.getMapRootClasses (DecompilerContext/getClassProcessor)) className))]
+      (if (nil? node)
+          out
+          (let [wrapper (.getWrapper node)]
+            (if (nil? wrapper)
+                out
+                (do
+                  (for-each [^StructMethod mt (.getMethods (.-classStruct node))]
+                    (when-not (or (not (.equals "()V" (.getDescriptor mt)))
+                                  (and (not (.equals "<clinit>" (.getName mt)))
+                                       (not (.startsWith (.getName mt) "__init"))))
+                      (let [mw (.getMethodWrapper wrapper (.getName mt) (.getDescriptor mt))]
+                        (when-not (or (nil? mw) (nil? (.-root mw)))
+                          (StatementIterator/iterate
+                            (.-root mw)
+                            (lambda DirectGraph$ExprentIterator ^int [^Exprent ex]
+                              (when-instance [^AssignmentExprent as ex]
+                                (when-instance [^FieldExprent f (.getLeft as)]
+                                  (when (.isStatic f)
+                                    (when (.equals className (.getClassname f))
+                                      (let [value (CloiureConstants/constant (.getRight as))]
+                                        (when (some? value) (.put out (.getName f) value)))))))
+                              0))))))
+                  out))))))
+
+  (method ^:private ^:static constant ^String [^Exprent value]
+    (let [^:mutable e value]
+      (while (instance? FunctionExprent e)
+        (let [f (cast FunctionExprent e)]
+          (if (identical? (.getFuncType f) FunctionExprent$FunctionType/CAST)
+              (set! e (cast Exprent (.get (.getLstOperands f) 0)))
+              (break))))
+      (if-instance [^ConstExprent lit e]
+        (let [v (.getValue lit)]
+          (if-instance [^String str v]
+            (CloiureBody/quote str)
+            (when (or (or (or (instance? Integer v) (instance? Long v)) (instance? Double v))
+                      (instance? Float v))
+              (.toString v))))
+        (when-instance [^InvocationExprent inv e]
+          (let [^{:tag (List Exprent)} args (.getLstParameters inv)
+                cn (CloiureNames/canon (.getClassname inv))
+                name (.getName inv)]
+            (cond
+              (and (and (.equals "cloiure/lang/RT" cn) (.equals "var" name)) (== (.size args) 2))
+                (let [ns (CloiureConstants/string (cast Exprent (.get args 0)))
+                      sym (CloiureConstants/string (cast Exprent (.get args 1)))]
+                  (when-not (or (nil? ns) (nil? sym)) (CloiureConstants/qualify ns sym "#'")))
+              (and (and (.equals "java/util/regex/Pattern" cn) (.equals "compile" name))
+                   (== (.size args) 1))
+                (let [re (CloiureConstants/string (cast Exprent (.get args 0)))]
+                  (when-not (or (or (or (nil? re) (>= (.indexOf re 34) 0)) (>= (.indexOf re 10) 0))
+                                (>= (.indexOf re 13) 0))
+                    (java-str "#\"" re "\"")))
+              (and (and (.equals "cloiure/lang/RT" cn)
+                        (or (.equals "classForName" name) (.equals "classForNameNonLoading" name)))
+                   (== (.size args) 1))
+                (CloiureConstants/string (cast Exprent (.get args 0)))
+              (and (and (.equals "cloiure/lang/RT" cn) (.equals "keyword" name))
+                   (== (.size args) 2))
+                (let [ns (CloiureConstants/string (cast Exprent (.get args 0)))
+                      sym (CloiureConstants/string (cast Exprent (.get args 1)))]
+                  (when (some? sym) (if (nil? ns) (java-str ":" sym) (java-str ":" ns "/" sym))))
+              (and (.equals "cloiure/lang/Symbol" cn) (.equals "intern" name))
+                (cond
+                  (== (.size args) 1)
+                    (let [sym (CloiureConstants/string (cast Exprent (.get args 0)))]
+                      (when (some? sym) (java-str "'" sym)))
+                  (== (.size args) 2)
+                    (let [ns (CloiureConstants/string (cast Exprent (.get args 0)))
+                          sym (CloiureConstants/string (cast Exprent (.get args 1)))]
+                      (when (some? sym) (if (nil? ns) (java-str "'" sym) (java-str "'" ns "/" sym)))))
+              (and (and (.equals "valueOf" name) (== (.size args) 1))
+                   (or (.startsWith cn "java/lang/") (.startsWith cn "cloiure/lang/")))
+                (if (.equals "java/lang/Character" cn)
+                    (let [arg (cast Exprent (.get args 0))]
+                      (when-instance [^ConstExprent lit arg]
+                        (when-instance [^Number n (.getValue lit)]
+                          (CloiureBody/character (.intValue n)))))
+                    (CloiureConstants/constant (cast Exprent (.get args 0))))))))))
+
+  (method ^:private ^:static qualify ^String [^String ns ^String sym ^String prefix]
+    (if (and (.equals "cloiure.core" (CloiureNames/canon ns)) (.isEmpty prefix))
+        (java-str prefix sym)
+        (java-str prefix ns "/" sym)))
+
+  (method ^:private ^:static string ^String [^Exprent e]
+    (when-instance [^ConstExprent c e] (when-instance [^String s (.getValue c)] s)))
+
+  (method ^:public ^:static inlined ^String [^String simple ^String name ^int argc]
+    (switch simple
+      "RT"
+        (switch name
+          "count" (when (== argc 1) "count")
+          "nth" (when (or (== argc 2) (== argc 3)) "nth")
+          "get" (when (or (== argc 2) (== argc 3)) "get")
+          "isReduced" (when (== argc 1) "reduced?")
+          "object_array" (when (== argc 1) "object-array")
+          "booleanCast" (when (== argc 1) "boolean")
+          "charCast" (when (== argc 1) "char")
+          "doubleCast" (when (== argc 1) "double")
+          "floatCast" (when (== argc 1) "float")
+          "shortCast" (when (== argc 1) "short")
+          "byteCast" (when (== argc 1) "byte")
+          ("intCast" "longCast" "uncheckedIntCast" "uncheckedLongCast" "box") (when (== argc 1) "")
+          nil)
+      "Numbers"
+        (if (.endsWith name "_array")
+            (when (or (== argc 1) (== argc 2))
+              (java-str (.substring name 0 (unchecked-subtract-int (.length name) 6)) "-array"))
+            (switch name
+              "num" (when (== argc 1) "")
+              "minus" "-"
+              "add" "+"
+              "multiply" "*"
+              "divide" "/"
+              "inc" (when (== argc 1) "inc")
+              "dec" (when (== argc 1) "dec")
+              "lt" (when (== argc 2) "<")
+              "lte" (when (== argc 2) "<=")
+              "gt" (when (== argc 2) ">")
+              "gte" (when (== argc 2) ">=")
+              "equiv" (when (== argc 2) "==")
+              "isZero" (when (== argc 1) "zero?")
+              "isPos" (when (== argc 1) "pos?")
+              "isNeg" (when (== argc 1) "neg?")
+              "quotient" (when (== argc 2) "quot")
+              "remainder" (when (== argc 2) "rem")
+              "max" (when (== argc 2) "max")
+              "min" (when (== argc 2) "min")
+              "and" (when (== argc 2) "bit-and")
+              "or" (when (== argc 2) "bit-or")
+              "xor" (when (== argc 2) "bit-xor")
+              "not" (when (== argc 1) "bit-not")
+              "shiftLeft" (when (== argc 2) "bit-shift-left")
+              "shiftRight" (when (== argc 2) "bit-shift-right")
+              nil))
+      "Util"
+        (switch name "equiv" (when (== argc 2) "=") "identical" (when (== argc 2) "identical?") nil)
+      nil)))

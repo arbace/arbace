@@ -1,0 +1,201 @@
+;; Copyright 2026 The Arbace Authors.
+;; Arbace's riscv64 light driver over Go's own assembler and Go's riscv64 decoder (doc/asm/RISCV64-SURVEY.md, RV3, RV4,
+;; RVS17 (a), RVS8 (a)): cmd/asm/internal/{arch,asm,lex,flags} and cmd/internal/obj/riscv from tamago/cmd's forms, and
+;; golang.org/x/arch/riscv64/riscv64asm from asm/riscv64/go's, printed by repr/go and built by TamaGo's go. It prints facts,
+;; a tab-separated line each; the judge is Arbace's (arbace.repr.asm.riscv64.goasm).
+;;
+;;	rvgo asm [-profile 20|22|23] [-compress] FILE.s...
+;;	                                                 each file assembled alone as cmd/asm's end-to-end test assembles
+;;	                                                 it (endtoend_test.go: linux/riscv64, no -I or -D but the lexer's
+;;	                                                 own): P TEXT, a parsed instruction as the test's printer prints
+;;	                                                 it; E TEXT, an error line; K ok|failed FILE, the parse (failed: no
+;;	                                                 instruction); C FILE:LINE HEX, the machine code of each
+;;	                                                 instruction after obj.Flushplist ("empty": none); -compress:
+;;	                                                 compressed instructions where possible (the asm command's default)
+;;	rvgo decode                                      stdin's lines ID<tab>HEX (bytes in memory order) decoded one
+;;	                                                 instruction after another by riscv64asm: ID OFF LEN WORD GNU PLAN9,
+;;	                                                 or ID OFF 0 HEX !ERR MESSAGE; GoSyntax's pc the offset
+(in-ns 'go.cmd.asm.rvgo) (go/file "main.go" :doc "Copyright 2026 The Arbace Authors.\nArbace's riscv64 light driver over Go's own assembler and Go's riscv64 decoder (doc/asm/RISCV64-SURVEY.md, RV3, RV4,\nRVS17 (a), RVS8 (a)): cmd/asm/internal/{arch,asm,lex,flags} and cmd/internal/obj/riscv from tamago/cmd's forms, and\ngolang.org/x/arch/riscv64/riscv64asm from asm/riscv64/go's, printed by repr/go and built by TamaGo's go. It prints facts,\na tab-separated line each; the judge is Arbace's (arbace.repr.asm.riscv64.goasm).\n\n\trvgo asm [-profile 20|22|23] [-compress] FILE.s...\n\t                                                 each file assembled alone as cmd/asm's end-to-end test assembles\n\t                                                 it (endtoend_test.go: linux/riscv64, no -I or -D but the lexer's\n\t                                                 own): P TEXT, a parsed instruction as the test's printer prints\n\t                                                 it; E TEXT, an error line; K ok|failed FILE, the parse (failed: no\n\t                                                 instruction); C FILE:LINE HEX, the machine code of each\n\t                                                 instruction after obj.Flushplist (\"empty\": none); -compress:\n\t                                                 compressed instructions where possible (the asm command's default)\n\trvgo decode                                      stdin's lines ID<tab>HEX (bytes in memory order) decoded one\n\t                                                 instruction after another by riscv64asm: ID OFF LEN WORD GNU PLAN9,\n\t                                                 or ID OFF 0 HEX !ERR MESSAGE; GoSyntax's pc the offset\n" :imports [
+
+
+    ^{:line 21} [bufio "bufio"]
+    ^{:line 22} [hex "encoding/hex"]
+    ^{:line 23} [fmt "fmt"]
+    ^{:line 24} [buildcfg "internal/buildcfg"]
+    ^{:line 25} [os "os"]
+    ^{:line 26} [strconv "strconv"]
+    ^{:line 27} [strings "strings"]
+
+    ^{:line 29} [arch "cmd/asm/internal/arch"]
+    ^{:line 30} [asm "cmd/asm/internal/asm"]
+    ^{:line 31} [flags "cmd/asm/internal/flags"]
+    ^{:line 32} [lex "cmd/asm/internal/lex"]
+    ^{:line 33} [obj "cmd/internal/obj"]
+
+    ^{:line 35} [riscv64asm "golang.org/x/arch/riscv64/riscv64asm"]])
+
+
+^{:go/end 41} (go/func usage []
+  (fmt/Fprintln os/Stderr "usage: rvgo asm [-profile N] [-compress] FILE.s... | rvgo decode")
+  (os/Exit 2))
+
+
+^{:go/end 55} (go/func main []
+  (when (< (len os/Args) 2)
+    (usage))
+
+  (switch (aget os/Args 1)
+    (case ["asm"]
+      (assemble (subslice os/Args 2)))
+    (case ["decode"]
+      (decode))
+    (default
+      (usage))))
+
+
+
+^{:go/end 59} (go/func clean ^string [^string s]
+  (.Replace (strings/NewReplacer "\t" "\\t" "\n" "\\n") s))
+
+
+^{:go/end 92} (go/func assemble [^{:tag (slice string)} args]
+  (let [profile 0
+      ^{:line 63} compress false]
+    (label :flags
+      (while (> (len args) 1)
+        (switch (aget args 0)
+          (case ["-profile"]
+            (let [(values n err) (strconv/Atoi (aget args 1))]
+              (when (!= err nil)
+                (usage))
+
+              (set! profile n)
+              (set! args (subslice args 2))))
+          (case ["-compress"]
+            (set! compress true)
+            (set! args (subslice args 1)))
+          (default
+            (break :flags)))))
+
+
+    (when (== (len args) 0)
+      (usage))
+
+    (when (!= profile 0)
+      (set! buildcfg/GORISCV64 profile))
+
+    (let [out (bufio/NewWriter os/Stdout)]
+      (defer (.Flush out))
+      (range [_ input args]
+        (assembleFile out input compress)))))
+
+
+
+^{:go/end 175} (go/func assembleFile [^{:tag (* bufio/Writer)} out ^string input ^bool compress]
+  ;; operand_test.go's setArch
+  (set! buildcfg/GOOS "linux")
+  (set! buildcfg/GOARCH "riscv64")
+  (set! @flags/AllErrors true)
+  (let [architecture (arch/Set "riscv64" false)
+      ^{:line 100} ctxt (obj/Linknew (.-LinkArch architecture))]
+    (set! (.-Pkgpath ctxt) "pkg")
+    (set! (.-CompressInstructions ctxt) compress)
+    (^{:go/via [LinkArch]} (.-Init architecture) ctxt)
+    (set! (.-Bso ctxt) (bufio/NewWriter os/Stderr))
+    (defer (.Flush (.-Bso ctxt)))
+    (set! (.-IsAsm ctxt) true)
+    ;; the parser writes its errors to os.Stderr as it was when NewParser ran: a file of the driver's, read back
+    (let [(values errf err) (os/CreateTemp "" "rvgo-err")]
+      (when (!= err nil)
+        (fmt/Fprintln os/Stderr "rvgo:" err)
+        (os/Exit 1))
+
+      (defer (os/Remove (.Name errf)))
+      (let [stderr os/Stderr]
+        (set! os/Stderr errf)
+        (let [lexer (lex/NewLexer input)
+            ^{:line 117} parser (asm/NewParser ctxt architecture lexer)]
+          (set! os/Stderr stderr)
+          (let [^{:tag (slice string)} diags (zero (slice string))]
+            (set! (.-DiagFunc ctxt) ^{:go/end 122} (fn [^string format & ^{:tag (slice any)} args]
+                (set! diags (append diags (fmt/Sprintf format (spread args))))))
+
+            (let [pList (new obj/Plist)
+                ^{:line 124 :tag bool} ok (zero bool)]
+              (set! (values (.-Firstpc pList) ok) (.Parse parser))
+              (for [p (.-Firstpc pList)] (!= p nil) (set! p (.-Link p))
+                (fmt/Fprintf out "P\t%s\n" (clean (.String p))))
+
+              (if ok
+                (fmt/Fprintf out "K\tok\t%s\n" input)
+
+                (fmt/Fprintf out "K\tfailed\t%s\n" input))
+
+              (obj/Flushplist ctxt pList nil)
+              (.Close errf)
+              (when [(values b err) (os/ReadFile (.Name errf))] (== err nil)
+                (range [_ l (strings/Split (conv string b) "\n")]
+                  (when (!= l "")
+                    (fmt/Fprintf out "E\t%s\n" (clean l)))))
+
+
+
+              (range [_ d diags]
+                (range [_ l (strings/Split (strings/TrimSuffix d "\n") "\n")]
+                  (fmt/Fprintf out "E\t%s\n" (clean l))))
+
+
+              ;; endtoend_test.go's machine code layout: each instruction's bytes up to the next one's, function by function (the test's
+              ;; file has one TEXT; with several, a function's instructions end at the next TEXT)
+              (range [_ text (.-Text ctxt)]
+                (for [p (.-Text (.Func text))] (!= p nil) (set! p (.-Link p))
+                  (when (and (!= p (.-Text (.Func text))) (== (.-As p) obj/ATEXT))
+                    (break))
+
+                  (let [size (- (conv int64 (len (.-P text))) (.-Pc p))]
+                    (cond (and (!= (.-Link p) nil) (!= (.-As (.-Link p)) obj/ATEXT))
+                      (set! size (- (.-Pc (.-Link p)) (.-Pc p)))
+                      (!= (.-Isize p) 0)
+                      (set! size (conv int64 (.-Isize p))))
+
+                    (let [^{:tag (slice byte)} code (zero (slice byte))]
+                      (when (< (.-Pc p) (conv int64 (len (.-P text))))
+                        (set! code (subslice (.-P text) (.-Pc p)))
+                        (when (< size (conv int64 (len code)))
+                          (set! code (subslice code _ size))))
+
+
+                      (let [h (fmt/Sprintf "%x" code)]
+                        (when (== h "")
+                          (set! h "empty"))
+
+                        (fmt/Fprintf out "C\t%s\t%s\n" (.Line p) h)))))))))))))
+
+
+
+
+^{:go/end 204} (go/func decode []
+  (let [in (bufio/NewScanner os/Stdin)]
+    (.Buffer in (make (slice byte) (<< 1 20)) (<< 1 20))
+    (let [out (bufio/NewWriter os/Stdout)]
+      (defer (.Flush out))
+      (while (.Scan in)
+        (let [f (strings/SplitN (.Text in) "\t" 2)]
+          (when (!= (len f) 2)
+            (continue))
+
+          (let [id (aget f 0)
+              (values b err) (hex/DecodeString (strings/TrimSpace (aget f 1)))]
+            (when (!= err nil)
+              (fmt/Fprintf out "%s\t0\t0\t%s\t!ERR\t%s\n" id (aget f 1) (clean (.Error err)))
+              (continue))
+
+            (for [off 0] (< off (len b)) _
+              (let [(values inst err) (riscv64asm/Decode (subslice b off))]
+                (when (!= err nil)
+                  (fmt/Fprintf out "%s\t%d\t0\t%x\t!ERR\t%s\n" id off (subslice b off) (clean (.Error err)))
+                  (break))
+
+                (fmt/Fprintf out "%s\t%d\t%d\t%x\t%s\t%s\n" id off (.-Len inst) (subslice b off (+ off (.-Len inst)))
+                  (clean (riscv64asm/GNUSyntax inst)) (clean (riscv64asm/GoSyntax inst (conv uint64 off) nil nil)))
+                (set! off + (.-Len inst))))))))))

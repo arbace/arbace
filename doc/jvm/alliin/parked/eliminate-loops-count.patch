@@ -1,0 +1,67 @@
+diff --git a/decompiler/modules/decompiler/EliminateLoopsHelper.java b/decompiler/modules/decompiler/EliminateLoopsHelper.java
+index 51d18e4..0542e06 100644
+--- a/decompiler/modules/decompiler/EliminateLoopsHelper.java
++++ b/decompiler/modules/decompiler/EliminateLoopsHelper.java
+@@ -4,6 +4,7 @@ import decompiler.code.FullInstructionSequence;
+ import decompiler.code.Instruction;
+ import decompiler.code.JumpInstruction;
+ import decompiler.main.DecompilerContext;
++import decompiler.modules.decompiler.stats.BasicBlockStatement;
+ import decompiler.modules.decompiler.stats.DoStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+ import decompiler.modules.decompiler.stats.Statement;
+@@ -41,6 +42,45 @@ public class EliminateLoopsHelper {
+         return stat instanceof DoStatement && isLoopRedundant((DoStatement)stat);
+     }
+ 
++    private static int backEdgesToHead(BasicBlockStatement head) {
++        FullInstructionSequence seq = DecompilerContext.getContextProperty(DecompilerContext.CURRENT_METHOD_SEQUENCE);
++        if (seq == null || head == null || head.getBlock().size() == 0) {
++            return -1;
++        }
++
++        int at = head.getBlock().getStartInstruction();
++        Set<Integer> edges = new HashSet<>();
++
++        for (int i = 0; i < seq.length(); i++) {
++            Instruction instr = seq.getInstr(i);
++            if (instr instanceof JumpInstruction jump && instr.startOffset > at && seq.getInstr(jump.destination).startOffset == at) {
++                edges.add(instr.startOffset);
++            }
++        }
++
++        return edges.size();
++    }
++
++    private static int loopsSharingHead(Statement stat, BasicBlockStatement head) {
++        int n = stat instanceof DoStatement loop && loop.getLooptype() == DoStatement.Type.INFINITE && loop.getBasichead() == head ? 1 : 0;
++
++        for (Statement st : stat.getStats()) {
++            n += loopsSharingHead(st, head);
++        }
++
++        return n;
++    }
++
++    private static boolean writtenAsSeparateLoops(DoStatement loop) {
++        Statement root = loop.getTopParent();
++        if (root == null) {
++            return false;
++        }
++
++        int edges = backEdgesToHead(loop.getBasichead());
++        return edges > 0 && loopsSharingHead(root, loop.getBasichead()) <= edges;
++    }
++
+     private static boolean isLoopRedundant(DoStatement loop) {
+         if (loop.getLooptype() != DoStatement.Type.INFINITE) {
+             return false;
+@@ -52,7 +92,7 @@ public class EliminateLoopsHelper {
+             parentloop = parentloop.getParent();
+         }
+ 
+-        if (parentloop != null && parentloop.getBasichead() == loop.getBasichead() && continuesToHead((DoStatement)parentloop)) {
++        if (parentloop != null && parentloop.getBasichead() == loop.getBasichead() && continuesToHead((DoStatement)parentloop) && !writtenAsSeparateLoops(loop)) {
+             List<StatEdge> lstBreakEdges = new ArrayList<>();
+ 
+             for (StatEdge edge : loop.getLabelEdges()) {

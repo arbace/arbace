@@ -1,0 +1,341 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/MethodHelper.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect Method)
+        '(java.util ArrayList Arrays Collection Comparator LinkedHashMap List Map Set)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.function Function Predicate)
+        '(java.util.regex Pattern)
+        '(java.util.stream Collectors)
+        '(org.testng IInvokedMethod IMethodInstance ITestClass ITestNGMethod TestNGException)
+        '(org.testng.annotations IConfigurationAnnotation ITestOrConfiguration)
+        '(org.testng.collections Lists Sets)
+        '(org.testng.internal.annotations AnnotationHelper IAnnotationFinder)
+        '(org.testng.internal.collections Pair))
+
+(defclass ^:public MethodHelper
+  (field ^:private ^:static ^:final ^{:tag (Map ITestNGMethod/1 (Graph ITestNGMethod))} GRAPH_CACHE
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map Method String)} CANONICAL_NAME_CACHE
+    (^:diamond ConcurrentHashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map (Pair String String) Boolean)} MATCH_CACHE
+    (^:diamond ConcurrentHashMap.))
+
+  (method ^:public ^:static collectAndOrderMethods ^ITestNGMethod/1 [^{:tag (List ITestNGMethod)} methods
+                                                                     ^boolean forTests
+                                                                     ^RunInfo runInfo
+                                                                     ^IAnnotationFinder finder
+                                                                     ^boolean unique
+                                                                     ^{:tag (List ITestNGMethod)} outExcludedMethods
+                                                                     ^{:tag (Comparator ITestNGMethod)} comparator]
+    (let [^{:tag (List ITestNGMethod)} includedMethods (Lists/newArrayList)]
+      (MethodGroupsHelper/collectMethodsByGroup
+        (cast ITestNGMethod/1 (.toArray methods (new ITestNGMethod/1 0)))
+        forTests
+        includedMethods
+        outExcludedMethods
+        runInfo
+        finder
+        unique)
+      (cast ITestNGMethod/1
+            (.toArray (MethodHelper/sortMethods forTests includedMethods comparator)
+                      (new ITestNGMethod/1 [])))))
+
+  (method ^:protected ^:static findDependedUponMethods ^ITestNGMethod/1 [^ITestNGMethod m
+                                                                         ^{:tag (List ITestNGMethod)} methods]
+    (let [methodsArray (cast ITestNGMethod/1 (.toArray methods (new ITestNGMethod/1 0)))]
+      (MethodHelper/findDependedUponMethods m methodsArray)))
+
+  (method ^:protected ^:static findDependedUponMethods ^ITestNGMethod/1 [^ITestNGMethod m
+                                                                         ^ITestNGMethod/1 methods]
+    (let [canonicalMethodName (MethodHelper/calculateMethodCanonicalName m)
+          ^{:tag (List ITestNGMethod)} vResult (Lists/newArrayList)
+          ^:mutable ^String regexp nil]
+      (for-each [^String fullyQualifiedRegexp (.getMethodsDependedUpon m)]
+        (let [^:mutable foundAtLeastAMethod false]
+          (when (some? fullyQualifiedRegexp)
+            (set! regexp (.replace fullyQualifiedRegexp "$" "\\$"))
+            (let [^:mutable results (MethodHelper/matchMethod methods regexp)]
+              (set! foundAtLeastAMethod (.-foundAtLeastAMethod results))
+              (.addAll vResult (.-matchedMethods results))
+              (when-not foundAtLeastAMethod
+                (let [lastIndex (.lastIndexOf regexp \.)
+                      ^:mutable ^String newMethodName nil]
+                  (when-not (== lastIndex -1)
+                    (let [clazzName (.getName (if (some? (.getTestClass m))
+                                                  (.getRealClass (.getTestClass m))
+                                                  (.getRealClass m)))]
+                      (set! newMethodName (java-str clazzName (.substring regexp lastIndex)))
+                      (set! results (MethodHelper/matchMethod methods newMethodName))
+                      (set! foundAtLeastAMethod (.-foundAtLeastAMethod results))
+                      (.addAll vResult (.-matchedMethods results))))))))
+          (when-not foundAtLeastAMethod
+            (when-not (.ignoreMissingDependencies m)
+              (when-not (.isAlwaysRun m)
+                (let [maybeReferringTo (MethodHelper/findMethodByName m regexp)]
+                  (when (some? maybeReferringTo)
+                    (throw (TestNGException.
+                             (java-str canonicalMethodName
+                                       "() is depending on method "
+                                       maybeReferringTo
+                                       ", which is not annotated with @Test or not included."))))
+                  (throw
+                    (TestNGException.
+                      (java-str canonicalMethodName "() depends on nonexistent method " regexp)))))))))
+      (cast ITestNGMethod/1 (.toArray vResult (new ITestNGMethod/1 0)))))
+
+  (method ^:private ^:static findMethodByName ^Method [^ITestNGMethod testngMethod ^String regExp]
+    (when (some? regExp)
+      (let [lastDot (.lastIndexOf regExp \.)
+            ^:mutable ^String className nil
+            ^:mutable ^String methodName nil]
+        (if (== lastDot -1)
+            (do
+              (set! className
+                    (.getCanonicalName (.getDeclaringClass (.getConstructorOrMethod testngMethod))))
+              (set! methodName regExp))
+            (do
+              (set! methodName (.substring regExp (unchecked-add-int lastDot 1)))
+              (set! className (.substring regExp 0 lastDot))))
+        (try
+          (let [^{:tag (Class ?)} c (Class/forName className)]
+            (for-each [^Method m (.getDeclaredMethods c)]
+              (when (.equals methodName (.getName m)) (return m))))
+          (catch Exception e
+            (Utils/log "MethodHelper" 3 "Caught exception while searching for methods using regex")))
+        nil)))
+
+  (method ^:protected ^:static isEnabled ^boolean [^{:tag (Class ?)} objectClass
+                                                   ^IAnnotationFinder finder]
+    (let [testClassAnnotation (AnnotationHelper/findTest finder objectClass)]
+      (MethodHelper/isEnabled testClassAnnotation)))
+
+  (method ^:protected ^:static isEnabled ^boolean [^Method m ^IAnnotationFinder finder]
+    (let [^:mutable annotation (AnnotationHelper/findTest finder m)]
+      (when (nil? annotation)
+        (set! annotation (AnnotationHelper/findTest finder (.getDeclaringClass m))))
+      (MethodHelper/isEnabled annotation)))
+
+  (method ^:protected ^:static isEnabled ^boolean [^ITestOrConfiguration test]
+    (or (nil? test) (.getEnabled test)))
+
+  (method ^:static isDisabled ^boolean [^ITestOrConfiguration test]
+    (not (MethodHelper/isEnabled test)))
+
+  (method ^:static isAlwaysRun ^boolean [^IConfigurationAnnotation configurationAnnotation]
+    (if (nil? configurationAnnotation)
+        false
+        (let [^:mutable alwaysRun false]
+          (when (and (or (or (or (or (or (or (or
+                                               (or
+                                                 (or
+                                                   (.getAfterSuite configurationAnnotation)
+                                                   (.getAfterTest configurationAnnotation))
+                                                 (.getAfterTestClass configurationAnnotation))
+                                               (.getAfterTestMethod configurationAnnotation))
+                                             (.getBeforeTestMethod configurationAnnotation))
+                                         (.getBeforeTestClass configurationAnnotation))
+                                     (.getBeforeTest configurationAnnotation))
+                                 (.getBeforeSuite configurationAnnotation))
+                             (not (== (alength (.getBeforeGroups configurationAnnotation)) 0)))
+                         (not (== (alength (.getAfterGroups configurationAnnotation)) 0)))
+                     (.getAlwaysRun configurationAnnotation))
+            (set! alwaysRun true))
+          alwaysRun)))
+
+  (method ^:public ^:static uniqueMethodList ^{:tag (List ITestNGMethod)} [^{:tag (Collection (List ITestNGMethod))} methods]
+    (let [^{:tag (Set ITestNGMethod)} resultSet (Sets/newHashSet)]
+      (for-each [^{:tag (List ITestNGMethod)} l methods] (.addAll resultSet l))
+      (Lists/newArrayList resultSet)))
+
+  (method ^:private ^:static topologicalSort ^{:tag (Graph ITestNGMethod)} [^ITestNGMethod/1 methods
+                                                                            ^{:tag (List ITestNGMethod)} sequentialList
+                                                                            ^{:tag (List ITestNGMethod)} parallelList
+                                                                            ^:final ^{:tag (Comparator ITestNGMethod)} comparator]
+    (let [^{:tag (Graph ITestNGMethod)} result (^:diamond Graph.
+                                                 (lambda Comparator ^int [^Graph$Node o1
+                                                                          ^Graph$Node o2]
+                                                   (.compare
+                                                     comparator
+                                                     (cast ITestNGMethod (.getObject o1))
+                                                     (cast ITestNGMethod (.getObject o2)))))]
+      (if (== (alength methods) 0)
+          result
+          (let [^{:tag (Map Object (List ITestNGMethod))} testInstances
+                  (MethodHelper/sortMethodsByInstance methods)]
+            (for-each [^ITestNGMethod m methods]
+              (.addNode result m)
+              (let [^{:tag (List ITestNGMethod)} predecessors (Lists/newArrayList)
+                    methodsDependedUpon (.getMethodsDependedUpon m)
+                    groupsDependedUpon (.getGroupsDependedUpon m)]
+                (when (> (alength methodsDependedUpon) 0)
+                  (let [^:mutable ^ITestNGMethod/1 methodsNamed nil]
+                    (if (some? (.getInstance m))
+                        (let [^{:tag (List ITestNGMethod)} instanceMethods (cast
+                                                                             List
+                                                                             (.get
+                                                                               testInstances
+                                                                               (.getInstance m)))]
+                          (try
+                            (set! methodsNamed
+                                  (MethodHelper/findDependedUponMethods m instanceMethods))
+                            (catch TestNGException e
+                              (set! methodsNamed (MethodHelper/findDependedUponMethods m methods)))))
+                        (set! methodsNamed (MethodHelper/findDependedUponMethods m methods)))
+                    (.addAll predecessors (Arrays/asList methodsNamed))))
+                (when (> (alength groupsDependedUpon) 0)
+                  (for-each [^String group groupsDependedUpon]
+                    (let [methodsThatBelongToGroup (MethodGroupsHelper/findMethodsThatBelongToGroup
+                                                     m
+                                                     methods
+                                                     group)]
+                      (.addAll predecessors (Arrays/asList methodsThatBelongToGroup)))))
+                (for-each [^ITestNGMethod predecessor predecessors]
+                  (.addPredecessor result m predecessor))))
+            (.topologicalSort result)
+            (.addAll sequentialList (.getStrictlySortedNodes result))
+            (.addAll parallelList (.getIndependentNodes result))
+            result))))
+
+  (method ^:private ^:static sortMethodsByInstance ^{:tag (Map Object (List ITestNGMethod))} [^ITestNGMethod/1 methods]
+    (let [^{:tag (LinkedHashMap Object (List ITestNGMethod))} result (^:diamond LinkedHashMap.)]
+      (for-each [^ITestNGMethod method methods]
+        (let [methodInstance (.getInstance method)]
+          (when (some? methodInstance)
+            (let [^:mutable ^{:tag (List ITestNGMethod)} methodList (cast
+                                                                      List
+                                                                      (.get result methodInstance))]
+              (when (nil? methodList) (set! methodList (^:diamond ArrayList.)))
+              (.add methodList method)
+              (.put result methodInstance methodList)))))
+      result))
+
+  (method ^:protected ^:static calculateMethodCanonicalName ^String [^ITestNGMethod m]
+    (MethodHelper/calculateMethodCanonicalName (.getMethod (.getConstructorOrMethod m))))
+
+  (method ^:private ^:static calculateMethodCanonicalName ^String [^Method m]
+    (let [^:mutable result (cast String (.get CANONICAL_NAME_CACHE m))]
+      (if (some? result)
+          result
+          (let [^:mutable packageName (java-str (.getName (.getDeclaringClass m)) "." (.getName m))
+                ^:mutable ^{:tag (Class ?)} cls (.getDeclaringClass m)]
+            (while (not (identical? cls Object))
+              (try
+                (when (some? (.getDeclaredMethod cls (.getName m) (.getParameterTypes m)))
+                  (set! packageName (.getName cls))
+                  (break))
+                (catch Exception e))
+              (set! cls (.getSuperclass cls)))
+            (set! result (java-str packageName "." (.getName m)))
+            (.put CANONICAL_NAME_CACHE m result)
+            result))))
+
+  (method ^:private ^:static sortMethods ^{:tag (List ITestNGMethod)} [^boolean forTests
+                                                                       ^{:tag (List ITestNGMethod)} allMethods
+                                                                       ^{:tag (Comparator ITestNGMethod)} comparator]
+    (let [^{:tag (List ITestNGMethod)} sl (Lists/newArrayList)
+          ^{:tag (List ITestNGMethod)} pl (Lists/newArrayList)
+          allMethodsArray (cast ITestNGMethod/1 (.toArray allMethods (new ITestNGMethod/1 0)))]
+      (when (and (not forTests) (> (alength allMethodsArray) 0))
+        (let [m (aget allMethodsArray 0)
+              before (or (or (or (.isBeforeClassConfiguration m) (.isBeforeMethodConfiguration m))
+                             (.isBeforeSuiteConfiguration m))
+                         (.isBeforeTestConfiguration m))]
+          (MethodInheritance/fixMethodInheritance allMethodsArray before)))
+      (MethodHelper/topologicalSort allMethodsArray sl pl comparator)
+      (let [^{:tag (List ITestNGMethod)} result (Lists/newArrayList)]
+        (.addAll result sl)
+        (.addAll result pl)
+        result)))
+
+  (method ^:public ^:static getMethodsDependedUpon ^{:tag (List ITestNGMethod)} [^ITestNGMethod method
+                                                                                 ^ITestNGMethod/1 methods
+                                                                                 ^{:tag (Comparator ITestNGMethod)} comparator]
+    (let [^:mutable ^{:tag (Graph ITestNGMethod)} g (cast Graph (.get GRAPH_CACHE methods))]
+      (when (nil? g)
+        (let [^{:tag (List ITestNGMethod)} parallelList (Lists/newArrayList)
+              ^{:tag (List ITestNGMethod)} sequentialList (Lists/newArrayList)]
+          (set! g (MethodHelper/topologicalSort methods sequentialList parallelList comparator))
+          (.put GRAPH_CACHE methods g)))
+      (.findPredecessors g method)))
+
+  (method ^:public ^:static fixMethodsWithClass ^void [^ITestNGMethod/1 methods ^ITestClass testCls
+                                                       ^{:tag (List ITestNGMethod)} methodList]
+    (for-each [^ITestNGMethod itm methods]
+      (.setTestClass itm testCls)
+      (when (some? methodList) (.add methodList itm))))
+
+  (method ^:public ^:static invokedMethodsToMethods ^{:tag (List ITestNGMethod)} [^{:tag (Collection IInvokedMethod)} invokedMethods]
+    (let [^{:tag (List ITestNGMethod)} result (Lists/newArrayList)]
+      (for-each [^IInvokedMethod im invokedMethods]
+        (let [tm (.getTestMethod im)] (.setDate tm (.getDate im)) (.add result tm)))
+      result))
+
+  (method ^:public ^:static methodsToMethodInstances ^{:tag (List IMethodInstance)} [^{:tag (List ITestNGMethod)} sl]
+    (cast List
+          (.collect (.map (.stream sl)
+                          (method-ref Function ^MethodInstance [ITestNGMethod] MethodInstance/new))
+                    (Collectors/toList))))
+
+  (method ^:public ^:static methodInstancesToMethods ^{:tag (List ITestNGMethod)} [^{:tag (List IMethodInstance)} methodInstances]
+    (cast List
+          (.collect (.map (.stream methodInstances)
+                          (method-ref Function
+                                      ^ITestNGMethod [IMethodInstance]
+                                      IMethodInstance/.getMethod))
+                    (Collectors/toList))))
+
+  (method ^:public ^:static dumpInvokedMethodsInfoToConsole ^void [^{:tag (Collection IInvokedMethod)} iInvokedMethods
+                                                                   ^int currentVerbosity]
+    (when-not (< currentVerbosity 3)
+      (.println System/out "===== Invoked methods")
+      (for-each [^IInvokedMethod im iInvokedMethods]
+        (cond
+          (.isTestMethod im) (.print System/out "    ")
+          (.isConfigurationMethod im) (.print System/out "  ")
+          :else (continue))
+        (.println System/out (java-str "" im)))
+      (.println System/out "=====")))
+
+  (method ^:protected ^:static calculateMethodCanonicalName ^String [^{:tag (Class ?)} methodClass
+                                                                     ^String methodName]
+    (let [^{:tag (Set Method)} methods (ClassHelper/getAvailableMethods methodClass)]
+      (cast String
+            (.orElse (.map (.findFirst (.filter (.stream methods)
+                                                (lambda Predicate ^boolean [^Method method]
+                                                  (.equals methodName (.getName method)))))
+                           (method-ref Function
+                                       ^String [Method]
+                                       MethodHelper/calculateMethodCanonicalName))
+                     nil))))
+
+  (method ^:protected ^:static calculateTimeOut ^long [^ITestNGMethod tm]
+    (if (> (.getTimeOut tm) 0) (.getTimeOut tm) (.getInvocationTimeOut tm)))
+
+  (method ^:private ^:static matchMethod ^MatchResults [^ITestNGMethod/1 methods ^String regexp]
+    (let [results (MatchResults.)
+          usePackage (not (== (.indexOf regexp \.) -1))
+          pattern (Pattern/compile regexp)]
+      (for-each [^ITestNGMethod method methods]
+        (let [thisMethod (.getConstructorOrMethod method)
+              thisMethodName (.getName thisMethod)
+              ^String methodName (if usePackage
+                                     (MethodHelper/calculateMethodCanonicalName method)
+                                     thisMethodName)
+              ^{:tag (Pair String String)} cacheKey (Pair/create regexp methodName)
+              ^:mutable match (cast Boolean (.get MATCH_CACHE cacheKey))]
+          (when (nil? match)
+            (set! match (.matches (.matcher pattern methodName)))
+            (.put MATCH_CACHE cacheKey match))
+          (when (.booleanValue match)
+            (.add (.-matchedMethods results) method)
+            (set! (.-foundAtLeastAMethod results) true))))
+      results))
+
+  (defclass ^:private ^:static MatchResults
+    (field ^:private ^{:tag (List ITestNGMethod)} matchedMethods (Lists/newArrayList))
+
+    (field ^:private ^boolean foundAtLeastAMethod false)))

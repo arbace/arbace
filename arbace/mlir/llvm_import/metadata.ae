@@ -1,0 +1,492 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/ModuleImport.cpp (convertMetadata,
+;; processTBAAMetadata, processAccessGroupMetadata, processAliasScopeMetadata, lookupAliasScopeAttrs,
+;; translateDereferenceableAttr, setNonDebugMetadataAttrs, processFunction's metadata, convertModuleFlagsMetadata and its
+;; ProfileSummary and CG Profile helpers, convertLinkerOptionsMetadata, convertDependentLibrariesMetadata,
+;; convertIdentMetadata, convertCommandlineMetadata) and mlir/lib/Target/LLVMIR/Dialect/LLVMIR/LLVMIRToLLVMTranslation.cpp
+;; (getSupportedMetadataImpl, setMetadataAttrs and its set*Attr helpers), by hand; Apache License 2.0 with LLVM Exceptions
+;; (LICENSE.md).
+(ns arbace.mlir.llvm-import.metadata
+  "Metadata (queue 633, track R; doc/mlir/IMPORT.md): which instruction and function metadata kinds the LLVM dialect's
+  import interface converts (getSupportedMetadataImpl), the module-level named metadata, and the hooks
+  arbace.mlir.llvm-import.insts calls (metadata attachments, debug records, intrinsics, metadata operands). A construct not
+  ported yet is refused (DECISION 633-R1)."
+  (:require [arbace.mlir.llvm-import.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm-import.build :as b]
+            [arbace.mlir.llvm-import.loops :as lp]
+            [arbace.mlir.llvm-import.mdnode :as mn :refer [md-kind attachments node tuple-ops tuple? md-string const-md
+                                                            const-int diag-md sorted-attachments]]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def convertible-kinds
+  ;; LLVMIRToLLVMTranslation.cpp: getSupportedMetadataImpl (MD_prof, MD_tbaa, MD_access_group, MD_loop, MD_noalias,
+  ;; MD_alias_scope, MD_dereferenceable, MD_dereferenceable_or_null, MD_mmra and the four OpenCL kernel kinds)
+  #{"prof" "tbaa" "llvm.access.group" "llvm.loop" "noalias" "alias.scope" "dereferenceable" "dereferenceable_or_null"
+    "mmra" "vec_type_hint" "work_group_size_hint" "reqd_work_group_size" "intel_reqd_sub_group_size"})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the module-level named metadata (ModuleImport::convertMetadata's second half)
+
+(defn- named-operands [^String nm] (get (:named-md ir/*m*) (symbol (str "!" nm))))
+
+(defn- module-op! [name props]
+  (b/with-ip
+    (b/ip-end! (:module b/*st*))
+    (b/create! name [] [] :props props :loc (b/module-loc))))
+
+(defn- convert-linker-options!
+  "ModuleImport::convertLinkerOptionsMetadata: an llvm.linker_options op an operand of !llvm.linker.options."
+  []
+  (doseq [o (named-operands "llvm.linker.options")]
+    (module-op! "llvm.linker_options" {:options (mapv #(or (md-string %) (ir/refuse "a linker option that is no string")) (tuple-ops (node o)))})))
+
+(def ^:private module-attrs* (atom {}))
+
+(defn- convert-dependent-libraries!
+  "ModuleImport::convertDependentLibrariesMetadata: the module's llvm.dependent_libraries."
+  []
+  (when-let [ops (named-operands "llvm.dependent-libraries")]
+    (let [libs (vec (for [o ops :let [t (tuple-ops (node o))] :when (= 1 (count t)) :let [s (md-string (first t))] :when s] s))]
+      (when (seq libs) (swap! module-attrs* assoc :llvm.dependent_libraries libs)))))
+
+(defn- single-string
+  "llvm.ident's and llvm.commandline's shape: one operand, a node of one string."
+  [ops]
+  (when (= 1 (count ops))
+    (let [t (tuple-ops (node (first ops)))]
+      (when (= 1 (count t)) (md-string (first t))))))
+
+(defn- convert-ident-commandline!
+  "ModuleImport::convertIdentMetadata, convertCommandlineMetadata."
+  []
+  (when-let [s (single-string (named-operands "llvm.ident"))] (swap! module-attrs* assoc :llvm.ident s))
+  (when-let [s (single-string (named-operands "llvm.commandline"))] (swap! module-attrs* assoc :llvm.commandline s)))
+
+;; module flags
+
+(def ^:private behaviors {1 "error" 2 "warning" 3 "require" 4 "override" 5 "append" 6 "append_unique" 7 "max" 8 "min"})
+
+(defn- mwarn! [msg] (b/warn! (b/module-loc) msg))
+
+(defn- cg-profile
+  "convertCGProfileModuleFlagValue: a cgprofile_entry an entry, a null function left out."
+  [ops]
+  (vec (for [e ops]
+         (let [[from to cnt] (tuple-ops (node e))
+               fname (fn [x] (when (const-md x) (let [v (second x)] (if (ir/global-ref? v) (ir/global-key v) (ir/refuse "a CG Profile entry's cast")))))
+               f (fname from) t (fname to)]
+           (list 'dialect-attr "llvm" "cgprofile_entry"
+                 (cond-> (array-map) f (assoc :from (list 'sym f)) t (assoc :to (list 'sym t))
+                         true (assoc :count (:v (const-int cnt)))))))))
+
+(defn- two-tuple
+  "getTwoElementMDTuple: the operand's node when a 2-element tuple; a warning when not (the node returned all the same
+  when it is a tuple)."
+  [x]
+  (let [n (node x) t (tuple-ops n)]
+    (when-not (and t (= 2 (count t))) (mwarn! (str "expected 2-element tuple metadata: " (diag-md x))))
+    (when t n)))
+
+(defn- key-value-const
+  "getConstantMDFromKeyValueTuple: the value of a <key, value> tuple whose key is `k` when a constant; nil else."
+  [x ^String k optional?]
+  (when-let [n (two-tuple x)]
+    (let [[kx vx] (tuple-ops n)]
+      (if (not= k (md-string kx))
+        (do (when-not optional? (mwarn! (str "expected '" k "' key, but found: " (diag-md kx)))) nil)
+        (const-md vx)))))
+
+(defn- key-value-int
+  "convertInt64FromKeyValueTuple: ::failed when the key or its integer is missing (a warning)."
+  [x ^String k]
+  (if-let [c (key-value-const x k false)]
+    (if-let [i (const-int c)] (:v i)
+      (do (mwarn! (str "expected integer metadata value for key '" k "': " (diag-md x))) ::failed))
+    ::failed))
+
+(defn- f64-attr
+  "FloatAttr::get(f64, APFloat) of a double constant."
+  [[t v]]
+  (let [^java.math.BigInteger bits (ir/fp-literal-bits t (second v))
+        h (.toUpperCase (.toString bits 16))]
+    (list 'int (str "0x" (apply str (repeat (- 16 (count h)) \0)) h) 'f64)))
+
+(defn- profile-summary
+  "convertProfileSummaryModuleFlagValue: the profile_summary attribute, nil (and warnings) when malformed."
+  [ops]
+  (let [n (count ops)]
+    (if (< n 8)
+      (do (mwarn! (str "expected at 8 entries in 'ProfileSummary': " (diag-md (list '! ops)))) nil)
+      (let [idx (atom 0)
+            next! (fn [] (let [i @idx] (swap! idx inc) (nth ops i)))
+            check-pos (fn [x k] (if (>= (inc @idx) n)
+                                  (do (mwarn! (str "the last summary entry is '" k "', expected 'DetailedSummary': " (diag-md x))) false)
+                                  true))
+            fmt (let [x (next!) t (two-tuple x)]
+                  (when t
+                    (let [[kx vx] (tuple-ops t)]
+                      (if (not= "ProfileFormat" (md-string kx))
+                        (do (mwarn! (str "expected 'ProfileFormat' key: " (diag-md kx))) nil)
+                        (let [v (md-string vx)]
+                          (if (#{"SampleProfile" "InstrProf" "CSInstrProf"} v) v
+                            (do (mwarn! (str "expected 'SampleProfile', 'InstrProf' or 'CSInstrProf' values, but found: " (diag-md vx))) nil)))))))]
+        (when fmt
+          (let [ints (loop [ks ["TotalCount" "MaxCount" "MaxInternalCount" "MaxFunctionCount" "NumCounts" "NumFunctions"] out []]
+                       (if-let [k (first ks)]
+                         (let [v (key-value-int (next!) k)] (if (= v ::failed) nil (recur (rest ks) (conj out v))))
+                         out))]
+            (when ints
+              (let [partial (let [x (nth ops @idx)]
+                              (if-not (key-value-const x "IsPartialProfile" true)
+                                nil
+                                (if-not (check-pos x "IsPartialProfile") ::failed
+                                  (let [v (key-value-int x "IsPartialProfile")] (when-not (= v ::failed) (swap! idx inc)) v))))
+                    ratio (when-not (= partial ::failed)
+                            (let [x (nth ops @idx) c (key-value-const x "PartialProfileRatio" true)]
+                              (cond (nil? c) nil
+                                    (ir/fp-type? (first c)) (if (check-pos x "PartialProfileRatio") (do (swap! idx inc) c) ::failed)
+                                    :else (do (mwarn! (str "expected double metadata value for key 'PartialProfileRatio': " (diag-md x))) ::failed))))
+                    detailed (when-not (or (= partial ::failed) (= ratio ::failed))
+                               (let [x (nth ops @idx) t (two-tuple x)]
+                                 (when t
+                                   (let [[kx vx] (tuple-ops t)]
+                                     (cond
+                                       (not= "DetailedSummary" (md-string kx)) (do (mwarn! (str "expected 'DetailedSummary' key: " (diag-md kx))) nil)
+                                       (not (tuple? (node vx))) (do (mwarn! (str "expected tuple value for 'DetailedSummary' key: " (diag-md vx))) nil)
+                                       :else
+                                       (reduce (fn [acc e]
+                                                 (let [es (tuple-ops (node e))]
+                                                   (cond (not (and es (= 3 (count es))))
+                                                         (reduced (do (mwarn! (str "'DetailedSummary' entry expects 3 operands: " (diag-md e))) nil))
+                                                         (not (every? const-md es))
+                                                         (reduced (do (mwarn! (str "expected only integer entries in 'DetailedSummary': " (diag-md e))) nil))
+                                                         :else (conj acc (list 'dialect-attr "llvm" "profile_summary_detailed"
+                                                                               (array-map :cut_off (:v (const-int (nth es 0)))
+                                                                                          :min_count (:v (const-int (nth es 1)))
+                                                                                          :num_counts (:v (const-int (nth es 2)))))))))
+                                               [] (tuple-ops (node vx))))))))]
+                (when (and (not= partial ::failed) (not= ratio ::failed) detailed)
+                  (let [[tc mc mic mfc nc nf] ints]
+                    (list 'dialect-attr "llvm" "profile_summary"
+                          (cond-> (array-map :format fmt :total_count tc :max_count mc :max_internal_count mic
+                                             :max_function_count mfc :num_counts nc :num_functions nf)
+                            (some? partial) (assoc :is_partial_profile partial)
+                            (some? ratio) (assoc :partial_profile_ratio (f64-attr ratio))
+                            true (assoc :detailed_summary detailed)))))))))))))
+
+(defn- flag-tuple-value
+  "convertModuleFlagValueFromMDTuple."
+  [^String k ops]
+  (cond (= k "CG Profile") (cg-profile ops)
+        (= k "ProfileSummary") (profile-summary ops)
+        (every? md-string ops) (mapv md-string ops)
+        :else nil))
+
+(defn- convert-module-flags!
+  "ModuleImport::convertModuleFlagsMetadata: an llvm.module_flags op of the flags it can convert (a warning for each
+  other)."
+  []
+  (let [flags (vec (for [o (named-operands "llvm.module.flags")
+                         :let [[bx kx vx] (tuple-ops (node o))
+                               k (md-string kx)
+                               v (cond (const-int vx) (list 'int (:v (const-int vx)) 'i32)
+                                       (md-string vx) (md-string vx)
+                                       (tuple? (node vx)) (flag-tuple-value k (tuple-ops (node vx)))
+                                       :else nil)]
+                         :when (or (some? v) (do (mwarn! (str "unsupported module flag value for key '" k "' : " (diag-md vx))) false))]
+                     (list 'dialect-attr "llvm" "mlir.module_flag"
+                           (array-map :behavior (get behaviors (:v (const-int bx))) :key k :value v))))]
+    (when (seq flags) (module-op! "llvm.module_flags" {:flags flags}))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; TBAA (ModuleImport::processTBAAMetadata)
+
+(defn- tbaa-get [n] (.get ^java.util.HashMap (:tbaa b/*st*) (:id n)))
+(defn- tbaa-has? [n] (.containsKey ^java.util.HashMap (:tbaa b/*st*) (:id n)))
+
+(defn- tbaa-ops [n loc]
+  (or (tuple-ops n) (b/error! loc (str "unsupported TBAA node format: " (diag-md (:id n))))))
+
+(defn- tbaa-root
+  "getIdentityIfRootNode: [:root IDENTITY-or-nil], nil when the node has more than one operand."
+  [ops]
+  (when (<= (count ops) 1)
+    [:root (when (= 1 (count ops)) (md-string (first ops)))]))
+
+(defn- tbaa-type-desc
+  "isTypeDescriptorNode: nil when the node does not look like one, else its attribute (an error when it is malformed)."
+  [n ops loc]
+  (let [k (count ops)]
+    (when (and (>= k 2) (md-string (first ops)))
+      (let [members (vec (for [p (range (quot k 2))]
+                           (let [mx (nth ops (inc (* 2 p)))
+                                 m (node mx)
+                                 _ (when-not m (b/error! loc (str "operand '" (inc (* 2 p)) "' must be MDNode: " (diag-md (:id n)))))
+                                 off (if (>= (+ 2 (* 2 p)) k)
+                                       (if (not= k 2) (b/error! loc (str "missing member offset: " (diag-md (:id n)))) 0)
+                                       (if-let [c (const-int (nth ops (+ 2 (* 2 p))))]
+                                         (:v c)
+                                         (b/error! loc (str "operand '" (+ 2 (* 2 p)) "' must be ConstantInt: " (diag-md (:id n))))))]
+                             (list 'dialect-attr "llvm" "tbaa_member" (array-map :typeDesc (tbaa-get m) :offset off)))))]
+        (list 'dialect-attr "llvm" "tbaa_type_desc" (array-map :id (md-string (first ops)) :members members))))))
+
+(defn- tbaa-tag
+  "isTagNode: nil when the node does not look like an access tag, else its attribute."
+  [n ops loc]
+  (let [k (count ops)]
+    (when (#{3 4} k)
+      (let [base (node (nth ops 0)) access (node (nth ops 1)) off (const-int (nth ops 2))]
+        (when (and base access off)
+          (let [aops (tuple-ops access)]
+            (when (and (seq aops) (md-string (first aops)))
+              (let [const? (if (= 4 k)
+                             (if-let [c (const-int (nth ops 3))]
+                               (odd? (long (if (instance? java.math.BigInteger (:v c)) (.longValue ^java.math.BigInteger (:v c)) (:v c))))
+                               (b/error! loc (str "operand '3' must be ConstantInt: " (diag-md (:id n)))))
+                             false)]
+                (list 'dialect-attr "llvm" "tbaa_tag"
+                      (array-map :base_type (tbaa-get base) :access_type (tbaa-get access) :offset (:v off) :constant const?))))))))))
+
+(defn- process-tbaa!
+  "ModuleImport::processTBAAMetadata: a post-order walk of the TBAA graph from `n`, each node its attribute."
+  [n]
+  (let [loc (b/module-loc)
+        seen (java.util.HashSet.)]
+    (loop [work [n]]
+      (when-let [cur (peek work)]
+        (if (tbaa-has? cur)
+          (recur (pop work))
+          (let [ops (tbaa-ops cur loc)
+                pending (vec (for [o ops :let [c (node o)] :when (and c (not (tbaa-has? c)))] c))]
+            (if (seq pending)
+              (do (when-not (.add seen (:id cur)) (b/error! loc (str "has cycle in TBAA graph: " (diag-md (:id cur)))))
+                  (recur (into work pending)))
+              (let [a (if-let [[_ id] (tbaa-root ops)]
+                        (list 'dialect-attr "llvm" "tbaa_root" (if id {:id id} {}))
+                        (or (tbaa-type-desc cur ops loc) (tbaa-tag cur ops loc)
+                            (b/error! loc (str "unsupported TBAA node format: " (diag-md (:id cur))))))]
+                (.put ^java.util.HashMap (:tbaa b/*st*) (:id cur) a)
+                (recur (pop work))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; alias scopes (ModuleImport::processAliasScopeMetadata, lookupAliasScopeAttrs)
+
+(defn- self-ref? [n] (let [ops (tuple-ops n)] (and (seq ops) (= (:id n) (:id (node (first ops)))))))
+(defn- self-ref-or-string? [n] (let [ops (tuple-ops n)] (and (seq ops) (or (self-ref? n) (md-string (first ops))))))
+(defn- description-ok? [n i] (let [ops (tuple-ops n)] (or (>= i (count ops)) (md-string (nth ops i)))))
+
+(defn- id-attr [n] (if (self-ref? n) (b/distinct-attr nil) (md-string (first (tuple-ops n)))))
+
+(defn- process-alias-scopes!
+  "ModuleImport::processAliasScopeMetadata: each scope of the list and its domain as attributes."
+  [n]
+  (let [loc (b/module-loc)
+        ^java.util.HashMap m (:alias-scopes b/*st*)]
+    (doseq [o (tuple-ops n) :let [scope (node o)] :when scope]
+      (let [sops (tuple-ops scope)
+            domain (when (>= (count sops) 2) (node (second sops)))]
+        (when-not (and (self-ref-or-string? scope) domain (description-ok? scope 2))
+          (b/error! loc (str "unsupported alias scope node: " (diag-md (:id scope)))))
+        (when-not (and (self-ref-or-string? domain) (description-ok? domain 1))
+          (b/error! loc (str "unsupported alias domain node: " (diag-md (:id domain)))))
+        (when-not (.containsKey m (:id scope))
+          (when-not (.containsKey m (:id domain))
+            (let [dops (tuple-ops domain)
+                  desc (when (>= (count dops) 2) (md-string (second dops)))
+                  id (id-attr domain)]
+              (.put m (:id domain) (list 'dialect-attr "llvm" "alias_scope_domain" (cond-> (array-map :id id) desc (assoc :description desc))))))
+          (let [nm (when (> (count sops) 2) (md-string (nth sops 2)))
+                desc (when (seq nm) nm)
+                id (id-attr scope)]
+            (.put m (:id scope) (list 'dialect-attr "llvm" "alias_scope"
+                                      (cond-> (array-map :id id :domain (.get m (:id domain))) desc (assoc :description desc))))))))))
+
+(defn lookup-alias-scopes
+  "ModuleImport::lookupAliasScopeAttrs: nil when a scope is unknown (or a domain)."
+  [n]
+  (let [as (mapv #(when-let [s (node %)] (.get ^java.util.HashMap (:alias-scopes b/*st*) (:id s))) (tuple-ops n))]
+    (when (every? #(and % (= "alias_scope" (nth % 2))) as) as)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; ModuleImport::convertMetadata
+
+(defn convert-metadata!
+  "ModuleImport::convertMetadata: the access group and alias analysis nodes of every instruction, then the module-level
+  named metadata."
+  []
+  (reset! module-attrs* {})
+  (doseq [f (:functions ir/*m*) :when (= 'llvm/define (first f))
+          blk (:blocks (ir/function-body f))
+          inst (:insts blk)]
+    (let [md (into {} (attachments (:md inst)))]
+      (when-let [g (node (get md "llvm.access.group"))]
+        (when-not (lp/translate-access-group! g (b/module-loc))
+          (b/error! (b/module-loc) (str "unsupported access group node: " (diag-md (:id g))))))
+      (when-let [t (node (get md "tbaa"))] (process-tbaa! t))
+      (when-let [s (node (get md "alias.scope"))] (process-alias-scopes! s))
+      (when-let [s (node (get md "noalias"))] (process-alias-scopes! s))))
+  (convert-linker-options!)
+  (convert-dependent-libraries!)
+  (convert-module-flags!)
+  (convert-ident-commandline!))
+
+(defn module-attrs
+  "The module attributes the named metadata gave (llvm.dependent_libraries, llvm.ident, llvm.commandline)."
+  []
+  @module-attrs*)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMIRToLLVMTranslation.cpp's setMetadataAttrs
+
+(def ^:private alias-analysis-ops
+  ;; AliasAnalysisOpInterface and AccessGroupOpInterface (the ops with tbaa, alias_scopes, noalias_scopes, access_groups)
+  #{"llvm.load" "llvm.store" "llvm.atomicrmw" "llvm.cmpxchg" "llvm.call" "llvm.intr.memcpy" "llvm.intr.memcpy.inline"
+    "llvm.intr.memmove" "llvm.intr.memset" "llvm.intr.memset.inline"})
+
+(defn- op-name [op] (:name @op))
+
+(defn- uint64-md
+  "getUInt64Metadata: a ConstantInt's value when it fits 64 bits unsigned."
+  [x]
+  (when-let [c (const-int x)]
+    (let [v (:v c)]
+      (if (instance? java.math.BigInteger v) (when (<= (.bitLength ^java.math.BigInteger v) 64) v) v))))
+
+(defn- profiling!
+  "setProfilingAttr: a function's entry count, a branch's weights; false when it does not apply."
+  [n op func?]
+  (let [ops (tuple-ops n)
+        pname (when (seq ops) (md-string (first ops)))]
+    (cond
+      (nil? pname) false
+      (#{"function_entry_count" "synthetic_function_entry_count"} pname)
+      (let [cnt (when (>= (count ops) 2) (uint64-md (second ops)))
+            imports (mapv uint64-md (drop 2 ops))]
+        (cond (or (nil? cnt) (some nil? imports)) false
+              func? (do (b/set-prop! op :function_entry_count
+                                     (list 'dialect-attr "llvm" "function_entry_count"
+                                           (cond-> (array-map :entry_count cnt)
+                                             (= pname "synthetic_function_entry_count") (assoc :count_type "synthetic")
+                                             (seq imports) (assoc :imports imports))))
+                        true)
+              :else (do (b/warn! nil "expected function_entry_count to be attached to a function") true)))
+      (not= pname "branch_weights") false
+      (< (count ops) 2) false
+      :else
+      (let [ws (rest ops)
+            ws (if-let [s (md-string (first ws))] (when (= s "expected") (rest ws)) ws)
+            vals (when ws (mapv #(when-let [c (const-int %)] (.intValue (biginteger (:v c)))) ws))]
+        (cond (or (nil? ws) (some nil? vals)) false
+              (#{"llvm.cond_br" "llvm.switch" "llvm.invoke"} (op-name op))
+              (do (b/set-prop! op :branch_weights (list 'array 'i32 vals)) true)
+              (= "llvm.call" (op-name op)) true
+              :else false)))))
+
+(defn- dereferenceable!
+  "setDereferenceableAttr through ModuleImport::translateDereferenceableAttr (its errors emitted, the import going on)."
+  [n op k]
+  (let [loc (b/module-loc)
+        ops (tuple-ops n)]
+    (cond
+      (not= 1 (count ops)) (do (b/diag! :error loc (str "dereferenceable metadata must have one operand: " (diag-md (:id n)))) false)
+      :else
+      (let [c (const-int (first ops))
+            neg? (when c (let [[t v] (const-md (first ops))] (and (integer? v) (neg? (long v)))))]
+        (if (or (nil? c) neg?)
+          (do (b/diag! :error loc (str "dereferenceable metadata operand must be a non-negative constant integer: " (diag-md (:id n)))) false)
+          (if (#{"llvm.load" "llvm.inttoptr"} (op-name op))
+            (do (b/set-prop! op :dereferenceable
+                             (list 'dialect-attr "llvm" "dereferenceable"
+                                   (cond-> (array-map :bytes (:v c)) (= k "dereferenceable_or_null") (assoc :mayBeNull true))))
+                true)
+            false))))))
+
+(defn- mmra-tag? [n] (let [ops (tuple-ops n)] (and (= 2 (count ops)) (every? md-string ops))))
+
+(defn- mmra!
+  "setMmraAttr: the discardable llvm.mmra, a tag or an array of tags."
+  [n op]
+  (let [tag (fn [t] (let [[p s] (tuple-ops t)] (list 'dialect-attr "llvm" "mmra_tag" (array-map :prefix (md-string p) :suffix (md-string s)))))]
+    (if (mmra-tag? n)
+      (do (b/set-attr! op :llvm.mmra (tag n)) true)
+      (let [ts (mapv node (tuple-ops n))]
+        (if (every? #(and % (mmra-tag? %)) ts)
+          (do (b/set-attr! op :llvm.mmra (mapv tag ts)) true)
+          false)))))
+
+(defn- int-md
+  "parseIntegerMD: a ConstantInt's value sign-extended, as an int32."
+  [x]
+  (when-let [[t v] (const-md x)]
+    (when (and (ir/int-type? t) (integer? v)) (.intValue (biginteger (ir/signed-value (ir/int-const t (biginteger v))))))))
+
+(defn- kernel-md!
+  "setVecTypeHintAttr, setWorkGroupSizeHintAttr, setReqdWorkGroupSizeAttr, setIntelReqdSubGroupSizeAttr (functions only)."
+  [k n op func?]
+  (let [ops (tuple-ops n)]
+    (cond
+      (not func?) false
+      (= k "vec_type_hint")
+      (let [hint (first ops)
+            signed (when (= 2 (count ops)) (int-md (second ops)))]
+        (if (and (= 2 (count ops)) (vector? hint) (some? signed))
+          (do (b/set-prop! op :vec_type_hint
+                           (list 'dialect-attr "llvm" "vec_type_hint"
+                                 (cond-> (array-map :hint ((requiring-resolve 'arbace.mlir.llvm-import.types/convert-type) (first hint)))
+                                   (not (zero? (long signed))) (assoc :is_signed true))))
+              true)
+          false))
+      (#{"work_group_size_hint" "reqd_work_group_size"} k)
+      (let [vals (mapv int-md ops)]
+        (if (some nil? vals) false (do (b/set-prop! op (keyword k) (list 'array 'i32 vals)) true)))
+      (= k "intel_reqd_sub_group_size")
+      (let [v (when (= 1 (count ops)) (int-md (first ops)))]
+        (if (nil? v) false (do (b/set-prop! op :intel_reqd_sub_group_size (list 'int v 'i32)) true)))
+      :else false)))
+
+(defn- set-metadata-attr!
+  "LLVMDialectLLVMIRImportInterface::setMetadataAttrs: true when the attachment became an attribute of `op`."
+  [k n op func?]
+  (case k
+    "prof" (profiling! n op func?)
+    "tbaa" (let [t (.get ^java.util.HashMap (:tbaa b/*st*) (:id n))]
+             (if (and t (contains? alias-analysis-ops (op-name op))) (do (b/set-prop! op :tbaa [t]) true) false))
+    "llvm.access.group" (let [gs (lp/lookup-access-groups n)]
+                          (if (and gs (contains? alias-analysis-ops (op-name op))) (do (b/set-prop! op :access_groups gs) true) false))
+    "llvm.loop" (let [a (lp/translate-loop-annotation n nil)]
+                  (if (and a (#{"llvm.br" "llvm.cond_br"} (op-name op))) (do (b/set-prop! op :loop_annotation a) true) false))
+    "alias.scope" (let [as (lookup-alias-scopes n)]
+                    (if (and as (contains? alias-analysis-ops (op-name op))) (do (b/set-prop! op :alias_scopes as) true) false))
+    "noalias" (let [as (lookup-alias-scopes n)]
+                (if (and as (contains? alias-analysis-ops (op-name op))) (do (b/set-prop! op :noalias_scopes as) true) false))
+    ("dereferenceable" "dereferenceable_or_null") (dereferenceable! n op k)
+    "mmra" (mmra! n op)
+    ("vec_type_hint" "work_group_size_hint" "reqd_work_group_size" "intel_reqd_sub_group_size") (kernel-md! k n op func?)
+    false))
+
+(defn set-metadata!
+  "ModuleImport::setNonDebugMetadataAttrs: each convertible attachment of the instruction set on its op (a warning under
+  -emit-expensive-warnings when one does not apply)."
+  [op inst inst-text]
+  (doseq [[k v] (sorted-attachments (:md inst))
+          :when (and (not= k "dbg") (contains? convertible-kinds k))]
+    (let [n (node v)]
+      (when-not (and n (set-metadata-attr! k n op false))
+        (when (:expensive-warnings (:opts b/*st*))
+          (b/warn! nil (str "unhandled metadata: " (diag-md v) " on " (inst-text))))))))
+
+(defn set-function-metadata!
+  "processFunction's metadata through the import interface (a warning for each that does not apply)."
+  [op f]
+  (doseq [[k v] (sorted-attachments (:md (ir/opts f 4)))
+          :when (contains? convertible-kinds k)]
+    (let [n (node v)]
+      (when-not (and n (set-metadata-attr! k n op true))
+        (b/warn! nil (str "unhandled function metadata: " (diag-md v) " on " (ir/global-diag f)))))))
+
+(defn hooks
+  "arbace.mlir.llvm-import.insts' hooks."
+  [opts]
+  {:metadata set-metadata!
+   :function-metadata set-function-metadata!})

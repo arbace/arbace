@@ -1,0 +1,429 @@
+(ns mlir.affine-check
+  "bin/repr-mlir affine's check (doc/mlir/AFFINE.md): arbace.repr.mlir.affine-simplify judged by the tests' own verdicts.
+
+  - Pairs: in each parse-and-print file of the corpus (test/mlir/corpus-files.tsv's kind parse-print, whose RUN lines
+    print what mlir-opt parsed, no pass), each definition `#NAME = affine_map<...>` or `affine_set<...>` paired with the
+    CHECK line before it in its paragraph (a run of lines between blank lines or `// -----`) that checks an affine alias
+    (`= affine_map<` or `= affine_set<`); its value read by the reader, built and printed as mlir-opt prints an alias
+    (`#map = ...`, `#set = ...`) and matched by arbace.filecheck against that CHECK line alone (--match-full-lines). A
+    definition with no such CHECK line is unpaired, as is a CHECK line no definition follows (it checks an inline map).
+  - Every definition of every corpus file (any kind): its print read again and built is the same value (the print's round
+    trip, as MLIR's), and how many print otherwise than the forms as read (decision 633-K5's measure).
+  - Units: mlir/unittests/IR/AffineExprTest.cpp's assertions as data, and arbace.mlir.preds/is-strided's answers on
+    layouts that need the simplification (test/mlir/affine-units.edn).
+  - Strides: test/Dialect/Affine/memref-stride-calculation.mlir's memref.alloc types, getStridesAndOffset's line as
+    TestMemRefStrideCalculation.cpp prints it matched against the CHECK line after it.
+  - The core count: the core tier's sections whose memref types (read alone, aliases resolved) have an affine layout with a
+    floordiv, ceildiv or mod, where isStrided needs simplifyAffineExpr (decision 633-K3), and how it answers.
+  - The negative controls (test/mlir/controls-affine.edn), each judged as the family's judge judges, each must fail."
+  (:require [arbace.string :as str]
+            [arbace.walk :as walk]
+            [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.affine-simplify :as as]
+            [arbace.repr.mlir.print :as p]
+            [arbace.filecheck :as fc]
+            [arbace.mlir.preds :as pr]))
+
+(defn- read-edn [path] (read-string (slurp path)))
+(defn- head [x] (when (seq? x) (first x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The judge: FileCheck on one CHECK pattern and one input line
+
+(def ^:private ^:dynamic *work* nil)
+
+(defn filecheck?
+  "Whether FileCheck (arbace.filecheck, --match-full-lines) matches `pattern`, a CHECK line's pattern, on the one line
+  `input`."
+  [^String pattern ^String input]
+  (let [f (str *work* "/check.txt")]
+    (spit f (str "// CHECK: " pattern "\n"))
+    (zero? (long (:exit (fc/run [f "--match-full-lines"] {:stdin (str input "\n")}))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Pairs
+
+(def ^:private check-re #"^\s*//\s*CHECK(?:-DAG|-NEXT|-SAME)?:\s?(.*?)\s*$")
+(def ^:private def-re #"^#([A-Za-z_][A-Za-z0-9_$.\-]*)\s*=\s*(affine_map|affine_set)<.*")
+(def ^:private affine-check-re #"=\s*affine_(map|set)<")
+
+(def ^:private alias-pattern-re #"^(#|\[\[).*")
+
+(defn scan-file
+  "A file's definitions [{:file :line :name :text :check {:line :pattern}}] and its affine CHECK lines no definition
+  pairs with [{:file :line :pattern :kind}], :kind :alias (the pattern checks an alias definition, `#...` or `[[...`) or
+  :inline (an attribute's map, `NAME = affine_map<...>`). A definition pairs with the latest affine CHECK line before it
+  in its paragraph; one with none, with the first alias CHECK line after it in its `// -----` section that no definition
+  took, when no other definition lies between (Dialect/Affine/ops.mlir checks some definitions after them)."
+  [rel ^String text]
+  (let [lines (str/split-lines text)
+        checks (java.util.ArrayList.)
+        used (java.util.HashSet.)
+        defs (java.util.ArrayList.)]
+    (loop [i 0 cur nil sec 0]
+      (when (< i (count lines))
+        (let [^String ln (nth lines i)
+              t (str/trim ln)]
+          (cond
+            (.startsWith t "// -----") (recur (inc i) nil (inc sec))
+            (= "" t) (recur (inc i) nil sec)
+            :else
+            (let [cm (re-matches check-re ln)]
+              (cond
+                (and cm (re-find affine-check-re (second cm)))
+                (let [c {:file rel :line (inc i) :pattern (second cm) :sec sec
+                         :kind (if (re-matches alias-pattern-re (second cm)) :alias :inline)}]
+                  (.add checks c) (recur (inc i) c sec))
+                (re-matches def-re ln)
+                (do (.add defs {:file rel :line (inc i) :name (second (re-matches def-re ln)) :text ln :check cur :sec sec})
+                    (when cur (.add used (:line cur)))
+                    (recur (inc i) cur sec))
+                :else (recur (inc i) cur sec)))))))
+    (let [def-lines (map :line defs)
+          defs (vec (for [d defs]
+                      (if (:check d)
+                        d
+                        (let [c (first (filter #(and (= (:sec %) (:sec d)) (> (long (:line %)) (long (:line d))) (= :alias (:kind %))
+                                                     (not (.contains used (:line %)))
+                                                     (not-any? (fn [l] (< (long (:line d)) (long l) (long (:line %)))) def-lines))
+                                               checks))]
+                          (when c (.add used (:line c)))
+                          (assoc d :check c)))))]
+      [(vec (map #(dissoc % :sec) defs))
+       (vec (map #(dissoc % :sec) (remove #(.contains used (:line %)) checks)))])))
+
+(defn- read-def
+  "The value of a definition line read by the reader, or nil."
+  [^String text]
+  (let [r (try (m/read-section (str text "\n")) (catch Exception _ nil))
+        f (first (:forms r))]
+    (when (and (= 'attr-alias-def (head f)) (contains? '#{affine-map affine-set} (head (nth f 2))))
+      (nth f 2))))
+
+(defn- alias-line ^String [v ^String body] (str "#" (if (= 'affine-map (head v)) "map" "set") " = " body))
+(defn our-line "mlir-opt's alias line of a value." ^String [v] (alias-line v (as/attr-text v)))
+(defn written-line "The alias line of the value unsimplified (repr/mlir's print of the forms as read)." ^String [v]
+  (alias-line v (p/attr-str v)))
+
+(defn reread
+  "Our print of `v` read again: :same-tree when it builds to `v`'s value, :same-print when it builds to another value of
+  the same print (MLIR's printer drops the parentheses of a sum's right operand that is a sum: `d0 + (d1 + 5)` prints as
+  `d0 + d1 + 5`, which parses as `(d0 + d1) + 5`), else :differs."
+  [v]
+  (let [w (read-def (our-line v))]
+    (cond (nil? w) :differs
+          (= (as/build-map-or-set w) (as/build-map-or-set v)) :same-tree
+          (= (our-line w) (our-line v)) :same-print
+          :else :differs)))
+
+(defn pair-cases
+  "The pairs of the parse-print files: [{:file :line :name :check :value :ours :verdict}] (:verdict :pass, :fail, :unpaired
+  or :unread) and the unpaired CHECK lines."
+  [test-dir files]
+  (let [scans (for [f files] (scan-file f (m/slurp-latin1 (str test-dir "/" f))))
+        cases (for [d (mapcat first scans)
+                    :let [v (read-def (:text d))]]
+                (cond
+                  (nil? v) (assoc d :verdict :unread)
+                  (nil? (:check d)) (assoc d :value v :ours (our-line v) :verdict :unpaired)
+                  :else (let [o (our-line v)]
+                          (assoc d :value v :ours o :verdict (if (filecheck? (:pattern (:check d)) o) :pass :fail)))))]
+    [(vec cases) (vec (mapcat second scans))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Units (mlir/unittests/IR/AffineExprTest.cpp)
+
+(defn unit-eval
+  "A unit's expression: constructor calls over constants, dimensions and symbols; MAX and MIN int64_t's limits."
+  [e]
+  (cond
+    (= 'MAX e) Long/MAX_VALUE
+    (= 'MIN e) Long/MIN_VALUE
+    (seq? e) (let [[h & xs] e
+                   a (map unit-eval xs)]
+               (case h
+                 add (apply as/add a) sub (apply as/sub a) mul (apply as/mul a) neg (apply as/neg a)
+                 floor-div (apply as/floor-div a) ceil-div (apply as/ceil-div a) modulo (apply as/modulo a)
+                 simplify (apply as/simplify-affine-expr a)
+                 largest-known-divisor (as/largest-known-divisor (first a))
+                 print (as/print-expr (first a))
+                 kind (let [x (first a)] (cond (number? x) 'constant (seq? x) (first x) (as/dim? x) 'dim :else 'symbol))
+                 ;; arbace.mlir.preds/is-strided of a memref type's text, after the alias definitions PRE; 'refused when
+                 ;; it refuses
+                 is-strided (let [[ty pre] a
+                                  r (m/read-section (str (when pre (str pre "\n")) "\"x.y\"() : () -> (" ty ")\n"))
+                                  t (first (nth (:type (p/op-opts (last (:forms r)))) 2))]
+                              (try (pr/is-strided t) (catch Exception _ 'refused)))))
+    :else e))
+
+(defn unit-results
+  "Each unit [{:name :cite :got :expect :verdict}]."
+  [units]
+  (vec (for [u units :let [g (unit-eval (:expr u)) x (unit-eval (:expect u))]]
+         (assoc u :got g :want x :verdict (if (= g x) :pass :fail)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Strides (test/lib/Analysis/TestMemRefStrideCalculation.cpp over test/Dialect/Affine/memref-stride-calculation.mlir)
+
+(defn- read-type [^String ty]
+  (let [r (m/read-section (str "\"x.y\"() : () -> (" ty ")\n"))]
+    (first (nth (:type (p/op-opts (first (:forms r)))) 2))))
+
+(defn- dyn [x] (if (number? x) (long x) as/dynamic))
+
+(defn memref-strides
+  "MemRefType::getStridesAndOffset of a memref form: [strides offset] as integers (`as/dynamic` for `?`), or nil. `f` is
+  the affine map's [strides offset] (as/int-strides-and-offset, or a control's mutant)."
+  ([t] (memref-strides t as/int-strides-and-offset))
+  ([t f]
+   (let [shape (mapv dyn (second t))
+         lay (nth t 3 nil)]
+     (case (head lay)
+       strided (let [[_ ss o] lay] [(mapv dyn ss) (dyn (if (> (count lay) 2) o 0))])
+       affine-map (f (as/build-map lay) shape)
+       (f (list 'affine-map (count shape) 0 (mapv as/dim-expr (range (count shape)))) shape)))))
+
+(defn strides-line
+  "TestMemRefStrideCalculation's line for a memref form."
+  ([t] (strides-line t as/int-strides-and-offset))
+  ([t f]
+   (let [s #(if (== as/dynamic (long %)) "?" (str %))]
+     (if-let [[ss o] (memref-strides t f)]
+       (str "MemRefType offset: " (s o) " strides: " (str/join ", " (map s ss)))
+       (let [lay (nth t 3 nil)
+             text (p/type-str t)]
+         (str "MemRefType " (if (= 'affine-map (head lay)) (str/replace text (p/attr-str lay) (as/attr-text lay)) text)
+              " cannot be converted to strided form"))))))
+
+(defn stride-cases
+  "The file's memref.alloc lines each with the CHECK line after it: [{:line :type :check :ours :verdict}]."
+  [^String path]
+  (let [lines (vec (str/split-lines (m/slurp-latin1 path)))]
+    (vec (for [i (range (count lines))
+               :let [[_ ty] (re-find #"memref\.alloc.*:\s*(memref<.*>)\s*$" (nth lines i))]
+               :when ty
+               :let [j (first (filter #(re-matches check-re (nth lines %)) (range (inc i) (min (count lines) (+ i 3)))))
+                     pat (when j (second (re-matches check-re (nth lines j))))
+                     t (read-type ty)
+                     o (strides-line t)]]
+           {:line (inc i) :type ty :form t :check pat :ours o
+            :verdict (cond (nil? pat) :unpaired (filecheck? pat o) :pass :else :fail)}))))
+
+(defn- unsimplified-strides
+  "The control's mutant: getStridesAndOffset without simplifyAffineExpr (the result as built, the strides and offset as
+  extracted)."
+  [m shape]
+  (let [[_ nd _ xs] m
+        rank (count shape)
+        strides (object-array (repeat rank 0))
+        offset (object-array [0])
+        v #(if (as/const? %) (long %) as/dynamic)]
+    (cond
+      (as/identity-map? m) (as/int-strides-and-offset m shape)
+      (not= 1 (count xs)) nil
+      (#'as/extract-strides! (first xs) 1 strides offset) [(mapv v strides) (v (aget offset 0))]
+      :else nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The core count (decision 633-K3)
+
+(def strided-ops
+  "The core ops an operand or result constraint of which calls isStrided (mlir/ods.edn: AnyStridedMemRef and its kin)."
+  #{"memref.collapse_shape" "memref.expand_shape" "memref.extract_strided_metadata" "memref.reinterpret_cast" "memref.transpose"})
+
+(defn- resolve-aliases
+  "A section's forms with each alias use replaced by its definition (repeatedly: a definition may use another)."
+  [forms]
+  (let [defs (into {} (for [f forms :when (contains? '#{attr-alias-def type-alias-def} (head f))]
+                        [[(if (= 'attr-alias-def (head f)) 'attr-alias 'type-alias) (second f)] (nth f 2)]))
+        step (fn [x] (walk/postwalk (fn [y] (if (and (contains? '#{attr-alias type-alias} (head y)) (contains? defs [(head y) (second y)]))
+                                                (defs [(head y) (second y)]) y)) x))]
+    (loop [x forms n 0] (let [y (step x)] (if (or (= x y) (> n 8)) y (recur y (inc n)))))))
+
+(defn- div-layout?
+  "Whether a memref form's layout is an affine map of one result with a floordiv, ceildiv or mod as written: the layouts
+  whose isStrided needs simplifyAffineExpr (before 633-K3 arbace.mlir.preds refused them)."
+  [t]
+  (let [lay (when (= 'memref (head t)) (nth t 3 nil))]
+    (and lay (vector? (second t)) (= 'affine-map (head lay))
+         (let [[_ _ _ xs] lay]
+           (and (= 1 (count xs)) (some #(contains? '#{floordiv ceildiv mod} (head %)) (tree-seq seq? rest (first xs))))))))
+
+(defn- strided-answer [t] (try (if (memref-strides t) :strided :not-strided) (catch Exception e :refused)))
+
+(defn memref-texts
+  "Every `memref<...>` of a text, its angle brackets balanced (the `>` of a `->` not counted)."
+  [^String s]
+  (loop [i 0 out []]
+    (let [j (.indexOf s "memref<" (int i))]
+      (if (neg? j)
+        out
+        (let [n (.length s)
+              end (loop [k (+ j 7) depth 1]
+                    (when (< k n)
+                      (let [c (.charAt s (int k))]
+                        (cond (and (= c \>) (= \- (.charAt s (int (dec k))))) (recur (inc k) depth)
+                              (= c \<) (recur (inc k) (inc depth))
+                              (= c \>) (if (= 1 depth) (inc k) (recur (inc k) (dec depth)))
+                              (= c \newline) nil
+                              :else (recur (inc k) depth)))))]
+          (recur (inc j) (if end (conj out (subs s j end)) out)))))))
+
+(def ^:private alias-def-re #"^\s*[#!][A-Za-z_][A-Za-z0-9_$.\-]*\s*=.*")
+
+(defn section-memrefs
+  "A section's memref types that may have an affine layout (an `affine_map` or an alias in their text), read by the
+  reader with the section's one-line alias definitions before them (each kept when it reads after the ones before it),
+  aliases resolved: [[TEXT FORM-or-nil] ...], nil for a type that does not read."
+  [^String text]
+  (let [ls (remove #(.startsWith ^String (str/triml %) "//") (str/split-lines text))
+        defs (reduce (fn [acc d] (if (:forms (try (m/read-section (str (str/join "\n" (conj acc d)) "\n")) (catch Exception _ nil)))
+                                   (conj acc d) acc))
+                     [] (filter #(re-matches alias-def-re %) ls))
+        prefix (apply str (map #(str % "\n") defs))]
+    (vec (for [ty (distinct (memref-texts (str/join "\n" ls)))
+               :when (or (str/includes? ty "affine_map") (str/includes? ty "#"))
+               :let [r (try (m/read-section (str prefix "\"x.y\"() : () -> (" ty ")\n")) (catch Exception _ nil))]]
+           [ty (when (:forms r)
+                 (first (nth (:type (p/op-opts (last (resolve-aliases (:forms r))))) 2)))]))))
+
+(defn core-count
+  "The core tier's sections (test/mlir/corpus-tier.tsv, every section, read or not: the memref types are read alone) with
+  a memref type whose affine layout has a floordiv, ceildiv or mod after construction, where isStrided needs
+  simplifyAffineExpr (decision 633-K3): {:sections N :with-div [ID ...] :layouts {LAYOUT ANSWER} :unread N :op-sections
+  [ID ...]}, ANSWER isStrided's (:strided, :not-strided), :op-sections those of them that name an op whose constraints
+  call isStrided."
+  [tier test-dir]
+  (let [with (java.util.TreeSet.) layouts (java.util.TreeMap.) op-secs (java.util.TreeSet.) unread (long-array 1)
+        cache (object-array 2)
+        text-of (fn [f] (if (= f (aget cache 0)) (aget cache 1)
+                          (let [t (m/slurp-latin1 (str test-dir "/" f))] (aset cache 0 f) (aset cache 1 t) t)))
+        rows (for [line (rest (str/split-lines (slurp tier))) :let [[f n _ a b] (str/split line #"\t")]] [f n a b])]
+    (doseq [[f n a b] rows
+            :let [id (str f "#" n)
+                  ^String text (subs ^String (text-of f) (Long/parseLong a) (Long/parseLong b))]
+            :when (str/includes? text "memref<")
+            [_ t] (section-memrefs text)]
+      (if (nil? t)
+        (aset unread 0 (inc (aget unread 0)))
+        (when (div-layout? t)
+          (.add with id)
+          (.put layouts (as/attr-text (nth t 3)) (strided-answer t))
+          (when (some #(str/includes? text %) strided-ops) (.add op-secs id)))))
+    {:sections (count rows) :with-div (vec with) :layouts (into (sorted-map) layouts) :unread (aget unread 0)
+     :op-sections (vec op-secs)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Controls
+
+(defn- next-other
+  "For each element, the first later one (cyclically) whose (k x) differs."
+  [xs k]
+  (let [v (vec xs) n (count v)]
+    (vec (for [i (range n)]
+           (first (for [j (range 1 n) :let [y (v (mod (+ i j) n))] :when (not= (k y) (k (v i)))] y))))))
+
+(defn controls
+  "Each control of `spec` (test/mlir/controls-affine.edn) judged: [{:name :kind :n :failed :passed [...]}]; a control
+  must fail every judgment it makes."
+  [spec pairs units strides]
+  (let [paired (filter #(#{:pass :fail} (:verdict %)) pairs)
+        by-id (into {} (for [c pairs] [(str (:file c) "#" (:name c)) c]))
+        st-paired (filter #(#{:pass :fail} (:verdict %)) strides)]
+    (vec
+      (for [c spec]
+        (let [judgments
+              (case (:kind c)
+                ;; a definition's print against the CHECK of the next definition whose print differs
+                :cross (for [[a b] (map vector paired (next-other paired :ours)) :when b]
+                         [(str (:file a) "#" (:name a) " against " (:file b) "#" (:name b)) (filecheck? (:pattern (:check b)) (:ours a))])
+                ;; the unsimplified print against the definition's own CHECK, where the two prints differ
+                :written (for [a paired :let [w (written-line (:value a))] :when (not= w (:ours a))]
+                           [(str (:file a) "#" (:name a)) (filecheck? (:pattern (:check a)) w)])
+                ;; a line of the control's own against a definition's CHECK
+                :text (let [a (by-id (:case c))] [[(:case c) (filecheck? (:pattern (:check a)) (:text c))]])
+                ;; a unit's result against the next unit's differing expectation
+                :units (for [[a b] (map vector units (next-other units :want)) :when b]
+                         [(str (:name a) " against " (:name b)) (= (:got a) (:want b))])
+                ;; a stride line against the next case's differing CHECK
+                :strides-cross (for [[a b] (map vector st-paired (next-other st-paired :check)) :when b]
+                                 [(str (:line a) " against " (:line b)) (filecheck? (:check b) (:ours a))])
+                ;; the strides without simplifyAffineExpr, where they differ from the port's
+                :strides-unsimplified (for [a st-paired :let [o (strides-line (:form a) unsimplified-strides)] :when (not= o (:ours a))]
+                                        [(str (:line a)) (filecheck? (:check a) o)]))
+              passed (vec (map first (filter second judgments)))]
+          {:name (:name c) :kind (:kind c) :n (count judgments) :failed (- (count judgments) (count passed)) :passed passed})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The record
+
+(defn results-text
+  "test/mlir/affine-results.edn's text."
+  ^String [pairs unpaired-checks rereads units strides core ctl]
+  (let [cnt (fn [xs] (into (sorted-map) (frequencies (map :verdict xs))))]
+    (str ";; bin/repr-mlir affine check's results (doc/mlir/AFFINE.md), written by `bin/repr-mlir affine check --record`;\n"
+         ";; a plain run compares its results with these, byte for byte.\n"
+         "{:pairs " (pr-str (cnt pairs)) "\n"
+         " :unpaired-checks " (pr-str (into (sorted-map) (frequencies (map :kind unpaired-checks)))) "\n"
+         " :reread " (pr-str (into (sorted-map) (frequencies (map second rereads)))) "\n"
+         " :written-differs " (count (filter #(nth % 2) rereads)) "\n"
+         " :units " (pr-str (cnt units)) "\n"
+         " :strides " (pr-str (cnt strides)) "\n"
+         " :core {:sections " (:sections core) " :with-div " (count (:with-div core)) " :layouts " (count (:layouts core))
+         " :answers " (pr-str (into (sorted-map) (frequencies (vals (:layouts core)))))
+         " :op-sections " (count (:op-sections core)) " :unread-types " (:unread core) "}\n"
+         " :controls [" (str/join "\n            " (for [c ctl] (pr-str (dissoc c :passed)))) "]\n"
+         " :pair-cases\n [" (str/join "\n  " (for [c pairs] (pr-str [(:file c) (:line c) (:name c) (:verdict c) (:ours c)]))) "]\n"
+         " :unpaired-check-lines\n [" (str/join "\n  " (for [c unpaired-checks] (pr-str [(:file c) (:line c) (:kind c) (:pattern c)]))) "]\n"
+         " :reread-not-same-tree " (pr-str (vec (map first (remove #(= :same-tree (second %)) rereads)))) "\n"
+         " :unit-cases\n [" (str/join "\n  " (for [u units] (pr-str [(:name u) (:verdict u) (:got u)]))) "]\n"
+         " :stride-cases\n [" (str/join "\n  " (for [s strides] (pr-str [(:line s) (:verdict s) (:ours s)]))) "]\n"
+         " :core-sections " (pr-str (:with-div core)) "\n"
+         " :core-layouts\n [" (str/join "\n  " (for [[k v] (:layouts core)] (pr-str [k v]))) "]\n"
+         " :core-op-sections " (pr-str (:op-sections core)) "}\n")))
+
+(defn check
+  "The whole check: the results text written to OUT; true when every judged pair, unit and stride case passes, every
+  reread is the same and every control fails all its judgments."
+  [{:keys [test-dir files-tsv tier results samples units-path controls-path out work]}]
+  (binding [*work* work]
+    (let [rows (map #(str/split % #"\t") (rest (str/split-lines (slurp files-tsv))))
+          pp-files (sort (for [[f _ _ k] rows :when (= k "parse-print")] f))
+          all-files (sort (map first rows))
+          [pairs unpaired] (pair-cases test-dir pp-files)
+          rereads (vec (for [f all-files
+                             :let [[defs] (scan-file f (m/slurp-latin1 (str test-dir "/" f)))]
+                             d defs
+                             :let [v (read-def (:text d))]
+                             :when v]
+                         [(str f ":" (:line d)) (try (reread v) (catch Exception _ :differs))
+                          (not= (written-line v) (our-line v))]))
+          units (unit-results (read-edn units-path))
+          strides (stride-cases (str test-dir "/Dialect/Affine/memref-stride-calculation.mlir"))
+          core (core-count tier test-dir)
+          ctl (controls (read-edn controls-path) pairs units strides)
+          text (results-text pairs unpaired rereads units strides core ctl)
+          ok (and (every? #(not= :fail (:verdict %)) (concat pairs units strides))
+                  (every? #(not= :differs (second %)) rereads)
+                  (every? #(and (pos? (long (:n %))) (zero? (count (:passed %)))) ctl))]
+      (spit out text)
+      (let [c (fn [xs] (frequencies (map :verdict xs)))]
+        (println "repr-mlir affine: pairs" (c pairs) "; unpaired CHECK lines" (frequencies (map :kind unpaired)))
+        (println "repr-mlir affine: rereads" (count rereads) (frequencies (map second rereads))
+                 "; printed otherwise than as read" (count (filter #(nth % 2) rereads)))
+        (println "repr-mlir affine: units" (c units) "; strides" (c strides))
+        (println "repr-mlir affine: core sections" (:sections core) ", with a floordiv/ceildiv/mod layout" (count (:with-div core))
+                 ", layouts" (count (:layouts core)) (frequencies (vals (:layouts core)))
+                 "; of them naming an op whose constraints call isStrided" (count (:op-sections core)) "; memref types not read" (:unread core))
+        (doseq [x ctl]
+          (println "repr-mlir affine: control" (:name x) (:kind x) ":" (:failed x) "of" (:n x) "fail"
+                   (if (and (pos? (long (:n x))) (empty? (:passed x))) "(as it must)" (str "(FAILS: " (pr-str (take 5 (:passed x))) ")"))))
+        (doseq [x (filter #(= :fail (:verdict %)) (concat pairs strides units))]
+          (println "repr-mlir affine: FAIL" (pr-str (select-keys x [:file :line :name :ours :got :want :check])))))
+      ok)))
+
+(defn -main [& args]
+  (let [[test-dir files-tsv tier results samples units-path controls-path out work] args
+        ok (check {:test-dir test-dir :files-tsv files-tsv :tier tier :results results :samples samples
+                   :units-path units-path :controls-path controls-path :out out :work work})]
+    (System/exit (if ok 0 1))))

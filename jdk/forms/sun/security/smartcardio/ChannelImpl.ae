@@ -1,0 +1,191 @@
+;; Converted from jdk26u src/java.smartcardio/share/classes/sun/security/smartcardio/ChannelImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.smartcardio)
+
+(import '(java.nio ByteBuffer ReadOnlyBufferException)
+        '(java.security AccessController PrivilegedAction)
+        '(javax.smartcardio Card CardChannel CardException CommandAPDU ResponseAPDU))
+
+(defclass ^:final ChannelImpl
+  :extends CardChannel
+
+  (field ^:private ^:final ^CardImpl card)
+
+  (field ^:private ^:final ^int channel)
+
+  (field ^:private ^:volatile ^boolean isClosed)
+
+  (constructor [this ^CardImpl card ^int channel]
+    (set! (.-card this) card)
+    (set! (.-channel this) channel))
+
+  (method checkClosed ^void [this]
+    (.checkState card)
+    (when isClosed (throw (IllegalStateException. "Logical channel has been closed"))))
+
+  (method ^:public getCard ^Card [this] card)
+
+  (method ^:public getChannelNumber ^int [this]
+    (.checkClosed this)
+    channel)
+
+  (method ^:private ^:static checkManageChannel ^void [^byte/1 b]
+    (when (< (alength b) 4)
+      (throw (IllegalArgumentException. "Command APDU must be at least 4 bytes long")))
+    (when (and (>= (aget b 0) 0) (== (aget b 1) 0x70))
+      (throw (IllegalArgumentException.
+               "Manage channel command not allowed, use openLogicalChannel()"))))
+
+  (method ^:public transmit :throws [CardException] ^ResponseAPDU [this ^CommandAPDU command]
+    (.checkClosed this)
+    (.checkExclusive card)
+    (let [commandBytes (.getBytes command)
+          responseBytes (.doTransmit this commandBytes)]
+      (ResponseAPDU. responseBytes)))
+
+  (method ^:public transmit :throws [CardException] ^int [this ^ByteBuffer command
+                                                          ^ByteBuffer response]
+    (.checkClosed this)
+    (.checkExclusive card)
+    (when (or (nil? command) (nil? response)) (throw (NullPointerException.)))
+    (when (.isReadOnly response) (throw (ReadOnlyBufferException.)))
+    (when (identical? command response)
+      (throw (IllegalArgumentException. "command and response must not be the same object")))
+    (when (< (.remaining response) 258)
+      (throw (IllegalArgumentException. "Insufficient space in response buffer")))
+    (let [commandBytes (new byte/1 (.remaining command))]
+      (.get command commandBytes)
+      (let [responseBytes (.doTransmit this commandBytes)]
+        (.put response responseBytes)
+        (alength responseBytes))))
+
+  (field ^:private ^:static ^:final ^boolean t0GetResponse
+    (ChannelImpl/getBooleanProperty "sun.security.smartcardio.t0GetResponse" true))
+
+  (field ^:private ^:static ^:final ^boolean t1GetResponse
+    (ChannelImpl/getBooleanProperty "sun.security.smartcardio.t1GetResponse" true))
+
+  (field ^:private ^:static ^:final ^boolean t1StripLe
+    (ChannelImpl/getBooleanProperty "sun.security.smartcardio.t1StripLe" false))
+
+  (method ^:private ^:static getBooleanProperty ^boolean [^String name ^boolean def]
+    (let [val (cast String
+                    (AccessController/doPrivileged
+                      (lambda PrivilegedAction ^String [] (System/getProperty name))))]
+      (cond
+        (nil? val) def
+        (.equalsIgnoreCase val "true") true
+        (.equalsIgnoreCase val "false") false
+        :else
+          (throw (IllegalArgumentException. (java-str name " must be either 'true' or 'false'"))))))
+
+  (method ^:private concat ^byte/1 [this ^byte/1 b1 ^byte/1 b2 ^int n2]
+    (let [n1 (alength b1)]
+      (if (and (== n1 0) (== n2 (alength b2)))
+          b2
+          (let [res (new byte/1 (unchecked-add-int n1 n2))]
+            (System/arraycopy b1 0 res 0 n1)
+            (System/arraycopy b2 0 res n1 n2)
+            res))))
+
+  (field ^:private ^:static ^:final ^int RESPONSE_ITERATIONS 256)
+
+  (field ^:private ^:static ^:final ^byte/1 B0 (new byte/1 0))
+
+  (method ^:private doTransmit :throws [CardException] ^byte/1 [this ^:mutable ^byte/1 command]
+    (try
+      (ChannelImpl/checkManageChannel command)
+      (.setChannel this command)
+      (let [^:mutable n (alength command)
+            t0 (== (.-protocol card) PCSC/SCARD_PROTOCOL_T0)
+            t1 (== (.-protocol card) PCSC/SCARD_PROTOCOL_T1)]
+        (when (and (and t0 (>= n 7)) (== (aget command 4) 0))
+          (throw (CardException. "Extended length forms not supported for T=0")))
+        (when (and (or t0 (and t1 t1StripLe)) (>= n 7))
+          (let [^:mutable lc (bit-and-int (aget command 4) 0xff)]
+            (if (not (== lc 0))
+                (when (== n (unchecked-add-int lc 6)) (set! n (unchecked-dec-int n)))
+                (do
+                  (set! lc
+                        (bit-or-int (bit-shift-left-int (bit-and-int (aget command 5) 0xff) 8)
+                                    (bit-and-int (aget command 6) 0xff)))
+                  (when (== n (unchecked-add-int lc 9)) (set! n (unchecked-subtract-int n 2)))))))
+        (let [getresponse (or (and t0 t0GetResponse) (and t1 t1GetResponse))
+              ^:mutable ^int k 0
+              ^:mutable result B0]
+          (while true
+            (when (> (set! k (unchecked-inc-int k)) RESPONSE_ITERATIONS)
+              (throw (CardException.
+                       (java-str "Number of response iterations exceeded maximum "
+                                 RESPONSE_ITERATIONS))))
+            (let [response (PCSC/SCardTransmit (.-cardId card) (.-protocol card) command 0 n)
+                  rn (alength response)]
+              (when (and (and getresponse (>= rn 2)) (>= n 1))
+                (when (and (== rn 2) (== (aget response 0) 0x6c))
+                  (aset command (unchecked-subtract-int n 1) (aget response 1))
+                  (continue))
+                (when (== (aget response (unchecked-subtract-int rn 2)) 0x61)
+                  (when (> rn 2)
+                    (set! result (.concat this result response (unchecked-subtract-int rn 2))))
+                  (when (< (alength command) 5)
+                    (let [cla (aget command 0)] (set! command (new byte/1 5)) (aset command 0 cla)))
+                  (aset command 1 (unchecked-byte 0xC0))
+                  (aset command 2 0)
+                  (aset command 3 0)
+                  (aset command 4 (aget response (unchecked-subtract-int rn 1)))
+                  (set! n 5)
+                  (continue)))
+              (set! result (.concat this result response rn))
+              (break)))
+          result))
+      (catch PCSCException e (.handleError card e) (throw (CardException. e)))))
+
+  (method ^:private ^:static getSW :throws [CardException] ^int [^byte/1 res]
+    (when (< (alength res) 2)
+      (throw (CardException. (java-str "Invalid response length: " (alength res)))))
+    (let [sw1 (bit-and-int (aget res (unchecked-subtract-int (alength res) 2)) 0xff)
+          sw2 (bit-and-int (aget res (unchecked-subtract-int (alength res) 1)) 0xff)]
+      (bit-or-int (bit-shift-left-int sw1 8) sw2)))
+
+  (method ^:private ^:static isOK :throws [CardException] ^boolean [^byte/1 res]
+    (and (== (alength res) 2) (== (ChannelImpl/getSW res) 0x9000)))
+
+  (method ^:private setChannel ^void [this ^byte/1 com]
+    (let [^int cla (aget com 0)]
+      (when-not (< cla 0)
+        (when-not (== (bit-and-int cla 0xe0) 0x20)
+          (cond
+            (<= channel 3)
+              (do
+                (aset com 0 (unchecked-byte (bit-and-int (aget com 0) (unchecked-byte 0xbc))))
+                (aset com 0 (unchecked-byte (bit-or-int (aget com 0) (unchecked-byte channel)))))
+            (<= channel 19)
+              (do
+                (aset com 0 (unchecked-byte (bit-and-int (aget com 0) (unchecked-byte 0xb0))))
+                (aset com 0 (unchecked-byte (bit-or-int (aget com 0) (unchecked-byte 0x40))))
+                (aset com
+                      0
+                      (unchecked-byte
+                        (bit-or-int (aget com 0)
+                                    (unchecked-byte (unchecked-subtract-int channel 4))))))
+            :else (throw (RuntimeException. (java-str "Unsupported channel number: " channel))))))))
+
+  (method ^:public close :throws [CardException] ^void [this]
+    (when (== (.getChannelNumber this) 0)
+      (throw (IllegalStateException. "Cannot close basic logical channel")))
+    (when-not isClosed
+      (.checkExclusive card)
+      (try
+        (let [com (new byte/1 [0x00 0x70 (unchecked-byte 0x80) 0])]
+          (aset com 3 (unchecked-byte (.getChannelNumber this)))
+          (.setChannel this com)
+          (let [res (PCSC/SCardTransmit (.-cardId card) (.-protocol card) com 0 (alength com))]
+            (when (= (ChannelImpl/isOK res) false)
+              (throw (CardException. (java-str "close() failed: " (PCSC/toString res)))))))
+        (catch PCSCException e
+          (.handleError card e)
+          (throw (CardException. "Could not close channel" e)))
+        (finally (set! isClosed true)))))
+
+  (method ^:public toString ^String [this]
+    (java-str "PC/SC channel " channel)))

@@ -1,0 +1,19 @@
+;; By hand, never in a gate (doc/mlir/LIT.md, "23.1.7 against the pin"): arbace.mlir.lit.tools/tool-count against the host's count (LLVM 23.1.7)
+;; on every input and argument list below: status, stdout and stderr equal.
+(require '[arbace.mlir.lit.tools :as tools] '[arbace.mlir.lit.shell :as sh] '[arbace.string :as str])
+(import '(java.io File))
+(defn host [prog args ^String input]
+  (let [pb (ProcessBuilder. ^java.util.List (into [(str (str (or (System/getenv "LLVM_BIN") "/usr/lib/llvm23/bin") "/") prog)] args))
+        p (.start pb)]
+    (try (with-open [o (.getOutputStream p)] (.write o (.getBytes input "UTF-8"))) (catch java.io.IOException _ nil))
+    (let [out (slurp (.getInputStream p)) err (slurp (.getErrorStream p))] [(.waitFor p) out err])))
+(def inputs ["" "a\n" "a\nb\n" "a\nb" "a\n\n\n" "\n" "x"])
+(def argsets [["0"] ["1"] ["2"] ["3"] [] ["x"] ["-1"] ["1" "2"] ["01"] ["1x"] ["+1"] [" 1"]])
+(def bad (atom 0)) (def n (atom 0))
+(doseq [i inputs a argsets]
+  (swap! n inc)
+  (let [[hrc hout herr] (host "count" a i)
+        r (try (tools/tool-count {:cwd "." :env {} :stdin (sh/utf8 i)} (cons (str (or (System/getenv "LLVM_BIN") "/usr/lib/llvm23/bin") "/count") a)) (catch Throwable e {:exit -1 :stdout (sh/utf8 "") :stderr (sh/utf8 (str "THREW " (ex-message e)))}))
+        ours [(:exit r) (sh/->str (:stdout r)) (sh/->str (:stderr r))]]
+    (when-not (= [hrc hout herr] ours) (swap! bad inc) (println "DIFF count" (pr-str a) (pr-str i) "\n  host" (pr-str [hrc hout herr]) "\n  ours" (pr-str ours)))))
+(println "count:" @n "cases," @bad "differ")

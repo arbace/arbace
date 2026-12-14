@@ -1,0 +1,199 @@
+(ns arbace.repr.asm.riscv64.matint
+  "li's constant materialization: a port of llvm-project 23.1.5's llvm/lib/Target/RISCV/MCTargetDesc/RISCVMatInt.cpp
+  (Apache-2.0 WITH LLVM-exception): generateInstSeqImpl, generateInstSeqLeadingZeros, generateInstSeq and generateMCInstSeq,
+  the choices llvm-mc makes for `li` (RVS9 (a)), the stated encodings of MC/RISCV's rv*-pseudos and li tests fixing them.
+  A sequence is [[OPCODE IMM] ...], OPCODE the instruction record's name; `mc-seq` gives the instructions with their operands
+  as [OPCODE {OPERAND VALUE}] for DestReg. `has?` is a predicate of feature record names (Feature64Bit, FeatureStdExtZba,
+  FeatureStdExtZbb, FeatureStdExtZbs, FeatureStdExtZbkb, FeatureStdExtP, FeatureVendorXqcili, FeatureVendorXTHeadBb,
+  TuneLUIADDIFusion).")
+
+(set! *warn-on-reflection* true)
+
+(defn- int-n? [^long n ^long v] (let [h (bit-shift-left 1 (dec n))] (and (>= v (- h)) (< v h))))
+(defn- uint32? [^long v] (and (>= v 0) (< v 0x100000000)))
+(defn- int32? [^long v] (int-n? 32 v))
+(defn- sext [^long bits ^long v] (let [sh (- 64 bits)] (bit-shift-right (bit-shift-left v sh) sh)))
+(defn- shifted-int? [^long n ^long s ^long v] (and (zero? (bit-and v (dec (bit-shift-left 1 s)))) (int-n? (+ n s) v)))
+(defn- pow2? [^long v] (and (not= v 0) (zero? (bit-and v (unchecked-dec v)))))
+(defn- ctz ^long [^long v] (Long/numberOfTrailingZeros v))
+(defn- clz ^long [^long v] (Long/numberOfLeadingZeros v))
+(defn- cto ^long [^long v] (Long/numberOfTrailingZeros (bit-not v)))
+(defn- clo ^long [^long v] (Long/numberOfLeadingZeros (bit-not v)))
+(defn- mask-trailing-ones ^long [^long n] (if (zero? n) 0 (unsigned-bit-shift-right -1 (- 64 n))))
+
+(defn- impl
+  "generateInstSeqImpl: the sequence for `v` appended to `res`."
+  [^long v has? res]
+  (let [rv64 (has? "Feature64Bit")]
+    (cond
+      (and (has? "FeatureStdExtZbs") (pow2? v) (or (not (int32? v)) (= v 0x800)))
+      (conj res ["BSETI" (ctz v)])
+
+      (and (not rv64) (has? "FeatureVendorXqcili")
+           (not (or (zero? (bit-and v 0xfff)) (int-n? 12 v)))
+           (int-n? 20 v))
+      (conj res ["QC_LI" v])
+
+      (and (not rv64) (has? "FeatureVendorXqcili")
+           (not (or (zero? (bit-and v 0xfff)) (int-n? 12 v)))
+           (int32? v))
+      (conj res ["QC_E_LI" v])
+
+      :else
+      (or
+       (when (and (has? "FeatureStdExtP") (not (int-n? 12 v)) (not (shifted-int? 20 12 v)))
+         (let [b31 (sext 32 v)
+               width (if (or (not rv64) (= (sext 32 (bit-shift-right v 32)) b31)) 32 64)
+               b15 (sext 16 b31)
+               width (if (and (= width 32) (= (sext 16 (bit-shift-right b31 16)) b15)) 16 width)
+               b7 (sext 8 b15)]
+           (cond (and (= width 16) (= (sext 8 (bit-shift-right b15 8)) b7)) (conj res ["PLI_B" b7])
+                 (and (= width 16) (int-n? 10 b15)) (conj res ["PLI_H" b15])
+                 (and (= width 16) (shifted-int? 10 6 b15)) (conj res ["PLUI_H" (bit-shift-right b15 6)])
+                 (and (= width 32) (int-n? 10 b31)) (conj res ["PLI_W" b31])
+                 (and (= width 32) (shifted-int? 10 22 b31)) (conj res ["PLUI_W" (bit-shift-right b31 22)]))))
+       (if (int32? v)
+         (let [hi20 (bit-and (bit-shift-right (+ v 0x800) 12) 0xfffff)
+               lo12 (sext 12 v)
+               res (if (not= hi20 0) (conj res ["LUI" hi20]) res)]
+           (if (or (not= lo12 0) (= hi20 0))
+             (let [op (if (and rv64 (not= hi20 0) (not (int32? (+ (sext 32 (bit-shift-left hi20 12)) lo12)))) "ADDIW" "ADDI")]
+               (conj res [op lo12]))
+             res))
+         (let [lo12 (sext 12 v)
+               v (unchecked-subtract v lo12)
+               [v sh op] (if (int32? v)
+                           [v 0 "SLLI"]
+                           (let [sh (ctz v)
+                                 v (bit-shift-right v sh)
+                                 [v sh op] (if (and (> sh 12) (not (int-n? 12 v)))
+                                             (cond (int32? (bit-shift-left v 12)) [(bit-shift-left v 12) (- sh 12) "SLLI"]
+                                                   (and (uint32? (bit-shift-left v 12)) (has? "FeatureStdExtZba"))
+                                                   [(sext 32 (bit-shift-left v 12)) (- sh 12) "SLLI_UW"]
+                                                   :else [v sh "SLLI"])
+                                             [v sh "SLLI"])]
+                             (if (and (uint32? v) (not (int32? v)) (has? "FeatureStdExtZba"))
+                               [(sext 32 v) sh "SLLI_UW"]
+                               [v sh op])))
+               res (impl v has? res)
+               res (if (pos? sh) (conj res [op sh]) res)]
+           (if (not= lo12 0) (conj res ["ADDI" lo12]) res)))))))
+
+(defn- leading-zeros
+  "generateInstSeqLeadingZeros: `res` replaced by a shifted sequence and an SRLI (or ADD_UW) when shorter."
+  [^long v has? res]
+  (let [lz (clz v)
+        shifted (bit-or (bit-shift-left v lz) (mask-trailing-ones lz))
+        better? (fn [tmp res] (or (< (inc (count tmp)) (count res)) (and (empty? res) (< (count tmp) 8))))
+        tmp (impl shifted has? [])
+        res (if (better? tmp res) (conj tmp ["SRLI" lz]) res)
+        shifted (bit-and shifted (bit-not (mask-trailing-ones lz)))
+        tmp (impl shifted has? [])
+        res (if (better? tmp res) (conj tmp ["SRLI" lz]) res)]
+    (if (and (= lz 32) (has? "FeatureStdExtZba"))
+      (let [tmp (impl (sext 32 v) has? [])]
+        (if (better? tmp res) (conj tmp ["ADD_UW" 0]) res))
+      res)))
+
+(defn- rotate-info ^long [^long v]
+  (let [lo (clo v) to (cto v)]
+    (if (and (> to 0) (< to 64) (> (+ lo to) 52))
+      (- 64 to)
+      (let [uto (cto (bit-shift-right v 32))
+            llo (clo (bit-shift-left v 32))
+            uto (min uto 32)
+            llo (min llo 32)]
+        (if (and (< uto 32) (> (+ uto llo) 52)) (- 32 uto) 0)))))
+
+(defn seq-of
+  "generateInstSeq: the sequence [[OPCODE IMM] ...] materializing the int64 `v`."
+  [^long v has?]
+  (let [res (impl v has? [])
+        res (if (and (not= 0 (bit-and v 0xfff)) (zero? (bit-and v 1)) (>= (count res) 2))
+              (let [tz (ctz v)
+                    sv (bit-shift-right v tz)
+                    compressible (and (int-n? 6 sv) (not (has? "TuneLUIADDIFusion")))
+                    tmp (impl sv has? [])]
+                (if (or (< (inc (count tmp)) (count res)) compressible) (conj tmp ["SLLI" tz]) res))
+              res)]
+    (if (<= (count res) 2)
+      res
+      (let [res (if (and (not= 0 (bit-and v 0xfff)) (= 0x1000 (bit-and v 0x1800)))
+                  (let [imm12 (- (- 0x800 (bit-and v 0xfff)))
+                        tmp (impl (unchecked-subtract v imm12) has? [])]
+                    (if (< (inc (count tmp)) (count res)) (conj tmp ["ADDI" imm12]) res))
+                  res)
+            res (if (and (pos? v) (> (count res) 2)) (leading-zeros v has? res) res)
+            res (if (and (neg? v) (> (count res) 3))
+                  (let [tmp (leading-zeros (bit-not v) has? [])]
+                    (if (and (seq tmp) (< (inc (count tmp)) (count res))) (conj tmp ["XORI" -1]) res))
+                  res)
+            res (if (and (> (count res) 2) (or (has? "FeatureStdExtZbkb") (has? "FeatureStdExtP")))
+                  (let [lo (sext 32 v) hi (sext 32 (bit-shift-right v 32))]
+                    (if (= lo hi)
+                      (let [tmp (impl lo has? [])] (if (< (inc (count tmp)) (count res)) (conj tmp ["PACK" 0]) res))
+                      res))
+                  res)
+            res (if (and (> (count res) 2) (has? "FeatureStdExtZbs"))
+                  (let [lo (bit-and v 0x7fffffff)
+                        hi (bit-xor v lo)
+                        tmp (if (not= lo 0) (impl lo has? []) [])
+                        res (if (< (+ (count tmp) (Long/bitCount hi)) (count res))
+                              (loop [tmp tmp hi hi]
+                                (if (zero? hi) tmp (recur (conj tmp ["BSETI" (ctz hi)]) (bit-and hi (unchecked-dec hi)))))
+                              res)]
+                    (if (and (>= (count res) 2) (= "ADDI" (first (res 0))) (= 1 (second (res 0))) (= "SLLI" (first (res 1))))
+                      (into [["BSETI" (second (res 1))]] (subvec res 2))
+                      res))
+                  res)
+            res (if (and (> (count res) 2) (has? "FeatureStdExtZbs"))
+                  (let [lo (bit-or v (unchecked-long 0xffffffff80000000))
+                        hi (bit-xor v lo)
+                        tmp (impl lo has? [])]
+                    (if (< (+ (count tmp) (Long/bitCount hi)) (count res))
+                      (loop [tmp tmp hi hi]
+                        (if (zero? hi) tmp (recur (conj tmp ["BCLRI" (ctz hi)]) (bit-and hi (unchecked-dec hi)))))
+                      res))
+                  res)
+            res (if (and (> (count res) 2) (has? "FeatureStdExtZba"))
+                  (let [pick (fn [x] (cond (and (zero? (rem x 3)) (int32? (quot x 3))) [3 "SH1ADD"]
+                                           (and (zero? (rem x 5)) (int32? (quot x 5))) [5 "SH2ADD"]
+                                           (and (zero? (rem x 9)) (int32? (quot x 9))) [9 "SH3ADD"]))]
+                    (if-let [[d op] (pick v)]
+                      (let [tmp (impl (quot v d) has? [])]
+                        (if (< (inc (count tmp)) (count res)) (conj tmp [op 0]) res))
+                      (let [hi52 (bit-and (unchecked-add v 0x800) (bit-not 0xfff))
+                            lo12 (sext 12 v)
+                            pick2 (fn [x] (cond (and (int32? (quot x 3)) (zero? (rem x 3))) [3 "SH1ADD"]
+                                                (and (int32? (quot x 5)) (zero? (rem x 5))) [5 "SH2ADD"]
+                                                (and (int32? (quot x 9)) (zero? (rem x 9))) [9 "SH3ADD"]))]
+                        (if-let [[d op] (pick2 hi52)]
+                          (let [tmp (impl (quot hi52 d) has? [])]
+                            (if (< (+ 2 (count tmp)) (count res)) (conj tmp [op 0] ["ADDI" lo12]) res))
+                          res))))
+                  res)
+            res (if (and (> (count res) 2) (or (has? "FeatureStdExtZbb") (has? "FeatureVendorXTHeadBb")))
+                  (let [r (rotate-info v)]
+                    (if (pos? r)
+                      [["ADDI" (Long/rotateLeft v (int r))] [(if (has? "FeatureStdExtZbb") "RORI" "TH_SRRI") r]]
+                      res))
+                  res)]
+        res))))
+
+(def ^:private kinds
+  {"LUI" :imm "QC_LI" :imm "QC_E_LI" :imm "PLI_B" :imm "PLI_H" :imm "PLI_W" :imm "PLUI_H" :imm "PLUI_W" :imm
+   "ADD_UW" :reg-x0 "SH1ADD" :reg-reg "SH2ADD" :reg-reg "SH3ADD" :reg-reg "PACK" :reg-reg})
+
+(defn mc-seq
+  "generateMCInstSeq: [[OPCODE [OPERAND ...]] ...], each operand [:reg R] (R a register's [KIND N]) or [:imm V], in the
+  instruction's MCInst order, for the destination register `rd`."
+  [^long v has? rd]
+  (loop [xs (seq-of v has?) src [:x 0] out []]
+    (if-let [[op imm] (first xs)]
+      (recur (rest xs) rd
+             (conj out [op (case (get kinds op :reg-imm)
+                             :imm [[:reg rd] [:imm imm]]
+                             :reg-x0 [[:reg rd] [:reg src] [:reg [:x 0]]]
+                             :reg-reg [[:reg rd] [:reg src] [:reg src]]
+                             :reg-imm [[:reg rd] [:reg src] [:imm imm]])]))
+      out)))

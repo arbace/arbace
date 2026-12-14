@@ -1,0 +1,881 @@
+;; si's AOT, the runtime's half (doc/scheme/SCHEME-SURVEY.md §6, SC9 (a), SC6 (a); "As built: SM7 (write-ahead)"):
+;; the dumper, which turns an expanded program's core forms into the AOT's input (a unit's forms resolved as
+;; Compile resolves them: lexical references by depth and index, letrec's checked ones, globals, primitives
+;; as psyntax's locations, values, plain or control primitives), written as data the Clojure reader reads;
+;; and the helpers the compiled code calls (arbace.scheme.aot prints Go forms over them). Compiled code runs
+;; on the same machine as the evaluator: a lambda's clause body is a Node, a non-tail call pushes a Go
+;; continuation frame (PushGo) and transfers by Apply, so call/cc, dynamic-wind and the handlers are the
+;; evaluator's own.
+(in-ns 'go.arbace.scm)
+
+(go/file "aot.go"
+  :imports [[strconv "strconv"] [strings "strings"]])
+
+;; ---------------------------------------------------------------------------------------
+;; The helpers of compiled code
+
+(go/func Single "Single raises Chez's error when v, delivered to a single-value context, is not one value.\n" [^any v]
+  (single v))
+
+(go/func SingleV "SingleV is v after Single's check.\n" ^any [^any v]
+  (single v)
+  v)
+
+(go/func GlobalRef "GlobalRef is the value of location l, an error when it is unbound.\n" ^any [^{:tag (* Loc)} l]
+  (let [v (.-V l)]
+    (when (== v (conv any Unbound))
+      (Undefined (.-Name l)))
+    v))
+
+(go/func RefChecked "RefChecked is v, the value of letrec variable name, an error before its init.\n" ^any [^any v ^any name]
+  (when (== v (conv any Unbound))
+    (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondAssertion)
+                                          (MakeSimple CondMessage (Str "attempt to reference undefined variable ~s"))
+                                          (MakeSimple CondIrritants (List name)))))))
+  v)
+
+(go/func NewEnv "NewEnv is a letrec's frame of n variables, each before its init, below up.\n" ^{:tag (* Env)} [^int n ^{:tag (* Env)} up]
+  (let [v (make (slice any) n)]
+    (range [i _ v]
+      (aset v i Unbound))
+    (addr (lit Env :V v :Up up))))
+
+(go/func AotLoc "AotLoc is the store's location of the compiled program's own global named name with uid (SCS30: a library's global is the location eval's code finds, the gensym read by its uid as the constants' are).\n"
+  ^{:tag (* Loc)} [^{:tag (* M)} m ^string name ^string uid]
+  (let [s (aget aotGensyms uid)]
+    (when (== s nil)
+      (set! s (addr (lit Symbol :Name name :Gensym true :Uid uid)))
+      (aset aotGensyms uid s))
+    (.LocOf m s)))
+
+(go/func NewLoc "NewLoc is a location of the compiled program's own (a library's global), not in the store.\n"
+  ^{:tag (* Loc)} [^string name]
+  (addr (lit Loc :Name (Gensym name) :V Unbound)))
+
+(go/func PrimValue "PrimValue is the primitive that is a value named name (&message-rtd ...).\n" ^any [^string name]
+  (let [(values v ok) (aget primValues name)]
+    (when (not ok)
+      (panic (+ "scm: no primitive value " name)))
+    v))
+
+(go/func PrimProc "PrimProc is the primitive procedure named name.\n" ^{:tag (* Prim)} [^string name]
+  (let [p (aget prims name)]
+    (when (== p nil)
+      (panic (+ "scm: no primitive " name)))
+    p))
+
+(go/func MissingPrim "MissingPrim raises the error of a primitive si does not have.\n" ^any [^string name]
+  (Unimplemented name "a primitive si does not have yet")
+  nil)
+
+(go/func ApplyPrim "ApplyPrim applies plain primitive p to args, its arity checked (a primitive value in an operator position).\n"
+  ^any [^{:tag (* Prim)} p ^{:tag (slice any)} args]
+  (when (not (.arityOK p (len args)))
+    (ArityError p (len args)))
+  (.call p args))
+
+(go/var ^{:tag (map string (* Symbol)) :doc "aotGensyms is the gensyms ReadAOT has read, by uid: one object for each.\n"} aotGensyms (make (map string (* Symbol))))
+
+(go/func ReadAOT
+  "ReadAOT is every datum of text s, a compiled unit's constants as WriteValue wrote them: also a gensym
+#{NAME UID}, one object for each UID however often read. Read in R7RS's lexical mode whatever the program's (h-scheme,
+2026-11-17): WriteValue writes Chez's bar symbols (||, |a b|), which R6RS's syntax refuses; R7RS's is a superset for what it writes,
+and konst checks every constant reads back the same.\n"
+  ^{:tag (slice any)} [^string s]
+  (let [src (NewStringSource s)
+        ^{:tag (slice any)} out nil]
+    (while true
+      (let [r (addr (lit reader :src src :gensyms true :r7rs true))]
+        (.skipAtmosphere r)
+        (let [(values _ more) (.peek r)]
+          (when (not more)
+            (break)))
+        (set! out (append out (.datum r "datum")))))
+    out))
+
+(go/func noopThunk ^{:tag (* Prim)} [^string name]
+  (addr (lit Prim :Name name :Min 0 :Max 0 :Fn (fn [^{:tag (slice any)} _] :results [any] (return Unspec)))))
+
+(go/func InstallAOTLibrary
+  "InstallAOTLibrary installs a compiled library in psyntax (SCS30, SC94 (b)): info the unit's constant libInfo made, its invoke state
+already run by the program's start, visit (nil when none) run when psyntax first visits it; a library whose dependencies
+psyntax does not hold is left to the library path as before.\n"
+  [^{:tag (* M)} m ^any info ^{:tag (func [(* M)])} visit]
+  (let [(values x ok) (ListSlice info)
+        held (make (map any bool))
+        (values libs _) (ListSlice (.Call m (.Psyntax m "installed-libraries") true))
+        all true]
+    (when (or (not ok) (!= (len x) 9))
+      (panic "scm aot: a library's info does not read back"))
+    (range [_ l libs]
+      (aset held (aget (.-F ((inst As (* Record)) l)) 0) true))
+    (range [_ i (lit (slice int) 3 4 5)]
+      (let [(values ds _) (ListSlice (aget x i))]
+        (range [_ d ds]
+          (let [(values sp _) (ListSlice d)]
+            (when (not (aget held (aget sp 0)))
+              (set! all false))))))
+    (when (not all)
+      (return))
+    (let [vp (noopThunk "visit")]
+      (when (!= visit nil)
+        (set! vp (addr (lit Prim :Name "visit" :Min 0 :Max 0 :Fn (fn [^{:tag (slice any)} _] :results [any] (visit m) (return Unspec))))))
+      (.Call m (.Psyntax m "install-library") (aget x 0) (aget x 1) (aget x 2) (aget x 3) (aget x 4) (aget x 5) (aget x 6) (aget x 7)
+             vp (noopThunk "invoke") (conv any false) (conv any false) (List (Intern "quote") (conv any false)) Null (aget x 8) (conv any false)))))
+
+(go/method readGensym "readGensym reads #{NAME UID} after its #.\n" ^any [^{:tag (* reader)} r]
+  (.next r)
+  (.skipAtmosphere r)
+  (let [name (conv string (.token r false))
+        ^{:tag (slice rune)} uid nil
+        closed (strings/HasSuffix name "}")]
+    ;; #{NAME} (Chez's one-part form): the token took the brace
+    (when closed
+      (set! name (strings/TrimSuffix name "}")))
+    (.skipAtmosphere r)
+    (while (not closed)
+      (let [(values c ok) (.peek r)]
+        (when (not ok)
+          (return (.readEof r "gensym")))
+        (.next r)
+        (when (== c \})
+          (break))
+        (set! uid (append uid c))))
+    ;; #{UID} alone (Chez's): the uid is its name
+    (when (== (len uid) 0)
+      (set! uid (conv (slice rune) name)))
+    (let [u (conv string uid)
+          s (aget aotGensyms u)]
+      (when (== s nil)
+        (set! s (addr (lit Symbol :Name name :Gensym true :Uid u)))
+        (aset aotGensyms u s))
+      s)))
+
+;; ---------------------------------------------------------------------------------------
+;; The speed pass (SC69 (b) for compiled code): applications of fixed arity whose closure's one clause takes
+;; them allocate the environment and its values at once; fixnum fast paths of the arithmetic and the pairs'
+;; primitives, falling back to the primitive's own function (its errors, its tower)
+
+(go/method Apply0 "Apply0 is Apply of f to 0 arguments.\n" [^{:tag (* M)} m ^any f ] :results [any bool]
+  (let [(values p ok) (assert (* Closure) f)]
+    (when (and ok (== (len (.-Clauses (.-L p))) 1))
+      (let [c (aget (.-Clauses (.-L p)) 0)]
+        (when (and (not (.-Rest c)) (== (.-Req c) 0))
+          (return (.enter m (.-Body c) (addr (lit Env :Up (.-E p)))))))))
+  (return (.Apply m f (lit (slice any) ))))
+
+(go/type env1 (struct ^Env Env ^{:tag (array 1 any)} a))
+
+(go/method Apply1 "Apply1 is Apply of f to 1 arguments.\n" [^{:tag (* M)} m ^any f ^any a0] :results [any bool]
+  (let [(values p ok) (assert (* Closure) f)]
+    (when (and ok (== (len (.-Clauses (.-L p))) 1))
+      (let [c (aget (.-Clauses (.-L p)) 0)]
+        (when (and (not (.-Rest c)) (== (.-Req c) 1))
+          (let [ev (addr (lit env1))]
+            (aset (.-a ev) 0 a0)
+            (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+            (set! (.-Up (.-Env ev)) (.-E p))
+            (return (.enter m (.-Body c) (addr (.-Env ev)))))))))
+  (return (.Apply m f (lit (slice any) a0))))
+
+(go/type env2 (struct ^Env Env ^{:tag (array 2 any)} a))
+
+(go/method Apply2 "Apply2 is Apply of f to 2 arguments.\n" [^{:tag (* M)} m ^any f ^any a0 ^any a1] :results [any bool]
+  (let [(values p ok) (assert (* Closure) f)]
+    (when (and ok (== (len (.-Clauses (.-L p))) 1))
+      (let [c (aget (.-Clauses (.-L p)) 0)]
+        (when (and (not (.-Rest c)) (== (.-Req c) 2))
+          (let [ev (addr (lit env2))]
+            (aset (.-a ev) 0 a0) (aset (.-a ev) 1 a1)
+            (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+            (set! (.-Up (.-Env ev)) (.-E p))
+            (return (.enter m (.-Body c) (addr (.-Env ev)))))))))
+  (return (.Apply m f (lit (slice any) a0 a1))))
+
+(go/type env3 (struct ^Env Env ^{:tag (array 3 any)} a))
+
+(go/method Apply3 "Apply3 is Apply of f to 3 arguments.\n" [^{:tag (* M)} m ^any f ^any a0 ^any a1 ^any a2] :results [any bool]
+  (let [(values p ok) (assert (* Closure) f)]
+    (when (and ok (== (len (.-Clauses (.-L p))) 1))
+      (let [c (aget (.-Clauses (.-L p)) 0)]
+        (when (and (not (.-Rest c)) (== (.-Req c) 3))
+          (let [ev (addr (lit env3))]
+            (aset (.-a ev) 0 a0) (aset (.-a ev) 1 a1) (aset (.-a ev) 2 a2)
+            (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+            (set! (.-Up (.-Env ev)) (.-E p))
+            (return (.enter m (.-Body c) (addr (.-Env ev)))))))))
+  (return (.Apply m f (lit (slice any) a0 a1 a2))))
+
+(go/type env4 (struct ^Env Env ^{:tag (array 4 any)} a))
+
+(go/method Apply4 "Apply4 is Apply of f to 4 arguments.\n" [^{:tag (* M)} m ^any f ^any a0 ^any a1 ^any a2 ^any a3] :results [any bool]
+  (let [(values p ok) (assert (* Closure) f)]
+    (when (and ok (== (len (.-Clauses (.-L p))) 1))
+      (let [c (aget (.-Clauses (.-L p)) 0)]
+        (when (and (not (.-Rest c)) (== (.-Req c) 4))
+          (let [ev (addr (lit env4))]
+            (aset (.-a ev) 0 a0) (aset (.-a ev) 1 a1) (aset (.-a ev) 2 a2) (aset (.-a ev) 3 a3)
+            (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+            (set! (.-Up (.-Env ev)) (.-E p))
+            (return (.enter m (.-Body c) (addr (.-Env ev)))))))))
+  (return (.Apply m f (lit (slice any) a0 a1 a2 a3))))
+
+(go/method selfOK "selfOK is the body of lambda l when f is a closure of l over e's parent: a self tail call from a
+body that leaves no reference to its frame e (arbace.scheme.aot's frame-safe?), which then takes it over.\n"
+  ^Node [^{:tag (* M)} m ^any f ^{:tag (* Env)} e ^{:tag (* Lambda)} l]
+  (let [(values p ok) (assert (* Closure) f)]
+    (when (and ok (== (.-L p) l) (== (.-E p) (.-Up e)))
+      (return (.-Body (aget (.-Clauses l) 0)))))
+  nil)
+
+(go/method Self1 "Self1 is Apply1, frame e taken over when f is a closure of l over e's parent (selfOK).\n"
+  [^{:tag (* M)} m ^any f ^{:tag (* Env)} e ^{:tag (* Lambda)} l ^any a0] :results [any bool]
+  (let [b (.selfOK m f e l)]
+    (when (!= b nil)
+      (aset (.-V e) 0 a0)
+      (return (.enter m b e))))
+  (return (.Apply1 m f a0)))
+
+(go/method Self2 "Self2 is Apply2, frame e taken over when f is a closure of l over e's parent (selfOK).\n"
+  [^{:tag (* M)} m ^any f ^{:tag (* Env)} e ^{:tag (* Lambda)} l ^any a0 ^any a1] :results [any bool]
+  (let [b (.selfOK m f e l)]
+    (when (!= b nil)
+      (aset (.-V e) 0 a0) (aset (.-V e) 1 a1)
+      (return (.enter m b e))))
+  (return (.Apply2 m f a0 a1)))
+
+(go/method Self3 "Self3 is Apply3, frame e taken over when f is a closure of l over e's parent (selfOK).\n"
+  [^{:tag (* M)} m ^any f ^{:tag (* Env)} e ^{:tag (* Lambda)} l ^any a0 ^any a1 ^any a2] :results [any bool]
+  (let [b (.selfOK m f e l)]
+    (when (!= b nil)
+      (aset (.-V e) 0 a0) (aset (.-V e) 1 a1) (aset (.-V e) 2 a2)
+      (return (.enter m b e))))
+  (return (.Apply3 m f a0 a1 a2)))
+
+(go/method Self4 "Self4 is Apply4, frame e taken over when f is a closure of l over e's parent (selfOK).\n"
+  [^{:tag (* M)} m ^any f ^{:tag (* Env)} e ^{:tag (* Lambda)} l ^any a0 ^any a1 ^any a2 ^any a3] :results [any bool]
+  (let [b (.selfOK m f e l)]
+    (when (!= b nil)
+      (aset (.-V e) 0 a0) (aset (.-V e) 1 a1) (aset (.-V e) 2 a2) (aset (.-V e) 3 a3)
+      (return (.enter m b e))))
+  (return (.Apply4 m f a0 a1 a2 a3)))
+
+(go/func Frame "Frame is the frame of ((lambda (x ...) body) arg ...) compiled inline (no closure): the values vs below up.\n"
+  ^{:tag (* Env)} [^{:tag (* Env)} up & ^{:tag (slice any)} vs]
+  (let [e (newEnv (len vs) up)]
+    (copy (.-V e) vs)
+    e))
+
+(go/func Frame1 "Frame1 is Frame of one value, in one allocation.\n" ^{:tag (* Env)} [^{:tag (* Env)} up ^any a0]
+  (let [ev (addr (lit env1))]
+    (aset (.-a ev) 0 a0)
+    (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+    (set! (.-Up (.-Env ev)) up)
+    (addr (.-Env ev))))
+
+(go/func Frame2 "Frame2 is Frame of two values, in one allocation.\n" ^{:tag (* Env)} [^{:tag (* Env)} up ^any a0 ^any a1]
+  (let [ev (addr (lit env2))]
+    (aset (.-a ev) 0 a0) (aset (.-a ev) 1 a1)
+    (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+    (set! (.-Up (.-Env ev)) up)
+    (addr (.-Env ev))))
+
+(go/func Frame3 "Frame3 is Frame of three values, in one allocation.\n" ^{:tag (* Env)} [^{:tag (* Env)} up ^any a0 ^any a1 ^any a2]
+  (let [ev (addr (lit env3))]
+    (aset (.-a ev) 0 a0) (aset (.-a ev) 1 a1) (aset (.-a ev) 2 a2)
+    (set! (.-V (.-Env ev)) (subslice (.-a ev) 0))
+    (set! (.-Up (.-Env ev)) up)
+    (addr (.-Env ev))))
+
+(go/func FxAdd "FxAdd is (+ a b), p the primitive +.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (let [s (+ x y)]
+        (when (== (< s x) (< y 0))
+          (return s)))))
+  ((.-F2 p) a b))
+
+(go/func FxSub "FxSub is (- a b), p the primitive -.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (let [s (- x y)]
+        (when (== (< s x) (> y 0))
+          (return s)))))
+  ((.-F2 p) a b))
+
+(go/func FxLt "FxLt is the comparison < of a and b, p its primitive.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (return (< x y))))
+  ((.-F2 p) a b))
+
+(go/func FxLe "FxLe is the comparison <= of a and b, p its primitive.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (return (<= x y))))
+  ((.-F2 p) a b))
+
+(go/func FxGt "FxGt is the comparison > of a and b, p its primitive.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (return (> x y))))
+  ((.-F2 p) a b))
+
+(go/func FxGe "FxGe is the comparison >= of a and b, p its primitive.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (return (>= x y))))
+  ((.-F2 p) a b))
+
+(go/func FxEq "FxEq is the comparison == of a and b, p its primitive.\n" ^any [^any a ^any b ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert int64 a)
+        (values y ok2) (assert int64 b)]
+    (when (and ok ok2)
+      (return (== x y))))
+  ((.-F2 p) a b))
+
+(go/func FastCar "FastCar is (car a), p the primitive car.\n" ^any [^any a ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert (* Pair) a)]
+    (when ok
+      (return (.-Car x))))
+  ((.-F1 p) a))
+
+(go/func FastCdr "FastCdr is (cdr a), p the primitive cdr.\n" ^any [^any a ^{:tag (* Prim)} p]
+  (let [(values x ok) (assert (* Pair) a)]
+    (when ok
+      (return (.-Cdr x))))
+  ((.-F1 p) a))
+
+(go/func FastCons "FastCons is (cons a b).\n" ^any [^any a ^any b] (addr (lit Pair :Car a :Cdr b)))
+
+(go/func FastNull "FastNull is (null? a).\n" ^any [^any a] (== a (conv any Null)))
+
+(go/func FastNot "FastNot is (not a).\n" ^any [^any a] (== a (conv any false)))
+
+(go/func FastPair "FastPair is (pair? a).\n" ^any [^any a]
+  (let [(values _ ok) (assert (* Pair) a)]
+    ok))
+
+(go/func FastEq "FastEq is (eq? a b).\n" ^any [^any a ^any b] (Eq a b))
+
+;; ---------------------------------------------------------------------------------------
+;; The dumper
+
+(go/type aotUnit "aotUnit is a unit being dumped: its text, its constants (by identity for objects), why it is refused.\n"
+  (struct ^{:tag (* M)} m ^{:tag strings/Builder} b ^{:tag (slice string)} consts ^{:tag (map any int)} ix ^string refused
+          ^{:tag (map any int)} gix ^{:tag (slice string)} gnodes ^{:tag (slice string)} groots
+          ^string info ^{:tag (slice string)} visit))
+
+(go/func cljQuote "cljQuote is s as a Clojure string literal.\n" ^string [^string s]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (.WriteByte (addr b) \")
+    (range [_ c s]
+      (cond
+        (== c \\) (.WriteString (addr b) "\\\\")
+        (== c \") (.WriteString (addr b) "\\\"")
+        (== c \newline) (.WriteString (addr b) "\\n")
+        (== c \tab) (.WriteString (addr b) "\\t")
+        (== c \return) (.WriteString (addr b) "\\r")
+        (or (< c 32) (== c 127) (and (>= c 0x80) (< c 0xa0)) (== c 0x2028) (== c 0x2029))
+        (let [h (strconv/FormatInt (conv int64 c) 16)]
+          (.WriteString (addr b) "\\u")
+          (.WriteString (addr b) (strings/Repeat "0" (- 4 (len h))))
+          (.WriteString (addr b) h))
+        :else (.WriteRune (addr b) c)))
+    (.WriteByte (addr b) \")
+    (.String b)))
+
+(go/func aotSame
+  "aotSame is whether datum b, read back from a constant's text, is the constant a: the same structure,
+a gensym by its name and uid; budget bounds the walk (a cyclic constant is refused).\n"
+  ^bool [^any a ^any b ^{:tag (* int)} budget]
+  (dec! @budget)
+  (when (< @budget 0)
+    (return false))
+  (type-switch [x a]
+    (case [(* Pair)]
+      (let [(values y ok) (assert (* Pair) b)]
+        (return (and ok (aotSame (.-Car x) (.-Car y) budget) (aotSame (.-Cdr x) (.-Cdr y) budget)))))
+    (case [(* Vector)]
+      (let [(values y ok) (assert (* Vector) b)]
+        (when (or (not ok) (!= (len (.-V x)) (len (.-V y))))
+          (return false))
+        (range [i v (.-V x)]
+          (when (not (aotSame v (aget (.-V y) i) budget))
+            (return false)))
+        (return true)))
+    (case [(* Symbol)]
+      (let [(values y ok) (assert (* Symbol) b)]
+        (return (and ok (== (.-Name x) (.-Name y)) (== (.-Gensym x) (.-Gensym y)) (== (.-Uid x) (.-Uid y))))))
+    (case [(* String)]
+      (let [(values y ok) (assert (* String) b)]
+        (return (and ok (== (.String x) (.String y))))))
+    (case [(* Bytevector)]
+      (let [(values y ok) (assert (* Bytevector) b)]
+        (return (and ok (== (conv string (.-B x)) (conv string (.-B y))))))))
+  (Eqv a b))
+
+(go/method konst "konst is the index of constant x in the unit's table.\n" ^int [^{:tag (* aotUnit)} u ^any x]
+  (let [byId false]
+    (type-switch x
+      (case [(* Pair) (* String) (* Vector) (* Bytevector) (* Symbol) (* Record) (* Special)] (set! byId true)))
+    (when byId
+      (let [(values i ok) (aget (.-ix u) x)]
+        (when ok
+          (return i))))
+    (when (and byId (aotHasRecord x (make (map any bool))))
+      (return (.lateConst u x)))
+    (let [text (WriteValue x false)
+          i (len (.-consts u))]
+      (when (== (.-refused u) "")
+        (let [ok false]
+          ((fn []
+             (defer ((fn [] (recover))))
+             (let [back (ReadAOT text)
+                   budget 100000]
+               (set! ok (and (== (len back) 1) (aotSame x (aget back 0) (addr budget)))))))
+          (when (not ok)
+            (set! (.-refused u) (+ "a constant that does not read back: " (TruncText text 60))))))
+      (set! (.-consts u) (append (.-consts u) text))
+      (when byId
+        (aset (.-ix u) x i))
+      i)))
+
+(go/func aotHasRecord "aotHasRecord is whether constant x holds a record (in its pairs and vectors).\n"
+  ^bool [^any x ^{:tag (map any bool)} seen]
+  (type-switch [v x]
+    (case [(* Record)] (return true))
+    (case [(* Pair)]
+      (when (aget seen x)
+        (return false))
+      (aset seen x true)
+      (return (or (aotHasRecord (.-Car v) seen) (aotHasRecord (.-Cdr v) seen))))
+    (case [(* Vector)]
+      (when (aget seen x)
+        (return false))
+      (aset seen x true)
+      (range [_ e (.-V v)]
+        (when (aotHasRecord e seen)
+          (return true)))))
+  false)
+
+;; ---------------------------------------------------------------------------------------
+;; Late constants (SC90 (b)): a constant that holds records of psyntax's own types (its syntax objects: stx,
+;; rib) is written as a recipe, the unit's graph of objects: one node an object (a pair, a vector, a string, a
+;; bytevector, a record, an atom), each object once, so the identities psyntax compares with eq? (a mark is a
+;; fresh string, a rib is shared and mutated) hold among all of a unit's late constants; a record's type named
+;; by its name among the record types psyntax made while it booted (bootRTDs). The graph is built in the unit's
+;; setup (ReadLate), after psyntax's boot.
+
+(go/var ^{:tag (map string (* RTD)) :doc "bootRTDs is the record types made while psyntax boots, by name (nil: two of one name).\n"}
+  bootRTDs (make (map string (* RTD))))
+
+(go/var ^{:tag bool :doc "bootingPsyntax is whether psyntax is booting (BootBegin, BootEnd).\n"} bootingPsyntax)
+
+(go/func BootBegin "BootBegin marks the start of psyntax's boot: the record types made until BootEnd are psyntax's.\n" []
+  (set! bootingPsyntax true))
+
+(go/func BootEnd "BootEnd marks the end of psyntax's boot.\n" []
+  (set! bootingPsyntax false))
+
+(go/func noteBootRTD "noteBootRTD records r among psyntax's record types while psyntax boots.\n" [^{:tag (* RTD)} r]
+  (when bootingPsyntax
+    (let [n (.-Name (.-Name r))
+          (values _ seen) (aget bootRTDs n)]
+      (if seen
+        (aset bootRTDs n nil)
+        (aset bootRTDs n r)))))
+
+(go/method lateConst "lateConst is the index of constant x, a late one: a root of the unit's graph.\n" ^int [^{:tag (* aotUnit)} u ^any x]
+  (when (== (.-gix u) nil)
+    (set! (.-gix u) (make (map any int))))
+  (let [n (.gnode u x)
+        i (len (.-consts u))]
+    (set! (.-consts u) (append (.-consts u) "#f"))
+    (set! (.-groots u) (append (.-groots u) (+ "(" (strconv/Itoa i) " . " (strconv/Itoa n) ")")))
+    (aset (.-ix u) x i)
+    i))
+
+(go/method gnode "gnode is the index of object x's node in the unit's graph, made with its parts' when new.\n"
+  ^int [^{:tag (* aotUnit)} u ^any x]
+  (let [byId false]
+    (type-switch x
+      (case [(* Pair) (* String) (* Vector) (* Bytevector) (* Symbol) (* Record)] (set! byId true)))
+    (when byId
+      (let [(values i ok) (aget (.-gix u) x)]
+        (when ok
+          (return i))))
+    (let [i (len (.-gnodes u))]
+      (set! (.-gnodes u) (append (.-gnodes u) ""))
+      (when byId
+        (aset (.-gix u) x i))
+      (let [t (.gtext u x)]
+        (aset (.-gnodes u) i t))
+      i)))
+
+(go/method gtext "gtext is the text of object x's node, its parts' nodes made first.\n" ^string [^{:tag (* aotUnit)} u ^any x]
+  (type-switch [v x]
+    (case [(* Pair)]
+      (let [a (.gnode u (.-Car v))
+            d (.gnode u (.-Cdr v))]
+        (return (+ "(p " (strconv/Itoa a) " " (strconv/Itoa d) ")"))))
+    (case [(* Vector)]
+      (let [^strings/Builder b (zero strings/Builder)]
+        (if (.-RO v) (.WriteString (addr b) "(v #t") (.WriteString (addr b) "(v #f"))
+        (range [_ e (.-V v)]
+          (let [j (.gnode u e)]
+            (.WriteString (addr b) " ")
+            (.WriteString (addr b) (strconv/Itoa j))))
+        (.WriteString (addr b) ")")
+        (return (.String b))))
+    (case [(* String)]
+      (if (.-RO v)
+        (return (+ "(s " (WriteValue v false) " #t)"))
+        (return (+ "(s " (WriteValue v false) " #f)"))))
+    (case [(* Bytevector)] (return (+ "(b " (WriteValue v false) ")")))
+    (case [(* Record)]
+      (let [name (.-Name (.-Name (.-RTD v)))
+            r (aget bootRTDs name)]
+        (when (and (!= r (.-RTD v)) (== (.-refused u) ""))
+          (set! (.-refused u) (+ "a constant that does not read back: " (TruncText (WriteValue x false) 60))))
+        (let [^strings/Builder b (zero strings/Builder)]
+          (.WriteString (addr b) "(r ")
+          (.WriteString (addr b) (WriteValue (Str name) false))
+          (range [_ e (.-F v)]
+            (let [j (.gnode u e)]
+              (.WriteString (addr b) " ")
+              (.WriteString (addr b) (strconv/Itoa j))))
+          (.WriteString (addr b) ")")
+          (return (.String b))))))
+  (let [text (WriteValue x false)
+        ok false]
+    (when (== (.-refused u) "")
+      ((fn []
+         (defer ((fn [] (recover))))
+         (let [back (ReadAOT text)
+               budget 1000]
+           (set! ok (and (== (len back) 1) (aotSame x (aget back 0) (addr budget)))))))
+      (when (not ok)
+        (set! (.-refused u) (+ "a constant that does not read back: " (TruncText text 60)))))
+    (+ "(k " text ")")))
+
+(go/method lateText "lateText is the unit's graph as ReadLate reads it: its nodes, then its roots.\n" ^string [^{:tag (* aotUnit)} u]
+  (+ "#(" (strings/Join (.-gnodes u) "\n") ")\n(" (strings/Join (.-groots u) " ") ")"))
+
+(go/func lateIx ^int [^any x] (conv int ((inst As int64) x)))
+
+(go/func ReadLate
+  "ReadLate builds a unit's late constants from s, the graph gnode wrote (a vector of nodes, then the roots:
+(K-index . node)), into K; psyntax booted (its record types).\n"
+  [^{:tag (slice any)} K ^string s]
+  (let [d (ReadAOT s)
+        nodes (.-V ((inst As (* Vector)) (aget d 0)))
+        (values roots _) (ListSlice (aget d 1))
+        objs (make (slice any) (len nodes))
+        parts (make (slice (slice any)) (len nodes))]
+    (range [i n nodes]
+      (let [(values xs _) (ListSlice n)]
+        (aset parts i xs)
+        (switch (.-Name ((inst As (* Symbol)) (aget xs 0)))
+          (case ["p"] (aset objs i (addr (lit Pair))))
+          (case ["v"] (aset objs i (addr (lit Vector :V (make (slice any) (- (len xs) 2)) :RO (Truthy (aget xs 1))))))
+          (case ["s"]
+            (let [st ((inst As (* String)) (aget xs 1))]
+              (set! (.-RO st) (Truthy (aget xs 2)))
+              (aset objs i st)))
+          (case ["b" "k"] (aset objs i (aget xs 1)))
+          (case ["r"]
+            (let [name (.String ((inst As (* String)) (aget xs 1)))
+                  rtd (aget bootRTDs name)]
+              (when (== rtd nil)
+                (panic (+ "scm aot: no record type of psyntax's named " name)))
+              (aset objs i (addr (lit Record :RTD rtd :F (make (slice any) (.-N rtd))))))))))
+    (range [i xs parts]
+      (switch (.-Name ((inst As (* Symbol)) (aget xs 0)))
+        (case ["p"]
+          (let [p ((inst As (* Pair)) (aget objs i))]
+            (set! (.-Car p) (aget objs (lateIx (aget xs 1))))
+            (set! (.-Cdr p) (aget objs (lateIx (aget xs 2))))))
+        (case ["v"]
+          (let [v ((inst As (* Vector)) (aget objs i))]
+            (range [j _ (.-V v)]
+              (aset (.-V v) j (aget objs (lateIx (aget xs (+ j 2))))))))
+        (case ["r"]
+          (let [r ((inst As (* Record)) (aget objs i))]
+            (range [j _ (.-F r)]
+              (aset (.-F r) j (aget objs (lateIx (aget xs (+ j 2))))))))))
+    (range [_ x roots]
+      (let [p ((inst As (* Pair)) x)]
+        (aset K (lateIx (.-Car p)) (aget objs (lateIx (.-Cdr p))))))))
+
+(go/func TruncText "TruncText is s cut to n characters.\n" ^string [^string s ^int n]
+  (let [rs (conv (slice rune) s)]
+    (when (> (len rs) n)
+      (return (+ (conv string (subslice rs 0 n)) "...")))
+    s))
+
+(go/method w [^{:tag (* aotUnit)} u ^string s] (.WriteString (addr (.-b u)) s))
+
+(go/method wi [^{:tag (* aotUnit)} u ^int i] (.WriteString (addr (.-b u)) (strconv/Itoa i)))
+
+(go/method global "global writes a reference to the location of free symbol s.\n" [^{:tag (* aotUnit)} u ^{:tag (* Symbol)} s]
+  (if (.-Gensym s)
+    (do (.w u "(gp ") (.w u (cljQuote (.-Name s))) (.w u " ") (.w u (cljQuote (.-Uid s))) (.w u ")"))
+    (do (.w u "(g ") (.w u (cljQuote (.-Name s))) (.w u ")"))))
+
+(go/method form "form writes core form x in scope sc as Compile (comp) reads it.\n" [^{:tag (* aotUnit)} u ^any x ^{:tag (* scope)} sc]
+  (type-switch [v x]
+    (case [(* Symbol)]
+      (let [(values d i chk ok) (lookup sc v)]
+        (when ok
+          (if chk
+            (do (.w u "(lc ") (.wi u d) (.w u " ") (.wi u i) (.w u " ") (.wi u (.konst u v)) (.w u ")"))
+            (do (.w u "(l ") (.wi u d) (.w u " ") (.wi u i) (.w u ")")))
+          (return))
+        (.global u v)
+        (return)))
+    (case [(* Pair)]
+      (let [(values h isSym) (assert (* Symbol) (.-Car v))]
+        (when isSym
+          (let [(values _ _ _ bound) (lookup sc h)]
+            (when (not bound)
+              (switch h
+                (case [symQuote] (.w u "(k ") (.wi u (.konst u (nth v 1))) (.w u ")") (return))
+                (case [symPrimitive] (.prim u (nth v 1) x) (return))
+                (case [symIf]
+                  (.w u "(if ")
+                  (.form u (nth v 1) sc) (.w u " ")
+                  (.form u (nth v 2) sc) (.w u " ")
+                  (if (!= (nth (.-Cdr v) 2) nil)
+                    (.form u (nth v 3) sc)
+                    (.w u "(u)"))
+                  (.w u ")")
+                  (return))
+                (case [symBegin] (.body u (.-Cdr v) sc) (return))
+                (case [symSet symDefine]
+                  (let [(values s ok) (assert (* Symbol) (nth v 1))]
+                    (when (not ok)
+                      (CompileError v "set! of a non-symbol"))
+                    (let [(values d i _ found) (lookup sc s)]
+                      (if (and found (== (.-Car v) (conv any symSet)))
+                        (do (.w u "(setl ") (.wi u d) (.w u " ") (.wi u i) (.w u " "))
+                        (do (.w u "(setg ") (.global u s) (.w u " ")))
+                      (.form u (nth v 2) sc)
+                      (.w u ")")
+                      (return))))
+                (case [symLambda] (.lambda u (lit (slice any) (.-Cdr v)) sc) (return))
+                (case [symCaseLambda] (.lambda u (ArgList "compile" (.-Cdr v)) sc) (return)))
+              (when (or (== h symLetrec) (== h symLetrecStar))
+                (.letrec u v sc)
+                (return)))))
+        ;; ((lambda (t) (if t t y)) x), or's expansion, as comp compiles it (an Or): (or X Y), both in scope sc
+        (let [xs (ArgList "compile" (.-Cdr v))]
+          ;; ((lambda () body ...)), as comp compiles it: (begin body ...) in scope sc
+          (when (== (len xs) 0)
+            (let [(values body isThunk) (thunkBody (.-Car v) sc)]
+              (when isThunk
+                (.body u body sc)
+                (return))))
+          (when (== (len xs) 1)
+            (let [(values y isOr) (orRest (.-Car v) sc)]
+              (when isOr
+                (.w u "(or ")
+                (.form u (aget xs 0) sc)
+                (.w u " ")
+                (.form u y sc)
+                (.w u ")")
+                (return)))))
+        (.w u "(app ")
+        (.form u (.-Car v) sc)
+        (range [_ a (ArgList "compile" (.-Cdr v))]
+          (.w u " ")
+          (.form u a sc))
+        (.w u ")")
+        (return))))
+  (.w u "(k ") (.wi u (.konst u x)) (.w u ")"))
+
+(go/method prim "prim writes (primitive name) as compPrim resolves it now.\n" [^{:tag (* aotUnit)} u ^any name ^any form]
+  (let [(values s ok) (assert (* Symbol) name)
+        m (.-m u)]
+    (when (not ok)
+      (CompileError form "primitive of a non-symbol"))
+    (when (!= (.-primLocs m) nil)
+      (let [(values loc seen) (aget (.-primLocCache m) s)]
+        (when (not seen)
+          (set! loc (.Call m (.-primLocs m) s))
+          (aset (.-primLocCache m) s loc))
+        (let [(values ls isLoc) (assert (* Symbol) loc)]
+          (when isLoc
+            (when (.-Gensym ls)
+              (set! (.-refused u) (+ "psyntax's location of primitive " (.-Name s) " is a gensym")))
+            (.w u "(pl ") (.w u (cljQuote (.-Name ls))) (.w u ")")
+            (return)))))
+    (let [(values _ isValue) (aget primValues (.-Name s))]
+      (when isValue
+        (.w u "(pv ") (.w u (cljQuote (.-Name s))) (.w u ")")
+        (return)))
+    (let [p (aget prims (.-Name s))]
+      (when (== p nil)
+        (.w u "(pm ") (.w u (cljQuote (.-Name s))) (.w u ")")
+        (return))
+      (when (!= (.-Ctl p) nil)
+        (.w u "(pc ") (.w u (cljQuote (.-Name s))) (.w u ")")
+        (return))
+      (let [impl ""]
+        (when (!= (.-F1 p) nil) (set! impl (+ impl "1")))
+        (when (!= (.-F2 p) nil) (set! impl (+ impl "2")))
+        (when (!= (.-F3 p) nil) (set! impl (+ impl "3")))
+        (when (!= (.-Fn p) nil) (set! impl (+ impl "n")))
+        (.w u "(pp ") (.w u (cljQuote (.-Name s))) (.w u " ") (.wi u (.-Min p)) (.w u " ") (.wi u (.-Max p))
+        (.w u " ") (.w u (cljQuote impl)) (.w u ")")))))
+
+(go/method body [^{:tag (* aotUnit)} u ^any body ^{:tag (* scope)} sc]
+  (let [xs (ArgList "compile" body)]
+    (when (== (len xs) 0)
+      (.w u "(u)")
+      (return))
+    (when (== (len xs) 1)
+      (.form u (aget xs 0) sc)
+      (return))
+    (.w u "(seq")
+    (range [_ x xs]
+      (.w u " ")
+      (.form u x sc))
+    (.w u ")")))
+
+(go/method lambda [^{:tag (* aotUnit)} u ^{:tag (slice any)} cs ^{:tag (* scope)} sc]
+  (.w u "(lam")
+  (range [_ c cs]
+    (let [p (ArgPair "compile" c)
+          (values req rest) (formals (.-Car p))
+          vars (append (lit (slice (* Symbol))) (spread req))]
+      (when (!= rest nil)
+        (set! vars (append vars rest)))
+      (.w u " (") (.wi u (len req))
+      (if (!= rest nil) (.w u " true ") (.w u " false "))
+      (.body u (.-Cdr p) (addr (lit scope :vars vars :up sc)))
+      (.w u ")")))
+  (.w u ")"))
+
+(go/method letrec [^{:tag (* aotUnit)} u ^{:tag (* Pair)} v ^{:tag (* scope)} sc]
+  (let [bs (ArgList "compile" (nth v 1))
+        ^{:tag (slice (* Symbol))} vars nil]
+    (range [_ b bs]
+      (set! vars (append vars ((inst As (* Symbol)) (nth b 0)))))
+    (let [inner (addr (lit scope :vars vars :up sc :checked true))]
+      (.w u "(letrec ") (.wi u (len vars)) (.w u " (")
+      (range [i b bs]
+        (when (> i 0) (.w u " "))
+        (.form u (nth b 1) inner))
+      (.w u ") ")
+      (.body u (.-Cdr ((inst As (* Pair)) (.-Cdr v))) (addr (lit scope :vars vars :up sc)))
+      (.w u ")"))))
+
+(go/method unitText "unitText is the dumped unit as a map the Clojure reader reads.\n"
+  ^string [^{:tag (* aotUnit)} u ^string kind ^string name ^{:tag (slice string)} forms]
+  (let [^strings/Builder b (zero strings/Builder)]
+    (.WriteString (addr b) (+ "{:kind :" kind " :name " (cljQuote name)))
+    (when (!= (.-refused u) "")
+      (.WriteString (addr b) (+ " :refused " (cljQuote (.-refused u)))))
+    (.WriteString (addr b) "\n :consts [")
+    (range [_ c (.-consts u)]
+      (.WriteString (addr b) (+ (cljQuote c) "\n")))
+    (.WriteString (addr b) "]\n")
+    (when (!= (.-info u) "")
+      (.WriteString (addr b) (+ " :info " (.-info u) "\n"))
+      (.WriteString (addr b) " :visit [")
+      (range [_ f (.-visit u)]
+        (.WriteString (addr b) (+ f "\n")))
+      (.WriteString (addr b) "]\n"))
+    (when (> (len (.-gnodes u)) 0)
+      (.WriteString (addr b) (+ " :late " (cljQuote (.lateText u)) "\n")))
+    (.WriteString (addr b) " :forms [")
+    (range [_ f forms]
+      (.WriteString (addr b) (+ f "\n")))
+    (.WriteString (addr b) "]}\n")
+    (.String b)))
+
+(go/func newAotUnit ^{:tag (* aotUnit)} [^{:tag (* M)} m]
+  (addr (lit aotUnit :m m :ix (make (map any int)))))
+
+(go/method dumpForm "dumpForm is core form x of unit u as the AOT's input.\n" ^string [^{:tag (* aotUnit)} u ^any x]
+  (.Reset (addr (.-b u)))
+  (.form u x nil)
+  (.String (addr (.-b u))))
+
+(go/method DumpBoot
+  "DumpBoot boots psyntax from its core forms as Boot does, dumping each form before it runs (its
+primitives resolved as the evaluator resolves them then): the unit :psyntax.\n"
+  ^string [^{:tag (* M)} m ^{:tag (slice any)} forms]
+  (let [u (newAotUnit m)
+        ^{:tag (slice string)} out nil]
+    (BootBegin)
+    (range [_ f forms]
+      (set! out (append out (.dumpForm u f)))
+      (.Eval m f))
+    (BootEnd)
+    (.unitText u "psyntax" "psyntax" out)))
+
+;; SCS30: the data psyntax's install-library takes of a library, as one list: id name version imp* vis* inv* subst env visible?
+;; (the dependencies as specs: id name version)
+(go/func libSpec ^any [^any l]
+  (let [rec ((inst As (* Record)) l)]
+    (List (aget (.-F rec) 0) (aget (.-F rec) 1) (aget (.-F rec) 2))))
+
+(go/func libSpecs ^any [^any ls]
+  (let [(values xs _) (ListSlice ls)
+        ^{:tag (slice any)} out nil]
+    (range [_ x xs]
+      (set! out (append out (libSpec x))))
+    (ListTail out Null)))
+
+(go/func libInfo ^any [^{:tag (* Record)} rec]
+  (let [f (.-F rec)]
+    (List (aget f 0) (aget f 1) (aget f 2) (libSpecs (aget f 3)) (libSpecs (aget f 4)) (libSpecs (aget f 5))
+          (aget f 6) (aget f 7) (aget f 14))))
+
+(go/method DumpProgram
+  "DumpProgram expands the top-level program forms by psyntax as RunProgram does and dumps, instead of
+running them, the invoke code of each library it needs from a source file (in invoke order: each
+library after those it invokes) and the program's core form: one unit each.\n"
+  ^string [^{:tag (* M)} m ^{:tag (slice any)} forms]
+  (let [r (Unpack (.Call m (.Psyntax m "program-expander") (ListTail forms Null)))
+        (values libs _) (ListSlice (aget r 0))
+        seen (make (map any bool))
+        ^strings/Builder b (zero strings/Builder)
+        ^{:tag (func [any])} walk nil]
+    (.WriteString (addr b) "{:units [\n")
+    (set! walk (fn [^any l]
+                 (when (aget seen l)
+                   (return))
+                 (aset seen l true)
+                 (let [rec ((inst As (* Record)) l)
+                       (values inv _) (ListSlice (aget (.-F rec) 5))]
+                   (range [_ d inv]
+                     (walk d))
+                   (when (!= (aget (.-F rec) 15) (conv any false))
+                     (let [u (newAotUnit m)
+                           f (.dumpForm u (aget (.-F rec) 11))]
+                       ;; SCS30 (SC94 (b)): the library as psyntax installs it, and its visit code (its macros' transformers)
+                       (let [r0 (.-refused u)]
+                         (set! (.-visit u) (lit (slice string) (.dumpForm u (aget (.-F rec) 10))))
+                         (set! (.-info u) (strconv/Itoa (.konst u (libInfo rec))))
+                         ;; a library the install would newly refuse is compiled as before, not installed
+                         (when (and (== r0 "") (!= (.-refused u) ""))
+                           (set! (.-refused u) "")
+                           (set! (.-info u) "")
+                           (set! (.-visit u) nil)))
+                       (.WriteString (addr b) (.unitText u "library" (WriteValue (aget (.-F rec) 1) false) (lit (slice string) f))))))))
+    (range [_ l libs]
+      (walk l))
+    (let [u (newAotUnit m)
+          f (.dumpForm u (aget r 1))]
+      (.WriteString (addr b) (.unitText u "program" "" (lit (slice string) f))))
+    (.WriteString (addr b) "]}\n")
+    (.String b)))

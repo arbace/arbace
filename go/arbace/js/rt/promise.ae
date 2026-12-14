@@ -1,0 +1,341 @@
+(in-ns 'go.arbace.js.rt) ^{:go/comments [[3 1 "// Promise objects and their abstract operations (ECMA-262 §27.2.1, §27.2.2, §27.2.5.4.1; doc/js/SPEC.md §11.4.4, §12; JS5.2a):"] [4 1 "// the promise's state and reactions, CreateResolvingFunctions and the resolve and reject functions, FulfillPromise,"] [5 1 "// RejectPromise, NewPromiseCapability, IsPromise, TriggerPromiseReactions, NewPromiseReactionJob,"] [6 1 "// NewPromiseResolveThenableJob (jobs.go runs them), PerformPromiseThen and PromiseResolve. HostMakeJobCallback and"] [7 1 "// HostCallJobCallback are the default ones (§9.5.2, §9.5.3): a JobCallback is its callback, called as it is. The built-ins"] [8 1 "// are lib_promise.go's."] [10 1 "// promState is [[PromiseState]]."] [19 1 "// Promise is a promise object (§27.2.6): an ordinary object with [[PromiseState]], [[PromiseResult]],"] [20 1 "// [[PromiseFulfillReactions]], [[PromiseRejectReactions]] and [[PromiseIsHandled]]."] [30 1 "// PromiseCapability is a PromiseCapability Record (§27.2.1.1)."] [37 1 "// promReaction is a PromiseReaction Record (§27.2.1.2): its capability (nil: undefined), its type (rejects: Reject), its"] [38 1 "// handler (a JobCallback Record's [[Callback]]; nil: empty). An abstract closure of the machine's (Await's steps, async.go)"] [39 1 "// is inner, with the realm the built-in function the specification makes of it would have: it is never exposed, so no"] [40 1 "// function object is made, and its result (undefined) goes to no capability."] [47 2 "// awaiter is the coroutine an await's reaction resumes (stack.go's async frames), nil else"] [51 1 "// promAlloc is a pending promise from the prototype (OrdinaryCreateFromConstructor's object with the promise's slots, §27.2.3.1"] [52 1 "// steps 3-7)."] [59 1 "// IsPromise is §27.2.1.6's: the promise, or false."] [65 1 "// PromiseState is the promise's [[PromiseState]] (\"pending\", \"fulfilled\" or \"rejected\") and [[PromiseResult]]."] [70 1 "// Waits is how many wait for the pending promise (its [[PromiseFulfillReactions]])."] [73 1 "// CreateResolvingFunctions is §27.2.1.3's: the resolve and reject functions of the promise, built-in functions of the running"] [74 1 "// realm sharing [[AlreadyResolved]]."] [97 1 "// promResolveSteps is a promise resolve function's steps 7-16 (§27.2.1.3.2) once [[AlreadyResolved]] is set: the promise"] [98 1 "// rejected with a TypeError of the running realm when resolved with itself, fulfilled with a value that is not an object or"] [99 1 "// has no callable \"then\", rejected with the error a \"then\" Get throws, else a NewPromiseResolveThenableJob queued."] [122 1 "// FulfillPromise is §27.2.1.4's."] [132 1 "// RejectPromise is §27.2.1.7's."] [145 1 "// HostPromiseRejectionTracker is §27.2.1.9's host hook: the host's (Machine.RejectionTracker), none by default (jsi's test262"] [146 1 "// host tracks nothing: test262 judges no unhandled rejection)."] [153 1 "// TriggerPromiseReactions is §27.2.1.8's: a NewPromiseReactionJob each, queued in order."] [160 1 "// promFunctionRealm is GetFunctionRealm of a job's callback, the running realm when it throws (a revoked Proxy's TypeError:"] [161 1 "// §27.2.2.1 step 2.b, §27.2.2.2 step 3)."] [175 1 "// NewPromiseReactionJob is §27.2.2.1's: the job and its realm, the handler's function realm (null, nil, for an empty"] [176 1 "// handler; an abstract closure's own realm for the machine's)."] [188 1 "// NewPromiseResolveThenableJob is §27.2.2.2's: the job and its realm, then's function realm."] [193 1 "// promRunReaction is a NewPromiseReactionJob's Job Abstract Closure (§27.2.2.1 step 1): the handler called with the argument"] [194 1 "// (empty: the argument passed through, or thrown for a reject reaction), its completion given to the capability's resolve or"] [195 1 "// reject (no capability: nothing); a throw of those functions left in the register, the job's abrupt completion."] [221 1 "// promRunThenable is a NewPromiseResolveThenableJob's Job Abstract Closure (§27.2.2.2 step 1): new resolving functions of the"] [222 1 "// promise (the job's realm's), then called on the thenable with them; its throw given to reject."] [232 1 "// NewPromiseCapability is §27.2.1.5's: C constructed with a GetCapabilitiesExecutor built-in of the running realm; a TypeError"] [233 1 "// when C is not a constructor, the executor is called twice with values, or the functions it got are not callable."] [266 1 "// promAddReactions is PerformPromiseThen's steps 7-10 (§27.2.5.4.1): the reactions kept while the promise is pending, else"] [267 1 "// the one its state names queued (a rejected promise not yet handled told to the tracker); the promise handled."] [284 1 "// PerformPromiseThen is §27.2.5.4.1's (cap nil: no result capability, undefined returned)."] [301 1 "// PromiseResolve is §27.2.4.7.1's: x itself when it is a promise whose \"constructor\" is C, else a new promise of C resolved"] [302 1 "// with x."] [324 1 "// promRejectAbrupt is IfAbruptRejectPromise's abrupt branch (§27.2.1.1.1): the thrown value given to the capability's reject,"] [325 1 "// its promise returned (reject's own throw propagated)."] [335 1 "// promInvoke is Invoke (§7.3.21) of a method by name."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[148 31] [304 26]]} (go/file "promise.go" :imports [])
+
+;; Promise objects and their abstract operations (ECMA-262 §27.2.1, §27.2.2, §27.2.5.4.1; doc/js/SPEC.md §11.4.4, §12; JS5.2a):
+;; the promise's state and reactions, CreateResolvingFunctions and the resolve and reject functions, FulfillPromise,
+;; RejectPromise, NewPromiseCapability, IsPromise, TriggerPromiseReactions, NewPromiseReactionJob,
+;; NewPromiseResolveThenableJob (jobs.go runs them), PerformPromiseThen and PromiseResolve. HostMakeJobCallback and
+;; HostCallJobCallback are the default ones (§9.5.2, §9.5.3): a JobCallback is its callback, called as it is. The built-ins
+;; are lib_promise.go's.
+
+
+^{:go/pos {:doc [10 1] :tok-pos [11 1]}} (go/type ^{:go/pos {:name-pos [11 6]}} promState "promState is [[PromiseState]].\n" ^{:go/pos {:name-pos [11 16]}} uint8)
+
+^{:go/pos {:lparen [13 7] :rparen [17 1] :tok-pos [13 1]}} (go/const
+  [^{:tag ^{:go/pos {:name-pos [14 14]}} promState :val 0 :go/pos {:name-pos [14 2]}} promPending ^{:go/pos {:name-pos [14 26]}} iota]
+  [^{:val 1 :go/pos {:name-pos [15 2]}} promFulfilled]
+  [^{:val 2 :go/pos {:name-pos [16 2]}} promRejected])
+
+
+
+
+^{:go/pos {:doc [19 1] :tok-pos [21 1]}} (go/type ^{:go/pos {:name-pos [21 6]}} Promise "Promise is a promise object (§27.2.6): an ordinary object with [[PromiseState]], [[PromiseResult]],\n[[PromiseFulfillReactions]], [[PromiseRejectReactions]] and [[PromiseIsHandled]].\n" ^{:go/pos {:lbrace [21 21] :rbrace [28 1] :struct [21 14]}} (struct
+    ^{:go/pos {:name-pos [22 2]}} Ordinary
+    ^{:tag ^{:go/pos {:name-pos [23 10]}} promState :go/pos {:name-pos [23 2]}} state
+    ^{:tag ^{:go/pos {:name-pos [24 10]}} Value :go/pos {:name-pos [24 2]}} result
+    ^{:tag ^{:go/pos {:lbrack [25 10]}} (slice ^{:go/pos {:star [25 12]}} (* ^{:go/pos {:name-pos [25 13]}} promReaction)) :go/pos {:name-pos [25 2]}} fulfill
+    ^{:tag ^{:go/pos {:lbrack [26 10]}} (slice ^{:go/pos {:star [26 12]}} (* ^{:go/pos {:name-pos [26 13]}} promReaction)) :go/pos {:name-pos [26 2]}} reject
+    ^{:tag ^{:go/pos {:name-pos [27 10]}} bool :go/pos {:name-pos [27 2]}} handled))
+
+
+
+^{:go/pos {:doc [30 1] :tok-pos [31 1]}} (go/type ^{:go/pos {:name-pos [31 6]}} PromiseCapability "PromiseCapability is a PromiseCapability Record (§27.2.1.1).\n" ^{:go/pos {:lbrace [31 31] :rbrace [35 1] :struct [31 24]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [32 10]}} Object :go/pos {:name-pos [32 2]}} Promise
+    ^{:tag ^{:go/pos {:name-pos [33 10]}} Value :go/pos {:name-pos [33 2]}} Resolve
+    ^{:tag ^{:go/pos {:name-pos [34 10]}} Value :go/pos {:name-pos [34 2]}} Reject))
+
+
+
+
+
+
+^{:go/pos {:doc [37 1] :tok-pos [41 1]}} (go/type ^{:go/pos {:name-pos [41 6]}} promReaction "promReaction is a PromiseReaction Record (§27.2.1.2): its capability (nil: undefined), its type (rejects: Reject), its\nhandler (a JobCallback Record's [[Callback]]; nil: empty). An abstract closure of the machine's (Await's steps, async.go)\nis inner, with the realm the built-in function the specification makes of it would have: it is never exposed, so no\nfunction object is made, and its result (undefined) goes to no capability.\n" ^{:go/pos {:lbrace [41 26] :rbrace [49 1] :struct [41 19]}} (struct
+    ^{:tag ^{:go/pos {:star [42 10]}} (* ^{:go/pos {:name-pos [42 11]}} PromiseCapability) :go/pos {:name-pos [42 2]}} cap
+    ^{:tag ^{:go/pos {:name-pos [43 10]}} bool :go/pos {:name-pos [43 2]}} rejects
+    ^{:tag ^{:go/pos {:name-pos [44 10]}} Value :go/pos {:name-pos [44 2]}} handler
+    ^{:tag ^{:go/pos {:func [45 10]}} (func ^{:go/pos {:closing [45 33] :opening [45 14]}} [^{:tag ^{:go/pos {:star [45 18]}} (* ^{:go/pos {:name-pos [45 19]}} Agent) :go/pos {:name-pos [45 15]}} ag ^{:tag ^{:go/pos {:name-pos [45 28]}} Value :go/pos {:name-pos [45 26]}} v]) :go/pos {:name-pos [45 2]}} inner
+    ^{:tag ^{:go/pos {:star [46 10]}} (* ^{:go/pos {:name-pos [46 11]}} Realm) :go/pos {:name-pos [46 2]}} realm
+
+    ^{:tag ^{:go/pos {:star [48 10]}} (* ^{:go/pos {:name-pos [48 11]}} coroutine) :doc "awaiter is the coroutine an await's reaction resumes (stack.go's async frames), nil else\n" :go/pos {:name-pos [48 2]}} awaiter))
+
+
+
+
+^{:go/pos {:doc [51 1] :func [53 1] :lbrace [53 50] :rbrace [57 1] :return [56 2]}} (go/func ^{:go/pos {:name-pos [53 6]}} promAlloc "promAlloc is a pending promise from the prototype (OrdinaryCreateFromConstructor's object with the promise's slots, §27.2.3.1\nsteps 3-7).\n" ^{:tag ^{:go/pos {:star [53 41]}} (* ^{:go/pos {:name-pos [53 42]}} Promise) :go/pos {:closing [53 39] :opening [53 15]}} [^{:tag ^{:go/pos {:star [53 19]}} (* ^{:go/pos {:name-pos [53 20]}} Agent) :go/pos {:name-pos [53 16]}} ag ^{:tag ^{:go/pos {:name-pos [53 33]}} Object :go/pos {:name-pos [53 27]}} proto]
+  (let [^{:go/pos {:name-pos [54 2] :tok-pos [54 4]}} p ^{:go/pos {:op-pos [54 7]}} (addr ^{:go/pos {:lbrace [54 15] :rbrace [54 16]}} (lit ^{:go/pos {:name-pos [54 8]}} Promise))]
+    ^{:go/via [Ordinary] :go/pos {:dot [55 3] :lparen [55 16] :name-pos [55 4] :rparen [55 29]}} (.initOrdinary ^{:go/pos {:name-pos [55 2]}} p ^{:go/pos {:name-pos [55 17]}} ag ^{:go/pos {:name-pos [55 21]}} p ^{:go/pos {:name-pos [55 24]}} proto)
+    ^{:go/pos {:name-pos [56 9]}} p))
+
+
+
+^{:go/pos {:doc [59 1] :func [60 1] :lbrace [60 42] :rbrace [63 1]}} (go/func ^{:go/pos {:name-pos [60 6]}} IsPromise "IsPromise is §27.2.1.6's: the promise, or false.\n" ^{:go/pos {:closing [60 23] :opening [60 15]}} [^{:tag ^{:go/pos {:name-pos [60 18]}} Value :go/pos {:name-pos [60 16]}} v] :results ^{:go/pos {:closing [60 40] :opening [60 25]}} [^{:go/pos {:star [60 26]}} (* ^{:go/pos {:name-pos [60 27]}} Promise) ^{:go/pos {:name-pos [60 36]}} bool]
+  (let [^{:go/pos {:tok-pos [61 8]}} (values ^{:go/pos {:name-pos [61 2]}} p ^{:go/pos {:name-pos [61 5]}} ok) ^{:go/pos {:dot [61 12] :lparen [61 13] :rparen [61 22]}} (assert ^{:go/pos {:star [61 14]}} (* ^{:go/pos {:name-pos [61 15]}} Promise) ^{:go/pos {:name-pos [61 11]}} v)]
+    ^{:go/pos {:return [62 2]}} (return ^{:go/pos {:name-pos [62 9]}} p ^{:go/pos {:name-pos [62 12]}} ok)))
+
+
+
+^{:go/pos {:doc [65 1] :func [66 1] :lbrace [66 50] :rbrace [68 1]}} (go/method ^{:go/pos {:name-pos [66 19]}} PromiseState "PromiseState is the promise's [[PromiseState]] (\"pending\", \"fulfilled\" or \"rejected\") and [[PromiseResult]].\n" ^{:go/pos {:closing [66 32] :opening [66 31] :recv-closing [66 17] :recv-opening [66 6]}} [^{:tag ^{:go/pos {:star [66 9]}} (* ^{:go/pos {:name-pos [66 10]}} Promise) :go/pos {:name-pos [66 7]}} p] :results ^{:go/pos {:closing [66 48] :opening [66 34]}} [^{:go/pos {:name-pos [66 35]}} string ^{:go/pos {:name-pos [66 43]}} Value]
+  ^{:go/pos {:return [67 2]}} (return ^{:go/pos {:lbrack [67 56] :rbrack [67 64]}} (aget ^{:go/apos {2 [67 21] 3 [67 32] 4 [67 45]} :go/pos {:lbrace [67 20] :rbrace [67 55]}} (lit ^{:go/pos {:lbrack [67 9]}} (array ^{:go/pos {:ellipsis [67 10]}} ... ^{:go/pos {:name-pos [67 14]}} string) "pending" "fulfilled" "rejected") ^{:go/pos {:dot [67 58] :name-pos [67 59]}} (.-state ^{:go/pos {:name-pos [67 57]}} p)) ^{:go/pos {:dot [67 68] :name-pos [67 69]}} (.-result ^{:go/pos {:name-pos [67 67]}} p)))
+
+
+
+^{:go/pos {:doc [70 1] :func [71 1] :lbrace [71 31] :rbrace [71 55] :return [71 33]}} (go/method ^{:go/pos {:name-pos [71 19]}} Waits "Waits is how many wait for the pending promise (its [[PromiseFulfillReactions]]).\n" ^{:tag ^{:go/pos {:name-pos [71 27]}} int :go/pos {:closing [71 25] :opening [71 24] :recv-closing [71 17] :recv-opening [71 6]}} [^{:tag ^{:go/pos {:star [71 9]}} (* ^{:go/pos {:name-pos [71 10]}} Promise) :go/pos {:name-pos [71 7]}} p] ^{:go/pos {:lparen [71 43] :rparen [71 53]}} (^{:go/pos {:name-pos [71 40]}} len ^{:go/pos {:dot [71 45] :name-pos [71 46]}} (.-fulfill ^{:go/pos {:name-pos [71 44]}} p)))
+
+
+
+^{:go/pos {:doc [73 1] :func [75 1] :lbrace [75 79] :rbrace [95 1]}} (go/func ^{:go/pos {:name-pos [75 6]}} CreateResolvingFunctions "CreateResolvingFunctions is §27.2.1.3's: the resolve and reject functions of the promise, built-in functions of the running\nrealm sharing [[AlreadyResolved]].\n" ^{:go/pos {:closing [75 52] :opening [75 30]}} [^{:tag ^{:go/pos {:star [75 34]}} (* ^{:go/pos {:name-pos [75 35]}} Agent) :go/pos {:name-pos [75 31]}} ag ^{:tag ^{:go/pos {:star [75 44]}} (* ^{:go/pos {:name-pos [75 45]}} Promise) :go/pos {:name-pos [75 42]}} p] :results ^{:go/pos {:closing [75 77] :opening [75 54]}} [^{:tag ^{:go/pos {:name-pos [75 71]}} Object :go/pos {:name-pos [75 55]}} resolve ^{:tag ^{:go/pos {:name-pos [75 71]}} Object :go/pos {:name-pos [75 64]}} reject]
+  (let ^{:go/apos {1 [76 13]}} [^{:go/pos {:name-pos [76 2] :tok-pos [76 10]}} already false
+      ^{:go/pos {:name-pos [77 2] :tok-pos [77 4]}} r ^{:go/pos {:dot [77 9] :name-pos [77 10]}} (.-Realm ^{:go/pos {:name-pos [77 7]}} ag)]
+    ^{:go/pos {:tok-pos [78 10]}} (set! ^{:go/pos {:name-pos [78 2]}} resolve ^{:go/apos {4 [85 5] 6 [85 21] 7 [85 26]} :go/pos {:lparen [78 33] :rparen [85 31]}} (^{:go/pos {:name-pos [78 12]}} CreateBuiltinFunction ^{:go/pos {:name-pos [78 34]}} ag ^{:go/pos {:name-pos [78 38]}} r ^{:go/pos {:func [78 41] :lbrace [78 96] :rbrace [85 2] :return [84 3]}} (fn ^{:tag ^{:go/pos {:name-pos [78 90]}} Value :go/pos {:closing [78 88] :opening [78 45]}} [^{:tag ^{:go/pos {:star [78 49]}} (* ^{:go/pos {:name-pos [78 50]}} Agent) :go/pos {:name-pos [78 46]}} ag ^{:tag ^{:go/pos {:name-pos [78 59]}} Value :go/pos {:name-pos [78 57]}} _ ^{:tag ^{:go/pos {:lbrack [78 71]}} (slice ^{:go/pos {:name-pos [78 73]}} Value) :go/pos {:name-pos [78 66]}} args ^{:tag ^{:go/pos {:name-pos [78 82]}} Object :go/pos {:name-pos [78 80]}} _]
+          ^{:go/pos {:if [79 3] :lbrace [79 14] :rbrace [81 3]}} (when ^{:go/pos {:name-pos [79 6]}} already
+            ^{:go/pos {:return [80 4]}} (return ^{:go/pos {:lbrace [80 20] :rbrace [80 21]}} (lit ^{:go/pos {:name-pos [80 11]}} Undefined)))
+
+          ^{:go/apos {2 [82 13]} :go/pos {:tok-pos [82 11]}} (set! ^{:go/pos {:name-pos [82 3]}} already true)
+          ^{:go/pos {:lparen [83 19] :rparen [83 39]}} (^{:go/pos {:name-pos [83 3]}} promResolveSteps ^{:go/pos {:name-pos [83 20]}} ag ^{:go/pos {:name-pos [83 24]}} p ^{:go/apos {2 [83 37]} :go/pos {:lparen [83 30] :rparen [83 38]}} (^{:go/pos {:name-pos [83 27]}} Arg ^{:go/pos {:name-pos [83 31]}} args 0))
+          ^{:go/pos {:lbrace [84 19] :rbrace [84 20]}} (lit ^{:go/pos {:name-pos [84 10]}} Undefined))
+        1 ^{:go/pos {:name-pos [85 8]}} EmptyString nil false))
+    ^{:go/pos {:tok-pos [86 9]}} (set! ^{:go/pos {:name-pos [86 2]}} reject ^{:go/apos {4 [93 5] 6 [93 21] 7 [93 26]} :go/pos {:lparen [86 32] :rparen [93 31]}} (^{:go/pos {:name-pos [86 11]}} CreateBuiltinFunction ^{:go/pos {:name-pos [86 33]}} ag ^{:go/pos {:name-pos [86 37]}} r ^{:go/pos {:func [86 40] :lbrace [86 95] :rbrace [93 2] :return [92 3]}} (fn ^{:tag ^{:go/pos {:name-pos [86 89]}} Value :go/pos {:closing [86 87] :opening [86 44]}} [^{:tag ^{:go/pos {:star [86 48]}} (* ^{:go/pos {:name-pos [86 49]}} Agent) :go/pos {:name-pos [86 45]}} ag ^{:tag ^{:go/pos {:name-pos [86 58]}} Value :go/pos {:name-pos [86 56]}} _ ^{:tag ^{:go/pos {:lbrack [86 70]}} (slice ^{:go/pos {:name-pos [86 72]}} Value) :go/pos {:name-pos [86 65]}} args ^{:tag ^{:go/pos {:name-pos [86 81]}} Object :go/pos {:name-pos [86 79]}} _]
+          ^{:go/pos {:if [87 3] :lbrace [87 14] :rbrace [89 3]}} (when ^{:go/pos {:name-pos [87 6]}} already
+            ^{:go/pos {:return [88 4]}} (return ^{:go/pos {:lbrace [88 20] :rbrace [88 21]}} (lit ^{:go/pos {:name-pos [88 11]}} Undefined)))
+
+          ^{:go/apos {2 [90 13]} :go/pos {:tok-pos [90 11]}} (set! ^{:go/pos {:name-pos [90 3]}} already true)
+          ^{:go/pos {:lparen [91 16] :rparen [91 36]}} (^{:go/pos {:name-pos [91 3]}} RejectPromise ^{:go/pos {:name-pos [91 17]}} ag ^{:go/pos {:name-pos [91 21]}} p ^{:go/apos {2 [91 34]} :go/pos {:lparen [91 27] :rparen [91 35]}} (^{:go/pos {:name-pos [91 24]}} Arg ^{:go/pos {:name-pos [91 28]}} args 0))
+          ^{:go/pos {:lbrace [92 19] :rbrace [92 20]}} (lit ^{:go/pos {:name-pos [92 10]}} Undefined))
+        1 ^{:go/pos {:name-pos [93 8]}} EmptyString nil false))
+    ^{:go/pos {:return [94 2]}} (return ^{:go/pos {:name-pos [94 9]}} resolve ^{:go/pos {:name-pos [94 18]}} reject)))
+
+
+
+
+
+^{:go/pos {:doc [97 1] :func [100 1] :lbrace [100 64] :rbrace [120 1]}} (go/func ^{:go/pos {:name-pos [100 6]}} promResolveSteps "promResolveSteps is a promise resolve function's steps 7-16 (§27.2.1.3.2) once [[AlreadyResolved]] is set: the promise\nrejected with a TypeError of the running realm when resolved with itself, fulfilled with a value that is not an object or\nhas no callable \"then\", rejected with the error a \"then\" Get throws, else a NewPromiseResolveThenableJob queued.\n" ^{:go/pos {:closing [100 62] :opening [100 22]}} [^{:tag ^{:go/pos {:star [100 26]}} (* ^{:go/pos {:name-pos [100 27]}} Agent) :go/pos {:name-pos [100 23]}} ag ^{:tag ^{:go/pos {:star [100 36]}} (* ^{:go/pos {:name-pos [100 37]}} Promise) :go/pos {:name-pos [100 34]}} p ^{:tag ^{:go/pos {:name-pos [100 57]}} Value :go/pos {:name-pos [100 46]}} resolution]
+  (let [^{:go/pos {:tok-pos [101 8]}} (values ^{:go/pos {:name-pos [101 2]}} o ^{:go/pos {:name-pos [101 5]}} ok) ^{:go/pos {:dot [101 21] :lparen [101 22] :rparen [101 29]}} (assert ^{:go/pos {:name-pos [101 23]}} Object ^{:go/pos {:name-pos [101 11]}} resolution)]
+    ^{:go/pos {:if [102 2] :lbrace [102 9] :rbrace [105 2]}} (when ^{:go/pos {:op-pos [102 5]}} (not ^{:go/pos {:name-pos [102 6]}} ok)
+      ^{:go/pos {:lparen [103 17] :rparen [103 35]}} (^{:go/pos {:name-pos [103 3]}} FulfillPromise ^{:go/pos {:name-pos [103 18]}} ag ^{:go/pos {:name-pos [103 22]}} p ^{:go/pos {:name-pos [103 25]}} resolution)
+      ^{:go/pos {:return [104 3]}} (return))
+
+    ^{:go/pos {:if [106 2] :lbrace [106 20] :rbrace [109 2]}} (when ^{:go/pos {:op-pos [106 7]}} (== ^{:go/pos {:name-pos [106 5]}} o ^{:go/pos {:lparen [106 16] :rparen [106 18]}} (conv ^{:go/pos {:name-pos [106 10]}} Object ^{:go/pos {:name-pos [106 17]}} p))
+      ^{:go/pos {:lparen [107 16] :rparen [107 106]}} (^{:go/pos {:name-pos [107 3]}} RejectPromise ^{:go/pos {:name-pos [107 17]}} ag ^{:go/pos {:name-pos [107 21]}} p ^{:go/pos {:dot [107 32] :lparen [107 41] :name-pos [107 33] :rparen [107 105]}} (.NewError ^{:go/pos {:dot [107 26] :name-pos [107 27]}} (.-Realm ^{:go/pos {:name-pos [107 24]}} ag) ^{:go/pos {:name-pos [107 42]}} ag ^{:go/pos {:name-pos [107 46]}} TypeError ^{:go/apos {1 [107 67]} :go/pos {:lparen [107 66] :rparen [107 104]}} (^{:go/pos {:name-pos [107 57]}} NewString "Chaining cycle detected for promise")))
+      ^{:go/pos {:return [108 3]}} (return))
+
+    (let [^{:go/pos {:name-pos [110 2] :tok-pos [110 7]}} then ^{:go/pos {:lparen [110 13] :rparen [110 34]}} (^{:go/pos {:name-pos [110 10]}} Get ^{:go/pos {:name-pos [110 14]}} ag ^{:go/pos {:name-pos [110 18]}} o ^{:go/apos {1 [110 27]} :go/pos {:lparen [110 26] :rparen [110 33]}} (^{:go/pos {:name-pos [110 21]}} KeyOf "then"))]
+      ^{:go/pos {:if [111 2] :lbrace [111 14] :rbrace [114 2]}} (when ^{:go/pos {:dot [111 7] :name-pos [111 8]}} (.-threw ^{:go/pos {:name-pos [111 5]}} ag)
+        ^{:go/pos {:lparen [112 16] :rparen [112 34]}} (^{:go/pos {:name-pos [112 3]}} RejectPromise ^{:go/pos {:name-pos [112 17]}} ag ^{:go/pos {:name-pos [112 21]}} p ^{:go/pos {:dot [112 26] :lparen [112 32] :name-pos [112 27] :rparen [112 33]}} (.Catch ^{:go/pos {:name-pos [112 24]}} ag))
+        ^{:go/pos {:return [113 3]}} (return))
+
+      ^{:go/pos {:if [115 2] :lbrace [115 23] :rbrace [118 2]}} (when ^{:go/pos {:op-pos [115 5]}} (not ^{:go/pos {:lparen [115 16] :rparen [115 21]}} (^{:go/pos {:name-pos [115 6]}} IsCallable ^{:go/pos {:name-pos [115 17]}} then))
+        ^{:go/pos {:lparen [116 17] :rparen [116 35]}} (^{:go/pos {:name-pos [116 3]}} FulfillPromise ^{:go/pos {:name-pos [116 18]}} ag ^{:go/pos {:name-pos [116 22]}} p ^{:go/pos {:name-pos [116 25]}} resolution)
+        ^{:go/pos {:return [117 3]}} (return))
+
+      ^{:go/pos {:lparen [119 23] :rparen [119 72]}} (^{:go/pos {:name-pos [119 2]}} HostEnqueuePromiseJob ^{:go/pos {:name-pos [119 24]}} ag ^{:go/pos {:lparen [119 56] :rparen [119 71]}} (^{:go/pos {:name-pos [119 28]}} NewPromiseResolveThenableJob ^{:go/pos {:name-pos [119 57]}} ag ^{:go/pos {:name-pos [119 61]}} p ^{:go/pos {:name-pos [119 64]}} o ^{:go/pos {:name-pos [119 67]}} then)))))
+
+
+
+^{:go/pos {:doc [122 1] :func [123 1] :lbrace [123 53] :rbrace [130 1]}} (go/func ^{:go/pos {:name-pos [123 6]}} FulfillPromise "FulfillPromise is §27.2.1.4's.\n" ^{:go/pos {:closing [123 51] :opening [123 20]}} [^{:tag ^{:go/pos {:star [123 24]}} (* ^{:go/pos {:name-pos [123 25]}} Agent) :go/pos {:name-pos [123 21]}} ag ^{:tag ^{:go/pos {:star [123 34]}} (* ^{:go/pos {:name-pos [123 35]}} Promise) :go/pos {:name-pos [123 32]}} p ^{:tag ^{:go/pos {:name-pos [123 46]}} Value :go/pos {:name-pos [123 44]}} v]
+  ^{:go/pos {:if [124 2] :lbrace [124 28] :rbrace [126 2]}} (when ^{:go/pos {:op-pos [124 13]}} (!= ^{:go/pos {:dot [124 6] :name-pos [124 7]}} (.-state ^{:go/pos {:name-pos [124 5]}} p) ^{:go/pos {:name-pos [124 16]}} promPending)
+    ^{:go/apos {1 [125 9]} :go/pos {:lparen [125 8] :rparen [125 46]}} (^{:go/pos {:name-pos [125 3]}} fault "FulfillPromise of a settled promise"))
+
+  (let [^{:go/pos {:name-pos [127 2] :tok-pos [127 12]}} reactions ^{:go/pos {:dot [127 16] :name-pos [127 17]}} (.-fulfill ^{:go/pos {:name-pos [127 15]}} p)]
+    ^{:go/pos {:tok-pos [128 41]}} (set! (values ^{:go/pos {:dot [128 3] :name-pos [128 4]}} (.-result ^{:go/pos {:name-pos [128 2]}} p) ^{:go/pos {:dot [128 13] :name-pos [128 14]}} (.-fulfill ^{:go/pos {:name-pos [128 12]}} p) ^{:go/pos {:dot [128 24] :name-pos [128 25]}} (.-reject ^{:go/pos {:name-pos [128 23]}} p) ^{:go/pos {:dot [128 34] :name-pos [128 35]}} (.-state ^{:go/pos {:name-pos [128 33]}} p)) ^{:go/apos {2 [128 46] 3 [128 51]}} (values ^{:go/pos {:name-pos [128 43]}} v nil nil ^{:go/pos {:name-pos [128 56]}} promFulfilled))
+    ^{:go/pos {:lparen [129 25] :rparen [129 42]}} (^{:go/pos {:name-pos [129 2]}} TriggerPromiseReactions ^{:go/pos {:name-pos [129 26]}} ag ^{:go/pos {:name-pos [129 30]}} reactions ^{:go/pos {:name-pos [129 41]}} v)))
+
+
+
+^{:go/pos {:doc [132 1] :func [133 1] :lbrace [133 57] :rbrace [143 1]}} (go/func ^{:go/pos {:name-pos [133 6]}} RejectPromise "RejectPromise is §27.2.1.7's.\n" ^{:go/pos {:closing [133 55] :opening [133 19]}} [^{:tag ^{:go/pos {:star [133 23]}} (* ^{:go/pos {:name-pos [133 24]}} Agent) :go/pos {:name-pos [133 20]}} ag ^{:tag ^{:go/pos {:star [133 33]}} (* ^{:go/pos {:name-pos [133 34]}} Promise) :go/pos {:name-pos [133 31]}} p ^{:tag ^{:go/pos {:name-pos [133 50]}} Value :go/pos {:name-pos [133 43]}} reason]
+  ^{:go/pos {:if [134 2] :lbrace [134 28] :rbrace [136 2]}} (when ^{:go/pos {:op-pos [134 13]}} (!= ^{:go/pos {:dot [134 6] :name-pos [134 7]}} (.-state ^{:go/pos {:name-pos [134 5]}} p) ^{:go/pos {:name-pos [134 16]}} promPending)
+    ^{:go/apos {1 [135 9]} :go/pos {:lparen [135 8] :rparen [135 45]}} (^{:go/pos {:name-pos [135 3]}} fault "RejectPromise of a settled promise"))
+
+  (let [^{:go/pos {:name-pos [137 2] :tok-pos [137 12]}} reactions ^{:go/pos {:dot [137 16] :name-pos [137 17]}} (.-reject ^{:go/pos {:name-pos [137 15]}} p)]
+    ^{:go/pos {:tok-pos [138 41]}} (set! (values ^{:go/pos {:dot [138 3] :name-pos [138 4]}} (.-result ^{:go/pos {:name-pos [138 2]}} p) ^{:go/pos {:dot [138 13] :name-pos [138 14]}} (.-fulfill ^{:go/pos {:name-pos [138 12]}} p) ^{:go/pos {:dot [138 24] :name-pos [138 25]}} (.-reject ^{:go/pos {:name-pos [138 23]}} p) ^{:go/pos {:dot [138 34] :name-pos [138 35]}} (.-state ^{:go/pos {:name-pos [138 33]}} p)) ^{:go/apos {2 [138 51] 3 [138 56]}} (values ^{:go/pos {:name-pos [138 43]}} reason nil nil ^{:go/pos {:name-pos [138 61]}} promRejected))
+    ^{:go/pos {:if [139 2] :lbrace [139 16] :rbrace [141 2]}} (when ^{:go/pos {:op-pos [139 5]}} (not ^{:go/pos {:dot [139 7] :name-pos [139 8]}} (.-handled ^{:go/pos {:name-pos [139 6]}} p))
+      ^{:go/apos {3 [140 38]} :go/pos {:lparen [140 30] :rparen [140 46]}} (^{:go/pos {:name-pos [140 3]}} HostPromiseRejectionTracker ^{:go/pos {:name-pos [140 31]}} ag ^{:go/pos {:name-pos [140 35]}} p "reject"))
+
+    ^{:go/pos {:lparen [142 25] :rparen [142 47]}} (^{:go/pos {:name-pos [142 2]}} TriggerPromiseReactions ^{:go/pos {:name-pos [142 26]}} ag ^{:go/pos {:name-pos [142 30]}} reactions ^{:go/pos {:name-pos [142 41]}} reason)))
+
+
+
+
+^{:go/pos {:doc [145 1] :func [147 1] :lbrace [147 75] :rbrace [151 1]}} (go/func ^{:go/pos {:name-pos [147 6]}} HostPromiseRejectionTracker "HostPromiseRejectionTracker is §27.2.1.9's host hook: the host's (Machine.RejectionTracker), none by default (jsi's test262\nhost tracks nothing: test262 judges no unhandled rejection).\n" ^{:go/pos {:closing [147 73] :opening [147 33]}} [^{:tag ^{:go/pos {:star [147 37]}} (* ^{:go/pos {:name-pos [147 38]}} Agent) :go/pos {:name-pos [147 34]}} ag ^{:tag ^{:go/pos {:star [147 47]}} (* ^{:go/pos {:name-pos [147 48]}} Promise) :go/pos {:name-pos [147 45]}} p ^{:tag ^{:go/pos {:name-pos [147 67]}} string :go/pos {:name-pos [147 57]}} operation]
+  ^{:go/pos {:if [148 2] :lbrace [148 42] :rbrace [150 2]}} (when [^{:go/pos {:name-pos [148 5] :tok-pos [148 7]}} t ^{:go/pos {:dot [148 14] :name-pos [148 15]}} (.-RejectionTracker ^{:go/pos {:dot [148 12] :name-pos [148 13]}} (.-M ^{:go/pos {:name-pos [148 10]}} ag))] ^{:go/apos {2 [148 38]} :go/pos {:op-pos [148 35]}} (!= ^{:go/pos {:name-pos [148 33]}} t nil)
+    ^{:go/pos {:lparen [149 4] :rparen [149 21]}} (^{:go/pos {:name-pos [149 3]}} t ^{:go/pos {:name-pos [149 5]}} ag ^{:go/pos {:name-pos [149 9]}} p ^{:go/pos {:name-pos [149 12]}} operation)))
+
+
+
+
+^{:go/pos {:doc [153 1] :func [154 1] :lbrace [154 79] :rbrace [158 1]}} (go/func ^{:go/pos {:name-pos [154 6]}} TriggerPromiseReactions "TriggerPromiseReactions is §27.2.1.8's: a NewPromiseReactionJob each, queued in order.\n" ^{:go/pos {:closing [154 77] :opening [154 29]}} [^{:tag ^{:go/pos {:star [154 33]}} (* ^{:go/pos {:name-pos [154 34]}} Agent) :go/pos {:name-pos [154 30]}} ag ^{:tag ^{:go/pos {:lbrack [154 51]}} (slice ^{:go/pos {:star [154 53]}} (* ^{:go/pos {:name-pos [154 54]}} promReaction)) :go/pos {:name-pos [154 41]}} reactions ^{:tag ^{:go/pos {:name-pos [154 72]}} Value :go/pos {:name-pos [154 68]}} arg]
+  ^{:go/pos {:for [155 2] :lbrace [155 30] :range [155 14] :rbrace [157 2] :tok-pos [155 11]}} (range [^{:go/pos {:name-pos [155 6]}} _ ^{:go/pos {:name-pos [155 9]}} r ^{:go/pos {:name-pos [155 20]}} reactions]
+    ^{:go/pos {:lparen [156 24] :rparen [156 62]}} (^{:go/pos {:name-pos [156 3]}} HostEnqueuePromiseJob ^{:go/pos {:name-pos [156 25]}} ag ^{:go/pos {:lparen [156 50] :rparen [156 61]}} (^{:go/pos {:name-pos [156 29]}} NewPromiseReactionJob ^{:go/pos {:name-pos [156 51]}} ag ^{:go/pos {:name-pos [156 55]}} r ^{:go/pos {:name-pos [156 58]}} arg))))
+
+
+
+
+
+^{:go/pos {:doc [160 1] :func [162 1] :lbrace [162 51] :rbrace [173 1] :return [172 2]}} (go/func ^{:go/pos {:name-pos [162 6]}} promFunctionRealm "promFunctionRealm is GetFunctionRealm of a job's callback, the running realm when it throws (a revoked Proxy's TypeError:\n§27.2.2.1 step 2.b, §27.2.2.2 step 3).\n" ^{:tag ^{:go/pos {:star [162 44]}} (* ^{:go/pos {:name-pos [162 45]}} Realm) :go/pos {:closing [162 42] :opening [162 23]}} [^{:tag ^{:go/pos {:star [162 27]}} (* ^{:go/pos {:name-pos [162 28]}} Agent) :go/pos {:name-pos [162 24]}} ag ^{:tag ^{:go/pos {:name-pos [162 37]}} Value :go/pos {:name-pos [162 35]}} f]
+  (let [^{:go/pos {:tok-pos [163 8]}} (values ^{:go/pos {:name-pos [163 2]}} o ^{:go/pos {:name-pos [163 5]}} ok) ^{:go/pos {:dot [163 12] :lparen [163 13] :rparen [163 20]}} (assert ^{:go/pos {:name-pos [163 14]}} Object ^{:go/pos {:name-pos [163 11]}} f)]
+    ^{:go/pos {:if [164 2] :lbrace [164 9] :rbrace [166 2]}} (when ^{:go/pos {:op-pos [164 5]}} (not ^{:go/pos {:name-pos [164 6]}} ok)
+      ^{:go/pos {:return [165 3]}} (return ^{:go/pos {:dot [165 12] :name-pos [165 13]}} (.-Realm ^{:go/pos {:name-pos [165 10]}} ag)))
+
+    (let [^{:go/pos {:name-pos [167 2] :tok-pos [167 4]}} r ^{:go/pos {:lparen [167 23] :rparen [167 29]}} (^{:go/pos {:name-pos [167 7]}} GetFunctionRealm ^{:go/pos {:name-pos [167 24]}} ag ^{:go/pos {:name-pos [167 28]}} o)]
+      ^{:go/pos {:if [168 2] :lbrace [168 14] :rbrace [171 2]}} (when ^{:go/pos {:dot [168 7] :name-pos [168 8]}} (.-threw ^{:go/pos {:name-pos [168 5]}} ag)
+        ^{:go/pos {:dot [169 5] :lparen [169 11] :name-pos [169 6] :rparen [169 12]}} (.Catch ^{:go/pos {:name-pos [169 3]}} ag)
+        ^{:go/pos {:return [170 3]}} (return ^{:go/pos {:dot [170 12] :name-pos [170 13]}} (.-Realm ^{:go/pos {:name-pos [170 10]}} ag)))
+
+      ^{:go/pos {:name-pos [172 9]}} r)))
+
+
+
+
+^{:go/pos {:doc [175 1] :func [177 1] :lbrace [177 75] :rbrace [186 1] :return [185 2]}} (go/func ^{:go/pos {:name-pos [177 6]}} NewPromiseReactionJob "NewPromiseReactionJob is §27.2.2.1's: the job and its realm, the handler's function realm (null, nil, for an empty\nhandler; an abstract closure's own realm for the machine's).\n" ^{:tag ^{:go/pos {:name-pos [177 67]}} promJob :go/pos {:closing [177 65] :opening [177 27]}} [^{:tag ^{:go/pos {:star [177 31]}} (* ^{:go/pos {:name-pos [177 32]}} Agent) :go/pos {:name-pos [177 28]}} ag ^{:tag ^{:go/pos {:star [177 41]}} (* ^{:go/pos {:name-pos [177 42]}} promReaction) :go/pos {:name-pos [177 39]}} r ^{:tag ^{:go/pos {:name-pos [177 60]}} Value :go/pos {:name-pos [177 56]}} arg]
+  (let [^{:go/pos {:name-pos [178 2] :tok-pos [178 4]}} j ^{:go/acolon {2 [178 19] 4 [178 42] 6 [178 50]} :go/apos {2 [178 15] 4 [178 34] 6 [178 47]} :go/pos {:lbrace [178 14] :rbrace [178 55]}} (lit ^{:go/pos {:name-pos [178 7]}} promJob :kind ^{:go/pos {:name-pos [178 21]}} jobReaction :reaction ^{:go/pos {:name-pos [178 44]}} r :arg ^{:go/pos {:name-pos [178 52]}} arg)]
+    ^{:go/pos {:lbrace [179 9] :rbrace [184 2] :switch [179 2]}} (switch
+      ^{:go/pos {:case [180 2] :colon [180 21]}} (case [^{:go/apos {2 [180 18]} :go/pos {:op-pos [180 15]}} (!= ^{:go/pos {:dot [180 8] :name-pos [180 9]}} (.-inner ^{:go/pos {:name-pos [180 7]}} r) nil)]
+        ^{:go/pos {:tok-pos [181 11]}} (set! ^{:go/pos {:dot [181 4] :name-pos [181 5]}} (.-realm ^{:go/pos {:name-pos [181 3]}} j) ^{:go/pos {:dot [181 14] :name-pos [181 15]}} (.-realm ^{:go/pos {:name-pos [181 13]}} r)))
+      ^{:go/pos {:case [182 2] :colon [182 23]}} (case [^{:go/apos {2 [182 20]} :go/pos {:op-pos [182 17]}} (!= ^{:go/pos {:dot [182 8] :name-pos [182 9]}} (.-handler ^{:go/pos {:name-pos [182 7]}} r) nil)]
+        ^{:go/pos {:tok-pos [183 11]}} (set! ^{:go/pos {:dot [183 4] :name-pos [183 5]}} (.-realm ^{:go/pos {:name-pos [183 3]}} j) ^{:go/pos {:lparen [183 30] :rparen [183 44]}} (^{:go/pos {:name-pos [183 13]}} promFunctionRealm ^{:go/pos {:name-pos [183 31]}} ag ^{:go/pos {:dot [183 36] :name-pos [183 37]}} (.-handler ^{:go/pos {:name-pos [183 35]}} r)))))
+
+    ^{:go/pos {:name-pos [185 9]}} j))
+
+
+
+^{:go/pos {:doc [188 1] :func [189 1] :lbrace [189 95] :rbrace [191 1] :return [190 2]}} (go/func ^{:go/pos {:name-pos [189 6]}} NewPromiseResolveThenableJob "NewPromiseResolveThenableJob is §27.2.2.2's: the job and its realm, then's function realm.\n" ^{:tag ^{:go/pos {:name-pos [189 87]}} promJob :go/pos {:closing [189 85] :opening [189 34]}} [^{:tag ^{:go/pos {:star [189 38]}} (* ^{:go/pos {:name-pos [189 39]}} Agent) :go/pos {:name-pos [189 35]}} ag ^{:tag ^{:go/pos {:star [189 48]}} (* ^{:go/pos {:name-pos [189 49]}} Promise) :go/pos {:name-pos [189 46]}} p ^{:tag ^{:go/pos {:name-pos [189 67]}} Object :go/pos {:name-pos [189 58]}} thenable ^{:tag ^{:go/pos {:name-pos [189 80]}} Value :go/pos {:name-pos [189 75]}} then]
+  ^{:go/acolon {2 [190 21] 4 [190 41] 6 [190 79] 8 [190 92] 10 [190 108]} :go/apos {2 [190 17] 4 [190 36] 6 [190 72] 8 [190 84] 10 [190 104]} :go/pos {:lbrace [190 16] :rbrace [190 114]}} (lit ^{:go/pos {:name-pos [190 9]}} promJob :kind ^{:go/pos {:name-pos [190 23]}} jobThenable :realm ^{:go/pos {:lparen [190 60] :rparen [190 69]}} (^{:go/pos {:name-pos [190 43]}} promFunctionRealm ^{:go/pos {:name-pos [190 61]}} ag ^{:go/pos {:name-pos [190 65]}} then) :promise ^{:go/pos {:name-pos [190 81]}} p :thenable ^{:go/pos {:name-pos [190 94]}} thenable :then ^{:go/pos {:name-pos [190 110]}} then))
+
+
+
+
+
+^{:go/pos {:doc [193 1] :func [196 1] :lbrace [196 61] :rbrace [219 1]}} (go/func ^{:go/pos {:name-pos [196 6]}} promRunReaction "promRunReaction is a NewPromiseReactionJob's Job Abstract Closure (§27.2.2.1 step 1): the handler called with the argument\n(empty: the argument passed through, or thrown for a reject reaction), its completion given to the capability's resolve or\nreject (no capability: nothing); a throw of those functions left in the register, the job's abrupt completion.\n" ^{:go/pos {:closing [196 59] :opening [196 21]}} [^{:tag ^{:go/pos {:star [196 25]}} (* ^{:go/pos {:name-pos [196 26]}} Agent) :go/pos {:name-pos [196 22]}} ag ^{:tag ^{:go/pos {:star [196 35]}} (* ^{:go/pos {:name-pos [196 36]}} promReaction) :go/pos {:name-pos [196 33]}} r ^{:tag ^{:go/pos {:name-pos [196 54]}} Value :go/pos {:name-pos [196 50]}} arg]
+  ^{:go/pos {:if [197 2] :lbrace [197 20] :rbrace [200 2]}} (when ^{:go/apos {2 [197 16]} :go/pos {:op-pos [197 13]}} (!= ^{:go/pos {:dot [197 6] :name-pos [197 7]}} (.-inner ^{:go/pos {:name-pos [197 5]}} r) nil)
+    ^{:go/pos {:lparen [198 10] :rparen [198 18]}} (^{:go/pos {:dot [198 4] :name-pos [198 5]}} (.-inner ^{:go/pos {:name-pos [198 3]}} r) ^{:go/pos {:name-pos [198 11]}} ag ^{:go/pos {:name-pos [198 15]}} arg)
+    ^{:go/pos {:return [199 3]}} (return))
+
+  (let [^{:go/pos {:tok-pos [201 14]}} (values ^{:go/pos {:name-pos [201 2]}} res ^{:go/pos {:name-pos [201 7]}} abrupt) (values ^{:go/pos {:name-pos [201 17]}} arg ^{:go/pos {:dot [201 23] :name-pos [201 24]}} (.-rejects ^{:go/pos {:name-pos [201 22]}} r))]
+    ^{:go/pos {:if [202 2] :lbrace [202 22] :rbrace [207 2]}} (when ^{:go/apos {2 [202 18]} :go/pos {:op-pos [202 15]}} (!= ^{:go/pos {:dot [202 6] :name-pos [202 7]}} (.-handler ^{:go/pos {:name-pos [202 5]}} r) nil)
+      ^{:go/pos {:tok-pos [203 15]}} (set! (values ^{:go/pos {:name-pos [203 3]}} res ^{:go/pos {:name-pos [203 8]}} abrupt) ^{:go/apos {2 [203 65]}} (values ^{:go/pos {:lparen [203 21] :rparen [203 62]}} (^{:go/pos {:name-pos [203 17]}} Call ^{:go/pos {:name-pos [203 22]}} ag ^{:go/pos {:dot [203 27] :name-pos [203 28]}} (.-handler ^{:go/pos {:name-pos [203 26]}} r) ^{:go/pos {:lbrace [203 46] :rbrace [203 47]}} (lit ^{:go/pos {:name-pos [203 37]}} Undefined) ^{:go/pos {:lbrace [203 57] :rbrace [203 61]}} (lit ^{:go/pos {:lbrack [203 50]}} (slice ^{:go/pos {:name-pos [203 52]}} Value) ^{:go/pos {:name-pos [203 58]}} arg)) false))
+      ^{:go/pos {:if [204 3] :lbrace [204 15] :rbrace [206 3]}} (when ^{:go/pos {:dot [204 8] :name-pos [204 9]}} (.-threw ^{:go/pos {:name-pos [204 6]}} ag)
+        ^{:go/pos {:tok-pos [205 16]}} (set! (values ^{:go/pos {:name-pos [205 4]}} res ^{:go/pos {:name-pos [205 9]}} abrupt) ^{:go/apos {2 [205 30]}} (values ^{:go/pos {:dot [205 20] :lparen [205 26] :name-pos [205 21] :rparen [205 27]}} (.Catch ^{:go/pos {:name-pos [205 18]}} ag) true))))
+
+
+    ^{:go/pos {:if [208 2] :lbrace [208 18] :rbrace [213 2]}} (when ^{:go/apos {2 [208 14]} :go/pos {:op-pos [208 11]}} (== ^{:go/pos {:dot [208 6] :name-pos [208 7]}} (.-cap ^{:go/pos {:name-pos [208 5]}} r) nil)
+      ^{:go/pos {:if [209 3] :lbrace [209 13] :rbrace [211 3]}} (when ^{:go/pos {:name-pos [209 6]}} abrupt
+        ^{:go/apos {1 [210 10]} :go/pos {:lparen [210 9] :rparen [210 70]}} (^{:go/pos {:name-pos [210 4]}} fault "a promise reaction without a capability completed abruptly"))
+
+      ^{:go/pos {:return [212 3]}} (return))
+
+    ^{:go/pos {:if [214 2] :lbrace [214 12] :rbrace [217 2]}} (when ^{:go/pos {:name-pos [214 5]}} abrupt
+      ^{:go/pos {:lparen [215 7] :rparen [215 51]}} (^{:go/pos {:name-pos [215 3]}} Call ^{:go/pos {:name-pos [215 8]}} ag ^{:go/pos {:dot [215 17] :name-pos [215 18]}} (.-Reject ^{:go/pos {:dot [215 13] :name-pos [215 14]}} (.-cap ^{:go/pos {:name-pos [215 12]}} r)) ^{:go/pos {:lbrace [215 35] :rbrace [215 36]}} (lit ^{:go/pos {:name-pos [215 26]}} Undefined) ^{:go/pos {:lbrace [215 46] :rbrace [215 50]}} (lit ^{:go/pos {:lbrack [215 39]}} (slice ^{:go/pos {:name-pos [215 41]}} Value) ^{:go/pos {:name-pos [215 47]}} res))
+      ^{:go/pos {:return [216 3]}} (return))
+
+    ^{:go/pos {:lparen [218 6] :rparen [218 51]}} (^{:go/pos {:name-pos [218 2]}} Call ^{:go/pos {:name-pos [218 7]}} ag ^{:go/pos {:dot [218 16] :name-pos [218 17]}} (.-Resolve ^{:go/pos {:dot [218 12] :name-pos [218 13]}} (.-cap ^{:go/pos {:name-pos [218 11]}} r)) ^{:go/pos {:lbrace [218 35] :rbrace [218 36]}} (lit ^{:go/pos {:name-pos [218 26]}} Undefined) ^{:go/pos {:lbrace [218 46] :rbrace [218 50]}} (lit ^{:go/pos {:lbrack [218 39]}} (slice ^{:go/pos {:name-pos [218 41]}} Value) ^{:go/pos {:name-pos [218 47]}} res))))
+
+
+
+
+^{:go/pos {:doc [221 1] :func [223 1] :lbrace [223 74] :rbrace [230 1]}} (go/func ^{:go/pos {:name-pos [223 6]}} promRunThenable "promRunThenable is a NewPromiseResolveThenableJob's Job Abstract Closure (§27.2.2.2 step 1): new resolving functions of the\npromise (the job's realm's), then called on the thenable with them; its throw given to reject.\n" ^{:go/pos {:closing [223 72] :opening [223 21]}} [^{:tag ^{:go/pos {:star [223 25]}} (* ^{:go/pos {:name-pos [223 26]}} Agent) :go/pos {:name-pos [223 22]}} ag ^{:tag ^{:go/pos {:star [223 35]}} (* ^{:go/pos {:name-pos [223 36]}} Promise) :go/pos {:name-pos [223 33]}} p ^{:tag ^{:go/pos {:name-pos [223 54]}} Object :go/pos {:name-pos [223 45]}} thenable ^{:tag ^{:go/pos {:name-pos [223 67]}} Value :go/pos {:name-pos [223 62]}} then]
+  (let [^{:go/pos {:tok-pos [224 18]}} (values ^{:go/pos {:name-pos [224 2]}} resolve ^{:go/pos {:name-pos [224 11]}} reject) ^{:go/pos {:lparen [224 45] :rparen [224 51]}} (^{:go/pos {:name-pos [224 21]}} CreateResolvingFunctions ^{:go/pos {:name-pos [224 46]}} ag ^{:go/pos {:name-pos [224 50]}} p)]
+    ^{:go/pos {:lparen [225 6] :rparen [225 51]}} (^{:go/pos {:name-pos [225 2]}} Call ^{:go/pos {:name-pos [225 7]}} ag ^{:go/pos {:name-pos [225 11]}} then ^{:go/pos {:name-pos [225 17]}} thenable ^{:go/pos {:lbrace [225 34] :rbrace [225 50]}} (lit ^{:go/pos {:lbrack [225 27]}} (slice ^{:go/pos {:name-pos [225 29]}} Value) ^{:go/pos {:name-pos [225 35]}} resolve ^{:go/pos {:name-pos [225 44]}} reject))
+    ^{:go/pos {:if [226 2] :lbrace [226 14] :rbrace [229 2]}} (when ^{:go/pos {:dot [226 7] :name-pos [226 8]}} (.-threw ^{:go/pos {:name-pos [226 5]}} ag)
+      (let [^{:go/pos {:name-pos [227 3] :tok-pos [227 5]}} e ^{:go/pos {:dot [227 10] :lparen [227 16] :name-pos [227 11] :rparen [227 17]}} (.Catch ^{:go/pos {:name-pos [227 8]}} ag)]
+        ^{:go/pos {:lparen [228 7] :rparen [228 43]}} (^{:go/pos {:name-pos [228 3]}} Call ^{:go/pos {:name-pos [228 8]}} ag ^{:go/pos {:name-pos [228 12]}} reject ^{:go/pos {:lbrace [228 29] :rbrace [228 30]}} (lit ^{:go/pos {:name-pos [228 20]}} Undefined) ^{:go/pos {:lbrace [228 40] :rbrace [228 42]}} (lit ^{:go/pos {:lbrack [228 33]}} (slice ^{:go/pos {:name-pos [228 35]}} Value) ^{:go/pos {:name-pos [228 41]}} e))))))
+
+
+
+
+
+^{:go/pos {:doc [232 1] :func [234 1] :lbrace [234 66] :rbrace [264 1] :return [263 2]}} (go/func ^{:go/pos {:name-pos [234 6]}} NewPromiseCapability "NewPromiseCapability is §27.2.1.5's: C constructed with a GetCapabilitiesExecutor built-in of the running realm; a TypeError\nwhen C is not a constructor, the executor is called twice with values, or the functions it got are not callable.\n" ^{:tag ^{:go/pos {:star [234 47]}} (* ^{:go/pos {:name-pos [234 48]}} PromiseCapability) :go/pos {:closing [234 45] :opening [234 26]}} [^{:tag ^{:go/pos {:star [234 30]}} (* ^{:go/pos {:name-pos [234 31]}} Agent) :go/pos {:name-pos [234 27]}} ag ^{:tag ^{:go/pos {:name-pos [234 40]}} Value :go/pos {:name-pos [234 38]}} c]
+  (let [^{:go/pos {:tok-pos [235 11]}} (values ^{:go/pos {:name-pos [235 2]}} ctor ^{:go/pos {:name-pos [235 8]}} ok) ^{:go/pos {:dot [235 15] :lparen [235 16] :rparen [235 28]}} (assert ^{:go/pos {:name-pos [235 17]}} Constructor ^{:go/pos {:name-pos [235 14]}} c)]
+    ^{:go/pos {:if [236 2] :lbrace [236 30] :rbrace [239 2]}} (when ^{:go/pos {:op-pos [236 9]}} (or ^{:go/pos {:op-pos [236 5]}} (not ^{:go/pos {:name-pos [236 6]}} ok) ^{:go/pos {:op-pos [236 12]}} (not ^{:go/pos {:lparen [236 26] :rparen [236 28]}} (^{:go/pos {:name-pos [236 13]}} IsConstructor ^{:go/pos {:name-pos [236 27]}} c)))
+      ^{:go/pos {:dot [237 5] :lparen [237 11] :name-pos [237 6] :rparen [237 66]}} (.Throw ^{:go/pos {:name-pos [237 3]}} ag ^{:go/pos {:name-pos [237 12]}} TypeError ^{:go/apos {2 [237 43]} :go/pos {:op-pos [237 42]}} (+ ^{:go/pos {:lparen [237 35] :rparen [237 41]}} (^{:go/pos {:name-pos [237 23]}} ToStringSafe ^{:go/pos {:name-pos [237 36]}} ag ^{:go/pos {:name-pos [237 40]}} c) " is not a constructor"))
+      ^{:go/apos {1 [238 10]} :go/pos {:return [238 3]}} (return nil))
+
+    (let [^{:go/pos {:tok-pos [240 2]}} (values ^{:tag ^{:go/pos {:name-pos [240 22]}} Value :go/pos {:name-pos [240 6]}} resolve ^{:tag ^{:go/pos {:name-pos [240 22]}} Value :go/pos {:name-pos [240 15]}} reject) (values ^{:go/pos {:lbrace [240 39] :rbrace [240 40]}} (lit ^{:go/pos {:name-pos [240 30]}} Undefined) ^{:go/pos {:lbrace [240 52] :rbrace [240 53]}} (lit ^{:go/pos {:name-pos [240 43]}} Undefined))
+        ^{:go/pos {:name-pos [241 2] :tok-pos [241 11]}} executor ^{:go/apos {4 [250 5] 6 [250 21] 7 [250 26]} :go/pos {:lparen [241 35] :rparen [250 31]}} (^{:go/pos {:name-pos [241 14]}} CreateBuiltinFunction ^{:go/pos {:name-pos [241 36]}} ag ^{:go/pos {:dot [241 42] :name-pos [241 43]}} (.-Realm ^{:go/pos {:name-pos [241 40]}} ag) ^{:go/pos {:func [241 50] :lbrace [241 105] :rbrace [250 2] :return [249 3]}} (fn ^{:tag ^{:go/pos {:name-pos [241 99]}} Value :go/pos {:closing [241 97] :opening [241 54]}} [^{:tag ^{:go/pos {:star [241 58]}} (* ^{:go/pos {:name-pos [241 59]}} Agent) :go/pos {:name-pos [241 55]}} ag ^{:tag ^{:go/pos {:name-pos [241 68]}} Value :go/pos {:name-pos [241 66]}} _ ^{:tag ^{:go/pos {:lbrack [241 80]}} (slice ^{:go/pos {:name-pos [241 82]}} Value) :go/pos {:name-pos [241 75]}} args ^{:tag ^{:go/pos {:name-pos [241 91]}} Object :go/pos {:name-pos [241 89]}} _]
+            ^{:go/pos {:if [242 3] :lbrace [242 39] :rbrace [244 3]}} (when ^{:go/pos {:op-pos [242 22]}} (!= ^{:go/pos {:lparen [242 12] :rparen [242 20]}} (^{:go/pos {:name-pos [242 6]}} TypeOf ^{:go/pos {:name-pos [242 13]}} resolve) ^{:go/pos {:name-pos [242 25]}} TypeUndefined)
+              ^{:go/pos {:return [243 4]}} (return ^{:go/apos {3 [243 31]} :go/pos {:dot [243 13] :lparen [243 19] :name-pos [243 14] :rparen [243 98]}} (.Throw ^{:go/pos {:name-pos [243 11]}} ag ^{:go/pos {:name-pos [243 20]}} TypeError "Promise executor has already been invoked with a resolve function")))
+
+            ^{:go/pos {:if [245 3] :lbrace [245 38] :rbrace [247 3]}} (when ^{:go/pos {:op-pos [245 21]}} (!= ^{:go/pos {:lparen [245 12] :rparen [245 19]}} (^{:go/pos {:name-pos [245 6]}} TypeOf ^{:go/pos {:name-pos [245 13]}} reject) ^{:go/pos {:name-pos [245 24]}} TypeUndefined)
+              ^{:go/pos {:return [246 4]}} (return ^{:go/apos {3 [246 31]} :go/pos {:dot [246 13] :lparen [246 19] :name-pos [246 14] :rparen [246 97]}} (.Throw ^{:go/pos {:name-pos [246 11]}} ag ^{:go/pos {:name-pos [246 20]}} TypeError "Promise executor has already been invoked with a reject function")))
+
+            ^{:go/pos {:tok-pos [248 19]}} (set! (values ^{:go/pos {:name-pos [248 3]}} resolve ^{:go/pos {:name-pos [248 12]}} reject) (values ^{:go/apos {2 [248 31]} :go/pos {:lparen [248 24] :rparen [248 32]}} (^{:go/pos {:name-pos [248 21]}} Arg ^{:go/pos {:name-pos [248 25]}} args 0) ^{:go/apos {2 [248 45]} :go/pos {:lparen [248 38] :rparen [248 46]}} (^{:go/pos {:name-pos [248 35]}} Arg ^{:go/pos {:name-pos [248 39]}} args 1)))
+            ^{:go/pos {:lbrace [249 19] :rbrace [249 20]}} (lit ^{:go/pos {:name-pos [249 10]}} Undefined))
+          2 ^{:go/pos {:name-pos [250 8]}} EmptyString nil false)
+        ^{:go/pos {:name-pos [251 2] :tok-pos [251 4]}} p ^{:go/apos {4 [251 46]} :go/pos {:lparen [251 16] :rparen [251 49]}} (^{:go/pos {:name-pos [251 7]}} Construct ^{:go/pos {:name-pos [251 17]}} ag ^{:go/pos {:name-pos [251 21]}} ctor ^{:go/pos {:lbrace [251 34] :rbrace [251 43]}} (lit ^{:go/pos {:lbrack [251 27]}} (slice ^{:go/pos {:name-pos [251 29]}} Value) ^{:go/pos {:name-pos [251 35]}} executor) nil)]
+      ^{:go/pos {:if [252 2] :lbrace [252 14] :rbrace [254 2]}} (when ^{:go/pos {:dot [252 7] :name-pos [252 8]}} (.-threw ^{:go/pos {:name-pos [252 5]}} ag)
+        ^{:go/apos {1 [253 10]} :go/pos {:return [253 3]}} (return nil))
+
+      ^{:go/pos {:if [255 2] :lbrace [255 26] :rbrace [258 2]}} (when ^{:go/pos {:op-pos [255 5]}} (not ^{:go/pos {:lparen [255 16] :rparen [255 24]}} (^{:go/pos {:name-pos [255 6]}} IsCallable ^{:go/pos {:name-pos [255 17]}} resolve))
+        ^{:go/apos {3 [256 23]} :go/pos {:dot [256 5] :lparen [256 11] :name-pos [256 6] :rparen [256 65]}} (.Throw ^{:go/pos {:name-pos [256 3]}} ag ^{:go/pos {:name-pos [256 12]}} TypeError "Promise resolve function is not callable")
+        ^{:go/apos {1 [257 10]} :go/pos {:return [257 3]}} (return nil))
+
+      ^{:go/pos {:if [259 2] :lbrace [259 25] :rbrace [262 2]}} (when ^{:go/pos {:op-pos [259 5]}} (not ^{:go/pos {:lparen [259 16] :rparen [259 23]}} (^{:go/pos {:name-pos [259 6]}} IsCallable ^{:go/pos {:name-pos [259 17]}} reject))
+        ^{:go/apos {3 [260 23]} :go/pos {:dot [260 5] :lparen [260 11] :name-pos [260 6] :rparen [260 64]}} (.Throw ^{:go/pos {:name-pos [260 3]}} ag ^{:go/pos {:name-pos [260 12]}} TypeError "Promise reject function is not callable")
+        ^{:go/apos {1 [261 10]} :go/pos {:return [261 3]}} (return nil))
+
+      ^{:go/pos {:op-pos [263 9]}} (addr ^{:go/acolon {2 [263 35] 4 [263 47] 6 [263 64]} :go/apos {2 [263 28] 4 [263 40] 6 [263 58]} :go/pos {:lbrace [263 27] :rbrace [263 72]}} (lit ^{:go/pos {:name-pos [263 10]}} PromiseCapability :Promise ^{:go/pos {:name-pos [263 37]}} p :Resolve ^{:go/pos {:name-pos [263 49]}} resolve :Reject ^{:go/pos {:name-pos [263 66]}} reject)))))
+
+
+
+
+^{:go/pos {:doc [266 1] :func [268 1] :lbrace [268 68] :rbrace [282 1]}} (go/func ^{:go/pos {:name-pos [268 6]}} promAddReactions "promAddReactions is PerformPromiseThen's steps 7-10 (§27.2.5.4.1): the reactions kept while the promise is pending, else\nthe one its state names queued (a rejected promise not yet handled told to the tracker); the promise handled.\n" ^{:go/pos {:closing [268 66] :opening [268 22]}} [^{:tag ^{:go/pos {:star [268 26]}} (* ^{:go/pos {:name-pos [268 27]}} Agent) :go/pos {:name-pos [268 23]}} ag ^{:tag ^{:go/pos {:star [268 36]}} (* ^{:go/pos {:name-pos [268 37]}} Promise) :go/pos {:name-pos [268 34]}} p ^{:tag ^{:go/pos {:star [268 53]}} (* ^{:go/pos {:name-pos [268 54]}} promReaction) :go/pos {:name-pos [268 46]}} fr ^{:tag ^{:go/pos {:star [268 53]}} (* ^{:go/pos {:name-pos [268 54]}} promReaction) :go/pos {:name-pos [268 50]}} rr]
+  ^{:go/pos {:lbrace [269 17] :rbrace [280 2] :switch [269 2]}} (switch ^{:go/pos {:dot [269 10] :name-pos [269 11]}} (.-state ^{:go/pos {:name-pos [269 9]}} p)
+    ^{:go/pos {:case [270 2] :colon [270 18]}} (case [^{:go/pos {:name-pos [270 7]}} promPending]
+      ^{:go/pos {:tok-pos [271 13]}} (set! ^{:go/pos {:dot [271 4] :name-pos [271 5]}} (.-fulfill ^{:go/pos {:name-pos [271 3]}} p) ^{:go/pos {:lparen [271 21] :rparen [271 35]}} (^{:go/pos {:name-pos [271 15]}} append ^{:go/pos {:dot [271 23] :name-pos [271 24]}} (.-fulfill ^{:go/pos {:name-pos [271 22]}} p) ^{:go/pos {:name-pos [271 33]}} fr))
+      ^{:go/pos {:tok-pos [272 12]}} (set! ^{:go/pos {:dot [272 4] :name-pos [272 5]}} (.-reject ^{:go/pos {:name-pos [272 3]}} p) ^{:go/pos {:lparen [272 20] :rparen [272 33]}} (^{:go/pos {:name-pos [272 14]}} append ^{:go/pos {:dot [272 22] :name-pos [272 23]}} (.-reject ^{:go/pos {:name-pos [272 21]}} p) ^{:go/pos {:name-pos [272 31]}} rr)))
+    ^{:go/pos {:case [273 2] :colon [273 20]}} (case [^{:go/pos {:name-pos [273 7]}} promFulfilled]
+      ^{:go/pos {:lparen [274 24] :rparen [274 68]}} (^{:go/pos {:name-pos [274 3]}} HostEnqueuePromiseJob ^{:go/pos {:name-pos [274 25]}} ag ^{:go/pos {:lparen [274 50] :rparen [274 67]}} (^{:go/pos {:name-pos [274 29]}} NewPromiseReactionJob ^{:go/pos {:name-pos [274 51]}} ag ^{:go/pos {:name-pos [274 55]}} fr ^{:go/pos {:dot [274 60] :name-pos [274 61]}} (.-result ^{:go/pos {:name-pos [274 59]}} p))))
+    ^{:go/pos {:case [275 2] :colon [275 9]}} (default
+      ^{:go/pos {:if [276 3] :lbrace [276 17] :rbrace [278 3]}} (when ^{:go/pos {:op-pos [276 6]}} (not ^{:go/pos {:dot [276 8] :name-pos [276 9]}} (.-handled ^{:go/pos {:name-pos [276 7]}} p))
+        ^{:go/apos {3 [277 39]} :go/pos {:lparen [277 31] :rparen [277 47]}} (^{:go/pos {:name-pos [277 4]}} HostPromiseRejectionTracker ^{:go/pos {:name-pos [277 32]}} ag ^{:go/pos {:name-pos [277 36]}} p "handle"))
+
+      ^{:go/pos {:lparen [279 24] :rparen [279 68]}} (^{:go/pos {:name-pos [279 3]}} HostEnqueuePromiseJob ^{:go/pos {:name-pos [279 25]}} ag ^{:go/pos {:lparen [279 50] :rparen [279 67]}} (^{:go/pos {:name-pos [279 29]}} NewPromiseReactionJob ^{:go/pos {:name-pos [279 51]}} ag ^{:go/pos {:name-pos [279 55]}} rr ^{:go/pos {:dot [279 60] :name-pos [279 61]}} (.-result ^{:go/pos {:name-pos [279 59]}} p)))))
+
+  ^{:go/apos {2 [281 14]} :go/pos {:tok-pos [281 12]}} (set! ^{:go/pos {:dot [281 3] :name-pos [281 4]}} (.-handled ^{:go/pos {:name-pos [281 2]}} p) true))
+
+
+
+^{:go/pos {:doc [284 1] :func [285 1] :lbrace [285 109] :rbrace [299 1] :return [298 2]}} (go/func ^{:go/pos {:name-pos [285 6]}} PerformPromiseThen "PerformPromiseThen is §27.2.5.4.1's (cap nil: no result capability, undefined returned).\n" ^{:tag ^{:go/pos {:name-pos [285 103]}} Value :go/pos {:closing [285 101] :opening [285 24]}} [^{:tag ^{:go/pos {:star [285 28]}} (* ^{:go/pos {:name-pos [285 29]}} Agent) :go/pos {:name-pos [285 25]}} ag ^{:tag ^{:go/pos {:star [285 38]}} (* ^{:go/pos {:name-pos [285 39]}} Promise) :go/pos {:name-pos [285 36]}} p ^{:tag ^{:go/pos {:name-pos [285 72]}} Value :go/pos {:name-pos [285 48]}} onFulfilled ^{:tag ^{:go/pos {:name-pos [285 72]}} Value :go/pos {:name-pos [285 61]}} onRejected ^{:tag ^{:go/pos {:star [285 83]}} (* ^{:go/pos {:name-pos [285 84]}} PromiseCapability) :go/pos {:name-pos [285 79]}} cap]
+  (let [^{:go/pos {:name-pos [286 2] :tok-pos [286 5]}} fr ^{:go/pos {:op-pos [286 8]}} (addr ^{:go/acolon {2 [286 25]} :go/apos {2 [286 22]} :go/pos {:lbrace [286 21] :rbrace [286 30]}} (lit ^{:go/pos {:name-pos [286 9]}} promReaction :cap ^{:go/pos {:name-pos [286 27]}} cap))]
+    ^{:go/pos {:if [287 2] :lbrace [287 29] :rbrace [289 2]}} (when ^{:go/pos {:lparen [287 15] :rparen [287 27]}} (^{:go/pos {:name-pos [287 5]}} IsCallable ^{:go/pos {:name-pos [287 16]}} onFulfilled)
+      ^{:go/pos {:tok-pos [288 14]}} (set! ^{:go/pos {:dot [288 5] :name-pos [288 6]}} (.-handler ^{:go/pos {:name-pos [288 3]}} fr) ^{:go/pos {:name-pos [288 16]}} onFulfilled))
+
+    (let [^{:go/pos {:name-pos [290 2] :tok-pos [290 5]}} rr ^{:go/pos {:op-pos [290 8]}} (addr ^{:go/acolon {2 [290 25] 4 [290 39]} :go/apos {2 [290 22] 4 [290 32] 5 [290 41]} :go/pos {:lbrace [290 21] :rbrace [290 45]}} (lit ^{:go/pos {:name-pos [290 9]}} promReaction :cap ^{:go/pos {:name-pos [290 27]}} cap :rejects true))]
+      ^{:go/pos {:if [291 2] :lbrace [291 28] :rbrace [293 2]}} (when ^{:go/pos {:lparen [291 15] :rparen [291 26]}} (^{:go/pos {:name-pos [291 5]}} IsCallable ^{:go/pos {:name-pos [291 16]}} onRejected)
+        ^{:go/pos {:tok-pos [292 14]}} (set! ^{:go/pos {:dot [292 5] :name-pos [292 6]}} (.-handler ^{:go/pos {:name-pos [292 3]}} rr) ^{:go/pos {:name-pos [292 16]}} onRejected))
+
+      ^{:go/pos {:lparen [294 18] :rparen [294 32]}} (^{:go/pos {:name-pos [294 2]}} promAddReactions ^{:go/pos {:name-pos [294 19]}} ag ^{:go/pos {:name-pos [294 23]}} p ^{:go/pos {:name-pos [294 26]}} fr ^{:go/pos {:name-pos [294 30]}} rr)
+      ^{:go/pos {:if [295 2] :lbrace [295 16] :rbrace [297 2]}} (when ^{:go/apos {2 [295 12]} :go/pos {:op-pos [295 9]}} (== ^{:go/pos {:name-pos [295 5]}} cap nil)
+        ^{:go/pos {:return [296 3]}} (return ^{:go/pos {:lbrace [296 19] :rbrace [296 20]}} (lit ^{:go/pos {:name-pos [296 10]}} Undefined)))
+
+      ^{:go/pos {:dot [298 12] :name-pos [298 13]}} (.-Promise ^{:go/pos {:name-pos [298 9]}} cap))))
+
+
+
+
+^{:go/pos {:doc [301 1] :func [303 1] :lbrace [303 57] :rbrace [322 1] :return [321 2]}} (go/func ^{:go/pos {:name-pos [303 6]}} PromiseResolve "PromiseResolve is §27.2.4.7.1's: x itself when it is a promise whose \"constructor\" is C, else a new promise of C resolved\nwith x.\n" ^{:tag ^{:go/pos {:name-pos [303 51]}} Value :go/pos {:closing [303 49] :opening [303 20]}} [^{:tag ^{:go/pos {:star [303 24]}} (* ^{:go/pos {:name-pos [303 25]}} Agent) :go/pos {:name-pos [303 21]}} ag ^{:tag ^{:go/pos {:name-pos [303 34]}} Object :go/pos {:name-pos [303 32]}} c ^{:tag ^{:go/pos {:name-pos [303 44]}} Value :go/pos {:name-pos [303 42]}} x]
+  ^{:go/pos {:if [304 2] :lbrace [304 31] :rbrace [312 2]}} (when [^{:go/pos {:tok-pos [304 11]}} (values ^{:go/pos {:name-pos [304 5]}} p ^{:go/pos {:name-pos [304 8]}} ok) ^{:go/pos {:dot [304 15] :lparen [304 16] :rparen [304 25]}} (assert ^{:go/pos {:star [304 17]}} (* ^{:go/pos {:name-pos [304 18]}} Promise) ^{:go/pos {:name-pos [304 14]}} x)] ^{:go/pos {:name-pos [304 28]}} ok
+    (let [^{:go/pos {:name-pos [305 3] :tok-pos [305 6]}} xc ^{:go/pos {:lparen [305 12] :rparen [305 40]}} (^{:go/pos {:name-pos [305 9]}} Get ^{:go/pos {:name-pos [305 13]}} ag ^{:go/pos {:name-pos [305 17]}} p ^{:go/apos {1 [305 26]} :go/pos {:lparen [305 25] :rparen [305 39]}} (^{:go/pos {:name-pos [305 20]}} KeyOf "constructor"))]
+      ^{:go/pos {:if [306 3] :lbrace [306 15] :rbrace [308 3]}} (when ^{:go/pos {:dot [306 8] :name-pos [306 9]}} (.-threw ^{:go/pos {:name-pos [306 6]}} ag)
+        ^{:go/apos {1 [307 11]} :go/pos {:return [307 4]}} (return nil))
+
+      ^{:go/pos {:if [309 3] :lbrace [309 23] :rbrace [311 3]}} (when ^{:go/pos {:lparen [309 15] :rparen [309 21]}} (^{:go/pos {:name-pos [309 6]}} SameValue ^{:go/pos {:name-pos [309 16]}} xc ^{:go/pos {:name-pos [309 20]}} c)
+        ^{:go/pos {:return [310 4]}} (return ^{:go/pos {:name-pos [310 11]}} p))))
+
+
+  (let [^{:go/pos {:name-pos [313 2] :tok-pos [313 5]}} pc ^{:go/pos {:lparen [313 28] :rparen [313 34]}} (^{:go/pos {:name-pos [313 8]}} NewPromiseCapability ^{:go/pos {:name-pos [313 29]}} ag ^{:go/pos {:name-pos [313 33]}} c)]
+    ^{:go/pos {:if [314 2] :lbrace [314 14] :rbrace [316 2]}} (when ^{:go/pos {:dot [314 7] :name-pos [314 8]}} (.-threw ^{:go/pos {:name-pos [314 5]}} ag)
+      ^{:go/apos {1 [315 10]} :go/pos {:return [315 3]}} (return nil))
+
+    ^{:go/pos {:lparen [317 6] :rparen [317 46]}} (^{:go/pos {:name-pos [317 2]}} Call ^{:go/pos {:name-pos [317 7]}} ag ^{:go/pos {:dot [317 13] :name-pos [317 14]}} (.-Resolve ^{:go/pos {:name-pos [317 11]}} pc) ^{:go/pos {:lbrace [317 32] :rbrace [317 33]}} (lit ^{:go/pos {:name-pos [317 23]}} Undefined) ^{:go/pos {:lbrace [317 43] :rbrace [317 45]}} (lit ^{:go/pos {:lbrack [317 36]}} (slice ^{:go/pos {:name-pos [317 38]}} Value) ^{:go/pos {:name-pos [317 44]}} x))
+    ^{:go/pos {:if [318 2] :lbrace [318 14] :rbrace [320 2]}} (when ^{:go/pos {:dot [318 7] :name-pos [318 8]}} (.-threw ^{:go/pos {:name-pos [318 5]}} ag)
+      ^{:go/apos {1 [319 10]} :go/pos {:return [319 3]}} (return nil))
+
+    ^{:go/pos {:dot [321 11] :name-pos [321 12]}} (.-Promise ^{:go/pos {:name-pos [321 9]}} pc)))
+
+
+
+
+^{:go/pos {:doc [324 1] :func [326 1] :lbrace [326 63] :rbrace [333 1] :return [332 2]}} (go/func ^{:go/pos {:name-pos [326 6]}} promRejectAbrupt "promRejectAbrupt is IfAbruptRejectPromise's abrupt branch (§27.2.1.1.1): the thrown value given to the capability's reject,\nits promise returned (reject's own throw propagated).\n" ^{:tag ^{:go/pos {:name-pos [326 57]}} Value :go/pos {:closing [326 55] :opening [326 22]}} [^{:tag ^{:go/pos {:star [326 26]}} (* ^{:go/pos {:name-pos [326 27]}} Agent) :go/pos {:name-pos [326 23]}} ag ^{:tag ^{:go/pos {:star [326 37]}} (* ^{:go/pos {:name-pos [326 38]}} PromiseCapability) :go/pos {:name-pos [326 34]}} pc]
+  (let [^{:go/pos {:name-pos [327 2] :tok-pos [327 4]}} e ^{:go/pos {:dot [327 9] :lparen [327 15] :name-pos [327 10] :rparen [327 16]}} (.Catch ^{:go/pos {:name-pos [327 7]}} ag)]
+    ^{:go/pos {:lparen [328 6] :rparen [328 45]}} (^{:go/pos {:name-pos [328 2]}} Call ^{:go/pos {:name-pos [328 7]}} ag ^{:go/pos {:dot [328 13] :name-pos [328 14]}} (.-Reject ^{:go/pos {:name-pos [328 11]}} pc) ^{:go/pos {:lbrace [328 31] :rbrace [328 32]}} (lit ^{:go/pos {:name-pos [328 22]}} Undefined) ^{:go/pos {:lbrace [328 42] :rbrace [328 44]}} (lit ^{:go/pos {:lbrack [328 35]}} (slice ^{:go/pos {:name-pos [328 37]}} Value) ^{:go/pos {:name-pos [328 43]}} e))
+    ^{:go/pos {:if [329 2] :lbrace [329 14] :rbrace [331 2]}} (when ^{:go/pos {:dot [329 7] :name-pos [329 8]}} (.-threw ^{:go/pos {:name-pos [329 5]}} ag)
+      ^{:go/apos {1 [330 10]} :go/pos {:return [330 3]}} (return nil))
+
+    ^{:go/pos {:dot [332 11] :name-pos [332 12]}} (.-Promise ^{:go/pos {:name-pos [332 9]}} pc)))
+
+
+
+^{:go/pos {:doc [335 1] :func [336 1] :lbrace [336 71] :rbrace [342 1] :return [341 2]}} (go/func ^{:go/pos {:name-pos [336 6]}} promInvoke "promInvoke is Invoke (§7.3.21) of a method by name.\n" ^{:tag ^{:go/pos {:name-pos [336 65]}} Value :go/pos {:closing [336 63] :opening [336 16]}} [^{:tag ^{:go/pos {:star [336 20]}} (* ^{:go/pos {:name-pos [336 21]}} Agent) :go/pos {:name-pos [336 17]}} ag ^{:tag ^{:go/pos {:name-pos [336 30]}} Value :go/pos {:name-pos [336 28]}} v ^{:tag ^{:go/pos {:name-pos [336 42]}} string :go/pos {:name-pos [336 37]}} name & ^{:tag ^{:go/pos {:ellipsis [336 55]}} (slice ^{:go/pos {:name-pos [336 58]}} Value) :go/pos {:name-pos [336 50]}} args]
+  (let [^{:go/pos {:name-pos [337 2] :tok-pos [337 4]}} f ^{:go/pos {:lparen [337 11] :rparen [337 30]}} (^{:go/pos {:name-pos [337 7]}} GetV ^{:go/pos {:name-pos [337 12]}} ag ^{:go/pos {:name-pos [337 16]}} v ^{:go/pos {:lparen [337 24] :rparen [337 29]}} (^{:go/pos {:name-pos [337 19]}} KeyOf ^{:go/pos {:name-pos [337 25]}} name))]
+    ^{:go/pos {:if [338 2] :lbrace [338 14] :rbrace [340 2]}} (when ^{:go/pos {:dot [338 7] :name-pos [338 8]}} (.-threw ^{:go/pos {:name-pos [338 5]}} ag)
+      ^{:go/apos {1 [339 10]} :go/pos {:return [339 3]}} (return nil))
+
+    ^{:go/pos {:lparen [341 13] :rparen [341 28]}} (^{:go/pos {:name-pos [341 9]}} Call ^{:go/pos {:name-pos [341 14]}} ag ^{:go/pos {:name-pos [341 18]}} f ^{:go/pos {:name-pos [341 21]}} v ^{:go/pos {:name-pos [341 24]}} args)))

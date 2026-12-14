@@ -1,0 +1,165 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/core/DiscoveryIssueCollector.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.core)
+
+(import '(java.util ArrayList List Locale)
+        '(java.util.function Function Supplier)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.util UnrecoverableExceptions)
+        '(org.junit.platform.engine ConfigurationParameters
+                                    DiscoveryIssue
+                                    DiscoveryIssue$Severity
+                                    DiscoverySelector
+                                    SelectorResolutionResult
+                                    SelectorResolutionResult$Status
+                                    TestSource
+                                    UniqueId)
+        '(org.junit.platform.engine.discovery ClassSelector
+                                              ClasspathResourceSelector
+                                              DirectorySelector
+                                              FileSelector
+                                              MethodSelector
+                                              PackageSelector
+                                              UniqueIdSelector
+                                              UriSelector)
+        '(org.junit.platform.engine.support.descriptor
+           ClassSource
+           ClasspathResourceSource
+           DirectorySource
+           FilePosition
+           FileSource
+           MethodSource
+           PackageSource
+           UriSource)
+        '(org.junit.platform.launcher LauncherConstants LauncherDiscoveryListener))
+
+(defclass DiscoveryIssueCollector
+  :implements [LauncherDiscoveryListener]
+
+  (field ^:private ^:static ^:final ^Logger logger
+    (LoggerFactory/getLogger DiscoveryIssueCollector))
+
+  (field ^:final ^{:tag (List DiscoveryIssue)} issues (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^ConfigurationParameters configurationParameters)
+
+  (constructor [this ^ConfigurationParameters configurationParameters]
+    (set! (.-configurationParameters this) configurationParameters))
+
+  (method ^:public engineDiscoveryStarted ^void [this ^UniqueId engineId]
+    (.clear (.-issues this)))
+
+  (method ^:public selectorProcessed ^void [this ^UniqueId engineId ^DiscoverySelector selector
+                                            ^SelectorResolutionResult result]
+    (cond
+      (identical? (.getStatus result) SelectorResolutionResult$Status/FAILED)
+        (.add (.-issues this)
+              (.build (.source (.cause (DiscoveryIssue/builder
+                                         DiscoveryIssue$Severity/ERROR
+                                         (java-str selector " resolution failed"))
+                                       (.getThrowable result))
+                               (DiscoveryIssueCollector/toSource selector))))
+      (and (identical? (.getStatus result) SelectorResolutionResult$Status/UNRESOLVED)
+           (instance? UniqueIdSelector selector))
+        (let [uniqueId (.getUniqueId (cast UniqueIdSelector selector))]
+          (when (.hasPrefix uniqueId engineId)
+            (.add (.-issues this)
+                  (DiscoveryIssue/create DiscoveryIssue$Severity/ERROR
+                                         (java-str selector " could not be resolved")))))))
+
+  (method ^:private ^:static toSource ^TestSource [^DiscoverySelector selector]
+    (cond
+      (instance? ClassSelector selector)
+        (ClassSource/from (.getClassName (cast ClassSelector selector)))
+      (instance? MethodSelector selector)
+        (let [methodSelector (cast MethodSelector selector)]
+          (MethodSource/from (.getClassName methodSelector)
+                             (.getMethodName methodSelector)
+                             (.getParameterTypeNames methodSelector)))
+      (instance? ClasspathResourceSelector selector)
+        (let [resourceSelector (cast ClasspathResourceSelector selector)
+              resourceName (.getClasspathResourceName resourceSelector)]
+          (cast TestSource
+                (.orElseGet (.map
+                              (.map
+                                (.getPosition resourceSelector)
+                                (method-ref
+                                  Function
+                                  ^FilePosition [org.junit.platform.engine.discovery.FilePosition]
+                                  DiscoveryIssueCollector/convert))
+                              (lambda Function ^ClasspathResourceSource [^FilePosition position]
+                                (ClasspathResourceSource/from resourceName position)))
+                            (lambda Supplier ^ClasspathResourceSource []
+                              (ClasspathResourceSource/from resourceName)))))
+      (instance? PackageSelector selector)
+        (PackageSource/from (.getPackageName (cast PackageSelector selector)))
+      :else
+        (do
+          (try
+            (when (instance? FileSelector selector)
+              (let [fileSelector (cast FileSelector selector)]
+                (return (cast
+                          TestSource
+                          (.orElseGet
+                            (.map
+                              (.map
+                                (.getPosition fileSelector)
+                                (method-ref
+                                  Function
+                                  ^FilePosition [org.junit.platform.engine.discovery.FilePosition]
+                                  DiscoveryIssueCollector/convert))
+                              (lambda Function ^FileSource [^FilePosition position]
+                                (FileSource/from (.getFile fileSelector) position)))
+                            (lambda Supplier ^FileSource []
+                              (FileSource/from (.getFile fileSelector))))))))
+            (when (instance? DirectorySelector selector)
+              (return (DirectorySource/from (.getDirectory (cast DirectorySelector selector)))))
+            (when (instance? UriSelector selector)
+              (return (UriSource/from (.getUri (cast UriSelector selector)))))
+            (catch Exception ex
+              (UnrecoverableExceptions/rethrowIfUnrecoverable ex)
+              (.warn logger
+                     ex
+                     (lambda Supplier ^String []
+                       (String/format "Failed to convert DiscoverySelector [%s] into TestSource"
+                                      (new Object/1 [selector]))))))
+          nil)))
+
+  (method ^:private ^:static convert ^FilePosition [^org.junit.platform.engine.discovery.FilePosition position]
+    (cast FilePosition
+          (.orElseGet (.map (.getColumn position)
+                            (lambda Function ^FilePosition [^Integer column]
+                              (FilePosition/from (.getLine position) column)))
+                      (lambda Supplier ^FilePosition [] (FilePosition/from (.getLine position))))))
+
+  (method ^:public issueEncountered ^void [this ^UniqueId engineId ^DiscoveryIssue issue]
+    (.add (.-issues this) issue))
+
+  (method toNotifier ^DiscoveryIssueNotifier [this]
+    (if (.isEmpty (.-issues this))
+        DiscoveryIssueNotifier/NO_ISSUES
+        (DiscoveryIssueNotifier/from (.getCriticalSeverity this) (.-issues this))))
+
+  (method ^:private getCriticalSeverity ^DiscoveryIssue$Severity [this]
+    (let [defaultValue DiscoveryIssue$Severity/ERROR]
+      (cast
+        DiscoveryIssue$Severity
+        (.orElse
+          (.get
+            (.-configurationParameters this)
+            LauncherConstants/CRITICAL_DISCOVERY_ISSUE_SEVERITY_PROPERTY_NAME
+            (lambda Function ^DiscoveryIssue$Severity [^String value]
+              (try
+                (DiscoveryIssue$Severity/valueOf (.toUpperCase value Locale/ROOT))
+                (catch Exception e
+                  (.warn
+                    logger
+                    (lambda Supplier ^String []
+                      (String/format
+                        "Invalid DiscoveryIssue.Severity '%s' set via the '%s' configuration parameter. Falling back to the %s default value."
+                        (new Object/1
+                             [value
+                              LauncherConstants/CRITICAL_DISCOVERY_ISSUE_SEVERITY_PROPERTY_NAME
+                              defaultValue]))))
+                  defaultValue))))
+          defaultValue)))))

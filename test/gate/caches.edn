@@ -1,0 +1,180 @@
+;; The caches and scratch areas the gate's prune knows (GD4: doc/GATE-DIET-SURVEY.md §3, GDS17 (a), GDS18 (a), "As built: GD4"),
+;; read by bin/lib/gate-run.bash's caches_rows (bin/gate --prune [--dry-run] [--cheap] [--worktrees]; the cheap rows at every gate's
+;; start and before a step at most every 5 minutes; every row at the end of every --full, --nightly and --weekly). In no key: it
+;; decides what is removed, never what a step sees (a cache a step needs is rebuilt by its tool, keyed as before).
+;;
+;; One entry a line (caches_rows reads the lines; test/gate/caches-test.bash reads the file with the Clojure reader too, and holds
+;; every .tmp name a bin/ script writes to a row): {:path P :where W :owner O :rule R ...}
+;;   :path    under the checkout (".tmp/NAME", a glob in its last part), or "{gocache}" (Go's build cache, go env GOCACHE)
+;;   :where   :checkout (this checkout's: each worktree prunes its own), :main (the main checkout's, shared by the worktrees),
+;;            :home (under HOME)
+;;   :rule    [:size GIB :lru] | [:age DAYS] | [:age DAYS :atime] | [:key-gen N] | [:count N] | [:age-self DAYS] | :builtin | :keep
+;;            | :list
+;;            (bin/lib/gate-run.bash's header of caches_prune says what each removes)
+;;   :free-gib F :min-gib M :idle-only true  (a [:size G :lru] row) the cap relative to the free disk, min(G, size + free - F), at
+;;            least M; nothing removed while a Go build runs (bin/lib/gate-run.bash's header of caches_rows)
+;;   :entries N :lock NAME  (a [:size G :lru] row, queue 485) its units the paths N levels down, each removed whole by its own
+;;            mtime; the prune takes DIR/NAME exclusive or leaves the directory alone (a tool holds it shared while it uses it)
+;;   :match   (key-gen, count) an ERE the children's names must match; :cheap true: also in the cheap tier; :max-entries N: a
+;;            directory under :path holding more is a warning; :shared true: content-keyed, one copy by key at the main checkout's
+;;            .tmp/shared for the worktrees
+;;   :doc     why, and (:keep rows) the survey's rule left to the tool or to a later stage
+;; The rules are conservative: a tool directory whose layout mixes keyed builds with pinned corpora (fetched by pin, no network at
+;; night) is :keep until its tool names its generations; §3.1's "key generation" rows are the ones whose children are keys.
+[
+ ;; ---- the gate's own (gate_prune_store: the store per step the last 5 and 30 days; the executables but the newest 3; ci's runtime)
+ {:path ".tmp/gate-pass" :where :main :owner "bin/gate" :rule :builtin :doc "the store of passes: per step the last 5, 30 days (GTS27 (a))"}
+ {:path ".tmp/gate-exe" :where :main :owner "bin/arbace-go --gate-build" :rule :builtin :doc "the executables by key: the newest 3 of each kind, a day old (GTS27 (a))"}
+ {:path ".tmp/ci-runtime" :owner "bin/ci" :rule :builtin :doc "ci's prebuilt runtime, per library the newest 3 (CS272 (a))"}
+ {:path ".tmp/gate-clean" :where :main :owner "bin/gate --clean" :rule :keep :doc "the clean runs' logs, which the committed clean records cite (--only reads them)"}
+ {:path ".tmp/gate" :owner "bin/gate" :rule :keep :doc "the latest run's logs, replaced by the next run"}
+ {:path ".tmp/gate-audit" :owner "bin/gate --audit" :rule :keep :doc "the audit's logs; bin/gate --loads-update reads them"}
+ {:path ".tmp/gate-audit-stage0.log" :owner "bin/gate --audit" :rule :keep :doc "a log"}
+ {:path ".tmp/gate-plan" :owner "bin/gate --plan" :rule :keep :doc "the latest plan, replaced"}
+ {:path ".tmp/gate-clean-plan" :owner "bin/gate --clean --plan" :rule :keep :doc "the latest clean plan, replaced"}
+ {:path ".tmp/unit-keys" :owner "bin/gate-unit-keys" :rule [:age 30] :doc "the seeds' units (seed-units, a few hundred KB each), remade from git on demand"}
+ {:path ".tmp/gate-lanes" :where :main :owner "bin/gate-lane" :rule :keep :doc "the shared lane's state (GTS248 (a))"}
+ {:path ".tmp/gate-demos" :owner "bin/gate-demos" :rule :keep :doc "the demonstrations' plans, replaced"}
+ {:path ".tmp/gate-javac" :owner "bin/javac-vendor tool" :rule :keep :doc "javac's tool build scratch"}
+ {:path ".tmp/gate-concurrent.lock" :owner "bin/gate --concurrent" :rule :keep :doc "a lock"}
+ {:path ".tmp/big.lock*" :where :main :owner "bin/heavy-lock" :rule :keep :doc "the host's big lock and its tickets"}
+ {:path ".tmp/heavy" :owner "bin/heavy-lock" :rule :keep :doc "the big lock's FIFO"}
+ {:path ".tmp/night" :owner "bin/night" :rule :keep :doc "the nights' logs (the triage reads them)"}
+ {:path ".tmp/plan-check" :owner "bin/gate" :rule :keep :doc "scratch of the plan's checks"}
+ {:path ".tmp/arbace-go-gate" :owner "bin/arbace-go --gate-build" :rule :keep :doc "the gate build's scratch"}
+ {:path ".tmp/arbace-go-smoke*" :owner "bin/arbace-go --gate" :rule :keep :doc "the smoke test's scratch"}
+ ;; ---- the main session's (GDS18 (a): listed, never removed)
+ {:path ".tmp/worktrees" :where :main :owner "the main session" :rule :list :doc "listed by --prune --worktrees when merged and idle a day; removed by the main session once the report is read"}
+ {:path ".tmp/keep" :where :main :owner "the main session" :rule :list :doc "scratch a report names (memory: keep worktree scratch); §3.1: 14 days after the merge, at most 10 GiB, by hand"}
+ {:path ".tmp/shared" :where :main :owner "bin/lib/ci/musl" :rule [:age 30] :shared true :doc "content-keyed caches by key for every worktree (the musl forms: .tmp/shared/ci-musl-forms/KEY); a key unused 30 days out"}
+ ;; ---- the cheap tier: Go's caches by size, TMPDIR by age
+ {:path "{gocache}" :where :home :owner "Go's toolchain" :rule [:size 40 :lru] :free-gib 35 :min-gib 8 :idle-only true :cheap true :doc "Go's build cache by the least recently used: 40 GiB at most (go-build, javac's tool and the fixpoint warm: about 30 to 37 GiB), less when keeping it would leave under 35 GiB free (GD4's 25 GiB floor and 10), never under 8 GiB; nothing removed while a Go build runs (n-gate-gocache, 2026-11-19; was 8 GiB, GD4, which started each gate's builds cold; before it bin/lib/gocache.bash's 90-minute wipe)"}
+ {:path ".tmp/gocache" :owner "ci, cppi, rsi AOT builds" :rule [:size 2 :lru] :cheap true :doc "the AOT tools' Go cache"}
+ {:path ".tmp/repr-go-print-cache" :owner "bin/build-go --print-cache" :rule [:size 2 :lru] :entries 2 :lock ".lock" :cheap true :doc "printed packages, by use: each entry (XX/KEY, collect/HASH) whole by its own mtime, never while a build holds .lock (queue 485: the files one by one cut entries, a build's NoSuchFileException, night 11-20)"}
+ {:path ".tmp/mliri-aot" :where :main :owner "bin/lib/repr-mlir/aot.bash" :rule [:size 8 :lru] :entries 2 :lock ".lock" :free-gib 25 :min-gib 6 :cheap true :shared true :doc "mliri's AOT programs (bin/repr-mlir eval --aot, synth eval --aot) by key for every worktree (queue 633, N10): KEY/PK whole by its own mtime (touched at each use), never while a run holds .lock shared; a generation about 5.2 GB, 6 GiB at least keeps one whole, a worktree at an older mliri key rebuilds (about 8 min eval's, 16 min synth's, cold)"}
+ {:path ".tmp/mliri" :owner "bin/lib/repr-mlir/eval.bash" :rule :keep :doc "mliri's driver, its print, the AOT module copies and work directories (eval, aot, aot-synth): remade by key by bin/repr-mlir eval build and the runs (queue 633, N10; the programs in .tmp/mliri-aot, shared)"}
+ {:path ".tmp/tmp" :owner "bin/lib/tmpdir.bash" :rule [:age 2] :cheap true :doc "TMPDIR: files older than 2 days"}
+ ;; ---- caches by key
+ {:path ".tmp/goi-table" :owner "bin/goi table" :rule [:key-gen 2] :doc "goi's tables, one directory a key: the current and one older"}
+ {:path ".tmp/java-check" :where :main :owner "bin/java-check" :rule :keep :max-entries 10000 :doc "the read forms' cache, sharded since 7df3e67e5 (night 12: 208,000 entries filled ext4's index); §3.1's 3 days unused by atime waits for a per-entry index"}
+ {:path ".tmp/clojure-tests*" :owner "bin/clojure-tests" :rule :keep :doc "keyed AOT builds and the suite's translation; §3.1: the current key's and one older (its layout mixes them with the fixtures)"}
+ {:path ".tmp/diffcheck" :owner "bin/diffcheck" :rule :keep :doc "keyed builds"}
+ {:path ".tmp/oracle-packs" :where :main :owner "bin/oracle-records" :rule :keep :doc "the packs the committed pins name"}
+ {:path ".tmp/oracle*" :owner "bin/oracle" :rule :keep :doc "the frozen jar, the oracle's scratch"}
+ {:path ".tmp/frozen*" :owner "bin/lib/frozen.bash, bin/lib/tools.bash" :rule :keep :doc "the frozen tree extracted from its tag"}
+ {:path ".tmp/seeds" :where :main :owner "bin/seed --fetch" :rule :keep :doc "the seeds fetched by their pins, SHA256.tar.xz, and mirror.git, the seeds branch's working repository (GG1, doc/GREAT-GREAT-SURVEY.md §2.2); the pinned seed never pruned (no network at night)"}
+ {:path ".tmp/seed-release" :where :main :owner "bin/seed --publish-commands" :rule :keep :doc "the release's upload directory the printed commands make by hand (a hard link to the cached seed)"}
+ {:path ".tmp/seed*" :owner "bin/seed" :rule :keep :doc "stage 0's build and verify scratch, locks"}
+ {:path ".tmp/host*" :owner "bin/lib/host.bash" :rule :keep :doc "the host's build and its logs"}
+ {:path ".tmp/j2g*" :owner "bin/j2g, bin/j2g-edge" :rule :keep :doc "j2g's host by key (197 MiB a worktree; §3.1: one copy by key in the main checkout, which moves gate_key: window W)"}
+ {:path ".tmp/repr-go*" :owner "bin/repr-go" :rule :keep :doc "repr/go's host, corpora and candidates (repr-go-host as j2g's)"}
+ {:path ".tmp/godump" :owner "bin/repr-go" :rule :keep :doc "the helper's build and corpus"}
+ {:path ".tmp/goi*" :owner "bin/goi" :rule :keep :doc "gc's references and runs"}
+ {:path ".tmp/javac-vendor" :owner "bin/javac-vendor" :rule :keep :doc "javac's world's scratch"}
+ {:path ".tmp/javac-platform*" :owner "bin/lib/repr-java/platform.bash, bin/javac-vendor platform-rebuild|platform-oracle" :rule :keep :doc "the own platform's generated sources unpacked by the pack's digest, and the weekly rebuild's and the oracle's work (doc/classes/JAVA-FRONTEND-SURVEY.md, \"Own platform\")"}
+ {:path ".tmp/jrt*" :owner "bin/jrt, bin/jrt-convert" :rule :keep :doc "jrt's scratch"}
+ {:path ".tmp/repr-java*" :owner "bin/repr-java" :rule :keep :doc "repr/java's checks and platform"}
+ {:path ".tmp/java-speed" :owner "bin/java-check" :rule :keep :doc "scratch"}
+ {:path ".tmp/java-frameworks" :owner "test/java/frameworks.bash, bin/java-check" :rule :keep :doc "JB6's test frameworks (TestNG, JUnit 5): their source trees made from the pinned sources jars and their forms (test/java/frameworks.bash sources|read)"}
+ {:path ".tmp/bytecode-check" :owner "bin/bytecode-check" :rule :keep :doc "--record-jdk's scratch: the mutants written for the JDK and HotSpotVerdicts' class (rewritten by each record)"}
+ {:path ".tmp/pins-platform" :owner "bin/gate --pins" :rule :keep :doc "scratch, removed by its writer"}
+ {:path ".tmp/generated-check" :owner "bin/generated-check" :rule :keep :doc "scratch"}
+ {:path ".tmp/programs-check" :owner "bin/arbace-go --build-program --check" :rule :keep :doc "scratch: a directory a run, named by its samples (all, mixed+bad-go, mixed, ...)"}
+ {:path ".tmp/build-go-tests" :owner "bin/build-go" :rule :keep :doc "scratch"}
+ {:path ".tmp/build-go-mutant" :owner "bin/build-go" :rule :keep :doc "scratch: bin/build-go mutant-test's work"}
+ {:path ".tmp/x509roots-vendor" :owner "bin/x509roots-vendor" :rule :keep :doc "scratch"}
+ {:path ".tmp/cover-tool" :owner "bin/lib/cover.bash" :rule :keep :doc "the cover builds"}
+ {:path ".tmp/module_table.ae.new" :owner "bin/goi table" :rule :keep :doc "a temporary"}
+ {:path ".tmp/provides.txt.new" :owner "bin/jrt provides" :rule :keep :doc "a temporary (java-night's A4, B2)"}
+ {:path ".tmp/maven" :where :main :owner "bin/java-project fetch" :rule :keep :doc "JUnit's and the projects' pinned jars, fetched by hand (java-night's A10, B2): pinned corpora, never pruned"}
+ {:path ".tmp/native-corpus.err" :owner "bin/repr-go" :rule :keep :doc "a log"}
+ {:path ".tmp/net-check*" :owner "bin/net-check" :rule :keep :doc "scratch"}
+ {:path ".tmp/alpine-env" :owner "bin/alpine-env" :rule :keep :doc "scratch"}
+ {:path ".tmp/cache" :owner "bin/lib/tools.bash" :rule :keep :doc "the tools' caches"}
+ {:path ".tmp/intrinsics.json" :owner "bin/repr-llvm" :rule :keep :doc "a generated table"}
+ {:path ".tmp/errors-check.err" :owner "bin/repr-haskell" :rule :keep :doc "a log"}
+ {:path ".tmp/reject*" :owner "bin/repr-go syntax-errors" :rule :keep :doc "markers"}
+ {:path ".tmp/clean-base.edn" :owner "bin/gate --clean --only" :rule :keep :doc "the base record"}
+ {:path ".tmp/arch" :owner "bin/lib/host.bash" :rule :keep :doc "the host's architecture"}
+ ;; ---- C (ci, repr/c) and the crops
+ {:path ".tmp/ci-musl" :owner "bin/lib/ci/musl" :rule :keep :doc "musl's tree and its forms by key (shared at .tmp/shared/ci-musl-forms since GD4)"}
+ {:path ".tmp/ci*" :owner "bin/ci" :rule :keep :doc "ci's checks, its AOT libraries and references"}
+ {:path ".tmp/c1" :owner "C1" :rule :keep :doc "C1's fetches (the musl tarball)"}
+ {:path ".tmp/c-*" :owner "bin/repr-c" :rule :keep :doc "the sysroot and the target description"}
+ {:path ".tmp/c2j*" :owner "bin/ci c2j-check" :rule :keep :doc "c2j's checks"}
+ {:path ".tmp/cinterp" :owner "bin/ci cinterp-check" :rule :keep :doc "scratch"}
+ {:path ".tmp/repr-c*" :owner "bin/repr-c" :rule :keep :doc "the token, tree, annotation and round trip checks (the gcc tarball's tree)"}
+ {:path ".tmp/repr-clojure*" :owner "bin/repr-clojure" :rule :keep :doc "scratch"}
+ {:path ".tmp/cpp*" :owner "bin/cppi, bin/repr-cpp" :rule :keep :doc "cppi's checks, the target, the pins"}
+ {:path ".tmp/cppi*" :owner "bin/cppi" :rule :keep :doc "cppi's checks"}
+ {:path ".tmp/repr-cpp*" :owner "bin/repr-cpp" :rule :keep :doc "repr/cpp's checks"}
+ {:path ".tmp/ppref" :owner "bin/repr-cpp" :rule :keep :doc "pp-ref's own libcpp build by Arbace's C++ (bin/repr-cpp ppref build; the GPL sources build-only, never in git)"}
+ {:path ".tmp/rsi*" :owner "bin/rsi" :rule :keep :doc "rsi's runtime, std, checks"}
+ {:path ".tmp/rust*" :owner "bin/rust-front" :rule :keep :doc "the front's scratch"}
+ {:path ".tmp/repr-rust" :owner "bin/repr-rust" :rule :keep :doc "the apks, the crates (by pin), the dumps"}
+ {:path ".tmp/hsi" :owner "bin/hsi" :rule :keep :doc "hsi's checks and image"}
+ {:path ".tmp/hsdump" :owner "bin/repr-haskell" :rule :keep :doc "the helper's build"}
+ {:path ".tmp/repr-haskell" :owner "bin/repr-haskell" :rule :keep :doc "the corpus and the dumps"}
+ {:path ".tmp/oi" :owner "bin/oi" :rule :keep :doc "oi's checks"}
+ {:path ".tmp/o6" :owner "bin/oi" :rule :keep :doc "O6's scratch"}
+ {:path ".tmp/o7" :owner "bin/oi" :rule :keep :doc "O7's scratch"}
+ {:path ".tmp/ocdump" :owner "bin/repr-ocaml" :rule :keep :doc "the oracle's helper"}
+ {:path ".tmp/repr-ocaml" :owner "bin/repr-ocaml" :rule :keep :doc "the corpora (by pin)"}
+ {:path ".tmp/si*" :owner "bin/si" :rule :keep :doc "si's checks"}
+ {:path ".tmp/scheme" :where :main :owner "bin/repr-scheme, bin/si" :rule :keep :doc "the corpora fetched by pin (no network at night)"}
+ {:path ".tmp/arbace-2026.git*" :where :main :owner "bin/arbace-2026 fetch" :rule :keep :doc "arbace-2026's history by pin, a shallow bare repository, and its lock (GG2, doc/GREAT-GREAT-SURVEY.md §3.2): the pinned commits never pruned"}
+ {:path ".tmp/jdk26u" :where :main :owner "bin/jdk26u fetch" :rule :keep :doc "jdk26u's tree fetched by its pin, COMMIT/ and COMMIT.verified, never pruned while pinned (JO1, doc/JDK-OPTIONAL-SURVEY.md; no network at night)"}
+ {:path ".tmp/go-whim" :where :main :owner "bin/go-whim fetch" :rule :keep :doc "go-whim's tree fetched by its pin, COMMIT/ and COMMIT.verified, never pruned while pinned (the C, Scheme and OCaml readers; no network at night)"}
+ {:path ".tmp/pinned-apks" :where :main :owner "bin/repr-python oracle fetch, bin/repr-scheme chez fetch, bin/repr-ocaml ocaml fetch, bin/repr-llvm llvm fetch, bin/repr-scheme chibi fetch, bin/rv64i-torture gcc fetch, bin/repr-c gcc fetch, bin/repr-haskell ghc fetch, bin/jsi chromium fetch" :rule :keep :doc "the oracles' apks by their pins, ARCH/FILE (bin/lib/crops/apk-pin.bash; queue 637): the only copies once Alpine's mirrors drop them, never pruned"}
+ {:path ".tmp/python-3.14.10" :where :main :owner "bin/repr-python oracle take" :rule :keep :doc "CPython 3.14.10's tree at its pin, root/ and the wrapper bin/python3 (bin/lib/repr-python/python-pin.bash; queue 637): the oracle the Python records name, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/chez-10.3.0" :where :main :owner "bin/repr-scheme chez take" :rule :keep :doc "Chez Scheme 10.3.0's tree at its pin, root/ (bin/lib/repr-scheme/chez-pin.bash; queue 637): the oracle the Scheme records name, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/ocaml-5.5.0" :where :main :owner "bin/repr-ocaml ocaml take" :rule :keep :doc "OCaml 5.5.0's tree at its pin, root/ and the wrappers bin/ (bin/lib/repr-ocaml/ocaml-pin.bash; the user's ruling after queue 637): the oracle the OCaml records name, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/ghc-*" :where :main :owner "bin/repr-haskell ghc take" :rule :keep :doc "GHC's tree at its pin, .tmp/ghc-VERSION (9.14.1 today; ghc-pin.bash names it by ghc_pin_version): root/ and the wrappers bin/ (bin/lib/repr-haskell/ghc-pin.bash; the user's ruling of 2026-12-10): the oracle the Haskell records name, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/llvm-23.1.5" :where :main :owner "bin/repr-llvm llvm take" :rule :keep :doc "LLVM, Clang and lld 23.1.5's tree at their pin, root/, the wrappers bin/ and path/ (bin/lib/repr-llvm/llvm-pin.bash; the user's ruling of 2026-12-10): the oracle the C++, LLVM IR and assembly records name, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/chibi-0.12" :where :main :owner "bin/repr-scheme chibi take" :rule :keep :doc "Chibi-Scheme 0.12's tree at its pin, root/ and the wrapper bin/chibi-scheme (bin/lib/repr-scheme/chibi-pin.bash; the user, 2026-12-10): the oracle the Scheme records name, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/riscv-none-elf-gcc-16.2.0" :where :main :owner "bin/rv64i-torture gcc take" :rule :keep :doc "riscv-none-elf-gcc 16.2.0's tree with binutils and newlib at their pin, root/ (bin/lib/rv64i-torture/riscv-gcc-pin.bash; the user, 2026-12-10): the producer gcc16 of the RISC-V packs, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/gcc-15.2.0" :where :main :owner "bin/repr-c gcc take" :rule :keep :doc "GCC 15.2.0's tree at its pin (gcc, g++, binutils, musl-dev, libstdc++-dev), root/, the wrappers bin/ and path/ (bin/lib/repr-c/gcc-pin.bash; the user's ruling of 2026-12-10): the oracle the C and C++ records name (test/c/host, test/cpp/host), clang's sysroot, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/chromium-159.0.8154.58" :where :main :owner "bin/jsi chromium take" :rule :keep :doc "Chromium 159.0.8154.58's headless shell with SwiftShader's Vulkan and its closure at their pin (tools/js/chromium-apks.sha256), root/ and the wrapper bin/chromium-headless-shell (bin/lib/jsi/chromium-pin.bash; JSS34 (a)): the browser host :browser of JS8.4's stream, run only under bin/gate --oracle, remade from .tmp/pinned-apks by take"}
+ {:path ".tmp/repr-scheme" :owner "bin/repr-scheme" :rule :keep :doc "scratch"}
+ {:path ".tmp/pyi*" :owner "bin/pyi, bin/pyi-clib" :rule :keep :doc "pyi's C library host"}
+ {:path ".tmp/repr-python" :owner "bin/repr-python" :rule :keep :doc "the corpora"}
+ {:path ".tmp/llvm*" :owner "bin/llvmi, bin/repr-llvm" :rule :keep :doc "LLVM IR's checks"}
+ {:path ".tmp/repr-llvm" :owner "bin/repr-llvm" :rule :keep :doc "scratch"}
+ {:path ".tmp/asm" :owner "bin/repr-asm" :rule :keep :doc "the assembly crops' scratch"}
+ {:path ".tmp/repr-asm" :owner "bin/repr-asm" :rule :keep :doc "scratch"}
+ {:path ".tmp/x86i" :owner "bin/x86i" :rule :keep :doc "scratch"}
+ {:path ".tmp/a64i" :owner "bin/a64i" :rule :keep :doc "scratch"}
+ {:path ".tmp/rv64i" :owner "bin/rv64i" :rule :keep :doc "rv64i's light driver and its checks' scratch"}
+ {:path ".tmp/rv64i-torture" :owner "bin/rv64i-torture" :rule :keep :doc "the torture suite's work, eval and AOT scratch (RV9+)"}
+ {:path ".tmp/guest-goroot" :owner "bin/lib/rv64i/guest-goroot.bash" :rule :keep :doc "Go's tree built for a guest architecture (riscv64, arm64), kept by Go's VERSION and the script's digest"}
+ {:path ".tmp/rvgo" :owner "bin/repr-asm" :rule :keep :doc "riscv64's Go side: the light driver rvgo, its printed GOROOT and Go cache"}
+ {:path ".tmp/t6i" :owner "bin/oi" :rule :keep :doc "scratch"}
+ {:path ".tmp/wasm" :where :main :owner "bin/repr-wasm, bin/wai" :rule :keep :doc "the WebAssembly corpora fetched by pin, the Go-built modules"}
+ {:path ".tmp/repr-wasm" :owner "bin/repr-wasm" :rule :keep :doc "the round trip's and wast's scratch"}
+ {:path ".tmp/repr-jvm" :owner "bin/repr-jvm" :rule :keep :doc "the JVM .class crop's made corpora (java-jls, by key), the essential's pack unpacked by its pin (pack/SHA20), lists and the round trip's scratch"}
+ {:path ".tmp/jvmi" :owner "bin/jvmi" :rule :keep :doc "the loader's eval check (JV4): its work (JVMI_WORK) and the java corpus compiled by javac on Arbace, kept by key (corpora/java/ID, JVMI_CORPORA)"}
+ {:path ".tmp/javad" :owner "bin/javad" :rule :keep :doc "alliin's decompiler vendored (JV5): the archive extracted (src/), the read's logs and reports (convert/) and verify's fresh read (verify/), the stand-ins' builds (standin/, standin-pSERIES16/ with the patch series), the source level's variants and runs (platform-g*/, source/) and the repros' run (repros/), replaced by each run (about 0.1 GB, the source level's more)"}
+ {:path ".tmp/wai" :owner "bin/wai" :rule :keep :doc "wai's light driver and checks"}
+ {:path ".tmp/wai-go" :owner "bin/wai" :rule :keep :doc "the Go corpus on wai, its AOT programs and Go caches"}
+ {:path ".tmp/wasm-serve" :owner "bin/wasm" :rule :keep :doc "the demo's server, built by hand"}
+ ;; ---- MLIR's (ML11, doc/mlir/ROW.md, write-ahead; the wasm rows' kind)
+ {:path ".tmp/mlir" :where :main :owner "bin/repr-mlir corpus src" :rule :keep :doc "the pinned llvm-project-23.1.5 tarball's parts the crop reads (src/, about 0.1 GB), REPR_MLIR_SRC's default for bin/repr-mlir and bin/filecheck in every worktree: never pruned, so no prune takes it from under a running track; corpus src removes nothing: it extracts the pin's :extract paths over the tree when its stamp (the pin and that list) differs, or by --force"}
+ {:path ".tmp/repr-mlir" :owner "bin/repr-mlir" :rule :keep :doc "the verbs' scratch and the read level's section lists (lists/, which verifier-scan reads after a round trip), replaced by each run (about 0.1 GB)"}
+ {:path ".tmp/mlir-print-check" :owner "bin/repr-mlir print-check" :rule :keep :doc "the print check's work and lit logs, replaced"}
+ {:path ".tmp/mlir-oracle" :owner "bin/repr-mlir oracle" :rule :keep :doc "the by-hand oracle's packs (the bundles v1 and v2), the user's record unpacked by ingest (results/), the judges' rows (judge-bytecode/) and the self-tests' work (doc/mlir/ORACLE.md), about 1 GB, each replaced by the next pack, ingest or judge: an oracle's pack, kept as the others are"}
+ {:path ".tmp/mlir-runner" :owner "bin/repr-mlir runner" :rule :keep :doc "the runner check's work (the llvmi runs' C, the mliri runs, their outputs), replaced by each check"}
+ {:path ".tmp/mlir-synth" :owner "bin/repr-mlir synth" :rule :keep :doc "the synthetic corpus generated again for gen --check (gen/) and synth eval's work (eval/), replaced"}
+ ;; ---- JavaScript's (JS0, queue 658; doc/js/JS-SURVEY.md §8)
+ {:path ".tmp/js-corpora" :where :main :owner "bin/repr-js corpus fetch" :rule :keep :doc "test262, TypeScript's cases and typescript-go fetched by their pins, NAME/COMMIT and NAME/COMMIT.verified (bin/lib/repr-js/corpora.bash; about 0.5 GB), shared by the main checkout's worktrees and clean runs (ARBACE_JS_CORPORA): never pruned while pinned, no network at night"}
+ {:path ".tmp/repr-js" :owner "bin/repr-js" :rule :keep :doc "bin/repr-js's files: corpus list's lists/ID.tsv (test262's about 8 MB) and lists/test262.bad.tsv, replaced by each list; jsi/, jsi's build (about 50 MB, rebuilt when its forms change); the checks' work directories, rewritten by each run: check/ and check.lists/ (bin/repr-js check, about 100 MB), check-ts/ and check-ts.lists/ (check typescript, about 150 MB), roundtrip/ and roundtrip.lists/; page/NAME and page/NAME.work, bin/js page's pages and their work (JS3, a few MB each, replaced by each build); page-check/NAME, bin/repr-js check page's builds and controls (rewritten by each run)"}
+ {:path ".tmp/jsi" :owner "bin/jsi" :rule :keep :doc "bin/jsi's work directories, each rewritten by its next run: selfcheck/ (about 3 MB), check/ (the eval level's plan, shards and results, check --essential's too, about 15 MB), lower-check/ (about 55 MB; its shards' outputs removed at the end unless --keep) and ucd/ (jsi ucd's generations and normtest.txt; encoding/, jsi encoding check's generations, and whatwgenc/, tools/whatwgenc built with its key)"}
+ {:path ".tmp/jsi-ccomp" :owner "bin/lib/jsi/ccomp.bash" :rule :keep :doc "the compiled C libraries of the Bun driver (brotli, zstd): each library's node program built by ci's builder from its pinned sources, LIB/LIB.nodes (about 30 minutes and 4.5 GiB, interpreted), and its AOT world, LIB-aot, both kept by the sources' key and rebuilt by ccomp.bash when it changes; the committed forms are verified against a fresh build, LIB/verify"}
+ {:path ".tmp/whatwg-encoding" :where :main :owner "bin/jsi encoding fetch" :rule :keep :doc "the WHATWG Encoding Standard's files at their pin, COMMIT/ (tools/js/whatwg-encoding.sha256; about 4 MB): the input of bin/jsi encoding gen and check, shared by the main checkout's worktrees and clean runs, never pruned while pinned"}
+ ;; ---- the box and the vendoring tools (parked)
+ {:path ".tmp/box*" :owner "bin/box-*" :rule :keep :doc "the box's builds and VM"}
+ {:path ".tmp/tamago-vendor" :owner "bin/tamago-vendor" :rule :keep :doc "scratch"}
+ {:path ".tmp/toolchain-vendor" :owner "bin/toolchain-vendor" :rule :keep :doc "scratch"}
+ ;; ---- the gate's own tests' scratch (test/gate/*-test.bash), removed when two days old
+ {:path ".tmp/*-test" :owner "test/gate/*-test.bash" :rule [:age-self 2] :doc "a test's scratch, rewritten by each run: removed two days after its last"}
+ {:path ".tmp/*-test.*" :owner "test/gate/*-test.bash" :rule [:age-self 2] :doc "a test's scratch named by its PID (generated-check-test.NNN), two days after its last"}
+]

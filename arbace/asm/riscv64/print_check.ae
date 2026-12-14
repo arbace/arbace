@@ -1,0 +1,485 @@
+(ns arbace.asm.riscv64.print-check
+  "RVS107 (a)'s print level (doc/asm/RISCV64-SURVEY.md, \"As built: RV9+, the print level\"; bin/repr-asm --arch riscv64
+  print-check): MC/RISCV's stated encodings judged from the forms, no LLVM tool. The cases are decode-check enc's, one a run's
+  stated encoding (arbace.asm.riscv64.decode-check's enc-runs and enc-cases, the same pairing of a text with an encoding:
+  the run's own text, else an llvm-objdump run's in the statement's block), ID LINE/RUN. Each case's text, the CHECK text the
+  run states (its -SAME pieces joined, FileCheck's `{{a|b}}` alternatives each a candidate), is
+  - read into assembly forms by repr/asm (one instruction, or a `.insn` directive),
+  - printed back from the forms (repr/asm's canonical print), the printed line equal to the CHECK text (blanks collapsed): a
+    fixup's or a relocation's specifier (`%hi(foo)`, `%qc.access(extern1)`) and a `.insn` directive are printed as the
+    source states them, from the forms, as the bytes cannot carry them,
+  - read again to the same forms, and
+  - assembled by arbace.repr.asm.riscv64.enc under the run's triple, -mcpu, -mattr and --defsym and the file's state at the
+    statement the CHECK line belongs to (its .option and .attribute directives, its .set symbols), one instruction emitted
+    whose bytes are the stated ones on every stated bit (a fixup's `A` bits are not stated) and of their number.
+  A case whose every step holds passes; one that does not is classed by its cause (test/asm/divergences-print-riscv64.edn).
+  Rows against test/asm/print-results-riscv64.edn ({:stated :met :by} a file and its unmet cases by class, :unmet); the decode
+  check's cases in its classes that bytes cannot carry (:fixup, :insn, :reloc-text) pass by this level's verdict on the same
+  case (C's CR1 (a), reap's :own-elsewhere of :asm-counts)."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.repr.asm.gnu :as gnu]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.repr.asm.riscv64.gnu :as rvgnu]
+            [arbace.repr.asm.riscv64.encheck :as ec]
+            [arbace.asm.riscv64.decode-check :as dck]
+            [arbace.asm.amd64.check :as c]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def dialect {:arch :riscv64 :syntax :gnu})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the cases: decode-check enc's, in its order (enc-file's pairing)
+
+(defn- stated-bytes
+  "The bytes line L (1-based) of SRC states, as written (`0x37,0bAAAA0101,A,A`)."
+  [lines ^long l]
+  (let [s (nth lines (dec l))]
+    (second (last (re-seq #"\[([^\]]*)\]" s)))))
+
+(defn- directive-text?
+  "A text that is not an instruction's: a directive's line llvm-mc echoes (`.option arch, +c`, or a part of one,
+  `arch, +m, +a`), or the fixup line llvm-mc prints after an earlier instruction's encoding (`fixup A - offset: 0, ...`): the
+  run's encoding line after it is matched on the next instruction's output line, whose text the run does not state (a
+  `.insn` is an instruction's)."
+  [texts directive-lines]
+  (let [t (str/trim (str (first texts)))]
+    (and (= 1 (count texts))
+         (or (re-find #"^fixup [A-Z] - offset:" t)
+             (and (str/starts-with? t ".") (not (re-find #"^\.insn\b" t)))
+             (some #(str/includes? % (str/replace t #"\s+" " ")) directive-lines)))))
+
+(defn cases
+  "The stated encodings of an MC test: [{:id LINE/RUN :line L :ri RI :run R :bytes TEXT :texts [PIECE ...] :opts PRINT-OPTIONS}],
+  decode-check enc's cases and texts (an encoding its run states no text for, or only a directive's line, takes an
+  llvm-objdump run's text in its block, printed under that run's options)."
+  [^String src]
+  (let [lines (vec (str/split-lines src))
+        blocks (#'dck/source-blocks src)
+        oruns (vec (for [r (dck/obj-runs src)] (assoc r :texts (#'dck/obj-texts src blocks r))))
+        dlines (vec (for [^String l lines :let [t (str/replace (str/trim l) #"\s+" " ")]
+                          :when (and (str/starts-with? t ".") (not (re-find #"^\.insn\b" t)))]
+                      t))]
+    (vec (for [[ri r] (map-indexed vector (dck/enc-runs src))
+               :let [cs (dck/enc-cases src r)
+                     by-block (group-by #(nth blocks (dec (long (first %)))) cs)]
+               [l _ _ texts] cs
+               :let [[o texts] (if (and (seq texts) (not (directive-text? texts dlines)))
+                                 [r texts]
+                                 (or (first (for [o oruns
+                                                  :let [blk (nth blocks (dec (long l)))
+                                                        ts (get (:texts o) blk)
+                                                        es (get by-block blk)
+                                                        k (count (take-while #(not= l (first %)) es))]
+                                                  :when (and (seq ts) (= (count ts) (count es)))]
+                                              [o [(nth ts k)]]))
+                                     [r []]))]]
+           {:id (str l "/" ri) :line l :ri ri :run r :bytes (stated-bytes lines l) :texts texts :opts (:opts o)
+            :objdump (boolean (:objdump o))
+            ;; the run's own fixup line after the encoding (`fixup A - offset: 0, value: %lo(val), kind: ...`), before its next one
+            :fixup-value (some (fn [[l2 _ ct]]
+                                 (when (> (long l2) (long l))
+                                   (cond (re-find #"encoding:|^\s*\[" ct) ::stop
+                                         :else (second (re-find #"fixup [A-Z] - offset: \d+, value: (.*), kind: \S+" ct)))))
+                               (c/checks src (:prefixes r)))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the file's state at a statement
+
+(defn- insn-item? [items k]
+  (let [f (first (items k))]
+    (and (seq? f) (or (symbol? (first f)) (seq? (first f)))
+         (or (seq? (first f)) (nil? (namespace (first f))) (= 'asm/insn (first f))))))
+
+(defn- directive-item? [form]
+  (let [h (when (seq? form) (first form))]
+    (or (nil? h) (= 'asm/label h) (and (symbol? h) (= "asm" (namespace h)) (not= 'asm/insn h) (not= 'asm/unread h)))))
+
+(defn- comment-or-blank? [^String l] (boolean (re-matches #"\s*(?:(?:#|//).*)?" l)))
+(defn- blank? [^String l] (boolean (re-matches #"\s*" l)))
+
+(defn layout
+  "A file's items and where a CHECK line's statement is: {:items :item-line :by-line :style}."
+  [^String src]
+  (let [items (binding [gnu/*recover* true] (asm/read-items src dialect))
+        starts (#'ec/line-starts src)
+        item-line (mapv (fn [[_ s]] (#'ec/line-of starts s)) items)
+        by-line (reduce (fn [m [k l]] (update m l (fnil conj []) k)) {} (map-indexed vector item-line))
+        lines (vec (str/split-lines src))
+        stmt? (set (keep (fn [[k l]] (when (insn-item? items k) l)) (map-indexed vector item-line)))
+        adj (fn [i d] (loop [j (+ i d)]
+                        (when (and (>= j 0) (< j (count lines)))
+                          (cond (stmt? j) true
+                                (blank? (lines j)) false
+                                (comment-or-blank? (lines j)) (recur (+ j d))
+                                :else false))))
+        own (keep-indexed (fn [i ^String l] (when (and (comment-or-blank? l) (re-find #"\[(?:0x|0b|A)" l)) i)) lines)
+        votes (frequencies (for [i own] (cond (and (adj i -1) (not (adj i 1))) :after
+                                              (and (adj i 1) (not (adj i -1))) :before
+                                              :else :none)))]
+    {:items items :item-line item-line :by-line by-line :lines lines
+     :style (if (> (long (get votes :after 0)) (long (get votes :before 0))) :after :before)}))
+
+(defn statement-of
+  "The item a CHECK line (0-based I) states: an instruction on its line, else the one its place pairs it with (encheck's)."
+  [{:keys [items by-line lines style]} ^long i]
+  (or (first (filter #(insn-item? items %) (by-line i)))
+      (#'ec/item-at-place lines by-line i style)))
+
+(defn state-before
+  "The state and symbols in force before item K, from the run's: each directive before it applied (enc/directive)."
+  [items st0 syms0 k]
+  (loop [j 0 st st0 syms syms0]
+    (if (or (nil? k) (>= j (long k)))
+      [st syms]
+      (let [form (first (items j))]
+        (if (directive-item? form)
+          (let [[st2 syms2] (try (enc/directive st syms form) (catch Exception _ [st syms]))]
+            (recur (inc j) st2 syms2))
+          (recur (inc j) st syms))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; one case
+
+(defn fc-texts
+  "The texts a CHECK text's FileCheck regular expressions `{{...}}` match: each alternative of `{{a|b}}`, an optional group
+  `{{(x)?}}` absent then present (arbace.repr.asm.arm64.encheck's), every combination."
+  [^String t]
+  (let [m (re-find #"\{\{(.*?)\}\}" t)]
+    (if-not m
+      [t]
+      (let [[whole ^String x] m
+            i (.indexOf t ^String whole)
+            unesc #(str/replace % #"\\(.)" "$1")
+            alts (cond
+                   (re-matches #"\((.*)\)\?" x) ["" (unesc (second (re-matches #"\((.*)\)\?" x)))]
+                   (re-matches #"\[([a-z0-9]+)\]" x) (map str (second (re-matches #"\[([a-z0-9]+)\]" x)))
+                   :else (map unesc (str/split x #"\|")))]
+        (vec (for [a alts r (fc-texts (subs t (+ i (count whole))))] (str (subs t 0 i) a r)))))))
+
+(defn ws ^String [^String s] (str/trim (str/replace (str s) #"\s+" " ")))
+
+(defn joined
+  "A run's text pieces (a CHECK line and its -SAME lines) as one line: FileCheck finds each after the previous one in the same
+  output line; joined by a blank, none before a comma (`lb a0, 0(a1)` `, %qc.access(extern1)`)."
+  ^String [texts]
+  (str/replace (ws (str/join " " (map str/trim texts))) #" ," ","))
+
+(defn- insn-form? [f]
+  (and (seq? f) (symbol? (first f)) (or (nil? (namespace (first f))) (= 'asm/insn (first f)))))
+
+(defn- hex-text
+  "MCInstPrinter::formatHex's C style: 0x1f, -0x10."
+  [^long v]
+  (symbol (if (neg? v) (str "-0x" (Long/toHexString (- v))) (str "0x" (Long/toHexString v)))))
+
+(defn with-options
+  "An instruction form as RISCVInstPrinter prints it under a run's options (the print level's spelling of what the forms hold):
+  --print-imm-hex (llvm-objdump's default) the immediates in hexadecimal (formatHex), each an operand's text; a `.insn`
+  format's memory operand with its immediate. The registers' options (-M numeric, -M emit-x8-as-fp) are the printer's
+  (arbace.repr.asm.riscv64.gnu's *reg-names*)."
+  [form {:keys [imm-hex]}]
+  (let [reg identity
+        imm (fn [x] (if (and imm-hex (integer? x)) (hex-text x) x))
+        op (fn [x] (cond (integer? x) (imm x)
+                         (and (seq? x) (= 'mem (first x)))
+                         (let [m (second x)]
+                           (list 'mem (cond-> m (:base m) (update :base reg) (:index m) (update :index reg)
+                                              (integer? (:disp m)) (update :disp imm))))
+                         (and (seq? x) (= 'mask (first x))) (list 'mask (reg (second x)))
+                         :else (reg x)))]
+    (if (= 'asm/insn (first form))
+      ;; a `.insn` format's memory operand is its immediate and base (`${imm5}(${rs1})`): the immediate printed, 0 when absent
+      (apply list (first form) (map (fn [x] (cond (keyword? x) x
+                                                  (and (seq? x) (= 'mem (first x)))
+                                                  (let [m (second x)] (list 'mem (cond-> (update m :base reg) (nil? (:disp m)) (assoc :disp 0))))
+                                                  :else (imm (reg x))))
+                                    (rest form)))
+      (apply list (first form) (map op (rest form))))))
+
+(defn printed
+  "The print level's line of FORMS (one instruction form) under the options OPTS."
+  ^String [forms opts]
+  (binding [rvgnu/*reg-names* (select-keys opts [:numeric :x8-fp])]
+    (ws (asm/print-text [(with-options (first forms) opts)] dialect))))
+
+(defn- fc-find?
+  "FileCheck's verdict on a printed line: each piece found after the previous one (arbace.asm.amd64.check's pattern)."
+  [texts ^String line]
+  (loop [ps texts from 0]
+    (if (empty? ps)
+      true
+      (let [m (re-matcher (c/pattern (str/trim (first ps))) line)]
+        (if (.find m (int from)) (recur (rest ps) (.end m)) false)))))
+
+(defn expected
+  "The stated bytes as [N KNOWN-MASK VALUE] over N bytes, little endian (encheck's, but a byte `0xNN'A'`, which holds a fixup's
+  bits as zero, known only in its bits that are one: which of its zero bits the fixup sets the line does not say)."
+  [^String s]
+  (let [bs (map str/trim (str/split (str s) #","))]
+    (when (<= 1 (count bs) 8)
+      (reduce (fn [acc [i ^String t]]
+                (if (nil? acc)
+                  nil
+                  (let [[n m v] acc sh (* 8 i)]
+                    (cond
+                      (re-matches #"0x[0-9a-fA-F]{1,2}" t)
+                      [n (bit-or m (bit-shift-left 0xff sh)) (bit-or v (bit-shift-left (Long/parseLong (subs t 2) 16) sh))]
+                      (re-matches #"0x[0-9a-fA-F]{1,2}'A'" t)
+                      (let [b (Long/parseLong (subs t 2 (.indexOf t "'")) 16)]
+                        [n (bit-or m (bit-shift-left b sh)) (bit-or v (bit-shift-left b sh))])
+                      (= t "A") [n m v]
+                      (re-matches #"0b[01A]{8}" t)
+                      (reduce (fn [[n m v] [j c]]
+                                (let [bit (bit-shift-left 1 (+ sh (- 7 j)))]
+                                  (case c \A [n m v] \1 [n (bit-or m bit) (bit-or v bit)] \0 [n (bit-or m bit) v])))
+                              [n m v] (map-indexed vector (subs t 2)))
+                      :else nil))))
+              [(count bs) 0 0] (map-indexed vector bs)))))
+
+(defn- same-operands
+  "A form as its operands mean: a `.insn` format's memory operand without its immediate is the same as with 0 (`(a1)` and
+  `0(a1)`, the InstAliases of RISCVInstrInfo.td and RISCVInstrInfoC.td that give the immediate 0)."
+  [form]
+  (if (and (seq? form) (= 'asm/insn (first form)))
+    (apply list (map (fn [x] (if (and (seq? x) (= 'mem (first x)) (nil? (:disp (second x))))
+                               (list 'mem (assoc (second x) :disp 0))
+                               x))
+                     form))
+    form))
+
+(defn assembled
+  "FORMS (one instruction) read again from the printed line P and assembled under ST and SYMS: [:pass P] or [CLASS REASON]."
+  [forms ^String p st syms bytes]
+  (let [forms2 (try (asm/read-text p dialect) (catch Exception e (str (.getMessage e))))]
+    (if (not= (if (sequential? forms2) (map same-operands forms2) forms2) (map same-operands forms))
+      [:reread (str "reread: " (pr-str forms2) " (printed from " (pr-str forms) ")")]
+      (let [[n m v] (expected bytes)
+            em (binding [enc/*symbols* syms enc/*texts* (vec (second (enc/operand-texts p)))]
+                 (try (enc/assemble st (first forms2))
+                      (catch arbace.lang.ExceptionInfo e
+                        (if (:asm/refused (ex-data e)) (str "refused: " (.getMessage e)) (str "crash: " (.getMessage e))))
+                      (catch Exception e (str "crash: " e))))]
+        (cond
+          (nil? n) [:bytes (str "bytes: the stated encoding [" bytes "] is not 1 to 8 bytes")]
+          (string? em) [(if (str/starts-with? em "crash") :crash :refused) (str em " | " p)]
+          (not= 1 (count em)) [:expands (str "expands: " (count em) " instructions | " p)]
+          :else
+          (let [{:keys [size word insn]} (first em) word (long word)]
+            (cond
+              (not= (long size) (long n)) [:size (format "size: %s of %d bytes, stated %d | %s" insn size n p)]
+              (= (bit-and word (long m)) (long v)) [:pass p]
+              :else [:mismatch (format "mismatch: %s %x, stated %x (mask %x) | %s" insn word v m p)])))))))
+
+(defn judge-text
+  "One candidate text's verdict: read into forms (one instruction or `.insn`), printed back under OPTS equal to the text (blanks
+  collapsed), read again and assembled to the stated BYTES under ST and SYMS: [:pass PRINTED] or [CLASS REASON]. PRINT (the
+  identity but in the controls) changes the printed line before the later steps take it."
+  [^String text opts st syms bytes print]
+  (let [forms (try (asm/read-text text dialect) (catch Exception e (str (.getMessage e))))]
+    (cond
+      (string? forms) [:read (str "read: " forms)]
+      (not= 1 (count forms)) [:read (str "read: " (count forms) " items")]
+      (not (insn-form? (first forms))) [:read (str "read: not an instruction: " (pr-str (first forms)))]
+      :else
+      (let [p (print (try (printed forms opts) (catch Exception e (str "<crash " e ">"))))]
+        (if-not (or (= p (ws text)) (fc-find? [text] p))
+          [:print (str "print: " p " (stated: " (ws text) ")")]
+          (assembled forms p st syms bytes))))))
+
+(defn judge-input
+  "A CHECK text that does not stand alone as the instruction (a part of llvm-mc's line, FileCheck finding it within the line:
+  `th.lwia`, `beqi ra, 11, 2` within qc.e.beqi's, `.insn cl 0, 2, a0, 13`) judged by the statement its place pairs it with, as
+  arbace.repr.asm.arm64.encheck's judge-input does: the statement's forms printed under OPTS, the CHECK pieces found in that line in
+  order (FileCheck), the line read again to the same forms and assembled to the stated BYTES."
+  [form texts opts st syms bytes print]
+  (if-not (insn-form? form)
+    [:read "read: no instruction statement paired"]
+    (let [p (print (try (printed [form] opts) (catch Exception e (str "<crash " e ">"))))]
+      (if-not (fc-find? texts p)
+        [:print (str "print: " p " (stated within: " (joined texts) ")")]
+        (assembled [form] p st syms bytes)))))
+
+(defn judge-fixup
+  "An encoding with fixups whose run states no instruction text but states the fixup after it (`fixup A - offset: 0, value:
+  %lo(val), kind: fixup_riscv_lo12_s`): the statement its place pairs it with printed under the run's options, the fixup's value
+  found in that line (FileCheck), the line read again to the same forms and assembled to the stated BYTES: the fixup's
+  expression as the source states it, carried by the forms."
+  [form value opts st syms bytes print]
+  (if-not (insn-form? form)
+    [:read "read: no instruction statement paired"]
+    (let [p (print (try (printed [form] opts) (catch Exception e (str "<crash " e ">"))))]
+      (if-not (fc-find? [value] p)
+        [:print (str "print: " p " (the fixup's value: " value ")")]
+        (assembled [form] p st syms bytes)))))
+
+(defn judge-case
+  "A case's verdict: [CLASS REASON] (CLASS :pass, or :pass-input when it passes by its statement, judge-input). LAY the file's
+  layout (or an exception)."
+  ([lay c] (judge-case lay c identity))
+  ([lay {:keys [line run bytes texts opts objdump] :as c} print]
+   (cond
+     (nil? (:rv run)) [:other-target ""]
+     (empty? texts) [:no-text ""]
+     (some #(re-find #"\[\[" %) texts) [:filecheck-var (str/join " " texts)]
+     (instance? Exception lay) [:read-file (str "read: " (.getMessage ^Exception lay))]
+     :else
+     (let [st0 (enc/initial-state (= 64 (:rv run)) (:cpu run) (:mattr run))
+           syms0 (into {} (for [[_ k v] (re-seq #"--?defsym[= ](\w+)=(-?\w+)" (str (:cmd run)))] [k (Long/decode v)]))
+           k (statement-of lay (dec (long line)))
+           [st syms] (state-before (:items lay) st0 syms0 k)
+           fv (:fixup-value c)
+           rs (map #(judge-text % opts st syms bytes print) (fc-texts (joined texts)))]
+       (or (when (and (string? fv) objdump k)
+             ;; the run states the fixup, not the text: its own statement of the fixup's value, not llvm-objdump's view of the
+             ;; resolved object
+             (let [r (judge-fixup (first ((:items lay) k)) fv (:opts run) st syms bytes print)]
+               (if (= :pass (first r)) [:pass-input (second r)] r)))
+           (first (filter #(= :pass (first %)) rs))
+           (let [r (first rs)]
+             ;; the text does not stand alone (it does not read, or is not the whole instruction): the paired statement
+             (if (and k (#{:read :refused :print :mismatch :size} (first r)))
+               (let [ri (judge-input (first ((:items lay) k)) texts opts st syms bytes print)]
+                 (if (= :pass (first ri)) [:pass-input (second ri)] [(first r) (str (second r) " | by the statement: " (second ri))]))
+               r)))))))
+
+(defn check-file
+  "One MC test's row: {:stated N :met N :input N :by {CLASS N} :unmet {CLASS [ID ...]} :fails [[ID CLASS REASON]]}; :input the
+  cases met by their statement (judge-input), among :met."
+  ([^String path] (check-file path identity))
+  ([^String path print]
+   (let [src (asm/latin1 path)
+         cs (cases src)
+         lay (when (seq cs) (try (layout src) (catch Exception e e)))
+         rows (vec (for [c cs] (into [(:id c)] (judge-case lay c print))))
+         pass? #(#{:pass :pass-input} (second %))
+         by (frequencies (map second (remove pass? rows)))
+         fails (vec (remove pass? rows))]
+     (cond-> {:stated (count rows) :met (count (filter pass? rows)) :by (into (sorted-map) by)
+              :unmet (into (sorted-map) (for [[cl xs] (group-by second fails)] [cl (vec (sort-by #(Long/parseLong (first (str/split % #"/"))) (map first xs)))]))
+              :fails fails}
+       (some #(= :pass-input (second %)) rows) (assoc :input (count (filter #(= :pass-input (second %)) rows)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the controls
+
+(defn- tamper
+  "A printed line changed so that it states another instruction: its first register a0..a7/t0../s0.. or number changed."
+  ^String [^String p]
+  (or (first (for [[re f] [[#"%hi\(" "%lo("] [#"%lo\(" "%hi("] [#"%pcrel_hi\(" "%pcrel_lo("] [#"%pcrel_lo\(" "%pcrel_hi("]
+                           [#"\ba0\b" "a1"] [#"\ba1\b" "a2"] [#"\bt0\b" "t1"] [#"\bzero\b" "ra"] [#"\bra\b" "sp"] [#"\bsp\b" "gp"]
+                           [#"\bs0\b" "s1"] [#"\bft0\b" "ft1"] [#"\bv8\b" "v9"] [#"\b(\d+)\b" nil]]
+                   :when (re-find re p)]
+               (if f
+                 (str/replace-first p re f)
+                 (str/replace-first p re (str (inc (Long/parseLong (second (re-find re p)))))))))
+      (str p " ")))
+
+(defn control
+  "A negative control (bin/repr-asm --arch riscv64 print-check's, test/asm/controls-print-riscv64.txt):
+  - `tamper FILE ID`: the case's printed line changed (tamper) before it is held to the CHECK text, read again and assembled;
+  - `tamper-text FILE ID`: the CHECK text itself changed the same way in the source, so that the printed line meets it and the
+    bytes must catch it;
+  - `cross FILE ID FILE2 ID2`: the case judged against the other case's stated bytes (its own text and state);
+  - `cross-text FILE ID FILE2 ID2`: the case judged with the other case's text (printed, read again and assembled) against
+    its own bytes.
+  Each prints `differs` (the case fails, as it must), `same` (it passes) or `left` (a case not found, or one that does not
+  pass itself)."
+  [kind & args]
+  (let [find-case (fn [path id] (let [src (asm/latin1 path)] (first (filter #(= id (:id %)) (cases src)))))
+        lay-of (fn [path] (layout (asm/latin1 path)))
+        verdict (fn [r] (if (#{:pass :pass-input} (first r)) "same" "differs"))]
+    (case kind
+      "tamper" (let [[path id] args c (find-case path id)]
+                 (cond (nil? c) "left"
+                       (not (#{:pass :pass-input} (first (judge-case (lay-of path) c)))) "left"
+                       :else (verdict (judge-case (lay-of path) c tamper))))
+      "tamper-text" (let [[path id] args c (find-case path id)
+                          lay (when c (lay-of path))]
+                      (if (or (nil? c) (not (#{:pass :pass-input} (first (judge-case lay c)))))
+                        "left"
+                        (let [ts (vec (:texts c))]
+                          (verdict (judge-case lay (assoc c :texts (conj (pop ts) (tamper (str/trim (peek ts))))))))))
+      "cross" (let [[p1 i1 p2 i2] args a (find-case p1 i1) b (find-case p2 i2)]
+                (cond (or (nil? a) (nil? b)) "left"
+                      (not (#{:pass :pass-input} (first (judge-case (lay-of p1) a)))) "left"
+                      :else (verdict (judge-case (lay-of p1) (assoc a :bytes (:bytes b))))))
+      "cross-text" (let [[p1 i1 p2 i2] args a (find-case p1 i1) b (find-case p2 i2)]
+                     (cond (or (nil? a) (nil? b)) "left"
+                           (not (#{:pass :pass-input} (first (judge-case (lay-of p1) a)))) "left"
+                           :else (verdict (judge-case (lay-of p1) (assoc a :texts (:texts b)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the run, the record and its judgment
+
+(def header
+  (str ";; repr/asm's riscv64 print level (bin/repr-asm --arch riscv64 print-check; doc/asm/RISCV64-SURVEY.md, \"As built: RV9+, the\n"
+       ";; print level\"; RVS107 (a)): MC/RISCV's stated encodings, decode-check enc's cases (ID LINE/RUN), each CHECK text read into\n"
+       ";; forms, printed back from them equal to the text, read again to the same forms and assembled under the run's state to\n"
+       ";; the stated bytes, no LLVM tool. A file's :stated, :met, the rest by class (:by, test/asm/divergences-print-riscv64.edn)\n"
+       ";; and the unmet cases by class (:unmet). Written by `print-check --record`. Read with the Clojure reader.\n"))
+
+(defn- list-rows [^String lst]
+  (vec (for [l (str/split-lines (slurp lst)) :when (seq (str/trim l))
+             :let [[n path] (str/split l #"\t")]]
+         [n path])))
+
+(defn- pmap-rows [rows f]
+  (let [ex (java.util.concurrent.Executors/newFixedThreadPool (Integer/parseInt (or (System/getenv "REPR_ASM_THREADS") "4")))]
+    (try (let [fs (mapv (fn [x] (.submit ex ^java.util.concurrent.Callable (fn [] (f x)))) rows)]
+           (mapv #(.get ^java.util.concurrent.Future %) fs))
+         (finally (.shutdown ex)))))
+
+(def failing #{:crash :mismatch :size :reread :expands})
+
+(defn check
+  "The print level over LIST (NAME<tab>PATH): rows into WORK/print.tsv, the unmet cases with their reasons in
+  WORK/print-fails.txt."
+  [lst work]
+  (let [res (pmap-rows (list-rows lst) (fn [[n path]] [n (try (check-file path) (catch Throwable t {:stated 1 :met 0 :by {:crash 1} :unmet {:crash ["0/0"]} :fails [["0/0" :crash (str t)]]}))]))]
+    (spit (str work "/print.tsv") (apply str (for [[n row] res] (str n "\t" (pr-str (dissoc row :fails)) "\n"))))
+    (spit (str work "/print-fails.txt") (apply str (for [[n row] res [id cl why] (:fails row)] (str n ":" id "\t" (name cl) "\t" why "\n"))))))
+
+(defn judge
+  "The run's rows (WORK/print.tsv) against RESULTS: every file recorded and run, every case recorded met still met, every unmet
+  case in a class of CLASSES and none failing; with RECORD the record rewritten from the run (refused on a problem)."
+  [results work classes-path record]
+  (let [run (vec (for [l (str/split-lines (slurp (str work "/print.tsv"))) :when (seq l)
+                       :let [[n r] (str/split l #"\t" 2)]]
+                   [n (read-string r)]))
+        old (if (.exists (java.io.File. ^String results)) (read-string (slurp results)) [])
+        oldm (into {} old)
+        classes (set (map :id (read-string (slurp classes-path))))
+        problems (atom [])
+        unmet-ids (fn [r] (set (mapcat val (:unmet r))))]
+    (println (str "repr-asm print-check riscv64: " (reduce + (map (comp :met second) run)) " of " (reduce + (map (comp :stated second) run))
+                  " met in " (count run) " files; the rest " (pr-str (into (sorted-map) (apply merge-with + {} (map (comp :by second) run))))))
+    (doseq [[i r] run [cl n] (:by r)]
+      (cond (failing cl) (swap! problems conj (str "failing: " i " " n " " (name cl)))
+            (not (classes cl)) (swap! problems conj (str "unclassed: " i " " n " " (name cl)))))
+    (if (and (seq record) (empty? @problems))
+      (do (spit results (str header "[\n" (apply str (map (fn [[i r]] (str (pr-str [i r]) "\n")) (sort-by first run))) "]\n"))
+          (println (str "repr-asm: recorded " (count run) " rows into " results)))
+      (do (doseq [[i r] run :let [o (oldm i)]]
+            (cond (nil? o) (swap! problems conj (str "not recorded: " i))
+                  (not= (:stated r) (:stated o)) (swap! problems conj (str i ": " (:stated r) " cases, recorded " (:stated o)))
+                  :else (doseq [x (sort (remove (unmet-ids o) (unmet-ids r)))]
+                          (swap! problems conj (str "was met, now not: " i ":" x)))))
+          (doseq [[i] old :when (not (some #(= i (first %)) run))]
+            (swap! problems conj (str "recorded, not run: " i)))
+          (let [now (into {} run)]
+            (doseq [[i o] old :let [r (now i)] :when (and r (seq (remove (unmet-ids r) (unmet-ids o))))]
+              (swap! problems conj (str "met, recorded not (record it): " i " " (pr-str (sort (remove (unmet-ids r) (unmet-ids o))))))))))
+    (doseq [x (take 60 @problems)] (println (str "FAIL: " x)))
+    (when (> (count @problems) 60) (println (str "FAIL: ... " (- (count @problems) 60) " more")))
+    (when (empty? @problems) (println "repr-asm print-check riscv64: ok"))
+    (when (seq @problems) (System/exit 1))))
+
+(defn -main [verb & args]
+  (case verb
+    "check" (apply check args)
+    "judge" (apply judge args)
+    "control" (println (apply control args))
+    ;; one file's cases, a line each: ID CLASS REASON
+    "file" (doseq [[id cl why] (:fails (check-file (first args)))] (println (str id "\t" (name cl) "\t" why)))))

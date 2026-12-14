@@ -1,0 +1,726 @@
+(ns arbace.go.run
+  "bin/goi run ROOT NS [ARG...] (doc/go/GOI-SPEC.md §2.7, §11): an interpreted Go program in
+  program mode. The package of namespace NS is read from the forms root ROOT (its package file
+  ROOT/go/....ae), checked against the table's digest, built eagerly (so that the builder's
+  errors show before anything runs), initialized and run: os.Exit exits, an uncaught panic is
+  reported as gc reports it (status 2), os.Args is NS and the arguments.
+
+  What goi cannot run (§11.3) ends the run before it starts, on standard error:
+  goi: unsupported: REASON, status 125 (a form of a later milestone, an import neither listed in
+  the table nor interpreted); goi: error: MESSAGE, status 126 (a check error or a builder's
+  failure: goi's bug on a valid program)."
+  (:require [arbace.string :as str]
+            [arbace.go.repl :as repl]
+            [arbace.go.check.load :as load]
+            [arbace.go.check.env :as env]
+            [arbace.go.check.code :as code]
+            [arbace.go.check.types :as t]
+            [arbace.go.build :as b])
+  (:import (arbace.lang GoInterp)
+           (java.io File)))
+
+(defn- fail [status ^String kind ^String msg]
+  (binding [*out* *err*]
+    (println (str "goi: " kind ": " (first (str/split-lines (str msg)))))
+    (flush))
+  (System/exit status))
+
+(defn- package-file? [^File f]
+  (and (.isFile f) (str/ends-with? (.getName f) ".ae")
+       (with-open [r (java.io.BufferedReader. (java.io.FileReader. f))]
+         (let [l (first (remove #(or (str/blank? %) (str/starts-with? % ";")) (line-seq r)))]
+           (boolean (and l (str/starts-with? l "(ns ")))))))
+
+(defn- dir-test-root
+  "The directory of a directory test's packages (GOI-SPEC.md §11.2) that package file pf belongs
+  to: its nearest ancestor named *_dir, or its sibling STEM_dir for STEM_dir.ae; else nil."
+  ^File [^File pf]
+  (let [n (.getName pf)
+        sib (File. (.getParentFile pf) (str/replace n #"\.ae$" ""))]
+    (if (and (str/ends-with? n "_dir.ae") (.isDirectory sib))
+      sib
+      (loop [d (.getParentFile pf)]
+        (cond
+          (nil? d) nil
+          (str/ends-with? (.getName d) "_dir") d
+          :else (recur (.getParentFile d)))))))
+
+(defn- dir-test-index
+  "The packages of a directory test: import path -> package file (pf's own and those under its
+  test's directory)."
+  [^File pf]
+  (if-let [d (dir-test-root pf)]
+    (into {}
+          (for [^File f (cons pf (file-seq d))
+                :when (package-file? f)
+                :let [p (load/package-path-of f)]
+                :when p]
+            [p f]))
+    {}))
+
+(defn- no-assembly! [src]
+  (when-let [s (some #(when (str/ends-with? (str %) ".s") %) (get-in src [:opts :other-files]))]
+    (fail 125 "unsupported" (str "assembly (" (:path src) ": " s "): out of scope (§1.1)"))))
+
+(defn- no-linkname! [src]
+  (doseq [fi (:files src) d (:decls fi)
+          x (tree-seq coll? seq d)
+          :when (and (instance? arbace.lang.IObj x) (:go/linkname (meta x)))]
+    (fail 125 "unsupported" (str "go:linkname (" (:path src) ": " (:go/linkname (meta x)) "): out of scope (§1.1)"))))
+
+(defn- check! [src extra]
+  (no-assembly! src)
+  (no-linkname! src)
+  (let [r (repl/check-source src extra)
+        errs (:errors r)]
+    (when-let [bi (some #(when (= :BrokenImport (:code %)) %) errs)]
+      (fail 125 "unsupported" (str "an import neither in the table nor interpreted: " (:msg bi))))
+    (when (seq errs)
+      (fail 126 "error" (str "check: " (:path src) ": " (:file (first errs)) ":" (:line (first errs)) ": " (:msg (first errs)))))
+    r))
+
+(defn- imports-of
+  "The import paths package source src names (its local imports resolved)."
+  [src]
+  (let [li (get-in src [:opts :local-imports])]
+    (distinct
+      (for [fi (:files src)
+            spec (get-in fi [:opts :imports])
+            :let [p (if (vector? spec) (second spec) spec)]
+            :when (string? p)]
+        (get li p p)))))
+
+(declare full-forms? full-lines)
+
+(def ^:private small-kinds
+  "The basic types a leaf function's operations take without a call of the runtime (gc's amd64 and arm64 code: no string,
+  interface or complex operation), with their sizes."
+  {:bool 1 :int8 1 :uint8 1 :int16 2 :uint16 2 :int32 4 :uint32 4 :float32 4 :int 8 :uint 8 :int64 8 :uint64 8 :uintptr 8
+   :float64 8 :untyped-int 8 :untyped-float 8 :untyped-rune 4 :untyped-bool 1})
+
+(defn- small-type? [t] (contains? small-kinds t))
+
+(defn- type-size
+  "A local's size in bytes for the frame's estimate: a small basic type's, an array of one; nil (unknown: not a leaf) else."
+  [t]
+  (cond
+    (small-type? t) (small-kinds t)
+    (and (vector? t) (= :array (first t)) (number? (second t))) (when-let [e (type-size (nth t 2 nil))] (* (long (second t)) (long e)))
+    :else nil))
+
+(defn- tree-nodes
+  "The typed nodes (maps with :op) of a checker's tree, not through objects, types or scopes."
+  [x]
+  (cond
+    (map? x) (cons x (mapcat (fn [[k v]] (when-not (#{:refs :type :obj :scope :form :env :sig :callee} k) (tree-nodes v))) (when (:op x) x)))
+    (vector? x) (mapcat tree-nodes x)
+    (seq? x) (mapcat tree-nodes x)
+    :else nil))
+
+(defn- auto-nosplit?
+  "Whether gc makes the function of checker tree t NOSPLIT by itself (cmd/internal/obj/x86/obj6.go's preprocess, arm64's obj7.go
+  likewise: a leaf, no CALL but the zero-argument panics', with a frame under abi.StackSmall, 128 bytes, the frame pointer's 8
+  included), so its prologue has no stack check and no maymorestack call. Modelled from the typed tree, conservatively: every
+  node an operation on small basic types (a call, a string's, an interface's or a composite's operation, a map, a channel, an
+  allocation, a pointer's store (gc's write barrier) is a call of the runtime: not a leaf), and the locals' sizes summed under 120.
+  Not modelled: gc's spill slots and the calls its inliner removes (a function that calls only inlined ones is a leaf there)."
+  [t]
+  (let [ns (rest (tree-nodes (:body t)))
+        ok? (fn [n]
+              (case (:op n)
+                (:block :expr :if :for :return :label :const :const-decl :local-type :var-init :nil :local :place-local :place-read
+                 :field :place-field :index :place-index :deref :place-deref :target :result :directive) true
+                (:binary :unary) (and (small-type? (:type (:x n))) (or (nil? (:y n)) (small-type? (:type (:y n)))))
+                (:assign :op-assign :incdec :decl) true
+                :conv (and (small-type? (:type n)) (small-type? (:type (:x n))))
+                :place-global (small-type? (:type n))
+                false))
+        stores (for [n ns :when (#{:assign :op-assign :incdec} (:op n))
+                     p (concat (:lhs n) (when (:place n) [(:place n)]))
+                     :when (map? p)]
+                 (:type p))
+        val (fn [o] (if (instance? arbace.lang.IDeref o) @o o))
+        locals (for [n ns :when (= :decl (:op n)) o (:objs n)] (:type (val o)))
+        frame (reduce (fn [a t] (if-let [z (type-size t)] (+ a (long z)) 1000)) 0 (concat locals (map (comp :type val) (:params t))))]
+    (boolean (and (every? ok? ns) (every? small-type? (remove nil? stores)) (< (+ 8 frame) 128)))))
+
+(defn- maymorestack
+  "Package source src with gc's -d=maymorestack=PKG.FN applied (GOI_GCFLAGS, the run action's go
+  build flags, which bin/goi's check passes): gc's prologue of every function it compiles that
+  checks the stack (cmd/compile/internal/ssagen's maymorestack hook, obj's stack-split prologue)
+  calls FN first; goi's equivalent is a call of FN at the start of each declared function and method
+  body of the package gc compiles with the flag, the program's main package (the action's -gcflags
+  without a pattern), but FN itself, those marked //go:nosplit and those gc makes NOSPLIT itself, leaf
+  functions with a small frame (auto-nosplit?, from the package's check: queue 378's item 4), whose
+  prologue has no stack check. FN must be the package's own (a hook of another package is left: the
+  run is unchanged). Not modelled: the calls gc inlines (no prologue of their own), function literals,
+  and the package's generated init."
+  [src extra]
+  (let [flags (System/getenv "GOI_GCFLAGS")
+        [_ pkg hook] (when flags (re-find #"-d=(?:[^ ]*,)?maymorestack=([^ ,]+)\.([^ ,.]+)" flags))]
+    (if (and hook (or (= pkg (:path src)) (and (= pkg "main") (= "main" (:name src)))))
+      (let [hook-sym (symbol hook)
+            ;; the leaves gc makes NOSPLIT: by file, name and line (the trees and decl-infos run in the forms' order)
+            r (repl/check-source src extra false)
+            leaves (set (for [[t di] (map vector (:trees r) (:decl-infos r))
+                              :when (and (map? t) (= :func (:op t)) (#{:func :method} (:kind di)) (auto-nosplit? t))]
+                          [(:name (:file di)) (str (:form di)) (:line t)]))
+            instrument
+            (fn [fname d]
+              (if (and (seq? d) (#{'go/func 'go/method} (first d)))
+                (let [[head nm & more] d
+                      m (meta nm)]
+                  (if (or (= (name nm) hook) (:go/nosplit m) (:extern m)
+                          (contains? leaves [fname (name nm) (:line (meta d))]))
+                    d
+                    ;; doc?, :type-params X, the signature (the parameters vector, :results V), then the body
+                    (let [[pre more] (loop [pre [] xs more]
+                                       (cond
+                                         (string? (first xs)) (recur (conj pre (first xs)) (rest xs))
+                                         (= :type-params (first xs)) (recur (into pre (take 2 xs)) (drop 2 xs))
+                                         :else [pre xs]))
+                          sig (first more)
+                          more (rest more)
+                          [res body] (if (= :results (first more)) [(take 2 more) (drop 2 more)] [nil more])
+                          call (with-meta (list hook-sym) {:line (or (:line (meta d)) (:line m) 1)})]
+                      (with-meta (apply list head nm (concat pre [sig] res [call] body)) (meta d)))))
+                d))]
+        (when (System/getenv "GOI_MAYMORESTACK_TRACE")
+          (binding [*out* *err*] (println "goi: maymorestack: leaves (NOSPLIT, no hook):" (sort (map second leaves)))))
+        (update src :files (fn [fs] (mapv (fn [fi] (update fi :decls (fn [ds] (mapv #(instrument (:name fi) %) ds)))) fs))))
+      src)))
+
+(defn- convert-hash!
+  "gc's -d=converthash=qy (or =y) in the run's go build flags (GOI_GCFLAGS), by goi's GOARCH (the run's :config, the table's):
+  every function's float-to-integer conversions are the new ones (gc's ConvertHash matching every position): on amd64 the
+  builder's SatFto* nodes (arbace.go.build/convert-hash :amd64; AMD64.rules' Cvt*Fto* under ConvertHash); on arm64, whose signed
+  and 64-bit conversions are native either way (FCVTZS, FCVTZU: saturating, a NaN 0), only a uint32's, which ssagen reverts to
+  the old one (through int64) when the hash does not match (SatA64FtoU32, :arm64; queue 378's item 5). Another architecture, or
+  another hash (a bisection's bit pattern): left as the default."
+  [src]
+  (when-let [flags (System/getenv "GOI_GCFLAGS")]
+    (when (and (#{"amd64" "arm64"} (get-in src [:config :goarch]))
+               (re-find #"-d=(?:[^ ]*,)?converthash=q?y(?:[ ,]|$)" flags))
+      (reset! b/convert-hash (keyword (get-in src [:config :goarch]))))))
+
+(defn run
+  "Runs the program of package file pf (forms root root) with args: its exit status. The
+  interpreted packages it imports (a directory test's) are checked, defined and initialized
+  first, in dependency order."
+  [root ^File pf args]
+  (reset! b/program-mode true)
+  ;; program mode's depth limit (1,000,000, or ARBACE_GOI_DEPTH) and the goroutines' stack sized for it (GC42 (b))
+  (b/set-depth-limit! true)
+  ;; os.Args, and goi's program mode from now on (its warnings at the REPL only)
+  (b/op "SetOSArgs" (object-array (cons (str (.getName pf)) args)))
+  (let [src (cond-> (load/package-source {:dir root} nil @repl/config pf)
+              (full-forms? root pf) (full-lines true))
+        _ (when (empty? (:files src)) (fail 125 "unsupported" "no Go files for the configuration"))
+        index (delay (dir-test-index pf))
+        srcs (atom {})
+        inits (volatile! {})
+        deps (volatile! {})
+        extra (fn [path] (get @srcs path))
+        define (fn [src r]
+                 (let [st (atom {:path (:path src) :name (:name src) :ns (symbol (str "goi.run." (:name src))) :config (:config src)
+                                 :opts (:opts src) :pf (:pf src) :files (vec (:files src)) :funcs {} :globals {} :types {}})]
+                   (swap! repl/packages assoc (:path src) st)
+                   (let [d (try (repl/define! st r {:vars? false :eager true})
+                                ;; go:embed's errors (GS14): the program's, as a check's
+                                (catch arbace.lang.ExceptionInfo ex
+                                  (if-let [er (first (:go/errors (ex-data ex)))]
+                                    (fail 126 "error" (str "check: " (:path src) ": " (:file er) ":" (:line er) ": " (:msg er)))
+                                    (throw ex))))]
+                     (vswap! inits assoc (:path src) (cons (:inits d) (:init-funcs d)))
+                     (vswap! deps assoc (:path src) (set (filter #(contains? @srcs %) (imports-of src))))
+                     d)))
+        ;; Go's order (go1.21): the first package by import path whose imports are initialized
+        init-order (fn []
+                     (loop [done [] left (set (keys @inits))]
+                       (if (empty? left)
+                         done
+                         (let [p (first (sort (filter #(every? (set done) (get @deps %)) left)))]
+                           (recur (conj done (or p (first (sort left)))) (disj left (or p (first (sort left)))))))))]
+    ;; the interpreted imports: each loaded once, its own imports first
+    (letfn [(load! [path seen]
+              (when-not (or (contains? @srcs path) (repl/listed? path) (contains? seen path))
+                (when-let [^File f (get @index path)]
+                  (let [s (cond-> (load/package-source {:dir root} path @repl/config f)
+                            (full-forms? root f) (full-lines true))]
+                    (doseq [p (imports-of s)] (load! p (conj seen path)))
+                    (when-not (contains? @srcs path)
+                      (let [r (check! s extra)]
+                        (swap! srcs assoc path s)
+                        (define s r)))))))]
+      (doseq [p (imports-of src)] (load! p #{(:path src)})))
+    (convert-hash! src)
+    (let [src (maymorestack src extra)
+          r (check! src extra)
+          _ (swap! srcs assoc (:path src) src)
+          {:keys [main]} (define src r)]
+      (when-not main
+        (fail 126 "error" "no main function"))
+      (b/op "RunProgram" (object-array (mapcat @inits (init-order))) main))))
+
+(def ^:private ^:dynamic *pos-key*
+  "A function from a raw position [line col] to the :line value a form takes (key-lines'
+  keys), or nil: the line."
+  nil)
+
+(def ^:private ^:dynamic *gc-pos*
+  "Whether a call's line is its ( and an index or slice expression's its [ (gc's syntax tree
+  positions them there: the line of a frame, a panic in it or runtime.Caller's), for a
+  program's run; else the node's first."
+  false)
+
+(defn- raw-lines
+  "Form x of raw forms read from text, the lines mode :lines writes from the positions mode
+  :full writes (doc/go/SPEC.md §10.2), as the converter's in-memory forms carry them: each
+  form's :line its node's first line (its :go/pos' least; a vector's its children's), not the
+  reader's (a vector's, a symbol's, a list's written after its line); a function's :go/end its
+  closing brace's line; a literal child's line its :go/breaks entry, from :go/apos. Each form
+  given a line also keeps its first position as :go/raw [line col]; with *pos-key*, the :line
+  values are its keys of the positions."
+  [x]
+  (let [walk-meta (fn [m] (cond-> m (contains? m :tag) (update :tag raw-lines)))
+        x' (cond
+             (seq? x) (with-meta (apply list (map raw-lines x)) (some-> (meta x) walk-meta))
+             (vector? x) (with-meta (mapv raw-lines x) (some-> (meta x) walk-meta))
+             (map? x) (with-meta (into {} (map (fn [[k v]] [(raw-lines k) (raw-lines v)])) x) (some-> (meta x) walk-meta))
+             (symbol? x) (with-meta x (some-> (meta x) walk-meta))
+             :else x)
+        m (when (instance? arbace.lang.IObj x') (meta x'))
+        pos (:go/pos m)
+        ;; (not a comment group's: a node's :doc and :comment); a vector's from its literals and
+        ;; children first (a spec's :go/pos may hold its declaration's: an import group's
+        ;; first spec, the group's import keyword and parentheses)
+        least (fn [ps] (some->> ps (filter #(and (vector? %) (number? (first %)))) seq
+                                (reduce (fn [a b] (if (neg? (compare (vec (take 2 b)) (vec (take 2 a)))) b a)))))
+        p (or (when (vector? x')
+                (least (concat (vals (:go/apos m))
+                               (keep #(when (instance? arbace.lang.IMeta %) (:go/raw (meta %))) x'))))
+              (when (and *gc-pos* (seq? x') (map? pos) (vector? (:lparen pos)) (vector? (:rparen pos))) (:lparen pos))
+              (when (and *gc-pos* (seq? x') (map? pos) (#{'aget 'subslice} (first x')) (vector? (:lbrack pos))) (:lbrack pos))
+              (when (map? pos) (least (vals (apply dissoc pos [:doc :comment])))))
+        pk (or *pos-key* first)
+        ;; a function's closing brace (mode :lines' :go/end), a literal child's line (its
+        ;; :go/breaks, from :go/apos)
+        end (when (map? pos) (when-let [r (:rbrace pos)] (when (vector? r) (pk r))))
+        apos (:go/apos m)]
+    (if (or p end (seq apos))
+      (vary-meta x' (fn [m] (cond-> m
+                              p (assoc :line (pk p) :go/raw p)
+                              end (assoc :go/end end)
+                              (seq apos) (assoc :go/breaks (vec (for [[i q] (sort apos) :when (vector? q)] [i (pk q)]))))))
+      x')))
+
+(defn- directives
+  "gc's line directives of a Go file from its comments (mode :full's go/file :go/comments, [line
+  col text] each; cmd/compile/internal/syntax's updateBase): [line col file base] each, from
+  position [line col] on line base + (l - line) of file (nil: the Go file itself; \"\": ??), in
+  order. A //line comment at a line's start begins at the next line; a /*line comment right
+  after it; FILE:LINE:COL with an empty FILE keeps the file before."
+  [comments]
+  (loop [cs (sort-by #(vec (take 2 %)) comments) prev nil acc []]
+    (if-let [[l c ^String t] (first cs)]
+      (let [[body from] (cond
+                          (and (= 1 (long c)) (str/starts-with? t "//line ")) [(subs t 7) [(inc (long l)) 1]]
+                          (and (str/starts-with? t "/*line ") (str/ends-with? t "*/"))
+                          [(subs t 7 (- (count t) 2)) [l (+ (long c) (count t))]]
+                          :else nil)
+            d (when body
+                (or (when-let [[_ f n _c] (re-find #"^(.*):([0-9]+):([0-9]+)$" body)]
+                      [(if (= "" f) prev f) (Long/parseLong n)])
+                    (when-let [[_ f n] (re-find #"^(.*):([0-9]+)$" body)]
+                      [f (Long/parseLong n)])))]
+        (if (and d (pos? (long (second d))))
+          (recur (rest cs) (first d) (conj acc [(first from) (second from) (first d) (second d)]))
+          (recur (rest cs) prev acc)))
+      acc)))
+
+(defn- key-lines
+  "File entry fi of mode :full's forms whose Go file has /*line directives (positions within a
+  line, which a frame's line alone cannot follow): its forms' lines made keys of their raw
+  positions (line × 1000 + column), and :line-keys, a //line directive for each key used (its
+  line the key less one), which gives the key gc's file and line (the builder's line-dirs!,
+  the back end's CodeLineDirs: GOI-SPEC.md, \"Since v1: frames\"); else fi as raw-lines makes it."
+  [fi]
+  (let [cs (:go/comments (meta (:file fi)))
+        ds (when (some #(str/starts-with? (str (nth % 2)) "/*line ") cs) (directives cs))]
+    (if (empty? ds)
+      (cond-> (update fi :decls (fn [d] (mapv raw-lines d)))
+        (:file fi) (update :file raw-lines)
+        (get-in fi [:opts :imports]) (update-in [:opts :imports] raw-lines))
+      (let [used (java.util.TreeMap.)
+            pk (fn [[l c]]
+                 (let [k (+ (* 1000 (long l)) (min 999 (long c)))]
+                   (when-not (.containsKey used k)
+                     (let [d (last (filter (fn [[dl dc]] (neg? (compare [(long dl) (long dc)] [(long l) (long (inc c))]))) ds))
+                           [f n] (if d [(nth d 2) (+ (long (nth d 3)) (- (long l) (long (first d))))] [nil l])]
+                       (.put used k [(if (nil? f) (:name fi) f) n])))
+                   k))
+            fi (binding [*pos-key* pk]
+                 (cond-> (update fi :decls (fn [d] (mapv raw-lines d)))
+                   (:file fi) (update :file raw-lines)
+                   (get-in fi [:opts :imports]) (update-in [:opts :imports] raw-lines)))]
+        (assoc fi :line-keys (vec (for [[k [f n]] used] {:line (dec (long k)) :text (str "//line " f ":" n)})))))))
+
+(defn- full-forms?
+  "Whether the package file pf (forms root root) is of mode :full (its go/package's :positions)."
+  [root ^File pf]
+  (boolean (re-find #":positions :full" (slurp pf))))
+
+(defn full-lines
+  "Package source src of mode :full's forms (or raw forms), each form given the lines mode
+  :lines writes (raw-lines), its :go/ metadata kept for the checker's columns and spellings.
+  keys: a program's run, whose files with /*line directives take key-lines' keys."
+  ([src] (full-lines src false))
+  ([src keys]
+   (binding [*gc-pos* keys]
+   (update src :files (fn [fs] (mapv #(if keys
+                                        (key-lines %)
+                                        (cond-> (update % :decls (fn [ds] (mapv raw-lines ds)))
+                                          (:file %) (update :file raw-lines)
+                                          (get-in % [:opts :imports]) (update-in [:opts :imports] raw-lines)))
+                                     fs))))))
+
+(defn- line-map
+  "gc's line directives of the Go file at path (cmd/compile/internal/syntax's updateBase): a
+  comment //line FILE:LINE or //line FILE:LINE:COL at a line's start makes the next line LINE of
+  FILE; a comment /*line FILE:LINE[:COL]*/ anywhere makes the position right after it LINE of
+  FILE (an empty FILE: \"\", or with COL the file before; a relative FILE joined to the source's
+  directory as gc does, which the judge's base name matching takes alike, so written as given).
+  A function of [file line col] (the checker's position; col nil when unknown: before any
+  directive of its line) to gc's [file line]; nil when the file has no line directive."
+  [^String path]
+  (let [text (slurp path)]
+    (when (or (str/includes? text "//line ") (str/includes? text "/*line "))
+      (let [ls (vec (str/split-lines text))
+            ;; [end-line end-col file base]: from position [end-line end-col] on, line base + (l - end-line) of file
+            ds (loop [i 0 prev nil acc []]
+                 (if (= i (count ls))
+                   acc
+                   (let [l (nth ls i)
+                         parse (fn [text]
+                                 (or (when-let [[_ f n _c] (re-find #"^(.*):([0-9]+):([0-9]+)$" text)]
+                                       [(if (= "" f) prev f) (Long/parseLong n)])
+                                     (when-let [[_ f n] (re-find #"^(.*):([0-9]+)$" text)]
+                                       [f (Long/parseLong n)])))
+                         ;; the line's directives in order: [end-line end-col file base]
+                         found (concat
+                                 (when (str/starts-with? l "//line ")
+                                   (when-let [d (parse (subs l 7))] [[(+ i 2) 1 d]]))
+                                 (when-not (str/starts-with? l "//")
+                                   (for [m (re-seq #"/\*line ([^*]*)\*/" l)
+                                         :let [d (parse (second m))]
+                                         :when d]
+                                     [(inc i) (+ 1 (.indexOf ^String l ^String (first m)) (count (first m))) d])))
+                         [acc prev] (reduce (fn [[acc prev] [el ec [f n]]]
+                                              (if (pos? (long n)) [(conj acc [el ec f n]) f] [acc prev]))
+                                            [acc prev] found)]
+                     (recur (inc i) prev acc))))]
+        (when (seq ds)
+          (fn [file ^long line col]
+            (let [c (long (or col 0))]
+              (if-let [[el _ f n] (last (filter (fn [[el ec]] (or (> line (long el)) (and (= line (long el)) (>= c (long ec))))) ds))]
+                [(or f file) (+ (long n) (- line (long el)))]
+                [file line]))))))))
+
+(declare typeassert-lines print-type-lines)
+
+(defn errorcheck
+  "Checks the package of package file pf (forms root root) without running it (GR7b, the
+  errorcheck programs of §11): its errors on standard output as gc prints them with -C, one
+  FILE:LINE: MESSAGE each (a message's further lines indented by a tab), in the checker's
+  order; the status 1 when there are errors, else 0. What goi cannot check ends it as a run's:
+  goi: unsupported (125), goi: error (126). max-errors (gc without -e: 10, GR10): the first
+  max-errors printed, then gc's FILE:LINE: too many errors at the last one's position. raw:
+  the forms are repr/go's raw forms of an invalid program (doc/go/CONVERTER-NOTES.md, \"Raw
+  forms\"; doc/go/GO-PARSER-SURVEY.md GP6, GPS9 (b)), checked in the checker's resolve mode
+  (GOI-SPEC.md §3.10), its answers dropped. front: the Go file the forms are of, whose errors of
+  gc's front end beside its type checker come from gc's syntax and noder's port
+  (arbace.repr.go.syntax, doc/go/GO-PARSER-SURVEY.md GPS39 (b), GPS41 (c)): the parse's (its
+  branch checks, noder's pragmas') in place of the checker's own branch errors (types2's
+  IgnoreBranchErrors), merged by position; when there are none and the checker reports none,
+  the declarations' checks of noder's writer (decl-errors), and when there are none of those,
+  gc's checks of its types' sizes (arbace.go.check.code/size-errors)."
+  [root ^File pf lang max-errors raw front & [gcflags]]
+  (let [src (cond-> (load/package-source {:dir root} nil @repl/config pf)
+              lang (assoc-in [:config :lang] lang)
+              (or raw (full-forms? root pf)) full-lines
+              raw (assoc :answers (java.util.HashMap.)))
+        _ (when (empty? (:files src)) (fail 125 "unsupported" "no Go files for the configuration"))
+        _ (no-assembly! src)
+        ;; the types written, for gc's size checks after the declarations' (front)
+        sizes (when front (atom []))
+        ;; gc compiles the file against the whole standard library (Go's test driver's importcfg): with
+        ;; std's forms at hand an internal std package neither listed nor interpreted is imported from them
+        std-root (:std gcflags)
+        r (binding [env/*sizes* sizes
+                    repl/*internal-ok* (boolean std-root)]
+            (repl/check-source src (fn [path]
+                                     (when (and std-root (repl/internal-std? path))
+                                       (load/package-source {:dir std-root} path @repl/config)))
+                               false))
+        errs (:errors r)]
+    (when-let [bi (some #(when (= :BrokenImport (:code %)) %) errs)]
+      (fail 125 "unsupported" (str "an import neither in the table nor interpreted: " (:msg bi))))
+    (when-let [u (some #(when-let [u (:unsupported %)] [(:file %) u]) (:decl-infos r))]
+      (fail 125 "unsupported" (str "a declaration goi's checker does not check (" (:name (first u)) "): " (second u))))
+    ;; as gc prints them (base.FlushErrors): sorted by position (the checker's are, by file and
+    ;; line), an error equal to the one before it printed once; the converter's annotations are
+    ;; go/types' over an invalid program, their disagreements not the program's errors
+    (let [errs (cond->> (remove #(= :AnnotationMismatch (:code %)) errs)
+                 front (remove #(= :BranchError (:code %))))
+          ;; gc's noder: a language version error names the version's origin
+          file-lang (into {} (for [fi (:files src)] [(:name fi) (get-in fi [:opts :lang])]))
+          vmsg (fn [e]
+                 (let [m (:msg e)]
+                   (if (re-find #"requires go[0-9]+\.[0-9]+ or later" m)
+                     (if-let [fl (file-lang (:file e))]
+                       (str m " (file declares //go:build " fl ")")
+                       (str m " (-lang was set to " (or lang (get-in src [:config :lang])) "; check go.mod)"))
+                     m)))
+          ;; gc's positions follow the file's //line directives (front: the Go file; gc's syntax's
+          ;; errors follow them already)
+          lmap (when front (line-map front))
+          relocate (fn [^String l]
+                     (if-let [[_ f n m] (when lmap (re-find #"(?s)^(.*?):([0-9]+): (.*)$" l))]
+                       (let [[f n] (lmap f (Long/parseLong n) nil)] (str f ":" n ": " m))
+                       l))
+          lines (for [e errs]
+                  (let [[f n] (if (and lmap (:line e)) (lmap (:file e) (long (:line e)) (:col e)) [(:file e) (:line e)])]
+                    (str f ":" n ": " (vmsg e))))
+          lines (if front
+                  (let [_ (require 'arbace.repr.go.syntax)
+                        name (.getName (File. ^String front))
+                        noder (:lines ((resolve 'arbace.repr.go.syntax/file-errors) front name (:mode gcflags)))
+                        ;; base.FlushErrors: sorted by position (file, line), stable
+                        pos (fn [^String l] (let [[_ f n] (re-find #"^(.*?):([0-9]+): " l)]
+                                              [(or f "") (if n (Long/parseLong n) 0)]))
+                        merged (sort-by pos (concat lines noder))]
+                    (if (seq merged)
+                      merged
+                      (let [d ((resolve 'arbace.repr.go.syntax/decl-errors) front name lang (:mode gcflags))]
+                        ;; then the reader's: gc's types' sizes (types.CalcSize), as gc reports them
+                        ;; when nothing before them did (GOI-SPEC.md, "Since v1: gc's size checks")
+                        (if (seq d) d (map relocate (code/size-errors @sizes))))))
+                  lines)
+          lines (dedupe lines)
+          ;; gc's -m (doc/go/GOI-SPEC.md, "Since v1: gc's escape analysis"): when the package has no
+          ;; errors, the escape analysis' diagnostics (arbace.go.escape), at gc's positions
+          errs? (boolean (seq lines))
+          lines (if (and (not errs?) (pos? (long (or (:m gcflags) 0))))
+                  (let [_ (require 'arbace.go.escape)
+                        analyze (resolve 'arbace.go.escape/analyze)
+                        el (with-bindings {(resolve 'arbace.go.escape/*import-root*) (:std gcflags)
+                                           (resolve 'arbace.go.escape/*gc-pkgpath*) (:pkgpath (:mode gcflags))
+                                           (resolve 'arbace.go.escape/*tag-cache*) (:tag-cache gcflags)
+                                           (resolve 'arbace.go.escape/*debug*) (merge {:zerocopy 1} (:debug gcflags))
+                                           (resolve 'arbace.go.escape/*inline*) (boolean (:inline gcflags))}
+                             (analyze r (:m gcflags)))]
+                    (for [[f l m] el] (relocate (str f ":" l ": " m))))
+                  lines)
+          ;; gc's -d=defer: each defer open-coded, stack- or heap-allocated (arbace.go.escape/defer-lines)
+          lines (if (and (not errs?) (pos? (long (get (:debug gcflags) :defer 0))))
+                  (let [_ (require 'arbace.go.escape)
+                        dl (with-bindings {(resolve 'arbace.go.escape/*import-root*) (:std gcflags)
+                                           (resolve 'arbace.go.escape/*gc-pkgpath*) (:pkgpath (:mode gcflags))
+                                           (resolve 'arbace.go.escape/*tag-cache*) (:tag-cache gcflags)
+                                           (resolve 'arbace.go.escape/*debug*) (merge {:zerocopy 1} (:debug gcflags))
+                                           (resolve 'arbace.go.escape/*inline*) (boolean (:inline gcflags))}
+                             ((resolve 'arbace.go.escape/defer-lines) r (boolean (get (:debug gcflags) :N))))]
+                    (concat lines (for [[f l m] dl] (relocate (str f ":" l ": " m)))))
+                  lines)
+          ;; gc's -d=append,slice: x = append(x, ...)'s len-only update, x[:]'s omitted slice operation
+          ;; (arbace.go.escape/append-slice-lines)
+          lines (let [dbg (:debug gcflags)
+                      app? (pos? (long (get dbg :append 0)))
+                      sl? (pos? (long (get dbg :slice 0)))]
+                  (if (and (not errs?) (or app? sl?))
+                    (let [_ (require 'arbace.go.escape)
+                          al (with-bindings {(resolve 'arbace.go.escape/*import-root*) (:std gcflags)
+                                           (resolve 'arbace.go.escape/*gc-pkgpath*) (:pkgpath (:mode gcflags))
+                                             (resolve 'arbace.go.escape/*tag-cache*) (:tag-cache gcflags)
+                                             (resolve 'arbace.go.escape/*debug*) (merge {:zerocopy 1} dbg)
+                                             (resolve 'arbace.go.escape/*inline*) (boolean (:inline gcflags))}
+                               ((resolve 'arbace.go.escape/append-slice-lines) r app? sl? (boolean (get dbg :N))))]
+                      (concat lines (for [[f l m] al] (relocate (str f ":" l ": " m)))))
+                    lines))
+          ;; gc's -d=escapedebug: walk's dataWord, how each conversion to an interface avoids an allocation
+          ;; (arbace.go.escape/dataword-lines)
+          lines (if (and (not errs?) (pos? (long (get (:debug gcflags) :escapedebug 0))))
+                  (let [_ (require 'arbace.go.escape)
+                        dl (with-bindings {(resolve 'arbace.go.escape/*import-root*) (:std gcflags)
+                                           (resolve 'arbace.go.escape/*gc-pkgpath*) (:pkgpath (:mode gcflags))
+                                           (resolve 'arbace.go.escape/*tag-cache*) (:tag-cache gcflags)
+                                           (resolve 'arbace.go.escape/*debug*) (merge {:zerocopy 1} (:debug gcflags))
+                                           (resolve 'arbace.go.escape/*inline*) (boolean (:inline gcflags))}
+                             ((resolve 'arbace.go.escape/dataword-lines) r))]
+                    (concat lines (for [[f l m] dl] (relocate (str f ":" l ": " m)))))
+                  lines)
+          ;; gc's -d=typeassert: its SSA builder's type assertions, inlined or a runtime call
+          lines (if (and (not errs?) (pos? (long (get (:debug gcflags) :typeassert 0))))
+                  (concat lines (for [[f l m] (typeassert-lines r)] (relocate (str f ":" l ": " m))))
+                  lines)
+          ;; the errors of gc's phases after type checking that goi decides from the checked trees, when
+          ;; nothing before them did: under -+ the escape analysis' and walk's of a runtime package
+          ;; (arbace.go.escape/runtime-lines), and walk's arguments print and println cannot print
+          ;; (print-type-lines)
+          late (when-not errs?
+                 (concat
+                   (when (:runtime (:mode gcflags))
+                     (let [_ (require 'arbace.go.escape)]
+                       (with-bindings {(resolve 'arbace.go.escape/*import-root*) (:std gcflags)
+                                       (resolve 'arbace.go.escape/*gc-pkgpath*) (:pkgpath (:mode gcflags))
+                                       (resolve 'arbace.go.escape/*tag-cache*) (:tag-cache gcflags)
+                                       (resolve 'arbace.go.escape/*debug*) (merge {:zerocopy 1} (:debug gcflags))
+                                       (resolve 'arbace.go.escape/*inline*) (boolean (:inline gcflags))}
+                         ((resolve 'arbace.go.escape/runtime-lines) r))))
+                   (print-type-lines r)))
+          lines (concat lines (for [[f l m] (sort (distinct late))] (relocate (str f ":" l ": " m))))
+          errs? (or errs? (boolean (seq late)))
+          ;; gc's base.ErrorfAt: at the max-errors-th error (after its repeats are dropped) the
+          ;; errors are flushed and the compilation ends with too many errors at its position
+          lines (if (and max-errors (>= (count lines) max-errors))
+                  (let [ls (vec (take max-errors lines))
+                        pos (re-find #"^[^:]*:[0-9]+" (peek ls))]
+                    (conj ls (str pos ": too many errors")))
+                  lines)]
+      (doseq [l lines] (println l))
+      (flush)
+      (if errs? 1 0))))
+
+(defn- print-type-lines
+  "walk's walkPrint (Go 1.27.1's src/cmd/compile/internal/walk/builtin.go): an argument of print or
+  println whose type is an array or a struct (named or not) has no printer of the runtime's, an
+  error (badtype: \"illegal types for operand: println\") at the call's line, once a line; [file
+  line message], sorted. Generic functions are left out (gc reports at their instances, whose
+  arguments' types the shapes decide)."
+  [r]
+  (let [out (volatile! #{})]
+    (doseq [d (:decl-infos r)
+            :when (and (:tree d) (not (:generic d)))
+            :let [f (:file d)
+                  file (cond (string? f) f (map? f) (:name f) :else nil)]]
+      (letfn [(walk [x]
+                (cond
+                  (map? x) (do (when (and (= :call (:op x)) (= :builtin (:kind x)) (#{"print" "println"} (:builtin x)) (:line x)
+                                          (some #(#{:array :struct} (when-let [ty (:type %)] (t/kind-of ty))) (:args x)))
+                                 (vswap! out conj [file (long (:line x)) (str "illegal types for operand: " (:builtin x))]))
+                               (doseq [[k v] x]
+                                 (when-not (#{:type :to :sig :field :method :recv-type :iface :form :obj} k) (walk v))))
+                  (sequential? x) (doseq [v x] (walk v))
+                  :else nil))]
+        (walk (:tree d))))
+    (sort @out)))
+
+(defn- typeassert-lines
+  "gc's -d=typeassert (ssagen's dottype1, Go 1.27.1's src/cmd/compile/internal/ssagen/ssa.go): at
+  each type assertion x.(T) of the package's code, plain or comma-ok, \"type assertion inlined\",
+  or \"type assertion not inlined\" where T is a non-empty interface (a call of the runtime's
+  typeAssert); [file line message], sorted. Generic functions are left out (gc reports at their
+  instances' dynamic assertions, which goi's trees do not stencil), as are type switches (walk
+  compiles them without dottype1)."
+  [r]
+  (let [out (volatile! #{})]
+    (doseq [d (:decl-infos r)
+            :when (and (:tree d) (not (:generic d)))
+            :let [f (:file d)
+                  file (cond (string? f) f (map? f) (:name f) :else nil)]]
+      (letfn [(walk [x]
+                (cond
+                  (map? x) (do (when (and (= :assert (:op x)) (:line x))
+                                 (let [u (t/under (:to x))
+                                       inl (not (and (vector? u) (= :interface (nth u 0)) (not (t/empty-interface? (:to x)))))]
+                                   (vswap! out conj [file (long (:line x)) (if inl "type assertion inlined" "type assertion not inlined")])))
+                               (doseq [[k v] x]
+                                 (when-not (#{:type :to :sig :field :method :recv-type :iface :form :obj} k) (walk v))))
+                  (sequential? x) (doseq [v x] (walk v))
+                  :else nil))]
+        (walk (:tree d))))
+    (sort @out)))
+
+(defn -main
+  "bin/goi run's Arbace side: ROOT NS [ARG...]; --errorcheck [--lang goV] [--max-errors N] [--raw]
+  [--gc-front FILE] ROOT NS: the package's errors (errorcheck), checked at language version goV
+  (gc's -lang) when given, at most N of them then gc's too many errors (gc without -e); --raw: ROOT
+  holds repr/go's raw forms of the program (GP6), checked in the resolve mode; --gc-front: the
+  errors of gc's front end beside its type checker from FILE, the program's Go file (GPS41 (c))."
+  [& args]
+  ;; --escape-warm STD CACHE ROOT NS...: the escape tags of the packages the programs import (and
+  ;; theirs), made one program after another into CACHE before a check's parallel runs read them
+  ;; --escape-order STD CACHE PKG...: the packages the warm-up makes with gc's inliner, one a line
+  ;; (their imports first, those kept left out); --escape-warm-pkg STD CACHE PKG: one of them
+  (when (#{"--escape-order" "--escape-warm-pkg"} (first args))
+    (let [[mode std cache & pkgs] args]
+      (require 'arbace.go.escape)
+      (with-bindings {(resolve 'arbace.go.escape/*import-root*) std
+                      (resolve 'arbace.go.escape/*tag-cache*) cache}
+        (if (= mode "--escape-order")
+          (doseq [p ((resolve 'arbace.go.escape/warm-order) pkgs)] (println p))
+          (doseq [p pkgs] ((resolve 'arbace.go.escape/warm-package!) p))))
+      (flush)
+      (System/exit 0)))
+  (when (= "--escape-warm" (first args))
+    (let [[std cache root & nss] (rest args)]
+      (require 'arbace.go.escape)
+      (doseq [ns-name nss]
+        (try
+          (let [pf (File. (str root "/" (load/ns->file ns-name)))
+                src (load/package-source {:dir root} nil @repl/config pf)
+                r (binding [env/*sizes* nil] (repl/check-source src (fn [_] nil) false))]
+            (when (empty? (:errors r))
+              (with-bindings {(resolve 'arbace.go.escape/*import-root*) std
+                              (resolve 'arbace.go.escape/*tag-cache*) cache}
+                ((resolve 'arbace.go.escape/analyze) r 0))))
+          (catch Throwable ex
+            (binding [*out* *err*] (println "escape-warm:" ns-name (.getMessage ex))))))
+      (System/exit 0)))
+  (when (= "--errorcheck" (first args))
+    (let [[opts args] (loop [opts {} as (rest args)]
+                        (case (first as)
+                          "--lang" (recur (assoc opts :lang (second as)) (drop 2 as))
+                          "--max-errors" (recur (assoc opts :max (Long/parseLong (second as))) (drop 2 as))
+                          "--raw" (recur (assoc opts :raw true) (rest as))
+                          "--gc-front" (recur (assoc opts :front (second as)) (drop 2 as))
+                          ;; gc's -m (its level), -d=escapemutationscalls=N,zerocopy=N, the forms of the
+                          ;; standard library for other packages' escape tags and their cache
+                          "--escape" (recur (assoc-in opts [:gc :m] (Long/parseLong (second as))) (drop 2 as))
+                          "--escape-debug" (recur (assoc-in opts [:gc :debug] (read-string (second as))) (drop 2 as))
+                          "--escape-std" (recur (assoc-in opts [:gc :std] (second as)) (drop 2 as))
+                          "--escape-cache" (recur (assoc-in opts [:gc :tag-cache] (second as)) (drop 2 as))
+                          ;; gc's -std, -+, -complete and -p: {:std true :runtime true :complete true :pkgpath P}
+                          "--gc-mode" (recur (assoc-in opts [:gc :mode] (read-string (second as))) (drop 2 as))
+                          ;; gc's inliner on (no -l): its decisions before the escape analysis
+                          "--inline" (recur (assoc-in opts [:gc :inline] true) (rest as))
+                          [opts as]))
+          lang (:lang opts)
+          [root ns-name] args
+          pf (File. (str root "/" (load/ns->file ns-name)))]
+      (when-not (.isFile pf) (fail 126 "error" (str "no package file " pf)))
+      (System/exit (int (try (errorcheck root pf lang (:max opts) (:raw opts) (:front opts) (:gc opts))
+                             (catch Throwable ex
+                               (let [d (ex-data ex)
+                                     u (or (:goi/unsupported d)
+                                           (when-let [m (.getMessage ex)] (when (str/includes? m "not supported by goi yet") m)))]
+                                 (if u
+                                   (fail 125 "unsupported" u)
+                                   (fail 126 "error" (str (.getName (class ex)) ": " (.getMessage ex)))))))))))
+  (let [[root ns-name & pargs] args]
+    (when-not (and root ns-name)
+      (binding [*out* *err*] (println "usage: arbace -m arbace.go.run ROOT NS [ARG...]"))
+      (System/exit 2))
+    (let [pf (File. (str root "/" (load/ns->file ns-name)))]
+      (when-not (.isFile pf)
+        (fail 126 "error" (str "no package file " pf)))
+      (let [status (try
+                     (run root pf pargs)
+                     (catch Throwable ex
+                       (let [d (ex-data ex)
+                             u (or (:goi/unsupported d)
+                                   (when-let [m (.getMessage ex)] (when (str/includes? m "not supported by goi yet") m)))]
+                         (if u
+                           (fail 125 "unsupported" u)
+                           (fail 126 "error" (str (.getName (class ex)) ": " (.getMessage ex)))))))]
+        (System/exit (int status))))))

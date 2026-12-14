@@ -1,0 +1,201 @@
+(ns arbace.repr.mlir.attrs.check
+  "The attribute and type level (doc/mlir/ATTRS.md, \"The check\"; ML4, queue 633 track F): every dialect attribute and
+  type written in a section (a `#d.x<...>`, `!d.x`, `#d<...>` token: the lexical level's dialect symbols) read by the
+  registered dialects' parsers (arbace.repr.mlir.attrs and its ports) at its place, with the section's aliases; its form
+  printed, the print read again to the same form. A symbol's verdict: :canonical (printed as written), :normalized
+  (printed otherwise: MLIR's own print differs from the text the same way; mode :full keeps the text), :partial (read
+  structured, but a symbol inside it stays opaque: a part not ported, named), :opaque (no parser registered for the
+  dialect: an unregistered dialect, or one not ported), :unported (a part of the syntax not ported, named: the symbol stays
+  opaque),
+  :error (MLIR's error; :error-expected in a section that expects diagnostics), :differs (the print reads to another form, or
+  does not read: a bug), :print-fails (the printer throws: a bug). `-main`: bin/repr-mlir attrs's Arbace half."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.attrs.all]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn slurp-latin1 ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/ISO_8859_1))
+
+(defn- one-line ^String [s] (str/replace (str s) #"[\t\n\r]+" " "))
+
+(defn aliases
+  "The section's alias definitions: [attribute-alias-names type-alias-names], a `#name` or `!name` token (no dot, no
+  body) followed by `=`."
+  [toks ^String s]
+  (let [as (java.util.HashSet.) ts (java.util.HashSet.)]
+    (doseq [[[k st e] [k2]] (partition 2 1 toks)]
+      (when (and (#{:hash :bang} k) (= :equal k2))
+        (let [t (subs s (inc (long st)) e)]
+          (when (and (neg? (.indexOf t ".")) (neg? (.indexOf t "<")))
+            (.add (if (= k :hash) as ts) t)))))
+    [as ts]))
+
+(defn symbol-token?
+  "A dialect symbol's token (not an alias's use): a dot in its name or a body."
+  [^String t]
+  (let [lt (.indexOf t "<") head (if (neg? lt) t (subs t 0 lt))]
+    (or (pos? (.indexOf head ".")) (>= lt 0))))
+
+(defn symbol-key
+  "The token's dialect, kind and mnemonic as written: \"llvm ! ptr\", \"omp # <clause_requires>\" for a `#d<...>`."
+  ^String [^String t]
+  (let [lt (.indexOf t "<") head (if (neg? lt) t (subs t 0 lt)) dot (.indexOf head ".")]
+    (if (pos? dot)
+      (str (subs head 1 dot) " " (subs head 0 1) " " (subs head (inc dot)))
+      (str (subs head 1) " " (subs head 0 1) " <" (re-find #"^[A-Za-z_][A-Za-z0-9_$.]*" (subs t (inc lt))) ">"))))
+
+(defn- state-at [^String s [^java.util.HashSet as ^java.util.HashSet ts] ^long pos]
+  (let [p (l/state s)]
+    (.addAll (l/attr-aliases p) as)
+    (.addAll (l/type-aliases p) ts)
+    (l/reset-at! p pos)
+    p))
+
+(defn- read-at [p bang]
+  (if bang (a/parse-type p) (a/parse-attribute p)))
+
+(defn- opaque-form? [f] (and (seq? f) (#{'opaque-attr 'opaque-type} (first f))))
+
+(defn- holds-opaque? [x]
+  (cond (opaque-form? x) true
+        (or (seq? x) (vector? x)) (boolean (some holds-opaque? x))
+        (map? x) (boolean (some holds-opaque? (vals x)))
+        :else false))
+
+(defn judge
+  "One symbol at `pos` of `s`: [VERDICT FORM-KEY DETAIL]."
+  [^String s al ^long pos expects]
+  (let [bang (= \! (.charAt s (int pos)))
+        r (try (let [p (state-at s al pos) f (read-at p bang)] [:ok f (l/prev-end p) (a/unported-notes p)])
+               (catch Throwable e
+                 (let [d (ex-data e)]
+                   (cond (:mlir/unported d) [:unported (:mlir/unported d)]
+                         (:mlir/error d) [(if expects :error-expected :error) (one-line (.getMessage e))]
+                         :else [:exception (one-line (str (.getName (class e)) ": " (.getMessage e)))]))))]
+    (if-not (= :ok (first r))
+      [(first r) nil (second r)]
+      (let [[_ f end notes] r
+            written (subs s pos end)]
+        (if (opaque-form? f)
+          (if (seq notes) [:unported nil (one-line (first notes))] [:opaque nil ""])
+          (let [k (str (second f) " " (if (= 'dialect-attr (first f)) "#" "!") " " (nth f 2))
+                printed (try (if bang (a/type-text f) (a/attr-text f)) (catch Throwable e e))]
+            (if (instance? Throwable printed)
+              [(if (a/unported? printed) :unported :print-fails) k (one-line (.getMessage ^Throwable printed))]
+              (let [again (try (read-at (state-at printed al 0) bang) (catch Throwable e e))]
+                (cond (instance? Throwable again) [:differs k (one-line (str "the print does not read: " (.getMessage ^Throwable again) " | " printed))]
+                      (not= again f) [:differs k (one-line (str "the print reads to " (pr-str again) " | " printed))]
+                      (and (seq notes) (holds-opaque? f)) [:partial k (one-line (first notes))]
+                      (= printed written) [:canonical k ""]
+                      :else [:normalized k (str (one-line written) " => " (one-line printed))])))))))))
+
+(defn run
+  "The level over LIST (ID FILE START END EXPECTS a line): OUT.tsv, a line a symbol (ID OFFSET KEY VERDICT FORM-KEY
+  DETAIL), and OUT.summary.tsv (KEY VERDICT COUNT)."
+  [^String lst ^String out]
+  (let [cache (java.util.HashMap.)
+        w (java.io.BufferedWriter. (java.io.OutputStreamWriter. (java.io.FileOutputStream. (str out ".tsv")) "ISO-8859-1"))
+        summary (java.util.TreeMap.)
+        totals (java.util.TreeMap.)]
+    (doseq [line (str/split-lines (slurp-latin1 lst))
+            :let [[id f a b ex] (str/split line #"\t")
+                  ^String txt (or (.get cache f) (let [t (slurp-latin1 f)] (.put cache f t) t))
+                  s (subs txt (Long/parseLong a) (Long/parseLong b))
+                  toks (try (l/tokens s) (catch Throwable _ nil))]
+            :when toks
+            :let [al (aliases toks s)]
+            [k st e] toks
+            :when (and (#{:hash :bang} k) (symbol-token? (subs s st e)))]
+      (let [key (symbol-key (subs s st e))
+            [v fk detail] (judge s al st (= ex "y"))
+            sk (str key "\t" (name v))]
+        (.write w (str id "\t" st "\t" key "\t" (name v) "\t" (or fk "") "\t" detail "\n"))
+        (.put summary sk (inc (long (or (.get summary sk) 0))))
+        (.put totals v (inc (long (or (.get totals v) 0))))))
+    (.close w)
+    (spit (str out ".summary.tsv") (apply str (for [[k n] summary] (str k "\t" n "\n"))))
+    (println "repr-mlir attrs:" (str/join ", " (for [[k n] totals] (str (name k) " " n))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the record (test/mlir/attrs-results.edn: [KEY VERDICT COUNT] rows, KEY "DIALECT KIND MNEMONIC" as written) and the controls
+
+(defn- summary-rows [^String path]
+  (vec (for [line (str/split-lines (slurp-latin1 path)) :when (seq line)
+             :let [[k v n] (str/split line #"\t")]]
+         [k (keyword v) (Long/parseLong n)])))
+
+(def ^:private header
+  (str ";; repr/mlir's attribute and type level (bin/repr-mlir attrs; doc/mlir/ATTRS.md; ML4): every dialect attribute and type\n"
+       ";; written in the core tier's sections (test/mlir/corpus-tier.tsv), read by the registered dialects' parsers, printed and\n"
+       ";; read again: [SYMBOL VERDICT COUNT], SYMBOL the dialect, `#` or `!` and the mnemonic as written (`<M>` inside `#d<...>`),\n"
+       ";; VERDICT arbace.repr.mlir.attrs.check's (:canonical :normalized :partial :opaque :unported :error-expected; :error,\n"
+       ";; :differs, :print-fails and :exception are failures). Written by `bin/repr-mlir attrs --record`. Read with the Clojure reader.\n"))
+
+(defn record [summary out]
+  (spit out (str header "[\n" (apply str (for [r (summary-rows summary)] (str (pr-str r) "\n"))) "]\n"))
+  (println "repr-mlir attrs: recorded" out))
+
+(def failing #{:error :differs :print-fails :exception})
+
+(defn judge-record
+  "The run's summary against the record: the rows equal, and (unless `rows-only`) no failing verdict. 0 when they hold."
+  ([summary rec] (judge-record summary rec false))
+  ([summary rec rows-only]
+  (let [mine (set (summary-rows summary))
+        theirs (set (read-string (slurp-latin1 rec)))
+        bad (if rows-only [] (filter #(failing (second %)) mine))]
+    (doseq [r (sort-by str (remove theirs mine))] (println "  new:    " (pr-str r)))
+    (doseq [r (sort-by str (remove mine theirs))] (println "  gone:   " (pr-str r)))
+    (doseq [r (sort-by str bad)] (println "  failing:" (pr-str r)))
+    (if (and (= mine theirs) (empty? bad))
+      (do (println "repr-mlir attrs: the run equals the record," (reduce + (map #(nth % 2) mine)) "symbols") 0)
+      (do (println "repr-mlir attrs: the run differs from the record (or fails)") 1)))))
+
+(defn controls
+  "test/mlir/controls-attrs.edn's cases: each text judged alone (aliases none), its verdict and detail as recorded;
+  :swap a canonical text whose form is changed (a parameter's value) must print otherwise; :record the record judged
+  with one count changed must differ. 0 when every control holds."
+  [path work]
+  (let [cs (read-string (slurp-latin1 path))
+        al [(java.util.HashSet.) (java.util.HashSet.)]
+        bad (atom 0)]
+    (doseq [{:keys [text verdict detail swap why]} (:cases cs)]
+      (let [[v _ d] (judge text al 0 false)
+            ok (and (= v verdict) (or (nil? detail) (str/includes? (str d) detail)))]
+        (println (if ok "  holds:" "  FAILS:") (pr-str text) v (if ok "" (str "(want " verdict " " (pr-str detail) ", got " (pr-str d) ")")))
+        (when-not ok (swap! bad inc))))
+    (doseq [{:keys [text param value]} (:swaps cs)]
+      (let [p (state-at text al 0)
+            f (read-at p (= \! (.charAt ^String text 0)))
+            g (concat (take 3 f) [(assoc (nth f 3) (keyword param) value)] (drop 4 f))
+            out (try (if (= \! (.charAt ^String text 0)) (a/type-text g) (a/attr-text g)) (catch Throwable e (str "threw: " (.getMessage e))))
+            ok (not= out text)]
+        (println (if ok "  holds:" "  FAILS:") "swap" (pr-str text) param "->" (pr-str out))
+        (when-not ok (swap! bad inc))))
+    (let [rec (:record cs)
+          rows (read-string (slurp-latin1 rec))
+          changed (assoc-in rows [0 2] (inc (nth (first rows) 2)))
+          tmp (str work "/record-control.edn")
+          same (str work "/record-same.edn")
+          sum (str work "/record-control.summary.tsv")]
+      (spit tmp (pr-str changed))
+      (spit same (pr-str rows))
+      (spit sum (apply str (for [[k v n] rows] (str k "\t" (name v) "\t" n "\n"))))
+      (let [r (binding [*out* (java.io.StringWriter.)] (judge-record sum tmp true))
+            r0 (binding [*out* (java.io.StringWriter.)] (judge-record sum same true))]
+        (println (if (and (= 1 r) (= 0 r0)) "  holds:" "  FAILS:") "the record with one count changed differs, the record itself not")
+        (when-not (and (= 1 r) (= 0 r0)) (swap! bad inc))))
+    (println "repr-mlir attrs: controls" (if (zero? @bad) "hold" (str "fail: " @bad)))
+    (if (zero? @bad) 0 1)))
+
+(defn -main [& args]
+  (case (first args)
+    "run" (apply run (rest args))
+    "record" (apply record (rest args))
+    "judge" (System/exit (apply judge-record (rest args)))
+    "controls" (System/exit (apply controls (rest args)))
+    (do (println "arbace.repr.mlir.attrs.check run LIST OUT | record SUMMARY RECORD | judge SUMMARY RECORD | controls FILE WORK")
+        (System/exit 2))))

@@ -1,0 +1,141 @@
+;; Converted from jdk26u src/java.naming/share/classes/sun/security/provider/certpath/ldap/LDAPCertStore.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.provider.certpath.ldap)
+
+(import '(java.security InvalidAlgorithmParameterException NoSuchAlgorithmException)
+        '(java.security.cert CRLSelector
+                             CertSelector
+                             CertStoreException
+                             CertStoreParameters
+                             CertStoreSpi
+                             LDAPCertStoreParameters
+                             URICertStoreParameters
+                             X509CRL
+                             X509CRLSelector
+                             X509CertSelector
+                             X509Certificate)
+        '(java.util Collection Locale)
+        '(sun.security.util Cache Debug))
+
+(defclass ^:public ^:final LDAPCertStore
+  :extends CertStoreSpi
+
+  (field ^:private ^:static ^:final ^Debug debug (Debug/getInstance "certpath"))
+
+  (field ^:private ^String ldapDN)
+
+  (field ^:private ^LDAPCertStoreImpl impl)
+
+  (constructor :throws [InvalidAlgorithmParameterException] ^:public [this
+                                                                      ^CertStoreParameters params]
+    (super. params)
+    (let [^:mutable ^String serverName nil
+          ^:mutable ^int port 0
+          ^:mutable ^String dn nil]
+      (when (nil? params)
+        (throw (InvalidAlgorithmParameterException. "Parameters required for LDAP certstore")))
+      (cond
+        (instance? LDAPCertStoreParameters params)
+          (let [p (cast LDAPCertStoreParameters params)]
+            (set! serverName (.getServerName p))
+            (set! port (.getPort p)))
+        (instance? URICertStoreParameters params)
+          (let [p (cast URICertStoreParameters params)
+                u (.getURI p)]
+            (when-not (.equalsIgnoreCase (.getScheme u) "ldap")
+              (throw (InvalidAlgorithmParameterException.
+                       (java-str "Unsupported scheme '"
+                                 (.getScheme u)
+                                 "', only LDAP URIs are supported for LDAP certstore"))))
+            (set! serverName (.getHost u))
+            (when (nil? serverName) (set! serverName "localhost"))
+            (set! port (.getPort u))
+            (when (== port -1) (set! port 389))
+            (set! dn (.getPath u))
+            (when (and (some? dn) (== (.charAt dn 0) \/)) (set! dn (.substring dn 1))))
+        :else
+          (throw
+            (InvalidAlgorithmParameterException.
+              (java-str
+                "Parameters must be either LDAPCertStoreParameters or URICertStoreParameters, but instance of "
+                (.getName (.getClass params))
+                " passed"))))
+      (let [k (Key. serverName port)
+            lci (cast LDAPCertStoreImpl (.get certStoreCache k))]
+        (if (nil? lci)
+            (do
+              (set! (.-impl this) (LDAPCertStoreImpl. serverName port))
+              (.put certStoreCache k impl))
+            (do
+              (set! (.-impl this) lci)
+              (when (some? debug) (.println debug "LDAPCertStore.getInstance: cache hit"))))
+        (set! (.-ldapDN this) dn))))
+
+  (defclass ^:private ^:static Key
+    (field ^:volatile ^int hashCode)
+
+    (field ^String serverName)
+
+    (field ^int port)
+
+    (constructor [this ^String serverName ^int port]
+      (set! (.-serverName this) serverName)
+      (set! (.-port this) port))
+
+    (method ^:public equals ^boolean [this obj]
+      (if (not (instance? Key obj))
+          false
+          (let [key (cast Key obj)]
+            (and (== port (.-port key)) (.equalsIgnoreCase serverName (.-serverName key))))))
+
+    (method ^:public hashCode ^int [this]
+      (when (== hashCode 0)
+        (let [^:mutable ^int result 17]
+          (set! result (unchecked-add-int (unchecked-multiply-int 37 result) port))
+          (set! result
+                (unchecked-add-int (unchecked-multiply-int 37 result)
+                                   (.hashCode (.toLowerCase serverName Locale/ENGLISH))))
+          (set! hashCode result)))
+      hashCode))
+
+  (field ^:private ^:static ^:final ^{:tag (Cache Key LDAPCertStoreImpl)} certStoreCache
+    (Cache/newSoftMemoryCache 185))
+
+  (method ^:static ^:synchronized getInstance :throws [NoSuchAlgorithmException
+                                                       InvalidAlgorithmParameterException] ^LDAPCertStoreImpl [^LDAPCertStoreParameters params]
+    (let [serverName (.getServerName params)
+          port (.getPort params)
+          k (Key. serverName port)
+          ^:mutable lci (cast LDAPCertStoreImpl (.get certStoreCache k))]
+      (cond
+        (nil? lci) (do (set! lci (LDAPCertStoreImpl. serverName port)) (.put certStoreCache k lci))
+        (some? debug) (.println debug "LDAPCertStore.getInstance: cache hit"))
+      lci))
+
+  (method ^:public ^:synchronized engineGetCertificates :throws [CertStoreException] ^{:tag (Collection X509Certificate)} [this
+                                                                                                                           ^:mutable ^CertSelector selector]
+    (when (some? debug)
+      (.println debug
+                (java-str "LDAPCertStore.engineGetCertificates() selector: "
+                          (String/valueOf selector))))
+    (if (nil? selector)
+        (set! selector (X509CertSelector.))
+        (when-not (instance? X509CertSelector selector)
+          (throw (CertStoreException.
+                   (java-str "Need X509CertSelector to find certs, but instance of "
+                             (.getName (.getClass selector))
+                             " passed")))))
+    (.getCertificates impl (cast X509CertSelector selector) ldapDN))
+
+  (method ^:public ^:synchronized engineGetCRLs :throws [CertStoreException] ^{:tag (Collection X509CRL)} [this
+                                                                                                           ^:mutable ^CRLSelector selector]
+    (when (some? debug)
+      (.println debug (java-str "LDAPCertStore.engineGetCRLs() selector: " selector)))
+    (if (nil? selector)
+        (set! selector (X509CRLSelector.))
+        (when-not (instance? X509CRLSelector selector)
+          (throw (CertStoreException.
+                   (java-str "Need X509CRLSelector to find CRLs, but instance of "
+                             (.getName (.getClass selector))
+                             " passed")))))
+    (.getCRLs impl (cast X509CRLSelector selector) ldapDN)))

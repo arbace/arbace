@@ -1,0 +1,423 @@
+(in-ns 'go.arbace.js.rt) ^{:go/comments [[9 1 "// ArrayBuffer objects and their data blocks (ECMA-262; JS5.6a): an ArrayBuffer is an ordinary object with"] [10 1 "// [[ArrayBufferData]], [[ArrayBufferByteLength]], [[ArrayBufferDetachKey]] and, when resizable,"] [11 1 "// [[ArrayBufferMaxByteLength]], and the element types' conversions between Numbers or BigInts and bytes (RawBytesToNumeric,"] [12 1 "// NumericToRawBytes) that the typed arrays and DataView share."] [13 1 "//"] [14 1 "// Storage: the data block is a Go byte slice whose length is the buffer's byte length. A fixed-length buffer's slice is"] [15 1 "// made once at its length. A resizable buffer's [[ArrayBufferMaxByteLength]] is a number only: its slice is made at the"] [16 1 "// byte length it is created with and grows by Go's append (a new block copied when its capacity is passed), so a large"] [17 1 "// maxByteLength reserves nothing; a shrink keeps the capacity, and the bytes a later growth takes back are zeroed first."] [18 1 "// A detached buffer's slice is nil and its byte length 0 (detached is a flag: a zero-length buffer is not detached)."] [19 1 "//"] [20 1 "// The byte order (the agent's [[LittleEndian]], the order RawBytesToNumeric and NumericToRawBytes use when none is given:"] [21 1 "// every typed array access) is little-endian, the order of both hosts jsi is built for (amd64 and arm64) and so of the"] [22 1 "// bytes another program on the host would share; DataView's methods take theirs from their argument."] [23 1 "//"] [24 1 "// NaN: a Float16, Float32 or Float64 store of NaN writes the canonical quiet NaN of its format (0x7E00, 0x7FC00000,"] [25 1 "// 0x7FF8000000000000; ECMA-262 lets the implementation choose any NaN encoding); every NaN read is the Number NaN."] [26 1 "//"] [27 1 "// The bound: CreateByteDataBlock throws a RangeError when it cannot allocate. jsi cannot allocate past"] [28 1 "// BufferMaxByteLength (2^28 bytes, 256 MiB) for one data block, a byte length or a resizable buffer's maxByteLength: a"] [29 1 "// request above it is a RangeError raised before anything is allocated, so that a buffer and a copy of it (slice,"] [30 1 "// transfer, resize past the capacity) stay near half a GiB, well under the 4 GiB of address space jsi's runs have."] [32 1 "// BufferMaxByteLength is jsi's bound on a data block's size and on a resizable buffer's maxByteLength."] [35 1 "// ArrayBuffer is an ArrayBuffer object (ECMA-262's ArrayBuffer Objects)."] [38 19 "// [[ArrayBufferData]]; nil when detached"] [40 17 "// [[ArrayBufferMaxByteLength]] present"] [41 17 "// [[ArrayBufferMaxByteLength]]"] [43 2 "// shared is a SharedArrayBuffer's Shared Data Block (shared.go; JS5.6b), nil for an ArrayBuffer: data is then a slice"] [44 2 "// of the block's bytes (a growable one's up to the byte length last read), resizable is growable and maxLen its maximum"] [46 2 "// pins is the host's native operations in flight on the buffer (Pin, Unpin): while any, DetachArrayBuffer leaves it"] [47 2 "// attached"] [51 1 "// Pin marks a native operation of the host's in flight on the buffer's bytes (Bun's async fs reads and writes, JS11.4):"] [52 1 "// until as many Unpins, DetachArrayBuffer leaves the buffer attached, so transfer, transferToFixedLength and a structured"] [53 1 "// clone's transfer copy its bytes and keep it (JavaScriptCore's locked ArrayBuffer, which Bun's natives pin). A resize is"] [54 1 "// not stopped. A host that pins nothing sees ECMA-262's detach."] [57 1 "// Unpin ends one Pin."] [64 1 "// Pinned is whether a native operation holds the buffer (Pin)."] [67 1 "// ByteLength is ArrayBufferByteLength (0 when detached; a growable SharedArrayBuffer's read from its block)."] [70 1 "// Capacity is the data block's capacity in bytes (what jsi has allocated: a resizable buffer's maxByteLength is not)."] [73 1 "// Data is the buffer's data block (nil when detached; not to be kept past a call that may run JavaScript)."] [79 1 "// IsDetachedBuffer is ECMA-262's."] [82 1 "// IsFixedLengthArrayBuffer is ECMA-262's IsFixedLengthArrayBuffer (no [[ArrayBufferMaxByteLength]])."] [85 1 "// bufCreateBlock is CreateByteDataBlock: a zeroed block of size bytes, or the RangeError of jsi's bound."] [94 1 "// AllocateArrayBuffer is ECMA-262's: maxLen negative is maxByteLength empty (a fixed-length buffer)."] [119 1 "// newArrayBuffer is AllocateArrayBuffer(%ArrayBuffer%, byteLength) of the running realm (a fixed-length buffer)."] [124 1 "// DetachArrayBuffer is ECMA-262's (key Undefined{} when absent): a TypeError when the key is not the buffer's."] [138 3 "// pinned by the host's native operation in flight: left attached (Pin)"] [145 1 "// bufResize sets a resizable buffer's byte length (HostResizeArrayBuffer's default and resize's copy): the bytes past the"] [146 1 "// old length zeroed, a larger block made only past the capacity."] [162 1 "// bufCapLimit keeps a grown block's capacity within the bound and the buffer's maximum."] [171 1 "// ArrayBufferCopyAndDetach is ECMA-262's ArrayBufferCopyAndDetach: preserve keeps a resizable buffer's resizability"] [172 1 "// (transfer), else the new buffer is fixed-length (transferToFixedLength)."] [203 1 "// The element types (ECMA-262's table of the TypedArray constructors): each with its size and its content type."] [222 1 "// taTypeInfo is an element type's row of ECMA-262's table of the TypedArray constructors: its constructor's name,"] [223 1 "// element size, intrinsics and content type."] [247 1 "// bufToNumeric is the conversion SetValueInBuffer's callers make first: ToBigInt for a BigInt type, else ToNumber."] [263 1 "// bufModular is an integral Number's value modulo 2^32 (ToInt32's and ToUint32's step: NaN and the infinities 0), the"] [264 1 "// narrower integer types' bits taken from it."] [272 1 "// bufClamp is ToUint8Clamp: NaN 0, clamped to 0..255, else rounded half to even."] [293 1 "// bufF16Bits is the binary16 encoding of a Number (rounded by f16round, roundTiesToEven; NaN 0x7E00)."] [312 24 "// a = m × 2^e, 0.5 ≤ m < 1"] [318 1 "// bufF16Value is the Number of a binary16 encoding."] [337 1 "// bufOrder is the byte order of a little-endian flag."] [345 1 "// RawBytesToNumeric is ECMA-262's RawBytesToNumeric over the block's bytes at i: a Number, or a BigInt for the BigInt"] [346 1 "// types."] [382 1 "// NumericToRawBytes is ECMA-262's NumericToRawBytes: v (a Number, or a BigInt for the BigInt types) written into b."] [415 1 "// GetValueFromBuffer is ECMA-262's GetValueFromBuffer on a buffer that is not detached, the byte index in bounds."] [420 1 "// SetValueInBuffer is ECMA-262's SetValueInBuffer on a buffer that is not detached, the byte index in bounds, v already"] [421 1 "// converted."]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[181 50]] :go/trails [[244 88]]} (go/file "buffer.go" :imports [
+
+
+    ^{:go/apos {1 [4 2]} :go/pos {:lparen [3 8] :rparen [7 1] :tok-pos [3 1]}} [binary "encoding/binary"]
+    ^{:go/apos {1 [5 2]}} [math "math"]
+    ^{:go/apos {1 [6 2]}} [big "math/big"]])
+
+
+;; ArrayBuffer objects and their data blocks (ECMA-262; JS5.6a): an ArrayBuffer is an ordinary object with
+;; [[ArrayBufferData]], [[ArrayBufferByteLength]], [[ArrayBufferDetachKey]] and, when resizable,
+;; [[ArrayBufferMaxByteLength]], and the element types' conversions between Numbers or BigInts and bytes (RawBytesToNumeric,
+;; NumericToRawBytes) that the typed arrays and DataView share.
+;;
+;; Storage: the data block is a Go byte slice whose length is the buffer's byte length. A fixed-length buffer's slice is
+;; made once at its length. A resizable buffer's [[ArrayBufferMaxByteLength]] is a number only: its slice is made at the
+;; byte length it is created with and grows by Go's append (a new block copied when its capacity is passed), so a large
+;; maxByteLength reserves nothing; a shrink keeps the capacity, and the bytes a later growth takes back are zeroed first.
+;; A detached buffer's slice is nil and its byte length 0 (detached is a flag: a zero-length buffer is not detached).
+;;
+;; The byte order (the agent's [[LittleEndian]], the order RawBytesToNumeric and NumericToRawBytes use when none is given:
+;; every typed array access) is little-endian, the order of both hosts jsi is built for (amd64 and arm64) and so of the
+;; bytes another program on the host would share; DataView's methods take theirs from their argument.
+;;
+;; NaN: a Float16, Float32 or Float64 store of NaN writes the canonical quiet NaN of its format (0x7E00, 0x7FC00000,
+;; 0x7FF8000000000000; ECMA-262 lets the implementation choose any NaN encoding); every NaN read is the Number NaN.
+;;
+;; The bound: CreateByteDataBlock throws a RangeError when it cannot allocate. jsi cannot allocate past
+;; BufferMaxByteLength (2^28 bytes, 256 MiB) for one data block, a byte length or a resizable buffer's maxByteLength: a
+;; request above it is a RangeError raised before anything is allocated, so that a buffer and a copy of it (slice,
+;; transfer, resize past the capacity) stay near half a GiB, well under the 4 GiB of address space jsi's runs have.
+
+
+^{:go/pos {:doc [32 1] :tok-pos [33 1]}} (go/const ^{:val 268435456 :doc "BufferMaxByteLength is jsi's bound on a data block's size and on a resizable buffer's maxByteLength.\n" :go/pos {:name-pos [33 7]}} BufferMaxByteLength ^{:go/apos {1 [33 29] 2 [33 34]} :go/pos {:op-pos [33 31]}} (<< 1 28))
+
+
+^{:go/pos {:doc [35 1] :tok-pos [36 1]}} (go/type ^{:go/pos {:name-pos [36 6]}} ArrayBuffer "ArrayBuffer is an ArrayBuffer object (ECMA-262's ArrayBuffer Objects).\n" ^{:go/pos {:lbrace [36 25] :rbrace [49 1] :struct [36 18]}} (struct
+    ^{:go/pos {:name-pos [37 2]}} Ordinary
+    ^{:tag ^{:go/pos {:lbrack [38 12]}} (slice ^{:go/pos {:name-pos [38 14]}} byte) :go/pos {:name-pos [38 2]}} data ; [[ArrayBufferData]]; nil when detached
+    ^{:tag ^{:go/pos {:name-pos [39 12]}} bool :go/pos {:name-pos [39 2]}} detached
+    ^{:tag ^{:go/pos {:name-pos [40 12]}} bool :go/pos {:name-pos [40 2]}} resizable ; [[ArrayBufferMaxByteLength]] present
+    ^{:tag ^{:go/pos {:name-pos [41 12]}} int :go/pos {:name-pos [41 2]}} maxLen ; [[ArrayBufferMaxByteLength]]
+    ^{:tag ^{:go/pos {:name-pos [42 12]}} Value :go/pos {:name-pos [42 2]}} detachKey
+
+
+    ^{:tag ^{:go/pos {:star [45 9]}} (* ^{:go/pos {:name-pos [45 10]}} SharedBlock) :doc "shared is a SharedArrayBuffer's Shared Data Block (shared.go; JS5.6b), nil for an ArrayBuffer: data is then a slice\nof the block's bytes (a growable one's up to the byte length last read), resizable is growable and maxLen its maximum\n" :go/pos {:name-pos [45 2]}} shared
+
+
+    ^{:tag ^{:go/pos {:name-pos [48 7]}} int :doc "pins is the host's native operations in flight on the buffer (Pin, Unpin): while any, DetachArrayBuffer leaves it\nattached\n" :go/pos {:name-pos [48 2]}} pins))
+
+
+
+
+
+
+^{:go/pos {:doc [51 1] :func [55 1] :lbrace [55 29] :rbrace [55 40]}} (go/method ^{:go/pos {:name-pos [55 23]}} Pin "Pin marks a native operation of the host's in flight on the buffer's bytes (Bun's async fs reads and writes, JS11.4):\nuntil as many Unpins, DetachArrayBuffer leaves the buffer attached, so transfer, transferToFixedLength and a structured\nclone's transfer copy its bytes and keep it (JavaScriptCore's locked ArrayBuffer, which Bun's natives pin). A resize is\nnot stopped. A host that pins nothing sees ECMA-262's detach.\n" ^{:go/pos {:closing [55 27] :opening [55 26] :recv-closing [55 21] :recv-opening [55 6]}} [^{:tag ^{:go/pos {:star [55 9]}} (* ^{:go/pos {:name-pos [55 10]}} ArrayBuffer) :go/pos {:name-pos [55 7]}} b] ^{:go/pos {:tok-pos [55 37]}} (inc! ^{:go/pos {:dot [55 32] :name-pos [55 33]}} (.-pins ^{:go/pos {:name-pos [55 31]}} b)))
+
+
+^{:go/pos {:doc [57 1] :func [58 1] :lbrace [58 31] :rbrace [62 1]}} (go/method ^{:go/pos {:name-pos [58 23]}} Unpin "Unpin ends one Pin.\n" ^{:go/pos {:closing [58 29] :opening [58 28] :recv-closing [58 21] :recv-opening [58 6]}} [^{:tag ^{:go/pos {:star [58 9]}} (* ^{:go/pos {:name-pos [58 10]}} ArrayBuffer) :go/pos {:name-pos [58 7]}} b]
+  ^{:go/pos {:if [59 2] :lbrace [59 16] :rbrace [61 2]}} (when ^{:go/apos {2 [59 14]} :go/pos {:op-pos [59 12]}} (> ^{:go/pos {:dot [59 6] :name-pos [59 7]}} (.-pins ^{:go/pos {:name-pos [59 5]}} b) 0)
+    ^{:go/pos {:tok-pos [60 9]}} (dec! ^{:go/pos {:dot [60 4] :name-pos [60 5]}} (.-pins ^{:go/pos {:name-pos [60 3]}} b))))
+
+
+
+
+^{:go/pos {:doc [64 1] :func [65 1] :lbrace [65 37] :rbrace [65 57] :return [65 39]}} (go/method ^{:go/pos {:name-pos [65 23]}} Pinned "Pinned is whether a native operation holds the buffer (Pin).\n" ^{:tag ^{:go/pos {:name-pos [65 32]}} bool :go/pos {:closing [65 30] :opening [65 29] :recv-closing [65 21] :recv-opening [65 6]}} [^{:tag ^{:go/pos {:star [65 9]}} (* ^{:go/pos {:name-pos [65 10]}} ArrayBuffer) :go/pos {:name-pos [65 7]}} b] ^{:go/apos {2 [65 55]} :go/pos {:op-pos [65 53]}} (> ^{:go/pos {:dot [65 47] :name-pos [65 48]}} (.-pins ^{:go/pos {:name-pos [65 46]}} b) 0))
+
+
+^{:go/pos {:doc [67 1] :func [68 1] :lbrace [68 40] :rbrace [68 60] :return [68 42]}} (go/method ^{:go/pos {:name-pos [68 23]}} ByteLength "ByteLength is ArrayBufferByteLength (0 when detached; a growable SharedArrayBuffer's read from its block).\n" ^{:tag ^{:go/pos {:name-pos [68 36]}} int :go/pos {:closing [68 34] :opening [68 33] :recv-closing [68 21] :recv-opening [68 6]}} [^{:tag ^{:go/pos {:star [68 9]}} (* ^{:go/pos {:name-pos [68 10]}} ArrayBuffer) :go/pos {:name-pos [68 7]}} b] ^{:go/pos {:dot [68 50] :lparen [68 57] :name-pos [68 51] :rparen [68 58]}} (.bufLen ^{:go/pos {:name-pos [68 49]}} b))
+
+
+^{:go/pos {:doc [70 1] :func [71 1] :lbrace [71 38] :rbrace [71 59] :return [71 40]}} (go/method ^{:go/pos {:name-pos [71 23]}} Capacity "Capacity is the data block's capacity in bytes (what jsi has allocated: a resizable buffer's maxByteLength is not).\n" ^{:tag ^{:go/pos {:name-pos [71 34]}} int :go/pos {:closing [71 32] :opening [71 31] :recv-closing [71 21] :recv-opening [71 6]}} [^{:tag ^{:go/pos {:star [71 9]}} (* ^{:go/pos {:name-pos [71 10]}} ArrayBuffer) :go/pos {:name-pos [71 7]}} b] ^{:go/pos {:lparen [71 50] :rparen [71 57]}} (^{:go/pos {:name-pos [71 47]}} cap ^{:go/pos {:dot [71 52] :name-pos [71 53]}} (.-data ^{:go/pos {:name-pos [71 51]}} b)))
+
+
+^{:go/pos {:doc [73 1] :func [74 1] :lbrace [74 37] :rbrace [77 1] :return [76 2]}} (go/method ^{:go/pos {:name-pos [74 23]}} Data "Data is the buffer's data block (nil when detached; not to be kept past a call that may run JavaScript).\n" ^{:tag ^{:go/pos {:lbrack [74 30]}} (slice ^{:go/pos {:name-pos [74 32]}} byte) :go/pos {:closing [74 28] :opening [74 27] :recv-closing [74 21] :recv-opening [74 6]}} [^{:tag ^{:go/pos {:star [74 9]}} (* ^{:go/pos {:name-pos [74 10]}} ArrayBuffer) :go/pos {:name-pos [74 7]}} b]
+  ^{:go/pos {:dot [75 3] :lparen [75 10] :name-pos [75 4] :rparen [75 11]}} (.bufLen ^{:go/pos {:name-pos [75 2]}} b)
+  ^{:go/pos {:dot [76 10] :name-pos [76 11]}} (.-data ^{:go/pos {:name-pos [76 9]}} b))
+
+
+
+^{:go/pos {:doc [79 1] :func [80 1] :lbrace [80 44] :rbrace [80 64] :return [80 46]}} (go/func ^{:go/pos {:name-pos [80 6]}} IsDetachedBuffer "IsDetachedBuffer is ECMA-262's.\n" ^{:tag ^{:go/pos {:name-pos [80 39]}} bool :go/pos {:closing [80 37] :opening [80 22]}} [^{:tag ^{:go/pos {:star [80 25]}} (* ^{:go/pos {:name-pos [80 26]}} ArrayBuffer) :go/pos {:name-pos [80 23]}} b] ^{:go/pos {:dot [80 54] :name-pos [80 55]}} (.-detached ^{:go/pos {:name-pos [80 53]}} b))
+
+
+^{:go/pos {:doc [82 1] :func [83 1] :lbrace [83 52] :rbrace [83 74] :return [83 54]}} (go/func ^{:go/pos {:name-pos [83 6]}} IsFixedLengthArrayBuffer "IsFixedLengthArrayBuffer is ECMA-262's IsFixedLengthArrayBuffer (no [[ArrayBufferMaxByteLength]]).\n" ^{:tag ^{:go/pos {:name-pos [83 47]}} bool :go/pos {:closing [83 45] :opening [83 30]}} [^{:tag ^{:go/pos {:star [83 33]}} (* ^{:go/pos {:name-pos [83 34]}} ArrayBuffer) :go/pos {:name-pos [83 31]}} b] ^{:go/pos {:op-pos [83 61]}} (not ^{:go/pos {:dot [83 63] :name-pos [83 64]}} (.-resizable ^{:go/pos {:name-pos [83 62]}} b)))
+
+
+^{:go/pos {:doc [85 1] :func [86 1] :lbrace [86 61] :rbrace [92 1]}} (go/func ^{:go/pos {:name-pos [86 6]}} bufCreateBlock "bufCreateBlock is CreateByteDataBlock: a zeroed block of size bytes, or the RangeError of jsi's bound.\n" ^{:go/pos {:closing [86 44] :opening [86 20]}} [^{:tag ^{:go/pos {:star [86 24]}} (* ^{:go/pos {:name-pos [86 25]}} Agent) :go/pos {:name-pos [86 21]}} ag ^{:tag ^{:go/pos {:name-pos [86 37]}} float64 :go/pos {:name-pos [86 32]}} size] :results ^{:go/pos {:closing [86 59] :opening [86 46]}} [^{:go/pos {:lbrack [86 47]}} (slice ^{:go/pos {:name-pos [86 49]}} byte) ^{:go/pos {:name-pos [86 55]}} bool]
+  ^{:go/pos {:if [87 2] :lbrace [87 32] :rbrace [90 2]}} (when ^{:go/pos {:op-pos [87 10]}} (> ^{:go/pos {:name-pos [87 5]}} size ^{:go/pos {:name-pos [87 12]}} BufferMaxByteLength)
+    ^{:go/pos {:dot [88 5] :lparen [88 11] :name-pos [88 6] :rparen [88 127]}} (.Throw ^{:go/pos {:name-pos [88 3]}} ag ^{:go/pos {:name-pos [88 12]}} RangeError ^{:go/apos {1 [88 24] 3 [88 91]} :go/ops [[88 58] [88 90]] :go/pos {:op-pos [88 90]}} (+ "Array buffer allocation failed: " ^{:go/pos {:dot [88 79] :lparen [88 88] :name-pos [88 80] :rparen [88 89]}} (.GoString ^{:go/pos {:lparen [88 73] :rparen [88 78]}} (^{:go/pos {:name-pos [88 59]}} NumberToString ^{:go/pos {:name-pos [88 74]}} size)) " bytes is past jsi's bound of 2^28"))
+    ^{:go/apos {1 [89 10] 2 [89 15]} :go/pos {:return [89 3]}} (return nil false))
+
+  ^{:go/apos {2 [91 34]} :go/pos {:return [91 2]}} (return ^{:go/pos {:lparen [91 13] :rparen [91 31]}} (^{:go/pos {:name-pos [91 9]}} make ^{:go/pos {:lbrack [91 14]}} (slice ^{:go/pos {:name-pos [91 16]}} byte) ^{:go/pos {:lparen [91 25] :rparen [91 30]}} (conv ^{:go/pos {:name-pos [91 22]}} int ^{:go/pos {:name-pos [91 26]}} size)) true))
+
+
+
+^{:go/pos {:doc [94 1] :func [95 1] :lbrace [95 99] :rbrace [117 1] :return [116 2]}} (go/func ^{:go/pos {:name-pos [95 6]}} AllocateArrayBuffer "AllocateArrayBuffer is ECMA-262's: maxLen negative is maxByteLength empty (a fixed-length buffer).\n" ^{:tag ^{:go/pos {:star [95 86]}} (* ^{:go/pos {:name-pos [95 87]}} ArrayBuffer) :go/pos {:closing [95 84] :opening [95 25]}} [^{:tag ^{:go/pos {:star [95 29]}} (* ^{:go/pos {:name-pos [95 30]}} Agent) :go/pos {:name-pos [95 26]}} ag ^{:tag ^{:go/pos {:name-pos [95 42]}} Object :go/pos {:name-pos [95 37]}} ctor ^{:tag ^{:go/pos {:name-pos [95 61]}} float64 :go/pos {:name-pos [95 50]}} byteLength ^{:tag ^{:go/pos {:name-pos [95 77]}} float64 :go/pos {:name-pos [95 70]}} maxLen]
+  (let [^{:go/pos {:name-pos [96 2] :tok-pos [96 12]}} resizable ^{:go/apos {2 [96 25]} :go/pos {:op-pos [96 22]}} (>= ^{:go/pos {:name-pos [96 15]}} maxLen 0)]
+    ^{:go/pos {:if [97 2] :lbrace [97 38] :rbrace [100 2]}} (when ^{:go/pos {:op-pos [97 15]}} (and ^{:go/pos {:name-pos [97 5]}} resizable ^{:go/pos {:op-pos [97 29]}} (> ^{:go/pos {:name-pos [97 18]}} byteLength ^{:go/pos {:name-pos [97 31]}} maxLen))
+      ^{:go/apos {3 [98 24]} :go/pos {:dot [98 5] :lparen [98 11] :name-pos [98 6] :rparen [98 81]}} (.Throw ^{:go/pos {:name-pos [98 3]}} ag ^{:go/pos {:name-pos [98 12]}} RangeError "the byte length is greater than the maximum byte length")
+      ^{:go/apos {1 [99 10]} :go/pos {:return [99 3]}} (return nil))
+
+    (let [^{:go/pos {:name-pos [101 2] :tok-pos [101 8]}} proto ^{:go/pos {:lparen [101 38] :rparen [101 78]}} (^{:go/pos {:name-pos [101 11]}} GetPrototypeFromConstructor ^{:go/pos {:name-pos [101 39]}} ag ^{:go/pos {:name-pos [101 43]}} ctor ^{:go/pos {:name-pos [101 49]}} IntrinsicArrayBufferPrototype)]
+      ^{:go/pos {:if [102 2] :lbrace [102 17] :rbrace [104 2]}} (when ^{:go/pos {:dot [102 7] :lparen [102 14] :name-pos [102 8] :rparen [102 15]}} (.Abrupt ^{:go/pos {:name-pos [102 5]}} ag)
+        ^{:go/apos {1 [103 10]} :go/pos {:return [103 3]}} (return nil))
+
+      (let [^{:go/pos {:tok-pos [105 11]}} (values ^{:go/pos {:name-pos [105 2]}} data ^{:go/pos {:name-pos [105 8]}} ok) ^{:go/pos {:lparen [105 28] :rparen [105 43]}} (^{:go/pos {:name-pos [105 14]}} bufCreateBlock ^{:go/pos {:name-pos [105 29]}} ag ^{:go/pos {:name-pos [105 33]}} byteLength)]
+        ^{:go/pos {:if [106 2] :lbrace [106 9] :rbrace [108 2]}} (when ^{:go/pos {:op-pos [106 5]}} (not ^{:go/pos {:name-pos [106 6]}} ok)
+          ^{:go/apos {1 [107 10]} :go/pos {:return [107 3]}} (return nil))
+
+        ^{:go/pos {:if [109 2] :lbrace [109 47] :rbrace [113 2]}} (when ^{:go/pos {:op-pos [109 15]}} (and ^{:go/pos {:name-pos [109 5]}} resizable ^{:go/pos {:op-pos [109 25]}} (> ^{:go/pos {:name-pos [109 18]}} maxLen ^{:go/pos {:name-pos [109 27]}} BufferMaxByteLength))
+          ^{:go/pos {:dot [110 5] :lparen [110 11] :name-pos [110 6] :rparen [111 34]}} (.Throw ^{:go/pos {:name-pos [110 3]}} ag ^{:go/pos {:name-pos [110 12]}} RangeError ^{:go/apos {1 [110 24] 3 [111 4]} :go/ops [[110 77] [110 111]] :go/pos {:op-pos [110 111]}} (+ "Array buffer allocation failed: a maxByteLength of " ^{:go/pos {:dot [110 100] :lparen [110 109] :name-pos [110 101] :rparen [110 110]}} (.GoString ^{:go/pos {:lparen [110 92] :rparen [110 99]}} (^{:go/pos {:name-pos [110 78]}} NumberToString ^{:go/pos {:name-pos [110 93]}} maxLen))
+              " is past jsi's bound of 2^28"))
+          ^{:go/apos {1 [112 10]} :go/pos {:return [112 3]}} (return nil))
+
+        (let [^{:go/pos {:name-pos [114 2] :tok-pos [114 4]}} b ^{:go/pos {:op-pos [114 7]}} (addr ^{:go/acolon {2 [114 24] 4 [114 41] 6 [114 60] 8 [114 97]} :go/apos {2 [114 20] 4 [114 32] 6 [114 54] 8 [114 88]} :go/pos {:lbrace [114 19] :rbrace [114 110]}} (lit ^{:go/pos {:name-pos [114 8]}} ArrayBuffer :data ^{:go/pos {:name-pos [114 26]}} data :resizable ^{:go/pos {:name-pos [114 43]}} resizable :maxLen ^{:go/pos {:lparen [114 65] :rparen [114 85]}} (conv ^{:go/pos {:name-pos [114 62]}} int ^{:go/apos {2 [114 83]} :go/pos {:lparen [114 74] :rparen [114 84]}} (^{:go/pos {:dot [114 70] :name-pos [114 71] :x-pos [114 66]}} math/Max ^{:go/pos {:name-pos [114 75]}} maxLen 0)) :detachKey ^{:go/pos {:lbrace [114 108] :rbrace [114 109]}} (lit ^{:go/pos {:name-pos [114 99]}} Undefined)))]
+          ^{:go/via [Ordinary] :go/pos {:dot [115 3] :lparen [115 16] :name-pos [115 4] :rparen [115 29]}} (.initOrdinary ^{:go/pos {:name-pos [115 2]}} b ^{:go/pos {:name-pos [115 17]}} ag ^{:go/pos {:name-pos [115 21]}} b ^{:go/pos {:name-pos [115 24]}} proto)
+          ^{:go/pos {:name-pos [116 9]}} b)))))
+
+
+
+^{:go/pos {:doc [119 1] :func [120 1] :lbrace [120 65] :rbrace [122 1] :return [121 2]}} (go/func ^{:go/pos {:name-pos [120 6]}} newArrayBuffer "newArrayBuffer is AllocateArrayBuffer(%ArrayBuffer%, byteLength) of the running realm (a fixed-length buffer).\n" ^{:tag ^{:go/pos {:star [120 52]}} (* ^{:go/pos {:name-pos [120 53]}} ArrayBuffer) :go/pos {:closing [120 50] :opening [120 20]}} [^{:tag ^{:go/pos {:star [120 24]}} (* ^{:go/pos {:name-pos [120 25]}} Agent) :go/pos {:name-pos [120 21]}} ag ^{:tag ^{:go/pos {:name-pos [120 43]}} float64 :go/pos {:name-pos [120 32]}} byteLength]
+  ^{:go/apos {4 [121 87]} :go/pos {:lparen [121 28] :rparen [121 89]}} (^{:go/pos {:name-pos [121 9]}} AllocateArrayBuffer ^{:go/pos {:name-pos [121 29]}} ag ^{:go/pos {:dot [121 41] :lparen [121 51] :name-pos [121 42] :rparen [121 72]}} (.Intrinsic ^{:go/pos {:dot [121 35] :name-pos [121 36]}} (.-Realm ^{:go/pos {:name-pos [121 33]}} ag) ^{:go/pos {:name-pos [121 52]}} IntrinsicArrayBuffer) ^{:go/pos {:name-pos [121 75]}} byteLength -1))
+
+
+
+^{:go/apos {9 [142 9]} :go/pos {:doc [124 1] :func [125 1] :lbrace [125 67] :rbrace [143 1] :return [142 2]}} (go/func ^{:go/pos {:name-pos [125 6]}} DetachArrayBuffer "DetachArrayBuffer is ECMA-262's (key Undefined{} when absent): a TypeError when the key is not the buffer's.\n" ^{:tag ^{:go/pos {:name-pos [125 62]}} bool :go/pos {:closing [125 60] :opening [125 23]}} [^{:tag ^{:go/pos {:star [125 27]}} (* ^{:go/pos {:name-pos [125 28]}} Agent) :go/pos {:name-pos [125 24]}} ag ^{:tag ^{:go/pos {:star [125 37]}} (* ^{:go/pos {:name-pos [125 38]}} ArrayBuffer) :go/pos {:name-pos [125 35]}} b ^{:tag ^{:go/pos {:name-pos [125 55]}} Value :go/pos {:name-pos [125 51]}} key]
+  ^{:go/pos {:if [126 2] :lbrace [126 16] :rbrace [128 2]}} (when ^{:go/apos {2 [126 12]} :go/pos {:op-pos [126 9]}} (== ^{:go/pos {:name-pos [126 5]}} key nil)
+    ^{:go/pos {:tok-pos [127 7]}} (set! ^{:go/pos {:name-pos [127 3]}} key ^{:go/pos {:lbrace [127 18] :rbrace [127 19]}} (lit ^{:go/pos {:name-pos [127 9]}} Undefined)))
+
+  ^{:go/pos {:if [129 2] :lbrace [129 21] :rbrace [132 2]}} (when ^{:go/apos {2 [129 17]} :go/pos {:op-pos [129 14]}} (!= ^{:go/pos {:dot [129 6] :name-pos [129 7]}} (.-shared ^{:go/pos {:name-pos [129 5]}} b) nil)
+    ^{:go/apos {3 [130 23]} :go/pos {:dot [130 5] :lparen [130 11] :name-pos [130 6] :rparen [130 63]}} (.Throw ^{:go/pos {:name-pos [130 3]}} ag ^{:go/pos {:name-pos [130 12]}} TypeError "a SharedArrayBuffer cannot be detached")
+    ^{:go/apos {1 [131 10]} :go/pos {:return [131 3]}} (return false))
+
+  ^{:go/pos {:if [133 2] :lbrace [133 34] :rbrace [136 2]}} (when ^{:go/pos {:op-pos [133 5]}} (not ^{:go/pos {:lparen [133 15] :rparen [133 32]}} (^{:go/pos {:name-pos [133 6]}} SameValue ^{:go/pos {:dot [133 17] :name-pos [133 18]}} (.-detachKey ^{:go/pos {:name-pos [133 16]}} b) ^{:go/pos {:name-pos [133 29]}} key))
+    ^{:go/apos {3 [134 23]} :go/pos {:dot [134 5] :lparen [134 11] :name-pos [134 6] :rparen [134 68]}} (.Throw ^{:go/pos {:name-pos [134 3]}} ag ^{:go/pos {:name-pos [134 12]}} TypeError "the ArrayBuffer's detach key does not match")
+    ^{:go/apos {1 [135 10]} :go/pos {:return [135 3]}} (return false))
+
+  ^{:go/pos {:if [137 2] :lbrace [137 16] :rbrace [140 2]}} (when ^{:go/apos {2 [137 14]} :go/pos {:op-pos [137 12]}} (> ^{:go/pos {:dot [137 6] :name-pos [137 7]}} (.-pins ^{:go/pos {:name-pos [137 5]}} b) 0)
+    ;; pinned by the host's native operation in flight: left attached (Pin)
+    ^{:go/apos {1 [139 10]} :go/pos {:return [139 3]}} (return true))
+
+  ^{:go/pos {:tok-pos [141 21]}} (set! (values ^{:go/pos {:dot [141 3] :name-pos [141 4]}} (.-data ^{:go/pos {:name-pos [141 2]}} b) ^{:go/pos {:dot [141 11] :name-pos [141 12]}} (.-detached ^{:go/pos {:name-pos [141 10]}} b)) ^{:go/apos {1 [141 23] 2 [141 28]}} (values nil true))
+  true)
+
+
+
+
+^{:go/pos {:doc [145 1] :func [147 1] :lbrace [147 39] :rbrace [160 1]}} (go/func ^{:go/pos {:name-pos [147 6]}} bufResize "bufResize sets a resizable buffer's byte length (HostResizeArrayBuffer's default and resize's copy): the bytes past the\nold length zeroed, a larger block made only past the capacity.\n" ^{:go/pos {:closing [147 37] :opening [147 15]}} [^{:tag ^{:go/pos {:star [147 18]}} (* ^{:go/pos {:name-pos [147 19]}} ArrayBuffer) :go/pos {:name-pos [147 16]}} b ^{:tag ^{:go/pos {:name-pos [147 34]}} int :go/pos {:name-pos [147 32]}} n]
+  (let [^{:go/pos {:name-pos [148 2] :tok-pos [148 6]}} old ^{:go/pos {:lparen [148 12] :rparen [148 19]}} (^{:go/pos {:name-pos [148 9]}} len ^{:go/pos {:dot [148 14] :name-pos [148 15]}} (.-data ^{:go/pos {:name-pos [148 13]}} b))]
+    ^{:go/pos {:lbrace [149 9] :rbrace [159 2] :switch [149 2]}} (switch
+      ^{:go/pos {:case [150 2] :colon [150 15]}} (case [^{:go/pos {:op-pos [150 9]}} (<= ^{:go/pos {:name-pos [150 7]}} n ^{:go/pos {:name-pos [150 12]}} old)]
+        ^{:go/pos {:tok-pos [151 10]}} (set! ^{:go/pos {:dot [151 4] :name-pos [151 5]}} (.-data ^{:go/pos {:name-pos [151 3]}} b) ^{:go/pos {:lbrack [151 18] :rbrack [151 21]}} (subslice ^{:go/pos {:dot [151 13] :name-pos [151 14]}} (.-data ^{:go/pos {:name-pos [151 12]}} b) _ ^{:go/pos {:name-pos [151 20]}} n)))
+      ^{:go/pos {:case [152 2] :colon [152 23]}} (case [^{:go/pos {:op-pos [152 9]}} (<= ^{:go/pos {:name-pos [152 7]}} n ^{:go/pos {:lparen [152 15] :rparen [152 22]}} (^{:go/pos {:name-pos [152 12]}} cap ^{:go/pos {:dot [152 17] :name-pos [152 18]}} (.-data ^{:go/pos {:name-pos [152 16]}} b)))]
+        ^{:go/pos {:tok-pos [153 10]}} (set! ^{:go/pos {:dot [153 4] :name-pos [153 5]}} (.-data ^{:go/pos {:name-pos [153 3]}} b) ^{:go/pos {:lbrack [153 18] :rbrack [153 21]}} (subslice ^{:go/pos {:dot [153 13] :name-pos [153 14]}} (.-data ^{:go/pos {:name-pos [153 12]}} b) _ ^{:go/pos {:name-pos [153 20]}} n))
+        ^{:go/pos {:lparen [154 8] :rparen [154 22]}} (^{:go/pos {:name-pos [154 3]}} clear ^{:go/pos {:lbrack [154 15] :rbrack [154 21]}} (subslice ^{:go/pos {:dot [154 10] :name-pos [154 11]}} (.-data ^{:go/pos {:name-pos [154 9]}} b) ^{:go/pos {:name-pos [154 16]}} old ^{:go/pos {:name-pos [154 20]}} n)))
+      ^{:go/pos {:case [155 2] :colon [155 9]}} (default
+        (let [^{:go/pos {:name-pos [156 3] :tok-pos [156 6]}} nd ^{:go/pos {:lparen [156 13] :rparen [156 42]}} (^{:go/pos {:name-pos [156 9]}} make ^{:go/pos {:lbrack [156 14]}} (slice ^{:go/pos {:name-pos [156 16]}} byte) ^{:go/pos {:name-pos [156 22]}} n ^{:go/pos {:lparen [156 36] :rparen [156 41]}} (^{:go/pos {:name-pos [156 25]}} bufCapLimit ^{:go/pos {:name-pos [156 37]}} b ^{:go/pos {:name-pos [156 40]}} n))]
+          ^{:go/pos {:lparen [157 7] :rparen [157 18]}} (^{:go/pos {:name-pos [157 3]}} copy ^{:go/pos {:name-pos [157 8]}} nd ^{:go/pos {:dot [157 13] :name-pos [157 14]}} (.-data ^{:go/pos {:name-pos [157 12]}} b))
+          ^{:go/pos {:tok-pos [158 10]}} (set! ^{:go/pos {:dot [158 4] :name-pos [158 5]}} (.-data ^{:go/pos {:name-pos [158 3]}} b) ^{:go/pos {:name-pos [158 12]}} nd))))))
+
+
+
+
+^{:go/pos {:doc [162 1] :func [163 1] :lbrace [163 45] :rbrace [169 1] :return [168 2]}} (go/func ^{:go/pos {:name-pos [163 6]}} bufCapLimit "bufCapLimit keeps a grown block's capacity within the bound and the buffer's maximum.\n" ^{:tag ^{:go/pos {:name-pos [163 41]}} int :go/pos {:closing [163 39] :opening [163 17]}} [^{:tag ^{:go/pos {:star [163 20]}} (* ^{:go/pos {:name-pos [163 21]}} ArrayBuffer) :go/pos {:name-pos [163 18]}} b ^{:tag ^{:go/pos {:name-pos [163 36]}} int :go/pos {:name-pos [163 34]}} n]
+  (let [^{:go/pos {:name-pos [164 2] :tok-pos [164 4]}} c ^{:go/pos {:lparen [164 10] :rparen [164 27]}} (^{:go/pos {:name-pos [164 7]}} max ^{:go/pos {:name-pos [164 11]}} n ^{:go/apos {1 [164 14]} :go/pos {:op-pos [164 15]}} (* 2 ^{:go/pos {:lparen [164 19] :rparen [164 26]}} (^{:go/pos {:name-pos [164 16]}} cap ^{:go/pos {:dot [164 21] :name-pos [164 22]}} (.-data ^{:go/pos {:name-pos [164 20]}} b))))]
+    ^{:go/pos {:if [165 2] :lbrace [165 18] :rbrace [167 2]}} (when ^{:go/pos {:op-pos [165 7]}} (> ^{:go/pos {:name-pos [165 5]}} c ^{:go/pos {:dot [165 10] :name-pos [165 11]}} (.-maxLen ^{:go/pos {:name-pos [165 9]}} b))
+      ^{:go/pos {:tok-pos [166 5]}} (set! ^{:go/pos {:name-pos [166 3]}} c ^{:go/pos {:dot [166 8] :name-pos [166 9]}} (.-maxLen ^{:go/pos {:name-pos [166 7]}} b)))
+
+    ^{:go/pos {:name-pos [168 9]}} c))
+
+
+
+
+^{:go/pos {:doc [171 1] :func [173 1] :lbrace [173 107] :rbrace [201 1] :return [200 2]}} (go/func ^{:go/pos {:name-pos [173 6]}} ArrayBufferCopyAndDetach "ArrayBufferCopyAndDetach is ECMA-262's ArrayBufferCopyAndDetach: preserve keeps a resizable buffer's resizability\n(transfer), else the new buffer is fixed-length (transferToFixedLength).\n" ^{:tag ^{:go/pos {:name-pos [173 101]}} Value :go/pos {:closing [173 99] :opening [173 30]}} [^{:tag ^{:go/pos {:star [173 34]}} (* ^{:go/pos {:name-pos [173 35]}} Agent) :go/pos {:name-pos [173 31]}} ag ^{:tag ^{:go/pos {:name-pos [173 47]}} Value :go/pos {:name-pos [173 42]}} this ^{:tag ^{:go/pos {:name-pos [173 64]}} Value :go/pos {:name-pos [173 54]}} newLength ^{:tag ^{:go/pos {:name-pos [173 80]}} bool :go/pos {:name-pos [173 71]}} preserve ^{:tag ^{:go/pos {:name-pos [173 93]}} string :go/pos {:name-pos [173 86]}} method]
+  (let [^{:go/pos {:tok-pos [174 8]}} (values ^{:go/pos {:name-pos [174 2]}} b ^{:go/pos {:name-pos [174 5]}} ok) ^{:go/pos {:dot [174 15] :lparen [174 16] :rparen [174 29]}} (assert ^{:go/pos {:star [174 17]}} (* ^{:go/pos {:name-pos [174 18]}} ArrayBuffer) ^{:go/pos {:name-pos [174 11]}} this)]
+    ^{:go/pos {:if [175 2] :lbrace [175 28] :rbrace [177 2]}} (when ^{:go/pos {:op-pos [175 9]}} (or ^{:go/pos {:op-pos [175 5]}} (not ^{:go/pos {:name-pos [175 6]}} ok) ^{:go/apos {2 [175 24]} :go/pos {:op-pos [175 21]}} (!= ^{:go/pos {:dot [175 13] :name-pos [175 14]}} (.-shared ^{:go/pos {:name-pos [175 12]}} b) nil))
+      ^{:go/pos {:return [176 3]}} (return ^{:go/pos {:dot [176 12] :lparen [176 18] :name-pos [176 13] :rparen [176 111]}} (.Throw ^{:go/pos {:name-pos [176 10]}} ag ^{:go/pos {:name-pos [176 19]}} TypeError ^{:go/apos {1 [176 30] 3 [176 62]} :go/ops [[176 54] [176 61]] :go/pos {:op-pos [176 61]}} (+ "ArrayBuffer.prototype." ^{:go/pos {:name-pos [176 55]}} method " called on an object that is not an ArrayBuffer"))))
+
+    (let [^{:tag ^{:go/pos {:name-pos [178 20]}} float64 :go/pos {:name-pos [178 6] :tok-pos [178 2]}} newByteLength (zero ^{:go/pos {:name-pos [178 20]}} float64)]
+      ^{:go/pos {:if [179 2] :lbrace [179 40] :rbrace [181 2]}} (if ^{:go/pos {:op-pos [179 23]}} (== ^{:go/pos {:lparen [179 11] :rparen [179 21]}} (^{:go/pos {:name-pos [179 5]}} TypeOf ^{:go/pos {:name-pos [179 12]}} newLength) ^{:go/pos {:name-pos [179 26]}} TypeUndefined)
+        ^{:go/pos {:tok-pos [180 17]}} (set! ^{:go/pos {:name-pos [180 3]}} newByteLength ^{:go/pos {:lparen [180 26] :rparen [180 38]}} (conv ^{:go/pos {:name-pos [180 19]}} float64 ^{:go/pos {:lparen [180 30] :rparen [180 37]}} (^{:go/pos {:name-pos [180 27]}} len ^{:go/pos {:dot [180 32] :name-pos [180 33]}} (.-data ^{:go/pos {:name-pos [180 31]}} b))))
+        ^{:go/pos {:if [181 9] :lbrace [181 64] :rbrace [183 2]}} (when [^{:go/pos {:tok-pos [181 26]}} (set! ^{:go/pos {:name-pos [181 12]}} newByteLength ^{:go/pos {:lparen [181 35] :rparen [181 49]}} (^{:go/pos {:name-pos [181 28]}} ToIndex ^{:go/pos {:name-pos [181 36]}} ag ^{:go/pos {:name-pos [181 40]}} newLength))] ^{:go/pos {:dot [181 54] :lparen [181 61] :name-pos [181 55] :rparen [181 62]}} (.Abrupt ^{:go/pos {:name-pos [181 52]}} ag)
+          ^{:go/apos {1 [182 10]} :go/pos {:return [182 3]}} (return nil)))
+
+      ^{:go/pos {:if [184 2] :lbrace [184 16] :rbrace [186 2]}} (when ^{:go/pos {:dot [184 6] :name-pos [184 7]}} (.-detached ^{:go/pos {:name-pos [184 5]}} b)
+        ^{:go/pos {:return [185 3]}} (return ^{:go/pos {:dot [185 12] :lparen [185 18] :name-pos [185 13] :rparen [185 97]}} (.Throw ^{:go/pos {:name-pos [185 10]}} ag ^{:go/pos {:name-pos [185 19]}} TypeError ^{:go/apos {1 [185 30] 3 [185 62]} :go/ops [[185 54] [185 61]] :go/pos {:op-pos [185 61]}} (+ "ArrayBuffer.prototype." ^{:go/pos {:name-pos [185 55]}} method " called on a detached ArrayBuffer"))))
+
+      (let ^{:go/apos {1 [187 12]}} [^{:go/pos {:name-pos [187 2] :tok-pos [187 9]}} newMax -1.0]
+        ^{:go/pos {:if [188 2] :lbrace [188 29] :rbrace [190 2]}} (when ^{:go/pos {:op-pos [188 14]}} (and ^{:go/pos {:name-pos [188 5]}} preserve ^{:go/pos {:dot [188 18] :name-pos [188 19]}} (.-resizable ^{:go/pos {:name-pos [188 17]}} b))
+          ^{:go/pos {:tok-pos [189 10]}} (set! ^{:go/pos {:name-pos [189 3]}} newMax ^{:go/pos {:lparen [189 19] :rparen [189 28]}} (conv ^{:go/pos {:name-pos [189 12]}} float64 ^{:go/pos {:dot [189 21] :name-pos [189 22]}} (.-maxLen ^{:go/pos {:name-pos [189 20]}} b))))
+
+        ^{:go/pos {:if [191 2] :lbrace [191 42] :rbrace [193 2]}} (when ^{:go/pos {:op-pos [191 25]}} (!= ^{:go/pos {:lparen [191 11] :rparen [191 23]}} (^{:go/pos {:name-pos [191 5]}} TypeOf ^{:go/pos {:dot [191 13] :name-pos [191 14]}} (.-detachKey ^{:go/pos {:name-pos [191 12]}} b)) ^{:go/pos {:name-pos [191 28]}} TypeUndefined)
+          ^{:go/pos {:return [192 3]}} (return ^{:go/pos {:dot [192 12] :lparen [192 18] :name-pos [192 13] :rparen [192 98]}} (.Throw ^{:go/pos {:name-pos [192 10]}} ag ^{:go/pos {:name-pos [192 19]}} TypeError ^{:go/apos {1 [192 30] 3 [192 62]} :go/ops [[192 54] [192 61]] :go/pos {:op-pos [192 61]}} (+ "ArrayBuffer.prototype." ^{:go/pos {:name-pos [192 55]}} method ": the ArrayBuffer has a detach key"))))
+
+        (let [^{:go/pos {:name-pos [194 2] :tok-pos [194 5]}} nb ^{:go/pos {:lparen [194 27] :rparen [194 95]}} (^{:go/pos {:name-pos [194 8]}} AllocateArrayBuffer ^{:go/pos {:name-pos [194 28]}} ag ^{:go/pos {:dot [194 40] :lparen [194 50] :name-pos [194 41] :rparen [194 71]}} (.Intrinsic ^{:go/pos {:dot [194 34] :name-pos [194 35]}} (.-Realm ^{:go/pos {:name-pos [194 32]}} ag) ^{:go/pos {:name-pos [194 51]}} IntrinsicArrayBuffer) ^{:go/pos {:name-pos [194 74]}} newByteLength ^{:go/pos {:name-pos [194 89]}} newMax)]
+          ^{:go/pos {:if [195 2] :lbrace [195 15] :rbrace [197 2]}} (when ^{:go/apos {2 [195 11]} :go/pos {:op-pos [195 8]}} (== ^{:go/pos {:name-pos [195 5]}} nb nil)
+            ^{:go/apos {1 [196 10]} :go/pos {:return [196 3]}} (return nil))
+
+          ^{:go/pos {:lparen [198 6] :rparen [198 22]}} (^{:go/pos {:name-pos [198 2]}} copy ^{:go/pos {:dot [198 9] :name-pos [198 10]}} (.-data ^{:go/pos {:name-pos [198 7]}} nb) ^{:go/pos {:dot [198 17] :name-pos [198 18]}} (.-data ^{:go/pos {:name-pos [198 16]}} b))
+          ^{:go/pos {:lparen [199 19] :rparen [199 38]}} (^{:go/pos {:name-pos [199 2]}} DetachArrayBuffer ^{:go/pos {:name-pos [199 20]}} ag ^{:go/pos {:name-pos [199 24]}} b ^{:go/pos {:lbrace [199 36] :rbrace [199 37]}} (lit ^{:go/pos {:name-pos [199 27]}} Undefined))
+          ^{:go/pos {:name-pos [200 9]}} nb)))))
+
+
+
+^{:go/pos {:doc [203 1] :tok-pos [204 1]}} (go/type ^{:go/pos {:name-pos [204 6]}} taType "The element types (ECMA-262's table of the TypedArray constructors): each with its size and its content type.\n" ^{:go/pos {:name-pos [204 13]}} uint8)
+
+^{:go/pos {:lparen [206 7] :rparen [220 1] :tok-pos [206 1]}} (go/const
+  [^{:tag ^{:go/pos {:name-pos [207 9]}} taType :val 0 :go/pos {:name-pos [207 2]}} taInt8 ^{:go/pos {:name-pos [207 18]}} iota]
+  [^{:val 1 :go/pos {:name-pos [208 2]}} taUint8]
+  [^{:val 2 :go/pos {:name-pos [209 2]}} taUint8C]
+  [^{:val 3 :go/pos {:name-pos [210 2]}} taInt16]
+  [^{:val 4 :go/pos {:name-pos [211 2]}} taUint16]
+  [^{:val 5 :go/pos {:name-pos [212 2]}} taInt32]
+  [^{:val 6 :go/pos {:name-pos [213 2]}} taUint32]
+  [^{:val 7 :go/pos {:name-pos [214 2]}} taFloat16]
+  [^{:val 8 :go/pos {:name-pos [215 2]}} taFloat32]
+  [^{:val 9 :go/pos {:name-pos [216 2]}} taFloat64]
+  [^{:val 10 :go/pos {:name-pos [217 2]}} taBigInt64]
+  [^{:val 11 :go/pos {:name-pos [218 2]}} taBigUint64]
+  [^{:val 12 :go/pos {:name-pos [219 2]}} taNumTypes])
+
+
+
+
+^{:go/pos {:doc [222 1] :tok-pos [224 1]}} (go/type ^{:go/pos {:name-pos [224 6]}} taTypeInfo "taTypeInfo is an element type's row of ECMA-262's table of the TypedArray constructors: its constructor's name,\nelement size, intrinsics and content type.\n" ^{:go/pos {:lbrace [224 24] :rbrace [230 1] :struct [224 17]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [225 8]}} string :go/pos {:name-pos [225 2]}} name
+    ^{:tag ^{:go/pos {:name-pos [226 8]}} int :go/pos {:name-pos [226 2]}} size
+    ^{:tag ^{:go/pos {:name-pos [227 8]}} Intrinsic :go/pos {:name-pos [227 2]}} ctor
+    ^{:tag ^{:go/pos {:name-pos [228 8]}} Intrinsic :go/pos {:name-pos [228 2]}} proto
+    ^{:tag ^{:go/pos {:name-pos [229 8]}} bool :go/pos {:name-pos [229 2]}} big))
+
+
+^{:go/pos {:tok-pos [232 1]}} (go/var ^{:go/pos {:name-pos [232 5]}} taTypes ^{:go/pos {:lbrace [232 37] :rbrace [245 1]}} (lit ^{:go/pos {:lbrack [232 15]}} (array ^{:go/pos {:name-pos [232 16]}} taNumTypes ^{:go/pos {:name-pos [232 27]}} taTypeInfo)
+    ^{:go/apos {2 [233 3] 3 [233 16] 6 [233 68]} :go/pos {:lbrace [233 2] :rbrace [233 73]}} (lit _ "Int8Array" 1 ^{:go/pos {:name-pos [233 19]}} IntrinsicInt8Array ^{:go/pos {:name-pos [233 39]}} IntrinsicInt8ArrayPrototype false)
+    ^{:go/apos {2 [234 3] 3 [234 17] 6 [234 71]} :go/pos {:lbrace [234 2] :rbrace [234 76]}} (lit _ "Uint8Array" 1 ^{:go/pos {:name-pos [234 20]}} IntrinsicUint8Array ^{:go/pos {:name-pos [234 41]}} IntrinsicUint8ArrayPrototype false)
+    ^{:go/apos {2 [235 3] 3 [235 24] 6 [235 92]} :go/pos {:lbrace [235 2] :rbrace [235 97]}} (lit _ "Uint8ClampedArray" 1 ^{:go/pos {:name-pos [235 27]}} IntrinsicUint8ClampedArray ^{:go/pos {:name-pos [235 55]}} IntrinsicUint8ClampedArrayPrototype false)
+    ^{:go/apos {2 [236 3] 3 [236 17] 6 [236 71]} :go/pos {:lbrace [236 2] :rbrace [236 76]}} (lit _ "Int16Array" 2 ^{:go/pos {:name-pos [236 20]}} IntrinsicInt16Array ^{:go/pos {:name-pos [236 41]}} IntrinsicInt16ArrayPrototype false)
+    ^{:go/apos {2 [237 3] 3 [237 18] 6 [237 74]} :go/pos {:lbrace [237 2] :rbrace [237 79]}} (lit _ "Uint16Array" 2 ^{:go/pos {:name-pos [237 21]}} IntrinsicUint16Array ^{:go/pos {:name-pos [237 43]}} IntrinsicUint16ArrayPrototype false)
+    ^{:go/apos {2 [238 3] 3 [238 17] 6 [238 71]} :go/pos {:lbrace [238 2] :rbrace [238 76]}} (lit _ "Int32Array" 4 ^{:go/pos {:name-pos [238 20]}} IntrinsicInt32Array ^{:go/pos {:name-pos [238 41]}} IntrinsicInt32ArrayPrototype false)
+    ^{:go/apos {2 [239 3] 3 [239 18] 6 [239 74]} :go/pos {:lbrace [239 2] :rbrace [239 79]}} (lit _ "Uint32Array" 4 ^{:go/pos {:name-pos [239 21]}} IntrinsicUint32Array ^{:go/pos {:name-pos [239 43]}} IntrinsicUint32ArrayPrototype false)
+    ^{:go/apos {2 [240 3] 3 [240 19] 6 [240 77]} :go/pos {:lbrace [240 2] :rbrace [240 82]}} (lit _ "Float16Array" 2 ^{:go/pos {:name-pos [240 22]}} IntrinsicFloat16Array ^{:go/pos {:name-pos [240 45]}} IntrinsicFloat16ArrayPrototype false)
+    ^{:go/apos {2 [241 3] 3 [241 19] 6 [241 77]} :go/pos {:lbrace [241 2] :rbrace [241 82]}} (lit _ "Float32Array" 4 ^{:go/pos {:name-pos [241 22]}} IntrinsicFloat32Array ^{:go/pos {:name-pos [241 45]}} IntrinsicFloat32ArrayPrototype false)
+    ^{:go/apos {2 [242 3] 3 [242 19] 6 [242 77]} :go/pos {:lbrace [242 2] :rbrace [242 82]}} (lit _ "Float64Array" 8 ^{:go/pos {:name-pos [242 22]}} IntrinsicFloat64Array ^{:go/pos {:name-pos [242 45]}} IntrinsicFloat64ArrayPrototype false)
+    ^{:go/apos {2 [243 3] 3 [243 20] 6 [243 80]} :go/pos {:lbrace [243 2] :rbrace [243 84]}} (lit _ "BigInt64Array" 8 ^{:go/pos {:name-pos [243 23]}} IntrinsicBigInt64Array ^{:go/pos {:name-pos [243 47]}} IntrinsicBigInt64ArrayPrototype true)
+    ^{:go/apos {2 [244 3] 3 [244 21] 6 [244 83]} :go/pos {:lbrace [244 2] :rbrace [244 87]}} (lit _ "BigUint64Array" 8 ^{:go/pos {:name-pos [244 24]}} IntrinsicBigUint64Array ^{:go/pos {:name-pos [244 49]}} IntrinsicBigUint64ArrayPrototype true)))
+
+
+
+^{:go/pos {:doc [247 1] :func [248 1] :lbrace [248 55] :rbrace [261 1] :return [260 2]}} (go/func ^{:go/pos {:name-pos [248 6]}} bufToNumeric "bufToNumeric is the conversion SetValueInBuffer's callers make first: ToBigInt for a BigInt type, else ToNumber.\n" ^{:tag ^{:go/pos {:name-pos [248 49]}} Value :go/pos {:closing [248 47] :opening [248 18]}} [^{:tag ^{:go/pos {:star [248 22]}} (* ^{:go/pos {:name-pos [248 23]}} Agent) :go/pos {:name-pos [248 19]}} ag ^{:tag ^{:go/pos {:name-pos [248 32]}} taType :go/pos {:name-pos [248 30]}} t ^{:tag ^{:go/pos {:name-pos [248 42]}} Value :go/pos {:name-pos [248 40]}} v]
+  ^{:go/pos {:if [249 2] :lbrace [249 20] :rbrace [255 2]}} (when ^{:go/pos {:dot [249 15] :name-pos [249 16]}} (.-big ^{:go/pos {:lbrack [249 12] :rbrack [249 14]}} (aget ^{:go/pos {:name-pos [249 5]}} taTypes ^{:go/pos {:name-pos [249 13]}} t))
+    (let [^{:go/pos {:name-pos [250 3] :tok-pos [250 5]}} b ^{:go/pos {:lparen [250 16] :rparen [250 22]}} (^{:go/pos {:name-pos [250 8]}} ToBigInt ^{:go/pos {:name-pos [250 17]}} ag ^{:go/pos {:name-pos [250 21]}} v)]
+      ^{:go/pos {:if [251 3] :lbrace [251 15] :rbrace [253 3]}} (when ^{:go/apos {2 [251 11]} :go/pos {:op-pos [251 8]}} (== ^{:go/pos {:name-pos [251 6]}} b nil)
+        ^{:go/apos {1 [252 11]} :go/pos {:return [252 4]}} (return nil))
+
+      ^{:go/pos {:return [254 3]}} (return ^{:go/pos {:name-pos [254 10]}} b)))
+
+  (let [^{:go/pos {:name-pos [256 2] :tok-pos [256 4]}} n ^{:go/pos {:lparen [256 15] :rparen [256 21]}} (^{:go/pos {:name-pos [256 7]}} ToNumber ^{:go/pos {:name-pos [256 16]}} ag ^{:go/pos {:name-pos [256 20]}} v)]
+    ^{:go/pos {:if [257 2] :lbrace [257 17] :rbrace [259 2]}} (when ^{:go/pos {:dot [257 7] :lparen [257 14] :name-pos [257 8] :rparen [257 15]}} (.Abrupt ^{:go/pos {:name-pos [257 5]}} ag)
+      ^{:go/apos {1 [258 10]} :go/pos {:return [258 3]}} (return nil))
+
+    ^{:go/pos {:name-pos [260 9]}} n))
+
+
+
+
+^{:go/pos {:doc [263 1] :func [265 1] :lbrace [265 35] :rbrace [270 1] :return [269 2]}} (go/func ^{:go/pos {:name-pos [265 6]}} bufModular "bufModular is an integral Number's value modulo 2^32 (ToInt32's and ToUint32's step: NaN and the infinities 0), the\nnarrower integer types' bits taken from it.\n" ^{:tag ^{:go/pos {:name-pos [265 28]}} uint32 :go/pos {:closing [265 26] :opening [265 16]}} [^{:tag ^{:go/pos {:name-pos [265 19]}} float64 :go/pos {:name-pos [265 17]}} n]
+  ^{:go/pos {:if [266 2] :lbrace [266 39] :rbrace [268 2]}} (when ^{:go/pos {:op-pos [266 19]}} (or ^{:go/pos {:lparen [266 15] :rparen [266 17]}} (^{:go/pos {:dot [266 9] :name-pos [266 10] :x-pos [266 5]}} math/IsNaN ^{:go/pos {:name-pos [266 16]}} n) ^{:go/apos {2 [266 36]} :go/pos {:lparen [266 32] :rparen [266 37]}} (^{:go/pos {:dot [266 26] :name-pos [266 27] :x-pos [266 22]}} math/IsInf ^{:go/pos {:name-pos [266 33]}} n 0))
+    ^{:go/apos {1 [267 10]} :go/pos {:return [267 3]}} (return 0))
+
+  ^{:go/pos {:lparen [269 15] :rparen [269 42]}} (conv ^{:go/pos {:name-pos [269 9]}} uint32 ^{:go/pos {:lparen [269 27] :rparen [269 41]}} (^{:go/pos {:name-pos [269 16]}} modulo2to32 ^{:go/pos {:lparen [269 38] :rparen [269 40]}} (^{:go/pos {:dot [269 32] :name-pos [269 33] :x-pos [269 28]}} math/Trunc ^{:go/pos {:name-pos [269 39]}} n))))
+
+
+
+^{:go/pos {:doc [272 1] :func [273 1] :lbrace [273 31] :rbrace [291 1] :return [290 2]}} (go/func ^{:go/pos {:name-pos [273 6]}} bufClamp "bufClamp is ToUint8Clamp: NaN 0, clamped to 0..255, else rounded half to even.\n" ^{:tag ^{:go/pos {:name-pos [273 26]}} byte :go/pos {:closing [273 24] :opening [273 14]}} [^{:tag ^{:go/pos {:name-pos [273 17]}} float64 :go/pos {:name-pos [273 15]}} n]
+  ^{:go/pos {:lbrace [274 9] :rbrace [279 2] :switch [274 2]}} (switch
+    ^{:go/pos {:case [275 2] :colon [275 30]}} (case [^{:go/pos {:op-pos [275 21]}} (or ^{:go/pos {:lparen [275 17] :rparen [275 19]}} (^{:go/pos {:dot [275 11] :name-pos [275 12] :x-pos [275 7]}} math/IsNaN ^{:go/pos {:name-pos [275 18]}} n) ^{:go/apos {2 [275 29]} :go/pos {:op-pos [275 26]}} (<= ^{:go/pos {:name-pos [275 24]}} n 0))]
+      ^{:go/apos {1 [276 10]} :go/pos {:return [276 3]}} (return 0))
+    ^{:go/pos {:case [277 2] :colon [277 15]}} (case [^{:go/apos {2 [277 12]} :go/pos {:op-pos [277 9]}} (>= ^{:go/pos {:name-pos [277 7]}} n 255)]
+      ^{:go/apos {1 [278 10]} :go/pos {:return [278 3]}} (return 255)))
+
+  (let [^{:go/pos {:name-pos [280 2] :tok-pos [280 4]}} f ^{:go/pos {:lparen [280 17] :rparen [280 19]}} (^{:go/pos {:dot [280 11] :name-pos [280 12] :x-pos [280 7]}} math/Floor ^{:go/pos {:name-pos [280 18]}} n)]
+    ^{:go/pos {:lbrace [281 9] :rbrace [286 2] :switch [281 2]}} (switch
+      ^{:go/pos {:case [282 2] :colon [282 16]}} (case [^{:go/pos {:op-pos [282 13]}} (< ^{:go/apos {2 [282 9]} :go/pos {:op-pos [282 8]}} (+ ^{:go/pos {:name-pos [282 7]}} f 0.5) ^{:go/pos {:name-pos [282 15]}} n)]
+        ^{:go/pos {:return [283 3]}} (return ^{:go/pos {:lparen [283 14] :rparen [283 20]}} (conv ^{:go/pos {:name-pos [283 10]}} byte ^{:go/apos {2 [283 19]} :go/pos {:op-pos [283 17]}} (+ ^{:go/pos {:name-pos [283 15]}} f 1))))
+      ^{:go/pos {:case [284 2] :colon [284 16]}} (case [^{:go/pos {:op-pos [284 9]}} (< ^{:go/pos {:name-pos [284 7]}} n ^{:go/apos {2 [284 13]} :go/pos {:op-pos [284 12]}} (+ ^{:go/pos {:name-pos [284 11]}} f 0.5))]
+        ^{:go/pos {:return [285 3]}} (return ^{:go/pos {:lparen [285 14] :rparen [285 16]}} (conv ^{:go/pos {:name-pos [285 10]}} byte ^{:go/pos {:name-pos [285 15]}} f))))
+
+    ^{:go/pos {:if [287 2] :lbrace [287 19] :rbrace [289 2]}} (when ^{:go/apos {2 [287 17]} :go/pos {:op-pos [287 14]}} (!= ^{:go/apos {2 [287 12]} :go/pos {:op-pos [287 11]}} (% ^{:go/pos {:lparen [287 8] :rparen [287 10]}} (conv ^{:go/pos {:name-pos [287 5]}} int ^{:go/pos {:name-pos [287 9]}} f) 2) 0)
+      ^{:go/pos {:return [288 3]}} (return ^{:go/pos {:lparen [288 14] :rparen [288 20]}} (conv ^{:go/pos {:name-pos [288 10]}} byte ^{:go/apos {2 [288 19]} :go/pos {:op-pos [288 17]}} (+ ^{:go/pos {:name-pos [288 15]}} f 1))))
+
+    ^{:go/pos {:lparen [290 13] :rparen [290 15]}} (conv ^{:go/pos {:name-pos [290 9]}} byte ^{:go/pos {:name-pos [290 14]}} f)))
+
+
+
+^{:go/pos {:doc [293 1] :func [294 1] :lbrace [294 35] :rbrace [316 1] :return [315 2]}} (go/func ^{:go/pos {:name-pos [294 6]}} bufF16Bits "bufF16Bits is the binary16 encoding of a Number (rounded by f16round, roundTiesToEven; NaN 0x7E00).\n" ^{:tag ^{:go/pos {:name-pos [294 28]}} uint16 :go/pos {:closing [294 26] :opening [294 16]}} [^{:tag ^{:go/pos {:name-pos [294 19]}} float64 :go/pos {:name-pos [294 17]}} n]
+  ^{:go/pos {:if [295 2] :lbrace [295 19] :rbrace [297 2]}} (when ^{:go/pos {:lparen [295 15] :rparen [295 17]}} (^{:go/pos {:dot [295 9] :name-pos [295 10] :x-pos [295 5]}} math/IsNaN ^{:go/pos {:name-pos [295 16]}} n)
+    ^{:go/apos {1 [296 10]} :go/atext {1 "0x7E00"} :go/pos {:return [296 3]}} (return 0x7E00))
+
+  (let [^{:go/pos {:name-pos [298 2] :tok-pos [298 4]}} r ^{:go/pos {:lparen [298 15] :rparen [298 17]}} (^{:go/pos {:name-pos [298 7]}} f16round ^{:go/pos {:name-pos [298 16]}} n)
+      ^{:tag ^{:go/pos {:name-pos [299 11]}} uint16 :go/pos {:name-pos [299 6] :tok-pos [299 2]}} sign (zero ^{:go/pos {:name-pos [299 11]}} uint16)]
+    ^{:go/pos {:if [300 2] :lbrace [300 21] :rbrace [302 2]}} (when ^{:go/pos {:lparen [300 17] :rparen [300 19]}} (^{:go/pos {:dot [300 9] :name-pos [300 10] :x-pos [300 5]}} math/Signbit ^{:go/pos {:name-pos [300 18]}} r)
+      ^{:go/apos {2 [301 10]} :go/atext {2 "0x8000"} :go/pos {:tok-pos [301 8]}} (set! ^{:go/pos {:name-pos [301 3]}} sign 0x8000))
+
+    (let [^{:go/pos {:name-pos [303 2] :tok-pos [303 4]}} a ^{:go/pos {:lparen [303 15] :rparen [303 17]}} (^{:go/pos {:dot [303 11] :name-pos [303 12] :x-pos [303 7]}} math/Abs ^{:go/pos {:name-pos [303 16]}} r)]
+      ^{:go/pos {:lbrace [304 9] :rbrace [311 2] :switch [304 2]}} (switch
+        ^{:go/pos {:case [305 2] :colon [305 23]}} (case [^{:go/apos {2 [305 21]} :go/pos {:lparen [305 17] :rparen [305 22]}} (^{:go/pos {:dot [305 11] :name-pos [305 12] :x-pos [305 7]}} math/IsInf ^{:go/pos {:name-pos [305 18]}} a 0)]
+          ^{:go/pos {:return [306 3]}} (return ^{:go/apos {2 [306 17]} :go/atext {2 "0x7C00"} :go/pos {:op-pos [306 15]}} (bit-or ^{:go/pos {:name-pos [306 10]}} sign 0x7C00)))
+        ^{:go/pos {:case [307 2] :colon [307 13]}} (case [^{:go/apos {2 [307 12]} :go/pos {:op-pos [307 9]}} (== ^{:go/pos {:name-pos [307 7]}} a 0)]
+          ^{:go/pos {:return [308 3]}} (return ^{:go/pos {:name-pos [308 10]}} sign))
+        ^{:go/pos {:case [309 2] :colon [309 29]}} (case [^{:go/pos {:op-pos [309 9]}} (< ^{:go/pos {:name-pos [309 7]}} a ^{:go/apos {1 [309 22] 2 [309 25]} :go/pos {:lparen [309 21] :rparen [309 28]}} (^{:go/pos {:dot [309 15] :name-pos [309 16] :x-pos [309 11]}} math/Ldexp 1 -14))]
+          ^{:go/pos {:return [310 3]}} (return ^{:go/pos {:op-pos [310 15]}} (bit-or ^{:go/pos {:name-pos [310 10]}} sign ^{:go/pos {:lparen [310 23] :rparen [310 44]}} (conv ^{:go/pos {:name-pos [310 17]}} uint16 ^{:go/pos {:op-pos [310 25]}} (/ ^{:go/pos {:name-pos [310 24]}} a ^{:go/apos {1 [310 37] 2 [310 40]} :go/pos {:lparen [310 36] :rparen [310 43]}} (^{:go/pos {:dot [310 30] :name-pos [310 31] :x-pos [310 26]}} math/Ldexp 1 -24)))))))
+
+      (let [^{:go/pos {:tok-pos [312 7]}} (values ^{:go/pos {:name-pos [312 2]}} _ ^{:go/pos {:name-pos [312 5]}} e) ^{:go/pos {:lparen [312 20] :rparen [312 22]}} (^{:go/pos {:dot [312 14] :name-pos [312 15] :x-pos [312 10]}} math/Frexp ^{:go/pos {:name-pos [312 21]}} a) ; a = m × 2^e, 0.5 ≤ m < 1
+          ^{:go/pos {:name-pos [313 2] :tok-pos [313 6]}} exp ^{:go/apos {2 [313 13]} :go/pos {:op-pos [313 11]}} (- ^{:go/pos {:name-pos [313 9]}} e 1)
+          ^{:go/pos {:name-pos [314 2] :tok-pos [314 7]}} mant ^{:go/apos {2 [314 33]} :go/pos {:op-pos [314 31]}} (- ^{:go/pos {:op-pos [314 11]}} (/ ^{:go/pos {:name-pos [314 10]}} a ^{:go/apos {1 [314 23]} :go/pos {:lparen [314 22] :rparen [314 29]}} (^{:go/pos {:dot [314 16] :name-pos [314 17] :x-pos [314 12]}} math/Ldexp 1 ^{:go/pos {:name-pos [314 26]}} exp)) 1)]
+        ^{:go/ops [[315 14] [315 35]] :go/pos {:op-pos [315 35]}} (bit-or ^{:go/pos {:name-pos [315 9]}} sign ^{:go/apos {2 [315 32]} :go/pos {:op-pos [315 30]}} (<< ^{:go/pos {:lparen [315 22] :rparen [315 29]}} (conv ^{:go/pos {:name-pos [315 16]}} uint16 ^{:go/apos {2 [315 27]} :go/pos {:op-pos [315 26]}} (+ ^{:go/pos {:name-pos [315 23]}} exp 15)) 10) ^{:go/pos {:lparen [315 43] :rparen [315 53]}} (conv ^{:go/pos {:name-pos [315 37]}} uint16 ^{:go/apos {2 [315 49]} :go/pos {:op-pos [315 48]}} (* ^{:go/pos {:name-pos [315 44]}} mant 1024)))))))
+
+
+
+^{:go/pos {:doc [318 1] :func [319 1] :lbrace [319 36] :rbrace [335 1] :return [334 2]}} (go/func ^{:go/pos {:name-pos [319 6]}} bufF16Value "bufF16Value is the Number of a binary16 encoding.\n" ^{:tag ^{:go/pos {:name-pos [319 28]}} float64 :go/pos {:closing [319 26] :opening [319 17]}} [^{:tag ^{:go/pos {:name-pos [319 20]}} uint16 :go/pos {:name-pos [319 18]}} h]
+  (let ^{:go/apos {1 [320 10]}} [^{:go/pos {:name-pos [320 2] :tok-pos [320 7]}} sign 1.0]
+    ^{:go/pos {:if [321 2] :lbrace [321 19] :rbrace [323 2]}} (when ^{:go/apos {2 [321 17]} :go/pos {:op-pos [321 14]}} (!= ^{:go/apos {2 [321 7]} :go/atext {2 "0x8000"} :go/pos {:op-pos [321 6]}} (bit-and ^{:go/pos {:name-pos [321 5]}} h 0x8000) 0)
+      ^{:go/apos {2 [322 10]} :go/pos {:tok-pos [322 8]}} (set! ^{:go/pos {:name-pos [322 3]}} sign -1))
+
+    (let [^{:go/pos {:tok-pos [324 12]}} (values ^{:go/pos {:name-pos [324 2]}} exp ^{:go/pos {:name-pos [324 7]}} mant) (values ^{:go/pos {:lparen [324 18] :rparen [324 29]}} (conv ^{:go/pos {:name-pos [324 15]}} int ^{:go/apos {2 [324 25]} :go/atext {2 "0x1F"} :go/pos {:op-pos [324 24]}} (bit-and ^{:go/apos {2 [324 22]} :go/pos {:op-pos [324 20]}} (>> ^{:go/pos {:name-pos [324 19]}} h 10) 0x1F)) ^{:go/pos {:lparen [324 39] :rparen [324 47]}} (conv ^{:go/pos {:name-pos [324 32]}} float64 ^{:go/apos {2 [324 42]} :go/atext {2 "0x3FF"} :go/pos {:op-pos [324 41]}} (bit-and ^{:go/pos {:name-pos [324 40]}} h 0x3FF)))]
+      ^{:go/pos {:lbrace [325 13] :rbrace [333 2] :switch [325 2]}} (switch ^{:go/pos {:name-pos [325 9]}} exp
+        ^{:go/pos {:case [326 2] :colon [326 8]}} (case ^{:go/apos {0 [326 7]}} [0]
+          ^{:go/pos {:return [327 3]}} (return ^{:go/ops [[327 15] [327 22]] :go/pos {:op-pos [327 22]}} (* ^{:go/pos {:name-pos [327 10]}} sign ^{:go/pos {:name-pos [327 17]}} mant ^{:go/apos {1 [327 35] 2 [327 38]} :go/pos {:lparen [327 34] :rparen [327 41]}} (^{:go/pos {:dot [327 28] :name-pos [327 29] :x-pos [327 24]}} math/Ldexp 1 -24))))
+        ^{:go/pos {:case [328 2] :colon [328 11]}} (case ^{:go/apos {0 [328 7]} :go/atext {0 "0x1F"}} [0x1F]
+          ^{:go/pos {:if [329 3] :lbrace [329 16] :rbrace [331 3]}} (when ^{:go/apos {2 [329 14]} :go/pos {:op-pos [329 11]}} (!= ^{:go/pos {:name-pos [329 6]}} mant 0)
+            ^{:go/pos {:return [330 4]}} (return ^{:go/pos {:name-pos [330 11]}} NaN))
+
+          ^{:go/pos {:return [332 3]}} (return ^{:go/pos {:op-pos [332 15]}} (* ^{:go/pos {:name-pos [332 10]}} sign ^{:go/pos {:name-pos [332 17]}} inf))))
+
+      ^{:go/ops [[334 14] [334 32]] :go/pos {:op-pos [334 32]}} (* ^{:go/pos {:name-pos [334 9]}} sign ^{:go/apos {1 [334 17]} :go/parens [[[334 16] [334 30]]] :go/pos {:op-pos [334 19]}} (+ 1 ^{:go/apos {2 [334 26]} :go/pos {:op-pos [334 25]}} (/ ^{:go/pos {:name-pos [334 21]}} mant 1024)) ^{:go/apos {1 [334 45]} :go/pos {:lparen [334 44] :rparen [334 54]}} (^{:go/pos {:dot [334 38] :name-pos [334 39] :x-pos [334 34]}} math/Ldexp 1 ^{:go/apos {2 [334 52]} :go/pos {:op-pos [334 51]}} (- ^{:go/pos {:name-pos [334 48]}} exp 15))))))
+
+
+
+^{:go/pos {:doc [337 1] :func [338 1] :lbrace [338 45] :rbrace [343 1] :return [342 2]}} (go/func ^{:go/pos {:name-pos [338 6]}} bufOrder "bufOrder is the byte order of a little-endian flag.\n" ^{:tag ^{:go/pos {:dot [338 34] :name-pos [338 35] :x-pos [338 28]}} binary/ByteOrder :go/pos {:closing [338 26] :opening [338 14]}} [^{:tag ^{:go/pos {:name-pos [338 22]}} bool :go/pos {:name-pos [338 15]}} little]
+  ^{:go/pos {:if [339 2] :lbrace [339 12] :rbrace [341 2]}} (when ^{:go/pos {:name-pos [339 5]}} little
+    ^{:go/pos {:return [340 3]}} (return ^{:go/pos {:dot [340 16] :name-pos [340 17] :x-pos [340 10]}} binary/LittleEndian))
+
+  ^{:go/pos {:dot [342 15] :name-pos [342 16] :x-pos [342 9]}} binary/BigEndian)
+
+
+
+
+^{:go/pos {:doc [345 1] :func [347 1] :lbrace [347 63] :rbrace [380 1] :return [379 2]}} (go/func ^{:go/pos {:name-pos [347 6]}} RawBytesToNumeric "RawBytesToNumeric is ECMA-262's RawBytesToNumeric over the block's bytes at i: a Number, or a BigInt for the BigInt\ntypes.\n" ^{:tag ^{:go/pos {:name-pos [347 57]}} Value :go/pos {:closing [347 55] :opening [347 23]}} [^{:tag ^{:go/pos {:name-pos [347 26]}} taType :go/pos {:name-pos [347 24]}} t ^{:tag ^{:go/pos {:lbrack [347 36]}} (slice ^{:go/pos {:name-pos [347 38]}} byte) :go/pos {:name-pos [347 34]}} b ^{:tag ^{:go/pos {:name-pos [347 51]}} bool :go/pos {:name-pos [347 44]}} little]
+  (let [^{:go/pos {:name-pos [348 2] :tok-pos [348 4]}} o ^{:go/pos {:lparen [348 15] :rparen [348 22]}} (^{:go/pos {:name-pos [348 7]}} bufOrder ^{:go/pos {:name-pos [348 16]}} little)]
+    ^{:go/pos {:lbrace [349 11] :rbrace [378 2] :switch [349 2]}} (switch ^{:go/pos {:name-pos [349 9]}} t
+      ^{:go/pos {:case [350 2] :colon [350 13]}} (case [^{:go/pos {:name-pos [350 7]}} taInt8]
+        ^{:go/pos {:return [351 3]}} (return ^{:go/pos {:lparen [351 17] :rparen [351 28]}} (conv ^{:go/pos {:name-pos [351 10]}} float64 ^{:go/pos {:lparen [351 22] :rparen [351 27]}} (conv ^{:go/pos {:name-pos [351 18]}} int8 ^{:go/apos {2 [351 25]} :go/pos {:lbrack [351 24] :rbrack [351 26]}} (aget ^{:go/pos {:name-pos [351 23]}} b 0)))))
+      ^{:go/pos {:case [352 2] :colon [352 24]}} (case [^{:go/pos {:name-pos [352 7]}} taUint8 ^{:go/pos {:name-pos [352 16]}} taUint8C]
+        ^{:go/pos {:return [353 3]}} (return ^{:go/pos {:lparen [353 17] :rparen [353 22]}} (conv ^{:go/pos {:name-pos [353 10]}} float64 ^{:go/apos {2 [353 20]} :go/pos {:lbrack [353 19] :rbrack [353 21]}} (aget ^{:go/pos {:name-pos [353 18]}} b 0))))
+      ^{:go/pos {:case [354 2] :colon [354 14]}} (case [^{:go/pos {:name-pos [354 7]}} taInt16]
+        ^{:go/pos {:return [355 3]}} (return ^{:go/pos {:lparen [355 17] :rparen [355 36]}} (conv ^{:go/pos {:name-pos [355 10]}} float64 ^{:go/pos {:lparen [355 23] :rparen [355 35]}} (conv ^{:go/pos {:name-pos [355 18]}} int16 ^{:go/pos {:dot [355 25] :lparen [355 32] :name-pos [355 26] :rparen [355 34]}} (.Uint16 ^{:go/pos {:name-pos [355 24]}} o ^{:go/pos {:name-pos [355 33]}} b)))))
+      ^{:go/pos {:case [356 2] :colon [356 15]}} (case [^{:go/pos {:name-pos [356 7]}} taUint16]
+        ^{:go/pos {:return [357 3]}} (return ^{:go/pos {:lparen [357 17] :rparen [357 29]}} (conv ^{:go/pos {:name-pos [357 10]}} float64 ^{:go/pos {:dot [357 19] :lparen [357 26] :name-pos [357 20] :rparen [357 28]}} (.Uint16 ^{:go/pos {:name-pos [357 18]}} o ^{:go/pos {:name-pos [357 27]}} b))))
+      ^{:go/pos {:case [358 2] :colon [358 14]}} (case [^{:go/pos {:name-pos [358 7]}} taInt32]
+        ^{:go/pos {:return [359 3]}} (return ^{:go/pos {:lparen [359 17] :rparen [359 36]}} (conv ^{:go/pos {:name-pos [359 10]}} float64 ^{:go/pos {:lparen [359 23] :rparen [359 35]}} (conv ^{:go/pos {:name-pos [359 18]}} int32 ^{:go/pos {:dot [359 25] :lparen [359 32] :name-pos [359 26] :rparen [359 34]}} (.Uint32 ^{:go/pos {:name-pos [359 24]}} o ^{:go/pos {:name-pos [359 33]}} b)))))
+      ^{:go/pos {:case [360 2] :colon [360 15]}} (case [^{:go/pos {:name-pos [360 7]}} taUint32]
+        ^{:go/pos {:return [361 3]}} (return ^{:go/pos {:lparen [361 17] :rparen [361 29]}} (conv ^{:go/pos {:name-pos [361 10]}} float64 ^{:go/pos {:dot [361 19] :lparen [361 26] :name-pos [361 20] :rparen [361 28]}} (.Uint32 ^{:go/pos {:name-pos [361 18]}} o ^{:go/pos {:name-pos [361 27]}} b))))
+      ^{:go/pos {:case [362 2] :colon [362 16]}} (case [^{:go/pos {:name-pos [362 7]}} taFloat16]
+        ^{:go/pos {:return [363 3]}} (return ^{:go/pos {:lparen [363 21] :rparen [363 33]}} (^{:go/pos {:name-pos [363 10]}} bufF16Value ^{:go/pos {:dot [363 23] :lparen [363 30] :name-pos [363 24] :rparen [363 32]}} (.Uint16 ^{:go/pos {:name-pos [363 22]}} o ^{:go/pos {:name-pos [363 31]}} b))))
+      ^{:go/pos {:case [364 2] :colon [364 16]}} (case [^{:go/pos {:name-pos [364 7]}} taFloat32]
+        (let [^{:go/pos {:name-pos [365 3] :tok-pos [365 5]}} f ^{:go/pos {:lparen [365 15] :rparen [365 49]}} (conv ^{:go/pos {:name-pos [365 8]}} float64 ^{:go/pos {:lparen [365 36] :rparen [365 48]}} (^{:go/pos {:dot [365 20] :name-pos [365 21] :x-pos [365 16]}} math/Float32frombits ^{:go/pos {:dot [365 38] :lparen [365 45] :name-pos [365 39] :rparen [365 47]}} (.Uint32 ^{:go/pos {:name-pos [365 37]}} o ^{:go/pos {:name-pos [365 46]}} b)))]
+          ^{:go/pos {:if [366 3] :lbrace [366 20] :rbrace [368 3]}} (when ^{:go/pos {:lparen [366 16] :rparen [366 18]}} (^{:go/pos {:dot [366 10] :name-pos [366 11] :x-pos [366 6]}} math/IsNaN ^{:go/pos {:name-pos [366 17]}} f)
+            ^{:go/pos {:return [367 4]}} (return ^{:go/pos {:name-pos [367 11]}} NaN))
+
+          ^{:go/pos {:return [369 3]}} (return ^{:go/pos {:name-pos [369 10]}} f)))
+      ^{:go/pos {:case [370 2] :colon [370 16]}} (case [^{:go/pos {:name-pos [370 7]}} taFloat64]
+        (let [^{:go/pos {:name-pos [371 3] :tok-pos [371 5]}} f ^{:go/pos {:lparen [371 28] :rparen [371 40]}} (^{:go/pos {:dot [371 12] :name-pos [371 13] :x-pos [371 8]}} math/Float64frombits ^{:go/pos {:dot [371 30] :lparen [371 37] :name-pos [371 31] :rparen [371 39]}} (.Uint64 ^{:go/pos {:name-pos [371 29]}} o ^{:go/pos {:name-pos [371 38]}} b))]
+          ^{:go/pos {:if [372 3] :lbrace [372 20] :rbrace [374 3]}} (when ^{:go/pos {:lparen [372 16] :rparen [372 18]}} (^{:go/pos {:dot [372 10] :name-pos [372 11] :x-pos [372 6]}} math/IsNaN ^{:go/pos {:name-pos [372 17]}} f)
+            ^{:go/pos {:return [373 4]}} (return ^{:go/pos {:name-pos [373 11]}} NaN))
+
+          ^{:go/pos {:return [375 3]}} (return ^{:go/pos {:name-pos [375 10]}} f)))
+      ^{:go/pos {:case [376 2] :colon [376 17]}} (case [^{:go/pos {:name-pos [376 7]}} taBigInt64]
+        ^{:go/pos {:return [377 3]}} (return ^{:go/pos {:lparen [377 15] :rparen [377 46]}} (^{:go/pos {:name-pos [377 10]}} bigOf ^{:go/pos {:lparen [377 26] :rparen [377 45]}} (^{:go/pos {:dot [377 19] :name-pos [377 20] :x-pos [377 16]}} big/NewInt ^{:go/pos {:lparen [377 32] :rparen [377 44]}} (conv ^{:go/pos {:name-pos [377 27]}} int64 ^{:go/pos {:dot [377 34] :lparen [377 41] :name-pos [377 35] :rparen [377 43]}} (.Uint64 ^{:go/pos {:name-pos [377 33]}} o ^{:go/pos {:name-pos [377 42]}} b)))))))
+
+    ^{:go/pos {:lparen [379 14] :rparen [379 50]}} (^{:go/pos {:name-pos [379 9]}} bigOf ^{:go/pos {:dot [379 27] :lparen [379 37] :name-pos [379 28] :rparen [379 49]}} (.SetUint64 ^{:go/pos {:lparen [379 18] :rparen [379 26]}} (^{:go/pos {:name-pos [379 15]}} new ^{:go/pos {:dot [379 22] :name-pos [379 23] :x-pos [379 19]}} big/Int) ^{:go/pos {:dot [379 39] :lparen [379 46] :name-pos [379 40] :rparen [379 48]}} (.Uint64 ^{:go/pos {:name-pos [379 38]}} o ^{:go/pos {:name-pos [379 47]}} b)))))
+
+
+
+^{:go/pos {:doc [382 1] :func [383 1] :lbrace [383 66] :rbrace [413 1]}} (go/func ^{:go/pos {:name-pos [383 6]}} NumericToRawBytes "NumericToRawBytes is ECMA-262's NumericToRawBytes: v (a Number, or a BigInt for the BigInt types) written into b.\n" ^{:go/pos {:closing [383 64] :opening [383 23]}} [^{:tag ^{:go/pos {:name-pos [383 26]}} taType :go/pos {:name-pos [383 24]}} t ^{:tag ^{:go/pos {:name-pos [383 36]}} Value :go/pos {:name-pos [383 34]}} v ^{:tag ^{:go/pos {:lbrack [383 45]}} (slice ^{:go/pos {:name-pos [383 47]}} byte) :go/pos {:name-pos [383 43]}} b ^{:tag ^{:go/pos {:name-pos [383 60]}} bool :go/pos {:name-pos [383 53]}} little]
+  (let [^{:go/pos {:name-pos [384 2] :tok-pos [384 4]}} o ^{:go/pos {:lparen [384 15] :rparen [384 22]}} (^{:go/pos {:name-pos [384 7]}} bufOrder ^{:go/pos {:name-pos [384 16]}} little)]
+    ^{:go/pos {:lbrace [385 11] :rbrace [412 2] :switch [385 2]}} (switch ^{:go/pos {:name-pos [385 9]}} t
+      ^{:go/pos {:case [386 2] :colon [386 22]}} (case [^{:go/pos {:name-pos [386 7]}} taInt8 ^{:go/pos {:name-pos [386 15]}} taUint8]
+        ^{:go/apos {2 [387 5]} :go/pos {:lbrack [387 4] :rbrack [387 6] :tok-pos [387 8]}} (aset ^{:go/pos {:name-pos [387 3]}} b 0 ^{:go/pos {:lparen [387 14] :rparen [387 38]}} (conv ^{:go/pos {:name-pos [387 10]}} byte ^{:go/pos {:lparen [387 25] :rparen [387 37]}} (^{:go/pos {:name-pos [387 15]}} bufModular ^{:go/pos {:dot [387 27] :lparen [387 28] :rparen [387 36]}} (assert ^{:go/pos {:name-pos [387 29]}} float64 ^{:go/pos {:name-pos [387 26]}} v)))))
+      ^{:go/pos {:case [388 2] :colon [388 15]}} (case [^{:go/pos {:name-pos [388 7]}} taUint8C]
+        ^{:go/apos {2 [389 5]} :go/pos {:lbrack [389 4] :rbrack [389 6] :tok-pos [389 8]}} (aset ^{:go/pos {:name-pos [389 3]}} b 0 ^{:go/pos {:lparen [389 18] :rparen [389 30]}} (^{:go/pos {:name-pos [389 10]}} bufClamp ^{:go/pos {:dot [389 20] :lparen [389 21] :rparen [389 29]}} (assert ^{:go/pos {:name-pos [389 22]}} float64 ^{:go/pos {:name-pos [389 19]}} v))))
+      ^{:go/pos {:case [390 2] :colon [390 24]}} (case [^{:go/pos {:name-pos [390 7]}} taInt16 ^{:go/pos {:name-pos [390 16]}} taUint16]
+        ^{:go/pos {:dot [391 4] :lparen [391 14] :name-pos [391 5] :rparen [391 49]}} (.PutUint16 ^{:go/pos {:name-pos [391 3]}} o ^{:go/pos {:name-pos [391 15]}} b ^{:go/pos {:lparen [391 24] :rparen [391 48]}} (conv ^{:go/pos {:name-pos [391 18]}} uint16 ^{:go/pos {:lparen [391 35] :rparen [391 47]}} (^{:go/pos {:name-pos [391 25]}} bufModular ^{:go/pos {:dot [391 37] :lparen [391 38] :rparen [391 46]}} (assert ^{:go/pos {:name-pos [391 39]}} float64 ^{:go/pos {:name-pos [391 36]}} v)))))
+      ^{:go/pos {:case [392 2] :colon [392 24]}} (case [^{:go/pos {:name-pos [392 7]}} taInt32 ^{:go/pos {:name-pos [392 16]}} taUint32]
+        ^{:go/pos {:dot [393 4] :lparen [393 14] :name-pos [393 5] :rparen [393 41]}} (.PutUint32 ^{:go/pos {:name-pos [393 3]}} o ^{:go/pos {:name-pos [393 15]}} b ^{:go/pos {:lparen [393 28] :rparen [393 40]}} (^{:go/pos {:name-pos [393 18]}} bufModular ^{:go/pos {:dot [393 30] :lparen [393 31] :rparen [393 39]}} (assert ^{:go/pos {:name-pos [393 32]}} float64 ^{:go/pos {:name-pos [393 29]}} v))))
+      ^{:go/pos {:case [394 2] :colon [394 16]}} (case [^{:go/pos {:name-pos [394 7]}} taFloat16]
+        ^{:go/pos {:dot [395 4] :lparen [395 14] :name-pos [395 5] :rparen [395 41]}} (.PutUint16 ^{:go/pos {:name-pos [395 3]}} o ^{:go/pos {:name-pos [395 15]}} b ^{:go/pos {:lparen [395 28] :rparen [395 40]}} (^{:go/pos {:name-pos [395 18]}} bufF16Bits ^{:go/pos {:dot [395 30] :lparen [395 31] :rparen [395 39]}} (assert ^{:go/pos {:name-pos [395 32]}} float64 ^{:go/pos {:name-pos [395 29]}} v))))
+      ^{:go/pos {:case [396 2] :colon [396 16]}} (case [^{:go/pos {:name-pos [396 7]}} taFloat32]
+        (let [^{:go/pos {:name-pos [397 3] :tok-pos [397 5]}} n ^{:go/pos {:dot [397 9] :lparen [397 10] :rparen [397 18]}} (assert ^{:go/pos {:name-pos [397 11]}} float64 ^{:go/pos {:name-pos [397 8]}} v)]
+          ^{:go/pos {:else-lbrace [400 10] :else-rbrace [402 3] :if [398 3] :lbrace [398 20] :rbrace [400 3]}} (if ^{:go/pos {:lparen [398 16] :rparen [398 18]}} (^{:go/pos {:dot [398 10] :name-pos [398 11] :x-pos [398 6]}} math/IsNaN ^{:go/pos {:name-pos [398 17]}} n)
+            ^{:go/apos {3 [399 19]} :go/atext {3 "0x7FC00000"} :go/pos {:dot [399 5] :lparen [399 15] :name-pos [399 6] :rparen [399 29]}} (.PutUint32 ^{:go/pos {:name-pos [399 4]}} o ^{:go/pos {:name-pos [399 16]}} b 0x7FC00000)
+
+            ^{:go/pos {:dot [401 5] :lparen [401 15] :name-pos [401 6] :rparen [401 47]}} (.PutUint32 ^{:go/pos {:name-pos [401 4]}} o ^{:go/pos {:name-pos [401 16]}} b ^{:go/pos {:lparen [401 35] :rparen [401 46]}} (^{:go/pos {:dot [401 23] :name-pos [401 24] :x-pos [401 19]}} math/Float32bits ^{:go/pos {:lparen [401 43] :rparen [401 45]}} (conv ^{:go/pos {:name-pos [401 36]}} float32 ^{:go/pos {:name-pos [401 44]}} n))))))
+
+      ^{:go/pos {:case [403 2] :colon [403 16]}} (case [^{:go/pos {:name-pos [403 7]}} taFloat64]
+        (let [^{:go/pos {:name-pos [404 3] :tok-pos [404 5]}} n ^{:go/pos {:dot [404 9] :lparen [404 10] :rparen [404 18]}} (assert ^{:go/pos {:name-pos [404 11]}} float64 ^{:go/pos {:name-pos [404 8]}} v)]
+          ^{:go/pos {:else-lbrace [407 10] :else-rbrace [409 3] :if [405 3] :lbrace [405 20] :rbrace [407 3]}} (if ^{:go/pos {:lparen [405 16] :rparen [405 18]}} (^{:go/pos {:dot [405 10] :name-pos [405 11] :x-pos [405 6]}} math/IsNaN ^{:go/pos {:name-pos [405 17]}} n)
+            ^{:go/apos {3 [406 19]} :go/atext {3 "0x7FF8000000000000"} :go/pos {:dot [406 5] :lparen [406 15] :name-pos [406 6] :rparen [406 37]}} (.PutUint64 ^{:go/pos {:name-pos [406 4]}} o ^{:go/pos {:name-pos [406 16]}} b 0x7FF8000000000000)
+
+            ^{:go/pos {:dot [408 5] :lparen [408 15] :name-pos [408 6] :rparen [408 38]}} (.PutUint64 ^{:go/pos {:name-pos [408 4]}} o ^{:go/pos {:name-pos [408 16]}} b ^{:go/pos {:lparen [408 35] :rparen [408 37]}} (^{:go/pos {:dot [408 23] :name-pos [408 24] :x-pos [408 19]}} math/Float64bits ^{:go/pos {:name-pos [408 36]}} n)))))
+
+      ^{:go/pos {:case [410 2] :colon [410 9]}} (default
+        ^{:go/pos {:dot [411 4] :lparen [411 14] :name-pos [411 5] :rparen [411 41]}} (.PutUint64 ^{:go/pos {:name-pos [411 3]}} o ^{:go/pos {:name-pos [411 15]}} b ^{:go/pos {:lparen [411 26] :rparen [411 40]}} (^{:go/pos {:name-pos [411 18]}} bigLow64 ^{:go/pos {:dot [411 38] :name-pos [411 39]}} (.-v ^{:go/pos {:dot [411 28] :lparen [411 29] :rparen [411 37]}} (assert ^{:go/pos {:star [411 30]}} (* ^{:go/pos {:name-pos [411 31]}} BigInt) ^{:go/pos {:name-pos [411 27]}} v))))))))
+
+
+
+
+^{:go/pos {:doc [415 1] :func [416 1] :lbrace [416 77] :rbrace [418 1] :return [417 2]}} (go/func ^{:go/pos {:name-pos [416 6]}} GetValueFromBuffer "GetValueFromBuffer is ECMA-262's GetValueFromBuffer on a buffer that is not detached, the byte index in bounds.\n" ^{:tag ^{:go/pos {:name-pos [416 71]}} Value :go/pos {:closing [416 69] :opening [416 24]}} [^{:tag ^{:go/pos {:star [416 27]}} (* ^{:go/pos {:name-pos [416 28]}} ArrayBuffer) :go/pos {:name-pos [416 25]}} b ^{:tag ^{:go/pos {:name-pos [416 43]}} int :go/pos {:name-pos [416 41]}} i ^{:tag ^{:go/pos {:name-pos [416 50]}} taType :go/pos {:name-pos [416 48]}} t ^{:tag ^{:go/pos {:name-pos [416 65]}} bool :go/pos {:name-pos [416 58]}} little]
+  ^{:go/pos {:lparen [417 26] :rparen [417 65]}} (^{:go/pos {:name-pos [417 9]}} RawBytesToNumeric ^{:go/pos {:name-pos [417 27]}} t ^{:go/pos {:lbrack [417 36] :rbrack [417 56]}} (subslice ^{:go/pos {:dot [417 31] :name-pos [417 32]}} (.-data ^{:go/pos {:name-pos [417 30]}} b) ^{:go/pos {:name-pos [417 37]}} i ^{:go/pos {:op-pos [417 40]}} (+ ^{:go/pos {:name-pos [417 39]}} i ^{:go/pos {:dot [417 51] :name-pos [417 52]}} (.-size ^{:go/pos {:lbrack [417 48] :rbrack [417 50]}} (aget ^{:go/pos {:name-pos [417 41]}} taTypes ^{:go/pos {:name-pos [417 49]}} t)))) ^{:go/pos {:name-pos [417 59]}} little))
+
+
+
+
+^{:go/pos {:doc [420 1] :func [422 1] :lbrace [422 78] :rbrace [424 1]}} (go/func ^{:go/pos {:name-pos [422 6]}} SetValueInBuffer "SetValueInBuffer is ECMA-262's SetValueInBuffer on a buffer that is not detached, the byte index in bounds, v already\nconverted.\n" ^{:go/pos {:closing [422 76] :opening [422 22]}} [^{:tag ^{:go/pos {:star [422 25]}} (* ^{:go/pos {:name-pos [422 26]}} ArrayBuffer) :go/pos {:name-pos [422 23]}} b ^{:tag ^{:go/pos {:name-pos [422 41]}} int :go/pos {:name-pos [422 39]}} i ^{:tag ^{:go/pos {:name-pos [422 48]}} taType :go/pos {:name-pos [422 46]}} t ^{:tag ^{:go/pos {:name-pos [422 58]}} Value :go/pos {:name-pos [422 56]}} v ^{:tag ^{:go/pos {:name-pos [422 72]}} bool :go/pos {:name-pos [422 65]}} little]
+  ^{:go/pos {:lparen [423 19] :rparen [423 61]}} (^{:go/pos {:name-pos [423 2]}} NumericToRawBytes ^{:go/pos {:name-pos [423 20]}} t ^{:go/pos {:name-pos [423 23]}} v ^{:go/pos {:lbrack [423 32] :rbrack [423 52]}} (subslice ^{:go/pos {:dot [423 27] :name-pos [423 28]}} (.-data ^{:go/pos {:name-pos [423 26]}} b) ^{:go/pos {:name-pos [423 33]}} i ^{:go/pos {:op-pos [423 36]}} (+ ^{:go/pos {:name-pos [423 35]}} i ^{:go/pos {:dot [423 47] :name-pos [423 48]}} (.-size ^{:go/pos {:lbrack [423 44] :rbrack [423 46]}} (aget ^{:go/pos {:name-pos [423 37]}} taTypes ^{:go/pos {:name-pos [423 45]}} t)))) ^{:go/pos {:name-pos [423 55]}} little))

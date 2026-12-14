@@ -1,0 +1,82 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/decompose/GenericDominatorEngine.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.decompose)
+
+(import '(decompiler.modules.decompiler ValidationHelper)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util List Set))
+
+(defclass ^:public GenericDominatorEngine
+  (field ^:private ^boolean initialized false)
+
+  (field ^:private ^:final ^IGraph graph)
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection IGraphNode IGraphNode)} colOrderedIDoms
+    (^:diamond VBStyleCollection.))
+
+  (field ^:private ^{:tag (Set (? extends IGraphNode))} setRoots)
+
+  (constructor ^:public [this ^IGraph graph] (set! (.-graph this) graph))
+
+  (method ^:public initialize ^void [this]
+    (ValidationHelper/assertTrue (not (.-initialized this))
+                                 "Dominator Engine was already initialized")
+    (.calcIDoms this)
+    (set! (.-initialized this) true))
+
+  (method ^:private orderNodes ^void [this]
+    (set! (.-setRoots this) (.getRoots (.-graph this)))
+    (for-each [^IGraphNode node (.getReversePostOrderList (.-graph this))]
+      (.addWithKey (.-colOrderedIDoms this) nil node)))
+
+  (method ^:private ^:static getCommonIDom ^IGraphNode [^:mutable ^IGraphNode node1
+                                                        ^:mutable ^IGraphNode node2
+                                                        ^{:tag (VBStyleCollection IGraphNode IGraphNode)} orderedIDoms]
+    (cond
+      (nil? node1) node2
+      (nil? node2) node1
+      :else
+        (let [^:mutable index1 (.getIndexByKey orderedIDoms node1)
+              ^:mutable index2 (.getIndexByKey orderedIDoms node2)]
+          (while (not (== index1 index2))
+            (if (> index1 index2)
+                (let [nodeOld node1]
+                  (set! node1 (cast IGraphNode (.getWithKey orderedIDoms node1)))
+                  (when (identical? nodeOld node1) (return nil))
+                  (set! index1 (.getIndexByKey orderedIDoms node1)))
+                (let [nodeOld node2]
+                  (set! node2 (cast IGraphNode (.getWithKey orderedIDoms node2)))
+                  (when (identical? nodeOld node2) (return nil))
+                  (set! index2 (.getIndexByKey orderedIDoms node2)))))
+          node1)))
+
+  (method ^:private calcIDoms ^void [this]
+    (.orderNodes this)
+    (let [^{:tag (List IGraphNode)} lstNodes (.getLstKeys (.-colOrderedIDoms this))
+          ^:mutable ^boolean changed false]
+      (loop []
+        (set! changed false)
+        (for-each [^IGraphNode node lstNodes]
+          (let [^:mutable ^IGraphNode idom nil]
+            (when-not (.contains (.-setRoots this) node)
+              (for-each [^IGraphNode pred (.getPredecessors node)]
+                (when (some? (.getWithKey (.-colOrderedIDoms this) pred))
+                  (set! idom
+                        (GenericDominatorEngine/getCommonIDom idom pred (.-colOrderedIDoms this)))
+                  (when (nil? idom) (break)))))
+            (when (nil? idom) (set! idom node))
+            (let [oldidom (cast IGraphNode (.putWithKey (.-colOrderedIDoms this) idom node))]
+              (when-not (.equals idom oldidom) (set! changed true)))))
+        (when changed (recur)))))
+
+  (method ^:public isDominator ^boolean [this ^:mutable ^IGraphNode node ^IGraphNode dom]
+    (when-not (.-initialized this)
+      (throw (IllegalStateException. "GenericDominatorEngine not initialized!")))
+    (while (not (.equals node dom))
+      (let [idom (cast IGraphNode (.getWithKey (.-colOrderedIDoms this) node))]
+        (when (identical? idom node) (return false))
+        (when (nil? idom)
+          (throw (RuntimeException.
+                   "Inconsistent idom sequence discovered or node not found in dom graph!")))
+        (set! node idom)))
+    true))

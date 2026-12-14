@@ -1,0 +1,164 @@
+#!/bin/bash
+# jsi, the JavaScript crop's interpreter (doc/js/SPEC.md §11, JS4): its driver built from its Go forms (go/arbace/js, the front
+# end and rt, and go/arbace/jsi, the command) by TamaGo's go alone, not into Arbace's executable, and its checks, judged by
+# arbace.js.check on stage 0 by the cases' own verdicts (no engine). bin/repr-js keeps the front end's verbs (read, print, the
+# round trip); this command the engine's (JS4.1-JS4.6; the Makefile's jsi-* targets).
+#
+#   bin/jsi build                              jsi built when its forms' key changed (.tmp/repr-js/jsi/jsi, bin/lib/repr-js/build.bash's
+#                                              jsi_build); prints the executable's path
+#   bin/jsi build --wasm                       JS8.1: jsi.wasm, jsi in the page (go/arbace/jsi/web) for js/wasm, built from jsi's print
+#                                              when jsi's key changed (.tmp/repr-js/jsi/jsi.wasm, the key linked in); prints its path
+#   bin/jsi selfcheck [--record] [--work DIR]  JS4.1: rt's values, conversions, object protocol and realm, the cases of
+#                                              test/js/jsi/values.txt and realm.txt (each EXPECTED written from ECMA-262), judged
+#                                              case by case with the negative controls of test/js/controls-selfcheck.txt, against
+#                                              the record test/js/check-selfcheck.edn (--record: written, from a run that holds)
+#   bin/jsi lower [--strict] [--module] FILE   JS4.2a: FILE lowered into the js dialect, its print (or (js/error ...),
+#                                              (js/lower-error ...)); bin/lib/jsi/lower.bash
+#   bin/jsi dialect                            the op table as test/js/dialect.edn holds it
+#   bin/jsi lower-check [--record] [--jobs N] [--keep] [--work DIR]
+#                                              the lower level: every unit of JS4's directories lowered, verified and printed
+#                                              again equal by arbace.js.dialect on stage 0, the table and the inventory, the
+#                                              negative controls of test/js/controls-lower.txt, rt's cases' shape
+#                                              (arbace.js.cases, test/js/controls-cases.txt; JS9.1: the generated halves and
+#                                              test/js/controls-gen.txt), against test/js/check-lower.edn
+#   bin/jsi cases gen|check                    JS9.1: rt's staged definitions (go/arbace/js/rt/nodes.ae, aot_cases.ae) generated
+#                                              by arbace.js.cases gen from the table and the cases and installed, or checked
+#   bin/jsi run [--strict] [--module] [--zone host|utc] FILE...
+#                                              JS4.2b: the files run as scripts of one realm on test262's host (`print`, `$262`), then
+#                                              the outcome (completed, threw CTOR: MSG, rejected CTOR: MSG, aborted: REASON); Date's
+#                                              local time zone the host's (JSS54 (b)), every check's UTC (--zone utc, run-batch);
+#                                              bin/lib/jsi/check.bash
+#   bin/jsi check [--record] [--jobs N] [--only LIST | --essential] [--work DIR]
+#                                              the eval level: test262's runs of JS4's directories (§11.7.4), QuickJS's three
+#                                              tests and jsi's own run cases, judged by arbace.js.check by their own
+#                                              metadata, with test/js/controls-eval.txt, against test/js/check-eval.edn;
+#                                              --essential: test/js/essential-eval.txt's rows alone, each passing as recorded
+#   bin/jsi check --aot [--record] [--only LIST | --essential] [--slice N] [--work DIR]
+#                                              JS9.3, JS9.4: the AOT level: eval's runs built by js2g into programs of slices of runs
+#                                              and run, judged by arbace.js.check aot (eval's verdict and the AOT rule), with
+#                                              test/js/controls-aot.txt, against test/js/check-aot.edn (bin/lib/jsi/aot.bash);
+#                                              --essential (JS9.6): test/js/essential-aot.txt's IDs alone
+#   bin/jsi js2g [OPTION...] LIST OUT           JS9.2: LIST's runs' units (run-batch's list) written as Go by js2g into OUT/units.go
+#                                              (go/arbace/js/aot; jsi js2g's usage), the units an AOT program knows at build
+#   bin/jsi aot-own [--work DIR]               JS9.2: jsi's own run cases and QuickJS's four tests built by js2g into one AOT
+#                                              program and run, none on the machine, with test/js/controls-aot.txt's own lines
+#                                              (bin/lib/jsi/aot.bash)
+#   bin/jsi page APP|PAGE [OPTION...]          JS7.1: a page build's app (test/js/web/APP, built by bin/js page first) or a
+#                                              page build run headless on jsi's page world (go/arbace/js/page; jsi page's
+#                                              options --frames N,
+#                                              --input FILE, --record FILE, --search S, --entry PATH, --drop KIND.MEMBER; JS7.2:
+#                                              --dir GUEST=HOST, --dpr N, --storage FILE, --swap-channels, --found-missing;
+#                                              JS7.5: --census FILE, --bad-call KIND.METHOD=member|enum|arg)
+#   bin/jsi page --check [--record | --essential] [--work DIR]
+#                                              JS7.1: test/js/web's apps run and judged by their statements (expected/), with
+#                                              test/js/controls-page.txt, against test/js/page-results.edn (bin/lib/jsi/page.bash)
+#                                              JS7.8: --essential, test/js/essential-page.txt's rows (the scene, the shim's hello)
+#                                              alone with their controls
+#   bin/jsi idl gen|check                      JS7.5: WebGPU's IDL from the pinned gpuweb tree into go/arbace/js/page/idl/webgpu.ae
+#                                              (gen), or checked: the IDL jsi holds the tree's, read, printed and read again,
+#                                              merged (bin/lib/jsi/idl.bash); with arguments jsi idl's verbs (check FILE..., print,
+#                                              text, table)
+#   bin/jsi shim node|page [OPTION...] ...     JS7.3: Go's js/wasm programs on jsi's page world through the browser's
+#                                              glue (wasm_exec_node.js, arbace.js), WebAssembly's API over wai, by the shim's
+#                                              driver (go/arbace/jsi/shim), built apart (bin/lib/jsi/shim.bash)
+#   bin/jsi shim --check [--record] [--work DIR]
+#                                              JS7.3: wai's js corpus through the shim, judged by its own statements, with
+#                                              test/js/controls-shim.txt, against test/js/shim-results.edn (bin/lib/jsi/shim.bash)
+#   bin/jsi wasm run [--strict|--module] FILE...
+#                                              JS8.1: the files run by jsi.wasm in a page (js/web/loader.js) on jsi's page world
+#                                              through the shim, as `jsi run --zone utc` runs them (bin/lib/jsi/wasm.bash)
+#   bin/jsi wasm --check [--record] [--work DIR]
+#                                              JS8.1: jsi.wasm in a page runs jsi's own run cases and test/js/essential-wasm.txt's
+#                                              runs, each judged by native jsi's run of the same files, with
+#                                              test/js/controls-wasm.txt, against test/js/page-results.edn's wasm/ rows; JS8.2: and
+#                                              the scene, its app run by jsi.wasm on the page's objects, judged by its own statements
+#   bin/jsi wasm page APP|PAGE [--frames N] [--input FILE] [--record FILE]
+#                                              JS8.2: a page build's app run by jsi.wasm in the page, the page's objects reached
+#                                              through jsi's bridge (the console on stdout, as jsi page's)
+#   bin/jsi bun run [OPTION...] FILE [ARG...]   JS10.1: a JavaScript or TypeScript file run as Bun runs it on jsi's Bun host
+#                                              (go/arbace/js/bun: Bun's resolution, CommonJS, TypeScript, JSON, TOML and text, the
+#                                              builtins' registry, files only through mounts) by the Bun driver (go/arbace/jsi/bun),
+#                                              built apart; --mount GUEST=HOST[:ro], --cwd GUEST, --conditions NAME (bin/lib/jsi/bun.bash)
+#   bin/jsi bun test [OPTION...] FILE...       JS10.2: test files run by bun:test (js/bun/test.ts, Arbace's own), a report line a
+#                                              test, PATH > describe > name<TAB>pass|fail|skip|todo<TAB>REASON; --report FILE, --timeout MS
+#   bin/jsi bun --check [--record] [--work DIR]
+#                                              JS10.1: the Bun samples (test/js/bun-apps, jsi's own test/js/own/bun-*), judged by
+#                                              their statements, with test/js/controls-bun.txt, against test/js/bun-results.edn
+#                                              (JS10.6: and the WHATWG classes' samples, test/js/whatwg, rows web/NAME; --fault NAME)
+#   bin/jsi bun check [--record] [--only LIST] [--jobs N] [--judge]
+#                                              JS11.1: Bun's own tests, JSS71's selection of test/js/corpora.edn's :bun, each file run
+#                                              by `bun test` on the Bun driver in its sandbox, judged by its own expect calls, with
+#                                              test/js/controls-bun.txt's corpus-* lines, against test/js/check-bun.edn (bin/lib/jsi/bun-check.bash)
+#   bin/jsi bun check --aot [--record] [--only LIST] [--jobs N] [--judge] [--retrace]
+#                                              JS11.2: the same at AOT, each file's units known at build built by the Bun driver's js2g
+#                                              into programs by slices, each file run by its program and judged by the AOT rule and
+#                                              against eval's record case for case, against test/js/check-bun-aot.edn (bin/lib/jsi/bun-aot.bash)
+#   bin/jsi program DIR [--out FILE]           JS9.5: a JavaScript or TypeScript program (DIR/program.edn, DIR/js/) built by js2g into
+#                                              one static executable, rt and the machine linked in (bin/lib/jsi/program.bash)
+#   bin/jsi program --check [--record]         JS9.5: the samples of test/js/programs/ built and run, each judged by its stated output,
+#                                              with test/js/controls-programs.txt, against test/js/programs-results.edn
+#   bin/jsi ucd gen|check [--work DIR]         String's Unicode data and RegExp's property tables from jdk26u's UCD 17.0.0 and the
+#                                              four files test/js/ucd.edn pins, made or checked (bin/lib/jsi/ucd.bash)
+#   bin/jsi ucd fetch|pins                     the four files fetched by their pins (the network), or checked against them
+#   bin/jsi encoding gen|check [--work DIR]    JS11.4: the WHATWG Encoding Standard's labels and decoders' indexes,
+#                                              go/arbace/js/whatwg/encoding-indexes.txt, made by tools/whatwgenc from
+#                                              github.com/whatwg/encoding at tools/js/whatwg-encoding.sha256's pin, or checked byte
+#                                              for byte with a negative control (bin/lib/jsi/encoding.bash)
+#   bin/jsi encoding fetch|pins                the pinned files fetched (the network) or checked against the pin
+#   bin/jsi chromium fetch|take|which          JSS34 (a): Chromium 159.0.8154.58's headless shell with SwiftShader's Vulkan, the host
+#                                              :browser of JS8.4's stream, at its pin tools/js/chromium-apks.sha256 (116 apks a
+#                                              machine, never installed): fetched into the main checkout's store (the network, once),
+#                                              extracted into its .tmp/chromium-159.0.8154.58/root with a wrapper, or the shell named with
+#                                              :browser's identity (bin/lib/jsi/chromium-pin.bash); run only under bin/gate --oracle
+#
+# Memory: build prints the forms (about 1 GB) and runs go build; selfcheck one jsi process (a few MB, under ulimit -v 4 GiB)
+# for the cases and one a shared intrinsic of the controls, then one stage-0 process (about 0.5 GB); lower-check JOBS shards
+# (default 4), each one jsi run (about 45 MB) and one stage-0 verifier (about 1.5 GB), two at a time.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
+
+. "$root/bin/lib/jsi/workdir.bash"
+verb=${1:-}
+[ $# -gt 0 ] && shift
+case $verb in
+  build) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"
+         if [ "${1:-}" = --wasm ]; then jsi_wasm_build; jsi_wasm; else jsi_build; jsi_exe; fi ;;
+  selfcheck) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+             . "$root/bin/lib/jsi/selfcheck.bash" "$@" ;;
+  lower|dialect|lower-check|cases) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+             . "$root/bin/lib/jsi/lower.bash"; jsi_lower_main "$verb" "$@" ;;
+  run|check) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+             . "$root/bin/lib/jsi/check.bash"; jsi_check_main "$verb" "$@" ;;
+  js2g|aot-own) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+             . "$root/bin/lib/jsi/check.bash"; . "$root/bin/lib/jsi/aot.bash"; jsi_aot_main "$verb" "$@" ;;
+  page) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+        . "$root/bin/lib/jsi/page.bash"; jsi_page_main "$@" ;;
+  idl) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+       . "$root/bin/lib/jsi/idl.bash"; jsi_idl_main "$@" ;;
+  shim) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/jsi/shim.bash"; shim_main "$@" ;;
+  wasm) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+        . "$root/bin/lib/jsi/check.bash"; . "$root/bin/lib/jsi/shim.bash"; . "$root/bin/lib/jsi/page.bash"
+        . "$root/bin/lib/jsi/wasm.bash"; jsi_wasm_main "$@" ;;
+  bun) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/jsi/bun.bash"
+       case "${1:-} $* " in "check "*" --aot "*) shift; . "$root/bin/lib/jsi/bun-check.bash"; . "$root/bin/lib/jsi/bun-aot.bash"; bun_aot_main "$@"; exit $? ;; esac
+       if [ "${1:-}" = check ]; then shift; . "$root/bin/lib/jsi/bun-check.bash"; bun_corpus_main "$@"; else bun_main "$@"; fi ;;
+  program) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"
+             . "$root/bin/lib/jsi/check.bash"; . "$root/bin/lib/jsi/aot.bash"; . "$root/bin/lib/jsi/program.bash"; . "$root/bin/lib/jsi/bun.bash"
+             . "$root/bin/lib/jsi/program-bun.bash"; jsi_program_main "$@" ;;
+  ucd) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/jsi/ucd.bash" "$@" ;;
+  encoding) . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/jsi/encoding.bash" "$@" ;;
+  chromium) . "$root/bin/lib/jsi/chromium-pin.bash"
+            case ${1:-} in
+              fetch) chromium_pin_fetch ;;
+              take) chromium_pin_take ;;
+              which) chromium_pin_env
+                     if chromium_pin_have; then echo "chromium-headless-shell: $ARBACE_CHROMIUM ($(chromium_pin_version), the tree $ARBACE_CHROMIUM_ROOT), :browser $(chromium_pin_id)"
+                     else echo "chromium-headless-shell: none at the pin ($(chromium_pin_why))"; exit 1; fi ;;
+              *) echo "usage: bin/jsi chromium fetch|take|which" >&2; exit 2 ;;
+            esac ;;
+  ""|-h|--help|help) usage; exit 2 ;;
+  *) echo "jsi: unknown verb $verb" >&2; usage >&2; exit 2 ;;
+esac

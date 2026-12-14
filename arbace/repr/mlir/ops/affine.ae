@@ -1,0 +1,691 @@
+(ns arbace.repr.mlir.ops.affine
+  "affine's custom syntax (ML4, queue 633 track E2): the hand ports of mlir/lib/Dialect/Affine/IR/AffineOps.cpp's C++
+  parsers and printers at llvmorg-23.1.5, registered with asm's register-op! (doc/mlir/ASM-API.md): affine.apply,
+  dma_start, dma_wait, for, if, load, max, min, parallel, prefetch, store, vector_load and vector_store (mlir/ods.edn:
+  the 13 with a custom parser). The map-of-SSA-ids syntax is AffineParser.cpp's own, in arbace.repr.mlir.affine's SSA-id
+  mode (parse-map-of-ssa-ids, parse-expr-of-ssa-ids, print-expr with names); here, CustomOpAsmParser's wrappers
+  (Parser.cpp:1809-1858, the dimension operands before the symbol operands) and OperationPrinter's
+  printAffineMapOfSSAIds/printAffineExprOfSSAIds (AsmPrinter.cpp:3976, :3998).
+
+  As repr/mlir's affine forms keep an expression as written (doc/mlir/SPEC.md §4), the maps the C++ builds are their
+  canonical forms: a constant `c` is `c`, or `(neg |c|)` when negative (what `affine_map<() -> (-1)>` reads to), the
+  symbol identity map `(affine-map 0 1 [s0])`. AffineExpr's construction-time simplification is not applied
+  (shiftDims, shiftSymbols and replaceDimsAndSymbols in affine.parallel substitute in the tree); a step of affine.parallel
+  is constant when its tree folds to one (AffineExpr.cpp's simplifyAdd/Mul/FloorDiv/CeilDiv/Mod on constants). A
+  printer's shortcut that the form would not read back from (printBound's constant or single-symbol bound through an
+  alias `#map`) prints the long form."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.affine :as af]
+            [arbace.repr.mlir.ops.build :as b]))
+
+(set! *warn-on-reflection* true)
+
+(defn- implicit-yield [] '(op [] affine.yield [] :type (fn [] [])))
+
+(defn const-expr "AffineConstantExpr's form: what its print reads back to." [^long v] (if (neg? v) (list 'neg (- v)) v))
+
+(defn- map-dims ^long [m] (nth m 1))
+(defn- map-syms ^long [m] (nth m 2))
+(defn- map-results [m] (nth m 3))
+(defn- map-inputs ^long [m] (+ (map-dims m) (map-syms m)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; CustomOpAsmParser::parseAffineMapOfSSAIds / parseAffineExprOfSSAIds (Parser.cpp:1809, :1843)
+
+(defn parse-affine-map-of-ssa-ids
+  "OpAsmParser::parseAffineMapOfSSAIds(operands, mapAttr, attrName, attrs, delimiter): [map operands], the dimension
+  operands before the symbol operands."
+  ([p] (parse-affine-map-of-ssa-ids p :square))
+  ([p delim]
+   (let [dims (java.util.ArrayList.) syms (java.util.ArrayList.)
+         m (af/parse-map-of-ssa-ids p delim (fn [symbol?] (.add (if symbol? syms dims) (a/parse-operand p))))]
+     [m (into (vec dims) syms)])))
+
+(defn parse-affine-expr-of-ssa-ids
+  "OpAsmParser::parseAffineExprOfSSAIds(dimOperands, symbOperands, expr): [expr dims syms]."
+  [p]
+  (let [dims (java.util.ArrayList.) syms (java.util.ArrayList.)
+        e (af/parse-expr-of-ssa-ids p (fn [symbol?] (.add (if symbol? syms dims) (a/parse-operand p))))]
+    [e (vec dims) (vec syms)]))
+
+(defn print-affine-map-of-ssa-ids
+  "OperationPrinter::printAffineMapOfSSAIds (AsmPrinter.cpp:3976): each result with its dimensions and symbols printed
+  as the operands (a symbol as `symbol(%x)`), comma separated."
+  [q map-attr operands]
+  (let [m (b/printer-attr-value q map-attr)
+        nd (map-dims m)
+        operands (vec operands)
+        vname (fn [s] (let [n (name s) pos (Long/parseLong (subs n 1))]
+                        (if (= \s (.charAt n 0))
+                          (str "symbol(" (b/operand-text q (operands (+ nd pos))) ")")
+                          (b/operand-text q (operands pos)))))]
+    (a/print-string q (apply str (interpose ", " (map #(af/print-expr % vname) (map-results m)))))))
+
+(defn print-affine-expr-of-ssa-ids
+  "OperationPrinter::printAffineExprOfSSAIds (AsmPrinter.cpp:3998)."
+  [q expr dim-operands sym-operands]
+  (let [dims (vec dim-operands) syms (vec sym-operands)
+        vname (fn [s] (let [n (name s) pos (Long/parseLong (subs n 1))]
+                        (if (= \s (.charAt n 0))
+                          (str "symbol(" (b/operand-text q (syms pos)) ")")
+                          (b/operand-text q (dims pos)))))]
+    (a/print-string q (af/print-expr expr vname))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; parseDimAndSymbolList / printDimAndSymbolList (AffineOps.cpp:497, :507)
+
+(defn parse-dim-and-symbol-list
+  "affine::parseDimAndSymbolList: `(dims)` and an optional `[symbols]`, resolved as index into the state. Returns
+  [numDims numOperands]."
+  [p state]
+  (let [dims (a/parse-operand-list p :paren)
+        syms (a/parse-operand-list p :optional-square)
+        all (into (vec dims) syms)]
+    (b/resolve-operands-one p all 'index state)
+    [(count dims) (count all)]))
+
+(defn- print-dim-and-symbol-list [q operands ^long nd]
+  (let [operands (vec operands)]
+    (a/print-string q "(") (b/print-values q (take nd operands)) (a/print-string q ")")
+    (when (> (count operands) nd)
+      (a/print-string q "[") (b/print-values q (drop nd operands)) (a/print-string q "]"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.apply (AffineOps.cpp:551, :573)
+
+(defn- apply-parse [p state]
+  (let [m (b/parse-typed-attribute p b/affine-map?)
+        _ (a/add-attribute! state "map" m)
+        [nd n] (parse-dim-and-symbol-list p state)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        mv (b/attr-value p m)]
+    (when (or (not= (map-dims mv) nd) (not= (+ nd (map-syms mv)) n))
+      (a/emit-error p (a/get-name-loc p) "dimension or symbol index mismatch"))
+    (a/add-types! state (vec (repeat (count (map-results mv)) 'index)))))
+
+(defn- apply-print [q op]
+  (let [m (a/op-attr op "map")]
+    (a/print-string q " ") (a/print-attribute q m)
+    (print-dim-and-symbol-list q (a/op-operands op) (map-dims (b/printer-attr-value q m)))
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.for (AffineOps.cpp:2253 parseBound, :2345 AffineForOp::parse, :2428 printBound, :2481 AffineForOp::print)
+
+(defn- parse-bound
+  "parseBound: the bound's map attribute added to the state and its operands resolved; returns their count."
+  [lower? p state]
+  (let [failed-min-max (not (a/parse-optional-keyword p (if lower? "max" "min")))
+        attr-name (if lower? "lowerBoundMap" "upperBoundMap")
+        ops (a/parse-operand-list p)]
+    (if (seq ops)
+      (do (when (> (count ops) 1) (a/emit-error p (a/get-name-loc p) "expected only one loop bound operand"))
+          (a/resolve-operand p (first ops) 'index state)
+          (a/add-attribute! state attr-name '(affine-map 0 1 [s0]))
+          1)
+      (let [attr-loc (a/get-current-location p)
+            x (a/parse-attribute p 'index)
+            v (b/attr-value p x)]
+        (cond
+          (b/affine-map? v)
+          (let [_ (a/add-attribute! state attr-name x)
+                [nd n] (parse-dim-and-symbol-list p state)]
+            (when-not (= (map-dims v) nd)
+              (a/emit-error p (a/get-name-loc p) "dim operand count and affine map dim count must match"))
+            (when-not (= (+ nd (map-syms v)) n)
+              (a/emit-error p (a/get-name-loc p) "symbol operand count and affine map symbol count must match"))
+            (when (and (> (count (map-results v)) 1) failed-min-max)
+              (a/emit-error p attr-loc (if lower? "lower loop bound affine map with multiple results requires 'max' prefix"
+                                           "upper loop bound affine map with multiple results requires 'min' prefix")))
+            n)
+          (b/int-attr? v)
+          (do (a/add-attribute! state attr-name (list 'affine-map 0 0 [(const-expr (b/int-value v))]))
+              0)
+          :else
+          (a/emit-error p (a/get-name-loc p) "expected valid affine map representation for loop bounds"))))))
+
+(defn- parse-keyword-msg
+  "AsmParser::parseKeyword(keyword, msg): `expected 'KW'MSG`."
+  [p ^String kw ^String msg]
+  (let [loc (a/get-current-location p)]
+    (when-not (a/parse-optional-keyword p kw) (a/emit-error p loc (str "expected '" kw "'" msg)))))
+
+(defn- for-parse [p state]
+  (let [iv (assoc (a/parse-argument p false false) :type 'index)
+        _ (a/parse-equal p)
+        nlb (parse-bound true p state)
+        _ (parse-keyword-msg p "to" " between bounds")
+        nub (parse-bound false p state)]
+    (if-not (a/parse-optional-keyword p "step")
+      (a/add-attribute! state "step" (b/index-attr 1))
+      (let [step-loc (a/get-current-location p)
+            x (b/parse-typed-attribute p 'index b/int-attr?)]
+        (when-not (pos? (b/int-value (b/attr-value p x)))
+          (a/emit-error p step-loc "expected step to be representable as a positive signed integer"))
+        (a/add-attribute! state "step" x)))
+    (let [[pairs types] (if (a/parse-optional-keyword p "iter_args")
+                          (let [pairs (or (a/parse-optional-assignment-list p)
+                                          (a/emit-error p (a/get-current-location p) "expected '('"))
+                                types (a/parse-arrow-type-list p)]
+                            (a/add-types! state (vec types))
+                            (doseq [[[_ operand] t] (map vector pairs types)] (a/resolve-operand p operand t state))
+                            [pairs types])
+                          [[] []])]
+      (a/add-attribute! state "operandSegmentSizes" (b/dense-i32-array [nlb nub (count pairs)]))
+      (when-not (= (count pairs) (count types))
+        (a/emit-error p (a/get-name-loc p) "mismatch between the number of loop-carried values and results"))
+      (let [region-args (into [iv] (map (fn [[arg _] t] (assoc arg :type t)) pairs types))]
+        (a/add-region! state (b/ensure-terminator (a/parse-region p region-args) (implicit-yield)))
+        (b/add-attrs! state (a/parse-optional-attr-dict p))))))
+
+(defn- print-bound
+  "printBound: a constant or a single-symbol bound in the short form, a multi-result map with its `min`/`max` prefix, else
+  the map and its operands. Through an alias the short forms are not taken (the form would not read back)."
+  [q map-attr operands ^String prefix]
+  (let [m (b/printer-attr-value q map-attr)
+        inline? (identical? m map-attr)
+        [_ nd ns res] m]
+    (cond
+      (and (= 1 (count res)) inline? (zero? nd) (zero? ns)
+           (let [e (first res)] (or (number? e) (and (seq? e) (= 'neg (first e)) (number? (second e))))))
+      (a/print-string q (af/print-expr (first res)))
+      (and (= 1 (count res)) inline? (zero? nd) (= 1 ns) (= 's0 (first res)))
+      (a/print-operand q (first operands))
+      :else
+      (do (when (not= 1 (count res)) (a/print-string q (str prefix " ")))
+          (a/print-attribute q map-attr)
+          (print-dim-and-symbol-list q operands nd)))))
+
+(defn- for-print [q op]
+  (let [[nlb nub _] (b/array-values (a/op-attr op "operandSegmentSizes"))
+        operands (vec (a/op-operands op))
+        lbs (subvec operands 0 nlb) ubs (subvec operands nlb (+ nlb nub)) inits (subvec operands (+ nlb nub))
+        region (first (a/op-regions op))
+        args (b/block-args (b/entry-block region))
+        step (b/int-value (b/printer-attr-value q (a/op-attr op "step")))
+        terms (boolean (seq inits))]
+    (a/print-string q " ")
+    (a/print-region-argument q (first args) [] true)
+    (a/print-string q " = ")
+    (print-bound q (a/op-attr op "lowerBoundMap") lbs "max")
+    (a/print-string q " to ")
+    (print-bound q (a/op-attr op "upperBoundMap") ubs "min")
+    (when-not (= 1 step) (a/print-string q (str " step " step)))
+    (when terms
+      (a/print-string q " iter_args(")
+      (doseq [[i [arg init]] (map-indexed vector (map vector (map first (rest args)) inits))]
+        (when (pos? i) (a/print-string q ", "))
+        (a/print-operand q arg) (a/print-string q " = ") (a/print-operand q init))
+      (a/print-string q ") -> (") (b/print-types q (a/op-result-types op)) (a/print-string q ")"))
+    (a/print-string q " ")
+    (a/print-region q region false terms false)
+    (a/print-optional-attr-dict q (a/op-attrs op) ["lowerBoundMap" "upperBoundMap" "step" "operandSegmentSizes"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.if (AffineOps.cpp:3218, :3269)
+
+(defn- if-parse [p state]
+  (let [c (b/parse-typed-attribute p b/integer-set?)
+        _ (a/add-attribute! state "condition" c)
+        [nd n] (parse-dim-and-symbol-list p state)
+        set (b/attr-value p c)]
+    (when-not (= (map-dims set) nd)
+      (a/emit-error p (a/get-name-loc p) "dim operand count and integer set dim count must match"))
+    (when-not (= (+ nd (map-syms set)) n)
+      (a/emit-error p (a/get-name-loc p) "symbol operand count and integer set symbol count must match"))
+    (a/add-types! state (vec (or (a/parse-optional-arrow-type-list p) [])))
+    (let [then (b/ensure-terminator (a/parse-region p []) (implicit-yield))
+          else (if (a/parse-optional-keyword p "else")
+                 (b/ensure-terminator (a/parse-region p []) (implicit-yield))
+                 (list 'region))]
+      (a/add-region! state then)
+      (a/add-region! state else))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+(defn- if-print [q op]
+  (let [c (a/op-attr op "condition")
+        [then else] (a/op-regions op)
+        terms (boolean (seq (a/op-result-types op)))]
+    (a/print-string q " ") (a/print-attribute q c)
+    (print-dim-and-symbol-list q (a/op-operands op) (map-dims (b/printer-attr-value q c)))
+    (a/print-optional-arrow-type-list q (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q then false terms false)
+    (when-not (b/region-empty? else)
+      (a/print-string q " else ")
+      (a/print-region q else false terms false))
+    (a/print-optional-attr-dict q (a/op-attrs op) ["condition"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.load, affine.store (AffineOps.cpp:3414, :3434, :3546, :3567)
+
+(defn- load-parse [p state]
+  (let [memref (a/parse-operand p)
+        [m map-operands] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "map" m)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        t (b/parse-colon-typed p b/memref-type?)]
+    (a/resolve-operand p memref t state)
+    (b/resolve-operands-one p map-operands 'index state)
+    (a/add-types! state [(b/shaped-element-type (b/type-value p t))])))
+
+(defn- load-print [q op]
+  (let [[memref & idx] (a/op-operands op)]
+    (a/print-string q " ") (a/print-operand q memref) (a/print-string q "[")
+    (when-let [m (a/op-attr op "map")] (print-affine-map-of-ssa-ids q m idx))
+    (a/print-string q "]")
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map"])
+    (a/print-string q " : ") (a/print-type q (first (a/op-operand-types op)))))
+
+(defn- store-parse [p state]
+  (let [value (a/parse-operand p)
+        _ (a/parse-comma p)
+        memref (a/parse-operand p)
+        [m map-operands] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "map" m)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        t (b/parse-colon-typed p b/memref-type?)]
+    (a/resolve-operand p value (b/shaped-element-type (b/type-value p t)) state)
+    (a/resolve-operand p memref t state)
+    (b/resolve-operands-one p map-operands 'index state)))
+
+(defn- store-print [q op]
+  (let [[value memref & idx] (a/op-operands op)]
+    (a/print-string q " ") (a/print-operand q value)
+    (a/print-string q ", ") (a/print-operand q memref) (a/print-string q "[")
+    (when-let [m (a/op-attr op "map")] (print-affine-map-of-ssa-ids q m idx))
+    (a/print-string q "]")
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map"])
+    (a/print-string q " : ") (a/print-type q (second (a/op-operand-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.min, affine.max (AffineOps.cpp:3624 printAffineMinMaxOp, :3637 parseAffineMinMaxOp)
+
+(defn- min-max-parse [p state]
+  (let [m (b/parse-typed-attribute p b/affine-map?)
+        _ (a/add-attribute! state "map" m)
+        dims (a/parse-operand-list p :paren)
+        syms (a/parse-operand-list p :optional-square)]
+    (b/add-attrs! state (a/parse-optional-attr-dict p))
+    (b/resolve-operands-one p dims 'index state)
+    (b/resolve-operands-one p syms 'index state)
+    (a/add-types! state ['index])))
+
+(defn- min-max-print [q op]
+  (let [m (a/op-attr op "map")
+        operands (vec (a/op-operands op))
+        nd (map-dims (b/printer-attr-value q m))]
+    (a/print-string q " ") (a/print-attribute q m)
+    (a/print-string q "(") (b/print-values q (take nd operands)) (a/print-string q ")")
+    (when-not (= (count operands) nd)
+      (a/print-string q "[") (b/print-values q (drop nd operands)) (a/print-string q "]"))
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.prefetch (AffineOps.cpp:3967, :4014)
+
+(defn- parse-any-keyword
+  "AsmParser::parseKeyword(StringRef *keyword): any keyword, else `expected valid keyword`."
+  [p]
+  (let [loc (a/get-current-location p)]
+    (or (a/parse-optional-keyword p) (a/emit-error p loc "expected valid keyword"))))
+
+(defn- prefetch-parse [p state]
+  (let [memref (a/parse-operand p)
+        [m map-operands] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "map" m)
+        _ (a/parse-comma p)
+        rw (parse-any-keyword p)
+        _ (a/parse-comma p)
+        _ (a/parse-keyword p "locality")
+        _ (a/parse-less p)
+        hint (b/parse-typed-attribute p 'i32 b/int-attr?)
+        _ (a/add-attribute! state "localityHint" hint)
+        _ (a/parse-greater p)
+        _ (a/parse-comma p)
+        cache (parse-any-keyword p)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        t (b/parse-colon-typed p b/memref-type?)]
+    (a/resolve-operand p memref t state)
+    (b/resolve-operands-one p map-operands 'index state)
+    (when-not (#{"read" "write"} rw) (a/emit-error p (a/get-name-loc p) "rw specifier has to be 'read' or 'write'"))
+    (a/add-attribute! state "isWrite" (b/bool-attr (= rw "write")))
+    (when-not (#{"data" "instr"} cache) (a/emit-error p (a/get-name-loc p) "cache type has to be 'data' or 'instr'"))
+    (a/add-attribute! state "isDataCache" (b/bool-attr (= cache "data")))))
+
+(defn- prefetch-print [q op]
+  (let [[memref & idx] (a/op-operands op)]
+    (a/print-string q " ") (a/print-operand q memref) (a/print-string q "[")
+    (when-let [m (a/op-attr op "map")] (print-affine-map-of-ssa-ids q m idx))
+    (a/print-string q (str "], " (if (true? (a/op-attr op "isWrite")) "write" "read")
+                           ", locality<" (b/int-value (b/printer-attr-value q (a/op-attr op "localityHint"))) ">, "
+                           (if (true? (a/op-attr op "isDataCache")) "data" "instr")))
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map" "localityHint" "isDataCache" "isWrite"])
+    (a/print-string q " : ") (a/print-type q (first (a/op-operand-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.vector_load, affine.vector_store (AffineOps.cpp:4770, :4793, :4859, :4883)
+
+(defn- vector-load-parse [p state]
+  (let [memref (a/parse-operand p)
+        [m map-operands] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "map" m)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        t (b/parse-colon-typed p b/memref-type?)
+        _ (a/parse-comma p)
+        rt (b/parse-typed-type p b/vector-type?)]
+    (a/resolve-operand p memref t state)
+    (b/resolve-operands-one p map-operands 'index state)
+    (a/add-types! state [rt])))
+
+(defn- vector-load-print [q op]
+  (let [[memref & idx] (a/op-operands op)]
+    (a/print-string q " ") (a/print-operand q memref) (a/print-string q "[")
+    (when-let [m (a/op-attr op "map")] (print-affine-map-of-ssa-ids q m idx))
+    (a/print-string q "]")
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map"])
+    (a/print-string q " : ") (a/print-type q (first (a/op-operand-types op)))
+    (a/print-string q ", ") (a/print-type q (first (a/op-result-types op)))))
+
+(defn- vector-store-parse [p state]
+  (let [value (a/parse-operand p)
+        _ (a/parse-comma p)
+        memref (a/parse-operand p)
+        [m map-operands] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "map" m)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        t (b/parse-colon-typed p b/memref-type?)
+        _ (a/parse-comma p)
+        vt (b/parse-typed-type p b/vector-type?)]
+    (a/resolve-operand p value vt state)
+    (a/resolve-operand p memref t state)
+    (b/resolve-operands-one p map-operands 'index state)))
+
+(defn- vector-store-print [q op]
+  (let [[value memref & idx] (a/op-operands op)
+        [vt mt] (a/op-operand-types op)]
+    (a/print-string q " ") (a/print-operand q value)
+    (a/print-string q ", ") (a/print-operand q memref) (a/print-string q "[")
+    (when-let [m (a/op-attr op "map")] (print-affine-map-of-ssa-ids q m idx))
+    (a/print-string q "]")
+    (a/print-optional-attr-dict q (a/op-attrs op) ["map"])
+    (a/print-string q " : ") (a/print-type q mt)
+    (a/print-string q ", ") (a/print-type q vt)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.dma_start, affine.dma_wait (AffineOps.cpp:1888, :1910, :2058, :2072)
+
+(defn- dma-start-parse [p state]
+  (let [src (a/parse-operand p)
+        [src-map src-ops] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "src_map" src-map)
+        _ (a/parse-comma p)
+        dst (a/parse-operand p)
+        [dst-map dst-ops] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "dst_map" dst-map)
+        _ (a/parse-comma p)
+        tag (a/parse-operand p)
+        [tag-map tag-ops] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "tag_map" tag-map)
+        _ (a/parse-comma p)
+        n (a/parse-operand p)
+        stride (or (a/parse-trailing-operand-list p) [])]
+    (when (and (seq stride) (not= 2 (count stride)))
+      (a/emit-error p (a/get-name-loc p) "expected two stride related operands"))
+    (let [types (a/parse-colon-type-list p)]
+      (when-not (= 3 (count types)) (a/emit-error p (a/get-name-loc p) "expected three types"))
+      (a/resolve-operand p src (types 0) state)
+      (b/resolve-operands-one p src-ops 'index state)
+      (a/resolve-operand p dst (types 1) state)
+      (b/resolve-operands-one p dst-ops 'index state)
+      (a/resolve-operand p tag (types 2) state)
+      (b/resolve-operands-one p tag-ops 'index state)
+      (a/resolve-operand p n 'index state)
+      (when (= 2 (count stride)) (b/resolve-operands-one p stride 'index state))
+      (when-not (and (= (count src-ops) (map-inputs src-map)) (= (count dst-ops) (map-inputs dst-map))
+                     (= (count tag-ops) (map-inputs tag-map)))
+        (a/emit-error p (a/get-name-loc p) "memref operand count not equal to map.numInputs")))))
+
+(defn- dma-start-print [q op]
+  (let [operands (vec (a/op-operands op))
+        types (vec (a/op-operand-types op))
+        src-map (a/op-attr op "src_map") dst-map (a/op-attr op "dst_map") tag-map (a/op-attr op "tag_map")
+        ns (map-inputs (b/printer-attr-value q src-map))
+        nd (map-inputs (b/printer-attr-value q dst-map))
+        nt (map-inputs (b/printer-attr-value q tag-map))
+        di (+ 1 ns) ti (+ di 1 nd) ni (+ ti 1 nt)
+        strided (not= (count operands) (+ ni 1))]
+    (a/print-string q " ") (a/print-operand q (operands 0)) (a/print-string q "[")
+    (print-affine-map-of-ssa-ids q src-map (subvec operands 1 di))
+    (a/print-string q "], ") (a/print-operand q (operands di)) (a/print-string q "[")
+    (print-affine-map-of-ssa-ids q dst-map (subvec operands (inc di) ti))
+    (a/print-string q "], ") (a/print-operand q (operands ti)) (a/print-string q "[")
+    (print-affine-map-of-ssa-ids q tag-map (subvec operands (inc ti) ni))
+    (a/print-string q "], ") (a/print-operand q (operands ni))
+    (when strided
+      (a/print-string q ", ") (a/print-operand q (operands (- (count operands) 2)))
+      (a/print-string q ", ") (a/print-operand q (peek operands)))
+    (a/print-string q " : ") (a/print-type q (types 0))
+    (a/print-string q ", ") (a/print-type q (types di))
+    (a/print-string q ", ") (a/print-type q (types ti))))
+
+(defn- dma-wait-parse [p state]
+  (let [tag (a/parse-operand p)
+        [tag-map tag-ops] (parse-affine-map-of-ssa-ids p)
+        _ (a/add-attribute! state "tag_map" tag-map)
+        _ (a/parse-comma p)
+        n (a/parse-operand p)
+        t (a/parse-colon-type p)]
+    (a/resolve-operand p tag t state)
+    (b/resolve-operands-one p tag-ops 'index state)
+    (a/resolve-operand p n 'index state)
+    (when-not (b/memref-type? (b/type-value p t))
+      (a/emit-error p (a/get-name-loc p) "expected tag to be of memref type"))
+    (when-not (= (count tag-ops) (map-inputs tag-map))
+      (a/emit-error p (a/get-name-loc p) "tag memref operand count != to map.numInputs"))))
+
+(defn- dma-wait-print [q op]
+  (let [operands (vec (a/op-operands op))
+        tag-map (a/op-attr op "tag_map")
+        nt (map-inputs (b/printer-attr-value q tag-map))]
+    (a/print-string q " ") (a/print-operand q (operands 0)) (a/print-string q "[")
+    (print-affine-map-of-ssa-ids q tag-map (subvec operands 1 (inc nt)))
+    (a/print-string q "], ")
+    (a/print-operand q (operands (inc nt)))
+    (a/print-string q " : ") (a/print-type q (first (a/op-operand-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; affine.parallel (AffineOps.cpp:4403 printMinMaxBound, :4429 print, :4467 deduplicateAndResolveOperands,
+;; :4518 parseAffineMapWithMinMax, :4619 parse)
+
+(defn- subst-expr
+  "AffineExpr::replaceDimsAndSymbols in the tree (no simplification): dN and sN replaced by (dim N) and (sym N)."
+  [e dim sym]
+  (cond (number? e) e
+        (symbol? e) (let [n (name e) pos (Long/parseLong (subs n 1))] (if (= \d (.charAt n 0)) (dim pos) (sym pos)))
+        :else (apply list (first e) (map #(subst-expr % dim sym) (rest e)))))
+
+(defn- fold-const
+  "The value an expression folds to when it has no dimension or symbol (AffineExpr.cpp's simplifyAdd, simplifyMul,
+  simplifyFloorDiv, simplifyCeilDiv, simplifyMod on constants), nil otherwise."
+  [e]
+  (cond
+    (number? e) (long e)
+    (symbol? e) nil
+    :else
+    (let [[op x y] e
+          a (fold-const x)
+          c (when (some? y) (fold-const y))]
+      (case op
+        neg (when a (- (long a)))
+        + (when (and a c) (+ (long a) (long c)))
+        - (when (and a c) (- (long a) (long c)))
+        * (when (and a c) (* (long a) (long c)))
+        floordiv (when (and a c (not (zero? (long c))) (not (and (= a Long/MIN_VALUE) (= c -1)))) (Math/floorDiv (long a) (long c)))
+        ceildiv (when (and a c (not (zero? (long c))) (not (and (= a Long/MIN_VALUE) (= c -1)))) (- (Math/floorDiv (- (long a)) (long c))))
+        mod (when (and a c (>= (long c) 1)) (Math/floorMod (long a) (long c)))))))
+
+(defn- canonical-operand
+  "The Value an unresolved operand resolves to, for deduplicateAndResolveOperands: `%x#0` is `%x`."
+  [o]
+  (let [n (name o) i (.indexOf n "#")]
+    (if (and (pos? i) (= "0" (subs n (inc i)))) (symbol (subs n 0 i)) o)))
+
+(defn- dedup
+  "deduplicateAndResolveOperands: [unique-operands replacements] over lists of operands (the unique Values in their first
+  order, each use replaced by the position of its Value). The caller resolves the unique ones as index into the state, as
+  the C++ appends them to result.operands."
+  [lists kind]
+  (let [uniq (java.util.ArrayList.) repl (java.util.ArrayList.)]
+    (doseq [lst lists o lst]
+      (let [c (canonical-operand o)
+            i (.indexOf uniq c)
+            pos (if (neg? i) (do (.add uniq c) (dec (.size uniq))) i)]
+        (.add repl (symbol (str (if (= kind :dim) "d" "s") pos)))))
+    [(vec uniq) (vec repl)]))
+
+(defn- parse-affine-map-with-min-max
+  "parseAffineMapWithMinMax: the map and groups attributes added; returns [dim-operands sym-operands]."
+  [p state kind]
+  (let [map-name (if (= kind :min) "upperBoundsMap" "lowerBoundsMap")
+        groups-name (if (= kind :min) "upperBoundsGroups" "lowerBoundsGroups")]
+    (a/parse-lparen p)
+    (if (a/parse-optional-rparen p)
+      (do (a/add-attribute! state map-name '(affine-map 0 0 []))
+          (a/add-attribute! state groups-name (b/i32-tensor-attr []))
+          [[] []])
+      (let [flat (java.util.ArrayList.) ; [expr dims syms]
+            groups (java.util.ArrayList.)]
+        (a/parse-comma-separated-list
+         p :none
+         (fn parse-operands []
+           (if (a/parse-optional-keyword p (if (= kind :min) "min" "max"))
+             (let [[m operands] (parse-affine-map-of-ssa-ids p :paren)
+                   nd (map-dims m)
+                   dims (vec (take nd operands)) syms (vec (drop nd operands))]
+               (doseq [e (map-results m)] (.add flat [e dims syms]))
+               (.add groups (count (map-results m))))
+             (let [[e dims syms] (parse-affine-expr-of-ssa-ids p)]
+               (.add flat [e dims syms])
+               (.add groups 1)))))
+        (a/parse-rparen p)
+        (let [shifted (loop [i 0 td 0 ts 0 out []]
+                        (if (= i (.size flat))
+                          out
+                          (let [[e dims syms] (.get flat i)]
+                            (recur (inc i) (+ td (count dims)) (+ ts (count syms))
+                                   (conj out (subst-expr e #(symbol (str "d" (+ % td))) #(symbol (str "s" (+ % ts)))))))))
+              [dim-ops dim-repl] (dedup (map second flat) :dim)
+              [sym-ops sym-repl] (dedup (map #(nth % 2) flat) :sym)
+              _ (b/resolve-operands-one p dim-ops 'index state)
+              _ (b/resolve-operands-one p sym-ops 'index state)
+              exprs (mapv #(subst-expr % dim-repl sym-repl) shifted)]
+          (a/add-attribute! state map-name (list 'affine-map (count dim-ops) (count sym-ops) exprs))
+          (a/add-attribute! state groups-name (b/i32-tensor-attr (vec groups)))
+          [dim-ops sym-ops])))))
+
+(defn- atomic-rmw-kinds
+  "arith::AtomicRMWKind's cases (mlir/ods.edn's AtomicRMWKindAttr, ArithBase.td:105): string -> value."
+  []
+  (into {} (map (fn [[s v]] [s v]))
+        [["addf" 0] ["addi" 1] ["andi" 2] ["assign" 3] ["maximumf" 4] ["maxnumf" 5] ["maxs" 6] ["maxu" 7] ["minimumf" 8]
+         ["minnumf" 9] ["mins" 10] ["minu" 11] ["mulf" 12] ["muli" 13] ["ori" 14] ["xori" 15]]))
+
+(defn- parallel-parse [p state]
+  (let [ivs (a/parse-argument-list p :paren false false)
+        _ (a/parse-equal p)
+        _ (parse-affine-map-with-min-max p state :max)
+        _ (a/parse-keyword p "to")
+        _ (parse-affine-map-with-min-max p state :min)]
+    (if-not (a/parse-optional-keyword p "step")
+      (a/add-attribute! state "steps" (b/i64-array-attr (repeat (count ivs) 1)))
+      (let [[m _] (parse-affine-map-of-ssa-ids p :paren)
+            steps (mapv (fn [e] (or (fold-const e) (a/emit-error p (a/get-name-loc p) "steps must be constant integers")))
+                        (map-results m))]
+        (a/add-attribute! state "steps" (b/i64-array-attr steps))))
+    (let [kinds (atomic-rmw-kinds)
+          reductions (if (a/parse-optional-keyword p "reduce")
+                       (let [rs (java.util.ArrayList.)]
+                         (a/parse-lparen p)
+                         (a/parse-comma-separated-list
+                          p :none
+                          (fn parse-attributes []
+                            (let [loc (a/get-current-location p)
+                                  x (b/parse-typed-attribute p 'none b/string-attr?)
+                                  s (if (string? x) x (second x))]
+                              (if-let [v (kinds s)]
+                                (.add rs (b/i64-element v))
+                                (a/emit-error p loc (str "invalid reduction value: " (a/attribute-text x)))))))
+                         (a/parse-rparen p)
+                         (vec rs))
+                       [])]
+      (a/add-attribute! state "reductions" (vec reductions)))
+    (a/add-types! state (vec (or (a/parse-optional-arrow-type-list p) [])))
+    (let [body (a/parse-region p (mapv #(assoc % :type 'index) ivs))]
+      (b/add-attrs! state (a/parse-optional-attr-dict p))
+      (a/add-region! state (b/ensure-terminator body (implicit-yield))))))
+
+(defn- print-min-max-bound
+  "printMinMaxBound: groups of one expression print alone, larger ones as `keyword(...)`."
+  [q map-attr groups operands ^String kw]
+  (let [m (b/printer-attr-value q map-attr)
+        nd (map-dims m)
+        operands (vec operands)
+        dims (take nd operands) syms (drop nd operands)
+        res (vec (map-results m))
+        sizes (let [[_ lit t] (b/printer-attr-value q groups)
+                    n (first (second t))]
+                (cond (nil? lit) [] (vector? lit) lit :else (vec (repeat n lit))))]
+    (loop [start 0 [size & more] sizes first? true]
+      (when size
+        (when-not first? (a/print-string q ", "))
+        (if (= 1 size)
+          (print-affine-expr-of-ssa-ids q (res start) dims syms)
+          (do (a/print-string q (str kw "("))
+              (print-affine-map-of-ssa-ids q (list 'affine-map nd (map-syms m) (subvec res start (+ start size))) operands)
+              (a/print-string q ")")))
+        (recur (+ start (long size)) more false)))))
+
+(defn- parallel-print [q op]
+  (let [operands (vec (a/op-operands op))
+        lb-map (a/op-attr op "lowerBoundsMap") ub-map (a/op-attr op "upperBoundsMap")
+        nl (map-inputs (b/printer-attr-value q lb-map))
+        nu (map-inputs (b/printer-attr-value q ub-map))
+        region (first (a/op-regions op))
+        steps (map b/int-value (a/op-attr op "steps"))
+        kinds (into {} (map (fn [[k v]] [v k])) (atomic-rmw-kinds))]
+    (a/print-string q " (") (b/print-values q (map first (b/block-args (b/entry-block region))))
+    (a/print-string q ") = (")
+    (print-min-max-bound q lb-map (a/op-attr op "lowerBoundsGroups") (subvec operands 0 nl) "max")
+    (a/print-string q ") to (")
+    (print-min-max-bound q ub-map (a/op-attr op "upperBoundsGroups") (subvec operands nl (+ nl nu)) "min")
+    (a/print-string q ")")
+    (when-not (every? #(= 1 %) steps)
+      (a/print-string q (str " step (" (apply str (interpose ", " steps)) ")")))
+    (when (seq (a/op-result-types op))
+      (a/print-string q (str " reduce (" (apply str (interpose ", " (map #(str "\"" (kinds (b/int-value %)) "\"")
+                                                                        (a/op-attr op "reductions"))))
+                             ") -> ("))
+      (b/print-types q (a/op-result-types op))
+      (a/print-string q ")"))
+    (a/print-string q " ")
+    (a/print-region q region false (boolean (seq (a/op-result-types op))) false)
+    (a/print-optional-attr-dict q (a/op-attrs op)
+                                ["reductions" "lowerBoundsMap" "lowerBoundsGroups" "upperBoundsMap" "upperBoundsGroups" "steps"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-op! "affine.apply" {:parse apply-parse :print apply-print})
+(a/register-op! "affine.dma_start" {:parse dma-start-parse :print dma-start-print})
+(a/register-op! "affine.dma_wait" {:parse dma-wait-parse :print dma-wait-print})
+(a/register-op! "affine.for" {:parse for-parse :print for-print})
+(a/register-op! "affine.if" {:parse if-parse :print if-print})
+(a/register-op! "affine.load" {:parse load-parse :print load-print})
+(a/register-op! "affine.max" {:parse min-max-parse :print min-max-print})
+(a/register-op! "affine.min" {:parse min-max-parse :print min-max-print})
+(a/register-op! "affine.parallel" {:parse parallel-parse :print parallel-print})
+(a/register-op! "affine.prefetch" {:parse prefetch-parse :print prefetch-print})
+(a/register-op! "affine.store" {:parse store-parse :print store-print})
+(a/register-op! "affine.vector_load" {:parse vector-load-parse :print vector-load-print})
+(a/register-op! "affine.vector_store" {:parse vector-store-parse :print vector-store-print})

@@ -1,0 +1,218 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/PackageUtils.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.io File FileFilter IOException UnsupportedEncodingException)
+        '(java.net JarURLConnection URL URLDecoder)
+        '(java.util Collection Enumeration List)
+        '(java.util.concurrent ConcurrentLinkedDeque)
+        '(java.util.jar JarEntry)
+        '(java.util.regex Pattern)
+        '(org.testng.collections Lists))
+
+(defclass ^:public PackageUtils
+  (field ^:private ^:static ^:final ^String UTF_8 "UTF-8")
+
+  (field ^:private ^:static ^:final ^String PACKAGE_UTILS (.getSimpleName PackageUtils))
+
+  (field ^:private ^:static ^String/1 testClassPaths)
+
+  (field ^:private ^:static ^:final ^{:tag (Collection ClassLoader)} classLoaders
+    (^:diamond ConcurrentLinkedDeque.))
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static addClassLoader ^void [^:final ^ClassLoader loader]
+    (.add classLoaders loader))
+
+  (method ^:public ^:static findClassesInPackage :throws [IOException] ^String/1 [^:mutable ^String packageName
+                                                                                  ^{:tag (List String)} included
+                                                                                  ^{:tag (List String)} excluded]
+    (let [^:mutable packageOnly packageName
+          ^:mutable recursive false]
+      (when (.endsWith packageName ".*")
+        (set! packageOnly (.substring packageName 0 (.lastIndexOf packageName ".*")))
+        (set! recursive true))
+      (let [^{:tag (List String)} vResult (Lists/newArrayList)
+            packageDirName (java-str (.replace packageOnly \. \/)
+                                     (if (> (.length packageOnly) 0) "/" ""))
+            ^{:tag (List URL)} dirs (Lists/newArrayList)
+            ^{:tag (List ClassLoader)} allClassLoaders (ClassHelper/appendContextualClassLoaders
+                                                         (Lists/newArrayList classLoaders))]
+        (for-each [^ClassLoader classLoader allClassLoaders]
+          (when (some? classLoader)
+            (let [^{:tag (Enumeration URL)} dirEnumeration (.getResources
+                                                             classLoader
+                                                             packageDirName)]
+              (while (.hasMoreElements dirEnumeration)
+                (let [dir (cast URL (.nextElement dirEnumeration))] (.add dirs dir))))))
+        (for-each [^URL url dirs]
+          (let [protocol (.getProtocol url)]
+            (when-not (not (PackageUtils/matchTestClasspath url packageDirName recursive))
+              (cond
+                (.equals "file" protocol)
+                  (PackageUtils/findClassesInDirPackage
+                    packageOnly
+                    included
+                    excluded
+                    (URLDecoder/decode (.getFile url) UTF_8)
+                    recursive
+                    vResult)
+                (.equals "jar" protocol)
+                  (let [jar (.getJarFile (cast JarURLConnection (.openConnection url)))
+                        ^{:tag (Enumeration JarEntry)} entries (.entries jar)]
+                    (while (.hasMoreElements entries)
+                      (let [entry (cast JarEntry (.nextElement entries))
+                            ^:mutable name (.getName entry)]
+                        (when (== (.charAt name 0) \/) (set! name (.substring name 1)))
+                        (when (.startsWith name packageDirName)
+                          (let [idx (.lastIndexOf name \/)]
+                            (when-not (== idx -1)
+                              (set! packageName (.replace (.substring name 0 idx) \/ \.)))
+                            (when (or recursive (.equals packageName packageOnly))
+                              (Utils/log PACKAGE_UTILS 4 (java-str "Package name is " packageName))
+                              (when (and (.endsWith name ".class") (not (.isDirectory entry)))
+                                (let [className (.substring
+                                                  name
+                                                  (unchecked-add-int (.length packageName) 1)
+                                                  (unchecked-subtract-int (.length name) 6))]
+                                  (Utils/log PACKAGE_UTILS
+                                             4
+                                             (java-str
+                                               "Found class "
+                                               className
+                                               ", seeing it if it's included or excluded"))
+                                  (PackageUtils/includeOrExcludeClass
+                                    packageName
+                                    className
+                                    included
+                                    excluded
+                                    vResult)))))))))
+                (.equals "bundleresource" protocol)
+                  (try
+                    (let [params (new Class/1 [])
+                          connection (.openConnection url)
+                          thisMethod (.getDeclaredMethod
+                                       (.getClass (.openConnection url))
+                                       "getFileURL"
+                                       params)
+                          paramsObj (new Object/1 [])
+                          fileUrl (cast URL (.invoke thisMethod connection paramsObj))]
+                      (PackageUtils/findClassesInDirPackage
+                        packageOnly
+                        included
+                        excluded
+                        (URLDecoder/decode (.getFile fileUrl) UTF_8)
+                        recursive
+                        vResult))
+                    (catch Exception ex))))))
+        (cast String/1 (.toArray vResult (new String/1 0))))))
+
+  (method ^:private ^:static getTestClasspath ^String/1 []
+    (if (some? testClassPaths)
+        testClassPaths
+        (let [testClasspath (RuntimeBehavior/getTestClasspath)]
+          (when (some? testClasspath)
+            (let [classpathFragments (Utils/split testClasspath File/pathSeparator)]
+              (set! testClassPaths (new String/1 (alength classpathFragments)))
+              (loop [^int i 0]
+                (when (< i (alength classpathFragments))
+                  (let [^:mutable ^String path nil]
+                    (cond
+                      (or (.endsWith (.toLowerCase (aget classpathFragments i)) ".jar")
+                          (.endsWith (.toLowerCase (aget classpathFragments i)) ".zip"))
+                        (set! path (java-str (aget classpathFragments i) "!/"))
+                      (.endsWith (aget classpathFragments i) File/separator)
+                        (set! path (aget classpathFragments i))
+                      :else (set! path (java-str (aget classpathFragments i) "/")))
+                    (aset testClassPaths i (.replace path \\ \/))
+                    (recur (unchecked-inc-int i)))))
+              testClassPaths)))))
+
+  (method ^:private ^:static matchTestClasspath ^boolean [^URL url ^String lastFragment
+                                                          ^boolean recursive]
+    (let [classpathFragments (PackageUtils/getTestClasspath)]
+      (if (nil? classpathFragments)
+          true
+          (let [^:mutable fileName ""]
+            (try
+              (set! fileName (URLDecoder/decode (.getFile url) UTF_8))
+              (catch UnsupportedEncodingException ueex))
+            (for-each [^String classpathFrag classpathFragments]
+              (let [path (java-str classpathFrag lastFragment)
+                    idx (.indexOf fileName path)]
+                (when-not (or (== idx -1)
+                              (and (> idx 0)
+                                   (not (== (.charAt fileName (unchecked-subtract-int idx 1)) \/))))
+                  (when (or (.endsWith fileName (java-str classpathFrag lastFragment))
+                            (and recursive
+                                 (== (.charAt fileName (unchecked-add-int idx (.length path))) \/)))
+                    (return true)))))
+            false))))
+
+  (method ^:private ^:static findClassesInDirPackage ^void [^String packageName
+                                                            ^{:tag (List String)} included
+                                                            ^{:tag (List String)} excluded
+                                                            ^String packagePath
+                                                            ^:final ^boolean recursive
+                                                            ^{:tag (List String)} classes]
+    (let [dir (File. packagePath)]
+      (when-not (or (not (.exists dir)) (not (.isDirectory dir)))
+        (let [dirfiles (.listFiles dir
+                                   (lambda FileFilter ^boolean [^File file]
+                                     (or (or (and recursive (.isDirectory file))
+                                             (.endsWith (.getName file) ".class"))
+                                         (.endsWith (.getName file) ".groovy"))))]
+          (Utils/log PACKAGE_UTILS 4 (java-str "Looking for test classes in the directory: " dir))
+          (when (some? dirfiles)
+            (for-each [^File file dirfiles]
+              (if (.isDirectory file)
+                  (PackageUtils/findClassesInDirPackage
+                    (PackageUtils/makeFullClassName packageName (.getName file))
+                    included
+                    excluded
+                    (.getAbsolutePath file)
+                    recursive
+                    classes)
+                  (let [className (.substring (.getName file) 0 (.lastIndexOf (.getName file) \.))]
+                    (Utils/log PACKAGE_UTILS
+                               4
+                               (java-str "Found class "
+                                         className
+                                         ", seeing it if it's included or excluded"))
+                    (PackageUtils/includeOrExcludeClass
+                      packageName
+                      className
+                      included
+                      excluded
+                      classes)))))))))
+
+  (method ^:private ^:static makeFullClassName ^String [^String pkg ^String cls]
+    (if (> (.length pkg) 0) (java-str pkg "." cls) cls))
+
+  (method ^:private ^:static includeOrExcludeClass ^void [^String packageName ^String className
+                                                          ^{:tag (List String)} included
+                                                          ^{:tag (List String)} excluded
+                                                          ^{:tag (List String)} classes]
+    (if (PackageUtils/isIncluded packageName included excluded)
+        (do
+          (Utils/log PACKAGE_UTILS 4 (java-str "... Including class " className))
+          (.add classes (PackageUtils/makeFullClassName packageName className)))
+        (Utils/log PACKAGE_UTILS 4 (java-str "... Excluding class " className))))
+
+  (method ^:private ^:static isIncluded ^boolean [^String name ^{:tag (List String)} included
+                                                  ^{:tag (List String)} excluded]
+    (let [^:mutable ^boolean result false]
+      (if (and (.isEmpty included) (.isEmpty excluded))
+          (set! result true)
+          (let [isIncluded (PackageUtils/find name included)
+                isExcluded (PackageUtils/find name excluded)]
+            (cond
+              (and isIncluded (not isExcluded)) (set! result true)
+              isExcluded (set! result false)
+              :else (set! result (.isEmpty included)))))
+      result))
+
+  (method ^:private ^:static find ^boolean [^String name ^{:tag (List String)} list]
+    (for-each [^String regexpStr list] (when (Pattern/matches regexpStr name) (return true)))
+    false))

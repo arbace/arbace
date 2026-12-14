@@ -1,0 +1,931 @@
+;; A port of zlib 1.3's inflate.c and inftrees.c: zlib License, Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler
+;; (LICENSE.md, "zlib License").
+(in-ns 'go.arbace.js.bun) ^{:go/comments [[3 1 "// node:zlib's inflate: a port of zlib 1.3's inflate.c (the state machine, without inffast; the Huffman tables are"] [4 1 "// single-level), with zlib's messages."] [43 1 "// a decoding table: entries indexed by the next `bits` input bits; an entry is sym<<8|len, len 0 for none... invalid entries"] [44 1 "// carry len bits and sym zInvalidSym."] [142 1 "// zInflater is z_stream with its inflate_state."] [173 2 "// strict holds a match to the window the stream declares (zlib's INFLATE_STRICT, dmax): fetch's decoding (fetchzlib.go),"] [174 2 "// as Bun's client refuses a zlib stream whose matches reach past its header's window; node:zlib's inflate is not strict"] [259 1 "// setDictionary is inflateSetDictionary."] [283 1 "// inflate is inflate(strm, flush)."] [291 14 "// bytes of out written"] [296 2 "// needBits ensures n bits; false when the input ran out"] [636 5 "// peek an entry"] [828 5 "// from the window"]] :go/pos {:name [1 9] :package [1 1]} :go/semis [[54 14] [54 27] [58 6] [58 16] [68 12] [68 27] [80 12] [80 27] [89 14] [89 27] [97 15] [97 31] [123 12] [123 21] [126 14] [126 23] [129 14] [129 23] [132 14] [132 23] [136 12] [136 20] [701 10] [701 18] [856 21] [856 28]]} (go/file "zlibinflate.go" :imports [])
+
+;; node:zlib's inflate: a port of zlib 1.3's inflate.c (the state machine, without inffast; the Huffman tables are
+;; single-level), with zlib's messages.
+
+^{:go/pos {:tok-pos [6 1]}} (go/type ^{:go/pos {:name-pos [6 6]}} zInflateMode ^{:go/pos {:name-pos [6 19]}} int)
+
+^{:go/pos {:lparen [8 7] :rparen [41 1] :tok-pos [8 1]}} (go/const
+  [^{:tag ^{:go/pos {:name-pos [9 8]}} zInflateMode :val 0 :go/pos {:name-pos [9 2]}} zHead ^{:go/pos {:name-pos [9 23]}} iota]
+  [^{:val 1 :go/pos {:name-pos [10 2]}} zFlags]
+  [^{:val 2 :go/pos {:name-pos [11 2]}} zTime]
+  [^{:val 3 :go/pos {:name-pos [12 2]}} zOS]
+  [^{:val 4 :go/pos {:name-pos [13 2]}} zExLen]
+  [^{:val 5 :go/pos {:name-pos [14 2]}} zExtra]
+  [^{:val 6 :go/pos {:name-pos [15 2]}} zName]
+  [^{:val 7 :go/pos {:name-pos [16 2]}} zComment]
+  [^{:val 8 :go/pos {:name-pos [17 2]}} zHCRC]
+  [^{:val 9 :go/pos {:name-pos [18 2]}} zDictID]
+  [^{:val 10 :go/pos {:name-pos [19 2]}} zDict]
+  [^{:val 11 :go/pos {:name-pos [20 2]}} zType]
+  [^{:val 12 :go/pos {:name-pos [21 2]}} zTypeDo]
+  [^{:val 13 :go/pos {:name-pos [22 2]}} zStored]
+  [^{:val 14 :go/pos {:name-pos [23 2]}} zCopy_]
+  [^{:val 15 :go/pos {:name-pos [24 2]}} zCopy]
+  [^{:val 16 :go/pos {:name-pos [25 2]}} zTable]
+  [^{:val 17 :go/pos {:name-pos [26 2]}} zLenLens]
+  [^{:val 18 :go/pos {:name-pos [27 2]}} zCodeLens]
+  [^{:val 19 :go/pos {:name-pos [28 2]}} zLen_]
+  [^{:val 20 :go/pos {:name-pos [29 2]}} zLen]
+  [^{:val 21 :go/pos {:name-pos [30 2]}} zLenExt]
+  [^{:val 22 :go/pos {:name-pos [31 2]}} zDist]
+  [^{:val 23 :go/pos {:name-pos [32 2]}} zDistExt]
+  [^{:val 24 :go/pos {:name-pos [33 2]}} zMatch]
+  [^{:val 25 :go/pos {:name-pos [34 2]}} zLit]
+  [^{:val 26 :go/pos {:name-pos [35 2]}} zCheck]
+  [^{:val 27 :go/pos {:name-pos [36 2]}} zLength]
+  [^{:val 28 :go/pos {:name-pos [37 2]}} zDone]
+  [^{:val 29 :go/pos {:name-pos [38 2]}} zBad]
+  [^{:val 30 :go/pos {:name-pos [39 2]}} zMem]
+  [^{:val 31 :go/pos {:name-pos [40 2]}} zSync])
+
+
+
+
+^{:go/pos {:doc [43 1] :tok-pos [45 1]}} (go/type ^{:go/pos {:name-pos [45 6]}} zHuff "a decoding table: entries indexed by the next `bits` input bits; an entry is sym<<8|len, len 0 for none... invalid entries\ncarry len bits and sym zInvalidSym.\n" ^{:go/pos {:lbrace [45 19] :rbrace [48 1] :struct [45 12]}} (struct
+    ^{:tag ^{:go/pos {:name-pos [46 8]}} uint :go/pos {:name-pos [46 2]}} bits
+    ^{:tag ^{:go/pos {:lbrack [47 8]}} (slice ^{:go/pos {:name-pos [47 10]}} uint32) :go/pos {:name-pos [47 2]}} table))
+
+
+^{:go/apos {2 [50 21]} :go/atext {2 "0xffff"} :go/pos {:tok-pos [50 1]}} (go/const ^{:val 65535 :go/pos {:name-pos [50 7]}} zInvalidSym 0xffff)
+
+^{:go/pos {:func [52 1] :lbrace [52 71] :rbrace [102 1]}} (go/func ^{:go/pos {:name-pos [52 6]}} zBuildHuff ^{:go/pos {:closing [52 55] :opening [52 16]}} [^{:tag ^{:go/pos {:lbrack [52 22]}} (slice ^{:go/pos {:name-pos [52 24]}} uint16) :go/pos {:name-pos [52 17]}} lens ^{:tag ^{:go/pos {:name-pos [52 38]}} int :go/pos {:name-pos [52 32]}} codes ^{:tag ^{:go/pos {:name-pos [52 51]}} bool :go/pos {:name-pos [52 43]}} isCodes] :results ^{:go/pos {:closing [52 69] :opening [52 57]}} [^{:go/pos {:name-pos [52 58]}} zHuff ^{:go/pos {:name-pos [52 65]}} bool]
+  (let [^{:tag ^{:go/pos {:lbrack [53 12]}} (array ^{:go/apos {2 [53 24]} :go/pos {:op-pos [53 22]}} (+ ^{:go/pos {:name-pos [53 13]}} zMaxBits 1) ^{:go/pos {:name-pos [53 26]}} int) :go/pos {:name-pos [53 6] :tok-pos [53 2]}} count (zero ^{:go/pos {:lbrack [53 12]}} (array ^{:go/apos {2 [53 24]} :go/pos {:op-pos [53 22]}} (+ ^{:go/pos {:name-pos [53 13]}} zMaxBits 1) ^{:go/pos {:name-pos [53 26]}} int))]
+    ^{:go/pos {:for [54 2] :lbrace [54 35] :rbrace [56 2]}} (for ^{:go/apos {1 [54 13]}} [^{:go/pos {:name-pos [54 6] :tok-pos [54 10]}} sym 0] ^{:go/pos {:op-pos [54 20]}} (< ^{:go/pos {:name-pos [54 16]}} sym ^{:go/pos {:name-pos [54 22]}} codes) ^{:go/pos {:tok-pos [54 32]}} (inc! ^{:go/pos {:name-pos [54 29]}} sym)
+      ^{:go/pos {:tok-pos [55 19]}} (inc! ^{:go/pos {:lbrack [55 8] :rbrack [55 18]}} (aget ^{:go/pos {:name-pos [55 3]}} count ^{:go/pos {:lbrack [55 13] :rbrack [55 17]}} (aget ^{:go/pos {:name-pos [55 9]}} lens ^{:go/pos {:name-pos [55 14]}} sym))))
+
+    (let [^{:go/pos {:name-pos [57 2] :tok-pos [57 6]}} max ^{:go/pos {:name-pos [57 9]}} zMaxBits]
+      ^{:go/pos {:for [58 2] :lbrace [58 24] :rbrace [62 2]}} (for [] ^{:go/apos {2 [58 15]} :go/pos {:op-pos [58 12]}} (>= ^{:go/pos {:name-pos [58 8]}} max 1) ^{:go/pos {:tok-pos [58 21]}} (dec! ^{:go/pos {:name-pos [58 18]}} max)
+        ^{:go/pos {:if [59 3] :lbrace [59 22] :rbrace [61 3]}} (when ^{:go/apos {2 [59 20]} :go/pos {:op-pos [59 17]}} (!= ^{:go/pos {:lbrack [59 11] :rbrack [59 15]}} (aget ^{:go/pos {:name-pos [59 6]}} count ^{:go/pos {:name-pos [59 12]}} max) 0)
+          ^{:go/pos {:tok-pos [60 4]}} (break)))
+
+
+      ^{:go/pos {:if [63 2] :lbrace [63 14] :rbrace [66 2]}} (when ^{:go/apos {2 [63 12]} :go/pos {:op-pos [63 9]}} (== ^{:go/pos {:name-pos [63 5]}} max 0)
+        (let [^{:go/pos {:name-pos [64 3] :tok-pos [64 5]}} h ^{:go/acolon {2 [64 18] 4 [64 28]} :go/apos {2 [64 14] 3 [64 20] 4 [64 23]} :go/pos {:lbrace [64 13] :rbrace [64 78]}} (lit ^{:go/pos {:name-pos [64 8]}} zHuff :bits 1 :table ^{:go/pos {:lbrace [64 38] :rbrace [64 77]}} (lit ^{:go/pos {:lbrack [64 30]}} (slice ^{:go/pos {:name-pos [64 32]}} uint32) ^{:go/apos {2 [64 56]} :go/pos {:op-pos [64 54]}} (bit-or ^{:go/apos {2 [64 52]} :go/pos {:op-pos [64 50]}} (<< ^{:go/pos {:name-pos [64 39]}} zInvalidSym 8) 1) ^{:go/apos {2 [64 76]} :go/pos {:op-pos [64 74]}} (bit-or ^{:go/apos {2 [64 72]} :go/pos {:op-pos [64 70]}} (<< ^{:go/pos {:name-pos [64 59]}} zInvalidSym 8) 1)))]
+          ^{:go/apos {2 [65 13]} :go/pos {:return [65 3]}} (return ^{:go/pos {:name-pos [65 10]}} h true)))
+
+      (let ^{:go/apos {1 [67 10]}} [^{:go/pos {:name-pos [67 2] :tok-pos [67 7]}} left 1]
+        ^{:go/pos {:for [68 2] :lbrace [68 33] :rbrace [74 2]}} (for ^{:go/apos {1 [68 11]}} [^{:go/pos {:name-pos [68 6] :tok-pos [68 8]}} l 1] ^{:go/pos {:op-pos [68 16]}} (<= ^{:go/pos {:name-pos [68 14]}} l ^{:go/pos {:name-pos [68 19]}} zMaxBits) ^{:go/pos {:tok-pos [68 30]}} (inc! ^{:go/pos {:name-pos [68 29]}} l)
+          ^{:go/apos {3 [69 12]} :go/pos {:tok-pos [69 8]}} (set! ^{:go/pos {:name-pos [69 3]}} left << 1)
+          ^{:go/pos {:tok-pos [70 8]}} (set! ^{:go/pos {:name-pos [70 3]}} left - ^{:go/pos {:lbrack [70 16] :rbrack [70 18]}} (aget ^{:go/pos {:name-pos [70 11]}} count ^{:go/pos {:name-pos [70 17]}} l))
+          ^{:go/pos {:if [71 3] :lbrace [71 15] :rbrace [73 3]}} (when ^{:go/apos {2 [71 13]} :go/pos {:op-pos [71 11]}} (< ^{:go/pos {:name-pos [71 6]}} left 0)
+            ^{:go/apos {2 [72 20]} :go/pos {:return [72 4]}} (return ^{:go/pos {:lbrace [72 16] :rbrace [72 17]}} (lit ^{:go/pos {:name-pos [72 11]}} zHuff) false)))
+
+
+        ^{:go/pos {:if [75 2] :lbrace [75 39] :rbrace [77 2]}} (when ^{:go/pos {:op-pos [75 14]}} (and ^{:go/apos {2 [75 12]} :go/pos {:op-pos [75 10]}} (> ^{:go/pos {:name-pos [75 5]}} left 0) ^:go/paren ^{:go/parens [[[75 17] [75 37]]] :go/pos {:op-pos [75 26]}} (or ^{:go/pos {:name-pos [75 18]}} isCodes ^{:go/apos {2 [75 36]} :go/pos {:op-pos [75 33]}} (!= ^{:go/pos {:name-pos [75 29]}} max 1)))
+          ^{:go/apos {2 [76 19]} :go/pos {:return [76 3]}} (return ^{:go/pos {:lbrace [76 15] :rbrace [76 16]}} (lit ^{:go/pos {:name-pos [76 10]}} zHuff) false))
+
+        (let [^{:tag ^{:go/pos {:lbrack [78 11]}} (array ^{:go/apos {2 [78 23]} :go/pos {:op-pos [78 21]}} (+ ^{:go/pos {:name-pos [78 12]}} zMaxBits 2) ^{:go/pos {:name-pos [78 25]}} uint) :go/pos {:name-pos [78 6] :tok-pos [78 2]}} next (zero ^{:go/pos {:lbrack [78 11]}} (array ^{:go/apos {2 [78 23]} :go/pos {:op-pos [78 21]}} (+ ^{:go/pos {:name-pos [78 12]}} zMaxBits 2) ^{:go/pos {:name-pos [78 25]}} uint))
+            ^{:tag ^{:go/pos {:name-pos [79 11]}} uint :go/pos {:name-pos [79 6] :tok-pos [79 2]}} code (zero ^{:go/pos {:name-pos [79 11]}} uint)]
+          ^{:go/pos {:for [80 2] :lbrace [80 33] :rbrace [83 2]}} (for ^{:go/apos {1 [80 11]}} [^{:go/pos {:name-pos [80 6] :tok-pos [80 8]}} l 1] ^{:go/pos {:op-pos [80 16]}} (<= ^{:go/pos {:name-pos [80 14]}} l ^{:go/pos {:name-pos [80 19]}} zMaxBits) ^{:go/pos {:tok-pos [80 30]}} (inc! ^{:go/pos {:name-pos [80 29]}} l)
+            ^{:go/pos {:tok-pos [81 8]}} (set! ^{:go/pos {:name-pos [81 3]}} code ^{:go/apos {2 [81 54]} :go/pos {:op-pos [81 51]}} (<< ^{:go/parens [[[81 10] [81 49]]] :go/pos {:op-pos [81 16]}} (+ ^{:go/pos {:name-pos [81 11]}} code ^{:go/pos {:lparen [81 22] :rparen [81 48]}} (conv ^{:go/pos {:name-pos [81 18]}} uint ^{:go/pos {:op-pos [81 33]}} (* ^{:go/pos {:lbrack [81 28] :rbrack [81 32]}} (aget ^{:go/pos {:name-pos [81 23]}} count ^{:go/apos {2 [81 31]} :go/pos {:op-pos [81 30]}} (- ^{:go/pos {:name-pos [81 29]}} l 1)) ^{:go/pos {:lparen [81 41] :rparen [81 47]}} (^{:go/pos {:name-pos [81 34]}} boolInt ^{:go/apos {2 [81 46]} :go/pos {:op-pos [81 44]}} (> ^{:go/pos {:name-pos [81 42]}} l 1))))) 1))
+            ^{:go/pos {:lbrack [82 7] :rbrack [82 9] :tok-pos [82 11]}} (aset ^{:go/pos {:name-pos [82 3]}} next ^{:go/pos {:name-pos [82 8]}} l ^{:go/pos {:name-pos [82 13]}} code))
+
+          (let [^{:go/pos {:name-pos [84 2] :tok-pos [84 7]}} size ^{:tag int :go/apos {1 [84 10]} :go/pos {:op-pos [84 12]}} (<< 1 ^{:go/pos {:lparen [84 19] :rparen [84 23]}} (conv ^{:go/pos {:name-pos [84 15]}} uint ^{:go/pos {:name-pos [84 20]}} max))
+              ^{:go/pos {:name-pos [85 2] :tok-pos [85 8]}} table ^{:go/pos {:lparen [85 15] :rparen [85 30]}} (^{:go/pos {:name-pos [85 11]}} make ^{:go/pos {:lbrack [85 16]}} (slice ^{:go/pos {:name-pos [85 18]}} uint32) ^{:go/pos {:name-pos [85 26]}} size)]
+            ^{:go/pos {:for [86 2] :lbrace [86 23] :range [86 11] :rbrace [88 2] :tok-pos [86 8]}} (range [^{:go/pos {:name-pos [86 6]}} i ^{:go/pos {:name-pos [86 17]}} table]
+              ^{:go/pos {:lbrack [87 8] :rbrack [87 10] :tok-pos [87 12]}} (aset ^{:go/pos {:name-pos [87 3]}} table ^{:go/pos {:name-pos [87 9]}} i ^{:go/apos {2 [87 31]} :go/pos {:op-pos [87 29]}} (bit-or ^{:go/apos {2 [87 27]} :go/pos {:op-pos [87 25]}} (<< ^{:go/pos {:name-pos [87 14]}} zInvalidSym 8) 1)))
+
+            ^{:go/pos {:for [89 2] :lbrace [89 35] :rbrace [100 2]}} (for ^{:go/apos {1 [89 13]}} [^{:go/pos {:name-pos [89 6] :tok-pos [89 10]}} sym 0] ^{:go/pos {:op-pos [89 20]}} (< ^{:go/pos {:name-pos [89 16]}} sym ^{:go/pos {:name-pos [89 22]}} codes) ^{:go/pos {:tok-pos [89 32]}} (inc! ^{:go/pos {:name-pos [89 29]}} sym)
+              (let [^{:go/pos {:name-pos [90 3] :tok-pos [90 5]}} l ^{:go/pos {:lparen [90 11] :rparen [90 21]}} (conv ^{:go/pos {:name-pos [90 8]}} int ^{:go/pos {:lbrack [90 16] :rbrack [90 20]}} (aget ^{:go/pos {:name-pos [90 12]}} lens ^{:go/pos {:name-pos [90 17]}} sym))]
+                ^{:go/pos {:if [91 3] :lbrace [91 13] :rbrace [93 3]}} (when ^{:go/apos {2 [91 11]} :go/pos {:op-pos [91 8]}} (== ^{:go/pos {:name-pos [91 6]}} l 0)
+                  ^{:go/pos {:tok-pos [92 4]}} (continue))
+
+                (let [^{:go/pos {:name-pos [94 3] :tok-pos [94 5]}} c ^{:go/pos {:lbrack [94 12] :rbrack [94 14]}} (aget ^{:go/pos {:name-pos [94 8]}} next ^{:go/pos {:name-pos [94 13]}} l)]
+                  ^{:go/pos {:tok-pos [95 10]}} (inc! ^{:go/pos {:lbrack [95 7] :rbrack [95 9]}} (aget ^{:go/pos {:name-pos [95 3]}} next ^{:go/pos {:name-pos [95 8]}} l))
+                  (let [^{:go/pos {:name-pos [96 3] :tok-pos [96 7]}} rev ^{:go/pos {:lparen [96 20] :rparen [96 25]}} (^{:go/pos {:name-pos [96 10]}} zBiReverse ^{:go/pos {:name-pos [96 21]}} c ^{:go/pos {:name-pos [96 24]}} l)]
+                    ^{:go/pos {:for [97 3] :lbrace [97 51] :rbrace [99 3]}} (for [^{:go/pos {:name-pos [97 7] :tok-pos [97 9]}} k ^{:go/pos {:name-pos [97 12]}} rev] ^{:go/pos {:op-pos [97 19]}} (< ^{:go/pos {:name-pos [97 17]}} k ^{:go/pos {:lparen [97 25] :rparen [97 30]}} (conv ^{:go/pos {:name-pos [97 21]}} uint ^{:go/pos {:name-pos [97 26]}} size)) ^{:go/pos {:tok-pos [97 35]}} (set! ^{:go/pos {:name-pos [97 33]}} k + ^{:tag uint :go/apos {1 [97 38]} :go/pos {:op-pos [97 40]}} (<< 1 ^{:go/pos {:lparen [97 47] :rparen [97 49]}} (conv ^{:go/pos {:name-pos [97 43]}} uint ^{:go/pos {:name-pos [97 48]}} l)))
+                      ^{:go/pos {:lbrack [98 9] :rbrack [98 11] :tok-pos [98 13]}} (aset ^{:go/pos {:name-pos [98 4]}} table ^{:go/pos {:name-pos [98 10]}} k ^{:go/pos {:op-pos [98 30]}} (bit-or ^{:go/apos {2 [98 28]} :go/pos {:op-pos [98 26]}} (<< ^{:go/pos {:lparen [98 21] :rparen [98 25]}} (conv ^{:go/pos {:name-pos [98 15]}} uint32 ^{:go/pos {:name-pos [98 22]}} sym) 8) ^{:go/pos {:lparen [98 38] :rparen [98 40]}} (conv ^{:go/pos {:name-pos [98 32]}} uint32 ^{:go/pos {:name-pos [98 39]}} l))))))))
+
+
+            ^{:go/apos {2 [101 47]} :go/pos {:return [101 2]}} (return ^{:go/acolon {2 [101 19] 4 [101 37]} :go/apos {2 [101 15] 4 [101 32]} :go/pos {:lbrace [101 14] :rbrace [101 44]}} (lit ^{:go/pos {:name-pos [101 9]}} zHuff :bits ^{:go/pos {:lparen [101 25] :rparen [101 29]}} (conv ^{:go/pos {:name-pos [101 21]}} uint ^{:go/pos {:name-pos [101 26]}} max) :table ^{:go/pos {:name-pos [101 39]}} table) true)))))))
+
+
+^{:go/apos {4 [108 9]} :go/pos {:func [104 1] :lbrace [104 26] :rbrace [109 1] :return [108 2]}} (go/func ^{:go/pos {:name-pos [104 6]}} boolInt ^{:tag ^{:go/pos {:name-pos [104 22]}} int :go/pos {:closing [104 20] :opening [104 13]}} [^{:tag ^{:go/pos {:name-pos [104 16]}} bool :go/pos {:name-pos [104 14]}} b]
+  ^{:go/pos {:if [105 2] :lbrace [105 7] :rbrace [107 2]}} (when ^{:go/pos {:name-pos [105 5]}} b
+    ^{:go/apos {1 [106 10]} :go/pos {:return [106 3]}} (return 1))
+
+  0)
+
+
+^{:go/pos {:lparen [111 5] :rparen [119 1] :tok-pos [111 1]}} (go/var
+  [^{:go/pos {:name-pos [112 2]}} zLBase ^{:go/apos {2 [112 24] 3 [112 27] 4 [112 30] 5 [112 33] 6 [112 36] 7 [112 39] 8 [112 42] 9 [112 45] 10 [112 49] 11 [112 53] 12 [112 57] 13 [112 61] 14 [112 65] 15 [112 69] 16 [112 73] 17 [112 77] 18 [112 81] 19 [112 85] 20 [112 89] 21 [112 93] 22 [112 97] 23 [112 101] 24 [112 105] 25 [112 109] 26 [112 114] 27 [112 119] 28 [112 124] 29 [112 129] 30 [112 134]} :go/pos {:lbrace [112 23] :rbrace [112 137]}} (lit ^{:go/apos {1 [112 14]} :go/pos {:lbrack [112 13]}} (array 29 ^{:go/pos {:name-pos [112 17]}} uint16) 3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59 67 83 99 115 131 163 195 227 258)]
+  [^{:go/pos {:name-pos [113 2]}} zLExt ^{:go/apos {2 [113 23] 3 [113 26] 4 [113 29] 5 [113 32] 6 [113 35] 7 [113 38] 8 [113 41] 9 [113 44] 10 [113 47] 11 [113 50] 12 [113 53] 13 [113 56] 14 [113 59] 15 [113 62] 16 [113 65] 17 [113 68] 18 [113 71] 19 [113 74] 20 [113 77] 21 [113 80] 22 [113 83] 23 [113 86] 24 [113 89] 25 [113 92] 26 [113 95] 27 [113 98] 28 [113 101] 29 [113 104] 30 [113 107]} :go/pos {:lbrace [113 22] :rbrace [113 108]}} (lit ^{:go/apos {1 [113 14]} :go/pos {:lbrack [113 13]}} (array 29 ^{:go/pos {:name-pos [113 17]}} uint8) 0 0 0 0 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 0)]
+  [^{:go/pos {:name-pos [114 2]}} zDBase ^{:go/apos {2 [114 24] 3 [114 27] 4 [114 30] 5 [114 33] 6 [114 36] 7 [114 39] 8 [114 42] 9 [114 45] 10 [114 49] 11 [114 53] 12 [114 57] 13 [114 61] 14 [114 65] 15 [114 69] 16 [114 73] 17 [114 78] 18 [114 83] 19 [114 88] 20 [114 93] 21 [114 98] 22 [114 103] 23 [114 109] 24 [114 115] 25 [114 121] 26 [114 127] 27 [114 133] 28 [114 139] 29 [114 145] 30 [114 152] 31 [114 159]} :go/pos {:lbrace [114 23] :rbrace [114 164]}} (lit ^{:go/apos {1 [114 14]} :go/pos {:lbrack [114 13]}} (array 30 ^{:go/pos {:name-pos [114 17]}} uint16) 1 2 3 4 5 7 9 13 17 25 33 49 65 97 129 193 257 385 513 769 1025 1537 2049 3073 4097 6145 8193 12289 16385 24577)]
+  [^{:go/pos {:name-pos [115 2]}} zDExt ^{:go/apos {2 [115 23] 3 [115 26] 4 [115 29] 5 [115 32] 6 [115 35] 7 [115 38] 8 [115 41] 9 [115 44] 10 [115 47] 11 [115 50] 12 [115 53] 13 [115 56] 14 [115 59] 15 [115 62] 16 [115 65] 17 [115 68] 18 [115 71] 19 [115 74] 20 [115 77] 21 [115 80] 22 [115 83] 23 [115 86] 24 [115 89] 25 [115 93] 26 [115 97] 27 [115 101] 28 [115 105] 29 [115 109] 30 [115 113] 31 [115 117]} :go/pos {:lbrace [115 22] :rbrace [115 119]}} (lit ^{:go/apos {1 [115 14]} :go/pos {:lbrack [115 13]}} (array 30 ^{:go/pos {:name-pos [115 17]}} uint8) 0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13)]
+  [^{:go/pos {:name-pos [116 2]}} zCLOrder ^{:go/apos {2 [116 23] 3 [116 27] 4 [116 31] 5 [116 35] 6 [116 38] 7 [116 41] 8 [116 44] 9 [116 47] 10 [116 50] 11 [116 54] 12 [116 57] 13 [116 61] 14 [116 64] 15 [116 68] 16 [116 71] 17 [116 75] 18 [116 78] 19 [116 82] 20 [116 85]} :go/pos {:lbrace [116 22] :rbrace [116 87]}} (lit ^{:go/apos {1 [116 14]} :go/pos {:lbrack [116 13]}} (array 19 ^{:go/pos {:name-pos [116 17]}} uint8) 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15)]
+
+  [(values ^{:tag ^{:go/pos {:name-pos [118 19]}} zHuff :go/pos {:name-pos [118 2]}} zFixedL ^{:tag ^{:go/pos {:name-pos [118 19]}} zHuff :go/pos {:name-pos [118 11]}} zFixedD)])
+
+
+^{:go/pos {:func [121 1] :lbrace [121 13] :rbrace [140 1]}} (go/func ^{:go/pos {:name-pos [121 6]}} init ^{:go/pos {:closing [121 11] :opening [121 10]}} []
+  (let [^{:tag ^{:go/apos {1 [122 12]} :go/pos {:lbrack [122 11]}} (array 320 ^{:go/pos {:name-pos [122 16]}} uint16) :go/pos {:name-pos [122 6] :tok-pos [122 2]}} lens (zero ^{:go/apos {1 [122 12]} :go/pos {:lbrack [122 11]}} (array 320 ^{:go/pos {:name-pos [122 16]}} uint16))]
+    ^{:go/pos {:for [123 2] :lbrace [123 27] :rbrace [125 2]}} (for ^{:go/apos {1 [123 11]}} [^{:go/pos {:name-pos [123 6] :tok-pos [123 8]}} i 0] ^{:go/apos {2 [123 18]} :go/pos {:op-pos [123 16]}} (< ^{:go/pos {:name-pos [123 14]}} i 144) ^{:go/pos {:tok-pos [123 24]}} (inc! ^{:go/pos {:name-pos [123 23]}} i)
+      ^{:go/apos {3 [124 13]} :go/pos {:lbrack [124 7] :rbrack [124 9] :tok-pos [124 11]}} (aset ^{:go/pos {:name-pos [124 3]}} lens ^{:go/pos {:name-pos [124 8]}} i 8))
+
+    ^{:go/pos {:for [126 2] :lbrace [126 29] :rbrace [128 2]}} (for ^{:go/apos {1 [126 11]}} [^{:go/pos {:name-pos [126 6] :tok-pos [126 8]}} i 144] ^{:go/apos {2 [126 20]} :go/pos {:op-pos [126 18]}} (< ^{:go/pos {:name-pos [126 16]}} i 256) ^{:go/pos {:tok-pos [126 26]}} (inc! ^{:go/pos {:name-pos [126 25]}} i)
+      ^{:go/apos {3 [127 13]} :go/pos {:lbrack [127 7] :rbrack [127 9] :tok-pos [127 11]}} (aset ^{:go/pos {:name-pos [127 3]}} lens ^{:go/pos {:name-pos [127 8]}} i 9))
+
+    ^{:go/pos {:for [129 2] :lbrace [129 29] :rbrace [131 2]}} (for ^{:go/apos {1 [129 11]}} [^{:go/pos {:name-pos [129 6] :tok-pos [129 8]}} i 256] ^{:go/apos {2 [129 20]} :go/pos {:op-pos [129 18]}} (< ^{:go/pos {:name-pos [129 16]}} i 280) ^{:go/pos {:tok-pos [129 26]}} (inc! ^{:go/pos {:name-pos [129 25]}} i)
+      ^{:go/apos {3 [130 13]} :go/pos {:lbrack [130 7] :rbrack [130 9] :tok-pos [130 11]}} (aset ^{:go/pos {:name-pos [130 3]}} lens ^{:go/pos {:name-pos [130 8]}} i 7))
+
+    ^{:go/pos {:for [132 2] :lbrace [132 29] :rbrace [134 2]}} (for ^{:go/apos {1 [132 11]}} [^{:go/pos {:name-pos [132 6] :tok-pos [132 8]}} i 280] ^{:go/apos {2 [132 20]} :go/pos {:op-pos [132 18]}} (< ^{:go/pos {:name-pos [132 16]}} i 288) ^{:go/pos {:tok-pos [132 26]}} (inc! ^{:go/pos {:name-pos [132 25]}} i)
+      ^{:go/apos {3 [133 13]} :go/pos {:lbrack [133 7] :rbrack [133 9] :tok-pos [133 11]}} (aset ^{:go/pos {:name-pos [133 3]}} lens ^{:go/pos {:name-pos [133 8]}} i 8))
+
+    ^{:go/pos {:tok-pos [135 13]}} (set! (values ^{:go/pos {:name-pos [135 2]}} zFixedL ^{:go/pos {:name-pos [135 11]}} _) ^{:go/apos {2 [135 35] 3 [135 40]} :go/pos {:lparen [135 25] :rparen [135 45]}} (^{:go/pos {:name-pos [135 15]}} zBuildHuff ^{:go/pos {:lbrack [135 30] :rbrack [135 32]}} (subslice ^{:go/pos {:name-pos [135 26]}} lens) 288 false))
+    ^{:go/pos {:for [136 2] :lbrace [136 26] :rbrace [138 2]}} (for ^{:go/apos {1 [136 11]}} [^{:go/pos {:name-pos [136 6] :tok-pos [136 8]}} i 0] ^{:go/apos {2 [136 18]} :go/pos {:op-pos [136 16]}} (< ^{:go/pos {:name-pos [136 14]}} i 32) ^{:go/pos {:tok-pos [136 23]}} (inc! ^{:go/pos {:name-pos [136 22]}} i)
+      ^{:go/apos {3 [137 13]} :go/pos {:lbrack [137 7] :rbrack [137 9] :tok-pos [137 11]}} (aset ^{:go/pos {:name-pos [137 3]}} lens ^{:go/pos {:name-pos [137 8]}} i 5))
+
+    ^{:go/pos {:tok-pos [139 13]}} (set! (values ^{:go/pos {:name-pos [139 2]}} zFixedD ^{:go/pos {:name-pos [139 11]}} _) ^{:go/apos {2 [139 35] 3 [139 39]} :go/pos {:lparen [139 25] :rparen [139 44]}} (^{:go/pos {:name-pos [139 15]}} zBuildHuff ^{:go/pos {:lbrack [139 30] :rbrack [139 32]}} (subslice ^{:go/pos {:name-pos [139 26]}} lens) 32 false))))
+
+
+
+^{:go/pos {:doc [142 1] :tok-pos [143 1]}} (go/type ^{:go/pos {:name-pos [143 6]}} zInflater "zInflater is z_stream with its inflate_state.\n" ^{:go/pos {:lbrace [143 23] :rbrace [176 1] :struct [143 16]}} (struct
+    ^{:tag ^{:go/pos {:lbrack [144 11]}} (slice ^{:go/pos {:name-pos [144 13]}} byte) :go/pos {:name-pos [144 2]}} nextIn
+    ^{:tag ^{:go/pos {:lbrack [145 11]}} (slice ^{:go/pos {:name-pos [145 13]}} byte) :go/pos {:name-pos [145 2]}} nextOut
+    ^{:tag ^{:go/pos {:name-pos [146 11]}} uint64 :go/pos {:name-pos [146 2]}} totalIn
+    ^{:tag ^{:go/pos {:name-pos [147 11]}} uint64 :go/pos {:name-pos [147 2]}} totalOut
+    ^{:tag ^{:go/pos {:name-pos [148 11]}} string :go/pos {:name-pos [148 2]}} msg
+    ^{:tag ^{:go/pos {:name-pos [149 11]}} uint32 :go/pos {:name-pos [149 2]}} adler
+
+    ^{:tag ^{:go/pos {:name-pos [151 27]}} zInflateMode :go/pos {:name-pos [151 2]}} mode
+    ^{:tag ^{:go/pos {:name-pos [152 27]}} bool :go/pos {:name-pos [152 2]}} last
+    ^{:tag ^{:go/pos {:name-pos [153 27]}} int :go/pos {:name-pos [153 2]}} wrap
+    ^{:tag ^{:go/pos {:name-pos [154 27]}} bool :go/pos {:name-pos [154 2]}} havedict
+    ^{:tag ^{:go/pos {:name-pos [155 27]}} int :go/pos {:name-pos [155 2]}} flags
+    ^{:tag ^{:go/pos {:name-pos [156 27]}} uint32 :go/pos {:name-pos [156 2]}} check
+    ^{:tag ^{:go/pos {:name-pos [157 27]}} uint64 :go/pos {:name-pos [157 2]}} total
+    ^{:tag ^{:go/pos {:name-pos [158 27]}} uint :go/pos {:name-pos [158 2]}} wbits
+    ^{:tag ^{:go/pos {:name-pos [159 27]}} uint :go/pos {:name-pos [159 2]}} wsize
+    ^{:tag ^{:go/pos {:name-pos [160 27]}} uint :go/pos {:name-pos [160 2]}} whave
+    ^{:tag ^{:go/pos {:name-pos [161 27]}} uint :go/pos {:name-pos [161 2]}} wnext
+    ^{:tag ^{:go/pos {:lbrack [162 27]}} (slice ^{:go/pos {:name-pos [162 29]}} byte) :go/pos {:name-pos [162 2]}} window
+    ^{:tag ^{:go/pos {:name-pos [163 27]}} uint64 :go/pos {:name-pos [163 2]}} hold
+    ^{:tag ^{:go/pos {:name-pos [164 27]}} uint :go/pos {:name-pos [164 2]}} bits
+    ^{:tag ^{:go/pos {:name-pos [165 27]}} uint :go/pos {:name-pos [165 2]}} length
+    ^{:tag ^{:go/pos {:name-pos [166 27]}} uint :go/pos {:name-pos [166 2]}} offset
+    ^{:tag ^{:go/pos {:name-pos [167 27]}} uint :go/pos {:name-pos [167 2]}} extra
+    ^{:tag ^{:go/pos {:name-pos [168 27]}} zHuff :go/pos {:name-pos [168 2]}} lencode
+    ^{:tag ^{:go/pos {:name-pos [169 27]}} zHuff :go/pos {:name-pos [169 2]}} distcode
+    ^{:tag ^{:go/pos {:name-pos [170 27]}} uint :go/pos {:name-pos [170 2]}} nlen ^{:tag ^{:go/pos {:name-pos [170 27]}} uint :go/pos {:name-pos [170 8]}} ndist ^{:tag ^{:go/pos {:name-pos [170 27]}} uint :go/pos {:name-pos [170 15]}} ncode ^{:tag ^{:go/pos {:name-pos [170 27]}} uint :go/pos {:name-pos [170 22]}} have
+    ^{:tag ^{:go/apos {1 [171 28]} :go/pos {:lbrack [171 27]}} (array 320 ^{:go/pos {:name-pos [171 32]}} uint16) :go/pos {:name-pos [171 2]}} lens
+    ^{:tag ^{:go/pos {:name-pos [172 27]}} uint :go/pos {:name-pos [172 2]}} was
+
+
+    ^{:tag ^{:go/pos {:name-pos [175 9]}} bool :doc "strict holds a match to the window the stream declares (zlib's INFLATE_STRICT, dmax): fetch's decoding (fetchzlib.go),\nas Bun's client refuses a zlib stream whose matches reach past its header's window; node:zlib's inflate is not strict\n" :go/pos {:name-pos [175 2]}} strict))
+
+
+^{:go/pos {:func [178 1] :lbrace [178 54] :rbrace [198 1]}} (go/func ^{:go/pos {:name-pos [178 6]}} newZInflater ^{:go/pos {:closing [178 33] :opening [178 18]}} [^{:tag ^{:go/pos {:name-pos [178 30]}} int :go/pos {:name-pos [178 19]}} windowBits] :results ^{:go/pos {:closing [178 52] :opening [178 35]}} [^{:go/pos {:star [178 36]}} (* ^{:go/pos {:name-pos [178 37]}} zInflater) ^{:go/pos {:name-pos [178 48]}} bool]
+  (let [^{:go/pos {:name-pos [179 2] :tok-pos [179 4]}} s ^{:go/pos {:op-pos [179 7]}} (addr ^{:go/pos {:lbrace [179 17] :rbrace [179 18]}} (lit ^{:go/pos {:name-pos [179 8]}} zInflater))]
+    ^{:go/pos {:else-lbrace [186 9] :else-rbrace [191 2] :if [180 2] :lbrace [180 20] :rbrace [186 2]}} (if ^{:go/apos {2 [180 18]} :go/pos {:op-pos [180 16]}} (< ^{:go/pos {:name-pos [180 5]}} windowBits 0) ^{:go/pos {:lbrace [180 20] :rbrace [186 2]}} (do
+        ^{:go/pos {:if [181 3] :lbrace [181 23] :rbrace [183 3]}} (when ^{:go/apos {2 [181 19]} :go/pos {:op-pos [181 17]}} (< ^{:go/pos {:name-pos [181 6]}} windowBits -15)
+          ^{:go/apos {1 [182 11] 2 [182 16]} :go/pos {:return [182 4]}} (return nil false))
+
+        ^{:go/apos {2 [184 12]} :go/pos {:tok-pos [184 10]}} (set! ^{:go/pos {:dot [184 4] :name-pos [184 5]}} (.-wrap ^{:go/pos {:name-pos [184 3]}} s) 0)
+        ^{:go/pos {:tok-pos [185 14]}} (set! ^{:go/pos {:name-pos [185 3]}} windowBits ^{:go/pos {:op-pos [185 16]}} (- ^{:go/pos {:name-pos [185 17]}} windowBits)))
+      ^{:go/pos {:lbrace [186 9] :rbrace [191 2]}} (do
+        ^{:go/pos {:tok-pos [187 10]}} (set! ^{:go/pos {:dot [187 4] :name-pos [187 5]}} (.-wrap ^{:go/pos {:name-pos [187 3]}} s) ^{:go/apos {2 [187 32]} :go/pos {:op-pos [187 30]}} (+ ^{:go/apos {2 [187 27]} :go/parens [[[187 12] [187 28]]] :go/pos {:op-pos [187 24]}} (>> ^{:go/pos {:name-pos [187 13]}} windowBits 4) 5))
+        ^{:go/pos {:if [188 3] :lbrace [188 22] :rbrace [190 3]}} (when ^{:go/apos {2 [188 19]} :go/pos {:op-pos [188 17]}} (< ^{:go/pos {:name-pos [188 6]}} windowBits 48)
+          ^{:go/apos {3 [189 18]} :go/pos {:tok-pos [189 15]}} (set! ^{:go/pos {:name-pos [189 4]}} windowBits bit-and 15))))
+
+
+    ^{:go/pos {:if [192 2] :lbrace [192 60] :rbrace [194 2]}} (when ^{:go/pos {:op-pos [192 21]}} (and ^{:go/apos {2 [192 19]} :go/pos {:op-pos [192 16]}} (!= ^{:go/pos {:name-pos [192 5]}} windowBits 0) ^:go/paren ^{:go/parens [[[192 24] [192 58]]] :go/pos {:op-pos [192 40]}} (or ^{:go/apos {2 [192 38]} :go/pos {:op-pos [192 36]}} (< ^{:go/pos {:name-pos [192 25]}} windowBits 8) ^{:go/apos {2 [192 56]} :go/pos {:op-pos [192 54]}} (> ^{:go/pos {:name-pos [192 43]}} windowBits 15)))
+      ^{:go/apos {1 [193 10] 2 [193 15]} :go/pos {:return [193 3]}} (return nil false))
+
+    ^{:go/pos {:tok-pos [195 10]}} (set! ^{:go/pos {:dot [195 3] :name-pos [195 4]}} (.-wbits ^{:go/pos {:name-pos [195 2]}} s) ^{:go/pos {:lparen [195 16] :rparen [195 27]}} (conv ^{:go/pos {:name-pos [195 12]}} uint ^{:go/pos {:name-pos [195 17]}} windowBits))
+    ^{:go/pos {:dot [196 3] :lparen [196 9] :name-pos [196 4] :rparen [196 10]}} (.reset ^{:go/pos {:name-pos [196 2]}} s)
+    ^{:go/apos {2 [197 12]} :go/pos {:return [197 2]}} (return ^{:go/pos {:name-pos [197 9]}} s true)))
+
+
+^{:go/pos {:func [200 1] :lbrace [200 29] :rbrace [216 1]}} (go/method ^{:go/pos {:name-pos [200 21]}} reset ^{:go/pos {:closing [200 27] :opening [200 26] :recv-closing [200 19] :recv-opening [200 6]}} [^{:tag ^{:go/pos {:star [200 9]}} (* ^{:go/pos {:name-pos [200 10]}} zInflater) :go/pos {:name-pos [200 7]}} s]
+  ^{:go/apos {2 [201 12]} :go/pos {:tok-pos [201 10]}} (set! ^{:go/pos {:dot [201 3] :name-pos [201 4]}} (.-wsize ^{:go/pos {:name-pos [201 2]}} s) 0)
+  ^{:go/apos {2 [202 12]} :go/pos {:tok-pos [202 10]}} (set! ^{:go/pos {:dot [202 3] :name-pos [202 4]}} (.-whave ^{:go/pos {:name-pos [202 2]}} s) 0)
+  ^{:go/apos {2 [203 12]} :go/pos {:tok-pos [203 10]}} (set! ^{:go/pos {:dot [203 3] :name-pos [203 4]}} (.-wnext ^{:go/pos {:name-pos [203 2]}} s) 0)
+  ^{:go/pos {:tok-pos [204 24]}} (set! (values ^{:go/pos {:dot [204 3] :name-pos [204 4]}} (.-totalIn ^{:go/pos {:name-pos [204 2]}} s) ^{:go/pos {:dot [204 14] :name-pos [204 15]}} (.-totalOut ^{:go/pos {:name-pos [204 13]}} s)) ^{:go/apos {1 [204 26] 2 [204 29]}} (values 0 0))
+  ^{:go/apos {2 [205 12]} :go/pos {:tok-pos [205 10]}} (set! ^{:go/pos {:dot [205 3] :name-pos [205 4]}} (.-total ^{:go/pos {:name-pos [205 2]}} s) 0)
+  ^{:go/apos {2 [206 10]} :go/pos {:tok-pos [206 8]}} (set! ^{:go/pos {:dot [206 3] :name-pos [206 4]}} (.-msg ^{:go/pos {:name-pos [206 2]}} s) "")
+  ^{:go/pos {:if [207 2] :lbrace [207 17] :rbrace [209 2]}} (when ^{:go/apos {2 [207 15]} :go/pos {:op-pos [207 12]}} (!= ^{:go/pos {:dot [207 6] :name-pos [207 7]}} (.-wrap ^{:go/pos {:name-pos [207 5]}} s) 0)
+    ^{:go/pos {:tok-pos [208 11]}} (set! ^{:go/pos {:dot [208 4] :name-pos [208 5]}} (.-adler ^{:go/pos {:name-pos [208 3]}} s) ^{:go/pos {:lparen [208 19] :rparen [208 30]}} (conv ^{:go/pos {:name-pos [208 13]}} uint32 ^{:go/apos {2 [208 29]} :go/pos {:op-pos [208 27]}} (bit-and ^{:go/pos {:dot [208 21] :name-pos [208 22]}} (.-wrap ^{:go/pos {:name-pos [208 20]}} s) 1))))
+
+  ^{:go/pos {:tok-pos [210 9]}} (set! ^{:go/pos {:dot [210 3] :name-pos [210 4]}} (.-mode ^{:go/pos {:name-pos [210 2]}} s) ^{:go/pos {:name-pos [210 11]}} zHead)
+  ^{:go/apos {2 [211 11]} :go/pos {:tok-pos [211 9]}} (set! ^{:go/pos {:dot [211 3] :name-pos [211 4]}} (.-last ^{:go/pos {:name-pos [211 2]}} s) false)
+  ^{:go/apos {2 [212 15]} :go/pos {:tok-pos [212 13]}} (set! ^{:go/pos {:dot [212 3] :name-pos [212 4]}} (.-havedict ^{:go/pos {:name-pos [212 2]}} s) false)
+  ^{:go/apos {2 [213 12]} :go/pos {:tok-pos [213 10]}} (set! ^{:go/pos {:dot [213 3] :name-pos [213 4]}} (.-flags ^{:go/pos {:name-pos [213 2]}} s) -1)
+  ^{:go/apos {2 [214 11]} :go/pos {:tok-pos [214 9]}} (set! ^{:go/pos {:dot [214 3] :name-pos [214 4]}} (.-hold ^{:go/pos {:name-pos [214 2]}} s) 0)
+  ^{:go/apos {2 [215 11]} :go/pos {:tok-pos [215 9]}} (set! ^{:go/pos {:dot [215 3] :name-pos [215 4]}} (.-bits ^{:go/pos {:name-pos [215 2]}} s) 0))
+
+
+^{:go/pos {:func [218 1] :lbrace [218 46] :rbrace [221 1]}} (go/method ^{:go/pos {:name-pos [218 21]}} setInput ^{:go/pos {:closing [218 44] :opening [218 29] :recv-closing [218 19] :recv-opening [218 6]}} [^{:tag ^{:go/pos {:star [218 9]}} (* ^{:go/pos {:name-pos [218 10]}} zInflater) :go/pos {:name-pos [218 7]}} s ^{:tag ^{:go/pos {:lbrack [218 38]}} (slice ^{:go/pos {:name-pos [218 40]}} byte) :go/pos {:name-pos [218 30]}} in ^{:tag ^{:go/pos {:lbrack [218 38]}} (slice ^{:go/pos {:name-pos [218 40]}} byte) :go/pos {:name-pos [218 34]}} out]
+  ^{:go/pos {:tok-pos [219 11]}} (set! ^{:go/pos {:dot [219 3] :name-pos [219 4]}} (.-nextIn ^{:go/pos {:name-pos [219 2]}} s) ^{:go/pos {:name-pos [219 13]}} in)
+  ^{:go/pos {:tok-pos [220 12]}} (set! ^{:go/pos {:dot [220 3] :name-pos [220 4]}} (.-nextOut ^{:go/pos {:name-pos [220 2]}} s) ^{:go/pos {:name-pos [220 14]}} out))
+
+
+^{:go/pos {:func [223 1] :lbrace [223 58] :rbrace [257 1]}} (go/method ^{:go/pos {:name-pos [223 21]}} updateWindow ^{:go/pos {:closing [223 56] :opening [223 33] :recv-closing [223 19] :recv-opening [223 6]}} [^{:tag ^{:go/pos {:star [223 9]}} (* ^{:go/pos {:name-pos [223 10]}} zInflater) :go/pos {:name-pos [223 7]}} s ^{:tag ^{:go/pos {:lbrack [223 38]}} (slice ^{:go/pos {:name-pos [223 40]}} byte) :go/pos {:name-pos [223 34]}} end ^{:tag ^{:go/pos {:name-pos [223 52]}} uint :go/pos {:name-pos [223 46]}} copyN]
+  ^{:go/pos {:if [224 2] :lbrace [224 21] :rbrace [226 2]}} (when ^{:go/apos {2 [224 17]} :go/pos {:op-pos [224 14]}} (== ^{:go/pos {:dot [224 6] :name-pos [224 7]}} (.-window ^{:go/pos {:name-pos [224 5]}} s) nil)
+    ^{:go/pos {:tok-pos [225 12]}} (set! ^{:go/pos {:dot [225 4] :name-pos [225 5]}} (.-window ^{:go/pos {:name-pos [225 3]}} s) ^{:go/pos {:lparen [225 18] :rparen [225 37]}} (^{:go/pos {:name-pos [225 14]}} make ^{:go/pos {:lbrack [225 19]}} (slice ^{:go/pos {:name-pos [225 21]}} byte) ^{:tag int :go/apos {1 [225 27]} :go/pos {:op-pos [225 28]}} (<< 1 ^{:go/pos {:dot [225 31] :name-pos [225 32]}} (.-wbits ^{:go/pos {:name-pos [225 30]}} s)))))
+
+  ^{:go/pos {:if [227 2] :lbrace [227 18] :rbrace [231 2]}} (when ^{:go/apos {2 [227 16]} :go/pos {:op-pos [227 13]}} (== ^{:go/pos {:dot [227 6] :name-pos [227 7]}} (.-wsize ^{:go/pos {:name-pos [227 5]}} s) 0)
+    ^{:go/pos {:tok-pos [228 11]}} (set! ^{:go/pos {:dot [228 4] :name-pos [228 5]}} (.-wsize ^{:go/pos {:name-pos [228 3]}} s) ^{:tag uint :go/apos {1 [228 13]} :go/pos {:op-pos [228 15]}} (<< 1 ^{:go/pos {:dot [228 19] :name-pos [228 20]}} (.-wbits ^{:go/pos {:name-pos [228 18]}} s)))
+    ^{:go/apos {2 [229 13]} :go/pos {:tok-pos [229 11]}} (set! ^{:go/pos {:dot [229 4] :name-pos [229 5]}} (.-wnext ^{:go/pos {:name-pos [229 3]}} s) 0)
+    ^{:go/apos {2 [230 13]} :go/pos {:tok-pos [230 11]}} (set! ^{:go/pos {:dot [230 4] :name-pos [230 5]}} (.-whave ^{:go/pos {:name-pos [230 3]}} s) 0))
+
+  ^{:go/pos {:else-lbrace [236 9] :else-rbrace [256 2] :if [232 2] :lbrace [232 22] :rbrace [236 2]}} (if ^{:go/pos {:op-pos [232 11]}} (>= ^{:go/pos {:name-pos [232 5]}} copyN ^{:go/pos {:dot [232 15] :name-pos [232 16]}} (.-wsize ^{:go/pos {:name-pos [232 14]}} s)) ^{:go/pos {:lbrace [232 22] :rbrace [236 2]}} (do
+      ^{:go/pos {:lparen [233 7] :rparen [233 56]}} (^{:go/pos {:name-pos [233 3]}} copy ^{:go/pos {:lbrack [233 16] :rbrack [233 25]}} (subslice ^{:go/pos {:dot [233 9] :name-pos [233 10]}} (.-window ^{:go/pos {:name-pos [233 8]}} s) _ ^{:go/pos {:dot [233 19] :name-pos [233 20]}} (.-wsize ^{:go/pos {:name-pos [233 18]}} s)) ^{:go/pos {:lbrack [233 31] :rbrack [233 55]}} (subslice ^{:go/pos {:name-pos [233 28]}} end ^{:go/pos {:op-pos [233 46]}} (- ^{:go/pos {:lparen [233 36] :rparen [233 45]}} (conv ^{:go/pos {:name-pos [233 32]}} uint ^{:go/pos {:lparen [233 40] :rparen [233 44]}} (^{:go/pos {:name-pos [233 37]}} len ^{:go/pos {:name-pos [233 41]}} end)) ^{:go/pos {:dot [233 48] :name-pos [233 49]}} (.-wsize ^{:go/pos {:name-pos [233 47]}} s))))
+      ^{:go/apos {2 [234 13]} :go/pos {:tok-pos [234 11]}} (set! ^{:go/pos {:dot [234 4] :name-pos [234 5]}} (.-wnext ^{:go/pos {:name-pos [234 3]}} s) 0)
+      ^{:go/pos {:tok-pos [235 11]}} (set! ^{:go/pos {:dot [235 4] :name-pos [235 5]}} (.-whave ^{:go/pos {:name-pos [235 3]}} s) ^{:go/pos {:dot [235 14] :name-pos [235 15]}} (.-wsize ^{:go/pos {:name-pos [235 13]}} s)))
+
+    (let [^{:go/pos {:name-pos [237 3] :tok-pos [237 8]}} dist ^{:go/pos {:op-pos [237 19]}} (- ^{:go/pos {:dot [237 12] :name-pos [237 13]}} (.-wsize ^{:go/pos {:name-pos [237 11]}} s) ^{:go/pos {:dot [237 22] :name-pos [237 23]}} (.-wnext ^{:go/pos {:name-pos [237 21]}} s))]
+      ^{:go/pos {:if [238 3] :lbrace [238 19] :rbrace [240 3]}} (when ^{:go/pos {:op-pos [238 11]}} (> ^{:go/pos {:name-pos [238 6]}} dist ^{:go/pos {:name-pos [238 13]}} copyN)
+        ^{:go/pos {:tok-pos [239 9]}} (set! ^{:go/pos {:name-pos [239 4]}} dist ^{:go/pos {:name-pos [239 11]}} copyN))
+
+      ^{:go/pos {:lparen [241 7] :rparen [241 91]}} (^{:go/pos {:name-pos [241 3]}} copy ^{:go/pos {:lbrack [241 16] :rbrack [241 37]}} (subslice ^{:go/pos {:dot [241 9] :name-pos [241 10]}} (.-window ^{:go/pos {:name-pos [241 8]}} s) ^{:go/pos {:dot [241 18] :name-pos [241 19]}} (.-wnext ^{:go/pos {:name-pos [241 17]}} s) ^{:go/pos {:op-pos [241 32]}} (+ ^{:go/pos {:dot [241 26] :name-pos [241 27]}} (.-wnext ^{:go/pos {:name-pos [241 25]}} s) ^{:go/pos {:name-pos [241 33]}} dist)) ^{:go/pos {:lbrack [241 43] :rbrack [241 90]}} (subslice ^{:go/pos {:name-pos [241 40]}} end ^{:go/pos {:op-pos [241 58]}} (- ^{:go/pos {:lparen [241 48] :rparen [241 57]}} (conv ^{:go/pos {:name-pos [241 44]}} uint ^{:go/pos {:lparen [241 52] :rparen [241 56]}} (^{:go/pos {:name-pos [241 49]}} len ^{:go/pos {:name-pos [241 53]}} end)) ^{:go/pos {:name-pos [241 59]}} copyN) ^{:go/pos {:op-pos [241 85]}} (+ ^{:go/pos {:op-pos [241 79]}} (- ^{:go/pos {:lparen [241 69] :rparen [241 78]}} (conv ^{:go/pos {:name-pos [241 65]}} uint ^{:go/pos {:lparen [241 73] :rparen [241 77]}} (^{:go/pos {:name-pos [241 70]}} len ^{:go/pos {:name-pos [241 74]}} end)) ^{:go/pos {:name-pos [241 80]}} copyN) ^{:go/pos {:name-pos [241 86]}} dist)))
+      ^{:go/pos {:tok-pos [242 9]}} (set! ^{:go/pos {:name-pos [242 3]}} copyN - ^{:go/pos {:name-pos [242 12]}} dist)
+      ^{:go/pos {:else-lbrace [247 10] :else-rbrace [255 3] :if [243 3] :lbrace [243 17] :rbrace [247 3]}} (if ^{:go/apos {2 [243 15]} :go/pos {:op-pos [243 12]}} (!= ^{:go/pos {:name-pos [243 6]}} copyN 0) ^{:go/pos {:lbrace [243 17] :rbrace [247 3]}} (do
+          ^{:go/pos {:lparen [244 8] :rparen [244 53]}} (^{:go/pos {:name-pos [244 4]}} copy ^{:go/pos {:lbrack [244 17] :rbrack [244 24]}} (subslice ^{:go/pos {:dot [244 10] :name-pos [244 11]}} (.-window ^{:go/pos {:name-pos [244 9]}} s) _ ^{:go/pos {:name-pos [244 19]}} copyN) ^{:go/pos {:lbrack [244 30] :rbrack [244 52]}} (subslice ^{:go/pos {:name-pos [244 27]}} end ^{:go/pos {:op-pos [244 45]}} (- ^{:go/pos {:lparen [244 35] :rparen [244 44]}} (conv ^{:go/pos {:name-pos [244 31]}} uint ^{:go/pos {:lparen [244 39] :rparen [244 43]}} (^{:go/pos {:name-pos [244 36]}} len ^{:go/pos {:name-pos [244 40]}} end)) ^{:go/pos {:name-pos [244 46]}} copyN)))
+          ^{:go/pos {:tok-pos [245 12]}} (set! ^{:go/pos {:dot [245 5] :name-pos [245 6]}} (.-wnext ^{:go/pos {:name-pos [245 4]}} s) ^{:go/pos {:name-pos [245 14]}} copyN)
+          ^{:go/pos {:tok-pos [246 12]}} (set! ^{:go/pos {:dot [246 5] :name-pos [246 6]}} (.-whave ^{:go/pos {:name-pos [246 4]}} s) ^{:go/pos {:dot [246 15] :name-pos [246 16]}} (.-wsize ^{:go/pos {:name-pos [246 14]}} s)))
+        ^{:go/pos {:lbrace [247 10] :rbrace [255 3]}} (do
+          ^{:go/pos {:tok-pos [248 12]}} (set! ^{:go/pos {:dot [248 5] :name-pos [248 6]}} (.-wnext ^{:go/pos {:name-pos [248 4]}} s) + ^{:go/pos {:name-pos [248 15]}} dist)
+          ^{:go/pos {:if [249 4] :lbrace [249 26] :rbrace [251 4]}} (when ^{:go/pos {:op-pos [249 15]}} (== ^{:go/pos {:dot [249 8] :name-pos [249 9]}} (.-wnext ^{:go/pos {:name-pos [249 7]}} s) ^{:go/pos {:dot [249 19] :name-pos [249 20]}} (.-wsize ^{:go/pos {:name-pos [249 18]}} s))
+            ^{:go/apos {2 [250 15]} :go/pos {:tok-pos [250 13]}} (set! ^{:go/pos {:dot [250 6] :name-pos [250 7]}} (.-wnext ^{:go/pos {:name-pos [250 5]}} s) 0))
+
+          ^{:go/pos {:if [252 4] :lbrace [252 25] :rbrace [254 4]}} (when ^{:go/pos {:op-pos [252 15]}} (< ^{:go/pos {:dot [252 8] :name-pos [252 9]}} (.-whave ^{:go/pos {:name-pos [252 7]}} s) ^{:go/pos {:dot [252 18] :name-pos [252 19]}} (.-wsize ^{:go/pos {:name-pos [252 17]}} s))
+            ^{:go/pos {:tok-pos [253 13]}} (set! ^{:go/pos {:dot [253 6] :name-pos [253 7]}} (.-whave ^{:go/pos {:name-pos [253 5]}} s) + ^{:go/pos {:name-pos [253 16]}} dist)))))))
+
+
+
+
+
+
+^{:go/pos {:doc [259 1] :func [260 1] :lbrace [260 52] :rbrace [276 1] :return [275 2]}} (go/method ^{:go/pos {:name-pos [260 21]}} setDictionary "setDictionary is inflateSetDictionary.\n" ^{:tag ^{:go/pos {:name-pos [260 48]}} int :go/pos {:closing [260 46] :opening [260 34] :recv-closing [260 19] :recv-opening [260 6]}} [^{:tag ^{:go/pos {:star [260 9]}} (* ^{:go/pos {:name-pos [260 10]}} zInflater) :go/pos {:name-pos [260 7]}} s ^{:tag ^{:go/pos {:lbrack [260 40]}} (slice ^{:go/pos {:name-pos [260 42]}} byte) :go/pos {:name-pos [260 35]}} dict]
+  ^{:go/pos {:if [261 2] :lbrace [261 36] :rbrace [263 2]}} (when ^{:go/pos {:op-pos [261 17]}} (and ^{:go/apos {2 [261 15]} :go/pos {:op-pos [261 12]}} (!= ^{:go/pos {:dot [261 6] :name-pos [261 7]}} (.-wrap ^{:go/pos {:name-pos [261 5]}} s) 0) ^{:go/pos {:op-pos [261 27]}} (!= ^{:go/pos {:dot [261 21] :name-pos [261 22]}} (.-mode ^{:go/pos {:name-pos [261 20]}} s) ^{:go/pos {:name-pos [261 30]}} zDict))
+    ^{:go/pos {:return [262 3]}} (return ^{:go/pos {:name-pos [262 10]}} zStreamError))
+
+  ^{:go/pos {:if [264 2] :lbrace [264 21] :rbrace [269 2]}} (when ^{:go/pos {:op-pos [264 12]}} (== ^{:go/pos {:dot [264 6] :name-pos [264 7]}} (.-mode ^{:go/pos {:name-pos [264 5]}} s) ^{:go/pos {:name-pos [264 15]}} zDict)
+    (let [^{:go/pos {:name-pos [265 3] :tok-pos [265 6]}} id ^{:go/apos {1 [265 16]} :go/pos {:lparen [265 15] :rparen [265 23]}} (^{:go/pos {:name-pos [265 9]}} zAdler 1 ^{:go/pos {:name-pos [265 19]}} dict)]
+      ^{:go/pos {:if [266 3] :lbrace [266 20] :rbrace [268 3]}} (when ^{:go/pos {:op-pos [266 9]}} (!= ^{:go/pos {:name-pos [266 6]}} id ^{:go/pos {:dot [266 13] :name-pos [266 14]}} (.-check ^{:go/pos {:name-pos [266 12]}} s))
+        ^{:go/pos {:return [267 4]}} (return ^{:go/pos {:name-pos [267 11]}} zDataError))))
+
+
+  ^{:go/pos {:if [270 2] :lbrace [270 18] :rbrace [272 2]}} (when ^{:go/apos {2 [270 16]} :go/pos {:op-pos [270 13]}} (== ^{:go/pos {:dot [270 6] :name-pos [270 7]}} (.-wbits ^{:go/pos {:name-pos [270 5]}} s) 0)
+    ^{:go/apos {2 [271 13]} :go/pos {:tok-pos [271 11]}} (set! ^{:go/pos {:dot [271 4] :name-pos [271 5]}} (.-wbits ^{:go/pos {:name-pos [271 3]}} s) 15))
+
+  ^{:go/pos {:dot [273 3] :lparen [273 16] :name-pos [273 4] :rparen [273 38]}} (.updateWindow ^{:go/pos {:name-pos [273 2]}} s ^{:go/pos {:name-pos [273 17]}} dict ^{:go/pos {:lparen [273 27] :rparen [273 37]}} (conv ^{:go/pos {:name-pos [273 23]}} uint ^{:go/pos {:lparen [273 31] :rparen [273 36]}} (^{:go/pos {:name-pos [273 28]}} len ^{:go/pos {:name-pos [273 32]}} dict)))
+  ^{:go/apos {2 [274 15]} :go/pos {:tok-pos [274 13]}} (set! ^{:go/pos {:dot [274 3] :name-pos [274 4]}} (.-havedict ^{:go/pos {:name-pos [274 2]}} s) true)
+  ^{:go/pos {:name-pos [275 9]}} zOK)
+
+
+^{:go/pos {:func [278 1] :lbrace [278 37] :rbrace [281 1]}} (go/method ^{:go/pos {:name-pos [278 21]}} bad ^{:go/pos {:closing [278 35] :opening [278 24] :recv-closing [278 19] :recv-opening [278 6]}} [^{:tag ^{:go/pos {:star [278 9]}} (* ^{:go/pos {:name-pos [278 10]}} zInflater) :go/pos {:name-pos [278 7]}} s ^{:tag ^{:go/pos {:name-pos [278 29]}} string :go/pos {:name-pos [278 25]}} msg]
+  ^{:go/pos {:tok-pos [279 8]}} (set! ^{:go/pos {:dot [279 3] :name-pos [279 4]}} (.-msg ^{:go/pos {:name-pos [279 2]}} s) ^{:go/pos {:name-pos [279 10]}} msg)
+  ^{:go/pos {:tok-pos [280 9]}} (set! ^{:go/pos {:dot [280 3] :name-pos [280 4]}} (.-mode ^{:go/pos {:name-pos [280 2]}} s) ^{:go/pos {:name-pos [280 11]}} zBad))
+
+
+
+^{:go/pos {:doc [283 1] :func [284 1] :lbrace [284 44] :rbrace [930 1] :return [929 2]}} (go/method ^{:go/pos {:name-pos [284 21]}} inflate "inflate is inflate(strm, flush).\n" ^{:tag ^{:go/pos {:name-pos [284 40]}} int :go/pos {:closing [284 38] :opening [284 28] :recv-closing [284 19] :recv-opening [284 6]}} [^{:tag ^{:go/pos {:star [284 9]}} (* ^{:go/pos {:name-pos [284 10]}} zInflater) :go/pos {:name-pos [284 7]}} s ^{:tag ^{:go/pos {:name-pos [284 35]}} int :go/pos {:name-pos [284 29]}} flush]
+  ^{:go/pos {:if [285 2] :lbrace [285 21] :rbrace [287 2]}} (when ^{:go/pos {:op-pos [285 12]}} (== ^{:go/pos {:dot [285 6] :name-pos [285 7]}} (.-mode ^{:go/pos {:name-pos [285 5]}} s) ^{:go/pos {:name-pos [285 15]}} zType)
+    ^{:go/pos {:tok-pos [286 10]}} (set! ^{:go/pos {:dot [286 4] :name-pos [286 5]}} (.-mode ^{:go/pos {:name-pos [286 3]}} s) ^{:go/pos {:name-pos [286 12]}} zTypeDo))
+
+  (let ^{:go/apos {7 [291 12] 17 [308 10] 21 [325 11]}} [^{:go/pos {:name-pos [288 2] :tok-pos [288 5]}} in ^{:go/pos {:dot [288 9] :name-pos [288 10]}} (.-nextIn ^{:go/pos {:name-pos [288 8]}} s)
+      ^{:go/pos {:name-pos [289 2] :tok-pos [289 6]}} out ^{:go/pos {:dot [289 10] :name-pos [289 11]}} (.-nextOut ^{:go/pos {:name-pos [289 9]}} s)
+      ^{:go/pos {:name-pos [290 2] :tok-pos [290 10]}} startIn ^{:go/pos {:lparen [290 16] :rparen [290 19]}} (^{:go/pos {:name-pos [290 13]}} len ^{:go/pos {:name-pos [290 17]}} in)
+      ^{:go/pos {:name-pos [291 2] :tok-pos [291 9]}} outPos 0 ; bytes of out written
+      ^{:go/pos {:name-pos [292 2] :tok-pos [292 7]}} hold ^{:go/pos {:dot [292 11] :name-pos [292 12]}} (.-hold ^{:go/pos {:name-pos [292 10]}} s)
+      ^{:go/pos {:name-pos [293 2] :tok-pos [293 7]}} bits ^{:go/pos {:dot [293 11] :name-pos [293 12]}} (.-bits ^{:go/pos {:name-pos [293 10]}} s)
+      ^{:go/pos {:name-pos [294 2] :tok-pos [294 6]}} ret ^{:go/pos {:name-pos [294 9]}} zOK
+
+      ;; needBits ensures n bits; false when the input ran out
+      ^{:go/pos {:name-pos [297 2] :tok-pos [297 7]}} need ^{:go/apos {3 [306 10]} :go/pos {:func [297 10] :lbrace [297 28] :rbrace [307 2] :return [306 3]}} (fn ^{:tag ^{:go/pos {:name-pos [297 23]}} bool :go/pos {:closing [297 21] :opening [297 14]}} [^{:tag ^{:go/pos {:name-pos [297 17]}} uint :go/pos {:name-pos [297 15]}} n]
+        ^{:go/pos {:for [298 3] :lbrace [298 16] :rbrace [305 3]}} (while ^{:go/pos {:op-pos [298 12]}} (< ^{:go/pos {:name-pos [298 7]}} bits ^{:go/pos {:name-pos [298 14]}} n)
+          ^{:go/pos {:if [299 4] :lbrace [299 20] :rbrace [301 4]}} (when ^{:go/apos {2 [299 18]} :go/pos {:op-pos [299 15]}} (== ^{:go/pos {:lparen [299 10] :rparen [299 13]}} (^{:go/pos {:name-pos [299 7]}} len ^{:go/pos {:name-pos [299 11]}} in) 0)
+            ^{:go/apos {1 [300 12]} :go/pos {:return [300 5]}} (return false))
+
+          ^{:go/pos {:tok-pos [302 9]}} (set! ^{:go/pos {:name-pos [302 4]}} hold + ^{:go/pos {:op-pos [302 26]}} (<< ^{:go/pos {:lparen [302 18] :rparen [302 24]}} (conv ^{:go/pos {:name-pos [302 12]}} uint64 ^{:go/apos {2 [302 22]} :go/pos {:lbrack [302 21] :rbrack [302 23]}} (aget ^{:go/pos {:name-pos [302 19]}} in 0)) ^{:go/pos {:name-pos [302 29]}} bits))
+          ^{:go/pos {:tok-pos [303 7]}} (set! ^{:go/pos {:name-pos [303 4]}} in ^{:go/apos {2 [303 12]} :go/pos {:lbrack [303 11] :rbrack [303 14]}} (subslice ^{:go/pos {:name-pos [303 9]}} in 1))
+          ^{:go/apos {3 [304 12]} :go/pos {:tok-pos [304 9]}} (set! ^{:go/pos {:name-pos [304 4]}} bits + 8))
+
+        true)
+
+      ^{:go/pos {:name-pos [308 2] :tok-pos [308 7]}} acct 0
+      ^{:go/pos {:name-pos [309 2] :tok-pos [309 10]}} account ^{:go/pos {:func [309 13] :lbrace [309 20] :rbrace [324 2]}} (fn ^{:go/pos {:closing [309 18] :opening [309 17]}} []
+        (let [^{:go/pos {:name-pos [310 3] :tok-pos [310 5]}} n ^{:go/pos {:op-pos [310 15]}} (- ^{:go/pos {:name-pos [310 8]}} outPos ^{:go/pos {:name-pos [310 17]}} acct)]
+          ^{:go/pos {:if [311 3] :lbrace [311 13] :rbrace [313 3]}} (when ^{:go/apos {2 [311 11]} :go/pos {:op-pos [311 8]}} (== ^{:go/pos {:name-pos [311 6]}} n 0)
+            ^{:go/pos {:return [312 4]}} (return))
+
+          ^{:go/pos {:tok-pos [314 14]}} (set! ^{:go/pos {:dot [314 4] :name-pos [314 5]}} (.-totalOut ^{:go/pos {:name-pos [314 3]}} s) + ^{:go/pos {:lparen [314 23] :rparen [314 25]}} (conv ^{:go/pos {:name-pos [314 17]}} uint64 ^{:go/pos {:name-pos [314 24]}} n))
+          ^{:go/pos {:tok-pos [315 11]}} (set! ^{:go/pos {:dot [315 4] :name-pos [315 5]}} (.-total ^{:go/pos {:name-pos [315 3]}} s) + ^{:go/pos {:lparen [315 20] :rparen [315 22]}} (conv ^{:go/pos {:name-pos [315 14]}} uint64 ^{:go/pos {:name-pos [315 21]}} n))
+          ^{:go/pos {:if [316 3] :lbrace [316 20] :rbrace [322 3]}} (when ^{:go/apos {2 [316 18]} :go/pos {:op-pos [316 15]}} (!= ^{:go/apos {2 [316 13]} :go/pos {:op-pos [316 12]}} (bit-and ^{:go/pos {:dot [316 7] :name-pos [316 8]}} (.-wrap ^{:go/pos {:name-pos [316 6]}} s) 4) 0)
+            ^{:go/pos {:else-lbrace [319 11] :else-rbrace [321 4] :if [317 4] :lbrace [317 20] :rbrace [319 4]}} (if ^{:go/apos {2 [317 18]} :go/pos {:op-pos [317 15]}} (!= ^{:go/pos {:dot [317 8] :name-pos [317 9]}} (.-flags ^{:go/pos {:name-pos [317 7]}} s) 0)
+              ^{:go/pos {:tok-pos [318 13]}} (set! ^{:go/pos {:dot [318 6] :name-pos [318 7]}} (.-check ^{:go/pos {:name-pos [318 5]}} s) ^{:go/pos {:lparen [318 19] :rparen [318 45]}} (^{:go/pos {:name-pos [318 15]}} zCrc ^{:go/pos {:dot [318 21] :name-pos [318 22]}} (.-check ^{:go/pos {:name-pos [318 20]}} s) ^{:go/pos {:lbrack [318 32] :rbrack [318 44]}} (subslice ^{:go/pos {:name-pos [318 29]}} out ^{:go/pos {:name-pos [318 33]}} acct ^{:go/pos {:name-pos [318 38]}} outPos)))
+
+              ^{:go/pos {:tok-pos [320 13]}} (set! ^{:go/pos {:dot [320 6] :name-pos [320 7]}} (.-check ^{:go/pos {:name-pos [320 5]}} s) ^{:go/pos {:lparen [320 21] :rparen [320 47]}} (^{:go/pos {:name-pos [320 15]}} zAdler ^{:go/pos {:dot [320 23] :name-pos [320 24]}} (.-check ^{:go/pos {:name-pos [320 22]}} s) ^{:go/pos {:lbrack [320 34] :rbrack [320 46]}} (subslice ^{:go/pos {:name-pos [320 31]}} out ^{:go/pos {:name-pos [320 35]}} acct ^{:go/pos {:name-pos [320 40]}} outPos)))))
+
+
+          ^{:go/pos {:tok-pos [323 8]}} (set! ^{:go/pos {:name-pos [323 3]}} acct ^{:go/pos {:name-pos [323 10]}} outPos)))
+
+      ^{:go/pos {:name-pos [325 2] :tok-pos [325 8]}} leave false]
+    ^{:go/pos {:colon [326 5] :label [326 1]}} (label :loop
+      ^{:go/pos {:for [327 2] :lbrace [327 13] :rbrace [912 2]}} (while ^{:go/pos {:op-pos [327 6]}} (not ^{:go/pos {:name-pos [327 7]}} leave)
+        ^{:go/pos {:lbrace [328 17] :rbrace [911 3] :switch [328 3]}} (switch ^{:go/pos {:dot [328 11] :name-pos [328 12]}} (.-mode ^{:go/pos {:name-pos [328 10]}} s)
+          ^{:go/pos {:case [329 3] :colon [329 13]}} (case [^{:go/pos {:name-pos [329 8]}} zHead]
+            ^{:go/pos {:if [330 4] :lbrace [330 19] :rbrace [333 4]}} (when ^{:go/apos {2 [330 17]} :go/pos {:op-pos [330 14]}} (== ^{:go/pos {:dot [330 8] :name-pos [330 9]}} (.-wrap ^{:go/pos {:name-pos [330 7]}} s) 0)
+              ^{:go/pos {:tok-pos [331 12]}} (set! ^{:go/pos {:dot [331 6] :name-pos [331 7]}} (.-mode ^{:go/pos {:name-pos [331 5]}} s) ^{:go/pos {:name-pos [331 14]}} zTypeDo)
+              ^{:go/pos {:tok-pos [332 5]}} (break))
+
+            ^{:go/pos {:if [334 4] :lbrace [334 17] :rbrace [337 4]}} (when ^{:go/pos {:op-pos [334 7]}} (not ^{:go/apos {1 [334 13]} :go/pos {:lparen [334 12] :rparen [334 15]}} (^{:go/pos {:name-pos [334 8]}} need 16))
+              ^{:go/apos {2 [335 13]} :go/pos {:tok-pos [335 11]}} (set! ^{:go/pos {:name-pos [335 5]}} leave true)
+              ^{:go/pos {:tok-pos [336 5]}} (break))
+
+            ^{:go/pos {:if [338 4] :lbrace [338 39] :rbrace [346 4]}} (when ^{:go/pos {:op-pos [338 21]}} (and ^{:go/apos {2 [338 19]} :go/pos {:op-pos [338 16]}} (!= ^{:go/apos {2 [338 14]} :go/pos {:op-pos [338 13]}} (bit-and ^{:go/pos {:dot [338 8] :name-pos [338 9]}} (.-wrap ^{:go/pos {:name-pos [338 7]}} s) 2) 0) ^{:go/apos {2 [338 32]} :go/atext {2 "0x8b1f"} :go/pos {:op-pos [338 29]}} (== ^{:go/pos {:name-pos [338 24]}} hold 0x8b1f))
+              ^{:go/pos {:if [339 5] :lbrace [339 21] :rbrace [341 5]}} (when ^{:go/apos {2 [339 19]} :go/pos {:op-pos [339 16]}} (== ^{:go/pos {:dot [339 9] :name-pos [339 10]}} (.-wbits ^{:go/pos {:name-pos [339 8]}} s) 0)
+                ^{:go/apos {2 [340 16]} :go/pos {:tok-pos [340 14]}} (set! ^{:go/pos {:dot [340 7] :name-pos [340 8]}} (.-wbits ^{:go/pos {:name-pos [340 6]}} s) 15))
+
+              ^{:go/pos {:tok-pos [342 13]}} (set! ^{:go/pos {:dot [342 6] :name-pos [342 7]}} (.-check ^{:go/pos {:name-pos [342 5]}} s) ^{:go/apos {1 [342 20]} :go/pos {:lparen [342 19] :rparen [342 58]}} (^{:go/pos {:name-pos [342 15]}} zCrc 0 ^{:go/pos {:lbrace [342 29] :rbrace [342 57]}} (lit ^{:go/pos {:lbrack [342 23]}} (slice ^{:go/pos {:name-pos [342 25]}} byte) ^{:go/pos {:lparen [342 34] :rparen [342 39]}} (conv ^{:go/pos {:name-pos [342 30]}} byte ^{:go/pos {:name-pos [342 35]}} hold) ^{:go/pos {:lparen [342 46] :rparen [342 56]}} (conv ^{:go/pos {:name-pos [342 42]}} byte ^{:go/apos {2 [342 55]} :go/pos {:op-pos [342 52]}} (>> ^{:go/pos {:name-pos [342 47]}} hold 8)))))
+              ^{:go/pos {:tok-pos [343 16]}} (set! (values ^{:go/pos {:name-pos [343 5]}} hold ^{:go/pos {:name-pos [343 11]}} bits) ^{:go/apos {1 [343 18] 2 [343 21]}} (values 0 0))
+              ^{:go/pos {:tok-pos [344 12]}} (set! ^{:go/pos {:dot [344 6] :name-pos [344 7]}} (.-mode ^{:go/pos {:name-pos [344 5]}} s) ^{:go/pos {:name-pos [344 14]}} zFlags)
+              ^{:go/pos {:tok-pos [345 5]}} (break))
+
+            ^{:go/pos {:if [347 4] :lbrace [347 69] :rbrace [350 4]}} (when ^{:go/pos {:op-pos [347 21]}} (or ^{:go/apos {2 [347 19]} :go/pos {:op-pos [347 16]}} (== ^{:go/apos {2 [347 14]} :go/pos {:op-pos [347 13]}} (bit-and ^{:go/pos {:dot [347 8] :name-pos [347 9]}} (.-wrap ^{:go/pos {:name-pos [347 7]}} s) 1) 0) ^{:go/apos {2 [347 67]} :go/pos {:op-pos [347 64]}} (!= ^{:go/apos {2 [347 61]} :go/pos {:op-pos [347 60]}} (% ^{:go/parens [[[347 24] [347 59]]] :go/pos {:op-pos [347 45]}} (+ ^{:go/apos {2 [347 43]} :go/parens [[[347 25] [347 44]]] :go/pos {:op-pos [347 41]}} (<< ^{:go/pos {:lparen [347 30] :rparen [347 40]}} (conv ^{:go/pos {:name-pos [347 26]}} uint ^{:go/apos {2 [347 36]} :go/atext {2 "0xff"} :go/pos {:op-pos [347 35]}} (bit-and ^{:go/pos {:name-pos [347 31]}} hold 0xff)) 8) ^{:go/pos {:lparen [347 50] :rparen [347 58]}} (conv ^{:go/pos {:name-pos [347 46]}} uint ^{:go/apos {2 [347 57]} :go/pos {:op-pos [347 55]}} (>> ^{:go/pos {:name-pos [347 51]}} hold 8))) 31) 0))
+              ^{:go/apos {2 [348 11]} :go/pos {:dot [348 6] :lparen [348 10] :name-pos [348 7] :rparen [348 35]}} (.bad ^{:go/pos {:name-pos [348 5]}} s "incorrect header check")
+              ^{:go/pos {:tok-pos [349 5]}} (break))
+
+            ^{:go/pos {:if [351 4] :lbrace [351 21] :rbrace [354 4]}} (when ^{:go/apos {2 [351 19]} :go/pos {:op-pos [351 16]}} (!= ^{:go/apos {2 [351 12]} :go/atext {2 "0xf"} :go/pos {:op-pos [351 11]}} (bit-and ^{:go/pos {:name-pos [351 7]}} hold 0xf) 8)
+              ^{:go/apos {2 [352 11]} :go/pos {:dot [352 6] :lparen [352 10] :name-pos [352 7] :rparen [352 39]}} (.bad ^{:go/pos {:name-pos [352 5]}} s "unknown compression method")
+              ^{:go/pos {:tok-pos [353 5]}} (break))
+
+            ^{:go/apos {3 [355 13]} :go/pos {:tok-pos [355 9]}} (set! ^{:go/pos {:name-pos [355 4]}} hold >> 4)
+            ^{:go/apos {3 [356 12]} :go/pos {:tok-pos [356 9]}} (set! ^{:go/pos {:name-pos [356 4]}} bits - 4)
+            (let [^{:go/pos {:name-pos [357 4] :tok-pos [357 6]}} l ^{:go/apos {2 [357 26]} :go/pos {:op-pos [357 24]}} (+ ^{:go/pos {:lparen [357 13] :rparen [357 22]}} (conv ^{:go/pos {:name-pos [357 9]}} uint ^{:go/apos {2 [357 19]} :go/atext {2 "0xf"} :go/pos {:op-pos [357 18]}} (bit-and ^{:go/pos {:name-pos [357 14]}} hold 0xf)) 8)]
+              ^{:go/pos {:if [358 4] :lbrace [358 20] :rbrace [360 4]}} (when ^{:go/apos {2 [358 18]} :go/pos {:op-pos [358 15]}} (== ^{:go/pos {:dot [358 8] :name-pos [358 9]}} (.-wbits ^{:go/pos {:name-pos [358 7]}} s) 0)
+                ^{:go/pos {:tok-pos [359 13]}} (set! ^{:go/pos {:dot [359 6] :name-pos [359 7]}} (.-wbits ^{:go/pos {:name-pos [359 5]}} s) ^{:go/pos {:name-pos [359 15]}} l))
+
+              ^{:go/pos {:if [361 4] :lbrace [361 29] :rbrace [364 4]}} (when ^{:go/pos {:op-pos [361 14]}} (or ^{:go/apos {2 [361 11]} :go/pos {:op-pos [361 9]}} (> ^{:go/pos {:name-pos [361 7]}} l 15) ^{:go/pos {:op-pos [361 19]}} (> ^{:go/pos {:name-pos [361 17]}} l ^{:go/pos {:dot [361 22] :name-pos [361 23]}} (.-wbits ^{:go/pos {:name-pos [361 21]}} s)))
+                ^{:go/apos {2 [362 11]} :go/pos {:dot [362 6] :lparen [362 10] :name-pos [362 7] :rparen [362 32]}} (.bad ^{:go/pos {:name-pos [362 5]}} s "invalid window size")
+                ^{:go/pos {:tok-pos [363 5]}} (break))
+
+              ^{:go/apos {2 [365 14]} :go/pos {:tok-pos [365 12]}} (set! ^{:go/pos {:dot [365 5] :name-pos [365 6]}} (.-flags ^{:go/pos {:name-pos [365 4]}} s) 0)
+              ^{:go/apos {2 [366 14]} :go/pos {:tok-pos [366 12]}} (set! ^{:go/pos {:dot [366 5] :name-pos [366 6]}} (.-check ^{:go/pos {:name-pos [366 4]}} s) 1)
+              ^{:go/apos {2 [367 14]} :go/pos {:tok-pos [367 12]}} (set! ^{:go/pos {:dot [367 5] :name-pos [367 6]}} (.-adler ^{:go/pos {:name-pos [367 4]}} s) 1)
+              ^{:go/pos {:else-lbrace [370 11] :else-rbrace [372 4] :if [368 4] :lbrace [368 23] :rbrace [370 4]}} (if ^{:go/apos {2 [368 21]} :go/pos {:op-pos [368 18]}} (!= ^{:go/apos {2 [368 12]} :go/atext {2 "0x200"} :go/pos {:op-pos [368 11]}} (bit-and ^{:go/pos {:name-pos [368 7]}} hold 0x200) 0)
+                ^{:go/pos {:tok-pos [369 12]}} (set! ^{:go/pos {:dot [369 6] :name-pos [369 7]}} (.-mode ^{:go/pos {:name-pos [369 5]}} s) ^{:go/pos {:name-pos [369 14]}} zDictID)
+
+                ^{:go/pos {:tok-pos [371 12]}} (set! ^{:go/pos {:dot [371 6] :name-pos [371 7]}} (.-mode ^{:go/pos {:name-pos [371 5]}} s) ^{:go/pos {:name-pos [371 14]}} zType))
+
+              ^{:go/pos {:tok-pos [373 15]}} (set! (values ^{:go/pos {:name-pos [373 4]}} hold ^{:go/pos {:name-pos [373 10]}} bits) ^{:go/apos {1 [373 17] 2 [373 20]}} (values 0 0))))
+          ^{:go/pos {:case [374 3] :colon [374 14]}} (case [^{:go/pos {:name-pos [374 8]}} zFlags]
+            ^{:go/pos {:if [375 4] :lbrace [375 17] :rbrace [378 4]}} (when ^{:go/pos {:op-pos [375 7]}} (not ^{:go/apos {1 [375 13]} :go/pos {:lparen [375 12] :rparen [375 15]}} (^{:go/pos {:name-pos [375 8]}} need 16))
+              ^{:go/apos {2 [376 13]} :go/pos {:tok-pos [376 11]}} (set! ^{:go/pos {:name-pos [376 5]}} leave true)
+              ^{:go/pos {:tok-pos [377 5]}} (break))
+
+            ^{:go/pos {:tok-pos [379 12]}} (set! ^{:go/pos {:dot [379 5] :name-pos [379 6]}} (.-flags ^{:go/pos {:name-pos [379 4]}} s) ^{:go/pos {:lparen [379 17] :rparen [379 22]}} (conv ^{:go/pos {:name-pos [379 14]}} int ^{:go/pos {:name-pos [379 18]}} hold))
+            ^{:go/pos {:if [380 4] :lbrace [380 25] :rbrace [383 4]}} (when ^{:go/apos {2 [380 23]} :go/pos {:op-pos [380 20]}} (!= ^{:go/apos {2 [380 15]} :go/atext {2 "0xff"} :go/pos {:op-pos [380 14]}} (bit-and ^{:go/pos {:dot [380 8] :name-pos [380 9]}} (.-flags ^{:go/pos {:name-pos [380 7]}} s) 0xff) 8)
+              ^{:go/apos {2 [381 11]} :go/pos {:dot [381 6] :lparen [381 10] :name-pos [381 7] :rparen [381 39]}} (.bad ^{:go/pos {:name-pos [381 5]}} s "unknown compression method")
+              ^{:go/pos {:tok-pos [382 5]}} (break))
+
+            ^{:go/pos {:if [384 4] :lbrace [384 27] :rbrace [387 4]}} (when ^{:go/apos {2 [384 25]} :go/pos {:op-pos [384 22]}} (!= ^{:go/apos {2 [384 15]} :go/atext {2 "0xe000"} :go/pos {:op-pos [384 14]}} (bit-and ^{:go/pos {:dot [384 8] :name-pos [384 9]}} (.-flags ^{:go/pos {:name-pos [384 7]}} s) 0xe000) 0)
+              ^{:go/apos {2 [385 11]} :go/pos {:dot [385 6] :lparen [385 10] :name-pos [385 7] :rparen [385 37]}} (.bad ^{:go/pos {:name-pos [385 5]}} s "unknown header flags set")
+              ^{:go/pos {:tok-pos [386 5]}} (break))
+
+            ^{:go/pos {:if [388 4] :lbrace [388 44] :rbrace [390 4]}} (when ^{:go/pos {:op-pos [388 27]}} (and ^{:go/apos {2 [388 25]} :go/pos {:op-pos [388 22]}} (!= ^{:go/apos {2 [388 15]} :go/atext {2 "0x0200"} :go/pos {:op-pos [388 14]}} (bit-and ^{:go/pos {:dot [388 8] :name-pos [388 9]}} (.-flags ^{:go/pos {:name-pos [388 7]}} s) 0x0200) 0) ^{:go/apos {2 [388 42]} :go/pos {:op-pos [388 39]}} (!= ^{:go/apos {2 [388 37]} :go/pos {:op-pos [388 36]}} (bit-and ^{:go/pos {:dot [388 31] :name-pos [388 32]}} (.-wrap ^{:go/pos {:name-pos [388 30]}} s) 4) 0))
+              ^{:go/pos {:tok-pos [389 13]}} (set! ^{:go/pos {:dot [389 6] :name-pos [389 7]}} (.-check ^{:go/pos {:name-pos [389 5]}} s) ^{:go/pos {:lparen [389 19] :rparen [389 64]}} (^{:go/pos {:name-pos [389 15]}} zCrc ^{:go/pos {:dot [389 21] :name-pos [389 22]}} (.-check ^{:go/pos {:name-pos [389 20]}} s) ^{:go/pos {:lbrace [389 35] :rbrace [389 63]}} (lit ^{:go/pos {:lbrack [389 29]}} (slice ^{:go/pos {:name-pos [389 31]}} byte) ^{:go/pos {:lparen [389 40] :rparen [389 45]}} (conv ^{:go/pos {:name-pos [389 36]}} byte ^{:go/pos {:name-pos [389 41]}} hold) ^{:go/pos {:lparen [389 52] :rparen [389 62]}} (conv ^{:go/pos {:name-pos [389 48]}} byte ^{:go/apos {2 [389 61]} :go/pos {:op-pos [389 58]}} (>> ^{:go/pos {:name-pos [389 53]}} hold 8))))))
+
+            ^{:go/pos {:tok-pos [391 15]}} (set! (values ^{:go/pos {:name-pos [391 4]}} hold ^{:go/pos {:name-pos [391 10]}} bits) ^{:go/apos {1 [391 17] 2 [391 20]}} (values 0 0))
+            ^{:go/pos {:tok-pos [392 11]}} (set! ^{:go/pos {:dot [392 5] :name-pos [392 6]}} (.-mode ^{:go/pos {:name-pos [392 4]}} s) ^{:go/pos {:name-pos [392 13]}} zTime))
+          ^{:go/pos {:case [393 3] :colon [393 13]}} (case [^{:go/pos {:name-pos [393 8]}} zTime]
+            ^{:go/pos {:if [394 4] :lbrace [394 17] :rbrace [397 4]}} (when ^{:go/pos {:op-pos [394 7]}} (not ^{:go/apos {1 [394 13]} :go/pos {:lparen [394 12] :rparen [394 15]}} (^{:go/pos {:name-pos [394 8]}} need 32))
+              ^{:go/apos {2 [395 13]} :go/pos {:tok-pos [395 11]}} (set! ^{:go/pos {:name-pos [395 5]}} leave true)
+              ^{:go/pos {:tok-pos [396 5]}} (break))
+
+            ^{:go/pos {:if [398 4] :lbrace [398 44] :rbrace [400 4]}} (when ^{:go/pos {:op-pos [398 27]}} (and ^{:go/apos {2 [398 25]} :go/pos {:op-pos [398 22]}} (!= ^{:go/apos {2 [398 15]} :go/atext {2 "0x0200"} :go/pos {:op-pos [398 14]}} (bit-and ^{:go/pos {:dot [398 8] :name-pos [398 9]}} (.-flags ^{:go/pos {:name-pos [398 7]}} s) 0x0200) 0) ^{:go/apos {2 [398 42]} :go/pos {:op-pos [398 39]}} (!= ^{:go/apos {2 [398 37]} :go/pos {:op-pos [398 36]}} (bit-and ^{:go/pos {:dot [398 31] :name-pos [398 32]}} (.-wrap ^{:go/pos {:name-pos [398 30]}} s) 4) 0))
+              ^{:go/pos {:tok-pos [399 13]}} (set! ^{:go/pos {:dot [399 6] :name-pos [399 7]}} (.-check ^{:go/pos {:name-pos [399 5]}} s) ^{:go/pos {:lparen [399 19] :rparen [399 100]}} (^{:go/pos {:name-pos [399 15]}} zCrc ^{:go/pos {:dot [399 21] :name-pos [399 22]}} (.-check ^{:go/pos {:name-pos [399 20]}} s) ^{:go/pos {:lbrace [399 35] :rbrace [399 99]}} (lit ^{:go/pos {:lbrack [399 29]}} (slice ^{:go/pos {:name-pos [399 31]}} byte) ^{:go/pos {:lparen [399 40] :rparen [399 45]}} (conv ^{:go/pos {:name-pos [399 36]}} byte ^{:go/pos {:name-pos [399 41]}} hold) ^{:go/pos {:lparen [399 52] :rparen [399 62]}} (conv ^{:go/pos {:name-pos [399 48]}} byte ^{:go/apos {2 [399 61]} :go/pos {:op-pos [399 58]}} (>> ^{:go/pos {:name-pos [399 53]}} hold 8)) ^{:go/pos {:lparen [399 69] :rparen [399 80]}} (conv ^{:go/pos {:name-pos [399 65]}} byte ^{:go/apos {2 [399 78]} :go/pos {:op-pos [399 75]}} (>> ^{:go/pos {:name-pos [399 70]}} hold 16)) ^{:go/pos {:lparen [399 87] :rparen [399 98]}} (conv ^{:go/pos {:name-pos [399 83]}} byte ^{:go/apos {2 [399 96]} :go/pos {:op-pos [399 93]}} (>> ^{:go/pos {:name-pos [399 88]}} hold 24))))))
+
+            ^{:go/pos {:tok-pos [401 15]}} (set! (values ^{:go/pos {:name-pos [401 4]}} hold ^{:go/pos {:name-pos [401 10]}} bits) ^{:go/apos {1 [401 17] 2 [401 20]}} (values 0 0))
+            ^{:go/pos {:tok-pos [402 11]}} (set! ^{:go/pos {:dot [402 5] :name-pos [402 6]}} (.-mode ^{:go/pos {:name-pos [402 4]}} s) ^{:go/pos {:name-pos [402 13]}} zOS))
+          ^{:go/pos {:case [403 3] :colon [403 11]}} (case [^{:go/pos {:name-pos [403 8]}} zOS]
+            ^{:go/pos {:if [404 4] :lbrace [404 17] :rbrace [407 4]}} (when ^{:go/pos {:op-pos [404 7]}} (not ^{:go/apos {1 [404 13]} :go/pos {:lparen [404 12] :rparen [404 15]}} (^{:go/pos {:name-pos [404 8]}} need 16))
+              ^{:go/apos {2 [405 13]} :go/pos {:tok-pos [405 11]}} (set! ^{:go/pos {:name-pos [405 5]}} leave true)
+              ^{:go/pos {:tok-pos [406 5]}} (break))
+
+            ^{:go/pos {:if [408 4] :lbrace [408 44] :rbrace [410 4]}} (when ^{:go/pos {:op-pos [408 27]}} (and ^{:go/apos {2 [408 25]} :go/pos {:op-pos [408 22]}} (!= ^{:go/apos {2 [408 15]} :go/atext {2 "0x0200"} :go/pos {:op-pos [408 14]}} (bit-and ^{:go/pos {:dot [408 8] :name-pos [408 9]}} (.-flags ^{:go/pos {:name-pos [408 7]}} s) 0x0200) 0) ^{:go/apos {2 [408 42]} :go/pos {:op-pos [408 39]}} (!= ^{:go/apos {2 [408 37]} :go/pos {:op-pos [408 36]}} (bit-and ^{:go/pos {:dot [408 31] :name-pos [408 32]}} (.-wrap ^{:go/pos {:name-pos [408 30]}} s) 4) 0))
+              ^{:go/pos {:tok-pos [409 13]}} (set! ^{:go/pos {:dot [409 6] :name-pos [409 7]}} (.-check ^{:go/pos {:name-pos [409 5]}} s) ^{:go/pos {:lparen [409 19] :rparen [409 64]}} (^{:go/pos {:name-pos [409 15]}} zCrc ^{:go/pos {:dot [409 21] :name-pos [409 22]}} (.-check ^{:go/pos {:name-pos [409 20]}} s) ^{:go/pos {:lbrace [409 35] :rbrace [409 63]}} (lit ^{:go/pos {:lbrack [409 29]}} (slice ^{:go/pos {:name-pos [409 31]}} byte) ^{:go/pos {:lparen [409 40] :rparen [409 45]}} (conv ^{:go/pos {:name-pos [409 36]}} byte ^{:go/pos {:name-pos [409 41]}} hold) ^{:go/pos {:lparen [409 52] :rparen [409 62]}} (conv ^{:go/pos {:name-pos [409 48]}} byte ^{:go/apos {2 [409 61]} :go/pos {:op-pos [409 58]}} (>> ^{:go/pos {:name-pos [409 53]}} hold 8))))))
+
+            ^{:go/pos {:tok-pos [411 15]}} (set! (values ^{:go/pos {:name-pos [411 4]}} hold ^{:go/pos {:name-pos [411 10]}} bits) ^{:go/apos {1 [411 17] 2 [411 20]}} (values 0 0))
+            ^{:go/pos {:tok-pos [412 11]}} (set! ^{:go/pos {:dot [412 5] :name-pos [412 6]}} (.-mode ^{:go/pos {:name-pos [412 4]}} s) ^{:go/pos {:name-pos [412 13]}} zExLen))
+          ^{:go/pos {:case [413 3] :colon [413 14]}} (case [^{:go/pos {:name-pos [413 8]}} zExLen]
+            ^{:go/pos {:if [414 4] :lbrace [414 27] :rbrace [424 4]}} (when ^{:go/apos {2 [414 25]} :go/pos {:op-pos [414 22]}} (!= ^{:go/apos {2 [414 15]} :go/atext {2 "0x0400"} :go/pos {:op-pos [414 14]}} (bit-and ^{:go/pos {:dot [414 8] :name-pos [414 9]}} (.-flags ^{:go/pos {:name-pos [414 7]}} s) 0x0400) 0)
+              ^{:go/pos {:if [415 5] :lbrace [415 18] :rbrace [418 5]}} (when ^{:go/pos {:op-pos [415 8]}} (not ^{:go/apos {1 [415 14]} :go/pos {:lparen [415 13] :rparen [415 16]}} (^{:go/pos {:name-pos [415 9]}} need 16))
+                ^{:go/apos {2 [416 14]} :go/pos {:tok-pos [416 12]}} (set! ^{:go/pos {:name-pos [416 6]}} leave true)
+                ^{:go/pos {:tok-pos [417 6]}} (break))
+
+              ^{:go/pos {:tok-pos [419 14]}} (set! ^{:go/pos {:dot [419 6] :name-pos [419 7]}} (.-length ^{:go/pos {:name-pos [419 5]}} s) ^{:go/pos {:lparen [419 20] :rparen [419 25]}} (conv ^{:go/pos {:name-pos [419 16]}} uint ^{:go/pos {:name-pos [419 21]}} hold))
+              ^{:go/pos {:if [420 5] :lbrace [420 45] :rbrace [422 5]}} (when ^{:go/pos {:op-pos [420 28]}} (and ^{:go/apos {2 [420 26]} :go/pos {:op-pos [420 23]}} (!= ^{:go/apos {2 [420 16]} :go/atext {2 "0x0200"} :go/pos {:op-pos [420 15]}} (bit-and ^{:go/pos {:dot [420 9] :name-pos [420 10]}} (.-flags ^{:go/pos {:name-pos [420 8]}} s) 0x0200) 0) ^{:go/apos {2 [420 43]} :go/pos {:op-pos [420 40]}} (!= ^{:go/apos {2 [420 38]} :go/pos {:op-pos [420 37]}} (bit-and ^{:go/pos {:dot [420 32] :name-pos [420 33]}} (.-wrap ^{:go/pos {:name-pos [420 31]}} s) 4) 0))
+                ^{:go/pos {:tok-pos [421 14]}} (set! ^{:go/pos {:dot [421 7] :name-pos [421 8]}} (.-check ^{:go/pos {:name-pos [421 6]}} s) ^{:go/pos {:lparen [421 20] :rparen [421 65]}} (^{:go/pos {:name-pos [421 16]}} zCrc ^{:go/pos {:dot [421 22] :name-pos [421 23]}} (.-check ^{:go/pos {:name-pos [421 21]}} s) ^{:go/pos {:lbrace [421 36] :rbrace [421 64]}} (lit ^{:go/pos {:lbrack [421 30]}} (slice ^{:go/pos {:name-pos [421 32]}} byte) ^{:go/pos {:lparen [421 41] :rparen [421 46]}} (conv ^{:go/pos {:name-pos [421 37]}} byte ^{:go/pos {:name-pos [421 42]}} hold) ^{:go/pos {:lparen [421 53] :rparen [421 63]}} (conv ^{:go/pos {:name-pos [421 49]}} byte ^{:go/apos {2 [421 62]} :go/pos {:op-pos [421 59]}} (>> ^{:go/pos {:name-pos [421 54]}} hold 8))))))
+
+              ^{:go/pos {:tok-pos [423 16]}} (set! (values ^{:go/pos {:name-pos [423 5]}} hold ^{:go/pos {:name-pos [423 11]}} bits) ^{:go/apos {1 [423 18] 2 [423 21]}} (values 0 0)))
+
+            ^{:go/pos {:tok-pos [425 11]}} (set! ^{:go/pos {:dot [425 5] :name-pos [425 6]}} (.-mode ^{:go/pos {:name-pos [425 4]}} s) ^{:go/pos {:name-pos [425 13]}} zExtra))
+          ^{:go/pos {:case [426 3] :colon [426 14]}} (case [^{:go/pos {:name-pos [426 8]}} zExtra]
+            ^{:go/pos {:if [427 4] :lbrace [427 27] :rbrace [443 4]}} (when ^{:go/apos {2 [427 25]} :go/pos {:op-pos [427 22]}} (!= ^{:go/apos {2 [427 15]} :go/atext {2 "0x0400"} :go/pos {:op-pos [427 14]}} (bit-and ^{:go/pos {:dot [427 8] :name-pos [427 9]}} (.-flags ^{:go/pos {:name-pos [427 7]}} s) 0x0400) 0)
+              (let [^{:go/pos {:name-pos [428 5] :tok-pos [428 7]}} n ^{:go/pos {:dot [428 11] :name-pos [428 12]}} (.-length ^{:go/pos {:name-pos [428 10]}} s)]
+                ^{:go/pos {:if [429 5] :lbrace [429 26] :rbrace [431 5]}} (when ^{:go/pos {:op-pos [429 10]}} (> ^{:go/pos {:name-pos [429 8]}} n ^{:go/pos {:lparen [429 16] :rparen [429 24]}} (conv ^{:go/pos {:name-pos [429 12]}} uint ^{:go/pos {:lparen [429 20] :rparen [429 23]}} (^{:go/pos {:name-pos [429 17]}} len ^{:go/pos {:name-pos [429 21]}} in)))
+                  ^{:go/pos {:tok-pos [430 8]}} (set! ^{:go/pos {:name-pos [430 6]}} n ^{:go/pos {:lparen [430 14] :rparen [430 22]}} (conv ^{:go/pos {:name-pos [430 10]}} uint ^{:go/pos {:lparen [430 18] :rparen [430 21]}} (^{:go/pos {:name-pos [430 15]}} len ^{:go/pos {:name-pos [430 19]}} in))))
+
+                ^{:go/pos {:if [432 5] :lbrace [432 15] :rbrace [438 5]}} (when ^{:go/apos {2 [432 13]} :go/pos {:op-pos [432 10]}} (!= ^{:go/pos {:name-pos [432 8]}} n 0)
+                  ^{:go/pos {:if [433 6] :lbrace [433 46] :rbrace [435 6]}} (when ^{:go/pos {:op-pos [433 29]}} (and ^{:go/apos {2 [433 27]} :go/pos {:op-pos [433 24]}} (!= ^{:go/apos {2 [433 17]} :go/atext {2 "0x0200"} :go/pos {:op-pos [433 16]}} (bit-and ^{:go/pos {:dot [433 10] :name-pos [433 11]}} (.-flags ^{:go/pos {:name-pos [433 9]}} s) 0x0200) 0) ^{:go/apos {2 [433 44]} :go/pos {:op-pos [433 41]}} (!= ^{:go/apos {2 [433 39]} :go/pos {:op-pos [433 38]}} (bit-and ^{:go/pos {:dot [433 33] :name-pos [433 34]}} (.-wrap ^{:go/pos {:name-pos [433 32]}} s) 4) 0))
+                    ^{:go/pos {:tok-pos [434 15]}} (set! ^{:go/pos {:dot [434 8] :name-pos [434 9]}} (.-check ^{:go/pos {:name-pos [434 7]}} s) ^{:go/pos {:lparen [434 21] :rparen [434 37]}} (^{:go/pos {:name-pos [434 17]}} zCrc ^{:go/pos {:dot [434 23] :name-pos [434 24]}} (.-check ^{:go/pos {:name-pos [434 22]}} s) ^{:go/pos {:lbrack [434 33] :rbrack [434 36]}} (subslice ^{:go/pos {:name-pos [434 31]}} in _ ^{:go/pos {:name-pos [434 35]}} n))))
+
+                  ^{:go/pos {:tok-pos [436 9]}} (set! ^{:go/pos {:name-pos [436 6]}} in ^{:go/pos {:lbrack [436 13] :rbrack [436 16]}} (subslice ^{:go/pos {:name-pos [436 11]}} in ^{:go/pos {:name-pos [436 14]}} n))
+                  ^{:go/pos {:tok-pos [437 15]}} (set! ^{:go/pos {:dot [437 7] :name-pos [437 8]}} (.-length ^{:go/pos {:name-pos [437 6]}} s) - ^{:go/pos {:name-pos [437 18]}} n))
+
+                ^{:go/pos {:if [439 5] :lbrace [439 22] :rbrace [442 5]}} (when ^{:go/apos {2 [439 20]} :go/pos {:op-pos [439 17]}} (!= ^{:go/pos {:dot [439 9] :name-pos [439 10]}} (.-length ^{:go/pos {:name-pos [439 8]}} s) 0)
+                  ^{:go/apos {2 [440 14]} :go/pos {:tok-pos [440 12]}} (set! ^{:go/pos {:name-pos [440 6]}} leave true)
+                  ^{:go/pos {:tok-pos [441 6]}} (break))))
+
+
+            ^{:go/apos {2 [444 15]} :go/pos {:tok-pos [444 13]}} (set! ^{:go/pos {:dot [444 5] :name-pos [444 6]}} (.-length ^{:go/pos {:name-pos [444 4]}} s) 0)
+            ^{:go/pos {:tok-pos [445 11]}} (set! ^{:go/pos {:dot [445 5] :name-pos [445 6]}} (.-mode ^{:go/pos {:name-pos [445 4]}} s) ^{:go/pos {:name-pos [445 13]}} zName))
+          ^{:go/pos {:case [446 3] :colon [446 23]}} (case [^{:go/pos {:name-pos [446 8]}} zName ^{:go/pos {:name-pos [446 15]}} zComment]
+            (let ^{:go/apos {1 [447 12]} :go/atext {1 "0x0800"}} [^{:go/pos {:name-pos [447 4] :tok-pos [447 9]}} flag 0x0800
+                ^{:go/pos {:name-pos [448 4] :tok-pos [448 9]}} next ^{:go/pos {:name-pos [448 12]}} zComment]
+              ^{:go/pos {:if [449 4] :lbrace [449 26] :rbrace [452 4]}} (when ^{:go/pos {:op-pos [449 14]}} (== ^{:go/pos {:dot [449 8] :name-pos [449 9]}} (.-mode ^{:go/pos {:name-pos [449 7]}} s) ^{:go/pos {:name-pos [449 17]}} zComment)
+                ^{:go/apos {2 [450 12]} :go/atext {2 "0x1000"} :go/pos {:tok-pos [450 10]}} (set! ^{:go/pos {:name-pos [450 5]}} flag 0x1000)
+                ^{:go/pos {:tok-pos [451 10]}} (set! ^{:go/pos {:name-pos [451 5]}} next ^{:go/pos {:name-pos [451 12]}} zHCRC))
+
+              ^{:go/pos {:if [453 4] :lbrace [453 25] :rbrace [475 4]}} (when ^{:go/apos {2 [453 23]} :go/pos {:op-pos [453 20]}} (!= ^{:go/pos {:op-pos [453 14]}} (bit-and ^{:go/pos {:dot [453 8] :name-pos [453 9]}} (.-flags ^{:go/pos {:name-pos [453 7]}} s) ^{:go/pos {:name-pos [453 15]}} flag) 0)
+                ^{:go/pos {:if [454 5] :lbrace [454 21] :rbrace [457 5]}} (when ^{:go/apos {2 [454 19]} :go/pos {:op-pos [454 16]}} (== ^{:go/pos {:lparen [454 11] :rparen [454 14]}} (^{:go/pos {:name-pos [454 8]}} len ^{:go/pos {:name-pos [454 12]}} in) 0)
+                  ^{:go/apos {2 [455 14]} :go/pos {:tok-pos [455 12]}} (set! ^{:go/pos {:name-pos [455 6]}} leave true)
+                  ^{:go/pos {:tok-pos [456 6]}} (break))
+
+                (let ^{:go/apos {1 [458 10]}} [^{:go/pos {:name-pos [458 5] :tok-pos [458 7]}} n 0
+                    ^{:tag ^{:go/pos {:name-pos [459 11]}} byte :go/pos {:name-pos [459 9] :tok-pos [459 5]}} c (zero ^{:go/pos {:name-pos [459 11]}} byte)]
+                  ^{:go/pos {:for [460 5] :lbrace [460 9] :rbrace [466 5]}} (while true
+                    ^{:go/pos {:tok-pos [461 8]}} (set! ^{:go/pos {:name-pos [461 6]}} c ^{:go/pos {:lbrack [461 12] :rbrack [461 14]}} (aget ^{:go/pos {:name-pos [461 10]}} in ^{:go/pos {:name-pos [461 13]}} n))
+                    ^{:go/pos {:tok-pos [462 7]}} (inc! ^{:go/pos {:name-pos [462 6]}} n)
+                    ^{:go/pos {:if [463 6] :lbrace [463 32] :rbrace [465 6]}} (when ^{:go/pos {:op-pos [463 16]}} (or ^{:go/apos {2 [463 14]} :go/pos {:op-pos [463 11]}} (== ^{:go/pos {:name-pos [463 9]}} c 0) ^{:go/pos {:op-pos [463 21]}} (>= ^{:go/pos {:name-pos [463 19]}} n ^{:go/pos {:lparen [463 27] :rparen [463 30]}} (^{:go/pos {:name-pos [463 24]}} len ^{:go/pos {:name-pos [463 28]}} in)))
+                      ^{:go/pos {:tok-pos [464 7]}} (break)))
+
+
+                  ^{:go/pos {:if [467 5] :lbrace [467 45] :rbrace [469 5]}} (when ^{:go/pos {:op-pos [467 28]}} (and ^{:go/apos {2 [467 26]} :go/pos {:op-pos [467 23]}} (!= ^{:go/apos {2 [467 16]} :go/atext {2 "0x0200"} :go/pos {:op-pos [467 15]}} (bit-and ^{:go/pos {:dot [467 9] :name-pos [467 10]}} (.-flags ^{:go/pos {:name-pos [467 8]}} s) 0x0200) 0) ^{:go/apos {2 [467 43]} :go/pos {:op-pos [467 40]}} (!= ^{:go/apos {2 [467 38]} :go/pos {:op-pos [467 37]}} (bit-and ^{:go/pos {:dot [467 32] :name-pos [467 33]}} (.-wrap ^{:go/pos {:name-pos [467 31]}} s) 4) 0))
+                    ^{:go/pos {:tok-pos [468 14]}} (set! ^{:go/pos {:dot [468 7] :name-pos [468 8]}} (.-check ^{:go/pos {:name-pos [468 6]}} s) ^{:go/pos {:lparen [468 20] :rparen [468 36]}} (^{:go/pos {:name-pos [468 16]}} zCrc ^{:go/pos {:dot [468 22] :name-pos [468 23]}} (.-check ^{:go/pos {:name-pos [468 21]}} s) ^{:go/pos {:lbrack [468 32] :rbrack [468 35]}} (subslice ^{:go/pos {:name-pos [468 30]}} in _ ^{:go/pos {:name-pos [468 34]}} n))))
+
+                  ^{:go/pos {:tok-pos [470 8]}} (set! ^{:go/pos {:name-pos [470 5]}} in ^{:go/pos {:lbrack [470 12] :rbrack [470 15]}} (subslice ^{:go/pos {:name-pos [470 10]}} in ^{:go/pos {:name-pos [470 13]}} n))
+                  ^{:go/pos {:if [471 5] :lbrace [471 15] :rbrace [474 5]}} (when ^{:go/apos {2 [471 13]} :go/pos {:op-pos [471 10]}} (!= ^{:go/pos {:name-pos [471 8]}} c 0)
+                    ^{:go/apos {2 [472 14]} :go/pos {:tok-pos [472 12]}} (set! ^{:go/pos {:name-pos [472 6]}} leave true)
+                    ^{:go/pos {:tok-pos [473 6]}} (break))))
+
+
+              ^{:go/apos {2 [476 15]} :go/pos {:tok-pos [476 13]}} (set! ^{:go/pos {:dot [476 5] :name-pos [476 6]}} (.-length ^{:go/pos {:name-pos [476 4]}} s) 0)
+              ^{:go/pos {:tok-pos [477 11]}} (set! ^{:go/pos {:dot [477 5] :name-pos [477 6]}} (.-mode ^{:go/pos {:name-pos [477 4]}} s) ^{:go/pos {:name-pos [477 13]}} next)))
+          ^{:go/pos {:case [478 3] :colon [478 13]}} (case [^{:go/pos {:name-pos [478 8]}} zHCRC]
+            ^{:go/pos {:if [479 4] :lbrace [479 27] :rbrace [489 4]}} (when ^{:go/apos {2 [479 25]} :go/pos {:op-pos [479 22]}} (!= ^{:go/apos {2 [479 15]} :go/atext {2 "0x0200"} :go/pos {:op-pos [479 14]}} (bit-and ^{:go/pos {:dot [479 8] :name-pos [479 9]}} (.-flags ^{:go/pos {:name-pos [479 7]}} s) 0x0200) 0)
+              ^{:go/pos {:if [480 5] :lbrace [480 18] :rbrace [483 5]}} (when ^{:go/pos {:op-pos [480 8]}} (not ^{:go/apos {1 [480 14]} :go/pos {:lparen [480 13] :rparen [480 16]}} (^{:go/pos {:name-pos [480 9]}} need 16))
+                ^{:go/apos {2 [481 14]} :go/pos {:tok-pos [481 12]}} (set! ^{:go/pos {:name-pos [481 6]}} leave true)
+                ^{:go/pos {:tok-pos [482 6]}} (break))
+
+              ^{:go/pos {:if [484 5] :lbrace [484 56] :rbrace [487 5]}} (when ^{:go/pos {:op-pos [484 22]}} (and ^{:go/apos {2 [484 20]} :go/pos {:op-pos [484 17]}} (!= ^{:go/apos {2 [484 15]} :go/pos {:op-pos [484 14]}} (bit-and ^{:go/pos {:dot [484 9] :name-pos [484 10]}} (.-wrap ^{:go/pos {:name-pos [484 8]}} s) 4) 0) ^{:go/pos {:op-pos [484 30]}} (!= ^{:go/pos {:name-pos [484 25]}} hold ^{:go/pos {:lparen [484 39] :rparen [484 54]}} (conv ^{:go/pos {:name-pos [484 33]}} uint64 ^{:go/apos {2 [484 48]} :go/atext {2 "0xffff"} :go/pos {:op-pos [484 47]}} (bit-and ^{:go/pos {:dot [484 41] :name-pos [484 42]}} (.-check ^{:go/pos {:name-pos [484 40]}} s) 0xffff))))
+                ^{:go/apos {2 [485 12]} :go/pos {:dot [485 7] :lparen [485 11] :name-pos [485 8] :rparen [485 33]}} (.bad ^{:go/pos {:name-pos [485 6]}} s "header crc mismatch")
+                ^{:go/pos {:tok-pos [486 6]}} (break))
+
+              ^{:go/pos {:tok-pos [488 16]}} (set! (values ^{:go/pos {:name-pos [488 5]}} hold ^{:go/pos {:name-pos [488 11]}} bits) ^{:go/apos {1 [488 18] 2 [488 21]}} (values 0 0)))
+
+            ^{:go/apos {2 [490 14]} :go/pos {:tok-pos [490 12]}} (set! ^{:go/pos {:dot [490 5] :name-pos [490 6]}} (.-adler ^{:go/pos {:name-pos [490 4]}} s) 0)
+            ^{:go/apos {2 [491 14]} :go/pos {:tok-pos [491 12]}} (set! ^{:go/pos {:dot [491 5] :name-pos [491 6]}} (.-check ^{:go/pos {:name-pos [491 4]}} s) 0)
+            ^{:go/pos {:tok-pos [492 11]}} (set! ^{:go/pos {:dot [492 5] :name-pos [492 6]}} (.-mode ^{:go/pos {:name-pos [492 4]}} s) ^{:go/pos {:name-pos [492 13]}} zType))
+          ^{:go/pos {:case [493 3] :colon [493 15]}} (case [^{:go/pos {:name-pos [493 8]}} zDictID]
+            ^{:go/pos {:if [494 4] :lbrace [494 17] :rbrace [497 4]}} (when ^{:go/pos {:op-pos [494 7]}} (not ^{:go/apos {1 [494 13]} :go/pos {:lparen [494 12] :rparen [494 15]}} (^{:go/pos {:name-pos [494 8]}} need 32))
+              ^{:go/apos {2 [495 13]} :go/pos {:tok-pos [495 11]}} (set! ^{:go/pos {:name-pos [495 5]}} leave true)
+              ^{:go/pos {:tok-pos [496 5]}} (break))
+
+            (let [^{:go/pos {:name-pos [498 4] :tok-pos [498 6]}} v ^{:go/pos {:lparen [498 15] :rparen [498 20]}} (conv ^{:go/pos {:name-pos [498 9]}} uint32 ^{:go/pos {:name-pos [498 16]}} hold)]
+              ^{:go/pos {:tok-pos [499 12]}} (set! ^{:go/pos {:dot [499 5] :name-pos [499 6]}} (.-check ^{:go/pos {:name-pos [499 4]}} s) ^{:go/ops [[499 20] [499 36] [499 52]] :go/pos {:op-pos [499 52]}} (bit-or ^{:go/apos {2 [499 17]} :go/pos {:op-pos [499 15]}} (>> ^{:go/pos {:name-pos [499 14]}} v 24) ^{:go/apos {2 [499 29]} :go/atext {2 "0xff00"} :go/pos {:op-pos [499 28]}} (bit-and ^{:go/apos {2 [499 26]} :go/parens [[[499 22] [499 27]]] :go/pos {:op-pos [499 24]}} (>> ^{:go/pos {:name-pos [499 23]}} v 8) 0xff00) ^{:go/apos {2 [499 50]} :go/pos {:op-pos [499 48]}} (<< ^{:go/apos {2 [499 41]} :go/atext {2 "0xff00"} :go/parens [[[499 38] [499 47]]] :go/pos {:op-pos [499 40]}} (bit-and ^{:go/pos {:name-pos [499 39]}} v 0xff00) 8) ^{:go/apos {2 [499 57]} :go/pos {:op-pos [499 55]}} (<< ^{:go/pos {:name-pos [499 54]}} v 24)))
+              ^{:go/pos {:tok-pos [500 12]}} (set! ^{:go/pos {:dot [500 5] :name-pos [500 6]}} (.-adler ^{:go/pos {:name-pos [500 4]}} s) ^{:go/pos {:dot [500 15] :name-pos [500 16]}} (.-check ^{:go/pos {:name-pos [500 14]}} s))
+              ^{:go/pos {:tok-pos [501 15]}} (set! (values ^{:go/pos {:name-pos [501 4]}} hold ^{:go/pos {:name-pos [501 10]}} bits) ^{:go/apos {1 [501 17] 2 [501 20]}} (values 0 0))
+              ^{:go/pos {:tok-pos [502 11]}} (set! ^{:go/pos {:dot [502 5] :name-pos [502 6]}} (.-mode ^{:go/pos {:name-pos [502 4]}} s) ^{:go/pos {:name-pos [502 13]}} zDict)))
+          ^{:go/pos {:case [503 3] :colon [503 13]}} (case [^{:go/pos {:name-pos [503 8]}} zDict]
+            ^{:go/pos {:if [504 4] :lbrace [504 19] :rbrace [508 4]}} (when ^{:go/pos {:op-pos [504 7]}} (not ^{:go/pos {:dot [504 9] :name-pos [504 10]}} (.-havedict ^{:go/pos {:name-pos [504 8]}} s))
+              ^{:go/pos {:tok-pos [505 9]}} (set! ^{:go/pos {:name-pos [505 5]}} ret ^{:go/pos {:name-pos [505 11]}} zNeedDict)
+              ^{:go/apos {2 [506 13]} :go/pos {:tok-pos [506 11]}} (set! ^{:go/pos {:name-pos [506 5]}} leave true)
+              ^{:go/pos {:label [507 11] :tok-pos [507 5]}} (break :loop))
+
+            ^{:go/apos {2 [509 14]} :go/pos {:tok-pos [509 12]}} (set! ^{:go/pos {:dot [509 5] :name-pos [509 6]}} (.-check ^{:go/pos {:name-pos [509 4]}} s) 1)
+            ^{:go/apos {2 [510 14]} :go/pos {:tok-pos [510 12]}} (set! ^{:go/pos {:dot [510 5] :name-pos [510 6]}} (.-adler ^{:go/pos {:name-pos [510 4]}} s) 1)
+            ^{:go/pos {:tok-pos [511 11]}} (set! ^{:go/pos {:dot [511 5] :name-pos [511 6]}} (.-mode ^{:go/pos {:name-pos [511 4]}} s) ^{:go/pos {:name-pos [511 13]}} zType))
+          ^{:go/pos {:case [512 3] :colon [512 13]}} (case [^{:go/pos {:name-pos [512 8]}} zType]
+            ^{:go/pos {:if [513 4] :lbrace [513 43] :rbrace [516 4]}} (when ^{:go/pos {:op-pos [513 23]}} (or ^{:go/pos {:op-pos [513 13]}} (== ^{:go/pos {:name-pos [513 7]}} flush ^{:go/pos {:name-pos [513 16]}} zBlock) ^{:go/pos {:op-pos [513 32]}} (== ^{:go/pos {:name-pos [513 26]}} flush ^{:go/pos {:name-pos [513 35]}} zTrees_))
+              ^{:go/apos {2 [514 13]} :go/pos {:tok-pos [514 11]}} (set! ^{:go/pos {:name-pos [514 5]}} leave true)
+              ^{:go/pos {:tok-pos [515 5]}} (break))
+
+            ^{:go/pos {:tok-pos [517 11]}} (set! ^{:go/pos {:dot [517 5] :name-pos [517 6]}} (.-mode ^{:go/pos {:name-pos [517 4]}} s) ^{:go/pos {:name-pos [517 13]}} zTypeDo))
+          ^{:go/pos {:case [518 3] :colon [518 15]}} (case [^{:go/pos {:name-pos [518 8]}} zTypeDo]
+            ^{:go/pos {:if [519 4] :lbrace [519 14] :rbrace [524 4]}} (when ^{:go/pos {:dot [519 8] :name-pos [519 9]}} (.-last ^{:go/pos {:name-pos [519 7]}} s)
+              ^{:go/pos {:tok-pos [520 10]}} (set! ^{:go/pos {:name-pos [520 5]}} hold >> ^{:go/apos {2 [520 21]} :go/pos {:op-pos [520 19]}} (bit-and ^{:go/pos {:name-pos [520 14]}} bits 7))
+              ^{:go/pos {:tok-pos [521 10]}} (set! ^{:go/pos {:name-pos [521 5]}} bits - ^{:go/apos {2 [521 20]} :go/pos {:op-pos [521 18]}} (bit-and ^{:go/pos {:name-pos [521 13]}} bits 7))
+              ^{:go/pos {:tok-pos [522 12]}} (set! ^{:go/pos {:dot [522 6] :name-pos [522 7]}} (.-mode ^{:go/pos {:name-pos [522 5]}} s) ^{:go/pos {:name-pos [522 14]}} zCheck)
+              ^{:go/pos {:tok-pos [523 5]}} (break))
+
+            ^{:go/pos {:if [525 4] :lbrace [525 16] :rbrace [528 4]}} (when ^{:go/pos {:op-pos [525 7]}} (not ^{:go/apos {1 [525 13]} :go/pos {:lparen [525 12] :rparen [525 14]}} (^{:go/pos {:name-pos [525 8]}} need 3))
+              ^{:go/apos {2 [526 13]} :go/pos {:tok-pos [526 11]}} (set! ^{:go/pos {:name-pos [526 5]}} leave true)
+              ^{:go/pos {:tok-pos [527 5]}} (break))
+
+            ^{:go/pos {:tok-pos [529 11]}} (set! ^{:go/pos {:dot [529 5] :name-pos [529 6]}} (.-last ^{:go/pos {:name-pos [529 4]}} s) ^{:go/apos {2 [529 23]} :go/pos {:op-pos [529 20]}} (!= ^{:go/apos {2 [529 18]} :go/pos {:op-pos [529 17]}} (bit-and ^{:go/pos {:name-pos [529 13]}} hold 1) 0))
+            ^{:go/apos {3 [530 13]} :go/pos {:tok-pos [530 9]}} (set! ^{:go/pos {:name-pos [530 4]}} hold >> 1)
+            ^{:go/pos {:tok-pos [531 8]}} (dec! ^{:go/pos {:name-pos [531 4]}} bits)
+            ^{:go/pos {:lbrace [532 20] :rbrace [548 4] :switch [532 4]}} (switch ^{:go/apos {2 [532 18]} :go/pos {:op-pos [532 16]}} (bit-and ^{:go/pos {:name-pos [532 11]}} hold 3)
+              ^{:go/pos {:case [533 4] :colon [533 10]}} (case ^{:go/apos {0 [533 9]}} [0]
+                ^{:go/pos {:tok-pos [534 12]}} (set! ^{:go/pos {:dot [534 6] :name-pos [534 7]}} (.-mode ^{:go/pos {:name-pos [534 5]}} s) ^{:go/pos {:name-pos [534 14]}} zStored))
+              ^{:go/pos {:case [535 4] :colon [535 10]}} (case ^{:go/apos {0 [535 9]}} [1]
+                ^{:go/pos {:tok-pos [536 27]}} (set! (values ^{:go/pos {:dot [536 6] :name-pos [536 7]}} (.-lencode ^{:go/pos {:name-pos [536 5]}} s) ^{:go/pos {:dot [536 17] :name-pos [536 18]}} (.-distcode ^{:go/pos {:name-pos [536 16]}} s)) (values ^{:go/pos {:name-pos [536 29]}} zFixedL ^{:go/pos {:name-pos [536 38]}} zFixedD))
+                ^{:go/pos {:tok-pos [537 12]}} (set! ^{:go/pos {:dot [537 6] :name-pos [537 7]}} (.-mode ^{:go/pos {:name-pos [537 5]}} s) ^{:go/pos {:name-pos [537 14]}} zLen_)
+                ^{:go/pos {:if [538 5] :lbrace [538 25] :rbrace [543 5]}} (when ^{:go/pos {:op-pos [538 14]}} (== ^{:go/pos {:name-pos [538 8]}} flush ^{:go/pos {:name-pos [538 17]}} zTrees_)
+                  ^{:go/apos {3 [539 15]} :go/pos {:tok-pos [539 11]}} (set! ^{:go/pos {:name-pos [539 6]}} hold >> 2)
+                  ^{:go/apos {3 [540 14]} :go/pos {:tok-pos [540 11]}} (set! ^{:go/pos {:name-pos [540 6]}} bits - 2)
+                  ^{:go/apos {2 [541 14]} :go/pos {:tok-pos [541 12]}} (set! ^{:go/pos {:name-pos [541 6]}} leave true)
+                  ^{:go/pos {:tok-pos [542 6]}} (break)))
+
+              ^{:go/pos {:case [544 4] :colon [544 10]}} (case ^{:go/apos {0 [544 9]}} [2]
+                ^{:go/pos {:tok-pos [545 12]}} (set! ^{:go/pos {:dot [545 6] :name-pos [545 7]}} (.-mode ^{:go/pos {:name-pos [545 5]}} s) ^{:go/pos {:name-pos [545 14]}} zTable))
+              ^{:go/pos {:case [546 4] :colon [546 10]}} (case ^{:go/apos {0 [546 9]}} [3]
+                ^{:go/apos {2 [547 11]} :go/pos {:dot [547 6] :lparen [547 10] :name-pos [547 7] :rparen [547 31]}} (.bad ^{:go/pos {:name-pos [547 5]}} s "invalid block type")))
+
+            ^{:go/apos {3 [549 13]} :go/pos {:tok-pos [549 9]}} (set! ^{:go/pos {:name-pos [549 4]}} hold >> 2)
+            ^{:go/apos {3 [550 12]} :go/pos {:tok-pos [550 9]}} (set! ^{:go/pos {:name-pos [550 4]}} bits - 2))
+          ^{:go/pos {:case [551 3] :colon [551 15]}} (case [^{:go/pos {:name-pos [551 8]}} zStored]
+            ^{:go/pos {:tok-pos [552 9]}} (set! ^{:go/pos {:name-pos [552 4]}} hold >> ^{:go/apos {2 [552 20]} :go/pos {:op-pos [552 18]}} (bit-and ^{:go/pos {:name-pos [552 13]}} bits 7))
+            ^{:go/pos {:tok-pos [553 9]}} (set! ^{:go/pos {:name-pos [553 4]}} bits - ^{:go/apos {2 [553 19]} :go/pos {:op-pos [553 17]}} (bit-and ^{:go/pos {:name-pos [553 12]}} bits 7))
+            ^{:go/pos {:if [554 4] :lbrace [554 17] :rbrace [557 4]}} (when ^{:go/pos {:op-pos [554 7]}} (not ^{:go/apos {1 [554 13]} :go/pos {:lparen [554 12] :rparen [554 15]}} (^{:go/pos {:name-pos [554 8]}} need 32))
+              ^{:go/apos {2 [555 13]} :go/pos {:tok-pos [555 11]}} (set! ^{:go/pos {:name-pos [555 5]}} leave true)
+              ^{:go/pos {:tok-pos [556 5]}} (break))
+
+            ^{:go/pos {:if [558 4] :lbrace [558 40] :rbrace [561 4]}} (when ^{:go/pos {:op-pos [558 19]}} (!= ^{:go/apos {2 [558 12]} :go/atext {2 "0xffff"} :go/pos {:op-pos [558 11]}} (bit-and ^{:go/pos {:name-pos [558 7]}} hold 0xffff) ^{:go/apos {2 [558 33]} :go/atext {2 "0xffff"} :go/pos {:op-pos [558 32]}} (bit-xor ^{:go/apos {2 [558 29]} :go/parens [[[558 22] [558 31]]] :go/pos {:op-pos [558 27]}} (>> ^{:go/pos {:name-pos [558 23]}} hold 16) 0xffff))
+              ^{:go/apos {2 [559 11]} :go/pos {:dot [559 6] :lparen [559 10] :name-pos [559 7] :rparen [559 41]}} (.bad ^{:go/pos {:name-pos [559 5]}} s "invalid stored block lengths")
+              ^{:go/pos {:tok-pos [560 5]}} (break))
+
+            ^{:go/pos {:tok-pos [562 13]}} (set! ^{:go/pos {:dot [562 5] :name-pos [562 6]}} (.-length ^{:go/pos {:name-pos [562 4]}} s) ^{:go/pos {:lparen [562 19] :rparen [562 33]}} (conv ^{:go/pos {:name-pos [562 15]}} uint ^{:go/apos {2 [562 27]} :go/atext {2 "0xffff"} :go/pos {:op-pos [562 25]}} (bit-and ^{:go/pos {:name-pos [562 20]}} hold 0xffff)))
+            ^{:go/pos {:tok-pos [563 15]}} (set! (values ^{:go/pos {:name-pos [563 4]}} hold ^{:go/pos {:name-pos [563 10]}} bits) ^{:go/apos {1 [563 17] 2 [563 20]}} (values 0 0))
+            ^{:go/pos {:tok-pos [564 11]}} (set! ^{:go/pos {:dot [564 5] :name-pos [564 6]}} (.-mode ^{:go/pos {:name-pos [564 4]}} s) ^{:go/pos {:name-pos [564 13]}} zCopy_)
+            ^{:go/pos {:if [565 4] :lbrace [565 24] :rbrace [567 4]}} (when ^{:go/pos {:op-pos [565 13]}} (== ^{:go/pos {:name-pos [565 7]}} flush ^{:go/pos {:name-pos [565 16]}} zTrees_)
+              ^{:go/apos {2 [566 13]} :go/pos {:tok-pos [566 11]}} (set! ^{:go/pos {:name-pos [566 5]}} leave true)))
+
+          ^{:go/pos {:case [568 3] :colon [568 14]}} (case [^{:go/pos {:name-pos [568 8]}} zCopy_]
+            ^{:go/pos {:tok-pos [569 11]}} (set! ^{:go/pos {:dot [569 5] :name-pos [569 6]}} (.-mode ^{:go/pos {:name-pos [569 4]}} s) ^{:go/pos {:name-pos [569 13]}} zCopy))
+          ^{:go/pos {:case [570 3] :colon [570 13]}} (case [^{:go/pos {:name-pos [570 8]}} zCopy]
+            (let [^{:go/pos {:name-pos [571 4] :tok-pos [571 6]}} n ^{:go/pos {:dot [571 10] :name-pos [571 11]}} (.-length ^{:go/pos {:name-pos [571 9]}} s)]
+              ^{:go/pos {:if [572 4] :lbrace [572 14] :rbrace [588 4]}} (when ^{:go/apos {2 [572 12]} :go/pos {:op-pos [572 9]}} (!= ^{:go/pos {:name-pos [572 7]}} n 0)
+                ^{:go/pos {:if [573 5] :lbrace [573 26] :rbrace [575 5]}} (when ^{:go/pos {:op-pos [573 10]}} (> ^{:go/pos {:name-pos [573 8]}} n ^{:go/pos {:lparen [573 16] :rparen [573 24]}} (conv ^{:go/pos {:name-pos [573 12]}} uint ^{:go/pos {:lparen [573 20] :rparen [573 23]}} (^{:go/pos {:name-pos [573 17]}} len ^{:go/pos {:name-pos [573 21]}} in)))
+                  ^{:go/pos {:tok-pos [574 8]}} (set! ^{:go/pos {:name-pos [574 6]}} n ^{:go/pos {:lparen [574 14] :rparen [574 22]}} (conv ^{:go/pos {:name-pos [574 10]}} uint ^{:go/pos {:lparen [574 18] :rparen [574 21]}} (^{:go/pos {:name-pos [574 15]}} len ^{:go/pos {:name-pos [574 19]}} in))))
+
+                ^{:go/pos {:if [576 5] :lbrace [576 34] :rbrace [578 5]}} (when ^{:go/pos {:op-pos [576 10]}} (> ^{:go/pos {:name-pos [576 8]}} n ^{:go/pos {:lparen [576 16] :rparen [576 32]}} (conv ^{:go/pos {:name-pos [576 12]}} uint ^{:go/pos {:op-pos [576 25]}} (- ^{:go/pos {:lparen [576 20] :rparen [576 24]}} (^{:go/pos {:name-pos [576 17]}} len ^{:go/pos {:name-pos [576 21]}} out) ^{:go/pos {:name-pos [576 26]}} outPos)))
+                  ^{:go/pos {:tok-pos [577 8]}} (set! ^{:go/pos {:name-pos [577 6]}} n ^{:go/pos {:lparen [577 14] :rparen [577 32]}} (conv ^{:go/pos {:name-pos [577 10]}} uint ^{:go/pos {:op-pos [577 24]}} (- ^{:go/pos {:lparen [577 18] :rparen [577 22]}} (^{:go/pos {:name-pos [577 15]}} len ^{:go/pos {:name-pos [577 19]}} out) ^{:go/pos {:name-pos [577 26]}} outPos))))
+
+                ^{:go/pos {:if [579 5] :lbrace [579 15] :rbrace [582 5]}} (when ^{:go/apos {2 [579 13]} :go/pos {:op-pos [579 10]}} (== ^{:go/pos {:name-pos [579 8]}} n 0)
+                  ^{:go/apos {2 [580 14]} :go/pos {:tok-pos [580 12]}} (set! ^{:go/pos {:name-pos [580 6]}} leave true)
+                  ^{:go/pos {:tok-pos [581 6]}} (break))
+
+                ^{:go/pos {:lparen [583 9] :rparen [583 30]}} (^{:go/pos {:name-pos [583 5]}} copy ^{:go/pos {:lbrack [583 13] :rbrack [583 21]}} (subslice ^{:go/pos {:name-pos [583 10]}} out ^{:go/pos {:name-pos [583 14]}} outPos) ^{:go/pos {:lbrack [583 26] :rbrack [583 29]}} (subslice ^{:go/pos {:name-pos [583 24]}} in _ ^{:go/pos {:name-pos [583 28]}} n))
+                ^{:go/pos {:tok-pos [584 8]}} (set! ^{:go/pos {:name-pos [584 5]}} in ^{:go/pos {:lbrack [584 12] :rbrack [584 15]}} (subslice ^{:go/pos {:name-pos [584 10]}} in ^{:go/pos {:name-pos [584 13]}} n))
+                ^{:go/pos {:tok-pos [585 12]}} (set! ^{:go/pos {:name-pos [585 5]}} outPos + ^{:go/pos {:lparen [585 18] :rparen [585 20]}} (conv ^{:go/pos {:name-pos [585 15]}} int ^{:go/pos {:name-pos [585 19]}} n))
+                ^{:go/pos {:tok-pos [586 14]}} (set! ^{:go/pos {:dot [586 6] :name-pos [586 7]}} (.-length ^{:go/pos {:name-pos [586 5]}} s) - ^{:go/pos {:name-pos [586 17]}} n)
+                ^{:go/pos {:tok-pos [587 5]}} (break))
+
+              ^{:go/pos {:tok-pos [589 11]}} (set! ^{:go/pos {:dot [589 5] :name-pos [589 6]}} (.-mode ^{:go/pos {:name-pos [589 4]}} s) ^{:go/pos {:name-pos [589 13]}} zType)))
+          ^{:go/pos {:case [590 3] :colon [590 14]}} (case [^{:go/pos {:name-pos [590 8]}} zTable]
+            ^{:go/pos {:if [591 4] :lbrace [591 17] :rbrace [594 4]}} (when ^{:go/pos {:op-pos [591 7]}} (not ^{:go/apos {1 [591 13]} :go/pos {:lparen [591 12] :rparen [591 15]}} (^{:go/pos {:name-pos [591 8]}} need 14))
+              ^{:go/apos {2 [592 13]} :go/pos {:tok-pos [592 11]}} (set! ^{:go/pos {:name-pos [592 5]}} leave true)
+              ^{:go/pos {:tok-pos [593 5]}} (break))
+
+            ^{:go/pos {:tok-pos [595 11]}} (set! ^{:go/pos {:dot [595 5] :name-pos [595 6]}} (.-nlen ^{:go/pos {:name-pos [595 4]}} s) ^{:go/apos {2 [595 31]} :go/pos {:op-pos [595 29]}} (+ ^{:go/pos {:lparen [595 17] :rparen [595 27]}} (conv ^{:go/pos {:name-pos [595 13]}} uint ^{:go/apos {2 [595 23]} :go/atext {2 "0x1f"} :go/pos {:op-pos [595 22]}} (bit-and ^{:go/pos {:name-pos [595 18]}} hold 0x1f)) 257))
+            ^{:go/apos {3 [596 13]} :go/pos {:tok-pos [596 9]}} (set! ^{:go/pos {:name-pos [596 4]}} hold >> 5)
+            ^{:go/pos {:tok-pos [597 12]}} (set! ^{:go/pos {:dot [597 5] :name-pos [597 6]}} (.-ndist ^{:go/pos {:name-pos [597 4]}} s) ^{:go/apos {2 [597 32]} :go/pos {:op-pos [597 30]}} (+ ^{:go/pos {:lparen [597 18] :rparen [597 28]}} (conv ^{:go/pos {:name-pos [597 14]}} uint ^{:go/apos {2 [597 24]} :go/atext {2 "0x1f"} :go/pos {:op-pos [597 23]}} (bit-and ^{:go/pos {:name-pos [597 19]}} hold 0x1f)) 1))
+            ^{:go/apos {3 [598 13]} :go/pos {:tok-pos [598 9]}} (set! ^{:go/pos {:name-pos [598 4]}} hold >> 5)
+            ^{:go/pos {:tok-pos [599 12]}} (set! ^{:go/pos {:dot [599 5] :name-pos [599 6]}} (.-ncode ^{:go/pos {:name-pos [599 4]}} s) ^{:go/apos {2 [599 31]} :go/pos {:op-pos [599 29]}} (+ ^{:go/pos {:lparen [599 18] :rparen [599 27]}} (conv ^{:go/pos {:name-pos [599 14]}} uint ^{:go/apos {2 [599 24]} :go/atext {2 "0xf"} :go/pos {:op-pos [599 23]}} (bit-and ^{:go/pos {:name-pos [599 19]}} hold 0xf)) 4))
+            ^{:go/apos {3 [600 13]} :go/pos {:tok-pos [600 9]}} (set! ^{:go/pos {:name-pos [600 4]}} hold >> 4)
+            ^{:go/apos {3 [601 12]} :go/pos {:tok-pos [601 9]}} (set! ^{:go/pos {:name-pos [601 4]}} bits - 14)
+            ^{:go/pos {:if [602 4] :lbrace [602 36] :rbrace [605 4]}} (when ^{:go/pos {:op-pos [602 20]}} (or ^{:go/apos {2 [602 16]} :go/pos {:op-pos [602 14]}} (> ^{:go/pos {:dot [602 8] :name-pos [602 9]}} (.-nlen ^{:go/pos {:name-pos [602 7]}} s) 286) ^{:go/apos {2 [602 33]} :go/pos {:op-pos [602 31]}} (> ^{:go/pos {:dot [602 24] :name-pos [602 25]}} (.-ndist ^{:go/pos {:name-pos [602 23]}} s) 30))
+              ^{:go/apos {2 [603 11]} :go/pos {:dot [603 6] :lparen [603 10] :name-pos [603 7] :rparen [603 48]}} (.bad ^{:go/pos {:name-pos [603 5]}} s "too many length or distance symbols")
+              ^{:go/pos {:tok-pos [604 5]}} (break))
+
+            ^{:go/apos {2 [606 13]} :go/pos {:tok-pos [606 11]}} (set! ^{:go/pos {:dot [606 5] :name-pos [606 6]}} (.-have ^{:go/pos {:name-pos [606 4]}} s) 0)
+            ^{:go/pos {:tok-pos [607 11]}} (set! ^{:go/pos {:dot [607 5] :name-pos [607 6]}} (.-mode ^{:go/pos {:name-pos [607 4]}} s) ^{:go/pos {:name-pos [607 13]}} zLenLens))
+          ^{:go/pos {:case [608 3] :colon [608 16]}} (case [^{:go/pos {:name-pos [608 8]}} zLenLens]
+            ^{:go/pos {:for [609 4] :lbrace [609 25] :rbrace [618 4]}} (while ^{:go/pos {:op-pos [609 15]}} (< ^{:go/pos {:dot [609 9] :name-pos [609 10]}} (.-have ^{:go/pos {:name-pos [609 8]}} s) ^{:go/pos {:dot [609 18] :name-pos [609 19]}} (.-ncode ^{:go/pos {:name-pos [609 17]}} s))
+              ^{:go/pos {:if [610 5] :lbrace [610 17] :rbrace [613 5]}} (when ^{:go/pos {:op-pos [610 8]}} (not ^{:go/apos {1 [610 14]} :go/pos {:lparen [610 13] :rparen [610 15]}} (^{:go/pos {:name-pos [610 9]}} need 3))
+                ^{:go/apos {2 [611 14]} :go/pos {:tok-pos [611 12]}} (set! ^{:go/pos {:name-pos [611 6]}} leave true)
+                ^{:go/pos {:tok-pos [612 6]}} (break))
+
+              ^{:go/pos {:lbrack [614 11] :rbrack [614 28] :tok-pos [614 30]}} (aset ^{:go/pos {:dot [614 6] :name-pos [614 7]}} (.-lens ^{:go/pos {:name-pos [614 5]}} s) ^{:go/pos {:lbrack [614 20] :rbrack [614 27]}} (aget ^{:go/pos {:name-pos [614 12]}} zCLOrder ^{:go/pos {:dot [614 22] :name-pos [614 23]}} (.-have ^{:go/pos {:name-pos [614 21]}} s)) ^{:go/pos {:lparen [614 38] :rparen [614 47]}} (conv ^{:go/pos {:name-pos [614 32]}} uint16 ^{:go/apos {2 [614 46]} :go/pos {:op-pos [614 44]}} (bit-and ^{:go/pos {:name-pos [614 39]}} hold 7)))
+              ^{:go/pos {:tok-pos [615 11]}} (inc! ^{:go/pos {:dot [615 6] :name-pos [615 7]}} (.-have ^{:go/pos {:name-pos [615 5]}} s))
+              ^{:go/apos {3 [616 14]} :go/pos {:tok-pos [616 10]}} (set! ^{:go/pos {:name-pos [616 5]}} hold >> 3)
+              ^{:go/apos {3 [617 13]} :go/pos {:tok-pos [617 10]}} (set! ^{:go/pos {:name-pos [617 5]}} bits - 3))
+
+            ^{:go/pos {:if [619 4] :lbrace [619 13] :rbrace [621 4]}} (when ^{:go/pos {:name-pos [619 7]}} leave
+              ^{:go/pos {:tok-pos [620 5]}} (break))
+
+            ^{:go/pos {:for [622 4] :lbrace [622 20] :rbrace [625 4]}} (while ^{:go/apos {2 [622 17]} :go/pos {:op-pos [622 15]}} (< ^{:go/pos {:dot [622 9] :name-pos [622 10]}} (.-have ^{:go/pos {:name-pos [622 8]}} s) 19)
+              ^{:go/apos {3 [623 32]} :go/pos {:lbrack [623 11] :rbrack [623 28] :tok-pos [623 30]}} (aset ^{:go/pos {:dot [623 6] :name-pos [623 7]}} (.-lens ^{:go/pos {:name-pos [623 5]}} s) ^{:go/pos {:lbrack [623 20] :rbrack [623 27]}} (aget ^{:go/pos {:name-pos [623 12]}} zCLOrder ^{:go/pos {:dot [623 22] :name-pos [623 23]}} (.-have ^{:go/pos {:name-pos [623 21]}} s)) 0)
+              ^{:go/pos {:tok-pos [624 11]}} (inc! ^{:go/pos {:dot [624 6] :name-pos [624 7]}} (.-have ^{:go/pos {:name-pos [624 5]}} s)))
+
+            (let [^{:go/pos {:tok-pos [626 10]}} (values ^{:go/pos {:name-pos [626 4]}} h ^{:go/pos {:name-pos [626 7]}} ok) ^{:go/apos {2 [626 37] 3 [626 41]} :go/pos {:lparen [626 23] :rparen [626 45]}} (^{:go/pos {:name-pos [626 13]}} zBuildHuff ^{:go/apos {3 [626 32]} :go/pos {:lbrack [626 30] :rbrack [626 34]}} (subslice ^{:go/pos {:dot [626 25] :name-pos [626 26]}} (.-lens ^{:go/pos {:name-pos [626 24]}} s) _ 19) 19 true)]
+              ^{:go/pos {:if [627 4] :lbrace [627 11] :rbrace [630 4]}} (when ^{:go/pos {:op-pos [627 7]}} (not ^{:go/pos {:name-pos [627 8]}} ok)
+                ^{:go/apos {2 [628 11]} :go/pos {:dot [628 6] :lparen [628 10] :name-pos [628 7] :rparen [628 37]}} (.bad ^{:go/pos {:name-pos [628 5]}} s "invalid code lengths set")
+                ^{:go/pos {:tok-pos [629 5]}} (break))
+
+              ^{:go/pos {:tok-pos [631 14]}} (set! ^{:go/pos {:dot [631 5] :name-pos [631 6]}} (.-lencode ^{:go/pos {:name-pos [631 4]}} s) ^{:go/pos {:name-pos [631 16]}} h)
+              ^{:go/apos {2 [632 13]} :go/pos {:tok-pos [632 11]}} (set! ^{:go/pos {:dot [632 5] :name-pos [632 6]}} (.-have ^{:go/pos {:name-pos [632 4]}} s) 0)
+              ^{:go/pos {:tok-pos [633 11]}} (set! ^{:go/pos {:dot [633 5] :name-pos [633 6]}} (.-mode ^{:go/pos {:name-pos [633 4]}} s) ^{:go/pos {:name-pos [633 13]}} zCodeLens)))
+          ^{:go/pos {:case [634 3] :colon [634 17]}} (case [^{:go/pos {:name-pos [634 8]}} zCodeLens]
+            ^{:go/pos {:for [635 4] :lbrace [635 32] :rbrace [706 4]}} (while ^{:go/pos {:op-pos [635 15]}} (< ^{:go/pos {:dot [635 9] :name-pos [635 10]}} (.-have ^{:go/pos {:name-pos [635 8]}} s) ^{:go/pos {:op-pos [635 23]}} (+ ^{:go/pos {:dot [635 18] :name-pos [635 19]}} (.-nlen ^{:go/pos {:name-pos [635 17]}} s) ^{:go/pos {:dot [635 25] :name-pos [635 26]}} (.-ndist ^{:go/pos {:name-pos [635 24]}} s)))
+              ;; peek an entry
+              (let [^{:tag ^{:go/pos {:name-pos [637 11]}} uint32 :go/pos {:doc [636 5] :name-pos [637 9] :tok-pos [637 5]}} e (zero ^{:go/pos {:name-pos [637 11]}} uint32)]
+                ^{:go/pos {:for [638 5] :lbrace [638 9] :rbrace [650 5]}} (while true
+                  ^{:go/pos {:tok-pos [639 8]}} (set! ^{:go/pos {:name-pos [639 6]}} e ^{:go/pos {:lbrack [639 25] :rbrack [639 52]}} (aget ^{:go/pos {:dot [639 19] :name-pos [639 20]}} (.-table ^{:go/pos {:dot [639 11] :name-pos [639 12]}} (.-lencode ^{:go/pos {:name-pos [639 10]}} s)) ^{:go/pos {:op-pos [639 30]}} (bit-and ^{:go/pos {:name-pos [639 26]}} hold ^{:go/apos {2 [639 50]} :go/parens [[[639 31] [639 51]]] :go/pos {:op-pos [639 49]}} (- ^{:tag uint64 :go/apos {1 [639 32]} :go/pos {:op-pos [639 33]}} (<< 1 ^{:go/pos {:dot [639 44] :name-pos [639 45]}} (.-bits ^{:go/pos {:dot [639 36] :name-pos [639 37]}} (.-lencode ^{:go/pos {:name-pos [639 35]}} s))) 1))))
+                  ^{:go/pos {:if [640 6] :lbrace [640 30] :rbrace [642 6]}} (when ^{:go/pos {:op-pos [640 22]}} (<= ^{:go/pos {:lparen [640 13] :rparen [640 20]}} (conv ^{:go/pos {:name-pos [640 9]}} uint ^{:go/apos {2 [640 16]} :go/atext {2 "0xff"} :go/pos {:op-pos [640 15]}} (bit-and ^{:go/pos {:name-pos [640 14]}} e 0xff)) ^{:go/pos {:name-pos [640 25]}} bits)
+                    ^{:go/pos {:tok-pos [641 7]}} (break))
+
+                  ^{:go/pos {:if [643 6] :lbrace [643 22] :rbrace [646 6]}} (when ^{:go/apos {2 [643 20]} :go/pos {:op-pos [643 17]}} (== ^{:go/pos {:lparen [643 12] :rparen [643 15]}} (^{:go/pos {:name-pos [643 9]}} len ^{:go/pos {:name-pos [643 13]}} in) 0)
+                    ^{:go/apos {2 [644 15]} :go/pos {:tok-pos [644 13]}} (set! ^{:go/pos {:name-pos [644 7]}} leave true)
+                    ^{:go/pos {:tok-pos [645 7]}} (break))
+
+                  ^{:go/pos {:tok-pos [647 11]}} (set! ^{:go/pos {:name-pos [647 6]}} hold + ^{:go/pos {:op-pos [647 28]}} (<< ^{:go/pos {:lparen [647 20] :rparen [647 26]}} (conv ^{:go/pos {:name-pos [647 14]}} uint64 ^{:go/apos {2 [647 24]} :go/pos {:lbrack [647 23] :rbrack [647 25]}} (aget ^{:go/pos {:name-pos [647 21]}} in 0)) ^{:go/pos {:name-pos [647 31]}} bits))
+                  ^{:go/pos {:tok-pos [648 9]}} (set! ^{:go/pos {:name-pos [648 6]}} in ^{:go/apos {2 [648 14]} :go/pos {:lbrack [648 13] :rbrack [648 16]}} (subslice ^{:go/pos {:name-pos [648 11]}} in 1))
+                  ^{:go/apos {3 [649 14]} :go/pos {:tok-pos [649 11]}} (set! ^{:go/pos {:name-pos [649 6]}} bits + 8))
+
+                ^{:go/pos {:if [651 5] :lbrace [651 14] :rbrace [653 5]}} (when ^{:go/pos {:name-pos [651 8]}} leave
+                  ^{:go/pos {:tok-pos [652 6]}} (break))
+
+                (let [^{:go/pos {:name-pos [654 5] :tok-pos [654 9]}} sym ^{:go/pos {:lparen [654 16] :rparen [654 23]}} (conv ^{:go/pos {:name-pos [654 12]}} uint ^{:go/apos {2 [654 22]} :go/pos {:op-pos [654 19]}} (>> ^{:go/pos {:name-pos [654 17]}} e 8))
+                    ^{:go/pos {:name-pos [655 5] :tok-pos [655 8]}} el ^{:go/pos {:lparen [655 15] :rparen [655 24]}} (conv ^{:go/pos {:name-pos [655 11]}} uint ^{:go/apos {2 [655 20]} :go/atext {2 "0xff"} :go/pos {:op-pos [655 18]}} (bit-and ^{:go/pos {:name-pos [655 16]}} e 0xff))]
+                  ^{:go/pos {:else-lbrace [661 12] :else-rbrace [705 5] :if [656 5] :lbrace [656 17] :rbrace [661 5]}} (if ^{:go/apos {2 [656 14]} :go/pos {:op-pos [656 12]}} (< ^{:go/pos {:name-pos [656 8]}} sym 16) ^{:go/pos {:lbrace [656 17] :rbrace [661 5]}} (do
+                      ^{:go/pos {:tok-pos [657 11]}} (set! ^{:go/pos {:name-pos [657 6]}} hold >> ^{:go/pos {:name-pos [657 15]}} el)
+                      ^{:go/pos {:tok-pos [658 11]}} (set! ^{:go/pos {:name-pos [658 6]}} bits - ^{:go/pos {:name-pos [658 14]}} el)
+                      ^{:go/pos {:lbrack [659 12] :rbrack [659 19] :tok-pos [659 21]}} (aset ^{:go/pos {:dot [659 7] :name-pos [659 8]}} (.-lens ^{:go/pos {:name-pos [659 6]}} s) ^{:go/pos {:dot [659 14] :name-pos [659 15]}} (.-have ^{:go/pos {:name-pos [659 13]}} s) ^{:go/pos {:lparen [659 29] :rparen [659 33]}} (conv ^{:go/pos {:name-pos [659 23]}} uint16 ^{:go/pos {:name-pos [659 30]}} sym))
+                      ^{:go/pos {:tok-pos [660 12]}} (inc! ^{:go/pos {:dot [660 7] :name-pos [660 8]}} (.-have ^{:go/pos {:name-pos [660 6]}} s)))
+
+                    (let [^{:tag ^{:go/pos {:name-pos [662 12]}} uint16 :go/pos {:name-pos [662 10] :tok-pos [662 6]}} l (zero ^{:go/pos {:name-pos [662 12]}} uint16)
+                        ^{:tag ^{:go/pos {:name-pos [663 13]}} uint :go/pos {:name-pos [663 10] :tok-pos [663 6]}} cp (zero ^{:go/pos {:name-pos [663 13]}} uint)
+                        ^{:tag ^{:go/pos {:name-pos [664 13]}} uint :go/pos {:name-pos [664 10] :tok-pos [664 6]}} xb (zero ^{:go/pos {:name-pos [664 13]}} uint)]
+                      ^{:go/pos {:lbrace [665 17] :rbrace [672 6] :switch [665 6]}} (switch ^{:go/pos {:name-pos [665 13]}} sym
+                        ^{:go/pos {:case [666 6] :colon [666 13]}} (case ^{:go/apos {0 [666 11]}} [16]
+                          ^{:go/apos {2 [667 12]} :go/pos {:tok-pos [667 10]}} (set! ^{:go/pos {:name-pos [667 7]}} xb 2))
+                        ^{:go/pos {:case [668 6] :colon [668 13]}} (case ^{:go/apos {0 [668 11]}} [17]
+                          ^{:go/apos {2 [669 12]} :go/pos {:tok-pos [669 10]}} (set! ^{:go/pos {:name-pos [669 7]}} xb 3))
+                        ^{:go/pos {:case [670 6] :colon [670 13]}} (default
+                          ^{:go/apos {2 [671 12]} :go/pos {:tok-pos [671 10]}} (set! ^{:go/pos {:name-pos [671 7]}} xb 7)))
+
+                      ^{:go/pos {:if [673 6] :lbrace [673 24] :rbrace [676 6]}} (when ^{:go/pos {:op-pos [673 9]}} (not ^{:go/pos {:lparen [673 14] :rparen [673 22]}} (^{:go/pos {:name-pos [673 10]}} need ^{:go/pos {:op-pos [673 18]}} (+ ^{:go/pos {:name-pos [673 15]}} el ^{:go/pos {:name-pos [673 20]}} xb)))
+                        ^{:go/apos {2 [674 15]} :go/pos {:tok-pos [674 13]}} (set! ^{:go/pos {:name-pos [674 7]}} leave true)
+                        ^{:go/pos {:tok-pos [675 7]}} (break))
+
+                      ^{:go/pos {:tok-pos [677 11]}} (set! ^{:go/pos {:name-pos [677 6]}} hold >> ^{:go/pos {:name-pos [677 15]}} el)
+                      ^{:go/pos {:tok-pos [678 11]}} (set! ^{:go/pos {:name-pos [678 6]}} bits - ^{:go/pos {:name-pos [678 14]}} el)
+                      ^{:go/pos {:lbrace [679 17] :rbrace [691 6] :switch [679 6]}} (switch ^{:go/pos {:name-pos [679 13]}} sym
+                        ^{:go/pos {:case [680 6] :colon [680 13]}} (case ^{:go/apos {0 [680 11]}} [16]
+                          ^{:go/pos {:else-lbrace [683 14] :else-rbrace [686 7] :if [681 7] :lbrace [681 22] :rbrace [683 7]}} (if ^{:go/apos {2 [681 20]} :go/pos {:op-pos [681 17]}} (== ^{:go/pos {:dot [681 11] :name-pos [681 12]}} (.-have ^{:go/pos {:name-pos [681 10]}} s) 0)
+                            ^{:go/apos {2 [682 14]} :go/pos {:dot [682 9] :lparen [682 13] :name-pos [682 10] :rparen [682 41]}} (.bad ^{:go/pos {:name-pos [682 8]}} s "invalid bit length repeat")
+                            ^{:go/pos {:lbrace [683 14] :rbrace [686 7]}} (do
+                              ^{:go/pos {:tok-pos [684 10]}} (set! ^{:go/pos {:name-pos [684 8]}} l ^{:go/pos {:lbrack [684 18] :rbrack [684 27]}} (aget ^{:go/pos {:dot [684 13] :name-pos [684 14]}} (.-lens ^{:go/pos {:name-pos [684 12]}} s) ^{:go/apos {2 [684 26]} :go/pos {:op-pos [684 25]}} (- ^{:go/pos {:dot [684 20] :name-pos [684 21]}} (.-have ^{:go/pos {:name-pos [684 19]}} s) 1)))
+                              ^{:go/pos {:tok-pos [685 11]}} (set! ^{:go/pos {:name-pos [685 8]}} cp ^{:go/apos {1 [685 13]} :go/pos {:op-pos [685 15]}} (+ 3 ^{:go/pos {:lparen [685 21] :rparen [685 28]}} (conv ^{:go/pos {:name-pos [685 17]}} uint ^{:go/apos {2 [685 27]} :go/pos {:op-pos [685 26]}} (bit-and ^{:go/pos {:name-pos [685 22]}} hold 3)))))))
+
+                        ^{:go/pos {:case [687 6] :colon [687 13]}} (case ^{:go/apos {0 [687 11]}} [17]
+                          ^{:go/pos {:tok-pos [688 10]}} (set! ^{:go/pos {:name-pos [688 7]}} cp ^{:go/apos {1 [688 12]} :go/pos {:op-pos [688 14]}} (+ 3 ^{:go/pos {:lparen [688 20] :rparen [688 27]}} (conv ^{:go/pos {:name-pos [688 16]}} uint ^{:go/apos {2 [688 26]} :go/pos {:op-pos [688 25]}} (bit-and ^{:go/pos {:name-pos [688 21]}} hold 7)))))
+                        ^{:go/pos {:case [689 6] :colon [689 13]}} (default
+                          ^{:go/pos {:tok-pos [690 10]}} (set! ^{:go/pos {:name-pos [690 7]}} cp ^{:go/apos {1 [690 12]} :go/pos {:op-pos [690 15]}} (+ 11 ^{:go/pos {:lparen [690 21] :rparen [690 31]}} (conv ^{:go/pos {:name-pos [690 17]}} uint ^{:go/apos {2 [690 27]} :go/atext {2 "0x7f"} :go/pos {:op-pos [690 26]}} (bit-and ^{:go/pos {:name-pos [690 22]}} hold 0x7f))))))
+
+                      ^{:go/pos {:tok-pos [692 11]}} (set! ^{:go/pos {:name-pos [692 6]}} hold >> ^{:go/pos {:name-pos [692 15]}} xb)
+                      ^{:go/pos {:tok-pos [693 11]}} (set! ^{:go/pos {:name-pos [693 6]}} bits - ^{:go/pos {:name-pos [693 14]}} xb)
+                      ^{:go/pos {:if [694 6] :lbrace [694 24] :rbrace [696 6]}} (when ^{:go/pos {:op-pos [694 16]}} (== ^{:go/pos {:dot [694 10] :name-pos [694 11]}} (.-mode ^{:go/pos {:name-pos [694 9]}} s) ^{:go/pos {:name-pos [694 19]}} zBad)
+                        ^{:go/pos {:tok-pos [695 7]}} (break))
+
+                      ^{:go/pos {:if [697 6] :lbrace [697 36] :rbrace [700 6]}} (when ^{:go/pos {:op-pos [697 19]}} (> ^{:go/pos {:op-pos [697 15]}} (+ ^{:go/pos {:dot [697 10] :name-pos [697 11]}} (.-have ^{:go/pos {:name-pos [697 9]}} s) ^{:go/pos {:name-pos [697 16]}} cp) ^{:go/pos {:op-pos [697 27]}} (+ ^{:go/pos {:dot [697 22] :name-pos [697 23]}} (.-nlen ^{:go/pos {:name-pos [697 21]}} s) ^{:go/pos {:dot [697 29] :name-pos [697 30]}} (.-ndist ^{:go/pos {:name-pos [697 28]}} s)))
+                        ^{:go/apos {2 [698 13]} :go/pos {:dot [698 8] :lparen [698 12] :name-pos [698 9] :rparen [698 40]}} (.bad ^{:go/pos {:name-pos [698 7]}} s "invalid bit length repeat")
+                        ^{:go/pos {:tok-pos [699 7]}} (break))
+
+                      ^{:go/pos {:for [701 6] :lbrace [701 25] :rbrace [704 6]}} (for [] ^{:go/apos {2 [701 17]} :go/pos {:op-pos [701 15]}} (> ^{:go/pos {:name-pos [701 12]}} cp 0) ^{:go/pos {:tok-pos [701 22]}} (dec! ^{:go/pos {:name-pos [701 20]}} cp)
+                        ^{:go/pos {:lbrack [702 13] :rbrack [702 20] :tok-pos [702 22]}} (aset ^{:go/pos {:dot [702 8] :name-pos [702 9]}} (.-lens ^{:go/pos {:name-pos [702 7]}} s) ^{:go/pos {:dot [702 15] :name-pos [702 16]}} (.-have ^{:go/pos {:name-pos [702 14]}} s) ^{:go/pos {:name-pos [702 24]}} l)
+                        ^{:go/pos {:tok-pos [703 13]}} (inc! ^{:go/pos {:dot [703 8] :name-pos [703 9]}} (.-have ^{:go/pos {:name-pos [703 7]}} s))))))))
+
+
+
+            ^{:go/pos {:if [707 4] :lbrace [707 31] :rbrace [709 4]}} (when ^{:go/pos {:op-pos [707 13]}} (or ^{:go/pos {:name-pos [707 7]}} leave ^{:go/pos {:op-pos [707 23]}} (== ^{:go/pos {:dot [707 17] :name-pos [707 18]}} (.-mode ^{:go/pos {:name-pos [707 16]}} s) ^{:go/pos {:name-pos [707 26]}} zBad))
+              ^{:go/pos {:tok-pos [708 5]}} (break))
+
+            ^{:go/pos {:if [710 4] :lbrace [710 24] :rbrace [713 4]}} (when ^{:go/apos {2 [710 22]} :go/pos {:op-pos [710 19]}} (== ^{:go/apos {2 [710 14]} :go/pos {:lbrack [710 13] :rbrack [710 17]}} (aget ^{:go/pos {:dot [710 8] :name-pos [710 9]}} (.-lens ^{:go/pos {:name-pos [710 7]}} s) 256) 0)
+              ^{:go/apos {2 [711 11]} :go/pos {:dot [711 6] :lparen [711 10] :name-pos [711 7] :rparen [711 49]}} (.bad ^{:go/pos {:name-pos [711 5]}} s "invalid code -- missing end-of-block")
+              ^{:go/pos {:tok-pos [712 5]}} (break))
+
+            (let [^{:go/pos {:tok-pos [714 11]}} (values ^{:go/pos {:name-pos [714 4]}} lh ^{:go/pos {:name-pos [714 8]}} ok) ^{:go/apos {3 [714 55]} :go/pos {:lparen [714 24] :rparen [714 60]}} (^{:go/pos {:name-pos [714 14]}} zBuildHuff ^{:go/pos {:lbrack [714 31] :rbrack [714 39]}} (subslice ^{:go/pos {:dot [714 26] :name-pos [714 27]}} (.-lens ^{:go/pos {:name-pos [714 25]}} s) _ ^{:go/pos {:dot [714 34] :name-pos [714 35]}} (.-nlen ^{:go/pos {:name-pos [714 33]}} s)) ^{:go/pos {:lparen [714 45] :rparen [714 52]}} (conv ^{:go/pos {:name-pos [714 42]}} int ^{:go/pos {:dot [714 47] :name-pos [714 48]}} (.-nlen ^{:go/pos {:name-pos [714 46]}} s)) false)]
+              ^{:go/pos {:if [715 4] :lbrace [715 11] :rbrace [718 4]}} (when ^{:go/pos {:op-pos [715 7]}} (not ^{:go/pos {:name-pos [715 8]}} ok)
+                ^{:go/apos {2 [716 11]} :go/pos {:dot [716 6] :lparen [716 10] :name-pos [716 7] :rparen [716 40]}} (.bad ^{:go/pos {:name-pos [716 5]}} s "invalid literal/lengths set")
+                ^{:go/pos {:tok-pos [717 5]}} (break))
+
+              (let [^{:go/pos {:tok-pos [719 11]}} (values ^{:go/pos {:name-pos [719 4]}} dh ^:assign ^{:go/pos {:name-pos [719 8]}} ok) ^{:go/apos {3 [719 70]} :go/pos {:lparen [719 24] :rparen [719 75]}} (^{:go/pos {:name-pos [719 14]}} zBuildHuff ^{:go/pos {:lbrack [719 31] :rbrack [719 53]}} (subslice ^{:go/pos {:dot [719 26] :name-pos [719 27]}} (.-lens ^{:go/pos {:name-pos [719 25]}} s) ^{:go/pos {:dot [719 33] :name-pos [719 34]}} (.-nlen ^{:go/pos {:name-pos [719 32]}} s) ^{:go/pos {:op-pos [719 45]}} (+ ^{:go/pos {:dot [719 40] :name-pos [719 41]}} (.-nlen ^{:go/pos {:name-pos [719 39]}} s) ^{:go/pos {:dot [719 47] :name-pos [719 48]}} (.-ndist ^{:go/pos {:name-pos [719 46]}} s))) ^{:go/pos {:lparen [719 59] :rparen [719 67]}} (conv ^{:go/pos {:name-pos [719 56]}} int ^{:go/pos {:dot [719 61] :name-pos [719 62]}} (.-ndist ^{:go/pos {:name-pos [719 60]}} s)) false)]
+                ^{:go/pos {:if [720 4] :lbrace [720 11] :rbrace [723 4]}} (when ^{:go/pos {:op-pos [720 7]}} (not ^{:go/pos {:name-pos [720 8]}} ok)
+                  ^{:go/apos {2 [721 11]} :go/pos {:dot [721 6] :lparen [721 10] :name-pos [721 7] :rparen [721 34]}} (.bad ^{:go/pos {:name-pos [721 5]}} s "invalid distances set")
+                  ^{:go/pos {:tok-pos [722 5]}} (break))
+
+                ^{:go/pos {:tok-pos [724 26]}} (set! (values ^{:go/pos {:dot [724 5] :name-pos [724 6]}} (.-lencode ^{:go/pos {:name-pos [724 4]}} s) ^{:go/pos {:dot [724 16] :name-pos [724 17]}} (.-distcode ^{:go/pos {:name-pos [724 15]}} s)) (values ^{:go/pos {:name-pos [724 28]}} lh ^{:go/pos {:name-pos [724 32]}} dh))
+                ^{:go/pos {:tok-pos [725 11]}} (set! ^{:go/pos {:dot [725 5] :name-pos [725 6]}} (.-mode ^{:go/pos {:name-pos [725 4]}} s) ^{:go/pos {:name-pos [725 13]}} zLen_)
+                ^{:go/pos {:if [726 4] :lbrace [726 24] :rbrace [728 4]}} (when ^{:go/pos {:op-pos [726 13]}} (== ^{:go/pos {:name-pos [726 7]}} flush ^{:go/pos {:name-pos [726 16]}} zTrees_)
+                  ^{:go/apos {2 [727 13]} :go/pos {:tok-pos [727 11]}} (set! ^{:go/pos {:name-pos [727 5]}} leave true)))))
+
+          ^{:go/pos {:case [729 3] :colon [729 13]}} (case [^{:go/pos {:name-pos [729 8]}} zLen_]
+            ^{:go/pos {:tok-pos [730 11]}} (set! ^{:go/pos {:dot [730 5] :name-pos [730 6]}} (.-mode ^{:go/pos {:name-pos [730 4]}} s) ^{:go/pos {:name-pos [730 13]}} zLen))
+          ^{:go/pos {:case [731 3] :colon [731 12]}} (case [^{:go/pos {:name-pos [731 8]}} zLen]
+            (let [^{:tag ^{:go/pos {:name-pos [732 10]}} uint32 :go/pos {:name-pos [732 8] :tok-pos [732 4]}} e (zero ^{:go/pos {:name-pos [732 10]}} uint32)]
+              ^{:go/pos {:for [733 4] :lbrace [733 8] :rbrace [745 4]}} (while true
+                ^{:go/pos {:tok-pos [734 7]}} (set! ^{:go/pos {:name-pos [734 5]}} e ^{:go/pos {:lbrack [734 24] :rbrack [734 51]}} (aget ^{:go/pos {:dot [734 18] :name-pos [734 19]}} (.-table ^{:go/pos {:dot [734 10] :name-pos [734 11]}} (.-lencode ^{:go/pos {:name-pos [734 9]}} s)) ^{:go/pos {:op-pos [734 29]}} (bit-and ^{:go/pos {:name-pos [734 25]}} hold ^{:go/apos {2 [734 49]} :go/parens [[[734 30] [734 50]]] :go/pos {:op-pos [734 48]}} (- ^{:tag uint64 :go/apos {1 [734 31]} :go/pos {:op-pos [734 32]}} (<< 1 ^{:go/pos {:dot [734 43] :name-pos [734 44]}} (.-bits ^{:go/pos {:dot [734 35] :name-pos [734 36]}} (.-lencode ^{:go/pos {:name-pos [734 34]}} s))) 1))))
+                ^{:go/pos {:if [735 5] :lbrace [735 29] :rbrace [737 5]}} (when ^{:go/pos {:op-pos [735 21]}} (<= ^{:go/pos {:lparen [735 12] :rparen [735 19]}} (conv ^{:go/pos {:name-pos [735 8]}} uint ^{:go/apos {2 [735 15]} :go/atext {2 "0xff"} :go/pos {:op-pos [735 14]}} (bit-and ^{:go/pos {:name-pos [735 13]}} e 0xff)) ^{:go/pos {:name-pos [735 24]}} bits)
+                  ^{:go/pos {:tok-pos [736 6]}} (break))
+
+                ^{:go/pos {:if [738 5] :lbrace [738 21] :rbrace [741 5]}} (when ^{:go/apos {2 [738 19]} :go/pos {:op-pos [738 16]}} (== ^{:go/pos {:lparen [738 11] :rparen [738 14]}} (^{:go/pos {:name-pos [738 8]}} len ^{:go/pos {:name-pos [738 12]}} in) 0)
+                  ^{:go/apos {2 [739 14]} :go/pos {:tok-pos [739 12]}} (set! ^{:go/pos {:name-pos [739 6]}} leave true)
+                  ^{:go/pos {:tok-pos [740 6]}} (break))
+
+                ^{:go/pos {:tok-pos [742 10]}} (set! ^{:go/pos {:name-pos [742 5]}} hold + ^{:go/pos {:op-pos [742 27]}} (<< ^{:go/pos {:lparen [742 19] :rparen [742 25]}} (conv ^{:go/pos {:name-pos [742 13]}} uint64 ^{:go/apos {2 [742 23]} :go/pos {:lbrack [742 22] :rbrack [742 24]}} (aget ^{:go/pos {:name-pos [742 20]}} in 0)) ^{:go/pos {:name-pos [742 30]}} bits))
+                ^{:go/pos {:tok-pos [743 8]}} (set! ^{:go/pos {:name-pos [743 5]}} in ^{:go/apos {2 [743 13]} :go/pos {:lbrack [743 12] :rbrack [743 15]}} (subslice ^{:go/pos {:name-pos [743 10]}} in 1))
+                ^{:go/apos {3 [744 13]} :go/pos {:tok-pos [744 10]}} (set! ^{:go/pos {:name-pos [744 5]}} bits + 8))
+
+              ^{:go/pos {:if [746 4] :lbrace [746 13] :rbrace [748 4]}} (when ^{:go/pos {:name-pos [746 7]}} leave
+                ^{:go/pos {:tok-pos [747 5]}} (break))
+
+              ^{:go/pos {:tok-pos [749 9]}} (set! ^{:go/pos {:name-pos [749 4]}} hold >> ^{:go/apos {2 [749 17]} :go/atext {2 "0xff"} :go/pos {:op-pos [749 15]}} (bit-and ^{:go/pos {:name-pos [749 13]}} e 0xff))
+              ^{:go/pos {:tok-pos [750 9]}} (set! ^{:go/pos {:name-pos [750 4]}} bits - ^{:go/pos {:lparen [750 16] :rparen [750 25]}} (conv ^{:go/pos {:name-pos [750 12]}} uint ^{:go/apos {2 [750 21]} :go/atext {2 "0xff"} :go/pos {:op-pos [750 19]}} (bit-and ^{:go/pos {:name-pos [750 17]}} e 0xff)))
+              (let [^{:go/pos {:name-pos [751 4] :tok-pos [751 8]}} sym ^{:go/pos {:lparen [751 15] :rparen [751 22]}} (conv ^{:go/pos {:name-pos [751 11]}} uint ^{:go/apos {2 [751 21]} :go/pos {:op-pos [751 18]}} (>> ^{:go/pos {:name-pos [751 16]}} e 8))]
+                ^{:go/pos {:lbrace [752 11] :rbrace [764 4] :switch [752 4]}} (switch
+                  ^{:go/pos {:case [753 4] :colon [753 18]}} (case [^{:go/apos {2 [753 15]} :go/pos {:op-pos [753 13]}} (< ^{:go/pos {:name-pos [753 9]}} sym 256)]
+                    ^{:go/pos {:tok-pos [754 14]}} (set! ^{:go/pos {:dot [754 6] :name-pos [754 7]}} (.-length ^{:go/pos {:name-pos [754 5]}} s) ^{:go/pos {:name-pos [754 16]}} sym)
+                    ^{:go/pos {:tok-pos [755 12]}} (set! ^{:go/pos {:dot [755 6] :name-pos [755 7]}} (.-mode ^{:go/pos {:name-pos [755 5]}} s) ^{:go/pos {:name-pos [755 14]}} zLit))
+                  ^{:go/pos {:case [756 4] :colon [756 19]}} (case [^{:go/apos {2 [756 16]} :go/pos {:op-pos [756 13]}} (== ^{:go/pos {:name-pos [756 9]}} sym 256)]
+                    ^{:go/pos {:tok-pos [757 12]}} (set! ^{:go/pos {:dot [757 6] :name-pos [757 7]}} (.-mode ^{:go/pos {:name-pos [757 5]}} s) ^{:go/pos {:name-pos [757 14]}} zType))
+                  ^{:go/pos {:case [758 4] :colon [758 19]}} (case [^{:go/apos {2 [758 16]} :go/pos {:op-pos [758 13]}} (>= ^{:go/pos {:name-pos [758 9]}} sym 286)]
+                    ^{:go/apos {2 [759 11]} :go/pos {:dot [759 6] :lparen [759 10] :name-pos [759 7] :rparen [759 40]}} (.bad ^{:go/pos {:name-pos [759 5]}} s "invalid literal/length code"))
+                  ^{:go/pos {:case [760 4] :colon [760 11]}} (default
+                    ^{:go/pos {:tok-pos [761 14]}} (set! ^{:go/pos {:dot [761 6] :name-pos [761 7]}} (.-length ^{:go/pos {:name-pos [761 5]}} s) ^{:go/pos {:lparen [761 20] :rparen [761 36]}} (conv ^{:go/pos {:name-pos [761 16]}} uint ^{:go/pos {:lbrack [761 27] :rbrack [761 35]}} (aget ^{:go/pos {:name-pos [761 21]}} zLBase ^{:go/apos {2 [761 32]} :go/pos {:op-pos [761 31]}} (- ^{:go/pos {:name-pos [761 28]}} sym 257))))
+                    ^{:go/pos {:tok-pos [762 13]}} (set! ^{:go/pos {:dot [762 6] :name-pos [762 7]}} (.-extra ^{:go/pos {:name-pos [762 5]}} s) ^{:go/pos {:lparen [762 19] :rparen [762 34]}} (conv ^{:go/pos {:name-pos [762 15]}} uint ^{:go/pos {:lbrack [762 25] :rbrack [762 33]}} (aget ^{:go/pos {:name-pos [762 20]}} zLExt ^{:go/apos {2 [762 30]} :go/pos {:op-pos [762 29]}} (- ^{:go/pos {:name-pos [762 26]}} sym 257))))
+                    ^{:go/pos {:tok-pos [763 12]}} (set! ^{:go/pos {:dot [763 6] :name-pos [763 7]}} (.-mode ^{:go/pos {:name-pos [763 5]}} s) ^{:go/pos {:name-pos [763 14]}} zLenExt))))))
+
+          ^{:go/pos {:case [765 3] :colon [765 15]}} (case [^{:go/pos {:name-pos [765 8]}} zLenExt]
+            ^{:go/pos {:if [766 4] :lbrace [766 20] :rbrace [774 4]}} (when ^{:go/apos {2 [766 18]} :go/pos {:op-pos [766 15]}} (!= ^{:go/pos {:dot [766 8] :name-pos [766 9]}} (.-extra ^{:go/pos {:name-pos [766 7]}} s) 0)
+              ^{:go/pos {:if [767 5] :lbrace [767 23] :rbrace [770 5]}} (when ^{:go/pos {:op-pos [767 8]}} (not ^{:go/pos {:lparen [767 13] :rparen [767 21]}} (^{:go/pos {:name-pos [767 9]}} need ^{:go/pos {:dot [767 15] :name-pos [767 16]}} (.-extra ^{:go/pos {:name-pos [767 14]}} s)))
+                ^{:go/apos {2 [768 14]} :go/pos {:tok-pos [768 12]}} (set! ^{:go/pos {:name-pos [768 6]}} leave true)
+                ^{:go/pos {:tok-pos [769 6]}} (break))
+
+              ^{:go/pos {:tok-pos [771 14]}} (set! ^{:go/pos {:dot [771 6] :name-pos [771 7]}} (.-length ^{:go/pos {:name-pos [771 5]}} s) + ^{:go/pos {:lparen [771 21] :rparen [771 45]}} (conv ^{:go/pos {:name-pos [771 17]}} uint ^{:go/pos {:op-pos [771 27]}} (bit-and ^{:go/pos {:name-pos [771 22]}} hold ^{:go/apos {2 [771 43]} :go/parens [[[771 29] [771 44]]] :go/pos {:op-pos [771 41]}} (- ^{:tag uint64 :go/apos {1 [771 30]} :go/pos {:op-pos [771 31]}} (<< 1 ^{:go/pos {:dot [771 34] :name-pos [771 35]}} (.-extra ^{:go/pos {:name-pos [771 33]}} s)) 1))))
+              ^{:go/pos {:tok-pos [772 10]}} (set! ^{:go/pos {:name-pos [772 5]}} hold >> ^{:go/pos {:dot [772 15] :name-pos [772 16]}} (.-extra ^{:go/pos {:name-pos [772 14]}} s))
+              ^{:go/pos {:tok-pos [773 10]}} (set! ^{:go/pos {:name-pos [773 5]}} bits - ^{:go/pos {:dot [773 14] :name-pos [773 15]}} (.-extra ^{:go/pos {:name-pos [773 13]}} s)))
+
+            ^{:go/pos {:tok-pos [775 10]}} (set! ^{:go/pos {:dot [775 5] :name-pos [775 6]}} (.-was ^{:go/pos {:name-pos [775 4]}} s) ^{:go/pos {:dot [775 13] :name-pos [775 14]}} (.-length ^{:go/pos {:name-pos [775 12]}} s))
+            ^{:go/pos {:tok-pos [776 11]}} (set! ^{:go/pos {:dot [776 5] :name-pos [776 6]}} (.-mode ^{:go/pos {:name-pos [776 4]}} s) ^{:go/pos {:name-pos [776 13]}} zDist))
+          ^{:go/pos {:case [777 3] :colon [777 13]}} (case [^{:go/pos {:name-pos [777 8]}} zDist]
+            (let [^{:tag ^{:go/pos {:name-pos [778 10]}} uint32 :go/pos {:name-pos [778 8] :tok-pos [778 4]}} e (zero ^{:go/pos {:name-pos [778 10]}} uint32)]
+              ^{:go/pos {:for [779 4] :lbrace [779 8] :rbrace [791 4]}} (while true
+                ^{:go/pos {:tok-pos [780 7]}} (set! ^{:go/pos {:name-pos [780 5]}} e ^{:go/pos {:lbrack [780 25] :rbrack [780 53]}} (aget ^{:go/pos {:dot [780 19] :name-pos [780 20]}} (.-table ^{:go/pos {:dot [780 10] :name-pos [780 11]}} (.-distcode ^{:go/pos {:name-pos [780 9]}} s)) ^{:go/pos {:op-pos [780 30]}} (bit-and ^{:go/pos {:name-pos [780 26]}} hold ^{:go/apos {2 [780 51]} :go/parens [[[780 31] [780 52]]] :go/pos {:op-pos [780 50]}} (- ^{:tag uint64 :go/apos {1 [780 32]} :go/pos {:op-pos [780 33]}} (<< 1 ^{:go/pos {:dot [780 45] :name-pos [780 46]}} (.-bits ^{:go/pos {:dot [780 36] :name-pos [780 37]}} (.-distcode ^{:go/pos {:name-pos [780 35]}} s))) 1))))
+                ^{:go/pos {:if [781 5] :lbrace [781 29] :rbrace [783 5]}} (when ^{:go/pos {:op-pos [781 21]}} (<= ^{:go/pos {:lparen [781 12] :rparen [781 19]}} (conv ^{:go/pos {:name-pos [781 8]}} uint ^{:go/apos {2 [781 15]} :go/atext {2 "0xff"} :go/pos {:op-pos [781 14]}} (bit-and ^{:go/pos {:name-pos [781 13]}} e 0xff)) ^{:go/pos {:name-pos [781 24]}} bits)
+                  ^{:go/pos {:tok-pos [782 6]}} (break))
+
+                ^{:go/pos {:if [784 5] :lbrace [784 21] :rbrace [787 5]}} (when ^{:go/apos {2 [784 19]} :go/pos {:op-pos [784 16]}} (== ^{:go/pos {:lparen [784 11] :rparen [784 14]}} (^{:go/pos {:name-pos [784 8]}} len ^{:go/pos {:name-pos [784 12]}} in) 0)
+                  ^{:go/apos {2 [785 14]} :go/pos {:tok-pos [785 12]}} (set! ^{:go/pos {:name-pos [785 6]}} leave true)
+                  ^{:go/pos {:tok-pos [786 6]}} (break))
+
+                ^{:go/pos {:tok-pos [788 10]}} (set! ^{:go/pos {:name-pos [788 5]}} hold + ^{:go/pos {:op-pos [788 27]}} (<< ^{:go/pos {:lparen [788 19] :rparen [788 25]}} (conv ^{:go/pos {:name-pos [788 13]}} uint64 ^{:go/apos {2 [788 23]} :go/pos {:lbrack [788 22] :rbrack [788 24]}} (aget ^{:go/pos {:name-pos [788 20]}} in 0)) ^{:go/pos {:name-pos [788 30]}} bits))
+                ^{:go/pos {:tok-pos [789 8]}} (set! ^{:go/pos {:name-pos [789 5]}} in ^{:go/apos {2 [789 13]} :go/pos {:lbrack [789 12] :rbrack [789 15]}} (subslice ^{:go/pos {:name-pos [789 10]}} in 1))
+                ^{:go/apos {3 [790 13]} :go/pos {:tok-pos [790 10]}} (set! ^{:go/pos {:name-pos [790 5]}} bits + 8))
+
+              ^{:go/pos {:if [792 4] :lbrace [792 13] :rbrace [794 4]}} (when ^{:go/pos {:name-pos [792 7]}} leave
+                ^{:go/pos {:tok-pos [793 5]}} (break))
+
+              ^{:go/pos {:tok-pos [795 9]}} (set! ^{:go/pos {:name-pos [795 4]}} hold >> ^{:go/apos {2 [795 17]} :go/atext {2 "0xff"} :go/pos {:op-pos [795 15]}} (bit-and ^{:go/pos {:name-pos [795 13]}} e 0xff))
+              ^{:go/pos {:tok-pos [796 9]}} (set! ^{:go/pos {:name-pos [796 4]}} bits - ^{:go/pos {:lparen [796 16] :rparen [796 25]}} (conv ^{:go/pos {:name-pos [796 12]}} uint ^{:go/apos {2 [796 21]} :go/atext {2 "0xff"} :go/pos {:op-pos [796 19]}} (bit-and ^{:go/pos {:name-pos [796 17]}} e 0xff)))
+              (let [^{:go/pos {:name-pos [797 4] :tok-pos [797 8]}} sym ^{:go/pos {:lparen [797 15] :rparen [797 22]}} (conv ^{:go/pos {:name-pos [797 11]}} uint ^{:go/apos {2 [797 21]} :go/pos {:op-pos [797 18]}} (>> ^{:go/pos {:name-pos [797 16]}} e 8))]
+                ^{:go/pos {:if [798 4] :lbrace [798 17] :rbrace [801 4]}} (when ^{:go/apos {2 [798 14]} :go/pos {:op-pos [798 11]}} (>= ^{:go/pos {:name-pos [798 7]}} sym 30)
+                  ^{:go/apos {2 [799 11]} :go/pos {:dot [799 6] :lparen [799 10] :name-pos [799 7] :rparen [799 34]}} (.bad ^{:go/pos {:name-pos [799 5]}} s "invalid distance code")
+                  ^{:go/pos {:tok-pos [800 5]}} (break))
+
+                ^{:go/pos {:tok-pos [802 13]}} (set! ^{:go/pos {:dot [802 5] :name-pos [802 6]}} (.-offset ^{:go/pos {:name-pos [802 4]}} s) ^{:go/pos {:lparen [802 19] :rparen [802 31]}} (conv ^{:go/pos {:name-pos [802 15]}} uint ^{:go/pos {:lbrack [802 26] :rbrack [802 30]}} (aget ^{:go/pos {:name-pos [802 20]}} zDBase ^{:go/pos {:name-pos [802 27]}} sym)))
+                ^{:go/pos {:tok-pos [803 12]}} (set! ^{:go/pos {:dot [803 5] :name-pos [803 6]}} (.-extra ^{:go/pos {:name-pos [803 4]}} s) ^{:go/pos {:lparen [803 18] :rparen [803 29]}} (conv ^{:go/pos {:name-pos [803 14]}} uint ^{:go/pos {:lbrack [803 24] :rbrack [803 28]}} (aget ^{:go/pos {:name-pos [803 19]}} zDExt ^{:go/pos {:name-pos [803 25]}} sym)))
+                ^{:go/pos {:tok-pos [804 11]}} (set! ^{:go/pos {:dot [804 5] :name-pos [804 6]}} (.-mode ^{:go/pos {:name-pos [804 4]}} s) ^{:go/pos {:name-pos [804 13]}} zDistExt))))
+          ^{:go/pos {:case [805 3] :colon [805 16]}} (case [^{:go/pos {:name-pos [805 8]}} zDistExt]
+            ^{:go/pos {:if [806 4] :lbrace [806 20] :rbrace [814 4]}} (when ^{:go/apos {2 [806 18]} :go/pos {:op-pos [806 15]}} (!= ^{:go/pos {:dot [806 8] :name-pos [806 9]}} (.-extra ^{:go/pos {:name-pos [806 7]}} s) 0)
+              ^{:go/pos {:if [807 5] :lbrace [807 23] :rbrace [810 5]}} (when ^{:go/pos {:op-pos [807 8]}} (not ^{:go/pos {:lparen [807 13] :rparen [807 21]}} (^{:go/pos {:name-pos [807 9]}} need ^{:go/pos {:dot [807 15] :name-pos [807 16]}} (.-extra ^{:go/pos {:name-pos [807 14]}} s)))
+                ^{:go/apos {2 [808 14]} :go/pos {:tok-pos [808 12]}} (set! ^{:go/pos {:name-pos [808 6]}} leave true)
+                ^{:go/pos {:tok-pos [809 6]}} (break))
+
+              ^{:go/pos {:tok-pos [811 14]}} (set! ^{:go/pos {:dot [811 6] :name-pos [811 7]}} (.-offset ^{:go/pos {:name-pos [811 5]}} s) + ^{:go/pos {:lparen [811 21] :rparen [811 45]}} (conv ^{:go/pos {:name-pos [811 17]}} uint ^{:go/pos {:op-pos [811 27]}} (bit-and ^{:go/pos {:name-pos [811 22]}} hold ^{:go/apos {2 [811 43]} :go/parens [[[811 29] [811 44]]] :go/pos {:op-pos [811 41]}} (- ^{:tag uint64 :go/apos {1 [811 30]} :go/pos {:op-pos [811 31]}} (<< 1 ^{:go/pos {:dot [811 34] :name-pos [811 35]}} (.-extra ^{:go/pos {:name-pos [811 33]}} s)) 1))))
+              ^{:go/pos {:tok-pos [812 10]}} (set! ^{:go/pos {:name-pos [812 5]}} hold >> ^{:go/pos {:dot [812 15] :name-pos [812 16]}} (.-extra ^{:go/pos {:name-pos [812 14]}} s))
+              ^{:go/pos {:tok-pos [813 10]}} (set! ^{:go/pos {:name-pos [813 5]}} bits - ^{:go/pos {:dot [813 14] :name-pos [813 15]}} (.-extra ^{:go/pos {:name-pos [813 13]}} s)))
+
+            ^{:go/pos {:tok-pos [815 11]}} (set! ^{:go/pos {:dot [815 5] :name-pos [815 6]}} (.-mode ^{:go/pos {:name-pos [815 4]}} s) ^{:go/pos {:name-pos [815 13]}} zMatch))
+          ^{:go/pos {:case [816 3] :colon [816 14]}} (case [^{:go/pos {:name-pos [816 8]}} zMatch]
+            ^{:go/pos {:if [817 4] :lbrace [817 41] :rbrace [820 4]}} (when ^{:go/pos {:op-pos [817 16]}} (and ^{:go/pos {:dot [817 8] :name-pos [817 9]}} (.-strict ^{:go/pos {:name-pos [817 7]}} s) ^{:go/pos {:op-pos [817 28]}} (> ^{:go/pos {:dot [817 20] :name-pos [817 21]}} (.-offset ^{:go/pos {:name-pos [817 19]}} s) ^{:tag uint :go/apos {1 [817 30]} :go/pos {:op-pos [817 31]}} (<< 1 ^{:go/pos {:dot [817 34] :name-pos [817 35]}} (.-wbits ^{:go/pos {:name-pos [817 33]}} s))))
+              ^{:go/apos {2 [818 11]} :go/pos {:dot [818 6] :lparen [818 10] :name-pos [818 7] :rparen [818 42]}} (.bad ^{:go/pos {:name-pos [818 5]}} s "invalid distance too far back")
+              ^{:go/pos {:tok-pos [819 5]}} (break))
+
+            ^{:go/pos {:if [821 4] :lbrace [821 26] :rbrace [824 4]}} (when ^{:go/pos {:op-pos [821 14]}} (== ^{:go/pos {:name-pos [821 7]}} outPos ^{:go/pos {:lparen [821 20] :rparen [821 24]}} (^{:go/pos {:name-pos [821 17]}} len ^{:go/pos {:name-pos [821 21]}} out))
+              ^{:go/apos {2 [822 13]} :go/pos {:tok-pos [822 11]}} (set! ^{:go/pos {:name-pos [822 5]}} leave true)
+              ^{:go/pos {:tok-pos [823 5]}} (break))
+
+            (let [^{:go/pos {:name-pos [825 4] :tok-pos [825 11]}} copied ^{:go/pos {:lparen [825 18] :rparen [825 25]}} (conv ^{:go/pos {:name-pos [825 14]}} uint ^{:go/pos {:name-pos [825 19]}} outPos)
+                ^{:tag ^{:go/pos {:name-pos [826 10]}} uint :go/pos {:name-pos [826 8] :tok-pos [826 4]}} n (zero ^{:go/pos {:name-pos [826 10]}} uint)]
+              ^{:go/pos {:else-lbrace [850 11] :else-rbrace [860 4] :if [827 4] :lbrace [827 25] :rbrace [850 4]}} (if ^{:go/pos {:op-pos [827 16]}} (> ^{:go/pos {:dot [827 8] :name-pos [827 9]}} (.-offset ^{:go/pos {:name-pos [827 7]}} s) ^{:go/pos {:name-pos [827 18]}} copied) ^{:go/pos {:lbrace [827 25] :rbrace [850 4]}} (do
+                  ;; from the window
+                  ^{:go/pos {:tok-pos [829 7]}} (set! ^{:go/pos {:name-pos [829 5]}} n ^{:go/pos {:op-pos [829 18]}} (- ^{:go/pos {:dot [829 10] :name-pos [829 11]}} (.-offset ^{:go/pos {:name-pos [829 9]}} s) ^{:go/pos {:name-pos [829 20]}} copied))
+                  ^{:go/pos {:if [830 5] :lbrace [830 20] :rbrace [833 5]}} (when ^{:go/pos {:op-pos [830 10]}} (> ^{:go/pos {:name-pos [830 8]}} n ^{:go/pos {:dot [830 13] :name-pos [830 14]}} (.-whave ^{:go/pos {:name-pos [830 12]}} s))
+                    ^{:go/apos {2 [831 12]} :go/pos {:dot [831 7] :lparen [831 11] :name-pos [831 8] :rparen [831 43]}} (.bad ^{:go/pos {:name-pos [831 6]}} s "invalid distance too far back")
+                    ^{:go/pos {:tok-pos [832 6]}} (break))
+
+                  (let [^{:tag ^{:go/pos {:name-pos [834 14]}} uint :go/pos {:name-pos [834 9] :tok-pos [834 5]}} from (zero ^{:go/pos {:name-pos [834 14]}} uint)]
+                    ^{:go/pos {:else-lbrace [838 12] :else-rbrace [840 5] :if [835 5] :lbrace [835 20] :rbrace [838 5]}} (if ^{:go/pos {:op-pos [835 10]}} (> ^{:go/pos {:name-pos [835 8]}} n ^{:go/pos {:dot [835 13] :name-pos [835 14]}} (.-wnext ^{:go/pos {:name-pos [835 12]}} s)) ^{:go/pos {:lbrace [835 20] :rbrace [838 5]}} (do
+                        ^{:go/pos {:tok-pos [836 8]}} (set! ^{:go/pos {:name-pos [836 6]}} n - ^{:go/pos {:dot [836 12] :name-pos [836 13]}} (.-wnext ^{:go/pos {:name-pos [836 11]}} s))
+                        ^{:go/pos {:tok-pos [837 11]}} (set! ^{:go/pos {:name-pos [837 6]}} from ^{:go/pos {:op-pos [837 21]}} (- ^{:go/pos {:dot [837 14] :name-pos [837 15]}} (.-wsize ^{:go/pos {:name-pos [837 13]}} s) ^{:go/pos {:name-pos [837 23]}} n)))
+
+                      ^{:go/pos {:tok-pos [839 11]}} (set! ^{:go/pos {:name-pos [839 6]}} from ^{:go/pos {:op-pos [839 21]}} (- ^{:go/pos {:dot [839 14] :name-pos [839 15]}} (.-wnext ^{:go/pos {:name-pos [839 13]}} s) ^{:go/pos {:name-pos [839 23]}} n)))
+
+                    ^{:go/pos {:if [841 5] :lbrace [841 21] :rbrace [843 5]}} (when ^{:go/pos {:op-pos [841 10]}} (> ^{:go/pos {:name-pos [841 8]}} n ^{:go/pos {:dot [841 13] :name-pos [841 14]}} (.-length ^{:go/pos {:name-pos [841 12]}} s))
+                      ^{:go/pos {:tok-pos [842 8]}} (set! ^{:go/pos {:name-pos [842 6]}} n ^{:go/pos {:dot [842 11] :name-pos [842 12]}} (.-length ^{:go/pos {:name-pos [842 10]}} s)))
+
+                    ^{:go/pos {:if [844 5] :lbrace [844 34] :rbrace [846 5]}} (when ^{:go/pos {:op-pos [844 10]}} (> ^{:go/pos {:name-pos [844 8]}} n ^{:go/pos {:lparen [844 16] :rparen [844 32]}} (conv ^{:go/pos {:name-pos [844 12]}} uint ^{:go/pos {:op-pos [844 25]}} (- ^{:go/pos {:lparen [844 20] :rparen [844 24]}} (^{:go/pos {:name-pos [844 17]}} len ^{:go/pos {:name-pos [844 21]}} out) ^{:go/pos {:name-pos [844 26]}} outPos)))
+                      ^{:go/pos {:tok-pos [845 8]}} (set! ^{:go/pos {:name-pos [845 6]}} n ^{:go/pos {:lparen [845 14] :rparen [845 32]}} (conv ^{:go/pos {:name-pos [845 10]}} uint ^{:go/pos {:op-pos [845 24]}} (- ^{:go/pos {:lparen [845 18] :rparen [845 22]}} (^{:go/pos {:name-pos [845 15]}} len ^{:go/pos {:name-pos [845 19]}} out) ^{:go/pos {:name-pos [845 26]}} outPos))))
+
+                    ^{:go/pos {:lparen [847 9] :rparen [847 58]}} (^{:go/pos {:name-pos [847 5]}} copy ^{:go/pos {:lbrack [847 13] :rbrack [847 34]}} (subslice ^{:go/pos {:name-pos [847 10]}} out ^{:go/pos {:name-pos [847 14]}} outPos ^{:go/pos {:op-pos [847 27]}} (+ ^{:go/pos {:name-pos [847 21]}} outPos ^{:go/pos {:lparen [847 31] :rparen [847 33]}} (conv ^{:go/pos {:name-pos [847 28]}} int ^{:go/pos {:name-pos [847 32]}} n))) ^{:go/pos {:lbrack [847 45] :rbrack [847 57]}} (subslice ^{:go/pos {:dot [847 38] :name-pos [847 39]}} (.-window ^{:go/pos {:name-pos [847 37]}} s) ^{:go/pos {:name-pos [847 46]}} from ^{:go/pos {:op-pos [847 55]}} (+ ^{:go/pos {:name-pos [847 51]}} from ^{:go/pos {:name-pos [847 56]}} n)))
+                    ^{:go/pos {:tok-pos [848 12]}} (set! ^{:go/pos {:name-pos [848 5]}} outPos + ^{:go/pos {:lparen [848 18] :rparen [848 20]}} (conv ^{:go/pos {:name-pos [848 15]}} int ^{:go/pos {:name-pos [848 19]}} n))
+                    ^{:go/pos {:tok-pos [849 14]}} (set! ^{:go/pos {:dot [849 6] :name-pos [849 7]}} (.-length ^{:go/pos {:name-pos [849 5]}} s) - ^{:go/pos {:name-pos [849 17]}} n)))
+                ^{:go/pos {:lbrace [850 11] :rbrace [860 4]}} (do
+                  ^{:go/pos {:tok-pos [851 7]}} (set! ^{:go/pos {:name-pos [851 5]}} n ^{:go/pos {:dot [851 10] :name-pos [851 11]}} (.-length ^{:go/pos {:name-pos [851 9]}} s))
+                  ^{:go/pos {:if [852 5] :lbrace [852 34] :rbrace [854 5]}} (when ^{:go/pos {:op-pos [852 10]}} (> ^{:go/pos {:name-pos [852 8]}} n ^{:go/pos {:lparen [852 16] :rparen [852 32]}} (conv ^{:go/pos {:name-pos [852 12]}} uint ^{:go/pos {:op-pos [852 25]}} (- ^{:go/pos {:lparen [852 20] :rparen [852 24]}} (^{:go/pos {:name-pos [852 17]}} len ^{:go/pos {:name-pos [852 21]}} out) ^{:go/pos {:name-pos [852 26]}} outPos)))
+                    ^{:go/pos {:tok-pos [853 8]}} (set! ^{:go/pos {:name-pos [853 6]}} n ^{:go/pos {:lparen [853 14] :rparen [853 32]}} (conv ^{:go/pos {:name-pos [853 10]}} uint ^{:go/pos {:op-pos [853 24]}} (- ^{:go/pos {:lparen [853 18] :rparen [853 22]}} (^{:go/pos {:name-pos [853 15]}} len ^{:go/pos {:name-pos [853 19]}} out) ^{:go/pos {:name-pos [853 26]}} outPos))))
+
+                  ^{:go/pos {:tok-pos [855 14]}} (set! ^{:go/pos {:dot [855 6] :name-pos [855 7]}} (.-length ^{:go/pos {:name-pos [855 5]}} s) - ^{:go/pos {:name-pos [855 17]}} n)
+                  ^{:go/pos {:for [856 5] :lbrace [856 34] :rbrace [859 5]}} (for [^{:go/pos {:name-pos [856 9] :tok-pos [856 11]}} i ^{:go/apos {2 [856 19]} :go/pos {:lparen [856 18] :rparen [856 20]}} (conv ^{:go/pos {:name-pos [856 14]}} uint 0)] ^{:go/pos {:op-pos [856 25]}} (< ^{:go/pos {:name-pos [856 23]}} i ^{:go/pos {:name-pos [856 27]}} n) ^{:go/pos {:tok-pos [856 31]}} (inc! ^{:go/pos {:name-pos [856 30]}} i)
+                    ^{:go/pos {:lbrack [857 9] :rbrack [857 16] :tok-pos [857 18]}} (aset ^{:go/pos {:name-pos [857 6]}} out ^{:go/pos {:name-pos [857 10]}} outPos ^{:go/pos {:lbrack [857 23] :rbrack [857 44]}} (aget ^{:go/pos {:name-pos [857 20]}} out ^{:go/pos {:op-pos [857 30]}} (- ^{:go/pos {:name-pos [857 24]}} outPos ^{:go/pos {:lparen [857 34] :rparen [857 43]}} (conv ^{:go/pos {:name-pos [857 31]}} int ^{:go/pos {:dot [857 36] :name-pos [857 37]}} (.-offset ^{:go/pos {:name-pos [857 35]}} s)))))
+                    ^{:go/pos {:tok-pos [858 12]}} (inc! ^{:go/pos {:name-pos [858 6]}} outPos))))
+
+
+              ^{:go/pos {:if [861 4] :lbrace [861 21] :rbrace [863 4]}} (when ^{:go/apos {2 [861 19]} :go/pos {:op-pos [861 16]}} (== ^{:go/pos {:dot [861 8] :name-pos [861 9]}} (.-length ^{:go/pos {:name-pos [861 7]}} s) 0)
+                ^{:go/pos {:tok-pos [862 12]}} (set! ^{:go/pos {:dot [862 6] :name-pos [862 7]}} (.-mode ^{:go/pos {:name-pos [862 5]}} s) ^{:go/pos {:name-pos [862 14]}} zLen))))
+
+          ^{:go/pos {:case [864 3] :colon [864 12]}} (case [^{:go/pos {:name-pos [864 8]}} zLit]
+            ^{:go/pos {:if [865 4] :lbrace [865 26] :rbrace [868 4]}} (when ^{:go/pos {:op-pos [865 14]}} (== ^{:go/pos {:name-pos [865 7]}} outPos ^{:go/pos {:lparen [865 20] :rparen [865 24]}} (^{:go/pos {:name-pos [865 17]}} len ^{:go/pos {:name-pos [865 21]}} out))
+              ^{:go/apos {2 [866 13]} :go/pos {:tok-pos [866 11]}} (set! ^{:go/pos {:name-pos [866 5]}} leave true)
+              ^{:go/pos {:tok-pos [867 5]}} (break))
+
+            ^{:go/pos {:lbrack [869 7] :rbrack [869 14] :tok-pos [869 16]}} (aset ^{:go/pos {:name-pos [869 4]}} out ^{:go/pos {:name-pos [869 8]}} outPos ^{:go/pos {:lparen [869 22] :rparen [869 31]}} (conv ^{:go/pos {:name-pos [869 18]}} byte ^{:go/pos {:dot [869 24] :name-pos [869 25]}} (.-length ^{:go/pos {:name-pos [869 23]}} s)))
+            ^{:go/pos {:tok-pos [870 10]}} (inc! ^{:go/pos {:name-pos [870 4]}} outPos)
+            ^{:go/pos {:tok-pos [871 11]}} (set! ^{:go/pos {:dot [871 5] :name-pos [871 6]}} (.-mode ^{:go/pos {:name-pos [871 4]}} s) ^{:go/pos {:name-pos [871 13]}} zLen))
+          ^{:go/pos {:case [872 3] :colon [872 14]}} (case [^{:go/pos {:name-pos [872 8]}} zCheck]
+            ^{:go/pos {:if [873 4] :lbrace [873 19] :rbrace [888 4]}} (when ^{:go/apos {2 [873 17]} :go/pos {:op-pos [873 14]}} (!= ^{:go/pos {:dot [873 8] :name-pos [873 9]}} (.-wrap ^{:go/pos {:name-pos [873 7]}} s) 0)
+              ^{:go/pos {:if [874 5] :lbrace [874 18] :rbrace [877 5]}} (when ^{:go/pos {:op-pos [874 8]}} (not ^{:go/apos {1 [874 14]} :go/pos {:lparen [874 13] :rparen [874 16]}} (^{:go/pos {:name-pos [874 9]}} need 32))
+                ^{:go/apos {2 [875 14]} :go/pos {:tok-pos [875 12]}} (set! ^{:go/pos {:name-pos [875 6]}} leave true)
+                ^{:go/pos {:tok-pos [876 6]}} (break))
+
+              ^{:go/pos {:lparen [878 12] :rparen [878 13]}} (^{:go/pos {:name-pos [878 5]}} account)
+              (let [^{:go/pos {:name-pos [879 5] :tok-pos [879 7]}} v ^{:go/pos {:lparen [879 16] :rparen [879 21]}} (conv ^{:go/pos {:name-pos [879 10]}} uint32 ^{:go/pos {:name-pos [879 17]}} hold)]
+                ^{:go/pos {:if [880 5] :lbrace [880 21] :rbrace [882 5]}} (when ^{:go/apos {2 [880 19]} :go/pos {:op-pos [880 16]}} (== ^{:go/pos {:dot [880 9] :name-pos [880 10]}} (.-flags ^{:go/pos {:name-pos [880 8]}} s) 0)
+                  ^{:go/pos {:tok-pos [881 8]}} (set! ^{:go/pos {:name-pos [881 6]}} v ^{:go/ops [[881 16] [881 32] [881 48]] :go/pos {:op-pos [881 48]}} (bit-or ^{:go/apos {2 [881 13]} :go/pos {:op-pos [881 11]}} (>> ^{:go/pos {:name-pos [881 10]}} v 24) ^{:go/apos {2 [881 25]} :go/atext {2 "0xff00"} :go/pos {:op-pos [881 24]}} (bit-and ^{:go/apos {2 [881 22]} :go/parens [[[881 18] [881 23]]] :go/pos {:op-pos [881 20]}} (>> ^{:go/pos {:name-pos [881 19]}} v 8) 0xff00) ^{:go/apos {2 [881 46]} :go/pos {:op-pos [881 44]}} (<< ^{:go/apos {2 [881 37]} :go/atext {2 "0xff00"} :go/parens [[[881 34] [881 43]]] :go/pos {:op-pos [881 36]}} (bit-and ^{:go/pos {:name-pos [881 35]}} v 0xff00) 8) ^{:go/apos {2 [881 53]} :go/pos {:op-pos [881 51]}} (<< ^{:go/pos {:name-pos [881 50]}} v 24))))
+
+                ^{:go/pos {:if [883 5] :lbrace [883 38] :rbrace [886 5]}} (when ^{:go/pos {:op-pos [883 22]}} (and ^{:go/apos {2 [883 20]} :go/pos {:op-pos [883 17]}} (!= ^{:go/apos {2 [883 15]} :go/pos {:op-pos [883 14]}} (bit-and ^{:go/pos {:dot [883 9] :name-pos [883 10]}} (.-wrap ^{:go/pos {:name-pos [883 8]}} s) 4) 0) ^{:go/pos {:op-pos [883 27]}} (!= ^{:go/pos {:name-pos [883 25]}} v ^{:go/pos {:dot [883 31] :name-pos [883 32]}} (.-check ^{:go/pos {:name-pos [883 30]}} s)))
+                  ^{:go/apos {2 [884 12]} :go/pos {:dot [884 7] :lparen [884 11] :name-pos [884 8] :rparen [884 34]}} (.bad ^{:go/pos {:name-pos [884 6]}} s "incorrect data check")
+                  ^{:go/pos {:tok-pos [885 6]}} (break))
+
+                ^{:go/pos {:tok-pos [887 16]}} (set! (values ^{:go/pos {:name-pos [887 5]}} hold ^{:go/pos {:name-pos [887 11]}} bits) ^{:go/apos {1 [887 18] 2 [887 21]}} (values 0 0))))
+
+            ^{:go/pos {:tok-pos [889 11]}} (set! ^{:go/pos {:dot [889 5] :name-pos [889 6]}} (.-mode ^{:go/pos {:name-pos [889 4]}} s) ^{:go/pos {:name-pos [889 13]}} zLength))
+          ^{:go/pos {:case [890 3] :colon [890 15]}} (case [^{:go/pos {:name-pos [890 8]}} zLength]
+            ^{:go/pos {:if [891 4] :lbrace [891 35] :rbrace [901 4]}} (when ^{:go/pos {:op-pos [891 19]}} (and ^{:go/apos {2 [891 17]} :go/pos {:op-pos [891 14]}} (!= ^{:go/pos {:dot [891 8] :name-pos [891 9]}} (.-wrap ^{:go/pos {:name-pos [891 7]}} s) 0) ^{:go/apos {2 [891 33]} :go/pos {:op-pos [891 30]}} (!= ^{:go/pos {:dot [891 23] :name-pos [891 24]}} (.-flags ^{:go/pos {:name-pos [891 22]}} s) 0))
+              ^{:go/pos {:if [892 5] :lbrace [892 18] :rbrace [895 5]}} (when ^{:go/pos {:op-pos [892 8]}} (not ^{:go/apos {1 [892 14]} :go/pos {:lparen [892 13] :rparen [892 16]}} (^{:go/pos {:name-pos [892 9]}} need 32))
+                ^{:go/apos {2 [893 14]} :go/pos {:tok-pos [893 12]}} (set! ^{:go/pos {:name-pos [893 6]}} leave true)
+                ^{:go/pos {:tok-pos [894 6]}} (break))
+
+              ^{:go/pos {:if [896 5] :lbrace [896 52] :rbrace [899 5]}} (when ^{:go/pos {:op-pos [896 22]}} (and ^{:go/apos {2 [896 20]} :go/pos {:op-pos [896 17]}} (!= ^{:go/apos {2 [896 15]} :go/pos {:op-pos [896 14]}} (bit-and ^{:go/pos {:dot [896 9] :name-pos [896 10]}} (.-wrap ^{:go/pos {:name-pos [896 8]}} s) 4) 0) ^{:go/pos {:op-pos [896 30]}} (!= ^{:go/pos {:name-pos [896 25]}} hold ^{:go/apos {2 [896 41]} :go/atext {2 "0xffffffff"} :go/pos {:op-pos [896 40]}} (bit-and ^{:go/pos {:dot [896 34] :name-pos [896 35]}} (.-total ^{:go/pos {:name-pos [896 33]}} s) 0xffffffff)))
+                ^{:go/apos {2 [897 12]} :go/pos {:dot [897 7] :lparen [897 11] :name-pos [897 8] :rparen [897 36]}} (.bad ^{:go/pos {:name-pos [897 6]}} s "incorrect length check")
+                ^{:go/pos {:tok-pos [898 6]}} (break))
+
+              ^{:go/pos {:tok-pos [900 16]}} (set! (values ^{:go/pos {:name-pos [900 5]}} hold ^{:go/pos {:name-pos [900 11]}} bits) ^{:go/apos {1 [900 18] 2 [900 21]}} (values 0 0)))
+
+            ^{:go/pos {:tok-pos [902 11]}} (set! ^{:go/pos {:dot [902 5] :name-pos [902 6]}} (.-mode ^{:go/pos {:name-pos [902 4]}} s) ^{:go/pos {:name-pos [902 13]}} zDone))
+          ^{:go/pos {:case [903 3] :colon [903 13]}} (case [^{:go/pos {:name-pos [903 8]}} zDone]
+            ^{:go/pos {:tok-pos [904 8]}} (set! ^{:go/pos {:name-pos [904 4]}} ret ^{:go/pos {:name-pos [904 10]}} zStreamEnd)
+            ^{:go/apos {2 [905 12]} :go/pos {:tok-pos [905 10]}} (set! ^{:go/pos {:name-pos [905 4]}} leave true))
+          ^{:go/pos {:case [906 3] :colon [906 12]}} (case [^{:go/pos {:name-pos [906 8]}} zBad]
+            ^{:go/pos {:tok-pos [907 8]}} (set! ^{:go/pos {:name-pos [907 4]}} ret ^{:go/pos {:name-pos [907 10]}} zDataError)
+            ^{:go/apos {2 [908 12]} :go/pos {:tok-pos [908 10]}} (set! ^{:go/pos {:name-pos [908 4]}} leave true))
+          ^{:go/pos {:case [909 3] :colon [909 10]}} (default
+            ^{:go/pos {:return [910 4]}} (return ^{:go/pos {:name-pos [910 11]}} zStreamError)))))
+
+
+    ^{:go/pos {:tok-pos [913 9]}} (set! ^{:go/pos {:dot [913 3] :name-pos [913 4]}} (.-hold ^{:go/pos {:name-pos [913 2]}} s) ^{:go/pos {:name-pos [913 11]}} hold)
+    ^{:go/pos {:tok-pos [914 9]}} (set! ^{:go/pos {:dot [914 3] :name-pos [914 4]}} (.-bits ^{:go/pos {:name-pos [914 2]}} s) ^{:go/pos {:name-pos [914 11]}} bits)
+    ^{:go/pos {:tok-pos [915 11]}} (set! ^{:go/pos {:dot [915 3] :name-pos [915 4]}} (.-nextIn ^{:go/pos {:name-pos [915 2]}} s) ^{:go/pos {:name-pos [915 13]}} in)
+    ^{:go/pos {:tok-pos [916 12]}} (set! ^{:go/pos {:dot [916 3] :name-pos [916 4]}} (.-nextOut ^{:go/pos {:name-pos [916 2]}} s) ^{:go/pos {:lbrack [916 17] :rbrack [916 25]}} (subslice ^{:go/pos {:name-pos [916 14]}} out ^{:go/pos {:name-pos [916 18]}} outPos))
+    ^{:go/pos {:if [917 2] :lbrace [917 93] :rbrace [919 2]}} (when ^{:go/pos {:op-pos [917 18]}} (or ^{:go/apos {2 [917 16]} :go/pos {:op-pos [917 13]}} (!= ^{:go/pos {:dot [917 6] :name-pos [917 7]}} (.-wsize ^{:go/pos {:name-pos [917 5]}} s) 0) ^:go/paren ^{:go/ops [[917 34] [917 51]] :go/parens [[[917 21] [917 91]]] :go/pos {:op-pos [917 51]}} (and ^{:go/apos {2 [917 32]} :go/pos {:op-pos [917 29]}} (!= ^{:go/pos {:name-pos [917 22]}} outPos 0) ^{:go/pos {:op-pos [917 44]}} (< ^{:go/pos {:dot [917 38] :name-pos [917 39]}} (.-mode ^{:go/pos {:name-pos [917 37]}} s) ^{:go/pos {:name-pos [917 46]}} zBad) ^:go/paren ^{:go/parens [[[917 54] [917 90]]] :go/pos {:op-pos [917 71]}} (or ^{:go/pos {:op-pos [917 62]}} (< ^{:go/pos {:dot [917 56] :name-pos [917 57]}} (.-mode ^{:go/pos {:name-pos [917 55]}} s) ^{:go/pos {:name-pos [917 64]}} zCheck) ^{:go/pos {:op-pos [917 80]}} (!= ^{:go/pos {:name-pos [917 74]}} flush ^{:go/pos {:name-pos [917 83]}} zFinish))))
+      ^{:go/pos {:dot [918 4] :lparen [918 17] :name-pos [918 5] :rparen [918 44]}} (.updateWindow ^{:go/pos {:name-pos [918 3]}} s ^{:go/pos {:lbrack [918 21] :rbrack [918 29]}} (subslice ^{:go/pos {:name-pos [918 18]}} out _ ^{:go/pos {:name-pos [918 23]}} outPos) ^{:go/pos {:lparen [918 36] :rparen [918 43]}} (conv ^{:go/pos {:name-pos [918 32]}} uint ^{:go/pos {:name-pos [918 37]}} outPos)))
+
+    (let [^{:go/pos {:name-pos [920 2] :tok-pos [920 11]}} consumed ^{:go/pos {:op-pos [920 22]}} (- ^{:go/pos {:name-pos [920 14]}} startIn ^{:go/pos {:lparen [920 27] :rparen [920 30]}} (^{:go/pos {:name-pos [920 24]}} len ^{:go/pos {:name-pos [920 28]}} in))]
+      ^{:go/pos {:tok-pos [921 12]}} (set! ^{:go/pos {:dot [921 3] :name-pos [921 4]}} (.-totalIn ^{:go/pos {:name-pos [921 2]}} s) + ^{:go/pos {:lparen [921 21] :rparen [921 30]}} (conv ^{:go/pos {:name-pos [921 15]}} uint64 ^{:go/pos {:name-pos [921 22]}} consumed))
+      ^{:go/pos {:lparen [922 9] :rparen [922 10]}} (^{:go/pos {:name-pos [922 2]}} account)
+      ^{:go/pos {:if [923 2] :lbrace [923 19] :rbrace [925 2]}} (when ^{:go/apos {2 [923 17]} :go/pos {:op-pos [923 14]}} (!= ^{:go/apos {2 [923 12]} :go/pos {:op-pos [923 11]}} (bit-and ^{:go/pos {:dot [923 6] :name-pos [923 7]}} (.-wrap ^{:go/pos {:name-pos [923 5]}} s) 4) 0)
+        ^{:go/pos {:tok-pos [924 11]}} (set! ^{:go/pos {:dot [924 4] :name-pos [924 5]}} (.-adler ^{:go/pos {:name-pos [924 3]}} s) ^{:go/pos {:dot [924 14] :name-pos [924 15]}} (.-check ^{:go/pos {:name-pos [924 13]}} s)))
+
+      ^{:go/pos {:if [926 2] :lbrace [926 72] :rbrace [928 2]}} (when ^{:go/pos {:op-pos [926 58]}} (and ^:go/paren ^{:go/parens [[[926 5] [926 56]]] :go/pos {:op-pos [926 37]}} (or ^:go/paren ^{:go/parens [[[926 6] [926 35]]] :go/pos {:op-pos [926 21]}} (and ^{:go/apos {2 [926 19]} :go/pos {:op-pos [926 16]}} (== ^{:go/pos {:name-pos [926 7]}} consumed 0) ^{:go/apos {2 [926 34]} :go/pos {:op-pos [926 31]}} (== ^{:go/pos {:name-pos [926 24]}} outPos 0)) ^{:go/pos {:op-pos [926 46]}} (== ^{:go/pos {:name-pos [926 40]}} flush ^{:go/pos {:name-pos [926 49]}} zFinish)) ^{:go/pos {:op-pos [926 65]}} (== ^{:go/pos {:name-pos [926 61]}} ret ^{:go/pos {:name-pos [926 68]}} zOK))
+        ^{:go/pos {:tok-pos [927 7]}} (set! ^{:go/pos {:name-pos [927 3]}} ret ^{:go/pos {:name-pos [927 9]}} zBufError))
+
+      ^{:go/pos {:name-pos [929 9]}} ret)))

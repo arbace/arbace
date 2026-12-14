@@ -1,0 +1,58 @@
+#!/bin/bash
+# b2j, the JVM class-file crop's lifter (doc/jvm/B2J.md; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): class files as Java
+# forms, each method's bytecode with its control flow explicit (a loop over a switch on the block number, the operand stack
+# and the locals typed variables), and the lifted classes run by the Java forms' interpreter. The lifter is arbace.jvm.b2j (a
+# crop's namespace, evaluated from the checkout on the executable: ARBACE_PATH). No JVM runs.
+#
+#   bin/b2j lift [-o DIR] PATH...
+#                         the Java forms of class files, directories or jars: one form a class on stdout, or DIR/NAME.ae; a
+#                         class b2j refuses its line "b2j: refused KIND CLASS[.METHOD]: WHY" on stderr (status 3 when one is)
+#   bin/b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
+#                         MAIN's main run from CP's classes lifted (directories and jars, ':'-separated; default .), as
+#                         `java -cp CP MAIN ARG...` runs it, under bin/jvmi run's rules (jtreg's: an uncaught exception status
+#                         1, another thread's 97, a class that does not load 126); a class the run needs that b2j refuses:
+#                         its line on stderr, status 3
+#   bin/b2j run [-cp CP] --init NS [PRE...]
+#                         the frozen jar's namespaces, as bin/jvmi's frozen corpus runs them (NS's __init lifted, defined,
+#                         initialized; one line, status 0 or 1)
+#   bin/b2j units [--only NAME,...]
+#                         the unit cases (test/jvm/b2j/, and the fixtures track's test/jvm/fixtures/b2j/ when present): each
+#                         case's class files run both ways on the same executable, bin/jvmi run's and bin/b2j run's, stdout,
+#                         stderr and status equal; the negative controls (a case's lifted run judged against another case's
+#                         run) must fail
+#
+# The executable: B2J_EXE, else JVMI_EXE, else ARBACE_HOST_EXE (the tools' host, stage 0).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+fail() { echo "b2j: $*" >&2; exit 1; }
+
+exe() {
+  local e=${B2J_EXE:-${JVMI_EXE:-${ARBACE_HOST_EXE:-}}}
+  [ -n "$e" ] || { . "$root/bin/lib/host.bash"; e=$(arbace_host_exe); }
+  [ -x "$e" ] || fail "no executable (B2J_EXE, JVMI_EXE or ARBACE_HOST_EXE): $e"
+  echo "$e"
+}
+
+# under an address-space cap (ulimit -v, bin/lib/limit.bash's ARBACE_MEM_GIB) the executable's mapping and the Go runtime's
+# reservations take most of it before the heap does (stage 0: an 803 MB file, VmSize 2.2 GB at start); the heap's soft limit
+# (GOMEMLIMIT) is then what the cap leaves, the GC working near it rather than mmap failing ("out of memory" at 1.1 GB in use
+# under 3 GiB with GOMEMLIMIT at 2304 MiB, arbace.classes.emit; doc/jvm/B2J.md, "Memory")
+memlimit() {
+  local e=$1 cap bin lim cur
+  cap=$(ulimit -v); [ "$cap" != unlimited ] || return 0
+  bin=$(( $(stat -c %s "$e") / 1048576 ))
+  lim=$(( cap / 1024 - bin - 1300 ))
+  [ $lim -ge 256 ] || return 0
+  cur=${GOMEMLIMIT:-}; cur=${cur%MiB}
+  if [ -z "$cur" ] || ! [ "$cur" -eq "$cur" ] 2>/dev/null || [ "$cur" -gt $lim ]; then export GOMEMLIMIT=${lim}MiB; fi
+  # and the collector at half the live heap's growth (GOGC 50): the address space the heap reaches is never given back, a
+  # large array then finds none (java t04911's 138 MB block at 963 MB in use with GOGC 100)
+  [ -n "${GOGC:-}" ] || export GOGC=50
+}
+
+case "${1:-}" in
+  lift|run) e=$(exe); memlimit "$e"; ARBACE_PATH=$root exec "$e" -m arbace.jvm.b2j "$@" ;;
+  units) shift; e=$(exe); export B2J_EXE=$e; exec bash "$root/test/jvm/b2j/units.bash" "$@" ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,342 @@
+(ns arbace.repr.mlir.ops.scf
+  "scf's custom syntax (ML4, queue 633 track E2): the hand ports of mlir/lib/Dialect/SCF/IR/SCF.cpp's C++ parsers and
+  printers at llvmorg-23.1.5, each a parser and a printer registered with asm's register-op! (doc/mlir/ASM-API.md), and
+  the custom directive SwitchCases of scf.index_switch's declarative format. The ops (mlir/ods.edn: scf's 7 ops with a
+  custom parser): scf.execute_region, scf.for, scf.forall, scf.forall.in_parallel, scf.if, scf.parallel, scf.while.
+  The implicit terminators (SingleBlockImplicitTerminator: scf.yield, scf.reduce, scf.forall.in_parallel) are built by
+  their no-argument builders (SCF.cpp's ReduceOp::build, InParallelOp::build, SCFOps.td's YieldOp builder).
+  ForallOp::isNormalized's getConstantIntValue sees an SSA bound an arith.constant defines through the IR around the op
+  (verify-util's context over the section's forms, which the canonical printer binds; queue 633, P5: before it, a divergence
+  by design, the long form printed)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.ops.build :as b]))
+
+(set! *warn-on-reflection* true)
+
+(defn- implicit-yield [] '(op [] scf.yield [] :type (fn [] [])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.execute_region (SCF.cpp:146 ExecuteRegionOp::parse, :163 ExecuteRegionOp::print)
+
+(defn- execute-region-parse [p state]
+  (a/add-types! state (or (a/parse-optional-arrow-type-list p) []))
+  (when (a/parse-optional-keyword p "no_inline")
+    (a/add-attribute! state "no_inline" (b/unit-attr)))
+  (a/add-region! state (a/parse-region p []))
+  (b/add-attrs! state (a/parse-optional-attr-dict p)))
+
+(defn- execute-region-print [q op]
+  (a/print-optional-arrow-type-list q (a/op-result-types op))
+  (a/print-string q " ")
+  (when (a/op-attr op "no_inline") (a/print-string q "no_inline "))
+  (a/print-region q (first (a/op-regions op)) false true false)
+  (a/print-optional-attr-dict q (a/op-attrs op) ["no_inline"]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.for (SCF.cpp:496 printInitializationList, :512 ForOp::print, :532 ForOp::parse)
+
+(defn- print-initialization-list
+  "printInitializationList: `<prefix>(%inner = %outer, ...)`, nothing when there is no initializer."
+  [q block-args initializers ^String prefix]
+  (when (seq initializers)
+    (a/print-string q (str prefix "("))
+    (doseq [[i [arg init]] (map-indexed vector (map vector block-args initializers))]
+      (when (pos? i) (a/print-string q ", "))
+      (a/print-operand q arg) (a/print-string q " = ") (a/print-operand q init))
+    (a/print-string q ")")))
+
+(defn- for-print [q op]
+  (let [[lb ub step & inits] (a/op-operands op)
+        init-types (drop 3 (a/op-operand-types op))
+        region (first (a/op-regions op))
+        args (b/block-args (b/entry-block region))
+        [iv iv-type] (first args)]
+    (when (a/op-attr op "unsignedCmp") (a/print-string q " unsigned"))
+    (a/print-string q " ") (a/print-operand q iv) (a/print-string q " = ") (a/print-operand q lb)
+    (a/print-string q " to ") (a/print-operand q ub) (a/print-string q " step ") (a/print-operand q step)
+    (print-initialization-list q (map first (rest args)) inits " iter_args")
+    (when (seq inits)
+      (a/print-string q " -> (") (b/print-types q init-types) (a/print-string q ")"))
+    (a/print-string q " ")
+    (when-not (= 'index (b/printer-type-value q iv-type))
+      (a/print-string q " : ") (a/print-type q iv-type) (a/print-string q " "))
+    (a/print-region q region false (boolean (seq inits)) false)
+    (a/print-optional-attr-dict q (a/op-attrs op) ["unsignedCmp"])))
+
+(defn- parse-assignment-list
+  "OpAsmParser::parseAssignmentList (OpImplementation.h): parseOptionalAssignmentList, `expected '('` when absent."
+  [p]
+  (or (a/parse-optional-assignment-list p)
+      (a/emit-error p (a/get-current-location p) "expected '('")))
+
+(defn- for-parse [p state]
+  (when (a/parse-optional-keyword p "unsigned")
+    (a/add-attribute! state "unsignedCmp" (b/unit-attr)))
+  (let [iv (a/parse-operand p)
+        _ (a/parse-equal p)
+        lb (a/parse-operand p)
+        _ (a/parse-keyword p "to")
+        ub (a/parse-operand p)
+        _ (a/parse-keyword p "step")
+        step (a/parse-operand p)
+        has-iter-args (a/parse-optional-keyword p "iter_args")
+        pairs (when has-iter-args (parse-assignment-list p))
+        types (when has-iter-args (a/parse-arrow-type-list p))
+        _ (when-not (= (inc (count pairs)) (inc (count types)))
+            (a/emit-error p (a/get-name-loc p) "mismatch in number of loop-carried values and defined values"))
+        type (if (a/parse-optional-colon p) (a/parse-type p) 'index)
+        region-args (into [{:ssa iv :type type}] (map (fn [[arg _] t] (assoc arg :type t)) pairs types))
+        body (b/ensure-terminator (a/parse-region p region-args) (implicit-yield))]
+    (a/add-types! state (vec types))
+    (a/add-region! state body)
+    (a/resolve-operand p lb type state)
+    (a/resolve-operand p ub type state)
+    (a/resolve-operand p step type state)
+    (doseq [[[_ operand] t] (map vector pairs types)] (a/resolve-operand p operand t state))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.forall (SCF.cpp:1102 ForallOp::print, :1137 ForallOp::parse) and scf.forall.in_parallel (:1862, :1870)
+
+(def ^:private dynamic Long/MIN_VALUE) ; ShapedType::kDynamic
+
+(defn- dynamic-index-list
+  "ViewLikeInterface.cpp's parseDynamicIndexList / printDynamicIndexList (E1's port, resolved at run time)."
+  [which]
+  (requiring-resolve (case which :parse 'arbace.repr.mlir.ops.directives/parse-dynamic-index-list
+                               :print 'arbace.repr.mlir.ops.directives/print-dynamic-index-list)))
+
+(defn- parse-index-list
+  "parseDynamicIndexList(parser, values, integers, /*valueTypes=*/nullptr, Delimiter::Paren): [operands integers-attr]."
+  [p]
+  (let [[values integers] ((dynamic-index-list :parse) p false :paren)] [values integers]))
+
+(defn- print-index-list [q op values integers]
+  ((dynamic-index-list :print) q op values integers nil nil :paren))
+
+(defn- const-int
+  "getConstantIntValue (StaticValueUtils.cpp) of an SSA value: the integer of the ConstantLike op that defines it (its
+  IntegerAttr `value`), nil when none or when the IR around the op is not known (no section's forms)."
+  [v]
+  (let [d ((requiring-resolve 'arbace.repr.mlir.ops.verify-util/defining-op) v)]
+    (when (and d (a/op-has-trait? (a/op-name d) "::mlir::OpTrait::ConstantLike"))
+      (let [x ((requiring-resolve 'arbace.repr.mlir.ops.common/int-value) (a/op-attr d "value"))]
+        (when x (try (long x) (catch Throwable _ nil)))))))
+
+(defn- all-equal?
+  "ForallOp::isNormalized's allEqual over a mixed list (SCF.cpp:1309-1317 at llvmorg-23.1.5): every entry's
+  getConstantIntValue equal to `v`, a static entry's its integer, a dynamic entry's the constant that defines its SSA value
+  (`values`, the list's operands as verify-util's values, nil when not known)."
+  [integers values ^long v]
+  (let [vs (java.util.ArrayDeque.)]
+    (doseq [x values] (.add vs (if (nil? x) ::unknown x)))
+    (every? (fn [x] (if (= dynamic x)
+                      (let [e (.poll vs) c (when (and e (not= e ::unknown) (not (contains? a/*broken* :forall-constants))) (const-int e))]
+                        (and c (= v (long c))))
+                      (= v (long x))))
+            (b/array-values integers))))
+
+(defn- forall-print [q op]
+  (let [[nl nu ns no] (b/array-values (a/op-attr op "operandSegmentSizes"))
+        operands (vec (a/op-operands op))
+        lbs (subvec operands 0 nl) ubs (subvec operands nl (+ nl nu))
+        steps (subvec operands (+ nl nu) (+ nl nu ns)) outs (subvec operands (+ nl nu ns) (+ nl nu ns no))
+        region (first (a/op-regions op))
+        args (map first (b/block-args (b/entry-block region)))
+        n-ivs (- (count args) no)
+        slb (a/op-attr op "staticLowerBound") sub (a/op-attr op "staticUpperBound") sst (a/op-attr op "staticStep")
+        vals (vec (or ((requiring-resolve 'arbace.repr.mlir.ops.verify-util/operand-values) op) (repeat (count operands) nil)))
+        lb-vals (subvec vals 0 (min nl (count vals))) step-vals (subvec vals (min (+ nl nu) (count vals)) (min (+ nl nu ns) (count vals)))]
+    (a/print-string q " (") (b/print-values q (take n-ivs args))
+    (if (and (all-equal? slb lb-vals 0) (all-equal? sst step-vals 1))
+      (do (a/print-string q ") in ") (print-index-list q op ubs sub))
+      (do (a/print-string q ") = ") (print-index-list q op lbs slb)
+          (a/print-string q " to ") (print-index-list q op ubs sub)
+          (a/print-string q " step ") (print-index-list q op steps sst)))
+    (print-initialization-list q (drop n-ivs args) outs " shared_outs")
+    (a/print-string q " ")
+    (when (> (count args) n-ivs)
+      (a/print-string q "-> (") (b/print-types q (a/op-result-types op)) (a/print-string q ") "))
+    (a/print-region q region false (boolean (seq (a/op-result-types op))) false)
+    (a/print-optional-attr-dict q (a/op-attrs op)
+                                ["operandSegmentSizes" "staticLowerBound" "staticUpperBound" "staticStep"])))
+
+(defn- implicit-in-parallel
+  "InParallelOp::build (SCF.cpp:1831): a region with one empty block."
+  []
+  (list 'op [] 'scf.forall.in_parallel [] :regions [(list 'region (b/new-block []))] :type '(fn [] [])))
+
+(defn- forall-parse [p state]
+  (let [ivs (a/parse-argument-list p :paren false false)
+        n (count ivs)
+        [lbs slb ubs sub steps sst]
+        (if (a/parse-optional-keyword p "in")
+          (let [[ubs sub] (parse-index-list p)]
+            (b/resolve-operands-one p ubs 'index state)
+            [[] (b/dense-i64-array (repeat n 0)) ubs sub [] (b/dense-i64-array (repeat n 1))])
+          (let [_ (a/parse-equal p)
+                [lbs slb] (parse-index-list p)
+                _ (b/resolve-operands-one p lbs 'index state)
+                _ (a/parse-keyword p "to")
+                [ubs sub] (parse-index-list p)
+                _ (b/resolve-operands-one p ubs 'index state)
+                _ (a/parse-keyword p "step")
+                [steps sst] (parse-index-list p)
+                _ (b/resolve-operands-one p steps 'index state)]
+            [lbs slb ubs sub steps sst]))
+        outs-loc (a/get-current-location p)
+        [pairs types] (if (a/parse-optional-keyword p "shared_outs")
+                        (let [pairs (parse-assignment-list p)
+                              types (or (a/parse-optional-arrow-type-list p) [])]
+                          (b/resolve-operands-at p (map second pairs) types outs-loc state)
+                          [pairs types])
+                        [[] []])
+        _ (a/add-types! state (vec types))
+        region-args (into (mapv #(assoc % :type 'index) ivs) (map (fn [[arg _] t] (assoc arg :type t)) pairs types))
+        region (b/ensure-terminator (a/parse-region p region-args) (implicit-in-parallel))]
+    (a/add-region! state region)
+    (b/add-attrs! state (a/parse-optional-attr-dict p))
+    (a/add-attribute! state "staticLowerBound" slb)
+    (a/add-attribute! state "staticUpperBound" sub)
+    (a/add-attribute! state "staticStep" sst)
+    (a/add-attribute! state "operandSegmentSizes"
+                      (b/dense-i32-array [(count lbs) (count ubs) (count steps) (count pairs)]))))
+
+(defn- in-parallel-print [q op]
+  (a/print-string q " ")
+  (a/print-region q (first (a/op-regions op)) false false false)
+  (a/print-optional-attr-dict q (a/op-attrs op) []))
+
+(defn- in-parallel-parse [p state]
+  (a/add-region! state (b/ensure-block (a/parse-region p [])))
+  (b/add-attrs! state (a/parse-optional-attr-dict p)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.if (SCF.cpp:2040 IfOp::parse, :2073 IfOp::print)
+
+(defn- if-parse [p state]
+  (let [c (a/parse-operand p)]
+    (a/resolve-operand p c 'i1 state)
+    (a/add-types! state (or (a/parse-optional-arrow-type-list p) []))
+    (let [then (b/ensure-terminator (a/parse-region p []) (implicit-yield))
+          else (if (a/parse-optional-keyword p "else")
+                 (b/ensure-terminator (a/parse-region p []) (implicit-yield))
+                 (list 'region))]
+      (a/add-region! state then)
+      (a/add-region! state else))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+(defn- if-print [q op]
+  (let [[then else] (a/op-regions op)
+        types (a/op-result-types op)
+        terms (boolean (seq types))]
+    (a/print-string q " ") (a/print-operand q (first (a/op-operands op)))
+    (when terms (a/print-string q " -> (") (b/print-types q types) (a/print-string q ")"))
+    (a/print-string q " ")
+    (a/print-region q then false terms false)
+    (when-not (b/region-empty? else)
+      (a/print-string q " else ")
+      (a/print-region q else false terms false))
+    (a/print-optional-attr-dict q (a/op-attrs op) [])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.parallel (SCF.cpp:2867 ParallelOp::parse, :2934 ParallelOp::print)
+
+(defn- parallel-parse [p state]
+  (let [ivs (a/parse-argument-list p :paren false false)
+        n (count ivs)
+        _ (a/parse-equal p)
+        lower (a/parse-operand-list p n :paren)
+        _ (b/resolve-operands-one p lower 'index state)
+        _ (a/parse-keyword p "to")
+        upper (a/parse-operand-list p n :paren)
+        _ (b/resolve-operands-one p upper 'index state)
+        _ (a/parse-keyword p "step")
+        steps (a/parse-operand-list p n :paren)
+        _ (b/resolve-operands-one p steps 'index state)
+        inits (if (a/parse-optional-keyword p "init") (a/parse-operand-list p :paren) [])
+        types (or (a/parse-optional-arrow-type-list p) [])
+        _ (a/add-types! state (vec types))
+        body (a/parse-region p (mapv #(assoc % :type 'index) ivs))]
+    (a/add-attribute! state "operandSegmentSizes"
+                      (b/dense-i32-array [(count lower) (count upper) (count steps) (count inits)]))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))
+    (b/resolve-operands-at p inits types (a/get-name-loc p) state)
+    (a/add-region! state (b/ensure-terminator body '(op [] scf.reduce [] :type (fn [] []))))))
+
+(defn- parallel-print [q op]
+  (let [[nl nu ns ni] (b/array-values (a/op-attr op "operandSegmentSizes"))
+        operands (vec (a/op-operands op))
+        region (first (a/op-regions op))]
+    (a/print-string q " (") (b/print-values q (map first (b/block-args (b/entry-block region))))
+    (a/print-string q ") = (") (b/print-values q (subvec operands 0 nl))
+    (a/print-string q ") to (") (b/print-values q (subvec operands nl (+ nl nu)))
+    (a/print-string q ") step (") (b/print-values q (subvec operands (+ nl nu) (+ nl nu ns)))
+    (a/print-string q ")")
+    (when (pos? ni)
+      (a/print-string q " init (") (b/print-values q (subvec operands (+ nl nu ns) (+ nl nu ns ni))) (a/print-string q ")"))
+    (a/print-optional-arrow-type-list q (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q region false true false)
+    (a/print-optional-attr-dict q (a/op-attrs op) ["operandSegmentSizes"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf.while (SCF.cpp:3315 WhileOp::parse, :3355 WhileOp::print)
+
+(defn- while-parse [p state]
+  (let [pairs (or (a/parse-optional-assignment-list p) [])
+        type-loc (a/get-current-location p)
+        ft (b/parse-colon-typed p b/function-type?)
+        [_ ins outs] (b/type-value p ft)]
+    (a/add-types! state (vec outs))
+    (when-not (= (count ins) (count pairs))
+      (a/emit-error p type-loc (str "expected as many input types as operands (expected " (count pairs) " got " (count ins) ")")))
+    (b/resolve-operands-at p (map second pairs) ins (a/get-current-location p) state)
+    (let [before (a/parse-region p (mapv (fn [[arg _] t] (assoc arg :type t)) pairs ins))
+          _ (a/parse-keyword p "do")
+          after (a/parse-region p [])]
+      (a/add-region! state before)
+      (a/add-region! state after)
+      (b/add-attrs! state (a/parse-optional-attr-dict-with-keyword p)))))
+
+(defn- while-print [q op]
+  (let [[before after] (a/op-regions op)]
+    (print-initialization-list q (map first (b/block-args (b/entry-block before))) (a/op-operands op) " ")
+    (a/print-string q " : ")
+    (b/print-functional-type q (a/op-operand-types op) (a/op-result-types op))
+    (a/print-string q " ")
+    (a/print-region q before false true false)
+    (a/print-string q " do ")
+    (a/print-region q after true true false)
+    (a/print-optional-attr-dict-with-keyword q (a/op-attrs op) [])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<SwitchCases>($cases, $caseRegions) of scf.index_switch (SCF.cpp:3743 parseSwitchCases, :3762 printSwitchCases)
+
+(defn- parse-switch-cases
+  "parseSwitchCases: [cases caseRegions], `case N {region}` while the keyword follows."
+  [p & _]
+  (loop [values [] regions []]
+    (if (a/parse-optional-keyword p "case")
+      (let [v (a/parse-integer p)
+            r (a/parse-region p [])]
+        (recur (conj values v) (conj regions r)))
+      [(b/dense-i64-array values) regions])))
+
+(defn- print-switch-cases [q _op cases case-regions]
+  (doseq [[v r] (map vector (b/array-values cases) case-regions)]
+    (a/print-new-line q)
+    (a/print-string q (str "case " v " "))
+    (a/print-region q r false true false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-op! "scf.execute_region" {:parse execute-region-parse :print execute-region-print})
+(a/register-op! "scf.for" {:parse for-parse :print for-print})
+(a/register-op! "scf.forall" {:parse forall-parse :print forall-print})
+(a/register-op! "scf.forall.in_parallel" {:parse in-parallel-parse :print in-parallel-print})
+(a/register-op! "scf.if" {:parse if-parse :print if-print})
+(a/register-op! "scf.parallel" {:parse parallel-parse :print parallel-print})
+(a/register-op! "scf.while" {:parse while-parse :print while-print})
+(a/register-directive! "scf.SwitchCases" {:parse parse-switch-cases :print print-switch-cases})

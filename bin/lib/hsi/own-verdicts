@@ -1,0 +1,235 @@
+#!/bin/bash
+# bin/hsi own-verdicts [--record | --check]: which programs of hsi's run corpora carry a verdict of their own (the user's
+# decision of 2026-11-07: a test's own verdict is a judge no toolchain made), as test/haskell/own-verdicts.tsv lists them:
+#   ID<TAB>EXIT<TAB>STDOUT<TAB>STDERR      EXIT the status the test expects (all.T's exit_code, default 0; nofib 0), STDOUT
+#                                           and STDERR the expected outputs shipped with it, relative to its directory
+#                                           (GHC's testsuite: NAME.stdout and NAME.stderr, a missing .stderr an empty one, as
+#                                           the testsuite driver takes it, a missing .stdout too since queue 325; nofib: NAME.faststdout or NAME.stdout and
+#                                           NAME.stderr, or since hs-judge-1120 the shipped file a program's boot.sh copies
+#                                           into NAME.stdout in the fast mode: awards' awards.out_template), "-" for an
+#                                           expected empty output; STDOUT "ignore" a test all.T gives
+#                                           ignore_stdout, its stdout not compared (D435-2 (a)), "boot:NAME.stdout" a nofib
+#                                           program whose boot.sh makes its expected output from a shipped generator, its digest
+#                                           in test/haskell/eval/boot.edn (D-HSJ-2 (a), bin/hsi boot remakes it)
+# A program is listed when its shipped expectations are exactly what GHC 9.14.1's recorded -O0 run gave
+# (test/haskell/ref-ghc914.edn: the status, the SHA-256 of stdout and of stderr): then bin/hsi check judges it by the
+# shipped files alone (its verdict the test's own, the record not read) and the verdict is the same either way. The
+# others keep the recorded run (0.5: a toolchain's record). No run: the trees and the record are read.
+# Queue 325g, DECISION 2 (a) (the user, 2026-11-17): Arbace's samples (test/haskell/eval/samples) and the synthetic corpus
+# (test/haskell/eval/synthetic) by their reviewed golden files, NAME.stdout, NAME.stderr (none: empty) and NAME.exit (none: 0)
+# beside each program (the synthetic corpus's written by its generator, test/haskell/eval/gen.ae, from its own model of each
+# line), listed when GHC's recorded run is the same (doc/haskell/HASKELL-EVAL-SURVEY.md, "As built: queue 325g").
+# Queue 435: the testsuite's and nofib's programs that ship no expected output GHC's run confirms, by their reviewed golden files
+# (test/haskell/eval/golden/ID.stdout, ID.stderr none: empty, ID.exit none: 0; reviewed in golden/AREA.edn, bin/hsi golden),
+# listed as golden:NAME.stdout and golden:NAME.stderr; a testsuite test's shipped files as the driver takes them
+# (testlib.py's find_expected_file: the x86_64-unknown-linux and word size 64 variants first). Queue 444: a program GHC did not
+# build at record-ref (:no-build) by its golden file alone, its review marked :no-run (no run to agree with).
+#   --record   writes the list (by hand, beside a new record-ref)
+#   --check    the list against a fresh computation (exit 1 on a difference); default: prints the counts
+# HF10-P35 (a): beside it, test/haskell/own-verdicts-pending.tsv (the same columns): the run tests of eval-corpora.edn's
+# :testsuite-core directories that GHC's record does not have yet (generics/, added before the oracle window records its runs),
+# each with its shipped NAME.stdout (- when none is shipped: an expected empty stdout, as the testsuite driver reads it): bin/hsi check judges them by these files alone, as the testsuite driver compares (its
+# modify_lines: the last line's newline not compared), and a run that needs GHC's STG (haskell-stg-progs) is :oracle-pending,
+# not run. The list empties when record-ref records them (then they are own-verdicts.tsv's, or the record's).
+# HES87 (a): beside it, test/haskell/threaded-way.tsv (ID<TAB>WAYS): the testsuite's tests all.T runs only in threaded ways
+# (only_ways, every way a threaded one: threaded1, threaded2, nonmoving_thr, profthreaded) whose recorded normal-way run is not
+# their own verdict (its status not all.T's, or its stdout or stderr not the shipped file, a missing one empty): the
+# non-threaded RTS's refusal (an uncaught exception, "requires -threaded", another output). bin/hsi check records hsi's match
+# of such a run :threaded-way (deferred), not a pass, until HES84 (a)'s threaded references. --record and --check take it too.
+# Since HES84 (a) the plan builds such a test -threaded (test/haskell/eval/run_plan.ae) and its record is the threaded way's: it
+# is never listed (the list is empty unless a threaded-only test loses its -threaded).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/hsi/boot-stdin.bash" # HES102: boot_stdin_name
+mode=${1:-}
+ref=$root/test/haskell/ref-ghc914.edn list=$root/test/haskell/own-verdicts.tsv pend=$root/test/haskell/own-verdicts-pending.tsv
+tests=$root/.tmp/hsi/ghc-9.14.1/testsuite/tests nofib=$root/.tmp/hsi/nofib
+[ -d "$tests" ] || "$root/bin/hsi" pins --fetch >&2
+work=$root/.tmp/hsi/own-verdicts; rm -rf "$work"; mkdir -p "$work"
+ae() { ARBACE_PATH=$root "$("$root/bin/hsi" exe)" "$@"; }
+# the testsuite's tests with their expected status (run_plan's EXIT)
+ae "$root/test/haskell/eval/run_plan.ae" "$root/test/haskell/eval/testsuite-run.edn" "$tests" - 2> "$work/plan.notes" |
+  awk -F'\t' '{print $1 "\t" $2 "\t" $7 "\t" $8 "\t" $5}' > "$work/testsuite.tsv"
+empty=$(printf '' | sha256sum | cut -c1-64)
+sha() { if [ -f "$1" ]; then sha256sum < "$1" | cut -c1-64; else echo "$empty"; fi; }
+# expected_file DIR BASE: the testsuite driver's choice among BASE's platform variants (testlib.py's find_expected_file, the
+# record's host x86_64-unknown-linux, word size 64), BASE when none exists
+expected_file() {
+  local v; for v in -ws-64-x86_64-unknown-linux -x86_64-unknown-linux -ws-64-linux -linux -ws-64 ""; do
+    [ -f "$1/$2$v" ] && { echo "$2$v"; return; }; done; echo "$2"; }
+: > "$work/new.tsv"
+n=0 own=0
+# ignore_stdout ID: all.T gives the test ignore_stdout (test/haskell/eval/testsuite-run.edn's :ignore-stdout, as bin/lib/hsi/check reads it)
+ignore_stdout() {
+  case $1 in testsuite/*) ;; *) return 1 ;; esac
+  local id=${1#testsuite/}
+  grep -F ":dir \"${id%/*}\", :name \"${id##*/}\"," "$root/test/haskell/eval/testsuite-run.edn" | grep -q ':ignore-stdout true'
+}
+while IFS= read -r line; do
+  id=$(sed -n 's/^{:id "\([^"]*\)".*/\1/p' <<< "$line"); [ -n "$id" ] || continue
+  n=$((n + 1))
+  rst=$(sed -n 's/.* :status \([^ ]*\) .*/\1/p' <<< "$line")
+  rso=$(sed -n 's/.* :stdout "\([0-9a-f]*\)".*/\1/p' <<< "$line"); rse=$(sed -n 's/.* :stderr "\([0-9a-f]*\)".*/\1/p' <<< "$line")
+  gd=$root/test/haskell/eval/golden
+  # queue 444: a program GHC did not build at record-ref (:no-build, no run to agree with) is listed by its reviewed golden
+  # file alone (its review says so, :no-run; bin/hsi golden checks it): the test's own verdict, as the pending list's
+  if [ "$rst" = :no-build ] && [ -f "$gd/$id.stdout" ]; then
+    d=$gd/$(dirname "$id"); name=$(basename "$id"); exit=0; [ ! -f "$d/$name.exit" ] || exit=$(cat "$d/$name.exit")
+    printf '%s\t%s\t%s\t%s\n' "$id" "$exit" "golden:$name.stdout" "$([ -f "$d/$name.stderr" ] && echo "golden:$name.stderr" || echo -)" >> "$work/new.tsv"
+    own=$((own + 1)); continue
+  fi
+  # hs-judge-1120, round 5 (the main session, 2026-11-20): a nofib program whose GHC record holds no completed run (:no-build, or
+  # killed at record-ref's limit: 137, 152) and that something runs (not n/a in test/haskell/eval/golden/na.tsv) is listed by
+  # nofib's own expected output alone, as its driver takes it (mk/target.mk, runstdtest: NAME.faststdout, else NAME.stdout, else
+  # an empty stdout, -o1's default /dev/null; NAME.faststderr, else NAME.stderr, else empty; status 0): the 29 NofibUtils
+  # programs, fannkuch-redux and minimax; HES102 (hs-speed, 2026-11-22): also one whose stdin its boot.sh makes (boot.edn's :stdin,
+  # bin/lib/hsi/boot-stdin.bash), its record a run without it (k-nucleotide: GHC's run read an empty genome and faulted, 139)
+  if [[ $id == nofib/* ]] && { [ "$rst" = :no-build ] || [ "$rst" = 137 ] || [ "$rst" = 152 ] || [ -n "$(boot_stdin_name "$id")" ]; } && [ ! -f "$gd/$id.stdout" ] &&
+     ! grep -qP "^\Q$id\E\t" "$gd/na.tsv"; then
+    d=$nofib/${id#nofib/}; name=$(basename "$d"); so=- se=-
+    for f in "$name.faststdout" "$name.stdout"; do [ -f "$d/$f" ] && { so=$f; break; }; done
+    for f in "$name.faststderr" "$name.stderr"; do [ -f "$d/$f" ] && { se=$f; break; }; done
+    printf '%s\t0\t%s\t%s\n' "$id" "$so" "$se" >> "$work/new.tsv"
+    own=$((own + 1)); continue
+  fi
+  [ -n "$rso" ] || continue
+  if [ -f "$gd/$id.stdout" ]; then
+    # queue 435: a testsuite or nofib program with a reviewed golden file (test/haskell/eval/golden/ID.stdout, ID.stderr none:
+    # empty, ID.exit none: 0; each line reviewed in test/haskell/eval/golden/AREA.edn, bin/hsi golden), listed when it is GHC's
+    # recorded run; one that is not is a review left open: reported, and --check fails
+    d=$gd/$(dirname "$id"); name=$(basename "$id"); so=$name.stdout; se=$name.stderr
+    exit=0; [ ! -f "$d/$name.exit" ] || exit=$(cat "$d/$name.exit")
+    if ! { [ "$rst" = "$exit" ] && [ "$(sha "$d/$so")" = "$rso" ] && [ "$(sha "$d/$se")" = "$rse" ]; }; then
+      echo "$id" >> "$work/golden-differs.txt"; continue
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$id" "$exit" "golden:$so" "$([ -f "$d/$se" ] && echo "golden:$se" || echo -)" >> "$work/new.tsv"
+    own=$((own + 1)); continue
+  fi
+  case $id in
+    testsuite/*)
+      IFS=$'\t' read -r _ dir exit name _ <<< "$(awk -F'\t' -v i="$id" '$1 == i' "$work/testsuite.tsv")"
+      [ -n "${dir:-}" ] || continue
+      # (queue 325: a test that ships no NAME.stdout expects an empty one, as the testsuite driver's compare_outputs reads a
+      # missing expected file and as the pending list below already takes it; the record must still agree)
+      # (queue 435: the expected file the driver takes, testlib.py's find_expected_file: NAME.stdout-ws-64-x86_64-unknown-linux,
+      # -x86_64-unknown-linux, -ws-64-linux, -linux, -ws-64, then NAME.stdout, the first that exists; the record's host's)
+      d=$tests/$dir; so=$(expected_file "$d" "$name.stdout"); se=$(expected_file "$d" "$name.stderr")
+      # D435-2 (a) (the main session, 2026-11-20): a test all.T gives ignore_stdout is judged as the driver judges it, by its status
+      # and stderr, its stdout not compared (the column "ignore"; bin/hsi check's ign): T15892, T23071, conc065, conc066, conc067
+      ! ignore_stdout "$id" || so=ignore ;;
+    nofib/*)
+      d=$nofib/${id#nofib/}; name=$(basename "$d"); exit=0; so=""
+      for f in "$name.faststdout" "$name.stdout"; do [ -f "$d/$f" ] && { so=$f; break; }; done
+      # hs-judge-1120: a program that ships no expected file but whose boot.sh writes it from a shipped one (nofib's mk:
+      # `boot :: NAME.stdout`): awards' boot.sh writes awards.stdout as awards.out_template concatenated REPS times, 1 in the
+      # fast mode record-ref runs (FAST_OPTS 2000), so the template itself (its 2,000 lines are main's 2,000 prints, period 100)
+      [ -n "$so" ] || case $id in nofib/spectral/awards) so=awards.out_template ;; esac
+      # D-HSJ-2 (a): one whose boot.sh runs a shipped generator (fasta's fasta-c.c), too large to commit: test/haskell/eval/boot.edn
+      # keeps the output's digest and size (Arbace made it: bin/hsi boot), listed when they are GHC's recorded run
+      if [ -z "$so" ]; then
+        bl=$(grep -F " \"$id\" {" "$root/test/haskell/eval/boot.edn" || true)
+        [ -n "$bl" ] || continue
+        bsha=$(sed -n 's/.* :stdout "\([0-9a-f]*\)".*/\1/p' <<< "$bl"); bby=$(sed -n 's/.* :bytes \([0-9]*\).*/\1/p' <<< "$bl")
+        rby=$(sed -n 's/.* :bytes \([0-9]*\) .*/\1/p' <<< "$line")
+        if [ "$rst" = 0 ] && [ "$bsha" = "$rso" ] && [ "$bby" = "$rby" ] && [ "$(sha "$d/$name.stderr")" = "$rse" ]; then
+          printf '%s\t0\t%s\t%s\n' "$id" "boot:$name.stdout" "$([ -f "$d/$name.stderr" ] && echo "$name.stderr" || echo -)" >> "$work/new.tsv"
+          own=$((own + 1))
+        else
+          echo "$id" >> "$work/golden-differs.txt"
+        fi
+        continue
+      fi
+      se=$name.stderr ;;
+    samples/*|synthetic/*)
+      # queue 325g, DECISION 2 (a): the reviewed golden files beside the program (NAME.stdout, NAME.stderr when not empty,
+      # NAME.exit when not 0; the synthetic corpus's written by test/haskell/eval/gen.ae); one that is not GHC's recorded
+      # run is a review left open: reported, and --check fails
+      d=$root/test/haskell/eval/${id%%/*}; name=${id#*/}; so=$name.stdout; se=$name.stderr
+      [ -f "$d/$so" ] || continue
+      exit=0; [ ! -f "$d/$name.exit" ] || exit=$(cat "$d/$name.exit")
+      if ! { [ "$rst" = "$exit" ] && [ "$(sha "$d/$so")" = "$rso" ] && [ "$(sha "$d/$se")" = "$rse" ]; }; then
+        echo "$id" >> "$work/golden-differs.txt"; continue
+      fi ;;
+    *) continue ;;
+  esac
+  [ "$rst" = "$exit" ] && { [ "$so" = ignore ] || [ "$(sha "$d/$so")" = "$rso" ]; } && [ "$(sha "$d/$se")" = "$rse" ] || continue
+  [ -f "$d/$se" ] || se=-
+  [ "$so" = ignore ] || [ -f "$d/$so" ] || so=-
+  printf '%s\t%s\t%s\t%s\n' "$id" "$exit" "$so" "$se" >> "$work/new.tsv"
+  own=$((own + 1))
+done < <(grep '^{' "$ref")
+LC_ALL=C sort -o "$work/new.tsv" "$work/new.tsv"
+# HF10-P35 (a): the testsuite-core tests without a recorded run, by their shipped files
+dirs=$(ae -e "(println (apply str (interpose \",\" (get-in (some #(when (= :testsuite-core (:id %)) %) (:corpora (read-string (slurp \"$root/test/haskell/eval-corpora.edn\")))) [:where :dirs]))))")
+ae "$root/test/haskell/eval/run_plan.ae" "$root/test/haskell/eval/testsuite-run.edn" "$tests" "$dirs" 2>> "$work/plan.notes" |
+  awk -F'\t' '{print $1 "\t" $2 "\t" $7 "\t" $8}' > "$work/core.tsv"
+grep -o '^{:id "[^"]*"' "$ref" | sed 's/^{:id "//; s/"$//' | LC_ALL=C sort -u > "$work/recorded.txt"
+: > "$work/pend.tsv"
+while IFS=$'\t' read -r id dir exit name; do
+  grep -qxF "$id" "$work/recorded.txt" && continue
+  # (gate B1: a test that ships no NAME.stdout expects an empty one, as the testsuite driver reads a missing expected
+  # file: unpack_sums_3, which the front end compiles, was :no-ref, in no class)
+  d=$tests/$dir; so=$name.stdout; [ -f "$d/$so" ] || so=-
+  se=$name.stderr; [ -f "$d/$se" ] || se=-
+  printf '%s\t%s\t%s\t%s\n' "$id" "$exit" "$so" "$se" >> "$work/pend.tsv"
+done < "$work/core.tsv"
+LC_ALL=C sort -o "$work/pend.tsv" "$work/pend.tsv"
+pendhdr() {
+  echo "# HF10-P35 (a) (bin/hsi own-verdicts): the run tests of eval-corpora.edn's :testsuite-core directories without GHC's recorded run"
+  echo "# (test/haskell/ref-ghc914.edn), judged by their own verdict until the oracle window records them: ID, the expected status, the"
+  echo "# shipped expected stdout and stderr (- an empty one), compared as the testsuite driver compares (the last newline not compared)"
+}
+# HES87 (a): the threaded-only tests whose recorded run is not their own verdict
+tw=$root/test/haskell/threaded-way.tsv
+grep -o ':dir "[^"]*", :name "[^"]*", .*(only_ways \[[^]]*\])' "$root/test/haskell/eval/testsuite-run.edn" |
+  sed 's/^:dir "\([^"]*\)", :name "\([^"]*\)".*(only_ways \[\([^]]*\)\])$/\1\t\2\t\3/' > "$work/ways.tsv" || true
+: > "$work/tw.tsv"
+while IFS=$'\t' read -r dir name ways; do
+  thr=1; for w in $ways; do case $w in *thr*) ;; *) thr=0 ;; esac; done
+  [ "$thr" = 1 ] || continue
+  id=testsuite/$dir/$name
+  line=$(grep -F "{:id \"$id\" " "$ref" || true); [ -n "$line" ] || continue
+  exit=$(awk -F'\t' -v i="$id" '$1 == i {print $3}' "$work/testsuite.tsv"); [ -n "$exit" ] || continue
+  # HES84 (a): a test the plan builds -threaded was recorded in its threaded way: its run is the test's own way's, not a refusal
+  awk -F'\t' -v i="$id" '$1 == i && (" " $5 " ") ~ / -threaded / {f = 1} END {exit !f}' "$work/testsuite.tsv" && continue
+  rst=$(sed -n 's/.* :status \([^ ]*\) .*/\1/p' <<< "$line")
+  rso=$(sed -n 's/.* :stdout "\([0-9a-f]*\)".*/\1/p' <<< "$line"); rse=$(sed -n 's/.* :stderr "\([0-9a-f]*\)".*/\1/p' <<< "$line")
+  d=$tests/$dir
+  [ "$rst" = "$exit" ] && [ "$(sha "$d/$name.stdout")" = "$rso" ] && [ "$(sha "$d/$name.stderr")" = "$rse" ] && continue
+  printf '%s\t%s\n' "$id" "$(echo $ways | tr -d '"' | tr ' ' ',')" >> "$work/tw.tsv"
+done < "$work/ways.tsv"
+LC_ALL=C sort -o "$work/tw.tsv" "$work/tw.tsv"
+twhdr() {
+  echo "# HES87 (a) (bin/hsi own-verdicts): the tests all.T runs only in threaded ways whose recorded normal-way run (test/haskell/ref-ghc914.edn)"
+  echo "# is not their own verdict: hsi's match of it is :threaded-way (deferred), not a pass. ID, all.T's only_ways"
+}
+hdr() {
+  echo "# hsi's programs judged by their own verdict (bin/hsi own-verdicts; the user's decision of 2026-11-07): ID, the expected"
+  echo "# status, the shipped expected stdout and stderr (relative to the test's directory; - an empty one); made from the trees and"
+  echo "# test/haskell/ref-ghc914.edn, each listed one's shipped expectations equal to GHC 9.14.1's recorded run (queue 444: a program GHC"
+  echo "# did not build, :no-build, by its reviewed golden file alone, its review marked :no-run; hs-judge-1120: stdout \"ignore\" a test"
+  echo "# all.T gives ignore_stdout, judged by status and stderr, D435-2 (a); boot:NAME.stdout the digest test/haskell/eval/boot.edn keeps"
+  echo "# of the output a nofib boot.sh makes, D-HSJ-2 (a))"
+}
+# queue 325g: the golden files GHC's recorded run does not confirm
+if [ -s "$work/golden-differs.txt" ]; then
+  echo "own-verdicts: $(wc -l < "$work/golden-differs.txt") golden files (the samples, the synthetic corpus, test/haskell/eval/golden) are not GHC's recorded run (a review left open): $(paste -sd' ' "$work/golden-differs.txt")" >&2
+  [ "$mode" != --check ] || exit 1
+fi
+case $mode in
+  --record) { hdr; cat "$work/new.tsv"; } > "$list"; echo "own-verdicts: $own of $n programs recorded in $list"
+    { twhdr; cat "$work/tw.tsv"; } > "$tw"; echo "own-verdicts: $(wc -l < "$work/tw.tsv") threaded-only tests without their own verdict recorded in $tw"
+    { pendhdr; cat "$work/pend.tsv"; } > "$pend"; echo "own-verdicts: $(wc -l < "$work/pend.tsv") tests without a recorded run, by their own verdict, recorded in $pend" ;;
+  --check)
+    grep -v '^#' "$list" > "$work/old.tsv" || true
+    if cmp -s "$work/old.tsv" "$work/new.tsv"; then echo "own-verdicts: $own of $n programs by their own verdict, the list current"
+    else echo "own-verdicts: the list differs from the trees and the record:"; diff "$work/old.tsv" "$work/new.tsv" | head -10; exit 1; fi
+    grep -v '^#' "$tw" > "$work/tw-old.tsv" 2> "$work/tw.err" || true
+    if cmp -s "$work/tw-old.tsv" "$work/tw.tsv"; then echo "own-verdicts: $(wc -l < "$work/tw.tsv") threaded-only tests without their own verdict, $tw current"
+    else echo "own-verdicts: $tw differs from the trees and the record:"; diff "$work/tw-old.tsv" "$work/tw.tsv" | head -10; exit 1; fi
+    grep -v '^#' "$pend" > "$work/pend-old.tsv" 2> "$work/pend.err" || true
+    if cmp -s "$work/pend-old.tsv" "$work/pend.tsv"; then echo "own-verdicts: $(wc -l < "$work/pend.tsv") tests without a recorded run, by their own verdict, $pend current"
+    else echo "own-verdicts: $pend differs from the trees and the record:"; diff "$work/pend-old.tsv" "$work/pend.tsv" | head -10; exit 1; fi ;;
+  *) echo "own-verdicts: $own of $n programs would be judged by their own verdict (--record writes $list)" ;;
+esac

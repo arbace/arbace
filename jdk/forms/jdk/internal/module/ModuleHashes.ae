@@ -1,0 +1,124 @@
+;; Converted from jdk26u src/java.base/share/classes/jdk/internal/module/ModuleHashes.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.module)
+
+(import '(java.io IOException InputStream UncheckedIOException)
+        '(java.lang.module ModuleReader ModuleReference)
+        '(java.nio.charset StandardCharsets)
+        '(java.security MessageDigest NoSuchAlgorithmException)
+        '(java.util Arrays Collections HashMap Map Map$Entry Objects Set TreeMap)
+        '(java.util.function Consumer Supplier)
+        '(java.util.stream Stream))
+
+(defclass ^:public ^:final ModuleHashes
+  (defclass ^:public ^:static ^:interface HashSupplier
+    (method generate ^byte/1 [this ^String algorithm]))
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^{:tag (Map String byte/1)} nameToHash)
+
+  (constructor [this ^String algorithm ^{:tag (Map String byte/1)} nameToHash]
+    (set! (.-algorithm this) (cast String (Objects/requireNonNull algorithm)))
+    (set! (.-nameToHash this) (Collections/unmodifiableMap nameToHash)))
+
+  (method ^:public algorithm ^String [this] algorithm)
+
+  (method ^:public names ^{:tag (Set String)} [this] (.keySet nameToHash))
+
+  (method ^:public hashFor ^byte/1 [this ^String mn]
+    (cast byte/1 (.get nameToHash mn)))
+
+  (method ^:public hashes ^{:tag (Map String byte/1)} [this] nameToHash)
+
+  (method ^:private ^:static computeHash ^byte/1 [^ModuleReader reader ^String algorithm]
+    (let [^:mutable ^MessageDigest md nil]
+      (try
+        (set! md (MessageDigest/getInstance algorithm))
+        (catch NoSuchAlgorithmException e (throw (IllegalArgumentException. e))))
+      (let [buf (new byte/1 (unchecked-multiply-int 32 1024))]
+        (try
+          (with-resources [^:final ^{:tag (Stream String)} stream (.list reader)]
+            (.forEach (.sorted stream)
+                      (let [md md]
+                        (lambda Consumer ^void [^String rn]
+                          (.update md (.getBytes rn StandardCharsets/UTF_8))
+                          (try
+                            (with-resources [^:final in (cast
+                                                          InputStream
+                                                          (.orElseThrow (.open reader rn)))]
+                              (let [^:mutable ^int n 0]
+                                (while (> (set! n (.read in buf)) 0) (.update md buf 0 n))))
+                            (catch IOException ioe (throw (UncheckedIOException. ioe))))))))
+          (catch IOException ioe (throw (UncheckedIOException. ioe))))
+        (.digest md))))
+
+  (method ^:static computeHash ^byte/1 [^{:tag (Supplier ModuleReader)} supplier ^String algorithm]
+    (try
+      (with-resources [^:final reader (cast ModuleReader (.get supplier))]
+        (ModuleHashes/computeHash reader algorithm))
+      (catch IOException ioe (throw (UncheckedIOException. ioe)))))
+
+  (method ^:static generate ^ModuleHashes [^{:tag (Set ModuleReference)} mrefs ^String algorithm]
+    (let [^{:tag (Map String byte/1)} nameToHash (^:diamond TreeMap.)]
+      (for-each [^ModuleReference mref mrefs]
+        (try
+          (with-resources [^:final reader (.open mref)]
+            (let [hash (ModuleHashes/computeHash reader algorithm)]
+              (.put nameToHash (.name (.descriptor mref)) hash)))
+          (catch IOException ioe (throw (UncheckedIOException. ioe)))))
+      (ModuleHashes. algorithm nameToHash)))
+
+  (method ^:public hashCode ^int [this]
+    (let [^:mutable h (.hashCode algorithm)]
+      (for-each [^{:tag (Map$Entry String byte/1)} e (.entrySet nameToHash)]
+        (set! h
+              (unchecked-add-int (unchecked-multiply-int h 31)
+                                 (.hashCode (cast String (.getKey e)))))
+        (set! h
+              (unchecked-add-int (unchecked-multiply-int h 31)
+                                 (Arrays/hashCode (cast byte/1 (.getValue e))))))
+      h))
+
+  (method ^:public equals ^boolean [this obj]
+    (if (not (instance? ModuleHashes obj))
+        false
+        (let [other (cast ModuleHashes obj)]
+          (if (or (not (.equals algorithm (.-algorithm other)))
+                  (not (== (.size nameToHash) (.size (.-nameToHash other)))))
+              false
+              (do
+                (for-each [^{:tag (Map$Entry String byte/1)} e (.entrySet nameToHash)]
+                  (let [name (cast String (.getKey e))
+                        hash (cast byte/1 (.getValue e))]
+                    (when-not (Arrays/equals hash (cast byte/1 (.get (.-nameToHash other) name)))
+                      (return false))))
+                true)))))
+
+  (method ^:public toString ^String [this]
+    (let [sb (StringBuilder. algorithm)]
+      (.append sb " ")
+      (.forEach (.sorted (.stream (.entrySet nameToHash)) (Map$Entry/comparingByKey))
+                (lambda Consumer ^void [^Map$Entry e]
+                  (.append sb (cast String (.getKey e)))
+                  (.append sb "=")
+                  (let [ba (cast byte/1 (.getValue e))]
+                    (for-each [^byte b ba]
+                      (.append sb (String/format "%02x" (new Object/1 [(bit-and-int b 0xff)])))))))
+      (.toString sb)))
+
+  (defclass ^:public ^:static Builder
+    (field ^:final ^String algorithm)
+
+    (field ^:final ^{:tag (Map String byte/1)} nameToHash)
+
+    (constructor [this ^String algorithm ^int initialCapacity]
+      (set! (.-nameToHash this) (^:diamond HashMap. initialCapacity))
+      (set! (.-algorithm this) (cast String (Objects/requireNonNull algorithm))))
+
+    (method ^:public hashForModule ^Builder [this ^String mn ^byte/1 hash]
+      (.put nameToHash mn hash)
+      this)
+
+    (method ^:public build ^ModuleHashes [this]
+      (when-not (.isEmpty nameToHash) (ModuleHashes. algorithm nameToHash)))))

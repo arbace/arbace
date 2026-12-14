@@ -1,0 +1,557 @@
+(ns arbace.repr.clojure
+  "repr/clojure, Clojure's bridge (doc/REPR-CLOJURE.md; c2a until 2026-10-17): read, Clojure
+  source files or trees rewritten into Arbace's by the rules of arbace.repr.clojure.rules, their
+  layout and comments kept; print, Arbace's back into Clojure's, each rule reversed (a text
+  round trip). bin/repr-clojure runs it.
+
+    read [OPTION...] -o OUT SRC...       translate files and trees into the directory OUT
+    read --in-place [OPTION...] SRC...   translate them where they are
+    read --stdin [--kind K] [--ae]       translate standard input to standard output
+    read --rules                         list the rules (and how print reverses each) and the
+                                         dialect divergences
+    print [OPTION...] -o OUT SRC...      print Arbace files and trees back as Clojure into OUT
+    print --in-place [OPTION...] SRC...  print them where they are (x.ae becomes x.clj)
+    print --stdin [--kind K] [--ae]      print standard input to standard output
+    roundtrip [OPTION...] SRC...         read then print each tree in memory (--from-arbace:
+                                         print then read), every file back byte for byte
+
+  A directory SRC is translated into OUT with its relative paths (its contents, not itself).
+  read: .clj and .cljc files become .ae files: a .cljc file's reader conditionals resolved for
+  Arbace's features (#{:clj}); a .clj and a .cljc of the same name give the .clj's .ae (the
+  reader prefers the .clj), and a .ae already there is kept as it is (the reader prefers it).
+  data_readers.clj/.cljc become data_readers.ae too (Arbace reads it first), but as Arbace reads
+  all three and merges them, one that would collide keeps its name: a data_readers.clj beside a
+  data_readers.ae, a data_readers.cljc beside either. project.clj keeps its name. .java files
+  are renamed as text and keep their names (repr/java reads them). With -o, other files are copied
+  as they are, but class files (AOT output cannot be translated: their sources are); in place,
+  they stay.
+  print: the same plan reversed (print-plan): .ae files become .clj files (data_readers.ae a
+  data_readers.cljc beside a data_readers.clj); .clj and .cljc files are printed keeping their
+  names, but one beside a .ae of its name is left out; .java and --text files as read's. What
+  print cannot restore (a one-way rule; none since CDR13 (a) and CDR14 (a), the user's decisions
+  of 2026-11-22) is listed by read --rules; a .ae that read made from a .cljc (its conditionals
+  recorded in a comment block at its end, read --full's record, every read's since CDR13 (a)) is
+  printed as that .cljc, byte for byte.
+
+  Options:
+    --keep-ext       read: .clj and .cljc files keep their names (and so a .cljc its
+                     conditionals, which Arbace's reader resolves with the feature :clj), as
+                     bin/clojure-tests translates Clojure's test suite; roundtrip: read so
+    --full           kept for the scripts that pass it: since CDR13 (a) every read of a .cljc
+                     file becoming a .ae records its reader conditionals in a comment block at
+                     the .ae's end (the .ae reads as without it), from which print gives the
+                     .cljc back byte for byte
+    --text EXT       files ending in EXT are renamed as text (rule :rename and the like) too,
+                     keeping their names (repeatable; e.g. --text .edn)
+    --skip ID,...    leave these rules out
+    --kind K         --stdin's kind: clj (default), cljc, java or text (the Clojure file's)
+    --ae             --stdin: the Clojure text is a .ae file's (a .cljc's conditionals resolved;
+                     print: a record of read --full's restored)
+    -q               quiet: no summary
+    roundtrip's: --from-arbace; --known EDN --corpus NAME, the known differences ({corpus {path
+    {:why :at :reason}}} and {:counts {corpus {:files N :one-way N :outside N}}}; exit status 1 on
+    another, on one that differs otherwise, on one that no longer differs, on a count that differs or
+    is not recorded); -v, each
+    difference's first differing line; --only FILE (GT8.4): only the files listed in FILE, one a line
+    (blank and # lines ignored; the paths the differences name, a source named N among several as
+    N/path): the directories holding them are read and printed, only the listed files are judged
+    and counted, the known entries of the others are neither stale nor new, and the recorded :counts
+    are not enforced (a partial run); --ids: the files the first half translates, one a line,
+    the universe a list is cut from; --controls FILE (with --corpus): the negative controls of the
+    corpus (doc/GATE-SURVEY.md, GTS81 (a); [{:id :corpus :subject REL :reference REL}],
+    test/repr/clojure/roundtrip-controls.edn): what comes back of the subject judged against the
+    reference's original by the round trip's comparison and known entries, which must differ (a
+    control that passes: exit status 1; one whose files the run lacks is left)"
+  (:require [arbace.repr.clojure.rules :as rules]
+            [arbace.repr.clojure.text :as text]
+            [arbace.java.io :as io]
+            [arbace.string :as str])
+  (:import [java.io File]))
+
+(def keep-names #{"project.clj"})
+
+(defn- ext [^String name]
+  (let [i (.lastIndexOf name ".")] (if (neg? i) "" (subs name i))))
+
+(defn- base [^String name]
+  (let [i (.lastIndexOf name ".")] (if (neg? i) name (subs name 0 i))))
+
+(defn plan
+  "What becomes of the file named name, among its siblings (a set of names), with the options:
+  {:kind K :to-ae BOOL :out NAME} for a file translated, {:copy true} for one copied (or left
+  in place), {:skip REASON} for one left out; :full true for a .cljc becoming a .ae (its
+  conditionals recorded, read --full's record: since CDR13 (a), the user's decision of 2026-11-22,
+  every read's)."
+  [^String name siblings {:keys [keep-ext text]}]
+  (let [e (ext name)
+        p (cond
+          (contains? keep-names name) {:kind (if (= e ".cljc") :cljc :clj) :to-ae false :out name}
+          (#{".clj" ".cljc"} e)
+          (cond
+            keep-ext {:kind (keyword (subs e 1)) :to-ae false :out name}
+            ;; data_readers: Arbace reads data_readers.ae, .clj and .cljc and merges them, so one
+            ;; that would collide keeps its name rather than being left out
+            (= "data_readers" (base name))
+            (if (or (contains? siblings "data_readers.ae")
+                    (and (= e ".cljc") (contains? siblings "data_readers.clj")))
+              {:kind (keyword (subs e 1)) :to-ae false :out name}
+              {:kind (keyword (subs e 1)) :to-ae true :out "data_readers.ae"})
+            (contains? siblings (str (base name) ".ae"))
+            {:skip (str (base name) ".ae exists, which Arbace's reader prefers")}
+            (and (= e ".cljc") (contains? siblings (str (base name) ".clj")))
+            {:skip (str (base name) ".clj is translated instead, as the reader prefers it")}
+            :else {:kind (keyword (subs e 1)) :to-ae true :out (str (base name) ".ae")})
+          (= e ".java") {:kind :java :to-ae false :out name}
+          (some #(str/ends-with? name %) text) {:kind :text :to-ae false :out name}
+          (= e ".class") {:skip "a class file (AOT output) cannot be translated"}
+          :else {:copy true})]
+    ;; a .cljc becoming a .ae records its conditionals (read --full's record, every read's since CDR13 (a))
+    (if (and (= :cljc (:kind p)) (:to-ae p)) (assoc p :full true) p)))
+
+(defn print-plan
+  "What becomes of the Arbace file named name when printed back as Clojure, among its siblings
+  (a set of names), with the options: read's plan reversed (doc/REPR-CLOJURE.md, \"Print\").
+  A .ae file becomes a .clj file, data_readers.ae a data_readers.clj (a data_readers.cljc when
+  a data_readers.clj is there, as Clojure merges them; left out when both are); its :kind and
+  :to-ae are those of the Clojure file read made it from, as far as print knows (a .clj). A
+  .clj or .cljc file keeps its name (read kept it), but one beside a .ae of the same name is
+  left out, as read left it (the .ae is printed instead). .java files and the --text files
+  keep their names; class files are left out; the rest is copied."
+  [^String name siblings {:keys [text]}]
+  (let [e (ext name) b (base name)]
+    (cond
+      (contains? keep-names name) {:kind (if (= e ".cljc") :cljc :clj) :to-ae false :out name}
+      (= e ".ae")
+      (if (= "data_readers" b)
+        (cond (not (contains? siblings "data_readers.clj"))
+              {:kind :clj :to-ae true :out "data_readers.clj"}
+              (not (contains? siblings "data_readers.cljc"))
+              {:kind :clj :to-ae true :out "data_readers.cljc"}
+              :else {:skip "data_readers.clj and data_readers.cljc are both there"})
+        {:kind :clj :to-ae true :out (str b ".clj")})
+      (#{".clj" ".cljc"} e)
+      (if (and (contains? siblings (str b ".ae")) (not= "data_readers" b))
+        {:skip (str b ".ae is printed instead, as Arbace's loader prefers it")}
+        {:kind (keyword (subs e 1)) :to-ae false :out name})
+      (= e ".java") {:kind :java :to-ae false :out name}
+      (some #(str/ends-with? name %) text) {:kind :text :to-ae false :out name}
+      (= e ".class") {:skip "a class file cannot be printed"}
+      :else {:copy true})))
+
+(defn print-refine
+  "The print plan p of the Arbace file named name, among its siblings, once its text s is known:
+  a .ae ending with read --full's record becomes the .cljc it was read from (x.cljc,
+  data_readers.cljc), unless a file of that name is beside it."
+  [p ^String name siblings ^String s]
+  (if (and (:to-ae p) (= ".ae" (ext name)) (rules/full? s))
+    (let [out (str (base name) ".cljc")]
+      (if (contains? siblings out)
+        {:skip (str out " is there, which this .ae read with --full would be printed as")}
+        (assoc p :kind :cljc :out out)))
+    p))
+
+(defn translate-text
+  "Text s translated as a file of the plan p."
+  [s p path skip]
+  (rules/translate s {:kind (:kind p) :to-ae (:to-ae p) :full (:full p) :features #{:clj} :path path} skip))
+
+(defn print-text
+  "Arbace text s printed back as Clojure, as a file of the print plan p."
+  [s p path skip]
+  (rules/print-text s {:kind (:kind p) :to-ae (:to-ae p) :features #{:clj} :path path} skip))
+
+(def ^:private verbs
+  {:read {:plan plan :text translate-text :refine (fn [p _ _ _] p)}
+   :print {:plan print-plan :text print-text :refine print-refine}})
+
+(defn- files
+  "[root-dir relative-path] of every file under src (a file: its directory and its name)."
+  [^File src]
+  (if (.isDirectory src)
+    (let [root (.toPath src)]
+      (sort-by second
+               (for [^File f (file-seq src) :when (.isFile f)]
+                 [src (str (.relativize root (.toPath f)))])))
+    [[(or (.getParentFile (.getAbsoluteFile src)) (File. ".")) (.getName src)]]))
+
+(defn run
+  "Translates the sources (paths) into out (a directory path), or in place when out is nil:
+  read (Clojure to Arbace), or print with the verb :print (Arbace back to Clojure). Returns the
+  counts {:translated :to-ae :copied :skipped :unchanged} (:to-ae: the files renamed, .clj to
+  .ae or back) and prints what was skipped, and errors, to *err*. A directory's names are taken
+  before any of its files is renamed."
+  ([sources out opts] (run :read sources out opts))
+  ([verb sources out opts]
+   (let [skip (:skip opts #{})
+         {plan :plan translate-text :text refine :refine} (verbs verb)
+         listing (memoize (fn [^File d] (set (.list d))))
+         stats (atom {:translated 0 :to-ae 0 :copied 0 :skipped 0 :unchanged 0 :errors 0})]
+     (doseq [src sources
+             :let [srcf (io/file src)]
+             [^File dir rel] (files srcf)
+             :let [f (io/file dir rel)
+                   parent (.getParentFile f)
+                   siblings (listing parent)
+                   p0 (plan (.getName f) siblings opts)
+                   s (when (:kind p0) (slurp f))
+                   p (if s (refine p0 (.getName f) siblings s) p0)
+                   rel-out (let [d (.getParent (io/file rel))] (if d (str d "/" (:out p)) (:out p)))]]
+       (cond
+         (:skip p)
+         (do (swap! stats update :skipped inc)
+             (binding [*out* *err*] (println "repr-clojure: skipped" (str f) "-" (:skip p))))
+         (:copy p)
+         (do (when out
+               (let [t (io/file out rel)]
+                 (io/make-parents t)
+                 (io/copy f t)))
+             (swap! stats update :copied inc))
+         :else
+         (let [r (try (translate-text s p (str f) skip)
+                      (catch Exception e
+                        (swap! stats update :errors inc)
+                        (binding [*out* *err*] (println "repr-clojure: error in" (str f) "-" (ex-message e)))
+                        nil))]
+           (when r
+             (swap! stats update (if (= s r) :unchanged :translated) inc)
+             (when (:to-ae p) (swap! stats update :to-ae inc))
+             (if out
+               (let [t (io/file out rel-out)]
+                 (io/make-parents t)
+                 (spit t r))
+               (let [moved (not= (.getName f) (:out p))]
+                 (when (or (not= s r) moved)
+                   (spit (io/file parent (:out p)) r))
+                 (when moved (.delete f))))))))
+     @stats)))
+
+(defn- tree
+  "{relative-path File} of the files under the sources (as run walks them)."
+  [sources]
+  (into (sorted-map)
+        (for [src sources [^File dir rel] (files (io/file src))] [rel (io/file dir rel)])))
+
+(defn- parent-of [^String rel] (let [i (.lastIndexOf rel "/")] (when (pos? i) (subs rel 0 i))))
+(defn- name-of [^String rel] (subs rel (inc (.lastIndexOf rel "/"))))
+(defn- under [d n] (if d (str d "/" n) n))
+
+(defn- half
+  "One half of a round trip over an in-memory tree {rel text-or-File}: each file planned by the
+  verb among its directory's names and translated. {:tree {rel text-or-File} :from {rel rel}}:
+  the tree the verb makes (copied files as they were) and, for each file translated, the
+  file it was made from and (:plans) its plan; :errors {rel message}, the files it could not
+  translate."
+  [verb t opts]
+  (let [{plan :plan translate-text :text refine :refine} (verbs verb)
+        dirs (reduce (fn [m rel] (update m (parent-of rel) (fnil conj #{}) (name-of rel))) {} (keys t))]
+    (reduce (fn [acc [rel x p r]]
+              (cond (:skip p) acc
+                    (:copy p) (assoc-in acc [:tree rel] x)
+                    :else (let [out (under (parent-of rel) (:out p))]
+                            (if (string? r)
+                              (-> acc (assoc-in [:tree out] r) (assoc-in [:from out] rel)
+                                  (assoc-in [:plans out] p))
+                              (assoc-in acc [:errors rel] (:error r))))))
+            {:tree (sorted-map) :from {} :plans {} :errors {}}
+            ;; the files translated in parallel, the tree made in order
+            (pmap (fn [[rel x]]
+                    (let [sibs (dirs (parent-of rel))
+                          p0 (plan (name-of rel) sibs opts)
+                          s (when (:kind p0) (if (string? x) x (slurp x)))
+                          p (if s (refine p0 (name-of rel) sibs s) p0)]
+                      [rel x p (when (:kind p)
+                                 (try (translate-text s p rel (:skip opts #{}))
+                                      (catch Exception e {:error (ex-message e)})))]))
+                  t))))
+
+(defn- first-difference [^String a ^String b]
+  (let [n (min (count a) (count b))
+        i (loop [i 0] (if (and (< i n) (= (.charAt a i) (.charAt b i))) (recur (inc i)) i))
+        line (inc (count (filter #(= \newline %) (subs a 0 i))))
+        ln (fn [^String s] (let [st (inc (.lastIndexOf s "\n" (int (max 0 (dec i)))))
+                                 e (.indexOf s "\n" (int i))]
+                             (subs s (min st (count s)) (if (neg? e) (count s) e))))]
+    (str "line " line ": " (pr-str (ln a)) " / " (pr-str (ln b)))))
+
+(defn roundtrip
+  "The round trip over the trees of the sources: read then print (from :clojure, the default:
+  Clojure -> Arbace -> Clojure), or print then read (from :arbace). Every file the first half
+  translates must come back, by the second, under its name with its text, byte for byte.
+  Returns {:files N :equal N :differ {rel {:why WHY :at TEXT}}}, WHY :name (back under another
+  name), :text, :missing, :error, :one-way (a .cljc read into a .ae, back as a .clj holding
+  exactly its :clj reading: the conditionals resolved, the rest as it was), or from Arbace
+  :not-read: a text read itself changes (one that names clojure.*, say), which no Clojure text
+  reads as, so print cannot give it back, but whose printed text makes the round trip from
+  Clojure."
+  [sources opts]
+  (let [[v1 v2] (if (= :arbace (:from opts)) [:print :read] [:read :print])
+        t-all (tree sources)
+        ;; --only: the directories holding a listed file (a file is planned among its directory's names), the
+        ;; listed files alone judged below
+        only (:only opts)
+        t (if only
+            (let [ds (into #{} (map parent-of) (filter t-all only))]
+              (into (sorted-map) (filter (fn [[rel _]] (contains? ds (parent-of rel)))) t-all))
+            t-all)
+        listed? (fn [rel] (or (nil? only) (contains? only rel)))
+        ;; :keep (the negative controls' files): their originals, and what comes back of the listed ones
+        kept (:keep opts #{})
+        a (half v1 t opts)
+        b (half v2 (:tree a) opts)
+        ;; from Arbace, the printed tree's own round trip (Clojure -> Arbace -> Clojure)
+        c (when (= :arbace (:from opts)) (half v1 (:tree b) opts))
+        back2 (into {} (for [[out rel] (:from c)] [rel out]))
+        ;; the name each file of a's tree comes back under
+        back (into {} (for [[out rel] (:from b)] [rel out]))
+        results (for [[out rel] (:from a)
+                      :when (listed? rel)
+                      :let [orig (slurp (t rel))
+                            out2 (back out)
+                            txt (when out2 (get-in b [:tree out2]))
+                            p (get-in a [:plans out])]]
+                  [rel (cond (nil? out2) {:why :missing}
+                             ;; a .cljc read into a .ae: its :clj reading comes back, as a .clj
+                             (and (= :cljc (:kind p)) (:to-ae p) (not (:full p))
+                                  (not= :arbace (:from opts)))
+                             (let [want (under (parent-of rel) (str (base (name-of rel)) ".clj"))
+                                   resolved (text/resolve-conditionals orig #{:clj})]
+                               (cond (not= out2 want) {:why :name :as out2}
+                                     (not= txt resolved) {:why :text :at (first-difference resolved txt)}
+                                     :else {:why :one-way}))
+                             (not= out2 rel) {:why :name :as out2}
+                             (= txt orig) nil
+                             ;; from Arbace: a text read would change itself (it names
+                             ;; clojure.*, defines return, ...) is not one read makes
+                             (and (= :arbace (:from opts))
+                                  (let [p ((:plan (verbs :read)) (name-of out) #{} opts)
+                                        read-orig (when (:kind p) (translate-text orig p rel (:skip opts #{})))]
+                                    ;; what comes back is what read makes of the original, no more
+                                    ;; and no less (a fault of print is not hidden by read's own change)
+                                    (and (:kind p) (not= orig read-orig) (= txt read-orig)))
+                                  ;; and printed, it goes back and forth as Clojure text
+                                  (= (get-in a [:tree out]) (get-in c [:tree (back2 out2)])))
+                             {:why :not-read :at (first-difference orig txt)}
+                             :else {:why :text :at (first-difference orig txt)})])]
+    (cond->
+      {:files (+ (count results) (count (filter listed? (keys (:errors a)))))
+       :equal (count (remove second results))
+       :listed (when only (count (filter t-all only)))
+       :differ (into (sorted-map)
+                     (concat (filter second results)
+                             (for [[rel m] (:errors a) :when (listed? rel)] [rel {:why :error :at m}])
+                             ;; a file of the second half's errors
+                             (for [[out m] (:errors b) :let [rel ((:from a) out)] :when (listed? rel)]
+                               [rel {:why :error :at m}])))}
+      ;; :keep's files: :texts {rel {:orig TEXT :back TEXT}}, the original, and what comes back of a listed one
+      (seq kept)
+      (assoc :texts (merge-with merge
+                                (into {} (for [rel kept :when (t rel)] [rel {:orig (slurp (t rel))}]))
+                                (into {} (for [[out rel] (:from a)
+                                               :when (and (contains? kept rel) (listed? rel))
+                                               :let [out2 (back out)]
+                                               :when (and out2 (= out2 rel))]
+                                           [rel {:back (get-in b [:tree out2])}])))))))
+
+(defn ids
+  "The files of the sources the first half of a round trip translates (their kind planned among
+  their directory's names), sorted: roundtrip --ids."
+  [sources opts]
+  (let [{plan :plan} (verbs (if (= :arbace (:from opts)) :print :read))
+        t (tree sources)
+        dirs (reduce (fn [m rel] (update m (parent-of rel) (fnil conj #{}) (name-of rel))) {} (keys t))]
+    (vec (for [rel (keys t) :when (:kind (plan (name-of rel) (dirs (parent-of rel)) opts))] rel))))
+
+(defn- parse-args [args]
+  (loop [[a & more :as args] args o {:sources [] :text [] :skip #{} :kind :clj}]
+    (cond
+      (empty? args) o
+      (= a "-o") (recur (rest more) (assoc o :out (first more)))
+      (= a "--in-place") (recur more (assoc o :in-place true))
+      (= a "--stdin") (recur more (assoc o :stdin true))
+      (= a "--rules") (recur more (assoc o :rules true))
+      (= a "--keep-ext") (recur more (assoc o :keep-ext true))
+      (= a "--full") (recur more (assoc o :full true))
+      (= a "--ae") (recur more (assoc o :ae true))
+      (= a "-q") (recur more (assoc o :quiet true))
+      (= a "-v") (recur more (assoc o :verbose true))
+      (= a "--from-arbace") (recur more (assoc o :from :arbace))
+      (= a "--ids") (recur more (assoc o :ids true))
+      (= a "--only") (recur (rest more)
+                            (assoc o :only (into #{} (comp (map str/trim) (remove #(or (str/blank? %) (str/starts-with? % "#"))))
+                                                 (str/split-lines (slurp (first more) :encoding "UTF-8")))))
+      (= a "--known") (recur (rest more) (assoc o :known (first more)))
+      (= a "--controls") (recur (rest more) (assoc o :controls (first more)))
+      (= a "--corpus") (recur (rest more) (assoc o :corpus (keyword (first more))))
+      (= a "--text") (recur (rest more) (update o :text conj (first more)))
+      (= a "--kind") (recur (rest more) (assoc o :kind (keyword (first more))))
+      (= a "--skip") (recur (rest more) (update o :skip into (map keyword (str/split (first more) #","))))
+      (str/starts-with? a "-") (throw (ex-info (str "unknown option: " a) {}))
+      :else (recur more (update o :sources conj a)))))
+
+(defn- print-rules []
+  (println "Rules, in the order they apply (print reverses them in the reverse order):")
+  (doseq [r rules/rules]
+    (println (str "  " (name (:id r)) " (" (name (:way r)) "): " (str/replace (:doc r) #"\s+" " ")))
+    (println (str "      lost by print: " (str/replace (:loss r) #"\s+" " "))))
+  (println "Dialect divergences (doc/VENDOR-NOTES.md):")
+  (doseq [d rules/divergences]
+    (println (str "  " (:divergence d) ": "
+                  (if (= :none (:rule d)) "no rule" (name (:rule d)))
+                  (when (:why d) (str " - " (str/replace (:why d) #"\s+" " ")))))))
+
+(defn- usage []
+  (binding [*out* *err*] (println (:doc (meta (the-ns 'arbace.repr.clojure)))))
+  (System/exit 2))
+
+(defn roundtrips
+  "roundtrip over each of the sources apart, their results merged, each file's path prefixed by
+  its source's name (libraries whose trees share paths); one source: roundtrip's."
+  [sources opts]
+  (if (< (count sources) 2)
+    (roundtrip sources opts)
+    (reduce (fn [acc src]
+              (let [n (.getName (io/file src))
+                    pre (str n "/")
+                    strip (fn [xs] (into #{} (keep #(when (str/starts-with? % pre) (subs % (count pre)))) xs))
+                    r (roundtrip [src] (cond-> opts
+                                         (:only opts) (assoc :only (strip (:only opts)))
+                                         (:keep opts) (assoc :keep (strip (:keep opts)))))]
+                (-> acc (update :files + (:files r)) (update :equal + (:equal r))
+                    (update :listed #(when (or % (:only opts)) (+ (or % 0) (or (:listed r) 0))))
+                    (update :differ into (for [[rel d] (:differ r)] [(str n "/" rel) d]))
+                    (cond-> (:texts r) (update :texts (fnil into {}) (for [[rel x] (:texts r)] [(str n "/" rel) x]))))))
+            {:files 0 :equal 0 :listed nil :differ (sorted-map)} sources)))
+
+(defn known-matches?
+  "Whether the known entry e ({:why WHY :at TEXT [:as NAME] [:reason TEXT]}) excuses the difference d: the same kind, at
+  the same first differing line, under the same name (run-roundtrip's judge), not whatever else the file does."
+  [e d]
+  (and (map? e) (= (:why e) (:why d)) (= (:at e) (:at d)) (= (:as e) (:as d))))
+
+(defn control-verdict
+  "A negative control of the round trip (doc/GATE-SURVEY.md, GTS81 (a); test/repr/clojure/roundtrip-controls.edn):
+  {:id :corpus :subject REL :reference REL}, the text that comes back of the subject judged by the round trip's own
+  comparison (byte for byte, the difference at its first differing line, then the known entries' judge known-matches?)
+  against the reference's original, which must differ and not be excused by the reference's known entry. r is the
+  round trip's result (its :texts and :differ), known the corpus's known entries. {:id :verdict :ok|:failed|:left :why}:
+  :left when the subject is not in the run (another corpus, --only), does not come back itself, or the reference is not
+  in the tree."
+  [c r known]
+  (let [{s :subject ref :reference} c
+        back (get-in r [:texts s :back])
+        orig (get-in r [:texts ref :orig])
+        d (when (and back orig) (when (not= orig back) {:why :text :at (first-difference orig back)}))]
+    (cond (nil? back) {:id (:id c) :verdict :left :why (str s " is not in this run or does not come back under its name")}
+          (contains? (:differ r) s) {:id (:id c) :verdict :left :why (str s " does not come back itself: " (name (:why ((:differ r) s))))}
+          (nil? orig) {:id (:id c) :verdict :left :why (str "no " ref " in the tree")}
+          (nil? d) {:id (:id c) :verdict :failed :why "the comparison passes what differs"}
+          (known-matches? (known ref) d) {:id (:id c) :verdict :failed :why (str "the known entry of " ref " excuses it")}
+          :else {:id (:id c) :verdict :ok :why (:at d)})))
+
+(defn- run-roundtrip
+  "roundtrip's command: the counts, each difference with its reason from the known ones (an
+  EDN map {corpus {rel {:why :text :at \"line N: ...\" :reason \"...\"}}}, its section --corpus; its :counts {corpus {:files N :one-way N
+  :outside N}}, or for a living tree :files-min N and :outside-max N, the corpus's size), and exit status 1 on a difference not known, a known one that
+  no longer differs, a count that differs from the recorded one (or none recorded) and a source
+  that does not exist."
+  [o]
+  (let [missing (remove #(.exists (io/file ^String %)) (:sources o))
+        _ (when (seq missing)
+            (println (str "repr-clojure roundtrip: no such source: " (str/join ", " missing)))
+            (System/exit 1))
+        _ (when (:ids o)
+            (doseq [src (:sources o), rel (ids [src] o)]
+              (println (if (< (count (:sources o)) 2) rel (str (.getName (io/file src)) "/" rel))))
+            (System/exit 0))
+        ;; the negative controls of the corpus (--controls FILE: [{:id :corpus :subject :reference}])
+        controls (when (and (:controls o) (:corpus o))
+                   (filter #(= (:corpus o) (:corpus %)) (read-string (slurp (:controls o)))))
+        r (roundtrips (:sources o) (cond-> o (seq controls) (assoc :keep (into #{} (mapcat (juxt :subject :reference)) controls))))
+        known-all (if (:known o) (read-string (slurp (:known o))) {})
+        known (get known-all (:corpus o) {})
+        outside (into (sorted-map) (filter #(= :not-read (:why (val %))) (:differ r)))
+        one-way (into (sorted-map) (filter #(= :one-way (:why (val %))) (:differ r)))
+        diff (apply dissoc (:differ r) (concat (keys outside) (keys one-way)))
+        ;; a known entry is {:why WHY :at TEXT [:as NAME] [:reason TEXT]}: it excuses the difference it
+        ;; describes (the same kind, at the same first differing line), not whatever else the file does
+        matches? (fn [rel] (known-matches? (known rel) (diff rel)))
+        new (remove matches? (keys diff))
+        stale (remove #(contains? diff %) (filter #(or (nil? (:only o)) (contains? (:only o) %)) (keys known)))
+        ;; the corpus's size as recorded in the known file's :counts: an empty, shrunken or
+        ;; grown corpus, or a file that drifts into an exemption, is a change to look at
+        got {:files (:files r) :one-way (count one-way) :outside (count outside)}
+        want (when (:known o) (get-in known-all [:counts (:corpus o)]))
+        count-errors (when (and (:known o) (nil? (:only o)))
+                       (if want
+                         (concat
+                          (for [k [:files :one-way :outside] :when (and (contains? want k) (not= (k want) (k got)))]
+                            (format "%s %d, recorded %s" (name k) (k got) (pr-str (k want))))
+                          ;; a living tree (arbace/): a floor on the files, a ceiling on the exempted
+                          (for [[k bk] [[:files :files-min] [:outside :outside-max]] :when (contains? want bk)
+                                :when (if (= bk :files-min) (< (k got) (bk want)) (> (k got) (bk want)))]
+                            (format "%s %d, recorded %s %s" (name k) (k got) (name bk) (pr-str (bk want))))
+                          (for [ks [[:files :files-min] [:one-way] [:outside :outside-max]]
+                                :when (not-any? #(contains? want %) ks)]
+                            (format "%s not recorded" (name (first ks)))))
+                         [(format "no counts recorded for corpus %s" (pr-str (:corpus o)))]))]
+    (doseq [[rel d] diff]
+      (println (str "  " (if (matches? rel) "known " "NEW   ") rel " - " (name (:why d))
+                    (when (:as d) (str " (back as " (:as d) ")"))
+                    (when-let [k (known rel)]
+                      (if (matches? rel)
+                        (str ": " (or (:reason k) ""))
+                        (str " (a known entry does not describe it: " (pr-str k) ")")))
+                    (when (and (:at d) (or (:verbose o) (not (matches? rel)))) (str "\n      " (:at d))))))
+    (doseq [rel stale] (println (str "  STALE " rel " - known, but it comes back equal")))
+    (doseq [m count-errors] (println (str "  COUNT " m " (:counts of the known file)")))
+    (when (:verbose o)
+      (doseq [[rel d] outside] (println (str "  outside " rel "\n      " (:at d)))))
+    (when (:only o)
+      (println (format "  --only: %d of the %d listed files are in this corpus (the others left; counts not enforced)"
+                       (:listed r) (count (:only o)))))
+    (println (format "repr-clojure roundtrip%s (%s): %d files, %d equal, %s%d differ (%d known, %d new), %d stale"
+                     (if (:corpus o) (str " " (name (:corpus o))) "")
+                     (if (= :arbace (:from o)) "Arbace -> Clojure -> Arbace" "Clojure -> Arbace -> Clojure")
+                     (:files r) (:equal r)
+                     (if (= :arbace (:from o))
+                       (format "%d outside read's image (texts read itself changes), " (count outside))
+                       (format "%d .cljc back as their :clj reading, " (count one-way)))
+                     (count diff) (- (count diff) (count new)) (count new) (count stale)))
+    ;; the controls, after the corpus: one that passes (the comparison passes what differs) fails the run
+    (let [vs (for [c controls] (control-verdict c r known))]
+      (doseq [v vs]
+        (println (str "  CONTROL " (case (:verdict v) :ok "ok" :failed "FAILED" :left "left") " " (:id v) " - " (:why v))))
+      (when (seq vs)
+        (println (format "  controls (%s): %d, %d hold, %d left, %d fail" (:controls o) (count vs)
+                         (count (filter #(= :ok (:verdict %)) vs)) (count (filter #(= :left (:verdict %)) vs))
+                         (count (filter #(= :failed (:verdict %)) vs)))))
+      (shutdown-agents) ; pmap's threads
+      (when (or (seq new) (seq stale) (seq count-errors) (some #(= :failed (:verdict %)) vs)) (System/exit 1)))))
+
+(defn -main [& args]
+  (let [[cmd & args] args
+        verb (get {"read" :read "print" :print "roundtrip" :roundtrip} cmd)
+        _ (when-not verb (usage))
+        o (parse-args args)
+        known (set (map :id rules/rules))]
+    (when-let [bad (seq (remove known (:skip o)))]
+      (throw (ex-info (str "unknown rules: " (str/join ", " (map name bad))) {})))
+    (cond
+      (:rules o) (print-rules)
+      (:stdin o) (let [p {:kind (:kind o) :to-ae (boolean (:ae o))
+                          :full (and (= :cljc (:kind o)) (boolean (:ae o)))}]
+                   (print ((:text (verbs verb)) (slurp *in*) p "<stdin>" (:skip o)))
+                   (flush))
+      (empty? (:sources o)) (usage)
+      (= verb :roundtrip) (run-roundtrip o)
+      (not (or (:out o) (:in-place o)))
+      (do (binding [*out* *err*] (println "repr-clojure: give -o OUT or --in-place")) (System/exit 2))
+      :else
+      (let [s (run verb (:sources o) (when-not (:in-place o) (:out o)) o)]
+        (when-not (:quiet o)
+          (binding [*out* *err*]
+            (println (format "repr-clojure: %d %s (%d %s), %d unchanged, %d copied, %d skipped, %d errors"
+                             (:translated s) (if (= verb :print) "printed" "translated")
+                             (:to-ae s) (if (= verb :print) ".ae to .clj" "to .ae")
+                             (:unchanged s) (:copied s) (:skipped s) (:errors s)))))
+        (when (pos? (:errors s)) (System/exit 1))))))

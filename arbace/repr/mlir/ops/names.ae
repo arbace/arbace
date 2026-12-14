@@ -1,0 +1,155 @@
+(ns arbace.repr.mlir.ops.names
+  "The ops' OpAsmOpInterface name hooks that no hand port of an op's syntax carries (ML7, queue 633 track E2b;
+  doc/mlir/ASMPRINTER.md): getAsmResultNames and getAsmBlockArgumentNames ported from llvmorg-23.1.5's C++, registered with
+  asm's register-op! as :asm-result-names (fn [op] -> [[result-index name] ...], in the order the C++ calls setNameFn) and
+  :asm-block-argument-names (fn [op region-index] -> [[argument-index name] ...] of the region's entry block). The ops'
+  forms are the canonical printer's (arbace.repr.mlir.asmprinter's normalize: an integer attribute's value of its type's
+  width). Sources: mlir/lib/Dialect/{Arith/IR/ArithOps.cpp, Complex/IR/ComplexOps.cpp, Func/IR/FuncOps.cpp,
+  Index/IR/IndexOps.cpp, MemRef/IR/MemRefOps.cpp, Tensor/IR/TensorOps.cpp, Shape/IR/Shape.cpp, SMT/IR/SMTOps.cpp,
+  SPIRV/IR/SPIRVOps.cpp, Shard/IR/ShardOps.cpp, Transform/IR/TransformOps.cpp}, mlir/include/mlir/Dialect/{GPU/IR/GPUOps.td,
+  Vector/IR/VectorOps.td, MLProgram/IR/MLProgramOps.td}; the hooks of E2's ops are in arbace.repr.mlir.ops.linalg.
+  Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a])
+  (:import [java.math BigInteger]))
+
+(set! *warn-on-reflection* true)
+
+(defn- int-type-width "IntegerType's width, nil for any other type (index too)." [t]
+  (when (symbol? t) (when-let [[_ _ w] (re-matches #"(si|ui|i)([0-9]+)" (name t))] (Long/parseLong w))))
+
+(defn- signed-text
+  "operator<<(raw_ostream&, const APInt&): the value printed as signed, of `width` bits (64 for index)."
+  ^String [v ^long width]
+  (let [b (cond (integer? v) (biginteger v)
+                (string? v) (let [^String s v neg (.startsWith s "-") s (if neg (subs s 1) s)
+                                  b (if (.startsWith s "0x") (BigInteger. (subs s 2) 16) (BigInteger. s))]
+                              (if neg (.negate b) b))
+                :else (biginteger v))
+        m (.shiftLeft BigInteger/ONE (int width))
+        u (.mod b m)]
+    (str (if (.testBit u (int (dec width))) (.subtract u m) u))))
+
+(defn- int-attr? [x] (and (seq? x) (= 'int (first x))))
+(defn- attr-type [x] (when (seq? x) (nth x 2 nil)))
+(defn- width-of ^long [t] (or (int-type-width t) 64))
+(defn- truthy? [x] (cond (boolean? x) x (int-attr? x) (not= "0" (signed-text (second x) 1)) :else false))
+
+(defn- one [nm] (fn [_op] [[0 nm]]))
+
+(def ^:dynamic *defining-op*
+  "Value::getDefiningOp for the hooks that look at their operands (arith.muli's): (f value) -> the op whose result the
+  value (an operand as written) is, or nil; bound by the canonical printer (arbace.repr.mlir.asmprinter) while it names
+  the values."
+  (constantly nil))
+
+(def ^:dynamic *parent-of*
+  "Operation::getParentRegion and Region::getParentOp for the hooks that look at where their op is (omp.canonical_loop's,
+  OpenMPDialect.cpp's generateLoopNestingName): (f op) -> [parent-op region-index block] (the block form holding the op),
+  nil for the top op; bound by the canonical printer while it names the values (since queue 633's E1c)."
+  (constantly nil))
+
+(def ^:dynamic *uses-of*
+  "Value::getUses for the hooks that look at their results' users (omp.new_cli's, OpenMPDialect.cpp's decodeCli): (f op
+  result-index) -> [[owner-op operand-index] ...] in the text's order; bound by the canonical printer while it names the
+  values (since queue 633's E1c)."
+  (constantly []))
+
+;; arith.constant (ArithOps.cpp: arith::ConstantOp::getAsmResultNames)
+(defn constant-names [op]
+  (let [v (a/op-attr op "value")
+        t (first (a/op-result-types op))
+        w (int-type-width t)]
+    (cond
+      (and (or (int-attr? v) (boolean? v)) (= 1 w)) [[0 (if (truthy? v) "true" "false")]]
+      (int-attr? v) [[0 (str "c" (signed-text (second v) (width-of (attr-type v))) (when w (str "_" (a/type-text t))))]]
+      (boolean? v) [[0 (str "c" (if v "-1" "0"))]]
+      :else [[0 "cst"]])))
+
+(a/register-op! "arith.constant" {:asm-result-names constant-names})
+
+;; arith.muli (ArithOps.cpp: arith::MulIOp::getAsmResultNames): an index product of a constant (m_Constant: an
+;; arith.constant's integer value) and vector.vscale, in either order, is `c<value>_vscale`
+(a/register-op! "arith.muli"
+                {:asm-result-names
+                 (fn [op]
+                   (when (= 'index (first (a/op-result-types op)))
+                     (let [[x y] (a/op-operands op)
+                           def-name (fn [v] (some-> (*defining-op* v) (nth 2) str))
+                           const (fn [v] (let [d (*defining-op* v)]
+                                           (when (and d (= "arith.constant" (str (nth d 2))))
+                                             (let [c (a/op-attr d "value")] (when (int-attr? c) c)))))
+                           base (cond (and (const x) (= "vector.vscale" (def-name y))) (const x)
+                                      (and (const y) (= "vector.vscale" (def-name x))) (const y))]
+                       (when base [[0 (str "c" (signed-text (second base) 64) "_vscale")]]))))})
+(a/register-op! "complex.constant" {:asm-result-names (one "cst")})
+(a/register-op! "func.constant" {:asm-result-names (one "f")})
+
+;; index (IndexOps.cpp)
+(a/register-op! "index.constant" {:asm-result-names (fn [op] (let [v (a/op-attr op "value")]
+                                                               [[0 (str "idx" (if (int-attr? v) (signed-text (second v) 64) v))]]))})
+(a/register-op! "index.bool.constant" {:asm-result-names (fn [op] [[0 (if (truthy? (a/op-attr op "value")) "true" "false")]])})
+
+;; memref (MemRefOps.cpp)
+(doseq [[op nm] [["alloc" "alloc"] ["alloca" "alloca"] ["assume_alignment" "assume_align"] ["cast" "cast"] ["dim" "dim"]
+                 ["extract_aligned_pointer_as_index" "intptr"] ["memory_space_cast" "memspacecast"]
+                 ["reinterpret_cast" "reinterpret_cast"] ["collapse_shape" "collapse_shape"] ["expand_shape" "expand_shape"]
+                 ["reshape" "reshape"] ["subview" "subview"] ["transpose" "transpose"] ["view" "view"]]]
+  (a/register-op! (str "memref." op) {:asm-result-names (one nm)}))
+
+(a/register-op! "memref.extract_strided_metadata"
+                {:asm-result-names (fn [op]
+                                     (let [n (count (a/op-result-types op)) rank (quot (- n 2) 2)]
+                                       (into [[0 "base_buffer"] [1 "offset"]] (when (pos? rank) [[2 "sizes"] [(+ 2 rank) "strides"]]))))})
+
+;; tensor (TensorOps.cpp)
+(doseq [[op nm] [["cast" "cast"] ["concat" "concat"] ["dim" "dim"] ["extract" "extracted"] ["from_elements" "from_elements"]
+                 ["gather" "gather"] ["insert" "inserted"] ["generate" "generated"] ["rank" "rank"] ["reshape" "reshape"]
+                 ["collapse_shape" "collapsed"] ["expand_shape" "expanded"] ["extract_slice" "extracted_slice"]
+                 ["insert_slice" "inserted_slice"] ["pad" "padded"] ["scatter" "scatter"] ["splat" "splat"]]]
+  (a/register-op! (str "tensor." op) {:asm-result-names (one nm)}))
+
+;; shape (Shape.cpp: ConstSizeOp)
+(a/register-op! "shape.const_size" {:asm-result-names (fn [op] (let [v (a/op-attr op "value")]
+                                                                  [[0 (str "c" (if (int-attr? v) (signed-text (second v) 64) v))]]))})
+
+;; smt (SMTOps.cpp)
+(a/register-op! "smt.constant" {:asm-result-names (fn [op] [[0 (if (truthy? (a/op-attr op "value")) "true" "false")]])})
+;; SMTOps.cpp:32: BVConstantOp::getAsmResultNames: `c`, the value (APInt's signed print), `_bv`, its width (queue 633, P2;
+;; the value an (dialect-attr "smt" "bv" {:value N} TYPE) of arbace.repr.mlir.attrs.smt)
+(a/register-op! "smt.bv.constant"
+                {:asm-result-names (fn [op] (let [v (a/op-attr op "value")]
+                                              (when (and (seq? v) (= 'dialect-attr (first v)) (= "smt" (second v)) (= "bv" (nth v 2))
+                                                         (> (count v) 4))
+                                                [[0 (str "c" (:value (nth v 3)) "_bv" (:width (nth (nth v 4) 3)))]])))})
+;; smt.int.constant's getAsmResultNames is ops/smt.ae's, beside its parser and printer (queue 633, P2: the one hook kept;
+;; ops.smt loads after ops.names, so this one never answered)
+(a/register-op! "smt.declare_fun" {:asm-result-names (fn [op] (let [p (a/op-attr op "namePrefix")]
+                                                                 [[0 (cond (string? p) p (and (seq? p) (= 'str (first p))) (second p) :else "")]]))})
+
+;; vector (VectorOps.td: VectorScaleOp), gpu (GPUOps.td: GPU_IndexOp), ml_program (MLProgramOps.td)
+(a/register-op! "vector.vscale" {:asm-result-names (one "vscale")})
+(doseq [op ["cluster_dim" "cluster_dim_blocks" "cluster_id" "cluster_block_id" "block_dim" "block_id" "grid_dim" "thread_id"
+            "global_id"]]
+  ;; stringifyDimension of the dimension: the enum attribute's form (dialect-attr "gpu" "dim" {:value "y"}), or an opaque
+  ;; text ending in it (queue 633, P2: the form's map was taken for the text, every dimension named x)
+  (a/register-op! (str "gpu." op) {:asm-result-names (fn [o] (let [d (a/op-attr o "dimension")
+                                                                    v (when (and (seq? d) (map? (nth d 3 nil))) (str (:value (nth d 3))))
+                                                                    s (or (when (#{"x" "y" "z"} v) v)
+                                                                          (when (seq? d) (re-find #"[xyz]>?$" (str (last d)))))]
+                                                                [[0 (str op "_" (if s (subs s 0 1) "x"))]]))}))
+(doseq [op ["global_load" "global_load_const"]]
+  (a/register-op! (str "ml_program." op) {:asm-result-names (fn [o] (let [g (a/op-attr o "global")]
+                                                                       [[0 (if (and (seq? g) (= 'sym (first g))) (str (last g)) "")]]))}))
+
+;; shard (ShardOps.cpp)
+(doseq [[op nm] [["grid_shape" "grid_shape"] ["sharding" "sharding"] ["shard_shape" "shard_shape"] ["shard" "sharding_annotated"]
+                 ["process_multi_index" "proc_linear_idx"] ["process_linear_index" "proc_linear_idx"]
+                 ["all_gather" "all_gather"] ["all_reduce" "all_reduce"] ["all_slice" "all_slice"] ["all_to_all" "all_to_all"]
+                 ["broadcast" "broadcast"] ["gather" "gather"] ["recv" "recv"] ["reduce" "reduce"]
+                 ["reduce_scatter" "reduce_scatter"] ["scatter" "scatter"] ["send" "send"] ["shift" "shift"]]]
+  (a/register-op! (str "shard." op) {:asm-result-names (one nm)}))
+(a/register-op! "shard.neighbors_linear_indices" {:asm-result-names (fn [_] [[0 "down_linear_idx"] [1 "up_linear_idx"]])})
+
+;; transform (TransformOps.cpp: ForeachMatchOp)
+(a/register-op! "transform.foreach_match"
+                {:asm-result-names (fn [op] (into [[0 "updated_root"]] (for [i (range 1 (count (a/op-result-types op)))] [i "yielded"])))})

@@ -1,0 +1,246 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/XmlMethodSelector.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect Method)
+        '(java.util Collection Collections HashSet List Map Set)
+        '(java.util.regex Matcher Pattern)
+        '(org.testng IMethodSelector IMethodSelectorContext ITestNGMethod)
+        '(org.testng.collections ListMultiMap Lists Maps)
+        '(org.testng.internal.reflect ReflectionHelper)
+        '(org.testng.xml XmlClass XmlInclude XmlScript))
+
+(defclass ^:public XmlMethodSelector
+  :implements [IMethodSelector]
+
+  (field ^:private ^:static ^:final ^String QUOTED_DOLLAR (Matcher/quoteReplacement "\\$"))
+
+  (field ^:private ^:final ^{:tag (ListMultiMap String XmlInclude)} m_includedMethods
+    (Maps/newListMultiMap))
+
+  (field ^:private ^:final ^{:tag (Map String String)} m_logged (Maps/newHashMap))
+
+  (field ^:private ^{:tag (Map String String)} m_includedGroups (Maps/newHashMap))
+
+  (field ^:private ^{:tag (Map String String)} m_excludedGroups (Maps/newHashMap))
+
+  (field ^:private ^{:tag (List XmlClass)} m_classes (Collections/emptyList))
+
+  (field ^:private ^ScriptMethodSelector scriptSelector)
+
+  (field ^:private ^boolean m_isInitialized false)
+
+  (field ^:private ^{:tag (List ITestNGMethod)} m_testMethods (Collections/emptyList))
+
+  (method ^:public includeMethod ^boolean [this ^IMethodSelectorContext context ^ITestNGMethod tm
+                                           ^boolean isTestMethod]
+    (when-not m_isInitialized (set! m_isInitialized true) (.init this context))
+    (if (some? scriptSelector)
+        (.includeMethodFromExpression scriptSelector tm)
+        (.includeMethodFromIncludeExclude this tm isTestMethod)))
+
+  (method ^:private includeMethodFromIncludeExclude ^boolean [this ^ITestNGMethod tm
+                                                              ^boolean isTestMethod]
+    (let [^:mutable result false
+          method (.getConstructorOrMethod tm)
+          ^{:tag (Map String String)} includedGroups m_includedGroups
+          ^{:tag (Map String String)} excludedGroups m_excludedGroups
+          ^:mutable ^String key nil
+          hasTestClass (some? (.getTestClass tm))]
+      (if hasTestClass
+          (set! key
+                (XmlMethodSelector/makeMethodName
+                  (.getName (.getRealClass (.getTestClass tm)))
+                  (.getName method)))
+          (set! key (MethodHelper/calculateMethodCanonicalName tm)))
+      (let [^{:tag (List XmlInclude)} includeList (cast List (.get m_includedMethods key))]
+        (cond
+          (and (and (and (.isEmpty includedGroups) (.isEmpty excludedGroups))
+                    (not (.hasIncludedMethods this)))
+               (not (.hasExcludedMethods this)))
+            (set! result true)
+          (and (and (.isEmpty includedGroups) (.isEmpty excludedGroups)) (not isTestMethod))
+            (set! result true)
+          (not (.isEmpty includeList)) (set! result true)
+          :else
+            (let [^:mutable noGroupsSpecified false
+                  groups (.getGroups tm)
+                  isIncludedInGroups (XmlMethodSelector/isIncluded
+                                       (.values m_includedGroups)
+                                       noGroupsSpecified
+                                       groups)
+                  isExcludedInGroups (XmlMethodSelector/isExcluded
+                                       (.values m_excludedGroups)
+                                       groups)]
+              (cond
+                (and isIncludedInGroups (not isExcludedInGroups)) (set! result true)
+                isExcludedInGroups (set! result false))
+              (when isTestMethod
+                (let [^{:tag (Class ?)} methodClass (.getDeclaringClass method)
+                      fullMethodName (XmlMethodSelector/makeMethodName
+                                       (.getName methodClass)
+                                       (.getName method))]
+                  (set! noGroupsSpecified
+                        (and (.isEmpty m_includedGroups) (.isEmpty m_excludedGroups)))
+                  (for-each [^XmlClass xmlClass m_classes]
+                    (let [^{:tag (Class ?)} cls (.getSupportClass xmlClass)]
+                      (when-not (not (XmlMethodSelector/assignable methodClass cls))
+                        (let [^{:tag (List String)} includedMethods
+                                (XmlMethodSelector/createQualifiedMethodNames
+                                  xmlClass
+                                  (XmlMethodSelector/toStringList (.getIncludedMethods xmlClass)))
+                              isIncludedInMethods (XmlMethodSelector/isIncluded
+                                                    includedMethods
+                                                    noGroupsSpecified
+                                                    fullMethodName)
+                              ^{:tag (List String)} excludedMethods
+                                (XmlMethodSelector/createQualifiedMethodNames
+                                  xmlClass
+                                  (.getExcludedMethods xmlClass))
+                              isExcludedInMethods (XmlMethodSelector/isExcluded
+                                                    excludedMethods
+                                                    fullMethodName)]
+                          (when result
+                            (when-not (.isEmpty (.getIncludedMethods xmlClass))
+                              (set! result isIncludedInMethods))
+                            (when-not (.isEmpty (.getExcludedMethods xmlClass))
+                              (set! result (and result (not isExcludedInMethods)))))))))))))
+        (let [pkg (.getPackage (.getDeclaringClass method))
+              ^String methodName (if (some? pkg)
+                                     (java-str (.getName pkg) "." (.getName method))
+                                     (.getName method))]
+          (.logInclusion this
+                         ^String (if result "Including" "Excluding")
+                         "method"
+                         (java-str methodName "()"))
+          result))))
+
+  (method ^:private ^:static assignable ^boolean [^{:tag (Class ?)} sourceClass
+                                                  ^{:tag (Class ?)} targetClass]
+    (or (.isAssignableFrom sourceClass targetClass) (.isAssignableFrom targetClass sourceClass)))
+
+  (method ^:private logInclusion ^void [this ^String including ^String type ^String name]
+    (when-not (.containsKey m_logged name)
+      (XmlMethodSelector/log (java-str including " " type " " name))
+      (.put m_logged name name)))
+
+  (method ^:private hasIncludedMethods ^boolean [this]
+    (for-each [^XmlClass xmlClass m_classes]
+      (when-not (.isEmpty (.getIncludedMethods xmlClass)) (return true)))
+    false)
+
+  (method ^:private hasExcludedMethods ^boolean [this]
+    (for-each [^XmlClass xmlClass m_classes]
+      (when-not (.isEmpty (.getExcludedMethods xmlClass)) (return true)))
+    false)
+
+  (method ^:private ^:static toStringList ^{:tag (List String)} [^{:tag (List XmlInclude)} methods]
+    (let [^{:tag (List String)} result (Lists/newArrayList)]
+      (for-each [^XmlInclude m methods] (.add result (.getName m)))
+      result))
+
+  (method ^:private ^:static createQualifiedMethodNames ^{:tag (List String)} [^XmlClass xmlClass
+                                                                               ^{:tag (List String)} methods]
+    (let [^{:tag (List String)} vResult (Lists/newArrayList)
+          ^:mutable ^{:tag (Class ?)} cls (.getSupportClass xmlClass)]
+      (while (some? cls)
+        (for-each [^String im methods]
+          (let [pattern (Pattern/compile (XmlMethodSelector/methodName im))
+                allMethods (ReflectionHelper/getLocalMethods cls)]
+            (for-each [^Method m allMethods]
+              (when (.matches (.matcher pattern (.getName m)))
+                (.add vResult
+                      (XmlMethodSelector/makeMethodName
+                        (.getName (.getDeclaringClass m))
+                        (.getName m)))))))
+        (set! cls (.getSuperclass cls)))
+      vResult))
+
+  (method ^:private ^:static methodName ^String [^String methodName]
+    (if (.contains methodName "\\$") methodName (.replaceAll methodName "\\Q$\\E" QUOTED_DOLLAR)))
+
+  (method ^:private ^:static makeMethodName ^String [^String className ^String methodName]
+    (java-str className "." methodName))
+
+  (method ^:private ^:static checkMethod ^void [^{:tag (Class ?)} c ^String methodName]
+    (let [p (Pattern/compile methodName)]
+      (for-each [^Method m (.getMethods c)] (when (.matches (.matcher p (.getName m))) (return)))
+      (Utils/log "Warning"
+                 2
+                 (java-str "The regular expression \""
+                           methodName
+                           "\" didn't match any method in class "
+                           (.getName c)))))
+
+  (method ^:public setXmlClasses ^void [this ^{:tag (List XmlClass)} classes]
+    (set! m_classes classes)
+    (for-each [^XmlClass c classes]
+      (for-each [^XmlInclude m (.getIncludedMethods c)]
+        (XmlMethodSelector/checkMethod (.getSupportClass c) (.getName m))
+        (let [methodName (XmlMethodSelector/makeMethodName (.getName c) (.getName m))]
+          (.put m_includedMethods methodName m)))))
+
+  (method ^:public getExcludedGroups ^{:tag (Map String String)} [this]
+    m_excludedGroups)
+
+  (method ^:public getIncludedGroups ^{:tag (Map String String)} [this]
+    m_includedGroups)
+
+  (method ^:public setExcludedGroups ^void [this ^{:tag (Map String String)} excludedGroups]
+    (set! m_excludedGroups excludedGroups))
+
+  (method ^:public setIncludedGroups ^void [this ^{:tag (Map String String)} includedGroups]
+    (set! m_includedGroups includedGroups))
+
+  (method ^:private ^:static isIncluded ^boolean [^{:tag (Collection String)} includedGroups
+                                                  ^boolean noGroupsSpecified & ^String/1 groups]
+    (if noGroupsSpecified
+        (XmlMethodSelector/isMemberOf includedGroups groups)
+        (or (.isEmpty includedGroups) (XmlMethodSelector/isMemberOf includedGroups groups))))
+
+  (method ^:private ^:static isExcluded ^boolean [^{:tag (Collection String)} excludedGroups &
+                                                  ^String/1 groups]
+    (XmlMethodSelector/isMemberOf excludedGroups groups))
+
+  (method ^:private ^:static isMemberOf ^boolean [^{:tag (Collection String)} list &
+                                                  ^String/1 groups]
+    (for-each [^String group groups]
+      (for-each [^String o list]
+        (let [regexpStr (XmlMethodSelector/methodName o)]
+          (when (Pattern/matches regexpStr group) (return true)))))
+    false)
+
+  (method ^:private ^:static log ^void [^String s]
+    (Utils/log "XmlMethodSelector" 4 s))
+
+  (method ^:public setScript ^void [this ^XmlScript script]
+    (set! scriptSelector (when (some? script) (ScriptSelectorFactory/getScriptSelector script))))
+
+  (method ^:public setTestMethods ^void [this ^{:tag (List ITestNGMethod)} testMethods]
+    (set! m_testMethods testMethods))
+
+  (method ^:private init ^void [this ^IMethodSelectorContext context]
+    (let [groups (cast String/1 (.toArray (.keySet m_includedGroups) (new String/1 0)))
+          ^{:tag (Set String)} groupClosure (^:diamond HashSet.)
+          ^{:tag (Set ITestNGMethod)} methodClosure (^:diamond HashSet.)
+          ^{:tag (List ITestNGMethod)} includedMethods (Lists/newArrayList)]
+      (for-each [^ITestNGMethod m m_testMethods]
+        (when (.includeMethod this context m true) (.add includedMethods m)))
+      (MethodGroupsHelper/findGroupTransitiveClosure
+        includedMethods
+        m_testMethods
+        groups
+        groupClosure
+        methodClosure)
+      (when-not (.isEmpty m_includedGroups)
+        (for-each [^String g groupClosure]
+          (XmlMethodSelector/log
+            (java-str "Including group "
+                      (if (.containsKey m_includedGroups g) ": " "(implicitly): ")
+                      g))
+          (.put m_includedGroups g g))
+        (for-each [^ITestNGMethod m methodClosure]
+          (let [methodName (.getQualifiedName m)
+                xi (XmlInclude. methodName)]
+            (.put m_includedMethods methodName xi)
+            (.logInclusion this "Including" "method " methodName)))))))

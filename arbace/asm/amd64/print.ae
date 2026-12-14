@@ -1,0 +1,803 @@
+(ns arbace.asm.amd64.print
+  "amd64's printer (doc/asm/AMD64.md §4, AX2's third slice): a machine instruction as the matcher makes it (the table's
+  instruction, its MCInst operands {:reg R} {:imm V} {:expr E}, the statement's flags) printed in AT&T syntax as llvm-mc
+  prints it, after llvm-project 23.1.5's X86ATTInstPrinter.cpp (printInst, printVecCompareInstr, printOperand,
+  printMemReference, printSrcIdx, printDstIdx, printMemOffset, printU8Imm, printSTiRegOperand), X86InstPrinterCommon.cpp
+  (printInstFlags, printCondCode, printCondFlags, printSSEAVXCC, printCMPMnemonic, printVPCOMMnemonic, printVPCMPMnemonic,
+  printRoundingControl, printPCRelImm, printOptionalSegReg, printVKPair), MCInstPrinter.cpp (formatImm, formatHex,
+  matchAliasPatterns), MCExpr.cpp's MCExpr::print and MCSymbol::print, and the generated printInstruction and
+  printAliasInstr (AsmWriterEmitter.cpp) read from the table's :print and :print-aliases (arbace.asm.amd64.gen), and the comments of
+  X86InstComments.cpp (EmitAnyX86InstComments' shuffles) and X86ShuffleDecode.cpp (`inst-comment`), Apache-2.0
+  WITH LLVM-exception, written again in Arbace.
+
+  `print-inst` gives the line llvm-mc's asm streamer writes for the instruction (without the encoding's comment), e.g.
+  \"\\tlock\\t\\taddl\\t$1, (%rax)\"; an operand it cannot print yet throws {:print/unsupported CLASS}."
+  (:require [arbace.asm.amd64.asm :as x]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *t* nil)
+;; llvm-mc's --print-imm-hex (MCInstPrinter's PrintImmHex, the C style)
+(def ^:dynamic *imm-hex* false)
+;; the output variant: X86IntelInstPrinter (-output-asm-variant=1) when true (AX3)
+(def ^:dynamic *intel* false)
+;; llvm-mc's --mdis (MCInstPrinter's UseMarkup, AXS66 (a)): registers, immediates and memory references marked up as
+;; `<reg:%rcx>`, `<imm:$1>`, `<mem:...>` (MCInstPrinter::markup, WithMarkup)
+(def ^:dynamic *markup* false)
+;; llvm-objdump's PrintBranchImmAsAddress (queue 337): [ADDRESS POINTER-SIZE], the address after the instruction and the
+;; target's code pointer size, a PC-relative immediate printed as its target's address (formatHex, 32 bits at size 4)
+(def ^:dynamic *branch-address* nil)
+
+(defn- markup ^String [^String kind ^String s] (if *markup* (str "<" kind ":" s ">") s))
+
+(defn unsupported [cls msg] (throw (ex-info msg {:print/unsupported cls})))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; numbers (MCInstPrinter::formatImm, formatHex)
+
+(defn- hex ^String [v]
+  (let [v (long v)]
+    (cond (= v Long/MIN_VALUE) "-0x8000000000000000"
+          (neg? v) (str "-0x" (Long/toHexString (- v)))
+          :else (str "0x" (Long/toHexString v)))))
+
+(defn fmt-imm ^String [v] (if *imm-hex* (hex v) (str (long v))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; expressions (MCExpr::print; the forms of doc/asm/SPEC.md §3)
+
+(defn- acceptable? [c] (let [c (char c)] (or (<= (int \a) (int c) (int \z)) (<= (int \A) (int c) (int \Z))
+                                             (<= (int \0) (int c) (int \9)) (#{\_ \$ \.} c))))
+
+;; X86's reserved identifiers (populateReservedIdentifiers): in Intel output a symbol of such a name is quoted
+(def ^:private intel-keywords
+  #{"byte" "word" "dword" "fword" "qword" "mmword" "tbyte" "oword" "xmmword" "ymmword" "zmmword" "offset" "flat" "near" "far"
+    "short" "and" "eq" "ge" "gt" "le" "lt" "mod" "ne" "not" "or" "shl" "shr" "xor"})
+
+(def ^:private reg-names (memoize (fn [t] (set (map first (vals (:regs t)))))))
+
+(defn- sym-text
+  "MCSymbol::print: the name, quoted when a character is not acceptable unquoted (in Intel output also a register's name or
+  a keyword, isValidX86UnquotedName)."
+  ^String [^String n]
+  (if (and (seq n) (every? acceptable? n)
+           (not (and *intel* (let [l (str/lower-case n)] (or (intel-keywords l) (contains? (reg-names *t*) l))))))
+    n
+    (str "\"" (str/replace (str/replace (str/replace n "\\" "\\\\") "\"" "\\\"") "\n" "\\n") "\"")))
+
+(defn- spec-name
+  "A relocation specifier as X86MCAsmInfo's atSpecifiers spell it: upper case, tlscall and tlsdesc lower."
+  ^String [s]
+  (let [l (str/lower-case (str s))] (if (#{"tlscall" "tlsdesc"} l) l (str/upper-case l))))
+
+(def ^:private bin-ops
+  {'+ "+" '- "-" '* "*" '/ "/" '% "%" '<< "<<" '>> ">>" '| "|" '& "&" 'xor "^" 'ornot "!" '== "==" '!= "!="
+   '< "<" '<= "<=" '> ">" '>= ">=" '&& "&&" '|| "||"})
+
+;; the GNU precedence the source was read with (AsmParser's getGNUBinOpPrecedence): a constant subexpression that needed
+;; parentheses in the text was folded by parseParenExpr's parseExpression
+(def ^:private gnu-prec
+  {'|| 1 '&& 2 '== 3 '!= 3 '< 3 '<= 3 '> 3 '>= 3 '+ 4 '- 4 '| 5 'ornot 5 'xor 5 '& 5 '* 6 '/ 6 '% 6 '<< 6 '>> 6})
+
+(declare const-of)
+
+(defn- const-of
+  "The value of a constant expression form, else nil."
+  [e]
+  (cond
+    (integer? e) (long e)
+    (and (seq? e) (= 2 (count e)) (#{'- '+ 'bnot 'lnot} (first e)))
+    (when-let [x (const-of (second e))] (case (first e) - (- (long x)) + x bnot (bit-not (long x)) lnot (if (zero? (long x)) 1 0)))
+    (and (seq? e) (= 3 (count e)) (bin-ops (first e)))
+    (let [x (const-of (nth e 1)) y (const-of (nth e 2))]
+      (when (and x y)
+        (let [x (long x) y (long y)]
+          (case (first e)
+            + (+ x y) - (- x y) * (* x y) / (when-not (zero? y) (quot x y)) % (when-not (zero? y) (rem x y))
+            << (bit-shift-left x y) >> (bit-shift-right x y) | (bit-or x y) & (bit-and x y) xor (bit-xor x y)
+            ornot (bit-or x (bit-not y)) == (if (= x y) -1 0) != (if (= x y) 0 -1) < (if (< x y) -1 0)
+            <= (if (<= x y) -1 0) > (if (> x y) -1 0) >= (if (>= x y) -1 0)
+            && (if (and (not (zero? x)) (not (zero? y))) 1 0) || (if (or (not (zero? x)) (not (zero? y))) 1 0)))))
+    :else nil))
+
+(defn- binary? [e] (and (seq? e) (= 3 (count e)) (bin-ops (first e))))
+
+(defn- folded
+  "The form as LLVM's parser left it: a binary constant subexpression that needed parentheses in its place (`side` :lhs or
+  :rhs of the operator `parent`, or under a unary operator) folded to its value."
+  [e parent side]
+  (if (and (binary? e) parent (const-of e)
+           (or (= parent :unary)
+               (let [p (long (gnu-prec parent)) q (long (gnu-prec (first e)))] (if (= side :lhs) (< q p) (<= q p)))))
+    (const-of e)
+    e))
+
+(defn expr-text
+  "MCExpr::print of the expression form `e` at the surrounding precedence `sp` (0 at the top)."
+  (^String [e] (expr-text e 0))
+  (^String [e ^long sp]
+   (let [prec* sp]
+   (cond
+     ;; a negative integer of the text is a unary minus over its magnitude (`-4`, `foo+-4`); a folded one is a constant
+     (integer? e) (str e)
+     (symbol? e) (sym-text (str e))
+     (string? e) (sym-text e)
+     (and (seq? e) (= 'sym (first e))) (sym-text (second e))
+     (and (seq? e) (= 'at (first e)) (= 3 (count e)) (or (symbol? (second e)) (and (seq? (second e)) (= 'sym (first (second e))))))
+     (str (expr-text (second e) 9) "@" (spec-name (nth e 2)))
+     ;; a specifier after an expression: AsmParser's applyModifierToExpr puts it on each symbol inside
+     (and (seq? e) (= 'at (first e)) (= 3 (count e)))
+     (let [sp (nth e 2)
+           push (fn push [x] (cond (or (symbol? x) (and (seq? x) (= 'sym (first x)))) (list 'at x sp)
+                                   (and (seq? x) (or (bin-ops (first x)) (#{'- '+ 'bnot 'lnot} (first x))))
+                                   (apply list (first x) (map push (rest x)))
+                                   :else x))]
+       (expr-text (push (second e)) prec*))
+     (and (seq? e) (= 'local (first e))) (unsupported :local-label "a directional local label (1f, 1b): its .Ltmp name")
+     (and (seq? e) (= 'asm/dot (first e))) (unsupported :dot "the location counter: its .Ltmp name")
+     (and (seq? e) (= 2 (count e)) (#{'- '+ 'bnot 'lnot} (first e)))
+     (str ({'- "-" '+ "+" 'bnot "~" 'lnot "!"} (first e)) (expr-text (folded (second e) :unary nil) 9))
+     (binary? e)
+     (let [[op a b] e
+           a (folded a op :lhs) b (folded b op :rhs)
+           prec (if (#{'+ '-} op) 1 0)
+           paren (< prec sp)
+           sub (if (zero? prec) 9 prec)
+           lhs (expr-text (if (and (integer? a) (neg? (long a))) (list '- (- (long a))) a) sub)
+           rhs-neg? (and (integer? b) (neg? (long b)))]
+       (str (when paren "(") lhs
+            (if (and (= op '+) rhs-neg? (not (integer? (nth e 2))))
+              ;; Add of a negative constant: "X-42"
+              (str b)
+              (str (bin-ops op) (expr-text (if rhs-neg? (list '- (- (long b))) b) (inc sub))))
+            (when paren ")")))
+     :else (unsupported :expr (str "an expression " (pr-str e)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; operands
+
+(defn- reg-name ^String [r]
+  (or (first (get (:regs *t*) r)) (unsupported :register (str "a register without an AsmName: " r))))
+
+(defn- reg-text ^String [r] (markup "reg" (if *intel* (reg-name r) (str "%" (reg-name r)))))
+
+(defn- expr-operand
+  "X86ATTInstPrinter::printExprOperand: an expression in parentheses when it starts with `$` (Intel's, X86InstPrinterCommon's:
+  the expression as it is)."
+  ^String [e]
+  (let [s (expr-text e)] (if (and (not *intel*) (.startsWith s "$")) (str "(" s ")") s)))
+
+(defn- op-text
+  "printOperand."
+  ^String [mi ^long i]
+  (let [o (nth mi i)]
+    (cond (contains? o :reg) (if (:reg o) (reg-text (:reg o)) (unsupported :no-register "printOperand of no register"))
+          *intel* (if (contains? o :imm) (markup "imm" (fmt-imm (:imm o))) (str "offset " (expr-text (:expr o))))
+          (contains? o :imm) (markup "imm" (str "$" (fmt-imm (:imm o))))
+          :else (markup "imm" (str "$" (expr-text (:expr o)))))))
+
+(defn- seg-text [mi ^long i] (when-let [r (:reg (nth mi i))] (str (reg-text r) ":")))
+
+(declare mem-text*)
+
+(defn- intel-mem-text
+  "X86IntelInstPrinter::printMemReference: segment, then [base + scale*index + disp]."
+  ^String [mi ^long op]
+  (let [base (:reg (nth mi op)) scale (long (:imm (nth mi (inc op)))) index (:reg (nth mi (+ op 2))) d (nth mi (+ op 3))]
+    (str (seg-text mi (+ op 4)) "["
+         (when base (reg-text base))
+         (when index (str (when base " + ") (when (or (not= 1 scale) (nil? base)) (str scale "*")) (reg-text index)))
+         (if (contains? d :imm)
+           (let [v (long (:imm d))]
+             (when (or (not= 0 v) (and (nil? index) (nil? base)))
+               (if (or base index)
+                 (if (pos? v) (str " + " (fmt-imm v)) (str " - " (fmt-imm (- v))))
+                 (fmt-imm v))))
+           (str (when (or base index) " + ") (expr-text (:expr d))))
+         "]")))
+
+(defn- mem-text
+  "printMemReference: segment, displacement, (base,index,scale)."
+  ^String [mi ^long op]
+  (markup "mem" (if *intel* (intel-mem-text mi op) (mem-text* mi op))))
+
+(defn- mem-text*
+  ^String [mi ^long op]
+  (let [base (:reg (nth mi op)) scale (:imm (nth mi (inc op))) index (:reg (nth mi (+ op 2))) d (nth mi (+ op 3))]
+    (str (seg-text mi (+ op 4))
+         (if (contains? d :imm)
+           (when (or (not= 0 (long (:imm d))) (and (nil? index) (nil? base))) (fmt-imm (:imm d)))
+           (expr-operand (:expr d)))
+         (when (or index base)
+           (str "(" (when base (reg-text base))
+                (when index (str "," (reg-text index) (when (not= 1 (long scale)) (str "," (markup "imm" (str scale))))))
+                ")")))))
+
+(def ^:private cond-codes ["o" "no" "b" "ae" "e" "ne" "be" "a" "s" "ns" "p" "np" "l" "ge" "le" "g"])
+(def ^:private ccmp-codes (assoc cond-codes 10 "t" 11 "f"))
+(def ^:private sse-cc ["eq" "lt" "le" "unord" "neq" "nlt" "nle" "ord" "eq_uq" "nge" "ngt" "false" "neq_oq" "ge" "gt" "true"
+                       "eq_os" "lt_oq" "le_oq" "unord_s" "neq_us" "nlt_uq" "nle_uq" "ord_s" "eq_us" "nge_uq" "ngt_uq" "false_os"
+                       "neq_os" "ge_oq" "gt_oq" "true_us"])
+
+(defn- pcrel-text
+  "printPCRelImm (no symbolizing, no address): an immediate as formatImm, an expression as printExprOperand."
+  ^String [mi ^long i]
+  (let [o (nth mi i)]
+    (cond (and (contains? o :imm) *branch-address*)
+          (let [[a ps] *branch-address* t (+ (long a) (long (:imm o)))]
+            (markup "target" (str "0x" (Long/toHexString (if (= 4 (long ps)) (bit-and t 0xffffffff) t)))))
+          (contains? o :imm) (markup "imm" (fmt-imm (:imm o)))
+          :else (expr-operand (:expr o)))))
+
+(def ^:private intel-size-words
+  {"printbytemem" "byte" "printwordmem" "word" "printdwordmem" "dword" "printqwordmem" "qword" "printxmmwordmem" "xmmword"
+   "printymmwordmem" "ymmword" "printzmmwordmem" "zmmword" "printtbytemem" "tbyte"})
+
+(defn- intel-operand-by
+  "X86IntelInstPrinter's print methods that differ from AT&T's: the memory references with their size word, the string
+  instructions' indexes, the offsets, printU8Imm's expression, printSTiRegOperand."
+  [^String pm mi ^long i]
+  (let [sized (fn [w s] (str w " ptr " s))
+        sz (fn [^String m] ({"8" "byte" "16" "word" "32" "dword" "64" "qword"} (re-find #"\d+$" m)))]
+    (cond
+      (intel-size-words pm) (sized (intel-size-words pm) (intel-mem-text mi i))
+      (= pm "printMemReference") (intel-mem-text mi i)
+      (.startsWith pm "printSrcIdx") (let [s (str (seg-text mi (inc i)) "[" (op-text mi i) "]")] (if-let [w (sz pm)] (sized w s) s))
+      (.startsWith pm "printDstIdx") (let [s (str "es:[" (op-text mi i) "]")] (if-let [w (sz pm)] (sized w s) s))
+      (or (.startsWith pm "printMemOffs") (= pm "printMemOffset"))
+      (let [d (nth mi i)
+            s (str (seg-text mi (inc i)) "[" (if (contains? d :imm) (fmt-imm (:imm d)) (expr-text (:expr d))) "]")]
+        (if-let [w (when (.startsWith pm "printMemOffs") (sz pm))] (sized w s) s))
+      (= pm "printU8Imm") (let [o (nth mi i)] (if (contains? o :imm) (fmt-imm (bit-and (long (:imm o)) 0xff)) (expr-text (:expr o))))
+      (= pm "printSTiRegOperand") (if (= "ST0" (:reg (nth mi i))) "st(0)" (op-text mi i))
+      :else nil)))
+
+(defn- operand-by
+  "The print method `pm` of the operand `i` of the instruction `inst`."
+  ^String [^String pm ^String inst mi ^long i]
+  (or (when *intel* (intel-operand-by pm mi i))
+  (case pm
+    "printOperand" (op-text mi i)
+    ("printMemReference" "printbytemem" "printwordmem" "printdwordmem" "printqwordmem" "printxmmwordmem" "printymmwordmem"
+     "printzmmwordmem" "printtbytemem" "printf32mem" "printf64mem" "printf80mem" "printf128mem" "printf256mem" "printf512mem")
+    (mem-text mi i)
+    ("printSrcIdx" "printSrcIdx8" "printSrcIdx16" "printSrcIdx32" "printSrcIdx64")
+    (str (seg-text mi (inc i)) "(" (op-text mi i) ")")
+    ("printDstIdx" "printDstIdx8" "printDstIdx16" "printDstIdx32" "printDstIdx64")
+    (str "%es:(" (op-text mi i) ")")
+    ("printMemOffset" "printMemOffs8" "printMemOffs16" "printMemOffs32" "printMemOffs64")
+    (let [d (nth mi i)] (str (seg-text mi (inc i)) (if (contains? d :imm) (fmt-imm (:imm d)) (expr-operand (:expr d)))))
+    "printU8Imm" (let [o (nth mi i)] (if (contains? o :imm) (str "$" (fmt-imm (bit-and (long (:imm o)) 0xff))) (op-text mi i)))
+    "printSTiRegOperand" (if (= "ST0" (:reg (nth mi i))) "%st(0)" (op-text mi i))
+    "printCondCode" (let [v (long (:imm (nth mi i)))]
+                      (nth (if (re-matches #"(CCMP|CTEST).*" inst) ccmp-codes cond-codes) v))
+    "printCondFlags" (let [v (long (:imm (nth mi i)))]
+                       (str "{dfv=" (str/join "," (keep (fn [[b n]] (when (pos? (bit-and v b)) n)) [[8 "of"] [4 "sf"] [2 "zf"] [1 "cf"]])) "}"))
+    "printRoundingControl" (nth ["{rn-sae}" "{rd-sae}" "{ru-sae}" "{rz-sae}"] (long (:imm (nth mi i))))
+    "printPCRelImm" (pcrel-text mi i)
+    ;; a pair printed by its even register (the matcher renders K0_K1 ... as K0, K2, K4, K6)
+    "printVKPair" (op-text mi i)
+    (unsupported :print-method (str "the print method " pm)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the instruction
+
+(defn- info [inst] (get (:insns *t*) inst))
+
+(defn- flags-text
+  "printInstFlags: lock, notrack, rep/repne, {nf}, {vex} {vex2} {vex3} {evex}, {disp8} {disp32}."
+  ^String [inst flags]
+  (let [i (info inst) fl (set (:flags i))]
+    (str (when (or (fl :lock) (flags :lock)) "\tlock\t")
+         (when (or (fl :notrack) (flags :notrack)) "\tnotrack\t")
+         (cond (flags :repne) "\trepne\t" (flags :rep) "\trep\t")
+         (when (and (fl :nf) (not (re-matches #"CFCMOV.*" inst))) "\t{nf}")
+         (cond (or (flags :use-vex) (= "ExplicitVEX" (:explicit i))) "\t{vex}"
+               (flags :use-vex2) "\t{vex2}"
+               (flags :vex3) "\t{vex3}"
+               (or (flags :use-evex) (= "ExplicitEVEX" (:explicit i))) "\t{evex}")
+         (cond (flags :disp8) "\t{disp8}" (flags :disp32) "\t{disp32}")
+         ;; the decoder's address-size prefix its operands do not need (IP_HAS_AD_SIZE, AX4's third slice)
+         (cond (flags :addr32) "\taddr32\t" (flags :addr16) "\taddr16\t"))))
+
+(defn- frag-text [inst mi frags]
+  (apply str (map (fn [x] (if (string? x) x (operand-by (or (second x) "printOperand") inst mi (first x)))) frags)))
+
+(defn- alias-text
+  "printAliasInstr: the first of the instruction's alias patterns whose operand count and conditions hold."
+  [inst mi]
+  (when-let [ps (get (if *intel* (:print-aliases-intel *t*) (:print-aliases *t*)) inst)]
+    (let [p (first ps)]
+      ;; matchAliasPatterns gives up at the first pattern of another operand count
+      (when (= (count mi) (long (second p)))
+        (when-let [[frags] (first (filter (fn [[_ n conds]]
+                                            (and (= (count mi) (long n))
+                                                 (every? (fn [[k c]]
+                                                           (let [o (nth mi k)]
+                                                             (case (first c)
+                                                               :ignore true
+                                                               :imm (= (:imm o) (second c))
+                                                               :reg (and (contains? o :reg) (= (:reg o) (second c)))
+                                                               :tied (and (contains? o :reg) (= (:reg o) (:reg (nth mi (second c)))))
+                                                               :rc (and (:reg o) (contains? (set (nth c 2)) (:reg o)))
+                                                               :custom (unsupported :alias-predicate (str "MCOperandPredicate " (second c))))))
+                                                         (map-indexed vector conds))))
+                                          ps))]
+          (let [s (frag-text inst mi frags)
+                k (or (first (keep-indexed (fn [i c] (when (#{\space \tab} c) i)) s)) (count s))]
+            ;; the mnemonic, a tab for the first blank, the rest as it is
+            (str "\t" (subs s 0 k) (when (< k (count s)) (str "\t" (subs s (inc k)))))))))))
+
+(defn- vec-cmp-text
+  "printVecCompareInstr: the comparisons whose predicate immediate is printed in the mnemonic."
+  [^String inst mi]
+  (when (and (seq mi) (contains? (peek mi) :imm))
+    (let [imm (long (:imm (peek mi)))
+          i (info inst) fl (set (:flags i))
+          mem? (= "MRMSrcMem" (:form i))
+          ta? (= "TA" (:map i))
+          suffix (fn [] (some (fn [[re s]] (when (re-find re inst) s))
+                              [[#"^V?CMPPD" "pd"] [#"^V?CMPPS" "ps"] [#"^V?CMPSD" "sd"] [#"^V?CMPSS" "ss"] [#"^VCMPPH" "ph"]
+                               [#"^VCMPSH" "sh"] [#"^VCMPBF16" "bf16"]]))
+          ;; the operands after the mnemonic: src (memory or register), src1, dst, then a mask
+          tail (fn [cur first-text]
+                 (let [cur (long cur)]
+                   (str first-text ", " (op-text mi (dec cur)) ", " (op-text mi 0)
+                        (when (> (dec cur) 1) (str " {" (op-text mi (- cur 2)) "}")))))
+          nelts (fn [] (let [n (cond (fl :l2) (if (fl :w) 8 16) (fl :l) (if (fl :w) 4 8) :else (if (fl :w) 2 4))] (if ta? (* 2 n) n)))]
+      (cond
+        (and (re-matches #"CMP(PD|PS|SD|SS)r[mr]i(_Int)?" inst) (<= 0 imm 7))
+        (str "\tcmp" (nth sse-cc imm) (suffix) "\t" (if mem? (mem-text mi 2) (op-text mi 2)) ", " (op-text mi 0))
+        (and (re-matches #"VCMP(PD|PS)(Y|Z128|Z256|Z)?r[mr]i|VCMP(PD|PS|PH|BF16)(Z128|Z256|Z)r(mik|rik|mbi|mbik)|VCMP(PD|PS|PH)Zr(rib|ribk)|VCMP(PH|BF16)(Z128|Z256|Z)r[mr]i|VCMP(SD|SS)Z?r[mr]i(_Int)?|VCMP(SD|SS|SH)Zr(mik|rik|rib|ribk)_Int|VCMPSHZr[mr]i(_Int)?" inst)
+             (<= 0 imm 31))
+        (let [cur (if (fl :k) 3 2)]
+          (str "\tvcmp" (nth sse-cc imm) (suffix) "\t"
+               (tail cur (if mem?
+                           (if (fl :b) (str (mem-text mi cur) "{1to" (nelts) "}") (mem-text mi cur))
+                           (str (when (fl :b) "{sae}, ") (op-text mi cur))))))
+        (and (re-matches #"VPCOMU?[BWDQ][mr]i" inst) (<= 0 imm 7))
+        (str "\tvpcom" (nth ["lt" "le" "gt" "ge" "eq" "neq" "false" "true"] imm)
+             (str/lower-case (second (re-matches #"VPCOM(U?[BWDQ]).*" inst))) "\t"
+             (if mem? (mem-text mi 2) (op-text mi 2)) ", " (op-text mi 1) ", " (op-text mi 0))
+        (and (re-matches #"VPCMPU?[BWDQ]Z(128|256)?r[mr]ik?|VPCMPU?[DQ]Z(128|256)?rmbik?" inst) (or (<= 0 imm 2) (<= 4 imm 6)))
+        (let [cur (if (fl :k) 3 2)
+              n (cond (fl :l2) (if (fl :w) 8 16) (fl :l) (if (fl :w) 4 8) :else (if (fl :w) 2 4))]
+          (str "\tvpcmp" (nth sse-cc imm) (str/lower-case (second (re-matches #"VPCMP(U?[BWDQ]).*" inst))) "\t"
+               (tail cur (if mem?
+                           (if (fl :b) (str (mem-text mi cur) "{1to" n "}") (mem-text mi cur))
+                           (op-text mi cur)))))
+        :else nil))))
+
+(def ^:private vcmp-re
+  #"VCMP(PD|PS)(Y|Z128|Z256|Z)?r[mr]i|VCMP(PD|PS|PH|BF16)(Z128|Z256|Z)r(mik|rik|mbi|mbik)|VCMP(PD|PS|PH)Zr(rib|ribk)|VCMP(PH|BF16)(Z128|Z256|Z)r[mr]i|VCMP(SD|SS)Z?r[mr]i(_Int)?|VCMP(SD|SS|SH)Zr(mik|rik|rib|ribk)_Int|VCMPSHZr[mr]i(_Int)?")
+
+(defn- intel-vec-cmp-text
+  "X86IntelInstPrinter::printVecCompareInstr: the predicate in the mnemonic, the destination (and mask) first, the memory
+  operand with the size word its encoding implies."
+  [^String inst mi]
+  (when (and (seq mi) (contains? (peek mi) :imm))
+    (let [imm (long (:imm (peek mi)))
+          i (info inst) fl (set (:flags i))
+          mem? (= "MRMSrcMem" (:form i))
+          ta? (= "TA" (:map i))
+          sized (fn [w k] (str w " ptr " (intel-mem-text mi k)))
+          suffix (some (fn [[re s]] (when (re-find re inst) s))
+                       [[#"^V?CMPPD" "pd"] [#"^V?CMPPS" "ps"] [#"^V?CMPSD" "sd"] [#"^V?CMPSS" "ss"] [#"^VCMPPH" "ph"]
+                        [#"^VCMPSH" "sh"] [#"^VCMPBF16" "bf16"]])
+          nelts (fn [] (let [n (cond (fl :l2) (if (fl :w) 8 16) (fl :l) (if (fl :w) 4 8) :else (if (fl :w) 2 4))] (if ta? (* 2 n) n)))
+          head (fn [] (let [k? (fl :k)]
+                        [(str (op-text mi 0) (when k? (str " {" (op-text mi 1) "}")) ", " (op-text mi (if k? 2 1)) ", ")
+                         (if k? 3 2)]))]
+      (cond
+        (and (re-matches #"CMP(PD|PS|SD|SS)r[mr]i(_Int)?" inst) (<= 0 imm 7))
+        (str "\tcmp" (nth sse-cc imm) suffix "\t" (op-text mi 0) ", "
+             (if mem? (sized (case (:prefix i) "XS" "dword" "XD" "qword" "xmmword") 2) (op-text mi 2)))
+        (and (re-matches vcmp-re inst) (<= 0 imm 31))
+        (let [[h cur] (head)]
+          (str "\tvcmp" (nth sse-cc imm) suffix "\t" h
+               (if mem?
+                 (if (fl :b)
+                   (str (sized (cond ta? "word" (fl :w) "qword" :else "dword") cur) "{1to" (nelts) "}")
+                   (sized (cond (= "XS" (:prefix i)) (if ta? "word" "dword")
+                                (and (= "XD" (:prefix i)) (not ta?)) "qword"
+                                (fl :l2) "zmmword" (fl :l) "ymmword" :else "xmmword")
+                          cur))
+                 (str (op-text mi cur) (when (fl :b) ", {sae}")))))
+        (and (re-matches #"VPCOMU?[BWDQ][mr]i" inst) (<= 0 imm 7))
+        (str "\tvpcom" (nth ["lt" "le" "gt" "ge" "eq" "neq" "false" "true"] imm)
+             (str/lower-case (second (re-matches #"VPCOM(U?[BWDQ]).*" inst))) "\t"
+             (op-text mi 0) ", " (op-text mi 1) ", " (if mem? (sized "xmmword" 2) (op-text mi 2)))
+        (and (re-matches #"VPCMPU?[BWDQ]Z(128|256)?r[mr]ik?|VPCMPU?[DQ]Z(128|256)?rmbik?" inst) (or (<= 0 imm 2) (<= 4 imm 6)))
+        (let [[h cur] (head)
+              n (cond (fl :l2) (if (fl :w) 8 16) (fl :l) (if (fl :w) 4 8) :else (if (fl :w) 2 4))]
+          (str "\tvpcmp" (nth sse-cc imm) (str/lower-case (second (re-matches #"VPCMP(U?[BWDQ]).*" inst))) "\t" h
+               (if mem?
+                 (if (fl :b)
+                   (str (sized (if (fl :w) "qword" "dword") cur) "{1to" n "}")
+                   (sized (cond (fl :l2) "zmmword" (fl :l) "ymmword" :else "xmmword") cur))
+                 (op-text mi cur))))
+        :else nil))))
+
+(defn print-inst
+  "The line llvm-mc prints for the instruction `inst` with the MCInst operands `mi` and `flags` in `mode` (printInst)."
+  ^String [^String inst mi flags ^long mode]
+  (let [i (or (info inst) (unsupported :instruction (str "no table entry " inst)))]
+    (str (flags-text inst flags)
+         (cond
+           (and (= inst "DATA16_PREFIX") (= mode 16)) "\tdata32"
+           *intel* (or (alias-text inst mi) (intel-vec-cmp-text inst mi) (str "\t" (frag-text inst mi (:print-intel i))))
+           (and (= inst "CALLpcrel32") (= mode 64)) (str "\tcallq\t" (pcrel-text mi 0))
+           :else (or (alias-text inst mi) (vec-cmp-text inst mi) (str "\t" (frag-text inst mi (:print i))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the comment after the instruction (X86InstComments.cpp's EmitAnyX86InstComments and the shuffle decoders of
+;; X86ShuffleDecode.cpp, for the families below without a mask; else X86ATTInstPrinter::printOperand's `imm = 0x...`)
+
+(defn- reg-elts
+  "getRegOperandNumElts: the elements of `bits` in the vector register `r`."
+  ^long [r ^long bits]
+  (let [n (str/lower-case (str r))]
+    (quot (long (cond (.startsWith n "zmm") 512 (.startsWith n "ymm") 256 :else 128)) bits)))
+
+(defn- unpck-mask [^long n ^long bits hi?]
+  (let [lane (quot 128 bits)]
+    (vec (for [l (range 0 n lane) i (range (+ l (if hi? (quot lane 2) 0)) (+ l (if hi? lane (quot lane 2)))) x [i (+ i n)]] x))))
+
+(defn- pshuf-mask [^long n ^long bits ^long imm]
+  (let [lane (quot 128 bits)]
+    (vec (for [l (range 0 n lane) i (range lane)] (+ l (rem (bit-shift-right imm (* 2 i)) lane))))))
+
+(defn- shufp-mask [^long n ^long bits ^long imm]
+  (let [lane (quot 128 bits)
+        out (java.util.ArrayList.)]
+    (loop [l 0 nimm imm]
+      (when (< l n)
+        (let [nimm (long (reduce (fn [^long m [s _]] (.add out (+ (rem m lane) (long s) l)) (quot m lane))
+                                 nimm (for [s [0 n] i (range (quot lane 2))] [s i])))]
+          (recur (+ l lane) (if (= lane 4) imm nimm)))))
+    (vec out)))
+
+(defn- palignr-mask [^long n ^long imm]
+  (vec (for [l (range 0 n 16) i (range 16)] (let [b (+ i imm)] (+ l (if (>= b 16) (+ b (- n 16)) b))))))
+
+(defn- insertps-mask [^long imm mem?]
+  (let [d (bit-and (bit-shift-right imm 4) 3) s (if mem? 0 (bit-and (bit-shift-right imm 6) 3))
+        m (assoc [0 1 2 3] d (+ 4 s))]
+    (vec (map-indexed (fn [i x] (if (bit-test imm i) :zero x)) m))))
+
+(defn- masks-text
+  "printMasks: DEST = the spans of each source's elements (mem for no register)."
+  ^String [dest src1 src2 mask]
+  (let [e (count mask)
+        mask (if (= src1 src2) (mapv #(if (and (integer? %) (>= (long %) e)) (- (long %) e) %) mask) mask)
+        sb (StringBuilder. (str dest " = "))]
+    (loop [i 0]
+      (when (< i e)
+        (when (pos? i) (.append sb ","))
+        (let [m (nth mask i)]
+          (if (= m :zero)
+            (do (.append sb "zero") (recur (inc i)))
+            (let [s1? (< (long m) e)
+                  j (loop [j i]
+                      (if (and (< j e) (not= :zero (nth mask j)) (= s1? (< (long (nth mask j)) e))) (recur (inc j)) j))]
+              (.append sb (str (or (if s1? src1 src2) "mem") "["
+                               (str/join "," (map #(rem (long %) e) (subvec mask i j))) "]"))
+              (recur (long j)))))))
+    (str sb)))
+
+(defn- shuffle-comment
+  "EmitAnyX86InstComments for PALIGNR, PSHUFD, PUNPCK*, SHUFP*, UNPCK*P* and INSERTPS without a mask, else nil."
+  [^String inst mi]
+  (let [n (count mi)
+        rn (fn [k] (when-let [r (:reg (nth mi k))] (reg-name r)))
+        imm (fn [] (:imm (nth mi (dec n))))
+        elts (fn [bits] (reg-elts (:reg (nth mi 0)) bits))]
+    (when-let [[_ fam _ form] (re-matches #"V?(PALIGNR|PSHUFD|PUNPCK[LH](?:BW|WD|DQ|QDQ)|SHUFP[SD]|UNPCK[LH]P[SD]|INSERTPS)(Y|Z128|Z256|Z)?(r[rm]i|[rm]i|r[rm])" inst)]
+      (let [reg? (#{"rri" "ri" "rr"} form)
+            dest (rn 0)]
+        (cond
+          (= fam "PALIGNR") (when-let [v (imm)]
+                              (masks-text dest (when reg? (rn (- n 2))) (rn (- n (if reg? 3 7))) (palignr-mask (elts 8) v)))
+          (= fam "PSHUFD") (when-let [v (imm)] (masks-text dest (when reg? (rn (- n 2))) nil (pshuf-mask (elts 32) 32 v)))
+          (.startsWith ^String fam "PUNPCK")
+          (let [bits ({"BW" 8 "WD" 16 "DQ" 32 "QDQ" 64} (subs fam 7))]
+            (masks-text dest (rn (- n (if reg? 2 6))) (when reg? (rn (dec n))) (unpck-mask (elts bits) bits (= \H (.charAt ^String fam 6)))))
+          (.startsWith ^String fam "SHUFP")
+          (when-let [v (imm)]
+            (let [bits (if (.endsWith ^String fam "D") 64 32)]
+              (masks-text dest (rn (- n (if reg? 3 7))) (when reg? (rn (- n 2))) (shufp-mask (elts bits) bits v))))
+          (.startsWith ^String fam "UNPCK")
+          (let [bits (if (.endsWith ^String fam "D") 64 32)]
+            (masks-text dest (rn (- n (if reg? 2 6))) (when reg? (rn (dec n))) (unpck-mask (elts bits) bits (= \H (.charAt ^String fam 5)))))
+          (= fam "INSERTPS")
+          (when-let [v (imm)] (let [s2 (when reg? (rn 2))] (masks-text dest (rn 1) s2 (insertps-mask v (nil? s2)))))
+          :else nil)))))
+
+(defn- imm-comment
+  "printOperand's comment for an immediate outside [-256, 255]: its bits at the narrowest of 16, 32 and 64 that holds it."
+  [^String inst mi]
+  (let [pm (set (keep (fn [x] (when (vector? x) [(first x) (or (second x) "printOperand")]))
+                      (:print (get (:insns *t*) inst))))]
+    (first (for [[i o] (map-indexed vector mi)
+                 :when (and (contains? o :imm) (contains? pm [i "printOperand"]))
+                 :let [v (long (:imm o))]
+                 :when (or (> v 255) (< v -256))]
+             (str "imm = 0x" (str/upper-case
+                               (cond (= v (long (unchecked-short v))) (Integer/toHexString (bit-and v 0xffff))
+                                     (= v (long (unchecked-int v))) (Long/toHexString (bit-and v 0xffffffff))
+                                     :else (Long/toHexString v))))))))
+
+(defn inst-comment
+  "The comment llvm-mc's asm streamer writes after the instruction's AT&T text (without its `# `), or nil: a shuffle's mask
+  (EmitAnyX86InstComments, the families of shuffle-comment), else an immediate's bits (printOperand)."
+  [^String inst mi]
+  (or (shuffle-comment inst mi) (when-not *intel* (imm-comment inst mi))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the asm streamer's lines for the statements that are no instruction (MCAsmStreamer.cpp: emitLabel, emitAssignment,
+;; emitSymbolAttribute, emitELFSize, emitValueImpl, emitIntValue, emitBytes, PrintQuotedString, emitFill,
+;; emitAlignmentDirective, emitCodeAlignment, switchSection, the emitCFI* family and EmitRegisterName, emitRelocDirective;
+;; X86WinCOFFTargetStreamer.cpp's emitCode16/32/64; MCAsmInfo.h's, MCAsmInfoELF.cpp's, MCAsmInfoCOFF.cpp's and
+;; MCAsmInfoDarwin.cpp's directives; MCContext.cpp's temporary symbols (createTempSymbol, createNamedTempSymbol, the
+;; directional local labels of getDirectionalLocalSymbol and createDirectionalLocalSymbol); AsmParser.cpp's parse of the
+;; directives (parseDirectiveValue, parseDirectiveAscii, parseDirectiveAlign, parseExpression's folding, `.` a temporary
+;; label), X86AsmParser.cpp's ParseDirectiveCode), as llvm-mc writes them. `stream-statement` threads the streamer's
+;; state through a file: a directive it has not ported gives no lines but `:unported`.
+
+;; the object format of the run's triple (MCAsmInfo's kind): :elf, :macho or :coff, and whether it is x86-64's
+(def ^:dynamic *obj* :elf)
+(def ^:dynamic *x86-64* true)
+;; the run's -x86-asm-syntax=intel (X86MCAsmInfo's AssemblerDialect, the register expression's `%`)
+(def ^:dynamic *mai-intel* false)
+
+(defn obj-of
+  "The object format of a triple (Triple's default object format for x86): MachO for Apple's, COFF for Windows' and UEFI's,
+  else ELF."
+  [^String triple]
+  (cond (nil? triple) :elf
+        (re-find #"apple|darwin|macos|ios" triple) :macho
+        (re-find #"win32|windows|mingw|cygwin|msvc|uefi" triple) (if (re-find #"-elf$" triple) :elf :coff)
+        :else :elf))
+
+(defn- temp-prefix
+  "MCAsmInfo's InternalSymbolPrefix: `.L` for ELF and x86-64's COFF, else `L`."
+  ^String [] (if (or (= *obj* :elf) (and (= *obj* :coff) *x86-64*)) ".L" "L"))
+
+(defn streamer-init
+  "The streamer's state at the file's start: the text section (initSections), the mode, no temporary symbol made yet."
+  [^long mode] {:sec ".text" :mode mode :tmp 0 :inst {} :names {}})
+
+(defn new-temp
+  "createTempSymbol: [STATE SYM], the next temporary of the streamer's count (also the LFI rewriter's, arbace.asm.amd64.lfi)."
+  [st] [(update st :tmp inc) (symbol (str (temp-prefix) "tmp" (:tmp st)))])
+
+(defn- directional
+  "A directional local label's temporary symbol: `Nf` the next instance's, `Nb` the current one's, a definition `N:` a new
+  instance (getOrCreateDirectionalLocalSymbol names it when first asked)."
+  [st n dir]
+  (let [n (long n) cur (long (get-in st [:inst n] 0))
+        [st i] (case dir :f [st (inc cur)] :b [st cur] :def [(assoc-in st [:inst n] (inc cur)) (inc cur)])]
+    (if-let [s (get-in st [:names [n i]])]
+      [st s]
+      (let [[st s] (new-temp st)] [(assoc-in st [:names [n i]] s) s]))))
+
+(defn resolve-temps
+  "The statement `f` with its directional labels and `.` as the temporary symbols the parser makes for them, in parse order:
+  [STATE FORM LABELS], LABELS the temporaries `.` emitted before the statement. With `dots?` false a `.` keeps its form
+  (only its symbol counted)."
+  [st f dots?]
+  (let [labels (volatile! []) stv (volatile! st)
+        walk (fn walk [x]
+               (cond
+                 (and (seq? x) (= 'local (first x)) (#{:f :b} (nth x 2 nil)))
+                 (let [[s n] (directional @stv (second x) (nth x 2))] (vreset! stv s) n)
+                 (and (seq? x) (= 'asm/dot (first x)))
+                 (let [[s n] (new-temp @stv)] (vreset! stv s) (vswap! labels conj n) (if dots? n x))
+                 (seq? x) (apply list (map walk x))
+                 (vector? x) (mapv walk x)
+                 (map? x) (into (empty x) (map (fn [[k v]] [k (walk v)]) x))
+                 :else x))
+        f' (walk f)]
+    [@stv f' @labels]))
+
+(defn- label-line ^String [s] (str (expr-text s) ":"))
+
+;; X86RegisterInfo.td's DwarfRegNum, the 64-bit flavour (EH and debug alike), for the registers MRI's getLLVMRegNum maps
+;; back to one register (YMM and ZMM are DwarfRegAlias of XMM; 49 is EFLAGS' and RFLAGS': left out)
+(def ^:private dwarf64
+  (merge (zipmap (range 0 17) ["rax" "rdx" "rcx" "rbx" "rsi" "rdi" "rbp" "rsp" "r8" "r9" "r10" "r11" "r12" "r13" "r14" "r15" "rip"])
+         (zipmap (range 17 33) (map #(str "xmm" %) (range 16)))
+         (zipmap (range 33 41) (cons "st" (map #(str "st(" % ")") (range 1 8))))
+         (zipmap (range 41 49) (map #(str "mm" %) (range 8)))
+         {50 "es" 51 "cs" 52 "ss" 53 "ds" 54 "fs" 55 "gs" 58 "fs.base" 59 "gs.base"}
+         (zipmap (range 67 83) (map #(str "xmm" %) (range 16 32)))
+         (zipmap (range 118 126) (map #(str "k" %) (range 8)))
+         (zipmap (range 130 146) (map #(str "r" %) (range 16 32)))))
+
+(def ^:private dwarf64-of
+  (merge (into {} (map (fn [[k v]] [v k]) dwarf64))
+         (into {} (for [i (range 32) p ["ymm" "zmm"]] [(str p i) (if (< i 16) (+ 17 i) (+ 51 i))]))))
+
+(defn- cfi-reg
+  "EmitRegisterName: the DWARF number's register (getLLVMRegNum, printRegName), else the number; a register operand is
+  first its DWARF number (parseRegisterOrRegisterNumber's getDwarfRegNum). nil when not ported (another mode's numbering)."
+  [st r]
+  (when (= 64 (long (:mode st)))
+    (let [n (cond (integer? r) (long r)
+                  (and (seq? r) (= 'pct (first r))) (get dwarf64-of (str/lower-case (str (second r))))
+                  :else nil)]
+      (when n
+        (if-let [nm (get dwarf64 n)] (if *intel* nm (str "%" nm)) (str n))))))
+
+(defn- value-text
+  "A value as the parser leaves it and MCExpr::print writes it: folded to its integer when absolute (parseExpression), a
+  register expression `%reg` (X86MCExpr), else the expression."
+  [e syms]
+  (let [v (x/const-value e syms)]
+    (cond v (str v)
+          (and (seq? e) (= 'pct (first e))) (str (when-not *mai-intel* "%") (second e))
+          :else (expr-text e))))
+
+(defn- quoted
+  "PrintQuotedString."
+  ^String [^String s]
+  (let [b (StringBuilder. "\"")]
+    (doseq [c s :let [c (bit-and (int c) 0xff)]]
+      (cond (or (= c 34) (= c 92)) (.append b (str "\\" (char c)))
+            (<= 0x20 c 0x7e) (.append b (char c))
+            :else (.append b (case c 8 "\\b" 12 "\\f" 10 "\\n" 13 "\\r" 9 "\\t"
+                                   (str "\\" (bit-and (bit-shift-right c 6) 7) (bit-and (bit-shift-right c 3) 7) (bit-and c 7))))))
+    (.append b "\"")
+    (str b)))
+
+(defn- bytes-lines
+  "emitBytes: a string of more than one byte as `.asciz` (a last NUL) or `.ascii`, a single byte as `.byte` (the target
+  streamer's emitRawBytes)."
+  [^String s]
+  (cond (empty? s) []
+        (= 1 (count s)) [(str "\t.byte\t" (bit-and (int (.charAt s 0)) 0xff))]
+        (= \u0000 (.charAt s (dec (count s)))) [(str "\t.asciz\t" (quoted (subs s 0 (dec (count s)))))]
+        :else [(str "\t.ascii\t" (quoted s))]))
+
+(def ^:private data-sizes
+  {"byte" 1 "1byte" 1 "dc.b" 1 "short" 2 "word" 2 "value" 2 "2byte" 2 "hword" 2 "dc.w" 2 "dc" 2
+   "long" 4 "int" 4 "4byte" 4 "dc.l" 4 "quad" 8 "8byte" 8 "dc.a" nil})
+
+(defn- data-line
+  "emitIntValue (a constant, checked in range by parseDirectiveValue) or emitValueImpl: the size's directive and the value;
+  32-bit Darwin's 8 bytes broken into two `.long` (no 64-bit directive)."
+  [^long size e syms]
+  (let [v (x/const-value e syms)
+        dir (case size 1 "\t.byte\t" 2 "\t.short\t" 4 "\t.long\t" 8 (when-not (and (= *obj* :macho) (not *x86-64*)) "\t.quad\t"))]
+    (cond
+      (and v (not (or (<= (- (bit-shift-left 1 (dec (* 8 size)))) (long v) (dec (bit-shift-left 1 (* 8 size)))) (= size 8))))
+      nil
+      (and (nil? dir) v) [(str "\t.long\t" (bit-and (long v) 0xffffffff)) (str "\t.long\t" (bit-and (unsigned-bit-shift-right (long v) 32) 0xffffffff))]
+      (nil? dir) nil
+      v [(str dir (long v))]
+      :else [(str dir (value-text e syms))])))
+
+(defn- section-kind [^String s] (cond (= s ".text") :text (#{".data" ".bss"} s) :data :else nil))
+
+(defn- switch-lines
+  "switchSection: a section other than the current one written (printSwitchToSection: ELF's and COFF's .text, .data and
+  .bss without `.section`); nil for another (not ported)."
+  [st ^String s]
+  (cond (= s (:sec st)) [st []]
+        (and (#{:elf :coff} *obj*) (#{".text" ".data" ".bss"} s)) [(assoc st :sec s) [(str "\t" s)]]
+        :else nil))
+
+(defn- align-lines
+  "parseDirectiveAlign then emitCodeAlignment (a code section without a fill) or emitValueToAlignment, written by
+  emitAlignmentDirective: `.p2align` (`.p2alignw`, `.p2alignl`) of a power of two, with the fill in hex and the maximum."
+  [st pow2? ^long vsize args syms]
+  (let [cv (fn [e] (when e (x/const-value e syms)))
+        [a fill mx] args
+        a (cv a) fill' (cv fill) mx (cv mx)
+        kind (section-kind (:sec st))]
+    (when (and a kind (or (nil? fill) fill') (or (nil? (nth args 2 nil)) mx))
+      (let [al (if pow2? (when (< (long a) 32) (bit-shift-left 1 (long a))) (if (zero? (long a)) 1 a))
+            al (when (and al (pos? (long al)) (zero? (bit-and (long al) (dec (long al))))) (long al))
+            mx (when (and mx (>= (long mx) 1) (< (long mx) (long (or al 0)))) mx)
+            code? (and (= kind :text) (nil? fill))
+            value (when-not code? (if (and fill' (= (:sec st) ".bss")) 0 (or fill' 0)))
+            hexv (fn [v] (Long/toHexString (bit-and (long v) (if (= vsize 8) -1 (dec (bit-shift-left 1 (* 8 vsize)))))))]
+        (when al
+          [(str (case vsize 1 "\t.p2align\t" 2 ".p2alignw " 4 ".p2alignl ")
+                (Long/numberOfTrailingZeros al)
+                (when (or value mx) (if value (str ", 0x" (hexv value)) ", "))
+                (when mx (str ", " mx)))])))))
+
+(def ^:private attr-dirs
+  {"globl" "\t.globl\t" "global" "\t.globl\t" "weak" "\t.weak\t" "hidden" "\t.hidden\t" "local" "\t.local\t"
+   "protected" "\t.protected\t" "internal" "\t.internal\t" "private_extern" "\t.private_extern\t"
+   "weak_definition" "\t.weak_definition\t" "no_dead_strip" nil "lglobl" "\t.lglobl\t" "extern" nil})
+
+(def ^:private type-names
+  {"function" "function" "stt_func" "function" "gnu_indirect_function" "gnu_indirect_function" "stt_gnu_ifunc" "gnu_indirect_function"
+   "object" "object" "stt_object" "object" "tls_object" "tls_object" "stt_tls" "tls_object" "common" "common" "stt_common" "common"
+   "notype" "notype" "stt_notype" "notype" "gnu_unique_object" "gnu_unique_object"})
+
+(defn- word [x] (cond (symbol? x) (name x) (string? x) x (and (seq? x) (#{'sym 'at} (first x))) (word (last x)) :else nil))
+
+(defn- cfi-lines
+  "The .cfi_* directives the emitCFI* family writes."
+  [st h args syms]
+  (let [cv (fn [e] (x/const-value e syms))
+        [a b] args]
+    (case h
+      "cfi_startproc" (cond (empty? args) ["\t.cfi_startproc"] (= "simple" (word a)) ["\t.cfi_startproc simple"] :else nil)
+      "cfi_endproc" (when (empty? args) ["\t.cfi_endproc"])
+      ("cfi_def_cfa" "cfi_offset" "cfi_rel_offset")
+      (let [r (cfi-reg st a) o (cv b)] (when (and r o (= 2 (count args))) [(str "\t." h " " r ", " o)]))
+      ("cfi_def_cfa_register" "cfi_restore" "cfi_same_value" "cfi_undefined")
+      (let [r (cfi-reg st a)] (when (and r (= 1 (count args))) [(str "\t." h " " r)]))
+      "cfi_register" (let [r (cfi-reg st a) s (cfi-reg st b)] (when (and r s (= 2 (count args))) [(str "\t.cfi_register " r ", " s)]))
+      ("cfi_def_cfa_offset" "cfi_adjust_cfa_offset")
+      (let [o (cv a)] (when (and o (= 1 (count args))) [(str "\t." h " " o)]))
+      ("cfi_remember_state" "cfi_restore_state" "cfi_signal_frame") (when (empty? args) [(str "\t." h)])
+      nil)))
+
+(defn stream-statement
+  "The lines the asm streamer writes for the directive or label `f` (an assembly form `(asm/NAME ...)`), with the constant
+  symbols `syms`: [STATE LINES], LINES nil when this directive is not ported (`:unported`). The temporaries of `.` are
+  written first, as the parser emits their labels."
+  [st f syms]
+  (let [[st f labels] (resolve-temps st f true)
+        pre (mapv label-line labels)
+        h (name (first f)) args (vec (rest f))
+        cv (fn [e] (x/const-value e syms))
+        done (fn [st ls] (if ls [st (into pre ls)] [st nil]))]
+    (case h
+      "label" (let [l (first args)]
+                (if (integer? l)
+                  (let [[st s] (directional st l :def)] (done st [(label-line s)]))
+                  (done st [(label-line l)])))
+      ("=" "set" "equ") (let [[a b] args] (done st [(str (expr-text a) " = " (value-text b syms))]))
+      ("text" "data" "bss") (if-let [[st ls] (switch-lines st (str "." h))] (done st ls) [st nil])
+      ("code16" "code16gcc" "code32" "code64")
+      (let [m (case h ("code16" "code16gcc") 16 "code32" 32 "code64" 64)]
+        (done (assoc st :mode m) (if (= m (long (:mode st))) [] [(str "\t.code" m)])))
+      ("intel_syntax" "att_syntax") (done st [])
+      ("byte" "1byte" "short" "word" "value" "2byte" "hword" "long" "int" "4byte" "quad" "8byte")
+      (let [n (data-sizes h) ls (map #(data-line n % syms) args)]
+        (done st (when (and (seq args) (every? some? ls)) (vec (apply concat ls)))))
+      ("ascii" "asciz" "string")
+      (when (every? string? args)
+        (done st (vec (mapcat (fn [s] (concat (bytes-lines s) (when-not (= h "ascii") ["\t.byte\t0"]))) args))))
+      "zero" (let [n (cv (first args)) v (if (second args) (cv (second args)) 0)]
+               (done st (when (and n v (<= 1 (count args) 2))
+                          (if (zero? (long n)) []
+                              [(str (if (= *obj* :macho) "\t.space\t" "\t.zero\t") n (when-not (zero? (long v)) (str "," (unchecked-int (long v)))))]))))
+      ("p2align" "p2alignw" "p2alignl" "balign" "balignw" "balignl" "align" "align32")
+      (let [pow2? (case h ("p2align" "p2alignw" "p2alignl") true ("balign" "balignw" "balignl") false (= *obj* :macho))
+            vs (case h ("p2alignw" "balignw") 2 ("p2alignl" "balignl" "align32") 4 1)]
+        (done st (when (seq args) (align-lines st pow2? vs args syms))))
+      ("globl" "global" "weak" "hidden" "local" "protected" "internal" "private_extern" "weak_definition" "lglobl")
+      (let [d (attr-dirs h)] (done st (when (and d (seq args)) (mapv #(str d (expr-text %)) args))))
+      "type" (let [[s k] args t (some-> (word k) str/lower-case (str/replace #"^[@%]" "") type-names)]
+               (done st (when (and (= *obj* :elf) t (= 2 (count args))) [(str "\t.type\t" (expr-text s) ",@" t)])))
+      "size" (let [[s e] args] (done st (when (and (= *obj* :elf) (= 2 (count args))) [(str "\t.size\t" (expr-text s) ", " (value-text e syms))])))
+      "reloc" (let [[o n e] args]
+                (done st (when (and (<= 2 (count args) 3) (word n))
+                           [(str "\t.reloc " (expr-text o) ", " (word n) (when e (str ", " (expr-text e))))])))
+      (if (.startsWith h "cfi_") (done st (cfi-lines st h args syms)) [st nil]))))
+
+(defn fixup-lines
+  "-show-encoding's fixup comments after the encoding (MCAsmStreamer's AddEncodingComment): `fixup A - offset: O, value: V,
+  kind: K`, the value the fixup's expression with its ImmOffset added (MCBinaryExpr::print: `-4` after the expression), the
+  kind FK_Data_N, FK_PCRel_N for a PC-relative one; nil when a fixup has a target kind (reloc_*, not ported)."
+  [fixups]
+  (let [ls (map-indexed
+             (fn [i [off size e kind pcrel adj]]
+               (when (nil? kind)
+                 (let [adj (long (or adj 0))
+                       v (if (zero? adj)
+                           (expr-text e)
+                           (str (if (or (integer? e) (symbol? e) (and (seq? e) (#{'sym 'at} (first e)))) (expr-text e) (str "(" (expr-text e) ")"))
+                                (if (neg? adj) adj (str "+" adj))))]
+                   (str "#  fixup " (char (+ 65 (long i))) " - offset: " off ", value: " v
+                        ", kind: " (if pcrel "FK_PCRel_" "FK_Data_") size))))
+             fixups)]
+    (when (every? some? ls) (vec ls))))

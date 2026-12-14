@@ -1,0 +1,400 @@
+(ns arbace.repr.c.parsecheck
+  "repr/c's tree check (doc/C23-SURVEY.md, \"As built: C3\"; bin/repr-c parse-check, its driver
+  bin/lib/repr-c/parse-check): the corpora of test/c/corpora.edn read in place (their lists made by
+  arbace.repr.c.ppcheck/lists), each file parsed by arbace.repr.c.parse and by cc (tools/ccdump's tree
+  mode, the oracle), the dumps compared line for line: the nodes with their cases, every token's
+  position, kind, text and separator, the errors in cc's order; a file whose dumps differ passes when
+  test/repr/c/parse-check-known.edn lists it with its class. Also the mutants (JN8.3's): files of the
+  corpora with tokens deleted, duplicated, swapped and inserted, accepted or refused alike."
+  (:require [arbace.repr.c.lex :as lex]
+            [arbace.repr.c.parse :as parse]
+            [arbace.repr.c.pp :as pp]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.ppcheck :as ppcheck]
+            [arbace.repr.c.results :as results]
+            [arbace.string :as str])
+  (:import [arbace.repr.c.lex Tok CFile]
+           [java.util.concurrent Executors Callable]))
+
+(set! *warn-on-reflection* true)
+
+(def known-file "test/repr/c/parse-check-known.edn")
+
+(defn- slurp-latin1 ^String [^String path] (String. (lex/read-bytes path) "ISO-8859-1"))
+(defn- read-or-nil ^String [^String p] (let [f (java.io.File. p)] (when (.exists f) (slurp-latin1 p))))
+
+(defn- spit-latin1 [^String path ^String s]
+  (.mkdirs (.getParentFile (java.io.File. path)))
+  (java.nio.file.Files/write (.toPath (java.io.File. path)) (.getBytes s "ISO-8859-1")
+                             ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))
+
+(defn- norm
+  "A dump's lines as compared: a panic's message dropped (each implementation's)."
+  [^String s]
+  (mapv #(if (.startsWith ^String % "#panic") "#panic" %) (str/split-lines s)))
+
+(defn- first-diff [a b]
+  (let [n (max (count a) (count b))]
+    (first (for [i (range n) :when (not= (get a i) (get b i))] [(inc i) (get a i) (get b i)]))))
+
+(defn same-tree?
+  "The tree check's comparison: cc's dump present and equal to the port's line for line as `norm` makes them."
+  [^String cc ^String mine]
+  (boolean (and cc (= (norm cc) (norm mine)))))
+
+(defn first-error
+  "The position of a dump's first error (\"file:line:col\"), :panic, or nil when it has none."
+  [lines]
+  (some (fn [^String l]
+          (cond
+            (.startsWith l "#error\t") (let [m (subs l 7)] (or (second (re-find #"^(.*?:\d+:\d+):" m)) m))
+            (.startsWith l "#panic") :panic))
+        lines))
+
+(defn check-file
+  "One file: [name status nodes errors detail]; status equal, known, differ, crash, no-cc."
+  [^String work ^String id host ^String base known e]
+  (let [nm (:name e)
+        d (str work "/" id)
+        cfg (host/config host (:fc e) base)
+        mine (try (parse/result-dump (parse/parse cfg (:read e)))
+                  (catch Throwable x (str "#crash\t" (lex/esc (str x)) "\n")))
+        ccp (str d "/cc-tree/" (:out e))
+        cc (read-or-nil ccp)
+        a (when cc (norm cc))
+        b (norm mine)
+        nodes (count (remove #(.startsWith ^String % "#") b))
+        errs (count (filter #(.startsWith ^String % "#error") b))
+        k (get known nm)
+        ;; a mutant's original known (its corpus's known entry or its stream's at :pp): the mutant may
+        ;; differ by it too
+        from (when-let [^String fr (:from e)] (let [i (.indexOf fr "/")] [(keyword (subs fr 0 i)) (subs fr (inc i))]))
+        ppk (if from
+              (or (get-in (:parse-known-all host) [:parse (first from) (second from)])
+                  (get-in (:pp-known-all host) [:pp (first from) (second from)]))
+              (get (:pp-known host) nm))
+        st (cond
+             (same-tree? cc mine) "equal"
+             k "known"
+             ppk "pp-known"
+             (.startsWith ^String mine "#crash") "crash"
+             (nil? cc) "no-cc"
+             :else "differ")]
+    (when-not (= st "equal")
+      (spit-latin1 (str d "/diff/" (:out e) ".port") mine)
+      (when cc (spit-latin1 (str d "/diff/" (:out e) ".cc") cc)))
+    ;; GTS81 (a): a control's subject keeps its dump and a control's reference its cc dump (control-names)
+    (when (contains? (:control-names host) nm) (spit-latin1 (str d "/control/" (:out e) ".port") mine))
+    (when (and (= st "equal") (not (System/getenv "REPR_C_PARSE_KEEP")) (not (contains? (:control-names host) nm)))
+      (.delete (java.io.File. ccp)))
+    [nm st nodes errs
+     (case st
+       "equal" ""
+       "no-cc" ""
+       "crash" (str/trim (subs mine 7))
+       "known" (str "class " (:class k))
+       "pp-known" (str (if from "the original's class " "pp's class ") (:class ppk))
+       (let [[n x y] (first-diff a b)]
+         (str "line " n ": cc " (pr-str x) " port " (pr-str y)
+              (let [fa (first-error a) fb (first-error b)]
+                (str "; first error cc " (pr-str fa) " port " (pr-str fb))))))]))
+
+;; GTS81 (a): the negative controls of the tree check (test/c/controls.edn, :level :tree): the subject's port dump against
+;; the reference's cc dump by same-tree?, which must not pass. check-file keeps both (control/NAME.tsv.port, cc-tree/).
+
+(defn control-names
+  "The names of the corpus `id` that a :tree control names, as subject or reference."
+  [^String id]
+  (set (for [c (ppcheck/controls :tree) f [(:subject c) (:reference c)]
+             :let [[cid nm] (ppcheck/control-split f)] :when (= cid id)]
+         nm)))
+
+(defn tree-control-result
+  "A :tree control judged after the corpora (ids): :left when a corpus was not checked or the subject's dump was not kept
+  (not in the lists), :not-judged when the reference has no cc dump, else :passes or :differs by same-tree?."
+  [^String work ids {:keys [subject reference]}]
+  (let [[sc sn] (ppcheck/control-split subject) [rc rn] (ppcheck/control-split reference)]
+    (if-not (and (some #{sc} ids) (some #{rc} ids))
+      :left
+      (let [se (ppcheck/control-entry work sc sn) re (ppcheck/control-entry work rc rn)
+            mine (when se (read-or-nil (str work "/" sc "/control/" (:out se) ".port")))
+            cc (when re (read-or-nil (str work "/" rc "/cc-tree/" (:out re))))]
+        (cond
+          (nil? mine) :left
+          ;; GT8: a partial run (--only) that does not hold the reference leaves the control
+          (and (nil? re) (results/partial-names work rc)) :left
+          (nil? cc) :not-judged
+          (same-tree? cc mine) :passes
+          :else :differs)))))
+
+(defn tree-controls
+  "The tree check's controls after its corpora: the failing ones' rows."
+  [^String work ids]
+  (ppcheck/control-rows "repr-c parse-check" :tree ["tree dump" "cc tree dump"] #(tree-control-result work ids %)))
+
+(defn check
+  "The tree check of the corpus `id` under WORK: WORK/ID/files.tsv (name, status, nodes, errors,
+  the first difference), report.edn, both dumps of each differing file under diff/; its summary line."
+  [^String work ^String id]
+  (let [d (str work "/" id)
+        base (str/trim (slurp (str d "/base.txt")))
+        entries (read-string (slurp (str d "/files.edn")))
+        known-all (read-string (slurp known-file))
+        ;; GT8: a partial run (--only) holds the known entries of its files alone to account for them
+        names (results/partial-names work id)
+        known (results/in-run (get-in known-all [:parse (keyword id)] {}) names)
+        unclassed (for [[nm e] known :when (not (contains? (:classes known-all) (:class e)))] nm)
+        h (assoc (host/load-host "test/c/host")
+                 :pp-known-all (read-string (slurp "test/repr/c/pp-check-known.edn"))
+                 :parse-known-all (read-string (slurp known-file)))
+        h (assoc h :pp-known (get-in (:pp-known-all h) [:pp (keyword id)] {}) :control-names (control-names id))
+        threads (Integer/parseInt (or (System/getenv "REPR_C_THREADS") "8"))
+        pool (Executors/newFixedThreadPool threads)
+        t0 (System/nanoTime)
+        futs (mapv (fn [e] (.submit pool ^Callable (fn [] (check-file work id h base known e)))) entries)
+        rs (mapv #(.get ^java.util.concurrent.Future %) futs)
+        secs (/ (- (System/nanoTime) t0) 1e9)
+        _ (.shutdown pool)
+        by (frequencies (map second rs))
+        failing (filter #(#{"differ" "crash" "no-cc"} (second %)) rs)
+        stale (for [[nm _] known :when (not (some (fn [[n st]] (and (= n nm) (= st "known"))) rs))] nm)
+        bytes (reduce + (map #(.length (java.io.File. (str base "/" (:name %)))) entries))
+        report {:corpus id :files (count rs) :bytes bytes :seconds (Math/round (double secs)) :threads threads
+                :status by :lines (reduce + (map #(nth % 2) rs)) :with-errors (count (filter #(pos? (long (nth % 3))) rs))
+                :failing (count failing) :stale-known (vec stale) :no-class (vec unclassed)}]
+    (spit (str d "/files.tsv") (str/join (map #(str (str/join "\t" (map str %)) "\n") rs)))
+    (spit (str d "/report.edn") (pr-str report))
+    (println (str id ": " (count rs) " files, " (pr-str by) ", " (:lines report) " lines, "
+                  (:with-errors report) " with errors, " (:seconds report) " s"
+                  (when (seq failing) (str "; " (count failing) " failing"))
+                  (when (seq stale) (str "; " (count stale) " known entries stale"))
+                  (when (seq unclassed) (str "; " (count unclassed) " known entries of no defined class"))
+                  (when names (str " (a partial run: " (count names) " listed files)"))))
+    ;; GT8: each failing file as FAIL CORPUS/NAME WHY (the rotation's :failed-re)
+    (results/print-failing id (concat (for [r failing] [(first r) (str (second r) " " (nth r 4 ""))]))
+                              (for [nm stale] [nm "known entry stale"]))
+    (if (or (seq failing) (seq stale) (seq unclassed)) 1 0)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Mutants (JN8.3's): a file's tokens deleted, duplicated, swapped with the next, a token inserted
+
+(defn- directive-lines
+  "The offsets' lines that are directives: a set of the line-start offsets of lines whose first token
+  is #."
+  [ts]
+  (let [out (java.util.HashSet.)]
+    (loop [ts (seq ts) at-start true dir false]
+      (when ts
+        (let [^Tok t (first ts) c (.-ch t)]
+          (cond
+            (= c \newline) (recur (next ts) true false)
+            at-start (let [dir (= c \#)] (when dir (.add out (.-po t))) (recur (next ts) false dir))
+            :else (do (when dir (.add out (.-po t))) (recur (next ts) false dir))))))
+    out))
+
+(defn mutate-text
+  "`text` (one char a byte) with `edits` random edits at tokens off the directive lines; nil when it
+  has too few."
+  ^String [^String text ^java.util.Random rnd ^long edits]
+  (let [f (lex/new-file "m" (.getBytes text "ISO-8859-1"))
+        [ts _] (lex/tokens f)
+        ^java.util.HashSet dirs (directive-lines ts)
+        cand (vec (filter (fn [^Tok t] (and (not= (.-ch t) \newline) (not (.contains dirs (.-po t)))
+                                           (pos? (.length ^String (.-src t)))))
+                          ts))
+        n (count cand)]
+    (when (> n 8)
+      (let [picks (sort (distinct (repeatedly edits #(.nextInt rnd (dec n)))))
+            ;; each edit [offset length replacement], applied from the end
+            eds (for [i picks]
+                  (let [^Tok t (nth cand i) ^Tok u (nth cand (inc i))
+                        o (.-po t) l (.length ^String (.-src t))]
+                    (case (.nextInt rnd 4)
+                      0 [o l ""]
+                      1 [o l (str (.-src t) " " (.-src t))]
+                      2 (if (< (+ o l) (.-po u)) ; swapped with the next token: both texts replaced
+                          [o (- (+ (.-po u) (.length ^String (.-src u))) o) (str (.-src u) (subs text (+ o l) (.-po u)) (.-src t))]
+                          [o l (.-src t)])
+                      [o 0 (str (.-src ^Tok (nth cand (.nextInt rnd n))) " ")])))
+            ;; overlapping edits dropped (a swap covers the next token)
+            eds (loop [eds (sort-by first eds) out [] end -1]
+                  (if-let [[o l :as e] (first eds)]
+                    (if (>= (long o) end) (recur (rest eds) (conj out e) (+ (long o) (long l))) (recur (rest eds) out end))
+                    out))]
+        (reduce (fn [^String s [o l r]] (str (subs s 0 o) r (subs s (+ (long o) (long l)))))
+                text (reverse eds))))))
+
+(defn mutants
+  "Writes the corpus `mutants` under WORK: `per` mutants of `edits` edits each for `nfiles` files of the
+  corpora `ids` (their lists made; files of at most 64 KB; a shuffle seeded by `seed`), each mutant
+  read with its original's configuration and its directory first among the -I paths."
+  [^String work ids seed nfiles per edits]
+  (let [pool (vec (for [id ids
+                        :let [d (str work "/" id)
+                              base (str/trim (slurp (str d "/base.txt")))]
+                        e (read-string (slurp (str d "/files.edn")))
+                        :let [path (str base "/" (:name e))]
+                        :when (< (.length (java.io.File. path)) 65536)
+                        :when (re-find #"\.c$" (:name e))]
+                    (assoc e :path path :corpus id)))
+        rnd (java.util.Random. (long seed))
+        shuffled (let [a (java.util.ArrayList. ^java.util.Collection pool)] (java.util.Collections/shuffle a rnd) (vec a))
+        picked (take nfiles shuffled)
+        d (str work "/mutants")
+        src (str d "/src")
+        entries (vec (for [[i e] (map-indexed vector picked)
+                           j (range per)
+                           :let [text (mutate-text (slurp-latin1 (:path e)) rnd edits)]
+                           :when text
+                           :let [nm (format "m%05d-%d.c" i j)
+                                 dir (.getParent (java.io.File. ^String (:path e)))]]
+                       (do (spit-latin1 (str src "/" nm) text)
+                           {:name nm :read nm :out (str nm ".tsv") :from (str (:corpus e) "/" (:name e))
+                            :fc (update (:fc e) :inc #(into [dir] %))})))]
+    (spit (str d "/base.txt") src)
+    (spit (str d "/files.edn") (pr-str entries))
+    (spit (str d "/list.jsonl")
+          (str/join (for [e entries]
+                      (str "{\"name\":" (pr-str (:read e)) ",\"std\":" (pr-str (:std (:fc e)))
+                           ",\"pre\":" (#'ppcheck/json-str (:pre (:fc e)))
+                           ",\"inc\":[" (str/join "," (map #(#'ppcheck/json-str %) (:inc (:fc e)))) "]"
+                           ",\"out\":" (pr-str (:out e)) "}\n"))))
+    (println (str "mutants: " (count entries) " of " (count picked) " files (seed " seed ", " edits " edits each)"))))
+
+(defn- error-lines [ls] (filterv #(.startsWith ^String % "#error") ls))
+
+(defn- minus
+  "The lines of `a` not matched by one of `b`'s (a multiset difference, `a`'s order)."
+  [a b]
+  (loop [a (seq a) left (frequencies b) out []]
+    (if a
+      (let [l (first a) n (get left l 0)]
+        (if (pos? n) (recur (next a) (assoc left l (dec n)) out) (recur (next a) left (conj out l))))
+      out)))
+
+(defn- port-pp-errors
+  "The port's preprocessor's errors on the file of `entry` (files.edn's) as the tree dump writes them (#error lines): the
+  stream parse/parse pulls (its sources), pulled to the end without the parser; nil when it cannot be run, the reason
+  printed (review 401's L2: a --record that cannot run it guesses no :pp-errors, and says why). The kind through lex/tok-kind,
+  not a ^Tok cast, which fails when this namespace is compiled and lex evaluated anew (stage 0 before a re-seed)."
+  [host ^String base entry]
+  (try
+    (let [cfg (host/config host (:fc entry) base)
+          nm (:read entry)
+          {errors :errors nxt :next} (pp/stream cfg [["<predefined>" (:predefined cfg)] ["<builtin>" parse/builtin] [nm nil]] nm)]
+      (loop [i 0] (when (and (< i 50000000) (not= :eof (lex/tok-kind (nxt)))) (recur (inc i))))
+      (set (map #(str "#error\t" (lex/esc %)) errors)))
+    (catch Throwable x
+      (binding [*out* *err*] (println (str "parse-check: the preprocessor's errors of " (:read entry) " not had: " x)))
+      nil)))
+
+(defn- directive-line?
+  "Whether an error line's position (\"file:line:col: ...\", the file read from `base` when relative) is on a
+  preprocessing directive's line (its logical line's first token #, or %:)."
+  [^String base ^String l]
+  (boolean
+    (when-let [[_ f ln] (re-find #"^#error\t(.*?):(\d+):\d+:" l)]
+      (let [file (let [x (java.io.File. ^String f)] (if (.isAbsolute x) x (java.io.File. base ^String f)))]
+        (when (.isFile file)
+          (let [ls (str/split-lines (slurp-latin1 (.getPath file)))
+                i (dec (Long/parseLong ln))]
+            (when (< -1 i (count ls))
+              (let [start (loop [j i] (if (and (pos? j) (.endsWith ^String (nth ls (dec j)) "\\")) (recur (dec j)) j))
+                    t (str/triml (nth ls start))]
+                (or (.startsWith t "#") (.startsWith t "%:"))))))))))
+
+(defn- pp-errors?
+  "CS268 (a): the trees equal and every differing error line the preprocessor's: each the port has and cc not among
+  the port's preprocessor's errors on the file (`pp-errs`, a thunk giving a set, called only then), each cc has and the port not on a directive's line.
+  Never when a differing error line is the parser's, nor when the errors differ only in their order."
+  [cc port pp-errs ^String base]
+  (let [tree-only (fn [ls] (remove #(.startsWith ^String % "#error") ls))
+        ce (error-lines cc)
+        pe (error-lines port)
+        port-only (minus pe ce)
+        cc-only (minus ce pe)]
+    (boolean
+      (and (= (tree-only cc) (tree-only port))
+           (or (seq port-only) (seq cc-only))
+           (or (empty? port-only) (when-let [ps (pp-errs)] (every? #(contains? ps %) port-only)))
+           (every? #(directive-line? base %) cc-only)))))
+
+(defn- guess-class
+  "A new known entry's class, only one of the tree check's own (`classes`, the known file's :classes; CS268 (a): never
+  another check's, as arbace.repr.c.ppcheck/classify's): :pp-errors when the trees equal and the differing error lines
+  are the preprocessor's (pp-errors?; `pp-errs` a thunk giving the port's preprocessor's errors), else what the file
+  uses that cc lacks (trigraphs, UCNs), else nil (the file left out, printed)."
+  [classes ^String d ^String out ^String path ^String base pp-errs]
+  (let [cc (some-> (read-or-nil (str d "/diff/" out ".cc")) norm)
+        port (some-> (read-or-nil (str d "/diff/" out ".port")) norm)
+        text (slurp-latin1 path)
+        k (cond
+            (and cc port (pp-errors? cc port pp-errs base)) :pp-errors
+            (re-find #"\?\?[=(/)'<!>-]" text) :trigraphs
+            (re-find #"\\[uU][0-9a-fA-F]{4}" text) :ucn-identifier
+            :else nil)]
+    (when (contains? classes k) k)))
+
+(defn record
+  "Rewrites test/repr/c/parse-check-known.edn's entries of the corpora `ids` from WORK: each file whose
+  dumps differ (and that the token check's known file does not account for) with its class, kept or
+  guessed (guess-class: only a class of the known file's :classes, :pp-errors only when the differing error lines are
+  the preprocessor's, CS268 (a)). A file of no class is not written (no placeholder class: queue 122, F1): it is printed and the result is the
+  number of such files (the caller fails)."
+  ([^String work ids] (record work ids known-file))
+  ([^String work ids ^String known-file]
+  (let [known (read-string (slurp known-file))
+        left (atom [])
+        host (delay (host/load-host "test/c/host"))
+        known (reduce
+                (fn [known id]
+                  (let [d (str work "/" id)
+                        base (str/trim (slurp (str d "/base.txt")))
+                        old (get-in known [:parse (keyword id)] {})
+                        rows (map #(str/split % #"\t") (str/split-lines (slurp (str d "/files.tsv"))))
+                        ;; the files' entries (their configurations), read only when a guess needs the preprocessor
+                        entries (delay (into {} (for [e (read-string (slurp (str d "/files.edn")))] [(:name e) e])))
+                        pp-errs (fn [nm] (fn [] (when-let [e (get @entries nm)] (port-pp-errors @host base e))))
+                        es (into (sorted-map)
+                                 (keep (fn [[nm st]]
+                                         (when (#{"differ" "known" "crash"} st)
+                                           (if-let [e (or (get old nm)
+                                                          (when-let [k (guess-class (:classes known) d (str nm ".tsv") (str base "/" nm) base (pp-errs nm))] {:class k}))]
+                                             [nm e]
+                                             (do (swap! left conj (str id " " nm ": " st)) nil)))))
+                                 rows)]
+                    (if (seq es) (assoc-in known [:parse (keyword id)] es) (update known :parse dissoc (keyword id)))))
+                known ids)]
+    (spit known-file
+          (str ";; The files of the tree check (bin/repr-c parse-check; doc/C23-SURVEY.md, \"As built: C3\") whose dumps are\n"
+               ";; known to differ from cc's, by corpus, each with its class (the classes below); a file the token check's\n"
+               ";; known file lists at :pp (test/repr/c/pp-check-known.edn) is known here too. Written by bin/repr-c\n"
+               ";; parse-check --record, the classes kept. Read with the Clojure reader.\n"
+               "{:classes\n {" (str/join "\n  " (for [[k v] (:classes known)] (str k " " (pr-str v)))) "}\n"
+               " :parse\n {"
+               (str/join "\n  " (for [[c es] (sort (:parse known))]
+                                  (str c "\n  {" (str/join "\n   " (for [[f e] es] (str (pr-str f) " " (pr-str e)))) "}")))
+               "}}\n"))
+    (println "recorded" known-file)
+    (doseq [l @left] (println (str "repr-c parse-check --record: no class: " l)))
+    (when (seq @left)
+      (println (str "repr-c parse-check --record: " (count @left) " failing files of no class left out of " known-file
+                    ": give each a class of :classes (or a new one) by hand, then judge again")))
+    (count @left))))
+
+(defn -main [cmd & args]
+  (case cmd
+    "check" (let [[work & ids] args
+                  st (reduce max 0 (map #(check work %) ids))
+                  ;; GTS81 (a): the negative controls (test/c/controls.edn, :tree), no row of files.tsv or the counts
+                  cst (ppcheck/report-controls (tree-controls work ids))]
+              (shutdown-agents)
+              (System/exit (max st cst)))
+    "record" (let [[work & ids] args
+                   n (record work ids)]
+               (shutdown-agents)
+               ;; 3: the known file written, files of no class left out of it (the caller judges and fails)
+               (System/exit (if (pos? n) 3 0)))
+    "mutants" (let [[work seed nfiles per edits & ids] args]
+                (mutants work ids (Long/parseLong seed) (Long/parseLong nfiles) (Long/parseLong per) (Long/parseLong edits)))
+    (do (println "parsecheck: check or mutants") (System/exit 2))))

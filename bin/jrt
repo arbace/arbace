@@ -1,0 +1,474 @@
+#!/bin/bash
+# jrt, the Java runtime of Arbace on Go (B1a step 3, doc/go/JRT-NOTES.md): its hand-written
+# Go forms under go/arbace/jrt (the package arbace/jrt of the module arbace, J2G-SPEC §4.2,
+# §4.3), printed by the printer (arbace.repr.go.print, through bin/build-go --print-only) into a
+# module and built, vetted and tested by gc.
+#
+# Usage: bin/jrt build [--arch amd64|arm64|all] [--prog DIR] [--package P]...
+#            print the module into .tmp/jrt-go/mod (with the test files), then go build and
+#            go vet the package for linux/ARCH (default all: amd64 and arm64)
+#        bin/jrt test [--arch amd64|arm64|all] [--prog DIR] [--package P]... [GO-TEST-FLAGS...]
+#            print the module with its test files (the forms' _test files, SPEC §15 Q14),
+#            add the test data (made first if missing or older than test/jrt), and go test the
+#            package: amd64 natively, arm64
+#            under qemu-aarch64 (go test -exec); other flags go to go test (-run RE, -v,
+#            -bench RE, -count N ...). No -race: Go's race detector needs cgo, which Arbace
+#            does not use (--race removed on 2026-10-16, doc/go/BOX-NOTES.md)
+#        --package P (JCS285 (b), doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS285 (b)"): build,
+#            vet or test only the module's package P (its directory under the module, jrt for
+#            arbace/jrt; repeated or comma-separated for several), one package at a time (-p 1): the
+#            day's form, within 2 GiB (the whole module's ./... peaks at about 4.9 GB, go's compiles
+#            side by side)
+#        --prog DIR: build or test the program root DIR instead of go/: j2g's (bin/j2g --tests
+#            --out OUT writes OUT/prog: jrt with the stand-ins replaced by the translated JDK
+#            classes), printed into .tmp/jrt-go/prog/mod
+#        bin/jrt testdata [--check]
+#            regenerate the differential tests' expected values from the JVM into
+#            $JRT_WORK/testdata (test/jrt/testdata.ae on the frozen JVM Arbace,
+#            bin/lib/frozen.bash, as the generators below; regenerated, not tracked, about 12 MB
+#            in 4 s); --check makes them twice and compares (determinism)
+#        bin/jrt deflate [EXE] | --record
+#            Deflater's bytes (A9 of the Ghidra case study's G1 plan, doc/go/JRT-NOTES.md): test/jrt/deflate.ae's
+#            corpus deflated through java.util.zip in eleven ways on EXE (default the tools' host), jrt's
+#            Deflater (zlib 1.3.2's deflate ported), held byte for byte to the JDK's, test/jrt/deflate-jdk26.edn,
+#            which --record writes on the frozen JVM (jdk26u's libzip over the host's zlib 1.3.2); then the
+#            negative control (each row held to the next row's digest) must fail. Seconds, under 0.5 GB
+#        bin/jrt rbprops [EXE] [--copy]
+#            ResourceBundle.getBundle's java.properties format (jrt-rbprops-1206, doc/go/JRT-NOTES.md, "Bundles in the
+#            java.properties format"): test/jrt/rbprops.ae's nine cases (its bundles test/jrt/rbprops/ on ARBACE_PATH)
+#            on EXE's getBundle (default the tools' host), held to the JDK's answers; --copy: the logic of the committed
+#            jdk/forms/java/util/ResourceBundle.ae instead, its getBundle and newBundle interpreted on EXE as a class
+#            java.util.RbCopy (a proof before a build of the change), with its negative control (newBundle's
+#            java.properties format cut, as jrt before the change: must fail); then the comparison's negative control
+#            (each case held to the next case's answer: must fail) and the default locale's (the cases run with the
+#            default locale fr_FR in place of the pinned en_US, the JDK run's: must fail; review-1206). Seconds, about 0.5 GB
+#        bin/jrt standins
+#            regenerate go/arbace/jrt/standin_lang.ae, standin_character.ae and
+#            standin_reflect.ae, the stand-ins for JDK classes j2g will translate
+#            (test/jrt/standins.ae, standins_reflect.ae; $JDK, default bin/lib/jdk26u.bash's jdk26u_root,
+#            for SpecialCasing.txt)
+#        bin/jrt manifest [--api]
+#            regenerate go/arbace/jrt/manifest.edn (J2G-SPEC §9.1: jrt's hand-written classes
+#            as j2g declares them, derived from the forms and the JDK) and manifest_test.ae
+#            (refers to each member by its Go name), and print the coverage of the edge
+#            (.tmp/jrt/edge.edn, from bin/jrt-convert, when present) (test/jrt/manifest.ae);
+#            first the member tables of jrt's classes, go/arbace/jrt/reflect_tables.ae
+#            (test/jrt/tables.ae). The JDK by reflection on the frozen JVM (test/jrt/manifest_jvm.ae),
+#            which also records its getMethods order of the overloads, test/jrt/manifest-order.edn;
+#            --api (JBS56, doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): no JVM, java.base's class
+#            files from jdk/platform/java.base.decls and that recorded order, on the tools' host
+#            (test/jrt/manifest_api.ae): the same files, seconds
+#        bin/jrt modules [--check]
+#            regenerate go/arbace/jrt/module_table.ae, the package-to-module table of Class.getModule
+#            (RPS80 (b)): the packages of the named modules but java.base that jdk/javac/sources.txt
+#            lists (java.compiler, java.xml, jdk.compiler, jdk.internal.opt), and the other modules'
+#            files jdk/sources.txt compiles into java.base (KIND share:MODULE, but jdk.localedata's:
+#            java.sql, java.xml, java.desktop; CDR4), from the sources' lists
+#            alone (no JVM); --check requires the committed file to be what it makes
+#        bin/jrt provides [--check]
+#            regenerate jdk/provides.txt, the world's module provides (A4 of the Ghidra case study's G1
+#            plan, J2G-SPEC §4.1 "Roots from a program's metadata"): "MODULE SERVICE PROVIDER" a
+#            line, from the module-info.java of each module jdk/sources.txt draws from (java.base and
+#            KIND share:MODULE) in jdk26u ($JDK, default bin/lib/jdk26u.bash's jdk26u_root), the providers whose source
+#            jdk/sources.txt lists; j2g puts them first in the program's service registry; --check
+#            requires the committed file to be what it makes
+#        bin/jrt files-check [--control]
+#            go/arbace/jrt.ae's lists against go/arbace/jrt's files (D340-3 (a); also run first by build
+#            and test): every go/file of go/arbace/jrt/*.ae in :files (a _test.go in :test-files) and its
+#            .ae loaded, every listed name a go/file and every load an .ae, but the files named in
+#            jrt_alone_excluded below, which must exist and be neither listed nor loaded; --control:
+#            the same check of a copy of jrt.ae without memory.go's line and load must fail
+#        bin/jrt print OUTDIR
+#            print the module (with tests) into OUTDIR/mod only
+#        bin/jrt overlay [--check]
+#            print the patched Go runtime (overlay/go/runtime.ae: the goroutine-local slot,
+#            J2G-SPEC §9.3) and reflect's addition (overlay/go/reflect.ae: goi's run-time named
+#            types, GOI-SPEC.md "As built: GR9a-c") into $JRT_WORK/overlay/runtime and
+#            $JRT_WORK/overlay/reflect and write the overlay $JRT_WORK/overlay/overlay.json for
+#            $ARBACE_GOROOT (build and test use it; give it to bin/build-go --overlay for a
+#            program using jrt); prints the overlay's path.
+#            --check also converts $ARBACE_GOROOT's runtime again (bin/repr-go read) and requires
+#            the forms of proc.go and runtime2.go to equal it but for the lines marked "; Arbace"
+# Environment: ARBACE_GOROOT (default /root/tamago-go, go1.27.1), JRT_WORK (default .tmp/jrt-go).
+# build, test, print and overlay run repr/go on Arbace's Go executable (bin/repr-go, bin/lib/repr-go-host.bash:
+# the tools' host); testdata, standins and manifest (but manifest --api) generate data on a JVM Arbace.
+set -euo pipefail
+export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+cd "$root"
+goroot=${ARBACE_GOROOT:-/root/tamago-go}
+work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir JRT_WORK "${JRT_WORK:-$root/.tmp/jrt-go}") || exit 2
+case "$work" in /*) ;; *) work=$root/$work ;; esac
+go=$goroot/bin/go
+qemu=${QEMU_AARCH64:-/usr/bin/qemu-aarch64}
+
+usage() { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+
+# frozen ARGS...: arbace.lang.Main ARGS on the frozen JVM Arbace with test/'s and the tools' namespaces (the data
+# generators: test/jrt/*.ae; jrt.manifest prints with arbace.repr.go.print)
+frozen() { (. "$root/bin/lib/frozen.bash" && frozen_java tools -XX:+UseCompactObjectHeaders -- "$@"); }
+
+# make_testdata DIR: the expected values of the differential tests, from the JVM
+make_testdata() {
+  rm -rf "$1"; mkdir -p "$1"
+  frozen -m jrt.testdata "$1"
+}
+
+# print_module DIR: the module of go/ (package arbace/jrt) with its tests into DIR/mod, and
+# the test data (made when missing or older than its generator)
+print_module() {
+  local out=$1 src=${2:-$root}
+  mkdir -p "$out"
+  # with the packages jrt imports from other forms roots: Mozilla's roots (x509roots/, tls.ae)
+  # (under --package, JCS285 (b): the printer's heap held under 2 GiB, GOMEMLIMIT 1500MiB unless set: 1.7 GB and
+  # 32 s for go/, against 4.6 GB and 17 s unlimited)
+  if [ ${#pkgs[@]} -gt 0 ]; then
+    GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} bin/build-go --print-only --tests --module arbace --root "$root/x509roots" --work "$out" "$src" >&2
+  else
+    bin/build-go --print-only --tests --module arbace --root "$root/x509roots" --work "$out" "$src" >&2
+  fi
+  if [ ! -f "$work/testdata/.done" ] || [ -n "$(find test/jrt -name 'testdata*.ae' -newer "$work/testdata/.done")" ]; then
+    echo "== test data from the JVM (test/jrt/testdata.ae)" >&2
+    make_testdata "$work/testdata" && touch "$work/testdata/.done"
+  fi
+  rm -rf "$out/mod/jrt/testdata"
+  cp -r "$work/testdata" "$out/mod/jrt/testdata"
+  # oi's golden data, as bin/oi test copies it in (the package's tests read testdata/golden.txt)
+  if [ -d "$out/mod/oi" ] && [ -d "$root/test/ocaml/oi/testdata" ]; then
+    rm -rf "$out/mod/oi/testdata"
+    cp -r "$root/test/ocaml/oi/testdata" "$out/mod/oi/testdata"
+  fi
+}
+
+# the Go packages overlay/go patches or adds to for every build: the runtime's goroutine-local
+# slot and event hook (J2G-SPEC §9.3), reflect's run-time named types (goi, GR9a: GOI-SPEC.md,
+# "As built: GR9a-c"); the box's rebuild has the same list, arbace.box.print/overlay-packages
+# (arbace/box/print.ae; GOI-SPEC.md, "As built: GC81"), and stops on a package it does not name
+overlay_pkgs="runtime reflect"
+
+# overlay_key: a hash of what the printed overlay depends on (queue 162, audit 037 finding 3; the older test
+# was mtime alone, so a print by an older host, or from before a printer's change, was reused): overlay/go's
+# files (names and bytes), the printer's sources in the checkout (arbace/repr/go.ae and arbace/repr/go/,
+# bin/repr-go, bin/lib/repr-go-host.bash; a source that differs from the executable's embedded copy is loaded
+# from the checkout, so they decide the print), the bytes of the executable that prints (REPR_GO_EXE, else the
+# tools' host: an embedded, compiled copy of the printer that the checkout's sources do not differ from prints
+# as its own build does), the toolchain's VERSION and its path (the overlay file names $goroot/src/...), the
+# packages and the print layout
+overlay_key() {
+  local exe
+  exe=${REPR_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || return 1
+  {
+    echo "packages $overlay_pkgs layout gofmt goroot $goroot"
+    echo "goroot-version $(sha256sum < "$goroot/VERSION" | cut -c1-64)"
+    echo "host $(sha256sum < "$exe" | cut -c1-64)"
+    find overlay/go -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+    { echo arbace/repr/go.ae; find arbace/repr/go -type f; echo bin/repr-go; echo bin/lib/repr-go-host.bash; } \
+      | LC_ALL=C sort | xargs -d '\n' sha256sum
+  } | sha256sum | cut -c1-64
+}
+
+# make_overlay: the patched runtime and reflect printed from overlay/go (when missing or when overlay.key
+# differs from overlay_key) and the overlay file naming them; prints the overlay file's path
+make_overlay() {
+  local dir=$work/overlay
+  local json=$dir/overlay.json
+  local key
+  key=$(overlay_key) || return 1
+  if [ ! -f "$json" ] || [ "$(cat "$dir/overlay.key" 2>/dev/null)" != "$key" ]; then
+    echo "== the patched runtime and reflect (overlay/go/runtime.ae, reflect.ae)" >&2
+    rm -rf "$dir"; mkdir -p "$dir"
+    local pkg
+    for pkg in $overlay_pkgs; do
+      bin/repr-go print --layout gofmt "overlay/go/$pkg.ae" "$dir/$pkg" >&2
+    done
+    {
+      printf '{"Replace": {'
+      local sep=
+      for pkg in $overlay_pkgs; do
+        for f in "$dir/$pkg"/*.go; do
+          printf '%s\n "%s": "%s"' "$sep" "$goroot/src/$pkg/$(basename "$f")" "$f"
+          sep=,
+        done
+      done
+      printf '}}\n'
+    } > "$json.new"
+    mv "$json.new" "$json"
+    # the key last, through a temporary name: an interrupted print is redone
+    echo "$key" > "$dir/overlay.key.new" && mv "$dir/overlay.key.new" "$dir/overlay.key"
+  fi
+  echo "$json"
+}
+
+# check_overlay: the overlay's converted runtime files equal a fresh conversion of
+# $ARBACE_GOROOT's runtime, but for the patch's lines (marked "; Arbace")
+check_overlay() {
+  local out=$work/overlay-check
+  rm -rf "$out"
+  ARBACE_GOROOT=$goroot bin/repr-go read --goos linux --goarch amd64 --out "$out" runtime >&2
+  local status=0 f
+  for f in proc runtime2; do
+    grep -v '; Arbace' "overlay/go/runtime/$f.ae" > "$out/$f.unpatched" || true
+    if diff "$out/$f.unpatched" "$out/go/runtime/$f.ae" > "$out/$f.diff"; then
+      echo "overlay: runtime/$f.ae is the conversion of $goroot/src/runtime/$f.go plus the patch" >&2
+    else
+      echo "overlay: runtime/$f.ae differs from the conversion (beyond the patch): $out/$f.diff" >&2
+      status=1
+    fi
+  done
+  return $status
+}
+
+goenv() {
+  local arch=$1
+  local level
+  case $arch in amd64) level=GOAMD64=v1 ;; arm64) level=GOARM64=v8.0 ;; esac
+  echo GOROOT="$goroot" GOENV=off GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
+    CGO_ENABLED=0 GOEXPERIMENT= GOOS=linux GOARCH="$arch" "$level"
+}
+
+arches() {
+  case $1 in
+    all) echo amd64 arm64 ;;
+    amd64|arm64) echo "$1" ;;
+    *) echo "bin/jrt: --arch amd64|arm64|all" >&2; exit 2 ;;
+  esac
+}
+
+# targets: the go command's packages and its parallelism: ./... (every package of the module), or under
+# --package's list (pkgs) -p 1 and each ./P (JCS285 (b))
+pkgs=()
+targets() {
+  local p
+  if [ ${#pkgs[@]} = 0 ]; then echo ./...; return 0; fi
+  echo -p 1
+  for p in "${pkgs[@]}"; do
+    case $p in ''|/*|*..*) echo "bin/jrt: --package $p: a package directory of the module (jrt, goi, ...)" >&2; exit 2 ;; esac
+    echo "./${p#./}"
+  done
+}
+add_pkgs() { local IFS=, p; for p in $1; do pkgs+=("$p"); done; }
+
+# The files jrt printed alone leaves out (D340-3 (a)): natives of translated classes (java.util.zip's checksums,
+# ClassPathResources, sun.rmi.transport.GC) and rmi's test; j2g's program writes its own jrt.ae from every file, so
+# they are compiled with a program, not with jrt alone. Listing a file here that jrt.ae names, or that does not
+# exist, fails the check.
+jrt_alone_excluded="checksum.go resources.go resources_linux.go rmi.go rmi_test.go"
+
+# files_check [AE]: jrt.ae's (or AE's) :files, :test-files and loads against go/arbace/jrt's files; 1 on a mismatch
+files_check() {
+  local ae=${1:-$root/go/arbace/jrt.ae} dir=$root/go/arbace/jrt bad=0 f g base x
+  local files tests loads
+  files=" $(awk '/:files \[/{on=1} on{print} on&&/\]/{exit}' "$ae" | grep -o '"[^"]*\.go"' | tr -d '"' | tr '\n' ' ') "
+  tests=" $(awk '/:test-files \[/{on=1} on{print} on&&/\]/{exit}' "$ae" | grep -o '"[^"]*\.go"' | tr -d '"' | tr '\n' ' ') "
+  loads=" $(grep -o '(load "jrt/[^"]*")' "$ae" | sed 's/(load "jrt\///; s/")//' | tr '\n' ' ') "
+  for f in "$dir"/*.ae; do
+    base=$(basename "$f" .ae)
+    g=$(grep -o '(go/file "[^"]*"' "$f" | head -1 | sed 's/(go\/file "//; s/"//')
+    if [ -z "$g" ]; then echo "files-check: $f: no go/file" >&2; bad=1; continue; fi
+    case " $jrt_alone_excluded " in
+      *" $g "*)
+        case "$files$tests" in *" $g "*) echo "files-check: $g is excluded (jrt_alone_excluded) and listed" >&2; bad=1 ;; esac
+        case "$loads" in *" $base "*) echo "files-check: $base is excluded (jrt_alone_excluded) and loaded" >&2; bad=1 ;; esac
+        continue ;;
+    esac
+    case $g in
+      *_test.go) case "$tests" in *" $g "*) ;; *) echo "files-check: $g (go/arbace/jrt/$base.ae) not in :test-files" >&2; bad=1 ;; esac ;;
+      *) case "$files" in *" $g "*) ;; *) echo "files-check: $g (go/arbace/jrt/$base.ae) not in :files" >&2; bad=1 ;; esac ;;
+    esac
+    case "$loads" in *" $base "*) ;; *) echo "files-check: go/arbace/jrt/$base.ae not loaded" >&2; bad=1 ;; esac
+  done
+  for x in $files $tests; do
+    grep -qs "(go/file \"$x\"" "$dir"/*.ae || { echo "files-check: $x is listed but no go/file" >&2; bad=1; }
+  done
+  for x in $loads; do
+    [ -f "$dir/$x.ae" ] || { echo "files-check: jrt/$x is loaded but has no .ae" >&2; bad=1; }
+  done
+  for x in $jrt_alone_excluded; do
+    grep -qs "(go/file \"$x\"" "$dir"/*.ae || { echo "files-check: $x (jrt_alone_excluded) has no go/file" >&2; bad=1; }
+  done
+  return $bad
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case $cmd in
+  build)
+    arch=all prog=
+    while [ $# -gt 0 ]; do
+      case $1 in --arch) arch=$2; shift 2 ;; --prog) prog=$2; shift 2 ;; --package) add_pkgs "$2"; shift 2 ;; *) usage ;; esac
+    done
+    files_check || exit 1
+    tg=$(targets) || exit 2
+    mod=$work
+    if [ -n "$prog" ]; then mod=$work/prog; print_module "$mod" "$(cd "$prog" && pwd)"; else print_module "$mod"; fi
+    ovl=$(make_overlay)
+    status=0
+    for a in $(arches "$arch"); do
+      echo "== linux/$a: go build, go vet" >&2
+      # shellcheck disable=SC2046
+      # shellcheck disable=SC2086
+      (cd "$mod/mod" && env $(goenv "$a") "$go" build -trimpath -overlay "$ovl" $tg &&
+         env $(goenv "$a") "$go" vet -overlay "$ovl" $tg) || status=1
+    done
+    exit $status ;;
+  test)
+    arch=all prog=
+    flags=()
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --arch) arch=$2; shift 2 ;;
+        --prog) prog=$2; shift 2 ;;
+        --package) add_pkgs "$2"; shift 2 ;;
+        *) flags+=("$1"); shift ;;
+      esac
+    done
+    files_check || exit 1
+    tg=$(targets) || exit 2
+    mod=$work
+    if [ -n "$prog" ]; then mod=$work/prog; print_module "$mod" "$(cd "$prog" && pwd)"; else print_module "$mod"; fi
+    ovl=$(make_overlay)
+    status=0
+    for a in $(arches "$arch"); do
+      extra=(-overlay "$ovl")
+      # (natively on an arm64 host, D340-3 (a))
+      if [ "$a" = arm64 ] && [ "$(uname -m)" != aarch64 ]; then
+        extra+=(-exec "$qemu")
+      fi
+      echo "== linux/$a: go test ${extra[*]} ${flags[*]} "$tg >&2
+      # shellcheck disable=SC2046,SC2086
+      (cd "$mod/mod" && env $(goenv "$a") "$go" test -trimpath "${extra[@]}" ${flags[@]+"${flags[@]}"} $tg) || status=1
+    done
+    exit $status ;;
+  testdata)
+    make_testdata "$work/testdata" && touch "$work/testdata/.done"
+    if [ "${1:-}" = --check ]; then
+      make_testdata "$work/testdata-again"
+      diff -r -x .done "$work/testdata" "$work/testdata-again" && echo "testdata: two runs identical" >&2
+    fi ;;
+  deflate)
+    # A9 of the Ghidra case study's G1 plan: jrt's Deflater against the JDK's bytes (test/jrt/deflate.ae)
+    rec=$root/test/jrt/deflate-jdk26.edn
+    case ${1:-} in
+      --record) frozen -m jrt.deflate record "$rec" ;;
+      *) exe=${1:-}
+         [ -n "$exe" ] || exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe)
+         st=0
+         ARBACE_PATH=$root/test "$exe" -m jrt.deflate check "$rec" || st=1
+         # the negative control: the rows crossed (each held to the next row's digest) must fail
+         if ARBACE_PATH=$root/test "$exe" -m jrt.deflate check "$rec" --control > "$work/deflate-control.log" 2>&1; then
+           echo "deflate: the control (crossed digests) passed: the comparison is broken ($work/deflate-control.log)" >&2; st=1
+         else echo "deflate: the control (crossed digests) fails, as it must"; fi
+         exit $st ;;
+    esac ;;
+  rbprops)
+    # jrt-rbprops-1206: ResourceBundle.getBundle's java.properties format (test/jrt/rbprops.ae)
+    exe=""
+    [ $# -gt 0 ] && [ "$1" != --copy ] && { exe=$1; shift; }
+    [ -n "$exe" ] || exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe)
+    rbp=$root/test:$root/test/jrt/rbprops
+    forms=$root/jdk/forms/java/util/ResourceBundle.ae
+    mode=() st=0
+    [ "${1:-}" = --copy ] && mode=(--copy "$forms")
+    mkdir -p "$work"
+    ARBACE_PATH=$rbp "$exe" -m jrt.rbprops check ${mode[@]+"${mode[@]}"} || st=1
+    if [ ${#mode[@]} -gt 0 ]; then
+      # the negative control: newBundle's java.properties format cut (jrt's getBundle before jrt-rbprops-1206) must fail
+      if ARBACE_PATH=$rbp "$exe" -m jrt.rbprops check "${mode[@]}" --cut > "$work/rbprops-cut.log" 2>&1; then
+        echo "rbprops: the control (the java.properties format cut) passed: the cases do not need it ($work/rbprops-cut.log)" >&2; st=1
+      elif ! grep -q '^rbprops: [0-9]* of [0-9]* cases pass' "$work/rbprops-cut.log"; then
+        echo "rbprops: the control (the java.properties format cut) did not run its cases ($work/rbprops-cut.log)" >&2; st=1
+      else echo "rbprops: the control (the java.properties format cut) fails, as it must: $(grep '^rbprops: ' "$work/rbprops-cut.log")"; fi
+    fi
+    # the comparison's negative control: each case held to the next case's answer must fail
+    if ARBACE_PATH=$rbp "$exe" -m jrt.rbprops check ${mode[@]+"${mode[@]}"} --control > "$work/rbprops-control.log" 2>&1; then
+      echo "rbprops: the control (crossed answers) passed: the comparison is broken ($work/rbprops-control.log)" >&2; st=1
+    elif ! grep -q '^rbprops: [0-9]* of [0-9]* cases pass' "$work/rbprops-control.log"; then
+      echo "rbprops: the control (crossed answers) did not run its cases ($work/rbprops-control.log)" >&2; st=1
+    else echo "rbprops: the control (crossed answers) fails, as it must: $(grep '^rbprops: ' "$work/rbprops-control.log")"; fi
+    # review-1206: the default locale's control: the cases depend on it, so the check pins it (en_US): under fr_FR they fail
+    if ARBACE_PATH=$rbp "$exe" -m jrt.rbprops check ${mode[@]+"${mode[@]}"} --default-locale fr-FR > "$work/rbprops-locale.log" 2>&1; then
+      echo "rbprops: the control (the default locale fr_FR) passed: the cases do not depend on the pinned locale ($work/rbprops-locale.log)" >&2; st=1
+    elif ! grep -q '^rbprops: [0-9]* of [0-9]* cases pass' "$work/rbprops-locale.log"; then
+      echo "rbprops: the control (the default locale fr_FR) did not run its cases ($work/rbprops-locale.log)" >&2; st=1
+    else echo "rbprops: the control (the default locale fr_FR) fails, as it must: $(grep '^rbprops: ' "$work/rbprops-locale.log")"; fi
+    exit $st ;;
+  manifest)
+    if [ "${1:-}" = --api ]; then
+      (. "$root/bin/lib/tools.bash" && arbace_tool -p "$root/test" -m jrt.manifest-api "$root/.tmp/jrt/edge.edn")
+    else
+      frozen -m jrt.manifest-jvm "$root/.tmp/jrt/edge.edn"
+    fi ;;
+  standins)
+    JDK=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_root) || exit 1
+    export JDK
+    frozen -m jrt.standins go/arbace/jrt/standin_lang.ae go/arbace/jrt/standin_character.ae
+    frozen -m jrt.standins-reflect go/arbace/jrt/standin_reflect.ae ;;
+  modules)
+    out=go/arbace/jrt/module_table.ae
+    tmp=$root/.tmp/module_table.ae.new
+    mkdir -p "$root/.tmp"
+    {
+      echo ';; jrt: the package-to-module table of Class.getModule (RPS80 (b)), GENERATED by bin/jrt modules from'
+      echo ';; jdk/sources.txt and jdk/javac/sources.txt: one "package module" per line, the packages of the named'
+      echo ';; modules but java.base (the JDK classes of every other package are java.base'"'"'s: module.ae).'
+      echo '(in-ns '"'"'go.arbace.jrt)'
+      echo
+      echo '(go/file "module_table.go")'
+      echo
+      echo '(go/var ^string modulePackages'
+      printf '  "'
+      cat jdk/sources.txt jdk/javac/sources.txt |
+        awk '{ m = $1; if ($2 ~ /^share:/ && $2 != "share:jdk.localedata") m = substr($2, 7) }
+             m != "java.base" && m != "buildtools" { n = split($3, a, "/"); p = a[1]; for (i = 2; i < n; i++) p = p "." a[i]; print p " " m }' |
+        LC_ALL=C sort -u
+      echo '")'
+    } > "$tmp"
+    if [ "${1:-}" = --check ]; then
+      cmp "$tmp" "$out" && echo "modules: $out is current" >&2
+    else
+      mv "$tmp" "$out"
+    fi ;;
+  provides)
+    out=jdk/provides.txt
+    tmp=$root/.tmp/provides.txt.new
+    jdk=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_root) || exit 1
+    mkdir -p "$root/.tmp"
+    {
+      echo '# The world'"'"'s module provides (GENERATED by bin/jrt provides from jdk26u'"'"'s module-info.java files and'
+      echo '# jdk/sources.txt): MODULE SERVICE PROVIDER, the providers whose source the closure lists.'
+      for m in $(awk '{ m = $1; if ($2 ~ /^share:/) m = substr($2, 7); print m }' jdk/sources.txt | LC_ALL=C sort -u); do
+        f=$jdk/src/$m/share/classes/module-info.java
+        [ -f "$f" ] || continue
+        # the provides directives, comments removed, one a line: provides S with P1, P2;
+        # (the module's header cut: a module whose first directive is a provides, jdk.zipfs's, queue 543)
+        sed 's|//.*$||' "$f" | tr '\n' ' ' | sed 's|/\*[^*]*\*\+\([^/*][^*]*\*\+\)*/||g' | sed 's|^[^{]*{||' | tr ';' '\n' |
+          sed -n 's/^ *provides  *\([A-Za-z0-9_.$]*\)  *with  *\(.*\)$/\1 \2/p' |
+          while read -r svc ps; do
+            for pr in $(echo "$ps" | tr ',' ' '); do
+              if grep -q " ${pr//.//}\.java\$" jdk/sources.txt; then echo "$m $svc $pr"; fi
+            done
+          done
+      done
+    } > "$tmp"
+    if [ "${1:-}" = --check ]; then
+      cmp "$tmp" "$out" && echo "provides: $out is current" >&2
+    else
+      mv "$tmp" "$out"
+    fi ;;
+  overlay)
+    make_overlay
+    if [ "${1:-}" = --check ]; then check_overlay; fi ;;
+  files-check)
+    if [ "${1:-}" = --control ]; then
+      c=$(mktemp); sed 's/ "memory.go"//; /(load "jrt\/memory")/d' go/arbace/jrt.ae > "$c"
+      if files_check "$c" 2>"$c.err"; then rm -f "$c" "$c.err"; echo "files-check: control: a jrt.ae without memory.go passed" >&2; exit 1; fi
+      sed 's/^/   /' "$c.err" >&2; rm -f "$c" "$c.err"; echo "files-check: control ok (a jrt.ae without memory.go fails)" >&2
+    fi
+    files_check && echo "files-check: go/arbace/jrt.ae lists go/arbace/jrt's files (excluded: $jrt_alone_excluded)" >&2 ;;
+  print)
+    [ $# -eq 1 ] || usage
+    print_module "$1" ;;
+  *) usage ;;
+esac

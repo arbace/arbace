@@ -1,0 +1,717 @@
+(ns arbace.repr.java.attr
+  "The converter's interface to javac's attribution (doc/classes/JAVA-FRONTEND-SURVEY.md, JFS7 (b),
+  \"As built: JFS66 (b)\"): every fact arbace.repr.java.convert takes from attribution rather than
+  from the tree's syntax (symbols, types, chosen members, instantiated signatures, jump targets,
+  flow, annotation values, the modifiers as javac's Enter completed them), asked of a tree of
+  either representation (arbace.repr.java.tree). For javac's trees the answer is the tree's own
+  (the attributed JCTree); for the native parser's trees it is javac on Arbace's answer for the
+  same tree, found by position: `index` pairs each native node with javac's attributed node of the
+  same tag and position, walking both trees field by field (javac's own additions, a default
+  constructor, an implicit super(), a `var`'s type, skipped), so attribution is answered by position
+  (§4 (d4) as a check). The answers are javac's objects (Symbol, Type, Attribute); a jump target is
+  a tree of the asker's representation.
+
+  Measurement (the split, \"As built: JFS66 (b)\"): with *measure*, each fact asked is counted by its
+  id (a keyword: its namespace the fact's class, :scope, :enter, :names, :types, :overload, :infer,
+  :flow, :annotations; its name the site's), and the converter's frames (a tree node's conversion,
+  arbace.repr.java.convert's `framed`) record the classes of the facts they asked, so that every
+  list of the output is classified by what its writing needed."
+  (:require [arbace.repr.java.tree :as tr]
+            [arbace.repr.java.decls :as d]
+            [arbace.repr.java.javac-hook :as hook]
+            [arbace.repr.java.nattr :as na]
+            [arbace.repr.java.expr :as ex]
+            [arbace.string :as str])
+  (:import [java.util IdentityHashMap HashSet]))
+
+;;; ------------------------------------------------------------------------------------------
+;;; Twins: the native trees' javac nodes, by position
+
+(def ^:dynamic ^IdentityHashMap *twins* "Native node -> javac's attributed node (index)." nil)
+(def ^:dynamic ^IdentityHashMap *natives* "javac's node -> the native node (index)." nil)
+(def ^:dynamic ^IdentityHashMap *dropped* "The native annotations javac took off the modifiers (index)." nil)
+
+(defn jlist [v] (cond (nil? v) [] (instance? java.util.List v) (vec v) :else [v]))
+
+(defn index
+  "Pair the native compilation unit `n` (arbace.repr.java.parse's data) with javac's attributed unit
+  `j` of the same text: {:twins {native javac} :natives {javac native} (IdentityHashMaps), :nodes,
+  :misses (native nodes without a javac node of their tag and position), :synthetic (javac's nodes
+  attribution added, skipped), :dropped (the native annotations javac took off the modifiers),
+  :flags (modifiers whose flags javac changed)}: javac's half's (arbace.repr.java.javac-attr, JN10)."
+  [n j]
+  (hook/call-fixed! :attr/index n j))
+
+(defn twin
+  "javac's attributed node for tree `t`: `t` itself for javac's trees; a native node's by position."
+  [t]
+  (cond
+    (tr/jc? t) t
+    d/*no-javac* (d/javac-needed! (str "javac's node (" (name (or (:tag t) :none)) ")"))
+    :else
+    (or (some-> *twins* (.get t))
+        (throw (ex-info (str "repr/java attr: no javac node at " (:tag t) " @" (:pos t)) {:tag (:tag t) :pos (:pos t)})))))
+
+(defn- as-asker
+  "javac's node `j` in the representation of the asker `t`."
+  [t j]
+  (cond (nil? j) nil
+        (tr/jc? t) j
+        :else (or (.get *natives* j) (throw (ex-info "repr/java attr: javac's node has no native one" {})))))
+
+;;; ------------------------------------------------------------------------------------------
+;;; Measurement: facts and frames
+
+(def ^:dynamic *measure* "Count the facts asked and classify the output's lists (the split)." false)
+(def ^:dynamic *counts* "An atom of {fact-id count} (the run's statistics)." nil)
+(def ^:dynamic ^HashSet *frame* "The facts the current frame asked (their ids)." nil)
+(def ^:dynamic *provider*
+  "The native attribution provider of the unit being converted (arbace.repr.java.nattr/provider: the
+  scope and declarations tiers answered without javac, \"As built: JN9a\"), or nil: javac answers
+  every fact."
+  nil)
+
+(defn note!
+  "Record fact `id` asked (counted, and in the current frame); with a native provider, a fact javac
+  answered marks its frame :provider/javac (`native?` the provider's own answers do not)."
+  ([id] (note! id false))
+  ([id native?]
+   (when *measure*
+     (when *counts* (swap! *counts* update (keyword (str "attr." (namespace id)) (name id)) (fnil inc 0)))
+     (when *frame*
+       (.add *frame* id)
+       (when (and *provider* (not native?)) (.add *frame* :provider/javac))))))
+
+(defn note-result!
+  "Record the converter's decision by a converted operand's type `t` (:types/result): with the native
+  provider javac's when `t` is javac's answer (a javac type, but a primitive one, which the converter
+  also makes itself), else the native tiers' (a native type, :lit-int, :null)."
+  [t]
+  (note! :types/result (or (not (hook/jtype? t)) (hook/call-fixed! :attr/prim? t))))
+
+;;; ------------------------------------------------------------------------------------------
+;;; The native provider: its answer, checked against javac's
+
+(defn- native-fact
+  "Fact `id` of native tree `t` from the native provider: (nf) gives [data value] (the native answer
+  as data, and the answer itself, of the native model: arbace.repr.java.model reads it), or nil when
+  the provider declines it; `jans` is javac's answer, (jd jans) its data. The outcome is recorded;
+  the answer given is the native one (javac's when the provider declines or fails, a symbol of a
+  declaration of the unit as its native twin: nattr/canon)."
+  [id t nf jans jd]
+  (let [p *provider*
+        leaned (volatile! false)
+        why (volatile! nil)
+        r (binding [ex/*leaned* leaned na/*unit-file* (:file p)]
+            (try (nf)
+                 (catch Throwable e
+                   (cond
+                     (:arbace.repr.java.decls/javac-needed (ex-data e)) (throw e)
+                     (:arbace.repr.java.decls/decline (ex-data e))
+                     (do (vreset! why (.getMessage e)) nil)
+                     :else
+                     (do (when (seq (System/getenv "REPR_JAVA_INFER_TRACE"))
+                           (binding [*out* *err*]
+                             (println "failed" id (:pos t) e)
+                             (doseq [f (take 40 (.getStackTrace e))] (println "  " (str f)))))
+                         [[::failed (str (.getName (class e)) ": " (.getMessage e))] ::failed])))))
+        native? (not @leaned)]
+    (cond
+      ;; a read without javac (JFS111 (b)): the native answer alone, else the file's fallback
+      d/*no-javac*
+      (cond
+        (nil? r) (d/javac-needed! (str "declined " id ": " (na/decline-reason @why)))
+        (identical? (second r) ::failed) (d/javac-needed! (str "failed " id ": " (second (first r))))
+        @leaned (d/javac-needed! (str "leaned " id))
+        :else (do (na/record! p id :native t nil nil) (note! id true) (second r)))
+      (nil? r)
+      (do (na/record! p id :declined t @why nil) (note! id) (na/canon p @jans))
+      :else
+      (let [[nd v] r
+            jdv (jd @jans)]
+        (when @leaned (na/record! p id :leaned t nil nil))
+        (if (and (not (identical? v ::failed)) (= nd jdv))
+          (do (na/record! p id :equal t nd jdv) (note! id native?) v)
+          (do (na/record! p id :differ t nd jdv)
+              (if (identical? v ::failed)
+                (do (note! id) (na/canon p @jans))
+                (do (note! id native?) v))))))))
+
+(defn- native? [t] (and *provider* (not (tr/jc? t))))
+
+(defn- nans [t] (na/answer *provider* t))
+
+(defn- sym-class
+  "The class of a fact that is javac's symbol `s`: a local variable :scope, a declaration's :enter, a
+  field, class or package :names, a method :overload (javac's half's)."
+  [s decl?]
+  (hook/call-fixed! :attr/sym-class s decl?))
+
+;;; ------------------------------------------------------------------------------------------
+;;; The facts
+
+(defn- javac-sym "The symbol of javac's node `j` (javac's half's)." [j]
+  (hook/call-fixed! :attr/javac-sym j))
+
+(defn- local-sym? "Is javac's symbol `s` a local variable (javac's half's)?" [s]
+  (hook/call-fixed! :attr/local-sym? s))
+
+(defn- use-data "A name's symbol as data for the scope tier: the local it denotes, or :nonlocal." [p s]
+  (if (local-sym? s) [:local (na/jlocal-id p s)] [:nonlocal]))
+
+(declare native-method choice-fact attribute*)
+
+(defn- nsym-class
+  "sym-class's class from the native answers `a` of a node (a read without javac, JFS111 (b))."
+  [a decl?]
+  (cond (:local a) "scope"
+        (or (:method a) (:apply a)) (if decl? "enter" "overload")
+        (or (:field a) (:class a) (:module a)) (if decl? "enter" "names")
+        :else "names"))
+
+(defn- native-sym
+  "The native provider's symbol of native tree `t` (javac's `s`), fact `id`: a local's (scope), a
+  declaration's (declarations); the rest javac's."
+  [t s id]
+  (let [p *provider* a (nans t)
+        js (fn [] (na/canon p @s))]
+    (case (:tag t)
+      (:IDENT :SELECT)
+      (cond
+        (:local a) (native-fact id t (fn [] [[:local (na/nlocal-id (:local a))] (:local a)]) s #(use-data p %))
+        ;; a call's method named: the overload tier's (a read without javac)
+        (and d/*no-javac* (:apply a)) (choice-fact id t #(ex/choice p (:apply a)) s)
+        (and (:nonlocal a) (not d/*no-javac*) (local-sym? @s)) (native-fact id t (fn [] [[:nonlocal] ::failed]) s #(use-data p %))
+        ;; the members tier (JN9b): a field, a class or a package named; a method is the overload tier's
+        (and (:nonlocal a) (or d/*no-javac* (not (hook/jmethod-sym? @s))))
+        (native-fact id t (fn [] (when-let [x (ex/name-sym p t)] [(na/name-data x) x])) s #(na/jname-data p %))
+        :else (do (note! id) (js)))
+      :VARDEF
+      (cond
+        (:local a) (native-fact id t (fn [] (let [e (:local a)
+                                                  nd (na/ndata-local e)]
+                                              (if (nth nd 4)
+                                                [nd e]
+                                                ;; a `var`'s type: its initializer's (the types tier's, JN9b)
+                                                [(assoc nd 4 (na/ntype (ex/local-type p e))) e])))
+                                s #(na/jdata p % true))
+        (:field a) (native-fact id t (fn [] [(na/ndata-field (:field a)) (:field a)]) s #(na/jdata p % true))
+        :else (do (note! id) (js)))
+      :METHODDEF (if-let [m (:method a)]
+                   (native-fact id t (fn [] [(na/ndata-method p m) m]) s #(na/jdata p % true))
+                   (do (note! id) (js)))
+      :CLASSDEF (if-let [c (:class a)]
+                  (do (when-not d/*no-javac* (na/check-members! p t c @s))
+                      (native-fact id t (fn [] (when-let [nd (na/ndata-class c)] [nd c])) s #(na/jdata p % true)))
+                  (do (note! id) (js)))
+      :REFERENCE (let [v (native-fact id t (fn [] (let [m (ex/mref-sym p t)] [(na/nmethod-id m) m]))
+                                      s #(na/jmethod-id p %))]
+                   (cond (hook/jsym? v) (native-method p v)
+                         ;; an array constructor: javac's (its class, Symtab's arrayClass, is not native)
+                         (= "Array" (:flat (:owner v))) v
+                         :else v))
+      :MODULEDEF (if-let [m (:module a)]
+                   ;; a module's symbol: javac's (the converter reads none of it)
+                   (native-fact id t (fn [] [[:module m] (if d/*no-javac* {:module m} @s)]) s #(na/jdata p % true))
+                   (do (note! id) @s))
+      (do (note! id) (js)))))
+
+(defn sym
+  "The symbol of tree `t` (an identifier, a selection, a declaration, a method reference); the fact
+  `site` (a keyword), classed by the symbol: :scope (a local), :enter (a declaration's), :names (a
+  field, class or package named), :overload (a method). With the native provider a symbol of the
+  unit's declarations is the native model's."
+  [t site]
+  (let [s (delay (javac-sym (twin t)))
+        decl? (contains? #{:VARDEF :METHODDEF :CLASSDEF :MODULEDEF} (tr/tag t))
+        id (keyword (if d/*no-javac* (nsym-class (nans t) decl?) (sym-class @s decl?)) (name site))]
+    (if (native? t)
+      (native-sym t s id)
+      (do (when *measure* (note! id)) @s))))
+
+(defn local-of
+  "The local variable (a VarSymbol) name or variable declaration `t` denotes, nil when it denotes no
+  local: the scope tier's fact (JFS71: asked where the converter compares locals only); the fact
+  `site`, :scope."
+  [t site]
+  (let [js (delay (let [s (javac-sym (twin t))] (when (local-sym? s) s)))
+        id (keyword "scope" (name site))]
+    (if (native? t)
+      (let [p *provider* a (nans t)]
+        (native-fact id t
+                     (fn [] (cond (:local a) [[:local (na/nlocal-id (:local a))] (:local a)]
+                                  (or (:nonlocal a) (:field a)) [[:nonlocal] nil]
+                                  :else nil))
+                     js #(if % [:local (na/jlocal-id p %)] [:nonlocal])))
+      (do (note! id) @js))))
+
+(defn type-expr?
+  "Does qualifier `t` (an expression) name a type or a package (JLS 6.5; TreeInfo.symbol's kind TYP
+  or PCK)? The fact :names/type-expr (JFS71: a boolean, not the symbol)."
+  [t]
+  (let [jb (delay (hook/call-fixed! :attr/type-expr? (twin t)))]
+    (if (native? t)
+      (let [a (nans t)]
+        (native-fact :names/type-expr t (fn [] (when-let [x (:type-expr? a)] (let [b @x] [b b]))) jb identity))
+      (do (note! :names/type-expr) @jb))))
+
+(defn- native-method
+  "javac's symbol `s` in the native model: the unit's declarations' (canon), and a method chosen by
+  javac's overload resolution (the overload tier's, JN9c's) found in the native model by owner, name
+  and erased parameters (arbace.repr.java.expr/nmethod), so that the model's reads of it are native;
+  else `s`."
+  [p s]
+  (let [c (na/canon p s)]
+    (if (and (identical? c s) (hook/jmethod-sym? s) (not d/*no-javac*)
+             (not (hook/call-fixed! :attr/array-class-member? s)))
+      (or (ex/nmethod p #(na/canon p %) s) s)
+      c)))
+
+(defn- choice-fact
+  "The overload tier's fact `id` of native tree `t`: (cf) gives the choice ({:sym m} or {:error kind},
+  arbace.repr.java.expr/choice's), checked against javac's method `js`; javac's in the native model
+  where it declines (native-method)."
+  [id t cf js]
+  (let [p *provider*
+        v (native-fact id t
+                       (fn [] (let [r (cf)]
+                                (if-let [m (:sym r)]
+                                  [(na/nmethod-id m) m]
+                                  [[:error (:error r)] ::failed])))
+                       js #(na/jmethod-id p %))]
+    (cond
+      (hook/jsym? v) (native-method p v)
+      ;; an array's clone(): javac's (its class, Symtab's arrayClass, is not in the native model)
+      (= "Array" (:flat (:owner v))) v
+      :else v)))
+
+(defn symbol-of
+  "TreeInfo.symbol of tree `t`, the fact `site` classed as sym's; with the native provider a call's
+  method is the overload tier's (JN9c)."
+  [t site]
+  (let [s (delay (hook/call-fixed! :attr/tree-symbol (twin t)))]
+    (if (and (native? t) (:apply (nans t)) (or d/*no-javac* (hook/jmethod-sym? @s)))
+      (choice-fact (keyword "overload" (name site)) t #(ex/choice *provider* (:apply (nans t))) s)
+      (do (when *measure* (note! (keyword (sym-class @s false) (name site))))
+          (if (native? t) (native-method *provider* @s) @s)))))
+
+(def ^:private native-type-facts
+  #{:names/type-tree :types/literal :types/this :types/class-literal :names/record-pattern
+    ;; the types tier (JN9b)
+    :types/expr :types/qualifier :types/constant :types/new :types/new-array :types/ident
+    ;; the inference tier (JN9d): a signature polymorphic call's result
+    :infer/poly-result})
+
+(defn- native-type
+  "The native provider's type of native tree `t` for fact `fact`: [native-type] or nil (declined)."
+  [t fact]
+  (let [a (nans t) reg (:reg *provider*)]
+    (case fact
+      :names/type-tree (when-let [x (:type a)]
+                         (if-let [ty @x]
+                           [ty]
+                           ;; a diamond's class tree: the inferred class type (Attr.visitNewClass, JN9d)
+                           (when-let [nc (:diamond-of a)] [(ex/diamond-clazz-type *provider* nc)])))
+      :types/literal (when-let [tg (:literal a)]
+                       [(case tg
+                          :CLASS (d/ctype (d/class-named reg "java.lang.String"))
+                          :BOT :null
+                          (d/prim-of-tag tg))])
+      :types/this (when-let [[k c x] (:this-type a)]
+                    (case k
+                      :this [(d/this-type (if x @x c))]
+                      :super (if x
+                               (let [q @x]
+                                 (if (d/interface? q)
+                                   (when-let [st (d/as-super (d/this-type c) q)] [st])
+                                   [(d/supertype (d/this-type q))]))
+                               [(d/supertype (d/this-type c))])
+                      nil))
+      :types/class-literal (when-let [x (:class-literal a)]
+                             (let [q @x]
+                               (when q
+                                 [(d/ctype (d/class-named reg "java.lang.Class")
+                                           [(if (keyword? q)
+                                              (d/ctype (d/class-named reg (str "java.lang." ({:int "Integer" :char "Character" :void "Void"} q (str/capitalize (name q))))))
+                                              (d/erasure q))]
+                                           nil)])))
+      :names/record-pattern (when-let [x (:record-type a)]
+                              (if-let [ty @x] [ty] [(ex/record-pattern-type *provider* t)]))
+      (:types/expr :types/qualifier :types/new :types/new-array :types/ident :infer/poly-result) [(ex/etype *provider* t)]
+      :types/constant (let [ty (ex/etype *provider* t)
+                            c (ex/econst *provider* t)]
+                        [(if c {:k :ctype :t ty :const c} ty)])
+      nil)))
+
+(defn type-of
+  "javac's type of tree `t` (`.type`); `fact` the fact's id (:types/..., :names/... for a type tree)."
+  [t fact]
+  (let [jtv (delay (hook/call-fixed! :attr/field (twin t) :type))]
+    (if (and (native? t) (native-type-facts fact))
+      (let [p *provider*]
+        (if (= fact :types/constant)
+          (native-fact fact t (fn [] (when-let [[nt] (native-type t fact)] [(na/nconst-type nt) nt]))
+                       jtv #(na/jconst-type p %))
+          (native-fact fact t (fn [] (when-let [[nt] (native-type t fact)] [(na/ntype nt) nt]))
+                       jtv #(na/jtype p %))))
+      (do (note! fact) @jtv))))
+
+(defn constructor
+  "NEWCLASS: the constructor chosen (an anonymous class's: its own, TypeEnter's, calling the
+  superclass constructor chosen); with the native provider the overload tier's (JN9c)."
+  [t]
+  (let [s (delay (hook/call-fixed! :attr/field (twin t) :constructor))]
+    (if (native? t)
+      (if (tr/f t :def)
+        (let [p *provider*]
+          (choice-fact :overload/constructor t
+                       #(let [c (:class (nans (tr/f t :def)))]
+                          (if c {:sym (ex/anon-ctor-choice p t c)} (d/decline! "an anonymous class")))
+                       s))
+        (choice-fact :overload/constructor t #(ex/choice *provider* t) s))
+      (do (note! :overload/constructor) @s))))
+
+(defn- jm
+  "javac's method symbol for method `m` (a native one's by its declaration's twin): the measurement's
+  readings of javac's types."
+  [m]
+  (if (hook/jsym? m) m (na/rl-method *provider* m)))
+
+(defn- generic-type? "Is javac's type `t` generic (javac's half's)?" [t] (hook/call-fixed! :attr/generic-type? t))
+
+(defn- own-type-params? [m] (hook/call-fixed! :attr/own-type-params? (jm m)))
+
+(defn- instantiation-fact
+  "The class of an instantiated signature of method `m` (javac's answer the same in each case): the
+  symbol's own when its type is not generic (:overload), inferred when the method has type
+  parameters of its own or the creation is a diamond (:infer), else the member's type at the
+  site's type arguments (:types, Types.memberType)."
+  [m diamond? site]
+  (cond
+    ;; a native method (an array's clone, a read without javac): its native type
+    (not (hook/jsym? m))
+    (let [mt (d/method-type m)
+          generic? (fn [t] (not= t (d/erasure t)))]
+      (cond (or diamond? (seq (:tparams mt))) (keyword "infer" site)
+            (or (some generic? (:params mt)) (generic? (:ret mt))) (keyword "types" (str "member-" site))
+            :else (keyword "overload" (str "declared-" site))))
+    (or (own-type-params? m) diamond?) (keyword "infer" site)
+    (hook/call-fixed! :attr/generic-sym-type? (jm m)) (keyword "types" (str "member-" site))
+    :else (keyword "overload" (str "declared-" site))))
+
+(defn method-type
+  "The instantiated type of the method `meth` (an APPLY's meth tree) calls, `m` its symbol; with the
+  native provider the types tier's for a method without type parameters of its own."
+  [meth m]
+  (let [fact (instantiation-fact m false "method-type")
+        jmt (delay (hook/call-fixed! :attr/field (twin meth) :type))]
+    ;; a generic method's (infer/method-type) is the inference tier's (JN9d)
+    (if (native? meth)
+      (native-fact fact meth (fn [] (let [mt (ex/call-method-type *provider* meth)] [(na/nmtype-data mt) mt]))
+                   jmt #(na/jmtype-data *provider* %))
+      (do (note! fact) @jmt))))
+
+(defn constructor-type
+  "NEWCLASS: the instantiated type of its constructor, `m` (or the one it calls); with the native
+  provider the types tier's for a constructor without type parameters of its own, of a class named
+  without a diamond, unqualified and without a body."
+  [t m]
+  (let [fact (instantiation-fact m (tr/diamond? t) "constructor-type")
+        jct (delay (hook/call-fixed! :attr/field (twin t) :constructorType))]
+    ;; a generic constructor's and a diamond's (infer/constructor-type) the inference tier's (JN9d)
+    (if (native? t)
+      ;; an anonymous creation's: its own constructor's type at its class (JFS104 (b))
+      (native-fact fact t (fn [] (let [mt (if (tr/f t :def)
+                                            (ex/anon-ctor-method-type *provider* t)
+                                            (ex/ctor-method-type *provider* t))]
+                                   [(na/nmtype-data mt) mt]))
+                   jct #(na/jmtype-data *provider* %))
+      (do (note! fact) @jct))))
+
+(defn varargs-element
+  "APPLY, NEWCLASS, REFERENCE: the (inferred) element type of a variable arity call's array, nil
+  when the call is not of variable arity; `m` the method's symbol (the fact's class: whether the
+  call is of variable arity is overload resolution's phase 3; the element is inferred when the
+  declared one is generic)."
+  [t m]
+  (let [tg (tr/tag t)
+        ve (delay (hook/call-fixed! :attr/field (twin t) :varargsElement))]
+    (let [fact (cond
+                 d/*no-javac* (keyword "overload" "varargs-element")
+                 (nil? @ve) :overload/arity
+                 (if (hook/jsym? m)
+                   (hook/call-fixed! :attr/declared-varargs-element? (jm m))
+                   (let [l (last (:params (d/method-type m)))]
+                     (and (map? l) (= :array (:k l)) (= (:e l) (d/erasure (:e l))))))
+                 :overload/declared-varargs-element
+                 :else (instantiation-fact m (tr/diamond? t) "varargs-element"))]
+      (if (and (native? t)
+               (or (= :APPLY tg)
+                   (= :REFERENCE tg)
+                   (and (= :NEWCLASS tg) (or d/*no-javac* (and (tr/f t :def) (not (tr/diamond? t)))))
+                   (and (= :NEWCLASS tg) (or d/*no-javac* (not= "infer" (namespace fact)))
+                        (not (tr/f t :def)) (not (tr/f t :encl)) (not (tr/diamond? t)))))
+        ;; whether the call is of variable arity (overload resolution's phase 3, the overload tier's,
+        ;; JN9c) and its element: the last parameter's at the site (the types tier's)
+        (native-fact fact t (fn [] (cond
+                                     (= :REFERENCE tg)
+                                     (let [e (ex/mref-varargs-element *provider* t)] [(na/ntype e) e])
+                                     ;; an anonymous creation: its constructor's, of the superclass
+                                     ;; constructor's arity (JN9e)
+                                     (tr/f t :def)
+                                     (let [c (or (:class (nans (tr/f t :def))) (d/decline! "an anonymous class"))]
+                                       (if (:varargs? (ex/anon-super-choice *provider* t c))
+                                         (let [e (:e (last (:params (ex/anon-ctor-method-type *provider* t))))] [(na/ntype e) e])
+                                         [nil nil]))
+                                     :else
+                                     (if (ex/call-varargs? *provider* t (when-not d/*no-javac* (some? @ve)))
+                                     (let [mt (if (= :APPLY tg)
+                                                (ex/call-method-type *provider* (:meth t))
+                                                (ex/ctor-method-type *provider* t))
+                                           e (:e (last (:params mt)))]
+                                       [(na/ntype e) e])
+                                     [nil nil])))
+                     ve #(na/jtype *provider* %))
+        (do (when *measure* (note! fact)) @ve)))))
+
+(defn fn-target
+  "LAMBDA, REFERENCE: the functional interface type javac inferred (with the native provider a
+  lambda's the inference tier's, JN9d)."
+  [t]
+  (let [jt (delay (hook/call-fixed! :attr/field (twin t) :target))]
+    (if (native? t)
+      (native-fact :infer/target t (fn [] (let [x (if (= :LAMBDA (tr/tag t))
+                                                    (ex/lambda-target *provider* t)
+                                                    (ex/mref-target *provider* t))]
+                                            [(na/ntype x) x]))
+                   jt #(na/jtype *provider* %))
+      (do (note! :infer/target) @jt))))
+
+(defn operator
+  "BINARY, ASSIGNOP, UNARY: the operator symbol javac resolved (with the native provider the types
+  tier's, Operators': a native method symbol {:operator true})."
+  [t]
+  (let [js (delay (hook/call-fixed! :attr/field (twin t) :operator))]
+    (if (native? t)
+      (native-fact :types/operator t (fn [] (let [o (ex/operator *provider* t)] [(na/nop-data o) o]))
+                   js #(na/jop-data *provider* %))
+      (do (note! :types/operator) @js))))
+
+(defn ref-kind
+  "REFERENCE: the method reference's kind (JCMemberReference.ReferenceKind; with the native provider
+  its name, the inference tier's, JN9d)."
+  [t]
+  (let [jk (delay (hook/call-fixed! :attr/field (twin t) :ref-kind))]
+    (if (native? t)
+      (native-fact :overload/ref-kind t (fn [] (let [k (ex/mref-kind *provider* t)] [k k])) jk #(str %))
+      (do (note! :overload/ref-kind) @jk))))
+
+(defn jump-target
+  "BREAK, CONTINUE, YIELD: the statement it leaves or continues (Attr's findJumpTarget), a tree of
+  the asker's representation."
+  [t]
+  (let [jt (delay (as-asker t (hook/call-fixed! :attr/field (twin t) :jump-target)))]
+    (if (native? t)
+      (let [a (nans t)
+            tdata (fn [n] (when n [:target (:pos n) (:tag n)]))]
+        (native-fact :scope/jump-target t (fn [] (when (contains? a :target) (let [n (:target a)] [(tdata n) n])))
+                     jt tdata))
+      (do (note! :scope/jump-target) @jt))))
+
+(defn pattern-switch? "SWITCH, SWITCH_EXPRESSION: a pattern switch (Attr's)." [t]
+  (let [jp (delay (hook/call-fixed! :attr/field (twin t) :patternSwitch))]
+    (if (native? t)
+      (native-fact :types/pattern-switch t (fn [] (let [b (ex/pattern-switch? *provider* t)] [b b])) jp identity)
+      (do (note! :types/pattern-switch) @jp))))
+
+(defn unconditional-pattern? "SWITCH, SWITCH_EXPRESSION: has an unconditional pattern (Attr's)." [t]
+  (let [ju (delay (hook/call-fixed! :attr/field (twin t) :hasUnconditionalPattern))]
+    (if (native? t)
+      (native-fact :flow/unconditional-pattern t (fn [] (let [b (ex/unconditional-pattern? *provider* t)] [b b])) ju identity)
+      (do (note! :flow/unconditional-pattern) @ju))))
+
+(defn record-components
+  "RECORDPATTERN: its record's components' erased types, [full declared] per component: full, the
+  erasure of the component's member type at the pattern's type (TransTypes.visitRecordPattern's
+  fullComponentTypes, which TransPatterns tests a nested pattern against: a type pattern that a
+  component's full type is a subtype of matches null, unconditional), declared, the erasure of its
+  declared type (the record class's, which the Java forms' analysis knows): JCS114 (a), JN9f."
+  [t]
+  (let [jc (delay (hook/call-fixed! :attr/record-components (twin t)))]
+    (if (native? t)
+      (native-fact :types/record-components t
+                   (fn [] (let [v (ex/record-component-erasures *provider* t)]
+                            [(mapv (fn [[a b]] [(na/ntype a) (na/ntype b)]) v) v]))
+                   jc #(mapv (fn [[a b]] [(na/jtype *provider* a) (na/jtype *provider* b)]) %))
+      (do (note! :types/record-components) @jc))))
+
+(defn exhaustive? "SWITCH: exhaustive (Flow's)." [t]
+  (let [je (delay (hook/call-fixed! :attr/field (twin t) :isExhaustive))]
+    (if (native? t)
+      (native-fact :flow/exhaustive t (fn [] (let [b (ex/switch-exhaustive? *provider* t)] [b b])) je identity)
+      (do (note! :flow/exhaustive) @je))))
+
+(defn completes-normally? "CASE: its statements can complete normally (Flow's)." [t]
+  (let [jc (delay (hook/call-fixed! :attr/field (twin t) :completesNormally))]
+    (if (native? t)
+      (native-fact :flow/case-completes t (fn [] (let [b (ex/case-completes? *provider* t)] [b b])) jc identity)
+      (do (note! :flow/case-completes) @jc))))
+
+(defn- record-field-annotations
+  "The native unit's record components' annotations: {annotation [vardef record-class]} (an
+  IdentityHashMap, made once per provider)."
+  ^IdentityHashMap [p]
+  (let [^java.util.Map m (:record-anns p)]
+    (locking m
+      (when (.isEmpty m)
+        (.put m ::made true)
+        (doseq [cd (tree-seq (some-fn map? vector?) #(if (map? %) (vals %) (seq %)) (:tree (:uctx p)))
+                :when (and (map? cd) (identical? :CLASSDEF (:tag cd)))
+                :let [c (:class (nans cd))]
+                :when c
+                vd (:defs cd)
+                :when (and (identical? :VARDEF (:tag vd)) (d/has? (long (get-in vd [:mods :flags] 0)) d/RECORD))
+                a (get-in vd [:mods :annotations])]
+          (.put m a [vd c])))
+      m)))
+
+(defn- record-dropped?
+  "Is native annotation `t` one Check.validateAnnotation takes off a record component's field's
+  modifiers (its @Target lists neither FIELD nor TYPE_USE: applicable to the component, its accessor
+  or the canonical constructor's parameter only; TypeEnter put it on every one)? nil when `t` is not
+  a record component's annotation (JFS110 (b), \"As built: JN9e\")."
+  [t]
+  (when-let [[_ c] (.get ^java.util.Map (record-field-annotations *provider*) t)]
+    (let [ac (d/annotation-type (d/class-env c) t)
+          ts (when ac (d/annotation-targets ac))]
+      (cond (nil? ac) (d/decline! "a record component's annotation type")
+            (nil? ts) false
+            :else (not (or (contains? ts "FIELD") (contains? ts "TYPE_USE")))))))
+
+(defn attribute
+  "ANNOTATION: its value as Annotate computed it (Attribute$Compound), nil for none (and for an
+  annotation javac took off the modifiers, a record component's: javac's tree then has none; with the
+  native provider record-dropped?'s, :annotations/dropped)."
+  [t]
+  (if-let [drop (when (native? t)
+                  (let [nd (try (record-dropped? t)
+                                (catch Throwable e (if (:arbace.repr.java.decls/decline (ex-data e)) ::declined (throw e))))
+                        jd (delay (boolean (and *dropped* (.containsKey *dropped* t))))]
+                    (cond
+                      (nil? nd) nil
+                      d/*no-javac* (if (identical? nd ::declined)
+                                     (d/javac-needed! "declined :annotations/dropped")
+                                     (do (na/record! *provider* :annotations/dropped :native t nil nil) [nd]))
+                      (identical? nd ::declined) (do (na/record! *provider* :annotations/dropped :declined t "a record component's annotation type" nil) [@jd])
+                      :else (do (na/record! *provider* :annotations/dropped (if (= nd @jd) :equal :differ) t nd @jd) [@jd]))))]
+    (if (first drop)
+      (do (note! :annotations/attribute true) nil)
+      (attribute* t))
+    (attribute* t)))
+
+(defn- attribute*
+  [t]
+  (if (and *dropped* (.containsKey *dropped* t))
+    (do (if (native? t) (na/record! *provider* :annotations/attribute :declined t "an annotation javac took off the modifiers (a record component's)" nil) nil)
+        (note! :annotations/attribute)
+        nil)
+    (let [ja (delay (hook/call-fixed! :attr/field (twin t) :attribute))]
+      (if (native? t)
+        (let [p *provider* a (nans t)]
+          (native-fact :annotations/attribute t
+                       (fn [] (when-let [x (:compound a)] (when-let [c @x] [(na/ncompound c) c])))
+                       ja #(when % (na/jcompound p %))))
+        (do (note! :annotations/attribute) @ja)))))
+
+(defn mods-flags
+  "The flags of declaration `d`'s modifiers as javac's Enter left them (it adds PUBLIC and STATIC to
+  a member class of an interface)."
+  ^long [d]
+  (let [jf (delay (long (tr/f (tr/f (twin d) :mods) :flags)))]
+    (if (native? d)
+      (let [a (nans d)]
+        (long (native-fact :enter/flags d (fn [] (when-let [fl (:mods-flags a)] [fl fl])) jf identity)))
+      (do (note! :enter/flags) @jf))))
+
+(defn packge "TOPLEVEL: the unit's package symbol (with the native provider a native one: {:sk :package :name})." [cu]
+  (let [jp (delay (hook/call-fixed! :attr/field (twin cu) :packge))]
+    (if (native? cu)
+      (let [p *provider* a (nans cu)]
+        (native-fact :names/package cu
+                     (fn [] (when-let [pk (:package a)]
+                              [[:package pk] (d/sym {:sk :package :name pk})]))
+                     jp #(when % (hook/call-fixed! :attr/package-data %))))
+      (do (note! :names/package) @jp))))
+
+(defn- anon-super-ctor*
+  "javac's superclass constructor the anonymous class constructor of `cd` calls, or nil (javac's half's
+  walk of javac's class declaration)."
+  [cd]
+  (hook/call-fixed! :attr/anon-super-ctor (twin cd)))
+
+(defn anon-super-ctor
+  "The superclass constructor that the constructor javac made for the anonymous class declared by
+  `cd` calls (a node only javac's tree has: TypeEnter's), else `fallback`; with the native provider
+  the overload tier's (JN9c: the constructor chosen at the created class type)."
+  [cd fallback]
+  (let [c (when (native? cd) (:class (nans cd)))
+        js (delay (anon-super-ctor* cd))]
+    (if (and c (:newclass c) (or d/*no-javac* @js))
+      (choice-fact :overload/anon-super-ctor cd #(ex/anon-super-choice *provider* (:newclass c) c) js)
+      (do (note! :overload/anon-super-ctor)
+          (or (some-> @js (#(if (native? cd) (na/canon *provider* %) %))) fallback)))))
+
+
+;;; ------------------------------------------------------------------------------------------
+;;; The split: the output's lists by the facts their writing asked
+
+(def ^:dynamic ^IdentityHashMap *owners* "With *measure*: an output list -> its frame's record." nil)
+(def ^:dynamic *frames* "With *measure*: a volatile of the frames' records [tag classes]." nil)
+
+(defn- own!
+  "Record `rec` as the owner of the lists of form `x` that no frame owns yet (not entering the owned
+  ones, metadata, or lazy sequences not yet realized)."
+  [x rec]
+  (cond
+    (instance? arbace.lang.LazySeq x) (when (realized? x) (run! #(own! % rec) x))
+    (seq? x) (when-not (.containsKey *owners* x)
+               (.put *owners* x rec)
+               (run! #(own! % rec) x))
+    (vector? x) (run! #(own! % rec) x)
+    (map? x) (doseq [[k v] x] (own! k rec) (own! v rec))
+    :else nil))
+
+(defn framed*
+  "Run `f` as the frame of a tree of tag `tg`: the facts it asks (not its sub-frames') are its, and
+  the lists of its result that no sub-frame wrote are owned by it."
+  [tg f]
+  (if (and *measure* *owners*)
+    (let [fr (HashSet.)
+          res (binding [*frame* fr] (f))
+          rec [tg (into (sorted-set) fr)]]
+      (vswap! *frames* conj rec)
+      (own! (if (and (map? res) (contains? res :f)) (:f res) res) rec)
+      res)
+    (f)))
+
+(defmacro framed "(framed tag body...): framed* over body." [tg & body]
+  `(framed* ~tg (fn [] ~@body)))
+
+(defn split-of
+  "The split of a unit's forms (before simplify): {:lists {facts count} :frames {[tag facts]
+  count}}, facts the sorted set of the ids of the facts the owning frame asked (#{} for a list of
+  syntax alone; :unowned for a list no frame wrote)."
+  [forms]
+  (let [lists (volatile! {})]
+    (letfn [(walk [x]
+              (cond
+                (instance? arbace.lang.LazySeq x) (when (realized? x) (run! walk x))
+                (seq? x) (let [rec (.get *owners* x)
+                               k (if rec (second rec) :unowned)]
+                           (vswap! lists update k (fnil inc 0))
+                           (run! walk x))
+                (vector? x) (run! walk x)
+                (map? x) (doseq [[k v] x] (walk k) (walk v))
+                :else nil))]
+      (run! walk forms))
+    {:lists @lists :frames (frequencies @*frames*)}))

@@ -1,0 +1,1270 @@
+#!/bin/bash
+# jvmi, the JVM .class crop's eval (doc/classes/CLASSFILE-CROP-SURVEY.md §7, JV4, "As built: JV4"): class files run by the
+# executable's own loader, arbace.lang.Bytecode (defined from their bytes through jrt's ClassLoader.defineClass, linked and
+# verified, interpreted: JVS8 (a)), never by a JVM. The runner is arbace.jvm.run (a crop's namespace, evaluated from the
+# checkout on the executable under test: ARBACE_PATH); the judges are each case's own verdict (jtreg's status, the reviewed
+# golden files, a stated output, the verdict the JVMS states) wherever there is one, as bin/java-check's interp level judges
+# the same tests from their Java forms (its judge, judge_own and judge_golden, taken from bin/java-check itself, so the two
+# levels are judged alike). No JVM runs in a check.
+#
+#   bin/jvmi run [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
+#                         MAIN's main run from the class files of CP (directories and jars, ':'-separated; default .), as
+#                         `java -cp CP MAIN ARG...` runs it
+#   bin/jvmi make java [--list FILE] [--jobs N]
+#                         the corpus java-check: each run test of Java's conformance check (test/java/ref-jdk26.edn's, the
+#                         tests test/java/check-interp.edn records, or FILE's ids) planned by java.check (test/java/check.ae's
+#                         plan: its source set, javac options, main actions and verdict), its sources put in a package of
+#                         their own (package tNNNNN;) and compiled by javac on Arbace (bin/repr-java javac: -nowarn
+#                         -XDsuppressNotes -implicit:none and the test's options, as the JDK's reference runs were compiled,
+#                         record_runs') into .tmp/jvmi/corpora/java/ID, kept by key (the sources, the options, the tool's
+#                         key: ID.key); javac's refusal kept as ID.fail. N processes (default 6)
+#   bin/jvmi check [--corpus C,...] [--list FILE] [--jobs N] [--record] [--save DIR]
+#                         the eval cases (default every corpus): bytecode (bin/bytecode-check's 4 programs and 7 verifier
+#                         cases against their stated results, its 900 mutants by the verdicts the JVMS states, JVS13 (a):
+#                         test/jvm/bytecode-jvms-verdicts.edn, 1 a case),
+#                         format (the JVMS-stated mutants of arbace.repr.jvm.mutants, 1,342, each defined by the loader and
+#                         judged by the verdict the JVMS states: the loader's own JVMS 4.8 checks; its message against
+#                         HotSpot's, a sub-level reported), java (the corpus java-check's tests, each main action run by
+#                         arbace.jvm.run from the class files and judged by the test's verdict, test/java/verdicts.edn's),
+#                         frozen (the frozen v4 jar's namespaces, test/jvm/corpora.edn's frozen-jar by its pin: each loaded
+#                         from its class files in a process of its own, arbace.jvm.run --child-first --init NS, the jar's
+#                         classes before the executable's but java.* and the runtime's arbace.lang.*, judged by its own
+#                         verdict: its __init's initializer returns and its fns are the class files'; a namespace it requires
+#                         that the executable lacks loaded from the jar first; the jar's files another namespace loads, its
+#                         (in-ns 'OWNER) sources, not cases), b2j (JV8's fixtures, test/jvm/fixtures/b2j/: the shapes javac
+#                         never emits, assembled by fixtures_b2j.ae, run, judged by what expected.edn states the JVMS gives,
+#                         never its :loader-differs: test/jvm/eval_fixtures_b2j.ae); results in WORK/results.tsv (ID CORPUS RESULT REASON),
+#                         judged by test/jvm/eval.ae against test/jvm/check-eval.edn (--record rewrites the run's corpora's
+#                         rows), every non-pass in a class of test/jvm/divergences-eval.edn, the negative controls failing
+#   bin/jvmi judge RESULTS...
+#                         the judgment alone, of saved results
+#   bin/jvmi subsets [--check]
+#                         the java corpus's nightly subsets (JVS26 (a)), test/jvm/subsets.edn, made by the gate's rule
+#                         (test/jvm/subsets.ae over gate.subsets); --check: compared, exit 1 when it differs
+#   bin/jvmi night whole [--record] | night rotate [K]
+#                         the night's runs of the java corpus (JVS26 (a), the user's ruling of 2026-12-09), on the executable
+#                         under test (JVMI_EXE: the batch's build) under the host's heavy lock (bin/heavy-lock, HEAVY_MEM_GIB
+#                         18: 6 jobs of 3 GiB): whole, once, the corpus made (make java) and every test run, judged against
+#                         the record (--record writes the java corpus's entry: the run that records it); rotate, every night
+#                         after, the subset and slice K of the rest (default the day's: days since the epoch mod 7), judged
+#                         against the record on the tests it ran (eval.ae --partial). Results in WORK/night-*/
+#   bin/jvmi check --way b2j [--corpus C,...] [--list FILE] [--jobs N] [--record] [--save DIR]
+#                         JV8: the same cases run from b2j's lifted forms (bin/b2j run on the executable, B2J_EXE; JVMI_B2J
+#                         names another command), in WORK/b2j: java, jls (test/java/jls's programs as bin/repr-jvm corpus make
+#                         java-jls compiles them, JVMI_JLS: each run by b2j and from its class files, its reference, judged by
+#                         its golden file or its JDK row (ref-jdk26.edn), else not counted), bytecode and format (test/jvm/eval_b2j_cases.ae) and frozen
+#                         (bin/b2j run --child-first --init); a refusal (bin/b2j's "b2j: refused KIND CLASS[.METHOD]: WHY") the
+#                         result refused. Judged by test/jvm/eval_b2j.ae against the eval verdicts (check-eval.edn; the class
+#                         files' jls rows), record test/jvm/check-b2j.edn, classes test/jvm/divergences-b2j.edn; JVMI_SHARE a
+#                         file of the executable's share (ids its class files' way runs otherwise than check-eval.edn on this
+#                         executable), kept out of the judgment and the record; the record of 2026-12-09 was judged on the VM's
+#                         stage 0 with JVMI_SHARE=test/jvm/b2j-share-stage0.tsv
+#   bin/jvmi aot-b2j [--plan] [--list FILE] [--jobs N] [--record]
+#   bin/jvmi aot-b2j --judge [--record] [--partial] [--corpora C,...] [--ref JLS-REF] RESULTS...
+#                         JV8's AOT route, heavy, the main host's: each case's classes lifted by bin/b2j lift, translated by
+#                         j2g into programs with the build's compiled namespaces in shards, built, each main run on its
+#                         program and judged by test/jvm/eval_aot.ae --route b2j against the eval verdicts and the record
+#                         test/jvm/check-aot-b2j.edn (classes test/jvm/divergences-aot.edn, divergences-b2j.edn; controls
+#                         test/jvm/controls-aot-b2j.edn; its own header below says what it needs); --plan: the cases, shards
+#                         and commands, nothing run
+#   bin/jvmi aot [--plan] [--route-only] [--standin] [--only LIST] [--jobs N] [--record]
+#   bin/jvmi aot --judge [--record] [--partial] [--records FILE] RESULTS...
+#                         JV7: the decompiler route's AOT level, heavy, the main host's (its own header below): each java case's
+#                         class files decompiled by javad (bin/javad decompile; --standin the JVM-hosted stand-in, development
+#                         only), compiled again by javac on Arbace and held to the same code (test/jvm/source.ae), read by
+#                         repr/java, translated by j2g in shards of programs with the build's compiled namespaces (java-check's
+#                         compiled level's way), built and run, judged by test/jvm/eval_aot.ae against the eval verdicts, record
+#                         test/jvm/check-aot.edn, classes test/jvm/divergences-aot.edn, controls test/jvm/controls-aot.edn;
+#                         --route-only: the light steps to the forms alone (WORK/aot-dec/route.tsv, stages.tsv)
+#   bin/jvmi three-ways [RESULTS] [--decompiled DIR] [--b2j B2J-RESULTS]
+#                         the differential (§7.2): each java test's verdict from its class files (RESULTS, default the last
+#                         check's WORK/java.tsv)
+#                         against its Java forms' (Java's interp level, test/java/check-interp.edn) and, given JV5's
+#                         decompiled sources' run results (DIR/results.tsv), the decompiled Java's; the disagreements listed
+#                         and each in a class of test/jvm/divergences-three-ways.edn
+#
+# Named corpora and lists (queue 651): a --corpus that names no corpus of the way, an empty --corpus, a --list or --only file that
+# is absent or names no test, --list without the java corpus, an absent or empty java-jls or frozen corpus: each fails with its name
+# and its maker before any run; and every judge (eval.ae, eval_b2j.ae, eval_aot.ae, three_ways.ae) fails a corpus it is asked
+# for that holds no case, --partial or not. Unnamed, check runs the way's default corpora, each required (no corpus is left).
+#
+# The executable: JVMI_EXE, else the gate's build at the checkout's key (ARBACE_GATE_EXES/KEY20/amd64/arbace), else
+# target/arbace-go/amd64/arbace. Tests naming javac's API run on javac's tool executable (REPR_JAVA_EXE), as java-check's
+# interp level runs them (F6). Each run under bin/lib/limit.bash's limits (java-check's, test/java/timeouts.txt, twice them:
+# JVS22 (c), JVMI_TMO_SCALE) and a memory cap
+# (ARBACE_MEM_GIB, default 6 here: N jobs hold up to N times it, so a check of the java corpus runs under bin/heavy-lock with
+# HEAVY_MEM_GIB its sum when that passes 8). WORK .tmp/jvmi (JVMI_WORK); the compiled corpus .tmp/jvmi/corpora (JVMI_CORPORA).
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/limit.bash"
+. "$root/bin/lib/crops/frozen-jar.bash"
+cd "$root"
+work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir JVMI_WORK "${JVMI_WORK:-$root/.tmp/jvmi}") || exit 2
+corp=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir JVMI_CORPORA "${JVMI_CORPORA:-$root/.tmp/jvmi/corpora}") || exit 2
+export ARBACE_MEM_GIB=${ARBACE_MEM_GIB:-6}
+jdk=${JDK:-/root/jdk26u}
+jdktest=$jdk/test
+timeout=${JVMI_TIMEOUT:-20}
+# JVS22 (c) (the user's ruling of 2026-12-09): the class files interpreted get twice java-check's limits (test_limit's
+# scale; JVMI_TMO_SCALE), what still times out the budget class :interpreted-speed (JVS22 (a))
+tmo_scale=${JVMI_TMO_SCALE:-2}
+# the eval way (JV8, doc/jvm/B2J.md): classfiles (arbace.jvm.run, the loader) or b2j (bin/b2j run, the lifted forms); check --way
+way=${JVMI_WAY:-classfiles}
+fail() { echo "jvmi: $*" >&2; exit 1; }
+
+# bin/java-check's own judges and the helpers they use, taken from it (one judgment for both levels)
+jc_fns() {
+  awk -v names="judge judge_own judge_golden diag_first_diff jtreg_props test_limit test_wall plan_bad first_line root_cause mask_hashes mask_dirs src_of tool_test" '
+    BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    infn { print; if ($0 ~ /^}/) infn = 0; next }
+    match($0, /^[a-z_]+\(\) \{/) { f = substr($0, 1, index($0, "(") - 1)
+      if (f in want) { print; if ($0 !~ /\{[ \t]*$/) next; infn = 1 } }
+    /^(tool_re|cf_re)=/ { print }' "$root/bin/java-check"
+}
+eval "$(jc_fns)"
+
+run_exe() {
+  local g
+  [ -n "${JVMI_EXE:-}" ] && { echo "$JVMI_EXE"; return 0; }
+  g=$(. "$root/bin/lib/gate-cache.bash" && arbace_gate_cache "$root" 2>/dev/null) || g=
+  if [ -n "$g" ] && [ -x "$g/amd64/arbace" ]; then echo "$g/amd64/arbace"; return 0; fi
+  [ -x "$root/target/arbace-go/amd64/arbace" ] && { echo "$root/target/arbace-go/amd64/arbace"; return 0; }
+  fail "no executable (JVMI_EXE, the gate's build at the checkout's key, or bin/arbace-go --build)"
+}
+tool_exe() {
+  . "$root/bin/lib/host.bash"
+  local e=${REPR_JAVA_EXE:-$root/target/arbace-go/$(arbace_host_arch)/arbace-javac}
+  [ -x "$e" ] && echo "$e"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# the java corpus
+
+# need_list OPTION FILE: a named list (--list, --only) must be a file that names a test (queue 651: a list that resolves to no
+# case fails here, before any run, rather than a check passing on nothing)
+need_list() {
+  [ -f "$2" ] || fail "$1 $2: no such file"
+  [ "$(java_ids "$2" | wc -l)" -gt 0 ] || fail "$1 $2 names no test (an id first on a line, # comments aside)"
+}
+
+java_ids() { # the tests of the corpus: FILE's ids, else check-interp.edn's
+  if [ -n "${1:-}" ]; then { grep -v '^#' "$1" || :; } | awk '{print $1}' | { grep . || :; }
+  else sed -n 's/^ \["\(t[0-9]*\)" .*/\1/p' "$root/test/java/check-interp.edn"; fi
+}
+
+plan_java() { # LIST-FILE: WORK/plan/run/ID/plan.tsv for its ids
+  local ids=$work/plan/ids.txt
+  rm -rf "$work/plan"; mkdir -p "$work/plan"
+  java_ids "${1:-}" > "$ids"
+  arbace_tool -p "$root/test" -m java.check plan "$root/test/java/ref-jdk26.edn" "$work/plan" --list "$ids" >&2
+}
+
+# compile_one ID: the test's class files into $corp/java/ID (by key)
+compile_one() {
+  local id=$1 p=$work/plan/run/$1 d dir k rel dst pre key out=$corp/java/$1 st=0 opts=() files=()
+  [ -f "$p/plan.tsv" ] || { echo "jvmi make: $id: no plan" >&2; return 0; }
+  dir=$(awk -F'\t' '$1=="dir"{print $2}' "$p/plan.tsv")
+  [ "$(awk -F'\t' '$1=="root"{print $2}' "$p/plan.tsv")" = checkout ] && d=$root/$dir || d=$jdktest/$dir
+  rm -rf "$p/src"; mkdir -p "$p/src"
+  while IFS=$'\t' read -r k rel dst pre; do
+    case $k in
+      javac) opts+=("$rel") ;;
+      file) mkdir -p "$(dirname "$p/src/$dst")"; { printf '%s' "$pre"; cat "$(src_of "$d" "$rel")"; } > "$p/src/$dst"; files+=("$dst") ;;
+    esac
+  done < "$p/plan.tsv"
+  key=$( { echo "-nowarn -XDsuppressNotes -implicit:none"; printf '%s\n' ${opts[@]+"${opts[@]}"}; cat "$javac_key";
+           (cd "$p/src" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum); } | sha256sum | cut -c1-64)
+  if [ -f "$out.key" ] && [ "$(cat "$out.key")" = "$key" ]; then return 0; fi
+  rm -rf "$out" "$out.fail" "$out.key"; mkdir -p "$out"
+  (cd "$p/src" && "$root/bin/repr-java" javac -nowarn -XDsuppressNotes -implicit:none -d "$out" ${opts[@]+"${opts[@]}"} "${files[@]}") > "$p/javac.log" 2>&1 || st=$?
+  if [ "$st" != 0 ]; then
+    grep -m1 -E 'error|release|Exception' "$p/javac.log" | tr '\t' ' ' | cut -c1-300 > "$out.fail"
+    [ -s "$out.fail" ] || echo "status $st" > "$out.fail"
+  fi
+  echo "$key" > "$out.key"
+}
+
+make_java() {
+  local list="" jobs=6 tool
+  while [ $# -gt 0 ]; do case $1 in --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;; *) fail "make java: $1?" ;; esac; done
+  [ -z "$list" ] || need_list "make java --list" "$list"
+  tool=$(tool_exe) || fail "no javac tool executable (REPR_JAVA_EXE)"
+  [ -f "$tool.key" ] || fail "no key beside $tool"
+  export REPR_JAVA_EXE=$tool javac_key=$tool.key
+  git -C "$jdk" rev-parse HEAD | grep -qf - "$root/jdk/javac/platform.sha256" || fail "$jdk is not at the platform's pin"
+  plan_java "$list"
+  export -f compile_one src_of; export root work corp jdktest
+  local t0=$SECONDS
+  xargs -a "$work/plan/run.list" -P "$jobs" -I{} bash -c 'compile_one "$1"' _ {}
+  echo "jvmi make java: $(wc -l < "$work/plan/run.list") tests, $(ls "$corp/java"/*.fail 2>/dev/null | wc -l) javac refused, $((SECONDS - t0)) s; $corp/java"
+}
+
+# run_java ID: the test's main actions from its class files, judged as java-check's interp level judges them: ID java RESULT REASON
+run_java() {
+  local id=$1 p=$work/plan/run/$1 cls=$corp/java/$1 dir d exe=$rexe res="" i st w tmp lim n tmo vk gold pl nrun=0 why st0="" res0=""
+  local -a x props=() pa=() tprops=()
+  if why=$(plan_bad "$p"); then printf '%s\tjava\terror\t%s\n' "$id" "$why"; return 0; fi
+  [ -f "$cls.key" ] || { printf '%s\tjava\terror\tnot made (bin/jvmi make java)\n' "$id"; return 0; }
+  [ ! -f "$cls.fail" ] || { printf '%s\tjava\tunbuilt\tjavac on Arbace: %s\n' "$id" "$(cat "$cls.fail")"; return 0; }
+  dir=$(awk -F'\t' '$1=="dir"{print $2}' "$p/plan.tsv")
+  local tbase=$jdktest
+  if [ "$(awk -F'\t' '$1=="root"{print $2}' "$p/plan.tsv")" = checkout ]; then d=$root/$dir tbase=$root; else d=$jdktest/$dir; fi
+  dir=$d
+  # F6: a tool test on javac's tool, its system compiler against the platform
+  local props0=()
+  if [ -n "${texe:-}" ] && tool_test; then exe=$texe props0=(-Djdk.internal.jrt.javac.platform="$tplatform"); fi
+  vk=$(awk -F'\t' '$1 == "verdict" { print $2; exit }' "$p/plan.tsv")
+  gold=$(awk -F'\t' '$1 == "golden" { print $2; exit }' "$p/plan.tsv")
+  w=$work/w/$id tmp=$work/tmp/$id
+  local tname; tname=$(awk -F'\t' '$1 == "test" { print $2; exit }' "$p/plan.tsv")
+  tmo=$(test_limit "$tname")
+  local lcmd=(limited); test_wall "$tname" && lcmd=(limited_cpu unlimited)
+  # the way (JV8): the class files on the executable's loader, or b2j's lifted forms (bin/b2j run, B2J_EXE the executable)
+  local wcmd=("$exe" -m arbace.jvm.run); [ "${way:-classfiles}" != b2j ] || wcmd=(env B2J_EXE="$exe" "${JVMI_B2J:-$root/bin/b2j}" run)
+  mapfile -t tprops <<< "$(jtreg_props "$work/no-jdk" "$tbase" "$tname" "$cls")"
+  while [ -z "$res" ] && IFS=$'\t' read -r -a x; do
+    [ "${x[0]}" = run ] || continue
+    i=${x[1]} nrun=$((nrun + 1))
+    props=(${props0[@]+"${props0[@]}"})
+    pl=$(awk -F'\t' -v i="$i" '$1 == "props" && $2 == i' "$p/plan.tsv")
+    [ -z "$pl" ] || { IFS=$'\t' read -r -a pa <<< "$pl"; props+=("${pa[@]:2}"); }
+    n=0
+    for lim in $(attempt_limits "$tmo" "${JVMI_ONCE:-}"); do
+      n=$((n + 1))
+      rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
+      st=0; (cd "$w" && export TMPDIR="$tmp" ARBACE_PATH="$root:$cls" JAVA_TOOL_OPTIONS="-Darbace.spec.skip-macros=true" \
+               && "${lcmd[@]}" "$lim" "${wcmd[@]}" -cp "${aot_cp:-$cls}" \
+               -Dtest.src="$dir" -Dtest.classes="$cls" "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${props[@]+"${props[@]}"} "${x[8]}" "${x[@]:9}" \
+               < /dev/null > "$p/out$i" 2> "$p/err$i") || st=$?
+      if [ "$st" = 126 ] && grep -q '^jvmi: load-failed: ' "$p/err$i"; then
+        res="load-failed	$(grep -m1 '^jvmi: load-failed: ' "$p/err$i" | sed 's/^jvmi: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
+      elif [ "${way:-classfiles}" = b2j ] && grep -q "^b2j: refused " "$p/err$i"; then
+        res="refused	$(grep -m1 "^b2j: refused " "$p/err$i" | sed "s/^b2j: refused //" | tr "\t" " " | cut -c1-400)"
+      else
+        sed -i 's/^jvmi: uncaught: /java-check: uncaught: /' "$p/err$i"
+        case $vk in
+          status) res=$(judge_own "$st" "$p/err$i") ;;
+          golden) res=$(judge_golden "$st" "$p/out$i" "$p/err$i" "$root/$gold") ;;
+          *) res=$(judge "$([ "$st" = 97 ] && echo 0 || echo "$st")" "$p/out$i" "$p/err$i") ;;
+        esac
+      fi
+      case $res in timeout*) ;; *) break ;; esac
+    done
+    case $res in timeout*) res="timeout	$tmo s, then $((tmo * 2)) s" ;; esac
+    [ "$nrun" != 1 ] || { st0=$st res0=$res; cp "$p/out$i" "$p/out.c" 2>/dev/null || :; cp "$p/err$i" "$p/err.c" 2>/dev/null || :; }
+    [ -n "$res" ] && [ "$i" != 0 ] && res="${res%%	*}	action $i: ${res#*	}"
+  done < "$p/plan.tsv"
+  [ -n "$res" ] || [ "$nrun" != 0 ] || res="error	no run line"
+  # the negative controls whose subject this test is (test/java/controls.edn, java.check/plan's control lines): its first
+  # action's run judged again by the same judge against another test's verdict (control: its status and stdout; control-own:
+  # jtreg's verdict inverted; control-golden: another program's golden file), under the control's id: each must fail
+  if [ -n "${st0:-}" ]; then
+    local -a c; local cres
+    while IFS=$'\t' read -r -a c; do
+      case ${c[0]} in control|control-own|control-golden) ;; *) continue ;; esac
+      case $res0 in
+        load-failed*|timeout*|refused*) cres=$res0 ;;
+        *) case ${c[0]} in
+             control-own) cres=$(judge_own "$st0" "$p/err.c" fail) ;;
+             control-golden) cres=$(judge_golden "$st0" "$p/out.c" "$p/err.c" "$root/${c[2]}") ;;
+             *) cres=$(x=(run 0 "${c[@]:2:6}"); judge "$st0" "$p/out.c" "$p/err.c") ;;
+           esac ;;
+      esac
+      printf '%s\tjava\t%s\n' "${c[1]}" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$cls|CLASSES|g" -e "s|$root|.|g" -e "s|$jdktest/||g" | tr -d '\r' | head -1
+    done < "$p/plan.tsv"
+  fi
+  printf '%s\tjava\t%s\n' "$id" "${res:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$cls|CLASSES|g" -e "s|$root|.|g" -e "s|$jdktest/||g" | tr -d '\r' | head -1
+  rm -rf "$w" "$tmp"
+}
+
+check_java() { # LIST JOBS OUT
+  local list=$1 jobs=$2 out=$3 tool
+  rexe=${JVMI_REXE:-$(run_exe)}
+  texe=$(tool_exe) || texe=
+  tplatform=
+  if [ -n "$texe" ]; then tplatform=$(REPR_JAVA_EXE=$texe "$root/bin/repr-java" platform-dir 2>/dev/null) || texe=; fi
+  export -f run_java judge judge_own judge_golden diag_first_diff jtreg_props test_limit test_wall plan_bad first_line root_cause \
+    mask_hashes mask_dirs src_of tool_test limited limited_cpu attempt_limits program_tmo
+  export root work corp jdktest rexe texe tplatform timeout tmo_scale tool_re ARBACE_MEM_GIB way aot_cp
+  [ -d "$work/plan/run" ] || plan_java "$list"
+  mkdir -p "$work/no-jdk"
+  if [ -n "$list" ]; then java_ids "$list"; else cat "$work/plan/run.list"; fi |
+    xargs -P "$jobs" -I{} bash -c 'run_java "$1"' _ {} > "$out"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+
+# cases_part EXE RES ID MODE ARG...: test/jvm/eval_cases.ae MODE ARG... in a process of its own (bin/lib/limit.bash's memory
+# cap, a CPU limit of 600 s), its rows into RES; a process that ends without one (killed, out of memory) a row ID fail
+cases_part() {
+  local exe=$1 res=$2 id=$3 st=0 out; shift 3
+  out=$work/part.out
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" "${cases_script:-test/jvm/eval_cases.ae}" "$@") > "$out" 2> "$work/part.err" || st=$?
+  if [ -s "$out" ]; then cat "$out" >> "$res"
+  else printf '%s\t%s\tfail\tstatus %s: %s\n' "$id" "${id%%/*}" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/part.err" | tr '\t' ' ' | cut -c1-200)" >> "$res"; fi
+}
+
+# limit_hit ST CPULOG CPU: whether a limited run (bin/lib/limit.bash) ended at its limit: the wall cap (124), SIGXCPU (152), or
+# a SIGKILL (137) after at least 90 % of its CPU limit CPU in user and system seconds (CPULOG, ARBACE_CPU_LOG's line): not the
+# OOM killer's or a self-kill's 137
+limit_hit() {
+  case $1 in
+    124|152) return 0 ;;
+    137) awk -F'\t' -v c="$3" 'END { exit !($3 + $4 >= 0.9 * c) }' "$2" ;;
+    *) return 1 ;;
+  esac
+}
+
+# mutant_run OUT EXE VERB SET I: test/jvm/eval_b2j_cases.ae's VERB for mutant I of SET (bytecode-mutant-classfile, -lifted) in a
+# process of its own under limited 60 (a CPU limit of 300 s), its output into OUT; its status, 0 when it printed, else 1, or
+# 3 when it ran into its limit (limit_hit), its stderr in $work/mref.err; the CPU log ARBACE_CPU_LOG's when set
+mutant_run() {
+  local out=$1 exe=$2 st=0; shift 2
+  : > "$work/mref.cpu"
+  (cd "$root" && ARBACE_CPU_LOG=$work/mref.cpu ARBACE_PATH=$root limited 60 "$exe" test/jvm/eval_b2j_cases.ae "$@") > "$out" 2> "$work/mref.err" || st=$?
+  [ -z "${ARBACE_CPU_LOG:-}" ] || cat "$work/mref.cpu" >> "$ARBACE_CPU_LOG"
+  if [ "$st" = 0 ] && [ -s "$out" ]; then return 0
+  elif limit_hit "$st" "$work/mref.cpu" 300; then return 3
+  else echo "$st" > "$work/mref.st"; return 1; fi
+}
+
+# mutant_refs EXE OUT: the verifying mutants' class-file runs (test/jvm/eval_b2j_cases.ae's references for b2j's), each in a
+# process of its own under the memory cap: OUT a line each, ID ran OUTCOME, ID timeout WHY (the run did not end within its
+# limit: the reference that b2j's run must reach the same limit, mutant_timeouts), or ID died "status S: ..." (the loader's
+# run did not survive otherwise: no reference)
+mutant_refs() {
+  local exe=$1 out=$2 set i st o
+  # JVMI_REFS_KEEP=1: a reference made before on the same executable kept (the class files' runs do not depend on b2j)
+  [ -z "${JVMI_REFS_KEEP:-}" ] || [ ! -s "$out" ] || return 0
+  : > "$out"
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_b2j_cases.ae bytecode-mutant-ids) > "$work/mutant-ids.txt"
+  while read -r set i; do
+    st=0; mutant_run "$work/mref.out" "$exe" bytecode-mutant-classfile "$set" "$i" || st=$?
+    case $st in
+      0) printf 'bytecode/mutant/%s/m%04d\tran\t%s\n' "$set" "$i" "$(cat "$work/mref.out")" ;;
+      3) printf 'bytecode/mutant/%s/m%04d\ttimeout\tthe class files'"'"' run did not end within the limit (limited 60: %s s of CPU)\n' "$set" "$i" \
+                "$(awk -F'\t' 'END { printf "%.0f", $3 + $4 }' "$work/mref.cpu")" ;;
+      *) printf 'bytecode/mutant/%s/m%04d\tdied\tdied, status %s: %s\n' "$set" "$i" "$(cat "$work/mref.st")" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/mref.err" | tr '\t' ' ' | cut -c1-200)" ;;
+    esac
+  done < "$work/mutant-ids.txt" >> "$out"
+}
+
+# mutant_timeouts EXE REFS RES: each mutant whose class files' run did not end within the limit (REFS' timeout lines) run by b2j
+# in a process of its own under the same limit (bytecode-mutant-lifted), then judged (bytecode-mutant-timeout: a pass when it
+# reached the limit too, and its negative control), its rows into RES; a run that died otherwise judged as what it printed
+mutant_timeouts() {
+  local exe=$1 refs=$2 res=$3 id set i st
+  while IFS=$'\t' read -r id st _; do
+    [ "$st" = timeout ] || continue
+    set=${id#bytecode/mutant/}; i=$((10#${set##*/m})); set=${set%/m*}
+    st=0; mutant_run "$work/mlift.out" "$exe" bytecode-mutant-lifted "$set" "$i" || st=$?
+    case $st in
+      3) echo timeout > "$work/mlift.out" ;;
+      0) ;;
+      *) printf '[:ran "error: status %s: %s"]\n' "$(cat "$work/mref.st")" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/mref.err" | tr '\t"\\' '   ' | cut -c1-200)" > "$work/mlift.out" ;;
+    esac
+    cases_part "$exe" "$res" "$id" bytecode-mutant-timeout "$refs" "$id" "$work/mlift.out"
+  done < "$refs"
+}
+
+# format_refs EXE DIR OUT: the format corpus's runnable cases run from their class files, each in a process of its own (a run the
+# loader does not survive a row fail of its own): OUT's rows, b2j's reference (test/jvm/eval_b2j.ae --ref)
+format_refs() {
+  local exe=$1 d=$2 out=$3 nm st o
+  (export ARBACE_PATH=$root; cd "$root" && limited 120 "$exe" test/jvm/eval_b2j_cases.ae format-ids "$d") > "$work/format-ids.txt"
+  [ -z "${JVMI_REFS_KEEP:-}" ] || [ ! -s "$out" ] || return 0
+  : > "$out"
+  while read -r nm; do
+    st=0; o=$(cd "$root" && ARBACE_PATH=$root limited 60 "$exe" test/jvm/eval_b2j_cases.ae format-classfile "$d" "$nm" 2> "$work/fref.err") || st=$?
+    if [ "$st" = 0 ] && [ -n "$o" ]; then printf '%s\n' "$o"
+    else printf 'format-run/%s\tformat\tfail\tstatus %s: %s\n' "$nm" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal' "$work/fref.err" | sed -E 's/\([0-9]+ in use\)/(N in use)/; s/[0-9]+-byte/N-byte/' | tr '\t' ' ' | cut -c1-200)"; fi
+  done < "$work/format-ids.txt" >> "$out"
+}
+
+# check_frozen: the frozen v4 jar (test/jvm/corpora.edn's :frozen-jar) by its pin, bin/lib/crops/frozen-jar.bash's crop_frozen_jar
+# (FROZEN_JAR, the checkout's .tmp/oracle-frozen, else the main checkout's, each checked against test/oracle/frozen-jar.sha256); no JVM
+check_frozen() { # EXE RES: each namespace of the frozen jar loaded from its class files in a process of its own, its own verdict
+  local exe=$1 res=$2 jar ns line st
+  local fcmd=("$exe" -m arbace.jvm.run); [ "$way" = classfiles ] || fcmd=(env B2J_EXE="$exe" "${JVMI_B2J:-$root/bin/b2j}" run)
+  jar=$(crop_frozen_jar) || fail "the frozen corpus needs the frozen jar's bytes (the refusal above)"
+  unzip -Z1 "$jar" > "$work/frozen.list"
+  # the cases are the jar's namespaces: an __init whose source (the jar keeps it beside) is a file another namespace loads,
+  # (in-ns 'OWNER) and no ns form (arbace.core's core_print, arbace.pprint's parts), runs inside its owner's load
+  local units=0 f src
+  : > "$work/frozen.ns"
+  for f in $(sed -n 's|__init\.class$||p' "$work/frozen.list"); do
+    # the source read whole first: grep -q closing the pipe early made unzip die of SIGPIPE, under pipefail a
+    # false test, and a file of another namespace counted as one (arbace.pprint.cl-format, by the race)
+    src=$(unzip -p "$jar" "$f.clj" 2>/dev/null || :)
+    if grep -q "^(in-ns '" <<< "$src" && ! grep -q '^(ns' <<< "$src"; then units=$((units + 1))
+    else printf '%s\n' "$f" | tr / . | tr _ - >> "$work/frozen.ns"; fi
+  done
+  [ -s "$work/frozen.ns" ] || fail "frozen: the jar $jar holds no namespace (no __init class): not the pinned jar's content"
+  echo "jvmi: frozen: $(wc -l < "$work/frozen.ns") namespaces of the jar's $(grep -c '__init\.class$' "$work/frozen.list") __init classes, $units files loaded by their namespace" >&2
+  for ns in $(sort "$work/frozen.ns"); do
+    local pre=() miss n=0
+    while :; do
+      st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "${fcmd[@]}" --child-first -cp "$jar" --init "$ns" "${pre[@]}" 2> "$work/frozen.err") || st=$?
+      line=$(printf '%s\n' "$line" | grep -m1 '^jvmi: init ' || true)
+      # a namespace it requires that the executable does not hold, the jar does: loaded from the jar first, and run again
+      miss=$(printf '%s' "$line" | sed -n 's|.*Could not locate \([^ ,]*\)__init\.class,.*|\1|p')
+      n=$((n + 1))
+      [ -n "$miss" ] && [ $n -le 12 ] && grep -qx "${miss}__init.class" "$work/frozen.list" || break
+      pre=("$(printf '%s' "$miss" | tr / . | tr _ -)" "${pre[@]}")
+    done
+    [ ${#pre[@]} -eq 0 ] || line="$line (after the jar's ${pre[*]})"
+    # b2j's refusal (JV8): its own result
+    if [ "$way" = b2j ] && [ -z "$line" ] && grep -q '^b2j: refused ' "$work/frozen.err"; then
+      printf 'frozen/%s\tfrozen\trefused\t%s\n' "$ns" "$(grep -m1 '^b2j: refused ' "$work/frozen.err" | sed 's/^b2j: refused //' | tr '\t' ' ' | cut -c1-300)" >> "$res"
+      continue
+    fi
+    case $line in
+      *": failed: "*) printf 'frozen/%s\tfrozen\tfail\t%s\n' "$ns" "$(printf '%s' "${line#*: failed: }" | tr '\t' ' ' | cut -c1-300)" ;;
+      "") printf 'frozen/%s\tfrozen\tfail\tstatus %s: %s\n' "$ns" "$st" "$(grep -m1 -E 'out of memory|Exception|Error|fatal|timed out' "$work/frozen.err" | tr '\t' ' ' | cut -c1-200)" ;;
+      *) if [ "$st" = 0 ]; then printf 'frozen/%s\tfrozen\tpass\t%s\n' "$ns" "${line#jvmi: init $ns: }"
+         else printf 'frozen/%s\tfrozen\tfail\t%s\n' "$ns" "${line#jvmi: init $ns: } (no fn from the class files)"; fi ;;
+    esac >> "$res"
+  done
+  # the negative control: a namespace the executable holds too (arbace.string) loaded parent-first, its classes the
+  # executable's, not the jar's: its fns are none of the class files', a verdict that must fail
+  st=0; line=$(cd "$root" && export ARBACE_PATH=$root && limited 300 "${fcmd[@]}" -cp "$jar" --init arbace.string 2> "$work/frozen.err") || st=$?
+  line=$(printf '%s\n' "$line" | grep -m1 '^jvmi: init ' || true)
+  if [ "$st" = 0 ] && [ -n "$line" ]; then r=pass; else r=fail; fi
+  printf 'control/frozen/arbace.string\tfrozen\t%s\tstatus %s: %s\n' "$r" "$st" "$(printf '%s' "${line:-none}" | tr '\t' ' ' | cut -c1-200)" >> "$res"
+}
+
+# the corpus jls (JV8): test/java/jls's programs as bin/repr-jvm corpus make java-jls compiles them (each alone, in its Java check's
+# package as java-check compiles it: its directory NAME, its main class NAME or tNNNNN.NAME, jls_main; JVMI_JLS, default .tmp/repr-jvm/corpora/java-jls), each run by the way WAY and judged by
+# its own verdict as java-check judges it: its golden file test/java/jls/NAME.out (judge_golden), else its row of the JDK's record
+# test/java/ref-jdk26.edn (judge: the JDK's status and stdout digest, java.check plan's run line), else none: a program with
+# neither, or whose row records no stdout (no two runs agreed), is not counted (error "no reference": a status alone is never a
+# pass, jls-jb5-1211); rows jls/NAME jls RESULT REASON; with each program's negative control, control/jls/NAME: its run against
+# the next program's reference (its golden file or its JDK row), which must fail
+jls_dir() { echo "${JVMI_JLS:-$root/.tmp/repr-jvm/corpora/java-jls}"; }
+# jls_main DIR NAME: the program's main class, NAME or, compiled in its Java check's package (bin/repr-jvm's jls_src), PKG.NAME
+jls_main() {
+  local f
+  [ ! -f "$1/$2.class" ] || { echo "$2"; return 0; }
+  f=$(cd "$1" && find . -mindepth 2 -maxdepth 2 -name "$2.class" | LC_ALL=C sort | head -1)
+  if [ -n "$f" ]; then f=${f#./}; echo "${f%%/*}.$2"; else echo "$2"; fi
+}
+# jls_refs NAMES... : for each program without a golden file its JDK row's first run as java.check plan writes it (a run line:
+# run 0 EXIT OUT OUT-LEN DET OUT-MASKED DET-MASKED MAIN), into the map jls_ref (NAME -> the line); a row that records no stdout
+# (neither :det nor :det-masked) left out
+declare -A jls_ref=()
+jls_refs() {
+  local n id pw ids l
+  jls_ref=()
+  pw=$work/jls-plan; rm -rf "$pw"; mkdir -p "$pw"; ids=$pw/ids.txt; : > "$ids"
+  declare -A idn=()
+  for n in "$@"; do
+    [ ! -f "$root/test/java/jls/$n.out" ] || continue
+    id=$(grep -F ":test \"test/java/jls/$n.java\"" "$root/test/java/ref-jdk26.edn" | sed -n 's/^ *{:id "\(t[0-9]*\)" .*/\1/p' | head -1) || id=
+    [ -z "$id" ] || { echo "$id" >> "$ids"; idn[$id]=$n; }
+  done
+  [ -s "$ids" ] || return 0
+  arbace_tool -p "$root/test" -m java.check plan "$root/test/java/ref-jdk26.edn" "$pw" --list "$ids" > /dev/null
+  for id in "${!idn[@]}"; do
+    l=$(awk -F'\t' '$1 == "run" && $2 == 0' "$pw/run/$id/plan.tsv" 2>/dev/null) || l=
+    [ -n "$l" ] || continue
+    case $(printf '%s' "$l" | cut -f6,8) in *1*) jls_ref[${idn[$id]}]=$l ;; esac
+  done
+}
+# jls_judge ST OUT ERR NAME: the run judged against program NAME's reference (its golden file, else its JDK row), nothing when it
+# passes; "error no reference ..." when NAME has neither
+jls_judge() {
+  local st=$1 o=$2 e=$3 n=$4 dir=$root/test/java/jls
+  local -a x
+  if [ -f "$dir/$n.out" ]; then judge_golden "$st" "$o" "$e" "$dir/$n.out"
+  elif [ -n "${jls_ref[$n]:-}" ]; then
+    IFS=$'\t' read -r -a x <<< "${jls_ref[$n]}"
+    # java-check's rule: an uncaught exception in another thread (97) is judged by the main thread's status and stdout
+    judge "$([ "$st" = 97 ] && echo 0 || echo "$st")" "$o" "$e"
+  else printf 'error\tno reference: no golden file test/java/jls/%s.out, no JDK row of test/java/ref-jdk26.edn with its stdout (a status alone is no verdict)\n' "$n"; fi
+}
+check_jls() { # EXE WAY OUT
+  local exe=$1 wy=$2 out=$3 jd n w tmp st res next cres i
+  local -a names wcmd
+  jd=$(jls_dir); [ -d "$jd" ] || fail "no java-jls corpus at $jd (bin/repr-jvm corpus make java-jls, or JVMI_JLS)"
+  if [ -n "${JVMI_JLS_ONLY:-}" ]; then mapfile -t names < "$JVMI_JLS_ONLY"; else mapfile -t names < <(ls "$jd" | LC_ALL=C sort); fi
+  [ ${#names[@]} -gt 0 ] || fail "the java-jls corpus at $jd${JVMI_JLS_ONLY:+ (JVMI_JLS_ONLY $JVMI_JLS_ONLY)} holds no program (bin/repr-jvm corpus make java-jls)"
+  # the references of all the corpus's programs (a control's subject's next program may lie outside JVMI_JLS_ONLY's)
+  local -a all; mapfile -t all < <(ls "$jd" | LC_ALL=C sort)
+  jls_refs "${all[@]}"
+  : > "$out"
+  for i in "${!names[@]}"; do
+    n=${names[$i]} w=$work/w/jls-$n tmp=$work/tmp/jls-$n
+    wcmd=("$exe" -m arbace.jvm.run); [ "$wy" != b2j ] || wcmd=(env B2J_EXE="$exe" "${JVMI_B2J:-$root/bin/b2j}" run)
+    rm -rf "$w" "$tmp"; mkdir -p "$w" "$tmp"
+    st=0; (cd "$w" && export TMPDIR="$tmp" ARBACE_PATH="$root:$jd/$n" && limited "$((120 * tmo_scale))" "${wcmd[@]}" -cp "$([ "$wy" = aot ] && echo "$work/aot/empty" || echo "$jd/$n")" \
+             -Djava.io.tmpdir="$tmp" "$(jls_main "$jd/$n" "$n")" < /dev/null > "$w.out" 2> "$w.err") || st=$?
+    if [ "$wy" = b2j ] && grep -q '^b2j: refused ' "$w.err"; then
+      res="refused	$(grep -m1 '^b2j: refused ' "$w.err" | sed 's/^b2j: refused //' | tr '\t' ' ' | cut -c1-400)"
+    elif [ "$st" = 126 ] && grep -q '^jvmi: load-failed: ' "$w.err"; then
+      res="load-failed	$(grep -m1 '^jvmi: load-failed: ' "$w.err" | sed 's/^jvmi: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
+    else
+      sed -i 's/^jvmi: uncaught: /java-check: uncaught: /' "$w.err"
+      res=$(jls_judge "$st" "$w.out" "$w.err" "$n")
+    fi
+    printf 'jls/%s\tjls\t%s\n' "$n" "${res:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$root|.|g" | tr -d '\r' | head -1 >> "$out"
+    # the control: this program's run against the next program's reference (golden file or JDK row), which must fail
+    next=$(j=-1; for k in "${!all[@]}"; do [ "${all[$k]}" = "$n" ] && j=$k; done
+           for k in "${all[@]:$((j + 1))}" "${all[@]:0:$((j + 1))}"; do
+             [ "$k" != "$n" ] || continue
+             { [ -f "$root/test/java/jls/$k.out" ] || [ -n "${jls_ref[$k]:-}" ]; } && { echo "$k"; break; }; done; :)
+    if [ -n "$next" ] && { [ -f "$root/test/java/jls/$n.out" ] || [ -n "${jls_ref[$n]:-}" ]; }; then
+      case $res in refused*|load-failed*|timeout*) cres=$res ;; *) cres=$(jls_judge "$st" "$w.out" "$w.err" "$next") ;; esac
+      printf 'control/jls/%s\tjls\t%s\n' "$n" "${cres:-pass	}" | sed -e "s|$w|W|g" -e "s|$tmp|TMP|g" -e "s|$root|.|g" | tr -d '\r' | head -1 >> "$out"
+    fi
+    rm -rf "$w" "$tmp" "$w.out" "$w.err"
+  done
+}
+
+check() {
+  local corpora list="" jobs=6 record="" save="" c res
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --corpus) corpora=$2; shift 2 ;; --list) list=$2; shift 2 ;; --jobs) jobs=$2; shift 2 ;;
+      --record) record=--record; shift ;; --save) save=$2; shift 2 ;; --way) way=$2; shift 2 ;; *) fail "check: $1?" ;;
+    esac
+  done
+  case $way in classfiles) corpora=${corpora-bytecode,format,java,frozen,b2j} ;; b2j) corpora=${corpora-bytecode,format,java,jls,frozen} ;;
+    *) fail "check: no way $way (classfiles, b2j)" ;; esac
+  # queue 651: what is named is checked before any run: --corpus names corpora of the way (an empty --corpus is none: it fails),
+  # --list a file naming a test, and only with the java corpus (the only one it selects)
+  [ -n "${corpora//,/}" ] || fail "check: --corpus names no corpus"
+  for c in ${corpora//,/ }; do
+    case $way:$c in classfiles:bytecode|classfiles:format|classfiles:java|classfiles:frozen|classfiles:b2j) ;;
+      b2j:bytecode|b2j:format|b2j:java|b2j:jls|b2j:frozen) ;;
+      *) fail "check: no corpus $c of the way $way" ;; esac
+  done
+  if [ -n "$list" ]; then
+    need_list "check --list" "$list"
+    case ,$corpora, in *,java,*) ;; *) fail "check: --list selects the java corpus's tests, and --corpus $corpora has no java" ;; esac
+  fi
+  # b2j's runs (JV8) apart from the class files': WORK/b2j
+  [ "$way" = classfiles ] || work=$work/$way
+  mkdir -p "$work"; res=$work/results.tsv; : > "$res"
+  local exe refs=(); exe=$(run_exe)
+  echo "== jvmi check: $corpora on $exe, way $way" >&2
+  for c in ${corpora//,/ }; do
+    case $c in
+      bytecode|format)
+        [ -n "$(ls -A test/bytecode/classes 2>/dev/null)" ] || "$root/bin/repr-jvm" corpus make bytecode-check
+        cases_script=test/jvm/eval_cases.ae; [ "$way" = classfiles ] || cases_script=test/jvm/eval_b2j_cases.ae
+        if [ "$c" = format ]; then
+          rm -rf "$work/format"; arbace_tool test/jvm/eval_format.ae "$work/format" > /dev/null
+          if [ "$way" = classfiles ]; then cases_part "$exe" "$res" format/ format "$work/format"
+          else format_refs "$exe" "$work/format" "$work/format-ref.tsv"; refs+=(--ref "$work/format-ref.tsv")
+            # in parts of 20 (each lifted definition stays in the interpreter: one process for all runs out of memory)
+            rm -f "$work"/format-part.*; split -l 20 "$work/format-ids.txt" "$work/format-part."
+            for f in "$work"/format-part.*; do cases_part "$exe" "$res" "format/$(basename "$f")" format "$work/format" "$f"; done; fi
+        else
+          for x in hello t2 plain49 jsr; do cases_part "$exe" "$res" "bytecode/program/$x" bytecode-program "$x"; done
+          cases_part "$exe" "$res" bytecode/verifier/ bytecode-verifier
+          if [ "$way" = classfiles ]; then cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants
+          else mutant_refs "$exe" "$work/mutant-refs.tsv"; cases_part "$exe" "$res" bytecode/mutant/ bytecode-mutants "$work/mutant-refs.tsv"
+               mutant_timeouts "$exe" "$work/mutant-refs.tsv" "$res"; fi
+        fi ;;
+      java) check_java "$list" "$jobs" "$work/java.tsv"; cat "$work/java.tsv" >> "$res" ;;
+      jls) [ "$way" = b2j ] || fail "the corpus jls is b2j's (its class files' run is its reference)"
+           check_jls "$exe" b2j "$work/jls.tsv"; cat "$work/jls.tsv" >> "$res"
+           check_jls "$exe" classfiles "$work/jls-ref.tsv"; refs+=(--ref "$work/jls-ref.tsv") ;;
+      frozen) check_frozen "$exe" "$res" ;;
+      # b2j's fixtures (JV8's, test/jvm/fixtures/b2j/): assembled, run by the loader, judged by what the JVMS states
+      b2j) [ "$way" = classfiles ] || fail "the corpus b2j is the class files' way's (the loader runs JV8's fixtures)"
+           rm -rf "$work/b2j"; arbace_tool test/jvm/fixtures_b2j.ae make "$work/b2j" > /dev/null
+           (export ARBACE_PATH=$root JVMI_EXE=$exe; cd "$root" && "$exe" test/jvm/eval_fixtures_b2j.ae "$work/b2j") >> "$res" ;;
+      *) fail "no corpus $c" ;;
+    esac
+  done
+  [ -z "$save" ] || { mkdir -p "$save"; cp "$res" "$save/results.tsv"; [ ${#refs[@]} = 0 ] || cp "$work"/*-ref.tsv "$save/"; }
+  if [ "$way" = classfiles ]; then arbace_tool test/jvm/eval.ae $record --corpora "$corpora" "$res"
+  else arbace_tool test/jvm/eval_b2j.ae $record --corpora "$corpora" ${refs[@]+"${refs[@]}"} ${JVMI_SHARE:+--share "$JVMI_SHARE"} "$res"; fi
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# aot-b2j (JV8, doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, "As built: JV8's heavy part"): b2j's AOT route, heavy, the main host's
+# (under bin/heavy-lock). The cases' classes lifted by bin/b2j lift into Java forms (a directory's classes together, each knowing
+# the others), translated by j2g as programs with the build's compiled namespaces (bin/java-check's compiled level's way:
+# bin/lib/program.bash's program_base, program_j2g, program_build_go), each main run on its program and judged by the eval
+# level's judges (run_java's and check_jls'), against the eval verdicts and the record test/jvm/check-aot-b2j.edn by
+# test/jvm/eval_aot.ae --route b2j (classes test/jvm/divergences-aot.edn then divergences-b2j.edn, controls
+# test/jvm/controls-aot-b2j.edn).
+#
+#   bin/jvmi aot-b2j [--plan] [--list FILE] [--jobs N] [--record]
+#   bin/jvmi aot-b2j --judge [--record] [--partial] [--corpora C,...] [--ref JLS-REF] [--records FILE] RESULTS...
+#
+# What main runs (at the batch's build):
+#   JVMI_EXE=EXE JDK=JDK26U JVMI_JLS=.tmp/repr-jvm/corpora/java-jls bin/jvmi aot-b2j --plan     (the cases and shards; seconds)
+#   JVMI_EXE=EXE JDK=JDK26U JVMI_JLS=... bin/jvmi aot-b2j [--jobs 4] --record                   (takes bin/heavy-lock itself)
+# --record writes the java and jls corpora whole (no --list) into test/jvm/check-aot-b2j.edn and drops the row's :until for it
+# (test/jvm/row/cells.edn: the source reads the record from then on); --list FILE: the java corpus's ids of FILE, judged on what ran
+# (--partial); --judge: the judgment alone of saved results (WORK/aot/results.tsv, with --ref WORK/aot/jls-ref.tsv).
+#
+# Each case's row, ID CORPUS RESULT REASON, its route's stage the reason's prefix when the route fails before the run:
+#   refused  "b2j: KIND CLASS[.METHOD]: WHY"   b2j refused a class of the case (bin/b2j lift's "b2j: refused" line, status 3), or
+#            "b2j: the lift failed ..."         the lift's own failure
+#   unbuilt  "j2g: analysis failure CLASS: ..."  j2g's analysis alone (--analyze-only, before the translation) failed a class of
+#                                               the case (its package, java's tNNNNN, or its top-level class, jls'), taken out
+#            "j2g: ..."                         j2g's refusal, the case whose package (java: tNNNNN) or classes (jls) it names, taken
+#                                               out and the shard translated again (up to 8 rounds); "j2g: died: ...": j2g died
+#                                               with no report, its message naming the case's class
+# The lift's files (bin/b2j lift -o): one a top-level class, its nest's member classes nested in it, a named package's with its
+# in-ns first (doc/jvm/B2J.md, "The forms on disk").
+#            "go: does not compile: ..."        the Go of the case's classes (j2g's file stems J_PKG_CLASS) does not compile
+#                                               (go build -gcflags=-e over j2g's packages), taken out and built again
+#   error    "the shard's program did not build ..."   a failure no case is blamed for: the shard's cases
+#   and the run's own (pass, differ, fail, load-failed, timeout, unbuilt "javac on Arbace: ...", error), as check runs them.
+#
+# What it needs:
+# - the executable at the checkout's key (JVMI_EXE, else the gate's build at the checkout's key): bin/b2j lift's host and j2g's;
+#   the compiled namespaces of the checkout's runtime (program_base: ARBACE_PROGRAM_BASE, target/arbace-go, the gate's cache, stage
+#   0's target/seed; JAVA_CHECK_AOT overrides; never a --build: none found is a refusal, the coordinator's build); jdk26u at the
+#   platform's pin (JDK: the tests' test.src); the java corpus made (bin/jvmi make java, .tmp/jvmi/corpora or JVMI_CORPORA); java-jls
+#   (bin/repr-jvm corpus make java-jls, or JVMI_JLS).
+# - memory: one shard at a time under bin/heavy-lock, HEAVY_MEM_GIB by default J2G_GOMEMLIMIT's GiB plus 5 (41 at 36GiB, the batch's
+#   setting since queue 657: j2g GC-bound at 20GiB, 1,353 s against 376 s at 36GiB, peaking near 37 GiB), else 41 (j2g's 36GiB default since j2g-mem36-1210): a j2g --program run over up to JVMI_AOT_SHARD
+#   cases (default 100) and its go build, as java-check's compiled level's shards (up to 20 GiB a j2g run of 500 tests; its gate
+#   steps declare 50-58 GiB for the whole level); the runs after it 4 jobs of ARBACE_MEM_GIB (3 GiB each).
+# - time, by java-check's compiled shards: some 10-20 minutes a shard (lift a minute, j2g, repr/go's print and go build the rest)
+#   and the runs a few minutes: 5 shards, about 1-2 hours.
+# Per corpus: java (test/java/essential.txt's 428, or --list FILE's ids: 4.3 shards) and jls (its programs, in shards of their own after java's), each
+#   main run on its program. The program's classes beside the cases': arbace.jvm.b2j.Rt (arbace/jvm/b2j/rt.ae's defclass, the lifted
+#   forms' run-time support) in each shard. Not by this route: bytecode-check's programs and mutants and the format corpus (their
+#   entries are static methods, not mains: the eval level calls them in-process, test/jvm/eval_b2j_cases.ae) and the frozen jar
+#   (namespaces loaded into a running executable, JVS21 (a): its AOT is the decompiler route's, JV7, and JV9's).
+#
+# aot_cases: the cases (WORK/aot/cases.tsv: ID KIND CLASSDIR), the shards (WORK/aot/sK/cases.tsv) and every command a shard runs,
+# printed; with --plan nothing more (no lift, no j2g, no build)
+aot_cases() { # LIST OUT: the java corpus's ids (LIST's, else test/java/essential.txt's) and java-jls's programs
+  local list=$1 out=$2 id jd n
+  : > "$out"
+  need_list "aot-b2j --list" "${list:-$root/test/java/essential.txt}"
+  java_ids "${list:-$root/test/java/essential.txt}" | while read -r id; do printf '%s\tjava\t%s\n' "$id" "$corp/java/$id"; done >> "$out"
+  # the corpus jls is judged by name (eval_aot.ae --corpora java,jls): absent or empty, it fails here (queue 651), not left
+  jd=$(jls_dir)
+  [ -d "$jd" ] && [ -n "$(ls -A "$jd")" ] || fail "aot-b2j: no java-jls corpus at $jd (bin/repr-jvm corpus make java-jls, or JVMI_JLS)"
+  for n in $(ls "$jd" | LC_ALL=C sort); do printf 'jls/%s\tjls\t%s\n' "$n" "$jd/$n"; done >> "$out"
+}
+
+# aot_rt_form OUT: arbace.jvm.b2j.Rt's defclass (arbace/jvm/b2j/rt.ae's, its text up to the Loader's) as a forms file of the program
+aot_rt_form() {
+  mkdir -p "$(dirname "$1")"
+  { printf ';; arbace.jvm.b2j.Rt, from arbace/jvm/b2j/rt.ae (bin/jvmi aot-b2j: the lifted forms'"'"' run-time support, a class of the program)\n\n'
+    printf '(in-ns '"'"'arbace.jvm.b2j)\n\n'
+    awk '/^\(defclass \^:public \^:final arbace\.jvm\.b2j\.Rt$/ { f = 1 } /^;; b2j.s class loader/ { f = 0 } f' "$root/arbace/jvm/b2j/rt.ae"; } > "$1"
+  grep -q '^(defclass .*arbace\.jvm\.b2j\.Rt$' "$1" || fail "aot-b2j: no Rt defclass in arbace/jvm/b2j/rt.ae"
+}
+
+# aot_take_out S ID RESULT REASON: the case's forms out of the shard's (its manifest S/lift/KEY.files), its row into S/refused.tsv
+aot_take_out() {
+  local s=$1 id=$2 key=${2//\//_} f
+  printf '%s\t%s\t%s\n' "$id" "$3" "$(printf '%s' "$4" | tr '\t\n' '  ' | cut -c1-300)" >> "$s/refused.tsv"
+  [ -f "$s/lift/$key.files" ] || return 0
+  while read -r f; do rm -f -- "$s/forms/$f"; done < "$s/lift/$key.files"
+}
+
+# aot_owner S CLASS: the case of shard S that lifted class CLASS (internal or binary name): a java case by its package (tNNNNN, the
+# class's first part), a jls program by its top-level class (the part before the first $, in its Java check's package tNNNNN or,
+# for a program with no id, the unnamed one), one of the program's own files (S/lift/KEY.files); none (Rt, a world class) prints nothing
+aot_owner() {
+  local s=$1 c=${2//./\/} id kind cd key
+  while IFS=$'\t' read -r id kind cd; do
+    key=${id//\//_}
+    [ -f "$s/lift/$key.files" ] || continue
+    if [ "$kind" = java ]; then [ "${c%%/*}" = "$id" ] && [ "$c" != "$id" ] && { echo "$id"; return; }
+    else grep -qxF "${c%%\$*}.ae" "$s/lift/$key.files" && { echo "$id"; return; }; fi
+  done < "$s/cases.tsv"
+}
+
+# aot_analysis_blame S REPORT: the cases whose classes j2g's analysis failed (REPORT's :analysis-failures, [class message] pairs),
+# each taken out before the translation with its first failure ("j2g: analysis failure CLASS: MESSAGE"); prints how many
+aot_analysis_blame() {
+  local s=$1 rep=$2 n=0 c msg id
+  sed -n '/:analysis-failures/,$p' "$rep" | grep -oE '\["([^"\\]|\\.)*" "([^"\\]|\\.)*"\]' |
+    sed -E 's/^\["(([^"\\]|\\.)*)" "(.*)"\]$/\1\t\3/' > "$s/analysis.tsv" || :
+  while IFS=$'\t' read -r c msg; do
+    id=$(aot_owner "$s" "$c")
+    [ -n "$id" ] || continue
+    grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+    aot_take_out "$s" "$id" unbuilt "j2g: analysis failure $c: $msg"; n=$((n + 1))
+  done < "$s/analysis.tsv"
+  echo "$n"
+}
+
+# aot_death_blame S LOG: j2g died with no report (an exception, LOG's line after "Execution error"): the case whose class the
+# message names (a java case's package first, else a jls program's top-level class) taken out ("j2g: died: MESSAGE"); prints how many
+aot_death_blame() {
+  local s=$1 log=$2 msg c id
+  msg=$(grep -A1 -m1 '^Execution error' "$log" | tail -n 1 | tr '\t' ' ' | cut -c1-240)
+  [ -n "$msg" ] || { echo 0; return; }
+  for c in $(printf '%s\n' "$msg" | grep -oE '[A-Za-z_][A-Za-z0-9_$]*([./][A-Za-z_][A-Za-z0-9_$]*)+|[A-Z][A-Za-z0-9_$]*'); do
+    id=$(aot_owner "$s" "$c")
+    [ -n "$id" ] || continue
+    grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+    aot_take_out "$s" "$id" unbuilt "j2g: died: $msg"; echo 1; return
+  done
+  echo 0
+}
+
+# aot_report_errors REPORT: j2g's report.edn's :analysis-failures and :errors, each to the next top-level key. Until 2026-12-11
+# the blame read from :errors to the end, where j2g's informative :race-candidates follow (J2G-SPEC V7: listed, not refused):
+# eight java cases of the first whole record taken out as "j2g:   \"tNNNNN/C\" [\"static f ... written in ...\"]"
+aot_report_errors() {
+  awk '/^[{ ]:[a-z-]+ /{ on = ($0 ~ /^[{ ]:(analysis-failures|errors) /) } on' "$1"
+}
+
+# aot_goerrors S LOG: the cases whose classes' Go files (j2g's stems J_PKG_CLASS, java.check's go-stem) or Go names (J_..._J) LOG's
+# errors name, each taken out with its first error ("go: does not compile: STEM: MSG"); prints how many
+aot_goerrors() {
+  local s=$1 log=$2 id key n=0 f st msg
+  : > "$s/stems.tsv"
+  while IFS=$'\t' read -r id _ _; do
+    key=${id//\//_}
+    [ -f "$s/lift/$key.files" ] || continue
+    grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+    sed -e 's/\.ae$//' -e 's|[/$]|_|g' -e 's/^/J_/' "$s/lift/$key.files" | while read -r st; do printf '%s\t%s\n' "$st" "$id"; done >> "$s/stems.tsv"
+  done < "$s/cases.tsv"
+  awk -F'\t' 'NR == FNR { owner[$1] = $2; next }
+    match($0, /^[^ :]+\.(go|ae):[0-9]+(:[0-9]+)?: /) {
+      path = substr($0, 1, RLENGTH); msg = substr($0, RLENGTH + 1); sub(/:[0-9]+(:[0-9]+)?: $/, "", path)
+      n = split(path, p, "/"); stem = p[n]; sub(/(_j2g)?\.(go|ae)$/, "", stem)
+      who = owner[stem]
+      if (who == "") { s = msg; while (match(s, /J_[A-Za-z0-9_]+_J/)) { t = substr(s, RSTART, RLENGTH - 2); while (!(t in owner) && sub(/_[^_]*$/, "", t) && t != "J") ; if (t in owner) { who = owner[t]; break } s = substr(s, RSTART + RLENGTH) } }
+      if (who != "" && !(who in seen)) { seen[who] = 1; print who "\t" stem ": " msg } }' "$s/stems.tsv" "$log" > "$s/goblame.tsv"
+  while IFS=$'\t' read -r id msg; do aot_take_out "$s" "$id" unbuilt "go: does not compile: $msg"; n=$((n + 1)); done < "$s/goblame.tsv"
+  echo "$n"
+}
+
+# aot-b2j's heavy-lock declaration: HEAVY_MEM_GIB when set, else J2G_GOMEMLIMIT's GiB (NGiB or NMiB) plus 5, else 41 (j2g at 36GiB, its default since j2g-mem36-1210: a declaration less 5)
+aot_b2j_mem() {
+  if [ -n "${HEAVY_MEM_GIB:-}" ]; then echo "$HEAVY_MEM_GIB"; return; fi
+  awk -v d="${J2G_GOMEMLIMIT:-}" 'BEGIN { v = d; u = d; sub(/[A-Za-z]+$/, "", v); sub(/^[0-9.]+/, "", u)
+    g = (u == "GiB") ? v : (u == "MiB") ? v / 1024 : -1
+    if (d == "" || g <= 0) print 41; else print int(g + 0.999) + 5 }'
+}
+
+aot_b2j() {
+  local plan="" list="" jobs=4 record="" judge="" killed="" a=$work/aot k s nsh size=${JVMI_AOT_SHARD:-100} exe b2jc round st n arch
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --judge) judge=1; shift; break ;;
+      --plan) plan=1; shift ;; --list) list=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;; --jobs) jobs=$2; shift 2 ;;
+      --record) record=--record; shift ;;
+      *) fail "aot-b2j: $1?" ;;
+    esac
+  done
+  if [ -n "$judge" ]; then arbace_tool test/jvm/eval_aot.ae --route b2j $record "$@"; return; fi
+  [ -z "$record" ] || [ -z "$list" ] || fail "aot-b2j: --record writes whole corpora (no --list)"
+  b2jc=${JVMI_B2J:-$root/bin/b2j}
+  arch=$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)
+  rm -rf "$a"; mkdir -p "$a"
+  aot_cases "$list" "$a/cases.tsv"
+  # the java cases' shards, then jls's: a jls program is compiled in its Java check's package, the package of its java twin
+  # (EnumsRecords t03208), whose classes one shard's program cannot hold twice
+  grep $'\tjava\t' "$a/cases.tsv" > "$a/cases-java.tsv" || :
+  grep $'\tjls\t' "$a/cases.tsv" > "$a/cases-jls.tsv" || :
+  [ ! -s "$a/cases-java.tsv" ] || split -l "$size" -d -a 2 "$a/cases-java.tsv" "$a/shard."
+  nsh=$(ls "$a"/shard.* 2>/dev/null | wc -l)
+  [ ! -s "$a/cases-jls.tsv" ] || split -l "$size" -d -a 2 --numeric-suffixes="$nsh" "$a/cases-jls.tsv" "$a/shard."
+  nsh=$(ls "$a"/shard.* | wc -l)
+  exe=$(run_exe 2>/dev/null) || exe="(none: JVMI_EXE or the gate's build at the checkout's key)"
+  echo "jvmi aot-b2j: $(grep -c $'\tjava\t' "$a/cases.tsv") java tests, $(grep -c $'\tjls\t' "$a/cases.tsv") jls programs, $nsh shards of at most $size"
+  echo "  executable (b2j's lift, j2g's host): $exe"
+  echo "  compiled namespaces: program_base's (ARBACE_PROGRAM_BASE=${ARBACE_PROGRAM_BASE:-unset}, target/arbace-go, the gate's cache, target/seed); JAVA_CHECK_AOT=${JAVA_CHECK_AOT:-unset}"
+  echo "  under: ${JVMI_AOT_HEAVY:-$root/bin/heavy-lock} (HEAVY_MEM_GIB $(aot_b2j_mem)), one shard at a time"
+  for k in $(seq 0 $((nsh - 1))); do
+    s=$a/s$k; mkdir -p "$s"; mv "$a/shard.$(printf %02d "$k")" "$s/cases.tsv"
+    echo "  shard $k ($s): $(wc -l < "$s/cases.tsv") cases, $(cut -f1 "$s/cases.tsv" | head -1) .. $(cut -f1 "$s/cases.tsv" | tail -1)"
+  done
+  echo "  each shard S:"
+  echo "    1. lift: B2J_EXE=EXE $b2jc lift -o S/lift/ID CLASSDIR   (each case, its classes together; status 3, a refusal: refused \"b2j: ...\")"
+  echo "       into S/forms (a class another case of the shard has: an error), with arbace.jvm.b2j.Rt's defclass (arbace/jvm/b2j/rt.ae)"
+  echo "    2a. analysis: bin/j2g --program --analyze-only --input S/forms --out S/analysis   (a case whose class it fails: unbuilt \"j2g: analysis failure ...\")"
+  echo "    2. j2g:  bin/j2g --program --split on --input S/forms --input AOT --out S/out   (program_j2g; j2g's refusals unbuilt \"j2g: ...\", its death blamed on the case its message names, up to 8 rounds)"
+  echo "    3. go:   bin/build-go --line-file --arch $arch --work S/work -o S/prog ... S/out/prog   (program_build_go; Go errors blamed by stem: unbuilt \"go: ...\")"
+  echo "    4. run:  each main on S/prog (-m arbace.jvm.run -cp EMPTY MAIN: the program's compiled classes, never a class file), judged as check --way b2j judges"
+  echo "  5. judge: test/jvm/eval_aot.ae --route b2j ${record:+--record }${list:+--partial }--corpora java,jls --ref WORK/aot/jls-ref.tsv WORK/aot/results.tsv (test/jvm/check-aot-b2j.edn)"
+  [ -z "$plan" ] || return 0
+  [ "$exe" != "${exe#(none}" ] && fail "aot-b2j: no executable"
+  [ -n "${ARBACE_HEAVY_HELD:-}" ] || [ -n "${JVMI_AOT_HEAVY_HELD:-}" ] ||
+    exec env JVMI_AOT_HEAVY_HELD=1 HEAVY_MEM_GIB=$(aot_b2j_mem) ${JVMI_AOT_HEAVY:-$root/bin/heavy-lock} \
+      "$0" aot-b2j ${list:+--list "$list"} --jobs "$jobs" $record
+  # the lock's own mark (bin/heavy-lock exports it in the held slot's job, its cgroup): a run that set it before heavy-lock was
+  # let through unlocked (heavy-lock execs a command whose ARBACE_HEAVY_HELD is set as is), its j2g in no lock cgroup (2026-12-10)
+  [ -n "${ARBACE_HEAVY_HELD:-}" ] || fail "aot-b2j: not under the heavy lock (ARBACE_HEAVY_HELD unset after bin/heavy-lock)"
+  . "$root/bin/lib/program.bash"
+  local aot base_exe base_aot goroot overlay
+  if [ -n "${JAVA_CHECK_AOT:-}" ]; then aot=$JAVA_CHECK_AOT
+  else
+    dir=$root/target/arbace-go programs=$dir/programs; mkdir -p "$programs"; discard=$TMPDIR/arbace-go.discard
+    since() { echo "$(( $(date +%s) - $1 )) s"; }
+    build() { fail "aot-b2j: no compiled namespaces of the checkout's runtime (a --build is the coordinator's)"; }
+    program_base >&2 || fail "aot-b2j: no base"
+    aot=$base_aot
+  fi
+  goroot=$(. "$root/bin/lib/seed-go.bash" && seed_go_goroot)
+  overlay=$(program_overlay) || fail "aot-b2j: no overlay (bin/jrt overlay)"
+  plan_java "$list"
+  : > "$a/results.tsv"
+  for k in $(seq 0 $((nsh - 1))); do
+    s=$a/s$k; rm -rf "$s/forms" "$s/lift"; mkdir -p "$s/forms" "$s/lift"; : > "$s/refused.tsv"
+    # its file B2jRt.ae: a class of package arbace.* is the runtime's to j2g (arbace/lang, never the program's arbace/jp), whose Go
+    # files are named by their forms file alone: Rt.ae's Rt.go beside the runtime's RT.go is a case-insensitive collision go build
+    # refuses (the batch's proofs, 2026-12-10)
+    aot_rt_form "$s/forms/arbace/jvm/b2j/B2jRt.ae"
+    local id kind cd key why f clash
+    # 1. the lift, a case at a time; a refusal, a failure or a class another case has the case's row
+    while IFS=$'\t' read -r id kind cd; do
+      key=${id//\//_}
+      # a java case javac on Arbace did not compile (or not made): no class to lift, its run gives the eval's own row
+      [ -n "$(find "$cd" -name '*.class' -print -quit 2>/dev/null)" ] || continue
+      st=0; B2J_EXE=$exe "$b2jc" lift -o "$s/lift/$key" "$cd" > "$s/lift/$key.log" 2>&1 || st=$?
+      if [ "$st" != 0 ]; then
+        why=$(grep -m1 '^b2j: refused ' "$s/lift/$key.log" | sed 's/^b2j: refused /b2j: /')
+        [ -n "$why" ] || why="b2j: the lift failed (status $st): $(grep -m1 -E 'rror|Exception|panic' "$s/lift/$key.log" | tr '\t' ' ' | cut -c1-200)"
+        aot_take_out "$s" "$id" refused "$why"; continue
+      fi
+      (cd "$s/lift/$key" && find . -name '*.ae' | sed 's|^\./||' | LC_ALL=C sort) > "$s/lift/$key.files"
+      clash=$(while read -r f; do [ ! -e "$s/forms/$f" ] || { echo "$f"; break; }; done < "$s/lift/$key.files")
+      if [ -n "$clash" ]; then rm -f "$s/lift/$key.files"; aot_take_out "$s" "$id" error "a class of the shard's program twice: $clash"; continue; fi
+      cp -r "$s/lift/$key/." "$s/forms/"
+    done < "$s/cases.tsv"
+    # 2a. j2g's analysis alone (--analyze-only over the shard's forms and the world, without the compiled namespaces, which no
+    # lifted class names: about a minute): a case one of whose classes it fails taken out before the translation, whose reach
+    # could stop on it (a root of the program that is not declared: j2g dies, no report)
+    rm -rf "$s/analysis"
+    (cd "$root" && J2G_GO_EXE=$exe REPR_GO_EXE=$exe J2G_GOMEMLIMIT=${J2G_GOMEMLIMIT:-36GiB} bin/j2g --program --analyze-only \
+       --input "$s/forms" --out "$s/analysis") > "$s/analysis.log" 2>&1 || :
+    if [ -f "$s/analysis/report.edn" ]; then n=$(aot_analysis_blame "$s" "$s/analysis/report.edn"); echo "  shard $k: $n cases j2g's analysis refused"
+    else echo "jvmi aot-b2j: shard $k: j2g's analysis alone died ($s/analysis.log): the translation's rounds blame" >&2; fi
+    # 2-3. j2g and go, a case refused taken out and the rest again
+    rm -f "$s/prog"; killed=""
+    for round in 1 2 3 4 5 6 7 8; do
+      rm -rf "$s/out" "$s/work" "$s/prog"
+      # --split on: the program's own classes in arbace/jp, never in arbace/lang, where a small shard's (under j2g's split threshold)
+      # Go files are named by their forms file alone: arbace.jvm.b2j.Rt's Rt.go beside the runtime's RT.go, a case-insensitive
+      # collision go build refuses (the batch's second proof, 2026-12-10)
+      st=0; program_j2g "$exe" "$s/j2g$round.log" "$s/out" --split on --input "$s/forms" --input "$aot" || st=$?
+      if [ ! -f "$s/out/report.edn" ]; then
+        # killed (the host's OOM killer, status 137: the host's memory, not the case's), once again as it was
+        if [ "$st" = 137 ] && [ -z "${killed:-}" ]; then killed=1; echo "jvmi aot-b2j: shard $k: j2g killed ($s/j2g$round.log), once again" >&2; continue; fi
+        n=$(aot_death_blame "$s" "$s/j2g$round.log")
+        [ "$n" = 0 ] || continue
+        echo "jvmi aot-b2j: shard $k: j2g died, no case to blame ($s/j2g$round.log)" >&2; break
+      fi
+      # j2g's refusals: each case whose package (java: tNNNNN) or classes (jls: their top-level names) the failure names
+      n=0
+      while IFS=$'\t' read -r id kind cd; do
+        key=${id//\//_}
+        [ -f "$s/lift/$key.files" ] || continue
+        grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+        local pat
+        if [ "$kind" = java ]; then pat="\\b$id[./]"
+        else pat="\\b($(sed -e 's/\.ae$//' -e 's/\$.*//' -e 's|/|[./]|g' "$s/lift/$key.files" | LC_ALL=C sort -u | paste -sd'|'))([\$\"/. ]|\$)"; fi
+        if aot_report_errors "$s/out/report.edn" | grep -qE "$pat"; then
+          aot_take_out "$s" "$id" unbuilt "j2g: $(aot_report_errors "$s/out/report.edn" | grep -m1 -E "$pat")"
+          n=$((n + 1))
+        fi
+      done < "$s/cases.tsv"
+      [ "$n" = 0 ] || continue
+      [ "$st" = 0 ] || { echo "jvmi aot-b2j: shard $k: j2g's errors not attributed to a case ($s/j2g$round.log)" >&2; break; }
+      st=0; program_build_go "$exe" "$arch" "$s/work" "$s/prog" "$s/build$round.log" "$s/out/prog" || st=$?
+      [ "$st" = 0 ] && break
+      rm -f "$s/prog"
+      # every Go error of j2g's packages: the cases whose Go does not compile (java-check's compiled_shard's way)
+      (cd "$s/work/mod" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off GOEXPERIMENT= \
+         CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$goroot/bin/go" build -trimpath -buildvcs=false -overlay "$overlay" \
+         -gcflags=arbace/lang=-e -gcflags='arbace/jp...=-e' -o "$s/prog.x" arbace/cmd/arbace) > "$s/goerrs$round.log" 2>&1 || true
+      rm -f -- "$s/prog.x"
+      n=$(aot_goerrors "$s" "$s/goerrs$round.log")
+      [ "$n" != 0 ] || { echo "jvmi aot-b2j: shard $k: the build failed, no case to blame ($s/build$round.log)" >&2; break; }
+    done
+    {
+      cut -f1-3 "$s/refused.tsv" | awk -F'\t' '{ c = ($1 ~ /^jls\//) ? "jls" : "java"; print $1 "\t" c "\t" $2 "\t" $3 }'
+      if [ -x "$s/prog" ]; then
+        mkdir -p "$a/empty"; : > "$s/run.list"; : > "$s/jls.list"
+        cut -f1,2 "$s/cases.tsv" | while IFS=$'\t' read -r id kind; do
+          grep -q "^$id"$'\t' "$s/refused.tsv" && continue
+          if [ "$kind" = java ]; then echo "$id" >> "$s/run.list"; else echo "${id#jls/}" >> "$s/jls.list"; fi
+        done
+        [ ! -s "$s/run.list" ] || (rexe=$s/prog; aot_run_java "$s/run.list" "$jobs")
+        [ ! -s "$s/jls.list" ] || JVMI_JLS_ONLY=$s/jls.list check_jls "$s/prog" aot "$a/jls-$k.tsv"
+        cat "$a/jls-$k.tsv" 2>/dev/null || :
+      else
+        cut -f1,2 "$s/cases.tsv" | while IFS=$'\t' read -r id kind; do
+          grep -q "^$id"$'\t' "$s/refused.tsv" || printf '%s\t%s\terror\tthe shard'"'"'s program did not build (%s)\n' "$id" "$kind" "${s#"$root"/}"
+        done
+      fi
+    } >> "$a/results.tsv"
+    rm -rf "$s/out" "$s/work" "$s/prog"
+  done
+  sed -i "s|$root|.|g" "$a/results.tsv"
+  check_jls "$exe" classfiles "$a/jls-ref.tsv"
+  echo "jvmi aot-b2j: results in $a/results.tsv (the class files' jls rows $a/jls-ref.tsv)"
+  arbace_tool test/jvm/eval_aot.ae --route b2j $record ${list:+--partial} --corpora java,jls --ref "$a/jls-ref.tsv" "$a/results.tsv"
+}
+
+# aot_run_java LIST JOBS: the java tests of LIST run on the shard's program (rexe) as check_java runs them, the class path an
+# empty directory (aot_cp): the main class and every class of the test the program's compiled ones, none read from a class file
+aot_run_java() {
+  JVMI_REXE=$rexe aot_cp=$work/aot/empty check_java "$1" "$2" "$work/aot/java.part.tsv"
+  cat "$work/aot/java.part.tsv"
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# aot (JV7, doc/classes/CLASSFILE-CROP-SURVEY.md, "The AOT records' shape, proposed for JV7", "As built: JV7's light part
+# (write-ahead)"): the decompiler route's AOT level. Each case of the java corpus (its class files as make java keeps them) goes
+# through the route, a stage a step, each step's failure the case's row with its stage's prefix:
+#   0. input      JVMI_AOT_G=g (the default, DECISION 645-1 (a)): the case's sources compiled again as make java compiles them, with
+#                 -g before the test's options (the local variables' names, types and scopes for the decompiler, as JV6's -g:vars
+#                 variant of the platform, JVS12 (b)); the same code is held to the eval's class files all the same. none: the
+#                 eval's class files themselves (without their local variables, a slot's reuse and a generic local's type are
+#                 lost: of the VM's 20 cases 13 reached their forms so, 17 with -g)
+#   1. javad      bin/javad decompile CLASSES DEC (javad on Arbace; --standin: alliin on jdk26u's JVM, the harness's development
+#                 only, never recorded), with g the eval's class files its second input (JAVAD_EVAL_CLASSES, the user's ruling
+#                 J (a): a constant local the eval's code stores is no constant variable): refused "javad: ..." when the
+#                 decompiler fails or writes no source for a top-level class
+#   2. javac      the decompiled sources compiled again by javac on Arbace with the case's options (make java's: -nowarn
+#                 -XDsuppressNotes -implicit:none and the test's, without step 0's -g, as the eval's class files were compiled):
+#                 refused "javac: refused FILE: ERROR" when javac refuses them
+#   3. same code  each recompiled class file against the original by test/jvm/source.ae check (JV6's judge, javap -p -c's view of
+#                 repr/jvm's forms): refused "javac: not the same code CLASS: ..." when one is not (JVMI_AOT_SAME=gate, the
+#                 default, DECISION 645-1 (a); beside: listed in WORK/aot-dec/not-same.tsv and the route goes on)
+#   4. repr/java  the decompiled sources read into Java forms (bin/repr-java read --check, by default --no-javac: the native
+#                 reader, a file that meets what only javac answers read again by javac's tool; JVMI_AOT_READ=javac: javac's read):
+#                 refused "repr/java: ..." when the read fails; the native reader's declines kept by reason (stages.tsv)
+#   5. program    WORK/aot-dec/cases/ID/program: a bin/arbace-go --build-program directory (program.edn's :main-class, the first
+#                 main action's class; java/ the forms), for a case built alone (bin/arbace-go --build-program DIR)
+#   6. j2g, go    the routed cases put into shards of programs as java-check's compiled level does (JC2: java.check's shards, merge,
+#                 refusals and goerrors over WORK/aot-dec/run/ID/forms.dir), each shard translated by bin/j2g --program with the
+#                 build's compiled namespaces (bin/lib/program.bash's program_base, program_j2g) and built by bin/build-go
+#                 (program_build_go); a case j2g refuses, or whose Go does not compile, taken out and the shard translated again
+#                 (at most 8 rounds): unbuilt "j2g: ..." or "go: does not compile: ..."
+#   7. run        each case's main actions run on its shard's program as check runs them from the class files (run_java, the class
+#                 path an empty directory: every class of the case the program's compiled ones), judged by the eval level's judges
+# then test/jvm/eval_aot.ae judges the rows against the eval verdicts (test/jvm/check-eval.edn) and the record test/jvm/check-aot.edn,
+# every non-pass in a class of test/jvm/divergences-aot.edn or as eval, the negative controls failing (test/jvm/controls-aot.edn).
+#
+#   bin/jvmi aot [--plan] [--route-only] [--standin] [--only LIST] [--jobs N] [--record]
+#   bin/jvmi aot --judge [--record] [--partial] [--records FILE] RESULTS...
+#
+# --only LIST: the ids of LIST (an id first on a line, as test/java/essential.txt), judged on what ran (--partial); default
+# test/java/essential.txt's (the record's java corpus, check-eval.edn's). --route-only: steps 1-5 (light: a JVM or javad over a few
+# classes, javac, repr/java), their rows in WORK/aot-dec/route.tsv and stages.tsv, no j2g. --plan: the cases, the steps and the
+# commands, nothing run. The whole route is heavy (the shards' j2g runs and go builds): it takes bin/heavy-lock itself
+# (HEAVY_MEM_GIB 41) unless ARBACE_HEAVY_HELD, one shard at a time (JVMI_AOT_SHARD cases a shard, default 100); the runs N jobs
+# (default 4) of ARBACE_MEM_GIB. Needs: the java corpus made (bin/jvmi make java); javac's tool (REPR_JAVA_EXE); javad's program
+# (JAVAD_EXE, bin/javad build) or --standin; the own platform (ARBACE_GATE_EXES/platform-PIN20); the executable at the checkout's
+# key (JVMI_EXE, else the gate's build) and the checkout's compiled namespaces (program_base; JAVA_CHECK_AOT overrides). Work in
+# WORK/aot-dec. JVMI_AOT_READ_EXE: another host for step 4's read (development only, never recorded).
+aw=$work/aot-dec
+
+# aot_case ID: steps 1-2 and the same code's list for one case, in $aw/cases/ID: s12 (RESULT<tab>REASON: routed, refused, or the
+# eval's own row), figures (each step's wall seconds and peak KB), classes, same.list
+aot_case() {
+  local id=$1 p=$work/plan/run/$1 cls=$corp/java/$1 c=${aw:?}/cases/$1 k rel dst pre opts=() files=() srcs=() st=0 f t why d in g
+  g=${JVMI_AOT_G:-g}
+  rm -rf -- "${c:?}"; mkdir -p "$c"
+  aot_out() { printf '%s\t%s\n' "$1" "$2" | tr -d '\r' > "$c/s12"; }
+  if why=$(plan_bad "$p"); then aot_out error "$why"; return 0; fi
+  [ -f "$cls.key" ] || { aot_out error "not made (bin/jvmi make java)"; return 0; }
+  # javac on Arbace's refusal of the test's own sources: eval's row, as run_java gives it
+  [ ! -f "$cls.fail" ] || { aot_out unbuilt "javac on Arbace: $(cat "$cls.fail")"; return 0; }
+  (cd "$cls" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) > "$c/classes"
+  while IFS=$'\t' read -r k rel dst pre; do [ "$k" = javac ] && opts+=("$rel"); done < "$p/plan.tsv"
+  # 0. the decompiler's input (JVMI_AOT_G, DECISION 645-1 (a)): g, the default, the case's sources compiled again as make java
+  # compiles them with -g before the test's options (its local variables' names, types and scopes: the decompiler's input, as JV6's
+  # -g:vars variant of the platform, JVS12 (b); the same code is held to the eval's class files below); none, the eval's class files
+  in=$cls
+  if [ "$g" = g ]; then
+    d=$(awk -F'\t' '$1=="dir"{print $2}' "$p/plan.tsv")
+    [ "$(awk -F'\t' '$1=="root"{print $2}' "$p/plan.tsv")" = checkout ] && d=$root/$d || d=$jdktest/$d
+    mkdir -p "$c/src" "$c/cls-g"
+    while IFS=$'\t' read -r k rel dst pre; do
+      [ "$k" = file ] || continue
+      mkdir -p "$(dirname "$c/src/$dst")"; { printf '%s' "$pre"; cat "$(src_of "$d" "$rel")"; } > "$c/src/$dst"; srcs+=("$dst")
+    done < "$p/plan.tsv"
+    st=0; (cd "$c/src" && "$root/bin/repr-java" javac -nowarn -XDsuppressNotes -implicit:none -g -d "$c/cls-g" ${opts[@]+"${opts[@]}"} "${srcs[@]}") > "$c/javac-g.log" 2>&1 || st=$?
+    [ "$st" = 0 ] || { aot_out error "the -g variant not made: $(grep -m1 -E 'error|Exception' "$c/javac-g.log" | tr '\t' ' ' | cut -c1-300)"; return 0; }
+    cmp -s "$c/classes" <(cd "$c/cls-g" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) \
+      || { aot_out error "the -g variant's class files are not the case's"; return 0; }
+    in=$c/cls-g
+  fi
+  # 1. javad
+  # the eval's class files (compiled without -g) the decompiler's second input when its input is the -g variant (J (a), patch 0020)
+  st=0; JAVAD_EVAL_CLASSES=$([ "$in" = "$cls" ] || echo "$cls") "$root/bin/javad" decompile ${standin:+--standin} "$in" "$c/dec" "$c/decompile.log" || st=$?
+  echo "decompile $(timeof_s "$c/decompile.log") $(peak_kb "$c/decompile.log")" > "$c/figures"
+  if [ "$st" != 0 ]; then
+    aot_out refused "javad: the decompiler failed: $(grep -m1 -E 'Exception|Error|panic|rror' "$c/decompile.log" | sed 's/^Exception in thread "[^"]*" //' | tr '\t' ' ' | cut -c1-300)"
+    return 0
+  fi
+  # a top-level class is written into the file of its SourceFile's name (patch 0041: javac's file holding several top-level
+  # classes), so its own name's file may be absent: refused only when its package has no decompiled source; step 3 holds each
+  # class to the recompiled one with SourceFile equal ("javac wrote no ..." when none was compiled)
+  while read -r f; do
+    t=${f%%\$*}; t=${t%.class}.java
+    [ -f "$c/dec/$t" ] || compgen -G "$c/dec/$(dirname "$t")/*.java" > /dev/null \
+      || { aot_out refused "javad: wrote no source for ${f%.class}"; return 0; }
+  done < "$c/classes"
+  # 2. javac: the decompiled sources compiled again with the case's options, make java's alone, as the eval's class files were
+  # compiled (never the variant's -g: under -g javac's Gen stores a constant local and closes a variable's range, which resolves
+  # its pending jumps, so a -g recompile is not the same code as the eval's class files the same code is held to; the census of
+  # 2026-12-11, cause F: t03214, t05572, t06207, t06261)
+  mapfile -t files < <(cd "$c/dec" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort)
+  mkdir -p "$c/rc"; st=0
+  (cd "$c/dec" && /usr/bin/time -v "$root/bin/repr-java" javac -nowarn -XDsuppressNotes -implicit:none -d "$c/rc" ${opts[@]+"${opts[@]}"} "${files[@]}") > "$c/javac.log" 2>&1 || st=$?
+  echo "javac $(timeof_s "$c/javac.log") $(peak_kb "$c/javac.log")" >> "$c/figures"
+  if [ "$st" != 0 ]; then
+    aot_out refused "javac: refused $(grep -m1 -E '\.java:[0-9]+: error: ' "$c/javac.log" | sed "s|^$c/dec/||" | tr '\t' ' ' | cut -c1-300)"
+    return 0
+  fi
+  # 3. the same code's list (test/jvm/source.ae check): NAME PINNED VARIANT RECOMPILED RESULT REASON, the eval's class file the
+  # reference (PINNED), the decompiler's input the variant (byte identity reported against it)
+  while read -r f; do
+    if [ -f "$c/rc/$f" ]; then printf '%s/%s\t%s\t%s\t%s\t-\t\n' "$id" "$f" "$cls/$f" "$in/$f" "$c/rc/$f"
+    else printf '%s/%s\t%s\t%s\t-\tabsent\tjavac wrote no %s\n' "$id" "$f" "$cls/$f" "$in/$f" "$f"; fi
+  done < "$c/classes" > "$c/same.list"
+  aot_out routed ""
+}
+timeof_s() { local t; t=$(grep 'Elapsed' "$1" 2>/dev/null | tail -1 | sed 's/.*: //'); [ -n "$t" ] || { echo -; return; }
+  awk '{ t = 0; if ($0 ~ /[hms]/) { for (i = 1; i <= NF; i++) { v = $i + 0; if ($i ~ /h$/) t += v * 3600; else if ($i ~ /m$/) t += v * 60; else t += v } }
+         else { n = split($0, p, ":"); for (i = 1; i <= n; i++) t = t * 60 + p[i] } printf "%.1f\n", t }' <<< "$t"; }
+peak_kb() { local k; k=$(grep 'Maximum resident' "$1" 2>/dev/null | tail -1 | sed 's/.*: //'); echo "${k:-0}"; }
+
+# aot_read ID: steps 4-5 for a case routed so far: $aw/cases/ID/forms and program, s4 (RESULT<tab>REASON), the read's figures and the
+# native reader's declines
+aot_read() {
+  local id=$1 c=${aw:?}/cases/$1 st=0 ro=(--no-javac) why main
+  [ "${JVMI_AOT_READ:-native}" = javac ] && ro=()
+  rm -rf -- "${c:?}/forms"
+  (cd "$root" && ${JVMI_AOT_READ_EXE:+env REPR_JAVA_EXE="$JVMI_AOT_READ_EXE"} /usr/bin/time -v bin/repr-java read --check ${ro[@]+"${ro[@]}"} "$c/forms" "$c/dec") > "$c/read.log" 2>&1 || st=$?
+  echo "read $(timeof_s "$c/read.log") $(peak_kb "$c/read.log")" >> "$c/figures"
+  # the native reader's declines (its "no javac:" line), whatever the read's end
+  { grep -m1 '^no javac: ' "$c/read.log" || true; } | sed 's/^no javac: //' > "$c/declines"
+  if [ "$st" != 0 ] || ! grep -q ' converted, 0 failed, 0 javac errors' "$c/read.log"; then
+    why=$( { grep -m1 '^FAILED ' "$c/read.log" | sed "s|^FAILED $c/dec/||"; grep -m1 -E 'error|Exception|failed' "$c/read.log"; } | head -1 | tr '\t' ' ' | cut -c1-300)
+    printf 'refused\trepr/java: %s\n' "${why:-status $st}" > "$c/s4"; return 0
+  fi
+  # 5. the program's directory
+  main=$(awk -F'\t' '$1 == "run" { print $9; exit }' "$work/plan/run/$id/plan.tsv")
+  mkdir -p "$c/program"; ln -sfn ../forms "$c/program/java"
+  printf ';; JV7 (bin/jvmi aot): the java case %s decompiled, compiled again to the same code and read by repr/java\n{:main-class %s}\n' "$id" "$main" > "$c/program/program.edn"
+  mkdir -p "$aw/run/$id"; echo "$c/forms" > "$aw/run/$id/forms.dir"
+  printf 'routed\t\n' > "$c/s4"
+}
+
+# aot_route LIST JOBS: steps 1-5 over LIST's ids: $aw/route.tsv (ID java RESULT REASON, the cases the route stopped), $aw/run.list
+# (those routed to their forms), $aw/stages.tsv (a case a line: its stages' outcomes and figures)
+aot_route() {
+  local list=$1 jobs=$2 id r why same n c s rd=() t0=$SECONDS
+  rm -rf -- "${aw:?}/cases" "${aw:?}/run" "${aw:?}/j2g" "${aw:?}/not-same.tsv"; mkdir -p "$aw/cases" "$aw/run"
+  java_ids "$list" > "$aw/ids.txt"
+  export -f aot_case aot_read timeof_s peak_kb plan_bad first_line src_of; export root work corp aw jdktest standin JVMI_AOT_G JVMI_AOT_READ JVMI_AOT_READ_EXE
+  xargs -a "$aw/ids.txt" -P "$jobs" -I{} bash -c 'aot_case "$1"' _ {}
+  echo "jvmi aot: steps 1-2 (javad, javac): $(wc -l < "$aw/ids.txt") cases, $((SECONDS - t0)) s" >&2
+  # 3. the same code, one judge over every case's list (test/jvm/source.ae check, on the tools' host)
+  cat "$aw"/cases/*/same.list > "$aw/same.list" 2>/dev/null || :
+  : > "$aw/same.tsv"
+  if [ -s "$aw/same.list" ]; then
+    # --source-file: the same code requires SourceFile equal too (both sides compiled without -g carry it; a wrong one is the
+    # decompiler's fault, as patch 0041's file names were), and the same class holds it
+    (cd "$root" && /usr/bin/time -v bash -c '. bin/lib/tools.bash; arbace_tool test/jvm/source.ae check "$1" "$2" --source-file' _ "$aw/same.list" "$aw/same.tsv") > "$aw/same.log" 2>&1 \
+      || { tail -5 "$aw/same.log" >&2; fail "aot: the same code's judge failed ($aw/same.log)"; }
+    # its negative controls (test/jvm/source.ae control --source-file: another class, a reference changed, an attribute removed, a
+    # wrong SourceFile at the same class and at the same code, a byte changed), each must fail
+    (cd "$root" && bash -c '. bin/lib/tools.bash; arbace_tool test/jvm/source.ae control "$1" "$2" --source-file' _ "$aw/same.list" "$aw/same-controls.tsv") > "$aw/same-controls.log" 2>&1 \
+      || { tail -5 "$aw/same-controls.log" >&2; fail "aot: the same code's negative controls failed to run ($aw/same-controls.log)"; }
+    n=$(awk -F'\t' '$2 != "fail"' "$aw/same-controls.tsv" | wc -l)
+    [ "$n" = 0 ] && [ -s "$aw/same-controls.tsv" ] \
+      || { awk -F'\t' '$2 != "fail"' "$aw/same-controls.tsv" >&2; fail "aot: $n of the same code's negative controls passed, or none ran ($aw/same-controls.tsv)"; }
+    echo "jvmi aot: step 3's negative controls: $(grep -c . "$aw/same-controls.tsv"), all failing as they must" >&2
+  fi
+  echo "jvmi aot: step 3 (same code): $(grep -c . "$aw/same.tsv" || true) classes, $(awk -F'\t' '$2 == "pass"' "$aw/same.tsv" | wc -l) the same code, $((SECONDS - t0)) s" >&2
+  while read -r id; do
+    [ -f "$aw/cases/$id/s12" ] || continue
+    IFS=$'\t' read -r r why < "$aw/cases/$id/s12"
+    [ "$r" = routed ] || continue
+    same=$(awk -F'\t' -v p="$id/" 'index($1, p) == 1 && $2 != "pass" { n = substr($1, length(p) + 1); sub(/\.class$/, "", n); print n ": " $2 " " $3; exit }' "$aw/same.tsv")
+    if [ -n "$same" ]; then
+      printf '%s\t%s\n' "$id" "$same" >> "$aw/not-same.tsv"
+      [ "${JVMI_AOT_SAME:-gate}" = beside ] || printf 'refused\tjavac: not the same code %s\n' "$(printf '%s' "$same" | tr '\t' ' ' | cut -c1-300)" > "$aw/cases/$id/s12"
+    fi
+  done < "$aw/ids.txt"
+  # 4-5. the read and the program's directory
+  while read -r id; do IFS=$'\t' read -r r why < "$aw/cases/$id/s12"; [ "$r" = routed ] && rd+=("$id"); done < "$aw/ids.txt"
+  [ ${#rd[@]} = 0 ] || printf '%s\n' "${rd[@]}" | xargs -P "$jobs" -I{} bash -c 'aot_read "$1"' _ {}
+  echo "jvmi aot: steps 4-5 (repr/java, the programs' directories): ${#rd[@]} cases read, $((SECONDS - t0)) s" >&2
+  : > "$aw/route.tsv"; : > "$aw/run.list"
+  printf 'id\tclasses\tdecompile_s\tdecompile_kb\tjavac_s\tjavac_kb\tsame\tread_s\tread_kb\tdeclines\tresult\treason\n' > "$aw/stages.tsv"
+  while read -r id; do
+    c=$aw/cases/$id s=$aw/cases/$id/s12; [ -f "$c/s4" ] && s=$c/s4
+    IFS=$'\t' read -r r why < "$s"
+    if [ "$r" = routed ]; then echo "$id" >> "$aw/run.list"; else printf '%s\tjava\t%s\t%s\n' "$id" "$r" "$why" >> "$aw/route.tsv"; fi
+    n=$(awk -F'\t' -v p="$id/" 'index($1, p) == 1 { t++; if ($2 == "pass") s++ } END { printf "%d/%d", s, t }' "$aw/same.tsv")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(grep -c . "$c/classes" 2>/dev/null || echo 0)" \
+      "$(awk '$1 == "decompile" { print $2 "\t" $3 }' "$c/figures" 2>/dev/null)" \
+      "$(awk '$1 == "javac" { print $2 "\t" $3 }' "$c/figures" 2>/dev/null)" "$n" \
+      "$(awk '$1 == "read" { print $2 "\t" $3 }' "$c/figures" 2>/dev/null)" "$( { cat "$c/declines" 2>/dev/null || true; } | tr '\t' ' ')" "$r" "$why" >> "$aw/stages.tsv"
+  done < "$aw/ids.txt"
+  sed -i "s|$root|.|g" "$aw/route.tsv" "$aw/stages.tsv"
+  echo "jvmi aot: the route: $(wc -l < "$aw/ids.txt") cases, $(wc -l < "$aw/run.list") routed to their forms; stopped by stage:" \
+    "$(cut -f4 "$aw/route.tsv" | sed -E 's/^(javad|javac: not the same code|javac|repr\/java)[: ].*/\1/' | sort | uniq -c | sed 's/^ *//' | paste -sd, -)" >&2
+}
+
+# aot_shard K S EXE AOT: steps 6-7 for shard K (S/tests.txt, java.check's shards over $aw), java-check's compiled_shard's rounds;
+# its rows (ID java RESULT REASON) into S/results.tsv
+aot_shard() {
+  local k=$1 s=$2 exe=$3 aot=$4 round st n overlay goroot arch
+  goroot=$(. "$root/bin/lib/seed-go.bash" && seed_go_goroot)
+  arch=$(case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac)
+  overlay=$(program_overlay) || return 1
+  : > "$s/refused.tsv"
+  for round in 1 2 3 4 5 6 7 8; do
+    jc merge "$aw" "$s" > "$s/merge.log" || { cat "$s/merge.log" >&2; return 1; }
+    [ -s "$s/built.txt" ] || break
+    echo "== jvmi aot: shard $k, round $round: j2g, $(wc -l < "$s/built.txt") cases" >&2
+    rm -rf -- "${s:?}/out" "${s:?}/work" "${s:?}/prog"
+    st=0; program_j2g "$exe" "$s/j2g$round.log" "$s/out" --input "$s/forms" --input "$aot" || st=$?
+    [ -f "$s/out/report.edn" ] || { tail -20 "$s/j2g$round.log" >&2; echo "jvmi aot: shard $k: j2g died ($s/j2g$round.log)" >&2; return 3; }
+    jc refusals "$aw" "$s" > "$s/refusals$round.log"; cat "$s/refusals$round.log" >&2
+    n=$(sed -n 's/^java-check refused: \([0-9]*\) tests.*/\1/p' "$s/refusals$round.log")
+    [ "${n:-0}" = 0 ] || continue
+    [ "$st" = 0 ] || { echo "jvmi aot: shard $k: j2g's errors not attributed to a case ($s/j2g$round.log)" >&2; return 1; }
+    echo "== jvmi aot: shard $k, round $round: bin/build-go" >&2
+    st=0; program_build_go "$exe" "$arch" "$s/work" "$s/prog" "$s/build$round.log" "$s/out/prog" || st=$?
+    [ "$st" = 0 ] && break
+    # every Go error of the package lang: the cases whose Go does not compile (java-check's compiled_shard)
+    (cd "$s/work/mod" && env GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off GOEXPERIMENT= \
+       CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$goroot/bin/go" build -trimpath -buildvcs=false -overlay "$overlay" \
+       -gcflags=arbace/lang=-e -o "$s/prog.x" arbace/cmd/arbace) > "$s/goerrs$round.log" 2>&1 || true
+    rm -f -- "$s/prog.x"
+    jc goerrors "$aw" "$s" "$s/goerrs$round.log" > "$s/goerrors$round.log"; cat "$s/goerrors$round.log" >&2
+    n=$(sed -n 's/^java-check refused: \([0-9]*\) tests.*/\1/p' "$s/goerrors$round.log")
+    [ "${n:-0}" != 0 ] || { echo "jvmi aot: shard $k: the build failed, no case to blame ($s/build$round.log)" >&2; return 1; }
+  done
+  rm -rf -- "${s:?}/out" "${s:?}/work"
+  {
+    # java.check's reasons "j2g: ..." and "Go does not compile: ..." as the route's stages
+    awk -F'\t' '{ r = $2; sub(/^Go does not compile: /, "go: does not compile: ", r); print $1 "\tjava\tunbuilt\t" r }' "$s/refused.tsv"
+    if [ -x "$s/prog" ] && [ -s "$s/built.txt" ]; then
+      mkdir -p "$aw/empty"
+      echo "== jvmi aot: shard $k: the runs of $(wc -l < "$s/built.txt") cases" >&2
+      JVMI_REXE=$s/prog aot_cp=$aw/empty check_java "$s/built.txt" "$aot_jobs" "$s/runs.tsv"
+      cat "$s/runs.tsv"
+    fi
+  } > "$s/results.tsv"
+  rm -rf -- "${s:?}/prog" "${s:?}/forms"
+}
+
+aot() {
+  local plan="" route_only="" list="" record="" judge="" jobs=4 size=${JVMI_AOT_SHARD:-100} exe k s st partial=""
+  standin=${JAVAD_STANDIN:-}
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --judge) judge=1; shift; break ;;
+      --plan) plan=1; shift ;; --route-only) route_only=1; shift ;; --standin) standin=1; shift ;;
+      --only) list=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); partial=--partial; shift 2 ;;
+      --jobs) jobs=$2; shift 2 ;; --record) record=--record; shift ;;
+      *) fail "aot: $1?" ;;
+    esac
+  done
+  if [ -n "$judge" ]; then arbace_tool test/jvm/eval_aot.ae $record "$@"; return; fi
+  [ -z "$record" ] || [ -z "$partial" ] || fail "aot: --record writes whole corpora (no --only)"
+  [ -z "$record" ] || [ -z "$standin" ] || fail "aot: the stand-in's rows are never recorded"
+  [ -z "$record" ] || [ -z "${JVMI_AOT_READ_EXE:-}" ] || fail "aot: a read on another host (JVMI_AOT_READ_EXE) is never recorded"
+  list=${list:-$root/test/java/essential.txt}
+  need_list "aot --only" "$list"
+  mkdir -p "$aw"
+  exe=$(run_exe 2>/dev/null) || exe="(none: JVMI_EXE or the gate's build at the checkout's key)"
+  if [ -n "$plan" ]; then
+    echo "jvmi aot: $(java_ids "$list" | wc -l) java cases ($list), shards of at most $size (java.check's shards over the routed)"
+    echo "  steps 1-5, light, $jobs jobs: bin/javad decompile ${standin:+--standin }CLASSES DEC; bin/repr-java javac (the case's options);"
+    echo "    test/jvm/source.ae check (same code, JVMI_AOT_SAME=${JVMI_AOT_SAME:-gate}); bin/repr-java read --check (${JVMI_AOT_READ:-native}) FORMS DEC; program.edn"
+    echo "  steps 6-7, heavy, a shard at a time under ${JVMI_AOT_HEAVY:-$root/bin/heavy-lock} (HEAVY_MEM_GIB ${HEAVY_MEM_GIB:-41}) on $exe:"
+    echo "    bin/j2g --program --input S/forms --input AOT (program_j2g; a refused case taken out, at most 8 rounds);"
+    echo "    bin/build-go (program_build_go; a case whose Go does not compile taken out); each main on S/prog -m arbace.jvm.run -cp EMPTY MAIN"
+    echo "  judge: test/jvm/eval_aot.ae ${partial:+--partial }--corpora java WORK/aot-dec/results.tsv (test/jvm/check-aot.edn)"
+    return 0
+  fi
+  if [ -z "$route_only" ] && [ -z "${ARBACE_HEAVY_HELD:-}" ] && [ -z "${JVMI_AOT_HEAVY_HELD:-}" ]; then
+    [ "$exe" != "${exe#(none}" ] && fail "aot: no executable"
+    exec env JVMI_AOT_HEAVY_HELD=1 HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-41} ${JVMI_AOT_HEAVY:-$root/bin/heavy-lock} \
+      "$0" aot ${standin:+--standin} ${partial:+--only "$list"} --jobs "$jobs" $record
+  fi
+  plan_java "$list"
+  aot_route "$list" "$jobs"
+  [ -z "$route_only" ] || { echo "jvmi aot: the route alone (--route-only): $aw/route.tsv, $aw/stages.tsv"; return 0; }
+  # 6-7. the shards
+  . "$root/bin/lib/program.bash"
+  local aot base_exe base_aot
+  if [ -n "${JAVA_CHECK_AOT:-}" ]; then aot=$JAVA_CHECK_AOT
+  else
+    dir=$root/target/arbace-go programs=$dir/programs; mkdir -p "$programs"; discard=$TMPDIR/arbace-go.discard
+    since() { echo "$(( $(date +%s) - $1 )) s"; }
+    build() { fail "aot: no compiled namespaces of the checkout's runtime (a --build is the coordinator's)"; }
+    program_base >&2 || fail "aot: no base"
+    aot=$base_aot
+  fi
+  jc() { arbace_tool -p "$root/test" -m java.check "$@"; }
+  aot_jobs=$jobs
+  jc shards "$aw" "$size" >&2 || fail "aot: java.check's shards failed"
+  cp "$aw/route.tsv" "$aw/results.tsv"
+  for s in "$aw"/j2g/s*; do
+    [ -f "$s/tests.txt" ] || continue
+    k=${s##*/s}
+    st=0; aot_shard "$k" "$s" "$exe" "$aot" || st=$?
+    if [ "$st" = 0 ]; then cat "$s/results.tsv" >> "$aw/results.tsv"
+    else
+      # a shard with no program (j2g died, or a failure no case is blamed for): its cases error, the shard named
+      while read -r id; do printf '%s\tjava\terror\tthe shard'"'"'s program was not made (status %s, %s)\n' "$id" "$st" "${s#"$root"/}"; done < "$s/tests.txt" >> "$aw/results.tsv"
+    fi
+  done
+  sed -i "s|$root|.|g" "$aw/results.tsv"
+  arbace_tool test/jvm/eval_aot.ae $record $partial --corpora java "$aw/results.tsv"
+}
+
+# night whole [--record] | night rotate [K]: the java corpus's night runs under the heavy lock (JVS26 (a))
+night() {
+  local mode=${1:-} rec="" k list out
+  case $mode in
+    whole) [ "${2:-}" = --record ] && rec=--record
+           out=$work/night-whole; mkdir -p "$out"; list="" ;;
+    rotate) k=${2:-$(( $(date -u +%s) / 86400 % 7 ))}
+            out=$work/night-$k; mkdir -p "$out"; list=$out/list.txt
+            arbace_tool -p "$root/test" test/jvm/subsets.ae night "$k" > "$list" || fail "night: no list"
+            need_list "night rotate $k:" "$list"
+            echo "jvmi night: rotate slice $k, $(wc -l < "$list") tests" >&2 ;;
+    *) fail "night whole [--record] | night rotate [K]" ;;
+  esac
+  [ -z "${ARBACE_HEAVY_HELD:-}" ] || fail "night: the heavy lock is held already (run it alone)"
+  export HEAVY_MEM_GIB=${HEAVY_MEM_GIB:-18} ARBACE_MEM_GIB=${JVMI_NIGHT_MEM_GIB:-3}
+  local exe; exe=$(run_exe)
+  echo "jvmi night: $mode on $exe, 6 jobs, under the heavy lock (HEAVY_MEM_GIB $HEAVY_MEM_GIB)" >&2
+  rm -f "$out/results.tsv"
+  "$root/bin/heavy-lock" bash -c '
+    set -e
+    "$1"/bin/jvmi make java ${2:+--list "$2"} --jobs 6
+    "$1"/bin/jvmi run-java "$2" 6 "$3/results.tsv"' _ "$root" "$list" "$out" || fail "night: the run failed ($out)"
+  [ -s "$out/results.tsv" ] || fail "night: no results in $out"
+  if [ "$mode" = whole ]; then arbace_tool test/jvm/eval.ae $rec --corpora java "$out/results.tsv"
+  else arbace_tool test/jvm/eval.ae --partial --corpora java "$out/results.tsv"; fi
+}
+
+case ${1:-} in
+  subsets) shift; if [ "${1:-}" = --check ]; then arbace_tool -p "$root/test" test/jvm/subsets.ae check
+           else arbace_tool -p "$root/test" test/jvm/subsets.ae write; fi ;;
+  night) shift; night "$@" ;;
+  run) shift; exe=$(run_exe); ARBACE_PATH=$root exec "$exe" -m arbace.jvm.run "$@" ;;
+  make) shift; case ${1:-} in java) shift; make_java "$@" ;; *) fail "make java" ;; esac ;;
+  check) shift; check "$@" ;;
+  judge) shift; arbace_tool test/jvm/eval.ae "$@" ;;
+  run-java) shift; [ -z "${1:-}" ] || need_list "run-java" "$1"; check_java "${1:-}" "${2:-6}" "${3:-/dev/stdout}" ;;
+  aot-b2j) shift; aot_b2j "$@" ;;
+  aot) shift; aot "$@" ;;
+  three-ways) shift; r=$work/java.tsv; case ${1:-} in ""|--*) ;; *) r=$1; shift ;; esac; arbace_tool test/jvm/three_ways.ae "$r" "$@" ;;
+  *) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

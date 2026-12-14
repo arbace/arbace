@@ -1,0 +1,492 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/flow/FlattenStatementsHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.flow)
+
+(import '(decompiler.modules.decompiler StatEdge ValidationHelper)
+        '(decompiler.modules.decompiler.exps Exprent)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              CatchStatement
+                                              DoStatement
+                                              IfStatement
+                                              RootStatement
+                                              SequenceStatement
+                                              Statement
+                                              Statement$LastBasicType
+                                              SwitchStatement
+                                              SynchronizedStatement)
+        '(decompiler.util DotExporter)
+        '(decompiler.util.collections ListStack VBStyleCollection)
+        '(java.util ArrayList HashMap List Map Objects))
+
+(defclass ^:public FlattenStatementsHelper
+  (field ^:private ^:final ^{:tag (Map Statement DirectNode)} mapRegularDestinationNodes
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Map Statement DirectNode)} mapContinueDestinationNodes
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (List Edge)} indirectEdges (^:diamond ArrayList.))
+
+  (field ^:private ^:final ^{:tag (Map DirectNode Statement)} mapPosIfBranch (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (ListStack (List DirectNode))} tryNodesStack
+    (^:diamond ListStack.))
+
+  (field ^:private ^:final ^{:tag (ListStack DirectNode)} finallyNodesStack (^:diamond ListStack.))
+
+  (field ^:private ^DirectGraph graph)
+
+  (field ^:private ^RootStatement root)
+
+  (method ^:public ^:static build ^DirectGraph [^RootStatement root]
+    (.buildDirectGraph (FlattenStatementsHelper.) root))
+
+  (method ^:public buildDirectGraph ^DirectGraph [this ^RootStatement root]
+    (set! (.-root this) root)
+    (set! (.-graph this) (DirectGraph.))
+    (set! (.-first (.-graph this)) (.flattenStatement this root))
+    (let [^Statement dummyexit (.getDummyExit root)
+          node (.createDirectNode this dummyexit)]
+      (.addDestination this dummyexit node)
+      (.setEdges this)
+      (.sortReversePostOrder (.-graph this))
+      (.-graph this)))
+
+  (method ^:private addDestination ^void [this ^Statement stat ^DirectNode node]
+    (.addDestination this stat node FlattenStatementsHelper$Edge$Type/REGULAR))
+
+  (method ^:private addDestination ^void [this ^Statement stat ^DirectNode node
+                                          ^FlattenStatementsHelper$Edge$Type type]
+    (switch type
+      REGULAR (.put (.-mapRegularDestinationNodes this) stat node)
+      CONTINUE (.put (.-mapContinueDestinationNodes this) stat node)
+      (throw (RuntimeException. (java-str "Unexpected edge type: " type)))))
+
+  (method ^:private createDirectNode ^DirectNode [this ^Statement stat]
+    (let [directNode (.createDirectNode this stat DirectNodeType/DIRECT)]
+      (when (instance? BasicBlockStatement stat)
+        (set! (.-block directNode) (cast BasicBlockStatement stat)))
+      directNode))
+
+  (method ^:private createDirectNode ^DirectNode [this ^Statement stat
+                                                  ^{:tag (List Exprent)} exprents]
+    (let [node (.createDirectNode this stat)]
+      (when (some? exprents) (set! (.-exprents node) exprents))
+      node))
+
+  (method ^:private createDirectNode ^DirectNode [this ^Statement stat ^DirectNodeType type]
+    (let [node (DirectNode/forStat type
+                                   stat
+                                   ^DirectNode (when-not (.isEmpty (.-finallyNodesStack this))
+                                                 (cast
+                                                   DirectNode
+                                                   (.peek (.-finallyNodesStack this)))))]
+      (.addWithKey (.-nodes (.-graph this)) node (.-id node))
+      (when-not (.isEmpty (.-tryNodesStack this))
+        (.add (cast List (.peek (.-tryNodesStack this))) node))
+      node))
+
+  (method ^:private createDirectNode ^DirectNode [this ^Statement stat ^DirectNodeType type
+                                                  ^{:tag (List Exprent)} exprents]
+    (let [node (.createDirectNode this stat type)]
+      (when (some? exprents) (set! (.-exprents node) exprents))
+      node))
+
+  (method ^:private flattenStatement ^DirectNode [this ^Statement stat]
+    (switch (.-type stat)
+      BASIC_BLOCK
+        (let [node (.createDirectNode this stat)]
+          (.addDestination this stat node)
+          (when (some? (.getExprents stat)) (set! (.-exprents node) (.getExprents stat)))
+          (when (identical? (.getLastBasicType stat) Statement$LastBasicType/IF)
+            (when-not (.hasAnyDirectSuccessor stat)
+              (throw (IllegalStateException.
+                       (java-str "Empty successor list for node " (.-id node)))))
+            (.put (.-mapPosIfBranch this) node (.getDestination (.getFirstDirectSuccessor stat))))
+          (let [^{:tag (List StatEdge)} basicPreds (.getAllPredecessorEdges stat)]
+            (when (== (.size basicPreds) 1)
+              (let [predEdge (cast StatEdge (.get basicPreds 0))]
+                (when (and (== (.getType predEdge) 1)
+                           (instance? SequenceStatement (.getSource predEdge)))
+                  (.addEdgeIfPossible this (.getBasichead (.getSource predEdge)) stat))))
+            (.addEdges this node (.getSuccessorEdges stat 1073741824))
+            node))
+      (CATCH_ALL TRY_CATCH)
+        (let [node (.createDirectNode this stat DirectNodeType/TRY)]
+          (.addDestination this stat node)
+          (let [isFinally (and (instance? CatchAllStatement stat)
+                               (.isFinally (cast CatchAllStatement stat)))
+                ^{:tag (VBStyleCollection Statement Integer)} stats (.getStats stat)
+                ^int endCatchIndex (if isFinally
+                                       (unchecked-subtract-int (.size stats) 1)
+                                       (.size stats))]
+            (when-instance [^CatchStatement catchStat stat]
+              (let [^{:tag (List Exprent)} resources (.getResources catchStat)]
+                (when-not (.isEmpty resources) (set! (.-exprents node) resources))))
+            (when isFinally
+              (.push (.-finallyNodesStack this)
+                     (.createDirectNode this stat DirectNodeType/FINALLY)))
+            (let [^{:tag (List DirectNode)} tryNodes (^:diamond ArrayList.)]
+              (.add (.-tryNodesStack this) tryNodes)
+              (let [tryBlock (.flattenStatement this (.getFirst stat))]
+                (.addSuccessor node (DirectEdge/of node tryBlock))
+                (ValidationHelper/validateTrue (identical? tryNodes (.pop (.-tryNodesStack this)))
+                                               "tryNodesStack is broken")
+                (when-not (.isEmpty (.-tryNodesStack this))
+                  (.addAll (cast List (.peek (.-tryNodesStack this))) tryNodes))
+                (let [combinedCatchNode (.createDirectNode this stat DirectNodeType/COMBINED_CATCH)]
+                  (for-each [^DirectNode innerTryNode tryNodes]
+                    (.addSuccessor innerTryNode
+                                   (DirectEdge/exception innerTryNode combinedCatchNode)))
+                  (.addSuccessor node (DirectEdge/of node combinedCatchNode))
+                  (loop [^int i 1]
+                    (when (< i endCatchIndex)
+                      (let [st (cast Statement (.get stats i))
+                            catchNode (.createDirectNode this st DirectNodeType/CATCH)
+                            handlerNode (.flattenStatement this st)]
+                        (.addSuccessor combinedCatchNode
+                                       (DirectEdge/of combinedCatchNode catchNode))
+                        (.addSuccessor catchNode (DirectEdge/of catchNode handlerNode))
+                        (recur (unchecked-inc-int i)))))
+                  (when isFinally
+                    (let [st (cast Statement (.get stats endCatchIndex))
+                          finallyNode (cast DirectNode (.pop (.-finallyNodesStack this)))]
+                      (ValidationHelper/validateTrue
+                        (and (identical? (.-statement finallyNode) stat)
+                             (identical? (.-type finallyNode) DirectNodeType/FINALLY))
+                        "stackFinally is broken")
+                      (.addSuccessor combinedCatchNode
+                                     (DirectEdge/of combinedCatchNode finallyNode))
+                      (.push (.-finallyNodesStack this)
+                             (.createDirectNode this stat DirectNodeType/FINALLY_END))
+                      (let [finallyBlockNode (.flattenStatement this st)]
+                        (.addSuccessor finallyNode (DirectEdge/of finallyNode finallyBlockNode))
+                        (let [finallyEndNode (cast DirectNode (.pop (.-finallyNodesStack this)))]
+                          (ValidationHelper/validateTrue
+                            (and (identical? (.-statement finallyEndNode) stat)
+                                 (identical? (.-type finallyEndNode) DirectNodeType/FINALLY_END))
+                            "stackFinally is broken")))))
+                  node)))))
+      DO
+        (do
+          (when (and (not (.hasBasicSuccEdge stat)) (.hasSuccessor stat 1))
+            (let [dest (.getDestination (cast StatEdge (.get (.getSuccessorEdges stat 1) 0)))]
+              (when (== (.size (.getAllPredecessorEdges dest)) 1)
+                (let [^{:tag (List StatEdge)} prededges (.getPredecessorEdges stat 1)]
+                  (when-not (.isEmpty prededges)
+                    (let [prededge (cast StatEdge (.get prededges 0))]
+                      (.addEdgeIfPossible this (.getSource prededge) dest)))))))
+          (let [body (.flattenStatement this (.getFirst stat))
+                doStat (cast DoStatement stat)
+                loopType (.getLooptype doStat)]
+            (switch loopType
+              INFINITE
+                (let [^:mutable entry body]
+                  (when-not (.isEmpty (.getScopedDeclarations doStat))
+                    (set! entry (.createDirectNode this stat DirectNodeType/SCOPE))
+                    (set! (.-exprents entry) (.getScopedDeclarations doStat))
+                    (.addSuccessor entry (DirectEdge/of entry body)))
+                  (.addDestination this stat entry)
+                  (.addDestination this stat body FlattenStatementsHelper$Edge$Type/CONTINUE)
+                  entry)
+              WHILE
+                (let [conditionNode (.createDirectNode
+                                      this
+                                      stat
+                                      DirectNodeType/CONDITION
+                                      (.getConditionExprentList doStat))]
+                  (.addSuccessor conditionNode (DirectEdge/of conditionNode body))
+                  (.put (.-mapPosIfBranch this) conditionNode (.getFirst stat))
+                  (let [^:mutable entry conditionNode]
+                    (when-not (.isEmpty (.getScopedDeclarations doStat))
+                      (set! entry (.createDirectNode this stat DirectNodeType/INIT))
+                      (set! (.-exprents entry) (.getScopedDeclarations doStat))
+                      (.addSuccessor entry (DirectEdge/of entry conditionNode)))
+                    (.addDestination this stat entry)
+                    (.addDestination this
+                                     stat
+                                     conditionNode
+                                     FlattenStatementsHelper$Edge$Type/CONTINUE)
+                    (.addEdge this conditionNode (.getFirstSuccessor stat))
+                    entry))
+              DO_WHILE
+                (let [conditionNode (.createDirectNode
+                                      this
+                                      stat
+                                      DirectNodeType/CONDITION
+                                      (.getConditionExprentList doStat))]
+                  (.addSuccessor conditionNode (DirectEdge/of conditionNode body))
+                  (.put (.-mapPosIfBranch this) conditionNode (.getFirst stat))
+                  (.addDestination this stat body)
+                  (.addDestination this
+                                   stat
+                                   conditionNode
+                                   FlattenStatementsHelper$Edge$Type/CONTINUE)
+                  (.handleLoopEnd this stat body)
+                  (.addEdge this conditionNode (.getFirstSuccessor stat))
+                  body)
+              FOR
+                (let [initNode (.createDirectNode this stat DirectNodeType/INIT)]
+                  (when (some? (.getInitExprent doStat))
+                    (set! (.-exprents initNode) (.getInitExprentList doStat)))
+                  (let [^:mutable scopeNode initNode]
+                    (when-not (.isEmpty (.getScopedDeclarations doStat))
+                      (set! scopeNode (.createDirectNode this stat DirectNodeType/SCOPE))
+                      (set! (.-exprents scopeNode) (.getScopedDeclarations doStat))
+                      (.addSuccessor scopeNode (DirectEdge/of scopeNode initNode)))
+                    (let [incrementNode (.createDirectNode
+                                          this
+                                          stat
+                                          DirectNodeType/INCREMENT
+                                          (.getIncExprentList doStat))]
+                      (.addDestination this stat scopeNode)
+                      (.addDestination this
+                                       stat
+                                       incrementNode
+                                       FlattenStatementsHelper$Edge$Type/CONTINUE)
+                      (if (nil? (.getConditionExprent doStat))
+                          (do
+                            (.addSuccessor initNode (DirectEdge/of initNode body))
+                            (.addSuccessor incrementNode (DirectEdge/of incrementNode body))
+                            (.handleLoopEnd this stat body)
+                            scopeNode)
+                          (let [conditionNode (.createDirectNode
+                                                this
+                                                stat
+                                                DirectNodeType/CONDITION
+                                                (.getConditionExprentList doStat))]
+                            (.addSuccessor conditionNode (DirectEdge/of conditionNode body))
+                            (.put (.-mapPosIfBranch this) conditionNode (.getFirst stat))
+                            (.addSuccessor initNode (DirectEdge/of initNode conditionNode))
+                            (.addSuccessor incrementNode
+                                           (DirectEdge/of incrementNode conditionNode))
+                            (.handleLoopEnd this stat body)
+                            (.addEdge this conditionNode (.getFirstSuccessor stat))
+                            scopeNode)))))
+              FOR_EACH
+                (let [inc (.createDirectNode this
+                                             stat
+                                             DirectNodeType/INCREMENT
+                                             (.getIncExprentList doStat))
+                      init (.createDirectNode this
+                                              stat
+                                              DirectNodeType/FOREACH_VARDEF
+                                              (.getInitExprentList doStat))]
+                  (.addDestination this stat inc)
+                  (.addDestination this stat init FlattenStatementsHelper$Edge$Type/CONTINUE)
+                  (.addSuccessor init (DirectEdge/of init body))
+                  (.addSuccessor inc (DirectEdge/of inc init))
+                  (.handleLoopEnd this stat body)
+                  (.addEdge this init (.getFirstSuccessor stat))
+                  inc)
+              (throw (RuntimeException. (java-str "Unknown loop type: " loopType))))))
+      SYNCHRONIZED
+        (let [^{:tag (List Exprent)} tailexprlst (.getHeadexprentList
+                                                   (cast SynchronizedStatement stat))
+              first (.getFirst stat)
+              firstNode (.createDirectNode this first (.getExprents first))]
+          (.addDestination this first firstNode)
+          (.addDestination this stat firstNode)
+          (if (or (nil? tailexprlst) (nil? (.get tailexprlst 0)))
+              (.addEdges this firstNode (.getAllDirectSuccessorEdges first))
+              (let [tail (.createDirectNode this stat DirectNodeType/TAIL tailexprlst)]
+                (.addSuccessor firstNode (DirectEdge/of firstNode tail))
+                (.addEdges this tail (.getAllDirectSuccessorEdges first))))
+          (.flattenStatement this (cast Statement (.get (.getStats stat) 1)))
+          (.handleTailedStat this stat)
+          firstNode)
+      SWITCH
+        (let [switchSt (cast SwitchStatement stat)
+              ^{:tag (List Exprent)} tailexprlst (.getHeadexprentList switchSt)
+              first (.getFirst stat)
+              firstNode (.createDirectNode this first (.getExprents first))
+              ^:mutable outNode firstNode]
+          (.addDestination this first firstNode)
+          (.addDestination this stat firstNode)
+          (when (and (some? tailexprlst) (some? (.get tailexprlst 0)))
+            (let [tail (.createDirectNode this stat DirectNodeType/TAIL tailexprlst)]
+              (.addSuccessor firstNode (DirectEdge/of firstNode tail))
+              (set! outNode tail)))
+          (.handleTailedStat this stat)
+          (loop [^int i 1]
+            (when (< i (.size (.getStats stat)))
+              (.flattenStatement this (cast Statement (.get (.getStats stat) i)))
+              (recur (unchecked-inc-int i))))
+          (let [^{:tag (List (List StatEdge))} caseEdges (.getCaseEdges switchSt)
+                ^{:tag (List (List Exprent))} caseValues (.getCaseValues switchSt)
+                ^{:tag (List Statement)} caseStatements (.getCaseStatements switchSt)]
+            (if (or (== (.size caseEdges) (.size caseValues))
+                    (and (and (== (unchecked-add-int (.size caseEdges) 1) (.size caseValues))
+                              (== (.size (cast List
+                                               (.get
+                                                 caseValues
+                                                 (unchecked-subtract-int (.size caseValues) 1))))
+                                  1))
+                         (nil? (.get (cast List
+                                           (.get
+                                             caseValues
+                                             (unchecked-subtract-int (.size caseValues) 1)))
+                                     0))))
+                (do
+                  (loop [^int i 0]
+                    (when (< i (.size caseEdges))
+                      (let [^{:tag (List Exprent)} values (cast List (.get caseValues i))
+                            ^{:tag (List StatEdge)} thisCaseEdges (cast List (.get caseEdges i))
+                            thisCaseStatement (cast Statement (.get caseStatements i))
+                            ^:mutable ^{:tag (List Exprent)} finalVals nil]
+                        (when (some? values)
+                          (set! finalVals (^:diamond ArrayList.))
+                          (for-each [^Exprent value values]
+                            (when (some? value) (.add finalVals value))))
+                        (let [caseNode (.createDirectNode
+                                         this
+                                         thisCaseStatement
+                                         DirectNodeType/CASE
+                                         finalVals)]
+                          (.addSuccessor outNode (DirectEdge/of outNode caseNode))
+                          (.addEdges this caseNode thisCaseEdges)
+                          (recur (unchecked-inc-int i))))))
+                  (when (< (.size caseEdges) (.size caseValues))
+                    (.addEdge this outNode (.getDefaultEdge switchSt)))
+                  firstNode)
+                (throw (IllegalStateException. "Case edges and case values do not match")))))
+      IF
+        (let [ifStat (cast IfStatement stat)
+              ^{:tag (List Exprent)} tailexprlst (.getHeadexprentList ifStat)
+              first (.getFirst stat)
+              firstNode (.createDirectNode this first (.getExprents first))
+              ^:mutable outNode firstNode]
+          (.addDestination this first firstNode)
+          (.addDestination this stat firstNode)
+          (when (and (some? tailexprlst) (some? (.get tailexprlst 0)))
+            (let [tail (.createDirectNode this stat DirectNodeType/TAIL tailexprlst)]
+              (.addSuccessor firstNode (DirectEdge/of firstNode tail))
+              (set! outNode tail)))
+          (.put (.-mapPosIfBranch this) outNode (.getDestination (.getIfEdge ifStat)))
+          (.handleTailedStat this stat)
+          (loop [^int i 1]
+            (when (< i (.size (.getStats stat)))
+              (.flattenStatement this (cast Statement (.get (.getStats stat) i)))
+              (recur (unchecked-inc-int i))))
+          (.addEdges this outNode (.getAllDirectSuccessorEdges first))
+          (when (and (== (.-iftype ifStat) 0) (.hasAnyDirectSuccessor stat))
+            (.addEdge this outNode (.getFirstDirectSuccessor stat)))
+          firstNode)
+      (SEQUENCE ROOT)
+        (let [firstBlock (.flattenStatement this (.getFirst stat))
+              statsize (.size (.getStats stat))]
+          (loop [^int i 1]
+            (when (< i statsize)
+              (.flattenStatement this (cast Statement (.get (.getStats stat) i)))
+              (recur (unchecked-inc-int i))))
+          (.addDestination this stat firstBlock)
+          firstBlock)
+      (throw (RuntimeException. "Unexpected statement type"))))
+
+  (method ^:private handleTailedStat ^void [this ^Statement stat]
+    (let [^{:tag (List StatEdge)} basicPreds (.getAllPredecessorEdges stat)]
+      (when (== (.size basicPreds) 1)
+        (let [predEdge (cast StatEdge (.get basicPreds 0))]
+          (when (and (== (.getType predEdge) 1) (instance? SequenceStatement (.getSource predEdge)))
+            (.addEdgeIfPossible this (.getBasichead (.getSource predEdge)) stat))))))
+
+  (method ^:private handleLoopEnd ^void [this ^Statement stat ^DirectNode body]
+    (for-each [^Edge edge (.-indirectEdges this)]
+      (when (and (identical? (.-stat edge) stat)
+                 (identical? (.-type edge) FlattenStatementsHelper$Edge$Type/CONTINUE))
+        (return)))
+    (.add (.-indirectEdges this) (Edge. body stat FlattenStatementsHelper$Edge$Type/CONTINUE)))
+
+  (method ^:private addEdges ^void [this ^DirectNode sourceNode ^{:tag (List StatEdge)} lstSuccEdges]
+    (for-each [^StatEdge edge lstSuccEdges] (.addEdge this sourceNode edge)))
+
+  (method ^:private addEdge ^void [this ^DirectNode sourceNode ^StatEdge edge]
+    (let [edgeType (.getType edge)
+          destination (.getDestination edge)]
+      (.saveEdge this sourceNode destination edgeType)))
+
+  (method ^:private saveEdge ^void [this ^DirectNode sourceNode ^Statement destination ^int edgeType]
+    (.add (.-indirectEdges this) (Edge. sourceNode destination edgeType)))
+
+  (method ^:private addEdgeIfPossible ^void [this ^Statement predEdge ^Statement stat]
+    (let [lastBasic (cast DirectNode (.get (.-mapRegularDestinationNodes this) predEdge))]
+      (when (some? lastBasic)
+        (.add (.-indirectEdges this)
+              (Edge. lastBasic stat FlattenStatementsHelper$Edge$Type/REGULAR)))))
+
+  (method ^:private setEdges ^void [this]
+    (for-each [^Edge edge (.-indirectEdges this)]
+      (let [source (.-source edge)
+            ^:mutable dest (.getDestination this edge)]
+        (when (nil? dest)
+          (DotExporter/toDotFile (.-graph this) (.-mt (.-root this)) "errorDGraph")
+          (throw (IllegalStateException.
+                   (java-str "Could not find destination nodes for stat id "
+                             (.-stat edge)
+                             " from source "
+                             source))))
+        (when (identical? (.-type edge) FlattenStatementsHelper$Edge$Type/FINALLY_EXIT)
+          (when (or (nil? (.-tryFinally source))
+                    (not (identical? (.-type (.-tryFinally source)) DirectNodeType/FINALLY_END)))
+            (continue))
+          (set! dest (.-tryFinally source)))
+        (let [^DirectEdge diedge (if (identical?
+                                       (.-type edge)
+                                       FlattenStatementsHelper$Edge$Type/EXCEPTION)
+                                     (DirectEdge/exception source dest)
+                                     (DirectEdge/of source dest))]
+          (.addSuccessor source diedge)
+          (when (and (.containsKey (.-mapPosIfBranch this) source)
+                     (not (identical? (.-stat edge) (.get (.-mapPosIfBranch this) source))))
+            (.put (.-mapNegIfBranch (.-graph this)) (.-id source) (.-id dest)))))))
+
+  (method ^:public getDirectNode ^DirectNode [this ^Statement stat]
+    (cast DirectNode (.get (.-mapRegularDestinationNodes this) stat)))
+
+  (method ^:private getDestination ^DirectNode [this ^Edge edge]
+    (cast DirectNode
+          (.get (if (identical? (.-type edge) FlattenStatementsHelper$Edge$Type/CONTINUE)
+                    (.-mapContinueDestinationNodes this)
+                    (.-mapRegularDestinationNodes this))
+                (.-stat edge))))
+
+  (defclass ^:private ^:static Edge
+    (field ^:public ^DirectNode source)
+
+    (field ^:public ^Statement stat)
+
+    (field ^:final ^Type type)
+
+    (constructor [this ^DirectNode source ^Statement stat ^int edgetype]
+      (set! (.-source this) source)
+      (set! (.-stat this) stat)
+      (cond
+        (== edgetype 8) (set! (.-type this) Type/CONTINUE)
+        (== edgetype 32) (set! (.-type this) Type/FINALLY_EXIT)
+        (== edgetype 2) (set! (.-type this) Type/EXCEPTION)
+        :else (set! (.-type this) Type/REGULAR)))
+
+    (constructor [this ^DirectNode source ^Statement stat ^Type type]
+      (set! (.-source this) source)
+      (set! (.-stat this) stat)
+      (set! (.-type this) type))
+
+    (method ^:public equals ^boolean [this o]
+      (cond
+        (identical? this o) true
+        (and (some? o) (identical? (.getClass this) (.getClass o)))
+          (let [edge (cast Edge o)]
+            (and (and (identical? (.-type this) (.-type edge))
+                      (Objects/equals (.-source this) (.-source edge)))
+                 (Objects/equals (.-stat this) (.-stat edge))))
+        :else false))
+
+    (method ^:public toString ^String [this]
+      (java-str "Source: " (.-source this) " Dest: " (.-stat this) " Edge: " (.-type this)))
+
+    (method ^:public hashCode ^int [this]
+      (Objects/hash (.-source this) (.-stat this) (.-type this)))
+
+    (defclass ^:enum Type
+      (constants REGULAR CONTINUE EXCEPTION FINALLY_EXIT))))

@@ -1,0 +1,653 @@
+;; OCaml's runtime as Java forms: the values' representation and the primitives the translator
+;; (arbace.o2j) calls (doc/ocaml/OCAML-SURVEY.md, "As built: O6 (write-ahead)", OC82):
+;;
+;;   int, char, bool, unit   java.lang.Long (63 bits: arithmetic wraps at 63 bits)
+;;   float                   java.lang.Double
+;;   string, bytes           byte/1 (one type: strings are bytes never mutated)
+;;   float array, record     double/1 (Double_array_tag)
+;;   block                   Block (tag and fields; arrays of other values are blocks of tag 0)
+;;   function                Closure (Pap, Native)
+;;   int32                   java.lang.Integer; int64 I64; nativeint NInt
+;;   other custom blocks     Custom (an identifier and the runtime's object)
+;;   an effect's stack       Fiber
+;;
+;; The externals ("caml_..." C names) are static methods of the Ext* classes, of the same name.
+
+(in-ns 'ocaml.rt)
+
+(import '(java.util Arrays HashMap))
+
+(defclass ^:public ^:final Rt
+
+  (field ^:public ^:static ^:final UNIT (Long/valueOf 0))
+  (field ^:public ^:static ^:final TRUE (Long/valueOf 1))
+  (field ^:public ^:static ^:final FALSE (Long/valueOf 0))
+  (field ^:public ^:static ^:final ^long MAX_INT 4611686018427387903)
+  (field ^:public ^:static ^:final ^long MIN_INT -4611686018427387904)
+
+  ;; Sys.backend_type: 0 Native (the compiled program's, the default), 1 Bytecode
+  (field ^:public ^:static ^long backendType 0)
+
+  ;; the program's arguments (Sys.argv), the executable's name first
+  (field ^:public ^:static ^String/1 argv (new String/1 [""]))
+
+  ;; ---- the predefined exceptions (Predef's, in its order: their identifiers are -1 ... -12)
+
+  (field ^:public ^:static ^:final Out_of_memory (Rt/predef "Out_of_memory" 0))
+  (field ^:public ^:static ^:final Sys_error (Rt/predef "Sys_error" 1))
+  (field ^:public ^:static ^:final Failure (Rt/predef "Failure" 2))
+  (field ^:public ^:static ^:final Invalid_argument (Rt/predef "Invalid_argument" 3))
+  (field ^:public ^:static ^:final End_of_file (Rt/predef "End_of_file" 4))
+  (field ^:public ^:static ^:final Division_by_zero (Rt/predef "Division_by_zero" 5))
+  (field ^:public ^:static ^:final Not_found (Rt/predef "Not_found" 6))
+  (field ^:public ^:static ^:final Match_failure (Rt/predef "Match_failure" 7))
+  (field ^:public ^:static ^:final Stack_overflow (Rt/predef "Stack_overflow" 8))
+  (field ^:public ^:static ^:final Sys_blocked_io (Rt/predef "Sys_blocked_io" 9))
+  (field ^:public ^:static ^:final Assert_failure (Rt/predef "Assert_failure" 10))
+  (field ^:public ^:static ^:final Undefined_recursive_module (Rt/predef "Undefined_recursive_module" 11))
+
+  (method ^:static predef [^String name ^int i]
+    (Block. 248 (new Object/1 [(Rt/s name) (Long/valueOf (unchecked-subtract (unchecked-negate (long i)) 1))])))
+
+  ;; ---- the call depth (OC92 (a)): translated code does not count its depth and Go's stack overflow is fatal, so every
+  ;; function the translator writes counts its calls here, the depth of the thread that holds the runtime's lock (Gil
+  ;; keeps each thread's while it waits): beyond DEPTH_LIMIT (oi's DepthLimit, OC69 (a)) a call raises Stack_overflow;
+  ;; a handler (trywith) puts back the depth it was entered at
+  (field ^:public ^:static ^int depth 0)
+  (field ^:public ^:static ^:final ^int DEPTH_LIMIT (Rt/depthLimit))
+  ;; O2J_DEPTH_LIMIT overrides it (measurements); OCAMLRUNPARAM's l in four-word frames when less (OC216 (a), oi's stackDepthLimit)
+  (method ^:static depthLimit ^int []
+    (let [v (System/getenv "O2J_DEPTH_LIMIT")]
+      (if (nil? v)
+        (let [d (unchecked-divide (ExtCore/stackWords) 4)] (if (< d 200000) (unchecked-int d) (int 200000)))
+        (Integer/parseInt v))))
+  ;; (queue 453) a call's entry and a loop's turn test one counter (ticks): o2j writes them in place, Rt/enter's and Rt/tick's
+  ;; frames gone (each interpreted call a frame and its arrays: the collector's work at the light level). A pending action forces
+  ;; the slow path at the next turn (Rt/force: a signal posted, a Memprof callback queued), the finalisers' poll counts the turns
+  ;; it skipped (ExtGc/finPollN), and near DEPTH_LIMIT every entry takes the slow path (ticks kept above 128), so Stack_overflow
+  ;; comes at the depth it came at
+  (method ^:public ^:static enter ^void []
+    (set! depth (unchecked-inc-int depth))
+    (set! ticks (unchecked-inc-int ticks))
+    (when (> ticks 128) (Rt/enterSlow)))
+  ;; an entry's slow path: the turn's work at the caller's depth, then the depth's limit
+  (method ^:public ^:static enterSlow ^void []
+    (set! depth (unchecked-dec-int depth))
+    (Rt/tickSlow)
+    (set! depth (unchecked-inc-int depth))
+    (when (> depth DEPTH_LIMIT)
+      (set! depth (unchecked-dec-int depth))
+      (throw (Exn. Stack_overflow))))
+  (method ^:public ^:static leave ^void [] (set! depth (unchecked-dec-int depth)))
+  ;; ---- the light level's interpreted depth (oc-tail, 2026-11-26): the Java forms' interpreter throws StackOverflowError past
+  ;; 10,000 nested interpreted calls on one thread (arbace.lang.Compiler's CF$Rt/MAX_DEPTH, J2G-SPEC §10.5: Go's stack overflow is
+  ;; fatal), far below DEPTH_LIMIT. A call entered more than HOP OCaml calls deeper than its thread's base (hopBase) goes on on
+  ;; another Java thread, a worker idle at the interpreter's depth 0 on a Go stack of its own: the caller waits for it, the worker
+  ;; runs the call as the same OCaml thread (its TState, its Memprof state; the runtime's lock stays held, as the caller holds it
+  ;; while it waits) and hands its result or exception back to the caller, then waits for another call (hopIdle, under the lock).
+  ;; One OCaml call is one interpreted frame (the closure's method, o2j's in-place entry), a few through Rt/ap or a C callback: HOP
+  ;; 1,000 keeps a thread's frames well below 10,000. Rt/depth goes on across the threads, so Stack_overflow comes at DEPTH_LIMIT
+  ;; as before. The test is the entry's slow path's, once in 128 turns; past HOP every slow path is taken (tickSlow), so the next
+  ;; entry moves (the call the first test met may be a leaf, filter's predicate, while the recursion goes on on the caller's
+  ;; thread). HOP 0 is off: the compiled level, whose depth is Go's stack. LIGHT: the light level's runner (test/ocaml/o2j/run.ae)
+  ;; sets the property ocaml.rt.light; O2J_HOP_DEPTH overrides HOP
+  (field ^:public ^:static ^:final ^boolean LIGHT (some? (System/getProperty "ocaml.rt.light")))
+  (field ^:public ^:static ^int hopBase 0)
+  (field ^:public ^:static ^:final ^int HOP (Rt/hopDepth))
+  (field ^:static ^:final ^java.util.ArrayDeque hopIdle (java.util.ArrayDeque.))
+  (method ^:static hopDepth ^int []
+    (let [e (System/getenv "O2J_HOP_DEPTH")]
+      (cond (some? e) (Integer/parseInt e)
+            LIGHT (int 1000)
+            :else (int 0))))
+  ;; whether a call entered now goes on on another thread
+  (method ^:static hopDue ^boolean [] (if (> HOP 0) (> (unchecked-subtract-int depth hopBase) HOP) false))
+  ;; an entry's slow path (enterSlow), then whether the call goes on on another thread
+  (method ^:public ^:static enterHop ^boolean []
+    (Rt/enterSlow)
+    (Rt/hopDue))
+  ;; an idle worker's queue, or a new worker's: each call it takes [c args TState Memprof-state reply] is run, its outcome
+  ;; [result exception] put on reply
+  (method ^:static hopWorker ^java.util.concurrent.SynchronousQueue []
+    (let [w (.pollLast hopIdle)]
+      (if (some? w)
+        (cast java.util.concurrent.SynchronousQueue w)
+        (let [q (java.util.concurrent.SynchronousQueue.)
+              t (Thread. (lambda Runnable []
+                           (loop []
+                             (let [m (cast Object/1 (.take q)) out (new Object/1 2)]
+                               (.set Effects/CUR (aget m 2))
+                               (ExtGc/mpAdopt (aget m 3))
+                               (try (aset out 0 (.exact (cast Closure (aget m 0)) (cast Object/1 (aget m 1))))
+                                    (catch Throwable e (aset out 1 e)))
+                               (.put (cast java.util.concurrent.SynchronousQueue (aget m 4)) out)
+                               (recur)))))]
+          (.setDaemon t true)
+          (.start t)
+          q))))
+  ;; closure c's call with args again on a worker (its entry's depth given back: the call counts itself there)
+  (method ^:public ^:static hop [^Closure c ^Object/1 args]
+    (set! depth (unchecked-dec-int depth))
+    (let [base hopBase w (Rt/hopWorker) reply (java.util.concurrent.SynchronousQueue.)]
+      (set! hopBase depth)
+      (let [out (try (.put w (new Object/1 [c args (Effects/st) (ExtGc/mpThread) reply]))
+                     (cast Object/1 (.take reply))
+                     ;; the caller still past HOP: its next entry tested too (the worker's last slow path cleared the turns)
+                     (finally (set! hopBase base)
+                              (.addLast hopIdle w)
+                              (when (Rt/hopDue) (set! ticks 129))))
+            e (aget out 1)]
+        (when (some? e) (throw (cast Throwable e)))
+        (aget out 0))))
+  ;; a call's or a loop's turn (oi's tick): while other domains run, every 128 turns the thread lets them run (Gil/yield), as
+  ;; OCaml's domains run in parallel (a domain spinning on a reference another one sets, parallel/pingpong)
+  (field ^:public ^:static ^int ticks 0)
+  (method ^:public ^:static tick ^void []
+    (set! ticks (unchecked-inc-int ticks))
+    (when (> ticks 128) (Rt/tickSlow)))
+  ;; a pending action's turn at the next entry or loop turn
+  (method ^:public ^:static force ^void [] (set! ticks 129))
+  ;; a turn's work once its counter or a pending action asks for it (ticks counted by the caller)
+  (method ^:public ^:static tickSlow ^void []
+    (when (not (== ExtSignal/pending 0)) (ExtSignal/process))
+    ;; the finalisers of the values a collection cleared (ExtGc, OC192 (a)), as a pending action, the turns since the last poll counted
+    (when (not (== ExtGc/finCount 0)) (ExtGc/finPollN ticks))
+    ;; Gc.Memprof's queued callbacks (ExtGc/memprofRun)
+    (when (not (== ExtGc/memprofPending 0)) (ExtGc/memprofRun))
+    (when (or (> Effects/domainsRunning 0) ExtSignal/watching) (Gil/yield))
+    ;; every turn the slow one again while an action is still pending (a masked signal, a callback kept) or the depth is near its
+    ;; limit (an entry's 128 unchecked turns), or (oc-tail) a call is due to go on on a fresh thread: a loop's turn that took the
+    ;; slow path leaves it to the next entry (enterHop), which a recursion whose turns fall in step with the 128 would never reach
+    (set! ticks (if (or (not (== ExtSignal/pending 0)) (not (== ExtGc/memprofPending 0))
+                        (> depth (unchecked-subtract-int DEPTH_LIMIT 256))
+                        (Rt/hopDue))
+                  129 0)))
+  ;; the result of a letrec group function's body (TailCall, OC84 (c)): the tail calls it returns made in turn, in this frame;
+  ;; (queue 604) and a Tail's (a tail call returned at the light level), each made as from a tail call (tok), so that its own deep
+  ;; tail call returns here in turn
+  (method ^:public ^:static bounce [r]
+    (loop [x r]
+      (cond (instance? TailCall x) (let [t (cast TailCall x)] (recur (.tb (.-c t) (.-args t))))
+            (instance? Tail x) (let [t (cast Tail x)] (set! tok true) (recur (Rt/ap (.-f t) (.-args t))))
+            :else x)))
+  ;; (queue 604) the light level's tail calls (o2j's tail-form): tok is true from a tail call's site to its callee's entry, which takes
+  ;; it (o2j's entered: ok$) and clears it, so a function entered from no tail call (a non-tail site, the runtime's calls, a hop)
+  ;; sees false; a function entered from a tail call may return its own tail call as a Tail once its thread's frames are deeper than
+  ;; TAIL_DEPTH, else it calls it in place; one entered from no tail call makes its tail calls' Tails (bounce). The runtime's own
+  ;; closures (Native, OiFn) clear it at their entry
+  (field ^:public ^:static ^boolean tok false)
+  (field ^:public ^:static ^:final ^int TAIL_DEPTH 256)
+
+  ;; the values registered by name (caml_register_named_value)
+  (field ^:public ^:static ^:final ^HashMap named (HashMap.))
+
+  ;; ---- ints
+
+  ;; (queue 414: the light level's speed) the hot primitives below box by Java's conversion (a long returned as an Object) and
+  ;; unbox by (long (cast Long x)), never by Long/valueOf or .longValue: the Java forms' interpreter runs a conversion as its own
+  ;; node and a call of a host method by reflection, about four times slower; and they test their arguments in place (instance?)
+  ;; rather than calling Rt/l, each interpreted call a frame
+  (method ^:public ^:static box [^long x] x)
+  (method ^:public ^:static wrap [^long x] (bit-shift-right (bit-shift-left x 1) 1))
+  (method ^:public ^:static notInt ^RuntimeException [x] (Rt/internal (java-str "not an int: " (Rt/describe x))))
+  ;; the error of a binary primitive's: its first argument that is not an int (Rt/l's order)
+  (method ^:public ^:static notInts ^RuntimeException [a b] (Rt/notInt (if (instance? Long a) b a)))
+  (method ^:public ^:static l ^long [x]
+    (if (instance? Long x) (long (cast Long x)) (throw (Rt/notInt x))))
+  (method ^:public ^:static ii ^int [x] (if (instance? Long x) (unchecked-int (long (cast Long x))) (throw (Rt/notInt x))))
+  ;; a test: an int is false when 0; any other value (a block: a list's cons, Some) true
+  (method ^:public ^:static t ^boolean [x] (if (instance? Long x) (not (== 0 (long (cast Long x)))) true))
+  (method ^:public ^:static b [^boolean c] (if c TRUE FALSE))
+
+  (method ^:public ^:static neg [a] (if (instance? Long a) (bit-shift-right (bit-shift-left (unchecked-negate (long (cast Long a))) 1) 1) (throw (Rt/notInt a))))
+  (method ^:public ^:static add [a b] (if (and (instance? Long a) (instance? Long b)) (bit-shift-right (bit-shift-left (unchecked-add (long (cast Long a)) (long (cast Long b))) 1) 1) (throw (Rt/notInts a b))))
+  (method ^:public ^:static sub [a b] (if (and (instance? Long a) (instance? Long b)) (bit-shift-right (bit-shift-left (unchecked-subtract (long (cast Long a)) (long (cast Long b))) 1) 1) (throw (Rt/notInts a b))))
+  (method ^:public ^:static mul [a b] (if (and (instance? Long a) (instance? Long b)) (bit-shift-right (bit-shift-left (unchecked-multiply (long (cast Long a)) (long (cast Long b))) 1) 1) (throw (Rt/notInts a b))))
+  (method ^:public ^:static offset [a ^long n] (if (instance? Long a) (bit-shift-right (bit-shift-left (unchecked-add (long (cast Long a)) n) 1) 1) (throw (Rt/notInt a))))
+  (method ^:public ^:static div [a b]
+    (let [y (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b)))]
+      (when (== y 0) (throw (Exn. Division_by_zero)))
+      (bit-shift-right (bit-shift-left (unchecked-divide (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a))) y) 1) 1)))
+  (method ^:public ^:static mod [a b]
+    (let [y (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b)))]
+      (when (== y 0) (throw (Exn. Division_by_zero)))
+      (bit-shift-right (bit-shift-left (unchecked-remainder (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a))) y) 1) 1)))
+  (method ^:public ^:static land [a b] (if (and (instance? Long a) (instance? Long b)) (bit-and (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static lor [a b] (if (and (instance? Long a) (instance? Long b)) (bit-or (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static lxor [a b] (if (and (instance? Long a) (instance? Long b)) (bit-xor (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static lsl [a b] (if (and (instance? Long a) (instance? Long b)) (bit-shift-right (bit-shift-left (bit-shift-left (long (cast Long a)) (bit-and (long (cast Long b)) 63)) 1) 1) (throw (Rt/notInts a b))))
+  (method ^:public ^:static lsr [a b]
+    (bit-shift-right (bit-shift-left (unsigned-bit-shift-right (bit-and (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a))) 9223372036854775807) (bit-and (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b))) 63)) 1) 1))
+  (method ^:public ^:static asr [a b]
+    (let [s (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b)))] (bit-shift-right (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a))) (if (or (< s 0) (> s 62)) 62 s))))
+  (method ^:public ^:static lt ^boolean [a b] (if (and (instance? Long a) (instance? Long b)) (< (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static le ^boolean [a b] (if (and (instance? Long a) (instance? Long b)) (<= (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static gt ^boolean [a b] (if (and (instance? Long a) (instance? Long b)) (> (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static ge ^boolean [a b] (if (and (instance? Long a) (instance? Long b)) (>= (long (cast Long a)) (long (cast Long b))) (throw (Rt/notInts a b))))
+  (method ^:public ^:static compareInts [a b]
+    (let [x (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a))) y (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b)))] (if (< x y) (long -1) (if (> x y) (long 1) (long 0)))))
+  ;; isout: (unsigned) b > a
+  (method ^:public ^:static isout ^boolean [a b] (> (Long/compareUnsigned (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b))) (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a)))) 0))
+  (method ^:public ^:static bswap16 [a]
+    (let [x (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a)))] (Long/valueOf (bit-or (bit-shift-left (bit-and x 255) 8) (bit-and (bit-shift-right x 8) 255)))))
+
+  ;; ---- physical equality: numbers by value (floats by their bits), the rest by identity
+
+  (method ^:public ^:static eq ^boolean [a b]
+    (cond (identical? a b) true
+          (instance? Long a) (and (instance? Long b) (== (long (cast Long a)) (long (cast Long b))))
+          (instance? Double a) (and (instance? Double b)
+                                    (== (Double/doubleToRawLongBits (.doubleValue (cast Double a)))
+                                        (Double/doubleToRawLongBits (.doubleValue (cast Double b)))))
+          (instance? Integer a) (and (instance? Integer b) (== (.intValue (cast Integer a)) (.intValue (cast Integer b))))
+          (instance? I64 a) (and (instance? I64 b) (== (.-v (cast I64 a)) (.-v (cast I64 b))))
+          (instance? NInt a) (and (instance? NInt b) (== (.-v (cast NInt a)) (.-v (cast NInt b))))
+          :else false))
+
+  ;; ---- floats
+
+  (method ^:public ^:static d ^double [x] (double (cast Double x)))
+  (method ^:public ^:static fbox [^double x] x)
+  (method ^:public ^:static fneg [a] (unchecked-negate (double (cast Double a))))
+  (method ^:public ^:static fabs [a] (Double/valueOf (Math/abs (Rt/d a))))
+  (method ^:public ^:static fadd [a b] (unchecked-add (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static fsub [a b] (unchecked-subtract (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static fmul [a b] (unchecked-multiply (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static fdiv [a b] (unchecked-divide (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static feq ^boolean [a b] (== (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static flt ^boolean [a b] (< (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static fle ^boolean [a b] (<= (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static fgt ^boolean [a b] (> (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static fge ^boolean [a b] (>= (double (cast Double a)) (double (cast Double b))))
+  (method ^:public ^:static compareDoubles ^long [^double x ^double y]
+    (cond (< x y) -1
+          (> x y) 1
+          (== x y) 0
+          (Double/isNaN x) (if (Double/isNaN y) 0 -1)
+          :else 1))
+  (method ^:public ^:static compareFloats [a b] (Long/valueOf (Rt/compareDoubles (Rt/d a) (Rt/d b))))
+  (method ^:public ^:static floatToInt ^long [^double f]
+    (if (or (Double/isNaN f) (>= f 9.223372036854775807E18) (< f -9.223372036854775808E18))
+      0
+      (bit-shift-right (bit-shift-left (unchecked-long f) 1) 1)))
+  (method ^:public ^:static intOfFloat [a] (Long/valueOf (Rt/floatToInt (Rt/d a))))
+  (method ^:public ^:static floatOfInt [a] (if (instance? Long a) (double (long (cast Long a))) (throw (Rt/notInt a))))
+
+  ;; ---- the boxed integers
+
+  (method ^:public ^:static bv ^long [x]
+    (cond (instance? Integer x) (long (.intValue (cast Integer x)))
+          (instance? I64 x) (.-v (cast I64 x))
+          (instance? NInt x) (.-v (cast NInt x))
+          :else (throw (Rt/internal (java-str "not a boxed integer: " (Rt/describe x))))))
+  ;; kind: 0 int32, 1 int64, 2 nativeint
+  (method ^:public ^:static mkb [^int kind ^long x]
+    (switch kind
+      0 (Integer/valueOf (unchecked-int x))
+      1 (I64. x)
+      (NInt. x)))
+  (method ^:public ^:static bint [^int kind ^String op a b]
+    (let [x (Rt/bv a)
+          ^int w (if (== kind 0) 32 64)]
+      (switch op
+        "add" (Rt/mkb kind (unchecked-add x (Rt/bv b)))
+        "sub" (Rt/mkb kind (unchecked-subtract x (Rt/bv b)))
+        "mul" (Rt/mkb kind (unchecked-multiply x (Rt/bv b)))
+        ("div" "div_unsafe")
+        (let [y (Rt/bv b)]
+          (when (== y 0) (throw (Exn. Division_by_zero)))
+          (Rt/mkb kind (if (== y -1) (unchecked-negate x) (unchecked-divide x y))))
+        ("mod" "mod_unsafe")
+        (let [y (Rt/bv b)]
+          (when (== y 0) (throw (Exn. Division_by_zero)))
+          (Rt/mkb kind (if (== y -1) 0 (unchecked-remainder x y))))
+        "and" (Rt/mkb kind (bit-and x (Rt/bv b)))
+        "or" (Rt/mkb kind (bit-or x (Rt/bv b)))
+        "xor" (Rt/mkb kind (bit-xor x (Rt/bv b)))
+        "lsl" (Rt/mkb kind (bit-shift-left x (bit-and (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b))) (long (unchecked-dec-int w)))))
+        "lsr" (let [s (bit-and (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b))) (long (unchecked-dec-int w)))]
+                (if (== w 32)
+                  (Rt/mkb kind (unsigned-bit-shift-right (bit-and x 4294967295) s))
+                  (Rt/mkb kind (unsigned-bit-shift-right x s))))
+        "asr" (Rt/mkb kind (bit-shift-right x (bit-and (if (instance? Long b) (long (cast Long b)) (throw (Rt/notInt b))) (long (unchecked-dec-int w)))))
+        "==" (Rt/b (== x (Rt/bv b)))
+        "!=" (Rt/b (not (== x (Rt/bv b))))
+        "<" (Rt/b (< x (Rt/bv b)))
+        "<=" (Rt/b (<= x (Rt/bv b)))
+        ">" (Rt/b (> x (Rt/bv b)))
+        ">=" (Rt/b (>= x (Rt/bv b)))
+        "neg" (Rt/mkb kind (unchecked-negate x))
+        "to_int" (Rt/wrap x)
+        "bswap" (if (== w 32)
+                  (Rt/mkb kind (long (Integer/reverseBytes (unchecked-int x))))
+                  (Rt/mkb kind (Long/reverseBytes x)))
+        (throw (Rt/internal (java-str "boxed integer primitive " op))))))
+  (method ^:public ^:static bintOfInt [^int kind a] (Rt/mkb kind (if (instance? Long a) (long (cast Long a)) (throw (Rt/notInt a)))))
+  (method ^:public ^:static compareBints [a b]
+    (let [x (Rt/bv a) y (Rt/bv b)] (if (< x y) -1 (if (> x y) 1 0))))
+
+  ;; ---- Gc's words (OC218 (a), queue 331; oi's ext_sys.go countWords): an allocation of OCaml's bytecode counted at its making by
+  ;; its wosize plus its header in the minor heap (above Max_young_wosize, 256, in the major heap): the Lambda's blocks and the
+  ;; allocating externals' results (Rt/counted). The AOT levels count as ocamlopt allocates (Sys.backend_type is Native): a float's
+  ;; box is not counted (ocamlopt unboxes the arithmetic and Gc.minor_words' result), where oi counts the bytecode's boxes; not
+  ;; yet closures or the runtime's own blocks
+
+  (field ^:public ^:static ^long minorWords 0)
+  (field ^:public ^:static ^long majorWords 0)
+  (method ^:public ^:static words ^void [^long wosize] (Rt/wordsV wosize nil))
+  ;; (queue 438) the allocation of v, the value a Gc.Memprof profile tracks (OC218's heap model, ExtGc/memprofAlloc)
+  (method ^:public ^:static wordsV ^void [^long wosize v]
+    (when (> wosize 0)
+      (if (> wosize 256)
+        (set! majorWords (unchecked-add majorWords (unchecked-inc wosize)))
+        (set! minorWords (unchecked-add minorWords (unchecked-inc wosize))))
+      (when ExtGc/memprofSampling (ExtGc/memprofAlloc wosize v))))
+  (method ^:public ^:static counted [v]
+    (cond (instance? Block v) (Rt/wordsV (alength (.-f (cast Block v))) v)
+          (instance? double/1 v) (Rt/wordsV (alength (cast double/1 v)) v)
+          (instance? byte/1 v) (Rt/wordsV (unchecked-inc (unchecked-divide (long (alength (cast byte/1 v))) 8)) v)
+          :else nil)
+    v)
+  ;; (queue 438) the Lambda's duprecord and duparray (caml_obj_dup, as ocamlopt allocates them) and array literals counted
+  (method ^:public ^:static dupc [x] (Rt/counted (Rt/dup x)))
+
+  ;; ---- blocks
+
+  (method ^:public ^:static block [^int tag ^Object/1 fields]
+    ;; an allocation is a poll point once a stub's signal waits for one (ExtSignal/allocPoll, CApi's call3), or (oc-tail) the finalisers
+    ;; a stub's major cycle fired (ExtGc/cMajorCycle)
+    (when ExtSignal/allocPoll
+      (when (not (== ExtSignal/pending 0)) (ExtSignal/process))
+      (when ExtGc/finAllocDue (ExtGc/finAllocRun)))
+    ;; Rt/wordsV in place (queue 414), counted once the value exists (queue 438: memprof tracks it)
+    (let [w (alength fields)
+          v (if (== tag 254)
+              (let [a (new double/1 w)]
+                (loop [^int i 0] (when (< i w) (aset a i (Rt/d (aget fields i))) (recur (unchecked-inc-int i))))
+                a)
+              (Block. tag fields))]
+      (when (> w 0)
+        (if (> w 256)
+          (set! majorWords (unchecked-add majorWords (unchecked-inc (long w))))
+          (set! minorWords (unchecked-add minorWords (unchecked-inc (long w)))))
+        (when ExtGc/memprofSampling (ExtGc/memprofAlloc (long w) v)))
+      v))
+
+  (method ^:public ^:static field [x ^int n]
+    (cond (instance? Block x) (aget (.-f (cast Block x)) n)
+          (instance? double/1 x) (Double/valueOf (aget (cast double/1 x) n))
+          (and (instance? Closure x) (== n 0)) x
+          :else (throw (Rt/internal (java-str "field " n " of " (Rt/describe x))))))
+  (method ^:public ^:static setField [x ^int n v]
+    (cond (instance? Block x) (aset (.-f (cast Block x)) n v)
+          (instance? double/1 x) (aset (cast double/1 x) n (Rt/d v))
+          :else (throw (Rt/internal (java-str "setfield " n " of " (Rt/describe x)))))
+    UNIT)
+  (method ^:public ^:static floatField [x ^int n] (Double/valueOf (aget (cast double/1 x) n)))
+  (method ^:public ^:static setFloatField [x ^int n v] (aset (cast double/1 x) n (Rt/d v)) UNIT)
+  (method ^:public ^:static isint ^boolean [x] (instance? Long x))
+
+  (method ^:public ^:static dup [x]
+    (cond (instance? Block x) (let [b (cast Block x)] (Block. (.-tag b) (.clone (.-f b))))
+          (instance? double/1 x) (.clone (cast double/1 x))
+          (instance? byte/1 x) (.clone (cast byte/1 x))
+          :else x))
+
+  ;; Obj.tag's view of a value
+  (method ^:public ^:static tag ^int [x]
+    (cond (instance? Long x) 1000
+          (instance? Block x) (.-tag (cast Block x))
+          (instance? Double x) 253
+          (instance? byte/1 x) 252
+          (instance? double/1 x) 254
+          (instance? Closure x) 247
+          (or (instance? Integer x) (instance? I64 x) (instance? NInt x) (instance? Custom x)) 255
+          (instance? Fiber x) 245
+          :else 1001))
+  (method ^:public ^:static size ^int [x]
+    (cond (instance? Block x) (alength (.-f (cast Block x)))
+          (instance? double/1 x) (alength (cast double/1 x))
+          (instance? byte/1 x) (unchecked-divide-int (unchecked-add-int (alength (cast byte/1 x)) 8) 8)
+          (instance? Double x) 1
+          (or (instance? Integer x) (instance? I64 x) (instance? NInt x) (instance? Custom x)) 2
+          (instance? Closure x) 2
+          :else 0))
+
+  ;; ---- arrays (kind: the Lambda's "gen", "addr", "int", "float")
+
+  (method ^:public ^:static alen ^int [a]
+    (if (instance? double/1 a) (alength (cast double/1 a)) (alength (.-f (cast Block a)))))
+  (method ^:public ^:static aget [a i]
+    (let [k (if (instance? Long i) (unchecked-int (long (cast Long i))) (throw (Rt/notInt i)))]
+      (if (instance? double/1 a)
+        (aget (cast double/1 a) k)
+        (aget (.-f (cast Block a)) k))))
+  (method ^:public ^:static aset [a i v]
+    (let [k (if (instance? Long i) (unchecked-int (long (cast Long i))) (throw (Rt/notInt i)))]
+      (if (instance? double/1 a)
+        (aset (cast double/1 a) k (double (cast Double v)))
+        (aset (.-f (cast Block a)) k v)))
+    UNIT)
+  (method ^:public ^:static boundError []
+    (Exn. (Block. 0 (new Object/1 [Invalid_argument (Rt/s "index out of bounds")]))))
+  (method ^:public ^:static agetChecked [a i]
+    (let [k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i)))]
+      (if (instance? double/1 a)
+        (let [d (cast double/1 a)]
+          (when (or (< k 0) (>= k (alength d))) (throw (Rt/boundError)))
+          (aget d (unchecked-int k)))
+        (let [f (.-f (cast Block a))]
+          (when (or (< k 0) (>= k (alength f))) (throw (Rt/boundError)))
+          (aget f (unchecked-int k))))))
+  (method ^:public ^:static asetChecked [a i v]
+    (let [k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i)))]
+      (if (instance? double/1 a)
+        (let [d (cast double/1 a)]
+          (when (or (< k 0) (>= k (alength d))) (throw (Rt/boundError)))
+          (aset d (unchecked-int k) (double (cast Double v))))
+        (let [f (.-f (cast Block a))]
+          (when (or (< k 0) (>= k (alength f))) (throw (Rt/boundError)))
+          (aset f (unchecked-int k) v)))
+      UNIT))
+  (method ^:public ^:static alenv [a] (long (Rt/alen a)))
+  (method ^:public ^:static makeArray [^String kind ^Object/1 xs]
+    (cond (== (alength xs) 0) (Block. 0 xs)
+          (or (.equals kind "float") (and (.equals kind "gen") (instance? Double (aget xs 0))))
+          (Rt/block 254 xs)
+          :else (Rt/block 0 xs)))
+
+  ;; ---- strings and bytes
+
+  ;; a Java string of chars 0-255 as OCaml's bytes (the translator's constants)
+  (method ^:public ^:static s [^String x]
+    (let [n (.length x) b (new byte/1 n)]
+      (loop [^int i 0] (when (< i n) (aset b i (unchecked-byte (.charAt x i))) (recur (unchecked-inc-int i))))
+      b))
+  ;; OCaml's bytes as a Java string of chars 0-255 (string switches)
+  (method ^:public ^:static js ^String [x]
+    (let [b (cast byte/1 x) n (alength b) c (new char/1 n)]
+      (loop [^int i 0] (when (< i n) (aset c i (unchecked-char (bit-and (long (aget b i)) 255))) (recur (unchecked-inc-int i))))
+      (String. c)))
+  ;; OCaml's bytes as Java text, UTF-8 (messages, file names)
+  (method ^:public ^:static utf8 ^String [x] (String. (cast byte/1 x) java.nio.charset.StandardCharsets/UTF_8))
+  (method ^:public ^:static ofUtf8 [^String x] (.getBytes x java.nio.charset.StandardCharsets/UTF_8))
+  (method ^:public ^:static slen [x] (long (alength (cast byte/1 x))))
+  (method ^:public ^:static sget [x i] (bit-and (long (aget (cast byte/1 x) (if (instance? Long i) (unchecked-int (long (cast Long i))) (throw (Rt/notInt i))))) 255))
+  ;; (oc-design, the opam expect tests at the light level) %string_unsafe_get past the end, inside the string's block: OCaml's padding,
+  ;; zeros and in the block's last byte the padding's length less one, as a string's block of wosize words ends (oi's unsafeByte,
+  ;; queue 547: re's Compile.Stream.feed reads bytes past its subject with String.unsafe_get, then fails a bound check); the light
+  ;; level's sget past the array's length (arbace.o2j's light-prim), the compiled level's sget as before
+  (method ^:public ^:static sgetPad [x i]
+    (let [b (cast byte/1 x)
+          n (long (alength b))
+          k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i)))
+          last (unchecked-dec (unchecked-multiply 8 (quot (unchecked-add n 8) 8)))]
+      (cond (or (< k n) (> k last)) (Long/valueOf (bit-and (long (aget b (unchecked-int k))) 255))
+            (< k last) (Long/valueOf 0)
+            :else (Long/valueOf (unchecked-subtract last n)))))
+  (method ^:public ^:static sgetChecked [x i]
+    (let [k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i))) b (cast byte/1 x)]
+      (when (or (< k 0) (>= k (alength b))) (throw (Rt/boundError)))
+      (bit-and (long (aget b (unchecked-int k))) 255)))
+  (method ^:public ^:static sset [x i c] (aset (cast byte/1 x) (if (instance? Long i) (unchecked-int (long (cast Long i))) (throw (Rt/notInt i))) (unchecked-byte (if (instance? Long c) (long (cast Long c)) (throw (Rt/notInt c))))) UNIT)
+  (method ^:public ^:static ssetChecked [x i c]
+    (let [k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i))) b (cast byte/1 x)]
+      (when (or (< k 0) (>= k (alength b))) (throw (Rt/boundError)))
+      (aset b (unchecked-int k) (unchecked-byte (if (instance? Long c) (long (cast Long c)) (throw (Rt/notInt c)))))
+      UNIT))
+  ;; the little-endian loads and stores of 2, 4 and 8 bytes (string.get16 ...)
+  (method ^:public ^:static sload [x i ^int width]
+    (let [b (cast byte/1 x) k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i)))]
+      (when (or (< k 0) (> (unchecked-add k width) (alength b))) (throw (Rt/boundError)))
+      (let [^:mutable ^long v 0 ^int at (unchecked-int k)]
+        (loop [^int j (unchecked-dec-int width)]
+          (when (>= j 0)
+            (set! v (bit-or (bit-shift-left v 8) (bit-and (long (aget b (unchecked-add-int at j))) 255)))
+            (recur (unchecked-dec-int j))))
+        (switch width
+          2 (Long/valueOf v)
+          4 (Integer/valueOf (unchecked-int v))
+          (I64. v)))))
+  (method ^:public ^:static sstore [x i v ^int width]
+    (let [b (cast byte/1 x) k (if (instance? Long i) (long (cast Long i)) (throw (Rt/notInt i)))
+          w (cond (instance? Long v) (if (instance? Long v) (long (cast Long v)) (throw (Rt/notInt v))) :else (Rt/bv v))]
+      (when (or (< k 0) (> (unchecked-add k width) (alength b))) (throw (Rt/boundError)))
+      (loop [^int j 0]
+        (when (< j width)
+          (aset b (unchecked-add-int (unchecked-int k) j) (unchecked-byte (bit-shift-right w (unchecked-multiply-int 8 j))))
+          (recur (unchecked-inc-int j))))
+      UNIT))
+
+  ;; ---- options and lists
+
+  (field ^:public ^:static ^:final NONE (Long/valueOf 0))
+  (method ^:public ^:static some [v] (Block. 0 (new Object/1 [v])))
+  (method ^:public ^:static cons [h t] (Block. 0 (new Object/1 [h t])))
+  ;; the OCaml list of xs's elements
+  (method ^:public ^:static list [^Object/1 xs]
+    (let [^:mutable ^Object l (Long/valueOf 0)]
+      (loop [^int i (unchecked-dec-int (alength xs))]
+        (when (>= i 0) (set! l (Rt/cons (aget xs i) l)) (recur (unchecked-dec-int i))))
+      l))
+  (method ^:public ^:static tuple [^Object/1 xs] (Block. 0 xs))
+
+  ;; ---- functions
+
+  (method ^:public ^:static badArity [^Closure c ^int n]
+    (throw (Rt/internal (java-str "a closure of arity " (.-arity c) " called with " n " arguments"))))
+  ;; (a loop of the interpreter's, not Arrays/copyOf and System/arraycopy by reflection: a Pap's few arguments, queue 414)
+  (method ^:public ^:static cat ^Object/1 [^Object/1 a ^Object/1 b]
+    (let [na (alength a) nb (alength b) r (new Object/1 (unchecked-add-int na nb))]
+      (loop [^int i 0] (when (< i na) (aset r i (aget a i)) (recur (unchecked-inc-int i))))
+      (loop [^int i 0] (when (< i nb) (aset r (unchecked-add-int na i) (aget b i)) (recur (unchecked-inc-int i))))
+      r))
+  (method ^:public ^:static fn ^Closure [f]
+    (cond (instance? Closure f) (cast Closure f)
+          ;; a recursive value's dummy updated to a closure (caml_update_dummy)
+          (and (instance? Block f) (== (.-tag (cast Block f)) 247)) (Rt/fn (aget (.-f (cast Block f)) 0))
+          :else (throw (Rt/internal (java-str "apply of a value that is not a function: " (Rt/describe f))))))
+  ;; f applied to args: exact, partial or over-application
+  ;; (queue 604) an exact application keeps its caller's tok (a Tail made by bounce); a partial or over-application none
+  (method ^:public ^:static ap [f ^Object/1 args]
+    (let [ok tok
+          c (if (instance? Closure f) (cast Closure f) (Rt/fn f)) n (alength args) ar (.-arity c)]
+      (set! tok false)
+      (cond (== n ar) (do (set! tok ok) (.exact c args))
+            (< n ar) (Pap. c args)
+            :else (Rt/ap (.exact c (Arrays/copyOfRange args 0 ar)) (Arrays/copyOfRange args ar n)))))
+  (method ^:public ^:static ap1 [f a] (Rt/ap f (new Object/1 [a])))
+  (method ^:public ^:static ap2 [f a b] (Rt/ap f (new Object/1 [a b])))
+  (method ^:public ^:static ap3 [f a b c] (Rt/ap f (new Object/1 [a b c])))
+  (method ^:public ^:static native [^int arity ^Code code] (Native. arity code))
+  ;; the method of a send: obj's own table's (self) or the public method looked up by its label
+  (method ^:public ^:static getMethod [^boolean self obj tag]
+    (if self
+      (aget (.-f (cast Block (aget (.-f (cast Block obj)) 0))) (if (instance? Long tag) (unchecked-int (long (cast Long tag))) (throw (Rt/notInt tag))))
+      (ExtCore/caml_get_public_method obj tag)))
+
+  ;; ---- exceptions
+
+  (method ^:public ^:static raise ^RuntimeException [v] (Exn. v))
+  (method ^:public ^:static failwith ^RuntimeException [msg]
+    (Exn. (Block. 0 (new Object/1 [Failure (Rt/ofUtf8 (.toString msg))]))))
+  (method ^:public ^:static invalidArg ^RuntimeException [msg]
+    (Exn. (Block. 0 (new Object/1 [Invalid_argument (Rt/ofUtf8 (.toString msg))]))))
+  (method ^:public ^:static sysError ^RuntimeException [msg]
+    (Exn. (Block. 0 (new Object/1 [Sys_error (Rt/ofUtf8 (.toString msg))]))))
+  (method ^:public ^:static notFound ^RuntimeException [] (Exn. Not_found))
+  (method ^:public ^:static endOfFile ^RuntimeException [] (Exn. End_of_file))
+  (method ^:public ^:static divByZero ^RuntimeException [] (Exn. Division_by_zero))
+  (method ^:public ^:static internal ^RuntimeException [msg] (Fatal. (.concat "o2j: " (.toString msg)) 125))
+  ;; the exception named by caml_register_named_value (Printexc, Scanf...), raised with arg (or none)
+  (method ^:public ^:static raiseNamed ^RuntimeException [^String name arg]
+    (let [v (.get named name)]
+      (cond (nil? v) (Fatal. (.concat "Fatal error: exception " name) 2)
+            (nil? arg) (Exn. v)
+            :else (let [ctor (if (and (instance? Block v) (== (.-tag (cast Block v)) 0)) (aget (.-f (cast Block v)) 0) v)]
+                    (Exn. (Block. 0 (new Object/1 [ctor arg])))))))
+  ;; the OCaml exception a Java throwable is in a handler (trywith): Stack_overflow for the Java
+  ;; stack's overflow; the runtime's own signals (exit, fatal errors) are thrown on
+  (method ^:public ^:static exnValue [^Throwable e]
+    (cond (instance? Exn e) (.-v (cast Exn e))
+          (instance? StackOverflowError e) Stack_overflow
+          (instance? OutOfMemoryError e) Out_of_memory
+          :else (throw e)))
+  (method ^:public ^:static exnName ^String [v]
+    (cond (and (instance? Block v) (== (.-tag (cast Block v)) 248)) (Rt/utf8 (aget (.-f (cast Block v)) 0))
+          (and (instance? Block v) (== (.-tag (cast Block v)) 0) (> (alength (.-f (cast Block v))) 0))
+          (Rt/exnName (aget (.-f (cast Block v)) 0))
+          :else "?"))
+  ;; caml_format_exception's text
+  (method ^:public ^:static formatException ^String [v]
+    (if (or (not (instance? Block v)) (not (== (.-tag (cast Block v)) 0)))
+      (Rt/exnName v)
+      (let [b (cast Block v)
+            fs (.-f b)
+            c (aget fs 0)
+            spread (and (== (alength fs) 2) (instance? Block (aget fs 1)) (== (.-tag (cast Block (aget fs 1))) 0)
+                        (or (identical? c Match_failure) (identical? c Assert_failure) (identical? c Undefined_recursive_module)))
+            args (if spread (.-f (cast Block (aget fs 1))) (Arrays/copyOfRange fs 1 (alength fs)))
+            sb (StringBuilder. (Rt/exnName v))]
+        (when (> (alength args) 0)
+          (.append sb "(")
+          (loop [^int i 0]
+            (when (< i (alength args))
+              (when (> i 0) (.append sb ", "))
+              (let [a (aget args i)]
+                (cond (instance? Long a) (.append sb (.longValue (cast Long a)))
+                      (instance? byte/1 a) (do (.append sb "\"") (.append sb (Rt/utf8 a)) (.append sb "\""))
+                      :else (.append sb "_")))
+              (recur (unchecked-inc-int i))))
+          (.append sb ")"))
+        (.toString sb))))
+
+  (method ^:public ^:static describe ^String [x]
+    (cond (nil? x) "<null>"
+          (instance? Long x) (java-str x)
+          (instance? Double x) (java-str x)
+          (instance? byte/1 x) (java-str "\"" (Rt/utf8 x) "\"")
+          (instance? Block x) (java-str "<block " (.-tag (cast Block x)) "/" (alength (.-f (cast Block x))) ">")
+          (instance? double/1 x) (java-str "<floatarray " (alength (cast double/1 x)) ">")
+          (instance? Closure x) (java-str "<closure " (.getName (.getClass x)) ">")
+          :else (java-str "<" (.getName (.getClass x)) ">")))
+
+  ;; ---- the system's constants (sys.constant_...)
+
+  (method ^:public ^:static sysConstant [^String name]
+    (switch name
+      "big_endian" FALSE
+      "word_size" (Long/valueOf 64)
+      "int_size" (Long/valueOf 63)
+      "max_wosize" (Long/valueOf 18014398509481983)
+      "ostype_unix" TRUE
+      "ostype_win32" FALSE
+      "ostype_cygwin" FALSE
+      "backend_type" (Long/valueOf backendType)
+      "standard_library_default" (Rt/s "/usr/lib/ocaml")
+      (throw (Rt/internal (java-str "sys.constant_" name)))))
+
+  ;; an external the runtime does not implement (the translator's table names those it does)
+  (method ^:public ^:static missing ^RuntimeException [^String name]
+    (Rt/internal (java-str "external " name " is not implemented")))
+  (method ^:public ^:static unsupported ^RuntimeException [^String what]
+    (Rt/internal (java-str "primitive " what " is not supported"))))

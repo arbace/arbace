@@ -1,0 +1,149 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/LambdaProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0016-desugared-method-references.patch by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.rels)
+
+(import '(decompiler.code FullInstructionSequence)
+        '(decompiler.main ClassesProcessor$ClassNode
+                          ClassesProcessor$ClassNode$Type
+                          DecompilerContext)
+        '(decompiler.struct StructClass StructMethod)
+        '(decompiler.struct.attr StructBootstrapMethodsAttribute StructGeneralAttribute)
+        '(decompiler.struct.consts LinkConstant PooledConstant PrimitiveConstant)
+        '(decompiler.struct.gen MethodDescriptor)
+        '(decompiler.util InterpreterUtil)
+        '(java.io IOException)
+        '(java.util BitSet Collections HashMap List Map))
+
+(defclass ^:public LambdaProcessor
+  (field ^:private ^:static ^:final ^String JAVAC_LAMBDA_CLASS "java/lang/invoke/LambdaMetafactory")
+
+  (field ^:private ^:static ^:final ^String JAVAC_LAMBDA_METHOD "metafactory")
+
+  (field ^:private ^:static ^:final ^String JAVAC_LAMBDA_ALT_METHOD "altMetafactory")
+
+  (method ^:public processClass :throws [IOException] ^void [this ^ClassesProcessor$ClassNode node]
+    (for-each [^ClassesProcessor$ClassNode child (.-nested node)] (.processClass this child))
+    (let [clProcessor (DecompilerContext/getClassProcessor)
+          cl (.-classStruct node)]
+      (when (.hasLambdas (.getVersion cl))
+        (let [bootstrap (cast StructBootstrapMethodsAttribute
+                              (.getAttribute cl StructGeneralAttribute/ATTRIBUTE_BOOTSTRAP_METHODS))]
+          (when (and (some? bootstrap) (not (== (.getMethodsNumber bootstrap) 0)))
+            (let [lambdaMethods (BitSet.)]
+              (loop [^int i 0]
+                (when (< i (.getMethodsNumber bootstrap))
+                  (let [method_ref (.getMethodReference bootstrap i)]
+                    (if (and (.equals "java/lang/invoke/LambdaMetafactory" (.-classname method_ref))
+                             (or (.equals "metafactory" (.-elementname method_ref))
+                                 (.equals "altMetafactory" (.-elementname method_ref))))
+                        (do (.set lambdaMethods i) (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i))))))
+              (when-not (.isEmpty lambdaMethods)
+                (let [^{:tag (Map String String)} mapMethodsLambda (^:diamond HashMap.)]
+                  (for-each [^StructMethod mt (.getMethods cl)]
+                    (.expandData mt cl)
+                    (let [seq (.getInstructionSequence mt)]
+                      (when (some? seq)
+                        (loop [^int at 0]
+                          (when (< at (.length seq))
+                            (let [instr (.getInstr seq at)]
+                              (if (== (.-opcode instr) 186)
+                                  (let [invoke_dynamic (.getLinkConstant
+                                                         (.getPool cl)
+                                                         (.operand instr 0))]
+                                    (if (.get lambdaMethods (.-index1 invoke_dynamic))
+                                        (let [^{:tag (List PooledConstant)} bootstrap_arguments
+                                                (.getMethodArguments
+                                                  bootstrap
+                                                  (.-index1 invoke_dynamic))
+                                              md (MethodDescriptor/parseDescriptor
+                                                   (.-descriptor invoke_dynamic))
+                                              lambda_class_name (.-value (.-ret md))
+                                              lambda_method_name (.-elementname invoke_dynamic)
+                                              lambda_method_descriptor (.getString
+                                                                         (cast
+                                                                           PrimitiveConstant
+                                                                           (.get
+                                                                             bootstrap_arguments
+                                                                             2)))
+                                              content_method_handle (cast
+                                                                      LinkConstant
+                                                                      (.get bootstrap_arguments 1))
+                                              node_lambda (ClassesProcessor$ClassNode.
+                                                            (.-classname content_method_handle)
+                                                            (.-elementname content_method_handle)
+                                                            (.-descriptor content_method_handle)
+                                                            (.-index1 content_method_handle)
+                                                            lambda_class_name
+                                                            lambda_method_name
+                                                            lambda_method_descriptor
+                                                            cl)]
+                                          (set! (.-simpleName node_lambda)
+                                                (java-str
+                                                  (.-qualifiedName cl)
+                                                  "##Lambda_"
+                                                  (.-index1 invoke_dynamic)
+                                                  "_"
+                                                  (.-index2 invoke_dynamic)))
+                                          (set! (.-enclosingMethod node_lambda)
+                                                (InterpreterUtil/makeUniqueKey
+                                                  (.getName mt)
+                                                  (.getDescriptor mt)))
+                                          (.add (.-nested node) node_lambda)
+                                          (set! (.-parent node_lambda) node)
+                                          (.put (.getMapRootClasses clProcessor)
+                                                (.-simpleName node_lambda)
+                                                node_lambda)
+                                          (if (not
+                                                (.-is_method_reference
+                                                  (.-lambdaInformation node_lambda)))
+                                              (do
+                                                (.put
+                                                  mapMethodsLambda
+                                                  (.-content_method_key
+                                                    (.-lambdaInformation node_lambda))
+                                                  (.-simpleName node_lambda))
+                                                (set!
+                                                  (.-null_checked_receiver
+                                                    (.-lambdaInformation node_lambda))
+                                                  (LambdaProcessor/nullCheckedBefore cl seq at))
+                                                (recur (unchecked-inc-int at)))
+                                              (recur (unchecked-inc-int at))))
+                                        (recur (unchecked-inc-int at))))
+                                  (recur (unchecked-inc-int at)))))))
+                      (.releaseResources mt)))
+                  (Collections/sort (.-nested node))
+                  (for-each [^ClassesProcessor$ClassNode nd (.-nested node)]
+                    (when (identical? (.-type nd) ClassesProcessor$ClassNode$Type/LAMBDA)
+                      (let [parent_class_name (cast
+                                                String
+                                                (.get mapMethodsLambda (.-enclosingMethod nd)))]
+                        (when (some? parent_class_name)
+                          (let [parent_class (cast
+                                               ClassesProcessor$ClassNode
+                                               (.get
+                                                 (.getMapRootClasses clProcessor)
+                                                 parent_class_name))]
+                            (when (identical? nd parent_class)
+                              (throw (IllegalStateException.
+                                       (java-str
+                                         "Lambda "
+                                         (.-qualifiedName (.-classStruct nd))
+                                         " is recursive?!"))))
+                            (.add (.-nested parent_class) nd)
+                            (set! (.-parent nd) parent_class))))))))))))))
+
+  (method ^:private ^:static nullCheckedBefore ^boolean [^StructClass cl
+                                                         ^FullInstructionSequence seq ^int at]
+    (loop [^int k (unchecked-subtract-int at 1)]
+      (when (and (>= k 0) (>= k (unchecked-subtract-int at 4)))
+        (let [prev (.getInstr seq k)]
+          (if (== (.-opcode prev) 184)
+              (let [ref (.getLinkConstant (.getPool cl) (.operand prev 0))]
+                (return (and (and (and (and (.equals "java/util/Objects" (.-classname ref))
+                                            (.equals "requireNonNull" (.-elementname ref)))
+                                       (== (.-opcode (.getInstr seq (unchecked-add-int k 1))) 87))
+                                  (>= k 1))
+                             (== (.-opcode (.getInstr seq (unchecked-subtract-int k 1))) 89))))
+              (recur (unchecked-dec-int k))))))
+    false))

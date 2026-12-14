@@ -1,0 +1,282 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/core/EngineDiscoveryOrchestrator.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.core)
+
+(import '(java.util Collection LinkedHashMap LinkedList List Map Optional)
+        '(java.util.function BiConsumer Consumer Function Predicate Supplier)
+        '(java.util.stream Collectors)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.util UnrecoverableExceptions)
+        '(org.junit.platform.engine Filter
+                                    FilterResult
+                                    TestDescriptor
+                                    TestDescriptor$Visitor
+                                    TestEngine
+                                    UniqueId)
+        '(org.junit.platform.engine.support.descriptor EngineDescriptor)
+        '(org.junit.platform.launcher EngineDiscoveryResult
+                                      LauncherDiscoveryListener
+                                      LauncherDiscoveryRequest
+                                      PostDiscoveryFilter))
+
+(defclass ^:public ^{API {:status API$Status/INTERNAL :since "1.7" :consumers ["org.junit.platform.testkit" "org.junit.platform.suite.engine"]}} EngineDiscoveryOrchestrator
+  (field ^:private ^:static ^:final ^Logger logger
+    (LoggerFactory/getLogger EngineDiscoveryOrchestrator))
+
+  (field ^:private ^:final ^EngineDiscoveryResultValidator discoveryResultValidator
+    (EngineDiscoveryResultValidator.))
+
+  (field ^:private ^:final ^{:tag (Iterable TestEngine)} testEngines)
+
+  (field ^:private ^:final ^{:tag (Collection PostDiscoveryFilter)} postDiscoveryFilters)
+
+  (field ^:private ^:final ^{:tag (ListenerRegistry LauncherDiscoveryListener)} launcherDiscoveryListenerRegistry)
+
+  (constructor ^:public [this ^{:tag (Iterable TestEngine)} testEngines
+                         ^{:tag (Collection PostDiscoveryFilter)} postDiscoveryFilters]
+    (this. testEngines postDiscoveryFilters (ListenerRegistry/forLauncherDiscoveryListeners)))
+
+  (constructor [this ^{:tag (Iterable TestEngine)} testEngines
+                ^{:tag (Collection PostDiscoveryFilter)} postDiscoveryFilters
+                ^{:tag (ListenerRegistry LauncherDiscoveryListener)} launcherDiscoveryListenerRegistry]
+    (set! (.-testEngines this) (EngineIdValidator/validate testEngines))
+    (set! (.-postDiscoveryFilters this) postDiscoveryFilters)
+    (set! (.-launcherDiscoveryListenerRegistry this) launcherDiscoveryListenerRegistry))
+
+  (method ^:public discover ^LauncherDiscoveryResult [this ^LauncherDiscoveryRequest request]
+    (.discover this
+               request
+               (Optional/empty)
+               (method-ref Function ^UniqueId [String] UniqueId/forEngine)))
+
+  (method discover ^LauncherDiscoveryResult [this ^LauncherDiscoveryRequest request
+                                             ^LauncherPhase phase]
+    (.discover this
+               request
+               (Optional/of phase)
+               (method-ref Function ^UniqueId [String] UniqueId/forEngine)))
+
+  (method ^:public discover ^LauncherDiscoveryResult [this ^LauncherDiscoveryRequest request
+                                                      ^UniqueId parentId]
+    (let [result (.discover
+                   this
+                   request
+                   (Optional/empty)
+                   (method-ref Function ^UniqueId [String] parentId UniqueId/.appendEngine))]
+      (.withRetainedEngines result
+                            (method-ref Predicate [TestDescriptor] TestDescriptor/containsTests))))
+
+  (method ^:private discover ^LauncherDiscoveryResult [this ^LauncherDiscoveryRequest request
+                                                       ^{:tag (Optional LauncherPhase)} phase
+                                                       ^{:tag (Function String UniqueId)} uniqueIdCreator]
+    (let [issueCollector (DiscoveryIssueCollector. (.getConfigurationParameters request))
+          listener (.getLauncherDiscoveryListener this request issueCollector)
+          ^LauncherDiscoveryRequest delegatingRequest
+            (anon DelegatingLauncherDiscoveryRequest [request]
+              (method ^:public getDiscoveryListener ^LauncherDiscoveryListener [this]
+                listener))]
+      (.launcherDiscoveryStarted listener request)
+      (let [^:mutable ^LauncherDiscoveryResult discoveryResult nil]
+        (try
+          (let [^{:tag (Map TestEngine LauncherDiscoveryResult$EngineResultInfo)} testEngineResults
+                  (.discoverSafely this delegatingRequest phase issueCollector uniqueIdCreator)]
+            (set! discoveryResult
+                  (LauncherDiscoveryResult. testEngineResults
+                                            (.getConfigurationParameters request)
+                                            (.getOutputDirectoryProvider request))))
+          (finally (.launcherDiscoveryFinished listener request)))
+        (when (EngineDiscoveryOrchestrator/shouldReportDiscoveryIssues request phase)
+          (EngineDiscoveryOrchestrator/reportDiscoveryIssues discoveryResult))
+        discoveryResult)))
+
+  (method ^:private ^:static shouldReportDiscoveryIssues ^boolean [^LauncherDiscoveryRequest request
+                                                                   ^{:tag (Optional LauncherPhase)} phase]
+    (let [configurationParameters (.getConfigurationParameters request)]
+      (identical? (.orElse (LauncherPhase/getDiscoveryIssueFailurePhase configurationParameters)
+                           (cast LauncherPhase (.orElse phase nil)))
+                  LauncherPhase/DISCOVERY)))
+
+  (method ^:private ^:static reportDiscoveryIssues ^void [^LauncherDiscoveryResult discoveryResult]
+    (let [^:mutable ^DiscoveryIssueException exception nil]
+      (for-each [^TestEngine testEngine (.getTestEngines discoveryResult)]
+        (let [engineResult (.getEngineResult discoveryResult testEngine)
+              discoveryIssueNotifier (.getDiscoveryIssueNotifier engineResult)]
+          (.logCriticalIssues discoveryIssueNotifier testEngine)
+          (.logNonCriticalIssues discoveryIssueNotifier testEngine)
+          (when (nil? exception)
+            (set! exception (.createExceptionForCriticalIssues discoveryIssueNotifier testEngine)))))
+      (when (some? exception) (throw exception))))
+
+  (method ^:private discoverSafely ^{:tag (Map TestEngine LauncherDiscoveryResult$EngineResultInfo)} [this
+                                                                                                      ^LauncherDiscoveryRequest request
+                                                                                                      ^{:tag (Optional LauncherPhase)} phase
+                                                                                                      ^DiscoveryIssueCollector issueCollector
+                                                                                                      ^{:tag (Function String UniqueId)} uniqueIdCreator]
+    (let [^{:tag (Map TestEngine LauncherDiscoveryResult$EngineResultInfo)} testEngineDescriptors
+            (^:diamond LinkedHashMap.)
+          engineFilterer (EngineFilterer. (.getEngineFilters request))]
+      (for-each [^TestEngine testEngine (.-testEngines this)]
+        (let [engineIsExcluded (.isExcluded engineFilterer testEngine)]
+          (if engineIsExcluded
+              (.debug logger
+                      (lambda Supplier ^String []
+                        (String/format
+                          "Test discovery for engine '%s' was skipped due to an EngineFilter%s."
+                          (new Object/1
+                               [(.getId testEngine)
+                                (.orElse (.map
+                                           phase
+                                           (lambda Function ^String [^LauncherPhase it]
+                                             (String/format " in %s phase" (new Object/1 [it]))))
+                                         "")]))))
+              (do
+                (.debug logger
+                        (lambda Supplier ^String []
+                          (String/format "Discovering tests%s in engine '%s'."
+                                         (new Object/1
+                                              [(.orElse
+                                                 (.map
+                                                   phase
+                                                   (lambda Function ^String [^LauncherPhase it]
+                                                     (String/format
+                                                       " during Launcher %s phase"
+                                                       (new Object/1 [it]))))
+                                                 "")
+                                               (.getId testEngine)]))))
+                (let [engineResult (.discoverEngineRoot
+                                     this
+                                     testEngine
+                                     request
+                                     issueCollector
+                                     uniqueIdCreator)]
+                  (.put testEngineDescriptors testEngine engineResult))))))
+      (.performSanityChecks engineFilterer)
+      (let [^{:tag (List PostDiscoveryFilter)} filters (^:diamond LinkedList. postDiscoveryFilters)]
+        (.addAll filters (.getPostDiscoveryFilters request))
+        (.applyPostDiscoveryFilters this testEngineDescriptors filters)
+        (.prune this testEngineDescriptors)
+        testEngineDescriptors)))
+
+  (method ^:private discoverEngineRoot ^LauncherDiscoveryResult$EngineResultInfo [this
+                                                                                  ^TestEngine testEngine
+                                                                                  ^LauncherDiscoveryRequest request
+                                                                                  ^DiscoveryIssueCollector issueCollector
+                                                                                  ^{:tag (Function String UniqueId)} uniqueIdCreator]
+    (let [uniqueEngineId (cast UniqueId (.apply uniqueIdCreator (.getId testEngine)))
+          listener (.getDiscoveryListener request)]
+      (try
+        (.engineDiscoveryStarted listener uniqueEngineId)
+        (let [engineRoot (.discover testEngine request uniqueEngineId)]
+          (.validate discoveryResultValidator testEngine engineRoot)
+          (.engineDiscoveryFinished listener uniqueEngineId (EngineDiscoveryResult/successful))
+          (LauncherDiscoveryResult$EngineResultInfo/completed
+            engineRoot
+            (.toNotifier issueCollector)))
+        (catch Throwable throwable
+          (UnrecoverableExceptions/rethrowIfUnrecoverable throwable)
+          (let [^:mutable ^JUnitException cause nil]
+            (when (instance? LinkageError throwable)
+              (set! cause
+                    (cast JUnitException
+                          (.orElse (ClasspathAlignmentChecker/check (cast LinkageError throwable))
+                                   nil))))
+            (when (nil? cause)
+              (let [message (String/format "TestEngine with ID '%s' failed to discover tests"
+                                           (new Object/1 [(.getId testEngine)]))]
+                (set! cause (JUnitException. message throwable))))
+            (.engineDiscoveryFinished listener uniqueEngineId (EngineDiscoveryResult/failed cause))
+            (LauncherDiscoveryResult$EngineResultInfo/errored
+              (EngineDescriptor. uniqueEngineId (.getId testEngine))
+              (.toNotifier issueCollector)
+              cause))))))
+
+  (method getLauncherDiscoveryListener ^LauncherDiscoveryListener [this
+                                                                   ^LauncherDiscoveryRequest discoveryRequest
+                                                                   ^DiscoveryIssueCollector issueCollector]
+    (cast LauncherDiscoveryListener
+          (.getCompositeListener
+            (.add (.add (ListenerRegistry/copyOf launcherDiscoveryListenerRegistry)
+                        (.getDiscoveryListener discoveryRequest))
+                  issueCollector))))
+
+  (method ^:private applyPostDiscoveryFilters ^void [this
+                                                     ^{:tag (Map TestEngine LauncherDiscoveryResult$EngineResultInfo)} testEngineDescriptors
+                                                     ^{:tag (List PostDiscoveryFilter)} filters]
+    (let [^{:tag (Filter TestDescriptor)} postDiscoveryFilter (Filter/composeFilters filters)
+          ^{:tag (Map String (List TestDescriptor))} excludedTestDescriptorsByReason
+            (^:diamond LinkedHashMap.)
+          removeExcludedTestDescriptors
+            (lambda TestDescriptor$Visitor ^void [^TestDescriptor descriptor]
+              (let [filterResult (.apply postDiscoveryFilter descriptor)]
+                (when (and (not (.isRoot descriptor)) (.isExcluded this descriptor filterResult))
+                  (.populateExclusionReasonInMap
+                    this
+                    (.getReason filterResult)
+                    descriptor
+                    excludedTestDescriptorsByReason)
+                  (.removeFromHierarchy descriptor))))]
+      (.acceptInAllTestEngines this testEngineDescriptors removeExcludedTestDescriptors)
+      (.logTestDescriptorExclusionReasons this excludedTestDescriptorsByReason)))
+
+  (method ^:private populateExclusionReasonInMap ^void [this ^{:tag (Optional String)} reason
+                                                        ^TestDescriptor testDescriptor
+                                                        ^{:tag (Map String (List TestDescriptor))} excludedTestDescriptorsByReason]
+    (.add (cast List
+                (.computeIfAbsent excludedTestDescriptorsByReason
+                                  (cast String (.orElse reason "Unknown"))
+                                  (lambda Function ^List [^String list] (^:diamond LinkedList.))))
+          testDescriptor))
+
+  (method ^:private logTestDescriptorExclusionReasons ^void [this
+                                                             ^{:tag (Map String (List TestDescriptor))} excludedTestDescriptorsByReason]
+    (.forEach excludedTestDescriptorsByReason
+              (lambda BiConsumer ^void [^String exclusionReason ^List testDescriptors]
+                (let [displayNames (cast String
+                                         (.collect
+                                           (.map
+                                             (.stream testDescriptors)
+                                             (method-ref
+                                               Function
+                                               ^String [TestDescriptor]
+                                               TestDescriptor/.getDisplayName))
+                                           (Collectors/joining ", ")))
+                      containerCount (.count (.filter
+                                               (.stream testDescriptors)
+                                               (method-ref
+                                                 Predicate
+                                                 [TestDescriptor]
+                                                 TestDescriptor/.isContainer)))
+                      methodCount (.count (.filter
+                                            (.stream testDescriptors)
+                                            (method-ref
+                                              Predicate
+                                              [TestDescriptor]
+                                              TestDescriptor/.isTest)))]
+                  (.config logger
+                           (lambda Supplier ^String []
+                             (String/format "%d containers and %d tests were %s"
+                                            (new
+                                              Object/1
+                                              [containerCount methodCount exclusionReason]))))
+                  (.debug logger
+                          (lambda Supplier ^String []
+                            (String/format "The following containers and tests were %s: %s"
+                                           (new Object/1 [exclusionReason displayNames]))))))))
+
+  (method ^:private prune ^void [this
+                                 ^{:tag (Map TestEngine LauncherDiscoveryResult$EngineResultInfo)} testEngineResults]
+    (.acceptInAllTestEngines this
+                             testEngineResults
+                             (method-ref TestDescriptor$Visitor TestDescriptor/.prune)))
+
+  (method ^:private isExcluded ^boolean [this ^TestDescriptor descriptor ^FilterResult filterResult]
+    (and (.isEmpty (.getChildren descriptor)) (.excluded filterResult)))
+
+  (method ^:private acceptInAllTestEngines ^void [this
+                                                  ^{:tag (Map TestEngine LauncherDiscoveryResult$EngineResultInfo)} testEngineResults
+                                                  ^TestDescriptor$Visitor visitor]
+    (.forEach (.values testEngineResults)
+              (lambda Consumer ^void [^LauncherDiscoveryResult$EngineResultInfo result]
+                (.accept (.getRootDescriptor result) visitor)))))

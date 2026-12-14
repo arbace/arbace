@@ -1,0 +1,139 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) llvm/lib/IR/AsmWriter.cpp (SlotTracker's metadata
+;; numbering, Metadata::print's text of a node, as ModuleImport.cpp's diagMD prints it) and llvm/include/llvm/IR/Metadata.h
+;; (mdconst::dyn_extract), by hand; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.mdnode
+  "LLVM's metadata as the import reads it (queue 633, track R; doc/mlir/IMPORT.md): repr/llvm's metadata forms resolved to
+  nodes, strings and constants, the attachments of a form, and diagMD's text of a node (its slot numbered as SlotTracker
+  numbers it)."
+  (:require [arbace.mlir.llvm-import.ir :as ir]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn md-kind
+  "An attachment's kind name: !prof -> \"prof\"."
+  ^String [k]
+  (let [s (str k)] (if (str/starts-with? s "!") (subs s 1) s)))
+
+(defn attachments
+  "The pairs [KIND NODE] of an :md vector."
+  [md]
+  (mapv (fn [[k v]] [(md-kind k) v]) (partition 2 md)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the metadata of the module as LLVM holds it: nodes, strings, constants
+
+(defn md-ref? [x] (and (symbol? x) (nil? (namespace x)) (str/starts-with? (name x) "!") (not= "!" (name x))))
+
+(defn md-string "An MDString's text, nil for anything else." [x] (when (and (seq? x) (= '! (first x)) (string? (second x))) (second x)))
+
+(defn- specialized? [x] (and (seq? x) (symbol? (first x)) (not= '! (first x)) (str/starts-with? (name (first x)) "!")))
+
+(defn node
+  "An MDNode operand resolved: {:id IDENTITY :form FORM :distinct BOOL}; nil when the operand is no node (a string, a
+  constant, null)."
+  [x]
+  (cond (md-ref? x) (when-let [e (get (:md ir/*m*) x)]
+                     ;; MDNode::handleChangedOperand: a uniqued node that names itself is stored distinct
+                     (let [f (:node e)
+                           self? (and (seq? f) (= '! (first f)) (vector? (second f)) (some #(= x %) (second f)))]
+                       {:id x :form f :distinct (boolean (or (:distinct e) self?)) :ref x}))
+        (and (seq? x) (= '! (first x)) (vector? (second x))) {:id x :form x :distinct false}
+        (specialized? x) {:id x :form x :distinct false}
+        :else nil))
+
+(defn tuple-ops "An MDTuple's operands, nil for another node." [n] (let [f (:form n)] (when (and (seq? f) (= '! (first f)) (vector? (second f))) (second f))))
+
+(defn tuple? [n] (some? (tuple-ops n)))
+
+(defn const-md "A ConstantAsMetadata's [TYPE VALUE], nil for anything else." [x] (when (and (vector? x) (= 2 (count x)) (not= 'metadata (first x))) x))
+
+(defn const-int
+  "mdconst::dyn_extract<ConstantInt>: the operand's integer constant as {:t :v} (v unsigned, ZExt), nil for none."
+  [x]
+  (when-let [[t v] (const-md x)]
+    (when (ir/int-type? t)
+      (let [w (ir/int-width t)
+            v (cond (true? v) 1 (false? v) 0 (integer? v) v :else nil)]
+        (when (some? v)
+          (let [b (biginteger v)
+                b (if (neg? (.signum b)) (.add b (.shiftLeft java.math.BigInteger/ONE (int w))) b)]
+            {:t t :v (if (< (.bitLength b) 63) (.longValue b) b)}))))))
+
+(defn- node-children
+  "The nodes a node's operands name, in operand order (a specialized node's fields' nodes)."
+  [n]
+  (let [f (:form n)]
+    (if-let [ops (tuple-ops n)]
+      (filter node ops)
+      (filter node (tree-seq coll? seq (rest f))))))
+
+(def ^:private kind-ids
+  ;; LLVMContext's fixed metadata kinds (FixedMetadataKinds.def), the order getAllMetadata sorts the attachments by
+  (zipmap ["dbg" "tbaa" "prof" "fpmath" "range" "tbaa.struct" "invariant.load" "alias.scope" "noalias" "nontemporal"
+           "llvm.mem.parallel_loop_access" "nonnull" "dereferenceable" "dereferenceable_or_null" "make.implicit"
+           "unpredictable" "invariant.group" "align" "llvm.loop" "type" "section_prefix" "absolute_symbol" "associated"
+           "callees" "irr_loop" "llvm.access.group" "callback" "llvm.preserve.access.index" "vcall_visibility" "noundef"
+           "annotation" "nosanitize" "func_sanitize" "exclude" "memprof" "callsite" "kcfi_type" "pcsections" "DIAssignID"
+           "coro.outside.frame" "mmra" "noalias.addrspace"]
+          (range)))
+
+(defn sorted-attachments [md] (sort-by #(get kind-ids (first %) 1000) (attachments md)))
+
+(defn slots
+  "SlotTracker's metadata numbering (ModuleSlotTracker with every metadata initialized, as Metadata::print makes it):
+  the globals' attachments, the named metadata's operands, then each function's attachments and its instructions'
+  (an intrinsic call's metadata operands first), each node numbered before its operands, depth first."
+  []
+  (let [seen (java.util.LinkedHashMap.)
+        visit (fn visit [x]
+                (when-let [n (node x)]
+                  (when-not (.containsKey seen (:id n))
+                    (.put seen (:id n) (.size seen))
+                    (doseq [c (node-children n)] (visit c)))))]
+    (doseq [g (:globals ir/*m*)] (doseq [[_ v] (sorted-attachments (:md (ir/opts g 3)))] (visit v)))
+    (doseq [[_ ops] (:named-md ir/*m*)] (doseq [o ops] (visit o)))
+    (doseq [f (:functions ir/*m*)]
+      (doseq [[_ v] (sorted-attachments (:md (ir/opts f 4)))] (visit v))
+      (when (= 'llvm/define (first f))
+        (doseq [blk (:blocks (ir/function-body f)) inst (:insts blk)]
+          (let [b (:body inst)]
+            (when (and (= 'call (first b)) (let [c (nth (ir/positional b 1) 1 nil)] (and (ir/global-ref? c) (str/starts-with? (ir/global-key c) "llvm."))))
+              (doseq [a (nth (ir/positional b 1) 2 nil) :when (and (vector? a) (= 'metadata (first a)))] (visit (last a)))))
+          (doseq [[_ v] (sorted-attachments (:md inst))] (visit v)))))
+    seen))
+
+(defn- esc ^String [^String s]
+  (let [sb (StringBuilder.)]
+    (doseq [^long b (map #(bit-and (long %) 0xff) (.getBytes s java.nio.charset.StandardCharsets/UTF_8))]
+      (if (and (>= b 32) (< b 127) (not= b 34) (not= b 92))
+        (.append sb (char b))
+        (.append sb (str "\\" (String/format "%02X" (object-array [(Integer/valueOf (int b))]))))))
+    (.toString sb)))
+
+(declare md-operand-str)
+
+(defn- node-body-str
+  "An MDNode's text after `!N = `."
+  ^String [n sl]
+  (str (when (:distinct n) "distinct ")
+       (if-let [ops (tuple-ops n)]
+         (str "!{" (str/join ", " (map #(md-operand-str % sl) ops)) "}")
+         ((ir/print-fn 'md-str) (:form n)))))
+
+(defn- md-operand-str
+  "A node's operand as AsmWriter writes it: a node by its slot."
+  ^String [x sl]
+  (cond (node x) (str "!" (get sl (:id (node x)) "<badref>"))
+        (md-string x) (str "!\"" (esc (md-string x)) "\"")
+        (= x 'null) "null"
+        :else ((ir/print-fn 'md-str) x)))
+
+(defn diag-md
+  "ModuleImport's diagMD: `Metadata::print(os, module, /*IsForDebug=*/true)`: a node `!N = !{...}`, a string `!\"S\"`, a
+  constant `T V`."
+  ^String [x]
+  (let [sl (slots)]
+    (if-let [n (node x)]
+      (str "!" (get sl (:id n) "<badref>") " = " (node-body-str n sl))
+      (md-operand-str x sl))))

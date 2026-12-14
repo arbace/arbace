@@ -1,0 +1,114 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/StructMember.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct)
+
+(import '(decompiler.code BytecodeVersion)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.struct.attr StructCodeAttribute
+                                 StructGeneralAttribute
+                                 StructLocalVariableTableAttribute
+                                 StructLocalVariableTypeTableAttribute)
+        '(decompiler.struct.consts ConstantPool)
+        '(decompiler.util DataInputFullStream Key)
+        '(java.io IOException)
+        '(java.util HashMap Map Set))
+
+(defclass ^:public ^:abstract StructMember
+  (field ^:protected ^int accessFlags)
+
+  (field ^:protected ^{:tag (Map (Key ?) Object)} attributes)
+
+  (field ^:private ^:static ^:final ^{:tag (Set (Key ?))} DEBUG_TABLES
+    (Set/of StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TABLE
+            StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TYPE_TABLE
+            StructGeneralAttribute/ATTRIBUTE_LINE_NUMBER_TABLE
+            StructGeneralAttribute/ATTRIBUTE_SOURCE_FILE
+            StructGeneralAttribute/ATTRIBUTE_SOURCE_DEBUG_EXTENSION))
+
+  (constructor ^:protected [this ^int accessFlags ^{:tag (Map (Key ?) Object)} attributes]
+    (set! (.-accessFlags this) accessFlags)
+    (set! (.-attributes this) attributes))
+
+  (method ^:public getAccessFlags ^int [this] (.-accessFlags this))
+
+  (method ^:public getAttribute :type-params [T] ^T [this ^{:tag (Key T)} attribute]
+    (.get (.-attributes this) attribute))
+
+  (method ^:public hasAttribute ^boolean [this ^{:tag (Key ?)} attribute]
+    (.containsKey (.-attributes this) attribute))
+
+  (method ^:public getAttributes ^{:tag (Map (Key ?) Object)} [this]
+    (.-attributes this))
+
+  (method ^:public hasModifier ^boolean [this ^int modifier]
+    (== (bit-and-int (.-accessFlags this) modifier) modifier))
+
+  (method ^:public isSynthetic ^boolean [this]
+    (or (.hasModifier this 4096) (.hasAttribute this StructGeneralAttribute/ATTRIBUTE_SYNTHETIC)))
+
+  (method ^:private ^:static ignoringDebugTables ^boolean []
+    (or (nil? (DecompilerContext/getCurrentContext))
+        (not (DecompilerContext/getOption "use-debug-tables"))))
+
+  (method ^:public ^:static readAttributes :throws [IOException] ^{:tag (Map (Key ?) Object)} [^DataInputFullStream in
+                                                                                               ^ConstantPool pool
+                                                                                               ^BytecodeVersion version]
+    (StructMember/readAttributes in pool true version))
+
+  (method ^:public ^:static readAttributes :throws [IOException] ^{:tag (Map (Key ?) Object)} [^DataInputFullStream in
+                                                                                               ^ConstantPool pool
+                                                                                               ^boolean readCode
+                                                                                               ^BytecodeVersion version]
+    (let [length (.readUnsignedShort in)
+          ^{:tag (Map (Key ?) Object)} attributes (^:diamond HashMap. length)]
+      (loop [^int i 0]
+        (when (< i length)
+          (let [nameIndex (.readUnsignedShort in)
+                ^{:tag (Key (? extends StructGeneralAttribute))} name (Key/of
+                                                                        (.getString
+                                                                          (.getPrimitiveConstant
+                                                                            pool
+                                                                            nameIndex)))
+                ^StructGeneralAttribute attribute (when-not (and
+                                                              (StructMember/ignoringDebugTables)
+                                                              (.contains DEBUG_TABLES name))
+                                                    (StructGeneralAttribute/createAttribute name))
+                attLength (.readInt in)]
+            (if (or (nil? attribute) (and (not readCode) (instance? StructCodeAttribute attribute)))
+                (do (.discard in attLength) (recur (unchecked-inc-int i)))
+                (do
+                  (.setAttributeLength attribute attLength)
+                  (.initContent attribute in pool version)
+                  (cond
+                    (and (.equals StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TABLE name)
+                         (.containsKey attributes name))
+                      (let [table (cast StructLocalVariableTableAttribute (.get attributes name))]
+                        (.add table (cast StructLocalVariableTableAttribute attribute))
+                        (recur (unchecked-inc-int i)))
+                    (and (.equals StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TYPE_TABLE name)
+                         (.containsKey attributes name))
+                      (let [table (cast StructLocalVariableTypeTableAttribute
+                                        (.get attributes name))]
+                        (.add table (cast StructLocalVariableTypeTableAttribute attribute))
+                        (recur (unchecked-inc-int i)))
+                    :else (do (.put attributes name attribute) (recur (unchecked-inc-int i)))))))))
+      (when (and (.containsKey attributes StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TABLE)
+                 (.containsKey attributes
+                               StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TYPE_TABLE))
+        (.mergeSignatures
+          (cast StructLocalVariableTableAttribute
+                (.get attributes StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TABLE))
+          (cast StructLocalVariableTypeTableAttribute
+                (.get attributes StructGeneralAttribute/ATTRIBUTE_LOCAL_VARIABLE_TYPE_TABLE))))
+      attributes))
+
+  (method ^:protected ^:abstract getVersion ^BytecodeVersion [this])
+
+  (method ^:protected readAttribute :throws [IOException] ^StructGeneralAttribute [this
+                                                                                   ^DataInputFullStream in
+                                                                                   ^ConstantPool pool
+                                                                                   ^String name]
+    (let [attribute (StructGeneralAttribute/createAttribute (Key/of name))
+          length (.readInt in)]
+      (if (nil? attribute) (.discard in length) (.initContent attribute in pool (.getVersion this)))
+      attribute)))

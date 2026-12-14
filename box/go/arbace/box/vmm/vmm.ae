@@ -1,0 +1,896 @@
+;; Package vmm is the monitor that runs whim's core as a virtual machine's
+;; only code (doc/GUEST.md): the guest image loaded into one slot of RAM, the
+;; vCPU put directly into the mode the core runs in, and an exit loop that
+;; answers each hypercall -- a store to the doorbell, decoded in
+;; Hypervisor.framework's form (package hv) -- by calling the run's Host:
+;; the console and the end, and, when it is one, a TermHost's terminal.
+(in-ns 'go.arbace.box.vmm) (go/file "vmm.go" :doc "Package vmm is the monitor that runs whim's core as a virtual machine's\nonly code (doc/GUEST.md): the guest image loaded into one slot of RAM, the\nvCPU put directly into the mode the core runs in, and an exit loop that\nanswers each hypercall -- a store to the doorbell, decoded in\nHypervisor.framework's form (package hv) -- by calling the run's Host:\nthe console and the end, and, when it is one, a TermHost's terminal.\n" :imports [
+
+
+    ^{:line 10} [cmp "cmp"]
+    ^{:line 11} [elf "debug/elf"]
+    ^{:line 12} [binary "encoding/binary"]
+    ^{:line 13} [errors "errors"]
+    ^{:line 14} [fmt "fmt"]
+    ^{:line 15} [io "io"]
+    ^{:line 16} [sync "sync"]
+    ^{:line 17} [atomic "sync/atomic"]
+    ^{:line 18} [syscall "syscall"]
+    ^{:line 19} [time "time"]
+
+    ^{:line 21} [hv "arbace/box/hv"]])
+
+
+
+
+
+(go/const "The hypercalls: the 17 host functions in doc/GUEST.md's order, and the\nruntime's report of a fault.  13 and 14, host_alloc and host_free, are\nanswered in the guest and never made.\n"
+  ^{:line 28} [^{:val 1} callHostInit (+ iota 1)]
+  ^{:line 29} [^{:val 2} callGetWinsize]
+  ^{:line 30} [^{:val 3} callTermStart]
+  ^{:line 31} [^{:val 4} callTermStop]
+  ^{:line 32} [^{:val 5} callTTYKeys]
+  ^{:line 33} [^{:val 6} callNowMs]
+  ^{:line 34} [^{:val 7} callDelay]
+  ^{:line 35} [^{:val 8} callWaitForInput]
+  ^{:line 36} [^{:val 9} callReadInput]
+  ^{:line 37} [^{:val 10} callSuspend]
+  ^{:line 38} [^{:val 11} callExit]
+  ^{:line 39} [^{:val 12} callMessage]
+  ^{:line 40} [^{:val 13} callAlloc]
+  ^{:line 41} [^{:val 14} callFree]
+  ^{:line 42} [^{:val 15} callWrite]
+  ^{:line 43} [^{:val 16} callTime]
+  ^{:line 44} [^{:val 17} callRaise]
+  ^{:line 45} [^{:val 18} callFault]
+  ^{:line 46} [^{:val 19} callRandom] ; a Go guest's (vmm/tamago.go)
+  ^{:line 47} [^{:val 20} callWaitRead] ; a wait and, when there is input, a read (guest/abi's WaitRead)
+  ^{:line 48} [^{:val 21} callCPUStart] ; a Go guest's on several vCPUs (vmm/smp.go)
+  ^{:line 49} [^{:val 22} callCPUPark]
+  ^{:line 50} [^{:val 23} callCPUWake]
+  ^{:line 51} [^{:val 24} callCPUSelf]
+  ^{:line 52} [^{:val 25} callBlobPut] ; the store's (vmm/store.go)
+  ^{:line 53} [^{:val 26} callBlobSize]
+  ^{:line 54} [^{:val 27} callBlobGet]
+  ^{:line 55} [^{:val 28} callRefGet]
+  ^{:line 56} [^{:val 29} callRefSet])
+
+
+
+(go/const "The network's (vmm/net.go), from 40.\n"
+  ^{:line 61} [^{:val 40} callNetInfo (+ iota 40)]
+  ^{:line 62} [^{:val 41} callNetEvents]
+  ^{:line 63} [^{:val 42} callNetListen]
+  ^{:line 64} [^{:val 43} callNetDial]
+  ^{:line 65} [^{:val 44} callNetAccept]
+  ^{:line 66} [^{:val 45} callNetRead]
+  ^{:line 67} [^{:val 46} callNetWrite]
+  ^{:line 68} [^{:val 47} callNetClose]
+  ^{:line 69} [^{:val 48} callNetShutdown]
+  ^{:line 70} [^{:val 49} callNetStatus]
+  ^{:line 71} [^{:val 50} callNetAddr]
+  ^{:line 72} [^{:val 51} callNetOption]
+  ^{:line 73} [^{:val 52} callNetLookup]
+
+  ^{:line 75} [^{:val 53 :doc "waking on events (vmm/events.go)\n"} callEventArea]
+
+  ^{:line 77} [^{:val 54 :doc "tool guests (vmm/spawn.go)\n"} callSpawn]
+  ^{:line 78} [^{:val 55} callSpawnPoll]
+  ^{:line 79} [^{:val 56} callSpawnOut]
+  ^{:line 80} [^{:val 57} nCalls])
+
+
+(go/var callNames ^{:go/breaks [8 17 27 39 45]} (lit (array nCalls string) "" "host_init" "get_winsize" "term_start" "term_stop" "tty_keys"
+    "now_ms" "delay" "wait_for_input" "read_input" "suspend" "exit" "message" "alloc" "free"
+    "write" "time" "raise" "fault" "random" "wait_read" "cpu_start" "cpu_park" "cpu_wake" "cpu_self"
+    "blob_put" "blob_size" "blob_get" "ref_get" "ref_set"
+    ^{:line 87} [callNetInfo "net_info"] "net_events" "net_listen" "net_dial" "net_accept" "net_read" "net_write"
+    "net_close" "net_shutdown" "net_status" "net_addr" "net_option" "net_lookup"
+    "event_area" "spawn" "spawn_poll" "spawn_out"))
+
+
+(go/const "The call block, as guest/rt.c lays it out: nr, a[5], ret, event.\n"
+  ^{:line 93} [^{:val 0} cbNr 0]
+  ^{:line 94} [^{:val 8} cbArgs 8]
+  ^{:line 95} [^{:val 48} cbRet 48]
+  ^{:line 96} [^{:val 56} cbEvent 56]
+  ^{:line 97} [^{:val 64} cbSize 64])
+
+
+
+
+
+(go/type Host "Host is what a guest's host calls reach (Arbace's change to go-whim's\nbox, doc/go/BOX-NOTES.md, S1): its console and its end.  go-whim's\neditor.Host has these methods, and TermHost's.\n" (interface
+
+
+    (^{:doc "WaitForInput waits up to ms milliseconds (for ever when negative) and\nreports whether input -- or a signal read as input -- is there.\n"} WaitForInput ^bool [^int64 ms])
+
+
+    (^{:doc "ReadInput reads into buf: the count, 0 at the end of input, -1 when\na signal came first.\n"} ReadInput ^int32 [^{:tag (slice byte)} buf])
+
+
+    (^{:doc "Write writes the guest's output and returns the count, or -1;\nMessage writes a message, to the error stream when err.\n"} Write ^int32 [^{:tag (slice byte)} p])
+    (Message [^{:tag (slice byte)} msg ^bool err])
+
+
+
+    (^{:doc "Exit is the guest's end with code.  When it returns, the run ends\nand Run returns code; it may also end the process, or panic with\nExit(code), which Run recovers and returns.\n"} Exit [^int32 code])))
+
+
+
+
+
+
+
+
+(go/type TermHost "TermHost is a Host with a terminal and the signals of an editor's\n(go-whim's editor.Host): the calls HostInit, GetWinsize, TermStart,\nTermStop, TTYKeys, NowMs, Time, Delay, Raise and Suspend reach it.  A\nHost that is not one has no terminal: those calls are answered by the\nmonitor -- no size, no keys, no signals, the clocks and the delay its\nown.\n" (interface
+    ^{:line 127} Host
+
+
+    (^{:doc "Init starts catching the signals the guest handles; the host calls\ndeathtrap with a deadly one, which the call returns in its event.\n"} Init [^{:tag (func [^int32 sig])} deathtrap])
+    (WinSize [] :results [^int32 rows ^int32 cols ^bool ok])
+    (TermStart [])
+    (TermStop [])
+    (TTYKeys [^int32 fd] :results [^int32 erase ^int32 intr ^bool icrnl ^bool onlcr ^bool ok])
+    (NowMs ^int64 [])
+    (Time ^int64 [])
+    (Delay [^int64 ms ^bool interruptible])
+    (Raise [^int32 sig])
+    (Suspend [])))
+
+
+
+
+
+
+(go/type Exit "Exit is what a Host's Exit may panic with: Run recovers it and returns\nthe code.  Run recovers any panic whose value has Exit's method ExitCode\nthe same way: the exit type of a host that embeds a program which\nrecovers its own (go-whim's editor.Exit, given the method).\n" int32)
+
+
+^{:go/end 149} (go/method ExitCode "ExitCode is the code.\n" ^int [^Exit e] (conv int e))
+
+
+
+(go/type Config "Config is a run: the guest's ELF image, the host it asks, its command\nline and environment, and the monitor's own options.\n" (struct
+    ^{:line 154 :tag (slice byte)} Image
+
+
+    ^{:line 157 :tag (* ImageFile) :doc "ImageFile, when not nil, is the guest's ELF image in place of Image:\nits segments mapped from the file, not copied (vmm/imagefile.go).\n"} ImageFile
+    ^{:line 158 :tag Host} Host
+    ^{:line 159 :tag (slice string)} Args
+
+
+    ^{:line 162 :tag (slice string) :doc "Env is the guest's environment, NAME=VALUE strings, written after\nits command line's pointers (guest/abi's entry state).\n"} Env
+
+
+    ^{:line 165 :tag Store :doc "Store, when not nil, answers the store's calls (guest/abi's BlobPut\nand the rest; vmm/store.go): the box's data, on the host.\n"} Store
+
+
+
+
+    ^{:line 170 :tag (* Net) :doc "Net, when not nil, answers the network's calls (guest/abi's NetInfo\nand the rest; vmm/net.go): TCP streams under its policy.  Its\nchanges are the machine's events (vmm/events.go).\n"} Net
+
+
+    ^{:line 173 :tag time/Duration :doc "Watchdog, when not zero, ends a guest that runs that long without a\nhypercall.\n"} Watchdog
+
+    ^{:line 175 :tag io/Writer :doc "Stats, when not nil, is written the run's counts when it ends.\n"} Stats
+
+
+    ^{:line 178 :tag (func [] [error]) :doc "Seccomp, when set, is called on the vCPU's thread once the VM is\nbuilt and before the guest first runs: the filter goes on there.\n"} Seccomp
+
+
+
+    ^{:line 182 :tag int :doc "CPUs is a Go guest's vCPUs (doc/GUEST.md, *SMP*), 1 to MaxCPUs: 0\nor 1 is one, the boot vCPU alone, as before there were more.  A C\nguest has one whatever this says.\n"} CPUs
+
+
+    ^{:line 185 :tag time/Duration :doc "Park is the longest a parked vCPU waits while another runs the\nguest (vmm/smp.go): 0 is DefaultPark.\n"} Park
+
+
+
+    ^{:line 189 :tag Spawner :doc "Spawner, when not nil, answers the spawn calls (guest/abi's Spawn and\nSpawnPoll; vmm/spawn.go): it runs tool guests.  Their ends are the\nmachine's events (vmm/events.go).\n"} Spawner
+
+
+    ^{:line 192 :tag (func [^{:tag (array 32 byte)} h] [bool]) :doc "Output, when not nil, takes a spawned guest's output tree (guest/abi's\nSpawnOut): false when it refuses it.\n"} Output
+
+
+
+
+
+    ^{:line 198 :tag uint64 :doc "RAM is a Go guest's memory in bytes, from its image's base (0:\nGoRAMBytes, 3 GiB).  An image linked below the doorbell has at most\nthe doorbell less its base; one linked above 4 GiB as much as the\nguest's addresses reach (HV1 (b), doc/go/BOX-NOTES.md), committed as\nthe guest touches it.\n"} RAM))
+
+
+(go/const ^{:val 32 :doc "MaxCPUs is the most vCPUs a guest is given (guest/abi's).\n"} MaxCPUs maxCPUs)
+
+
+(go/type Stats "Stats is what a run counted, over its vCPUs.\n" (struct
+    ^{:line 205 :tag (array nCalls uint64)} Calls
+    ^{:line 206 :tag uint64} Exits ; VCPURun's returns
+    ^{:line 207 :tag uint64} Runs ; KVM_RUN calls (the backend's)
+    ^{:line 208 :tag uint64} Spurious ; of those, interrupted by a signal and run again
+    ^{:line 209 :tag time/Duration} Guest
+    ^{:line 210 :tag time/Duration} Longest ; the longest run between two exits
+    ^{:line 211 :tag time/Duration} Host ; answering calls, a park's wait not counted
+
+
+    ^{:line 214 :tag uint64 :doc "Events is the events posted to the guest's event area\n(vmm/events.go).\n"} Events))
+
+
+
+
+(go/type deadly "deadly is the panic the host's deathtrap callback unwinds with: a deadly\nsignal, carried back to the guest in the call's event.\n" int32)
+
+
+
+(go/type Fault "Fault is a run's end by a fault the guest took, or an exit the monitor\ncannot answer: what the C editor would have died of a signal for.\n" (struct ^string Msg))
+
+^{:go/end 225} (go/method Error ^string [^{:tag (* Fault)} f] (.-Msg f))
+
+
+
+
+
+
+^{:go/end 247} (go/func Run "Run runs the guest in cfg and returns its exit code: the boot vCPU on\nthe calling goroutine, which it locks to its thread, and each other a\ngoroutine of its own on a thread of its own.  A Host whose Exit does not\nreturn (the terminal's) ends the process there; one whose Exit returns,\nor panics with Exit, has its code returned.\n" [^Config cfg] :results [^int code ^error err]
+  (let [(values m ^:assign err) (newMachine cfg)]
+    (when (!= err nil)
+      (return 1 err))
+
+    (defer (.close m))
+    (let [r (.run m)]
+      (when (!= (.-panic r) nil)
+        (let [(values c ok) (assert (interface (ExitCode ^int [])) (.-panic r))]
+          (when (not ok)
+            (panic (.-panic r)))
+
+          (return (.ExitCode c) nil)))
+
+      (return (.-code r) (.-err r)))))
+
+
+(go/type machine (struct
+    ^{:line 250 :tag Config} cfg
+    ^{:line 251 :tag (slice byte)} mem
+    ^{:line 252 :tag (* layout)} l
+    ^{:line 253 :tag (slice (* vcpu))} cpus
+
+    ^{:line 255 :tag (array nCalls atomic/Uint64) :doc "calls counts each call, from every vCPU\n"} calls
+
+
+    ^{:line 258 :tag (chan (struct)) :doc "host is the Host's lock: one call at a time, as the C core makes\nthem (vmm/smp.go)\n"} host
+    ^{:line 259 :tag smp} smp
+
+
+    ^{:line 262 :tag time/Time :doc "start is when the run began: the clock of a Host without a terminal\n(NowMs)\n"} start
+
+    ^{:line 264 :tag (chan (struct)) :doc "quit is closed when the run ends: every vCPU leaves its loop\n"} quit
+    ^{:line 265 :tag sync/Once} quitOnce
+    ^{:line 266 :tag result} end
+    ^{:line 267 :tag sync/Once} endOnce
+    ^{:line 268 :tag atomic/Bool} killed
+
+    ^{:line 270 :tag events :doc "ev is the guest's event area and what posts to it (vmm/events.go)\n"} ev))
+
+
+
+(go/type vcpu "vcpu is one of the machine's vCPUs and its exit loop's own counts.\n" (struct
+    ^{:line 275 :tag (* machine)} m
+    ^{:line 276 :tag int} id
+    ^{:line 277 :tag hv/VCPU} v
+    ^{:line 278 :tag (* hv/VCPUExit)} exit
+
+    ^{:line 280 :tag uint64 :doc "the loop's counts, written by its goroutine alone\n"} exits
+
+    ^{:line 282 :tag uint64 :doc "the loop's counts, written by its goroutine alone\n"} runs
+
+    ^{:line 284 :tag uint64 :doc "the loop's counts, written by its goroutine alone\n"} spurious
+
+    ^{:line 286 :tag time/Duration} guest ^time/Duration longest ^time/Duration host ^time/Duration parked ; parked: of host, in CPUPark
+
+
+    ^{:line 289 :tag atomic/Int64 :doc "the watchdog's: when it last made a call (ns), and whether it is in\none or parked\n"} lastCall
+    ^{:line 290 :tag atomic/Bool} inHost
+
+    ^{:line 292 :tag (chan (array 5 int64)) :doc "an AP's: its CPUStart, whether it has had one, its park\n"} start
+    ^{:line 293 :tag atomic/Bool} started
+    ^{:line 294 :tag park} park
+
+
+    ^{:line 297 :tag (chan (struct)) :doc "loopDone is closed when its loop has ended, done when its goroutine\nhas (its vCPU destroyed)\n"} loopDone
+    ^{:line 298 :tag (chan (struct))} done))
+
+
+
+
+(go/type result "result is how a run ended: an exit code, an error, or a panic the Host\nmade, carried to Run's goroutine.\n" (struct
+    ^{:line 304 :tag int} code
+    ^{:line 305 :tag error} err
+    ^{:line 306 :tag any} panic))
+
+
+
+(go/var ^{:doc "errStopped is a loop's end because another vCPU's ended the run.\n"} errStopped (errors/New "stopped"))
+
+^{:go/end 386} (go/func newMachine [^Config cfg] :results [(* machine) error]
+  (let [(values f err) (elf/NewFile (.imageAt cfg))]
+    (when (!= err nil)
+      (return nil (fmt/Errorf "the guest image: %w" err)))
+
+    (let [(values im ^:assign err) (loadImage f elfMachine)]
+      (when (!= err nil)
+        (return nil err))
+
+      (let [n (min (max (.-CPUs cfg) 1) maxCPUs)]
+        (when (and (not (.-tamago im)) (== (.-apEntry im) 0))
+          (set! n 1)) ; the C guest: one vCPU, the core's loop on it
+
+        (when (and (> n 1) (== (.-apEntry im) 0))
+          (return nil (fmt/Errorf "the guest image has no whim_apentry: it runs on one vCPU, not %d" n)))
+
+        (let [m (addr (lit machine :cfg cfg :l (layoutFor im n (.-RAM cfg)) :host (make (chan (struct)) 1) :quit (make (chan (struct))) :start (time/Now)))]
+          (set! (.-limit (.-smp m)) (^{:inst [time/Duration]} cmp/Or (.-Park cfg) DefaultPark))
+          (set! (.-watch (.-ev m)) (make (chan (struct)) 1))
+          (when (!= (.-Net cfg) nil)
+            (set! (.-notify (.-Net cfg)) (.-postEvent m)))
+
+          (set! (values (.-mem m) err) (mapGuest -1 0 (conv int (.-size (.-l m))) (bit-or syscall/PROT_READ syscall/PROT_WRITE)
+              (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE)))
+          (when (!= err nil)
+            (return nil (fmt/Errorf "the guest's %d MiB: %w" (>> (.-size (.-l m)) 20) err)))
+
+          (when [err (.loadFrom im (.-mem m) (.-ImageFile cfg))] (!= err nil)
+            (.close m)
+            (return nil err))
+
+          (when [err (.writeArgs (.-l m) (.-mem m) (.-Args cfg) (.-Env cfg))] (!= err nil)
+            (.close m)
+            (return nil err))
+
+          (hv/LockThread)
+          (when [err (hv/VMCreate nil)] (!= err nil)
+            (.close m)
+            (return nil err))
+
+          (vmSetup)
+          (range [_ r (.-ram (.-l m))]
+            (when [err (hv/VMMap (subslice (.-mem m) (.-lo r) (.-hi r)) (conv hv/IPA (.-lo r)) (bit-or hv/MemoryRead hv/MemoryWrite hv/MemoryExec))] (!= err nil)
+              (hv/VMDestroy)
+              (.close m)
+              (return nil err)))
+
+          (let [boot (.newVCPU m 0)]
+            (set! (values (.-v boot) (.-exit boot) err) (hv/VCPUCreate))
+            (when (!= err nil)
+              (hv/VMDestroy)
+              (.close m)
+              (return nil err))
+
+            (set! (.-cpus m) (lit (slice (* vcpu)) boot))
+            (when [err (boot0 (.-v boot) (.-mem m) (.-l m))] (!= err nil)
+              (.destroy m)
+              (return nil err))
+
+            ;; The other vCPUs, each created on a thread of its own and kept there
+            ;; (hv_vcpu_create's rule), all before the guest runs: the filter
+            ;; (Seccomp) goes on with them all there, and allows no KVM_CREATE_VCPU.
+            (for [i 1] (< i n) (inc! i)
+              (let [c (.newVCPU m i)
+                  ^{:line 376} ready (make (chan error))]
+                (go (.ap c ready))
+                (when [err (<! ready)] (!= err nil)
+                  (<! (.-done c))
+                  (.destroy m)
+                  (return nil err))
+
+                (set! (.-cpus m) (append (.-cpus m) c))))
+
+            (return m nil)))))))
+
+
+^{:go/end 395} (go/method newVCPU ^{:tag (* vcpu)} [^{:tag (* machine)} m ^int i]
+  (let [c (addr (lit vcpu :m m :id i :loopDone (make (chan (struct))) :done (make (chan (struct)))))]
+    (.init (.-p (.-park c)))
+    (when (> i 0)
+      (set! (.-start c) (make (chan (array 5 int64)) 1)))
+
+    ^{:line 394} c))
+
+
+
+^{:go/end 398} (go/func boot0 "boot0 sets the boot vCPU up for the image.\n" ^error [^hv/VCPU v ^{:tag (slice byte)} mem ^{:tag (* layout)} l] (boot v mem l))
+
+
+
+^{:go/end 410} (go/method destroy "destroy ends the machine: the other vCPUs told to quit and waited for\n(each destroys its own, on its own thread), the boot vCPU, the VM.\n" [^{:tag (* machine)} m]
+  (.halt m)
+  (range [_ c (subslice (.-cpus m) 1)]
+    (<! (.-done c)))
+
+  (hv/VCPUDestroy (.-v (aget (.-cpus m) 0)))
+  (hv/VMDestroy)
+  (.close m))
+
+
+^{:go/end 418} (go/method close [^{:tag (* machine)} m]
+  (.dropEventArea m)
+  (when (!= (.-mem m) nil)
+    (syscall/Munmap (.-mem m))
+    (set! (.-mem m) nil)))
+
+
+
+
+
+
+^{:go/end 431} (go/method halt "halt ends the run for every vCPU: those waiting to start, parked or\nwaiting for the Host leave at once, and those in the guest are made to\nexit (hv_vcpus_exit).\n" [^{:tag (* machine)} m]
+  (.Do (.-quitOnce m) ^{:go/end 430} (fn []
+      (close (.-quit m))
+      (range [_ c (.-cpus m)]
+        (.wake c) ; a park ends, and sees quit
+        (hv/VCPUsExit (.-v c))))))
+
+
+
+
+
+^{:go/end 437} (go/method finish "finish records how the run ended, the first end only, and halts it.\n" [^{:tag (* machine)} m ^result r]
+  (.Do (.-endOnce m) ^{:go/end 435} (fn [] (set! (.-end m) r)))
+  (.halt m))
+
+
+
+
+^{:go/end 467} (go/method run "run runs the boot vCPU's loop on this goroutine, until the run ends, and\ntears the machine down.\n" ^result [^{:tag (* machine)} m]
+  (defer (.destroy m))
+  ;; the wall clock as late as it can be set: before the filter, which
+  ;; allows no register access but KVM_RUN's own
+  (when (.-goGuest (.-l m))
+    (when [err (setWallClock (.-v (aget (.-cpus m) 0)))] (!= err nil)
+      (return (lit result :code 1 :err err))))
+
+
+  (when (!= (.-Seccomp (.-cfg m)) nil)
+    (when [err ((.-Seccomp (.-cfg m)))] (!= err nil)
+      (return (lit result :code 1 :err (fmt/Errorf "seccomp: %w" err)))))
+
+
+  (let [stop (make (chan (struct)))]
+    (defer (close stop))
+    (when (> (.-Watchdog (.-cfg m)) 0)
+      (go (.watchdog m stop)))
+
+    (set! (.-running (.-smp m)) 1)
+    (.serve (aget (.-cpus m) 0))
+    (close (.-loopDone (aget (.-cpus m) 0)))
+    (range [_ c (subslice (.-cpus m) 1)]
+      (<! (.-loopDone c)))
+
+    (.-end m)))
+
+
+
+
+^{:go/end 497} (go/method ap "ap is an AP's goroutine: its vCPU created and set up on this thread,\nthen its start waited for and its loop run, until the run ends.\n" [^{:tag (* vcpu)} c ^{:tag (chan :send error)} ready]
+  (defer (close (.-done c)))
+  (hv/LockThread) ; never unlocked: the thread ends with the goroutine
+  (let [^error err (zero error)]
+    (set! (values (.-v c) (.-exit c) err) (hv/VCPUCreate))
+    (when (!= err nil)
+      (close (.-loopDone c))
+      (>! ready err)
+      (return))
+
+    (defer (hv/VCPUDestroy (.-v c)))
+    (defer (close (.-loopDone c)))
+    (when [err (setupAP (.-v c) (.-l (.-m c)) (.-id c))] (!= err nil)
+      (>! ready err)
+      (return))
+
+    (>! ready nil)
+    (select
+      (case [a (<! (.-start c))]
+        (when [err (startAP (.-v c) (.-l (.-m c)) a)] (!= err nil)
+          (.finish (.-m c) (lit result :code 1 :err err))
+          (return))
+
+        (.serve c))
+      (case (<! (.-quit (.-m c)))))))
+
+
+
+
+
+^{:go/end 512} (go/method serve "serve runs the vCPU's loop and ends the run with its end: an exit, a\nfault, an error, or a Host's panic.\n" [^{:tag (* vcpu)} c]
+  (defer (^{:go/end 502} (fn [] (set! (values (.-runs c) (.-spurious c)) (hv/Stats (.-v c))))))
+  (defer (^{:go/end 507} (fn []
+        (when [r (recover)] (!= r nil)
+          (.finish (.-m c) (lit result :code 1 :panic r))))))
+
+
+  (let [(values code err) (.loop c)]
+    (when (!= err errStopped)
+      (.finish (.-m c) (lit result :code code :err err)))))
+
+
+
+
+^{:go/end 545} (go/method loop "loop runs the vCPU until the guest exits, answering its calls.\n" [^{:tag (* vcpu)} c] :results [int error]
+  (let [m (.-m c)]
+    (.Store (.-lastCall c) (.UnixNano (time/Now)))
+    (while true
+      (let [t0 (time/Now)]
+        (when [err (hv/VCPURun (.-v c))] (!= err nil)
+          (return 1 err))
+
+        (let [t1 (time/Now)]
+          (set! (.-guest c) + (.Sub t1 t0))
+          (set! (.-longest c) (max (.-longest c) (.Sub t1 t0)))
+          (inc! (.-exits c))
+          (switch (.-Reason (.-exit c))
+            (case [hv/ExitReasonException]
+              (let [(values code done err) (.exception c)]
+                (set! (.-host c) + (time/Since t1))
+                (when (or done (!= err nil))
+                  (return code err))))
+
+            (case [hv/ExitReasonCanceled]
+              (when (.Load (.-killed m))
+                (return 1 (.fault m (fmt/Sprintf "the guest ran %s without a hypercall: ended by the watchdog" (.-Watchdog (.-cfg m))))))
+
+              (when (.stopped m)
+                (return 1 errStopped)))
+
+            (default
+              (return 1 (.fault m (fmt/Sprintf "the guest stopped: %s %s" (.-Reason (.-exit c)) (.-Detail (.-exit c))))))))))))
+
+
+
+
+
+^{:go/end 555} (go/method stopped "stopped is whether the run has ended.\n" ^bool [^{:tag (* machine)} m]
+  (select
+    (case (<! (.-quit m))
+      (return true))
+    (default
+      (return false))))
+
+
+
+
+^{:go/end 590} (go/method exception "exception answers an exception exit: a store to the doorbell is a call.\n" [^{:tag (* vcpu)} c] :results [int bool error]
+  (let [m (.-m c)
+      ^{:line 560} e (.-Exception (.-exit c))
+      ^{:line 561} s (conv hv/Syndrome (.-Syndrome e))
+      ^{:line 562} addr (conv uint64 (.-PhysicalAddress e))
+      (values reg alt) (altCall (.-v c) s addr)]
+    (when (not alt)
+      (when (or (!= (.EC s) hv/ECDataAbortLower) (!= addr Doorbell) (not (.ISV s)) (not (.WnR s)))
+        (return 1 false (.fault m (fmt/Sprintf "the guest touched %#x with no memory there (syndrome %#x, pc %#x)" addr (.-Syndrome e) (pc (.-v c))))))
+
+      (let [^bool ok (zero bool)]
+        (when [(set! (values reg ok) (hv/RegForSRT (.SRT s)))] (not ok)
+          (return 1 false (.fault m (fmt/Sprintf "a doorbell store from register %d" (.SRT s)))))))
+
+
+    (let [(values cb err) (hv/VCPUGetReg (.-v c) reg)]
+      (when (!= err nil)
+        (return 1 false err))
+
+      (when [err (advance (.-v c) s)] (!= err nil)
+        (return 1 false err))
+
+      (when (or (!= (% cb cbSize) 0) (< cb imageBase) (not (.inRAM (.-l m) cb cbSize)))
+        (return 1 false (.fault m (fmt/Sprintf "a call block at %#x, outside the guest's memory" cb))))
+
+      (.Store (.-lastCall c) (.UnixNano (time/Now)))
+      (.Store (.-inHost c) true)
+      (defer (^{:go/end 588} (fn []
+            (.Store (.-lastCall c) (.UnixNano (time/Now)))
+            (.Store (.-inHost c) false))))
+
+      (.call c (subslice (.-mem m) cb (+ cb cbSize))))))
+
+
+
+
+^{:go/end 596} (go/method fault "fault is the end of a guest that did what it must not: the diagnostic,\nthen the C editor's death of a SIGSEGV for the process.\n" ^error [^{:tag (* machine)} m ^string msg]
+  (addr (lit Fault (+ "whim-guest: " msg))))
+
+
+
+
+^{:go/end 605} (go/method guest "guest is a slice of guest memory a call names, or false when it is not\nall in the slot.\n" [^{:tag (* machine)} m ^int64 gpa ^int64 n] :results [(slice byte) bool]
+  (when (or (< n 0) (< gpa 0) (not (.inRAM (.-l m) (conv uint64 gpa) (conv uint64 n))))
+    (return nil false))
+
+  (return (subslice (.-mem m) gpa (+ gpa n)) true))
+
+
+^{:go/breaks [[4 611]] :go/end 612} (go/func b2i ^int64 [^bool b]
+  (when b
+    (return 1))
+
+  0)
+
+
+
+
+^{:go/end 787} (go/method call "call answers the call in block cb: the vCPUs' own (vmm/smp.go) at\nonce, a Host's on m.cfg.Host, one at a time.\n" [^{:tag (* vcpu)} c ^{:tag (slice byte)} cb] :results [^int code ^bool done ^error err]
+  (let [m (.-m c)
+      ^{:line 618} le binary/LittleEndian
+      ^{:line 619} nr (.Uint64 le (subslice cb cbNr))
+      ^{:line 620 :tag (array 5 int64)} a (zero (array 5 int64))]
+    (range [i a]
+      (aset a i (conv int64 (.Uint64 le (subslice cb (+ cbArgs (* 8 i)))))))
+
+    (when (or (== nr 0) (>= nr nCalls) (== nr callAlloc) (== nr callFree) (and (> nr callRefSet) (< nr callNetInfo)))
+      (return 1 false (.fault m (fmt/Sprintf "an unknown call %d" nr))))
+
+    (.Add (aget (.-calls m) nr) 1)
+    (let [ret (conv int64 0)]
+      (switch nr
+        (case [callCPUStart callCPUPark callCPUWake callCPUSelf]
+          (set! (values ret err) (.smpCall c nr a))
+          (when (!= err nil)
+            (return 1 false err))
+
+          (.PutUint64 le (subslice cb cbRet) (conv uint64 ret))
+          (return 0 false nil))
+        (case [callFault]
+          (return 1 false (.fault m (describeFault a))))
+        (case [callBlobPut callBlobSize callBlobGet callRefGet callRefSet]
+          (set! (values ret err) (.storeCall m nr a))
+          (when (!= err nil)
+            (return 1 false err))
+
+          (.PutUint64 le (subslice cb cbRet) (conv uint64 ret))
+          (return 0 false nil))
+        (case [callEventArea]
+          (.PutUint64 le (subslice cb cbRet) (conv uint64 (.eventArea m (aget a 0))))
+          (return 0 false nil))
+        (case [callSpawn callSpawnPoll callSpawnOut]
+          (set! (values ret err) (.spawnCall m nr a))
+          (when (!= err nil)
+            (return 1 false err))
+
+          (.PutUint64 le (subslice cb cbRet) (conv uint64 ret))
+          (return 0 false nil))
+        (case [callNetInfo callNetEvents callNetListen callNetDial callNetAccept callNetRead callNetWrite
+            ^{:line 657} callNetClose callNetShutdown callNetStatus callNetAddr callNetOption callNetLookup]
+          (set! (values ret err) (.netCall m nr (addr a)))
+          (when (!= err nil)
+            (return 1 false err))
+
+          (.PutUint64 le (subslice cb cbRet) (conv uint64 ret))
+          (range [i a]
+            (.PutUint64 le (subslice cb (+ cbArgs (* 8 i))) (conv uint64 (aget a i))))
+
+          (return 0 false nil)))
+
+      (when (not (.lockHost c))
+        (return 1 false errStopped))
+
+      (defer (.unlockHost c))
+      (let [h (.-Host (.-cfg m))
+          (values th term) (assert TermHost h)]
+        (defer (^{:go/end 682} (fn []
+              (when [r (recover)] (!= r nil)
+                (let [(values sig ok) (assert deadly r)]
+                  (when (not ok)
+                    (panic r))
+
+                  (.PutUint64 le (subslice cb cbEvent) (conv uint64 sig)))))))
+
+
+        (switch nr
+          (case [callHostInit]
+            (when term
+              (.Init th ^{:go/end 686} (fn [^int32 sig] (panic (conv deadly sig))))))
+
+          (case [callGetWinsize]
+            (when term
+              (let [(values r c ok) (.WinSize th)]
+                (set! (values ret (aget a 0) (aget a 1)) (values (b2i ok) (conv int64 r) (conv int64 c))))))
+
+          (case [callTermStart]
+            (when term
+              (.TermStart th)))
+
+          (case [callTermStop]
+            (when term
+              (.TermStop th)))
+
+          (case [callTTYKeys]
+            (when term
+              (let [(values e i icrnl onlcr ok) (.TTYKeys th (conv int32 (aget a 0)))]
+                (set! (values ret (aget a 0) (aget a 1) (aget a 2) (aget a 3)) (values (b2i ok) (conv int64 e) (conv int64 i) (b2i icrnl) (b2i onlcr))))))
+
+          (case [callNowMs]
+            (if term
+              (set! ret (.NowMs th))
+
+              (set! ret (.Milliseconds (time/Since (.-start m))))))
+
+          (case [callDelay]
+            (cond term
+              (.Delay th (aget a 0) (!= (aget a 1) 0))
+              (> (aget a 0) 0)
+              (time/Sleep (* (conv time/Duration (aget a 0)) time/Millisecond))))
+
+          (case [callWaitForInput]
+            (set! ret (b2i (.WaitForInput h (aget a 0)))))
+          (case [callReadInput]
+            (let [(values buf ok) (.guest m (aget a 0) (max (conv int64 (conv int32 (aget a 1))) 0))]
+              (when (not ok)
+                (return 1 false (.fault m (fmt/Sprintf "read_input into %#x+%d, outside the guest's memory" (aget a 0) (aget a 1)))))
+
+              (set! ret (conv int64 (.ReadInput h buf)))
+              (when (< (conv int32 (aget a 1)) 0)
+                (set! ret -1))))
+
+          (case [callWaitRead]
+            ;; The wait, and the read the core makes after it, in one exit: the
+            ;; read into the guest runtime's buffer, which serves the core's
+            ;; read_input from it.  A deadly signal in either unwinds before a
+            ;; byte is read (both deliver before they touch stdin), and the guest
+            ;; makes the call again, as it makes a wait again.
+            (let [(values buf ok) (.guest m (aget a 1) (aget a 2))]
+              (when (or (not ok) (<= (aget a 2) 0))
+                (return 1 false (.fault m (fmt/Sprintf "wait_read into %#x+%d, outside the guest's memory" (aget a 1) (aget a 2)))))
+
+              (if [(set! ret (b2i (.WaitForInput h (aget a 0))))] (!= ret 0)
+                (aset a 0 (conv int64 (.ReadInput h buf)))
+                (when (== (aget a 0) 0)
+                  (.watchInput m)))))
+
+          (case [callSuspend]
+            (when term
+              (.Suspend th)))
+
+          (case [callExit]
+            (.stopOthers c)
+            (.report m c)
+            (.Exit h (conv int32 (aget a 0)))
+            (return (conv int (conv int32 (aget a 0))) true nil))
+          (case [callMessage]
+            (let [(values msg ok) (.guest m (aget a 0) (aget a 1))]
+              (when (not ok)
+                (return 1 false (.fault m (fmt/Sprintf "message from %#x+%d, outside the guest's memory" (aget a 0) (aget a 1)))))
+
+              (.Message h msg (!= (aget a 2) 0))))
+          (case [callWrite]
+            (let [(values p ok) (.guest m (aget a 0) (aget a 1))]
+              (when (not ok)
+                (return 1 false (.fault m (fmt/Sprintf "write from %#x+%d, outside the guest's memory" (aget a 0) (aget a 1)))))
+
+              (set! ret (conv int64 (.Write h p)))))
+          (case [callTime]
+            (if term
+              (set! ret (.Time th))
+
+              (set! ret (.Unix (time/Now)))))
+
+          (case [callRaise]
+            (when term
+              (.Raise th (conv int32 (aget a 0)))))
+
+          (case [callRandom]
+            (let [(values buf ok) (.guest m (aget a 0) (aget a 1))]
+              (when (not ok)
+                (return 1 false (.fault m (fmt/Sprintf "random into %#x+%d, outside the guest's memory" (aget a 0) (aget a 1)))))
+
+              (set! ret (random buf)))))
+
+        (.PutUint64 le (subslice cb cbRet) (conv uint64 ret))
+        (range [i a]
+          (.PutUint64 le (subslice cb (+ cbArgs (* 8 i))) (conv uint64 (aget a i))))
+
+        (return 0 false nil)))))
+
+
+
+
+^{:go/end 831} (go/method report "report writes the stats, when asked for: every vCPU's, summed, once\nthe others have stopped.\n" [^{:tag (* machine)} m ^{:tag (* vcpu)} self]
+  (when (== (.-Stats (.-cfg m)) nil)
+    (return))
+
+  (let [^Stats st (zero Stats)
+      ^{:line 796 :tag time/Duration} parked (zero time/Duration)]
+    (range [_ c (.-cpus m)]
+      (let [(values runs spurious) (values (.-runs c) (.-spurious c))]
+        (when (== c self)
+          (set! (values runs spurious) (hv/Stats (.-v c))))
+
+        (set! (.-Exits st) + (.-exits c))
+        (set! (.-Runs st) + runs)
+        (set! (.-Spurious st) + spurious)
+        (set! (.-Guest st) + (.-guest c))
+        (set! (.-Longest st) (max (.-Longest st) (.-longest c)))
+        (set! (.-Host st) + (- (.-host c) (.-parked c)))
+        (set! parked + (.-parked c))))
+
+    (range [nr (.-Calls st)]
+      (aset (.-Calls st) nr (.Load (aget (.-calls m) nr))))
+
+    (set! (.-Events st) (.Load (.-posted (.-ev m))))
+    (let [s (addr st)
+        ^{:line 815 :tag uint64} calls (zero uint64)]
+      (fmt/Fprintf (.-Stats (.-cfg m)) "exits %d runs %d spurious %d guest %dus host %dus longest %dus\n"
+        (.-Exits s) (.-Runs s) (.-Spurious s) (.Microseconds (.-Guest s)) (.Microseconds (.-Host s)) (.Microseconds (.-Longest s)))
+      (when (> (len (.-cpus m)) 1)
+        (fmt/Fprintf (.-Stats (.-cfg m)) "cpus %d started %d parked %dus\n" (len (.-cpus m)) (.startedCPUs m) (.Microseconds parked)))
+
+      (range [nr n (.-Calls s)]
+        (when (> n 0)
+          (set! calls + n)
+          (fmt/Fprintf (.-Stats (.-cfg m)) "call %s %d\n" (aget callNames nr) n)))
+
+
+      (fmt/Fprintf (.-Stats (.-cfg m)) "calls %d\n" calls)
+      (when (> (.-Events s) 0)
+        (fmt/Fprintf (.-Stats (.-cfg m)) "events %d\n" (.-Events s))))))
+
+
+
+
+
+
+^{:go/end 860} (go/method watchdog "watchdog ends a guest one of whose vCPUs has run Watchdog without a\ncall: every vCPU is made to exit (hv_vcpus_exit), and the loops see it\nwas killed.  A vCPU in a call or parked is not running the guest.\n" [^{:tag (* machine)} m ^{:tag (chan :recv (struct))} stop]
+  (let [t (time/NewTicker (/ (.-Watchdog (.-cfg m)) 4))]
+    (defer (.Stop t))
+    (while true
+      (select
+        (case (<! stop)
+          (return))
+        (case (<! (.-C t))
+          (range [_ c (.-cpus m)]
+            (when (and (> (.-id c) 0) (not (.Load (.-started c))))
+              (continue))
+
+            (when (.Load (.-inHost c))
+              (.Store (.-lastCall c) (.UnixNano (time/Now)))
+              (continue))
+
+            (when (> (time/Since (time/Unix 0 (.Load (.-lastCall c)))) (.-Watchdog (.-cfg m)))
+              (.Store (.-killed m) true)
+              (.halt m)
+              (return))))))))
+
+
+
+
+
+
+
+(go/var ^{:doc "ErrNoImage is what the launcher says when it carries no guest.\n"} ErrNoImage (errors/New "whim-guest: no guest image: none appended to this program, no WHIM_GUEST_IMAGE, no program.elf beside it (go tool whim guest builds one)"))
+
+
+
+(go/const ^{:val "WHIMGST1" :doc "The image is appended to the launcher: the ELF, then its length and a\nmagic word.\n"} trailerMagic "WHIMGST1")
+
+
+
+^{:go/end 882} (go/func Appended "Appended is the guest image appended to the program at path, if any,\nread (AppendedFile is where it lies).\n" [^string path] :results [(slice byte) error]
+  (let [(values src err) (AppendedFile path)]
+    (when (!= err nil)
+      (return nil err))
+
+    (defer (.Close (.-File src)))
+    (let [img (make (slice byte) (.-Size src))]
+      (when [(values _ err) (.ReadAt (.-File src) img (.-Offset src))] (!= err nil)
+        (return nil err))
+
+      (return img nil))))
+
+
+
+
+^{:go/end 893} (go/func Append "Append is a launcher carrying img: the program's bytes, zeros to the\nnext multiple of ImageAlign, img, the trailer.\n" ^{:tag (slice byte)} [^{:tag (slice byte)} prog ^{:tag (slice byte)} img]
+  (let [pad (% (- ImageAlign (% (len prog) ImageAlign)) ImageAlign)
+      ^{:line 888} out (append (append (append (lit (slice byte)) (spread prog)) (spread (make (slice byte) pad))) (spread img))
+      ^{:line 889 :tag (array 16 byte)} tr (zero (array 16 byte))]
+    (.PutUint64 binary/LittleEndian (subslice tr _ 8) (conv uint64 (len img)))
+    (copy (subslice tr 8) trailerMagic)
+    (append out (spread (subslice tr)))))
+
+
+^{:go/end 897} (go/func describeFault ^string [^{:tag (array 5 int64)} a]
+  (fmt/Sprintf "the guest took exception %d (code %#x) at pc %#x, address %#x" (aget a 0) (aget a 1) (conv uint64 (aget a 2)) (conv uint64 (aget a 3))))

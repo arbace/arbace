@@ -1,0 +1,133 @@
+(ns arbace.repr.mlir.ops.pdl
+  "PDL's and PDL interp's C++ custom syntax the parse-and-print files use (ML7's print cell, queue 633 track P;
+  doc/mlir/OPS-P.md): hand ports at llvmorg-23.1.5 of mlir/lib/Dialect/PDL/IR/PDL.cpp's parseOperationOpAttributes and
+  printOperationOpAttributes, and mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp's parseCreateOperationOpAttributes,
+  parseCreateOperationOpResults, their printers and ForEachOp::parse and print, over the custom-syntax API of
+  arbace.repr.mlir.asm (doc/mlir/ASM-API.md). Loading it registers them. Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.lex :as l]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<OperationOpAttributes>($attributeValues, $attributeValueNames) (pdl.operation) and
+;; custom<CreateOperationOpAttributes>($inputAttributes, $inputAttributeNames) (pdl_interp.create_operation): one code
+
+(defn- parse-attribute-name
+  "parseAttribute(StringAttr&): an attribute that must be a string (`invalid kind of attribute specified` otherwise)."
+  [p]
+  (let [loc (l/tstart p)
+        v (a/parse-attribute p)]
+    (when-not (string? v) (a/emit-error p loc "invalid kind of attribute specified"))
+    v))
+
+(defn- parse-operation-op-attributes
+  ;; mlir/lib/Dialect/PDL/IR/PDL.cpp: parseOperationOpAttributes (PDLInterp.cpp: parseCreateOperationOpAttributes, the same)
+  [p & _]
+  (let [pairs (when (a/parse-optional-lbrace p)
+                (let [xs (a/parse-comma-separated-list
+                          p :none
+                          (fn []
+                            (let [nm (parse-attribute-name p)]
+                              (a/parse-equal p)
+                              [nm (a/parse-operand p)])))]
+                  (a/parse-rbrace p)
+                  xs))]
+    [(mapv second pairs) (mapv first pairs)]))
+
+(defn- print-operation-op-attributes
+  ;; mlir/lib/Dialect/PDL/IR/PDL.cpp: printOperationOpAttributes (PDLInterp.cpp: printCreateOperationOpAttributes, the same)
+  [q _op attr-args attr-names]
+  (when (seq attr-names)
+    (a/print-string q " {")
+    (doseq [[i nm] (map-indexed vector attr-names)]
+      (when (pos? i) (a/print-string q ", "))
+      (a/print-attribute q nm)
+      (a/print-string q " = ")
+      (a/print-operand q (nth attr-args i)))
+    (a/print-string q "}")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<CreateOperationOpResults>($inputResultTypes, type($inputResultTypes), $inferredResultTypes)
+
+(defn- parse-create-operation-op-results
+  ;; mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp: parseCreateOperationOpResults
+  [p & _]
+  (cond
+    (not (a/parse-optional-arrow p)) [[] [] nil]
+    ;; Handle the case of inferred results.
+    (a/parse-optional-less p) (do (a/parse-keyword p "inferred") (a/parse-greater p) [[] [] 'unit])
+    ;; Otherwise, parse the explicit results.
+    :else (do (a/parse-lparen p)
+              (let [operands (a/parse-operand-list p)
+                    types (a/parse-colon-type-list p)]
+                (a/parse-rparen p)
+                [operands types nil]))))
+
+(defn- print-create-operation-op-results
+  ;; mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp: printCreateOperationOpResults
+  [q _op result-operands result-types inferred]
+  (cond
+    ;; Handle the case of inferred results.
+    (some? inferred) (a/print-string q " -> <inferred>")
+    ;; Otherwise, handle the explicit results.
+    (seq result-types) (do (a/print-string q " -> (")
+                           (a/print-operands q result-operands)
+                           (a/print-string q " : ")
+                           (a/print-string q (apply str (interpose ", " (map a/type-text result-types))))
+                           (a/print-string q ")"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; pdl_interp.foreach
+
+(defn- range-type
+  "pdl::RangeType::get(elementType): `!pdl.range<T>`, T printed without the dialect's prefix (RangeType::print), read back
+  as the reader reads it."
+  [p t]
+  (let [s (a/type-text t)
+        inner (if (.startsWith s "!pdl.") (subs s 5) s)]
+    (a/parse-type-text p (str "!pdl.range<" inner ">"))))
+
+(defn- parse-foreach
+  ;; mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp: ForEachOp::parse
+  [p state]
+  ;; Parse the loop variable followed by type.
+  (let [loop-variable (a/parse-argument p true false)
+        _ (a/parse-keyword p "in" " after loop variable")
+        ;; Parse the operand (value range).
+        operand-info (a/parse-operand p)]
+    ;; Resolve the operand.
+    (a/resolve-operand p operand-info (range-type p (:type loop-variable)) state)
+    ;; Parse the body region.
+    (a/add-region! state (a/parse-region p [loop-variable]))
+    (a/add-attributes! state (a/parse-optional-attr-dict p))
+    ;; Parse the successor.
+    (a/parse-arrow p)
+    (a/add-successor! state (a/parse-successor p))))
+
+(defn- print-foreach
+  ;; mlir/lib/Dialect/PDLInterp/IR/PDLInterp.cpp: ForEachOp::print
+  [q op]
+  (let [r (first (a/op-regions op))
+        [v t] (first (nth (second r) 2))]
+    (a/print-string q " ")
+    (a/print-operand q v)
+    (a/print-string q " : ")
+    (a/print-type q t)
+    (a/print-string q " in ")
+    (a/print-operand q (first (a/op-operands op)))
+    (a/print-string q " ")
+    (a/print-region q r false)
+    (a/print-optional-attr-dict q (a/op-attrs op))
+    (a/print-string q " -> ")
+    (a/print-successor q (first (a/op-successors op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(a/register-directive! "pdl.OperationOpAttributes" {:parse parse-operation-op-attributes :print print-operation-op-attributes})
+(a/register-directive! "pdl_interp.CreateOperationOpAttributes"
+                       {:parse parse-operation-op-attributes :print print-operation-op-attributes})
+(a/register-directive! "pdl_interp.CreateOperationOpResults"
+                       {:parse parse-create-operation-op-results :print print-create-operation-op-results})
+(a/register-op! "pdl_interp.foreach" {:parse parse-foreach :print print-foreach})

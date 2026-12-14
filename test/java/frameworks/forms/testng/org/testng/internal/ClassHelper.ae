@@ -1,0 +1,248 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/ClassHelper.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect Constructor Executable Method Modifier)
+        '(java.util ArrayList Collection List Map Map$Entry Set Vector)
+        '(java.util.function BiConsumer Function)
+        '(org.testng TestNGException)
+        '(org.testng.annotations IFactoryAnnotation IParametersAnnotation)
+        '(org.testng.collections Lists Maps Sets)
+        '(org.testng.internal.annotations IAnnotationFinder)
+        '(org.testng.internal.reflect ReflectionHelper)
+        '(org.testng.xml XmlClass XmlSuite XmlTest))
+
+(defclass ^:public ^:final ClassHelper
+  (field ^:private ^:static ^:final ^{:tag (List ClassLoader)} classLoaders (^:diamond Vector.))
+
+  (field ^:private ^:static ^:final ^String CLASS_HELPER (.getSimpleName ClassHelper))
+
+  (field ^:private ^:static ^int lastGoodRootIndex -1)
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static addClassLoader ^void [^:final ^ClassLoader loader]
+    (.add classLoaders loader))
+
+  (method ^:static appendContextualClassLoaders ^{:tag (List ClassLoader)} [^{:tag (List ClassLoader)} currentLoaders]
+    (let [^{:tag (List ClassLoader)} allClassLoaders (Lists/newArrayList)
+          contextClassLoader (.getContextClassLoader (Thread/currentThread))]
+      (when (some? contextClassLoader) (.add allClassLoaders contextClassLoader))
+      (.addAll allClassLoaders currentLoaders)
+      allClassLoaders))
+
+  (method ^:public ^:static forName ^{:tag (Class ?)} [^:final ^String className]
+    (let [^{:tag (List ClassLoader)} allClassLoaders (ClassHelper/appendContextualClassLoaders
+                                                       classLoaders)]
+      (for-each [^ClassLoader classLoader allClassLoaders]
+        (when (some? classLoader)
+          (try
+            (return (.loadClass classLoader className))
+            (catch [ClassNotFoundException NoClassDefFoundError] ex
+              (when (.isEmpty classLoaders) (ClassHelper/logClassNotFoundError className ex))))))
+      (when-not (RuntimeBehavior/shouldSkipUsingCallerClassLoader)
+        (try
+          (Class/forName className)
+          (catch ClassNotFoundException cnfe (ClassHelper/logClassNotFoundError className cnfe) nil)))))
+
+  (method ^:private ^:static logClassNotFoundError ^void [^String className ^Throwable ex]
+    (Utils/log CLASS_HELPER
+               2
+               (java-str "Could not instantiate "
+                         className
+                         " : Class doesn't exist ("
+                         (.getMessage ex)
+                         ")")))
+
+  (method ^:public ^:static findDeclaredFactoryMethods ^{:tag (List ConstructorOrMethod)} [^{:tag (Class ?)} cls
+                                                                                           ^IAnnotationFinder finder]
+    (let [^{:tag (List ConstructorOrMethod)} result (^:diamond ArrayList.)
+          ^{:tag (BiConsumer IFactoryAnnotation Executable)} consumer
+            (lambda BiConsumer ^void [^IFactoryAnnotation f ^Executable executable]
+              (when (some? f)
+                (let [factory (ConstructorOrMethod. executable)]
+                  (.setEnabled factory (.getEnabled f))
+                  (.add result factory))))]
+      (for-each [^Method method (ClassHelper/getAvailableMethods cls)]
+        (let [f (cast IFactoryAnnotation (.findAnnotation finder method IFactoryAnnotation))]
+          (.accept consumer f method)))
+      (for-each [^Constructor constructor (.getDeclaredConstructors cls)]
+        (let [f (cast IFactoryAnnotation (.findAnnotation finder constructor IFactoryAnnotation))]
+          (.accept consumer f constructor)))
+      result))
+
+  (method ^:public ^:static getAvailableMethods ^{:tag (Set Method)} [^{:tag (Class ?)} clazz]
+    (let [^{:tag (Map String (Set Method))} methods (Maps/newHashMap)]
+      (for-each [^Method declaredMethod (ReflectionHelper/getLocalMethods clazz)]
+        (ClassHelper/appendMethod methods declaredMethod))
+      (let [^:mutable ^{:tag (Class ?)} parent (.getSuperclass clazz)]
+        (when (some? parent)
+          (while (not (.equals Object parent))
+            (let [^{:tag (Set (Map$Entry String (Set Method)))} extractedMethods (.entrySet
+                                                                                   (ClassHelper/extractMethods
+                                                                                     clazz
+                                                                                     parent
+                                                                                     methods))]
+              (for-each [^{:tag (Map$Entry String (Set Method))} extractedMethod extractedMethods]
+                (let [^{:tag (Set Method)} m (cast Set (.get methods (.getKey extractedMethod)))]
+                  (if (nil? m)
+                      (.put methods
+                            (cast String (.getKey extractedMethod))
+                            (cast Set (.getValue extractedMethod)))
+                      (.addAll m (cast Collection (.getValue extractedMethod))))))
+              (set! parent (.getSuperclass parent)))))
+        (let [^{:tag (Set Method)} returnValue (Sets/newHashSet)]
+          (for-each [^{:tag (Set Method)} each (.values methods)] (.addAll returnValue each))
+          returnValue))))
+
+  (method ^:private ^:static appendMethod ^void [^{:tag (Map String (Set Method))} methods
+                                                 ^Method declaredMethod]
+    (let [^{:tag (Set Method)} declaredMethods (cast
+                                                 Set
+                                                 (.computeIfAbsent
+                                                   methods
+                                                   (.getName declaredMethod)
+                                                   (lambda Function ^Set [^String k]
+                                                     (Sets/newHashSet))))]
+      (.add declaredMethods declaredMethod)))
+
+  (method ^:private ^:static extractMethods ^{:tag (Map String (Set Method))} [^{:tag (Class ?)} childClass
+                                                                               ^{:tag (Class ?)} clazz
+                                                                               ^{:tag (Map String (Set Method))} collected]
+    (let [^{:tag (Map String (Set Method))} methods (Maps/newHashMap)
+          declaredMethods (.getDeclaredMethods clazz)
+          childPackage (.getPackage childClass)
+          classPackage (.getPackage clazz)
+          isSamePackage (ClassHelper/isSamePackage childPackage classPackage)]
+      (for-each [^Method method declaredMethods]
+        (when (ClassHelper/canInclude isSamePackage method collected)
+          (ClassHelper/appendMethod methods method)))
+      methods))
+
+  (method ^:private ^:static canInclude ^boolean [^boolean isSamePackage ^Method method
+                                                  ^{:tag (Map String (Set Method))} collected]
+    (let [methodModifiers (.getModifiers method)
+          visible (or (or (Modifier/isPublic methodModifiers)
+                          (Modifier/isProtected methodModifiers))
+                      (and isSamePackage (not (Modifier/isPrivate methodModifiers))))
+          hasNoInheritanceTraits (and (not (ClassHelper/isOverridden method collected))
+                                      (not (Modifier/isAbstract methodModifiers)))]
+      (and visible hasNoInheritanceTraits)))
+
+  (method ^:private ^:static isSamePackage ^boolean [^Package childPackage ^Package classPackage]
+    (let [^:mutable isSamePackage false]
+      (when (and (nil? childPackage) (nil? classPackage)) (set! isSamePackage true))
+      (when (and (some? childPackage) (some? classPackage))
+        (set! isSamePackage (.equals (.getName childPackage) (.getName classPackage))))
+      isSamePackage))
+
+  (method ^:private ^:static isOverridden ^boolean [^Method method
+                                                    ^{:tag (Map String (Set Method))} methodsByName]
+    (let [^{:tag (Set Method)} collectedMethods (cast Set (.get methodsByName (.getName method)))]
+      (if (nil? collectedMethods)
+          false
+          (let [^{:tag (Class ?)} methodClass (.getDeclaringClass method)
+                ^{:tag (array (Class ?))} methodParams (.getParameterTypes method)]
+            (for-each [^Method m collectedMethods]
+              (let [^{:tag (array (Class ?))} paramTypes (.getParameterTypes m)]
+                (when (and (.isAssignableFrom methodClass (.getDeclaringClass m))
+                           (== (alength methodParams) (alength paramTypes)))
+                  (let [^:mutable sameParameters true]
+                    (loop [^int i 0]
+                      (if (< i (alength methodParams))
+                          (if (not (.equals (aget methodParams i) (aget paramTypes i)))
+                              (set! sameParameters false)
+                              (recur (unchecked-inc-int i)))
+                          nil))
+                    (when sameParameters (return true))))))
+            false))))
+
+  (method ^:static findAnnotatedConstructor ^{:tag (Constructor ?)} [^IAnnotationFinder finder
+                                                                     ^{:tag (Class ?)} declaringClass]
+    (let [^{:tag (array (Constructor ?))} constructors (.getDeclaredConstructors declaringClass)]
+      (for-each [^{:tag (Constructor ?)} result constructors]
+        (let [parametersAnnotation (cast IParametersAnnotation
+                                         (.findAnnotation finder result IParametersAnnotation))]
+          (when (some? parametersAnnotation)
+            (let [parameters (.getValue parametersAnnotation)
+                  ^{:tag (array (Class ?))} parameterTypes (.getParameterTypes result)]
+              (when-not (== (alength parameters) (alength parameterTypes))
+                (throw (TestNGException.
+                         (java-str "Parameter count mismatch:  "
+                                   result
+                                   "\naccepts "
+                                   (alength parameterTypes)
+                                   " parameters but the @Test annotation declares "
+                                   (alength parameters)))))
+              (return result)))
+          (let [factoryAnnotation (cast IFactoryAnnotation
+                                        (.findAnnotation finder result IFactoryAnnotation))]
+            (when (some? factoryAnnotation) (return result)))))
+      nil))
+
+  (method ^:public ^:static tryOtherConstructor :type-params [T] ^T [^{:tag (Class T)} declaringClass]
+    (let [^:mutable ^T result nil]
+      (try
+        (when (== (.getModifiers declaringClass) 0) (return nil))
+        (let [^{:tag (Constructor T)} ctor (.getConstructor declaringClass String)]
+          (set! result (.newInstance ctor "Default test name")))
+        (catch Exception e
+          (let [^:mutable message (.getMessage e)]
+            (when (and (nil? message) (some? (.getCause e)))
+              (set! message (.getMessage (.getCause e))))
+            (let [error (java-str
+                          "Could not create an instance of class "
+                          declaringClass
+                          (if (some? message) (java-str ": " message) "")
+                          ".\nPlease make sure it has a constructor that accepts either a String or no parameter.")]
+              (throw (TestNGException. error))))))
+      result))
+
+  (method ^:public ^:static fileToClass ^{:tag (Class ?)} [^:mutable ^String file]
+    (let [^:mutable ^{:tag (Class ?)} result nil]
+      (if (and (not (.endsWith file ".class")) (not (.endsWith file ".java")))
+          (do
+            (when (.startsWith file "class ") (set! file (.substring file (.length "class "))))
+            (set! result (ClassHelper/forName file))
+            (when (nil? result)
+              (throw (TestNGException. (java-str "Cannot load class from file: " file))))
+            result)
+          (let [^:mutable classIndex (.lastIndexOf file ".class")]
+            (when (== -1 classIndex) (set! classIndex (.lastIndexOf file ".java")))
+            (let [shortFileName (.substring file 0 classIndex)
+                  segments (.split shortFileName "[/\\\\]" -1)]
+              (when-not (== -1 lastGoodRootIndex)
+                (let [className (StringBuilder. (aget segments lastGoodRootIndex))]
+                  (loop [^int i (unchecked-add-int lastGoodRootIndex 1)]
+                    (when (< i (alength segments))
+                      (.append (.append className ".") (aget segments i))
+                      (recur (unchecked-inc-int i))))
+                  (set! result (ClassHelper/forName (.toString className)))
+                  (when (some? result) (return result))))
+              (let [^:mutable className ""]
+                (loop [^int i (unchecked-subtract-int (alength segments) 1)]
+                  (when (>= i 0)
+                    (if (== (.length className) 0)
+                        (set! className (aget segments i))
+                        (set! className (java-str (aget segments i) "." className)))
+                    (set! result (ClassHelper/forName className))
+                    (if (some? result) (set! lastGoodRootIndex i) (recur (unchecked-dec-int i)))))
+                (when (nil? result)
+                  (throw (TestNGException. (java-str "Cannot load class from file: " file))))
+                result))))))
+
+  (method ^:public ^:static findClassesInSameTest ^XmlClass/1 [^{:tag (Class ?)} cls ^XmlSuite suite]
+    (let [^{:tag (Collection XmlClass)} vResult (Sets/newHashSet)]
+      (for-each [^XmlTest test (.getTests suite)]
+        (.addAll vResult (ClassHelper/findClassesInSameTest cls test)))
+      (cast XmlClass/1 (.toArray vResult (new XmlClass/1 0)))))
+
+  (method ^:private ^:static findClassesInSameTest ^{:tag (Collection XmlClass)} [^{:tag (Class ?)} cls
+                                                                                  ^XmlTest xmlTest]
+    (let [^{:tag (Collection XmlClass)} vResult (Sets/newHashSet)
+          className (.getName cls)]
+      (for-each [^XmlClass testClass (.getXmlClasses xmlTest)]
+        (when (.equals (.getName testClass) className)
+          (.addAll vResult (.getXmlClasses xmlTest))
+          (break)))
+      vResult)))

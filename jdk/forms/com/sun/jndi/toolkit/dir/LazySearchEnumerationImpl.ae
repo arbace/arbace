@@ -1,0 +1,107 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/toolkit/dir/LazySearchEnumerationImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.toolkit.dir)
+
+(import '(java.util Hashtable NoSuchElementException)
+        '(javax.naming Binding CompositeName Context Name NamingEnumeration NamingException)
+        '(javax.naming.directory Attributes DirContext SearchControls SearchResult)
+        '(javax.naming.spi DirectoryManager))
+
+(defclass ^:public ^:final LazySearchEnumerationImpl
+  :implements [(NamingEnumeration SearchResult)]
+
+  (field ^:private ^{:tag (NamingEnumeration Binding)} candidates)
+
+  (field ^:private ^SearchResult nextMatch nil)
+
+  (field ^:private ^SearchControls cons)
+
+  (field ^:private ^AttrFilter filter)
+
+  (field ^:private ^Context context)
+
+  (field ^:private ^{:tag (Hashtable String Object)} env)
+
+  (field ^:private ^boolean useFactory true)
+
+  (constructor :throws [NamingException] ^:public [this
+                                                   ^{:tag (NamingEnumeration Binding)} candidates
+                                                   ^AttrFilter filter ^SearchControls cons]
+    (set! (.-candidates this) candidates)
+    (set! (.-filter this) filter)
+    (if (nil? cons) (set! (.-cons this) (SearchControls.)) (set! (.-cons this) cons)))
+
+  (constructor :throws [NamingException] ^:public [this
+                                                   ^{:tag (NamingEnumeration Binding)} candidates
+                                                   ^AttrFilter filter ^SearchControls cons
+                                                   ^Context ctx
+                                                   ^{:tag (Hashtable String Object)} env
+                                                   ^boolean useFactory]
+    (set! (.-candidates this) candidates)
+    (set! (.-filter this) filter)
+    (set! (.-env this) (cast Hashtable (when (some? env) (.clone env))))
+    (set! (.-context this) ctx)
+    (set! (.-useFactory this) useFactory)
+    (if (nil? cons) (set! (.-cons this) (SearchControls.)) (set! (.-cons this) cons)))
+
+  (constructor :throws [NamingException] ^:public [this
+                                                   ^{:tag (NamingEnumeration Binding)} candidates
+                                                   ^AttrFilter filter ^SearchControls cons
+                                                   ^Context ctx
+                                                   ^{:tag (Hashtable String Object)} env]
+    (this. candidates filter cons ctx env true))
+
+  (method ^:public hasMore :throws [NamingException] ^boolean [this]
+    (some? (.findNextMatch this false)))
+
+  (method ^:public hasMoreElements ^boolean [this]
+    (try (.hasMore this) (catch NamingException e false)))
+
+  (method ^:public nextElement ^SearchResult [this]
+    (try
+      (.findNextMatch this true)
+      (catch NamingException e (throw (NoSuchElementException. (.toString e))))))
+
+  (method ^:public next :throws [NamingException] ^SearchResult [this]
+    (.findNextMatch this true))
+
+  (method ^:public close :throws [NamingException] ^void [this]
+    (when (some? candidates) (.close candidates)))
+
+  (method ^:private findNextMatch :throws [NamingException] ^SearchResult [this ^boolean remove]
+    (let [^:mutable ^SearchResult answer nil]
+      (if (some? nextMatch)
+          (do (set! answer nextMatch) (when remove (set! nextMatch nil)) answer)
+          (let [^:mutable ^Binding next nil
+                ^:mutable ^Object obj nil
+                ^:mutable ^Attributes targetAttrs nil]
+            (while (.hasMore candidates)
+              (set! next (cast Binding (.next candidates)))
+              (set! obj (.getObject next))
+              (when (instance? DirContext obj)
+                (set! targetAttrs (.getAttributes (cast DirContext obj) ""))
+                (when (.check filter targetAttrs)
+                  (cond
+                    (not (.getReturningObjFlag cons)) (set! obj nil)
+                    useFactory
+                      (try
+                        (let [^Name nm (when (some? context) ^Name (CompositeName. (.getName next)))]
+                          (set! obj
+                                (DirectoryManager/getObjectInstance obj nm context env targetAttrs)))
+                        (catch NamingException e (throw e))
+                        (catch Exception e
+                          (let [e2 (NamingException.
+                                     "problem generating object using object factory")]
+                            (.setRootCause e2 e)
+                            (throw e2)))))
+                  (set! answer
+                        (SearchResult. (.getName next)
+                                       (.getClassName next)
+                                       obj
+                                       (SearchFilter/selectAttributes
+                                         targetAttrs
+                                         (.getReturningAttributes cons))
+                                       true))
+                  (when-not remove (set! nextMatch answer))
+                  (return answer))))
+            nil)))))

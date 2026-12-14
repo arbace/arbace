@@ -1,0 +1,1115 @@
+#!/bin/bash
+# jrt's translated input (B1a step 3, doc/go/JRT-SOURCES.md): the Java source files of the
+# translation closure that bin/java-surface measured (doc/go/java-surface.edn, :closure :repl
+# :sources; 184 files of java.base), converted by repr/java into Java forms (bin/repr-java, on
+# javac's tool executable since JN5), compared with the committed forms, and the edge the translated classes call
+# into (what jrt hand-writes). Since standalone S1 (doc/STANDALONE-SURVEY.md, D2) its
+# output is a source of the repository: jdk/ (jdk/README.md) holds the converted forms
+# (jdk/forms), the resource data (jdk/data), the source list (jdk/sources.txt) and the
+# provenance (jdk/provenance.edn), and the Go build (bin/j2g) reads them from there, without
+# javac or jdk26u's checkout. This script regenerates them (update) and proves them (verify).
+# It writes under $JRT_WORK (default .tmp/jrt) and, with update, jdk/.
+#
+# Usage: bin/jrt-convert [verify|update] [--twice]
+#        bin/jrt-convert derive [--check] [PATH...]
+#        bin/jrt-convert predict [--since REV] [--list FILE] [--missing RE] [--out DIR] [PATH...]
+#        bin/jrt-convert vet [--forms DIR] [--forms-add DIR]... [--classes RE] [--known FILE] [--strict] [--others] [FILE...]
+#   (none)    every step into $JRT_WORK (the checks), jdk/ untouched
+#   verify    the same, then $JRT_WORK's conv (without repr/java's report), data, sources.txt and
+#             provenance.edn compared with jdk/forms, jdk/data, jdk/sources.txt and
+#             jdk/provenance.edn (diff -r, $JRT_WORK/verify.diff; the provenance's host, the tool
+#             that wrote it, reported, not compared: JFS32): jdk/ is what the conversion gives,
+#             byte for byte (bin/gate --full)
+#   update    the same, then, when every step passed, jdk/forms, jdk/data, jdk/sources.txt and
+#             jdk/provenance.edn replaced by them: after a change to what the conversion reads
+#             (jrt's own Java, overlay/jdk/java.base; the closure, test/jrt/jrt_sources.ae and
+#             doc/go/java-surface.edn; repr/java; jdk26u's checkout) commit jdk/ with it
+#   derive    jrt's derived overlays (JCS166 (a); test/jrt/derive.ae, jrt.derive on the tools' host): an
+#             overlay of overlay/jdk/java.base made from jdk26u's file ($JDK) by asserted exact
+#             replacements, written (or, with --check, compared byte for byte: 1 on a difference);
+#             PATH names one by its path below overlay/jdk/java.base (default all)
+#   casefolding [--ucd DIR] [OUT]  java.base's CaseFolding.java made from data alone (JOP10's first half, round 54:
+#             test/javac-platform/casefolding.ae, jdk26u's CaseFolding.txt and template, UCD 16.0.0's UnicodeData.txt
+#             pinned by test/scheme/ucd.edn as the boot JDK's case mappings), compared with jdk/javac/platform-records/'s
+#             copy byte for byte (1 on a difference), or written to OUT
+#   vet       jrt's Go-build variants vetted by day (JCS253; test/jrt/vet.ae): per variant file, the classes it
+#             names entered from jdk/forms by j2g's world alone (arbace.j2g.world/load-world), the variant
+#             applied, analyzed as j2g's analysis does, every other class resolved from the tools' host
+#             (ARBACE_HOST_EXE: a gate executable of a recent world); a failure not in test/jrt/vet-known.edn
+#             fails (exit 1); light, a file's classes at a time; JCS313 (a): --classes RE analyzes the classes whose
+#             top-level name RE finds too (a new slice's, by day; alone without FILE), --forms-add DIR lays DIR's forms
+#             (the day's read of the slice) over the world's by their paths
+#   predict   the night's world by day (JCS283 (b), JCS324 (a)): the files that changed against the committed
+#             conversion (new closure lines, overlays changed since REV, default the commit that last wrote
+#             jdk/forms; or the PATHs alone, a slice's files below java.base's root) read with their context, laid over a copy of jdk/forms ($JRT_WORK/predict, or
+#             --out), then on it: vet (the variants and the changed classes), j2g's analysis of the whole world
+#             with J2G_MISSING (the changed classes', or --missing RE's, operation-level stubs), and with --list
+#             FILE those tests (bin/java-check --analyze-only, JRT_CONV); light (GOMEMLIMIT, two threads)
+#   --twice   afterwards run the generators and repr/java a second time into $JRT_WORK/again and
+#             require the same files (determinism)
+# Steps ($JRT_STEPS, default all, comma-separated: sources,generate,convert,javac,check,edge,report):
+#   sources   the closure's files (jrt.jrt-sources/print-sources: the measured closure, the
+#             files added to it, jrt.jrt-sources/added-sources) copied from $JDK, and jrt's
+#             own Java (overlay/jdk/java.base, replacing or adding to jdk26u's files), into
+#             $JRT_WORK/src/java.base (the tree repr/java and javac read); sources.txt lists them
+#   generate  the files the JDK build generates (CharacterData*, CaseFolding,
+#             IndicConjunctBreak; java.nio's heap buffers, ScopedMemoryAccess; the CLDR
+#             locale data of java.base, GensrcCLDR in make/modules/java.base/Gensrc.gmk; since F1
+#             the JCA's fields of sun.security.util.math.intpoly, its INTPOLY_GEN_DONE) made as
+#             make/modules/java.base/gensrc/GensrcCharacterData.gmk, GensrcRegex.gmk,
+#             GensrcBuffer.gmk and GensrcScopedMemoryAccess.gmk make them: the build tools of
+#             make/jdk/src/classes/build/tools/ (generatecharacter, generateextraproperties, spp,
+#             cldrconverter, ...) as Java forms on javac's tool executable (since JN7: jdk/javac's
+#             module buildtools; until then compiled and run on a JDK, GEN_JDK) over
+#             src/java.base/share/data/unicodedata, into src/java.base; compared byte for byte
+#             with the JDK build's support/gensrc when $JDK/build has one (generated.edn;
+#             CaseFolding's output depends on the running JDK's Unicode version: the build's,
+#             its boot JDK's, is taken when they differ by its entries alone, :boot-jdk); and the resource data
+#             the program embeds (uniName.dat as Gendata.gmk makes it, ICU's nfc.nrm and
+#             nfkc.nrm; the time-zone database lib/tzdb.dat as GendataTZDB.gmk makes it; the
+#             security properties conf/security/java.security as Gendata.gmk makes them, the crypto policies
+#             conf/security/policy as GendataCryptoPolicy.gmk installs them and the trust anchors
+#             lib/security/cacerts, the JDK build image's (JCS233, JCS140 (a)); java.util.logging's
+#             conf/logging.properties as java.logging's Copy.gmk installs it)
+#             into $JRT_WORK/data, compared with the build's jdk/modules (jdk/lib for lib/)
+#   convert   bin/repr-java read-jdk --check: the tree into Java forms, $JRT_WORK/conv (java.base,
+#             attributed with --patch-module against the platform of javac on Arbace, the JDK
+#             build's modules of the same sources; on the JVM, REPR_JAVA_HOST=jvm, the running JDK)
+#   javac     the tree compiled twice by javac (ref1, ref2; bin/repr-java javac: javac on Arbace,
+#             or the JVM's) with java.base's build options: the classes the edge is read from,
+#             and javac's determinism (the two the same)
+#   check     forms-level (doc/STANDALONE-NOTES.md, "S4: the JVM removed", O2 (b); until S4 the
+#             forms were compiled by the Java forms compiler and compared with javac's
+#             classes): each converted file compared with the committed one, jdk/forms
+#             (forms-check.edn: the same, different, added, removed); a report, not a
+#             failure (update's change shows there; verify requires none)
+#   edge      jrt.jrt-edge/write-edge on javac's classes (ref1): edge.edn (on the tools' host since
+#             JN7: jrt.classfile, Arbace's class-file reader, the JDK's classes from the platform)
+#   report    report.md and report.edn; manifest.sha256 (every file of src and conv)
+# Environment:
+#   JDK        jdk26u's tree (default bin/lib/jdk26u.bash's jdk26u_root: /root/jdk26u at the pin, else
+#              the tree bin/jdk26u fetch verified)
+#   SURFACE    the java-surface data (default doc/go/java-surface.edn; `bin/java-surface F`
+#              recomputes it)
+#   REPR_JAVA_EXE  javac's tool executable, which runs repr/java, javac and the generators
+#              (default target/arbace-go/<arch>/arbace-javac; GEN_JDK, the JDK that ran the
+#              generators until JN7, is not read)
+#   JRT_LOCALES  jdk.localedata's locales in the build (JRT-NOTES.md, "Text and locales"):
+#              common (the default since CDR1, doc/CLOJURE-DESIGN-REVIEW.md, the user's decision of
+#              2026-11-05: the 27 locales of jrt.jrt-sources/text-locales and their parents), none
+#              (java.base's root and English data alone, the default from 2026-10-11 to CDR1), all,
+#              or comma-separated language tags
+#   JRT_WORK   work directory (default .tmp/jrt)
+# repr/java and javac run on javac's tool executable (bin/repr-java, REPR_JAVA_EXE;
+# doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN5", "As built: JN6"); the closure's own
+# namespace jrt.jrt-sources (the source list, the locales, the report) on the tools' host
+# (bin/lib/tools.bash's arbace_tool, since JN6), and since JN7 the edge step's jrt.jrt-edge too
+# (JFS40 (c)) and the generators on javac's tool executable: the script starts no JVM
+# (doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN7"). Exit status 0 when every file converts and javac compiles the tree
+# (with --twice, the conversion is deterministic; with verify, jdk/ is the conversion's output).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+. "$root/bin/lib/heavy.bash" # heavy_run: the corpus read under the gate's lock (GTS31 (b))
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+cd "$root"
+. bin/lib/tools.bash
+. bin/lib/repr-java/host.bash
+. bin/lib/jdk26u.bash
+jdk=$(jdk26u_dir)
+if [ "${1:-}" = derive ]; then
+  shift
+  # JOP5 (a): the generated files it derives from (HeapByteBuffer(R).java, SocketOptionRegistry.java) under the generated
+  # sources' root: the build tree's, or with the own pin the own pack's
+  . bin/lib/repr-java/platform.bash
+  g=$(repr_java_gensrc_root) || exit 1
+  JDK=$jdk JRT_GENSRC=$g arbace_tool -p "$root/test" -m jrt.derive "$@"
+  exit $?
+fi
+if [ "${1:-}" = casefolding ]; then
+  # JOP10's first half (round 54, n-java-indep2): java.base's CaseFolding.java made by Arbace from data alone
+  # (test/javac-platform/casefolding.ae: GenerateCaseFolding's logic, the boot JDK's Character case mappings as UCD
+  # 16.0.0's UnicodeData.txt, pinned by test/scheme/ucd.edn and fetched by bin/repr-scheme ucd fetch), compared byte for
+  # byte with the recorded copy jdk/javac/platform-records/ (or written to OUT): no JDK, no build tree.
+  # Usage: bin/jrt-convert casefolding [--ucd DIR] [OUT]
+  shift
+  ucd=
+  [ "${1:-}" = --ucd ] && { ucd=$2; shift 2; }
+  [ -n "$ucd" ] || ucd=$(git -C "$root" worktree list --porcelain | sed -n '1s/^worktree //p')/$(sed -n 's/^ :fetched-into "\(.*\)"$/\1/p' "$root/test/scheme/ucd.edn")
+  pin=$(sed -n 's/^ :files {"UnicodeData.txt" "\([0-9a-f]*\)"$/\1/p' "$root/test/scheme/ucd.edn")
+  [ -f "$ucd/UnicodeData.txt" ] || { echo "jrt-convert casefolding: no $ucd/UnicodeData.txt (bin/repr-scheme ucd fetch)" >&2; exit 2; }
+  [ -n "$pin" ] && [ "$(sha256sum < "$ucd/UnicodeData.txt" | cut -d' ' -f1)" = "$pin" ] ||
+    { echo "jrt-convert casefolding: $ucd/UnicodeData.txt is not test/scheme/ucd.edn's UCD 16.0.0 (pin $pin)" >&2; exit 1; }
+  rec=$root/jdk/javac/platform-records/java.base/jdk/internal/lang/CaseFolding.java
+  out=${1:-$TMPDIR/jrt-casefolding/CaseFolding.java}
+  mkdir -p "$(dirname "$out")"
+  s=$jdk/src/java.base/share
+  . bin/lib/host.bash
+  "$(arbace_host_exe)" "$root/test/javac-platform/casefolding.ae" "$s/classes/jdk/internal/lang/CaseFolding.java.template" \
+    "$s/data/unicodedata/CaseFolding.txt" "$ucd/UnicodeData.txt" "$out" || { echo "jrt-convert casefolding: the generator failed" >&2; exit 1; }
+  [ -n "${1:-}" ] && exit 0
+  if cmp -s "$out" "$rec"; then echo "jrt-convert casefolding: CaseFolding.java made from jdk26u's CaseFolding.txt and UCD 16.0.0, the recorded copy byte for byte"; exit 0; fi
+  echo "jrt-convert casefolding: $out differs from the recorded copy ${rec#$root/}" >&2; exit 1
+fi
+if [ "${1:-}" = vet ]; then
+  # JCS253: each variant file's classes analyzed by j2g's world alone, the variant applied (test/jrt/vet.ae)
+  shift
+  # light: the world declared, not analyzed (about 20 s); its heap held under 2 GiB
+  GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m jrt.vet "$@"
+  exit $?
+fi
+surface=${SURFACE:-$root/doc/go/java-surface.edn}
+work=$(. "$root/bin/lib/root-guard.bash" && arbace_work_dir JRT_WORK "${JRT_WORK:-$root/.tmp/jrt}") || exit 2
+case "$work" in /*) ;; *) work=$root/$work ;; esac
+steps=${JRT_STEPS:-sources,generate,convert,javac,check,edge,report}
+twice=0 mode=
+case ${1:-} in verify|update) mode=$1; shift ;; esac
+[ "${1:-}" = "--twice" ] && twice=1
+# the committed tree (jdk/README.md)
+committed=$root/jdk
+has() { case ",$steps," in *",$1,"*) return 0 ;; esac; return 1; }
+# clj EXPR: jrt.jrt-sources on the tools' host (test/ on ARBACE_PATH); edge_clj EXPR: jrt.jrt-edge
+# there too (since JN7: jrt.classfile, Arbace's class-file reader, JFS40 (c))
+clj() { arbace_tool -p "$root/test" -e "(require 'jrt.jrt-sources) $1"; }
+edge_clj() { arbace_tool -p "$root/test" -e "(require 'jrt.jrt-edge) $1"; }
+status=0
+mkdir -p "$work/log"
+t00=$(date +%s)
+
+# quiet: the scratch file the stderr of probes goes to
+quiet=$TMPDIR/jrt-convert.quiet
+conf=
+for f in "$jdk"/build/*/spec.gmk; do if [ -e "$f" ]; then conf=$f; break; fi; done
+# the generators run on javac's tool executable (JN7), bin/repr-java's
+. bin/lib/host.bash
+gen_exe=${REPR_JAVA_EXE:-$root/target/arbace-go/$(arbace_host_arch)/arbace-javac}
+gensrc_ref=${conf:+$(dirname "$conf")/support/gensrc/java.base}
+# JOP5 (a), the own pin (bin/lib/repr-java/platform.bash): the generated sources' reference the own pack's, and the two files
+# the conversion took from the JDK build tree (CaseFolding.java, the boot JDK's; the image's cacerts) its recorded copies,
+# jdk/javac/platform-records/ (JOP10, proposed): no read of the build tree
+. bin/lib/repr-java/platform.bash
+platform_kind=$(repr_java_platform_kind)
+records=$root/jdk/javac/platform-records/java.base
+if [ "$platform_kind" = own ]; then gensrc_ref=$(repr_java_gensrc_root)/java.base || exit 1; conf=; fi
+# spec.gmk's COPYRIGHT_YEAR (the CLDR converter's -year): the build's, else platform-gensrc.edn's (the same value, derived once)
+copyright_year=
+[ -z "$conf" ] || copyright_year=$(sed -n 's/^COPYRIGHT_YEAR := *//p' "$conf")
+[ -n "$copyright_year" ] || copyright_year=$(sed -n 's/^  \["value" "COPYRIGHT_YEAR" "\([0-9]*\)"\]$/\1/p' "$root/jdk/javac/platform-gensrc.edn")
+[ -n "$copyright_year" ] || copyright_year=2026
+
+# the closure's sources, then the generated ones, into tree $1
+make_sources() {
+  local tree=$1 m kind rel
+  rm -rf "$tree"
+  mkdir -p "$tree/java.base"
+  clj "(jrt.jrt-sources/print-sources \"$surface\")" > "$work/sources.txt" || return 1
+  while read -r m kind rel; do
+    [ "$m" = java.base ] || { echo "not java.base: $m $rel" >&2; return 1; }
+    if [ "$kind" = share ]; then
+      mkdir -p "$tree/java.base/$(dirname "$rel")"
+      cp "$jdk/src/java.base/share/classes/$rel" "$tree/java.base/$rel"
+    elif [ "${kind%%:*}" = share ]; then
+      # share:MODULE: another module's file, compiled as part of java.base
+      mkdir -p "$tree/java.base/$(dirname "$rel")"
+      cp "$jdk/src/${kind#share:}/share/classes/$rel" "$tree/java.base/$rel"
+    elif [ "$kind" = unix ]; then
+      # a file of src/java.base/unix/classes (the Unix file system under java.io.File)
+      mkdir -p "$tree/java.base/$(dirname "$rel")"
+      cp "$jdk/src/java.base/unix/classes/$rel" "$tree/java.base/$rel"
+    elif [ "$kind" = linux ]; then
+      # a file of src/java.base/linux/classes (since F10a: the epoll selector)
+      mkdir -p "$tree/java.base/$(dirname "$rel")"
+      cp "$jdk/src/java.base/linux/classes/$rel" "$tree/java.base/$rel"
+    elif [ "$kind" = overlay ]; then
+      mkdir -p "$tree/java.base/$(dirname "$rel")"
+      cp "$root/overlay/jdk/java.base/$rel" "$tree/java.base/$rel"
+    fi
+  done < "$work/sources.txt"
+}
+
+# The JDK build's tools as Java forms on Arbace (JN7): javac's tool executable holds them
+# (jdk/javac/forms, module buildtools: bin/javac-vendor reads make/jdk/src/classes/build/tools), and
+# this script calls a tool's main by its class name. The build runs them on its boot JDK with
+# JAVA_SMALL's -Duser.language=en -Duser.country=US: the tool's default locale is en_US (jrt's
+# system properties); their class path's resources (build.tools.cldrconverter's
+# OtherCommonLocales.properties) and java.xml's (the JDK's catalog, the parser's messages) are
+# found on ARBACE_PATH, make/jdk/src/classes and src/java.xml/share/classes
+gen_tools="build.tools.generatecharacter.GenerateCharacter build.tools.generatecharacter.GenerateCaseFolding
+  build.tools.generatecharacter.CharacterName build.tools.generateextraproperties.GenerateExtraProperties
+  build.tools.spp.Spp build.tools.cldrconverter.CLDRConverter build.tools.generatelsrequivmaps.EquivMapsGenerator
+  build.tools.tzdb.TzdbZoneRulesCompiler build.tools.generatecurrencydata.GenerateCurrencyData
+  build.tools.generatebreakiteratordata.GenerateBreakIteratorData build.tools.makejavasecurity.MakeJavaSecurity
+  build.tools.intpoly.FieldGen"
+gen_script() {
+  local c
+  echo ';; bin/jrt-convert'"'"'s generate step: a JDK build tool'"'"'s main (JN7)'
+  echo '(let [[c & args] *command-line-args* a (into-array String args)]'
+  echo '  (case c'
+  for c in $gen_tools; do echo "    \"$c\" ($c/main a)"; done
+  echo '    (do (println "jrt-convert: no tool" c) (System/exit 2))))'
+}
+# since F4 (doc/classes/JAVA-DEFERRED-TRIAGE.md): java.base's security messages' compiler
+gen_tools="$gen_tools build.tools.compileproperties.CompileProperties"
+# since F8 (doc/classes/JAVA-DEFERRED-TRIAGE.md): java.base's charset tables' generator
+gen_tools="$gen_tools build.tools.charsetmapping.Main"
+
+# preproc_src TEMPLATE OUT: generate-preproc-src (GensrcMisc.gmk) for one template, as test/javac-platform/gensrc.bash's
+# gensrc_preproc: platform-build.edn's :cpp options (-D, -U, -I, -std), cppout.ae on the tools' host, the template's lines
+# up to @@END_COPYRIGHT@@, then the output from @@START_HERE@@ with make's sed; compared with the JDK build's file when present
+preproc_src() {
+  local t=$1 o=$2 opts=() b
+  mkdir -p "$(dirname "$o")"
+  awk -v field=" :cpp [" 'index($0, field) == 1 {
+      s = substr($0, length(field) + 1); ins = 0; buf = ""
+      for (j = 1; j <= length(s); j++) {
+        c = substr(s, j, 1)
+        if (ins) { if (c == "\\") { j++; buf = buf substr(s, j, 1) } else if (c == "\"") { print buf; ins = 0; buf = "" } else buf = buf c }
+        else if (c == "\"") ins = 1
+        else if (c == "]") exit
+      }
+      exit }' "$root/jdk/javac/platform-build.edn" | grep -e '^-[DUI]' -e '^-std' > "$o.opts" || { echo "jrt-convert: no :cpp options in jdk/javac/platform-build.edn" >&2; return 1; }
+  mapfile -t opts < "$o.opts"
+  ( . "$root/bin/lib/repr-c/sysroot.bash" && c_sysroot &&
+    "$(arbace_host_exe)" "$root/test/javac-platform/cppout.ae" "$root/test/c/host" "$t" "${opts[@]}" ) > "$o.E" ||
+    { echo "jrt-convert: preprocessing $t failed" >&2; return 1; }
+  { awk '/@@END_COPYRIGHT@@/{exit}1' "$t"
+    awk '/@@START_HERE@@/,0' "$o.E" | sed -e 's/@@START_HERE@@/\/\/ AUTOMATICALLY GENERATED FILE - DO NOT EDIT/' -e 's/PREFIX_//' -e 's/^#.*//'
+  } > "$o" && rm -f "$o.E" "$o.opts" || return 1
+  b=${gensrc_ref:+$gensrc_ref/${o#*/java.base/}}
+  if [ -n "$b" ] && [ -f "$b" ]; then
+    cmp -s "$o" "$b" || { echo "jrt-convert: ${o#*/java.base/} differs from the JDK build's $b" >&2; return 1; }
+    echo "   ${o#*/java.base/}: generated, the JDK build's byte for byte" >&2
+  fi
+}
+
+# xml_clean SRC DATA [all] (java-ffm-1127): java.xml's resource files under SRC (its share/classes) into DATA as the JDK
+# build puts them into the module: the .dtd, .xsd, .xml, .ent and .mod files copied (Java.gmk's COPY), the .properties
+# files cleaned (Java.gmk's CLEAN: make/common/JavaCompilation.gmk's add_file_to_clean, its two seds and its sort, make's
+# LC_ALL=C), the base locale's alone (a name ending _xx or _xx_YY is a translation) unless the third argument is all;
+# held to the build's module (generated.edn's :data, modules/java.xml) byte for byte. java.xml.crypto's too (java-tail-1129),
+# all of them: its one bundle is the English one, com/sun/org/apache/xml/internal/security/resource/xmlsecurity_en
+xml_clean() {
+  local src=$1 dst=$2 rel
+  (cd "$src" && find . -type f \( -name '*.dtd' -o -name '*.xsd' -o -name '*.xml' -o -name '*.ent' -o -name '*.mod' \
+       -o -name '*.properties' \) | sed 's|^\./||' | LC_ALL=C sort) |
+    if [ "${3:-}" = all ]; then cat; else grep -v -E '_[a-z][a-z](_[A-Z][A-Z])?\.properties$'; fi > "$dst/.xml-resources" || return 1
+  [ -s "$dst/.xml-resources" ] || { echo "jrt-convert: no java.xml resources under $src" >&2; return 1; }
+  while read -r rel; do
+    mkdir -p "$dst/$(dirname "$rel")" || return 1
+    case $rel in
+      *.properties)
+        ( cat "$src/$rel" && echo "" ) \
+          | sed -e 's/\([^\\]\):/\1\\:/g' -e 's/\([^\\]\)=/\1\\=/g' -e 's/\([^\\]\)!/\1\\!/g' -e 's/^[ 	]*#.*/#/g' \
+          | sed -e '/^#/d' -e '/^$/d' -e :a -e '/\\$/N; s/\\\n//; ta' -e 's/^[ 	]*//;s/[ 	]*$//' -e 's/\\=/=/' \
+          | LC_ALL=C sort > "$dst/$rel" || return 1 ;;
+      *) cp "$src/$rel" "$dst/$rel" || return 1 ;;
+    esac
+  done < "$dst/.xml-resources"
+  rm -f "$dst/.xml-resources"
+}
+
+generate() {
+  local tree=$1 out tools=$2 u c t f
+  u=$jdk/src/java.base/share/data/unicodedata
+  c=$jdk/src/java.base/share/classes
+  t=$jdk/make/jdk/src/classes
+  out=$tree/java.base
+  rm -rf "$tools"
+  mkdir -p "$tools"
+  gen_script > "$tools/gen.ae"
+  local java=(env "ARBACE_PATH=$t:$jdk/src/java.xml/share/classes" "$gen_exe" "$tools/gen.ae")
+  mkdir -p "$out/java/lang" "$out/jdk/internal/lang" "$out/jdk/internal/util/regex"
+  # GensrcCharacterData.gmk: SetupCharacterData NAME, OPTIONS, -usecharforbyte ARGS (release build:
+  # no -d)
+  chardata() {
+    "${java[@]}" build.tools.generatecharacter.GenerateCharacter $2 \
+      -template "$c/java/lang/$1.java.template" -spec "$u/UnicodeData.txt" \
+      -specialcasing "$u/SpecialCasing.txt" -proplist "$u/PropList.txt" \
+      -derivedprops "$u/DerivedCoreProperties.txt" -emojidata "$u/emoji/emoji-data.txt" \
+      -o "$out/java/lang/$1.java" -usecharforbyte $3
+  }
+  chardata CharacterDataLatin1 "" "-latin1 8" &&
+  chardata CharacterData00 "-string -plane 0" "11 4 1" &&
+  chardata CharacterData01 "-string -plane 1" "11 4 1" &&
+  chardata CharacterData02 "-string -plane 2" "11 4 1" &&
+  chardata CharacterData03 "-string -plane 3" "11 4 1" &&
+  chardata CharacterData0E "-string -plane 14" "11 4 1" &&
+  "${java[@]}" build.tools.generatecharacter.GenerateCaseFolding \
+    "$c/jdk/internal/lang/CaseFolding.java.template" "$u/CaseFolding.txt" \
+    "$tools/CaseFolding.java" &&
+  "${java[@]}" build.tools.generateextraproperties.GenerateExtraProperties \
+    "$c/jdk/internal/util/regex/IndicConjunctBreak.java.template" "$u/DerivedCoreProperties.txt" \
+    "$out/jdk/internal/util/regex/IndicConjunctBreak.java" InCB=Linker InCB=Extend InCB=Consonant ||
+    return 1
+  # CaseFolding's regex entries depend on the running JDK's Unicode version (doc/go/JRT-SOURCES.md,
+  # "The generator JDK matters"): the JDK build's is its boot JDK's (JDK 25, Unicode 16), the tool's
+  # on Arbace a JDK 26's (Unicode 17, jrt's Character: the stock JDK 26's output byte for byte), 28
+  # entries fewer. The program's stays the build's, the JDK 26 it is checked against: the build
+  # tree's file when it differs from the tool's by entries the boot JDK keeps alone (lines of the
+  # build's the tool's lacks, none the other way: generated.edn's :boot-jdk), else the tool's
+  # (doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN7", JFS43)
+  local cf=jdk/internal/lang/CaseFolding.java cfr=$gensrc_ref
+  [ "$platform_kind" != own ] || cfr=$records
+  if [ -n "$cfr" ] && [ -f "$cfr/$cf" ] && ! cmp -s "$tools/CaseFolding.java" "$cfr/$cf" &&
+     ! diff "$tools/CaseFolding.java" "$cfr/$cf" | grep -q '^<'; then
+    cp "$cfr/$cf" "$out/$cf"
+  else
+    cp "$tools/CaseFolding.java" "$out/$cf"
+  fi || return 1
+  # GensrcBuffer.gmk (SetupGenBuffer) and GensrcScopedMemoryAccess.gmk: build.tools.spp.Spp on
+  # java.nio's and jdk.internal.misc's templates, with the keys and replacements of
+  # make/common/modules/GensrcStreamPreProcessing.gmk's Conv
+  local n=$c/java/nio m=$c/jdk/internal/misc
+  mkdir -p "$out/java/nio" "$out/jdk/internal/misc"
+  spp() { "${java[@]}" build.tools.spp.Spp "$@"; }
+  title() { echo "${1^}"; }
+  lbpv() { case $1 in byte) echo 0;; char|short) echo 1;; int|float) echo 2;; long|double) echo 3;; esac; }
+  fulltype() { case $1 in char) echo character;; int) echo integer;; *) echo "$1";; esac; }
+  memtype() { case $1 in float) echo int;; double) echo long;; *) echo "$1";; esac; }
+  art() { [ "$1" = int ] && echo an || echo a; }
+  frombits() { # TYPE BO
+    case $1 in float|double) [ "$2" = U ] || echo "$(title "$1").$(memtype "$1")BitsTo$(title "$1")";; esac; }
+  tobits() {
+    case $1 in float|double) [ "$2" = U ] || echo "$(title "$1").$1ToRaw$(title "$(memtype "$1")")Bits";; esac; }
+  nbytes() { case $(lbpv "$1") in 0) echo one;; 1) echo two;; 2) echo four;; 3) echo eight;; esac; }
+  nbytes1() { case $(lbpv "$1") in 0) echo zero;; 1) echo one;; 2) echo three;; 3) echo seven;; esac; }
+  # SetupGenBuffer NAME TEMPLATE TYPE BYTE_ORDER [R] (read-write, or read-only with R: READ_ONLY
+  # true, the keys ro and RW=R; BYTES_PER_VALUE as the make file passes it, with an empty log2: "(1 << )")
+  genbuffer() {
+    local name=$1 tpl=$2 ty=$3 bo=$4 rw=${5:-} o=$out/java/nio/$1.java swaptype
+    local keys=(-K"$ty" -K"$([ "$rw" = R ] && echo ro || echo rw)" -Kbo"$bo")
+    case $ty in float|double) keys+=(-KfloatingPointType);; *) keys+=(-KintegralType);; esac
+    [ "$ty" = char ] && keys+=(-KstreamableType)
+    if [ "$bo" = U ]; then swaptype=$(title "$ty"); else swaptype=$(title "$(memtype "$ty")"); fi
+    [ "$name" = ByteBuffer ] && o=$o.bin-snippet.tmp
+    spp "${keys[@]}" -Dtype="$ty" -DBO="$bo" -DRW="$rw" -DLG_BYTES_PER_VALUE="$(lbpv "$ty")" \
+      -DBYTES_PER_VALUE="(1 << )" -Da="$(art "$ty")" -DA="$(title "$(art "$ty")")" \
+      -Dfulltype="$(fulltype "$ty")" -DFulltype="$(title "$(fulltype "$ty")")" \
+      -Dmemtype="$(memtype "$ty")" -DMemtype="$(title "$(memtype "$ty")")" \
+      -Dstreamtype="$([ "$ty" = char ] && echo int)" -DStreamtype="$([ "$ty" = char ] && echo Int)" \
+      -DType="$(title "$ty")" -Dx="${ty:0:1}" -DfromBits="$(frombits "$ty" "$bo")" \
+      -DtoBits="$(tobits "$ty" "$bo")" -Dswap="$([ "$bo" = S ] && echo Bits.swap)" \
+      -DSwaptype="$swaptype" -i"$n/$tpl.java.template" -o"$o" || return 1
+    if [ "$name" = ByteBuffer ]; then
+      # GENERATE_BIN: a snippet per non-byte type replaces the lines from #BIN on
+      local snippets=() s
+      for s in char short int long float double; do
+        spp -be -Krw -Dtype="$s" -DRW= -DLG_BYTES_PER_VALUE="$(lbpv "$s")" \
+          -DBYTES_PER_VALUE="(1 << $(lbpv "$s"))" -Da="$(art "$s")" -Dfulltype="$(fulltype "$s")" \
+          -Dmemtype="$(memtype "$s")" -DMemtype="$(title "$(memtype "$s")")" -Dnbytes="$(nbytes "$s")" \
+          -DnbytesButOne="$(nbytes1 "$s")" -DType="$(title "$s")" -DfromBits="$(frombits "$s" "$bo")" \
+          -DtoBits="$(tobits "$s" "$bo")" -i"$n/X-Buffer-bin.java.template" -o"$o.$s" || return 1
+        snippets+=("$o.$s")
+      done
+      { sed -e '/#BIN/,$d' < "$o"; cat "${snippets[@]}"; echo "}"; } > "$out/java/nio/$name.java"
+      rm -f "$o" "${snippets[@]}"
+    fi
+  }
+  genbuffer ByteBuffer X-Buffer byte "" && genbuffer CharBuffer X-Buffer char "" &&
+  genbuffer IntBuffer X-Buffer int "" &&
+  genbuffer HeapByteBuffer Heap-X-Buffer byte "" && genbuffer HeapCharBuffer Heap-X-Buffer char "" &&
+  genbuffer HeapIntBuffer Heap-X-Buffer int "" &&
+  genbuffer ByteBufferAsCharBufferB ByteBufferAs-X-Buffer char B &&
+  genbuffer ByteBufferAsCharBufferL ByteBufferAs-X-Buffer char L &&
+  genbuffer ByteBufferAsIntBufferB ByteBufferAs-X-Buffer int B &&
+  genbuffer ByteBufferAsIntBufferL ByteBufferAs-X-Buffer int L || return 1
+  # F7 (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F7 (write-ahead)"): the other types' buffers
+  # and their views of a byte buffer, and every type's read-only heap buffer and views
+  # (SetupGenerateBuffersWithRO's, the direct ones but jrt's own DirectByteBuffer left out)
+  local bt T
+  for bt in long short float double; do
+    T=${bt^}
+    genbuffer "${T}Buffer" X-Buffer "$bt" "" && genbuffer "Heap${T}Buffer" Heap-X-Buffer "$bt" "" &&
+    genbuffer "ByteBufferAs${T}BufferB" ByteBufferAs-X-Buffer "$bt" B &&
+    genbuffer "ByteBufferAs${T}BufferL" ByteBufferAs-X-Buffer "$bt" L || return 1
+  done
+  for bt in byte char int long short float double; do
+    T=${bt^}
+    genbuffer "Heap${T}BufferR" Heap-X-Buffer "$bt" "" R || return 1
+    [ "$bt" = byte ] && continue
+    genbuffer "ByteBufferAs${T}BufferRB" ByteBufferAs-X-Buffer "$bt" B R &&
+    genbuffer "ByteBufferAs${T}BufferRL" ByteBufferAs-X-Buffer "$bt" L R || return 1
+  done
+  # GensrcScopedMemoryAccess.gmk: the template, then a snippet per type (SCOPED_TYPES' order)
+  local smasnips=() ty k sma=$out/jdk/internal/misc/ScopedMemoryAccess.java
+  for ty in boolean byte short char int long float double; do
+    k=(-K"$ty" -KCAS)
+    [ "$ty" = byte ] && k+=(-Kbyte)
+    case $ty in float|double) k+=(-KfloatingPoint);; esac
+    case $ty in char|short|int|long) k+=(-KUnaligned);; esac
+    case $ty in boolean|byte|char|short) k+=(-KShorterThanInt);; esac
+    [ "$ty" = boolean ] || k+=(-KAtomicAdd)
+    case $ty in float|double) ;; *) k+=(-KBitwise);; esac
+    spp -nel "${k[@]}" -Dtype="$ty" -DType="$(title "$ty")" \
+      -i"$m/X-ScopedMemoryAccess-bin.java.template" -o"$sma.snippet.$ty" || return 1
+    smasnips+=("$sma.snippet.$ty")
+  done
+  { cat "$m/X-ScopedMemoryAccess.java.template"; cat "${smasnips[@]}"; echo "}"; } > "$sma"
+  rm -f "${smasnips[@]}"
+  # the CLDR locale data of java.base (JRT-NOTES.md, "Time"): the root and English bundles,
+  # ZoneName and CLDRBaseLocaleDataMetaInfo, as make/modules/java.base/Gensrc.gmk makes them
+  # (TOOL_CLDRCONVERTER, build.tools.cldrconverter.CLDRConverter with its properties, on
+  # make/data/cldr/common); into a directory of their own, from which the closure's files are
+  # taken (the tool writes more: other bundles, Windows' tzmappings)
+  local cl=$tools/cldr-out
+  "${java[@]}" build.tools.cldrconverter.CLDRConverter -base "$jdk/make/data/cldr/common" \
+    -baselocales "en-US" -o "$cl" -basemodule -year "$copyright_year" \
+    -zntempfile "$c/java/time/format/ZoneName.java.template" \
+    -tzdatadir "$jdk/src/java.base/share/data/tzdata" -utf8 || return 1
+  while read -r _ kind rel; do
+    if [ "$kind" = gensrc ] && [ -f "$cl/$rel" ]; then
+      mkdir -p "$out/$(dirname "$rel")"
+      cp "$cl/$rel" "$out/$rel"
+    fi
+  done < "$work/sources.txt"
+  # sun.util.locale.LocaleEquivalentMaps (JRT-NOTES.md, "Text and locales"; Locale's filter
+  # and lookup), as make/modules/java.base/Gensrc.gmk makes it (TOOL_GENERATELSREQUIVMAPS on
+  # the language subtag registry)
+  mkdir -p "$out/sun/util/locale"
+  "${java[@]}" build.tools.generatelsrequivmaps.EquivMapsGenerator \
+    "$jdk/src/java.base/share/data/lsrdata/language-subtag-registry.txt" \
+    "$out/sun/util/locale/LocaleEquivalentMaps.java" \
+    "$copyright_year" || return 1
+  # the security and auth messages of sun.security.util.ResourcesMgr (doc/classes/JAVA-DEFERRED-TRIAGE.md,
+  # F4: Subject's, the principals', LoginContext's and ConfigFile's texts), as make/modules/java.base/
+  # Gensrc.gmk makes them (SECURITY_RESOURCES: TOOL_COMPILEPROPERTIES, build.tools.compileproperties.
+  # CompileProperties, each .properties into a ListResourceBundle); the root locale's alone (JCS139)
+  local sr=$c/sun/security/util/resources
+  mkdir -p "$out/sun/security/util/resources"
+  "${java[@]}" build.tools.compileproperties.CompileProperties -quiet \
+    -compile "$sr/security.properties" "$out/sun/security/util/resources/security.java" ListResourceBundle \
+    -compile "$sr/auth.properties" "$out/sun/security/util/resources/auth.java" ListResourceBundle || return 1
+  # the charsets (doc/classes/JAVA-DEFERRED-TRIAGE.md, F8): CharsetDecoder and CharsetEncoder as
+  # make/modules/java.base/gensrc/GensrcCharsetCoder.gmk makes them (build.tools.spp.Spp on
+  # Charset-X-Coder.java.template with its keys and replacements), and sun.nio.cs's StandardCharsets
+  # and table-driven charsets for linux as GensrcCharsetMapping.gmk makes them (TOOL_CHARSETMAPPING,
+  # build.tools.charsetmapping.Main, on make/data/charsetmapping's charsets and stdcs-linux, into
+  # a directory of its own, from which the closure's files are taken)
+  local csd=$c/java/nio/charset/Charset-X-Coder.java.template cso=$tools/charsetmapping-out
+  mkdir -p "$out/java/nio/charset" "$out/sun/nio/cs" "$cso"
+  spp -Kdecoder -DA='A' -Da='a' -DCode='Decode' -Dcode='decode' -DitypesPhrase='bytes in a specific charset' \
+    -DotypesPhrase='sixteen-bit Unicode characters' -Ditype='byte' -Dotype='character' -DItype='Byte' \
+    -DOtype='Char' -Dcoder='decoder' -DCoder='Decoder' -Dcoding='decoding' -DOtherCoder='Encoder' \
+    -DreplTypeName='string' -DreplType='String' -DreplFQType='java.lang.String' -DreplLength='length()' \
+    -DItypesPerOtype='CharsPerByte' -DnotLegal='not legal for this charset' -Dotypes-per-itype='chars-per-byte' \
+    -DoutSequence='Unicode character' -i"$csd" -o"$out/java/nio/charset/CharsetDecoder.java" &&
+  spp -Kencoder -DA='An' -Da='an' -DCode='Encode' -Dcode='encode' -DitypesPhrase='sixteen-bit Unicode characters' \
+    -DotypesPhrase='bytes in a specific charset' -Ditype='character' -Dotype='byte' -DItype='Char' \
+    -DOtype='Byte' -Dcoder='encoder' -DCoder='Encoder' -Dcoding='encoding' -DOtherCoder='Decoder' \
+    -DreplTypeName='byte array' -DreplType='byte[]' -DreplFQType='byte[]' -DreplLength='length' \
+    -DItypesPerOtype='BytesPerChar' -DnotLegal='not a legal sixteen-bit Unicode sequence' \
+    -Dotypes-per-itype='bytes-per-char' -DoutSequence='byte sequence in the given charset' \
+    -i"$csd" -o"$out/java/nio/charset/CharsetEncoder.java" &&
+  "${java[@]}" build.tools.charsetmapping.Main "$jdk/make/data/charsetmapping" "$cso" stdcs charsets stdcs-linux \
+    "$c/sun/nio/cs/StandardCharsets.java.template" "$jdk/src/jdk.charsets/share/classes/sun/nio/cs/ext" \
+    "$t/build/tools/charsetmapping" > "$tools/charsetmapping.log" || return 1
+  while read -r _ kind rel; do
+    if [ "$kind" = gensrc ] && [ -f "$cso/${rel#sun/nio/cs/}" ] && [ "${rel%/*}" = sun/nio/cs ]; then
+      cp "$cso/${rel#sun/nio/cs/}" "$out/$rel"
+    fi
+  done < "$work/sources.txt"
+  # the jdk.charsets charsets jdk26u's tests name (java-rows-1124, the user's decision of 2026-11-24: not the whole module;
+  # KIND gensrc:jdk.charsets), as make/modules/jdk.charsets/Gensrc.gmk's extcs step makes them, into a directory of their
+  # own from which the closure's files are taken (its ExtendedCharsets is not: jrt's own, overlay/jdk/java.base)
+  local cse=$tools/charsetmapping-ext-out ext=$jdk/src/jdk.charsets/share/classes/sun/nio/cs/ext
+  mkdir -p "$cse"
+  "${java[@]}" build.tools.charsetmapping.Main "$jdk/make/data/charsetmapping" "$cse" extcs charsets stdcs-linux \
+    "$ext/ExtendedCharsets.java.template" "$ext" "$t/build/tools/charsetmapping" > "$tools/charsetmapping-ext.log" || return 1
+  while read -r _ kind rel; do
+    if [ "$kind" = gensrc:jdk.charsets ]; then
+      mkdir -p "$out/$(dirname "$rel")"; cp "$cse/${rel##*/}" "$out/$rel" || return 1
+    fi
+  done < "$work/sources.txt"
+  # jdk.localedata's CLDR data (JRT-NOTES.md, "Text and locales"), as
+  # make/modules/jdk.localedata/Gensrc.gmk makes it (TOOL_CLDRCONVERTER without -basemodule):
+  # every locale's bundles, of which the selection (sources.txt's KIND locales line,
+  # JRT_LOCALES) is taken with its parent locales (KIND gensrc:jdk.localedata), compiled into
+  # java.base's tree; with them the selected locales' JRE collation data (hand-written sources
+  # of jdk.localedata, KIND share:jdk.localedata) and jrt's index of them all,
+  # jdk.internal.jrt.LocaleDataIndex (generated here, KIND jrtgen)
+  local ld=$tools/cldr-ld-out
+  "${java[@]}" build.tools.cldrconverter.CLDRConverter -base "$jdk/make/data/cldr/common" \
+    -baselocales "en-US" -year "$copyright_year" \
+    -o "$ld" -tzdatadir "$jdk/src/java.base/share/data/tzdata" -utf8 || return 1
+  clj "(jrt.jrt-sources/expand-locales \"$work/sources.txt\" \"$ld\" \"$cl/sun/util/cldr/CLDRBaseLocaleDataMetaInfo.java\" \"$jdk\" \"$out/jdk/internal/jrt/LocaleDataIndex.java\")" || return 1
+  while read -r _ kind rel; do
+    case $kind in
+      gensrc:jdk.localedata) mkdir -p "$out/$(dirname "$rel")"; cp "$ld/$rel" "$out/$rel" ;;
+      share:jdk.localedata) mkdir -p "$out/$(dirname "$rel")"; cp "$jdk/src/jdk.localedata/share/classes/$rel" "$out/$rel" ;;
+    esac
+  done < "$work/sources.txt"
+  # the resource data the closure reads (JRT-NOTES.md, "The JDK's resource data"), into
+  # $tree/../data, which bin/j2g --program embeds: uniName.dat as make/modules/java.base/
+  # Gendata.gmk makes it (TOOL_CHARACTERNAME on UnicodeData.txt), ICU's normalization data as
+  # the build copies it (a resource of src/java.base/share/classes)
+  local data
+  data=$(dirname "$tree")/data
+  rm -rf "$data"
+  mkdir -p "$data/java/lang" "$data/jdk/internal/icu/impl/data/icudata"
+  "${java[@]}" build.tools.generatecharacter.CharacterName "$u/UnicodeData.txt" "$data/java/lang/uniName.dat" &&
+  cp "$c/jdk/internal/icu/impl/data/icudata/nfc.nrm" "$c/jdk/internal/icu/impl/data/icudata/nfkc.nrm" \
+    "$data/jdk/internal/icu/impl/data/icudata/" || return 1
+  # IDN's StringPrep profile (doc/classes/JAVA-DEFERRED-TRIAGE.md, F3: java.net.IDN for SNIHostName),
+  # sun/net/idn/uidna.spp, a resource of src/java.base/share/classes the build copies
+  mkdir -p "$data/sun/net/idn"
+  cp "$c/sun/net/idn/uidna.spp" "$data/sun/net/idn/" || return 1
+  # JB2 (doc/go/JAVA-BASE.md, "As built: JB2"): the Hijrah calendar's Umm al-Qura configuration, which
+  # HijrahChronology reads as its resource (getResourceAsStream), a resource of src/java.base/share/classes
+  # the build copies
+  mkdir -p "$data/java/time/chrono"
+  cp "$c/java/time/chrono/hijrah-config-Hijrah-umalqura_islamic-umalqura.properties" "$data/java/time/chrono/" || return 1
+  # the networking defaults (doc/classes/JAVA-DEFERRED-TRIAGE.md, F12: sun.net.NetProperties' proxies,
+  # keep-alive and authentication properties), the image's conf/net.properties as
+  # make/modules/java.base/Copy.gmk makes it: src/java.base/share/conf/net.properties, then the unix one
+  # (NetProperties' variant reads it as the resource conf/net.properties)
+  mkdir -p "$data/conf"
+  cat "$jdk/src/java.base/share/conf/net.properties" "$jdk/src/java.base/unix/conf/net.properties" > "$data/conf/net.properties" || return 1
+  # the time-zone database (JRT-NOTES.md, "Time"), the image's lib/tzdb.dat, as
+  # make/modules/java.base/gendata/GendataTZDB.gmk makes it: TOOL_TZDB
+  # (build.tools.tzdb.TzdbZoneRulesCompiler) with java.time.zone's ZoneRules,
+  # ZoneOffsetTransition, ZoneOffsetTransitionRule and Ser copied into its package as
+  # make/CopyInterimTZDB.gmk copies them (the tool's, bin/javac-vendor's KIND interim), on
+  # src/java.base/share/data/tzdata's files
+  mkdir -p "$data/lib"
+  "${java[@]}" build.tools.tzdb.TzdbZoneRulesCompiler -srcdir "$jdk/src/java.base/share/data/tzdata" \
+    -dstfile "$data/lib/tzdb.dat" africa antarctica asia australasia europe northamerica \
+    southamerica backward etcetera gmt jdk11_backward || return 1
+  # java.text's resource data (JRT-NOTES.md, "Text and locales"): java.util's currency.data as
+  # make/modules/java.base/Gendata.gmk makes it (TOOL_GENERATECURRENCYDATA on
+  # CurrencyData.properties); the break iterators' rule data as
+  # make/modules/java.base/gendata/GendataBreakIterator.gmk makes it (TOOL_GENERATEBREAKITERATORDATA
+  # with sun.text.resources' BreakIteratorRules and BreakIteratorInfo compiled into a patch of
+  # java.base, jdk.localedata's Thai ones into a patch of jdk.localedata); ICU's bidi properties
+  # (ubidi.icu) as the build copies resources
+  mkdir -p "$data/java/util" "$data/sun/text/resources"
+  # (the tool's sun.text.resources.BreakIteratorRules, java.base's, as the build's patch of
+  # java.base; the build's patch of jdk.localedata, the Thai rules, is not read without -language)
+  "${java[@]}" build.tools.generatecurrencydata.GenerateCurrencyData -o "$data/java/util/currency.data.tmp" \
+    -i "$jdk/src/java.base/share/data/currency/CurrencyData.properties" &&
+  mv "$data/java/util/currency.data.tmp" "$data/java/util/currency.data" || return 1
+  "${java[@]}" build.tools.generatebreakiteratordata.GenerateBreakIteratorData -o "$data/sun/text/resources" \
+    -spec "$u/UnicodeData.txt" || return 1
+  cp "$c/jdk/internal/icu/impl/data/icudata/ubidi.icu" "$data/jdk/internal/icu/impl/data/icudata/" || return 1
+  # F16 (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F16 (write-ahead)"): ICU's character
+  # properties (uprops.icu), which UCharacterProperty's INSTANCE loads for Bidi's supplementary
+  # characters, and the MIME types sun.net.www.MimeTable reads (the image's
+  # sun/net/www/content-types.properties, src/java.base/unix/classes'), copied as the build copies
+  # resources
+  cp "$c/jdk/internal/icu/impl/data/icudata/uprops.icu" "$data/jdk/internal/icu/impl/data/icudata/" &&
+  mkdir -p "$data/sun/net/www" &&
+  cp "$jdk/src/java.base/unix/classes/sun/net/www/content-types.properties" "$data/sun/net/www/" || return 1
+  # the security properties (JRT-NOTES.md, "Security"), the image's conf/security/java.security,
+  # as make/modules/java.base/Gendata.gmk makes it: TOOL_MAKEJAVASECURITY
+  # (build.tools.makejavasecurity.MakeJavaSecurity) on src/java.base/share/conf/security/
+  # java.security for linux, x86 (OPENJDK_TARGET_CPU_ARCH of linux-x86_64; the file has no
+  # parts for other architectures) and the unlimited crypto policy, without more restricted
+  # packages
+  mkdir -p "$data/conf/security"
+  "${java[@]}" build.tools.makejavasecurity.MakeJavaSecurity \
+    "$jdk/src/java.base/share/conf/security/java.security" "$data/conf/security/java.security" \
+    linux x86 unlimited || return 1
+  # the crypto jurisdiction policies (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS233"), the
+  # image's conf/security/policy, as make/modules/java.base/gendata/GendataCryptoPolicy.gmk installs
+  # them: src/java.base/share/conf/security/policy's README.txt and its limited and unlimited
+  # directories' files, copied (javax.crypto.JceSecurity reads ${java.home}/conf/security/policy/
+  # <crypto.policy>/{default,exempt}_*.policy)
+  local p=$jdk/src/java.base/share/conf/security/policy
+  mkdir -p "$data/conf/security/policy/limited" "$data/conf/security/policy/unlimited"
+  cp "$p/README.txt" "$data/conf/security/policy/" &&
+  cp "$p/limited/default_US_export.policy" "$p/limited/default_local.policy" "$p/limited/exempt_local.policy" \
+    "$data/conf/security/policy/limited/" &&
+  cp "$p/unlimited/default_US_export.policy" "$p/unlimited/default_local.policy" \
+    "$data/conf/security/policy/unlimited/" || return 1
+  # the trust anchors (JCS140 (a), built with JCS233): the image's lib/security/cacerts, which
+  # make/modules/java.base/Gendata.gmk makes with TOOL_GENERATECACERTS
+  # (build.tools.generatecacerts.GenerateCacerts) from src/java.base/share/data/cacerts; the tool needs
+  # KeyStore and CertificateFactory, which javac's tool's world does not hold, so the file is the JDK
+  # build's, copied from its image (generated.edn's :data names it :build-image, not :same)
+  local cacerts=${conf:+$(dirname "$conf")/images/jdk/lib/security/cacerts}
+  [ "$platform_kind" != own ] || cacerts=$records/lib/security/cacerts
+  [ -n "$cacerts" ] && [ -f "$cacerts" ] || { echo "jrt-convert: no JDK build image with lib/security/cacerts under $jdk/build" >&2; return 1; }
+  mkdir -p "$data/lib/security"
+  cp "$cacerts" "$data/lib/security/cacerts" || return 1
+  # the JCA's field arithmetic (doc/classes/JAVA-DEFERRED-TRIAGE.md, F1): the fields of
+  # sun.security.util.math.intpoly, as make/modules/java.base/Gensrc.gmk makes them (INTPOLY_GEN_DONE:
+  # TOOL_INTPOLY, build.tools.intpoly.FieldGen, on its header.txt into the gensrc root)
+  "${java[@]}" build.tools.intpoly.FieldGen "$t/build/tools/intpoly/header.txt" "$out" || return 1
+  # java.util.logging's default configuration (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F5
+  # (write-ahead)"), the image's conf/logging.properties, as make/modules/java.logging/Copy.gmk
+  # installs it: a copy of src/java.logging/share/conf/logging.properties (LogManager's variant
+  # reads it as the resource conf/logging.properties)
+  cp "$jdk/src/java.logging/share/conf/logging.properties" "$data/conf/logging.properties" || return 1
+  # the system modules' descriptors (JB3, doc/go/JAVA-BASE.md, "As built: JB3"), ModuleFinder.ofSystem()'s
+  # (jdk.internal.jrt.ModuleSupport): each module of the platform javac on Arbace attributes against (the image's 68,
+  # jdk/javac/platform.sha256) its module-info.class as the image holds it (java.base's without the ModuleHashes jlink
+  # records, the same descriptor), copied into jdk/internal/jrt/modules/MODULE/, and their names one a line, modules.txt
+  local pdir m
+  pdir=$("$root/bin/repr-java" platform-dir) && [ -d "$pdir" ] || { echo "jrt-convert: no platform directory (bin/repr-java platform-dir)" >&2; return 1; }
+  mkdir -p "$data/jdk/internal/jrt/modules"
+  (cd "$pdir" && for d in */; do [ -f "$d/module-info.class" ] && echo "${d%/}"; done) | LC_ALL=C sort > "$data/jdk/internal/jrt/modules/modules.txt"
+  [ -s "$data/jdk/internal/jrt/modules/modules.txt" ] || { echo "jrt-convert: no module-info.class in $pdir" >&2; return 1; }
+  while read -r m; do
+    mkdir -p "$data/jdk/internal/jrt/modules/$m" && cp "$pdir/$m/module-info.class" "$data/jdk/internal/jrt/modules/$m/" || return 1
+  done < "$data/jdk/internal/jrt/modules/modules.txt"
+  # java.xml's resources (java-ffm-1127): the java.xml module's resource files as make/modules/java.xml/Java.gmk puts
+  # them into the module (COPY += .dtd .xsd .xml .ent .mod: copied; CLEAN += .properties: JavaCompilation.gmk's
+  # add_file_to_clean, below), the base locale's alone (the Go build's locales are en-US's): Xerces', Xalan's and the
+  # catalog's message bundles, the serializer's entities and encodings, and the JDK's built-in catalog with its W3C DTDs
+  # and schemas, which javac's tool world reads (its ResourceBundle variant reads NAME.properties from the executable's
+  # resources; JdkXmlConfig's CatalogHolder variant the catalog). Without them Xerces' regular expressions fail
+  # ("Installation Problem???": every XML Schema's built-in types, t08094-t08096) and so does the JDK catalog's parse
+  xml_clean "$jdk/src/java.xml/share/classes" "$data" || return 1
+  # java.xml.crypto's resources (java-tail-1129), as make/modules/java.xml.crypto/Java.gmk puts them into its module (COPY
+  # += .dtd .xml, CLEAN += .properties): XML signature's message bundle, which its I18n reads in XMLDSigRI's initializer
+  # (Init.init; t08077 t08078: "Can't find bundle for base name com.sun.org.apache.xml.internal.security/resource/
+  # xmlsecurity"), and the resource configuration's DTD and default file; javac's tool world holds java.xml.crypto
+  xml_clean "$jdk/src/java.xml.crypto/share/classes" "$data" all || return 1
+  # F9's sun.nio.fs.UnixConstants (B2, 2026-11-15), as make/modules/java.base/gensrc/GensrcMisc.gmk's
+  # generate-preproc-src makes it, the way bin/javac-vendor gensrc does (JCS369 (a), test/javac-platform/gensrc.bash's
+  # gensrc_preproc): the template preprocessed by repr/c's preprocessor on C's own target (no gcc) with the build's
+  # -D, -U, -I and -std (jdk/javac/platform-build.edn's :cpp), laid out as gcc -E lays it out
+  # (test/javac-platform/cppout.ae), then make's awk and sed; held byte for byte to the JDK build's when it has one
+  if grep -q '^java\.base gensrc sun/nio/fs/UnixConstants\.java$' "$work/sources.txt"; then
+    preproc_src "$jdk/src/java.base/unix/classes/sun/nio/fs/UnixConstants.java.template" "$out/sun/nio/fs/UnixConstants.java" || return 1
+  fi
+  # every gensrc file of the closure is made
+  while read -r _ kind rel; do
+    case $kind in gensrc|gensrc:*|jrtgen) [ ! -f "$out/$rel" ] && { echo "not generated: $rel" >&2; return 1; } ;; esac
+  done < "$work/sources.txt"
+  return 0
+}
+
+# the names the converted files' headers give their sources (repr/java's --origins), from sources.txt:
+# jdk26u's path of a file copied from it, overlay/jdk/... for jrt's own, and the gensrc path
+# of a generated one (made here as the JDK build makes it); not the tree's or repr/java's scratch
+# copies, so that the output does not depend on where it was made
+origins() {
+  local kind rel
+  echo "{"
+  while read -r _ kind rel; do
+    case $kind in
+      share) echo "\"$rel\" \"jdk26u src/java.base/share/classes/$rel\"" ;;
+      share:*) echo "\"$rel\" \"jdk26u src/${kind#share:}/share/classes/$rel\"" ;;
+      unix) echo "\"$rel\" \"jdk26u src/java.base/unix/classes/$rel\"" ;;
+      linux) echo "\"$rel\" \"jdk26u src/java.base/linux/classes/$rel\"" ;;
+      overlay) echo "\"$rel\" \"overlay/jdk/java.base/$rel\"" ;;
+      gensrc) echo "\"$rel\" \"jdk26u support/gensrc/java.base/$rel (generated by bin/jrt-convert)\"" ;;
+      gensrc:*) echo "\"$rel\" \"jdk26u support/gensrc/${kind#gensrc:}/$rel (generated by bin/jrt-convert)\"" ;;
+      jrtgen) echo "\"$rel\" \"$rel (generated by bin/jrt-convert)\"" ;;
+    esac
+  done < "$work/sources.txt"
+  echo "}"
+}
+
+convert() {
+  local tree=$1 conv=$2 log=$3 ro
+  rm -rf "$conv"
+  origins > "$work/origins.edn" || return 1
+  # the read (JFS120 (b), "As built: JN9f"): without javac by default, a file that falls back read by
+  # javac (counted in the log's "no javac:" line); REPR_JAVA_VENDOR_READ=javac, javac's trees
+  ro=$(repr_java_vendor_read_opts) || return 1
+  # from $work: repr/java's jdk command copies the files into .tmp/repr-java-patch below the current directory;
+  # its chunks (28) each read by a process of its own, two at once, each under GOMEMLIMIT 4GiB (test/repr/java/chunks.ae:
+  # REPR_JAVA_PROCS, REPR_JAVA_PROC_GOMEMLIMIT, the environment's win; two: the chunk with IndicConjunctBreak.java alone
+  # takes about 10 GiB, its layout): read-jdk's forms file for file, not one process's four threads holding every
+  # chunk's forms and four javacs (32 GB and 1,660 s on 2026-11-20; java-split-1120, doc/classes/JAVA-FRONTEND-SURVEY.md,
+  # "As built: the jdk reads in chunk processes")
+  (cd "$work" && REPR_JAVA_THREADS=4 REPR_JAVA_PATCH_ALL=1 \
+     REPR_JAVA_PROCS=${REPR_JAVA_PROCS:-2} REPR_JAVA_PROC_GOMEMLIMIT=${REPR_JAVA_PROC_GOMEMLIMIT:-4GiB} \
+     ARBACE_PATH=$root/test${ARBACE_PATH:+:$ARBACE_PATH} \
+     heavy_run "$root/bin/repr-java" main -m repr.java.chunks read-jdk --check $ro --origins "$work/origins.edn" "$conv" java.base "$tree/java.base") > "$log" 2>&1
+  repr_java_nojavac_take "$conv" "$log.d"
+  grep '^no javac: ' "$log"
+  tail -1 "$log"
+  grep -q " 0 failed, 0 javac errors, .* 0 unreadable" "$log"
+}
+
+# predict (JCS283 (b), JCS324 (a); doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS283 (b), JCS324 (a)"): the night's
+# world by day, light: the closure's sources made as the sources step makes them ($out/src, $out/sources.txt); the
+# files that changed against the committed conversion (predict_changed: a line of the new sources.txt that
+# jdk/sources.txt lacks, an overlay file changed since REV, the PATHs) read by repr/java as the convert step reads
+# them, with their context (every overlay of the closure and the closure's files of their packages and of their
+# other modules, REPR_JAVA_PATCH_ALL); their forms laid over a copy of jdk/forms ($out/world; a package file's loads
+# merged, a file the closure dropped removed); then j2g's world vetted on it (jrt.vet: every variant and the changed
+# classes, --classes), j2g's analysis of the whole world with J2G_MISSING (bin/j2g --analyze-only: the analysis
+# failures and what the translation of the changed classes, or of --missing RE's, would stub), and, with --list
+# FILE, those tests analyzed on it (bin/java-check --levels read,compiled --analyze-only, JRT_CONV). Generated
+# sources (gensrc, jrtgen, locales) are the night's: not predicted
+predict_changed() {
+  local rev=$1 kind rel
+  shift
+  # PATHs: those files alone (a slice's, the rest of the world jdk/forms')
+  if [ $# -gt 0 ]; then
+    for rel in "$@"; do echo "${rel#./}"; done
+    return 0
+  fi
+  # new or moved lines (kind and path) of the closure, generated kinds apart
+  awk 'FILENAME == ARGV[1] { old[$2 " " $3] = 1; next } !(($2 " " $3) in old) && $2 !~ /^(gensrc|jrtgen|locales)/ { print $3 }' \
+    "$committed/sources.txt" "$work/sources.txt"
+  # jrt's own Java changed since REV (derived overlays among them), in the closure
+  git -C "$root" diff --name-only "$rev" -- overlay/jdk/java.base | sed 's|^overlay/jdk/java.base/||' \
+    | awk 'FILENAME == ARGV[1] { if ($2 == "overlay") ov[$3] = 1; next } ($0 in ov)' "$work/sources.txt" -
+}
+if [ "${1:-}" = predict ]; then
+  shift
+  rev="" list="" missing="" out=$work/predict paths=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --since) rev=$2; shift 2 ;;
+      --list) list=$(realpath -m "$2"); shift 2 ;;
+      --missing) missing=$2; shift 2 ;;
+      --out) out=$(realpath -m "$2"); shift 2 ;;
+      -*) echo "jrt-convert predict: unknown option $1" >&2; exit 2 ;;
+      *) paths+=("$1"); shift ;;
+    esac
+  done
+  # REV: the commit that last wrote jdk/forms (the committed conversion's)
+  rev=${rev:-$(git -C "$root" log -1 --format=%H -- jdk/forms)}
+  [ -z "$list" ] || [ -f "$list" ] || { echo "jrt-convert predict: --list $list: no such file" >&2; exit 2; }
+  work=$out
+  rm -rf "$out"; mkdir -p "$out/log"
+  t0=$(date +%s)
+  echo "== predict: the closure's sources ($surface)"
+  make_sources "$out/src" || exit 1
+  predict_changed "$rev" ${paths[@]+"${paths[@]}"} | LC_ALL=C sort -u > "$out/changed.txt"
+  if [ ${#paths[@]} = 0 ]; then
+    awk 'FILENAME == ARGV[1] { now[$3] = 1; next } !($3 in now) && $2 !~ /^(gensrc|jrtgen|locales)/ { print $3 }' \
+      "$out/sources.txt" "$committed/sources.txt" | LC_ALL=C sort -u > "$out/removed.txt"
+  else
+    : > "$out/removed.txt"
+  fi
+  # a PATH not in the closure is refused (no source to read)
+  while read -r rel; do
+    [ -f "$out/src/java.base/$rel" ] || { echo "jrt-convert predict: $rel is no source of the closure ($out/sources.txt)" >&2; exit 2; }
+  done < "$out/changed.txt"
+  echo "$(wc -l < "$out/changed.txt") files changed since $(git -C "$root" rev-parse --short "$rev") (the committed conversion's), $(wc -l < "$out/removed.txt") left the closure"
+  if [ ! -s "$out/changed.txt" ] && [ ! -s "$out/removed.txt" ]; then echo "predict: nothing changed: the world is jdk/forms"; fi
+  # the read's context: every overlay of the closure, and the closure's files of the changed files' packages and of
+  # their other modules (share:MODULE)
+  awk 'FNR == 1 { k++ }
+       k == 1 { p = $0; sub(/\/[^\/]*$/, "", p); pk[p] = 1; ch[$0] = 1; next }
+       k == 2 { if (($3 in ch) && $2 ~ /^share:/) md[$2] = 1; next }
+       $2 ~ /^(gensrc|jrtgen|locales)/ { next }
+       { p = $3; sub(/\/[^\/]*$/, "", p) }
+       ($3 in ch) || $2 == "overlay" || (p in pk) || ($2 in md) { print $3 }' \
+    "$out/changed.txt" "$out/sources.txt" "$out/sources.txt" | LC_ALL=C sort -u > "$out/read.txt"
+  if [ -s "$out/changed.txt" ]; then
+    origins > "$out/origins.edn" || exit 1
+    ro=$(repr_java_vendor_read_opts) || exit 1
+    [ -s "$out/read.txt" ] || { echo "jrt-convert predict: no file to read ($out/read.txt)" >&2; exit 1; }
+    echo "== predict: the read, $(wc -l < "$out/read.txt") files ($(wc -l < "$out/changed.txt") changed, the rest their context)"
+    mapfile -t rp < "$out/read.txt"
+    st=0
+    (cd "$out" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} REPR_JAVA_THREADS=${REPR_JAVA_THREADS:-2} REPR_JAVA_PATCH_ALL=1 \
+       "$root/bin/repr-java" read-jdk --check $ro --origins "$out/origins.edn" "$out/read" java.base "$out/src/java.base" "${rp[@]}") \
+      > "$out/log/read.log" 2>&1 || st=$?
+    tail -1 "$out/log/read.log"
+    grep '^no javac: ' "$out/log/read.log" || true
+  fi
+  # the world: jdk/forms, the changed files' forms over it (a package file's loads merged, in the committed order then
+  # the new ones'), the dropped files' forms removed
+  echo "== predict: the world ($out/world)"
+  cp -r "$committed/forms" "$out/world"
+  : > "$out/unread.txt"
+  while read -r rel; do
+    f=${rel%.java}.ae
+    if [ -f "$out/read/$f" ]; then
+      mkdir -p "$(dirname "$out/world/$f")"; cp "$out/read/$f" "$out/world/$f"
+      pf=$(dirname "$f").ae
+      if [ -f "$out/read/$pf" ]; then
+        if [ -f "$out/world/$pf" ]; then
+          awk 'FILENAME == ARGV[1] { print; if (/^\(load /) seen[$0] = 1; next } /^\(load / && !($0 in seen) { print; seen[$0] = 1 }' \
+            "$out/world/$pf" "$out/read/$pf" > "$out/world/$pf.new" && mv "$out/world/$pf.new" "$out/world/$pf"
+        else
+          cp "$out/read/$pf" "$out/world/$pf"
+        fi
+      fi
+    else
+      echo "$rel" >> "$out/unread.txt"
+    fi
+  done < "$out/changed.txt"
+  while read -r rel; do
+    f=${rel%.java}.ae
+    rm -f "$out/world/$f"
+    pf=$(dirname "$f").ae b=$(basename "${rel%.java}")
+    [ -f "$out/world/$pf" ] && grep -v "^(load \"[^\"]*/$b\")\$" "$out/world/$pf" > "$out/world/$pf.new" && mv "$out/world/$pf.new" "$out/world/$pf"
+  done < "$out/removed.txt"
+  [ ! -s "$out/unread.txt" ] || { echo "predict: $(wc -l < "$out/unread.txt") changed files not read (their forms jdk/forms' or none: $out/unread.txt):"; sed 's/^/  /' "$out/unread.txt"; status=1; }
+  # the changed classes as a regex of top-level internal names (vet's --classes, J2G_MISSING's default)
+  cre=$(sed 's/\.java$//' "$out/changed.txt" | sed 's/[.$]/\\&/g' | paste -sd'|')
+  [ -n "$missing" ] || missing=${cre:+^($cre)(\$|\\$)}
+  echo "== predict: j2g's world vetted (bin/jrt-convert vet --forms WORLD${cre:+ --classes CHANGED})"
+  st=0
+  # (every variant file named: with --classes and no FILE, vet would analyze the classes alone)
+  vfiles=()
+  for f in "$root"/overlay/jdk/variants/*.ae; do vfiles+=("$(basename "$f")"); done
+  (cd "$root" && bin/jrt-convert vet --forms "$out/world" ${cre:+--classes "^($cre)\$"} --others "${vfiles[@]}") > "$out/log/vet.log" 2>&1 || st=$?
+  grep -E '^(REFUSED|MISSING|stale|   after)' "$out/log/vet.log" | head -40; tail -1 "$out/log/vet.log"
+  [ "$st" = 0 ] || status=1
+  echo "== predict: j2g's analysis of the world (bin/j2g --analyze-only${missing:+, J2G_MISSING})"
+  mkdir -p "$out/empty-input"
+  st=0
+  (cd "$root" && J2G_MISSING=$missing bin/j2g --analyze-only --jdk "$out/world" --input "$out/empty-input" --out "$out/j2g") > "$out/log/j2g.log" 2>&1 || st=$?
+  grep -E '^j2g: (analysis failure|missing in) ' "$out/log/j2g.log" | cut -c1-300 > "$out/j2g-findings.txt" || true
+  echo "$(grep -c '^j2g: analysis failure' "$out/j2g-findings.txt") analysis failures, $(grep -c '^j2g: missing in' "$out/j2g-findings.txt") stubs in the classes of J2G_MISSING ($out/j2g-findings.txt, $out/j2g/report.edn)"
+  grep '^j2g: missing in' "$out/j2g-findings.txt" | head -30
+  [ -f "$out/j2g/report.edn" ] || { tail -20 "$out/log/j2g.log"; echo "predict: j2g's analysis failed ($out/log/j2g.log)"; status=1; }
+  if [ -n "$list" ]; then
+    echo "== predict: the tests of $list analyzed on the world (bin/java-check --levels read,compiled --analyze-only)"
+    st=0
+    # (the executable that hosts j2g: JAVA_CHECK_EXE, else J2G_GO_EXE's, else java-check's own choice)
+    (cd "$root" && JAVA_CHECK_EXE=${JAVA_CHECK_EXE:-${J2G_GO_EXE:-}} JRT_CONV=$out/world J2G_MISSING=$missing bin/java-check --levels read,compiled --analyze-only --list "$list" \
+       --shard-size 30 --jobs 2 --save "$out/check") > "$out/log/java-check.log" 2>&1 || st=$?
+    if [ -f "$out/check/results.tsv" ]; then
+      awk -F'\t' '$2 == "compiled" { n[$3]++ } END { for (k in n) printf "%s %d  ", k, n[k]; print "" }' "$out/check/results.tsv"
+      awk -F'\t' '$2 == "compiled" && $3 == "refused" { print "  refused " $1 ": " substr($4, 1, 200) }' "$out/check/results.tsv" | head -40
+    else
+      tail -20 "$out/log/java-check.log"; echo "predict: java-check failed ($out/log/java-check.log)"; status=1
+    fi
+  fi
+  echo "jrt-convert predict: $(($(date +%s) - t0)) s, $out (status $status)"
+  exit $status
+fi
+
+if has sources; then
+  echo "== sources ($surface)"
+  make_sources "$work/src" || exit 1
+  echo "$(grep -vc " locales " "$work/sources.txt") files (before the locales): $(grep -c ' share ' "$work/sources.txt") from $jdk/src/java.base/share/classes, $(grep -c " unix " "$work/sources.txt") from src/java.base/unix/classes, $(grep -c " linux " "$work/sources.txt") from src/java.base/linux/classes, $(grep -c ' gensrc ' "$work/sources.txt") generated, $(grep -c ' overlay ' "$work/sources.txt") of jrt's own (overlay/jdk)"
+fi
+
+if has generate; then
+  echo "== generate (the JDK build's tools as Java forms on javac's tool executable, $gen_exe)"
+  [ -x "$gen_exe" ] || { echo "jrt-convert: no $gen_exe (bin/javac-vendor build, or REPR_JAVA_EXE)"; exit 1; }
+  t0=$(date +%s)
+  generate "$work/src" "$work/gen-tools" > "$work/log/generate.log" 2>&1 || { cat "$work/log/generate.log"; exit 1; }
+  {
+    if [ -n "$gensrc_ref" ]; then ref="\"$gensrc_ref\""; else ref=nil; fi
+    echo "{:generators \"javac's tool executable\" :jdk-gensrc $ref"
+    echo " :files {"
+    while read -r _ kind rel; do
+      case $kind in
+        gensrc) ref=$gensrc_ref ;;
+        # another module's generated file (jdk.localedata's CLDR bundles), against that
+        # module's support/gensrc
+        gensrc:*) ref=${gensrc_ref:+$(dirname "$gensrc_ref")/${kind#gensrc:}} ;;
+        *) continue ;;
+      esac
+      if [ -z "$ref" ] || [ ! -f "$ref/$rel" ]; then v=:no-reference
+      elif [ "$platform_kind" = own ] && [ "$rel" = jdk/internal/lang/CaseFolding.java ] && cmp -s "$work/src/java.base/$rel" "$records/$rel"; then
+        v=:record  # the recorded copy of the build's (JOP10), the own pack's the tool's
+      elif [ "$rel" = jdk/internal/lang/CaseFolding.java ] && ! cmp -s "$work/gen-tools/CaseFolding.java" "$ref/$rel" &&
+           cmp -s "$work/src/java.base/$rel" "$ref/$rel"; then v=:boot-jdk  # the build's, the tool's apart (above)
+      elif cmp -s "$work/src/java.base/$rel" "$ref/$rel"; then v=:same
+      else v=:different; status=1; fi
+      echo "  \"$rel\" $v"
+    done < "$work/sources.txt"
+    echo " }"
+    # the resource data, against the JDK build's module image (jdk/modules/java.base)
+    modules_ref=${conf:+$(dirname "$conf")/jdk/modules/java.base}
+    # the own pin: no build tree read; the data without a reference (the oracle tier's javac-platform-oracle compares it)
+    [ "$platform_kind" != own ] || { modules_ref=; conf=; }
+    echo " :data {"
+    (cd "$work/data" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) | while read -r rel; do
+      # lib/ and conf/: the image's own files (tzdb.dat, java.security), against the build's jdk/
+      # java.xml's (xml_clean), against the build's modules/java.xml
+      case $rel in
+        lib/*|conf/*) ref=${conf:+$(dirname "$conf")/jdk/$rel} ;;
+        com/sun/org/apache/xml/internal/security/*) ref=${modules_ref:+$(dirname "$modules_ref")/java.xml.crypto/$rel} ;;
+        com/sun/org/apache/*|javax/xml/*|jdk/xml/*) ref=${modules_ref:+$(dirname "$modules_ref")/java.xml/$rel} ;;
+        *) ref=${modules_ref:+$modules_ref/$rel} ;;
+      esac
+      if [ -z "$ref" ] || [ ! -f "$ref" ]; then v=:no-reference
+      elif [ "$rel" = lib/security/cacerts ] && cmp -s "$work/data/$rel" "$ref"; then v=:build-image  # copied from it (above)
+      elif cmp -s "$work/data/$rel" "$ref"; then v=:same
+      else v=:different; fi
+      echo "  \"$rel\" $v"
+    done
+    echo "}}"
+  } > "$work/generated.edn"
+  grep -q ':different' "$work/generated.edn" && status=1
+  nsame=$(grep -c '\.java" :same' "$work/generated.edn"); dsame=$(grep -c '" :same' "$work/generated.edn")
+  nboot=$(grep -c '\.java" :boot-jdk' "$work/generated.edn")
+  echo "$nsame of $(grep -c ' gensrc' "$work/sources.txt") generated sources equal to $gensrc_ref ($nboot the build's, its boot JDK's: :boot-jdk), $((dsame - nsame)) of $(find "$work/data" -type f | wc -l) data files to the build's jdk/modules ($(( $(date +%s) - t0 )) s)"
+fi
+
+# provenance: what the forms and the data are made from, $work/provenance.edn (jdk/'s
+# provenance.edn): jdk26u's repository and commit (and whether its checkout is clean), the JDK
+# whose javac attributes the sources for repr/java, the JDK that runs the generators, the locales, the
+# converter (a hash of repr/java's reader, bin/lib/repr-java/host.bash's repr_java_reader_hash; its
+# host, repr_java_host: javac's tool executable by the key of its sources; :read, the read, native or
+# javac, repr_java_vendor_read, JFS120 (b)) and the counts; :jdk, the
+# platform javac on Arbace attributes against, by its pin (repr_java_platform, JFS35 (b): no JVM is
+# asked); nothing of the run's place or time, so that verify compares it too (the host but
+# reported, JFS32)
+provenance() {
+  local q='s/\\/\\\\/g; s/"/\\"/g' url commit clean
+  url=$(git -C "$jdk" remote get-url origin 2>"$quiet" | sed "$q")
+  commit=$(git -C "$jdk" rev-parse HEAD 2>"$quiet")
+  if [ -n "$commit" ] && [ -z "$(git -C "$jdk" status --porcelain --untracked-files=no -- src make 2>"$quiet")" ]; then clean=true; else clean=false; fi
+  echo ";; The provenance of jdk/ (jdk/README.md): what bin/jrt-convert made its forms and data from."
+  echo ";; Written by bin/jrt-convert update; bin/jrt-convert verify compares it with a fresh run's."
+  echo "{:jdk26u {:repo \"$url\" :commit \"$commit\" :clean $clean}"
+  echo " :jdk \"$(repr_java_platform)\""
+  echo " :generators \"the JDK build's tools on the converter's host (JN7)\""
+  echo " :locales \"${JRT_LOCALES:-common}\""
+  echo " :converter {:repr-java \"$(repr_java_reader_hash)\""
+  echo "             :read :$(repr_java_vendor_read)"
+  echo "             :host \"$(repr_java_host)\"}"
+  echo " :files {:sources $(grep -vc " locales " "$work/sources.txt") :forms $(find "$work/conv" -name '*.ae' | wc -l) :data $(find "$work/data" -type f | wc -l)}}"
+}
+
+if has convert; then
+  echo "== convert"
+  t0=$(date +%s)
+  convert "$work/src" "$work/conv" "$work/log/convert.log" || status=1
+  provenance > "$work/provenance.edn" || status=1
+  echo "($(( $(date +%s) - t0 )) s)"
+fi
+
+if has javac; then
+  echo "== javac (twice)"
+  t0=$(date +%s)
+  # queue 562 (JMS4): a top-level overlay named by a nested class's binary name (java/lang/System$Logger.java) is
+  # compiled apart: in the joint --patch-module compile it would hide the platform's member System.Logger from the
+  # other files (543's finding); alone, against the platform, it is the class its binary name says
+  (cd "$work/src/java.base" && find . -name '*.java' | sed 's|^\./||' | sort) > "$work/javac.all"
+  grep -v '\$' "$work/javac.all" > "$work/javac.list" || true
+  grep '\$' "$work/javac.all" > "$work/javac.apart" || true
+  # and the joint compile's patch tree without them (train 4: on the patch path, java/lang/System$Logger.java made
+  # System.Logger ambiguous in jdk.internal.net.http's Stream and SystemLoggers' adapter), hard links of the tree
+  joint=$work/src/java.base
+  if [ -s "$work/javac.apart" ]; then
+    joint=$work/joint
+    rm -rf "$joint"; cp -al "$work/src/java.base" "$joint" || status=1
+    while read -r f; do rm -f "$joint/$f"; done < "$work/javac.apart"
+  fi
+  for n in 1 2; do
+    rm -rf "$work/ref$n"
+    mkdir -p "$work/ref$n"
+    # java.base's options of the JDK build that change class files (test/repr/java/jdk.bash)
+    (cd "$joint" && "$root/bin/repr-java" javac -XDstringConcat=inline --patch-module "java.base=$joint" \
+       -implicit:none --enable-preview -source 26 -nowarn -XDsuppressNotes -d "$work/ref$n" \
+       "@$work/javac.list") > "$work/log/javac$n.log" 2>&1 || { echo "javac failed: $work/log/javac$n.log"; status=1; }
+    if [ -s "$work/javac.apart" ]; then
+      rm -rf "$work/apart"
+      while read -r f; do mkdir -p "$work/apart/$(dirname "$f")"; cp "$work/src/java.base/$f" "$work/apart/$f"; done < "$work/javac.apart"
+      (cd "$work/apart" && "$root/bin/repr-java" javac -XDstringConcat=inline --patch-module "java.base=$work/apart" \
+         -implicit:none --enable-preview -source 26 -nowarn -XDsuppressNotes -d "$work/ref$n" \
+         "@$work/javac.apart") >> "$work/log/javac$n.log" 2>&1 || { echo "javac (apart) failed: $work/log/javac$n.log"; status=1; }
+    fi
+  done
+  echo "$(find "$work/ref1" -name '*.class' | wc -l) classes ($(( $(date +%s) - t0 )) s)"
+fi
+
+if has check; then
+  echo "== the forms compared with the committed ones (${committed#$root/}/forms)"
+  list() { (cd "$1" && find . -type f -name '*.ae' | sed 's|^\./||' | LC_ALL=C sort); }
+  list "$work/conv" > "$work/forms.new"
+  list "$committed/forms" > "$work/forms.old"
+  {
+    echo "{:files $(wc -l < "$work/forms.new")"
+    echo " :same $(comm -12 "$work/forms.old" "$work/forms.new" | while read -r f; do cmp -s "$work/conv/$f" "$committed/forms/$f" && echo; done | wc -l)"
+    echo " :different ["
+    comm -12 "$work/forms.old" "$work/forms.new" | while read -r f; do cmp -s "$work/conv/$f" "$committed/forms/$f" || echo "  \"$f\""; done
+    echo " ]"
+    echo " :added ["; comm -13 "$work/forms.old" "$work/forms.new" | sed 's/.*/  "&"/'; echo " ]"
+    echo " :removed ["; comm -23 "$work/forms.old" "$work/forms.new" | sed 's/.*/  "&"/'; echo " ]}"
+  } > "$work/forms-check.edn"
+  echo "$(grep -c '^  "' "$work/forms-check.edn") files differ from, are added to or removed from ${committed#$root/}/forms ($work/forms-check.edn)"
+fi
+
+if has edge; then
+  echo "== the edge"
+  # the JDK classes' facts from the platform of javac on Arbace (the classes of the JDK the
+  # converted sources are attributed against)
+  plat=$("$root/bin/javac-vendor" platform "$work/platform") &&
+    edge_clj "(jrt.jrt-edge/write-edge \"$work/ref1\" \"$surface\" \"$work/edge.edn\" \"$plat\")" || status=1
+fi
+
+if has report; then
+  echo "== report ($work/report.md)"
+  (cd "$work" && find src conv -type f | LC_ALL=C sort | xargs sha256sum) > "$work/manifest.sha256"
+  out=$(clj "(let [s (jrt.jrt-sources/report \"$work\")]
+                (System/exit (if (and (= (:java-files s) (:converted s))
+                                      (zero? (:convert-failures s)) (zero? (:javac-errors s))
+                                      (zero? (:unreadable s)))
+                               0 1)))") || status=1
+  echo "$out"
+fi
+
+if [ $twice = 1 ]; then
+  echo "== again: sources, generators and repr/java a second time ($work/again)"
+  t0=$(date +%s)
+  mkdir -p "$work/again"
+  make_sources "$work/again/src" && generate "$work/again/src" "$work/again/gen-tools" > "$work/log/generate-again.log" 2>&1 \
+    && convert "$work/again/src" "$work/again/conv" "$work/log/convert-again.log" || status=1
+  if diff -r "$work/src" "$work/again/src" > "$work/log/again-src.diff" &&
+     diff -r "$work/data" "$work/again/data" > "$work/log/again-data.diff" &&
+     diff -r "$work/conv" "$work/again/conv" > "$work/log/again-conv.diff"; then
+    echo "deterministic: $(find "$work/again/src" -type f | wc -l) sources and $(find "$work/again/conv" -type f | wc -l) converted files identical ($(( $(date +%s) - t0 )) s)"
+  else
+    echo "NOT deterministic: see $work/log/again-*.diff"; status=1
+  fi
+fi
+# jdk/'s tree as this run makes it, $work/jdk: the forms (repr/java's report left out), the data, the
+# source list and the provenance; verify compares it with jdk/, update replaces jdk/'s with it
+# (README.md, .gitattributes and repl-exports.txt, hand-written, edge.edn, j2g's edge, which bin/j2g-edge
+# records and verifies, and javac/, javac's forms, bin/javac-vendor's, stay)
+# verify's comparison of jdk/ (COMMITTED) with a fresh conversion (FRESH): forms/, data/ and
+# sources.txt, by path from the top; a top-level entry of COMMITTED that is neither these nor the
+# ones the conversion does not write (README.md, .gitattributes, edge.edn, provenance.edn, compared
+# apart, javac, platform, ocaml, repl-exports.txt: the REPL's exports, hand-written and read by
+# arbace.j2g.main and test/java/check.ae, JCS136 (a), e3d5b57a5; provides.txt, the world's module provides, which
+# bin/jrt provides writes and --check proves, A4 of Ghidra's G1, found by B2's verify) is reported as a difference
+jdk_verify_diff() {
+  local c=$1 f=$2 s=0 e
+  diff -r "$c/forms" "$f/forms" || s=1
+  diff -r "$c/data" "$f/data" || s=1
+  diff "$c/sources.txt" "$f/sources.txt" || s=1
+  for e in "$c"/* "$c"/.[!.]*; do
+    [ -e "$e" ] || continue
+    case ${e##*/} in
+      forms|data|sources.txt|README.md|.gitattributes|edge.edn|provenance.edn|javac|platform|ocaml|repl-exports.txt|provides.txt) ;;
+      *) echo "Only in $c: ${e##*/}"; s=1 ;;
+    esac
+  done
+  return $s
+}
+if [ -n "$mode" ]; then
+  echo "== $mode (${committed#$root/})"
+  fresh=$work/jdk
+  rm -rf "$fresh"
+  mkdir -p "$fresh"
+  if [ -d "$work/conv" ] && [ -d "$work/data" ] && [ -f "$work/provenance.edn" ]; then
+    cp -r "$work/conv" "$fresh/forms" && rm -f "$fresh/forms/repr-java-report.edn" &&
+      cp -r "$work/data" "$fresh/data" && cp "$work/sources.txt" "$work/provenance.edn" "$fresh/" || status=1
+  else
+    echo "no conversion in $work (the steps sources, generate and convert)"; status=1
+  fi
+  if [ "$mode" = verify ]; then
+    # the provenance but its host (the tool that wrote it, JFS32): reported; jdk/javac is
+    # bin/javac-vendor's (since JN2; its verify compares it), jdk/platform repr/java's pack of
+    # java.base's declarations (bin/repr-java's, JN10) and jdk/ocaml OCaml's runtime (arbace.o2j's,
+    # O6): neither is this conversion's
+    # (review 117, finding 4: diff -x matches a name at any depth, a package jdk.internal.platform's
+    # forms/jdk/internal/platform among them; so the conversion's own parts are compared by path, and
+    # any other top-level entry of jdk/ is reported)
+    if [ $status = 0 ] && jdk_verify_diff "$committed" "$fresh" > "$work/verify.diff" &&
+       repr_java_provenance_same "$committed/provenance.edn" "$fresh/provenance.edn"; then
+      echo "verify: ${committed#$root/} is the conversion, byte for byte ($(find "$fresh/forms" -type f | wc -l) forms files, $(find "$fresh/data" -type f | wc -l) data files; the provenance's host $(grep -o ':host "[^ ]* [0-9a-f]\{12\}' "$committed/provenance.edn" | cut -c8-), this run's $(grep -o ':host "[^ ]* [0-9a-f]\{12\}' "$fresh/provenance.edn" | cut -c8-))"
+    else
+      { jdk_verify_diff "$committed" "$fresh"; diff "$committed/provenance.edn" "$fresh/provenance.edn"; } > "$work/verify.diff"
+      [ -s "$work/verify.diff" ] && echo "verify: ${committed#$root/} differs from a fresh conversion ($work/verify.diff: $(wc -l < "$work/verify.diff") lines)"
+      status=1
+    fi
+  elif [ $status = 0 ]; then
+    mkdir -p "$committed"
+    rm -rf "$committed/forms" "$committed/data"
+    cp -r "$fresh/forms" "$fresh/data" "$fresh/sources.txt" "$fresh/provenance.edn" "$committed/" || status=1
+    echo "update: ${committed#$root/} written ($(find "$committed/forms" -type f | wc -l) forms files, $(find "$committed/data" -type f | wc -l) data files): commit it"
+  else
+    echo "update: a step failed, ${committed#$root/} left as it was"
+  fi
+fi
+echo "jrt-convert: $(( $(date +%s) - t00 )) s, status $status"
+exit $status

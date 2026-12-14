@@ -1,0 +1,496 @@
+;; Converted from overlay/jdk/java.base/java/nio/DirectByteBuffer.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.nio)
+
+(import '(java.io FileDescriptor)
+        '(java.lang.foreign MemorySegment)
+        '(java.util Objects)
+        '(jdk.internal.foreign AbstractMemorySegmentImpl MemorySessionImpl)
+        '(jdk.internal.jrt HostFileChannels
+                           HostFileChannels$MappedBuffers
+                           HostFileChannels$Mapping
+                           NativeArrays)
+        '(jdk.internal.vm.annotation ForceInline)
+        '(sun.nio Cleaner))
+
+(defclass ^:sealed DirectByteBuffer
+  :extends MappedByteBuffer
+  :permits [DirectByteBufferR]
+
+  (field ^:private ^:static ^:final ^long ARRAY_BASE_OFFSET
+    (.arrayBaseOffset DirectByteBuffer/UNSAFE byte/1))
+
+  (field ^:private ^:static ^:final ^long ARRAY_INDEX_SCALE
+    (.arrayIndexScale DirectByteBuffer/UNSAFE byte/1))
+
+  (field ^:private ^:final att)
+
+  (method ^:public attachment [this] att)
+
+  (defclass ^:private ^:static ^:final Deallocator
+    :implements [Runnable]
+
+    (field ^:private ^:final ^long address)
+
+    (field ^:private ^:final ^long size)
+
+    (field ^:private ^:final ^int capacity)
+
+    (constructor ^:private [this ^long address ^long size ^int capacity]
+      (java-assert (not (== address 0)))
+      (set! (.-address this) address)
+      (set! (.-size this) size)
+      (set! (.-capacity this) capacity))
+
+    (method ^:public run ^void [this]
+      (.freeMemory Buffer/UNSAFE address)
+      (Bits/unreserveMemory size capacity)))
+
+  (defclass ^:private ^:static ^:final Unmapper
+    :implements [Runnable]
+
+    (field ^:private ^:final ^long address)
+
+    (field ^:private ^:final ^int capacity)
+
+    (constructor ^:private [this ^long address ^int capacity]
+      (set! (.-address this) address)
+      (set! (.-capacity this) capacity))
+
+    (method ^:public run ^void [this]
+      (.freeMemory Buffer/UNSAFE address)
+      (HostFileChannels/unmapped capacity)))
+
+  (field ^:private ^:final ^Cleaner cleaner)
+
+  (method ^:public cleaner ^Cleaner [this] cleaner)
+
+  (constructor [this ^int cap] (this. cap (DirectByteBuffer/reserve cap)))
+
+  (method ^:private ^:static reserve ^long [^int cap]
+    (let [size (Math/max 1 (long cap))]
+      (Bits/reserveMemory size cap)
+      (let [^:mutable base 0]
+        (try
+          (set! base (.allocateMemory DirectByteBuffer/UNSAFE size))
+          (catch OutOfMemoryError x (Bits/unreserveMemory size cap) (throw x)))
+        (Bits/setMemory base size (unchecked-byte 0))
+        base)))
+
+  (constructor ^:private [this ^int cap ^long base]
+    (super. -1 0 cap cap (NativeArrays/bytes base cap) base 0 nil nil)
+    (let [size (Math/max 1 (long cap))
+          ^:mutable ^Cleaner c nil]
+      (try
+        (set! c (BufferCleaner/register this (Deallocator. base size cap)))
+        (catch Throwable t
+          (.freeMemory DirectByteBuffer/UNSAFE base)
+          (Bits/unreserveMemory size cap)
+          (throw t)))
+      (set! cleaner c)
+      (set! att nil)))
+
+  (constructor [this ^long addr ^int cap ob ^MemorySegment segment]
+    (super. -1 0 cap cap (NativeArrays/bytes addr cap) addr 0 segment nil)
+    (set! cleaner nil)
+    (set! att ob))
+
+  (constructor [this ^long addr ^int cap ob ^FileDescriptor fd ^boolean isSync
+                ^MemorySegment segment]
+    (this. addr cap ob segment))
+
+  (constructor [this ^long addr ^int cap] (this. addr cap nil nil))
+
+  (constructor ^:private [this ^byte/1 contents ^long addr ^HostFileChannels$Mapping mapping]
+    (super. -1 0 (alength contents) (alength contents) contents addr 0 nil mapping)
+    (set! cleaner
+          (when-not (== addr 0) (BufferCleaner/register this (Unmapper. addr (alength contents)))))
+    (set! att nil))
+
+  (static-initializer
+    (HostFileChannels/setMappedBuffers
+      (anon HostFileChannels$MappedBuffers []
+        (method ^:public map ^MappedByteBuffer [this ^byte/1 contents ^HostFileChannels$Mapping m
+                                                ^boolean readOnly]
+          (let [addr (NativeArrays/adopt contents)]
+            (when-not (== addr 0) (HostFileChannels/mapped (alength contents)))
+            (let [b (DirectByteBuffer. contents addr m)]
+              (if readOnly (cast MappedByteBuffer (.asReadOnlyBuffer b)) ^MappedByteBuffer b)))))))
+
+  (constructor ^:protected [this ^DirectByteBuffer db ^int mark ^int pos ^int lim ^int cap ^int off
+                            ^MemorySegment segment]
+    (super. mark pos lim cap (.-mem db) (.-memAddress db) off segment (.-mapping db))
+    (set! cleaner nil)
+    (let [attachment (.-att db)] (set! att (if (nil? attachment) ^Object db attachment))))
+
+  (method ^:public slice ^MappedByteBuffer [this]
+    (let [pos (.position this)
+          lim (.limit this)
+          ^int rem (if (<= pos lim) (unchecked-subtract-int lim pos) 0)]
+      (DirectByteBuffer. this -1 0 rem rem (unchecked-add-int pos (.-offset this)) (.-segment this))))
+
+  (method ^:public slice ^MappedByteBuffer [this ^int index ^int length]
+    (Objects/checkFromIndexSize index length (.limit this))
+    (DirectByteBuffer. this
+                       -1
+                       0
+                       length
+                       length
+                       (unchecked-add-int index (.-offset this))
+                       (.-segment this)))
+
+  (method ^:public duplicate ^MappedByteBuffer [this]
+    (DirectByteBuffer. this
+                       (.markValue this)
+                       (.position this)
+                       (.limit this)
+                       (.capacity this)
+                       (.-offset this)
+                       (.-segment this)))
+
+  (method ^:public asReadOnlyBuffer ^ByteBuffer [this]
+    (DirectByteBufferR. this
+                        (.markValue this)
+                        (.position this)
+                        (.limit this)
+                        (.capacity this)
+                        (.-offset this)
+                        (.-segment this)))
+
+  (method ^:protected ix ^int [this ^int i]
+    (unchecked-add-int i (.-offset this)))
+
+  (method ^:private byteOffset ^long [this ^long i]
+    (unchecked-add (unchecked-add ARRAY_BASE_OFFSET (.-offset this)) i))
+
+  (method ^:public get ^byte [this]
+    (aget (.-mem this) (.ix this (.nextGetIndex this))))
+
+  (method ^:public get ^byte [this ^int i]
+    (aget (.-mem this) (.ix this (.checkIndex this i))))
+
+  (method ^:public get ^ByteBuffer [this ^byte/1 dst ^int offset ^int length]
+    (.checkSession this)
+    (Objects/checkFromIndexSize offset length (alength dst))
+    (let [pos (.position this)]
+      (when (> length (unchecked-subtract-int (.limit this) pos))
+        (throw (BufferUnderflowException.)))
+      (System/arraycopy (.-mem this) (.ix this pos) dst offset length)
+      (.position this (unchecked-add-int pos length))
+      this))
+
+  (method ^:public get ^ByteBuffer [this ^int index ^byte/1 dst ^int offset ^int length]
+    (.checkSession this)
+    (Objects/checkFromIndexSize index length (.limit this))
+    (Objects/checkFromIndexSize offset length (alength dst))
+    (System/arraycopy (.-mem this) (.ix this index) dst offset length)
+    this)
+
+  (method ^:public isDirect ^boolean [this] true)
+
+  (method ^:public isReadOnly ^boolean [this] false)
+
+  (method ^:public put ^ByteBuffer [this ^byte x]
+    (aset (.-mem this) (.ix this (.nextPutIndex this)) x)
+    this)
+
+  (method ^:public put ^ByteBuffer [this ^int i ^byte x]
+    (aset (.-mem this) (.ix this (.checkIndex this i)) x)
+    this)
+
+  (method ^:public put ^ByteBuffer [this ^byte/1 src ^int offset ^int length]
+    (.checkSession this)
+    (Objects/checkFromIndexSize offset length (alength src))
+    (let [pos (.position this)]
+      (when (> length (unchecked-subtract-int (.limit this) pos))
+        (throw (BufferOverflowException.)))
+      (System/arraycopy src offset (.-mem this) (.ix this pos) length)
+      (.position this (unchecked-add-int pos length))
+      this))
+
+  (method ^:public put ^ByteBuffer [this ^ByteBuffer src]
+    (.checkSession this)
+    (.put super src)
+    this)
+
+  (method ^:public put ^ByteBuffer [this ^int index ^ByteBuffer src ^int offset ^int length]
+    (.checkSession this)
+    (.put super index src offset length)
+    this)
+
+  (method ^:public put ^ByteBuffer [this ^int index ^byte/1 src ^int offset ^int length]
+    (.checkSession this)
+    (Objects/checkFromIndexSize index length (.limit this))
+    (Objects/checkFromIndexSize offset length (alength src))
+    (System/arraycopy src offset (.-mem this) (.ix this index) length)
+    this)
+
+  (method ^:public compact ^MappedByteBuffer [this]
+    (let [pos (.position this)
+          lim (.limit this)]
+      (java-assert (<= pos lim))
+      (let [^int rem (if (<= pos lim) (unchecked-subtract-int lim pos) 0)]
+        (System/arraycopy (.-mem this) (.ix this pos) (.-mem this) (.ix this 0) rem)
+        (.position this rem)
+        (.limit this (.capacity this))
+        (.discardMark this)
+        this)))
+
+  (method _get ^byte [this ^int i] (aget (.-mem this) i))
+
+  (method _put ^void [this ^int i ^byte b] (aset (.-mem this) i b))
+
+  (method ^:public getChar ^char [this]
+    (.getCharUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.nextGetIndex this 2))
+                       (.-bigEndian this)))
+
+  (method ^:public getChar ^char [this ^int i]
+    (.getCharUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.checkIndex this i 2))
+                       (.-bigEndian this)))
+
+  (method ^:public putChar ^ByteBuffer [this ^char x]
+    (.putCharUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.nextPutIndex this 2))
+                       x
+                       (.-bigEndian this))
+    this)
+
+  (method ^:public putChar ^ByteBuffer [this ^int i ^char x]
+    (.putCharUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.checkIndex this i 2))
+                       x
+                       (.-bigEndian this))
+    this)
+
+  (method ^:public asCharBuffer ^CharBuffer [this]
+    (let [pos (.position this)
+          size (bit-shift-right-int (unchecked-subtract-int (.limit this) pos) 1)
+          addr (unchecked-add (.-address this) pos)]
+      (if (.-bigEndian this)
+          ^CharBuffer (ByteBufferAsCharBufferB. this -1 0 size size addr (.-segment this))
+          ^CharBuffer (ByteBufferAsCharBufferL. this -1 0 size size addr (.-segment this)))))
+
+  (method ^:public getShort ^short [this]
+    (.getShortUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                        (.session this)
+                        (.-mem this)
+                        (.byteOffset this (.nextGetIndex this 2))
+                        (.-bigEndian this)))
+
+  (method ^:public getShort ^short [this ^int i]
+    (.getShortUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                        (.session this)
+                        (.-mem this)
+                        (.byteOffset this (.checkIndex this i 2))
+                        (.-bigEndian this)))
+
+  (method ^:public putShort ^ByteBuffer [this ^short x]
+    (.putShortUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                        (.session this)
+                        (.-mem this)
+                        (.byteOffset this (.nextPutIndex this 2))
+                        x
+                        (.-bigEndian this))
+    this)
+
+  (method ^:public putShort ^ByteBuffer [this ^int i ^short x]
+    (.putShortUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                        (.session this)
+                        (.-mem this)
+                        (.byteOffset this (.checkIndex this i 2))
+                        x
+                        (.-bigEndian this))
+    this)
+
+  (method ^:public asShortBuffer ^ShortBuffer [this]
+    (let [pos (.position this)
+          size (bit-shift-right-int (unchecked-subtract-int (.limit this) pos) 1)
+          addr (unchecked-add (.-address this) pos)]
+      (if (.-bigEndian this)
+          ^ShortBuffer (ByteBufferAsShortBufferB. this -1 0 size size addr (.-segment this))
+          ^ShortBuffer (ByteBufferAsShortBufferL. this -1 0 size size addr (.-segment this)))))
+
+  (method ^:public getInt ^int [this]
+    (.getIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                      (.session this)
+                      (.-mem this)
+                      (.byteOffset this (.nextGetIndex this 4))
+                      (.-bigEndian this)))
+
+  (method ^:public getInt ^int [this ^int i]
+    (.getIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                      (.session this)
+                      (.-mem this)
+                      (.byteOffset this (.checkIndex this i 4))
+                      (.-bigEndian this)))
+
+  (method ^:public putInt ^ByteBuffer [this ^int x]
+    (.putIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                      (.session this)
+                      (.-mem this)
+                      (.byteOffset this (.nextPutIndex this 4))
+                      x
+                      (.-bigEndian this))
+    this)
+
+  (method ^:public putInt ^ByteBuffer [this ^int i ^int x]
+    (.putIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                      (.session this)
+                      (.-mem this)
+                      (.byteOffset this (.checkIndex this i 4))
+                      x
+                      (.-bigEndian this))
+    this)
+
+  (method ^:public asIntBuffer ^IntBuffer [this]
+    (let [pos (.position this)
+          size (bit-shift-right-int (unchecked-subtract-int (.limit this) pos) 2)
+          addr (unchecked-add (.-address this) pos)]
+      (if (.-bigEndian this)
+          ^IntBuffer (ByteBufferAsIntBufferB. this -1 0 size size addr (.-segment this))
+          ^IntBuffer (ByteBufferAsIntBufferL. this -1 0 size size addr (.-segment this)))))
+
+  (method ^:public getLong ^long [this]
+    (.getLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.nextGetIndex this 8))
+                       (.-bigEndian this)))
+
+  (method ^:public getLong ^long [this ^int i]
+    (.getLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.checkIndex this i 8))
+                       (.-bigEndian this)))
+
+  (method ^:public putLong ^ByteBuffer [this ^long x]
+    (.putLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.nextPutIndex this 8))
+                       x
+                       (.-bigEndian this))
+    this)
+
+  (method ^:public putLong ^ByteBuffer [this ^int i ^long x]
+    (.putLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                       (.session this)
+                       (.-mem this)
+                       (.byteOffset this (.checkIndex this i 8))
+                       x
+                       (.-bigEndian this))
+    this)
+
+  (method ^:public asLongBuffer ^LongBuffer [this]
+    (let [pos (.position this)
+          size (bit-shift-right-int (unchecked-subtract-int (.limit this) pos) 3)
+          addr (unchecked-add (.-address this) pos)]
+      (if (.-bigEndian this)
+          ^LongBuffer (ByteBufferAsLongBufferB. this -1 0 size size addr (.-segment this))
+          ^LongBuffer (ByteBufferAsLongBufferL. this -1 0 size size addr (.-segment this)))))
+
+  (method ^:public getFloat ^float [this]
+    (let [x (.getIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                              (.session this)
+                              (.-mem this)
+                              (.byteOffset this (.nextGetIndex this 4))
+                              (.-bigEndian this))]
+      (Float/intBitsToFloat x)))
+
+  (method ^:public getFloat ^float [this ^int i]
+    (let [x (.getIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                              (.session this)
+                              (.-mem this)
+                              (.byteOffset this (.checkIndex this i 4))
+                              (.-bigEndian this))]
+      (Float/intBitsToFloat x)))
+
+  (method ^:public putFloat ^ByteBuffer [this ^float x]
+    (let [y (Float/floatToRawIntBits x)]
+      (.putIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                        (.session this)
+                        (.-mem this)
+                        (.byteOffset this (.nextPutIndex this 4))
+                        y
+                        (.-bigEndian this))
+      this))
+
+  (method ^:public putFloat ^ByteBuffer [this ^int i ^float x]
+    (let [y (Float/floatToRawIntBits x)]
+      (.putIntUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                        (.session this)
+                        (.-mem this)
+                        (.byteOffset this (.checkIndex this i 4))
+                        y
+                        (.-bigEndian this))
+      this))
+
+  (method ^:public asFloatBuffer ^FloatBuffer [this]
+    (let [pos (.position this)
+          size (bit-shift-right-int (unchecked-subtract-int (.limit this) pos) 2)
+          addr (unchecked-add (.-address this) pos)]
+      (if (.-bigEndian this)
+          ^FloatBuffer (ByteBufferAsFloatBufferB. this -1 0 size size addr (.-segment this))
+          ^FloatBuffer (ByteBufferAsFloatBufferL. this -1 0 size size addr (.-segment this)))))
+
+  (method ^:public getDouble ^double [this]
+    (let [x (.getLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                               (.session this)
+                               (.-mem this)
+                               (.byteOffset this (.nextGetIndex this 8))
+                               (.-bigEndian this))]
+      (Double/longBitsToDouble x)))
+
+  (method ^:public getDouble ^double [this ^int i]
+    (let [x (.getLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                               (.session this)
+                               (.-mem this)
+                               (.byteOffset this (.checkIndex this i 8))
+                               (.-bigEndian this))]
+      (Double/longBitsToDouble x)))
+
+  (method ^:public putDouble ^ByteBuffer [this ^double x]
+    (let [y (Double/doubleToRawLongBits x)]
+      (.putLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                         (.session this)
+                         (.-mem this)
+                         (.byteOffset this (.nextPutIndex this 8))
+                         y
+                         (.-bigEndian this))
+      this))
+
+  (method ^:public putDouble ^ByteBuffer [this ^int i ^double x]
+    (let [y (Double/doubleToRawLongBits x)]
+      (.putLongUnaligned DirectByteBuffer/SCOPED_MEMORY_ACCESS
+                         (.session this)
+                         (.-mem this)
+                         (.byteOffset this (.checkIndex this i 8))
+                         y
+                         (.-bigEndian this))
+      this))
+
+  (method ^:public asDoubleBuffer ^DoubleBuffer [this]
+    (let [pos (.position this)
+          size (bit-shift-right-int (unchecked-subtract-int (.limit this) pos) 3)
+          addr (unchecked-add (.-address this) pos)]
+      (if (.-bigEndian this)
+          ^DoubleBuffer (ByteBufferAsDoubleBufferB. this -1 0 size size addr (.-segment this))
+          ^DoubleBuffer (ByteBufferAsDoubleBufferL. this -1 0 size size addr (.-segment this)))))
+
+  (method ^{ForceInline true} scaleShifts ^int [this] 0)
+
+  (method ^{ForceInline true} heapSegment ^AbstractMemorySegmentImpl [this base ^long offset
+                                                                      ^long length ^boolean readOnly
+                                                                      ^MemorySessionImpl bufferScope]
+    (throw (UnsupportedOperationException.))))

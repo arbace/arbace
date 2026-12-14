@@ -1,0 +1,274 @@
+;; Converted from overlay/jdk/java.base/jdk/internal/io/JdkConsoleImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'jdk.internal.io)
+
+(import '(java.io FileDescriptor
+                  FileInputStream
+                  FileOutputStream
+                  IOError
+                  IOException
+                  PrintWriter
+                  Reader
+                  Writer)
+        '(java.nio.charset Charset)
+        '(java.util Arrays Formatter Locale Locale$Category Objects Optional)
+        '(java.util.function Supplier)
+        '(jdk.internal.jrt HostFiles)
+        '(jdk.internal.util StaticProperty)
+        '(sun.nio.cs StreamDecoder StreamEncoder UTF_8))
+
+(defclass ^:public ^:final JdkConsoleImpl
+  :implements [JdkConsole]
+
+  (method ^:public writer ^PrintWriter [this] pw)
+
+  (method ^:public reader ^Reader [this] reader)
+
+  (method ^:public println ^JdkConsole [this obj] (.println pw obj) this)
+
+  (method ^:public print ^JdkConsole [this obj]
+    (.print pw obj)
+    (.flush pw)
+    this)
+
+  (method ^:public format ^JdkConsole [this ^Locale locale ^String format & ^Object/1 args]
+    (.flush (.format formatter locale format args))
+    this)
+
+  (method ^:public readLine ^String [this ^Locale locale ^String format & ^Object/1 args]
+    (let [^:mutable ^String line nil]
+      (locking writeLock
+        (locking readLock
+          (when-not (.isEmpty format) (.format pw locale format args))
+          (try
+            (let [ca (.readline this false)] (when (some? ca) (set! line (String. ca))))
+            (catch IOException x (throw (IOError. x))))))
+      line))
+
+  (method ^:public readLine ^String [this]
+    (.readLine this (Locale/getDefault Locale$Category/FORMAT) "" (new Object/1 [])))
+
+  (method ^:public readPassword ^char/1 [this ^Locale locale ^String format & ^Object/1 args]
+    (.readPassword0 this false locale format args))
+
+  (field ^:private ^:static ^:final ^{:tag (LazyConstant (Optional JdkConsoleImpl))} PASSWORD_CONSOLE
+    (LazyConstant/of
+      (anon (Supplier (Optional JdkConsoleImpl)) []
+        (method ^:public get ^{:tag (Optional JdkConsoleImpl)} [this]
+          (when (some? (System/console))
+            (throw
+              (IllegalStateException.
+                "Can’t create a dedicated password console since a real console already exists")))
+          (if (not (== (bit-and-int (HostFiles/ttyStatus0) 1) 0))
+              (Optional/of (JdkConsoleImpl.
+                             (Charset/forName (StaticProperty/stdinEncoding) UTF_8/INSTANCE)
+                             (Charset/forName (StaticProperty/stdoutEncoding) UTF_8/INSTANCE)))
+              (Optional/empty))))))
+
+  (method ^:public ^:static passwordConsole ^{:tag (Optional JdkConsoleImpl)} []
+    (cast Optional (.get PASSWORD_CONSOLE)))
+
+  (method ^:public readPasswordNoNewLine ^char/1 [this]
+    (.readPassword0 this true (Locale/getDefault Locale$Category/FORMAT) ""))
+
+  (method ^:private readPassword0 ^char/1 [this ^boolean noNewLine ^Locale locale ^String format &
+                                           ^Object/1 args]
+    (let [^:mutable ^char/1 passwd nil]
+      (locking writeLock
+        (locking readLock
+          (.installShutdownHook this)
+          (try
+            (locking restoreEchoLock (set! restoreEcho (JdkConsoleImpl/echo false)))
+            (catch IOException x (throw (IOError. x))))
+          (let [^:mutable ^IOError ioe nil]
+            (try
+              (when-not (.isEmpty format) (.format pw locale format args))
+              (set! passwd (.readline this true))
+              (catch IOException x (set! ioe (IOError. x)))
+              (finally
+                (try
+                  (locking restoreEchoLock
+                    (when restoreEcho (set! restoreEcho (JdkConsoleImpl/echo true))))
+                  (catch IOException x
+                    (if (nil? ioe) (set! ioe (IOError. x)) (.addSuppressed ioe x))))
+                (when (some? ioe)
+                  (when (some? passwd) (Arrays/fill passwd \space))
+                  (try (when-instance [^LineReader lr reader] (.zeroOut lr)) (catch IOException _))
+                  (throw ioe))))
+            (when-not noNewLine (.println pw)))))
+      passwd))
+
+  (method ^:private installShutdownHook ^void [this]
+    (when-not shutdownHookInstalled
+      (try
+        (.addShutdownHook (Runtime/getRuntime)
+                          (Thread. (anon Runnable []
+                                     (method ^:public run ^void [this]
+                                       (try
+                                         (locking restoreEchoLock
+                                           (when restoreEcho (JdkConsoleImpl/echo true)))
+                                         (catch IOException _))))))
+        (catch IllegalStateException _))
+      (set! shutdownHookInstalled true)))
+
+  (method ^:public readPassword ^char/1 [this]
+    (.readPassword this (Locale/getDefault Locale$Category/FORMAT) "" (new Object/1 [])))
+
+  (method ^:public flush ^void [this] (.flush pw))
+
+  (method ^:public charset ^Charset [this] outCharset)
+
+  (field ^:private ^:final ^Charset inCharset)
+
+  (field ^:private ^:final ^Charset outCharset)
+
+  (field ^:private ^:final readLock)
+
+  (field ^:private ^:final writeLock)
+
+  (field ^:private ^:final restoreEchoLock)
+
+  (field ^:private ^:final ^Reader reader)
+
+  (field ^:private ^:final ^Writer out)
+
+  (field ^:private ^:final ^PrintWriter pw)
+
+  (field ^:private ^:final ^Formatter formatter)
+
+  (field ^:private ^char/1 rcb)
+
+  (field ^:private ^boolean restoreEcho)
+
+  (field ^:private ^boolean shutdownHookInstalled)
+
+  (method ^:private readline :throws [IOException] ^char/1 [this ^boolean zeroOut]
+    (let [^:mutable len (.read reader rcb 0 (alength rcb))]
+      (when-not (< len 0)
+        (if (== (aget rcb (unchecked-subtract-int len 1)) \return)
+            (set! len (unchecked-dec-int len))
+            (when (== (aget rcb (unchecked-subtract-int len 1)) \newline)
+              (set! len (unchecked-dec-int len))
+              (when (and (> len 0) (== (aget rcb (unchecked-subtract-int len 1)) \return))
+                (set! len (unchecked-dec-int len)))))
+        (let [b (new char/1 len)]
+          (when (> len 0)
+            (System/arraycopy rcb 0 b 0 len)
+            (when zeroOut
+              (Arrays/fill rcb 0 len \space)
+              (when-instance [^LineReader lr reader] (.zeroOut lr))))
+          b))))
+
+  (method ^:private grow ^char/1 [this]
+    (java-assert (Thread/holdsLock readLock))
+    (let [t (new char/1 (unchecked-multiply-int (alength rcb) 2))]
+      (System/arraycopy rcb 0 t 0 (alength rcb))
+      (set! rcb t)
+      rcb))
+
+  (method ^:private ^:static echo :throws [IOException] ^boolean [^boolean on]
+    (HostFiles/echo0 on))
+
+  (defclass LineReader
+    :extends Reader
+
+    (field ^:private ^:final ^Reader in)
+
+    (field ^:private ^:final ^char/1 cb)
+
+    (field ^:private ^int nChars)
+
+    (field ^:private ^int nextChar)
+
+    (field ^boolean leftoverLF)
+
+    (constructor [this ^Reader in]
+      (set! (.-in this) in)
+      (set! cb (new char/1 1024))
+      (set! nextChar (set! nChars 0))
+      (set! leftoverLF false))
+
+    (method ^:public zeroOut :throws [IOException] ^void [this]
+      (when-instance [^StreamDecoder sd in] (.fillZeroToPosition sd)))
+
+    (method ^:public close ^void [this])
+
+    (method ^:public ready :throws [IOException] ^boolean [this]
+      (.ready in))
+
+    (method ^:public read :throws [IOException] ^int [this ^:mutable ^char/1 cbuf ^int offset
+                                                      ^int length]
+      (let [^:mutable off offset
+            ^:mutable end (unchecked-add-int offset length)]
+        (when (or (or (or (or (< offset 0) (> offset (alength cbuf))) (< length 0)) (< end 0))
+                  (> end (alength cbuf)))
+          (throw (IndexOutOfBoundsException.)))
+        (locking readLock
+          (let [^:mutable eof false
+                ^:mutable ^char c (unchecked-char 0)]
+            (while true
+              (when (>= nextChar nChars)
+                (let [^:mutable ^int n 0]
+                  (loop [] (set! n (.read in cb 0 (alength cb))) (when (== n 0) (recur)))
+                  (if (> n 0)
+                      (do
+                        (set! nChars n)
+                        (set! nextChar 0)
+                        (when (and (and (< n (alength cb))
+                                        (not (== (aget cb (unchecked-subtract-int n 1)) \newline)))
+                                   (not (== (aget cb (unchecked-subtract-int n 1)) \return)))
+                          (set! eof true)))
+                      (do
+                        (when (== (unchecked-subtract-int off offset) 0) (return -1))
+                        (return (unchecked-subtract-int off offset))))))
+              (when (and (and leftoverLF (identical? cbuf rcb)) (== (aget cb nextChar) \newline))
+                (set! nextChar (unchecked-inc-int nextChar)))
+              (set! leftoverLF false)
+              (while (< nextChar nChars)
+                (set! c (aset cbuf off (aget cb nextChar)))
+                (set! off (unchecked-inc-int off))
+                (aset cb
+                      (let [old-1 nextChar] (set! nextChar (unchecked-inc-int nextChar)) old-1)
+                      0)
+                (cond
+                  (== c \newline) (return (unchecked-subtract-int off offset))
+                  (== c \return)
+                    (do
+                      (when (== off end)
+                        (if (identical? cbuf rcb)
+                            (set! cbuf (.grow JdkConsoleImpl/this))
+                            (do (set! leftoverLF true) (return (unchecked-subtract-int off offset)))))
+                      (when (and (== nextChar nChars) (.ready in))
+                        (set! nChars (.read in cb 0 (alength cb)))
+                        (set! nextChar 0))
+                      (when (and (< nextChar nChars) (== (aget cb nextChar) \newline))
+                        (aset cbuf off \newline)
+                        (set! off (unchecked-inc-int off))
+                        (set! nextChar (unchecked-inc-int nextChar)))
+                      (return (unchecked-subtract-int off offset)))
+                  (== off end)
+                    (if (identical? cbuf rcb)
+                        (do (set! cbuf (.grow JdkConsoleImpl/this)) (set! end (alength cbuf)))
+                        (return (unchecked-subtract-int off offset)))))
+              (when eof (return (unchecked-subtract-int off offset)))))))))
+
+  (constructor ^:public [this ^Charset inCharset ^Charset outCharset]
+    (Objects/requireNonNull inCharset)
+    (Objects/requireNonNull outCharset)
+    (set! (.-inCharset this) inCharset)
+    (set! (.-outCharset this) outCharset)
+    (set! readLock (Object.))
+    (set! writeLock (Object.))
+    (set! restoreEchoLock (Object.))
+    (set! out
+          (StreamEncoder/forOutputStreamWriter (FileOutputStream. FileDescriptor/out)
+                                               writeLock
+                                               outCharset))
+    (set! pw (anon PrintWriter [out true] (method ^:public close ^void [this])))
+    (set! formatter (Formatter. out))
+    (set! reader
+          (LineReader. (StreamDecoder/forInputStreamReader
+                         (FileInputStream. FileDescriptor/in)
+                         readLock
+                         inCharset)))
+    (set! rcb (new char/1 1024))))

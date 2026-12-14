@@ -1,0 +1,458 @@
+;; Converted from overlay/jdk/java.base/sun/security/pkcs11/Secmod.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.io File FileNotFoundException IOException)
+        '(java.security GeneralSecurityException
+                        KeyStore$LoadStoreParameter
+                        KeyStore$PasswordProtection
+                        KeyStore$ProtectionParameter
+                        MessageDigest
+                        Provider
+                        ProviderException)
+        '(java.security.cert X509Certificate)
+        '(java.util Arrays Collections HashMap List Map)
+        '(jdk.internal.jrt Dlopen)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE PKCS11 PKCS11Constants PKCS11Exception))
+
+(defclass ^:public ^:final Secmod
+  (field ^:private ^:static ^:final ^boolean DEBUG false)
+
+  (field ^:private ^:static ^:final ^Secmod INSTANCE)
+
+  (static-initializer (PKCS11/loadNative) (set! INSTANCE (Secmod.)))
+
+  (field ^:private ^:static ^:final ^String NSS_LIB_NAME "nss3")
+
+  (field ^:private ^:static ^:final ^String SOFTTOKEN_LIB_NAME "softokn3")
+
+  (field ^:private ^:static ^:final ^String TRUST_LIB_NAME "nssckbi")
+
+  (field ^:private ^:static ^:final ^int NETSCAPE_SLOT_ID 0x1)
+
+  (field ^:private ^:static ^:final ^int PRIVATE_KEY_SLOT_ID 0x2)
+
+  (field ^:private ^:static ^:final ^int FIPS_SLOT_ID 0x3)
+
+  (field ^:private ^long nssHandle)
+
+  (field ^:private ^boolean supported)
+
+  (field ^:private ^{:tag (List Module)} modules)
+
+  (field ^:private ^String configDir)
+
+  (field ^:private ^String nssLibDir)
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static getInstance ^Secmod [] INSTANCE)
+
+  (method ^:private isLoaded ^boolean [this]
+    (when (== nssHandle 0)
+      (set! nssHandle (Secmod/nssGetLibraryHandle (System/mapLibraryName NSS_LIB_NAME)))
+      (when-not (== nssHandle 0) (.fetchVersions this)))
+    (not (== nssHandle 0)))
+
+  (method ^:private fetchVersions ^void [this]
+    (set! supported (Secmod/nssVersionCheck nssHandle "3.7")))
+
+  (method ^:public ^:synchronized isInitialized :throws [IOException] ^boolean [this]
+    (if (not (.isLoaded this))
+        false
+        (do
+          (when-not supported
+            (throw (IOException.
+                     "An incompatible version of NSS is already loaded, 3.7 or later required")))
+          true)))
+
+  (method getConfigDir ^String [this] configDir)
+
+  (method getLibDir ^String [this] nssLibDir)
+
+  (method ^:public initialize :throws [IOException] ^void [this ^String configDir ^String nssLibDir]
+    (.initialize this DbMode/READ_WRITE configDir nssLibDir false))
+
+  (method ^:public initialize :throws [IOException] ^void [this ^DbMode dbMode ^String configDir
+                                                           ^String nssLibDir]
+    (.initialize this dbMode configDir nssLibDir false))
+
+  (method ^:public ^:synchronized initialize :throws [IOException] ^void [this ^DbMode dbMode
+                                                                          ^String configDir
+                                                                          ^String nssLibDir
+                                                                          ^boolean nssOptimizeSpace]
+    (when (.isInitialized this) (throw (IOException. "NSS is already initialized")))
+    (when (nil? dbMode) (throw (NullPointerException.)))
+    (when (and (not (identical? dbMode DbMode/NO_DB)) (nil? configDir))
+      (throw (NullPointerException.)))
+    (let [platformLibName (System/mapLibraryName "nss3")
+          ^:mutable ^String platformPath nil]
+      (if (nil? nssLibDir)
+          (set! platformPath platformLibName)
+          (let [base (File. nssLibDir)]
+            (when-not (.isDirectory base)
+              (throw (IOException. (java-str "nssLibDir must be a directory:" nssLibDir))))
+            (let [platformFile (File. base platformLibName)]
+              (when-not (.isFile platformFile)
+                (throw (FileNotFoundException. (.getPath platformFile))))
+              (set! platformPath (.getPath platformFile)))))
+      (when (some? configDir)
+        (let [^:mutable ^String configDirPath nil
+              sqlPrefix "sql:"]
+          (if (not (.startsWith configDir sqlPrefix))
+              (set! configDirPath configDir)
+              (let [configDirPathSB (StringBuilder. configDir)]
+                (set! configDirPath (.substring configDirPathSB (.length sqlPrefix)))))
+          (let [configBase (File. configDirPath)]
+            (when-not (.isDirectory configBase)
+              (throw (IOException. (java-str "configDir must be a directory: " configDirPath))))
+            (when-not (.startsWith configDir sqlPrefix)
+              (let [secmodFile (File. configBase "secmod.db")]
+                (when-not (.isFile secmodFile)
+                  (throw (FileNotFoundException. (.getPath secmodFile)))))))))
+      (when DEBUG (.println System/out (java-str "lib: " platformPath)))
+      (set! nssHandle (Secmod/nssLoadLibrary platformPath))
+      (when DEBUG (.println System/out (java-str "handle: " nssHandle)))
+      (.fetchVersions this)
+      (when-not supported
+        (throw (IOException. "The specified version of NSS is incompatible, 3.7 or later required")))
+      (when DEBUG (.println System/out (java-str "dir: " configDir)))
+      (let [initok (Secmod/nssInitialize (.-functionName dbMode)
+                                         nssHandle
+                                         configDir
+                                         nssOptimizeSpace)]
+        (when DEBUG (.println System/out (java-str "init: " initok)))
+        (when-not initok (throw (IOException. "NSS initialization failed")))
+        (set! (.-configDir this) configDir)
+        (set! (.-nssLibDir this) nssLibDir))))
+
+  (method ^:public ^:synchronized getModules ^{:tag (List Module)} [this]
+    (try
+      (when-not (.isInitialized this) (throw (IllegalStateException. "NSS not initialized")))
+      (catch IOException e (throw (IllegalStateException. e))))
+    (when (nil? modules)
+      (let [^{:tag (List Module)} modules (cast List (Secmod/nssGetModuleList nssHandle nssLibDir))]
+        (set! (.-modules this) (Collections/unmodifiableList modules))))
+    modules)
+
+  (method ^:private ^:static getDigest ^byte/1 [^X509Certificate cert ^String algorithm]
+    (try
+      (let [md (MessageDigest/getInstance algorithm)] (.digest md (.getEncoded cert)))
+      (catch GeneralSecurityException e (throw (ProviderException. e)))))
+
+  (method isTrusted ^boolean [this ^X509Certificate cert ^TrustType trustType]
+    (let [bytes (Bytes. (Secmod/getDigest cert "SHA-1"))
+          ^:mutable attr (.getModuleTrust this ModuleType/KEYSTORE bytes)]
+      (when (nil? attr)
+        (set! attr (.getModuleTrust this ModuleType/FIPS bytes))
+        (when (nil? attr) (set! attr (.getModuleTrust this ModuleType/TRUSTANCHOR bytes))))
+      (if (nil? attr) false (.isTrusted attr trustType))))
+
+  (method ^:private getModuleTrust ^TrustAttributes [this ^ModuleType type ^Bytes bytes]
+    (let [module (.getModule this type)
+          ^TrustAttributes t (when (some? module) (.getTrust module bytes))]
+      t))
+
+  (defclass ^:public ^:static ^:enum ModuleType
+    (constants CRYPTO KEYSTORE FIPS TRUSTANCHOR EXTERNAL))
+
+  (method ^:public getModule ^Module [this ^ModuleType type]
+    (for-each [^Module module (.getModules this)]
+      (when (identical? (.getType module) type) (return module)))
+    nil)
+
+  (field ^:static ^:final ^String TEMPLATE_EXTERNAL
+    "library = %s\nname = \"%s\"\nslotListIndex = %d\n")
+
+  (field ^:static ^:final ^String TEMPLATE_TRUSTANCHOR
+    "library = %s\nname = \"NSS Trust Anchors\"\nslotListIndex = 0\nenabledMechanisms = { KeyStore }\nnssUseSecmodTrust = true\n")
+
+  (field ^:static ^:final ^String TEMPLATE_CRYPTO
+    "library = %s\nname = \"NSS SoftToken Crypto\"\nslotListIndex = 0\ndisabledMechanisms = { KeyStore }\n")
+
+  (field ^:static ^:final ^String TEMPLATE_KEYSTORE
+    "library = %s\nname = \"NSS SoftToken KeyStore\"\nslotListIndex = 1\nnssUseSecmodTrust = true\n")
+
+  (field ^:static ^:final ^String TEMPLATE_FIPS
+    "library = %s\nname = \"NSS FIPS SoftToken\"\nslotListIndex = 0\nnssUseSecmodTrust = true\n")
+
+  (defclass ^:public ^:static ^:final Module
+    (field ^:final ^String libraryName)
+
+    (field ^:final ^String commonName)
+
+    (field ^:final ^int slot)
+
+    (field ^:final ^ModuleType type)
+
+    (field ^:private ^String config)
+
+    (field ^:private ^SunPKCS11 provider)
+
+    (field ^:private ^{:tag (Map Bytes TrustAttributes)} trust)
+
+    (constructor [this ^String libraryDir ^:mutable ^String libraryName ^String commonName
+                  ^int slotIndex ^int slotId]
+      (let [^:mutable ^ModuleType type nil]
+        (cond
+          (or (nil? libraryName) (== (.length libraryName) 0))
+            (do
+              (set! libraryName (System/mapLibraryName SOFTTOKEN_LIB_NAME))
+              (cond
+                (== slotId NETSCAPE_SLOT_ID) (set! type ModuleType/CRYPTO)
+                (== slotId PRIVATE_KEY_SLOT_ID) (set! type ModuleType/KEYSTORE)
+                (== slotId FIPS_SLOT_ID) (set! type ModuleType/FIPS)
+                :else
+                  (throw (RuntimeException.
+                           (java-str "Unexpected slot ID " slotId " in the NSS Internal Module")))))
+          (or (.endsWith libraryName (System/mapLibraryName TRUST_LIB_NAME))
+              (.equals commonName "Builtin Roots Module"))
+            (set! type ModuleType/TRUSTANCHOR)
+          :else (set! type ModuleType/EXTERNAL))
+        (let [^:mutable libraryFile (File. libraryDir libraryName)]
+          (when-not (.isFile libraryFile)
+            (let [failover (File. libraryDir (java-str "nss/" libraryName))]
+              (when (.isFile failover) (set! libraryFile failover))))
+          (set! (.-libraryName this) (.getPath libraryFile))
+          (set! (.-commonName this) commonName)
+          (set! (.-slot this) slotIndex)
+          (set! (.-type this) type)
+          (.initConfiguration this))))
+
+    (method ^:private initConfiguration ^void [this]
+      (set! config
+            (switch type
+              EXTERNAL
+                (String/format TEMPLATE_EXTERNAL
+                               (new Object/1 [libraryName (java-str commonName " " slot) slot]))
+              CRYPTO (String/format TEMPLATE_CRYPTO (new Object/1 [libraryName]))
+              KEYSTORE (String/format TEMPLATE_KEYSTORE (new Object/1 [libraryName]))
+              FIPS (String/format TEMPLATE_FIPS (new Object/1 [libraryName]))
+              TRUSTANCHOR (String/format TEMPLATE_TRUSTANCHOR (new Object/1 [libraryName]))
+              (throw (MatchException. nil nil)))))
+
+    (method ^:public ^:synchronized ^{Deprecated true} getConfiguration ^String [this]
+      config)
+
+    (method ^:public ^:synchronized ^{Deprecated true} setConfiguration ^void [this ^String config]
+      (when (some? provider) (throw (IllegalStateException. "Provider instance already created")))
+      (set! (.-config this) config))
+
+    (method ^:public getLibraryName ^String [this] libraryName)
+
+    (method ^:public getType ^ModuleType [this] type)
+
+    (method ^:public ^:synchronized ^{Deprecated true} getProvider ^Provider [this]
+      (when (nil? provider) (set! provider (.newProvider this)))
+      provider)
+
+    (method ^:synchronized hasInitializedProvider ^boolean [this]
+      (some? provider))
+
+    (method setProvider ^void [this ^SunPKCS11 p]
+      (when (some? provider) (throw (ProviderException. "Secmod provider already initialized")))
+      (set! provider p))
+
+    (method ^:private newProvider ^SunPKCS11 [this]
+      (try
+        (SunPKCS11. (Config. (java-str "--" config)))
+        (catch Exception e (throw (ProviderException. e)))))
+
+    (method ^:synchronized setTrust ^void [this ^Token token ^X509Certificate cert]
+      (let [bytes (Bytes. (Secmod/getDigest cert "SHA-1"))
+            ^:mutable attr (.getTrust this bytes)]
+        (if (nil? attr)
+            (do
+              (set! attr
+                    (TrustAttributes. token
+                                      cert
+                                      bytes
+                                      PKCS11Constants/CKT_NETSCAPE_TRUSTED_DELEGATOR))
+              (.put trust bytes attr))
+            (when-not (.isTrusted attr TrustType/ALL)
+              (throw (ProviderException. "Cannot change existing trust attributes"))))))
+
+    (method getTrust ^TrustAttributes [this ^Bytes hash]
+      (when (nil? trust)
+        (locking this
+          (let [^:mutable p provider]
+            (when (nil? p) (set! p (.newProvider this)))
+            (try
+              (set! trust (Secmod/getTrust p))
+              (catch PKCS11Exception e (throw (RuntimeException. e)))))))
+      (cast TrustAttributes (.get trust hash)))
+
+    (method ^:public toString ^String [this]
+      (java-str commonName " (" type ", " libraryName ", slot " slot ")")))
+
+  (defclass ^:public ^:static ^:enum TrustType
+    (constants ALL CLIENT_AUTH SERVER_AUTH CODE_SIGNING EMAIL_PROTECTION))
+
+  (defclass ^:public ^:static ^:enum DbMode
+    (constants
+      (READ_WRITE ["NSS_InitReadWrite"])
+      (READ_ONLY ["NSS_Init"])
+      (NO_DB ["NSS_NoDB_Init"]))
+
+    (field ^:final ^String functionName)
+
+    (constructor [this ^String functionName]
+      (set! (.-functionName this) functionName)))
+
+  (defclass ^:public ^:static ^:final KeyStoreLoadParameter
+    :implements [KeyStore$LoadStoreParameter]
+
+    (field ^:final ^TrustType trustType)
+
+    (field ^:final ^KeyStore$ProtectionParameter protection)
+
+    (constructor ^:public [this ^TrustType trustType ^char/1 password]
+      (this. trustType (KeyStore$PasswordProtection. password)))
+
+    (constructor ^:public [this ^TrustType trustType ^KeyStore$ProtectionParameter prot]
+      (when (nil? trustType) (throw (NullPointerException. "trustType must not be null")))
+      (set! (.-trustType this) trustType)
+      (set! (.-protection this) prot))
+
+    (method ^:public getProtectionParameter ^KeyStore$ProtectionParameter [this]
+      protection)
+
+    (method ^:public getTrustType ^TrustType [this] trustType))
+
+  (defclass ^:static TrustAttributes
+    (field ^:final ^long handle)
+
+    (field ^:final ^long clientAuth)
+
+    (field ^:final ^long serverAuth)
+
+    (field ^:final ^long codeSigning)
+
+    (field ^:final ^long emailProtection)
+
+    (field ^:final ^byte/1 shaHash)
+
+    (constructor [this ^Token token ^X509Certificate cert ^Bytes bytes ^long trustValue]
+      (let [^:mutable ^Session session nil]
+        (try
+          (set! session (.getOpSession token))
+          (let [attrs (new CK_ATTRIBUTE/1
+                           [(CK_ATTRIBUTE. PKCS11Constants/CKA_TOKEN true)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_CLASS
+                                           PKCS11Constants/CKO_NETSCAPE_TRUST)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_SERVER_AUTH
+                                           trustValue)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_CODE_SIGNING
+                                           trustValue)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_EMAIL_PROTECTION
+                                           trustValue)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_CLIENT_AUTH
+                                           trustValue)
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_CERT_SHA1_HASH (.-b bytes))
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_CERT_MD5_HASH
+                                           (Secmod/getDigest cert "MD5"))
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_ISSUER
+                                           (.getEncoded (.getIssuerX500Principal cert)))
+                            (CK_ATTRIBUTE. PKCS11Constants/CKA_SERIAL_NUMBER
+                                           (.toByteArray (.getSerialNumber cert)))])]
+            (set! handle (.C_CreateObject (.-p11 token) (.id session) attrs))
+            (set! shaHash (.-b bytes))
+            (set! clientAuth trustValue)
+            (set! serverAuth trustValue)
+            (set! codeSigning trustValue)
+            (set! emailProtection trustValue))
+          (catch PKCS11Exception e (throw (ProviderException. "Could not create trust object" e)))
+          (finally (.releaseSession token session)))))
+
+    (constructor :throws [PKCS11Exception] [this ^Token token ^Session session ^long handle]
+      (set! (.-handle this) handle)
+      (let [^:mutable attrs (new CK_ATTRIBUTE/1
+                                 [(CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_SERVER_AUTH)
+                                  (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_CODE_SIGNING)
+                                  (CK_ATTRIBUTE.
+                                    PKCS11Constants/CKA_NETSCAPE_TRUST_EMAIL_PROTECTION)
+                                  (CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_CERT_SHA1_HASH)])]
+        (.C_GetAttributeValue (.-p11 token) (.id session) handle attrs)
+        (set! serverAuth (.getLong (aget attrs 0)))
+        (set! codeSigning (.getLong (aget attrs 1)))
+        (set! emailProtection (.getLong (aget attrs 2)))
+        (set! shaHash (.getByteArray (aget attrs 3)))
+        (set! attrs
+              (new CK_ATTRIBUTE/1 [(CK_ATTRIBUTE. PKCS11Constants/CKA_NETSCAPE_TRUST_CLIENT_AUTH)]))
+        (let [^:mutable ^long c 0]
+          (try
+            (.C_GetAttributeValue (.-p11 token) (.id session) handle attrs)
+            (set! c (.getLong (aget attrs 0)))
+            (catch PKCS11Exception e (set! c serverAuth)))
+          (set! clientAuth c))))
+
+    (method getHash ^Bytes [this] (Bytes. shaHash))
+
+    (method isTrusted ^boolean [this ^TrustType type]
+      (switch type
+        CLIENT_AUTH (.isTrusted this clientAuth)
+        SERVER_AUTH (.isTrusted this serverAuth)
+        CODE_SIGNING (.isTrusted this codeSigning)
+        EMAIL_PROTECTION (.isTrusted this emailProtection)
+        ALL
+          (and (and (and (.isTrusted this TrustType/CLIENT_AUTH)
+                         (.isTrusted this TrustType/SERVER_AUTH))
+                    (.isTrusted this TrustType/CODE_SIGNING))
+               (.isTrusted this TrustType/EMAIL_PROTECTION))
+        false))
+
+    (method ^:private isTrusted ^boolean [this ^long l]
+      (== l PKCS11Constants/CKT_NETSCAPE_TRUSTED_DELEGATOR)))
+
+  (defclass ^:private ^:static Bytes
+    (field ^:final ^byte/1 b)
+
+    (constructor [this ^byte/1 b] (set! (.-b this) b))
+
+    (method ^:public hashCode ^int [this] (Arrays/hashCode b))
+
+    (method ^:public equals ^boolean [this o]
+      (if (identical? this o)
+          true
+          (if-instance [^Bytes other o] (Arrays/equals (.-b this) (.-b other)) false))))
+
+  (method ^:private ^:static getTrust :throws [PKCS11Exception] ^{:tag (Map Bytes TrustAttributes)} [^SunPKCS11 provider]
+    (let [^{:tag (Map Bytes TrustAttributes)} trustMap (^:diamond HashMap.)
+          token (.getToken provider)
+          ^:mutable ^Session session nil
+          ^:mutable exceptionOccurred true]
+      (try
+        (set! session (.getOpSession token))
+        (let [^int MAX_NUM 8192
+              attrs (new CK_ATTRIBUTE/1
+                         [(CK_ATTRIBUTE. PKCS11Constants/CKA_CLASS
+                                         PKCS11Constants/CKO_NETSCAPE_TRUST)])]
+          (.C_FindObjectsInit (.-p11 token) (.id session) attrs)
+          (let [handles (.C_FindObjects (.-p11 token) (.id session) MAX_NUM)]
+            (.C_FindObjectsFinal (.-p11 token) (.id session))
+            (when DEBUG (.println System/out (java-str "handles: " (alength handles))))
+            (for-each [^long handle handles]
+              (try
+                (let [trust (TrustAttributes. token session handle)]
+                  (.put trustMap (.getHash trust) trust))
+                (catch PKCS11Exception e)))
+            (set! exceptionOccurred false)))
+        (finally
+          (if exceptionOccurred (.killSession token session) (.releaseSession token session))))
+      trustMap))
+
+  (method ^:private ^:static nssGetLibraryHandle ^long [^String libraryName]
+    0)
+
+  (method ^:private ^:static nssLoadLibrary :throws [IOException] ^long [^String name]
+    (throw (IOException. (Dlopen/error name))))
+
+  (method ^:private ^:static nssVersionCheck ^boolean [^long handle ^String minVersion]
+    false)
+
+  (method ^:private ^:static nssInitialize ^boolean [^String functionName ^long handle
+                                                     ^String configDir ^boolean nssOptimizeSpace]
+    false)
+
+  (method ^:private ^:static nssGetModuleList [^long handle ^String libDir]
+    nil))

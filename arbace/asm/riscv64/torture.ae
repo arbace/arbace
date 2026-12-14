@@ -1,0 +1,226 @@
+(ns arbace.asm.riscv64.torture
+  "RV7's torture packs, the AOT path (doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the torture packs\"): gcc's torture programs
+  and musl 1.2.6, compiled by hand to riscv64 assembly by clang 23 and riscv-none-elf-gcc 16.2 (bin/rv64i-torture make, the
+  oracle tier's), assembled and linked into static executables by Arbace's own tools, no assembler or linker of the host.
+  `bin/rv64i-torture check` drives this namespace through the job files it writes; the commands:
+    assemble JOBS  JOBS = {:out DIR :mattr [\"+m\" ...] :files [[ID PATH] ...]}: each file assembled by
+                   arbace.asm.riscv64.obj (llvm-mc's options :mattr), the object DIR/ID.o; one row a file on stdout,
+                   [ID :ok BYTES] or [ID :fail CLASS REASON]
+    link JOBS      JOBS = {:out DIR :crt PATH :libs [PATH ...] :no-relax BOOL :programs [[ID [PATH ...]] ...]}: each program's
+                   objects and the members of the libc objects it needs (ld's archive rule: an object is taken when it defines
+                   a symbol still undefined, until none is), linked by arbace.asm.riscv64.link into DIR/ID.elf; one row
+                   a program on stdout, [ID :linked BYTES SHA-256 OBJECTS] or [ID :fail CLASS REASON]
+  A failure's CLASS is derived from the diagnostic by `classify` (the classes of test/asm/rv64i/torture-divergences.edn)."
+  (:require [arbace.asm.riscv64.obj :as obj]
+            [arbace.asm.riscv64.link :as lnk]
+            [arbace.asm.elf :as elf]
+            [arbace.repr.asm :as asm]
+            [arbace.asm.obj :as o]
+            [arbace.string :as str])
+  (:import (java.io File)
+           (java.nio.file Files)
+           (java.security MessageDigest)))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-bytes ^bytes [^String p] (Files/readAllBytes (.toPath (File. p))))
+(defn- spit-bytes [^String p ^bytes bs]
+  (let [f (File. p)] (.mkdirs (.getParentFile f)) (Files/write (.toPath f) bs ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+(defn- sha256 ^String [^bytes bs]
+  (let [d (.digest (MessageDigest/getInstance "SHA-256") bs)] (apply str (map #(format "%02x" (bit-and (long %) 255)) d))))
+(defn- first-line [s] (let [s (str s)] (first (str/split-lines s))))
+
+(declare classify-undefined-names)
+(defn- classify-undefined
+  "The class of an `undefined symbol: A, B ...` failure by the names (the first six are in the text): a compiler builtin left as a
+  call, the `link_error` family (a call only an optimizing build removes), a libgcc routine compiler-rt does not hold, else a
+  function the test does not define."
+  [^String m]
+  (let [names (map str/trim (str/split (second (re-find #"undefined symbol: ([^(]*)" m)) #","))]
+    (cond (some #(str/starts-with? % "__builtin_") names) :undefined-builtin
+          (some #(re-matches #"link_error|bad\d+|abort_link|not_reached" %) names) :undefined-link-error
+          (some #(re-matches #"__clrsb[sd]i2|__[a-z]+[sd]i2" %) names) :undefined-libgcc
+          :else :undefined-support)))
+
+(defn classify-undefined-names [missing] (classify-undefined (str "undefined symbol: " (str/join ", " (take 6 missing)))))
+
+(defn classify
+  "The class (a keyword) of a failure's text: the reason by which the divergence file groups it. :asm-* an assembler gap or
+  refusal of a construct the compiler wrote, :link-* the linker's, :undefined the symbols no object defines."
+  [^String msg]
+  (let [m (str msg)]
+    (cond
+      (re-find #"\.addrsig" m) :asm-directive-addrsig
+      (re-find #"unsupported :directive" m) (keyword (str "asm-directive" (some->> (re-find #"\"(\.[a-z_0-9]+)" m) second (str "-"))))
+      (re-find #"unrecognized instruction mnemonic" m) :asm-mnemonic
+      (re-find #"instruction requires the following" m) :asm-feature
+      (re-find #"unsupported :section" m) :asm-section
+      (re-find #"unsupported" m) :asm-unsupported
+      (re-find #"undefined symbol" m) (classify-undefined m)
+      (re-find #"relocation .* out of range|out of range" m) :link-range
+      (re-find #"error" m) :asm-error
+      :else :other)))
+
+(defn- diag [^String path r]
+  (cond (:errors r) (let [ls (try (o/diagnostics (asm/latin1 path) r path) (catch Throwable _ nil))]
+                      (or (first-line (first (filter #(re-find #"error:" (str %)) ls))) (first-line (:error r)) "error"))
+        (:unsupported r) (str "unsupported " (pr-str (:unsupported r)) " " (pr-str (:what r)))
+        :else (pr-str r)))
+
+(defn- assemble-one [^String id ^String path ^String out opts]
+  (try
+    (let [r (obj/assemble-file path opts)]
+      (if-let [bs (:bytes r)]
+        (do (spit-bytes (str out "/" id ".o") bs) [id :ok (alength ^bytes bs)])
+        (let [m (diag path r)] [id :fail (classify m) m])))
+    (catch Throwable e
+      (let [m (str "exception " (.getName (class e)) ": " (first-line (.getMessage e)))] [id :fail :asm-exception m]))))
+
+(defn- in-batches [n f xs]
+  (mapcat (fn [b] (doall (map deref (doall (map #(future (f %)) b))))) (partition-all n xs)))
+
+(defn assemble-command [{:keys [out files mattr jobs]}]
+  (let [opts {:mattr (vec (or mattr []))}]
+    (doseq [row (in-batches (or jobs 4) (fn [[id p]] (assemble-one id p out opts)) files)]
+      (prn row))))
+
+;; ------------------------------------------------------------------------------------------------------------------
+;; the libc as objects (an archive's index without the archive)
+
+(defn- object-symbols
+  "[defined undefined] name sets of an object: global and weak definitions (a common symbol too), and the undefined names of
+  non-weak references."
+  [o]
+  (let [ss (remove #(or (= "" (:name %)) (= 0 (long (:bind %)))) (:symbols o))
+        def? (fn [s] (not= 0 (long (:shndx s))))]
+    [(set (map :name (filter def? ss)))
+     (set (map :name (filter #(and (not (def? %)) (not= 2 (long (:bind %)))) ss)))]))
+
+(defn- load-lib [^String p]
+  (let [bs (slurp-bytes p) o (elf/read-object bs) [d u] (object-symbols o)]
+    {:path p :bytes bs :defs d :undefs u}))
+
+(defn closure
+  "The libc objects (indexes into `libs`) a program with the objects `start` needs, in the order found: ld's archive rule."
+  [libs index start]
+  (loop [need (into [] (mapcat (fn [x] (:undefs x))) start)
+         have (set (mapcat :defs start))
+         taken [] seen #{}]
+    (if (empty? need)
+      taken
+      (let [[s & more] need]
+        (cond (have s) (recur more have taken seen)
+              :else (if-let [i (get index s)]
+                      (if (seen i)
+                        (recur more have taken seen)
+                        (let [l (nth libs i)]
+                          (recur (into (vec more) (:undefs l)) (into have (:defs l)) (conj taken i) (conj seen i))))
+                      (recur more (conj have s) taken seen)))))))
+
+(defn- unresolved [libs index start taken]
+  (let [defs (into (set (mapcat :defs start)) (mapcat #(:defs (nth libs %)) taken))
+        refs (into (set (mapcat :undefs start)) (mapcat #(:undefs (nth libs %)) taken))]
+    (vec (sort (remove defs refs)))))
+
+(defn link-command [{:keys [out crt libs programs no-relax]}]
+  (let [crt-o (load-lib crt)
+        libs (mapv load-lib libs)
+        index (into {} (for [[i l] (map-indexed vector libs) s (:defs l)] [s i]))]
+    (doseq [[id paths] programs]
+      (try
+        (when-let [m (first (remove #(.exists (File. ^String %)) paths))]
+          (throw (ex-info (str "unit did not assemble: " m) {:torture/class :asm-failed})))
+        (let [objs (mapv load-lib paths)
+              start (into [crt-o] objs)
+              taken (closure libs index start)
+              missing (unresolved libs index start taken)]
+          (if (seq missing)
+            (prn [id :fail (classify-undefined-names missing) (str "undefined symbol: " (str/join ", " (take 6 missing)) (when (> (count missing) 6) (str " (" (count missing) " in all)")))])
+            (let [inputs (into (mapv (fn [x] [(:path x) (:bytes x)]) start) (map (fn [i] (let [l (nth libs i)] [(:path l) (:bytes l)])) taken))
+                  r (lnk/link inputs (cond-> {} no-relax (assoc :no-relax true)))]
+              (if-let [bs (:bytes r)]
+                (do (spit-bytes (str out "/" id ".elf") bs)
+                    (prn [id :linked (alength ^bytes bs) (sha256 bs) (count inputs)]))
+                (let [m (or (some-> (:error r) first-line) (str "unsupported " (pr-str (:unsupported r)) " " (pr-str (:what r))))]
+                  (prn [id :fail (classify (or (:error r) m)) m]))))))
+        (catch Throwable e
+          (if-let [c (:torture/class (ex-data e))]
+            (prn [id :fail c (first-line (.getMessage e))])
+            (prn [id :fail :link-exception (str "exception " (.getName (class e)) ": " (first-line (.getMessage e)))])))))))
+
+
+;; ------------------------------------------------------------------------------------------------------------------
+;; the judge: the run's rows against the classes and the record
+
+(defn- read-rows [^String path] (read-string (str "[" (slurp path) "]")))
+
+(defn- unit-row? [[id]] (or (str/starts-with? id "unit:") (boolean (re-find #"^[a-z0-9]+-(musl|rtlib)/" id))))
+(defn- pass? [[_ r]] (contains? #{:ok :linked} r))
+
+(defn judge
+  "The run's rows `rows` judged: every failure in a class of `classes` ({:id :status :why} maps), and, when `record` is a map
+  ({:programs [...] :units {PACK {:ok N :fail [...]}}}), every row of the run equal to the record's. {:text lines :bad [...]
+  problems] :record the run's own record}."
+  [rows classes record whole?]
+  (let [ids (set (map :id classes))
+        rows (map (fn [[id r c m :as row]] (if (and (= r :fail) (= c :undefined)) [id r (classify m) m] row)) rows)
+        [units progs] ((juxt filter remove) unit-row? rows)
+        unclassed (remove (fn [[_ r c]] (or (not= r :fail) (ids c))) rows)
+        pack-of (fn [[id]] (let [id (str/replace id #"^unit:" "")] (first (str/split id #"/"))))
+        mine {:programs (vec (sort-by first (map (fn [[id r a b c d]] (if (= r :linked) [id :pass a b c] [id :fail a b])) progs)))
+              :units (into (sorted-map) (for [[pk us] (group-by pack-of units)]
+                                          [pk {:ok (count (filter pass? us))
+                                               :fail (vec (sort-by first (map (fn [[id _ c m]] [id c m]) (remove pass? us))))}]))}
+        bad (atom [])
+        _ (doseq [[id _ c] unclassed] (swap! bad conj (str "unclassed failure: " id " " c)))
+        _ (when record
+            (let [rp (into {} (map (fn [[id & more]] [id more]) (:programs record)))]
+              (doseq [[id & more] (:programs mine)]
+                (when-not (= (vec more) (vec (get rp id))) (swap! bad conj (str "differs from the record: " id " " (pr-str more) " against " (pr-str (get rp id))))))
+              (when whole?
+                (let [mine-ids (set (map first (:programs mine)))]
+                  (doseq [id (remove mine-ids (keys rp))] (swap! bad conj (str "recorded but not run: " id)))))
+              (doseq [[pk {:keys [ok fail]}] (:units mine)]
+                (let [rec (get (:units record) pk)]
+                  (when (and whole? (not= (:ok rec) ok)) (swap! bad conj (str "unit count differs from the record: " pk " " ok " against " (:ok rec))))
+                  (when (and whole? (not= (vec (:fail rec)) (vec fail))) (swap! bad conj (str "unit failures differ from the record: " pk)))))))
+        by (fn [xs] (sort-by (comp str key) (frequencies xs)))
+        lines (concat
+                [(str "programs: " (count (filter #(= :pass (second %)) (:programs mine))) " linked, " (count (filter #(= :fail (second %)) (:programs mine))) " failed, of " (count (:programs mine)))]
+                (for [[pk ps] (sort-by key (group-by #(first (str/split (first %) #"/")) (:programs mine)))]
+                  (str "  " pk ": " (count (filter #(= :pass (second %)) ps)) " of " (count ps) " linked"
+                       (let [fs (frequencies (map #(nth % 2) (filter #(= :fail (second %)) ps)))] (when (seq fs) (str "; failed by class " (pr-str (into (sorted-map) fs)))))))
+                [(str "units: " (reduce + (map :ok (vals (:units mine)))) " assembled, " (reduce + (map (comp count :fail) (vals (:units mine)))) " failed")]
+                (for [[pk {:keys [ok fail]}] (:units mine)]
+                  (str "  " pk ": " ok " assembled, " (count fail)
+                       (let [fs (frequencies (map second fail))] (when (seq fs) (str " failed by class " (pr-str (into (sorted-map) fs)))))))
+                @bad)]
+    {:text lines :bad @bad :record mine}))
+
+(defn judge-command [rows-file classes-file record-file mode]
+  (let [rows (read-rows rows-file)
+        classes (read-string (slurp classes-file))
+        record (when (and (not= mode "record") (.exists (File. ^String record-file))) (read-string (slurp record-file)))
+        r (judge rows classes record (= mode "whole"))]
+    (doseq [l (:text r)] (println l))
+    (when (= mode "record")
+      (when (seq (:bad r)) (println "not recorded: the run has failures out of every class") (System/exit 1))
+      (spit record-file (str ";; RV7's torture packs, the AOT path (bin/rv64i-torture check --record; doc/asm/RISCV64-SURVEY.md, \"As built: RV7, the torture packs\"):\n"
+                             ";; :programs [ID :pass BYTES SHA-256 OBJECTS] (the static ELF Arbace's linker wrote) or [ID :fail CLASS REASON], :units by pack\n"
+                             ";; {:ok N :fail [[ID CLASS REASON]...]}. Read with the Clojure reader.\n"
+                             (let [{:keys [programs units]} (:record r)]
+                               (str "{:programs [\n" (str/join "\n" (map #(str " " (pr-str %)) programs)) "]\n :units {\n"
+                                    (str/join "\n" (for [[pk {:keys [ok fail]}] units]
+                                                     (str "  " (pr-str pk) " {:ok " ok " :fail [" (str/join "\n   " (map pr-str fail)) "]}")))
+                                    "}}\n")))))
+    (when (seq (:bad r)) (System/exit 1))))
+
+(defn -main [verb jobs-file & args]
+  (case verb
+    "judge" (let [[classes record mode] args] (judge-command jobs-file classes record mode))
+    (let [jobs (read-string (slurp jobs-file))]
+      (case verb
+        "assemble" (assemble-command jobs)
+        "link" (link-command jobs))))
+  (flush)
+  (shutdown-agents))

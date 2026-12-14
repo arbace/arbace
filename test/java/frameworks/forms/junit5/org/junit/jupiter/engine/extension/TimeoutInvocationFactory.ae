@@ -1,0 +1,111 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/extension/TimeoutInvocationFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.extension)
+
+(import '(java.util.concurrent Executors ScheduledExecutorService ThreadFactory TimeUnit)
+        '(java.util.function Supplier)
+        '(org.junit.jupiter.api Timeout$ThreadMode)
+        '(org.junit.jupiter.api.extension ExtensionContext$Store
+                                          ExtensionContext$Store$CloseableResource
+                                          InvocationInterceptor$Invocation)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.util Preconditions))
+
+(defclass TimeoutInvocationFactory
+  (field ^:private ^:final ^ExtensionContext$Store store)
+
+  (constructor [this ^ExtensionContext$Store store]
+    (set! (.-store this)
+          (cast ExtensionContext$Store (Preconditions/notNull store "store must not be null"))))
+
+  (method create :type-params [T] ^{:tag (InvocationInterceptor$Invocation T)} [this
+                                                                                ^Timeout$ThreadMode threadMode
+                                                                                ^{:tag (TimeoutInvocationParameters T)} timeoutInvocationParameters]
+    (Preconditions/notNull threadMode "thread mode must not be null")
+    (Preconditions/condition (not (identical? threadMode Timeout$ThreadMode/INFERRED))
+                             "thread mode must not be INFERRED")
+    (Preconditions/notNull timeoutInvocationParameters
+                           "timeout invocation parameters must not be null")
+    (if (identical? threadMode Timeout$ThreadMode/SEPARATE_THREAD)
+        (^:diamond SeparateThreadTimeoutInvocation.
+          (.getInvocation timeoutInvocationParameters)
+          (.getTimeoutDuration timeoutInvocationParameters)
+          (.getDescriptionSupplier timeoutInvocationParameters)
+          (.getPreInterruptCallback timeoutInvocationParameters))
+        (^:diamond SameThreadTimeoutInvocation. (.getInvocation timeoutInvocationParameters)
+                                                (.getTimeoutDuration timeoutInvocationParameters)
+                                                (.getThreadExecutorForSameThreadInvocation this)
+                                                (.getDescriptionSupplier
+                                                  timeoutInvocationParameters)
+                                                (.getPreInterruptCallback
+                                                  timeoutInvocationParameters))))
+
+  (method ^:private getThreadExecutorForSameThreadInvocation ^ScheduledExecutorService [this]
+    (.get (cast SingleThreadExecutorResource
+                (.getOrComputeIfAbsent store SingleThreadExecutorResource))))
+
+  (defclass ^:private ^:abstract ^:static ExecutorResource
+    :implements [ExtensionContext$Store$CloseableResource AutoCloseable]
+
+    (field ^:protected ^:final ^ScheduledExecutorService executor)
+
+    (constructor [this ^ScheduledExecutorService executor]
+      (set! (.-executor this) executor))
+
+    (method get ^ScheduledExecutorService [this] executor)
+
+    (method ^:public close :throws [Exception] ^void [this]
+      (.shutdown executor)
+      (let [terminated (.awaitTermination executor 5 TimeUnit/SECONDS)]
+        (when-not terminated
+          (.shutdownNow executor)
+          (throw (JUnitException. "Scheduled executor could not be stopped in an orderly manner"))))))
+
+  (defclass ^:static SingleThreadExecutorResource
+    :extends ExecutorResource
+
+    (constructor [this]
+      (super. (Executors/newSingleThreadScheduledExecutor
+                (lambda ThreadFactory ^Thread [^Runnable runnable]
+                  (let [thread (Thread. runnable "junit-jupiter-timeout-watcher")]
+                    (.setPriority thread Thread/MAX_PRIORITY)
+                    thread))))))
+
+  (defclass ^:static TimeoutInvocationParameters
+    :type-params [T]
+
+    (field ^:private ^:final ^{:tag (InvocationInterceptor$Invocation T)} invocation)
+
+    (field ^:private ^:final ^TimeoutDuration timeout)
+
+    (field ^:private ^:final ^{:tag (Supplier String)} descriptionSupplier)
+
+    (field ^:private ^:final ^PreInterruptCallbackInvocation preInterruptCallback)
+
+    (constructor [this ^{:tag (InvocationInterceptor$Invocation T)} invocation
+                  ^TimeoutDuration timeout ^{:tag (Supplier String)} descriptionSupplier
+                  ^PreInterruptCallbackInvocation preInterruptCallback]
+      (set! (.-invocation this)
+            (cast InvocationInterceptor$Invocation
+                  (Preconditions/notNull invocation "invocation must not be null")))
+      (set! (.-timeout this)
+            (cast TimeoutDuration (Preconditions/notNull timeout "timeout must not be null")))
+      (set! (.-descriptionSupplier this)
+            (cast Supplier
+                  (Preconditions/notNull descriptionSupplier
+                                         "description supplier must not be null")))
+      (set! (.-preInterruptCallback this)
+            (cast PreInterruptCallbackInvocation
+                  (Preconditions/notNull preInterruptCallback
+                                         "preInterruptCallback must not be null"))))
+
+    (method ^:public getInvocation ^{:tag (InvocationInterceptor$Invocation T)} [this]
+      invocation)
+
+    (method ^:public getTimeoutDuration ^TimeoutDuration [this] timeout)
+
+    (method ^:public getDescriptionSupplier ^{:tag (Supplier String)} [this]
+      descriptionSupplier)
+
+    (method ^:public getPreInterruptCallback ^PreInterruptCallbackInvocation [this]
+      preInterruptCallback)))

@@ -1,0 +1,310 @@
+(in-ns 'go.arbace.rv64i) (go/file "decode.go" :imports [
+
+
+    ^{:line 4} [fmt "fmt"]
+    ^{:line 5} [strconv "strconv"]
+    ^{:line 6} [strings "strings"]])
+
+
+;; The decoder (RV7): dectab.go's rows (arbace.asm.riscv64.dgen from asm/riscv64/table.edn) parsed at init. A word of 16 bits
+;; (its low two bits not 11) is matched against the compressed rows, one of 32 bits against the others, each size's rows
+;; most specific first (the fixed bits' count, LLVM's DecoderEmitter order, as RV4's decoder tries them); the first row whose
+;; fixed bits match decodes its operands, and a failed operand decoder makes the word undefined, as LLVM's decoder ends its
+;; table there (RV4's rule). A compressed row's operands are its expansion's: the word decodes to its 32-bit instruction.
+
+
+(go/const "The slots a field fills.\n"
+  ^{:line 17} [^{:val 0} slotRd iota]
+  ^{:line 18} [^{:val 1} slotRs1]
+  ^{:line 19} [^{:val 2} slotRs2]
+  ^{:line 20} [^{:val 3} slotRs3]
+  ^{:line 21} [^{:val 4} slotImm]
+  ^{:line 22} [^{:val 5} slotImm2]
+  ^{:line 23} [^{:val 6} slotRm]
+  ^{:line 24} [^{:val 7} slotPred]
+  ^{:line 25} [^{:val 8} slotSucc])
+
+
+(go/var slotNames (lit (map string int) ["rd" slotRd] ["rs1" slotRs1] ["rs2" slotRs2] ["rs3" slotRs3] ["imm" slotImm] ["imm2" slotImm2] ["rm" slotRm] ["pred" slotPred] ["succ" slotSucc]))
+
+
+(go/const "The operand decoders (RISCVDisassembler.cpp's by name, the kinds dgen writes).\n"
+  ^{:line 32} [^{:val 0} kConst iota] ; a constant (the field's value)
+  ^{:line 33} [^{:val 1} kX] ; DecodeGPRRegisterClass
+  ^{:line 34} [^{:val 2} kXNZ] ; DecodeGPRNoX0RegisterClass: x0 fails
+  ^{:line 35} [^{:val 3} kXN2] ; DecodeGPRNoX2RegisterClass: x2 fails
+  ^{:line 36} [^{:val 4} kXC] ; x8 + the field (GPRC)
+  ^{:line 37} [^{:val 5} kF] ; f0-f31
+  ^{:line 38} [^{:val 6} kFC] ; f8 + the field (FPR64C)
+  ^{:line 39} [^{:val 7} kU] ; decodeUImmOperand<N> (and decodeUImmLog2XLenOperand on RV64)
+  ^{:line 40} [^{:val 8} kUNZ] ; decodeUImmNonZeroOperand<N>: 0 fails
+  ^{:line 41} [^{:val 9} kS] ; decodeSImmOperand<N>: sign-extended from N bits
+  ^{:line 42} [^{:val 10} kSNZ] ; decodeSImmNonZeroOperand<N>: 0 fails
+  ^{:line 43} [^{:val 11} kSL] ; decodeSImmOperandAndLslN<N, S>: shifted left S, sign-extended from N bits
+  ^{:line 44} [^{:val 12} kCLUI] ; decodeCLUIImmOperand: 0 fails; sign-extended from 6 bits, the low 20 kept
+  ^{:line 45} [^{:val 13} kFRM]) ; decodeFRMArg: 5 and 6 fail
+
+
+(go/var kindNames (lit (map string int) ["x" kX] ["xnz" kXNZ] ["xn2" kXN2] ["xc" kXC] ["f" kF] ["fc" kFC] ["u" kU] ["unz" kUNZ] ["s" kS] ["snz" kSNZ] ["sl" kSL] ["clui" kCLUI] ["frm" kFRM]))
+
+
+(go/type run "run is a part of a field: W bits of the word from bit ILO, placed at the field's bit FLO.\n" (struct ^uint8 flo ^uint8 ilo ^uint8 w))
+
+
+(go/type field "field is one operand of a row: the slot it fills, its decoder (N and S its parameters), its runs or its constant.\n" (struct
+    ^{:line 55 :tag int} slot ^int kind
+    ^{:line 56 :tag int} n ^int s
+    ^{:line 57 :tag (slice run)} runs
+    ^{:line 58 :tag int64} c))
+
+
+
+(go/type decRow "decRow is one record of the table.\n" (struct
+    ^{:line 63 :tag string} name
+    ^{:line 64 :tag int} size
+    ^{:line 65 :tag uint32} mask ^uint32 val
+    ^{:line 66 :tag Op} op
+    ^{:line 67 :tag bool} aq ^bool rl
+    ^{:line 68 :tag (slice field)} fields
+    ^{:line 69 :tag uint16} rec))
+
+
+
+
+(go/type recInfo "recInfo is a record as the coverage and the forms see it: its name, mnemonic, size, its operands in its assembly\nstring's order (formOp) and its constant slots.\n" (struct
+    ^{:line 75 :tag string} name ^string mnemonic
+    ^{:line 76 :tag int} size
+    ^{:line 77 :tag (* decRow)} row
+    ^{:line 78 :tag (slice formOp)} ops
+    ^{:line 79 :tag (slice field)} consts))
+
+
+
+(go/type formOp "formOp is a form operand: its kind (x, f, i, r, rl, e, c, m) and the slots it fills (a memory operand: base and disp).\n" (struct
+    ^{:line 84 :tag string} kind
+    ^{:line 85 :tag (slice int)} slots
+    ^{:line 86 :tag int} base
+    ^{:line 87 :tag int} disp))
+
+
+(go/var
+  ^{:line 91} [(values ^{:tag (slice (* decRow))} rows16 ^{:tag (slice (* decRow))} rows32)]
+
+
+  ^{:line 94} [^{:tag (array 128 (slice (* decRow))) :doc "buckets: the rows a word may match, by its major opcode (a 32-bit word's low seven bits; a 16-bit word's quadrant and\nfunct3)\n"} bucket32]
+  ^{:line 95} [^{:tag (array 32 (slice (* decRow)))} bucket16]
+  ^{:line 96} [recs (lit (slice (* recInfo)) (lit _ :name "none" :mnemonic "none"))]
+  ^{:line 97} [recByName (lit (map string uint16))]
+
+  ^{:line 99} [^{:doc "formsByMnemonic: the records of a mnemonic (c.nop names two)\n"} formsByMnemonic (lit (map string (slice uint16)))])
+
+
+^{:go/end 173} (go/func init []
+  (range [i n opNames]
+    (aset opByName n (conv Op i)))
+
+  (range [_ l (strings/Split decRows "\n")]
+    (let [t (strings/Fields l)]
+      (when (< (len t) 7)
+        (panic (+ "rv64i: dectab row: " l)))
+
+      (let [r (addr (lit decRow :name (aget t 0)))]
+        (set! (values (.-size r) _) (strconv/Atoi (aget t 1)))
+        (let [(values m _) (strconv/ParseUint (aget t 2) 16 32)
+            (values v _) (strconv/ParseUint (aget t 3) 16 32)]
+          (set! (values (.-mask r) (.-val r)) (values (conv uint32 m) (conv uint32 v)))
+          (let [(values op ok) (aget opByName (aget t 4))]
+            (when (not ok)
+              (panic (+ "rv64i: dectab: no operation " (aget t 4))))
+
+            (set! (values (.-op r) (.-aq r) (.-rl r)) (values op (== (aget t 5) "1") (== (aget t 6) "1")))
+            (range [_ f (subslice t 7)]
+              (set! (.-fields r) (append (.-fields r) (parseField f))))
+
+            (let [ri (addr (lit recInfo :name (.-name r) :size (.-size r) :row r))]
+              (set! (.-rec r) (conv uint16 (len recs)))
+              (set! recs (append recs ri))
+              (aset recByName (.-name r) (.-rec r))
+              (if (== (.-size r) 2)
+                (set! rows16 (append rows16 r))
+
+                (set! rows32 (append rows32 r)))))))))
+
+
+  (range [k bucket32]
+    (range [_ r rows32]
+      (when (== (bit-and (conv uint32 k) (.-mask r) 127) (bit-and (.-val r) 127))
+        (aset bucket32 k (append (aget bucket32 k) r)))))
+
+
+
+  (range [k bucket16]
+    (let [w (bit-or (conv uint32 (bit-and k 3)) (<< (conv uint32 (>> k 2)) 13))]
+      (range [_ r rows16]
+        (when (== (bit-and w (.-mask r) 0xe003) (bit-and (.-val r) 0xe003))
+          (aset bucket16 k (append (aget bucket16 k) r))))))
+
+
+
+  (range [_ l (strings/Split formRecs "\n")]
+    (let [t (strings/Fields l)
+        ^{:line 151} ri (aget recs (aget recByName (aget t 1)))]
+      (set! (.-mnemonic ri) (aget t 0))
+      (aset formsByMnemonic (aget t 0) (append (aget formsByMnemonic (aget t 0)) (aget recByName (aget t 1))))
+      (range [_ o (subslice t 2)]
+        (when (strings/Contains o "=")
+          (set! (.-consts ri) (append (.-consts ri) (parseField o)))
+          (continue))
+
+        (let [p (strings/Split o ":")
+            ^{:line 160} fo (lit formOp :kind (aget p 0) :base -1 :disp -1)]
+          (if (== (aget p 0) "m")
+            (set! (values (.-base fo) (.-disp fo)) (values (slotOf (aget p 1)) (slotOf (aget p 2))))
+
+            (range [_ s (strings/Split (aget p 1) "+")]
+              (when (!= s "-")
+                (set! (.-slots fo) (append (.-slots fo) (aget slotNames s))))))
+
+
+
+          (set! (.-ops ri) (append (.-ops ri) fo)))))))
+
+
+
+
+^{:go/end 180} (go/func slotOf ^int [^string s]
+  (when (== s "-")
+    (return -1))
+
+  (aget slotNames s))
+
+
+
+^{:go/end 204} (go/func parseField "parseField reads SLOT=KIND/PARAM/RUNS or SLOT=#V.\n" ^field [^string s]
+  (let [(values sl v _) (strings/Cut s "=")
+      ^{:line 185} f (lit field :slot (aget slotNames sl))]
+    (when (strings/HasPrefix v "#")
+      (set! (.-kind f) kConst)
+      (set! (values (.-c f) _) (strconv/ParseInt (subslice v 1) 10 64))
+      (return f))
+
+    (let [p (strings/Split v "/")]
+      (set! (.-kind f) (aget kindNames (aget p 0)))
+      (let [(values ns ss _) (strings/Cut (aget p 1) ".")]
+        (set! (values (.-n f) _) (strconv/Atoi ns))
+        (set! (values (.-s f) _) (strconv/Atoi ss))
+        (range [_ rr (strings/Split (aget p 2) ",")]
+          (let [q (strings/Split rr ".")
+              (values a _) (strconv/Atoi (aget q 0))
+              (values b _) (strconv/Atoi (aget q 1))
+              (values c _) (strconv/Atoi (aget q 2))]
+            (set! (.-runs f) (append (.-runs f) (lit run (conv uint8 a) (conv uint8 b) (conv uint8 c))))))
+
+        ^{:line 203} f))))
+
+
+^{:go/breaks [[4 210]] :go/end 211} (go/func recName ^string [^uint16 r]
+  (when (< (conv int r) (len recs))
+    (return (.-name (aget recs r))))
+
+  "?")
+
+
+^{:go/breaks [[4 217]] :go/end 218} (go/func recMnemonic ^string [^uint16 r]
+  (when (< (conv int r) (len recs))
+    (return (.-mnemonic (aget recs r))))
+
+  "?")
+
+
+^{:go/end 222} (go/func sext ^int64 [^uint64 v ^int n]
+  (>> (conv int64 (<< v (- 64 n))) (- 64 n)))
+
+
+
+^{:go/end 254} (go/method value "value decodes field f of word w: the slot's value, false when the decoder fails.\n" [^{:tag (* field)} f ^uint32 w] :results [int64 bool]
+  (when (== (.-kind f) kConst)
+    (return (.-c f) true))
+
+  (let [^uint64 v (zero uint64)]
+    (range [_ r (.-runs f)]
+      (set! v bit-or (<< (conv uint64 (bit-and (>> w (.-ilo r)) (- ^uint32 (<< 1 (.-w r)) 1))) (.-flo r))))
+
+    (switch (.-kind f)
+      (case [kX kF kU]
+        (return (conv int64 v) true))
+      (case [kXNZ kUNZ]
+        (return (conv int64 v) (!= v 0)))
+      (case [kXN2]
+        (return (conv int64 v) (!= v 2)))
+      (case [kXC kFC]
+        (return (conv int64 (+ v 8)) true))
+      (case [kS]
+        (return (sext v (.-n f)) true))
+      (case [kSNZ]
+        (return (sext v (.-n f)) (!= v 0)))
+      (case [kSL]
+        (return (sext (<< v (.-s f)) (.-n f)) true))
+      (case [kCLUI]
+        (return (bit-and (sext v 6) 0xfffff) (!= v 0)))
+      (case [kFRM]
+        (return (conv int64 v) (and (!= v 5) (!= v 6)))))
+
+    (return 0 false)))
+
+
+
+^{:go/end 278} (go/method set "set puts value v into slot s of in.\n" [^{:tag (* Inst)} in ^int s ^int64 v]
+  (switch s
+    (case [slotRd]
+      (set! (.-Rd in) (conv uint8 v)))
+    (case [slotRs1]
+      (set! (.-Rs1 in) (conv uint8 v)))
+    (case [slotRs2]
+      (set! (.-Rs2 in) (conv uint8 v)))
+    (case [slotRs3]
+      (set! (.-Rs3 in) (conv uint8 v)))
+    (case [slotImm]
+      (set! (.-Imm in) v))
+    (case [slotImm2]
+      (set! (.-Imm2 in) v))
+    (case [slotRm]
+      (set! (.-Rm in) (conv uint8 v)))
+    (case [slotPred]
+      (set! (.-Pred in) (conv uint8 v)))
+    (case [slotSucc]
+      (set! (.-Succ in) (conv uint8 v)))))
+
+
+
+
+
+^{:go/end 311} (go/func Decode "Decode is the instruction of the word w (its low 16 bits alone when they are a compressed instruction's) at pc: the\nInst, or the reason it has none (\":illegal\" and the word: no record, or an operand its decoder refuses).\n" [^uint32 w ^uint64 pc] :results [Inst string]
+  (let [^{:tag (slice (* decRow))} cands (zero (slice (* decRow)))]
+    (if (!= (bit-and w 3) 3) (do
+        (set! w bit-and 0xffff)
+        (set! cands (aget bucket16 (bit-or (bit-and w 3) (<< (>> w 13) 2)))))
+      (do
+        (when (== (bit-and w 0x1f) 0x1f)
+          (return (lit Inst) (fmt/Sprintf ":illegal %#x (longer than 32 bits)" w)))
+
+        (set! cands (aget bucket32 (bit-and w 127)))))
+
+    (range [_ r cands]
+      (when (!= (bit-and w (.-mask r)) (.-val r))
+        (continue))
+
+      (let [in (lit Inst :Op (.-op r) :Aq (.-aq r) :Rl (.-rl r) :Size (conv uint8 (.-size r)) :Rec (.-rec r))]
+        (range [i (.-fields r)]
+          (let [(values v ok) (.value (aget (.-fields r) i) w)]
+            (when (not ok)
+              (return (lit Inst) (fmt/Sprintf ":illegal %#x (%s's operand)" w (.-name r))))
+
+            (.set in (.-slot (aget (.-fields r) i)) v)))
+
+        (return in "")))
+
+    (when (!= (bit-and w 3) 3)
+      (return (lit Inst) (fmt/Sprintf ":illegal %#04x" w)))
+
+    (return (lit Inst) (fmt/Sprintf ":illegal %#08x" w))))

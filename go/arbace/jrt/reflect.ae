@@ -1,0 +1,1677 @@
+;; jrt: reflection over the member tables (J2G-SPEC §5.11, doc/go/JRT-NOTES.md, "Phase 2b"):
+;; java.lang.reflect's AccessibleObject, Executable, Method, Constructor, Field, Member,
+;; InvocationHandler and Proxy, Class's reflective methods, and the value conventions of the
+;; tables' invokers (Box, Unbox, As).
+(in-ns 'go.arbace.jrt)
+
+(go/file "reflect.go"
+  :imports [[runtime "runtime"] [strconv "strconv"] [strings "strings"] [sync "sync"]])
+
+;; ---------------------------------------------------------------------------------------
+;; The value convention of the member tables (JRT-NOTES.md, "The member tables")
+;;
+;; An invoker (MethodInfo.Invoke, CtorInfo.New, FieldInfo.Get/Set) takes and returns values in
+;; their Go representation (§5.1): a primitive as the Go value of its type (bool, int8, uint16,
+;; int16, int32, int64, float32, float64), a reference as itself (nil for null). jrt converts
+;; Java's boxed arguments before calling (Unbox: unboxing, then widening, as Method.invoke
+;; does) and boxes primitive results after (Box), so that the invokers j2g generates stay one
+;; call each.
+
+(go/func As
+  "As is a reference argument of an invoker as its Go type T: nil for null, x itself
+otherwise (jrt checked it against the parameter's class before the call).\n"
+  :type-params [T] ^T [^any x]
+  (let [(values v ok) (assert T x)]
+    (when (and (not ok) (!= x nil))
+      (panic (ClassCastException_New_String (Str (+ "jrt.As: " (.GoName (GetClass x)))))))
+    v))
+
+(go/func Box
+  "Box is the Java object of a value in the tables' convention: a primitive Go value becomes
+its wrapper (Integer.valueOf ..., with their caches), a reference stays itself.\n"
+  ^any [^any v]
+  (type-switch [x v]
+    (case [bool] (return (Boolean_ValueOf_Z__Boolean x)))
+    (case [int8] (return (Byte_ValueOf_B__Byte x)))
+    (case [uint16] (return (Character_ValueOf_C__Character x)))
+    (case [int16] (return (Short_ValueOf_S__Short x)))
+    (case [int32] (return (Integer_ValueOf_I__Integer x)))
+    (case [int64] (return (Long_ValueOf_J__Long x)))
+    (case [float32] (return (Float_ValueOf_F__Float x)))
+    (case [float64] (return (Double_ValueOf_D__Double x))))
+  ;; a nil pointer of a Java class, typed in the any (an invoker's *Class result): null
+  (let [(values r ok) (assert refValue v)]
+    (when ok
+      (return (.Ref r))))
+  v)
+
+(go/type refValue
+  "refValue is a Java object's Ref: itself, or nil for a nil pointer (Box's null).\n"
+  (interface (Ref ^any [])))
+
+(go/func unwrap
+  "unwrap: the primitive value and descriptor code of a wrapper object (0 when x is not one).\n"
+  [^any x] :results [^any v ^byte code]
+  (type-switch [w x]
+    (case [(* Boolean)] (return (.-F_value w) \Z))
+    (case [(* Character)] (return (.-F_value w) \C))
+    (case [(* Byte)] (return (.-F_value w) \B))
+    (case [(* Short)] (return (.-F_value w) \S))
+    (case [(* Integer)] (return (.-F_value w) \I))
+    (case [(* Long)] (return (.-F_value w) \J))
+    (case [(* Float)] (return (.-F_value w) \F))
+    (case [(* Double)] (return (.-F_value w) \D)))
+  (return nil 0))
+
+(go/func widen
+  "widen converts the primitive value v of code from to the primitive type of code to by an
+identity or widening primitive conversion (JLS 5.1.2); false when there is none.\n"
+  [^any v ^byte from ^byte to] :results [^any r ^bool ok]
+  (when (== from to)
+    (return v true))
+  (let [i (conv int64 0)
+        f (conv float64 0)]
+    (switch from
+      (case [\B] (set! i (conv int64 (assert int8 v))))
+      (case [\S] (set! i (conv int64 (assert int16 v))))
+      (case [\C] (set! i (conv int64 (assert uint16 v))))
+      (case [\I] (set! i (conv int64 (assert int32 v))))
+      (case [\J] (set! i (assert int64 v)))
+      (case [\F] (set! f (conv float64 (assert float32 v))))
+      (default (return nil false)))
+    (switch to
+      (case [\S] (when (== from \B) (return (conv int16 i) true)))
+      (case [\I] (when (or (== from \B) (== from \S) (== from \C)) (return (conv int32 i) true)))
+      (case [\J] (when (or (== from \B) (== from \S) (== from \C) (== from \I)) (return i true)))
+      (case [\F]
+        (when (== from \J) (return (conv float32 i) true))
+        (when (!= from \F) (return (conv float32 i) true)))
+      (case [\D]
+        (when (== from \F) (return f true))
+        (return (conv float64 i) true)))
+    (return nil false)))
+
+(go/func Unbox
+  "Unbox converts the Java object x to a value of the primitive class to in the tables'
+convention, as Method.invoke and Field.set convert arguments: unboxing, then a widening
+primitive conversion; false for null or when no conversion exists.\n"
+  [^{:tag (* Class)} to ^any x] :results [^any v ^bool ok]
+  (let [(values p code) (unwrap x)]
+    (when (== code 0)
+      (return nil false))
+    (return (widen p code (.-desc to)))))
+
+(go/func convertArg
+  "convertArg converts one boxed argument for a parameter of class p (Unbox for primitives,
+an instance check for references): IllegalArgumentException as the JVM's accessors throw it.\n"
+  ^any [^{:tag (* Class)} p ^any x]
+  (if (.IsPrimitive__Z p)
+    (do
+      (when (== x nil)
+        (panic (IllegalArgumentException_New_Throwable (NPE))))
+      (let [(values v ok) (Unbox p x)]
+        (when (not ok)
+          (panic (IllegalArgumentException_New_String (Str "argument type mismatch"))))
+        (return v)))
+    (do
+      (when (and (!= x nil) (!= p Object_class) (not (.IsInstance_O__Z p x)))
+        (panic (IllegalArgumentException_New_String (Str "argument type mismatch"))))
+      (return x))))
+
+(go/func convertArgs
+  "convertArgs checks the argument count and converts each argument (convertArg); the result
+is the arguments' slice itself when no argument is primitive.\n"
+  ^{:tag (slice any)} [^{:tag (slice (* Class))} params ^{:tag (* RefArray)} args]
+  (let [n 0]
+    (when (!= args nil)
+      (set! n (len (.-A args))))
+    (when (!= n (len params))
+      (panic (IllegalArgumentException_New_String
+               (Str (+ "wrong number of arguments: " (strconv/Itoa n) " expected: " (strconv/Itoa (len params)))))))
+    ;; references are passed as they are: the arguments' own slice serves unless a primitive
+    ;; parameter converts one (the invokers only read it)
+    (let [^{:tag (slice any)} out nil]
+      (range [i p params]
+        (let [c (convertArg p (aget (.-A args) i))]
+          (when (and (== out nil) (.IsPrimitive__Z p))
+            (set! out (make (slice any) n))
+            (copy out (.-A args)))
+          (when (!= out nil)
+            (aset out i c))))
+      (when (!= out nil)
+        (return out))
+      (when (== args nil)
+        (return nil))
+      (.-A args))))
+
+(go/func callWrapping
+  "callWrapping runs f and wraps a Java exception it throws (a Go run-time error mapped first,
+as Catch does) in InvocationTargetException, as Method.invoke and Constructor.newInstance do.\n"
+  ^any [^{:tag (func [] [any])} f]
+  (let [^Throwable_I exc nil
+        r ((fn ^any [] :results [^any v]
+             (defer (Catch (addr exc)))
+             (set! v (f))
+             (return)))]
+    (when (!= exc nil)
+      (panic (InvocationTargetException_New_Throwable exc)))
+    r))
+
+;; ---------------------------------------------------------------------------------------
+;; java.lang.reflect.Member, AccessibleObject, Executable
+
+(go/type Member
+  "Member is java.lang.reflect.Member.\n"
+  (interface Object_I (Is_Member [])
+    (GetDeclaringClass__Class ^{:tag (* Class)} [])
+    (GetName__String ^{:tag (* String)} [])
+    (GetModifiers__I ^int32 [])
+    (IsSynthetic__Z ^bool [])))
+
+(go/var Member_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.Member" :Kind KindInterface
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.Member"))))
+
+(go/func Member_InstanceOf ^bool [^any x] (let [(values _ ok) (assert Member x)] (dynNominal x Member_class ok)))
+;; the checked cast j2g's code makes to Member (B2, 2026-11-16: j2g_dyn's MethodHandleInfo.reflectAs)
+(go/func Member_Cast ^Member [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert Member x)]
+    (when (not ok) (panic (ClassCast x Member_class)))
+    v))
+
+;; JB5: Member's constants (javac inlines them; reflection reads them)
+(go/const
+  [^{:tag int32 :val 0 :doc "Member_PUBLIC is Member.PUBLIC: the public members, inherited ones included.\n"} Member_PUBLIC 0]
+  [^{:tag int32 :val 1 :doc "Member_DECLARED is Member.DECLARED: the declared members.\n"} Member_DECLARED 1])
+
+(go/type AccessibleObject_I
+  "AccessibleObject_I is java.lang.reflect.AccessibleObject's class interface, an AnnotatedElement (JB5: its annotation
+members, so that a call or a table's entry on an AccessibleObject reaches Method's, Constructor's and Field's).\n"
+  (interface Object_I AnnotatedElement
+    (Self_AccessibleObject ^{:tag (* AccessibleObject)} [])
+    (SetAccessible_Z__V [^bool flag])
+    (TrySetAccessible__Z ^bool [])
+    (IsAccessible__Z ^bool [])
+    (CanAccess_O__Z ^bool [^any obj])
+    (IsAnnotationPresent_Class__Z ^bool [^{:tag (* Class)} a])))
+
+(go/type AccessibleObject
+  "AccessibleObject is java.lang.reflect.AccessibleObject: the accessible flag. Every member
+of a member table is accessible (the tables hold what Clojure may reach), so the flag only
+records setAccessible.\n"
+  (struct Object ^bool override))
+
+(go/var AccessibleObject_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.AccessibleObject" :Kind KindClass
+                     :Modifiers AccPublic :Super Object_class
+                     :Interfaces (lit (slice (* Class)) AnnotatedElement_class)
+                     :Go "arbace/jrt.AccessibleObject"))))
+
+(go/method Self_AccessibleObject ^{:tag (* AccessibleObject)} [^{:tag (* AccessibleObject)} a] a)
+(go/method SetAccessible_Z__V [^{:tag (* AccessibleObject)} a ^bool flag] (set! (.-override a) flag))
+(go/method TrySetAccessible__Z ^bool [^{:tag (* AccessibleObject)} a] (set! (.-override a) true) true)
+(go/method IsAccessible__Z ^bool [^{:tag (* AccessibleObject)} a] (.-override a))
+(go/func AccessibleObject_SetAccessible_AccessibleObject1_Z__V
+  "AccessibleObject_SetAccessible_AccessibleObject1_Z__V is the static AccessibleObject.setAccessible(array, flag):
+each element's flag set, as jdk26u's (setAccessible0 on each, after the access checks every member passes here);
+NullPointerException for a null array or a null element: with flag true before any is set (the JDK's checking pass),
+with false after the elements before it.\n"
+  [^{:tag (* RefArray)} array ^bool flag]
+  (let [xs (.-A (NN array))]
+    (when flag
+      (range [_ x xs]
+        (when (== x nil) (panic (NPE)))))
+    (range [_ x xs]
+      (when (== x nil) (panic (NPE)))
+      (set! (.-override (.Self_AccessibleObject (assert AccessibleObject_I x))) flag))))
+
+(go/method CanAccess_O__Z
+  "CanAccess_O__Z is AccessibleObject.canAccess: true (the tables hold accessible members).\n"
+  ^bool [^{:tag (* AccessibleObject)} a ^any obj] true)
+(go/method IsAnnotationPresent_Class__Z
+  "IsAnnotationPresent_Class__Z is AccessibleObject.isAnnotationPresent (AnnotatedElement's default):
+getAnnotation(c) != null; for an AccessibleObject that is no Method, Constructor or Field (theirs: annotation.ae) its
+getAnnotation's UnsupportedOperationException (JB5; false before).\n"
+  ^bool [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (!= (.GetAnnotation_Class__Annotation a c) nil))
+
+;; JB5: AccessibleObject's own annotation members and constructor (jdk26u's AccessibleObject): Method, Constructor and
+;; Field define theirs (annotation.ae), so these are reached only by an AccessibleObject that is none of them, a
+;; subclass of the program's, where jdk26u's throw UnsupportedOperationException("All subclasses should override this
+;; method"; jdk26u at baf63fbe4, the JDK's run of JB5Reflection; an AssertionError before jls-jb5-1211) (the
+;; three that call another call this struct's, not a subclass's override: jrt's hand-written classes have no virtual
+;; dispatch of their own methods)
+
+(go/method Ctor "Ctor is AccessibleObject() (protected, deprecated): nothing (the flag false).\n"
+  [^{:tag (* AccessibleObject)} a ^AccessibleObject_I this])
+
+(go/func overrideMissing "overrideMissing is jdk26u's AccessibleObject's UnsupportedOperationException for a member every
+subclass overrides.\n"
+  ^{:tag (* UnsupportedOperationException)} []
+  (UnsupportedOperationException_New_String (Str "All subclasses should override this method")))
+
+(go/method GetAnnotation_Class__Annotation "GetAnnotation_Class__Annotation is AccessibleObject.getAnnotation:
+UnsupportedOperationException.\n"
+  ^Annotation [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (panic (overrideMissing)))
+(go/method GetAnnotationsByType_Class__Annotation1 "GetAnnotationsByType_Class__Annotation1 is
+AccessibleObject.getAnnotationsByType: UnsupportedOperationException.\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (panic (overrideMissing)))
+(go/method GetDeclaredAnnotations__Annotation1 "GetDeclaredAnnotations__Annotation1 is
+AccessibleObject.getDeclaredAnnotations: UnsupportedOperationException.\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a]
+  (panic (overrideMissing)))
+(go/method GetAnnotations__Annotation1 "GetAnnotations__Annotation1 is AccessibleObject.getAnnotations:
+getDeclaredAnnotations().\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a]
+  (.GetDeclaredAnnotations__Annotation1 a))
+(go/method GetDeclaredAnnotation_Class__Annotation "GetDeclaredAnnotation_Class__Annotation is
+AccessibleObject.getDeclaredAnnotation: getAnnotation(c) (only a class's annotations are inherited).\n"
+  ^Annotation [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (.GetAnnotation_Class__Annotation a c))
+(go/method GetDeclaredAnnotationsByType_Class__Annotation1 "GetDeclaredAnnotationsByType_Class__Annotation1 is
+AccessibleObject.getDeclaredAnnotationsByType: getAnnotationsByType(c).\n"
+  ^{:tag (* RefArray)} [^{:tag (* AccessibleObject)} a ^{:tag (* Class)} c]
+  (.GetAnnotationsByType_Class__Annotation1 a c))
+
+(go/type Executable_I
+  "Executable_I is java.lang.reflect.Executable's class interface (Method and Constructor), an
+AnnotatedElement as AccessibleObject is (B2: TypeAnnotationParser passes an Executable where Java takes one).\n"
+  (interface AccessibleObject_I Member AnnotatedElement
+    (Self_Executable ^{:tag (* Executable)} [])
+    (GetParameterTypes__Class1 ^{:tag (* RefArray)} [])
+    (GetParameterCount__I ^int32 [])
+    (GetExceptionTypes__Class1 ^{:tag (* RefArray)} [])
+    (IsVarArgs__Z ^bool [])
+    (ToGenericString__String ^{:tag (* String)} [])
+    ;; JB5: Executable's abstract getParameterAnnotations and getTypeParameters, Method's and Constructor's
+    ;; (annotation.ae, classdata.ae), so that a call on an Executable reaches them
+    (GetParameterAnnotations__Annotation2 ^{:tag (* RefArray)} [])
+    (GetTypeParameters__TypeVariable1 ^{:tag (* RefArray)} [])
+    ;; round 54: TypeAnnotationSupport's annotatedParameterTypes and annotatedExceptionTypes call them on an
+    ;; Executable (Parameter.getAnnotatedType); Method's and Constructor's, classdata.ae
+    (GetGenericParameterTypes__Type1 ^{:tag (* RefArray)} [])
+    (GetGenericExceptionTypes__Type1 ^{:tag (* RefArray)} [])))
+
+(go/type Executable
+  "Executable is java.lang.reflect.Executable: what Method and Constructor share, the
+declaring class, the parameter classes and the modifiers of a member table entry.\n"
+  (struct AccessibleObject
+          ^{:tag (* Class)} clazz
+          ^{:tag (slice (* Class))} params
+          ^int32 mods))
+
+(go/var Executable_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.Executable" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccAbstract) :Super AccessibleObject_class
+                     :Interfaces (lit (slice (* Class)) Member_class GenericDeclaration_class)
+                     :Go "arbace/jrt.Executable"))))
+
+(go/method Self_Executable ^{:tag (* Executable)} [^{:tag (* Executable)} e] e)
+(go/method Is_Member [^{:tag (* Executable)} e])
+(go/method GetDeclaringClass__Class ^{:tag (* Class)} [^{:tag (* Executable)} e] (.-clazz e))
+(go/method GetModifiers__I
+  "GetModifiers__I is getModifiers: the modifier bits the JVM reports for a method, the
+bridge, varargs and synthetic bits among them (toString masks them out).\n"
+  ^int32 [^{:tag (* Executable)} e]
+  (bit-and (.-mods e) 0x1DFF))
+(go/method GetParameterTypes__Class1 ^{:tag (* RefArray)} [^{:tag (* Executable)} e]
+  (classArray (.-params e)))
+(go/method GetParameterCount__I ^int32 [^{:tag (* Executable)} e] (conv int32 (len (.-params e))))
+(go/method GetExceptionTypes__Class1
+  "GetExceptionTypes__Class1: empty, the tables keep no throws clauses (JRT-NOTES.md).\n"
+  ^{:tag (* RefArray)} [^{:tag (* Executable)} e]
+  (NewRefArray Class_class 0))
+(go/method IsVarArgs__Z ^bool [^{:tag (* Executable)} e] (!= (bit-and (.-mods e) AccVarargs) 0))
+(go/method IsSynthetic__Z ^bool [^{:tag (* Executable)} e] (!= (bit-and (.-mods e) AccSynthetic) 0))
+(go/method GetGenericParameterTypes__Type1
+  "GetGenericParameterTypes__Type1 is Executable.getGenericParameterTypes: the parameter classes (Method's and
+Constructor's own read their Signatures, classdata.ae; round 54).\n"
+  ^{:tag (* RefArray)} [^{:tag (* Executable)} e]
+  (genericParams nil (.-params e)))
+(go/method GetGenericExceptionTypes__Type1
+  "GetGenericExceptionTypes__Type1 is Executable.getGenericExceptionTypes: getExceptionTypes (Method's and
+Constructor's own, classdata.ae; round 54).\n"
+  ^{:tag (* RefArray)} [^{:tag (* Executable)} e]
+  (genericThrows nil (.GetExceptionTypes__Class1 e)))
+
+(go/func classArray ^{:tag (* RefArray)} [^{:tag (slice (* Class))} cs]
+  (let [a (NewRefArray Class_class (conv int32 (len cs)))]
+    (range [i c cs]
+      (aset (.-A a) i c))
+    a))
+
+(go/func sameParams ^bool [^{:tag (slice (* Class))} a ^{:tag (slice (* Class))} b]
+  (when (!= (len a) (len b))
+    (return false))
+  (range [i c a]
+    (when (!= c (aget b i))
+      (return false)))
+  true)
+
+;; ---------------------------------------------------------------------------------------
+;; The text of members (Executable.sharedToString, Field.toString, Modifier.toString)
+
+(go/func modifierString
+  "modifierString is Modifier.toString: the modifier words in the JLS order.\n"
+  ^string [^int32 m]
+  (let [^{:tag (slice string)} ws nil]
+    (range [_ p (lit (slice (struct ^int32 bit ^string w))
+                     (lit _ AccPublic "public") (lit _ AccProtected "protected") (lit _ AccPrivate "private")
+                     (lit _ AccAbstract "abstract") (lit _ AccStatic "static") (lit _ AccFinal "final")
+                     (lit _ AccTransient "transient") (lit _ AccVolatile "volatile")
+                     (lit _ AccSynchronized "synchronized") (lit _ AccNative "native")
+                     (lit _ 0x800 "strictfp") (lit _ AccInterface "interface"))]
+      (when (!= (bit-and m (.-bit p)) 0)
+        (set! ws (append ws (.-w p)))))
+    (strings/Join ws " ")))
+
+(go/func typeName
+  "typeName is Class.getTypeName: the name, with [] per dimension for arrays.\n"
+  ^string [^{:tag (* Class)} c]
+  (let [dims ""]
+    (while (.IsArray__Z c)
+      (set! dims (+ dims "[]"))
+      (set! c (.-comp c)))
+    (+ (.-Name (.-info c)) dims)))
+
+(go/func paramList ^string [^{:tag (slice (* Class))} params]
+  (let [ns (make (slice string) (len params))]
+    (range [i p params]
+      (aset ns i (typeName p)))
+    (+ "(" (strings/Join ns ",") ")")))
+
+(go/func executableString
+  "executableString is Executable.sharedToString: the modifiers (default for an interface's
+default method), then the rest (its throws clause the recorded Exceptions attribute's: F25,
+throwsClause).\n"
+  ^string [^int32 mods ^bool isDefault ^string rest]
+  (let [s ""]
+    (if (and (!= mods 0) (not isDefault))
+      (set! s (+ (modifierString mods) " "))
+      (do
+        (let [access (bit-and mods (bit-or AccPublic AccProtected AccPrivate))]
+          (when (!= access 0)
+            (set! s (+ (modifierString access) " ")))
+          (when isDefault
+            (set! s (+ s "default ")))
+          (let [other (bit-and mods (bit-not (bit-or AccPublic AccProtected AccPrivate)))]
+            (when (!= other 0)
+              (set! s (+ s (modifierString other) " ")))))))
+    (+ s rest)))
+
+;; ---------------------------------------------------------------------------------------
+;; java.lang.reflect.Method
+
+(go/type Method
+  "Method is java.lang.reflect.Method (final: *Method): a method of a member table and the
+class whose table lists it.\n"
+  (struct Executable ^{:tag (* MethodInfo)} info))
+
+(go/var Method_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.Method" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Executable_class
+                     :Go "arbace/jrt.Method"))))
+
+(go/func newMethod ^{:tag (* Method)} [^{:tag (* Class)} c ^{:tag (* MethodInfo)} info]
+  (addr (lit Method :Executable (lit Executable :clazz c :params (.-Params info) :mods (.-Modifiers info))
+             :info info)))
+
+(go/method Info "Info is the method's member table entry.\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Method)} m] (.-info m))
+
+(go/method GetName__String
+  "GetName__String is Method.getName: the interned name, kept in the member table's entry.\n"
+  ^{:tag (* String)} [^{:tag (* Method)} m]
+  (let [p (addr (.-interned (.-info m)))
+        s (.Load p)]
+    (when (!= s nil)
+      (return s))
+    (let [n (Intern (.-Name (.-info m)))]
+      (.Store p n)
+      n)))
+(go/method IsBridge__Z ^bool [^{:tag (* Method)} m] (!= (bit-and (.-mods m) AccBridge) 0))
+(go/method IsDefault__Z
+  "IsDefault__Z: a public, non-abstract, non-static method of an interface.\n"
+  ^bool [^{:tag (* Method)} m]
+  (and (== (bit-and (.-mods m) (bit-or AccAbstract AccPublic AccStatic)) AccPublic)
+       (.IsInterface__Z (.-clazz m))))
+
+(go/method ToString__String
+  "ToString__String is Method.toString: public static java.lang.String
+java.lang.String.valueOf(java.lang.Object).\n"
+  ^{:tag (* String)} [^{:tag (* Method)} m]
+  (Str (executableString (bit-and (.GetModifiers__I m) 0xD3F) (.IsDefault__Z m)
+                         (+ (typeName (.GetReturnType__Class m)) " " (typeName (.-clazz m)) "."
+                            (.-Name (.-info m)) (paramList (.resolvedParams m))
+                            (throwsClause (.GetExceptionTypes__Class1 m))))))
+
+
+(go/method Equals_O__Z
+  "Equals_O__Z is Method.equals: same declaring class, name, return type and parameters.\n"
+  ^bool [^{:tag (* Method)} m ^any o]
+  (let [(values x ok) (assert (* Method) o)]
+    (and ok (== (.-clazz m) (.-clazz x)) (== (.-Name (.-info m)) (.-Name (.-info x)))
+         (== (.-Return (.-info m)) (.-Return (.-info x))) (sameParams (.-params m) (.-params x)))))
+
+(go/method HashCode__I
+  "HashCode__I is Method.hashCode: the declaring class's name's hash xor the name's.\n"
+  ^int32 [^{:tag (* Method)} m]
+  (bit-xor (.HashCode__I (.GetName__String (.-clazz m))) (.HashCode__I (.GetName__String m))))
+
+(go/method Invoke_O_O1__O
+  "Invoke_O_O1__O is Method.invoke: for an instance method, NullPointerException for a null
+receiver and IllegalArgumentException for one that is not an instance of the declaring class;
+the arguments checked and converted (convertArgs); the method called through its invoker,
+virtually; an exception it throws wrapped in InvocationTargetException; a primitive result
+boxed, void giving null.\n"
+  ^any [^{:tag (* Method)} m ^any obj ^{:tag (* RefArray)} args]
+  (let [info (.-info m)]
+    ;; the access check (java-stack-1124), before the receiver's
+    (when (not (.-override m))
+      (if (!= (bit-and (.-mods m) AccStatic) 0)
+        (checkMemberAccess (.-clazz m) nil (.GetModifiers__I m))
+        (when (!= obj nil)
+          (checkMemberAccess (.-clazz m) (GetClass obj) (.GetModifiers__I m)))))
+    (when (== (bit-and (.-mods m) AccStatic) 0)
+      (when (== obj nil)
+        (panic (NPE)))
+      (when (not (.IsInstance_O__Z (.-clazz m) obj))
+        (panic (IllegalArgumentException_New_String
+                 (Str (+ "object of type " (.GoName (GetClass obj)) " is not an instance of " (.GoName (.-clazz m))))))))
+    (let [cargs (convertArgs (.-params m) args)]
+      (when (== (.-Invoke info) nil)
+        (panic (AbstractMethodError_New_String (Str (+ (.GoName (.-clazz m)) "." (.-Name info))))))
+      (Box (callWrapping (fn ^any [] ((.-Invoke info) obj cargs)))))))
+
+(go/method Ref ^any [^{:tag (* Method)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Method)} t] Method_class)
+(go/method Clone__O ^any [^{:tag (* Method)} t] (panic (CloneNotSupported t)))
+(go/func Method_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* Method) x)] ok))
+(go/func Method_Cast ^{:tag (* Method)} [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert (* Method) x)]
+    (when (not ok) (panic (ClassCast x Method_class)))
+    v))
+
+;; ---------------------------------------------------------------------------------------
+;; Reflection's access checks (java-stack-1124): AccessibleObject.checkAccess's rule,
+;; jdk26u's Reflection.verifyMemberAccess, for the program's own classes calling Method.invoke,
+;; Constructor.newInstance and Field's accessors without setAccessible (TestReflectionHierarchy,
+;; t07688; AccessControlTest, t04829). The caller class is found on the stack (Reflection.getCallerClass):
+;; the program's code that made the reflective call; the run time's and the JDK's code (Clojure's
+;; evaluator and Reflector, jrt, the translated JDK) are not checked.
+
+(go/func programClassName
+  "programClassName: whether a class of that binary name is the program's (not the JDK's, not the
+run time's).\n"
+  ^bool [^string n]
+  (not (or (strings/HasPrefix n "java.") (strings/HasPrefix n "javax.") (strings/HasPrefix n "jdk.")
+           (strings/HasPrefix n "sun.") (strings/HasPrefix n "com.sun.") (strings/HasPrefix n "arbace.")
+           (strings/HasPrefix n "clojure."))))
+
+(go/func reflectionAPIClass
+  "reflectionAPIClass: whether the class of binary name n is the reflection API's own (java.lang.Class,
+java.lang.reflect.*), whose jrt methods make the reflective call reflectCaller looks behind: Method.invoke,
+Constructor.newInstance, Field's accessors, Class.newInstance, InvocationHandler.invokeDefault.\n"
+  ^bool [^string n]
+  (or (== n "java.lang.Class") (strings/HasPrefix n "java.lang.reflect.")))
+
+(go/func reflectCaller
+  "reflectCaller: the class of the program's code that made the reflective call the calling jrt
+method implements, or nil (the run time's or the JDK's code, an evaluated fn, unknown). The Go frames
+say (goCaller); the interpreter's (an interpreted class's call, through a reflective call of the
+interpreter's own when the program reflects on reflection) asks the Java frames (stackFrames, the
+interpreted ones among them).\n"
+  ^{:tag (* Class)} []
+  (let [pcs (make (slice uintptr) 32)
+        n (runtime/Callers 2 pcs)
+        frames (runtime/CallersFrames (subslice pcs _ n))
+        ^{:tag (slice runtime/Frame)} fs nil]
+    (while true
+      (let [(values fr more) (.Next frames)]
+        (set! fs (append fs fr))
+        (when (not more)
+          (break))))
+    (let [(values c walk) (goCaller fs)]
+      (when (not walk)
+        (return c)))
+    (range [_ f (stackFrames (rawFrames (callersAll 1)) (evalTrace) (goiTrace) (interpFrames (interpTrace)) true)]
+      (cond
+        (or (.-refl f) (.-hidden f)) (do)
+        (or (== (.-k f) nil) (not (programClassName (.-cls f)))) (return nil)
+        :else (return (.-k f))))
+    nil))
+
+(go/func goCaller
+  "goCaller: reflectCaller's walk of the Go frames fs (innermost first, from the reflective call's
+own): the class of the first Java frame past jrt's own, when it is the program's (else nil), or walk
+when that frame is the interpreter's. Passed: the evaluator's direct call of a method
+(Evaluator.invokeDirect, java-speed-1124: the interpreter's hinted calls of compiled code, Method.invoke's
+among them; java-tail2-1126: it had answered nil, no check, TestReflectionHierarchy t07688), and in jrt's
+Go package jrt's own functions (elided, no class), the reflection API's methods (reflectionAPIClass) and
+the run time's classes j2g put there (arbace.*, clojure.*). jrt's package also holds the world's
+translated classes (j2g's output for the JDK): such a frame is the caller as Reflection.getCallerClass
+names it, the world's own, not checked (compiled-caller-1212: sun.security.jgss.GSSContextImpl's copy
+constructor copies its own private fields by Field.get and set; a walk past it had named the program's
+class that created the context, t08196).\n"
+  [^{:tag (slice runtime/Frame)} fs] :results [^{:tag (* Class)} c ^bool walk]
+  (range [_ fr fs]
+    (let [fn (.-Function fr)]
+      (cond
+        (isDirectInvoke fn) (do)
+        (strings/HasPrefix fn "arbace/jrt.")
+        (let [f (frameOf fr)]
+          (when (and (not (.-elide f)) (!= (.-cls f) "") (not (reflectionAPIClass (.-cls f)))
+                     (not (strings/HasPrefix (.-cls f) "arbace.")) (not (strings/HasPrefix (.-cls f) "clojure.")))
+            (when (programClassName (.-cls f))
+              (set! c (ForName (.-cls f))))
+            (return)))
+        (or (isInterpInternal fn) (isInterpEntry fn)) (do (set! walk true) (return))
+        :else
+        (let [f (frameOf fr)]
+          (when (and (not (.-elide f)) (!= (.-cls f) "") (programClassName (.-cls f)))
+            (set! c (ForName (.-cls f))))
+          (return)))))
+  (return))
+
+(go/func classFilePublic
+  "classFilePublic: whether class c is public in its class file's access flags (Reflection's
+getClassAccessFlags: a nested class's protected is public there, its private package-private).\n"
+  ^bool [^{:tag (* Class)} c]
+  (!= (bit-and (.GetModifiers__I c) (bit-or AccPublic AccProtected)) 0))
+
+(go/func packageOf ^string [^{:tag (* Class)} c]
+  (while (.IsArray__Z c)
+    (set! c (.-comp c)))
+  (let [n (.-Name (.-info c))
+        i (strings/LastIndexByte n \.)]
+    (when (< i 0)
+      (return ""))
+    (subslice n _ i)))
+
+(go/func nestName
+  "nestName: the binary name of c's nest host as javac makes nests, its top-level class's (the name
+before the first $; an interpreted class's Class answers no declaring class).\n"
+  ^string [^{:tag (* Class)} c]
+  (while (.IsArray__Z c)
+    (set! c (.-comp c)))
+  (nestOf (.-Name (.-info c))))
+
+(go/func nestOf "nestOf: the nest host's binary name of the class named n (nestName).\n" ^string [^string n]
+  (let [d (strings/LastIndexByte n \.)
+        i (strings/IndexByte (subslice n (+ d 1)) \$)]
+    (when (< i 0)
+      (return n))
+    (subslice n _ (+ d 1 i))))
+
+(go/func isSubclassOf
+  "isSubclassOf is Reflection.isSubclassOf: c or one of its superclasses is of.\n"
+  ^bool [^{:tag (* Class)} c ^{:tag (* Class)} of]
+  (while (!= c nil)
+    (when (== c of)
+      (return true))
+    (set! c (.GetSuperclass__Class c)))
+  false)
+
+(go/func verifyMemberAccess
+  "verifyMemberAccess is jdk26u's Reflection.verifyMemberAccess (no modules: every class is the
+unnamed module's of one loader): whether code of class current may access a member of class member
+with modifiers mods on an object of class target (nil for a static member).\n"
+  ^bool [^{:tag (* Class)} current ^{:tag (* Class)} member ^{:tag (* Class)} target ^int32 mods]
+  (when (== current member)
+    (return true))
+  (let [same (== (packageOf current) (packageOf member))]
+    (when (and (not (classFilePublic member)) (not same))
+      (return false))
+    (when (!= (bit-and mods AccPublic) 0)
+      (return true))
+    (when (and (!= (bit-and mods AccPrivate) 0) (== (nestName current) (nestName member)))
+      (return true))
+    (let [ok false]
+      (when (and (!= (bit-and mods AccProtected) 0) (isSubclassOf current member))
+        (set! ok true))
+      (when (and (not ok) (== (bit-and mods AccPrivate) 0) same)
+        (set! ok true))
+      (when (not ok)
+        (return false))
+      ;; JLS 6.6.2: a protected instance member or constructor of another package's class, through
+      ;; an object of current's class or a subclass
+      (when (and (!= target nil) (!= (bit-and mods AccProtected) 0) (!= target current) (not same)
+                 (not (isSubclassOf target current)))
+        (return false))
+      true)))
+
+(go/func checkMemberAccess
+  "checkMemberAccess is AccessibleObject.checkAccess for a member of class member with modifiers mods
+(target the object's class, nil for a static member): a public member of a public class passes at
+once; else the caller (reflectCaller), when it is the program's, must have access, or
+IllegalAccessException with Reflection.newIllegalAccessException's message.\n"
+  [^{:tag (* Class)} member ^{:tag (* Class)} target ^int32 mods]
+  (when (and (classFilePublic member) (!= (bit-and mods AccPublic) 0))
+    (return))
+  (let [c (reflectCaller)]
+    (when (or (== c nil) (verifyMemberAccess c member target mods))
+      (return))
+    (let [ms (modifierString mods)
+          msg (+ (.String (.ToString__String c)) " cannot access a member of " (.String (.ToString__String member)))]
+      (when (!= ms "")
+        (set! msg (+ msg " with modifiers \"" ms "\"")))
+      (panic (IllegalAccessException_New_String (Str msg))))))
+
+;; ---------------------------------------------------------------------------------------
+;; java.lang.reflect.Constructor
+
+(go/type Constructor
+  "Constructor is java.lang.reflect.Constructor (final: *Constructor).\n"
+  (struct Executable ^{:tag (* CtorInfo)} info))
+
+(go/var Constructor_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.Constructor" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Executable_class
+                     :Go "arbace/jrt.Constructor"))))
+
+(go/func newConstructor ^{:tag (* Constructor)} [^{:tag (* Class)} c ^{:tag (* CtorInfo)} info]
+  (addr (lit Constructor :Executable (lit Executable :clazz c :params (.-Params info) :mods (.-Modifiers info))
+             :info info)))
+
+(go/method Info "Info is the constructor's member table entry.\n"
+  ^{:tag (* CtorInfo)} [^{:tag (* Constructor)} k] (.-info k))
+(go/method GetName__String ^{:tag (* String)} [^{:tag (* Constructor)} k] (.GetName__String (.-clazz k)))
+(go/method ToString__String
+  "ToString__String is Constructor.toString: public java.lang.String(java.lang.String).\n"
+  ^{:tag (* String)} [^{:tag (* Constructor)} k]
+  (Str (executableString (bit-and (.GetModifiers__I k) (bit-or AccPublic AccProtected AccPrivate)) false (+ (typeName (.-clazz k)) (paramList (.resolved k))
+                                                                                                     (throwsClause (.GetExceptionTypes__Class1 k))))))
+(go/method Equals_O__Z ^bool [^{:tag (* Constructor)} k ^any o]
+  (let [(values x ok) (assert (* Constructor) o)]
+    (and ok (== (.-clazz k) (.-clazz x)) (sameParams (.-params k) (.-params x)))))
+(go/method HashCode__I ^int32 [^{:tag (* Constructor)} k] (.HashCode__I (.GetName__String (.-clazz k))))
+
+(go/method NewInstance_O1__O
+  "NewInstance_O1__O is Constructor.newInstance: InstantiationException for an abstract class
+or an interface, the arguments checked and converted, the constructor's exceptions wrapped in
+InvocationTargetException.\n"
+  ^any [^{:tag (* Constructor)} k ^{:tag (* RefArray)} args]
+  (let [c (.-clazz k)]
+    ;; the access check (java-stack-1124): the constructed class the target, as the JDK's
+    (when (not (.-override k))
+      (checkMemberAccess c c (.GetModifiers__I k)))
+    ;; jdk26u's Constructor.newInstanceWithCaller: an enum's constructor is listed (j2g's tables, queue 564), not
+    ;; called
+    ;; java-speed3-1129: the class's modifiers read once (GetModifiers looks up the class's InnerClasses data: 2% of
+    ;; t04656's interpreted run, each new of a class of the world)
+    (let [cm (.GetModifiers__I c)]
+      (when (!= (bit-and cm AccEnum) 0)
+        (panic (IllegalArgumentException_New_String (Str "Cannot reflectively create enum objects"))))
+      (when (or (!= (bit-and cm (bit-or AccAbstract AccInterface)) 0) (== (.-New (.-info k)) nil))
+        (panic (InstantiationException_New))))
+    (let [cargs (convertArgs (.-params k) args)]
+      (when (!= (.-Init (.-info c)) nil)
+        ((.-Init (.-info c))))
+      (callWrapping (fn ^any [] ((.-New (.-info k)) cargs))))))
+
+(go/method Ref ^any [^{:tag (* Constructor)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Constructor)} t] Constructor_class)
+(go/method Clone__O ^any [^{:tag (* Constructor)} t] (panic (CloneNotSupported t)))
+(go/func Constructor_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* Constructor) x)] ok))
+(go/func Constructor_Cast ^{:tag (* Constructor)} [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert (* Constructor) x)]
+    (when (not ok) (panic (ClassCast x Constructor_class)))
+    v))
+
+(go/func Executable_InstanceOf ^bool [^any x] (let [(values _ ok) (assert Executable_I x)] ok))
+(go/func Executable_Cast ^Executable_I [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert Executable_I x)]
+    (when (not ok) (panic (ClassCast x Executable_class)))
+    v))
+(go/func AccessibleObject_InstanceOf ^bool [^any x] (let [(values _ ok) (assert AccessibleObject_I x)] ok))
+
+;; ---------------------------------------------------------------------------------------
+;; java.lang.reflect.Field
+
+(go/type Field
+  "Field is java.lang.reflect.Field (final: *Field).\n"
+  (struct AccessibleObject ^{:tag (* Class)} clazz ^{:tag (* FieldInfo)} info))
+
+(go/var Field_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.Field" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super AccessibleObject_class
+                     :Interfaces (lit (slice (* Class)) Member_class)
+                     :Go "arbace/jrt.Field"))))
+
+(go/func newField ^{:tag (* Field)} [^{:tag (* Class)} c ^{:tag (* FieldInfo)} info]
+  (addr (lit Field :clazz c :info info)))
+
+(go/method Info "Info is the field's member table entry.\n"
+  ^{:tag (* FieldInfo)} [^{:tag (* Field)} f] (.-info f))
+(go/method Is_Member [^{:tag (* Field)} f])
+(go/method GetDeclaringClass__Class ^{:tag (* Class)} [^{:tag (* Field)} f] (.-clazz f))
+(go/method GetName__String ^{:tag (* String)} [^{:tag (* Field)} f] (Intern (.-Name (.-info f))))
+(go/method GetModifiers__I ^int32 [^{:tag (* Field)} f]
+  (bit-and (.-Modifiers (.-info f)) (bit-or AccPublic AccPrivate AccProtected AccStatic AccFinal
+                                            AccVolatile AccTransient AccEnum AccSynthetic)))
+(go/method GetType__Class
+  "GetType__Class is Field.getType: the member table's, a placeholder resolved (jls-jb5-1211, classdata.ae).\n"
+  ^{:tag (* Class)} [^{:tag (* Field)} f]
+  (let [(values _ t) (resolvedTypes (.-clazz f) (+ "F " (.-Name (.-info f))) nil (.-Type (.-info f)))] t))
+(go/method IsSynthetic__Z ^bool [^{:tag (* Field)} f] (!= (bit-and (.-Modifiers (.-info f)) AccSynthetic) 0))
+(go/method IsEnumConstant__Z ^bool [^{:tag (* Field)} f] (!= (bit-and (.-Modifiers (.-info f)) AccEnum) 0))
+(go/method ToString__String
+  "ToString__String is Field.toString: public static final double java.lang.Math.PI.\n"
+  ^{:tag (* String)} [^{:tag (* Field)} f]
+  (let [m (.GetModifiers__I f)
+        s ""]
+    (when (!= m 0)
+      (set! s (+ (modifierString m) " ")))
+    (Str (+ s (typeName (.GetType__Class f)) " " (typeName (.-clazz f)) "." (.-Name (.-info f))))))
+(go/method Equals_O__Z ^bool [^{:tag (* Field)} f ^any o]
+  (let [(values x ok) (assert (* Field) o)]
+    (and ok (== (.-clazz f) (.-clazz x)) (== (.-Name (.-info f)) (.-Name (.-info x)))
+         (== (.-Type (.-info f)) (.-Type (.-info x))))))
+(go/method HashCode__I ^int32 [^{:tag (* Field)} f]
+  (bit-xor (.HashCode__I (.GetName__String (.-clazz f))) (.HashCode__I (.GetName__String f))))
+
+(go/method setMessage
+  "setMessage is the JVM's \"Can not set [static] [final] T field C.f to X\".\n"
+  ^{:tag (* String)} [^{:tag (* Field)} f ^any v]
+  (let [m (.-Modifiers (.-info f))
+        s "Can not set"]
+    (when (!= (bit-and m AccStatic) 0)
+      (set! s (+ s " static")))
+    (when (!= (bit-and m AccFinal) 0)
+      (set! s (+ s " final")))
+    (set! s (+ s " " (.GoName (.-Type (.-info f))) " field " (.GoName (.-clazz f)) "." (.-Name (.-info f)) " to "))
+    (if (== v nil)
+      (set! s (+ s "null value"))
+      (set! s (+ s (.GoName (GetClass v)))))
+    (Str s)))
+
+(go/method receiver
+  "receiver checks the object of an instance field access: NullPointerException for null,
+IllegalArgumentException for an object of another class (the JVM's set message, also for
+get).\n"
+  ^any [^{:tag (* Field)} f ^any obj]
+  ;; the access check (java-stack-1124), before the receiver's
+  (when (not (.-override f))
+    (if (!= (bit-and (.-Modifiers (.-info f)) AccStatic) 0)
+      (checkMemberAccess (.-clazz f) nil (.GetModifiers__I f))
+      (when (!= obj nil)
+        (checkMemberAccess (.-clazz f) (GetClass obj) (.GetModifiers__I f)))))
+  (when (!= (bit-and (.-Modifiers (.-info f)) AccStatic) 0)
+    (when (!= (.-Init (.-info (.-clazz f))) nil)
+      ((.-Init (.-info (.-clazz f)))))
+    (return nil))
+  (when (== obj nil)
+    (panic (NPE)))
+  (when (not (.IsInstance_O__Z (.-clazz f) obj))
+    (panic (IllegalArgumentException_New_String (.setMessage f obj))))
+  obj)
+
+(go/method Get_O__O
+  "Get_O__O is Field.get: the value, boxed when primitive.\n"
+  ^any [^{:tag (* Field)} f ^any obj]
+  (let [o (.receiver f obj)]
+    (Box ((.-Get (.-info f)) o))))
+
+(go/method finalWritable
+  "finalWritable is Field.set's rule for a final field (java.lang.reflect.Field's javadoc, the JDK's
+FieldAccessor for a final field; JCS167): writable only when setAccessible(true) succeeded, the field is
+not static and its class is not a record (nor hidden: none in jrt). Serialization's field reflector
+writes final fields so (ObjectStreamClass's variant).\n"
+  ^bool [^{:tag (* Field)} f]
+  (and (.-override f)
+       (== (bit-and (.-Modifiers (.-info f)) AccStatic) 0)
+       (not (.IsRecord__Z (.-clazz f)))))
+
+(go/method Set_O_O__V
+  "Set_O_O__V is Field.set: IllegalAccessException for a final field but one finalWritable allows,
+the value converted as Method.invoke converts arguments (IllegalArgumentException with the JVM's
+message otherwise).\n"
+  [^{:tag (* Field)} f ^any obj ^any v]
+  (let [o (.receiver f obj)
+        t (.-Type (.-info f))]
+    (when (or (and (!= (bit-and (.-Modifiers (.-info f)) AccFinal) 0) (not (.finalWritable f)))
+              (== (.-Set (.-info f)) nil))
+      (panic (IllegalAccessException_New_String (.setMessage f v))))
+    (if (.IsPrimitive__Z t)
+      (let [(values x ok) (Unbox t v)]
+        (when (not ok)
+          (panic (IllegalArgumentException_New_String (.setMessage f v))))
+        ((.-Set (.-info f)) o x))
+      (do
+        (when (and (!= v nil) (not (.IsInstance_O__Z t v)))
+          (panic (IllegalArgumentException_New_String (.setMessage f v))))
+        ((.-Set (.-info f)) o v)))))
+
+;; Field's primitive accessors (F14's first slice, with reflection's metadata): jdk26u's
+;; FieldAccessorImpl and its Unsafe*FieldAccessorImpl subclasses, rule for rule: a get widens the
+;; field's value to the asked type (newGetIllegalArgumentException otherwise, also for a reference
+;; field), a set widens the given value to a primitive field's type (getSetMessage's
+;; IllegalArgumentException otherwise, also for a reference field; IllegalAccessException for a
+;; final field but one finalWritable allows, as Set_O_O__V: JCS167's rule, which serialization's field
+;; reflector needs)
+
+(go/method getMessage
+  "getMessage is newGetIllegalArgumentException's \"Attempt to get T field \"C.f\" with illegal
+data type conversion to U\".\n"
+  ^{:tag (* String)} [^{:tag (* Field)} f ^string to]
+  (Str (+ "Attempt to get " (.GoName (.-Type (.-info f))) " field \"" (.GoName (.-clazz f)) "." (.-Name (.-info f))
+          "\" with illegal data type conversion to " to)))
+
+(go/method setPrimMessage
+  "setPrimMessage is getSetMessage(type, value) of a primitive value.\n"
+  ^{:tag (* String)} [^{:tag (* Field)} f ^string typ ^string value]
+  (let [m (.-Modifiers (.-info f))
+        s "Can not set"]
+    (when (!= (bit-and m AccStatic) 0) (set! s (+ s " static")))
+    (when (!= (bit-and m AccFinal) 0) (set! s (+ s " final")))
+    (Str (+ s " " (.GoName (.-Type (.-info f))) " field " (.GoName (.-clazz f)) "." (.-Name (.-info f))
+            " to (" typ ")" value))))
+
+(go/method getPrim "getPrim: the field's value widened to the primitive class to.\n"
+  ^any [^{:tag (* Field)} f ^any obj ^{:tag (* Class)} to]
+  (let [o (.receiver f obj)
+        t (.-Type (.-info f))]
+    (when (not (.IsPrimitive__Z t))
+      (panic (IllegalArgumentException_New_String (.getMessage f (.-Name (.-info to))))))
+    (let [(values r ok) (widen ((.-Get (.-info f)) o) (.-desc t) (.-desc to))]
+      (when (not ok)
+        (panic (IllegalArgumentException_New_String (.getMessage f (.-Name (.-info to))))))
+      r)))
+
+(go/method setPrim "setPrim: x, of the primitive class from, widened to the field's type and set.\n"
+  [^{:tag (* Field)} f ^any obj ^any x ^{:tag (* Class)} from ^string value]
+  (let [o (.receiver f obj)
+        t (.-Type (.-info f))]
+    (when (or (and (!= (bit-and (.-Modifiers (.-info f)) AccFinal) 0) (not (.finalWritable f)))
+              (== (.-Set (.-info f)) nil))
+      (panic (IllegalAccessException_New_String (.setPrimMessage f (.-Name (.-info from)) value))))
+    (when (not (.IsPrimitive__Z t))
+      (panic (IllegalArgumentException_New_String (.setPrimMessage f (.-Name (.-info from)) value))))
+    (let [(values r ok) (widen x (.-desc from) (.-desc t))]
+      (when (not ok)
+        (panic (IllegalArgumentException_New_String (.setPrimMessage f (.-Name (.-info from)) value))))
+      ((.-Set (.-info f)) o r))))
+
+(go/method GetBoolean_O__Z "GetBoolean_O__Z is Field.getBoolean.\n" ^bool [^{:tag (* Field)} f ^any obj]
+  (assert bool (.getPrim f obj Prim_boolean)))
+(go/method SetBoolean_O_Z__V "SetBoolean_O_Z__V is Field.setBoolean.\n" [^{:tag (* Field)} f ^any obj ^bool v]
+  (.setPrim f obj v Prim_boolean (.String (StrOfBool v))))
+
+(go/method GetByte_O__B "GetByte_O__B is Field.getByte.\n" ^int8 [^{:tag (* Field)} f ^any obj]
+  (assert int8 (.getPrim f obj Prim_byte)))
+(go/method SetByte_O_B__V "SetByte_O_B__V is Field.setByte.\n" [^{:tag (* Field)} f ^any obj ^int8 v]
+  (.setPrim f obj v Prim_byte (.String (StrOfInt (conv int32 v)))))
+
+(go/method GetChar_O__C "GetChar_O__C is Field.getChar.\n" ^uint16 [^{:tag (* Field)} f ^any obj]
+  (assert uint16 (.getPrim f obj Prim_char)))
+(go/method SetChar_O_C__V "SetChar_O_C__V is Field.setChar.\n" [^{:tag (* Field)} f ^any obj ^uint16 v]
+  (.setPrim f obj v Prim_char (.String (StrOfChar v))))
+
+(go/method GetShort_O__S "GetShort_O__S is Field.getShort.\n" ^int16 [^{:tag (* Field)} f ^any obj]
+  (assert int16 (.getPrim f obj Prim_short)))
+(go/method SetShort_O_S__V "SetShort_O_S__V is Field.setShort.\n" [^{:tag (* Field)} f ^any obj ^int16 v]
+  (.setPrim f obj v Prim_short (.String (StrOfInt (conv int32 v)))))
+
+(go/method GetInt_O__I "GetInt_O__I is Field.getInt.\n" ^int32 [^{:tag (* Field)} f ^any obj]
+  (assert int32 (.getPrim f obj Prim_int)))
+(go/method SetInt_O_I__V "SetInt_O_I__V is Field.setInt.\n" [^{:tag (* Field)} f ^any obj ^int32 v]
+  (.setPrim f obj v Prim_int (.String (StrOfInt v))))
+
+(go/method GetLong_O__J "GetLong_O__J is Field.getLong.\n" ^int64 [^{:tag (* Field)} f ^any obj]
+  (assert int64 (.getPrim f obj Prim_long)))
+(go/method SetLong_O_J__V "SetLong_O_J__V is Field.setLong.\n" [^{:tag (* Field)} f ^any obj ^int64 v]
+  (.setPrim f obj v Prim_long (.String (StrOfLong v))))
+
+(go/method GetFloat_O__F "GetFloat_O__F is Field.getFloat.\n" ^float32 [^{:tag (* Field)} f ^any obj]
+  (assert float32 (.getPrim f obj Prim_float)))
+(go/method SetFloat_O_F__V "SetFloat_O_F__V is Field.setFloat.\n" [^{:tag (* Field)} f ^any obj ^float32 v]
+  (.setPrim f obj v Prim_float (FormatFloat v)))
+
+(go/method GetDouble_O__D "GetDouble_O__D is Field.getDouble.\n" ^float64 [^{:tag (* Field)} f ^any obj]
+  (assert float64 (.getPrim f obj Prim_double)))
+(go/method SetDouble_O_D__V "SetDouble_O_D__V is Field.setDouble.\n" [^{:tag (* Field)} f ^any obj ^float64 v]
+  (.setPrim f obj v Prim_double (FormatDouble v)))
+
+(go/method Ref ^any [^{:tag (* Field)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Field)} t] Field_class)
+(go/method Clone__O ^any [^{:tag (* Field)} t] (panic (CloneNotSupported t)))
+(go/func Field_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* Field) x)] ok))
+(go/func Field_Cast ^{:tag (* Field)} [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert (* Field) x)]
+    (when (not ok) (panic (ClassCast x Field_class)))
+    v))
+
+;; ---------------------------------------------------------------------------------------
+;; java.lang.reflect.InvocationHandler and Proxy
+
+(go/type InvocationHandler
+  "InvocationHandler is java.lang.reflect.InvocationHandler.\n"
+  (interface Object_I (Is_InvocationHandler [])
+    (Invoke_O_Method_O1__O ^any [^any proxy ^{:tag (* Method)} m ^{:tag (* RefArray)} args])))
+
+(go/var InvocationHandler_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.InvocationHandler" :Kind KindInterface
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.InvocationHandler"))))
+(go/func InvocationHandler_InstanceOf ^bool [^any x] (let [(values _ ok) (assert InvocationHandler x)] (dynNominal x InvocationHandler_class ok)))
+(go/func InvocationHandler_Cast
+  "InvocationHandler_Cast is the checkcast of InvocationHandler (JCS170: with it j2g's Dyn has the interface's
+method, so that a class made at run time, an interpreted handler among them, is one; the nominal check
+dynNominal's).\n"
+  ^InvocationHandler [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert InvocationHandler x)]
+    (when (not (dynNominal x InvocationHandler_class ok))
+      (panic (ClassCast x InvocationHandler_class)))
+    v))
+(go/func init
+  "init sets InvocationHandler's IsInstance (Class.isInstance of a class made at run time: the nominal check).\n"
+  []
+  (set! (.-IsInstance (.Info InvocationHandler_class)) InvocationHandler_InstanceOf))
+
+(go/var Proxy_class
+  (Define (addr (lit ClassInfo :Name "java.lang.reflect.Proxy" :Kind KindClass
+                     :Modifiers AccPublic :Super Object_class :Go "arbace/jrt.Proxy"
+                     ;; jdk26u's Proxy is Serializable (its field h, serial_classes.ae: a stream's proxy)
+                     :Interfaces (lit (slice (* Class)) Serializable_class)))))
+
+;; java.lang.reflect.Proxy's classes (JCS170 (a), the user's decision of 2026-11-08; doc/classes/
+;; JAVA-DEFERRED-TRIAGE.md, "As built: JCS170 (write-ahead)"): a proxy class is a class made at run time
+;; over j2g's Dyn (J2G-SPEC §5.12), its superclass Proxy, its methods' fns calling the handler.
+;; arbace/lang makes it (Compiler$ProxySupport.proxyClass, with jdk26u's ProxyBuilder's and
+;; ProxyGenerator's rules), through ProxyClassFor, which j2g_dyn.go sets; without the evaluator's Dyn
+;; (a world without arbace/lang) Proxy throws UnsupportedOperationException as before.
+
+(go/var ^{:tag (func [(* RefArray)] [(* Class)])
+          :doc "ProxyClassFor is the proxy class of the interfaces (Proxy.getProxyClass's cache): set by
+arbace/lang's j2g_dyn.go (Compiler$ProxySupport.proxyClass), nil in a world without the evaluator.\n"}
+  ProxyClassFor)
+
+(go/var ^{:tag sync/Map :doc "proxyClasses are the classes ProxyClassFor made (RegisterProxyClass).\n"} proxyClasses)
+
+(go/func RegisterProxyClass
+  "RegisterProxyClass records c as a class of java.lang.reflect.Proxy (Proxy.isProxyClass): called by
+j2g_dyn.go's Compiler$Dyn.defineJavaProxy.\n"
+  [^{:tag (* Class)} c]
+  (.Store proxyClasses c true))
+
+(go/func IsProxyClass
+  "IsProxyClass says whether c is a proxy class (RegisterProxyClass).\n"
+  ^bool [^{:tag (* Class)} c]
+  (let [(values _ ok) (.Load proxyClasses c)] ok))
+
+(go/type proxyFields
+  "proxyFields is a proxy's object as jrt sees it: a Dyn of arbace/lang, its fields (the handler the
+first) through dynCore's DynFields.\n"
+  (interface (DynFields ^{:tag (* (slice any))} [])))
+
+(go/func proxyHandlerField
+  "proxyHandlerField is the place of proxy p's handler (Proxy's field h): its first field.\n"
+  ^{:tag (* any)} [^any p]
+  (let [(values d ok) (assert proxyFields p)]
+    (when (or (not ok) (not (IsProxyClass (GetClass p))))
+      (panic (IllegalArgumentException_New_String (Str "not a proxy instance"))))
+    (let [f (.DynFields d)]
+      (when (== (len (deref f)) 0)
+        (set! (deref f) (make (slice any) 1)))
+      (return (addr (aget (deref f) 0))))))
+
+(go/func proxyNeeded
+  "proxyNeeded is ProxyClassFor, or UnsupportedOperationException in a world without the evaluator.\n"
+  ^{:tag (func [(* RefArray)] [(* Class)])} []
+  (when (== ProxyClassFor nil)
+    (panic (UnsupportedOperationException_New_String (Str "java.lang.reflect.Proxy"))))
+  ProxyClassFor)
+
+(go/func Proxy_NewProxyInstance_ClassLoader_Class1_InvocationHandler__O
+  "Proxy_NewProxyInstance_ClassLoader_Class1_InvocationHandler__O is Proxy.newProxyInstance: h
+required (NullPointerException), the proxy class of the interfaces (ProxyClassFor: jdk26u's checks,
+IllegalArgumentException), its object with h, made by its constructor (InvocationHandler).
+Reflector.boxArg's adaptation of an IFn to a functional interface goes through the interface's
+ClassInfo.FromFn instead (JRT-NOTES.md, proposed amendment A13).\n"
+  ^any [^ClassLoader_I loader ^{:tag (* RefArray)} interfaces ^InvocationHandler h]
+  (when (== h nil) (panic (NPE)))
+  (when (== interfaces nil) (panic (NPE)))
+  ;; AnnotationParser.annotationForMap's proxy of one of the JDK's annotation types over jrt's AnnotationInvocationHandler,
+  ;; which the evaluator's proxies do not implement (arbace.j2g.dyn: a program's own annotation types only): the annotation
+  ;; object jrt makes for its type (annotation.ae's newAnnotation, its Go type), as the closed world's recorded annotations
+  ;; are (Retention on a class defined from bytes, java-bytecode-1122)
+  (let [(values ah ok) (assert (* annotationHandler) h)]
+    (when (and ok (== (len (.-A interfaces)) 1))
+      (let [a (.-a ah)]
+        (when (and (!= (.-AnnNew (.-info (.-typ a))) nil) (not (compiledNamespaceClass (.-Name (.-info (.-typ a))))))
+          (return (newAnnotation (.-typ a) (.-names a) (.-vals a)))))))
+  (let [f (proxyNeeded)]
+    (let [c (f interfaces)]
+      (EnsureMembers (.-info c))
+      (return ((.-New (aget (.-Ctors (.-info c)) 0)) (lit (slice any) h))))))
+
+(go/func Proxy_GetInvocationHandler_O__InvocationHandler
+  "Proxy_GetInvocationHandler_O__InvocationHandler is Proxy.getInvocationHandler: the handler of a
+proxy's object, IllegalArgumentException \"not a proxy instance\" for another object.\n"
+  ^InvocationHandler [^any p]
+  (when (== p nil) (panic (NPE)))
+  ;; an annotation (JCS210 (a), annotation.ae): its AnnotationInvocationHandler
+  (let [ah (annotationHandlerOf p)]
+    (when (!= ah nil)
+      (return ah)))
+  (let [h (deref (proxyHandlerField p))]
+    (when (== h nil) (return nil))
+    (return (assert InvocationHandler h))))
+
+;; InvocationHandler.invokeDefault (queue 622, JB5, JBS52 (a)): jdk26u's Proxy.invokeDefault (java/lang/reflect/Proxy.java
+;; at baf63fb, invokeDefault and findProxyInterfaceOrElseThrow; Copyright (c) 1999, 2025, Oracle and/or its affiliates, GPL 2
+;; with the Classpath Exception: LICENSE.md) over a non-virtual invoker of the interface's default method in place of
+;; findSpecial's method handle: DefaultMethodFor, which j2g_dyn.go sets (an interpreted interface's method body, the
+;; Dyn's by key; a translated or jrt interface's default method, dynIfaceDefaults, what an Iface.super.m() of an
+;; interpreted class calls).
+
+(go/var ^{:tag (func [(* Method)] [(func [any (slice any)] [any])])
+          :doc "DefaultMethodFor is the non-virtual invoker of default method m (its interface's body run on the
+receiver, the converted arguments, the boxed result): set by arbace/lang's j2g_dyn.go, nil in a world without the
+evaluator; the invoker nil when the world has no body for it.\n"}
+  DefaultMethodFor)
+
+(go/func declaresPublic
+  "declaresPublic is the declaring class of c's public method of that name and parameters (Class.getMethod's,
+the most specific return type), nil when c has none.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c ^string n ^{:tag (slice (* Class))} ps]
+  (let [^{:tag (* reflMember)} best nil
+        ms (.publicMethods c)]
+    (range [i e ms]
+      (when (and (== (.-Name (.-m e)) n) (sameParams (.-Params (.-m e)) ps))
+        (when (or (== best nil) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e))))
+          (set! best (addr (aget ms i))))))
+    (when (== best nil) (return nil))
+    (.-decl @best)))
+
+(go/func findProxyInterface
+  "findProxyInterface is jdk26u's Proxy.findProxyInterfaceOrElseThrow: the proxy interface of proxy class pc that
+declares m's default method directly or inherits it from m's declaring interface (breadth first through each proxy
+interface's superinterfaces, the resolved method of the proxy interface m's own), else IllegalArgumentException.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} pc ^{:tag (* Method)} m]
+  (let [decl (.-clazz m)
+        what (+ "\"" (.String (.ToString__String m)))]
+    (when (not (.IsInterface__Z decl))
+      (panic (IllegalArgumentException_New_String (Str (+ what "\" is not a method declared in the proxy class")))))
+    (let [ifs (.-Interfaces (.-info pc))]
+      (range [_ i ifs]
+        (when (== i decl) (return decl)))
+      (let [indirect false
+            visited (make (map (* Class) bool))]
+        (range [_ pi ifs]
+          (aset visited pi true)
+          (let [deque (lit (slice (* Class)) pi)]
+            (while (> (len deque) 0)
+              (let [c (aget deque 0)]
+                (set! deque (subslice deque 1))
+                (if (== c decl)
+                  (do (when (== (declaresPublic pi (.-Name (.-info m)) (.-params m)) decl)
+                        (return pi))
+                      (set! indirect true))
+                  (do (aset visited c true)
+                      (range [_ si (.-Interfaces (.-info c))]
+                        (let [queued false]
+                          (range [_ q deque] (when (== q si) (set! queued true)))
+                          (when (and (not (aget visited si)) (not queued))
+                            (if (== si decl)
+                              (set! deque (append (lit (slice (* Class)) si) (spread deque)))
+                              (set! deque (append deque si))))))))))))
+        (if indirect
+          (panic (IllegalArgumentException_New_String (Str (+ what "\" is overridden directly or indirectly by the proxy interfaces"))))
+          (panic (IllegalArgumentException_New_String (Str (+ what "\" is not a method declared in the proxy class")))))))))
+
+(go/func InvocationHandler_InvokeDefault_O_Method_O1__O
+  "InvocationHandler_InvokeDefault_O_Method_O1__O is InvocationHandler.invokeDefault (jdk26u's Proxy.invokeDefault):
+NullPointerException for a null proxy or method; IllegalArgumentException for an object not of a proxy class, a method
+that is not default, one no proxy interface declares or inherits (findProxyInterface), arguments that do not convert
+(convertArgs); the access check Method.invoke's (the caller's, of the method's interface, the proxy class the target);
+then the interface's default method run on the proxy (DefaultMethodFor), whatever it throws thrown as it is.
+UnsupportedOperationException in a world without the evaluator's proxies, or when the world has no body for the method.\n"
+  ^any [^any proxy ^{:tag (* Method)} m ^{:tag (* RefArray)} args]
+  (when (or (== proxy nil) (== m nil)) (panic (NPE)))
+  (let [pc (GetClass proxy)]
+    (when (not (IsProxyClass pc))
+      (panic (IllegalArgumentException_New_String (Str "'proxy' is not a proxy instance"))))
+    (when (not (.IsDefault__Z m))
+      (panic (IllegalArgumentException_New_String (Str (+ "\"" (.String (.ToString__String m)) "\" is not a default method")))))
+    ;; jdk26u checks the caller's access whatever setAccessible said
+    (checkMemberAccess (.-clazz m) pc (.GetModifiers__I m))
+    (findProxyInterface pc m)
+    (when (== DefaultMethodFor nil)
+      (panic (UnsupportedOperationException_New_String (Str "java.lang.reflect.InvocationHandler.invokeDefault"))))
+    (let [f (DefaultMethodFor m)]
+      (when (== f nil)
+        (panic (UnsupportedOperationException_New_String
+                 (Str (+ "default method " (.String (.ToString__String m)) " is not in the Go build")))))
+      ;; the arguments as Method.invoke checks and converts them (a null for a primitive, a wrong type or count:
+      ;; IllegalArgumentException, where jdk26u's method handle's ClassCastException or NullPointerException becomes one)
+      (Box (f proxy (convertArgs (.-params m) args))))))
+
+(go/func AdaptFn
+  "AdaptFn adapts f, an IFn, to the functional interface c through c's ClassInfo.FromFn
+(§5.11, §7.11): what Reflector.boxArg does with a Proxy on the JVM. Nil when c has no
+adapter.\n"
+  ^any [^{:tag (* Class)} c ^any f]
+  (when (== (.-FromFn (.-info c)) nil)
+    (return nil))
+  ((.-FromFn (.-info c)) f))
+
+;; ---------------------------------------------------------------------------------------
+;; Class: the member lists (J2G-SPEC §5.11; Class.getMethods' algorithm, PublicMethods)
+
+(go/type reflMember "reflMember is a member table entry with the class whose table lists it.\n"
+  (struct ^{:tag (* Class)} decl ^{:tag (* MethodInfo)} m ^{:tag (* FieldInfo)} f))
+
+(go/var ^{:tag sync/Map} publicMethodsCache)
+(go/var ^{:tag sync/Map} publicFieldsCache)
+
+(go/func ClearReflectionCaches
+  "ClearReflectionCaches forgets the public member lists computed so far, of every class: a class
+made at run time had its members published again (the Java forms' sibling classes,
+doc/STANDALONE-NOTES.md, SA90 (b)), and its subclasses' lists hold them too.\n"
+  []
+  (.Clear publicMethodsCache)
+  (.Clear publicFieldsCache))
+
+(go/method publicMethods
+  "publicMethods computes Class.getMethods' list once per class: the public methods the class
+declares, then its superclass's public methods, then its superinterfaces' non-static ones,
+merged as java.lang.PublicMethods merges them (an override knocks out what it overrides, a
+class's method knocks out an interface's of the same signature, unrelated interfaces' are
+kept); an interface does not list Object's methods.\n"
+  ^{:tag (slice reflMember)} [^{:tag (* Class)} c]
+  (let [(values v ok) (.Load publicMethodsCache c)]
+    (when ok
+      (return (assert (slice reflMember) v))))
+  (let [^{:tag (map string int)} index (make (map string int))
+        ^{:tag (slice (slice reflMember))} lists nil
+        merge (fn [^reflMember e]
+                (let [k (+ (.-Name (.-m e)) (paramList (.-Params (.-m e))))
+                      (values i ok) (aget index k)]
+                  (when (not ok)
+                    (aset index k (len lists))
+                    (set! lists (append lists (lit (slice reflMember) e)))
+                    (return))
+                  (aset lists i (mergeMethod (aget lists i) e))))]
+    (when (and (!= (.-Kind (.-info c)) KindPrimitive) (!= (.-Kind (.-info c)) KindArray))
+      (EnsureMembers (.-info c))
+      (range [i _ (.-Methods (.-info c))]
+        (let [m (addr (aget (.-Methods (.-info c)) i))]
+          (when (!= (bit-and (.-Modifiers m) AccPublic) 0)
+            (merge (lit reflMember :decl c :m m))))))
+    (let [s (.-Super (.-info c))]
+      (when (!= s nil)
+        (range [_ e (.publicMethods s)]
+          (merge e))))
+    (range [_ i (.-Interfaces (.-info c))]
+      (when (!= (.-Kind (.-info c)) KindArray)
+        (range [_ e (.publicMethods i)]
+          (when (== (bit-and (.-Modifiers (.-m e)) AccStatic) 0)
+            (merge e)))))
+    (let [^{:tag (slice reflMember)} out nil]
+      (range [_ l lists]
+        (set! out (append out (spread l))))
+      (let [(values v _) (.LoadOrStore publicMethodsCache c out)]
+        (assert (slice reflMember) v)))))
+
+(go/func mergeMethod
+  "mergeMethod is PublicMethods.MethodList.merge: l holds the methods of one name and
+parameter list.\n"
+  ^{:tag (slice reflMember)} [^{:tag (slice reflMember)} l ^reflMember e]
+  (let [dc (.-decl e)
+        rt (.-Return (.-m e))
+        ^{:tag (slice reflMember)} out nil]
+    (range [_ x l]
+      (if (!= (.-Return (.-m x)) rt)
+        (set! out (append out x))
+        (let [xc (.-decl x)]
+          (if (== (.IsInterface__Z dc) (.IsInterface__Z xc))
+            (do
+              (when (.assignableFrom dc xc)
+                (return l))
+              (when (not (.assignableFrom xc dc))
+                (set! out (append out x))))
+            (when (.IsInterface__Z dc)
+              (return l))))))
+    (append out e)))
+
+(go/method declaredMethodInfo
+  "declaredMethodInfo: the entry of the method name(params) in c's own table, nil if none.\n"
+  ^{:tag (* MethodInfo)} [^{:tag (* Class)} c ^string name ^{:tag (slice (* Class))} params ^bool publicOnly]
+  (EnsureMembers (.-info c))
+  (range [i _ (.-Methods (.-info c))]
+    (let [m (addr (aget (.-Methods (.-info c)) i))]
+      (when (and (== (.-Name m) name) (sameParams (.-Params m) params)
+                 (or (not publicOnly) (!= (bit-and (.-Modifiers m) AccPublic) 0)))
+        (return m))))
+  nil)
+
+(go/method GetMethods__Method1
+  "GetMethods__Method1 is Class.getMethods: a new Method per member.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [ms (.publicMethods c)
+        a (NewRefArray Method_class (conv int32 (len ms)))]
+    (range [i e ms]
+      (aset (.-A a) i (newMethod (.-decl e) (.-m e))))
+    a))
+
+(go/method GetDeclaredMethods__Method1
+  "GetDeclaredMethods__Method1 is Class.getDeclaredMethods: the methods of the class's own
+member table (all its methods when the table lists its declared members, J2G-SPEC §16 Q13;
+else its public ones).\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (EnsureMembers (.-info c))
+  (let [ms (.-Methods (.-info c))
+        a (NewRefArray Method_class (conv int32 (len ms)))]
+    (range [i _ ms]
+      (aset (.-A a) i (newMethod c (addr (aget ms i)))))
+    a))
+
+(go/func paramsOf
+  "paramsOf: the classes of a Class[] argument (null as no parameters).\n"
+  ^{:tag (slice (* Class))} [^{:tag (* RefArray)} a]
+  (when (== a nil)
+    (return nil))
+  (let [ps (make (slice (* Class)) (len (.-A a)))]
+    (range [i x (.-A a)]
+      (when (!= x nil)
+        (aset ps i (assert (* Class) x))))
+    ps))
+
+(go/method methodToString
+  "methodToString is Class.methodToString: C.name(T1,T2), the text of NoSuchMethodException.\n"
+  ^{:tag (* String)} [^{:tag (* Class)} c ^string name ^{:tag (slice (* Class))} params]
+  (let [ns (make (slice string) (len params))]
+    (range [i p params]
+      (if (== p nil)
+        (aset ns i "null")
+        (aset ns i (.-Name (.-info p)))))
+    (Str (+ (.-Name (.-info c)) "." name "(" (strings/Join ns ",") ")"))))
+
+(go/method GetMethod_String_Class1__Method
+  "GetMethod_String_Class1__Method is Class.getMethod: the public member method of that name
+and those parameter classes (the declaring class's, its superclasses', its superinterfaces'
+non-static ones); of several with different return types the one whose return type is most
+specific; NoSuchMethodException otherwise.\n"
+  ^{:tag (* Method)} [^{:tag (* Class)} c ^{:tag (* String)} name ^{:tag (* RefArray)} types]
+  (let [n (.String (NN name))
+        ps (paramsOf types)
+        ^{:tag (* reflMember)} best nil]
+    (range [i e (.publicMethods c)]
+      (when (and (== (.-Name (.-m e)) n) (sameParams (.-Params (.-m e)) ps))
+        (when (or (== best nil) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e))))
+          (set! best (addr (aget (.publicMethods c) i))))))
+    (when (== best nil)
+      (panic (NoSuchMethodException_New_String (.methodToString c n ps))))
+    (newMethod (.-decl @best) (.-m @best))))
+
+(go/method GetDeclaredMethod_String_Class1__Method
+  "GetDeclaredMethod_String_Class1__Method is Class.getDeclaredMethod over the class's own
+table.\n"
+  ^{:tag (* Method)} [^{:tag (* Class)} c ^{:tag (* String)} name ^{:tag (* RefArray)} types]
+  (let [n (.String (NN name))
+        ps (paramsOf types)
+        m (.declaredMethodInfo c n ps false)]
+    (when (== m nil)
+      (panic (NoSuchMethodException_New_String (.methodToString c n ps))))
+    (newMethod c m)))
+
+;; fields
+
+(go/method publicFields
+  "publicFields computes Class.getFields' list once per class: the public fields the class
+declares, then those of its superinterfaces (recursively, each interface once), then its
+superclass's.\n"
+  ^{:tag (slice reflMember)} [^{:tag (* Class)} c]
+  (let [(values v ok) (.Load publicFieldsCache c)]
+    (when ok
+      (return (assert (slice reflMember) v))))
+  (let [^{:tag (slice reflMember)} out nil
+        ^{:tag (map (* Class) bool)} seen (make (map (* Class) bool))
+        ^{:tag (func [(* Class)])} walk nil]
+    (set! walk
+          (fn [^{:tag (* Class)} k]
+            (when (aget seen k)
+              (return))
+            (aset seen k true)
+            (EnsureMembers (.-info k))
+            (range [i _ (.-Fields (.-info k))]
+              (let [f (addr (aget (.-Fields (.-info k)) i))]
+                (when (!= (bit-and (.-Modifiers f) AccPublic) 0)
+                  (set! out (append out (lit reflMember :decl k :f f))))))
+            (range [_ s (.-Interfaces (.-info k))]
+              (walk s))))
+    (when (and (!= (.-Kind (.-info c)) KindPrimitive) (!= (.-Kind (.-info c)) KindArray))
+      (walk c)
+      (when (!= (.-Super (.-info c)) nil)
+        (range [_ e (.publicFields (.-Super (.-info c)))]
+          (when (not (aget seen (.-decl e)))
+            (set! out (append out e))))))
+    (let [(values v _) (.LoadOrStore publicFieldsCache c out)]
+      (assert (slice reflMember) v))))
+
+(go/method GetFields__Field1 "GetFields__Field1 is Class.getFields.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [fs (.publicFields c)
+        a (NewRefArray Field_class (conv int32 (len fs)))]
+    (range [i e fs]
+      (aset (.-A a) i (newField (.-decl e) (.-f e))))
+    a))
+
+(go/method GetField_String__Field
+  "GetField_String__Field is Class.getField: the first public field of that name in
+getFields' order; NoSuchFieldException(name) otherwise.\n"
+  ^{:tag (* Field)} [^{:tag (* Class)} c ^{:tag (* String)} name]
+  (let [n (.String (NN name))]
+    (range [_ e (.publicFields c)]
+      (when (== (.-Name (.-f e)) n)
+        (return (newField (.-decl e) (.-f e)))))
+    (panic (NoSuchFieldException_New_String name))))
+
+(go/method GetDeclaredFields__Field1 "GetDeclaredFields__Field1 is Class.getDeclaredFields.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (EnsureMembers (.-info c))
+  (let [fs (.-Fields (.-info c))
+        a (NewRefArray Field_class (conv int32 (len fs)))]
+    (range [i _ fs]
+      (aset (.-A a) i (newField c (addr (aget fs i)))))
+    a))
+
+(go/method GetDeclaredField_String__Field
+  "GetDeclaredField_String__Field is Class.getDeclaredField over the class's own table.\n"
+  ^{:tag (* Field)} [^{:tag (* Class)} c ^{:tag (* String)} name]
+  (let [n (.String (NN name))]
+    (EnsureMembers (.-info c))
+    (range [i _ (.-Fields (.-info c))]
+      (when (== (.-Name (aget (.-Fields (.-info c)) i)) n)
+        (return (newField c (addr (aget (.-Fields (.-info c)) i))))))
+    (panic (NoSuchFieldException_New_String name))))
+
+;; constructors
+
+(go/method ctors ^{:tag (* RefArray)} [^{:tag (* Class)} c ^bool publicOnly]
+  (let [^{:tag (slice any)} ks nil]
+    (when (and (!= (.-Kind (.-info c)) KindPrimitive) (!= (.-Kind (.-info c)) KindArray)
+               (!= (.-Kind (.-info c)) KindInterface) (!= (.-Kind (.-info c)) KindAnnotation))
+      (EnsureMembers (.-info c))
+      (range [i _ (.-Ctors (.-info c))]
+        (let [k (addr (aget (.-Ctors (.-info c)) i))]
+          (when (or (not publicOnly) (!= (bit-and (.-Modifiers k) AccPublic) 0))
+            (set! ks (append ks (newConstructor c k)))))))
+    (let [a (NewRefArray Constructor_class (conv int32 (len ks)))]
+      (copy (.-A a) ks)
+      a)))
+
+(go/method GetConstructors__Constructor1 "GetConstructors__Constructor1 is Class.getConstructors.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (.ctors c true))
+
+(go/method GetDeclaredConstructors__Constructor1
+  "GetDeclaredConstructors__Constructor1 is Class.getDeclaredConstructors.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (.ctors c false))
+
+(go/method findCtor ^{:tag (* Constructor)} [^{:tag (* Class)} c ^{:tag (* RefArray)} types ^bool publicOnly]
+  (let [ps (paramsOf types)]
+    (range [_ k (.-A (.ctors c publicOnly))]
+      (when (sameParams (.-params (assert (* Constructor) k)) ps)
+        (return (assert (* Constructor) k))))
+    (panic (NoSuchMethodException_New_String (.methodToString c "<init>" ps)))))
+
+(go/method GetConstructor_Class1__Constructor
+  "GetConstructor_Class1__Constructor is Class.getConstructor: NoSuchMethodException
+C.<init>(T1,T2) when no public constructor takes those classes.\n"
+  ^{:tag (* Constructor)} [^{:tag (* Class)} c ^{:tag (* RefArray)} types]
+  (.findCtor c types true))
+
+(go/method GetDeclaredConstructor_Class1__Constructor
+  "GetDeclaredConstructor_Class1__Constructor is Class.getDeclaredConstructor.\n"
+  ^{:tag (* Constructor)} [^{:tag (* Class)} c ^{:tag (* RefArray)} types]
+  (.findCtor c types false))
+
+;; ---------------------------------------------------------------------------------------
+;; Class: the other reflective methods
+
+(go/method Is_Type [^{:tag (* Class)} c])
+
+(go/method GetTypeName__String "GetTypeName__String is Class.getTypeName (int[], java.lang.String[][]).\n"
+  ^{:tag (* String)} [^{:tag (* Class)} c]
+  (Str (typeName c)))
+
+(go/method GetDeclaringClass__Class
+  "GetDeclaringClass__Class is Class.getDeclaringClass: the enclosing class of a member class
+(ClassInfo.Declaring), else null.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c]
+  (declaringOf c))
+
+
+
+;; ---- step 5 phase 2B: more of Class's members for the REPL (jdk26u's Class.java)
+
+(go/method AsSubclass_Class__Class "AsSubclass_Class__Class is Class.asSubclass: this, or
+ClassCastException with this class's toString.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c ^{:tag (* Class)} sup]
+  (when (.IsAssignableFrom_Class__Z (NN sup) c)
+    (return c))
+  (panic (ClassCastException_New_String (.ToString__String c))))
+
+(go/method ComponentType__Class "ComponentType__Class is Class.componentType: an array's
+component type, else null.\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c]
+  (.-comp c))
+
+(go/method ArrayType__Class "ArrayType__Class is Class.arrayType: the class of arrays of c;
+UnsupportedOperationException for void and for an array of 255 dimensions (Array.newInstance's
+IllegalArgumentException in the JDK's).\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c]
+  (when (or (== c Prim_void) (>= (arrayRank c) 255))
+    (panic (UnsupportedOperationException_New)))
+  (.ArrayClass c))
+
+(go/func descriptorOf ^string [^{:tag (* Class)} c]
+  (cond
+    (.IsArray__Z c) (return (+ "[" (descriptorOf (.-comp c))))
+    (.IsPrimitive__Z c)
+    (switch (.-Name (.-info c))
+      (case ["boolean"] (return "Z")) (case ["byte"] (return "B")) (case ["char"] (return "C"))
+      (case ["short"] (return "S")) (case ["int"] (return "I")) (case ["long"] (return "J"))
+      (case ["float"] (return "F")) (case ["double"] (return "D")) (default (return "V"))))
+  (let [b (conv (slice byte) (.-Name (.-info c)))]
+    (range [i x b]
+      (when (== x \.)
+        (aset b i \/)))
+    (+ "L" (conv string b) ";")))
+
+(go/method DescriptorString__String "DescriptorString__String is Class.descriptorString (I,
+[Ljava/lang/String;).\n"
+  ^{:tag (* String)} [^{:tag (* Class)} c]
+  (Str (descriptorOf c)))
+
+(go/method IsHidden__Z ^bool [^{:tag (* Class)} c] false)
+(go/method IsSealed__Z "IsSealed__Z is Class.isSealed (JBS54 (a)): the class info's Sealed, which j2g sets for a translated class
+its forms declare sealed and for an enum with a constant's class body, jrt for its own sealed classes (init below) and
+the interpreter for its classes likewise (CFGo.setPermitted); never an array's or a primitive type's.\n"
+  ^bool [^{:tag (* Class)} c]
+  (.-Sealed (.-info c)))
+
+(go/func init
+  "init marks jrt's hand-written classes that java.base's class files declare sealed (JBS54 (a)), their permitted
+subclasses in the attributes' order (Reference's java.lang.ref.FinalReference, which jrt does not have, left out).\n"
+  []
+  (let [seal (fn [^{:tag (* Class)} c ^{:tag (slice (* Class))} ps]
+               (set! (.-Sealed (.Info c)) true)
+               (set! (.-Permits (.Info c)) ps))]
+    (seal Executable_class (lit (slice (* Class)) Constructor_class Method_class))
+    (seal Thread_Builder_class (lit (slice (* Class)) Thread_Builder_OfPlatform_class Thread_Builder_OfVirtual_class))
+    (seal Thread_Builder_OfVirtual_class (lit (slice (* Class)) virtualBuilder_class))
+    (seal Thread_Builder_OfPlatform_class (lit (slice (* Class)) platformBuilder_class))
+    (seal Reference_class (lit (slice (* Class)) PhantomReference_class SoftReference_class WeakReference_class))))
+
+(go/method GetPermittedSubclasses__Class1
+  "GetPermittedSubclasses__Class1 is Class.getPermittedSubclasses (JBS54 (a)): null for a class not sealed, else its
+permitted subclasses of the closed world in the order of javac's PermittedSubclasses attribute (a permitted class outside
+the world left out, as the JVM leaves out one it cannot load), a run-time class's by name, those ForName finds now, a new
+array each call.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (let [info (.-info c)]
+    (when (not (.-Sealed info))
+      (return nil))
+    (when (== (len (.-PermitNames info)) 0)
+      (return (classArray (.-Permits info))))
+    (let [ps (append (make (slice (* Class)) 0 (+ (len (.-Permits info)) (len (.-PermitNames info)))) (spread (.-Permits info)))]
+      (range [_ n (.-PermitNames info)]
+        (let [k (ForName n)]
+          (when (!= k nil)
+            (set! ps (append ps k)))))
+      (classArray ps))))
+
+(go/method GetNestHost__Class "GetNestHost__Class is Class.getNestHost: the outermost enclosing
+class (arrays and primitives: themselves).\n"
+  ^{:tag (* Class)} [^{:tag (* Class)} c]
+  (let [h c]
+    (while (!= (.-Declaring (.-info h)) nil)
+      (set! h (.-Declaring (.-info h))))
+    h))
+
+(go/func Class_ForPrimitiveName_String__Class "Class_ForPrimitiveName_String__Class is
+Class.forPrimitiveName: the primitive class of that name (void included), else null.\n"
+  ^{:tag (* Class)} [^{:tag (* String)} name]
+  (Class_GetPrimitiveClass_String__Class name))
+
+(go/method NewInstance__O "NewInstance__O is the deprecated Class.newInstance: the nullary
+constructor's newInstance, with InstantiationException when there is none and the
+constructor's exception rethrown as is.\n"
+  ^any [^{:tag (* Class)} c]
+  (let [^{:tag (* Constructor)} k nil
+        exc (runCatching (fn [] (set! k (.findCtor c (NewRefArray Class_class 0) false))))]
+    (when (!= exc nil)
+      (let [ie (InstantiationException_New_String (.GetName__String c))]
+        (.InitCause_Throwable__Throwable ie exc)
+        (panic ie)))
+    (let [^any r nil
+          exc2 (runCatching (fn [] (set! r (.NewInstance_O1__O k (NewRefArray Object_class 0)))))]
+      (when (!= exc2 nil)
+        (let [(values ite ok) (assert (* InvocationTargetException) exc2)]
+          (when ok
+            (panic (.GetTargetException__Throwable ite))))
+        (panic exc2))
+      r)))
+
+(go/method GetPackageName__String
+  "GetPackageName__String is Class.getPackageName: java.lang for int and int[] as for
+Object; interned, as the JDK's (ObjectStreamClass.packageEquals compares the names with ==: a
+package-private writeReplace or readResolve inherited, EnumSet's, was not found).\n"
+  ^{:tag (* String)} [^{:tag (* Class)} c]
+  (while (.IsArray__Z c)
+    (set! c (.-comp c)))
+  (when (.IsPrimitive__Z c)
+    (return (Intern "java.lang")))
+  (let [n (.-Name (.-info c))
+        i (strings/LastIndexByte n \.)]
+    (when (< i 0)
+      (return (Intern "")))
+    (Intern (subslice n _ i))))
+
+
+(go/method IsSynthetic__Z ^bool [^{:tag (* Class)} c] (!= (bit-and (.-Modifiers (.-info c)) AccSynthetic) 0))
+
+
+
+(go/method GetEnumConstants__O1
+  "GetEnumConstants__O1 is Class.getEnumConstants: a copy of ClassInfo.Enum's array, null for
+a class that is not an enum.\n"
+  ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (when (== (.-Enum (.-info c)) nil)
+    (return nil))
+  (when (!= (.-Init (.-info c)) nil)
+    ((.-Init (.-info c))))
+  (.Copy ((.-Enum (.-info c)))))
+
+(go/method GetClassLoader__ClassLoader
+  "GetClassLoader__ClassLoader is Class.getClassLoader: null (the bootstrap loader) for
+primitive types and the JDK's classes (java., javax., jdk., sun.), the application loader
+otherwise; arrays have their component's. A proxy class (jdk.proxyN's included) is the
+application loader's: the loader its maker passes, ObjectInputStream.resolveProxyClass's
+latestUserDefinedLoader and the callers' own (queue 466: ResolveProxyClass), not recorded.\n"
+  ^ClassLoader_I [^{:tag (* Class)} c]
+  ;; a class defined from bytes: its defining loader (defineclass.ae; java-bytecode-1122)
+  (let [(values l ok) (DefiningLoader c)]
+    (when ok (return l)))
+  (when (!= (.-comp c) nil)
+    (let [(values l ok) (DefiningLoader (elementOf c))]
+      (when ok (return l))))
+  (when (IsProxyClass c)
+    (return appLoader))
+  (when (== (classPlace c) "module java.base of loader 'bootstrap'")
+    (return nil))
+  appLoader)
+
+(go/func Class_ForName_String_Z_ClassLoader__Class
+  "Class_ForName_String_Z_ClassLoader__Class is Class.forName(name, initialize, loader): for a loader that is not a
+built-in one its loadClass(name) (defineclass.ae; java-bytecode-1122), for the application loader also a class of its
+class path (classpath.ae), else the registry's class, initialized when asked.\n"
+  ^{:tag (* Class)} [^{:tag (* String)} name ^bool initialize ^ClassLoader_I loader]
+  (when (and (not (builtinLoaderKey loader)) (not (strings/HasPrefix (.String (NN name)) "[")))
+    (let [c (loaderForName loader name)]
+      (when (== c nil)
+        ;; a loadClass that returns null: ClassNotFoundException, as HotSpot's forName raises it
+        (panic (ClassNotFoundException_New_String name)))
+      (when (and initialize (!= (.-Init (.-info c)) nil))
+        ((.-Init (.-info c))))
+      (return c)))
+  (let [n (.String (NN name))
+        ^{:tag (* Class)} c nil]
+    ;; the application loader's: the class it defined or the closed world's, else one of its class path (classpath.ae's
+    ;; appLoad; an array class's element class by it), else the registry's latest of that name as before
+    (when (== (loaderKey loader) (addr (.-ClassLoader appLoader)))
+      (if (strings/HasPrefix n "[")
+        (set! c (appLoadArray n))
+        (set! c (appLoad n))))
+    (when (== c nil)
+      (set! c (ForName n)))
+    (when (or (== c nil) (.IsPrimitive__Z c))
+      (panic (ClassNotFoundException_New_String name)))
+    (when (and initialize (!= (.-Init (.-info c)) nil))
+      ((.-Init (.-info c))))
+    c))
+
+;; ---------------------------------------------------------------------------------------
+;; The Class objects of jrt's classes that have only static members (their member tables
+;; are in reflect_tables.ae)
+
+(go/var
+  [Math_class
+   (Define (addr (lit ClassInfo :Name "java.lang.Math" :Kind KindClass :Modifiers (bit-or AccPublic AccFinal)
+                      :Super Object_class :Go "arbace/jrt.Math")))]
+  [StrictMath_class
+   (Define (addr (lit ClassInfo :Name "java.lang.StrictMath" :Kind KindClass :Modifiers (bit-or AccPublic AccFinal)
+                      :Super Object_class :Go "arbace/jrt.StrictMath")))]
+  [StringLatin1_class
+   (Define (addr (lit ClassInfo :Name "java.lang.StringLatin1" :Kind KindClass :Modifiers AccFinal
+                      :Super Object_class :Go "arbace/jrt.StringLatin1")))]
+  [StringUTF16_class
+   (Define (addr (lit ClassInfo :Name "java.lang.StringUTF16" :Kind KindClass :Modifiers AccFinal
+                      :Super Object_class :Go "arbace/jrt.StringUTF16")))]
+  [ThrowableTracer_class
+   (Define (addr (lit ClassInfo :Name "jdk.internal.event.ThrowableTracer" :Kind KindClass :Modifiers AccPublic
+                      :Super Object_class :Go "arbace/jrt.ThrowableTracer")))]
+  ;; LockSupport (JRT-NOTES.md, "Concurrency"): before, the REPL knew it as a name only
+  [LockSupport_class
+   (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.LockSupport" :Kind KindClass
+                      :Modifiers (bit-or AccPublic AccFinal) :Super Object_class :Go "arbace/jrt.LockSupport")))])
+
+;; Math's and StrictMath's constants (static final fields, §6.1)
+(go/const
+  [^{:tag float64 :val 3.141592653589793 :doc "Math_PI is Math.PI.\n"} Math_PI 3.141592653589793]
+  [^{:tag float64 :val 2.718281828459045} Math_E 2.718281828459045]
+  [^{:tag float64 :val 6.283185307179586} Math_TAU 6.283185307179586]
+  [^{:tag float64 :val 3.141592653589793} StrictMath_PI 3.141592653589793]
+  [^{:tag float64 :val 2.718281828459045} StrictMath_E 2.718281828459045]
+  [^{:tag float64 :val 6.283185307179586} StrictMath_TAU 6.283185307179586])

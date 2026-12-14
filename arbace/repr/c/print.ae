@@ -1,0 +1,882 @@
+;; repr/c's printer: C forms back to C text (doc/c/SPEC.md). Mode :lines is cemit's canonical spelling
+;; (go-whim https://github.com/arbace/go-whim at 80c49bf53cd6340487ac623f3d6d135b77ac1db6,
+;; crefactor/cemit: one declarator a declaration, braces on every body, one statement a line, four spaces
+;; an indent, the source's parentheses kept, a recovered macro invocation printed in place of its
+;; expansion), licensed to Arbace under the EPL-1.0 (doc/C23-SURVEY.md, CS37 (a)), here printed from the
+;; forms' values (N1, N2); mode :full gives the original text back. The rest is Arbace's own.
+
+(ns arbace.repr.c.print
+  "C text from C forms (doc/c/SPEC.md; doc/C23-SURVEY.md, \"As built: C3b\"): `print-unit` prints a
+  unit's forms in mode :lines (cemit's canonical spelling, CS23 (a)); `print-full` gives a unit read in
+  mode :full back byte for byte. Precedence: the source's parentheses are the forms' (:c/paren,
+  :c/aparen), and the printer adds those C's grammar needs for forms written by hand."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *std* :c23)
+
+(defn- fail [^String msg x] (throw (ex-info (str "print: " msg ": " (pr-str x)) {:c/print true})))
+
+;; ---------------------------------------------------------------------------------------------
+;; Literals (§8)
+
+(defn- utf8 ^String [^String s]
+  ;; a string's UTF-8 bytes as one char a byte (the output is written as ISO-8859-1)
+  (String. (.getBytes s "UTF-8") "ISO-8859-1"))
+
+(defn- oct3 ^String [^long b] (format "\\%03o" b))
+
+(defn- esc-byte
+  "One byte of a string or character literal's body (one char a byte)."
+  ^String [^long b quote next-q]
+  (cond
+    (= b 10) "\\n" (= b 9) "\\t" (= b 13) "\\r"
+    (= b 92) "\\\\"
+    (= b (long (int quote))) (str "\\" quote)
+    (and (= b 63) next-q) "\\?" ; no trigraph
+    (or (< b 32) (= b 127)) (oct3 b)
+    :else (str (char b))))
+
+(defn- quote-bytes ^String [bytes quote]
+  (let [b (StringBuilder.) v (vec bytes)]
+    (.append b (str quote))
+    (doseq [i (range (count v))]
+      (.append b (esc-byte (long (v i)) quote (= 63 (get v (inc i))))))
+    (.append b (str quote))
+    (str b)))
+
+(defn- string-bytes [x]
+  (cond
+    (string? x) (map #(bit-and (long %) 0xff) (.getBytes ^String x "UTF-8"))
+    (and (seq? x) (= (first x) 'byte-string)) (mapcat string-bytes (rest x))
+    (integer? x) [(long x)]
+    :else (fail "not a string part" x)))
+
+(defn- byte-literal
+  "A narrow string literal: a string's characters (escaped where C needs it), a byte-string's integers
+  as octal escapes."
+  ^String [x]
+  (let [b (StringBuilder. "\"")
+        parts (if (and (seq? x) (= (first x) 'byte-string)) (rest x) [x])
+        units (vec (mapcat (fn [p] (if (string? p) (map #(long (int %)) p) [[:byte (long p)]])) parts))]
+    (dotimes [i (count units)]
+      (let [u (units i)
+            nq (= 63 (get units (inc i)))]
+        (if (vector? u)
+          (let [c (long (second u))] (.append b (if (< c 0x80) (esc-byte c \" nq) (oct3 c))))
+          (if (< (long u) 0x80) (.append b (esc-byte u \" nq)) (.append b (char u))))))
+    (.append b "\"")
+    (str b)))
+
+(defn- wide-literal ^String [prefix x]
+  (cond
+    (string? x) (str prefix "\"" (apply str (map (fn [cp]
+                                                   (let [cp (long cp)]
+                                                     (cond
+                                                       (< cp 0x80) (esc-byte cp \" false)
+                                                       :else (String. (Character/toChars (int cp))))))
+                                                 (.toArray (.codePoints ^String x))))
+                     "\"")
+    (and (seq? x) (= (first x) 'code-units))
+    (str/join " " (map (fn [u] (if (string? u) (wide-literal prefix u) (str prefix "\"\\x" (Long/toHexString (long u)) "\""))) (rest x)))
+    :else (fail "wide string" x)))
+
+(defn- char-literal ^String [prefix c]
+  (let [cp (if (char? c) (long (int c)) (long c))]
+    (cond
+      (and (= prefix "") (< cp 0x80)) (quote-bytes [cp] \')
+      (= prefix "") (str "L" (char-literal "L*" cp))
+      :else
+      (let [p (if (= prefix "L*") "" prefix)]
+        (str p "'"
+             (cond
+               (< cp 0x80) (let [q (quote-bytes [cp] \')] (subs q 1 (dec (count q))))
+               (or (<= 0xD800 cp 0xDFFF) (and (= p "u8") (>= cp 0x80))) (str "\\x" (Long/toHexString cp))
+               :else (String. (Character/toChars (int cp))))
+             "'")))))
+
+(def ^:private float-suffix
+  {'float "f" 'long-double "L" '_Decimal32 "df" '_Decimal64 "dd" '_Decimal128 "dl" '_Decimal64x "d64x" '_Float16 "f16" '_Float32 "f32"
+   '_Float64 "f64" '_Float128 "f128" '_Float32x "f32x" '_Float64x "f64x" '__bf16 "bf16" '__float128 "q" '__float80 "w"})
+
+(def ^:private int-suffix
+  {'unsigned "u" 'long "l" 'unsigned-long "ul" 'long-long "ll" 'unsigned-long-long "ull" 'int "" '__int128 ""})
+
+(defn- float-text ^String [x]
+  (cond
+    (instance? Double x) (let [s (Double/toString (double x))] s)
+    (instance? java.math.BigDecimal x) (let [s (.toString ^java.math.BigDecimal x)]
+                                         (if (or (str/includes? s ".") (str/includes? s "E")) s (str s ".")))
+    (ratio? x) (float-text (java.math.BigDecimal. (str (double x))))
+    :else (fail "floating value" x)))
+
+(defn- int-text ^String [x] (str (bigint x)))
+
+(declare type-name expr-str)
+
+(defn literal-text
+  "A literal's C text: [text precedence] (a negative number is a unary minus: 2)."
+  [x]
+  (cond
+    (nil? x) ["nullptr" 0]
+    (true? x) ["true" 0]
+    (false? x) ["false" 0]
+    (char? x) [(char-literal "" x) 0]
+    (string? x) [(byte-literal x) 0]
+    (integer? x) [(int-text x) (if (neg? x) 2 0)]
+    (or (float? x) (decimal? x) (ratio? x)) [(float-text x) (if (neg? x) 2 0)]
+    (and (seq? x) (= (first x) 'byte-string)) [(byte-literal x) 0]
+    (and (seq? x) (= (first x) 'imaginary)) (let [[t p] (literal-text (second x))] [(str t "i") p])
+    ;; CS291 (a): a constant gcc's lexer rejects, printed as written
+    (and (seq? x) (= (first x) 'c/bad-lit)) [(nth x 2) 0]
+    (and (seq? x) (= (first x) 'lit))
+    (let [[_ t v] x]
+      (cond
+        (and (seq? t) ('#{bit-int unsigned-bit-int} (first t))) [(str (int-text v) (if (= (first t) 'bit-int) "wb" "uwb")) 0]
+        (and (seq? t) (= (first t) 'complex)) (literal-text v)
+        (char? v) [(char-literal ({'unsigned-char "u8" 'unsigned-short "u" 'unsigned "U" 'int "L"} t "") v) 0]
+        (or (string? v) (and (seq? v) ('#{code-units byte-string} (first v))))
+        (if (= t 'unsigned-char)
+          [(str "u8" (byte-literal v)) 0]
+          [(wide-literal ({'int "L" 'unsigned-short "u" 'unsigned "U"} t) v) 0])
+        (and (integer? v) (= t 'unsigned-char)) [(str "u8'\\x" (Long/toHexString (long v)) "'") 0]
+        (and (integer? v) (= t 'unsigned-short)) [(str "u'\\x" (Long/toHexString (long v)) "'") 0]
+        (and (integer? v) (= t 'unsigned-__int128)) [(str "0x" (.toString (biginteger v) 16)) 0]
+        (integer? v) [(str (int-text v) (or (int-suffix t) (fail "integer type" t))) 0]
+        :else [(str (float-text v) (or (float-suffix t) (fail "floating type" t))) 0]))
+    :else nil))
+
+;; ---------------------------------------------------------------------------------------------
+;; Attributes (§5.6)
+
+(defn- attr-name ^String [s] (if (namespace s) (str (namespace s) "::" (name s)) (name s)))
+
+(defn- attr-one ^String [a]
+  (if (vector? a)
+    (let [[nm & args] a]
+      (str (attr-name nm) "(" (str/join ", " (map-indexed (fn [i x] (if (and (string? x) (or (:c/tokens (meta a)) (and (namespace nm) (not (#{"gnu" "__gnu__"} (namespace nm))))))
+                                                                     x
+                                                                     (expr-str x 15 (meta a) (inc i))))
+                                                          args)) ")"))
+    (attr-name a)))
+
+(defn attrs-str
+  "An attribute vector's text: runs of C23 attributes as one [[...]], each GNU specifier as itself."
+  ^String [v]
+  (when (some? v)
+   (if (empty? v)
+    "[[]]"
+    (let [gnu? #(and (seq? %) ('#{__attribute__ __declspec} (first %)))
+          parts (partition-by gnu? v)]
+      (str/join " " (mapcat (fn [run]
+                              (if (gnu? (first run))
+                                ;; (__declspec "TEXT"): Microsoft's specifier, its tokens as written (the converter's)
+                                (map #(if (= '__declspec (first %))
+                                        (str "__declspec(" (second %) ")")
+                                        (str "__attribute__((" (str/join ", " (map attr-one (rest %))) "))"))
+                                     run)
+                                [(str "[[" (str/join ", " (map attr-one run)) "]]")]))
+                            parts))))))
+
+(defn- join-sp ^String [& parts] (str/join " " (remove str/blank? (map str (remove nil? parts)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Types (§5): a type form printed as specifiers and a declarator around a name
+
+(def ^:private quals '#{const volatile restrict _Nonnull __seg_gs __seg_fs})
+
+(defn- leading-quals
+  "The qualifiers wrapped around a type form, outermost first (review 031's finding G: a declare-specs printed from its words
+  writes them before the words); with `atomic?` (the converter's :c/atomic-qual mark) an `(atomic T)` wrapper is the qualifier
+  _Atomic, not the specifier (CS237)."
+  ([t] (leading-quals t false))
+  ([t atomic?]
+   (loop [t t qs []] (if (and (seq? t) (or (quals (first t)) (and atomic? (= 'atomic (first t))))) (recur (second t) (conj qs (first t))) qs))))
+
+(declare struct-spec enum-spec params-str)
+
+(defn- c23-typeof? [t] (and (#{:c23 :gnu23 :c2y :gnu2y} *std*) (not (:c/gnu (meta t)))))
+
+(defn- base-spec ^String [t base]
+  (cond
+    (= t 'c/base) (or base (fail "c/base outside a group" t))
+    (symbol? t) (str/replace (name t) "-" " ")
+    (and (seq? t) (= (first t) 'c/id)) (second t)
+    (seq? t)
+    (case (first t)
+      (struct union) (struct-spec t)
+      enum (enum-spec t)
+      complex (str "_Complex " (base-spec (second t) base))
+      bit-int (str "_BitInt(" (expr-str (second t) 15 (meta t) 1) ")")
+      unsigned-bit-int (str "unsigned _BitInt(" (expr-str (second t) 15 (meta t) 1) ")")
+      ;; C23's spelling at C23 and later unless the converter marked GNU's (:c/gnu: gcc's __typeof__ keeps _Noreturn)
+      typeof (str (if (c23-typeof? t) "typeof(" "__typeof__(") (expr-str (second t) 16 nil nil) ")")
+      typeof-unqual (str (if (c23-typeof? t) "typeof_unqual(" "__typeof_unqual__(") (expr-str (second t) 16 nil nil) ")")
+      typeof-type (str (if (c23-typeof? t) "typeof(" "__typeof__(") (type-name (second t)) ")")
+      typeof-unqual-type (str (if (c23-typeof? t) "typeof_unqual(" "__typeof_unqual__(") (type-name (second t)) ")")
+      atomic (str "_Atomic(" (type-name (second t)) ")")
+      (fail "type form" t))
+    :else (fail "type" t)))
+
+(defn- lead-attrs
+  "The attributes written before the type specifiers (the declaration's): :c/decl-attrs less :c/type-attrs, which stood
+  after them (CS140)."
+  [m]
+  (let [da (:c/decl-attrs m) ta (:c/type-attrs m)]
+    (if (seq ta)
+      (let [n (- (count da) (count ta))] (when (pos? n) (vec (take n da))))
+      da)))
+
+(defn- type-attrs-str ^String [m] (when (seq (:c/type-attrs m)) (attrs-str (:c/type-attrs m))))
+
+(defn- spec-meta-str ^String [m]
+  (when (seq m)
+    (join-sp (attrs-str (lead-attrs m))
+             (when (contains? m :c/alignas) (str "_Alignas(" (expr-str (:c/alignas m) 15 nil nil) ")"))
+             (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")")))))
+
+(defn- words-spec
+  "A declaration's type specifiers as written, from the converter's :c/bad-specs words (CS203 (a), CS221 (a), CS232 (a)):
+  the words joined, `_BitInt` with the width of the base type form `t`; nil when the words are not a vector or `t` is a
+  form the words cannot spell (a struct's, typeof's, _Atomic's: the normalized type then)."
+  ^String [words t]
+  (when (vector? words)
+    (let [u (if (and (seq? t) (= (first t) 'complex)) (second t) t)]
+      (cond
+        (and (seq? u) ('#{bit-int unsigned-bit-int} (first u)) (= 1 (count (filter #{"_BitInt"} words))))
+        (str/join " " (map #(if (= % "_BitInt") (str "_BitInt(" (expr-str (second u) 15 (meta u) 1) ")") %) words))
+        (and (or (symbol? u) (and (seq? u) (= (first u) 'c/id))) (not-any? #{"_BitInt"} words)) (str/join " " words)
+        :else nil))))
+
+(defn- qual-head?
+  "Whether a type form begins with a qualifier: const, volatile, ... or an (atomic T) whose T does (the qualifier _Atomic)."
+  [t]
+  (and (seq? t) (or (contains? quals (first t)) (and (= 'atomic (first t)) (qual-head? (second t))))))
+
+(defn split-type
+  "A type form around the declarator text `inner`: [specifiers declarator] (no type: implicit int); with `words` (a
+  declared name's :c/bad-specs) the base's specifiers as written (words-spec)."
+  ([t inner base] (split-type t inner base nil))
+  ([t ^String inner base words]
+  (loop [t (if (nil? t) 'int t) inner inner]
+    (cond
+      ;; qualifiers: on a pointer after its *, else before the base; an (atomic T) of a qualified T is the qualifier _Atomic
+      ;; (`_Atomic const volatile int`: _Atomic(T) of a qualified T is a constraint violation, 6.7.3.5)
+      (qual-head? t)
+      (let [[qs x] (loop [t t qs []] (if (qual-head? t) (recur (second t) (conj qs (first t))) [qs t]))
+            qname #(if (= 'atomic %) "_Atomic" (name %))]
+        (if (and (seq? x) (= (first x) '*))
+          (let [ptr (str "*" (when-let [a (:c/attrs (meta x))] (str (attrs-str a) " ")) (str/join " " (map qname qs)) (when (seq inner) " "))
+                [_ u] x
+                in (str ptr inner)
+                in (if (and (seq? u) ('#{array fn} (first u))) (str "(" in ")") in)]
+            (recur u in))
+          (let [[s d] (split-type x inner base words)] [(str (str/join " " (map qname qs)) " " s) d])))
+      (and (seq? t) (= (first t) '*))
+      (let [[_ u] t
+            in (str "*" (when-let [a (:c/attrs (meta t))] (str (attrs-str a) " ")) inner)
+            in (if (and (seq? u) ('#{array fn} (first u))) (str "(" in ")") in)]
+        (recur u in))
+      (and (seq? t) (= (first t) 'array))
+      (let [m (meta t)
+            [size u] (if (= 3 (count t)) [(nth t 1) (nth t 2)] [nil (nth t 1)])
+            q (str/join " " (concat (when (:c/static m) ["static"]) (map name (:c/quals m))))
+            sz (cond (= size '*) "*" (some? size) (expr-str size 15 m 1) :else "")]
+        (recur u (str inner "[" (join-sp q sz) "]" (when-let [a (:c/attrs m)] (str " " (attrs-str a))))))
+      (and (seq? t) (= (first t) 'fn))
+      (let [[_ ps r] t]
+        (recur r (str inner "(" (params-str ps) ")" (when-let [a (:c/attrs (meta t))] (str " " (attrs-str a))))))
+      :else
+      (let [t (if (nil? t) 'int t)
+            m (meta t)
+            s (or (when-not (= t 'c/base) (words-spec words t)) (base-spec t base))]
+        [(join-sp (spec-meta-str (:c/spec m)) s) inner])))))
+
+(defn type-name
+  "A type form as a type name (a cast's, sizeof's): its specifiers' metadata (:c/spec) first."
+  ^String [t]
+  (let [sm (when (instance? arbace.lang.IMeta t) (:c/spec (meta t)))
+        t (if sm (vary-meta t dissoc :c/spec) t)
+        [s d] (split-type t "" nil)]
+    (join-sp (spec-meta-str sm) s (type-attrs-str sm) d)))
+
+(defn- implicit
+  "A declaration's specifiers, the int of an implicit int left out (its qualifiers kept)."
+  [^String s m]
+  (if (:c/implicit-int m)
+    (let [ws (str/split (str/trim (str s)) #" ")]
+      (str/join " " (if (= (last ws) "int") (butlast ws) ws)))
+    s))
+
+(declare decl-head)
+
+(defn params-str ^String [ps]
+  (if (:c/kr (meta ps))
+    (str/join ", " (map name ps))
+    (str/join ", "
+              (map (fn [p]
+                     (cond
+                       (= p '&) "..."
+                       (= p 'void) "void"
+                       (and (or (symbol? p) (and (seq? p) (= (first p) 'c/id))) (contains? (meta p) :tag))
+                       (let [m (meta p)
+                             nm (if (seq? p) (second p) (name p))
+                             [s d] (split-type (:tag m) (str nm (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) nil (:c/bad-specs m))]
+                         (join-sp (decl-head m) (implicit s m) (type-attrs-str m) d (attrs-str (:c/after-attrs m))))
+                       :else (let [m (meta p)] (join-sp (decl-head (:c/spec m)) (type-name (if (:c/spec m) (vary-meta p dissoc :c/spec) p)) (type-attrs-str (:c/spec m))))))
+                   ps))))
+
+(defn- members-str [ms indent]
+  (let [pad (apply str (repeat (inc indent) "    "))]
+    (str/join (map (fn [m]
+                     (str pad
+                          (cond
+                            (and (seq? m) (= (first m) 'c/static-assert)) ((resolve 'arbace.repr.c.print/static-assert-str) m)
+                            (and (seq? m) (= (first m) 'c/bits)) (let [[_ t n] m] (str (type-name t) " : " (expr-str n 15 (meta m) 2) ";"))
+                            (and (seq? m) (= (first m) 'c/group))
+                            (let [[_ base & fs] m
+                                  [bs _] (split-type base "" nil)]
+                              (str bs " " (str/join ", " (map (fn [f] (let [mm (meta f) [_ d] (split-type (:tag mm) (name f) bs)] d)) fs)) ";"))
+                            ;; an anonymous member, also a qualified one (`const struct { ... };`, the kernel's struct vm_fault:
+                            ;; kernel-demo K1; it was printed as a member named by its member list)
+                            (and (seq? m) ('#{struct union enum} (first (loop [t m] (if (and (seq? t) (quals (first t))) (recur (second t)) t)))))
+                            (let [mm (meta m)] (str (join-sp (decl-head (:c/spec mm)) (type-name (vary-meta m dissoc :c/spec :c/after-attrs)) (type-attrs-str (:c/spec mm)) (attrs-str (:c/after-attrs mm))) ";"))
+                            :else
+                            (let [mm (meta m)
+                                  nm (if (seq? m) (second m) (name m))
+                                  [s d] (split-type (:tag mm) (str nm (when-let [a (:c/attrs mm)] (str " " (attrs-str a)))) nil (:c/bad-specs mm))
+                                  bits (when (contains? mm :c/bits)
+                                         (str " : " (if-let [bm (:c/bits-meta mm)]
+                                                      (if-let [t (:c/macro bm)] t (str "(" (expr-str (:c/bits mm) 16 nil nil) ")"))
+                                                      (expr-str (:c/bits mm) 15 nil nil))))]
+                              (str (join-sp (decl-head mm) s (type-attrs-str mm) (str d bits) (attrs-str (:c/after-attrs mm))) ";")))
+                          "\n"))
+                   ms))))
+
+(def ^:dynamic *indent* 0)
+
+(defn struct-spec ^String [t]
+  (let [m (meta t)
+        kw (name (first t))
+        [tag ms] (cond (= 3 (count t)) [(nth t 1) (nth t 2)]
+                       (vector? (second t)) [nil (second t)]
+                       :else [(second t) nil])
+        head (join-sp kw (attrs-str (:c/attrs m)) (when tag (if (seq? tag) (second tag) (name tag))))]
+    (if ms
+      (str head " {\n" (members-str ms *indent*) (apply str (repeat *indent* "    ")) "}"
+           (when-let [a (:c/end-attrs m)] (str " " (attrs-str a))))
+      head)))
+
+(declare directive-str)
+
+(def ^:private list-directive-heads '#{c/include c/define c/undef c/pragma c/directive})
+
+(defn- list-directive? [x] (and (seq? x) (contains? list-directive-heads (first x))))
+
+(defn list-items-str
+  "CS329 (a): a list's items ([:el text] or [:dir form]) as the text inside its braces: the elements a comma apart, a directive on
+  a line of its own, the main file's commas around it as its form records them (:c/comma-before, :c/comma-after)."
+  ^String [items]
+  (let [b (StringBuilder.)]
+    (loop [xs (seq items) prev nil]
+      (if-let [[k v] (first xs)]
+        (if (= k :el)
+          (do (when (= prev :el) (.append b ", ")) (.append b ^String v) (recur (next xs) :el))
+          (let [m (meta v)]
+            (when (and (= prev :el) (:c/comma-before m)) (.append b ","))
+            (when-not (and (pos? (.length b)) (= \newline (.charAt b (dec (.length b))))) (.append b "\n"))
+            (.append b ^String (directive-str v)) (.append b "\n")
+            (when (:c/comma-after m) (.append b ","))
+            (recur (next xs) :dir)))
+        (str b)))))
+
+(defn enum-spec ^String [t]
+  (let [m (meta t)
+        [tag es] (cond (= 3 (count t)) [(nth t 1) (nth t 2)]
+                       (vector? (second t)) [nil (second t)]
+                       :else [(second t) nil])
+        head (str (join-sp "enum" (attrs-str (:c/attrs m)) (when tag (if (seq? tag) (second tag) (name tag))))
+                  (when-let [u (:c/underlying m)] (str " : " (cond-> (type-name u) (:c/underlying-implicit m) (implicit {:c/implicit-int true})))))
+        en (fn [e]
+             (let [em (meta e)
+                   a (when-let [a (:c/attrs em)] (str " " (attrs-str a)))]
+               (if (vector? e)
+                 (let [[nm v] e] (str (if (seq? nm) (second nm) (name nm)) a " = " (expr-str v 15 em 1)))
+                 (str (if (seq? e) (second e) (name e)) a))))]
+    (if es
+      (str head " { " (list-items-str (map #(if (list-directive? %) [:dir %] [:el (en %)]) es)) " }")
+      head)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Expressions (§7.4-§7.9): text and precedence (0 primary, 1 postfix, 2 unary, 3 cast, 4 * / %,
+;; 5 + -, 6 shifts, 7 relational, 8 equality, 9 &, 10 ^, 11 |, 12 &&, 13 ||, 14 ?:, 15 assignment,
+;; 16 comma)
+
+(def ^:private binops
+  {'* [4 "*"] '/ [4 "/"] '% [4 "%"] '+ [5 "+"] '- [5 "-"] '<< [6 "<<"] '>> [6 ">>"] '< [7 "<"] '> [7 ">"]
+   '<= [7 "<="] '>= [7 ">="] '== [8 "=="] '!= [8 "!="] 'bit-and [9 "&"] 'bit-xor [10 "^"] 'bit-or [11 "|"]
+   'and [12 "&&"] 'or [13 "||"] 'comma [16 ","]})
+
+(def ^:private assign-ops
+  {'+ "+=" '- "-=" '* "*=" '/ "/=" '% "%=" '<< "<<=" '>> ">>=" 'bit-and "&=" 'bit-xor "^=" 'bit-or "|="})
+
+(declare expr init-str stmt-expr-str)
+
+(defn- prefix ^String [^String op ^String operand]
+  (if (and (seq operand) (= (last op) (first operand)) (#{\+ \- \&} (first operand)))
+    (str op " " operand)
+    (str op operand)))
+
+(defn- designation-str [d]
+  (cond
+    (keyword? d) (str "." (name d))
+    (vector? d) (str "[" (expr-str (first d) 15 (meta d) 0) " ... " (expr-str (second d) 15 (meta d) 1) "]")
+    :else (str "[" (expr-str d 16 nil nil) "]")))
+
+(defn init-str
+  "An initializer list's elements, as (init ...) and compound-lit hold them: the text inside its braces (the directives among
+  them on their own lines, CS329 (a))."
+  ^String [els pm off]
+  (let [els (vec els)]
+    (loop [i 0 out []]
+      (if (< i (count els))
+        (let [x (els i)]
+          (cond
+            (keyword? x) (recur (+ i 2) (conj out [:el (str "." (name x) " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))]))
+            (and (seq? x) (= (first x) 'at))
+            (recur (+ i 2) (conj out [:el (str (apply str (map-indexed (fn [j d] (if (and (seq? d) false) "" (designation-str d))) (rest x)))
+                                               " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))]))
+            (and (seq? x) (= (first x) 'c/embed)) (fail "#embed in an initializer" x)
+            (list-directive? x) (recur (inc i) (conj out [:dir x]))
+            :else (recur (inc i) (conj out [:el (expr-str x 15 pm (+ off i))]))))
+        (list-items-str out)))))
+
+(defn- head-name [x] (when (symbol? x) x))
+
+(defn expr
+  "A form's text and precedence."
+  [x]
+  (let [m (meta x)]
+    (cond
+      (and m (:c/macro m)) [(:c/macro m) 0]
+      (and m (:c/paren m)) [(str "(" (first (expr (vary-meta x dissoc :c/paren))) ")") 0]
+      :else
+      (or (literal-text x)
+          (cond
+            (symbol? x) [(name x) 0]
+            (keyword? x) (fail "a keyword as an expression" x)
+            (vector? x) (fail "a vector as an expression" x)
+            (seq? x)
+            (let [[h & args] x
+                  a (fn [i need] (expr-str (nth x i) need m i))]
+              (case h
+                c/id [(second x) 0]
+                init [(str "{" (init-str (rest x) m 1) "}") 0]
+                (+ -) (if (= 1 (count args))
+                        [(prefix (name h) (a 1 3)) 2]
+                        (let [[p op] (binops h)]
+                          [(str/join (str " " op " ") (cons (a 1 p) (map #(a % (dec p)) (range 2 (count x))))) p]))
+                (* / % << >> < > <= >= == != bit-and bit-xor bit-or and or)
+                (let [[p op] (binops h)]
+                  [(str/join (str " " op " ") (cons (a 1 p) (map #(a % (dec p)) (range 2 (count x))))) p])
+                comma [(str/join ", " (cons (a 1 16) (map #(a % 15) (range 2 (count x))))) 16]
+                set! (if (= 3 (count x))
+                       [(str (a 1 2) " = " (a 2 15)) 15]
+                       [(str (a 1 2) " " (or (assign-ops (nth x 2)) (fail "assignment operator" x)) " " (a 3 15)) 15])
+                aset [(str (a 1 1) "[" (a 2 16) "] = " (a 3 15)) 15]
+                inc! [(str (a 1 1) "++") 1]
+                dec! [(str (a 1 1) "--") 1]
+                pre-inc! [(str "++" (a 1 2)) 2]
+                pre-dec! [(str "--" (a 1 2)) 2]
+                addr [(prefix "&" (a 1 3)) 2]
+                (arbace.core/deref clojure.core/deref deref) [(str "*" (a 1 3)) 2]
+                not [(str "!" (a 1 3)) 2]
+                bit-not [(str "~" (a 1 3)) 2]
+                sizeof (let [s (a 1 2)] [(if (.startsWith ^String s "(") (str "sizeof" s) (str "sizeof " s)) 2])
+                alignof (let [s (a 1 2)] [(if (.startsWith ^String s "(") (str "__alignof__" s) (str "__alignof__ " s)) 2])
+                sizeof-type [(str "sizeof(" (type-name (nth x 1)) ")") 2]
+                alignof-type [(str "_Alignof(" (type-name (nth x 1)) ")") 2]
+                label-addr [(str "&&" (name (nth x 1))) 2]
+                real [(str "__real__ " (a 1 2)) 2]
+                imag [(str "__imag__ " (a 1 2)) 2]
+                conv [(str "(" (type-name (nth x 1)) ")" (a 2 3)) 3]
+                ? (if (= 4 (count x))
+                    [(str (a 1 13) " ? " (a 2 16) " : " (a 3 14)) 14]
+                    [(str (a 1 13) " ?: " (a 2 14)) 14])
+                aget [(str (a 1 1) "[" (a 2 16) "]") 1]
+                -> [(str (a 1 1) (apply str (map #(str "->" (name %)) (drop 2 x)))) 1]
+                compound-lit (let [scs (filter #(get m %) [:static :thread_local :constexpr :register :auto :extern])]
+                               [(str "(" (join-sp (str/join " " (map #(if (= % :thread_local) "_Thread_local" (name %)) scs)) (type-name (nth x 1))) "){"
+                                     (init-str (drop 2 x) m 2) "}") 1])
+                stmt-expr [(stmt-expr-str (rest x)) 0]
+                generic [(str "_Generic(" (if (:c/type m) (type-name (nth x 1)) (a 1 15)) ", "
+                              (str/join ", " (map (fn [[t v :as as]]
+                                                    (str (if (= t :default) "default" (type-name t)) ": " (expr-str v 15 (meta as) 1)))
+                                                  (drop 2 x)))
+                              ")") 0]
+                va-arg [(str "__builtin_va_arg(" (a 1 15) ", " (type-name (nth x 2)) ")") 0]
+                offsetof [(str "__builtin_offsetof(" (type-name (nth x 1)) ", " (name (nth x 2))
+                               (apply str (map (fn [d] (if (keyword? d) (str "." (name d)) (str "[" (expr-str d 16 nil nil) "]"))) (drop 3 x)))
+                               ")") 0]
+                types-compatible? [(str "__builtin_types_compatible_p(" (type-name (nth x 1)) ", " (type-name (nth x 2)) ")") 0]
+                bit-cast [(str "__builtin_bit_cast(" (type-name (nth x 1)) ", " (a 2 15) ")") 0]
+                c/call [(str (a 1 1) "(" (str/join ", " (map #(a % 15) (range 2 (count x)))) ")") 1]
+                (cond
+                  (and (symbol? h) (.startsWith (name h) ".-") (= 2 (count x)))
+                  [(str (a 1 1) "." (subs (name h) 2)) 1]
+                  :else
+                  [(str (a 0 1) "(" (str/join ", " (map #(a % 15) (range 1 (count x)))) ")") 1])))
+            :else (fail "expression" x))))))
+
+(defn expr-str
+  "The text of `x`, child `i` of a form whose metadata is `pm`, parenthesized when its precedence is
+  looser than `need`."
+  ^String [x need pm i]
+  (let [macro (get-in pm [:c/amacro i])
+        paren (contains? (:c/aparen pm) i)
+        outer (contains? (:c/aparen-outer pm) i)]
+    (cond
+      macro (if outer (str "(" macro ")") macro)
+      paren (str "(" (first (expr x)) ")")
+      :else (let [[s p] (expr x)
+                  outer (:c/paren-outer (meta x))
+                  s (if outer (str "(" s ")") s)
+                  p (if outer 0 p)]
+              (if (> (long p) (long need)) (str "(" s ")") s)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Declarations (§6)
+
+(defn decl-head
+  "A declaration's leading words from its name's metadata: attributes, alignment, storage classes,
+  function specifiers."
+  ^String [m]
+  (when m
+    (join-sp (attrs-str (lead-attrs m))
+             (when (contains? m :c/alignas) (str "_Alignas(" (expr-str (:c/alignas m) 15 nil nil) ")"))
+             (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
+             (when (:typedef m) "typedef")
+             (when (:extern m) "extern") (when (:static m) "static") (when (:thread_local m) "_Thread_local")
+             (when (:auto m) "auto") (when (:register m) "register") (when (:constexpr m) "constexpr")
+             (when (:inline m) "inline") (when (:noreturn m) "_Noreturn")
+             (attrs-str (:c/list-attrs m)))))
+
+(defn- nm-str ^String [x] (if (seq? x) (second x) (name x)))
+
+(defn declarator-str
+  "A declared name's [specifiers declarator] from its metadata (its :tag the type)."
+  [x base]
+  (let [m (meta x)
+        [s d] (split-type (:tag m) (str (nm-str x) (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) base (:c/bad-specs m))]
+    [(join-sp (decl-head m) (implicit s m) (type-attrs-str m)) d]))
+
+(defn- decl-tail ^String [m]
+  (join-sp (:c/asm-label m) (attrs-str (:c/after-attrs m))))
+
+(defn asm-str
+  "An asm statement's text, without its `;` (SPEC §7.9, kernel-demo K1): `__asm__ __volatile__ __inline__ goto (\"template\" :
+  outputs : inputs : clobbers : labels)`, the sections up to the last the form holds, each operand `[name] \"constraint\" (expr)`;
+  the spellings GNU's, a keyword in every mode."
+  ^String [f]
+  (let [m (meta f)
+        [_ tmpl & kvs] f
+        kv (apply hash-map kvs)
+        ks (take-while #(contains? kv %) [:outputs :inputs :clobbers :goto])
+        _ (when (not= (count ks) (count kv)) (fail "asm sections" f))
+        op (fn [o]
+             (let [om (meta o)
+                   [nm c e] (if (vector? (first o)) o (cons nil o))
+                   i (if nm 1 0)]
+               (str (when nm (str "[" (first nm) "] ")) (expr-str c 16 om i) " (" (expr-str e 16 om (inc i)) ")")))
+        sec (fn [k]
+              (let [v (get kv k) vm (meta v)]
+                (str/join ", " (case k
+                                 (:outputs :inputs) (map op v)
+                                 :clobbers (map-indexed (fn [i c] (expr-str c 16 vm i)) v)
+                                 :goto (map name v)))))]
+    (str "__asm__" (when (:volatile m) " __volatile__") (when (:inline m) " __inline__") (when (:goto m) " goto")
+         " (" (expr-str tmpl 16 m 1)
+         (apply str (map (fn [k] (let [t (sec k)] (if (= "" t) " :" (str " : " t)))) ks))
+         ")")))
+
+(defn static-assert-str ^String [f]
+  (let [[_ e msg] f m (meta f)]
+    (str "_Static_assert(" (expr-str e 15 m 1) (when (some? msg) (str ", " (expr-str msg 15 m 2))) ");")))
+
+(defn var-str
+  "A c/var, c/declare or c/typedef as [specifiers declarator-with-initializer]."
+  [f base]
+  (let [m (meta f)]
+    (case (first f)
+      c/var (let [x (second f)
+                  [s d] (declarator-str x base)
+                  xm (meta x)
+                  ;; kernel-demo K1: gcc's __auto_type with its declaration's words and qualifiers (`static const __auto_type x`)
+                  s (if (:c/auto-type xm)
+                      (join-sp (decl-head xm) (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) (:c/auto-quals xm))) "__auto_type")
+                      s)
+                  init (when (= 3 (count f)) (str " = " (expr-str (nth f 2) 15 m 2)))]
+              [s (str (join-sp d (decl-tail xm)) init)])
+      c/declare (let [[_ x ps] f]
+                  (if ps
+                    (let [x (vary-meta x assoc :tag (list 'fn ps (:tag (meta ps))))
+                          [s d] (declarator-str x base)
+                          s (implicit s (meta ps))]
+                      [s (join-sp d (decl-tail (meta x)))])
+                    (let [[s d] (declarator-str x base)] [s (join-sp d (decl-tail (meta x)))])))
+      c/typedef (let [[_ x t] f
+                      x (vary-meta x assoc :tag t :typedef true)
+                      [s d] (declarator-str x base)]
+                  [s (join-sp d (decl-tail (meta x)))]))))
+
+(declare stmts-str)
+
+(def ^:private pad-cache (mapv #(apply str (repeat % "    ")) (range 64)))
+(defn- pad ^String [] (if (< *indent* 64) (pad-cache *indent*) (apply str (repeat *indent* "    "))))
+
+(defn- end-attrs ^String [m] (when-let [a (:c/decl-end-attrs m)] (str " " (attrs-str a))))
+
+(defn decl-str
+  "A declaration form's text (one line, or more for a definition), without the indent of its first line."
+  ^String [f]
+  (let [m (meta f)]
+    (cond
+      (:c/macro-stmt m) (:c/macro-stmt m)
+      :else
+      (case (first f)
+        (c/var c/declare c/typedef) (let [[s d] (var-str f nil)] (str (join-sp s d) (end-attrs m) ";"))
+        (c/struct c/union c/enum) (str (join-sp (decl-head m) (type-name (with-meta (cons (symbol (name (first f))) (rest f)) m))
+                                                 ;; kernel-demo K1: a tag's definition with attributes after its `}` that the declaration
+                                                 ;; holds (an enum's: `enum e { A } __attribute__((__packed__));`, :c/type-attrs)
+                                                 (type-attrs-str m))
+                                        (end-attrs m) ";")
+        c/declare-specs (str (join-sp (decl-head (assoc m :typedef (:c/typedef m))) (implicit (let [qs (leading-quals (second f) (:c/atomic-qual m))
+                                                                                                ws (words-spec (:c/bad-specs m) (nth (iterate second (second f)) (count qs)))]
+                                                                                            (if ws (join-sp (str/join " " (map #(if (= 'atomic %) "_Atomic" (name %)) qs)) ws) (type-name (second f)))) m) (type-attrs-str m)) (end-attrs m) ";")
+        c/group (let [[_ base & fs] f
+                      [bs _] (split-type base "" nil)
+                      parts (map #(var-str % bs) fs)
+                      head (join-sp (decl-head (merge (meta (second (first fs))) (when (= (first (first fs)) 'c/typedef) {:typedef true}))) bs)]
+                  (str head " " (str/join ", " (map second parts)) (end-attrs m) ";"))
+        c/static-assert (static-assert-str f)
+        c/asm (str (asm-str f) ";")
+        c/attr-decl (str (attrs-str (vec (rest f))) ";")
+        c/local-labels (str "__label__ " (str/join ", " (map name (rest f))) ";")
+        c/defn ((resolve 'arbace.repr.c.print/defn-str) f)
+        (fail "declaration" f)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Directives (§9.2)
+
+(defn directive-str ^String [f]
+  (case (first f)
+    c/include (str (if (some #{:next} f) "#include_next " "#include ") (second f))
+    c/define (if (= 4 (count f))
+               (let [[_ n ps body] f]
+                 (str "#define " n "(" (str/join ", " (loop [ps (seq ps) out []]
+                                                       (if-let [p (first ps)]
+                                                         (if (= p '&)
+                                                           (if (second ps) (recur (nnext ps) (conj out (str (second ps) "..."))) (recur (next ps) (conj out "...")))
+                                                           (recur (next ps) (conj out (str p))))
+                                                         out)))
+                      ")" (when (seq body) (str " " body))))
+               (let [[_ n body] f] (str "#define " n (when (seq body) (str " " body)))))
+    c/undef (str "#undef " (second f))
+    c/pragma (str "#pragma " (second f))
+    c/directive (second f)))
+
+(def directive-heads '#{c/include c/define c/undef c/pragma c/directive})
+
+(defn directive? [f] (and (seq? f) (directive-heads (first f))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Statements (§7.2, §7.3)
+
+(defn- line [^StringBuilder b ^String s] (.append b (pad)) (.append b s) (.append b "\n"))
+
+(def ^:private decl-heads '#{c/var c/declare c/typedef c/struct c/union c/enum c/group c/static-assert c/defn c/local-labels c/declare-specs})
+
+(defn- label? [f] (and (seq? f) ('#{label case default} (first f))))
+
+(defn- outdent [^StringBuilder b ^String s]
+  (binding [*indent* (max 0 (dec *indent*))] (line b s)))
+
+(declare stmt!)
+
+(defn- block!
+  "A body: braced, or (bare, the source's) its statements indented, ; for none."
+  ([^StringBuilder b items] (block! b items false))
+  ([^StringBuilder b items bare]
+   (if bare
+     (binding [*indent* (inc *indent*)] (if (seq items) (stmts-str b items) (line b ";")))
+     (do (line b "{")
+         (binding [*indent* (inc *indent*)] (stmts-str b items))
+         (line b "}")))))
+
+(defn- branch! [^StringBuilder b s bare]
+  (if (and (seq? s) (= (first s) 'do) (empty? (dissoc (meta s) :line)))
+    (block! b (rest s) bare)
+    (block! b [s] bare)))
+
+(defn- binding-forms
+  "A let's binding vector as declaration forms."
+  [v]
+  (loop [v (seq v) out []]
+    (if-not v
+      out
+      (let [x (first v)]
+        (if (and (seq? x) (or (decl-heads (first x)) (directive? x)))
+          (recur (next v) (conj out x))
+          (recur (nnext v) (conj out (with-meta (list 'c/var x (second v)) (meta v)))))))))
+
+(defn- for-init ^String [v]
+  (cond
+    (empty? v) ";"
+    (and (= 1 (count v)) (not (and (seq? (first v)) (decl-heads (first (first v)))))) (str (expr-str (first v) 16 (meta v) 0) ";")
+    :else
+    (let [fs (binding-forms v)
+          parts (map #(var-str % nil) fs)]
+      (str (first (first parts)) " " (str/join ", " (map second parts)) ";"))))
+
+(defn- sel-init
+  "A C2y selection statement's declaration, `int i = 42; ` (the let block's bindings the print made it from), or \"\"."
+  ^String [m]
+  (if-let [i (::sel-init m)] (str i " ") ""))
+
+(defn- stmt! [^StringBuilder b s nxt]
+  (let [m (meta s)]
+    (cond
+      (and m (:c/macro-stmt m)) (line b (:c/macro-stmt m))
+      (and m (:c/macro-part m)) nil ; CS274 (a): the invocation printed before it made it
+      (directive? s) (.append b (str (directive-str s) "\n"))
+      (not (seq? s)) (line b (str (expr-str s 16 nil nil) ";"))
+      :else
+      (let [[h & args] s
+            attr (when-let [a (:c/attrs m)] (str (attrs-str a) " "))]
+        (when (and attr (not (label? s))) (line b (str/trim attr)))
+        (case h
+          do (block! b args)
+          let (let [[v & body] args
+                    sel (first body)]
+                (if (and (:c/sel-decl m) (= 1 (count body)) (seq? sel) ('#{when if cond switch} (first sel))
+                         (not-any? directive? (binding-forms v)))
+                  ;; CS194 (a): the block a C2y selection statement's declaration made, printed as that statement
+                  ;; (`if (int i = 42; i > 10)`), which the read makes the same block again
+                  (stmt! b (vary-meta sel assoc ::sel-init (for-init v)) nxt)
+                  (do (doseq [f (binding-forms v)]
+                        (if (directive? f) (stmt! b f nil) (line b (decl-str f))))
+                      (stmts-str b body))))
+          when (do (line b (str "if (" (sel-init m) (expr-str (first args) 16 m 1) ")")) (block! b (rest args) (:c/bare m)))
+          if (do (line b (str "if (" (sel-init m) (expr-str (first args) 16 m 1) ")"))
+                 (branch! b (second args) (contains? (:c/bare m) 2))
+                 (line b "else")
+                 (branch! b (nth args 2) (contains? (:c/bare m) 3)))
+          cond (loop [cl (seq args) first? true i 1]
+                 (when cl
+                   (let [[c s] cl]
+                     (if (= c :else)
+                       (do (line b "else") (branch! b s (contains? (:c/bare m) (inc i))))
+                       (do (line b (str (if first? (str "if (" (sel-init m)) "else if (") (expr-str c 16 m i) ")"))
+                           (branch! b s (contains? (:c/bare m) (inc i)))
+                           (recur (nnext cl) false (+ i 2)))))))
+          switch (do (line b (str "switch (" (sel-init m) (expr-str (first args) 16 m 1) ")")) (block! b (rest args) (:c/bare m)))
+          while (do (line b (str "while (" (expr-str (first args) 16 m 1) ")")) (block! b (rest args) (:c/bare m)))
+          do-while (do (line b "do") (block! b (rest args) (:c/bare m)) (line b (str "while (" (expr-str (first args) 16 m 1) ");")))
+          for (let [[init c st & body] args
+                    cs (if (= c '_) "" (str " " (expr-str c 16 m 2)))
+                    ss (if (= st '_) "" (str " " (expr-str st 16 m 3)))]
+                (line b (str "for (" (for-init init) cs ";" ss ")"))
+                (block! b body (:c/bare m)))
+          label (let [as (:c/attrs m)]
+                  (if (and (nil? nxt) (seq as) (every? #(and (seq? %) (= '__attribute__ (first %))) as))
+                    ;; GNU's attributes of a label stand after its colon: a label ending its block (C23 6.8.2) with them
+                    ;; (c23-labels-3.c's `e: __attribute__((unused))`), no null statement after it, which would take them
+                    (outdent b (str (name (first args)) ": " (attrs-str as)))
+                    (outdent b (str attr (name (first args)) ":" (when (or (nil? nxt) (and (seq? nxt) (= 'let (first nxt)))) " ;")))))
+          ;; a range's end may be nullptr, nil (c23-nullptr-6.c's `case 1 ... nullptr:`): the form's length tells a range
+          case (outdent b (str attr "case " (expr-str (first args) 15 m 1) (when (next args) (str " ... " (expr-str (second args) 15 m 2))) ":"
+                               (when (or (nil? nxt) (and (seq? nxt) (= 'let (first nxt)))) " ;")))
+          default (outdent b (str attr "default:" (when (or (nil? nxt) (and (seq? nxt) (= 'let (first nxt)))) " ;")))
+          goto (line b (str "goto " (name (first args)) ";"))
+          goto* (line b (str "goto *" (expr-str (first args) 3 m 1) ";"))
+          break (line b (if (seq args) (str "break " (name (first args)) ";") "break;"))
+          continue (line b (if (seq args) (str "continue " (name (first args)) ";") "continue;"))
+          return (line b (if (seq args) (str "return " (expr-str (first args) 16 m 1) ";") "return;"))
+          c/expr (line b (str (expr-str (first args) 16 m 1) ";"))
+          c/asm (line b (str (asm-str s) ";"))
+          c/attr-decl (line b (decl-str s))
+          (if (decl-heads h)
+            (if (= h 'c/defn)
+              (.append b ((resolve 'arbace.repr.c.print/defn-lines) s))
+              (line b (decl-str s)))
+            (line b (str (expr-str s 16 nil nil) ";"))))))))
+
+(defn stmts-str [^StringBuilder b items]
+  (let [v (vec items)]
+    (dotimes [i (count v)]
+      (stmt! b (v i) (get v (inc i))))))
+
+(defn stmt-expr-str ^String [items]
+  (let [b (StringBuilder.)]
+    (binding [*indent* (inc *indent*)] (stmts-str b items))
+    (str "({\n" b (pad) "})")))
+
+;; ---------------------------------------------------------------------------------------------
+;; Function definitions (§6.4)
+
+(defn defn-lines ^String [f]
+  (let [[_ x ps & body] f
+        xm (meta x)
+        pm (meta ps)
+        t (list 'fn ps (:tag pm))
+        [s d] (split-type t (str (nm-str x) (when-let [a (:c/attrs xm)] (str " " (attrs-str a)))) nil (:c/bad-specs xm))
+        head (join-sp (decl-head xm) (implicit s pm) (type-attrs-str xm))
+        b (StringBuilder.)]
+    (when (seq head) (line b head))
+    (line b (join-sp d (attrs-str (:c/def-attrs xm))))
+    (when (:c/kr pm)
+      (binding [*indent* (inc *indent*)]
+        (doseq [p ps :when (not (:c/implicit-int (meta p)))]
+          (line b (decl-str (list 'c/var p))))))
+    (block! b body)
+    (str b)))
+
+(defn defn-str ^String [f] (str/trim (defn-lines f)))
+
+;; ---------------------------------------------------------------------------------------------
+;; Units
+
+(defn print-unit
+  "A unit's forms (its c/file form left out) as C text in mode :lines: one top-level item after another,
+  a blank line between declarations, the directives on their own lines."
+  ^String [forms]
+  (let [b (StringBuilder.)]
+    (binding [*indent* 0]
+      (loop [fs (seq forms) prev nil]
+        (when fs
+          (let [f (first fs)]
+            (cond
+              ;; CS274 (a): an item the invocation printed before it made (the first form's :c/macro-stmt)
+              (:c/macro-part (meta f)) nil
+              (directive? f) (.append b (str (directive-str f) "\n"))
+              ;; c-tails (SPEC §9.6): an assembler unit's text, as written
+              (and (seq? f) (= (first f) 'c/asm-text)) (.append b ^String (second f))
+              (and (seq? f) (= (first f) 'c/defn)) (do (when (and prev (not (directive? prev))) (.append b "\n"))
+                                                       (if-let [t (:c/macro-stmt (meta f))] (.append b (str t "\n")) (.append b (defn-lines f))))
+              :else (do (when (and prev (not (directive? prev))) (.append b "\n"))
+                        (.append b (decl-str f)) (.append b "\n")))
+            (recur (next fs) f)))))
+    (str b)))
+
+(defn print-full
+  "A unit read in mode :full: the text of its items and of the gaps between them (c/file's :c/head and
+  each top-level form's :c/text), the original byte for byte; a form without its text (written or
+  changed by hand) printed as :lines prints it."
+  ^String [file-form forms]
+  (let [b (StringBuilder. ^String (or (:c/head (meta file-form)) ""))]
+    (doseq [f forms]
+      (if-let [t (:c/text (meta f))]
+        (.append b ^String t)
+        (.append b (print-unit [f]))))
+    (str b)))

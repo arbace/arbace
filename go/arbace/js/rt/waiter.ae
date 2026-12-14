@@ -1,0 +1,249 @@
+(in-ns 'go.arbace.js.rt) ^{:go/comments [[3 1 "// The waiter lists (ECMA-262's WaiterList Records, Waiter Records, DoWait, Atomics.notify; doc/js/SPEC.md §12; JS5.6b): a"] [4 1 "// block's lists by byte index, each in the order its waiters were added, under one critical section a block (a mutex:"] [5 1 "// EnterCriticalSection and LeaveCriticalSection of any of its lists; coarser than one a list, which ECMA-262 allows)."] [6 1 "//"] [7 1 "// A blocking waiter (Atomics.wait, SuspendThisAgent) parks its goroutine on a channel of one slot after leaving the"] [8 1 "// critical section; NotifyWaiter, under it, takes the waiter off its list and fills the slot, so a notification that comes"] [9 1 "// between the two is not lost. On a timeout (or the cluster's stop) the waiter enters the critical section again: still"] [10 1 "// listed, it takes itself off with \"timed-out\" (the stop then aborts the agent); not listed, a notify took it first: \"ok\"."] [11 1 "//"] [12 1 "// An async waiter (Atomics.waitAsync) holds its agent's event loop (shared.go's holds) while it is listed. Notified by"] [13 1 "// its own agent, its promise is resolved at once (NotifyWaiter's step for the surrounding agent); by another agent, the"] [14 1 "// resolution is an event posted to its agent (EnqueueResolveInAgentJob), run by that agent's event loop on its own"] [15 1 "// goroutine. Its timeout is a Go timer that posts an event to its agent, which runs the timeout job's steps there"] [16 1 "// (EnqueueAtomicsWaitAsyncTimeoutJob): in the critical section, still listed, off with \"timed-out\" and resolved. A"] [17 1 "// listed waiter of an agent that leaves its cluster is taken off its list (shared.go's LeaveCluster)."] [23 1 "// atmWaiter is a Waiter Record: [[AgentSignifier]] (ag), [[PromiseCapability]] (pc, nil: blocking), [[Result]]; its"] [24 1 "// block and byte index, whether it is listed (under the block's critical section), a blocking waiter's wake slot and an"] [25 1 "// async one's timer."] [37 1 "// atmList adds w at its list's end (AddWaiter), in the critical section."] [47 1 "// atmUnlist takes w off its list when it is on it (RemoveWaiter), in the critical section."] [67 1 "// atmSettle resolves an async waiter's promise with its result, on its agent's goroutine: the waiter no longer holds the"] [68 1 "// agent's event loop."] [84 1 "// atmTimeout is an async waiter's timeout job, on its agent's goroutine."] [98 1 "// atmDoWait is DoWait(mode, typedArray, index, value, timeout): Atomics.wait's (async false) and Atomics.waitAsync's."] [188 2 "// SuspendThisAgent: the critical section left, the goroutine parked until notified, the timeout or the stop"] [218 1 "// atmNotify is Atomics.notify's steps from the WaiterList on: the first c waiters (c negative: all) of the block's list"] [219 1 "// at byte i taken off and notified; their count."]] :go/pos {:name [1 9] :package [1 1]} :go/semis []} (go/file "waiter.go" :imports [
+
+    ;; The waiter lists (ECMA-262's WaiterList Records, Waiter Records, DoWait, Atomics.notify; doc/js/SPEC.md §12; JS5.6b): a
+    ;; block's lists by byte index, each in the order its waiters were added, under one critical section a block (a mutex:
+    ;; EnterCriticalSection and LeaveCriticalSection of any of its lists; coarser than one a list, which ECMA-262 allows).
+    ;;
+    ;; A blocking waiter (Atomics.wait, SuspendThisAgent) parks its goroutine on a channel of one slot after leaving the
+    ;; critical section; NotifyWaiter, under it, takes the waiter off its list and fills the slot, so a notification that comes
+    ;; between the two is not lost. On a timeout (or the cluster's stop) the waiter enters the critical section again: still
+    ;; listed, it takes itself off with "timed-out" (the stop then aborts the agent); not listed, a notify took it first: "ok".
+    ;;
+    ;; An async waiter (Atomics.waitAsync) holds its agent's event loop (shared.go's holds) while it is listed. Notified by
+    ;; its own agent, its promise is resolved at once (NotifyWaiter's step for the surrounding agent); by another agent, the
+    ;; resolution is an event posted to its agent (EnqueueResolveInAgentJob), run by that agent's event loop on its own
+    ;; goroutine. Its timeout is a Go timer that posts an event to its agent, which runs the timeout job's steps there
+    ;; (EnqueueAtomicsWaitAsyncTimeoutJob): in the critical section, still listed, off with "timed-out" and resolved. A
+    ;; listed waiter of an agent that leaves its cluster is taken off its list (shared.go's LeaveCluster).
+
+
+    ^{:go/apos {1 [20 2]} :go/pos {:lparen [19 8] :rparen [21 1] :tok-pos [19 1]}} [time "time"]])
+
+
+
+
+
+^{:go/pos {:doc [23 1] :tok-pos [26 1]}} (go/type ^{:go/pos {:name-pos [26 6]}} atmWaiter "atmWaiter is a Waiter Record: [[AgentSignifier]] (ag), [[PromiseCapability]] (pc, nil: blocking), [[Result]]; its\nblock and byte index, whether it is listed (under the block's critical section), a blocking waiter's wake slot and an\nasync one's timer.\n" ^{:go/pos {:lbrace [26 23] :rbrace [35 1] :struct [26 16]}} (struct
+    ^{:tag ^{:go/pos {:star [27 9]}} (* ^{:go/pos {:name-pos [27 10]}} Agent) :go/pos {:name-pos [27 2]}} ag
+    ^{:tag ^{:go/pos {:star [28 9]}} (* ^{:go/pos {:name-pos [28 10]}} PromiseCapability) :go/pos {:name-pos [28 2]}} pc
+    ^{:tag ^{:go/pos {:name-pos [29 9]}} string :go/pos {:name-pos [29 2]}} result
+    ^{:tag ^{:go/pos {:star [30 9]}} (* ^{:go/pos {:name-pos [30 10]}} SharedBlock) :go/pos {:name-pos [30 2]}} blk
+    ^{:tag ^{:go/pos {:name-pos [31 9]}} int :go/pos {:name-pos [31 2]}} index
+    ^{:tag ^{:go/pos {:name-pos [32 9]}} bool :go/pos {:name-pos [32 2]}} listed
+    ^{:tag ^{:go/pos {:begin [33 9]}} (chan ^{:go/pos {:lbrace [33 20] :rbrace [33 21] :struct [33 14]}} (struct)) :go/pos {:name-pos [33 2]}} wake
+    ^{:tag ^{:go/pos {:star [34 9]}} (* ^{:go/pos {:dot [34 14] :name-pos [34 15] :x-pos [34 10]}} time/Timer) :go/pos {:name-pos [34 2]}} timer))
+
+
+
+^{:go/pos {:doc [37 1] :func [38 1] :lbrace [38 28] :rbrace [45 1]}} (go/func ^{:go/pos {:name-pos [38 6]}} atmList "atmList adds w at its list's end (AddWaiter), in the critical section.\n" ^{:go/pos {:closing [38 26] :opening [38 13]}} [^{:tag ^{:go/pos {:star [38 16]}} (* ^{:go/pos {:name-pos [38 17]}} atmWaiter) :go/pos {:name-pos [38 14]}} w]
+  (let [^{:go/pos {:name-pos [39 2] :tok-pos [39 4]}} b ^{:go/pos {:dot [39 8] :name-pos [39 9]}} (.-blk ^{:go/pos {:name-pos [39 7]}} w)]
+    ^{:go/pos {:if [40 2] :lbrace [40 20] :rbrace [42 2]}} (when ^{:go/apos {2 [40 16]} :go/pos {:op-pos [40 13]}} (== ^{:go/pos {:dot [40 6] :name-pos [40 7]}} (.-lists ^{:go/pos {:name-pos [40 5]}} b) nil)
+      ^{:go/pos {:tok-pos [41 11]}} (set! ^{:go/pos {:dot [41 4] :name-pos [41 5]}} (.-lists ^{:go/pos {:name-pos [41 3]}} b) ^{:go/pos {:lbrace [41 33] :rbrace [41 34]}} (lit ^{:go/pos {:map [41 13]}} (map ^{:go/pos {:name-pos [41 17]}} int ^{:go/pos {:lbrack [41 21]}} (slice ^{:go/pos {:star [41 23]}} (* ^{:go/pos {:name-pos [41 24]}} atmWaiter))))))
+
+    ^{:go/pos {:lbrack [43 9] :rbrack [43 17] :tok-pos [43 19]}} (aset ^{:go/pos {:dot [43 3] :name-pos [43 4]}} (.-lists ^{:go/pos {:name-pos [43 2]}} b) ^{:go/pos {:dot [43 11] :name-pos [43 12]}} (.-index ^{:go/pos {:name-pos [43 10]}} w) ^{:go/pos {:lparen [43 27] :rparen [43 47]}} (^{:go/pos {:name-pos [43 21]}} append ^{:go/pos {:lbrack [43 35] :rbrack [43 43]}} (aget ^{:go/pos {:dot [43 29] :name-pos [43 30]}} (.-lists ^{:go/pos {:name-pos [43 28]}} b) ^{:go/pos {:dot [43 37] :name-pos [43 38]}} (.-index ^{:go/pos {:name-pos [43 36]}} w)) ^{:go/pos {:name-pos [43 46]}} w))
+    ^{:go/apos {2 [44 13]} :go/pos {:tok-pos [44 11]}} (set! ^{:go/pos {:dot [44 3] :name-pos [44 4]}} (.-listed ^{:go/pos {:name-pos [44 2]}} w) true)))
+
+
+
+^{:go/pos {:doc [47 1] :func [48 1] :lbrace [48 30] :rbrace [65 1]}} (go/func ^{:go/pos {:name-pos [48 6]}} atmUnlist "atmUnlist takes w off its list when it is on it (RemoveWaiter), in the critical section.\n" ^{:go/pos {:closing [48 28] :opening [48 15]}} [^{:tag ^{:go/pos {:star [48 18]}} (* ^{:go/pos {:name-pos [48 19]}} atmWaiter) :go/pos {:name-pos [48 16]}} w]
+  ^{:go/pos {:if [49 2] :lbrace [49 15] :rbrace [51 2]}} (when ^{:go/pos {:op-pos [49 5]}} (not ^{:go/pos {:dot [49 7] :name-pos [49 8]}} (.-listed ^{:go/pos {:name-pos [49 6]}} w))
+    ^{:go/pos {:return [50 3]}} (return))
+
+  (let [^{:go/pos {:name-pos [52 2] :tok-pos [52 4]}} l ^{:go/pos {:lbrack [52 18] :rbrack [52 26]}} (aget ^{:go/pos {:dot [52 12] :name-pos [52 13]}} (.-lists ^{:go/pos {:dot [52 8] :name-pos [52 9]}} (.-blk ^{:go/pos {:name-pos [52 7]}} w)) ^{:go/pos {:dot [52 20] :name-pos [52 21]}} (.-index ^{:go/pos {:name-pos [52 19]}} w))]
+    ^{:go/pos {:for [53 2] :lbrace [53 22] :range [53 14] :rbrace [58 2] :tok-pos [53 11]}} (range [^{:go/pos {:name-pos [53 6]}} i ^{:go/pos {:name-pos [53 9]}} x ^{:go/pos {:name-pos [53 20]}} l]
+      ^{:go/pos {:if [54 3] :lbrace [54 13] :rbrace [57 3]}} (when ^{:go/pos {:op-pos [54 8]}} (== ^{:go/pos {:name-pos [54 6]}} x ^{:go/pos {:name-pos [54 11]}} w)
+        ^{:go/pos {:tok-pos [55 6]}} (set! ^{:go/pos {:name-pos [55 4]}} l ^{:go/pos {:ellipsis [55 31] :lparen [55 14] :rparen [55 34]}} (^{:go/pos {:name-pos [55 8]}} append ^{:go/pos {:lbrack [55 16] :rbrack [55 21]}} (subslice ^{:go/pos {:name-pos [55 15]}} l _ ^{:go/pos {:name-pos [55 18]}} i ^{:go/pos {:name-pos [55 20]}} i) (spread ^{:go/pos {:lbrack [55 25] :rbrack [55 30]}} (subslice ^{:go/pos {:name-pos [55 24]}} l ^{:go/apos {2 [55 28]} :go/pos {:op-pos [55 27]}} (+ ^{:go/pos {:name-pos [55 26]}} i 1)))))
+        ^{:go/pos {:tok-pos [56 4]}} (break)))
+
+
+    ^{:go/pos {:else-lbrace [61 9] :else-rbrace [63 2] :if [59 2] :lbrace [59 17] :rbrace [61 2]}} (if ^{:go/apos {2 [59 15]} :go/pos {:op-pos [59 12]}} (== ^{:go/pos {:lparen [59 8] :rparen [59 10]}} (^{:go/pos {:name-pos [59 5]}} len ^{:go/pos {:name-pos [59 9]}} l) 0)
+      ^{:go/pos {:lparen [60 9] :rparen [60 30]}} (^{:go/pos {:name-pos [60 3]}} delete ^{:go/pos {:dot [60 15] :name-pos [60 16]}} (.-lists ^{:go/pos {:dot [60 11] :name-pos [60 12]}} (.-blk ^{:go/pos {:name-pos [60 10]}} w)) ^{:go/pos {:dot [60 24] :name-pos [60 25]}} (.-index ^{:go/pos {:name-pos [60 23]}} w))
+
+      ^{:go/pos {:lbrack [62 14] :rbrack [62 22] :tok-pos [62 24]}} (aset ^{:go/pos {:dot [62 8] :name-pos [62 9]}} (.-lists ^{:go/pos {:dot [62 4] :name-pos [62 5]}} (.-blk ^{:go/pos {:name-pos [62 3]}} w)) ^{:go/pos {:dot [62 16] :name-pos [62 17]}} (.-index ^{:go/pos {:name-pos [62 15]}} w) ^{:go/pos {:name-pos [62 26]}} l))
+
+    ^{:go/apos {2 [64 13]} :go/pos {:tok-pos [64 11]}} (set! ^{:go/pos {:dot [64 3] :name-pos [64 4]}} (.-listed ^{:go/pos {:name-pos [64 2]}} w) false)))
+
+
+
+
+^{:go/pos {:doc [67 1] :func [69 1] :lbrace [69 41] :rbrace [82 1]}} (go/func ^{:go/pos {:name-pos [69 6]}} atmSettle "atmSettle resolves an async waiter's promise with its result, on its agent's goroutine: the waiter no longer holds the\nagent's event loop.\n" ^{:go/pos {:closing [69 39] :opening [69 15]}} [^{:tag ^{:go/pos {:star [69 19]}} (* ^{:go/pos {:name-pos [69 20]}} Agent) :go/pos {:name-pos [69 16]}} ag ^{:tag ^{:go/pos {:star [69 29]}} (* ^{:go/pos {:name-pos [69 30]}} atmWaiter) :go/pos {:name-pos [69 27]}} w]
+  (let [^{:go/pos {:name-pos [70 2] :tok-pos [70 5]}} st ^{:go/pos {:lparen [70 18] :rparen [70 21]}} (^{:go/pos {:name-pos [70 8]}} agtStateOf ^{:go/pos {:name-pos [70 19]}} ag)]
+    ^{:go/pos {:dot [71 7] :lparen [71 12] :name-pos [71 8] :rparen [71 13]}} (.Lock ^{:go/pos {:dot [71 4] :name-pos [71 5]}} (.-mu ^{:go/pos {:name-pos [71 2]}} st))
+    (let [^{:go/pos {:tok-pos [72 8]}} (values ^{:go/pos {:name-pos [72 2]}} _ ^{:go/pos {:name-pos [72 5]}} ok) ^{:go/pos {:lbrack [72 21] :rbrack [72 23]}} (aget ^{:go/pos {:dot [72 13] :name-pos [72 14]}} (.-waiters ^{:go/pos {:name-pos [72 11]}} st) ^{:go/pos {:name-pos [72 22]}} w)]
+      ^{:go/pos {:lparen [73 8] :rparen [73 22]}} (^{:go/pos {:name-pos [73 2]}} delete ^{:go/pos {:dot [73 11] :name-pos [73 12]}} (.-waiters ^{:go/pos {:name-pos [73 9]}} st) ^{:go/pos {:name-pos [73 21]}} w)
+      ^{:go/pos {:if [74 2] :lbrace [74 8] :rbrace [76 2]}} (when ^{:go/pos {:name-pos [74 5]}} ok
+        ^{:go/pos {:tok-pos [75 11]}} (dec! ^{:go/pos {:dot [75 5] :name-pos [75 6]}} (.-holds ^{:go/pos {:name-pos [75 3]}} st)))
+
+      ^{:go/pos {:dot [77 7] :lparen [77 14] :name-pos [77 8] :rparen [77 15]}} (.Unlock ^{:go/pos {:dot [77 4] :name-pos [77 5]}} (.-mu ^{:go/pos {:name-pos [77 2]}} st))
+      ^{:go/pos {:if [78 2] :lbrace [78 9] :rbrace [80 2]}} (when ^{:go/pos {:op-pos [78 5]}} (not ^{:go/pos {:name-pos [78 6]}} ok)
+        ^{:go/pos {:return [79 3]}} (return))
+
+      ^{:go/pos {:lparen [81 6] :rparen [81 66]}} (^{:go/pos {:name-pos [81 2]}} Call ^{:go/pos {:name-pos [81 7]}} ag ^{:go/pos {:dot [81 15] :name-pos [81 16]}} (.-Resolve ^{:go/pos {:dot [81 12] :name-pos [81 13]}} (.-pc ^{:go/pos {:name-pos [81 11]}} w)) ^{:go/pos {:lbrace [81 34] :rbrace [81 35]}} (lit ^{:go/pos {:name-pos [81 25]}} Undefined) ^{:go/pos {:lbrace [81 45] :rbrace [81 65]}} (lit ^{:go/pos {:lbrack [81 38]}} (slice ^{:go/pos {:name-pos [81 40]}} Value) ^{:go/pos {:lparen [81 55] :rparen [81 64]}} (^{:go/pos {:name-pos [81 46]}} NewString ^{:go/pos {:dot [81 57] :name-pos [81 58]}} (.-result ^{:go/pos {:name-pos [81 56]}} w)))))))
+
+
+
+^{:go/pos {:doc [84 1] :func [85 1] :lbrace [85 42] :rbrace [96 1]}} (go/func ^{:go/pos {:name-pos [85 6]}} atmTimeout "atmTimeout is an async waiter's timeout job, on its agent's goroutine.\n" ^{:go/pos {:closing [85 40] :opening [85 16]}} [^{:tag ^{:go/pos {:star [85 20]}} (* ^{:go/pos {:name-pos [85 21]}} Agent) :go/pos {:name-pos [85 17]}} ag ^{:tag ^{:go/pos {:star [85 30]}} (* ^{:go/pos {:name-pos [85 31]}} atmWaiter) :go/pos {:name-pos [85 28]}} w]
+  ^{:go/pos {:dot [86 11] :lparen [86 16] :name-pos [86 12] :rparen [86 17]}} (.Lock ^{:go/pos {:dot [86 7] :name-pos [86 8]}} (.-wmu ^{:go/pos {:dot [86 3] :name-pos [86 4]}} (.-blk ^{:go/pos {:name-pos [86 2]}} w)))
+  (let [^{:go/pos {:name-pos [87 2] :tok-pos [87 9]}} listed ^{:go/pos {:dot [87 13] :name-pos [87 14]}} (.-listed ^{:go/pos {:name-pos [87 12]}} w)]
+    ^{:go/pos {:if [88 2] :lbrace [88 12] :rbrace [91 2]}} (when ^{:go/pos {:name-pos [88 5]}} listed
+      ^{:go/pos {:lparen [89 12] :rparen [89 14]}} (^{:go/pos {:name-pos [89 3]}} atmUnlist ^{:go/pos {:name-pos [89 13]}} w)
+      ^{:go/apos {2 [90 14]} :go/pos {:tok-pos [90 12]}} (set! ^{:go/pos {:dot [90 4] :name-pos [90 5]}} (.-result ^{:go/pos {:name-pos [90 3]}} w) "timed-out"))
+
+    ^{:go/pos {:dot [92 11] :lparen [92 18] :name-pos [92 12] :rparen [92 19]}} (.Unlock ^{:go/pos {:dot [92 7] :name-pos [92 8]}} (.-wmu ^{:go/pos {:dot [92 3] :name-pos [92 4]}} (.-blk ^{:go/pos {:name-pos [92 2]}} w)))
+    ^{:go/pos {:if [93 2] :lbrace [93 12] :rbrace [95 2]}} (when ^{:go/pos {:name-pos [93 5]}} listed
+      ^{:go/pos {:lparen [94 12] :rparen [94 18]}} (^{:go/pos {:name-pos [94 3]}} atmSettle ^{:go/pos {:name-pos [94 13]}} ag ^{:go/pos {:name-pos [94 17]}} w))))
+
+
+
+
+^{:go/pos {:doc [98 1] :func [99 1] :lbrace [99 59] :rbrace [216 1] :return [215 2]}} (go/func ^{:go/pos {:name-pos [99 6]}} atmDoWait "atmDoWait is DoWait(mode, typedArray, index, value, timeout): Atomics.wait's (async false) and Atomics.waitAsync's.\n" ^{:tag ^{:go/pos {:name-pos [99 53]}} Value :go/pos {:closing [99 51] :opening [99 15]}} [^{:tag ^{:go/pos {:star [99 19]}} (* ^{:go/pos {:name-pos [99 20]}} Agent) :go/pos {:name-pos [99 16]}} ag ^{:tag ^{:go/pos {:name-pos [99 33]}} bool :go/pos {:name-pos [99 27]}} async ^{:tag ^{:go/pos {:lbrack [99 44]}} (slice ^{:go/pos {:name-pos [99 46]}} Value) :go/pos {:name-pos [99 39]}} args]
+  (let ^{:go/apos {1 [100 10]}} [^{:go/pos {:name-pos [100 2] :tok-pos [100 7]}} name "Atomics.wait"]
+    ^{:go/pos {:if [101 2] :lbrace [101 11] :rbrace [103 2]}} (when ^{:go/pos {:name-pos [101 5]}} async
+      ^{:go/apos {2 [102 10]} :go/pos {:tok-pos [102 8]}} (set! ^{:go/pos {:name-pos [102 3]}} name "Atomics.waitAsync"))
+
+    (let [^{:go/pos {:tok-pos [104 10]}} (values ^{:go/pos {:name-pos [104 2]}} rec ^{:go/pos {:name-pos [104 7]}} ok) ^{:go/apos {3 [104 50]} :go/pos {:lparen [104 31] :rparen [104 60]}} (^{:go/pos {:name-pos [104 13]}} atmValidateInteger ^{:go/pos {:name-pos [104 32]}} ag ^{:go/apos {2 [104 46]} :go/pos {:lparen [104 39] :rparen [104 47]}} (^{:go/pos {:name-pos [104 36]}} Arg ^{:go/pos {:name-pos [104 40]}} args 0) true ^{:go/pos {:name-pos [104 56]}} name)]
+      ^{:go/pos {:if [105 2] :lbrace [105 9] :rbrace [107 2]}} (when ^{:go/pos {:op-pos [105 5]}} (not ^{:go/pos {:name-pos [105 6]}} ok)
+        ^{:go/apos {1 [106 10]} :go/pos {:return [106 3]}} (return nil))
+
+      (let [^{:go/pos {:name-pos [108 2] :tok-pos [108 4]}} o ^{:go/pos {:dot [108 10] :name-pos [108 11]}} (.-o ^{:go/pos {:name-pos [108 7]}} rec)]
+        ^{:go/pos {:if [109 2] :lbrace [109 36] :rbrace [111 2]}} (when ^{:go/pos {:op-pos [109 5]}} (not ^{:go/pos {:lparen [109 25] :rparen [109 34]}} (^{:go/pos {:name-pos [109 6]}} IsSharedArrayBuffer ^{:go/pos {:dot [109 27] :name-pos [109 28]}} (.-buffer ^{:go/pos {:name-pos [109 26]}} o)))
+          ^{:go/pos {:return [110 3]}} (return ^{:go/pos {:dot [110 12] :lparen [110 18] :name-pos [110 13] :rparen [110 90]}} (.Throw ^{:go/pos {:name-pos [110 10]}} ag ^{:go/pos {:name-pos [110 19]}} TypeError ^{:go/apos {2 [110 35]} :go/pos {:op-pos [110 34]}} (+ ^{:go/pos {:name-pos [110 30]}} name ": the typed array's buffer is not a SharedArrayBuffer"))))
+
+        (let [^{:go/pos {:tok-pos [112 8]}} (values ^{:go/pos {:name-pos [112 2]}} i ^:assign ^{:go/pos {:name-pos [112 5]}} ok) ^{:go/pos {:lparen [112 28] :rparen [112 56]}} (^{:go/pos {:name-pos [112 11]}} atmValidateAccess ^{:go/pos {:name-pos [112 29]}} ag ^{:go/pos {:name-pos [112 33]}} rec ^{:go/apos {2 [112 48]} :go/pos {:lparen [112 41] :rparen [112 49]}} (^{:go/pos {:name-pos [112 38]}} Arg ^{:go/pos {:name-pos [112 42]}} args 1) ^{:go/pos {:name-pos [112 52]}} name)]
+          ^{:go/pos {:if [113 2] :lbrace [113 9] :rbrace [115 2]}} (when ^{:go/pos {:op-pos [113 5]}} (not ^{:go/pos {:name-pos [113 6]}} ok)
+            ^{:go/apos {1 [114 10]} :go/pos {:return [114 3]}} (return nil))
+
+          (let [^{:tag ^{:go/pos {:name-pos [116 8]}} uint64 :go/pos {:name-pos [116 6] :tok-pos [116 2]}} v (zero ^{:go/pos {:name-pos [116 8]}} uint64)]
+            ^{:go/pos {:else-lbrace [123 9] :else-rbrace [129 2] :if [117 2] :lbrace [117 25] :rbrace [123 2]}} (if ^{:go/pos {:op-pos [117 11]}} (== ^{:go/pos {:dot [117 6] :name-pos [117 7]}} (.-typ ^{:go/pos {:name-pos [117 5]}} o) ^{:go/pos {:name-pos [117 14]}} taBigInt64)
+              (let [^{:go/pos {:name-pos [118 3] :tok-pos [118 5]}} x ^{:go/pos {:lparen [118 18] :rparen [118 35]}} (^{:go/pos {:name-pos [118 8]}} ToBigInt64 ^{:go/pos {:name-pos [118 19]}} ag ^{:go/apos {2 [118 33]} :go/pos {:lparen [118 26] :rparen [118 34]}} (^{:go/pos {:name-pos [118 23]}} Arg ^{:go/pos {:name-pos [118 27]}} args 2))]
+                ^{:go/pos {:if [119 3] :lbrace [119 18] :rbrace [121 3]}} (when ^{:go/pos {:dot [119 8] :lparen [119 15] :name-pos [119 9] :rparen [119 16]}} (.Abrupt ^{:go/pos {:name-pos [119 6]}} ag)
+                  ^{:go/apos {1 [120 11]} :go/pos {:return [120 4]}} (return nil))
+
+                ^{:go/pos {:tok-pos [122 5]}} (set! ^{:go/pos {:name-pos [122 3]}} v ^{:go/pos {:lparen [122 13] :rparen [122 15]}} (conv ^{:go/pos {:name-pos [122 7]}} uint64 ^{:go/pos {:name-pos [122 14]}} x)))
+
+              (let [^{:go/pos {:name-pos [124 3] :tok-pos [124 5]}} x ^{:go/pos {:lparen [124 15] :rparen [124 32]}} (^{:go/pos {:name-pos [124 8]}} ToInt32 ^{:go/pos {:name-pos [124 16]}} ag ^{:go/apos {2 [124 30]} :go/pos {:lparen [124 23] :rparen [124 31]}} (^{:go/pos {:name-pos [124 20]}} Arg ^{:go/pos {:name-pos [124 24]}} args 2))]
+                ^{:go/pos {:if [125 3] :lbrace [125 18] :rbrace [127 3]}} (when ^{:go/pos {:dot [125 8] :lparen [125 15] :name-pos [125 9] :rparen [125 16]}} (.Abrupt ^{:go/pos {:name-pos [125 6]}} ag)
+                  ^{:go/apos {1 [126 11]} :go/pos {:return [126 4]}} (return nil))
+
+                ^{:go/pos {:tok-pos [128 5]}} (set! ^{:go/pos {:name-pos [128 3]}} v ^{:go/pos {:lparen [128 13] :rparen [128 23]}} (conv ^{:go/pos {:name-pos [128 7]}} uint64 ^{:go/pos {:lparen [128 20] :rparen [128 22]}} (conv ^{:go/pos {:name-pos [128 14]}} uint32 ^{:go/pos {:name-pos [128 21]}} x)))))
+
+            (let [^{:go/pos {:name-pos [130 2] :tok-pos [130 4]}} q ^{:go/pos {:lparen [130 15] :rparen [130 32]}} (^{:go/pos {:name-pos [130 7]}} ToNumber ^{:go/pos {:name-pos [130 16]}} ag ^{:go/apos {2 [130 30]} :go/pos {:lparen [130 23] :rparen [130 31]}} (^{:go/pos {:name-pos [130 20]}} Arg ^{:go/pos {:name-pos [130 24]}} args 3))]
+              ^{:go/pos {:if [131 2] :lbrace [131 17] :rbrace [133 2]}} (when ^{:go/pos {:dot [131 7] :lparen [131 14] :name-pos [131 8] :rparen [131 15]}} (.Abrupt ^{:go/pos {:name-pos [131 5]}} ag)
+                ^{:go/apos {1 [132 10]} :go/pos {:return [132 3]}} (return nil))
+
+              (let [^{:go/pos {:tok-pos [134 13]}} (values ^{:go/pos {:name-pos [134 2]}} forever ^{:go/pos {:name-pos [134 11]}} t) ^{:go/apos {1 [134 16] 2 [134 23]}} (values false 0.0)]
+                ^{:go/pos {:lbrace [135 9] :rbrace [140 2] :switch [135 2]}} (switch
+                  ^{:go/pos {:case [136 2] :colon [136 26]}} (case [^{:go/pos {:op-pos [136 14]}} (or ^{:go/pos {:op-pos [136 9]}} (!= ^{:go/pos {:name-pos [136 7]}} q ^{:go/pos {:name-pos [136 12]}} q) ^{:go/apos {2 [136 21]} :go/atext {2 "1e308"} :go/pos {:op-pos [136 19]}} (> ^{:go/pos {:name-pos [136 17]}} q 1.0E308))]
+                    ^{:go/apos {2 [137 13]} :go/pos {:tok-pos [137 11]}} (set! ^{:go/pos {:name-pos [137 3]}} forever true))
+                  ^{:go/pos {:case [138 2] :colon [138 12]}} (case [^{:go/apos {2 [138 11]} :go/pos {:op-pos [138 9]}} (> ^{:go/pos {:name-pos [138 7]}} q 0)]
+                    ^{:go/pos {:tok-pos [139 5]}} (set! ^{:go/pos {:name-pos [139 3]}} t ^{:go/pos {:name-pos [139 7]}} q)))
+
+                (let [^{:go/pos {:tok-pos [141 12]}} (values ^{:go/pos {:name-pos [141 2]}} d ^{:go/pos {:name-pos [141 5]}} finite) ^{:go/pos {:lparen [141 26] :rparen [141 28]}} (^{:go/pos {:name-pos [141 15]}} atmDuration ^{:go/pos {:name-pos [141 27]}} t)]
+                  ^{:go/pos {:if [142 2] :lbrace [142 13] :rbrace [144 2]}} (when ^{:go/pos {:op-pos [142 5]}} (not ^{:go/pos {:name-pos [142 6]}} finite)
+                    ^{:go/apos {2 [143 13]} :go/pos {:tok-pos [143 11]}} (set! ^{:go/pos {:name-pos [143 3]}} forever true))
+
+                  (let [^{:go/pos {:name-pos [145 2] :tok-pos [145 5]}} st ^{:go/pos {:lparen [145 18] :rparen [145 21]}} (^{:go/pos {:name-pos [145 8]}} agtStateOf ^{:go/pos {:name-pos [145 19]}} ag)]
+                    ^{:go/pos {:if [146 2] :lbrace [146 28] :rbrace [148 2]}} (when ^{:go/pos {:op-pos [146 12]}} (and ^{:go/pos {:op-pos [146 5]}} (not ^{:go/pos {:name-pos [146 6]}} async) ^{:go/pos {:op-pos [146 15]}} (not ^{:go/pos {:dot [146 18] :name-pos [146 19]}} (.-canBlock ^{:go/pos {:name-pos [146 16]}} st)))
+                      ^{:go/pos {:return [147 3]}} (return ^{:go/pos {:dot [147 12] :lparen [147 18] :name-pos [147 13] :rparen [147 85]}} (.Throw ^{:go/pos {:name-pos [147 10]}} ag ^{:go/pos {:name-pos [147 19]}} TypeError ^{:go/apos {2 [147 35]} :go/pos {:op-pos [147 34]}} (+ ^{:go/pos {:name-pos [147 30]}} name ": the agent cannot block ([[CanBlock]] is false)"))))
+
+                    (let [^{:go/pos {:name-pos [149 2] :tok-pos [149 6]}} blk ^{:go/pos {:dot [149 17] :name-pos [149 18]}} (.-shared ^{:go/pos {:dot [149 10] :name-pos [149 11]}} (.-buffer ^{:go/pos {:name-pos [149 9]}} o))
+                        ^{:tag ^{:go/pos {:star [150 9]}} (* ^{:go/pos {:name-pos [150 10]}} PromiseCapability) :go/pos {:name-pos [150 6] :tok-pos [150 2]}} pc (zero ^{:go/pos {:star [150 9]}} (* ^{:go/pos {:name-pos [150 10]}} PromiseCapability))
+                        ^{:tag ^{:go/pos {:star [151 10]}} (* ^{:go/pos {:name-pos [151 11]}} Ordinary) :go/pos {:name-pos [151 6] :tok-pos [151 2]}} res (zero ^{:go/pos {:star [151 10]}} (* ^{:go/pos {:name-pos [151 11]}} Ordinary))]
+                      ^{:go/pos {:if [152 2] :lbrace [152 11] :rbrace [155 2]}} (when ^{:go/pos {:name-pos [152 5]}} async
+                        ^{:go/pos {:tok-pos [153 6]}} (set! ^{:go/pos {:name-pos [153 3]}} pc ^{:go/pos {:lparen [153 28] :rparen [153 69]}} (^{:go/pos {:name-pos [153 8]}} NewPromiseCapability ^{:go/pos {:name-pos [153 29]}} ag ^{:go/pos {:dot [153 41] :lparen [153 51] :name-pos [153 42] :rparen [153 68]}} (.Intrinsic ^{:go/pos {:dot [153 35] :name-pos [153 36]}} (.-Realm ^{:go/pos {:name-pos [153 33]}} ag) ^{:go/pos {:name-pos [153 52]}} IntrinsicPromise)))
+                        ^{:go/pos {:tok-pos [154 7]}} (set! ^{:go/pos {:name-pos [154 3]}} res ^{:go/pos {:lparen [154 29] :rparen [154 78]}} (^{:go/pos {:name-pos [154 9]}} OrdinaryObjectCreate ^{:go/pos {:name-pos [154 30]}} ag ^{:go/pos {:dot [154 42] :lparen [154 52] :name-pos [154 43] :rparen [154 77]}} (.Intrinsic ^{:go/pos {:dot [154 36] :name-pos [154 37]}} (.-Realm ^{:go/pos {:name-pos [154 34]}} ag) ^{:go/pos {:name-pos [154 53]}} IntrinsicObjectPrototype))))
+
+                      (let [^{:go/pos {:name-pos [156 2] :tok-pos [156 9]}} result ^{:go/pos {:func [156 12] :lbrace [156 50] :rbrace [160 2] :return [159 3]}} (fn ^{:tag ^{:go/pos {:name-pos [156 44]}} Value :go/pos {:closing [156 42] :opening [156 16]}} [^{:tag ^{:go/pos {:name-pos [156 25]}} bool :go/pos {:name-pos [156 17]}} isAsync ^{:tag ^{:go/pos {:name-pos [156 37]}} Value :go/pos {:name-pos [156 31]}} value]
+                            ^{:go/pos {:lparen [157 28] :rparen [157 61]}} (^{:go/pos {:name-pos [157 3]}} CreateDataPropertyOrThrow ^{:go/pos {:name-pos [157 29]}} ag ^{:go/pos {:name-pos [157 33]}} res ^{:go/apos {1 [157 44]} :go/pos {:lparen [157 43] :rparen [157 51]}} (^{:go/pos {:name-pos [157 38]}} KeyOf "async") ^{:go/pos {:name-pos [157 54]}} isAsync)
+                            ^{:go/pos {:lparen [158 28] :rparen [158 59]}} (^{:go/pos {:name-pos [158 3]}} CreateDataPropertyOrThrow ^{:go/pos {:name-pos [158 29]}} ag ^{:go/pos {:name-pos [158 33]}} res ^{:go/apos {1 [158 44]} :go/pos {:lparen [158 43] :rparen [158 51]}} (^{:go/pos {:name-pos [158 38]}} KeyOf "value") ^{:go/pos {:name-pos [158 54]}} value)
+                            ^{:go/pos {:name-pos [159 10]}} res)
+
+                          ^{:go/pos {:name-pos [161 2] :tok-pos [161 7]}} size ^{:go/pos {:dot [161 24] :name-pos [161 25]}} (.-size ^{:go/pos {:lbrack [161 17] :rbrack [161 23]}} (aget ^{:go/pos {:name-pos [161 10]}} taTypes ^{:go/pos {:dot [161 19] :name-pos [161 20]}} (.-typ ^{:go/pos {:name-pos [161 18]}} o)))]
+                        ^{:go/pos {:dot [162 9] :lparen [162 14] :name-pos [162 10] :rparen [162 15]}} (.Lock ^{:go/pos {:dot [162 5] :name-pos [162 6]}} (.-wmu ^{:go/pos {:name-pos [162 2]}} blk))
+                        (let [^{:go/pos {:name-pos [163 2] :tok-pos [163 4]}} w ^{:go/pos {:lparen [163 16] :rparen [163 83]}} (^{:go/pos {:name-pos [163 7]}} atmUpdate ^{:go/pos {:dot [163 18] :name-pos [163 19]}} (.-buffer ^{:go/pos {:name-pos [163 17]}} o) ^{:go/pos {:name-pos [163 27]}} i ^{:go/pos {:name-pos [163 30]}} size ^{:go/pos {:func [163 36] :lbrace [163 64] :rbrace [163 82]}} (fn ^{:go/pos {:closing [163 47] :opening [163 40]}} [^{:go/pos {:name-pos [163 41]}} uint64] :results ^{:go/pos {:closing [163 62] :opening [163 49]}} [^{:go/pos {:name-pos [163 50]}} uint64 ^{:go/pos {:name-pos [163 58]}} bool] ^{:go/apos {1 [163 73] 2 [163 76]} :go/pos {:return [163 66]}} (return 0 false)))]
+                          ^{:go/pos {:if [164 2] :lbrace [164 12] :rbrace [170 2]}} (when ^{:go/pos {:op-pos [164 7]}} (!= ^{:go/pos {:name-pos [164 5]}} w ^{:go/pos {:name-pos [164 10]}} v)
+                            ^{:go/pos {:dot [165 10] :lparen [165 17] :name-pos [165 11] :rparen [165 18]}} (.Unlock ^{:go/pos {:dot [165 6] :name-pos [165 7]}} (.-wmu ^{:go/pos {:name-pos [165 3]}} blk))
+                            ^{:go/pos {:if [166 3] :lbrace [166 13] :rbrace [168 3]}} (when ^{:go/pos {:op-pos [166 6]}} (not ^{:go/pos {:name-pos [166 7]}} async)
+                              ^{:go/pos {:return [167 4]}} (return ^{:go/apos {1 [167 21]} :go/pos {:lparen [167 20] :rparen [167 32]}} (^{:go/pos {:name-pos [167 11]}} NewString "not-equal")))
+
+                            ^{:go/pos {:return [169 3]}} (return ^{:go/apos {1 [169 17]} :go/pos {:lparen [169 16] :rparen [169 46]}} (^{:go/pos {:name-pos [169 10]}} result false ^{:go/apos {1 [169 34]} :go/pos {:lparen [169 33] :rparen [169 45]}} (^{:go/pos {:name-pos [169 24]}} NewString "not-equal"))))
+
+                          ^{:go/pos {:if [171 2] :lbrace [171 33] :rbrace [174 2]}} (when ^{:go/ops [[171 11] [171 23]] :go/pos {:op-pos [171 23]}} (and ^{:go/pos {:name-pos [171 5]}} async ^{:go/pos {:op-pos [171 14]}} (not ^{:go/pos {:name-pos [171 15]}} forever) ^{:go/apos {2 [171 31]} :go/pos {:op-pos [171 28]}} (== ^{:go/pos {:name-pos [171 26]}} t 0))
+                            ^{:go/pos {:dot [172 10] :lparen [172 17] :name-pos [172 11] :rparen [172 18]}} (.Unlock ^{:go/pos {:dot [172 6] :name-pos [172 7]}} (.-wmu ^{:go/pos {:name-pos [172 3]}} blk))
+                            ^{:go/pos {:return [173 3]}} (return ^{:go/apos {1 [173 17]} :go/pos {:lparen [173 16] :rparen [173 46]}} (^{:go/pos {:name-pos [173 10]}} result false ^{:go/apos {1 [173 34]} :go/pos {:lparen [173 33] :rparen [173 45]}} (^{:go/pos {:name-pos [173 24]}} NewString "timed-out"))))
+
+                          (let [^{:go/pos {:name-pos [175 2] :tok-pos [175 5]}} wr ^{:go/pos {:op-pos [175 8]}} (addr ^{:go/acolon {2 [175 21] 4 [175 29] 6 [175 41] 8 [175 52] 10 [175 64]} :go/apos {2 [175 19] 4 [175 27] 6 [175 35] 7 [175 43] 8 [175 49] 10 [175 59]} :go/pos {:lbrace [175 18] :rbrace [175 67]}} (lit ^{:go/pos {:name-pos [175 9]}} atmWaiter :ag ^{:go/pos {:name-pos [175 23]}} ag :pc ^{:go/pos {:name-pos [175 31]}} pc :result "ok" :blk ^{:go/pos {:name-pos [175 54]}} blk :index ^{:go/pos {:name-pos [175 66]}} i))]
+                            ^{:go/pos {:lparen [176 9] :rparen [176 12]}} (^{:go/pos {:name-pos [176 2]}} atmList ^{:go/pos {:name-pos [176 10]}} wr)
+                            ^{:go/pos {:if [177 2] :lbrace [177 11] :rbrace [187 2]}} (when ^{:go/pos {:name-pos [177 5]}} async
+                              ^{:go/pos {:dot [178 8] :lparen [178 13] :name-pos [178 9] :rparen [178 14]}} (.Lock ^{:go/pos {:dot [178 5] :name-pos [178 6]}} (.-mu ^{:go/pos {:name-pos [178 3]}} st))
+                              ^{:go/pos {:lbrack [179 13] :rbrack [179 16] :tok-pos [179 18]}} (aset ^{:go/pos {:dot [179 5] :name-pos [179 6]}} (.-waiters ^{:go/pos {:name-pos [179 3]}} st) ^{:go/pos {:name-pos [179 14]}} wr ^{:go/pos {:lbrace [179 28] :rbrace [179 29]}} (lit ^{:go/pos {:lbrace [179 26] :rbrace [179 27] :struct [179 20]}} (struct)))
+                              ^{:go/pos {:tok-pos [180 11]}} (inc! ^{:go/pos {:dot [180 5] :name-pos [180 6]}} (.-holds ^{:go/pos {:name-pos [180 3]}} st))
+                              ^{:go/pos {:dot [181 8] :lparen [181 15] :name-pos [181 9] :rparen [181 16]}} (.Unlock ^{:go/pos {:dot [181 5] :name-pos [181 6]}} (.-mu ^{:go/pos {:name-pos [181 3]}} st))
+                              ^{:go/pos {:if [182 3] :lbrace [182 15] :rbrace [184 3]}} (when ^{:go/pos {:op-pos [182 6]}} (not ^{:go/pos {:name-pos [182 7]}} forever)
+                                ^{:go/pos {:tok-pos [183 13]}} (set! ^{:go/pos {:dot [183 6] :name-pos [183 7]}} (.-timer ^{:go/pos {:name-pos [183 4]}} wr) ^{:go/pos {:lparen [183 29] :rparen [183 91]}} (^{:go/pos {:dot [183 19] :name-pos [183 20] :x-pos [183 15]}} time/AfterFunc ^{:go/pos {:name-pos [183 30]}} d ^{:go/pos {:func [183 33] :lbrace [183 40] :rbrace [183 90]}} (fn ^{:go/pos {:closing [183 38] :opening [183 37]}} [] ^{:go/pos {:dot [183 44] :lparen [183 49] :name-pos [183 45] :rparen [183 88]}} (.Post ^{:go/pos {:name-pos [183 42]}} ag ^{:go/pos {:func [183 50] :lbrace [183 66] :rbrace [183 87]}} (fn ^{:go/pos {:closing [183 64] :opening [183 54]}} [^{:tag ^{:go/pos {:star [183 58]}} (* ^{:go/pos {:name-pos [183 59]}} Agent) :go/pos {:name-pos [183 55]}} ag] ^{:go/pos {:lparen [183 78] :rparen [183 85]}} (^{:go/pos {:name-pos [183 68]}} atmTimeout ^{:go/pos {:name-pos [183 79]}} ag ^{:go/pos {:name-pos [183 83]}} wr)))))))
+
+                              ^{:go/pos {:dot [185 10] :lparen [185 17] :name-pos [185 11] :rparen [185 18]}} (.Unlock ^{:go/pos {:dot [185 6] :name-pos [185 7]}} (.-wmu ^{:go/pos {:name-pos [185 3]}} blk))
+                              ^{:go/pos {:return [186 3]}} (return ^{:go/apos {1 [186 17]} :go/pos {:lparen [186 16] :rparen [186 33]}} (^{:go/pos {:name-pos [186 10]}} result true ^{:go/pos {:dot [186 25] :name-pos [186 26]}} (.-Promise ^{:go/pos {:name-pos [186 23]}} pc))))
+
+                            ;; SuspendThisAgent: the critical section left, the goroutine parked until notified, the timeout or the stop
+                            ^{:go/pos {:tok-pos [189 10]}} (set! ^{:go/pos {:dot [189 4] :name-pos [189 5]}} (.-wake ^{:go/pos {:name-pos [189 2]}} wr) ^{:go/apos {2 [189 32]} :go/pos {:lparen [189 16] :rparen [189 33]}} (^{:go/pos {:name-pos [189 12]}} make ^{:go/pos {:begin [189 17]}} (chan ^{:go/pos {:lbrace [189 28] :rbrace [189 29] :struct [189 22]}} (struct)) 1))
+                            ^{:go/pos {:dot [190 9] :lparen [190 16] :name-pos [190 10] :rparen [190 17]}} (.Unlock ^{:go/pos {:dot [190 5] :name-pos [190 6]}} (.-wmu ^{:go/pos {:name-pos [190 2]}} blk))
+                            (let [^{:tag ^{:go/pos {:arrow [191 14] :begin [191 14]}} (chan :recv ^{:go/pos {:dot [191 25] :name-pos [191 26] :x-pos [191 21]}} time/Time) :go/pos {:name-pos [191 6] :tok-pos [191 2]}} timeout (zero ^{:go/pos {:arrow [191 14] :begin [191 14]}} (chan :recv ^{:go/pos {:dot [191 25] :name-pos [191 26] :x-pos [191 21]}} time/Time))]
+                              ^{:go/pos {:if [192 2] :lbrace [192 14] :rbrace [196 2]}} (when ^{:go/pos {:op-pos [192 5]}} (not ^{:go/pos {:name-pos [192 6]}} forever)
+                                (let [^{:go/pos {:name-pos [193 3] :tok-pos [193 6]}} tm ^{:go/pos {:lparen [193 22] :rparen [193 24]}} (^{:go/pos {:dot [193 13] :name-pos [193 14] :x-pos [193 9]}} time/NewTimer ^{:go/pos {:name-pos [193 23]}} d)]
+                                  ^{:go/pos {:defer [194 3]}} (defer ^{:go/pos {:dot [194 11] :lparen [194 16] :name-pos [194 12] :rparen [194 17]}} (.Stop ^{:go/pos {:name-pos [194 9]}} tm))
+                                  ^{:go/pos {:tok-pos [195 11]}} (set! ^{:go/pos {:name-pos [195 3]}} timeout ^{:go/pos {:dot [195 15] :name-pos [195 16]}} (.-C ^{:go/pos {:name-pos [195 13]}} tm))))
+
+                              (let ^{:go/apos {1 [197 13]}} [^{:go/pos {:name-pos [197 2] :tok-pos [197 10]}} stopped false]
+                                ^{:go/pos {:lbrace [198 9] :rbrace [203 2] :select [198 2]}} (select
+                                  ^{:go/pos {:case [199 2] :colon [199 16]}} (case ^{:go/pos {:op-pos [199 7]}} (<! ^{:go/pos {:dot [199 11] :name-pos [199 12]}} (.-wake ^{:go/pos {:name-pos [199 9]}} wr)))
+                                  ^{:go/pos {:case [200 2] :colon [200 16]}} (case ^{:go/pos {:op-pos [200 7]}} (<! ^{:go/pos {:name-pos [200 9]}} timeout))
+                                  ^{:go/pos {:case [201 2] :colon [201 24]}} (case ^{:go/pos {:op-pos [201 7]}} (<! ^{:go/pos {:dot [201 19] :name-pos [201 20]}} (.-stop ^{:go/pos {:dot [201 11] :name-pos [201 12]}} (.-cluster ^{:go/pos {:name-pos [201 9]}} st)))
+                                    ^{:go/apos {2 [202 13]} :go/pos {:tok-pos [202 11]}} (set! ^{:go/pos {:name-pos [202 3]}} stopped true)))
+
+                                ^{:go/pos {:dot [204 9] :lparen [204 14] :name-pos [204 10] :rparen [204 15]}} (.Lock ^{:go/pos {:dot [204 5] :name-pos [204 6]}} (.-wmu ^{:go/pos {:name-pos [204 2]}} blk))
+                                ^{:go/pos {:else-lbrace [208 9] :else-rbrace [210 2] :if [205 2] :lbrace [205 15] :rbrace [208 2]}} (if ^{:go/pos {:dot [205 7] :name-pos [205 8]}} (.-listed ^{:go/pos {:name-pos [205 5]}} wr) ^{:go/pos {:lbrace [205 15] :rbrace [208 2]}} (do
+                                    ^{:go/pos {:lparen [206 12] :rparen [206 15]}} (^{:go/pos {:name-pos [206 3]}} atmUnlist ^{:go/pos {:name-pos [206 13]}} wr)
+                                    ^{:go/apos {2 [207 15]} :go/pos {:tok-pos [207 13]}} (set! ^{:go/pos {:dot [207 5] :name-pos [207 6]}} (.-result ^{:go/pos {:name-pos [207 3]}} wr) "timed-out"))
+
+                                  ^{:go/apos {2 [209 13]} :go/pos {:tok-pos [209 11]}} (set! ^{:go/pos {:name-pos [209 3]}} stopped false))
+
+                                ^{:go/pos {:dot [211 9] :lparen [211 16] :name-pos [211 10] :rparen [211 17]}} (.Unlock ^{:go/pos {:dot [211 5] :name-pos [211 6]}} (.-wmu ^{:go/pos {:name-pos [211 2]}} blk))
+                                ^{:go/pos {:if [212 2] :lbrace [212 13] :rbrace [214 2]}} (when ^{:go/pos {:name-pos [212 5]}} stopped
+                                  ^{:go/pos {:dot [213 5] :lparen [213 15] :name-pos [213 6] :rparen [213 16]}} (.checkStop ^{:go/pos {:name-pos [213 3]}} st))
+
+                                ^{:go/pos {:lparen [215 18] :rparen [215 28]}} (^{:go/pos {:name-pos [215 9]}} NewString ^{:go/pos {:dot [215 21] :name-pos [215 22]}} (.-result ^{:go/pos {:name-pos [215 19]}} wr))))))))))))))))))
+
+
+
+
+^{:go/pos {:doc [218 1] :func [220 1] :lbrace [220 67] :rbrace [250 1] :return [249 2]}} (go/func ^{:go/pos {:name-pos [220 6]}} atmNotify "atmNotify is Atomics.notify's steps from the WaiterList on: the first c waiters (c negative: all) of the block's list\nat byte i taken off and notified; their count.\n" ^{:tag ^{:go/pos {:name-pos [220 63]}} int :go/pos {:closing [220 61] :opening [220 15]}} [^{:tag ^{:go/pos {:star [220 19]}} (* ^{:go/pos {:name-pos [220 20]}} Agent) :go/pos {:name-pos [220 16]}} ag ^{:tag ^{:go/pos {:star [220 31]}} (* ^{:go/pos {:name-pos [220 32]}} SharedBlock) :go/pos {:name-pos [220 27]}} blk ^{:tag ^{:go/pos {:name-pos [220 47]}} int :go/pos {:name-pos [220 45]}} i ^{:tag ^{:go/pos {:name-pos [220 54]}} float64 :go/pos {:name-pos [220 52]}} c]
+  ^{:go/pos {:dot [221 9] :lparen [221 14] :name-pos [221 10] :rparen [221 15]}} (.Lock ^{:go/pos {:dot [221 5] :name-pos [221 6]}} (.-wmu ^{:go/pos {:name-pos [221 2]}} blk))
+  (let [^{:go/pos {:name-pos [222 2] :tok-pos [222 4]}} l ^{:go/pos {:lbrack [222 16] :rbrack [222 18]}} (aget ^{:go/pos {:dot [222 10] :name-pos [222 11]}} (.-lists ^{:go/pos {:name-pos [222 7]}} blk) ^{:go/pos {:name-pos [222 17]}} i)
+      ^{:go/pos {:name-pos [223 2] :tok-pos [223 4]}} n ^{:go/pos {:lparen [223 10] :rparen [223 12]}} (^{:go/pos {:name-pos [223 7]}} len ^{:go/pos {:name-pos [223 11]}} l)]
+    ^{:go/pos {:if [224 2] :lbrace [224 20] :rbrace [226 2]}} (when ^{:go/pos {:op-pos [224 7]}} (< ^{:go/pos {:name-pos [224 5]}} c ^{:go/pos {:lparen [224 16] :rparen [224 18]}} (conv ^{:go/pos {:name-pos [224 9]}} float64 ^{:go/pos {:name-pos [224 17]}} n))
+      ^{:go/pos {:tok-pos [225 5]}} (set! ^{:go/pos {:name-pos [225 3]}} n ^{:go/pos {:lparen [225 10] :rparen [225 12]}} (conv ^{:go/pos {:name-pos [225 7]}} int ^{:go/pos {:name-pos [225 11]}} c)))
+
+    (let [^{:go/pos {:name-pos [227 2] :tok-pos [227 10]}} removed ^{:go/pos {:ellipsis [227 44] :lparen [227 19] :rparen [227 47]}} (^{:go/pos {:name-pos [227 13]}} append ^{:go/apos {2 [227 33]} :go/pos {:lparen [227 32] :rparen [227 36]}} (conv ^{:go/pos {:lbrack [227 20]}} (slice ^{:go/pos {:star [227 22]}} (* ^{:go/pos {:name-pos [227 23]}} atmWaiter)) nil) (spread ^{:go/pos {:lbrack [227 40] :rbrack [227 43]}} (subslice ^{:go/pos {:name-pos [227 39]}} l _ ^{:go/pos {:name-pos [227 42]}} n)))]
+      ^{:go/pos {:for [228 2] :lbrace [228 28] :range [228 14] :rbrace [230 2] :tok-pos [228 11]}} (range [^{:go/pos {:name-pos [228 6]}} _ ^{:go/pos {:name-pos [228 9]}} w ^{:go/pos {:name-pos [228 20]}} removed]
+        ^{:go/pos {:lparen [229 12] :rparen [229 14]}} (^{:go/pos {:name-pos [229 3]}} atmUnlist ^{:go/pos {:name-pos [229 13]}} w))
+
+      (let [^{:tag ^{:go/pos {:lbrack [231 10]}} (slice ^{:go/pos {:star [231 12]}} (* ^{:go/pos {:name-pos [231 13]}} atmWaiter)) :go/pos {:name-pos [231 6] :tok-pos [231 2]}} own (zero ^{:go/pos {:lbrack [231 10]}} (slice ^{:go/pos {:star [231 12]}} (* ^{:go/pos {:name-pos [231 13]}} atmWaiter)))]
+        ^{:go/pos {:for [232 2] :lbrace [232 28] :range [232 14] :rbrace [244 2] :tok-pos [232 11]}} (range [^{:go/pos {:name-pos [232 6]}} _ ^{:go/pos {:name-pos [232 9]}} w ^{:go/pos {:name-pos [232 20]}} removed]
+          ^{:go/pos {:lbrace [233 10] :rbrace [240 3] :switch [233 3]}} (switch
+            ^{:go/pos {:case [234 3] :colon [234 19]}} (case [^{:go/apos {2 [234 16]} :go/pos {:op-pos [234 13]}} (== ^{:go/pos {:dot [234 9] :name-pos [234 10]}} (.-pc ^{:go/pos {:name-pos [234 8]}} w) nil)]
+              ^{:go/pos {:arrow [235 11]}} (>! ^{:go/pos {:dot [235 5] :name-pos [235 6]}} (.-wake ^{:go/pos {:name-pos [235 4]}} w) ^{:go/pos {:lbrace [235 22] :rbrace [235 23]}} (lit ^{:go/pos {:lbrace [235 20] :rbrace [235 21] :struct [235 14]}} (struct))))
+            ^{:go/pos {:case [236 3] :colon [236 18]}} (case [^{:go/pos {:op-pos [236 13]}} (== ^{:go/pos {:dot [236 9] :name-pos [236 10]}} (.-ag ^{:go/pos {:name-pos [236 8]}} w) ^{:go/pos {:name-pos [236 16]}} ag)]
+              ^{:go/pos {:tok-pos [237 8]}} (set! ^{:go/pos {:name-pos [237 4]}} own ^{:go/pos {:lparen [237 16] :rparen [237 23]}} (^{:go/pos {:name-pos [237 10]}} append ^{:go/pos {:name-pos [237 17]}} own ^{:go/pos {:name-pos [237 22]}} w)))
+            ^{:go/pos {:case [238 3] :colon [238 10]}} (default
+              ^{:go/pos {:dot [239 8] :lparen [239 13] :name-pos [239 9] :rparen [239 48]}} (.Post ^{:go/pos {:dot [239 5] :name-pos [239 6]}} (.-ag ^{:go/pos {:name-pos [239 4]}} w) ^{:go/pos {:func [239 14] :lbrace [239 29] :rbrace [239 47]}} (fn ^{:go/pos {:closing [239 27] :opening [239 18]}} [^{:tag ^{:go/pos {:star [239 21]}} (* ^{:go/pos {:name-pos [239 22]}} Agent) :go/pos {:name-pos [239 19]}} a] ^{:go/pos {:lparen [239 40] :rparen [239 45]}} (^{:go/pos {:name-pos [239 31]}} atmSettle ^{:go/pos {:name-pos [239 41]}} a ^{:go/pos {:name-pos [239 44]}} w)))))
+
+          ^{:go/pos {:if [241 3] :lbrace [241 21] :rbrace [243 3]}} (when ^{:go/apos {2 [241 17]} :go/pos {:op-pos [241 14]}} (!= ^{:go/pos {:dot [241 7] :name-pos [241 8]}} (.-timer ^{:go/pos {:name-pos [241 6]}} w) nil)
+            ^{:go/pos {:dot [242 11] :lparen [242 16] :name-pos [242 12] :rparen [242 17]}} (.Stop ^{:go/pos {:dot [242 5] :name-pos [242 6]}} (.-timer ^{:go/pos {:name-pos [242 4]}} w))))
+
+
+        ^{:go/pos {:dot [245 9] :lparen [245 16] :name-pos [245 10] :rparen [245 17]}} (.Unlock ^{:go/pos {:dot [245 5] :name-pos [245 6]}} (.-wmu ^{:go/pos {:name-pos [245 2]}} blk))
+        ^{:go/pos {:for [246 2] :lbrace [246 24] :range [246 14] :rbrace [248 2] :tok-pos [246 11]}} (range [^{:go/pos {:name-pos [246 6]}} _ ^{:go/pos {:name-pos [246 9]}} w ^{:go/pos {:name-pos [246 20]}} own]
+          ^{:go/pos {:lparen [247 12] :rparen [247 18]}} (^{:go/pos {:name-pos [247 3]}} atmSettle ^{:go/pos {:name-pos [247 13]}} ag ^{:go/pos {:name-pos [247 17]}} w))
+
+        ^{:go/pos {:name-pos [249 9]}} n))))

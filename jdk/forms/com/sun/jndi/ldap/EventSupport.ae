@@ -1,0 +1,132 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/EventSupport.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(java.util EventObject Hashtable Iterator Vector)
+        '(java.util.concurrent.locks ReentrantLock)
+        '(javax.naming NamingException)
+        '(javax.naming.directory SearchControls)
+        '(javax.naming.event NamespaceChangeListener
+                             NamingExceptionEvent
+                             NamingListener
+                             ObjectChangeListener)
+        '(javax.naming.ldap UnsolicitedNotification
+                            UnsolicitedNotificationEvent
+                            UnsolicitedNotificationListener))
+
+(defclass ^:final EventSupport
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^LdapCtx ctx)
+
+  (field ^:final ^ReentrantLock lock (ReentrantLock.))
+
+  (field ^:private ^{:tag (Hashtable NotifierArgs NamingEventNotifier)} notifiers
+    (^:diamond Hashtable. 11))
+
+  (field ^:private ^{:tag (Vector UnsolicitedNotificationListener)} unsolicited nil)
+
+  (constructor [this ^LdapCtx ctx] (set! (.-ctx this) ctx))
+
+  (method addNamingListener :throws [NamingException] ^void [this ^String nm ^int scope
+                                                             ^NamingListener l]
+    (.lock lock)
+    (try
+      (when (or (instance? ObjectChangeListener l) (instance? NamespaceChangeListener l))
+        (let [args (NotifierArgs. nm scope l)
+              ^:mutable notifier (cast NamingEventNotifier (.get notifiers args))]
+          (if (nil? notifier)
+              (do
+                (set! notifier (NamingEventNotifier. this ctx args l))
+                (.put notifiers args notifier))
+              (.addNamingListener notifier l))))
+      (when (instance? UnsolicitedNotificationListener l)
+        (when (nil? unsolicited) (set! unsolicited (^:diamond Vector. 3)))
+        (.addElement unsolicited (cast UnsolicitedNotificationListener l)))
+      (finally (.unlock lock))))
+
+  (method addNamingListener :throws [NamingException] ^void [this ^String nm ^String filter
+                                                             ^SearchControls ctls ^NamingListener l]
+    (.lock lock)
+    (try
+      (when (or (instance? ObjectChangeListener l) (instance? NamespaceChangeListener l))
+        (let [args (NotifierArgs. nm filter ctls l)
+              ^:mutable notifier (cast NamingEventNotifier (.get notifiers args))]
+          (if (nil? notifier)
+              (do
+                (set! notifier (NamingEventNotifier. this ctx args l))
+                (.put notifiers args notifier))
+              (.addNamingListener notifier l))))
+      (when (instance? UnsolicitedNotificationListener l)
+        (when (nil? unsolicited) (set! unsolicited (^:diamond Vector. 3)))
+        (.addElement unsolicited (cast UnsolicitedNotificationListener l)))
+      (finally (.unlock lock))))
+
+  (method removeNamingListener ^void [this ^NamingListener l]
+    (.lock lock)
+    (try
+      (when debug (.println System/err "EventSupport removing listener"))
+      (let [^{:tag (Iterator NamingEventNotifier)} iterator (.iterator (.values notifiers))]
+        (while (.hasNext iterator)
+          (let [notifier (cast NamingEventNotifier (.next iterator))]
+            (when (some? notifier)
+              (when debug (.println System/err "EventSupport removing listener from notifier"))
+              (.removeNamingListener notifier l)
+              (when-not (.hasNamingListeners notifier)
+                (when debug (.println System/err "EventSupport stopping notifier"))
+                (.stop notifier)
+                (.remove iterator)))))
+        (when debug
+          (.println System/err (java-str "EventSupport removing unsolicited: " unsolicited)))
+        (when (some? unsolicited) (.removeElement unsolicited l)))
+      (finally (.unlock lock))))
+
+  (method hasUnsolicited ^boolean [this]
+    (.lock lock)
+    (try (and (some? unsolicited) (> (.size unsolicited) 0)) (finally (.unlock lock))))
+
+  (method removeDeadNotifier ^void [this ^NotifierArgs info]
+    (.lock lock)
+    (try
+      (when debug
+        (.println System/err (java-str "EventSupport.removeDeadNotifier: " (.-name info))))
+      (when (some? notifiers) (.remove notifiers info))
+      (finally (.unlock lock))))
+
+  (method fireUnsolicited ^void [this obj]
+    (.lock lock)
+    (try
+      (when debug
+        (.println System/err (java-str "EventSupport.fireUnsolicited: " obj " " unsolicited)))
+      (when-not (or (nil? unsolicited) (== (.size unsolicited) 0))
+        (cond
+          (instance? UnsolicitedNotification obj)
+            (let [evt (UnsolicitedNotificationEvent. ctx (cast UnsolicitedNotification obj))]
+              (.queueEvent this evt unsolicited))
+          (instance? NamingException obj)
+            (let [evt (NamingExceptionEvent. ctx (cast NamingException obj))]
+              (.queueEvent this evt unsolicited)
+              (set! unsolicited nil))))
+      (finally (.unlock lock))))
+
+  (method cleanup ^void [this]
+    (.lock lock)
+    (try
+      (when debug (.println System/err "EventSupport clean up"))
+      (when (some? notifiers)
+        (for-each [^NamingEventNotifier notifier (.values notifiers)] (.stop notifier))
+        (set! notifiers nil))
+      (when (some? eventQueue) (.stop eventQueue) (set! eventQueue nil))
+      (finally (.unlock lock))))
+
+  (field ^:private ^EventQueue eventQueue)
+
+  (method queueEvent ^void [this ^EventObject event
+                            ^{:tag (Vector (? extends NamingListener))} vector]
+    (.lock lock)
+    (try
+      (when (some? notifiers)
+        (when (nil? eventQueue) (set! eventQueue (EventQueue.)))
+        (let [^{:tag (Vector NamingListener)} v (cast Vector (.clone vector))]
+          (.enqueue eventQueue event v)))
+      (finally (.unlock lock)))))

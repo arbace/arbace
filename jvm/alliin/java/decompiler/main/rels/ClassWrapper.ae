@@ -1,0 +1,233 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/rels/ClassWrapper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.rels)
+
+(import '(decompiler.api.plugin LanguageSpec)
+        '(decompiler.code MethodProperties)
+        '(decompiler.code.cfg ControlFlowGraph)
+        '(decompiler.main ClassesProcessor$ClassNode DecompilerContext)
+        '(decompiler.main.collectors VarNamesCollector)
+        '(decompiler.main.decompiler CancelationManager$CanceledException)
+        '(decompiler.main.extern IAlliinLogger$Severity)
+        '(decompiler.modules.code MethodPropertiesProcessor)
+        '(decompiler.modules.decompiler.exps Exprent)
+        '(decompiler.modules.decompiler.flow FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.stats RootStatement)
+        '(decompiler.modules.decompiler.vars VarProcessor VarVersionPair)
+        '(decompiler.struct StructClass StructField StructMethod)
+        '(decompiler.struct.gen MethodDescriptor)
+        '(decompiler.util DotExporter InterpreterUtil)
+        '(decompiler.util.collections VBStyleCollection)
+        '(java.util HashMap HashSet Map Set)
+        '(java.util.concurrent TimeoutException)
+        '(java.util.function Consumer))
+
+(defclass ^:public ClassWrapper
+  (field ^:private ^:static ^:final ^String DEBUG_METHOD_FILTER nil)
+
+  (field ^:private ^:final ^StructClass classStruct)
+
+  (field ^:private ^:final ^ClassesProcessor$ClassNode node)
+
+  (field ^:private ^:final ^{:tag (Set String)} hiddenMembers (^:diamond HashSet.))
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection Exprent String)} staticFieldInitializers
+    (^:diamond VBStyleCollection.))
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection Exprent String)} dynamicFieldInitializers
+    (^:diamond VBStyleCollection.))
+
+  (field ^:private ^:final ^{:tag (VBStyleCollection MethodWrapper String)} methods
+    (^:diamond VBStyleCollection.))
+
+  (field ^:private ^:final ^{:tag (Map String MethodProperties)} methodProperties
+    (^:diamond HashMap.))
+
+  (constructor ^:public [this ^ClassesProcessor$ClassNode node]
+    (set! (.-classStruct this) (.-classStruct node))
+    (set! (.-node this) node))
+
+  (method ^:public init ^void [this ^LanguageSpec spec]
+    (DecompilerContext/setProperty DecompilerContext/CURRENT_CLASS (.-classStruct this))
+    (DecompilerContext/setProperty DecompilerContext/CURRENT_CLASS_WRAPPER this)
+    (DecompilerContext/setProperty DecompilerContext/CURRENT_CLASS_NODE (.-node this))
+    (.startClass (DecompilerContext/getLogger) (.-qualifiedName (.-classStruct this)))
+    (let [maxSec (Integer/parseInt
+                   (.toString (DecompilerContext/getProperty "max-time-per-method")))
+          testMode (DecompilerContext/getOption "__unit_test_mode__")]
+      (for-each [^StructMethod mt (.getMethods (.-classStruct this))]
+        (let [props (MethodProperties. mt)]
+          (MethodPropertiesProcessor/parse mt (.-classStruct this) props)
+          (.put (.-methodProperties this)
+                (InterpreterUtil/makeUniqueKey (.getName mt) (.getDescriptor mt))
+                props)))
+      (for-each [^StructMethod mt (.getMethods (.-classStruct this))]
+        (.startMethod (DecompilerContext/getLogger)
+                      (java-str (.getName mt) " " (.getDescriptor mt)))
+        (let [md (MethodDescriptor/parseDescriptor mt nil)
+              varProc (VarProcessor. mt md)]
+          (DecompilerContext/startMethod varProc)
+          (let [vc (.getVarNamesCollector varProc)
+                counter (DecompilerContext/getCounterContainer)
+                ^:mutable ^RootStatement root nil
+                ^:mutable ^Throwable error nil]
+            (if (and (some? DEBUG_METHOD_FILTER) (not (.equals DEBUG_METHOD_FILTER (.getName mt))))
+                (let [methodWrapper (MethodWrapper. nil varProc mt (.-classStruct this) counter)]
+                  (.addWithKey (.-methods this)
+                               methodWrapper
+                               (InterpreterUtil/makeUniqueKey (.getName mt) (.getDescriptor mt)))
+                  (.endMethod (DecompilerContext/getLogger)))
+                (do
+                  (try
+                    (if (.containsCode mt)
+                        (if (or (== maxSec 0) testMode)
+                            (set! root
+                                  (MethodProcessor/codeToJava
+                                    (.-classStruct this)
+                                    mt
+                                    md
+                                    varProc
+                                    spec))
+                            (let [mtProc (MethodProcessor.
+                                           (.-classStruct this)
+                                           mt
+                                           md
+                                           varProc
+                                           spec
+                                           (DecompilerContext/getCurrentContext))
+                                  mtThread (Thread. mtProc "Java decompiler")
+                                  stopAt (unchecked-add
+                                           (System/currentTimeMillis)
+                                           (unchecked-multiply maxSec 1000))]
+                              (.start mtThread)
+                              (while (not (.isFinished mtProc))
+                                (try
+                                  (locking (.-lock mtProc) (.wait (.-lock mtProc) 200))
+                                  (catch InterruptedException e
+                                    (ClassWrapper/killThread mtThread)
+                                    (throw e)))
+                                (when (>= (System/currentTimeMillis) stopAt)
+                                  (let [message (java-str
+                                                  "Processing time limit exceeded for method "
+                                                  (.getName mt)
+                                                  ", execution interrupted.")]
+                                    (.writeMessage
+                                      (DecompilerContext/getLogger)
+                                      message
+                                      IAlliinLogger$Severity/ERROR)
+                                    (ClassWrapper/killThread mtThread)
+                                    (set! error (TimeoutException.))
+                                    (break))))
+                              (when (nil? error) (set! root (.getResult mtProc)))))
+                        (let [thisVar (not (.hasModifier mt 8))
+                              ^:mutable ^int paramCount 0]
+                          (when thisVar
+                            (.put (.getThisVars varProc)
+                                  (VarVersionPair. 0 0)
+                                  (.-qualifiedName (.-classStruct this)))
+                            (set! paramCount 1))
+                          (set! paramCount (unchecked-add-int paramCount (alength (.-params md))))
+                          (let [^:mutable ^int varIndex 0
+                                ^:mutable ^int i 0]
+                            (while (< i paramCount)
+                              (.setVarName varProc
+                                           (VarVersionPair. varIndex 0)
+                                           (.getFreeName vc varIndex))
+                              (.markParam varProc (VarVersionPair. varIndex 0))
+                              (if thisVar
+                                  (if (== i 0)
+                                      (set! varIndex (unchecked-inc-int varIndex))
+                                      (set! varIndex
+                                            (unchecked-add-int
+                                              varIndex
+                                              (.-stackSize
+                                                (aget (.-params md) (unchecked-subtract-int i 1))))))
+                                  (set! varIndex
+                                        (unchecked-add-int
+                                          varIndex
+                                          (.-stackSize (aget (.-params md) i)))))
+                              (set! i (unchecked-inc-int i))))))
+                    (catch CancelationManager$CanceledException e (throw e))
+                    (catch OutOfMemoryError oom (throw oom))
+                    (catch Throwable t
+                      (let [message (java-str "Method "
+                                              (.getName mt)
+                                              " "
+                                              (.getDescriptor mt)
+                                              " in class "
+                                              (.-qualifiedName (.-classStruct this))
+                                              " couldn't be decompiled.")]
+                        (.writeMessage (DecompilerContext/getLogger)
+                                       message
+                                       IAlliinLogger$Severity/WARN
+                                       t)
+                        (set! error t)
+                        (let [rootStat (cast RootStatement
+                                             (.get MethodProcessor/debugCurrentlyDecompiling))]
+                          (when (some? rootStat)
+                            (DotExporter/errorToDotFile rootStat mt "fail")
+                            (try
+                              (DotExporter/errorToDotFile
+                                (.buildDirectGraph (FlattenStatementsHelper.) rootStat)
+                                mt
+                                "failDGraph")
+                              (catch Exception var18)))
+                          (let [graph (cast ControlFlowGraph (.get MethodProcessor/debugCurrentCFG))]
+                            (when (some? graph) (DotExporter/errorToDotFile graph mt "failCFG"))
+                            (let [decompileRecord (cast
+                                                    DecompileRecord
+                                                    (.get
+                                                      MethodProcessor/debugCurrentDecompileRecord))]
+                              (when (some? decompileRecord)
+                                (DotExporter/toDotFile decompileRecord mt "failRecord" true))))))))
+                  (let [methodWrapper (MethodWrapper. root varProc mt (.-classStruct this) counter)]
+                    (set! (.-decompileError methodWrapper) error)
+                    (.addWithKey (.-methods this)
+                                 methodWrapper
+                                 (InterpreterUtil/makeUniqueKey (.getName mt) (.getDescriptor mt)))
+                    (when (nil? error)
+                      (let [namesCollector (VarNamesCollector.)]
+                        (.forEach (.getFields (.-classStruct this))
+                                  (lambda Consumer ^void [^StructField f]
+                                    (.addName namesCollector (.getName f))))
+                        (.refreshVarNames varProc namesCollector)
+                        (when (DecompilerContext/getOption "use-lvt-names")
+                          (let [attr (.getLocalVariableAttr mt)]
+                            (when (some? attr) (.setDebugVarNames varProc root (.getMapNames attr))))))))))
+            (.endMethod (DecompilerContext/getLogger)))))
+      (.endClass (DecompilerContext/getLogger))))
+
+  (method ^:private ^:static killThread ^void [^Thread thread]
+    (.interrupt thread))
+
+  (method ^:public getMethodWrapper ^MethodWrapper [this ^String name ^String descriptor]
+    (cast MethodWrapper
+          (.getWithKey (.-methods this) (InterpreterUtil/makeUniqueKey name descriptor))))
+
+  (method ^:public getMethodProperties ^MethodProperties [this ^String name ^String descriptor]
+    (cast MethodProperties
+          (.get (.-methodProperties this) (InterpreterUtil/makeUniqueKey name descriptor))))
+
+  (method ^:public getMethodWrapper ^MethodWrapper [this ^int index]
+    (cast MethodWrapper (.get (.-methods this) index)))
+
+  (method ^:public getClassStruct ^StructClass [this]
+    (.-classStruct this))
+
+  (method ^:public getMethods ^{:tag (VBStyleCollection MethodWrapper String)} [this]
+    (.-methods this))
+
+  (method ^:public getMethodProperties ^{:tag (Map String MethodProperties)} [this]
+    (.-methodProperties this))
+
+  (method ^:public getHiddenMembers ^{:tag (Set String)} [this]
+    (.-hiddenMembers this))
+
+  (method ^:public getStaticFieldInitializers ^{:tag (VBStyleCollection Exprent String)} [this]
+    (.-staticFieldInitializers this))
+
+  (method ^:public getDynamicFieldInitializers ^{:tag (VBStyleCollection Exprent String)} [this]
+    (.-dynamicFieldInitializers this))
+
+  (method ^:public toString ^String [this]
+    (.-qualifiedName (.-classStruct this))))

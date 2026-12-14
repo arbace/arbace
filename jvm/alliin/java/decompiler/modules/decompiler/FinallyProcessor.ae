@@ -1,0 +1,853 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/FinallyProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler)
+
+(import '(decompiler.code BytecodeVersion Instruction InstructionSequence)
+        '(decompiler.code.cfg BasicBlock ControlFlowGraph ExceptionRangeCFG)
+        '(decompiler.main DecompilerContext)
+        '(decompiler.modules.code DeadCodeHelper)
+        '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ExitExprent
+                                             ExitExprent$Type
+                                             Exprent
+                                             VarExprent)
+        '(decompiler.modules.decompiler.flow DirectEdge
+                                             DirectEdgeType
+                                             DirectNode
+                                             FlattenStatementsHelper)
+        '(decompiler.modules.decompiler.sforms SSAConstructorSparseEx
+                                               SSAUConstructorSparseEx
+                                               SimpleSSAReassign)
+        '(decompiler.modules.decompiler.stats BasicBlockStatement
+                                              CatchAllStatement
+                                              RootStatement
+                                              Statement)
+        '(decompiler.modules.decompiler.vars VarProcessor VarVersionPair VarVersionsGraph)
+        '(decompiler.struct StructClass StructMethod)
+        '(decompiler.struct.gen MethodDescriptor VarType)
+        '(decompiler.util InterpreterUtil)
+        '(decompiler.util.collections ListStack)
+        '(java.util ArrayList
+                    Collection
+                    HashMap
+                    HashSet
+                    LinkedHashMap
+                    LinkedHashSet
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Objects
+                    Set))
+
+(defclass ^:public FinallyProcessor
+  (field ^:private ^:final ^{:tag (Map BasicBlock Integer)} finallyBlocks (^:diamond HashMap.))
+
+  (field ^:private ^:final ^{:tag (Set BasicBlock)} catchallBlocks (^:diamond HashSet.))
+
+  (field ^:private ^:final ^StructMethod mt)
+
+  (field ^:private ^:final ^MethodDescriptor methodDescriptor)
+
+  (field ^:private ^:final ^VarProcessor varProcessor)
+
+  (field ^:private ^VarVersionsGraph ssuversions)
+
+  (field ^:private ^{:tag (Map Instruction Integer)} instrRewrites)
+
+  (field ^:private ^:static ^:final ^int/1 STORE_CODES (new int/1 [54 55 56 57 58]))
+
+  (field ^:private ^:static ^:final ^int/2 NEXT_CODES
+    (new int/2 [[21 172] [22 173] [23 174] [24 175] [25 176]]))
+
+  (constructor ^:public [this ^StructMethod mt ^MethodDescriptor md ^VarProcessor varProc]
+    (set! (.-mt this) mt)
+    (set! (.-methodDescriptor this) md)
+    (set! (.-varProcessor this) varProc))
+
+  (method ^:public iterateGraph ^boolean [this ^StructClass cl ^StructMethod mt ^RootStatement root
+                                          ^ControlFlowGraph graph]
+    (set! (.-ssuversions this) nil)
+    (let [bytecodeVersion (.getBytecodeVersion mt)
+          ^{:tag (ListStack Statement)} stack (^:diamond ListStack.)]
+      (.add stack root)
+      (while (not (.isEmpty stack))
+        (let [stat (cast Statement (.pop stack))
+              parent (.getParent stat)]
+          (when (and (and (instance? CatchAllStatement parent) (identical? stat (.getFirst parent)))
+                     (not (.isCopied parent)))
+            (let [fin (cast CatchAllStatement parent)
+                  head (.getBlock (.getBasichead fin))
+                  handler (.getBlock (.getBasichead (.getHandler fin)))]
+              (when-not (.contains (.-catchallBlocks this) handler)
+                (when-not (.containsKey (.-finallyBlocks this) handler)
+                  (let [inf (.getFinallyInformation this cl mt root fin)]
+                    (if (nil? inf)
+                        (do
+                          (.add (.-catchallBlocks this) handler)
+                          (.addComment root
+                                       "$AL: Could not inline inconsistent finally blocks"
+                                       true))
+                        (do
+                          (if (and (DecompilerContext/getOption "decompile-finally")
+                                   (.verifyFinallyEx this graph fin inf))
+                              (do
+                                (FinallyProcessor/inlineReturnVar graph handler inf)
+                                (.put (.-finallyBlocks this) handler nil))
+                              (let [varIndex (.getCounterAndIncrement
+                                               (DecompilerContext/getCounterContainer)
+                                               2)]
+                                (.add (.getSyntheticSemaphores (.-varProcessor this))
+                                      (Integer/valueOf varIndex))
+                                (FinallyProcessor/insertSemaphore
+                                  graph
+                                  (FinallyProcessor/getAllBasicBlocks (.getFirst fin))
+                                  head
+                                  handler
+                                  varIndex
+                                  inf
+                                  bytecodeVersion)
+                                (.put (.-finallyBlocks this) handler (Integer/valueOf varIndex))
+                                (when (DecompilerContext/getOption "decompiler-comments")
+                                  (.addComment
+                                    root
+                                    "$AL: Could not verify finally blocks. A semaphore variable has been added to preserve control flow."
+                                    true))))
+                          (DeadCodeHelper/removeDeadBlocks graph)
+                          (DeadCodeHelper/removeEmptyBlocks graph)
+                          (DeadCodeHelper/mergeBasicBlocks graph)))
+                    (return true)))
+                (.setFinally fin true)
+                (let [var (cast Integer (.get (.-finallyBlocks this) handler))]
+                  (.setMonitor fin
+                               ^VarExprent (when (some? var)
+                                             (VarExprent.
+                                               var
+                                               VarType/VARTYPE_INT
+                                               (.-varProcessor this))))))))
+          (.addAll stack (.getStats stat))))
+      false))
+
+  (method ^:private getFinallyInformation ^Record [this ^StructClass cl ^StructMethod mt
+                                                   ^RootStatement root ^CatchAllStatement fstat]
+    (let [proc (ExprProcessor. (.-methodDescriptor this) (.-varProcessor this))]
+      (.processStatement proc root cl)
+      (when (nil? (.-ssuversions this))
+        (let [ssa (SSAConstructorSparseEx.)]
+          (.splitVariables ssa root mt)
+          (set! (.-instrRewrites this) (SimpleSSAReassign/reassignSSAForm ssa root))
+          (StackVarsProcessor/setVersionsToNull root)
+          (let [ssau (SSAUConstructorSparseEx.)]
+            (.splitVariables ssau root mt)
+            (set! (.-ssuversions this) (.getSsuVersions ssau))
+            (StackVarsProcessor/setVersionsToNull root))))
+      (let [^{:tag (Map BasicBlock Boolean)} mapLast (^:diamond LinkedHashMap.)
+            firstBlockStatement (.getBasichead (.getHandler fstat))
+            firstBasicBlock (.getBlock firstBlockStatement)]
+        (when-not (.isEmpty (.getSeq firstBasicBlock))
+          (let [instrFirst (.getInstruction firstBasicBlock 0)
+                ^:mutable ^int firstcode 0]
+            (switch (.-opcode instrFirst) 58 (set! firstcode 2) 87 (set! firstcode 1))
+            (let [ssa (SSAConstructorSparseEx.)]
+              (.splitVariables ssa root mt)
+              (let [^{:tag (List Exprent)} lstExprents (.getExprents firstBlockStatement)
+                    varpaar (VarVersionPair.
+                              (cast VarExprent
+                                    (.getLeft (cast
+                                                AssignmentExprent
+                                                (.get lstExprents (if (== firstcode 2) 1 0))))))
+                    flatthelper (FlattenStatementsHelper.)
+                    dgraph (.buildDirectGraph flatthelper root)
+                    ^{:tag (LinkedList DirectNode)} stack (^:diamond LinkedList.)]
+                (.add stack (.-first dgraph))
+                (let [^{:tag (Set DirectNode)} setVisited (^:diamond HashSet.)]
+                  (while (not (.isEmpty stack))
+                    (let [node (cast DirectNode (.removeFirst stack))]
+                      (when-not (.contains setVisited node)
+                        (.add setVisited node)
+                        (let [^:mutable ^BasicBlockStatement blockStatement nil]
+                          (if (nil? (.-block node))
+                              (when (== (.size (.getPredecessors node DirectEdgeType/REGULAR)) 1)
+                                (set! blockStatement
+                                      (.-block (.getSource
+                                                 (cast
+                                                   DirectEdge
+                                                   (.get
+                                                     (.getPredecessors node DirectEdgeType/REGULAR)
+                                                     0))))))
+                              (set! blockStatement (.-block node)))
+                          (let [^:mutable isTrueExit true]
+                            (when-not (== firstcode 1)
+                              (set! isTrueExit false)
+                              (let [^:mutable ^int startIdx 0]
+                                (when (identical? firstBlockStatement (.-block node))
+                                  (set! startIdx (if (== firstcode 2) 2 1)))
+                                (loop [^int i startIdx]
+                                  (when (< i (.size (.-exprents node)))
+                                    (let [exprent (cast Exprent (.get (.-exprents node) i))]
+                                      (cond
+                                        (== firstcode 0)
+                                          (let [^{:tag (List Exprent)} lst (.getAllExprents exprent)]
+                                            (.add lst exprent)
+                                            (let [^:mutable found false]
+                                              (for-each [^Exprent expr lst]
+                                                (when (and
+                                                        (instance? VarExprent expr)
+                                                        (.equals
+                                                          (VarVersionPair. (cast VarExprent expr))
+                                                          varpaar))
+                                                  (set! found true)
+                                                  (break)))
+                                              (if found
+                                                  (do
+                                                    (set! found false)
+                                                    (when-instance [^ExitExprent exexpr exprent]
+                                                      (when (identical?
+                                                              (.getExitType exexpr)
+                                                              ExitExprent$Type/THROW)
+                                                        (when (instance?
+                                                                VarExprent
+                                                                (.getValue exexpr))
+                                                          (set! found true))))
+                                                    (when-not found (return nil))
+                                                    (set! isTrueExit true)
+                                                    (recur (unchecked-inc-int i)))
+                                                  (recur (unchecked-inc-int i)))))
+                                        (== firstcode 2)
+                                          (if-instance [^AssignmentExprent assexpr exprent]
+                                            (if (instance? VarExprent (.getRight assexpr))
+                                                (if (.equals
+                                                      (VarVersionPair.
+                                                        (cast VarExprent (.getRight assexpr)))
+                                                      varpaar)
+                                                    (let [^:mutable ^Exprent next nil]
+                                                      (if (==
+                                                            i
+                                                            (unchecked-subtract-int
+                                                              (.size (.-exprents node))
+                                                              1))
+                                                          (when (==
+                                                                  (.size
+                                                                    (.getSuccessors
+                                                                      node
+                                                                      DirectEdgeType/REGULAR))
+                                                                  1)
+                                                            (let [nd (.getDestination
+                                                                       (cast
+                                                                         DirectEdge
+                                                                         (.get
+                                                                           (.getSuccessors
+                                                                             node
+                                                                             DirectEdgeType/REGULAR)
+                                                                           0)))]
+                                                              (when-not (.isEmpty (.-exprents nd))
+                                                                (set!
+                                                                  next
+                                                                  (cast
+                                                                    Exprent
+                                                                    (.get (.-exprents nd) 0))))))
+                                                          (set!
+                                                            next
+                                                            (cast
+                                                              Exprent
+                                                              (.get
+                                                                (.-exprents node)
+                                                                (unchecked-add-int i 1)))))
+                                                      (let [^:mutable found false]
+                                                        (when (some? next)
+                                                          (when-instance [^ExitExprent exexpr next]
+                                                            (when (identical?
+                                                                    (.getExitType exexpr)
+                                                                    ExitExprent$Type/THROW)
+                                                              (when (instance?
+                                                                      VarExprent
+                                                                      (.getValue exexpr))
+                                                                (when (.equals
+                                                                        (.getLeft assexpr)
+                                                                        (.getValue exexpr))
+                                                                  (set! found true))))))
+                                                        (when-not found (return nil))
+                                                        (set! isTrueExit true)
+                                                        (recur (unchecked-inc-int i))))
+                                                    (recur (unchecked-inc-int i)))
+                                                (recur (unchecked-inc-int i)))
+                                            (recur (unchecked-inc-int i)))
+                                        :else (recur (unchecked-inc-int i))))))))
+                            (when (and (some? blockStatement) (some? (.getBlock blockStatement)))
+                              (let [handler (.getHandler fstat)]
+                                (for-each [^StatEdge edge (.getSuccessorEdges
+                                                            blockStatement
+                                                            1073741824)]
+                                  (when (and (and
+                                               (not (== (.getType edge) 1))
+                                               (.containsStatement handler blockStatement))
+                                             (not
+                                               (.containsStatement handler (.getDestination edge))))
+                                    (let [existingFlag (cast
+                                                         Boolean
+                                                         (.get mapLast (.getBlock blockStatement)))]
+                                      (when (or (nil? existingFlag)
+                                                (not (.booleanValue existingFlag)))
+                                        (.put mapLast
+                                              (.getBlock blockStatement)
+                                              (Boolean/valueOf isTrueExit))
+                                        (break)))))))
+                            (for-each [^DirectEdge suc (.getSuccessors node DirectEdgeType/REGULAR)]
+                              (.add stack (.getDestination suc))))))))
+                  (when (instance? BasicBlockStatement (.getHandler fstat))
+                    (let [^:mutable isEmpty false
+                          isFirstLast (.containsKey mapLast firstBasicBlock)
+                          seq (.getSeq firstBasicBlock)]
+                      (switch firstcode
+                        0 (set! isEmpty (and isFirstLast (== (.length seq) 1)))
+                        1 (set! isEmpty (== (.length seq) 1))
+                        2
+                          (set! isEmpty
+                                (if isFirstLast
+                                    (and
+                                      (and (and (== (.length seq) 3)
+                                                (== (.-opcode (.getInstr seq 1)) 25))
+                                           (== (.-opcode (.getInstr seq 2)) 191))
+                                      (== (.operand (.getInstr seq 1) 0) (.operand instrFirst 0)))
+                                    (== (.length seq) 1))))
+                      (when isEmpty (set! firstcode 3))))
+                  (Record. firstcode (.-startOffset instrFirst) mapLast)))))))))
+
+  (method ^:private ^:static insertSemaphore ^void [^ControlFlowGraph graph
+                                                    ^{:tag (Set BasicBlock)} setTry ^BasicBlock head
+                                                    ^BasicBlock handler ^int var ^Record information
+                                                    ^BytecodeVersion bytecode_version]
+    (let [^{:tag (Set BasicBlock)} setCopy (^:diamond HashSet. setTry)
+          finallytype (.-firstCode information)
+          ^{:tag (Map BasicBlock Boolean)} mapLast (.-mapLast information)]
+      (FinallyProcessor/removeExceptionInstructionsEx handler 1 finallytype)
+      (for-each [^{:tag (Map$Entry BasicBlock Boolean)} entry (.entrySet mapLast)]
+        (let [last (cast BasicBlock (.getKey entry))]
+          (when (.booleanValue (cast Boolean (.getValue entry)))
+            (FinallyProcessor/removeExceptionInstructionsEx last 2 finallytype)
+            (.add (.getFinallyExits graph) last))))
+      (let [^int store_length (if (<= var 3) 1 ^:parens (if (<= var 128) 2 4))]
+        (for-each [^BasicBlock block setTry]
+          (for-each [^BasicBlock dest (.getSuccs block)]
+            (when (and (not (identical? dest (.getLast graph))) (not (.contains setCopy dest)))
+              (let [seq (InstructionSequence.)]
+                (.addInstruction seq
+                                 (Instruction/create
+                                   16
+                                   false
+                                   1
+                                   bytecode_version
+                                   (new int/1 [0])
+                                   -1
+                                   1))
+                (.addInstruction seq
+                                 (Instruction/create
+                                   54
+                                   false
+                                   1
+                                   bytecode_version
+                                   (new int/1 [var])
+                                   -1
+                                   store_length))
+                (let [newblock (BasicBlock. (set!
+                                              (.-last_id graph)
+                                              (unchecked-inc-int (.-last_id graph))))]
+                  (.setSeq newblock seq)
+                  (.replaceSuccessor block dest newblock)
+                  (.addSuccessor newblock dest)
+                  (.add setCopy newblock)
+                  (.addWithKey (.getBlocks graph) newblock (Integer/valueOf (.-id newblock)))
+                  (loop [^int j 0]
+                    (when (< j (.size (.getSuccExceptions block)))
+                      (let [hd (cast BasicBlock (.get (.getSuccExceptions block) j))]
+                        (.addSuccessorException newblock hd)
+                        (let [range (.getExceptionRange graph hd block)]
+                          (.add (.getProtectedRange range) newblock)
+                          (recur (unchecked-inc-int j)))))))))))
+        (let [^:mutable seq (InstructionSequence.)]
+          (.addInstruction seq
+                           (Instruction/create 16 false 1 bytecode_version (new int/1 [1]) -1 1))
+          (.addInstruction seq
+                           (Instruction/create 54
+                                               false
+                                               1
+                                               bytecode_version
+                                               (new int/1 [var])
+                                               -1
+                                               store_length))
+          (let [newhead (BasicBlock. (set! (.-last_id graph) (unchecked-inc-int (.-last_id graph))))]
+            (.setSeq newhead seq)
+            (FinallyProcessor/insertBlockBefore graph head newhead)
+            (set! seq (InstructionSequence.))
+            (.addInstruction seq
+                             (Instruction/create 16 false 1 bytecode_version (new int/1 [0]) -1 1))
+            (.addInstruction seq
+                             (Instruction/create
+                               54
+                               false
+                               1
+                               bytecode_version
+                               (new int/1 [var])
+                               -1
+                               store_length))
+            (let [newheadinit (BasicBlock. (set!
+                                             (.-last_id graph)
+                                             (unchecked-inc-int (.-last_id graph))))]
+              (.setSeq newheadinit seq)
+              (FinallyProcessor/insertBlockBefore graph newhead newheadinit)
+              (.add setCopy newhead)
+              (.add setCopy newheadinit)
+              (for-each [^BasicBlock hd (^:diamond HashSet. (.getSuccExceptions newheadinit))]
+                (let [range (.getExceptionRange graph hd newheadinit)]
+                  (when (.containsAll setCopy (.getProtectedRange range))
+                    (.removeSuccessorException newheadinit hd)
+                    (.remove (.getProtectedRange range) newheadinit))))))))))
+
+  (method ^:private ^:static insertBlockBefore ^void [^ControlFlowGraph graph ^BasicBlock oldblock
+                                                      ^BasicBlock newblock]
+    (let [^{:tag (List BasicBlock)} lstTemp (^:diamond ArrayList.)]
+      (.addAll lstTemp (.getPreds oldblock))
+      (.addAll lstTemp (.getPredExceptions oldblock))
+      (for-each [^BasicBlock pred lstTemp] (.replaceSuccessor pred oldblock newblock))
+      (for-each [^BasicBlock hd (.getSuccExceptions oldblock)]
+        (.addSuccessorException newblock hd)
+        (let [range (.getExceptionRange graph hd oldblock)]
+          (.add (.getProtectedRange range) newblock)))
+      (for-each [^ExceptionRangeCFG range (.getExceptions graph)]
+        (when (identical? (.getHandler range) oldblock) (.setHandler range newblock)))
+      (.addSuccessor newblock oldblock)
+      (.addWithKey (.getBlocks graph) newblock (Integer/valueOf (.-id newblock)))
+      (when (identical? (.getFirst graph) oldblock) (.setFirst graph newblock))))
+
+  (method ^:private ^:static getAllBasicBlocks ^{:tag (Set BasicBlock)} [^Statement stat]
+    (let [^{:tag (List Statement)} lst (^:diamond LinkedList.)]
+      (.add lst stat)
+      (let [^:mutable ^int index 0]
+        (loop []
+          (let [st (cast Statement (.get lst index))]
+            (if (instance? BasicBlockStatement st)
+                (set! index (unchecked-inc-int index))
+                (do (.addAll lst (.getStats st)) (.remove lst index))))
+          (when (< index (.size lst)) (recur)))
+        (let [^{:tag (Set BasicBlock)} res (^:diamond LinkedHashSet.)]
+          (for-each [^Statement st lst] (.add res (.getBlock (cast BasicBlockStatement st))))
+          res))))
+
+  (method ^:private verifyFinallyEx ^boolean [this ^ControlFlowGraph graph ^CatchAllStatement fstat
+                                              ^Record information]
+    (let [^{:tag (Set BasicBlock)} tryBlocks (FinallyProcessor/getAllBasicBlocks (.getFirst fstat))
+          ^{:tag (Set BasicBlock)} catchBlocks (FinallyProcessor/getAllBasicBlocks
+                                                 (.getHandler fstat))
+          finallytype (.-firstCode information)
+          ^{:tag (Map BasicBlock Boolean)} mapLast (.-mapLast information)
+          ^:mutable first (.getBlock (.getBasichead (.getHandler fstat)))
+          ^:mutable skippedFirst false]
+      (if (== finallytype 3)
+          (do
+            (FinallyProcessor/removeExceptionInstructionsEx first 3 finallytype)
+            (when (.containsKey mapLast first) (.add (.getFinallyExits graph) first))
+            true)
+          (do
+            (when (and (== (.length (.getSeq first)) 1) (> finallytype 0))
+              (let [firstsuc (cast BasicBlock (.get (.getSuccs first) 0))]
+                (when (.contains catchBlocks firstsuc)
+                  (set! first firstsuc)
+                  (set! skippedFirst true))))
+            (let [^{:tag (Set BasicBlock)} startBlocks (^:diamond LinkedHashSet.)]
+              (for-each [^BasicBlock block tryBlocks] (.addAll startBlocks (.getSuccs block)))
+              (.remove startBlocks (.getLast graph))
+              (.removeAll startBlocks tryBlocks)
+              (let [^{:tag (List Area)} lstAreas (^:diamond ArrayList.)
+                    ^:mutable ^{:tag (Set BasicBlock)} sideExits nil]
+                (for-each [^BasicBlock start startBlocks]
+                  (let [arr (.compareSubgraphsEx
+                              this
+                              graph
+                              start
+                              catchBlocks
+                              first
+                              finallytype
+                              mapLast
+                              skippedFirst)]
+                    (when (nil? arr) (return false))
+                    (.add lstAreas arr)
+                    (if (nil? sideExits)
+                        (set! sideExits (.-sideExits arr))
+                        (ValidationHelper/validateTrue
+                          (.equals sideExits (.-sideExits arr))
+                          "Side exits are not equal"))))
+                (for-each [^Area area lstAreas] (FinallyProcessor/deleteArea graph area))
+                (let [^:mutable ^BasicBlock trueExit nil]
+                  (for-each [^{:tag (Map$Entry BasicBlock Boolean)} entry (.entrySet mapLast)]
+                    (let [last (cast BasicBlock (.getKey entry))]
+                      (when (.booleanValue (cast Boolean (.getValue entry)))
+                        (FinallyProcessor/removeExceptionInstructionsEx last 2 finallytype)
+                        (.add (.getFinallyExits graph) last)
+                        (ValidationHelper/validateTrue (nil? trueExit) "More than one true exit")
+                        (set! trueExit last))))
+                  (FinallyProcessor/removeExceptionInstructionsEx
+                    (.getBlock (.getBasichead (.getHandler fstat)))
+                    1
+                    finallytype)
+                  true)))))))
+
+  (method ^:private compareSubgraphsEx ^Area [this ^ControlFlowGraph graph ^BasicBlock startSample
+                                              ^{:tag (Set BasicBlock)} catchBlocks
+                                              ^BasicBlock startCatch ^int finallytype
+                                              ^{:tag (Map BasicBlock Boolean)} mapLast
+                                              ^boolean skippedFirst]
+    (letclass [(BlockStackEntry
+                 (field ^:public ^:final ^BasicBlock blockCatch)
+
+                 (field ^:public ^:final ^BasicBlock blockSample)
+
+                 (field ^:public ^:final ^{:tag (List int/1)} lstStoreVars)
+
+                 (constructor [this ^BasicBlock blockCatch ^BasicBlock blockSample
+                               ^{:tag (List int/1)} lstStoreVars]
+                   (set! (.-blockCatch this) blockCatch)
+                   (set! (.-blockSample this) blockSample)
+                   (set! (.-lstStoreVars this) (^:diamond ArrayList. lstStoreVars))))]
+      (let [^{:tag (List BlockStackEntry)} stack (^:diamond LinkedList.)
+            ^{:tag (Set BasicBlock)} setSample (^:diamond HashSet.)
+            ^{:tag (Map String BasicBlock/1)} mapNext (^:diamond HashMap.)]
+        (.add stack (BlockStackEntry. startCatch startSample (^:diamond ArrayList.)))
+        (while (not (.isEmpty stack))
+          (let [entry (cast BlockStackEntry (^[int] List/.remove stack 0))
+                blockCatch (.-blockCatch entry)
+                blockSample (.-blockSample entry)
+                isFirstBlock (and (not skippedFirst) (identical? blockCatch startCatch))
+                isLastBlock (.containsKey mapLast blockCatch)
+                isTrueLastBlock (and isLastBlock
+                                     (.booleanValue (cast Boolean (.get mapLast blockCatch))))]
+            (when-not (.compareBasicBlocksEx this
+                                             graph
+                                             blockCatch
+                                             blockSample
+                                             (bit-or-int
+                                               (if isFirstBlock 1 0)
+                                               (if isTrueLastBlock 2 0))
+                                             finallytype
+                                             (.-lstStoreVars entry))
+              (return nil))
+            (when-not (== (.size (.getSuccs blockSample)) (.size (.getSuccs blockCatch)))
+              (return nil))
+            (.add setSample blockSample)
+            (loop [^int i 0]
+              (when (< i (.size (.getSuccs blockCatch)))
+                (let [sucCatch (cast BasicBlock (.get (.getSuccs blockCatch) i))
+                      sucSample (cast BasicBlock (.get (.getSuccs blockSample) i))]
+                  (if (and (.contains catchBlocks sucCatch) (not (.contains setSample sucSample)))
+                      (do
+                        (.add stack (BlockStackEntry. sucCatch sucSample (.-lstStoreVars entry)))
+                        (recur (unchecked-inc-int i)))
+                      (recur (unchecked-inc-int i))))))
+            (when (or (not isLastBlock) (not (.isEmpty (.getSeq blockSample))))
+              (when-not (== (.size (.getSuccExceptions blockCatch))
+                            (.size (.getSuccExceptions blockSample)))
+                (return nil))
+              (loop [^int i 0]
+                (when (< i (.size (.getSuccExceptions blockCatch)))
+                  (let [sucCatch (cast BasicBlock (.get (.getSuccExceptions blockCatch) i))
+                        sucSample (cast BasicBlock (.get (.getSuccExceptions blockSample) i))
+                        excCatch (.getUniqueExceptionsString
+                                   (.getExceptionRange graph sucCatch blockCatch))
+                        excSample (.getUniqueExceptionsString
+                                    (.getExceptionRange graph sucSample blockSample))
+                        equalexc (Objects/equals excCatch excSample)]
+                    (when-not equalexc (return nil))
+                    (if (and (.contains catchBlocks sucCatch) (not (.contains setSample sucSample)))
+                        (let [^:mutable ^{:tag (List int/1)} lst (.-lstStoreVars entry)]
+                          (when (and (> (.length (.getSeq sucCatch)) 0)
+                                     (> (.length (.getSeq sucSample)) 0))
+                            (let [instrCatch (.getInstr (.getSeq sucCatch) 0)
+                                  instrSample (.getInstr (.getSeq sucSample) 0)]
+                              (when (and (== (.-opcode instrCatch) 58)
+                                         (== (.-opcode instrSample) 58))
+                                (set! lst (^:diamond ArrayList. lst))
+                                (.add
+                                  lst
+                                  (new int/1 [(.operand instrCatch 0) (.operand instrSample 0)])))))
+                          (.add stack (BlockStackEntry. sucCatch sucSample lst))
+                          (recur (unchecked-inc-int i)))
+                        (recur (unchecked-inc-int i)))))))
+            (when isLastBlock
+              (let [^{:tag (Set BasicBlock)} setSuccs (^:diamond HashSet. (.getSuccs blockSample))]
+                (.removeAll setSuccs setSample)
+                (for-each [^BlockStackEntry stackent stack]
+                  (.remove setSuccs (.-blockSample stackent)))
+                (for-each [^BasicBlock succ setSuccs]
+                  (when-not (identical? (.getLast graph) succ)
+                    (.put mapNext
+                          (java-str (.getId blockSample) "#" (.getId succ))
+                          (new BasicBlock/1 [blockSample succ (when isTrueLastBlock succ)]))))))))
+        (Area. startSample
+               setSample
+               (FinallyProcessor/getUniqueNext graph (^:diamond HashSet. (.values mapNext)))
+               (FinallyProcessor/getSideExits (.values mapNext))))))
+
+  (method ^:private ^:static getSideExits ^{:tag (Set BasicBlock)} [^{:tag (Collection BasicBlock/1)} setNext]
+    (let [^{:tag (Set BasicBlock)} set (^:diamond HashSet.)]
+      (for-each [^BasicBlock/1 next setNext] (when (nil? (aget next 2)) (.add set (aget next 1))))
+      set))
+
+  (method ^:private ^:static getUniqueNext ^BasicBlock [^ControlFlowGraph graph
+                                                        ^{:tag (Set BasicBlock/1)} setNext]
+    (let [^:mutable ^BasicBlock next nil
+          ^:mutable multiple false]
+      (for-each [^BasicBlock/1 arr setNext]
+        (when (some? (aget arr 2)) (set! next (aget arr 1)) (set! multiple false) (break))
+        (if (nil? next)
+            (set! next (aget arr 1))
+            (when-not (identical? next (aget arr 1)) (set! multiple true)))
+        (when (== (.size (.getPreds (aget arr 1))) 1) (set! next (aget arr 1))))
+      (when multiple
+        (for-each [^BasicBlock/1 arr setNext]
+          (let [block (aget arr 1)]
+            (when-not (identical? block next)
+              (when-not (InterpreterUtil/equalSets (.getSuccs next) (.getSuccs block)) (return nil))
+              (let [seqNext (.getSeq next)
+                    seqBlock (.getSeq block)]
+                (when-not (== (.length seqNext) (.length seqBlock)) (return nil))
+                (loop [^int i 0]
+                  (when (< i (.length seqNext))
+                    (let [instrNext (.getInstr seqNext i)
+                          instrBlock (.getInstr seqBlock i)]
+                      (when-not (Instruction/equals instrNext instrBlock) (return nil))
+                      (loop [^int j 0]
+                        (if (< j (.operandsCount instrNext))
+                            (if (not (== (.operand instrNext j) (.operand instrBlock j)))
+                                (return nil)
+                                (recur (unchecked-inc-int j)))
+                            nil))
+                      (recur (unchecked-inc-int i)))))))))
+        (for-each [^BasicBlock/1 arr setNext]
+          (when-not (identical? (aget arr 1) next)
+            (.removeSuccessor (aget arr 0) (aget arr 1))
+            (.addSuccessor (aget arr 0) next)))
+        (DeadCodeHelper/removeDeadBlocks graph))
+      next))
+
+  (method ^:private compareBasicBlocksEx ^boolean [this ^ControlFlowGraph graph ^BasicBlock pattern
+                                                   ^BasicBlock sample ^int type ^int finallytype
+                                                   ^{:tag (List int/1)} lstStoreVars]
+    (let [^:mutable seqPattern (.getSeq pattern)
+          seqSample (.getSeq sample)
+          ^{:tag (List Integer)} instrOldOffsetsSample (.getInstrOldOffsets sample)]
+      (when-not (== type 0)
+        (set! seqPattern (.clone seqPattern))
+        (when (and (> (bit-and-int type 1) 0) (> finallytype 0)) (.removeInstruction seqPattern 0))
+        (when (> (bit-and-int type 2) 0)
+          (when (or (== finallytype 0) (== finallytype 2)) (.removeLast seqPattern))
+          (when (== finallytype 2) (.removeLast seqPattern))))
+      (if (> (.length seqPattern) (.length seqSample))
+          false
+          (do
+            (loop [^int i 0]
+              (when (< i (.length seqPattern))
+                (let [instrPattern (.getInstr seqPattern i)
+                      instrSample (.getInstr seqSample i)]
+                  (if (not (.equalInstructions this instrPattern instrSample lstStoreVars))
+                      (return false)
+                      (recur (unchecked-inc-int i))))))
+            (when (< (.length seqPattern) (.length seqSample))
+              (let [seq (InstructionSequence.)
+                    ^{:tag (LinkedList Integer)} oldOffsets (^:diamond LinkedList.)]
+                (loop [^int i (unchecked-subtract-int (.length seqSample) 1)]
+                  (when (>= i (.length seqPattern))
+                    (.addInstruction seq 0 (.getInstr seqSample i))
+                    (.addFirst oldOffsets (.getOldOffset sample i))
+                    (.removeInstruction seqSample i)
+                    (if (< i (.size instrOldOffsetsSample))
+                        (do (.remove instrOldOffsetsSample i) (recur (unchecked-dec-int i)))
+                        (recur (unchecked-dec-int i)))))
+                (let [newblock (BasicBlock. (set!
+                                              (.-last_id graph)
+                                              (unchecked-inc-int (.-last_id graph))))]
+                  (.setSeq newblock seq)
+                  (.addAll (.getInstrOldOffsets newblock) oldOffsets)
+                  (for-each [^BasicBlock suc (^:diamond ArrayList. (.getSuccs sample))]
+                    (.removeSuccessor sample suc)
+                    (.addSuccessor newblock suc))
+                  (.addSuccessor sample newblock)
+                  (.addWithKey (.getBlocks graph) newblock (Integer/valueOf (.-id newblock)))
+                  (let [^{:tag (Set BasicBlock)} setFinallyExits (.getFinallyExits graph)]
+                    (when (.contains setFinallyExits sample)
+                      (.remove setFinallyExits sample)
+                      (.add setFinallyExits newblock))
+                    (loop [^int j 0]
+                      (when (< j (.size (.getSuccExceptions sample)))
+                        (let [hd (cast BasicBlock (.get (.getSuccExceptions sample) j))]
+                          (.addSuccessorException newblock hd)
+                          (let [range (.getExceptionRange graph hd sample)]
+                            (.add (.getProtectedRange range) newblock)
+                            (recur (unchecked-inc-int j))))))))))
+            true))))
+
+  (method ^:public equalInstructions ^boolean [this ^Instruction first ^Instruction second
+                                               ^{:tag (List int/1)} lstStoreVars]
+    (if (not (Instruction/equals first second))
+        false
+        (do
+          (when (and (not (== (.-group first) 2)) (not (== (.-group first) 3)))
+            (loop [^int i 0]
+              (when (< i (.operandsCount first))
+                (let [^:mutable firstOp (.operand first i)
+                      ^:mutable secondOp (.operand second i)]
+                  (if (not (== firstOp secondOp))
+                      (do
+                        (if (== (.-opcode first) 25)
+                            (for-each [^int/1 arr lstStoreVars]
+                              (when (and (== (aget arr 0) firstOp) (== (aget arr 1) secondOp))
+                                (return true)))
+                            (when (== (.-opcode first) 58)
+                              (.add lstStoreVars (new int/1 [firstOp secondOp]))
+                              (return true)))
+                        (let [^:mutable ok false]
+                          (when (FinallyProcessor/isOpcVar (.-opcode first))
+                            (when (.containsKey (.-instrRewrites this) first)
+                              (set! firstOp
+                                    (.intValue (cast Integer (.get (.-instrRewrites this) first)))))
+                            (when (.containsKey (.-instrRewrites this) second)
+                              (set! secondOp
+                                    (.intValue (cast Integer (.get (.-instrRewrites this) second)))))
+                            (when (.areVarsAnalogous (.-ssuversions this) firstOp secondOp)
+                              (set! ok true)))
+                          (if (not ok) (return false) (recur (unchecked-inc-int i)))))
+                      (recur (unchecked-inc-int i)))))))
+          true)))
+
+  (method ^:private ^:static isOpcVar ^boolean [^int opc]
+    (or (and (>= opc 21) (<= opc 86)) (== opc 132)))
+
+  (method ^:private ^:static deleteArea ^void [^ControlFlowGraph graph ^Area area]
+    (let [start (.-start area)
+          ^:mutable next (.-next area)]
+      (when-not (identical? start next)
+        (when (nil? next) (set! next (.getLast graph)))
+        (let [^{:tag (Set BasicBlock)} setCommonExceptionHandlers (^:diamond HashSet.
+                                                                    (.getSuccExceptions next))]
+          (for-each [^BasicBlock pred (.getPreds start)]
+            (.retainAll setCommonExceptionHandlers (.getSuccExceptions pred)))
+          (let [^:mutable is_outside_range false
+                ^{:tag (Set BasicBlock)} setPredecessors (^:diamond HashSet. (.getPreds start))]
+            (for-each [^BasicBlock pred setPredecessors] (.replaceSuccessor pred start next))
+            (let [^{:tag (Set BasicBlock)} setBlocks (.-sample area)
+                  ^:mutable ^{:tag (Set ExceptionRangeCFG)} setCommonRemovedExceptionRanges nil]
+              (for-each [^BasicBlock block setBlocks]
+                (when (.containsKey (.getBlocks graph) (Integer/valueOf (.-id block)))
+                  (when-not (.containsAll (.getSuccExceptions block) setCommonExceptionHandlers)
+                    (set! is_outside_range true))
+                  (let [^{:tag (Set ExceptionRangeCFG)} setRemovedExceptionRanges
+                          (^:diamond HashSet.)]
+                    (for-each [^BasicBlock handler (.getSuccExceptions block)]
+                      (.add setRemovedExceptionRanges (.getExceptionRange graph handler block)))
+                    (if (nil? setCommonRemovedExceptionRanges)
+                        (set! setCommonRemovedExceptionRanges setRemovedExceptionRanges)
+                        (.retainAll setCommonRemovedExceptionRanges setRemovedExceptionRanges))
+                    (when (and (.isEmpty (.getSeq block)) (== (.size (.getSuccs block)) 1))
+                      (let [succs (cast BasicBlock (.get (.getSuccs block) 0))]
+                        (for-each [^BasicBlock pred (^:diamond ArrayList. (.getPreds block))]
+                          (when-not (.contains setBlocks pred) (.replaceSuccessor pred block succs)))
+                        (when (identical? (.getFirst graph) block) (.setFirst graph succs))))
+                    (.removeBlock graph block))))
+              (when is_outside_range
+                (let [emptyblockx (BasicBlock. (set!
+                                                 (.-last_id graph)
+                                                 (unchecked-inc-int (.-last_id graph))))]
+                  (.addWithKey (.getBlocks graph) emptyblockx (Integer/valueOf (.-id emptyblockx)))
+                  (for-each [^ExceptionRangeCFG range setCommonRemovedExceptionRanges]
+                    (.addSuccessorException emptyblockx (.getHandler range))
+                    (.add (.getProtectedRange range) emptyblockx))
+                  (.addSuccessor emptyblockx next)
+                  (for-each [^BasicBlock pred setPredecessors]
+                    (.replaceSuccessor pred next emptyblockx))))))))))
+
+  (method ^:private ^:static removeExceptionInstructionsEx ^void [^BasicBlock block ^int blocktype
+                                                                  ^int finallytype]
+    (let [seq (.getSeq block)
+          ^{:tag (List Integer)} instrOldOffsets (.getInstrOldOffsets block)]
+      (if (== finallytype 3)
+          (loop [^int i (unchecked-subtract-int (.length seq) 1)]
+            (when (>= i 0)
+              (.removeInstruction seq i)
+              (.remove instrOldOffsets i)
+              (recur (unchecked-dec-int i))))
+          (do
+            (when (and (> (bit-and-int blocktype 1) 0) (or (== finallytype 2) (== finallytype 1)))
+              (.removeInstruction seq 0)
+              (^[int] List/.remove instrOldOffsets 0))
+            (when (> (bit-and-int blocktype 2) 0)
+              (when (or (== finallytype 2) (== finallytype 0))
+                (.removeLast seq)
+                (.remove instrOldOffsets (unchecked-subtract-int (.size instrOldOffsets) 1)))
+              (when (== finallytype 2)
+                (.removeLast seq)
+                (.remove instrOldOffsets (unchecked-subtract-int (.size instrOldOffsets) 1))))))))
+
+  (method ^:private ^:static inlineReturnVar ^void [^ControlFlowGraph graph ^BasicBlock handler
+                                                    ^Record inf]
+    (let [^{:tag (List ExceptionRangeCFG)} ranges (^:diamond ArrayList.)]
+      (for-each [^ExceptionRangeCFG ex (.getExceptions graph)]
+        (when (identical? (.getHandler ex) handler) (.add ranges ex)))
+      (let [^{:tag (Set BasicBlock)} exits (^:diamond HashSet.)]
+        (for-each [^ExceptionRangeCFG ex ranges]
+          (for-each [^BasicBlock block (.getProtectedRange ex)]
+            (let [^{:tag (List BasicBlock)} blockEx (.getSuccExceptions block)]
+              (for-each [^BasicBlock suc (.getSuccs block)]
+                (when-not (.equals (.getSuccExceptions suc) blockEx) (.add exits block))))))
+        (for-each [^BasicBlock exit exits]
+          (when (and (== (.size (.getSuccs exit)) 1) (not (.isEmpty (.getSeq exit))))
+            (let [instr (.getLastInstruction exit)
+                  index (FinallyProcessor/indexOf instr)]
+              (when (>= index 0)
+                (let [succ (cast BasicBlock (.get (.getSuccs exit) 0))]
+                  (when (and (== (.size (.getPreds succ)) 1)
+                             (== (.size (.getPredExceptions succ)) 0))
+                    (let [nextSeq (.getSeq succ)]
+                      (when (and (== (.length nextSeq) 2)
+                                 (< (.-startOffset (.getInstr nextSeq 0)) (.-exceptionOffset inf)))
+                        (let [^:mutable var10001 (aget NEXT_CODES index)]
+                          (when (== (.-opcode (.getInstr nextSeq 0)) (aget var10001 0))
+                            (set! var10001 (aget NEXT_CODES index))
+                            (when (and (== (.-opcode (.getInstr nextSeq 1)) (aget var10001 1))
+                                       (== (.operand instr 0) (.operand (.getInstr nextSeq 0) 0)))
+                              (.removeLast (.getSeq exit))
+                              (.addInstruction (.getSeq exit) (.getInstr nextSeq 1))
+                              (.clear nextSeq)))))))))))))))
+
+  (method ^:private ^:static indexOf ^int [^Instruction instr]
+    (loop [^int i 0]
+      (when (< i (alength STORE_CODES))
+        (let [code (aget STORE_CODES i)]
+          (if (== (.-opcode instr) code) (return i) (recur (unchecked-inc-int i))))))
+    -1)
+
+  (defclass ^:private ^:static ^:final Area
+    (field ^:private ^:final ^BasicBlock start)
+
+    (field ^:private ^:final ^{:tag (Set BasicBlock)} sample)
+
+    (field ^:private ^:final ^BasicBlock next)
+
+    (field ^:private ^:final ^{:tag (Set BasicBlock)} sideExits)
+
+    (constructor ^:private [this ^BasicBlock start ^{:tag (Set BasicBlock)} sample ^BasicBlock next
+                            ^{:tag (Set BasicBlock)} sideExits]
+      (set! (.-start this) start)
+      (set! (.-sample this) sample)
+      (set! (.-next this) next)
+      (set! (.-sideExits this) sideExits)))
+
+  (defclass ^:private ^:static ^:final Record
+    (field ^:private ^:final ^int firstCode)
+
+    (field ^:private ^:final ^int exceptionOffset)
+
+    (field ^:private ^:final ^{:tag (Map BasicBlock Boolean)} mapLast)
+
+    (constructor ^:private [this ^int firstCode ^int exceptionOffset
+                            ^{:tag (Map BasicBlock Boolean)} mapLast]
+      (set! (.-firstCode this) firstCode)
+      (set! (.-exceptionOffset this) exceptionOffset)
+      (set! (.-mapLast this) mapLast))))

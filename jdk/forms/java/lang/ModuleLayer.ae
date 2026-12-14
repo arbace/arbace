@@ -1,0 +1,227 @@
+;; Converted from overlay/jdk/java.base/java/lang/ModuleLayer.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.lang)
+
+(import '(java.lang.module Configuration ResolvedModule)
+        '(java.util ArrayDeque
+                    ArrayList
+                    Collections
+                    Deque
+                    HashMap
+                    HashSet
+                    List
+                    Map
+                    Objects
+                    Optional
+                    Set)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Collectors Stream)
+        '(jdk.internal.javac Restricted)
+        '(jdk.internal.jrt ModuleSupport)
+        '(jdk.internal.misc CDS)
+        '(jdk.internal.reflect CallerSensitive)
+        '(jdk.internal.vm.annotation Stable))
+
+(defclass ^:public ^:final ModuleLayer
+  (field ^:private ^:static ^{Stable true} ^ModuleLayer EMPTY_LAYER)
+
+  (static-initializer
+    (CDS/initializeFromArchive ModuleLayer)
+    (when (nil? EMPTY_LAYER) (set! EMPTY_LAYER (ModuleLayer. (Configuration/empty) (List/of) nil))))
+
+  (field ^:private ^:final ^Configuration cf)
+
+  (field ^:private ^:final ^{:tag (List ModuleLayer)} parents)
+
+  (field ^:private ^:final ^{:tag (Map String Module)} nameToModule)
+
+  (constructor ^:private [this ^Configuration cf ^{:tag (List ModuleLayer)} parents
+                          ^{:tag (Function String ClassLoader)} clf]
+    (set! (.-cf this) cf)
+    (set! (.-parents this) parents)
+    (let [^{:tag (Map String Module)} map (if (.isEmpty parents)
+                                              (Map/of)
+                                              (ModuleSupport/defineModules cf clf this))]
+      (set! (.-nameToModule this) map)))
+
+  (defclass ^:public ^:static ^:final Controller
+    (field ^:private ^:final ^ModuleLayer layer)
+
+    (constructor [this ^ModuleLayer layer] (set! (.-layer this) layer))
+
+    (method ^:public layer ^ModuleLayer [this] layer)
+
+    (method ^:private ensureInLayer ^void [this ^Module source]
+      (when-not (identical? (.getLayer source) layer)
+        (throw (IllegalArgumentException. (java-str source " not in layer")))))
+
+    (method ^:public addReads ^Controller [this ^Module source ^Module target]
+      (.ensureInLayer this source)
+      (ModuleSupport/addReads source target)
+      this)
+
+    (method ^:public addExports ^Controller [this ^Module source ^String pn ^Module target]
+      (.ensureInLayer this source)
+      (ModuleSupport/addExportsOrOpens source pn target false)
+      this)
+
+    (method ^:public addOpens ^Controller [this ^Module source ^String pn ^Module target]
+      (.ensureInLayer this source)
+      (ModuleSupport/addExportsOrOpens source pn target true)
+      this)
+
+    (method ^:public ^{CallerSensitive true} ^{Restricted true} enableNativeAccess ^Controller [this
+                                                                                                ^Module target]
+      (.ensureInLayer this target)
+      this))
+
+  (method ^:public defineModulesWithOneLoader ^ModuleLayer [this ^Configuration cf
+                                                            ^ClassLoader parentLoader]
+    (.layer (ModuleLayer/defineModulesWithOneLoader cf (List/of this) parentLoader)))
+
+  (method ^:public defineModulesWithManyLoaders ^ModuleLayer [this ^Configuration cf
+                                                              ^ClassLoader parentLoader]
+    (.layer (ModuleLayer/defineModulesWithManyLoaders cf (List/of this) parentLoader)))
+
+  (method ^:public defineModules ^ModuleLayer [this ^Configuration cf
+                                               ^{:tag (Function String ClassLoader)} clf]
+    (.layer (ModuleLayer/defineModules cf (List/of this) clf)))
+
+  (method ^:public ^:static defineModulesWithOneLoader ^Controller [^Configuration cf
+                                                                    ^{:tag (List ModuleLayer)} parentLayers
+                                                                    ^ClassLoader parentLoader]
+    (let [^{:tag (List ModuleLayer)} parents (List/copyOf parentLayers)]
+      (ModuleLayer/checkConfiguration cf parents)
+      (try
+        (let [loader (ModuleSupport/oneLoader cf parentLoader)
+              layer (ModuleLayer. cf parents (lambda Function ^ClassLoader [^String mn] loader))]
+          (Controller. layer))
+        (catch [IllegalArgumentException IllegalStateException] e
+          (throw (LayerInstantiationException. (.getMessage e)))))))
+
+  (method ^:public ^:static defineModulesWithManyLoaders ^Controller [^Configuration cf
+                                                                      ^{:tag (List ModuleLayer)} parentLayers
+                                                                      ^ClassLoader parentLoader]
+    (let [^{:tag (List ModuleLayer)} parents (List/copyOf parentLayers)]
+      (ModuleLayer/checkConfiguration cf parents)
+      (let [^{:tag (Function String ClassLoader)} pool (ModuleSupport/manyLoaders cf parentLoader)]
+        (try
+          (let [layer (ModuleLayer. cf parents pool)] (Controller. layer))
+          (catch [IllegalArgumentException IllegalStateException] e
+            (throw (LayerInstantiationException. (.getMessage e))))))))
+
+  (method ^:public ^:static defineModules ^Controller [^Configuration cf
+                                                       ^{:tag (List ModuleLayer)} parentLayers
+                                                       ^{:tag (Function String ClassLoader)} clf]
+    (let [^{:tag (List ModuleLayer)} parents (List/copyOf parentLayers)]
+      (ModuleLayer/checkConfiguration cf parents)
+      (Objects/requireNonNull clf)
+      (when (some? (ModuleLayer/boot)) (ModuleLayer/checkForDuplicatePkgs cf clf))
+      (try
+        (let [layer (ModuleLayer. cf parents clf)] (Controller. layer))
+        (catch [IllegalArgumentException IllegalStateException] e
+          (throw (LayerInstantiationException. (.getMessage e)))))))
+
+  (method ^:private ^:static checkConfiguration ^void [^Configuration cf
+                                                       ^{:tag (List ModuleLayer)} parentLayers]
+    (Objects/requireNonNull cf)
+    (let [^{:tag (List Configuration)} parentConfigurations (.parents cf)]
+      (when-not (== (.size parentLayers) (.size parentConfigurations))
+        (throw (IllegalArgumentException. "wrong number of parents")))
+      (let [^:mutable ^int index 0]
+        (for-each [^ModuleLayer parent parentLayers]
+          (when-not (identical? (.configuration parent) (.get parentConfigurations index))
+            (throw (IllegalArgumentException.
+                     "Parent of configuration != configuration of this Layer")))
+          (set! index (unchecked-inc-int index))))))
+
+  (method ^:private ^:static checkForDuplicatePkgs ^void [^Configuration cf
+                                                          ^{:tag (Function String ClassLoader)} clf]
+    (let [^{:tag (Map ClassLoader (Set String))} loaderToPackages (^:diamond HashMap.)]
+      (for-each [^ResolvedModule resolvedModule (.modules cf)]
+        (let [descriptor (.descriptor (.reference resolvedModule))
+              loader (cast ClassLoader (.apply clf (.name descriptor)))
+              ^{:tag (Set String)} loaderPackages (cast
+                                                    Set
+                                                    (.computeIfAbsent
+                                                      loaderToPackages
+                                                      loader
+                                                      (lambda Function ^Set [^ClassLoader k]
+                                                        (^:diamond HashSet.))))]
+          (for-each [^String pkg (.packages descriptor)]
+            (let [added (.add loaderPackages pkg)]
+              (when-not added
+                (throw (ModuleLayer/fail
+                         "More than one module with package %s mapped to the same class loader"
+                         pkg)))))))))
+
+  (method ^:private ^:static fail ^LayerInstantiationException [^String fmt & ^Object/1 args]
+    (let [msg (String/format fmt args)] (LayerInstantiationException. msg)))
+
+  (method ^:public configuration ^Configuration [this] cf)
+
+  (method ^:public parents ^{:tag (List ModuleLayer)} [this] parents)
+
+  (method layers ^{:tag (Stream ModuleLayer)} [this]
+    (let [^:mutable ^{:tag (List ModuleLayer)} allLayers (.-allLayers this)]
+      (if (some? allLayers)
+          (.stream allLayers)
+          (do
+            (set! allLayers (^:diamond ArrayList.))
+            (let [^{:tag (Set ModuleLayer)} visited (^:diamond HashSet.)
+                  ^{:tag (Deque ModuleLayer)} stack (^:diamond ArrayDeque.)]
+              (.add visited this)
+              (.push stack this)
+              (while (not (.isEmpty stack))
+                (let [layer (cast ModuleLayer (.pop stack))]
+                  (.add allLayers layer)
+                  (loop [^int i (unchecked-subtract-int (.size (.-parents layer)) 1)]
+                    (when (>= i 0)
+                      (let [parent (cast ModuleLayer (.get (.-parents layer) i))]
+                        (if (.add visited parent)
+                            (do (.push stack parent) (recur (unchecked-dec-int i)))
+                            (recur (unchecked-dec-int i))))))))
+              (set! (.-allLayers this) (set! allLayers (Collections/unmodifiableList allLayers)))
+              (.stream allLayers))))))
+
+  (field ^:private ^:volatile ^{:tag (List ModuleLayer)} allLayers)
+
+  (method ^:public modules ^{:tag (Set Module)} [this]
+    (let [^:mutable ^{:tag (Set Module)} modules (.-modules this)]
+      (when (nil? modules)
+        (set! (.-modules this) (set! modules (Set/copyOf (.values nameToModule)))))
+      modules))
+
+  (field ^:private ^:volatile ^{:tag (Set Module)} modules)
+
+  (method ^:public findModule ^{:tag (Optional Module)} [this ^String name]
+    (Objects/requireNonNull name)
+    (if (identical? this EMPTY_LAYER)
+        (Optional/empty)
+        (let [m (cast Module (.get nameToModule name))]
+          (if (some? m)
+              (Optional/of m)
+              (.findAny (.filter (.map (.skip (.layers this) 1)
+                                       (lambda Function ^Module [^ModuleLayer l]
+                                         (cast Module (.get (.-nameToModule l) name))))
+                                 (method-ref Predicate [Module] Objects/nonNull)))))))
+
+  (method addEnableNativeAccess ^boolean [this ^String name]
+    (let [m (cast Module (.get nameToModule name))] (if (some? m) true false)))
+
+  (method ^:public findLoader ^ClassLoader [this ^String name]
+    (let [^{:tag (Optional Module)} om (.findModule this name)]
+      (if (.isPresent om)
+          (.getClassLoader (cast Module (.get om)))
+          (throw (IllegalArgumentException. (java-str "Module " name " not known to this layer"))))))
+
+  (method ^:public toString ^String [this]
+    (cast String
+          (.collect (.map (.stream (.modules this))
+                          (method-ref Function ^String [Module] Module/.getName))
+                    (Collectors/joining ", "))))
+
+  (method ^:public ^:static empty ^ModuleLayer [] EMPTY_LAYER)
+
+  (method ^:public ^:static boot ^ModuleLayer []
+    (ModuleSupport/bootLayer)))

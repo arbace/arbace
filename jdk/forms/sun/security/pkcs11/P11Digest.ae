@@ -1,0 +1,198 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11Digest.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.nio ByteBuffer)
+        '(java.security DigestException InvalidKeyException MessageDigestSpi ProviderException)
+        '(javax.crypto SecretKey)
+        '(jdk.internal.access JavaNioAccess SharedSecrets)
+        '(sun.nio.ch DirectBuffer)
+        '(sun.security.pkcs11.wrapper CK_MECHANISM PKCS11Exception)
+        '(sun.security.util MessageDigestSpi2))
+
+(defclass ^:final P11Digest
+  :extends MessageDigestSpi
+  :implements [Cloneable MessageDigestSpi2]
+
+  (field ^:private ^:static ^:final ^JavaNioAccess NIO_ACCESS (SharedSecrets/getJavaNioAccess))
+
+  (field ^:private ^:static ^:final ^int S_BLANK 1)
+
+  (field ^:private ^:static ^:final ^int S_BUFFERED 2)
+
+  (field ^:private ^:static ^:final ^int S_INIT 3)
+
+  (field ^:private ^:static ^:final ^int BUFFER_SIZE 96)
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^CK_MECHANISM mechanism)
+
+  (field ^:private ^:final ^int digestLength)
+
+  (field ^:private ^Session session)
+
+  (field ^:private ^int state)
+
+  (field ^:private ^byte/1 buffer)
+
+  (field ^:private ^int bufOfs)
+
+  (constructor [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-mechanism this) (CK_MECHANISM. mechanism))
+    (set! digestLength
+          (switch (unchecked-int mechanism)
+            (512 528) 16
+            544 20
+            (597 72 693) 28
+            (592 76 688) 32
+            (608 704) 48
+            (624 720) 64
+            (throw (ProviderException. (java-str "Unknown mechanism: " mechanism)))))
+    (set! buffer (new byte/1 BUFFER_SIZE))
+    (set! state S_BLANK))
+
+  (method ^:protected engineGetDigestLength ^int [this] digestLength)
+
+  (method ^:private fetchSession ^void [this]
+    (.ensureValid token)
+    (when (== state S_BLANK)
+      (try
+        (set! session (.getOpSession token))
+        (set! state S_BUFFERED)
+        (catch PKCS11Exception e (throw (ProviderException. "No more session available" e))))))
+
+  (method ^:protected engineReset ^void [this]
+    (.ensureValid token)
+    (when (some? session)
+      (if (and (and (== state S_INIT) (.-explicitCancel token)) (not (.hasObjects session)))
+          (set! session (.killSession token session))
+          (set! session (.releaseSession token session))))
+    (set! state S_BLANK)
+    (set! bufOfs 0))
+
+  (method ^:protected engineDigest ^byte/1 [this]
+    (try
+      (let [digest (new byte/1 digestLength) n (.engineDigest this digest 0 digestLength)] digest)
+      (catch DigestException e (throw (ProviderException. "internal error" e)))))
+
+  (method ^:protected engineDigest :throws [DigestException] ^int [this ^byte/1 digest ^int ofs
+                                                                   ^int len]
+    (when (< len digestLength)
+      (throw (DigestException. (java-str "Length must be at least " digestLength))))
+    (.fetchSession this)
+    (try
+      (let [^:mutable ^int n 0]
+        (if (== state S_BUFFERED)
+            (do
+              (set! n
+                    (.C_DigestSingle (.-p11 token)
+                                     (.id session)
+                                     mechanism
+                                     buffer
+                                     0
+                                     bufOfs
+                                     digest
+                                     ofs
+                                     len))
+              (set! bufOfs 0))
+            (do
+              (when-not (== bufOfs 0)
+                (.C_DigestUpdate (.-p11 token) (.id session) 0 buffer 0 bufOfs)
+                (set! bufOfs 0))
+              (set! n (.C_DigestFinal (.-p11 token) (.id session) digest ofs len))))
+        (when-not (== n digestLength) (throw (ProviderException. "internal digest length error")))
+        n)
+      (catch PKCS11Exception e (throw (ProviderException. "digest() failed" e)))
+      (finally (.engineReset this))))
+
+  (method ^:protected engineUpdate ^void [this ^byte in]
+    (let [temp (new byte/1 [in])] (.engineUpdate this temp 0 1)))
+
+  (method ^:protected engineUpdate ^void [this ^byte/1 in ^int ofs ^int len]
+    (when-not (<= len 0)
+      (.fetchSession this)
+      (try
+        (when (== state S_BUFFERED)
+          (.C_DigestInit (.-p11 token) (.id session) mechanism)
+          (set! state S_INIT))
+        (when (and (not (== bufOfs 0)) (> (unchecked-add-int bufOfs len) (alength buffer)))
+          (.C_DigestUpdate (.-p11 token) (.id session) 0 buffer 0 bufOfs)
+          (set! bufOfs 0))
+        (if (> (unchecked-add-int bufOfs len) (alength buffer))
+            (.C_DigestUpdate (.-p11 token) (.id session) 0 in ofs len)
+            (do
+              (System/arraycopy in ofs buffer bufOfs len)
+              (set! bufOfs (unchecked-add-int bufOfs len))))
+        (catch PKCS11Exception e
+          (.engineReset this)
+          (throw (ProviderException. "update() failed" e))))))
+
+  (method ^:public engineUpdate :throws [InvalidKeyException] ^void [this ^SecretKey key]
+    (if-instance [^P11Key p11Key key]
+      (do
+        (when-not (identical? (.-token p11Key) token)
+          (throw (InvalidKeyException. (java-str "Not a P11Key of this provider: " key))))
+        (.fetchSession this)
+        (let [p11KeyID (.getKeyID p11Key)]
+          (try
+            (when (== state S_BUFFERED)
+              (.C_DigestInit (.-p11 token) (.id session) mechanism)
+              (set! state S_INIT))
+            (when-not (== bufOfs 0)
+              (.C_DigestUpdate (.-p11 token) (.id session) 0 buffer 0 bufOfs)
+              (set! bufOfs 0))
+            (.C_DigestKey (.-p11 token) (.id session) p11KeyID)
+            (catch PKCS11Exception e
+              (.engineReset this)
+              (throw (ProviderException. "update(SecretKey) failed" e)))
+            (finally (.releaseKeyID p11Key)))))
+      (throw (InvalidKeyException. (java-str "Not a P11Key: " key)))))
+
+  (method ^:protected engineUpdate ^void [this ^ByteBuffer byteBuffer]
+    (let [len (.remaining byteBuffer)]
+      (when-not (<= len 0)
+        (if (not (instance? DirectBuffer byteBuffer))
+            (.engineUpdate super byteBuffer)
+            (do
+              (.fetchSession this)
+              (let [ofs (.position byteBuffer)]
+                (try
+                  (when (== state S_BUFFERED)
+                    (.C_DigestInit (.-p11 token) (.id session) mechanism)
+                    (set! state S_INIT))
+                  (when-not (== bufOfs 0)
+                    (.C_DigestUpdate (.-p11 token) (.id session) 0 buffer 0 bufOfs)
+                    (set! bufOfs 0))
+                  (.acquireSession NIO_ACCESS byteBuffer)
+                  (try
+                    (let [^:final address (.getBufferAddress NIO_ACCESS byteBuffer)]
+                      (.C_DigestUpdate (.-p11 token)
+                                       (.id session)
+                                       (unchecked-add address ofs)
+                                       nil
+                                       0
+                                       len))
+                    (finally (.releaseSession NIO_ACCESS byteBuffer)))
+                  (.position byteBuffer (unchecked-add-int ofs len))
+                  (catch PKCS11Exception e
+                    (.engineReset this)
+                    (throw (ProviderException. "update() failed" e))))))))))
+
+  (method ^:public clone :throws [CloneNotSupportedException] [this]
+    (let [copy (cast P11Digest (.clone super))]
+      (set! (.-buffer copy) (.clone buffer))
+      (try
+        (when (some? session) (set! (.-session copy) (.getOpSession (.-token copy))))
+        (when (== state S_INIT)
+          (let [stateValues (.C_GetOperationState (.-p11 token) (.id session))]
+            (.C_SetOperationState (.-p11 token) (.id (.-session copy)) stateValues 0 0)))
+        (catch PKCS11Exception e
+          (throw (cast CloneNotSupportedException
+                       (.initCause (CloneNotSupportedException. algorithm) e)))))
+      copy)))

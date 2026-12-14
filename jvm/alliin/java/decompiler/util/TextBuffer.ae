@@ -1,0 +1,1017 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/util/TextBuffer.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.util)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.collectors BytecodeMappingTracer)
+        '(decompiler.main.extern IAlliinLogger$Severity TextTokenVisitor)
+        '(decompiler.modules.decompiler ExprProcessor)
+        '(decompiler.modules.decompiler.exps AnnotationExprent
+                                             TypeAnnotation
+                                             TypeAnnotation$PathValue)
+        '(decompiler.struct.gen CodeType FieldDescriptor MethodDescriptor VarType)
+        '(decompiler.struct.gen.generics GenericMain GenericType)
+        '(decompiler.util.token ClassTextToken
+                                FieldTextToken
+                                MethodTextToken
+                                TextToken
+                                VariableTextToken)
+        '(java.lang.ref ReferenceQueue WeakReference)
+        '(java.util ArrayList
+                    Arrays
+                    BitSet
+                    Collections
+                    Comparator
+                    HashMap
+                    Iterator
+                    LinkedHashMap
+                    LinkedList
+                    List
+                    Map
+                    Map$Entry
+                    Objects
+                    Queue
+                    Set
+                    TreeSet)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.concurrent.atomic AtomicBoolean)
+        '(java.util.function BiConsumer BiFunction Function Predicate ToIntFunction))
+
+(defclass ^:public TextBuffer
+  (field ^:private ^:static ^:final ^boolean ALLOW_TO_STRING
+    (Boolean/getBoolean "decompiler.allow.text.buffer.to.string"))
+
+  (field ^:private ^:final ^String myLineSeparator (DecompilerContext/getNewLineSeparator))
+
+  (field ^:private ^:final ^String myIndent
+    (cast String (DecompilerContext/getProperty "indent-string")))
+
+  (field ^:private ^:final ^int myPreferredLineLength
+    (DecompilerContext/getIntOption "preferred-line-length"))
+
+  (field ^:private ^:final ^NewlineGroup myRootGroup (NewlineGroup. nil 0 0 0))
+
+  (field ^:private ^NewlineGroup myCurrentGroup (.-myRootGroup this))
+
+  (field ^:private ^boolean myHasReformatted false)
+
+  (field ^:private ^:final ^StringBuilder myStringBuilder)
+
+  (field ^:private ^{:tag (Map Integer Integer)} myLineToOffsetMapping nil)
+
+  (field ^:private ^:final ^{:tag (Map BytecodeMappingKey Integer)} myBytecodeOffsetMapping
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^:final ^DebugTrace myDebugTrace
+    (when (DecompilerContext/getOption "__unit_test_mode__") (DebugTrace. this)))
+
+  (field ^:private ^{:tag (Map Integer (Set Integer))} myLineMapping nil)
+
+  (constructor ^:public [this]
+    (set! (.-myStringBuilder this) (StringBuilder.)))
+
+  (constructor ^:public [this ^int size]
+    (set! (.-myStringBuilder this) (StringBuilder. size)))
+
+  (constructor ^:public [this ^String text]
+    (set! (.-myStringBuilder this) (StringBuilder. text)))
+
+  (method ^:public endsWithLength ^int [this ^TextBuffer other]
+    (let [length (.length (.-myStringBuilder other))]
+      (if (or (== length 0) (< (.length (.-myStringBuilder this)) length))
+          -1
+          (let [start (unchecked-subtract-int (.length (.-myStringBuilder this)) length)]
+            (if (== (.indexOf (.-myStringBuilder this) (.toString (.-myStringBuilder other)) start)
+                    start)
+                length
+                -1)))))
+
+  (method ^:public append ^TextBuffer [this ^String str]
+    (.append (.-myStringBuilder this) str)
+    this)
+
+  (method ^:public append ^TextBuffer [this ^char ch]
+    (.append (.-myStringBuilder this) ch)
+    this)
+
+  (method ^:public append ^TextBuffer [this ^int i]
+    (.append (.-myStringBuilder this) i)
+    this)
+
+  (method ^:public appendLineSeparator ^TextBuffer [this]
+    (.append (.-myStringBuilder this) (.-myLineSeparator this))
+    this)
+
+  (method ^:public appendIndent ^TextBuffer [this ^:mutable ^int length]
+    (while (> (let [old-1 length] (set! length (unchecked-dec-int length)) old-1) 0)
+      (.append this (.-myIndent this)))
+    this)
+
+  (method ^:public appendCastTypeName ^TextBuffer [this ^VarType type
+                                                   ^{:tag (List (Pair (Queue TypeAnnotation$PathValue) AnnotationExprent))} typeAnnotations
+                                                   ^{:tag (Set String)} filter]
+    (.appendCastTypeName this type typeAnnotations filter false true))
+
+  (method ^:public appendCastTypeName ^TextBuffer [this ^VarType type
+                                                   ^{:tag (List (Pair (Queue TypeAnnotation$PathValue) AnnotationExprent))} typeAnnotations
+                                                   ^{:tag (Set String)} filter ^boolean vararg
+                                                   ^boolean flush]
+    (TypeAnnotation/appendCastTypeName this type typeAnnotations filter vararg flush)
+    this)
+
+  (method ^:public appendCastTypeName ^TextBuffer [this ^VarType type]
+    (.appendCastTypeName this (ExprProcessor/getCastTypeName type) type))
+
+  (method ^:public appendCastTypeName ^TextBuffer [this ^String castName ^VarType type]
+    (if (identical? (.-type type) CodeType/OBJECT)
+        (do
+          (if (> (.-arrayDim type) 0)
+              (let [name (.substring castName
+                                     0
+                                     (unchecked-subtract-int
+                                       (.length castName)
+                                       (unchecked-multiply-int (.-arrayDim type) 2)))]
+                (.appendAllClasses this name (.-value type))
+                (.addGenericTypeTokens this
+                                       (unchecked-subtract-int (.length this) (.length name))
+                                       name
+                                       type)
+                (.append this
+                         (.substring castName
+                                     (unchecked-subtract-int
+                                       (.length castName)
+                                       (unchecked-multiply-int (.-arrayDim type) 2)))))
+              (do
+                (.appendAllClasses this castName (.-value type))
+                (.addGenericTypeTokens this
+                                       (unchecked-subtract-int (.length this) (.length castName))
+                                       castName
+                                       type)))
+          this)
+        (.append this castName)))
+
+  (method ^:public appendTypeName ^TextBuffer [this ^VarType type]
+    (.appendTypeName this (ExprProcessor/getTypeName type) type))
+
+  (method ^:public appendTypeName ^TextBuffer [this ^String name ^VarType type]
+    (if (identical? (.-type type) CodeType/OBJECT)
+        (do
+          (.appendAllClasses this name (.-value type))
+          (.addGenericTypeTokens this
+                                 (unchecked-subtract-int (.length this) (.length name))
+                                 name
+                                 type)
+          this)
+        (.append this name)))
+
+  (method ^:public addTypeNameToken ^TextBuffer [this ^VarType type ^int index]
+    (when (identical? (.-type type) CodeType/OBJECT)
+      (let [name (ExprProcessor/getTypeName type)]
+        (.addAllClassTokens this index name (.-value type))
+        (.addGenericTypeTokens this index name type)))
+    this)
+
+  (method ^:public appendAllClasses ^TextBuffer [this ^String text ^String qualifiedName]
+    (.addAllClassTokens this (.length this) text qualifiedName)
+    (.append this text))
+
+  (method ^:public addAllClassTokens ^TextBuffer [this ^:mutable ^int index ^:mutable ^String text
+                                                  ^String qualifiedName]
+    (when (.contains text "<") (set! text (.substring text 0 (.indexOf text "<"))))
+    (let [^:mutable ^int pos 0]
+      (while (and (.contains text ".") (.contains (.substring qualifiedName pos) "$"))
+        (let [length (.indexOf text ".")]
+          (.addClassToken this
+                          index
+                          length
+                          (.substring qualifiedName 0 (.indexOf qualifiedName "$" pos)))
+          (set! pos (unchecked-add-int (.indexOf qualifiedName "$" pos) 1))
+          (set! text (.substring text (unchecked-add-int length 1)))
+          (set! index (unchecked-add-int index (unchecked-add-int length 1)))))
+      (when-not (.isBlank text) (.addClassToken this index (.length text) qualifiedName))
+      this))
+
+  (method ^:public addGenericTypeTokens ^TextBuffer [this ^:mutable ^int index ^String text
+                                                     ^VarType type]
+    (if (not (.isGeneric type))
+        this
+        (let [genType (cast GenericType type)]
+          (set! index (unchecked-add-int index (unchecked-add-int (.indexOf text "<") 1)))
+          (let [^:mutable ^int offset 0]
+            (loop [^int i 0]
+              (when (< i (.size (.getArguments genType)))
+                (let [t (cast VarType (.get (.getArguments genType) i))]
+                  (cond
+                    (nil? t) (set! offset (unchecked-inc-int offset))
+                    (.isGeneric t)
+                      (let [gt (cast GenericType t)]
+                        (switch (.getWildcard gt)
+                          1 (set! offset (unchecked-add-int offset 10))
+                          2 (set! offset (unchecked-add-int offset 8)))
+                        (let [name (GenericMain/getGenericCastTypeName gt)]
+                          (when (identical? (.-type gt) CodeType/OBJECT)
+                            (.addAllClassTokens this
+                                                (unchecked-add-int index offset)
+                                                name
+                                                (.-value gt)))
+                          (.addGenericTypeTokens this (unchecked-add-int index offset) name gt)
+                          (set! offset (unchecked-add-int offset (.length name)))))
+                    :else
+                      (do
+                        (when (identical? (.-type t) CodeType/OBJECT)
+                          (.addTypeNameToken this t (unchecked-add-int index offset)))
+                        (set!
+                          offset
+                          (unchecked-add-int offset (.length (ExprProcessor/getCastTypeName t))))))
+                  (set! offset (unchecked-add-int offset 2))
+                  (recur (unchecked-inc-int i)))))
+            this))))
+
+  (method ^:public addClassToken ^TextBuffer [this ^int index ^int length ^String name]
+    (.addToken this (ClassTextToken. index length false name))
+    this)
+
+  (method ^:public appendClass ^TextBuffer [this ^String value ^boolean declaration
+                                            ^String qualifiedName]
+    (.addToken this (ClassTextToken. (.length this) (.length value) declaration qualifiedName))
+    (.append this value))
+
+  (method ^:public appendField ^TextBuffer [this ^String value ^boolean declaration
+                                            ^String className ^String name ^String descriptor]
+    (.appendField this
+                  value
+                  declaration
+                  className
+                  name
+                  (FieldDescriptor/parseDescriptor descriptor)))
+
+  (method ^:public appendField ^TextBuffer [this ^String value ^boolean declaration
+                                            ^String className ^String name
+                                            ^FieldDescriptor descriptor]
+    (.addToken this
+               (FieldTextToken. (.length this)
+                                (.length value)
+                                declaration
+                                className
+                                name
+                                descriptor))
+    (.append this value))
+
+  (method ^:public appendMethod ^TextBuffer [this ^String value ^boolean declaration
+                                             ^String className ^String name ^String descriptor]
+    (.appendMethod this
+                   value
+                   declaration
+                   className
+                   name
+                   (MethodDescriptor/parseDescriptor descriptor)))
+
+  (method ^:public appendMethod ^TextBuffer [this ^String value ^boolean declaration
+                                             ^String className ^String name
+                                             ^MethodDescriptor descriptor]
+    (.addToken this
+               (MethodTextToken. (.length this)
+                                 (.length value)
+                                 declaration
+                                 className
+                                 name
+                                 descriptor))
+    (.append this value))
+
+  (method ^:public appendVariable ^TextBuffer [this ^String value ^boolean declaration
+                                               ^boolean parameter ^String className
+                                               ^String methodName ^String methodDescriptor
+                                               ^int index ^String name]
+    (.appendVariable this
+                     value
+                     declaration
+                     parameter
+                     className
+                     methodName
+                     (MethodDescriptor/parseDescriptor methodDescriptor)
+                     index
+                     name))
+
+  (method ^:public appendVariable ^TextBuffer [this ^String value ^boolean declaration
+                                               ^boolean parameter ^String className
+                                               ^String methodName ^MethodDescriptor methodDescriptor
+                                               ^int index ^String name]
+    (.addToken this
+               (VariableTextToken. (.length this)
+                                   (.length value)
+                                   declaration
+                                   parameter
+                                   className
+                                   methodName
+                                   methodDescriptor
+                                   index
+                                   name))
+    (.append this value))
+
+  (method ^:private addToken ^void [this ^TextToken token]
+    (.add (.-myTokens (.-myCurrentGroup this)) token))
+
+  (method ^:public pushNewlineGroup ^TextBuffer [this ^int baseIndent ^int extraIndent]
+    (let [group (NewlineGroup. (.-myCurrentGroup this)
+                               (.length (.-myStringBuilder this))
+                               baseIndent
+                               extraIndent)]
+      (.add (.-myChildren (.-myCurrentGroup this)) group)
+      (set! (.-myCurrentGroup this) group)
+      this))
+
+  (method ^:public appendPossibleNewline ^TextBuffer [this]
+    (.appendPossibleNewline this ""))
+
+  (method ^:public appendPossibleNewline ^TextBuffer [this ^String alternative]
+    (.appendPossibleNewline this alternative false))
+
+  (method ^:public appendPossibleNewline ^TextBuffer [this ^String alternative ^boolean dedent]
+    (.add (.-myReplacements (.-myCurrentGroup this))
+          (TextBuffer$NewlineGroup$Replacement. (.length (.-myStringBuilder this))
+                                                (.length alternative)
+                                                dedent))
+    (.append this alternative))
+
+  (method ^:public popNewlineGroup ^TextBuffer [this]
+    (when (identical? (.-myCurrentGroup this) (.-myRootGroup this))
+      (throw (IllegalStateException.
+               (java-str "Cannot pop root group: " (.convertToStringAndAllowDataDiscard this)))))
+    (java-assert (>= (.length (.-myStringBuilder this)) (.-myStart (.-myCurrentGroup this))))
+    (set! (.-myLength (.-myCurrentGroup this))
+          (unchecked-subtract-int (.length (.-myStringBuilder this))
+                                  (.-myStart (.-myCurrentGroup this))))
+    (set! (.-myCurrentGroup this) (.-myParent (.-myCurrentGroup this)))
+    this)
+
+  (method ^:public prepend ^TextBuffer [this ^String s]
+    (.insert (.-myStringBuilder this) 0 s)
+    (.shiftMapping this (.length s))
+    this)
+
+  (method ^:public enclose ^TextBuffer [this ^String left ^String right]
+    (.prepend this left)
+    (.append this right)
+    this)
+
+  (method ^:public encloseWithParens ^TextBuffer [this]
+    (.enclose this "(" ")"))
+
+  (method ^:public containsOnlyWhitespaces ^boolean [this]
+    (loop [^int i 0]
+      (if (< i (.length (.-myStringBuilder this)))
+          (if (not (== (.charAt (.-myStringBuilder this) i) \space))
+              (return false)
+              (recur (unchecked-inc-int i)))
+          nil))
+    true)
+
+  (method ^:public addBytecodeMapping ^void [this ^int bytecodeOffset]
+    (when (some? (.-myDebugTrace this)) (set! (.-myPreventDeletion (.-myDebugTrace this)) true))
+    (.putIfAbsent (.-myBytecodeOffsetMapping this)
+                  (BytecodeMappingKey. bytecodeOffset nil nil)
+                  (Integer/valueOf (.length (.-myStringBuilder this)))))
+
+  (method ^:public addStartBytecodeMapping ^void [this ^int bytecodeOffset]
+    (when (some? (.-myDebugTrace this)) (set! (.-myPreventDeletion (.-myDebugTrace this)) true))
+    (.putIfAbsent (.-myBytecodeOffsetMapping this)
+                  (BytecodeMappingKey. bytecodeOffset nil nil)
+                  (Integer/valueOf 0)))
+
+  (method ^:public addBytecodeMapping ^void [this ^BitSet bytecodeOffsets]
+    (when (some? bytecodeOffsets)
+      (loop [^int i (.nextSetBit bytecodeOffsets 0)]
+        (when (>= i 0)
+          (.addBytecodeMapping this i)
+          (recur (.nextSetBit bytecodeOffsets (unchecked-add-int i 1)))))))
+
+  (method ^:public addStartBytecodeMapping ^void [this ^BitSet bytecodeOffsets]
+    (when (some? bytecodeOffsets)
+      (loop [^int i (.nextSetBit bytecodeOffsets 0)]
+        (when (>= i 0)
+          (.addStartBytecodeMapping this i)
+          (recur (.nextSetBit bytecodeOffsets (unchecked-add-int i 1)))))))
+
+  (method ^:public clearUnassignedBytecodeMappingData ^void [this]
+    (.removeIf (.keySet (.-myBytecodeOffsetMapping this))
+               (lambda Predicate ^boolean [^BytecodeMappingKey key] (nil? (.-myClass key)))))
+
+  (method ^:public getTracers ^{:tag (Map (Pair String String) BytecodeMappingTracer)} [this]
+    (let [^{:tag (List Integer)} newlineOffsets (^:diamond ArrayList.)]
+      (loop [^int i (.indexOf (.-myStringBuilder this) (.-myLineSeparator this))]
+        (when-not (== i -1)
+          (.add newlineOffsets (Integer/valueOf i))
+          (recur (.indexOf (.-myStringBuilder this)
+                           (.-myLineSeparator this)
+                           (unchecked-add-int i 1)))))
+      (let [^{:tag (Map (Pair String String) BytecodeMappingTracer)} tracers
+              (^:diamond LinkedHashMap.)]
+        (.forEach
+          (.-myBytecodeOffsetMapping this)
+          (lambda BiConsumer ^void [^BytecodeMappingKey key ^Integer textOffset]
+            (when (nil? (.-myClass key))
+              (throw
+                (IllegalStateException.
+                  "getTracers called when not all bytecode offsets have a valid class and method")))
+            (let [tracer (cast BytecodeMappingTracer
+                               (.computeIfAbsent
+                                 tracers
+                                 (Pair/of (.-myClass key) (.-myMethod key))
+                                 (lambda Function ^BytecodeMappingTracer [^Pair k]
+                                   (BytecodeMappingTracer.))))
+                  ^:mutable lineNo (Collections/binarySearch newlineOffsets textOffset)]
+              (when (< lineNo 0)
+                (set! lineNo (unchecked-subtract-int (unchecked-negate-int lineNo) 1)))
+              (.setCurrentSourceLine tracer lineNo)
+              (.addMapping tracer (.-myBytecodeOffset key)))))
+        tracers)))
+
+  (method ^:private reformatGroup ^void [this ^NewlineGroup group
+                                         ^{:tag (List Integer)} offsetMapping
+                                         ^:mutable ^int extraIndent]
+    (let [^:mutable offset (.intValue (cast Integer (.get offsetMapping (.-myStart group))))
+          actualStart (unchecked-add-int (.-myStart group) offset)
+          lastNewline (.lastIndexOf (.-myStringBuilder this) (.-myLineSeparator this) actualStart)
+          ^:mutable nextNewline (.indexOf (.-myStringBuilder this)
+                                          (.-myLineSeparator this)
+                                          actualStart)
+          ^int firstPartEnd (if (== nextNewline -1)
+                                (unchecked-add-int actualStart (.-myLength group))
+                                (Math/min nextNewline
+                                          (unchecked-add-int actualStart (.-myLength group))))
+          ^:mutable ^int groupEndWithoutNewlines (if (== lastNewline -1)
+                                                     firstPartEnd
+                                                     (unchecked-subtract-int
+                                                       firstPartEnd
+                                                       lastNewline))]
+      (while (and (not (== nextNewline -1))
+                  (<= nextNewline (unchecked-add-int actualStart (.-myLength group))))
+        (let [lineStart nextNewline
+              ^:mutable lineEnd (set! nextNewline
+                                      (.indexOf (.-myStringBuilder this)
+                                                (.-myLineSeparator this)
+                                                (unchecked-add-int nextNewline 1)))]
+          (when (or (== lineEnd -1) (> lineEnd (unchecked-add-int actualStart (.-myLength group))))
+            (set! lineEnd (unchecked-add-int actualStart (.-myLength group))))
+          (let [lineLength (unchecked-subtract-int
+                             (unchecked-subtract-int
+                               (unchecked-add-int extraIndent lineEnd)
+                               lineStart)
+                             (.length (.-myLineSeparator this)))]
+            (when (> lineLength groupEndWithoutNewlines) (set! groupEndWithoutNewlines lineLength)))))
+      (let [addNewLines (> groupEndWithoutNewlines (.-myPreferredLineLength this))
+            originalExtraIndent extraIndent]
+        (when (and addNewLines (not (.isEmpty (.-myReplacements group))))
+          (set! extraIndent (unchecked-add-int extraIndent (.-myExtraIndent group))))
+        (let [^:mutable ^int childrenIndex 0
+              ^:mutable ^int replacementIndex 0]
+          (let [^:mutable pos (.-myStart group)]
+            (while (<= pos (unchecked-add-int (.-myStart group) (.-myLength group)))
+              (when-not (== pos (.-myStart group)) (.add offsetMapping (Integer/valueOf offset)))
+              (java-assert (== (.size offsetMapping) (unchecked-add-int pos 1)))
+              (when (and (and (< (unchecked-add-int
+                                   (unchecked-add-int pos offset)
+                                   (.length (.-myLineSeparator this)))
+                                 (.length (.-myStringBuilder this)))
+                              (.equals (.substring
+                                         (.-myStringBuilder this)
+                                         (unchecked-add-int pos offset)
+                                         (unchecked-add-int
+                                           (unchecked-add-int pos offset)
+                                           (.length (.-myLineSeparator this))))
+                                       (.-myLineSeparator this)))
+                         (or (>= (unchecked-add-int
+                                   (unchecked-add-int pos offset)
+                                   (unchecked-multiply-int (.length (.-myLineSeparator this)) 2))
+                                 (.length (.-myStringBuilder this)))
+                             (not (.equals (.substring
+                                             (.-myStringBuilder this)
+                                             (unchecked-add-int
+                                               (unchecked-add-int pos offset)
+                                               (.length (.-myLineSeparator this)))
+                                             (unchecked-add-int
+                                               (unchecked-add-int pos offset)
+                                               (unchecked-multiply-int
+                                                 (.length (.-myLineSeparator this))
+                                                 2)))
+                                           (.-myLineSeparator this)))))
+                (loop [^int i 0]
+                  (when (< i extraIndent)
+                    (.insert (.-myStringBuilder this)
+                             (unchecked-add-int (unchecked-add-int pos offset)
+                                                (.length (.-myLineSeparator this)))
+                             (.-myIndent this))
+                    (recur (unchecked-inc-int i))))
+                (set! offset
+                      (unchecked-add-int offset
+                                         (unchecked-multiply-int
+                                           (.length (.-myIndent this))
+                                           extraIndent))))
+              (let [^:mutable anotherPass true]
+                (while anotherPass
+                  (set! anotherPass false)
+                  (when (and (and addNewLines (< replacementIndex (.size (.-myReplacements group))))
+                             (== pos
+                                 (.-myStart (cast
+                                              TextBuffer$NewlineGroup$Replacement
+                                              (.get (.-myReplacements group) replacementIndex)))))
+                    (let [replacement (cast TextBuffer$NewlineGroup$Replacement
+                                            (.get (.-myReplacements group) replacementIndex))]
+                      (.replace (.-myStringBuilder this)
+                                (unchecked-add-int pos offset)
+                                (unchecked-add-int
+                                  (unchecked-add-int pos offset)
+                                  (.-myLength replacement))
+                                (.-myLineSeparator this))
+                      (when (.-myDedent replacement) (set! extraIndent originalExtraIndent))
+                      (loop [^int i 0]
+                        (when (< i (unchecked-add-int (.-myBaseIndent group) extraIndent))
+                          (.insert (.-myStringBuilder this)
+                                   (unchecked-add-int
+                                     (unchecked-add-int pos offset)
+                                     (.length (.-myLineSeparator this)))
+                                   (.-myIndent this))
+                          (recur (unchecked-inc-int i))))
+                      (set! offset
+                            (unchecked-add-int offset
+                                               (unchecked-subtract-int
+                                                 (unchecked-add-int
+                                                   (unchecked-multiply-int
+                                                     (.length (.-myIndent this))
+                                                     (unchecked-add-int
+                                                       (.-myBaseIndent group)
+                                                       extraIndent))
+                                                   (.length (.-myLineSeparator this)))
+                                                 (.-myLength replacement))))
+                      (set! replacementIndex (unchecked-inc-int replacementIndex))
+                      (set! anotherPass true)))
+                  (.set offsetMapping
+                        (unchecked-subtract-int (.size offsetMapping) 1)
+                        (Integer/valueOf offset))
+                  (let [currentPos pos]
+                    (when (and (< childrenIndex (.size (.-myChildren group)))
+                               (== (.-myStart (cast
+                                                NewlineGroup
+                                                (.get (.-myChildren group) childrenIndex)))
+                                   currentPos))
+                      (let [child (cast NewlineGroup (.get (.-myChildren group) childrenIndex))]
+                        (.reformatGroup this child offsetMapping extraIndent)
+                        (set!
+                          offset
+                          (.intValue (cast Integer
+                                           (.get
+                                             offsetMapping
+                                             (unchecked-subtract-int (.size offsetMapping) 1)))))
+                        (set! pos (unchecked-add-int pos (.-myLength child)))
+                        (set! childrenIndex (unchecked-inc-int childrenIndex))
+                        (set! anotherPass true))))))
+              (set! pos (unchecked-inc-int pos))))
+          (.set offsetMapping
+                (unchecked-subtract-int (.size offsetMapping) 1)
+                (Integer/valueOf offset))
+          (for-each [^TextToken token (.-myTokens group)]
+            (when (< (.getStart token) (.size offsetMapping))
+              (.shift token (.intValue (cast Integer (.get offsetMapping (.getStart token)))))))))))
+
+  (method ^:public reformat ^void [this]
+    (when-not (identical? (.-myCurrentGroup this) (.-myRootGroup this))
+      (throw (IllegalStateException. "Cannot reformat while in a group")))
+    (when (.-myHasReformatted this) (throw (IllegalStateException. "Cannot reformat twice")))
+    (set! (.-myHasReformatted this) true)
+    (set! (.-myLength (.-myRootGroup this)) (.length (.-myStringBuilder this)))
+    (let [^{:tag (List Integer)} offsetMapping (^:diamond ArrayList.
+                                                 (.length (.-myStringBuilder this)))]
+      (.add offsetMapping (Integer/valueOf 0))
+      (.reformatGroup this (.-myRootGroup this) offsetMapping 0)
+      (.replaceAll (.-myBytecodeOffsetMapping this)
+                   (lambda BiFunction ^Integer [^BytecodeMappingKey key ^Integer value]
+                     (Integer/valueOf
+                       (unchecked-add-int value
+                                          (.intValue (cast Integer (.get offsetMapping value)))))))))
+
+  (method ^:public contentEquals ^boolean [this ^String string]
+    (.equals (.toString (.-myStringBuilder this)) string))
+
+  (method ^:public convertToStringAndAllowDataDiscard ^String [this]
+    (when (some? (.-myDebugTrace this)) (set! (.-myPreventDeletion (.-myDebugTrace this)) false))
+    (let [original (.toString (.-myStringBuilder this))]
+      (if (or (nil? (.-myLineToOffsetMapping this)) (.isEmpty (.-myLineToOffsetMapping this)))
+          (if (some? (.-myLineMapping this)) (.addOriginalLineNumbers this) original)
+          (let [res (StringBuilder.)
+                srcLines (.split original (.-myLineSeparator this))
+                ^:mutable ^int currentLineStartOffset 0
+                ^:mutable ^int currentLine 0
+                ^:mutable ^int previousMarkLine 0
+                ^:mutable ^int dumpedLines 0
+                ^{:tag (ArrayList Integer)} linesWithMarks (^:diamond ArrayList.
+                                                             (.keySet
+                                                               (.-myLineToOffsetMapping this)))]
+            (Collections/sort linesWithMarks)
+            (for-each [^Integer markLine linesWithMarks]
+              (loop [markOffset (cast Integer (.get (.-myLineToOffsetMapping this) markLine))]
+                (when (< currentLine (alength srcLines))
+                  (let [line (aget srcLines currentLine)
+                        lineEnd (unchecked-add-int
+                                  (unchecked-add-int currentLineStartOffset (.length line))
+                                  (.length (.-myLineSeparator this)))]
+                    (if (<= markOffset lineEnd)
+                        (let [requiredLine (unchecked-subtract-int markLine 1)
+                              linesToAdd (unchecked-subtract-int requiredLine dumpedLines)]
+                          (set! dumpedLines requiredLine)
+                          (.appendLines this res srcLines previousMarkLine currentLine linesToAdd)
+                          (set! previousMarkLine currentLine))
+                        (do
+                          (set! currentLineStartOffset lineEnd)
+                          (set! currentLine (unchecked-inc-int currentLine))
+                          (recur markOffset)))))))
+            (when (< previousMarkLine (alength srcLines))
+              (.appendLines this
+                            res
+                            srcLines
+                            previousMarkLine
+                            (alength srcLines)
+                            (unchecked-subtract-int (alength srcLines) previousMarkLine)))
+            (.toString res)))))
+
+  (method ^:public toString ^String [this]
+    (when-not ALLOW_TO_STRING
+      (when (DecompilerContext/getOption "__unit_test_mode__")
+        (throw (AssertionError. "Usage of TextBuffer.toString")))
+      (.writeMessage (DecompilerContext/getLogger)
+                     "Usage of TextBuffer.toString"
+                     IAlliinLogger$Severity/WARN))
+    (.convertToStringAndAllowDataDiscard this))
+
+  (method ^:private addOriginalLineNumbers ^String [this]
+    (let [sb (StringBuilder.)
+          ^:mutable ^int lineStart 0
+          ^:mutable ^int count 0
+          length (.length (.-myLineSeparator this))
+          ^:mutable ^int lineEnd 0]
+      (while (> (set! lineEnd
+                      (.indexOf (.-myStringBuilder this) (.-myLineSeparator this) lineStart))
+                0)
+        (set! count (unchecked-inc-int count))
+        (.append sb (.substring (.-myStringBuilder this) lineStart lineEnd))
+        (let [^{:tag (Set Integer)} integers (cast
+                                               Set
+                                               (.get (.-myLineMapping this) (Integer/valueOf count)))]
+          (when (some? integers)
+            (.append sb "//")
+            (for-each [^Integer integer integers] (.append (.append sb \space) integer)))
+          (.append sb (.-myLineSeparator this))
+          (set! lineStart (unchecked-add-int lineEnd length))))
+      (when (< lineStart (.length (.-myStringBuilder this)))
+        (.append sb (.substring (.-myStringBuilder this) lineStart)))
+      (.toString sb)))
+
+  (method ^:private appendLines ^void [this ^StringBuilder res ^String/1 srcLines ^int from ^int to
+                                       ^int requiredLineNumber]
+    (if (> (unchecked-subtract-int to from) requiredLineNumber)
+        (let [^{:tag (List String)} strings (TextBuffer/compactLines
+                                              (.subList (Arrays/asList srcLines) from to)
+                                              requiredLineNumber)
+              ^:mutable separatorsRequired (unchecked-subtract-int requiredLineNumber 1)]
+          (for-each [^String s strings]
+            (.append res s)
+            (when (> (let [old-2 separatorsRequired]
+                       (set! separatorsRequired (unchecked-dec-int separatorsRequired))
+                       old-2)
+                     0)
+              (.append res (.-myLineSeparator this))))
+          (.append res (.-myLineSeparator this)))
+        (when (<= (unchecked-subtract-int to from) requiredLineNumber)
+          (loop [^int i from]
+            (when (< i to)
+              (.append (.append res (aget srcLines i)) (.-myLineSeparator this))
+              (recur (unchecked-inc-int i))))
+          (loop [^int i 0]
+            (when (< i (unchecked-add-int (unchecked-subtract-int requiredLineNumber to) from))
+              (.append res (.-myLineSeparator this))
+              (recur (unchecked-inc-int i)))))))
+
+  (method ^:public length ^int [this] (.length (.-myStringBuilder this)))
+
+  (method ^:public setStart ^void [this ^int position]
+    (.delete (.-myStringBuilder this) 0 position)
+    (.shiftMapping this (unchecked-negate-int position)))
+
+  (method ^:public setLength ^void [this ^int position]
+    (.setLength (.-myStringBuilder this) position)
+    (when (some? (.-myLineToOffsetMapping this))
+      (let [^{:tag (Map Integer Integer)} newMap (^:diamond HashMap.)]
+        (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet
+                                                               (.-myLineToOffsetMapping this))]
+          (when (<= (.intValue (cast Integer (.getValue entry))) position)
+            (.put newMap (cast Integer (.getKey entry)) (cast Integer (.getValue entry)))))
+        (set! (.-myLineToOffsetMapping this) newMap)))
+    (.truncate (.-myRootGroup this) position)
+    (java-assert (.currentGroupExists this)))
+
+  (method ^:private currentGroupExists ^boolean [this]
+    (loop [group (.-myCurrentGroup this)]
+      (if (not (identical? group (.-myRootGroup this)))
+          (if (not (.contains (.-myChildren (.-myParent group)) group))
+              (return false)
+              (recur (.-myParent group)))
+          nil))
+    true)
+
+  (method ^:public append ^TextBuffer [this ^TextBuffer buffer ^String className ^String methodKey]
+    (when-not (identical? (.-myCurrentGroup buffer) (.-myRootGroup buffer))
+      (throw (IllegalArgumentException. "Can't append buffer with non-root group")))
+    (when (some? (.-myDebugTrace buffer))
+      (set! (.-myPreventDeletion (.-myDebugTrace buffer)) false))
+    (when (and (some? (.-myLineToOffsetMapping buffer))
+               (not (.isEmpty (.-myLineToOffsetMapping buffer))))
+      (.checkMapCreated this)
+      (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet
+                                                             (.-myLineToOffsetMapping buffer))]
+        (.put (.-myLineToOffsetMapping this)
+              (cast Integer (.getKey entry))
+              (Integer/valueOf
+                (unchecked-add-int (.intValue (cast Integer (.getValue entry)))
+                                   (.length (.-myStringBuilder this)))))))
+    (.forEach (.-myBytecodeOffsetMapping buffer)
+              (lambda BiConsumer ^void [^:mutable ^BytecodeMappingKey key ^Integer value]
+                (when (nil? (.-myClass key))
+                  (set! key (BytecodeMappingKey. (.-myBytecodeOffset key) className methodKey)))
+                (.putIfAbsent (.-myBytecodeOffsetMapping this)
+                              key
+                              (Integer/valueOf
+                                (unchecked-add-int value (.length (.-myStringBuilder this)))))))
+    (let [otherRoot (.copy (.-myRootGroup buffer))]
+      (.shift otherRoot (.length (.-myStringBuilder this)))
+      (.addAll (.-myReplacements (.-myCurrentGroup this)) (.-myReplacements otherRoot))
+      (.addAll (.-myTokens (.-myCurrentGroup this)) (.-myTokens otherRoot))
+      (.addAll (.-myChildren (.-myCurrentGroup this)) (.-myChildren otherRoot))
+      (.append (.-myStringBuilder this) (.-myStringBuilder buffer))
+      this))
+
+  (method ^:public append ^TextBuffer [this ^TextBuffer buffer]
+    (.append this buffer nil nil))
+
+  (method ^:private shiftMapping ^void [this ^int shiftOffset]
+    (when (some? (.-myLineToOffsetMapping this))
+      (let [^{:tag (Map Integer Integer)} newMap (^:diamond HashMap.)]
+        (for-each [^{:tag (Map$Entry Integer Integer)} entry (.entrySet
+                                                               (.-myLineToOffsetMapping this))]
+          (let [^:mutable newValue (.intValue (cast Integer (.getValue entry)))]
+            (when (>= newValue 0) (set! newValue (unchecked-add-int newValue shiftOffset)))
+            (when (>= newValue 0)
+              (.put newMap (cast Integer (.getKey entry)) (Integer/valueOf newValue)))))
+        (set! (.-myLineToOffsetMapping this) newMap)))
+    (.replaceAll (.-myBytecodeOffsetMapping this)
+                 (lambda BiFunction ^Integer [^BytecodeMappingKey key ^Integer value]
+                   (Integer/valueOf (unchecked-add-int value shiftOffset))))
+    (.shift (.-myRootGroup this) shiftOffset))
+
+  (method ^:private checkMapCreated ^void [this]
+    (when (nil? (.-myLineToOffsetMapping this))
+      (set! (.-myLineToOffsetMapping this) (^:diamond HashMap.))))
+
+  (method ^:public countLines ^int [this] (.countLines this 0))
+
+  (method ^:public countLines ^int [this ^int from]
+    (.count this (.-myLineSeparator this) from))
+
+  (method ^:public count ^int [this ^String substring ^int from]
+    (let [^:mutable ^int count 0
+          length (.length substring)
+          ^:mutable p from]
+      (while (> (set! p (.indexOf (.-myStringBuilder this) substring p)) 0)
+        (set! count (unchecked-inc-int count))
+        (set! p (unchecked-add-int p length)))
+      count))
+
+  (method ^:public ^{Deprecated true} countChars ^int [this ^char c]
+    (.convertToStringAndAllowDataDiscard this)
+    (let [^:mutable ^int count 0
+          chars (.subSequence (.-myStringBuilder this) 0 (.length (.-myStringBuilder this)))]
+      (loop [^int i 0]
+        (if (< i (.length chars))
+            (if (== (.charAt chars i) c)
+                (do (set! count (unchecked-inc-int count)) (recur (unchecked-inc-int i)))
+                (recur (unchecked-inc-int i)))
+            nil))
+      count))
+
+  (method ^:private ^:static compactLines ^{:tag (List String)} [^{:tag (List String)} srcLines
+                                                                 ^int requiredLineNumber]
+    (if (and (>= (.size srcLines) 2) (> (.size srcLines) requiredLineNumber))
+        (let [^{:tag (List String)} res (^:diamond LinkedList. srcLines)]
+          (loop [^int i (unchecked-subtract-int (.size res) 1)]
+            (when (> i 0)
+              (let [s (cast String (.get res i))]
+                (when (or (.equals (.trim s) "{") (.equals (.trim s) "}"))
+                  (.set res
+                        (unchecked-subtract-int i 1)
+                        (.concat (cast String (.get res (unchecked-subtract-int i 1))) s))
+                  (.remove res i))
+                (if (<= (.size res) requiredLineNumber) (return res) (recur (unchecked-dec-int i))))))
+          (loop [^int i (unchecked-subtract-int (.size res) 1)]
+            (when (> i 0)
+              (let [s (cast String (.get res i))]
+                (when (.isEmpty (.trim s))
+                  (.set res
+                        (unchecked-subtract-int i 1)
+                        (.concat (cast String (.get res (unchecked-subtract-int i 1))) s))
+                  (.remove res i))
+                (if (<= (.size res) requiredLineNumber) (return res) (recur (unchecked-dec-int i))))))
+          res)
+        srcLines))
+
+  (method ^:public dumpOriginalLineNumbers ^void [this ^int/1 lineMapping]
+    (when (> (alength lineMapping) 0)
+      (set! (.-myLineMapping this) (^:diamond HashMap.))
+      (loop [^int i 0]
+        (when (< i (alength lineMapping))
+          (let [key (aget lineMapping (unchecked-add-int i 1))
+                ^{:tag (Set Integer)} existing (cast
+                                                 Set
+                                                 (.computeIfAbsent
+                                                   (.-myLineMapping this)
+                                                   (Integer/valueOf key)
+                                                   (lambda Function ^Set [^Integer k]
+                                                     (^:diamond TreeSet.))))]
+            (.add existing (Integer/valueOf (aget lineMapping i)))
+            (recur (unchecked-add-int i 2)))))))
+
+  (method ^:public getPos ^String [this ^int index]
+    (let [before (.substring (.-myStringBuilder this) 0 index)
+          line (alength (.split before (.-myLineSeparator this)))
+          ^:mutable lineStart (.lastIndexOf before (.-myLineSeparator this))]
+      (set! lineStart
+            (unchecked-add-int lineStart
+                               (if (not (== lineStart -1)) (.length (.-myLineSeparator this)) 1)))
+      (java-str line ":" (unchecked-subtract-int (unchecked-add-int index 1) lineStart))))
+
+  (method ^:public getTokens ^{:tag (List TextToken)} [this]
+    (.flattenTokens (.-myRootGroup this)))
+
+  (method ^:public visitTokens ^void [this ^TextTokenVisitor visitor]
+    (when (some? visitor)
+      (.start visitor (.toString (.-myStringBuilder this)))
+      (for-each [^TextToken token (.getTokens this)] (.visit token visitor))
+      (.end visitor)))
+
+  (method ^:public ^:static checkLeaks ^void [] (DebugTrace/checkLeaks))
+
+  (defclass ^:private ^:static ^:final BytecodeMappingKey
+    (field ^:private ^:final ^int myBytecodeOffset)
+
+    (field ^:private ^:final ^String myClass)
+
+    (field ^:private ^:final ^String myMethod)
+
+    (constructor ^:public [this ^int bytecodeOffset ^String className ^String methodKey]
+      (set! (.-myBytecodeOffset this) bytecodeOffset)
+      (set! (.-myClass this) className)
+      (set! (.-myMethod this) methodKey))
+
+    (method ^:public equals ^boolean [this o]
+      (cond
+        (identical? this o) true
+        (and (some? o) (identical? (.getClass this) (.getClass o)))
+          (let [that (cast BytecodeMappingKey o)]
+            (and (and (== (.-myBytecodeOffset this) (.-myBytecodeOffset that))
+                      (Objects/equals (.-myClass this) (.-myClass that)))
+                 (Objects/equals (.-myMethod this) (.-myMethod that))))
+        :else false))
+
+    (method ^:public hashCode ^int [this]
+      (Objects/hash (Integer/valueOf (.-myBytecodeOffset this)) (.-myClass this) (.-myMethod this)))
+
+    (method ^:public toString ^String [this]
+      (java-str (.-myClass this) ":" (.-myMethod this) ":" (.-myBytecodeOffset this))))
+
+  (defclass ^:static DebugTrace
+    :extends (WeakReference TextBuffer)
+
+    (field ^:private ^:static ^:final ^{:tag (Set DebugTrace)} ALL_REMAINING_TRACES
+      (ConcurrentHashMap/newKeySet))
+
+    (field ^:private ^:static ^:final ^AtomicBoolean STARTED (AtomicBoolean.))
+
+    (field ^:private ^:static ^:final ^{:tag (ReferenceQueue TextBuffer)} REFERENCE_QUEUE
+      (^:diamond ReferenceQueue.))
+
+    (field ^:final ^Throwable myCreationTrace (Throwable.))
+
+    (field ^boolean myPreventDeletion false)
+
+    (method ^:private ^:static ensureStarted ^void []
+      (when-not (.getAndSet STARTED true)
+        (let [cleaner (Thread. (lambda Runnable ^void []
+                                 (while true
+                                   (let [^:mutable ^DebugTrace trace nil]
+                                     (try
+                                       (set! trace (cast DebugTrace (.remove REFERENCE_QUEUE)))
+                                       (catch InterruptedException e (return)))
+                                     (.onDeletion trace)
+                                     (.remove ALL_REMAINING_TRACES trace)))))]
+          (.setName cleaner "TextBuffer debug cleaner")
+          (.setDaemon cleaner true)
+          (.start cleaner))))
+
+    (constructor [this ^TextBuffer buffer]
+      (super. buffer REFERENCE_QUEUE)
+      (DebugTrace/ensureStarted)
+      (.add ALL_REMAINING_TRACES this))
+
+    (method ^:private onDeletion ^void [this]
+      (when (and (and (.-myPreventDeletion this) (not DotExporter/DUMP_DOTS))
+                 (not DotExporter/DUMP_ERROR_DOTS))
+        (throw
+          (AssertionError.
+            "TextBuffer was garbage collected without being added to another TextBuffer, data loss occurred. See cause for the creation trace"
+            (.-myCreationTrace this)))))
+
+    (method ^:static checkLeaks ^void []
+      (for-each [^DebugTrace trace ALL_REMAINING_TRACES] (.onDeletion trace))
+      (.clear ALL_REMAINING_TRACES)))
+
+  (defclass ^:private ^:static ^:final NewlineGroup
+    (field ^:final ^NewlineGroup myParent)
+
+    (field ^int myStart)
+
+    (field ^int myLength)
+
+    (field ^:final ^int myBaseIndent)
+
+    (field ^:final ^int myExtraIndent)
+
+    (field ^:final ^{:tag (List NewlineGroup)} myChildren (^:diamond ArrayList.))
+
+    (field ^:final ^{:tag (List Replacement)} myReplacements (^:diamond ArrayList.))
+
+    (field ^:final ^{:tag (List TextToken)} myTokens (^:diamond ArrayList.))
+
+    (constructor [this ^NewlineGroup parent ^int start ^int baseIndent ^int extraIndent]
+      (set! (.-myParent this) parent)
+      (set! (.-myStart this) start)
+      (set! (.-myBaseIndent this) baseIndent)
+      (set! (.-myExtraIndent this) extraIndent))
+
+    (method shift ^void [this ^int amount]
+      (set! (.-myStart this) (unchecked-add-int (.-myStart this) amount))
+      (for-each [^Replacement replacement (.-myReplacements this)]
+        (set! (.-myStart replacement) (unchecked-add-int (.-myStart replacement) amount)))
+      (for-each [^TextToken token (.-myTokens this)] (.shift token amount))
+      (for-each [^NewlineGroup child (.-myChildren this)] (.shift child amount)))
+
+    (method truncate ^void [this ^int stringLength]
+      (when (> (unchecked-add-int (.-myStart this) (.-myLength this)) stringLength)
+        (set! (.-myLength this) (unchecked-subtract-int stringLength (.-myStart this))))
+      (let [^{:tag (Iterator NewlineGroup)} itr (.iterator (.-myChildren this))]
+        (while (.hasNext itr)
+          (let [child (cast NewlineGroup (.next itr))]
+            (if (> (.-myStart child) stringLength) (.remove itr) (.truncate child stringLength))))
+        (.removeIf (.-myReplacements this)
+                   (lambda Predicate ^boolean [^Replacement r] (> (.-myStart r) stringLength)))
+        (.removeIf (.-myTokens this)
+                   (lambda Predicate ^boolean [^TextToken t] (> (.getStart t) stringLength)))))
+
+    (method dump ^void [this ^String indent]
+      (.println System/out
+                (java-str indent
+                          "group "
+                          (.-myStart this)
+                          "-"
+                          (unchecked-add-int (.-myStart this) (.-myLength this))
+                          ": "
+                          (.size (.-myReplacements this))
+                          " replacements"))
+      (for-each [^NewlineGroup child (.-myChildren this)] (.dump child (java-str indent "  "))))
+
+    (method copy ^NewlineGroup [this]
+      (let [copy (NewlineGroup. (.-myParent this)
+                                (.-myStart this)
+                                (.-myBaseIndent this)
+                                (.-myExtraIndent this))]
+        (set! (.-myLength copy) (.-myLength this))
+        (for-each [^NewlineGroup child (.-myChildren this)]
+          (.add (.-myChildren copy) (.copy child)))
+        (for-each [^TextToken token (.-myTokens this)] (.add (.-myTokens copy) (.copy token)))
+        (.addAll (.-myReplacements copy) (.-myReplacements this))
+        copy))
+
+    (method ^:private flattenTokens ^{:tag (List TextToken)} [this]
+      (let [^{:tag (List TextToken)} result (^:diamond ArrayList. (.-myTokens this))]
+        (for-each [^NewlineGroup child (.-myChildren this)] (.addAll result (.flattenTokens child)))
+        (.sort result
+               (Comparator/comparingInt (method-ref ToIntFunction [TextToken] TextToken/.getStart)))
+        result))
+
+    (defclass ^:private ^:static Replacement
+      (field ^int myStart)
+
+      (field ^:final ^int myLength)
+
+      (field ^:final ^boolean myDedent)
+
+      (constructor [this ^int start ^int length ^boolean dedent]
+        (set! (.-myStart this) start)
+        (set! (.-myLength this) length)
+        (set! (.-myDedent this) dedent)))))

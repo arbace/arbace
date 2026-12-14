@@ -1,0 +1,350 @@
+(ns arbace.repr.mlir.ops.transform
+  "transform's custom syntax (doc/mlir/OPS-E1.md, E1b), hand ports at llvmorg-23.1.5 of:
+  - mlir/lib/Dialect/Transform/IR/TransformOps.cpp: NamedSequenceOp::parse, ::print and ::verify (over
+    function_interface_impl, arbace.repr.mlir.ops.function), parseSequenceOpOperands, parseForeachMatchSymbols and their
+    printers;
+  - mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: SplitOp::parse, ::print and ::verify,
+    parseMultitileSizesTypes, parseContinuousTileSizeTypes and their printers;
+  - mlir/lib/Dialect/Linalg/TransformOps/Syntax.cpp: parseSemiFunctionType (both overloads) and printSemiFunctionType;
+  - mlir/lib/Dialect/Transform/Utils/Utils.cpp: parsePackedOrDynamicIndexList and its printer;
+  - mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp: parseTransformMatchDims and its printer;
+  - mlir/lib/Interfaces/TilingInterface.cpp: parseInnerTileAlignmentArray and its printer.
+  Loading it registers them."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.directives :as d]
+            [arbace.repr.mlir.ops.function :as f]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transform.named_sequence
+
+(defn- parse-named-sequence
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: transform::NamedSequenceOp::parse
+  [p state]
+  (f/parse-function-op p state false "function_type"
+                       (fn [inputs results _variadic] (c/fn-type inputs results))
+                       "arg_attrs" "res_attrs"))
+
+(defn- print-named-sequence
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: transform::NamedSequenceOp::print
+  [q op]
+  (let [t (c/get-attr op "function_type")]
+    (f/print-function-op q op (c/fn-inputs t) (c/fn-results t) false "function_type" "arg_attrs" "res_attrs")))
+
+(defn- verify-named-sequence
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: transform::NamedSequenceOp::verify (verifyNamedSequenceOp), after
+  ;; FunctionOpInterface's verifyTrait: the checks on the op's own body; those on its parents (the symbol table's
+  ;; transform.with_named_sequence, an enclosing transform op) and verifyFunctionLikeConsumeAnnotations not ported
+  [op]
+  (let [t (c/get-attr op "function_type")]
+    (or (f/verify-function-trait op (c/fn-inputs t) (c/fn-results t))
+        (let [body (first (asm/op-regions op))
+              blk (when body (second body))
+              ops (vec (when blk (drop 3 blk)))]
+          (cond
+            (nil? blk) nil
+            (empty? ops) (c/op-error op "expected a non-empty body block")
+            (not= "transform.yield" (asm/op-name (peek ops))) (c/op-error op "expected 'transform.yield' as terminator")
+            :else
+            (let [terminator (peek ops)
+                  operand-types (vec (asm/op-operand-types terminator))
+                  results (vec (c/fn-results t))]
+              (if (not= (count operand-types) (count results))
+                (c/op-error terminator "expected terminator to have as many operands as the parent op has results")
+                (some (fn [i] (when (not= (nth operand-types i) (nth results i))
+                                (c/op-error terminator (str "the type of the terminator operand #" i
+                                                            " must match the type of the corresponding parent op result ('"
+                                                            (c/type-text (nth operand-types i)) "' vs '"
+                                                            (c/type-text (nth results i)) "')"))))
+                      (range (count results))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<SequenceOpOperands>($root, type($root), $extra_bindings, type($extra_bindings))
+
+(defn- parse-sequence-op-operands
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: parseSequenceOpOperands
+  "[root root-type extra-bindings extra-binding-types]; all nil when no root operand is written."
+  [p & _]
+  (let [root-operand (asm/parse-optional-operand p)]
+    (if (nil? root-operand)
+      [nil nil [] []]
+      (let [extra-bindings (if (asm/parse-optional-comma p) (vec (asm/parse-operand-list p)) [])
+            _ (asm/parse-colon p)
+            ;; The paren is truly optional.
+            _ (asm/parse-optional-lparen p)
+            root-type (asm/parse-type p)
+            extra-binding-types (if (seq extra-bindings)
+                                  (do (asm/parse-comma p) (vec (asm/parse-type-list p)))
+                                  [])]
+        (when-not (= (count extra-binding-types) (count extra-bindings))
+          (c/emit-error! p (c/name-loc p) "expected types to be provided for all operands"))
+        ;; The paren is truly optional.
+        (asm/parse-optional-rparen p)
+        [root-operand root-type extra-bindings extra-binding-types]))))
+
+(defn- print-sequence-op-operands
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: printSequenceOpOperands
+  [q _op root root-type extra-bindings extra-binding-types]
+  (when (some? root)
+    (asm/print-operand q root)
+    (let [has-extras (boolean (seq extra-bindings))]
+      (when has-extras
+        (asm/print-string q ", ")
+        (asm/print-operands q extra-bindings))
+      (asm/print-string q " : ")
+      (when has-extras (asm/print-string q "("))
+      (asm/print-type q root-type)
+      (when has-extras
+        ;; `<< ", " << llvm::interleaved(extraBindingTypes) << ')'`
+        (doseq [t extra-binding-types] (asm/print-string q ", ") (asm/print-type q t))
+        (asm/print-string q ")")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<ForeachMatchSymbols>($matchers, $actions)
+
+(defn- parse-foreach-match-symbols
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: parseForeachMatchSymbols: SymbolRefAttr::get(StringAttr) of each name
+  [p & _]
+  (loop [matchers [] actions []]
+    (let [matcher (asm/parse-symbol-name p)
+          _ (asm/parse-arrow p)
+          action (asm/parse-symbol-name p)
+          matchers (conj matchers (list 'sym matcher))
+          actions (conj actions (list 'sym action))]
+      (if (asm/parse-optional-comma p) (recur matchers actions) [matchers actions]))))
+
+(defn- print-foreach-match-symbols
+  ;; mlir/lib/Dialect/Transform/IR/TransformOps.cpp: printForeachMatchSymbols: each pair on a new line, indented twice
+  ;; (increaseIndent, two spaces a level)
+  [q _op matchers actions]
+  (let [n (count matchers)]
+    (asm/increase-indent q)
+    (asm/increase-indent q)
+    (dotimes [idx n]
+      (asm/print-new-line q)
+      (asm/print-attribute q (nth matchers idx))
+      (asm/print-string q " -> ")
+      (asm/print-attribute q (nth actions idx))
+      (when-not (= idx (dec n)) (asm/print-string q ", ")))
+    (asm/decrease-indent q)
+    (asm/decrease-indent q)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<SemiFunctionType>(type($a), type($r) [, "false"]), custom<SemiFunctionType>(type($a), type($variadic))
+
+(defn- parse-semi-function-type
+  ;; mlir/lib/Dialect/Linalg/TransformOps/Syntax.cpp: parseSemiFunctionType, the overload the parameters pick: a variadic
+  ;; second parameter (a vector bound) the SmallVectorImpl<Type> one, else (Type&, Type&, bool resultOptional)
+  [p _argument-type result-type & [result-optional-lit]]
+  (if (vector? result-type)
+    (let [has-lparen (asm/parse-optional-lparen p)
+          argument-type (asm/parse-type p)]
+      (if-not has-lparen
+        [argument-type []]
+        (do (asm/parse-rparen p)
+            (asm/parse-arrow p)
+            (if-not (asm/parse-optional-lparen p)
+              [argument-type [(asm/parse-type p)]]
+              (let [ts (vec (asm/parse-type-list p))] (asm/parse-rparen p) [argument-type ts])))))
+    (let [result-optional (not= "false" result-optional-lit)
+          has-lparen (if result-optional (asm/parse-optional-lparen p) (do (asm/parse-lparen p) true))
+          argument-type (asm/parse-type p)]
+      (if-not has-lparen
+        [argument-type nil nil]
+        (do (asm/parse-rparen p)
+            (asm/parse-arrow p)
+            [argument-type (asm/parse-type p) nil])))))
+
+(defn- print-semi-function-type
+  ;; mlir/lib/Dialect/Linalg/TransformOps/Syntax.cpp: printSemiFunctionType (the single result as a TypeRange of one)
+  [q _op argument-type result-type & _]
+  (let [result-types (cond (vector? result-type) result-type (some? result-type) [result-type] :else [])]
+    (when (seq result-types) (asm/print-string q "("))
+    (asm/print-type q argument-type)
+    (when (seq result-types)
+      (asm/print-string q ") -> ")
+      (when (> (count result-types) 1) (asm/print-string q "("))
+      (doseq [[i t] (map-indexed vector result-types)] (when (pos? i) (asm/print-string q ", ")) (asm/print-type q t))
+      (when (> (count result-types) 1) (asm/print-string q ")")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<PackedOrDynamicIndexList>($packed, [type($packed),] $values, [type($values),] $integers)
+
+(defn- parse-packed-or-dynamic-index-list
+  ;; mlir/lib/Dialect/Transform/Utils/Utils.cpp: parsePackedOrDynamicIndexList (the header's three-parameter overload
+  ;; passes a null packedType and no valueTypes)
+  [p & args]
+  (let [five (= 5 (count args))
+        packed-type (when five (second args))]
+    (if (asm/parse-optional-star p)
+      (do (asm/parse-lparen p)
+          (let [packed-operand (asm/parse-operand p)
+                ;; `if (packedType && parseColonType(packedType))`: only a type already bound is parsed again
+                packed-type (if packed-type (asm/parse-colon-type p) packed-type)]
+            (asm/parse-rparen p)
+            (if five
+              [packed-operand packed-type [] [] (c/dense-i64-array [])]
+              [packed-operand [] (c/dense-i64-array [])])))
+      (let [[values integers _ types] (d/parse-dynamic-index-list p five :square)]
+        (if five [nil packed-type values types integers] [nil values integers])))))
+
+(defn- print-packed-or-dynamic-index-list
+  ;; mlir/lib/Dialect/Transform/Utils/Utils.cpp: printPackedOrDynamicIndexList
+  [q op & args]
+  (let [[packed packed-type values value-types integers] (if (= 5 (count args)) args [(nth args 0) nil (nth args 1) nil (nth args 2)])]
+    (if (some? packed)
+      (do (asm/print-string q "*(")
+          (asm/print-operand q packed)
+          (when packed-type (asm/print-string q " : ") (asm/print-type q packed-type))
+          (asm/print-string q ")"))
+      (d/print-dynamic-index-list q op values integers nil value-types :square))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<MultitileSizesTypes>(type($target), type($low_size), type($high_size), type($split_point)),
+;; custom<ContinuousTileSizeTypes>(type($target), type($tile_sizes), type($chunk_sizes))
+
+(defn- parse-function-type-one-to-one
+  ;; parser.parseType<FunctionType>(funcType) and the check of parseMultitileSizesTypes/parseContinuousTileSizeTypes
+  [p]
+  (let [type-loc (c/current-location p)
+        t (asm/parse-type p)
+        func-type (b/type-value p t)]
+    (when-not (c/fn-type? func-type) (c/emit-error! p type-loc "invalid kind of type specified"))
+    (when-not (and (= 1 (count (c/fn-inputs func-type))) (= 1 (count (c/fn-results func-type))))
+      (c/emit-error! p type-loc "expects a trailing functional type with one argument and one result"))
+    [(first (c/fn-inputs func-type)) (first (c/fn-results func-type))]))
+
+(defn- parse-multitile-sizes-types
+  ;; mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: parseMultitileSizesTypes
+  [p & _]
+  (let [[target-type low-size-type] (parse-function-type-one-to-one p)]
+    [target-type low-size-type low-size-type low-size-type]))
+
+(defn- parse-continuous-tile-size-types
+  ;; mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: parseContinuousTileSizeTypes
+  [p & _]
+  (let [[target-type tile-sizes-type] (parse-function-type-one-to-one p)]
+    [target-type tile-sizes-type tile-sizes-type]))
+
+(defn- print-functional-one-to-one
+  ;; LinalgTransformOps.cpp: printMultitileSizesTypes, printContinuousTileSizeTypes:
+  ;; printer.printFunctionalType(TypeRange{targetType}, TypeRange{resultType})
+  [q _op target-type result-type & _]
+  (asm/print-functional-type q [target-type] [result-type]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<InnerTileAlignmentArray>($inner_tile_alignments)
+
+(def ^:private inner-tile-alignments
+  "mlir/include/mlir/Interfaces/TilingInterface.h: enum class InnerTileAlignment { Unknown = 0, Multiple, Equal }."
+  ["Unknown" "Multiple" "Equal"])
+
+(defn- parse-inner-tile-alignment-array
+  ;; mlir/lib/Interfaces/TilingInterface.cpp: parseInnerTileAlignmentArray
+  [p & _]
+  [(c/dense-i64-array
+    (asm/parse-comma-separated-list
+     p :square
+     (fn []
+       (let [loc (c/current-location p)
+             keyword (asm/parse-keyword p)
+             i (.indexOf ^java.util.List inner-tile-alignments keyword)]
+         (when (neg? i)
+           (c/emit-error! p loc (str "expected one of 'Unknown', 'Multiple' or 'Equal', but got '" keyword "'")))
+         i))))])
+
+(defn- print-inner-tile-alignment-array
+  ;; mlir/lib/Interfaces/TilingInterface.cpp: printInnerTileAlignmentArray
+  [q _op alignments]
+  (asm/print-string q (str "[" (apply str (interpose ", " (map #(nth inner-tile-alignments (long %))
+                                                               (c/array-values (c/resolve-attr-alias q alignments)))))
+                           "]")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; custom<TransformMatchDims>($raw_dim_list, $is_inverted, $is_all)
+
+(defn- parse-transform-match-dims
+  ;; mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp: transform::parseTransformMatchDims
+  [p & _]
+  (if (asm/parse-optional-keyword p "all")
+    [(c/dense-i64-array []) nil c/unit-attr]
+    (let [is-inverted (when (asm/parse-optional-keyword p "except") c/unit-attr)]
+      (when is-inverted (asm/parse-lparen p))
+      (let [values (vec (asm/parse-comma-separated-list p :none #(asm/parse-integer p)))]
+        (when is-inverted (asm/parse-rparen p))
+        [(c/dense-i64-array values) is-inverted nil]))))
+
+(defn- print-transform-match-dims
+  ;; mlir/lib/Dialect/Transform/Interfaces/MatchInterfaces.cpp: transform::printTransformMatchDims
+  [q _op raw-dim-list is-inverted is-all]
+  (if is-all
+    (asm/print-string q "all")
+    (do (when is-inverted (asm/print-string q "except("))
+        (asm/print-string q (apply str (interpose ", " (c/array-values (c/resolve-attr-alias q raw-dim-list)))))
+        (when is-inverted (asm/print-string q ")")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; transform.structured.split
+
+(def ^:private k-dynamic "ShapedType::kDynamic." Long/MIN_VALUE)
+
+(defn- parse-split
+  ;; mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: SplitOp::parse
+  [p state]
+  (let [target (asm/parse-operand p)
+        _ (asm/parse-keyword p "after")
+        dynamic-chunk-sizes (asm/parse-optional-operand p)
+        static-chunk-sizes (when-not dynamic-chunk-sizes (c/i64-attr (asm/parse-integer p)))]
+    (doseq [[k v] (asm/parse-optional-attr-dict p)] (asm/add-attribute! state (c/attr-name k) v))
+    (let [target-type (asm/parse-colon-type p)]
+      (asm/resolve-operand p target target-type state)
+      (let [static-chunk-sizes
+            (if dynamic-chunk-sizes
+              (do (asm/parse-comma p)
+                  (asm/resolve-operand p dynamic-chunk-sizes (asm/parse-type p) state)
+                  (c/i64-attr k-dynamic))
+              static-chunk-sizes)]
+        (asm/add-attribute! state "static_chunk_sizes" static-chunk-sizes)
+        (asm/add-types! state [target-type])))))
+
+(defn- print-split
+  ;; mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: SplitOp::print
+  [q op]
+  (let [[target dynamic-chunk-sizes] (asm/op-operands op)
+        [target-type chunk-sizes-type] (asm/op-operand-types op)
+        static-chunk-size (long (c/int-value (c/get-attr op "static_chunk_sizes")))]
+    (asm/print-string q " ") (asm/print-operand q target) (asm/print-string q " after ")
+    (if (not= static-chunk-size k-dynamic)
+      (asm/print-string q (str static-chunk-size))
+      (asm/print-operand q dynamic-chunk-sizes))
+    (asm/print-string q " ")
+    (asm/print-optional-attr-dict q (c/get-attrs op) ["static_chunk_sizes"])
+    (asm/print-string q " : ") (asm/print-type q target-type)
+    (when (= static-chunk-size k-dynamic) (asm/print-string q ", ") (asm/print-type q chunk-sizes-type))))
+
+(defn- verify-split
+  ;; mlir/lib/Dialect/Linalg/TransformOps/LinalgTransformOps.cpp: SplitOp::verify
+  [op]
+  (let [static-chunk-size (c/int-value (c/get-attr op "static_chunk_sizes"))]
+    (when (not= (and static-chunk-size (not= (long static-chunk-size) k-dynamic))
+                (< (count (asm/op-operands op)) 2))
+      (c/op-error op "expects either a dynamic or a static split point to be provided"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registrations
+
+(asm/register-op! "transform.named_sequence" {:parse parse-named-sequence :print print-named-sequence
+                                              :verify (c/with-ods-verify verify-named-sequence)})
+(asm/register-directive! "SequenceOpOperands" {:parse parse-sequence-op-operands :print print-sequence-op-operands})
+(asm/register-op! "transform.structured.split" {:parse parse-split :print print-split :verify (c/with-ods-verify verify-split)})
+(asm/register-directive! "SemiFunctionType" {:parse parse-semi-function-type :print print-semi-function-type})
+(asm/register-directive! "PackedOrDynamicIndexList" {:parse parse-packed-or-dynamic-index-list
+                                                     :print print-packed-or-dynamic-index-list})
+(asm/register-directive! "MultitileSizesTypes" {:parse parse-multitile-sizes-types :print print-functional-one-to-one})
+(asm/register-directive! "ContinuousTileSizeTypes" {:parse parse-continuous-tile-size-types :print print-functional-one-to-one})
+(asm/register-directive! "InnerTileAlignmentArray" {:parse parse-inner-tile-alignment-array :print print-inner-tile-alignment-array})
+(asm/register-directive! "TransformMatchDims" {:parse parse-transform-match-dims :print print-transform-match-dims})
+(asm/register-directive! "ForeachMatchSymbols" {:parse parse-foreach-match-symbols :print print-foreach-match-symbols})

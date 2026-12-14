@@ -1,0 +1,565 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/Filter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(java.io IOException)
+        '(java.nio.charset StandardCharsets)
+        '(javax.naming NamingException)
+        '(javax.naming.directory InvalidSearchFilterException))
+
+(defclass ^:final Filter
+  (method ^:static encodeFilterString :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                   ^String filterStr
+                                                                                   ^boolean isLdapv3]
+    (when (or (nil? filterStr) (.isEmpty filterStr))
+      (throw (InvalidSearchFilterException. "Empty filter")))
+    (let [^:mutable ^byte/1 filter nil
+          ^:mutable ^int filterLen 0]
+      (if isLdapv3
+          (set! filter (.getBytes filterStr StandardCharsets/UTF_8))
+          (set! filter (.getBytes filterStr StandardCharsets/ISO_8859_1)))
+      (set! filterLen (alength filter))
+      (when dbg
+        (set! dbgIndent 0)
+        (.println System/err (java-str "String filter: " filterStr))
+        (.println System/err (java-str "size: " filterLen))
+        (Filter/dprint "original: " filter 0 filterLen))
+      (Filter/encodeFilter ber filter 0 filterLen)))
+
+  (method ^:private ^:static encodeFilter :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                       ^byte/1 filter
+                                                                                       ^int filterStart
+                                                                                       ^int filterEnd]
+    (when dbg
+      (Filter/dprint "encFilter: " filter filterStart filterEnd)
+      (set! dbgIndent (unchecked-inc-int dbgIndent)))
+    (when (<= (unchecked-subtract-int filterEnd filterStart) 0)
+      (throw (InvalidSearchFilterException. "Empty filter")))
+    (let [^:mutable ^int nextOffset 0
+          ^:mutable ^int parens 0
+          ^:mutable ^int balance 0
+          ^:mutable ^boolean escape false]
+      (set! parens 0)
+      (let [filtOffset (new int/1 1)]
+        (aset filtOffset 0 filterStart)
+        (while (< (aget filtOffset 0) filterEnd)
+          (switch (aget filter (aget filtOffset 0))
+            \(
+              (do
+                (aset filtOffset 0 (unchecked-inc-int (aget filtOffset 0)))
+                (set! parens (unchecked-inc-int parens))
+                (switch (aget filter (aget filtOffset 0))
+                  \&
+                    (do
+                      (Filter/encodeComplexFilter ber filter LDAP_FILTER_AND filtOffset filterEnd)
+                      (set! parens (unchecked-dec-int parens)))
+                  \|
+                    (do
+                      (Filter/encodeComplexFilter ber filter LDAP_FILTER_OR filtOffset filterEnd)
+                      (set! parens (unchecked-dec-int parens)))
+                  \!
+                    (do
+                      (Filter/encodeComplexFilter ber filter LDAP_FILTER_NOT filtOffset filterEnd)
+                      (set! parens (unchecked-dec-int parens)))
+                  (do
+                    (set! balance 1)
+                    (set! escape false)
+                    (set! nextOffset (aget filtOffset 0))
+                    (while (and (< nextOffset filterEnd) (> balance 0))
+                      (when-not escape
+                        (cond
+                          (== (aget filter nextOffset) \()
+                            (set! balance (unchecked-inc-int balance))
+                          (== (aget filter nextOffset) \))
+                            (set! balance (unchecked-dec-int balance))))
+                      (if (and (== (aget filter nextOffset) \\) (not escape))
+                          (set! escape true)
+                          (set! escape false))
+                      (when (> balance 0) (set! nextOffset (unchecked-inc-int nextOffset))))
+                    (when-not (== balance 0)
+                      (throw (InvalidSearchFilterException. "Unbalanced parenthesis")))
+                    (Filter/encodeSimpleFilter ber filter (aget filtOffset 0) nextOffset)
+                    (aset filtOffset 0 (unchecked-add-int nextOffset 1))
+                    (set! parens (unchecked-dec-int parens)))))
+            \)
+              (do
+                (.endSeq ber)
+                (aset filtOffset 0 (unchecked-inc-int (aget filtOffset 0)))
+                (set! parens (unchecked-dec-int parens)))
+            \space (aset filtOffset 0 (unchecked-inc-int (aget filtOffset 0)))
+            (do
+              (Filter/encodeSimpleFilter ber filter (aget filtOffset 0) filterEnd)
+              (aset filtOffset 0 filterEnd)))
+          (when (< parens 0) (throw (InvalidSearchFilterException. "Unbalanced parenthesis"))))
+        (when-not (== parens 0) (throw (InvalidSearchFilterException. "Unbalanced parenthesis")))
+        (when dbg (set! dbgIndent (unchecked-dec-int dbgIndent))))))
+
+  (method ^:static unescapeFilterValue :throws [NamingException] ^byte/1 [^byte/1 orig ^int start
+                                                                          ^int end]
+    (let [^:mutable escape false
+          ^:mutable escStart false
+          ^:mutable ^int ival 0
+          ^:mutable ^byte ch 0]
+      (when dbg (Filter/dprint "unescape: " orig start end))
+      (let [len (unchecked-subtract-int end start)
+            tbuf (new byte/1 len)
+            ^:mutable ^int j 0]
+        (loop [^int i start]
+          (when (< i end)
+            (set! ch (aget orig i))
+            (cond
+              escape
+                (cond
+                  (< (set! ival (Character/digit ch 16)) 0)
+                    (if escStart
+                        (do
+                          (set! escape false)
+                          (aset tbuf j ch)
+                          (set! j (unchecked-inc-int j))
+                          (recur (unchecked-inc-int i)))
+                        (throw (InvalidSearchFilterException.
+                                 (java-str "invalid escape sequence: " orig))))
+                  escStart
+                    (do
+                      (aset tbuf j (unchecked-byte (bit-shift-left-int ival 4)))
+                      (set! escStart false)
+                      (recur (unchecked-inc-int i)))
+                  :else
+                    (do
+                      (aset tbuf
+                            j
+                            (unchecked-byte (bit-or-int (aget tbuf j) (unchecked-byte ival))))
+                      (set! j (unchecked-inc-int j))
+                      (set! escape false)
+                      (recur (unchecked-inc-int i))))
+              (not (== ch \\))
+                (do
+                  (aset tbuf j ch)
+                  (set! j (unchecked-inc-int j))
+                  (set! escape false)
+                  (recur (unchecked-inc-int i)))
+              :else (do (set! escStart (set! escape true)) (recur (unchecked-inc-int i))))))
+        (let [answer (new byte/1 j)]
+          (System/arraycopy tbuf 0 answer 0 j)
+          (when dbg (Ber/dumpBER System/err "" answer 0 j))
+          answer))))
+
+  (method ^:private ^:static indexOf ^int [^byte/1 str ^char ch ^int start ^int end]
+    (loop [^int i start]
+      (if (< i end) (if (== (aget str i) ch) (return i) (recur (unchecked-inc-int i))) nil))
+    -1)
+
+  (method ^:private ^:static indexOf ^int [^byte/1 str ^String target ^int start ^int end]
+    (let [where (Filter/indexOf str (.charAt target 0) start end)]
+      (when (>= where 0)
+        (loop [^int i 1]
+          (if (< i (.length target))
+              (if (not (== (aget str (unchecked-add-int where i)) (.charAt target i)))
+                  (return -1)
+                  (recur (unchecked-inc-int i)))
+              nil)))
+      where))
+
+  (method ^:private ^:static findUnescaped ^int [^byte/1 str ^char ch ^:mutable ^int start ^int end]
+    (while (< start end)
+      (let [where (Filter/indexOf str ch start end)
+            ^:mutable ^int backSlashPos 0
+            ^:mutable ^int backSlashCnt 0]
+        (set! backSlashPos (unchecked-subtract-int where 1))
+        (while (and (>= backSlashPos start) (== (aget str backSlashPos) \\))
+          (set! backSlashPos (unchecked-dec-int backSlashPos))
+          (set! backSlashCnt (unchecked-inc-int backSlashCnt)))
+        (when (or (or (== where start) (== where -1))
+                  (== (unchecked-remainder-int backSlashCnt 2) 0))
+          (return where))
+        (set! start (unchecked-add-int where 1))))
+    -1)
+
+  (method ^:private ^:static encodeSimpleFilter :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                             ^byte/1 filter
+                                                                                             ^int filtStart
+                                                                                             ^int filtEnd]
+    (when dbg
+      (Filter/dprint "encSimpleFilter: " filter filtStart filtEnd)
+      (set! dbgIndent (unchecked-inc-int dbgIndent)))
+    (let [^:mutable ^int valueStart 0
+          ^:mutable ^int valueEnd 0
+          ^:mutable ^int typeStart 0
+          ^:mutable ^int typeEnd 0
+          ^:mutable ^int eq 0]
+      (when (== (set! eq (Filter/indexOf filter \= filtStart filtEnd)) -1)
+        (throw (InvalidSearchFilterException. "Missing 'equals'")))
+      (set! valueStart (unchecked-add-int eq 1))
+      (set! valueEnd filtEnd)
+      (set! typeStart filtStart)
+      (let [^:mutable ^int ftype 0]
+        (switch (aget filter (unchecked-subtract-int eq 1))
+          \< (do (set! ftype LDAP_FILTER_LE) (set! typeEnd (unchecked-subtract-int eq 1)))
+          \> (do (set! ftype LDAP_FILTER_GE) (set! typeEnd (unchecked-subtract-int eq 1)))
+          \~ (do (set! ftype LDAP_FILTER_APPROX) (set! typeEnd (unchecked-subtract-int eq 1)))
+          \: (do (set! ftype LDAP_FILTER_EXT) (set! typeEnd (unchecked-subtract-int eq 1)))
+          (do (set! typeEnd eq) (set! ftype 0x00)))
+        (when dbg
+          (.println System/err (java-str "type: " typeStart ", " typeEnd))
+          (.println System/err (java-str "value: " valueStart ", " valueEnd)))
+        (let [^:mutable ^int optionsStart -1
+              ^:mutable ^int extensibleStart -1]
+          (cond
+            (or (or (and (>= (aget filter typeStart) \0) (<= (aget filter typeStart) \9))
+                    (and (>= (aget filter typeStart) \A) (<= (aget filter typeStart) \Z)))
+                (and (>= (aget filter typeStart) \a) (<= (aget filter typeStart) \z)))
+              (let [isNumericOid (and (>= (aget filter typeStart) \0)
+                                      (<= (aget filter typeStart) \9))]
+                (loop [^int i (unchecked-add-int typeStart 1)]
+                  (when (< i typeEnd)
+                    (cond
+                      (== (aget filter i) \;)
+                        (do
+                          (when (and isNumericOid
+                                     (== (aget filter (unchecked-subtract-int i 1)) \.))
+                            (throw (InvalidSearchFilterException. "invalid attribute description")))
+                          (set! optionsStart i))
+                      (and (== (aget filter i) \:) (== ftype LDAP_FILTER_EXT))
+                        (do
+                          (when (and isNumericOid
+                                     (== (aget filter (unchecked-subtract-int i 1)) \.))
+                            (throw (InvalidSearchFilterException. "invalid attribute description")))
+                          (set! extensibleStart i))
+                      isNumericOid
+                        (if (or (and (== (aget filter i) \.)
+                                     (== (aget filter (unchecked-subtract-int i 1)) \.))
+                                (and (not (== (aget filter i) \.))
+                                     (not (and (>= (aget filter i) \0) (<= (aget filter i) \9)))))
+                            (throw (InvalidSearchFilterException. "invalid attribute description"))
+                            (recur (unchecked-inc-int i)))
+                      (and (and (and (and (not (== (aget filter i) \-))
+                                          (not (== (aget filter i) \_)))
+                                     (not (and (>= (aget filter i) \0) (<= (aget filter i) \9))))
+                                (not (and (>= (aget filter i) \A) (<= (aget filter i) \Z))))
+                           (not (and (>= (aget filter i) \a) (<= (aget filter i) \z))))
+                        (throw (InvalidSearchFilterException. "invalid attribute description"))
+                      :else (recur (unchecked-inc-int i))))))
+            (and (== ftype LDAP_FILTER_EXT) (== (aget filter typeStart) \:))
+              (set! extensibleStart typeStart)
+            :else (throw (InvalidSearchFilterException. "invalid attribute description")))
+          (when (> optionsStart 0)
+            (loop [^int i (unchecked-add-int optionsStart 1)]
+              (when (< i typeEnd)
+                (cond
+                  (== (aget filter i) \;)
+                    (do
+                      (when (== (aget filter (unchecked-subtract-int i 1)) \;)
+                        (throw (InvalidSearchFilterException. "invalid attribute description")))
+                      (recur (unchecked-inc-int i)))
+                  (and (== (aget filter i) \:) (== ftype LDAP_FILTER_EXT))
+                    (do
+                      (when (== (aget filter (unchecked-subtract-int i 1)) \;)
+                        (throw (InvalidSearchFilterException. "invalid attribute description")))
+                      (set! extensibleStart i))
+                  (and (and (and (and (not (== (aget filter i) \-)) (not (== (aget filter i) \_)))
+                                 (not (and (>= (aget filter i) \0) (<= (aget filter i) \9))))
+                            (not (and (>= (aget filter i) \A) (<= (aget filter i) \Z))))
+                       (not (and (>= (aget filter i) \a) (<= (aget filter i) \z))))
+                    (throw (InvalidSearchFilterException. "invalid attribute description"))
+                  :else (recur (unchecked-inc-int i))))))
+          (when (> extensibleStart 0)
+            (let [^:mutable isMatchingRule false
+                  ^:mutable i (unchecked-add-int extensibleStart 1)]
+              (while (< i typeEnd)
+                (cond
+                  (== (aget filter i) \:)
+                    (throw (InvalidSearchFilterException. "invalid attribute description"))
+                  (or (or (and (>= (aget filter i) \0) (<= (aget filter i) \9))
+                          (and (>= (aget filter i) \A) (<= (aget filter i) \Z)))
+                      (and (>= (aget filter i) \a) (<= (aget filter i) \z)))
+                    (let [isNumericOid (and (>= (aget filter i) \0) (<= (aget filter i) \9))]
+                      (set! i (unchecked-inc-int i))
+                      (let [^:mutable j i]
+                        (while (< j typeEnd)
+                          (when (== (aget filter j) \:)
+                            (when isMatchingRule
+                              (throw
+                                (InvalidSearchFilterException. "invalid attribute description")))
+                            (when (and isNumericOid
+                                       (== (aget filter (unchecked-subtract-int j 1)) \.))
+                              (throw
+                                (InvalidSearchFilterException. "invalid attribute description")))
+                            (set! isMatchingRule true)
+                            (break))
+                          (cond
+                            isNumericOid
+                              (when (or (and (== (aget filter j) \.)
+                                             (== (aget filter (unchecked-subtract-int j 1)) \.))
+                                        (and
+                                          (not (== (aget filter j) \.))
+                                          (not
+                                            (and (>= (aget filter j) \0) (<= (aget filter j) \9)))))
+                                (throw (InvalidSearchFilterException.
+                                         "invalid attribute description")))
+                            (and (and (and (and (not (== (aget filter j) \-))
+                                                (not (== (aget filter j) \_)))
+                                           (not (and
+                                                  (>= (aget filter j) \0)
+                                                  (<= (aget filter j) \9))))
+                                      (not (and (>= (aget filter j) \A) (<= (aget filter j) \Z))))
+                                 (not (and (>= (aget filter j) \a) (<= (aget filter j) \z))))
+                              (throw
+                                (InvalidSearchFilterException. "invalid attribute description")))
+                          (set! j (unchecked-inc-int j))
+                          (set! i (unchecked-inc-int i)))))
+                  :else (throw (InvalidSearchFilterException. "invalid attribute description")))
+                (set! i (unchecked-inc-int i)))))
+          (when (or (or (== (aget filter (unchecked-subtract-int typeEnd 1)) \.)
+                        (== (aget filter (unchecked-subtract-int typeEnd 1)) \;))
+                    (== (aget filter (unchecked-subtract-int typeEnd 1)) \:))
+            (throw (InvalidSearchFilterException. "invalid attribute description")))
+          (when (== typeEnd eq)
+            (cond
+              (== (Filter/findUnescaped filter \* valueStart valueEnd) -1)
+                (set! ftype LDAP_FILTER_EQUALITY)
+              (and (== (aget filter valueStart) \*)
+                   (== valueStart (unchecked-subtract-int valueEnd 1)))
+                (set! ftype LDAP_FILTER_PRESENT)
+              :else
+                (do
+                  (Filter/encodeSubstringFilter ber filter typeStart typeEnd valueStart valueEnd)
+                  (return))))
+          (cond
+            (== ftype LDAP_FILTER_PRESENT)
+              (.encodeOctetString ber
+                                  filter
+                                  ftype
+                                  typeStart
+                                  (unchecked-subtract-int typeEnd typeStart))
+            (== ftype LDAP_FILTER_EXT)
+              (Filter/encodeExtensibleMatch ber filter typeStart typeEnd valueStart valueEnd)
+            :else
+              (do
+                (.beginSeq ber ftype)
+                (.encodeOctetString ber
+                                    filter
+                                    Ber/ASN_OCTET_STR
+                                    typeStart
+                                    (unchecked-subtract-int typeEnd typeStart))
+                (.encodeOctetString ber
+                                    (Filter/unescapeFilterValue filter valueStart valueEnd)
+                                    Ber/ASN_OCTET_STR)
+                (.endSeq ber)))
+          (when dbg (set! dbgIndent (unchecked-dec-int dbgIndent)))))))
+
+  (method ^:private ^:static encodeSubstringFilter :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                                ^byte/1 filter
+                                                                                                ^int typeStart
+                                                                                                ^int typeEnd
+                                                                                                ^int valueStart
+                                                                                                ^int valueEnd]
+    (when dbg
+      (Filter/dprint "encSubstringFilter: type " filter typeStart typeEnd)
+      (Filter/dprint ", val : " filter valueStart valueEnd)
+      (set! dbgIndent (unchecked-inc-int dbgIndent)))
+    (.beginSeq ber LDAP_FILTER_SUBSTRINGS)
+    (.encodeOctetString ber
+                        filter
+                        Ber/ASN_OCTET_STR
+                        typeStart
+                        (unchecked-subtract-int typeEnd typeStart))
+    (.beginSeq ber LdapClient/LBER_SEQUENCE)
+    (let [^:mutable ^int index 0
+          ^:mutable previndex valueStart]
+      (while (not (== (set! index (Filter/findUnescaped filter \* previndex valueEnd)) -1))
+        (if (== previndex valueStart)
+            (when (< previndex index)
+              (when dbg (.println System/err (java-str "initial: " previndex "," index)))
+              (.encodeOctetString ber
+                                  (Filter/unescapeFilterValue filter previndex index)
+                                  LDAP_SUBSTRING_INITIAL))
+            (when (< previndex index)
+              (when dbg (.println System/err (java-str "any: " previndex "," index)))
+              (.encodeOctetString ber
+                                  (Filter/unescapeFilterValue filter previndex index)
+                                  LDAP_SUBSTRING_ANY)))
+        (set! previndex (unchecked-add-int index 1)))
+      (when (< previndex valueEnd)
+        (when dbg (.println System/err (java-str "final: " previndex "," valueEnd)))
+        (.encodeOctetString ber
+                            (Filter/unescapeFilterValue filter previndex valueEnd)
+                            LDAP_SUBSTRING_FINAL))
+      (.endSeq ber)
+      (.endSeq ber)
+      (when dbg (set! dbgIndent (unchecked-dec-int dbgIndent)))))
+
+  (method ^:private ^:static encodeComplexFilter :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                              ^byte/1 filter
+                                                                                              ^int filterType
+                                                                                              ^int/1 filtOffset
+                                                                                              ^int filtEnd]
+    (when dbg
+      (Filter/dprint "encComplexFilter: " filter (aget filtOffset 0) filtEnd)
+      (Filter/dprint (java-str ", type: " (Integer/toString filterType 16)))
+      (set! dbgIndent (unchecked-inc-int dbgIndent)))
+    (aset filtOffset 0 (unchecked-inc-int (aget filtOffset 0)))
+    (.beginSeq ber filterType)
+    (let [parens (Filter/findRightParen filter filtOffset filtEnd)]
+      (Filter/encodeFilterList ber filter filterType (aget parens 0) (aget parens 1))
+      (.endSeq ber)
+      (when dbg (set! dbgIndent (unchecked-dec-int dbgIndent)))))
+
+  (method ^:private ^:static findRightParen :throws [IOException NamingException] ^int/1 [^byte/1 filter
+                                                                                          ^int/1 filtOffset
+                                                                                          ^int end]
+    (let [^:mutable ^int balance 1
+          ^:mutable escape false
+          ^:mutable nextOffset (aget filtOffset 0)]
+      (while (and (< nextOffset end) (> balance 0))
+        (when-not escape
+          (cond
+            (== (aget filter nextOffset) \() (set! balance (unchecked-inc-int balance))
+            (== (aget filter nextOffset) \)) (set! balance (unchecked-dec-int balance))))
+        (if (and (== (aget filter nextOffset) \\) (not escape))
+            (set! escape true)
+            (set! escape false))
+        (when (> balance 0) (set! nextOffset (unchecked-inc-int nextOffset))))
+      (when-not (== balance 0) (throw (InvalidSearchFilterException. "Unbalanced parenthesis")))
+      (let [tmp (new int/1 [(aget filtOffset 0) nextOffset])]
+        (aset filtOffset 0 (unchecked-add-int nextOffset 1))
+        tmp)))
+
+  (method ^:private ^:static encodeFilterList :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                           ^byte/1 filter
+                                                                                           ^int filterType
+                                                                                           ^int start
+                                                                                           ^int end]
+    (when dbg
+      (Filter/dprint "encFilterList: " filter start end)
+      (set! dbgIndent (unchecked-inc-int dbgIndent)))
+    (let [filtOffset (new int/1 1)
+          ^:mutable ^int listNumber 0]
+      (aset filtOffset 0 start)
+      (while (< (aget filtOffset 0) end)
+        (when-not (Character/isSpaceChar (unchecked-char (aget filter (aget filtOffset 0))))
+          (when (and (== filterType LDAP_FILTER_NOT) (> listNumber 0))
+            (throw (InvalidSearchFilterException.
+                     "Filter (!) cannot be followed by more than one filters")))
+          (when-not (== (aget filter (aget filtOffset 0)) \()
+            (let [parens (Filter/findRightParen filter filtOffset end)
+                  len (unchecked-subtract-int (aget parens 1) (aget parens 0))
+                  newfilter (new byte/1 (unchecked-add-int len 2))]
+              (System/arraycopy filter (aget parens 0) newfilter 1 len)
+              (aset newfilter 0 (unchecked-byte \())
+              (aset newfilter (unchecked-add-int len 1) (unchecked-byte \)))
+              (Filter/encodeFilter ber newfilter 0 (alength newfilter))
+              (set! listNumber (unchecked-inc-int listNumber)))))
+        (aset filtOffset 0 (unchecked-inc-int (aget filtOffset 0))))
+      (when dbg (set! dbgIndent (unchecked-dec-int dbgIndent)))))
+
+  (method ^:private ^:static encodeExtensibleMatch :throws [IOException NamingException] ^void [^BerEncoder ber
+                                                                                                ^byte/1 filter
+                                                                                                ^int matchStart
+                                                                                                ^int matchEnd
+                                                                                                ^int valueStart
+                                                                                                ^int valueEnd]
+    (let [^:mutable matchDN false
+          ^:mutable ^int colon 0
+          ^:mutable ^int colon2 0
+          ^:mutable ^int i 0]
+      (.beginSeq ber LDAP_FILTER_EXT)
+      (if (>= (set! colon (Filter/indexOf filter \: matchStart matchEnd)) 0)
+          (do
+            (when (>= (set! i (Filter/indexOf filter ":dn" colon matchEnd)) 0) (set! matchDN true))
+            (when (or (>= (set! colon2
+                                (Filter/indexOf filter \: (unchecked-add-int colon 1) matchEnd))
+                          0)
+                      (== i -1))
+              (cond
+                (== i colon)
+                  (.encodeOctetString
+                    ber
+                    filter
+                    LDAP_FILTER_EXT_RULE
+                    (unchecked-add-int colon2 1)
+                    (unchecked-subtract-int matchEnd (unchecked-add-int colon2 1)))
+                (and (== i colon2) (>= i 0))
+                  (.encodeOctetString ber
+                                      filter
+                                      LDAP_FILTER_EXT_RULE
+                                      (unchecked-add-int colon 1)
+                                      (unchecked-subtract-int colon2 (unchecked-add-int colon 1)))
+                :else
+                  (.encodeOctetString ber
+                                      filter
+                                      LDAP_FILTER_EXT_RULE
+                                      (unchecked-add-int colon 1)
+                                      (unchecked-subtract-int matchEnd (unchecked-add-int colon 1)))))
+            (when (> colon matchStart)
+              (.encodeOctetString ber
+                                  filter
+                                  LDAP_FILTER_EXT_TYPE
+                                  matchStart
+                                  (unchecked-subtract-int colon matchStart))))
+          (.encodeOctetString ber
+                              filter
+                              LDAP_FILTER_EXT_TYPE
+                              matchStart
+                              (unchecked-subtract-int matchEnd matchStart)))
+      (.encodeOctetString ber
+                          (Filter/unescapeFilterValue filter valueStart valueEnd)
+                          LDAP_FILTER_EXT_VAL)
+      (.encodeBoolean ber matchDN LDAP_FILTER_EXT_DN)
+      (.endSeq ber)))
+
+  (field ^:private ^:static ^:final ^boolean dbg false)
+
+  (field ^:private ^:static ^int dbgIndent 0)
+
+  (method ^:private ^:static dprint ^void [^String msg]
+    (Filter/dprint msg (new byte/1 0) 0 0))
+
+  (method ^:private ^:static dprint ^void [^String msg ^byte/1 str]
+    (Filter/dprint msg str 0 (alength str)))
+
+  (method ^:private ^:static dprint ^void [^String msg ^byte/1 str ^int start ^int end]
+    (let [^:mutable dstr "  "
+          ^:mutable i dbgIndent]
+      (while (> (let [old-1 i] (set! i (unchecked-dec-int i)) old-1) 0)
+        (set! dstr (java-str dstr "  ")))
+      (set! dstr (java-str dstr msg))
+      (.print System/err dstr)
+      (loop [^int j start]
+        (when (< j end)
+          (.print System/err (unchecked-char (aget str j)))
+          (recur (unchecked-inc-int j))))
+      (.println System/err)))
+
+  (field ^:static ^:final ^int LDAP_FILTER_AND 0xa0)
+
+  (field ^:static ^:final ^int LDAP_FILTER_OR 0xa1)
+
+  (field ^:static ^:final ^int LDAP_FILTER_NOT 0xa2)
+
+  (field ^:static ^:final ^int LDAP_FILTER_EQUALITY 0xa3)
+
+  (field ^:static ^:final ^int LDAP_FILTER_SUBSTRINGS 0xa4)
+
+  (field ^:static ^:final ^int LDAP_FILTER_GE 0xa5)
+
+  (field ^:static ^:final ^int LDAP_FILTER_LE 0xa6)
+
+  (field ^:static ^:final ^int LDAP_FILTER_PRESENT 0x87)
+
+  (field ^:static ^:final ^int LDAP_FILTER_APPROX 0xa8)
+
+  (field ^:static ^:final ^int LDAP_FILTER_EXT 0xa9)
+
+  (field ^:static ^:final ^int LDAP_FILTER_EXT_RULE 0x81)
+
+  (field ^:static ^:final ^int LDAP_FILTER_EXT_TYPE 0x82)
+
+  (field ^:static ^:final ^int LDAP_FILTER_EXT_VAL 0x83)
+
+  (field ^:static ^:final ^int LDAP_FILTER_EXT_DN 0x84)
+
+  (field ^:static ^:final ^int LDAP_SUBSTRING_INITIAL 0x80)
+
+  (field ^:static ^:final ^int LDAP_SUBSTRING_ANY 0x81)
+
+  (field ^:static ^:final ^int LDAP_SUBSTRING_FINAL 0x82))

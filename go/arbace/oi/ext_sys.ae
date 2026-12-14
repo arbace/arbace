@@ -1,0 +1,1294 @@
+(in-ns 'go.arbace.oi) (go/file "ext_sys.go" :imports [
+
+
+    ^{:line 4} [bytes "bytes"]
+    ^{:line 5} [rand "crypto/rand"]
+    ^{:line 6} [fmt "fmt"]
+    ^{:line 7} [os "os"]
+    ^{:line 8} [exec "os/exec"]
+    ^{:line 9} [runtime "runtime"]
+    ^{:line 10} [syscall "syscall"]
+    ^{:line 11} [time "time"]
+    [sync "sync"]
+    [atomic "sync/atomic"]
+    [weak "weak"]
+    [math "math"]])
+
+
+;; The system interface of OCaml's runtime: sys.c, signals.c, gc_ctrl.c, backtrace.c, weak.c,
+;; finalise.c, memprof.c, domain.c's non-locking parts.
+
+
+^{:go/end 19} (go/func cSafe "cSafe is caml_string_is_c_safe: no NUL byte.\n" ^bool [^Value v] (< (bytes/IndexByte (.-B (AsBytes v)) 0) 0))
+
+
+^{:go/end 27} (go/func checkPath "checkPath is caml_sys_check_path.\n" ^string [^Value v]
+  (when (not (cSafe v))
+    (raiseSysError syscall/ENOENT (GoString v) true))
+
+  (GoString v))
+
+
+
+^{:go/end 37} (go/func sysCall "sysCall runs f outside the interpreter's lock and returns its errno (0 on success).\n" ^syscall/Errno [^{:tag (func [] [error])} f]
+  (let [^error err (zero error)]
+    (Blocking ^{:go/end 32} (fn [] (set! err (f))))
+    (when (== err nil)
+      (return 0))
+
+    (errnoOf err)))
+
+
+
+^{:go/end 50} (go/func fileMode "fileMode is caml_sys_file_mode.\n" [^Value name] :results [uint32 bool]
+  (when (not (cSafe name))
+    (return 0 false))
+
+  (let [^syscall/Stat_t st (zero syscall/Stat_t)
+      ^{:line 45} e (sysCall ^{:go/end 45} (fn ^error [] (syscall/Stat (GoString name) (addr st))))]
+    (when (!= e 0)
+      (return 0 false))
+
+    (return (.-Mode st) true)))
+
+
+^{:go/end 62} (go/func listToSlice ^{:tag (slice Value)} [^Value l]
+  (let [^{:tag (slice Value)} out (zero (slice Value))]
+    (while true
+      (let [(values b ok) (assert (* Block) l)]
+        (when (not ok)
+          (return out))
+
+        (set! out (append out (aget (.-F b) 0)))
+        (set! l (aget (.-F b) 1))))))
+
+
+
+(go/var openFlags (lit (slice int) syscall/O_RDONLY syscall/O_WRONLY (bit-or syscall/O_APPEND syscall/O_WRONLY)
+    ^{:line 65} syscall/O_CREAT syscall/O_TRUNC syscall/O_EXCL 0 0 oNonblock))
+
+(go/var ^{:tag (array 65 (struct ^int act ^Value handler))} signalStates)
+
+
+
+
+
+(go/var ^{:doc "posixSignals are signals.c's posix_signals for Linux.\n"} posixSignals ^{:go/breaks [24]} (lit (slice int) 6 14 8 1 4 2 9 13 3 11 15 10 12 17 18 19 20 21 22 26 27 7
+    29 31 5 23 24 25 29 28))
+
+^{:go/end 81} (go/func convertSignal ^int [^int n]
+  (when (and (< n 0) (>= n (- (len posixSignals))))
+    (return (aget posixSignals (- (- n) 1))))
+
+  ^{:line 80} n)
+
+
+^{:go/end 90} (go/func revConvertSignal ^int [^int n]
+  (range [i s posixSignals]
+    (when (== n s)
+      (return (- (- i) 1))))
+
+
+  ^{:line 89} n)
+
+
+(go/var
+  ^{:line 93} [^bool runtimeWarnings]
+  ^{:line 94} [^bool backtraceActive]
+  ^{:line 95} [^bool parserTraceFlag]
+  ^{:line 97} [gcControl (lit (slice Value) (minorHeapInit) 0 120 0 0 (stackWords) 0 0 44 100 8192)]
+  ^{:line 98} [gcTweaks (lit (slice (struct
+          ^{:line 99 :tag string} name
+          ^{:line 100 :tag int} v ^int init))
+      (lit _ "mark_stack_prune_factor" 32 32) (lit _ "small_heap_limit" 128 128))]
+  ^{:line 102} [^int forcedMajorCount]
+  ;; OC216 (a): the collections a program asks for (Gc.minor, major, full_major, compact) counted as gc_ctrl.c counts them, beside Go's
+  ;; own cycles (NumGC) less those the asked collections ran (gcAbsorbed): a collection of OCaml's is never one of Go's
+  [^int gcMinorAsked] [^int gcMajorAsked] [^int gcCompactions] [^int gcAbsorbed]
+  ;; queue 516 (DECISION 511-2 (a)): the minor collections Gc counts are OCaml's, those of OC218's simulated minor heap (countWords's
+  ;; overflows) and the asked ones, no longer Go's cycles (a Go cycle is not an emptying of OCaml's minor heap); each an EV_MINOR span
+  ;; in Runtime_events' ring, as the C runtime counts and emits its own
+  [^int minorHeapCollections])
+
+
+^{:go/end 109} (go/func memStats ^{:tag (* runtime/MemStats)} []
+  (let [^runtime/MemStats m (zero runtime/MemStats)]
+    (runtime/ReadMemStats (addr m))
+    (addr m)))
+
+
+^{:go/end 120} (go/func gcStat ^Value []
+  (let [m (memStats)
+      ^{:line 113} words ^{:go/end 113} (fn ^int [^uint64 b] (conv int (/ b 8)))]
+    (addr (lit Block :Tag 0 :F (lit (slice Value)
+          ^{:line 115} (conv float64 minorWords) (conv float64 0) (conv float64 majorWords)
+          (+ minorHeapCollections gcMinorAsked) (+ (+ (- (conv int (.-NumGC m)) gcAbsorbed) gcMajorAsked) cMajorCycles)
+          (words (.-HeapSys m)) 1 (words (.-HeapAlloc m)) (conv int (- (.-Mallocs m) (.-Frees m)))
+          (words (.-HeapIdle m)) 0 0 0 gcCompactions (words (.-HeapSys m)) 0 forcedMajorCount 0)))))
+
+(go/method gcAsked "gcAsked is an asked collection (gc_ctrl.c's caml_gc_minor, major, full_major, compaction): Go's collection and the finalisers it fires, Go's cycles it ran absorbed, OCaml's counters advanced as the C runtime's: minors and majors finished cycles, a compaction its own counter, forced the forced major collections (full_major's and compaction's).\n" [^{:tag (* Thread)} th ^int minors ^int majors ^int compactions ^int forced]
+  (let [before (.-NumGC (memStats))]
+    (set! gcMinorAsked + minors)
+    (set! gcMajorAsked + majors)
+    (set! gcCompactions + compactions)
+    (set! forcedMajorCount + forced)
+    (youngClear)
+    (.fullMajor th)
+    (set! gcAbsorbed + (- (conv int (.-NumGC (memStats))) (conv int before)))
+    ;; OC218 (a)'s heap model: an asked collection empties the simulated minor heap (its tracked values promoted or dead), a major one
+    ;; also finds the tracked major values' deaths; Go's collection ran (fullMajor's, when a weak pointer was made: every tracked
+    ;; value with an identity has one); their callbacks run now, or after the callback that asked for the collection
+    (set! minorUsed 0)
+    (set! customMinorExtra 0)
+    (memprofMinorGC th true)
+    (when (> majors 0)
+      (memprofMajorGC th))
+    (when (> (len (.-mpQ th)) 0)
+      (.memprofRun th))))
+
+
+
+^{:go/end 125} (go/func errnoStat [^{:tag (func [(* syscall/Stat_t)] [error])} f] :results [^syscall/Stat_t st ^syscall/Errno e]
+  (set! e (sysCall ^{:go/end 123} (fn ^error [] (f (addr st)))))
+  (return))
+
+
+
+
+^{:go/breaks [[4 140]] :go/end 141} (go/func argv0 ^string []
+  (when [p (CurrentProgram)] (and (!= p nil) (> (len (.-Argv p)) 0))
+    (return (aget (.-Argv p) 0)))
+
+  "")
+
+
+^{:go/end 143} (go/func ephLen ^int [^Value e] (len (.-F (AsBlock e))))
+
+^{:go/end 151} (go/func ephCopy ^Value [^Value v]
+  (type-switch [x v]
+    (case [(* Block) (* FloatArray) (* Bytes)]
+      (return (Dup x))))
+
+  ^{:line 150} v)
+
+
+(go/var ^Value ephNone (addr (lit Block :Tag TagAbstract)))
+
+;; OC216 (a), the user 2026-11-10 (OC68 (b)'s weak part; OC11 (a), OC64, OC68 reversed for them): a weak array's or an ephemeron's key
+;; is held by a weak pointer of Go's (package weak): a block with fields, a string, a float array, a closure or a custom block is
+;; emptied by the collection that finds it unreachable, as OCaml's collector empties it; an immediate, a boxed float or integer (Go
+;; values without an identity) and an atom stay, as OCaml's static data does. An ephemeron's data stays strong while its keys live;
+;; the collections the program asks for (gcAsked) clear the data of an ephemeron whose key died (weak.c's ephe_clean), so that the
+;; data is collected in turn. Since 2026-11-24 (ocaml-eval: weak-ephe-final/ephetest's test6) the asked collections have a second
+;; phase (ephKeyed) in which an ephemeron's block keys hold its data instead (a box in each key's links, ephLinks, a slot of the key's
+;; fields' array past its length, so the block's size and fields stay OCaml's): a key reachable only from its own ephemeron's data
+;; dies then, as OCaml's ephemerons collect it. Between asked collections the data stays the ephemeron's (Go's own cycles keep a
+;; key its data reaches).
+(go/type weakRef "weakRef is a weak key: get gives the value, or nil once it is collected; dead is set by the value's cleanup (and
+by a get or an asked collection that finds it collected). A check reads dead alone: a get makes the value strong for a moment, and
+one made while Go's collector marks keeps the value for that cycle, so a loop of checks would keep it alive for ever.
+" (struct ^{:tag (func [] [Value])} get ^{:tag atomic/Bool} dead))
+
+(go/var ^{:tag (slice (weak/Pointer Block))} ephRegistry)
+(go/var ^{:tag sync/Mutex} ephMu)
+(go/var ^bool weakUsed)
+
+(go/func weakFinish "weakFinish notes that a weak key was made (the asked collections then run Go's).\n" ^Value [^{:tag (* weakRef)} r]
+  (set! weakUsed true)
+  r)
+
+(go/func weakDead [^{:tag (* weakRef)} r] (.Store (.-dead r) true))
+
+(go/func weakOf "weakOf is the slot of a weak key v: a weakRef for a value with an identity, else v itself.\n" ^Value [^Value v]
+  (type-switch [x v]
+    (case [(* Block)]
+      (when (> (len (.-F x)) 0)
+        (let [p (^{:inst [Block]} weak/Make x)
+              r (addr (lit weakRef :get (fn ^Value [] (when [y (.Value p)] (!= y nil) (return y)) nil)))]
+          (^{:inst [Block (* weakRef)]} runtime/AddCleanup x weakDead r)
+          (return (weakFinish r)))))
+    (case [(* Bytes)]
+      (let [p (^{:inst [Bytes]} weak/Make x)
+            r (addr (lit weakRef :get (fn ^Value [] (when [y (.Value p)] (!= y nil) (return y)) nil)))]
+        (^{:inst [Bytes (* weakRef)]} runtime/AddCleanup x weakDead r)
+        (return (weakFinish r))))
+    (case [(* FloatArray)]
+      (let [p (^{:inst [FloatArray]} weak/Make x)
+            r (addr (lit weakRef :get (fn ^Value [] (when [y (.Value p)] (!= y nil) (return y)) nil)))]
+        (^{:inst [FloatArray (* weakRef)]} runtime/AddCleanup x weakDead r)
+        (return (weakFinish r))))
+    (case [(* Closure)]
+      (let [p (^{:inst [Closure]} weak/Make x)
+            r (addr (lit weakRef :get (fn ^Value [] (when [y (.Value p)] (!= y nil) (return y)) nil)))]
+        (^{:inst [Closure (* weakRef)]} runtime/AddCleanup x weakDead r)
+        (return (weakFinish r))))
+    (case [(* Custom)]
+      (let [p (^{:inst [Custom]} weak/Make x)
+            r (addr (lit weakRef :get (fn ^Value [] (when [y (.Value p)] (!= y nil) (return y)) nil)))]
+        (^{:inst [Custom (* weakRef)]} runtime/AddCleanup x weakDead r)
+        (return (weakFinish r)))))
+  v)
+
+(go/func weakLive "weakLive reports whether a slot holds a value: not a collected weak key (its dead flag alone, see weakRef), not ephNone.\n" ^bool [^Value v]
+  (when [(values r ok) (assert (* weakRef) v)] ok
+    (return (not (.Load (.-dead r)))))
+  (!= v ephNone))
+
+(go/func ephSlot "ephSlot is a slot's value: a weak key's target or a data held by the keys, or ephNone once it is collected.\n" ^Value [^Value v]
+  (when [(values x ok) (assert (* ephData) v)] ok
+    (when [b (.Value (.-w x))] (!= b nil)
+      (return (.-d b)))
+    (return ephNone))
+  (when [(values r ok) (assert (* weakRef) v)] ok
+    (when (.Load (.-dead r))
+      (return ephNone))
+    (when [y ((.-get r))] (!= y nil)
+      (return y))
+    (weakDead r)
+    (return ephNone))
+  v)
+
+(go/func ephClean "ephClean is weak.c's ephe_clean: the keys collected are unset, and the data with them when one was; it reports whether\nit dropped a data.\n" ^bool [^{:tag (* Block)} b]
+  ;; no data (a weak array, an ephemeron without one): nothing to drop, and a collected key reads as unset already (ephSlot,
+  ;; weakLive), so no scan of the keys (weak-ephe-final/weak_array_par: a Weak.get scanned the table's 10,000 keys)
+  (when (== (aget (.-F b) 1) ephNone)
+    (return false))
+  (let [dead false]
+    (for [i 2] (< i (len (.-F b))) (inc! i)
+      (when [(values r ok) (assert (* weakRef) (aget (.-F b) i))] ok
+        (when (.Load (.-dead r))
+          (aset (.-F b) i ephNone)
+          (set! dead true))))
+    (when (and dead (!= (ephSlot (aget (.-F b) 1)) ephNone))
+      (aset (.-F b) 1 ephNone)
+      (return true))
+    false))
+
+(go/type ephBox "ephBox is an ephemeron's data held by its block keys (each key's ephLinks): keys the keys that hold it.\n"
+  (struct ^Value d ^{:tag (slice (weak/Pointer Block))} keys))
+
+(go/type ephLinks "ephLinks is the boxes of the ephemerons a block is a key of, kept in the slot past the end of its fields.\n"
+  (struct ^{:tag (slice (* ephBox))} boxes))
+
+(go/type ephData "ephData is an ephemeron's data slot while an asked collection's second phase lets its block keys hold the data (ephKeyed):\na weak pointer to the box.\n"
+  (struct ^{:tag (weak/Pointer ephBox)} w))
+
+(go/func keyLinks "keyLinks is the links of the block k: those in the slot past its fields, else nil, or new ones when mk, its fields moved\nto an array of one more slot.\n" ^{:tag (* ephLinks)} [^{:tag (* Block)} k ^bool mk]
+  (let [n (len (.-F k))]
+    (when (== (cap (.-F k)) (+ n 1))
+      (when [(values l ok) (assert (* ephLinks) (aget (subslice (.-F k) _ (+ n 1)) n))] ok
+        (return l)))
+    (when (not mk)
+      (return nil))
+    (let [l (addr (lit ephLinks))
+          f (make (slice Value) (+ n 1))]
+      (copy f (.-F k))
+      (aset f n l)
+      (set! (.-F k) (subslice f _ n))
+      l)))
+
+(go/type ephMoved "ephMoved is an ephemeron whose data the keys hold for a second phase: the ephemeron and the box, weakly.\n"
+  (struct ^{:tag (weak/Pointer Block)} e ^{:tag (weak/Pointer ephBox)} box))
+
+(go/func ephKeyed "ephKeyed is an asked collection's second phase (2026-11-24, ocaml-eval): Go's collection with each live ephemeron's data
+held by its block keys alone (a box in each key's links, the ephemeron only a weak pointer to it), so that a key reachable only
+from its own ephemeron's data (weak-ephe-final/ephetest's test6) is unreachable; then the data back in the ephemerons that live,
+gone with a key that died. The first phase (Go's collection with the data in the ephemeron) collects an ephemeron reachable only
+from its own data (test7); together, OCaml's ephemerons: the data lives while the ephemeron and its keys do. An ephemeron with no
+block key (a string's, a closure's) keeps its data in both phases. It reports whether a data was dropped. Under ephMu.\n" ^bool []
+  (let [^{:tag (slice ephMoved)} moved nil]
+    (range [_ p ephRegistry]
+      (when [e (.Value p)] (!= e nil)
+        (when [d (aget (.-F e) 1)] (!= d ephNone)
+          (let [^{:tag (slice (* Block))} keys nil]
+            (for [i 2] (< i (len (.-F e))) (inc! i)
+              (when [(values r ok) (assert (* weakRef) (aget (.-F e) i))] (and ok (not (.Load (.-dead r))))
+                (when [(values k ok2) (assert (* Block) ((.-get r)))] ok2
+                  (set! keys (append keys k)))))
+            (when (> (len keys) 0)
+              (let [b (addr (lit ephBox :d d))]
+                (range [_ k keys]
+                  (let [l (keyLinks k true)]
+                    (set! (.-boxes l) (append (.-boxes l) b))
+                    (set! (.-keys b) (append (.-keys b) (^{:inst [Block]} weak/Make k)))))
+                (let [w (^{:inst [ephBox]} weak/Make b)]
+                  (aset (.-F e) 1 (addr (lit ephData :w w)))
+                  (set! moved (append moved (lit ephMoved :e p :box w))))))))))
+    (when (== (len moved) 0)
+      (return false))
+    (runtime/GC)
+    (let [dropped false]
+      (range [_ m moved]
+        (let [b (.Value (.-box m))]
+          (when [e (.Value (.-e m))] (!= e nil)
+            (if (== b nil)
+              (do (aset (.-F e) 1 ephNone)
+                  (set! dropped true))
+              (aset (.-F e) 1 (.-d b))))
+          (when (!= b nil)
+            (range [_ kp (.-keys b)]
+              (when [k (.Value kp)] (!= k nil)
+                (when [l (keyLinks k false)] (!= l nil)
+                  (clear (.-boxes l))
+                  (set! (.-boxes l) (subslice (.-boxes l) _ 0))))))))
+      dropped)))
+
+(go/func ephRegister "ephRegister keeps a weak pointer to a weak array or an ephemeron, which the asked collections clean.\n" [^{:tag (* Block)} b]
+  (.Lock ephMu)
+  (set! ephRegistry (append ephRegistry (^{:inst [Block]} weak/Make b)))
+  (.Unlock ephMu))
+
+(go/func weakCollect "weakCollect is the asked collections' part for the weak keys: Go's collection, then the live ephemerons cleaned (the\ncollected ones forgotten), so that the data of a dead key is unreachable for the collections that follow, then the second phase\n(ephKeyed); again while a cleaning dropped a data (queue 438: a data that is another ephemeron's key dies in the same collection, as\nOCaml's ephemeron marking reaches its fixpoint).\n" []
+  (when (not weakUsed)
+    (return))
+  (for [round 0] (< round 32) (inc! round)
+    (runtime/GC)
+    (.Lock ephMu)
+    ;; each live weak array's and ephemeron's keys: their flags read from their targets after the collection (no marking runs: a get
+    ;; keeps nothing alive), then the ephemeron cleaned; the collected arrays forgotten
+    (let [live (subslice ephRegistry 0 0) dropped false]
+      (range [_ p ephRegistry]
+        (when [b (.Value p)] (!= b nil)
+          (for [i 2] (< i (len (.-F b))) (inc! i)
+            (when [(values r ok) (assert (* weakRef) (aget (.-F b) i))] (and ok (not (.Load (.-dead r))))
+              (when (== ((.-get r)) nil)
+                (weakDead r))))
+          (when (ephClean b)
+            (set! dropped true))
+          (set! live (append live p))))
+      (set! ephRegistry live)
+      ;; the second phase: the data held by the keys
+      (when (ephKeyed)
+        (set! dropped true))
+      (.Unlock ephMu)
+      (when (not dropped)
+        (return)))))
+
+^{:go/end 164} (go/func ephGet ^Value [^Value e ^int off ^bool cp]
+  (ephClean (AsBlock e))
+  (let [v (ephSlot (aget (.-F (AsBlock e)) off))]
+    (when (== v ephNone)
+      (return None))
+
+    (when cp
+      (set! v (ephCopy v)))
+
+    (Some v)))
+
+
+^{:go/end 172} (go/func ephKeyOffset ^int [^Value e ^Value n ^string msg]
+  (let [off (+ (AsInt n) 2)]
+    (when (or (< off 2) (>= off (ephLen e)))
+      (InvalidArg msg))
+
+    ^{:line 171} off))
+
+
+^{:go/end 185} (go/func ephCreate ^Value [^int n]
+  (let [size (+ n 2)]
+    (when (or (< size 2) (> n (>> MaxInt 8)))
+      (InvalidArg "Weak.create"))
+
+    (let [f (make (slice Value) size)]
+      (range [i f]
+        (aset f i ephNone))
+
+      (aset f 0 0)
+      (addr (lit Block :Tag TagAbstract :F f)))))
+
+
+^{:go/end 194} (go/func ephBlit ^Value [^Value es ^Value ofs ^Value ed ^Value ofd ^Value n]
+  (let [(values os_ od l) (values (+ (AsInt ofs) 2) (+ (AsInt ofd) 2) (AsInt n))]
+    (when (or (< os_ 2) (< l 0) (> (+ os_ l) (ephLen es)) (< od 2) (> (+ od l) (ephLen ed)))
+      (InvalidArg "Weak.blit"))
+
+    (copy (subslice (.-F (AsBlock ed)) od (+ od l)) (subslice (.-F (AsBlock es)) os_ (+ os_ l)))
+    ^{:line 193} Unit))
+
+
+^{:go/end 631} (go/func init []
+  (let [r RegisterExt]
+    ;; sys.c
+    (r "caml_sys_exit" ^{:go/end 199} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (panic (addr (lit ExitSignal :Code (AsInt (aget a 0)))))))
+    (r "caml_sys_open" ^{:go/end 212} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+        (let [path (checkPath (aget a 0))
+            ^{:line 202} flags syscall/O_CLOEXEC]
+          (range [_ f (listToSlice (aget a 1))]
+            (set! flags bit-or (aget openFlags (AsInt f))))
+
+          (let [^int fd (zero int)
+              ^{:line 207} e (sysCall ^{:go/end 207} (fn [] :results [^error err] (set! (values fd err) (syscall/Open path flags (conv uint32 (AsInt (aget a 2))))) (return)))]
+            (when (!= e 0)
+              (raiseSysError e path true))
+
+            ^{:line 211} fd))))
+
+    (r "caml_sys_close" ^{:go/end 218} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+        (when [e (sysCall ^{:go/end 214} (fn ^error [] (syscall/Close (AsInt (aget a 0)))))] (!= e 0)
+          (raiseSysError e "" false))
+
+        ^{:line 217} Unit))
+
+    (r "caml_sys_file_exists" ^{:go/end 219} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (let [(values _ ok) (fileMode (aget a 0))] (Bool ok))))
+    (let [modeTest ^{:go/end 232} (fn ^Ext [^uint32 kind]
+          ^{:go/end 231} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+            (let [(values m ok) (fileMode (aget a 0))]
+              (when (not ok)
+                (let [e syscall/ENOENT]
+                  (when (cSafe (aget a 0))
+                    (set! (values _ e) (errnoStat ^{:go/end 226} (fn ^error [^{:tag (* syscall/Stat_t)} st] (syscall/Stat (GoString (aget a 0)) st)))))
+
+                  (raiseSysError e (GoString (aget a 0)) true)))
+
+              (Bool (== (bit-and m syscall/S_IFMT) kind)))))]
+
+
+      (r "caml_sys_is_directory" (modeTest syscall/S_IFDIR))
+      (r "caml_sys_is_regular_file" (modeTest syscall/S_IFREG))
+      (r "caml_sys_remove" ^{:go/end 241} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+          (let [p (checkPath (aget a 0))]
+            (when [e (sysCall ^{:go/end 237} (fn ^error [] (syscall/Unlink p)))] (!= e 0)
+              (raiseSysError e p true))
+
+            ^{:line 240} Unit)))
+
+      (r "caml_sys_rename" ^{:go/end 248} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+          (let [(values o n) (values (checkPath (aget a 0)) (checkPath (aget a 1)))]
+            (when [e (sysCall ^{:go/end 244} (fn ^error [] (syscall/Rename o n)))] (!= e 0)
+              (raiseSysError e "" false))
+
+            ^{:line 247} Unit)))
+
+      (r "caml_sys_chdir" ^{:go/end 255} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+          (let [p (checkPath (aget a 0))]
+            (when [e (sysCall ^{:go/end 251} (fn ^error [] (syscall/Chdir p)))] (!= e 0)
+              (raiseSysError e p true))
+
+            ^{:line 254} Unit)))
+
+      (r "caml_sys_mkdir" ^{:go/end 262} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+          (let [p (checkPath (aget a 0))]
+            (when [e (sysCall ^{:go/end 258} (fn ^error [] (syscall/Mkdir p (conv uint32 (AsInt (aget a 1))))))] (!= e 0)
+              (raiseSysError e p true))
+
+            ^{:line 261} Unit)))
+
+      (r "caml_sys_rmdir" ^{:go/end 269} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+          (let [p (checkPath (aget a 0))]
+            (when [e (sysCall ^{:go/end 265} (fn ^error [] (syscall/Rmdir p)))] (!= e 0)
+              (raiseSysError e p true))
+
+            ^{:line 268} Unit)))
+
+      (r "caml_sys_getcwd" ^{:go/end 276} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+          (let [(values d err) (syscall/Getwd)]
+            (when (!= err nil)
+              (raiseSysError (errnoOf err) "" false))
+
+            (Str d))))
+
+      (let [getenv ^{:go/end 282} (fn [^Value v] :results [string bool]
+            (when (not (cSafe v))
+              (return "" false))
+
+            (os/LookupEnv (GoString v)))]
+
+        (r "caml_sys_getenv" ^{:go/end 289} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+            (let [(values s ok) (getenv (aget a 0))]
+              (when (not ok)
+                (RaiseNotFound))
+
+              (Str s))))
+
+        (r "caml_sys_unsafe_getenv" (aget Externals "caml_sys_getenv"))
+        (r "caml_sys_getenv_opt" ^{:go/end 297} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+            (let [(values s ok) (getenv (aget a 0))]
+              (when (not ok)
+                (return None))
+
+              (Some (Str s)))))
+
+        (let [mainArgv ^{:go/end 306} (fn ^Value []
+              (let [^{:tag (slice Value)} args (zero (slice Value))]
+                (when [p (CurrentProgram)] (!= p nil)
+                  (range [_ s (.-Argv p)]
+                    (set! args (append args (Str s)))))
+
+
+                (addr (lit Block :Tag 0 :F args))))]
+
+          (r "caml_sys_argv" ^{:go/end 307} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (mainArgv)))
+          (r "caml_sys_get_argv" ^{:go/end 310} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (addr (lit Block :Tag 0 :F (lit (slice Value) (Str (argv0)) (mainArgv))))))
+          ;; caml_sys_modify_argv (sys.c): Sys.argv replaced, the toplevel's override_sys_argv for a script's arguments (queue 529)
+          (r "caml_sys_modify_argv" (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (when [p (CurrentProgram)] (!= p nil)
+                (let [^{:tag (slice string)} ss (zero (slice string))]
+                  (when [(values b ok) (assert (* Block) (aget a 0))] ok
+                    (range [_ v (.-F b)]
+                      (set! ss (append ss (GoString v)))))
+                  (set! (.-Argv p) ss)))
+              Unit))
+
+          (r "caml_sys_executable_name" ^{:go/end 311} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Str (argv0))))
+          (r "caml_sys_proc_self_exe" ^{:go/end 317} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (when (== (argv0) "")
+                (return None))
+
+              (Some (Str (argv0)))))
+
+          (r "caml_sys_system_command" ^{:go/end 341} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (when (not (cSafe (aget a 0)))
+                (raiseSysError syscall/EINVAL (GoString (aget a 0)) true))
+
+              (let [code 255
+                  ^{:line 323 :tag error} err (zero error)]
+                (Blocking ^{:go/end 336} (fn []
+                    (let [cmd (exec/Command "/bin/sh" "-c" (GoString (aget a 0)))]
+                      (set! (values (.-Stdin cmd) (.-Stdout cmd) (.-Stderr cmd)) (values os/Stdin os/Stdout os/Stderr))
+                      (set! err (.Run cmd))
+                      (if (== err nil)
+                        (set! code 0)
+                        (when [(values ee ok) (assert (* exec/ExitError) err)] ok
+                          (when [c ^{:go/via [ProcessState]} (.ExitCode ee)] (>= c 0)
+                            (set! code c))
+
+                          (set! err nil))))))
+
+
+                (when (!= err nil)
+                  (raiseSysError (errnoOf err) (GoString (aget a 0)) true))
+
+                ^{:line 340} code)))
+
+          (r "caml_sys_time" ^{:go/end 342} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (rusageSeconds rusageSelf)))
+          (r "caml_sys_time_include_children" ^{:go/end 349} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [t (rusageSeconds rusageSelf)]
+                (when (Truth (aget a 0))
+                  (set! t + (rusageSeconds rusageChildren)))
+
+                ^{:line 348} t)))
+
+          (r "caml_sys_random_seed" ^{:go/end 363} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [^{:tag (array 12 byte)} buf (zero (array 12 byte))
+                  (values n _) (rand/Read (subslice buf))
+                  ^{:line 353 :tag (slice Value)} f (zero (slice Value))]
+                (if (== n (len buf))
+                  (for [i (- n 1)] (>= i 0) (dec! i)
+                    (set! f (append f (conv int (aget buf i)))))
+
+
+                  (let [now (time/Now)]
+                    (set! f (lit (slice Value) (/ (.Nanosecond now) 1000) (conv int (.Unix now)) (os/Getpid) (os/Getppid)))))
+
+                (addr (lit Block :Tag 0 :F f)))))
+
+          (r "caml_sys_get_config" ^{:go/end 364} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Tuple (Str "Unix") 64 0)))
+          (r "caml_sys_read_directory" ^{:go/end 385} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [p (checkPath (aget a 0))
+                  ^{:line 367 :tag (slice string)} names (zero (slice string))
+                  ^{:line 368} e (sysCall ^{:go/end 376} (fn ^error []
+                      (let [(values f err) (os/Open p)]
+                        (when (!= err nil)
+                          (return err))
+
+                        (defer (.Close f))
+                        (set! (values names err) (.Readdirnames f -1))
+                        ^{:line 375} err)))]
+
+                (when (!= e 0)
+                  (raiseSysError e p true))
+
+                (let [f (make (slice Value) (len names))]
+                  (range [i n names]
+                    (aset f i (Str n)))
+
+                  (addr (lit Block :Tag 0 :F f))))))
+
+          (r "caml_sys_isatty" ^{:go/end 390} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (Bool (isatty (.-fd (ChannelOf (aget a 0)))))))
+
+          (r "caml_xdg_defaults" ^{:go/end 391} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 0))
+          (r "caml_sys_temp_dir_name" ^{:go/end 392} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Str "")))
+          (r "caml_sys_io_buffer_size" ^{:go/end 393} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] IOBufferSize))
+          (r "caml_sys_const_big_endian" ^{:go/end 394} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 0))
+          (r "caml_sys_const_word_size" ^{:go/end 395} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 64))
+          (r "caml_sys_const_int_size" ^{:go/end 396} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 63))
+          (r "caml_sys_const_max_wosize" ^{:go/end 397} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (- (<< 1 54) 1)))
+          (r "caml_sys_const_ostype_unix" ^{:go/end 398} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 1))
+          (r "caml_sys_const_ostype_win32" ^{:go/end 399} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 0))
+          (r "caml_sys_const_ostype_cygwin" ^{:go/end 400} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 0))
+          (r "caml_sys_const_backend_type" ^{:go/end 401} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] BackendType))
+          ;; sys.c's caml_sys_get_stdlib_dirs (compiler-libs' Config): an absolute default is itself, with no relative root
+          ;; compiler-libs' Compression: no zstd (the Compression flag of Marshal is ignored, as a runtime built without zstd does)
+          (r "caml_zstd_initialize" (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Bool false)))
+          (r "caml_sys_get_stdlib_dirs" (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Tuple (aget a 0) None)))
+
+          ;; signals.c: handlers are recorded, and the signals caught and delivered at the safe points (ext_signal.go)
+          (r "caml_sys_convert_signal_number" ^{:go/end 404} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (convertSignal (AsInt (aget a 0)))))
+          (r "caml_sys_rev_convert_signal_number" ^{:go/end 405} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (revConvertSignal (AsInt (aget a 0)))))
+          (r "caml_install_signal_handler" ^{:go/end 434} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [sig (convertSignal (AsInt (aget a 0)))]
+                (when (or (<= sig 0) (>= sig (len signalStates)))
+                  (InvalidArg "Sys.signal: unavailable signal"))
+
+                (when (or (== sig (conv int syscall/SIGKILL)) (== sig sigStop))
+                  (raiseSysError syscall/EINVAL "" false))
+
+                (let [act 2]
+                  (switch (aget a 1)
+                    (case [(conv Value 0)]
+                      (set! act 0))
+                    (case [(conv Value 1)]
+                      (set! act 1)))
+
+                  (let [st (addr (aget signalStates sig))
+                      ^{:line 422 :tag Value} res (zero Value)]
+                    (switch (.-act st)
+                      (case [2]
+                        (set! res (addr (lit Block :Tag 0 :F (lit (slice Value) (.-handler st))))))
+                      (default
+                        (set! res (.-act st))))
+
+                    (set! (.-act st) act)
+                    (when [(values b ok) (assert (* Block) (aget a 1))] ok
+                      (set! (.-handler st) (aget (.-F b) 0)))
+                    (sigSetAction sig act)
+
+                    ^{:line 433} res)))))
+
+
+          ;; gc_ctrl.c, gc_stats.c
+          (r "caml_gc_stat" ^{:go/end 437} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (gcStat)))
+          (r "caml_gc_quick_stat" ^{:go/end 438} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (gcStat)))
+          (r "caml_gc_counters" ^{:go/end 442} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+              (let [mi (conv float64 minorWords) ma (conv float64 majorWords)]
+                ;; the triple and its three boxed floats, after the counters are read (gc_ctrl.c's caml_gc_counters)
+                (countWordsT th 3) (countWordsT th 1) (countWordsT th 1) (countWordsT th 1)
+                (Tuple mi 0.0 ma))))
+
+          ;; caml_gc_minor_words reads the counter, then boxes it (caml_copy_double: 2 words)
+          (r "caml_gc_minor_words" ^{:go/end 443} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+              (let [w (conv float64 minorWords)] (countWordsT th 1) w)))
+          (r "caml_gc_get" ^{:go/end 444} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (addr (lit Block :Tag 0 :F (append (conv (slice Value) nil) (spread gcControl))))))
+          (r "caml_gc_set" ^{:go/end 453} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [b (AsBlock (aget a 0))]
+                ;; a new minor heap size empties the simulated minor heap (gc_ctrl.c's caml_set_minor_heap_wsz: a minor collection)
+                (when (and (> (len (.-F b)) 0) (!= (AsInt (aget (.-F b) 0)) (AsInt (aget gcControl 0))))
+                  (set! minorUsed 0)
+                  (youngClear)
+                  (set! minorDue true))
+                (range [i gcControl]
+                  (when (< i (len (.-F b)))
+                    (aset gcControl i (aget (.-F b) i))))
+
+
+                ^{:line 452} Unit)))
+
+          (r "caml_gc_minor" ^{:go/end 454} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.gcAsked th 1 0 0 0) (reExplicit th 0) Unit))
+          (r "caml_gc_major" ^{:go/end 455} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.gcAsked th 1 1 0 0) (reExplicit th 1) Unit))
+          (r "caml_gc_full_major" ^{:go/end 456} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.gcAsked th 1 3 0 1) (reExplicit th 2) Unit))
+          (r "caml_gc_compaction" ^{:go/end 457} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.gcAsked th 1 3 1 1) (reExplicit th 3) Unit))
+          (r "caml_gc_major_slice" ^{:go/end 458} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 0))
+          (r "caml_get_minor_free" ^{:go/end 459} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 262144))
+          (r "caml_gc_tweak_get" ^{:go/breaks [4] :go/end 468} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (range [_ t gcTweaks]
+                (when (== (.-name t) (GoString (aget a 0)))
+                  (return (.-v t))))
+
+
+              (InvalidArg "Gc.Tweak: parameter not found")
+              nil))
+
+          (r "caml_gc_tweak_set" ^{:go/breaks [4] :go/end 478} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (range [i gcTweaks]
+                (when (== (.-name (aget gcTweaks i)) (GoString (aget a 0)))
+                  (set! (.-v (aget gcTweaks i)) (AsInt (aget a 1)))
+                  (return Unit)))
+
+
+              (InvalidArg "Gc.Tweak: parameter not found")
+              nil))
+
+          (r "caml_gc_tweak_list_active" ^{:go/end 487} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [^Value l 0]
+                (for [i (- (len gcTweaks) 1)] (>= i 0) (dec! i)
+                  (when [t (aget gcTweaks i)] (!= (.-v t) (.-init t))
+                    (set! l (addr (lit Block :Tag 0 :F (lit (slice Value) (Tuple (Str (.-name t)) (.-v t)) l))))))
+
+
+                ^{:line 486} l)))
+
+          (r "caml_runtime_variant" ^{:go/end 488} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Str "")))
+          (r "caml_runtime_parameters" ^{:go/end 503} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+              (let [(values b p w) (values 0 0 0)]
+                (when backtraceActive
+                  (set! b 1))
+
+                (when parserTraceFlag
+                  (set! p 1))
+
+                (when runtimeWarnings
+                  (set! w 1))
+
+                ;; gc_ctrl.c's format_gc_tweaks (OC216 (a)): ",Xname=value" for each tweak away from its initial value
+                (let [x ""]
+                  (range [_ t gcTweaks]
+                    (when (!= (.-v t) (.-init t))
+                      (set! x + (fmt/Sprintf ",X%s=%d" (.-name t) (.-v t)))))
+                  (Str (fmt/Sprintf "b=%d,c=0,e=16,l=%d,M=%d,m=%d,n=%d,o=%d,p=%d,s=%d,t=0,v=%d,V=0,W=%d%s"
+                      ^{:line 501} b (AsInt (aget gcControl 5)) (AsInt (aget gcControl 8)) (AsInt (aget gcControl 9)) (AsInt (aget gcControl 10))
+                      (AsInt (aget gcControl 2)) p (AsInt (aget gcControl 0)) (AsInt (aget gcControl 3)) w x))))))
+
+          (r "caml_ml_enable_runtime_warnings" ^{:go/end 504} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (set! runtimeWarnings (Truth (aget a 0))) Unit))
+          (r "caml_ml_runtime_warnings_enabled" ^{:go/end 505} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Bool runtimeWarnings)))
+          (r "caml_ml_gc_ramp_up" ^{:go/end 509} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+              (let [v (.Apply th (aget a 0) Unit)]
+                (Tuple v 0))))
+
+          (r "caml_ml_gc_ramp_down" ^{:go/end 510} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] Unit))
+
+          ;; finalise.c (ext_final.go, OC192 (a)): the functions run once their values are unreachable
+          (let [fin ^{:go/end 518} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                (finalRegister (aget a 0) (aget a 1) false)
+                ^{:line 517} Unit)]
+
+            (r "caml_final_register" fin)
+            (r "caml_final_register_called_without_value" ^{:go/end 519} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                (finalRegister (aget a 0) (aget a 1) true)
+                Unit))
+            ;; Gc.finalise_release: the calls of the other finalisers allowed (running_finalisation_function cleared)
+            (r "caml_final_release" ^{:go/end 521} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (set! (.-infinal th) false) Unit))
+
+            ;; weak.c: ephemerons and weak arrays as strong blocks [| link; data; key0; key1; ... |]
+            (r "caml_ephe_create" ^{:go/end 524} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                (let [e (ephCreate (AsInt (aget a 0)))]
+                  (ephRegister (AsBlock e))
+                  e)))
+            (r "caml_weak_create" ^{:go/end 525} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                (let [e (ephCreate (AsInt (aget a 0)))]
+                  (ephRegister (AsBlock e))
+                  e)))
+            (let [setKey ^{:go/end 530} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                  (let [off (ephKeyOffset (aget a 0) (aget a 1) "Weak.set")]
+                    (aset (.-F (AsBlock (aget a 0))) off (weakOf (aget a 2)))
+                    ^{:line 529} Unit))]
+
+              (r "caml_ephe_set_key" setKey)
+              (r "caml_ephe_unset_key" ^{:go/end 536} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                  (let [off (ephKeyOffset (aget a 0) (aget a 1) "Weak.set")]
+                    (aset (.-F (AsBlock (aget a 0))) off ephNone)
+                    ^{:line 535} Unit)))
+
+              (r "caml_weak_set" ^{:go/end 545} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                  (let [off (ephKeyOffset (aget a 0) (aget a 1) "Weak.set")]
+                    (if [(values b ok) (assert (* Block) (aget a 2))] (and ok (!= (aget a 2) ephNone))
+                      (aset (.-F (AsBlock (aget a 0))) off (weakOf (aget (.-F b) 0)))
+
+                      (aset (.-F (AsBlock (aget a 0))) off ephNone))
+
+                    ^{:line 544} Unit)))
+
+              (r "caml_ephe_set_data" ^{:go/end 546} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (aset (.-F (AsBlock (aget a 0))) 1 (aget a 1)) Unit))
+              (r "caml_ephe_unset_data" ^{:go/end 547} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (aset (.-F (AsBlock (aget a 0))) 1 ephNone) Unit))
+              (let [getKey ^{:go/end 552} (fn ^Ext [^bool cp]
+                    ^{:go/end 551} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                      (ephGet (aget a 0) (ephKeyOffset (aget a 0) (aget a 1) "Weak.get") cp)))]
+
+
+                (r "caml_ephe_get_key" (getKey false))
+                (r "caml_weak_get" (getKey false))
+                (r "caml_ephe_get_key_copy" (getKey true))
+                (r "caml_weak_get_copy" (getKey true))
+                (r "caml_ephe_get_data" ^{:go/end 557} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (ephGet (aget a 0) 1 false)))
+                (r "caml_ephe_get_data_copy" ^{:go/end 558} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (ephGet (aget a 0) 1 true)))
+                (let [checkKey ^{:go/end 562} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                      (let [off (ephKeyOffset (aget a 0) (aget a 1) "Weak.check")]
+                        (Bool (weakLive (aget (.-F (AsBlock (aget a 0))) off)))))]
+
+                  (r "caml_ephe_check_key" checkKey)
+                  (r "caml_weak_check" checkKey)
+                  (r "caml_ephe_check_data" ^{:go/end 565} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (ephClean (AsBlock (aget a 0))) (Bool (!= (ephSlot (aget (.-F (AsBlock (aget a 0))) 1)) ephNone))))
+                  (r "caml_ephe_blit_key" ^{:go/end 566} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (ephBlit (aget a 0) (aget a 1) (aget a 2) (aget a 3) (aget a 4))))
+                  (r "caml_weak_blit" ^{:go/end 567} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (ephBlit (aget a 0) (aget a 1) (aget a 2) (aget a 3) (aget a 4))))
+                  (r "caml_ephe_blit_data" ^{:go/end 571} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                      (aset (.-F (AsBlock (aget a 1))) 1 (aget (.-F (AsBlock (aget a 0))) 1))
+                      ^{:line 570} Unit))
+
+
+                  ;; backtrace.c (OC217 (a)): the backtraces of the programs with debugging events (exn.go's btSlots), else none
+                  (r "caml_record_backtrace" ^{:go/end 574} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (set! backtraceActive (Truth (aget a 0))) Unit))
+                  (r "caml_backtrace_status" ^{:go/end 575} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (Bool backtraceActive)))
+                  (r "caml_ml_debug_info_status" ^{:go/end 576} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 0))
+                  (let [entries (fn ^Value [^{:tag (slice int)} es]
+                                  (let [f (make (slice Value) (len es))]
+                                    (range [i e es]
+                                      (aset f i e))
+                                    (addr (lit Block :Tag 0 :F f))))
+                      convert (fn ^Value [^Value bt]
+                                (let [b (AsBlock bt)
+                                    f (make (slice Value) (len (.-F b)))]
+                                  (range [i e (.-F b)]
+                                    (aset f i (btConvert e)))
+                                  (addr (lit Block :Tag 0 :F f))))]
+                    (r "caml_get_exception_raw_backtrace" (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        (when (or (not backtraceActive) (not debugInfo))
+                          (return (addr (lit Block :Tag 0))))
+                        (entries (.-btBuf th))))
+                    (r "caml_get_exception_backtrace" (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        (when (not debugInfo)
+                          (return None))
+                        (let [^{:tag (slice int)} es (zero (slice int))]
+                          (when backtraceActive
+                            (set! es (.-btBuf th)))
+                          (Some (convert (entries es))))))
+                    ;; caml_get_current_callstack: the slots in flight, the innermost first
+                    (r "caml_get_current_callstack" (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        (let [n (AsInt (aget a 0))
+                            ^{:tag (slice int)} es (zero (slice int))]
+                          ;; a fiber's slots, then its parent's, the thread that runs it, to the main stack (queue 384:
+                          ;; caml_get_current_callstack walks the stacks of the fibers up to the domain's)
+                          (when debugInfo
+                            (let [t th]
+                              (while (and (!= t nil) (< (len es) n))
+                                (for [i (- (len (.-bt t)) 1)] (and (>= i 0) (< (len es) n)) (dec! i)
+                                  (set! es (append es (.-id (aget (.-bt t) i)))))
+                                (if (!= (.-fiber t) nil)
+                                  (set! t (.-parent (.-fiber t)))
+                                  (set! t nil)))))
+                          (entries es))))
+                    (r "caml_restore_raw_backtrace" (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        (set! (.-btExn th) (aget a 0))
+                        (let [b (AsBlock (aget a 1))
+                            es (make (slice int) 0 (len (.-F b)))]
+                          (range [_ e (.-F b)]
+                            (when (< (len es) 1024)
+                              (set! es (append es (AsInt e)))))
+                          (set! (.-btBuf th) es))
+                        Unit))
+                    (r "caml_raw_backtrace_length" ^{:go/end 582} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (len (.-F (AsBlock (aget a 0))))))
+                    (r "caml_convert_raw_backtrace" (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                        (when (not debugInfo)
+                          (when (> (len (.-F (AsBlock (aget a 0)))) 0)
+                            (Failwith "No debug information available"))
+                          (return (addr (lit Block :Tag 0))))
+                        (convert (aget a 0))))
+
+                    (r "caml_convert_raw_backtrace_slot" (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                        (when (not debugInfo)
+                          (Failwith "No debug information available"))
+                        (btConvert (aget a 0))))
+
+                    (r "caml_raw_backtrace_slot" ^{:go/end 600} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                        (let [i (AsInt (aget a 1))
+                            ^{:line 595} b (AsBlock (aget a 0))]
+                          (when (or (< i 0) (>= i (len (.-F b))))
+                            (InvalidArg "Printexc.get_raw_backtrace_slot: index out of bounds"))
+
+                          (aget (.-F b) i))))
+
+                    (r "caml_raw_backtrace_next_slot" ^{:go/end 601} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] None))
+
+                    ;; memprof.c (the sampling: countWords, memprofRun)
+                    (r "caml_memprof_start" ^{:go/end 614} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        (let [(values lambda ok) (assert float64 (aget a 0))]
+                          (when (or (not ok) (< (AsInt (aget a 1)) 0) (not (and (>= lambda 0) (<= lambda 1))))
+                            (InvalidArg "Gc.Memprof.start"))
+
+                          ;; the samples taken before get their callbacks first (memprof.c's final attempt); a profile sampling in
+                          ;; th's domain is replaced, not stopped (it samples on in the domains that share it)
+                          (.memprofRun th)
+                          (let [p (addr (lit memprofProfile :tracker (AsBlock (aget a 2)) :lambda lambda))]
+                            (set! (.-mp (.-Dom th)) p)
+                            (set! memprofStarted true)
+                            (when (== memprofRng 0) (set! memprofRng 42))
+                            (when (< lambda 1) (set! memprofNext (memprofGeom lambda)))
+                            (addr (lit Custom :Name "_memprof" :V p))))))
+
+                    (r "caml_memprof_is_sampling" ^{:go/end 615} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        (let [p (.-mp (.-Dom th))]
+                          (Bool (and (!= p nil) (== (.-status p) 0))))))
+                    (r "caml_memprof_stop" ^{:go/end 622} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a]
+                        ;; the samples taken before the stop get their callbacks first
+                        (.memprofRun th)
+                        (let [p (.-mp (.-Dom th))]
+                          (when (or (== p nil) (!= (.-status p) 0))
+                            (Failwith "Gc.Memprof.stop: no profile running."))
+                          (set! (.-status p) 1))
+                        ^{:line 621} Unit))
+
+                    (r "caml_memprof_discard" ^{:go/end 623} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a]
+                        (let [p (assert (* memprofProfile) (.-V (assert (* Custom) (aget a 0))))]
+                          (when (== (.-status p) 0)
+                            (Failwith "Gc.Memprof.discard: profile not stopped."))
+                          (when (== (.-status p) 2)
+                            (Failwith "Gc.Memprof.discard: profile already discarded."))
+                          (set! (.-status p) 2)
+                          (memprofDrop)
+                          Unit)))
+
+                    ;; domain.c
+                    (r "caml_ml_domain_id" ^{:go/end 626} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.-ID (.-Dom th))))
+                    (r "caml_ml_domain_index" ^{:go/end 627} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.-ID (.-Dom th))))
+                    (r "caml_recommended_domain_count" ^{:go/end 628} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] 1))
+                    (r "caml_domain_count" ^{:go/end 629} (fn ^Value [^{:tag (* Thread)} _ ^{:tag (slice Value)} a] (+ 1 (conv int (.Load domainsRun)))))
+                    (r "caml_ml_domain_cpu_relax" ^{:go/end 630} (fn ^Value [^{:tag (* Thread)} th ^{:tag (slice Value)} a] (.Yield th) Unit))))))))))))
+
+
+
+
+
+
+(go/var ^{:tag int :doc "minorWords is the words allocated in OCaml's minor heap as Gc's counters give them (OC218 (a), queue 331): each
+block, string, float array and boxed float an allocation of OCaml's bytecode makes counted at its making by its wosize plus its header,
+as the minor heap would take it (one of more than Max_young_wosize, 256, words goes to the major heap: majorWords); the allocations
+counted are the Lambda's blocks (makeblock, makemutable, the lazy and forward blocks) and the externals of allocCounted, not yet the
+closures, the boxed numbers of arithmetic or the runtime's own blocks.\n"} minorWords)
+
+(go/var ^{:tag int :doc "majorWords is the words allocated directly in the major heap (an allocation above Max_young_wosize).\n"} majorWords)
+
+;; OC218 (a)'s heap model (doc/ocaml/OCAML-SURVEY.md, "As built: OC218's heap model"): a simulated minor heap of Gc.control's
+;; minor_heap_size words. The counted minor allocations fill it; the one that would overflow it empties it first, a minor collection,
+;; which for Gc.Memprof's tracked values is Go's collection and, per value, its promotion (it lives: promote) or its death (dealloc_minor);
+;; the asked collections are minor collections too, the major ones (Gc.major, full_major, compact) also the death of the tracked major
+;; values (dealloc_major). A value lives when a weak pointer of Go's to it survives Go's collection (weakOf); oi's values are Go's, so
+;; Go's reachability is OCaml's, up to the slots oi keeps longer than the bytecode's stack.
+(go/var ^{:tag int :doc "minorUsed is the words the simulated minor heap holds since its last collection.\n"} minorUsed)
+(go/var ^{:tag bool :doc "minorDue is a minor collection the simulated heap made while a callback ran: its promotions wait for the callbacks' end.\n"} minorDue)
+
+;; the young values (queue 461, lazy/minor_major_force): Obj.is_shared (caml_obj_is_shared) is false for a block in the minor heap. The
+;; model keeps no heap per block, so once a program asks (its first is_shared, which finds every value made before it old) the counted
+;; minor allocations are kept in youngSet until the simulated minor heap's next collection empties it; a program that never asks pays
+;; one test of youngTrack an allocation
+(go/var ^bool youngTrack)
+(go/var ^{:tag (map Value bool)} youngSet)
+(go/var ^{:tag sync/Mutex} youngMu)
+
+(go/func youngClear "youngClear empties the young values: a minor collection promoted them.\n" []
+  (when youngTrack
+    (.Lock youngMu)
+    (set! youngSet nil)
+    (.Unlock youngMu)))
+
+(go/func youngAdd "youngAdd notes v, a counted minor allocation of wosize words, young.\n" [^int wosize ^Value v]
+  (when (and youngTrack (!= v nil) (> wosize 0) (<= wosize 256))
+    (.Lock youngMu)
+    (when (== youngSet nil)
+      (set! youngSet (lit (map Value bool))))
+    (aset youngSet v true)
+    (.Unlock youngMu)))
+
+(go/func isShared "isShared is caml_obj_is_shared: an immediate or a value outside the minor heap (any value made before the first ask).\n" ^bool [^Value v]
+  (when (not youngTrack)
+    (set! youngTrack true)
+    (return true))
+  (when [(values _ ok) (assert int v)] ok
+    (return true))
+  (.Lock youngMu)
+  (let [y (aget youngSet v)]
+    (.Unlock youngMu)
+    (not y)))
+
+(go/func minorHeapInit "minorHeapInit is the minor heap's initial size in words: OCAMLRUNPARAM's s (queue 523) normalized as domain.c's
+caml_norm_minor_heap_size (at least Max_young_wosize + 1, rounded up to whole 4 KiB pages, the reference host's), else 256 Ki.\n" ^int []
+  (when [s (runParam 115)] (> s 0)
+    (when (< s 257)
+      (set! s 257))
+    (return (* (/ (+ s 511) 512) 512)))
+  262144)
+
+(go/func GcRequestMinor "GcRequestMinor is a C stub's caml_request_minor_gc (queue 523): a minor collection of the simulated minor heap at the\nnext allocation counted (the minor heap's space used up), as the runtime's request is honoured at its next poll.\n" []
+  (set! minorUsed (AsInt (aget gcControl 0))))
+
+(go/func countWords "countWords counts an allocation of wosize words (and its header; an atom, wosize 0, is static); it reports whether the
+allocation overflowed the simulated minor heap, which a minor collection empties before the block is made (counted in Gc's minor
+collections and emitted in Runtime_events' ring, queue 516); while the ring is active the allocation is counted in its buckets.\n" ^bool [^int wosize]
+  (when reLive
+    (reAlloc wosize))
+  (when (> wosize 256)
+    (set! majorWords + (+ wosize 1))
+    (return false))
+  (when (<= wosize 0)
+    (return false))
+  (set! minorWords + (+ wosize 1))
+  (set! minorUsed + (+ wosize 1))
+  (when (> minorUsed (AsInt (aget gcControl 0)))
+    (set! minorUsed (+ wosize 1))
+    (set! customMinorExtra 0)
+    (youngClear)
+    (inc! minorHeapCollections)
+    (reMinorHeap)
+    (return true))
+  false)
+
+(go/func countWordsT "countWordsT is allocV of a value without an identity (a boxed number).\n" [^{:tag (* Thread)} th ^int wosize]
+  (allocV th wosize nil))
+
+(go/func allocV "allocV is the allocation of v (wosize words; nil for a value without an identity) by th: counted in Gc's words, the
+simulated minor heap collected first when the allocation overflows it, then v sampled for Gc.Memprof when th's domain samples, its
+allocation callback run at once, as the bytecode runtime runs it at the allocation, unless th is in a callback (whose allocations are
+not sampled). It returns v.\n" ^Value [^{:tag (* Thread)} th ^int wosize ^Value v]
+  (let [full (countWords wosize)]
+    (youngAdd wosize v)
+    (when (or (== th nil) (.-mpInCb th))
+      (when full (set! minorDue true))
+      (return v))
+    (when (or full minorDue)
+      (set! minorDue false)
+      (memprofMinorGC th false))
+    (when (and memprofStarted (> wosize 0))
+      (when [p (.-mp (.-Dom th))] (and (!= p nil) (== (.-status p) 0))
+        (memprofSample th p wosize v)))
+    (when (> (len (.-mpQ th)) 0)
+      (.memprofRun th))
+    v))
+
+;; Gc.Memprof (memprof.c; OC218 (a), queue 331 and the heap model): a profile (memprofProfile, the value Gc.Memprof.start returns) is its
+;; domain's, shared by its threads and by the domains it spawns while it samples; it samples the counted words at its rate (each word
+;; with probability lambda: the distance to the next sampled word drawn from the geometric distribution, as memprof.c's rand_geom), and
+;; an allocation with samples calls the tracker's alloc_minor (alloc_major above Max_young_wosize) with its allocation record {n_samples;
+;; size; source; callstack} in the allocating thread at the allocation; a Some tracks the value (memprofEntry) through the simulated
+;; heap's collections, promote, dealloc_minor and dealloc_major called as they find it promoted or dead, until the profile is discarded.
+;; Callbacks' own allocations are not sampled, and the callbacks queued while one runs (an asked collection in a callback) run after it,
+;; never nested (Thread.mpQ). The callstack is empty (no backtraces of allocations).
+
+(go/type memprofProfile "memprofProfile is a profile: its tracker, its rate and its status (0 sampling, 1 stopped, 2 discarded).\n" (struct
+    ^{:tag (* Block)} tracker
+    ^{:tag float64} lambda
+    ^{:tag int} status))
+
+(go/type memprofEntry "memprofEntry is a tracked value: its profile, a weak pointer to it (nil: no identity), the tracker's data, its heap.\n" (struct
+    ^{:tag (* memprofProfile)} prof
+    ^{:tag (* weakRef)} ref
+    ^{:tag Value} data
+    ^{:tag bool} major))
+
+(go/type memprofSampleT "memprofSampleT is a queued callback: kind 0 an allocation's (n samples of size words, its source src: 0 Normal,
+1 Marshal, 2 Custom, 3 Map_file: memprofCustom), 1 a promotion's, 2 a minor deallocation's, 3 a major deallocation's (of ent).\n" (struct
+    ^{:tag int} kind
+    ^{:tag int} n
+    ^{:tag int} size
+    ^{:tag int} src
+    ^{:tag bool} major
+    ^{:tag (* memprofProfile)} prof
+    ^{:tag (* weakRef)} ref
+    ^{:tag (* memprofEntry)} ent))
+
+(go/var
+  [^bool memprofStarted]
+  [^float64 memprofNext]
+  [^uint64 memprofRng]
+  [^{:tag (slice (* memprofEntry))} memprofMinor]
+  [^{:tag (slice (* memprofEntry))} memprofMajor])
+
+(go/func memprofGeom "memprofGeom is the distance in words to the next sampled word (at least 1) at the rate lambda.\n" ^float64 [^float64 lambda]
+  (set! memprofRng (+ (* memprofRng 6364136223846793005) 1442695040888963407))
+  (let [u (/ (+ (conv float64 (>> memprofRng 11)) 0.5) 9007199254740992.0)]
+    (+ (math/Floor (/ (math/Log u) (math/Log1p (- lambda)))) 1)))
+
+(go/func memprofSample "memprofSample draws the samples of an allocation of v (wosize words) by th for the profile p and queues its callback.\n" [^{:tag (* Thread)} th ^{:tag (* memprofProfile)} p ^int wosize ^Value v]
+  (memprofSampleIn th p wosize v (> wosize 256) 0))
+
+(go/func memprofSampleIn "memprofSampleIn is memprofSample of a block in the major heap or not (major), from the source src.\n" [^{:tag (* Thread)} th ^{:tag (* memprofProfile)} p ^int wosize ^Value v ^bool major ^int src]
+  (memprofSampleW th p (+ wosize 1) wosize v major src))
+
+(go/func memprofSampleW "memprofSampleW is memprofSampleIn of nw words sampled (a block's with its header; a custom block's memory alone, queue 523)
+reported as size wosize.\n" [^{:tag (* Thread)} th ^{:tag (* memprofProfile)} p ^int nw ^int wosize ^Value v ^bool major ^int src]
+  (let [words (conv float64 nw) n 0 lambda (.-lambda p)]
+    (when (>= lambda 1)
+      (set! n nw))
+    (when (and (> lambda 0) (< lambda 1))
+      (set! memprofNext - words)
+      (while (<= memprofNext 0)
+        (inc! n)
+        (set! memprofNext + (memprofGeom lambda))))
+    (when (> n 0)
+      (let [^{:tag (* weakRef)} r (zero (* weakRef))]
+        (when (!= v nil)
+          (when [(values w ok) (assert (* weakRef) (weakOf v))] ok
+            (set! r w)))
+        (set! (.-mpQ th) (append (.-mpQ th) (lit memprofSampleT :kind 0 :n n :size wosize :src src :major major :prof p :ref r)))))))
+
+(go/func memprofCustom "memprofCustom samples v, a custom block whose memory outside the heap is bytes (a bigarray's data), for Gc.Memprof
+(queue 523, memprof.c's caml_memprof_sample_block of a custom block's memory: its words rounded up, no header), from the source src
+(2 Custom, 3 Map_file), in the major heap or not, as the allocation of th; nothing when no profile samples, or in a callback.\n" [^{:tag (* Thread)} th ^Value v ^int bytes ^int src ^bool major]
+  (when (or (== th nil) (not memprofStarted) (.-mpInCb th))
+    (return))
+  (let [w (/ (+ bytes 7) 8)]
+    (when (<= w 0)
+      (return))
+    (when [p (.-mp (.-Dom th))] (and (!= p nil) (== (.-status p) 0))
+      (memprofSampleW th p w w v major src))
+    (when (> (len (.-mpQ th)) 0)
+      (.memprofRun th))))
+
+(go/var ^{:tag int :doc "customMinorExtra is the bytes of the custom blocks' memory the minor heap's blocks hold since its last collection (queue 523).\n"} customMinorExtra)
+
+(go/func customMem "customMem is custom.c's caml_alloc_custom_mem of v, whose memory outside the heap is bytes, by th (queue 523): at most
+custom_minor_max_size bytes, the block is the minor heap's and its memory counts towards a minor collection (caml_adjust_minor_gc_speed:
+custom_minor_ratio percent of the minor heap's bytes, then a collection at the next counted allocation, as the runtime's request is
+honoured at its next poll); more, the block is the major heap's; then it is sampled by Gc.Memprof from the source Custom.\n" [^{:tag (* Thread)} th ^Value v ^int bytes]
+  (let [major (> bytes (AsInt (aget gcControl 10)))]
+    (when (and (not major) (> bytes 0))
+      (set! customMinorExtra + bytes)
+      (when (>= customMinorExtra (/ (* (* (AsInt (aget gcControl 0)) 8) (AsInt (aget gcControl 9))) 100))
+        (set! customMinorExtra 0)
+        (set! minorUsed (AsInt (aget gcControl 0)))))
+    (memprofCustom th v bytes 2 major)))
+
+(go/func MemprofCustom "MemprofCustom is memprofCustom of a bigarray v a C stub made with memory the collector manages (go/arbace/oicapi:
+caml_ba_alloc's CAML_BA_MANAGED, its data allocated or given), sampled from the source Custom.\n" [^{:tag (* Thread)} th ^Value v]
+  (customMem th v (baBytes v)))
+
+(go/func baBytes "baBytes is the bytes of a bigarray's data (its elements times their size), 0 for another value.\n" ^int [^Value v]
+  (when [(values c ok) (assert (* Custom) v)] ok
+    (when [(values b ok2) (assert (* bigarray) (.-V c))] ok2
+      (let [n (aget baEltSize (.-kind b))]
+        (range [_ d (.-dims b)]
+          (set! n * d))
+        (return n))))
+  0)
+
+(go/func refAlive "refAlive reports whether a tracked value lives after Go's collection: its weak pointer not collected (nil, a value
+without an identity, is taken as dead: a boxed number does not outlive its use).\n" ^bool [^{:tag (* weakRef)} r]
+  (when (or (== r nil) (.Load (.-dead r)))
+    (return false))
+  (when (== ((.-get r)) nil)
+    (weakDead r)
+    (return false))
+  true)
+
+(go/func memprofMinorGC "memprofMinorGC is a minor collection for Gc.Memprof (memprof.c's caml_memprof_after_minor_gc): Go's collection
+unless gcDone (an asked collection ran it), then each tracked minor value's promote callback queued when it lives, else its dealloc_minor
+callback; a discarded profile's values dropped.\n" [^{:tag (* Thread)} th ^bool gcDone]
+  (set! minorDue false)
+  (when (== (len memprofMinor) 0)
+    (return))
+  (when (not gcDone)
+    (runtime/GC))
+  (let [es memprofMinor]
+    (set! memprofMinor nil)
+    (range [_ e es]
+      (when (!= (.-status (.-prof e)) 2)
+        (let [k 2]
+          (when (refAlive (.-ref e)) (set! k 1))
+          (set! (.-mpQ th) (append (.-mpQ th) (lit memprofSampleT :kind k :prof (.-prof e) :ent e))))))))
+
+(go/func memprofMajorGC "memprofMajorGC is a major collection's part for Gc.Memprof (after Go's collection): each tracked major value
+found dead gets its dealloc_major callback queued; a discarded profile's values dropped.\n" [^{:tag (* Thread)} th]
+  (let [kept (subslice memprofMajor 0 0) n (len memprofMajor)]
+    (range [_ e memprofMajor]
+      (when (!= (.-status (.-prof e)) 2)
+        (if (refAlive (.-ref e))
+          (set! kept (append kept e))
+          (set! (.-mpQ th) (append (.-mpQ th) (lit memprofSampleT :kind 3 :prof (.-prof e) :ent e))))))
+    (for [i (len kept)] (< i n) (inc! i)
+      (aset memprofMajor i nil))
+    (set! memprofMajor kept)))
+
+(go/func memprofDrop "memprofDrop forgets the tracked values of the discarded profiles.\n" []
+  (let [mi (subslice memprofMinor 0 0) ma (subslice memprofMajor 0 0)]
+    (range [_ e memprofMinor]
+      (when (!= (.-status (.-prof e)) 2) (set! mi (append mi e))))
+    (range [_ e memprofMajor]
+      (when (!= (.-status (.-prof e)) 2) (set! ma (append ma e))))
+    (set! memprofMinor mi)
+    (set! memprofMajor ma)))
+
+(go/method memprofRun "memprofRun calls the queued callbacks in order, those they queue too, and the promotions of a minor collection
+made while one ran; a callback's exception is raised here, the allocation callbacks queued after it dropped (their allocations are never
+made in OCaml, whose callback runs at the allocation), the others kept for the next poll point.\n" [^{:tag (* Thread)} th]
+  (when (.-mpInCb th)
+    (return))
+  (set! (.-mpInCb th) true)
+  (let [finished false]
+    (defer ((fn []
+          (set! (.-mpInCb th) false)
+          (when (not finished)
+            (let [kept (subslice (.-mpQ th) 0 0)]
+              (range [_ smp (.-mpQ th)]
+                (when (!= (.-kind smp) 0)
+                  (set! kept (append kept smp))))
+              (set! (.-mpQ th) kept))))))
+    (while true
+      (when (== (len (.-mpQ th)) 0)
+        (when (not minorDue)
+          (break))
+        (memprofMinorGC th false)
+        (continue))
+      (let [smp (aget (.-mpQ th) 0)]
+        (set! (.-mpQ th) (subslice (.-mpQ th) 1))
+        (.memprofCall th smp)))
+    (set! finished true)))
+
+(go/method memprofCall "memprofCall is one queued callback: an allocation's (its value tracked when the callback returns Some), a
+promotion's (tracked on in the major heap when it returns Some), a deallocation's.\n" [^{:tag (* Thread)} th ^memprofSampleT smp]
+  (let [p (.-prof smp)]
+    (when (== (.-kind smp) 0)
+      ;; a sample of a profile stopped or replaced since gets no callback (the block is not tracked)
+      (when (or (!= p (.-mp (.-Dom th))) (!= (.-status p) 0))
+        (return))
+      (let [info (addr (lit Block :Tag 0 :F (lit (slice Value) (.-n smp) (.-size smp) (.-src smp) (addr (lit Block :Tag 0)))))
+            k 0]
+        (when (.-major smp) (set! k 1))
+        (when [(values b ok) (assert (* Block) (.Apply th (aget (.-F (.-tracker p)) k) info))] ok
+          (let [e (addr (lit memprofEntry :prof p :ref (.-ref smp) :data (aget (.-F b) 0) :major (.-major smp)))]
+            (if (.-major smp)
+              (set! memprofMajor (append memprofMajor e))
+              (set! memprofMinor (append memprofMinor e))))))
+      (return))
+    ;; a tracked value's callbacks: none once its profile is discarded
+    (when (== (.-status p) 2)
+      (return))
+    (let [e (.-ent smp)]
+      (switch (.-kind smp)
+        (case [1]
+          (when [(values b ok) (assert (* Block) (.Apply th (aget (.-F (.-tracker p)) 2) (.-data e)))] ok
+            (set! (.-data e) (aget (.-F b) 0))
+            (set! (.-major e) true)
+            (set! memprofMajor (append memprofMajor e))))
+        (case [2] (.Apply th (aget (.-F (.-tracker p)) 3) (.-data e)))
+        (case [3] (.Apply th (aget (.-F (.-tracker p)) 4) (.-data e)))))))
+
+(go/func allocInterned "allocInterned is the allocation of the objects Marshal read back by th (intern.c): data of at most Max_young_wosize
+words is one block of the minor heap (Alloc_small, counted once), more is a block of the major heap each (counted each); each object is
+sampled by Gc.Memprof with the source Marshal, in the heap its storage is in, and the callbacks run once the value is read (intern_end's
+caml_process_pending_actions).\n" [^{:tag (* Thread)} th ^{:tag (slice internObj)} objs]
+  (let [whsize 0]
+    (range [_ o objs]
+      (set! whsize + (+ (.-wosize o) 1)))
+    (when (== whsize 0)
+      (return))
+    (let [major (> (- whsize 1) 256) full false]
+      (if major
+        (set! majorWords + whsize)
+        (set! full (countWords (- whsize 1))))
+      (when (.-mpInCb th)
+        (when full (set! minorDue true))
+        (return))
+      (when (or full minorDue)
+        (set! minorDue false)
+        (memprofMinorGC th false))
+      (when memprofStarted
+        (when [p (.-mp (.-Dom th))] (and (!= p nil) (== (.-status p) 0))
+          (range [_ o objs]
+            (memprofSampleIn th p (.-wosize o) (.-v o) major 1))))
+      (when (> (len (.-mpQ th)) 0)
+        (.memprofRun th)))))
+
+(go/func countValue "countValue counts the allocation of v by th, a value just made (a block, a float array, a string, a boxed float).\n" [^{:tag (* Thread)} th ^Value v]
+  (type-switch [x v]
+    (case [(* Block)] (allocV th (len (.-F x)) x))
+    (case [(* FloatArray)] (allocV th (len (.-F x)) x))
+    (case [(* Bytes)] (allocV th (+ (/ (len (.-B x)) 8) 1) x))
+    (case [float64] (countWordsT th 1))))
+
+(go/func allocCounted "allocCounted reports whether the external cname allocates its result as OCaml's runtime does (counted by countValue).\n" ^bool [^string cname]
+  (switch cname
+    (case ["caml_make_vect" "caml_array_make" "caml_make_float_vect" "caml_floatarray_create" "caml_floatarray_make"
+           "caml_uniform_array_make" "caml_array_create_float" "caml_array_sub" "caml_array_append" "caml_array_concat"
+           "caml_floatarray_sub" "caml_floatarray_append" "caml_floatarray_concat" "caml_uniform_array_sub"
+           "caml_uniform_array_append" "caml_uniform_array_concat" "caml_obj_block" "caml_obj_with_tag" "caml_obj_dup"
+           "caml_create_bytes" "caml_create_string"]
+      (return true)))
+  false)

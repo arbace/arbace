@@ -1,0 +1,1617 @@
+(ns arbace.go.table
+  "goi's table of compiled packages and its declarations digest (doc/go/GOI-SPEC.md §6),
+  milestone GR1: run on the tools' host by bin/goi table (bin/arbace-go --build runs it before
+  j2g). From the list go/arbace/gotable.edn and the Go forms of the listed packages for each
+  configuration (linux/amd64 and linux/arm64 converted by bin/repr-go read at build time,
+  tamago/amd64 and tamago/arm64 from tamago/goroot), it writes:
+
+  - the package arbace/gotable as Go forms (go/arbace/gotable.ae, go/arbace/gotable/*.ae): per
+    listed package its members (exported functions, variables, types, the methods of its
+    types and interfaces as method expressions), registered with goi at init; the typed
+    invokers, one per distinct signature (§6.4); a file per set of configurations whose
+    tables are alike, with its build line;
+  - the digest of each configuration (§6.5): the listed packages' declarations as Go forms
+    without bodies, zlib-compressed into the package's directory and embedded by the
+    configuration's file (digest_GOOS_GOARCH.edn.z);
+  - report.edn: the counts, what was left out and why.
+
+  The declaration layer it needs is goi's checker's (arbace.go.check, GR2; GC14): the
+  configuration's forms read and their build constraints evaluated by arbace.go.check.load,
+  the listed packages and their imports checked, and their objects' types, method sets (Go's
+  lookup, with promotion), constants' types and values the checker's. What this namespace
+  reads of the forms itself is syntax: which declaration forms the digest keeps, without
+  their bodies.
+
+  Usage (bin/goi table): arbace -m arbace.go.table --list FILE --out DIR
+                         [--config GOOS/GOARCH=ROOT[,OVERLAY]]... [--no-invokers]
+                         [--min-sharing N] [--no-docs]
+                         [--program-list FILE --program-root DIR]
+  ROOT holds the configuration's forms as SPEC.md §4.1 lays them out (go/strings.ae ...);
+  OVERLAY, files laid over them (tamago/goroot/arch/ARCH). A user's program (bin/arbace-go
+  --build-program, REAP7b): FILE, {:packages [path ...]}, its Go packages listed after the list's,
+  their forms DIR/go/... (a path the configuration's root does not hold); one that does not check
+  is left out (report.edn's :refused-program), and the program interprets it."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.repr.go.print :as gp]
+            [arbace.j2g.zlib :as zlib]
+            [arbace.go.check :as ck]
+            [arbace.go.check.decl :as cdecl]
+            [arbace.go.check.env :as e]
+            [arbace.go.check.load :as load]
+            [arbace.go.check.types :as t])
+  (:import [java.io File]))
+
+;; ---------------------------------------------------------------------------------------
+;; Paths, namespaces, files
+
+
+(defn path->ns
+  "The namespace of import path p (SPEC.md §4.1)."
+  [p]
+  (str "go." (str/join "." (map #(str/replace % #"[.-]" "_") (str/split p #"/")))))
+
+(defn exported? [^String n] (and (pos? (count n)) (Character/isUpperCase (.charAt n 0))))
+
+(defn user-path?
+  "Whether import path p is importable outside std (no internal or vendor element)."
+  [^String p]
+  (let [els (str/split p #"/")]
+    (not (some #{"internal" "vendor"} els))))
+
+(defn- head [f] (when (and (seq? f) (symbol? (first f))) (first f)))
+(defn- head-name [f] (when-let [h (head f)] (name h)))
+
+;; ---------------------------------------------------------------------------------------
+;; A package's forms, as the checker reads them (arbace.go.check.load: the root, its overlay,
+;; the files the configuration's build constraints select)
+
+(defn- import-specs
+  "The import specs of a go/file's options: [[name path] ...], directives left out."
+  [opts]
+  (vec (for [s (:imports opts) :when (vector? s)] [(str (first s)) (second s)])))
+
+(defn- decl-forms [forms] (filter #(and (seq? %) (#{"type" "func" "method" "var" "const"} (head-name %))
+                                        (= "go" (namespace (head %))))
+                                  forms))
+
+(defn source-package
+  "The package of a checker's source src (load/package-source): {:path :name :files [{:name
+  :imports {name path} :specs :forms}]}, its files the configuration's."
+  [src]
+  {:path (:path src) :name (:name src)
+   :files (vec (for [fi (:files src)
+                     :let [specs (import-specs (:opts fi))]]
+                 {:name (:name fi)
+                  :specs specs
+                  :imports (into {} (for [[n path] specs :when (not (#{"_" "."} n))] [n path]))
+                  :forms (vec (decl-forms (:decls fi)))}))})
+
+;; ---------------------------------------------------------------------------------------
+;; Declaration forms (syntax: what the digest keeps of each)
+
+(defn- strip-doc [xs] (if (string? (first xs)) [(first xs) (rest xs)] [nil xs]))
+
+(defn- take-tparams [xs]
+  (if (= :type-params (first xs)) [(second xs) (drop 2 xs)] [nil xs]))
+
+(defn parse-sig
+  "A signature's parts from a params vector and what follows it: {:params [[name type] ...]
+  :variadic bool :results [[name type] ...] :rest body-forms}."
+  [pv more]
+  (let [elems (vec pv)
+        amp (.indexOf ^java.util.List elems '&)
+        fixed (if (neg? amp) elems (subvec elems 0 amp))
+        va (when-not (neg? amp) (nth elems (inc amp)))
+        param (fn [x] (if (and (or (symbol? x) (seq? x)) (:tag (meta x)) (or (symbol? x) (= 'go/id (first x))))
+                        [(if (symbol? x) x (symbol (second x))) (:tag (meta x))]
+                        [nil x]))
+        ps (mapv param fixed)
+        ps (if va (conj ps (param va)) ps)
+        [results more] (cond
+                         (= :results (first more)) [(mapv param (second more)) (drop 2 more)]
+                         (:tag (meta pv)) [[[nil (:tag (meta pv))]] more]
+                         :else [[] more])]
+    {:params ps :variadic (boolean va) :results results :rest more}))
+
+(defn- name-of [x] (cond (symbol? x) x (and (seq? x) (= 'go/id (first x))) (symbol (second x)) :else nil))
+
+(defn- type-specs
+  "go/type form f as specs [{:name :alias :tparams :type :doc}]."
+  [f]
+  (let [[doc xs] (strip-doc (rest f))]
+    (if (vector? (first xs))
+      (for [v xs :let [nm (first v) [tps more] (take-tparams (rest v))]]
+        {:name (str nm) :alias (boolean (:alias (meta nm))) :tparams tps :type (first more) :doc (:doc (meta nm))})
+      (let [nm (second f)
+            [doc xs] (strip-doc (drop 2 f))
+            [tps more] (take-tparams xs)]
+        [{:name (str nm) :alias (boolean (:alias (meta nm))) :tparams tps :type (first more) :doc doc}]))))
+
+(defn- var-specs
+  "go/var and go/const forms as specs [{:names [sym ...] :init expr-or-nil :doc}]; a group's
+  doc string goes to its specs without one."
+  [f]
+  (let [one (fn [target init doc]
+              (let [names (if (and (seq? target) (= 'values (first target))) (vec (rest target)) [target])]
+                {:names names :init init :has-init (some? init) :doc (or (:doc (meta (first names))) doc)}))
+        xs (rest f)
+        [gdoc ys] (strip-doc xs)]
+    (if (and (seq ys) (every? vector? ys) (or gdoc (vector? (first xs))))
+      (for [v ys] (one (first v) (second v) nil))
+      [(one (first xs) (second xs) nil)])))
+
+(defn- recv-of
+  "The receiver of a method's params vector: [base-name ptr? generic?] or nil."
+  [pv]
+  (let [r (first pv)
+        t (if (and (symbol? r) (:tag (meta r))) (:tag (meta r)) r)
+        [ptr t] (if (and (seq? t) (= '* (first t))) [true (second t)] [false t])]
+    (cond
+      (symbol? t) [(str t) ptr false]
+      (seq? t) [(str (first t)) ptr true]
+      :else nil)))
+
+(defn index-package
+  "The package's declarations: {:types {name spec+ctx} :funcs {name ...} :vars {name ...}
+  :consts {name ...} :methods {base {name ...}}}, each with :file (the file map)."
+  [pkg]
+  (reduce
+    (fn [acc [file f]]
+      (case (head-name f)
+        "type" (reduce (fn [acc s] (assoc-in acc [:types (:name s)] (assoc s :file file :form f))) acc (type-specs f))
+        "func" (let [nm (name-of (second f))
+                     [doc xs] (strip-doc (drop 2 f))
+                     [tps xs] (take-tparams xs)
+                     sig (parse-sig (first xs) (rest xs))]
+                 (if (= "init" (str nm))
+                   acc
+                   (assoc-in acc [:funcs (str nm)] {:name (str nm) :doc doc :tparams tps :sig (dissoc sig :rest)
+                                                    :file file :form f :extern (boolean (:extern (meta nm)))})))
+        "method" (let [nm (name-of (second f))
+                       [doc xs] (strip-doc (drop 2 f))
+                       [tps xs] (take-tparams xs)
+                       pv (first xs)
+                       sig (parse-sig (with-meta (vec (rest pv)) (meta pv)) (rest xs))
+                       [base ptr generic] (recv-of pv)]
+                   (if base
+                     (assoc-in acc [:methods base (str nm)] {:name (str nm) :doc doc :ptr ptr :generic (or generic (some? tps))
+                                                             :sig (dissoc sig :rest) :file file :form f :recv base})
+                     acc))
+        "var" (reduce (fn [acc s]
+                        (reduce (fn [acc [i n]]
+                                  (let [nm (name-of n)]
+                                    (assoc-in acc [:vars (str nm)] (assoc s :name (str nm) :tag (:tag (meta n)) :index i :file file :form f))))
+                                acc (map-indexed vector (:names s))))
+                      acc (var-specs f))
+        "const" (:acc
+                  (reduce (fn [{:keys [acc prev]} s]
+                            (let [prev (if (:has-init s) s (assoc s :init (:init prev) :rep-tag (or (:rep-tag prev) (:tag (meta (first (:names prev))))) :rep prev))]
+                              {:acc (reduce (fn [acc [i n]]
+                                              (let [nm (name-of n)
+                                                    mt (meta n)]
+                                                (assoc-in acc [:consts (str nm)]
+                                                          {:name (str nm) :tag (or (:tag mt) (when-not (:has-init s) (:rep-tag prev)))
+                                                           :val (:val mt) :has-val (contains? mt :val) :index i
+                                                           :init (:init prev) :doc (or (:doc mt) (:doc s)) :file file :form f})))
+                                            acc (map-indexed vector (:names s)))
+                               :prev (if (:has-init s) (assoc s :rep-tag (:tag (meta (first (:names s))))) prev)}))
+                          {:acc acc :prev nil} (var-specs f)))
+        acc))
+    {:types {} :funcs {} :vars {} :consts {} :methods {}}
+    (for [file (:files pkg) f (:forms file)] [file f])))
+
+;; ---------------------------------------------------------------------------------------
+;; Types: the checker's, and their data as the table keys and writes them
+
+(defn- pkg-of [env p] (get (:pkgs env) p))
+
+(defn get-replace
+  "The list's :replace declarations of package p: Go forms (GR6's vector of forms, or GR8a's
+  {:imports [[name path] ...] :forms [...]}, the imports the forms need added to their file)."
+  [list-cfg p]
+  (let [r (get-in list-cfg [:replace p])]
+    (if (map? r) (:forms r) r)))
+
+(defn- replace-imports [list-cfg p]
+  (let [r (get-in list-cfg [:replace p])]
+    (when (map? r) (:imports r))))
+
+
+(defmacro ^:private with-checker
+  "Runs body with the checker's hooks bound, as checking a package binds them, so that its
+  types answer (lazy named types, method data, instances)."
+  [& body]
+  `(binding [e/*pkg* (volatile! {:path "arbace/gotable"})
+             t/*resolve-named* cdecl/resolve-named!
+             t/*method-obj* cdecl/method-data!
+             t/*subst-method* cdecl/subst-method]
+     ~@body))
+
+(defn chk-obj
+  "The checker's object of package-level name n of package p (checked in env's session), or nil."
+  [env p n]
+  (when-let [cp (ck/ensure-package (:session env) p nil [])]
+    (get (:scope-entries @cp) n)))
+
+(defn data
+  "The checker's type ct as the table's data, which keys the invokers and from which it
+  writes types: basic keywords, [:named path name] (\"\" for the universe's), [:pointer T],
+  [:slice T], [:array n T], [:map K V], [:chan dir T], [:func params results variadic],
+  [:struct [{:name :embedded :tag :type}]] (an embedded field's :name nil), [:interface
+  [[name func] ...] []] (its whole method set), [:inst G [T ...]], [:tparam name]."
+  [ct]
+  (cond
+    (keyword? ct) (if (= ct :invalid) [:unknown :invalid] (t/canon-kw ct))
+    :else
+    (case (nth ct 0)
+      :named (let [i (t/info ct)]
+               (if-let [o (:origin i)]
+                 [:inst (data o) (mapv data (:targs i))]
+                 [:named (or (:pkg i) "") (:name i)]))
+      :tparam [:tparam (:name (t/info ct))]
+      :pointer [:pointer (data (nth ct 1))]
+      :slice [:slice (data (nth ct 1))]
+      :array [:array (nth ct 1) (data (nth ct 2))]
+      :map [:map (data (nth ct 1)) (data (nth ct 2))]
+      :chan [:chan (nth ct 1) (data (nth ct 2))]
+      :func [:func (mapv data (nth ct 1)) (mapv data (nth ct 2)) (boolean (nth ct 3))]
+      :struct [:struct (vec (for [f (nth ct 1)]
+                              {:name (when-not (:embedded f) (:name f)) :embedded (boolean (:embedded f))
+                               :tag (:tag f) :type (data (:type f))}))]
+      :interface [:interface (vec (for [m (nth ct 1)] [(:name m) (data (:type m))])) []]
+      [:unknown (nth ct 0)])))
+
+(defn slot-kind
+  "The frame slot kind of the checker's type ct (GOI-SPEC.md §4.2, §5.1): :I, :F, :S or :R;
+  nil when it is invalid."
+  [ct]
+  (let [u (t/under ct)]
+    (cond
+      (= u :invalid) nil
+      (or (t/integer-type? u) (t/boolean-type? u)) :I
+      (t/float-type? u) :F
+      (t/string-type? u) :S
+      :else :R)))
+
+(defn- generic-named?
+  "Is [:named p n] (data) a generic type's name (not an instance)?"
+  [env [_ p n]]
+  (boolean (when (not= p "") (some-> (chk-obj env p n) (e/o :tparams-count)))))
+
+;;; Method sets (the checker's lookup: Go's depth rules, ambiguity, pointer receivers)
+
+(defn- candidate-names
+  "The names of the methods and fields that a lookup on named type ct may find: its own
+  methods', and those of its embedded fields' types, at every depth."
+  [ct]
+  (let [acc (volatile! #{})]
+    (loop [todo [ct] seen #{}]
+      (when-let [x (first todo)]
+        (if (contains? seen x)
+          (recur (rest todo) seen)
+          (let [more (volatile! [])]
+            (when (t/named? x)
+              (doseq [m (t/methods-of x)] (vswap! acc conj (e/o m :name))))
+            (let [u (t/under x)]
+              (cond
+                (and (vector? u) (= :interface (nth u 0)))
+                (doseq [m (nth u 1)] (vswap! acc conj (:name m)))
+                (and (vector? u) (= :struct (nth u 0)))
+                (doseq [f (nth u 1)]
+                  (vswap! acc conj (:name f))
+                  (when (:embedded f) (vswap! more conj (first (t/deref-type (:type f))))))))
+            (recur (concat (rest todo) @more) (conj seen x))))))
+    @acc))
+
+(defn method-set
+  "The exported methods of named type ct ([:named p n]'s checker type) as Go's lookup finds
+  them, promoted ones included: {name {:sig func-data :pointer bool (only *T has it) :cft
+  the checker's func type}}."
+  [ct]
+  (let [p (:pkg (t/info ct))]
+    (into {}
+          (for [n (candidate-names ct)
+                :when (and n (exported? n))
+                :let [r (t/lookup ct false n p)]
+                :when (and r (not (:ambiguous r))
+                           (or (#{:method :iface-method} (:kind r)) (:ptr-recv r)))
+                :let [f (if (:ptr-recv r) (:found r) r)
+                      d (t/method-data (:obj f))
+                      d (if (and t/*subst-method* (= :method (:kind f))) (t/*subst-method* (:recv-type f) d) d)]
+                :when (not (some-> (:obj d) (e/o :generic)))]
+            [n {:sig (data (:type d)) :cft (:type d) :pointer (boolean (:ptr-recv r))}]))))
+
+;; ---------------------------------------------------------------------------------------
+;; Writing types in the table's files
+
+(defn- importable? [^String p]
+  (and (not= p "main") (not (str/starts-with? p "internal/")) (not (str/includes? p "/internal/"))
+       (not (str/starts-with? p "vendor/")) (not= p "internal")))
+
+(defn emit-type
+  "The Go form of resolved type t in the table's files, aliasing its packages through
+  alias-of (path -> import name); nil when the table cannot name it (an unexported or
+  internal type, a type parameter, an invalid type)."
+  [env alias-of t]
+  (letfn [(e [t]
+            (cond
+              (keyword? t) (if (= t :unsafe-pointer) (symbol (alias-of "unsafe") "Pointer") (symbol (name t)))
+              :else
+              (case (first t)
+                :named (let [[_ p n] t]
+                         (cond
+                           (= p "") (symbol n)
+                           (and (exported? n) (importable? p) (not (generic-named? env t))) (symbol (alias-of p) n)
+                           :else nil))
+                :pointer (when-let [x (e (second t))] (list '* x))
+                :slice (when-let [x (e (second t))] (list 'slice x))
+                :array (let [[_ n x] t] (when (integer? n) (when-let [y (e x)] (list 'array n y))))
+                :map (let [k (e (nth t 1)) v (e (nth t 2))] (when (and k v) (list 'map k v)))
+                :chan (let [[_ dir x] t y (e x)] (when y (if (= dir :both) (list 'chan y) (list 'chan dir y))))
+                :func (let [[_ ps rs va] t
+                            ps' (map e ps) rs' (map e rs)]
+                        (when (and (every? some? ps') (every? some? rs'))
+                          (let [pv (vec (if va (concat (butlast ps') ['&] [(last ps')]) ps'))]
+                            (if (seq rs') (list 'func pv (vec rs')) (list 'func pv)))))
+                :struct (let [fs (for [{:keys [name embedded tag type]} (second t)]
+                                   (let [x (e type)]
+                                     (cond
+                                       (nil? x) nil
+                                       (and name (not (exported? name))) nil
+                                       embedded (if tag (vary-meta x assoc :go/tag tag) x)
+                                       :else (with-meta (symbol name) (cond-> {:tag x} tag (assoc :go/tag tag))))))]
+                          (when (every? some? fs) (apply list 'struct fs)))
+                :interface (let [[_ ms es] t
+                                 ms' (for [[n s] ms] (when (exported? n)
+                                                       (when-let [f (e s)]
+                                                         (let [[_ pv rv] f] (if rv (list (symbol n) pv :results rv) (list (symbol n) pv))))))
+                                 es' (map e es)]
+                             (when (and (every? some? ms') (every? some? es')) (apply list 'interface (concat ms' es'))))
+                :inst (let [g (e (second t)) as (map e (nth t 2))]
+                        (when (and g (every? some? as)) (apply list g as)))
+                nil)))]
+    (e t)))
+
+;; ---------------------------------------------------------------------------------------
+;; The listed members of one configuration (the checker's objects)
+
+(defn- sig-kinds
+  "The slot kinds of the checker's func type cft's parameters (the variadic one's slice: :R)
+  and results, or nil when one is invalid."
+  [cft]
+  (let [[_ ps rs va] cft
+        pk (map-indexed (fn [i p] (if (and va (= i (dec (count ps)))) :R (slot-kind p))) ps)
+        rk (map slot-kind rs)]
+    (when (and (every? some? pk) (every? some? rk))
+      {:params (vec pk) :results (vec rk)})))
+
+(defn package-members
+  "The members of listed package p in env: {:funcs [{:name :value :ftype :cft}] :vars [...]
+  :types [...] :methods [{:name :type :mname :pointer :iface :sig :cft}]} and what was left out."
+  [env p list-cfg]
+  (let [cp (ck/ensure-package (:session env) p nil [])
+        objs (into (sorted-map) (:scope-entries @cp))
+        ;; :exclude-in: members a configuration declares but does not implement (TamaGo's
+        ;; syscall.Syscall6 and runtime.CallOnG0 of arm64, declared without assembly there)
+        excluded (set (concat (get-in list-cfg [:exclude p])
+                              (get-in list-cfg [:exclude-in (:goos (:cfg env)) p])
+                              (get-in list-cfg [:exclude-in (str (:goos (:cfg env)) "/" (:goarch (:cfg env))) p])))
+        overrides (get-in list-cfg [:overrides p] {})
+        skip (volatile! {})
+        skip! (fn [why n] (vswap! skip update why (fnil conj []) n))
+        of-kind (fn [k] (for [[n x] objs :when (= k (e/o x :kind)) :when (exported? n)] [n x]))
+        funcs (vec (for [[n x] (of-kind :func)
+                         :when (not= "init" n)
+                         :when (or (not (excluded n)) (do (skip! :excluded n) false))
+                         :when (or (not (e/o x :tparams-count)) (do (skip! :generic n) false))]
+                     {:name n :value (if-let [o (get overrides n)] (symbol "goi" o) [:member p n])
+                      :ftype (data (e/o x :type)) :cft (e/o x :type)}))
+        vars (vec (for [[n _] (of-kind :var)
+                        :when (or (not (excluded n)) (do (skip! :excluded n) false))]
+                    {:name n}))
+        types (vec (for [[n x] (of-kind :type)
+                         :when (or (not (excluded n)) (do (skip! :excluded n) false))
+                         :when (or (not (e/o x :tparams-count)) (do (skip! :generic n) false))
+                         :when (or (not (e/o x :alias))
+                                   (let [ct (e/o x :type)]
+                                     (or (not (and (t/named? ct) (e/o (:obj (t/info ct)) :tparams-count)
+                                                   (not (:origin (t/info ct)))))
+                                         (do (skip! :alias n) false))))]
+                     {:name n :alias (boolean (e/o x :alias)) :ct (e/o x :type)}))
+        ;; GR8a: the unexported named types of the package that exported variables have
+        ;; (encoding/binary's littleEndian of LittleEndian), described by their variable's type
+        ;; (a method of theirs is called through a listed interface of the package that has it:
+        ;; the builder's, the survey's §4.4)
+        var-types (vec (distinct
+                         (for [[n x] (of-kind :var)
+                               :when (not (excluded n))
+                               :let [ct (e/o x :type)]
+                               :when (t/named? ct)
+                               :let [i (t/info ct)]
+                               :when (and (= p (:pkg i)) (not (exported? (:name i))) (not (:origin i))
+                                          (not (e/o (:obj i) :tparams-count)))]
+                           {:name (:name i) :var n})))
+        var-types (vals (into (sorted-map) (for [v var-types] [(:name v) v])))
+        methods (vec (for [{n :name al :alias ct :ct} types
+                           :when (not al)
+                           :let [iface (t/interface? ct)]
+                           [mn m] (sort-by key (method-set ct))
+                           :let [full (str n "." mn)]
+                           :when (or (not (excluded full)) (do (skip! :excluded full) false))]
+                       (cond-> {:name full :type n :mname mn :pointer (:pointer m) :iface iface :sig (:sig m) :cft (:cft m)}
+                         (get overrides full) (assoc :override (get overrides full)))))]
+    {:funcs funcs :vars vars :types (vec (concat (mapv #(dissoc % :ct) types) var-types)) :methods methods :skipped @skip}))
+
+;; ---------------------------------------------------------------------------------------
+;; Invokers (§6.4): one per distinct signature, a node factory over goi's frames
+
+(defn- sig-key
+  "The invoker's key of [:func ps rs va] (a method's without its receiver): its data, printed."
+  [ft]
+  (pr-str ft))
+
+(defn- slot-field [k] ({:I '.-I :F '.-F :S '.-S :R '.-R} k))
+
+(defn- node-type [k] (symbol "goi" (name k)))
+
+(defn invoker-form
+  "The invoker named nm of signature ft (written types tps, trs; kinds), generic over the
+  receiver type Rcv when method?: (go/func nm [f a r] ...) returning the call node."
+  [nm method? tps trs kinds va]
+  (let [n (count tps)
+        args (vec (for [i (range n)] (symbol (str "a" i))))
+        res (vec (for [i (range (count trs))] (symbol (str "r" i))))
+        outs (vec (for [i (range (count trs))] (symbol (str "x" i))))
+        fr (with-meta 'fr {:tag '(* goi/Frame)})
+        pkinds (:params kinds)
+        rkinds (:results kinds)
+        arg-expr (fn [i]
+                   (let [t (nth tps i) k (nth pkinds i) a (list (nth args i) 'fr)]
+                     (cond
+                       (and va (= i (dec n))) (list 'spread (list (list 'inst 'goi/As t) a))
+                       (= k :I) (if (= t 'bool) (list '!= a 0) (if (= t 'int64) a (list 'conv t a)))
+                       (= k :F) (if (= t 'float64) a (list 'conv t a))
+                       (= k :S) (if (= t 'string) a (list 'conv t a))
+                       (= t 'any) a
+                       :else (list (list 'inst 'goi/As t) a))))
+        call (apply list 'g (map arg-expr (range n)))
+        to-slot (fn [k t x]
+                  (case k
+                    :I (cond (= t 'bool) (list 'goi/B2I x) (= t 'int64) x :else (list 'conv 'int64 x))
+                    :F (if (= t 'float64) x (list 'conv 'float64 x))
+                    :S (if (= t 'string) x (list 'conv 'string x))
+                    :R x))
+        ftype (if (seq trs) (list 'func (vec (if va (concat (butlast tps) ['&] [(last tps)]) tps)) trs)
+                  (list 'func (vec (if va (concat (butlast tps) ['&] [(last tps)]) tps))))
+        node (case (count trs)
+               0 (list 'conv 'goi/T (list 'fn [fr] call))
+               1 (let [k (first rkinds) t (first trs)]
+                   (list 'conv (node-type k)
+                         (list 'fn (with-meta [fr] {:tag ({:I 'int64 :F 'float64 :S 'string :R 'any} k)})
+                               (to-slot k t call))))
+               (list 'conv 'goi/T
+                     (list 'fn [fr]
+                           (concat (list 'let [(apply list 'values outs) call])
+                                   (for [i (range (count trs))]
+                                     (list 'aset (list (slot-field (nth rkinds i)) 'fr) (nth res i)
+                                           (to-slot (nth rkinds i) (nth trs i) (nth outs i))))))))
+        bindings (vec (concat ['g (list 'assert ftype 'f)]
+                              (mapcat (fn [i] [(nth args i) (list 'assert (node-type (if (and va (= i (dec n))) :R (nth pkinds i))) (list 'aget 'a i))]) (range n))
+                              (mapcat (fn [i] [(nth res i) (list 'aget 'r i)]) (when (> (count trs) 1) (range (count trs))))))]
+    (concat (list 'go/func nm)
+            (when method? [:type-params ['Rcv]])
+            [(with-meta [(with-meta 'f {:tag 'any}) (with-meta 'a {:tag '(slice any)}) (with-meta 'r {:tag '(slice int32)})] {:tag 'any})
+             (list 'let bindings node)])))
+
+;; ---------------------------------------------------------------------------------------
+;; Typed adapters and the wrappers' typed calls (§6.4, §7.5, GC22; GR5): a call of an
+;; interpreted target (a closure, a method value, an Arbace fn, a proxy's method) from compiled
+;; code through goi's frame of the signature's layout, without reflect
+
+(defn- bool-type? [ct] (boolean (t/boolean-type? (t/under ct))))
+
+(defn- slot-numbers
+  "The slots of parameters of kinds pk and results of kinds rk: numbered per kind in order (goi's
+slotCounts)."
+  [pk rk]
+  (let [cnt (volatile! {:I 0 :F 0 :S 0 :R 0})
+        take! (fn [k] (let [n (get @cnt k)] (vswap! cnt update k inc) n))]
+    [(mapv take! pk) (mapv take! rk)]))
+
+(defn frame-call-body
+  "The body of a typed call through the frame enter gives (a goi.Target's Enter, goi.EnterMethod):
+the arguments args (written types tps, kinds and booleans of cft) written to their slots, the call
+run, the results (written types trs) read and returned."
+  [enter args tps trs cft]
+  (let [[_ ps rs] cft
+        {pk :params rk :results} (sig-kinds cft)
+        [pslots rslots] (slot-numbers pk rk)
+        fr 'fr
+        writes (for [i (range (count tps))]
+                 (let [k (nth pk i) t (nth tps i) a (nth args i) sl (nth pslots i)]
+                   (case k
+                     :I (list 'aset (list '.-I fr) sl (if (bool-type? (nth ps i))
+                                                        (list 'goi/B2I (if (= t 'bool) a (list 'conv 'bool a)))
+                                                        (list 'conv 'int64 a)))
+                     :F (list 'aset (list '.-F fr) sl (list 'conv 'float64 a))
+                     :S (list 'aset (list '.-S fr) sl (list 'conv 'string a))
+                     :R (list 'goi/SetArgR fr i sl a))))
+        outs (vec (for [i (range (count trs))] (symbol (str "x" i))))
+        reads (vec (for [i (range (count trs))]
+                     (let [k (nth rk i) t (nth trs i) sl (nth rslots i)]
+                       (case k
+                         :I (let [x (list 'aget (list '.-I fr) sl)]
+                              (if (bool-type? (nth rs i))
+                                (if (= t 'bool) (list '!= x 0) (list 'conv t (list '!= x 0)))
+                                (list 'conv t x)))
+                         :F (list 'conv t (list 'aget (list '.-F fr) sl))
+                         :S (list 'conv t (list 'aget (list '.-S fr) sl))
+                         :R (list (list 'inst 'goi/As t) (list 'goi/ResR fr i sl))))))
+        tail (case (count trs)
+               0 [(list 'goi/Leave fr)]
+               1 [(list 'let [(first outs) (first reads)] (list 'goi/Leave fr) (first outs))]
+               [(list 'let (vec (interleave outs reads)) (list 'goi/Leave fr) (apply list 'return outs))])]
+    (concat (list 'let [fr enter])
+            writes
+            [(list 'goi/RunCall fr)]
+            tail)))
+
+(defn- fn-params
+  "The parameter vector of written types tps (a variadic one's last), named args."
+  [args tps va]
+  (vec (mapcat (fn [i t] (if (and va (= i (dec (count tps))))
+                           ['& (with-meta (nth args i) {:tag t})]
+                           [(with-meta (nth args i) {:tag t})]))
+               (range) tps)))
+
+(defn adapter-form
+  "The typed adapter named nm of function type cft (written types tps, trs): a goi.AdapterFunc
+making a Go func of that type that calls its target through goi's frame."
+  [nm cft tps trs]
+  (let [va (nth cft 3)
+        args (vec (for [i (range (count tps))] (symbol (str "a" i))))
+        params (fn-params args tps va)
+        body (frame-call-body '(.Enter t sig) args tps trs cft)
+        lit (case (count trs)
+              0 (list 'fn params body)
+              1 (list 'fn (with-meta params {:tag (first trs)}) body)
+              (list 'fn params :results (vec trs) body))]
+    (list 'go/func nm (with-meta [(with-meta 't {:tag 'goi/Target}) (with-meta 'sig {:tag '(* goi/Type)})] {:tag 'any})
+          lit)))
+
+;; ---------------------------------------------------------------------------------------
+;; The methods' stubs (GR9a; GOI-SPEC.md, "As built: GR9a-c"; GC66 (a), GC67 (a)): for each
+;; method signature compiled code may call an interpreted method of (the listed interfaces'
+;; methods' and the list's :stubs :common), K Go functions of that signature with the receiver
+;; word first, each entering the method its slot names (goi.EnterSlot); an interpreted named
+;; type's runtime type takes one per method (goi's setStubs)
+
+(defn- data-type
+  "The checker's type of the table's data d (the list's :stubs :common) in env: basic keywords,
+  [:named \"\" n] the universe's (error, any), [:named path n] a package's type, composites."
+  [env d]
+  (if (keyword? d)
+    d
+    (case (nth d 0)
+      :named (let [[_ p n] d]
+               (cond
+                 (and (= p "") (= n "error")) e/error-type
+                 (and (= p "") (= n "any")) [:interface [] nil]
+                 :else (or (some-> (chk-obj env p n) (e/o :type))
+                           (throw (ex-info (str "goi table: no type " p "." n " for :stubs") {})))))
+      :pointer [:pointer (data-type env (nth d 1))]
+      :slice [:slice (data-type env (nth d 1))]
+      :array [:array (nth d 1) (data-type env (nth d 2))]
+      :map [:map (data-type env (nth d 1)) (data-type env (nth d 2))]
+      :func [:func (mapv #(data-type env %) (nth d 1)) (mapv #(data-type env %) (nth d 2)) (boolean (nth d 3))]
+      :interface (if (empty? (nth d 1)) [:interface [] nil]
+                     (throw (ex-info (str "goi table: :stubs names a non-empty interface " (pr-str d)) {})))
+      (throw (ex-info (str "goi table: :stubs cannot name " (pr-str d)) {})))))
+
+(defn stub-forms
+  "The stubs of one method signature (cft, written types tps, trs; the methods' names compiled
+  code calls with it, names): the family's K slots
+  (stubSlotsN), its typed call (stubCallN: the receiver word and the arguments to the method's
+  frame, goi.EnterSlot, as an adapter's), and K stubs stubN_k calling it with their slot; with
+  the family's registration (the method type and the stubs) for init."
+  [n k cft tps trs names]
+  (let [va (nth cft 3)
+        slots (symbol (str "stubSlots" n))
+        callf (symbol (str "stubCall" n))
+        args (vec (for [i (range (count tps))] (symbol (str "a" i))))
+        plain (vec (map-indexed (fn [i t] (with-meta (nth args i) {:tag t})) tps))
+        p (with-meta 'p {:tag 'unsafe/Pointer})
+        sl (with-meta 'sl {:tag '(* goi/StubSlot)})
+        body (frame-call-body '(goi/EnterSlot sl p) args tps trs cft)
+        fdef (fn [nm params body]
+               (case (count trs)
+                 0 (list 'go/func nm params body)
+                 1 (list 'go/func nm (with-meta params {:tag (first trs)}) body)
+                 (list 'go/func nm params :results (vec trs) body)))
+        stub (fn [j]
+               (let [call (apply list callf (list 'addr (list 'aget slots j)) 'p args)
+                     params (vec (cons p (fn-params args tps va)))]
+                 (fdef (symbol (str "stub" n "_" j)) params
+                       (if (> (count trs) 1) (list 'return call) call))))]
+    {:forms (concat [(list 'go/var (with-meta slots {:tag (list 'array k 'goi/StubSlot)}))
+                     (fdef callf (vec (concat [sl p] plain)) body)]
+                    (map stub (range k)))
+     :register (list 'goi/RegisterStubs
+                     (list (list 'inst 'reflect/TypeFor (list 'func (vec (if va (concat (butlast tps) ['& (last tps)]) tps)) (vec trs))))
+                     (apply list 'lit '(slice string) names)
+                     (list 'subslice slots)
+                     (apply list 'lit '(slice any) (for [j (range k)] (symbol (str "stub" n "_" j)))))}))
+
+(def common-func-types
+  "Function types every configuration's table adapts (§6.4, besides its members'): the common
+callbacks of sort, strings, slices and Arbace's own fns given to Go."
+  [[:func [] [] false] [:func [] [:bool] false] [:func [:int] [:bool] false] [:func [:int :int] [:bool] false]
+   [:func [:int] [:int] false] [:func [:int :int] [:int] false] [:func [:int32] [:int32] false]
+   [:func [:int32] [:bool] false] [:func [:string] [:string] false] [:func [:string] [:bool] false]
+   [:func [:string] [] false] [:func [:int] [] false] [:func [:float64] [:float64] false]
+   [:func [:float64 :float64] [:float64] false]])
+
+(defn- func-types-in
+  "The unnamed function types of the checker's types cts and their parts (parameters and results
+of function types, elements of composites), each with its data."
+  [cts]
+  (let [acc (volatile! {})]
+    (letfn [(walk [ct depth]
+              (when (and (vector? ct) (< depth 4))
+                (case (nth ct 0)
+                  :func (do (vswap! acc assoc (data ct) ct)
+                            (doseq [x (concat (nth ct 1) (nth ct 2))] (walk x (inc depth))))
+                  (:pointer :slice) (walk (nth ct 1) (inc depth))
+                  (:array :chan) (walk (nth ct 2) (inc depth))
+                  :map (do (walk (nth ct 1) (inc depth)) (walk (nth ct 2) (inc depth)))
+                  nil)))]
+      (doseq [ct cts] (walk ct 0)))
+    @acc))
+
+;; ---------------------------------------------------------------------------------------
+;; The digest (§6.5)
+
+(def ^:private position-keys #{:line :column :end-line :end-column :go/end :go/breaks :go/label-line})
+
+(defn- clean
+  "Form x without position metadata (and without docs unless docs?)."
+  [x docs?]
+  (let [cm (fn [m] (let [m (apply dissoc m position-keys)
+                         m (if docs? m (dissoc m :doc))]
+                     (when (seq m) (into {} (for [[k v] m] [k (if (= k :tag) (clean v docs?) v)])))))
+        wm (fn [y m] (if (instance? arbace.lang.IObj y) (with-meta y (cm m)) y))]
+    (cond
+      (seq? x) (wm (apply list (map #(clean % docs?) x)) (meta x))
+      (vector? x) (wm (mapv #(clean % docs?) x) (meta x))
+      (symbol? x) (wm x (meta x))
+      (map? x) (into {} (for [[k v] x] [k (clean v docs?)]))
+      :else x)))
+
+(defn- local-refs
+  "The unqualified symbols of form x (with its metadata's tags)."
+  [x]
+  (let [acc (volatile! #{})]
+    (letfn [(w [x]
+              (when-let [m (meta x)] (when (:tag m) (w (:tag m))))
+              (cond
+                (symbol? x) (when-not (namespace x) (vswap! acc conj (str x)))
+                (or (seq? x) (vector? x)) (run! w x)
+                (map? x) (run! w (vals x))
+                :else nil))]
+      (w x))
+    @acc))
+
+(defn- used-quals [x]
+  (let [acc (volatile! #{})]
+    (letfn [(w [x]
+              (when-let [m (meta x)] (when (:tag m) (w (:tag m))))
+              (cond
+                (symbol? x) (when-let [q (namespace x)] (vswap! acc conj q))
+                (or (seq? x) (vector? x)) (run! w x)
+                (map? x) (run! w (vals x))
+                :else nil))]
+      (w x))
+    @acc))
+
+(defn- strip-body
+  "A go/func or go/method form without its body, its name ^:extern."
+  [f]
+  (let [h (first f) nm (second f)
+        [doc xs] (strip-doc (drop 2 f))
+        [tps xs] (take-tparams xs)
+        pv (first xs)
+        more (rest xs)
+        res (when (= :results (first more)) (take 2 more))]
+    (apply list (concat [h (vary-meta nm assoc :extern true)]
+                        (when doc [doc])
+                        (when tps [:type-params tps])
+                        [pv] res))))
+
+(defn const-type
+  "The checker's type of constant n of package p: :untyped, the type, or :unknown (invalid)."
+  [env p n]
+  (let [ct (some-> (chk-obj env p n) (e/o :type))]
+    (cond
+      (nil? ct) :unknown
+      (= :invalid ct) :unknown
+      (t/untyped? ct) :untyped
+      :else ct)))
+
+(defn- type-form-in-file
+  "Type data t written in package p's file ctx (its import names; another package's type
+  qualified by its namespace when the file does not import it), or nil."
+  [env p file t]
+  (let [rev (into {} (for [[n path] (:imports file)] [path n]))]
+    (emit-type env (fn [q] (cond (= q p) nil (rev q) (rev q) :else (path->ns q)))
+               t)))
+
+(defn- unqualify [x]
+  ;; (symbol nil "X") from emit-type's alias of the package itself
+  (cond
+    (symbol? x) (if (and (namespace x) (= "" (namespace x))) (symbol (name x)) x)
+    (seq? x) (with-meta (apply list (map unqualify x)) (meta x))
+    (vector? x) (with-meta (mapv unqualify x) (meta x))
+    :else x))
+
+(defn digest-forms
+  "The digest of listed package p: forms (in-ns, go/package, then per file its go/file with the
+  imports used and the declarations kept: the exported ones and the unexported ones they
+  reach, bodies and initializers dropped but for generic declarations; constants one per form
+  with :tag and :val, no init)."
+  [env p docs? list-cfg]
+  (let [pk (pkg-of env p)
+        idx (:index pk)
+        replaced (into {} (for [f (get-replace list-cfg p)] [(str (name-of (second f))) f]))
+        ;; package-level names -> [kind entry]
+        decl-of (fn [n] (or (when-let [x (get-in idx [:types n])] [:type x])
+                            (when-let [x (get-in idx [:funcs n])] [:func x])
+                            (when-let [x (get-in idx [:vars n])] [:var x])
+                            (when-let [x (get-in idx [:consts n])] [:const x])))
+        roots (concat (for [k [:types :funcs :vars :consts] [n _] (get idx k) :when (exported? n)] n))
+        refs-of (fn [n]
+                  (let [[k x] (decl-of n)]
+                    (case k
+                      :type (into (local-refs (:type x))
+                                  (mapcat (fn [[_ m]] (local-refs (if (:generic m) (:form m) (strip-body (:form m)))))
+                                          (get-in idx [:methods n])))
+                      :func (local-refs (if (:tparams x) (:form x) (strip-body (:form x))))
+                      :var (into (local-refs (:tag x)) (when-not (:tag x) (local-refs (:init x))))
+                      :const (into (local-refs (:tag x)) (when-not (:tag x) (local-refs (:init x))))
+                      #{})))
+        kept (loop [todo (vec roots) kept #{}]
+               (if (empty? todo)
+                 kept
+                 (let [n (peek todo) todo (pop todo)]
+                   ;; the blank name is no declaration a reference can reach (NH2: net/http's
+                   ;; var _ Flusher = ..., reached by a blank parameter, kept them all)
+                   (if (or (contains? kept n) (= n "_") (nil? (decl-of n)))
+                     (recur todo kept)
+                     (recur (into todo (remove kept (refs-of n))) (conj kept n))))))
+        cfg (:cfg env)]
+    (concat
+      [(list 'in-ns (list 'quote (symbol (path->ns p))))
+       (list 'go/package (symbol (:name pk)) :path p
+             :config {:goos (:goos cfg) :goarch (:goarch cfg)}
+             :files (vec (map :name (:files pk))))]
+      (mapcat
+        (fn [file]
+          (let [decls (for [f (:forms file)
+                            out (case (head-name f)
+                                  "type" (for [s (type-specs f) :when (kept (:name s))]
+                                           (let [nm (with-meta (symbol (:name s)) (cond-> {} (:alias s) (assoc :alias true)))]
+                                             (apply list (concat ['go/type nm] (when (and docs? (:doc s)) [(:doc s)])
+                                                                 (when (:tparams s) [:type-params (:tparams s)]) [(:type s)]))))
+                                  "func" (let [n (str (name-of (second f)))]
+                                           (when (kept n)
+                                             [(if (get-in idx [:funcs n :tparams])
+                                                ;; a generic function's body, interpreted (§9.3),
+                                                ;; or the list's :replace (reflect.TypeFor, GR8a)
+                                                (or (get replaced n) f)
+                                                (strip-body f))]))
+                                  "method" (let [pv (first (second (take-tparams (second (strip-doc (drop 2 f))))))
+                                                 [base _ generic] (recv-of pv)]
+                                             (when (kept base)
+                                               [(if (or generic (some #{:type-params} f)) f (strip-body f))]))
+                                  "var" (for [s (var-specs f) [i n] (map-indexed vector (:names s))
+                                              :let [nm (str (name-of n))] :when (kept nm)]
+                                          (let [tag (or (:tag (meta n))
+                                                        ;; GR8a: an untagged variable's type the
+                                                        ;; checker's, written, its initializer
+                                                        ;; dropped (unicode's tables: 0.9 s of
+                                                        ;; checking at every first import)
+                                                        (when-let [ct (some-> (chk-obj env p nm) (e/o :type))]
+                                                          (when (and (not= :invalid ct) (not (t/untyped? ct)))
+                                                            (when-let [tf (some-> (type-form-in-file env p file (data ct)) unqualify)]
+                                                              ;; only of the file's own imports,
+                                                              ;; none interpreted but :api-interpreted
+                                                              (when (every? (fn [q] (when-let [ip (get (:imports file) q)]
+                                                                                      (or (not (some #{ip} (:interpret env)))
+                                                                                          (some #{ip} (:api-interpreted list-cfg)))))
+                                                                            (used-quals tf))
+                                                                tf)))))]
+                                            (if tag
+                                              (list 'go/var (with-meta (symbol nm) (cond-> {:tag tag} (and docs? (:doc s)) (assoc :doc (:doc s)))))
+                                              ;; untagged: the initializer kept for its type,
+                                              ;; marked
+                                              (list 'go/var (with-meta (symbol nm) (cond-> {:go/digest-init true} (and docs? (:doc s)) (assoc :doc (:doc s))))
+                                                    (let [init (:init s)]
+                                                      (if (and (seq? init) (= 'values (first init)) (> (count (:names s)) 1))
+                                                        (nth init (inc i))
+                                                        init))))))
+                                  "const" (for [s (var-specs f) n (:names s)
+                                                :let [nm (str (name-of n)) c (get-in idx [:consts nm])]
+                                                :when (and (kept nm) c (= (:file c) file))]
+                                            (let [t (const-type env p nm)
+                                                  tf (cond (:tag c) (:tag c)
+                                                           (or (= t :untyped) (= t :unknown)) nil
+                                                           :else (unqualify (type-form-in-file env p file (data t))))
+                                                  u (when-not (#{:untyped :unknown} t) (t/basic t))
+                                                  mt (cond-> {:val (:val c)}
+                                                       tf (assoc :tag tf)
+                                                       (keyword? u) (assoc :go/underlying (symbol (name u)))
+                                                       (and docs? (:doc c)) (assoc :doc (:doc c)))]
+                                              (if (and (= t :unknown) (not (:tag c)))
+                                                (list 'go/const (with-meta (symbol nm) (assoc mt :go/digest-init true)) (:init c))
+                                                (list 'go/const (with-meta (symbol nm) mt)))))
+                                  nil)
+                            :when out]
+                        (clean (if (and (not docs?) (#{"func" "method"} (head-name out)) (string? (nth out 2 nil)))
+                                 (with-meta (apply list (concat (take 2 out) (drop 3 out))) (meta out))
+                                 out)
+                               docs?))]
+            (when (or (seq decls) (= file (first (:files pk))))
+              (let [;; GR8a: the list's :replace forms that name no declaration of the
+                    ;; package, added to its first file (reflect's goiNilType); a package
+                    ;; without kept declarations keeps its first file (time/tzdata)
+                    decls (if (= file (first (:files pk)))
+                            (concat decls (for [f (get-replace list-cfg p)
+                                                :let [n (str (name-of (second f)))]
+                                                :when (not (or (get-in idx [:funcs n]) (get-in idx [:types n])))]
+                                            (clean f docs?)))
+                            decls)
+                    quals (reduce into #{} (map used-quals decls))
+                    ;; GR8a: an interpretable package is not imported by a listed package's
+                    ;; digest but the list's :api-interpreted (iter, GC63): its types there stay
+                    ;; invalid, as when it was not interpretable (a member naming it is unusable,
+                    ;; never typed by the interpreted twin), and a compiled package's import
+                    ;; checks no interpreted forms (regexp's unexported fields of regexp/syntax)
+                    internal-interp (set (remove (fn [q] (some #{q} (:api-interpreted list-cfg))) (:interpret env)))
+                    ;; a dot import is kept when the kept declarations name one of its package's
+                    ;; exported members unqualified (queue 579: arbace/pyctypes' `. "arbace/py"`, never
+                    ;; a qualifier, was dropped, so its signatures' Object was an invalid type)
+                    refs (delay (reduce into #{} (map local-refs decls)))
+                    dot-used? (fn [path]
+                                (let [di (:index (pkg-of env path))]
+                                  (some (fn [r] (and (exported? r) (nil? (decl-of r))
+                                                     (or (nil? di)
+                                                         (some #(get-in di [% r]) [:types :funcs :vars :consts]))))
+                                        @refs)))
+                    specs (vec (for [[n path] (:specs file)
+                                     :when (if (= "." n) (dot-used? path) (contains? quals n))
+                                     :when (not (internal-interp path))]
+                                 [(symbol n) path]))]
+                (cons (list 'go/file (:name file) :imports specs) decls)))))
+        (:files pk)))))
+
+(defn- clean-lines
+  "Form x without position metadata but :line (traces, GC55), docs kept when docs?."
+  [x docs?]
+  (let [cm (fn [m] (let [m (apply dissoc m (disj position-keys :line))
+                         m (if docs? m (dissoc m :doc))]
+                     (when (seq m) (into {} (for [[k v] m] [k (if (= k :tag) (clean v docs?) v)])))))
+        wm (fn [y m] (if (instance? arbace.lang.IObj y) (with-meta y (cm m)) y))]
+    (cond
+      (seq? x) (wm (apply list (map #(clean-lines % docs?) x)) (meta x))
+      (vector? x) (wm (mapv #(clean-lines % docs?) x) (meta x))
+      (symbol? x) (wm x (meta x))
+      (map? x) (into {} (for [[k v] x] [k (clean-lines v docs?)]))
+      :else x)))
+
+(defn interpret-forms
+  "The digest of interpretable package p (§9.3, GR6; GR8a): its forms whole, positions dropped
+  but lines (traces), its go/package marked :interpret; goi defines it as an interpreted package
+  of its std path. A declaration naming a package neither listed nor interpretable is left out,
+  and that import (internal/race's functions of internal/abi's types); the list's :drop
+  declarations are left out, its :replace ones replace theirs (their :imports added to the
+  file), and an import no declaration of the file uses any more is left out."
+  [env p docs? available0 list-cfg]
+  (let [pk (pkg-of env p)
+        ;; std's vendored packages by their import paths (golang.org/x/...)
+        available (fn [path] (or (available0 path) (available0 (str "vendor/" path))))
+        cfg (:cfg env)
+        replace (get-replace list-cfg p)
+        rimports (into {} (for [[n path] (replace-imports list-cfg p)] [(str n) path]))
+        drop? (set (get-in list-cfg [:drop p]))
+        replaced (into {} (for [f replace] [(str (second f)) f]))
+        decl-name (fn [f] (case (head-name f)
+                            "func" (str (name-of (second f)))
+                            "method" (let [[_ xs] (strip-doc (drop 2 f))
+                                           [_ xs] (take-tparams xs)]
+                                       (str (first (recv-of (first xs))) "." (name-of (second f))))
+                            nil))]
+    (concat
+      [(list 'in-ns (list 'quote (symbol (path->ns p))))
+       (list 'go/package (symbol (:name pk)) :path p
+             :config {:goos (:goos cfg) :goarch (:goarch cfg)}
+             :files (vec (map :name (:files pk)))
+             :interpret true)]
+      (mapcat
+        (fn [file]
+          (let [gone (set (for [[n path] (:specs file) :when (not (available path))] n))
+                forms (vec (for [f (:forms file)
+                                 :when (empty? (filter gone (used-quals f)))
+                                 :when (not (drop? (decl-name f)))]
+                             (clean-lines (if (= "func" (head-name f)) (get replaced (decl-name f) f) f) docs?)))
+                quals (reduce into #{} (map used-quals forms))
+                specs (vec (concat
+                             (for [[n path] (:specs file)
+                                   :when (available path)
+                                   :when (or (#{"_" "."} n) (contains? quals n))]
+                               [(symbol n) path])
+                             (for [[n path] rimports
+                                   :when (contains? quals n)
+                                   :when (not (some #(= n (first %)) (:specs file)))]
+                               [(symbol n) path])))]
+            (cons (list 'go/file (:name file) :imports specs) forms)))
+        (:files pk)))))
+
+;; ---------------------------------------------------------------------------------------
+;; Writing forms
+
+(defn form-text
+  "Form f as text, metadata included (^T for a symbol tag alone, ^:k for a true flag alone, a
+  map otherwise), readable by the Clojure reader."
+  [f]
+  (let [sb (StringBuilder.)]
+    (letfn [(atom-text [x] (binding [*print-length* nil *print-level* nil *print-namespace-maps* false] (pr-str x)))
+            (w-meta [m]
+              (cond
+                (and (= 1 (count m)) (symbol? (:tag m))) (do (.append sb "^") (.append sb (atom-text (:tag m))))
+                (and (= 1 (count m)) (keyword? (key (first m))) (true? (val (first m))))
+                (do (.append sb "^") (.append sb (atom-text (key (first m)))))
+                :else (do (.append sb "^") (w-map m))))
+            (w-map [m]
+              (.append sb "{")
+              (doseq [[i [k v]] (map-indexed vector m)]
+                (when (pos? i) (.append sb " "))
+                (w k) (.append sb " ") (w v))
+              (.append sb "}"))
+            (w-seq [open close xs]
+              (.append sb open)
+              (doseq [[i x] (map-indexed vector xs)]
+                (when (pos? i) (.append sb " "))
+                (w x))
+              (.append sb close))
+            (w [x]
+              (when-let [m (and (instance? arbace.lang.IMeta x) (not-empty (meta x)))]
+                (w-meta m)
+                (.append sb " "))
+              (cond
+                (seq? x) (w-seq "(" ")" x)
+                (vector? x) (w-seq "[" "]" x)
+                (map? x) (w-map x)
+                :else (.append sb (atom-text x))))]
+      (w f))
+    (str sb)))
+
+(defn- write! [f ^String text]
+  (io/make-parents (io/file f))
+  (spit (io/file f) text))
+
+;; ---------------------------------------------------------------------------------------
+;; The interpretable packages of a configuration (GR8a, GOI-SPEC.md "As built: GR8a"; the
+;; survey's §6.1, doc/go/GR8-SURVEY.md)
+
+(defn- bodyless
+  "The body-less declarations of package pk (assembly, or a go:linkname pull): [{:name
+  :linkname}], a method's name as Recv.Name."
+  [pk]
+  (vec (for [file (:files pk) f (:forms file)
+             :when (#{"func" "method"} (head-name f))
+             :let [nm (second f)]
+             :when (:extern (meta nm))]
+         {:name (if (= "method" (head-name f))
+                  (let [[_ xs] (strip-doc (drop 2 f))
+                        [_ xs] (take-tparams xs)]
+                    (str (first (recv-of (first xs))) "." (name-of nm)))
+                  (str (name-of nm)))
+          :linkname (:go/linkname (meta nm))})))
+
+(defn linkname-target
+  "The target [path name] of a go:linkname pull \"local path.name\", or nil (a pull of the
+  runtime's own symbol, \"local\" alone)."
+  [^String ln]
+  (let [parts (str/split (str/trim ln) #"\s+")]
+    (when (= 2 (count parts))
+      (let [t ^String (second parts)
+            slash (.lastIndexOf t "/")
+            dot (.indexOf t "." (int (max 0 slash)))]
+        (when (pos? dot) [(subs t 0 dot) (subs t (inc dot))])))))
+
+(defn- trim-source
+  "Checker source src of package p as the list's :trim leaves it (GOI-SPEC.md, \"Since v1: weak and
+  unique\"): its :files files left out, its :decls declarations (func, var, type: by name) left out of
+  the others, and each file's imports those its kept declarations use (\"_\" and \".\" kept), so that
+  what the left-out parts imported (unique's internal/sync) neither blocks the package nor joins
+  its closure; src itself for a package the list does not trim."
+  [list-cfg p src]
+  (if-let [{:keys [files decls]} (and src (get-in list-cfg [:trim p]))]
+    (let [gone-file (set files)
+          gone (set decls)
+          dname (fn [f] (when (and (seq? f) (#{"func" "var" "type"} (head-name f)))
+                          (some-> (second f) name-of str)))]
+      (assoc src :files
+             (vec (for [fi (:files src)
+                        :when (not (gone-file (str (:name fi))))
+                        :let [ds (vec (remove #(gone (dname %)) (:decls fi)))
+                              quals (reduce into #{} (map used-quals ds))]]
+                    (assoc fi :decls ds
+                           :opts (update (:opts fi) :imports
+                                         (fn [is] (vec (filter #(or (not (vector? %))
+                                                                    (#{"_" "."} (str (first %)))
+                                                                    (contains? quals (str (first %))))
+                                                               is)))))))))
+    src))
+
+(defn classify
+  "The interpretable packages of one configuration (§6.1): every package of root but the listed
+  ones, :out and cmd's, whose body-less declarations are all :replace'd, :drop'ped or go:linkname
+  pulls of an interpretable package's declaration (GC59), and whose imports are all listed,
+  interpretable or unsafe, to a fixpoint; then the user packages among them and the packages
+  they import, transitively. {:interpret [paths] :sources {path src} :refused {path reason}
+  :internal [paths]}: refused, the user packages neither listed, interpretable nor :out, with the
+  first reason; internal, std's internal and vendored packages that are neither (compiled into the
+  program only as what a listed package imports: NH2's net/http/internal/*), so that goi refuses
+  them by Go's rule rather than as unknown."
+  [list-cfg config root]
+  (let [listed (set (:packages list-cfg))
+        out (:out list-cfg)
+        replaced (fn [p] (set (for [f (get-replace list-cfg p)] (str (name-of (second f))))))
+        dropped (fn [p] (set (concat (get-in list-cfg [:drop p]) (get-in list-cfg [:bodyless p]))))
+        paths (->> (load/package-files root "")
+                   (keep load/package-path-of)
+                   (remove #(or (listed %) (contains? out %) (= % "unsafe") (str/starts-with? % "cmd/")))
+                   distinct sort vec)
+        all (set paths)
+        resolve (fn [i] (cond (or (= i "unsafe") (listed i) (contains? all i)) i
+                              (contains? all (str "vendor/" i)) (str "vendor/" i)
+                              :else i))
+        infos (into {}
+                    (for [p paths
+                          :let [src (trim-source list-cfg p (load/package-source root p config))]
+                          :when (and src (seq (:files src)))
+                          :let [pk (source-package src)
+                                imports (set (for [fi (:files pk) [n i] (:specs fi) :when (not= i "C")] (resolve i)))
+                                bl (remove #(or ((replaced p) (:name %)) ((dropped p) (:name %))) (bodyless pk))
+                                pulls (keep #(some-> (:linkname %) linkname-target) bl)
+                                blocked (seq (remove #(some-> (:linkname %) linkname-target) bl))]]
+                      [p {:src src :pk pk :imports imports :pulls pulls :blocked blocked}]))
+        ok (loop [s (set (for [[p i] infos :when (not (:blocked i))] p))]
+             (let [s2 (set (filter (fn [p]
+                                     (let [i (infos p)]
+                                       (and (every? #(or (= % "unsafe") (listed %) (s %)) (:imports i))
+                                            (every? (fn [[tp _]] (s tp)) (:pulls i)))))
+                                   s))]
+               (if (= s s2) s (recur s2))))
+        ;; the closure the user packages need, the pulls' targets with them
+        need (loop [todo (vec (concat (filter user-path? ok) (filter ok (:api-interpreted list-cfg)))) acc #{}]
+               (if-let [p (peek todo)]
+                 (if (acc p)
+                   (recur (pop todo) acc)
+                   (let [i (infos p)]
+                     (recur (into (pop todo) (concat (filter ok (:imports i)) (map first (:pulls i)))) (conj acc p))))
+                 acc))
+        why (fn [p]
+              (let [i (infos p)]
+                (cond
+                  (nil? i) "no files in this configuration"
+                  (:blocked i) (str "a function without a body: " (:name (first (:blocked i))))
+                  :else (let [bad (first (remove #(or (= % "unsafe") (listed %) (ok %)) (:imports i)))]
+                          (str "it imports " bad)))))]
+    {:interpret (vec (sort need))
+     :sources (into {} (for [p need] [p (:src (infos p))]))
+     :refused (into (sorted-map) (for [p paths :when (and (user-path? p) (not (ok p)))] [p (why p)]))
+     :internal (vec (sort (remove need (remove user-path? paths))))}))
+
+;; ---------------------------------------------------------------------------------------
+;; One configuration's table
+
+(defn- cfg-name [{:keys [goos goarch]}] (str goos "_" goarch))
+
+(def ^:private program-root
+  "The forms root of the program's own listed packages (§6.3: go/'s forms): arbace (GR5),
+  repr/go's (GP7, under arbace/repr/), OCaml's interpreter arbace/oi (OC170), pyi's arbace/py and arbace/libm, ci's
+  arbace/ci and arbace/crt (queue 214), the crypto/tls pyi's _ssl imports, arbace/pytls (queue 552)."
+  {:dir "."})
+
+(def ^:private user-root
+  "A user's program's root of Go forms (--program-root DIR: DIR/go/..., bin/arbace-go
+  --build-program, REAP7b, RPS92 (b)), whose packages --program-list lists, or nil."
+  (atom nil))
+
+(defn program-path?
+  "Whether import path p is one of the program's packages of Go forms in go/ that the table may
+  list or they import: arbace (§7.3), repr/go's native reader's (arbace/repr/..., GP7), OCaml's interpreter oi
+  (arbace/oi, OC165 (a), OC170; doc/ocaml/OCAML-SURVEY.md, \"As built: the embedding's gaps\"), pyi's runtime arbace/py
+  and the libm port it imports, arbace/libm (PYS28 (a)), and ci's back end arbace/ci and arbace/crt (queue 208's
+  DECISION 1 (a); doc/python/PYTHON-SURVEY.md, \"As built: 214\"), and since queue 521 (DECISION 521-2 (b)) the C library host
+  arbace/clib with every package below it (the C worlds' node programs, their cf2g packages arbace/clib/LIB/aot and
+  arbace/clib/worlds, which links those) and arbace/pyctypes, and since py-speed-1126 the glue of _bz2, _lzma and _zstd,
+  arbace/pybz2, arbace/pylzma and arbace/pyzstd (doc/python/PYTHON-SURVEY.md, \"As built: py-speed-1126\")."
+  [^String p]
+  (or (= p "arbace") (str/starts-with? p "arbace/repr/") (= p "arbace/clib") (str/starts-with? p "arbace/clib/")
+      (contains? #{"arbace/oi" "arbace/py" "arbace/libm" "arbace/ci" "arbace/crt" "arbace/pyctypes"
+                   "arbace/pybz2" "arbace/pylzma" "arbace/pyzstd"} p)
+      ;; queue 552: the crypto/tls _ssl runs over, vendored with its dependencies (arbace/pytls and arbace/pytls/internal/...)
+      (= p "arbace/pytls") (str/starts-with? p "arbace/pytls/")))
+
+(defn- without-tests
+  "src without its _test.go files (a package's :test-files, which go build leaves out of the package: an exported Test
+  function of one is no member of the compiled package), counted among :excluded as the files a configuration leaves out
+  are (its :init-order then checked as the order of what is left)."
+  [src]
+  (when src
+    (let [fs (vec (remove #(str/ends-with? (str (:name %)) "_test.go") (:files src)))]
+      (assoc src :files fs :excluded (+ (or (:excluded src) 0) (- (count (:files src)) (count fs)))))))
+
+(defn- source-of
+  "The source of listed package path (or of one it imports): the root's, the program's own go/'s
+  (program-path?, its _test.go files left out: without-tests), else a user's program's (--program-root) when the root
+  has none."
+  [root path config]
+  (if (program-path? path)
+    (without-tests (load/package-source program-root path config))
+    (or (load/package-source root path config)
+        (when-let [u @user-root] (load/package-source u path config)))))
+
+(defn load-env
+  "The listed packages (and the list's :resolve ones) in one configuration, checked by goi's
+  checker from the root's forms with their imports: {:cfg :session :pkgs {path pkg}}, each
+  package its files' forms (source-package) and their declaration forms (index-package)."
+  [list-cfg cfg root]
+  (let [config (merge {:goos (:goos cfg) :goarch (:goarch cfg)}
+                      (if (= "amd64" (:goarch cfg)) {:goamd64 "v1"} {:goarm64 "v8.0"}))
+        session (ck/session (fn [path _] (source-of root path config)))
+        paths (vec (distinct (concat (:packages list-cfg) (:resolve list-cfg))))
+        ;; the packages checked in parallel, each its imports first (the session's cache); a
+        ;; user's program's package that does not check is left out, with why (:refused-program)
+        user (set (:program-packages list-cfg))
+        refused (atom (sorted-map))
+        checked (with-checker (doall (pmap (fn [p]
+                                             (if (user p)
+                                               (try (let [cp (ck/ensure-package session p nil [])
+                                                          errs (when cp (:errors (:result @cp)))]
+                                                      (cond
+                                                        (nil? cp) (do (swap! refused assoc p "no files in this configuration") nil)
+                                                        ;; the checker's errors are its result's, not thrown
+                                                        (seq errs) (let [{:keys [file line msg]} (first errs)]
+                                                                     (swap! refused assoc p (str file ":" line ": " msg
+                                                                                                 (when (next errs) (str " (and " (count (next errs)) " more)"))))
+                                                                     nil)
+                                                        :else cp))
+                                                    (catch Throwable ex
+                                                      (swap! refused assoc p (or (.getMessage ex) (str ex)))
+                                                      nil))
+                                               (ck/ensure-package session p nil [])))
+                                           paths)))
+        pkgs (into {} (for [[p cp] (map vector paths checked)
+                            :when cp
+                            :let [pk (source-package (source-of root p config))]]
+                        [p (assoc pk :index (index-package pk))]))
+        ;; the interpretable packages (GR8a): classified from their forms, not checked here (goi
+        ;; checks them when a program imports them)
+        cls (classify list-cfg config root)
+        pkgs (into pkgs (for [p (:interpret cls)] [p (source-package (get (:sources cls) p))]))]
+    {:cfg cfg :session session :pkgs pkgs :interpret (:interpret cls) :refused (:refused cls)
+     :internal (:internal cls) :refused-program @refused}))
+
+(defn config-table
+  "The members of one configuration's listed packages: {:members {path members}}."
+  [list-cfg env]
+  (let [missing (remove (:pkgs env) (:packages list-cfg))]
+    (when (seq missing)
+      (throw (ex-info (str "goi table: no forms of " (str/join ", " missing) " for " (cfg-name (:cfg env))) {})))
+    {:members (into (sorted-map)
+                    (for [p (:packages list-cfg)]
+                      [p (package-members env p list-cfg)]))}))
+
+(defn- alias-table
+  "Import names for the table's files: each path's last element (made unique by its path's
+  other elements), goi's and reflect's fixed."
+  [paths]
+  (let [base (fn [^String p] (let [els (str/split p #"/") l (last els)]
+                               (str/replace (if (re-matches #"v\d+" l) (str (nth els (- (count els) 2)) l) l) #"[.-]" "_")))
+        fixed {"arbace/goi" "goi" "reflect" "reflect" "unsafe" "unsafe"}]
+    (loop [ps (sort (distinct paths)) taken (set (vals fixed)) m fixed]
+      (if-let [p (first ps)]
+        (if (contains? m p)
+          (recur (rest ps) taken m)
+          (let [b (base p)
+                b (if (#{"goi" "fr" "f" "a" "r" "g" "any" "error" "string" "int" "bool"} b) (str b "_") b)
+                nm (loop [c b k 2] (if (contains? taken c) (recur (str b k) (inc k)) c))]
+            (recur (rest ps) (conj taken nm) (assoc m p nm))))
+        m))))
+
+(defn- build-line [cfgs all-cfgs]
+  (let [by-goos (group-by :goos cfgs)
+        all-by-goos (group-by :goos all-cfgs)]
+    (when-not (= (set cfgs) (set all-cfgs))
+      (str "//go:build "
+           (str/join " || "
+                     (for [[goos cs] (sort-by key by-goos)]
+                       (if (= (set (map :goarch cs)) (set (map :goarch (get all-by-goos goos))))
+                         goos
+                         (str "(" goos " && " (str/join " || " (map :goarch (sort-by :goarch cs))) ")"))))))))
+
+(defn- iface-forms
+  "The listed interfaces' methods of package p (members m in env): for each exported interface
+  type whose methods the table can write, their names and func types registered at init, for
+  reify (G13, GR7b): goi never asks reflect for a type's methods (S39). (Its wrappers, GR4's,
+  ended at GR9b: an interpreted value is itself in a compiled interface, GC69.)"
+  [p m al env]
+  (let [a (al p)
+        by-type (group-by :type (filter :iface (:methods m)))]
+    (for [[tn ms] (sort-by key by-type)
+          :let [sigs (for [mm ms]
+                       (let [[_ ps rs va] (:sig mm)
+                             tps (mapv #(emit-type env al %) ps)
+                             trs (mapv #(emit-type env al %) rs)]
+                         (when (and (every? some? tps) (every? some? trs))
+                           [mm tps trs va])))]
+          :when (every? some? sigs)]
+      (list 'go/func 'init []
+            (list 'goi/RegisterIfaceMethods (list (list 'inst 'reflect/TypeFor (symbol a tn)))
+                  (apply list 'lit '(slice string) (map (fn [[mm]] (:mname mm)) sigs))
+                  (apply list 'lit '(slice reflect/Type)
+                         (for [[_ tps trs va] sigs]
+                           (list (list 'inst 'reflect/TypeFor
+                                       (list 'func (vec (if va (concat (butlast tps) ['& (last tps)]) tps)) (vec trs)))))))))))
+
+(defn package-table-forms
+  "One package's table in one configuration: the var holding its goi.Package (members m,
+  the package's import name (al p), the invokers' names inv-name by signature key), and the
+  registration of its interfaces' methods."
+  [p m al inv-name]
+  (let [a (al p)
+        gv (fn [nm] (symbol (str (str/replace p #"[/.-]" "_") "_" nm)))
+        mem (fn [n value k] (list 'lit '_ n value (if-let [i (and k (inv-name k))] i 'nil)))
+        recv (fn [mm] (if (:pointer mm) (list '* (symbol a (:type mm))) (symbol a (:type mm))))]
+    (let [forms [(list 'go/var (with-meta (gv "pkg") {:tag 'goi/Package})
+           (list 'lit 'goi/Package
+                 :Path p :Name (str (:pkg-name m))
+                 :Funcs (apply list 'lit '(slice goi/Member)
+                               (for [f (:funcs m)]
+                                 (mem (:name f) (let [v (:value f)] (if (vector? v) (symbol a (nth v 2)) v)) (:key f))))
+                 :Vars (apply list 'lit '(slice goi/Member)
+                              (for [v (:vars m)] (mem (:name v) (list 'addr (symbol a (:name v))) nil)))
+                 :Types (apply list 'lit '(slice goi/TypeMember)
+                               (for [t (:types m)]
+                                 (list 'lit '_ (:name t)
+                                       (if (:var t)
+                                         (list '.Elem (list 'reflect/TypeOf (list 'addr (symbol a (:var t)))))
+                                         (list (list 'inst 'reflect/TypeFor (symbol a (:name t))))))))
+                 :Methods (apply list 'lit '(slice goi/Member)
+                                 (for [mm (:methods m)]
+                                   (let [r (recv mm)
+                                         i (inv-name (:key mm))]
+                                     (list 'lit '_ (:name mm) (if-let [o (:override mm)] (symbol "goi" o) (list 'method-expr r (symbol (:mname mm))))
+                                           (if i (list 'inst i r) 'nil)))))))]]
+    (vec (concat [(first forms)] (iface-forms p m al (:env m)))))))
+
+(defn- set-tag
+  "A file name's tag for a set of configurations: s and the bits of its configurations in the
+  order given (never a GOOS or GOARCH, which Go would read as a constraint)."
+  [cfgs all-cfgs]
+  (str "s" (reduce + (for [[i c] (map-indexed vector all-cfgs) :when (some #{c} cfgs)] (bit-shift-left 1 i)))))
+
+(declare run*)
+
+(defn run
+  "Generates the table and the digests (the namespace's doc string)."
+  [{:keys [list-file out configs no-invokers min-sharing no-docs program-list program-root]}]
+  (reset! user-root (when program-root {:dir program-root}))
+  (with-checker (run* list-file out configs no-invokers min-sharing no-docs program-list)))
+
+(defn- run*
+  [list-file out configs no-invokers min-sharing no-docs program-list]
+  (let [t0 (System/currentTimeMillis)
+        list-cfg (read-string (slurp list-file))
+        ;; a user's program's packages (--program-list FILE, {:packages [path ...]}: bin/arbace-go
+        ;; --build-program, REAP7b): listed after the list's, each that checks in every
+        ;; configuration (the others left out: report.edn's :refused-program)
+        user-paths (when program-list (vec (:packages (read-string (slurp program-list)))))
+        list-cfg (cond-> list-cfg
+                   (seq user-paths) (-> (update :packages #(vec (distinct (concat % user-paths))))
+                                        (assoc :program-packages user-paths)))
+        all-cfgs (mapv :cfg configs)
+        envs (vec (for [{:keys [cfg root]} configs] (load-env list-cfg cfg root)))
+        refused-program (apply merge (sorted-map) (map :refused-program envs))
+        _ (doseq [[p why] refused-program]
+            (println (str "goi table: the program's package " p " is not listed (interpreted): " why)))
+        list-cfg (update list-cfg :packages #(vec (remove (set (keys refused-program)) %)))
+        tables (mapv #(config-table list-cfg %) envs)
+        ;; the signatures of every configuration: key -> {:cfgs #{} :method? :ftype :env}
+        sig-entries (volatile! (sorted-map))
+        note-sig! (fn [env ftype cft method?]
+                    (let [k (str (if method? "m" "f") (sig-key ftype))]
+                      (vswap! sig-entries update k
+                              (fn [e] (-> (or e {:ftype ftype :cft cft :method method? :env env :uses {}})
+                                          (update :cfgs (fnil conj #{}) (:cfg env))
+                                          (update-in [:uses (cfg-name (:cfg env))] (fnil inc 0)))))
+                      k))
+        ;; per configuration, per package: the member data with signature keys
+        pkg-data (vec (for [[env tbl] (map vector envs tables)]
+                        (into (sorted-map)
+                              (for [[p m] (:members tbl)]
+                                [p (assoc m
+                                          :funcs (mapv #(assoc % :key (note-sig! env (:ftype %) (:cft %) false)) (:funcs m))
+                                          :methods (mapv #(assoc % :key (note-sig! env (:sig %) (:cft %) true)) (:methods m)))]))))
+        ;; which signatures get a typed invoker: writable, kinds known, used often enough
+        writable (fn [{:keys [ftype cft env]}]
+                   (let [[_ ps rs va] ftype
+                         a (fn [q] (str "P" (Math/abs (hash q))))
+                         tps (map #(emit-type env a %) ps)
+                         trs (map #(emit-type env a %) rs)]
+                     (and (every? some? tps) (every? some? trs) (sig-kinds cft))))
+        invoked (into (sorted-map)
+                      (for [[k e] @sig-entries
+                            :when (not no-invokers)
+                            ;; GS4 (b): only the signatures that many members share (in one
+                            ;; configuration), the list's :min-sharing unless --min-sharing
+                            :when (>= (apply max (vals (:uses e))) (or min-sharing (:min-sharing list-cfg) 1))
+                            :when (writable e)]
+                        [k e]))
+        inv-name (into {} (map-indexed (fn [i k] [k (symbol (str (if (:method (get invoked k)) "minv" "inv") i))]) (keys invoked)))
+        ;; the typed adapters (GR5): the function types of the members' parameters and results, and
+        ;; the common ones, each writable one in the configurations that have it
+        adapt-entries (let [acc (volatile! (sorted-map))]
+                        (doseq [[env pd] (map vector envs pkg-data)
+                                :let [cts (concat common-func-types
+                                                  (for [[_ m] pd x (concat (:funcs m) (:methods m))
+                                                        :let [cft (:cft x)] :when (vector? cft)
+                                                        y (concat (nth cft 1) (nth cft 2))] y))]
+                                [d ct] (func-types-in cts)
+                                :when (let [[_ ps rs] d
+                                            a (fn [q] (str "P" (Math/abs (hash q))))]
+                                        (and (every? some? (map #(emit-type env a %) (concat ps rs)))
+                                             (sig-kinds ct)))]
+                          (vswap! acc update (pr-str d)
+                                  (fn [e] (-> (or e {:data d :ct ct :env env})
+                                              (update :cfgs (fnil conj #{}) (:cfg env))))))
+                        @acc)
+        adapt-name (into {} (map-indexed (fn [i k] [k (symbol (str "adapt" i))]) (keys adapt-entries)))
+        ;; the methods' stubs (GR9a): the listed interfaces' method signatures and the list's
+        ;; common ones, each writable one in the configurations that have it
+        stub-cfg (:stubs list-cfg)
+        stub-entries (let [acc (volatile! (sorted-map))]
+                       (doseq [[env pd] (map vector envs pkg-data)
+                               :let [cts (concat (for [[names d] (:common stub-cfg)] [names (data-type env d)])
+                                                 (for [[_ m] pd mm (:methods m) :when (:iface mm)
+                                                       :let [cft (:cft mm)] :when (vector? cft)] [[(:mname mm)] cft]))]
+                               [names ct] cts
+                               :let [d (data ct) [_ ps rs] d
+                                     a (fn [q] (str "P" (Math/abs (hash q))))]
+                               :when (and (every? some? (map #(emit-type env a %) (concat ps rs)))
+                                          (sig-kinds ct))]
+                         (vswap! acc update (pr-str d)
+                                 (fn [e] (-> (or e {:data d :ct ct :env env})
+                                             (update :cfgs (fnil conj #{}) (:cfg env))
+                                             (update :names (fnil into (sorted-set)) names)))))
+                       @acc)
+        stub-count (fn [d] (get (:slots-of stub-cfg) d (:slots stub-cfg 16)))
+        ;; the paths the table's files import
+        all-paths (volatile! #{})
+        alias-of (fn [p] (vswap! all-paths conj p) p)
+        _ (doseq [[k e] invoked] (let [[_ ps rs] (:ftype e)] (doseq [t (concat ps rs)] (emit-type (:env e) alias-of t))))
+        _ (doseq [[_ e] adapt-entries] (let [[_ ps rs] (:data e)] (doseq [t (concat ps rs)] (emit-type (:env e) alias-of t))))
+        _ (doseq [[_ e] stub-entries] (let [[_ ps rs] (:data e)] (doseq [t (concat ps rs)] (emit-type (:env e) alias-of t))))
+        _ (doseq [pd pkg-data [p _] pd] (alias-of p))
+        ;; the wrappers' method types (GR4)
+        _ (doseq [[env pd] (map vector envs pkg-data) [_ m] pd mm (:methods m) :when (:iface mm)
+                  :let [[_ ps rs] (:sig mm)] t (concat ps rs)]
+            (emit-type env alias-of t))
+        aliases (alias-table (concat @all-paths ["arbace/goi" "reflect"]))
+        al #(get aliases %)
+        ;; the invokers' forms, grouped by the configurations that need them
+        inv-forms (for [[k e] invoked]
+                    (let [[_ ps rs va] (:ftype e)
+                          env (:env e)
+                          tps (mapv #(emit-type env al %) ps)
+                          trs (mapv #(emit-type env al %) rs)
+                          [tps kinds] (if (:method e)
+                                        [(vec (cons 'Rcv tps)) (update (sig-kinds (:cft e)) :params #(vec (cons :R %)))]
+                                        [tps (sig-kinds (:cft e))])]
+                      [(:cfgs e) (invoker-form (inv-name k) (:method e) tps trs kinds va)]))
+        ;; the adapters' forms and their registration, grouped by the configurations that have them
+        adapt-forms (for [[k e] adapt-entries]
+                      (let [[_ ps rs] (:data e)
+                            env (:env e)
+                            tps (mapv #(emit-type env al %) ps)
+                            trs (mapv #(emit-type env al %) rs)
+                            ftype (emit-type env al (:data e))]
+                        [(:cfgs e) (adapter-form (adapt-name k) (:ct e) tps trs) ftype (adapt-name k)]))
+        ;; the stubs' forms and their registration, grouped by the configurations that have them
+        stub-forms* (for [[i [_ e]] (map-indexed vector stub-entries)]
+                      (let [[_ ps rs] (:data e)
+                            env (:env e)
+                            tps (mapv #(emit-type env al %) ps)
+                            trs (mapv #(emit-type env al %) rs)]
+                        [(:cfgs e) (stub-forms i (stub-count (:data e)) (:ct e) tps trs (:names e))]))
+        ;; (configuration set, file stem) -> forms; the packages' tables grouped by identical text
+        files (volatile! (sorted-map))
+        add-file! (fn [stem cfgs forms]
+                    (let [cs (sort-by cfg-name cfgs)]
+                      (vswap! files assoc [stem (mapv cfg-name cs)] [cs forms])))
+        _ (doseq [p (:packages list-cfg)]
+            (let [by-text (group-by second
+                                    (for [[env pd] (map vector envs pkg-data)]
+                                      [(:cfg env) (package-table-forms p (assoc (get pd p) :pkg-name (:name (pkg-of env p)) :env env) al inv-name)]))]
+              (doseq [[forms entries] by-text]
+                (add-file! (str (str/replace p #"[/.-]" "_")) (map first entries) forms))))
+        _ (doseq [[cfgs fs] (group-by first inv-forms)]
+            (add-file! "invokers" cfgs (map second fs)))
+        _ (doseq [[cfgs fs] (group-by first adapt-forms)]
+            (add-file! "adapters" cfgs
+                       (concat (map second fs)
+                               [(apply list 'go/func 'init []
+                                       (for [[_ _ ftype nm] fs]
+                                         (list 'goi/RegisterAdapter (list (list 'inst 'reflect/TypeFor ftype)) nm)))])))
+        _ (doseq [[cfgs fs] (group-by first stub-forms*)]
+            (add-file! "stubs" cfgs
+                       (concat (mapcat (comp :forms second) fs)
+                               [(apply list 'go/func 'init [] (map (comp :register second) fs))])))
+        ;; the digests, one per configuration, embedded by its own file
+        digests (vec (for [env envs]
+                       (let [chunks (concat
+                                      (for [p (:packages list-cfg)]
+                                        [p (str (str/join "\n" (map form-text (digest-forms env p (not no-docs) list-cfg))) "\n")])
+                                      ;; the interpretable packages, whole (§9.3, GR8a)
+                                      (for [p (:interpret env)]
+                                        [p (str (str/join "\n" (map form-text (interpret-forms env p (not no-docs)
+                                                                                               (set (concat ["unsafe"] (:packages list-cfg) (:interpret env)))
+                                                                                               list-cfg)))
+                                                "\n")])
+                                      ;; the packages out of scope and their reasons (GR8a: refused at the
+                                      ;; import), not an import path
+                                      [["goi:out" (str (form-text (into (sorted-map) (:out list-cfg))) "\n")]]
+                                      ;; std's internal and vendored packages neither listed nor
+                                      ;; interpretable (NH2: refused by Go's rule at the import,
+                                      ;; not unknown), not an import path
+                                      [["goi:internal" (str (form-text (vec (:internal env))) "\n")]])
+                             index (loop [cs chunks at 0 idx (sorted-map)]
+                                     (if-let [[p c] (first cs)]
+                                       (recur (rest cs) (+ at (count c)) (assoc idx p [at (+ at (count c))]))
+                                       idx))]
+                         ;; the first line indexes the packages' texts (their offsets after it)
+                         [(:cfg env) (apply str (form-text index) "\n" (map second chunks))])))
+        gen-dir (io/file out "go/arbace/gotable")
+        _ (when (.exists gen-dir) (doseq [f (reverse (file-seq gen-dir))] (io/delete-file f true)))
+        digest-files (vec (for [[cfg text] digests]
+                            (let [nm (str "digest_" (cfg-name cfg) ".edn.z")
+                                  b (zlib/deflate (.getBytes ^String text "UTF-8"))]
+                              (io/make-parents (io/file gen-dir nm))
+                              (with-open [o (java.io.FileOutputStream. (io/file gen-dir nm))] (.write o ^bytes b))
+                              {:cfg cfg :file nm :bytes (count (.getBytes ^String text "UTF-8")) :compressed (alength ^bytes b)})))
+        ;; the stems of the files written, with their imports
+        stems (volatile! [])
+        file-text (fn [stem cfgs forms]
+                    (let [quals (reduce into #{} (map used-quals forms))
+                          imports (vec (for [[p n] (sort-by val aliases) :when (contains? quals n)]
+                                         ;; an import name other than the package's (its path's last
+                                         ;; element) is written: ^:alias (SPEC.md §4.3)
+                                         (if (= n (last (str/split p #"/")))
+                                           [(symbol n) p]
+                                           (with-meta [(symbol n) p] {:alias true}))))
+                          line (build-line cfgs all-cfgs)
+                          fname (str stem "_" (set-tag cfgs all-cfgs))]
+                      (vswap! stems conj fname)
+                      [fname
+                       (str ";; Generated by arbace.go.table (bin/goi table, doc/go/GOI-SPEC.md §6); do not edit.\n"
+                            "(in-ns 'go.arbace.gotable)\n\n"
+                            (form-text (apply list 'go/file (str fname ".go")
+                                              (concat (when line [:build [line]]) [:imports imports])))
+                            "\n\n"
+                            (str/join "\n\n" (map #(form-text (clean % true)) forms)) "\n")]))
+        texts (vec (for [[[stem _] [cfgs forms]] @files] (file-text stem cfgs forms)))
+        ;; the registration: each configuration's file registers its packages and its digest
+        reg-texts (vec (for [[cfg df] (map vector all-cfgs digest-files)]
+                         (let [line (build-line [cfg] all-cfgs)
+                               fname (str "register_" (set-tag [cfg] all-cfgs))
+                               pkgs (for [p (:packages list-cfg)] (symbol (str (str/replace p #"[/.-]" "_") "_pkg")))]
+                           (vswap! stems conj fname)
+                           [fname
+                            (str ";; Generated by arbace.go.table (bin/goi table, doc/go/GOI-SPEC.md §6); do not edit.\n"
+                                 "(in-ns 'go.arbace.gotable)\n\n"
+                                 (form-text (apply list 'go/file (str fname ".go")
+                                                   (concat (when line [:build [line]])
+                                                           [:imports '[[_ "embed"] [goi "arbace/goi"]]])))
+                                 "\n\n"
+                                 (form-text (list 'go/var (with-meta 'digest {:tag 'string :go/embed [(:file df)]})))
+                                 "\n\n"
+                                 (form-text (list 'go/func 'init []
+                                                  (list 'goi/SetDigest 'digest)
+                                                  (apply list 'goi/Register (map #(list 'addr %) pkgs))))
+                                 "\n")])))
+        all-texts (concat texts reg-texts)]
+    ;; the package's per-configuration package vars hold the right config's tables: each
+    ;; package var is defined in the file of its configuration set
+    (doseq [[fname text] all-texts]
+      (write! (io/file gen-dir (str fname ".ae")) text))
+    (write! (io/file out "go/arbace/gotable.ae")
+            (str ";; Generated by arbace.go.table (bin/goi table, doc/go/GOI-SPEC.md §6); do not edit.\n"
+                 "(ns go.arbace.gotable (:require [arbace.go :as go]))\n\n"
+                 (form-text (list 'go/package 'gotable :path "arbace/gotable"
+                                  :files (vec (sort (map #(str % ".go") @stems)))
+                                  :embed-files (vec (for [d digest-files] [(:file d) nil]))))
+                 "\n\n"
+                 (str/join "\n" (for [s (sort @stems)] (form-text (list 'load (str "gotable/" s)))))
+                 "\n"))
+    (let [report {:configs (mapv cfg-name all-cfgs)
+                  :packages (count (:packages list-cfg))
+                  :signatures (count @sig-entries)
+                  :invokers (count invoked)
+                  :invokers-functions (count (remove (comp :method val) invoked))
+                  :invokers-methods (count (filter (comp :method val) invoked))
+                  :adapters (count adapt-entries)
+                  :stubs (into (sorted-map) (for [[k e] stub-entries] [k (stub-count (:data e))]))
+                  :files (count all-texts)
+                  :members (into (sorted-map)
+                                 (for [[env pd] (map vector envs pkg-data)]
+                                   [(cfg-name (:cfg env))
+                                    {:funcs (reduce + (map (comp count :funcs) (vals pd)))
+                                     :vars (reduce + (map (comp count :vars) (vals pd)))
+                                     :types (reduce + (map (comp count :types) (vals pd)))
+                                     :methods (reduce + (map (comp count :methods) (vals pd)))
+                                     :without-invoker (count (for [m (vals pd) x (concat (:funcs m) (:methods m)) :when (not (invoked (:key x)))] x))}]))
+                  :skipped (into (sorted-map) (for [[p m] (first pkg-data) :when (seq (:skipped m))] [p (:skipped m)]))
+                  :digests (mapv #(update % :cfg cfg-name) digest-files)
+                  ;; GR8a: the interpretable packages of each configuration, the user packages
+                  ;; neither listed, interpretable nor out of scope (with why), and the
+                  ;; interpretable packages whose types the listed packages' API names (one type
+                  ;; twice, the survey's §5: iter's generic types only, GC63)
+                  :interpret (into (sorted-map) (for [env envs] [(cfg-name (:cfg env)) (count (:interpret env))]))
+                  :refused (into (sorted-map) (for [env envs] [(cfg-name (:cfg env)) (:refused env)]))
+                  :api-interpreted (into (sorted-map)
+                                         (for [env envs
+                                               :let [ip (set (:interpret env))
+                                                     named (sort (distinct (for [p (:packages list-cfg)
+                                                                                 f (digest-forms env p false list-cfg)
+                                                                                 :when (and (seq? f) (= 'go/file (first f)))
+                                                                                 [_ path] (:imports (apply hash-map (nnext f)))
+                                                                                 :when (ip path)]
+                                                                             path)))]]
+                                           [(cfg-name (:cfg env)) (vec named)]))
+                  :seconds (quot (- (System/currentTimeMillis) t0) 1000)}
+          report (cond-> report
+                   (seq user-paths) (assoc :program (vec (remove refused-program user-paths))
+                                           :refused-program refused-program))]
+      (write! (io/file out "report.edn") (str (form-text (dissoc report :seconds)) "\n"))
+      (println (str "goi table: " (:packages report) " packages, " (:signatures report) " signatures, "
+                    (:invokers report) " invokers, " (:adapters report) " adapters, " (count (:stubs report)) " stub families ("
+                    (reduce + (vals (:stubs report))) " stubs), " (:files report) " files; digests "
+                    (str/join ", " (for [d digest-files] (str (cfg-name (:cfg d)) " " (:bytes d) " bytes (" (:compressed d) " compressed)")))
+                    "; " (:seconds report) " s"))
+      report)))
+
+(defn parse-args [args]
+  (loop [[a & more] args opts {:configs []}]
+    (case a
+      nil opts
+      "--list" (recur (rest more) (assoc opts :list-file (first more)))
+      "--out" (recur (rest more) (assoc opts :out (first more)))
+      "--config" (let [[c r] (str/split (first more) #"=" 2)
+                       [goos goarch] (str/split c #"/")
+                       [dir ov] (str/split r #",")]
+                   (recur (rest more) (update opts :configs conj {:cfg {:goos goos :goarch goarch} :root {:dir dir :overlay ov}})))
+      "--no-invokers" (recur more (assoc opts :no-invokers true))
+      "--no-docs" (recur more (assoc opts :no-docs true))
+      "--min-sharing" (recur (rest more) (assoc opts :min-sharing (Long/parseLong (first more))))
+      ;; a user's program's packages and their root (REAP7b, RPS92 (b))
+      "--program-list" (recur (rest more) (assoc opts :program-list (first more)))
+      "--program-root" (recur (rest more) (assoc opts :program-root (first more)))
+      (throw (ex-info (str "goi table: unknown option " a) {})))))
+
+(defn -main [& args]
+  (run (parse-args args))
+  (shutdown-agents))

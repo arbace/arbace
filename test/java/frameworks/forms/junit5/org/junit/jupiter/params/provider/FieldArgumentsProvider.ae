@@ -1,0 +1,135 @@
+;; Converted from junit-jupiter-params-5.13.4-sources.jar!org/junit/jupiter/params/provider/FieldArgumentsProvider.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.params.provider)
+
+(import '(java.lang.reflect Field Method ParameterizedType)
+        '(java.util Arrays Iterator Optional)
+        '(java.util.function Function Predicate Supplier)
+        '(java.util.stream BaseStream Stream)
+        '(org.junit.jupiter.api.extension ExtensionContext)
+        '(org.junit.jupiter.params.support ParameterDeclarations)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.support ModifierSupport ReflectionSupport)
+        '(org.junit.platform.commons.util ClassLoaderUtils
+                                          CollectionUtils
+                                          Preconditions
+                                          ReflectionUtils
+                                          ReflectionUtils$HierarchyTraversalMode))
+
+(defclass FieldArgumentsProvider
+  :extends (AnnotationBasedArgumentsProvider FieldSource)
+
+  (method ^:protected provideArguments ^{:tag (Stream (? extends Arguments))} [this
+                                                                               ^ParameterDeclarations parameters
+                                                                               ^ExtensionContext context
+                                                                               ^FieldSource fieldSource]
+    (let [^{:tag (Class ?)} testClass (.getRequiredTestClass context)
+          testInstance (.orElse (.getTestInstance context) nil)
+          ^:mutable fieldNames (.value fieldSource)]
+      (when (== (alength fieldNames) 0)
+        (let [^{:tag (Optional Method)} testMethod (.getTestMethod context)]
+          (Preconditions/condition
+            (.isPresent testMethod)
+            "You must specify a field name when using @FieldSource with @ParameterizedClass")
+          (set! fieldNames (new String/1 [(.getName (cast Method (.get testMethod)))]))))
+      (.map (.flatMap (.map (.map (.map (Arrays/stream fieldNames)
+                                        (lambda Function ^Field [^String fieldName]
+                                          (FieldArgumentsProvider/findField testClass fieldName)))
+                                  (lambda Function ^Field [^Field field]
+                                    (FieldArgumentsProvider/validateField field testInstance)))
+                            (lambda Function [^Field field]
+                              (FieldArgumentsProvider/readField field testInstance)))
+                      (lambda Function ^Stream [^:mutable fieldValue]
+                        (when (instance? Supplier fieldValue)
+                          (set! fieldValue (.get (cast Supplier fieldValue))))
+                        (CollectionUtils/toStream fieldValue)))
+            (method-ref Function ^Arguments [Object] ArgumentsUtils/toArguments))))
+
+  (method ^:static findField ^Field [^{:tag (Class ?)} testClass ^:mutable ^String fieldName]
+    (Preconditions/notBlank fieldName "Field name must not be blank")
+    (set! fieldName (.trim fieldName))
+    (let [^:mutable ^{:tag (Class ?)} clazz testClass]
+      (when (or (.contains fieldName "#") (.contains fieldName "."))
+        (let [fieldParts (ReflectionUtils/parseFullyQualifiedFieldName fieldName)
+              className (aget fieldParts 0)]
+          (set! fieldName (aget fieldParts 1))
+          (let [classLoader (ClassLoaderUtils/getClassLoader testClass)]
+            (set! clazz (ReflectionUtils/loadRequiredClass className classLoader)))))
+      (let [^{:tag (Class ?)} resolvedClass clazz
+            resolvedFieldName fieldName
+            ^{:tag (Predicate Field)} nameMatches (lambda Predicate ^boolean [^Field field]
+                                                    (.equals (.getName field) resolvedFieldName))
+            field (cast Field
+                        (.orElse (.findFirst (ReflectionUtils/streamFields
+                                               resolvedClass
+                                               nameMatches
+                                               ReflectionUtils$HierarchyTraversalMode/BOTTOM_UP))
+                                 nil))]
+        (Preconditions/notNull field
+                               (lambda Supplier ^String []
+                                 (String/format "Could not find field named [%s] in class [%s]"
+                                                (new
+                                                  Object/1
+                                                  [resolvedFieldName (.getName resolvedClass)]))))
+        field)))
+
+  (method ^:private ^:static validateField ^Field [^Field field testInstance]
+    (Preconditions/condition
+      (or (.isInstance (.getDeclaringClass field) testInstance) (ModifierSupport/isStatic field))
+      (lambda Supplier ^String []
+        (String/format
+          "Field '%s' must be static: local @FieldSource fields must be static unless the PER_CLASS @TestInstance lifecycle mode is used; external @FieldSource fields must always be static."
+          (new Object/1 [(.toGenericString field)]))))
+    field)
+
+  (method ^:private ^:static readField [^Field field testInstance]
+    (let [value (.getOrThrow (ReflectionSupport/tryToReadFieldValue field testInstance)
+                             (lambda Function ^JUnitException [^Exception cause]
+                               (JUnitException.
+                                 (String/format "Could not read field [%s]"
+                                                (new Object/1 [(.getName field)]))
+                                 cause)))
+          fieldName (.getName field)
+          declaringClass (.getName (.getDeclaringClass field))]
+      (Preconditions/notNull value
+                             (lambda Supplier ^String []
+                               (String/format
+                                 "The value of field [%s] in class [%s] must not be null"
+                                 (new Object/1 [fieldName declaringClass]))))
+      (Preconditions/condition (not (instance? BaseStream value))
+                               (lambda Supplier ^String []
+                                 (String/format
+                                   "The value of field [%s] in class [%s] must not be a stream"
+                                   (new Object/1 [fieldName declaringClass]))))
+      (Preconditions/condition (not (instance? Iterator value))
+                               (lambda Supplier ^String []
+                                 (String/format
+                                   "The value of field [%s] in class [%s] must not be an Iterator"
+                                   (new Object/1 [fieldName declaringClass]))))
+      (Preconditions/condition
+        (FieldArgumentsProvider/isConvertibleToStream field value)
+        (lambda Supplier ^String []
+          (String/format "The value of field [%s] in class [%s] must be convertible to a Stream"
+                         (new Object/1 [fieldName declaringClass]))))
+      value))
+
+  (method ^:private ^:static isConvertibleToStream ^boolean [^Field field value]
+    (if (CollectionUtils/isConvertibleToStream (.getClass value))
+        true
+        (do
+          (when (.isAssignableFrom Supplier (.getType field))
+            (let [genericType (.getGenericType field)]
+              (when (instance? ParameterizedType genericType)
+                (let [parameterizedType (cast ParameterizedType genericType)
+                      typeArguments (.getActualTypeArguments parameterizedType)]
+                  (when (== (alength typeArguments) 1)
+                    (let [type (aget typeArguments 0)]
+                      (when (instance? Class type)
+                        (let [^{:tag (Class ?)} clazz (cast Class type)]
+                          (return (CollectionUtils/isConvertibleToStream clazz))))
+                      (when (instance? ParameterizedType type)
+                        (let [rawType (.getRawType (cast ParameterizedType type))]
+                          (when (instance? Class rawType)
+                            (let [^{:tag (Class ?)} clazz (cast Class rawType)]
+                              (return (CollectionUtils/isConvertibleToStream clazz))))))))))))
+          false))))

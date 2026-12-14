@@ -1,0 +1,406 @@
+(ns arbace.repr.mlir.attrs.llvm
+  "The LLVM dialect's C++ type and attribute syntax (doc/mlir/ATTRS.md; ML4, queue 633 track F), ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/LLVMIR/IR/LLVMTypeSyntax.cpp (LLVMDialect::parseType/printType: the types' keywords without the
+  `!llvm.` prefix inside one another, the struct types: literal, identified, packed, opaque, recursive), LLVMTypes.cpp's
+  custom<FunctionTypes> and custom<ExtTypeParams>, LLVMAttrs.cpp's ConstantRangeAttr, and LLVMAttrDefs.td's parameter
+  classes with C++ parsers (LLVM_DIParameter's DWARF names, LLVM_TBAAMemberAttrArray). The declarative types and the
+  attributes are the format engine's (arbace.repr.mlir.attrs). Also the helpers the llvm ops' ports use (E1:
+  llvm-type-kind, llvm-struct-body, ...)."
+  (:require [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.attrs.dwarf :as dwarf]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.print :as pr]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(declare parse-llvm-type print-llvm-type dispatch-parse dispatch-print)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the forms
+
+(defn llvm-type [kw params] (list 'dialect-type "llvm" kw params))
+
+(defn llvm-type-kind
+  "The LLVM type's keyword (\"void\" \"ptr\" \"struct\" \"array\" \"func\" ...), nil for a type of another dialect."
+  [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t))) (nth t 2)))
+
+(defn- tparams [t] (nth t 3))
+(defn llvm-struct-body [t] (:body (tparams t)))
+(defn llvm-array-element-type [t] (:elementType (tparams t)))
+(defn llvm-array-num-elements [t] (:numElements (tparams t)))
+(defn llvm-function-type-parts [t] (let [m (tparams t)] [(:returnType m) (:params m) (boolean (:varArg m))]))
+(defn llvm-function-type [ret params var-arg] (llvm-type "func" {:returnType ret :params (vec params) :varArg (boolean var-arg)}))
+(defn llvm-enum-attr [mnemonic v]
+  (let [df (a/def-of "llvm" :attr mnemonic)
+        k (keyword (:name (first (:parameters df))))]
+    (list 'dialect-attr "llvm" mnemonic {k v})))
+(defn llvm-enum-attr-value [x] (first (vals (nth x 3))))
+
+(def ^:private float-types '#{bf16 f16 f32 f64 f80 f128})
+
+(defn- signless-int? [t] (and (symbol? t) (re-matches #"i\d+" (name t))))
+
+(defn llvm-compatible-type?
+  "LLVMTypes.cpp's isCompatibleType on the forms (an alias's use, whose type the form does not hold, counts as one)."
+  [t]
+  (cond
+    (symbol? t) (or (boolean (signless-int? t)) (contains? float-types t) (= t 'token))
+    (not (seq? t)) false
+    :else
+    (case (first t)
+      type-alias true
+      vector (and (= 1 (count (second t))) (llvm-compatible-type? (nth t 2)))
+      dialect-type
+      (case (second t)
+        "llvm" (let [m (tparams t)]
+                 (case (nth t 2)
+                   "struct" (every? llvm-compatible-type? (:body m))
+                   "func" (and (llvm-compatible-type? (:returnType m)) (every? llvm-compatible-type? (:params m)))
+                   "array" (llvm-compatible-type? (:elementType m))
+                   "target" (every? llvm-compatible-type? (:typeParams m))
+                   true))
+        ;; isCompatiblePtrType (LLVMTypes.cpp:750-756 at llvmorg-23.1.5): a PtrLikeTypeInterface without metadata nor element
+        ;; type whose memory space is an LLVMAddrSpaceAttrInterface (#llvm.address_space, #nvvm.memory_space): ptr.ptr's
+        ;; (PtrDialect.td:82-98; queue 633, P5)
+        "ptr" (and (= "ptr" (nth t 2))
+                   (not (contains? asm/*broken* :llvm-nested-types))
+                   (let [ms (:memorySpace (tparams t))]
+                     (and (seq? ms) (= 'dialect-attr (first ms))
+                          (contains? #{["llvm" "address_space"] ["nvvm" "memory_space"]} [(second ms) (nth ms 2)]))))
+        false)
+      false)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMTypeSyntax.cpp: printing
+
+(defn dispatch-print
+  "LLVMTypeSyntax.cpp's dispatchPrint: an LLVM-compatible type of the dialect without its prefix, any other type whole."
+  ^String [t]
+  ;; ppc_fp128 is a FloatType (FloatTypeInterface, LLVMTypes.td:370-371): printed whole, `!llvm.ppc_fp128` (queue 633, P5)
+  (if (and (llvm-type-kind t) (llvm-compatible-type? t)
+           (or (not= "ppc_fp128" (nth t 2)) (contains? asm/*broken* :llvm-nested-types)))
+    (print-llvm-type t)
+    (a/type-text t)))
+
+(defn- print-struct
+  "LLVMStructType::print: the body after `struct`."
+  ^String [m]
+  (let [sb (StringBuilder. "<")]
+    (if (contains? m :name)
+      (do (.append sb (pr/quoted (:name m)))
+          (cond (:opaque m) (.append sb ", opaque>")
+                (not (contains? m :body)) (.append sb ">")
+                :else (.append sb ", ")))
+      nil)
+    (when (or (not (contains? m :name)) (and (contains? m :body) (not (:opaque m))))
+      (when (:packed m) (.append sb "packed "))
+      (.append sb "(")
+      (.append sb ^String (str/join ", " (map dispatch-print (:body m))))
+      (.append sb ")>"))
+    (.toString sb)))
+
+(defn print-llvm-type
+  "mlir::LLVM::detail::printType: the type's keyword and its body."
+  ^String [t]
+  (let [kw (nth t 2) m (tparams t)]
+    (str kw
+         (case kw
+           ("void" "ppc_fp128" "label" "metadata" "x86_amx") ""
+           "struct" (print-struct m)
+           ("ptr" "array" "byte" "func" "target") (a/print-def-body (a/def-of "llvm" :type kw) nil m)
+           (a/unported! (str "llvm type " kw))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMTypeSyntax.cpp: parsing
+
+(defonce ^:private ^java.util.WeakHashMap contexts (java.util.WeakHashMap.))
+
+(defn- context
+  "The parser's MLIRContext's state for the identified structs: their bodies by name, the names being parsed."
+  [p]
+  (locking contexts
+    (or (.get contexts p)
+        (let [c {:bodies (java.util.HashMap.) :stack (java.util.ArrayList.)}] (.put contexts p c) c))))
+
+(declare llvm-element-type-ok? quoted-type)
+
+(defn- parse-struct
+  "LLVMStructType::parse."
+  [p]
+  (let [loc (a/cur p)]
+  (a/parse-punct p :less)
+  (let [{:keys [^java.util.HashMap bodies ^java.util.ArrayList stack]} (context p)
+        nm (a/parse-optional-string p)
+        identified (some? nm)]
+    (if (and identified (let [gl (a/cur p)]
+                          (when (a/parse-optional-punct p :greater)
+                            (when-not (.contains stack nm)
+                              (a/emit-error! p "struct without a body only allowed in a recursive struct" gl))
+                            true)))
+      (llvm-type "struct" {:name nm})
+      (do
+        (when identified (a/parse-punct p :comma))
+        (let [kw-loc (a/cur p)]
+          (if (a/parse-optional-keyword p "opaque")
+            (do (when-not identified (a/emit-error! p "only identified structs can be opaque" kw-loc))
+                (a/parse-punct p :greater)
+                (let [old (.get bodies nm)]
+                  (when (and old (not (:opaque old))) (a/emit-error! p "redeclaring defined struct as opaque" kw-loc))
+                  (.put bodies nm {:opaque true}))
+                (llvm-type "struct" {:name nm :opaque true}))
+            (do
+              (when (and identified (.contains stack nm))
+                (a/emit-error! p "identifier already used for an enclosing struct" kw-loc))
+              (when identified (.add stack nm))
+              (try
+                (let [packed (boolean (a/parse-optional-keyword p "packed"))
+                      _ (a/parse-punct p :lparen)
+                      sub-loc (a/cur p)
+                      body (if (a/parse-optional-punct p :rparen)
+                             []
+                             (let [xs (loop [xs [(dispatch-parse p true)]]
+                                        (if (a/parse-optional-punct p :comma) (recur (conj xs (dispatch-parse p true))) xs))]
+                               (a/parse-punct p :rparen)
+                               xs))
+                      _ (a/parse-punct p :greater)
+                      m (cond-> {:body body} packed (assoc :packed true) identified (assoc :name nm))]
+                  ;; getLiteralChecked's LLVMStructType::verifyInvariants (LLVMTypes.cpp:546, mlir::emitError at the `<`),
+                  ;; trySetStructBody's check for an identified struct (LLVMTypeSyntax.cpp:121, at the subtypes)
+                  (when-let [bad (and a/*verify-defs* (first (remove llvm-element-type-ok? body)))]
+                    (let [msg (str "invalid LLVM structure element type: " (quoted-type bad))]
+                      (if identified (a/emit-error! p msg sub-loc) (l/fail! p msg loc))))
+                  (when identified
+                    (let [old (.get bodies nm) new {:body body :packed packed}]
+                      (when (and old (not= old new))
+                        (a/emit-error! p "identified type already used with a different body" (if (empty? body) kw-loc sub-loc)))
+                      (.put bodies nm new)))
+                  (llvm-type "struct" m))
+                (finally (when identified (.remove stack (dec (.size stack))))))))))))))
+
+(def ^:private simple-kws #{"void" "ppc_fp128" "label" "metadata" "x86_amx"})
+
+(defn dispatch-parse
+  "LLVMTypeSyntax.cpp's dispatchParse: any type (when `allow-any`), else the LLVM types' keywords without the prefix."
+  [p allow-any]
+  (let [key-loc (a/cur p)]
+    (if-let [t (a/parse-optional-type p)]
+      (if allow-any t (a/emit-error! p "unexpected type, expected keyword" key-loc))
+      (let [kw (a/parse-keyword p)]
+        (cond
+          (contains? simple-kws kw) (llvm-type kw {})
+          (= kw "struct") (parse-struct p)
+          (#{"func" "ptr" "array" "byte" "target"} kw) (let [f (a/parse-def p (a/def-of "llvm" :type kw) nil)] (llvm-type kw (nth f 3)))
+          :else (a/emit-error! p (str "unknown LLVM type: " kw) key-loc))))))
+
+(defn parse-llvm-type
+  "mlir::LLVM::detail::parseType: LLVMDialect::parseType."
+  [p]
+  (dispatch-parse p false))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMTypes.cpp's custom directives
+
+(a/register-directive!
+ "llvm.PrettyLLVMType"
+ {:parse (fn [p _] [(dispatch-parse p true)])
+  :print (fn [^StringBuilder sb [t]] (.append sb (dispatch-print t)))})
+
+(a/register-directive!
+ "llvm.FunctionTypes"
+ ;; parseFunctionTypes / printFunctionTypes
+ {:parse (fn [p _]
+           (cond (a/parse-optional-punct p :rparen) [[] false]
+                 (a/parse-optional-punct p :ellipsis) (do (a/parse-punct p :rparen) [[] true])
+                 :else (loop [xs [(dispatch-parse p true)]]
+                         (if (a/parse-optional-punct p :comma)
+                           (if (a/parse-optional-punct p :ellipsis)
+                             (do (a/parse-punct p :rparen) [xs true])
+                             (recur (conj xs (dispatch-parse p true))))
+                           (do (a/parse-punct p :rparen) [xs false])))))
+  :print (fn [^StringBuilder sb [params var-arg]]
+           (.append sb ^String (str/join ", " (map dispatch-print params)))
+           (when var-arg (when (seq params) (.append sb ", ")) (.append sb "..."))
+           (.append sb ")"))})
+
+(a/register-directive!
+ "llvm.ExtTypeParams"
+ ;; parseExtTypeParams / printExtTypeParams
+ {:parse (fn [p _]
+           (let [types (atom []) ints (atom []) parse-type (atom true)]
+             (a/parse-comma-separated-list
+              p :none
+              (fn []
+                (if-let [i (a/parse-optional-integer p "unsigned int")]
+                  (do (swap! ints conj i) (reset! parse-type false))
+                  (if @parse-type
+                    (swap! types conj (dispatch-parse p true))
+                    (a/emit-error! p "failed to parse parameter list for target extension type" (a/cur p))))))
+             [(not-empty @types) (not-empty @ints)]))
+  :print (fn [^StringBuilder sb [types ints]]
+           (.append sb ^String (str/join ", " (map a/type-text types)))
+           (when (and (seq types) (seq ints)) (.append sb ", "))
+           (.append sb ^String (str/join ", " ints)))})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMAttrDefs.td's parameters with C++ parsers
+
+(defn- di-message [prm]
+  (or (second (re-find #"<<\s*\"([^\"]*)\"\s*<<\s*name" (or (:parser prm) ""))) "invalid debug info name: "))
+
+(defn- di-param
+  "LLVM_DIParameter: a DWARF name by llvm::dwarf::getX (`table`), its error case `invalid`; the form holds the name, nil
+  for the parameter's default 0."
+  [table invalid]
+  {:parse (fn [p prm]
+            (let [loc (a/cur p)
+                  nm (a/parse-keyword p)
+                  v (get table nm invalid)]
+              (when (= v invalid) (a/emit-error! p (str (di-message prm) nm) loc))
+              (when-not (zero? (long v)) nm)))
+   :print (fn [v] v)})
+
+(def ^:private param-hooks
+  {"LLVM_DITagParameter" (di-param dwarf/tag -1)
+   "LLVM_DILanguageParameter" (di-param dwarf/lang 0)
+   "LLVM_DIEncodingParameter" (di-param dwarf/ate 0)
+   "LLVM_DICallingConventionParameter" (di-param dwarf/cc 0)
+   "LLVM_DIOperationEncodingParameter" (di-param dwarf/op 0)
+   "LLVM_TBAAMemberAttrArray"
+   {:parse (fn [p prm]
+             (a/parse-punct p :lbrace)
+             (let [fld (a/field-of "TBAAMemberAttr" "llvm")
+                   xs (vec (a/parse-comma-separated-list p :none #(a/parse-field p fld)))]
+               (a/parse-punct p :rbrace)
+               xs))
+    :print (fn [v] (str "{" (str/join ", " (map #(a/print-field (a/field-of "TBAAMemberAttr" "llvm") %) v)) "}"))}})
+
+;; LLVMAttrs.cpp:226 TBAANodeAttr::classof (queue 633 E1g): a TBAAMemberAttr's `typeDesc` is a type descriptor or a root
+(a/register-hand-class! "TBAANodeAttr" [["llvm" "tbaa_type_desc"] ["llvm" "tbaa_root"]])
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMAttrs.cpp: custom<ExpressionArg> (a DWARF operation's arguments; DW_OP_LLVM_convert's encodings by name)
+
+(def ^:private ate-names (into {} (for [[k v] dwarf/ate] [v k])))
+
+(a/register-directive!
+ "llvm.ExpressionArg"
+ ;; parseExpressionArg / printExpressionArg (custom<ExpressionArg>(ref($opcode), $arguments))
+ {:parse (fn [p [opcode _]]
+           (let [convert (= opcode "DW_OP_LLVM_convert")
+                 args (a/parse-comma-separated-list
+                       p :none
+                       (fn []
+                         (let [kw (when convert (a/parse-optional-keyword p))
+                               v (if kw
+                                   (let [e (long (get dwarf/ate kw 0))]
+                                     (when (zero? e) (a/emit-error! p (str "encountered unknown attribute encoding \"" kw "\"") (a/cur p)))
+                                     e)
+                                   (let [loc (a/cur p)]
+                                     (or (a/parse-optional-integer p "uint64_t") (a/emit-error! p "expected integer operand" loc))))]
+                           v)))]
+             [nil (vec args)]))
+  :print (fn [^StringBuilder sb [opcode args]]
+           ;; printExpressionArg's counter i counts the operands printed as integers only
+           (loop [xs (seq args) i 0 first-op true]
+             (when xs
+               (when-not first-op (.append sb ", "))
+               (let [v (first xs)
+                     kw (when (and (pos? i) (= opcode "DW_OP_LLVM_convert")) (get ate-names v))]
+                 (if kw
+                   (do (.append sb ^String kw) (recur (next xs) i false))
+                   (do (.append sb (str v)) (recur (next xs) (inc i) false)))))))})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVMAttrs.cpp: ConstantRangeAttr
+
+(defn- sext-trunc
+  "APInt's sextOrTrunc to `w` bits, printed signed."
+  [^java.math.BigInteger v w]
+  (let [m (.shiftLeft java.math.BigInteger/ONE (int w))
+        r (.mod v m)
+        r (if (>= (.bitLength r) (long w)) (.subtract r m) r)]
+    (if (< (.bitLength r) 64) (.longValue r) (bigint r))))
+
+(def ^:private constant-range
+  {:parse (fn [p _]
+            (a/parse-punct p :less)
+            (let [loc (a/cur p)
+                  t (a/parse-type p)]
+              (when-not (and (symbol? t) (re-matches #"[su]?i\d+" (name t))) (a/emit-error! p "invalid kind of type specified" loc))
+              (a/parse-punct p :comma)
+              (let [w (Long/parseLong (second (re-matches #"[su]?i(\d+)" (name t))))
+                    lo (let [l0 (a/cur p)] (or (a/parse-optional-apint p) (a/emit-error! p "expected integer value" l0)))
+                    _ (a/parse-punct p :comma)
+                    hi (let [l0 (a/cur p)] (or (a/parse-optional-apint p) (a/emit-error! p "expected integer value" l0)))]
+                (a/parse-punct p :greater)
+                (list 'dialect-attr "llvm" "constant_range" {:width w :lower (sext-trunc lo w) :upper (sext-trunc hi w)}))))
+   :print (fn [form] (let [m (nth form 3)] (str "<i" (:width m) ", " (:lower m) ", " (:upper m) ">")))})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; registration
+
+(defn- print-type-hook [t] (print-llvm-type t))
+
+(a/register-dialect! "llvm" {:parse-type parse-llvm-type
+                             :print-type print-type-hook
+                             :param-parsers (into {} (for [[k v] param-hooks] [k (:parse v)]))
+                             :param-printers (into {} (for [[k v] param-hooks] [k (:print v)]))})
+(a/register-def! "llvm" :attr "constant_range" constant-range)
+(a/register-def! "llvm" :type "struct" {:parse (fn [p _] (parse-struct p)) :print (fn [form] (print-struct (nth form 3)))})
+;; LLVMStructType is C++'s alone (no ODS def): its class for the op formats' parseCustomTypeWithFallback and stripped print
+(asm/register-type-class! "mlir::LLVM::LLVMStructType" {:parse parse-struct :print-stripped (fn [t] (print-struct (nth t 3)))})
+
+;; The defs' C++ verifiers the generated parsers' getChecked call (genVerifyDecl), the tier's: LLVMAttrs.cpp's
+;; TargetFeaturesAttr::verify and LLVMTypes.cpp's LLVMByteType::verify
+(a/register-verify!
+ "llvm" :attr "target_features"
+ (fn [m] (some (fn [f] (let [^String f (str f)]
+                         (cond (zero? (.length f)) "target features can not be null or empty"
+                               (not (#{\+ \-} (.charAt f 0))) "target features must start with '+' or '-'"
+                               (>= (.indexOf f ",") 0) "target features can not contain ','")))
+               (:features m))))
+
+(a/register-verify!
+ "llvm" :type "byte"
+ (fn [m] (let [w (long (:bitWidth m))]
+           (cond (zero? w) "bitwidth must be greater than 0"
+                 (>= w 8388608) (str "bitwidth must be less than 8388608, but got " w)))))
+
+;; LLVMTypes.cpp's verify of the array and function types (genVerifyDecl), getChecked from their generated parsers
+;; (E1f): LLVMArrayType::isValidElementType (:151), LLVMFunctionType::isValidArgumentType and isValidResultType (:238,
+;; :245); an alias whose type the form does not hold is not judged
+(defn- llvm-kw [t] (when (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t))) (nth t 2)))
+(defn llvm-element-type-ok?
+  "LLVMArrayType::isValidElementType and LLVMStructType::isValidElementType: not void, label, metadata, a function or token."
+  [t]
+  (not (or (contains? #{"void" "label" "metadata" "func"} (llvm-kw t)) (= 'token t))))
+(defn- quoted-type [t] (str "'" (a/type-text t) "'"))
+
+(a/register-verify!
+ "llvm" :type "array"
+ (fn [m] (let [et (:elementType m)]
+           (when-not (llvm-element-type-ok? et) (str "invalid array element type: " (quoted-type et))))))
+
+(a/register-verify!
+ "llvm" :type "func"
+ (fn [m] (let [r (:returnType m)]
+           (if (contains? #{"func" "metadata" "label"} (llvm-kw r))
+             (str "invalid function result type: " (quoted-type r))
+             (some (fn [t] (when (or (contains? #{"void" "func"} (llvm-kw t))
+                                     (and (= "struct" (llvm-kw t)) (:opaque (nth t 3))))
+                             (str "invalid function argument type: " (quoted-type t))))
+                   (:params m))))))
+
+;; LLVMAttrs.cpp:211: DIDerivedTypeAttr::verify: extraData a DINodeAttr or an IntegerAttr (an alias's use not judged)
+(a/register-verify!
+ "llvm" :attr "di_derived_type"
+ (fn [m] (let [x (:extraData m)]
+           (when (and (some? x)
+                      (not (or (number? x) (true? x) (false? x)
+                               (and (seq? x) (contains? '#{int attr-alias dialect-attr opaque-attr} (first x))
+                                    (or (not= 'dialect-attr (first x)) (and (= "llvm" (second x)) (.startsWith (str (nth x 2)) "di")))))))
+             "extraData must be a DINodeAttr or an IntegerAttr"))))

@@ -1,0 +1,273 @@
+# jsi selfcheck generators (doc/js/SPEC.md §11.4.4, §12, JS5.1): generator functions, generator objects and their
+# coroutines, a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from
+# ECMA-262 (the clause in the section's comment), never from an engine. The ops slRun, slStrict: selfchecksloppy.ae's; hostRun:
+# selfcheckhost.ae's; genBase, genGoroutines, genLive, genCollect, genRelease: selfcheckgen.ae's. A log's entries are joined
+# with "," (undefined joins as the empty string, §23.1.3.18).
+
+# a call (§15.5.2 EvaluateGeneratorBody): FunctionDeclarationInstantiation, then the generator object made and the body
+# suspended before its first statement (GeneratorStart, §27.5.3.1)
+call-runs-no-body slRun "var log = []; function* g() { log.push('body'); } g(); log.join()" => ""
+call-evaluates-defaults slRun "var log = []; function* g(a = log.push('param')) { log.push('body'); } g(); log.join()" => "param"
+call-default-throws slRun "function* g(a = (() => { throw new RangeError('p'); })()) {} try { g(); 'no throw' } catch (e) { e.constructor.name }" => "RangeError"
+call-returns-generator slRun "function* g() {} Object.prototype.toString.call(g())" => "[object Generator]"
+call-new-object-each slRun "function* g() {} g() !== g()" => true
+call-proto-from-prototype slRun "function* g() {} Object.getPrototypeOf(g()) === g.prototype" => true
+call-reads-prototype-after-defaults slRun "var p = {}; function* g(a = (g.prototype = p, 0)) {} Object.getPrototypeOf(g()) === p" => true
+call-prototype-non-object slRun "function* g() {} var GP = Object.getPrototypeOf(g.prototype); g.prototype = null; Object.getPrototypeOf(g()) === GP" => true
+call-prototype-replaced slRun "function* g() {} var p = { q: 1 }; g.prototype = p; Object.getPrototypeOf(g()) === p" => true
+call-not-constructor slRun "function* g() {} try { new g(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+call-this-sloppy slRun "function* g() { yield this; } g().next().value === this" => true
+call-this-strict slStrict "function* g() { yield this; } g().next().value" => undefined
+call-this-method slRun "var o = { *m() { yield this; } }; o.m().next().value === o" => true
+call-this-call slRun "function* g() { yield this.v; } g.call({ v: 3 }).next().value" => 3
+call-arguments-length slRun "function* g(a) { yield arguments.length; } g(1, 2, 3).next().value" => 3
+call-arguments-mapped slRun "function* g(a) { a = 5; yield arguments[0]; } g(1).next().value" => 5
+call-arguments-unmapped slStrict "function* g(a) { a = 5; yield arguments[0]; } g(1).next().value" => 1
+call-rest-parameter slRun "function* g(...r) { yield r.join(); } g(1, 2).next().value" => "1,2"
+call-destructured-parameter slRun "function* g({ a }, [b]) { yield a + b; } g({ a: 1 }, [2]).next().value" => 3
+call-pattern-throws-at-call slRun "function* g({ a }) {} try { g(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+
+# GeneratorResume (§27.5.3.3) and GeneratorYield (§27.5.3.7): each next runs the body to its next yield; the first next's
+# value is not seen (the body was suspended at its start, not at a yield)
+next-first-value-lost slRun "function* g() { var x = yield 1; yield x; } var it = g(); it.next('lost'); it.next('kept').value" => "kept"
+next-sequence slRun "function* g() { yield 1; yield 2; } var it = g(); var a = it.next(), b = it.next(), c = it.next(), d = it.next(); [a.value, a.done, b.value, b.done, c.value, c.done, d.value, d.done].join()" => "1,false,2,false,,true,,true"
+next-return-value slRun "function* g() { yield 1; return 5; } var it = g(); it.next(); var r = it.next(); [r.value, r.done].join()" => "5,true"
+next-after-return slRun "function* g() { return 5; } var it = g(); it.next(); var r = it.next(); [r.value, r.done].join()" => ",true"
+next-fall-off-end slRun "function* g() { 1; } var r = g().next(); [r.value, r.done].join()" => ",true"
+next-result-keys slRun "function* g() { yield 1; } Object.keys(g().next()).join()" => "value,done"
+next-result-proto slRun "function* g() { yield 1; } Object.getPrototypeOf(g().next()) === Object.prototype" => true
+next-done-result-keys slRun "function* g() {} Object.keys(g().next()).join()" => "value,done"
+next-result-writable slRun "function* g() { yield 1; } var d = Object.getOwnPropertyDescriptor(g().next(), 'value'); [d.writable, d.enumerable, d.configurable].join()" => "true,true,true"
+next-results-distinct slRun "function* g() { yield 1; yield 1; } var it = g(); it.next() !== it.next()" => true
+next-yield-sum slRun "function* g() { return (yield 1) + (yield 2); } var it = g(); it.next(); it.next(10); it.next(20).value" => 30
+next-yield-no-operand slRun "function* g() { yield; } var r = g().next(); [r.value === undefined, r.done].join()" => "true,false"
+next-yield-receives-undefined slRun "function* g() { var x = yield 1; yield typeof x; } var it = g(); it.next(); it.next().value" => "undefined"
+next-order-interleaved slRun "var log = []; function* g(n) { log.push(n + 'a'); yield; log.push(n + 'b'); yield; } var x = g('x'), y = g('y'); x.next(); y.next(); y.next(); x.next(); log.join()" => "xa,ya,yb,xb"
+next-locals-kept slRun "function* g() { var i = 0; while (true) { i = i + 1; yield i; } } var it = g(); it.next(); it.next(); it.next().value" => 3
+next-closure-sees-later-value slRun "function* g() { var i = 0; while (true) { yield () => i; i++; } } var it = g(); var f0 = it.next().value; it.next(); f0()" => 1
+next-let-per-iteration slRun "function* g() { for (let i = 0; i < 3; i++) yield () => i; } var fs = []; for (var f of g()) fs.push(f()); fs.join()" => "0,1,2"
+next-yield-template slRun "function* g() { yield `${yield 1}!`; } var it = g(); it.next(); it.next('x').value" => "x!"
+next-yield-arguments-order slRun "function* g() { yield [yield 1, yield 2].join(); } var it = g(); it.next(); it.next('a'); it.next('b').value" => "a,b"
+next-yield-comma slRun "function* g() { var x = (yield 1, 2); yield x; } var it = g(); [it.next().value, it.next(9).value].join()" => "1,2"
+next-yield-typeof slRun "function* g() { yield typeof (yield 1); } var it = g(); it.next(); it.next(3).value" => "number"
+next-yield-in-with slRun "function* g() { with ({ a: 4 }) { yield a; } } g().next().value" => 4
+next-yield-in-switch slRun "function* g(k) { switch (k) { case 1: yield 'one'; case 2: yield 'two'; break; default: yield 'other'; } } var r = []; for (var v of g(1)) r.push(v); r.join()" => "one,two"
+next-yield-in-labeled-loop slRun "function* g() { outer: for (var i = 0; i < 3; i++) { for (var j = 0; j < 3; j++) { if (j == 1) continue outer; yield i + '' + j; } } } var r = []; for (var v of g()) r.push(v); r.join()" => "00,10,20"
+next-yield-in-catch slRun "function* g() { try { throw 1; } catch (e) { yield e + 1; } } g().next().value" => 2
+next-yield-in-catch-binding-default slRun "function* g() { try { throw {}; } catch ({ a = yield 'd' }) { yield a; } } var it = g(); it.next(); it.next(6).value" => 6
+next-yield-in-array-spread slRun "function* g() { yield [...(yield 1)].join(); } var it = g(); it.next(); it.next('ab').value" => "a,b"
+next-yield-in-call-callee slRun "function* g() { yield (yield 1)(2); } var it = g(); it.next(); it.next(x => x * 3).value" => 6
+next-yield-in-conditional slRun "function* g() { yield (yield 1) ? 'yes' : 'no'; } var it = g(); it.next(); it.next(0).value" => "no"
+next-yield-as-property-value slRun "function* g() { var o = { a: yield 1, b: yield 2 }; yield o.a + o.b; } var it = g(); it.next(); it.next(1); it.next(2).value" => 3
+
+# yield in a destructuring default and a computed key (§15.5.5 within the patterns' and literals' evaluation)
+yield-in-array-default slRun "function* g() { var [a = yield 'need'] = []; yield a; } var it = g(); [it.next().value, it.next(5).value].join()" => "need,5"
+yield-in-array-default-skipped slRun "function* g() { var [a = yield 'need'] = [7]; yield a; } g().next().value" => 7
+yield-in-object-default slRun "function* g() { var { x = yield 'x?' } = {}; yield x; } var it = g(); it.next(); it.next(8).value" => 8
+yield-in-assignment-default slRun "function* g() { var a; [a = yield 1] = []; yield a; } var it = g(); it.next(); it.next('v').value" => "v"
+yield-in-object-computed-key slRun "function* g() { var o = { [yield 'k']: 1 }; yield Object.keys(o)[0]; } var it = g(); it.next(); it.next('key').value" => "key"
+yield-in-class-computed-key slRun "function* g() { class C { [yield 'k']() { return 1; } } yield typeof C.prototype.m; } var it = g(); it.next(); it.next('m').value" => "function"
+yield-in-member-key slRun "function* g() { var o = { p: 2 }; yield o[yield 'k']; } var it = g(); it.next(); it.next('p').value" => 2
+
+# iteration: %GeneratorPrototype%'s [[Prototype]] is %Iterator.prototype% (§27.5.1), whose @@iterator returns this (§27.1.4.1)
+iter-self slRun "function* g() {} var it = g(); it[Symbol.iterator]() === it" => true
+iter-for-of slRun "function* g() { yield 1; yield 2; yield 3; } var s = 0; for (var v of g()) s += v; s" => 6
+iter-spread slRun "function* g() { yield 1; yield 2; } [...g()].join()" => "1,2"
+iter-array-from slRun "function* g() { yield 'a'; yield 'b'; } Array.from(g()).join()" => "a,b"
+iter-destructuring slRun "function* g() { yield 1; yield 2; yield 3; } var [a, , b] = g(); a + b" => 4
+iter-return-value-not-iterated slRun "function* g() { yield 1; return 2; } [...g()].join()" => "1"
+iter-for-of-break-closes slRun "var log = []; function* g() { try { yield 1; yield 2; } finally { log.push('fin'); } } for (var x of g()) { log.push(x); break; } log.join()" => "1,fin"
+iter-destructuring-closes slRun "var log = []; function* g() { try { yield 1; yield 2; } finally { log.push('fin'); } } var [a] = g(); log.push(a); log.join()" => "fin,1"
+iter-for-of-throw-closes slRun "var log = []; function* g() { try { yield 1; } finally { log.push('fin'); } } try { for (var x of g()) throw 'out'; } catch (e) { log.push(e); } log.join()" => "fin,out"
+iter-for-of-return-closes slRun "var log = []; function* g() { try { yield 1; } finally { log.push('fin'); } } function f() { for (var x of g()) return 'ret'; } log.push(f()); log.join()" => "fin,ret"
+iter-exhausted-no-close slRun "var log = []; function* g() { try { yield 1; } finally { log.push('fin'); } } for (var x of g()) log.push(x); log.join()" => "1,fin"
+iter-nested-generators slRun "function* a() { for (var x of b()) yield x * 2; } function* b() { yield 1; yield 2; } [...a()].join()" => "2,4"
+iter-outer-return-closes-inner-for-of slRun "var log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('inner'); } } function* outer() { try { for (var x of inner()) yield x; } finally { log.push('outer'); } } var it = outer(); it.next(); it.return(0); log.join()" => "inner,outer"
+
+# return() (§27.5.1.3) and throw() (§27.5.1.4) by GeneratorResumeAbrupt (§27.5.3.4) in each state
+return-at-start slRun "var log = []; function* g() { log.push('body'); try { yield 1; } finally { log.push('fin'); } } var r = g().return(4); [r.value, r.done, log.length].join()" => "4,true,0"
+return-at-start-then-next slRun "var log = []; function* g() { log.push('body'); } var it = g(); it.return(4); var r = it.next(); [r.value, r.done, log.length].join()" => ",true,0"
+return-at-start-no-argument slRun "function* g() {} var r = g().return(); [r.value === undefined, r.done].join()" => "true,true"
+return-at-yield slRun "function* g() { yield 1; yield 2; } var it = g(); it.next(); var r = it.return(4); [r.value, r.done].join()" => "4,true"
+return-at-yield-then-next slRun "function* g() { yield 1; yield 2; } var it = g(); it.next(); it.return(4); var r = it.next(); [r.value, r.done].join()" => ",true"
+return-runs-finally slRun "var log = []; function* g() { try { yield 1; } finally { log.push('fin'); } } var it = g(); it.next(); var r = it.return(4); log.push(r.value, r.done); log.join()" => "fin,4,true"
+return-skips-catch slRun "var log = []; function* g() { try { yield 1; } catch (e) { log.push('catch'); } log.push('after'); } var it = g(); it.next(); it.return(4); log.join()" => ""
+return-nested-finally-order slRun "var log = []; function* g() { try { try { yield 1; } finally { log.push('in'); } } finally { log.push('out'); } } var it = g(); it.next(); it.return(); log.join()" => "in,out"
+return-finally-yields slRun "function* g() { try { yield 1; } finally { yield 2; } } var it = g(); it.next(); var a = it.return(9); var b = it.next(); var c = it.next(); [a.value, a.done, b.value, b.done, c.value, c.done].join()" => "2,false,9,true,,true"
+return-finally-returns slRun "function* g() { try { yield 1; } finally { return 'f'; } } var it = g(); it.next(); var r = it.return(9); [r.value, r.done].join()" => "f,true"
+return-finally-throws slRun "function* g() { try { yield 1; } finally { throw new RangeError('f'); } } var it = g(); it.next(); try { it.return(9); 'no throw' } catch (e) { e.constructor.name }" => "RangeError"
+return-finally-throws-then-done slRun "function* g() { try { yield 1; } finally { throw 0; } } var it = g(); it.next(); try { it.return(9); } catch (e) {} it.next().done" => true
+return-finally-break slRun "function* g() { do { try { yield 1; } finally { break; } } while (false); yield 'after'; } var it = g(); it.next(); var r = it.return(9); [r.value, r.done].join()" => "after,false"
+return-when-completed slRun "function* g() {} var it = g(); it.next(); var r = it.return(7); [r.value, r.done].join()" => "7,true"
+return-twice slRun "function* g() { yield 1; } var it = g(); it.next(); it.return(1); var r = it.return(2); [r.value, r.done].join()" => "2,true"
+return-during-finally-yield slRun "var log = []; function* g() { try { yield 1; } finally { log.push('f1'); yield 2; log.push('f2'); } } var it = g(); it.next(); it.return('a'); var r = it.return('b'); log.push(r.value, r.done); log.join()" => "f1,b,true"
+throw-at-start slRun "var log = []; function* g() { log.push('body'); } var it = g(); try { it.throw(new RangeError()); } catch (e) { log.push(e.constructor.name); } log.join()" => "RangeError"
+throw-at-start-then-next slRun "function* g() { yield 1; } var it = g(); try { it.throw(0); } catch (e) {} var r = it.next(); [r.value, r.done].join()" => ",true"
+throw-at-start-skips-catch slRun "var log = []; function* g() { try { yield 1; } catch (e) { log.push('catch'); } } try { g().throw('t'); } catch (e) { log.push('out:' + e); } log.join()" => "out:t"
+throw-at-yield-caught slRun "function* g() { try { yield 1; } catch (e) { yield 'caught ' + e; } } var it = g(); it.next(); it.throw('x').value" => "caught x"
+throw-at-yield-uncaught slRun "function* g() { yield 1; yield 2; } var it = g(); it.next(); try { it.throw('x'); } catch (e) { var c = e; } [c, it.next().done].join()" => "x,true"
+throw-runs-finally slRun "var log = []; function* g() { try { yield 1; } finally { log.push('fin'); } } var it = g(); it.next(); try { it.throw('x'); } catch (e) { log.push(e); } log.join()" => "fin,x"
+throw-caught-then-continues slRun "function* g() { while (true) { try { yield 'ready'; } catch (e) { yield 'got ' + e; } } } var it = g(); it.next(); var a = it.throw(1).value; var b = it.next().value; var c = it.throw(2).value; [a, b, c].join()" => "got 1,ready,got 2"
+throw-catch-returns slRun "function* g() { try { yield 1; } catch (e) { return 'r' + e; } } var it = g(); it.next(); var r = it.throw(5); [r.value, r.done].join()" => "r5,true"
+throw-when-completed slRun "function* g() {} var it = g(); it.next(); try { it.throw('late'); 'no throw' } catch (e) { e }" => "late"
+throw-undefined-value slRun "function* g() { try { yield 1; } catch (e) { yield e === undefined; } } var it = g(); it.next(); it.throw().value" => true
+throw-object-identity slRun "var o = {}; function* g() { try { yield 1; } catch (e) { yield e === o; } } var it = g(); it.next(); it.throw(o).value" => true
+body-throws slRun "function* g() { throw new TypeError('b'); } var it = g(); try { it.next(); } catch (e) { var n = e.constructor.name; } [n, it.next().done].join()" => "TypeError,true"
+body-throws-after-yield slRun "function* g() { yield 1; null.x; } var it = g(); it.next(); try { it.next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+body-throws-completes slRun "function* g() { yield 1; throw 0; } var it = g(); it.next(); try { it.next(); } catch (e) {} var r = it.return(3); [r.value, r.done].join()" => "3,true"
+
+# GeneratorValidate (§27.5.3.2): a value without [[GeneratorState]], and a generator executing (re-entrancy)
+validate-next-object slRun "function* g() {} var GP = Object.getPrototypeOf(g.prototype); try { GP.next.call({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+validate-return-object slRun "function* g() {} var GP = Object.getPrototypeOf(g.prototype); try { GP.return.call({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+validate-throw-object slRun "function* g() {} var GP = Object.getPrototypeOf(g.prototype); try { GP.throw.call({}, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+validate-next-primitive slRun "function* g() {} var GP = Object.getPrototypeOf(g.prototype); try { GP.next.call(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+validate-next-array-iterator slRun "function* g() {} var GP = Object.getPrototypeOf(g.prototype); try { GP.next.call([][Symbol.iterator]()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+validate-next-object-from-prototype slRun "function* g() {} try { Object.create(g.prototype).next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+validate-next-other-generator slRun "function* g() { yield 1; } function* h() { yield 2; } g.prototype.next.call(h()).value" => 2
+reentrant-next slRun "var it; function* g() { it.next(); } it = g(); try { it.next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+reentrant-return slRun "var it; function* g() { it.return(1); } it = g(); try { it.next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+reentrant-throw slRun "var it; function* g() { it.throw(1); } it = g(); try { it.next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+reentrant-caught-continues slRun "var it; function* g() { try { it.next(); } catch (e) { yield e.constructor.name; } } it = g(); it.next().value" => "TypeError"
+reentrant-from-callee slRun "var it; function f() { return it.next(); } function* g() { yield f(); } it = g(); try { it.next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+reentrant-state-kept slRun "var it; function* g() { try { it.next(); } catch (e) {} yield 'still'; yield 'on'; } it = g(); [it.next().value, it.next().value].join()" => "still,on"
+reentrant-uncaught-completes slRun "var it; function* g() { it.next(); yield 1; } it = g(); try { it.next(); } catch (e) {} it.next().done" => true
+
+# yield* (§15.5.5, generatorKind sync): the inner iterator's next, throw and return, each called with the value sent in
+delegate-array slRun "function* g() { yield* [1, 2]; yield 3; } [...g()].join()" => "1,2,3"
+delegate-string slRun "function* g() { yield* 'ab'; } [...g()].join()" => "a,b"
+delegate-value slRun "function* inner() { yield 1; return 'r'; } function* g() { var v = yield* inner(); yield v; } [...g()].join()" => "1,r"
+delegate-empty slRun "function* g() { var v = yield* []; yield typeof v; } g().next().value" => "undefined"
+delegate-not-iterable slRun "function* g() { yield* 5; } try { g().next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-undefined slRun "function* g() { yield* undefined; } try { g().next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-iterator-not-object slRun "function* g() { yield* { [Symbol.iterator]() { return 1; } }; } try { g().next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-next-arguments slRun "var log = []; var it = { [Symbol.iterator]() { return this; }, next(v) { log.push(arguments.length + ':' + v); return { done: log.length > 2, value: log.length }; } }; function* g() { yield* it; } var x = g(); x.next('a'); x.next('b'); x.next('c'); log.join()" => "1:undefined,1:b,1:c"
+delegate-result-passed-through slRun "var res = { done: false, value: 1 }; var it = { [Symbol.iterator]() { return this; }, next() { return res; } }; function* g() { yield* it; } g().next() === res" => true
+delegate-value-not-read-when-not-done slRun "var log = []; var res = { get done() { log.push('done'); return false; }, get value() { log.push('value'); return 1; } }; var it = { [Symbol.iterator]() { return this; }, next() { return res; } }; function* g() { yield* it; } g().next(); log.join()" => "done"
+delegate-value-read-when-done slRun "var log = []; var res = { get done() { log.push('done'); return true; }, get value() { log.push('value'); return 1; } }; var it = { [Symbol.iterator]() { return this; }, next() { return res; } }; function* g() { var v = yield* it; log.push('v' + v); } g().next(); log.join()" => "done,value,v1"
+delegate-next-read-once slRun "var n = 0; var it = { [Symbol.iterator]() { return this; }, get next() { n++; return function () { return { done: false, value: 0 }; }; } }; function* g() { yield* it; } var x = g(); x.next(); x.next(); x.next(); n" => 1
+delegate-next-not-object slRun "var it = { [Symbol.iterator]() { return this; }, next() { return 1; } }; function* g() { yield* it; } try { g().next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-next-throws slRun "var it = { [Symbol.iterator]() { return this; }, next() { throw 'n'; } }; function* g() { try { yield* it; } catch (e) { yield 'caught ' + e; } } g().next().value" => "caught n"
+delegate-get-order-proxy slRun "var log = []; var t = { [Symbol.iterator]() { return p; }, next() { return { done: true, value: 1 }; } }; var p = new Proxy(t, { get(o, k, r) { log.push(typeof k === 'symbol' ? 'sym' : k); return Reflect.get(o, k, r); } }); function* g() { yield* p; } g().next(); log.join()" => "sym,next"
+delegate-throw-forwarded slRun "var log = []; var it = { [Symbol.iterator]() { return this; }, next() { return { done: false, value: 'n' }; }, throw(v) { log.push(arguments.length + ':' + v); return { done: false, value: 't' }; } }; function* g() { yield* it; } var x = g(); x.next(); var r = x.throw('e'); log.push(r.value, r.done); log.join()" => "1:e,t,false"
+delegate-throw-result-passed-through slRun "var res = { done: false, value: 1 }; var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, throw() { return res; } }; function* g() { yield* it; } var x = g(); x.next(); x.throw(0) === res" => true
+delegate-throw-done-is-value slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, throw() { return { done: true, value: 't' }; } }; function* g() { var v = yield* it; yield 'after:' + v; } var x = g(); x.next(); var r = x.throw(0); [r.value, r.done].join()" => "after:t,false"
+delegate-throw-not-object slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, throw() { return 2; } }; function* g() { yield* it; } var x = g(); x.next(); try { x.throw(0); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-throw-missing-closes slRun "var log = []; var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return() { log.push('ret:' + arguments.length); return {}; } }; function* g() { yield* it; } var x = g(); x.next(); try { x.throw(new Error('e')); } catch (e) { log.push(e.constructor.name); } log.join()" => "ret:0,TypeError"
+delegate-throw-missing-no-return slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; } }; function* g() { yield* it; } var x = g(); x.next(); try { x.throw('e'); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-throw-missing-return-not-object slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return() { return 1; } }; function* g() { yield* it; } var x = g(); x.next(); try { x.throw('e'); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-throw-missing-return-throws slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return() { throw 'from return'; } }; function* g() { yield* it; } var x = g(); x.next(); try { x.throw('e'); 'no throw' } catch (e) { e }" => "from return"
+delegate-throw-caught-by-outer slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, throw(v) { throw 'inner:' + v; } }; function* g() { try { yield* it; } catch (e) { yield e; } } var x = g(); x.next(); x.throw(1).value" => "inner:1"
+delegate-throw-to-generator slRun "function* inner() { try { yield 1; } catch (e) { yield 'inner caught ' + e; } } function* g() { yield* inner(); } var x = g(); x.next(); x.throw('t').value" => "inner caught t"
+delegate-return-forwarded slRun "var log = []; var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return(v) { log.push(arguments.length + ':' + v); return { done: true, value: 'rv' }; } }; function* g() { yield* it; } var x = g(); x.next(); var r = x.return('a'); log.push(r.value, r.done); log.join()" => "1:a,rv,true"
+delegate-return-missing slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; } }; function* g() { yield* it; } var x = g(); x.next(); var r = x.return(7); [r.value, r.done].join()" => "7,true"
+delegate-return-missing-runs-outer-finally slRun "var log = []; var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; } }; function* g() { try { yield* it; } finally { log.push('fin'); } } var x = g(); x.next(); x.return(7); log.join()" => "fin"
+delegate-return-not-done-yields slRun "var res = { done: false, value: 'more' }; var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return() { return res; } }; function* g() { yield* it; } var x = g(); x.next(); var r = x.return(1); [r === res, x.next().done].join()" => "true,false"
+delegate-return-not-object slRun "var it = { [Symbol.iterator]() { return this; }, next() { return { done: false }; }, return() { return null; } }; function* g() { yield* it; } var x = g(); x.next(); try { x.return(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+delegate-return-to-generator-finally slRun "var log = []; function* inner() { try { yield 1; } finally { log.push('inner'); } } function* g() { try { yield* inner(); } finally { log.push('outer'); } } var x = g(); x.next(); var r = x.return(3); log.push(r.value, r.done); log.join()" => "inner,outer,3,true"
+delegate-return-proxy-log slRun "var log = []; var t = { [Symbol.iterator]() { return p; }, next() { return { done: false }; }, return(v) { return { done: true, value: v }; } }; var p = new Proxy(t, { get(o, k, r) { log.push(typeof k === 'symbol' ? 'sym' : k); return Reflect.get(o, k, r); } }); function* g() { yield* p; } var x = g(); x.next(); x.return(1); log.join()" => "sym,next,return"
+delegate-throw-proxy-log slRun "var log = []; var t = { [Symbol.iterator]() { return p; }, next() { return { done: false }; }, throw(v) { return { done: true, value: v }; } }; var p = new Proxy(t, { get(o, k, r) { log.push(typeof k === 'symbol' ? 'sym' : k); return Reflect.get(o, k, r); } }); function* g() { yield* p; } var x = g(); x.next(); x.throw(1); log.join()" => "sym,next,throw"
+delegate-nested-return-value slRun "function* a() { return 1; } function* b() { return (yield* a()) + 1; } function* c() { yield (yield* b()) + 1; } c().next().value" => 3
+delegate-recursive slRun "function* t(n) { if (n > 0) { yield* t(n - 1); } yield n; } [...t(3)].join()" => "0,1,2,3"
+
+# the generator function objects (§27.3 GeneratorFunction, §27.5.1 %GeneratorPrototype%, §15.5.3 the "prototype" property)
+fn-proto-tag slRun "Object.prototype.toString.call(Object.getPrototypeOf(function* () {}))" => "[object GeneratorFunction]"
+fn-proto-proto slRun "Object.getPrototypeOf(Object.getPrototypeOf(function* () {})) === Function.prototype" => true
+fn-own-keys slRun "Object.getOwnPropertyNames(function* g() {}).join()" => "length,name,prototype"
+fn-no-caller slRun "var g = function* () {}; [g.hasOwnProperty('caller'), g.hasOwnProperty('arguments')].join()" => "false,false"
+fn-prototype-attributes slRun "var d = Object.getOwnPropertyDescriptor(function* () {}, 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,false"
+fn-prototype-proto slRun "function* g() {} Object.getPrototypeOf(g.prototype) === Object.getPrototypeOf(function* () {}).prototype" => true
+fn-prototype-empty slRun "function* g() {} Object.getOwnPropertyNames(g.prototype).length" => 0
+fn-prototype-no-constructor slRun "function* g() {} g.prototype.hasOwnProperty('constructor')" => false
+fn-prototype-distinct slRun "function* g() {} function* h() {} g.prototype !== h.prototype" => true
+fn-typeof slRun "typeof function* () {}" => "function"
+fn-instanceof-function slRun "(function* () {}) instanceof Function" => true
+fn-length slRun "(function* (a, b = 1, c) {}).length" => 1
+fn-name-declaration slRun "function* gen() {} gen.name" => "gen"
+fn-name-anonymous-assigned slRun "var anon = function* () {}; anon.name" => "anon"
+fn-to-string slRun "(function* g ( a ) { yield a; }).toString()" => "function* g ( a ) { yield a; }"
+fn-expression-name-binding slRun "var f = function* h() { yield h === f; }; f().next().value" => true
+fn-global-not-defined slRun "typeof GeneratorFunction" => "undefined"
+gf-constructor slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; [typeof GF, GF.name, GF.length].join()" => "function,GeneratorFunction,1"
+gf-proto-is-function slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; Object.getPrototypeOf(GF) === Function" => true
+gf-prototype-attributes slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; var d = Object.getOwnPropertyDescriptor(GF, 'prototype'); [d.value === Object.getPrototypeOf(function* () {}), d.writable, d.enumerable, d.configurable].join()" => "true,false,false,false"
+gfp-constructor-attributes slRun "var GFP = Object.getPrototypeOf(function* () {}); var d = Object.getOwnPropertyDescriptor(GFP, 'constructor'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,true"
+gfp-prototype-attributes slRun "var GFP = Object.getPrototypeOf(function* () {}); var d = Object.getOwnPropertyDescriptor(GFP, 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,true"
+gfp-tag-attributes slRun "var GFP = Object.getPrototypeOf(function* () {}); var d = Object.getOwnPropertyDescriptor(GFP, Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "GeneratorFunction,false,false,true"
+gfp-not-callable slRun "typeof Object.getPrototypeOf(function* () {})" => "object"
+gp-proto-is-iterator-prototype slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; Object.getPrototypeOf(GP) === Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()))" => true
+gp-constructor slRun "var GFP = Object.getPrototypeOf(function* () {}); var d = Object.getOwnPropertyDescriptor(GFP.prototype, 'constructor'); [d.value === GFP, d.writable, d.enumerable, d.configurable].join()" => "true,false,false,true"
+gp-tag slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; var d = Object.getOwnPropertyDescriptor(GP, Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "Generator,false,false,true"
+gp-own-names-sorted slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; Object.getOwnPropertyNames(GP).sort().join()" => "constructor,next,return,throw"
+gp-methods-length slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; [GP.next.length, GP.return.length, GP.throw.length].join()" => "1,1,1"
+gp-methods-name slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; [GP.next.name, GP.return.name, GP.throw.name].join()" => "next,return,throw"
+gp-next-attributes slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; var d = Object.getOwnPropertyDescriptor(GP, 'next'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+gp-methods-not-constructors slRun "var GP = Object.getPrototypeOf(function* () {}).prototype; try { new GP.next(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+gp-next-overridable slRun "function* g() { yield 1; } g.prototype.next = function () { return 'own'; }; g().next()" => "own"
+
+# generator methods (§15.5.4 MethodDefinitionEvaluation of a GeneratorMethod): MakeMethod, the name, then "prototype"
+method-object-literal slRun "var o = { *m() { yield 1; } }; [o.m().next().value, typeof o.m.prototype, Object.getPrototypeOf(o.m) === Object.getPrototypeOf(function* () {})].join()" => "1,object,true"
+method-own-keys slRun "var o = { *m() {} }; Object.getOwnPropertyNames(o.m).join()" => "length,name,prototype"
+method-computed-own-keys slRun "var o = { *['a' + 'b']() {} }; Object.getOwnPropertyNames(o.ab).join()" => "length,name,prototype"
+method-computed-name slRun "var o = { *['a' + 'b']() {} }; o.ab.name" => "ab"
+method-symbol-name slRun "var o = { *[Symbol.iterator]() { yield 1; yield 2; } }; [o[Symbol.iterator].name, [...o].join()].join()" => "[Symbol.iterator],1,2"
+method-not-constructor slRun "var o = { *m() {} }; try { new o.m(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+method-home-object-super slRun "var base = { v() { return 'base'; } }; var o = { __proto__: base, *m() { yield super.v(); } }; o.m().next().value" => "base"
+method-enumerable-in-literal slRun "var o = { *m() {} }; Object.keys(o).join()" => "m"
+method-to-string slRun "({ *m ( ) { } }).m.toString()" => "*m ( ) { }"
+class-method slRun "class C { *g() { yield 1; } static *h() { yield 2; } } [new C().g().next().value, C.h().next().value].join()" => "1,2"
+class-method-not-enumerable slRun "class C { *g() {} } Object.keys(C.prototype).length" => 0
+class-method-prototype slRun "class C { *g() {} } Object.getPrototypeOf(C.prototype.g.prototype) === Object.getPrototypeOf(function* () {}).prototype" => true
+class-symbol-iterator slRun "class C { *[Symbol.iterator]() { yield 1; yield 2; } } [...new C()].join()" => "1,2"
+class-method-this slRun "class C { constructor() { this.v = 5; } *g() { yield this.v; } } new C().g().next().value" => 5
+class-method-strict slRun "class C { *g() { yield typeof this; } } var g = new C().g; g().next().value" => "undefined"
+class-static-computed slRun "var k = 's'; class C { static *[k]() { yield 'st'; } } C.s().next().value" => "st"
+
+# CreateDynamicFunction (§20.2.1.1.1) of kind generator, through GeneratorFunction (§27.3.1.1)
+dyn-call slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; GF('a', 'b', 'yield a + b')(1, 2).next().value" => 3
+dyn-new slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; typeof new GF()" => "function"
+dyn-name slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; GF().name" => "anonymous"
+dyn-to-string slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; GF('a', 'yield a').toString().split(String.fromCharCode(10)).join('|')" => "function* anonymous(a|) {|yield a|}"
+dyn-proto slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; Object.getPrototypeOf(GF('')) === GF.prototype" => true
+dyn-prototype-property slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; var f = GF(''); var d = Object.getOwnPropertyDescriptor(f, 'prototype'); [Object.getPrototypeOf(f.prototype) === GF.prototype.prototype, d.writable, d.enumerable, d.configurable].join()" => "true,true,false,false"
+dyn-own-keys slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; Object.getOwnPropertyNames(GF('a', '')).join()" => "length,name,prototype"
+dyn-length slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; GF('a', 'b', '').length" => 2
+dyn-not-constructor slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; var f = GF(''); try { new f(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+dyn-yield-param-name slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; try { GF('yield', ''); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+dyn-yield-in-default slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; try { GF('a = yield', ''); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+dyn-body-closes-early slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; try { GF('', '}'); 'no throw' } catch (e) { e.constructor.name }" => "SyntaxError"
+dyn-global-scope slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; var gv = 'global'; function f() { var gv = 'local'; return GF('yield gv'); } f()().next().value" => "global"
+dyn-subclass slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; class MyGF extends GF {} var f = new MyGF('yield 1'); [Object.getPrototypeOf(f) === MyGF.prototype, f().next().value].join()" => "true,1"
+dyn-new-target-prototype slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; function NT() {} NT.prototype = Array.prototype; Object.getPrototypeOf(Reflect.construct(GF, [''], NT)) === Array.prototype" => true
+dyn-new-target-fallback slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; function NT() {} NT.prototype = 1; Object.getPrototypeOf(Reflect.construct(GF, [''], NT)) === GF.prototype" => true
+dyn-argument-order slRun "var GF = Object.getPrototypeOf(function* () {}).constructor; var log = []; var a = { toString() { log.push('a'); return 'x'; } }; var b = { toString() { log.push('b'); return 'yield x'; } }; GF(a, b)(4).next().value + log.join()" => "4a,b"
+
+# another realm ($262.createRealm, §9.3): each realm's own GeneratorFunction; a yield's iterator result made in the
+# generator's realm (GeneratorYield runs in genContext), a completed one in the realm of the next that resumed it (the
+# generator's context is removed first, GeneratorStart's step 4.f), GeneratorValidate's TypeError in next's realm
+realm-gf-distinct hostRun "var r = $262.createRealm(); var OGF = r.evalScript('Object.getPrototypeOf(function* () {}).constructor'); OGF !== Object.getPrototypeOf(function* () {}).constructor" => true
+realm-dyn-proto hostRun "var r = $262.createRealm(); var OGF = r.evalScript('Object.getPrototypeOf(function* () {}).constructor'); var f = OGF('yield 1'); [Object.getPrototypeOf(f) === OGF.prototype, Object.getPrototypeOf(f.prototype) === OGF.prototype.prototype, f().next().value].join()" => "true,true,1"
+realm-yield-result hostRun "var r = $262.createRealm(); var it = r.evalScript('(function* () { yield 1; })()'); var GP = Object.getPrototypeOf(function* () {}).prototype; Object.getPrototypeOf(GP.next.call(it)) === r.global.Object.prototype" => true
+realm-done-result hostRun "var r = $262.createRealm(); var it = r.evalScript('(function* () {})()'); var GP = Object.getPrototypeOf(function* () {}).prototype; Object.getPrototypeOf(GP.next.call(it)) === Object.prototype" => true
+realm-return-at-start-result hostRun "var r = $262.createRealm(); var it = r.evalScript('(function* () { yield 1; })()'); var GP = Object.getPrototypeOf(function* () {}).prototype; Object.getPrototypeOf(GP.return.call(it, 1)) === Object.prototype" => true
+realm-validate-error hostRun "var r = $262.createRealm(); var OGP = r.evalScript('Object.getPrototypeOf(function* () {}).prototype'); try { OGP.next.call({}); 'no throw' } catch (e) { [e instanceof TypeError, e instanceof r.global.TypeError].join() }" => "false,true"
+realm-other-proto-fallback hostRun "var r = $262.createRealm(); var g = r.evalScript('(function* () {})'); g.prototype = null; Object.getPrototypeOf(g()) === r.evalScript('Object.getPrototypeOf(function* () {}).prototype')" => true
+realm-new-target-other-realm hostRun "var r = $262.createRealm(); var GF = Object.getPrototypeOf(function* () {}).constructor; var NT = r.evalScript('(function () {})'); NT.prototype = null; Object.getPrototypeOf(Reflect.construct(GF, [''], NT)) === r.evalScript('Object.getPrototypeOf(function* () {})')" => true
+
+# the coroutines (§11.4.4, §12.4): a suspended generator's coroutine stopped when its generator is collected or when the
+# run ends, with no finally run (ECMA-262 never resumes it), and its goroutine gone
+coro-live-while-suspended slRun "var keep = []; function* g() { yield 1; } for (var i = 0; i < 5; i++) { var it = g(); it.next(); keep.push(it); } 0" ; genLive => 5
+coro-done-not-live slRun "function* g() { yield 1; } var it = g(); it.next(); it.next(); 0" ; genLive => 0
+coro-returned-at-start-not-live slRun "function* g() { yield 1; } var keep = g(); keep.return(); 0" ; genLive => 0
+coro-thrown-not-live slRun "function* g() { yield 1; } var keep = g(); keep.next(); try { keep.throw(0); } catch (e) {} 0" ; genLive => 0
+coro-collected slRun "function* g() { try { yield 1; } finally { globalThis.ran = 1; } } for (var i = 0; i < 200; i++) g().next(); 0" ; genCollect 0 => 0
+coro-collected-not-started slRun "function* g() { yield 1; } for (var i = 0; i < 200; i++) g(); 0" ; genCollect 0 => 0
+coro-collected-no-finally slRun "function* g() { try { yield 1; } finally { globalThis.ran = 1; } } for (var i = 0; i < 200; i++) g().next(); 0" ; genCollect 0 ; slRun "typeof ran" => "undefined"
+coro-kept-not-collected slRun "var keep = []; function* g() { yield 1; } for (var i = 0; i < 20; i++) { var it = g(); it.next(); keep.push(it); } 0" ; genCollect 0 => 20
+coro-release-count slRun "var keep = []; function* g() { yield 1; } for (var i = 0; i < 7; i++) { var it = g(); if (i % 2) it.next(); keep.push(it); } 0" ; genRelease => 7
+coro-release-no-finally slRun "var keep; function* g() { try { yield 1; } finally { globalThis.ran = 1; } } keep = g(); keep.next(); 0" ; genRelease ; slRun "typeof ran" => "undefined"
+coro-release-completes slRun "var keep; function* g() { yield 1; yield 2; } keep = g(); keep.next(); 0" ; genRelease ; slRun "var r = keep.next(); [r.value, r.done].join()" => ",true"
+coro-release-goroutines slRun "function* w() { yield 0; } w().next(); 0" ; genRelease ; genBase ; slRun "var keep = []; function* g() { yield 1; } for (var i = 0; i < 50; i++) { var it = g(); it.next(); keep.push(it); } 0" ; genRelease ; genGoroutines => 0
+coro-goroutine-each slRun "function* w() { yield 0; } w().next(); 0" ; genRelease ; genBase ; slRun "var keep = []; function* g() { yield 1; } for (var i = 0; i < 50; i++) { var it = g(); it.next(); keep.push(it); } 0" ; genGoroutines => 50
+coro-deep-recursion slRun "function* t(n) { if (n > 0) yield* t(n - 1); yield n; } var s = 0; for (var v of t(300)) s += v; s" => 45150
+coro-depth-limit slRun "function* d(n) { yield f(n); } function f(n) { return n == 0 ? 0 : 1 + d(n - 1).next().value; } try { f(100000); 'no throw' } catch (e) { e.constructor.name }" => "RangeError"
+coro-property-inside slRun "function* g() { yield 1; yield /\\p{scx=Latn}/u.exec('a')[0]; } var it = g(); it.next(); it.next().value" => "a"

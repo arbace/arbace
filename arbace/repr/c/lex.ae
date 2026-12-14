@@ -1,0 +1,1014 @@
+;; Ported from modernc.org/cc/v4 v4.29.7 as go-whim carries it (https://github.com/arbace/go-whim at
+;; 80c49bf53cd6340487ac623f3d6d135b77ac1db6, crefactor/cc/scanner.go, with the parts of etc.go it
+;; uses), whose notice follows (LICENSE.md, "cc (modernc.org/cc/v4) and go-whim's C23 delta"):
+;;
+;; Copyright 2021 The CC Authors. All rights reserved.
+;; Use of this source code is governed by a BSD-style
+;; license that can be found in the LICENSE file.
+;;
+;; go-whim's C23 delta to the scanner (the digit separators of 6.4.8, u8'a' of 6.4.4.5) is licensed to
+;; Arbace under the EPL-1.0 (doc/C23-SURVEY.md, CS37 (a)); so are Arbace's own changes, each marked
+;; "Arbace:" below (CS40 (a): where cc is wrong, the reference's lexing).
+
+(ns arbace.repr.c.lex
+  "C's preprocessing tokens, after cc's scanner (modernc.org/cc/v4 scanner.go, go-whim's fork;
+  doc/C23-SURVEY.md, \"As built: C2\"): translation phases 1-3, the line splices joined, each token
+  with the white space and comments before it (its separator) and its source text, each line's
+  new-line a token. A file's text is held as its bytes; a token's texts are strings of one char a
+  byte (ISO-8859-1), so that every byte keeps its value. A token is a `Tok`: `ch` its kind (a
+  keyword named as cc's tokCh, :IDENTIFIER, :PPNUMBER, :STRINGLITERAL ..., or the character of a
+  one-character token, `\\newline` for a line's end, `\\space` for a separator the preprocessor
+  inserts), `src`, `sep`, `pf` and `po` the file and offset its position is computed from (cc's
+  token.Position, `#line` applied), `m` the object-like macro whose expansion made it, `hs` its
+  hide set. The preprocessor is arbace.repr.c.pp.")
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------
+;; Files and positions (modernc.org/token's File: the line table and the #line infos)
+
+(deftype CFile [^String name ^bytes buf ^long size ^java.util.ArrayList lines ^java.util.ArrayList infos])
+
+(defn new-file
+  "A source file of `bytes`, a new-line appended when it does not end in one (5.1.1.2, 2)."
+  ^CFile [^String name ^bytes bs]
+  (let [n (alength bs)
+        bs (if (and (pos? n) (not= (aget bs (dec n)) (byte 10)))
+             (let [b (java.util.Arrays/copyOf bs (inc n))] (aset b n (byte 10)) b)
+             bs)
+        lines (java.util.ArrayList.)]
+    (.add lines (long 0))
+    (CFile. name bs (alength ^bytes bs) lines (java.util.ArrayList.))))
+
+(defn add-line
+  "modernc.org/token's AddLine: a line starts at `off`, ignored unless after the last and before the
+  end."
+  [^CFile f ^long off]
+  (let [^java.util.ArrayList ls (.-lines f)
+        i (.size ls)]
+    (when (and (or (zero? i) (< (long (.get ls (dec i))) off)) (< off (.-size f)))
+      (.add ls off))))
+
+(defn add-line-info
+  "modernc.org/token's AddLineInfo: from `off` on, the positions are `filename`'s, from `line`."
+  [^CFile f ^long off ^String filename ^long line]
+  (let [^java.util.ArrayList is (.-infos f)
+        i (.size is)]
+    (when (or (zero? i) (and (< (long (nth (.get is (dec i)) 0)) off) (< off (.-size f))))
+      (.add is [off filename line]))))
+
+(defn- search-ints
+  "The index of the last element of `a` (ascending longs) not above `x`, -1 for none."
+  ^long [^java.util.ArrayList a ^long x]
+  (loop [i 0 j (.size a)]
+    (if (< i j)
+      (let [h (quot (+ i j) 2)]
+        (if (<= (long (.get a h)) x) (recur (inc h) j) (recur i h)))
+      (dec i))))
+
+(defn position
+  "The position of offset `off` of `f` as cc's token.Position gives it: [filename line column],
+  `#line`'s infos applied."
+  [^CFile f ^long off]
+  (let [^java.util.ArrayList ls (.-lines f)
+        i (search-ints ls off)
+        line (if (>= i 0) (inc i) 0)
+        col (if (>= i 0) (inc (- off (long (.get ls i)))) 0)
+        ^java.util.ArrayList is (.-infos f)]
+    (if (zero? (.size is))
+      [(.-name f) line col]
+      (let [j (loop [lo 0 hi (.size is)]
+                (if (< lo hi)
+                  (let [h (quot (+ lo hi) 2)]
+                    (if (> (long (nth (.get is h) 0)) off) (recur lo h) (recur (inc h) hi)))
+                  (dec lo)))]
+        (if (neg? j)
+          [(.-name f) line col]
+          (let [[aoff fname aline] (.get is j)
+                k (search-ints ls (long aoff))]
+            (if (>= k 0)
+              (let [d (- line (inc k))]
+                [fname (+ (long aline) d) (if (zero? d) (inc (- off (long aoff))) col)])
+              [fname line col])))))))
+
+(defn position-string
+  "token.Position's String: file:line:column, file:line, file, or -."
+  ^String [[fname line col]]
+  (let [^String fname fname
+        line (long line) col (long col)]
+    (if (pos? line)
+      (str (when (seq fname) (str fname ":")) line (when-not (zero? col) (str ":" col)))
+      (if (seq fname) fname "-"))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Tokens
+
+(deftype Tok [ch ^String src ^String sep pf ^long po m hs])
+
+(defn tok
+  "A token of kind `ch` with texts `src` and `sep`, positioned at offset `po` of file `pf`."
+  ^Tok [ch src sep pf po]
+  (Tok. ch src sep pf po nil nil))
+
+;; Arbace (queue 577, 2026-11-25): a token's spelling, kept beside the stream for C++'s front end when it binds this to an
+;; IdentityHashMap: each copy the expansion makes (a macro's body token or argument token put at the invocation, a hideset
+;; changed, a text replaced) maps to the token it was first copied from, whose file and offset are where it is spelled (GCC
+;; reports a diagnostic in a macro's expansion at its spelling, the macro's definition line). Unbound, nothing is kept.
+(def ^:dynamic *spelling* nil)
+
+(defn- spelled ^Tok [^Tok t ^Tok from]
+  (when-let [^java.util.IdentityHashMap sp *spelling*]
+    (.put sp t (or (.get sp from) from)))
+  t)
+
+(defn spelling
+  "The token `t` was first copied from (where it is spelled), or nil when it is no copy or no spelling is kept."
+  ^Tok [^Tok t]
+  (when-let [^java.util.IdentityHashMap sp *spelling*] (.get sp t)))
+
+(defn with-texts ^Tok [^Tok t ch src sep] (spelled (Tok. ch src sep (.-pf t) (.-po t) (.-m t) (.-hs t)) t))
+(defn with-hs ^Tok [^Tok t hs] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf t) (.-po t) (.-m t) hs) t))
+(defn with-pos ^Tok [^Tok t ^Tok at] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf at) (.-po at) (.-m t) (.-hs t)) t))
+(defn with-pos-m ^Tok [^Tok t ^Tok at m] (spelled (Tok. (.-ch t) (.-src t) (.-sep t) (.-pf at) (.-po at) m (.-hs t)) t))
+
+(defn tok-position
+  "A token's position, [filename line column], or nil for one made without a source (cc's zero
+  Position)."
+  [^Tok t]
+  (when-let [f (.-pf t)] (position f (.-po t))))
+
+(defn tok-kind
+  "A token's kind (its `ch`): for a namespace compiled before this one changed, whose `^Tok` hint would name another Tok
+  class (review 401's L2: bin/repr-c parse-check --record on stage 0 before the re-seed)."
+  [^Tok t]
+  (.-ch t))
+
+(def eof-tok (Tok. :eof "" "" nil 0 nil nil))
+
+;; cc's names of the named kinds (stringer.go's, scanner.go's line comments)
+(def kind-names
+  {:ADDASSIGN "'+='" :ANDAND "'&&'" :ANDASSIGN "'&='" :ARROW "'->'" :CHARCONST "character constant"
+   :DDD "'...'" :DEC "'--'" :DIVASSIGN "'/='" :EQ "'=='" :GEQ "'>='" :HEADER_NAME "<header-name>"
+   :IDENTIFIER "identifier" :INC "'++'" :LEQ "'<='" :LONGCHARCONST "long character constant"
+   :LONGSTRINGLITERAL "long string literal" :LSH "'<<'" :LSHASSIGN "'<<='" :MODASSIGN "'%='"
+   :MULASSIGN "'*='" :NEQ "'!='" :ORASSIGN "'|='" :OROR "'||'" :PPNUMBER "preprocessing number"
+   :PPPASTE "'##'" :RSH "'>>'" :RSHASSIGN "'>>='" :STRINGLITERAL "string literal" :SUBASSIGN "'-='"
+   :XORASSIGN "'^='" :eof "<EOF>"
+   ;; Arbace (CX2): C++'s
+   :COLONCOLON "'::'" :ARROWSTAR "'->*'" :DOTSTAR "'.*'" :SPACESHIP "'<=>'"
+   :UDLSTRING "user-defined string literal" :UDLCHAR "user-defined character literal"})
+
+(defn quote-rune-ascii
+  "Go's strconv.QuoteRuneToASCII (fmt's %+q of a rune)."
+  ^String [^long r]
+  (str "'"
+       (cond
+         (= r 7) "\\a" (= r 8) "\\b" (= r 12) "\\f" (= r 10) "\\n" (= r 13) "\\r" (= r 9) "\\t"
+         (= r 11) "\\v" (= r 92) "\\\\" (= r 39) "\\'"
+         (and (>= r 0x20) (< r 0x7f)) (str (char r))
+         (< r 0x80) (format "\\x%02x" r)
+         (< r 0x10000) (format "\\u%04x" r)
+         :else (format "\\U%08x" r))
+       "'"))
+
+(defn kind-name
+  "cc's runeName of a token's kind: the tokCh's name, the character quoted, <EOF>."
+  ^String [ch]
+  (cond
+    (keyword? ch) (or (kind-names ch) (name ch))
+    (char? ch) (quote-rune-ascii (long (int ch)))
+    :else (quote-rune-ascii (long ch))))
+
+(defn esc
+  "A token's text in a dump: byte for byte, \\\\, \\t, \\n, \\r and any byte outside 0x20-0x7e as \\xHH
+  (tools/ccdump's escaping)."
+  ^String [^String s]
+  (let [n (.length s)]
+    (if (loop [i 0] (cond (>= i n) true
+                          (let [c (int (.charAt s i))] (or (< c 0x20) (> c 0x7e) (= c 92))) false
+                          :else (recur (inc i))))
+      s
+      (let [b (StringBuilder.)]
+        (dotimes [i n]
+          (let [c (int (.charAt s i))]
+            (cond
+              (= c 92) (.append b "\\\\")
+              (= c 9) (.append b "\\t")
+              (= c 10) (.append b "\\n")
+              (= c 13) (.append b "\\r")
+              (or (< c 0x20) (> c 0x7e)) (.append b (format "\\x%02x" c))
+              :else (.append b (char c)))))
+        (.toString b)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The scanner (scanner.go's scanner): phases 1-3 over a file's bytes
+
+;; the state's slots
+(def ^:const OFF 0) (def ^:const CH 1) (def ^:const CHSIZE 2) (def ^:const STATE 3)
+(def ^:const CLOSED 4) (def ^:const JOINED 5) (def ^:const SEP 6) (def ^:const SRC 7)
+;; Arbace (CS50 (a)): whether phase 1 replaces trigraphs, and whether the token being scanned holds one
+(def ^:const TRIGRAPHS 8) (def ^:const TRI 9)
+;; Arbace (CX2): the C++ features of the standard being read, a bit mask (0 for C); `F-CXX` set makes the
+;; lexer C++'s: the alternative spellings of the punctuators, `::`, `->*`, `.*`, and the features gated
+;; by the standard as gcc's libcpp gates them (lang_defaults); in C only F-RAW, in the GNU modes from gnu99
+;; (CS325 (a), arbace.repr.c.host's config)
+(def ^:const FEAT 10)
+(def ^:const F-CXX 2)         ; C++'s lexer
+(def ^:const F-ULIT 4)        ; u"", U"", u8"", u'', U'' (C++11)
+(def ^:const F-RAW 8)         ; R"d(...)d" and its prefixes (C++11; CS325 (a): also C's GNU modes from gnu99, libcpp's rliterals)
+(def ^:const F-UDL 16)        ; user-defined literals (C++11)
+(def ^:const F-DIGSEP 32)     ; digit separators (C++14)
+(def ^:const F-U8CHAR 64)     ; u8'a' (C++17)
+(def ^:const F-SPACESHIP 128) ; <=> (C++20)
+(def ^:const F-LTCOLON 256)   ; the <:: rule (C++11)
+(def ^:const F-MODULES 512)   ; import <h>; and export import "h"; as header-name directives (-fmodules-ts)
+(def ^:const F-PEDANTIC 1024) ; cpp-read: -pedantic or -pedantic-errors, an identifier's characters C++23's (XID) alone, as libcpp's CPP_PEDANTIC
+(def ^:const F-NAMED 2048)    ; cpp-read-tail5: C++23's named-universal-character \N{...} in identifiers ([lex.universal.char], P2071R2)
+
+(def ^:const EOF -1)
+;; cppScan's states
+(def ^:const AT-LINE-START 0) (def ^:const HASH 1) (def ^:const OTHER 2) (def ^:const HEADER-NAME 3)
+(def ^:const HEADER-EMBED 4) ; Arbace (CS143): after #embed, where an unterminated header name is an error of the directive, not the file's
+(def ^:const EXPORT 5) ; Arbace (CX2): after `export` at a line's start
+
+(deftype Scanner [^CFile f ^bytes buf ^long len ^longs st eh])
+
+(defn scanner
+  "A scanner of `f`; `eh` is called with each error's message (a string); `trigraphs?` (Arbace,
+  CS50 (a)): phase 1 replaces trigraphs, as gcc does at -std=c89 to c17 and with -trigraphs. Arbace
+  (CX2): a number is the C++ features mask (`F-CXX` ... above) with bit 0 the trigraphs."
+  (^Scanner [^CFile f eh] (scanner f eh false))
+  (^Scanner [^CFile f eh trigraphs?]
+  (let [^bytes buf (.-buf f)
+        st (long-array 11)
+        len (alength buf)
+        mask (if (number? trigraphs?) (long trigraphs?) (if trigraphs? 1 0))]
+    (aset st CH EOF)
+    (aset st TRIGRAPHS (bit-and mask 1))
+    (aset st FEAT (bit-and mask -2))
+    (when (and (>= len 3) (= (aget buf 0) (unchecked-byte 0xef)) (= (aget buf 1) (unchecked-byte 0xbb))
+               (= (aget buf 2) (unchecked-byte 0xbf)))
+      (aset st OFF 3))
+    (Scanner. f buf len st eh))))
+
+(defmacro ^:private st [s k] (list 'aget (with-meta (list '.-st (vary-meta s assoc :tag 'arbace.repr.c.lex.Scanner)) {:tag 'longs}) k))
+(defmacro ^:private st! [s k v] (list 'aset (with-meta (list '.-st (vary-meta s assoc :tag 'arbace.repr.c.lex.Scanner)) {:tag 'longs}) k (list 'long v)))
+
+(defn- cxx?
+  "Arbace (CX2): whether the scanner reads C++."
+  [^Scanner s] (not (zero? (bit-and (long (st s FEAT)) F-CXX))))
+
+(defn- cfeat?
+  "Arbace (CX2): whether a C++ feature (a bit of the mask) is on: false in C."
+  [^Scanner s ^long bit] (not (zero? (bit-and (long (st s FEAT)) bit))))
+
+(defn- feat?
+  "Arbace (CX2): whether a feature C reads always (digit separators, u'a', u8'a') is on: true in C, by
+  the standard's bit in C++."
+  [^Scanner s ^long bit] (or (not (cxx? s)) (cfeat? s bit)))
+
+(defn- peek-byte
+  "scanner.peek: the byte `d` after the offset, or -1 past the end."
+  ^long [^Scanner s ^long d]
+  (let [i (+ (st s OFF) d)]
+    (if (< i (.-len s)) (bit-and (long (aget ^bytes (.-buf s) i)) 0xff) EOF)))
+
+(defn decode-rune
+  "Go's utf8.DecodeRune of `buf` from `i` to `end`: [rune size], (0xFFFD 1) for an invalid
+  sequence, (0xFFFD 0) at the end."
+  [^bytes buf ^long i ^long end]
+  (if (>= i end)
+    [0xFFFD 0]
+    (let [b0 (bit-and (long (aget buf i)) 0xff)]
+      (if (< b0 0x80)
+        [b0 1]
+        (let [cont (fn ^long [^long k ^long lo ^long hi]
+                     (if (< (+ i k) end)
+                       (let [b (bit-and (long (aget buf (+ i k))) 0xff)] (if (and (>= b lo) (<= b hi)) b -1))
+                       -1))]
+          (cond
+            (and (>= b0 0xc2) (<= b0 0xdf))
+            (let [b1 (cont 1 0x80 0xbf)]
+              (if (neg? b1) [0xFFFD 1] [(bit-or (bit-shift-left (bit-and b0 0x1f) 6) (bit-and b1 0x3f)) 2]))
+            (and (>= b0 0xe0) (<= b0 0xef))
+            (let [b1 (cont 1 (case b0 0xe0 0xa0 0x80) (case b0 0xed 0x9f 0xbf))
+                  b2 (if (neg? b1) -1 (cont 2 0x80 0xbf))]
+              (if (neg? b2) [0xFFFD 1]
+                  [(bit-or (bit-shift-left (bit-and b0 0x0f) 12) (bit-shift-left (bit-and b1 0x3f) 6) (bit-and b2 0x3f)) 3]))
+            (and (>= b0 0xf0) (<= b0 0xf4))
+            (let [b1 (cont 1 (case b0 0xf0 0x90 0x80) (case b0 0xf4 0x8f 0xbf))
+                  b2 (if (neg? b1) -1 (cont 2 0x80 0xbf))
+                  b3 (if (neg? b2) -1 (cont 3 0x80 0xbf))]
+              (if (neg? b3) [0xFFFD 1]
+                  [(bit-or (bit-shift-left (bit-and b0 0x07) 18) (bit-shift-left (bit-and b1 0x3f) 12)
+                           (bit-shift-left (bit-and b2 0x3f) 6) (bit-and b3 0x3f)) 4]))
+            :else [0xFFFD 1]))))))
+
+(defn- trigraph-char
+  "The character the trigraph ??c stands for (5.2.1.1), nil when ??c is none."
+  [^long c]
+  (case (int c) 61 35 40 91 47 92 41 93 39 94 60 123 33 124 62 125 45 126 nil))
+
+(defn replace-trigraphs
+  "Phase 1's trigraphs of `s` replaced, left to right (Arbace, CS50 (a))."
+  ^String [^String s]
+  (if (neg? (.indexOf s "??"))
+    s
+    (let [b (StringBuilder.) n (.length s)]
+      (loop [i 0]
+        (if (< i n)
+          (let [c (.charAt s i)]
+            (if-let [r (and (= c \?) (< (+ i 2) n) (= (.charAt s (inc i)) \?) (trigraph-char (long (int (.charAt s (+ i 2))))))]
+              (do (.append b (char (int r))) (recur (+ i 3)))
+              (do (.append b c) (recur (inc i)))))
+          (.toString b))))))
+
+(defn rune
+  "scanner.rune: the rune at the offset, a line splice before it skipped (and the line added), -1
+  at the end or when closed."
+  ^long [^Scanner s]
+  (cond
+    (not (zero? (st s CLOSED))) EOF
+    (and (neg? (st s CH)) (>= (st s OFF) (.-len s))) (do (st! s CLOSED 1) EOF)
+    :else
+    (do
+      (when (= (peek-byte s 0) 92)
+        (cond
+          (= (peek-byte s 1) 10)
+          (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 2)) (add-line (.-f s) (st s OFF)))
+          (and (= (peek-byte s 1) 13) (= (peek-byte s 2) 10))
+          (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 3)) (add-line (.-f s) (st s OFF)))))
+      ;; Arbace (CS50 (a)): ??/ is a backslash in phase 1, so ??/ before a new-line is a splice
+      (when (and (= (st s TRIGRAPHS) 1) (= (peek-byte s 0) 63) (= (peek-byte s 1) 63) (= (peek-byte s 2) 47))
+        (cond
+          (= (peek-byte s 3) 10)
+          (do (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ (st s OFF) 4)) (add-line (.-f s) (st s OFF)))
+          (and (= (peek-byte s 3) 13) (= (peek-byte s 4) 10))
+          (do (st! s JOINED 1) (st! s TRI 1) (st! s OFF (+ (st s OFF) 5)) (add-line (.-f s) (st s OFF)))))
+      (let [off (st s OFF)
+            buf ^bytes (.-buf s)
+            b0 (if (< off (.-len s)) (bit-and (long (aget buf off)) 0xff) -1)
+            tri (when (and (= b0 63) (= (st s TRIGRAPHS) 1) (= (peek-byte s 1) 63))
+                  (trigraph-char (peek-byte s 2)))]
+        (cond
+          tri (do (st! s CH tri) (st! s CHSIZE 3) (st! s TRI 1) (long tri))
+          (and (>= b0 0) (< b0 0x80))
+          (do (st! s CH b0) (st! s CHSIZE 1) b0)
+          :else
+          (let [[r n] (decode-rune buf off (.-len s))]
+            (st! s CH r) (st! s CHSIZE n) (long r)))))))
+
+(defn shift
+  "scanner.shift: past the rune, the next rune (-1 at the end)."
+  ^long [^Scanner s]
+  (if (or (not (zero? (st s CLOSED))) (neg? (st s CH)))
+    EOF
+    (let [prev (st s CH)]
+      (st! s OFF (+ (st s OFF) (st s CHSIZE)))
+      (st! s CH EOF)
+      (let [r (rune s)]
+        (when (= prev 10) (add-line (.-f s) (st s OFF)))
+        r))))
+
+(defn- latin1 ^String [^bytes buf ^long from ^long to]
+  (String. buf (int from) (int (- to from)) "ISO-8859-1"))
+
+(defn- ch-of
+  "A token kind from a rune: the character (a long beyond the BMP)."
+  [^long c]
+  (if (< c 0x10000) (char c) c))
+
+(defn new-token
+  "scanner.newToken: the token from the separator's start and the source's to the offset, line
+  splices taken out of both texts."
+  ^Tok [^Scanner s ch]
+  (let [buf ^bytes (.-buf s)
+        sep (st s SEP) src (st s SRC) off (st s OFF)
+        stext (latin1 buf sep src)
+        text (latin1 buf src off)]
+    (cond
+      (not (zero? (st s TRI))) ; Arbace (CS50 (a)): phase 1's trigraphs, then the splices
+      (do (st! s JOINED 0) (st! s TRI 0)
+          (tok ch
+               (-> (replace-trigraphs text) (.replace "\\\n" "") (.replace "\\\r\n" ""))
+               (-> (replace-trigraphs stext) (.replace "\\\n" "") (.replace "\\\r\n" ""))
+               (.-f s) src))
+      (zero? (st s JOINED))
+      (tok ch text stext (.-f s) src)
+      :else
+      (do (st! s JOINED 0)
+          (tok ch
+               (-> text (.replace "\\\n" "") (.replace "\\\r\n" ""))
+               (-> stext (.replace "\\\n" "") (.replace "\\\r\n" ""))
+               (.-f s) src)))))
+
+(defn- err [^Scanner s msg] ((.-eh s) msg))
+
+(defn- pos-str [^Scanner s ^long off] (position-string (position (.-f s) off)))
+
+(defn- fail
+  "scanner.fail: an error at the offset, the scanner closed, an EOF token."
+  ^Tok [^Scanner s]
+  (err s (str (pos-str s (st s OFF)) ": unexpected rune: " (kind-name (ch-of (max 0 (rune s))))))
+  (st! s CLOSED 1)
+  (tok :eof "" "" (.-f s) (st s OFF)))
+
+(defn- letter? [^long c]
+  (if (< c 0x80)
+    (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)))
+    (and (not= c 0xFFFD) (Character/isLetter (int c)))))
+
+(defn- digit? [^long c]
+  (if (< c 0x80) (and (>= c 48) (<= c 57)) (Character/isDigit (int c))))
+
+;; Arbace (queue 496; CS63 (a)): C23's identifier characters beyond ASCII (6.4.2.1, annex D): XID_Start first, XID_Continue
+;; after (UAX #31). Java's Unicode identifier tables are UAX #31's ID_Start and ID_Continue (plus U+2E2F and the ignorable
+;; characters); XID_* takes out the characters NFKC does not close (DerivedCoreProperties.txt's notes).
+(defn- nfkc-unstable? [^long c]
+  (or (= c 0x037A) (= c 0x309B) (= c 0x309C) (= c 0xFDFA) (= c 0xFDFB) (= c 0x2E2F)
+      (and (>= c 0xFC5E) (<= c 0xFC63))
+      (and (>= c 0xFE70) (<= c 0xFE7E) (even? c))))
+
+(defn xid-start?
+  "Whether the character `c` (from 0x80) is XID_Start, an identifier's first character in C23 (6.4.2.1)."
+  [^long c]
+  (and (>= c 0x80) (<= c 0x10FFFF) (Character/isUnicodeIdentifierStart (int c)) (not (nfkc-unstable? c))
+       (not (contains? #{0x0E33 0x0EB3 0xFF9E 0xFF9F} c))))
+
+(defn xid-continue?
+  "Whether the character `c` (from 0x80) is XID_Continue, an identifier's later character in C23 (6.4.2.1)."
+  [^long c]
+  (and (>= c 0x80) (<= c 0x10FFFF)
+       (or (= c 0x200C) (= c 0x200D)
+           (and (Character/isUnicodeIdentifierPart (int c)) (not (Character/isIdentifierIgnorable (int c)))
+                (not (nfkc-unstable? c))))))
+
+(defn- block-comment
+  "scanner.comment: to the end of a /* comment, its / consumed."
+  [^Scanner s ^long start]
+  (shift s)
+  (loop []
+    (let [c (rune s)]
+      (cond
+        (= c EOF) (err s (str (pos-str s start) ": comment not terminated"))
+        (= c 42) (if (= (shift s) 47) (do (shift s) nil) (recur))
+        :else (do (shift s) (recur))))))
+
+(defn- line-comment
+  [^Scanner s]
+  (shift s)
+  (loop []
+    (let [c (rune s)]
+      (when-not (or (= c EOF) (= c 10)) (shift s) (recur)))))
+
+(defn scan-sep
+  "scanner.scanSep: the separator's start set, its white space and comments skipped."
+  [^Scanner s]
+  (st! s SEP (st s OFF))
+  (loop []
+    (let [c (rune s)]
+      (case (int c)
+        (32 9 12 11 13) (do (shift s) (recur))
+        47 (let [o (st s OFF)]
+             (case (int (shift s))
+               42 (do (block-comment s o) (recur))
+               47 (line-comment s)
+               (do (st! s OFF o) (st! s CH EOF))))
+        nil))))
+
+(defn- hex-digit? [^long c]
+  (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102)) (and (>= c 65) (<= c 70))))
+
+(defn- hexadecimal-digit [^Scanner s] (if (hex-digit? (rune s)) (do (shift s) true) false))
+
+(defn- hex-quad [^Scanner s]
+  (loop [i 0 r false]
+    (if (< i 4)
+      (if (hexadecimal-digit s)
+        (recur (inc i) true)
+        (do (err s (str (pos-str s (st s OFF)) ": expected hexadecimal digit")) r))
+      r)))
+
+(defn- ucn-value-check!
+  "Arbace (CS143): a universal character name in a character constant or a string literal (the offset at its u or U, `n`
+  hex digits follow) that names a surrogate or lies beyond the code space is an error, as gcc's."
+  [^Scanner s ^long n]
+  (when (every? #(hex-digit? (peek-byte s (+ 1 (long %)))) (range n))
+    (let [digits (apply str (map #(char (peek-byte s (+ 1 (long %)))) (range n)))
+          v (Long/parseLong digits 16)
+          nm (str "\\" (if (= n 4) "u" "U") digits)]
+      (when (or (and (>= v 0xD800) (<= v 0xDFFF)) (> v 0x7FFFFFFF))
+        (err s (str (pos-str s (st s OFF)) ": " nm " is not a valid universal character"))))))
+
+(defn- escape-sequence
+  "scanner.escapeSequence, its backslash consumed."
+  [^Scanner s]
+  (let [c (rune s)]
+    (cond
+      ;; Arbace (CS143): N3353's delimited escape sequences \u{...}, \x{...} and \o{...} (gcc takes them in C23 as an
+      ;; extension: a pedwarn before C2y)
+      (and (contains? #{117 120 111} c) (= (peek-byte s 1) 123))
+      (do (shift s) (shift s)
+          (loop [any false]
+            (let [d (rune s)]
+              (cond
+                (if (= c 111) (and (>= d 48) (<= d 55)) (hex-digit? d)) (do (shift s) (recur true))
+                (and (= d 125) any) (do (shift s) true)
+                :else (do (err s (str (pos-str s (st s OFF)) ": expected " (if any "'}'" "digit") " in a delimited escape sequence")) true)))))
+      (contains? #{39 34 63 92 97 98 101 102 110 114 116 118} c) (do (shift s) true)
+      (and (>= c 48) (<= c 55)) (do (loop [] (let [c (rune s)] (when (and (>= c 48) (<= c 55)) (shift s) (recur)))) true)
+      (or (= c 120) (= c 88))
+      (do (shift s)
+          (when-not (loop [ok false] (if (hexadecimal-digit s) (recur true) ok))
+            (err s (str (pos-str s (st s OFF)) ": expected hexadecimal digit")))
+          true)
+      (= c 117) (do (ucn-value-check! s 4) (shift s) (hex-quad s) true)
+      (= c 85) (do (ucn-value-check! s 8) (shift s) (when (hex-quad s) (hex-quad s)) true)
+      :else (not= (shift s) EOF))))
+
+(declare ucn-length skip-ucn)
+
+(def ^:private c11-ranges
+  "C11's annex D.1 (and C++11's annex E.1): the ranges of characters an identifier may hold."
+  [[0xA8 0xA8] [0xAA 0xAA] [0xAD 0xAD] [0xAF 0xAF] [0xB2 0xB5] [0xB7 0xBA] [0xBC 0xBE] [0xC0 0xD6] [0xD8 0xF6] [0xF8 0xFF]
+   [0x100 0x167F] [0x1681 0x180D] [0x180F 0x1FFF] [0x200B 0x200D] [0x202A 0x202E] [0x203F 0x2040] [0x2054 0x2054]
+   [0x2060 0x206F] [0x2070 0x218F] [0x2460 0x24FF] [0x2776 0x2793] [0x2C00 0x2DFF] [0x2E80 0x2FFF] [0x3004 0x3007]
+   [0x3021 0x302F] [0x3031 0x303F] [0x3040 0xD7FF] [0xF900 0xFD3D] [0xFD40 0xFDCF] [0xFDF0 0xFE44] [0xFE47 0xFFFD]
+   [0x10000 0x1FFFD] [0x20000 0x2FFFD] [0x30000 0x3FFFD] [0x40000 0x4FFFD] [0x50000 0x5FFFD] [0x60000 0x6FFFD]
+   [0x70000 0x7FFFD] [0x80000 0x8FFFD] [0x90000 0x9FFFD] [0xA0000 0xAFFFD] [0xB0000 0xBFFFD] [0xC0000 0xCFFFD]
+   [0xD0000 0xDFFFD] [0xE0000 0xEFFFD]])
+
+(defn- c11-ident? [^long c] (boolean (some (fn [[lo hi]] (and (>= c (long lo)) (<= c (long hi)))) c11-ranges)))
+
+(defn- c11-not-initial?
+  "C11's annex D.2: the ranges of D.1 an identifier may not begin with."
+  [^long c]
+  (or (and (>= c 0x300) (<= c 0x36F)) (and (>= c 0x1DC0) (<= c 0x1DFF)) (and (>= c 0x20D0) (<= c 0x20FF))
+      (and (>= c 0xFE20) (<= c 0xFE2F))))
+
+(defn- cpp-utf8
+  "cpp-read (2026-11-22): the extended character at the offset as libcpp's forms_identifier_p reads one in C++, by
+  one_utf8_to_cppchar (charset.cc): [code point, bytes] for a sequence whose first byte is from 0xC0 (utf8_signifier), of 2
+  to 6 bytes in its shortest form, no surrogate; else nil (a byte libcpp makes a token of its own)."
+  [^Scanner s]
+  (let [b0 (peek-byte s 0)]
+    (when (and (>= b0 0xC0) (<= b0 0xFD))
+      (let [n (long (cond (< b0 0xE0) 2 (< b0 0xF0) 3 (< b0 0xF8) 4 (< b0 0xFC) 5 :else 6))
+            c (loop [k 1 c (bit-and b0 (long (case n 2 0x1F 3 0x0F 4 0x07 5 0x03 0x01)))]
+                (if (< k n)
+                  (let [b (peek-byte s k)]
+                    (if (and (>= b 0) (= (bit-and b 0xC0) 0x80)) (recur (inc k) (+ (bit-shift-left c 6) (bit-and b 0x3F))) -1))
+                  c))]
+        (when (and (> c (long (case n 2 0x7F 3 0x7FF 4 0xFFFF 5 0x1FFFFF 0x3FFFFFF)))
+                   (not (and (>= c 0xD800) (<= c 0xDFFF))))
+          [c n])))))
+
+(defn- cpp-ext!
+  "cpp-read (2026-11-22): the extended character at the offset (cpp-utf8's) taken into an identifier, a pp-number or a
+  ud-suffix, as libcpp's _cpp_valid_utf8 takes it in C++ (\"logically, the UTF-8 was converted to a UCN during translation
+  phase 1\": an identifier-nondigit of C++20's grammar, [lex.name]), `start` at the token's first character: libcpp's errors
+  when the character is in no identifier character set (\"extended character ... is not valid in an identifier\": not
+  XID_Continue, C++23's ([lex.name], UAX #31), nor in C11's annex D.1 or C++11's annex E.1, the sets libcpp accepts together
+  without -pedantic) or may not begin one (\"... is not valid at the start of an identifier\")."
+  [^Scanner s start]
+  (let [[c n] (cpp-utf8 s)
+        c (long c) n (long n)
+        off (st s OFF)
+        txt (latin1 (.-buf s) off (+ off n))]
+    (cond
+      ;; (-pedantic: the standard's set alone, XID_Continue and XID_Start, libcpp's valid_flags CXX23 and NXX23)
+      (if (cfeat? s F-PEDANTIC)
+        (not (and (<= c 0x10FFFF) (xid-continue? c)))
+        (not (and (<= c 0x10FFFF) (or (xid-continue? c) (c11-ident? c)))))
+      (err s (str (pos-str s off) ": extended character " txt " is not valid in an identifier"))
+      (and start (if (cfeat? s F-PEDANTIC)
+                   (not (xid-start? c))
+                   (not (or (xid-start? c) (and (c11-ident? c) (not (c11-not-initial? c)))))))
+      (err s (str (pos-str s off) ": extended character " txt " is not valid at the start of an identifier")))
+    (if (= n (st s CHSIZE))
+      (shift s)
+      (do (st! s OFF (+ off n)) (st! s CH EOF) (rune s)))))
+
+(defn- udl-suffix
+  "Arbace (CX2): C++11's ud-suffix, an identifier touching the closing quote of a string or character
+  literal, consumed; the token's kind then :UDLSTRING or :UDLCHAR (the preprocessor splits the suffix
+  off again where it is a macro's name, as libcpp's is_macro_not_literal_suffix does), else `kind`.
+  cpp-read (2026-11-22): any identifier is the suffix, as libcpp's lex_string and lex_raw_string take it
+  (scan_cur_identifier: an ASCII letter or `_`, `$`, a UCN or a UTF-8 character first) and as [lex.string]'s
+  user-defined-string-literal and [lex.ccon]'s user-defined-character-literal derive it (a ud-suffix is an
+  identifier, [lex.ext]/1, the longest token, [lex.pptoken]/3); before, clang's raw lexer's rule (a suffix
+  without its underscore left apart unless a standard library's, `s` and `sv`), which the token check's own
+  reference, libcpp's raw lexing, does not follow (cpp-lexical/udl.cpp's `\"text\"MACRO`)."
+  [^Scanner s kind ^long q]
+  (if (cfeat? s F-UDL)
+    (let [c (rune s)]
+      (if (or (letter? c) (= c 95) (= c 36) (and (>= c 0x80) (cpp-utf8 s)) (pos? (long (ucn-length s))))
+        (do (if (>= c 0x80) (cpp-ext! s true) (shift s))
+            (loop []
+              (let [c (rune s)]
+                (cond
+                  (and (< c 0x80) (or (letter? c) (= c 95) (digit? c) (= c 36))) (do (shift s) (recur))
+                  (and (>= c 0x80) (cpp-utf8 s)) (do (cpp-ext! s false) (recur))
+                  (pos? (long (ucn-length s))) (do (skip-ucn s (ucn-length s)) (recur)))))
+            (if (= q 34) :UDLSTRING :UDLCHAR))
+        kind))
+    kind))
+
+(defn- quoted
+  "scanner.characterConstant and stringLiteral: to the closing quote `q`; `what` named it in cc's error (an
+  unterminated literal is a token since CS324 (a))."
+  ^Tok [^Scanner s kind ^long q ^String what]
+  (shift s)
+  (loop []
+    (let [c (rune s)]
+      ;; Arbace: the end of the text ends the loop (cc's loops forever there)
+      (when-not (or (= c q) (= c 10) (= c EOF))
+        (if (= c 92)
+          (do (shift s) (escape-sequence s))
+          (shift s))
+        (recur))))
+  (cond
+    (= (rune s) q) (do (shift s) (new-token s (udl-suffix s kind q)))
+    ;; Arbace (CX2, C++; CS324 (a), C): libcpp's way (lex_string): an unterminated literal is one token, :OTHER, to the
+    ;; end of the line (no error of the lexer's: libcpp's pedwarn in a directive, c-lex's "missing terminating" error in
+    ;; code, the parser's, arbace.repr.c.parse; the line goes on being a line); cc's scanner reported "`what` not
+    ;; terminated" and ended the unit (the token check's known entries, class :unterminated-literal)
+    :else (new-token s :OTHER)))
+
+(defn- named-ucn-length
+  "cpp-read-tail5: the length of C++23's named-universal-character at the offset, `\\N{` n-char-sequence `}` ([lex.universal.char]/1,
+  P2071R2), as an identifier takes it, 0 for none: its n-chars the characters a Unicode name or alias is spelled with alone (Unicode
+  4.8: A-Z, 0-9, space and hyphen-minus), at least one. libcpp's forms_identifier_p takes such a sequence whether or not it names a
+  character (no name: the error \"... is not a valid universal character\", the compiler proper's, arbace.repr.cpp.parse's
+  lexical-diags!, the sequence staying in the identifier); a sequence with another character can name none, so the backslash is a
+  token apart (GCC's warning \"treating it as separate tokens\"), as an empty or unterminated one is."
+  ^long [^Scanner s]
+  (if (and (cfeat? s F-NAMED) (= (rune s) 92) (= (peek-byte s 1) 78) (= (peek-byte s 2) 123))
+    (loop [k 3]
+      (let [c (peek-byte s k)]
+        (cond (or (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 32) (= c 45)) (recur (inc k))
+              (and (= c 125) (> k 3)) (inc k)
+              :else 0)))
+    0))
+
+(defn- ucn-length
+  "Arbace (CS50 (a)): the length of a universal character name at the offset (\\uXXXX, \\UXXXXXXXX,
+  6.4.3), which C allows in identifiers, 0 for none; in C++23 a named-universal-character too (named-ucn-length)."
+  ^long [^Scanner s]
+  (if (and (= (rune s) 92) (or (= (peek-byte s 1) 117) (= (peek-byte s 1) 85)))
+    (let [n (if (= (peek-byte s 1) 117) 4 8)]
+      (if (every? #(hex-digit? (peek-byte s (+ 2 (long %)))) (range n)) (+ 2 n) 0))
+    (named-ucn-length s)))
+
+(defn- skip-ucn [^Scanner s ^long n] (dotimes [_ n] (shift s)))
+
+(defn- ucn-value
+  "Arbace (queue 496): the code point the universal character name at the offset names (its length `n`, ucn-length's)."
+  ^long [^Scanner s ^long n]
+  (Long/parseLong (apply str (map #(char (peek-byte s (+ 2 (long %)))) (range (- n 2)))) 16))
+
+(defn- c-ident-char?
+  "Arbace (queue 496): whether C reads the character `c` as an identifier's character, `start` its first (6.4.2.1: a
+  nondigit or XID_Start, then a digit, a nondigit or XID_Continue; `$` as gcc's -fdollars-in-identifiers, the default), its
+  universal character name and its UTF-8 alike."
+  [^long c start]
+  (if (< c 0x80)
+    (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)) (= c 95) (= c 36) (and (not start) (>= c 48) (<= c 57)))
+    (if start (xid-start? c) (xid-continue? c))))
+
+(defn- ident-ucn
+  "Arbace (CS50 (a); queue 496): the length of a universal character name at the offset that an identifier (or a pp-number)
+  takes, `start` at its first character, 0 for none: in C one whose character C23 takes there (c-ident-char?), as its UTF-8;
+  in C++ any."
+  ^long [^Scanner s start]
+  (let [n (ucn-length s)]
+    (if (and (pos? n) (not (cxx? s)) (not (c-ident-char? (ucn-value s n) start))) 0 n)))
+
+(defn- ppnumber
+  "scanner.ppnumber (A.1.9), with digit separators as libcpp's lex_number takes them (CS326 (a); go-whim's rule was
+  a `'` only before an identifier character)."
+  ^Tok [^Scanner s]
+  (shift s)
+  (loop [q false]
+    (let [c (rune s)]
+      (cond
+        (= c 46) (do (shift s) (recur false))
+        ;; CS326 (a): libcpp takes no sign after an exponent letter that follows a digit separator (`1'e+2` is `1'e`,
+        ;; `+`, `2`, in gcc: probed)
+        (contains? #{101 69 112 80} c) (do (shift s) (let [c (rune s)] (when (and (not q) (or (= c 43) (= c 45))) (shift s))) (recur false))
+        ;; Arbace (CS326 (a)): libcpp's lex_number: under digit separators every `'` is taken, and the ones that
+        ;; end the number are given back ("A number can't end with a digit separator"): a run of `'` belongs to the
+        ;; number when an identifier character follows it (ASCII; a UCN or other byte would be read by forms_identifier_p
+        ;; only after the run was given back; libcpp takes no `.` right after a `'` either)
+        (and (= c 39) (feat? s F-DIGSEP))
+        (let [k (loop [k 1] (if (= (peek-byte s k) 39) (recur (inc k)) k))
+              c2 (peek-byte s k)]
+          (if (or (and (>= c2 48) (<= c2 57)) (and (>= c2 97) (<= c2 122)) (and (>= c2 65) (<= c2 90)) (= c2 95))
+            (do (dotimes [_ k] (shift s)) (recur true))
+            (new-token s :PPNUMBER)))
+        (= c 39) (new-token s :PPNUMBER)
+        (if (cxx? s)
+          (and (< c 0x80) (or (digit? c) (letter? c) (= c 95)))
+          ;; Arbace (queue 496): C23's identifier-continue (6.4.8), its UTF-8 as its universal character names
+          (and (not= c 36) (c-ident-char? c false)))
+        (do (shift s) (recur false))
+        ;; cpp-read: an extended character, as libcpp's lex_number takes one (forms_identifier_p)
+        (and (cxx? s) (>= c 0x80) (cpp-utf8 s)) (do (cpp-ext! s false) (recur false))
+        ;; Arbace (CS50 (a)): a universal character name is an identifier-nondigit of a pp-number too
+        (and (= c 92) (pos? (ident-ucn s false))) (do (skip-ucn s (ucn-length s)) (recur false))
+        :else (new-token s :PPNUMBER)))))
+
+(defn- identifier ^Tok [^Scanner s]
+  (let [n (ucn-length s)]
+    (cond (pos? n) (skip-ucn s n)
+          (and (cxx? s) (>= (rune s) 0x80)) (cpp-ext! s true)
+          :else (shift s)))
+  (loop []
+    (let [c (rune s)]
+      (cond
+        (if (cxx? s)
+          (and (< c 0x80) (or (letter? c) (= c 95) (digit? c) (= c 36)))
+          ;; Arbace (CS143; queue 496): C23's identifier-continue, XID_Continue beyond ASCII (6.4.2.1)
+          (c-ident-char? c false))
+        (do (shift s) (recur))
+        ;; cpp-read (2026-11-22): in C++ every extended character libcpp decodes, its errors where it is in no identifier's
+        ;; set (cpp-ext!); before, clang's raw lexer's rule (a letter, a mark, a letter number, a connector), the others a
+        ;; token each, which the token check's own reference does not follow (cpp23/Winvalid-utf8-11.C)
+        (and (cxx? s) (>= c 0x80) (cpp-utf8 s)) (do (cpp-ext! s false) (recur))
+        (= c 92) (let [n (ident-ucn s false)] (if (pos? n) (do (skip-ucn s n) (recur)) (new-token s :IDENTIFIER)))
+        :else (new-token s :IDENTIFIER)))))
+
+(defn- stray-ucn
+  "Arbace (queue 496): a universal character name C23 takes in no identifier there (6.4.2.1) is one preprocessing token, a
+  character of its own (6.4p3), as the same character in UTF-8 is: its kind the character, its text the name."
+  ^Tok [^Scanner s]
+  (let [n (ucn-length s) v (ucn-value s n)]
+    (skip-ucn s n)
+    (new-token s (ch-of v))))
+
+(defn- op1
+  "A one-rune token, or with a following `=` the kind `eq`."
+  ^Tok [^Scanner s c eq]
+  (if (= (shift s) 61) (do (shift s) (new-token s eq)) (new-token s c)))
+
+(defn- raw-string
+  "Arbace (CX2): a C++11 raw string literal (5.13.5), its prefix of `plen` characters at the offset: its
+  characters taken as they stand in the file (phases 1 and 2 reverted), to the `)d\"` that closes it."
+  ^Tok [^Scanner s kind ^long plen]
+  (let [buf ^bytes (.-buf s) len (.-len s)
+        q (+ (long (st s OFF)) plen)
+        start (st s SRC)]
+    (loop [i (inc q)]
+      (let [b (if (< i len) (bit-and (long (aget buf i)) 0xff) -1)]
+        (cond
+          (= b 40)
+          (let [dl (- i q 1)
+                end (loop [j (inc i)]
+                      (cond
+                        (>= j len) -1
+                        (and (= (bit-and (long (aget buf j)) 0xff) 41)
+                             (<= (+ j dl 2) len)
+                             (= (bit-and (long (aget buf (+ j dl 1))) 0xff) 34)
+                             (loop [k 0] (cond (>= k dl) true
+                                               (not= (aget buf (+ j 1 k)) (aget buf (+ q 1 k))) false
+                                               :else (recur (inc k)))))
+                        (+ j dl 2)
+                        :else (recur (inc j))))]
+            (if (neg? end)
+              ;; an error, and the token the rest of the file but its last new-line (cpp-read, 2026-11-22: libcpp's raw
+              ;; token, the token check's own reference, ends at the last line's end, lex_raw_string's `cur--` at the
+              ;; buffer's last line; clang's took the new-line too)
+              (let [stop (if (and (> len q) (= (aget buf (dec len)) 10)) (dec len) len)]
+                (err s (str (pos-str s start) ": unterminated raw string"))
+                (loop [j q] (when (< j stop) (when (= (aget buf j) 10) (add-line (.-f s) (inc j))) (recur (inc j))))
+                (st! s OFF stop) (st! s CH EOF) (st! s JOINED 0) (st! s TRI 0)
+                (rune s)
+                (new-token s :OTHER))
+              (do (loop [j q] (when (< j end) (when (= (aget buf j) 10) (add-line (.-f s) (inc j))) (recur (inc j))))
+                  (st! s OFF end) (st! s CH EOF) (st! s JOINED 0) (st! s TRI 0)
+                  (rune s)
+                  (new-token s (udl-suffix s kind 34)))))
+          (or (< b 0) (> (- i q) 17) (contains? #{32 41 92 34 10 9 11 12 13} b))
+          (do (err s (str (pos-str s start) ": invalid character in raw string delimiter")) (fail s))
+          :else (recur (inc i)))))))
+
+(defn scan0
+  "scanner.cppScan0: the next preprocessing token (6.4); an :eof token at the end."
+  ^Tok [^Scanner s]
+  (scan-sep s)
+  (st! s SRC (st s OFF))
+  (let [c (rune s)]
+    (case (int c)
+      (40 41 44 59 63 91 10 93 123 125 126) (do (shift s) (new-token s (char c)))
+      ;; Arbace (CX2): C++'s :: and the digraph :>; queue 173: the digraph in C too (6.4.6p3, C95's; gcc reads the
+      ;; digraphs in every C standard but strict C90, where no valid program holds one outside a literal)
+      58 (if (cxx? s)
+           (case (int (shift s))
+             58 (do (shift s) (new-token s :COLONCOLON))
+             62 (do (shift s) (new-token s \]))
+             (new-token s \:))
+           (case (int (shift s))
+             62 (do (shift s) (new-token s \]))
+             (new-token s \:)))
+      42 (op1 s \* :MULASSIGN)
+      61 (op1 s \= :EQ)
+      94 (op1 s \^ :XORASSIGN)
+      ;; the digraphs %> } , %: # and %:%: ## (Arbace, CX2: C++'s; queue 173: C's too, 6.4.6p3)
+      37 (case (int (shift s))
+           61 (do (shift s) (new-token s :MODASSIGN))
+           62 (do (shift s) (new-token s \}))
+           58 (if (and (= (peek-byte s 1) 37) (= (peek-byte s 2) 58))
+                (do (shift s) (shift s) (shift s) (new-token s :PPPASTE))
+                (do (shift s) (new-token s \#)))
+           (new-token s \%))
+      47 (op1 s \/ :DIVASSIGN)
+      33 (op1 s \! :NEQ)
+      43 (case (int (shift s))
+           61 (do (shift s) (new-token s :ADDASSIGN))
+           43 (do (shift s) (new-token s :INC))
+           (new-token s \+))
+      38 (case (int (shift s))
+           61 (do (shift s) (new-token s :ANDASSIGN))
+           38 (do (shift s) (new-token s :ANDAND))
+           (new-token s \&))
+      45 (case (int (shift s))
+           61 (do (shift s) (new-token s :SUBASSIGN))
+           45 (do (shift s) (new-token s :DEC))
+           62 (do (shift s)
+                  (if (and (cxx? s) (= (rune s) 42)) (do (shift s) (new-token s :ARROWSTAR)) (new-token s :ARROW)))
+           (new-token s \-))
+      124 (case (int (shift s))
+            61 (do (shift s) (new-token s :ORASSIGN))
+            124 (do (shift s) (new-token s :OROR))
+            (new-token s \|))
+      35 (if (= (shift s) 35) (do (shift s) (new-token s :PPPASTE)) (new-token s \#))
+      60 (case (int (shift s))
+           60 (if (= (shift s) 61) (do (shift s) (new-token s :LSHASSIGN)) (new-token s :LSH))
+           61 (do (shift s)
+                  (if (and (cfeat? s F-SPACESHIP) (= (rune s) 62)) (do (shift s) (new-token s :SPACESHIP)) (new-token s :LEQ)))
+           ;; Arbace (CX2): the digraphs <: [ and <% {, but C++11's <:: is < and :: unless a : or > follows;
+           ;; queue 173: C's too (6.4.6p3), where F-LTCOLON is off
+           58 (if (not (and (cfeat? s F-LTCOLON) (= (peek-byte s 1) 58)
+                            (not (contains? #{58 62} (peek-byte s 2)))))
+                (do (shift s) (new-token s \[))
+                (new-token s \<))
+           37 (do (shift s) (new-token s \{))
+           (new-token s \<))
+      62 (case (int (shift s))
+           62 (if (= (shift s) 61) (do (shift s) (new-token s :RSHASSIGN)) (new-token s :RSH))
+           61 (do (shift s) (new-token s :GEQ))
+           (new-token s \>))
+      46 (if (and (= (peek-byte s 1) 46) (= (peek-byte s 2) 46))
+           (do (shift s) (shift s) (shift s) (new-token s :DDD))
+           (do (shift s)
+               (let [c2 (rune s)]
+                 (cond
+                   (and (>= c2 48) (<= c2 57)) (ppnumber s)
+                   (and (= c2 42) (cxx? s)) (do (shift s) (new-token s :DOTSTAR))
+                   :else (new-token s \.)))))
+      34 (quoted s :STRINGLITERAL 34 "string literal")
+      39 (quoted s :CHARCONST 39 "character constant")
+      -1 (do (st! s CLOSED 1) (new-token s :eof))
+      (let [p1 (peek-byte s 1) p2 (peek-byte s 2)]
+        (cond
+          ;; Arbace (CX2): C++11's raw string literals, R"d(...)d" and LR, uR, UR, u8R
+          (and (cfeat? s F-RAW) (= c 82) (= p1 34)) (raw-string s :STRINGLITERAL 1)
+          (and (cfeat? s F-RAW) (= c 76) (= p1 82) (= p2 34)) (raw-string s :LONGSTRINGLITERAL 2)
+          ;; CS325 (a): in C (the GNU modes from gnu99, F-RAW without F-CXX) u, U and u8 are always prefixes
+          (and (cfeat? s F-RAW) (feat? s F-ULIT) (or (= c 117) (= c 85)) (= p1 82) (= p2 34)) (raw-string s :LONGSTRINGLITERAL 2)
+          (and (cfeat? s F-RAW) (feat? s F-ULIT) (= c 117) (= p1 56) (= p2 82) (= (peek-byte s 3) 34)) (raw-string s :STRINGLITERAL 3)
+          ;; C++ before C++11 reads u"a", U"a", u8"a" as an identifier and a string literal
+          (and (not (feat? s F-ULIT)) (or (= c 117) (= c 85)) (or (= p1 34) (= p1 39))) (identifier s)
+          (and (not (feat? s F-ULIT)) (= c 117) (= p1 56) (or (= p2 34) (= p2 39))) (identifier s)
+          (and (not (feat? s F-U8CHAR)) (= c 117) (= p1 56) (= p2 39)) (identifier s)
+          (and (= c 76) (= p1 39)) (do (shift s) (quoted s :LONGCHARCONST 39 "character constant"))
+          (and (= c 76) (= p1 34)) (do (shift s) (quoted s :LONGSTRINGLITERAL 34 "string literal"))
+          (and (= c 117) (= p1 56) (= p2 34)) (do (shift s) (shift s) (quoted s :STRINGLITERAL 34 "string literal"))
+          ;; go-whim: C23 6.4.4.5, u8'a'
+          (and (= c 117) (= p1 56) (= p2 39)) (do (shift s) (shift s) (quoted s :CHARCONST 39 "character constant"))
+          ;; Arbace: C11's u'a', U'a', u"a", U"a" (6.4.4.5, 6.4.5), which cc scans as an identifier
+          ;; and a constant; their kinds the wide ones (the prefix in the text tells them apart)
+          (and (or (= c 117) (= c 85)) (= p1 39)) (do (shift s) (quoted s :LONGCHARCONST 39 "character constant"))
+          (and (or (= c 117) (= c 85)) (= p1 34)) (do (shift s) (quoted s :LONGSTRINGLITERAL 34 "string literal"))
+          (if (cxx? s) (or (and (< c 0x80) (or (letter? c) (= c 95) (= c 36))) (and (>= c 0x80) (cpp-utf8 s))) (c-ident-char? c true)) (identifier s)
+          (pos? (ident-ucn s true)) (identifier s) ; Arbace: a UCN begins one too
+          ;; Arbace (queue 496): in C a universal character name of a character no identifier begins with is one token
+          (and (= c 92) (pos? (ucn-length s))) (stray-ucn s)
+          (and (>= c 48) (<= c 57)) (ppnumber s)
+          :else (do (shift s) (new-token s (ch-of c))))))))
+
+(defn- header-name
+  "scanner.headerName (A.1.8): a <...> or \"...\" after #include, else the next token (whose
+  separator cc loses: its scan starts after the one skipped here)."
+  (^Tok [^Scanner s] (header-name s false))
+  (^Tok [^Scanner s lenient]
+  (scan-sep s)
+  (st! s SRC (st s OFF))
+  (let [c (rune s)]
+    (if (or (= c 60) (= c 34))
+      (let [close (if (= c 60) 62 34) start (st s OFF)]
+        (loop []
+          (let [c (shift s)]
+            (cond
+              (= c close) (do (shift s) (st! s STATE OTHER) (new-token s :HEADER_NAME))
+              (and lenient (or (= c 10) (= c EOF)))
+              ;; #embed: the name is not closed on its line: `<` is the operator, `"` a header name of its own, the directive
+              ;; reports it and the file goes on
+              (do (st! s OFF start) (st! s CH EOF) (st! s STATE OTHER)
+                  (if (= close 62)
+                    (scan0 s)
+                    (do (rune s) (shift s) (new-token s :HEADER_NAME))))
+              (or (= c 10) (= c EOF)) (do (st! s STATE AT-LINE-START) (fail s))
+              :else (recur)))))
+      (scan0 s)))))
+
+(def ^:private header-verbs
+  ;; Arbace: C23's #embed takes a header name as #include does (6.10.4)
+  #{"include" "include_next" "embed"})
+
+(defn scan
+  "scanner.cppScan: the next preprocessing token, a header name where #include expects one."
+  ^Tok [^Scanner s]
+  (let [state (st s STATE)]
+    (cond
+      (= state AT-LINE-START)
+      (let [t (scan0 s)
+            mod? (cfeat? s F-MODULES)
+            id (when (and mod? (= (.-ch t) :IDENTIFIER)) (.-src t))]
+        (st! s STATE (cond (= (.-ch t) \newline) AT-LINE-START (= (.-ch t) \#) HASH
+                           ;; Arbace (CX2): C++20's module directives, `import <h>;` and `export import "h";`
+                           (= id "import") HEADER-NAME
+                           (= id "export") EXPORT
+                           :else OTHER))
+        t)
+      (= state EXPORT)
+      (let [t (scan0 s)]
+        (st! s STATE (cond (= (.-ch t) \newline) AT-LINE-START
+                           (and (= (.-ch t) :IDENTIFIER) (= (.-src t) "import")) HEADER-NAME
+                           :else OTHER))
+        t)
+      (= state HASH)
+      (let [t (scan0 s)]
+        (st! s STATE (if (and (= (.-ch t) :IDENTIFIER) (contains? header-verbs (.-src t)))
+                       (if (= (.-src t) "embed") HEADER-EMBED HEADER-NAME)
+                       OTHER))
+        t)
+      (= state HEADER-NAME)
+      (let [t (do (st! s STATE OTHER) (header-name s))]
+        (when (= (.-ch t) \newline) (st! s STATE AT-LINE-START))
+        t)
+      (= state HEADER-EMBED)
+      (let [t (do (st! s STATE OTHER) (header-name s true))]
+        (when (= (.-ch t) \newline) (st! s STATE AT-LINE-START))
+        t)
+      :else
+      (let [t (scan0 s)]
+        (when (= (.-ch t) \newline) (st! s STATE AT-LINE-START))
+        t))))
+
+(defn read-bytes ^bytes [^String path]
+  (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+
+(defn tokens
+  "Every preprocessing token of `f` (a CFile) as cc's scanner gives them, and the errors:
+  [tokens errors]."
+  ([^CFile f] (tokens f false))
+  ([^CFile f trigraphs?]
+  (let [errs (java.util.ArrayList.)
+        s (scanner f (fn [m] (.add errs m)) trigraphs?)
+        out (java.util.ArrayList.)]
+    (loop []
+      (let [t (scan s)]
+        (when-not (= (.-ch t) :eof)
+          (.add out t)
+          (recur))))
+    [(vec out) (vec errs)])))
+
+(defn dump-line
+  "A token's line in tools/ccdump's dump (mode lex without `macro?`): position, kind, source text,
+  separator [, the macro's name]."
+  ^String [^Tok t macro?]
+  (let [b (StringBuilder.)]
+    (.append b (if (= (.-ch t) \space) "-" (position-string (or (tok-position t) ["" 0 0]))))
+    (.append b "\t") (.append b (kind-name (.-ch t)))
+    (.append b "\t") (.append b (esc (.-src t)))
+    (.append b "\t") (.append b (esc (.-sep t)))
+    (when macro?
+      (.append b "\t")
+      (when-let [^Tok m (.-m t)] (.append b (.-src m))))
+    (.toString b)))
+
+(defn dump
+  "The lexer's dump of the file at `path` (named `name` in positions), tools/ccdump's mode lex."
+  (^String [^String name ^String path] (dump name path false))
+  (^String [^String name ^String path trigraphs?]
+  (let [f (new-file name (read-bytes path))
+        [ts errs] (tokens f trigraphs?)
+        b (StringBuilder.)]
+    (doseq [t ts] (.append b (dump-line t false)) (.append b "\n"))
+    (doseq [e errs] (.append b "#error\t") (.append b (esc e)) (.append b "\n"))
+    (.toString b))))
+
+(defn -main [& args]
+  (doseq [a args] (print (dump a a)))
+  (flush))

@@ -1,0 +1,95 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) mlir/lib/Target/LLVMIR/TypeFromLLVM.cpp, by hand;
+;; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.types
+  "LLVM types as the llvm dialect's (queue 633, track R; doc/mlir/IMPORT.md): TypeFromLLVM.cpp's
+  TypeFromLLVMIRTranslatorImpl over arbace.mlir.llvm-import.ir's types, giving arbace.repr.mlir's type forms."
+  (:require [arbace.mlir.llvm-import.ir :as ir :refer [refuse]]
+            [arbace.mlir.llvm-import.build :as b]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *structs-as-literals*
+  "mlir-translate's -import-structs-as-literals (TypeFromLLVMIRTranslatorImpl's importStructsAsLiterals)."
+  false)
+
+(defn llvm-type [kw params] (list 'dialect-type "llvm" kw params))
+
+(def void (llvm-type "void" {}))
+(def ptr (llvm-type "ptr" {}))
+
+(defn ptr-in ^Object [^long as] (if (zero? as) ptr (llvm-type "ptr" {:addressSpace as})))
+
+(declare convert-type)
+
+(defn- primitive
+  ;; TypeFromLLVM.cpp: TypeFromLLVMIRTranslatorImpl::translatePrimitiveType
+  [t]
+  (case t
+    void void
+    half 'f16
+    bfloat 'bf16
+    float 'f32
+    double 'f64
+    fp128 'f128
+    x86_fp80 'f80
+    x86_amx (llvm-type "x86_amx" {})
+    ppc_fp128 (llvm-type "ppc_fp128" {})
+    label (llvm-type "label" {})
+    metadata (llvm-type "metadata" {})
+    token 'token
+    (refuse (str "the type " (pr-str t)))))
+
+(defn- struct-type
+  ;; TypeFromLLVM.cpp: TypeFromLLVMIRTranslatorImpl::translate(llvm::StructType *): a literal struct (or every struct with
+  ;; importStructsAsLiterals) by its body, an opaque one by its name, an identified one getNewIdentified's
+  [t]
+  (if (ir/named? t)
+    (let [n (str (second t))
+          b (ir/struct-body t)]
+      (cond
+        *structs-as-literals* (if b
+                                (llvm-type "struct" (cond-> {:body (mapv convert-type (first b))} (second b) (assoc :packed true)))
+                                (llvm-type "struct" {:body []}))
+        (nil? b) (llvm-type "struct" {:name n :opaque true})
+        :else (llvm-type "struct" (cond-> {:name n :body (mapv convert-type (first b))} (second b) (assoc :packed true)))))
+    (llvm-type "struct" (cond-> {:body (mapv convert-type (rest t))} (= 'packed (first t)) (assoc :packed true)))))
+
+(defn convert-type
+  "TypeFromLLVMIRTranslator::translateType: an LLVM type form (arbace.mlir.llvm-import.ir/norm-type's) as the llvm dialect's."
+  [t]
+  (let [t (ir/norm-type t)]
+    (cond
+      (symbol? t)
+      (cond
+        ;; a control's broken mapping (test/mlir/controls-import.edn :type-width): an integer type one bit wider
+        (ir/int-type? t) (if (contains? b/*broken* :type-width) (symbol (str "i" (inc (ir/int-width t)))) t)
+        (ir/byte-type? t) (llvm-type "byte" {:bitWidth (ir/int-width t)})
+        (= t 'ptr) ptr
+        :else (primitive t))
+      (seq? t)
+      (case (first t)
+        ptr (ptr-in (long (second t)))
+        array (llvm-type "array" {:elementType (convert-type (nth t 2)) :numElements (nth t 1)})
+        vector (list 'vector [(nth t 1)] (convert-type (nth t 2)))
+        vscale (list 'vector [[(nth t 1)]] (convert-type (nth t 2)))
+        fn (let [ps (nth t 2)]
+             (llvm-type "func" {:returnType (convert-type (second t))
+                                :params (mapv convert-type (remove #{'&} ps))
+                                :varArg (boolean (some #{'&} ps))}))
+        (struct packed %) (struct-type t)
+        target (let [ps (drop 2 t)]
+                 (llvm-type "target" (cond-> {:extTypeName (second t)}
+                                       (seq (remove integer? ps)) (assoc :typeParams (mapv convert-type (remove integer? ps)))
+                                       (seq (filter integer? ps)) (assoc :intParams (vec (filter integer? ps))))))
+        (refuse (str "the type " (pr-str t))))
+      :else (refuse (str "the type " (pr-str t))))))
+
+(defn kind
+  "An LLVM dialect type's mnemonic (\"array\", \"struct\", ...), nil for a builtin type."
+  [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "llvm" (second t))) (nth t 2)))
+
+(defn function-type? [t] (= "func" (kind t)))
+(defn fn-parts [t] (let [m (nth t 3)] [(:returnType m) (:params m) (boolean (:varArg m))]))
+
+(defn int-or-float? [t] (and (symbol? t) (or (re-matches #"i[0-9]+" (name t)) ('#{f16 bf16 f32 f64 f80 f128} t))))

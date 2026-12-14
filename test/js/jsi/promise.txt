@@ -1,0 +1,242 @@
+# jsi selfcheck promise (doc/js/SPEC.md §12, JS5.2a): Promise objects, their abstract operations and the agent's job queue, a
+# case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262 (the clause
+# in the section's comment), never from an engine: a log's order is the order of the jobs the clauses queue, worked out job by
+# job. The ops slRun, slStrict: selfchecksloppy.ae's (the script, then the queue drained); hostRun: selfcheckhost.ae's;
+# asyncHold, asyncPending, asyncDrain, asyncJobs: selfcheckasync.ae's (asyncJobs' log is KIND@REALM a job, REALM the realm's
+# place on the agent, 0 the case's first, - none). A log's entries are joined with "," (undefined joins as the empty string).
+
+# the constructor (§27.2.3.1): new only, a callable executor called at once with the resolving functions, its throw a rejection
+ctor-no-new slRun "try { Promise(function () {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+ctor-executor-not-callable slRun "try { new Promise(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+ctor-executor-undefined slRun "try { new Promise(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+ctor-executor-sync slRun "var log = []; new Promise(function () { log.push('executor'); }); log.push('after'); log.join()" => "executor,after"
+ctor-executor-args slRun "var a; new Promise(function () { a = arguments; }); [a.length, typeof a[0], typeof a[1]].join()" => "2,function,function"
+ctor-executor-this-strict slStrict "var t = 0; new Promise(function () { t = this; }); t" => undefined
+ctor-resolve-length slRun "var f; new Promise(function (r) { f = r; }); f.length" => 1
+ctor-resolve-name slRun "var f; new Promise(function (r) { f = r; }); f.name" => ""
+ctor-reject-length slRun "var f; new Promise(function (r, j) { f = j; }); f.length" => 1
+ctor-resolving-not-constructors slRun "var f; new Promise(function (r) { f = r; }); try { new f(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+ctor-resolve-returns-undefined slRun "var v = 0; new Promise(function (r) { v = r(1); }); v" => undefined
+ctor-returns-promise slRun "Object.prototype.toString.call(new Promise(function () {}))" => "[object Promise]"
+ctor-proto slRun "Object.getPrototypeOf(new Promise(function () {})) === Promise.prototype" => true
+ctor-executor-throw-rejects slRun "var r; new Promise(function () { throw 7; }).then(null, function (e) { r = e; }); 0" ; slRun "r" => 7
+ctor-throw-after-resolve-ignored slRun "var r = []; new Promise(function (f) { f('ok'); throw 'late'; }).then(function (v) { r.push(v); }, function (e) { r.push('rejected ' + e); }); 0" ; slRun "r.join()" => "ok"
+ctor-second-resolve-ignored slRun "var r; new Promise(function (f) { f(1); f(2); }).then(function (v) { r = v; }); 0" ; slRun "r" => 1
+ctor-reject-after-resolve-ignored slRun "var r = []; new Promise(function (f, j) { f(1); j(2); }).then(function (v) { r.push('f' + v); }, function (e) { r.push('r' + e); }); 0" ; slRun "r.join()" => "f1"
+ctor-new-target-proto slRun "function N() {} N.prototype = {}; var p = Reflect.construct(Promise, [function () {}], N); Object.getPrototypeOf(p) === N.prototype" => true
+ctor-new-target-proto-realm hostRun "var r = $262.createRealm(); var N = r.evalScript('(function () {})'); N.prototype = null; var p = Reflect.construct(Promise, [function () {}], N); Object.getPrototypeOf(p) === r.global.Promise.prototype" => true
+ctor-proto-read-before-executor slRun "var log = []; var N = new Proxy(function () {}, { get: function (t, k) { if (k === 'prototype') log.push('proto'); return t[k]; } }); Reflect.construct(Promise, [function () { log.push('executor'); }], N); log.join()" => "proto,executor"
+
+# no job runs before the script ends (§9.5: a job runs only when the execution context stack is empty), and they run in order
+jobs-not-sync slRun "var log = []; Promise.resolve().then(function () { log.push('job'); }); log.push('sync'); log.join()" => "sync"
+jobs-after-script slRun "var log = []; Promise.resolve().then(function () { log.push('job'); }); log.push('sync'); 0" ; slRun "log.join()" => "sync,job"
+jobs-held-pending asyncHold "Promise.resolve().then(function () {}); Promise.reject().catch(function () {}); 0" ; asyncPending => 2
+jobs-none-pending asyncHold "new Promise(function () {}).then(function () {}); 0" ; asyncPending => 0
+jobs-drained-count asyncHold "Promise.resolve().then(function () {}); Promise.reject().catch(function () {}); 0" ; asyncDrain => "reaction@0,reaction@0"
+jobs-drained-empty asyncHold "Promise.resolve().then(function () {}); 0" ; asyncDrain ; asyncPending => 0
+jobs-fifo slRun "var log = []; Promise.resolve().then(function () { log.push('a'); }); Promise.resolve().then(function () { log.push('b'); }); Promise.resolve().then(function () { log.push('c'); }); 0" ; slRun "log.join()" => "a,b,c"
+jobs-chains-interleave slRun "var log = []; var p = Promise.resolve(); p.then(function () { log.push('a1'); }).then(function () { log.push('a2'); }).then(function () { log.push('a3'); }); p.then(function () { log.push('b1'); }).then(function () { log.push('b2'); }); 0" ; slRun "log.join()" => "a1,b1,a2,b2,a3"
+jobs-queued-by-job-after slRun "var log = []; Promise.resolve().then(function () { log.push('a'); Promise.resolve().then(function () { log.push('inner'); }); }); Promise.resolve().then(function () { log.push('b'); }); 0" ; slRun "log.join()" => "a,b,inner"
+jobs-pending-reactions-in-order slRun "var log = [], res; var p = new Promise(function (r) { res = r; }); p.then(function () { log.push(1); }); p.then(function () { log.push(2); }); p.then(function () { log.push(3); }); res(); 0" ; slRun "log.join()" => "1,2,3"
+jobs-settle-queues-at-once asyncHold "var res; var p = new Promise(function (r) { res = r; }); p.then(function () {}); p.then(function () {}); res(); 0" ; asyncPending => 2
+jobs-reject-reactions slRun "var log = [], rej; var p = new Promise(function (r, j) { rej = j; }); p.then(function () { log.push('f'); }, function (e) { log.push('r' + e); }); p.catch(function (e) { log.push('c' + e); }); rej(5); 0" ; slRun "log.join()" => "r5,c5"
+jobs-kinds asyncJobs "Promise.resolve({ then: function (f) { f(); } }); 0" => "thenable@0"
+jobs-kinds-native asyncJobs "new Promise(function (r) { r(Promise.resolve()); }); 0" => "thenable@0,reaction@0"
+jobs-empty-handler-null-realm asyncJobs "Promise.resolve().then(); 0" => "reaction@-"
+jobs-handler-realm asyncJobs "Promise.resolve().then(function () {}); 0" => "reaction@0"
+jobs-handler-other-realm asyncJobs "var r = $262.createRealm(); Promise.resolve().then(r.evalScript('(function () {})')); 0" => "reaction@1"
+jobs-handler-bound-realm asyncJobs "var r = $262.createRealm(); Promise.resolve().then(r.evalScript('(function () {})').bind(null)); 0" => "reaction@1"
+jobs-thenable-realm asyncJobs "var r = $262.createRealm(); var t = { then: r.evalScript('(function (f) { f(); })') }; Promise.resolve(t); 0" => "thenable@1"
+jobs-revoked-proxy-handler-realm asyncJobs "var r = $262.createRealm(); var pr = r.evalScript('Proxy.revocable(function () {}, {})'); pr.revoke(); Promise.reject(1).then(undefined, pr.proxy).catch(function () {}); 0" => "reaction@0,reaction@0"
+jobs-job-throw-ends-run slRun "var p = Promise.resolve(); function C(ex) { ex(function () {}, function () { throw new RangeError('r'); }); } p.constructor = {}; p.constructor[Symbol.species] = C; p.then(function () { throw 1; }); 0" => throws RangeError
+jobs-job-throw-log asyncJobs "var p = Promise.resolve(); function C(ex) { ex(function () {}, function () { throw 2; }); } p.constructor = {}; p.constructor[Symbol.species] = C; p.then(function () { throw 1; }); Promise.resolve().then(function () {}); 0" => "reaction@0,threw"
+jobs-job-throw-rest-left asyncHold "var p = Promise.resolve(); function C(ex) { ex(function () {}, function () { throw 2; }); } p.constructor = {}; p.constructor[Symbol.species] = C; p.then(function () { throw 1; }); Promise.resolve().then(function () {}); 0" ; asyncDrain ; asyncPending => 1
+jobs-unhandled-rejection-completes slRun "Promise.reject(new Error('x')); 'done'" => "done"
+jobs-unhandled-in-job-completes slRun "Promise.resolve().then(function () { throw new Error('x'); }); 'done'" => "done"
+jobs-handler-throw-rejects slRun "var r; Promise.resolve().then(function () { throw 'e'; }).catch(function (e) { r = e; }); 0" ; slRun "r" => "e"
+jobs-step-limit-not-hit slRun "var n = 0; function loop() { if (++n < 1000) Promise.resolve().then(loop); } loop(); 0" ; slRun "n" => 1000
+
+# resolve functions (§27.2.1.3.2): self-resolution a TypeError, a non-object fulfils, an object's then read at once, a callable
+# then called in a NewPromiseResolveThenableJob (§27.2.2.2): one job more than a value
+resolve-self-typeerror slRun "var res, r; var p = new Promise(function (f) { res = f; }); res(p); p.catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+resolve-self-typeerror-realm hostRun "var r = $262.createRealm(); var res, out; var p = new r.global.Promise(function (f) { res = f; }); res(p); p.catch(function (e) { out = [e instanceof TypeError, e instanceof r.global.TypeError].join(); }); 0" ; hostRun "out" => "false,true"
+resolve-non-object slRun "var r; new Promise(function (f) { f(3); }).then(function (v) { r = v; }); 0" ; slRun "r" => 3
+resolve-object-no-then slRun "var o = { a: 1 }, r; new Promise(function (f) { f(o); }).then(function (v) { r = v === o; }); 0" ; slRun "r" => true
+resolve-then-get-sync slRun "var log = []; var t = { get then() { log.push('get'); } }; new Promise(function (f) { f(t); log.push('after'); }); log.join()" => "get,after"
+resolve-then-get-once slRun "var n = 0; var t = { get then() { n++; return function (f) { f(); }; } }; Promise.resolve(t); 0" ; slRun "n" => 1
+resolve-then-get-throws-rejects slRun "var r; var t = { get then() { throw 'boom'; } }; new Promise(function (f) { f(t); }).catch(function (e) { r = e; }); 0" ; slRun "r" => "boom"
+resolve-then-not-callable-fulfils slRun "var t = { then: 5 }, r; new Promise(function (f) { f(t); }).then(function (v) { r = v === t; }); 0" ; slRun "r" => true
+resolve-then-called-in-job slRun "var log = []; var t = { then: function () { log.push('then'); } }; new Promise(function (f) { f(t); }); log.push('sync'); log.join()" => "sync"
+resolve-then-called-later slRun "var log = []; var t = { then: function () { log.push('then'); } }; new Promise(function (f) { f(t); }); log.push('sync'); 0" ; slRun "log.join()" => "sync,then"
+resolve-then-this slRun "var t = { then: function () { r = this === t; } }, r; Promise.resolve(t); 0" ; slRun "r" => true
+resolve-then-args slRun "var a; var t = { then: function () { a = [arguments.length, typeof arguments[0], typeof arguments[1]].join(); } }; Promise.resolve(t); 0" ; slRun "a" => "2,function,function"
+resolve-then-new-functions slRun "var fs = []; var t = { then: function (f) { fs.push(f); } }; Promise.resolve(t); Promise.resolve(t); 0" ; slRun "fs[0] !== fs[1]" => true
+resolve-then-throw-rejects slRun "var r; var t = { then: function () { throw 'x'; } }; Promise.resolve(t).catch(function (e) { r = e; }); 0" ; slRun "r" => "x"
+resolve-then-throw-after-resolve-ignored slRun "var r; var t = { then: function (f) { f('v'); throw 'x'; } }; Promise.resolve(t).then(function (v) { r = v; }, function (e) { r = 'rejected'; }); 0" ; slRun "r" => "v"
+resolve-thenable-tick slRun "var log = []; var p = Promise.resolve(); new Promise(function (r) { r(p); }).then(function () { log.push('a'); }); p.then(function () { log.push(1); }).then(function () { log.push(2); }).then(function () { log.push(3); }); 0" ; slRun "log.join()" => "1,2,a,3"
+resolve-object-thenable-tick slRun "var log = []; var t = { then: function (f) { log.push('then'); f(); } }; new Promise(function (r) { r(t); }).then(function () { log.push('a'); }); Promise.resolve().then(function () { log.push(1); }).then(function () { log.push(2); }); 0" ; slRun "log.join()" => "then,1,a,2"
+resolve-value-no-extra-tick slRun "var log = []; new Promise(function (r) { r(5); }).then(function () { log.push('a'); }); Promise.resolve().then(function () { log.push(1); }); 0" ; slRun "log.join()" => "a,1"
+resolve-chain-of-promises slRun "var r; var p1 = Promise.resolve(9); var p2 = new Promise(function (f) { f(p1); }); var p3 = new Promise(function (f) { f(p2); }); p3.then(function (v) { r = v; }); 0" ; slRun "r" => 9
+resolve-rejected-promise slRun "var r; new Promise(function (f) { f(Promise.reject('no')); }).catch(function (e) { r = e; }); 0" ; slRun "r" => "no"
+reject-thenable-not-unwrapped slRun "var t = { then: function (f) { f(1); } }, r; new Promise(function (f, j) { j(t); }).catch(function (e) { r = e === t; }); 0" ; slRun "r" => true
+reject-promise-not-unwrapped slRun "var p = Promise.resolve(1), r; Promise.reject(p).catch(function (e) { r = e === p; }); 0" ; slRun "r" => true
+
+# Promise.prototype.then (§27.2.5.4) and PerformPromiseThen (§27.2.5.4.1): a promise receiver, a new promise of the species,
+# handlers that are not callable passed through
+then-length slRun "Promise.prototype.then.length" => 2
+then-name slRun "Promise.prototype.then.name" => "then"
+then-non-promise slRun "try { Promise.prototype.then.call({}, function () {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+then-non-promise-thenable slRun "try { Promise.prototype.then.call({ then: function () {} }); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+then-returns-new slRun "var p = Promise.resolve(); p.then() !== p" => true
+then-returns-promise slRun "Promise.resolve().then() instanceof Promise" => true
+then-pass-through-value slRun "var r; Promise.resolve(4).then(5).then(function (v) { r = v; }); 0" ; slRun "r" => 4
+then-pass-through-reason slRun "var r; Promise.reject(4).then(function () {}, 'x').then(null, function (e) { r = 'r' + e; }); 0" ; slRun "r" => "r4"
+then-handler-this-undefined slStrict "var r = 0; Promise.resolve().then(function () { r = this; }); 0" ; slStrict "r" => undefined
+then-handler-one-arg slRun "var r; Promise.resolve(1).then(function () { r = arguments.length; }); 0" ; slRun "r" => 1
+then-handler-return-resolves slRun "var r; Promise.resolve(1).then(function (v) { return v + 1; }).then(function (v) { r = v; }); 0" ; slRun "r" => 2
+then-handler-return-thenable slRun "var r; Promise.resolve().then(function () { return { then: function (f) { f('t'); } }; }).then(function (v) { r = v; }); 0" ; slRun "r" => "t"
+then-on-settled-queues-at-once asyncHold "var p = Promise.resolve(); p.then(function () {}); 0" ; asyncPending => 1
+then-species-subclass slRun "class P extends Promise {} P.resolve().then() instanceof P" => true
+then-species-getter slRun "class P extends Promise { static get [Symbol.species]() { return Promise; } } var t = P.resolve().then(); [t instanceof P, t instanceof Promise].join()" => "false,true"
+then-species-undefined-default slRun "var p = Promise.resolve(); p.constructor = undefined; Object.getPrototypeOf(p.then()) === Promise.prototype" => true
+then-species-null-default slRun "var p = Promise.resolve(); p.constructor = { [Symbol.species]: null }; Object.getPrototypeOf(p.then()) === Promise.prototype" => true
+then-constructor-not-object slRun "var p = Promise.resolve(); p.constructor = 1; try { p.then(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+then-species-not-constructor slRun "var p = Promise.resolve(); p.constructor = { [Symbol.species]: Math.max }; try { p.then(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+then-custom-capability slRun "var log = []; var p = Promise.resolve(); function C(ex) { log.push('C'); ex(function () { log.push('res'); }, function () {}); } p.constructor = { [Symbol.species]: C }; p.then(); 0" ; slRun "log.join()" => "C,res"
+then-capability-executor-twice slRun "var p = Promise.resolve(); function C(ex) { ex(function () {}, function () {}); ex(function () {}, function () {}); } p.constructor = { [Symbol.species]: C }; try { p.then(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+then-capability-executor-undefined-first slRun "var p = Promise.resolve(); function C(ex) { ex(undefined, undefined); ex(function () {}, function () {}); } p.constructor = { [Symbol.species]: C }; typeof p.then()" => "object"
+then-capability-not-callable slRun "var p = Promise.resolve(); function C(ex) { ex(function () {}, 1); } p.constructor = { [Symbol.species]: C }; try { p.then(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+then-capability-executor-length slRun "var n; var p = Promise.resolve(); function C(ex) { n = ex.length + ex.name; ex(function () {}, function () {}); } p.constructor = { [Symbol.species]: C }; p.then(); n" => "2"
+
+# catch (§27.2.5.1) and finally (§27.2.5.3): Invoke(this, "then"), finally's functions pass the value or reason through after
+# onFinally's result settles
+catch-length slRun "Promise.prototype.catch.length" => 1
+catch-invokes-then slRun "Promise.prototype.catch.call({ then: function (a, b) { return [typeof a, typeof b, b].join(); } }, 'h')" => "undefined,string,h"
+catch-generic-receiver slRun "try { Promise.prototype.catch.call({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+catch-recovers slRun "var r; Promise.reject(1).catch(function (e) { return e + 1; }).then(function (v) { r = v; }); 0" ; slRun "r" => 2
+finally-length slRun "Promise.prototype.finally.length" => 1
+finally-non-object slRun "try { Promise.prototype.finally.call(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+finally-generic-receiver slRun "var a; Promise.prototype.finally.call({ then: function (x, y) { a = [typeof x, typeof y].join(); } }, function () {}); a" => "function,function"
+finally-non-callable-passes slRun "var a; Promise.prototype.finally.call({ then: function (x, y) { a = [x, y].join(); } }, 7); a" => "7,7"
+finally-fn-lengths slRun "var a; Promise.prototype.finally.call({ then: function (x, y) { a = [x.length, y.length, x.name, y.name].join(); } }, function () {}); a" => "1,1,,"
+finally-value-passes slRun "var r; Promise.resolve(1).finally(function () { return 2; }).then(function (v) { r = v; }); 0" ; slRun "r" => 1
+finally-reason-passes slRun "var r; Promise.reject(1).finally(function () { return 2; }).catch(function (e) { r = e; }); 0" ; slRun "r" => 1
+finally-no-args slRun "var n; Promise.resolve(1).finally(function () { n = arguments.length; }); 0" ; slRun "n" => 0
+finally-throw-overrides slRun "var r; Promise.resolve(1).finally(function () { throw 3; }).catch(function (e) { r = e; }); 0" ; slRun "r" => 3
+finally-rejected-overrides slRun "var r; Promise.reject(1).finally(function () { return Promise.reject(4); }).catch(function (e) { r = e; }); 0" ; slRun "r" => 4
+finally-waits slRun "var log = [], res; Promise.resolve(1).finally(function () { return new Promise(function (f) { res = f; }); }).then(function (v) { log.push('then' + v); }); 0" ; slRun "log.push('before'); res(); 0" ; slRun "log.join()" => "before,then1"
+finally-ticks slRun "var log = []; Promise.resolve(1).finally(function () {}).then(function (v) { log.push('f' + v); }); Promise.resolve().then(function () { log.push('a'); }).then(function () { log.push('b'); }).then(function () { log.push('c'); }).then(function () { log.push('d'); }); 0" ; slRun "log.join()" => "a,b,c,f1,d"
+finally-species slRun "var log = []; class P extends Promise { constructor(e) { log.push('P'); super(e); } } var p = P.resolve(1); log.length = 0; p.finally(function () {}); 0" ; slRun "log.join()" => "P,P,P,P"
+finally-species-from-this slRun "var p = Promise.resolve(); var C = function (ex) { ex(function () {}, function () {}); }; p.constructor = { [Symbol.species]: C }; p.finally(function () {}) instanceof C" => true
+
+# Promise.resolve (§27.2.4.7, PromiseResolve §27.2.4.7.1) and Promise.reject (§27.2.4.6)
+resolve-static-length slRun "Promise.resolve.length" => 1
+resolve-static-same-promise slRun "var p = Promise.resolve(); Promise.resolve(p) === p" => true
+resolve-static-constructor-read slRun "var n = 0; var p = Promise.resolve(); Object.defineProperty(p, 'constructor', { get: function () { n++; return Promise; } }); Promise.resolve(p); n" => 1
+resolve-static-other-constructor-wraps slRun "var p = Promise.resolve(); p.constructor = Object; Promise.resolve(p) !== p" => true
+resolve-static-subclass-not-same slRun "class P extends Promise {} var p = P.resolve(); [Promise.resolve(p) !== p, P.resolve(p) === p].join()" => "true,true"
+resolve-static-non-object-this slRun "try { Promise.resolve.call(1, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+resolve-static-non-constructor-this slRun "try { Promise.resolve.call({}, 2); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+resolve-static-custom slRun "var got; function C(ex) { ex(function (v) { got = v; }, function () {}); } Promise.resolve.call(C, 8); got" => 8
+resolve-static-realm hostRun "var r = $262.createRealm(); var P2 = r.global.Promise; [Promise.resolve.call(P2, 1) instanceof P2, P2.resolve(1) instanceof Promise].join()" => "true,false"
+reject-static-length slRun "Promise.reject.length" => 1
+reject-static-custom slRun "var got; function C(ex) { ex(function () {}, function (e) { got = e; }); } Promise.reject.call(C, 'x'); got" => "x"
+reject-static-promise-not-same slRun "var p = Promise.resolve(); var q = Promise.reject(p); q.catch(function () {}); q !== p" => true
+reject-static-non-constructor slRun "try { Promise.reject.call(Math.max, 1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+
+# Promise.all (§27.2.4.1): resolve read once before the iterator, each value through C.resolve, then invoked with an element
+# function; the result an array in index order, once every element and the iteration's end are counted
+all-length slRun "Promise.all.length" => 1
+all-values slRun "var r; Promise.all([1, Promise.resolve(2), { then: function (f) { f(3); } }]).then(function (v) { r = v.join(); }); 0" ; slRun "r" => "1,2,3"
+all-empty slRun "var r; Promise.all([]).then(function (v) { r = Array.isArray(v) + ',' + v.length; }); 0" ; slRun "r" => "true,0"
+all-empty-queued asyncHold "Promise.all([]).then(function () {}); 0" ; asyncPending => 1
+all-index-order slRun "var r, res; var a = new Promise(function (f) { res = f; }); Promise.all([a, 2]).then(function (v) { r = v.join(); }); res(1); 0" ; slRun "r" => "1,2"
+all-reject-first slRun "var r; Promise.all([Promise.reject('a'), Promise.reject('b')]).catch(function (e) { r = e; }); 0" ; slRun "r" => "a"
+all-result-new-array slRun "var r; Promise.all([1]).then(function (v) { r = Object.getPrototypeOf(v) === Array.prototype; }); 0" ; slRun "r" => true
+all-resolve-read-once slRun "var n = 0; var res = Promise.resolve; Object.defineProperty(Promise, 'resolve', { get: function () { n++; return res; }, configurable: true }); Promise.all([1, 2, 3]); n" => 1
+all-resolve-before-iterator slRun "var log = []; Promise.resolve = 1; Promise.all({ get [Symbol.iterator]() { log.push('iter'); return [][Symbol.iterator]; } }).catch(function (e) { log.push(e.constructor.name); }); 0" ; slRun "log.join()" => "TypeError"
+all-resolve-called-with-this slRun "var log = []; var res = Promise.resolve; Promise.resolve = function (v) { log.push(this === Promise); return res.call(this, v); }; Promise.all([1, 2]); log.join()" => "true,true"
+all-order-of-steps slRun "var log = []; var it = { [Symbol.iterator]: function () { var i = 0; return { next: function () { log.push('next'); return { done: i++ == 2, value: i }; } }; } }; Promise.resolve = function (v) { log.push('resolve' + v); return { then: function () { log.push('then' + v); } }; }; Promise.all(it); log.join()" => "next,resolve1,then1,next,resolve2,then2,next"
+all-sync-element-not-early slRun "var r = 'pending'; Promise.resolve = function (v) { return { then: function (f) { f(v); } }; }; Promise.all([1, 2]).then(function (v) { r = v.join(); }); r" => "pending"
+all-sync-element-counted slRun "var r; Promise.resolve = function (v) { return { then: function (f) { f(v * 10); } }; }; Promise.all([1, 2]).then(function (v) { r = v.join(); }); 0" ; slRun "r" => "10,20"
+all-element-once slRun "var r; Promise.resolve = function (v) { return { then: function (f) { f(v); f('again'); } }; }; Promise.all([1, 2]).then(function (v) { r = v.join(); }); 0" ; slRun "r" => "1,2"
+all-element-fn slRun "var a; Promise.resolve = function (v) { return { then: function (f) { a = [f.length, f.name, typeof f.prototype].join(); } }; }; Promise.all([1]); a" => "1,,undefined"
+all-element-fns-distinct slRun "var fs = []; Promise.resolve = function (v) { return { then: function (f) { fs.push(f); } }; }; Promise.all([1, 2]); fs[0] !== fs[1]" => true
+all-reject-fn-shared slRun "var rs = []; Promise.resolve = function (v) { return { then: function (f, j) { rs.push(j); } }; }; Promise.all([1, 2]); rs[0] === rs[1]" => true
+all-iterator-next-throws-no-close slRun "var log = []; var it = { [Symbol.iterator]: function () { return { next: function () { throw 'n'; }, return: function () { log.push('return'); return {}; } }; } }; Promise.all(it).catch(function (e) { log.push('rejected ' + e); }); 0" ; slRun "log.join()" => "rejected n"
+all-resolve-throws-closes slRun "var log = []; var it = { [Symbol.iterator]: function () { return { next: function () { return { done: false, value: 1 }; }, return: function () { log.push('return'); return {}; } }; } }; Promise.resolve = function () { throw 'r'; }; Promise.all(it).catch(function (e) { log.push('rejected ' + e); }); 0" ; slRun "log.join()" => "return,rejected r"
+all-then-throws-closes slRun "var log = []; var it = { [Symbol.iterator]: function () { return { next: function () { return { done: false, value: 1 }; }, return: function () { log.push('return'); return {}; } }; } }; Promise.resolve = function () { return { get then() { throw 't'; } }; }; Promise.all(it).catch(function (e) { log.push('rejected ' + e); }); 0" ; slRun "log.join()" => "return,rejected t"
+all-close-throw-ignored slRun "var r; var it = { [Symbol.iterator]: function () { return { next: function () { return { done: false, value: 1 }; }, return: function () { throw 'close'; } }; } }; Promise.resolve = function () { throw 'r'; }; Promise.all(it).catch(function (e) { r = e; }); 0" ; slRun "r" => "r"
+all-not-iterable-rejects slRun "var r; Promise.all(1).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+all-not-iterable-no-throw slRun "try { Promise.all(1); 'no throw' } catch (e) { 'threw' }" => "no throw"
+all-non-constructor-throws slRun "try { Promise.all.call(eval, []); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+all-subclass slRun "class P extends Promise {} P.all([]) instanceof P" => true
+
+# Promise.allSettled (§27.2.4.2): records { status, value } and { status, reason }, the two element functions sharing one
+# [[AlreadyCalled]]
+allsettled-length slRun "Promise.allSettled.length" => 1
+allsettled-records slRun "var r; Promise.allSettled([1, Promise.reject(2)]).then(function (v) { r = v.map(function (o) { return Object.keys(o).join('/') + '=' + o.status + ':' + (o.value !== undefined ? o.value : o.reason); }).join(); }); 0" ; slRun "r" => "status/value=fulfilled:1,status/reason=rejected:2"
+allsettled-record-proto slRun "var r; Promise.allSettled([1]).then(function (v) { r = Object.getPrototypeOf(v[0]) === Object.prototype; }); 0" ; slRun "r" => true
+allsettled-never-rejects slRun "var r; Promise.allSettled([Promise.reject(1)]).then(function () { r = 'fulfilled'; }, function () { r = 'rejected'; }); 0" ; slRun "r" => "fulfilled"
+allsettled-shared-called slRun "var r; Promise.resolve = function (v) { return { then: function (f, j) { f('a'); j('b'); } }; }; Promise.allSettled([1]).then(function (v) { r = v[0].status + v[0].value; }); 0" ; slRun "r" => "fulfilleda"
+allsettled-reject-fn-per-element slRun "var a; Promise.resolve = function (v) { return { then: function (f, j) { a = [f !== j, j.length, j.name].join(); } }; }; Promise.allSettled([1]); a" => "true,1,"
+allsettled-empty slRun "var r; Promise.allSettled([]).then(function (v) { r = v.length; }); 0" ; slRun "r" => 0
+
+# Promise.any (§27.2.4.3): the first fulfilment, or an AggregateError of every reason in index order
+any-length slRun "Promise.any.length" => 1
+any-first-fulfil slRun "var r; Promise.any([Promise.reject(1), 2, 3]).then(function (v) { r = v; }); 0" ; slRun "r" => 2
+any-empty-rejects slRun "var r; Promise.any([]).catch(function (e) { r = [e.constructor.name, e.errors.length].join(); }); 0" ; slRun "r" => "AggregateError,0"
+any-errors-index-order slRun "var r, j1; var a = new Promise(function (f, j) { j1 = j; }); Promise.any([a, Promise.reject('b')]).catch(function (e) { r = e.errors.join(); }); 0" ; slRun "j1('a'); 0" ; slRun "r" => "a,b"
+any-aggregate-no-message slRun "var r; Promise.any([]).catch(function (e) { r = Object.prototype.hasOwnProperty.call(e, 'message'); }); 0" ; slRun "r" => false
+any-aggregate-errors-desc slRun "var r; Promise.any([Promise.reject(1)]).catch(function (e) { var d = Object.getOwnPropertyDescriptor(e, 'errors'); r = [d.writable, d.enumerable, d.configurable, Array.isArray(d.value)].join(); }); 0" ; slRun "r" => "true,false,true,true"
+any-aggregate-proto slRun "var r; Promise.any([]).catch(function (e) { r = Object.getPrototypeOf(e) === AggregateError.prototype; }); 0" ; slRun "r" => true
+any-aggregate-realm hostRun "var r = $262.createRealm(); var out; r.global.Promise.any([]).catch(function (e) { out = [e instanceof AggregateError, e instanceof r.global.AggregateError].join(); }); 0" ; hostRun "out" => "false,true"
+any-reject-fn-once slRun "var r; Promise.resolve = function (v) { return { then: function (f, j) { j(v); j('again'); } }; }; Promise.any([1, 2]).catch(function (e) { r = e.errors.join(); }); 0" ; slRun "r" => "1,2"
+any-resolve-shared slRun "var fs = []; Promise.resolve = function (v) { return { then: function (f) { fs.push(f); } }; }; Promise.any([1, 2]); fs[0] === fs[1]" => true
+any-resolve-throws-closes slRun "var log = []; var it = { [Symbol.iterator]: function () { return { next: function () { return { done: false, value: 1 }; }, return: function () { log.push('return'); return {}; } }; } }; Promise.resolve = function () { throw 'r'; }; Promise.any(it).catch(function (e) { log.push('rejected ' + e); }); 0" ; slRun "log.join()" => "return,rejected r"
+
+# Promise.race (§27.2.4.5): every value's then given the capability's own functions
+race-length slRun "Promise.race.length" => 1
+race-first slRun "var r; Promise.race([new Promise(function () {}), Promise.resolve(2), 3]).then(function (v) { r = v; }); 0" ; slRun "r" => 2
+race-first-reject slRun "var r; Promise.race([Promise.reject('x'), 1]).then(function (v) { r = 'f' + v; }, function (e) { r = 'r' + e; }); 0" ; slRun "r" => "rx"
+race-empty-pending slRun "var r = 'pending'; Promise.race([]).then(function () { r = 'f'; }, function () { r = 'r'; }); 0" ; slRun "r" => "pending"
+race-same-functions slRun "var fs = []; Promise.resolve = function (v) { return { then: function (f, j) { fs.push(f, j); } }; }; Promise.race([1, 2]); [fs[0] === fs[2], fs[1] === fs[3]].join()" => "true,true"
+race-next-throws-no-close slRun "var log = []; var it = { [Symbol.iterator]: function () { return { next: function () { throw 'n'; }, return: function () { log.push('return'); } }; } }; Promise.race(it).catch(function (e) { log.push('rejected ' + e); }); 0" ; slRun "log.join()" => "rejected n"
+
+# Promise.try (§27.2.4.8) and Promise.withResolvers (§27.2.4.9)
+try-length slRun "Promise.try.length" => 1
+try-calls-sync slRun "var log = []; Promise.try(function () { log.push('cb'); }); log.push('after'); log.join()" => "cb,after"
+try-args slRun "var r; Promise.try(function (a, b) { r = [a, b, arguments.length].join(); }, 1, 2); r" => "1,2,2"
+try-fulfils slRun "var r; Promise.try(function () { return 5; }).then(function (v) { r = v; }); 0" ; slRun "r" => 5
+try-throw-rejects slRun "var r; Promise.try(function () { throw 6; }).catch(function (e) { r = e; }); 0" ; slRun "r" => 6
+try-non-object slRun "try { Promise.try.call(1, function () {}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+try-non-callable-rejects slRun "var r; Promise.try(1).catch(function (e) { r = e.constructor.name; }); 0" ; slRun "r" => "TypeError"
+withresolvers-length slRun "Promise.withResolvers.length" => 0
+withresolvers-keys slRun "Object.keys(Promise.withResolvers()).join()" => "promise,resolve,reject"
+withresolvers-resolve slRun "var r; var w = Promise.withResolvers(); w.promise.then(function (v) { r = v; }); w.resolve(3); 0" ; slRun "r" => 3
+withresolvers-proto slRun "Object.getPrototypeOf(Promise.withResolvers()) === Object.prototype" => true
+withresolvers-subclass slRun "class P extends Promise {} P.withResolvers().promise instanceof P" => true
+withresolvers-non-constructor slRun "try { Promise.withResolvers.call({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+
+# the objects (§27.2.3, §27.2.4, §27.2.5): the properties' attributes, names and lengths
+obj-global-desc slRun "var d = Object.getOwnPropertyDescriptor(this, 'Promise'); [d.writable, d.enumerable, d.configurable].join()" => "true,false,true"
+obj-length slRun "Promise.length" => 1
+obj-name slRun "Promise.name" => "Promise"
+obj-proto-of-ctor slRun "Object.getPrototypeOf(Promise) === Function.prototype" => true
+obj-prototype-desc slRun "var d = Object.getOwnPropertyDescriptor(Promise, 'prototype'); [d.writable, d.enumerable, d.configurable].join()" => "false,false,false"
+obj-prototype-proto slRun "Object.getPrototypeOf(Promise.prototype) === Object.prototype" => true
+obj-prototype-not-promise slRun "try { Promise.prototype.then.call(Promise.prototype); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+obj-prototype-constructor slRun "var d = Object.getOwnPropertyDescriptor(Promise.prototype, 'constructor'); [d.value === Promise, d.writable, d.enumerable, d.configurable].join()" => "true,true,false,true"
+obj-tostringtag slRun "var d = Object.getOwnPropertyDescriptor(Promise.prototype, Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "Promise,false,false,true"
+obj-species-getter slRun "var d = Object.getOwnPropertyDescriptor(Promise, Symbol.species); [typeof d.get, d.set, d.enumerable, d.configurable, d.get.name].join()" => "function,,false,true,get [Symbol.species]"
+obj-species-this slRun "var o = {}; Object.getOwnPropertyDescriptor(Promise, Symbol.species).get.call(o) === o" => true
+obj-methods-desc slRun "['all', 'allSettled', 'any', 'race', 'reject', 'resolve', 'try', 'withResolvers'].map(function (k) { var d = Object.getOwnPropertyDescriptor(Promise, k); return [d.writable, d.enumerable, d.configurable].join(''); }).join()" => "truefalsetrue,truefalsetrue,truefalsetrue,truefalsetrue,truefalsetrue,truefalsetrue,truefalsetrue,truefalsetrue"
+obj-static-names slRun "['all', 'allSettled', 'any', 'race', 'reject', 'resolve', 'try', 'withResolvers'].map(function (k) { return Promise[k].name; }).join()" => "all,allSettled,any,race,reject,resolve,try,withResolvers"
+obj-proto-names slRun "['then', 'catch', 'finally'].map(function (k) { return Promise.prototype[k].name; }).join()" => "then,catch,finally"
+obj-methods-not-constructors slRun "try { new Promise.resolve(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+obj-tostring slRun "Object.prototype.toString.call(Promise.resolve())" => "[object Promise]"
+obj-realms-distinct hostRun "var r = $262.createRealm(); r.global.Promise !== Promise" => true
+obj-instance-extensible slRun "var p = Promise.resolve(); Object.isExtensible(p)" => true
+obj-subclass-proto-chain slRun "class P extends Promise { m() { return 'm'; } } var p = new P(function () {}); [p.m(), p instanceof Promise].join()" => "m,true"
+obj-subclass-super-required slRun "class P extends Promise { constructor() { super(function () {}); } } new P() instanceof P" => true
+obj-new-target-undefined-via-reflect slRun "try { Reflect.apply(Promise, undefined, [function () {}]); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"

@@ -1,0 +1,671 @@
+(ns arbace.j2g.names
+  "j2g's names (doc/go/J2G-SPEC.md §4.2, §4.4): Go packages of Java classes, Go identifiers of
+  classes, members and locals, the descriptor codes of mangled method names, and the Go type of
+  a Java type (§5.1) given the class facts of the closed world."
+  (:require [arbace.string :as str]
+            [arbace.classes.types :as t]))
+
+;; ---------------------------------------------------------------------------------------
+;; Go packages (§4.2)
+
+(def compiled-packages
+  "The Go packages of compiled namespaces' classes (standalone S6, SA142): top-level class
+  (internal name) → package name, from the packages.edn of the inputs (arbace.c2j's tree);
+  set once by j2g's run, before any translation."
+  (atom {}))
+
+(def program-packages
+  "The Go packages of a split program's own classes (J2G-SPEC §4.2, \"As built: the program's packages\"):
+  top-level class (internal name) → package name (\"jp\", or with stage (c)'s split by the class graph's components
+  \"jp_1\" ... \"jp_N\", arbace.j2g.split), set once by j2g's run after the reach when the program is split
+  (arbace.j2g.main/split-program), else empty: every class in jrt, lang or a compiled namespace's package as before."
+  (atom {}))
+
+(def program-pkgs
+  "The packages of a split program (keywords): its classes' (program-packages' values) and the generated
+  ones (arbace/jpdyn and its shards, arbace.j2g.dyn); empty when the program is not split."
+  (atom #{}))
+
+(defn- top-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
+
+(defn jdk-prefix?
+  "Is class `internal` (an internal name) in a package of the JDK's prefixes (java, javax, jdk, sun, and com.sun since
+  the SunJCE provider: amendment SC3; org.xml and org.w3c, java.xml's, and build.tools, the JDK build's tools, in javac's
+  tool build since JN7; compileproperties and propertiesparser, the JDK build's langtools tools, since JFS48 (b), and
+  flagsgenerator, the third of them, since JFS52 (b); org.ietf.jgss, java.security.jgss's GSS-API, since
+  java-design-1123: in package lang its classes made jrt import lang, a cycle; org.jcp, java.xml.crypto's XML signature
+  provider in javac's tool world, the same day)?"
+  [^String internal]
+  (or (str/starts-with? internal "java/") (str/starts-with? internal "jdk/")
+      (str/starts-with? internal "sun/") (str/starts-with? internal "javax/")
+      (str/starts-with? internal "com/sun/") (str/starts-with? internal "org/xml/")
+      (str/starts-with? internal "org/w3c/") (str/starts-with? internal "org/ietf/")
+      (str/starts-with? internal "org/jcp/")
+      (str/starts-with? internal "build/tools/")
+      (str/starts-with? internal "compileproperties/") (str/starts-with? internal "propertiesparser/")
+      (str/starts-with? internal "flagsgenerator/")))
+
+(def program-classes
+  "A program's own top-level classes (internal names) whose package has a JDK prefix (jdk-prefix?) but is none of the
+  JDK's (J2G-SPEC §4.2, \"As built: a program's own classes under the JDK's prefixes\"; the Ghidra demo's job 4, round 3:
+  msv's com.sun.msv.* and com.sun.xml.util beside the JDK's com.sun.*): the classes of j2g's --entry-classes trees (a
+  program's class path entries) whose package neither the platform (--outside-platform) nor the converted JDK (--jdk)
+  holds (program-jdk-like-classes). Set once by j2g's run, before any name is asked; empty without --entry-classes (the
+  shipped and gate builds, javac's tool world, Java's compiled level, the samples without :java modules), and then
+  pkg-of, qualified? and so every Go name and package are as before, by construction."
+  (atom #{}))
+
+(defn- program-class? [^String internal]
+  (let [pc @program-classes]
+    (and (not (empty? pc)) (contains? pc (top-of internal)))))
+
+(defn- package-of [^String internal]
+  (let [i (.lastIndexOf internal "/")] (if (neg? i) "" (subs internal 0 i))))
+
+(defn jdk-package?
+  "Does the JDK hold Java package p (internal, a/b): the converted JDK's forms tree jdk-dir its package file p.ae, or
+  a module of the platform's exploded modules in one of platform-dirs a class file in directory p?"
+  [jdk-dir platform-dirs ^String p]
+  (boolean
+    (or (and jdk-dir (.isFile (java.io.File. (str jdk-dir "/" p ".ae"))))
+        (some (fn [d]
+                (some (fn [^java.io.File m]
+                        (let [pd (java.io.File. m p)]
+                          (and (.isDirectory pd)
+                               (some #(and (.isFile ^java.io.File %) (str/ends-with? (.getName ^java.io.File %) ".class"))
+                                     (.listFiles pd)))))
+                      (or (.listFiles (java.io.File. (str d))) (make-array java.io.File 0))))
+              platform-dirs))))
+
+(defn program-jdk-like-classes
+  "The set program-classes takes: of classes (internal names: a program's --entry-classes trees' classes), the top-level
+  ones under a JDK prefix (jdk-prefix?) whose package the JDK does not hold (jdk-package? over jdk-dir, the converted
+  JDK's forms, and platform-dirs, the platform's exploded modules). A class of a JDK package stays the JDK's, as a class
+  path's class in a package of a named module is the module's on the JVM: a :jdk-extra module's (java.xml's) forms, an
+  entry of their own (bin/java-project's NNN-java.xml), stay in jrt, named as before."
+  [classes jdk-dir platform-dirs]
+  (let [tops (distinct (for [n classes :when (jdk-prefix? n)] (top-of n)))
+        jdk? (memoize (fn [p] (jdk-package? jdk-dir platform-dirs p)))]
+    (into #{} (remove #(jdk? (package-of %)) tops))))
+
+(defn pkg-of
+  "The Go package of a class (internal name): :jrt for the JDK's packages (jdk-prefix?) but a program's own class there
+  (program-classes), a compiled namespace's own (compiled-packages: a keyword of its package name), a split program's
+  (program-packages), else :lang for Arbace's and a program's."
+  [internal]
+  (if (and (jdk-prefix? internal) (not (program-class? internal)))
+    :jrt
+    (if-let [p (or (get @compiled-packages (top-of internal)) (get @program-packages (top-of internal)))]
+      (keyword p)
+      :lang)))
+
+(defn program-pkg?
+  "Is pkg one of a split program's packages (program-pkgs: arbace/jp, the generated arbace/jpdyn and its
+  shards)?"
+  [pkg]
+  (contains? @program-pkgs pkg))
+
+(defn split?
+  "Is this run's program split over packages of its own (program-pkgs not empty)?"
+  []
+  (boolean (seq @program-pkgs)))
+
+(defn compiled-pkg?
+  "Is pkg a compiled namespace's package (aot_..., compiled-packages): neither jrt, lang nor a split program's
+  package (program-pkg?)?"
+  [pkg]
+  (not (or (#{:jrt :lang} pkg) (program-pkg? pkg))))
+
+(defn class-pkg-rank
+  "The order of a package among those a split program's classes import (J2G-SPEC §4.2, \"As built: stage (c)\"): jrt and
+  lang 0, the program's jp 1 and jp_K K (jp_K imports only lower ones), a compiled namespace's above them all (it may
+  import the program's), the generated jpdyn and its shards 0 (they hold no class)."
+  [pkg]
+  (let [s (name pkg)]
+    (cond (= s "jp") 1
+          (str/starts-with? s "jp_") (Long/parseLong (subs s 3))
+          (#{:jrt :lang} pkg) 0
+          (program-pkg? pkg) 0
+          :else Long/MAX_VALUE)))
+
+(defn adapter-pkg
+  "The package of a lambda adapter (out/adapter-forms) of functional interface fi with marker interfaces (classes: [fi &
+  markers]): the highest of their packages by class-pkg-rank, fi's on a tie (J2G-SPLIT-SCC §1.1, Q9). It is fi's
+  whenever no marker is a split program's class in a package above fi's."
+  [classes]
+  (let [ps (map pkg-of classes)]
+    (reduce (fn [a b] (if (> (class-pkg-rank b) (class-pkg-rank a)) b a)) ps)))
+
+(defn pkg-name [pkg] (name pkg))
+(defn pkg-path [pkg] (str "arbace/" (name pkg)))
+(defn pkg-ns [pkg] (str "go.arbace." (name pkg)))
+
+;; ---------------------------------------------------------------------------------------
+;; munging
+
+(def go-keywords
+  #{"break" "case" "chan" "const" "continue" "default" "defer" "else" "fallthrough" "for"
+    "func" "go" "goto" "if" "import" "interface" "map" "package" "range" "return" "select"
+    "struct" "switch" "type" "var"})
+
+(def go-predeclared
+  #{"any" "bool" "byte" "comparable" "complex64" "complex128" "error" "float32" "float64" "int"
+    "int8" "int16" "int32" "int64" "rune" "string" "uint" "uint8" "uint16" "uint32" "uint64"
+    "uintptr" "true" "false" "iota" "nil" "append" "cap" "clear" "close" "complex" "copy"
+    "delete" "imag" "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover"})
+
+(def reserved-locals
+  "Names j2g's generated code uses for itself (receivers, imports, temporaries)."
+  #{"t" "this" "jrt" "math" "atomic" "reflect" "unsafe" "lang" "exc" "ctl" "rv" "_"})
+
+(defn- memo-str
+  "f of one string argument, its results kept (j2g's names are asked for again and again,
+  from every thread translating)."
+  [f]
+  (let [cache (java.util.concurrent.ConcurrentHashMap.)]
+    (fn [^String k]
+      (or (.get cache k)
+          (let [v (f k)]
+            (.put cache k v)
+            v)))))
+
+(def ^:private munge-name*
+  (memo-str
+    (fn [s]
+      (let [m (str/replace (str (munge s)) "$" "_")]
+        ;; munge leaves characters Go rejects that Clojure allows in symbols only rarely;
+        ;; anything else not a letter, digit or _ becomes _
+        (apply str (map (fn [c] (if (or (Character/isLetterOrDigit (char c)) (= c \_)) c \_)) m))))))
+
+(defn munge-name
+  "A Java or Clojure name as a Go identifier fragment: Clojure's munge, $ as _."
+  [s]
+  (munge-name* (str s)))
+
+(defn local-name
+  "The Go name of a Java local or parameter (§4.4): munged, with _ appended when it would be a
+  Go keyword, a predeclared or reserved name, or would start with an upper-case letter (which
+  could shadow a type of the package)."
+  [sym]
+  (let [s (munge-name (name sym))
+        s (if (str/blank? s) "x" s)]
+    (if (or (go-keywords s) (go-predeclared s) (reserved-locals s)
+            (Character/isUpperCase (.charAt ^String s 0))
+            (str/starts-with? s "j2g_") (re-matches #"tmp\d+.*" s) (re-matches #"[lL]\d+" s))
+      (str s "_")
+      s)))
+
+;; ---------------------------------------------------------------------------------------
+;; classes (§4.4)
+
+(def renames
+  "The rename table (§4.4, Collisions): classes whose Go name would collide with another of the
+  closed world's or with jrt's own names."
+  {;; jrt's byte[] is ByteArray (§5.9)
+   "jdk/internal/util/ByteArray" "Jdk_ByteArray"
+   ;; jrt's java.util.Date is Date (JRT-NOTES.md, phase 2B "Dates")
+   "java/sql/Date" "Sql_Date"
+   ;; jdk.zipfs' namesakes of java.util.zip's (queue 543)
+   "jdk/nio/zipfs/ZipCoder" "Zipfs_ZipCoder"
+   "jdk/nio/zipfs/ZipCoder$UTF8" "Zipfs_ZipCoder_UTF8"
+   "jdk/nio/zipfs/ZipConstants" "Zipfs_ZipConstants"
+   "jdk/nio/zipfs/ZipUtils" "Zipfs_ZipUtils"
+   ;; jdk.unsupported's sun.misc.Unsafe (java-krb-1126's derived overlay), namesake of jdk.internal.misc.Unsafe, jrt's
+   ;; own Unsafe (jrt/unsafe.ae) (train 8's j2g-edge)
+   "sun/misc/Unsafe" "Misc_Unsafe"
+   "sun/misc/Unsafe$MemoryAccessOption" "Misc_Unsafe_MemoryAccessOption"
+   "sun/misc/Unsafe$StackWalkerHolder" "Misc_Unsafe_StackWalkerHolder"
+   ;; the XML security library's DOMDigestMethod: its nested classes SHA224 ... SHA3_512 beside its static String fields of the
+   ;; same names (C$N's Go name C_N is C.N's), the only such pair in javac's tool world (train 8's javac edge; a scan of the
+   ;; world's modules' class files for a static field named as a nested class)
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$SHA224" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_SHA224"
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$SHA384" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_SHA384"
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$WHIRLPOOL" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_WHIRLPOOL"
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$SHA3_224" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_SHA3_224"
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$SHA3_256" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_SHA3_256"
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$SHA3_384" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_SHA3_384"
+   "org/jcp/xml/dsig/internal/dom/DOMDigestMethod$SHA3_512" "Jv_org_jcp_xml_dsig_internal_dom_DOMDigestMethod_Digest_SHA3_512"
+   ;; java.util.Tripwire's twin in java.util.stream (step 5 phase 2B, streams)
+   "java/util/stream/Tripwire" "Stream_Tripwire"
+   ;; java.util.Formatter's namesake in java.util.logging, a log record's formatter
+   ;; (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F5 (write-ahead)")
+   "java/util/logging/Formatter" "Logging_Formatter"
+   ;; java.net.URLConnection's subclass in sun.net.www, and the URL handlers, all named Handler
+   ;; (JRT-NOTES.md, "Files")
+   "sun/net/www/URLConnection" "Www_URLConnection"
+   "sun/net/www/protocol/file/Handler" "File_Handler"
+   "sun/net/www/protocol/http/Handler" "Http_Handler"
+   "sun/net/www/protocol/https/Handler" "Https_Handler"
+   "sun/net/www/protocol/jar/Handler" "Jar_Handler"
+   ;; java-tail2-1126's jrt: handler (overlay/jdk/java.base), namesake of java.util.logging.Handler (train 8's gonames)
+   "sun/net/www/protocol/jrt/Handler" "Jrt_Handler"
+   ;; java.net.JarURLConnection's subclass in sun.net.www.protocol.jar (doc/classes/
+   ;; JAVA-CONFORMANCE-SURVEY.md, "As built: JC6b")
+   "sun/net/www/protocol/jar/JarURLConnection" "Jar_JarURLConnection"
+   ;; jrt's java.lang.reflect.Proxy is Proxy; java.net.Proxy, which URL's members and
+   ;; Socket(Proxy) name (JRT-NOTES.md, "Files", "Sockets")
+   "java/net/Proxy" "Net_Proxy"
+   ;; java.text.Normalizer's internal twin, which Pattern calls for combining classes
+   ;; (JRT-NOTES.md, "The JDK's resource data")
+   "sun/text/Normalizer" "Sun_Normalizer"
+   ;; charsets (doc/classes/JAVA-DEFERRED-TRIAGE.md, F8): sun.nio.cs's provider and its namesake,
+   ;; java.nio.charset's StandardCharsets (whose Go names, StandardCharsets_UTF_8 ..., jrt's String
+   ;; keeps); sun.nio.cs's StringUTF16 and java.lang's, whose hand-written functions
+   ;; (StringUTF16_PutChar_B1_I_I__V ..., go/arbace/jrt/string.ae) hold the Go name
+   "sun/nio/cs/StandardCharsets" "Cs_StandardCharsets"
+   "sun/nio/cs/StringUTF16" "Cs_StringUTF16"
+   ;; java.util.stream.Streams's namesake in sun.nio.ch, Channels' stream adapters' factory (F7)
+   "sun/nio/ch/Streams" "Ch_Streams"
+   ;; sun.management.Util's namesake in sun.nio.ch, the selectors' ungrowable sets (F10a)
+   "sun/nio/ch/Util" "Ch_Util"
+   ;; java.time.chrono.Era's namesake in sun.util.calendar, which ZoneInfo's calendars use
+   ;; (JRT-NOTES.md, "Time")
+   "sun/util/calendar/Era" "Calendar_Era"
+   ;; java.lang.annotation.Annotation's namesake in java.text, an attribute value's wrapper
+   ;; (JRT-NOTES.md, "Text and locales")
+   "java/text/Annotation" "Text_Annotation"
+   ;; the class-file API (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F26 (classfile)"): its Annotation
+   ;; and jrt's java.lang.annotation.Annotation; its Attribute and Attributes, and javax.naming.directory's
+   ;; and java.util.jar's; its Signature and java.security's; the implementation's MethodInfo and jrt's member
+   ;; tables' MethodInfo; its Util and sun.management's; sun.invoke.util's Wrapper and java.sql's
+   "java/lang/classfile/Annotation" "Classfile_Annotation"
+   "java/lang/classfile/Attribute" "Classfile_Attribute"
+   "java/lang/classfile/Attributes" "Classfile_Attributes"
+   "java/lang/classfile/Signature" "Classfile_Signature"
+   "jdk/internal/classfile/impl/MethodInfo" "Classfile_MethodInfo"
+   "jdk/internal/classfile/impl/Util" "Classfile_Util"
+   "sun/invoke/util/Wrapper" "Invoke_Wrapper"
+   ;; permissions and JAAS (doc/classes/JAVA-DEFERRED-TRIAGE.md, F4): the public login
+   ;; configuration of jdk.security.auth and its namesake, the parser in sun.security.provider; the
+   ;; deprecated identities' certificate interface and its namesake, java.security.cert's (F2's)
+   "com/sun/security/auth/login/ConfigFile" "Auth_ConfigFile"
+   "java/security/Certificate" "Security_Certificate"
+   ;; PKI (doc/classes/JAVA-DEFERRED-TRIAGE.md, F2): java.security.cert's and sun.security.x509's
+   ;; extensions and sun.util.locale's Extension; java.security.Timestamp and java.sql's;
+   ;; sun.security.util's Event and jdk.internal.event's; PKCS #8's EncryptedPrivateKeyInfo and
+   ;; javax.crypto's; the JCEKS key store's KeyProtector and the JKS key store's
+   "java/security/cert/Extension" "Cert_Extension"
+   "sun/security/x509/Extension" "X509_Extension"
+   "java/security/Timestamp" "Security_Timestamp"
+   "sun/security/util/Event" "Util_Event"
+   "sun/security/pkcs/EncryptedPrivateKeyInfo" "Pkcs_EncryptedPrivateKeyInfo"
+   "com/sun/crypto/provider/KeyProtector" "Jce_KeyProtector"
+   ;; TLS (doc/classes/JAVA-DEFERRED-TRIAGE.md, F3): the deprecated javax.security.cert's certificate
+   ;; classes and their namesakes in java.security.cert (F2's); SunJSSE's MD5andSHA1withRSA signature
+   ;; and sun.security.rsa's (F1's); SunJSSE's Record (the record layer's constants) and jrt's
+   ;; java.lang.Record
+   "javax/security/cert/Certificate" "JavaxCert_Certificate"
+   "javax/security/cert/CertificateEncodingException" "JavaxCert_CertificateEncodingException"
+   "javax/security/cert/CertificateException" "JavaxCert_CertificateException"
+   "javax/security/cert/CertificateExpiredException" "JavaxCert_CertificateExpiredException"
+   "javax/security/cert/CertificateNotYetValidException" "JavaxCert_CertificateNotYetValidException"
+   "javax/security/cert/CertificateParsingException" "JavaxCert_CertificateParsingException"
+   "javax/security/cert/X509Certificate" "JavaxCert_X509Certificate"
+   "sun/security/ssl/RSASignature" "Ssl_RSASignature"
+   "sun/security/ssl/Record" "Ssl_Record"
+   ;; URL and HTTP's classes (doc/classes/JAVA-DEFERRED-TRIAGE.md, F12): java.net.Authenticator and
+   ;; SunJSSE's (F3's); the ftp: and mailto: URL handlers, named Handler as the others and
+   ;; java.util.logging's (F5's); the FTP client's implementation and its abstract class; the http:
+   ;; handler's connection and java.net's abstract one
+   "java/net/Authenticator" "Net_Authenticator"
+   "sun/net/www/protocol/ftp/Handler" "Ftp_Handler"
+   "sun/net/www/protocol/mailto/Handler" "Mailto_Handler"
+   "sun/net/ftp/impl/FtpClient" "FtpImpl_FtpClient"
+   "sun/net/www/protocol/http/HttpURLConnection" "Http_HttpURLConnection"
+   ;; JNDI's names (doc/classes/JAVA-DEFERRED-TRIAGE.md, F19): the directory's attribute sets and the jar
+   ;; manifest's Attributes; a naming reference and jrt's java.lang.ref.Reference
+   "javax/naming/directory/Attributes" "Naming_Attributes"
+   "javax/naming/Reference" "Naming_Reference"
+   ;; batch 1's joint world (the night's step 0, 2026-11-07): java.desktop's Point (CDR4,
+   ;; doc/CLOJURE-DESIGN-REVIEW.md) and SunEC's sun.security.ec.point.Point (F1); java.sql's Array
+   ;; (CDR4's java.sql slice, test/jrt/jrt_sources.ae) and jrt's java.lang.reflect.Array (Array_class, go/arbace/jrt/reflect_array.ae)
+   "java/awt/Point" "Awt_Point"
+   "java/sql/Array" "Sql_Array"
+   ;; java.lang.management's MXBeans (doc/classes/JAVA-DEFERRED-TRIAGE.md, F13): jdk.management's extended
+   ;; thread bean and java.lang.management's
+   "com/sun/management/ThreadMXBean" "Sun_ThreadMXBean"
+   "com/sun/management/OperatingSystemMXBean" "Sun_OperatingSystemMXBean"
+   ;; and the extended collector bean, in the program since n-java-defer's RMI stubs (round 54): its Go names
+   ;; collided with java.lang.management's GarbageCollectorMXBean (n-recs, j2g-edge update, 2026-11-18)
+   "com/sun/management/GarbageCollectorMXBean" "Sun_GarbageCollectorMXBean"
+   ;; java.security.SecureRandom's namesake in sun.security.provider, the SHA1PRNG
+   ;; (JRT-NOTES.md, "Security", amendment SC2)
+   "sun/security/provider/SecureRandom" "Sun_SecureRandom"
+   ;; the JCA's providers' key classes and their namesakes among the API's interfaces
+   ;; (doc/classes/JAVA-DEFERRED-TRIAGE.md, F1): javax.crypto.interfaces' DH and PBE keys,
+   ;; javax.crypto.EncryptedPrivateKeyInfo, java.security.interfaces' DSA keys and generator
+   "com/sun/crypto/provider/DHPrivateKey" "Jce_DHPrivateKey"
+   "com/sun/crypto/provider/DHPublicKey" "Jce_DHPublicKey"
+   "com/sun/crypto/provider/PBEKey" "Jce_PBEKey"
+   "com/sun/crypto/provider/EncryptedPrivateKeyInfo" "Jce_EncryptedPrivateKeyInfo"
+   "sun/security/provider/DSAKeyPairGenerator" "Sun_DSAKeyPairGenerator"
+   "sun/security/provider/DSAPrivateKey" "Sun_DSAPrivateKey"
+   "sun/security/provider/DSAPublicKey" "Sun_DSAPublicKey"
+   ;; SASL's provider and its two mechanisms' factories (doc/classes/JAVA-DEFERRED-TRIAGE.md, F23):
+   ;; com.sun.security.sasl.Provider beside java.security.Provider, DIGEST-MD5's and NTLM's FactoryImpl
+   "com/sun/security/sasl/Provider" "Sasl_Provider"
+   "com/sun/security/sasl/digest/FactoryImpl" "Digest_FactoryImpl"
+   "com/sun/security/sasl/ntlm/FactoryImpl" "Ntlm_FactoryImpl"
+   ;; java.io.FileSystem's namesake in java.nio.file, in the world of javac's tool build (its
+   ;; file manager names it; doc/classes/JAVA-FRONTEND-SURVEY.md, "As built: JN2")
+   "java/nio/file/FileSystem" "Nio_FileSystem"
+   ;; java.nio.file's default provider (doc/classes/JAVA-DEFERRED-TRIAGE.md, F9): sun.nio.fs's file system and
+   ;; java.io's, sun.nio.fs.Util and sun.management's, the attribute package's UserPrincipal and JAAS's
+   "sun/nio/fs/UnixFileSystem" "Fs_UnixFileSystem"
+   "sun/nio/fs/Util" "Fs_Util"
+   "java/nio/file/attribute/UserPrincipal" "Nio_UserPrincipal"
+   ;; jdk.httpserver (doc/classes/JAVA-DEFERRED-TRIAGE.md, F24): its Authenticator and Filter and java.net's,
+   ;; SunJSSE's and java.util.logging's; sun.net.httpserver's chunked streams and sun.net.www.http's (F12);
+   ;; its Event and jdk.internal.event's; its internal Request and com.sun.net.httpserver's public one
+   "com/sun/net/httpserver/Authenticator" "Hs_Authenticator"
+   "com/sun/net/httpserver/Filter" "Hs_Filter"
+   "sun/net/httpserver/ChunkedInputStream" "Hs_ChunkedInputStream"
+   "sun/net/httpserver/ChunkedOutputStream" "Hs_ChunkedOutputStream"
+   "sun/net/httpserver/Event" "Hs_Event"
+   "sun/net/httpserver/Request" "Hs_Request"
+   ;; JMX-1's com.sun.jmx.mbeanserver.Util beside F13's sun.management.Util (found by F27's scan of the world's
+   ;; simple names, doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F27 (write-ahead)")
+   "com/sun/jmx/mbeanserver/Util" "Jmx_Util"
+   ;; java.rmi (F27): java.rmi's exceptions beside java.net's and java.nio.channels', java.rmi.server's deprecated
+   ;; LoaderHandler beside sun.rmi.server's, sun.rmi's Util, Channel, Connection and Target beside sun.nio's,
+   ;; java.sql's and java.lang.annotation's
+   "java/rmi/AlreadyBoundException" "Rmi_AlreadyBoundException"
+   "java/rmi/ConnectException" "Rmi_ConnectException"
+   "java/rmi/UnknownHostException" "Rmi_UnknownHostException"
+   "java/rmi/server/LoaderHandler" "Rmi_LoaderHandler"
+   "sun/rmi/server/Util" "Rmi_Util"
+   "sun/rmi/transport/Channel" "Rmi_Channel"
+   "sun/rmi/transport/Connection" "Rmi_Connection"
+   "sun/rmi/transport/Target" "Rmi_Target"
+   ;; java.net.http's client (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS254 (b)"): its names that the world
+   ;; has already (jdk.httpserver's ExchangeImpl, HttpConnection, Utils; sun.net.www's HeaderParser and HttpClient;
+   ;; java.io's StringReader, StringWriter; java.util.stream's Stream; java.util.logging's Logger; sun.nio.cs's
+   ;; ISO_8859_1), checked against the closure's 5,718 classes and jrt's 305 Go types, nested classes included
+   "java/net/http/HttpClient" "Hc_HttpClient"
+   "jdk/internal/net/http/ExchangeImpl" "Hc_ExchangeImpl"
+   "jdk/internal/net/http/HeaderParser" "Hc_HeaderParser"
+   "jdk/internal/net/http/HeaderParser$ParserIterator" "Hc_HeaderParser_ParserIterator"
+   "jdk/internal/net/http/HttpConnection" "Hc_HttpConnection"
+   "jdk/internal/net/http/Stream" "Hc_Stream"
+   "jdk/internal/net/http/common/Logger" "Hc_Logger"
+   "jdk/internal/net/http/common/Utils" "Hc_Utils"
+   "jdk/internal/net/http/hpack/ISO_8859_1" "Hc_ISO_8859_1"
+   "jdk/internal/net/http/hpack/StringReader" "Hc_StringReader"
+   "jdk/internal/net/http/hpack/StringWriter" "Hc_StringWriter"
+   ;; B2's joint world (java-night's slices converted together, 2026-11-15: bin/j2g-edge update's 16 duplicate
+   ;; names): the client's websocket Transport beside java.rmi's (F27); java.lang.classfile's TypeAnnotation beside
+   ;; sun.reflect.annotation's (F14) and jdk.internal.classfile.impl.Util$1 beside sun.nio.ch.Util$1 (Util itself is
+   ;; Classfile_Util above, its nested classes keep their own names);
+   ;; jdk.httpserver's Utils beside jrt's hand-written jdk.internal.foreign.Utils (Utils_class, reflect.ae)
+   "jdk/internal/net/http/websocket/Transport" "Hc_Transport"
+   "java/lang/classfile/TypeAnnotation" "Classfile_TypeAnnotation"
+   "jdk/internal/classfile/impl/Util$1" "Classfile_Util_1"
+   "sun/net/httpserver/Utils" "Hs_Utils"
+   ;; and the second run's: sun.reflect.generics.tree's Signature beside java.security's, JMX's timer beside java.util's
+   "sun/reflect/generics/tree/Signature" "Generics_Signature"
+   "javax/management/timer/Timer" "Jmx_Timer"
+   ;; and the rest at once (the main session's call, 2026-11-15: one pass, as F27's scan): every duplicate the third run's
+   ;; report.edn lists (its :errors, all of them; the log prints 16), the side that is new to the world renamed
+   "sun/reflect/generics/tree/ClassSignature" "Generics_ClassSignature"
+   "java/lang/classfile/constantpool/ConstantPool" "Classfile_ConstantPool"
+   "javax/management/openmbean/InvalidKeyException" "Jmx_InvalidKeyException"
+   "javax/crypto/PermissionsEnumerator" "Crypto_PermissionsEnumerator"
+   "java/time/Ser" "Time_Ser"
+   "java/time/chrono/Ser" "Chrono_Ser"
+   "javax/management/Attribute" "Jmx_Attribute"
+   "javax/management/loading/DefaultLoaderRepository" "Jmx_Loading_DefaultLoaderRepository"
+   "jdk/internal/net/http/common/Log" "Hc_Log"
+   "jdk/net/ExtendedSocketOptions" "Net_ExtendedSocketOptions"
+   ;; queue 398's asynchronous channels, in jdk/ since n-merge-1120b's update (2026-11-20): sun.nio.ch's Cancellable beside
+   ;; sun.nio.fs's, which jrt's file system code already had (j2g-edge verify: "Go name Cancellable declared more than once")
+   "sun/nio/ch/Cancellable" "Ch_Cancellable"
+   ;; java-design-1122: Kerberos and GSS-API (test/jrt/jrt_sources.ae, kerberos-sources) and javax.xml.datatype in the world:
+   ;; their names that the world has already (sun.security.ssl's Authenticator, java.util.zip's Checksum, java.time's
+   ;; Duration, sun.security.util's MemoryCache, sun.security.jca's ProviderList) or that the module holds twice
+   ;; (javax.security.auth.kerberos's EncryptionKey and KeyTab beside sun.security.krb5's, krb5's two Credentials)
+   "sun/security/krb5/internal/Authenticator" "Krb5_Authenticator"
+   "sun/security/krb5/Checksum" "Krb5_Checksum"
+   "sun/security/krb5/internal/ccache/Credentials" "Ccache_Credentials"
+   "sun/security/krb5/EncryptionKey" "Krb5_EncryptionKey"
+   "sun/security/krb5/internal/ktab/KeyTab" "Krb5_KeyTab"
+   "sun/security/krb5/internal/rcache/MemoryCache" "Krb5_MemoryCache"
+   "sun/security/jgss/ProviderList" "Jgss_ProviderList"
+   ;; jdk-providers-1211: jdk.security.jgss, java.smartcardio and jdk.crypto.cryptoki in the world (test/jrt/jrt_sources.ae,
+   ;; provider-sources): their names the world has already (sun.security.krb5's AuthorizationDataEntry and Config,
+   ;; sun.security.jgss's GSSUtil, javax.naming's ConfigurationException, com.sun.crypto.provider's ConstructKeys and
+   ;; RSACipherAdaptor), window3-1211's gate build's j2g ("Go name ... declared more than once"); the newcomers renamed
+   "com/sun/security/jgss/AuthorizationDataEntry" "ComJgss_AuthorizationDataEntry"
+   "com/sun/security/jgss/GSSUtil" "ComJgss_GSSUtil"
+   "sun/security/pkcs11/Config" "Pkcs11_Config"
+   "sun/security/pkcs11/ConfigurationException" "Pkcs11_ConfigurationException"
+   "sun/security/pkcs11/ConstructKeys" "Pkcs11_ConstructKeys"
+   "sun/security/pkcs11/RSACipherAdaptor" "Pkcs11_RSACipherAdaptor"
+   "sun/security/jgss/ProviderList$PreferencesEntry" "Jgss_ProviderList_PreferencesEntry"
+   "javax/xml/datatype/Duration" "Xml_Duration"
+   ;; and java.base's XML parser (xml-properties-sources): SAX's copy beside java.net's ContentHandler and javax.naming's
+   ;; Attributes, its Pair beside java.net.http's
+   "jdk/internal/org/xml/sax/ContentHandler" "Sax_ContentHandler"
+   "jdk/internal/org/xml/sax/Attributes" "Sax_Attributes"
+   "jdk/internal/util/xml/impl/Pair" "Xml_Pair"
+   ;; java-world-1129's JNDI LDAP provider and direct buffers, namesakes of classes the world held (test/j2g/gonames.ae,
+   ;; bin/javac-vendor names, train 14): the new side renamed, the JDK's public API of the older world keeping its names
+   "javax/naming/AuthenticationException" "Naming_AuthenticationException"
+   "javax/naming/directory/InvalidAttributeValueException" "Naming_InvalidAttributeValueException"
+   "com/sun/jndi/ldap/BasicControl" "Jndi_BasicControl"
+   "com/sun/jndi/ldap/Connection" "Jndi_Connection"
+   "com/sun/jndi/ldap/Filter" "Jndi_Filter"
+   "com/sun/jndi/ldap/LdapName" "Jndi_LdapName"
+   ;; and its anonymous enumeration (getAll's), beside javax.naming.ldap.LdapName's: both LdapName_1 in jrt once LDAP's
+   ;; provider is reached (java-last-1130; test/j2g/gonames.ae sees the defclass forms, not the anonymous classes)
+   "com/sun/jndi/ldap/LdapName$1" "Jndi_LdapName_1"
+   "com/sun/jndi/ldap/LdapReferralException" "Jndi_LdapReferralException"
+   "com/sun/jndi/ldap/ManageReferralControl" "Jndi_ManageReferralControl"
+   "sun/nio/Cleaner" "Nio_Cleaner"
+   ;; A32 (the Ghidra demo's G4, 2026-12-05): java.desktop's headless subset, a program's world extension
+   ;; (test/java/project/jdk-extra/java-desktop.edn), its namesakes of the world's (test/j2g/gonames.ae --program over the
+   ;; sample beans' world): the java.desktop side renamed
+   "java/awt/EventQueue" "Awt_EventQueue"
+   "java/awt/Frame" "Awt_Frame"
+   "java/awt/Queue" "Awt_Queue"
+   "javax/swing/Timer" "Swing_Timer"
+   "javax/swing/filechooser/FileFilter" "Swing_FileFilter"
+   "sun/awt/WeakIdentityHashMap" "Awt_WeakIdentityHashMap"
+   ;; and the second build's (which gonames does not see): java.awt.Image beside jrt's hand-written Go var Image
+   ;; (jrt/image.ae, Compiler$Image's hooks), and two cut classes, sun.awt.im's InputContext beside java.awt.im's
+   "java/awt/Image" "Awt_Image"
+   "sun/awt/im/InputContext" "Awt_Im_InputContext"
+   ;; G4's world (javahelp 2.0.05, a program's javax.help classes in package jrt; test/j2g/gonames.ae --program over G4's
+   ;; read): its namesakes of the JDK's, javahelp's side renamed
+   "javax/help/UnsupportedOperationException" "Help_UnsupportedOperationException"
+   "javax/help/event/EventListenerList" "Help_EventListenerList"
+   "javax/help/search/ConfigFile" "Help_ConfigFile"
+   ;; JB3's java.lang.module (jb3-1207, merged into window-1210, 2026-12-09: javac's tool build stopped on both; bin/javac-vendor
+   ;; names, test/j2g/gonames.ae, reports them in both worlds): its Configuration beside javax.security.auth.login's and its
+   ;; Resolver beside javax.naming.spi's, which the world held already (java-design-1122's Kerberos and JNDI): the new side renamed
+   "java/lang/module/Configuration" "Module_Configuration"
+   "java/lang/module/Resolver" "Module_Resolver"})
+
+(defn compiled-class?
+  "Is class `internal` one of a namespace compiled to Java forms (standalone S6, arbace.c2j):
+  Arbace's but not the runtime's (arbace/lang, the Java API), or one in a package of arbace.c2j's
+  tree outside arbace/ (aot_..., compiled-packages: a user's namespace, bin/diffcheck's
+  corpora; F2.6)?"
+  [^String internal]
+  (or (and (str/starts-with? internal "arbace/") (not (str/starts-with? internal "arbace/lang/"))
+           (not (str/starts-with? internal "arbace/java/api/")))
+      (when-let [^String p (get @compiled-packages (top-of internal))]
+        (str/starts-with? p "aot_"))))
+
+(def tool-module-prefixes
+  "The packages of the tool's modules (doc/classes/JAVA-FRONTEND-SURVEY.md, JFS13 (a)): javac's
+  jdk.compiler, java.compiler and jdk.internal.opt's CommandLine (jdk/javac/), and javac's
+  command line on Arbace, jrt's own in jdk.compiler (jdk.internal.jrt.javac, JN3); and since JN7 the
+  JDK build's tools bin/jrt-convert runs on the tool (build.tools) with java.xml's SAX parser
+  (com.sun.org.apache.xerces, com.sun.xml.internal, javax.xml, jdk.xml.internal, org.w3c.dom,
+  org.xml.sax: build.tools.tzdb's interim ZoneRules beside java.time.zone's); and since JFS48 (b)
+  the langtools tools bin/javac-vendor runs on the tool (compileproperties, propertiesparser:
+  make/langtools/tools, which generate jdk.compiler's resource bundles; and since JFS52 (b)
+  flagsgenerator, FlagsEnum). Their classes are
+  named by their whole binary name, Jv_...: their simple names collide with java.base's and with
+  each other's (List, Type, Name, Flow, the two ReturnTrees, the two Scopes), in type names and
+  in the descriptor codes of method names. A rule, not a table: the names do not depend on what
+  else the world holds, and the shipped program, which holds none of these packages, keeps its
+  names."
+  ["com/sun/source/" "com/sun/tools/doclint/" "com/sun/tools/javac/" "sun/tools/serialver/"
+   "javax/annotation/processing/" "javax/lang/model/" "javax/tools/" "jdk/internal/opt/"
+   "jdk/internal/jrt/javac/"
+   "build/tools/" "com/sun/org/apache/" "com/sun/xml/internal/" "javax/xml/" "jdk/xml/internal/"
+   ;; java-design-1123: java.xml's CUP runtime (com.sun.java_cup.internal.runtime.Scanner beside java.util.Scanner) and
+   ;; java.xml.crypto's logging shim (com.sun.org.slf4j.internal.Logger beside java.util.logging.Logger) in javac's tool
+   ;; world (test/j2g/gonames.ae finds such pairs before any j2g run)
+   "com/sun/java_cup/" "com/sun/org/slf4j/"
+   "org/w3c/dom/" "org/xml/sax/" "org/jcp/xml/dsig/"
+   "compileproperties/" "propertiesparser/" "flagsgenerator/"])
+
+(def qualified-prefixes
+  "Package prefixes named as the tool's modules are, beside them (j2g --qualify: a driver's
+  package); set before the world is loaded."
+  (atom []))
+
+(defn qualified?
+  "Is class `internal` named by its binary name (tool-module-prefixes, but a program's own class there: program-classes,
+  named as a user's; qualified-prefixes)?"
+  [^String internal]
+  (boolean (or (and (some #(str/starts-with? internal %) tool-module-prefixes) (not (program-class? internal)))
+               (some #(str/starts-with? internal %) @qualified-prefixes))))
+
+(defn user-class?
+  "Is class `internal` outside Arbace's runtime and the JDK (doc/classes/JAVA-CONFORMANCE-SURVEY.md,
+  JCS15 (a), JC2): a class of package lang (pkg-of) that is not Arbace's (arbace/...): a user's Java
+  forms, the conformance check's tests, diffcheck's corpora, the fixtures. Such classes are named by
+  their binary name between J_ and _J, as compiled classes are between A_ and _A, and so are their Go files
+  (out/go-file-name): two packages' Basics, or SuperClass and Superclass, never meet in lang, in
+  type names, descriptor codes or (case-insensitively) file names."
+  [^String internal]
+  (and (let [p (pkg-of internal)] (or (= :lang p) (program-pkg? p))) (not (str/starts-with? internal "arbace/"))))
+
+(defn own-class?
+  "Is class `internal` a program's own Java forms (doc/classes/JAVA-CONFORMANCE-SURVEY.md, JCS117
+  (a), \"As built: JC4c\"): neither the JDK's (pkg-of :jrt), nor Arbace's (arbace/...), nor a namespace's
+  compiled by arbace.c2j (compiled-class?), nor the tool's (qualified?): a user's (user-class?), the
+  conformance check's tests, bin/diffcheck's Java forms in their own packages (jf_...)?"
+  [^String internal]
+  (and (not= :jrt (pkg-of internal)) (not (str/starts-with? internal "arbace/"))
+       (not (compiled-class? internal)) (not (qualified? internal))))
+
+(declare go-class-name*)
+
+(defn go-class-name
+  "The Go type name of a class: its binary name after the package, $ as _; X prepended when it
+  does not start with an upper-case letter. A class of the tool's modules (qualified?) is named by
+  its whole binary name after Jv_, one outside the runtime and the JDK (user-class?, JCS15 (a))
+  between J_ and _J (p.Main is J_p_Main_J). A compiled namespace's class (S6), in package lang
+  with the runtime's, is named by its whole binary name between A_ and _A (arbace.core.Vec is
+  A_arbace_core_Vec_A, the fn arbace.walk$walk A_arbace_walk_walk_A)."
+  [internal]
+  (go-class-name* internal))
+
+(defn- go-class-name** [internal]
+  (or (get renames internal)
+  (when (qualified? internal)
+    (str "Jv_" (munge-name (str/replace internal "/" "_"))))
+  (when (user-class? internal)
+    ;; _J at the end, as compiled classes' _A: j2g's suffixes (a static member's _Name, _New,
+    ;; _class) cannot make another class's name (p.C's static b(short) and p.C$B's static s())
+    (str "J_" (munge-name (str/replace internal "/" "_")) "_J"))
+  (when (compiled-class? internal)
+    ;; _A at the end: j2g's suffixes (_class, _New, _Init ...) cannot make another one's name
+    (str "A_" (munge-name (str/replace internal "/" "_")) "_A"))
+  (let [s (subs internal (inc (.lastIndexOf ^String internal "/")))
+        s (munge-name s)]
+    (if (and (seq s) (Character/isUpperCase (.charAt ^String s 0)))
+      s
+      (str "X" s)))))
+
+(def ^:private go-class-name* (memo-str go-class-name**))
+
+(defn cut-class-name
+  "The Go name of a class outside the world whose simple name a class of the world has in its package
+  (arbace.j2g.model/go-name; the Ghidra demo's sleighcompile, 2026-11-30: javax.swing.Timer, java.awt.Frame,
+  javax.help.Map cut beside java.util.Timer, the websocket Frame, java.util.Map): its whole binary name after
+  Cut_, which no simple name, Jv_, J_ or A_ name begins with."
+  [internal]
+  (str "Cut_" (munge-name (str/replace internal "/" "_"))))
+
+(defn capitalize [^String s]
+  (if (empty? s) s (str (Character/toUpperCase (.charAt s 0)) (subs s 1))))
+
+;; ---------------------------------------------------------------------------------------
+;; descriptor codes (§4.4)
+
+(def ^:private method-bases
+  "[name desc] -> method-base's answer."
+  (java.util.concurrent.ConcurrentHashMap.))
+
+(defn desc-code
+  "The code of a parameter or return descriptor in a mangled name."
+  [d]
+  (cond
+    (t/array? d) (let [n (t/array-dims d)
+                       e (subs d n)]
+                   (str (desc-code e) n))
+    (= d "Ljava/lang/Object;") "O"
+    (t/class-desc? d) (go-class-name (t/desc->internal d))
+    :else d))
+
+(declare method-base*)
+
+(defn method-base
+  "The mangled method name without a class prefix: M_P1_..._Pn__R."
+  [name desc]
+  (let [^java.util.concurrent.ConcurrentHashMap c method-bases
+        k [name desc]]
+    (or (.get c k)
+        (let [v (method-base* name desc)]
+          (.put c k v)
+          v))))
+
+(defn- method-base* [name desc]
+  (let [[ps r] (t/parse-method-desc desc)
+        m (capitalize (munge-name name))
+        m (if (str/starts-with? m "_") (str "X" m) m)]
+    (str m (apply str (map #(str "_" (desc-code %)) ps)) "__" (desc-code r))))
+
+(defn ctor-base
+  "Ctor_P1_..._Pn, or Ctor; desc is the constructor's full descriptor (implicit parameters
+  included)."
+  [desc]
+  (let [[ps _] (t/parse-method-desc desc)]
+    (str "Ctor" (apply str (map #(str "_" (desc-code %)) ps)))))
+
+(defn new-name
+  "C_New_P1_..._Pn, or C_New."
+  [cls-go desc]
+  (let [[ps _] (t/parse-method-desc desc)]
+    (str cls-go "_New" (apply str (map #(str "_" (desc-code %)) ps)))))
+
+(defn field-name [fname] (str "F_" (munge-name fname)))
+
+(def ^:private derived-suffix
+  "The suffixes j2g derives package members of a class C from (§4.4's package members): C_class,
+  C_Init and its state C_init, C_clinit and its parts C_clinit_pK, C_I, C_InstanceOf, C_Cast,
+  C_members, C_New..., C_Fn... (an enum's C__VALUES is its field $VALUES, not a derived name); and the member
+  table's dispatch functions C_invoke, C_new, C_get, C_set (out/member-table-form), the serialization and
+  annotation constructors C_SerialNew, C_Alloc (A35), C_AnnNew and the annotation's type C_ann (decls): a static field set
+  (the Ghidra demo's ghidra.framework.data.TransientDataManager.set, 2026-11-30) is C_set_f, not C_set."
+  #"class|Init|init|clinit|clinit_p\d+|I|InstanceOf|Cast|members|New(_\w*)?|Fn(_\w*)?|invoke|new|get|set|SerialNew|Alloc|AnnNew|ann")
+
+(defn reserved-member
+  "A static member's munged name as its Go name's suffix: with _f appended when it would be (after
+  any _f marks of its own, which a field init_f has) one j2g derives (derived-suffix), as locals get
+  _ (§4.4; doc/classes/JAVA-CONFORMANCE-SURVEY.md, JCS43 (a), \"As built: JC2b\": a static field
+  init beside the class's initialization state C_init). Methods' names never need it: theirs hold
+  the descriptor's __ and return code, which no derived suffix does."
+  [^String s]
+  (if (re-matches derived-suffix (str/replace s #"(_f)+$" "")) (str s "_f") s))
+
+(defn static-field-name [cls-go fname] (str cls-go "_" (reserved-member (munge-name fname))))
+
+(defn static-method-name [cls-go name desc] (str cls-go "_" (method-base name desc)))
+
+(defn impl-name [mbase] (str "Impl_" mbase))

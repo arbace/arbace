@@ -1,0 +1,339 @@
+;; Converted from junit-jupiter-params-5.13.4-sources.jar!org/junit/jupiter/params/ParameterizedInvocationNameFormatter.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.params)
+
+(import '(java.text FieldPosition MessageFormat)
+        '(java.util ArrayList Arrays LinkedHashMap List Map Optional Set)
+        '(java.util.concurrent ConcurrentHashMap ConcurrentMap)
+        '(java.util.function Function IntFunction Supplier)
+        '(java.util.stream Collectors IntStream)
+        '(org.junit.jupiter.api.extension ExtensionConfigurationException ExtensionContext)
+        '(org.junit.platform.commons JUnitException)
+        '(org.junit.platform.commons.util Preconditions StringUtils))
+
+(defclass ParameterizedInvocationNameFormatter
+  (field ^:static ^:final ^String DEFAULT_DISPLAY_NAME "{default_display_name}")
+
+  (field ^:static ^:final ^String DEFAULT_DISPLAY_NAME_PATTERN
+    (java-str
+      (java-str (java-str "[" ParameterizedInvocationConstants/INDEX_PLACEHOLDER) "] ")
+      ParameterizedInvocationConstants/ARGUMENT_SET_NAME_OR_ARGUMENTS_WITH_NAMES_PLACEHOLDER))
+
+  (field ^:static ^:final ^String DISPLAY_NAME_PATTERN_KEY
+    "junit.jupiter.params.displayname.default")
+
+  (field ^:static ^:final ^String ARGUMENT_MAX_LENGTH_KEY
+    "junit.jupiter.params.displayname.argument.maxlength")
+
+  (method ^:static create ^ParameterizedInvocationNameFormatter [^ExtensionContext extensionContext
+                                                                 ^{:tag (ParameterizedDeclarationContext ?)} declarationContext]
+    (let [name (.getDisplayNamePattern declarationContext)
+          ^:mutable ^String pattern (if (.equals name DEFAULT_DISPLAY_NAME)
+                                        (cast String
+                                              (.orElse
+                                                (.getConfigurationParameter
+                                                  extensionContext
+                                                  DISPLAY_NAME_PATTERN_KEY)
+                                                DEFAULT_DISPLAY_NAME_PATTERN))
+                                        name)]
+      (set!
+        pattern
+        (Preconditions/notBlank
+          (.trim pattern)
+          (lambda Supplier ^String []
+            (String/format "Configuration error: @%s on %s must be declared with a non-empty name."
+                           (new Object/1
+                                [(.getAnnotationName declarationContext)
+                                 (.getSourceElementDescription
+                                   (.getIndexedParameterDeclarations
+                                     (.getResolverFacade declarationContext)))])))))
+      (let [argumentMaxLength (.intValue (cast Integer
+                                               (.orElse
+                                                 (.getConfigurationParameter
+                                                   extensionContext
+                                                   ARGUMENT_MAX_LENGTH_KEY
+                                                   (method-ref
+                                                     Function
+                                                     ^Integer [String]
+                                                     Integer/parseInt))
+                                                 (Integer/valueOf 512))))]
+        (ParameterizedInvocationNameFormatter. pattern
+                                               (.getDisplayName extensionContext)
+                                               declarationContext
+                                               argumentMaxLength))))
+
+  (field ^:private ^:final ^PartialFormatter/1 partialFormatters)
+
+  (constructor [this ^String pattern ^String displayName
+                ^{:tag (ParameterizedDeclarationContext ?)} declarationContext
+                ^int argumentMaxLength]
+    (try
+      (set! (.-partialFormatters this)
+            (.parse this pattern displayName declarationContext argumentMaxLength))
+      (catch Exception ex
+        (let [message
+                "The display name pattern defined for the parameterized test is invalid. See nested exception for further details."]
+          (throw (JUnitException. message ex))))))
+
+  (method format ^String [this ^int invocationIndex ^EvaluatedArgumentSet arguments]
+    (try
+      (.formatSafely this invocationIndex arguments)
+      (catch Exception ex
+        (let [message
+                "Failed to format display name for parameterized test. See nested exception for further details."]
+          (throw (JUnitException. message ex))))))
+
+  (method ^:private formatSafely ^String [this ^int invocationIndex ^EvaluatedArgumentSet arguments]
+    (let [context (ArgumentsContext. invocationIndex
+                                     (.getConsumedNames arguments)
+                                     (.getName arguments))
+          result (StringBuffer.)]
+      (for-each [^PartialFormatter partialFormatter (.-partialFormatters this)]
+        (.append partialFormatter context result))
+      (.toString result)))
+
+  (method ^:private parse ^PartialFormatter/1 [this ^String pattern ^String displayName
+                                               ^{:tag (ParameterizedDeclarationContext ?)} declarationContext
+                                               ^int argumentMaxLength]
+    (let [^{:tag (List PartialFormatter)} result (^:diamond ArrayList.)
+          formatters (.createPartialFormatters this
+                                               displayName
+                                               declarationContext
+                                               argumentMaxLength)
+          ^:mutable unparsedSegment pattern]
+      (while (StringUtils/isNotBlank unparsedSegment)
+        (let [position (ParameterizedInvocationNameFormatter/findFirstPlaceholder
+                         formatters
+                         unparsedSegment)]
+          (when (nil? position)
+            (.add result
+                  (ParameterizedInvocationNameFormatter/determineNonPlaceholderFormatter
+                    unparsedSegment
+                    argumentMaxLength))
+            (break))
+          (when (> (.-index position) 0)
+            (let [before (.substring unparsedSegment 0 (.-index position))]
+              (.add result
+                    (ParameterizedInvocationNameFormatter/determineNonPlaceholderFormatter
+                      before
+                      argumentMaxLength))))
+          (.add result (.get formatters (.-placeholder position)))
+          (set! unparsedSegment
+                (.substring unparsedSegment
+                            (unchecked-add-int (.-index position)
+                                               (.length (.-placeholder position)))))))
+      (cast PartialFormatter/1 (.toArray result (new PartialFormatter/1 0)))))
+
+  (method ^:private ^:static findFirstPlaceholder ^PlaceholderPosition [^PartialFormatters formatters
+                                                                        ^String segment]
+    (when-not (< (.length segment) (.-minimumPlaceholderLength formatters))
+      (let [^:mutable ^PlaceholderPosition minimum nil]
+        (for-each [^String placeholder (.placeholders formatters)]
+          (let [index (.indexOf segment placeholder)]
+            (when (>= index 0)
+              (cond
+                (< index (.-minimumPlaceholderLength formatters))
+                  (return (PlaceholderPosition. index placeholder))
+                (or (nil? minimum) (< index (.-index minimum)))
+                  (set! minimum (PlaceholderPosition. index placeholder))))))
+        minimum)))
+
+  (method ^:private ^:static determineNonPlaceholderFormatter ^PartialFormatter [^String segment
+                                                                                 ^int argumentMaxLength]
+    (if (.contains segment "{")
+        ^PartialFormatter (MessageFormatPartialFormatter. segment argumentMaxLength)
+        (lambda PartialFormatter ^void [^ArgumentsContext context ^StringBuffer result]
+          (.append result segment))))
+
+  (method ^:private createPartialFormatters ^PartialFormatters [this ^String displayName
+                                                                ^{:tag (ParameterizedDeclarationContext ?)} declarationContext
+                                                                ^int argumentMaxLength]
+    (let [^PartialFormatter argumentsWithNamesFormatter (CachingByArgumentsLengthPartialFormatter.
+                                                          (lambda Function ^PartialFormatter [^Integer length]
+                                                            (MessageFormatPartialFormatter.
+                                                              (ParameterizedInvocationNameFormatter/argumentsWithNamesPattern
+                                                                length
+                                                                declarationContext)
+                                                              argumentMaxLength)))
+          ^PartialFormatter argumentSetNameFormatter (ArgumentSetNameFormatter.
+                                                       (.getAnnotationName declarationContext))
+          formatters (PartialFormatters.)]
+      (.put formatters ParameterizedInvocationConstants/INDEX_PLACEHOLDER PartialFormatter/INDEX)
+      (.put formatters
+            ParameterizedInvocationConstants/DISPLAY_NAME_PLACEHOLDER
+            (lambda PartialFormatter ^void [^ArgumentsContext context ^StringBuffer result]
+              (.append result displayName)))
+      (.put formatters
+            ParameterizedInvocationConstants/ARGUMENT_SET_NAME_PLACEHOLDER
+            argumentSetNameFormatter)
+      (.put formatters
+            ParameterizedInvocationConstants/ARGUMENTS_WITH_NAMES_PLACEHOLDER
+            argumentsWithNamesFormatter)
+      (.put formatters
+            ParameterizedInvocationConstants/ARGUMENTS_PLACEHOLDER
+            (CachingByArgumentsLengthPartialFormatter.
+              (lambda Function ^PartialFormatter [^Integer length]
+                (MessageFormatPartialFormatter.
+                  (ParameterizedInvocationNameFormatter/argumentsPattern length)
+                  argumentMaxLength))))
+      (.put formatters
+            ParameterizedInvocationConstants/ARGUMENT_SET_NAME_OR_ARGUMENTS_WITH_NAMES_PLACEHOLDER
+            (lambda PartialFormatter ^void [^ArgumentsContext context ^StringBuffer result]
+              (let [^PartialFormatter formatterToUse (if (.isPresent (.-argumentSetName context))
+                                                         argumentSetNameFormatter
+                                                         argumentsWithNamesFormatter)]
+                (.append formatterToUse context result))))
+      formatters))
+
+  (method ^:private ^:static argumentsWithNamesPattern ^String [^int length
+                                                                ^{:tag (ParameterizedDeclarationContext ?)} declarationContext]
+    (let [resolverFacade (.getResolverFacade declarationContext)]
+      (cast String
+            (.collect (.mapToObj (IntStream/range 0 length)
+                                 (lambda IntFunction ^String [^int index]
+                                   (java-str (cast
+                                               String
+                                               (.orElse
+                                                 (.map
+                                                   (.getParameterName resolverFacade index)
+                                                   (lambda Function ^String [^String name]
+                                                     (java-str name "=")))
+                                                 ""))
+                                             "{"
+                                             index
+                                             "}")))
+                      (Collectors/joining ", ")))))
+
+  (method ^:private ^:static argumentsPattern ^String [^int length]
+    (cast String
+          (.collect (.mapToObj (IntStream/range 0 length)
+                               (lambda IntFunction ^String [^int index] (java-str "{" index "}")))
+                    (Collectors/joining ", "))))
+
+  (defclass ^:private ^:static PlaceholderPosition
+    (field ^:final ^int index)
+
+    (field ^:final ^String placeholder)
+
+    (constructor [this ^int index ^String placeholder]
+      (set! (.-index this) index)
+      (set! (.-placeholder this) placeholder)))
+
+  (defclass ^:private ^:static ArgumentsContext
+    (field ^:private ^:final ^int invocationIndex)
+
+    (field ^:private ^:final ^Object/1 consumedArguments)
+
+    (field ^:private ^:final ^{:tag (Optional String)} argumentSetName)
+
+    (constructor [this ^int invocationIndex ^Object/1 consumedArguments
+                  ^{:tag (Optional String)} argumentSetName]
+      (set! (.-invocationIndex this) invocationIndex)
+      (set! (.-consumedArguments this) consumedArguments)
+      (set! (.-argumentSetName this) argumentSetName)))
+
+  (defclass ^:private ^{FunctionalInterface true} ^:interface PartialFormatter
+    (field ^PartialFormatter INDEX
+      (lambda PartialFormatter ^void [^ArgumentsContext context ^StringBuffer result]
+        (.append result (.-invocationIndex context))))
+
+    (method append ^void [this ^ArgumentsContext context ^StringBuffer result]))
+
+  (defclass ^:private ^:static ArgumentSetNameFormatter
+    :implements [PartialFormatter]
+
+    (field ^:private ^:final ^String annotationName)
+
+    (constructor [this ^String annotationName]
+      (set! (.-annotationName this) annotationName))
+
+    (method ^:public append ^void [this ^ArgumentsContext context ^StringBuffer result]
+      (if (.isPresent (.-argumentSetName context))
+          (.append result (cast String (.get (.-argumentSetName context))))
+          (throw
+            (ExtensionConfigurationException.
+              (String/format
+                "When the display name pattern for a @%s contains %s, the arguments must be supplied as an ArgumentSet."
+                (new Object/1
+                     [(.-annotationName this)
+                      ParameterizedInvocationConstants/ARGUMENT_SET_NAME_PLACEHOLDER])))))))
+
+  (defclass ^:private ^:static MessageFormatPartialFormatter
+    :implements [PartialFormatter]
+
+    (field ^:private ^:static ^:final ^char ELLIPSIS \…)
+
+    (field ^:private ^:final ^MessageFormat messageFormat)
+
+    (field ^:private ^:final ^int argumentMaxLength)
+
+    (constructor [this ^String pattern ^int argumentMaxLength]
+      (set! (.-messageFormat this) (MessageFormat. pattern))
+      (set! (.-argumentMaxLength this) argumentMaxLength))
+
+    (method ^:public ^:synchronized append ^void [this ^ArgumentsContext context
+                                                  ^StringBuffer result]
+      (.format (.-messageFormat this)
+               (.makeReadable this (.-consumedArguments context))
+               result
+               (FieldPosition. 0)))
+
+    (method ^:private makeReadable ^Object/1 [this ^Object/1 arguments]
+      (let [formats (.getFormatsByArgumentIndex messageFormat)
+            result (Arrays/copyOf arguments
+                                  (Math/min (alength arguments) (alength formats))
+                                  Object/1)]
+        (loop [^int i 0]
+          (if (< i (alength result))
+              (if (nil? (aget formats i))
+                  (do
+                    (aset result
+                          i
+                          (.truncateIfExceedsMaxLength
+                            this
+                            (StringUtils/nullSafeToString (aget arguments i))))
+                    (recur (unchecked-inc-int i)))
+                  (recur (unchecked-inc-int i)))
+              nil))
+        result))
+
+    (method ^:private truncateIfExceedsMaxLength ^String [this ^String argument]
+      (if (and (some? argument) (> (.length argument) (.-argumentMaxLength this)))
+          (java-str (.substring argument 0 (unchecked-subtract-int (.-argumentMaxLength this) 1))
+                    ELLIPSIS)
+          argument)))
+
+  (defclass ^:private ^:static CachingByArgumentsLengthPartialFormatter
+    :implements [PartialFormatter]
+
+    (field ^:private ^:final ^{:tag (ConcurrentMap Integer PartialFormatter)} cache
+      (^:diamond ConcurrentHashMap. 1))
+
+    (field ^:private ^:final ^{:tag (Function Integer PartialFormatter)} factory)
+
+    (constructor [this ^{:tag (Function Integer PartialFormatter)} factory]
+      (set! (.-factory this) factory))
+
+    (method ^:public append ^void [this ^ArgumentsContext context ^StringBuffer result]
+      (.append (cast PartialFormatter
+                     (.computeIfAbsent cache (alength (.-consumedArguments context)) factory))
+               context
+               result)))
+
+  (defclass ^:private ^:static PartialFormatters
+    (field ^:private ^:final ^{:tag (Map String PartialFormatter)} formattersByPlaceholder
+      (^:diamond LinkedHashMap.))
+
+    (field ^:private ^int minimumPlaceholderLength Integer/MAX_VALUE)
+
+    (method put ^void [this ^String placeholder ^PartialFormatter formatter]
+      (.put formattersByPlaceholder placeholder formatter)
+      (let [newPlaceholderLength (.length placeholder)]
+        (when (< newPlaceholderLength minimumPlaceholderLength)
+          (set! minimumPlaceholderLength newPlaceholderLength))))
+
+    (method get ^PartialFormatter [this ^String placeholder]
+      (cast PartialFormatter (.get formattersByPlaceholder placeholder)))
+
+    (method placeholders ^{:tag (Set String)} [this]
+      (.keySet formattersByPlaceholder))))

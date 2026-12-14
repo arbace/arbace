@@ -1,0 +1,53 @@
+(ns arbace.asm.riscv64.torture-eval
+  "RVS48 (b), RVS80: the torture packs' programs (arbace.asm.riscv64.torture, bin/rv64i-torture) on rv64i's eval route, over
+  relaxed links and --no-relax ones (doc/asm/RISCV64-SURVEY.md, \"As built: RVS80, the eval route over relaxed links\"). The AOT
+  side is torture's own: the packs' units assembled with +relax (`assemble`, :mattr with \"+relax\") and linked by
+  arbace.asm.riscv64.link (`link`); this namespace lays each program out for eval from the same sources in the same order: the
+  program's closure over the libc's objects as `link` takes it (ld's archive rule over the AOT objects' symbols, torture's
+  `closure`), each source assembled by arbace.asm.riscv64.eval (placeholders, never encoded; each once a run) and the whole
+  linked by arbace.asm.riscv64.eval/build-one, the layout the linker's relaxation's. The command:
+    eval JOBS   JOBS = {:out DIR :mode \"relax\"|\"no-relax\"|\"relax-blind\" :crt [OBJ SRC] :libs [[OBJ SRC] ...]
+                :programs [[ID [[OBJ SRC] ...]] ...]}: DIR/ID.eval and DIR/ID.forms (rv64i run --forms); one row a program on
+                stdout, [ID :built OBJECTS] or [ID :fail CLASS REASON]. relax-blind: the relaxed link with its forms blind to the
+                relaxation, a control's (they must not hold the relaxed executable's words)."
+  (:require [arbace.asm.riscv64.torture :as t]
+            [arbace.asm.riscv64.eval :as ev]
+            [arbace.string :as str])
+  (:import (java.io File)
+           (java.nio.file Files)))
+
+(set! *warn-on-reflection* true)
+
+(defn- spit-bytes [^String p ^bytes bs]
+  (let [f (File. p)] (.mkdirs (.getParentFile f)) (Files/write (.toPath f) bs ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))))
+(defn- first-line [s] (first (str/split-lines (str s))))
+
+(defn eval-command [{:keys [out mode crt libs programs]}]
+  (let [mode (keyword mode)
+        load-lib @#'t/load-lib
+        crt-o (assoc (load-lib (first crt)) :src (second crt))
+        libs (mapv (fn [[o s]] (assoc (load-lib o) :src s)) libs)
+        index (into {} (for [[i l] (map-indexed vector libs) s (:defs l)] [s i]))
+        ;; each source assembled once a run (musl's members are shared by the programs)
+        cache (atom {})
+        assemble (fn [s relax] (or (get @cache [s relax]) (let [r (ev/assemble-file s relax)] (when (:bytes r) (swap! cache assoc [s relax] r)) r)))]
+    (doseq [[id units] programs]
+      (try
+        (let [objs (mapv (fn [[o s]] (assoc (load-lib o) :src s)) units)
+              start (into [crt-o] objs)
+              taken (t/closure libs index start)
+              srcs (into (mapv :src start) (map #(:src (nth libs %)) taken))
+              r (ev/build-one srcs mode {:assemble assemble})]
+          (if (= :built (:class r))
+            (do (spit-bytes (str out "/" id ".eval") (:bytes r))
+                (spit (str out "/" id ".forms") (:forms r))
+                (prn [id :built (count srcs)]))
+            (prn [id :fail (:class r) (first-line (:what r))])))
+        (catch Throwable e
+          (prn [id :fail :eval-exception (str "exception " (.getName (class e)) ": " (first-line (.getMessage e)))]))))))
+
+(defn -main [verb jobs-file & _]
+  (case verb
+    "eval" (eval-command (read-string (slurp jobs-file))))
+  (flush)
+  (shutdown-agents))

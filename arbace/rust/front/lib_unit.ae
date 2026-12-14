@@ -1,0 +1,844 @@
+;; RUST-90 S5, C6 (doc/rust/FRONTEND-SURVEY.md, "C6: the library lowered by Arbace, the plan (write-ahead)" and "As built: C6's
+;; first slice"): the library's non-generic items a program links, lowered by Arbace and compared item by item with std's IR.
+;; The v0 grammar decoded here is rustc 1.99.1's compiler/rustc_symbol_mangling/src/v0.rs (rustc is dual-licensed MIT OR
+;; Apache-2.0, LICENSE.md, "Rust (rustc 1.99.1)").
+
+(ns arbace.rust.front.lib-unit
+  "C6's census and its first slice's judge. std's IR (bin/rsi std-build's 110 units at test/rust/runtime/ir.sha256, Cargo's,
+  rustc's and clang's: what a case links today) is read as text: each unit's defines and globals with the symbols they name,
+  a private or internal one the unit's own. From the programs' own IR (each one's undefined symbols: its declares and the
+  globals it names) the closure through std's units is what the program's run takes from std's IR. Each reached define is
+  classed by its v0 symbol: an item (no instantiating crate: a non-generic item its crate emits once), a copy (an instantiating
+  crate and no generic arguments in its path or impl: a non-generic #[inline] item copied into the crate that uses it), an
+  instance (generic arguments: a generic def's instance made in that crate), or no_mangle. Read with the Clojure reader.
+
+    census STD-IR NAME=PROG.ll[,MORE.ll] ...   the closure of each program and of all of them, by crate and kind (items,
+                                               copies, instances, no_mangle; defines, distinct definitions, IR lines)
+    keys STD-IR CRATE OUT NAME=PROG.ll ...      the export keys (alloc-check's body-key: the def path less the crate, `-` for
+                                               `::`) of CRATE's items in the programs' closure, a line each; OUT.syms the
+                                               symbols beside their keys
+    compare STD-IR CRATE UNIT-FORMS             the native LLVM defines of UNIT-FORMS (build-run's lib-unit: each exported
+                                               item at its identity, codegen's) against CRATE's defines in std's IR of the
+                                               same symbol, after RF3's normalizer (arbace.rust.back.check), item by item;
+                                               a crossed control (one item's forms against another's IR) must differ
+    own-std STD LIST OUT                        queue 596 (C6 L5): each case's closure through the std tree STD (STD/ir, and
+                                               STD/own.tsv for an own copy); OUT: ID, own|rustc, why (own: no define rustc's)"
+  (:require [arbace.repr.llvm :as llvm]
+            [arbace.rust.back.check :as chk]
+            [arbace.rust.back.codegen :as cg]
+            [arbace.rust.back.inline :as inl]
+            [arbace.string :as str])
+  (:import [java.io File BufferedReader FileReader]))
+
+;; ---------------------------------------------------------------------------------------------
+;; v0 symbols (v0.rs; the grammar of rustc's symbol-mangling documentation): the def path of a symbol, its generic arguments
+;; and its instantiating crate. Types and constants are skipped, never printed.
+
+(def ^:private b62 "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+
+(defn- pk [{:keys [^String s i]}] (when (< (long @i) (count s)) (.charAt s (int @i))))
+(defn- nx [{:keys [i] :as p}] (let [c (pk p)] (when (nil? c) (throw (ex-info "v0: the symbol ends early" {}))) (vswap! i inc) c))
+(defn- eat [p c] (when (= c (pk p)) (nx p) true))
+
+(defn- base62-num
+  "<base-62-number>: `_` is 0, else the digits then `_`, the value plus one"
+  [p]
+  (if (eat p \_)
+    0
+    (loop [x 0]
+      (let [c (nx p)]
+        (if (= c \_) (inc' x) (recur (+' (*' x 62) (.indexOf ^String b62 (str c)))))))))
+
+(defn- disamb "[<disambiguator>]: `s` and a base-62 number, plus one; absent 0" [p] (if (eat p \s) (inc' (base62-num p)) 0))
+
+(defn- ident
+  "<undisambiguated-identifier>: [u] <decimal> [_] <bytes> (the `_` before bytes that begin with a digit or `_`)"
+  [p]
+  (eat p \u)
+  (let [n (loop [x 0] (let [c (pk p)] (if (and c (Character/isDigit ^char c)) (do (nx p) (recur (+ (* 10 x) (- (int c) 48)))) x)))
+        _ (when (pos? n) (eat p \_))
+        {:keys [^String s i]} p
+        st (long @i)]
+    (vswap! i + n)
+    (subs s st (+ st n))))
+
+(declare v0-type v0-path)
+
+(defn- v0-const [p]
+  (cond (eat p \p) nil
+        (eat p \B) (base62-num p)
+        :else (do (v0-type p) (eat p \n) (loop [] (when-not (= \_ (nx p)) (recur))))))
+
+(defn- v0-generic-arg [p]
+  (cond (eat p \L) (base62-num p)
+        (eat p \K) (v0-const p)
+        :else (v0-type p)))
+
+(def ^:private basic-types (set "abcdefhijlmnostuvxyzp"))
+
+(defn- v0-type
+  "Skips one <type>; true when it holds generic arguments or a placeholder"
+  [p]
+  (let [c (pk p)]
+    (cond
+      (contains? basic-types c) (do (nx p) (= c \p))
+      (= c \A) (do (nx p) (let [g (v0-type p)] (v0-const p) g))
+      (= c \S) (do (nx p) (v0-type p))
+      (= c \T) (do (nx p) (loop [g false] (if (eat p \E) g (recur (or (v0-type p) g)))))
+      (#{\R \Q} c) (do (nx p) (when (eat p \L) (base62-num p)) (v0-type p))
+      (#{\P \O} c) (do (nx p) (v0-type p))
+      (= c \F) (do (nx p) (when (eat p \G) (base62-num p)) (eat p \U) (when (eat p \K) (when-not (eat p \C) (ident p)))
+                   (let [g (loop [g false] (if (eat p \E) g (recur (or (v0-type p) g))))] (or (v0-type p) g)))
+      (= c \D) (do (nx p) (when (eat p \G) (base62-num p))
+                   (let [g (loop [g false]
+                             (if (eat p \E) g
+                                 (let [g2 (:generic (v0-path p))]
+                                   (loop [] (when (eat p \p) (ident p) (v0-type p) (recur)))
+                                   (recur (or g g2)))))]
+                     (when (eat p \L) (base62-num p))
+                     g))
+      (= c \B) (do (nx p) (base62-num p) true)   ; a back-reference (not followed: counted generic, conservatively)
+      :else (boolean (:generic (v0-path p))))))
+
+(defn- v0-path
+  "One <path>: {:segs [crate seg ..] :generic BOOL} (an impl's segment `{impl#N}`, a closure's `{closure#N}`, a shim's
+  `{shim}`; a back-reference followed from the position it names)"
+  [p]
+  (let [c (nx p)]
+    (case c
+      \C (do (disamb p) {:segs [(ident p)] :generic false})
+      \N (let [ns (nx p) inner (v0-path p) d (disamb p) n (ident p)]
+           ;; queue 600c: a value's or type's disambiguator (slice_index_fail's second `do_panic`, `s_`) `do_panic#1`, as
+           ;; core-check's body-key and def-path-string write it
+           (update inner :segs conj (case ns \C (str "{closure#" d "}") \S "{shim}" (if (and (pos? d) (Character/isLowerCase ^char ns)) (str n "#" d) n))))
+      \M (let [d (disamb p) inner (v0-path p) g (v0-type p)]
+           (-> inner (update :segs conj (str "{impl#" d "}")) (update :generic #(or % g))))
+      \X (let [d (disamb p) inner (v0-path p) g (v0-type p) g2 (:generic (v0-path p))]
+           (-> inner (update :segs conj (str "{impl#" d "}")) (update :generic #(or % g g2))))
+      \Y (let [g (v0-type p) tr (v0-path p)] (update tr :generic #(or % g)))
+      \I (let [inner (v0-path p)] (loop [] (when-not (eat p \E) (v0-generic-arg p) (recur))) (assoc inner :generic true))
+      \B (let [n (long (base62-num p))] (v0-path {:s (:s p) :i (volatile! (+ 2 n))}))
+      (throw (ex-info (str "v0: no path at `" c "`") {})))))
+
+(defn decode
+  "A symbol's {:crate :path :generic :inst-crate KIND}: KIND :item (a v0 symbol without an instantiating crate), :copy (one
+  with it, no generic argument in its path, impl or trait: a non-generic #[inline] item's copy), :instance (generic
+  arguments), :no-mangle (not v0); nil when the symbol does not decode"
+  [^String sym]
+  (let [sym (if (str/starts-with? sym "\"") (subs sym 1 (dec (count sym))) sym)]
+    (if-not (str/starts-with? sym "_R")
+      {:kind :no-mangle :path sym}
+      (try
+        (let [p {:s sym :i (volatile! 2)}
+              _ (when (Character/isDigit ^char (pk p)) (loop [] (when (Character/isDigit ^char (pk p)) (nx p) (recur))))   ; an encoding version
+              {:keys [segs generic]} (v0-path p)
+              inst (when (and (pk p) (not (#{\. \$} (pk p)))) (first (:segs (v0-path p))))]
+          {:crate (first segs) :path (str/join "::" segs) :generic generic :inst-crate inst
+           :kind (cond (nil? inst) :item generic :instance :else :copy)})
+        (catch Throwable _ nil)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; std's IR as text: each unit's defines and globals with the symbols they name
+
+(def ^:private name-re "(?:\"(?:[^\"\\\\]|\\\\.)*\"|[-a-zA-Z$._][-a-zA-Z$._0-9]*|[0-9]+)")
+(def ^:private ref-re (re-pattern (str "@(" name-re ")")))
+(def ^:private def-re (re-pattern (str "^define\\s+(.*?)@(" name-re ")\\(")))
+(def ^:private glb-re (re-pattern (str "^@(" name-re ")\\s*=\\s*(.*)$")))
+(def ^:private decl-re (re-pattern (str "^declare\\s+.*?@(" name-re ")\\(")))
+
+(defn- local-linkage? [^String pre] (boolean (some #{"private" "internal"} (str/split (str/trim pre) #"\s+"))))
+
+(defn- global-decl?
+  "queue 600 (slice 27a, the host's finding (a)): a global's line after `@NAME =` a declaration, its linkage external or
+  extern_weak before `global`/`constant` (`@G = external thread_local global T`), as LLVM's parser takes it, not a definition"
+  [^String rest]
+  (boolean (some #{"external" "extern_weak"} (take-while #(not (#{"global" "constant"} %)) (str/split (str/trim rest) #"\s+")))))
+
+(defn scan-unit
+  "FILE's defines and globals {name {:fn? :local? :refs #{..} :lines N}} and its declares #{name}"
+  [^String file]
+  (with-open [r (BufferedReader. (FileReader. file))]
+    (loop [defs (transient {}) decls (transient #{}) cur nil refs nil n 0]
+      (let [^String line (.readLine r)]
+        (cond
+          (nil? line) [(persistent! defs) (persistent! decls)]
+          cur (if (str/starts-with? line "}")
+                (recur (assoc! defs cur (assoc (get defs cur) :refs (persistent! refs) :lines n)) decls nil nil 0)
+                (recur defs decls cur (reduce conj! refs (map second (re-seq ref-re line))) (inc n)))
+          :else
+          (if-let [[_ pre nm] (re-find def-re line)]
+            (let [rs (reduce conj! (transient #{}) (map second (re-seq ref-re (subs line (count (re-find def-re line))))))]
+              (if (str/ends-with? (str/trimr line) "}")
+                (recur (assoc! defs nm {:fn? true :local? (local-linkage? pre) :refs (persistent! rs) :lines 0}) decls nil nil 0)
+                (recur (assoc! defs nm {:fn? true :local? (local-linkage? pre)}) decls nm rs 0)))
+            (if-let [[_ nm rest] (re-find glb-re line)]
+              (if (global-decl? rest)
+                (recur defs (conj! decls nm) nil nil 0)
+                (recur (assoc! defs nm {:fn? false :local? (local-linkage? rest) :refs (set (map second (re-seq ref-re rest))) :lines 1}) decls nil nil 0))
+              (if-let [[_ nm] (re-find decl-re line)]
+                (recur defs (conj! decls nm) nil nil 0)
+                (recur defs decls nil nil 0)))))))))
+
+(defn std-units
+  "STD-IR's units (DIR/CRATE/UNIT.ll), {[crate unit] defs}"
+  [^String dir]
+  (into (sorted-map)
+        (for [^File cd (sort-by #(.getName ^File %) (.listFiles (File. dir))) :when (.isDirectory cd)
+              ^File f (sort-by #(.getName ^File %) (.listFiles cd)) :when (str/ends-with? (.getName f) ".ll")]
+          [[(.getName cd) (.getName f)] (first (scan-unit (.getPath f)))])))
+
+(def linked-panic-runtime
+  "queue 600 (Decision 600-11 (b)): the panic runtime std's build links, by test/rust/runtime/std.edn's features (bootstrap's
+  default `panic-unwind`: panic_unwind; else panic_abort). Both define `__rustc::__rust_start_panic` and
+  `__rust_panic_cleanup`; the IR holds both crates' units"
+  (delay (let [f (File. "test/rust/runtime/std.edn")
+               fs (when (.exists f) (str (:features (read-string (slurp f)))))]
+           (if (or (nil? fs) (str/includes? fs "panic-unwind")) "panic_unwind" "panic_abort"))))
+
+(defn- global-index
+  "Each non-local symbol's defining unit, the first in order; a symbol the other panic runtime also defines is the linked
+  runtime's (queue 600, Decision 600-11 (b): panic_abort sorted first, and the closures took its __rust_start_panic where std
+  links panic_unwind's)"
+  [units]
+  (let [other (if (= "panic_unwind" @linked-panic-runtime) "panic_abort" "panic_unwind")
+        units (sort-by (fn [[[c _] _]] (if (= c other) 1 0)) units)]
+    (persistent! (reduce (fn [m [u defs]] (reduce (fn [m [nm d]] (if (or (:local? d) (contains? m nm)) m (assoc! m nm u))) m defs))
+                         (transient {}) units))))
+
+(defn program-roots
+  "The symbols the program's IR FILES name but do not define (their declares and the globals they name)"
+  [files]
+  (let [parsed (map scan-unit files)
+        defined (set (mapcat (comp keys first) parsed))]
+    (set (remove defined (concat (mapcat second parsed) (mapcat #(mapcat :refs (vals (first %))) parsed))))))
+
+(defn closure
+  "The defines and globals of UNITS (std-units) reached from ROOTS: {:reached #{[unit name]} :unresolved #{name}}"
+  [units gidx roots]
+  (let [resolve (fn [u nm] (cond (and u (contains? (get units u) nm)) [u nm] (contains? gidx nm) [(get gidx nm) nm]))]
+    (loop [todo (vec (keep #(resolve nil %) roots)) seen (transient #{}) unres (set (remove #(resolve nil %) roots))]
+      (if (empty? todo)
+        {:reached (persistent! seen) :unresolved unres}
+        (let [[u nm :as x] (peek todo) todo (pop todo)]
+          (if (contains? seen x)
+            (recur todo seen unres)
+            (let [rs (:refs (get-in units [u nm]))
+                  ys (map #(vector % (resolve u %)) rs)]
+              (recur (into todo (keep #(when-let [y (second %)] (when-not (contains? seen y) y)) ys))
+                     (conj! seen x)
+                     (into unres (keep #(when-not (second %) (first %)) ys))))))))))
+
+(defn- parse-specs [specs]
+  (for [s specs :let [[nm fs] (str/split s #"=" 2)]] [nm (str/split fs #",")]))
+
+(defn- fn-rows
+  "The reached defines as rows {:crate :unit :name :lines :kind :path}"
+  [units reached]
+  (for [[u nm] reached :let [d (get-in units [u nm])] :when (:fn? d)
+        :let [dec (decode nm)]]
+    {:crate (first u) :unit (second u) :name nm :lines (:lines d) :kind (or (:kind dec) :undecoded) :path (:path dec)}))
+
+(def ^:private rustc-internal-defs
+  "queue 600 (slice 16): std's #[rustc_std_internal_symbol] functions (and #[panic_handler]'s rust_begin_unwind), whose symbols
+  v0 mangles under the crate `__rustc` (`__rustc::__rdl_alloc`), by their definitions in std's sources: library/std/src/alloc.rs'
+  __default_lib_allocator, panicking.rs' panic_handler (#[panic_handler]) and rust_panic, rt.rs' __rust_abort"
+  {"__rustc::__rdl_alloc" "std::alloc::__default_lib_allocator::__rdl_alloc"
+   "__rustc::__rdl_alloc_zeroed" "std::alloc::__default_lib_allocator::__rdl_alloc_zeroed"
+   "__rustc::__rdl_dealloc" "std::alloc::__default_lib_allocator::__rdl_dealloc"
+   "__rustc::__rdl_realloc" "std::alloc::__default_lib_allocator::__rdl_realloc"
+   "__rustc::rust_begin_unwind" "std::panicking::panic_handler"
+   "__rustc::rust_panic" "std::panicking::rust_panic"
+   "__rustc::__rust_abort" "std::rt::__rust_abort"
+   ;; (Decision 600-11 (b): std's two handlers panic_unwind calls, panicking.rs')
+   "__rustc::__rust_drop_panic" "std::panicking::__rust_drop_panic"
+   "__rustc::__rust_foreign_exception" "std::panicking::__rust_foreign_exception"
+   ;; (queue 600, slice 23: panic_abort's two, its crate's own items; Decision 600-11 (b): the linked runtime's, panic_unwind's
+   ;; under std's panic-unwind, as global-index resolves them)
+   "__rustc::__rust_start_panic" (str @linked-panic-runtime "::__rust_start_panic")
+   "__rustc::__rust_panic_cleanup" (str @linked-panic-runtime "::__rust_panic_cleanup")
+   ;; (queue 600g, slice 21g: #[alloc_error_handler]'s generated function, in its `const _`, expand's alloc-error-handler-items)
+   "__rustc::__rust_alloc_error_handler" "std::alloc::_::__rust_alloc_error_handler"
+   ;; (queue 600e, slice 31e: a weak lang item's function, its symbol the lang item's link name, not v0 (mono's weak-lang): std's
+   ;; `#[lang = "eh_personality"] unsafe extern "C" fn rust_eh_personality`, sys/personality/gcc.rs' branch for x86_64 Linux)
+   "rust_eh_personality" "std::sys::personality::gcc::rust_eh_personality"})
+
+(defn- def-of "A row's definition: its def path, a closure's its parent's" [{:keys [path]}]
+  (when path (let [d (str/replace path #"(::\{closure#\d+\})+$" "")] (get rustc-internal-defs d d))))
+
+(defn census-lines [rows]
+  (let [by (group-by :crate rows)
+        cnt (fn [rs k] (count (filter #(= k (:kind %)) rs)))]
+    (concat
+     [(format "  %-22s %7s %7s %7s %8s %8s %9s %9s" "crate" "defines" "items" "copies" "instances" "no_mangle" "item defs" "IR lines")]
+     (for [[c rs] (sort-by (comp - count val) by)]
+       (format "  %-22s %7d %7d %7d %8d %8d %9d %9d" c (count rs) (cnt rs :item) (cnt rs :copy) (cnt rs :instance) (cnt rs :no-mangle)
+               (count (distinct (keep #(when (= :item (:kind %)) (def-of %)) rs))) (reduce + (map :lines rs))))
+     [(format "  %-22s %7d %7d %7d %8d %8d %9d %9d" "total" (count rows) (cnt rows :item) (cnt rows :copy) (cnt rows :instance)
+              (cnt rows :no-mangle) (count (distinct (keep #(when (= :item (:kind %)) (def-of %)) rows))) (reduce + (map :lines rows)))])))
+
+(defn census [std-dir specs]
+  (let [t0 (System/nanoTime)
+        units (std-units std-dir)
+        gidx (global-index units)
+        progs (for [[nm fs] (parse-specs specs)]
+                (let [{:keys [reached unresolved]} (closure units gidx (program-roots fs))]
+                  [nm reached unresolved]))
+        all (reduce into #{} (map second progs))]
+    (println (format "lib-unit census: std's IR %d units, %d defines (%d s)" (count units)
+                     (reduce + (map (fn [[_ d]] (count (filter :fn? (vals d)))) units)) (quot (- (System/nanoTime) t0) 1000000000)))
+    (doseq [[nm reached unres] progs :let [rows (fn-rows units reached)]]
+      (println (format "lib-unit census: %s: %d defines, %d globals reached; %d symbols outside std's IR (libc, the unwinder, LLVM's intrinsics, the shim)"
+                       nm (count rows) (- (count reached) (count rows)) (count unres)))
+      (doseq [l (census-lines rows)] (println l)))
+    (let [rows (fn-rows units all)
+          ;; the definitions the native front end builds (an instance's or copy's body is its definition's at arguments), by
+          ;; the definition's own crate, not the crate whose unit holds the instance
+          defs (group-by #(first (str/split (str (def-of %)) #"::")) (filter :path (remove #(and (= :no-mangle (:kind %)) (not (contains? rustc-internal-defs (:path %)))) rows)))]
+      (println (format "lib-unit census: the %d programs' union: %d defines, %d globals" (count progs) (count rows) (- (count all) (count rows))))
+      (doseq [l (census-lines rows)] (println l))
+      (println "lib-unit census: the union's definitions by their own crate (items; the generic and #[inline] definitions of the copies and instances)")
+      (doseq [[c rs] (sort-by (comp - count val) defs)]
+        (println (format "  %-22s %7d items, %7d other definitions (%d defines)" c
+                         (count (distinct (keep #(when (= :item (:kind %)) (def-of %)) rs)))
+                         (count (distinct (keep #(when (not= :item (:kind %)) (def-of %)) rs))) (count rs))))
+      ;; LIB_UNIT_TSV=FILE: the union's defines, a line each (crate, unit, kind, definition, IR lines, symbol)
+      (when-let [f (System/getenv "LIB_UNIT_TSV")]
+        (spit f (str/join "" (for [r (sort-by (juxt :crate :name) rows)]
+                               (str (:crate r) "\t" (:unit r) "\t" (name (:kind r)) "\t" (def-of r) "\t" (:lines r) "\t" (:name r) "\n")))))
+      rows)))
+
+(defn body-key "alloc-check's key of a def path (its crate's segment dropped, `-` for `::`)" [^String path]
+  (str/join "-" (rest (str/split path #"::"))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The compare: our defines (codegen's forms of the exported items) against std's IR, after RF3's normalizer
+
+(defn- unit-fragment
+  "The text of FILE's defines of the symbols WANTED, the globals they name (transitively) and the unit's types: a module
+  repr/llvm reads in place of the whole unit (std's 19 MB of IR), nil when the unit defines none of them"
+  [^String file wanted]
+  (let [lines (vec (str/split-lines (slurp file)))
+        n (count lines)
+        ;; each top-level define's and global's line range, by name
+        spans (loop [i 0 acc (transient {})]
+                (if (>= i n) (persistent! acc)
+                    (let [^String l (nth lines i)]
+                      (if-let [[_ _ nm] (re-find def-re l)]
+                        (let [j (loop [j i] (if (or (>= j n) (str/starts-with? (nth lines j) "}")) j (recur (inc j))))]
+                          (recur (inc j) (assoc! acc nm [i j])))
+                        (if-let [[_ nm] (re-find glb-re l)] (recur (inc i) (assoc! acc nm [i i])) (recur (inc i) acc))))))
+        hit (filter #(contains? spans %) wanted)]
+    (when (seq hit)
+      (let [take-names (loop [todo (vec hit) seen #{}]
+                         (if-let [nm (peek todo)]
+                           (if (contains? seen nm) (recur (pop todo) seen)
+                               (let [[a b] (get spans nm)
+                                     rs (mapcat #(map second (re-seq ref-re (nth lines %))) (range a (inc b)))
+                                     ;; a global's references (a constant naming another); a define's only through its globals
+                                     more (filter #(and (contains? spans %) (= (first (get spans %)) (second (get spans %)))) rs)]
+                                 (recur (into (pop todo) more) (conj seen nm))))
+                           seen))
+            types (filter #(re-find #"^%[^ ]+ = type " %) lines)]
+        (str (str/join "\n" types) "\n"
+             (str/join "\n" (for [nm (sort-by #(first (get spans %)) take-names) :let [[a b] (get spans nm)]]
+                               (str/join "\n" (subvec lines a (inc b)))))
+             "\n")))))
+
+(defn- anon-constant?
+  "queue 590, 591 (590-1 (a)): a global the normalizer takes by its content: an anonymous constant (`private unnamed_addr
+  constant`, codegen's interned allocations); a static, mutable or not, and every other global by its name (two statics of
+  one content are two places: thread::current::id::ID is not alloc::HOOK)"
+  [f]
+  (and (= 'llvm/global (first f))
+       (some #(= [:constant true] %) (partition 2 1 f))
+       (some #(= [:linkage :private] %) (partition 2 1 f))))
+
+(defn- ir-forms
+  "CRATE's defines in STD-DIR of the symbols WANTED, read by repr/llvm from each unit's fragment (unit-fragment): {symbol
+  [define-form unit-global-map]}"
+  [std-dir crate wanted]
+  (let [ws (set (map str wanted)) tmp (File/createTempFile "lib-unit" ".ll")]
+    (try
+      (into {} (for [^File f (sort-by #(.getName ^File %) (.listFiles (File. (str std-dir "/" crate)))) :when (str/ends-with? (.getName f) ".ll")
+                     :let [t (unit-fragment (.getPath f) ws)] :when t
+                     :let [_ (spit tmp t) forms (llvm/read-ll (.getPath tmp)) gm (chk/global-map (filter anon-constant? forms))]
+                     x forms :when (= 'llvm/define (first x))]
+                 [(name (second x)) [x gm]]))
+      (finally (.delete tmp)))))
+
+(defn entry-unlabeled
+  "A define form F with its entry block's label taken away: std's IR is printed from bitcode without value names (rustc's
+  fewer names), so its entry block is implicit and unlabeled, where codegen names it `start` as rustc's own text does (no
+  branch can name an entry block)"
+  [f]
+  (let [v (vec f) i (.indexOf ^java.util.List v :body)
+        bs (when (pos? i) (nth v (inc i)))]
+    (if (and (seq bs) (seq? (first bs)))
+      (apply list (assoc v (inc i) (assoc (vec bs) 0 (apply list (ffirst bs) nil (drop 2 (first bs))))))
+      f)))
+
+(defn- fp-value
+  "A floating constant's text (LLVM's decimal `1.000000e+16` or its double's bits `0x4341C37940000000`) as the double, or nil"
+  [^String t]
+  (try (cond (re-matches #"0x[0-9A-Fa-f]{16}" t) (Double/longBitsToDouble (.longValue (BigInteger. (subs t 2) 16)))
+             ;; LLVM 23's own-width bits: f0x and 8 digits a float's, 16 a double's
+             (re-matches #"f0x[0-9A-Fa-f]{8}" t) (double (Float/intBitsToFloat (.intValue (BigInteger. (subs t 3) 16))))
+             (re-matches #"f0x[0-9A-Fa-f]{16}" t) (Double/longBitsToDouble (.longValue (BigInteger. (subs t 3) 16)))
+             :else (Double/parseDouble t))
+       (catch Throwable _ nil)))
+
+(defn canon-fp
+  "Normal forms with each `(fp TEXT)` by its value: codegen writes a float's constant as its double's bits where std's IR writes
+  LLVM's decimal (`fcmp oge float %x, 1.000000e+16`), one constant"
+  [x]
+  (cond (and (seq? x) (= 'fp (first x)) (string? (second x)))
+        (if-let [v (fp-value (second x))] (list 'fp (str v)) x)
+        (seq? x) (apply list (map canon-fp x))
+        (vector? x) (mapv canon-fp x)
+        :else x))
+
+(defn fold-const-loads
+  "Decision 600-8 (queue 600c, slice 34c): the define form F with each load of a constant global of CG ({SYMBOL [TYPE VALUE]},
+  inline's const-globals of our module) of the global's own type replaced by its initializer, as rustc_codegen_llvm's
+  load_operand does when the global is defined, with its initializer, in the function's own codegen unit (builder.rs'
+  const_llval: exp_u128's `DECIMAL_PAIRS[..]` in core's cgu.07); [form folded-symbols], the load instructions dropped"
+  [f cg]
+  (let [m (volatile! {})]
+    (letfn [(scan [x] (cond (and (seq? x) (= '= (first x)) (symbol? (second x)) (seq? (nth x 2 nil)) (= 'load (first (nth x 2))))
+                            (let [o (nth x 2) [_ ty [pty p]] (remove keyword? o)]
+                              (when (and (= 'ptr pty) (symbol? p) (not (some #{:volatile} o)))
+                                (when-let [[gty v] (get cg p)] (when (= gty ty) (vswap! m assoc (second x) [v p])))))
+                            (or (seq? x) (vector? x)) (doseq [y x] (scan y))))
+            (rw [x] (cond (and (seq? x) (= '= (first x)) (contains? @m (second x))) ::drop
+                          (and (symbol? x) (contains? @m x)) (first (get @m x))
+                          (seq? x) (apply list (remove #(= ::drop %) (map rw x)))
+                          (vector? x) (vec (remove #(= ::drop %) (map rw x)))
+                          :else x))]
+      (scan f)
+      (if (empty? @m) [f nil] [(rw f) (set (map second (vals @m)))]))))
+
+(def ^:dynamic *fold-globals*
+  "Decision 600-8: our module's constant globals ({SYMBOL [TYPE VALUE]}) judge may fold loads of (fold-const-loads), nil: none"
+  nil)
+
+(defn judge
+  "Each of OURS ([[def symbol define-form-or-nil why]]) against THEIRS ({symbol [form gm]}) with OUR-GM (our module's
+  global-map): [[def symbol kind why]], kind :equal, :differs, :refused (no form of ours), :no-symbol (std's IR defines no
+  function of our symbol); Decision 600-8: :equal-fold, equal once our loads of a constant global of *fold-globals* are its
+  initializer (rustc's load_operand in the global's own unit), the initializer's bytes compared as the rest by normalize"
+  [ours our-gm theirs]
+  (vec (for [[d sym f why] ours]
+         (cond
+           (nil? f) [d sym :refused why]
+           (nil? (get theirs sym)) [d sym :no-symbol "std's IR defines no function of this symbol"]
+           :else (let [[tf tgm] (get theirs sym)
+                       o (canon-fp (chk/normalize (entry-unlabeled f) our-gm)) t (canon-fp (chk/normalize tf tgm))]
+                   (cond (= o t) [d sym :equal nil]
+                         (and *fold-globals* (let [[ff gs] (fold-const-loads f *fold-globals*)]
+                                               (and gs (= (canon-fp (chk/normalize (entry-unlabeled ff) our-gm)) t))))
+                         [d sym :equal-fold (str "equal by fold of " (str/join ", " (map name (second (fold-const-loads f *fold-globals*)))))]
+                         :else [d sym :differs (chk/diff-text o t)]))))))
+
+(defn fold-control
+  "Decision 600-8's negative control: the first :equal-fold row's define folded with its globals' initializers replaced by
+  another constant global's (of the same type) or by `null`: must differ; [symbol :differs|:passed] or nil without such a row"
+  [rows ours our-gm theirs]
+  (when-let [[_ sym] (first (filter #(= :equal-fold (nth % 2)) rows))]
+    (let [f (some (fn [[_ s f]] (when (= s sym) f)) ours)
+          [_ gs] (fold-const-loads f *fold-globals*)
+          other (fn [g] (let [[ty v] (get *fold-globals* g)]
+                          (or (some (fn [[g2 [ty2 v2]]] (when (and (not= g2 g) (= ty2 ty) (not= v2 v)) v2)) *fold-globals*) 'null)))
+          cg (reduce (fn [m g] (update m g (fn [[ty _]] [ty (other g)]))) *fold-globals* gs)
+          [ff] (fold-const-loads f cg)
+          [tf tgm] (get theirs sym)]
+      [sym (if (= (canon-fp (chk/normalize (entry-unlabeled ff) our-gm)) (canon-fp (chk/normalize tf tgm))) :passed :differs)])))
+
+(defn control
+  "The crossed control: the first two items ours has forms of whose IR differs from each other, the first's forms against the
+  second's IR: :differs as it must, else :passed (the judge cannot tell two items apart); nil without two such items"
+  [ours our-gm theirs]
+  (let [cands (for [[_ sym f] ours :when (and f (get theirs sym))] [sym f])
+        norm-t (fn [sym] (let [[tf tgm] (get theirs sym)] (chk/normalize tf tgm)))]
+    (when-let [[[s1 f1] [s2 _]] (seq (take 2 (filter (fn [[s]] true) (let [[a & more] cands]
+                                                                         (when a (cons a (filter #(not= (norm-t (first %)) (norm-t (first a))) more)))))))]
+      (when s2 [s1 s2 (if (= (chk/normalize (entry-unlabeled f1) our-gm) (norm-t s2)) :passed :differs)]))))
+
+(defn callees-first
+  "C6-4: the `#[inline(always)]` callees' defines in the order LLVM's AlwaysInliner meets them in rustc's module: rustc predefines a
+  codegen unit's items in items_in_deterministic_order (rustc 1.99.1's compiler/rustc_middle/src/mono.rs: by symbol name, the
+  definition's span only with -Z codegen-source-order; rust-c6c read it there), so with SYMBOL-ORDER? by their symbols; without,
+  each callee before the callees that call it (a post-order over their calls, the discovery order between unrelated ones: the
+  stand-in rust-c6b took for the spans, which made NonNull::as_ptr and cast_const inlined into as_ref first, then as_ref into
+  Location::file, as the symbols' order does too)"
+  [defs always & [symbol-order?]]
+  (let [by (into {} (map (juxt second identity) defs))
+        out (volatile! []) seen (volatile! #{})]
+    (letfn [(visit [sym]
+              (when-not (@seen sym)
+                (vswap! seen conj sym)
+                (doseq [c (sort-by str (filter #(and (contains? always %) (by %)) (inl/callees (by sym))))] (visit c))
+                (vswap! out conj (by sym))))]
+      (doseq [d defs] (visit (second d))))
+    ;; rust-c6c: rustc 1.99.1's items_in_deterministic_order (compiler/rustc_middle/src/mono.rs) sorts a codegen unit's items by
+    ;; their symbol names unless -Z codegen-source-order (rust-lang/rust#145358), so LLVM's AlwaysInliner meets the callees in
+    ;; their symbols' order, local or not (std's trim_right, core's memrchr_aligned and possibly_round); SYMBOL-ORDER? false: the
+    ;; order above (callees first, the definition spans' stand-in before)
+    (if symbol-order?
+      (vec (sort-by #(name (second %)) @out))
+      @out)))
+
+;; ---------------------------------------------------------------------------------------------
+;; C6 L4.1 (queue 586, 581-1 (a)): the own copy of std's IR. Each define lib-unit's compare judged equal (LIB_UNIT_OWN's files)
+;; replaces rustc's define of its symbol, printed by repr/llvm, its constants renamed to the unit's globals of the same content
+;; (the compare's global map); every other define stays rustc's. The check: each copied unit read back, every define's normal
+;; form (RF3's normalizer, the entry unlabeled) equal to rustc's unit's: the copy is rustc's IR up to names.
+
+(defn- define-span-text
+  "The define's text lines of a printed module (from its `define` line to its closing `}`)"
+  [^String text]
+  (let [ls (str/split-lines text)
+        a (first (keep-indexed (fn [i ^String l] (when (str/starts-with? l "define ") i)) ls))
+        b (first (keep-indexed (fn [i ^String l] (when (and a (> (long i) (long a)) (str/starts-with? l "}")) i)) ls))]
+    (when (and a b) (subvec (vec ls) a (inc b)))))
+
+(defn- rename-globals
+  "FORM's constant globals (OGM's, ours) by the unit's names of the same content (INV: content -> name, the unit's constants
+  alone); a global the unit names too (a static: its symbol is rustc's) keeps its name (queue 590: a static is no constant, two
+  statics of one content are two places: thread::current::id::ID is not alloc::HOOK); nil and the first missing name when one
+  has no such global in the unit"
+  [form ogm inv unit-names]
+  (let [missing (volatile! nil)
+        walk (fn walk [x]
+               (cond (and (symbol? x) (= "g" (namespace x)) (contains? unit-names x)) x
+                     (and (symbol? x) (= "g" (namespace x)) (contains? ogm x))
+                     (or (get inv (get ogm x)) (do (vreset! missing x) x))
+                     (seq? x) (apply list (map walk x))
+                     (vector? x) (mapv walk x)
+                     :else x))
+        r (walk form)]
+    (if @missing [nil @missing] [r nil])))
+
+(defn- own-in-header
+  "Rustc's define THEIRS with OURS' body and our parameters' names: its linkage, visibility, attributes, metadata and its
+  parameters' types and attributes kept (the normalizer does not compare them; the unit's other defines and the linker do)"
+  [theirs ours]
+  (let [tv (vec theirs) ov (vec ours)
+        ti (.indexOf ^java.util.List tv :body) oi (.indexOf ^java.util.List ov :body)
+        tps (nth tv 3) ops (nth ov 3)]
+    (when (and (pos? ti) (pos? oi) (= (count tps) (count ops)))
+      (apply list (-> tv
+                      (assoc 3 (mapv (fn [tp op] (conj (pop (vec tp)) (peek (vec op)))) tps ops))
+                      (assoc (inc ti) (nth ov (inc oi))))))))
+
+(defn- norm-defines
+  "Each define's normal form, a constant by its content and every other global (a static, a function) by its name (queue 590:
+  the check holds a define's statics to rustc's by identity)"
+  [forms]
+  (let [gm (chk/global-map (filter anon-constant? forms))]
+    (into {} (for [f forms :when (= 'llvm/define (first f))] [(name (second f)) (canon-fp (chk/normalize (entry-unlabeled f) gm))]))))
+
+(defn own-tree
+  "own STD-IR OUT OWN-FILE...: OUT/ir/CRATE/UNIT.ll, std's IR with the own files' equal defines spliced in, OUT/own.tsv
+  (crate, unit, symbol, own|rustc, why), OUT/check.tsv (each copied unit: defines, own, the read back's verdict)"
+  [std-dir out own-files]
+  (let [owns (for [f own-files] (read-string (slurp f)))
+        by-sym (into {} (for [o owns :let [gm (chk/global-map (filter anon-constant? (:globals o)))] [sy f] (:defines o) :when f]
+                          [sy {:form f :gm gm :crate (:crate o)}]))
+        tsv (StringBuilder.) chk (StringBuilder.)
+        stats (atom {:units 0 :spliced-units 0 :defines 0 :own 0 :fallback 0 :check-bad 0})]
+    (doseq [^File cd (sort-by #(.getName ^File %) (.listFiles (File. (str std-dir))))
+            :when (.isDirectory cd)
+            ^File f (sort-by #(.getName ^File %) (.listFiles cd)) :when (str/ends-with? (.getName f) ".ll")]
+      (let [crate (.getName cd) unit (.getName f)
+            od (File. (str out "/ir/" crate)) _ (.mkdirs od)
+            dst (str od "/" unit)
+            text (llvm/latin1 (.getPath f))
+            lines (vec (str/split-lines text))
+            n (count lines)
+            spans (loop [i 0 acc (transient [])]
+                    (if (>= i n) (persistent! acc)
+                        (let [^String l (nth lines i)]
+                          (if-let [[_ _ nm] (re-find def-re l)]
+                            (let [j (loop [j i] (if (or (>= j n) (str/starts-with? (nth lines j) "}")) j (recur (inc j))))]
+                              (recur (inc j) (conj! acc [nm i j])))
+                            (recur (inc i) acc)))))
+            ;; (queue 600, slice 23: a `__rustc::` internal symbol names one definition per crate, not per program: panic_abort's and
+            ;; panic_unwind's __rust_start_panic share it, so an own define of one goes into its own crate's units alone)
+            hits (filter (fn [[nm]] (when-let [o (get by-sym nm)]
+                                      (or (not (re-find #"^_RNvCs[0-9A-Za-z_]+_7___rustc" nm)) (= crate (:crate o)))))
+                         spans)]
+        (swap! stats update :units inc)
+        (swap! stats update :defines + (count spans))
+        (if (empty? hits)
+          (do (llvm/spit-latin1 dst text)
+              (doseq [[nm] spans] (.append tsv (str crate "\t" unit "\t" nm "\trustc\t\n"))))
+          (let [forms (llvm/read-ll (.getPath f))
+                ugm (chk/global-map (filter anon-constant? forms))
+                inv (reduce (fn [m [k c]] (if (contains? m c) m (assoc m c k))) {} (sort-by (comp str key) ugm))
+                unit-names (set (for [x forms :when (= 'llvm/global (first x)) :when (not (anon-constant? x))] (second x)))
+                statics (vec (sort-by str unit-names))
+                theirs (into {} (for [x forms :when (= 'llvm/define (first x))] [(name (second x)) x]))
+                repl (into {} (for [[nm a b] hits
+                                    :let [{:keys [form gm]} (get by-sym nm)
+                                          [r miss] (rename-globals form gm inv unit-names)
+                                          h (when r (own-in-header (get theirs nm) r))
+                                          txt (when h (define-span-text (llvm/print-ll [h])))]]
+                                [nm (if txt [:own txt] [:fallback (cond miss (str "no global of the content of " miss " in the unit")
+                                                                        (nil? h) "the parameters do not match rustc's"
+                                                                        :else "the printer gave no define")])]))
+                out-lines (loop [i 0 [[nm a b] & more :as sp] spans acc (transient [])]
+                            (cond (>= i n) (persistent! acc)
+                                  (and nm (= i a) (= :own (first (get repl nm))))
+                                  (recur (inc (long b)) more (reduce conj! acc (second (get repl nm))))
+                                  (and nm (= i a)) (recur (inc (long b)) more (reduce conj! acc (subvec lines a (inc (long b)))))
+                                  :else (recur (inc i) sp (conj! acc (nth lines i)))))
+                _ (llvm/spit-latin1 dst (str (str/join "\n" out-lines) "\n"))
+                orig (norm-defines forms)
+                back-forms (llvm/read-ll dst)
+                back (norm-defines back-forms)
+                ;; Decision 600-10 (queue 600c): a define compare judged equal by fold (34c) read back by the same rule: its loads
+                ;; of the unit's constant globals folded into their initializers, then equal to rustc's (exp_u128's DECIMAL_PAIRS,
+                ;; defined in its unit); counted apart
+                cgs (inl/const-globals (filter #(= 'llvm/global (first %)) back-forms))
+                bgm (chk/global-map (filter anon-constant? back-forms))
+                folded? (fn [nm] (when-let [d (first (filter #(and (= 'llvm/define (first %)) (= nm (name (second %)))) back-forms))]
+                                   (let [[fd gs] (fold-const-loads d cgs)]
+                                     (and gs (= (canon-fp (chk/normalize (entry-unlabeled fd) bgm)) (get orig nm))))))
+                diff (for [[nm o] orig :when (not= o (get back nm))] nm)
+                fold-n (count (filter folded? diff))
+                bad (sort (remove folded? diff))
+                own-n (count (filter #(= :own (first %)) (vals repl)))]
+            ;; the crossed control (once, the first unit with two own defines of one arity whose rustc forms differ): one's own body
+            ;; under the other's header must not be rustc's up to names
+            (when-not (:control @stats)
+              (let [cands (for [[nm] hits :let [{:keys [form gm]} (get by-sym nm) [r] (rename-globals form gm inv unit-names)] :when r] [nm r])
+                    pair (first (for [[x rx] cands [y ry] cands
+                                      :when (and (not= x y) (= (count (nth (vec rx) 3)) (count (nth (vec ry) 3))) (not= (get orig x) (get orig y)))]
+                                  [x y ry]))]
+                (when-let [[x y ry] pair]
+                  (let [h (own-in-header (get theirs x) ry)
+                        c (when h (get (norm-defines (concat (remove #(= 'llvm/define (first %)) forms) [h])) x))]
+                    (swap! stats assoc :control [x y (if (= c (get orig x)) :passed :differs)])))))
+            ;; queue 590: the statics' control (once, the first own define naming a static of its unit): that static swapped for
+            ;; another of the unit must not be rustc's up to names
+            (when-not (:static-control @stats)
+              (when-let [[x r st other] (first (for [[nm] hits
+                                                     :let [{:keys [form gm]} (get by-sym nm) [r] (rename-globals form gm inv unit-names)]
+                                                     :when r
+                                                     st (distinct (filter #(contains? unit-names %) (tree-seq coll? seq r)))
+                                                     other (remove #(= st %) statics)]
+                                                 [nm r st other]))]
+                (let [sw (letfn [(sub [y] (cond (= y st) other (seq? y) (apply list (map sub y)) (vector? y) (mapv sub y) :else y))] (sub r))
+                      h (own-in-header (get theirs x) sw)
+                      c (when h (get (norm-defines (concat (remove #(= 'llvm/define (first %)) forms) [h])) x))]
+                  (swap! stats assoc :static-control [x st other (if (= c (get orig x)) :passed :differs)]))))
+            (swap! stats update :spliced-units inc)
+            (swap! stats update :own + own-n)
+            (swap! stats update :fallback + (- (count repl) own-n))
+            (swap! stats update :check-bad + (count bad))
+            (swap! stats update :check-fold (fnil + 0) fold-n)
+            (.append chk (str crate "\t" unit "\t" (count spans) "\t" own-n "\t" (if (empty? bad) "equal" (str "differs " (str/join "," (take 5 bad)))) "\n"))
+            (doseq [[nm] spans]
+              (let [[k why] (get repl nm)]
+                (.append tsv (str crate "\t" unit "\t" nm "\t" (if (= k :own) "own" "rustc") "\t" (if (= k :fallback) why "") "\n"))))))))
+    (spit (str out "/own.tsv") (str tsv))
+    (spit (str out "/check.tsv") (str chk))
+    (let [s @stats]
+      (println (format "lib-unit own: %d units (%d with own defines), %d defines, %d own, %d left rustc's by the splice; check: %s"
+                       (:units s) (:spliced-units s) (:defines s) (:own s) (:fallback s)
+                       (str (if (zero? (:check-bad s)) "every define of the copy equal to rustc's up to names" (str (:check-bad s) " defines differ"))
+                            (when (pos? (long (or (:check-fold s) 0))) (str " (equal by fold " (:check-fold s) ")")))))
+      (if-let [[x y k] (:control s)]
+        (println (str "lib-unit own control (" y "'s own body under " x "'s header): " (if (= k :differs) "differs, as it must" "PASSED (a bug)")))
+        (println "lib-unit own control: no two own defines to cross"))
+      (if-let [[x st other k] (:static-control s)]
+        (println (str "lib-unit own statics control (" x " with " st " swapped for " other "): " (if (= k :differs) "differs, as it must" "PASSED (a bug)")))
+        (println "lib-unit own statics control: no own define names a static"))
+      (System/exit (if (and (zero? (:check-bad s)) (= :differs (nth (:control s) 2 nil)) (= :differs (nth (:static-control s) 3 nil))) 0 1)))))
+
+(defn own-std
+  "queue 596 (C6 L5): each case's C6, its closure through the std tree STD (bin/rsi check's std: an own copy, `own`'s tree, STD/ir
+  and STD/own.tsv; std's pinned IR, STD/ir without own.tsv, every define rustc's). LIST: ID<TAB>DIR a line, DIR's x.ll and shim.ll
+  the case's IR (their undefined symbols the roots, as census takes them). OUT: ID<TAB>own|rustc<TAB>why a line; own when the
+  closure takes no define of std's IR (doc/rust/FRONTEND-SURVEY.md, \"The plan (C6-L1 to C6-L5)\": L4's rule)."
+  [std list out]
+  (let [t0 (System/nanoTime)
+        units (std-units (str std "/ir"))
+        gidx (global-index units)
+        ownf (File. (str std "/own.tsv"))
+        owned (if (.exists ownf)
+                (with-open [r (BufferedReader. (FileReader. ownf))]
+                  (persistent! (reduce (fn [s ^String l] (let [[c u nm k] (str/split l #"\t" -1)] (if (= "own" k) (conj! s [[c u] nm]) s)))
+                                       (transient #{}) (line-seq r))))
+                #{})
+        tree (if (.exists ownf) "the own tree's" "std's pinned IR's")
+        rows (for [^String l (str/split-lines (slurp list)) :when (seq l)
+                   :let [[id dir] (str/split l #"\t" 2)
+                         fs (filter #(.exists (File. ^String %)) [(str dir "/x.ll") (str dir "/shim.ll")])]]
+               (if-not (.exists (File. (str dir "/x.ll")))
+                 [id "rustc" "no IR (the case's closure not taken)"]
+                 (let [{:keys [reached]} (closure units gidx (program-roots fs))
+                       fns (filter (fn [[u nm]] (:fn? (get-in units [u nm]))) reached)
+                       rust (remove owned fns)
+                       by (sort-by (comp - val) (frequencies (map ffirst rust)))]
+                   (if (empty? rust)
+                     [id "own" (str (count fns) " defines of " tree " closure, none rustc's")]
+                     [id "rustc" (str (count rust) " of " (count fns) " defines rustc's (" tree "; "
+                                      (str/join ", " (for [[c n] (take 6 by)] (str c " " n))) (when (> (count by) 6) ", ...") ")")]))))]
+    (spit out (str/join "" (for [r rows] (str (str/join "\t" r) "\n"))))
+    (println (format "lib-unit own-std: %d cases, %d with C6 own (no define of std's IR rustc's), %s (%d s)" (count rows)
+                     (count (filter #(= "own" (second %)) rows)) tree (quot (- (System/nanoTime) t0) 1000000000)))))
+
+(defn -main [cmd & args]
+  (case cmd
+    "census" (let [[std & specs] args] (census std specs))
+    "own-std" (let [[std list out] args] (own-std std list out))
+    "own" (let [[std out & owns] args] (binding [chk/*crate-in-names* (not= "0" (System/getenv "LIB_UNIT_CRATE_NAMES"))] (own-tree std out owns)))
+    "keys" (let [[std crate out & specs] args
+                 rows (census std specs)
+                 ;; queue 600 (slice 27a): and a #[no_mangle] row rustc-internal-defs maps to its definition (std's
+                 ;; rust_eh_personality, a weak lang item's function under its link name, whose key the build's definitions
+                 ;; lacked: only rust_eh_personality_impl, an item, was built, the wrapper left rustc's in every case)
+                 its (filter #(and (= crate (:crate %))
+                                   (or (= :item (:kind %)) (and (= :no-mangle (:kind %)) (contains? rustc-internal-defs (:path %)))))
+                             rows)
+                 ks (sort (distinct (map (comp body-key def-of) its)))]
+             (spit out (str (str/join "\n" ks) "\n"))
+             (spit (str out ".syms") (str/join "" (for [r (sort-by :path its)] (str (body-key (def-of r)) "\t" (:path r) "\t" (:name r) "\t" (:unit r) "\n"))))
+             (println (format "lib-unit keys: %s: %d items of the closure, %d keys, into %s" crate (count its) (count ks) out)))
+    "compare" (binding [cg/*fewer-names* true   ; C6-4: std's IR names no struct type (rustc's -Z fewer-names)
+                        ;; queue 600c (slice 37c): symbols normalized with their crate and namespaces (a static's defining crate
+                        ;; judged; LIB_UNIT_CRATE_NAMES=0: the path alone, as before)
+                        chk/*crate-in-names* (not= "0" (System/getenv "LIB_UNIT_CRATE_NAMES"))
+                        ;; queue 600g (slice 37g): a fallback intrinsic's call by its callee fact's instance symbol
+                        cg/*fallback-fact-symbol* true
+                        ;; rust-c6c: the calls numbered in codegen's order, the inliner's use lists (LIB_UNIT_CALL_SEQ=0: the layout's)
+                        cg/*call-seq* (and (not= "0" (System/getenv "LIB_UNIT_CALL_SEQ")) (not= "0" (System/getenv "LIB_UNIT_INLINE")))
+                        ;; queue 600c: std's units built without debug assertions, so without ub checks (LIB_UNIT_UB_CHECKS=1: on)
+                        cg/*ub-checks* (= "1" (System/getenv "LIB_UNIT_UB_CHECKS"))
+                        ;; queue 600c: and without overflow checks (an inherited check's Assert a goto; LIB_UNIT_OVERFLOW_CHECKS=1: on)
+                        cg/*overflow-checks* (= "1" (System/getenv "LIB_UNIT_OVERFLOW_CHECKS"))
+                        ;; (queue 581: 572's three codegen rules, *const-index-align*, *consume-fat-pair* and *repeat-ptr-loop*, ungated:
+                        ;; codegen's defaults)
+                        ]
+               (let [[std crate uf] args
+                    m (read-string (slurp uf))
+                    theirs (ir-forms std crate (concat (keep (fn [[_ b]] (:symbol b)) (:bodies m)) (keep #(nth % 2) (:l2-bodies m))))
+                    gl (cg/new-globals (:langsyms m))
+                    lt (into {} (:layouts m))
+                    inl-bodies (vec (keep #(nth % 3) (:inline-bodies m)))
+                    l2-bodies (vec (keep #(nth % 3) (:l2-bodies m)))
+                    _ (cg/set-def-symbols! gl (for [b (concat (keep second (:bodies m)) inl-bodies l2-bodies)] (assoc b :form :body)))
+                    ours (vec (for [[d b why] (:bodies m)]
+                                (if b
+                                  (try [d (:symbol b) (cg/codegen-fn (assoc b :form :body) lt gl) nil]
+                                       (catch Throwable e [d (:symbol b) nil (str "codegen: " (or (:codegen/unsupported (ex-data e)) (.getMessage e)))]))
+                                  [d nil nil why])))
+                    ;; queue 566 (L2's first slice): the items' callees' instances, codegen'd as the items are, the always-inliner over them too
+                    l2-ours (vec (for [[d args sym b why] (:l2-bodies m)]
+                                   (let [nm (str d (when (seq args) (pr-str args)))]
+                                     (if b
+                                       (try [nm sym (cg/codegen-fn (assoc b :form :body) lt gl) nil]
+                                            (catch Throwable e [nm sym nil (str "codegen: " (or (:codegen/unsupported (ex-data e)) (.getMessage e)))]))
+                                       [nm sym nil why]))))
+                    ;; C6-4: LLVM's -O0 pipeline, the always-inliner (arbace.rust.back.inline): the `#[inline(always)]` callees
+                    ;; codegen'd and inlined into the items (LIB_UNIT_INLINE=0: not); an item calling one the build lacks refused
+                    ours (if (= "0" (System/getenv "LIB_UNIT_INLINE"))
+                           ours
+                           (let [inl-defs (vec (keep #(try (cg/codegen-fn (assoc % :form :body) lt gl) (catch Throwable _ nil)) inl-bodies))
+                                 always (set (map second inl-defs))
+                                 missing (set (for [[d args sym b] (:inline-bodies m) :when (and sym (not (contains? always (symbol "g" sym))))] (symbol "g" sym)))
+                                 ;; the callees that cannot unwind (the calls' facts, :can-unwind false): an inlined call of one
+                                 ;; stays a call at an invoke's site (CallBase::doesNotThrow)
+                                 nounwind (let [acc (volatile! {})]
+                                            (letfn [(walk [x] (cond (and (seq? x) (= 'callee (first x)) (map? (second x)))
+                                                                    (let [c (second x)] (when (:symbol c) (vswap! acc assoc (:symbol c) (:can-unwind c))))
+                                                                    (or (seq? x) (vector? x)) (doseq [y x] (walk y))
+                                                                    (map? x) (doseq [y (vals x)] (walk y))))]
+                                              (doseq [b (concat (keep second (:bodies m)) inl-bodies)] (walk b)))
+                                            @acc)
+                                 ;; rust-c6c: the callees in their symbols' order (rustc 1.99.1's codegen unit order; LIB_UNIT_SYMBOL_ORDER=0:
+                                 ;; callees first, as before)
+                                 ;; (queue 600e: and the terminate block's panic_in_cleanup / panic_cannot_unwind, `#[rustc_nounwind]`
+                                 ;; lang items codegen calls with no MIR callee: Arc::<Inner>::new's inlined drop terminates in a call)
+                                 module (binding [inl/*nounwind?* (fn [sym] (or (str/starts-with? (name sym) "llvm.") (false? (get nounwind (name sym)))
+                                                                               (re-find #"panic_in_cleanup|panic_cannot_unwind" (name sym))))
+                                                  ;; queue 600c: the clone's loads of the module's constant statics folded
+                                                  inl/*const-globals* (inl/const-globals (cg/module-extras gl))]
+                                          (inl/inline-module (let [so (not= "0" (System/getenv "LIB_UNIT_SYMBOL_ORDER"))
+                                                                       fs (concat (keep #(nth % 2) ours) (keep #(nth % 2) l2-ours) (callees-first inl-defs always so))]
+                                                                   ;; the module's order, the items and the callees by symbol (the calls'
+                                                                   ;; use lists are numbered in it)
+                                                                   (if so (sort-by #(name (second %)) fs) fs))
+                                                             always))
+                                 by (into {} (map (juxt second identity) module))
+                                 through (fn [os] (vec (for [[d sym f why :as o] os]
+                                                         (cond (nil? f) o
+                                                               (some missing (inl/callees f)) [d sym nil (str "an #[inline(always)] callee not built: "
+                                                                                                            (first (filter missing (inl/callees f))))]
+                                                               :else [d sym (get by (second f) f) why]))))]
+                             ;; (queue 566: the L2 callees through the same module, kept as the result's metadata)
+                             (with-meta (through ours) {:l2-inlined (through l2-ours)})))
+                    ;; queue 591 (590-1 (a)): the statics by name, the anonymous constants by content (anon-constant?)
+                    our-gm (chk/global-map (filter anon-constant? (cg/module-extras gl)))
+                    ;; Decision 600-8 (queue 600c, slice 34c): load_operand's fold of a constant global defined in the function's own
+                    ;; unit judged equal by fold (LIB_UNIT_FOLD=0: not), counted apart, with its negative control
+                    fold-gs (when (not= "0" (System/getenv "LIB_UNIT_FOLD")) (inl/const-globals (cg/module-extras gl)))
+                    l2-rows (binding [*fold-globals* fold-gs] (judge (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs))
+                    rows (binding [*fold-globals* fold-gs] (judge ours our-gm theirs))
+                    fctl (binding [*fold-globals* fold-gs]
+                           (or (fold-control rows ours our-gm theirs)
+                               (fold-control l2-rows (or (:l2-inlined (meta ours)) l2-ours) our-gm theirs)))
+                    ;; queue 600 (slice 22): the functions codegen itself defines in the module (catch_unwind's internal
+                    ;; __rust_try, codegen_gnu_try's), no item's or callee's: judged against the unit's define of the same name, an
+                    ;; equal one the own tree's too (`lib-unit extra`)
+                    row-syms (set (keep second (concat ours l2-ours)))
+                    extra (vec (for [x (cg/module-extras gl) :when (and (seq? x) (= 'llvm/define (first x)))
+                                     :let [nm (name (second x))] :when (not (contains? row-syms nm))]
+                                 [nm nm x nil]))
+                    extra-rows (when (seq extra) (judge extra our-gm (ir-forms std crate (map second extra))))
+                    ctl (control ours our-gm theirs)]
+                ;; queue 566: LIB_UNIT_DUMP=REGEX writes each matching item's two sides, normalized as judge compares them, one
+                ;; form a line, into LIB_UNIT_DUMP_DIR (default .tmp/lib-unit-dump): DEF.ours and DEF.rustc
+                (when-let [re (some-> (System/getenv "LIB_UNIT_DUMP") re-pattern)]
+                  (let [dir (or (System/getenv "LIB_UNIT_DUMP_DIR") ".tmp/lib-unit-dump")]
+                    (.mkdirs (java.io.File. ^String dir))
+                    (doseq [[d sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours)) :when (and f (re-find re (str d))) :let [[tf tgm] (get theirs sym) nm (let [n (str/replace (str d) #"[^A-Za-z0-9_.{}#-]+" "_")]
+                                                                                                                                       ;; (queue 600: a long instance's name cut, its hash kept: a file name's limit)
+                                                                                                                                       (if (> (count n) 160) (str (subs n 0 120) "_" (Integer/toHexString (hash n))) n))]]
+                      (spit (str dir "/" nm ".ours") (str/join "\n" (map pr-str (canon-fp (chk/normalize (entry-unlabeled f) our-gm)))))
+                      (when tf (spit (str dir "/" nm ".rustc") (str/join "\n" (map pr-str (canon-fp (chk/normalize tf tgm)))))))))
+                ;; queue 586 (C6 L4.1): LIB_UNIT_OWN=FILE writes the equal defines' forms (the items' and L2's, after the inliner)
+                ;; with the module's globals, which `own` splices into the own copy of std's IR
+                (when-let [of (System/getenv "LIB_UNIT_OWN")]
+                  (let [fs (into {} (for [[_ sym f] (concat ours (or (:l2-inlined (meta ours)) l2-ours) extra) :when f] [sym f]))
+                        eq (distinct (for [[_ sym k] (concat rows l2-rows extra-rows) :when (#{:equal :equal-fold} k)] sym))]
+                    (spit of (binding [*print-meta* false]
+                               (pr-str {:crate crate :globals (vec (filter #(= 'llvm/global (first %)) (cg/module-extras gl)))
+                                        :defines (vec (for [sy eq :when (get fs sy)] [sy (get fs sy)]))})))
+                    (println (str "lib-unit own: " (count eq) " equal defines of " crate " into " of))))
+                (doseq [[d sym k why] rows]
+                  ;; a difference's text may hold a constant's bytes: control characters printed as `?`, so the log stays text
+                  (println (str "lib-unit " (name k) " " d (when sym (str " " sym))
+                                (when why (str " (" (str/replace (subs (str why) 0 (min 400 (count (str why)))) #"[\x00-\x08\x0b-\x1f\x7f]" "?") ")")))))
+                (when (seq l2-rows)
+                  (doseq [[d sym k why] l2-rows]
+                    (println (str "lib-unit l2 " (name k) " " d (when sym (str " " sym))
+                                  (when why (str " (" (str/replace (subs (str why) 0 (min 300 (count (str why)))) #"[\x00-\x08\x0b-\x1f\x7f]" "?") ")")))))
+                  (println (str "lib-unit l2 compare: " crate ": " (count l2-rows) " callees: "
+                                (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) l2-rows)) " " (name k))))
+                                (let [n (count (filter #(= :equal-fold (nth % 2)) l2-rows))] (when (pos? n) (str " (equal by fold " n ")"))))))
+                (doseq [[d _ k why] extra-rows]
+                  (println (str "lib-unit extra " (name k) " " d (when why (str " (" (subs (str why) 0 (min 300 (count (str why)))) ")")))))
+                (println (str "lib-unit compare: " crate ": " (count rows) " items: "
+                              (str/join ", " (for [k [:equal :differs :refused :no-symbol]] (str (count (filter #(= k (nth % 2)) rows)) " " (name k))))
+                              (let [n (count (filter #(= :equal-fold (nth % 2)) rows))] (when (pos? n) (str " (equal by fold " n ")")))))
+                (when fctl
+                  (println (str "lib-unit fold control (" (first fctl) " folded with another initializer): "
+                                (if (= :differs (second fctl)) "differs, as it must" "PASSED (a bug)"))))
+                (if ctl
+                  (println (str "lib-unit control (" (first ctl) "'s forms against " (second ctl) "'s IR): "
+                                (if (= :differs (nth ctl 2)) "differs, as it must" "PASSED (a bug)")))
+                  (println "lib-unit control: fewer than two items to cross"))
+                (System/exit (if (or (and ctl (= :passed (nth ctl 2))) (and fctl (= :passed (second fctl)))) 1 0)))))
+  (System/exit 0))

@@ -1,0 +1,122 @@
+;; Converted from junit-platform-engine-1.13.4-sources.jar!org/junit/platform/engine/support/hierarchical/NodeTreeWalker.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.engine.support.hierarchical)
+
+(import '(java.util HashSet Set)
+        '(java.util.function Consumer Predicate)
+        '(org.junit.platform.commons.util Preconditions)
+        '(org.junit.platform.engine TestDescriptor))
+
+(defclass NodeTreeWalker
+  (field ^:private ^:final ^LockManager lockManager)
+
+  (field ^:private ^:final ^ResourceLock globalReadLock)
+
+  (field ^:private ^:final ^ResourceLock globalReadWriteLock)
+
+  (constructor [this] (this. (LockManager.)))
+
+  (constructor [this ^LockManager lockManager]
+    (set! (.-lockManager this) lockManager)
+    (set! (.-globalReadLock this) (.getLockForResource lockManager ExclusiveResource/GLOBAL_READ))
+    (set! (.-globalReadWriteLock this)
+          (.getLockForResource lockManager ExclusiveResource/GLOBAL_READ_WRITE)))
+
+  (method walk ^NodeExecutionAdvisor [this ^TestDescriptor rootDescriptor]
+    (Preconditions/condition (.isEmpty (.getExclusiveResources this rootDescriptor))
+                             "Engine descriptor must not declare exclusive resources")
+    (let [advisor (NodeExecutionAdvisor.)]
+      (.forEach (.getChildren rootDescriptor)
+                (lambda Consumer ^void [^TestDescriptor child] (.walk this child child advisor)))
+      advisor))
+
+  (method ^:private walk ^void [this ^TestDescriptor globalLockDescriptor
+                                ^TestDescriptor testDescriptor ^NodeExecutionAdvisor advisor]
+    (when-not (identical? (.getResourceLock advisor globalLockDescriptor) globalReadWriteLock)
+      (let [^{:tag (Set ExclusiveResource)} exclusiveResources (.getExclusiveResources
+                                                                 this
+                                                                 testDescriptor)]
+        (if (.isEmpty exclusiveResources)
+            (do
+              (when (.equals globalLockDescriptor testDescriptor)
+                (.useResourceLock advisor globalLockDescriptor globalReadLock))
+              (.forEach (.getChildren testDescriptor)
+                        (lambda Consumer ^void [^TestDescriptor child]
+                          (.walk this globalLockDescriptor child advisor))))
+            (let [^{:tag (Set ExclusiveResource)} allResources (^:diamond HashSet.
+                                                                 exclusiveResources)]
+              (if (.isReadOnly this allResources)
+                  (do
+                    (.doForChildrenRecursively this
+                                               testDescriptor
+                                               (lambda Consumer ^void [^TestDescriptor child]
+                                                 (.addAll
+                                                   allResources
+                                                   (.getExclusiveResources this child))))
+                    (when-not (.isReadOnly this allResources)
+                      (.forceDescendantExecutionModeRecursively this advisor testDescriptor)))
+                  (do
+                    (.forceDescendantExecutionMode
+                      advisor
+                      testDescriptor
+                      Node$ExecutionMode/SAME_THREAD)
+                    (.doForChildrenRecursively this
+                                               testDescriptor
+                                               (lambda Consumer ^void [^TestDescriptor child]
+                                                 (.addAll
+                                                   allResources
+                                                   (.getExclusiveResources this child))
+                                                 (.forceDescendantExecutionMode
+                                                   advisor
+                                                   child
+                                                   Node$ExecutionMode/SAME_THREAD)))))
+              (if (.contains allResources ExclusiveResource/GLOBAL_READ_WRITE)
+                  (do
+                    (.forceDescendantExecutionMode
+                      advisor
+                      globalLockDescriptor
+                      Node$ExecutionMode/SAME_THREAD)
+                    (.doForChildrenRecursively this
+                                               globalLockDescriptor
+                                               (lambda Consumer ^void [^TestDescriptor child]
+                                                 (.forceDescendantExecutionMode
+                                                   advisor
+                                                   child
+                                                   Node$ExecutionMode/SAME_THREAD)
+                                                 (.removeResourceLock advisor child)))
+                    (.useResourceLock advisor globalLockDescriptor globalReadWriteLock))
+                  (do
+                    (if (.equals globalLockDescriptor testDescriptor)
+                        (.add allResources ExclusiveResource/GLOBAL_READ)
+                        (.remove allResources ExclusiveResource/GLOBAL_READ))
+                    (.useResourceLock advisor
+                                      testDescriptor
+                                      (.getLockForResources lockManager allResources)))))))))
+
+  (method ^:private forceDescendantExecutionModeRecursively ^void [this
+                                                                   ^NodeExecutionAdvisor advisor
+                                                                   ^TestDescriptor testDescriptor]
+    (.forceDescendantExecutionMode advisor testDescriptor Node$ExecutionMode/SAME_THREAD)
+    (.doForChildrenRecursively this
+                               testDescriptor
+                               (lambda Consumer ^void [^TestDescriptor child]
+                                 (.forceDescendantExecutionMode
+                                   advisor
+                                   child
+                                   Node$ExecutionMode/SAME_THREAD))))
+
+  (method ^:private isReadOnly ^boolean [this ^{:tag (Set ExclusiveResource)} exclusiveResources]
+    (.allMatch (.stream exclusiveResources)
+               (lambda Predicate ^boolean [^ExclusiveResource it]
+                 (identical? (.getLockMode it) ExclusiveResource$LockMode/READ))))
+
+  (method ^:private getExclusiveResources ^{:tag (Set ExclusiveResource)} [this
+                                                                           ^TestDescriptor testDescriptor]
+    (.getExclusiveResources (NodeUtils/asNode testDescriptor)))
+
+  (method ^:private doForChildrenRecursively ^void [this ^TestDescriptor parent
+                                                    ^{:tag (Consumer TestDescriptor)} consumer]
+    (.forEach (.getChildren parent)
+              (lambda Consumer ^void [^TestDescriptor child]
+                (.accept consumer child)
+                (.doForChildrenRecursively this child consumer)))))

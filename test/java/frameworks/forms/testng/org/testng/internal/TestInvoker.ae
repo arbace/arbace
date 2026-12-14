@@ -1,0 +1,735 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/TestInvoker.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect InvocationTargetException)
+        '(java.util Collection Collections Iterator List Map Objects Set)
+        '(java.util.concurrent.atomic AtomicInteger)
+        '(org.testng DataProviderHolder
+                     DataProviderInvocationException
+                     IClassListener
+                     IDataProviderListener
+                     IHookable
+                     IInvokedMethod
+                     IInvokedMethodListener
+                     ITestContext
+                     ITestNGMethod
+                     ITestResult
+                     Reporter
+                     SkipException
+                     SuiteRunState
+                     SuiteRunner
+                     TestNGException)
+        '(org.testng.collections Lists Maps Sets)
+        '(org.testng.internal.invokers InvokedMethodListenerMethod)
+        '(org.testng.internal.thread ThreadExecutionException ThreadUtil)
+        '(org.testng.thread IWorker)
+        '(org.testng.xml XmlSuite))
+
+(defclass TestInvoker
+  :extends BaseInvoker
+  :implements [ITestInvoker]
+
+  (field ^:private ^:final ^ConfigInvoker invoker)
+
+  (field ^:private ^:final ^DataProviderHolder holder)
+
+  (field ^:private ^:final ^{:tag (List IClassListener)} m_classListeners)
+
+  (field ^:private ^:final ^boolean m_skipFailedInvocationCounts)
+
+  (constructor ^:public [this ^ITestResultNotifier m_notifier ^ITestContext m_testContext
+                         ^SuiteRunState m_suiteState ^IConfiguration m_configuration
+                         ^{:tag (Collection IInvokedMethodListener)} m_invokedMethodListeners
+                         ^DataProviderHolder holder ^{:tag (List IClassListener)} m_classListeners
+                         ^boolean m_skipFailedInvocationCounts ^ConfigInvoker invoker]
+    (super. m_notifier m_invokedMethodListeners m_testContext m_suiteState m_configuration)
+    (set! (.-holder this) holder)
+    (set! (.-m_classListeners this) m_classListeners)
+    (set! (.-m_skipFailedInvocationCounts this) m_skipFailedInvocationCounts)
+    (set! (.-invoker this) invoker))
+
+  (method ^:public getNotifier ^ITestResultNotifier [this]
+    (.-m_notifier this))
+
+  (method ^:public invokeTestMethods ^{:tag (List ITestResult)} [this ^ITestNGMethod testMethod
+                                                                 ^ConfigurationGroupMethods groupMethods
+                                                                 instance ^ITestContext context]
+    (when (nil? (.getTestClass testMethod))
+      (throw (IllegalArgumentException.
+               (java-str "COULDN'T FIND TESTCLASS FOR " (.getRealClass testMethod)))))
+    (let [suite (.getXmlSuite (.getSuite context))]
+      (if (not (MethodHelper/isEnabled (.getMethod (.getConstructorOrMethod testMethod))
+                                       (.annotationFinder this)))
+          (Collections/emptyList)
+          (let [^{:tag (Map String String)} parameters (.findMethodParameters
+                                                         testMethod
+                                                         (.getCurrentXmlTest context))
+                okToProceed (.checkDependencies this testMethod (.getAllTestMethods context))]
+            (cond
+              (some? okToProceed)
+                (let [result (.registerSkippedTestResult
+                               this
+                               testMethod
+                               (System/currentTimeMillis)
+                               (Throwable. okToProceed))]
+                  (.addSkippedTest (.-m_notifier this) testMethod result)
+                  (let [invokedMethod (InvokedMethod.
+                                        (.getInstance result)
+                                        testMethod
+                                        (System/currentTimeMillis)
+                                        result)]
+                    (.invokeListenersForSkippedTestResult this result invokedMethod)
+                    (.incrementCurrentInvocationCount testMethod)
+                    (let [args (.build (.withParameters
+                                         (.forInstance
+                                           (.withGroupConfigMethods
+                                             (.forTestMethod
+                                               (GroupConfigMethodArguments$Builder.)
+                                               testMethod)
+                                             groupMethods)
+                                           instance)
+                                         parameters))]
+                      (.invokeAfterGroupsConfigurations (.-invoker this) args)
+                      (Collections/singletonList result))))
+              (and (> (.getInvocationCount testMethod) 1) (> (.getThreadPoolSize testMethod) 1))
+                (.invokePooledTestMethods this testMethod suite parameters groupMethods context)
+              :else
+                (let [timeOutInvocationCount (.getInvocationTimeOut testMethod)
+                      onlyOne (or (> (.getThreadPoolSize testMethod) 1)
+                                  (> timeOutInvocationCount 0))
+                      testClass (.getTestClass testMethod)
+                      beforeMethods (TestNgMethodUtils/filterBeforeTestMethods
+                                      testClass
+                                      Invoker/CAN_RUN_FROM_CLASS)
+                      afterMethods (TestNgMethodUtils/filterAfterTestMethods
+                                     testClass
+                                     Invoker/CAN_RUN_FROM_CLASS)
+                      ^:mutable ^int invocationCount (if onlyOne 1 (.getInvocationCount testMethod))
+                      arguments (.build (.usingGroupMethods
+                                          (.usingAfterMethods
+                                            (.usingBeforeMethods
+                                              (.forTestClass
+                                                (.withParameters
+                                                  (.forTestMethod
+                                                    (.usingInstance
+                                                      (TestMethodArguments$Builder.)
+                                                      instance)
+                                                    testMethod)
+                                                  parameters)
+                                                testClass)
+                                              beforeMethods)
+                                            afterMethods)
+                                          groupMethods))
+                      agent (MethodInvocationAgent. arguments this context)]
+                  (while (> (let [old-1 invocationCount]
+                              (set! invocationCount (unchecked-dec-int invocationCount))
+                              old-1)
+                            0)
+                    (set! invocationCount (.invoke agent invocationCount)))
+                  (.getResult agent)))))))
+
+  (method ^:public invokeTestMethod ^ITestResult [this ^TestMethodArguments arguments
+                                                  ^XmlSuite suite
+                                                  ^ITestInvoker$FailureContext failureContext]
+    (.setId (.getTestMethod arguments) (ThreadUtil/currentThreadInfo))
+    (.invokeMethod this arguments suite failureContext))
+
+  (method ^:public retryFailed ^ITestInvoker$FailureContext [this ^TestMethodArguments arguments
+                                                             ^{:tag (List ITestResult)} result
+                                                             ^int failureCount
+                                                             ^ITestContext testContext]
+    (let [failure (ITestInvoker$FailureContext.)]
+      (set! (.-count failure) failureCount)
+      (set! (.-representsRetriedMethod failure) true)
+      (loop []
+        (set! (.-instances failure) (Lists/newArrayList))
+        (let [^{:tag (Map String String)} allParameters (Maps/newHashMap)
+              handler (ParameterHandler. (.annotationFinder this) (.-holder this))
+              bag (.createParameters handler
+                                     (.getTestMethod arguments)
+                                     (.getParameters arguments)
+                                     allParameters
+                                     testContext)
+              errorResult (.-errorResult bag)]
+          (when (some? errorResult)
+            (let [cause (.getThrowable errorResult)
+                  m (.getMethodName (.getMethod errorResult))
+                  msg (String/format
+                        "Encountered problems when gathering parameter values for [%s]. Root cause: "
+                        (new Object/1 [m]))]
+              (throw (DataProviderInvocationException. msg cause))))
+          (let [^:mutable parameterValues (Parameters/getParametersFromIndex
+                                            (.-parameters
+                                              (cast
+                                                ParameterHolder
+                                                (Objects/requireNonNull (.-parameterHolder bag))))
+                                            (.getParametersIndex arguments))]
+            (when (identical? (.-origin (.-parameterHolder bag))
+                              ParameterHolder$ParameterOrigin/NATIVE)
+              (set! parameterValues (.getParameterValues arguments)))
+            (let [tma (.build (.withParameters
+                                (.withParameterValues
+                                  (.usingArguments (TestMethodArguments$Builder.) arguments)
+                                  parameterValues)
+                                allParameters))]
+              (.add result (.invokeMethod this tma (.getXmlSuite (.getSuite testContext)) failure)))))
+        (when-not (.isEmpty (.-instances failure)) (recur)))
+      failure))
+
+  (method ^:public runTestResultListener ^void [this ^ITestResult tr]
+    (TestListenerHelper/runTestListeners tr (.getTestListeners (.-m_notifier this))))
+
+  (method ^:private dataProviderListeners ^{:tag (Collection IDataProviderListener)} [this]
+    (let [suite (.getSuite (.-m_testContext this))
+          ^{:tag (Collection IDataProviderListener)} dpListeners (Sets/newHashSet
+                                                                   (.getListeners (.-holder this)))]
+      (when (instance? SuiteRunner suite)
+        (let [^{:tag (Collection IDataProviderListener)} listeners (.getDataProviderListeners
+                                                                     (cast SuiteRunner suite))]
+          (.addAll dpListeners listeners)))
+      dpListeners))
+
+  (method ^:private buildDataProviderHolder ^DataProviderHolder [this]
+    (let [holder (DataProviderHolder.)]
+      (.addListeners holder (.dataProviderListeners this))
+      (.addInterceptors holder (.getInterceptors (.-holder this)))
+      holder))
+
+  (method ^:private checkDependencies ^String [this ^ITestNGMethod testMethod
+                                               ^ITestNGMethod/1 allTestMethods]
+    (when-not (.isAlwaysRun testMethod)
+      (if (and (some? (.getMissingGroup testMethod)) (not (.ignoreMissingDependencies testMethod)))
+          (java-str "Method "
+                    testMethod
+                    " depends on nonexistent group \""
+                    (.getMissingGroup testMethod)
+                    "\"")
+          (let [groups (.getGroupsDependedUpon testMethod)]
+            (when (and (some? groups) (> (alength groups) 0))
+              (for-each [^String element groups]
+                (let [methods (MethodGroupsHelper/findMethodsThatBelongToGroup
+                                testMethod
+                                (.getAllTestMethods (.-m_testContext this))
+                                element)]
+                  (when (and (== (alength methods) 0) (not (.ignoreMissingDependencies testMethod)))
+                    (return (java-str "Method "
+                                      testMethod
+                                      " depends on nonexistent group \""
+                                      element
+                                      "\"")))
+                  (when (.failuresPresentInUpstreamDependency this testMethod methods)
+                    (return (java-str "Method "
+                                      testMethod
+                                      " depends on not successfully finished methods in group \""
+                                      element
+                                      "\""))))))
+            (when (TestNgMethodUtils/cannotRunMethodIndependently testMethod)
+              (let [methods (MethodHelper/findDependedUponMethods testMethod allTestMethods)]
+                (when (.failuresPresentInUpstreamDependency this testMethod methods)
+                  (return (java-str "Method "
+                                    testMethod
+                                    " depends on not successfully finished methods")))))
+            nil))))
+
+  (method ^:private runWorkers ^{:tag (List ITestResult)} [this ^ITestNGMethod testMethod
+                                                           ^{:tag (List (IWorker ITestNGMethod))} workers
+                                                           ^int threadPoolSize
+                                                           ^ConfigurationGroupMethods groupMethods
+                                                           ^XmlSuite suite
+                                                           ^{:tag (Map String String)} parameters]
+    (let [testClass (.getTestClass testMethod)
+          instances (.getInstances testClass true)]
+      (for-each [instance instances]
+        (let [arguments (.build (.forInstance (.withParameters
+                                                (.withGroupConfigMethods
+                                                  (.forTestMethod
+                                                    (GroupConfigMethodArguments$Builder.)
+                                                    testMethod)
+                                                  groupMethods)
+                                                parameters)
+                                              instance))]
+          (.invokeBeforeGroupsConfigurations invoker arguments)))
+      (let [^:mutable maxTimeOut -1]
+        (for-each [^{:tag (IWorker ITestNGMethod)} tmw workers]
+          (let [mt (.getTimeOut tmw)] (when (> mt maxTimeOut) (set! maxTimeOut mt))))
+        (ThreadUtil/execute "methods" workers threadPoolSize maxTimeOut true)
+        (let [^{:tag (List ITestResult)} result (Lists/newArrayList)]
+          (for-each [^{:tag (IWorker ITestNGMethod)} tmw workers]
+            (when (instance? TestMethodWorker tmw)
+              (.addAll result (.getTestResults (cast TestMethodWorker tmw)))))
+          (for-each [instance instances]
+            (let [arguments (.build (.forInstance
+                                      (.withParameters
+                                        (.withGroupConfigMethods
+                                          (.forTestMethod
+                                            (GroupConfigMethodArguments$Builder.)
+                                            testMethod)
+                                          groupMethods)
+                                        parameters)
+                                      instance))]
+              (.invokeAfterGroupsConfigurations invoker arguments)))
+          result))))
+
+  (method ^:private failuresPresentInUpstreamDependency ^boolean [this ^ITestNGMethod testMethod
+                                                                  ^ITestNGMethod/1 methods]
+    (for-each [^ITestNGMethod method methods]
+      (let [^{:tag (Set ITestResult)} results (.keepSameInstances
+                                                this
+                                                testMethod
+                                                (.getPassedTests (.-m_notifier this) method))
+            ^{:tag (Set ITestResult)} failedAndSkippedMethods (Sets/newHashSet)
+            ^{:tag (Set ITestResult)} skippedAttempts (.getSkippedTests (.-m_notifier this) method)]
+        (.addAll failedAndSkippedMethods (.getFailedTests (.-m_notifier this) method))
+        (.addAll failedAndSkippedMethods skippedAttempts)
+        (let [^{:tag (Set ITestResult)} failedresults (.keepSameInstances
+                                                        this
+                                                        testMethod
+                                                        failedAndSkippedMethods)
+              wasMethodRetried (and (not (.isEmpty results)) (not (.isEmpty skippedAttempts)))]
+          (when (and (not wasMethodRetried) (not (.isEmpty failedresults))) (return true))
+          (for-each [^ITestResult result results] (when-not (.isSuccess result) (return true))))))
+    false)
+
+  (method ^:private keepSameInstances ^{:tag (Set ITestResult)} [this ^ITestNGMethod method
+                                                                 ^{:tag (Set ITestResult)} results]
+    (let [^{:tag (Set ITestResult)} result (Sets/newHashSet)]
+      (for-each [^ITestResult r results]
+        (let [o (.getInstance method)
+              instance (if (some? (.getInstance r)) (.getInstance r) (.getInstance (.getMethod r)))]
+          (when (or (not (identical? (.getTestClass r) (.getTestClass method)))
+                    (identical? instance o))
+            (.add result r))))
+      result))
+
+  (method ^:private invokePooledTestMethods ^{:tag (List ITestResult)} [this
+                                                                        ^ITestNGMethod testMethod
+                                                                        ^XmlSuite suite
+                                                                        ^{:tag (Map String String)} parameters
+                                                                        ^ConfigurationGroupMethods groupMethods
+                                                                        ^ITestContext testContext]
+    (let [^{:tag (List (IWorker ITestNGMethod))} workers (Lists/newArrayList)]
+      (loop [^int i 0]
+        (when (< i (.getInvocationCount testMethod))
+          (let [clonedMethod (.clone testMethod)]
+            (.setInvocationCount clonedMethod 1)
+            (.setThreadPoolSize clonedMethod 1)
+            (let [mi (MethodInstance. clonedMethod)]
+              (.add workers
+                    (SingleTestMethodWorker. this
+                                             invoker
+                                             mi
+                                             parameters
+                                             testContext
+                                             m_classListeners))
+              (recur (unchecked-inc-int i))))))
+      (.runWorkers this
+                   testMethod
+                   workers
+                   (.getThreadPoolSize testMethod)
+                   groupMethods
+                   suite
+                   parameters)))
+
+  (method ^:private collectResults ^void [this ^ITestNGMethod testMethod ^ITestResult result]
+    (let [status (.getStatus result)]
+      (cond
+        (== ITestResult/SUCCESS status) (.addPassedTest (.-m_notifier this) testMethod result)
+        (== ITestResult/SKIP status) (.addSkippedTest (.-m_notifier this) testMethod result)
+        (== ITestResult/FAILURE status) (.addFailedTest (.-m_notifier this) testMethod result)
+        (== ITestResult/SUCCESS_PERCENTAGE_FAILURE status)
+          (.addFailedButWithinSuccessPercentageTest (.-m_notifier this) testMethod result)
+        :else (java-assert false (java-str "UNKNOWN STATUS:" status)))))
+
+  (method ^:public invokeListenersForSkippedTestResult ^void [this ^ITestResult r
+                                                              ^IInvokedMethod invokedMethod]
+    (when (.alwaysRunListeners (.-m_configuration this))
+      (.runInvokedMethodListeners this
+                                  InvokedMethodListenerMethod/BEFORE_INVOCATION
+                                  invokedMethod
+                                  r)
+      (.runInvokedMethodListeners this InvokedMethodListenerMethod/AFTER_INVOCATION invokedMethod r))
+    (.runTestResultListener this r))
+
+  (method ^:private ^:static setTestStatus ^void [^ITestResult result ^int status]
+    (when (== (.getStatus result) ITestResult/STARTED) (.setStatus result status)))
+
+  (defclass ^:private ^:static StatusHolder
+    (field ^boolean handled false)
+
+    (field ^int status))
+
+  (method ^:private handleInvocationResults ^void [this ^ITestNGMethod testMethod
+                                                   ^ITestResult testResult
+                                                   ^ITestInvoker$FailureContext failure
+                                                   ^StatusHolder holder ^boolean wasResultUnaltered]
+    (let [^{:tag (List ITestResult)} resultsToRetry (Lists/newArrayList)
+          ite (.getThrowable testResult)
+          status (TestInvoker/computeTestStatusComparingTestResultAndStatusHolder
+                   testResult
+                   holder
+                   wasResultUnaltered)
+          handled (.-handled holder)
+          retryAnalyzer (.getRetryAnalyzer testMethod testResult)
+          willRetry (and (and (and (some? retryAnalyzer) (== status ITestResult/FAILURE))
+                              (some? (.-instances failure)))
+                         (.retry retryAnalyzer testResult))]
+      (if willRetry
+          (do
+            (.add resultsToRetry testResult)
+            (let [instance (.getInstance testResult)]
+              (when-not (.contains (.-instances failure) instance)
+                (.add (.-instances failure) instance))
+              (.setStatus testResult ITestResult/SKIP)
+              (.setWasRetried testResult true)))
+          (do
+            (.setStatus testResult status)
+            (when (and (== status ITestResult/FAILURE) (not handled))
+              (let [^:mutable count (let [old-2 (.-count failure)]
+                                      (set! (.-count failure) (unchecked-inc-int (.-count failure)))
+                                      old-2)]
+                (when (.isDataDriven testMethod) (set! count 0))
+                (.handleException this ite testMethod testResult count)))))))
+
+  (method ^:private invokeMethod ^ITestResult [this ^TestMethodArguments arguments ^XmlSuite suite
+                                               ^ITestInvoker$FailureContext failureContext]
+    (let [^:mutable testResult (TestResult/newEmptyTestResult)]
+      (.setParameters testResult (.getParameterValues arguments))
+      (.setParameterIndex testResult (.getParametersIndex arguments))
+      (.setHost testResult (.getHost (.-m_testContext this)))
+      (let [cfgArgs (.build (.forInstance (.withParameters
+                                            (.withGroupConfigMethods
+                                              (.forTestMethod
+                                                (GroupConfigMethodArguments$Builder.)
+                                                (.getTestMethod arguments))
+                                              (.getGroupMethods arguments))
+                                            (.getParameters arguments))
+                                          (.getInstance arguments)))]
+        (.invokeBeforeGroupsConfigurations invoker cfgArgs)
+        (let [setupConfigMethods (TestNgMethodUtils/filterSetupConfigurationMethods
+                                   (.getTestMethod arguments)
+                                   (.getBeforeMethods arguments))]
+          (.runConfigMethods this arguments suite testResult setupConfigMethods)
+          (let [startTime (System/currentTimeMillis)
+                ^:mutable invokedMethod (InvokedMethod.
+                                          (.getInstance arguments)
+                                          (.getTestMethod arguments)
+                                          startTime
+                                          testResult)]
+            (if (and (not (.-representsRetriedMethod failureContext))
+                     (.hasConfigurationFailureFor
+                       invoker
+                       (.getTestMethod arguments)
+                       (.getGroups (.getTestMethod arguments))
+                       (.getTestClass arguments)
+                       (.getInstance arguments)))
+                (let [exception (ExceptionUtils/getExceptionDetails
+                                  (.-m_testContext this)
+                                  (.getInstance arguments))
+                      result (.registerSkippedTestResult
+                               this
+                               (.getTestMethod arguments)
+                               (System/currentTimeMillis)
+                               exception)]
+                  (.setParameters result (.getParameters testResult))
+                  (TestResult/copyAttributes testResult result)
+                  (.addSkippedTest (.-m_notifier this) (.getTestMethod arguments) result)
+                  (.incrementCurrentInvocationCount (.getTestMethod arguments))
+                  (.setMethod testResult (.getTestMethod arguments))
+                  (set! invokedMethod
+                        (InvokedMethod. (.getInstance arguments)
+                                        (.getTestMethod arguments)
+                                        startTime
+                                        result))
+                  (.invokeListenersForSkippedTestResult this result invokedMethod)
+                  (.runAfterGroupsConfigurations this arguments suite testResult)
+                  result)
+                (do
+                  (try
+                    (set! testResult
+                          (TestResult/newTestResultFrom
+                            testResult
+                            (.getTestMethod arguments)
+                            (.-m_testContext this)
+                            (System/currentTimeMillis)))
+                    (set! invokedMethod
+                          (InvokedMethod. (.getInstance arguments)
+                                          (.getTestMethod arguments)
+                                          (.getDate invokedMethod)
+                                          testResult))
+                    (.setStatus testResult ITestResult/STARTED)
+                    (Reporter/setCurrentTestResult testResult)
+                    (when-not (.isFailed (.-m_suiteState this))
+                      (.runTestResultListener this testResult))
+                    (TestInvoker/log 3
+                                     (java-str "Invoking "
+                                               (.getQualifiedName (.getTestMethod arguments))))
+                    (.runInvokedMethodListeners this
+                                                InvokedMethodListenerMethod/BEFORE_INVOCATION
+                                                invokedMethod
+                                                testResult)
+                    (.addInvokedMethod (.-m_notifier this) invokedMethod)
+                    (let [thisMethod (.getMethod
+                                       (.getConstructorOrMethod (.getTestMethod arguments)))]
+                      (when (RuntimeBehavior/isDryRun)
+                        (TestInvoker/setTestStatus testResult ITestResult/SUCCESS)
+                        (return testResult))
+                      (let [^IHookable hookableInstance (if (.isAssignableFrom
+                                                              IHookable
+                                                              (.getRealClass
+                                                                (.getTestMethod arguments)))
+                                                            (cast
+                                                              IHookable
+                                                              (.getInstance arguments))
+                                                            (.getHookable (.-m_configuration this)))]
+                        (if (<= (MethodHelper/calculateTimeOut (.getTestMethod arguments)) 0)
+                            (do
+                              (if (some? hookableInstance)
+                                  (MethodInvocationHelper/invokeHookable
+                                    (.getInstance arguments)
+                                    (.getParameterValues arguments)
+                                    hookableInstance
+                                    thisMethod
+                                    testResult)
+                                  (MethodInvocationHelper/invokeMethod
+                                    thisMethod
+                                    (.getInstance arguments)
+                                    (.getParameterValues arguments)))
+                              (TestInvoker/setTestStatus testResult ITestResult/SUCCESS))
+                            (MethodInvocationHelper/invokeWithTimeout
+                              (.getTestMethod arguments)
+                              (.getInstance arguments)
+                              (.getParameterValues arguments)
+                              testResult
+                              hookableInstance))))
+                    (catch InvocationTargetException ite
+                      (.setThrowable testResult (.getCause ite))
+                      (TestInvoker/setTestStatus testResult ITestResult/FAILURE))
+                    (catch ThreadExecutionException tee
+                      (let [cause (.getCause tee)]
+                        (if (.equals InvokeMethodRunnable$TestNGRuntimeException (.getClass cause))
+                            (.setThrowable testResult (.getCause cause))
+                            (.setThrowable testResult cause))
+                        (TestInvoker/setTestStatus testResult ITestResult/FAILURE)))
+                    (catch Throwable thr
+                      (.setThrowable testResult thr)
+                      (let [^:mutable status ITestResult/FAILURE]
+                        (when (instance? SkipException thr) (set! status ITestResult/SKIP))
+                        (TestInvoker/setTestStatus testResult status)))
+                    (finally
+                      (.setEndMillis testResult (System/currentTimeMillis))
+                      (let [expectedExceptionClasses (ExpectedExceptionsHolder.
+                                                       (.annotationFinder this)
+                                                       (.getTestMethod arguments)
+                                                       (RegexpExpectedExceptionsHolder.
+                                                         (.annotationFinder this)
+                                                         (.getTestMethod arguments)))
+                            holder (.considerExceptions
+                                     this
+                                     (.getTestMethod arguments)
+                                     testResult
+                                     expectedExceptionClasses
+                                     failureContext)
+                            statusBeforeListenerInvocation (.getStatus testResult)]
+                        (.runInvokedMethodListeners
+                          this
+                          InvokedMethodListenerMethod/AFTER_INVOCATION
+                          invokedMethod
+                          testResult)
+                        (let [wasResultUnaltered (==
+                                                   statusBeforeListenerInvocation
+                                                   (.getStatus testResult))]
+                          (.handleInvocationResults
+                            this
+                            (.getTestMethod arguments)
+                            testResult
+                            failureContext
+                            holder
+                            wasResultUnaltered)
+                          (when (and (some? (.getThrowable testResult))
+                                     (> (alength (.getParameterValues arguments)) 0))
+                            (.addFailedInvocationNumber
+                              (.getTestMethod arguments)
+                              (.getParametersIndex arguments)))
+                          (.incrementCurrentInvocationCount (.getTestMethod arguments))
+                          (.runTestResultListener this testResult)
+                          (.collectResults this (.getTestMethod arguments) testResult)
+                          (.runAfterGroupsConfigurations this arguments suite testResult)
+                          (Reporter/setCurrentTestResult nil)))))
+                  testResult)))))))
+
+  (method ^:private runAfterGroupsConfigurations ^void [this ^TestMethodArguments arguments
+                                                        ^XmlSuite suite ^TestResult testResult]
+    (let [teardownConfigMethods (TestNgMethodUtils/filterTeardownConfigurationMethods
+                                  (.getTestMethod arguments)
+                                  (.getAfterMethods arguments))]
+      (.runConfigMethods this arguments suite testResult teardownConfigMethods)
+      (let [grpArgs (.build (.forInstance (.withParameters
+                                            (.withGroupConfigMethods
+                                              (.forTestMethod
+                                                (GroupConfigMethodArguments$Builder.)
+                                                (.getTestMethod arguments))
+                                              (.getGroupMethods arguments))
+                                            (.getParameters arguments))
+                                          (.getInstance arguments)))]
+        (.invokeAfterGroupsConfigurations invoker grpArgs))))
+
+  (method ^:private runConfigMethods ^void [this ^TestMethodArguments arguments ^XmlSuite suite
+                                            ^TestResult testResult
+                                            ^ITestNGMethod/1 teardownConfigMethods]
+    (let [cfgArgs (.build (.withResult (.usingInstance
+                                         (.usingParameterValues
+                                           (.usingParameters
+                                             (.forSuite
+                                               (.usingConfigMethodsAs
+                                                 (.forTestMethod
+                                                   (.forTestClass
+                                                     (ConfigMethodArguments$Builder.)
+                                                     (.getTestClass arguments))
+                                                   (.getTestMethod arguments))
+                                                 teardownConfigMethods)
+                                               suite)
+                                             (.getParameters arguments))
+                                           (.getParameterValues arguments))
+                                         (.getInstance arguments))
+                                       testResult))]
+      (.invokeConfigurations invoker cfgArgs)))
+
+  (method ^:public registerSkippedTestResult ^ITestResult [this ^ITestNGMethod testMethod
+                                                           ^long start ^Throwable throwable]
+    (let [^ITestResult result (TestResult/newEndTimeAwareTestResult
+                                testMethod
+                                (.-m_testContext this)
+                                throwable
+                                start)]
+      (.setStatus result ITestResult/STARTED)
+      (.runTestResultListener this result)
+      (.setStatus result TestResult/SKIP)
+      (Reporter/setCurrentTestResult result)
+      result))
+
+  (method ^:private considerExceptions ^StatusHolder [this ^ITestNGMethod tm ^ITestResult testresult
+                                                      ^ExpectedExceptionsHolder exceptionsHolder
+                                                      ^ITestInvoker$FailureContext failure]
+    (let [holder (StatusHolder.)]
+      (set! (.-status holder) (.getStatus testresult))
+      (set! (.-handled holder) false)
+      (let [ite (.getThrowable testresult)]
+        (cond
+          (and (== (.-status holder) ITestResult/FAILURE) (some? ite))
+            (if (some? exceptionsHolder)
+                (cond
+                  (.isExpectedException exceptionsHolder ite)
+                    (do
+                      (.setStatus testresult ITestResult/SUCCESS)
+                      (set! (.-status holder) ITestResult/SUCCESS))
+                  (.isSkipExceptionAndSkip this ite) (set! (.-status holder) ITestResult/SKIP)
+                  :else
+                    (do
+                      (.setThrowable testresult (.wrongException exceptionsHolder ite))
+                      (set! (.-status holder) ITestResult/FAILURE)))
+                (do
+                  (.handleException this
+                                    ite
+                                    tm
+                                    testresult
+                                    (let [old-3 (.-count failure)]
+                                      (set! (.-count failure) (unchecked-inc-int (.-count failure)))
+                                      old-3))
+                  (set! (.-handled holder) true)
+                  (set! (.-status holder) (.getStatus testresult))))
+          (and (not (== (.-status holder) ITestResult/SKIP)) (some? exceptionsHolder))
+            (let [exception (.noException exceptionsHolder tm)]
+              (when (some? exception)
+                (.setThrowable testresult exception)
+                (set! (.-status holder) ITestResult/FAILURE))))
+        holder)))
+
+  (method ^:private ^:static computeTestStatusComparingTestResultAndStatusHolder ^int [^ITestResult testResult
+                                                                                       ^StatusHolder holder
+                                                                                       ^boolean wasResultUnaltered]
+    (if wasResultUnaltered (.-status holder) (.getStatus testResult)))
+
+  (defclass ^:private MethodInvocationAgent
+    (field ^:private ^:final ^ITestContext context)
+
+    (field ^:private ^:final ^{:tag (List ITestResult)} result (Lists/newArrayList))
+
+    (field ^:private ^:final ^ITestInvoker$FailureContext failure (ITestInvoker$FailureContext.))
+
+    (field ^:private ^:final ^ITestInvoker invoker)
+
+    (field ^:private ^:final ^TestMethodArguments arguments)
+
+    (constructor ^:public [this ^TestMethodArguments arguments ^ITestInvoker invoker
+                           ^ITestContext context]
+      (set! (.-arguments this) arguments)
+      (set! (.-invoker this) invoker)
+      (set! (.-context this) context))
+
+    (method ^:public getResult ^{:tag (List ITestResult)} [this] result)
+
+    (method ^:public invoke ^int [this ^int invCount]
+      (let [invocationCount (AtomicInteger. invCount)
+            start (System/currentTimeMillis)
+            ^{:tag (Map String String)} allParameterNames (Maps/newHashMap)
+            handler (ParameterHandler. (.annotationFinder TestInvoker/this)
+                                       (.buildDataProviderHolder TestInvoker/this))
+            bag (.createParameters handler
+                                   (.getTestMethod arguments)
+                                   (.getParameters arguments)
+                                   allParameterNames
+                                   context
+                                   (.getInstance arguments))]
+        (if (.hasErrors bag)
+            (let [tr (.-errorResult bag)
+                  throwable (.getThrowable (cast ITestResult (Objects/requireNonNull tr)))]
+              (if (instance? TestNGException throwable)
+                  (do
+                    (.setStatus tr ITestResult/FAILURE)
+                    (.addFailedTest (.-m_notifier TestInvoker/this) (.getTestMethod arguments) tr))
+                  (do
+                    (.setStatus tr ITestResult/SKIP)
+                    (.addSkippedTest (.-m_notifier TestInvoker/this) (.getTestMethod arguments) tr)))
+              (.runTestResultListener TestInvoker/this tr)
+              (.add result tr)
+              (.get invocationCount))
+            (let [^{:tag (Iterator Object/1)} allParameterValues (.-parameters
+                                                                   (cast
+                                                                     ParameterHolder
+                                                                     (Objects/requireNonNull
+                                                                       (.-parameterHolder bag))))]
+              (try
+                (let [runner (.getRunner (.-invoker this))]
+                  (if (.runInParallel bag)
+                      (let [^{:tag (List ITestResult)} parallel (.runInParallel
+                                                                  runner
+                                                                  arguments
+                                                                  (.-invoker this)
+                                                                  context
+                                                                  invocationCount
+                                                                  failure
+                                                                  allParameterValues
+                                                                  m_skipFailedInvocationCounts)]
+                        (.addAll result parallel))
+                      (let [^{:tag (List ITestResult)} sequential (.runInSequence
+                                                                    runner
+                                                                    arguments
+                                                                    (.-invoker this)
+                                                                    context
+                                                                    invocationCount
+                                                                    failure
+                                                                    allParameterValues
+                                                                    m_skipFailedInvocationCounts)]
+                        (.addAll result sequential))))
+                (catch Throwable cause
+                  (let [^ITestResult r (TestResult/newEndTimeAwareTestResult
+                                         (.getTestMethod arguments)
+                                         (.-m_testContext TestInvoker/this)
+                                         cause
+                                         start)]
+                    (.setStatus r TestResult/FAILURE)
+                    (.add result r)
+                    (.runTestResultListener TestInvoker/this r)
+                    (.addFailedTest (.-m_notifier TestInvoker/this) (.getTestMethod arguments) r))))
+              (.get invocationCount)))))))

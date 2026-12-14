@@ -1,0 +1,345 @@
+# jsi selfcheck private names (doc/js/SPEC.md §11.4.4, §12, JS5.3): Private Names, [[PrivateElements]], the private fields,
+# methods and accessors of classes (instance and static), PrivateGet, PrivateSet, `#x in o`, and class static blocks' corners,
+# a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from ECMA-262 (the
+# abstract operation or production in the section's comment), never from an engine. The ops slRun, slStrict:
+# selfchecksloppy.ae's. A log's entries are joined with "," (undefined joins as the empty string, §23.1.3.18).
+
+# Private Names (§6.2.12) and ClassDefinitionEvaluation's PrivateEnvironment: a new Private Name for each declared name each
+# time the class body is evaluated; a name resolves to the innermost class body that declares it (ResolvePrivateIdentifier)
+pn-field-read slRun "class A { #x = 1; get() { return this.#x; } } new A().get()" => 1
+pn-field-undefined-init slRun "class A { #x; get() { return this.#x; } } new A().get()" => undefined
+pn-distinct-classes slRun "class A { #x = 1; static g(o) { return o.#x; } } class B { #x = 2; } try { A.g(new B()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+pn-new-each-evaluation slRun "function mk() { return class { #x = 1; static g(o) { return o.#x; } }; } var C1 = mk(), C2 = mk(); try { C1.g(new C2()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+pn-same-evaluation slRun "function mk() { return class { #x = 1; static g(o) { return o.#x; } }; } var C1 = mk(); C1.g(new C1())" => 1
+pn-in-new-each-evaluation slRun "function mk() { return class { #x; static has(o) { return #x in o; } }; } var C1 = mk(), C2 = mk(); [C1.has(new C1()), C1.has(new C2())].join()" => "true,false"
+pn-loop-evaluations slRun "var cs = []; for (var i = 0; i < 3; i++) cs.push(class { #v = i; static g(o) { return o.#v; } }); var r = []; for (var a = 0; a < 3; a++) for (var b = 0; b < 3; b++) { try { cs[a].g(new cs[b]()); r.push(1); } catch (e) { r.push(0); } } r.join('')" => "100010001"
+pn-inner-shadows slRun "class O { #x = 'o'; m() { class I { #x = 'i'; g(o) { return o.#x; } } return new I().g(new I()); } } new O().m()" => "i"
+pn-inner-shadows-outer-object slRun "class O { #x = 'o'; m() { class I { #x = 'i'; g(o) { return o.#x; } } try { return new I().g(this); } catch (e) { return e.constructor.name; } } } new O().m()" => "TypeError"
+pn-inner-sees-outer slRun "class O { #x = 'o'; m() { class I { #y = 'i'; g(o) { return o.#x; } } return new I().g(this); } } new O().m()" => "o"
+pn-nested-function-sees slRun "class A { #x = 3; m() { function f(o) { return o.#x; } return f(this); } } new A().m()" => 3
+pn-arrow-sees slRun "class A { #x = 4; m() { return (() => this.#x)(); } } new A().m()" => 4
+pn-object-literal-method-sees slRun "class A { #x = 5; m() { var o = { g: (t) => t.#x, h(t) { return t.#x; } }; return o.g(this) + o.h(this); } } new A().m()" => 10
+pn-heritage-outer-only slRun "class O { static #b = class { v() { return 'base'; } }; static mk() { return class extends O.#b {}; } } new (O.mk())().v()" => "base"
+pn-heritage-not-own slRun "class A extends (class { #x; }) {} try { eval('class B extends (class { static #y; }) { #y; }'); 'no throw' } catch (e) { e.constructor.name }" => "no throw"
+pn-not-property slRun "class A { #x = 1; } var a = new A(); [Object.getOwnPropertyNames(a).length, Object.getOwnPropertySymbols(a).length, Reflect.ownKeys(a).length].join()" => "0,0,0"
+pn-not-string-key slRun "class A { #x = 1; g() { return this['#x']; } } new A().g()" => undefined
+pn-string-key-separate slRun "class A { #x = 1; ['#x'] = 2; g() { return [this.#x, this['#x']].join(); } } new A().g()" => "1,2"
+pn-json-skips slRun "class A { #x = 1; y = 2; } JSON.stringify(new A())" => "{\"y\":2}"
+pn-spread-skips slRun "class A { #x = 1; y = 2; } Object.keys({ ...new A() }).join()" => "y"
+pn-assign-skips slRun "class A { #x = 1; static has(o) { return #x in o; } } var c = Object.assign({}, new A()); A.has(c)" => false
+pn-object-create-has slRun "class A { #x = 1; static has(o) { return #x in o; } } A.has(Object.create(new A()))" => false
+pn-not-inherited slRun "class A { #x = 1; static g(o) { return o.#x; } } try { A.g(Object.create(new A())); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+pn-description-unicode-escape slRun "class A { #\\u0061 = 1; g() { return this.#a; } } new A().g()" => 1
+pn-dollar-underscore slRun "class A { #$ = 1; #_ = 2; g() { return this.#$ + this.#_; } } new A().g()" => 3
+pn-keyword-names slRun "class A { #if = 1; #class = 2; #constructor_ = 3; g() { return this.#if + this.#class + this.#constructor_; } } new A().g()" => 6
+
+# private fields: DefineField of a Private Name is PrivateFieldAdd (§7.3.31): a TypeError when the object has the name
+field-add-order slRun "var log = []; class A { #a = log.push('a'); b = log.push('b'); #c = log.push('c'); } new A(); log.join()" => "a,b,c"
+field-init-this slRun "class A { #x = this; g() { return this.#x === this; } } new A().g()" => true
+field-init-sees-earlier slRun "class A { #a = 2; #b = this.#a * 3; g() { return this.#b; } } new A().g()" => 6
+field-init-later-absent slRun "class A { #a = this.#b; #b = 1; } try { new A(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+field-init-later-in slRun "var r; class A { #a = (r = #b in this); #b = 1; } new A(); r" => false
+field-init-new-target slRun "class A { #x = new.target; g() { return this.#x; } } new A().g()" => undefined
+field-init-arrow-this slRun "class A { #f = () => this; g() { return this.#f() === this; } } new A().g()" => true
+field-init-super-property slRun "class B { m() { return 'b'; } } class A extends B { #x = super.m(); g() { return this.#x; } } new A().g()" => "b"
+field-init-fn-name slRun "class A { #f = function () {}; g() { return this.#f.name; } } new A().g()" => "#f"
+field-init-arrow-name slRun "class A { #f = () => 0; g() { return this.#f.name; } } new A().g()" => "#f"
+field-init-class-name slRun "class A { #c = class {}; g() { return this.#c.name; } } new A().g()" => "#c"
+field-init-named-fn-keeps slRun "class A { #f = function h() {}; g() { return this.#f.name; } } new A().g()" => "h"
+field-init-each-instance slRun "var n = 0; class A { #x = ++n; g() { return this.#x; } } var a = new A(), b = new A(); [a.g(), b.g()].join()" => "1,2"
+field-init-throws-stops slRun "var log = []; class A { #a = log.push('a'); #b = (() => { throw new RangeError('x'); })(); #c = log.push('c'); } try { new A(); } catch (e) { log.push(e.constructor.name); } log.join()" => "a,RangeError"
+field-add-twice-return-override slRun "class B { constructor(o) { return o; } } class A extends B { #x = 1; static g(o) { return o.#x; } } var o = {}; new A(o); try { new A(o); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+field-add-to-returned-object slRun "class B { constructor(o) { return o; } } class A extends B { #x = 7; static g(o) { return o.#x; } } var o = {}; new A(o); A.g(o)" => 7
+field-add-two-classes slRun "class B { constructor(o) { return o; } } class A1 extends B { #x = 1; static g(o) { return o.#x; } } class A2 extends B { #x = 2; static g(o) { return o.#x; } } var o = {}; new A1(o); new A2(o); [A1.g(o), A2.g(o)].join()" => "1,2"
+field-add-frozen slRun "class B { constructor(o) { return o; } } class A extends B { #x = 3; static g(o) { return o.#x; } } var o = Object.freeze({}); new A(o); A.g(o)" => 3
+field-add-sealed slRun "class B { constructor(o) { return o; } } class A extends B { #x = 3; static g(o) { return o.#x; } } var o = Object.seal({}); new A(o); A.g(o)" => 3
+field-add-nonextensible slRun "class B { constructor(o) { return o; } } class A extends B { #x = 3; static g(o) { return o.#x; } } var o = Object.preventExtensions({}); new A(o); [A.g(o), Object.isExtensible(o)].join()" => "3,false"
+field-add-frozen-set slRun "class B { constructor(o) { return o; } } class A extends B { #x = 3; static s(o) { o.#x = 4; return o.#x; } } var o = Object.freeze({}); new A(o); A.s(o)" => 4
+field-add-array slRun "class B { constructor(o) { return o; } } class A extends B { #x = 'arr'; static g(o) { return o.#x; } } var o = [1, 2]; new A(o); [A.g(o), o.length].join()" => "arr,2"
+field-add-function slRun "class B { constructor(o) { return o; } } class A extends B { #x = 'fn'; static g(o) { return o.#x; } } var o = function () {}; new A(o); A.g(o)" => "fn"
+field-add-proxy-own slRun "class B { constructor(o) { return o; } } class A extends B { #x = 'p'; static has(o) { return #x in o; } } var t = {}, p = new Proxy(t, {}); new A(p); [A.has(p), A.has(t)].join()" => "true,false"
+field-add-proxy-no-trap slRun "var log = []; var h = {}; ['get', 'set', 'has', 'defineProperty', 'getOwnPropertyDescriptor', 'ownKeys', 'preventExtensions', 'isExtensible'].forEach(function (k) { h[k] = function () { log.push(k); return Reflect[k].apply(null, arguments); }; }); class B { constructor(o) { return o; } } class A extends B { #x = 1; static g(o) { o.#x = 2; return (#x in o) + ':' + o.#x; } } var p = new Proxy({}, h); new A(p); A.g(p) + '|' + log.join()" => "true:2|"
+field-add-revoked-proxy slRun "class B { constructor(o) { return o; } } class A extends B { #x = 1; static g(o) { return o.#x; } } var r = Proxy.revocable({}, {}); r.revoke(); new A(r.proxy); A.g(r.proxy)" => 1
+field-delete-name-unrelated slRun "class A { #x = 1; d() { return delete this.x; } g() { return this.#x; } } var a = new A(); [a.d(), a.g()].join()" => "true,1"
+
+# private methods and accessors: PrivateMethodOrAccessorAdd (§7.3.32), the brand, added before the fields
+# (InitializeInstanceElements); a TypeError when the object has the name
+method-call slRun "class A { #m() { return 'm'; } g() { return this.#m(); } } new A().g()" => "m"
+method-this slRun "class A { #m() { return this; } g() { return this.#m() === this; } } new A().g()" => true
+method-args slRun "class A { #m(a, b) { return a + b; } g() { return this.#m(2, 3); } } new A().g()" => 5
+method-same-function slRun "class A { #m() {} static s(a, b) { return a.#m === b.#m; } } A.s(new A(), new A())" => true
+method-before-fields slRun "class A { #a = this.#m(); #m() { return 'early'; } g() { return this.#a; } } new A().g()" => "early"
+accessor-before-fields slRun "class A { #a = this.#g; get #g() { return 'early'; } r() { return this.#a; } } new A().r()" => "early"
+method-in-before-fields slRun "class A { #a = #m in this; #m() {} g() { return this.#a; } } new A().g()" => true
+method-not-writable slRun "class A { #m() {} g() { try { this.#m = 1; return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().g()" => "TypeError"
+method-not-writable-sloppy-caller slRun "class A { #m() {} static s(o) { o.#m = 1; } } try { A.s(new A()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+method-add-twice slRun "class B { constructor(o) { return o; } } class A extends B { #m() {} } var o = {}; new A(o); try { new A(o); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+method-add-frozen slRun "class B { constructor(o) { return o; } } class A extends B { #m() { return 'ok'; } static c(o) { return o.#m(); } } var o = Object.freeze({}); new A(o); A.c(o)" => "ok"
+method-brand-absent slRun "class A { #m() {} static c(o) { return o.#m(); } } try { A.c({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+method-brand-other-evaluation slRun "function mk() { return class { #m() { return 1; } static c(o) { return o.#m(); } }; } var C1 = mk(), C2 = mk(); try { C1.c(new C2()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+method-brand-evaluated-once slRun "var n = 0; class A { #m() {} static s(a, b) { return a.#m === b.#m; } } var x = new A(); var y = new A(); A.s(x, y)" => true
+method-function-new-each-evaluation slRun "function mk() { return class { #m() {} static f(o) { return o.#m; } }; } var C1 = mk(), C2 = mk(); C1.f(new C1()) === C2.f(new C2())" => false
+method-not-constructor slRun "class A { #m() {} g() { try { new this.#m(); return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().g()" => "TypeError"
+method-no-prototype slRun "class A { #m() {} g() { return this.#m.hasOwnProperty('prototype'); } } new A().g()" => false
+method-length slRun "class A { #m(a, b, c = 1) {} g() { return this.#m.length; } } new A().g()" => 2
+method-name slRun "class A { #m() {} g() { return this.#m.name; } } new A().g()" => "#m"
+method-name-descriptor slRun "class A { #m() {} g() { var d = Object.getOwnPropertyDescriptor(this.#m, 'name'); return [d.value, d.writable, d.enumerable, d.configurable].join(); } } new A().g()" => "#m,false,false,true"
+method-tostring slRun "class A { #m(a) { return a; } g() { return this.#m.toString(); } } new A().g()" => "#m(a) { return a; }"
+method-tostring-static slRun "class A { static #m() {} static g() { return A.#m.toString(); } } A.g()" => "#m() {}"
+method-home-super slRun "class B { h() { return 'B.h'; } } class A extends B { #m() { return super.h(); } g() { return this.#m(); } } new A().g()" => "B.h"
+method-home-proto slRun "var P = { h() { return 'P'; } }; class A { #m() { return super.h(); } g() { return this.#m(); } } Object.setPrototypeOf(A.prototype, P); new A().g()" => "P"
+method-strict slRun "class A { #m() { return this; } g() { return this.#m.call(undefined); } } new A().g()" => undefined
+method-generator slRun "class A { *#g() { yield 1; yield 2; } r() { return [...this.#g()].join(); } } new A().r()" => "1,2"
+method-generator-name slRun "class A { *#g() {} r() { return this.#g.name; } } new A().r()" => "#g"
+method-async-name slRun "class A { async #f() {} r() { return this.#f.name; } } new A().r()" => "#f"
+method-async-returns-promise slRun "var v; class A { async #f() { return 4; } r() { return this.#f(); } } new A().r().then(function (x) { v = x; }); 0" ; slRun "v" => 4
+method-async-generator slRun "var out = []; class A { async *#g() { yield 1; yield 2; } r() { return this.#g(); } } (async function () { for await (var x of new A().r()) out.push(x); })(); 0" ; slRun "out.join()" => "1,2"
+method-not-on-prototype slRun "class A { #m() {} } Object.getOwnPropertyNames(A.prototype).join()" => "constructor"
+method-call-borrowed-this slRun "class A { #v = 'a'; #m() { return this.#v; } static c(o) { var f = o.#m; return f.call(o); } } A.c(new A())" => "a"
+method-call-other-this slRun "class A { #v = 'a'; #m() { return this.#v; } static c(o) { var f = o.#m; try { return f.call({}); } catch (e) { return e.constructor.name; } } } A.c(new A())" => "TypeError"
+getter-read slRun "class A { get #g() { return 'got'; } r() { return this.#g; } } new A().r()" => "got"
+getter-this slRun "class A { get #g() { return this; } r() { return this.#g === this; } } new A().r()" => true
+setter-write slRun "class A { #v = 0; set #s(x) { this.#v = x * 2; } r() { this.#s = 5; return this.#v; } } new A().r()" => 10
+setter-assign-value slRun "class A { set #s(x) {} r() { return (this.#s = 7); } } new A().r()" => 7
+getter-only-set slRun "class A { get #g() { return 1; } r() { try { this.#g = 2; return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().r()" => "TypeError"
+setter-only-get slRun "class A { set #s(x) {} r() { try { return this.#s; } catch (e) { return e.constructor.name; } } } new A().r()" => "TypeError"
+setter-only-in slRun "class A { set #s(x) {} r() { return #s in this; } } new A().r()" => true
+accessor-pair slRun "class A { #v = 1; get #p() { return this.#v; } set #p(x) { this.#v = x; } r() { this.#p = 9; return this.#p; } } new A().r()" => 9
+accessor-pair-set-first slRun "class A { #v = 1; set #p(x) { this.#v = x; } get #p() { return this.#v + 100; } r() { this.#p = 9; return this.#p; } } new A().r()" => 109
+accessor-pair-separated slRun "class A { get #p() { return 'g'; } m() {} set #p(x) { this.l = x; } r() { this.#p = 's'; return this.#p + this.l; } } new A().r()" => "gs"
+accessor-add-twice slRun "class B { constructor(o) { return o; } } class A extends B { get #p() { return 1; } } var o = {}; new A(o); try { new A(o); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+accessor-absent slRun "class A { get #p() { return 1; } static r(o) { return o.#p; } } try { A.r({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+accessor-absent-set slRun "class A { set #p(v) {} static w(o) { o.#p = 1; } } try { A.w({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+accessor-getter-throws slRun "class A { get #p() { throw new RangeError('g'); } r() { try { return this.#p; } catch (e) { return e.constructor.name; } } } new A().r()" => "RangeError"
+accessor-setter-receives slRun "class A { set #p(v) { this.got = [this === a, v].join(); } r() { this.#p = 3; return this.got; } } var a = new A(); a.r()" => "true,3"
+methods-then-fields-order slRun "var log = []; class A { #f = log.push('field ' + (#m in this) + ' ' + (#g in this)); #m() {} get #g() { return 0; } } new A(); log.join()" => "field true true"
+methods-added-for-derived-after-super slRun "var r = []; class B { constructor() { r.push(A.has(this)); } } class A extends B { #m() {} static has(o) { return #m in o; } constructor() { super(); r.push(A.has(this)); } } new A(); r.join()" => "false,true"
+methods-base-before-ctor-body slRun "var r; class A { #m() {} static has(o) { return #m in o; } constructor() { r = A.has(this); } } new A(); r" => true
+fields-base-before-ctor-body slRun "var r; class A { #x = 2; constructor() { r = this.#x; } } new A(); r" => 2
+fields-derived-before-super-absent slRun "var r; class B { constructor() { try { A.g(this); r = 'no throw'; } catch (e) { r = e.constructor.name; } } } class A extends B { #x = 1; static g(o) { return o.#x; } } new A(); r" => "TypeError"
+fields-derived-after-super slRun "class B {} class A extends B { #x = 1; constructor() { super(); this.v = this.#x; } } new A().v" => 1
+super-twice-adds-twice slRun "class B {} class A extends B { #x = 1; constructor() { super(); try { super(); } catch (e) { this.e = e.constructor.name; } } } new A().e" => "ReferenceError"
+super-arrow-adds slRun "class B {} class A extends B { #x = 5; constructor() { var f = () => super(); f(); this.v = this.#x; } } new A().v" => 5
+subclass-own-and-base slRun "class B { #x = 'b'; static gb(o) { return o.#x; } } class A extends B { #x = 'a'; static ga(o) { return o.#x; } } var a = new A(); [B.gb(a), A.ga(a)].join()" => "b,a"
+subclass-base-method slRun "class B { #m() { return 'B'; } cb() { return this.#m(); } } class A extends B {} new A().cb()" => "B"
+base-instance-not-subclass-field slRun "class B {} class A extends B { #x = 1; static has(o) { return #x in o; } } A.has(new B())" => false
+
+# static private elements: on the constructor alone (ClassDefinitionEvaluation's static methods and fields); a subclass has
+# none, so reading them through it throws
+static-field slRun "class A { static #s = 's'; static g() { return A.#s; } } A.g()" => "s"
+static-field-this slRun "class A { static #s = 's'; static g() { return this.#s; } } A.g()" => "s"
+static-field-subclass-this slRun "class A { static #s = 's'; static g() { return this.#s; } } class B extends A {} try { B.g(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+static-field-subclass-in slRun "class A { static #s; static has(o) { return #s in o; } } class B extends A {} [A.has(A), A.has(B)].join()" => "true,false"
+static-field-instance-absent slRun "class A { static #s = 1; static has(o) { return #s in o; } } A.has(new A())" => false
+static-field-init-this slRun "class A { static #t = this; static g() { return A.#t === A; } } A.g()" => true
+static-field-init-sees-earlier slRun "class A { static #a = 2; static #b = A.#a + 1; static g() { return A.#b; } } A.g()" => 3
+static-field-init-class-binding slRun "var r; class A { static #a = 1; static b = (r = A.#a); } r" => 1
+static-field-set slRun "class A { static #c = 0; static inc() { return ++A.#c; } } A.inc(); A.inc()" => 2
+static-field-name-fn slRun "class A { static #f = function () {}; static g() { return A.#f.name; } } A.g()" => "#f"
+static-method slRun "class A { static #m() { return 'sm'; } static g() { return A.#m(); } } A.g()" => "sm"
+static-method-this slRun "class A { static #m() { return this; } static g() { return A.#m() === A; } } A.g()" => true
+static-method-subclass slRun "class A { static #m() { return 1; } static g() { return this.#m(); } } class B extends A {} try { B.g(); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+static-method-name slRun "class A { static #m() {} static g() { return A.#m.name; } } A.g()" => "#m"
+static-method-home slRun "class P { static h() { return 'P.h'; } } class A extends P { static #m() { return super.h(); } static g() { return A.#m(); } } A.g()" => "P.h"
+static-method-before-static-fields slRun "class A { static #f = A.#m(); static #m() { return 'early'; } static g() { return A.#f; } } A.g()" => "early"
+static-method-not-writable slRun "class A { static #m() {} static g() { try { A.#m = 1; return 'no throw'; } catch (e) { return e.constructor.name; } } } A.g()" => "TypeError"
+static-accessor slRun "class A { static #v = 1; static get #p() { return A.#v; } static set #p(x) { A.#v = x; } static g() { A.#p = 8; return A.#p; } } A.g()" => 8
+static-getter-only-set slRun "class A { static get #p() { return 1; } static g() { try { A.#p = 2; return 'no throw'; } catch (e) { return e.constructor.name; } } } A.g()" => "TypeError"
+static-setter-only-get slRun "class A { static set #p(v) {} static g() { try { return A.#p; } catch (e) { return e.constructor.name; } } } A.g()" => "TypeError"
+static-accessor-names slRun "class A { static get #p() { return 0; } static set #p(v) {} } 'ok'" => "ok"
+static-and-instance-distinct slRun "class A { static #s = 's'; #i = 'i'; static has(o) { return [#s in o, #i in o].join(); } } [A.has(A), A.has(new A())].join('|')" => "true,false|false,true"
+static-in-static-block slRun "class A { static #p = 3; static { this.v = A.#p + (#p in A); } } A.v" => 4
+static-elements-anonymous-class slRun "var C = class { static #s = 'anon'; static g() { return C.#s; } }; C.g()" => "anon"
+static-elements-class-expression-name slRun "var C = class D { static #s = 'named'; static g() { return D.#s; } }; C.g()" => "named"
+static-method-before-static-field-in slRun "var r; class A { static #m() {} static x = (r = (function () { try { return #m in A; } catch (e) { return e.constructor.name; } })()); } r" => true
+
+# PrivateGet (§7.3.30) and PrivateSet (§7.3.34): a TypeError when the element is absent; a method is not writable; an accessor
+# without the half asked; a non-object base: ToObject's TypeError for undefined and null, else no element
+get-absent slRun "class A { #x; static g(o) { return o.#x; } } try { A.g({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+set-absent slRun "class A { #x; static s(o) { o.#x = 1; } } try { A.s({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+set-absent-not-added slRun "class A { #x; static s(o) { try { o.#x = 1; } catch (e) {} return #x in o; } } A.s({})" => false
+get-undefined-base slRun "class A { #x; static g(o) { return o.#x; } } try { A.g(undefined); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+get-null-base slRun "class A { #x; static g(o) { return o.#x; } } try { A.g(null); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+get-number-base slRun "class A { #x; static g(o) { return o.#x; } } try { A.g(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+get-string-base slRun "class A { #x; static g(o) { return o.#x; } } try { A.g('s'); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+set-primitive-base slRun "class A { #x; static s(o) { o.#x = 1; } } try { A.s(true); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+set-value-order slRun "var log = []; class A { #x; static s(o) { (log.push('base'), o).#x = (log.push('value'), 1); } } try { A.s({}); } catch (e) { log.push(e.constructor.name); } log.join()" => "base,value,TypeError"
+set-result slRun "class A { #x; r() { return (this.#x = 'v'); } } new A().r()" => "v"
+set-chain slRun "class A { #x; #y; r() { this.#x = this.#y = 2; return this.#x + this.#y; } } new A().r()" => 4
+get-on-proxy-target-absent slRun "class A { #x = 1; static g(o) { return o.#x; } } var p = new Proxy(new A(), {}); try { A.g(p); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+get-proxy-no-trap slRun "var log = []; class A { #x = 1; static g(o) { try { return o.#x; } catch (e) { return e.constructor.name; } } } var p = new Proxy(new A(), { get() { log.push('get'); }, getPrototypeOf() { log.push('gpo'); } }); A.g(p) + log.length" => "TypeError0"
+get-wrapper-object slRun "class B { constructor(o) { return o; } } class A extends B { #x = 'w'; static g(o) { return o.#x; } } var w = Object(5); new A(w); A.g(w)" => "w"
+
+# `#x in o` (§13.10.1, RelationalExpression : PrivateIdentifier in ShiftExpression): a TypeError when the right side is not an
+# object; else whether its [[PrivateElements]] holds the name; no trap, no prototype walk
+in-true slRun "class A { #x; static has(o) { return #x in o; } } A.has(new A())" => true
+in-false slRun "class A { #x; static has(o) { return #x in o; } } A.has({})" => false
+in-method slRun "class A { #m() {} static has(o) { return #m in o; } } [A.has(new A()), A.has({})].join()" => "true,false"
+in-getter slRun "class A { get #g() { throw new Error('not called'); } static has(o) { return #g in o; } } A.has(new A())" => true
+in-number slRun "class A { #x; static has(o) { return #x in o; } } try { A.has(1); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+in-undefined slRun "class A { #x; static has(o) { return #x in o; } } try { A.has(undefined); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+in-null slRun "class A { #x; static has(o) { return #x in o; } } try { A.has(null); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+in-string slRun "class A { #x; static has(o) { return #x in o; } } try { A.has('#x'); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+in-symbol slRun "class A { #x; static has(o) { return #x in o; } } try { A.has(Symbol()); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+in-proxy-no-trap slRun "var log = []; class A { #x; static has(o) { return #x in o; } } var p = new Proxy({}, { has() { log.push('has'); return true; } }); A.has(p) + ':' + log.length" => "false:0"
+in-prototype-chain-no slRun "class A { #x; static has(o) { return #x in o; } } A.has(Object.create(new A()))" => false
+in-precedence slRun "class A { #x; static t(o) { return #x in o === true; } } A.t(new A())" => true
+in-evaluates-rhs-once slRun "var n = 0; class A { #x; static t() { return #x in (n++, new A()); } } A.t(); n" => 1
+in-rhs-throws slRun "class A { #x; static t() { return #x in (() => { throw new RangeError(); })(); } } try { A.t(); 'no throw' } catch (e) { e.constructor.name }" => "RangeError"
+in-inner-class-name slRun "class O { #x; m() { class I { #x; static has(o) { return #x in o; } } return [I.has(this), I.has(new I())].join(); } } new O().m()" => "false,true"
+in-before-field-added slRun "var r = []; class A { #a = r.push(#b in this); #b; static has(o) { return #b in o; } } var a = new A(); r.push(A.has(a)); r.join()" => "false,true"
+in-revoked-proxy slRun "class A { #x; static has(o) { return #x in o; } } var r = Proxy.revocable({}, {}); r.revoke(); A.has(r.proxy)" => false
+in-function-object slRun "class A { static #s; static has(o) { return #s in o; } } [A.has(A), A.has(function () {})].join()" => "true,false"
+in-not-in-dynamic slRun "class A { #x; static t(o) { return '#x' in o; } } A.t(new A())" => false
+in-with-sloppy slRun "class A { #x; static t(o) { return #x in o; } } with ({}) { A.t(new A()); }" => true
+
+# the expression forms: optional chains, calls with the right this, updates, compound and logical assignments, destructuring
+# targets (§13.3.2 MakePrivateReference)
+opt-chain-get slRun "class A { #x = 1; static g(o) { return o?.#x; } } [A.g(new A()), A.g(null), A.g(undefined)].join()" => "1,,"
+opt-chain-absent-throws slRun "class A { #x = 1; static g(o) { return o?.#x; } } try { A.g({}); 'no throw' } catch (e) { e.constructor.name }" => "TypeError"
+opt-chain-deep slRun "class A { #x = { y: 2 }; static g(o) { return o?.#x.y; } } [A.g(new A()), A.g(null)].join()" => "2,"
+opt-chain-after-member slRun "class A { #x = 3; static g(o) { return o?.a.#x; } } [A.g({ a: new A() }), A.g(undefined)].join()" => "3,"
+opt-chain-call slRun "class A { #m() { return this; } static c(o) { return o?.#m() === o; } } A.c(new A())" => true
+opt-chain-call-optional slRun "class A { #f = null; static c(o) { return o.#f?.(); } } A.c(new A())" => undefined
+call-this-is-base slRun "class A { #m() { return this; } static c(o) { return o.#m() === o; } } A.c(new A())" => true
+call-parenthesized-this slRun "class A { #m() { return this; } static c(o) { return (o.#m)() === o; } } A.c(new A())" => true
+call-comma-no-this slRun "class A { #m() { return this; } static c(o) { return (0, o.#m)(); } } A.c(new A())" => undefined
+call-field-function slRun "class A { #f = function () { return this; }; static c(o) { return o.#f() === o; } } A.c(new A())" => true
+call-tagged-template slRun "class A { #t(s) { return this === a && s[0]; } r() { return this.#t`x`; } } var a = new A(); a.r()" => "x"
+call-not-callable slRun "class A { #x = 1; r() { try { this.#x(); return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().r()" => "TypeError"
+call-new-field-class slRun "class A { #C = class { constructor() { this.v = 'made'; } }; r() { return new this.#C().v; } } new A().r()" => "made"
+call-spread-args slRun "class A { #m(...a) { return a.length; } r() { return this.#m(...[1, 2, 3]); } } new A().r()" => 3
+update-postfix slRun "class A { #x = 1; r() { var a = this.#x++; return [a, this.#x].join(); } } new A().r()" => "1,2"
+update-prefix slRun "class A { #x = 1; r() { var a = ++this.#x; return [a, this.#x].join(); } } new A().r()" => "2,2"
+update-postfix-decrement slRun "class A { #x = 5; r() { var a = this.#x--; return [a, this.#x].join(); } } new A().r()" => "5,4"
+update-prefix-decrement slRun "class A { #x = 5; r() { return --this.#x; } } new A().r()" => 4
+update-tonumeric slRun "class A { #x = '7'; r() { var a = this.#x++; return [typeof a, a, this.#x].join(); } } new A().r()" => "number,7,8"
+update-bigint slRun "class A { #x = 1n; r() { this.#x++; return typeof this.#x + this.#x; } } new A().r()" => "bigint2"
+update-accessor slRun "var log = []; class A { #v = 1; get #p() { log.push('get'); return this.#v; } set #p(x) { log.push('set ' + x); this.#v = x; } r() { this.#p++; return log.join(); } } new A().r()" => "get,set 2"
+update-method-throws slRun "class A { #m() {} r() { try { this.#m++; return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().r()" => "TypeError"
+update-getter-only slRun "var log = []; class A { get #p() { log.push('get'); return 1; } r() { try { this.#p++; } catch (e) { log.push(e.constructor.name); } return log.join(); } } new A().r()" => "get,TypeError"
+update-absent slRun "class A { #x = 1; static r(o) { try { o.#x++; return 'no throw'; } catch (e) { return e.constructor.name; } } } A.r({})" => "TypeError"
+compound-add slRun "class A { #x = 1; r() { this.#x += 4; return this.#x; } } new A().r()" => 5
+compound-result slRun "class A { #x = 'a'; r() { return this.#x += 'b'; } } new A().r()" => "ab"
+compound-exponent slRun "class A { #x = 2; r() { this.#x **= 3; return this.#x; } } new A().r()" => 8
+compound-shift slRun "class A { #x = 1; r() { this.#x <<= 4; this.#x >>>= 1; return this.#x; } } new A().r()" => 8
+compound-base-once slRun "var n = 0; class A { #x = 1; static r(a) { (n++, a).#x += 1; return n + ':' + a.#x; } } A.r(new A())" => "1:2"
+compound-rhs-throws-unchanged slRun "class A { #x = 1; r() { try { this.#x += (() => { throw 0; })(); } catch (e) {} return this.#x; } } new A().r()" => 1
+compound-accessor-order slRun "var log = []; class A { get #p() { log.push('get'); return 1; } set #p(v) { log.push('set ' + v); } r() { this.#p *= (log.push('rhs'), 3); return log.join(); } } new A().r()" => "get,rhs,set 3"
+logical-and-assign slRun "class A { #x = 1; r() { this.#x &&= 2; return this.#x; } } new A().r()" => 2
+logical-and-short slRun "var set = 0; class A { #v = 0; get #p() { return this.#v; } set #p(x) { set++; } r() { this.#p &&= 2; return set; } } new A().r()" => 0
+logical-or-assign slRun "class A { #x = 0; r() { this.#x ||= 'y'; return this.#x; } } new A().r()" => "y"
+logical-or-short slRun "var set = 0; class A { get #p() { return 1; } set #p(x) { set++; } r() { this.#p ||= 2; return set; } } new A().r()" => 0
+logical-nullish-assign slRun "class A { #x = null; r() { this.#x ??= 'z'; return this.#x; } } new A().r()" => "z"
+logical-nullish-short slRun "class A { #x = 0; r() { return this.#x ??= 9; } } new A().r()" => 0
+logical-method-short-ok slRun "class A { #m() {} r() { return typeof (this.#m ||= 1); } } new A().r()" => "function"
+logical-method-throws slRun "class A { #m() {} r() { try { this.#m &&= 1; return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().r()" => "TypeError"
+logical-fn-name slRun "class A { #f; r() { this.#f ??= function () {}; return this.#f.name; } } new A().r()" => ""
+destructure-array slRun "class A { #x; #y; r() { [this.#x, this.#y] = [1, 2]; return this.#x + this.#y; } } new A().r()" => 3
+destructure-object slRun "class A { #x; r() { ({ a: this.#x } = { a: 'o' }); return this.#x; } } new A().r()" => "o"
+destructure-default slRun "class A { #x; r() { [this.#x = 'd'] = []; return this.#x; } } new A().r()" => "d"
+destructure-rest slRun "class A { #x; r() { [, ...this.#x] = [1, 2, 3]; return this.#x.join(); } } new A().r()" => "2,3"
+destructure-for-of slRun "class A { #x; r() { var s = 0; for (this.#x of [1, 2, 3]) s += this.#x; return s; } } new A().r()" => 6
+destructure-for-in slRun "class A { #k; r() { var ks = []; for (this.#k in { a: 1, b: 2 }) ks.push(this.#k); return ks.join(); } } new A().r()" => "a,b"
+destructure-setter slRun "class A { set #s(v) { this.got = v; } r() { [this.#s] = ['via setter']; return this.got; } } new A().r()" => "via setter"
+destructure-method-throws slRun "class A { #m() {} r() { try { [this.#m] = [1]; return 'no throw'; } catch (e) { return e.constructor.name; } } } new A().r()" => "TypeError"
+destructure-absent-throws slRun "class A { #x; static r(o) { try { ({ a: o.#x } = { a: 1 }); return 'no throw'; } catch (e) { return e.constructor.name; } } } A.r({})" => "TypeError"
+typeof-field slRun "class A { #x = 1; r() { return typeof this.#x; } } new A().r()" => "number"
+typeof-absent-throws slRun "class A { #x = 1; static r(o) { try { return typeof o.#x; } catch (e) { return e.constructor.name; } } } A.r({})" => "TypeError"
+member-after-private slRun "class A { #o = { y: 'deep' }; r() { return this.#o.y; } } new A().r()" => "deep"
+private-after-call slRun "class A { #x = 'c'; self() { return this; } r() { return this.self().#x; } } new A().r()" => "c"
+private-of-this-in-arrow-field slRun "class A { #x = 2; f = () => this.#x; } new A().f()" => 2
+
+# early errors (§15.7.1, §8.1.1 AllPrivateIdentifiersValid): the script is rejected before it runs
+early-undeclared slRun "class A { r() { return this.#nope; } }" => rejected SyntaxError
+early-undeclared-outside slRun "this.#x" => rejected SyntaxError
+early-undeclared-in slRun "class A { r(o) { return #nope in o; } }" => rejected SyntaxError
+early-duplicate-field slRun "class A { #x; #x; }" => rejected SyntaxError
+early-duplicate-method slRun "class A { #m() {} #m() {} }" => rejected SyntaxError
+early-duplicate-field-method slRun "class A { #x; #x() {} }" => rejected SyntaxError
+early-duplicate-getters slRun "class A { get #p() {} get #p() {} }" => rejected SyntaxError
+early-static-instance-pair slRun "class A { static get #p() {} set #p(v) {} }" => rejected SyntaxError
+early-pair-ok slRun "class A { get #p() { return 1; } set #p(v) {} } 'ok'" => "ok"
+early-constructor-name slRun "class A { #constructor; }" => rejected SyntaxError
+early-constructor-method slRun "class A { #constructor() {} }" => rejected SyntaxError
+early-delete slRun "class A { #x; r() { delete this.#x; } }" => rejected SyntaxError
+early-delete-parenthesized slRun "class A { #x; r() { delete (this.#x); } }" => rejected SyntaxError
+early-delete-optional slRun "class A { #x; r() { delete this?.#x; } }" => rejected SyntaxError
+early-super-private slRun "class B {} class A extends B { #x; r() { return super.#x; } }" => rejected SyntaxError
+early-object-literal slRun "var o = { #x: 1 };" => rejected SyntaxError
+early-in-alone slRun "class A { #x; r() { return #x; } }" => rejected SyntaxError
+early-in-left-of-in slRun "class A { #x; r(o) { return 1 + #x in o; } }" => rejected SyntaxError
+early-in-chained slRun "class A { #x; r(o) { return #x in #x in o; } }" => rejected SyntaxError
+early-space-hash slRun "class A { # x; }" => rejected SyntaxError
+early-optional-template slRun "class A { #x; r() { return this?.#x`t`; } }" => rejected SyntaxError
+early-nested-undeclared slRun "class A { #x; m() { class B { r() { return this.#y; } } } }" => rejected SyntaxError
+early-nested-declared-later slRun "class A { m() { return class B { r() { return this.#y; } }; } #y = 1; } 'ok'" => "ok"
+early-declared-after-use slRun "class A { r() { return this.#late; } #late = 'l'; } new A().r()" => "l"
+early-heritage-sees-own-not slRun "class A extends (class { [this.#x]; }) { #x; }" => rejected SyntaxError
+early-arguments-field slRun "class A { #x = arguments; }" => rejected SyntaxError
+
+# direct eval (PerformEval's privateIdentifiers, §19.2.1.1): the class bodies around the call give its code its names; an
+# undeclared one is a SyntaxError of the eval; indirect eval has none
+eval-reads slRun "class A { #x = 1; r() { return eval('this.#x'); } } new A().r()" => 1
+eval-writes slRun "class A { #x = 1; r() { eval('this.#x = 6'); return this.#x; } } new A().r()" => 6
+eval-in slRun "class A { #x; r(o) { return eval('#x in o'); } } [new A().r(new A()), new A().r({})].join()" => "true,false"
+eval-method slRun "class A { #m() { return 'm'; } r() { return eval('this.#m()'); } } new A().r()" => "m"
+eval-undeclared slRun "class A { #x; r() { try { return eval('this.#y'); } catch (e) { return e.constructor.name; } } } new A().r()" => "SyntaxError"
+eval-undeclared-unreached slRun "class A { #x; r() { try { return eval('if (false) this.#y; 1'); } catch (e) { return e.constructor.name; } } } new A().r()" => "SyntaxError"
+eval-indirect-none slRun "class A { #x = 1; r() { try { return (0, eval)('this.#x'); } catch (e) { return e.constructor.name; } } } new A().r()" => "SyntaxError"
+eval-outer-class slRun "class O { #o = 'outer'; m() { class I { r(t) { return eval('t.#o'); } } return new I().r(this); } } new O().m()" => "outer"
+eval-inner-shadows slRun "class O { #x = 'o'; m() { class I { #x = 'i'; r(t) { return eval('t.#x'); } } return new I().r(new I()); } } new O().m()" => "i"
+eval-nested-eval slRun "class A { #x = 2; r() { return eval('eval(\"this.#x\")'); } } new A().r()" => 2
+eval-arrow slRun "class A { #x = 3; r() { return (() => eval('this.#x'))(); } } new A().r()" => 3
+eval-field-initializer slRun "class A { #x = 4; y = eval('this.#x'); } new A().y" => 4
+eval-static-block slRun "class A { static #s = 5; static { this.v = eval('A.#s'); } } A.v" => 5
+eval-declares-class slRun "class A { #x = 1; r() { return eval('class B { #x = 2; static g(o) { return o.#x; } } B.g(new B())'); } } new A().r()" => 2
+eval-class-sees-outer slRun "class A { #x = 7; r() { return eval('class B { g(o) { return o.#x; } } new B().g(this)'); } } new A().r()" => 7
+eval-function-constructor-none slRun "class A { #x = 1; r() { try { return Function('o', 'return o.#x')(this); } catch (e) { return e.constructor.name; } } } new A().r()" => "SyntaxError"
+eval-not-in-class slRun "function f() { try { return eval('this.#x'); } catch (e) { return e.constructor.name; } } f()" => "SyntaxError"
+eval-sloppy-function-in-class slRun "class A { #x = 8; r() { var o = this; return eval('(function () { return o.#x; })()'); } } new A().r()" => 8
+eval-computed-key slRun "class A { #x = 9; r() { return eval('({ [this.#x]: 1 })'); } } Object.keys(new A().r()).join()" => "9"
+
+# class static blocks' corners (§15.7.11 ClassStaticBlock, §15.7.1's early errors): this the constructor, no new.target, super
+# properties the constructor's home, var declarations the block's own, an arguments object for the block's function seen only by
+# a direct eval, `arguments` and `await` references early errors also in arrows, return and super() early errors
+block-this slRun "var r; class A { static { r = this === A; } } r" => true
+block-new-target slRun "var r = 0; class A { static { r = new.target; } } r" => undefined
+block-super-property slRun "class P { static v = 'pv'; } var r; class A extends P { static { r = super.v; } } r" => "pv"
+block-var-own slRun "var w = 1; class A { static { var w = 2; } } w" => 1
+block-var-not-global slRun "class A { static { var vv = 1; } } typeof vv" => "undefined"
+block-function-own slRun "class A { static { function ff() {} } } typeof ff" => "undefined"
+block-let-own slRun "class A { static { let q = 1; } } typeof q" => "undefined"
+block-order slRun "var o = []; class A { static a = o.push('a'); static { o.push('b'); } static c = o.push('c'); } o.join('')" => "abc"
+block-each-own-scope slRun "var r = []; class A { static { var x = 1; r.push(x); } static { r.push(typeof x); } } r.join()" => "1,undefined"
+block-throw-stops slRun "var c = 0; try { class A { static { c++; throw 1; } static { c++; } } } catch (e) {} c" => 1
+block-class-binding slRun "var r; class A { static { r = A; } } r === A" => true
+block-class-expression-binding slRun "var r; var C = class B { static { r = B; } }; r === C" => true
+block-strict slRun "var r; class A { static { r = (function () { return this; })(); } } r" => undefined
+block-no-property slRun "class A { static {} } Object.getOwnPropertyNames(A).sort().join()" => "length,name,prototype"
+block-empty slRun "class A { static {} } typeof A" => "function"
+block-eval-this slRun "class A { static { this.v = eval('this === A'); } } A.v" => true
+block-eval-var-own slRun "class A { static { eval('var ev = 5'); this.v = typeof ev; } } A.v + typeof ev" => "undefinedundefined"
+block-eval-arguments slRun "class A { static { this.v = eval('Object.prototype.toString.call(arguments) + arguments.length'); } } A.v" => "[object Arguments]0"
+block-eval-arguments-arrow slRun "class A { static { this.v = (() => eval('typeof arguments'))(); } } A.v" => "object"
+block-function-arguments slRun "var r; class A { static { r = (function () { return arguments.length; })(1, 2); } } r" => 2
+block-method-arguments slRun "var r; class A { static { r = ({ m() { return arguments.length; } }).m(1); } } r" => 1
+block-arguments-rejected slRun "class A { static { arguments; } }" => rejected SyntaxError
+block-arguments-arrow-rejected slRun "class A { static { () => arguments; } }" => rejected SyntaxError
+block-arguments-nested-arrow-rejected slRun "class A { static { () => () => arguments; } }" => rejected SyntaxError
+block-arguments-computed-key-rejected slRun "class A { static { ({ [arguments]: 1 }); } }" => rejected SyntaxError
+block-arguments-label-ok slRun "class A { static { arguments: 0; } } 'ok'" => "ok"
+block-await-rejected slRun "class A { static { await; } }" => rejected SyntaxError
+block-await-arrow-param-rejected slRun "class A { static { (await) => 0; } }" => rejected SyntaxError
+block-await-arrow-body-class-ok slRun "class A { static { (() => { class await {} }); } } 'ok'" => "ok"
+block-await-function-body-ok slRun "class A { static { (function () { var await; }); } } 'ok'" => "ok"
+block-await-async-ok slRun "class A { static { (async function () { await 0; }); } } 'ok'" => "ok"
+block-return-rejected slRun "class A { static { return; } }" => rejected SyntaxError
+block-super-call-rejected slRun "class A extends Object { static { super(); } }" => rejected SyntaxError
+block-yield-rejected slRun "function* g() { class A { static { var yield; } } }" => rejected SyntaxError
+block-let-var-rejected slRun "class A { static { let q; var q; } }" => rejected SyntaxError
+block-private-in slRun "class A { #i; static #s; static { this.v = [#s in A, #i in A, #i in new A()].join(); } } A.v" => "true,false,true"
+block-private-instance-method slRun "class A { #m() { return 'm'; } static { this.v = new A().#m(); } } A.v" => "m"
+block-private-later-static slRun "class A { static { try { this.v = A.#late; } catch (e) { this.v = e.constructor.name; } } static #late = 1; } A.v" => "TypeError"
+block-private-earlier-static slRun "class A { static #early = 'e'; static { this.v = A.#early; } } A.v" => "e"
+block-private-method-static slRun "class A { static { this.v = A.#m(); } static #m() { return 'sm'; } } A.v" => "sm"

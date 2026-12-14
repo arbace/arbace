@@ -1,0 +1,284 @@
+# jsi selfcheck buffers (doc/js/SPEC.md §12, JS5.6a): ArrayBuffer (AllocateArrayBuffer, ToIndex's RangeErrors, the
+# options' maxByteLength, DetachArrayBuffer through $262.detachArrayBuffer, ArrayBuffer.prototype's getters, slice with
+# SpeciesConstructor's checks, resize, transfer and transferToFixedLength over ArrayBufferCopyAndDetach, isView, @@species)
+# and DataView (the constructor's checks, its getters with IsViewOutOfBounds, GetViewValue and SetViewValue over
+# RawBytesToNumeric and NumericToRawBytes in both byte orders, Float16 included, a length-tracking view following its
+# buffer), a case a line in values.txt's notation (go/arbace/jsi/selfcheck.ae's header). Each EXPECTED is written from
+# ECMA-262 (the bytes from IEEE 754's binary16, binary32 and binary64 encodings, two's complement and the modular
+# conversions ToInt8 to ToBigUint64), never from an engine. ECMA-262 bounds no buffer: jsi's bound is rt's
+# BufferMaxByteLength (2^28 bytes), a larger byteLength or maxByteLength a RangeError before any allocation (the `limit-`
+# cases: the implementation's limit, not the specification's). A NaN stored is a NaN encoding of the implementation's
+# choice (NumericToRawBytes): jsi's are the quiet NaNs with the sign clear and the payload zero (the `impl-nan-` cases).
+# The ops slRun: selfchecksloppy.ae's; hostRun: selfcheckhost.ae's ($262.detachArrayBuffer); bufCapacity, bufMaxByteLength:
+# selfcheckbuf.ae's; the `rs-max-not-allocated` cases: a resizable buffer's maxByteLength is not allocated up front.
+
+# the constructor: ToIndex of the length, NewTarget required, the prototype from NewTarget
+ctor-length slRun "new ArrayBuffer(8).byteLength" => 8
+ctor-zero slRun "new ArrayBuffer(0).byteLength" => 0
+ctor-no-arg slRun "new ArrayBuffer().byteLength" => 0
+ctor-undefined slRun "new ArrayBuffer(undefined).byteLength" => 0
+ctor-fraction slRun "new ArrayBuffer(3.9).byteLength" => 3
+ctor-string slRun "new ArrayBuffer('5').byteLength" => 5
+ctor-nan slRun "new ArrayBuffer(NaN).byteLength" => 0
+ctor-neg-fraction slRun "new ArrayBuffer(-0.5).byteLength" => 0
+ctor-negative slRun "new ArrayBuffer(-1)" => throws RangeError
+ctor-too-big-index slRun "new ArrayBuffer(2 ** 53)" => throws RangeError
+ctor-infinity slRun "new ArrayBuffer(Infinity)" => throws RangeError
+ctor-symbol slRun "new ArrayBuffer(Symbol())" => throws TypeError
+ctor-bigint slRun "new ArrayBuffer(1n)" => throws TypeError
+ctor-call slRun "ArrayBuffer(1)" => throws TypeError
+ctor-zeroed slRun "var u = new Uint8Array(new ArrayBuffer(4)); u.join()" => "0,0,0,0"
+ctor-proto slRun "Object.getPrototypeOf(new ArrayBuffer(1)) === ArrayBuffer.prototype" => true
+ctor-newtarget-proto slRun "function F() {} F.prototype = Array.prototype; Object.getPrototypeOf(Reflect.construct(ArrayBuffer, [1], F)) === Array.prototype" => true
+ctor-newtarget-fallback slRun "function F() {} F.prototype = 1; Object.getPrototypeOf(Reflect.construct(ArrayBuffer, [1], F)) === ArrayBuffer.prototype" => true
+ctor-length-prop slRun "ArrayBuffer.length" => 1
+ctor-name slRun "ArrayBuffer.name" => "ArrayBuffer"
+ctor-tostringtag slRun "Object.prototype.toString.call(new ArrayBuffer(1))" => "[object ArrayBuffer]"
+ctor-tag-desc slRun "var d = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, Symbol.toStringTag); [d.value, d.writable, d.enumerable, d.configurable].join()" => "ArrayBuffer,false,false,true"
+ctor-valueof-order slRun "var log = []; try { new ArrayBuffer({ valueOf() { log.push('len'); return -1; } }, { get maxByteLength() { log.push('max'); return 1; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "len,RangeError"
+ctor-options-order slRun "var log = []; new ArrayBuffer({ valueOf() { log.push('len'); return 1; } }, { get maxByteLength() { log.push('max'); return 2; } }); log.join()" => "len,max"
+
+# resizable buffers: GetArrayBufferMaxByteLengthOption, the length above the max a RangeError
+rs-resizable slRun "new ArrayBuffer(1, { maxByteLength: 4 }).resizable" => true
+rs-fixed-not-resizable slRun "new ArrayBuffer(1).resizable" => false
+rs-options-undefined slRun "new ArrayBuffer(1, { maxByteLength: undefined }).resizable" => false
+rs-options-not-object slRun "new ArrayBuffer(1, 5).resizable" => false
+rs-max-fixed slRun "new ArrayBuffer(3).maxByteLength" => 3
+rs-max slRun "new ArrayBuffer(1, { maxByteLength: 9 }).maxByteLength" => 9
+rs-max-equal slRun "new ArrayBuffer(4, { maxByteLength: 4 }).byteLength" => 4
+rs-len-above-max slRun "new ArrayBuffer(5, { maxByteLength: 4 })" => throws RangeError
+rs-max-negative slRun "new ArrayBuffer(0, { maxByteLength: -1 })" => throws RangeError
+rs-max-zero slRun "var b = new ArrayBuffer(0, { maxByteLength: 0 }); [b.byteLength, b.maxByteLength, b.resizable].join()" => "0,0,true"
+rs-max-fraction slRun "new ArrayBuffer(0, { maxByteLength: 2.7 }).maxByteLength" => 2
+rs-resize-grow slRun "var b = new ArrayBuffer(2, { maxByteLength: 8 }); b.resize(6); b.byteLength" => 6
+rs-resize-shrink slRun "var b = new ArrayBuffer(6, { maxByteLength: 8 }); b.resize(1); b.byteLength" => 1
+rs-resize-returns slRun "new ArrayBuffer(2, { maxByteLength: 8 }).resize(3)" => undefined
+rs-resize-max slRun "var b = new ArrayBuffer(2, { maxByteLength: 8 }); b.resize(8); b.byteLength" => 8
+rs-resize-above-max slRun "new ArrayBuffer(2, { maxByteLength: 8 }).resize(9)" => throws RangeError
+rs-resize-negative slRun "new ArrayBuffer(2, { maxByteLength: 8 }).resize(-1)" => throws RangeError
+rs-resize-fixed slRun "new ArrayBuffer(2).resize(1)" => throws TypeError
+rs-resize-detached hostRun "var b = new ArrayBuffer(2, { maxByteLength: 8 }); $262.detachArrayBuffer(b); b.resize(1)" => throws TypeError
+rs-resize-detached-after-coerce hostRun "var b = new ArrayBuffer(2, { maxByteLength: 8 }); b.resize({ valueOf() { $262.detachArrayBuffer(b); return 1; } })" => throws TypeError
+rs-resize-zero-new-bytes slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var u = new Uint8Array(b); u.fill(7); b.resize(2); b.resize(4); u.join()" => "7,7,0,0"
+rs-resize-keeps-bytes slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var u = new Uint8Array(b); u.set([1, 2, 3, 4]); b.resize(6); u.join()" => "1,2,3,4,0,0"
+rs-max-unchanged slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); b.resize(1); b.maxByteLength" => 8
+rs-resize-not-buffer slRun "ArrayBuffer.prototype.resize.call({}, 1)" => throws TypeError
+rs-max-not-allocated b = slRun "new ArrayBuffer(16, { maxByteLength: 100000000 })" ; bufCapacity b => 16
+rs-max-not-allocated-zero b = slRun "new ArrayBuffer(0, { maxByteLength: 268435456 })" ; bufCapacity b => 0
+
+# the implementation's bound (rt's BufferMaxByteLength): a RangeError, never an allocation
+limit-bound bufMaxByteLength => 268435456
+limit-length-at-bound-plus-one slRun "new ArrayBuffer(268435457)" => throws RangeError
+limit-max-at-bound-plus-one slRun "new ArrayBuffer(0, { maxByteLength: 268435457 })" => throws RangeError
+limit-huge-length slRun "new ArrayBuffer(2 ** 52)" => throws RangeError
+limit-huge-max slRun "new ArrayBuffer(0, { maxByteLength: 2 ** 53 - 1 })" => throws RangeError
+limit-typed-huge slRun "new Float64Array(2 ** 40)" => throws RangeError
+limit-dataview-ok slRun "new DataView(new ArrayBuffer(0, { maxByteLength: 268435456 })).byteLength" => 0
+
+# detach ($262.detachArrayBuffer: DetachArrayBuffer with key undefined)
+det-detached hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); b.detached" => true
+det-not-detached slRun "new ArrayBuffer(4).detached" => false
+det-bytelength hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); b.byteLength" => 0
+det-max hostRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); $262.detachArrayBuffer(b); b.maxByteLength" => 0
+det-resizable-stays hostRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); $262.detachArrayBuffer(b); b.resizable" => true
+det-twice hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); $262.detachArrayBuffer(b); b.detached" => true
+det-returns hostRun "$262.detachArrayBuffer(new ArrayBuffer(1))" => undefined
+det-not-buffer hostRun "$262.detachArrayBuffer({})" => throws TypeError
+det-slice hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); b.slice()" => throws TypeError
+det-view-reads-undefined hostRun "var b = new ArrayBuffer(4); var u = new Uint8Array(b); $262.detachArrayBuffer(b); u[0]" => undefined
+det-view-length hostRun "var b = new ArrayBuffer(4); var u = new Uint8Array(b); $262.detachArrayBuffer(b); [u.length, u.byteLength, u.byteOffset].join()" => "0,0,0"
+det-view-write-ignored hostRun "var b = new ArrayBuffer(4); var u = new Uint8Array(b); $262.detachArrayBuffer(b); u[0] = 5; u[0]" => undefined
+det-ctor-on-detached hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); new Uint8Array(b)" => throws TypeError
+det-dataview-ctor hostRun "var b = new ArrayBuffer(4); $262.detachArrayBuffer(b); new DataView(b)" => throws TypeError
+det-dataview-get hostRun "var b = new ArrayBuffer(4); var d = new DataView(b); $262.detachArrayBuffer(b); d.getUint8(0)" => throws TypeError
+det-dataview-bytelength hostRun "var b = new ArrayBuffer(4); var d = new DataView(b, 1); $262.detachArrayBuffer(b); [d.byteLength, d.byteOffset].join()" => "0,0"
+det-dataview-buffer hostRun "var b = new ArrayBuffer(4); var d = new DataView(b); $262.detachArrayBuffer(b); d.buffer === b" => true
+
+# ArrayBuffer.isView
+isview-typed slRun "ArrayBuffer.isView(new Int8Array(1))" => true
+isview-dataview slRun "ArrayBuffer.isView(new DataView(new ArrayBuffer(1)))" => true
+isview-buffer slRun "ArrayBuffer.isView(new ArrayBuffer(1))" => false
+isview-array slRun "ArrayBuffer.isView([])" => false
+isview-primitive slRun "ArrayBuffer.isView(1)" => false
+isview-none slRun "ArrayBuffer.isView()" => false
+isview-subclass slRun "class T extends Uint8Array {} ArrayBuffer.isView(new T(1))" => true
+
+# @@species
+species-getter slRun "ArrayBuffer[Symbol.species] === ArrayBuffer" => true
+species-this slRun "var o = {}; Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species).get.call(o) === o" => true
+species-name slRun "Object.getOwnPropertyDescriptor(ArrayBuffer, Symbol.species).get.name" => "get [Symbol.species]"
+
+# slice: the relative indices, the species' checks
+slice-whole slRun "var u = new Uint8Array([1, 2, 3, 4]); new Uint8Array(u.buffer.slice()).join()" => "1,2,3,4"
+slice-start slRun "var u = new Uint8Array([1, 2, 3, 4]); new Uint8Array(u.buffer.slice(2)).join()" => "3,4"
+slice-range slRun "var u = new Uint8Array([1, 2, 3, 4]); new Uint8Array(u.buffer.slice(1, 3)).join()" => "2,3"
+slice-negative slRun "var u = new Uint8Array([1, 2, 3, 4]); new Uint8Array(u.buffer.slice(-3, -1)).join()" => "2,3"
+slice-empty slRun "new ArrayBuffer(4).slice(3, 1).byteLength" => 0
+slice-past-end slRun "new ArrayBuffer(4).slice(2, 100).byteLength" => 2
+slice-copy-not-shared slRun "var b = new ArrayBuffer(2); var c = b.slice(); new Uint8Array(c)[0] = 9; new Uint8Array(b)[0]" => 0
+slice-new-buffer slRun "var b = new ArrayBuffer(2); b.slice() !== b" => true
+slice-fixed-from-resizable slRun "new ArrayBuffer(2, { maxByteLength: 4 }).slice().resizable" => false
+slice-species slRun "class B extends ArrayBuffer {} new B(4).slice(1) instanceof B" => true
+slice-species-same slRun "var b = new ArrayBuffer(4); b.constructor = { [Symbol.species]: function () { return b; } }; b.slice()" => throws TypeError
+slice-species-short slRun "var b = new ArrayBuffer(4); b.constructor = { [Symbol.species]: function () { return new ArrayBuffer(1); } }; b.slice()" => throws TypeError
+slice-species-longer slRun "var b = new ArrayBuffer(4); b.constructor = { [Symbol.species]: function () { return new ArrayBuffer(8); } }; b.slice(0, 2).byteLength" => 8
+slice-species-not-buffer slRun "var b = new ArrayBuffer(4); b.constructor = { [Symbol.species]: function () { return {}; } }; b.slice()" => throws TypeError
+slice-species-detaches hostRun "var b = new ArrayBuffer(4); b.constructor = { [Symbol.species]: function (n) { $262.detachArrayBuffer(b); return new ArrayBuffer(n); } }; b.slice()" => throws TypeError
+slice-ctor-undefined slRun "var b = new ArrayBuffer(4); b.constructor = undefined; Object.getPrototypeOf(b.slice()) === ArrayBuffer.prototype" => true
+slice-ctor-not-object slRun "var b = new ArrayBuffer(4); b.constructor = 1; b.slice()" => throws TypeError
+slice-not-buffer slRun "ArrayBuffer.prototype.slice.call({})" => throws TypeError
+slice-length slRun "ArrayBuffer.prototype.slice.length" => 2
+
+# transfer and transferToFixedLength (ArrayBufferCopyAndDetach)
+tr-moves slRun "var b = new ArrayBuffer(3); new Uint8Array(b).set([1, 2, 3]); var c = b.transfer(); [b.detached, c.byteLength, new Uint8Array(c).join()].join(';')" => "true;3;1,2,3"
+tr-shorter slRun "var b = new ArrayBuffer(3); new Uint8Array(b).set([1, 2, 3]); new Uint8Array(b.transfer(2)).join()" => "1,2"
+tr-longer slRun "var b = new ArrayBuffer(2); new Uint8Array(b).set([1, 2]); new Uint8Array(b.transfer(4)).join()" => "1,2,0,0"
+tr-keeps-resizable slRun "var c = new ArrayBuffer(2, { maxByteLength: 8 }).transfer(); [c.resizable, c.maxByteLength].join()" => "true,8"
+tr-resizable-above-max slRun "new ArrayBuffer(2, { maxByteLength: 8 }).transfer(9)" => throws RangeError
+tr-fixed slRun "var c = new ArrayBuffer(2, { maxByteLength: 8 }).transferToFixedLength(); [c.resizable, c.byteLength].join()" => "false,2"
+tr-fixed-length slRun "new ArrayBuffer(2, { maxByteLength: 8 }).transferToFixedLength(5).byteLength" => 5
+tr-detached hostRun "var b = new ArrayBuffer(2); $262.detachArrayBuffer(b); b.transfer()" => throws TypeError
+tr-detached-twice slRun "var b = new ArrayBuffer(2); b.transfer(); b.transfer()" => throws TypeError
+tr-coerce-before-check hostRun "var log = []; var b = new ArrayBuffer(2); $262.detachArrayBuffer(b); try { b.transfer({ valueOf() { log.push('v'); return 1; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "v,TypeError"
+tr-negative slRun "new ArrayBuffer(2).transfer(-1)" => throws RangeError
+tr-proto slRun "class B extends ArrayBuffer {} Object.getPrototypeOf(new B(1).transfer()) === ArrayBuffer.prototype" => true
+tr-views-follow slRun "var b = new ArrayBuffer(2); var u = new Uint8Array(b); b.transfer(); u.length" => 0
+tr-zero slRun "var b = new ArrayBuffer(2); var c = b.transfer(0); [b.detached, c.byteLength].join()" => "true,0"
+tr-not-buffer slRun "ArrayBuffer.prototype.transfer.call({})" => throws TypeError
+tr-limit slRun "new ArrayBuffer(1).transfer(268435457)" => throws RangeError
+
+# the getters' receivers
+get-bytelength-not-buffer slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call({})" => throws TypeError
+get-bytelength-dataview slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get.call(new DataView(new ArrayBuffer(1)))" => throws TypeError
+get-detached-not-buffer slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get.call(1)" => throws TypeError
+get-no-setter slRun "Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').set" => undefined
+get-names slRun "['byteLength', 'maxByteLength', 'resizable', 'detached'].map(n => Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, n).get.name).join()" => "get byteLength,get maxByteLength,get resizable,get detached"
+
+# DataView's constructor
+dv-whole slRun "var d = new DataView(new ArrayBuffer(8)); [d.byteOffset, d.byteLength].join()" => "0,8"
+dv-offset slRun "var d = new DataView(new ArrayBuffer(8), 3); [d.byteOffset, d.byteLength].join()" => "3,5"
+dv-offset-length slRun "var d = new DataView(new ArrayBuffer(8), 2, 4); [d.byteOffset, d.byteLength].join()" => "2,4"
+dv-offset-at-end slRun "new DataView(new ArrayBuffer(8), 8).byteLength" => 0
+dv-offset-past-end slRun "new DataView(new ArrayBuffer(8), 9)" => throws RangeError
+dv-length-past-end slRun "new DataView(new ArrayBuffer(8), 4, 5)" => throws RangeError
+dv-offset-negative slRun "new DataView(new ArrayBuffer(8), -1)" => throws RangeError
+dv-not-buffer slRun "new DataView({})" => throws TypeError
+dv-typed-not-buffer slRun "new DataView(new Uint8Array(4))" => throws TypeError
+dv-call slRun "DataView(new ArrayBuffer(1))" => throws TypeError
+dv-length-undefined slRun "new DataView(new ArrayBuffer(8), 2, undefined).byteLength" => 6
+dv-buffer slRun "var b = new ArrayBuffer(2); new DataView(b).buffer === b" => true
+dv-proto slRun "Object.getPrototypeOf(new DataView(new ArrayBuffer(1))) === DataView.prototype" => true
+dv-tag slRun "Object.prototype.toString.call(new DataView(new ArrayBuffer(1)))" => "[object DataView]"
+dv-length-prop slRun "DataView.length" => 1
+dv-offset-before-buffer-check slRun "var log = []; try { new DataView({}, { valueOf() { log.push('off'); return 0; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "TypeError"
+dv-proto-detaches hostRun "var b = new ArrayBuffer(4); var F = function () {}.bind(); Object.defineProperty(F, 'prototype', { get() { $262.detachArrayBuffer(b); return DataView.prototype; } }); Reflect.construct(DataView, [b], F)" => throws TypeError
+dv-length-tracking slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 1); b.resize(8); d.byteLength" => 7
+dv-length-fixed-on-resizable slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 1, 2); b.resize(8); d.byteLength" => 2
+dv-out-of-bounds slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 1, 2); b.resize(2); [d.byteLength, d.byteOffset].join()" => "0,0"
+dv-out-of-bounds-get slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 1, 2); b.resize(2); d.getUint8(0)" => throws TypeError
+dv-back-in-bounds slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 1, 2); b.resize(2); b.resize(3); [d.byteLength, d.byteOffset].join()" => "2,1"
+dv-tracking-shrink-offset slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 3); b.resize(3); d.byteLength" => 0
+dv-tracking-below-offset slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b, 3); b.resize(2); d.getInt8(0)" => throws TypeError
+dv-getter-not-view slRun "Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get.call(new ArrayBuffer(1))" => throws TypeError
+dv-get-not-view slRun "DataView.prototype.getInt8.call(new Int8Array(1), 0)" => throws TypeError
+
+# GetViewValue: the index's checks, the byte order (big-endian unless littleEndian is truthy)
+gv-int8 slRun "var d = new DataView(new Uint8Array([0xFF]).buffer); d.getInt8(0)" => -1
+gv-uint8 slRun "var d = new DataView(new Uint8Array([0xFF]).buffer); d.getUint8(0)" => 255
+gv-uint16-be slRun "var d = new DataView(new Uint8Array([1, 2]).buffer); d.getUint16(0)" => 258
+gv-uint16-le slRun "var d = new DataView(new Uint8Array([1, 2]).buffer); d.getUint16(0, true)" => 513
+gv-int16-neg slRun "var d = new DataView(new Uint8Array([0x80, 0x00]).buffer); d.getInt16(0)" => -32768
+gv-uint32-be slRun "var d = new DataView(new Uint8Array([0x12, 0x34, 0x56, 0x78]).buffer); d.getUint32(0)" => 305419896
+gv-uint32-le slRun "var d = new DataView(new Uint8Array([0x12, 0x34, 0x56, 0x78]).buffer); d.getUint32(0, 1)" => 2018915346
+gv-int32-neg slRun "var d = new DataView(new Uint8Array([0xFF, 0xFF, 0xFF, 0xFE]).buffer); d.getInt32(0)" => -2
+gv-uint32-max slRun "var d = new DataView(new Uint8Array([0xFF, 0xFF, 0xFF, 0xFF]).buffer); d.getUint32(0)" => 4294967295
+gv-le-string slRun "var d = new DataView(new Uint8Array([1, 2]).buffer); d.getUint16(0, 'false')" => 513
+gv-le-zero slRun "var d = new DataView(new Uint8Array([1, 2]).buffer); d.getUint16(0, 0)" => 258
+gv-offset slRun "var d = new DataView(new Uint8Array([9, 1, 2]).buffer, 1); d.getUint16(0)" => 258
+gv-index-fraction slRun "var d = new DataView(new Uint8Array([1, 2]).buffer); d.getUint8(1.9)" => 2
+gv-index-string slRun "var d = new DataView(new Uint8Array([1, 2]).buffer); d.getUint8('1')" => 2
+gv-index-none slRun "var d = new DataView(new Uint8Array([7]).buffer); d.getUint8()" => 7
+gv-index-negative slRun "new DataView(new ArrayBuffer(4)).getUint8(-1)" => throws RangeError
+gv-index-past slRun "new DataView(new ArrayBuffer(4)).getUint8(4)" => throws RangeError
+gv-index-straddles slRun "new DataView(new ArrayBuffer(4)).getUint32(1)" => throws RangeError
+gv-index-last slRun "new DataView(new ArrayBuffer(4)).getUint16(2)" => 0
+gv-index-infinity slRun "new DataView(new ArrayBuffer(4)).getUint8(Infinity)" => throws RangeError
+gv-detached-after-index hostRun "var b = new ArrayBuffer(4); var d = new DataView(b); d.getUint8({ valueOf() { $262.detachArrayBuffer(b); return 0; } })" => throws TypeError
+gv-index-before-le slRun "var log = []; var d = new DataView(new ArrayBuffer(4)); d.getUint16({ valueOf() { log.push('i'); return 0; } }, { valueOf() { log.push('le'); return 1; } }); log.join()" => "i"
+gv-float32-one slRun "var d = new DataView(new Uint8Array([0x3F, 0x80, 0, 0]).buffer); d.getFloat32(0)" => 1
+gv-float32-le slRun "var d = new DataView(new Uint8Array([0, 0, 0x80, 0x3F]).buffer); d.getFloat32(0, true)" => 1
+gv-float32-neg-zero slRun "var d = new DataView(new Uint8Array([0x80, 0, 0, 0]).buffer); Object.is(d.getFloat32(0), -0)" => true
+gv-float32-inf slRun "var d = new DataView(new Uint8Array([0xFF, 0x80, 0, 0]).buffer); d.getFloat32(0)" => -Infinity
+gv-float32-nan slRun "var d = new DataView(new Uint8Array([0x7F, 0xC0, 0, 0]).buffer); d.getFloat32(0)" => NaN
+gv-float32-nan-payload slRun "var d = new DataView(new Uint8Array([0xFF, 0xFF, 0xFF, 0xFF]).buffer); d.getFloat32(0)" => NaN
+gv-float32-tenth slRun "var d = new DataView(new Uint8Array([0x3D, 0xCC, 0xCC, 0xCD]).buffer); d.getFloat32(0) === Math.fround(0.1)" => true
+gv-float32-denormal slRun "var d = new DataView(new Uint8Array([0, 0, 0, 1]).buffer); d.getFloat32(0) === 2 ** -149" => true
+gv-float64-one slRun "var d = new DataView(new Uint8Array([0x3F, 0xF0, 0, 0, 0, 0, 0, 0]).buffer); d.getFloat64(0)" => 1
+gv-float64-le slRun "var d = new DataView(new Uint8Array([0, 0, 0, 0, 0, 0, 0xF0, 0x3F]).buffer); d.getFloat64(0, true)" => 1
+gv-float64-two slRun "var d = new DataView(new Uint8Array([0x40, 0, 0, 0, 0, 0, 0, 0]).buffer); d.getFloat64(0)" => 2
+gv-float64-min slRun "var d = new DataView(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 1]).buffer); d.getFloat64(0) === Number.MIN_VALUE" => true
+gv-float64-max slRun "var d = new DataView(new Uint8Array([0x7F, 0xEF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).buffer); d.getFloat64(0) === Number.MAX_VALUE" => true
+gv-float16-one slRun "var d = new DataView(new Uint8Array([0x3C, 0x00]).buffer); d.getFloat16(0)" => 1
+gv-float16-le slRun "var d = new DataView(new Uint8Array([0x00, 0x3C]).buffer); d.getFloat16(0, true)" => 1
+gv-float16-max slRun "var d = new DataView(new Uint8Array([0x7B, 0xFF]).buffer); d.getFloat16(0)" => 65504
+gv-float16-min-sub slRun "var d = new DataView(new Uint8Array([0x00, 0x01]).buffer); d.getFloat16(0) === 2 ** -24" => true
+gv-float16-inf slRun "var d = new DataView(new Uint8Array([0x7C, 0x00]).buffer); d.getFloat16(0)" => Infinity
+gv-float16-nan slRun "var d = new DataView(new Uint8Array([0x7E, 0x00]).buffer); d.getFloat16(0)" => NaN
+gv-float16-neg-two slRun "var d = new DataView(new Uint8Array([0xC0, 0x00]).buffer); d.getFloat16(0)" => -2
+gv-float16-third slRun "var d = new DataView(new Uint8Array([0x35, 0x55]).buffer); d.getFloat16(0)" => 0.333251953125
+gv-bigint64 slRun "var d = new DataView(new Uint8Array([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).buffer); d.getBigInt64(0)" => -1n
+gv-biguint64 slRun "var d = new DataView(new Uint8Array([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).buffer); d.getBigUint64(0)" => 18446744073709551615n
+gv-bigint64-be slRun "var d = new DataView(new Uint8Array([0, 0, 0, 0, 0, 0, 1, 2]).buffer); d.getBigInt64(0)" => 258n
+gv-bigint64-le slRun "var d = new DataView(new Uint8Array([1, 2, 0, 0, 0, 0, 0, 0]).buffer); d.getBigInt64(0, true)" => 513n
+gv-bigint64-min slRun "var d = new DataView(new Uint8Array([0x80, 0, 0, 0, 0, 0, 0, 0]).buffer); d.getBigInt64(0)" => -9223372036854775808n
+
+# SetViewValue: ToNumber or ToBigInt of the value first, then the index's check; the conversions
+sv-returns slRun "new DataView(new ArrayBuffer(1)).setUint8(0, 1)" => undefined
+sv-uint8-wrap slRun "var d = new DataView(new ArrayBuffer(1)); d.setUint8(0, 257); d.getUint8(0)" => 1
+sv-int8-wrap slRun "var d = new DataView(new ArrayBuffer(1)); d.setInt8(0, 128); d.getInt8(0)" => -128
+sv-uint8-negative slRun "var d = new DataView(new ArrayBuffer(1)); d.setUint8(0, -1); d.getUint8(0)" => 255
+sv-uint8-fraction slRun "var d = new DataView(new ArrayBuffer(1)); d.setUint8(0, 2.9); d.getUint8(0)" => 2
+sv-uint8-neg-fraction slRun "var d = new DataView(new ArrayBuffer(1)); d.setUint8(0, -2.9); d.getUint8(0)" => 254
+sv-uint8-nan slRun "var d = new DataView(new ArrayBuffer(1)); d.setUint8(0, 5); d.setUint8(0, NaN); d.getUint8(0)" => 0
+sv-uint8-inf slRun "var d = new DataView(new ArrayBuffer(1)); d.setUint8(0, 5); d.setUint8(0, Infinity); d.getUint8(0)" => 0
+sv-uint16-be-bytes slRun "var b = new ArrayBuffer(2); new DataView(b).setUint16(0, 0x0102); new Uint8Array(b).join()" => "1,2"
+sv-uint16-le-bytes slRun "var b = new ArrayBuffer(2); new DataView(b).setUint16(0, 0x0102, true); new Uint8Array(b).join()" => "2,1"
+sv-int32-be-bytes slRun "var b = new ArrayBuffer(4); new DataView(b).setInt32(0, -2); new Uint8Array(b).join()" => "255,255,255,254"
+sv-uint32-wrap slRun "var d = new DataView(new ArrayBuffer(4)); d.setUint32(0, 2 ** 32 + 5); d.getUint32(0)" => 5
+sv-int16-big slRun "var d = new DataView(new ArrayBuffer(2)); d.setInt16(0, 40000); d.getInt16(0)" => -25536
+sv-float32-bytes slRun "var b = new ArrayBuffer(4); new DataView(b).setFloat32(0, 1.5); new Uint8Array(b).join()" => "63,192,0,0"
+sv-float32-round slRun "var d = new DataView(new ArrayBuffer(4)); d.setFloat32(0, 0.1); d.getFloat32(0) === Math.fround(0.1)" => true
+sv-float32-overflow slRun "var d = new DataView(new ArrayBuffer(4)); d.setFloat32(0, 1e40); d.getFloat32(0)" => Infinity
+sv-float32-neg-zero slRun "var b = new ArrayBuffer(4); new DataView(b).setFloat32(0, -0); new Uint8Array(b).join()" => "128,0,0,0"
+impl-nan-float32-bytes slRun "var b = new ArrayBuffer(4); new DataView(b).setFloat32(0, NaN); new Uint8Array(b).join()" => "127,192,0,0"
+sv-float64-bytes slRun "var b = new ArrayBuffer(8); new DataView(b).setFloat64(0, -2); new Uint8Array(b).join()" => "192,0,0,0,0,0,0,0"
+sv-float64-le-bytes slRun "var b = new ArrayBuffer(8); new DataView(b).setFloat64(0, 1, true); new Uint8Array(b).join()" => "0,0,0,0,0,0,240,63"
+impl-nan-float64-bytes slRun "var b = new ArrayBuffer(8); new DataView(b).setFloat64(0, NaN); new Uint8Array(b).join()" => "127,248,0,0,0,0,0,0"
+sv-float16-bytes slRun "var b = new ArrayBuffer(2); new DataView(b).setFloat16(0, 1); new Uint8Array(b).join()" => "60,0"
+sv-float16-le-bytes slRun "var b = new ArrayBuffer(2); new DataView(b).setFloat16(0, -2, true); new Uint8Array(b).join()" => "0,192"
+impl-nan-float16-bytes slRun "var b = new ArrayBuffer(2); new DataView(b).setFloat16(0, NaN); new Uint8Array(b).join()" => "126,0"
+sv-float16-overflow slRun "var d = new DataView(new ArrayBuffer(2)); d.setFloat16(0, 65520); d.getFloat16(0)" => Infinity
+sv-float16-max-round slRun "var d = new DataView(new ArrayBuffer(2)); d.setFloat16(0, 65519); d.getFloat16(0)" => 65504
+sv-float16-even slRun "var d = new DataView(new ArrayBuffer(2)); d.setFloat16(0, 1 + 2 ** -11); d.getFloat16(0)" => 1
+sv-float16-odd-up slRun "var d = new DataView(new ArrayBuffer(2)); d.setFloat16(0, 1 + 3 * 2 ** -11); d.getFloat16(0) === 1 + 2 ** -9" => true
+sv-float16-underflow slRun "var d = new DataView(new ArrayBuffer(2)); d.setFloat16(0, 2 ** -26); d.getFloat16(0)" => 0
+sv-float16-sub-half-up slRun "var d = new DataView(new ArrayBuffer(2)); d.setFloat16(0, 2 ** -25 + 2 ** -30); d.getFloat16(0) === 2 ** -24" => true
+sv-float16-neg-zero slRun "var b = new ArrayBuffer(2); new DataView(b).setFloat16(0, -0); new Uint8Array(b).join()" => "128,0"
+sv-bigint64 slRun "var d = new DataView(new ArrayBuffer(8)); d.setBigInt64(0, -1n); d.getBigUint64(0)" => 18446744073709551615n
+sv-biguint64-wrap slRun "var d = new DataView(new ArrayBuffer(8)); d.setBigUint64(0, 2n ** 64n + 3n); d.getBigUint64(0)" => 3n
+sv-bigint64-wrap slRun "var d = new DataView(new ArrayBuffer(8)); d.setBigInt64(0, 2n ** 63n); d.getBigInt64(0)" => -9223372036854775808n
+sv-bigint64-le-bytes slRun "var b = new ArrayBuffer(8); new DataView(b).setBigInt64(0, 258n, true); new Uint8Array(b).join()" => "2,1,0,0,0,0,0,0"
+sv-bigint64-number slRun "new DataView(new ArrayBuffer(8)).setBigInt64(0, 1)" => throws TypeError
+sv-bigint64-string slRun "var d = new DataView(new ArrayBuffer(8)); d.setBigInt64(0, '0x10'); d.getBigInt64(0)" => 16n
+sv-bigint64-bool slRun "var d = new DataView(new ArrayBuffer(8)); d.setBigInt64(0, true); d.getBigInt64(0)" => 1n
+sv-number-bigint slRun "new DataView(new ArrayBuffer(8)).setInt8(0, 1n)" => throws TypeError
+sv-value-before-index slRun "var log = []; try { new DataView(new ArrayBuffer(1)).setUint8({ valueOf() { log.push('i'); return 5; } }, { valueOf() { log.push('v'); return 1; } }); } catch (e) { log.push(e.constructor.name); } log.join()" => "i,v,RangeError"
+sv-index-negative slRun "new DataView(new ArrayBuffer(1)).setUint8(-1, 0)" => throws RangeError
+sv-index-past slRun "new DataView(new ArrayBuffer(4)).setUint16(3, 0)" => throws RangeError
+sv-detached-in-value hostRun "var b = new ArrayBuffer(4); var d = new DataView(b); d.setUint8(0, { valueOf() { $262.detachArrayBuffer(b); return 1; } })" => throws TypeError
+sv-offset slRun "var b = new ArrayBuffer(4); new DataView(b, 2).setUint8(1, 9); new Uint8Array(b).join()" => "0,0,0,9"
+sv-shrunk-in-value slRun "var b = new ArrayBuffer(4, { maxByteLength: 8 }); var d = new DataView(b); d.setUint8(3, { valueOf() { b.resize(2); return 1; } })" => throws RangeError
+sv-grown-tracking slRun "var b = new ArrayBuffer(2, { maxByteLength: 8 }); var d = new DataView(b); b.resize(4); d.setUint16(2, 0x0304); new Uint8Array(b).join()" => "0,0,3,4"
+sv-roundtrip-uint32-le slRun "var d = new DataView(new ArrayBuffer(4)); d.setUint32(0, 0xDEADBEEF, true); d.getUint32(0, true)" => 3735928559
+sv-roundtrip-cross-order slRun "var d = new DataView(new ArrayBuffer(4)); d.setUint32(0, 0x01020304, true); d.getUint32(0)" => 67305985
+sv-names slRun "['getFloat16', 'setFloat16', 'getBigInt64', 'setBigUint64'].map(n => n + ':' + DataView.prototype[n].length).join()" => "getFloat16:1,setFloat16:2,getBigInt64:1,setBigUint64:2"

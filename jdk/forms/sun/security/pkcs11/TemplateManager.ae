@@ -1,0 +1,133 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/TemplateManager.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.util ArrayList Arrays List Map)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(sun.security.pkcs11.wrapper CK_ATTRIBUTE Functions PKCS11Constants))
+
+(defclass ^:final TemplateManager
+  (field ^:private ^:static ^:final ^boolean DEBUG false)
+
+  (field ^:static ^:final ^String O_ANY "*")
+
+  (field ^:static ^:final ^String O_IMPORT "import")
+
+  (field ^:static ^:final ^String O_GENERATE "generate")
+
+  (defclass ^:private ^:static KeyAndTemplate
+    (field ^:final ^TemplateKey key)
+
+    (field ^:final ^Template template)
+
+    (constructor [this ^TemplateKey key ^Template template]
+      (set! (.-key this) key)
+      (set! (.-template this) template)))
+
+  (field ^:private ^:final ^{:tag (List KeyAndTemplate)} primitiveTemplates)
+
+  (field ^:private ^:final ^{:tag (Map TemplateKey Template)} compositeTemplates)
+
+  (constructor [this]
+    (set! primitiveTemplates (^:diamond ArrayList.))
+    (set! compositeTemplates (^:diamond ConcurrentHashMap.)))
+
+  (method addTemplate ^void [this ^String op ^long objectClass ^long keyAlgorithm
+                             ^CK_ATTRIBUTE/1 attrs]
+    (let [key (TemplateKey. op objectClass keyAlgorithm)
+          template (Template. attrs)]
+      (when DEBUG (.println System/out (java-str "Adding " key " -> " template)))
+      (.add primitiveTemplates (KeyAndTemplate. key template))))
+
+  (method ^:private getTemplate ^Template [this ^TemplateKey key]
+    (let [^:mutable template (cast Template (.get compositeTemplates key))]
+      (when (nil? template)
+        (set! template (.buildCompositeTemplate this key))
+        (.put compositeTemplates key template))
+      template))
+
+  (method getAttributes ^CK_ATTRIBUTE/1 [this ^String op ^long type ^long alg ^CK_ATTRIBUTE/1 attrs]
+    (let [key (TemplateKey. op type alg)
+          template (.getTemplate this key)
+          newAttrs (.getAttributes template attrs)]
+      (when DEBUG (.println System/out (java-str key " -> " (Arrays/asList newAttrs))))
+      newAttrs))
+
+  (method ^:private buildCompositeTemplate ^Template [this ^TemplateKey key]
+    (let [comp (Template.)]
+      (for-each [^KeyAndTemplate entry primitiveTemplates]
+        (when (.appliesTo (.-key entry) key) (.add comp (.-template entry))))
+      comp))
+
+  (defclass ^:private ^:static ^:final TemplateKey
+    (field ^:final ^String operation)
+
+    (field ^:final ^long keyType)
+
+    (field ^:final ^long keyAlgorithm)
+
+    (constructor [this ^String operation ^long keyType ^long keyAlgorithm]
+      (set! (.-operation this) operation)
+      (set! (.-keyType this) keyType)
+      (set! (.-keyAlgorithm this) keyAlgorithm))
+
+    (method ^:public equals ^boolean [this obj]
+      (if (identical? this obj)
+          true
+          (if-instance [^TemplateKey other obj]
+            (let [match (and (and (.equals (.-operation this) (.-operation other))
+                                  (== (.-keyType this) (.-keyType other)))
+                             (== (.-keyAlgorithm this) (.-keyAlgorithm other)))]
+              match)
+            false)))
+
+    (method ^:public hashCode ^int [this]
+      (unchecked-add-int (unchecked-add-int (.hashCode operation) (unchecked-int keyType))
+                         (unchecked-int keyAlgorithm)))
+
+    (method appliesTo ^boolean [this ^TemplateKey key]
+      (when (or (.equals operation O_ANY) (.equals operation (.-operation key)))
+        (when (or (== keyType PKCS11Constants/PCKO_ANY) (== keyType (.-keyType key)))
+          (when (or (== keyAlgorithm PKCS11Constants/PCKK_ANY)
+                    (== keyAlgorithm (.-keyAlgorithm key)))
+            (return true))))
+      false)
+
+    (method ^:public toString ^String [this]
+      (java-str "("
+                operation
+                ","
+                (Functions/getObjectClassName keyType)
+                ","
+                (Functions/getKeyName keyAlgorithm)
+                ")")))
+
+  (defclass ^:private ^:static ^:final Template
+    (field ^:private ^:static ^:final ^CK_ATTRIBUTE/1 A0 (new CK_ATTRIBUTE/1 0))
+
+    (field ^:private ^CK_ATTRIBUTE/1 attributes)
+
+    (constructor [this] (set! attributes A0))
+
+    (constructor [this ^CK_ATTRIBUTE/1 attributes]
+      (set! (.-attributes this) attributes))
+
+    (method add ^void [this ^Template template]
+      (set! attributes (.getAttributes this (.-attributes template))))
+
+    (method getAttributes ^CK_ATTRIBUTE/1 [this ^CK_ATTRIBUTE/1 attrs]
+      (Template/combine attributes attrs))
+
+    (method ^:private ^:static combine ^CK_ATTRIBUTE/1 [^CK_ATTRIBUTE/1 attrs1
+                                                        ^CK_ATTRIBUTE/1 attrs2]
+      (let [^{:tag (List CK_ATTRIBUTE)} attrs (^:diamond ArrayList.)]
+        (for-each [^CK_ATTRIBUTE attr attrs1] (when (some? (.-pValue attr)) (.add attrs attr)))
+        (for-each [^CK_ATTRIBUTE attr2 attrs2]
+          (let [type (.-type attr2)]
+            (for-each [^CK_ATTRIBUTE attr1 attrs1]
+              (when (== (.-type attr1) type) (.remove attrs attr1)))
+            (when (some? (.-pValue attr2)) (.add attrs attr2))))
+        (cast CK_ATTRIBUTE/1 (.toArray attrs A0))))
+
+    (method ^:public toString ^String [this]
+      (.toString (Arrays/asList attributes)))))

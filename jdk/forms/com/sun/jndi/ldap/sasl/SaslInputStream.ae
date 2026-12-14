@@ -1,0 +1,111 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/sasl/SaslInputStream.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.sasl)
+
+(import '(java.io EOFException IOException InputStream)
+        '(javax.security.sasl Sasl SaslClient SaslException))
+
+(defclass ^:public SaslInputStream
+  :extends InputStream
+
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^byte/1 saslBuffer)
+
+  (field ^:private ^byte/1 lenBuf (new byte/1 4))
+
+  (field ^:private ^byte/1 buf (new byte/1 0))
+
+  (field ^:private ^int bufPos 0)
+
+  (field ^:private ^InputStream in)
+
+  (field ^:private ^SaslClient sc)
+
+  (field ^:private ^int recvMaxBufSize 65536)
+
+  (constructor :throws [SaslException] [this ^SaslClient sc ^InputStream in]
+    (super.)
+    (set! (.-in this) in)
+    (set! (.-sc this) sc)
+    (let [str (cast String (.getNegotiatedProperty sc Sasl/MAX_BUFFER))]
+      (when (some? str)
+        (try
+          (set! recvMaxBufSize (Integer/parseInt str))
+          (catch NumberFormatException e
+            (throw
+              (SaslException.
+                (java-str (java-str Sasl/MAX_BUFFER " property must be numeric string: ") str))))))
+      (set! saslBuffer (new byte/1 recvMaxBufSize))))
+
+  (method ^:public read :throws [IOException] ^int [this]
+    (let [inBuf (new byte/1 1)
+          count (.read this inBuf 0 1)]
+      (if (> count 0) (bit-and-int (aget inBuf 0) 0xff) -1)))
+
+  (method ^:public read :throws [IOException] ^int [this ^byte/1 inBuf ^int start ^int count]
+    (when (>= bufPos (alength buf))
+      (let [^:mutable actual (.fill this)]
+        (while (== actual 0) (set! actual (.fill this)))
+        (when (== actual -1) (return -1))))
+    (let [avail (unchecked-subtract-int (alength buf) bufPos)]
+      (if (> count avail)
+          (do (System/arraycopy buf bufPos inBuf start avail) (set! bufPos (alength buf)) avail)
+          (do
+            (System/arraycopy buf bufPos inBuf start count)
+            (set! bufPos (unchecked-add-int bufPos count))
+            count))))
+
+  (method ^:private fill :throws [IOException] ^int [this]
+    (let [^:mutable actual (.readFully this lenBuf 4)]
+      (if (not (== actual 4))
+          -1
+          (let [len (SaslInputStream/networkByteOrderToInt lenBuf 0 4)]
+            (when (> len recvMaxBufSize)
+              (throw (IOException. (java-str len
+                                             "exceeds the negotiated receive buffer size limit:"
+                                             recvMaxBufSize))))
+            (when debug (.println System/err (java-str "reading " len " bytes from network")))
+            (set! actual (.readFully this saslBuffer len))
+            (when-not (== actual len)
+              (throw (EOFException.
+                       (java-str "Expecting to read "
+                                 len
+                                 " bytes but got "
+                                 actual
+                                 " bytes before EOF"))))
+            (set! buf (.unwrap sc saslBuffer 0 len))
+            (set! bufPos 0)
+            (alength buf)))))
+
+  (method ^:private readFully :throws [IOException] ^int [this ^byte/1 inBuf ^:mutable ^int total]
+    (let [^:mutable ^int count 0
+          ^:mutable ^int pos 0]
+      (when debug (.println System/err (java-str "readFully " total " from " in)))
+      (while (> total 0)
+        (set! count (.read in inBuf pos total))
+        (when debug (.println System/err (java-str "readFully read " count)))
+        (when (== count -1) (return (if (== pos 0) -1 pos)))
+        (set! pos (unchecked-add-int pos count))
+        (set! total (unchecked-subtract-int total count)))
+      pos))
+
+  (method ^:public available :throws [IOException] ^int [this]
+    (unchecked-subtract-int (alength buf) bufPos))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (let [^:mutable ^SaslException save nil]
+      (try (.dispose sc) (catch SaslException e (set! save e)))
+      (.close in)
+      (when (some? save) (throw save))))
+
+  (method ^:private ^:static networkByteOrderToInt ^int [^byte/1 buf ^int start ^int count]
+    (when (> count 4) (throw (IllegalArgumentException. "Cannot handle more than 4 bytes")))
+    (let [^:mutable ^int answer 0]
+      (loop [^int i 0]
+        (when (< i count)
+          (set! answer (bit-shift-left-int answer 8))
+          (set! answer
+                (bit-or-int answer (bit-and-int (int (aget buf (unchecked-add-int start i))) 0xff)))
+          (recur (unchecked-inc-int i))))
+      answer)))

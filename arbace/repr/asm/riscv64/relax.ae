@@ -1,0 +1,166 @@
+(ns arbace.repr.asm.riscv64.relax
+  "RV3's branch relaxation, where MC does it (doc/asm/RISCV64-SURVEY.md §2.3, \"As built: RV3\"): a section's layout to a fixed
+  point as MCAssembler relaxes it, after llvm-project 23.1.5's RISCVAsmBackend.cpp (fixupNeedsRelaxationAdvanced,
+  getRelaxedOpcode, relaxInstruction; Apache-2.0 WITH LLVM-exception) and RISCVMCCodeEmitter.cpp's expandLongCondBr: a
+  compressed branch or jump whose target is out of its range, or not resolved in the section, becomes its 32-bit form (C.BEQZ
+  and C.BNEZ to BEQ and BNE, C.J and C.JAL to JAL); a conditional branch likewise becomes PseudoLongB*, the inverted branch over a
+  JAL (8 bytes; 6 when Zca and the test is against x0 with a register of x8-x15, the inverted branch then C.BEQZ or C.BNEZ);
+  relaxation only grows an instruction, so the layout converges. A target defined in the section is resolved and its
+  offset written; any other stays a fixup (RV5's relocation). .option exact (FeatureExactAssembly) relaxes nothing.
+
+  `layout` takes a file's items and arbace.repr.asm.riscv64.enc/assemble-items' results for one section (the file's first)
+  and gives each instruction its offset, size and final word."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.repr.asm.gnu :as gnu]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private fixup-kind
+  "The fixup an instruction's symbolic target takes (RISCVMCCodeEmitter::getImmOpValue's formats), and its range."
+  {"BEQ" [:branch -4096 4094] "BNE" [:branch -4096 4094] "BLT" [:branch -4096 4094] "BGE" [:branch -4096 4094]
+   "BLTU" [:branch -4096 4094] "BGEU" [:branch -4096 4094]
+   "JAL" [:jal -1048576 1048574]
+   "C_BEQZ" [:rvc-branch -256 254] "C_BNEZ" [:rvc-branch -256 254]
+   "C_J" [:rvc-jump -2048 2046] "C_JAL" [:rvc-jump -2048 2046]})
+
+(def ^:private relaxed
+  {"C_BEQZ" "BEQ" "C_BNEZ" "BNE" "C_J" "JAL" "C_JAL" "JAL"
+   "BEQ" "PseudoLongBEQ" "BNE" "PseudoLongBNE" "BLT" "PseudoLongBLT" "BGE" "PseudoLongBGE" "BLTU" "PseudoLongBLTU"
+   "BGEU" "PseudoLongBGEU"})
+
+(def ^:private inverted
+  {"PseudoLongBEQ" "BNE" "PseudoLongBNE" "BEQ" "PseudoLongBLT" "BGE" "PseudoLongBGE" "BLT" "PseudoLongBLTU" "BGEU" "PseudoLongBGEU" "BLTU"})
+
+(defn- target-of
+  "The target operand of a branch or jump MCInst (its expression operand), or nil."
+  [mc]
+  (some (fn [[_ x]] (:expr x)) (:v mc)))
+
+(defn- uncompress
+  "RISCVRVC::uncompress for C.BEQZ, C.BNEZ, C.J, C.JAL: the 32-bit MCInst."
+  [mc]
+  (let [v (:v mc) t {:expr (target-of mc)}]
+    (case (:op mc)
+      "C_BEQZ" (enc/mc "BEQ" (v "rs1") {:reg [:x 0]} t)
+      "C_BNEZ" (enc/mc "BNE" (v "rs1") {:reg [:x 0]} t)
+      "C_J" (enc/mc "JAL" {:reg [:x 0]} t)
+      "C_JAL" (enc/mc "JAL" {:reg [:x 1]} t))))
+
+(defn- long-size [st mc]
+  (let [r1 (:reg ((:v mc) "rs1")) r2 (:reg ((:v mc) "rs2"))
+        eq? (#{"PseudoLongBEQ" "PseudoLongBNE"} (:op mc))
+        c? (and eq? (enc/has? st "FeatureStdExtZca")
+                (or (and (<= 8 (long (second r1)) 15) (= r2 [:x 0])) (and (<= 8 (long (second r2)) 15) (= r1 [:x 0]))))]
+    (if c? 6 8)))
+
+(defn- size-of [st mc e]
+  (cond (str/starts-with? (:op mc) "PseudoLong") (long-size st mc)
+        (not= (:op mc) (:op (:mc e))) (:size ((:insns @enc/table) (:op mc)))
+        :else (:size e)))
+
+(defn- with-imm
+  "The MCInst with its target operand replaced by the immediate `off`."
+  [mc off]
+  (update mc :v (fn [v] (into {} (for [[k x] v] [k (if (:expr x) {:imm off} x)])))))
+
+(defn- encode-long
+  "expandLongCondBr: the inverted branch over a JAL, [WORD SIZE] for the JAL's offset `off` (nil: a fixup)."
+  [st mc off]
+  (let [v (:v mc) r1 (:reg (v "rs1")) r2 (:reg (v "rs2"))
+        eq? (#{"PseudoLongBEQ" "PseudoLongBNE"} (:op mc))
+        [cr ok] (cond (and eq? (enc/has? st "FeatureStdExtZca") (<= 8 (long (second r1)) 15) (= r2 [:x 0])) [r1 true]
+                      (and eq? (enc/has? st "FeatureStdExtZca") (<= 8 (long (second r2)) 15) (= r1 [:x 0])) [r2 true]
+                      :else [nil false])
+        [b bsize] (if ok
+                    [(enc/encode-mc (enc/mc (if (= (:op mc) "PseudoLongBNE") "C_BEQZ" "C_BNEZ") {:reg cr} {:imm 6})) 2]
+                    [(enc/encode-mc (enc/mc (inverted (:op mc)) {:reg r1} {:reg r2} {:imm 8})) 4])
+        j (enc/encode-mc (enc/mc "JAL" {:reg [:x 0]} (if off {:imm (- (long off) bsize)} {:imm 0})))]
+    {:size (+ bsize 4) :word (bit-or (long (:word b)) (bit-shift-left (long (:word j)) (* 8 bsize)))
+     :parts [[(:insn b) 0 bsize] ["JAL" bsize 4]]}))
+
+(defn layout
+  "The first section's layout: [{:item I :offset O :size S :insn NAME :word W :resolved? B :target ADDR}] for each emitted
+  instruction, relaxed to a fixed point, and the labels' offsets."
+  [items results]
+  (let [res (into {} results)
+        ;; the fragments in order: [:insn I J ENTRY] [:label NAME] [:bytes N]
+        frags (vec (mapcat (fn [[i [form]]]
+                             (let [h (when (seq? form) (first form))]
+                               (cond
+                                 (= 'asm/label h) [[:label (enc/sym-name (second form)) i]]
+                                 (= 'asm/fill h) (let [[_ n sz] form] [[:bytes (* (long (or (enc/ev n) 0)) (long (or (enc/ev sz) 1)))]])
+                                 (#{'asm/space 'asm/skip 'asm/zero} h) [[:bytes (long (or (enc/ev (second form)) 0))]]
+                                 (#{'asm/word 'asm/long} h) [[:bytes (* 4 (count (rest form)))]]
+                                 (#{'asm/quad 'asm/dword} h) [[:bytes (* 8 (count (rest form)))]]
+                                 (#{'asm/half 'asm/short} h) [[:bytes (* 2 (count (rest form)))]]
+                                 (= 'asm/byte h) [[:bytes (count (rest form))]]
+                                 (get-in res [i :emitted]) (map-indexed (fn [j e] [:insn i j e]) (get-in res [i :emitted]))
+                                 :else [])))
+                           (map-indexed vector items)))
+        relaxable? (fn [e] (and (:mc e) (fixup-kind (:op (:mc e))) (target-of (:mc e))
+                                (not (enc/has? (:st e) "FeatureExactAssembly"))))]
+    (loop [mcs (into {} (for [[k i j e] frags :when (= k :insn)] [[i j] (:mc e)])) rounds 0]
+      (let [offsets (reductions (fn [o [k i j e :as f]]
+                                  (+ (long o) (long (case k :insn (if (:mc e) (size-of (:st e) (mcs [i j]) e) (:size e)) :bytes (second f) 0))))
+                                0 frags)
+            labels (into {} (for [[[k nm] o] (map vector frags offsets) :when (= k :label)] [nm o]))
+            target (fn [mc o] (let [r (:rel (target-of mc))]
+                                (when (and r (:add r) (nil? (:sub r)) (contains? labels (:add r)))
+                                  (- (+ (long (labels (:add r))) (long (:k r))) (long o)))))
+            grow (for [[[k i j e] o] (map vector frags offsets)
+                       :when (and (= k :insn) (relaxable? e))
+                       :let [mc (mcs [i j])
+                             [_ lo hi] (fixup-kind (:op mc))
+                             d (when lo (target mc o))]
+                       :when (and lo (or (nil? d) (< (long d) (long lo)) (> (long d) (long hi))) (relaxed (:op mc)))]
+                   [[i j] (let [r (relaxed (:op mc))]
+                            (if (str/starts-with? r "PseudoLong") (assoc mc :op r) (uncompress mc)))])]
+        (if (and (seq grow) (< rounds 64))
+          (recur (into mcs grow) (inc rounds))
+          {:labels labels
+           :insns (vec (for [[[k i j e] o] (map vector frags offsets) :when (= k :insn)]
+                         (let [mc (mcs [i j])
+                               d (when (and mc (target-of mc)) (target mc o))]
+                           (cond
+                             (nil? mc) {:item i :offset o :size (:size e) :insn (:insn e) :word (:word e)}
+                             (str/starts-with? (:op mc) "PseudoLong")
+                             (merge {:item i :offset o :insn (:op mc) :resolved? (some? d) :target (when d (+ o d))}
+                                    (encode-long (:st e) mc d))
+                             (and d (fixup-kind (:op mc)))
+                             (let [w (enc/encode-mc (with-imm mc d))]
+                               {:item i :offset o :size (:size w) :insn (:op mc) :word (:word w) :resolved? true :target (+ o d)})
+                             :else (let [w (first (enc/encode (:st e) mc))]
+                                     {:item i :offset o :size (:size w) :insn (:op mc) :word (:word w) :resolved? false})))))})))))
+
+(defn targets
+  "The branch and jump targets a layout states, in order, as llvm-objdump prints them: a relaxed long branch's inverted branch
+  (to the instruction after it) then its JAL (to the target); a resolved branch or jump its target."
+  [{:keys [insns]}]
+  (vec (mapcat (fn [{:keys [insn offset size target resolved? parts]}]
+                 (cond parts [(+ (long offset) (long size)) (when resolved? target)]
+                       resolved? [target]
+                       :else []))
+               insns)))
+
+(defn -main
+  "relax FILE TRIPLE-RV64? MATTR PREFIX: the stated targets (the hexadecimal address ending each PREFIX line of a branch or a
+  jump) against the layout's, in order."
+  [path rv64 mattr prefix]
+  (let [src (slurp path)
+        items (binding [gnu/*recover* true] (asm/read-items src {:arch :riscv64 :syntax :gnu}))
+        st (enc/initial-state (= rv64 "rv64") nil (remove empty? (str/split mattr #",")))
+        lay (layout items (enc/assemble-items st items {} src))
+        stated (vec (for [l (str/split-lines src)
+                          :let [[_ p t] (re-find #"#\s*([A-Z_-]+):\s*(.*)$" l)]
+                          :when (and p (= (str/replace p #"-NEXT$" "") prefix)
+                                     (re-find #"^(c\.)?(b|j)" (str/trim t)))
+                          :let [[_ h] (re-find #"0x([0-9a-f]+)\s*$" t)]
+                          :when h]
+                      (Long/parseLong h 16)))
+        ours (targets lay)
+        ok (= stated (vec (take (count stated) ours)))]
+    (println (str "relax " path " " rv64 " " mattr " " prefix ": " (count stated) " stated targets, "
+                  (count (filter identity (map = stated ours))) " equal" (when-not ok (str "; ours " (pr-str (take 8 ours)) " stated " (pr-str (take 8 stated))))))
+    (System/exit (if ok 0 1))))

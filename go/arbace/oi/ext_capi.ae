@@ -1,0 +1,105 @@
+(in-ns 'go.arbace.oi) (go/file "ext_capi.go" :imports [[os "os"] [syscall "syscall"] [time "time"]])
+
+;; The C API's hooks (doc/ocaml/OCAML-SURVEY.md, "As built: the C API on ci"): a program's own C stubs run by ci beside oi
+;; (go/arbace/oicapi, bin/oi's OI_CSTUBS): an external no file of oi's registers is the stubs' function of its name when
+;; they define one, and a bigarray crosses the boundary through its parts.
+
+(go/var ^{:tag (func [string int] [Ext]) :doc "ExternalFallback, when set (go/arbace/oicapi), is the implementation of an external oi does not implement:\nthe C function of that name a program's stubs define, called with nargs arguments; nil when they define none.\n"}
+  ExternalFallback)
+
+(go/func BigarrayParts "BigarrayParts is a bigarray's kind (bigarray.h's), layout (0 C, 1 Fortran), dimensions and elements (each as the\nkind's Value: a float, an int, an int32, an int64, a Nativeint, a complex's two-float FloatArray); ok is false for\nanother value. The elements are the array's own: a store into the slice is a store into the array.\n"
+  [^Value v] :results [^int kind ^int layout ^{:tag (slice int)} dims ^{:tag (slice Value)} data ^bool ok]
+  (when [(values c isc) (assert (* Custom) v)] (and isc (== (.-Name c) "_bigarr02"))
+    (when [(values b isb) (assert (* bigarray) (.-V c))] isb
+      (return (.-kind b) (.-layout b) (.-dims b) (.-data b) true)))
+  (return 0 0 nil nil false))
+
+(go/func NewBigarray "NewBigarray is a bigarray of its parts (BigarrayParts').\n"
+  ^Value [^int kind ^int layout ^{:tag (slice int)} dims ^{:tag (slice Value)} data]
+  (addr (lit Custom :Name "_bigarr02" :V (addr (lit bigarray :kind kind :layout layout :dims dims :data data)))))
+
+(go/method ApplyCallback "ApplyCallback is a C stub's callback (caml_callbackN_exn): f applied to args on a stack of no effect handlers, as\nOCaml 5 runs a callback on a fresh fiber: an effect it performs and does not handle is Effect.Unhandled at the perform.\n"
+  ^Value [^{:tag (* Thread)} th ^Value f ^{:tag (slice Value)} args]
+  (let [fb (.-fiber th)]
+    (set! (.-fiber th) nil)
+    (defer ((fn [] (set! (.-fiber th) fb))))
+    (.ApplyN th f args)))
+
+(go/func NewCThread "NewCThread is the thread of a C thread registered with the runtime in the domain dom (caml_c_thread_register_in_domain,
+queue 530): a thread of that domain as Thread.create's, its own Thread.t, counted among the goroutines running OCaml code (the others
+then give up the lock at their polls); nil when no domain dom runs. The caller holds the interpreter's lock.\n"
+  ^{:tag (* Thread)} [^int dom]
+  (let [(values d ok) (aget runningDomains dom)]
+    (when (not ok)
+      (return nil))
+    (inc! threadSeq)
+    (.Add domainsRun 1)
+    (addr (lit Thread :Dom d :sys (Tuple threadSeq)))))
+
+(go/method EndCThread "EndCThread ends a C thread's registration (caml_c_thread_unregister); the caller holds the interpreter's lock.\n"
+  [^{:tag (* Thread)} th]
+  (.Add domainsRun -1))
+
+(go/var ^{:tag (func [(* Custom)] [(slice byte) uint64 uint64 bool]) :doc "CustomSerialize, when set (go/arbace/oicapi), is a C stub's custom block's serialization: its bytes and the sizes its\noperations' serialize gives (32-bit and 64-bit), ok false for a block without one.\n"}
+  CustomSerialize)
+
+(go/var ^{:tag (func [string (slice byte) uint64] [Value int int bool]) :doc "CustomDeserialize, when set (go/arbace/oicapi), is the deserialization of a custom block of the C operations registered\nunder an identifier: the block over the bytes (expected bytes reserved for its data), the size its deserialize returned,\nthe bytes it read, ok false when no operations of that identifier are registered.\n"}
+  CustomDeserialize)
+
+(go/func SignalProcess "SignalProcess is a C stub's kill(pid, sig) (raise: pid the process's own): the host's kill, and a signal sent to the\nprocess itself and caught by oi (a handler installed) waited for until os/signal records it, as caml_unix_kill does, so it\nis pending when the stub returns; its handler runs at the next safe point, as OCaml's after an external returns.\n"
+  ^error [^int pid ^int sig]
+  (let [self (or (== pid 0) (== pid (os/Getpid)))
+        seen (conv uint64 0)]
+    (when (and (> sig 0) (< sig 64))
+      (set! seen (.Load (aget sigArrived sig))))
+    (when [err (syscall/Kill pid (conv syscall/Signal sig))] (!= err nil)
+      (return err))
+    (when (and self (> sig 0) (< sig 64) (!= (bit-and (.Load sigWatched) (sigBit sig)) 0))
+      (let [until (.Add (time/Now) time/Second)]
+        (while (and (== (.Load (aget sigArrived sig)) seen) (.Before (time/Now) until))
+          (time/Sleep (* 100 time/Microsecond)))))
+    nil))
+
+;; ---- gc_ctrl.h's counters and the C's allocations (queue 523, DECISION 516-2 (a) and 520-3 (a): c-api/alloc_async) ----
+;; A block a stub allocates (caml_alloc and the rest, in the boundary's memory) is counted as oi counts OCaml's allocations (allocV:
+;; Gc's words, the simulated minor heap, which an overflow collects), and drives the simulated major heap's cycles: a cycle ends each
+;; time the stubs have allocated a minor heap's worth of words (Gc's minor_heap_size) since the last; its end is a major cycle's for the
+;; finalisers (major_gc.c's cycle end, caml_final_update_*): Go's collection runs and its finalisers are waited for (finCollect), so
+;; that the values found unreachable are fired, and their functions run at the first poll of OCaml's code after the stub returns
+;; (finPending: the thread's tick), not in the C. Divergence: OCaml's own allocations do not drive the simulated major cycles (Go's
+;; collections stand for them in Gc's major_collections, as before).
+
+(go/var ^{:tag int :doc "cMajorUsed is the words the stubs allocated since the simulated major heap's last cycle end.\n"} cMajorUsed)
+(go/var ^{:tag int :doc "cMajorCycles is the simulated major heap's cycles the stubs' allocations ended (counted in Gc's major_collections).\n"} cMajorCycles)
+
+(go/func CAlloc "CAlloc counts a block of wosize words a C stub allocated (queue 523): Gc's words and the simulated minor heap (allocV), and
+the simulated major heap's cycle, whose end fires the finalisers of the values unreachable (finCollect), run at the next poll.\n" [^int wosize]
+  (allocV nil wosize nil)
+  (set! cMajorUsed + (+ wosize 1))
+  (when (< cMajorUsed (AsInt (aget gcControl 0)))
+    (return))
+  (set! cMajorUsed 0)
+  (inc! cMajorCycles)
+  (let [before (.-NumGC (memStats))]
+    (finCollect)
+    (set! gcAbsorbed + (- (conv int (.-NumGC (memStats))) (conv int before)))))
+
+(go/func GcCount "GcCount is gc_ctrl.h's counter k as the C reads it (queue 523; Gc.quick_stat's values, live): 0 major cycles completed
+(caml_major_cycles_completed, caml_stat_major_collections), 1 the heap's words, 2 the top heap's words, 3 the heap's chunks, 4 the minor
+words, 5 the promoted words, 6 the major words, 7 the minor collections; another k is 0.\n" ^int [^int k]
+  (let [s (assert (* Block) (gcStat))
+        at (fn ^int [^int i]
+             (type-switch [x (aget (.-F s) i)]
+               (case [int] (return x))
+               (case [float64] (return (conv int x))))
+             0)]
+    (switch k
+      (case [0] (return (at 4)))
+      (case [1] (return (at 5)))
+      (case [2] (return (at 14)))
+      (case [3] (return (at 6)))
+      (case [4] (return (at 0)))
+      (case [5] (return (at 1)))
+      (case [6] (return (at 2)))
+      (case [7] (return (at 3))))
+    0))

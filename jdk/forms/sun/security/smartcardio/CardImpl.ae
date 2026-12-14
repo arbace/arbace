@@ -1,0 +1,175 @@
+;; Converted from jdk26u src/java.smartcardio/share/classes/sun/security/smartcardio/CardImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.smartcardio)
+
+(import '(javax.smartcardio ATR Card CardChannel CardException CardPermission)
+        '(jdk.internal.util OperatingSystem))
+
+(defclass ^:final CardImpl
+  :extends Card
+
+  (defclass ^:private ^:static ^:enum State
+    (constants OK REMOVED DISCONNECTED))
+
+  (field ^:private ^:final ^TerminalImpl terminal)
+
+  (field ^:final ^long cardId)
+
+  (field ^:private ^:final ^ATR atr)
+
+  (field ^:final ^int protocol)
+
+  (field ^:private ^:final ^ChannelImpl basicChannel)
+
+  (field ^:private ^:volatile ^State state)
+
+  (field ^:private ^:volatile ^Thread exclusiveThread)
+
+  (constructor :throws [PCSCException] [this ^TerminalImpl terminal ^String protocol]
+    (set! (.-terminal this) terminal)
+    (let [^:mutable sharingMode PCSC/SCARD_SHARE_SHARED
+          ^:mutable ^int connectProtocol 0]
+      (cond
+        (.equals protocol "*")
+          (set! connectProtocol (bit-or-int PCSC/SCARD_PROTOCOL_T0 PCSC/SCARD_PROTOCOL_T1))
+        (.equalsIgnoreCase protocol "T=0") (set! connectProtocol PCSC/SCARD_PROTOCOL_T0)
+        (.equalsIgnoreCase protocol "T=1") (set! connectProtocol PCSC/SCARD_PROTOCOL_T1)
+        (.equalsIgnoreCase protocol "direct")
+          (do
+            (set! connectProtocol (if (OperatingSystem/isWindows) 0 PCSC/SCARD_PROTOCOL_RAW))
+            (set! sharingMode PCSC/SCARD_SHARE_DIRECT))
+        :else (throw (IllegalArgumentException. (java-str "Unsupported protocol " protocol))))
+      (set!
+        cardId
+        (PCSC/SCardConnect (.-contextId terminal) (.-name terminal) sharingMode connectProtocol))
+      (let [status (new byte/1 2)
+            atrBytes (PCSC/SCardStatus cardId status)]
+        (set! atr (ATR. atrBytes))
+        (set! (.-protocol this) (bit-and-int (aget status 1) 0xff))
+        (set! basicChannel (ChannelImpl. this 0))
+        (set! state State/OK))))
+
+  (method checkState ^void [this]
+    (let [s state]
+      (cond
+        (identical? s State/DISCONNECTED)
+          (throw (IllegalStateException. "Card has been disconnected"))
+        (identical? s State/REMOVED) (throw (IllegalStateException. "Card has been removed")))))
+
+  (method isValid ^boolean [this]
+    (if (not (identical? state State/OK))
+        false
+        (try
+          (PCSC/SCardStatus cardId (new byte/1 2))
+          true
+          (catch PCSCException e (set! state State/REMOVED) false))))
+
+  (method ^:private checkSecurity ^void [this ^String action]
+    (let [sm (System/getSecurityManager)]
+      (when (some? sm) (.checkPermission sm (CardPermission. (.-name terminal) action)))))
+
+  (method handleError ^void [this ^PCSCException e]
+    (when (== (.-code e) PCSC/SCARD_W_REMOVED_CARD) (set! state State/REMOVED)))
+
+  (method ^:public getATR ^ATR [this] atr)
+
+  (method ^:public getProtocol ^String [this]
+    (switch protocol
+      PCSC/SCARD_PROTOCOL_T0 "T=0"
+      PCSC/SCARD_PROTOCOL_T1 "T=1"
+      (java-str "Unknown protocol " protocol)))
+
+  (method ^:public getBasicChannel ^CardChannel [this]
+    (.checkSecurity this "getBasicChannel")
+    (.checkState this)
+    basicChannel)
+
+  (method ^:private ^:static getSW ^int [^byte/1 b]
+    (if (< (alength b) 2)
+        -1
+        (let [sw1 (bit-and-int (aget b (unchecked-subtract-int (alength b) 2)) 0xff)
+              sw2 (bit-and-int (aget b (unchecked-subtract-int (alength b) 1)) 0xff)]
+          (bit-or-int (bit-shift-left-int sw1 8) sw2))))
+
+  (field ^:private ^:static ^byte/1 commandOpenChannel (new byte/1 [0 0x70 0 0 1]))
+
+  (method ^:public openLogicalChannel :throws [CardException] ^CardChannel [this]
+    (.checkSecurity this "openLogicalChannel")
+    (.checkState this)
+    (.checkExclusive this)
+    (try
+      (let [response (PCSC/SCardTransmit cardId
+                                         protocol
+                                         commandOpenChannel
+                                         0
+                                         (alength commandOpenChannel))]
+        (when (or (not (== (alength response) 3)) (not (== (CardImpl/getSW response) 0x9000)))
+          (throw (CardException.
+                   (java-str "openLogicalChannel() failed, card response: "
+                             (PCSC/toString response)))))
+        (ChannelImpl. this (aget response 0)))
+      (catch PCSCException e
+        (.handleError this e)
+        (throw (CardException. "openLogicalChannel() failed" e)))))
+
+  (method checkExclusive :throws [CardException] ^void [this]
+    (let [t exclusiveThread]
+      (when (some? t)
+        (when-not (identical? t (Thread/currentThread))
+          (throw (CardException. "Exclusive access established by another Thread"))))))
+
+  (method ^:public ^:synchronized beginExclusive :throws [CardException] ^void [this]
+    (.checkSecurity this "exclusive")
+    (.checkState this)
+    (when (some? exclusiveThread)
+      (throw (CardException.
+               (java-str "Exclusive access has already been assigned to Thread "
+                         (.getName exclusiveThread)))))
+    (try
+      (PCSC/SCardBeginTransaction cardId)
+      (catch PCSCException e
+        (.handleError this e)
+        (throw (CardException. "beginExclusive() failed" e))))
+    (set! exclusiveThread (Thread/currentThread)))
+
+  (method ^:public ^:synchronized endExclusive :throws [CardException] ^void [this]
+    (.checkState this)
+    (when-not (identical? exclusiveThread (Thread/currentThread))
+      (throw (IllegalStateException. "Exclusive access not assigned to current Thread")))
+    (try
+      (PCSC/SCardEndTransaction cardId PCSC/SCARD_LEAVE_CARD)
+      (catch PCSCException e
+        (.handleError this e)
+        (throw (CardException. "endExclusive() failed" e)))
+      (finally (set! exclusiveThread nil))))
+
+  (method ^:public transmitControlCommand :throws [CardException] ^byte/1 [this ^int controlCode
+                                                                           ^byte/1 command]
+    (.checkSecurity this "transmitControl")
+    (.checkState this)
+    (.checkExclusive this)
+    (when (nil? command) (throw (NullPointerException.)))
+    (try
+      (let [r (PCSC/SCardControl cardId controlCode command)] r)
+      (catch PCSCException e
+        (.handleError this e)
+        (throw (CardException. "transmitControlCommand() failed" e)))))
+
+  (method ^:public disconnect :throws [CardException] ^void [this ^boolean reset]
+    (when reset (.checkSecurity this "reset"))
+    (when-not (not (identical? state State/OK))
+      (.checkExclusive this)
+      (try
+        (PCSC/SCardDisconnect cardId (if reset PCSC/SCARD_RESET_CARD PCSC/SCARD_LEAVE_CARD))
+        (catch PCSCException e (throw (CardException. "disconnect() failed" e)))
+        (finally (set! state State/DISCONNECTED) (set! exclusiveThread nil)))))
+
+  (method ^:public toString ^String [this]
+    (java-str "PC/SC card in " (.-name terminal) ", protocol " (.getProtocol this) ", state " state))
+
+  (method ^:protected finalize :throws [Throwable] ^void [this]
+    (try
+      (when (identical? state State/OK)
+        (set! state State/DISCONNECTED)
+        (PCSC/SCardDisconnect cardId PCSC/SCARD_LEAVE_CARD))
+      (finally (.finalize super)))))

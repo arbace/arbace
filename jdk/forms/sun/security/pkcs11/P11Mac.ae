@@ -1,0 +1,157 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11Mac.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.nio ByteBuffer)
+        '(java.security InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        Key
+                        ProviderException)
+        '(java.security.spec AlgorithmParameterSpec InvalidKeySpecException)
+        '(javax.crypto MacSpi)
+        '(javax.crypto.spec PBEParameterSpec)
+        '(jdk.internal.access JavaNioAccess SharedSecrets)
+        '(sun.nio.ch DirectBuffer)
+        '(sun.security.pkcs11.wrapper CK_MECHANISM
+                                      PKCS11Constants
+                                      PKCS11Exception
+                                      PKCS11Exception$RV)
+        '(sun.security.util PBEUtil))
+
+(defclass ^:final P11Mac
+  :extends MacSpi
+
+  (field ^:private ^:static ^:final ^JavaNioAccess NIO_ACCESS (SharedSecrets/getJavaNioAccess))
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String algorithm)
+
+  (field ^:private ^:final ^P11SecretKeyFactory$PBEKeyInfo svcPbeKi)
+
+  (field ^:private ^:final ^CK_MECHANISM ckMechanism)
+
+  (field ^:private ^:final ^int macLength)
+
+  (field ^:private ^P11Key p11Key)
+
+  (field ^:private ^Session session)
+
+  (field ^:private ^boolean initialized)
+
+  (field ^:private ^byte/1 oneByte)
+
+  (constructor [this ^Token token ^String algorithm ^long mechanism]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm)
+    (set! (.-svcPbeKi this) (P11SecretKeyFactory/getPBEKeyInfo algorithm))
+    (if (some? svcPbeKi)
+        (set! macLength (unchecked-divide-int (.-keyLen svcPbeKi) 8))
+        (let [svcKi (P11SecretKeyFactory/getHMACKeyInfo algorithm)]
+          (when (nil? svcKi)
+            (throw (ProviderException. (java-str "Unknown mechanism: " mechanism))))
+          (set! macLength (unchecked-divide-int (.-keyLen svcKi) 8))))
+    (set! ckMechanism
+          (CK_MECHANISM. mechanism
+                         ^Long (when (or (== mechanism PKCS11Constants/CKM_SSL3_MD5_MAC)
+                                         (== mechanism PKCS11Constants/CKM_SSL3_SHA1_MAC))
+                                 (Long/valueOf macLength)))))
+
+  (method ^:private reset ^void [this ^boolean doCancel]
+    (when-not (not initialized)
+      (set! initialized false)
+      (try
+        (when (some? session)
+          (when (and doCancel (.-explicitCancel token)) (.cancelOperation this)))
+        (finally (.releaseKeyID p11Key) (set! session (.releaseSession token session))))))
+
+  (method ^:private cancelOperation ^void [this]
+    (.ensureValid token)
+    (when-not (P11Util/trySessionCancel token session PKCS11Constants/CKF_SIGN)
+      (try
+        (.C_SignFinal (.-p11 token) (.id session) 0)
+        (catch PKCS11Exception e
+          (when-not (.match e PKCS11Exception$RV/CKR_OPERATION_NOT_INITIALIZED)
+            (throw (ProviderException. "Cancel failed" e)))))))
+
+  (method ^:private ensureInitialized :throws [PKCS11Exception] ^void [this]
+    (when-not initialized (.initialize this)))
+
+  (method ^:private initialize :throws [PKCS11Exception] ^void [this]
+    (when (nil? p11Key)
+      (throw (ProviderException. "Operation cannot be performed without calling engineInit first")))
+    (.ensureValid token)
+    (let [p11KeyID (.getKeyID p11Key)]
+      (try
+        (when (nil? session) (set! session (.getOpSession token)))
+        (.C_SignInit (.-p11 token) (.id session) ckMechanism p11KeyID)
+        (catch PKCS11Exception e
+          (.releaseKeyID p11Key)
+          (set! session (.releaseSession token session))
+          (throw e)))
+      (set! initialized true)))
+
+  (method ^:protected engineGetMacLength ^int [this] macLength)
+
+  (method ^:protected engineReset ^void [this] (.reset this true))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^Key key
+                                                                                                         ^:mutable ^AlgorithmParameterSpec params]
+    (.reset this true)
+    (set! p11Key nil)
+    (if (some? svcPbeKi)
+        (let [pbeKeySpec (PBEUtil/getPBAKeySpec key params)]
+          (try
+            (let [derivedKey (P11SecretKeyFactory/derivePBEKey token pbeKeySpec svcPbeKi)]
+              (.clearPassword derivedKey)
+              (set! p11Key derivedKey))
+            (catch InvalidKeySpecException e (throw (InvalidKeyException. e)))
+            (finally (.clearPassword pbeKeySpec)))
+          (when-instance [^PBEParameterSpec pbeParams params]
+            (set! params (.getParameterSpec pbeParams))))
+        (set! p11Key (P11SecretKeyFactory/convertKey token key algorithm)))
+    (when (some? params) (throw (InvalidAlgorithmParameterException. "Parameters not supported")))
+    (try
+      (.initialize this)
+      (catch PKCS11Exception e (throw (InvalidKeyException. "init() failed" e)))))
+
+  (method ^:protected engineDoFinal ^byte/1 [this]
+    (try
+      (.ensureInitialized this)
+      (.C_SignFinal (.-p11 token) (.id session) 0)
+      (catch PKCS11Exception e (throw (ProviderException. "doFinal() failed" e)))
+      (finally (.reset this false))))
+
+  (method ^:protected engineUpdate ^void [this ^byte input]
+    (when (nil? oneByte) (set! oneByte (new byte/1 1)))
+    (aset oneByte 0 input)
+    (.engineUpdate this oneByte 0 1))
+
+  (method ^:protected engineUpdate ^void [this ^byte/1 b ^int ofs ^int len]
+    (try
+      (.ensureInitialized this)
+      (.C_SignUpdate (.-p11 token) (.id session) 0 b ofs len)
+      (catch PKCS11Exception e (throw (ProviderException. "update() failed" e)))))
+
+  (method ^:protected engineUpdate ^void [this ^ByteBuffer byteBuffer]
+    (try
+      (.ensureInitialized this)
+      (let [len (.remaining byteBuffer)]
+        (when-not (<= len 0)
+          (if (not (instance? DirectBuffer byteBuffer))
+              (.engineUpdate super byteBuffer)
+              (let [ofs (.position byteBuffer)]
+                (.acquireSession NIO_ACCESS byteBuffer)
+                (try
+                  (let [^:final address (.getBufferAddress NIO_ACCESS byteBuffer)]
+                    (.C_SignUpdate (.-p11 token)
+                                   (.id session)
+                                   (unchecked-add address ofs)
+                                   nil
+                                   0
+                                   len))
+                  (finally (.releaseSession NIO_ACCESS byteBuffer)))
+                (.position byteBuffer (unchecked-add-int ofs len))))))
+      (catch PKCS11Exception e (throw (ProviderException. "update() failed" e))))))

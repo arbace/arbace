@@ -1,0 +1,327 @@
+(ns arbace.repr.clojure.rules
+  "repr/clojure's rules: the table of rewrites that translate Clojure source into Arbace source
+  (doc/REPR-CLOJURE.md), and the dialect divergences they come from (doc/VENDOR-NOTES.md,
+  \"Dialect divergences\"), each with the rule that answers it or why none can.
+
+  A rule is a map:
+    :id       a keyword, its name on the command line (--skip ID)
+    :doc      what it rewrites
+    :applies  (fn [ctx]) whether it applies to a file; ctx holds :kind (:clj, :cljc, :java or
+              :text: a file renamed as text only), :to-ae (the file becomes a .ae file),
+              :features (the reader's platform features, #{:clj}) and :path
+    :rewrite  (fn [text ctx]) the file's new text
+    :way      :reversible, or :one-way when read drops what print cannot restore
+    :loss     what print cannot restore, if anything
+    :print    (fn [text ctx]) :rewrite reversed, for print (Arbace text back to Clojure)
+  The rules apply in the table's order. Adding a rule (a later divergence of the dialects) is
+  adding an entry here, a unit test (test/repr/clojure/read_test.ae) and a line in
+  doc/REPR-CLOJURE.md."
+  (:require [arbace.repr.clojure.rename :as rename]
+            [arbace.repr.clojure.text :as text]
+            [arbace.string :as str]))
+
+(defn- clojure-source? [ctx] (contains? #{:clj :cljc} (:kind ctx)))
+
+;; :proxy-methods
+
+(def ^:private proxy-names
+  [[#"(?<![\w$])__(init|update|get)ClojureFnMappings(?![\w$])" "__$1ArbaceFnMappings"]
+   [#"(?<![\w$])__clojureFnMap(?![\w$])" "__arbaceFnMap"]])
+
+(defn proxy-methods
+  "The methods every proxy class has, and its field, as Arbace names them."
+  [s]
+  (reduce (fn [s [re to]] (str/replace s re to)) s proxy-names))
+
+(def ^:private unproxy-names
+  [[#"(?<![\w$])__(init|update|get)ArbaceFnMappings(?![\w$])" "__$1ClojureFnMappings"]
+   [#"(?<![\w$])__arbaceFnMap(?![\w$])" "__clojureFnMap"]])
+
+(defn unproxy-methods
+  "proxy-methods reversed: the proxy's methods and field as Clojure names them."
+  [s]
+  (reduce (fn [s [re to]] (str/replace s re to)) s unproxy-names))
+
+;; :core-names
+
+(defn arbace-core-names
+  "The public names arbace.core has and clojure.core has not (their metadata says
+  {:added \"arbace\"}: the Java forms' macros and operators), as strings."
+  []
+  (into #{} (comp (filter #(= "arbace" (:added (meta %)))) (map #(name (.sym ^arbace.lang.Var %))))
+        (vals (ns-publics 'arbace.core))))
+
+(def ^:private def-heads
+  #{"def" "defn" "defn-" "defmacro" "defonce" "defmulti" "definline" "defprotocol" "defrecord"
+    "deftype" "definterface" "defstruct"})
+
+(defn- defined-names
+  "The names the def forms of s define (the token after the head, its metadata skipped)."
+  [^String s]
+  (for [[a _] (text/list-spans s def-heads)
+        :let [h (text/skip-ws s (inc a))
+              j (loop [j (text/skip-ws s (text/token-end s h))]
+                  ;; metadata: ^meta or #^meta before the name
+                  (cond (>= j (count s)) j
+                        (= \^ (.charAt s (int j)))
+                        (recur (text/skip-ws s (text/form-end s (text/skip-ws s (inc j)))))
+                        (.startsWith s "#^" (int j))
+                        (recur (text/skip-ws s (text/form-end s (text/skip-ws s (+ j 2)))))
+                        :else j))
+              t (subs s j (text/token-end s j))]
+        :when (seq t)]
+    t))
+
+(defn- insert-at [^String s i ^String x] (str (subs s 0 i) x (subs s i)))
+
+(defn core-names
+  "The names arbace.core adds (`added`, a set of strings) that the file defines, excluded from
+  its ns form's :refer-clojure, so they replace nothing (Arbace would warn \"return already
+  refers to: #'arbace.core/return\" and replace it): added to an :exclude, or a
+  (:refer-clojure :exclude [...]) added. A file without an ns form, or whose :refer-clojure
+  has :only, is left as it is."
+  [^String s added]
+  (let [names (sort (distinct (filter added (defined-names s))))
+        [ns-a ns-b] (first (text/list-spans s #{"ns"}))]
+    (if (or (empty? names) (nil? ns-a))
+      s
+      (let [ns-text (subs s ns-a ns-b)
+            names-text (str/join " " names)
+            [ra rb] (first (text/list-spans ns-text #{":refer-clojure"}))]
+        (cond
+          (nil? ra)
+          (insert-at s (dec ns-b) (str "\n  (:refer-clojure :exclude [" names-text "])"))
+          (str/includes? (subs ns-text ra rb) ":only")
+          s
+          :else
+          (let [rc (subs ns-text ra rb)
+                ex (str/index-of rc ":exclude")]
+            (if (nil? ex)
+              (insert-at s (+ ns-a ra (dec (count rc))) (str " :exclude [" names-text "]"))
+              (let [v (text/skip-ws rc (+ ex (count ":exclude")))
+                    ve (text/form-end rc v)]
+                (insert-at s (+ ns-a ra (dec ve)) (str " " names-text))))))))))
+
+(defn- cut [^String s a b] (str (subs s 0 a) (subs s b)))
+
+(defn uncore-names
+  ":core-names reversed: the exclusion core-names would add for the names arbace.core adds
+  (`added`) that the file defines removed again. The text it added is one of three, by what the
+  ns form had: a (:refer-clojure :exclude [...]) at the ns form's end, an :exclude [...] at its
+  :refer-clojure's end, or the names at its :exclude's end; each candidate is kept only when
+  core-names gives the text back from it, so print inverts read exactly. With none, the text is
+  left as it is (Arbace source excluding them itself)."
+  [^String s added]
+  (let [names (sort (distinct (filter added (defined-names s))))
+        [ns-a ns-b] (first (text/list-spans s #{"ns"}))]
+    (if (or (empty? names) (nil? ns-a))
+      s
+      (let [nt (str/join " " names)
+            suffix? (fn [end x] (and (>= end (count x)) (= x (subs s (- end (count x)) end))))
+            ;; (a) the list added at the ns form's end
+            a (let [x (str "\n  (:refer-clojure :exclude [" nt "])") e (dec ns-b)]
+                (when (suffix? e x) (cut s (- e (count x)) e)))
+            ns-text (subs s ns-a ns-b)
+            [ra rb] (first (text/list-spans ns-text #{":refer-clojure"}))
+            ;; (b) the :exclude added at the :refer-clojure's end
+            b (when ra
+                (let [x (str " :exclude [" nt "]") e (+ ns-a (dec rb))]
+                  (when (suffix? e x) (cut s (- e (count x)) e))))
+            ;; (c) the names added at the :exclude's end
+            c (when ra
+                (let [rc (subs ns-text ra rb)]
+                  (when-let [ex (str/index-of rc ":exclude")]
+                    (let [v (text/skip-ws rc (+ ex (count ":exclude")))
+                          ve (text/form-end rc v)
+                          x (str " " nt) e (+ ns-a ra (dec ve))]
+                      (when (suffix? e x) (cut s (- e (count x)) e))))))]
+        (or (first (filter #(and % (= s (core-names % added))) [a b c])) s)))))
+
+(def rules
+  "The rules, in the order they apply."
+  [{:id :reader-conditionals
+    :doc "A .cljc file becoming a .ae file: each reader conditional (#?, #?@) replaced by the
+         text of the branch the reader selects on Arbace (features #{:clj}, then :default),
+         spliced for #?@, or by nothing; a .ae file is read without conditionals."
+    :applies (fn [ctx] (and (= :cljc (:kind ctx)) (:to-ae ctx)))
+    :rewrite (fn [s ctx] (text/resolve-conditionals s (:features ctx)))
+    :way :reversible
+    :loss "None: since CDR13 (a) (the user, 2026-11-22) read records every .cljc's conditionals
+          as read --full did, a comment block at the .ae's end (translate), from which print
+          gives the .cljc back byte for byte (print-text)."
+    :print (fn [s _] s)}
+   {:id :rename
+    :doc "The names of the vendored Clojure: clojure.* -> arbace.* for its namespaces, the
+         Java packages clojure.lang, clojure.asm (with commons, signature), clojure.java.api,
+         the keyword namespace clojure.error, the system properties clojure.*, spec; and
+         source paths clojure/<ns>.clj -> arbace/<ns>.ae (arbace.repr.clojure.rename)."
+    :applies (constantly true)
+    :rewrite (fn [s _] (rename/rename s))
+    :way :reversible
+    :loss "None for Clojure source, which names no arbace.* (an Arbace text that names
+          clojure.core reads back as arbace.core)."
+    :print (fn [s _] (rename/unrename s))}
+   {:id :proxy-methods
+    :doc "A proxy's methods __initClojureFnMappings, __updateClojureFnMappings,
+         __getClojureFnMappings and its field __clojureFnMap: __initArbaceFnMappings and the
+         rest, __arbaceFnMap (VENDOR-NOTES.md, hand change 2)."
+    :applies (constantly true)
+    :rewrite (fn [s _] (proxy-methods s))
+    :way :reversible
+    :loss "None for Clojure source, which has no __arbaceFnMap."
+    :print (fn [s _] (unproxy-methods s))}
+   {:id :core-names
+    :doc "Names arbace.core adds to Clojure's core (the Java forms' macros and operators:
+         return, switch, label, lambda, ...) that a file defines: excluded in its ns form's
+         :refer-clojure, as a library does for a core name it redefines."
+    :applies clojure-source?
+    :rewrite (fn [s ctx] (core-names s (or (:core-names ctx) (arbace-core-names))))
+    :way :reversible
+    :loss "None: print removes the exclusion only when core-names gives the text back from
+          what is left."
+    :print (fn [s ctx] (uncore-names s (or (:core-names ctx) (arbace-core-names))))}])
+
+(def divergences
+  "The dialect divergences of doc/VENDOR-NOTES.md, in its order: the rule answering each, or
+  :none and why no source rewrite applies."
+  [{:divergence "reduce without an init on an IReduceInit-only reducible"
+    :rule :none
+    :why "Arbace reduces what upstream rejects: code that runs on Clojure runs the same."}
+   {:divergence "A multimethod's ambiguity message"
+    :rule :none
+    :why "A message's wording; code does not depend on it (a test comparing it must be edited)."}
+   {:divergence "bean ignores explicit BeanInfo classes"
+    :rule :none
+    :why "What bean returns at run time; nothing in the source names it."}
+   {:divergence "Optional modules (java.sql, java.xml, java.desktop)"
+    :rule :none
+    :why "The JVM's runtime image, not the source (on arbace-for-java-26; on main since S4 the
+         three namespaces are removed, VENDOR-NOTES.md, \"Without the JVM\")."}
+   {:divergence "Source files are .ae"
+    :rule :reader-conditionals
+    :why "repr/clojure writes .ae files (a .cljc file's conditionals resolved); source paths of the
+         vendored namespaces are renamed by :rename."}
+   {:divergence "Names arbace.core adds (the Java forms' macros and operators)"
+    :rule :core-names
+    :why "A file defining one of them gets them excluded from its ns form's :refer-clojure."}
+   {:divergence "Runtime-visible names (threads, error report files, proxy methods)"
+    :rule :proxy-methods
+    :why "The proxy methods and field are names code calls; thread names and report file
+         prefixes are data in strings, left alone (doc/REPR-CLOJURE.md, limits)."}])
+
+(defn applicable
+  "The rules that apply to a file, without the skipped ones (a set of ids)."
+  [ctx skip]
+  (filter #(and (not (contains? skip (:id %))) ((:applies %) ctx)) rules))
+
+;; read --full: a .cljc's reader conditionals recorded at the .ae's end (doc/REPR-CLOJURE.md,
+;; "Read --full")
+
+(def full-header
+  "The first line of read --full's record, the comment block at the end of a .ae read from a
+  .cljc file."
+  ";; repr/clojure read --full: this file was a .cljc; its reader conditionals, which print restores:")
+
+(def ^:private full-marker (str "\n" full-header "\n"))
+
+(defn- full-block
+  "The comment block recording the conditionals ({:at :length :text}, offsets in the resolved
+  Clojure text): a newline, the header, then for each `;;@ AT LENGTH` and its text, each line
+  of it as `;;|LINE`."
+  [conditionals]
+  (let [sb (StringBuilder. ^String full-marker)]
+    (doseq [{:keys [at length text]} conditionals]
+      (.append sb (str ";;@ " at " " length "\n"))
+      (doseq [l (str/split text #"\n" -1)] (.append sb (str ";;|" l "\n"))))
+    (str sb)))
+
+(defn full-split
+  "A .ae text's body and read --full's record: [body conditionals] when the text ends with the
+  record (the last header line, then only its lines), else nil. A header followed by anything
+  else fails."
+  [^String s]
+  (let [i (.lastIndexOf s ^String full-marker)]
+    (when-not (neg? i)
+      (let [rest (subs s (+ i (count full-marker)))
+            bad #(throw (ex-info (str "read --full's record at the end is malformed: " %) {}))
+            _ (when-not (or (= "" rest) (str/ends-with? rest "\n")) (bad "no final newline"))
+            lines (if (= "" rest) [] (str/split (subs rest 0 (dec (count rest))) #"\n" -1))
+            recs (loop [ls lines out []]
+                   (if (empty? ls)
+                     out
+                     (let [[h & more] ls
+                           [_ a n] (or (re-matches #";;@ (\d+) (\d+)" h) (bad h))
+                           [body more] (split-with #(str/starts-with? % ";;|") more)]
+                       (when (empty? body) (bad h))
+                       (recur more (conj out {:at (Long/parseLong a) :length (Long/parseLong n)
+                                              :text (str/join "\n" (map #(subs % 3) body))})))))]
+        [(subs s 0 i) recs]))))
+
+(defn full?
+  "Whether the .ae text s ends with read --full's record."
+  [^String s]
+  (boolean (full-split s)))
+
+(defn- full-ctx?
+  "Whether translate records the conditionals: every .cljc becoming a .ae, since CDR13 (a) (the user, 2026-11-22;
+  read --full's record before, :full in ctx, now the default)."
+  [ctx]
+  (and (= :cljc (:kind ctx)) (:to-ae ctx)))
+
+(defn print-text
+  "Arbace text s printed back as Clojure: each rule that applies (ctx as translate's, for the
+  Clojure file the Arbace one stands for) reversed by its :print, in the reverse order, minus
+  the skipped ones (doc/REPR-CLOJURE.md, \"Print\"). A text ending with read --full's record
+  is printed as the .cljc it was read from: its body printed (ctx's :kind :cljc), then the
+  conditionals put back."
+  ([s ctx] (print-text s ctx #{}))
+  ([s ctx skip]
+   (if-let [[body recs] (when (:to-ae ctx) (full-split s))]
+     (let [ctx (assoc ctx :kind :cljc :to-ae true)
+           t (reduce (fn [s r] ((:print r) s ctx)) body (reverse (applicable ctx skip)))]
+       (text/restore-conditionals t recs (:features ctx #{:clj})))
+     (reduce (fn [s r] ((:print r) s ctx)) s (reverse (applicable ctx skip))))))
+
+(defn translate
+  "Text s of a file translated by the rules that apply (ctx: see the namespace's doc), minus
+  the skipped ones. A .cljc becoming a .ae ends with a record of its reader conditionals (read
+  --full's, every such read's since CDR13 (a)), a comment block after the text translated, the
+  .cljc's own text (not translated), checked to give s back."
+  ([s ctx] (translate s ctx #{}))
+  ([s ctx skip]
+   (let [t (reduce (fn [s r] ((:rewrite r) s ctx)) s (applicable ctx skip))]
+     (if-not (full-ctx? ctx)
+       t
+       (let [features (:features ctx #{:clj})
+             {resolved :text recs :conditionals}
+             (if (contains? skip :reader-conditionals)
+               {:text s :conditionals []}
+               (text/record-conditionals s features))]
+         (when-not (= s (text/restore-conditionals resolved recs features))
+           (throw (ex-info "read --full: the record does not give the .cljc back" {})))
+         (str t (full-block recs)))))))
+
+;; The rules' claims judged, and their negative controls (doc/GATE-SURVEY.md, GTS81 (a); test/repr/clojure/rules-controls.edn)
+
+(defn round-trip
+  "The judge of the rules' claims (each rule's :way, the source \"repr/clojure's one-way rules\" of bin/reap) on the
+  Clojure text s of a file of ctx: s read by the rules (translate) and printed back (print-text, the same ctx), which a
+  reversible reading gives back byte for byte. {:back TEXT :equal (= s TEXT)}."
+  [s ctx]
+  (let [b (print-text (translate s ctx) ctx)]
+    {:back b :equal (= s b)}))
+
+(defn control-verdict
+  "A negative control of the rules ({:id :rule ID :ctx CTX :subject TEXT :reference TEXT}): the subject, a text the rule
+  ID rewrites (read makes something else of it without the rule) and which comes back byte for byte, its printed text
+  judged by round-trip's comparison against the reference's text, which must differ. {:id :verdict :ok|:failed|:left
+  :why}: :left when the rule is not in the table, does not rewrite the subject, or the subject does not come back."
+  [c]
+  (let [{id :rule ctx :ctx s :subject ref :reference} c
+        ctx (or ctx {:kind :clj :to-ae true :features #{:clj}})
+        v (round-trip s ctx)]
+    (cond (not (some #(= id (:id %)) rules)) {:id (:id c) :verdict :left :why (str "no rule " id)}
+          (= (translate s ctx) (translate s ctx #{id})) {:id (:id c) :verdict :left :why (str "the rule " (name id) " does not rewrite the subject")}
+          (not (:equal v)) {:id (:id c) :verdict :left :why "the subject does not come back itself"}
+          (= ref (:back v)) {:id (:id c) :verdict :failed :why "the comparison passes what differs"}
+          :else {:id (:id c) :verdict :ok :why (str "rule " (name id) ": the subject's printed text is not the reference")})))

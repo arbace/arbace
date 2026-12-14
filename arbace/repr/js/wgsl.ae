@@ -1,0 +1,307 @@
+(ns arbace.repr.js.wgsl
+  "WGSL's forms (doc/js/SPEC.md §16, JS7.6; JSS67 (a): read and printed, not executed). The front end is jsi's
+  (`go/arbace/js/wgsl`: the lexer, template list discovery and the parser, written from the WGSL specification; `jsi dump
+  --wgsl` writes a parse's forms as text). This namespace reads that text, writes the forms as `.ae` text and reads it back,
+  prints them in mode :full (the layer's texts, byte for byte the original) and in mode :lines (a layout of its own, which
+  reads back to the same forms), and runs the round trip's check over the crop's WGSL (`bin/repr-js check wgsl`), judged by
+  its own round trip and the record `test/js/wgsl-results.edn`.
+
+  The forms: (wgsl/Module [ITEM...]); a node is (wgsl/KIND POSITIONAL... :KEY VALUE...), its keyword parts only when
+  present; names are strings, literals their text; in mode :full each node's metadata holds :pos [START END] (byte offsets)
+  and the module's :tokens, the layer: kinds :ident :keyword :num :punct :tstart :tend (a template list's delimiters)
+  and the trivia :ws :lt :comment."
+  (:require [arbace.repr.js :as js]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- fail [^String msg] (throw (ex-info msg {:wgsl-error msg})))
+(defn- lines-of [path] (remove #(= "" %) (str/split-lines (js/slurp-text path))))
+(defn- tsv [^String l] (vec (.split l "\t" -1)))
+(defn- utf8 ^bytes [^String s] (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
+(defn sha256-bytes ^String [^bytes bs]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest md bs)))))
+
+(defn error? [f] (and (seq? f) (= (first f) 'wgsl/error)))
+
+(defn kind [f] (name (first f)))
+
+(defn parts
+  "a node's positional parts and its keyword parts (a map)"
+  [f]
+  (loop [xs (rest f) pos []]
+    (if (and (seq xs) (keyword? (first xs)))
+      [pos (apply hash-map xs)]
+      (if (seq xs) (recur (rest xs) (conj pos (first xs))) [pos {}]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; mode :lines
+
+(declare expr block stmt)
+
+(defn- args-text [xs] (str/join ", " (map expr xs)))
+
+(defn expr
+  "an expression's (or a type's) text"
+  ^String [f]
+  (let [[[a b c] _] (parts f)]
+    (case (kind f)
+      "Ident" (if b (str a "<" (args-text b) ">") a)
+      "Call" (str (expr a) "(" (args-text b) ")")
+      ("Int" "Float") a
+      "Bool" (str a)
+      "Paren" (str "(" (expr a) ")")
+      "Index" (str (expr a) "[" (expr b) "]")
+      "Member" (str (expr a) "." b)
+      "Unary" (let [x (expr b)]
+                ;; `- -x` and `& &x`: the two code points are not written as one token
+                (str a (when (= (subs x 0 1) a) " ") x))
+      "Binary" (str (expr b) " " a " " (expr c))
+      "Default" "default"
+      (fail (str "not an expression: " (pr-str f))))))
+
+(defn- attr-text ^String [f]
+  (let [[[a b c] _] (parts f)]
+    (case (kind f)
+      "Attr" (if b (str "@" a "(" (args-text b) ")") (str "@" a))
+      "DiagnosticAttr" (str "@diagnostic(" a ", " b ")"))))
+
+(defn- attrs-text ^String [as] (apply str (map #(str (attr-text %) " ") as)))
+
+(defn- typed [nm ty] (if ty (str nm ": " (expr ty)) nm))
+
+(defn- simple
+  "a statement's text without its `;` (the statements a for header takes, and the declarations)"
+  ^String [f]
+  (let [[[a b c] o] (parts f)]
+    (case (kind f)
+      "Var" (str (attrs-text (:attrs o)) "var" (when-let [t (:template o)] (str "<" (args-text t) ">")) " " (typed a (:type o))
+                 (when-let [i (:init o)] (str " = " (expr i))))
+      "Override" (str (attrs-text (:attrs o)) "override " (typed a (:type o)) (when-let [i (:init o)] (str " = " (expr i))))
+      ("Const" "Let") (str (if (= (kind f) "Const") "const " "let ") (typed a (:type o)) " = " (expr b))
+      "Phony" (str "_ = " (expr a))
+      "Assign" (str (expr b) " " a " " (expr c))
+      "Increment" (str (expr a) "++")
+      "Decrement" (str (expr a) "--")
+      "Call" (expr f)
+      "Return" (if a (str "return " (expr a)) "return")
+      "Break" "break"
+      "Continue" "continue"
+      "Discard" "discard"
+      "ConstAssert" (str "const_assert " (expr a))
+      "Alias" (str "alias " a " = " (expr b))
+      "Empty" ""
+      nil)))
+
+(defn- indent [n] (apply str (repeat n "  ")))
+
+(defn block
+  "a compound statement at depth n (its braces' line's indentation n)"
+  ^String [f n]
+  (let [[[ss] o] (parts f)]
+    (str (attrs-text (:attrs o)) "{\n" (apply str (map #(str (indent (inc n)) (stmt % (inc n)) "\n") ss)) (indent n) "}")))
+
+(defn stmt
+  ^String [f n]
+  (let [[[a b c d] o] (parts f)
+        at (attrs-text (:attrs o))]
+    (case (kind f)
+      "Block" (block f n)
+      "If" (str at "if " (expr a) " " (block b n)
+                (apply str (for [e (:elseif o)] (let [[[x y]] (parts e)] (str " else if " (expr x) " " (block y n)))))
+                (when-let [e (:else o)] (str " else " (block e n))))
+      "Switch" (str at "switch " (expr a) " " (attrs-text (:body-attrs o)) "{\n"
+                    (apply str (for [cl b]
+                                 (let [[[x y]] (parts cl)]
+                                   (str (indent (inc n))
+                                        (if (= (kind cl) "Case")
+                                          (str "case " (args-text x) ": " (block y (inc n)))
+                                          (str "default: " (block x (inc n))))
+                                        "\n"))))
+                    (indent n) "}")
+      "Loop" (str at "loop " (attrs-text (:body-attrs o)) "{\n"
+                  (apply str (map #(str (indent (inc n)) (stmt % (inc n)) "\n") a))
+                  (when-let [k (:continuing o)]
+                    (let [[[ks] ko] (parts k)]
+                      (str (indent (inc n)) "continuing " (attrs-text (:attrs ko)) "{\n"
+                           (apply str (map #(str (indent (+ n 2)) (stmt % (+ n 2)) "\n") ks))
+                           (when-let [bi (:break-if ko)] (str (indent (+ n 2)) "break if " (expr (second bi)) ";\n"))
+                           (indent (inc n)) "}\n")))
+                  (indent n) "}")
+      "For" (str at "for (" (if a (simple a) "") "; " (if b (expr b) "") "; " (if c (simple c) "") ") " (block d n))
+      "While" (str at "while " (expr a) " " (block b n))
+      (if-let [s (simple f)] (str s ";") (fail (str "not a statement: " (pr-str f)))))))
+
+(defn- item ^String [f]
+  (let [[[a b c] o] (parts f)]
+    (case (kind f)
+      "Enable" (str "enable " (str/join ", " a) ";")
+      "Requires" (str "requires " (str/join ", " a) ";")
+      "Diagnostic" (str "diagnostic(" a ", " b ");")
+      "Struct" (str "struct " a " {\n"
+                    (apply str (for [m b] (let [[[x y] mo] (parts m)] (str "  " (attrs-text (:attrs mo)) x ": " (expr y) ",\n"))))
+                    "}")
+      "Fn" (str (attrs-text (:attrs o)) "fn " a "("
+                (str/join ", " (for [p b] (let [[[x y] po] (parts p)] (str (attrs-text (:attrs po)) x ": " (expr y)))))
+                ")" (when-let [r (:result o)] (str " -> " (attrs-text (:result-attrs o)) (expr r))) " " (block c 0))
+      (if-let [s (simple f)] (str s ";") (fail (str "not a declaration: " (pr-str f)))))))
+
+(defn lines-text
+  "mode :lines's print: a declaration a line (a function's body and a structure's members below it)"
+  ^String [m]
+  (apply str (map #(str (item %) "\n") (second m))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the .ae text, the checks of one file
+
+(defn ae-text
+  "the forms as `.ae` text: the module's head, an item a line, the metadata (positions and layer) printed with them when full"
+  ^String [m full]
+  (binding [*print-meta* full]
+    (str (when full (str "^" (pr-str (meta m)) "\n"))
+         "(wgsl/Module\n ["
+         (apply str (interpose "\n  " (map pr-str (second m))))
+         "])\n")))
+
+(defn canonical ^String [m] (binding [*print-meta* false] (pr-str m)))
+
+(defn round-trip-checks
+  "a parse's checks but the re-read of its :lines print: nil, or [REASON DETAIL]"
+  [m ^String text]
+  (or (when-let [w (js/weave m)] ["weave" w])
+      (when (not= (js/full-text m) text) ["full" "the :full print differs from the original"])
+      (let [back (try (read-string (ae-text m true)) (catch Exception e e))]
+        (when-not (and (not (instance? Exception back)) (js/same-meta? back m))
+          ["ae" "the .ae text does not read back to the same forms"]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check: WORK/cases.tsv (N ID CORPUS PATH), jsi's dumps WORK/dump/N.dump (:full), then pass a (each read, its
+; checks, its :lines print WORK/lines/N.wgsl), jsi's dumps of the prints WORK/relines/N.dump (:lines), then the judgment
+
+(defn- cases [work] (map tsv (lines-of (str work "/cases.tsv"))))
+
+(defn pass-a
+  "WORK/a.tsv: N, the outcome (read, rejected, failed), the detail, the source's SHA-256, the forms' SHA-256"
+  [^String work]
+  (js/spit-text
+   (str work "/a.tsv")
+   (apply str
+          (for [[n id _ path] (cases work)]
+            (let [text (js/slurp-text path)
+                  src (sha256-bytes (js/slurp-bytes path))
+                  f (try (read-string (js/slurp-text (str work "/dump/" n ".dump"))) (catch Exception e e))
+                  row (fn [& xs] (str (str/join "\t" (cons n xs)) "\n"))]
+              (cond (instance? Exception f) (row "failed" "the dump does not read" src "")
+                    (error? f) (row "rejected" (str (second f) " at " (pr-str (js/opt f :pos))) src "")
+                    :else (if-let [[r d] (round-trip-checks f text)]
+                            (row "failed" (str r ": " d) src "")
+                            (let [l (try (lines-text f) (catch Exception e e))]
+                              (if (instance? Exception l)
+                                (row "failed" (str "lines: " (.getMessage ^Exception l)) src "")
+                                (do (js/spit-text (str work "/lines/" n ".wgsl") l)
+                                    (row "read" "" src (sha256-bytes (utf8 (canonical f))))))))))))))
+
+(defn- read-record [^String path] (when (.exists (java.io.File. path)) (read-string (js/slurp-text path))))
+
+(defn- outcomes
+  "each case's outcome after both passes: {N [OUTCOME DETAIL SRC FORMS]}"
+  [^String work]
+  (into {}
+        (for [l (lines-of (str work "/a.tsv"))
+              :let [[n o d src forms] (tsv l)]]
+          [n (if (= o "read")
+               (let [f (try (read-string (js/slurp-text (str work "/relines/" n ".dump"))) (catch Exception e e))]
+                 (cond (instance? Exception f) ["failed" "the :lines print's dump does not read" src forms]
+                       (error? f) ["failed" (str "the :lines print is rejected: " (second f)) src forms]
+                       (not= forms (sha256-bytes (utf8 (canonical f)))) ["failed" "the :lines print reads back to other forms" src forms]
+                       :else ["pass" "" src forms]))
+               [o d src forms])])))
+
+(defn- record-text [rows counts]
+  (str ";; bin/repr-js check wgsl --record (doc/js/SPEC.md §16, JS7.6): each WGSL file of the crop read by jsi's front end\n"
+       ";; (go/arbace/js/wgsl), its :full print byte for byte, its .ae text read back, its :lines print read again to the same\n"
+       ";; forms; by file: the corpus, the source's SHA-256, the verdict (:pass, or :known with test/js/wgsl-known.edn's class)\n"
+       ";; and the forms' SHA-256 (their text without positions). Judged by the files' own round trip, no engine.\n"
+       "{:counts " (pr-str counts) "\n :files\n ["
+       (str/join "\n  " (map pr-str rows))
+       "]}\n"))
+
+(defn judge
+  "the cases against test/js/wgsl-known.edn and the record: RECORD written when record is \"record\" (from a run where
+  every case passes or is known), else held to it; the controls (cases of corpus control) judged: a mutated file must
+  not equal the record's row of its subject, a rejected text must be rejected. Prints the verdicts; exit status 1 on a
+  failure"
+  [^String work ^String known-path ^String record-path ^String record]
+  (let [cs (cases work)
+        outs (outcomes work)
+        known (or (read-record known-path) {})
+        rec (read-record record-path)
+        rec-rows (into {} (for [r (:files rec)] [(:id r) r]))
+        bad (atom [])
+        bad! (fn [s] (swap! bad conj s) (println (str "FAIL " s)))
+        rows (vec
+              (for [[n id corpus _] cs :when (not= corpus "control")
+                    :let [[o d src forms] (outs n)
+                          k (get known id)]]
+                (do (cond (and (= o "pass") k) (bad! (str id ": known (" (:class k) ") but it reads and round trips: stale"))
+                          (and (not= o "pass") (not (and k (= o "rejected")))) (bad! (str id ": " o ": " d)))
+                    (cond-> {:id id :corpus corpus :sha256 src :verdict (if (= o "pass") :pass (if k :known :fail))}
+                      (= o "pass") (assoc :forms forms)
+                      k (assoc :class (:class k))))))
+        counts (into (sorted-map) (frequencies (map #(str (:corpus %) "/" (name (:verdict %))) rows)))
+        controls (for [[n id corpus] cs :when (= corpus "control")] [n id])
+        ctl (atom 0)]
+    ;; the controls: id "token:SUBJECT" (a token of the subject changed) or "reject:N" (a text the grammar rejects)
+    (doseq [[n id] controls
+            :let [[o d src forms] (outs n)]]
+      (if-let [subj (second (re-find #"^token:(.*)$" id))]
+        (let [r (or (get rec-rows subj) (first (filter #(= subj (:id %)) rows)))]
+          (if (and r (or (not= o "pass") (not= forms (:forms r))))
+            (do (swap! ctl inc) (println (str "ok   control " id ": the changed token is caught (" (if (= o "pass") "other forms" o) ")")))
+            (bad! (str "control " id ": not caught"))))
+        (if (= o "rejected")
+          (do (swap! ctl inc) (println (str "ok   control " id ": rejected as it must (" d ")")))
+          (bad! (str "control " id ": not rejected (" o ")")))))
+    (if (= record "record")
+      (if (seq @bad)
+        (bad! "not recorded: the run has failures")
+        (do (js/spit-text record-path (record-text rows counts)) (println (str "recorded " (count rows) " files into " record-path))))
+      (cond (nil? rec) (bad! (str "no record " record-path))
+            (not= (:files rec) rows)
+            (let [old (into {} (for [r (:files rec)] [(:id r) r]))
+                  diffs (concat (for [r rows :when (not= r (get old (:id r)))] (str (:id r) ": " (pr-str (get old (:id r))) " -> " (pr-str r)))
+                                (for [[i r] old :when (not (some #(= i (:id %)) rows))] (str i ": in the record, not in the run")))]
+              (doseq [x (take 10 diffs)] (bad! (str "the record differs: " x))))
+            :else (println (str "ok   the run equals " record-path))))
+    (println (str "check wgsl: " (count rows) " files " (pr-str counts) ", " @ctl " of " (count controls) " controls held: "
+                  (if (seq @bad) "FAIL" "pass")))
+    (System/exit (if (seq @bad) 1 0))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn -main
+  "bin/repr-js read --wgsl's and print --wgsl's Arbace half and the check's passes: ae DUMP [--full] [-o OUT.ae] | print
+  [--full] FILE.ae [-o OUT.wgsl] | a WORK | judge WORK KNOWN RECORD [record]"
+  [& args]
+  (let [[verb & r] args
+        full? (some #{"--full"} r)
+        out (js/opt r "-o")
+        r (remove #{"--full"} (take-while #(not= "-o" %) r))
+        emit (fn [^String s] (if out (js/spit-text out s) (do (print s) (flush))))]
+    (case verb
+      "ae" (let [f (read-string (js/slurp-text (first r)))]
+             (if (error? f)
+               (do (binding [*out* *err*] (println (str "repr-js read --wgsl: " (first r) ": " (second f) " at " (pr-str (js/opt f :pos)))))
+                   (System/exit 1))
+               (emit (ae-text f full?))))
+      "print" (let [f (read-string (js/slurp-text (first r)))]
+                (if full?
+                  (if (js/tokens f) (emit (js/full-text f))
+                      (do (binding [*out* *err*] (println "repr-js print --wgsl --full: the forms have no layer (read them with --full)"))
+                          (System/exit 1)))
+                  (emit (lines-text f))))
+      "a" (pass-a (first r))
+      "judge" (apply judge r)
+      (do (binding [*out* *err*] (println "arbace.repr.js.wgsl: ae DUMP [--full] [-o OUT] | print [--full] FILE.ae [-o OUT] | a WORK | judge WORK KNOWN RECORD [record]"))
+          (System/exit 2)))))

@@ -1,0 +1,77 @@
+(ns arbace.repr.mlir.ops.my-extension
+  "The hand verifier of mlir/examples/transform/Ch4's extension at llvmorg-23.1.5 (queue 633, L13; doc/mlir/ODS.md, \"L13: the
+  examples' own dialects (as built)\"): examples/transform/Ch4/lib/MyExtension.cpp:169-202, HasOperandSatisfyingOp::verify, with
+  implementSameTransformInterface (:60-74). Registered for the tool transform-opt-ch4 alone (arbace.repr.mlir.tools, its
+  registry's :ops), never in mlir-opt's registry."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private interface-types
+  ;; isa<TransformHandleTypeInterface>, isa<TransformParamTypeInterface>, isa<TransformValueHandleTypeInterface> over
+  ;; mlir/ods.edn's types: mlir/preds.edn's translations of the three (their :arbace forms)
+  {"TransformHandleTypeInterface" #{"any_op" "normalized_op" "op" "test_dialect_op"}
+   "TransformParamTypeInterface" #{"affine_map" "any_param" "param" "test_dialect_param" "type"}
+   "TransformValueHandleTypeInterface" #{"any_value"}})
+
+(defn- implements?
+  "isa<IFACE>(t) for a transform type: mlir/ods.edn's implementers, or a type of the tool's table that declares IFACE
+  (DeclareTypeInterfaceMethods<IFACE>, as Ch3's MyExtensionTypes.td does)."
+  [t ^String iface]
+  (and (seq? t) (= 'dialect-type (first t)) (= "transform" (second t))
+       (let [mn (nth t 2 nil)]
+         (or (contains? (get interface-types iface) mn)
+             (boolean (some #(or (= iface %) (= (str "DeclareTypeInterfaceMethods<" iface ">") %))
+                            (:traits (some-> asm/*tool* :by-mnemonic (get ["transform" :type mn])))))))))
+
+(defn- implement-same-transform-interface?
+  ;; MyExtension.cpp:60-74: implementSameInterface<TransformHandleTypeInterface, TransformParamTypeInterface,
+  ;; TransformValueHandleTypeInterface>(t1, t2)
+  [t1 t2]
+  (boolean (some #(and (implements? t1 %) (implements? t2 %))
+                 ["TransformHandleTypeInterface" "TransformParamTypeInterface" "TransformValueHandleTypeInterface"])))
+
+(defn- body-block [o] (second (first (asm/op-regions o))))
+(defn- block-ops [blk] (drop 3 blk))
+
+(defn- has-trait? [o ^String t] (asm/op-has-trait? (asm/op-name o) t))
+
+(defn- verify-has-operand-satisfying
+  ;; MyExtension.cpp:169-202, HasOperandSatisfyingOp::verify
+  [op]
+  (when-let [blk (body-block op)]
+    (let [args (nth blk 2)
+          ops (block-ops blk)
+          term (last ops)
+          nres (count (asm/op-result-types op))
+          err #(c/op-error op %)]
+      (cond
+        (or (not= 1 (count args)) (not (implements? (second (first args)) "TransformValueHandleTypeInterface")))
+        (err "expects the body to have one value handle argument")
+        (not= (count (asm/op-operand-types term)) (dec nres))
+        (err (str "expects the body to yield " (dec nres) " values, got " (count (asm/op-operand-types term))))
+        :else
+        ;; llvm::enumerate over the terminator's operand types and the op's result types (from result #0): STLExtras.h's
+        ;; zip_enumerator ends with its first range, the terminator's operands, so operand #i meets result #i, while the
+        ;; message names result #(i + 1). (An assertions build asserts first that both ranges have the same length.)
+        (or (some (fn [[i a b]] (when-not (implement-same-transform-interface? a b)
+                                  (err (str "expects terminator operand #" i " and result #" (inc i)
+                                            " to implement the same transform interface"))))
+                  (map vector (range) (asm/op-operand-types term) (asm/op-result-types op)))
+            (when-let [bad (first (remove #(and (has-trait? % "::mlir::transform::TransformOpInterface::Trait")
+                                                (has-trait? % "::mlir::transform::MatchOpInterface::Trait"))
+                                          (butlast ops)))]
+              {:message (err "expects body to contain match ops")
+               :notes [[(vu/form-of bad) "non-match operation"]]}))))))
+
+(defn registrations
+  "Ch4's registration for arbace.repr.mlir.asm/*tool* when `ports` holds :my-extension-ch4: {:ops {NAME {:verify ...}}}, the
+  verifier run after the ODS checks as verify-util/port! runs one (c/with-ods-verify)."
+  [ports]
+  (when (contains? ports :my-extension-ch4)
+    {:ops {"transform.match.my.has_operand_satisfying"
+           {:verify (c/with-ods-verify (comp asm/port-result verify-has-operand-satisfying))
+            :verify-cpp ["mlir/examples/transform/Ch4/lib/MyExtension.cpp: mlir::transform::HasOperandSatisfyingOp::verify"]
+            :verify-by "L13"}}}))

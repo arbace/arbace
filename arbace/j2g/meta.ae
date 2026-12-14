@@ -1,0 +1,801 @@
+(ns arbace.j2g.meta
+  "bin/j2g: a program's discovery metadata as closed-world tables and roots (doc/go/J2G-SPEC.md §4.1,
+  \"Roots from a program's metadata\"; §10.3; the Ghidra case study's GH4 (ii)-(iv) and GH6 (iv), items
+  A4-A7 of its G1 plan):
+
+  - the service registry (GH4 (ii), A4): every META-INF/services/S of the program's resources, in the
+    order of its resource directories (the class path's jars), and the world's module `provides`
+    (jdk/provides.txt, bin/jrt provides), as one generated table the program embeds,
+    META-INF/arbace/services, which jrt's own java.util.ServiceLoader iterates; each provider rooted
+    (its constructors and a static provider()) once its service is reached;
+  - the resource roots (A5): a resource the program's resource directories hold more than once is
+    embedded at its path from the first and at META-INF/arbace/roots/K/PATH from directory K, listed in
+    META-INF/arbace/roots-index, so that ClassLoader.getResources enumerates one URL a directory;
+  - the entries' listings (GH15 (a), A17 of its G2 plan): each class-path entry's names, its resources,
+    its translated classes' class files (p/C.class, names only) and the directories above them, as
+    META-INF/arbace/entries, so that ClassLoader.getResources of a package and a JarFile over an entry
+    list them;
+  - reflection roots (GH4 (iv), A6): GraalVM native-image's reachability metadata under
+    META-INF/native-image/ (reflect-config.json, jni-config.json, resource-config.json's bundles,
+    reachability-metadata.json), and the reflective call sites whose names are constant strings;
+  - the refusals (GH6 (iv), A7): the classes j2g refused, each stubbed (a reached method needs it: its
+    uses throw with the cause) or dropped (nothing reached needs it).
+
+  Pure functions over the resources and the analyzed world; main.ae applies them."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.classes.analyze :as a]
+            [arbace.j2g.access :as acc]
+            [arbace.j2g.names :as nm]
+            [arbace.j2g.world :as w]))
+
+(def services-resource
+  "The generated service registry's resource path: one provider a line, KIND SERVICE PROVIDER (KIND
+  module, the world's provides, or classpath, a META-INF/services file's), services sorted, each
+  service's providers in discovery order."
+  "META-INF/arbace/services")
+
+(def roots-resource
+  "The resource roots' index: one line K NAME a resource directory some of whose resources another
+  directory before it holds too (their copies at META-INF/arbace/roots/K/PATH). Not META-INF/arbace/roots
+  itself: a file there and the copies' directory cannot both be written (ENOTDIR, the Ghidra demo's
+  sleighcompile, 2026-11-30); no generated resource may be a prefix directory of another (generated-paths-clash)."
+  "META-INF/arbace/roots-index")
+
+(def roots-prefix "META-INF/arbace/roots/")
+
+(def classpath-resource
+  "The class path's entries (GH4 (iii) of the Ghidra case study's G1 plan): one line K NAME a --resources
+  directory, in the class path's order, K its index (root-path's), NAME its name (java.class.path lists the
+  names, a program's entries by name alone)."
+  "META-INF/arbace/classpath")
+
+(def owners-resource
+  "Which entry a plain resource path belongs to: one line K PATH a resource of a --resources directory (the
+  first directory holding a path has it at its plain path, the others' copies are at root-path), so that
+  an entry's resources are told from the JDK's and from another entry's (jdk.internal.jrt.ClassPathResources.findIn)."
+  "META-INF/arbace/owners")
+
+(defn classpath-index-text
+  "The entries' index (classpath-resource): K NAME a line, names the directories' names by index."
+  [names]
+  (str/join (for [[k n] (map-indexed vector names)] (str k " " n "\n"))))
+
+(defn owners-text
+  "The owners' index (owners-resource) of owners, [[k path] ...]: K PATH a line, by index then path."
+  [owners]
+  (str/join (for [[k p] (sort owners)] (str k " " p "\n"))))
+
+(def locations-resource
+  "The entries' locations (the Ghidra demo's job 4, round 5; J2G-SPEC §10.3, \"Class files by entry location\"): one
+  line K PATH an entry j2g's --entry-location gives a location, the path the JDK's class path would name for it (a
+  jar, PATH ending with .jar, or a class directory), so that a translated class's class file has the URL the JDK's
+  class path gives it there (jdk.internal.jrt.ClassPathResources.classFileURL); an entry without one keeps A5's."
+  "META-INF/arbace/locations")
+
+(defn locations-text
+  "The locations' text (locations-resource) of locations {k path}: K PATH a line, by K."
+  [locations]
+  (str/join (for [[k p] (sort locations)] (str k " " p "\n"))))
+
+(defn classpath-property
+  "java.class.path's value for the entries' names: the names in order, the path separator between."
+  [names]
+  (str/join ":" names))
+
+(defn root-path
+  "Where resource directory k's copy of path p is embedded."
+  [k p]
+  (str roots-prefix k "/" p))
+
+(defn path-clashes
+  "The file-versus-directory clashes among the resource names ns (as written, slash-separated): [[file
+  path-under-it] ...], each a name that another name has as a directory above it (a/b and a/b/c), which no
+  file system can hold both of; sorted. Empty when the names can be written together."
+  [ns]
+  (let [names (set ns)]
+    (vec (sort (for [^String p names
+                     :let [parts (str/split p #"/")]
+                     i (range 1 (count parts))
+                     :let [d (str/join "/" (take i parts))]
+                     :when (contains? names d)]
+                 [d p])))))
+
+(defn unroot
+  "[k path]: a root copy's directory index and plain path, or [-1 p] for a plain path."
+  [^String p]
+  (if-let [[_ k q] (re-matches #"META-INF/arbace/roots/(\d+)/(.+)" p)]
+    [(Long/parseLong k) q]
+    [-1 p]))
+
+(defn by-plain-path
+  "The resource paths ps grouped by their plain path, each group in the class path's order (the plain
+  path, which the first directory holding it gives, then the copies by directory): {plain [path ...]},
+  sorted by plain path."
+  [ps]
+  (into (sorted-map)
+        (for [[q xs] (group-by #(second (unroot %)) ps)]
+          [q (vec (sort-by #(first (unroot %)) xs))])))
+
+;; ---------------------------------------------------------------------------------------
+;; the entries' listings (A17 of the Ghidra case study's G2 plan, GH15 (a))
+
+(def entries-resource
+  "The class path's entries' listings: one line K NAME a name entry K lists (its resources' plain paths, the
+  class files p/C.class of its translated classes, the directories p/ above them), by K then name
+  (jdk.internal.jrt.ClassPathResources: getResources of a package, an entry's JarFile)."
+  "META-INF/arbace/entries")
+
+(defn- class-form? [f] (and (seq? f) (symbol? (first f)) (= "defclass" (name (first f)))))
+
+(defn- member-class-names
+  "The internal names of class form cf's member classes, recursively, under outer's name (Outer$Inner)."
+  [outer cf]
+  (for [m (rest cf)
+        :when (class-form? m)
+        :let [n (str outer "$" (second m))]
+        x (cons n (member-class-names n m))]
+    x))
+
+(defn forms-class-names
+  "The internal names of the classes a Java forms file declares (its forms, its namespace ns): each top-level
+  class (arbace.j2g.world's naming) and its member classes, recursively; not local or anonymous classes."
+  [ns forms]
+  (let [cfs (for [f forms
+                  f (if (and (seq? f) (= 'do (first f))) (rest f) [f])
+                  :when (class-form? f)]
+              f)]
+    (vec (mapcat (fn [cf] (let [top (first (#'w/top-names ns [cf]))]
+                            (cons top (member-class-names top cf))))
+                 cfs))))
+
+(defn tree-class-names
+  "The internal names of the classes the Java forms tree dir declares (forms-class-names of each file but
+  the package files), sorted."
+  [dir]
+  (vec (sort (distinct (for [f (w/source-files {:root dir :tree true})
+                             :let [forms (w/read-forms f)
+                                   ns (#'w/ns-of-forms forms)]
+                             :when ns
+                             n (forms-class-names ns forms)]
+                         n)))))
+
+(defn- parents
+  "The directories above path p (a/b/c.txt: a/ and a/b/)."
+  [^String p]
+  (let [parts (str/split p #"/")]
+    (for [i (range 1 (count parts))] (str (str/join "/" (take i parts)) "/"))))
+
+(defn entries-listing
+  "Each entry's names, [[k name] ...] sorted by k then name: entry k's resources (the plain paths it owns,
+  owners [[k path] ...], and the plain paths of its root copies among paths, the embedded data's), the class
+  files of its classes (classes {k [internal-name ...]}: p/C.class), and every directory above them (p/)."
+  [owners paths classes]
+  (let [files (concat owners
+                      (keep #(let [[k q] (unroot %)] (when (>= k 0) [k q])) paths)
+                      (for [[k ns] classes n ns] [k (str n ".class")]))]
+    (vec (sort (distinct (concat files (for [[k p] files d (parents p)] [k d])))))))
+
+(defn entries-text
+  "The listings' text (entries-resource): K NAME a line."
+  [listing]
+  (str/join (for [[k n] listing] (str k " " n "\n"))))
+
+;; ---------------------------------------------------------------------------------------
+;; the packages a jar defines (jar-manifest-1201): a class path jar's manifest gives the packages of its
+;; classes their specification and implementation title, version and vendor and their sealing, as jdk26u's
+;; jdk.internal.loader.BuiltinClassLoader.defineOrCheckPackage and definePackage(String, Manifest, URL) define
+;; a class path jar's package when its first class loads
+
+(defn- ascii-lower
+  "s with A-Z lowered alone (Attributes.Name's case-insensitive compare, Manifest.toLower)."
+  [^String s]
+  (apply str (map (fn [c] (if (<= (int \A) (int c) (int \Z)) (char (+ (int c) 32)) c)) s)))
+
+(defn- manifest-lines
+  "The manifest's lines as java.util.jar.Manifest's FastInputStream reads them: ended by CR LF, LF or CR. A last
+  line without its end is dropped (Manifest.read fails on it: \"line too long\")."
+  [^String text]
+  (vec (butlast (str/split text #"\r\n|\n|\r" -1))))
+
+(defn- manifest-section
+  "jdk26u's Attributes.read over lines from i: the headers up to an empty line (consumed) or the end, a line
+  beginning with a space continuing the previous header's value, a later header of a name replacing the earlier;
+  [{lower-cased-name value} next-i]. A header without \": \" or a continuation with no header before it is an
+  error (Manifest.read's IOException), ex-info naming the line."
+  [lines i where]
+  (loop [i i attrs {} last-name nil]
+    (if (>= i (count lines))
+      [attrs i]
+      (let [^String l (nth lines i)]
+        (cond
+          (= "" l) [attrs (inc i)]
+          (str/starts-with? l " ")
+          (if last-name
+            (recur (inc i) (update attrs last-name str (subs l 1)) last-name)
+            (throw (ex-info (str "manifest " where ": misplaced continuation line " (inc i)) {:line (inc i)})))
+          :else
+          (let [c (.indexOf l ":")]
+            (when-not (and (pos? c) (< (inc c) (count l)) (= \space (.charAt l (inc c))))
+              (throw (ex-info (str "manifest " where ": invalid header field, line " (inc i) ": " (pr-str l)) {:line (inc i)})))
+            (let [n (ascii-lower (subs l 0 c))]
+              (recur (inc i) (assoc attrs n (subs l (+ c 2))) n))))))))
+
+(defn parse-manifest
+  "A jar's META-INF/MANIFEST.MF (its text, UTF-8) as jdk26u's java.util.jar.Manifest.read reads it: {:main
+  {name value} :entries {entry-name {name value}}}, names lower-cased (Attributes.Name compares them ignoring
+  ASCII case). The main section is the lines up to the first empty line; then each section, after empty lines,
+  begins with Name: (any case) whose value may continue on lines beginning with a space, its headers merged
+  into those of an earlier section of that name. where names the manifest in errors."
+  ([text] (parse-manifest text "META-INF/MANIFEST.MF"))
+  ([text where]
+   (let [lines (manifest-lines text)
+         [main i] (manifest-section lines 0 where)]
+     (loop [i i entries {}]
+       (cond
+         (>= i (count lines)) {:main main :entries entries}
+         (= "" (nth lines i)) (recur (inc i) entries)
+         :else
+         (let [^String l (nth lines i)]
+           (when-not (and (>= (count l) 6) (= "name: " (ascii-lower (subs l 0 6))))
+             (throw (ex-info (str "manifest " where ": invalid manifest format, line " (inc i) ": " (pr-str l)) {:line (inc i)})))
+           (let [[nme j] (loop [nme (subs l 6) j (inc i)]
+                           (if (and (< j (count lines)) (str/starts-with? (nth lines j) " "))
+                             (recur (str nme (subs (nth lines j) 1)) (inc j))
+                             [nme j]))
+                 [attrs k] (manifest-section lines j where)]
+             (recur k (update entries nme merge attrs)))))))))
+
+(def package-attributes
+  "The attributes a package takes from its jar's manifest, as Package's fields: [key attribute-name] in
+  definePackage's order, then Sealed."
+  [[:spec-title "Specification-Title"] [:spec-version "Specification-Version"] [:spec-vendor "Specification-Vendor"]
+   [:impl-title "Implementation-Title"] [:impl-version "Implementation-Version"] [:impl-vendor "Implementation-Vendor"]
+   [:sealed "Sealed"]])
+
+(defn manifest-package
+  "Package pkg's attributes from manifest mf (parse-manifest's) as jdk26u's BuiltinClassLoader.definePackage(String,
+  Manifest, URL) gives them: each attribute of the section named pkg's path (p/q/) when it has it, else of the main
+  section, else nil; :sealed true when Sealed so found is \"true\" in any case (the seal base: the jar), else false."
+  [mf ^String pkg]
+  (let [sec (get (:entries mf) (str (str/replace pkg "." "/") "/"))
+        v (fn [an] (let [k (ascii-lower an)] (if (some? (get sec k)) (get sec k) (get (:main mf) k))))
+        m (into {} (for [[k an] package-attributes] [k (v an)]))]
+    (assoc m :sealed (= "true" (some-> (:sealed m) str/lower-case)))))
+
+(defn class-package
+  "The package (binary, dotted) of internal class name n, nil for the unnamed package."
+  [^String n]
+  (let [i (.lastIndexOf n "/")]
+    (when (pos? i) (str/replace (subs n 0 i) "/" "."))))
+
+(defn manifest-packages
+  "The packages the jars define, [[package attrs jar] ...] sorted by package, from jars [[manifest-text
+  class-names jar] ...] in the class path's order (class-names the internal names of the jar's classes, jar its
+  name, the seal base): each named package of a jar's classes with that jar's manifest-package attributes, a
+  package two jars hold the first's (the class path's first class of it defines it: a later jar's classes of
+  it are in a package already defined, Package's attributes not changed)."
+  [jars]
+  (vec (sort-by first
+                (vals (reduce (fn [acc [text names jar]]
+                                (let [mf (parse-manifest text jar)]
+                                  (reduce (fn [acc p] (if (contains? acc p) acc (assoc acc p [p (manifest-package mf p) jar])))
+                                          acc (sort (distinct (keep class-package names))))))
+                              {} jars)))))
+
+;; ---------------------------------------------------------------------------------------
+;; services (GH4 (ii))
+
+(defn- java-name? [^String s]
+  (and (pos? (count s))
+       (every? (fn [part] (and (pos? (count part))
+                               (Character/isJavaIdentifierStart (.charAt ^String part 0))
+                               (every? #(Character/isJavaIdentifierPart (char %)) (rest part))))
+               (str/split s #"\." -1))))
+
+(defn parse-services-file
+  "A META-INF/services file's providers, as java.util.ServiceLoader reads one (its javadoc): a
+  provider's binary name a line, # beginning a comment, blanks around it ignored, empty lines skipped,
+  duplicates kept once. [providers bad-lines]."
+  [^String text]
+  (loop [[l & more] (str/split-lines text) ps [] bad []]
+    (if (nil? l)
+      [(vec (distinct ps)) bad]
+      (let [i (.indexOf ^String l "#")
+            n (str/trim (if (neg? i) l (subs l 0 i)))]
+        (cond (= "" n) (recur more ps bad)
+              (java-name? n) (recur more (conj ps n) bad)
+              :else (recur more ps (conj bad l)))))))
+
+(defn services-path? [^String p]
+  (boolean (re-matches #"META-INF/services/[^/]+" (second (unroot p)))))
+
+(defn read-provides
+  "The world's module provides (jdk/provides.txt, bin/jrt provides: MODULE SERVICE PROVIDER a line),
+  [[service provider] ...] in order; empty when f does not exist."
+  [f]
+  (let [f (io/file f)]
+    (if (.isFile f)
+      (vec (for [l (str/split-lines (slurp f))
+                 :let [l (str/trim l)]
+                 :when (and (seq l) (not (str/starts-with? l "#")))
+                 :let [[_ s p] (str/split l #"\s+")]
+                 :when (and s p)]
+             [s p]))
+      [])))
+
+(defn services
+  "The registry: {service [[provider kind] ...]} sorted by service, the world's provides first (kind
+  :module), then the META-INF/services files of data ({path text-fn}, the program's resources with
+  their root copies) in the class path's order (kind :classpath), a provider once a service. Also
+  :bad, the lines that name no class, [[path line] ...]."
+  [provides data]
+  (let [files (by-plain-path (filter services-path? (keys data)))
+        acc (reduce (fn [m [s p]] (update m s (fnil conj []) [p :module])) (sorted-map) provides)
+        [acc bad] (reduce (fn [[m bad] [q paths]]
+                            (let [s (subs q (count "META-INF/services/"))]
+                              (reduce (fn [[m bad] path]
+                                        (let [[ps b] (parse-services-file ((get data path)))]
+                                          [(update m s (fnil into []) (for [p ps] [p :classpath]))
+                                           (into bad (for [l b] [path l]))]))
+                                      [m bad] paths)))
+                          [acc []] files)]
+    (with-meta (into (sorted-map) (for [[s ps] acc]
+                                    [s (vec (vals (reduce (fn [m [p k]] (if (contains? m p) m (assoc m p [p k])))
+                                                          (array-map) ps)))]))
+               {:bad bad})))
+
+(defn- distinct-by-first [ps]
+  (loop [[x & more] ps seen #{} out []]
+    (cond (nil? x) out
+          (seen (first x)) (recur more seen out)
+          :else (recur more (conj seen (first x)) (conj out x)))))
+
+(defn services-text
+  "The registry's resource text (services-resource)."
+  [svcs]
+  (str/join (for [[s ps] svcs [p k] (distinct-by-first ps)]
+              (str (name k) " " s " " p "\n"))))
+
+(defn internal [^String s] (str/replace s "." "/"))
+
+(defn service-roots
+  "The conditional roots of the registry: [[service-internal [spec ...]] ...]: a provider's
+  constructors and its static provider() (root specs, binary names), once the service is reached."
+  [svcs]
+  (vec (for [[s ps] svcs]
+         [(internal s) (vec (mapcat (fn [[p _]] [(str p "#<init>") (str p "#provider")]) ps))])))
+
+(defn roots-index-text
+  "The resource roots' index (roots-resource) of the copies among paths: K NAME a line, K a directory
+  some copy is from, NAME its name (names: the directories' names by index)."
+  [paths names]
+  (let [ks (sort (distinct (keep #(let [[k _] (unroot %)] (when (>= k 0) k)) paths)))]
+    (str/join (for [k ks] (str k " " (nth names k) "\n")))))
+
+;; ---------------------------------------------------------------------------------------
+;; JSON (the metadata's format): a reader of RFC 8259's grammar into maps, vectors, strings, numbers
+;; (Long or Double), true, false and nil
+
+(defn- json-fail [^String s i what]
+  (throw (ex-info (str "JSON: " what " at " i) {:at i})))
+
+(defn read-json
+  "The JSON value of text s (an error on malformed text)."
+  [^String s]
+  (let [n (count s)
+        ws (fn [i] (loop [i i] (if (and (< i n) (Character/isWhitespace (.charAt s i))) (recur (inc i)) i)))
+        value (fn value [i]
+                (let [i (ws i)]
+                  (when (>= i n) (json-fail s i "unexpected end"))
+                  (let [c (.charAt s i)]
+                    (cond
+                      (= c \{) (loop [i (ws (inc i)) m {}]
+                                 (if (and (< i n) (= \} (.charAt s i)))
+                                   [m (inc i)]
+                                   (let [[k i] (value i)
+                                         _ (when-not (string? k) (json-fail s i "a key that is not a string"))
+                                         i (ws i)
+                                         _ (when-not (and (< i n) (= \: (.charAt s i))) (json-fail s i "no :"))
+                                         [v i] (value (inc i))
+                                         i (ws i)
+                                         m (assoc m k v)]
+                                     (cond (and (< i n) (= \, (.charAt s i))) (recur (ws (inc i)) m)
+                                           (and (< i n) (= \} (.charAt s i))) [m (inc i)]
+                                           :else (json-fail s i "no , or }")))))
+                      (= c \[) (loop [i (ws (inc i)) v []]
+                                 (if (and (< i n) (= \] (.charAt s i)))
+                                   [v (inc i)]
+                                   (let [[x i] (value i)
+                                         i (ws i)
+                                         v (conj v x)]
+                                     (cond (and (< i n) (= \, (.charAt s i))) (recur (ws (inc i)) v)
+                                           (and (< i n) (= \] (.charAt s i))) [v (inc i)]
+                                           :else (json-fail s i "no , or ]")))))
+                      (= c \") (let [sb (StringBuilder.)]
+                                 (loop [i (inc i)]
+                                   (when (>= i n) (json-fail s i "an unterminated string"))
+                                   (let [c (.charAt s i)]
+                                     (cond
+                                       (= c \") [(str sb) (inc i)]
+                                       (= c \\) (let [e (.charAt s (inc i))]
+                                                  (case e
+                                                    \u (do (.append sb (char (Integer/parseInt (subs s (+ i 2) (+ i 6)) 16)))
+                                                           (recur (+ i 6)))
+                                                    (do (.append sb (case e \b \backspace \f \formfeed \n \newline
+                                                                      \r \return \t \tab e))
+                                                        (recur (+ i 2)))))
+                                       :else (do (.append sb c) (recur (inc i)))))))
+                      (str/starts-with? (subs s i) "true") [true (+ i 4)]
+                      (str/starts-with? (subs s i) "false") [false (+ i 5)]
+                      (str/starts-with? (subs s i) "null") [nil (+ i 4)]
+                      :else (let [j (loop [j i] (if (and (< j n) (#{\- \+ \. \e \E \0 \1 \2 \3 \4 \5 \6 \7 \8 \9} (.charAt s j)))
+                                                  (recur (inc j)) j))
+                                  t (subs s i j)]
+                              (when (= i j) (json-fail s i (str "an unexpected " c)))
+                              [(if (re-find #"[.eE]" t) (Double/parseDouble t) (Long/parseLong t)) j])))))
+        [v i] (value 0)]
+    (when (< (ws i) n) (json-fail s i "text after the value"))
+    v))
+
+;; ---------------------------------------------------------------------------------------
+;; native-image's reachability metadata (GH4 (iv))
+
+(defn metadata-path?
+  "A native-image metadata file j2g reads (META-INF/native-image/.../NAME.json)."
+  [^String p]
+  (boolean (re-matches #"META-INF/native-image/.*/(reflect-config|jni-config|resource-config|reachability-metadata)\.json"
+                       (second (unroot p)))))
+
+(defn- condition-of [e]
+  (let [c (get e "condition")]
+    (when (map? c) (or (get c "typeReachable") (get c "typeReached")))))
+
+(defn- reflection-specs
+  "The root specs of one reflection entry: the class itself (its initializer: Class.forName finds a
+  translated class), its constructors when the entry asks for them or names <init>, its members of
+  the names it lists, every member when it asks for all methods."
+  [e]
+  (let [c (or (get e "name") (get e "type"))]
+    (when (string? c)
+      (let [all? #(true? (get e %))]
+        (vec (distinct
+               (concat [(str c "#<clinit>")]
+                       (when (some all? ["allDeclaredConstructors" "allPublicConstructors"
+                                         "queryAllDeclaredConstructors" "queryAllPublicConstructors"])
+                         [(str c "#<init>")])
+                       (when (some all? ["allDeclaredMethods" "allPublicMethods"])
+                         [c])
+                       (for [m (concat (get e "methods") (get e "queriedMethods"))
+                             :let [nme (get m "name")] :when (string? nme)]
+                         (str c "#" nme)))))))))
+
+(defn metadata-roots
+  "The roots of one metadata file's JSON value v (its file name decides the format): [[condition
+  [spec ...]] ...], condition a service-like binary name (nil: unconditional). reflect-config and
+  jni-config are arrays of reflection entries; reachability-metadata.json has :reflection, :jni and
+  :bundles; resource-config.json's bundles name ResourceBundle classes (their constructors, as
+  ResourceBundle.getBundle makes them); resource patterns need no root (every resource is embedded)."
+  [^String path v]
+  (let [entries (fn [xs] (for [e xs :when (map? e) :let [ss (reflection-specs e)] :when (seq ss)]
+                           [(condition-of e) ss]))
+        bundles (fn [xs] (for [b xs :when (map? b) :let [nme (get b "name")] :when (string? nme)]
+                           [(condition-of b) [(str nme "#<init>") (str nme "#<clinit>")]]))]
+    (vec
+      (cond
+        (re-find #"(reflect|jni)-config\.json$" path) (entries v)
+        (re-find #"resource-config\.json$" path) (when (map? v) (bundles (get v "bundles")))
+        (re-find #"reachability-metadata\.json$" path)
+        (when (map? v) (concat (entries (get v "reflection")) (entries (get v "jni")) (bundles (get v "bundles"))))
+        :else nil))))
+
+(defn- reflection-fields
+  "The fields one reflection entry registers for reflection (native-image's meaning of reflect-config's
+  \"fields\" and \"allDeclaredFields\"): [internal-name names-or-:all], nil when it registers none.
+  allPublicFields adds nothing: a class's public fields are in its member table already."
+  [e]
+  (let [c (or (get e "name") (get e "type"))]
+    (when (string? c)
+      (if (true? (get e "allDeclaredFields"))
+        [(internal c) :all]
+        (let [fs (set (for [f (get e "fields") :when (map? f) :let [n (get f "name")] :when (string? n)] n))]
+          (when (seq fs) [(internal c) fs]))))))
+
+(defn metadata-fields
+  "The fields one metadata file's JSON value v registers for reflection (Ghidra demo G2's job 7, 2026-12-05):
+  {internal-name #{field-name ...} or :all}, from reflect-config.json's entries and reachability-metadata.json's
+  :reflection (jni-config's fields are JNI's, not reflection's). out/member-tables lists them, whatever their
+  access, in the class's member table, as m/reflection-roots' fields: a closed world keeps for reflection what
+  the program's metadata names, a program's deep reflection into a JDK class (Field.get of a private field after
+  setAccessible, the JVM's --add-opens) included."
+  [^String path v]
+  (let [entries (cond (re-find #"reflect-config\.json$" path) v
+                      (re-find #"reachability-metadata\.json$" path) (when (map? v) (get v "reflection")))]
+    (reduce (fn [acc [c fs]] (update acc c #(if (or (= % :all) (= fs :all)) :all (into (or % #{}) fs))))
+            {} (keep #(when (map? %) (reflection-fields %)) (when (sequential? entries) entries)))))
+
+(defn data-metadata-fields
+  "The fields every metadata file of data ({path text-fn}) registers for reflection (metadata-fields), merged; a
+  malformed file registers none (data-metadata-roots reports it)."
+  [data]
+  (reduce (fn [acc p]
+            (merge-with #(if (or (= %1 :all) (= %2 :all)) :all (into %1 %2)) acc
+                        (try (metadata-fields p (read-json ((get data p)))) (catch Exception _ {}))))
+          {} (sort (filter metadata-path? (keys data)))))
+
+(defn data-metadata-roots
+  "The roots of every metadata file of data ({path text-fn}): [[condition [spec ...]] ...] in path
+  order, and :errors [[path message] ...] in its metadata."
+  [data]
+  (let [rs (for [p (sort (filter metadata-path? (keys data)))]
+             (try {:roots (metadata-roots p (read-json ((get data p))))}
+                  (catch Exception e {:error [p (.getMessage e)]})))]
+    (with-meta (vec (mapcat :roots rs)) {:errors (vec (keep :error rs))})))
+
+;; ---------------------------------------------------------------------------------------
+;; reflective call sites whose names are constant strings (GH4 (iv))
+
+(defn- const-string [x]
+  (let [x (acc/unaccess x)]
+    (when (and (map? x) (= :const (:op x)) (string? (:val x))) (:val x))))
+
+(defn- class-lit-binary [x]
+  (let [x (acc/unaccess x)]
+    (when (and (map? x) (= :class-lit (:op x)) (string? (:class x)) (str/starts-with? (:class x) "L"))
+      (str/replace (subs (:class x) 1 (dec (count (:class x)))) "/" "."))))
+
+(def ^:private reflective-calls
+  "[owner name] of the reflective calls whose first argument names a class (:class) or a member of
+  the receiver's class literal (:member, :ctor, :field)."
+  {["java/lang/Class" "forName"] :class
+   ["java/lang/ClassLoader" "loadClass"] :class
+   ["java/lang/Class" "getMethod"] :member
+   ["java/lang/Class" "getDeclaredMethod"] :member
+   ["java/lang/Class" "getConstructor"] :ctor
+   ["java/lang/Class" "getDeclaredConstructor"] :ctor
+   ["java/lang/Class" "getField"] :field
+   ["java/lang/Class" "getDeclaredField"] :field
+   ["java/lang/invoke/MethodHandles$Lookup" "findVirtual"] :lookup
+   ["java/lang/invoke/MethodHandles$Lookup" "findStatic"] :lookup
+   ["java/lang/invoke/MethodHandles$Lookup" "findConstructor"] :lookup-ctor})
+
+(defn site-roots
+  "The root specs of one analyzed node, when it is a reflective call whose names are constants:
+  Class.forName(\"p.C\") (and ClassLoader.loadClass) the class (its initializer); C.class.getMethod(\"m\",
+  ...) C's members named m; C.class.getConstructor(...) C's constructors; C.class.getField(\"f\") the
+  class; a Lookup's findVirtual and findStatic of (C.class, \"m\", ...) C#m, findConstructor C's
+  constructors. Returns [:rooted specs], [:dynamic what] for a site whose name is not constant, or nil."
+  [node]
+  (let [node (acc/unaccess node)]
+    (when (and (map? node) (= :invoke (:op node)))
+      (when-let [k (get reflective-calls [(:owner node) (:name node)])]
+        (let [[a0 a1] (:args node)
+              cls (class-lit-binary (:target node))]
+          (case k
+            :class (if-let [c (const-string a0)] [:rooted [(str c "#<clinit>")]] [:dynamic (str (:name node) " of a name not constant")])
+            :member (cond (and cls (const-string a0)) [:rooted [(str cls "#" (const-string a0))]]
+                          cls [:dynamic (str (:name node) " of " cls " by a name not constant")]
+                          :else [:dynamic (str (:name node) " on a class not constant")])
+            :ctor (if cls [:rooted [(str cls "#<init>")]] [:dynamic (str (:name node) " on a class not constant")])
+            :field (if cls [:rooted [(str cls "#<clinit>")]] [:dynamic (str (:name node) " on a class not constant")])
+            :lookup (let [c (class-lit-binary a0) m (const-string a1)]
+                      (if (and c m) [:rooted [(str c "#" m)]] [:dynamic (str (:name node) " not of constants")]))
+            :lookup-ctor (if-let [c (class-lit-binary a0)] [:rooted [(str c "#<init>")]] [:dynamic (str (:name node) " not of a constant class")])))))))
+
+(defn reflective-sites
+  "The reflective call sites of the analyzed classes ns (internal names; in the world a/*unit* binds):
+  {:rooted [[class spec] ...] :dynamic [[class what] ...]}, each distinct, in class order."
+  [ns]
+  (let [hits (for [n ns
+                   :let [d (a/decl n)]
+                   :when d
+                   :let [st @(:state d)]
+                   :when (and (:analyzed st) (not (:analysis-failed st)))
+                   node (tree-seq (some-fn map? vector? seq?) #(if (map? %) (vals %) (seq %))
+                                  [(:bodies st) (:clinit st) (:init st)])
+                   :let [r (try (site-roots node) (catch Exception _ nil))]
+                   :when r]
+               [n r])]
+    {:rooted (vec (distinct (for [[n [k specs]] hits :when (= k :rooted) s specs] [n s])))
+     :dynamic (vec (distinct (for [[n [k what]] hits :when (= k :dynamic)] [n what])))}))
+
+;; ---------------------------------------------------------------------------------------
+;; reflective roots by rule (G4's A28)
+
+(defn glob-regex
+  "The regex of a glob over resource paths: * any run but a slash, ** any run, ? one character but a slash."
+  [^String g]
+  (re-pattern
+    (apply str
+      (loop [cs (seq g) out []]
+        (if-let [c (first cs)]
+          (cond
+            (and (= c \*) (= \* (second cs))) (recur (drop 2 cs) (conj out ".*"))
+            (= c \*) (recur (rest cs) (conj out "[^/]*"))
+            (= c \?) (recur (rest cs) (conj out "[^/]"))
+            :else (recur (rest cs) (conj out (java.util.regex.Pattern/quote (str c)))))
+          out)))))
+
+(defn- walk-files
+  "The files and directories under directory `base` (java.io.File), as file-seq walks them, but a directory whose
+  canonical path is one of its ancestors' (a symbolic link into a cycle) not entered: links to other directories are
+  followed, as file-seq does (review-1206)."
+  [^java.io.File base]
+  (let [canon (fn [^java.io.File d] (try (.getCanonicalPath d) (catch java.io.IOException _ (.getAbsolutePath d))))
+        walk (fn walk [^java.io.File f ancestors]
+               (lazy-seq
+                 (if (.isDirectory f)
+                   (let [c (canon f)]
+                     (when-not (contains? ancestors c)
+                       (cons f (mapcat #(walk % (conj ancestors c))
+                                       (sort-by str (seq (or (.listFiles f) (make-array java.io.File 0))))))))
+                   (list f))))]
+    (walk base #{})))
+
+(defn unresolved-glob!
+  "Throws for a glob that names a root, $NAME/..., which bin/java-project resolves into an absolute path (its --root
+  NAME=DIR, canonical): one that reaches j2g as such would match nothing (review-1206)."
+  [^String g what]
+  (when (str/starts-with? g "$")
+    (throw (ex-info (str "j2g: " what " glob " g " names a root ($NAME) not resolved into an absolute path"
+                         " (bin/java-project resolves it by its --root NAME=DIR)")
+                    {:glob g}))))
+
+(defn glob-files
+  "The files a glob over the file system matches (glob-regex's * ? **, over the whole path; relative to the working
+  directory unless absolute), sorted: walked from its longest leading directory without a wildcard (walk-files: a
+  symbolic link to a directory followed once, never into a cycle)."
+  [^String g]
+  (unresolved-glob! g "a file system")
+  (let [segs (str/split g #"/" -1)
+        fixed (take-while #(not (re-find #"[*?]" %)) (butlast segs))
+        base (cond (empty? fixed) "."
+                   (= [""] fixed) "/"
+                   :else (str/join "/" fixed))
+        re (glob-regex g)
+        dot? (and (empty? fixed) (not (str/starts-with? g "/")))]
+    (if (not (re-find #"[*?]" g))
+      (if (.isFile (io/file g)) [g] [])
+      (vec (sort (for [^java.io.File f (walk-files (io/file base))
+                       :when (.isFile f)
+                       :let [p (str/replace (str f) java.io.File/separator "/")
+                             p (if (and dot? (str/starts-with? p "./")) (subs p 2) p)
+                             p (if (str/starts-with? p "//") (subs p 1) p)]
+                       :when (re-matches re p)]
+                   p))))))
+
+(defn rule-suffixes
+  "A rule's name suffixes (G4's A28): the lines (trimmed, no blank line, no # comment) of every resource of text-fns
+  ({path (fn [] text)}) whose path a glob of the rule's :name-suffixes (a glob or a vector of them) matches, and of every
+  file of the file system an absolute glob matches (glob-files: bin/java-project resolves $NAME/... into one; a file of
+  the program's tree outside its resources, Ghidra's Ghidra/*/*/data/ExtensionPoint.manifest): the resources first, then the
+  files, each in path order; distinct."
+  [rule text-fns]
+  (let [globs (let [g (:name-suffixes rule)] (if (string? g) [g] (vec g)))
+        _ (doseq [g globs] (unresolved-glob! g "a :name-suffixes"))
+        {fs-globs true res-globs false} (group-by #(str/starts-with? % "/") globs)
+        res (map glob-regex res-globs)
+        files (concat (for [[p f] (sort-by key text-fns) :when (some #(re-matches % p) res)] f)
+                      (for [p (distinct (mapcat glob-files fs-globs))] #(slurp (io/file p))))]
+    (vec (distinct
+           (for [f files
+                 l (str/split-lines (f))
+                 :let [l (str/trim l)]
+                 :when (and (seq l) (not (str/starts-with? l "#")))]
+             l)))))
+
+(def ^:private name-re
+  "A qualified name in a text: identifiers joined by dots or slashes (p.C, p/C, p.C$D, Lp/C)."
+  #"[A-Za-z_$][\w$]*(?:[./][A-Za-z_$][\w$]*)+")
+
+(defn text-names
+  "The internal names a text may name a class by: each qualified token, dots as slashes, also without a leading L (a
+  descriptor's Lp/C;). The resources' names scan of --prune (arbace.j2g.prune) and the :names-in rules'."
+  [^String s]
+  (for [t (re-seq name-re s)
+        :let [i (str/replace t "." "/")]
+        x (if (and (str/starts-with? i "L") (> (count i) 1)) [i (subs i 1)] [i])]
+    x))
+
+(defn read-latin1
+  "A file's bytes as Latin-1 text (a binary file's names are ASCII), or nil past max-bytes."
+  [^java.io.File f max-bytes]
+  (when (<= (.length f) max-bytes)
+    (String. (java.nio.file.Files/readAllBytes (.toPath f)) "ISO-8859-1")))
+
+(defn names-in-rule?
+  "A :roots-by rule of the kind {:names-in GLOB-or-[GLOB ...]} (the class names in files outside the resources)."
+  [rule]
+  (contains? rule :names-in))
+
+(defn names-in-input
+  "A :names-in rule's input: {:files [path ...] :names #{internal-name ...}}, the files its globs match (glob-files, in
+  order, distinct) and the names they hold (text-names over each file read as Latin-1, up to max-bytes a file: a larger
+  one skipped with a warning, review-1206)."
+  ([rule] (names-in-input rule (* 16 1024 1024)))
+  ([rule max-bytes]
+   (let [globs (let [g (:names-in rule)] (if (string? g) [g] (vec g)))
+         files (vec (distinct (mapcat glob-files globs)))]
+     {:files files
+      :names (set (for [p files
+                        :let [t (read-latin1 (io/file p) max-bytes)
+                              _ (when-not t
+                                  (binding [*out* *err*]
+                                    (println (str "j2g: warning: a :names-in file over " max-bytes " bytes, skipped (no names read): " p))))]
+                        :when t
+                        n (text-names t)]
+                    n))})))
+
+(defn rule-roots
+  "The roots of the rules (program.edn :java :roots-by, G4's A28): [{:subtype-of C-or-[C ...] :name-suffixes GLOBS
+  :concrete true}], rules-suffixes the rules' suffix lists in the same order (rule-suffixes). Every class of
+  `classes` (the program's own) that is a subtype of one of the :subtype-of classes (binary names; supers n: n and its
+  supertypes, internal names), that is concrete unless the rule says :concrete false (concrete? n), and whose
+  simple name (after the last / ) ends with one of the suffixes, gives the spec CLASS#<init>()V (its
+  no-argument constructor) and its initializer.
+  A rule {:names-in GLOB-or-[GLOB ...]} (G4's Ghidra client.rmi.serial.filter): every class of `classes` whose binary or
+  internal name a file the globs match holds as a qualified token (names-in-input, its entry of rules-suffixes when a map,
+  else read here) gives the spec CLASS#<clinit>()V: its initializer, as Class.forName(name) initializes it, which keeps
+  the class (and with it its supertypes) in the program.
+  {:roots [spec ...] :rules [{:rule r :suffixes [...] :classes [...]} or {:rule r :files [...] :classes [...]} ...]},
+  the classes sorted, the second for j2g's report."
+  [rules rules-suffixes classes supers concrete?]
+  (let [rows (vec (for [[r sfx] (map vector rules (concat rules-suffixes (repeat nil)))]
+                    (if (names-in-rule? r)
+                      (let [{:keys [files names]} (if (map? sfx) sfx (names-in-input r))]
+                        {:rule r :files files :classes (vec (sort (filter #(contains? names %) classes)))
+                         :spec "#<clinit>()V"})
+                      (let [types (let [t (:subtype-of r)] (map internal (if (string? t) [t] t)))
+                            ok? (fn [n]
+                                  (let [simple (subs n (inc (.lastIndexOf ^String n "/")))]
+                                    (and (some #(str/ends-with? simple %) sfx)
+                                         (or (false? (:concrete r)) (concrete? n))
+                                         (let [ss (set (supers n))] (some ss types)))))]
+                        {:rule r :suffixes (vec sfx) :classes (vec (sort (filter ok? classes))) :spec "#<init>()V"}))))]
+    {:roots (vec (distinct (for [{cs :classes sp :spec} rows c cs] (str (str/replace c "/" ".") sp))))
+     :rules (mapv #(dissoc % :spec) rows)}))
+
+;; ---------------------------------------------------------------------------------------
+;; root specs over the world
+
+(defn spec-class
+  "The internal name of a root spec's class."
+  [^String spec]
+  (internal (first (str/split spec #"#" 2))))
+
+(defn present-specs
+  "specs split by whether their class is in the world: [present absent]."
+  [specs]
+  (let [g (group-by #(boolean (a/decl (spec-class %))) specs)]
+    [(vec (distinct (get g true))) (vec (distinct (get g false)))]))
+
+;; ---------------------------------------------------------------------------------------
+;; the refusals (GH6 (iv))
+
+(defn- top-of [^String n] (let [i (.indexOf n "$")] (if (neg? i) n (subs n 0 i))))
+
+(defn- names-class? [^String why ^String n]
+  ;; reach's notes name a class by its internal name ("class p/C failed analysis", "class p/C: ...")
+  ;; or, for a class outside the world, by its binary name
+  (or (str/includes? why (str "class " n " ")) (str/includes? why (str "class " n ":"))))
+
+(defn refusals
+  "The classes j2g refused, by whether the program reaches them: failed, {class cause} (the load's
+  analysis failures and reach's unavailable classes), unavailable, reach's {[class method desc]
+  #{why}}. {:stubbed [[class cause [method-key ...]] ...] :dropped [[class cause] ...]}: stubbed, a
+  reached method of another class needs the class (its operations there throw with the cause);
+  dropped, none does (the class is not in the program)."
+  [failed unavailable]
+  (let [refused-tops (set (map (comp top-of key) failed))
+        stubbed (for [[n cause] (sort failed)
+                      :let [refs (vec (sort (for [[k whys] unavailable
+                                                  :when (and (vector? k) (string? (first k))
+                                                             ;; a refused class's methods are not translated
+                                                             (not (refused-tops (top-of (first k))))
+                                                             (some #(names-class? (str %) n) whys))]
+                                              (str/join " " k))))]
+                      :when (seq refs)]
+                  [n cause refs])
+        s (set (map first stubbed))]
+    {:stubbed (vec stubbed)
+     :dropped (vec (for [[n cause] (sort failed) :when (not (s n))] [n cause]))}))

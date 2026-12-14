@@ -1,0 +1,83 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapRequest.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(java.io IOException)
+        '(java.util.concurrent BlockingQueue LinkedBlockingQueue TimeUnit)
+        '(javax.naming CommunicationException))
+
+(defclass ^:final LdapRequest
+  (field ^:private ^:static ^:final ^BerDecoder CLOSED_MARKER (BerDecoder. (new byte/1 []) -1 0))
+
+  (field ^:private ^:static ^:final ^BerDecoder CANCELLED_MARKER (BerDecoder. (new byte/1 []) -1 0))
+
+  (field ^:private ^:static ^:final ^String CLOSE_MSG "LDAP connection has been closed")
+
+  (field ^LdapRequest next)
+
+  (field ^:final ^int msgId)
+
+  (field ^:private ^:final ^{:tag (BlockingQueue BerDecoder)} replies)
+
+  (field ^:private ^:final ^boolean pauseAfterReceipt)
+
+  (field ^:private ^:volatile ^boolean cancelled)
+
+  (field ^:private ^:volatile ^boolean closed)
+
+  (field ^:private ^:volatile ^boolean completed)
+
+  (constructor [this ^int msgId ^boolean pause ^int replyQueueCapacity]
+    (set! (.-msgId this) msgId)
+    (set! (.-pauseAfterReceipt this) pause)
+    (if (== replyQueueCapacity -1)
+        (set! (.-replies this) (^:diamond LinkedBlockingQueue.))
+        (set! (.-replies this)
+              (^:diamond LinkedBlockingQueue.
+                (unchecked-divide-int (unchecked-multiply-int 8 replyQueueCapacity) 10)))))
+
+  (method cancel ^void [this]
+    (set! cancelled true)
+    (.offer replies CANCELLED_MARKER))
+
+  (method close ^void [this]
+    (set! closed true)
+    (.offer replies CLOSED_MARKER))
+
+  (method addReplyBer ^boolean [this ^BerDecoder ber]
+    (if (or cancelled closed)
+        false
+        (do
+          (when-not completed
+            (let [^:mutable isLdapResResult false]
+              (try
+                (.parseSeq ber nil)
+                (.parseInt ber)
+                (set! isLdapResResult (== (.peekByte ber) LdapClient/LDAP_REP_RESULT))
+                (catch IOException e))
+              (.reset ber)
+              (when isLdapResResult (set! completed true))))
+          (try (.put replies ber) (catch InterruptedException e))
+          pauseAfterReceipt)))
+
+  (method getReplyBer :throws [IOException CommunicationException InterruptedException] ^BerDecoder [this
+                                                                                                     ^long millis]
+    (let [^:final hasReplies (some? (.peek replies))]
+      (when-not hasReplies
+        (when cancelled (throw (CommunicationException. (java-str "Request: " msgId " cancelled"))))
+        (when closed (throw (IOException. CLOSE_MSG))))
+      (let [^:final ^BerDecoder result (if (> millis 0)
+                                           (cast
+                                             BerDecoder
+                                             (.poll replies millis TimeUnit/MILLISECONDS))
+                                           (cast BerDecoder (.take replies)))]
+        (when (nil? result)
+          (throw (IOException. (java-str "LDAP response read timed out, timeout used: "
+                                         millis
+                                         " ms."))))
+        (when (identical? result CANCELLED_MARKER)
+          (throw (CommunicationException. (java-str "Request: " msgId " cancelled"))))
+        (when (identical? result CLOSED_MARKER) (throw (IOException. CLOSE_MSG)))
+        result)))
+
+  (method hasSearchCompleted ^boolean [this] completed))

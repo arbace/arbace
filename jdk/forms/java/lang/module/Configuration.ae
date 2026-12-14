@@ -1,0 +1,204 @@
+;; Converted from jdk26u src/java.base/share/classes/java/lang/module/Configuration.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.lang.module)
+
+(import '(java.io PrintStream)
+        '(java.util ArrayDeque
+                    ArrayList
+                    Collection
+                    Deque
+                    HashSet
+                    List
+                    Map
+                    Map$Entry
+                    Objects
+                    Optional
+                    Set)
+        '(java.util.function Function Predicate)
+        '(java.util.stream Collectors Stream)
+        '(jdk.internal.misc CDS)
+        '(jdk.internal.module ModuleReferenceImpl)
+        '(jdk.internal.vm.annotation Stable))
+
+(defclass ^:public ^:final Configuration
+  (field ^:private ^:static ^{Stable true} ^Configuration EMPTY_CONFIGURATION)
+
+  (static-initializer
+    (CDS/initializeFromArchive Configuration)
+    (when (nil? EMPTY_CONFIGURATION) (set! EMPTY_CONFIGURATION (Configuration.))))
+
+  (field ^:private ^:final ^{:tag (List Configuration)} parents)
+
+  (field ^:private ^:final ^{:tag (Map ResolvedModule (Set ResolvedModule))} graph)
+
+  (field ^:private ^:final ^{:tag (Set ResolvedModule)} modules)
+
+  (field ^:private ^:final ^{:tag (Map String ResolvedModule)} nameToModule)
+
+  (field ^:private ^:final ^String targetPlatform)
+
+  (method targetPlatform ^String [this] targetPlatform)
+
+  (constructor ^:private [this]
+    (set! (.-parents this) (List/of))
+    (set! (.-graph this) (Map/of))
+    (set! (.-modules this) (Set/of))
+    (set! (.-nameToModule this) (Map/of))
+    (set! (.-targetPlatform this) nil))
+
+  (constructor ^:private [this ^{:tag (List Configuration)} parents ^Resolver resolver]
+    (let [^{:tag (Map ResolvedModule (Set ResolvedModule))} g (.finish resolver this)
+          ^{:tag (array (Map$Entry String ResolvedModule))} nameEntries (new Map$Entry/1 (.size g))
+          moduleArray (new ResolvedModule/1 (.size g))
+          ^:mutable ^int i 0]
+      (for-each [^ResolvedModule resolvedModule (.keySet g)]
+        (aset moduleArray i resolvedModule)
+        (aset nameEntries i (Map/entry (.name resolvedModule) resolvedModule))
+        (set! i (unchecked-inc-int i)))
+      (set! (.-parents this) (List/copyOf parents))
+      (set! (.-graph this) g)
+      (set! (.-modules this) (Set/of moduleArray))
+      (set! (.-nameToModule this) (Map/ofEntries nameEntries))
+      (set! (.-targetPlatform this) (.targetPlatform resolver))))
+
+  (constructor [this ^ModuleFinder finder ^{:tag (Map String (Set String))} map]
+    (let [moduleCount (.size map)
+          ^{:tag (array (Map$Entry String ResolvedModule))} nameEntries (new
+                                                                          Map$Entry/1
+                                                                          moduleCount)
+          moduleArray (new ResolvedModule/1 moduleCount)
+          ^:mutable ^String targetPlatform nil
+          ^:mutable ^int i 0]
+      (for-each [^String name (.keySet map)]
+        (let [mref (cast ModuleReference (.orElse (.find finder name) nil))]
+          (java-assert (some? mref))
+          (when (and (nil? targetPlatform) (instance? ModuleReferenceImpl mref))
+            (let [target (.moduleTarget (cast ModuleReferenceImpl mref))]
+              (when (some? target) (set! targetPlatform (.targetPlatform target)))))
+          (let [resolvedModule (ResolvedModule. this mref)]
+            (aset moduleArray i resolvedModule)
+            (aset nameEntries i (Map/entry name resolvedModule))
+            (set! i (unchecked-inc-int i)))))
+      (let [^{:tag (Map String ResolvedModule)} nameToModule (Map/ofEntries nameEntries)
+            ^{:tag (array (Map$Entry ResolvedModule (Set ResolvedModule)))} moduleEntries (new
+                                                                                            Map$Entry/1
+                                                                                            moduleCount)]
+        (set! i 0)
+        (for-each [^ResolvedModule resolvedModule moduleArray]
+          (let [^{:tag (Set String)} names (cast Set (.get map (.name resolvedModule)))
+                readsArray (new ResolvedModule/1 (.size names))
+                ^:mutable ^int j 0]
+            (for-each [^String name names]
+              (aset readsArray j (cast ResolvedModule (.get nameToModule name)))
+              (set! j (unchecked-inc-int j)))
+            (aset moduleEntries i (Map/entry resolvedModule (Set/of readsArray)))
+            (set! i (unchecked-inc-int i))))
+        (set! (.-parents this) (List/of (Configuration/empty)))
+        (set! (.-graph this) (Map/ofEntries moduleEntries))
+        (set! (.-modules this) (Set/of moduleArray))
+        (set! (.-nameToModule this) nameToModule)
+        (set! (.-targetPlatform this) targetPlatform))))
+
+  (method ^:public resolve ^Configuration [this ^ModuleFinder before ^ModuleFinder after
+                                           ^{:tag (Collection String)} roots]
+    (Configuration/resolve before (List/of this) after roots))
+
+  (method ^:public resolveAndBind ^Configuration [this ^ModuleFinder before ^ModuleFinder after
+                                                  ^{:tag (Collection String)} roots]
+    (Configuration/resolveAndBind before (List/of this) after roots))
+
+  (method ^:static resolveAndBind ^Configuration [^ModuleFinder finder
+                                                  ^{:tag (Collection String)} roots
+                                                  ^PrintStream traceOutput]
+    (let [^{:tag (List Configuration)} parents (List/of (Configuration/empty))
+          resolver (Resolver. finder parents (ModuleFinder/of) traceOutput)]
+      (.bind (.resolve resolver roots) false)
+      (Configuration. parents resolver)))
+
+  (method ^:public ^:static resolve ^Configuration [^ModuleFinder before
+                                                    ^{:tag (List Configuration)} parents
+                                                    ^ModuleFinder after
+                                                    ^{:tag (Collection String)} roots]
+    (Objects/requireNonNull before)
+    (Objects/requireNonNull after)
+    (Objects/requireNonNull roots)
+    (let [^{:tag (List Configuration)} parentList (^:diamond ArrayList. parents)]
+      (when (.isEmpty parentList) (throw (IllegalArgumentException. "'parents' is empty")))
+      (let [resolver (Resolver. before parentList after nil)]
+        (.resolve resolver roots)
+        (Configuration. parentList resolver))))
+
+  (method ^:public ^:static resolveAndBind ^Configuration [^ModuleFinder before
+                                                           ^{:tag (List Configuration)} parents
+                                                           ^ModuleFinder after
+                                                           ^{:tag (Collection String)} roots]
+    (Objects/requireNonNull before)
+    (Objects/requireNonNull after)
+    (Objects/requireNonNull roots)
+    (let [^{:tag (List Configuration)} parentList (^:diamond ArrayList. parents)]
+      (when (.isEmpty parentList) (throw (IllegalArgumentException. "'parents' is empty")))
+      (let [resolver (Resolver. before parentList after nil)]
+        (.bind (.resolve resolver roots))
+        (Configuration. parentList resolver))))
+
+  (method ^:public ^:static empty ^Configuration [] EMPTY_CONFIGURATION)
+
+  (method ^:public parents ^{:tag (List Configuration)} [this] parents)
+
+  (method ^:public modules ^{:tag (Set ResolvedModule)} [this] modules)
+
+  (method ^:public findModule ^{:tag (Optional ResolvedModule)} [this ^String name]
+    (Objects/requireNonNull name)
+    (let [m (cast ResolvedModule (.get nameToModule name))]
+      (cond
+        (some? m) (Optional/of m)
+        (not (.isEmpty parents))
+          (.findFirst (.filter (.map (.skip (.configurations this) 1)
+                                     (lambda Function ^ResolvedModule [^Configuration cf]
+                                       (cast ResolvedModule (.get (.-nameToModule cf) name))))
+                               (method-ref Predicate [ResolvedModule] Objects/nonNull)))
+        :else (Optional/empty))))
+
+  (method descriptors ^{:tag (Set ModuleDescriptor)} [this]
+    (if (.isEmpty modules)
+        (Set/of)
+        (cast Set
+              (.collect (.map (.map (.stream modules)
+                                    (method-ref Function
+                                                ^ModuleReference [ResolvedModule]
+                                                ResolvedModule/.reference))
+                              (method-ref Function
+                                          ^ModuleDescriptor [ModuleReference]
+                                          ModuleReference/.descriptor))
+                        (Collectors/toSet)))))
+
+  (method reads ^{:tag (Set ResolvedModule)} [this ^ResolvedModule m]
+    (Set/copyOf (cast Collection (.get graph m))))
+
+  (method configurations ^{:tag (Stream Configuration)} [this]
+    (let [^:mutable ^{:tag (List Configuration)} allConfigurations (.-allConfigurations this)]
+      (when (nil? allConfigurations)
+        (set! allConfigurations (^:diamond ArrayList.))
+        (let [^{:tag (Set Configuration)} visited (^:diamond HashSet.)
+              ^{:tag (Deque Configuration)} stack (^:diamond ArrayDeque.)]
+          (.add visited this)
+          (.push stack this)
+          (while (not (.isEmpty stack))
+            (let [layer (cast Configuration (.pop stack))]
+              (.add allConfigurations layer)
+              (loop [^int i (unchecked-subtract-int (.size (.-parents layer)) 1)]
+                (when (>= i 0)
+                  (let [parent (cast Configuration (.get (.-parents layer) i))]
+                    (if (.add visited parent)
+                        (do (.push stack parent) (recur (unchecked-dec-int i)))
+                        (recur (unchecked-dec-int i))))))))
+          (set! (.-allConfigurations this) allConfigurations)))
+      (.stream allConfigurations)))
+
+  (field ^:private ^:volatile ^{:tag (List Configuration)} allConfigurations)
+
+  (method ^:public toString ^String [this]
+    (cast String
+          (.collect (.map (.stream (.modules this))
+                          (method-ref Function ^String [ResolvedModule] ResolvedModule/.name))
+                    (Collectors/joining ", ")))))

@@ -1,0 +1,353 @@
+(ns arbace.repr.mlir.bytecode-quant
+  "The quant dialect's bytecode encodings (doc/mlir/BYTECODE.md §11; queue 633 L4): mlir/include/mlir/Dialect/Quant/IR/
+  QuantDialectBytecode.td at llvmorg-23.1.5 as data (mlir/bytecode-quant.edn, made by arbace.repr.mlir.bytecode-td as
+  BytecodeDialectGen.cpp reads it with -bytecode-dialect=Quant: its seven types, no attribute), with
+  mlir/lib/Dialect/Quant/IR/QuantDialectBytecode.cpp's helpers (readDoubleAPFloat: an APFloat of IEEEdouble's semantics,
+  its bits as writeAPFloatWithKnownSemantics writes them; readOptionalSignedVarInt/writeOptionalSignedVarInt: a bool,
+  then the signed varint when true) interpreted by the reader and the writer.
+
+  The writer takes a quant type from its print, `!quant.` and BODY (at L4's merge the read level holds it as its text,
+  `(opaque-type \"quant\" BODY)`; a dialect-type form once the read level parses it prints the same), and the reader gives
+  back the text reader's form of BODY as MLIR prints it. This namespace ports mlir/lib/Dialect/Quant/IR/TypeParser.cpp: QuantDialect::parseType (parseAnyType, parseUniformType,
+  parseCalibratedType, parseQuantileType, their storage type and range, the scale and zero point lists) from the body to
+  the type's parameters, the writer's members; and QuantDialect::printType (printAnyQuantizedType ... printQuantileType)
+  from the members the reader reads back to the body, as mlir-opt prints the type: a double and an APFloat of the
+  sub-channel's scales by printFloatValue (OpImplementation.h's operator<<(AsmPrinterT&, double) makes an APFloat). The storage
+  types' QuantStorageTypeInterface (mlir/include/mlir/IR/BuiltinTypes.td: IntegerType, f8E5M2, f8E4M3FN, f4E2M1FN) is
+  ported with them. The types' verifiers (getChecked's verify, QuantTypes.cpp) are not: the writer takes the text the
+  read level accepted, the reader builds what it reads."
+  (:require [arbace.repr.mlir.apfloat :as fp]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.builtin :as b]
+            [arbace.repr.mlir.bytecode-builtin :as bb]
+            [arbace.repr.mlir.bytecode-io :as io]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.print :as p]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *broken*
+  "The negative controls' knob (test/mlir/controls-bytecode.edn's :broken): :quant-scale-f32, the reader takes
+  readDoubleAPFloat's double rounded to float (on the reader's side: the normal form's entries are the writer's). Empty: as
+  MLIR."
+  #{})
+
+(def table
+  "mlir/bytecode-quant.edn (under ARBACE_ROOT, as the builtin table)."
+  (delay (read-string (String. (java.nio.file.Files/readAllBytes
+                                (.toPath (java.io.File. (str (or (System/getenv "ARBACE_ROOT") ".") "/mlir/bytecode-quant.edn"))))
+                               java.nio.charset.StandardCharsets/UTF_8))))
+
+(defn- entry-named [^String nm] (or (some #(when (= nm (:name %)) %) (:types @table)) (throw (ex-info (str "no entry " nm) {}))))
+
+(defn entry-of-code "The table's type entry of a code, nil when none (or ReservedOrDead)." [^long code]
+  (let [es (:types @table)]
+    (when (< 0 code (count es)) (nth es code))))
+
+(defn- refuse! [msg what] (throw (ex-info (str "repr/mlir bytecode: " msg) {:bc/refuse what})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; QuantStorageTypeInterface (BuiltinTypes.td) and QuantizedType's flags (QuantTypes.h: QuantizationFlags::Signed = 1)
+
+(def ^:private float-storage
+  ;; [getStorageWidth getDefaultMaximum getStorageTypeName]; shouldDefaultToSigned true, the minimum -maximum
+  {'f8E5M2 [8 57344 "f8E5M2"] 'f8E4M3FN [8 448 "f8E4M3FN"] 'f4E2M1FN [4 6 "f4E2M1FN"]})
+
+(defn- storage-info
+  "The storage type's interface: {:width :default-signed :min (fn [signed]) :max (fn [signed]) :name (fn [signed])}, nil
+  when the type does not implement QuantStorageTypeInterface."
+  [t]
+  (cond
+    (and (symbol? t) (io/int-type? t))
+    (let [w (long (io/int-type-width t)) uns (io/unsigned-type? t) signless (str/starts-with? (name t) "i")]
+      {:width w :default-signed (not uns)
+       ;; llvm::minIntN, maxIntN, maxUIntN
+       :min (fn [s] (if s (- (bit-shift-left 1 (dec w))) 0))
+       :max (fn [s] (if s (dec (bit-shift-left 1 (dec w))) (if (= 64 w) -1 (dec (bit-shift-left 1 w)))))
+       :name (fn [s] (if signless (str (if s "i" "u") w) (p/type-str t)))})
+    (contains? float-storage t)
+    (let [[w mx nm] (float-storage t)]
+      {:width w :default-signed true :min (fn [_] (- (long mx))) :max (fn [_] mx) :name (fn [_] nm)})))
+
+(def ^:private signed-flag 1)
+(def ^:private max-storage-bits 32)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the text: QuantDialect::parseType (TypeParser.cpp)
+
+(defn- fail! [st msg] (l/fail! st msg (l/tstart st)))
+
+(defn- parse-double-bits
+  "DialectAsmParser::parseFloat(double&): the literal's value in IEEEdouble, its bits."
+  ^java.math.BigInteger [st]
+  (let [sp (asm/parse-float st nil) v (fp/read-literal sp "f64")]
+    (when-not v (fail! st (str "expected floating point literal: " sp)))
+    (fp/to-bits v)))
+
+(defn- parse-storage-type
+  "parseStorageType: [type signed?]."
+  [st]
+  (if (b/type-start? st)
+    (let [t (b/parse-type st) si (storage-info t)]
+      (when-not si (fail! st "illegal storage type prefix"))
+      (when-not (<= 1 (long (:width si)) max-storage-bits) (fail! st (str "illegal storage type size: " (:width si))))
+      [t (:default-signed si)])
+    (let [sp (l/spelling st)]
+      (when-not (l/keyword-like? st) (fail! st "expected valid keyword"))
+      (l/consume! st)
+      ;; `u` integer-literal: a signless integer of that width, unsigned
+      (if-let [[_ w] (re-matches #"u([0-9]+)" sp)]
+        (let [w (Long/parseLong w)]
+          (when-not (<= 1 w max-storage-bits) (fail! st (str "illegal storage type size: " w)))
+          [(symbol (str "i" w)) false])
+        (fail! st "illegal storage type prefix")))))
+
+(defn- parse-storage-range
+  "parseStorageRange: [min max], the storage type's defaults when no `<min:max>`."
+  [st t signed]
+  (let [si (storage-info t) dmin ((:min si) signed) dmax ((:max si) signed)]
+    (if-not (l/consume-if! st :less)
+      [dmin dmax]
+      (let [mn (asm/parse-integer st) _ (l/expect! st :colon "expected ':'") mx (asm/parse-integer st)]
+        (l/expect! st :greater "expected '>'")
+        (when (< (long mn) (long dmin)) (fail! st (str "illegal storage type minimum: " mn)))
+        (when (> (long mx) (long dmax)) (fail! st (str "illegal storage type maximum: " mx)))
+        [(long mn) (long mx)]))))
+
+(defn- parse-quant-params
+  "parseQuantParams: [scale-bits zero-point]."
+  [st]
+  (let [s (parse-double-bits st)]
+    [s (if (l/consume-if! st :colon) (long (asm/parse-integer st)) 0)]))
+
+(defn- comma-list
+  "parseCommaSeparatedList without delimiters: `f` at least once."
+  [st f]
+  (loop [acc [(f)]] (if (l/consume-if! st :comma) (recur (conj acc (f))) acc)))
+
+(defn- parse-param-list
+  "parseQuantParamListUntilRBrace (the `{` read): [scales zero-points dims]."
+  [st]
+  (let [scales (java.util.ArrayList.) zps (java.util.ArrayList.) first-dims (volatile! ::none) size (volatile! 0)]
+    (letfn [(one []
+              (let [dims (if (l/consume-if! st :lbrace)
+                           (let [[s z d] (parse-param-list st)] (.addAll scales s) (.addAll zps z) d)
+                           (let [[s z] (parse-quant-params st)] (.add scales s) (.add zps z) []))]
+                (vswap! size inc)
+                (if (= ::none @first-dims)
+                  (vreset! first-dims dims)
+                  (when-not (= dims @first-dims)
+                    (fail! st "tensor literal is invalid; ranks are not consistent between elements")))))]
+      (comma-list st one)
+      (l/expect! st :rbrace "expected '}'")
+      [(vec scales) (vec zps) (into [@size] @first-dims)])))
+
+(defn- parse-block-sizes
+  "parseBlockSizeInfoUntilRBrace (the `{` read): [quantized-dimensions block-sizes]."
+  [st]
+  (if (l/consume-if! st :rbrace)
+    [[] []]
+    (let [ps (comma-list st #(let [d (asm/parse-integer st)] (l/expect! st :colon "expected ':'") [(long d) (long (asm/parse-integer st))]))]
+      (l/expect! st :rbrace "expected '}'")
+      [(mapv first ps) (mapv second ps)])))
+
+(defn- le-bytes ^bytes [^java.math.BigInteger v ^long n]
+  (let [out (byte-array n)] (dotimes [i n] (aset out i (unchecked-byte (.longValue (.shiftRight v (int (* 8 i))))))) out))
+
+(defn- dense-of
+  "DenseElementsAttr::get(RankedTensorType::get(dims, et), values) of the values' bits: the reader's form (getKey's splat
+  storage, the print's literal)."
+  [dims et bits]
+  (let [t (list 'tensor (vec dims) et) sb (bb/storage-bytes et)
+        raw (bb/canonical-raw (byte-array (mapcat #(le-bytes % sb) bits)) t)]
+    (with-meta (list 'dense (bb/dense-literal raw t true) t) {:bc/raw raw})))
+
+(defn- parse-any [st]
+  (l/expect! st :less "expected '<'")
+  (let [[t signed] (parse-storage-type st) [mn mx] (parse-storage-range st t signed)
+        e (when (l/consume-if! st :colon) (b/parse-type st))]
+    (l/expect! st :greater "expected '>'")
+    (if e
+      [(entry-named "AnyQuantizedTypeWithExpressedType")
+       {"flags" (if signed signed-flag 0) "storageType" t "expressedType" e "storageTypeMin" mn "storageTypeMax" mx}]
+      [(entry-named "AnyQuantizedType") {"flags" (if signed signed-flag 0) "storageType" t "storageTypeMin" mn "storageTypeMax" mx}])))
+
+(defn- parse-uniform [st]
+  (l/expect! st :less "expected '<'")
+  (let [[t signed] (parse-storage-type st) [mn mx] (parse-storage-range st t signed)
+        _ (l/expect! st :colon "expected ':'")
+        e (b/parse-type st)
+        _ (when-not (fp/float-type? e) (fail! st "expected a float expressed type"))
+        mode (if (l/consume-if! st :colon) (if (l/consume-if! st :lbrace) [:sub (parse-block-sizes st)] [:axis (long (asm/parse-integer st))]) [:layer])
+        _ (l/expect! st :comma "expected ','")
+        flags (if signed signed-flag 0)
+        base {"flags" flags "storageType" t "expressedType" e "storageTypeMin" mn "storageTypeMax" mx}]
+    (case (first mode)
+      :layer (let [[s z] (parse-quant-params st)]
+               (l/expect! st :greater "expected '>'")
+               [(entry-named "UniformQuantizedType") (assoc base "scale" s "zeroPoint" z)])
+      (let [_ (l/expect! st :lbrace "expected '{'")
+            [scales zps dims] (parse-param-list st)]
+        (l/expect! st :greater "expected '>'")
+        (if (= :axis (first mode))
+          [(entry-named "UniformQuantizedPerAxisType") (assoc base "quantizedDimension" (second mode) "scales" scales "zeroPoints" zps)]
+          ;; the scales converted to the expressed type's semantics, the zero points APInt(storage width, zp)
+          (let [[qd bs] (second mode) es (fp/sem-of e) w (long (bb/elt-bits t))]
+            [(entry-named "UniformQuantizedSubChannelType")
+             (assoc base "quantizedDimensions" qd "blockSizes" bs
+                    "scales" (dense-of dims e (map #(fp/to-bits (fp/convert (fp/from-bits (fp/sem-of 'f64) %) es)) scales))
+                    "zeroPoints" (dense-of dims t (map #(.and (java.math.BigInteger/valueOf (long %)) (io/mask w)) zps)))]))))))
+
+(defn- parse-calibrated [st]
+  (l/expect! st :less "expected '<'")
+  (let [e (b/parse-type st)
+        _ (when-not (fp/float-type? e) (fail! st "expecting float expressed type"))
+        _ (l/expect! st :less "calibrated values must be present")
+        mn (parse-double-bits st) _ (l/expect! st :colon "calibrated values must be present")
+        mx (parse-double-bits st)]
+    (l/expect! st :greater "calibrated values must be present")
+    (l/expect! st :greater "expected '>'")
+    [(entry-named "CalibratedQuantizedType") {"expressedType" e "min" mn "max" mx}]))
+
+(defn- parse-quantile [st]
+  (l/expect! st :less "expected '<'")
+  (let [t (b/parse-type st) _ (l/expect! st :colon "expected ':'")
+        q (b/parse-type st) _ (l/expect! st :comma "expected ','") _ (l/expect! st :lbrace "expected '{'")
+        qs (if (l/consume-if! st :rbrace) [] (let [xs (comma-list st #(parse-double-bits st))] (l/expect! st :rbrace "expected '}'") xs))
+        [mn mx] (if (l/consume-if! st :comma)
+                  (let [_ (l/expect! st :less "expected '<'") a (asm/parse-integer st) _ (l/expect! st :colon "expected ':'")
+                        z (asm/parse-integer st)]
+                    (l/expect! st :greater "expected '>'")
+                    [(long a) (long z)])
+                  [nil nil])]
+    (l/expect! st :greater "expected '>'")
+    [(entry-named "QuantileType") {"storageType" t "quantileType" q "quantiles" qs "storageMin" mn "storageMax" mx}]))
+
+(defn parse-body
+  "QuantDialect::parseType of a quant type's body (`any<i8:f32>`): [entry members], the members by name; refused when it
+  does not parse."
+  [^String body]
+  (try
+    (let [st (l/state body)
+          kw (l/spelling st)
+          _ (when-not (l/keyword-like? st) (fail! st "expected valid keyword"))
+          _ (l/consume! st)
+          r (case kw
+              "uniform" (parse-uniform st) "any" (parse-any st) "calibrated" (parse-calibrated st) "quantile" (parse-quantile st)
+              (fail! st (str "unknown quantized type " kw)))]
+      (when-not (l/is? st :eof) (fail! st "unexpected text after the type"))
+      r)
+    (catch Exception e
+      (if (:bc/refuse (ex-data e)) (throw e)
+          (refuse! (str "the quant type !quant." body " does not parse: " (.getMessage e)) {:what :custom-encoding :dialect "quant"})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the writer: the generated ::writeType of mlir/bytecode-quant.edn's entry
+
+(defn- double-bits-item [^java.math.BigInteger bits]
+  ;; writeAPFloatWithKnownSemantics(APFloat(double)): the bits as writeAPIntWithKnownWidth writes 64 of them
+  [:apint 64 bits])
+
+(defn read-double
+  "readDoubleAPFloat's value from the 64 bits the reader read (readAPFloatWithKnownSemantics(IEEEdouble), convertToDouble)."
+  ^java.math.BigInteger [^java.math.BigInteger bits]
+  (if (contains? *broken* :quant-scale-f32)
+    (fp/to-bits (fp/convert (fp/convert (fp/from-bits (fp/sem-of 'f64) bits) (fp/sem-of 'f32)) (fp/sem-of 'f64)))
+    bits))
+
+(defn- member-items [m v type-e attr-e]
+  (case (:kind m)
+    :array (into [[:v (count v)]] (mapcat #(member-items (:elem m) % type-e attr-e) v))
+    :leaf (case (:parser m)
+            "succeeded($_reader.readVarInt($_var))" [[:v (long v)]]
+            "succeeded($_reader.readSignedVarInt($_var))" [[:s (long v)]]
+            "succeeded($_reader.readType($_var))" [[:t (type-e v)]]
+            "succeeded($_reader.readAttribute($_var))" [[:a (attr-e v)]]
+            "succeeded(readDoubleAPFloat($_reader, $_var))" [(double-bits-item v)]
+            ;; writeOptionalSignedVarInt
+            "succeeded(readOptionalSignedVarInt($_reader, $_var))" (if (some? v) [[:b 1] [:s (long v)]] [[:b 0]])
+            (refuse! (str "the quant table's parser " (:parser m) " is not ported") {:what :table}))))
+
+(defn type-entry
+  "The writer's entry of the quant type printed `!quant.BODY`: {:k :type :d \"quant\" :w items}, the code then the members."
+  [^String body type-e attr-e]
+  (let [[e vs] (parse-body body)]
+    {:k :type :d "quant" :w (into [[:v (:index e)]] (mapcat #(member-items % (get vs (:name %)) type-e attr-e) (:members e)))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the reader's members printed back: QuantDialect::printType
+
+(defn- double-text
+  "A double as DialectAsmPrinter prints it (OpImplementation.h's operator<<(AsmPrinterT&, double): APFloat(value), printFloat,
+  AsmPrinter.cpp's printFloatValue)."
+  ^String [^java.math.BigInteger bits]
+  (first (fp/print-value (fp/sem-of 'f64) bits)))
+
+(defn- storage-text
+  "printStorageType: the storage type's name, then `<min:max>` when not its defaults (hasStorageTypeBounds)."
+  [vs]
+  (let [t (vs "storageType") signed (= signed-flag (bit-and (long (vs "flags")) signed-flag))
+        si (or (storage-info t) (io/fail! (str "the quant storage type " (p/type-str t) " has no QuantStorageTypeInterface")))
+        mn (long (vs "storageTypeMin")) mx (long (vs "storageTypeMax"))]
+    (str ((:name si) signed)
+         (when (or (not= mn (long ((:min si) signed))) (not= mx (long ((:max si) signed)))) (str "<" mn ":" mx ">")))))
+
+(defn- params-text [s z] (str (double-text s) (when-not (zero? (long z)) (str ":" z))))
+
+(defn- dense-values
+  "A DenseElementsAttr form's values' bits (getValues: a splat's one value for each element)."
+  [a]
+  (let [t (nth a 2) et (io/element-type t) sb (bb/storage-bytes et)
+        ^bytes raw (or (:bc/raw (meta a)) (io/fail! "a quant sub-channel's scales or zero points without their storage"))
+        n (io/num-elements t) cnt (quot (alength raw) sb)]
+    (vec (for [i (range n) :let [j (if (= 1 cnt) 0 i)]]
+           (let [v (java.math.BigInteger. 1 (byte-array (reverse (java.util.Arrays/copyOfRange raw (int (* j sb)) (int (* (inc j) sb))))))]
+             v)))))
+
+(defn- dense-params-text
+  "printDenseQuantizationParameters: the scales (printFloatValue) and the non-zero zero points (APInt, signed) nested by
+  the shape."
+  [scales zps shape et-scale et-zp]
+  (let [rank (count shape) sb (StringBuilder.) counter (long-array rank) open (long-array 1)
+        zw (long (bb/elt-bits et-zp))]
+    (dotimes [idx (count scales)]
+      (when-not (zero? idx) (.append sb ", "))
+      (while (< (aget open 0) rank) (.append sb "{") (aset open 0 (inc (aget open 0))))
+      (aset open 0 rank)
+      (.append sb (first (fp/print-value (fp/sem-of et-scale) (nth scales idx))))
+      (let [z (nth zps idx)]
+        (when-not (zero? (.signum ^java.math.BigInteger z))
+          (.append sb ":") (.append sb (str (if (.testBit ^java.math.BigInteger z (int (dec zw))) (.subtract ^java.math.BigInteger z (.shiftLeft java.math.BigInteger/ONE (int zw))) z)))))
+      (aset counter (dec rank) (inc (aget counter (dec rank))))
+      (loop [i (dec rank)]
+        (when (pos? i)
+          (when (>= (aget counter i) (long (nth shape i)))
+            (aset counter i 0) (aset counter (dec i) (inc (aget counter (dec i))))
+            (aset open 0 (dec (aget open 0))) (.append sb "}"))
+          (recur (dec i)))))
+    (dotimes [_ (aget open 0)] (.append sb "}"))
+    (.toString sb)))
+
+(defn body
+  "QuantDialect::printType of the type an entry's members (by name) build: BODY of its print `!quant.BODY`."
+  ^String [e members]
+  (let [vs (into {} members) v #(get vs %) ts #(p/type-str %)]
+    (case (:name e)
+      "AnyQuantizedType" (str "any<" (storage-text vs) ">")
+      "AnyQuantizedTypeWithExpressedType" (str "any<" (storage-text vs) ":" (ts (v "expressedType")) ">")
+      "UniformQuantizedType" (str "uniform<" (storage-text vs) ":" (ts (v "expressedType")) ", " (params-text (v "scale") (v "zeroPoint")) ">")
+      "UniformQuantizedPerAxisType"
+      (str "uniform<" (storage-text vs) ":" (ts (v "expressedType")) ":" (v "quantizedDimension") ", {"
+           (str/join "," (map params-text (v "scales") (v "zeroPoints"))) "}>")
+      "UniformQuantizedSubChannelType"
+      (let [sc (v "scales") zp (v "zeroPoints")]
+        (str "uniform<" (storage-text vs) ":" (ts (v "expressedType")) ":{"
+             (str/join ", " (map (fn [d s] (str d ":" s)) (v "quantizedDimensions") (v "blockSizes"))) "}, "
+             (dense-params-text (dense-values sc) (dense-values zp) (io/shape (nth sc 2)) (io/element-type (nth sc 2)) (io/element-type (nth zp 2)))
+             ">"))
+      "CalibratedQuantizedType" (str "calibrated<" (ts (v "expressedType")) "<" (double-text (v "min")) ":" (double-text (v "max")) ">>")
+      "QuantileType" (str "quantile<" (ts (v "storageType")) ":" (ts (v "quantileType")) ", {" (str/join "," (map double-text (v "quantiles"))) "}"
+                          (when (and (some? (v "storageMin")) (some? (v "storageMax"))) (str ", <" (v "storageMin") ":" (v "storageMax") ">"))
+                          ">")
+      (io/fail! (str "unknown quant type " (:name e))))))

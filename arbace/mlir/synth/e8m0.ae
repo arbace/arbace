@@ -1,0 +1,121 @@
+(ns arbace.mlir.synth.e8m0
+  "The synthetic corpus's f8E8M0FNU programs, in the arith-smallfloat family (doc/mlir/SYNTH.md, DECISION 633-S10): the type of
+  powers of two 2^-127 to 2^127 and a NaN (APFloat.cpp:88-97: precision 1, no zero, no sign, NaN all ones), through
+  --convert-arith-to-apfloat. What APFloat settles at the pin, generated: extf to f32 of every value (exact), truncf from f32 of
+  the non-negative values, +inf and NaN (rounding to nearest with precision 1: a tie rounds up, the one significand bit odd,
+  APFloat.cpp's roundAwayFromZero; an overflow NaN, the type NaN-only, 1490-1513; below 2^-127 and zero the smallest value,
+  1620-1630, 1678-1688, 2579-2580; +inf NaN, 2561-2565), mulf, divf and addf of positive values (never zero nor negative), cmpf's
+  predicates; a NaN result printed inf, as the pin's runtime prints it (print-rule-nan, DECISION 633-N9 (a)). Not generated: a negative value or a subtraction (the sign has no encoding: APFloat keeps it in the value and drops
+  it in bitcastToAPInt, 3451, and llvm_unreachable for a negative largest or smallest value, 863, 3969, 4001, 4015: no rule)."
+  (:require [arbace.mlir.synth.num :as n]
+            [arbace.mlir.synth.prog :as p]
+            [arbace.mlir.synth.arith :as a]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def t :f8E8M0FNU)
+
+(defn- prog [name title rules body]
+  {:path (str "arith-smallfloat/" name ".mlir")
+   :text (p/program {:family "arith-smallfloat" :title title :rules (concat rules [a/print-rule-float]) :body body :run :apfloat})})
+
+(def print-rule-nan
+  "vector.print of f8E8M0FNU's NaN prints inf (APFloatWrappers.cpp:83-90, printApFloat: APFloat(sem, bits).convertToDouble() with
+  %lg; APFloat.cpp:3720-3830, initFromIEEEAPInt: no trailing significand bits, the significand 1, the NaN's too; 2450-2560, convert
+  to IEEEdouble: shifted left 52, kept a NaN, unquieted, isSignaling false for a NaN-only type, 4392-4402; 3443-3500,
+  convertIEEEFloatToAPInt: the integer bit cleared, the exponent all ones over a zero fraction, +inf's bits)")
+
+(defn- print-e8
+  "vector.print of an f8E8M0FNU value, as the pin prints it (queue 633, N9; doc/mlir/SYNTH.md, DECISION 633-N9 (a)): its NaN, the
+  only non-finite value, through printApFloat's convertToDouble is +inf's bits, printed inf (print-rule-nan's lines); any other
+  value as n/float-print (a power of two, exact in a double)."
+  ^String [v]
+  (if (n/nan? v) "inf" (n/float-print v)))
+
+(defn- e8 "The value of exponent bits e (0-254): 2^(e - 127); 255 the NaN." [e]
+  (if (= 255 (long e)) (n/qnan false) (n/fin (if (>= (long e) 127) (n/pow2 (- (long e) 127)) (/ 1 (n/pow2 (- 127 (long e))))))))
+
+(defn- lit "A constant's spelling: its bits in hex (APFloat's bits: the exponent)." [e] (format "0x%02X" (long e)))
+
+(def rule-type "APFloat.cpp:88-97 (semFloat8E8M0FNU: maxExponent 127, minExponent -127, precision 1, 8 bits, NaN-only, the NaN all ones, no zero, no sign); 3716 (initFromIEEEAPInt)")
+
+(def smallest (n/fin (/ 1 (n/pow2 127))))
+
+(defn- round-e8
+  "APFloat's convert of a value into f8E8M0FNU: a zero the smallest value (APFloat.cpp:2579-2580), +inf a NaN (2561-2565), a NaN
+  a NaN, a positive finite value rounded (precision 1, ties up; overflow NaN; below the smallest the smallest)."
+  [v]
+  (case (:k v)
+    :zero smallest
+    :inf (n/qnan false)
+    :nan (n/qnan false)
+    (n/round t v)))
+
+(defn- extf-program []
+  (prog "extf-f8E8M0FNU-f32" "arith.extf from f8E8M0FNU to f32: every one of the 256 bit patterns"
+        ["ArithOps.td:1425 (extf): exact; every f8E8M0FNU value a power of two from 2^-127 (an f32 denormal) to 2^127, held exactly by f32"
+         rule-type a/nan-rule]
+        (apply concat
+               (for [r (range 4) :let [es (range (* 64 r) (* 64 (inc r)))]]
+                 (concat [(str "%a" r " = arith.constant " (p/dense 64 (map lit es)) " : vector<64xf8E8M0FNU>")
+                          (str "%r" r " = arith.extf %a" r " : vector<64xf8E8M0FNU> to vector<64xf32>")]
+                         (p/label-print (str "extf bits " (* 64 r) " to " (dec (* 64 (inc r))) ": ") (str "%r" r) "vector<64xf32>"
+                                        (p/vec-text 64 (map #(n/float-print (n/convert :f32 (e8 %))) es))))))))
+
+(defn- truncf-program []
+  (let [two (fn [k] (if (neg? (long k)) (/ 1 (n/pow2 (- (long k)))) (n/pow2 k)))
+        vs (concat [(n/zero false) (n/zero true) (n/inf false) (n/qnan false)]
+                   (map n/fin [1 3/2 5/4 7/4 3 3/4 5/8 6 7 12 100 1000 1/3 (two -126) (two -127) (* 3/2 (two -127)) (* 5/4 (two -127))
+                               (two -128) (* 3/2 (two -128)) (two -149) (two 127) (* 5/4 (two 127)) (* 3/2 (two 127))])
+                   [(n/largest :f32)])
+        vs (vec (filter #(n/representable? :f32 %) vs))]
+    (prog "truncf-f32-f8E8M0FNU" "arith.truncf from f32 to f8E8M0FNU: ties, the range's ends, zeros, +inf and NaN"
+          ["ArithOps.td:1564 (truncf): rounded to nearest; APFloat's convert (ArithToAPFloat.cpp:109-164, APFloatWrappers.cpp:92-105): precision 1, a tie between 2^k and 2^(k+1) rounds up (roundAwayFromZero: the one significand bit odd); an overflow NaN (1490-1513); below 2^-127 and zero 2^-127 (1620-1630, 1678-1688, 2579-2580); +inf NaN (2561-2565)"
+           rule-type "a negative input not generated (no sign: no rule)" a/nan-rule print-rule-nan]
+          (concat
+           [(str "%a = arith.constant " (p/dense (count vs) (map #(n/float-lit :f32 %) vs)) " : vector<" (count vs) "xf32>")
+            (str "%r = arith.truncf %a : vector<" (count vs) "xf32> to vector<" (count vs) "xf8E8M0FNU>")
+            (str "// the inputs: " (str/join ", " (map n/float-print vs)))]
+           (p/label-print "truncf: " "%r" (str "vector<" (count vs) "xf8E8M0FNU>")
+                          (p/vec-text (count vs) (map #(print-e8 (round-e8 %)) vs)))))))
+
+(def operand-bits [0 1 63 125 126 127 128 129 191 253 254 255])
+
+(defn- binop-program [[opn f rule]]
+  (let [nn (count operand-bits) sh [nn nn]
+        lhs (for [i operand-bits _ operand-bits] i) rhs (for [_ operand-bits j operand-bits] j)
+        ty (p/vty sh "f8E8M0FNU")]
+    (prog (str opn "-f8E8M0FNU") (str "arith." opn " on f8E8M0FNU: each of twelve values (positive, and the NaN) against each")
+          [rule "APFloat's ops (ArithToAPFloat.cpp:51-107, APFloatWrappers.cpp:42-73): the exact result rounded to nearest, precision 1, a tie up; an overflow NaN (1490-1513); below 2^-127 the smallest value (1620-1630, 1678-1688); a NaN operand a NaN"
+           rule-type a/nan-rule print-rule-nan
+           (str "rows: lhs " (str/join ", " (map #(n/float-print (e8 %)) operand-bits)) "; columns: rhs in the same order")]
+          (concat
+           [(str "%a = arith.constant " (p/dense sh (map lit lhs)) " : " ty)
+            (str "%b = arith.constant " (p/dense sh (map lit rhs)) " : " ty)
+            (str "%r = arith." opn " %a, %b : " ty)]
+           (p/label-print (str opn ": ") "%r" ty (p/vec-text sh (map #(print-e8 (f t (e8 %1) (e8 %2))) lhs rhs)))))))
+
+(defn- cmpf-program []
+  (let [nn (count operand-bits) sh [nn nn]
+        lhs (for [i operand-bits _ operand-bits] i) rhs (for [_ operand-bits j operand-bits] j)
+        ty (p/vty sh "f8E8M0FNU") bt (p/vty sh "i1")
+        preds [:false :oeq :ogt :oge :olt :ole :one :ord :ueq :ugt :uge :ult :ule :une :uno :true]]
+    (prog "cmpf-f8E8M0FNU" "arith.cmpf's sixteen predicates on f8E8M0FNU: each of twelve values against each"
+          ["ArithOps.td:1958 (cmpf; CmpFPredicate): ordered predicates false with a NaN, unordered ones true; APFloat's compare (APFloatWrappers.cpp:136-145)"
+           rule-type a/print-rule-int]
+          (concat
+           [(str "%a = arith.constant " (p/dense sh (map lit lhs)) " : " ty)
+            (str "%b = arith.constant " (p/dense sh (map lit rhs)) " : " ty)]
+           (apply concat
+                  (for [pr preds]
+                    (concat [(str "%" (name pr) " = arith.cmpf " (name pr) ", %a, %b : " ty)]
+                            (p/label-print (str "cmpf " (name pr) ": ") (str "%" (name pr)) bt
+                                           (p/vec-text sh (map #(if (n/cmpf pr (e8 %1) (e8 %2)) "1" "0") lhs rhs))))))))))
+
+(defn programs []
+  [(extf-program) (truncf-program)
+   (binop-program ["mulf" n/mul "ArithOps.td:1279 (mulf)"])
+   (binop-program ["divf" n/div "ArithOps.td:1311 (divf)"])
+   (binop-program ["addf" n/add "ArithOps.td:1092 (addf)"])
+   (cmpf-program)])

@@ -1,0 +1,83 @@
+(ns arbace.repr.mlir.attrs.xegpu
+  "The XeGPU dialect's C++ type and attribute syntax (doc/mlir/ATTRS.md; queue 633, track P2), ports at llvmorg-23.1.5 of
+  mlir/lib/Dialect/XeGPU/IR/XeGPUDialect.cpp's TensorDescType::parse/print (:1513-1585: `<SHAPExELT` then the optional
+  attributes, a BlockTensorDescAttr the encoding, a DistributeLayoutAttr the layout; the encoding printed only when not
+  the default BlockTensorDescAttr), MemDescType::parse/print (:1640-1693) and MemLayoutAttr::parse/print (:1697-1750: a
+  DictionaryAttr, its entries sorted by name). The types' verify is not ported.
+
+  The forms: `(dialect-type \"xegpu\" \"tensor_desc\" {:shape [D ...] :elementType T :encoding A :layout A})` (:encoding
+  absent when it has only the defaults, `(dialect-attr \"xegpu\" \"block_tdesc_attr\" {})`, or was not written),
+  `(dialect-type \"xegpu\" \"mem_desc\" {:shape :elementType :mem_layout A})`, `(dialect-attr \"xegpu\" \"mem_layout\"
+  {:attrs {NAME A ...}})`."
+  (:require [arbace.repr.mlir.attrs :as a]
+            [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- resolved "An alias's use resolved to its value (the aliases defined so far)." [p x]
+  (if (and (seq? x) (= 'attr-alias (first x))) (asm/attr-alias-value p (second x)) x))
+
+(defn- xegpu-attr? [x mns] (and (seq? x) (= 'dialect-attr (first x)) (= "xegpu" (second x)) (contains? mns (nth x 2))))
+
+(defn- dims-text [dims] (apply str (map #(str % "x") dims)))
+
+(a/register-def!
+ "xegpu" :type "tensor_desc"
+ {:parse (fn [p _]
+           (let [name-loc (- (long (l/prev-end p)) (count "tensor_desc"))]
+             (a/parse-punct p :less)
+             (let [shape (a/parse-dimension-list p true true)
+                   elt (a/parse-type p)
+                   m (loop [m {:shape shape :elementType elt}]
+                       (if (a/parse-optional-punct p :comma)
+                         (let [at (a/parse-attribute p) v (resolved p at)]
+                           (cond (xegpu-attr? v #{"layout" "slice"}) (recur (assoc m :layout at))
+                                 (xegpu-attr? v #{"block_tdesc_attr"})
+                                 (recur (if (and (= at v) (empty? (nth v 3))) (dissoc m :encoding) (assoc m :encoding at)))
+                                 :else (a/emit-error! p "failed to parse XeGPU_TensorDesc's optional attribute" name-loc)))
+                         m))]
+               (a/parse-punct p :greater)
+               (list 'dialect-type "xegpu" "tensor_desc" m))))
+  :print (fn [t]
+           (let [{:keys [shape elementType encoding layout]} (nth t 3)]
+             (str "<" (dims-text shape) (a/type-text elementType)
+                  (when (and encoding (not (and (xegpu-attr? encoding #{"block_tdesc_attr"}) (empty? (nth encoding 3)))))
+                    (str ", " (a/attr-text encoding)))
+                  (when layout (str ", " (a/attr-text layout)))
+                  ">")))})
+
+(a/register-def!
+ "xegpu" :type "mem_desc"
+ {:parse (fn [p _]
+           (a/parse-punct p :less)
+           (let [shape (a/parse-dimension-list p false true)
+                 elt (a/parse-type p)
+                 lay (when (a/parse-optional-punct p :comma)
+                       (let [loc (a/cur p) at (a/parse-attribute p)]
+                         (when-not (xegpu-attr? (resolved p at) #{"mem_layout"})
+                           (a/emit-error! p "invalid kind of attribute specified" loc))
+                         at))]
+             (a/parse-punct p :greater)
+             (list 'dialect-type "xegpu" "mem_desc" (cond-> {:shape shape :elementType elt} lay (assoc :mem_layout lay)))))
+  :print (fn [t]
+           (let [{:keys [shape elementType mem_layout]} (nth t 3)]
+             (str "<" (a/dimension-list-text shape) "x" (a/type-text elementType)
+                  (when mem_layout (str ", " (a/attr-text mem_layout))) ">")))})
+
+(a/register-def!
+ "xegpu" :attr "mem_layout"
+ {:parse (fn [p _]
+           (let [loc (a/cur p) seen (java.util.HashSet.)]
+             (a/parse-punct p :less)
+             (let [kvs (l/comma-list p nil nil ""
+                                     (fn []
+                                       (let [k (or (a/parse-optional-keyword p) (a/emit-error! p "expected valid attribute name" loc))]
+                                         (when-not (.add seen k) (a/emit-error! p (str "duplicate key '" k " in mem layout attribute") loc))
+                                         (a/parse-punct p :equal)
+                                         [k (a/parse-attribute p)])))]
+               (a/parse-punct p :greater)
+               (list 'dialect-attr "xegpu" "mem_layout" {:attrs (into (sorted-map) kvs)}))))
+  :print (fn [x]
+           (str "<" (str/join ", " (map (fn [[k v]] (str k " = " (a/attr-text v))) (sort-by key (:attrs (nth x 3))))) ">"))})

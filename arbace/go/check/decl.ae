@@ -1,0 +1,1069 @@
+(ns arbace.go.check.decl
+  "goi's checker: a package's declarations (doc/go/GOI-SPEC.md §3.4, §3.6, §3.7), after
+  go/types' resolver.go (collectObjects, packageObjects), decl.go (objDecl and its colouring,
+  constDecl, varDecl, typeDecl, funcDecl), validtype.go and initorder.go."
+  (:require [arbace.string :as str]
+            [arbace.go.check.types :as t]
+            [arbace.go.check.const :as c]
+            [arbace.go.check.env :as e :refer [o oset! err! error!]]
+            [arbace.go.check.code :as code]))
+
+;;; Generic instantiation by substitution (GR2 computes types through it; GR6 checks generics)
+
+(declare subst subst-terms subst-tset instantiate cycle-report! obj-decl! verify-later!)
+
+(declare subst*)
+
+(defn subst
+  "Type ty with the type parameters of map m replaced (ty itself when none is in it: its
+  metadata kept, an alias's name in the resolve mode)."
+  [ty m]
+  (let [r (subst* ty m)] (if (and (vector? r) (= r ty)) ty r)))
+
+(defn- subst*
+  [ty m]
+  (cond
+    (empty? m) ty
+    (keyword? ty) ty
+    (t/tparam? ty) (get m ty ty)
+    (t/named? ty) (let [i (t/info ty)]
+                    (if (seq (:targs i))
+                      (let [targs (mapv #(subst % m) (:targs i))]
+                        (if (= targs (:targs i)) ty (instantiate nil (:origin i) targs)))
+                      ty))
+    :else
+    (case (nth ty 0)
+      :pointer [:pointer (subst (nth ty 1) m)]
+      :slice [:slice (subst (nth ty 1) m)]
+      :array [:array (nth ty 1) (subst (nth ty 2) m)]
+      :map [:map (subst (nth ty 1) m) (subst (nth ty 2) m)]
+      :chan [:chan (nth ty 1) (subst (nth ty 2) m)]
+      :func [:func (mapv #(subst % m) (nth ty 1)) (mapv #(subst % m) (nth ty 2)) (nth ty 3)]
+      :struct [:struct (mapv #(update % :type subst m) (nth ty 1))]
+      :interface [:interface (t/sort-methods (map #(update % :type subst m) (nth ty 1))) (subst-tset (nth ty 2) m)]
+      :union [:union (subst-terms (nth ty 1) m)]
+      :tuple (into [:tuple] (map #(subst % m) (rest ty)))
+      ty)))
+
+(defn- subst-terms [terms m]
+  (if (= :all terms) :all (t/terms-norm (map (fn [[tl ty]] [tl (subst ty m)]) terms))))
+
+(defn- subst-tset [ts m]
+  (if (map? ts) (t/make-tset (subst-terms (:terms ts) m) (:comparable ts)) ts))
+
+(defn later!
+  "Queues f for after the current declaration (go/types' later)."
+  [f]
+  (when e/*decl* (vswap! e/*decl* update :later (fnil conj []) f)))
+
+(defn verify!
+  "go/types' verify, true when the type arguments satisfy their constraints: else false, with
+  an error at form f for the first type argument of targs that does not
+  satisfy its type parameter's constraint (the constraints with the type arguments substituted,
+  and extra's: a generic method's receiver type parameters)."
+  [f tps targs extra]
+  (let [m (merge extra (zipmap tps targs))]
+    ;; true when satisfied
+    (loop [i 0]
+      (if (< i (count tps))
+        (let [tp (nth tps i)
+              b (subst (or (:bound (t/info tp)) [:interface [] nil]) m)]
+          (if-let [cause (t/satisfies-cause (nth targs i) b)]
+            (do (err! f :InvalidTypeArg "%s" cause) false)
+            (recur (inc i))))
+        true))))
+
+;;; Instantiation cycles (mono.go: the monomorphization check)
+
+(def ^:dynamic *mono*
+  "The package's graph of type parameters' flows (go/types' monoGraph), a volatile
+  {:vertices [{:weight :pre :len :obj :named}] :edges [{:dst :src :weight :line :file :type}]
+  :canon {tparam tparam} :idx {object index}}."
+  nil)
+
+(defn mono-canon!
+  "go/types' recordCanon: a method's receiver type parameter stands for its type's."
+  [mpar tpar]
+  (when *mono* (vswap! *mono* assoc-in [:canon mpar] tpar)))
+
+(defn- mono-vertex! [k obj named]
+  (let [g *mono*]
+    (or (get (:idx @g) k)
+        (let [i (count (:vertices @g))]
+          (vswap! g #(-> % (update :vertices conj {:weight 0 :pre -1 :len 0 :obj obj :named named}) (assoc-in [:idx k] i)))
+          i))))
+
+(defn- mono-edge! [dst src w line ty]
+  (vswap! *mono* update :edges conj {:dst dst :src src :weight w :line line :file (:name e/*gofile*) :type ty}))
+
+(defn- tparam-vertex! [tp]
+  (let [tp (get (:canon @*mono*) tp tp)
+        x (:obj (t/info tp))]
+    (mono-vertex! (or x tp) x false)))
+
+(defn- local-named-vertex!
+  "go/types' localNamedVertex: a type declared in a generic function, parameterized by the type
+  parameters in scope where it is declared (:ambient), or -1."
+  [nt]
+  (let [i (t/info nt) x (:obj i)]
+    (cond
+      (or (not (:local i)) (nil? x) (not= (:pkg i) (code/pkg-path))) -1
+      (contains? (:idx @*mono*) x) (get (:idx @*mono*) x)
+      (empty? (:ambient i)) (do (vswap! *mono* assoc-in [:idx x] -1) -1)
+      :else
+      (let [v (mono-vertex! x x true)]
+        (doseq [tp (:ambient i)] (mono-edge! v (tparam-vertex! tp) 1 (o x :line) tp))
+        v))))
+
+(defn- mono-assign!
+  "go/types' assign: type argument targ flowing into type parameter tpar at line."
+  [line tpar targ]
+  (when (= (some-> (:obj (t/info tpar)) (o :pkg)) (code/pkg-path))
+    (let [flow (fn [src ty] (mono-edge! (tparam-vertex! tpar) src (if (= ty targ) 0 1) line targ))]
+      (letfn [(walk [ty]
+                (cond
+                  (keyword? ty) nil
+                  (t/tparam? ty) (when (= (some-> (:obj (t/info ty)) (o :pkg)) (code/pkg-path)) (flow (tparam-vertex! ty) ty))
+                  (t/named? ty) (let [i (t/info ty)
+                                      src (local-named-vertex! (or (:origin i) ty))]
+                                  (when (>= src 0) (flow src ty))
+                                  (doseq [a (:targs i)] (walk a)))
+                  :else
+                  (case (nth ty 0)
+                    (:array) (walk (nth ty 2))
+                    (:chan) (walk (nth ty 2))
+                    (:slice :pointer) (walk (nth ty 1))
+                    :map (do (walk (nth ty 1)) (walk (nth ty 2)))
+                    :interface (doseq [m (nth ty 1)] (walk (:type m)))
+                    :func (do (doseq [p (nth ty 1)] (walk p)) (doseq [r (nth ty 2)] (walk r)))
+                    :struct (doseq [fd (nth ty 1)] (walk (:type fd)))
+                    nil)))]
+        (walk targ)))))
+
+(defn- mono-record!
+  "go/types' recordInstance: the type arguments of an instantiation (form f; its explicit type
+  arguments' lines, else f's) flowing into its type parameters."
+  [f tps targs]
+  (when *mono*
+    (let [xs (when (seq? f) (cond (= 'inst (first f)) (vec (nnext f)) (symbol? (first f)) (vec (rest f))))
+          l (or (code/fline f) (e/current-line))]
+      (doseq [[i tp] (map-indexed vector tps)]
+        (mono-assign! (or (code/fline (get xs i)) l) tp (nth targs i))))))
+
+(defn monomorph!
+  "go/types' monomorph: an instantiation cycle (a path of flows through every vertex) reported
+  at its type parameter: \"instantiation cycle:\" and a line per flow."
+  []
+  (when-let [g *mono*]
+    (let [{:keys [edges]} @g
+          vs (java.util.ArrayList. ^java.util.Collection (:vertices @g))
+          n (count vs)
+          report! (fn [v]
+                    (let [stack (loop [v v stack [] seen #{}]
+                                  (if (contains? seen v)
+                                    (vec (drop-while #(not= % v) stack))
+                                    (recur (:src (nth edges (:pre (.get vs v)))) (conj stack v) (conj seen v))))
+                          v0 (first stack)
+                          obj0 (:obj (.get vs v0))]
+                      (e/error! (or (o obj0 :file) (:name e/*gofile*)) (or (o obj0 :line) (o obj0 :decl-line)) :InvalidInstanceCycle
+                                (apply str "instantiation cycle:"
+                                       (for [v stack
+                                             :let [ed (nth edges (:pre (.get vs v)))
+                                                   d (.get vs (:dst ed))]]
+                                         (str "\n\t" (:file ed) ":" (:line ed) ": " (o (:obj d) :name)
+                                              (if (:named d) " implicitly parameterized by " " instantiated as ")
+                                              (t/type-str (:type ed))))))))]
+      (loop []
+        (let [r (reduce (fn [again [i ed]]
+                          (let [src (.get vs (:src ed))
+                                dst (.get vs (:dst ed))
+                                w (+ (long (:weight src)) (long (:weight ed)))]
+                            (if (<= w (long (:weight dst)))
+                              again
+                              (let [len (inc (long (:len src)))]
+                                (.set vs (:dst ed) (assoc dst :pre i :len len :weight w))
+                                (if (= len n)
+                                  (reduced [:loop (:dst ed)])
+                                  true)))))
+                        false (map-indexed vector edges))]
+          (cond
+            (vector? r) (report! (second r))
+            r (recur)))))))
+
+(defn verify-later!
+  "Verifies the type arguments of an instantiation after the current declaration; satisfied, they
+  are recorded for the monomorphization check."
+  ([f tps targs] (verify-later! f tps targs nil))
+  ([f tps targs extra]
+   (when (and f (seq tps) (every? t/valid? targs))
+     (let [l e/*line* fi e/*gofile*]
+       (later! (fn [] (binding [e/*line* (or (code/fline f) l) e/*gofile* (or e/*gofile* fi)]
+                        (when (verify! f tps targs extra) (mono-record! f tps targs)))))))))
+
+(def ^:private instances (java.util.concurrent.ConcurrentHashMap.))
+
+(defn clear-instances!
+  "Forgets every generic type's instances (only when no checked package that holds them is in
+  use any more: the resolve mode's sessions dropped)."
+  []
+  (.clear ^java.util.concurrent.ConcurrentHashMap instances))
+
+(defn instantiate
+  "The instance of generic named type g with type arguments targs (one per argument list)."
+  [f g targs]
+  (e/generic!)
+  (if-not (t/named? g)
+    :invalid
+    (let [_ (when (and (empty? (:tparams (t/info g))) (:obj (t/info g))) (obj-decl! (:obj (t/info g))))
+          i (t/info g)
+          tps (:tparams i)]
+      (cond
+        (empty? tps) (do (err! f :NotAGenericType "%s is not a generic type" (t/type-str g)) :invalid)
+        (not= (count tps) (count targs))
+        ;; go/types: an error, and still the instance (its underlying invalid: expandUnderlying),
+        ;; named by its type arguments in further messages
+        (do (when f
+              (err! f :WrongTypeArgCount "%s type arguments for type %s: have %d, want %d"
+                    (if (< (count targs) (count tps)) "not enough" "too many") (:name i) (count targs) (count tps)))
+            (let [k [g (mapv t/canon targs)]]
+              (or (.get instances k)
+                  (let [nt (t/new-named (assoc (select-keys i [:obj :name :pkg :pkg-name :local]) :origin g :targs targs
+                                               :line (or (code/fline f) (e/current-line)) :file (:name e/*gofile*)
+                                               :underlying :invalid))]
+                    (or (.putIfAbsent instances k nt) nt)))))
+        :else
+        (let [k [g (mapv t/canon targs)]]
+          (verify-later! f tps targs)
+          (or (.get instances k)
+              (let [nt (t/new-named (assoc (select-keys i [:obj :name :pkg :pkg-name :local]) :origin g :targs targs
+                                          ;; its position, for cycles (code/valid-type!)
+                                          :line (or (code/fline f) (e/current-line)) :file (:name e/*gofile*)))
+                    m (zipmap tps targs)]
+                (t/update-info! nt assoc :subst m :lazy-under (fn [] (subst (t/under g) m)))
+                (or (.putIfAbsent instances k nt) nt))))))))
+
+(defn instance-under!
+  "Completes an instance's underlying type (lazily: its origin may be in progress)."
+  [nt]
+  (let [i (t/info nt)]
+    (when-let [lu (:lazy-under i)]
+      (t/update-info! nt assoc :underlying (lu) :lazy-under nil))))
+
+;;; Methods of instances
+
+(defn subst-method
+  "A method's data seen through recv, an instance of its generic type: its signature with the
+  receiver's type parameters replaced by the instance's type arguments."
+  [recv d]
+  (let [[recv] (t/deref-type recv)]
+    (if (and (t/named? recv) (seq (:targs (t/info recv))) (:obj d))
+      (let [tps (o (:obj d) :rtparams)
+            targs (:targs (t/info recv))]
+        (if (= (count tps) (count targs))
+          (assoc d :type (subst (:type d) (zipmap tps targs)))
+          d))
+      d)))
+
+;;; Package-level objects
+
+(def ^:dynamic *ctx*
+  "The package's checking context: {:objs (volatile vector of objects in source order),
+  :methods (volatile {base-name [method-objs]}), :later (volatile vector of fns)}."
+  nil)
+
+(defn- new-decl [m]
+  (volatile! (assoc m :id (t/next-id) :deps #{} :refs #{} :verified {})))
+
+(defn- file-cx
+  "The context of a package-level declaration in file fi."
+  [fi]
+  {:scope (:scope fi) :file-scope (:scope fi) :lang (:lang fi) :fn-id nil
+   :file fi})
+
+(defn- pkg-obj [kind nm form fi decl & {:as more}]
+  (e/obj (merge {:kind kind :name nm :pkg (o e/*pkg* :path) :pkg-level true
+                 :file (:name fi) :line (or (code/fline form) e/*line*) :decl decl :color :white}
+                ;; the resolve mode: the name's position (an initializer's _ in :init-order)
+                (when-let [p (:name-pos (second (e/at-of form)))] {:pos p})
+                more)))
+
+(defn- declare-pkg! [x nm form]
+  (let [bad (cond
+              ;; go/types' declarePkgObj: init and main (of package main) only functions
+              (and (= "init" nm) (not= :func (o x :kind)))
+              (do (err! form :InvalidInitDecl "cannot declare init - must be func") true)
+              (and (= "main" nm) (not= :func (o x :kind)) (= "main" (o e/*pkg* :name)))
+              (do (err! form :InvalidMainDecl "cannot declare main - must be func") true)
+              (not= "_" nm)
+              (let [s (o e/*pkg* :scope)]
+                (if-let [alt (e/scope-get s nm)]
+                  ;; go/types' declare: no Defs entry for it (the resolve mode answers none)
+                  (do (err! form :DuplicateDecl "%s redeclared in this block" nm)
+                      (oset! x :undeclared true))
+                  (e/scope-put! s nm x))
+                nil))]
+    ;; such an object is not one of the package's (go/types returns before its objMap), never
+    ;; checked, never initialized (GPS30; both modes since GPS36 (b))
+    (when-not bad
+      (vswap! (:objs *ctx*) conj x))))
+
+(defn- group? [args]
+  (let [args (if (string? (first args)) (rest args) args)]
+    (every? vector? args)))
+
+(defn- group-specs [args] (vec (if (string? (first args)) (rest args) args)))
+
+(defn- target-list [t] (if (= "values" (code/head-name t)) (vec (rest t)) [t]))
+(defn- init-list [i] (if (= "values" (code/head-name i)) (vec (rest i)) [i]))
+
+(defn- collect-const [f fi]
+  (let [args (rest f)
+        specs (if (group? args) (group-specs args) [(vec args)])]
+    (loop [specs specs iota 0 prev nil]
+      (when (seq specs)
+        (let [[tf init] (first specs)
+              ;; an init written nil is an init (const x = nil)
+              has-init (> (count (first specs)) 1)
+              _ (when-let [l (code/fline (first specs))] (set! e/*line* l))
+              names (target-list tf)
+              tag (some #(:tag (meta %)) names)
+              ;; a digest's constant (§6.5) has its :val and no init (a spec of its own, not an
+              ;; implicit repetition of the previous spec of a group)
+              valued (and (not has-init) (nil? prev) (contains? (meta (first names)) :val))
+              ;; a spec with its type and no values is go/types' last spec, which it does not
+              ;; inherit from (resolver.go: last = s when s.Type != nil), its names without
+              ;; values (missing init expr; GPS30, both modes since GPS36 (b))
+              typed-alone (and (not has-init) (not valued) prev tag)
+              [tag inits inherited] (cond
+                                      has-init [tag (init-list init) false]
+                                      valued [tag nil false]
+                                      typed-alone [tag [] false]
+                                      :else [(:tag prev) (:inits prev) true])]
+          (when (and (not has-init) (nil? prev) (not valued))
+            (err! tf :MissingInitExpr "missing init expr for const declaration"))
+          (when typed-alone
+            (err! tf :WrongAssignCount "missing init expr for %s" (code/ident-name (first names))))
+          (doseq [[i nf] (map-indexed vector names)]
+            (let [nm (code/ident-name nf)
+                  d (new-decl {:kind :const :file fi :form nf :spec f :iota iota :tag tag
+                               ;; the list whose metadata spells the init's literals (mode :full)
+                               :lit-spec (if (group? args) (first specs) f)
+                               :init (get inits i) :nil-init (and (< i (count inits)) (nil? (get inits i)))
+                               :ninits (count inits) :nnames (count names) :inherited inherited})
+                  x (pkg-obj :const nm nf fi d)]
+              (vswap! d assoc :obj x)
+              (declare-pkg! x nm nf)))
+          (when (and has-init (< (count inits) (count names)))
+            (err! tf :WrongAssignCount "missing init expr for %s" (code/ident-name (nth names (count inits)))))
+          (when (and has-init (> (count inits) (count names)))
+            (err! tf :WrongAssignCount "extra init expr"))
+          (recur (rest specs) (inc iota) (if has-init {:tag tag :inits inits} prev)))))))
+
+(defn- collect-var [f fi]
+  (let [args (rest f)
+        specs (if (group? args) (group-specs args) [(vec args)])]
+    (doseq [spec specs
+            :let [[tf init] spec]]
+      (code/with-line spec
+       (let [names (target-list tf)
+            tag (some #(:tag (meta %)) names)
+            has-init (and (>= (count spec) 2) (not= "zero" (code/head-name init)))
+            inits (when has-init (init-list init))
+            shared (and inits (= 1 (count inits)) (> (count names) 1))
+            shared-decl (when shared (new-decl {:kind :var :file fi :form tf :spec f :lit-spec (if (group? args) spec f) :tag tag :init (first inits) :multi true
+                                                :has-init true}))
+            objs (vec (for [[i nf] (map-indexed vector names)]
+                        (let [nm (code/ident-name nf)
+                              d (or shared-decl
+                                    (new-decl {:kind :var :file fi :form nf :spec f :lit-spec (if (group? args) spec f) :tag tag :init (get inits i)
+                                               :has-init (and has-init (< i (count inits)))}))
+                              x (pkg-obj :var nm nf fi d)]
+                          (when-not shared (vswap! d assoc :obj x))
+                          (declare-pkg! x nm nf)
+                          x)))]
+        (when shared-decl (vswap! shared-decl assoc :lhs objs :obj (first objs)))
+        (when (and inits (not shared) (not= (count inits) (count names)))
+          (err! tf :WrongAssignCount "assignment mismatch: %d variables but %d values" (count names) (count inits))))))))
+
+(defn- collect-type [f fi]
+  (let [args (rest f)
+        specs (if (group? args)
+                (mapv (fn [v] (vec v)) (group-specs args))
+                [(let [[nf & more] args
+                       more (if (string? (first more)) (rest more) more)]
+                   (into [nf] more))])]
+    (doseq [[[nf & more] sv] (map vector specs (if (group? args) (group-specs args) [nil]))]
+      ;; a group's spec at its line (the objects' lines, their errors')
+      (code/with-line sv
+      (let [[tps tf] (if (= :type-params (first more)) [(second more) (nth more 2)] [nil (first more)])
+            nm (code/ident-name nf)
+            d (new-decl {:kind :type :file fi :form nf :spec f :type-form tf :tparams tps :alias (:alias (meta nf))})
+            x (pkg-obj :type nm nf fi d :alias (boolean (:alias (meta nf))) :tparams-count (when tps (count tps))
+                       :pkg-name (o e/*pkg* :name))]
+        (vswap! d assoc :obj x)
+        ;; types2's typeDecl: type parameters from go1.18
+        (when (and tps (< (long (or (:lang fi) 27)) 18))
+          (err! nf :UnsupportedFeature "type parameter requires go1.18 or later"))
+        ;; a defined type's named type exists at once, its underlying completed lazily (go/types'
+        ;; Named), so that references to it never wait for its declaration
+        (when-not (:alias (meta nf))
+          (oset! x :type (t/new-named {:obj x :name nm :pkg (o e/*pkg* :path) :pkg-name (o e/*pkg* :name)})))
+        (declare-pkg! x nm nf))))))
+
+(defn- recv-base
+  "The receiver base type name of a method's receiver form, and whether the receiver type
+  has type arguments (a generic type's method)."
+  [rf]
+  (let [ty (if (and (or (symbol? rf) (code/go-id? rf)) (:tag (meta rf))) (:tag (meta rf)) rf)
+        [ty ptr] (if (and (seq? ty) (= '* (first ty))) [(second ty) true] [ty false])]
+    (cond
+      (symbol? ty) [(name ty) ptr false (namespace ty)]
+      (and (seq? ty) (symbol? (first ty))) [(name (first ty)) ptr true nil]
+      :else [nil ptr false nil])))
+
+(defn- extra-receivers-dropped
+  "Method form f with its receiver list's receivers after the first left out, as gc's syntax leaves
+  them out of its tree (parser.go's funcDeclOrNil keeps rcvr[0] and reports \"method has multiple
+  receivers\", gc's front end's error, arbace.repr.go.syntax): in mode :full forms the receivers are
+  the vector's elements whose name is before the receiver list's closing parenthesis (its
+  :recv-closing); mode :lines does not tell them from the parameters (the forms say another
+  program, SPEC.md §6.4)."
+  [f]
+  (let [rc? (fn [x] (and (vector? x) (:recv-closing (:go/pos (meta x)))))]
+    (if-let [pv (first (filter rc? f))]
+      (let [rc (:recv-closing (:go/pos (meta pv)))
+            recv? (fn [x] (when-let [p (:name-pos (:go/pos (meta x)))] (neg? (compare p rc))))
+            extra (when (seq pv) (take-while recv? (rest pv)))]
+        (if (seq extra)
+          (let [pv2 (with-meta (into [(first pv)] (drop (inc (count extra)) pv)) (meta pv))]
+            (with-meta (apply list (map #(if (identical? % pv) pv2 %) f)) (meta f)))
+          f))
+      f)))
+
+(defn- collect-func [f fi method?]
+  (let [f (if method? (extra-receivers-dropped f) f)
+        [_ nf & more] f
+        more (if (string? (first more)) (rest more) more)
+        nm (code/ident-name nf)
+        tps (when (= :type-params (first more)) (second more))
+        sig-forms (if tps (drop 2 more) more)]
+    (if (and method? (vector? (first sig-forms)) (empty? (first sig-forms)))
+      ;; go/types' resolver: a method without a receiver is an error, the method a function
+      (do (err! nf :BadRecv "method has no receiver")
+          ;; its vector [receiver param*] without a receiver: the parameters
+          (collect-func (list* 'go/func (rest f)) fi false))
+    (if method?
+      (let [pv (first sig-forms)
+            rf (first pv)
+            [base ptr generic-recv qual] (recv-base rf)
+            d (new-decl {:kind :func :file fi :form nf :spec f :sig-forms sig-forms :tparams tps
+                         :method true :recv-form rf :base base :ptr ptr :generic-recv generic-recv})
+            x (pkg-obj :func nm nf fi d :method true :ptr-recv ptr :generic (boolean (or tps generic-recv))
+                        :uintptrescapes (boolean (:go/uintptrescapes (meta nf))))]
+        (vswap! d assoc :obj x)
+        (vswap! (:objs *ctx*) conj x)
+        (cond
+          qual nil
+          (nil? base) (err! rf :InvalidRecv "invalid receiver type %s" (code/expr-str (or (:tag (meta rf)) rf)))
+          (not= "_" nm) (vswap! (:methods *ctx*) update base (fnil conj []) x)))
+      (let [d (new-decl {:kind :func :file fi :form nf :spec f :sig-forms sig-forms :tparams tps})
+            x (pkg-obj :func nm nf fi d :generic (boolean tps) :tparams-count (when tps (count tps))
+                       :uintptrescapes (boolean (:go/uintptrescapes (meta nf))))]
+        (vswap! d assoc :obj x)
+        ;; types2's collectObjects: type parameters from go1.18
+        (when (and tps (< (long (or (:lang fi) 27)) 18))
+          (err! nf :UnsupportedFeature "type parameter requires go1.18 or later"))
+        (cond
+          (= "init" nm)
+          (do (vswap! (:objs *ctx*) conj x)
+              (vswap! (:inits *ctx*) conj x)
+              (when tps (err! nf :InvalidInitDecl "func init must have no type parameters"))
+              (when (:extern (meta nf)) (err! nf :MissingInitBody "func init must have a body")))
+          (and (= "main" nm) (= "main" (o e/*pkg* :name)))
+          (do (when tps (err! nf :InvalidMainDecl "func main must have no type parameters"))
+              (declare-pkg! x nm nf))
+          :else (declare-pkg! x nm nf)))))))
+
+(defn collect-file!
+  "Collects the package-level objects of a file's declaration forms."
+  [fi]
+  (binding [e/*gofile* fi]
+    (doseq [f (:decls fi)]
+      (code/with-line f
+        (case (code/head-name f)
+          "go/const" (collect-const f fi)
+          "go/var" (collect-var f fi)
+          "go/type" (collect-type f fi)
+          "go/func" (collect-func f fi false)
+          "go/method" (collect-func f fi true)
+          "go/directive" nil
+          (err! f :InvalidSyntaxTree "not a declaration: %s" (code/expr-str f)))))))
+
+(defn resolve-method-bases!
+  "go/types' resolveBaseTypeName: methods whose receiver names an alias go to the type the
+  alias chain names."
+  []
+  (let [ms @(:methods *ctx*)
+        s (o e/*pkg* :scope)
+        base (fn [n]
+               (loop [n n seen #{}]
+                 (let [x (e/scope-get s n)]
+                   (if (and x (= :type (o x :kind)) (o x :alias) (not (contains? seen n)))
+                     (let [tf (:type-form @(o x :decl))
+                           tf (if (and (seq? tf) (= '* (first tf))) (second tf) tf)]
+                       (if (and (symbol? tf) (nil? (namespace tf))) (recur (name tf) (conj seen n)) n))
+                     n))))]
+    (vreset! (:methods *ctx*)
+             (reduce (fn [acc [n xs]] (update acc (base n) (fnil into []) xs)) {} ms))))
+
+;;; objDecl (decl.go)
+
+(declare obj-decl!)
+
+(def ^:dynamic *path* "The objects being declared (go/types' objPath)." [])
+
+(defn- first-in-src
+  "go/types' firstInSrc: the index of the object of path first in the source."
+  [path]
+  (let [k (fn [x] (or (o x :decl-order) Long/MAX_VALUE))]
+    (reduce (fn [b i] (if (< (long (k (nth path i))) (long (k (nth path b)))) i b)) 0 (range (count path)))))
+
+(defn- cycle-error! [cycle]
+  (code/cycle-error! (mapv code/obj-entry cycle) (first-in-src cycle) (= :type (o (nth cycle (first-in-src cycle)) :kind))))
+
+(defn- valid-cycle? [x]
+  (let [i (.indexOf ^java.util.List *path* x)
+        cycle (subvec *path* i)
+        nval (count (filter #(#{:const :var} (o % :kind)) cycle))
+        ndef (count (filter #(and (= :type (o % :kind)) (not (o % :alias))) cycle))]
+    (cond
+      (= nval (count cycle)) true
+      (and (zero? nval) (pos? ndef)) true
+      :else (do (cycle-error! cycle) false))))
+
+(defn on-path!
+  "types2's isComplete: when x is being declared (on *path*), its cycle reported; true then."
+  [x]
+  (let [i (.indexOf ^java.util.List *path* x)]
+    (when (>= i 0) (cycle-error! (subvec *path* i)) true)))
+
+(defn- with-decl
+  "Runs f with the declaration's context bound (its file, the decl for records)."
+  [d f]
+  (binding [e/*decl* d
+            e/*gofile* (:file @d)
+            code/cx-flags (:flags *ctx*)]
+    (try
+      (f)
+      (catch Exception ex
+        (if (e/unsupported? ex)
+          (vswap! d assoc :unsupported (::e/unsupported (ex-data ex)) :unsupported-line (::e/line (ex-data ex)))
+          (throw ex))))))
+
+(defn- run-later! [d]
+  (loop []
+    (let [ls (:later @d)]
+      (when (seq ls)
+        (vswap! d assoc :later [])
+        (with-decl d (fn [] (doseq [l ls] (l))))
+        (recur)))))
+
+(defn- verify-val!
+  "Compares a package constant's value with its :val (§3.6)."
+  [nf x n]
+  (let [m (meta nf)]
+    (cond
+      (contains? m :val)
+      (if (code/val-equal? (:val m) n)
+        (e/verified! :val nf)
+        (e/annotation-error! nf ":val" (o x :name) (pr-str (:val m)) (code/val-form-str (:val n) (:type n))))
+      (and (:annotated (:flags *ctx*)) (not= :unknown (:val n)))
+      (e/annotation-error! nf ":val" (o x :name) "none" (code/val-form-str (:val n) (:type n))))))
+
+(defn- const-decl! [x d]
+  (binding [e/*errpos* (when (:inherited @d) (o x :line))]
+  (let [{:keys [file tag init iota form]} @d
+        cx (assoc (file-cx file) :iota iota)
+        T (when tag (code/typexpr cx tag))
+        ;; go/types' constDecl keeps a valid declared type whatever its initialization
+        ;; (initConst: the value unknown), as the helper's :t records it (GPS30; both modes since
+        ;; GPS36 (b))
+        bad-type (if (and T (t/valid? T) (t/const-type? T)) T :invalid)
+        ;; an invalid constant: its kept type with an unknown value (go/constant's Unknown)
+        bad! (fn [] (oset! x :type bad-type) (when (not= :invalid bad-type) (oset! x :val :unknown)))]
+    (cond
+      (and T (t/valid? T) (not (t/const-type? T)))
+      (do (err! form :InvalidConstType "invalid constant type %s" (t/type-str T))
+          (oset! x :type :invalid))
+      ;; go/types' constDecl stops at an invalid type (no value)
+      (and T (not (t/valid? T)))
+      (oset! x :type :invalid)
+      (and (nil? init) (contains? (meta form) :val))
+      ;; a digest's constant: its :val trusted, at its :tag (else its untyped kind)
+      (if-let [[ty v] (code/val-const (:val (meta form)) (when (and T (t/valid? T)) T))]
+        (do (oset! x :type ty) (oset! x :val v))
+        (bad!))
+      ;; const x = nil
+      (and (nil? init) (:nil-init @d))
+      (do (e/error! (or (o x :line) e/*line*) :InvalidConstInit "nil is not constant") (bad!))
+      (nil? init) (bad!)
+      :else
+      (let [n (code/with-lit-parent (:lit-spec @d) (code/expr cx init))]
+        (cond
+          (code/invalid? n) (bad!)
+          (not= :constant (:mode n))
+          (do (err! init :InvalidConstInit "%s is not constant" (code/operand-str n))
+              (bad!))
+          :else
+          (let [n (if (and T (t/valid? T)) (code/assignment cx n T "constant declaration") n)]
+            (if (code/invalid? n)
+              (bad!)
+              (do (oset! x :type (:type n))
+                  (oset! x :val (:val n))
+                  (vswap! d assoc :tree {:op :const-decl :obj x :value n :line (code/fline form)})
+                  (verify-val! form x n)))))))
+    (when-not (o x :undeclared) (e/answer! form {:def x})))))
+
+(defn- var-decl! [x d]
+  (let [{:keys [file tag init form lhs multi has-init]} @d
+        cx (file-cx file)
+        T (when tag (code/typexpr cx tag))
+        objs (or lhs [x])]
+    (doseq [v objs] (when T (oset! v :type T)))
+    (cond
+      (not has-init)
+      (do (when (nil? T) (doseq [v objs] (oset! v :type :invalid)))
+          (vswap! d assoc :tree {:op :var-decl :lhs objs :line (code/fline form)}))
+      multi
+      (let [vals (code/rhs-values cx init (count objs) [init])]
+        (if (nil? vals)
+          (doseq [v objs] (when (nil? (o v :type)) (oset! v :type :invalid)))
+          (vswap! d assoc :tree {:op :var-init :lhs objs :line (code/fline form)
+                                 :rhs (vec (map (fn [v n] (code/init-var cx v n "variable declaration")) objs vals))})))
+      :else
+      (let [n (code/with-lit-parent (:lit-spec @d) (code/expr cx init (when (and T (= "lit" (code/head-name init)) (= '_ (second init))) T)))
+            n (code/init-var cx x n "variable declaration")]
+        (vswap! d assoc :tree {:op :var-init :lhs [x] :rhs [n] :line (code/fline form)})))))
+
+(defn- type-decl! [x d]
+  (let [{:keys [file form type-form tparams alias]} @d
+        cx (file-cx file)]
+    (if alias
+      (do (oset! x :type :invalid)
+          (if tparams
+            ;; a generic alias (go1.24): its type over its type parameters
+            (let [[sc tys] (code/tparam-scope cx tparams)]
+              (e/generic!)
+              (oset! x :tparams tys)
+              (oset! x :type (code/typexpr (assoc cx :scope sc) type-form)))
+            (let [ty (code/typexpr cx type-form)]
+              (oset! x :type ty))))
+      (let [nt (o x :type)
+            _ (code/valid-type-later! nt)
+            [cx tps] (if tparams
+                       (let [[s tys] (code/tparam-scope cx tparams nil #(t/update-info! nt assoc :tparams %))] [(assoc cx :scope s) tys])
+                       [cx nil])
+            _ (when tps (e/generic!))
+            _ (t/update-info! nt assoc :resolving true)
+            rhs (code/typexpr cx type-form)]
+        (t/update-info! nt assoc :underlying (if (t/named? rhs) rhs rhs) :resolving false)
+        (when (t/named? rhs) (t/under nt))
+        (vswap! d assoc :tree {:op :type :obj x :type nt :underlying (t/under nt) :line (o x :line)
+                               :methods (mapv #(o % :name) (get @(:methods *ctx*) (o x :name)))})
+        ;; the methods of the type (collectMethods)
+        (let [ms (get @(:methods *ctx*) (o x :name))
+              u (t/under nt)]
+          (when (and (t/named? (o x :type)) (or (t/pointer? nt) (t/interface? nt)))
+            (doseq [m ms]
+              (binding [e/*gofile* (:file @(o m :decl))]
+                (e/error! (o m :line) :InvalidRecv
+                          (str "invalid receiver type " (o x :name) " (pointer or interface type)")))))
+          (loop [ms ms seen {}]
+            (when (seq ms)
+              (let [m (first ms) mn (o m :name)]
+                (if-let [alt (get seen mn)]
+                  (do (binding [e/*gofile* (:file @(o m :decl))]
+                        (e/error! (o m :line) :DuplicateMethod (str "method " (o x :name) "." mn " already declared at " (o alt :file) ":" (o alt :line))))
+                      (recur (rest ms) seen))
+                  (do (t/update-info! nt update :methods conj m)
+                      (oset! m :recv-named nt)
+                      (recur (rest ms) (assoc seen mn m)))))))
+          ;; field and method names distinct
+          (vswap! d update :later (fnil conj [])
+                  (fn []
+                    (let [u (t/under nt)]
+                      (when (and (vector? u) (= :struct (nth u 0)))
+                        (let [fields (set (map :name (nth u 1)))]
+                          (doseq [m (t/methods-of nt)]
+                            (when (contains? fields (o m :name))
+                              (binding [e/*gofile* (:file @(o m :decl))]
+                                (e/error! (o m :line) :DuplicateFieldAndMethod
+                                          (str "field and method with the same name " (o m :name))))))))))))))))
+
+(defn- func-sig!
+  "A function's or method's signature (funcDecl): its type set, the body queued."
+  [x d]
+  (let [{:keys [file form sig-forms tparams method recv-form base generic-recv ptr]} @d
+        cx (file-cx file)
+        bx (when (and generic-recv base) (e/scope-get (o e/*pkg* :scope) base))
+        _ (when (and bx (= :type (o bx :kind))) (obj-decl! bx))
+        bt (when (and bx (= :type (o bx :kind))) (o bx :type))
+        gtps (when (t/named? bt) (:tparams (t/info bt)))
+        ;; a generic type's method: the receiver's type parameters, named by the receiver type's
+        ;; arguments, constrained as the type's (go/types' collectRecv)
+        [cx rtps] (if generic-recv
+                    (let [ty (or (:tag (meta recv-form)) recv-form)
+                          ty (if (and (seq? ty) (= '* (first ty))) (second ty) ty)
+                          rnames (vec (rest ty))
+                          [s tys] (code/tparam-scope cx rnames (vec (repeat (count rnames) nil)))]
+                      ;; the bounds: the type's, its type parameters renamed to the receiver's
+                      (when (= (count gtps) (count tys))
+                        (doseq [[g r] (map vector gtps tys)] (mono-canon! r g))
+                        (let [m (zipmap gtps tys)]
+                          (doseq [[g r] (map vector gtps tys)]
+                            (t/update-info! r assoc :bound (subst (or (:bound (t/info g)) [:interface [] nil]) m)))))
+                      [(assoc cx :scope s) tys])
+                    [cx nil])
+        ;; its own type parameters (a generic function, a generic method: go1.27)
+        [cx tps] (if tparams
+                   (let [[s tys] (code/tparam-scope cx tparams)] [(assoc cx :scope s) tys])
+                   [cx nil])
+        _ (when (or tps rtps) (e/generic!))
+        _ (when tps (oset! x :tparams tps))
+        _ (when rtps (oset! x :rtparams rtps))
+        recv (when method
+               (let [tf (if (and (or (symbol? recv-form) (code/go-id? recv-form)) (:tag (meta recv-form)))
+                          (:tag (meta recv-form))
+                          recv-form)
+                     rt (if (and rtps (t/named? bt) (= (count gtps) (count rtps)))
+                          ;; the instance by the receiver's own type parameters (some may be _)
+                          (let [inst (instantiate tf bt rtps)] (if ptr [:pointer inst] inst))
+                          (code/typexpr cx tf))]
+                 ;; T[P...]: the generic type's instance by the receiver's type parameters
+                 {:name (when (and (or (symbol? recv-form) (code/go-id? recv-form)) (:tag (meta recv-form)))
+                          (code/ident-name recv-form))
+                  :type rt :form recv-form}))
+        [sig ps rs body named] (code/signature cx sig-forms method)]
+    (when method
+      (let [[b] (t/deref-type (:type recv))]
+        ;; go/types' validRecv
+        (when (and (t/valid? b) (not (and (t/named? b) (= (:pkg (t/info b)) (o e/*pkg* :path)))))
+          (if (or (t/named? b) (keyword? b))
+            (err! recv-form :InvalidRecv "cannot define new methods on non-local type %s" (t/type-str b))
+            (err! recv-form :InvalidRecv "invalid receiver type %s" (t/type-str (:type recv)))))))
+    (when (and (= "init" (o x :name)) (not method) (or (seq (nth sig 1)) (seq (nth sig 2))))
+      (err! form :InvalidInitSig "func init must have no arguments and no return values"))
+    (when (and (= "main" (o x :name)) (not method) (= "main" (o e/*pkg* :name)) (or (seq (nth sig 1)) (seq (nth sig 2))))
+      (err! form :InvalidMainDecl "func main must have no arguments and no return values"))
+    (oset! x :type sig)
+    (vswap! d assoc :sig sig :params ps :results rs :body body :named named :recv recv :cx cx)
+
+    (vswap! (:bodies *ctx*) conj x)))
+
+(defn obj-decl!
+  "Checks the declaration of package-level object x when not done (go/types' objDecl)."
+  [x]
+  (when (and (o x :pkg-level) (= (o x :pkg) (o e/*pkg* :path)))
+    (case (o x :color)
+      :black nil
+      ;; a function's signature is its guard against cycles in go/types (set before its
+      ;; parameters are checked): naming it while declaring it is no cycle (bug464)
+      :grey (when (and (not= :func (o x :kind)) (some #(identical? % x) *path*))
+              (when-not (valid-cycle? x)
+                (case (o x :kind)
+                  (:const :var :type) (oset! x :type :invalid)
+                  nil)))
+      (let [d (o x :decl)]
+        (oset! x :color :grey)
+        (binding [*path* (conj *path* x)]
+          (with-decl d
+            (fn []
+              (binding [e/*line* (o x :line)]
+                (case (o x :kind)
+                  :const (const-decl! x d)
+                  :var (if-let [lhs (:lhs @d)]
+                         (if (some #(= :grey (o % :color)) (remove #(identical? % x) lhs))
+                           nil
+                           (do (doseq [v lhs] (oset! v :color :grey)) (var-decl! x d)))
+                         (var-decl! x d))
+                  :type (type-decl! x d)
+                  :func (func-sig! x d))))))
+        (when (and (:unsupported @d) (nil? (o x :type)))
+          (oset! x :generic-invalid true))
+        (when (and (:unsupported @d) (#{:const :var} (o x :kind)))
+          (oset! x :generic-invalid true))
+        (when-let [lhs (:lhs @d)] (doseq [v lhs] (oset! v :color :black)))
+        (oset! x :color :black)))))
+
+(defn direct-cycles!
+  "go/types' directCycles (cycles.go, go1.27): before the declarations are checked, a cycle of
+  package-level type declarations each naming the next (a defined type or an alias whose RHS
+  is a type name of the package scope) is reported (cycleError, from the type first in the
+  source) and the type that closes it made invalid (its object black, never declared)."
+  [objs]
+  (let [idx (java.util.HashMap.)
+        s (o e/*pkg* :scope)]
+    (doseq [x0 objs :when (= :type (o x0 :kind))]
+      (let [path (loop [x x0 path []]
+                   (let [st (.get idx x)]
+                     (cond
+                       (and st (neg? (long st))) path
+                       st (let [cycle (subvec path st)]
+                            (oset! x :type :invalid)
+                            (oset! x :color :black)
+                            (binding [e/*gofile* (:file @(o x :decl))]
+                              (cycle-error! cycle))
+                            path)
+                       :else
+                       (let [_ (.put idx x (count path))
+                             path (conj path x)
+                             tf (:type-form @(o x :decl))
+                             nx (when (code/go-ident? tf) (e/scope-get s (code/ident-name tf)))]
+                         (if (and nx (= :type (o nx :kind)) (o nx :decl))
+                           (recur nx path)
+                           path)))))]
+        (doseq [x path] (.put idx x -1))))))
+
+(defn resolve-named!
+  "Completes a named type's declaration when its underlying type is asked for."
+  [nt]
+  (let [i (t/info nt)]
+    (cond
+      (:lazy-under i) (instance-under! nt)
+      (:obj i) (obj-decl! (:obj i)))))
+
+(defn method-data!
+  "The data of a method object, its declaration checked: {:name :pkg :type :ptr-recv}."
+  [m]
+  (obj-decl! m)
+  {:name (o m :name) :pkg (when-not (t/exported? (o m :name)) (o m :pkg)) :type (or (o m :type) [:func [] [] false])
+   :ptr-recv (o m :ptr-recv) :obj m :tparams (o m :tparams)})
+
+;;; Bodies
+
+(defn check-body! [x]
+  (let [d (o x :decl)]
+    (when-not (:unsupported @d)
+      (let [{:keys [sig params results body named recv cx form]} @d
+            extern (:extern (meta form))]
+        (when (and (not extern) (or (seq body) (not (:extern (meta form)))))
+          (with-decl d
+            (fn []
+              (binding [e/*line* (o x :line)]
+                (let [tree (code/func-body (assoc cx :extern extern) (:spec @d) sig params results body named recv)]
+                  (vswap! d assoc :tree (assoc tree :obj x :op :func :refs (:refs @d))))))))))))
+
+;;; Initialization order (initorder.go)
+
+(defn init-order
+  "go/types' InitOrder: the initializers in order, each its vector of variables."
+  [objs]
+  (let [deps-of (fn [x] (filter #(#{:const :var :func} (o % :kind)) (:deps @(o x :decl))))
+        nodes (filter #(#{:const :var :func} (o % :kind)) objs)
+        order (into {} (map-indexed (fn [i x] [x i]) objs))
+        succ (java.util.HashMap.)
+        pred (java.util.HashMap.)
+        add! (fn [^java.util.HashMap m k v] (.put m k (conj (or (.get m k) #{}) v)))]
+    (doseq [x nodes]
+      (.put succ x (set (filter #(contains? order %) (deps-of x))))
+      (when-not (.get pred x) (.put pred x #{})))
+    (doseq [x nodes s (.get succ x)] (add! pred s x))
+    ;; eliminate the functions, cheapest first (the edges through them kept)
+    (let [funcs (sort-by (fn [x] [(* (count (.get pred x)) (count (.get succ x))) (order x)])
+                         (filter #(= :func (o % :kind)) nodes))]
+      (doseq [n funcs]
+        (let [ps (.get pred n) ss (.get succ n)]
+          (doseq [p ps :when (not (identical? p n))]
+            (doseq [s ss :when (not (identical? s n))]
+              (add! succ p s) (add! pred s p))
+            (.put succ p (disj (.get succ p) n)))
+          (doseq [s ss] (.put pred s (disj (.get pred s) n))))))
+    (let [G (remove #(= :func (o % :kind)) nodes)
+          ndeps (java.util.HashMap.)]
+      (doseq [x G] (.put ndeps x (count (.get succ x))))
+      ;; go/types' priority queue (a heap, GR8a: the minimum by a scan was quadratic, 1.1 s for
+      ;; syscall's 1,880 constants), entries made stale by a decrement skipped
+      (let [key (fn [x] (+ (if (= :const (o x :kind)) 0 (bit-shift-left 1 40))
+                           (* (long (.get ndeps x)) (bit-shift-left 1 20))
+                           (long (order x))))
+            heap (java.util.PriorityQueue. (max 1 (count G)) (comparator (fn [a b] (< (long (first a)) (long (first b))))))
+            _ (doseq [x G] (.add heap [(key x) x]))]
+        (loop [pending (set G) acc [] emitted #{}]
+          (if (empty? pending)
+            acc
+            (let [[k n] (.poll heap)]
+              (if (or (not (contains? pending n)) (not= (long k) (long (key n))))
+                (recur pending acc emitted)
+                (do
+                  (when (pos? (long (.get ndeps n)))
+                    (cycle-report! n succ))
+                  (doseq [p (.get pred n)]
+                    (when (contains? pending p)
+                      (.put ndeps p (dec (long (.get ndeps p))))
+                      (.add heap [(key p) p])))
+                  (let [d (o n :decl)
+                        init? (and (= :var (o n :kind)) (:has-init @d))]
+                    (if (and init? (not (contains? emitted d)))
+                      (recur (disj pending n) (conj acc (or (:lhs @d) [n])) (conj emitted d))
+                      (recur (disj pending n) acc emitted))))))))))))
+
+(defn- find-path
+  "go/types' findPath (initorder.go): a path of dependencies from object from to object to,
+  reversed (to first), or nil; the dependencies in source order."
+  [from to seen]
+  (when-not (contains? @seen from)
+    (vswap! seen conj from)
+    (some (fn [d] (if (identical? d to) [d] (when-let [p (find-path d to seen)] (conj p d))))
+          (sort-by #(o % :decl-order) (:deps @(o from :decl))))))
+
+(defn cycle-report!
+  "go/types' reportCycle (initorder.go): the initialization cycle through n, a line per
+  reference at its object (\"\\n\\tFILE:LINE: a refers to b\")."
+  [n _succ]
+  (when-let [cycle (find-path n n (volatile! #{}))]
+    (binding [e/*gofile* (:file @(o n :decl))]
+      (let [x (first cycle)
+            at (fn [y] (str (or (o y :file) (:name e/*gofile*)) ":" (o y :line) ": "))]
+        (e/error! (o x :file) (o x :line) :InvalidInitCycle
+                  (if (= 1 (count cycle))
+                    (str "initialization cycle: " (o x :name) " refers to itself")
+                    (apply str "initialization cycle for " (o x :name)
+                           (loop [j (dec (count cycle)) y x acc []]
+                             (if (neg? j)
+                               acc
+                               (let [z (nth cycle j)]
+                                 (recur (dec j) z (conj acc (str "\n\t" (at y) (o y :name) " refers to " (o z :name))))))))))))))
+
+;;; The package
+
+(defn- import-name [p] (o p :name))
+
+(defn- clean-path
+  "Go's path.Clean of import path p (its lexical rules: one slash between elements, no . or ..
+  element where it can be removed, no trailing slash)."
+  [^String p]
+  (let [rooted (str/starts-with? p "/")
+        out (reduce (fn [acc el]
+                      (cond
+                        (or (= el "") (= el ".")) acc
+                        (= el "..") (cond (and (seq acc) (not= ".." (peek acc))) (pop acc)
+                                          rooted acc
+                                          :else (conj acc ".."))
+                        :else (conj acc el)))
+                    [] (str/split p #"/"))
+        s (str (when rooted "/") (str/join "/" out))]
+    (if (= s "") "." s)))
+
+(defn- local-path? [^String p]
+  (or (str/starts-with? p "/") (str/starts-with? p "./") (str/starts-with? p "../") (= p ".") (= p "..")))
+
+(defn- go-graphic?
+  "unicode.IsGraphic and not unicode.IsSpace: a letter, mark, number, punctuation or symbol."
+  [cp]
+  (let [t (Character/getType (int cp))]
+    (contains? #{Character/UPPERCASE_LETTER Character/LOWERCASE_LETTER Character/TITLECASE_LETTER
+                 Character/MODIFIER_LETTER Character/OTHER_LETTER Character/NON_SPACING_MARK
+                 Character/ENCLOSING_MARK Character/COMBINING_SPACING_MARK Character/DECIMAL_DIGIT_NUMBER
+                 Character/LETTER_NUMBER Character/OTHER_NUMBER Character/CONNECTOR_PUNCTUATION
+                 Character/DASH_PUNCTUATION Character/START_PUNCTUATION Character/END_PUNCTUATION
+                 Character/INITIAL_QUOTE_PUNCTUATION Character/FINAL_QUOTE_PUNCTUATION
+                 Character/OTHER_PUNCTUATION Character/MATH_SYMBOL Character/CURRENCY_SYMBOL
+                 Character/MODIFIER_SYMBOL Character/OTHER_SYMBOL}
+               (int t))))
+
+(defn import-path-error
+  "types2's validatedImportPath: why import path p (unquoted) is invalid, or nil: an empty
+  string, or its first invalid character as Go's %#U writes it (U+0021 '!', U+000A)."
+  [p]
+  (when (string? p)
+    (if (= "" p)
+      "empty string"
+      (let [^String s p
+            illegal "!\"#$%&'()*,:;<=>?[\\]^{|}`\ufffd"]
+        (loop [i 0]
+          (when (< i (.length s))
+            (let [cp (.codePointAt s i)]
+              (if (or (not (go-graphic? cp)) (>= (.indexOf illegal (int cp)) 0))
+                (format "invalid character U+%04X%s" cp
+                        ;; %#U: the character too when strconv.IsPrint (graphic or the ASCII space)
+                        (if (or (go-graphic? cp) (= cp 32)) (str " '" (String. (Character/toChars cp)) "'") ""))
+                (recur (+ i (Character/charCount cp)))))))))))
+
+(defn declare-imports!
+  "The file scope's imports: package objects, dot imports. resolve: path -> package."
+  [fi resolve]
+  (binding [e/*gofile* fi]
+    (doseq [spec (:imports fi)]
+      (when (vector? spec)
+        (let [;; the resolve mode: [path], an import without a name (its package's, go/types'
+              ;; implicit PkgName)
+              implicit (= 1 (count spec))
+              [nf path] (if implicit [nil (first spec)] spec)
+              ;; gc's noder (cmd/compile/internal/noder/import.go, openPackage): a non-local import
+              ;; path must be canonical, else gc reads no package
+              canon (when (and (string? path) (not (local-path? path))) (clean-path path))
+              p (when-not (or (and canon (not= canon path)) (import-path-error path)
+                              (and (string? path) (or (str/starts-with? path "/") (str/starts-with? path "\\"))))
+                  (resolve path fi))
+              nm (cond
+                   implicit (if (and p (not (string? p))) (o p :name) "_")
+                   (code/go-id? nf) (code/ident-name nf)
+                   :else (str nf))
+              _ (when (and implicit p (not (string? p))) (e/answer! spec {:implicit nm}))]
+          (code/with-line spec
+            (cond
+              ;; types2's collectObjects: an invalid path reported, the import skipped
+              (import-path-error path)
+              (err! spec :BadImportPath "invalid import path (%s)" (import-path-error path))
+              ;; gc's noder (resolveImportPath): a local path may not be absolute
+              (and (string? path) (or (str/starts-with? path "/") (str/starts-with? path "\\")))
+              (err! spec :BadImportPath "could not import %s (import path cannot be absolute path)" path)
+              (and canon (not= canon path))
+              (err! spec :NonCanonicalImport "could not import %s (non-canonical import path \"%s\" (should be \"%s\"))" path path canon)
+              (nil? p) (err! spec :BrokenImport "could not import %s (no forms)" path)
+              (string? p) (err! spec :BrokenImport "could not import %s (%s)" path p)
+              (= "_" nm) nil
+              (= "init" nm) (err! spec :InvalidInitDecl "cannot import package as init - init must be a func")
+              (= "." nm)
+              (let [imp (e/obj {:kind :pkg :name "." :imported p :path path :line (or (code/fline spec) (:line fi)) :file (:name fi) :dot true})]
+                (vswap! (:dot-imports fi) conj imp)
+                (doseq [[k x] (or (o p :scope-entries) (into {} (:names (o p :scope))))]
+                  (when (t/exported? k)
+                    (.put ^java.util.HashMap (:dots fi) k [x imp]))))
+              :else
+              (let [imp (e/obj {:kind :pkg :name nm :imported p :path path :line (or (code/fline spec) (:line fi)) :file (:name fi)
+                                :alias (:alias (meta spec))})]
+                (if-let [alt (e/scope-get (:scope fi) nm)]
+                  (err! spec :DuplicateDecl "%s redeclared in this block" nm)
+                  (e/scope-put! (:scope fi) nm imp))
+                (vswap! (:import-objs fi) conj imp)))))))))
+
+(defn file-scope-conflicts!
+  "go/types' resolver: a package-level object named as one of file fi's imports (or names a
+  dot import brings in) is an error, at the object."
+  [fi]
+  (let [ps (o e/*pkg* :scope)
+        pkg-str (fn [p path] (format "package %s (\"%s\")" (o p :name) path))
+        hits (concat
+              (for [[nm x] (:names (:scope fi))
+                    :when (= :pkg (o x :kind))
+                    :let [alt (e/scope-get ps nm)] :when alt]
+                [alt (format "%s already declared through import of %s" nm (pkg-str (o x :imported) (o x :path)))])
+              (for [[nm [_ imp]] (:dots fi)
+                    :let [alt (e/scope-get ps nm)] :when alt]
+                [alt (format "%s already declared through dot-import of %s" nm (pkg-str (o imp :imported) (o imp :path)))]))]
+    (doseq [[alt msg] (sort-by (fn [[alt]] [(str (o alt :file)) (or (o alt :line) 0)]) hits)]
+      (e/error! (o alt :file) (o alt :line) :DuplicateDecl msg))))
+
+(defn unused-imports! [fi]
+  (binding [e/*gofile* fi]
+    (doseq [imp @(:import-objs fi)]
+      (when-not (o imp :used)
+        (let [p (o imp :imported)]
+          (e/error! (o imp :line) :UnusedImport
+                    (if (and (o imp :alias) (not= (o imp :name) (o p :name)))
+                      (format "\"%s\" imported as %s and not used" (o imp :path) (o imp :name))
+                      (format "\"%s\" imported and not used" (o imp :path)))))))
+    (doseq [imp @(:dot-imports fi)]
+      (when-not (o imp :used)
+        (e/error! (o imp :line) :UnusedImport (format "\"%s\" imported and not used" (o imp :path)))))))

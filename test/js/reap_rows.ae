@@ -1,0 +1,163 @@
+(ns js.reap-rows
+  "JavaScript's REAP row's adapter (doc/js/ROW.md): bin/reap reads the read level's records, which are counts by corpus and verdict
+  (test/js/read-results.edn, ts-results.edn, bin/repr-js check --record), in a shape one of its readers already takes, the records
+  left as the check writes them (no new reader: test/reap/main.ae unchanged, as MLIR's adapter, bin/repr-mlir reap-rows).
+
+  From the records and their known files alone (test/js/read-known.edn, ts-known.edn's :known and :strip-known, ts-strip-errors.edn),
+  with no run, it writes two files of :asm-counts' shape, rows [ID {:stated N :met N :by {CLASS N}}]:
+    test/js/read-reap.edn   the read cell: a row CORPUS for each corpus's passes (every verdict pass/...), and a row ID for each
+                            known entry of that corpus (its non-passes: fail/... and rejected-all/...), its class the first of
+                            test/js/divergences-read.edn's that takes it
+    test/js/print-reap.edn  the print cell: a row roundtrip/CORPUS for each corpus's cases that read (every verdict .../read: each
+                            was printed :full byte for byte and :lines read back to the same forms, or the check fails), a row
+                            strip/typescript for the strip's passes (pass and invalid-js, JSS41 (a);
+                            invalid-ts, a refusal tsc rejects, JSS42) and a row strip/ID for each of
+                            its known (:strip-known) and strip-error (ts-strip-errors.edn) units, classed by test/js/divergences-print.edn
+  Out-of-scope cases (the records' :classed) are no cases (JS-SURVEY §14). A class takes the entries of its :known file under its
+  :key (:known by default) whose reason one of its :match finds and whose id each of its :id-match finds; an entry no class takes is
+  :unclassified (bin/reap then fails). The counts are held together: each corpus's non-passes equal its known entries, the record's
+  :known their sum, the strip's known and strip-error counts the lists' sizes, and no other verdict appears; a difference is a problem.
+
+  bin/repr-js reap-rows writes the two files; --check requires them equal to the regeneration, no problem, and the controls of
+  test/js/controls-reap-rows.edn caught, each a change --check must catch."
+  (:require [arbace.string :as str])
+  (:import (java.io File)))
+
+(defn- root [] (.getCanonicalPath (File. ^String (or (System/getenv "ARBACE_ROOT") "."))))
+(defn- path ^String [^String p] (str (root) "/" p))
+(defn- read-file [^String p] (read-string (slurp (path p))))
+
+(def ^:private files
+  {:read-rec "test/js/read-results.edn" :ts-rec "test/js/ts-results.edn"
+   :read-known "test/js/read-known.edn" :ts-known "test/js/ts-known.edn" :strip-errors "test/js/ts-strip-errors.edn"
+   :read-classes "test/js/divergences-read.edn" :print-classes "test/js/divergences-print.edn"})
+(def ^:private outs {:read "test/js/read-reap.edn" :print "test/js/print-reap.edn"})
+(def ^:private controls-file "test/js/controls-reap-rows.edn")
+
+(defn- inputs [] (into {} (for [[k f] files] [k (read-file f)])))
+
+(defn- known-of
+  "The entries [ID REASON] of a known file's KEY in IN (the inputs), by the file's path."
+  [in file key]
+  (let [k (some (fn [[k f]] (when (= f file) k)) files)]
+    (sort-by first (get (get in k) key))))
+
+(defn- class-of
+  "The id of the first of CLASSES that takes the entry [ID REASON] of FILE's KEY, else :unclassified."
+  [classes file key [id why]]
+  (or (some (fn [c] (when (and (= file (:known c)) (= key (or (:key c) :known))
+                               (some #(re-find % (str why)) (:match c))
+                               (every? #(re-find % (str id)) (:id-match c)))
+                      (:id c)))
+            classes)
+      :unclassified))
+
+(defn- corpus-of [^String id] (subs id 0 (.indexOf id ":")))
+(defn- sum [m pred] (reduce + 0 (for [[k n] m :when (pred k)] n)))
+(defn- pass? [^String v] (.startsWith v "pass/"))
+(defn- read? [^String v] (.endsWith v "/read"))
+
+(defn- derive-rows
+  "{:read ROWS :print ROWS :problems [...]} of the inputs IN."
+  [in]
+  (let [rc (:read-classes in) pc (:print-classes in)
+        rk "test/js/read-known.edn" tk "test/js/ts-known.edn" se "test/js/ts-strip-errors.edn"
+        recs [[(:read-rec in) (known-of in rk :known) rk] [(:ts-rec in) (known-of in tk :known) tk]]
+        read-rows (vec (for [[rec known file] recs
+                             [corpus vs] (sort-by key (:by-corpus rec))
+                             r (cons [corpus (let [n (sum vs pass?)] {:stated n :met n :by {}})]
+                                     (for [[id why :as e] known :when (= corpus (corpus-of id))]
+                                       [id {:stated 1 :met 0 :by {(class-of rc file :known e) 1}}]))]
+                         r))
+        st (:strip (:ts-rec in))
+        sk (known-of in tk :strip-known)
+        sx (known-of in se :strip-errors)
+        print-rows (vec (concat
+                         (for [[rec] recs [corpus vs] (sort-by key (:by-corpus rec))]
+                           [(str "roundtrip/" corpus) (let [n (sum vs read?)] {:stated n :met n :by {}})])
+                         (let [n (+ (get st "pass" 0) (get st "invalid-js" 0) (get st "invalid-ts" 0))] [["strip/typescript" {:stated n :met n :by {}}]])))
+        ;; (the strip's units, each with its file and key, in id order)
+        strip-units (sort-by (comp first first) (concat (for [e sk] [e tk :strip-known]) (for [e sx] [e se :strip-errors])))
+        print-rows (vec (concat print-rows
+                                (for [[[id :as e] f k] strip-units]
+                                  [(str "strip/" id) {:stated 1 :met 0 :by {(class-of pc f k e) 1}}])))
+        problems (concat
+                  (for [[rec known file] recs
+                        :let [ks (frequencies (map (comp corpus-of first) known))]
+                        [corpus vs] (sort-by key (:by-corpus rec))
+                        :let [np (sum vs (complement pass?)) nk (get ks corpus 0)]
+                        :when (not= np nk)]
+                    (str corpus ": " np " non-passes in the record, " nk " known entries in " file))
+                  (for [[rec known file] recs
+                        :let [cs (set (keys (:by-corpus rec)))]
+                        c (distinct (map (comp corpus-of first) known)) :when (not (cs c))]
+                    (str file " names the corpus " c ", which the record does not hold"))
+                  (for [[rec known file] recs :when (not= (:known rec) (count known))]
+                    (str "the record's :known " (:known rec) ", " (count known) " entries in " file))
+                  (when st
+                    (concat
+                     (when (not= (get st "known" 0) (count sk))
+                       [(str "the strip's known " (get st "known" 0) ", " (count sk) " :strip-known entries in " tk)])
+                     (when (not= (get st "strip-error" 0) (count sx))
+                       [(str "the strip's strip-error " (get st "strip-error" 0) ", " (count sx) " units in " se)])
+                     (for [k (keys st) :when (not (#{"pass" "invalid-js" "invalid-ts" "known" "strip-error"} k))]
+                       (str "the strip's verdict " k " is none the row knows")))))]
+    {:read read-rows :print print-rows :problems (vec problems)}))
+
+(defn- text [level rs]
+  (str ";; JavaScript's " (name level) " cell as bin/reap reads it (doc/js/ROW.md): rows [ID {:stated N :met N :by {CLASS N}}],\n"
+       ";; bin/reap's :asm-counts. DERIVED by bin/repr-js reap-rows (test/js/reap_rows.ae) from test/js/read-results.edn,\n"
+       ";; test/js/ts-results.edn and their known files, classed by test/js/divergences-" (name level) ".edn; never edited by hand:\n"
+       ";; after a --record of bin/repr-js check or a change to a known or classes file, bin/repr-js reap-rows; reap-rows --check fails\n"
+       ";; on a difference. Read with the Clojure reader.\n"
+       "[\n" (apply str (for [r rs] (str (pr-str r) "\n"))) "]\n"))
+
+(defn- unclassified [d] (count (for [l [:read :print] [_ m] (get d l) :when (contains? (:by m) :unclassified)] 1)))
+
+(defn- caught?
+  "A control's verdict: true when --check catches the change it makes to the inputs."
+  [in committed {:keys [id] :as c}]
+  (let [d2 (derive-rows
+            (case id
+              ;; the class of the first known entry of the read cell (test/js/ts-known.edn's: read-known.edn is empty since JSS40 (a))
+              ;; left out: its row must come out :unclassified
+              :class-removed (let [[e] (known-of in "test/js/ts-known.edn" :known)
+                                   k (class-of (:read-classes in) "test/js/ts-known.edn" :known e)]
+                               (update in :read-classes (fn [cs] (vec (remove #(= k (:id %)) cs)))))
+              ;; one of test262's passing runs recorded as failing: its known entries no longer account for the non-passes
+              :record-changed (update-in in [:read-rec :by-corpus "test262"]
+                                         (fn [m] (-> m (update "pass/read" dec) (update "fail/read" (fnil inc 0)))))
+              ;; the first strip-error unit dropped from ts-strip-errors.edn: the list no longer has the record's count
+              :list-shrunk (update-in in [:strip-errors :strip-errors] (fn [v] (vec (rest (sort-by first v)))))
+              (throw (ex-info (str "reap-rows: unknown control " id " in " controls-file) {:control c}))))]
+    (boolean (or (seq (:problems d2)) (pos? (unclassified d2))
+                 (some (fn [l] (not= (get committed l) (text l (get d2 l)))) [:read :print])))))
+
+(defn -main [& [mode]]
+  (let [in (inputs)
+        d (derive-rows in)
+        nu (unclassified d)
+        summary (fn [l] (let [rs (get d l)]
+                          (str (get outs l) ": " (count rs) " rows, " (reduce + (map (comp :stated second) rs)) " stated, "
+                               (reduce + (map (comp :met second) rs)) " met")))
+        report (fn []
+                 (doseq [l [:read :print]] (println (str "reap-rows: " (summary l))))
+                 (doseq [p (:problems d)] (println (str "reap-rows: PROBLEM " p)))
+                 (when (pos? nu) (println (str "reap-rows: " nu " rows unclassified"))))
+        ok (case (or mode "write")
+             "write" (do (doseq [l [:read :print]] (spit (File. (path (get outs l))) (text l (get d l))))
+                         (report) (println "reap-rows: wrote the two files")
+                         (and (empty? (:problems d)) (zero? nu)))
+             "--check" (let [committed (into {} (for [l [:read :print] :let [f (File. (path (get outs l)))]]
+                                                  [l (when (.exists f) (slurp f))]))
+                             same (every? #(= (get committed %) (text % (get d %))) [:read :print])
+                             cs (read-file controls-file)
+                             bad (remove #(caught? in committed %) cs)]
+                         (report)
+                         (println (str "reap-rows --check: the two files " (if same "are the regeneration" "DIFFER from the regeneration (bin/repr-js reap-rows)")))
+                         (println (str "reap-rows --check: controls: " (- (count cs) (count bad)) " of " (count cs) " caught as they must"))
+                         (doseq [c bad] (println (str "   control " (:id c) " NOT caught: " (:what c))))
+                         (and same (empty? bad) (empty? (:problems d)) (zero? nu)))
+             (do (println "usage: bin/repr-js reap-rows [--check]") false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

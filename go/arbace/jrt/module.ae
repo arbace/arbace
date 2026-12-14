@@ -1,0 +1,200 @@
+;; jrt: java.lang.Module, minimal (doc/FULL-SUPPORT-SURVEY.md, RPS55; doc/go/JRT-NOTES.md,
+;; "Modules"): the closed world has no module system, only the two modules a class is in as
+;; Class.getModule answers: java.base, of the bootstrap loader, for the JDK's and jrt's classes
+;; and the primitive types (the classes classPlace names so: every JDK class of the shipped world
+;; is java.base's, jdk/sources.txt), and the application loader's unnamed module for the rest
+;; (Arbace's, the compiled namespaces', the run time's); in javac's tool world (RPS80 (b)) the named
+;; modules of module_table.ae, a package-to-module table generated from the sources' lists by
+;; bin/jrt modules. Since queue 575 (JCS51's processing tests) a class loader's unnamed module
+;; (ClassLoader.getUnnamedModule: the application loader's is the one above, another loader's its own,
+;; made when first asked) and addExports, which changes nothing: the closed world has no module
+;; system, every package is open to every class (javac's -XDaccessInternalAPI exports its internal
+;; packages to a processor loader's unnamed module, JavacProcessingEnvironment.initProcessorLoader,
+;; ModuleHelper.addExports). Module's members beyond getName, isNamed, getClassLoader, toString and
+;; addExports are not here: since JB3 (doc/go/JAVA-BASE.md, "As built: JB3") j2g writes getDescriptor,
+;; getLayer, canRead, isExported and isOpen over jrt's own Java jdk.internal.jrt.ModuleSupport (the module
+;; system's state of these instances: the boot layer, made on first use from the image's descriptors, and
+;; the other layers' modules, made by its natives below), and getPackages and getResourceAsStream
+;; (RPS150 (b)); the loaders of the named modules are ModuleLoaderMap's.
+(in-ns 'go.arbace.jrt)
+
+(go/file "module.go"
+  :imports [[strconv "strconv"] [strings "strings"] [sync "sync"]])
+
+(go/type Module
+  "Module is java.lang.Module (final): a name (nil for the unnamed module) and the loader.\n"
+  (struct Object ^{:tag (* String)} name ^ClassLoader_I loader))
+
+(go/var Module_class
+  (Define (addr (lit ClassInfo :Name "java.lang.Module" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccFinal) :Super Object_class
+                     :Go "arbace/jrt.Module"))))
+
+(go/var
+  [^{:tag (* Module)} javaBaseModule (addr (lit Module :name (Intern "java.base")))]
+  [^{:tag (* Module)} unnamedModule (addr (lit Module :loader appLoader))])
+
+;; The named modules of javac's tool world (RPS80 (b)), by the package table module_table.ae (generated
+;; from the sources' lists): java.compiler of the platform loader, java.xml of the bootstrap loader,
+;; jdk.compiler and jdk.internal.opt of the application loader; and of the shipped world (CDR4) the
+;; other modules' files compiled into java.base: java.sql of the platform loader, java.xml and
+;; java.desktop of the bootstrap loader, as the JDK's. The build tools of the tool's world
+;; (buildtools) are in no table: the unnamed module, as the prefix rule has them.
+(go/var ^{:tag (map string (* Module))} packageModule)
+
+;; JB3 (doc/go/JAVA-BASE.md, "As built: JB3"): the loaders of the image's modules, as the JDK build's generated
+;; jdk.internal.module.ModuleLoaderMap names them (GensrcModuleLoaderMap.gmk over make/conf/module-loader-map.conf at
+;; jdk26u baf63fb, the image's 68 modules: support/gensrc/java.base/jdk/internal/module/ModuleLoaderMap.java's
+;; bootModules and platformModules): the bootstrap loader's (nil), the platform loader's; every other module is the
+;; application loader's.
+(go/var [^{:tag (map string bool)} bootModules
+         (lit (map string bool)
+        ["java.base" true] ["java.datatransfer" true] ["java.desktop" true] ["java.instrument" true]
+        ["java.logging" true] ["java.management" true] ["java.management.rmi" true] ["java.naming" true]
+        ["java.prefs" true] ["java.rmi" true] ["java.security.sasl" true] ["java.xml" true]
+        ["jdk.incubator.vector" true] ["jdk.internal.vm.ci" true] ["jdk.jfr" true] ["jdk.management" true]
+        ["jdk.management.agent" true] ["jdk.management.jfr" true] ["jdk.naming.rmi" true] ["jdk.net" true]
+        ["jdk.nio.mapmode" true] ["jdk.sctp" true] ["jdk.unsupported" true])]
+        [^{:tag (map string bool)} platformModules
+         (lit (map string bool)
+        ["java.compiler" true] ["java.net.http" true] ["java.scripting" true] ["java.se" true]
+        ["java.security.jgss" true] ["java.smartcardio" true] ["java.sql" true] ["java.sql.rowset" true]
+        ["java.transaction.xa" true] ["java.xml.crypto" true] ["jdk.accessibility" true] ["jdk.charsets" true]
+        ["jdk.crypto.cryptoki" true] ["jdk.dynalink" true] ["jdk.graal.compiler" true]
+        ["jdk.graal.compiler.management" true] ["jdk.httpserver" true] ["jdk.localedata" true]
+        ["jdk.naming.dns" true] ["jdk.security.auth" true] ["jdk.security.jgss" true] ["jdk.xml.dom" true]
+        ["jdk.zipfs" true])])
+
+(go/func moduleLoader
+  "moduleLoader is the loader ModuleLoaderMap gives the named module: nil (the bootstrap loader), the platform loader or
+the application loader.\n"
+  ^ClassLoader_I [^string name]
+  (cond
+    (aget bootModules name) (return nil)
+    (aget platformModules name) (return platformLoader)
+    :else (return appLoader)))
+
+;; the named modules by name: module_table.ae's and those ModuleSupport.module0 made (JB3)
+(go/var [^{:tag (map string (* Module))} moduleByName] [^{:tag sync/Mutex} moduleByNameMu])
+
+(go/func buildPackageModules
+  "buildPackageModules reads module_table.ae's lines into packageModule: a package's Module, one
+instance per module.\n"
+  []
+  (set! packageModule (make (map string (* Module))))
+  (set! moduleByName (make (map string (* Module))))
+  (let [byName moduleByName]
+    (range [_ line (strings/Split modulePackages "\n")]
+      (let [f (strings/Fields line)]
+        (when (== (len f) 2)
+          (let [m (aget byName (aget f 1))]
+            (when (== m nil)
+              (set! m (addr (lit Module :name (Intern (aget f 1)) :loader (moduleLoader (aget f 1)))))
+              (aset byName (aget f 1) m))
+            (aset packageModule (aget f 0) m)))))))
+
+(go/method GetModule__Module
+  "GetModule__Module is Class.getModule: the module of the class's package in module_table.ae's
+table (javac's tool world), else java.base for the JDK's and jrt's classes and the primitive
+types, the application loader's unnamed module otherwise; an array is in its element type's.\n"
+  ^{:tag (* Module)} [^{:tag (* Class)} c]
+  (let [e c]
+    (while (!= (.-comp e) nil)
+      (set! e (.-comp e)))
+    (let [n (.-Name (.-info e))
+          i (strings/LastIndexByte n \.)]
+      (when (> i 0)
+        (let [m (aget packageModule (subslice n _ i))]
+          (when (!= m nil)
+            (return m))))))
+  (when (== (classPlace c) "module java.base of loader 'bootstrap'")
+    (return javaBaseModule))
+  unnamedModule)
+
+(go/func ModuleSupport_Module0_String__Module_native
+  "ModuleSupport_Module0_String__Module_native is jdk.internal.jrt.ModuleSupport.module0(name) (JB3): the module jrt names
+name, java.base, a module of module_table.ae (Class.getModule's), else one made once for the name, its loader
+moduleLoader's; the boot layer's modules.\n"
+  ^{:tag (* Module)} [^{:tag (* String)} name]
+  (when (== name nil) (panic (NPE)))
+  (let [n (.String name)]
+    (when (== n "java.base") (return javaBaseModule))
+    (.Lock moduleByNameMu)
+    (defer (.Unlock moduleByNameMu))
+    (let [m (aget moduleByName n)]
+      (when (== m nil)
+        (set! m (addr (lit Module :name (Intern n) :loader (moduleLoader n))))
+        (aset moduleByName n m))
+      m)))
+
+(go/func ModuleSupport_NewModule0_String_ClassLoader__Module_native
+  "ModuleSupport_NewModule0_String_ClassLoader__Module_native is jdk.internal.jrt.ModuleSupport.newModule0(name, loader)
+(JB3): a new named module of the loader, a module of a layer other than the boot layer.\n"
+  ^{:tag (* Module)} [^{:tag (* String)} name ^ClassLoader_I loader]
+  (when (== name nil) (panic (NPE)))
+  (addr (lit Module :name (Intern (.String name)) :loader loader)))
+
+(go/method GetName__String
+  "GetName__String is Module.getName: the module's name, null for the unnamed module.\n"
+  ^{:tag (* String)} [^{:tag (* Module)} m]
+  (.-name m))
+
+(go/method IsNamed__Z ^bool [^{:tag (* Module)} m] (!= (.-name m) nil))
+
+(go/method AddExports_String_Module__Module
+  "AddExports_String_Module__Module is Module.addExports(pn, other): the module itself, nothing exported, as
+nothing is encapsulated in the closed world (queue 575); NullPointerException for a null argument, as jdk26u's.\n"
+  ^{:tag (* Module)} [^{:tag (* Module)} m ^{:tag (* String)} pn ^{:tag (* Module)} other]
+  (when (or (== pn nil) (== other nil)) (panic (NPE)))
+  m)
+
+(go/method AddReads_Module__Module
+  "AddReads_Module__Module is Module.addReads(other) (java-ffm-1127: TemplatesImpl's translets, read by java.xml): the
+module itself, every module reading every other in the closed world (queue 575's rule); NullPointerException for a null
+argument, as jdk26u's.\n"
+  ^{:tag (* Module)} [^{:tag (* Module)} m ^{:tag (* Module)} other]
+  (when (== other nil) (panic (NPE)))
+  m)
+
+(go/var [^{:tag sync/Mutex} unnamedMu])
+
+(go/method GetUnnamedModule__Module
+  "GetUnnamedModule__Module is ClassLoader.getUnnamedModule (final): the application loader's the unnamed module
+Class.getModule answers, another loader's its own, made when first asked, whose getClassLoader is that loader
+(queue 575).\n"
+  ^{:tag (* Module)} [^{:tag (* ClassLoader)} t]
+  (when (== t (addr (.-ClassLoader appLoader))) (return unnamedModule))
+  (.Lock unnamedMu)
+  (defer (.Unlock unnamedMu))
+  (when (== (.-unnamed t) nil)
+    (set! (.-unnamed t) (addr (lit Module :loader (.loader t)))))
+  (.-unnamed t))
+
+(go/method GetClassLoader__ClassLoader
+  "GetClassLoader__ClassLoader is Module.getClassLoader: null (the bootstrap loader) for
+java.base, the application loader for the unnamed module.\n"
+  ^ClassLoader_I [^{:tag (* Module)} m]
+  (.-loader m))
+
+(go/method ToString__String
+  "ToString__String is Module.toString: \"module NAME\", or \"unnamed module @\" and the
+identity hash in hexadecimal.\n"
+  ^{:tag (* String)} [^{:tag (* Module)} m]
+  (when (!= (.-name m) nil)
+    (return (Concat (Str "module ") (.-name m))))
+  (Str (+ "unnamed module @" (strconv/FormatUint (conv uint64 (conv uint32 (.HashCode__I m))) 16))))
+
+(go/method Ref ^any [^{:tag (* Module)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* Module)} t] Module_class)
+(go/method Clone__O ^any [^{:tag (* Module)} t] (panic (CloneNotSupported t)))
+
+(go/func Module_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* Module) x)] ok))
+(go/func Module_Cast ^{:tag (* Module)} [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert (* Module) x)]
+    (when (not ok) (panic (ClassCast x Module_class)))
+    v))
+
+(go/func init []
+  (buildPackageModules)
+  (set! (.-IsInstance (.Info Module_class)) Module_InstanceOf))

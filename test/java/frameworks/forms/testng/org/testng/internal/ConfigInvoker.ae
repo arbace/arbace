@@ -1,0 +1,520 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/ConfigInvoker.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.lang.reflect InvocationTargetException)
+        '(java.util Arrays Collection List Map Map$Entry Set)
+        '(java.util.concurrent ConcurrentHashMap)
+        '(java.util.function Consumer Function IntFunction Predicate)
+        '(org.testng IClass
+                     IConfigurable
+                     IInvokedMethodListener
+                     ITestContext
+                     ITestNGMethod
+                     ITestResult
+                     Reporter
+                     SuiteRunState
+                     TestNGException)
+        '(org.testng.annotations IConfigurationAnnotation)
+        '(org.testng.collections Lists Maps Sets)
+        '(org.testng.internal.annotations AnnotationHelper)
+        '(org.testng.internal.invokers InvokedMethodListenerMethod)
+        '(org.testng.internal.thread ThreadUtil)
+        '(org.testng.xml XmlClass XmlSuite XmlSuite$FailurePolicy))
+
+(defclass ConfigInvoker
+  :extends BaseInvoker
+  :implements [IConfigInvoker]
+
+  (field ^:protected ^:final ^{:tag (Map ITestNGMethod (Set Object))} m_methodInvocationResults
+    (Maps/newConcurrentMap))
+
+  (field ^:private ^:final ^boolean m_continueOnFailedConfiguration)
+
+  (field ^:private ^:final ^{:tag (Set ITestNGMethod)} m_executedConfigMethods
+    (ConcurrentHashMap/newKeySet))
+
+  (field ^:private ^:final ^{:tag (Map String Boolean)} m_beforegroupsFailures
+    (Maps/newConcurrentMap))
+
+  (constructor ^:public [this ^ITestResultNotifier notifier
+                         ^{:tag (Collection IInvokedMethodListener)} invokedMethodListeners
+                         ^ITestContext testContext ^SuiteRunState suiteState
+                         ^IConfiguration configuration]
+    (super. notifier invokedMethodListeners testContext suiteState configuration)
+    (set! (.-m_continueOnFailedConfiguration this)
+          (identical? (.getConfigFailurePolicy (.getXmlSuite (.getSuite testContext)))
+                      XmlSuite$FailurePolicy/CONTINUE)))
+
+  (method ^:public hasConfigurationFailureFor ^boolean [this ^ITestNGMethod testNGMethod
+                                                        ^String/1 groups ^IClass testClass instance]
+    (let [^:mutable result false
+          ^{:tag (Class ?)} cls (.getRealClass testClass)]
+      (if (.isFailed (.-m_suiteState this))
+          (set! result true)
+          (let [hasConfigurationFailures (.classConfigurationFailed this cls instance)]
+            (when hasConfigurationFailures
+              (if (not m_continueOnFailedConfiguration)
+                  (set! result true)
+                  (let [^{:tag (Set Object)} set (.getInvocationResults this testClass)]
+                    (set! result (.contains set instance))))
+              (return result))
+            (if (and m_continueOnFailedConfiguration (.hasConfigFailure this testNGMethod))
+                (let [key (TestNgMethodUtils/getMethodInvocationToken testNGMethod instance)]
+                  (set! result
+                        (.contains (cast Set (.get m_methodInvocationResults testNGMethod)) key)))
+                (when-not m_continueOnFailedConfiguration
+                  (for-each [^{:tag (Class ?)} clazz (.keySet (.-m_classInvocationResults this))]
+                    (when (and (.isAssignableFrom clazz cls)
+                               (.contains (cast Set (.get (.-m_classInvocationResults this) clazz))
+                                          instance))
+                      (set! result true)
+                      (break)))))))
+      (for-each [^String group groups]
+        (when (.containsKey m_beforegroupsFailures group) (set! result true) (break)))
+      result))
+
+  (method ^:public invokeBeforeGroupsConfigurations ^void [this
+                                                           ^GroupConfigMethodArguments arguments]
+    (when-not (.isGroupFilteringDisabled arguments)
+      (let [^{:tag (List ITestNGMethod)} filteredMethods (Lists/newArrayList)
+            groups (.getGroups (.getTestMethod arguments))]
+        (for-each [^String group groups]
+          (let [^{:tag (List ITestNGMethod)} methods (.getBeforeGroupMethodsForGroup
+                                                       (.getGroupMethods arguments)
+                                                       group)]
+            (when (some? methods) (.addAll filteredMethods methods))))
+        (let [beforeMethodsArray (cast ITestNGMethod/1
+                                       (.toArray filteredMethods (new ITestNGMethod/1 0)))]
+          (when (> (alength beforeMethodsArray) 0)
+            (let [filteredConfigurations (cast
+                                           ITestNGMethod/1
+                                           (.toArray
+                                             (.filter
+                                               (Arrays/stream beforeMethodsArray)
+                                               (method-ref
+                                                 Predicate
+                                                 [ITestNGMethod]
+                                                 ConfigInvoker/isGroupLevelConfigurationMethod))
+                                             (lambda IntFunction ^ITestNGMethod/1 ^:method-ref [^int n-1]
+                                               (new ITestNGMethod/1 n-1))))]
+              (when (== (alength filteredConfigurations) 0) (return))
+              (let [configMethodArguments (.build
+                                            (.forTestMethod
+                                              (.usingInstance
+                                                (.usingParameters
+                                                  (.forSuite
+                                                    (.usingConfigMethodsAs
+                                                      (ConfigMethodArguments$Builder.)
+                                                      filteredConfigurations)
+                                                    (.getSuite arguments))
+                                                  (.getParameters arguments))
+                                                (.getInstance arguments))
+                                              (.getTestMethod arguments)))]
+                (.invokeConfigurations this configMethodArguments))))
+          (.removeBeforeGroups (.getGroupMethods arguments) groups)))))
+
+  (method ^:private ^:static isGroupLevelConfigurationMethod ^boolean [^ITestNGMethod itm]
+    (or (.hasBeforeGroupsConfiguration itm) (.hasAfterGroupsConfiguration itm)))
+
+  (method ^:public invokeAfterGroupsConfigurations ^void [this ^GroupConfigMethodArguments arguments]
+    (when-not (== (alength (.getGroups (.getTestMethod arguments))) 0)
+      (when-not (.isGroupFilteringDisabled arguments)
+        (let [^{:tag (Map String String)} filteredGroups (Maps/newHashMap)
+              groups (.getGroups (.getTestMethod arguments))]
+          (for-each [^String group groups]
+            (when (.isLastMethodForGroup (.getGroupMethods arguments)
+                                         group
+                                         (.getTestMethod arguments))
+              (.put filteredGroups group group)))
+          (when-not (.isEmpty filteredGroups)
+            (let [^{:tag (Map ITestNGMethod ITestNGMethod)} afterMethods (Maps/newHashMap)]
+              (for-each [^String g (.values filteredGroups)]
+                (let [^{:tag (List ITestNGMethod)} methods (.getAfterGroupMethodsForGroup
+                                                             (.getGroupMethods arguments)
+                                                             g)]
+                  (when (some? methods)
+                    (for-each [^ITestNGMethod m methods] (.put afterMethods m m)))))
+              (let [filteredConfigurations (cast
+                                             ITestNGMethod/1
+                                             (.toArray
+                                               (.filter
+                                                 (.stream (.keySet afterMethods))
+                                                 (method-ref
+                                                   Predicate
+                                                   [ITestNGMethod]
+                                                   ConfigInvoker/isGroupLevelConfigurationMethod))
+                                               (lambda IntFunction ^ITestNGMethod/1 ^:method-ref [^int n-2]
+                                                 (new ITestNGMethod/1 n-2))))]
+                (when-not (== (alength filteredConfigurations) 0)
+                  (let [configMethodArguments (.build
+                                                (.forTestMethod
+                                                  (.usingInstance
+                                                    (.usingParameters
+                                                      (.forSuite
+                                                        (.usingConfigMethodsAs
+                                                          (ConfigMethodArguments$Builder.)
+                                                          filteredConfigurations)
+                                                        (.getSuite arguments))
+                                                      (.getParameters arguments))
+                                                    (.getInstance arguments))
+                                                  (.getTestMethod arguments)))]
+                    (.invokeConfigurations this configMethodArguments)
+                    (.removeAfterGroups (.getGroupMethods arguments) (.keySet filteredGroups)))))))))))
+
+  (method ^:public invokeConfigurations ^void [this ^ConfigMethodArguments arguments]
+    (if (== (alength (.getConfigMethods arguments)) 0)
+        (ConfigInvoker/log 5 "No configuration methods found")
+        (let [methods (TestNgMethodUtils/filterMethods
+                        (.getTestClass arguments)
+                        (.getConfigMethods arguments)
+                        Invoker/SAME_CLASS)
+              ^:mutable parameters (new Object/1 [])]
+          (for-each [^ITestNGMethod tm methods]
+            (when (nil? (.getTestClass arguments)) (.setTestClass arguments (.getTestClass tm)))
+            (let [^ITestResult testResult (TestResult/newContextAwareTestResult
+                                            tm
+                                            (.-m_testContext this))]
+              (.setStatus testResult ITestResult/STARTED)
+              (let [^:mutable ^IConfigurationAnnotation configurationAnnotation nil]
+                (try
+                  (let [^:mutable inst (.getInstance tm)]
+                    (when (nil? inst) (set! inst (.getInstance arguments)))
+                    (let [^{:tag (Class ?)} objectClass (.getClass inst)
+                          method (.getConstructorOrMethod tm)]
+                      (set! configurationAnnotation
+                            (AnnotationHelper/findConfiguration (.annotationFinder this) method))
+                      (let [alwaysRun (MethodHelper/isAlwaysRun configurationAnnotation)
+                            canProcessMethod (or
+                                               (MethodHelper/isEnabled
+                                                 objectClass
+                                                 (.annotationFinder this))
+                                               alwaysRun)]
+                        (cond
+                          (not canProcessMethod)
+                            (ConfigInvoker/log 3
+                                               (java-str
+                                                 "Skipping "
+                                                 (Utils/detailedMethodName tm true)
+                                                 " because "
+                                                 (.getName objectClass)
+                                                 " is not enabled"))
+                          (MethodHelper/isDisabled configurationAnnotation)
+                            (ConfigInvoker/log 3
+                                               (java-str
+                                                 "Skipping "
+                                                 (Utils/detailedMethodName tm true)
+                                                 " because it is not enabled"))
+                          (and (.hasConfigurationFailureFor
+                                 this
+                                 (.getTestMethod arguments)
+                                 (.getGroups tm)
+                                 (.getTestClass arguments)
+                                 (.getInstance arguments))
+                               (not alwaysRun))
+                            (do
+                              (ConfigInvoker/log
+                                3
+                                (java-str "Skipping " (Utils/detailedMethodName tm true)))
+                              (let [invokedMethod (InvokedMethod.
+                                                    (.getInstance arguments)
+                                                    tm
+                                                    (System/currentTimeMillis)
+                                                    testResult)]
+                                (.runInvokedMethodListeners
+                                  this
+                                  InvokedMethodListenerMethod/BEFORE_INVOCATION
+                                  invokedMethod
+                                  testResult)
+                                (.setStatus testResult ITestResult/SKIP)
+                                (.runInvokedMethodListeners
+                                  this
+                                  InvokedMethodListenerMethod/AFTER_INVOCATION
+                                  invokedMethod
+                                  testResult)
+                                (.handleConfigurationSkip
+                                  this
+                                  tm
+                                  testResult
+                                  configurationAnnotation
+                                  (.getTestMethod arguments)
+                                  (.getInstance arguments)
+                                  (.getSuite arguments))))
+                          :else
+                            (do
+                              (ConfigInvoker/log
+                                3
+                                (java-str "Invoking " (Utils/detailedMethodName tm true)))
+                              (when (some? (.getTestMethodResult arguments))
+                                (.setMethod (cast TestResult (.getTestMethodResult arguments))
+                                            (.getTestMethod arguments)))
+                              (set! parameters
+                                    (Parameters/createConfigurationParameters
+                                      (.getMethod (.getConstructorOrMethod tm))
+                                      (.getParameters arguments)
+                                      (.getParameterValues arguments)
+                                      (.getTestMethod arguments)
+                                      (.annotationFinder this)
+                                      (.getSuite arguments)
+                                      (.-m_testContext this)
+                                      (.getTestMethodResult arguments)))
+                              (.setParameters testResult parameters)
+                              (.runConfigurationListeners
+                                this
+                                testResult
+                                (.getTestMethod arguments)
+                                true)
+                              (let [newInstance (ConfigInvoker/computeInstance
+                                                  (.getInstance arguments)
+                                                  inst
+                                                  tm)]
+                                (if (ConfigInvoker/isConfigMethodEligibleForScrutiny tm)
+                                    (when (.add m_executedConfigMethods (.getTestMethod arguments))
+                                      (.invokeConfigurationMethod
+                                        this
+                                        newInstance
+                                        tm
+                                        parameters
+                                        testResult))
+                                    (.invokeConfigurationMethod
+                                      this
+                                      newInstance
+                                      tm
+                                      parameters
+                                      testResult))
+                                (ConfigInvoker/copyAttributesFromNativelyInjectedTestResult
+                                  parameters
+                                  (.getTestMethodResult arguments))
+                                (.runConfigurationListeners
+                                  this
+                                  testResult
+                                  (.getTestMethod arguments)
+                                  false)))))))
+                  (catch Throwable ex
+                    (.handleConfigurationFailure
+                      this
+                      ex
+                      tm
+                      testResult
+                      configurationAnnotation
+                      (.getTestMethod arguments)
+                      (.getInstance arguments)
+                      (.getSuite arguments))
+                    (ConfigInvoker/copyAttributesFromNativelyInjectedTestResult
+                      parameters
+                      (.getTestMethodResult arguments))))))))))
+
+  (method ^:private invokeConfigurationMethod :throws [InvocationTargetException
+                                                       IllegalAccessException] ^void [this
+                                                                                      targetInstance
+                                                                                      ^ITestNGMethod tm
+                                                                                      ^Object/1 params
+                                                                                      ^ITestResult testResult]
+    (.setId tm (ThreadUtil/currentThreadInfo))
+    (let [invokedMethod (InvokedMethod. targetInstance tm (System/currentTimeMillis) testResult)]
+      (.runInvokedMethodListeners this
+                                  InvokedMethodListenerMethod/BEFORE_INVOCATION
+                                  invokedMethod
+                                  testResult)
+      (.addInvokedMethod (.-m_notifier this) invokedMethod)
+      (try
+        (Reporter/setCurrentTestResult testResult)
+        (let [method (.getConstructorOrMethod tm)
+              configurableInstance (.computeConfigurableInstance this method targetInstance)]
+          (if (RuntimeBehavior/isDryRun)
+              (.setStatus testResult ITestResult/SUCCESS)
+              (do
+                (if (some? configurableInstance)
+                    (MethodInvocationHelper/invokeConfigurable
+                      targetInstance
+                      params
+                      configurableInstance
+                      (.getMethod method)
+                      testResult)
+                    (MethodInvocationHelper/invokeMethodConsideringTimeout
+                      tm
+                      method
+                      targetInstance
+                      params
+                      testResult))
+                (.setStatus testResult ITestResult/SUCCESS))))
+        (catch [InvocationTargetException IllegalAccessException] ex
+          (.throwConfigurationFailure this testResult ex)
+          (.setStatus testResult ITestResult/FAILURE)
+          (throw ex))
+        (catch Throwable ex
+          (.throwConfigurationFailure this testResult ex)
+          (.setStatus testResult ITestResult/FAILURE)
+          (throw (TestNGException. ex)))
+        (finally
+          (.setEndMillis testResult (System/currentTimeMillis))
+          (Reporter/setCurrentTestResult testResult)
+          (.runInvokedMethodListeners this
+                                      InvokedMethodListenerMethod/AFTER_INVOCATION
+                                      invokedMethod
+                                      testResult)
+          (Reporter/setCurrentTestResult nil)))))
+
+  (method ^:private throwConfigurationFailure ^void [this ^ITestResult testResult ^Throwable ex]
+    (.setStatus testResult ITestResult/FAILURE)
+    (.setThrowable testResult ^Throwable (if (nil? (.getCause ex)) ex (.getCause ex))))
+
+  (method ^:private computeConfigurableInstance ^IConfigurable [this ^ConstructorOrMethod method
+                                                                targetInstance]
+    (if (.isAssignableFrom IConfigurable (.getDeclaringClass method))
+        (cast IConfigurable targetInstance)
+        (.getConfigurable (.-m_configuration this))))
+
+  (method ^:private runConfigurationListeners ^void [this ^ITestResult tr ^ITestNGMethod tm
+                                                     ^boolean before]
+    (if before
+        (TestListenerHelper/runPreConfigurationListeners
+          tr
+          tm
+          (.getConfigurationListeners (.-m_notifier this)))
+        (TestListenerHelper/runPostConfigurationListeners
+          tr
+          tm
+          (.getConfigurationListeners (.-m_notifier this)))))
+
+  (method ^:private handleConfigurationSkip ^void [this ^ITestNGMethod tm ^ITestResult testResult
+                                                   ^IConfigurationAnnotation annotation
+                                                   ^ITestNGMethod currentTestMethod instance
+                                                   ^XmlSuite suite]
+    (.recordConfigurationInvocationFailed this
+                                          tm
+                                          (.getTestClass testResult)
+                                          annotation
+                                          currentTestMethod
+                                          instance
+                                          suite)
+    (.setStatus testResult ITestResult/SKIP)
+    (.runConfigurationListeners this testResult currentTestMethod false))
+
+  (method ^:private hasConfigFailure ^boolean [this ^ITestNGMethod currentTestMethod]
+    (and (some? currentTestMethod) (.containsKey m_methodInvocationResults currentTestMethod)))
+
+  (method ^:private handleConfigurationFailure ^void [this ^Throwable ite ^ITestNGMethod tm
+                                                      ^ITestResult testResult
+                                                      ^IConfigurationAnnotation annotation
+                                                      ^ITestNGMethod currentTestMethod instance
+                                                      ^XmlSuite suite]
+    (let [^Throwable cause (if (some? (.getCause ite)) (.getCause ite) ite)]
+      (if (.isSkipExceptionAndSkip this cause)
+          (do
+            (.setThrowable testResult cause)
+            (.handleConfigurationSkip this
+                                      tm
+                                      testResult
+                                      annotation
+                                      currentTestMethod
+                                      instance
+                                      suite))
+          (do
+            (Utils/log ""
+                       3
+                       (java-str "Failed to invoke configuration method "
+                                 (.getQualifiedName tm)
+                                 ":"
+                                 (.getMessage cause)))
+            (.handleException this cause tm testResult 1)
+            (.setStatus testResult ITestResult/FAILURE)
+            (.runConfigurationListeners this testResult currentTestMethod false)
+            (when (some? annotation)
+              (.recordConfigurationInvocationFailed
+                this
+                tm
+                (.getTestClass testResult)
+                annotation
+                currentTestMethod
+                instance
+                suite))))))
+
+  (method ^:private ^:static isConfigMethodEligibleForScrutiny ^boolean [^ITestNGMethod tm]
+    (cond
+      (not (.isBeforeMethodConfiguration tm)) false
+      (not (instance? ConfigurationMethod tm)) false
+      :else (let [cfg (cast ConfigurationMethod tm)] (.isFirstTimeOnly cfg))))
+
+  (method ^:private classConfigurationFailed ^boolean [this ^{:tag (Class ?)} cls instance]
+    (.anyMatch
+      (.stream (.entrySet (.-m_classInvocationResults this)))
+      (lambda Predicate ^boolean [^Map$Entry classSetEntry]
+        (let [^{:tag (Set Object)} obj (cast Set (.getValue classSetEntry))
+              ^{:tag (Class ?)} c (cast Class (.getKey classSetEntry))
+              containsBeforeTestOrBeforeSuiteFailure (.contains obj nil)]
+          (or (identical? c cls)
+              (and (.isAssignableFrom c cls)
+                   (or (.contains obj instance) containsBeforeTestOrBeforeSuiteFailure)))))))
+
+  (method ^:private ^:static copyAttributesFromNativelyInjectedTestResult ^void [^Object/1 source
+                                                                                 ^ITestResult target]
+    (when-not (or (nil? source) (nil? target))
+      (.ifPresent (.findFirst (.filter (Arrays/stream source)
+                                       (lambda Predicate ^boolean [each]
+                                         (instance? ITestResult each))))
+                  (lambda Consumer ^void [eachSource]
+                    (TestResult/copyAttributes (cast ITestResult eachSource) target)))))
+
+  (method ^:private setMethodInvocationFailure ^void [this ^ITestNGMethod method instance]
+    (when (some? method)
+      (let [^{:tag (Set Object)} instances (cast
+                                             Set
+                                             (.computeIfAbsent
+                                               m_methodInvocationResults
+                                               method
+                                               (lambda Function ^Set [^ITestNGMethod k]
+                                                 (Sets/newHashSet))))]
+        (.add instances (TestNgMethodUtils/getMethodInvocationToken method instance)))))
+
+  (method ^:private setClassInvocationFailure ^void [this ^{:tag (Class ?)} clazz instance]
+    (locking (.-m_classInvocationResults this)
+      (let [^{:tag (Set Object)} instances (cast
+                                             Set
+                                             (.computeIfAbsent
+                                               (.-m_classInvocationResults this)
+                                               clazz
+                                               (lambda Function ^Set [^Class k] (Sets/newHashSet))))]
+        (.add instances instance))))
+
+  (method ^:private recordConfigurationInvocationFailed ^void [this ^ITestNGMethod tm
+                                                               ^IClass testClass
+                                                               ^IConfigurationAnnotation annotation
+                                                               ^ITestNGMethod currentTestMethod
+                                                               instance ^XmlSuite suite]
+    (cond
+      (or (.getBeforeTestClass annotation) (.getAfterTestClass annotation))
+        (if m_continueOnFailedConfiguration
+            (.setClassInvocationFailure this (.getRealClass testClass) instance)
+            (.setClassInvocationFailure this (.getRealClass tm) instance))
+      (or (.getBeforeTestMethod annotation) (.getAfterTestMethod annotation))
+        (if m_continueOnFailedConfiguration
+            (.setMethodInvocationFailure this currentTestMethod instance)
+            (.setClassInvocationFailure this (.getRealClass tm) instance))
+      (or (.getBeforeSuite annotation) (.getAfterSuite annotation)) (.failed (.-m_suiteState this))
+      :else
+        (when (or (.getBeforeTest annotation) (.getAfterTest annotation))
+          (.setClassInvocationFailure this (.getRealClass tm) instance)
+          (let [classes (ClassHelper/findClassesInSameTest (.getRealClass tm) suite)]
+            (for-each [^XmlClass xmlClass classes]
+              (.setClassInvocationFailure this (.getSupportClass xmlClass) instance)))))
+    (let [beforeGroups (.getBeforeGroups annotation)]
+      (for-each [^String group beforeGroups] (.put m_beforegroupsFailures group Boolean/FALSE))))
+
+  (method ^:private ^:static computeInstance [instance inst ^ITestNGMethod tm]
+    (if (or (nil? instance)
+            (not (.isAssignableFrom (.getDeclaringClass (.getConstructorOrMethod tm))
+                                    (.getClass instance))))
+        inst
+        instance))
+
+  (method ^:private getInvocationResults ^{:tag (Set Object)} [this ^IClass testClass]
+    (let [^:mutable ^{:tag (Class ?)} cls (.getRealClass testClass)
+          ^:mutable ^{:tag (Set Object)} set nil]
+      (while (not (.equals cls Object))
+        (set! set (cast Set (.get (.-m_classInvocationResults this) cls)))
+        (when (some? set) (break))
+        (set! cls (.getSuperclass cls)))
+      (when (nil? set)
+        (throw (IllegalStateException. (java-str "No failure logs for " (.getRealClass testClass)))))
+      set)))

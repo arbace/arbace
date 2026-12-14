@@ -1,0 +1,171 @@
+(ns arbace.repr.mlir.ops.verify-ptr
+  "The ptr dialect's memory accesses' hand verifiers (queue 633, track M, M7; doc/mlir/VERIFY.md, DECISION 633-M27): ports of
+  mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp at llvmorg-23.1.5, LoadOp::verify and StoreOp::verify (:183-195, :319-330, with
+  verifyAtomicMemOp :147-162 and verifyAlignment :49-58), MaskedLoadOp, MaskedStoreOp, GatherOp and ScatterOp::verify (:122-135,
+  :216-227, :247-258, :278-291), over the memory space's MemorySpaceAttrInterface: #ptr.generic_space accepts every access
+  (PtrAttrs.cpp:24-36), #llvm.address_space and #nvvm.memory_space ask LLVM::detail::isValidLoadStoreImpl
+  (LLVMAttrs.cpp:60-84, :86-100; NVVMDialect.cpp:6454-6468), isLoadableType (LLVMTypes.cpp:864-874) and, for an atomic
+  access, isTypeCompatibleWithAtomicOp (LLVMDialect.cpp:858-869) with the default data layout's sizes. A memory space of
+  another dialect is not judged (no answer, no error). The errors of isValidLoadStoreImpl and verifyAlignment are
+  emitError's (the message alone, no `'NAME' op`), verifyAtomicMemOp's emitOpError's. Loading it registers the ports
+  (verify-util/port!)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.llvm :as llvm]
+            [arbace.repr.mlir.ops.verify-util :as vu]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private cpp "mlir/lib/Dialect/Ptr/IR/PtrDialect.cpp: ")
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; LLVM's types (LLVMTypes.cpp, LLVMDialect.cpp), as track E1's verify_llvm.ae asks them
+
+(defn- kind [t] (llvm/llvm-type-kind t))
+(defn- tparams [t] (let [m (when (and (seq? t) (> (count t) 3)) (nth t 3))] (if (map? m) m {})))
+(defn- signless-int? [t] (and (symbol? t) (some? (re-matches #"i[0-9]+" (name t)))))
+(defn- integer-type? [t] (and (symbol? t) (some? (re-matches #"[su]?i[0-9]+" (name t)))))
+
+(defn- compatible-outer-type?
+  ;; LLVMTypes.cpp: isCompatibleOuterType (as verify_llvm.ae's)
+  [t]
+  (cond
+    (and (symbol? t) (contains? #{"bf16" "f16" "f32" "f64" "f80" "f128" "token"} (name t))) true
+    (signless-int? t) true
+    (c/vector-type? t) (= 1 (c/rank t))
+    (contains? #{"array" "byte" "func" "label" "metadata" "ppc_fp128" "ptr" "struct" "target" "void" "x86_amx"} (kind t)) true
+    :else (let [s (c/type-text t)]
+            (or (.startsWith s "!ptr.ptr<#llvm.address_space<") (.startsWith s "!ptr.ptr<#nvvm.memory_space<")))))
+
+(defn- target-supports-mem-ops?
+  ;; LLVMTypes.cpp: LLVMTargetExtType::supportsMemOps
+  [t]
+  (let [n (str (:extTypeName (tparams t)))] (or (.startsWith n "spirv.") (= n "aarch64.svcount"))))
+
+(defn- loadable-type?
+  ;; LLVMTypes.cpp:864-874: isLoadableType
+  [t]
+  (and (compatible-outer-type? t)
+       (not (contains? #{"void" "func"} (kind t)))
+       (not (and (= "struct" (kind t)) (true? (:opaque (tparams t)))))
+       (not (and (= "target" (kind t)) (not (target-supports-mem-ops? t))))))
+
+(defn- compatible-float-type? [t]
+  (or (and (symbol? t) (contains? #{"bf16" "f16" "f32" "f64" "f80" "f128"} (name t))) (= "ppc_fp128" (kind t))))
+
+(defn- atomic-compatible-type?
+  ;; LLVMDialect.cpp:858-869: isTypeCompatibleWithAtomicOp, the default data layout's sizes (an integer's or a float's its
+  ;; width, ppc_fp128's 128, a pointer's 64: a power of two of at least 8 bits)
+  [t]
+  (let [w (cond (= "ptr" (kind t)) 64
+                (integer-type? t) (c/int-type-width t)
+                (compatible-float-type? t) (or (c/int-or-float-bit-width t) (when (= "ppc_fp128" (kind t)) 128)))]
+    (boolean (and w (>= (long w) 8) (zero? (bit-and (long w) (dec (long w))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the memory space
+
+(defn- memory-space
+  "PtrType::getMemorySpace: the `!ptr.ptr` type's memory space attribute, nil for another type."
+  [t]
+  (when (and (seq? t) (= 'dialect-type (first t)) (= "ptr" (second t)) (= "ptr" (nth t 2 nil)))
+    (:memorySpace (tparams t))))
+
+(defn- space-dialect [ms] (when (and (seq? ms) (= 'dialect-attr (first ms))) [(second ms) (nth ms 2 nil)]))
+
+(defn- valid-load-store
+  ;; MemorySpaceAttrInterface::isValidLoad / isValidStore: nil when valid (or not judged), else the error's message
+  [ms t ordering]
+  (case (space-dialect ms)
+    ["ptr" "generic_space"] nil
+    (["llvm" "address_space"] ["nvvm" "memory_space"])
+    ;; LLVMAttrs.cpp:60-84: isValidLoadStoreImpl (mlir-opt's verifier passes DataLayout::closest, never null)
+    (cond (not (loadable-type? t)) (str "type must be LLVM type with size, but got " (c/type-text t))
+          (zero? (long ordering)) nil
+          (not (atomic-compatible-type? t)) (str "unsupported type " (c/type-text t) " for atomic access"))
+    nil))
+
+(defn- alignment
+  "The AlignmentProp's value (an OptionalProp of int64_t), nil when absent."
+  [op]
+  (let [a (c/get-attr op "alignment")
+        a (if (vector? a) (first a) a)]
+    (when (some? a) (c/int-value a))))
+
+(defn- verify-alignment
+  ;; PtrDialect.cpp:49-58: verifyAlignment
+  [op]
+  (when-let [a (alignment op)]
+    (let [a (long a)]
+      (cond (<= a 0) "alignment must be positive"
+            (not (zero? (bit-and a (dec a)))) "alignment must be a power of 2"))))
+
+(def ^:private ordering-names ["not_atomic" "unordered" "monotonic" "acquire" "release" "acq_rel" "seq_cst"])
+
+(defn- ordering
+  "The AtomicOrderingProp's value (PtrEnums.td:51-69), not_atomic (0) when absent (DefaultValuedProp)."
+  ^long [op]
+  (long (or (c/int-value (c/get-attr op "ordering")) 0)))
+
+(defn- verify-atomic-mem-op
+  ;; PtrDialect.cpp:147-162: verifyAtomicMemOp
+  [op unsupported]
+  (let [o (ordering op)]
+    (if (not= 0 o)
+      (cond (contains? unsupported o) (c/op-error op (str "unsupported ordering '" (nth ordering-names o) "'"))
+            (nil? (alignment op)) (c/op-error op "expected alignment for atomic access"))
+      (when (some? (c/get-attr op "syncscope"))
+        (c/op-error op "expected syncscope to be null for non-atomic access")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the ops
+
+(defn- ptr-type [op i] (nth (vec (asm/op-operand-types op)) i nil))
+(defn- elements-ptr-type "A shaped type's element type (getPtrs().getType().getElementType())." [t] (c/element-type t))
+
+(defn- verify-load
+  ;; PtrDialect.cpp:183-195: LoadOp::verify (release 4, acq_rel 5 unsupported)
+  [op]
+  (or (valid-load-store (memory-space (ptr-type op 0)) (first (asm/op-result-types op)) (ordering op))
+      (verify-alignment op)
+      (verify-atomic-mem-op op #{4 5})))
+
+(defn- verify-store
+  ;; PtrDialect.cpp:319-330: StoreOp::verify (value, ptr; acquire 3, acq_rel 5 unsupported)
+  [op]
+  (or (valid-load-store (memory-space (ptr-type op 1)) (ptr-type op 0) (ordering op))
+      (verify-alignment op)
+      (verify-atomic-mem-op op #{3 5})))
+
+(defn- verify-masked-load
+  ;; PtrDialect.cpp:216-227: MaskedLoadOp::verify (ptr, mask, passthrough)
+  [op]
+  (or (valid-load-store (memory-space (ptr-type op 0)) (first (asm/op-result-types op)) 0)
+      (verify-alignment op)))
+
+(defn- verify-masked-store
+  ;; PtrDialect.cpp:247-258: MaskedStoreOp::verify (value, ptr, mask)
+  [op]
+  (or (valid-load-store (memory-space (ptr-type op 1)) (ptr-type op 0) 0)
+      (verify-alignment op)))
+
+(defn- verify-gather
+  ;; PtrDialect.cpp:122-135: GatherOp::verify (ptrs, mask, passthrough; the ptrs' element type's memory space)
+  [op]
+  (or (valid-load-store (memory-space (elements-ptr-type (ptr-type op 0))) (first (asm/op-result-types op)) 0)
+      (verify-alignment op)))
+
+(defn- verify-scatter
+  ;; PtrDialect.cpp:278-291: ScatterOp::verify (value, ptrs, mask)
+  [op]
+  (or (valid-load-store (memory-space (elements-ptr-type (ptr-type op 1))) (ptr-type op 0) 0)
+      (verify-alignment op)))
+
+(defn- reg [nm f cls] (vu/port! nm {:verify f :cpp [(str cpp cls "::verify")] :by "M"}))
+
+(reg "ptr.load" verify-load "LoadOp")
+(reg "ptr.store" verify-store "StoreOp")
+(reg "ptr.masked_load" verify-masked-load "MaskedLoadOp")
+(reg "ptr.masked_store" verify-masked-store "MaskedStoreOp")
+(reg "ptr.gather" verify-gather "GatherOp")
+(reg "ptr.scatter" verify-scatter "ScatterOp")

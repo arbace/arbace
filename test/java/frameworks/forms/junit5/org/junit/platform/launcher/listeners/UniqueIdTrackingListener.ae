@@ -1,0 +1,122 @@
+;; Converted from junit-platform-launcher-1.13.4-sources.jar!org/junit/platform/launcher/listeners/UniqueIdTrackingListener.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.platform.launcher.listeners)
+
+(import '(java.io IOException PrintWriter)
+        '(java.nio.charset StandardCharsets)
+        '(java.nio.file Files OpenOption Path Paths)
+        '(java.util ArrayList List)
+        '(java.util.function Consumer Function Supplier)
+        '(org.apiguardian.api API API$Status)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.engine ConfigurationParameters TestExecutionResult)
+        '(org.junit.platform.launcher TestExecutionListener TestIdentifier TestPlan))
+
+(defclass ^:public ^{API {:status API$Status/STABLE :since "1.11"}} UniqueIdTrackingListener
+  :implements [TestExecutionListener]
+
+  (field ^:public ^:static ^:final ^String LISTENER_ENABLED_PROPERTY_NAME
+    "junit.platform.listeners.uid.tracking.enabled")
+
+  (field ^:public ^:static ^:final ^String OUTPUT_DIR_PROPERTY_NAME
+    "junit.platform.listeners.uid.tracking.output.dir")
+
+  (field ^:public ^:static ^:final ^String OUTPUT_FILE_PREFIX_PROPERTY_NAME
+    "junit.platform.listeners.uid.tracking.output.file.prefix")
+
+  (field ^:public ^:static ^:final ^String DEFAULT_OUTPUT_FILE_PREFIX "junit-platform-unique-ids")
+
+  (field ^:static ^:final ^String WORKING_DIR_PROPERTY_NAME
+    "junit.platform.listeners.uid.tracking.working.dir")
+
+  (field ^:private ^:final ^Logger logger (LoggerFactory/getLogger UniqueIdTrackingListener))
+
+  (field ^:private ^:final ^{:tag (List String)} uniqueIds (^:diamond ArrayList.))
+
+  (field ^:private ^boolean enabled)
+
+  (field ^:private ^TestPlan testPlan)
+
+  (constructor ^:public [this])
+
+  (method ^:public testPlanExecutionStarted ^void [this ^TestPlan testPlan]
+    (set! (.-enabled this)
+          (.booleanValue
+            (cast Boolean
+                  (.orElse (.getBoolean (.getConfigurationParameters testPlan)
+                                        LISTENER_ENABLED_PROPERTY_NAME)
+                           false))))
+    (set! (.-testPlan this) testPlan))
+
+  (method ^:public executionSkipped ^void [this ^TestIdentifier testIdentifier ^String reason]
+    (when (.-enabled this) (.trackTestUidRecursively this testIdentifier)))
+
+  (method ^:public executionFinished ^void [this ^TestIdentifier testIdentifier
+                                            ^TestExecutionResult testExecutionResult]
+    (when (.-enabled this) (.trackTestUid this testIdentifier)))
+
+  (method ^:private trackTestUidRecursively ^void [this ^TestIdentifier testIdentifier]
+    (let [tracked (.trackTestUid this testIdentifier)]
+      (when-not tracked
+        (.forEach (.getChildren (.-testPlan this) testIdentifier)
+                  (method-ref Consumer
+                              [TestIdentifier]
+                              this
+                              UniqueIdTrackingListener/.trackTestUidRecursively)))))
+
+  (method ^:private trackTestUid ^boolean [this ^TestIdentifier testIdentifier]
+    (if (.isTest testIdentifier)
+        (do (.add (.-uniqueIds this) (.getUniqueId testIdentifier)) true)
+        false))
+
+  (method ^:public testPlanExecutionFinished ^void [this ^TestPlan testPlan]
+    (when (.-enabled this)
+      (let [^:mutable ^Path outputFile nil]
+        (try
+          (set! outputFile (.createOutputFile this (.getConfigurationParameters testPlan)))
+          (catch Exception ex
+            (.error logger ex (lambda Supplier ^String [] "Failed to create output file"))
+            (return)))
+        (.debug logger
+                (let [outputFile outputFile]
+                  (lambda Supplier ^String []
+                    (java-str "Writing unique IDs to output file " (.toAbsolutePath outputFile)))))
+        (try
+          (with-resources [^:final writer (PrintWriter.
+                                            (Files/newBufferedWriter
+                                              outputFile
+                                              StandardCharsets/UTF_8
+                                              (new OpenOption/1 [])))]
+            (.forEach (.-uniqueIds this) (method-ref Consumer [String] writer PrintWriter/.println))
+            (.flush writer))
+          (catch IOException ex
+            (.error logger
+                    ex
+                    (let [outputFile outputFile]
+                      (lambda Supplier ^String []
+                        (java-str "Failed to write unique IDs to output file "
+                                  (.toAbsolutePath outputFile)))))))))
+    (set! (.-testPlan this) nil))
+
+  (method ^:private createOutputFile ^Path [this ^ConfigurationParameters configurationParameters]
+    (let [prefix (cast String
+                       (.orElse (.get configurationParameters OUTPUT_FILE_PREFIX_PROPERTY_NAME)
+                                DEFAULT_OUTPUT_FILE_PREFIX))
+          ^{:tag (Supplier Path)} workingDirSupplier (lambda Supplier ^Path []
+                                                       (cast
+                                                         Path
+                                                         (.orElseGet
+                                                           (.map
+                                                             (.get
+                                                               configurationParameters
+                                                               WORKING_DIR_PROPERTY_NAME)
+                                                             (method-ref
+                                                               Function
+                                                               ^Path [String]
+                                                               Paths/get))
+                                                           (lambda Supplier ^Path []
+                                                             (Paths/get "." (new String/1 []))))))]
+      (.createFile (OutputDir/create (.get configurationParameters OUTPUT_DIR_PROPERTY_NAME)
+                                     workingDirSupplier)
+                   prefix
+                   "txt"))))

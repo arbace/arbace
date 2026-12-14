@@ -1,0 +1,705 @@
+;; Parts of this file reimplement llvm-project 23.1.5's (llvmorg-23.1.5) llvm/lib/AsmParser/LLParser.cpp (the module's
+;; entities as LLParser builds them), llvm/lib/IR/DataLayout.cpp (the layout string's alignments), llvm/lib/IR/Constants.cpp
+;; and llvm/lib/IR/ConstantFold.cpp (the constants' uniquing and the folds the import sees), llvm/lib/IR/Type.cpp
+;; (getTargetTypeInfo's layout types), by hand;
+;; Apache License 2.0 with LLVM Exceptions (LICENSE.md).
+(ns arbace.mlir.llvm-import.ir
+  "The LLVM side of ML9's import (queue 633, track R; doc/mlir/IMPORT.md): an IR text read by repr/llvm (arbace.repr.llvm.read,
+  used, not changed) made the module ModuleImport.cpp walks, as LLParser would build it:
+
+  - the module's entities in LLParser's order (globals, functions, aliases, ifuncs each in the text's order; comdats, attribute
+    groups, metadata, named metadata, the data layout, the triple, the module asm);
+  - types: typed pointers read as `ptr` (LLParser's upgrade), a named type that is no struct resolved, a named struct kept by its
+    name (`(% NAME)`);
+  - the data layout's ABI and preferred alignments (DataLayout.cpp's getAlignment), which LLParser gives a load, a store, an
+    alloca and an atomic without an `align`;
+  - constants as uniqued values (Constants.cpp: ConstantAggregateZero for an all-zero aggregate, undef and poison aggregates,
+    ConstantDataArray/ConstantDataVector for the simple elements, splats) with ConstantFold.cpp's folds the corpus meets.
+
+  A constant is a map, equal when LLVM's are the same object: {:c KIND :t TYPE ...}. Unported constructs refuse
+  (arbace.mlir.llvm-import.ir/refuse, DECISION 633-Q1: never a partial module)."
+  (:require [arbace.repr.mlir.apfloat :as apf]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse
+  "The port does not take WHAT yet: {:mlir/import-refused WHAT} (the section is refused and classed, never printed partially)."
+  [what]
+  (throw (ex-info (str "refused: " what) {:mlir/import-refused (str what)})))
+
+(defn fail
+  "MLIR's own import error MSG (emitError): {:mlir/import-error MSG :loc LOC}."
+  ([msg] (fail msg nil))
+  ([msg loc] (throw (ex-info (str msg) {:mlir/import-error (str msg) :loc loc}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; names
+
+(defn local-key
+  "A local name's form (%x, (% \"x\")) as its string."
+  ^String [x]
+  (cond (symbol? x) (subs (name x) 1)
+        (and (seq? x) (= '% (first x))) (str (second x))
+        :else (refuse (str "a local name " (pr-str x)))))
+
+(defn local? [x] (or (and (symbol? x) (nil? (namespace x)) (str/starts-with? (name x) "%"))
+                     (and (seq? x) (= '% (first x)))))
+
+(defn global-ref? [x] (or (and (symbol? x) (= "g" (namespace x))) (and (seq? x) (= 'g (first x)) (= 2 (count x)))))
+
+(defn global-key
+  "A global's form (g/x, (g \"x\"), (g 0)) as its key: the name string, or {:num N} for a nameless one."
+  [x]
+  (cond (symbol? x) (name x)
+        (integer? (second x)) {:num (second x)}
+        :else (str (second x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the module
+
+(def ^:dynamic *m* "The module being imported (module-of)." nil)
+
+(defn module-of
+  "The module of repr/llvm's forms: {:types :dl :triple :asm :comdats :groups :md :named-md :globals :functions :aliases
+  :ifuncs :gv :source-filename}."
+  [forms]
+  (reduce
+   (fn [m f]
+     (if-not (seq? f)
+       m
+       (case (first f)
+         llvm/source-filename (assoc m :source-filename (second f))
+         llvm/datalayout (assoc m :dl (second f))
+         llvm/triple (assoc m :triple (second f))
+         llvm/type (assoc-in m [:types (local-key (second f))] (nth f 2))
+         llvm/comdat (update m :comdats conj [(second f) (nth f 2)])
+         llvm/attributes (assoc-in m [:groups (second f)] (nth f 2))
+         llvm/meta (assoc-in m [:md (second f)] {:node (nth f 2) :distinct (= true (get (apply hash-map (drop 3 f)) :distinct))})
+         llvm/named-meta (update m :named-md assoc (second f) (nth f 2))
+         llvm/module-asm (update m :asm conj (second f))
+         llvm/global (-> m (update :globals conj f) (assoc-in [:gv (global-key (second f))] {:kind :global :form f}))
+         (llvm/declare llvm/define) (-> m (update :functions conj f) (assoc-in [:gv (global-key (second f))] {:kind :function :form f}))
+         llvm/alias (-> m (update :aliases conj f) (assoc-in [:gv (global-key (second f))] {:kind :alias :form f}))
+         llvm/ifunc (-> m (update :ifuncs conj f) (assoc-in [:gv (global-key (second f))] {:kind :ifunc :form f}))
+         (llvm/uselistorder llvm/summary) m
+         (refuse (str "the top-level form " (first f))))))
+   {:types {} :dl "" :triple "" :asm [] :comdats [] :groups {} :md {} :named-md (array-map) :globals [] :functions []
+    :aliases [] :ifuncs [] :gv {} :source-filename nil}
+   forms))
+
+(defn opts
+  "A form's trailing options from index `i` on (the keyword-value pairs repr/llvm writes after the positional parts)."
+  [f i]
+  (let [xs (drop i f)]
+    (loop [xs xs out {}]
+      (cond (empty? xs) out
+            (keyword? (first xs)) (recur (drop 2 xs) (assoc out (first xs) (second xs)))
+            :else (recur (rest xs) out)))))
+
+(defn positional
+  "A form's parts from index `i` up to its first option keyword."
+  [f i]
+  (vec (take-while #(not (keyword? %)) (drop i f))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types
+
+(defn named [^String n] (list '% n))
+
+(defn norm-type
+  "A type form as LLParser's type: typed pointers `ptr` ((* T N) is (ptr N), (ptr 0) is ptr), a named type that is no
+  struct (`%T = type i32`) its definition, a named struct or opaque type (% NAME)."
+  [t]
+  (cond
+    (seq? t)
+    (case (first t)
+      * (let [a (nth t 2 0)] (if (= a 0) 'ptr (list 'ptr a)))
+      ptr (if (= (second t) 0) 'ptr t)
+      fn (list 'fn (norm-type (nth t 1)) (mapv #(if (= % '&) % (norm-type %)) (nth t 2)))
+      (array vector vscale) (list (first t) (nth t 1) (norm-type (nth t 2)))
+      (struct packed) (apply list (first t) (map norm-type (rest t)))
+      target (apply list 'target (second t) (map #(if (integer? %) % (norm-type %)) (drop 2 t)))
+      % (let [n (str (second t)) d (get-in *m* [:types n])]
+          (cond (nil? d) (refuse (str "the undefined type %" n))
+                (or (= d 'opaque) (and (seq? d) ('#{struct packed} (first d)))) (named n)
+                :else (norm-type d)))
+      t)
+    (local? t) (norm-type (named (local-key t)))
+    :else t))
+
+(defn struct-def
+  "A named struct's definition: (struct ...), (packed ...) or opaque."
+  [n]
+  (get-in *m* [:types n]))
+
+(defn named? [t] (and (seq? t) (= '% (first t))))
+
+(defn struct-body
+  "A struct type's [elements packed?] (a named one's definition; nil for an opaque one)."
+  [t]
+  (let [d (if (named? t) (struct-def (second t)) t)]
+    (when (and (seq? d) ('#{struct packed} (first d)))
+      [(mapv norm-type (rest d)) (= 'packed (first d))])))
+
+(def fp-bits '{half 16 bfloat 16 float 32 double 64 x86_fp80 80 fp128 128 ppc_fp128 128})
+(def fp-sem "LLVM's float types' semantics (arbace.repr.mlir.apfloat's)."
+  {'half "f16" 'bfloat "bf16" 'float "f32" 'double "f64" 'x86_fp80 "f80" 'fp128 "f128"})
+
+(defn int-type? [t] (and (symbol? t) (nil? (namespace t)) (boolean (re-matches #"i[0-9]+" (name t)))))
+(defn byte-type? [t] (and (symbol? t) (nil? (namespace t)) (boolean (re-matches #"b[0-9]+" (name t)))))
+(defn int-width ^long [t] (Long/parseLong (subs (name t) 1)))
+(defn fp-type? [t] (contains? fp-bits t))
+(defn ptr-type? [t] (or (= t 'ptr) (and (seq? t) (= 'ptr (first t)))))
+(defn addr-space ^long [t] (if (seq? t) (long (second t)) 0))
+(defn vec-type? [t] (and (seq? t) (#{'vector 'vscale} (first t))))
+(defn array-type? [t] (and (seq? t) (= 'array (first t))))
+(defn struct-type? [t] (or (named? t) (and (seq? t) ('#{struct packed} (first t)))))
+(defn elem-type [t] (if (or (vec-type? t) (array-type? t)) (nth t 2) t))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the data layout: DataLayout.cpp's parseLayoutString and getAlignment (the parts the import asks)
+
+(defn- parse-align ^long [^String s] (quot (Long/parseLong s) 8))
+
+(defn data-layout
+  "The layout string's specs: {:int [[bits abi pref]...] :float [...] :vector [...] :ptr {as [bits abi pref]} :struct [abi pref]}
+  (DataLayout()'s defaults, then the string's: alignments in bytes)."
+  [^String s]
+  (let [base {:int (sorted-map 8 [1 1] 16 [2 2] 32 [4 4] 64 [4 8])
+              :float (sorted-map 16 [2 2] 32 [4 4] 64 [8 8] 128 [16 16])
+              :vector (sorted-map)
+              :ptr {0 [64 8 8]}
+              :struct [1 8]}]
+    (reduce
+     (fn [dl ^String tok]
+       (let [parts (str/split tok #":")
+             h (first parts)
+             nums (rest parts)
+             ab (fn [] (let [a (parse-align (first nums)) p (if (second nums) (parse-align (second nums)) a)] [a p]))]
+         (cond
+           (re-matches #"i[0-9]+" h) (assoc-in dl [:int (Long/parseLong (subs h 1))] (ab))
+           (re-matches #"f[0-9]+" h) (assoc-in dl [:float (Long/parseLong (subs h 1))] (ab))
+           (re-matches #"v[0-9]+" h) (assoc-in dl [:vector (Long/parseLong (subs h 1))] (ab))
+           (= h "a") (assoc dl :struct (let [a (if (seq (first nums)) (parse-align (first nums)) 1)
+                                             p (if (second nums) (parse-align (second nums)) a)]
+                                         [(max 1 a) (max 1 p)]))
+           (re-matches #"p[0-9]*" h)
+           (let [as (if (= h "p") 0 (Long/parseLong (subs h 1)))
+                 bits (Long/parseLong (first nums))
+                 a (parse-align (second nums))
+                 p (if (nth (vec nums) 2 nil) (parse-align (nth (vec nums) 2)) a)]
+             (assoc-in dl [:ptr as] [bits a p]))
+           :else dl)))
+     base (remove empty? (str/split (or s "") #"-")))))
+
+(def ^:dynamic *dl* "The module's data layout (data-layout)." nil)
+
+(defn- ptr-spec [as] (or (get-in *dl* [:ptr as]) (get-in *dl* [:ptr 0])))
+
+(defn- pow2-ceil ^long [^long n] (if (<= n 1) 1 (Long/highestOneBit (dec (* 2 n)))))
+
+(declare type-alloc-size type-size-bits alignment)
+
+(defn type-size-bits
+  "DataLayout::getTypeSizeInBits."
+  ^long [t]
+  (cond
+    (int-type? t) (int-width t)
+    (byte-type? t) (int-width t)
+    (fp-type? t) (long (fp-bits t))
+    (ptr-type? t) (long (first (ptr-spec (addr-space t))))
+    (= t 'label) (long (first (ptr-spec 0)))
+    (vec-type? t) (* (long (nth t 1)) (type-size-bits (nth t 2)))
+    (array-type? t) (* (long (nth t 1)) (type-alloc-size (nth t 2)) 8)
+    (struct-type? t) (let [[es packed] (or (struct-body t) (refuse "the size of an opaque struct"))]
+                       (* 8 (long (reduce (fn [off e] (let [a (if packed 1 (alignment e true)) off (* a (quot (+ off (dec a)) a))]
+                                                        (+ off (type-alloc-size e))))
+                                          0 es))
+                          ;; the struct's size rounded to its alignment
+                          ))
+    :else (refuse (str "the size of the type " (pr-str t)))))
+
+(defn type-store-size ^long [t] (quot (+ (type-size-bits t) 7) 8))
+
+(defn target-layout
+  "llvm/lib/IR/Type.cpp's getTargetTypeInfo: a target extension type's layout type (the kinds whose layout needs no
+  parameter), else a refusal."
+  [t]
+  (let [^String n (second t)]
+    (cond (#{"spirv.Image" "spirv.SignedImage"} n) 'ptr
+          (#{"spirv.Type" "spirv.IntegralConstant" "spirv.Literal" "spirv.Padding" "dx.Padding"} n)
+          (refuse (str "the layout of the target type " n))
+          (.startsWith n "spirv.") 'ptr
+          (= n "aarch64.svcount") '(vscale [16] i1)
+          (.startsWith n "dx.") 'ptr
+          (= n "amdgcn.named.barrier") '(vector [4] i32)
+          (= n "llvm.test.vectorelement") 'i32
+          :else (refuse (str "the layout of the target type " n)))))
+
+(defn alignment
+  "DataLayout::getAlignment(T, abi?): bytes."
+  ^long [t abi?]
+  (let [pick (fn [[a p]] (long (if abi? a p)))]
+    (cond
+      (and (seq? t) (= 'target (first t))) (alignment (target-layout t) abi?)
+      (= t 'label) (pick (rest (ptr-spec 0)))
+      (ptr-type? t) (pick (rest (ptr-spec (addr-space t))))
+      (array-type? t) (alignment (nth t 2) abi?)
+      (struct-type? t) (let [[es packed] (or (struct-body t) (refuse "the alignment of an opaque struct"))]
+                         (if (and packed abi?)
+                           1
+                           (max (long (pick (:struct *dl*)))
+                                (long (reduce max 1 (map #(if packed 1 (alignment % true)) es))))))
+      (or (int-type? t) (byte-type? t))
+      (let [w (int-width t)
+            e (or (first (filter #(>= (long (key %)) w) (:int *dl*))) (last (:int *dl*)))]
+        (pick (val e)))
+      (fp-type? t) (let [w (long (fp-bits t))]
+                     (if-let [e (get (:float *dl*) w)] (pick e) (pow2-ceil (quot w 8))))
+      (vec-type? t) (let [w (type-size-bits t)]
+                      (if-let [e (get (:vector *dl*) w)] (pick e) (pow2-ceil (type-store-size t))))
+      (= t 'x86_amx) 64
+      :else (refuse (str "the alignment of the type " (pr-str t))))))
+
+(defn type-alloc-size
+  "DataLayout::getTypeAllocSize: the store size rounded up to the ABI alignment."
+  ^long [t]
+  (if (struct-type? t)
+    (let [[es packed] (or (struct-body t) (refuse "the size of an opaque struct"))
+          a (alignment t true)
+          raw (long (reduce (fn [off e] (let [ea (if packed 1 (alignment e true)) off (* ea (quot (+ off (dec ea)) ea))]
+                                         (+ off (type-alloc-size e))))
+                            0 es))]
+      (* a (quot (+ raw (dec a)) a)))
+    (let [a (alignment t true) s (type-store-size t)] (* a (quot (+ s (dec a)) a)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes: AttributeSet's order (Attribute::operator<: the enum kinds in Attributes.inc's order, then strings by key)
+
+(def attr-kind-order
+  "llvm/include/llvm/IR/Attributes.td at llvmorg-23.1.5 as utils/TableGen/Basic/Attributes.cpp emits AttrKind: the EnumAttr,
+  TypeAttr, IntAttr, ConstantRangeAttr and ConstantRangeListAttr records, each class's sorted by record name."
+  (let [names (str/split (str "allocalign allocptr alwaysinline builtin cold convergent coro_only_destroy_when_complete "
+                              "coro_elide_safe dead_on_unwind disable_sanitizer_instrumentation flatten fn_ret_thunk_extern hot "
+                              "hybrid_patchable immarg inreg inlinehint jumptable minsize mustprogress naked nest noalias nobuiltin "
+                              "nocallback nocf_check nocreateundeforpoison nodivergencesource noduplicate noext nofree noipa "
+                              "noimplicitfloat noinline nomerge nooutline noprofile norecurse noredzone noreturn nosanitize_bounds "
+                              "nosanitize_coverage nosync noundef nounwind nonlazybind nonnull null_pointer_is_valid optforfuzzing "
+                              "optdebug optsize optnone presplitcoroutine readnone readonly returned returns_twice signext safestack "
+                              "sanitize_address sanitize_alloc_token sanitize_hwaddress sanitize_memtag sanitize_memory "
+                              "sanitize_numerical_stability sanitize_realtime sanitize_realtime_blocking sanitize_thread sanitize_type "
+                              "shadowcallstack skipprofile speculatable speculative_load_hardening ssp sspreq sspstrong strictfp "
+                              "swiftasync swifterror swiftself willreturn writable writeonly zeroext "
+                              "byref byval elementtype inalloca preallocated sret "
+                              "align allockind allocsize captures dead_on_return denormal_fpenv dereferenceable "
+                              "dereferenceable_or_null memory nofpclass alignstack uwtable vscale_range range initializes")
+                         #" ")]
+    (into {} (map-indexed (fn [i n] [n i]) names))))
+
+(def ^:private type-attr-kinds #{"byref" "byval" "elementtype" "inalloca" "preallocated" "sret"})
+(def ^:private int-attr-kinds #{"align" "allockind" "allocsize" "captures" "dead_on_return" "denormal_fpenv" "dereferenceable"
+                                "dereferenceable_or_null" "memory" "nofpclass" "alignstack" "uwtable" "vscale_range"})
+
+(defn attr
+  "One attribute form of repr/llvm as {:kind NAME :class :enum|:int|:type|:range|:string :value V}."
+  [a]
+  (cond
+    (keyword? a) (let [n (name a)]
+                   (cond (= n "uwtable") {:kind n :class :int :value "sync"}   ; LLParser: uwtable alone is uwtable(sync)
+                         (contains? attr-kind-order n) {:kind n :class (if (int-attr-kinds n) :int :enum) :value nil}
+                         :else {:kind n :class :enum :value nil :unknown true}))
+    (vector? a) {:kind (first a) :class :string :value (or (second a) "")}
+    (seq? a) (let [k (name (first a)) v (second a)]
+               (cond
+                 (str/ends-with? k "=") (let [k (subs k 0 (dec (count k)))]
+                                          {:kind (case k "align" "align" "alignstack" "alignstack" k) :class :int :value v})
+                 (type-attr-kinds k) {:kind k :class :type :value (norm-type v)}
+                 (= k "range") {:kind k :class :range :value v}
+                 (= k "initializes") {:kind k :class :range-list :value v}
+                 :else {:kind k :class :int :value v}))
+    :else (refuse (str "the attribute " (pr-str a)))))
+
+(defn attr-sort
+  "An AttributeSet's attributes in Attribute::operator<'s order (a kind once: the last written wins)."
+  [as]
+  (let [by-kind (reduce (fn [m a] (assoc m [(= :string (:class a)) (:kind a)] a)) {} as)]
+    (sort-by (fn [a] (if (= :string (:class a))
+                       [1 0 (:kind a)]
+                       [0 (long (get attr-kind-order (:kind a) 9999)) ""]))
+             (vals by-kind))))
+
+(defn expand-attrs
+  "A list of attributes and group numbers (#N) as the attributes they name, groups expanded in place."
+  [xs]
+  (vec (mapcat (fn [x] (if (integer? x) (map attr (get-in *m* [:groups x])) [(attr x)])) xs)))
+
+(defn attr-set
+  "The attribute set of `xs` (groups expanded): {kind attr} with :order, Attribute::operator<'s order."
+  [xs]
+  (let [as (attr-sort (expand-attrs xs))]
+    {:order (vec as) :by (into {} (map (fn [a] [(:kind a) a]) as))}))
+
+(defn has-attr? [s k] (contains? (:by s) k))
+(defn get-attr [s k] (get (:by s) k))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; constants (Constants.cpp's uniquing, ConstantFold.cpp's folds)
+
+(defn- big ^java.math.BigInteger [x]
+  (cond (instance? java.math.BigInteger x) x
+        (integer? x) (biginteger x)
+        :else (biginteger x)))
+
+(defn- mask ^java.math.BigInteger [^long w] (.subtract (.shiftLeft java.math.BigInteger/ONE (int w)) java.math.BigInteger/ONE))
+
+(defn int-const
+  "ConstantInt::get(T, v): the value cut to T's width (unsigned)."
+  [t v]
+  {:c :int :t t :v (.and (big v) (mask (int-width t)))})
+
+(defn signed-value
+  "A ConstantInt's value read as signed (APInt::getSExtValue)."
+  ^java.math.BigInteger [c]
+  (let [w (int-width (:t c)) ^java.math.BigInteger v (:v c)]
+    (if (.testBit v (int (dec w))) (.subtract v (.shiftLeft java.math.BigInteger/ONE (int w))) v)))
+
+(defn fp-const [t bits] {:c :fp :t t :bits (big bits)})
+
+(defn- hex ^java.math.BigInteger [^String s] (java.math.BigInteger. s 16))
+
+(defn fp-literal-bits
+  "LLLexer's and LLParser's float literal for the float type `t`: a decimal or 0x... read as a double and converted to t
+  (half, bfloat, float; convertValIDToValue), 0xK x86_fp80, 0xL fp128 (its low 64 bits first), 0xH half, 0xR bfloat."
+  ^java.math.BigInteger [t ^String s]
+  (let [d (apf/semantics "f64")
+        conv (fn [bits] (if (#{'half 'bfloat 'float} t) (apf/convert-bits d (apf/semantics (fp-sem t)) bits) bits))]
+    (cond
+      (re-matches #"[-+]?0x[0-9A-Fa-f]+" s) (let [neg (str/starts-with? s "-") s (str/replace s #"^[-+]" "")
+                                                  b (hex (subs s 2))]
+                                              (conv (if neg (.setBit b 63) b)))
+      (str/starts-with? s "0xK") (hex (subs s 3))
+      (str/starts-with? s "0xL") (let [h (subs s 3) lo (hex (subs h 0 16)) hi (hex (subs h 16))]
+                                   (.or (.shiftLeft hi 64) lo))
+      (str/starts-with? s "0xH") (hex (subs s 3))
+      (str/starts-with? s "0xR") (hex (subs s 3))
+      (str/starts-with? s "0xM") (refuse "a ppc_fp128 literal")
+      :else (conv (apf/decimal-bits d s)))))
+
+(declare const-of)
+
+(defn zero-of
+  "Constant::getNullValue(T)."
+  [t]
+  (cond
+    (int-type? t) (int-const t 0)
+    (byte-type? t) {:c :int :t t :v java.math.BigInteger/ZERO}
+    (fp-type? t) (fp-const t 0)
+    (ptr-type? t) {:c :null :t t}
+    (= t 'token) {:c :none :t t}
+    (and (seq? t) (= 'target (first t))) {:c :tnone :t t}
+    :else {:c :caz :t t}))
+
+(defn null-value?
+  "Constant::isNullValue."
+  [c]
+  (case (:c c)
+    :int (zero? (.signum ^java.math.BigInteger (:v c)))
+    :fp (zero? (.signum ^java.math.BigInteger (:bits c)))
+    (:null :caz :tnone) true
+    false))
+
+(defn- cds-elem-type? [t] (or (and (int-type? t) (#{8 16 32 64} (int-width t))) ('#{half bfloat float double} t)))
+
+(defn- simple? [c] (#{:int :fp} (:c c)))
+
+(defn aggregate
+  "ConstantArray/ConstantStruct/ConstantVector::get of `elems` (constants) of type `t`: CAZ when all are null, poison when all
+  poison, undef when all undef or poison, a ConstantDataSequential for an array or vector of simple elements, a splat vector."
+  [t elems]
+  (let [n (count elems)]
+    (cond
+      (and (zero? n) (not (vec-type? t))) {:c :caz :t t}
+      (every? null-value? elems) {:c :caz :t t}
+      (every? #(= :poison (:c %)) elems) {:c :poison :t t}
+      (every? #(#{:undef :poison} (:c %)) elems) {:c :undef :t t}
+      (and (not (struct-type? t)) (cds-elem-type? (elem-type t)) (every? simple? elems))
+      {:c :cds :t t :elems (vec elems)}
+      :else {:c :agg :t t :elems (vec elems)})))
+
+(def ^:dynamic *constant-int-for-splat*
+  "mlir-translate's --use-constant-int-for-fixed-length-splat (LLVM's UseConstantIntForFixedLengthSplat): a fixed vector splat of
+  an integer is a ConstantInt of the vector type."
+  false)
+
+(defn splat
+  "ConstantVector::getSplat."
+  [t c]
+  (cond
+    (= 'vscale (first t)) (refuse "a scalable vector's splat")
+    (null-value? c) {:c :caz :t t}
+    (and *constant-int-for-splat* (= :int (:c c))) {:c :int-splat :t t :v (:v c) :et (:t c)}
+    (and (simple? c) (cds-elem-type? (:t c))) {:c :cds :t t :elems (vec (repeat (nth t 1) c))}
+    :else (aggregate t (repeat (nth t 1) c))))
+
+(defn gv-ref
+  "A reference to the global value named by `g` (its pointer type: a global's or a function's address space)."
+  [g]
+  (let [k (global-key g)
+        e (get-in *m* [:gv k])]
+    (when-not e (refuse (str "the undefined global " (pr-str g))))
+    (let [f (:form e)
+          o (opts f (case (:kind e) :global 3 :function 4 4))
+          as (or (:addrspace o) 0)]
+      {:c :gv :t (if (zero? (long as)) 'ptr (list 'ptr as)) :name k :kind (:kind e)})))
+
+(defn- fold-cast
+  "ConstantFoldCastInstruction's cases the corpus meets: a cast of a null value (but addrspacecast) the null of the
+  destination, a bitcast to the same type the operand, int to int casts."
+  [op c t]
+  (cond
+    (and (= op 'bitcast) (= (:t c) t)) c
+    (and (null-value? c) (not= op 'addrspacecast)) (zero-of t)
+    (and (= :int (:c c)) (int-type? t) ('#{trunc zext} op)) (int-const t (:v c))
+    (and (= :int (:c c)) (int-type? t) (= 'sext op)) (int-const t (signed-value c))
+    :else nil))
+
+(defn- fold-binop
+  "ConstantFoldBinaryInstruction for two ConstantInts (add, sub, xor; mul, and, or, shifts as APInt's), and the
+  identity operands of add and xor (X op 0)."
+  [op a b]
+  (cond
+    (and (= :int (:c a)) (= :int (:c b)))
+    (let [^java.math.BigInteger x (:v a) ^java.math.BigInteger y (:v b) t (:t a)]
+      (case op
+        add (int-const t (.add x y))
+        sub (int-const t (.subtract x y))
+        xor (int-const t (.xor x y))
+        mul (int-const t (.multiply x y))
+        and (int-const t (.and x y))
+        or (int-const t (.or x y))
+        nil))
+    (and ('#{add xor or} op) (null-value? b)) a
+    (and ('#{add xor or} op) (null-value? a)) b
+    (and (= 'sub op) (null-value? b)) a
+    :else nil))
+
+(declare const-of*)
+
+(defn const-of
+  "The constant a value form `v` of type `t` is (LLParser's convertValIDToValue, then Constants.cpp's uniquing), the form
+  kept as its metadata (const-diag)."
+  [t v]
+  (let [c (const-of* t v)] (if (instance? arbace.lang.IObj c) (vary-meta c assoc :src [t v]) c)))
+
+(defn const-of*
+  [t v]
+  (let [t (norm-type t)]
+    (cond
+      (integer? v) (cond (int-type? t) (int-const t v)
+                         (byte-type? t) {:c :int :t t :v (.and (big v) (mask (int-width t)))}
+                         :else (refuse (str "the integer constant " v " of type " (pr-str t))))
+      (true? v) (int-const t 1)
+      (false? v) (int-const t 0)
+      (global-ref? v) (gv-ref v)
+      (symbol? v)
+      (case v
+        null (if (ptr-type? t) {:c :null :t t} (refuse (str "null of type " (pr-str t))))
+        none {:c :none :t t}
+        undef {:c :undef :t t}
+        poison {:c :poison :t t}
+        zeroinitializer (zero-of t)
+        (refuse (str "the constant " v)))
+      (seq? v)
+      (case (first v)
+        int (let [^String s (second v)
+                  neg? (str/starts-with? s "s")
+                  b (hex (subs s 3))
+                  w (int-width t)]
+              (if (and neg? (.testBit b (int (dec w)))) (int-const t (.subtract b (.shiftLeft java.math.BigInteger/ONE (int w)))) (int-const t b)))
+        fp (if (fp-type? t) (fp-const t (fp-literal-bits t (second v))) (refuse (str "a float literal of type " (pr-str t))))
+        c-string (aggregate t (mapv #(int-const 'i8 (int %)) (second v)))
+        (struct packed) (let [es (rest v)
+                              [ts _] (if (named? t) (struct-body t) [(map first es)])]
+                          (aggregate t (mapv (fn [[et ev]] (const-of et ev)) es)))
+        (array vector) (aggregate t (mapv (fn [[et ev]] (const-of et ev)) (rest v)))
+        splat (let [[et ev] (second v)] (splat t (const-of et ev)))
+        getelementptr
+        (let [flags (vec (take-while #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest v)))
+              [st base & idxs] (drop (inc (count flags)) v)
+              base-c (const-of (first base) (second base))
+              idx-cs (mapv (fn [[it iv]] (const-of it iv)) idxs)
+              inrange (some #(and (seq? %) (= :inrange (first %))) flags)
+              rt (or (some #(when (vec-type? (norm-type (first %))) (list 'vector (nth (norm-type (first %)) 1) 'ptr)) (cons base idxs))
+                     (norm-type (first base)))]
+          (if (and (not inrange) (every? #(or (null-value? %) (#{:undef :poison} (:c %))) idx-cs) (not (vec-type? rt)))
+            base-c
+            {:c :expr :op 'getelementptr :t rt :src (norm-type st) :flags (set (filter keyword? flags)) :inrange inrange
+             :ops (into [base-c] idx-cs)}))
+        (trunc zext sext ptrtoint ptrtoaddr inttoptr bitcast addrspacecast fptrunc fpext fptoui fptosi uitofp sitofp)
+        (let [flags (vec (take-while keyword? (rest v)))
+              [ft fv tt] (drop (inc (count flags)) v)
+              c (const-of ft fv)
+              tt (norm-type tt)]
+          (or (fold-cast (first v) c tt)
+              {:c :expr :op (first v) :t tt :ops [c] :flags (set flags)}))
+        (add sub xor mul and or shl lshr ashr)
+        (let [flags (vec (take-while keyword? (rest v)))
+              [ot a b] (drop (inc (count flags)) v)
+              ca (const-of ot a) cb (const-of ot b)]
+          (or (fold-binop (first v) ca cb)
+              {:c :expr :op (first v) :t (norm-type ot) :ops [ca cb] :flags (set flags)}))
+        blockaddress {:c :blockaddress :t 'ptr :fn (global-key (second v)) :block (nth v 2)}
+        dso_local_equivalent {:c :dso-equiv :t t :gv (gv-ref (second v))}
+        no_cfi {:c :no-cfi :t t :gv (gv-ref (second v))}
+        ptrauth {:c :ptrauth :t t}
+        asm {:c :asm :t t :asm (second v) :constraints (nth v 2) :flags (set (drop 3 v))}
+        (extractelement insertelement shufflevector) {:c :expr :op (first v) :t t :ops (mapv (fn [[et ev]] (const-of et ev)) (rest v))}
+        (refuse (str "the constant " (pr-str (first v)))))
+      :else (refuse (str "the constant " (pr-str v))))))
+
+(defn const-type [c] (:t c))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a function's locals (LLParser's PerFunctionState: an unnamed argument, block or non-void instruction takes the next
+;; number)
+
+(defn- dbg-record? [x] (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) "dbg_")))
+
+(defn- numbered ^long [^String k] (if (re-matches #"[0-9]+" k) (Long/parseLong k) -1))
+
+(declare inst-result-type)
+
+(defn function-body
+  "A definition's blocks as LLParser numbers them: [{:name NAME :index I :insts [{:key KEY-or-nil :body BODY :md MD
+  :records [RECORD...]}] :trailing [RECORD...]}], and its arguments' names: {:args [NAME...] :blocks [...]}."
+  [f]
+  (let [params (nth f 3)
+        o (opts f 4)
+        n (atom 0)
+        take! (fn [given] (if given
+                            (let [k (local-key given) i (numbered k)] (when (>= i 0) (reset! n (inc i))) k)
+                            (let [k (str @n)] (swap! n inc) k)))
+        args (mapv (fn [p] (let [nm (last p)] (take! (when (local? nm) nm)))) (remove #{'&} params))
+        blocks (vec (map-indexed
+                     (fn [bi blk]
+                       (let [[_ label & items] blk
+                             nm (take! label)
+                             insts (loop [items items recs [] out []]
+                                     (if-let [x (first items)]
+                                       (if (dbg-record? x)
+                                         (recur (rest items) (conj recs x) out)
+                                         (let [[res body] (if (= '= (first x)) [(nth x 1) (nth x 2)] [nil x])
+                                               md (get (apply hash-map (drop-while #(not= :md %) body)) :md)
+                                               key (cond res (take! res)
+                                                         (not= 'void (inst-result-type body)) (take! nil)
+                                                         :else nil)]
+                                           (recur (rest items) [] (conj out {:key key :body body :md md :records recs}))))
+                                       {:insts out :trailing recs}))]
+                         (assoc insts :name nm :index bi)))
+                     (:body o)))]
+    {:args args :blocks blocks}))
+
+(defn block-number
+  "BasicBlock::getNumber of the block `label` (a local name form) in the function named `fname`."
+  [fname label]
+  (let [f (:form (get-in *m* [:gv fname]))
+        k (local-key label)]
+    (or (some #(when (= k (:name %)) (:index %)) (:blocks (function-body f)))
+        (refuse (str "the block " (pr-str label) " of " fname)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the types of instructions' results (LLParser's instructions)
+
+(defn- typed-type [x] (norm-type (first x)))
+
+(defn inst-result-type
+  "An instruction body's result type (an LLVM type form, void for none)."
+  [b]
+  (let [h (first b)
+        ps (positional b 1)
+        ps* (vec (take-while #(not (keyword? %)) (drop-while #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest b))))
+        o (opts b 1)
+        cmp-vec (fn [t] (if (vec-type? t) (list (first t) (nth t 1) 'i1) 'i1))]
+    (case h
+      (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg freeze)
+      (norm-type (first (drop-while keyword? (rest b))))
+      (icmp fcmp) (cmp-vec (norm-type (first (drop-while keyword? (rest b)))))
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast)
+      (norm-type (nth (vec (drop-while keyword? (rest b))) 2))
+      alloca (if-let [a (:addrspace o)] (norm-type (list 'ptr a)) 'ptr)
+      load (norm-type (first ps))
+      getelementptr (let [[_ base & idx] ps*
+                          ts (map typed-type (cons base idx))
+                          v (some #(when (vec-type? %) %) ts)]
+                      (if v (list (first v) (nth v 1) (typed-type base)) (typed-type base)))
+      phi (norm-type (first ps*))
+      select (typed-type (nth ps* 1))
+      (call invoke callbr) (let [t (norm-type (first ps))] (if (and (seq? t) (= 'fn (first t))) (norm-type (second t)) t))
+      extractvalue (reduce (fn [t i] (let [t (norm-type t)]
+                                       (cond (named? t) (nth (first (struct-body t)) i)
+                                             (#{'struct 'packed} (first t)) (nth t (inc i))
+                                             :else (nth t 2))))
+                           (typed-type (first ps)) (rest ps))
+      (insertvalue insertelement) (typed-type (first ps))
+      extractelement (nth (typed-type (first ps)) 2)
+      shufflevector (let [v (typed-type (first ps)) m (typed-type (nth ps 2))] (list (first m) (nth m 1) (nth v 2)))
+      va_arg (norm-type (second ps))
+      landingpad (norm-type (first ps))
+      (catchswitch catchpad cleanuppad) 'token
+      cmpxchg (list 'struct (typed-type (nth ps* 1)) 'i1)
+      atomicrmw (typed-type (nth ps* 1))
+      'void)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; diagnostics' texts (LLVM's printing of a value, through repr/llvm's printer)
+
+(defn print-fn [sym] (requiring-resolve (symbol "arbace.repr.llvm.print" (name sym))))
+
+(defn global-diag "`os << GlobalValue`: the global's line." ^String [f] (str ((print-fn 'top-str) f)))
+
+(defn inst-diag
+  "`os << Instruction`: two spaces and the instruction's text."
+  ^String [res body]
+  (str "  " ((print-fn 'inst-str) (if res (list '= res body) body))))
+
+(defn const-diag
+  "`os << Constant`: its type and value (the form the constant was read from, kept as its metadata)."
+  ^String [c]
+  (if-let [[t v] (:src (meta c))] ((print-fn 'typed-str) [t v]) (pr-str c)))
+
+(defn successors
+  "The successors' names of a block's terminator (its last instruction), in LLVM's successor order."
+  [insts]
+  (let [b (:body (last insts))
+        ps (positional b 1)
+        o (opts b 1)
+        k local-key]
+    (case (first b)
+      br (if (= 1 (count ps)) [(k (first ps))] [(k (nth ps 2)) (k (nth ps 3))])
+      switch (into [(k (nth ps 2))] (map #(k (nth % 2)) (nth ps 3)))
+      indirectbr (mapv k (nth ps 2))
+      invoke [(k (:to o)) (k (:unwind o))]
+      callbr (into [(k (:to o))] (map k (:indirect o)))
+      [])))
+
+(defn- walk-blockaddresses
+  "Every (blockaddress F BB) form in `x`."
+  [x acc]
+  (cond (and (seq? x) (= 'blockaddress (first x))) (conj! acc [(global-key (second x)) (local-key (nth x 2))])
+        (or (seq? x) (vector? x)) (reduce (fn [a y] (walk-blockaddresses y a)) acc x)
+        (map? x) (reduce (fn [a y] (walk-blockaddresses y a)) acc (vals x))
+        :else acc))
+
+(defn address-taken?
+  "BasicBlock::hasAddressTaken: a blockaddress of the block anywhere in the module."
+  [fname bname]
+  (let [s (or (:blockaddresses *m*)
+              (persistent! (reduce (fn [a f] (walk-blockaddresses f a)) (transient #{})
+                                   (concat (:globals *m*) (:functions *m*) (:aliases *m*)))))]
+    (contains? s [fname bname])))
+
+(defn alloca-addrspace
+  "The data layout's alloca address space (its A token)."
+  ^long []
+  (or (some #(when-let [m (re-matches #"A([0-9]+)" %)] (Long/parseLong (second m))) (str/split (or (:dl *m*) "") #"-")) 0))

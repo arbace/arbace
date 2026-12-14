@@ -1,0 +1,249 @@
+;; Converted from testng-7.3.0-sources.jar!org/testng/internal/DynamicGraph.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.testng.internal)
+
+(import '(java.util Collection Collections HashMap List Map Map$Entry Set)
+        '(java.util.function Consumer Function)
+        '(org.testng IDynamicGraph IDynamicGraph$Status IExecutionVisualiser)
+        '(org.testng.collections Lists Maps Sets))
+
+(defclass ^:public DynamicGraph
+  :implements [(IDynamicGraph T)]
+  :type-params [T]
+
+  (field ^:private ^:final ^{:tag (Set T)} m_nodesReady (Sets/newLinkedHashSet))
+
+  (field ^:private ^:final ^{:tag (Set T)} m_nodesRunning (Sets/newLinkedHashSet))
+
+  (field ^:private ^:final ^{:tag (Set T)} m_nodesFinished (Sets/newLinkedHashSet))
+
+  (field ^:private ^:final ^{:tag (Edges T)} m_edges (^:diamond Edges.))
+
+  (field ^:private ^{:tag (Set IExecutionVisualiser)} visualisers (Sets/newHashSet))
+
+  (method ^:public addNode ^boolean [this ^T node]
+    (.add m_nodesReady node))
+
+  (method ^:public addEdge ^void [this ^int weight ^T from ^T to]
+    (.addEdge m_edges weight from to false))
+
+  (method ^:public setVisualisers ^void [this ^{:tag (Set IExecutionVisualiser)} listener]
+    (set! visualisers listener))
+
+  (method ^:public addEdges ^void [this ^int weight ^T from ^{:tag (Iterable T)} tos]
+    (for-each [to tos] (.addEdge this weight from to)))
+
+  (method ^:public getFreeNodes ^{:tag (List T)} [this]
+    (let [^{:tag (Set T)} free (Sets/newLinkedHashSet m_nodesReady)]
+      (.removeAll free (.fromNodes m_edges))
+      (when (and (.isEmpty free) (.isEmpty m_nodesRunning))
+        (let [lowestWeight (.getLowestEdgeWeight m_edges m_nodesReady)]
+          (for-each [node m_nodesReady]
+            (when (.hasAllEdgesWithWeight m_edges node lowestWeight) (.add free node)))))
+      (let [^{:tag (List T)} finalResult (Lists/newArrayList)]
+        (for-each [node free]
+          (let [^{:tag (Map T Integer)} edges (.from m_edges node)]
+            (when (or (nil? edges) (Collections/disjoint (.keySet edges) free))
+              (.add finalResult node))))
+        finalResult)))
+
+  (method ^:public getDependenciesFor ^{:tag (List T)} [this ^T node]
+    (let [^{:tag (Map T Integer)} data (.to m_edges node)]
+      (if (nil? data) (Lists/newArrayList) (Lists/newArrayList (.keySet data)))))
+
+  (method ^:public setStatus ^void [this ^{:tag (Collection T)} nodes ^IDynamicGraph$Status status]
+    (for-each [n nodes] (.setStatus this n status)))
+
+  (method ^:public setStatus ^void [this ^T node ^IDynamicGraph$Status status]
+    (switch status
+      RUNNING (do (.remove m_nodesReady node) (.add m_nodesRunning node))
+      FINISHED
+        (do
+          (.remove m_nodesReady node)
+          (.remove m_nodesRunning node)
+          (.add m_nodesFinished node)
+          (let [^{:tag (Map T Integer)} outgoingEdges (.from m_edges node)
+                ^{:tag (Map T Integer)} incomingEdges (.to m_edges node)]
+            (when (and (some? outgoingEdges) (some? incomingEdges))
+              (for-each [^{:tag (Map$Entry T Integer)} out (.entrySet outgoingEdges)]
+                (for-each [^{:tag (Map$Entry T Integer)} in (.entrySet incomingEdges)]
+                  (when-not (identical? (.getKey in) (.getKey out))
+                    (when-not (> (.intValue (cast Integer (.getValue in)))
+                                 (.intValue (cast Integer (.getValue out))))
+                      (let [weight (Math/max (.intValue (cast Integer (.getValue in)))
+                                             (.intValue (cast Integer (.getValue out))))]
+                        (.addEdge m_edges weight (.getKey in) (.getKey out) true)))))))
+            (.removeNode m_edges node)))
+      READY (do (.add m_nodesReady node) (.remove m_nodesRunning node))
+      (throw (IllegalArgumentException. (java-str "Unsupported status: " status))))
+    (.forEach (.-visualisers this)
+              (lambda Consumer ^void [^IExecutionVisualiser visualiser]
+                (.consumeDotDefinition visualiser (.toDot this)))))
+
+  (method ^:public getNodeCount ^int [this]
+    (unchecked-add-int (unchecked-add-int (.size m_nodesReady) (.size m_nodesRunning))
+                       (.size m_nodesFinished)))
+
+  (method ^:public getNodeCountWithStatus ^int [this ^IDynamicGraph$Status status]
+    (.size (.getNodesWithStatus this status)))
+
+  (method ^:public getNodesWithStatus ^{:tag (Set T)} [this ^IDynamicGraph$Status status]
+    (switch status
+      READY m_nodesReady
+      RUNNING m_nodesRunning
+      FINISHED m_nodesFinished
+      (throw (IllegalArgumentException.))))
+
+  (method ^:public toString ^String [this]
+    (java-str "[DynamicGraph \n  Ready:"
+              m_nodesReady
+              "\n  Running:"
+              m_nodesRunning
+              "\n  Finished:"
+              m_nodesFinished
+              "\n  Edges:\n"
+              m_edges
+              "]"))
+
+  (method ^:private ^:static dotShortName :type-params [T] ^String [^T t]
+    (let [s (.toString t) n2 (.indexOf s \()] (.replaceAll (.substring s 0 n2) "\\Q.\\E" "_")))
+
+  (method ^:public toDot ^String [this]
+    (let [FREE "[style=filled color=yellow]"
+          RUNNING "[style=filled color=green]"
+          FINISHED "[style=filled color=grey]"
+          result (StringBuilder. "digraph g {\n")
+          ^{:tag (List T)} freeNodes (.getFreeNodes this)
+          ^:mutable ^String color nil]
+      (for-each [n m_nodesReady]
+        (set! color (if (.contains freeNodes n) FREE ""))
+        (.append (.append (.append (.append result "  ") (DynamicGraph/dotShortName n)) color) "\n"))
+      (for-each [n m_nodesRunning]
+        (set! color (if (.contains freeNodes n) FREE RUNNING))
+        (.append (.append (.append (.append result "  ") (DynamicGraph/dotShortName n)) color) "\n"))
+      (for-each [n m_nodesFinished]
+        (.append (.append (.append (.append result "  ") (DynamicGraph/dotShortName n)) FINISHED)
+                 "\n"))
+      (.appendDotEdges m_edges result m_nodesFinished)
+      (.append result "}\n")
+      (.toString result)))
+
+  (method getEdges ^{:tag (Map T (Map T Integer))} [this]
+    (.getEdges m_edges))
+
+  (defclass ^:private ^:static Edges
+    :type-params [T]
+
+    (field ^:private ^:final ^{:tag (Map T (Map T Integer))} m_incomingEdges (^:diamond HashMap.))
+
+    (field ^:private ^:final ^{:tag (Map T (Map T Integer))} m_outgoingEdges (^:diamond HashMap.))
+
+    (method ^:public addEdge ^void [this ^int weight ^T from ^T to ^boolean ignoreCycles]
+      (when-not (.equals from to)
+        (let [reversedEdgeWeight (.findReversedEdge this from to)]
+          (when (and (some? reversedEdgeWeight) (== reversedEdgeWeight weight))
+            (if (not ignoreCycles)
+                (throw (IllegalStateException. (java-str "Circular dependency: " from " <-> " to)))
+                (return)))
+          (Edges/addEdgeToMap m_incomingEdges to from weight)
+          (Edges/addEdgeToMap m_outgoingEdges from to weight))))
+
+    (method fromNodes ^{:tag (Set T)} [this] (.keySet m_outgoingEdges))
+
+    (method from ^{:tag (Map T Integer)} [this ^T node]
+      (let [^{:tag (Map T Integer)} edges (cast Map (.get m_outgoingEdges node))]
+        (when (some? edges) (Collections/unmodifiableMap edges))))
+
+    (method to ^{:tag (Map T Integer)} [this ^T node]
+      (let [^{:tag (Map T Integer)} edges (cast Map (.get m_incomingEdges node))]
+        (when (some? edges) (Collections/unmodifiableMap edges))))
+
+    (method ^:private findReversedEdge ^Integer [this ^T from ^T to]
+      (let [^{:tag (Map T Integer)} edges (cast Map (.get m_outgoingEdges to))]
+        (when (some? edges) (cast Integer (.get edges from)))))
+
+    (method removeNode ^void [this ^T node]
+      (let [^{:tag (Map T Integer)} outgoingEdges (cast Map (.remove m_outgoingEdges node))]
+        (when (some? outgoingEdges)
+          (Edges/removeEdgesFromMap m_incomingEdges (.keySet outgoingEdges) node))
+        (let [^{:tag (Map T Integer)} incomingEdges (cast Map (.remove m_incomingEdges node))]
+          (when (some? incomingEdges)
+            (Edges/removeEdgesFromMap m_outgoingEdges (.keySet incomingEdges) node)))))
+
+    (method getLowestEdgeWeight ^int [this ^{:tag (Set T)} nodes]
+      (if (.isEmpty nodes)
+          0
+          (let [^{:tag (Set T)} intersection (Sets/newHashSet nodes)]
+            (.retainAll intersection (.keySet m_outgoingEdges))
+            (if (.isEmpty intersection)
+                0
+                (let [^:mutable lowestWeight Integer/MAX_VALUE]
+                  (for-each [node intersection]
+                    (let [^{:tag (Map T Integer)} weightMap (cast Map (.get m_outgoingEdges node))]
+                      (set! lowestWeight
+                            (Math/min lowestWeight
+                                      (.intValue
+                                        (cast Integer (Collections/min (.values weightMap))))))))
+                  lowestWeight)))))
+
+    (method hasAllEdgesWithWeight ^boolean [this ^T node ^int level]
+      (let [^{:tag (Map T Integer)} weights (cast Map (.get m_outgoingEdges node))]
+        (if (nil? weights)
+            true
+            (do
+              (for-each [^int weight (.values weights)] (when-not (== weight level) (return false)))
+              true))))
+
+    (method ^:private ^:static removeEdgesFromMap :type-params [T] ^void [^{:tag (Map T (Map T Integer))} map
+                                                                          ^{:tag (Collection T)} nodes
+                                                                          ^T node]
+      (for-each [k nodes]
+        (let [^{:tag (Map T Integer)} edges (cast Map (.get map k))]
+          (when (nil? edges) (throw (IllegalStateException. "Edge not found in map.")))
+          (.remove edges node)
+          (when (.isEmpty edges) (.remove map k)))))
+
+    (method ^:private ^:static addEdgeToMap :type-params [T] ^void [^{:tag (Map T (Map T Integer))} map
+                                                                    ^T n1 ^T n2 ^int weight]
+      (let [^{:tag (Map T Integer)} edges (cast Map
+                                                (.computeIfAbsent
+                                                  map
+                                                  n1
+                                                  (lambda Function ^Map [k] (^:diamond HashMap.))))
+            existingWeight (cast Integer (.get edges n2))]
+        (.put edges
+              n2
+              (Math/max weight
+                        (if (some? existingWeight) (.intValue existingWeight) Integer/MIN_VALUE)))))
+
+    (method getEdges ^{:tag (Map T (Map T Integer))} [this]
+      (let [^{:tag (Map T (Map T Integer))} edges (Maps/newHashMap)]
+        (for-each [^{:tag (Map$Entry T (Map T Integer))} es (.entrySet m_outgoingEdges)]
+          (.put edges (.getKey es) (Collections/unmodifiableMap (cast Map (.getValue es)))))
+        (Collections/unmodifiableMap edges)))
+
+    (method ^:public toString ^String [this]
+      (let [sb (StringBuilder.)]
+        (for-each [^{:tag (Map$Entry T (Map T Integer))} es (.entrySet m_outgoingEdges)]
+          (.append (.append (.append sb "     ") (.getKey es)) "\n")
+          (for-each [^{:tag (Map$Entry T Integer)} to (.entrySet (cast Map (.getValue es)))]
+            (.append (.append (.append (.append (.append sb "        (") (.getValue to)) ") ")
+                              (.getKey to))
+                     "\n")))
+        (.toString sb)))
+
+    (method appendDotEdges ^void [this ^StringBuilder sb ^{:tag (Set T)} finished]
+      (for-each [^{:tag (Map$Entry T (Map T Integer))} es (.entrySet m_outgoingEdges)]
+        (let [^T from (.getKey es)]
+          (for-each [to (.keySet (cast Map (.getValue es)))]
+            (let [^String dotted (if (.contains finished from) "style=dotted" "")]
+              (.append (.append (.append (.append
+                                           (.append
+                                             (.append
+                                               (.append sb "  ")
+                                               (DynamicGraph/dotShortName from))
+                                             " -> ")
+                                           (DynamicGraph/dotShortName to))
+                                         " [dir=back ")
+                                dotted)
+                       "]\n"))))))))

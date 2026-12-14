@@ -1,0 +1,132 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/main/decompiler/SingleFileSaver.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.main.decompiler)
+
+(import '(decompiler.main DecompilerContext)
+        '(decompiler.main.extern IAlliinLogger$Severity IResultSaver)
+        '(decompiler.util InterpreterUtil ZipFileCache)
+        '(java.io File FileInputStream FileOutputStream IOException)
+        '(java.nio.charset StandardCharsets)
+        '(java.util HashSet Set)
+        '(java.util.jar JarOutputStream Manifest)
+        '(java.util.zip ZipEntry ZipOutputStream))
+
+(defclass ^:public SingleFileSaver
+  :implements [IResultSaver AutoCloseable]
+
+  (field ^:public ^:static ^:final ^String MANIFEST "META-INF/MANIFEST.MF")
+
+  (field ^:private ^:final ^File target)
+
+  (field ^:private ^ZipOutputStream output)
+
+  (field ^:private ^boolean isJar)
+
+  (field ^:private ^{:tag (Set String)} entries (^:diamond HashSet.))
+
+  (field ^:private ^:final ^ZipFileCache openZips (ZipFileCache.))
+
+  (constructor ^:public [this ^File target]
+    (set! (.-target this) target)
+    (when (.isDirectory target)
+      (throw (IllegalStateException.
+               (java-str "Trying to save "
+                         (.getAbsolutePath target)
+                         " as a file but there's a directory there already!")))))
+
+  (method ^:public saveFolder ^void [this ^String path])
+
+  (method ^:public copyFile ^void [this ^String source ^String path ^String entryName]
+    (when (.checkEntry this entryName)
+      (try
+        (.putNextEntry (.-output this) (ZipEntry. entryName))
+        (InterpreterUtil/copyStream (FileInputStream. source) (.-output this))
+        (catch IOException ex
+          (let [message (java-str "Cannot write entry " entryName " to " (.-target this))]
+            (.writeMessage (DecompilerContext/getLogger) message ex))))))
+
+  (method ^:public saveClassFile ^void [this ^String path ^String qualifiedName ^String entryName
+                                        ^String content ^int/1 mapping]
+    (when (.checkEntry this entryName)
+      (try
+        (.putNextEntry (.-output this) (ZipEntry. entryName))
+        (when (some? content) (.write (.-output this) (.getBytes content StandardCharsets/UTF_8)))
+        (catch IOException ex
+          (let [message (java-str "Cannot write entry " entryName " to " (.-target this))]
+            (.writeMessage (DecompilerContext/getLogger) message ex))))))
+
+  (method ^:public createArchive ^void [this ^String path ^String archiveName ^Manifest manifest]
+    (when (some? (.-output this))
+      (throw (UnsupportedOperationException.
+               "Attempted to write multiple archives at the same time")))
+    (try
+      (let [stream (FileOutputStream. (.-target this))]
+        (set! (.-isJar this) (some? manifest))
+        (set! (.-output this)
+              (if (.-isJar this)
+                  ^ZipOutputStream (JarOutputStream. stream manifest)
+                  (ZipOutputStream. stream))))
+      (catch IOException e
+        (.writeMessage (DecompilerContext/getLogger)
+                       (java-str "Cannot create archive " (.-target this))
+                       e))))
+
+  (method ^:public saveDirEntry ^void [this ^String path ^String archiveName ^String entryName])
+
+  (method ^:public copyEntry ^void [this ^String source ^String path ^String archiveName
+                                    ^String entryName]
+    (when (.checkEntry this entryName)
+      (try
+        (let [srcArchive (.get (.-openZips this) source)
+              entry (.getEntry srcArchive entryName)]
+          (when (some? entry)
+            (when-not (and (.-isJar this) (.equals "META-INF/MANIFEST.MF" entryName))
+              (with-resources [^:final in (.getInputStream srcArchive entry)]
+                (.putNextEntry (.-output this) (ZipEntry. entryName))
+                (InterpreterUtil/copyStream in (.-output this))))))
+        (catch IOException ex
+          (let [message (java-str "Cannot copy entry "
+                                  entryName
+                                  " from "
+                                  source
+                                  " to "
+                                  (.-target this))]
+            (.writeMessage (DecompilerContext/getLogger) message ex))))))
+
+  (method ^:public saveClassEntry ^void [this ^String path ^String archiveName ^String qualifiedName
+                                         ^String entryName ^String content]
+    (.saveClassEntry this path archiveName qualifiedName entryName content nil))
+
+  (method ^:public saveClassEntry ^void [this ^String path ^String archiveName ^String qualifiedName
+                                         ^String entryName ^String content ^int/1 mapping]
+    (when (.checkEntry this entryName)
+      (try
+        (let [entry (ZipEntry. entryName)]
+          (when (and (some? mapping) (DecompilerContext/getOption "dump-code-lines"))
+            (.setExtra entry (.getCodeLineData this mapping)))
+          (.putNextEntry (.-output this) entry)
+          (when (some? content) (.write (.-output this) (.getBytes content StandardCharsets/UTF_8))))
+        (catch IOException ex
+          (let [message (java-str "Cannot write entry " entryName " to " (.-target this))]
+            (.writeMessage (DecompilerContext/getLogger) message ex))))))
+
+  (method ^:public closeArchive ^void [this ^String path ^String archiveName]
+    (try
+      (when (some? (.-output this))
+        (.close (.-output this))
+        (.clear (.-entries this))
+        (set! (.-output this) nil))
+      (catch IOException ex
+        (.writeMessage (DecompilerContext/getLogger)
+                       (java-str "Cannot close " (.-target this))
+                       IAlliinLogger$Severity/WARN))))
+
+  (method ^:private checkEntry ^boolean [this ^String entryName]
+    (let [added (.add (.-entries this) entryName)]
+      (when-not added
+        (let [message (java-str "Zip entry " entryName " already exists in " (.-target this))]
+          (.writeMessage (DecompilerContext/getLogger) message IAlliinLogger$Severity/WARN)))
+      added))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (.close (.-openZips this))))

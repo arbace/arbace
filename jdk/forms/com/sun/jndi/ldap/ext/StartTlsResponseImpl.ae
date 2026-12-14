@@ -1,0 +1,165 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/ext/StartTlsResponseImpl.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap.ext)
+
+(import '(com.sun.jndi.ldap Connection)
+        '(java.io IOException InputStream OutputStream)
+        '(java.security Principal)
+        '(java.security.cert Certificate CertificateException X509Certificate)
+        '(javax.naming.ldap StartTlsResponse)
+        '(javax.net.ssl HostnameVerifier
+                        SSLPeerUnverifiedException
+                        SSLSession
+                        SSLSocket
+                        SSLSocketFactory)
+        '(sun.security.util HostnameChecker))
+
+(defclass ^:public ^:final StartTlsResponseImpl
+  :extends StartTlsResponse
+
+  (field ^:private ^:static ^:final ^boolean debug false)
+
+  (field ^:private ^:static ^:final ^int DNSNAME_TYPE 2)
+
+  (field ^:private ^:transient ^String hostname nil)
+
+  (field ^:private ^:transient ^Connection ldapConnection nil)
+
+  (field ^:private ^:transient ^InputStream originalInputStream nil)
+
+  (field ^:private ^:transient ^OutputStream originalOutputStream nil)
+
+  (field ^:private ^:transient ^SSLSocket sslSocket nil)
+
+  (field ^:private ^:transient ^SSLSocketFactory defaultFactory nil)
+
+  (field ^:private ^:transient ^SSLSocketFactory currentFactory nil)
+
+  (field ^:private ^:transient ^String/1 suites nil)
+
+  (field ^:private ^:transient ^HostnameVerifier verifier nil)
+
+  (field ^:private ^:transient ^boolean isClosed true)
+
+  (field ^:private ^:static ^:final ^long serialVersionUID -1126624615143411328)
+
+  (constructor ^:public [this])
+
+  (method ^:public setEnabledCipherSuites ^void [this ^String/1 suites]
+    (set! (.-suites this) (when (some? suites) (.clone suites))))
+
+  (method ^:public setHostnameVerifier ^void [this ^HostnameVerifier verifier]
+    (set! (.-verifier this) verifier))
+
+  (method ^:public negotiate :throws [IOException] ^SSLSession [this]
+    (.negotiate this nil))
+
+  (method ^:public negotiate :throws [IOException] ^SSLSession [this
+                                                                ^:mutable ^SSLSocketFactory factory]
+    (when (and isClosed (some? sslSocket)) (throw (IOException. "TLS connection is closed.")))
+    (when (nil? factory) (set! factory (.getDefaultFactory this)))
+    (when debug (.println System/out "StartTLS: About to start handshake"))
+    (let [sslSession (.getSession (.startHandshake this factory))]
+      (when debug (.println System/out "StartTLS: Completed handshake"))
+      (let [^:mutable ^SSLPeerUnverifiedException verifExcep nil]
+        (try
+          (when (.verify this hostname sslSession) (set! isClosed false) (return sslSession))
+          (catch SSLPeerUnverifiedException e (set! verifExcep e)))
+        (if (and (some? verifier) (.verify verifier hostname sslSession))
+            (do (set! isClosed false) sslSession)
+            (do
+              (.close this)
+              (.invalidate sslSession)
+              (when (nil? verifExcep)
+                (set! verifExcep
+                      (SSLPeerUnverifiedException.
+                        (java-str "hostname of the server '"
+                                  hostname
+                                  "' does not match the hostname in the server's certificate."))))
+              (throw verifExcep))))))
+
+  (method ^:public close :throws [IOException] ^void [this]
+    (when-not isClosed
+      (when debug (.println System/out "StartTLS: replacing SSL streams with originals"))
+      (.replaceStreams ldapConnection originalInputStream originalOutputStream false)
+      (when debug (.println System/out "StartTLS: closing SSL Socket"))
+      (.close sslSocket)
+      (set! isClosed true)))
+
+  (method ^:public setConnection ^void [this ^Connection ldapConnection ^String hostname]
+    (set! (.-ldapConnection this) ldapConnection)
+    (set! (.-hostname this)
+          (if (or (nil? hostname) (.isEmpty hostname)) (.-host ldapConnection) hostname))
+    (set! originalInputStream (.-inStream ldapConnection))
+    (set! originalOutputStream (.-outStream ldapConnection)))
+
+  (method ^:private getDefaultFactory :throws [IOException] ^SSLSocketFactory [this]
+    (if (some? defaultFactory)
+        defaultFactory
+        (set! defaultFactory (cast SSLSocketFactory (SSLSocketFactory/getDefault)))))
+
+  (method ^:private startHandshake :throws [IOException] ^SSLSocket [this ^SSLSocketFactory factory]
+    (when (nil? ldapConnection)
+      (throw (IllegalStateException.
+               "LDAP connection has not been set. TLS requires an existing LDAP connection.")))
+    (when-not (identical? factory currentFactory)
+      (set! sslSocket
+            (cast SSLSocket
+                  (.createSocket factory
+                                 (.-sock ldapConnection)
+                                 (.-host ldapConnection)
+                                 (.-port ldapConnection)
+                                 false)))
+      (set! currentFactory factory)
+      (when debug (.println System/out (java-str "StartTLS: Created socket : " sslSocket))))
+    (when (some? suites)
+      (.setEnabledCipherSuites sslSocket suites)
+      (when debug (.println System/out "StartTLS: Enabled cipher suites")))
+    (try
+      (when debug (.println System/out "StartTLS: Calling sslSocket.startHandshake"))
+      (.setHandshakeCompletedListener ldapConnection sslSocket)
+      (.startHandshake sslSocket)
+      (when debug (.println System/out "StartTLS: + Finished sslSocket.startHandshake"))
+      (.replaceStreams ldapConnection (.getInputStream sslSocket) (.getOutputStream sslSocket) true)
+      (when debug (.println System/out "StartTLS: Replaced IO Streams"))
+      (catch IOException e
+        (when debug
+          (.println System/out "StartTLS: Got IO error during handshake")
+          (.printStackTrace e))
+        (.close sslSocket)
+        (set! isClosed true)
+        (throw e)))
+    sslSocket)
+
+  (method ^:private verify :throws [SSLPeerUnverifiedException] ^boolean [this
+                                                                          ^:mutable ^String hostname
+                                                                          ^SSLSession session]
+    (let [^:mutable ^Certificate/1 certs nil]
+      (when (and (and (some? hostname) (.startsWith hostname "[")) (.endsWith hostname "]"))
+        (set! hostname (.substring hostname 1 (unchecked-subtract-int (.length hostname) 1))))
+      (try
+        (let [checker (HostnameChecker/getInstance HostnameChecker/TYPE_LDAP)]
+          (set! certs (.getPeerCertificates session))
+          (let [^:mutable ^X509Certificate peerCert nil]
+            (if (instance? X509Certificate (aget certs 0))
+                (set! peerCert (cast X509Certificate (aget certs 0)))
+                (throw (SSLPeerUnverifiedException.
+                         "Received a non X509Certificate from the server")))
+            (.match checker hostname peerCert)
+            true))
+        (catch SSLPeerUnverifiedException e
+          (let [cipher (.getCipherSuite session)]
+            (if (and (some? cipher) (.contains cipher "_anon_")) true (throw e))))
+        (catch CertificateException e
+          (throw (SSLPeerUnverifiedException.
+                   (java-str "hostname of the server '"
+                             hostname
+                             "' does not match the hostname in the server's certificate.")
+                   e))))))
+
+  (method ^:private ^:static getPeerPrincipal :throws [SSLPeerUnverifiedException] ^Principal [^SSLSession session]
+    (let [^:mutable ^Principal principal nil]
+      (try
+        (set! principal (.getPeerPrincipal session))
+        (catch AbstractMethodError e (set! principal nil)))
+      principal)))

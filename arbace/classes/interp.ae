@@ -1,0 +1,1895 @@
+(ns arbace.classes.interp
+  "The Go build's Java forms (doc/go/CLASSFORMS-REPL.md): the classes of Java forms made at run
+  time, their code interpreted. arbace.classes.analyze analyzes the Java forms as for the JVM
+  (declarations, members, what javac derives, code into typed nodes); in place of
+  arbace.classes.emit, this namespace builds, from the analyzed nodes, the nodes of the
+  interpreter (arbace.lang.Compiler$CF, Java forms translated into the program), one tree per
+  method on its first call, and makes the classes through the host (Compiler$CF$Rt/HOST: on Go
+  classes made at run time, Dyn, J2G-SPEC §5.12).
+
+  It is a namespace of the Go build (arbace/lang/go/ns/), and loads on the JVM too, where the
+  interpreter is tested against the compiled classes (test/classforms/)."
+  (:require [arbace.string :as str]
+            [arbace.classes.types :as t]
+            [arbace.classes.env :as env]
+            [arbace.classes.parse :as p]
+            [arbace.classes.analyze :as a]
+            [arbace.classes.suid :as suid]
+            [arbace.classes.annot :as annot])
+  (:import (arbace.lang Compiler$CF$Rt Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node
+                        Compiler$CF$Const Compiler$CF$Local Compiler$CF$SetLocal
+                        Compiler$CF$SelfField Compiler$CF$OuterPath Compiler$CF$ArithJ
+                        Compiler$CF$ArithD Compiler$CF$Conv Compiler$CF$Boxing Compiler$CF$Unbox
+                        Compiler$CF$Cmp Compiler$CF$Test Compiler$CF$IsInst Compiler$CF$CheckCast
+                        Compiler$CF$NullChecked Compiler$CF$Do Compiler$CF$Let Compiler$CF$Labeled
+                        Compiler$CF$Jump Compiler$CF$Recur Compiler$CF$If Compiler$CF$AndOr
+                        Compiler$CF$Throw Compiler$CF$Try Compiler$CF$Monitor Compiler$CF$CallI
+                        Compiler$CF$CallV Compiler$CF$CallR Compiler$CF$ObjectCall
+                        Compiler$CF$VarDeref Compiler$CF$VarInvoke Compiler$CF$FiAdapter
+                        Compiler$CF$NewI Compiler$CF$CtorCall Compiler$CF$NewR Compiler$CF$GetField
+                        Compiler$CF$SetField Compiler$CF$GetStatic Compiler$CF$SetStatic
+                        Compiler$CF$FieldR Compiler$CF$VolField Compiler$CF$NewArray Compiler$CF$ArrayInit
+                        Compiler$CF$Aget Compiler$CF$Aset Compiler$CF$Alength Compiler$CF$ArrayClone
+                        Compiler$CF$JavaStr Compiler$CF$ForEach Compiler$CF$Pat Compiler$CF$Switch
+                        Compiler$CF$IfInstance Compiler$CF$MakeLambda Compiler$CF$RecordOp
+                        Compiler$CF$SuperCtor Compiler$CF$SuperCall)
+           (java.lang.reflect Method Constructor Field Modifier)))
+
+;; ---------------------------------------------------------------------------------------------
+;; the classes made so far
+
+(defonce ^{:doc "internal name -> the Klass of the interpreted class of that name defined last."}
+  registry (atom {}))
+
+(def ^:dynamic *klasses*
+  "internal name -> Klass of the classes of the compilation being built."
+  nil)
+
+(def ^:dynamic *eager*
+  "True while define! builds the compilation's bodies, before any of its methods is called: a
+  sibling class (below) is then pending even when a class of its name exists."
+  false)
+
+(defn sibling?
+  "Is n a class of the enclosing top-level do entered as a declaration (SPEC §9.2): declared in
+  the compilation being built, compiled and defined by a later form of the do?"
+  [n]
+  (and (string? n) (not (contains? *klasses* n)) (boolean (:declared-only (a/decl n)))))
+
+(defn pending!
+  "Throws the signal that a body refers to sibling class n, not defined yet (define! leaves that
+  body to be built on its first call, when the do's later forms have defined n; at that call, an
+  error)."
+  [n]
+  (throw (ex-info (str "Class " (str/replace n "/" ".") " (a Java form of the enclosing do) is not defined yet")
+                  {:arbace/compile-error true ::pending n})))
+
+(defn pending? [e] (and (instance? arbace.lang.ExceptionInfo e) (contains? (ex-data e) ::pending)))
+
+(defn klass
+  "The Klass of internal name n when n is an interpreted class (of this compilation, or defined
+  earlier and still the class of that name), else nil. A sibling while define! builds the
+  bodies (*eager*): pending, the class of that name defined later by the do."
+  ^arbace.lang.Compiler$CF$Klass [n]
+  ;; instance? and .deref, not string? and deref: the class-file loader asks this of every world class it resolves
+  ;; (Bytecode.klassOf), so it must not call a var of arbace.core a class file may rebind (the frozen jar's arbace.core
+  ;; loaded by jvmi: its interpreted string? asked klass, which called string?, a StackOverflowError); get, and, when-let
+  ;; are inline or macros
+  (when (instance? String n)
+    (or (get *klasses* n)
+        (when (and *eager* (sibling? n)) (pending! n))
+        (when-let [^arbace.lang.Compiler$CF$Klass k (get (.deref ^arbace.lang.IDeref registry) n)]
+          ;; on Go the name may have been taken by a class made since (deftype); on the JVM's
+          ;; test host there are no Class objects
+          (if (or (nil? (.-cls k)) (identical? (.-cls k) (env/load-class n))) k nil)))))
+
+(defn- fail [msg & [data]] (throw (ex-info msg (merge {:arbace/compile-error true} data))))
+
+;; ---------------------------------------------------------------------------------------------
+;; types
+
+(defn tc
+  "The type char of a node or binding type: the descriptor's first char for primitives and V,
+  L for references, N for null, X for none."
+  [ty]
+  (cond (= ty :null) \N
+        (or (= ty :none) (nil? ty)) \X
+        (keyword? ty) \L
+        :else (let [c (.charAt ^String ty 0)] (if (or (= c \L) (= c \[)) \L c))))
+
+(defn kind [ty] (arbace.lang.Compiler$CF$Rt/kind (char (tc ty))))
+
+(def ^:private prim-classes
+  {"I" Integer/TYPE "J" Long/TYPE "S" Short/TYPE "B" Byte/TYPE "C" Character/TYPE
+   "Z" Boolean/TYPE "F" Float/TYPE "D" Double/TYPE "V" Void/TYPE})
+
+(defn desc->class
+  "The Class of a descriptor: a primitive's, an interpreted class's (nil on the JVM's test host,
+  where it is Object), an array's, or a loaded class."
+  ^Class [d]
+  (cond
+    (prim-classes d) (prim-classes d)
+    (= d :null) Object
+    (t/array? d) (let [e (loop [e d] (if (t/array? e) (recur (t/elem-type e)) e))
+                       ek (when (t/class-desc? e) (klass (t/desc->internal e)))]
+                   (if (and ek (nil? (.-cls ek)))
+                     (Class/forName (str (apply str (repeat (t/array-dims d) "[")) "Ljava.lang.Object;"))
+                     (arbace.lang.RT/classForNameNonLoading (t/desc->class-name d))))
+    :else (let [n (t/desc->internal d)]
+            (if-let [k (klass n)]
+              (or (.-cls k) Object)
+              (or (env/load-class n)
+                  (when (sibling? n) (pending! n))
+                  (fail (str "Class not found: " (str/replace n "/" "."))))))))
+
+(defn internal->class ^Class [n] (desc->class (t/internal->desc n)))
+
+;; ---------------------------------------------------------------------------------------------
+;; building context: one per method body
+;;
+;; ctx: {:class internal-name :klass Klass :slots atom{binding-id [kind index]} :nr atom :np atom
+;;       :mr atom :mp atom (the frame's sizes: the most slots in use at once) :pats atom (pattern bindings made)
+;;       :targets {target-id {:brk code :rec code :slots [...] :kinds [...] :type t}}
+;;       :ret desc :self slot (the receiver's, -1 for static code) :ctor-site fn}
+
+(defn new-ctx [cls ret]
+  {:class cls :klass (klass cls) :slots (atom {}) :nr (atom 0) :np (atom 0) :mr (atom 0) :mp (atom 0) :pats (atom 0)
+   :targets {}
+   :ret ret :self -1})
+
+(defn slot!
+  "A new slot for a value of type ty (in the long slots for J and D kinds): the next free one (a let's slots are
+  free again after its body, release!), the frame's size the most in use at once."
+  [ctx ty]
+  (case (kind ty)
+    (\J \D) (let [i @(:np ctx)] (swap! (:np ctx) inc) (swap! (:mp ctx) max (inc i)) i)
+    (let [i @(:nr ctx)] (swap! (:nr ctx) inc) (swap! (:mr ctx) max (inc i)) i)))
+
+(defn- release!
+  "After a let's body (n-java-serial, 2026-11-17): its slots and those of everything in it are free again, as javac
+  reuses a block's local variable slots after it, so that a frame does not keep a dead local's object reachable
+  (jdk/java/io/Serializable/clearHandleTable: the loop's last String held by its slot after the loop, its
+  WeakReference never cleared). Not when a pattern binding was made inside it: its scope may flow out of the let
+  (a while's or a for's condition, JLS 6.3.2), so its slot stays taken."
+  [ctx [r p pats]]
+  (when (== pats @(:pats ctx))
+    (reset! (:nr ctx) r)
+    (reset! (:np ctx) p)))
+
+(defn bind!
+  "A slot for binding b (by its id)."
+  [ctx b]
+  (let [ty (:type b)
+        i (slot! ctx ty)]
+    (swap! (:slots ctx) assoc (:id b) [(kind ty) i])
+    i))
+
+(declare node coerce)
+
+(defn ^arbace.lang.Compiler$CF$Node konst [ty v] (arbace.lang.Compiler$CF$Const. (char (tc ty)) v))
+
+(defn nodes ^"[Larbace.lang.Compiler$CF$Node;" [xs]
+  (into-array arbace.lang.Compiler$CF$Node xs))
+
+(defn- target-code [id rec?] (+ (* 2 id) (if rec? 1 0)))
+
+;; field layouts
+
+(defn instance-fields
+  "The instance fields of interpreted class n in order: [{:name :desc :flags :owner}], its
+  superclasses' first; then the hidden ones (this$0, val$x)."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (:fields (.-info k)))
+
+(defn field-index
+  "The index of field `fname` of interpreted class k (or of an interpreted superclass), or nil."
+  [^arbace.lang.Compiler$CF$Klass k fname]
+  (loop [k k]
+    (when k
+      (if-let [i (get (:field-index (.-info k)) fname)]
+        i
+        (recur (.-sup k))))))
+
+(defn static-index [^arbace.lang.Compiler$CF$Klass k fname]
+  (get (:static-index (.-info k)) fname))
+
+(defn- find-static
+  "[Klass index] of static field fname as seen from interpreted class k (its own, its
+  superclasses', its interfaces'), or nil."
+  [^arbace.lang.Compiler$CF$Klass k fname]
+  (when k
+    (if-let [i (static-index k fname)]
+      [k i]
+      (or (some #(find-static % fname) (seq (.-ifaces k)))
+          (find-static (.-sup k) fname)))))
+
+;; reflection on classes that are not interpreted
+
+(defn- params-of [desc] (into-array Class (map desc->class (first (t/parse-method-desc desc)))))
+
+(defn find-method
+  "The java.lang.reflect.Method named mname with descriptor desc of class c or its supertypes,
+  accessible, or nil."
+  ^Method [^Class c mname desc]
+  (let [ps (params-of desc)]
+    (or (try (.getMethod c mname ps) (catch Exception _ nil))
+        (loop [c c]
+          (when c
+            (or (try (doto (.getDeclaredMethod c mname ps) (.setAccessible true))
+                     (catch Exception _ nil))
+                (some #(find-method % mname desc) (.getInterfaces c))
+                (recur (.getSuperclass c))))))))
+
+(defn real-method
+  "The reflective method for a call of owner's method mname desc: owner's own, or for an
+  interpreted owner the one its nearest non-interpreted supertype has (Object's toString)."
+  ^Method [owner mname desc]
+  (if-let [k (klass owner)]
+    (or (when-let [sc (.-superClass k)] (find-method sc mname desc))
+        (some #(find-method % mname desc) (seq (.-interfaces k)))
+        (when (.-sup k) (real-method (.-iname (.-sup k)) mname desc))
+        (some #(real-method (.-iname ^arbace.lang.Compiler$CF$Klass %) mname desc) (seq (.-ifaces k)))
+        (find-method Object mname desc))
+    (if-let [c (env/load-class owner)]
+      (or (find-method c mname desc)
+          ;; an interface's members include Object's public methods (JLS 9.2), which its Class
+          ;; does not list: Map's toString, Collection's getClass
+          (when (.isInterface c) (find-method Object mname desc)))
+      (when (sibling? owner) (pending! owner)))))
+
+(defn find-field ^Field [^Class c fname]
+  (loop [c c]
+    (when c
+      (or (try (doto (.getDeclaredField c fname) (.setAccessible true)) (catch Exception _ nil))
+          (some #(find-field % fname) (.getInterfaces c))
+          (recur (.getSuperclass c))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; locals
+
+(declare this0-index)
+
+(defn local-node
+  "The node reading binding b in ctx: its slot, the receiver, or a captured value (a field of
+  the receiver: local and anonymous classes' val$x)."
+  [ctx b]
+  (let [ty (:type b)]
+    (if-let [[_ i] (get @(:slots ctx) (:id b))]
+      (arbace.lang.Compiler$CF$Local. (char (tc ty)) (int i))
+      (if (or (:receiver b) (:slot0 b))
+        (if (neg? (:self ctx))
+          (fail (str "No receiver here: " (:sym b)))
+          (arbace.lang.Compiler$CF$Local. \L (int (:self ctx))))
+        (let [k (:klass ctx)
+              i (when k (get (:capture-index (.-info k)) (:id b)))]
+          (cond
+            (and i (>= (:self ctx) 0))
+            (arbace.lang.Compiler$CF$SelfField. (char (tc ty)) (int (:self ctx)) (int i))
+            ;; a constructor's outer instance parameter (a capture of it by a lambda or a
+            ;; prologue's class, analyze/outer-this-node): the receiver's this$0, which the
+            ;; interpreter sets before the constructor runs
+            (and (:outer-param b) k (>= (:self ctx) 0) (get (:field-index (.-info k)) "this$0")
+                 ;; (of this class's constructor: another's, captured by an enclosing local or
+                 ;; anonymous class, is read through the enclosing instances below, JCS113)
+                 (let [fc (some-> (:frame b) :class)] (or (nil? fc) (= fc (.-iname k)))))
+            (arbace.lang.Compiler$CF$SelfField. (char (tc ty)) (int (:self ctx)) (int (get (:field-index (.-info k)) "this$0")))
+            :else
+            ;; a member class of a local class (or of its subclass) reads the local class's
+            ;; captured value through its enclosing instances (javac's this$0.val$x)
+            (or (when (and k (>= (:self ctx) 0))
+                  (loop [c (.-iname k) path []]
+                    (let [d (a/decl c)
+                          o (:outer d)
+                          ok (some-> o klass)]
+                      (when (and ok (get (:field-index (.-info (klass c))) "this$0"))
+                        (if-let [j (get (:capture-index (.-info ok)) (:id b))]
+                          (arbace.lang.Compiler$CF$GetField.
+                            (char (tc ty))
+                            (arbace.lang.Compiler$CF$OuterPath. (arbace.lang.Compiler$CF$Local. \L (int (:self ctx)))
+                                                                (int-array (map this0-index (conj path c))))
+                            (int j))
+                          (recur o (conj path c)))))))
+                (fail (str "Local not available here: " (:sym b))))))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; conversions (emit-convert)
+
+(defn convert
+  "Node n (of type from) as a value of type `to`, converted as the JVM converts: primitive
+  widening and narrowing, boxing by the value's own type, unboxing a wrapper."
+  [^arbace.lang.Compiler$CF$Node n from to]
+  (let [from (a/value-type from)]
+    (cond
+      (or (= from :none) (= from to) (= to "V") (nil? to) (= from :null)) n
+      (and (t/prim? from) (t/prim? to))
+      (if (= (tc from) (tc to)) n (arbace.lang.Compiler$CF$Conv. (char (tc to)) (char (tc from)) n))
+      (t/prim? from) (arbace.lang.Compiler$CF$Boxing. (char (tc from)) n)
+      (t/prim? to) (let [w (get t/unbox-of from)]
+                     (arbace.lang.Compiler$CF$Unbox. (char (tc to)) (char (if w (tc w) \L)) n))
+      :else n)))
+
+(defn coerce
+  "The node of analyzed node an, converted to type `to` (emit-to)."
+  [ctx an to]
+  (if (and (= :const (:op an)) (t/prim? to) (t/prim? (:type an)) (not= "Z" to))
+    (konst to (a/const-of-type to (:val an)))
+    (convert (node ctx an) (:type an) to)))
+
+(defn value-convert
+  "Node n of type from as type to, also by checkcast and by unboxing from a non-wrapper
+  (method references, bridges: LambdaMetafactory's and javac's adaptations)."
+  [^arbace.lang.Compiler$CF$Node n from to]
+  (cond
+    (or (= from to) (= to "V")) n
+    (and (t/prim? from) (t/prim? to)) (convert n from to)
+    (t/prim? from) (let [b (arbace.lang.Compiler$CF$Boxing. (char (tc from)) n)]
+                     (if (#{"Ljava/lang/Object;" (t/internal->desc (t/box-of from))} to)
+                       b
+                       (arbace.lang.Compiler$CF$CheckCast. (desc->class to) (klass (t/desc->internal to)) b)))
+    ;; from a type that is not a wrapper (a generic T): the value's own wrapper unboxed and
+    ;; widened (LambdaMetafactory's return conversion: a Short as an int)
+    (and (t/prim? to) (not= "Z" to) (nil? (get t/unbox-of from)))
+    (arbace.lang.Compiler$CF$Unbox. (char (tc to)) \L n)
+    (t/prim? to) (let [w (t/internal->desc (t/box-of to))
+                       n (if (= from w) n (arbace.lang.Compiler$CF$CheckCast. (desc->class w) nil n))]
+                   (arbace.lang.Compiler$CF$Unbox. (char (tc to)) (char (tc to)) n))
+    (or (= to "Ljava/lang/Object;") (and (string? from) (env/assignable? from to))) n
+    :else (arbace.lang.Compiler$CF$CheckCast. (desc->class to) (when (t/class-desc? to) (klass (t/desc->internal to))) n)))
+
+;; ---------------------------------------------------------------------------------------------
+;; the nodes
+
+(def ^:private arith-ops
+  {:add 0 :sub 1 :mul 2 :div 3 :rem 4 :neg 5 :inc 6 :dec 7 :and 8 :or 9 :xor 10 :shl 11
+   :shr 12 :ushr 13 :not 14 :andnot 15})
+
+(def ^:private cmp-ops {:< 0 :<= 1 :> 2 :>= 3 :== 4 :!= 5})
+
+(defn- vt [an] (a/value-type (:type an)))
+
+(defmulti build-op (fn [ctx an] (:op an)))
+
+(def ^:dynamic *line*
+  "The Java line of the analyzed node being built (:java-line, a class read with its Java lines:
+  repr/java read --line-numbers), the innermost around it, or nil."
+  nil)
+
+(defn- call-node?
+  "Is interpreter node n one that calls (its line its frame's when it calls: Node.at)?"
+  [n]
+  (or (instance? arbace.lang.Compiler$CF$CallI n) (instance? arbace.lang.Compiler$CF$CallV n)
+      (instance? arbace.lang.Compiler$CF$CallR n) (instance? arbace.lang.Compiler$CF$NewI n)
+      (instance? arbace.lang.Compiler$CF$NewR n) (instance? arbace.lang.Compiler$CF$CtorCall n)
+      (instance? arbace.lang.Compiler$CF$SuperCtor n) (instance? arbace.lang.Compiler$CF$SuperCall n)
+      (instance? arbace.lang.Compiler$CF$MakeLambda n)))
+
+(def ^:private line-setter
+  "Rt/setLine, or nil on a runtime without it (one before java-stack-1124's)."
+  (delay (try (.getMethod (Class/forName "arbace.lang.Compiler$CF$Rt") "setLine"
+                          (into-array Class [arbace.lang.Compiler$CF$Node Integer/TYPE]))
+              (catch Throwable _ nil))))
+
+(defn node
+  "The interpreter's node of analyzed node an; a calling node gets the Java line around it (Node.line,
+  set through Rt/setLine by name: the tools' host evaluates this namespace on the seed's runtime,
+  which may have no Node.line)."
+  ^arbace.lang.Compiler$CF$Node [ctx an]
+  (let [l (or (:java-line an) *line*)]
+    (if (nil? l)
+      (build-op ctx an)
+      (let [n (binding [*line* l] (build-op ctx an))]
+        (when (call-node? n)
+          (when-let [^java.lang.reflect.Method m @line-setter]
+            (.invoke m nil (object-array [n (Integer/valueOf (int l))]))))
+        n))))
+
+(defmethod build-op :default [ctx an]
+  (fail (str "The Go build's Java forms do not support " (:op an) " yet")))
+
+(defmethod build-op :const [ctx an]
+  (let [ty (:type an)
+        v (:val an)]
+    ;; a string constant is interned (JLS 3.10.5, 15.29: "k" + 1 == "k1", s.intern() == "k1")
+    (konst ty (cond (t/prim? ty) (a/const-of-type ty v)
+                    (string? v) (.intern ^String v)
+                    :else v))))
+
+(defmethod build-op :none [ctx an] (konst :null nil))
+
+(defmethod build-op :local [ctx an] (local-node ctx (:b an)))
+
+(defmethod build-op :set-local [ctx an]
+  (let [b (:b an)
+        [_ i] (or (get @(:slots ctx) (:id b)) (fail (str "set! of a local not in this frame: " (:sym b))))]
+    (arbace.lang.Compiler$CF$SetLocal. (char (tc (:type b))) (int i) (coerce ctx (:val an) (:type b)))))
+
+(defn- this0-index
+  "The index of the this$0 field of interpreted class c."
+  [c]
+  (let [k (or (klass c) (fail (str "Not an interpreted class: " c)))]
+    (or (get (:field-index (.-info k)) "this$0")
+        (fail (str "No outer instance in " c)))))
+
+(defmethod build-op :this-path [ctx an]
+  (if (neg? (:self ctx))
+    (fail "No receiver for an outer instance here")
+    (arbace.lang.Compiler$CF$OuterPath. (arbace.lang.Compiler$CF$Local. \L (int (:self ctx)))
+                            (int-array (map this0-index (:path an))))))
+
+(defmethod build-op :outer-param-path [ctx an]
+  (arbace.lang.Compiler$CF$OuterPath. (node ctx (:base an)) (int-array (map this0-index (:path an)))))
+
+(defmethod build-op :class-lit [ctx an]
+  (konst "Ljava/lang/Class;" (let [d (:class an)]
+                               (if-let [k (and (t/class-desc? d) (klass (t/desc->internal d)))]
+                                 (.-cls k)
+                                 (desc->class d)))))
+
+(defmethod build-op :convert [ctx an]
+  (convert (node ctx (:expr an)) (:from an) (:to an)))
+
+(defmethod build-op :null-checked [ctx an]
+  (arbace.lang.Compiler$CF$NullChecked. (node ctx (:expr an))))
+
+(defmethod build-op :cast [ctx an]
+  (let [e (node ctx (:expr an))]
+    (if (= :none (:type (:expr an)))
+      e
+      (let [d (:class an)]
+        (arbace.lang.Compiler$CF$CheckCast. (desc->class d) (when (t/class-desc? d) (klass (t/desc->internal d))) e)))))
+
+(defmethod build-op :instance? [ctx an]
+  (let [d (:class an)]
+    (arbace.lang.Compiler$CF$IsInst. (desc->class d) (when (t/class-desc? d) (klass (t/desc->internal d)))
+                             (node ctx (:expr an)))))
+
+(defmethod build-op :arith [ctx an]
+  (let [{:keys [family o args type]} an
+        ty type
+        op (int (or (arith-ops o) (fail (str "arith " o))))
+        [x y] args]
+    (case (tc ty)
+      (\F \D) (arbace.lang.Compiler$CF$ArithD. (char (tc ty)) op (coerce ctx x ty) (when y (coerce ctx y ty)))
+      (\I \J) (arbace.lang.Compiler$CF$ArithJ. (char (tc ty)) op (boolean (= family :exact))
+                                   (coerce ctx x ty)
+                                   (when y (if (#{:shl :shr :ushr} o) (node ctx y) (coerce ctx y ty))))
+      (fail (str "arith of type " ty)))))
+
+(defmethod build-op :compare [ctx an]
+  (let [{:keys [cmp t args]} an]
+    (arbace.lang.Compiler$CF$Cmp. (int (cmp-ops cmp)) (boolean (#{"F" "D"} t))
+                      (coerce ctx (first args) t) (coerce ctx (second args) t))))
+
+(defmethod build-op :not [ctx an] (arbace.lang.Compiler$CF$Test. 0 (node ctx (:expr an)) nil))
+(defmethod build-op :nil? [ctx an] (arbace.lang.Compiler$CF$Test. 1 (node ctx (:expr an)) nil))
+(defmethod build-op :identical? [ctx an]
+  (arbace.lang.Compiler$CF$Test. 2 (node ctx (first (:args an))) (node ctx (second (:args an)))))
+(defmethod build-op :bool= [ctx an]
+  (arbace.lang.Compiler$CF$Test. 3 (coerce ctx (first (:args an)) "Z") (coerce ctx (second (:args an)) "Z")))
+
+(defn- and-or [ctx an or?]
+  (let [ty (vt an)]
+    (arbace.lang.Compiler$CF$AndOr. (char (tc ty)) (boolean or?)
+                        (nodes (map #(if (= "Z" ty) (node ctx %) (coerce ctx % ty)) (:args an))))))
+
+(defmethod build-op :and [ctx an] (and-or ctx an false))
+(defmethod build-op :or [ctx an] (and-or ctx an true))
+
+(defmethod build-op :if [ctx an]
+  (let [ty (vt an)
+        branch (fn [b] (if (#{:none :null} ty) (node ctx b) (coerce ctx b ty)))]
+    (arbace.lang.Compiler$CF$If. (char (tc ty)) (node ctx (:test an)) (branch (:then an)) (branch (:else an)))))
+
+(defmethod build-op :do [ctx an]
+  (arbace.lang.Compiler$CF$Do. (char (tc (vt an))) (nodes (map #(node ctx %) (:statements an))) (node ctx (:ret an))))
+
+(defn- let-node [ctx an loop?]
+  (let [ty (vt an)
+        bs (:bindings an)
+        mark [@(:nr ctx) @(:np ctx) @(:pats ctx)]
+        ;; the initial values are built before their bindings are entered (a binding's
+        ;; initializer does not see it)
+        parts (reduce (fn [acc [b init]]
+                        (let [n (coerce ctx init (:type b))
+                              i (bind! ctx b)]
+                          (conj acc [i (if (= :none (:type init)) \X (kind (:type b))) n])))
+                      [] bs)
+        target (:target an)
+        tid (when loop? (:id target))
+        ctx (if loop?
+              (assoc-in ctx [:targets tid]
+                        {:brk (target-code tid false) :rec (target-code tid true)
+                         :slots (mapv first parts)
+                         :kinds (mapv (fn [[b _]] (kind (:type b))) bs)
+                         :types (mapv (fn [[b _]] (:type b)) bs)
+                         :type ty})
+              ctx)
+        body (node ctx (:body an))]
+    (release! ctx mark)
+    (arbace.lang.Compiler$CF$Let. (char (tc ty)) (int-array (map first parts)) (char-array (map second parts))
+                      (nodes (map #(nth % 2) parts)) body
+                      (int (if loop? (target-code tid false) 0))
+                      (int (if loop? (target-code tid true) 0)))))
+
+(defmethod build-op :let [ctx an] (let-node ctx an false))
+(defmethod build-op :loop [ctx an] (let-node ctx an true))
+
+(defmethod build-op :label [ctx an]
+  (let [ty (vt an)
+        tid (:id (:target an))
+        ctx (assoc-in ctx [:targets tid] {:brk (target-code tid false) :type ty})]
+    (arbace.lang.Compiler$CF$Labeled. (char (tc ty)) (node ctx (:body an)) (int (target-code tid false)))))
+
+(defmethod build-op :break [ctx an]
+  (let [tg (or (get (:targets ctx) (:id (:target an))) (fail "break target not in scope"))
+        ty (:type tg)
+        v (:val an)]
+    (cond
+      (#{:none "V"} ty) (arbace.lang.Compiler$CF$Jump. (int (:brk tg)) \V (when v (node ctx v)))
+      (= :null ty) (arbace.lang.Compiler$CF$Jump. (int (:brk tg)) \L (when v (node ctx v)))
+      :else (arbace.lang.Compiler$CF$Jump. (int (:brk tg)) (char (kind ty)) (when v (coerce ctx v ty))))))
+
+(defmethod build-op :recur [ctx an]
+  (let [tg (or (get (:targets ctx) (:id (:target an))) (fail "recur target not in scope"))
+        args (:args an)]
+    (arbace.lang.Compiler$CF$Recur. (int (:rec tg)) (int-array (:slots tg)) (char-array (:kinds tg))
+                        (nodes (map (fn [a ty] (coerce ctx a ty)) args (:types tg))))))
+
+(defmethod build-op :return [ctx an]
+  (let [ret (:ret ctx)
+        v (:val an)]
+    (if (= ret "V")
+      (arbace.lang.Compiler$CF$Jump. arbace.lang.Compiler$CF$Rt/RETURN \V (when v (node ctx v)))
+      (arbace.lang.Compiler$CF$Jump. arbace.lang.Compiler$CF$Rt/RETURN (char (kind ret)) (coerce ctx v ret)))))
+
+(defmethod build-op :throw [ctx an] (arbace.lang.Compiler$CF$Throw. (node ctx (:expr an))))
+
+(defmethod build-op :try [ctx an]
+  (let [ty (vt an)
+        rt (if (= ty :null) "Ljava/lang/Object;" ty)
+        expr? (not (#{:none "V"} ty))
+        conv (fn [b] (if expr? (coerce ctx b rt) (node ctx b)))
+        body (conv (:body an))
+        catches (:catches an)
+        slots (mapv (fn [c] (bind! ctx (:b c))) catches)
+        handlers (mapv (fn [c] (conv (:body c))) catches)
+        flat (for [[ci c] (map-indexed vector catches) cn (:classes c)] [ci cn])]
+    (arbace.lang.Compiler$CF$Try. (char (tc ty)) body
+                      (into-array Class (map (fn [[_ cn]] (if (klass cn) nil (internal->class cn))) flat))
+                      (into-array arbace.lang.Compiler$CF$Klass (map (fn [[_ cn]] (klass cn)) flat))
+                      (int-array (map first flat))
+                      (int-array slots)
+                      (nodes handlers)
+                      (when (:finally an) (node ctx (:finally an)))
+                      (when (:normal-finally an) (node ctx (:normal-finally an))))))
+
+(defmethod build-op :monitor [ctx an]
+  (let [ty (vt an)]
+    (arbace.lang.Compiler$CF$Monitor. (char (tc ty)) (node ctx (:lock an)) (node ctx (:body an)))))
+
+(defmethod build-op :assert [ctx an]
+  ;; $assertionsDisabled: assertions are off unless enabled (java -ea), as on the JVM by default, but an assert runs while
+  ;; its class's initialization has not completed (the flag still its default false before <clinit> sets it), as on the
+  ;; JVM (Compiler$CF$AssertOn; t06029, the user's decision of 2026-11-23); an interface's holder class follows the flag
+  (if-let [k (when-not (:holder-top an) (klass (:class an)))]
+    (let [md (:msg-desc an)
+          err {:op :new :class "java/lang/AssertionError" :ctor {:desc (str "(" (or md "") ")V")}
+               :args (if (:msg an) [(:msg an)] []) :type "Ljava/lang/AssertionError;"}]
+      (arbace.lang.Compiler$CF$If. \X
+                                  (arbace.lang.Compiler$CF$AndOr. \Z false
+                                                                  (nodes [(arbace.lang.Reflector/invokeConstructor (Class/forName "arbace.lang.Compiler$CF$AssertOn") (object-array [k]))
+                                                                          (arbace.lang.Compiler$CF$Test. 0 (coerce ctx (:test an) "Z") nil)]))
+                                  (arbace.lang.Compiler$CF$Throw. (node ctx err))
+                                  (konst :null nil)))
+    (konst :null nil)))
+
+;; ---------------------------------------------------------------------------------------------
+;; members
+
+(defn- arg-nodes [ctx args desc]
+  (nodes (map (fn [a ty] (coerce ctx a ty)) args (first (t/parse-method-desc desc)))))
+
+(defn- ptypes [desc] (char-array (map tc (first (t/parse-method-desc desc)))))
+
+(defn- has? [flags f] (not (zero? (bit-and (or flags 0) f))))
+
+(def ^:private ACC_STATIC 0x0008)
+(def ^:private ACC_PRIVATE 0x0002)
+(def ^:private ACC_ABSTRACT 0x0400)
+(def ^:private ACC_INTERFACE 0x0200)
+(def ^:private ACC_VOLATILE 0x0040)
+
+(defn- volatile-field?
+  "Is field f (an analyzed field's map) volatile? Its accesses are then CF$VolField's,
+  sequentially consistent (JCS127), and the other fields' stay GetField's and the others'."
+  [f]
+  (has? (:flags f) ACC_VOLATILE))
+
+(defn method-of
+  "The Meth of interpreted class k declaring or inheriting method key (non-virtual lookup:
+  its own, then its superclasses', then its interfaces' defaults and statics)."
+  ^arbace.lang.Compiler$CF$Meth [^arbace.lang.Compiler$CF$Klass k key]
+  (when k
+    (or (.declared k key)
+        (method-of (.-sup k) key)
+        (some #(method-of % key) (seq (.-ifaces k))))))
+
+(defn- private-method
+  "The Meth of interpreted class k's private instance method key, or nil: a private method is
+  not virtual (javac's invokevirtual of a nestmate's private method, JVMS 5.4.6), so a call of it
+  on any receiver calls it directly (CLASSFORMS-REPL §2.2)."
+  ^arbace.lang.Compiler$CF$Meth [^arbace.lang.Compiler$CF$Klass k key]
+  (when-let [^arbace.lang.Compiler$CF$Meth m (and k (.declared k key))]
+    (when (and (has? (.-flags m) ACC_PRIVATE) (not (.-isStatic m))) m)))
+
+(defmethod build-op :invoke [ctx an]
+  (let [{:keys [kind owner name desc target args]} an
+        ty (:type an)
+        key (str name desc)
+        k (when-not (t/array? owner) (klass owner))]
+    (cond
+      (:array-clone an)
+      (let [n (arbace.lang.Compiler$CF$ArrayClone. (node ctx target))]
+        (if (:no-cast an) n
+            (let [d (or (:cast-to an) owner)] (arbace.lang.Compiler$CF$CheckCast. (desc->class d) nil n))))
+
+      (= kind :static)
+      (if-let [mt (and k (method-of k key))]
+        (arbace.lang.Compiler$CF$CallI. (char (tc ty)) mt nil (arg-nodes ctx args desc))
+        ;; for an interpreted owner, a static method a class of the world declares, named
+        ;; through the subclass (sleep() in a subclass of Thread: JLS 8.4.8, JC4b)
+        (arbace.lang.Compiler$CF$CallR. (char (tc ty)) (or (real-method owner name desc)
+                                                         (fail (if k (str "No method " key " in " owner) (str "No method " owner "." key))))
+                            nil (arg-nodes ctx args desc) (ptypes desc)))
+
+      (= kind :special)
+      (let [tn (coerce ctx target (if (t/array? owner) owner (t/internal->desc owner)))]
+        (cond
+          (and k (method-of k key))
+          (arbace.lang.Compiler$CF$CallI. (char (tc ty)) (method-of k key) tn (arg-nodes ctx args desc))
+          (and (#{"toString" "hashCode" "equals" "clone"} name)
+               (= (real-method owner name desc) (find-method Object name desc)))
+          (arbace.lang.Compiler$CF$ObjectCall. (char (tc ty)) name tn (when (seq args) (coerce ctx (first args) "Ljava/lang/Object;")))
+          :else
+          ;; a method of the nearest superclass of the world (super.m())
+          (let [c (loop [k k] (if k (if (.-sup k) (recur (.-sup k)) (.-superClass k)) (internal->class owner)))]
+            (arbace.lang.Compiler$CF$SuperCall. (char (tc ty)) c key tn (arg-nodes ctx args desc) (ptypes desc)))))
+
+      :else
+      (let [tt (a/value-type (:type target))
+            tn (coerce ctx target (if (t/array? tt) tt (t/internal->desc owner)))
+            rm (real-method owner name desc)
+            pm (private-method k key)]
+        (cond
+          pm (arbace.lang.Compiler$CF$CallI. (char (tc ty)) pm tn (arg-nodes ctx args desc))
+          (or k (nil? rm) true)
+          (arbace.lang.Compiler$CF$CallV. (char (tc ty)) key rm tn (arg-nodes ctx args desc) (ptypes desc))
+          :else (arbace.lang.Compiler$CF$CallR. (char (tc ty)) rm tn (arg-nodes ctx args desc) (ptypes desc)))))))
+
+(defn- ctor-meth [^arbace.lang.Compiler$CF$Klass k desc]
+  (or (.get (.-ctors k) desc) (fail (str "No constructor " desc " in " (.-name k)))))
+
+(defn- implicit-fields
+  "[[field-index node] ...]: the outer instance and captured values a new object of interpreted
+  class cn gets before its constructor runs (javac's implicit constructor arguments)."
+  [ctx cn outer-an]
+  (let [k (klass cn)
+        info (.-info k)
+        d (a/decl cn)]
+    (concat
+      (when-let [i (get (:field-index info) "this$0")]
+        (when outer-an [[i (node ctx outer-an)]]))
+      (for [b (:captures info)]
+        [(get (:capture-index info) (:id b)) (local-node ctx b)]))))
+
+(defn- super-outer-fields
+  "The outer instance of an anonymous class's interpreted superclass, as [[index node]]."
+  [ctx cn an]
+  (let [d (a/decl cn)
+        sup (:super d)
+        sk (klass sup)
+        i (when sk (get (:field-index (.-info sk)) "this$0"))]
+    (when i
+      (cond
+        (:super-outer an) [[i (node ctx (:super-outer an))]]
+        (:super-outer-is-outer d) (when (:outer an) [[i (node ctx (:outer an))]])
+        (:super-outer-path d) (when (:outer an)
+                                [[i (arbace.lang.Compiler$CF$OuterPath. (node ctx (:outer an))
+                                                            (int-array (map this0-index (:super-outer-path d))))]])
+        :else nil))))
+
+(defmethod build-op :new [ctx an]
+  (let [cn (:class an)
+        m (:ctor an)
+        k (klass cn)]
+    (if k
+      (let [xs (vec (concat (implicit-fields ctx cn (:outer an)) (super-outer-fields ctx cn an)))]
+        (arbace.lang.Compiler$CF$NewI. k (ctor-meth k (:desc m))
+                           (nodes (concat (when-let [ec (:enum-const an)]
+                                            [(konst "Ljava/lang/String;" (:name ec)) (konst "I" (int (:ordinal ec)))])
+                                          (arg-nodes ctx (:args an) (:desc m))))
+                           (int-array (map first xs)) (nodes (map second xs))))
+      (let [c (internal->class cn)
+            outer? (:outer-instance? (env/info cn))
+            [ps _] (t/parse-method-desc (:desc m))
+            real (if outer? (cons (t/internal->desc (:outer (env/info cn))) ps) ps)
+            ctor (try (doto (.getDeclaredConstructor c (into-array Class (map desc->class real)))
+                        (.setAccessible true))
+                      (catch Exception e
+                        (if (= cn "java/lang/MatchException")
+                          nil
+                          (fail (str "No constructor " (:desc m) " of " cn)))))]
+        (if (nil? ctor)
+          ;; jrt's MatchException has no member table: Rt/matchException
+          (arbace.lang.Compiler$CF$CallR. \L (find-method arbace.lang.Compiler$CF$Rt "matchException" "(Ljava/lang/String;Ljava/lang/Throwable;)Ljava/lang/RuntimeException;")
+                              nil (nodes (map (fn [a ty] (coerce ctx a ty)) (:args an) ps)) (char-array [\L \L]))
+        (arbace.lang.Compiler$CF$NewR. ctor
+                           (nodes (concat (when outer? [(node ctx (:outer an))])
+                                          (map (fn [a ty] (coerce ctx a ty)) (:args an) ps)))
+                           (char-array (map tc real))))))))
+
+(defn- clj-const-value
+  "The value of a Clojure constant field (const__N) of class owner, or ::none."
+  [owner fname]
+  (let [d (a/decl owner)
+        f (when d (some (fn [[_ f]] (when (= fname (:name f)) f)) (:clj-consts @(:state d))))]
+    (if-let [init (:init f)]
+      (case (:kind init)
+        :var (arbace.lang.RT/var (:ns init) (:name init))
+        :read (binding [*read-eval* true] (arbace.lang.RT/readString (:text init))))
+      ::none)))
+
+(defmethod build-op :get-static [ctx an]
+  (let [f (:field an)
+        owner (:owner an)
+        fname (:name f)
+        ty (:desc f)
+        cv (when (str/starts-with? fname "const__") (clj-const-value (or (:owner f) owner) fname))]
+    (cond
+      (and cv (not= cv ::none)) (konst ty cv)
+      (= fname "$assertionsDisabled") (konst "Z" true)
+      (klass owner) (let [[sk i] (or (find-static (klass owner) fname)
+                                     (fail (str "No static field " fname " in " owner)))]
+                      (if (volatile-field? f)
+                        (arbace.lang.Compiler$CF$VolField. (char (tc ty)) sk nil (int i) nil)
+                        (arbace.lang.Compiler$CF$GetStatic. (char (tc ty)) sk (int i))))
+      :else (arbace.lang.Compiler$CF$FieldR. (char (tc ty)) (or (find-field (internal->class owner) fname)
+                                                    (fail (str "No field " owner "." fname)))
+                                 nil nil))))
+
+(defmethod build-op :set-static [ctx an]
+  (let [f (:field an)
+        owner (:owner an)
+        fname (:name f)
+        ty (:desc f)]
+    (if (klass owner)
+      (let [[sk i] (or (find-static (klass owner) fname) (fail (str "No static field " fname " in " owner)))]
+        (if (volatile-field? f)
+          (arbace.lang.Compiler$CF$VolField. (char (tc ty)) sk nil (int i) (coerce ctx (:val an) ty))
+          (arbace.lang.Compiler$CF$SetStatic. (char (tc ty)) sk (int i) (coerce ctx (:val an) ty))))
+      (arbace.lang.Compiler$CF$FieldR. (char (tc ty)) (or (find-field (internal->class owner) fname)
+                                              (fail (str "No field " owner "." fname)))
+                           nil (coerce ctx (:val an) ty)))))
+
+(defn- super-field
+  "A protected instance field f of a class of the world, which reflection does not list, on an
+  object of an interpreted subclass (CF$SuperField: its DynSub_C's field, JC4b); k the
+  interpreted class the access names, or nil. A field the analysis knows only from the world's
+  signatures' :protected (arbace.classes.go)."
+  [ctx k f ty tn v]
+  (when (and k (nil? (.worldSuper ^arbace.lang.Compiler$CF$Klass k)))
+    (fail (str "No field " (:name f) " in " (.-iname ^arbace.lang.Compiler$CF$Klass k))))
+  (arbace.lang.Compiler$CF$SuperField. (char (tc ty)) (:name f) tn v))
+
+(defmethod build-op :get-field [ctx an]
+  (let [f (:field an)
+        owner (:owner an)
+        ty (:desc f)
+        tn (coerce ctx (:target an) (t/internal->desc owner))]
+    (if-let [k (klass owner)]
+      (if-let [i (field-index k (:name f))]
+        (if (volatile-field? f)
+          (arbace.lang.Compiler$CF$VolField. (char (tc ty)) nil tn (int i) nil)
+          (arbace.lang.Compiler$CF$GetField. (char (tc ty)) tn (int i)))
+        (super-field ctx k f ty tn nil))
+      (if-let [fd (find-field (internal->class owner) (:name f))]
+        (arbace.lang.Compiler$CF$FieldR. (char (tc ty)) fd tn nil)
+        (super-field ctx nil f ty tn nil)))))
+
+(defmethod build-op :set-field [ctx an]
+  (let [f (:field an)
+        owner (:owner an)
+        ty (:desc f)
+        tn (coerce ctx (:target an) (t/internal->desc owner))
+        v (coerce ctx (:val an) ty)]
+    (if-let [k (klass owner)]
+      (if-let [i (field-index k (:name f))]
+        (if (volatile-field? f)
+          (arbace.lang.Compiler$CF$VolField. (char (tc ty)) nil tn (int i) v)
+          (arbace.lang.Compiler$CF$SetField. (char (tc ty)) tn (int i) v))
+        (super-field ctx k f ty tn v))
+      (if-let [fd (find-field (internal->class owner) (:name f))]
+        (arbace.lang.Compiler$CF$FieldR. (char (tc ty)) fd tn v)
+        (super-field ctx nil f ty tn v)))))
+
+(defmethod build-op :var-deref [ctx an]
+  (let [f (:field an)
+        v (clj-const-value (:owner f) (:name f))]
+    (if (instance? arbace.lang.Var v)
+      (arbace.lang.Compiler$CF$VarDeref. v)
+      (fail (str "No var for " (:name f))))))
+
+(defmethod build-op :var-invoke [ctx an]
+  (let [f (:field an)
+        v (clj-const-value (:owner f) (:name f))]
+    (arbace.lang.Compiler$CF$VarInvoke. v (nodes (map #(coerce ctx % "Ljava/lang/Object;") (:args an))))))
+
+(defmethod build-op :fi-adapter [ctx an]
+  (arbace.lang.Compiler$CF$FiAdapter. (desc->class (:type an)) (node ctx (:expr an))))
+
+;; ---------------------------------------------------------------------------------------------
+;; arrays, strings
+
+(defmethod build-op :new-array [ctx an]
+  (let [d (:type an)
+        dims (:dims an)
+        comp (nth (iterate t/elem-type d) (count dims))]
+    (arbace.lang.Compiler$CF$NewArray. (desc->class comp) (nodes (map #(coerce ctx % "I") dims)))))
+
+(defmethod build-op :array-init [ctx an]
+  (let [et (t/elem-type (:type an))]
+    (arbace.lang.Compiler$CF$ArrayInit. (desc->class et) (char (tc et)) (nodes (map #(coerce ctx % et) (:elems an))))))
+
+(defmethod build-op :aget [ctx an]
+  (arbace.lang.Compiler$CF$Aget. (char (tc (:type an))) (node ctx (:array an)) (coerce ctx (:index an) "I")))
+
+(defmethod build-op :aset [ctx an]
+  (let [et (:type an)]
+    (arbace.lang.Compiler$CF$Aset. (char (tc et)) (node ctx (:array an)) (coerce ctx (:index an) "I") (coerce ctx (:val an) et))))
+
+(defmethod build-op :alength [ctx an] (arbace.lang.Compiler$CF$Alength. (node ctx (:array an))))
+
+(defmethod build-op :java-str [ctx an]
+  (let [parts (:parts an)]
+    (arbace.lang.Compiler$CF$JavaStr. (into-array String (map (fn [p] (cond (:node p) nil
+                                                                (contains? p :tag-const) (str (:tag-const p))
+                                                                :else (:literal p)))
+                                                  parts))
+                          (nodes (map (fn [p] (when (:node p) (node ctx (:node p)))) parts))
+                          (char-array (map (fn [p] (if (:node p) (tc (or (:type p) (:type (:node p)))) \L)) parts))
+                          (boolean-array (map (fn [p] (boolean (:eager p))) parts)))))
+
+(defmethod build-op :for-each [ctx an]
+  (let [h (:hidden an)
+        array? (boolean (:array an))
+        arr (bind! ctx (if array? (:arr h) (:it h)))
+        len (if array? (bind! ctx (:len h)) 0)
+        i (if array? (bind! ctx (:i h)) 0)
+        coll (node ctx (if array? (:coll an) (:iterator an)))
+        b (:b an)
+        tid (:id (:target an))
+        elem (coerce ctx (:elem an) (:type b))
+        slot (bind! ctx b)
+        ctx2 (assoc-in ctx [:targets tid] {:brk (target-code tid false) :rec (target-code tid true)
+                                           :slots [] :kinds [] :types [] :type :null})]
+    ;; the iterator variant evaluates (:iterator an), the hidden it slot holds the iterator
+    (arbace.lang.Compiler$CF$ForEach. (char (tc (vt an))) coll array? (int arr) (int len) (int i) elem (int slot)
+                          (char (kind (:type b))) (node ctx2 (:body an))
+                          (int (target-code tid false)) (int (target-code tid true)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; patterns, switch
+
+(defn- accessor-node
+  "A call of record accessor acc on the value in ref slot `slot`."
+  [ctx acc slot]
+  (let [owner (:owner acc)
+        key (str (:name acc) (:desc acc))
+        ty (subs (:desc acc) 2)
+        target (arbace.lang.Compiler$CF$Local. \L (int slot))]
+    (if-let [k (klass owner)]
+      (arbace.lang.Compiler$CF$CallI. (char (tc ty)) (or (method-of k key) (fail (str "No accessor " key))) target (nodes []))
+      (arbace.lang.Compiler$CF$CallR. (char (tc ty)) (real-method owner (:name acc) (:desc acc)) target (nodes []) (char-array [])))))
+
+(defn pattern
+  "The Pat of pattern p."
+  ^arbace.lang.Compiler$CF$Pat [ctx p]
+  (let [pt (arbace.lang.Compiler$CF$Pat.)
+        cd (:class p)]
+    (set! (.-test pt) (boolean (:test p)))
+    (set! (.-checked pt) (boolean (:cast p)))
+    (when (t/class-desc? cd)
+      (set! (.-c pt) (desc->class cd))
+      (set! (.-k pt) (klass (t/desc->internal cd))))
+    (when (t/array? cd) (set! (.-c pt) (desc->class cd)))
+    (case (:kind p)
+      :type (when-let [b (:b p)]
+              (swap! (:pats ctx) inc)
+              (set! (.-slot pt) (int (bind! ctx b)))
+              (set! (.-kind pt) (char (kind (:type b)))))
+      :record (let [s (slot! ctx "Ljava/lang/Object;")]
+                (set! (.-slot pt) (int s))
+                (set! (.-accessors pt) (nodes (map #(accessor-node ctx (:accessor %) s) (:comps p))))
+                (set! (.-comps pt) (into-array arbace.lang.Compiler$CF$Pat (map #(pattern ctx (:pattern %)) (:comps p))))))
+    pt))
+
+(defmethod build-op :if-instance [ctx an]
+  (let [ty (vt an)
+        e (node ctx (:expr an))
+        pt (pattern ctx (:pattern an))
+        br (fn [b] (if (#{:none :null "V"} ty) (node ctx b) (coerce ctx b ty)))]
+    (arbace.lang.Compiler$CF$IfInstance. (char (tc ty)) e pt (br (:then an)) (br (:else an)))))
+
+(defn- box-const
+  "Constant v (a char or a number) as an object of box desc d, or nil when d is no box."
+  [d v]
+  (let [n (if (char? v) (long (int v)) (long v))]
+    (case d
+      "Ljava/lang/Character;" (Character/valueOf (char n))
+      "Ljava/lang/Integer;" (Integer/valueOf (int n))
+      "Ljava/lang/Short;" (Short/valueOf (short n))
+      "Ljava/lang/Byte;" (Byte/valueOf (byte n))
+      "Ljava/lang/Long;" (Long/valueOf n)
+      nil)))
+
+(defmethod build-op :switch [ctx an]
+  (let [ty (vt an)
+        expr? (not (#{:none :null "V"} ty))
+        arm (fn [b] (if expr? (coerce ctx b ty) (node ctx b)))
+        cases (:cases an)
+        indexed (for [[ci c] (map-indexed vector cases) l (:labels c)] [ci l])
+        kind (:kind an)
+        sel (case kind
+              :int (coerce ctx (:sel an) "I")
+              (node ctx (:sel an)))
+        keys (java.util.HashMap.)
+        dflt-arm (or (some (fn [[ci l]] (when (:default l) ci)) indexed) -1)
+        null-arm (or (some (fn [[ci l]] (when (:null l) ci)) indexed) -1)
+        labels (vec (for [[ci l] indexed :when (not (:null l)) :when (not (:default l))] [ci l]))]
+    (case kind
+      :int (doseq [[ci l] labels]
+             (let [v (:const l)] (.put keys (Long/valueOf (long (if (char? v) (int v) v))) (Integer/valueOf (int ci)))))
+      :string (doseq [[ci l] labels] (.put keys (:const l) (Integer/valueOf (int ci))))
+      :enum (doseq [[ci l] labels] (.put keys (str (:enum l)) (Integer/valueOf (int ci))))
+      :pattern nil)
+    ;; the patterns' bindings and the guards are built before the arms that use them
+    (let [pats (when (= kind :pattern) (mapv (fn [[_ l]] (when (:pattern l) (pattern ctx (:pattern l)))) labels))
+          guards (when (= kind :pattern) (mapv (fn [[ci _]] (when-let [g (:guard (nth cases ci))] (node ctx g))) labels))
+          arms (mapv (fn [c] (arm (:body c))) cases)]
+      (arbace.lang.Compiler$CF$Switch. (char (tc ty)) (int (case kind :int 0 :string 1 :enum 2 :pattern 3)) sel
+                           (nodes arms) (when-let [d (:default an)] (arm d)) keys (int null-arm) (int dflt-arm)
+                           (into-array arbace.lang.Compiler$CF$Pat (or pats []))
+                           (object-array (map (fn [[_ l]] (cond (:enum l) (str (:enum l))
+                                                                ;; a constant of a pattern switch over a box is
+                                                                ;; of that box (case 'a' on a Character: JLS
+                                                                ;; 14.11.1; JC4b)
+                                                                (and (= kind :pattern) (contains? l :const)
+                                                                     (or (char? (:const l)) (number? (:const l)))
+                                                                     (box-const (a/value-type (:type (:sel an))) (:const l)))
+                                                                (box-const (a/value-type (:type (:sel an))) (:const l))
+                                                                (contains? l :const) (let [v (:const l)] (if (char? v) (Integer/valueOf (int v)) v))
+                                                                :else nil))
+                                              labels))
+                           (nodes (or guards []))
+                           (int-array (map first labels))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; classes: Klass objects, field layouts, methods
+
+
+(defn host ^arbace.lang.Compiler$CF$Host [] arbace.lang.Compiler$CF$Rt/HOST)
+
+(declare build-method! lambda-klass)
+
+(defn- meth-of
+  "A Meth of klass k for method entry m of declaration d."
+  [^arbace.lang.Compiler$CF$Klass k d m]
+  (let [mt (arbace.lang.Compiler$CF$Meth. k (:name m) (:desc m) (int (:flags m)))
+        [ps r] (t/parse-method-desc (:desc m))]
+    (set! (.-ret mt) (char (tc (if (= "<init>" (:name m)) "V" r))))
+    (set! (.-ptypes mt) (char-array (map tc ps)))
+    (set! (.-builder mt) (fn [mt] (build-method! k d m mt)))
+    mt))
+
+(defn- zero-of [desc] (arbace.lang.Compiler$CF$Rt/zero (char (tc desc))))
+
+(defn- make-klass
+  "The Klass of class n of the compilation (members still to come)."
+  [n]
+  (let [d (a/decl n)
+        k (arbace.lang.Compiler$CF$Klass. (str/replace n "/" "."))]
+    (set! (.-iname k) n)
+    (set! (.-flags k) (int (:flags d)))
+    (set! (.-iface k) (has? (:flags d) ACC_INTERFACE))
+    (set! (.-hasDefaults k) (boolean (and (.-iface k)
+                                          (some #(and (not= "<clinit>" (:name %)) (not= "<init>" (:name %))
+                                                      (not (has? (:flags %) (bit-or ACC_STATIC ACC_ABSTRACT ACC_PRIVATE))))
+                                                (:methods d)))))
+    ;; a Clojure fn's class, objects CF$FnObj; but one with primitive signatures (its IFn$LL ... interfaces,
+    ;; arbace.classes.lower/prim-interfaces) is an ordinary class extending AFunction or RestFn (CDR15 (a), Q1 (b),
+    ;; the user 2026-11-22): its objects of the superclass's DynSub type, which has every interface's methods, so
+    ;; that it is an IFn$LL to a Go assertion and its invokePrim is called (CF$FnObj has no Go method of IFn$LL)
+    (set! (.-fnClass k) (boolean (and (:clojure-fn (:meta d))
+                                      (#{(t/lang-class "AFunction") (t/lang-class "RestFn")} (:super d))
+                                      (not (some #(str/starts-with? % (t/lang-class "IFn$")) (:interfaces d))))))
+    ;; a record class (Class.isRecord: the host's kind 3; JCS167)
+    (set! (.-record k) (= :record (:kind d)))
+    k))
+
+(defn- layout!
+  "Superclass and interfaces, the field layout, statics and methods of k (class n)."
+  [^arbace.lang.Compiler$CF$Klass k n]
+  (let [d (a/decl n)
+        st @(:state d)
+        sup (:super d)
+        sk (klass sup)]
+    (when (and sup (not sk) (not (.-iface k)) (not (.-fnClass k))
+               (not (.canExtend (host) (internal->class sup))))
+      (fail (str "The Go build's Java forms cannot extend " (str/replace sup "/" ".") " yet")))
+    (set! (.-sup k) sk)
+    (set! (.-superClass k) (when (and sup (not sk)) (internal->class sup)))
+    (set! (.-ifaces k) (into-array arbace.lang.Compiler$CF$Klass (keep klass (:interfaces d))))
+    (set! (.-interfaces k) (into-array Class (map internal->class (remove klass (:interfaces d)))))
+    (let [base (if sk (.-nfields sk) 0)
+          own (vec (remove #(has? (:flags %) ACC_STATIC) (:fields d)))
+          this0? (:outer-instance? d)
+          caps (when (#{:local :anon} (:nesting d)) (vec (:captures st)))
+          names (concat (map :name own) (when this0? ["this$0"]) (map #(a/capture-field-name n %) caps))
+          descs (concat (map :desc own) (when this0? [(t/internal->desc (:outer d))]) (map :type caps))
+          n-own (count names)
+          defaults (object-array (concat (when sk (seq (.-defaults sk))) (map zero-of descs)))
+          statics (vec (filter #(has? (:flags %) ACC_STATIC) (:fields d)))]
+      (set! (.-nfields k) (int (+ base n-own)))
+      (set! (.-defaults k) defaults)
+      (set! (.-statics k) (object-array (map (fn [f]
+                                               (let [c (when (:const f) (env/const-value f))]
+                                                 (if (some? c)
+                                                   (if (t/prim? (:desc f))
+                                                     (arbace.lang.Compiler$CF$Rt/box (char (tc (:desc f)))
+                                                                         (long (cond (char? c) (int c) (boolean? c) (if c 1 0)
+                                                                                     (instance? Number c) (if (#{"F" "D"} (:desc f)) 0 (long c))
+                                                                                     :else 0)))
+                                                     c)
+                                                   (zero-of (:desc f)))))
+                                             statics)))
+      ;; float and double constants
+      (doseq [[i f] (map-indexed vector statics)
+              :let [c (when (:const f) (env/const-value f))]
+              :when (and (some? c) (#{"F" "D"} (:desc f)))]
+        (aset ^objects (.-statics k) i (arbace.lang.Compiler$CF$Rt/boxD (char (tc (:desc f))) (double c))))
+      (set! (.-info k)
+            {:decl n
+             :fields (vec (map (fn [nm ds] {:name nm :desc ds}) names descs))
+             :own-fields own
+             :field-index (into {} (map-indexed (fn [i nm] [nm (+ base i)]) names))
+             :captures caps
+             :capture-index (into {} (map-indexed (fn [i b] [(:id b) (+ base (count own) (if this0? 1 0) i)]) caps))
+             :statics statics
+             :static-index (into {} (map-indexed (fn [i f] [(:name f) i]) statics))})
+      ;; methods and constructors
+      (doseq [m (:methods d)]
+        (let [mt (meth-of k d m)]
+          (if (= "<init>" (:name m))
+            (.put (.-ctors k) (:desc m) mt)
+            (.put (.-methods k) (str (:name m) (:desc m)) mt)))))))
+
+(defn- world-implements?
+  "Does class c of the world (a class's nearest superclass that is not interpreted) have a method
+  of key (name and descriptor) that is not abstract: Object's hashCode for an interface's
+  redeclared int hashCode()?"
+  [^Class c ^String key]
+  (let [i (.indexOf key "(")
+        rm (when (and c (pos? i)) (find-method c (subs key 0 i) (subs key i)))]
+    (boolean (and rm (not (java.lang.reflect.Modifier/isAbstract (.getModifiers rm)))))))
+
+(defn- vtable!
+  "The virtual methods of k: its superclass's, its interfaces' defaults (when nothing else
+  gives them), then its own non-static, non-private methods. An interface's abstract method
+  that k's nearest superclass of the world implements is not k's (JLS 8.4.8: the class's
+  inherited method implements it; java-tail-1129, SerializableObjectMethods' I2, which
+  redeclares Object's hashCode, t06256): a call reaches the world's method by reflection."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (let [vt (.-vtable k)
+        wc (when-not (.-iface k) (or (.worldSuper k) Object))]
+    (when-let [sk (.-sup k)] (.putAll vt (.-vtable sk)))
+    (doseq [^arbace.lang.Compiler$CF$Klass i (.-ifaces k)
+            [key ^arbace.lang.Compiler$CF$Meth m] (.-vtable i)]
+      (let [^arbace.lang.Compiler$CF$Meth old (.get vt key)]
+        (when (and (or (nil? old)
+                       (has? (.-flags old) ACC_ABSTRACT)
+                       ;; an interface's default inherited through the superclass that a more
+                       ;; specific interface of this class overrides (JLS 8.4.8, 9.4.1.3: B extends A
+                       ;; implements I2, A implements I1, I2 extends I1: I2.m; JC4b)
+                       (and (.-iface (.-k old)) (not (has? (.-flags m) ACC_ABSTRACT))
+                            (not (identical? (.-k old) (.-k m)))
+                            (.isSubclassOf (.-k m) (.-k old))))
+                   (not (and (nil? old) (has? (.-flags m) ACC_ABSTRACT) (world-implements? wc key))))
+          (.put vt key m))))
+    (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (.-methods k)]
+      (when-not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))
+        (.put vt key m)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; method bodies
+
+(defn- ctx-for
+  "The building context of a method of class n with receiver binding recv (nil: static)."
+  [n ret recv]
+  (let [ctx (new-ctx n ret)]
+    (if recv
+      (let [i (bind! ctx recv)] (assoc ctx :self i))
+      ctx)))
+
+(defn- receiver-ctx [n ret]
+  (let [ctx (new-ctx n ret)
+        i (slot! ctx "Ljava/lang/Object;")]
+    (assoc ctx :self i)))
+
+(defn- params! [ctx ^arbace.lang.Compiler$CF$Meth mt bs]
+  (let [slots (mapv #(bind! ctx %) bs)]
+    (set! (.-pslots mt) (int-array slots))
+    (set! (.-ptypes mt) (char-array (map #(tc (:type %)) bs)))))
+
+(defn- finish! [ctx ^arbace.lang.Compiler$CF$Meth mt body]
+  (set! (.-self mt) (int (:self ctx)))
+  (set! (.-nr mt) (int @(:mr ctx)))
+  (set! (.-np mt) (int @(:mp ctx)))
+  (set! (.-body mt) body))
+
+(defn- record-op-node [^arbace.lang.Compiler$CF$Klass k d m self]
+  (let [comps (:components d)]
+    (arbace.lang.Compiler$CF$RecordOp. (char (tc (second (t/parse-method-desc (:desc m)))))
+                           (case (:name m) "equals" 0 "hashCode" 1 2)
+                           k (int self)
+                           (into-array String (map :name comps))
+                           (int-array (map #(field-index k (:name %)) comps))
+                           (char-array (map #(tc (:desc %)) comps)))))
+
+(defn- derived-body
+  "The body of derived method m (bridges, record members)."
+  [ctx ^arbace.lang.Compiler$CF$Klass k d m]
+  (let [self (:self ctx)
+        [bps br] (t/parse-method-desc (:desc m))]
+    (case (:derived m)
+      :bridge
+      (let [target (:bridge-of m)
+            [tps tr] (t/parse-method-desc (:desc target))
+            slots (vec (for [p bps] (slot! ctx p)))
+            args (map (fn [s bp tp] (value-convert (arbace.lang.Compiler$CF$Local. (char (tc bp)) (int s)) bp tp)) slots bps tps)
+            this-node (arbace.lang.Compiler$CF$Local. \L (int self))
+            tk (klass (:owner target))
+            key (str (:name m) (:desc target))
+            call (if (:special m)
+                   (if-let [mt (method-of (or tk (.-sup k)) key)]
+                     (arbace.lang.Compiler$CF$CallI. (char (tc tr)) mt this-node (nodes args))
+                     ;; a method of the nearest superclass of the world (javac's bridge of an
+                     ;; inherited public method, LinkedHashSet's reversed(): JC4b)
+                     (if-let [c (and (nil? tk) (.worldSuper k))]
+                       (arbace.lang.Compiler$CF$SuperCall. (char (tc tr)) c key this-node (nodes args) (char-array (map tc tps)))
+                       (fail (str "No bridge target " key))))
+                   (arbace.lang.Compiler$CF$CallV. (char (tc tr)) key (real-method (:owner target) (:name m) (:desc target))
+                                       this-node (nodes args) (char-array (map tc tps))))]
+        [slots (value-convert call tr br)])
+      :record-accessor
+      (let [c (:component m)]
+        [[] (arbace.lang.Compiler$CF$GetField. (char (tc (:desc c))) (arbace.lang.Compiler$CF$Local. \L (int self))
+                                   (int (field-index k (:name c))))])
+      :record-object-method
+      (let [slots (vec (for [p bps] (slot! ctx p)))]
+        [slots (record-op-node k d m self)])
+      :enum-values
+      (let [self-desc (t/internal->desc (:name d))
+            [sk i] (find-static k "$VALUES")]
+        [[] (arbace.lang.Compiler$CF$CheckCast. (desc->class (str "[" self-desc)) nil
+                                    (arbace.lang.Compiler$CF$ArrayClone. (arbace.lang.Compiler$CF$GetStatic. \L sk (int i))))])
+      :enum-valueOf
+      (let [s (slot! ctx "Ljava/lang/String;")]
+        [[s] (arbace.lang.Compiler$CF$CheckCast. (.-cls k) k
+                                     (arbace.lang.Compiler$CF$CallR. \L (find-method Enum "valueOf" "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
+                                                         nil (nodes [(konst "Ljava/lang/Class;" (.-cls k))
+                                                                     (arbace.lang.Compiler$CF$Local. \L (int s))])
+                                                         (char-array [\L \L])))])
+      :enum-$values
+      (let [self-desc (t/internal->desc (:name d))]
+        [[] (arbace.lang.Compiler$CF$ArrayInit. (or (.-cls k) Object) \L
+                                    (nodes (for [c (:constants d)
+                                                 :let [[sk i] (find-static k (:name c))]]
+                                             (arbace.lang.Compiler$CF$GetStatic. \L sk (int i)))))])
+      (fail (str "The Go build's Java forms do not support " (:derived m) " yet")))))
+
+(defn- init-nodes
+  "The instance initializers of class n (field initializers and initializer blocks), in ctx."
+  [ctx n]
+  (mapv #(node ctx %) (:init @(:state (a/decl n)))))
+
+(declare enum-arg-nodes)
+
+(defn- trivial-super?
+  "Is cn a superclass whose constructor the interpreter does not run: Object, Record, and the
+  AFunction or RestFn of a Clojure fn's class (CF$FnObj's)."
+  [^arbace.lang.Compiler$CF$Klass k cn]
+  (or (#{"java/lang/Object" "java/lang/Record"} cn)
+      (and (.-fnClass k) (#{(t/lang-class "AFunction") (t/lang-class "RestFn")} cn))))
+
+(defn- local-super-fields
+  "[[index node] ...]: a local superclass cn's (Klass sk) captured values, passed on by the
+  subclass's constructor, which captured them too (analyze/capture-local-super!)."
+  [ctx cn ^arbace.lang.Compiler$CF$Klass sk]
+  (when (= :local (:nesting (a/decl cn)))
+    (for [b (:captures (.-info sk))
+          :let [i (get (:capture-index (.-info sk)) (:id b))]
+          :when i]
+      [i (local-node ctx b)])))
+
+(defn- ctor-call-node
+  "The node of a constructor's call (its super or this call), and after a super call the
+  instance initializers."
+  [ctx ^arbace.lang.Compiler$CF$Klass k d ab call]
+  (let [self (int (:self ctx))
+        n (:name d)
+        inits (fn [] (when (:calls-super ab) (init-nodes ctx n)))]
+    (cond
+      (nil? call) (inits)
+      (:enum-args call)
+      (concat [(arbace.lang.Compiler$CF$SuperCtor. Enum "(Ljava/lang/String;I)V" self (nodes (enum-arg-nodes ctx))
+                                       (char-array [\L \I]))]
+              (inits))
+      (:anon-args call)
+      (let [sk (.-sup k)
+            cn (:class call)
+            cdesc (:desc (:ctor call))
+            args (concat (enum-arg-nodes ctx) (map #(local-node ctx %) (:params ab)))]
+        (concat
+          (cond
+            sk (let [xs (local-super-fields ctx cn sk)]
+                 [(arbace.lang.Compiler$CF$CtorCall. (ctor-meth sk cdesc) self (nodes args)
+                                                     (int-array (map first xs)) (nodes (map second xs)))])
+            (trivial-super? k cn) nil
+            :else [(arbace.lang.Compiler$CF$SuperCtor. (internal->class cn) cdesc self (nodes args) (ptypes cdesc))])
+          (inits)))
+      (= :this (:kind call))
+      [(arbace.lang.Compiler$CF$CtorCall. (ctor-meth k (:desc (:ctor call))) self
+                              (nodes (concat (enum-arg-nodes ctx) (arg-nodes ctx (:args call) (:desc (:ctor call)))))
+                              (int-array []) (nodes []))]
+      :else
+      (let [cn (:class call)
+            sk (klass cn)
+            cdesc (:desc (:ctor call))
+            xs (concat
+                 (when (and sk (:outer call))
+                   (when-let [i (get (:field-index (.-info sk)) "this$0")]
+                     [[i (node ctx (:outer call))]]))
+                 (when sk (local-super-fields ctx cn sk)))]
+        (concat
+          (cond
+            sk [(arbace.lang.Compiler$CF$CtorCall. (ctor-meth sk cdesc) self
+                                       (arg-nodes ctx (:args call) cdesc)
+                                       (int-array (map first xs)) (nodes (map second xs)))]
+            (trivial-super? k cn) []
+            :else [(arbace.lang.Compiler$CF$SuperCtor. (internal->class cn) cdesc self (arg-nodes ctx (:args call) cdesc)
+                                           (ptypes cdesc))])
+          (inits))))))
+
+(defn- enum-arg-nodes
+  "An enum constructor's implicit name and ordinal (its first two slots), for its super or this
+  call; none for other classes."
+  [ctx]
+  (when-let [[ns os] (:enum-slots ctx)]
+    [(arbace.lang.Compiler$CF$Local. \L (int ns)) (arbace.lang.Compiler$CF$Local. \I (int os))]))
+
+(defmethod build-op :ctor-call [ctx an]
+  (if-let [site (:ctor-site ctx)]
+    (let [ns (site ctx an)] (arbace.lang.Compiler$CF$Do. \V (nodes ns) (konst "V" nil)))
+    (fail "Constructor call outside the constructor prologue")))
+
+(defn build-method!
+  "Builds Meth mt (method entry m of class n, declaration d): its frame layout and body."
+  [^arbace.lang.Compiler$CF$Klass k d m ^arbace.lang.Compiler$CF$Meth mt]
+  (binding [env/*compile-set* (atom (:compile-set (.-info k)))
+            *klasses* (:klasses (.-info k))]
+    (let [n (:name d)
+          st @(:state d)
+          ab (get (:bodies st) [(:name m) (:desc m)])
+          ctor? (= "<init>" (:name m))
+          static? (has? (:flags m) ACC_STATIC)]
+      (cond
+        ctor?
+        (let [ctx (if (:recv ab) (ctx-for n "V" (:recv ab)) (receiver-ctx n "V"))
+              enum? (or (= :enum (:kind d)) (:enum-body d))
+              ctx (if enum?
+                    (assoc ctx :enum-slots [(slot! ctx "Ljava/lang/String;") (slot! ctx "I")])
+                    ctx)
+              _ (params! ctx mt (:params ab))
+              _ (when enum?
+                  (let [[ns os] (:enum-slots ctx)]
+                    (set! (.-pslots mt) (int-array (concat [ns os] (.-pslots mt))))
+                    (set! (.-ptypes mt) (char-array (concat [\L \I] (.-ptypes mt))))))
+              call-node (fn [ctx call] (ctor-call-node ctx k d ab call))
+              ctx (assoc ctx :ctor-site call-node)
+              body (if (:nested-call ab)
+                     [(node ctx (:body ab))]
+                     (concat (map #(node ctx %) (:prologue ab))
+                             (call-node ctx (:call ab))
+                             (when-let [b (:body ab)] [(node ctx b)])))
+              ;; a record's canonical (or compact) constructor assigns the fields at its end
+              assigns (when (and (= :record (:kind d)) (or (:compact m) (= :record-canonical (:derived m))))
+                        (for [[b c] (map vector (:params ab) (:components d))]
+                          (arbace.lang.Compiler$CF$SetField. (char (tc (:desc c))) (arbace.lang.Compiler$CF$Local. \L (int (:self ctx)))
+                                                 (int (field-index k (:name c))) (local-node ctx b))))]
+          (finish! ctx mt (arbace.lang.Compiler$CF$Do. \V (nodes (concat body assigns)) (konst "V" nil))))
+
+        (:derived m)
+        (let [ctx (if static? (new-ctx n (:ret m)) (receiver-ctx n (:ret m)))
+              [slots body] (derived-body ctx k d m)]
+          (set! (.-pslots mt) (int-array slots))
+          (finish! ctx mt body))
+
+        ab
+        (let [ctx (if (:recv ab) (ctx-for n (:ret m) (:recv ab)) (new-ctx n (:ret m)))
+              _ (params! ctx mt (:params ab))
+              body (node ctx (:body ab))
+              ;; a synchronized method holds the monitor of its receiver, or of its class when
+              ;; static, while it runs (JLS 8.4.3.6; JC4b: the interpreter took none)
+              body (if (has? (:flags m) 0x0020)
+                     (arbace.lang.Compiler$CF$Monitor. (char (tc (:ret m)))
+                                           (if static?
+                                             (konst "Ljava/lang/Class;" (.-cls k))
+                                             (arbace.lang.Compiler$CF$Local. \L (int (:self ctx))))
+                                           body)
+                     body)]
+          (finish! ctx mt body))
+
+        (has? (:flags m) 0x0100)
+        (let [ctx (if static? (new-ctx n (:ret m)) (receiver-ctx n (:ret m)))
+              slots (vec (for [p (first (t/parse-method-desc (:desc m)))] (slot! ctx p)))]
+          (set! (.-pslots mt) (int-array slots))
+          (finish! ctx mt (arbace.lang.Compiler$CF$Throw. (arbace.lang.Compiler$CF$NewR. (.getConstructor UnsatisfiedLinkError (into-array Class [String]))
+                                                                 (nodes [(konst "Ljava/lang/String;" (str (str/replace n "/" ".") "." (:name m) (:desc m)))])
+                                                                 (char-array [\L])))))
+
+        ;; a void method without body forms is empty (as emit writes it); a synchronized one still
+        ;; takes its monitor (JLS 8.4.3.6: TestSynchronization's `synchronized void m() {}` blocks
+        ;; while another thread holds it, t04668)
+        (= "V" (:ret m))
+        (let [ctx (if static? (new-ctx n "V") (receiver-ctx n "V"))
+              slots (vec (for [p (first (t/parse-method-desc (:desc m)))] (slot! ctx p)))
+              body (konst "V" nil)]
+          (set! (.-pslots mt) (int-array slots))
+          (finish! ctx mt (if (has? (:flags m) 0x0020)
+                            (arbace.lang.Compiler$CF$Monitor. \V
+                                                  (if static?
+                                                    (konst "Ljava/lang/Class;" (.-cls k))
+                                                    (arbace.lang.Compiler$CF$Local. \L (int (:self ctx))))
+                                                  body)
+                            body)))
+
+        :else
+        (fail (str "Method " (:name m) (:desc m) " of " n " has no body"))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; defining a compilation
+
+(defn- declare-siblings!
+  "Enters sibling Java forms (the other Java forms of a top-level do, SPEC §9.2) as
+  declarations only (arbace.classes.compiler/declare-siblings!)."
+  [ns siblings]
+  (let [from (count @(:order a/*unit*))]
+    (doseq [f siblings]
+      (let [parsed (p/parse-class {:ns ns :nesting :top} f)]
+        (when-not (a/decl (a/top-name ns parsed))
+          (a/declare-class! {:nesting :top} parsed))))
+    (doseq [c (subvec @(:order a/*unit*) from)]
+      (a/update-decl! c assoc :declared-only true))))
+
+(defn analyze-forms
+  "Analyzes Java forms (each the rest of a defclass form) in namespace ns as one compilation,
+  with sibling Java forms entered as declarations only (arbace.classes.compiler/compile-forms
+  without emitting). Must run inside the bindings of with-unit. Returns the top-level names."
+  [ns forms siblings]
+  (let [names (vec (for [f forms]
+                     (a/declare-class! {:nesting :top} (p/parse-class {:ns ns :nesting :top} f))))]
+    (declare-siblings! ns siblings)
+    (a/process-classes! 0)
+    names))
+
+;; ---------------------------------------------------------------------------------------------
+;; lambdas and method references: a class per site (named as the JVM names its hidden classes,
+;; Outer$$Lambda/N), implementing the functional interface (and the markers), whose method is
+;; the lambda's body; its objects hold the captured values
+
+;; N counts the sites of its class's latest definition (define! starts it again, lambda-counts by internal name): a class
+;; defined again (a program defined again in one process: b2j's lifted programs, the REPL) names its lambdas' classes as the
+;; definition before did, and jrt's registry (DefineDynamic: a class made at run time replaces the one of its name) lets the old
+;; ones go with the old class. With one count for the process each stayed in the registry under a name of its own, holding
+;; the old class (its lambdaHost) and all it held: about 1.4 MB a definition of bytecode-check's T2 (queue 641)
+(defonce ^:private lambda-counts (atom {}))
+
+(defn- new-lambda-klass
+  "A Klass for a lambda of class cls implementing fi and markers, with nf fields."
+  [cls fi markers nf]
+  (let [k (arbace.lang.Compiler$CF$Klass. (str (str/replace cls "/" ".") "$$Lambda/" (get (swap! lambda-counts update cls (fnil inc 0)) cls)))
+        is (cons fi markers)]
+    (set! (.-iname k) (str/replace (.-name k) "." "/"))
+    (set! (.-flags k) (int 0x1010))
+    (set! (.-ifaces k) (into-array arbace.lang.Compiler$CF$Klass (keep klass is)))
+    (set! (.-interfaces k) (into-array Class (map internal->class (remove klass is))))
+    (set! (.-superClass k) Object)
+    (set! (.-nfields k) (int nf))
+    (set! (.-defaults k) (object-array nf))
+    (set! (.-statics k) (object-array 0))
+    (set! (.-info k) {:fields [] :field-index {} :statics [] :static-index {} :lambda true})
+    ;; the class whose code made it, for stack traces and StackWalker (queue 416)
+    (set! (.-lambdaHost k) (klass cls))
+    k))
+
+(defn- lambda-markers
+  "The marker interfaces of a lambda's class: the intersection's, and Serializable for a serializable
+  lambda whose interface does not extend it ((IntSupplier & Serializable) () -> 1: the analyzer keeps it
+  out of :markers, LambdaMetafactory's altMetafactory makes the class implement it; JCS169), as j2g's
+  arbace.j2g.code/lambda-markers."
+  [an]
+  (vec (distinct (concat (:markers an)
+                         (when (and (:serializable an)
+                                    (not (env/assignable? (t/internal->desc (:fi an)) "Ljava/io/Serializable;")))
+                           ["java/io/Serializable"])))))
+
+(declare publish! publish-members!)
+
+(defn- lambda-done!
+  "k (a lambda's class) with its method mt: defined by the host, the method published. Its
+  interfaces' default methods made at run time are its own too, as a class's (vtable!; F2.5)."
+  [^arbace.lang.Compiler$CF$Klass k ^arbace.lang.Compiler$CF$Meth mt & [bridges]]
+  (set! (.-self mt) (int -1))
+  (vtable! k)
+  (.put (.-methods k) (.key mt) mt)
+  (.put (.-vtable k) (.key mt) mt)
+  ;; the SAM's bridges (another erased descriptor of the method: arbace.classes.analyze/find-sam),
+  ;; each a method of its own descriptor running the SAM's body, published with it, so that
+  ;; reflection lists them as LambdaMetafactory's FLAG_BRIDGES methods (JCS63 (a), JCS116 (a))
+  (doseq [d bridges]
+    (let [b (arbace.lang.Compiler$CF$Meth. k (.-name mt) d (int 1))
+          [ps r] (t/parse-method-desc d)]
+      (set! (.-self b) (.-self mt))
+      (set! (.-pslots b) (.-pslots mt))
+      (set! (.-ptypes b) (char-array (map tc ps)))
+      (set! (.-ret b) (char (tc r)))
+      (set! (.-cslots b) (.-cslots mt))
+      (set! (.-ctypes b) (.-ctypes mt))
+      (set! (.-builder b) (fn [b] (.ensure mt) (set! (.-body b) (.-body mt))
+                            (set! (.-nr b) (.-nr mt)) (set! (.-np b) (.-np mt))))
+      (.put (.-methods k) (.key b) b)
+      (.put (.-vtable k) (.key b) b)))
+  (set! (.-cls k) (.define (host) k))
+  (publish! k)
+  k)
+
+(def ^:private serial-lambdas-class
+  "jdk.internal.jrt.SerialLambdas when the world has it (JCS169), else nil."
+  (delay (try (Class/forName "jdk.internal.jrt.SerialLambdas") (catch Throwable _ nil))))
+
+(defn- serial-lambda!
+  "JCS169 (a) (the user's decision of 2026-11-08; doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: JCS169
+  (write-ahead)\"): a serializable lambda's or method reference's class k (its objects' n fields the captured
+  values, the receiver first) registered with SerialLambdas as javac's $deserializeLambda$ would find it (the
+  capturing class, the functional interface's method, the implementation [kind class name signature]), its
+  factory making an object of k from captured values; and k's writeReplace (private final, as
+  InnerClassLambdaMetafactory's class has it) answering the SerializedLambda of an object's fields. Nothing
+  when the node is not serializable or the world has not SerialLambdas."
+  [^arbace.lang.Compiler$CF$Klass k an n [kind icls iname isig]]
+  (when-let [sl (and (:serializable an) @serial-lambdas-class)]
+    (let [sam (:sam an)
+          site (arbace.lang.Reflector/invokeStaticMethod
+                 ^Class sl "register"
+                 (object-array [(internal->class (:class an)) (:fi an) (:name sam) (:desc sam) (int kind)
+                                icls iname isig (:inst-desc an)
+                                (fn [^objects caps]
+                                  (let [o (.alloc (host) k)]
+                                    (dotimes [i n] (.setField (host) o (int i) (aget caps i)))
+                                    o))]))]
+      ;; the Go host's member table entry (Compiler$CFGo.setMethod: a virtual method by key), by name as
+      ;; interp.ae names the Go host
+      (arbace.lang.Reflector/invokeStaticMethod
+        (Class/forName "arbace.lang.Compiler$CFGo") "setMethod"
+        (object-array [(.-cls k) "writeReplace" (make-array Class 0) Object (int 0x12)
+        (fn [this]
+          (arbace.lang.Reflector/invokeStaticMethod
+            ^Class sl "replace"
+            (object-array [(arbace.lang.Reflector/invokeStaticMethod
+                             ^Class sl "instance"
+                             (object-array [site (object-array (map #(.field (host) this (int %)) (range n)))]))])))])))))
+
+(defmethod build-op :lambda [ctx an]
+  (let [b (:boundary an)
+        inst? (boolean @(:uses-this b))
+        caps @(:captures b)
+        sam (:sam an)
+        k (new-lambda-klass (:class ctx) (:fi an) (lambda-markers an) (+ (count caps) (if inst? 1 0)))
+        lctx (new-ctx (:class ctx) (:ret an))
+        self (when inst? (slot! lctx "Ljava/lang/Object;"))
+        lctx (assoc lctx :self (if inst? self -1) :klass (:klass ctx))
+        cslots (mapv #(bind! lctx %) caps)
+        mt (arbace.lang.Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
+        ;; its body's frame, named as javac names the body's method (queue 416)
+        _ (set! (.-lambdaName k) (:name an))
+        _ (params! lctx mt (:params an))
+        body (node lctx (:body an))]
+    (set! (.-ret mt) (char (tc (:ret an))))
+    (set! (.-cslots mt) (int-array (concat (when inst? [self]) cslots)))
+    (set! (.-ctypes mt) (char-array (concat (when inst? [\L]) (map #(tc (:type %)) caps))))
+    (finish! lctx mt body)
+    (lambda-done! k mt (:bridges sam))
+    (serial-lambda! k an (+ (count caps) (if inst? 1 0))
+                    [(if inst? 7 6) (:class ctx) (:name an)
+                     (t/method-desc (concat (map :type caps) (map :type (:params an))) (:ret an))])
+    (arbace.lang.Compiler$CF$MakeLambda. k (nodes (concat (when inst? [(arbace.lang.Compiler$CF$Local. \L (int (:self ctx)))])
+                                              (map #(local-node ctx %) caps))))))
+
+(defmethod build-op :method-ref [ctx an]
+  (let [{:keys [kind owner name desc]} an
+        sam (:sam an)
+        [ips iret] (t/parse-method-desc (:inst-desc an))
+        [mps mret] (t/parse-method-desc desc)
+        bound? (= kind :bound)
+        k (new-lambda-klass (:class ctx) (:fi an) (lambda-markers an) (if bound? 1 0))
+        lctx (new-ctx (:class ctx) iret)
+        recv (when bound? (slot! lctx "Ljava/lang/Object;"))
+        pslots (mapv #(slot! lctx %) ips)
+        params (map (fn [s p] (arbace.lang.Compiler$CF$Local. (char (tc p)) (int s))) pslots ips)
+        mt (arbace.lang.Compiler$CF$Meth. k (:name sam) (:desc sam) (int 1))
+        ok (klass owner)
+        key (str name desc)
+        conv-args (fn [ps tps] (nodes (map (fn [n p tp] (value-convert n p tp)) ps (take (count ps) ips) tps)))
+        call (case kind
+               :static (if ok
+                         (arbace.lang.Compiler$CF$CallI. (char (tc mret)) (method-of ok key) nil (conv-args params mps))
+                         (arbace.lang.Compiler$CF$CallR. (char (tc mret)) (real-method owner name desc) nil (conv-args params mps) (ptypes desc)))
+               :bound (if (and ok (some #(and (= name (:name %)) (= desc (:desc %)) (has? (:flags %) ACC_PRIVATE))
+                                        (:methods (a/decl owner))))
+                        ;; a private method is not virtual: the method itself (javac's
+                        ;; this::initOperators of an abstract class)
+                        (arbace.lang.Compiler$CF$CallI. (char (tc mret)) (method-of ok key)
+                                                        (arbace.lang.Compiler$CF$Local. \L (int recv)) (conv-args params mps))
+                        (arbace.lang.Compiler$CF$CallV. (char (tc mret)) key (real-method owner name desc)
+                                                        (arbace.lang.Compiler$CF$Local. \L (int recv)) (conv-args params mps) (ptypes desc)))
+               :unbound (let [target (value-convert (first params) (first ips) (t/internal->desc owner))
+                              rest-args (nodes (map (fn [n p tp] (value-convert n p tp)) (rest params) (rest ips) mps))]
+                          (if-let [pm (private-method ok key)]
+                            (arbace.lang.Compiler$CF$CallI. (char (tc mret)) pm target rest-args)
+                            (arbace.lang.Compiler$CF$CallV. (char (tc mret)) key (real-method owner name desc) target
+                                                rest-args (ptypes desc))))
+               :new (if ok
+                      (arbace.lang.Compiler$CF$NewI. ok (ctor-meth ok desc) (conv-args params mps) (int-array []) (nodes []))
+                      (let [ctor (doto (.getDeclaredConstructor (internal->class owner) (params-of desc)) (.setAccessible true))]
+                        (arbace.lang.Compiler$CF$NewR. ctor (conv-args params mps) (ptypes desc)))))
+        rt (if (= kind :new) (t/internal->desc owner) mret)
+        body (if (= iret "V") call (value-convert call rt iret))]
+    (when (and (not= kind :unbound) (not= (count ips) (count mps)))
+      (fail "The Go build's Java forms do not support variable arity method references yet"))
+    (set! (.-pslots mt) (int-array pslots))
+    (set! (.-ptypes mt) (char-array (map tc ips)))
+    (set! (.-ret mt) (char (tc iret)))
+    (when bound?
+      (set! (.-cslots mt) (int-array [recv]))
+      (set! (.-ctypes mt) (char-array [\L])))
+    (finish! lctx mt body)
+    (set! (.-self mt) (int -1))
+    (lambda-done! k mt (:bridges sam))
+    (serial-lambda! k an (if bound? 1 0)
+                    [(case kind :static 6 :new 8 (if (env/interface? owner) 9 5)) owner name desc])
+    (arbace.lang.Compiler$CF$MakeLambda. k (nodes (when bound?
+                                        [(let [r (node ctx (:recv an))]
+                                           (if (:null-check an) (arbace.lang.Compiler$CF$NullChecked. r) r))])))))
+
+;; ---------------------------------------------------------------------------------------------
+;; publishing: the host learns the members (Go: Dyn slots and member tables, for translated
+;; code and reflection)
+
+(def ^:dynamic *pending-types*
+  "While publish! publishes a class: an atom of the sibling classes its members' types name that
+  are not defined yet."
+  nil)
+
+(def ^:private waiting
+  "internal name of a sibling class not defined yet -> the Klasses whose members' types name it,
+  published with Object for it, to publish again when it is defined (SA90 (b))."
+  (atom {}))
+
+(defn- sig-class
+  "The Class of a member's type for the host: desc->class, Object for a sibling class not
+  defined yet (SPEC §9.2: the classes of a top-level do refer to each other in their types too),
+  which publish! records to publish the member again when the sibling is defined. Pending even
+  when a class of its name exists (*eager*): a do evaluated again names the new class, not the
+  one its previous evaluation defined."
+  ^Class [d]
+  (try (binding [*eager* true] (desc->class d))
+       (catch Throwable e
+         (if (pending? e)
+           (do (when *pending-types* (swap! *pending-types* conj (::pending (ex-data e))))
+               Object)
+           (throw e)))))
+
+(defn- meth-classes [^arbace.lang.Compiler$CF$Meth mt]
+  (let [[ps r] (t/parse-method-desc (.-desc mt))]
+    (set! (.-params mt) (into-array Class (map sig-class ps)))
+    (set! (.-retClass mt) (sig-class (if (= "<init>" (.-name mt)) "V" r)))))
+
+(defn publish!
+  "Hands k's members to the host: its virtual methods (its own and those it inherits from
+  interpreted classes), its static and private methods, constructors, fields. A sibling class not
+  defined yet in their types is Object until it is defined: k then waits for it (republish!)."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (let [pending (atom #{})]
+    (binding [*pending-types* pending]
+      (publish-members! k))
+    (doseq [n @pending]
+      (swap! waiting update n (fnil conj []) k))))
+
+(defn- republish!
+  "The classes whose members' types name n (internal name), just defined, published again with
+  n's class: their compilation's classes and declarations, with the classes defined now (ks)."
+  [n ks]
+  (let [ws (get @waiting n)]
+    (swap! waiting dissoc n)
+    (doseq [^arbace.lang.Compiler$CF$Klass k ws]
+      (binding [env/*compile-set* (atom (:compile-set (.-info k)))
+                *klasses* (merge (:klasses (.-info k)) ks)]
+        (.clearMembers (host) k)
+        (publish! k)))))
+
+(defn- dispatch-only
+  "A copy of method m (an interface's default) flagged dispatch only (bit 30), running m's body."
+  ^arbace.lang.Compiler$CF$Meth [^arbace.lang.Compiler$CF$Meth m]
+  (let [d (arbace.lang.Compiler$CF$Meth. (.-k m) (.-name m) (.-desc m) (int (bit-or (.-flags m) 0x40000000)))]
+    (set! (.-params d) (.-params m))
+    (set! (.-retClass d) (.-retClass m))
+    (set! (.-self d) (.-self m))
+    (set! (.-ptypes d) (.-ptypes m))
+    (set! (.-pslots d) (.-pslots m))
+    (set! (.-ret d) (.-ret m))
+    (set! (.-builder d) (fn [d] (.ensure m)
+                          (set! (.-body d) (.-body m)) (set! (.-nr d) (.-nr m)) (set! (.-np d) (.-np m))
+                          (set! (.-self d) (.-self m)) (set! (.-pslots d) (.-pslots m))
+                          (set! (.-cslots d) (.-cslots m)) (set! (.-ctypes d) (.-ctypes m))))
+    d))
+
+(defn- implicit-params!
+  "JCS351 (a): constructor m of k as reflection sees it, javac's descriptor (Lower: the enclosing instance's
+  parameter first, the captured values' last, JLS 13.1's mandated and synthetic parameters): for an inner or a
+  local or anonymous class, m's Class parameters with those of this$0 and the captured fields around them, and
+  m's implicit the fields they set (Compiler$CF$Rt/construct), as the interpreter's new sets them
+  (implicit-fields). An enum's (and an enum constant body's) constructor takes its constant's name and ordinal
+  first (build-method!'s :enum-slots, Lower's), so its Class parameters start with String and int, as javac's
+  descriptor (EnumConstructorAnnotation, t04717: getParameters and getParameterAnnotations index the declared
+  parameters after them; round 52); they set no field, so its implicit stays."
+  [^arbace.lang.Compiler$CF$Klass k ^arbace.lang.Compiler$CF$Meth m]
+  (let [d (a/decl (.-iname k))]
+    (when (and d (or (= :enum (:kind d)) (:enum-body d)))
+      (set! (.-params m) (into-array Class (concat [String Integer/TYPE] (seq (.-params m)))))))
+  (let [info (.-info k)
+        fdesc (into {} (map (juxt :name :desc) (:fields info)))
+        i0 (get (:field-index info) "this$0")
+        caps (:captures info)
+        cis (vec (for [b caps] (get (:capture-index info) (:id b))))]
+    (when (or i0 (seq caps))
+      (let [lead (if i0 [i0] [])
+            lead-cls (for [_ lead] (sig-class (fdesc "this$0")))
+            trail-cls (for [b caps] (sig-class (:type b)))]
+        (set! (.-params m) (into-array Class (concat lead-cls (seq (.-params m)) trail-cls)))
+        (set! (.-implicit m) (int-array (concat [(count lead) (count cis)] lead cis)))))))
+
+(def ^:private cfgo-class
+  "arbace.lang.Compiler$CFGo, the Go host's natives, on the Go build; nil on the JVM."
+  (delay (try (Class/forName "arbace.lang.Compiler$CFGo") (catch Throwable _ nil))))
+
+(defn- publish-synthetic-lambdas!
+  "Class k's synthetic lambda methods as javac makes them (arbace.classes.analyze/synthetic-lambdas; the user's
+  JD7, 2026-11-23): member table entries that getDeclaredMethods lists, private and synthetic, static unless the
+  lambda uses this. The interpreter runs a lambda as its own class's method, so an entry throws when invoked."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (when-let [cfgo @cfgo-class]
+    (when (and (.-cls k) (a/decl (.-iname k)))
+      (doseq [{:keys [name desc flags]} (a/synthetic-lambdas (.-iname k))]
+        (let [[ps r] (t/parse-method-desc desc)]
+          (arbace.lang.Reflector/invokeStaticMethod
+            ^Class cfgo "setMethod"
+            (object-array [(.-cls k) name (into-array Class (map sig-class ps)) (sig-class r) (int flags)
+                           (fn [& _]
+                             (throw (UnsupportedOperationException.
+                                      (str name ": javac's synthetic lambda method, run by the lambda's own class here"))))])))))))
+
+(defn- publish-members!
+  [^arbace.lang.Compiler$CF$Klass k]
+  (let [h (host)
+        seen (java.util.HashSet.)]
+    (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (concat (.-vtable k) (.-methods k))
+            :when (.add seen key)
+            :when (not= key "doInvoke")]
+      (meth-classes m)
+      (if (not (identical? (.-k m) k))
+        ;; a lambda's class inherits its interfaces' default methods (javac's bridges in an
+        ;; interface among them) for dispatch only: getDeclaredMethods lists its method and its
+        ;; bridges, as LambdaMetafactory's class (bit 30, not the JVM's: the host's slot without
+        ;; a member table entry, arbace.j2g.dyncf; JCS116 (a), "As built: JC4c"); so does any
+        ;; class the virtual methods it inherits from interpreted classes and their interfaces'
+        ;; defaults (JCS167's third slice: getDeclaredMethods lists the class's own, as the JVM's,
+        ;; which computeDefaultSUID and the tests that print a class's methods read)
+        (.method h k (dispatch-only m))
+        (.method h k m)))
+    (doseq [[_ ^arbace.lang.Compiler$CF$Meth m] (.-ctors k)]
+      (meth-classes m)
+      (implicit-params! k m)
+      (.ctor h k m))
+    (let [info (.-info k)]
+      (doseq [f (:own-fields info)]
+        (.addField h k (:name f) (sig-class (:desc f)) (int (:flags f)) (int (field-index k (:name f))) false))
+      ;; javac's synthetic instance fields: the enclosing instance's this$0 and the captured locals'
+      ;; (final, synthetic: getDeclaredFields lists them, as the JVM's; JCS167's third slice)
+      (doseq [f (drop (count (:own-fields info)) (:fields info))]
+        (.addField h k (:name f) (sig-class (:desc f)) (int 0x1010) (int (field-index k (:name f))) false))
+      (doseq [[i f] (map-indexed vector (:statics info))]
+        (.addField h k (:name f) (sig-class (:desc f)) (int (:flags f)) (int i) true)))
+    (publish-synthetic-lambdas! k)))
+
+;; ---------------------------------------------------------------------------------------------
+;; a compilation
+
+(defn- clinit!
+  "The static initializer of k (class n)."
+  [^arbace.lang.Compiler$CF$Klass k n]
+  (let [st @(:state (a/decl n))
+        nodes* (:clinit st)]
+    (when (seq nodes*)
+      (let [build (fn []
+                    (let [ctx (new-ctx n "V")]
+                      [ctx (arbace.lang.Compiler$CF$Do. \V (nodes (map #(node ctx %) nodes*)) (konst "V" nil))]))
+            [ctx body] (try (build) (catch Throwable e (if (pending? e) nil (throw e))))]
+        (if body
+          (do (set! (.-clinit k) body)
+              (set! (.-clinitR k) (int @(:mr ctx)))
+              (set! (.-clinitP k) (int @(:mp ctx))))
+          ;; it refers to a sibling not defined yet: a static method of its own, built on the
+          ;; class's initialization as a method is on its first call
+          (let [mt (arbace.lang.Compiler$CF$Meth. k "<clinit>" "()V" (int ACC_STATIC))]
+            (set! (.-ret mt) \V)
+            (set! (.-ptypes mt) (char-array 0))
+            (set! (.-pslots mt) (int-array 0))
+            (set! (.-builder mt)
+                  (fn [mt]
+                    (binding [env/*compile-set* (atom (:compile-set (.-info k)))
+                              *klasses* (:klasses (.-info k))]
+                      (let [[ctx body] (build)] (finish! ctx mt body)))))
+            (set! (.-clinit k) (arbace.lang.Compiler$CF$CallI. \V mt nil (nodes [])))))))))
+
+(defn- serial-new!
+  "JCS167 (doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: JCS167 (write-ahead)\"): the allocation
+  for deserialization of k (class n) when it is a concrete Serializable class, neither an enum nor a
+  record (ObjectStreamClass makes those by name and by the canonical constructor):
+  Compiler$CF$Rt.serialPlan's constructor (ReflectionFactory.newConstructorForSerialization's
+  rule), handed to the host as the class's SerialNew; none when the rule finds no constructor
+  (ObjectStreamClass's \"no valid constructor\")."
+  [^arbace.lang.Compiler$CF$Klass k n]
+  (let [d (a/decl n)]
+    (when (and (.-cls k) (not (.-iface k)) (not (.-fnClass k)) (not (.-record k))
+               (not (has? (.-flags k) ACC_ABSTRACT))
+               (not (#{:enum} (:kind d))) (not (:enum-body d))
+               (.implementsClass k java.io.Serializable))
+      (when-let [plan (arbace.lang.Compiler$CF$Rt/serialPlan k)]
+        (.setSerialNew (host) k (fn [] (arbace.lang.Compiler$CF$Rt/serialNew k plan)))))))
+
+(defn- serial-uid!
+  "JCS168 (doc/classes/JAVA-DEFERRED-TRIAGE.md, \"As built: JCS167 slices 2-3 (write-ahead)\"): the
+  default serialVersionUID of k (class n) when it is Serializable without a declared one (a static
+  serialVersionUID field), neither an enum nor a record (ObjectStreamClass gives those 0), computed from
+  its declaration as javac compiles it (arbace.classes.suid) and handed to the host as the class's
+  ClassInfo.SerialUID: computeDefaultSUID's reflection over an interpreted class sees the members the
+  interpreter publishes, not javac's synthetic ones."
+  [^arbace.lang.Compiler$CF$Klass k n]
+  (let [d (a/decl n)]
+    (when (and (.-cls k) (not (.-fnClass k)) (not (.-record k))
+               (not (#{:enum :record} (:kind d))) (not (:enum-body d))
+               (.implementsClass k java.io.Serializable)
+               (not (some #(and (= "serialVersionUID" (:name %)) (has? (:flags %) ACC_STATIC)) (:fields d))))
+      (.setSerialUID (host) k (long (suid/default-suid n))))))
+
+(defn permitted
+  "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): the permitted subclasses of class n of the compilation (internal names; order
+  its classes in definition order) when it is sealed, as javac's PermittedSubclasses attribute names them, else nil: a
+  class its forms declare sealed, its permits clause's classes (the forms' :permits), or with none its direct subtypes
+  the compilation declares (javac infers those of its compilation unit) in definition order; an enum with a constant's
+  class body (JLS 8.9: implicitly sealed), those classes. As j2g's (arbace.j2g.out/permits), which sees the world."
+  [n order]
+  (let [d (a/decl n)
+        direct? (fn [c] (let [cd (a/decl c)] (or (= n (:super cd)) (some #{n} (:interfaces cd)))))
+        bodies (when (= :enum (:kind d)) (seq (filter #(and (:enum-body (a/decl %)) (direct? %)) order)))]
+    (when (or (:sealed (:meta d)) bodies)
+      (vec (or (seq (:permits d)) bodies (filter direct? order))))))
+
+(defn define!
+  "Compiles Java forms (each the rest of a defclass form) in namespace ns as one compilation,
+  the sibling Java forms entered as declarations, into interpreted classes. Returns [[dotted-name
+  Class] ...] of the top-level classes (the Class nil on the JVM's test host)."
+  [ns forms siblings]
+  (binding [env/*compile-set* (atom {})
+            a/*unit* {:order (atom []) :counters (atom {}) :switch-maps (atom {})
+                      :switch-holders (atom {}) :source-tried (atom #{})
+                      :assert-holders (atom {}) :holder-first (atom {})}]
+    (with-redefs [a/accessorize (fn [_ node] node)]
+     (binding [a/*accessors* false]
+      (let [names (analyze-forms ns forms siblings)
+            order (vec (remove #(or (:declared-only (a/decl %)) (:switch-holder (a/decl %))) @(:order a/*unit*)))
+            sorted (#'a/supertypes-first order)
+            ks (into {} (for [n order] [n (make-klass n)]))]
+        (binding [*klasses* ks]
+          (doseq [n sorted] (layout! (ks n) n))
+          (doseq [n sorted]
+            (let [^arbace.lang.Compiler$CF$Klass k (ks n)]
+              (set! (.-cls k) (.define (host) k))
+              (set! (.-info k) (assoc (.-info k) :compile-set @env/*compile-set* :klasses ks))))
+          ;; their lambdas' classes named from 1 again (lambda-counts)
+          (swap! lambda-counts #(apply dissoc % order))
+          (doseq [n sorted] (serial-new! (ks n) n))
+          (doseq [n sorted] (serial-uid! (ks n) n))
+          (doseq [n sorted] (vtable! (ks n)))
+          ;; fn classes: their variadic arity by name (CF$FnObj)
+          (doseq [n order
+                  :let [^arbace.lang.Compiler$CF$Klass k (ks n)]
+                  :when (.-fnClass k)
+                  [key m] (.-vtable k)
+                  :when (str/starts-with? key "doInvoke(")]
+            (.put (.-vtable k) "doInvoke" m))
+          ;; every body, as the JVM compiles them all; but one that refers to a sibling class
+          ;; (SPEC §9.2), defined by a later form of the top-level do, is built on its first
+          ;; call, as the JVM resolves the sibling's name when the code first runs it
+          (binding [*eager* true]
+            (doseq [n order
+                    :let [^arbace.lang.Compiler$CF$Klass k (ks n)]]
+              (doseq [[_ ^arbace.lang.Compiler$CF$Meth m] (concat (.-methods k) (.-ctors k))
+                      :when (not (has? (.-flags m) ACC_ABSTRACT))]
+                (try (.ensure m)
+                     (catch Throwable e (when-not (pending? e) (throw e)))))
+              (clinit! k n)))
+          (doseq [n sorted] (publish! (ks n)))
+          (doseq [n sorted
+                  :let [d (a/decl n)]
+                  :when (= :member (:nesting d))
+                  :let [o (ks (:outer d))]
+                  :when (and o (.-cls ^arbace.lang.Compiler$CF$Klass o))]
+            (.outer (host) (ks n) (.-cls ^arbace.lang.Compiler$CF$Klass o) (str (:simple d))))
+          ;; JBS54 (a): the sealed classes' permitted subclasses, by binary name (jrt finds them at each
+          ;; Class.getPermittedSubclasses: one a later compilation defines too, as the JVM loads it then)
+          (doseq [n sorted
+                  :let [^arbace.lang.Compiler$CF$Klass k (ks n)]
+                  :when (.-cls k)
+                  :let [ps (permitted n order)]
+                  :when ps]
+            (.permits (host) k (into-array String (map #(str/replace % "/" ".") ps))))
+          ;; the classes' RUNTIME-visible annotations (F14), jrt's to decode on first use
+          (doseq [n sorted
+                  :let [^arbace.lang.Compiler$CF$Klass k (ks n)]
+                  :when (.-cls k)
+                  :let [data (try (annot/class-data n :members true) (catch Exception _ nil))]
+                  :when data]
+            (.annotations (host) k data))
+          (doseq [n sorted
+                  :let [^arbace.lang.Compiler$CF$Klass k (ks n)]
+                  :when (= :enum (:kind (a/decl n)))]
+            (.setEnum (host) k (.declared k (str "values()[" (t/internal->desc n)))))
+          (doseq [n order
+                  :let [^arbace.lang.Compiler$CF$Klass k (ks n)]]
+            (when (.-cls k)
+              (swap! env/defined assoc n (assoc (a/decl n) :class (.-cls k) :loader nil))))
+          (swap! registry merge ks)
+          ;; the classes of earlier forms of the do whose members' types name these (SA90 (b))
+          (doseq [n order] (republish! n ks))
+          (mapv (fn [n] [(str/replace n "/" ".") (.-cls ^arbace.lang.Compiler$CF$Klass (ks n))]) names)))))))
+
+(defn compile-and-load!
+  "arbace.classes.compiler/compile-and-load! of the Go build (arbace.classes.native's
+  compiler): the classes interpreted."
+  [ns forms & {:keys [siblings]}]
+  (define! ns forms siblings))
+
+;; the Go build's host (Compiler$CFGo), unless one is set (the JVM's tests set the test host)
+(when (nil? arbace.lang.Compiler$CF$Rt/HOST)
+  (when-let [c (try (Class/forName "arbace.lang.Compiler$CFGo$GoHost") (catch Throwable _ nil))]
+    (arbace.lang.Compiler$CF$Rt/setHost (.newInstance ^Class c))))

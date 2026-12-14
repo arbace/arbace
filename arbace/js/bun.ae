@@ -1,0 +1,107 @@
+(ns arbace.js.bun
+  "The Bun samples' judge (doc/js/SPEC.md §17.2's JS10.1): Arbace's own Bun samples (test/js/bun-apps/NAME, rows app/NAME)
+  and jsi's own Bun cases (test/js/own/bun-NAME, rows own/bun-NAME) run by the Bun driver (bin/jsi bun --check,
+  bin/lib/jsi/bun.bash), each row judged there by its own statement (want.out, want.status, want.err); here the rows held
+  to the record and the classes, the controls to their verdicts.
+
+    check WORK RESULTS CLASSES MODE
+            WORK/rows.tsv (ID<TAB>pass|skip|fail<TAB>REASON, one a row) and WORK/controls.tsv (ID<TAB>held|BROKEN<TAB>REASON, one a
+            control: test/js/controls-bun.txt's, each judged by the rows' own judge); the rows sorted into WORK/results.edn,
+            every one not :pass in a class of CLASSES (goi's format: :ids, else :match); MODE record: RESULTS written from a
+            run whose controls hold and whose rows are classed, check: held to RESULTS. JS10.10: essential (bin/jsi bun --check
+            --essential, test/js/essential-bun.txt): each row held to RESULTS' row of its ID, nothing recorded. As JS7.8's page
+            rows: a row that passes named by a class's :ids fails the check (nothing passing is classed); a controls.tsv line
+            ID<TAB>classed<TAB>SUBJECT (the mode classed) is held when that rule catches SUBJECT's row with a class naming it added.
+
+  No engine and no Bun: the statements are the samples' own, written from Bun's documented behaviour."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- slurp-text ^String [^String path]
+  (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- spit-text [^String path ^String s]
+  (let [f (java.io.File. path)] (when-let [d (.getParentFile f)] (.mkdirs d))
+    (with-open [o (java.io.FileOutputStream. f)] (.write o (.getBytes s java.nio.charset.StandardCharsets/UTF_8)))))
+
+(defn- exists? [^String path] (.exists (java.io.File. path)))
+
+(defn- tsv [path] (vec (for [^String l (str/split-lines (slurp-text path)) :when (not= "" l)] (vec (.split l "\t" -1)))))
+
+(defn- class-of [classes [id result reason]]
+  (or (some (fn [c] (when (some #{id} (:ids c)) (:id c))) classes)
+      (some (fn [c] (when (some #(re-find % (str reason)) (:match c)) (:id c))) classes)))
+
+(defn- classed-passing
+  "JS10.10 (JS7.8's rule): a problem for each row of rows that passes and that a class's :ids names (a class left behind by a fix)"
+  [classes rows]
+  (vec (for [[id result] rows :when (= :pass result) c classes :when (some #{id} (:ids c))]
+         (str "class " (:id c) " names " id ", which passes"))))
+
+(defn- classed-control
+  "the control mode classed (JS10.10): its controls.tsv line [ID classed SUBJECT] judged: held when the rule that nothing passing
+  is classed catches SUBJECT's row with a class naming it added, else BROKEN"
+  [classes rows [id _ subj]]
+  (let [r (some #(when (= subj (first %)) %) rows)
+        ps (when r (classed-passing (conj classes {:id :control-classed :ids [subj]}) [r]))]
+    (cond (nil? r) [id "BROKEN" (str "no row " subj)]
+          (seq ps) [id "held" (str "fails as it must: " (first ps))]
+          :else [id "BROKEN" (str "must fail: " subj " " (name (second r)) " not caught")])))
+
+(defn- results-text [rows]
+  (str ";; The Bun samples on jsi's Bun host (doc/js/SPEC.md §17.2's JS10.1, queue 663): Arbace's own samples\n"
+       ";; (test/js/bun-apps/NAME, rows app/NAME) and jsi's own Bun cases (test/js/own/bun-NAME, rows own/bun-NAME), run by\n"
+       ";; the Bun driver (bin/jsi bun) in a sandbox of mounts, each judged by its own statement (want.out, want.status,\n"
+       ";; want.err): :pass, :skip or :fail with the reason, classed in test/js/divergences-bun.edn. None of Bun's own tests\n"
+       ";; (JS11.1's). Written by `bin/jsi bun --check --record`. Read with the Clojure reader.\n"
+       ";; (verdict own)\n"
+       "[\n" (apply str (for [r rows] (str "[" (pr-str (first r)) " " (pr-str (second r)) " " (pr-str (nth r 2)) "]\n"))) "]\n"))
+
+(defn check [work results-path classes-path mode]
+  (let [record (= mode "record")
+        rows (vec (sort-by first (for [[id res reason] (tsv (str work "/rows.tsv"))]
+                                   [id (keyword res) (or reason "")])))
+        ;; (JS11.1's classes, :scope :check-bun, are Bun's own tests': arbace.js.buncheck's)
+        classes (remove #(= :check-bun (:scope %)) (if (exists? classes-path) (read-string (slurp-text classes-path)) []))
+        essential (= mode "essential")
+        ctl (tsv (str work "/controls.tsv"))
+        ctl (vec (for [c ctl] (if (= "classed" (second c)) (classed-control classes rows c) c)))
+        stale (classed-passing classes rows)
+        unclassed (vec (for [r rows :when (and (not= :pass (second r)) (nil? (class-of classes r)))] r))
+        broken (remove #(= "held" (second %)) ctl)
+        ok (and (empty? unclassed) (empty? broken) (empty? stale) (seq ctl))
+        summary {:rows (count rows) :pass (count (filter #(= :pass (second %)) rows))
+                 :fail (count (filter #(= :fail (second %)) rows)) :skip (count (filter #(= :skip (second %)) rows))
+                 :controls (count ctl) :controls-held (count (filter #(= "held" (second %)) ctl))}
+        text (results-text rows)]
+    (spit-text (str work "/results.edn") text)
+    (doseq [r rows :when (not= :pass (second r))] (println (str "jsi bun: " (first r) " " (name (second r)) ": " (nth r 2))))
+    (doseq [r unclassed] (println (str "jsi bun: UNCLASSED " (first r))))
+    (doseq [s stale] (println (str "jsi bun: CLASSED PASSING: " s)))
+    (doseq [[id held reason] ctl] (println (str "jsi bun: " held " " id ": " reason)))
+    (println (str "jsi bun: " (pr-str summary)))
+    (cond
+      record (if ok
+               (do (spit-text results-path text) (println (str "jsi bun: recorded " results-path)))
+               (do (println "jsi bun: not recorded: the check fails") (System/exit 1)))
+      (not ok) (System/exit 1)
+      essential
+      (let [want (into {} (map (juxt first identity) (read-string (slurp-text results-path))))
+            bad (vec (for [r rows :when (not= r (want (first r)))] r))]
+        (doseq [r bad] (println (str "jsi bun: differs from the record: " (pr-str (want (first r))) " now " (pr-str r))))
+        (when (seq bad) (System/exit 1)))
+      (not (exists? results-path)) (do (println (str "jsi bun: no record " results-path " (--record writes it)")) (System/exit 1))
+      :else
+      (let [want (read-string (slurp-text results-path))]
+        (when (not= want rows)
+          (let [w (into {} (map (juxt first identity) want)) g (into {} (map (juxt first identity) rows))]
+            (doseq [id (sort (distinct (concat (keys w) (keys g)))) :when (not= (w id) (g id))]
+              (println (str "jsi bun: differs from the record: " (pr-str (w id)) " now " (pr-str (g id))))))
+          (System/exit 1))))
+    (System/exit 0)))
+
+(defn -main [verb & args]
+  (case verb
+    "check" (apply check args)
+    (do (println (str "arbace.js.bun: unknown verb " verb)) (System/exit 2))))

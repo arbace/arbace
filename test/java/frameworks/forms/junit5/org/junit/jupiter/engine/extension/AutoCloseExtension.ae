@@ -1,0 +1,118 @@
+;; Converted from junit-jupiter-engine-5.13.4-sources.jar!org/junit/jupiter/engine/extension/AutoCloseExtension.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'org.junit.jupiter.engine.extension)
+
+(import '(java.lang.reflect Field Method)
+        '(java.util.function Consumer Predicate Supplier)
+        '(org.junit.jupiter.api AutoClose)
+        '(org.junit.jupiter.api.extension AfterAllCallback
+                                          ExtensionConfigurationException
+                                          ExtensionContext
+                                          TestInstancePreDestroyCallback)
+        '(org.junit.platform.commons.logging Logger LoggerFactory)
+        '(org.junit.platform.commons.support AnnotationSupport
+                                             HierarchyTraversalMode
+                                             ModifierSupport
+                                             ReflectionSupport)
+        '(org.junit.platform.commons.util Preconditions ReflectionUtils StringUtils)
+        '(org.junit.platform.engine.support.hierarchical
+           ThrowableCollector
+           ThrowableCollector$Executable))
+
+(defclass AutoCloseExtension
+  :implements [TestInstancePreDestroyCallback AfterAllCallback]
+
+  (field ^:private ^:static ^:final ^Logger logger (LoggerFactory/getLogger AutoCloseExtension))
+
+  (method ^:public preDestroyTestInstance ^void [this ^ExtensionContext context]
+    (let [throwableCollector (ThrowableCollector. (lambda Predicate ^boolean [^Throwable __] false))]
+      (TestInstancePreDestroyCallback/preDestroyTestInstances
+        context
+        (lambda Consumer ^void [testInstance]
+          (AutoCloseExtension/closeFields (.getClass testInstance) testInstance throwableCollector)))
+      (.assertEmpty throwableCollector)))
+
+  (method ^:public afterAll ^void [this ^ExtensionContext context]
+    (let [throwableCollector (ThrowableCollector. (lambda Predicate ^boolean [^Throwable __] false))]
+      (AutoCloseExtension/closeFields (.getRequiredTestClass context) nil throwableCollector)
+      (.assertEmpty throwableCollector)))
+
+  (method ^:private ^:static closeFields ^void [^{:tag (Class ?)} testClass testInstance
+                                                ^ThrowableCollector throwableCollector]
+    (let [^{:tag (Predicate Field)} predicate (if (nil? testInstance)
+                                                  (method-ref
+                                                    Predicate
+                                                    [Field]
+                                                    ModifierSupport/isStatic)
+                                                  (method-ref
+                                                    Predicate
+                                                    [Field]
+                                                    ModifierSupport/isNotStatic))]
+      (.forEach (AnnotationSupport/findAnnotatedFields
+                  testClass
+                  AutoClose
+                  predicate
+                  HierarchyTraversalMode/BOTTOM_UP)
+                (lambda Consumer ^void [^Field field]
+                  (.execute throwableCollector
+                            (lambda ThrowableCollector$Executable ^void []
+                              (AutoCloseExtension/closeField field testInstance)))))))
+
+  (method ^:private ^:static closeField :throws [Exception] ^void [^Field field testInstance]
+    (let [methodName (.value (cast AutoClose
+                                   (.get (AnnotationSupport/findAnnotation field AutoClose))))
+          ^{:tag (Class ?)} fieldType (.getType field)]
+      (AutoCloseExtension/checkCondition (StringUtils/isNotBlank methodName)
+                                         "@AutoClose on field %s must specify a method name."
+                                         field)
+      (AutoCloseExtension/checkCondition (not (.isPrimitive fieldType))
+                                         "@AutoClose is not supported on primitive field %s."
+                                         field)
+      (AutoCloseExtension/checkCondition (not (.isArray fieldType))
+                                         "@AutoClose is not supported on array field %s."
+                                         field)
+      (let [fieldValue (.get (ReflectionSupport/tryToReadFieldValue field testInstance))]
+        (if (nil? fieldValue)
+            (.warn logger
+                   (lambda Supplier ^String []
+                     (String/format "Cannot @AutoClose field %s because it is null."
+                                    (new Object/1 [(AutoCloseExtension/getQualifiedName field)]))))
+            (AutoCloseExtension/invokeCloseMethod field fieldValue (.trim methodName))))))
+
+  (method ^:private ^:static invokeCloseMethod :throws [Exception] ^void [^Field field target
+                                                                          ^String methodName]
+    (if (and (instance? AutoCloseable target) (.equals "close" methodName))
+        (.close (cast AutoCloseable target))
+        (let [^{:tag (Class ?)} targetType (.getClass target)
+              ^:mutable closeMethod (cast
+                                      Method
+                                      (.orElseThrow
+                                        (ReflectionSupport/findMethod
+                                          targetType
+                                          methodName
+                                          (new Class/1 []))
+                                        (lambda Supplier ^ExtensionConfigurationException []
+                                          (ExtensionConfigurationException.
+                                            (String/format
+                                              "Cannot @AutoClose field %s because %s does not define method %s()."
+                                              (new
+                                                Object/1
+                                                [(AutoCloseExtension/getQualifiedName field)
+                                                 (.getName targetType)
+                                                 methodName]))))))]
+          (set! closeMethod (ReflectionUtils/getInterfaceMethodIfPossible closeMethod targetType))
+          (ReflectionSupport/invokeMethod closeMethod target))))
+
+  (method ^:private ^:static checkCondition ^void [^boolean condition ^String messageFormat
+                                                   ^Field field]
+    (Preconditions/condition condition
+                             (lambda Supplier ^String []
+                               (String/format messageFormat
+                                              (new
+                                                Object/1
+                                                [(AutoCloseExtension/getQualifiedName field)])))))
+
+  (method ^:private ^:static getQualifiedName ^String [^Field field]
+    (let [^:mutable typeName (.getCanonicalName (.getDeclaringClass field))]
+      (when (nil? typeName) (set! typeName (.getTypeName (.getDeclaringClass field))))
+      (java-str typeName "." (.getName field)))))

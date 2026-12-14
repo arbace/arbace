@@ -1,0 +1,111 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11KeyFactory.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security GeneralSecurityException
+                        InvalidKeyException
+                        Key
+                        KeyFactory
+                        KeyFactorySpi
+                        PrivateKey
+                        PublicKey)
+        '(java.security.spec InvalidKeySpecException KeySpec PKCS8EncodedKeySpec X509EncodedKeySpec)
+        '(java.util HashMap Locale Map)
+        '(sun.security.pkcs11.wrapper PKCS11Constants PKCS11Exception))
+
+(defclass ^:abstract P11KeyFactory
+  :extends KeyFactorySpi
+
+  (field ^:final ^Token token)
+
+  (field ^:final ^String algorithm)
+
+  (constructor [this ^Token token ^String algorithm]
+    (super.)
+    (set! (.-token this) token)
+    (set! (.-algorithm this) algorithm))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String Long)} keyTypes)
+
+  (static-initializer
+    (set! keyTypes (^{:type-args [String Long]} HashMap.))
+    (P11KeyFactory/addKeyType "RSA" PKCS11Constants/CKK_RSA)
+    (P11KeyFactory/addKeyType "DSA" PKCS11Constants/CKK_DSA)
+    (P11KeyFactory/addKeyType "DH" PKCS11Constants/CKK_DH)
+    (P11KeyFactory/addKeyType "EC" PKCS11Constants/CKK_EC))
+
+  (method ^:private ^:static addKeyType ^void [^String name ^long id]
+    (let [l (Long/valueOf id)]
+      (.put keyTypes name l)
+      (.put keyTypes (.toUpperCase name Locale/ENGLISH) l)))
+
+  (method ^:static getPKCS11KeyType ^long [^String algorithm]
+    (let [kt (cast Long (.get keyTypes algorithm))] (if (some? kt) (.longValue kt) -1)))
+
+  (method ^:static convertKey :throws [InvalidKeyException] ^P11Key [^Token token ^Key key
+                                                                     ^String algorithm]
+    (cast P11Key (.engineTranslateKey (.getKeyFactory token algorithm) key)))
+
+  (method ^:protected ^:final engineGetKeySpec :type-params [(T extends KeySpec)] :throws [InvalidKeySpecException] ^T [this
+                                                                                                                        ^Key key
+                                                                                                                        ^{:tag (Class T)} keySpec]
+    (.ensureValid token)
+    (when (or (nil? key) (nil? keySpec))
+      (throw (InvalidKeySpecException. "key and keySpec must not be null")))
+    (when (or (.isAssignableFrom keySpec PKCS8EncodedKeySpec)
+              (.isAssignableFrom keySpec X509EncodedKeySpec))
+      (try
+        (return (.getKeySpec (.implGetSoftwareFactory this) key keySpec))
+        (catch GeneralSecurityException e
+          (throw (InvalidKeySpecException. "Could not encode key" e)))))
+    (let [^:mutable ^P11Key p11Key nil]
+      (try
+        (set! p11Key (cast P11Key (.engineTranslateKey this key)))
+        (catch InvalidKeyException e (throw (InvalidKeySpecException. "Could not convert key" e))))
+      (let [session (new Session/1 1)]
+        (try
+          (if (.isPublic p11Key)
+              (.implGetPublicKeySpec this p11Key keySpec session)
+              (.implGetPrivateKeySpec this p11Key keySpec session))
+          (catch PKCS11Exception e
+            (throw (InvalidKeySpecException. "Could not generate KeySpec" e)))
+          (finally (aset session 0 (.releaseSession token (aget session 0))))))))
+
+  (method ^:protected ^:final engineTranslateKey :throws [InvalidKeyException] ^Key [this ^Key key]
+    (.ensureValid token)
+    (when (nil? key) (throw (InvalidKeyException. "Key must not be null")))
+    (when-not (.equals (.getAlgorithm key) (.-algorithm this))
+      (throw (InvalidKeyException. (java-str "Key algorithm must be " algorithm))))
+    (when-instance [^P11Key p11Key key] (when (identical? (.-token p11Key) token) (return key)))
+    (let [p11Key (.get (.-privateCache token) key)]
+      (cond
+        (some? p11Key) p11Key
+        (instance? PublicKey key)
+          (let [publicKey (.implTranslatePublicKey this (cast PublicKey key))]
+            (.put (.-privateCache token) key (cast P11Key publicKey))
+            publicKey)
+        (instance? PrivateKey key)
+          (let [privateKey (.implTranslatePrivateKey this (cast PrivateKey key))]
+            (.put (.-privateCache token) key (cast P11Key privateKey))
+            privateKey)
+        :else (throw (InvalidKeyException. "Key must be instance of PublicKey or PrivateKey")))))
+
+  (method ^:abstract implGetPublicKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                                      InvalidKeySpecException] ^T [this
+                                                                                                                   ^P11Key key
+                                                                                                                   ^{:tag (Class T)} keySpec
+                                                                                                                   ^Session/1 session])
+
+  (method ^:abstract implGetPrivateKeySpec :type-params [(T extends KeySpec)] :throws [PKCS11Exception
+                                                                                       InvalidKeySpecException] ^T [this
+                                                                                                                    ^P11Key key
+                                                                                                                    ^{:tag (Class T)} keySpec
+                                                                                                                    ^Session/1 session])
+
+  (method ^:abstract implTranslatePublicKey :throws [InvalidKeyException] ^PublicKey [this
+                                                                                      ^PublicKey key])
+
+  (method ^:abstract implTranslatePrivateKey :throws [InvalidKeyException] ^PrivateKey [this
+                                                                                        ^PrivateKey key])
+
+  (method ^:abstract implGetSoftwareFactory :throws [GeneralSecurityException] ^KeyFactory [this]))

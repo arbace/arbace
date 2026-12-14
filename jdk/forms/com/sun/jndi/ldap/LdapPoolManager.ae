@@ -1,0 +1,251 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapPoolManager.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.ldap.pool Pool PoolCleaner)
+        '(java.io OutputStream PrintStream)
+        '(java.util Hashtable Locale StringTokenizer)
+        '(javax.naming CommunicationException NamingException)
+        '(javax.naming.ldap Control)
+        '(jdk.internal.misc InnocuousThread))
+
+(defclass ^:public ^:final LdapPoolManager
+  (field ^:private ^:static ^:final ^String DEBUG "com.sun.jndi.ldap.connect.pool.debug")
+
+  (field ^:public ^:static ^:final ^boolean debug
+    (.equalsIgnoreCase "all" (System/getProperty DEBUG)))
+
+  (field ^:public ^:static ^:final ^boolean trace
+    (or debug (.equalsIgnoreCase "fine" (System/getProperty DEBUG))))
+
+  (field ^:private ^:static ^:final ^String POOL_AUTH
+    "com.sun.jndi.ldap.connect.pool.authentication")
+
+  (field ^:private ^:static ^:final ^String POOL_PROTOCOL "com.sun.jndi.ldap.connect.pool.protocol")
+
+  (field ^:private ^:static ^:final ^String MAX_POOL_SIZE "com.sun.jndi.ldap.connect.pool.maxsize")
+
+  (field ^:private ^:static ^:final ^String PREF_POOL_SIZE
+    "com.sun.jndi.ldap.connect.pool.prefsize")
+
+  (field ^:private ^:static ^:final ^String INIT_POOL_SIZE
+    "com.sun.jndi.ldap.connect.pool.initsize")
+
+  (field ^:private ^:static ^:final ^String POOL_TIMEOUT "com.sun.jndi.ldap.connect.pool.timeout")
+
+  (field ^:private ^:static ^:final ^String SASL_CALLBACK "java.naming.security.sasl.callback")
+
+  (field ^:private ^:static ^:final ^int DEFAULT_MAX_POOL_SIZE 0)
+
+  (field ^:private ^:static ^:final ^int DEFAULT_PREF_POOL_SIZE 0)
+
+  (field ^:private ^:static ^:final ^int DEFAULT_INIT_POOL_SIZE 1)
+
+  (field ^:private ^:static ^:final ^int DEFAULT_TIMEOUT 0)
+
+  (field ^:private ^:static ^:final ^String DEFAULT_AUTH_MECHS "none simple")
+
+  (field ^:private ^:static ^:final ^String DEFAULT_PROTOCOLS "plain")
+
+  (field ^:private ^:static ^:final ^int NONE 0)
+
+  (field ^:private ^:static ^:final ^int SIMPLE 1)
+
+  (field ^:private ^:static ^:final ^int DIGEST 2)
+
+  (field ^:private ^:static ^:final ^long idleTimeout)
+
+  (field ^:private ^:static ^:final ^int maxSize)
+
+  (field ^:private ^:static ^:final ^int prefSize)
+
+  (field ^:private ^:static ^:final ^int initSize)
+
+  (field ^:private ^:static ^boolean supportPlainProtocol false)
+
+  (field ^:private ^:static ^boolean supportSslProtocol false)
+
+  (field ^:private ^:static ^:final ^Pool/1 pools (new Pool/1 3))
+
+  (static-initializer
+    (set! maxSize (Integer/getInteger MAX_POOL_SIZE DEFAULT_MAX_POOL_SIZE))
+    (set! prefSize (Integer/getInteger PREF_POOL_SIZE DEFAULT_PREF_POOL_SIZE))
+    (set! initSize (Integer/getInteger INIT_POOL_SIZE DEFAULT_INIT_POOL_SIZE))
+    (set! idleTimeout (Long/getLong POOL_TIMEOUT DEFAULT_TIMEOUT))
+    (let [^:mutable str (System/getProperty POOL_AUTH DEFAULT_AUTH_MECHS)
+          ^:mutable parser (StringTokenizer. str)
+          ^:mutable count (.countTokens parser)
+          ^:mutable ^String mech nil
+          ^:mutable ^int p 0]
+      (loop [^int i 0]
+        (when (< i count)
+          (set! mech (.toLowerCase (.nextToken parser) Locale/ENGLISH))
+          (when (.equals mech "anonymous") (set! mech "none"))
+          (set! p (LdapPoolManager/findPool mech))
+          (if (and (>= p 0) (nil? (aget pools p)))
+              (do (aset pools p (Pool. initSize prefSize maxSize)) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))))
+      (set! str (System/getProperty POOL_PROTOCOL DEFAULT_PROTOCOLS))
+      (set! parser (StringTokenizer. str))
+      (set! count (.countTokens parser))
+      (let [^:mutable ^String proto nil]
+        (loop [^int i 0]
+          (when (< i count)
+            (set! proto (.nextToken parser))
+            (cond
+              (.equalsIgnoreCase "plain" proto)
+                (do (set! supportPlainProtocol true) (recur (unchecked-inc-int i)))
+              (.equalsIgnoreCase "ssl" proto)
+                (do (set! supportSslProtocol true) (recur (unchecked-inc-int i)))
+              :else (recur (unchecked-inc-int i)))))
+        (when (> idleTimeout 0) (LdapPoolManager/startCleanerThread))
+        (when debug (LdapPoolManager/showStats System/err)))))
+
+  (method ^:private ^:static startCleanerThread ^void []
+    (let [t (InnocuousThread/newSystemThread "LDAP PoolCleaner" (PoolCleaner. idleTimeout pools))]
+      (java-assert (nil? (.getContextClassLoader t)))
+      (.setDaemon t true)
+      (.start t)))
+
+  (constructor ^:private [this])
+
+  (method ^:private ^:static findPool ^int [^String mech]
+    (cond
+      (.equalsIgnoreCase "none" mech) NONE
+      (.equalsIgnoreCase "simple" mech) SIMPLE
+      (.equalsIgnoreCase "digest-md5" mech) DIGEST
+      :else -1))
+
+  (method ^:static isPoolingAllowed :throws [NamingException] ^boolean [^String socketFactory
+                                                                        ^OutputStream trace
+                                                                        ^String authMech
+                                                                        ^String protocol
+                                                                        ^{:tag (Hashtable ? ?)} env]
+    (if (or (or (and (some? trace) (not debug)) (and (nil? protocol) (not supportPlainProtocol)))
+            (and (.equalsIgnoreCase "ssl" protocol) (not supportSslProtocol)))
+        (do
+          (LdapPoolManager/d "Pooling disallowed due to tracing or unsupported pooling of protocol")
+          false)
+        (let [COMPARATOR "java.util.Comparator"
+              ^:mutable foundSockCmp false]
+          (when (and (some? socketFactory)
+                     (not (.equals socketFactory LdapCtx/DEFAULT_SSL_FACTORY)))
+            (try
+              (let [^{:tag (Class ?)} socketFactoryClass (Class/forName
+                                                           socketFactory
+                                                           true
+                                                           (.getContextClassLoader
+                                                             (Thread/currentThread)))
+                    ^{:tag (array (Class ?))} interfaces (.getInterfaces socketFactoryClass)]
+                (loop [^int i 0]
+                  (if (< i (alength interfaces))
+                      (if (.equals (.getCanonicalName (aget interfaces i)) COMPARATOR)
+                          (do (set! foundSockCmp true) (recur (unchecked-inc-int i)))
+                          (recur (unchecked-inc-int i)))
+                      nil)))
+              (catch Exception e
+                (let [ce (CommunicationException. "Loading the socket factory")]
+                  (.setRootCause ce e)
+                  (throw ce))))
+            (when-not foundSockCmp (return false)))
+          (let [p (LdapPoolManager/findPool authMech)]
+            (if (or (< p 0) (nil? (aget pools p)))
+                (do (LdapPoolManager/d "authmech not found: " authMech) false)
+                (do
+                  (LdapPoolManager/d "using authmech: " authMech)
+                  (switch p
+                    (NONE SIMPLE) (return true)
+                    DIGEST (return (or (nil? env) (nil? (.get env SASL_CALLBACK)))))
+                  false))))))
+
+  (method ^:static getLdapClient :throws [NamingException] ^LdapClient [^String host ^int port
+                                                                        ^String socketFactory
+                                                                        ^int connTimeout
+                                                                        ^int readTimeout
+                                                                        ^OutputStream trace
+                                                                        ^int version
+                                                                        ^String authMech
+                                                                        ^Control/1 ctls
+                                                                        ^String protocol
+                                                                        ^String user passwd
+                                                                        ^{:tag (Hashtable ? ?)} env]
+    (let [^:mutable ^ClientId id nil
+          ^:mutable ^Pool pool nil
+          p (LdapPoolManager/findPool authMech)]
+      (when (or (< p 0) (nil? (set! pool (aget pools p))))
+        (throw (IllegalArgumentException.
+                 (java-str "Attempting to use pooling for an unsupported mechanism: " authMech))))
+      (switch p
+        NONE (set! id (ClientId. version host port protocol ctls trace socketFactory))
+        SIMPLE
+          (set! id
+                (SimpleClientId. version host port protocol ctls trace socketFactory user passwd))
+        DIGEST
+          (set! id
+                (DigestClientId. version
+                                 host
+                                 port
+                                 protocol
+                                 ctls
+                                 trace
+                                 socketFactory
+                                 user
+                                 passwd
+                                 env)))
+      (cast LdapClient
+            (.getPooledConnection pool
+                                  id
+                                  connTimeout
+                                  (LdapClientFactory.
+                                    host
+                                    port
+                                    socketFactory
+                                    connTimeout
+                                    readTimeout
+                                    trace)))))
+
+  (method ^:public ^:static showStats ^void [^PrintStream out]
+    (.println out "***** start *****")
+    (.println out (java-str "idle timeout: " idleTimeout))
+    (.println out (java-str "maximum pool size: " maxSize))
+    (.println out (java-str "preferred pool size: " prefSize))
+    (.println out (java-str "initial pool size: " initSize))
+    (.println out
+              (java-str "protocol types: "
+                        (if supportPlainProtocol "plain " "")
+                        (if supportSslProtocol "ssl" "")))
+    (.println out
+              (java-str "authentication types: "
+                        (if (some? (aget pools NONE)) "none " "")
+                        (if (some? (aget pools SIMPLE)) "simple " "")
+                        (if (some? (aget pools DIGEST)) "DIGEST-MD5 " "")))
+    (loop [^int i 0]
+      (if (< i (alength pools))
+          (if (some? (aget pools i))
+              (do
+                (.println out
+                          (java-str (cond
+                                      (== i NONE) "anonymous pools"
+                                      (== i SIMPLE) "simple auth pools"
+                                      (== i DIGEST) "digest pools"
+                                      :else "")
+                                    ":"))
+                (.showStats (aget pools i) out)
+                (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil))
+    (.println out "***** end *****"))
+
+  (method ^:public ^:static expire ^void [^long threshold]
+    (loop [^int i 0]
+      (if (< i (alength pools))
+          (if (some? (aget pools i))
+              (do (.expire (aget pools i) threshold) (recur (unchecked-inc-int i)))
+              (recur (unchecked-inc-int i)))
+          nil)))
+
+  (method ^:private ^:static d ^void [^String msg]
+    (when debug (.println System/err (java-str "LdapPoolManager: " msg))))
+
+  (method ^:private ^:static d ^void [^String msg ^String o]
+    (when debug (.println System/err (java-str "LdapPoolManager: " msg o)))))

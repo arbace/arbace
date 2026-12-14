@@ -1,0 +1,555 @@
+;; Converted from jdk26u src/java.naming/share/classes/com/sun/jndi/ldap/LdapReferralContext.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.jndi.ldap)
+
+(import '(com.sun.jndi.toolkit.dir SearchFilter)
+        '(com.sun.naming.internal NamingManagerHelper ObjectFactoriesFilter)
+        '(java.util Hashtable StringTokenizer)
+        '(java.util.function Predicate)
+        '(javax.naming Binding
+                       CompositeName
+                       Context
+                       InvalidNameException
+                       Name
+                       NameClassPair
+                       NameParser
+                       NamingEnumeration
+                       NamingException
+                       NotContextException
+                       Reference
+                       StringRefAddr)
+        '(javax.naming.directory Attributes DirContext ModificationItem SearchControls SearchResult)
+        '(javax.naming.ldap Control ExtendedRequest ExtendedResponse LdapContext))
+
+(defclass ^:final LdapReferralContext
+  :implements [DirContext LdapContext]
+
+  (field ^:private ^DirContext refCtx nil)
+
+  (field ^:private ^Name urlName nil)
+
+  (field ^:private ^String urlAttrs nil)
+
+  (field ^:private ^String urlScope nil)
+
+  (field ^:private ^String urlFilter nil)
+
+  (field ^:private ^LdapReferralException refEx nil)
+
+  (field ^:private ^boolean skipThisReferral false)
+
+  (field ^:private ^int hopCount 1)
+
+  (field ^:private ^NamingException previousEx nil)
+
+  (constructor :throws [NamingException] [this ^LdapReferralException ex
+                                          ^:mutable ^{:tag (Hashtable ? ?)} env ^Control/1 connCtls
+                                          ^Control/1 reqCtls ^String nextName
+                                          ^boolean skipThisReferral ^int handleReferrals]
+    (set! refEx ex)
+    (when-not (set! (.-skipThisReferral this) skipThisReferral)
+      (let [^:mutable ^String referral nil]
+        (cond
+          (some? env)
+            (do
+              (set! env (cast Hashtable (.clone env)))
+              (when (nil? connCtls) (.remove env LdapCtx/BIND_CONTROLS)))
+          (some? connCtls) (set! env (^{:type-args [String Control/1]} Hashtable. 5)))
+        (when (some? connCtls)
+          (let [copiedCtls (new Control/1 (alength connCtls))]
+            (System/arraycopy connCtls 0 copiedCtls 0 (alength connCtls))
+            (.put env LdapCtx/BIND_CONTROLS copiedCtls)))
+        (while true
+          (try
+            (set! referral (.getNextReferral refEx))
+            (when (nil? referral)
+              (if (some? previousEx)
+                  (throw (cast NamingException (.fillInStackTrace previousEx)))
+                  (throw (NamingException. "Illegal encoding: referral is empty"))))
+            (catch LdapReferralException e
+              (if (== handleReferrals LdapClient/LDAP_REF_THROW)
+                  (throw e)
+                  (do (set! refEx e) (continue)))))
+          (let [ref (Reference. "javax.naming.directory.DirContext" (StringRefAddr. "URL" referral))
+                ^:mutable ^Object obj nil]
+            (try
+              (set! obj
+                    (NamingManagerHelper/getObjectInstance
+                      ref
+                      nil
+                      nil
+                      env
+                      (method-ref Predicate [Class] ObjectFactoriesFilter/checkLdapFilter)))
+              (catch NamingException e
+                (when (== handleReferrals LdapClient/LDAP_REF_THROW) (throw e))
+                (set! previousEx e)
+                (continue))
+              (catch Exception e
+                (let [e2 (NamingException. "problem generating object using object factory")]
+                  (.setRootCause e2 e)
+                  (throw e2))))
+            (if (instance? DirContext obj)
+                (do
+                  (set! refCtx (cast DirContext obj))
+                  (when (and (instance? LdapContext refCtx) (some? reqCtls))
+                    (.setRequestControls (cast LdapContext refCtx) reqCtls))
+                  (.initDefaults this referral nextName)
+                  (break))
+                (let [^NamingException ne (NotContextException.
+                                            (java-str "Cannot create context for: " referral))]
+                  (.setRemainingName ne (.add (CompositeName.) nextName))
+                  (throw ne))))))))
+
+  (method ^:private initDefaults :throws [NamingException] ^void [this ^String referral
+                                                                  ^String nextName]
+    (let [^:mutable ^String urlString nil]
+      (try
+        (let [url (LdapURL. referral)]
+          (set! urlString (.getDN url))
+          (set! urlAttrs (.getAttributes url))
+          (set! urlScope (.getScope url))
+          (set! urlFilter (.getFilter url)))
+        (catch NamingException e
+          (set! urlString referral)
+          (set! urlAttrs (set! urlScope (set! urlFilter nil)))))
+      (if (nil? urlString) (set! urlString nextName) (set! urlString ""))
+      (if (nil? urlString)
+          (set! urlName nil)
+          (set! urlName
+                (if (.isEmpty urlString) ^Name (CompositeName.) (.add (CompositeName.) urlString))))))
+
+  (method ^:public close :throws [NamingException] ^void [this]
+    (when (some? refCtx) (.close refCtx) (set! refCtx nil))
+    (set! refEx nil))
+
+  (method setHopCount ^void [this ^int hopCount]
+    (set! (.-hopCount this) hopCount)
+    (when-instance [^LdapCtx ldapCtx refCtx] (.setHopCount ldapCtx hopCount)))
+
+  (method ^:public lookup :throws [NamingException] [this ^String name]
+    (.lookup this (.toName this name)))
+
+  (method ^:public lookup :throws [NamingException] [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.lookup refCtx (.overrideName this name)))
+
+  (method ^:public bind :throws [NamingException] ^void [this ^String name obj]
+    (.bind this (.toName this name) obj))
+
+  (method ^:public bind :throws [NamingException] ^void [this ^Name name obj]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.bind refCtx (.overrideName this name) obj))
+
+  (method ^:public rebind :throws [NamingException] ^void [this ^String name obj]
+    (.rebind this (.toName this name) obj))
+
+  (method ^:public rebind :throws [NamingException] ^void [this ^Name name obj]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.rebind refCtx (.overrideName this name) obj))
+
+  (method ^:public unbind :throws [NamingException] ^void [this ^String name]
+    (.unbind this (.toName this name)))
+
+  (method ^:public unbind :throws [NamingException] ^void [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.unbind refCtx (.overrideName this name)))
+
+  (method ^:public rename :throws [NamingException] ^void [this ^String oldName ^String newName]
+    (.rename this (.toName this oldName) (.toName this newName)))
+
+  (method ^:public rename :throws [NamingException] ^void [this ^Name oldName ^Name newName]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.rename refCtx (.overrideName this oldName) (.toName this (.getNewRdn refEx))))
+
+  (method ^:public list :throws [NamingException] ^{:tag (NamingEnumeration NameClassPair)} [this
+                                                                                             ^String name]
+    (.list this (.toName this name)))
+
+  (method ^:public list :throws [NamingException] ^{:tag (NamingEnumeration NameClassPair)} [this
+                                                                                             ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (try
+      (let [^:mutable ^{:tag (NamingEnumeration NameClassPair)} ne nil]
+        (if (and (some? urlScope) (.equals urlScope "base"))
+            (let [cons (SearchControls.)]
+              (.setReturningObjFlag cons true)
+              (.setSearchScope cons SearchControls/OBJECT_SCOPE)
+              (set! ne (.search refCtx (.overrideName this name) "(objectclass=*)" cons)))
+            (set! ne (.list refCtx (.overrideName this name))))
+        (.setNameResolved refEx true)
+        (.appendUnprocessedReferrals (cast ReferralEnumeration ne) refEx)
+        ne)
+      (catch LdapReferralException e
+        (.appendUnprocessedReferrals e refEx)
+        (throw (cast NamingException (.fillInStackTrace e))))
+      (catch NamingException e
+        (when (and (some? refEx) (not (.hasMoreReferrals refEx))) (.setNamingException refEx e))
+        (if (and (some? refEx) (or (.hasMoreReferrals refEx) (.hasMoreReferralExceptions refEx)))
+            (throw (cast NamingException
+                         (.fillInStackTrace (.appendUnprocessedReferrals refEx nil))))
+            (throw e)))))
+
+  (method ^:public listBindings :throws [NamingException] ^{:tag (NamingEnumeration Binding)} [this
+                                                                                               ^String name]
+    (.listBindings this (.toName this name)))
+
+  (method ^:public listBindings :throws [NamingException] ^{:tag (NamingEnumeration Binding)} [this
+                                                                                               ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (try
+      (let [^:mutable ^{:tag (NamingEnumeration Binding)} be nil]
+        (if (and (some? urlScope) (.equals urlScope "base"))
+            (let [cons (SearchControls.)]
+              (.setReturningObjFlag cons true)
+              (.setSearchScope cons SearchControls/OBJECT_SCOPE)
+              (set! be (.search refCtx (.overrideName this name) "(objectclass=*)" cons)))
+            (set! be (.listBindings refCtx (.overrideName this name))))
+        (.setNameResolved refEx true)
+        (.appendUnprocessedReferrals (cast ReferralEnumeration be) refEx)
+        be)
+      (catch LdapReferralException e
+        (.appendUnprocessedReferrals e refEx)
+        (throw (cast NamingException (.fillInStackTrace e))))
+      (catch NamingException e
+        (when (and (some? refEx) (not (.hasMoreReferrals refEx))) (.setNamingException refEx e))
+        (if (and (some? refEx) (or (.hasMoreReferrals refEx) (.hasMoreReferralExceptions refEx)))
+            (throw (cast NamingException
+                         (.fillInStackTrace (.appendUnprocessedReferrals refEx nil))))
+            (throw e)))))
+
+  (method ^:public destroySubcontext :throws [NamingException] ^void [this ^String name]
+    (.destroySubcontext this (.toName this name)))
+
+  (method ^:public destroySubcontext :throws [NamingException] ^void [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.destroySubcontext refCtx (.overrideName this name)))
+
+  (method ^:public createSubcontext :throws [NamingException] ^Context [this ^String name]
+    (.createSubcontext this (.toName this name)))
+
+  (method ^:public createSubcontext :throws [NamingException] ^Context [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.createSubcontext refCtx (.overrideName this name)))
+
+  (method ^:public lookupLink :throws [NamingException] [this ^String name]
+    (.lookupLink this (.toName this name)))
+
+  (method ^:public lookupLink :throws [NamingException] [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.lookupLink refCtx (.overrideName this name)))
+
+  (method ^:public getNameParser :throws [NamingException] ^NameParser [this ^String name]
+    (.getNameParser this (.toName this name)))
+
+  (method ^:public getNameParser :throws [NamingException] ^NameParser [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.getNameParser refCtx (.overrideName this name)))
+
+  (method ^:public composeName :throws [NamingException] ^String [this ^String name ^String prefix]
+    (.toString (.composeName this (.toName this name) (.toName this prefix))))
+
+  (method ^:public composeName :throws [NamingException] ^Name [this ^Name name ^Name prefix]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.composeName refCtx name prefix))
+
+  (method ^:public addToEnvironment :throws [NamingException] [this ^String propName propVal]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.addToEnvironment refCtx propName propVal))
+
+  (method ^:public removeFromEnvironment :throws [NamingException] [this ^String propName]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.removeFromEnvironment refCtx propName))
+
+  (method ^:public getEnvironment :throws [NamingException] ^{:tag (Hashtable ? ?)} [this]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.getEnvironment refCtx))
+
+  (method ^:public getAttributes :throws [NamingException] ^Attributes [this ^String name]
+    (.getAttributes this (.toName this name)))
+
+  (method ^:public getAttributes :throws [NamingException] ^Attributes [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.getAttributes refCtx (.overrideName this name)))
+
+  (method ^:public getAttributes :throws [NamingException] ^Attributes [this ^String name
+                                                                        ^String/1 attrIds]
+    (.getAttributes this (.toName this name) attrIds))
+
+  (method ^:public getAttributes :throws [NamingException] ^Attributes [this ^Name name
+                                                                        ^String/1 attrIds]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.getAttributes refCtx (.overrideName this name) attrIds))
+
+  (method ^:public modifyAttributes :throws [NamingException] ^void [this ^String name ^int mod_op
+                                                                     ^Attributes attrs]
+    (.modifyAttributes this (.toName this name) mod_op attrs))
+
+  (method ^:public modifyAttributes :throws [NamingException] ^void [this ^Name name ^int mod_op
+                                                                     ^Attributes attrs]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.modifyAttributes refCtx (.overrideName this name) mod_op attrs))
+
+  (method ^:public modifyAttributes :throws [NamingException] ^void [this ^String name
+                                                                     ^ModificationItem/1 mods]
+    (.modifyAttributes this (.toName this name) mods))
+
+  (method ^:public modifyAttributes :throws [NamingException] ^void [this ^Name name
+                                                                     ^ModificationItem/1 mods]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.modifyAttributes refCtx (.overrideName this name) mods))
+
+  (method ^:public bind :throws [NamingException] ^void [this ^String name obj ^Attributes attrs]
+    (.bind this (.toName this name) obj attrs))
+
+  (method ^:public bind :throws [NamingException] ^void [this ^Name name obj ^Attributes attrs]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.bind refCtx (.overrideName this name) obj attrs))
+
+  (method ^:public rebind :throws [NamingException] ^void [this ^String name obj ^Attributes attrs]
+    (.rebind this (.toName this name) obj attrs))
+
+  (method ^:public rebind :throws [NamingException] ^void [this ^Name name obj ^Attributes attrs]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.rebind refCtx (.overrideName this name) obj attrs))
+
+  (method ^:public createSubcontext :throws [NamingException] ^DirContext [this ^String name
+                                                                           ^Attributes attrs]
+    (.createSubcontext this (.toName this name) attrs))
+
+  (method ^:public createSubcontext :throws [NamingException] ^DirContext [this ^Name name
+                                                                           ^Attributes attrs]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.createSubcontext refCtx (.overrideName this name) attrs))
+
+  (method ^:public getSchema :throws [NamingException] ^DirContext [this ^String name]
+    (.getSchema this (.toName this name)))
+
+  (method ^:public getSchema :throws [NamingException] ^DirContext [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.getSchema refCtx (.overrideName this name)))
+
+  (method ^:public getSchemaClassDefinition :throws [NamingException] ^DirContext [this ^String name]
+    (.getSchemaClassDefinition this (.toName this name)))
+
+  (method ^:public getSchemaClassDefinition :throws [NamingException] ^DirContext [this ^Name name]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (.getSchemaClassDefinition refCtx (.overrideName this name)))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^String name
+                                                                                              ^Attributes matchingAttributes]
+    (.search this (.toName this name) (SearchFilter/format matchingAttributes) (SearchControls.)))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^Name name
+                                                                                              ^Attributes matchingAttributes]
+    (.search this name (SearchFilter/format matchingAttributes) (SearchControls.)))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^String name
+                                                                                              ^Attributes matchingAttributes
+                                                                                              ^String/1 attributesToReturn]
+    (let [cons (SearchControls.)]
+      (.setReturningAttributes cons attributesToReturn)
+      (.search this (.toName this name) (SearchFilter/format matchingAttributes) cons)))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^Name name
+                                                                                              ^Attributes matchingAttributes
+                                                                                              ^String/1 attributesToReturn]
+    (let [cons (SearchControls.)]
+      (.setReturningAttributes cons attributesToReturn)
+      (.search this name (SearchFilter/format matchingAttributes) cons)))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^String name
+                                                                                              ^String filter
+                                                                                              ^SearchControls cons]
+    (.search this (.toName this name) filter cons))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^Name name
+                                                                                              ^String filter
+                                                                                              ^SearchControls cons]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (try
+      (let [^{:tag (NamingEnumeration SearchResult)} se (.search
+                                                          refCtx
+                                                          (.overrideName this name)
+                                                          (.overrideFilter this filter)
+                                                          (.overrideAttributesAndScope this cons))]
+        (.setNameResolved refEx true)
+        (.appendUnprocessedReferrals (cast ReferralEnumeration se) refEx)
+        se)
+      (catch LdapReferralException e
+        (.appendUnprocessedReferrals e refEx)
+        (throw (cast NamingException (.fillInStackTrace e))))
+      (catch NamingException e
+        (when (and (some? refEx) (not (.hasMoreReferrals refEx))) (.setNamingException refEx e))
+        (if (and (some? refEx) (or (.hasMoreReferrals refEx) (.hasMoreReferralExceptions refEx)))
+            (throw (cast NamingException
+                         (.fillInStackTrace (.appendUnprocessedReferrals refEx nil))))
+            (throw e)))))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^String name
+                                                                                              ^String filterExpr
+                                                                                              ^Object/1 filterArgs
+                                                                                              ^SearchControls cons]
+    (.search this (.toName this name) filterExpr filterArgs cons))
+
+  (method ^:public search :throws [NamingException] ^{:tag (NamingEnumeration SearchResult)} [this
+                                                                                              ^Name name
+                                                                                              ^String filterExpr
+                                                                                              ^Object/1 filterArgs
+                                                                                              ^SearchControls cons]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (try
+      (let [^{:tag (NamingEnumeration SearchResult)} se (if (some? urlFilter)
+                                                            (.search
+                                                              refCtx
+                                                              (.overrideName this name)
+                                                              urlFilter
+                                                              (.overrideAttributesAndScope
+                                                                this
+                                                                cons))
+                                                            (.search
+                                                              refCtx
+                                                              (.overrideName this name)
+                                                              filterExpr
+                                                              filterArgs
+                                                              (.overrideAttributesAndScope
+                                                                this
+                                                                cons)))]
+        (.setNameResolved refEx true)
+        (.appendUnprocessedReferrals (cast ReferralEnumeration se) refEx)
+        se)
+      (catch LdapReferralException e
+        (.appendUnprocessedReferrals e refEx)
+        (throw (cast NamingException (.fillInStackTrace e))))
+      (catch NamingException e
+        (when (and (some? refEx) (not (.hasMoreReferrals refEx))) (.setNamingException refEx e))
+        (if (and (some? refEx) (or (.hasMoreReferrals refEx) (.hasMoreReferralExceptions refEx)))
+            (throw (cast NamingException
+                         (.fillInStackTrace (.appendUnprocessedReferrals refEx nil))))
+            (throw e)))))
+
+  (method ^:public getNameInNamespace :throws [NamingException] ^String [this]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (if (and (some? urlName) (not (.isEmpty urlName))) (.get urlName 0) ""))
+
+  (method ^:public extendedOperation :throws [NamingException] ^ExtendedResponse [this
+                                                                                  ^ExtendedRequest request]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.extendedOperation (cast LdapContext refCtx) request))
+
+  (method ^:public newInstance :throws [NamingException] ^LdapContext [this
+                                                                       ^Control/1 requestControls]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.newInstance (cast LdapContext refCtx) requestControls))
+
+  (method ^:public reconnect :throws [NamingException] ^void [this ^Control/1 connCtls]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.reconnect (cast LdapContext refCtx) connCtls))
+
+  (method ^:public getConnectControls :throws [NamingException] ^Control/1 [this]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.getConnectControls (cast LdapContext refCtx)))
+
+  (method ^:public setRequestControls :throws [NamingException] ^void [this
+                                                                       ^Control/1 requestControls]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.setRequestControls (cast LdapContext refCtx) requestControls))
+
+  (method ^:public getRequestControls :throws [NamingException] ^Control/1 [this]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.getRequestControls (cast LdapContext refCtx)))
+
+  (method ^:public getResponseControls :throws [NamingException] ^Control/1 [this]
+    (when skipThisReferral
+      (throw (cast NamingException (.fillInStackTrace (.appendUnprocessedReferrals refEx nil)))))
+    (when-not (instance? LdapContext refCtx)
+      (throw (NotContextException. "Referral context not an instance of LdapContext")))
+    (.getResponseControls (cast LdapContext refCtx)))
+
+  (method ^:private toName :throws [InvalidNameException] ^Name [this ^String name]
+    (if (.isEmpty name) ^Name (CompositeName.) (.add (CompositeName.) name)))
+
+  (method ^:private overrideName :throws [InvalidNameException] ^Name [this ^Name name]
+    (if (nil? urlName) name urlName))
+
+  (method ^:private overrideAttributesAndScope ^SearchControls [this ^SearchControls cons]
+    (let [^:mutable ^SearchControls urlCons nil]
+      (if (or (some? urlScope) (some? urlAttrs))
+          (do
+            (set! urlCons
+                  (SearchControls. (.getSearchScope cons)
+                                   (.getCountLimit cons)
+                                   (.getTimeLimit cons)
+                                   (.getReturningAttributes cons)
+                                   (.getReturningObjFlag cons)
+                                   (.getDerefLinkFlag cons)))
+            (when (some? urlScope)
+              (cond
+                (.equals urlScope "base") (.setSearchScope urlCons SearchControls/OBJECT_SCOPE)
+                (.equals urlScope "one") (.setSearchScope urlCons SearchControls/ONELEVEL_SCOPE)
+                (.equals urlScope "sub") (.setSearchScope urlCons SearchControls/SUBTREE_SCOPE)))
+            (when (some? urlAttrs)
+              (let [tokens (StringTokenizer. urlAttrs ",")
+                    count (.countTokens tokens)
+                    attrs (new String/1 count)]
+                (loop [^int i 0]
+                  (when (< i count)
+                    (aset attrs i (.nextToken tokens))
+                    (recur (unchecked-inc-int i))))
+                (.setReturningAttributes urlCons attrs)))
+            urlCons)
+          cons)))
+
+  (method ^:private overrideFilter ^String [this ^String filter]
+    (if (nil? urlFilter) filter urlFilter)))

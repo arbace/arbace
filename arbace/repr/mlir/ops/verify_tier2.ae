@@ -1,0 +1,264 @@
+(ns arbace.repr.mlir.ops.verify-tier2
+  "Tier 2's verifiers whose failures make MLIR print an op generic (queue 633, track D-format5; doc/mlir/FORMAT.md,
+  \"D-format5: tier 2's canonical prints\"): hand ports at llvmorg-23.1.5, line by line, in the C++'s order and with its
+  messages, of mlir/lib/Dialect/GPU/IR/GPUDialect.cpp's SubgroupReduceOp::verify (:638-674, with verifyReduceOpAndType
+  :539-557), mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp's ConstantOp::verify (:685-690, with verifyConstantType :602-683) and
+  FuncOp's FunctionOpInterface verification (mlir/include/mlir/Interfaces/FunctionInterfaces.h:158-215, verifyTrait, with
+  SPIRVOps.cpp's FuncOp::verifyType :1127-1196 and FuncOp::verifyBody :1198-1241), and
+  mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp's IterateOp::verify and CoIterateOp::verify (:2543-2555,
+  verifySparseLoopOp, with SparseTensor.h:125's I64BitSet::max and SparseTensorTypes.td:104-106's getSpaceDim). AsmPrinter's
+  verifyOpAndAdjustFlags prints an op that fails them generic (asm/verify-failure). SPIR-V's types are opaque in the forms:
+  their structure is read from their text (as arbace.repr.mlir.ops.spirv's CompositeType does), two types compared by their
+  text without its blanks; a check the forms cannot answer (a type text that does not parse) is skipped, never guessed.
+  Loading it registers the ports (verify-util/port!). Apache-2.0 WITH LLVM-exception (LICENSE.md)."
+  (:require [arbace.repr.mlir.asm :as asm]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.ops.common :as c]
+            [arbace.repr.mlir.ops.function :as f]
+            [arbace.repr.mlir.ops.spirv]
+            [arbace.repr.mlir.ops.verify-util :as vu]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- quoted "A Type streamed into a Diagnostic: quoted (DiagnosticArgument::print)." ^String [t] (str "'" (c/type-text t) "'"))
+
+(defn- same-type?
+  "Type equality (`==` on uniqued types): the forms equal, or the same text without blanks (an opaque SPIR-V type spelled
+  with other blanks is the same type)."
+  [a b]
+  (or (= a b) (= (str/replace (c/type-text a) #"\s" "") (str/replace (c/type-text b) #"\s" ""))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; gpu.subgroup_reduce
+
+(defn- reduce-op-name "AllReduceOperation's case from `#gpu<all_reduce_op NAME>`." [x]
+  (second (re-find #"all_reduce_op\s*[< ]\s*([a-z]+)" (c/attribute-text x))))
+
+(defn- verify-reduce-op-and-type
+  ;; GPUDialect.cpp:539-557: verifyReduceOpAndType
+  [^String op-name t]
+  (cond (#{"minnumf" "maxnumf" "minimumf" "maximumf"} op-name) (b/float-type? t)
+        (#{"minsi" "minui" "maxsi" "maxui" "and" "or" "xor"} op-name) (some? (c/int-type-width t))
+        :else true))
+
+(defn- power-of-2? [^long n] (and (pos? n) (zero? (bit-and n (dec n)))))
+
+(defn- verify-subgroup-reduce
+  ;; GPUDialect.cpp:638-674: SubgroupReduceOp::verify
+  [op]
+  (let [t (first (asm/op-result-types op))
+        scalable? (and (c/vector-type? t) (vector? (second t)) (some vector? (second t)))
+        elem (if (c/vector-type? t) (c/element-type t) t)
+        op-name (reduce-op-name (c/get-attr op "op"))
+        size (some-> (c/get-attr op "cluster_size") c/int-value long)
+        stride (long (or (some-> (c/get-attr op "cluster_stride") c/int-value) 1))]
+    (cond scalable? (c/op-error op "is not compatible with scalable vector types")
+          (and op-name (not (verify-reduce-op-and-type op-name elem)))
+          (str "`" op-name "` reduction operation is not compatible with type " (quoted t))
+          (and size (not (power-of-2? (bit-and size 0xffffffff))))
+          (c/op-error op (str "cluster size " (bit-and size 0xffffffff) " is not a power of two"))
+          (and (not= 1 stride) (nil? size))
+          (c/op-error op "cluster stride can only be specified if cluster size is specified")
+          (not (power-of-2? (bit-and stride 0xffffffff)))
+          (c/op-error op (str "cluster stride " (bit-and stride 0xffffffff) " is not a power of two")))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; SPIR-V's types from their text (SPIRVTypes.cpp's ArrayType, StructType, PointerType, CooperativeMatrixType)
+
+(def ^:private top-level-split @#'arbace.repr.mlir.ops.spirv/top-level-split)
+(def ^:private struct-members @#'arbace.repr.mlir.ops.spirv/struct-members)
+(def ^:private drop-stride @#'arbace.repr.mlir.ops.spirv/drop-stride)
+
+(defn- spirv-type? [t ^String mnemonic] (.startsWith (c/type-text t) (str "!spirv." mnemonic "<")))
+(defn- inner ^String [t ^String mnemonic]
+  (let [s (c/type-text t)] (subs s (+ (count "!spirv.") (count mnemonic) 1) (dec (count s)))))
+
+(defn- type-of-text "A type's text as its form; ::unknown when it does not parse (an alias the context lacks)." [^String s]
+  (try (asm/parse-type-text (l/state "") s) (catch Exception _ ::unknown)))
+
+(defn- array-parts "ArrayType's [numElements elementType]." [t]
+  (let [[_ n rest] (re-matches #"(?s)\s*(\d+)\s*x\s*(.*)" (inner t "array"))]
+    (when n [(Long/parseLong n) (type-of-text (drop-stride rest))])))
+
+(defn- struct-identified? "StructType::isIdentified: a name before the members." [t]
+  (not (.startsWith (str/trim (inner t "struct")) "(")))
+
+(defn- int-or-float? "Type::isIntOrFloat." [t] (or (some? (c/int-type-width t)) (b/float-type? t)))
+
+(defn- num-elements "ShapedType::getNumElements of a ranked shaped type." [t] (reduce * 1 (map long (c/shape t))))
+
+(defn- typed-attr-type [x] (try (b/typed-attr-type x) (catch Exception _ nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.Constant
+
+(defn- verify-constant-type
+  ;; SPIRVOps.cpp:602-683: verifyConstantType (an Attribute streamed into a Diagnostic unquoted, a Type quoted)
+  [op value op-type]
+  (let [err #(c/op-error op %)]
+    (or
+     (when (and (spirv-type? op-type "coopmatrix") (not (and (seq? value) (= 'dense (first value)) (not (vector? (second value))))))
+       (err (str "expected a splat dense attribute for cooperative matrix constant, but found "
+                 (if (and (seq? value) (= 'dense (first value))) (c/attribute-text value) "<<NULL ATTRIBUTE>>"))))
+     (cond
+       (or (true? value) (false? value) (and (seq? value) (#{'int 'float} (first value))))
+       (let [vt (typed-attr-type value)]
+         (when-not (same-type? vt op-type)
+           (err (str "result type (" (quoted op-type) ") does not match value type (" (quoted vt) ")"))))
+       (and (seq? value) (#{'dense 'sparse 'dense-resource} (first value)))
+       (let [vt (typed-attr-type value)]
+         (when-not (same-type? vt op-type)
+           (if-not (spirv-type? op-type "array")
+             (err (str "result or element type (" (quoted op-type) ") does not match value type (" (quoted vt)
+                       "), must be the same or spirv.array"))
+             (let [[n elt] (array-parts op-type)]
+               (when (and n (not= ::unknown elt))
+                 (let [[n elt] (loop [n (long n) elt elt]
+                                 (if (and (not= ::unknown elt) (spirv-type? elt "array"))
+                                   (let [[m e] (array-parts elt)] (if m (recur (* n (long m)) e) [n ::unknown]))
+                                   [n elt]))]
+                   (when (and (not= ::unknown elt) (c/shaped-type? vt) (c/shape vt))
+                     (cond (not (int-or-float? elt)) (err "only support nested array result type")
+                           (not (same-type? (c/element-type vt) elt))
+                           (err (str "result element type (" (quoted elt) ") does not match value element type ("
+                                     (quoted (c/element-type vt)) ")"))
+                           (not= (long n) (long (num-elements vt)))
+                           (err (str "result number of elements (" n ") does not match value number of elements ("
+                                     (num-elements vt) ")"))))))))))
+       (vector? value)
+       (cond
+         (spirv-type? op-type "struct")
+         (if (struct-identified? op-type)
+           (err "cannot have an identified struct as a constant type")
+           (let [ms (struct-members op-type)]
+             (if (not= (count value) (count ms))
+               (err (str "number of constituents (" (count value) ") does not match number of struct members (" (count ms) ")"))
+               (some (fn [[x m]] (let [mt (type-of-text m)] (when-not (= ::unknown mt) (verify-constant-type op x mt))))
+                     (map vector value ms)))))
+         (spirv-type? op-type "array")
+         (let [[_ elt] (array-parts op-type)]
+           (when (and elt (not= ::unknown elt)) (some #(verify-constant-type op % elt) value)))
+         :else (err "must have spirv.array or spirv.struct result type for array value"))
+       :else (err (str "cannot have attribute: " (c/attribute-text value)))))))
+
+(defn- verify-constant
+  ;; SPIRVOps.cpp:685-690: ConstantOp::verify
+  [op]
+  (let [v (c/get-attr op "value") t (first (asm/op-result-types op))]
+    (when (and (some? v) t) (verify-constant-type op v t))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; spirv.func
+
+(defn- arg-decoration
+  ;; SPIRVOps.cpp:1132-1141: verifyType's hasDecorationAttr: the first `spirv.decoration` argument attribute's case
+  [op ^long i]
+  (let [d (nth (c/get-attr op "arg_attrs") i nil)]
+    (when (map? d)
+      (some (fn [[k v]] (when (= "spirv.decoration" (c/attr-name k)) (or (b/enum-case v "spirv" "decoration") ::other)))
+            (sort-by #(c/attr-name (key %)) d)))))
+
+(defn- ptr-parts "PointerType's [pointee storage-class]; nil when the pointee does not parse." [t]
+  (let [[pt sc] (top-level-split (inner t "ptr")) p (type-of-text pt)] (when (not= ::unknown p) [p sc])))
+
+(defn- verify-func-type
+  ;; SPIRVOps.cpp:1127-1196: FuncOp::verifyType
+  [op inputs results]
+  (or (when (> (count results) 1) (c/op-error op "cannot have more than one result"))
+      (some (fn [i]
+              (let [param (nth inputs i)]
+                (when (spirv-type? param "ptr")
+                  (when-let [[pointee] (ptr-parts param)]
+                    (let [has? (fn [d] (= d (arg-decoration op i)))]
+                      (if (spirv-type? pointee "ptr")
+                        (when-let [[_ sc] (ptr-parts pointee)]
+                          (when (and (= "PhysicalStorageBuffer" sc) (not (has? "AliasedPointer")) (not (has? "RestrictPointer")))
+                            (c/op-error op (str "with a pointer points to a physical buffer pointer must be decorated either "
+                                                "'AliasedPointer' or 'RestrictPointer'"))))
+                        (let [ptr (if (spirv-type? pointee "array")
+                                    (let [[_ e] (array-parts pointee)] (when (and e (not= ::unknown e) (spirv-type? e "ptr")) e))
+                                    param)]
+                          (when-let [[_ sc] (when ptr (ptr-parts ptr))]
+                            (when (and (= "PhysicalStorageBuffer" sc) (not (has? "Aliased")) (not (has? "Restrict")))
+                              (c/op-error op "with physical buffer pointer must be decorated either 'Aliased' or 'Restrict'"))))))))))
+            (range (count inputs)))))
+
+(defn- walk-ops "Operation::walk's ops below `op` (post-order: an op's nested ops before it)." [op]
+  (mapcat (fn [o] (concat (walk-ops o) [o])) (for [r (asm/op-regions op) blk (rest r) o (drop 3 blk)] o)))
+
+(defn- verify-func-body
+  ;; SPIRVOps.cpp:1198-1241: FuncOp::verifyBody
+  [op inputs results]
+  (let [r (first (asm/op-regions op))]
+    (or (when-not (c/region-empty? r)
+          (let [args (c/entry-block-args r)]
+            (if (not= (count args) (count inputs))
+              (c/op-error op (str "entry block must have " (count inputs) " arguments to match function signature"))
+              (some (fn [[i [_ bt] ft]]
+                      (when-not (same-type? bt ft)
+                        (c/op-error op (str "type of entry block argument #" i "(" (quoted bt) ") must match the type of the "
+                                            "corresponding argument in function signature(" (quoted ft) ")"))))
+                    (map vector (range) args inputs)))))
+        (some (fn [o]
+                (case (asm/op-name o)
+                  "spirv.Return" (when (seq results) (vu/at o "cannot be used in functions returning value"))
+                  "spirv.ReturnValue"
+                  (cond (not= 1 (count results))
+                        (vu/at o (str "returns 1 value but enclosing function requires " (count results) " results"))
+                        (not (same-type? (first (asm/op-operand-types o)) (first results)))
+                        (vu/at o (str " return value's type (" (quoted (first (asm/op-operand-types o)))
+                                      ") mismatch with function's result type (" (quoted (first results)) ")")))
+                  nil))
+              (walk-ops op)))))
+
+(defn- verify-spirv-func
+  ;; FunctionInterfaces.h:158-215: function_interface_impl::verifyTrait with FuncOp's verifyType and verifyBody
+  [op]
+  (let [t (c/get-attr op "function_type")]
+    (when (c/fn-type? t)
+      (let [inputs (vec (c/fn-inputs t)) results (vec (c/fn-results t))]
+        (or (verify-func-type op inputs results)
+            (f/verify-attr-dicts op (c/get-attr op "arg_attrs") (count inputs) "argument" "arguments")
+            (f/verify-attr-dicts op (c/get-attr op "res_attrs") (count results) "result" "results")
+            (when (not= 1 (count (asm/op-regions op))) (c/op-error op "expects one region"))
+            (verify-func-body op inputs results))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; sparse_tensor.iterate, sparse_tensor.coiterate
+
+(defn- space-dim
+  ;; SparseTensorTypes.td:104-106: IterSpaceType::getSpaceDim (hiLvl - loLvl, from `lvls = LO` or `lvls = LO to HI`); nil
+  ;; when the text does not say
+  [t]
+  (when-let [[_ lo hi] (re-find #"lvls = (\d+)(?: to (\d+))?>$" (c/type-text t))]
+    (if hi (- (Long/parseLong hi) (Long/parseLong lo)) 1)))
+
+(defn- verify-sparse-loop
+  ;; SparseTensorDialect.cpp:2543-2552: verifySparseLoopOp (`init-group` the ODS group of the init args, `space` the iteration
+  ;; space whose getSpaceDim the op answers: IterateOp's iterSpace, CoIterateOp's first iterSpaces, SparseTensorOps.td:1643, :1756)
+  [op ^String space-group]
+  (let [inits (count (get (vu/operand-groups op) "initArgs"))
+        space (second (first (get (vu/operand-groups op) space-group)))
+        used (some-> (c/get-attr op "crdUsedLvls") c/int-value long)
+        dim (when space (space-dim space))]
+    (cond (not= inits (count (asm/op-result-types op)))
+          (c/op-error op "mismatch in number of loop-carried values and defined values")
+          ;; I64BitSet::max (SparseTensor.h:125): llvm::bit_width(storage)
+          (and used dim (> (- 64 (Long/numberOfLeadingZeros used)) (long dim)))
+          (c/op-error op "required out-of-bound coordinates"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(defn- reg [nm f ^String cpp] (vu/port! nm {:verify f :cpp [cpp] :by "D-format5"}))
+
+(reg "gpu.subgroup_reduce" verify-subgroup-reduce "mlir/lib/Dialect/GPU/IR/GPUDialect.cpp: SubgroupReduceOp::verify (:638-674)")
+(reg "spirv.Constant" verify-constant "mlir/lib/Dialect/SPIRV/IR/SPIRVOps.cpp: ConstantOp::verify (:685-690)")
+(reg "spirv.func" verify-spirv-func
+     "mlir/include/mlir/Interfaces/FunctionInterfaces.h: verifyTrait (:158-215) with SPIRVOps.cpp's FuncOp::verifyType and verifyBody")
+(reg "sparse_tensor.iterate" #(verify-sparse-loop % "iterSpace")
+     "mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: IterateOp::verify (:2554)")
+(reg "sparse_tensor.coiterate" #(verify-sparse-loop % "iterSpaces")
+     "mlir/lib/Dialect/SparseTensor/IR/SparseTensorDialect.cpp: CoIterateOp::verify (:2555)")

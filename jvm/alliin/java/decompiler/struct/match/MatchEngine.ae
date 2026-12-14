@@ -1,0 +1,184 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/struct/match/MatchEngine.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.struct.match)
+
+(import '(decompiler.modules.decompiler.exps ExitExprent$Type
+                                             Exprent
+                                             Exprent$Type
+                                             FunctionExprent$FunctionType)
+        '(decompiler.modules.decompiler.stats Statement$StatementType)
+        '(decompiler.struct.gen VarType)
+        '(java.util ArrayList Arrays HashMap LinkedList List Map)
+        '(java.util.function Supplier))
+
+(defclass ^:public MatchEngine
+  (field ^:private ^:static ^:final ^{:tag (Map String IMatchable$MatchProperties)} stat_properties
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String IMatchable$MatchProperties)} expr_properties
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String Statement$StatementType)} stat_type
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String Exprent$Type)} expr_type
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String FunctionExprent$FunctionType)} expr_func_type
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String ExitExprent$Type)} expr_exit_type
+    (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String Integer)} stat_if_type (^:diamond HashMap.))
+
+  (field ^:private ^:static ^:final ^{:tag (Map String VarType)} expr_const_type
+    (^:diamond HashMap.))
+
+  (field ^:private ^:final ^MatchNode rootNode)
+
+  (field ^:private ^:final ^{:tag (ThreadLocal (Map String Object))} variables
+    (ThreadLocal/withInitial (method-ref Supplier ^Map [] HashMap/new)))
+
+  (constructor ^:public [this & ^String/1 description]
+    (this. (String/join "\n" description)))
+
+  (constructor ^:public [this ^String description]
+    (let [lines (.split description "\n")
+          ^:mutable ^int depth 0
+          ^{:tag (LinkedList MatchNode)} stack (^:diamond LinkedList.)]
+      (for-each [^String line lines]
+        (let [^{:tag (List String)} properties (^:diamond ArrayList.
+                                                 (Arrays/asList (.split line "\\s+")))]
+          (when (.isEmpty (cast String (.get properties 0))) (^[int] List/.remove properties 0))
+          (let [^int node_type (if (.equals "statement" (.get properties 0)) 0 1)
+                matchNode (MatchNode. node_type)]
+            (loop [^int i 1]
+              (when (< i (.size properties))
+                (let [values (.split (cast String (.get properties i)) ":")
+                      property (cast IMatchable$MatchProperties
+                                     (.get (if (== node_type 0) stat_properties expr_properties)
+                                           (aget values 0)))]
+                  (when (nil? property) (throw (RuntimeException. "Unknown matching property")))
+                  (let [^:mutable ^int parameter 0
+                        ^:mutable strValue (aget values 1)]
+                    (when (== (alength values) Exprent/BOTH_FLAGS)
+                      (set! parameter (Integer/parseInt (aget values 1)))
+                      (set! strValue (aget values 2)))
+                    (.addRule matchNode
+                              property
+                              (MatchNode$RuleValue.
+                                parameter
+                                (switch property
+                                  STATEMENT_TYPE
+                                    (cast Statement$StatementType (.get stat_type strValue))
+                                  (STATEMENT_STATSIZE STATEMENT_EXPRSIZE) (Integer/valueOf strValue)
+                                  (STATEMENT_POSITION
+                                    EXPRENT_POSITION
+                                    EXPRENT_INVOCATION_CLASS
+                                    EXPRENT_INVOCATION_SIGNATURE
+                                    EXPRENT_PARAMETER
+                                    EXPRENT_VAR_INDEX
+                                    EXPRENT_NAME
+                                    EXPRENT_CONSTVALUE
+                                    STATEMENT_RET
+                                    EXPRENT_RET)
+                                    strValue
+                                  STATEMENT_IFTYPE (cast Integer (.get stat_if_type strValue))
+                                  EXPRENT_FUNCTYPE
+                                    (cast FunctionExprent$FunctionType
+                                          (.get expr_func_type strValue))
+                                  EXPRENT_EXITTYPE
+                                    (cast ExitExprent$Type (.get expr_exit_type strValue))
+                                  EXPRENT_CONSTTYPE (cast VarType (.get expr_const_type strValue))
+                                  EXPRENT_TYPE (cast Exprent$Type (.get expr_type strValue))
+                                  (throw (RuntimeException. "Unhandled matching property")))))
+                    (recur (unchecked-inc-int i))))))
+            (if (.isEmpty stack)
+                (.push stack matchNode)
+                (let [new_depth (unchecked-add-int (.lastIndexOf line 32 depth) 1)]
+                  (loop [^int i new_depth]
+                    (when (<= i depth) (.pop stack) (recur (unchecked-inc-int i))))
+                  (.addChild (cast MatchNode (.getFirst stack)) matchNode)
+                  (.push stack matchNode)
+                  (set! depth new_depth))))))
+      (set! (.-rootNode this) (cast MatchNode (.getLast stack)))))
+
+  (method ^:public match ^boolean [this ^IMatchable object]
+    (.clear (cast Map (.get (.-variables this))))
+    (.match this (.-rootNode this) object))
+
+  (method ^:private match ^boolean [this ^MatchNode matchNode ^IMatchable object]
+    (if (not (.match object matchNode this))
+        false
+        (let [^:mutable ^int expr_index 0
+              ^:mutable ^int stat_index 0]
+          (for-each [^MatchNode childNode (.getChildren matchNode)]
+            (let [isStatement (== (.getType childNode) 0)
+                  childObject (.findObject object childNode (if isStatement stat_index expr_index))]
+              (when (or (nil? childObject) (not (.match this childNode childObject)))
+                (return false))
+              (if isStatement
+                  (set! stat_index (unchecked-inc-int stat_index))
+                  (set! expr_index (unchecked-inc-int expr_index)))))
+          true)))
+
+  (method ^:public checkAndSetVariableValue ^boolean [this ^String name value]
+    (let [old_value (.get (cast Map (.get (.-variables this))) name)]
+      (if (some? old_value)
+          (.equals old_value value)
+          (do (.put (cast Map (.get (.-variables this))) name value) true))))
+
+  (method ^:public getVariableValue [this ^String name]
+    (.get (cast Map (.get (.-variables this))) name))
+
+  (static-initializer
+    (.put stat_properties "type" IMatchable$MatchProperties/STATEMENT_TYPE)
+    (.put stat_properties "ret" IMatchable$MatchProperties/STATEMENT_RET)
+    (.put stat_properties "position" IMatchable$MatchProperties/STATEMENT_POSITION)
+    (.put stat_properties "statsize" IMatchable$MatchProperties/STATEMENT_STATSIZE)
+    (.put stat_properties "exprsize" IMatchable$MatchProperties/STATEMENT_EXPRSIZE)
+    (.put stat_properties "iftype" IMatchable$MatchProperties/STATEMENT_IFTYPE)
+    (.put expr_properties "type" IMatchable$MatchProperties/EXPRENT_TYPE)
+    (.put expr_properties "ret" IMatchable$MatchProperties/EXPRENT_RET)
+    (.put expr_properties "position" IMatchable$MatchProperties/EXPRENT_POSITION)
+    (.put expr_properties "functype" IMatchable$MatchProperties/EXPRENT_FUNCTYPE)
+    (.put expr_properties "exittype" IMatchable$MatchProperties/EXPRENT_EXITTYPE)
+    (.put expr_properties "consttype" IMatchable$MatchProperties/EXPRENT_CONSTTYPE)
+    (.put expr_properties "constvalue" IMatchable$MatchProperties/EXPRENT_CONSTVALUE)
+    (.put expr_properties "invclass" IMatchable$MatchProperties/EXPRENT_INVOCATION_CLASS)
+    (.put expr_properties "signature" IMatchable$MatchProperties/EXPRENT_INVOCATION_SIGNATURE)
+    (.put expr_properties "parameter" IMatchable$MatchProperties/EXPRENT_PARAMETER)
+    (.put expr_properties "index" IMatchable$MatchProperties/EXPRENT_VAR_INDEX)
+    (.put expr_properties "name" IMatchable$MatchProperties/EXPRENT_NAME)
+    (.put stat_type "if" Statement$StatementType/IF)
+    (.put stat_type "do" Statement$StatementType/DO)
+    (.put stat_type "switch" Statement$StatementType/SWITCH)
+    (.put stat_type "trycatch" Statement$StatementType/TRY_CATCH)
+    (.put stat_type "basicblock" Statement$StatementType/BASIC_BLOCK)
+    (.put stat_type "sequence" Statement$StatementType/SEQUENCE)
+    (.put expr_type "annotation" Exprent$Type/ANNOTATION)
+    (.put expr_type "array" Exprent$Type/ARRAY)
+    (.put expr_type "assert" Exprent$Type/ASSERT)
+    (.put expr_type "assignment" Exprent$Type/ASSIGNMENT)
+    (.put expr_type "constant" Exprent$Type/CONST)
+    (.put expr_type "exit" Exprent$Type/EXIT)
+    (.put expr_type "field" Exprent$Type/FIELD)
+    (.put expr_type "function" Exprent$Type/FUNCTION)
+    (.put expr_type "if" Exprent$Type/IF)
+    (.put expr_type "invocation" Exprent$Type/INVOCATION)
+    (.put expr_type "monitor" Exprent$Type/MONITOR)
+    (.put expr_type "new" Exprent$Type/NEW)
+    (.put expr_type "switch" Exprent$Type/SWITCH)
+    (.put expr_type "switchhead" Exprent$Type/SWITCH_HEAD)
+    (.put expr_type "var" Exprent$Type/VAR)
+    (.put expr_type "yield" Exprent$Type/YIELD)
+    (.put expr_func_type "eq" FunctionExprent$FunctionType/EQ)
+    (.put expr_func_type "neq" FunctionExprent$FunctionType/NE)
+    (.put expr_func_type "ternary" FunctionExprent$FunctionType/TERNARY)
+    (.put expr_exit_type "return" ExitExprent$Type/RETURN)
+    (.put expr_exit_type "throw" ExitExprent$Type/THROW)
+    (.put stat_if_type "if" (Integer/valueOf 0))
+    (.put stat_if_type "ifelse" (Integer/valueOf 1))
+    (.put expr_const_type "null" VarType/VARTYPE_NULL)
+    (.put expr_const_type "string" VarType/VARTYPE_STRING)))

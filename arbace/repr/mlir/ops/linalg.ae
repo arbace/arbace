@@ -1,0 +1,921 @@
+(ns arbace.repr.mlir.ops.linalg
+  "linalg's custom syntax (ML4, queue 633 track E2): the hand ports of mlir/lib/Dialect/Linalg/IR/LinalgOps.cpp's C++
+  parsers and printers at llvmorg-23.1.5, registered with asm's register-op! (doc/mlir/ASM-API.md): the 81 named
+  structured ops of LinalgNamedStructuredOps.yaml (their parse and print are the generator's structuredOpParserFormat,
+  mlir/tools/mlir-linalg-ods-gen/mlir-linalg-ods-yaml-gen.cpp:676: parseNamedStructuredOp, printNamedStructuredOp), the
+  13 others with a custom parser (mlir/ods.edn): batch_matmul, batch_reduce_matmul, broadcast, contract, elementwise,
+  generic, map, matmul, pack, reduce, transpose, unpack, yield.
+
+  A named op's custom text has no region; its parser builds it (parseNamedStructuredOpRegion, fillStructuredOpRegion)
+  with the op's regionBuilder over RegionBuilderHelper (LinalgOps.cpp:458) and convertScalarToDtype
+  (mlir/lib/Dialect/Arith/Utils/Utils.cpp:241), so that the custom text reads to the forms its generic text gives
+  (MLS4 (a)). The YAML ops' regionBuilder is the generator's structuredOpRegionBuilderFormat (yaml-gen.cpp:1012, :1038,
+  :1081, :1142; generateNamedGenericOpDefns' generateExpression) evaluated over the op's YAML config, which
+  mlir/linalg-named-ops.edn holds as arbace.mlir.linalg-yaml's read-configs reads it from the pinned YAML (`bin/repr-mlir
+  linalg-named gen|check`). The ODS ops' regionBuilders are MatmulOp's, BatchMatmulOp's, BatchReduceMatmulOp's,
+  ContractOp's and ElementwiseOp's.
+
+  Every op a parser builds goes through asm's OperationState (build-op!: the defaults populated as Operation::create
+  populates them) and is marked as not written. The built values' names are E2's (ops.build's namer): MLIR's printer
+  names them from counters of the enclosing region that one op's parser cannot know. The memoized attribute
+  `linalg.memoized_indexing_maps` is added only after parsing (getIndexingMaps' cache): no parser here adds it.
+  Where the C++ reaches llvm_unreachable (a region builder called without emitError on types it cannot build) a release
+  build's behaviour is undefined; the port refuses with the C++'s message at the op's location. Where it only asserts
+  (BinaryFn's max_signed, min_signed on complex values, powf on non-floats) the port builds what a release build
+  builds."
+  (:require [arbace.repr.mlir.asm :as a]
+            [arbace.repr.mlir.lex :as l]
+            [arbace.repr.mlir.ops.build :as b]
+            [arbace.repr.mlir.print :as pr]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the YAML ops' configs (mlir/linalg-named-ops.edn)
+
+(defn data-path
+  "mlir/linalg-named-ops.edn: REPR_MLIR_LINALG_NAMED, else beside REPR_MLIR_ODS (bin/repr-mlir's table), else the working
+  directory's or ARBACE_PATH's."
+  ^String []
+  (or (System/getenv "REPR_MLIR_LINALG_NAMED")
+      (when-let [o (System/getenv "REPR_MLIR_ODS")]
+        (let [f (java.io.File. (.getParentFile (java.io.File. ^String o)) "linalg-named-ops.edn")] (when (.exists f) (.getPath f))))
+      (let [f (java.io.File. "mlir/linalg-named-ops.edn")] (when (.exists f) (.getPath f)))
+      (some (fn [^String d] (let [f (java.io.File. d "mlir/linalg-named-ops.edn")] (when (.exists f) (.getPath f))))
+            (.split (or (System/getenv "ARBACE_PATH") "") ":"))
+      "mlir/linalg-named-ops.edn"))
+
+(defonce named-data (delay (binding [*read-eval* false] (read-string (slurp (data-path))))))
+
+(defn named-config "The YAML config of the named op `mnemonic` (\"matvec\"), or nil." [^String mnemonic]
+  (some #(when (= mnemonic (:name %)) %) (:ops @named-data)))
+
+(defn tensor-or-scalar? [k] (#{:input-tensor :scalar :output-tensor} k))
+(defn- function-attribute? [k] (#{:unary-fn-attr :binary-fn-attr :ternary-fn-attr :type-fn-attr} k))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; RegionBuilderHelper (LinalgOps.cpp:458) over forms: a value is [%v T]
+
+(defn- helper
+  "RegionBuilderHelper(builder, block) with the parser `p`, the location of its errors `loc` (parseNamedStructuredOp's),
+  the block's operations as they are built and the namer of the block's values."
+  [p loc g]
+  {:p p :loc loc :ops (java.util.ArrayList.) :g g})
+
+(defn- tv [h t] (b/type-value (:p h) t))
+
+(defn- full-mode?
+  "Whether the printer prints mode :full (the original text with its layer): asm's nested-written? is nil canonically and a
+  boolean in :full (doc/mlir/ASM-API.md)."
+  [q]
+  (some? (a/nested-written? q)))
+
+(defn- fail
+  "emitError() << MSG (with emitError: the region builder's error at the op's location, parseNamedStructuredOpRegion's
+  `parser.emitError(loc)`), or llvm_unreachable(MSG) without: refused alike (see the namespace's doc)."
+  [h ^String msg]
+  (a/emit-error (:p h) (:loc h) msg))
+
+(defn- constant-hint
+  ";; Dialect/Arith/IR/ArithOps.cpp: arith::ConstantOp::getAsmResultNames: `true`/`false` for i1, `c<value>` (and `_<type>`
+  for an integer type) for an integer attribute, else `cst`."
+  ^String [x t]
+  (if (and (seq? x) (= 'int (first x)))
+    (let [w (b/integer-width t)
+          v (if (string? (second x)) (b/int-value x) (second x))]
+      (if (= 1 w)
+        (if (zero? (long v)) "false" "true")
+        (str "c" v (when w (str "_" (a/type-text t))))))
+    "cst"))
+
+(defn- build!
+  "OpTy::create(builder, loc, ...): the op `name` appended to the block; its one result (of `result-type`, nil for none)
+  as a value."
+  ([h name operands attrs result-type] (build! h name operands attrs result-type nil))
+  ([h name operands attrs result-type hint]
+   (let [g (:g h)
+         r (when result-type (if hint (b/fresh-named! g hint) (b/fresh-value! g)))
+         op (b/build-op! (:p h) name operands attrs (if r [r] []) (if result-type [result-type] []))]
+     (.add ^java.util.ArrayList (:ops h) op)
+     (when r [r result-type]))))
+
+(defn- build-constant!
+  "arith::ConstantOp::create(builder, loc, attr): its result named by ConstantOp::getAsmResultNames."
+  [h attr]
+  (let [t (b/typed-attr-type attr)]
+    (build! h "arith.constant" [] [["value" attr]] t (constant-hint attr (tv h t)))))
+
+(def ^:private unary-ops
+  "RegionBuilderHelper::buildUnaryFn's cases (LinalgOps.cpp:474-529) but reciprocal and square."
+  {"exp" "math.exp" "log" "math.log" "abs" "math.absf" "ceil" "math.ceil" "floor" "math.floor" "negf" "arith.negf"
+   "round" "math.round" "sqrt" "math.sqrt" "rsqrt" "math.rsqrt" "tanh" "math.tanh" "erf" "math.erf" "sin" "math.sin"
+   "cos" "math.cos" "tan" "math.tan" "acos" "math.acos" "acosh" "math.acosh" "asin" "math.asin" "asinh" "math.asinh"
+   "atan" "math.atan" "atanh" "math.atanh" "log10" "math.log10" "log1p" "math.log1p" "log2" "math.log2"})
+
+(defn- build-unary-fn
+  ";; LinalgOps.cpp: RegionBuilderHelper::buildUnaryFn."
+  [h ^String f [_ t :as arg]]
+  (when-not (b/float-type? (tv h t)) (fail h "unsupported non numeric type"))
+  (case f
+    "reciprocal" (let [one (build-constant! h (a/parse-attribute-text (:p h) (str "1.000000e+00 : " (a/type-text (tv h t)))))]
+                   (build! h "arith.divf" [one arg] [] t))
+    "square" (build! h "arith.mulf" [arg arg] [] t)
+    (if-let [n (unary-ops f)] (build! h n [arg] [] t) (fail h "unsupported unary function"))))
+
+(defn- build-binary-fn
+  ";; LinalgOps.cpp: RegionBuilderHelper::buildBinaryFn: the op by the operands' kinds (complex, float, integer, i1)."
+  [h ^String f [_ t0 :as a0] [_ t1 :as a1]]
+  (let [r0 (tv h t0) r1 (tv h t1)
+        all-complex (and (b/complex-type? r0) (b/complex-type? r1))
+        all-float (and (b/float-type? r0) (b/float-type? r1))
+        all-int (and (b/integer-type? r0) (b/integer-type? r1))
+        all-bool (and all-int (= 1 (b/int-or-float-bit-width r0)) (= 1 (b/int-or-float-bit-width r1)))
+        mk (fn [n] (build! h n [a0 a1] [] t0))]
+    (when-not (or all-complex all-float all-int)
+      (fail h (str "Cannot build binary Linalg operation: expects allComplex, allFloatingPoint, or allInteger, got '"
+                   (a/type-text r0) "' and '" (a/type-text r1) "'")))
+    (case f
+      "add" (mk (cond all-complex "complex.add" all-float "arith.addf" all-bool "arith.ori" :else "arith.addi"))
+      "sub" (cond all-complex (mk "complex.sub") all-float (mk "arith.subf")
+                  all-bool (fail h "unsupported operation: sub with bools") :else (mk "arith.subi"))
+      "mul" (mk (cond all-complex "complex.mul" all-float "arith.mulf" all-bool "arith.andi" :else "arith.muli"))
+      "div" (cond all-complex (mk "complex.div") all-float (mk "arith.divf")
+                  all-bool (fail h "unsupported operation: div with bools") :else (mk "arith.divsi"))
+      "div_unsigned" (if (or (not all-int) all-bool) (fail h "unsupported operation: unsigned div not on uint") (mk "arith.divui"))
+      "max_signed" (mk (if all-float "arith.maximumf" "arith.maxsi"))
+      "min_signed" (mk (if all-float "arith.minimumf" "arith.minsi"))
+      "max_unsigned" (if (or (not all-int) all-bool) (fail h "unsupported operation: unsigned max not on uint") (mk "arith.maxui"))
+      "min_unsigned" (if (or (not all-int) all-bool) (fail h "unsupported operation: unsigned min not on uint") (mk "arith.minui"))
+      "powf" (mk "math.powf")
+      (fail h "unsupported binary function"))))
+
+(defn- build-ternary-fn
+  ";; LinalgOps.cpp: RegionBuilderHelper::buildTernaryFn: select."
+  [h ^String f a0 [_ t1 :as a1] a2]
+  (case f
+    "select" (build! h "arith.select" [a0 a1 a2] [] t1)
+    (fail h "unsupported ternary function")))
+
+;; Dialect/Arith/Utils/Utils.cpp: convertScalarToIntDtype, convertScalarToFpDtype, convertScalarToComplexDtype
+
+(defn- convert-to-int [h [_ t :as operand] to unsigned?]
+  (let [r (tv h t) rto (tv h to)]
+    (cond (b/float-type? r) (build! h (if unsigned? "arith.fptoui" "arith.fptosi") [operand] [] to)
+          (= 'index r) (build! h "arith.index_cast" [operand] [] to)
+          (b/integer-type? r) (let [wt (b/int-or-float-bit-width rto) wf (b/int-or-float-bit-width r)]
+                                (cond (> wt wf) (build! h (if unsigned? "arith.extui" "arith.extsi") [operand] [] to)
+                                      (< wt wf) (build! h "arith.trunci" [operand] [] to)
+                                      :else operand))
+          :else nil)))
+
+(defn- convert-to-fp [h [_ t :as operand] to unsigned?]
+  (let [r (tv h t) rto (tv h to)]
+    (cond (b/integer-type? r) (build! h (if unsigned? "arith.uitofp" "arith.sitofp") [operand] [] to)
+          (b/float-type? r) (let [wt (b/int-or-float-bit-width rto) wf (b/int-or-float-bit-width r)]
+                              (cond (> wt wf) (build! h "arith.extf" [operand] [] to)
+                                    (< wt wf) (build! h "arith.truncf" [operand] [] to)
+                                    :else operand))
+          :else nil)))
+
+(defn- float-zero! [h fp-ty]
+  (build-constant! h (a/parse-attribute-text (:p h) (str "0.000000e+00 : " (a/type-text (tv h fp-ty))))))
+
+(defn- convert-to-complex [h [_ t :as operand] to unsigned?]
+  (let [r (tv h t) rto (tv h to) et (b/complex-element-type rto)]
+    (cond
+      (and (b/complex-type? r) (b/float-type? (tv h et)) (b/float-type? (tv h (b/complex-element-type r))))
+      (let [fet (b/complex-element-type r)
+            re (build! h "complex.re" [operand] [] fet)
+            im (build! h "complex.im" [operand] [] fet)
+            trunc? (< (b/int-or-float-bit-width (tv h et)) (b/int-or-float-bit-width (tv h fet)))
+            re (build! h (if trunc? "arith.truncf" "arith.extf") [re] [] et)
+            im (build! h (if trunc? "arith.truncf" "arith.extf") [im] [] et)]
+        (build! h "complex.create" [re im] [] to))
+      (b/float-type? r)
+      (let [w (b/int-or-float-bit-width (tv h et))
+            from (cond (< (b/int-or-float-bit-width r) w) (build! h "arith.extf" [operand] [] et)
+                       :else operand)
+            from (if (> (b/int-or-float-bit-width (tv h (second from))) w) (build! h "arith.truncf" [from] [] et) from)
+            zero (float-zero! h et)]
+        (build! h "complex.create" [from zero] [] to))
+      (b/integer-type? r)
+      (let [from (build! h (if unsigned? "arith.uitofp" "arith.sitofp") [operand] [] et)
+            zero (float-zero! h et)]
+        (build! h "complex.create" [from zero] [] to))
+      :else nil)))
+
+(defn- convert-scalar-to-dtype
+  ";; Dialect/Arith/Utils/Utils.cpp: mlir::convertScalarToDtype: the operand itself when of the type, else the casts; a
+  cast it cannot make is a warning at the builder's location (unknown: asm/reader-warning!, queue 633 E1g) and the operand
+  itself."
+  [h [_ t :as operand] to unsigned?]
+  (if (= (tv h t) (tv h to))
+    operand
+    (let [rto (tv h to)
+          r (cond (b/integer-type? rto) (convert-to-int h operand to unsigned?)
+                  (b/float-type? rto) (convert-to-fp h operand to unsigned?)
+                  (b/complex-type? rto) (convert-to-complex h operand to unsigned?)
+                  :else nil)]
+      (or r
+          (do (a/reader-warning! nil (str "could not cast operand of type '" (a/type-text (tv h t)) "' to '" (a/type-text rto) "'"))
+              operand)))))
+
+(defn- build-type-fn
+  ";; LinalgOps.cpp: RegionBuilderHelper::buildTypeFn and cast: cast_signed, cast_unsigned."
+  [h ^String f to operand]
+  (case f
+    "cast_signed" (convert-scalar-to-dtype h operand to false)
+    "cast_unsigned" (convert-scalar-to-dtype h operand to true)
+    (fail h "unsupported type conversion function")))
+
+(defn- yield-outputs! ";; RegionBuilderHelper::yieldOutputs." [h values]
+  (build! h "linalg.yield" values [] nil))
+
+(defn- helper-constant ";; RegionBuilderHelper::constant: the attribute parsed from its text (mlir::parseAttribute)." [h ^String s]
+  (build-constant! h (a/parse-attribute-text (:p h) s)))
+
+(defn- helper-index ";; RegionBuilderHelper::index: linalg.index." [h ^long dim]
+  (build! h "linalg.index" [] [["dim" (b/i64-attr dim)]] 'index))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the region builders
+
+(defn- fn-attr-value
+  "attrDef (yaml-gen.cpp:1038) and MatmulOp's `cast` lookup: the first attribute named `n` of the parser's attributes, if
+  it is the enum attribute `#linalg.MNEMONIC<case>` (dyn_cast<XAttr>), its case, else `default`."
+  [h attrs ^String n ^String mnemonic default]
+  (if-let [[_ v] (first (filter #(= n (first %)) attrs))]
+    (or (b/enum-case (b/attr-value (:p h) v) "linalg" mnemonic) default)
+    default))
+
+(def ^:private fn-mnemonics {:unary-fn-attr "unary_fn" :binary-fn-attr "binary_fn" :ternary-fn-attr "ternary_fn" :type-fn-attr "type_fn"})
+
+(defn- find-type-value
+  "findTypeValue (yaml-gen.cpp): I32, I64, F32, F64, else the first tensor or scalar argument with the type variable:
+  its block argument's type."
+  [cfg ^String type-var block-args]
+  (case type-var
+    "I32" 'i32 "I64" 'i64 "F32" 'f32 "F64" 'f64
+    (some (fn [[i arg]] (when (and (tensor-or-scalar? (:kind arg)) (= type-var (:type-var arg))) (second (block-args i))))
+          (map-indexed vector (:args cfg)))))
+
+(defn yaml-region-builder
+  "The regionBuilder generateNamedGenericOpDefns writes for a YAML op (structuredOpRegionBuilderFormat), evaluated: the
+  function attributes' values, each output's assignment as generateExpression emits it (its operands first, in order),
+  the yields."
+  [cfg]
+  (fn [h block-args attrs]
+    (let [args (:args cfg)
+          fns (into {} (for [arg args :when (function-attribute? (:kind arg))]
+                         [(:name arg) (fn-attr-value h attrs (:name arg) (fn-mnemonics (:kind arg)) (:default-fn arg))]))
+          arg-index (fn [n] (first (keep-indexed (fn [i a] (when (= n (:name a)) i)) args)))
+          gen (fn gen [e]
+                (cond
+                  (contains? e :arg) (block-args (arg-index (:arg e)))
+                  (contains? e :constant) (helper-constant h (:constant e))
+                  (contains? e :index) (helper-index h (:index e))
+                  :else
+                  (let [f (:scalar-fn e)
+                        fname (if (contains? f :attr-name) (fns (:attr-name f)) (:fn-name f))
+                        to (when (= :type (:kind f)) (find-type-value cfg (:type-var f) block-args))
+                        ops (mapv gen (:operands f))]
+                    (case (:kind f)
+                      :unary (build-unary-fn h fname (ops 0))
+                      :binary (build-binary-fn h fname (ops 0) (ops 1))
+                      :ternary (build-ternary-fn h fname (ops 0) (ops 1) (ops 2))
+                      :type (build-type-fn h fname to (ops 0))))))
+          yields (vec (for [arg args :when (= :output-tensor (:kind arg))]
+                        (gen (:value (first (filter #(= (:arg %) (:name arg)) (:assignments cfg)))))))]
+      (yield-outputs! h yields))))
+
+(defn- matmul-like-region-builder
+  "MatmulOp::regionBuilder (LinalgOps.cpp:3994), BatchMatmulOp's (:4767), ContractOp's (:4527): out + cast(a) * cast(b)
+  with the `cast` attribute's function; BatchReduceMatmulOp's (:6725) always cast_signed (`cast?` false)."
+  [^String cls cast?]
+  (fn [h block-args attrs]
+    (when-not (= 3 (count block-args))
+      (fail h (str cls " regionBuilder expects 3 args, got " (count block-args))))
+    (let [castv (if cast? (fn-attr-value h attrs "cast" "type_fn" "cast_signed") "cast_signed")
+          to (second (block-args 2))
+          v1 (build-type-fn h castv to (block-args 0))
+          v2 (build-type-fn h castv to (block-args 1))
+          v3 (build-binary-fn h "mul" v1 v2)
+          v4 (build-binary-fn h "add" (block-args 2) v3)]
+      (yield-outputs! h [v4]))))
+
+(def ^:private unary-fns ["exp" "log" "abs" "ceil" "floor" "negf" "reciprocal" "round" "sqrt" "rsqrt" "square" "tanh" "erf"
+                          "sin" "cos" "tan" "acos" "acosh" "asin" "asinh" "atan" "atanh" "log10" "log1p" "log2"])
+(def ^:private binary-fns ["add" "sub" "mul" "div" "div_unsigned" "max_signed" "min_signed" "max_unsigned" "min_unsigned" "powf"])
+(def ^:private ternary-fns ["select"])
+
+(defn- arity-group
+  "getArityGroupAndKind (LinalgOps.cpp:4910): ElementwiseKind's case (UnaryFn's, BinaryFn's, TernaryFn's enumerants
+  concatenated, LinalgEnums.td) as [arity fn]."
+  [^String kind]
+  (cond (some #{kind} unary-fns) [1 kind]
+        (some #{kind} binary-fns) [2 kind]
+        (some #{kind} ternary-fns) [3 kind]
+        :else nil))
+
+(defn- elementwise-region-builder
+  ";; LinalgOps.cpp: ElementwiseOp::regionBuilder."
+  [h block-args attrs]
+  (let [k (some (fn [[n v]] (when (= n "kind") (b/enum-case (b/attr-value (:p h) v) "linalg" "elementwise_kind"))) attrs)
+        [arity f] (arity-group k)]
+    (when-not (= (inc arity) (count block-args))
+      (fail h (str "Elementwise regionBuilder expects " (inc arity) " args, got " (count block-args))))
+    (let [r (case (long arity)
+              1 (build-unary-fn h f (block-args 0))
+              2 (build-binary-fn h f (block-args 0) (block-args 1))
+              3 (build-ternary-fn h f (block-args 0) (block-args 1) (block-args 2)))]
+      (yield-outputs! h [r]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the shared parsers and printers (LinalgOps.cpp:138-456)
+
+(defn- block-arg-type
+  "fillStructuredOpRegion's and buildGenericRegion's argument type: a memref's or ranked tensor's element type, else the type."
+  [p t]
+  (let [r (b/type-value p t)] (if (b/memref-or-ranked-tensor? r) (b/shaped-element-type r) t)))
+
+(defn- fill-structured-op-region
+  ";; LinalgOps.cpp: fillStructuredOpRegion: one block, an argument per input and output (named %argN: the named ops have
+  no getAsmBlockArgumentNames), filled by the region builder."
+  [p in-types out-types attrs region-builder loc]
+  (let [g (b/namer p)
+        block-args (mapv (fn [t] [(b/fresh-arg! g) (block-arg-type p t)]) (concat in-types out-types))
+        h (helper p loc g)]
+    (region-builder h block-args attrs)
+    (list 'region (b/new-block block-args (vec (:ops h))))))
+
+(defn parse-common-structured-op-parts
+  ";; LinalgOps.cpp: parseCommonStructuredOpParts: an optional `<{properties}>`, the attribute dictionary, `ins(...)`,
+  `outs(...)`, the operands resolved, operandSegmentSizes added (to the properties when written). Returns [input-types
+  output-types]. The inherent attributes' verification (verifyInherentAttrs) is the verifier's, not run."
+  ([p state] (parse-common-structured-op-parts p state true))
+  ([p state add-segments?]
+   (let [props (when (l/is? p :less)
+                 ;; 633-K9 (D3): the `<{...}>` and the attrsLoc noted on the op's form
+                 (a/note-prop-dict! state (l/tstart p))
+                 (a/parse-optional-less p)
+                 (let [x (a/parse-attribute p)] (a/parse-greater p) x))
+         _ (a/note-attr-dict! state (a/get-current-location p))
+         _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+         [ins in-types in-loc] (if (a/parse-optional-keyword p "ins")
+                                 (do (a/parse-lparen p)
+                                     (let [loc (a/get-current-location p)
+                                           os (a/parse-operand-list p)
+                                           ts (a/parse-colon-type-list p)]
+                                       (a/parse-rparen p)
+                                       [os ts loc]))
+                                 [[] [] 0])
+         [outs out-types out-loc] (if (a/parse-optional-keyword p "outs")
+                                    (let [loc (a/get-current-location p)]
+                                      (a/parse-lparen p)
+                                      (let [os (a/parse-operand-list p)
+                                            ts (a/parse-colon-type-list p)]
+                                        (a/parse-rparen p)
+                                        [os ts loc]))
+                                    [[] [] 0])]
+     (b/resolve-operands-at p ins (vec in-types) in-loc state)
+     (b/resolve-operands-at p outs (vec out-types) out-loc state)
+     (when props
+       (doseq [[k v] (b/attr-value p props)] (a/set-property! state k v)))
+     (when add-segments?
+       (let [seg (b/dense-i32-array [(count ins) (count outs)])]
+         (if props (a/set-property! state "operandSegmentSizes" seg) (a/add-attribute! state "operandSegmentSizes" seg))))
+     [(vec in-types) (vec out-types)])))
+
+(defn- print-common-structured-op-parts
+  ";; LinalgOps.cpp: printCommonStructuredOpParts: ` ins(%a, %b : T, U)` and ` outs(...)` when not empty."
+  [q inputs input-types outputs output-types]
+  (when (seq inputs)
+    (a/print-string q " ins(") (b/print-values q inputs) (a/print-string q " : ") (b/print-types q input-types) (a/print-string q ")"))
+  (when (seq outputs)
+    (a/print-string q " outs(") (b/print-values q outputs) (a/print-string q " : ") (b/print-types q output-types) (a/print-string q ")")))
+
+(defn parse-named-structured-op
+  ";; LinalgOps.cpp: parseNamedStructuredOp, parseNamedStructuredOpResults and parseNamedStructuredOpRegion: the common
+  parts, the attribute dictionary, `-> types`, and the region built (`numRegionArgs` the inputs and outputs it expects)."
+  [p state num-region-args region-builder]
+  (let [loc (a/get-current-location p)
+        [in-types out-types] (parse-common-structured-op-parts p state)]
+    (b/add-attrs! state (a/parse-optional-attr-dict p))
+    (a/add-types! state (vec (or (a/parse-optional-arrow-type-list p) [])))
+    (when-not (= num-region-args (+ (count in-types) (count out-types)))
+      (a/emit-error p (a/get-current-location p)
+                    (str "[parseNamedStructuredOpRegion] ods-gen generated region expects " num-region-args " args, got "
+                         (+ (count in-types) (count out-types)))))
+    (a/add-region! state (fill-structured-op-region p in-types out-types (b/state-attributes state) region-builder loc))))
+
+(defn- segments
+  "The operands and their types split by operandSegmentSizes (the ODS accessors getInputs/getOutputs): [[ins in-types]
+  [outs out-types]]."
+  [op]
+  (let [operands (vec (a/op-operands op)) types (vec (a/op-operand-types op))
+        seg (a/op-attr op "operandSegmentSizes")
+        n (min (count operands) (max 0 (if seg (first (b/array-values seg)) (dec (count operands)))))]
+    [[(subvec operands 0 n) (subvec types 0 n)] [(subvec operands n) (subvec types n)]]))
+
+(defn print-named-structured-op
+  ";; LinalgOps.cpp: printNamedStructuredOp and printNamedStructuredOpResults: the attribute dictionary less `elided`, the
+  common parts, `-> types`; the region elided."
+  [q op elided]
+  (let [[[ins its] [outs ots]] (segments op)]
+    (a/print-optional-attr-dict q (a/op-attrs op) elided)
+    (print-common-structured-op-parts q ins its outs ots)
+    (when (seq (a/op-result-types op)) (a/print-optional-arrow-type-list q (a/op-result-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the YAML ops: structuredOpParserFormat (yaml-gen.cpp:676)
+
+(defn- yaml-parse [mnemonic]
+  (fn [p state]
+    (let [cfg (named-config mnemonic)]
+      (parse-named-structured-op p state (count (filter #(tensor-or-scalar? (:kind %)) (:args cfg))) (yaml-region-builder cfg)))))
+
+(defn- yaml-print [q op]
+  (print-named-structured-op q op ["operandSegmentSizes" "linalg.memoized_indexing_maps"]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; matmul, batch_matmul, batch_reduce_matmul, contract (LinalgOps.cpp:3945, :4045, :4062, :4079, :4565, :4576, :4693,
+;; :4804, :4844, :6657, :6755, :6794)
+
+(def ^:private default-maps
+  "MatmulOp, BatchMatmulOp, BatchReduceMatmulOp::getDefaultIndexingMaps."
+  {"linalg.matmul" '[(affine-map 3 0 [d0 d2]) (affine-map 3 0 [d2 d1]) (affine-map 3 0 [d0 d1])]
+   "linalg.batch_matmul" '[(affine-map 4 0 [d0 d1 d3]) (affine-map 4 0 [d0 d3 d2]) (affine-map 4 0 [d0 d1 d2])]
+   "linalg.batch_reduce_matmul" '[(affine-map 4 0 [d0 d1 d3]) (affine-map 4 0 [d0 d3 d2]) (affine-map 4 0 [d1 d2])]})
+
+(defn- parse-indexing-maps-attr
+  ";; LinalgOps.cpp: parseIndexingMapsAttr: nil without `indexing_maps`, else `= [maps]` (an ArrayAttr of affine maps)."
+  [p]
+  (when (a/parse-optional-keyword p "indexing_maps")
+    (a/parse-equal p)
+    (let [x (b/parse-typed-attribute p vector?)]
+      (when-not (every? #(b/affine-map? (b/attr-value p %)) (b/attr-value p x))
+        (a/emit-error p (a/get-current-location p) "element of indexing_maps array is not an affine_map"))
+      x)))
+
+(defn- parse-map-list
+  "BatchMatmulOp::parse's and BatchReduceMatmulOp::parse's own loop: `indexing_maps = [m, ...]`, each an affine map
+  attribute, else `expected affine map attribute`; [] without the keyword."
+  [p]
+  (if-not (a/parse-optional-keyword p "indexing_maps")
+    []
+    (do (a/parse-equal p)
+        (a/parse-lsquare p)
+        (let [ms (loop [acc []]
+                   (let [m (a/parse-attribute p)]
+                     (when-not (b/affine-map? (b/attr-value p m))
+                       (a/emit-error p (a/get-current-location p) "expected affine map attribute"))
+                     (if (a/parse-optional-comma p) (recur (conj acc m)) (conj acc m))))]
+          (a/parse-rsquare p)
+          ms))))
+
+(defn- matmul-parse [p state]
+  (let [m (or (parse-indexing-maps-attr p) (default-maps "linalg.matmul"))]
+    (a/add-attribute! state "indexing_maps" m)
+    (parse-named-structured-op p state 3 (matmul-like-region-builder "MatmulOp" true))))
+
+(defn- batch-matmul-parse [cls nm cast?]
+  (fn [p state]
+    (let [ms (parse-map-list p)]
+      (a/add-attribute! state "indexing_maps" (if (empty? ms) (default-maps nm) ms))
+      (parse-named-structured-op p state 3 (matmul-like-region-builder cls cast?)))))
+
+(defn- maps-equal-default?
+  "llvm::equal(getIndexingMaps(), defaults): the maps' values equal the defaults' and none is written through an alias (a
+  form that would not read back from the elided print)."
+  [q x defaults]
+  (and (vector? x) (= x defaults)))
+
+(defn- print-maps
+  "` indexing_maps = [m, ...]` (llvm::interleaved_array); an array written as an alias is printed as the alias (DECISION E2-1)."
+  [q x]
+  (if (vector? x)
+    (do (a/print-string q " indexing_maps = [")
+        (doseq [[i m] (map-indexed vector x)]
+          (when (pos? i) (a/print-string q ", "))
+          (a/print-attribute q m))
+        (a/print-string q "]"))
+    (do (a/print-string q " indexing_maps = ") (a/print-attribute q x))))
+
+(defn- matmul-like-print [nm]
+  (fn [q op]
+    (let [x (a/op-attr op "indexing_maps")]
+      (when-not (maps-equal-default? q x (default-maps nm)) (print-maps q x))
+      (print-named-structured-op q op ["operandSegmentSizes" "linalg.memoized_indexing_maps" "indexing_maps"]))))
+
+(defn- contract-parse [p state]
+  (let [m (parse-indexing-maps-attr p)]
+    (when-not m (a/emit-error p (a/get-current-location p) "expected 'indexing_maps' attribute"))
+    (a/add-attribute! state "indexing_maps" m)
+    (parse-named-structured-op p state 3 (matmul-like-region-builder "ContractOp" true))))
+
+(defn- contract-print [q op]
+  (print-maps q (a/op-attr op "indexing_maps"))
+  (print-named-structured-op q op ["indexing_maps" "operandSegmentSizes"]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; elementwise (LinalgOps.cpp:4950, :5023)
+
+(defn- identity-map "AffineMap::getMultiDimIdentityMap." [^long n] (list 'affine-map n 0 (mapv #(symbol (str "d" %)) (range n))))
+
+(defn- elementwise-parse [p state]
+  (a/parse-keyword p "kind")
+  (a/parse-equal p)
+  (let [x (try (a/parse-attribute p)
+               (catch arbace.lang.ExceptionInfo e
+                 (throw (a/more-errors p e (a/get-current-location p) "expected operation 'kind' attribute"))))
+        k (b/enum-case (b/attr-value p x) "linalg" "elementwise_kind")
+        _ (when-not (and k (arity-group k)) (a/emit-error p (a/get-current-location p) "expected ElementwiseKind attribute"))
+        _ (a/add-attribute! state "kind" (a/parse-attribute-text p (str "#linalg.elementwise_kind<" k ">")))
+        ms (parse-map-list p)
+        [arity] (arity-group k)
+        n (inc arity)]
+    ;; LinalgOps.cpp:4996-4999: parseNamedStructuredOp's failure followed by "unable to parse elemwise op" at the current
+    ;; location (queue 633, E1f)
+    (try (parse-named-structured-op p state n elementwise-region-builder)
+         (catch arbace.lang.ExceptionInfo e
+           (throw (a/more-errors p e (a/get-current-location p) "unable to parse elemwise op"))))
+    (let [ms (if (seq ms)
+               ms
+               (let [t (b/type-value p (peek (b/state-operand-types state)))] ; result.operands' last
+                 (when-not (b/shaped-type? t) (a/emit-error p (a/get-current-location p) "return type needs to be shaped type"))
+                 (vec (repeat n (identity-map (b/shaped-rank t))))))]
+      (a/add-attribute! state "indexing_maps" ms))))
+
+(defn- elementwise-print [q op]
+  (let [kind (a/op-attr op "kind")
+        k (b/enum-case (b/printer-attr-value q kind) "linalg" "elementwise_kind")
+        [arity] (arity-group k)
+        [_ [outs ots]] (segments op)
+        rank (b/shaped-rank (b/printer-type-value q (first ots))) ; getResultRank: getDpsInitOperand(0)'s rank
+        x (a/op-attr op "indexing_maps")]
+    (a/print-string q " kind=")
+    (a/print-attribute q kind)
+    (when-not (maps-equal-default? q x (vec (repeat (inc arity) (identity-map rank)))) (print-maps q x))
+    (print-named-structured-op q op ["operandSegmentSizes" "kind" "indexing_maps"])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; generic (LinalgOps.cpp:1212, :1274)
+
+(def ^:private trait-attr-names ["doc" "indexing_maps" "library_call" "iterator_types"])
+
+(defn- generic-parse [p state]
+  (let [attr-loc (a/get-current-location p)
+        d (b/parse-typed-attribute p map?)
+        entries (sort-by first (map (fn [[k v]] [(name k) v]) (b/attr-value p d)))
+        its (b/attr-value p (some (fn [[k v]] (when (= k "iterator_types") v)) entries))]
+    (when-not (vector? its) (a/emit-error p attr-loc "expected \"iterator_types\" array attribute"))
+    (let [it-attrs (mapv (fn [s]
+                           (let [s (if (string? s) s (second s))]
+                             (when-not (#{"parallel" "reduction"} s)
+                               (a/emit-error p (a/get-current-location p) (str "unexpected iterator_type (" s ")")))
+                             (a/parse-attribute-text p (str "#linalg.iterator_type<" s ">"))))
+                         its)]
+      (doseq [[k v] entries] (a/add-attribute! state k (if (= k "iterator_types") it-attrs v))))
+    (parse-common-structured-op-parts p state)
+    (when (a/parse-optional-keyword p "attrs")
+      (a/parse-equal p)
+      (b/add-attrs! state (a/parse-optional-attr-dict p)))
+    (a/add-region! state (a/parse-region p []))
+    (a/add-types! state (vec (or (a/parse-optional-arrow-type-list p) [])))))
+
+(defn- generic-print [q op]
+  (a/print-string q " ")
+  (let [attrs (a/op-attrs op)
+        gattrs (for [[k v] attrs :when (some #{k} trait-attr-names)]
+                 [(keyword k) (if (= k "iterator_types")
+                                (mapv #(or (b/enum-case (b/printer-attr-value q %) "linalg" "iterator_type") %) (b/printer-attr-value q v))
+                                v)])
+        [[ins its] [outs ots]] (segments op)
+        elided (conj trait-attr-names "operandSegmentSizes")]
+    (when (seq gattrs) (a/print-attribute q (into {} gattrs)))
+    (print-common-structured-op-parts q ins its outs ots)
+    (when (some (fn [[k]] (not (some #{k} elided))) attrs)
+      (a/print-string q " attrs = ")
+      (a/print-optional-attr-dict q attrs elided))
+    ;; `if (!getRegion().empty())`: canonically an empty region is left out (MLIR's own print, which does not read back:
+    ;; GenericOp::parse requires the region; only invalid IR has none, which MLIR prints generic); in mode :full the region
+    ;; was written (`{ }`, the parser requires it) and is printed back (DECISION E2-7)
+    (let [r (first (a/op-regions op))]
+      (when (or (not (b/region-empty? r)) (full-mode? q))
+        (a/print-string q " ")
+        (a/print-region q r)))
+    (when (seq (a/op-result-types op)) (a/print-optional-arrow-type-list q (a/op-result-types op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; map, reduce, transpose, broadcast (LinalgOps.cpp:1490-2330)
+
+(defn- parse-dst-style-op
+  ";; LinalgOps.cpp: parseDstStyleOp: the common parts without operandSegmentSizes, a result per ranked tensor output, the
+  op's own attributes (`parse-attrs`), the attribute dictionary."
+  [p state parse-attrs]
+  (let [[_ out-types] (parse-common-structured-op-parts p state false)]
+    (doseq [t out-types] (when (b/ranked-tensor-type? (b/type-value p t)) (a/add-type! state t)))
+    (when parse-attrs (parse-attrs p state))
+    (b/add-attrs! state (a/parse-optional-attr-dict p))))
+
+(defn- parse-dense-i64-array-attr
+  ";; LinalgOps.cpp: parseDenseI64ArrayAttr: `NAME = [i, ...]` (DenseArrayAttrImpl<int64_t>::parse, BuiltinAttributes.cpp:809)."
+  [^String attr-name]
+  (fn [p state]
+    (a/parse-keyword p attr-name)
+    (a/parse-equal p)
+    (a/parse-lsquare p)
+    (let [xs (if (a/parse-optional-rsquare p)
+               []
+               (let [xs (a/parse-comma-separated-list p :none #(a/parse-integer p))] (a/parse-rsquare p) xs))]
+      (a/add-attribute! state attr-name (b/dense-i64-array xs)))))
+
+(defn- print-dense-i64-array-attr ";; LinalgOps.cpp: printDenseI64ArrayAttr: ` NAME = [i, ...] `." [q ^String n x]
+  (a/print-string q (str " " n " = [" (apply str (interpose ", " (b/array-values (b/printer-attr-value q x)))) "] ")))
+
+(defn- parse-custom-operation-name
+  ";; AsmParser/Parser.cpp: OperationParser::parseCustomOperationName: a bare identifier or keyword, the default dialect's
+  prefix when it has no dot (asm's resolve-op-name)."
+  [p]
+  (when-not (or (l/is? p :bare) (l/is? p :kw)) (l/fail! p "expected bare identifier or keyword"))
+  (let [s (l/spelling p)]
+    (when (= "" s) (l/fail! p "empty operation name is invalid"))
+    (l/consume! p)
+    (a/resolve-op-name p s)))
+
+(defn- region-arg-names
+  "MapOp's and ReduceOp's getAsmBlockArgumentNames: `in` for the inputs' arguments, `init` for the inits'."
+  [g n-in n-out]
+  (into (vec (repeatedly n-in #(b/fresh-named! g "in"))) (repeatedly n-out #(b/fresh-named! g "init"))))
+
+(defn- add-body-with-payload-op
+  ";; LinalgOps.cpp: addBodyWithPayloadOp: a block with an argument per operand (its element type), the payload op (its
+  attributes as written, result the last operand's element type) on the arguments (the init first with `init-first`, the
+  init left out without `map-init`), and linalg.yield of its result."
+  [p state ^String payload-name payload-attrs init-first map-init n-in]
+  (let [g (b/namer p)
+        operands (a/state-operands state)
+        types (b/state-operand-types state)
+        names (region-arg-names g n-in (- (count operands) n-in))
+        args (mapv (fn [nm t] [nm (b/shaped-element-type (b/type-value p t))]) names types)
+        payload-operands (if init-first
+                           (into (if map-init [(peek args)] []) (pop args))
+                           (subvec args 0 (- (count args) (if map-init 0 1))))
+        rt (b/shaped-element-type (b/type-value p (peek types)))
+        r (b/fresh-value! g)
+        payload (b/build-op! p payload-name payload-operands payload-attrs [r] [rt])
+        yield (b/build-op! p "linalg.yield" [[r rt]] [] [] [])]
+    (a/add-region! state (list 'region (b/new-block args [payload yield])))))
+
+(defn- map-reduce-parse [init-first? attrs-fn]
+  (fn [p state]
+    (let [[payload-name payload-attrs] (when (a/parse-optional-lbrace p)
+                                         (let [n (parse-custom-operation-name p)
+                                               as (a/parse-optional-attr-dict p)]
+                                           (a/parse-rbrace p)
+                                           [n as]))]
+      (parse-dst-style-op p state attrs-fn)
+      (let [n (count (a/state-operands state))
+            n-in (if init-first? (quot n 2) (dec n))]
+        (if payload-name
+          (if (and (not init-first?) (zero? n))
+            (a/add-region! state (list 'region))
+            (add-body-with-payload-op p state payload-name payload-attrs init-first? (boolean init-first?) n-in))
+          (let [args (a/parse-argument-list p :paren true true)]
+            (a/add-region! state (a/parse-region p args))))))))
+
+(defn- same-value? [x y]
+  (let [base (fn [v] (let [s (name v) i (.indexOf s "#")] (if (and (pos? i) (= "0" (subs s (inc i)))) (subs s 0 i) s)))]
+    (= (base x) (base y))))
+
+(defn- defined-by? [v op]
+  (let [s (name v) i (.indexOf s "#") b (if (pos? i) (subs s 0 i) s)]
+    (some (fn [r] (let [rs (name r) j (.indexOf rs ":")] (= b (if (pos? j) (subs rs 0 j) rs)))) (a/op-results op))))
+
+(defn- can-use-short-form?
+  ";; LinalgOps.cpp: canUseShortForm."
+  [region init-first map-init]
+  (let [blk (b/entry-block region)]
+    (when (and blk (not (and init-first (not map-init))))
+      (let [ops (vec (b/block-ops blk)) args (mapv first (b/block-args blk))]
+        (when (= 2 (count ops))
+          (let [payload (ops 0) pops (vec (a/op-operands payload)) n (count pops)
+                yield (ops 1) yops (a/op-operands yield)]
+            (and (pos? n) (= n (- (count args) (if map-init 0 1)))
+                 (if init-first
+                   (and (same-value? (peek pops) (args 0))
+                        (every? true? (map same-value? pops (rest args))))
+                   (every? true? (map same-value? pops (if map-init args (pop args)))))
+                 (= 1 (count yops))
+                 (boolean (defined-by? (first yops) payload)))))))))
+
+(defn- print-short-form
+  ";; LinalgOps.cpp: printShortForm: ` { NAME {attrs} }`, the first #arith.fastmath<none> attribute elided."
+  [q payload]
+  (a/print-string q (str " { " (a/op-name payload)))
+  (let [attrs (a/op-attrs payload)
+        el (some (fn [[k v]] (when (= "#arith.fastmath<none>" (a/attribute-text v)) k)) attrs)]
+    (a/print-optional-attr-dict q attrs (if el [el] [])))
+  (a/print-string q " }"))
+
+(defn- built-body?
+  "The region's ops were all built by a parser (asm's implicit-op), not written: E2's condition for the short form beside
+  canUseShortForm (doc/mlir/OPS-E2.md, DECISION E2-3): a written body printed short would read back with the names E2's
+  namer gives, not the written ones."
+  [region]
+  (or pr/*mlir-opt* (every? #(= :implicit (:mlir/form (meta %))) (b/block-ops (b/entry-block region)))))
+
+(defn- print-long-region
+  "MapOp's and ReduceOp's long form (LinalgOps.cpp:1695-1706, 1904-1915 at llvmorg-23.1.5): increaseIndent, a new line,
+  `(arguments) ` and the region without its entry block's arguments, at the increased indentation, then decreaseIndent."
+  [q region]
+  (a/increase-indent q)
+  (a/print-new-line q)
+  (a/print-string q "(")
+  (doseq [[i arg] (map-indexed vector (b/block-args (b/entry-block region)))]
+    (when (pos? i) (a/print-string q ", "))
+    (a/print-region-argument q arg [] false))
+  (a/print-string q ") ")
+  (a/print-region q region false)
+  (a/decrease-indent q))
+
+;; An empty region (MapOp::parse and ReduceOp::parse drop the short form's payload when there are no operands: `if
+;; (!result.operands.empty()) addBodyWithPayloadOp(...) else result.addRegion()`): C++'s printer dereferences it (getBody()
+;; of no block, undefined); E2 prints no body, neither form (DECISION E2-8). MLIR prints such an op generic, as it fails
+;; verification ("expected 1 or more operands").
+(defn- map-print [q op]
+  (let [region (first (a/op-regions op))
+        empty-body? (b/region-empty? region)
+        short? (and (not empty-body?) (can-use-short-form? region false false) (built-body? region))
+        operands (vec (a/op-operands op)) types (vec (a/op-operand-types op)) n (max 0 (dec (count operands)))]
+    (when short? (print-short-form q (first (b/block-ops (b/entry-block region)))))
+    (print-common-structured-op-parts q (subvec operands 0 n) (subvec types 0 n) (subvec operands n) (subvec types n))
+    (a/print-optional-attr-dict q (a/op-attrs op))
+    (when-not (or short? empty-body?) (print-long-region q region))))
+
+(defn- reduce-print [q op]
+  (let [region (first (a/op-regions op))
+        empty-body? (b/region-empty? region)
+        short? (and (not empty-body?) (can-use-short-form? region true true) (built-body? region))
+        operands (vec (a/op-operands op)) types (vec (a/op-operand-types op)) n (quot (count operands) 2)]
+    (when short? (print-short-form q (first (b/block-ops (b/entry-block region)))))
+    (print-common-structured-op-parts q (subvec operands 0 n) (subvec types 0 n) (subvec operands n) (subvec types n))
+    (print-dense-i64-array-attr q "dimensions" (a/op-attr op "dimensions"))
+    (a/print-optional-attr-dict q (a/op-attrs op) ["dimensions"])
+    (when-not (or short? empty-body?) (print-long-region q region))))
+
+(defn- build-identity-region
+  ";; LinalgOps.cpp: buildIdentityRegion (buildGenericRegion): an argument per operand, linalg.yield of the first."
+  [p state]
+  (let [g (b/namer p)
+        args (mapv (fn [t] [(b/fresh-arg! g) (block-arg-type p t)]) (b/state-operand-types state))
+        ops (if (seq args) [(b/build-op! p "linalg.yield" [(first args)] [] [] [])] [])]
+    (list 'region (b/new-block args ops))))
+
+(defn- transpose-broadcast-parse [^String attr-name]
+  (let [pa (parse-dense-i64-array-attr attr-name)]
+    (fn [p state]
+      (parse-dst-style-op p state pa)
+      (a/add-region! state (build-identity-region p state)))))
+
+(defn- transpose-broadcast-print [^String attr-name]
+  (fn [q op]
+    (let [os (vec (a/op-operands op)) ts (vec (a/op-operand-types op))]
+      ;; getDpsInputs, getDpsInits: the input and the init (an op without them, invalid, prints what it has)
+      (print-common-structured-op-parts q (vec (take 1 os)) (vec (take 1 ts)) (vec (take 1 (drop 1 os))) (vec (take 1 (drop 1 ts))))
+      (print-dense-i64-array-attr q attr-name (a/op-attr op attr-name))
+      (a/print-optional-attr-dict q (a/op-attrs op) [attr-name]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; yield (LinalgOps.cpp:2471, :2479)
+
+(defn- yield-parse [p state]
+  (let [loc (a/get-current-location p)
+        ops (a/parse-operand-list p)
+        _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+        types (if (seq ops) (a/parse-colon-type-list p) [])]
+    (b/resolve-operands-at p ops (vec types) loc state)))
+
+(defn- yield-print [q op]
+  (when (seq (a/op-operands op)) (a/print-string q " ") (b/print-values q (a/op-operands op)))
+  (a/print-optional-attr-dict q (a/op-attrs op))
+  (when (seq (a/op-operands op)) (a/print-string q " : ") (b/print-types q (a/op-operand-types op))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; pack, unpack (LinalgOps.cpp:5408, :5523, :6178, :6277)
+
+(defn- dynamic-index-list-fns []
+  [(requiring-resolve 'arbace.repr.mlir.ops.directives/parse-dynamic-index-list)
+   (requiring-resolve 'arbace.repr.mlir.ops.directives/print-dynamic-index-list)])
+
+(defn- parse-int-list [p]
+  (b/dense-i64-array (a/parse-comma-separated-list p :square #(a/parse-integer p))))
+
+(defn- pack-unpack-parse [pack?]
+  (fn [p state]
+    (let [source (a/parse-operand p)
+          [padding padding-types] (if (and pack? (a/parse-optional-keyword p "padding_value"))
+                                    (do (a/parse-lparen p)
+                                        (let [os (a/parse-operand-list p 1 :none)
+                                              _ (a/parse-colon p)
+                                              ts (a/parse-type-list p)]
+                                          (a/parse-rparen p)
+                                          [os ts]))
+                                    [[] []])
+          outer (when (a/parse-optional-keyword p "outer_dims_perm") (a/parse-equal p) (parse-int-list p))
+          _ (a/parse-keyword p "inner_dims_pos")
+          _ (a/parse-equal p)
+          inner (parse-int-list p)
+          _ (a/parse-keyword p "inner_tiles")
+          _ (a/parse-equal p)
+          [dyn static] ((first (dynamic-index-list-fns)) p false :square)
+          _ (a/parse-keyword p "into")
+          dest (a/parse-operand p)
+          _ (b/add-attrs! state (a/parse-optional-attr-dict p))
+          _ (a/parse-colon p)
+          st (a/parse-type p)
+          dt (when (a/parse-optional-arrow p) (a/parse-type p))
+          memref? (b/memref-type? (b/type-value p st))]
+      (when-not dt (a/emit-error p (a/get-current-location p) "pack/unpack requires '->' and destination type"))
+      (a/resolve-operand p source st state)
+      (a/resolve-operand p dest dt state)
+      (when (seq padding) (b/resolve-operands-one p padding (first padding-types) state))
+      (when (seq dyn) (b/resolve-operands-one p dyn 'index state))
+      (a/add-attribute! state "static_inner_tiles" (b/dense-i64-array (b/array-values static)))
+      (a/add-attribute! state "inner_dims_pos" inner)
+      (when outer (a/add-attribute! state "outer_dims_perm" outer))
+      (a/add-attribute! state "operandSegmentSizes" (b/dense-i32-array [1 1 (count padding) (count dyn)]))
+      (when-not memref? (a/add-types! state [dt])))))
+
+(defn- pack-unpack-print [pack?]
+  (fn [q op]
+    (let [[_ _ npad ndyn] (b/array-values (a/op-attr op "operandSegmentSizes"))
+          operands (vec (a/op-operands op)) types (vec (a/op-operand-types op))
+          outer (a/op-attr op "outer_dims_perm")
+          ints (fn [x] (apply str (interpose ", " (b/array-values (b/printer-attr-value q x)))))]
+      (a/print-string q " ") (a/print-operand q (operands 0))
+      (when (and pack? (pos? npad))
+        (a/print-string q " padding_value(") (a/print-operand q (operands 2)) (a/print-string q " : ")
+        (a/print-type q (types 2)) (a/print-string q ")"))
+      ;; `if (!getOuterDimsPerm().empty())`: E2 prints the attribute whenever the op holds it, an empty one too, so that
+      ;; the print reads back to the same forms (DECISION E2-6; Dialect/Linalg/canonicalize.mlir writes `outer_dims_perm = []`);
+      ;; mlir-opt's print (pr/*mlir-opt*, ML7) as the C++ (LinalgOps.cpp:5531 at llvmorg-23.1.5; queue 633, P5)
+      (when (and outer (or (not pr/*mlir-opt*) (contains? a/*broken* :empty-outer-dims) (seq (b/array-values (b/printer-attr-value q outer)))))
+        (a/print-string q (str " outer_dims_perm = [" (ints outer) "]")))
+      (a/print-string q (str " inner_dims_pos = [" (ints (a/op-attr op "inner_dims_pos")) "]"))
+      (a/print-string q " inner_tiles = ")
+      ((second (dynamic-index-list-fns)) q op (subvec operands (+ 2 npad) (+ 2 npad ndyn)) (a/op-attr op "static_inner_tiles") nil nil :square)
+      (a/print-string q " into ") (a/print-operand q (operands 1))
+      (a/print-optional-attr-dict q (a/op-attrs op) ["static_inner_tiles" "inner_dims_pos" "outer_dims_perm" "operandSegmentSizes"])
+      (a/print-string q " : ") (a/print-type q (types 0))
+      (a/print-string q " -> ") (a/print-type q (types 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registry
+
+(doseq [{n :name} (:ops @named-data)]
+  (a/register-op! (str "linalg." n) {:parse (yaml-parse n) :print yaml-print}))
+
+(a/register-op! "linalg.matmul" {:parse matmul-parse :print (matmul-like-print "linalg.matmul")})
+(a/register-op! "linalg.batch_matmul" {:parse (batch-matmul-parse "BatchMatmulOp" "linalg.batch_matmul" true)
+                                       :print (matmul-like-print "linalg.batch_matmul")})
+(a/register-op! "linalg.batch_reduce_matmul" {:parse (batch-matmul-parse "BatchReduceMatmulOp" "linalg.batch_reduce_matmul" false)
+                                              :print (matmul-like-print "linalg.batch_reduce_matmul")})
+(a/register-op! "linalg.contract" {:parse contract-parse :print contract-print})
+(a/register-op! "linalg.elementwise" {:parse elementwise-parse :print elementwise-print})
+(a/register-op! "linalg.generic" {:parse generic-parse :print generic-print})
+(a/register-op! "linalg.map" {:parse (map-reduce-parse false nil) :print map-print})
+(a/register-op! "linalg.reduce" {:parse (map-reduce-parse true (parse-dense-i64-array-attr "dimensions")) :print reduce-print})
+(a/register-op! "linalg.transpose" {:parse (transpose-broadcast-parse "permutation") :print (transpose-broadcast-print "permutation")})
+(a/register-op! "linalg.broadcast" {:parse (transpose-broadcast-parse "dimensions") :print (transpose-broadcast-print "dimensions")})
+(a/register-op! "linalg.yield" {:parse yield-parse :print yield-print})
+(a/register-op! "linalg.pack" {:parse (pack-unpack-parse true) :print (pack-unpack-print true)})
+(a/register-op! "linalg.unpack" {:parse (pack-unpack-parse false) :print (pack-unpack-print false)})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; OpAsmOpInterface's name hooks (LinalgOps.cpp:1137-1785, 2040-2330, LinalgRelayoutOps' PackOp/UnPackOp; queue 633 E2b,
+;; the canonical printer arbace.repr.mlir.asmprinter's SSANameState)
+
+(defn- region-arg-name-pairs
+  "getRegionInputArgs (the entry block's first `n-in` arguments) named `in-name`, getRegionOutputArgs (its last `n-out`)
+  `out-name`: [[index name] ...]."
+  [op n-in n-out in-name out-name]
+  (let [blk (b/entry-block (first (a/op-regions op)))
+        n (if blk (count (b/block-args blk)) 0)]
+    (vec (concat (for [i (range (min n-in n))] [i in-name])
+                 (for [i (range (max 0 (- n n-out)) n)] [i out-name])))))
+
+(defn- first-result-name [nm] (fn [op] (when (seq (a/op-result-types op)) [[0 nm]])))
+
+(a/register-op! "linalg.generic"
+                {:asm-block-argument-names (fn [op _ri] (let [[[ins] [outs]] (segments op)] (region-arg-name-pairs op (count ins) (count outs) "in" "out")))})
+(a/register-op! "linalg.map"
+                {:asm-result-names (first-result-name "mapped")
+                 :asm-block-argument-names (fn [op _ri] (let [n (count (a/op-operands op))] (region-arg-name-pairs op (dec n) 1 "in" "init")))})
+(a/register-op! "linalg.reduce"
+                {:asm-result-names (first-result-name "reduced")
+                 :asm-block-argument-names (fn [op _ri] (let [n (quot (count (a/op-operands op)) 2)] (region-arg-name-pairs op n n "in" "init")))})
+(a/register-op! "linalg.transpose" {:asm-result-names (first-result-name "transposed")})
+(a/register-op! "linalg.broadcast" {:asm-result-names (first-result-name "broadcasted")})
+(a/register-op! "linalg.pack" {:asm-result-names (first-result-name "pack")})
+(a/register-op! "linalg.unpack" {:asm-result-names (first-result-name "unpack")})

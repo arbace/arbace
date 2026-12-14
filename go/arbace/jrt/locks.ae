@@ -1,0 +1,1086 @@
+;; jrt: java.util.concurrent.locks (J2G-SPEC §8.4; doc/go/JRT-NOTES.md, phase 2a): Lock and
+;; Condition, ReentrantLock with its conditions, ReentrantReadWriteLock, LockSupport. Each
+;; lock's state is under a sync.Mutex; a blocked thread waits on a gate (a channel closed at
+;; the next release) together with its interrupt token and a timer, which gives Java's
+;; interruptible and timed acquisitions.
+(in-ns 'go.arbace.jrt)
+
+(go/file "locks.go"
+  :imports [[sync "sync"] [time "time"]])
+
+;; ---------------------------------------------------------------------------------------
+;; Waiting
+
+(go/type gate
+  "gate is a broadcast: waiters take the channel, the next open closes it (the owner's mutex
+held for both).\n"
+  (struct ^{:tag (chan (struct))} ch))
+
+(go/method wait ^{:tag (chan (struct))} [^{:tag (* gate)} g]
+  (when (== (.-ch g) nil)
+    (set! (.-ch g) (make (chan (struct)))))
+  (.-ch g))
+
+(go/method open [^{:tag (* gate)} g]
+  (when (!= (.-ch g) nil)
+    (close (.-ch g))
+    (set! (.-ch g) nil)))
+
+(go/const
+  [^{:tag int :val 0} woken 0]
+  [^{:tag int :val 1} wokenInterrupted 1]
+  [^{:tag int :val 2} wokenTimeout 2])
+
+(go/func block
+  "block waits for ch, me's interrupt token (when interruptible) or the deadline (when not
+zero); which one woke it.\n"
+  ^int [^{:tag (chan (struct))} ch ^{:tag (* Thread)} me ^bool interruptible ^{:tag time/Time} deadline]
+  (let [^{:tag (chan (struct))} intr nil
+        ^{:tag (chan :recv time/Time)} tc nil]
+    (when interruptible
+      (set! intr (.-intr me)))
+    (when (not (.IsZero deadline))
+      (let [d (time/Until deadline)]
+        (when (<= d 0)
+          (return wokenTimeout))
+        (let [tm (time/NewTimer d)]
+          (defer (.Stop tm))
+          (set! tc (.-C tm)))))
+    (select
+      (case (<! ch) (return woken))
+      (case (<! intr) (return wokenInterrupted))
+      (case (<! tc) (return wokenTimeout)))))
+
+(go/func deadlineOf "deadlineOf is the deadline nanos from now; zero for none (nanos < 0).\n"
+  ^{:tag time/Time} [^int64 nanos]
+  (when (< nanos 0)
+    (return (lit time/Time)))
+  (.Add (time/Now) (conv time/Duration nanos)))
+
+(go/func unitNanos ^int64 [^int64 d ^{:tag (* TimeUnit)} unit]
+  (let [n (.ToNanos_J__J (NN unit) d)]
+    (when (< n 0)
+      (return 0))
+    n))
+
+;; JB5 (doc/go/JAVA-BASE-SURVEY.md, "As built: JB5"): the threads a lock's or a semaphore's acquisition blocks,
+;; the JDK's queue as its monitoring members see it (getQueuedThreads, getQueueLength, hasQueuedThread(s)): each
+;; blocked thread is in its synchronizer's list (under the synchronizer's mutex) from when it blocks to when it
+;; wakes, as a JDK thread's node is in the AQS queue; the JDK's answers are estimates, in no particular order.
+
+(go/func dropThread "dropThread is ts without the first occurrence of t (in place).\n"
+  ^{:tag (slice (* Thread))} [^{:tag (slice (* Thread))} ts ^{:tag (* Thread)} t]
+  (range [i x ts]
+    (when (== x t)
+      (return (append (subslice ts _ i) (spread (subslice ts (+ i 1)))))))
+  ts)
+
+(go/func threadsOf "threadsOf is the Java threads of ts, a copy.\n"
+  ^{:tag (slice Thread_I)} [^{:tag (slice (* Thread))} ts]
+  (let [r (make (slice Thread_I) 0 (len ts))]
+    (range [_ x ts]
+      (set! r (append r (.-self x))))
+    r))
+
+(go/func hasThread "hasThread is whether ts holds the thread t (NullPointerException for null, as AQS.hasQueuedThread).\n"
+  ^bool [^{:tag (slice (* Thread))} ts ^Thread_I t]
+  (when (== t nil)
+    (panic (NPE)))
+  (let [st (.Self_Thread t)]
+    (range [_ x ts]
+      (when (== x st)
+        (return true))))
+  false)
+
+(go/func dateDeadline "dateDeadline is the Go time of a Date's instant (Condition.awaitUntil; NullPointerException for null).\n"
+  ^{:tag time/Time} [^Date_I d]
+  (when (== d nil)
+    (panic (NPE)))
+  (time/UnixMilli (.GetTime__J d)))
+
+;; ---------------------------------------------------------------------------------------
+;; Lock and Condition (interfaces)
+
+(go/type Lock
+  "Lock is java.util.concurrent.locks.Lock.\n"
+  (interface Object_I
+    (Is_Lock [])
+    (Lock__V [])
+    (LockInterruptibly__V [])
+    (TryLock__Z ^bool [])
+    (TryLock_J_TimeUnit__Z ^bool [^int64 time ^{:tag (* TimeUnit)} unit])
+    (Unlock__V [])
+    (NewCondition__Condition ^Condition [])))
+
+(go/var Lock_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.Lock" :Kind KindInterface
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.Lock"))))
+
+(go/type Condition
+  "Condition is java.util.concurrent.locks.Condition.\n"
+  (interface Object_I
+    (Is_Condition [])
+    (Await__V [])
+    (AwaitUninterruptibly__V [])
+    (AwaitNanos_J__J ^int64 [^int64 nanos])
+    (Await_J_TimeUnit__Z ^bool [^int64 time ^{:tag (* TimeUnit)} unit])
+    ;; JB5: awaitUntil(Date), the deadline as an instant (Date is jrt's)
+    (AwaitUntil_Date__Z ^bool [^Date_I deadline])
+    (Signal__V [])
+    (SignalAll__V [])))
+
+(go/var Condition_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.Condition" :Kind KindInterface
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.Condition"))))
+
+(go/func Lock_InstanceOf ^bool [^any x] (let [(values _ ok) (assert Lock x)] (dynNominal x Lock_class ok)))
+(go/func Lock_Cast ^Lock [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert Lock x)]
+    (when (not (dynNominal x Lock_class ok)) (panic (ClassCast x Lock_class)))
+    v))
+(go/func Condition_InstanceOf ^bool [^any x] (let [(values _ ok) (assert Condition x)] (dynNominal x Condition_class ok)))
+(go/func Condition_Cast ^Condition [^any x]
+  (when (== x nil) (return nil))
+  (let [(values v ok) (assert Condition x)]
+    (when (not (dynNominal x Condition_class ok)) (panic (ClassCast x Condition_class)))
+    v))
+
+;; ---------------------------------------------------------------------------------------
+;; ReentrantLock (non-leaf since java-dyn-1211: the Java forms' classes extend it, JB5Locks's Lock2; its class interface
+;; as CountDownLatch's, JC4c: the methods promoted to a subclass's struct, toString an Impl_)
+
+(go/type ReentrantLock_I
+  "ReentrantLock_I is java.util.concurrent.locks.ReentrantLock's class interface.\n"
+  (interface Object_I Lock Serializable
+    (Self_ReentrantLock ^{:tag (* ReentrantLock)} [])
+    (IsLocked__Z ^bool [])
+    (IsHeldByCurrentThread__Z ^bool [])
+    (GetHoldCount__I ^int32 [])
+    (IsFair__Z ^bool [])
+    (HasWaiters_Condition__Z ^bool [^Condition c])
+    (GetWaitQueueLength_Condition__I ^int32 [^Condition c])
+    (GetOwner__Thread ^Thread_I [])
+    (GetQueueLength__I ^int32 [])
+    (HasQueuedThreads__Z ^bool [])
+    (HasQueuedThread_Thread__Z ^bool [^Thread_I t])))
+
+(go/type ReentrantLock
+  "ReentrantLock is java.util.concurrent.locks.ReentrantLock: the owner and hold count
+under mu; threads blocked in lock wait on the gate, each in queued meanwhile (JB5: the monitoring members).
+Fairness is not kept (a fair lock behaves as a non-fair one).\n"
+  (struct Object
+          ^{:tag sync/Mutex} mu
+          ^{:tag (* Thread)} owner
+          ^int32 holds
+          ^gate g
+          ^bool fair
+          ^{:tag (slice (* Thread)) :doc "the threads blocked in acquire (JB5)\n"} queued))
+
+(go/var ReentrantLock_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.ReentrantLock" :Kind KindClass
+                     :Modifiers AccPublic :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Lock_class Serializable_class)
+                     :Go "arbace/jrt.ReentrantLock"))))
+
+(go/func ReentrantLock_New ^{:tag (* ReentrantLock)} [] (addr (lit ReentrantLock)))
+(go/func ReentrantLock_New_Z ^{:tag (* ReentrantLock)} [^bool fair] (addr (lit ReentrantLock :fair fair)))
+;; the constructors a subclass calls (B2, 2026-11-16: ConcurrentHashMap's Segment, the serial form's stand-in, which
+;; serialization's slices reach; java-dyn-1211: the Java forms' subclasses, translated or interpreted): the zero lock is
+;; unlocked and non-fair
+(go/method Ctor [^{:tag (* ReentrantLock)} t ^ReentrantLock_I this])
+(go/method Ctor_Z [^{:tag (* ReentrantLock)} t ^ReentrantLock_I this ^bool fair] (set! (.-fair t) fair))
+(go/method Self_ReentrantLock ^{:tag (* ReentrantLock)} [^{:tag (* ReentrantLock)} t] t)
+
+(go/method acquire
+  "acquire takes l for me: false when the deadline passed; InterruptedException when
+interruptible and interrupted (the status consumed).\n"
+  ^bool [^{:tag (* ReentrantLock)} l ^{:tag (* Thread)} me ^bool interruptible ^{:tag time/Time} deadline]
+  (when (and interruptible (interruptedNow me))
+    (panic (InterruptedException_New)))
+  (.Lock (.-mu l))
+  (while true
+    (cond
+      (== (.-owner l) nil)
+      (do
+        (set! (.-owner l) me)
+        (set! (.-holds l) 1)
+        (.Unlock (.-mu l))
+        (syncHeld me l true)
+        (return true))
+      (== (.-owner l) me)
+      (do
+        (when (== (.-holds l) 2147483647)
+          (.Unlock (.-mu l))
+          (panic (Error_New_String (Str "Maximum lock count exceeded"))))
+        (inc! (.-holds l))
+        (.Unlock (.-mu l))
+        (return true)))
+    (let [ch (.wait (addr (.-g l)))]
+      (set! (.-queued l) (append (.-queued l) me))
+      (.Unlock (.-mu l))
+      ;; a thread waiting for a lock parks in the JDK: WAITING (TIMED_WAITING with a deadline) on the lock
+      ;; (management.ae; the JDK's blocker is the lock's AQS sync object, which jrt's lock has not)
+      (let [^int32 ws wsTimed]
+        (when (.IsZero deadline) (set! ws wsWaiting))
+        (waitBegin me ws l))
+      (let [r (block ch me interruptible deadline)]
+        (waitEnd me)
+        (.Lock (.-mu l))
+        (set! (.-queued l) (dropThread (.-queued l) me))
+        (switch r
+          (case [wokenInterrupted] (.Unlock (.-mu l)) (panic (InterruptedException_New)))
+          (case [wokenTimeout] (.Unlock (.-mu l)) (return false)))))))
+
+(go/method Lock__V "Lock__V is lock().\n" [^{:tag (* ReentrantLock)} l]
+  (.acquire l (CurrentThread) false (lit time/Time)))
+
+(go/method LockInterruptibly__V [^{:tag (* ReentrantLock)} l]
+  (.acquire l (CurrentThread) true (lit time/Time)))
+
+(go/method TryLock__Z "TryLock__Z is tryLock(): the lock when it is free or held by the current thread.\n"
+  ^bool [^{:tag (* ReentrantLock)} l]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu l))
+    (defer (.Unlock (.-mu l)))
+    (cond
+      (== (.-owner l) nil) (do (set! (.-owner l) me) (set! (.-holds l) 1) (syncHeld me l true) (return true))
+      (== (.-owner l) me) (do (inc! (.-holds l)) (return true)))
+    false))
+
+(go/method TryLock_J_TimeUnit__Z ^bool [^{:tag (* ReentrantLock)} l ^int64 d ^{:tag (* TimeUnit)} unit]
+  (.acquire l (CurrentThread) true (deadlineOf (unitNanos d unit))))
+
+(go/method Unlock__V
+  "Unlock__V is unlock(): IllegalMonitorStateException when the current thread does not hold
+the lock.\n"
+  [^{:tag (* ReentrantLock)} l]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu l))
+    (when (!= (.-owner l) me)
+      (.Unlock (.-mu l))
+      (panic (IllegalMonitorStateException_New)))
+    (dec! (.-holds l))
+    (when (== (.-holds l) 0)
+      (set! (.-owner l) nil)
+      (.open (addr (.-g l)))
+      (syncHeld me l false))
+    (.Unlock (.-mu l))))
+
+(go/method IsLocked__Z ^bool [^{:tag (* ReentrantLock)} l]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (!= (.-owner l) nil))
+
+(go/method IsHeldByCurrentThread__Z ^bool [^{:tag (* ReentrantLock)} l]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu l))
+    (defer (.Unlock (.-mu l)))
+    (== (.-owner l) me)))
+
+(go/method GetHoldCount__I ^int32 [^{:tag (* ReentrantLock)} l]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu l))
+    (defer (.Unlock (.-mu l)))
+    (when (!= (.-owner l) me)
+      (return 0))
+    (.-holds l)))
+
+(go/method IsFair__Z ^bool [^{:tag (* ReentrantLock)} l] (.-fair l))
+
+(go/method NewCondition__Condition "NewCondition__Condition is newCondition(): a ConditionObject of l.\n"
+  ^Condition [^{:tag (* ReentrantLock)} l]
+  (addr (lit ReentrantLock_ConditionObject :l l)))
+
+(go/method condOf ^{:tag (* ReentrantLock_ConditionObject)} [^{:tag (* ReentrantLock)} l ^Condition c]
+  (when (== c nil)
+    (panic (NPE)))
+  (let [(values co ok) (assert (* ReentrantLock_ConditionObject) c)]
+    ;; jdk26u's messages: ReentrantLock's own check of the condition's class, then AQS's of its owner
+    (when (not ok)
+      (panic (IllegalArgumentException_New_String (Str "not owner"))))
+    (when (!= (.-l co) l)
+      (panic (IllegalArgumentException_New_String (Str "Not owner"))))
+    (when (!= (.-owner l) (CurrentThread))
+      (panic (IllegalMonitorStateException_New)))
+    co))
+
+(go/method HasWaiters_Condition__Z "HasWaiters_Condition__Z is hasWaiters(Condition).\n"
+  ^bool [^{:tag (* ReentrantLock)} l ^Condition c]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (> (len (.-waiters (.condOf l c))) 0))
+
+(go/method GetWaitQueueLength_Condition__I ^int32 [^{:tag (* ReentrantLock)} l ^Condition c]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (conv int32 (len (.-waiters (.condOf l c)))))
+
+;; JB5: the monitoring members (jdk26u's ReentrantLock over AQS: getOwner, getQueueLength, hasQueuedThread(s); the
+;; collections, getQueuedThreads and getWaitingThreads, name java.util's translated Collection: j2g's support methods
+;; over queuedThreads and waitingThreads, out/jb5-support-forms)
+(go/method GetOwner__Thread
+  "GetOwner__Thread is ReentrantLock.getOwner (protected): the thread that holds the lock, or null.\n"
+  ^Thread_I [^{:tag (* ReentrantLock)} l]
+  (.Lock (.-mu l))
+  (let [o (.-owner l)]
+    (.Unlock (.-mu l))
+    (when (== o nil)
+      (return nil))
+    (.-self o)))
+
+(go/method GetQueueLength__I "GetQueueLength__I is getQueueLength(): the threads blocked acquiring the lock.\n"
+  ^int32 [^{:tag (* ReentrantLock)} l]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (conv int32 (len (.-queued l))))
+
+(go/method HasQueuedThreads__Z ^bool [^{:tag (* ReentrantLock)} l] (> (.GetQueueLength__I l) 0))
+
+(go/method HasQueuedThread_Thread__Z "HasQueuedThread_Thread__Z is hasQueuedThread(thread): NullPointerException for null.\n"
+  ^bool [^{:tag (* ReentrantLock)} l ^Thread_I t]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (hasThread (.-queued l) t))
+
+(go/method queuedThreads "queuedThreads are the threads blocked acquiring the lock (getQueuedThreads' elements).\n"
+  ^{:tag (slice Thread_I)} [^{:tag (* ReentrantLock)} l]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (threadsOf (.-queued l)))
+
+(go/method waitingThreads
+  "waitingThreads are the threads waiting on c, a condition of l (getWaitingThreads(Condition)'s elements: the checks of
+hasWaiters).\n"
+  ^{:tag (slice Thread_I)} [^{:tag (* ReentrantLock)} l ^Condition c]
+  (.Lock (.-mu l))
+  (defer (.Unlock (.-mu l)))
+  (let [ws (.-waiters (.condOf l c))
+        r (make (slice Thread_I) 0 (len ws))]
+    (range [_ w ws]
+      (set! r (append r (.-self (.-t w)))))
+    r))
+
+(go/method Impl_ToString__String
+  "Impl_ToString__String is ReentrantLock.toString: [Unlocked] or [Locked by thread NAME], after this's class and hash.\n"
+  ^{:tag (* String)} [^{:tag (* ReentrantLock)} l ^ReentrantLock_I this]
+  (.Lock (.-mu l))
+  (let [o (.-owner l)]
+    (.Unlock (.-mu l))
+    (let [s (Concat (Object_toString this) (Str "[Unlocked]"))]
+      (when (!= o nil)
+        (set! s (Concat (Object_toString this) (Str "[Locked by thread ") (.Load (.-name o)) (Str "]"))))
+      s)))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ReentrantLock)} l] (.Impl_ToString__String l l))
+
+(go/method Is_Lock [^{:tag (* ReentrantLock)} l])
+(go/method Is_Serializable [^{:tag (* ReentrantLock)} l])
+(go/method Ref ^any [^{:tag (* ReentrantLock)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ReentrantLock)} t] ReentrantLock_class)
+(go/method Clone__O ^any [^{:tag (* ReentrantLock)} t] (panic (CloneNotSupported t)))
+(go/func ReentrantLock_InstanceOf ^bool [^any x] (let [(values _ ok) (assert ReentrantLock_I x)] ok))
+
+;; ReentrantLock's conditions
+
+(go/type condWaiter (struct ^{:tag (chan (struct))} ch ^{:tag (* Thread) :doc "the waiting thread (JB5: getWaitingThreads)\n"} t))
+
+(go/type ReentrantLock_ConditionObject
+  "ReentrantLock_ConditionObject is a Condition of a ReentrantLock: its waiters, first in,
+first out, under the lock's mu. Its class is named ReentrantLock$ConditionObject (queue 543; until then
+AbstractQueuedSynchronizer$ConditionObject, the JDK's class of a ReentrantLock's conditions), so that
+AbstractQueuedSynchronizer$ConditionObject is jdk26u's, translated with AbstractQueuedSynchronizer: a
+synchronizer of a program's own makes one with new ConditionObject() (MyOwnSynchronizer).\n"
+  (struct Object ^{:tag (* ReentrantLock)} l ^{:tag (slice (* condWaiter))} waiters))
+
+(go/var ReentrantLock_ConditionObject_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.ReentrantLock$ConditionObject"
+                     :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Condition_class Serializable_class)
+                     :Simple "ConditionObject" :Go "arbace/jrt.ReentrantLock_ConditionObject"))))
+
+(go/method await
+  "await is Condition.await's body: releases the lock fully, waits for a signal, the interrupt
+token (when interruptible) or the deadline, takes the lock again with its hold count, and
+then throws InterruptedException when it was interrupted. A signal that races with the
+interrupt or the timeout wins (the interrupt status is set again), so no signal is lost.
+Whether it was signalled (before the deadline).\n"
+  ^bool [^{:tag (* ReentrantLock_ConditionObject)} c ^bool interruptible ^{:tag time/Time} deadline]
+  (let [l (.-l c)
+        me (CurrentThread)]
+    (when (and interruptible (interruptedNow me))
+      (panic (InterruptedException_New)))
+    (.Lock (.-mu l))
+    (when (!= (.-owner l) me)
+      (.Unlock (.-mu l))
+      (panic (IllegalMonitorStateException_New)))
+    (let [saved (.-holds l)
+          w (addr (lit condWaiter :ch (make (chan (struct))) :t me))]
+      (set! (.-waiters c) (append (.-waiters c) w))
+      (set! (.-owner l) nil)
+      (set! (.-holds l) 0)
+      (.open (addr (.-g l)))
+      (.Unlock (.-mu l))
+      (syncHeld me l false)
+      ;; WAITING (TIMED_WAITING with a deadline) on the condition, as a JDK thread parks on it (management.ae)
+      (let [^int32 ws wsTimed]
+        (when (.IsZero deadline) (set! ws wsWaiting))
+        (waitBegin me ws c))
+      (let [why (block (.-ch w) me interruptible deadline)]
+        (waitEnd me)
+        (.Lock (.-mu l))
+        (when (!= why woken)
+          (let [found false]
+            (range [i x (.-waiters c)]
+              (when (== x w)
+                (set! (.-waiters c) (append (subslice (.-waiters c) _ i) (spread (subslice (.-waiters c) (+ i 1)))))
+                (set! found true)
+                (break)))
+            (when (not found)
+              ;; signalled meanwhile: the signal counts
+              (when (== why wokenInterrupted)
+                (.Impl_Interrupt__V me me))
+              (set! why woken))))
+        ;; take the lock again, uninterruptibly
+        (while (!= (.-owner l) nil)
+          (let [ch (.wait (addr (.-g l)))]
+            (.Unlock (.-mu l))
+            (<! ch)
+            (.Lock (.-mu l))))
+        (set! (.-owner l) me)
+        (set! (.-holds l) saved)
+        (.Unlock (.-mu l))
+        (syncHeld me l true)
+        (when (== why wokenInterrupted)
+          (panic (InterruptedException_New)))
+        (== why woken)))))
+
+(go/method Await__V [^{:tag (* ReentrantLock_ConditionObject)} c]
+  (.await c true (lit time/Time)))
+
+(go/method AwaitUninterruptibly__V [^{:tag (* ReentrantLock_ConditionObject)} c]
+  (.await c false (lit time/Time)))
+
+(go/method AwaitNanos_J__J "AwaitNanos_J__J is awaitNanos: the nanoseconds left (<= 0 when it timed out).\n"
+  ^int64 [^{:tag (* ReentrantLock_ConditionObject)} c ^int64 nanos]
+  (let [dl (.Add (time/Now) (conv time/Duration (max nanos 0)))]
+    (.await c true dl)
+    (conv int64 (time/Until dl))))
+
+(go/method Await_J_TimeUnit__Z ^bool [^{:tag (* ReentrantLock_ConditionObject)} c ^int64 d ^{:tag (* TimeUnit)} unit]
+  (let [dl (.Add (time/Now) (conv time/Duration (unitNanos d unit)))]
+    (.await c true dl)))
+
+(go/method AwaitUntil_Date__Z
+  "AwaitUntil_Date__Z is awaitUntil(deadline) (JB5): whether it was signalled before the deadline, a past deadline
+waiting not at all (the lock released and taken again, as AQS's).\n"
+  ^bool [^{:tag (* ReentrantLock_ConditionObject)} c ^Date_I deadline]
+  (let [dl (dateDeadline deadline)]
+    (when (not (.After dl (time/Now)))
+      ;; a deadline zero would mean none to await: one already past
+      (set! dl (time/Unix 0 1)))
+    (.await c true dl)))
+
+(go/method signal [^{:tag (* ReentrantLock_ConditionObject)} c ^bool all]
+  (let [l (.-l c)]
+    (.Lock (.-mu l))
+    (defer (.Unlock (.-mu l)))
+    (when (!= (.-owner l) (CurrentThread))
+      (panic (IllegalMonitorStateException_New)))
+    (while (> (len (.-waiters c)) 0)
+      (close (.-ch (aget (.-waiters c) 0)))
+      (set! (.-waiters c) (subslice (.-waiters c) 1))
+      (when (not all)
+        (break)))))
+
+(go/method Signal__V [^{:tag (* ReentrantLock_ConditionObject)} c] (.signal c false))
+(go/method SignalAll__V [^{:tag (* ReentrantLock_ConditionObject)} c] (.signal c true))
+(go/method Is_Condition [^{:tag (* ReentrantLock_ConditionObject)} c])
+(go/method Is_Serializable [^{:tag (* ReentrantLock_ConditionObject)} c])
+(go/method Ref ^any [^{:tag (* ReentrantLock_ConditionObject)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ReentrantLock_ConditionObject)} t] ReentrantLock_ConditionObject_class)
+(go/method Clone__O ^any [^{:tag (* ReentrantLock_ConditionObject)} t] (panic (CloneNotSupported t)))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ReentrantLock_ConditionObject)} t] (Object_toString t))
+
+;; ---------------------------------------------------------------------------------------
+;; ReentrantReadWriteLock (MultiFn, Ref, LockingTransaction): reentrant read and write
+;; locks; the writer may take the read lock (downgrading); a waiting writer blocks new
+;; readers that hold no read lock yet (Java's non-fair policy against writer starvation).
+
+;; non-leaf since java-dyn-1211, with its read and write locks: the Java forms' classes extend them (JB5Locks's RW2, RL,
+;; WL); their class interfaces as CountDownLatch's, JC4c (the methods promoted to a subclass's struct, toString an Impl_),
+;; the API's lock types the interfaces (readLock, writeLock, the locks' constructors)
+
+(go/type ReentrantReadWriteLock_I
+  "ReentrantReadWriteLock_I is java.util.concurrent.locks.ReentrantReadWriteLock's class interface.\n"
+  (interface Object_I Serializable
+    (Self_ReentrantReadWriteLock ^{:tag (* ReentrantReadWriteLock)} [])
+    (Is_ReadWriteLock [])
+    (ReadLock__Lock ^Lock [])
+    (WriteLock__Lock ^Lock [])
+    (ReadLock__ReentrantReadWriteLock_ReadLock ^ReentrantReadWriteLock_ReadLock_I [])
+    (WriteLock__ReentrantReadWriteLock_WriteLock ^ReentrantReadWriteLock_WriteLock_I [])
+    (IsWriteLocked__Z ^bool [])
+    (IsWriteLockedByCurrentThread__Z ^bool [])
+    (GetReadLockCount__I ^int32 [])
+    (GetReadHoldCount__I ^int32 [])
+    (GetWriteHoldCount__I ^int32 [])
+    (IsFair__Z ^bool [])
+    (GetOwner__Thread ^Thread_I [])
+    (GetQueueLength__I ^int32 [])
+    (HasQueuedThreads__Z ^bool [])
+    (HasQueuedThread_Thread__Z ^bool [^Thread_I t])
+    (HasWaiters_Condition__Z ^bool [^Condition c])
+    (GetWaitQueueLength_Condition__I ^int32 [^Condition c])))
+
+(go/type ReentrantReadWriteLock_ReadLock_I
+  "ReentrantReadWriteLock_ReadLock_I is java.util.concurrent.locks.ReentrantReadWriteLock$ReadLock's class interface.\n"
+  (interface Object_I Lock Serializable
+    (Self_ReentrantReadWriteLock_ReadLock ^{:tag (* ReentrantReadWriteLock_ReadLock)} [])))
+
+(go/type ReentrantReadWriteLock_WriteLock_I
+  "ReentrantReadWriteLock_WriteLock_I is java.util.concurrent.locks.ReentrantReadWriteLock$WriteLock's class interface.\n"
+  (interface Object_I Lock Serializable
+    (Self_ReentrantReadWriteLock_WriteLock ^{:tag (* ReentrantReadWriteLock_WriteLock)} [])
+    (IsHeldByCurrentThread__Z ^bool [])
+    (GetHoldCount__I ^int32 [])))
+
+(go/type ReentrantReadWriteLock
+  "ReentrantReadWriteLock is java.util.concurrent.locks.ReentrantReadWriteLock.\n"
+  (struct Object
+          ^{:tag sync/Mutex} mu
+          ^{:tag (* Thread)} writer
+          ^int32 wholds
+          ^{:tag (map (* Thread) int32)} readers
+          ^int32 nreaders
+          ^int32 waitingWriters
+          ^gate g
+          ^{:tag (* ReentrantReadWriteLock_ReadLock)} rl
+          ^{:tag (* ReentrantReadWriteLock_WriteLock)} wl
+          ^{:tag bool :doc "the constructor's fairness, kept for the serial form (serial_locks.ae, JCS191; the policy stays non-fair)\n"} fair
+          ^{:tag (* lockSync) :doc "the serial form's Sync, shared by the lock and its read and write locks\n"} ser
+          ^{:tag (slice (* Thread)) :doc "the threads blocked acquiring the read lock (JB5)\n"} rqueued
+          ^{:tag (slice (* Thread)) :doc "the threads blocked acquiring the write lock, on the write lock's conditions' reacquisition too (JB5)\n"} wqueued))
+
+(go/var ReentrantReadWriteLock_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.ReentrantReadWriteLock" :Kind KindClass
+                     :Modifiers AccPublic :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Serializable_class)
+                     :Go "arbace/jrt.ReentrantReadWriteLock"))))
+
+(go/type ReentrantReadWriteLock_ReadLock (struct Object ^{:tag (* ReentrantReadWriteLock)} rw))
+(go/type ReentrantReadWriteLock_WriteLock (struct Object ^{:tag (* ReentrantReadWriteLock)} rw))
+
+(go/var ReentrantReadWriteLock_ReadLock_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.ReentrantReadWriteLock$ReadLock" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccStatic) :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Lock_class Serializable_class)
+                     :Declaring ReentrantReadWriteLock_class :Simple "ReadLock"
+                     :Go "arbace/jrt.ReentrantReadWriteLock_ReadLock"))))
+
+(go/var ReentrantReadWriteLock_WriteLock_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.ReentrantReadWriteLock$WriteLock" :Kind KindClass
+                     :Modifiers (bit-or AccPublic AccStatic) :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Lock_class Serializable_class)
+                     :Declaring ReentrantReadWriteLock_class :Simple "WriteLock"
+                     :Go "arbace/jrt.ReentrantReadWriteLock_WriteLock"))))
+
+;; JB5: the read and write locks' protected constructors, a lock of rw's (jdk26u's: sync = lock.sync; NullPointerException
+;; for null); rw a subclass's too (java-dyn-1211: its struct's lock)
+(go/func rwOf "rwOf is rw's struct: NullPointerException for null.\n"
+  ^{:tag (* ReentrantReadWriteLock)} [^ReentrantReadWriteLock_I rw]
+  (when (== rw nil)
+    (panic (NPE)))
+  (.Self_ReentrantReadWriteLock rw))
+(go/func ReentrantReadWriteLock_ReadLock_New_ReentrantReadWriteLock ^{:tag (* ReentrantReadWriteLock_ReadLock)}
+  [^ReentrantReadWriteLock_I rw]
+  (addr (lit ReentrantReadWriteLock_ReadLock :rw (rwOf rw))))
+(go/method Ctor_ReentrantReadWriteLock
+  [^{:tag (* ReentrantReadWriteLock_ReadLock)} l ^ReentrantReadWriteLock_ReadLock_I this ^ReentrantReadWriteLock_I rw]
+  (set! (.-rw l) (rwOf rw)))
+(go/method Self_ReentrantReadWriteLock_ReadLock ^{:tag (* ReentrantReadWriteLock_ReadLock)}
+  [^{:tag (* ReentrantReadWriteLock_ReadLock)} l] l)
+(go/func ReentrantReadWriteLock_WriteLock_New_ReentrantReadWriteLock ^{:tag (* ReentrantReadWriteLock_WriteLock)}
+  [^ReentrantReadWriteLock_I rw]
+  (addr (lit ReentrantReadWriteLock_WriteLock :rw (rwOf rw))))
+(go/method Ctor_ReentrantReadWriteLock
+  [^{:tag (* ReentrantReadWriteLock_WriteLock)} l ^ReentrantReadWriteLock_WriteLock_I this ^ReentrantReadWriteLock_I rw]
+  (set! (.-rw l) (rwOf rw)))
+(go/method Self_ReentrantReadWriteLock_WriteLock ^{:tag (* ReentrantReadWriteLock_WriteLock)}
+  [^{:tag (* ReentrantReadWriteLock_WriteLock)} l] l)
+
+(go/func ReentrantReadWriteLock_New ^{:tag (* ReentrantReadWriteLock)} []
+  (let [rw (addr (lit ReentrantReadWriteLock))]
+    (.initLock rw)
+    rw))
+
+(go/func ReentrantReadWriteLock_New_Z ^{:tag (* ReentrantReadWriteLock)} [^bool fair]
+  (let [rw (ReentrantReadWriteLock_New)]
+    (set! (.-fair rw) fair)
+    rw))
+
+(go/method initLock "initLock makes the lock's readers' table and its read and write locks (the struct's zero value has none).\n"
+  [^{:tag (* ReentrantReadWriteLock)} rw]
+  (set! (.-readers rw) (make (map (* Thread) int32)))
+  (set! (.-rl rw) (addr (lit ReentrantReadWriteLock_ReadLock :rw rw)))
+  (set! (.-wl rw) (addr (lit ReentrantReadWriteLock_WriteLock :rw rw))))
+
+;; the constructors a translated subclass calls (its struct embeds the lock's: jrt-gaps-1202, a class of the Java forms
+;; extending ReentrantReadWriteLock, as Ghidra's ghidra.util.Lock does; until then j2g wrote its super() as J2g_Missing)
+(go/method Ctor "Ctor is ReentrantReadWriteLock() as a subclass's constructor calls it.\n"
+  [^{:tag (* ReentrantReadWriteLock)} rw ^ReentrantReadWriteLock_I this]
+  (.initLock rw))
+(go/method Ctor_Z "Ctor_Z is ReentrantReadWriteLock(fair) as a subclass's constructor calls it.\n"
+  [^{:tag (* ReentrantReadWriteLock)} rw ^ReentrantReadWriteLock_I this ^bool fair]
+  (.initLock rw)
+  (set! (.-fair rw) fair))
+(go/method Self_ReentrantReadWriteLock ^{:tag (* ReentrantReadWriteLock)} [^{:tag (* ReentrantReadWriteLock)} rw] rw)
+
+(go/method GetOwner__Thread
+  "GetOwner__Thread is ReentrantReadWriteLock.getOwner (protected, a subclass's monitoring): the thread that holds the
+write lock, or null.\n"
+  ^Thread_I [^{:tag (* ReentrantReadWriteLock)} rw]
+  (.Lock (.-mu rw))
+  (let [w (.-writer rw)]
+    (.Unlock (.-mu rw))
+    (when (== w nil)
+      (return nil))
+    (.-self w)))
+
+(go/method ReadLock__ReentrantReadWriteLock_ReadLock ^ReentrantReadWriteLock_ReadLock_I
+  [^{:tag (* ReentrantReadWriteLock)} rw] (.-rl rw))
+(go/method WriteLock__ReentrantReadWriteLock_WriteLock ^ReentrantReadWriteLock_WriteLock_I
+  [^{:tag (* ReentrantReadWriteLock)} rw] (.-wl rw))
+;; java.util.concurrent.locks.ReadWriteLock's methods (the interface j2g translates from jdk/forms): sun.nio.ch's
+;; asynchronous channels and Port hold a ReentrantReadWriteLock in a ReadWriteLock field (jdk/ regenerated 2026-11-20).
+(go/method ReadLock__Lock ^Lock [^{:tag (* ReentrantReadWriteLock)} rw] (.-rl rw))
+(go/method WriteLock__Lock ^Lock [^{:tag (* ReentrantReadWriteLock)} rw] (.-wl rw))
+(go/method Is_ReadWriteLock [^{:tag (* ReentrantReadWriteLock)} l])
+
+(go/method canRead ^bool [^{:tag (* ReentrantReadWriteLock)} rw ^{:tag (* Thread)} me]
+  (cond
+    (== (.-writer rw) me) (return true)
+    (!= (.-writer rw) nil) (return false)
+    (> (aget (.-readers rw) me) 0) (return true))
+  (== (.-waitingWriters rw) 0))
+
+(go/method acquireRead ^bool [^{:tag (* ReentrantReadWriteLock)} rw ^{:tag (* Thread)} me ^bool interruptible
+                              ^bool try ^{:tag time/Time} deadline]
+  (when (and interruptible (interruptedNow me))
+    (panic (InterruptedException_New)))
+  (.Lock (.-mu rw))
+  (while (not (.canRead rw me))
+    (when try
+      (.Unlock (.-mu rw))
+      (return false))
+    (let [ch (.wait (addr (.-g rw)))]
+      (set! (.-rqueued rw) (append (.-rqueued rw) me))
+      (.Unlock (.-mu rw))
+      (let [why (block ch me interruptible deadline)]
+        (.Lock (.-mu rw))
+        (set! (.-rqueued rw) (dropThread (.-rqueued rw) me))
+        (switch why
+          (case [wokenInterrupted] (.Unlock (.-mu rw)) (panic (InterruptedException_New)))
+          (case [wokenTimeout] (.Unlock (.-mu rw)) (return false))))))
+  (aset (.-readers rw) me (+ (aget (.-readers rw) me) 1))
+  (inc! (.-nreaders rw))
+  (.Unlock (.-mu rw))
+  true)
+
+(go/method releaseRead [^{:tag (* ReentrantReadWriteLock)} rw ^{:tag (* Thread)} me]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (let [n (aget (.-readers rw) me)]
+    (when (== n 0)
+      (panic (IllegalMonitorStateException_New_String
+               (Str "attempt to unlock read lock, not locked by current thread"))))
+    (if (== n 1)
+      (delete (.-readers rw) me)
+      (aset (.-readers rw) me (- n 1)))
+    (dec! (.-nreaders rw))
+    (when (== (.-nreaders rw) 0)
+      (.open (addr (.-g rw))))))
+
+(go/method acquireWrite ^bool [^{:tag (* ReentrantReadWriteLock)} rw ^{:tag (* Thread)} me ^bool interruptible
+                               ^bool try ^{:tag time/Time} deadline]
+  (when (and interruptible (interruptedNow me))
+    (panic (InterruptedException_New)))
+  (.Lock (.-mu rw))
+  (when (== (.-writer rw) me)
+    (inc! (.-wholds rw))
+    (.Unlock (.-mu rw))
+    (return true))
+  (while (or (!= (.-writer rw) nil) (> (.-nreaders rw) 0))
+    (when try
+      (.Unlock (.-mu rw))
+      (return false))
+    (let [ch (.wait (addr (.-g rw)))]
+      (inc! (.-waitingWriters rw))
+      (set! (.-wqueued rw) (append (.-wqueued rw) me))
+      (.Unlock (.-mu rw))
+      (let [why (block ch me interruptible deadline)]
+        (.Lock (.-mu rw))
+        (dec! (.-waitingWriters rw))
+        (set! (.-wqueued rw) (dropThread (.-wqueued rw) me))
+        (when (!= why woken)
+          ;; readers held back by this writer may go on
+          (.open (addr (.-g rw)))
+          (.Unlock (.-mu rw))
+          (when (== why wokenInterrupted)
+            (panic (InterruptedException_New)))
+          (return false)))))
+  (set! (.-writer rw) me)
+  (set! (.-wholds rw) 1)
+  (.Unlock (.-mu rw))
+  true)
+
+(go/method releaseWrite [^{:tag (* ReentrantReadWriteLock)} rw ^{:tag (* Thread)} me]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (when (!= (.-writer rw) me)
+    (panic (IllegalMonitorStateException_New)))
+  (dec! (.-wholds rw))
+  (when (== (.-wholds rw) 0)
+    (set! (.-writer rw) nil)
+    (.open (addr (.-g rw)))))
+
+(go/method IsWriteLocked__Z ^bool [^{:tag (* ReentrantReadWriteLock)} rw]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (!= (.-writer rw) nil))
+
+(go/method IsWriteLockedByCurrentThread__Z ^bool [^{:tag (* ReentrantReadWriteLock)} rw]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu rw))
+    (defer (.Unlock (.-mu rw)))
+    (== (.-writer rw) me)))
+
+(go/method GetReadLockCount__I ^int32 [^{:tag (* ReentrantReadWriteLock)} rw]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (.-nreaders rw))
+
+(go/method GetReadHoldCount__I ^int32 [^{:tag (* ReentrantReadWriteLock)} rw]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu rw))
+    (defer (.Unlock (.-mu rw)))
+    (aget (.-readers rw) me)))
+
+(go/method GetWriteHoldCount__I ^int32 [^{:tag (* ReentrantReadWriteLock)} rw]
+  (let [me (CurrentThread)]
+    (.Lock (.-mu rw))
+    (defer (.Unlock (.-mu rw)))
+    (when (!= (.-writer rw) me)
+      (return 0))
+    (.-wholds rw)))
+
+(go/method IsFair__Z "IsFair__Z is isFair(): the constructor's fairness (the policy stays non-fair).\n"
+  ^bool [^{:tag (* ReentrantReadWriteLock)} rw] (.-fair rw))
+
+;; JB5: the monitoring members (jdk26u's ReentrantReadWriteLock over AQS; the collections, the queued threads and the
+;; write lock's conditions' waiting threads, j2g's support methods over the slices below: out/jb5-support-forms)
+(go/method GetQueueLength__I "GetQueueLength__I is getQueueLength(): the threads blocked acquiring the read or the write lock.\n"
+  ^int32 [^{:tag (* ReentrantReadWriteLock)} rw]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (conv int32 (+ (len (.-rqueued rw)) (len (.-wqueued rw)))))
+(go/method HasQueuedThreads__Z ^bool [^{:tag (* ReentrantReadWriteLock)} rw] (> (.GetQueueLength__I rw) 0))
+(go/method HasQueuedThread_Thread__Z "HasQueuedThread_Thread__Z is hasQueuedThread(thread): NullPointerException for null.\n"
+  ^bool [^{:tag (* ReentrantReadWriteLock)} rw ^Thread_I t]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (or (hasThread (.-rqueued rw) t) (hasThread (.-wqueued rw) t)))
+(go/method queuedThreads "queuedThreads are the threads blocked acquiring the lock: the writers (when writers), the readers (when readers).\n"
+  ^{:tag (slice Thread_I)} [^{:tag (* ReentrantReadWriteLock)} rw ^bool writers ^bool readers]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (let [^{:tag (slice Thread_I)} r nil]
+    (when writers
+      (set! r (append r (spread (threadsOf (.-wqueued rw))))))
+    (when readers
+      (set! r (append r (spread (threadsOf (.-rqueued rw))))))
+    (when (== r nil)
+      (set! r (make (slice Thread_I) 0)))
+    r))
+
+(go/method condOf
+  "condOf is c as a condition of rw's write lock: NullPointerException for null, IllegalArgumentException for another
+class's (\"not owner\") or another lock's (\"Not owner\"), IllegalMonitorStateException unless the current thread holds the
+write lock (jdk26u's ReentrantReadWriteLock over AQS's ConditionObject).\n"
+  ^{:tag (* ReentrantReadWriteLock_ConditionObject)} [^{:tag (* ReentrantReadWriteLock)} rw ^Condition c]
+  (when (== c nil)
+    (panic (NPE)))
+  (let [(values co ok) (assert (* ReentrantReadWriteLock_ConditionObject) c)]
+    (when (not ok)
+      (panic (IllegalArgumentException_New_String (Str "not owner"))))
+    (when (!= (.-rw co) rw)
+      (panic (IllegalArgumentException_New_String (Str "Not owner"))))
+    (when (!= (.-writer rw) (CurrentThread))
+      (panic (IllegalMonitorStateException_New)))
+    co))
+(go/method HasWaiters_Condition__Z "HasWaiters_Condition__Z is hasWaiters(Condition), a condition of the write lock.\n"
+  ^bool [^{:tag (* ReentrantReadWriteLock)} rw ^Condition c]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (> (len (.-waiters (.condOf rw c))) 0))
+(go/method GetWaitQueueLength_Condition__I ^int32 [^{:tag (* ReentrantReadWriteLock)} rw ^Condition c]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (conv int32 (len (.-waiters (.condOf rw c)))))
+(go/method waitingThreads "waitingThreads are the threads waiting on c, a condition of the write lock (getWaitingThreads).\n"
+  ^{:tag (slice Thread_I)} [^{:tag (* ReentrantReadWriteLock)} rw ^Condition c]
+  (.Lock (.-mu rw))
+  (defer (.Unlock (.-mu rw)))
+  (let [ws (.-waiters (.condOf rw c))
+        r (make (slice Thread_I) 0 (len ws))]
+    (range [_ w ws]
+      (set! r (append r (.-self (.-t w)))))
+    r))
+
+(go/method Is_Serializable [^{:tag (* ReentrantReadWriteLock)} l])
+(go/method Ref ^any [^{:tag (* ReentrantReadWriteLock)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ReentrantReadWriteLock)} t] ReentrantReadWriteLock_class)
+(go/method Clone__O ^any [^{:tag (* ReentrantReadWriteLock)} t] (panic (CloneNotSupported t)))
+(go/method Impl_ToString__String ^{:tag (* String)} [^{:tag (* ReentrantReadWriteLock)} t ^ReentrantReadWriteLock_I this]
+  (Object_toString this))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ReentrantReadWriteLock)} t] (.Impl_ToString__String t t))
+
+(go/method Lock__V [^{:tag (* ReentrantReadWriteLock_ReadLock)} l]
+  (.acquireRead (.-rw l) (CurrentThread) false false (lit time/Time)))
+(go/method LockInterruptibly__V [^{:tag (* ReentrantReadWriteLock_ReadLock)} l]
+  (.acquireRead (.-rw l) (CurrentThread) true false (lit time/Time)))
+(go/method TryLock__Z ^bool [^{:tag (* ReentrantReadWriteLock_ReadLock)} l]
+  (.acquireRead (.-rw l) (CurrentThread) false true (lit time/Time)))
+(go/method TryLock_J_TimeUnit__Z ^bool [^{:tag (* ReentrantReadWriteLock_ReadLock)} l ^int64 d ^{:tag (* TimeUnit)} unit]
+  (.acquireRead (.-rw l) (CurrentThread) true false (deadlineOf (unitNanos d unit))))
+(go/method Unlock__V [^{:tag (* ReentrantReadWriteLock_ReadLock)} l]
+  (.releaseRead (.-rw l) (CurrentThread)))
+(go/method NewCondition__Condition ^Condition [^{:tag (* ReentrantReadWriteLock_ReadLock)} l]
+  (panic (UnsupportedOperationException_New)))
+(go/method Is_Lock [^{:tag (* ReentrantReadWriteLock_ReadLock)} l])
+(go/method Is_Serializable [^{:tag (* ReentrantReadWriteLock_ReadLock)} l])
+(go/method Ref ^any [^{:tag (* ReentrantReadWriteLock_ReadLock)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ReentrantReadWriteLock_ReadLock)} t] ReentrantReadWriteLock_ReadLock_class)
+(go/method Clone__O ^any [^{:tag (* ReentrantReadWriteLock_ReadLock)} t] (panic (CloneNotSupported t)))
+(go/method Impl_ToString__String ^{:tag (* String)}
+  [^{:tag (* ReentrantReadWriteLock_ReadLock)} t ^ReentrantReadWriteLock_ReadLock_I this] (Object_toString this))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ReentrantReadWriteLock_ReadLock)} t] (.Impl_ToString__String t t))
+
+(go/method Lock__V [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (.acquireWrite (.-rw l) (CurrentThread) false false (lit time/Time)))
+(go/method LockInterruptibly__V [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (.acquireWrite (.-rw l) (CurrentThread) true false (lit time/Time)))
+(go/method TryLock__Z ^bool [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (.acquireWrite (.-rw l) (CurrentThread) false true (lit time/Time)))
+(go/method TryLock_J_TimeUnit__Z ^bool [^{:tag (* ReentrantReadWriteLock_WriteLock)} l ^int64 d ^{:tag (* TimeUnit)} unit]
+  (.acquireWrite (.-rw l) (CurrentThread) true false (deadlineOf (unitNanos d unit))))
+(go/method Unlock__V [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (.releaseWrite (.-rw l) (CurrentThread)))
+(go/method NewCondition__Condition
+  "NewCondition__Condition is the write lock's newCondition(): a condition of the write lock (JB5; until then
+UnsupportedOperationException, a divergence: jdk26u's write lock has conditions, its read lock not).\n"
+  ^Condition [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (addr (lit ReentrantReadWriteLock_ConditionObject :rw (.-rw l))))
+(go/method IsHeldByCurrentThread__Z ^bool [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (.IsWriteLockedByCurrentThread__Z (.-rw l)))
+(go/method GetHoldCount__I ^int32 [^{:tag (* ReentrantReadWriteLock_WriteLock)} l]
+  (.GetWriteHoldCount__I (.-rw l)))
+(go/method Is_Lock [^{:tag (* ReentrantReadWriteLock_WriteLock)} l])
+(go/method Is_Serializable [^{:tag (* ReentrantReadWriteLock_WriteLock)} l])
+(go/method Ref ^any [^{:tag (* ReentrantReadWriteLock_WriteLock)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ReentrantReadWriteLock_WriteLock)} t] ReentrantReadWriteLock_WriteLock_class)
+(go/method Clone__O ^any [^{:tag (* ReentrantReadWriteLock_WriteLock)} t] (panic (CloneNotSupported t)))
+(go/method Impl_ToString__String ^{:tag (* String)}
+  [^{:tag (* ReentrantReadWriteLock_WriteLock)} t ^ReentrantReadWriteLock_WriteLock_I this] (Object_toString this))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ReentrantReadWriteLock_WriteLock)} t] (.Impl_ToString__String t t))
+
+;; ReentrantReadWriteLock's write lock's conditions (JB5): as ReentrantLock's, over the write lock's state. Its class is
+;; named ReentrantReadWriteLock$ConditionObject, as ReentrantLock's are ReentrantLock$ConditionObject (the JDK's are
+;; AbstractQueuedSynchronizer$ConditionObject, which j2g translates for a program's own synchronizers).
+
+(go/type ReentrantReadWriteLock_ConditionObject
+  "ReentrantReadWriteLock_ConditionObject is a Condition of a ReentrantReadWriteLock's write lock: its waiters, first in,
+first out, under the lock's mu.\n"
+  (struct Object ^{:tag (* ReentrantReadWriteLock)} rw ^{:tag (slice (* condWaiter))} waiters))
+
+(go/var ReentrantReadWriteLock_ConditionObject_class
+  (Define (addr (lit ClassInfo :Name "java.util.concurrent.locks.ReentrantReadWriteLock$ConditionObject"
+                     :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Interfaces (lit (slice (* Class)) Condition_class Serializable_class)
+                     :Declaring ReentrantReadWriteLock_class
+                     :Simple "ConditionObject" :Go "arbace/jrt.ReentrantReadWriteLock_ConditionObject"))))
+
+(go/method await
+  "await is the write lock's Condition.await: ReentrantLock_ConditionObject's await over the write lock (its holds
+released and taken again; a read lock the thread holds stays held, as AQS's).\n"
+  ^bool [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c ^bool interruptible ^{:tag time/Time} deadline]
+  (let [rw (.-rw c)
+        me (CurrentThread)]
+    (when (and interruptible (interruptedNow me))
+      (panic (InterruptedException_New)))
+    (.Lock (.-mu rw))
+    (when (!= (.-writer rw) me)
+      (.Unlock (.-mu rw))
+      (panic (IllegalMonitorStateException_New)))
+    (let [saved (.-wholds rw)
+          w (addr (lit condWaiter :ch (make (chan (struct))) :t me))]
+      (set! (.-waiters c) (append (.-waiters c) w))
+      (set! (.-writer rw) nil)
+      (set! (.-wholds rw) 0)
+      (.open (addr (.-g rw)))
+      (.Unlock (.-mu rw))
+      (let [^int32 ws wsTimed]
+        (when (.IsZero deadline) (set! ws wsWaiting))
+        (waitBegin me ws c))
+      (let [why (block (.-ch w) me interruptible deadline)]
+        (waitEnd me)
+        (.Lock (.-mu rw))
+        (when (!= why woken)
+          (let [found false]
+            (range [i x (.-waiters c)]
+              (when (== x w)
+                (set! (.-waiters c) (append (subslice (.-waiters c) _ i) (spread (subslice (.-waiters c) (+ i 1)))))
+                (set! found true)
+                (break)))
+            (when (not found)
+              ;; signalled meanwhile: the signal counts
+              (when (== why wokenInterrupted)
+                (.Impl_Interrupt__V me me))
+              (set! why woken))))
+        ;; take the write lock again, uninterruptibly, queued as a writer
+        (while (or (!= (.-writer rw) nil) (> (.-nreaders rw) 0))
+          (let [ch (.wait (addr (.-g rw)))]
+            (inc! (.-waitingWriters rw))
+            (set! (.-wqueued rw) (append (.-wqueued rw) me))
+            (.Unlock (.-mu rw))
+            (<! ch)
+            (.Lock (.-mu rw))
+            (dec! (.-waitingWriters rw))
+            (set! (.-wqueued rw) (dropThread (.-wqueued rw) me))))
+        (set! (.-writer rw) me)
+        (set! (.-wholds rw) saved)
+        (.Unlock (.-mu rw))
+        (when (== why wokenInterrupted)
+          (panic (InterruptedException_New)))
+        (== why woken)))))
+
+(go/method Await__V [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c]
+  (.await c true (lit time/Time)))
+(go/method AwaitUninterruptibly__V [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c]
+  (.await c false (lit time/Time)))
+(go/method AwaitNanos_J__J ^int64 [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c ^int64 nanos]
+  (let [dl (.Add (time/Now) (conv time/Duration (max nanos 0)))]
+    (.await c true dl)
+    (conv int64 (time/Until dl))))
+(go/method Await_J_TimeUnit__Z ^bool [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c ^int64 d ^{:tag (* TimeUnit)} unit]
+  (let [dl (.Add (time/Now) (conv time/Duration (unitNanos d unit)))]
+    (.await c true dl)))
+(go/method AwaitUntil_Date__Z ^bool [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c ^Date_I deadline]
+  (let [dl (dateDeadline deadline)]
+    (when (not (.After dl (time/Now)))
+      (set! dl (time/Unix 0 1)))
+    (.await c true dl)))
+
+(go/method signal [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c ^bool all]
+  (let [rw (.-rw c)]
+    (.Lock (.-mu rw))
+    (defer (.Unlock (.-mu rw)))
+    (when (!= (.-writer rw) (CurrentThread))
+      (panic (IllegalMonitorStateException_New)))
+    (while (> (len (.-waiters c)) 0)
+      (close (.-ch (aget (.-waiters c) 0)))
+      (set! (.-waiters c) (subslice (.-waiters c) 1))
+      (when (not all)
+        (break)))))
+
+(go/method Signal__V [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c] (.signal c false))
+(go/method SignalAll__V [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c] (.signal c true))
+(go/method Is_Condition [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c])
+(go/method Is_Serializable [^{:tag (* ReentrantReadWriteLock_ConditionObject)} c])
+(go/method Ref ^any [^{:tag (* ReentrantReadWriteLock_ConditionObject)} t] (when (== t nil) (return nil)) t)
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* ReentrantReadWriteLock_ConditionObject)} t] ReentrantReadWriteLock_ConditionObject_class)
+(go/method Clone__O ^any [^{:tag (* ReentrantReadWriteLock_ConditionObject)} t] (panic (CloneNotSupported t)))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* ReentrantReadWriteLock_ConditionObject)} t] (Object_toString t))
+
+;; ---------------------------------------------------------------------------------------
+;; LockSupport: a permit per thread (Thread.park, a channel of one)
+
+(go/func parkFor
+  "parkFor blocks the current thread until its permit is available (taking it), it is
+interrupted (the status stays set, as Java's) or d passes (d < 0: no limit); it may return
+spuriously, as Java's park.\n"
+  [^{:tag time/Duration} d]
+  (let [me (CurrentThread)
+        ^{:tag (chan :recv time/Time)} tc nil]
+    (when (> (len (.-intr me)) 0)
+      (return))
+    (when (>= d 0)
+      (when (== d 0)
+        (return))
+      (let [tm (time/NewTimer d)]
+        (defer (.Stop tm))
+        (set! tc (.-C tm))))
+    ;; WAITING or TIMED_WAITING on the blocker (management.ae)
+    (if (== tc nil)
+      (waitBegin me wsWaiting (.Load (.-parkBlocker me)))
+      (waitBegin me wsTimed (.Load (.-parkBlocker me))))
+    (defer (waitEnd me))
+    (select
+      (case (<! (.-park me)))
+      (case (<! (.-intr me)) (.Impl_Interrupt__V me me))
+      (case (<! tc)))))
+
+(go/func parkBlocked
+  "parkBlocked parks the current thread for d (as parkFor) with blocker recorded as the object
+it is blocked on (getBlocker) while it is parked.\n"
+  [^any blocker ^{:tag time/Duration} d]
+  (let [me (CurrentThread)]
+    (.Store (.-parkBlocker me) blocker)
+    (parkFor d)
+    (.Store (.-parkBlocker me) nil)))
+
+(go/func LockSupport_Park__V [] (parkFor -1))
+(go/func LockSupport_Park_O__V "LockSupport_Park_O__V is LockSupport.park(blocker).\n"
+  [^any blocker] (parkBlocked blocker -1))
+(go/func LockSupport_ParkNanos_J__V [^int64 nanos]
+  (when (> nanos 0) (parkFor (conv time/Duration nanos))))
+(go/func LockSupport_ParkNanos_O_J__V [^any blocker ^int64 nanos]
+  (when (> nanos 0) (parkBlocked blocker (conv time/Duration nanos))))
+(go/func LockSupport_ParkUntil_J__V "LockSupport_ParkUntil_J__V: the deadline in epoch milliseconds.\n"
+  [^int64 deadline]
+  (let [d (- deadline (System_CurrentTimeMillis__J))]
+    (when (> d 0) (parkFor (* (conv time/Duration d) time/Millisecond)))))
+(go/func LockSupport_ParkUntil_O_J__V [^any blocker ^int64 deadline]
+  (let [d (- deadline (System_CurrentTimeMillis__J))]
+    (when (> d 0) (parkBlocked blocker (* (conv time/Duration d) time/Millisecond)))))
+(go/func LockSupport_GetBlocker_Thread__O
+  "LockSupport_GetBlocker_Thread__O is LockSupport.getBlocker: the blocker the thread is parked
+on (or was given by setCurrentBlocker), null when none.\n"
+  ^any [^Thread_I t]
+  (when (== t nil)
+    (panic (NPE)))
+  (.Load (.-parkBlocker (.Self_Thread t))))
+(go/func LockSupport_SetCurrentBlocker_O__V
+  "LockSupport_SetCurrentBlocker_O__V is LockSupport.setCurrentBlocker (JDK 14): the current
+thread's blocker, for a park that follows.\n"
+  [^any blocker]
+  (.Store (.-parkBlocker (CurrentThread)) blocker))
+(go/func LockSupport_Unpark_Thread__V "LockSupport_Unpark_Thread__V is LockSupport.unpark: gives the permit.\n"
+  [^Thread_I t]
+  (when (== t nil)
+    (return))
+  (select
+    (case (>! (.-park (.Self_Thread t)) (lit (struct))))
+    (default)))
+
+(go/func init []
+  (set! (.-IsInstance (.Info Lock_class)) Lock_InstanceOf)
+  (set! (.-IsInstance (.Info Condition_class)) Condition_InstanceOf)
+  (set! (.-IsInstance (.Info ReentrantLock_class)) ReentrantLock_InstanceOf)
+  (set! (.-IsInstance (.Info ReentrantLock_ConditionObject_class))
+        (fn ^bool [^any x] (let [(values _ ok) (assert (* ReentrantLock_ConditionObject) x)] ok)))
+  (set! (.-IsInstance (.Info ReentrantReadWriteLock_class))
+        (fn ^bool [^any x] (let [(values _ ok) (assert ReentrantReadWriteLock_I x)] ok)))
+  (set! (.-IsInstance (.Info ReentrantReadWriteLock_ReadLock_class))
+        (fn ^bool [^any x] (let [(values _ ok) (assert ReentrantReadWriteLock_ReadLock_I x)] ok)))
+  (set! (.-IsInstance (.Info ReentrantReadWriteLock_WriteLock_class))
+        (fn ^bool [^any x] (let [(values _ ok) (assert ReentrantReadWriteLock_WriteLock_I x)] ok))))

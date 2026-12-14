@@ -1,0 +1,835 @@
+(ns oracle.runner
+  "The oracle's runner (doc/go/ORACLE.md), run by bin/oracle: check on stage 0, the tools' Go host
+  (since 2026-11-30; check --jvm on the frozen JVM Arbace, the oracle tier's), record and harvest on
+  the frozen JVM Arbace, the reference. Each
+  corpus file becomes one run of the implementation under test: a command reading forms on its
+  standard input (the frozen jar's: arbace.lang.Main -), given the driver test/oracle/driver.ae and then
+  one driver call per case. The records it prints are normalized (normalize) and either written
+  as the expected file (record) or compared with it (check)."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.walk :as walk])
+  (:import (java.io File StringReader)
+           (java.util.concurrent TimeUnit Executors Callable)
+           (arbace.lang LineNumberingPushbackReader)))
+
+(set! *warn-on-reflection* true)
+
+(def root (System/getProperty "user.dir"))
+(def oracle-dir (str root "/test/oracle"))
+(def parts ["forms" "classes" "regex"])
+;; the expected files' directory: test/oracle/expected, or ARBACE_ORACLE_EXPECTED (bin/oracle
+;; --expected-dir, e.g. results recorded from the frozen jar into .tmp)
+(def expected-dir (or (System/getenv "ARBACE_ORACLE_EXPECTED") (str oracle-dir "/expected")))
+
+(load-file (str oracle-dir "/driver.ae"))
+(in-ns 'oracle.runner)
+
+(def emit oracle.driver/emit)
+
+;; ----- normalization: what varies between runs or implementations without meaning anything
+
+(def ^:private normalizers
+  [[#"(#object\[[^ \]]+ )0x[0-9a-f]+" "$10xN"]
+   [#"([A-Za-z_$][\w$.]*;?)@[0-9a-f]{4,}\b" "$1@N"]
+   [#"__\d+__auto__" "__N__auto__"]
+   [#"\bG__\d+" "G__N"]
+   [#"\$eval\d+" "\\$evalN"]
+   [#"\beval\d+([/$])" "evalN$1"]
+   [#"(\w)--\d+\b" "$1--N"]
+   [#"(DynamicClassLoader )@[0-9a-f]+" "$1@N"]
+   [#"\b(fn|reify|let|loop|p\d+|rest|x|y|seq|map|vec|deftype|cond|nth|first|ex|and|or)__\d+" "$1__N"]])
+
+(defn normalize-str [^String s]
+  (reduce (fn [s [re rep]] (str/replace s re rep)) s normalizers))
+
+(defn normalize [x]
+  (walk/postwalk (fn [y] (if (string? y) (normalize-str y) y)) x))
+
+;; ----- helpful NullPointerException messages (V11, the user's decision of 2026-10-09)
+;;
+;; HotSpot describes the null of an implicit NullPointerException (JEP 358: "Cannot invoke
+;; \"String.length()\" because \"s\" is null"); the Go build's implicit ones have a null
+;; message. A chain entry of a NullPointerException whose message is such a description is
+;; recorded with a third element, :helpful-npe, and check compares it by class only.
+
+(def ^:private helpful-npe-re
+  ;; the failed actions of HotSpot's NullPointerExceptions (bytecodeUtils.cpp,
+  ;; print_NPE_failed_action), then the optional description of the null (print_NPE_cause)
+  #"Cannot (invoke \"[^\"]+\"|read field \"[^\"]+\"|assign field \"[^\"]+\"|load from \w+ array|store to \w+ array|read the array length|throw exception|enter synchronized block|exit synchronized block)( because .+ is null)?")
+
+(defn helpful-npe?
+  "Whether the chain entry [class message] is a NullPointerException with a helpful message."
+  [entry]
+  (and (vector? entry) (= 2 (count entry))
+       (= "java.lang.NullPointerException" (first entry))
+       (string? (second entry))
+       (boolean (re-matches helpful-npe-re (second entry)))))
+
+(def ^:private chain-keys [:ex :print-ex :throws :error])
+
+(defn mark-helpful-npes
+  "The record with each helpful NullPointerException entry of its exception chains marked
+  [class message :helpful-npe]."
+  [r]
+  (reduce (fn [r k]
+            (if (vector? (get r k))
+              (update r k (fn [chain] (mapv #(if (helpful-npe? %) (conj % :helpful-npe) %) chain)))
+              r))
+          r chain-keys))
+
+(defn accept-helpful-npes
+  "[a' n]: the actual record a with each chain entry replaced by the expected record e's where
+  e's entry is a marked helpful NullPointerException and a's has the same class (compared by
+  class only, whatever a's message), and n the number of entries so replaced. Chains of
+  different lengths are left as they are."
+  [e a]
+  (reduce (fn [[a n] k]
+            (let [ec (get e k) ac (get a k)]
+              (if (and (vector? ec) (vector? ac) (= (count ec) (count ac)))
+                (let [pairs (map (fn [x y]
+                                   (if (and (= :helpful-npe (get x 2)) (vector? y) (= (first x) (first y)))
+                                     [x (if (= x y) 0 1)] [y 0]))
+                                 ec ac)
+                      m (reduce + (map second pairs))]
+                  (if (pos? m) [(assoc a k (mapv first pairs)) (+ n m)] [a n]))
+                [a n])))
+          [a 0] chain-keys))
+
+;; ----- reading the sources
+
+(defn- skip-blank
+  "The text of a form as read+string captured it, without the blanks and comments before it,
+  and the number of lines these took."
+  [^String s]
+  (loop [s s lines 0]
+    (cond
+      (str/blank? s) [s lines]
+      (Character/isWhitespace (.charAt s 0))
+      (recur (subs s 1) (if (= \newline (.charAt s 0)) (inc lines) lines))
+      (= \, (.charAt s 0)) (recur (subs s 1) lines)
+      (= \; (.charAt s 0)) (let [i (.indexOf s "\n")]
+                             (if (neg? i) ["" lines] (recur (subs s (inc i)) (inc lines))))
+      :else [s lines])))
+
+(defn- rel
+  "f's path relative to the repository's root, or as given when it is not below it (a relative
+  ARBACE_ORACLE_EXPECTED)."
+  [^File f]
+  (let [p (.getPath f)]
+    (if (str/starts-with? p (str root "/")) (subs p (inc (count root))) p)))
+
+(defn- skip-to-form
+  "Consumes the blanks, commas and comments before the next form; its line."
+  [^LineNumberingPushbackReader r]
+  (loop []
+    (let [c (.read r)]
+      (cond
+        (= c -1) (.getLineNumber r)
+        (or (Character/isWhitespace (char c)) (= c (int \,))) (recur)
+        (= c (int \;)) (do (loop [] (let [d (.read r)] (when-not (or (= d -1) (= d (int \newline))) (recur))))
+                           (recur))
+        :else (do (.unread r c) (.getLineNumber r))))))
+
+(defn read-source
+  "The top-level forms of a file: [{:line :text :form}], read with reader conditionals allowed.
+  Forms are read in a scratch namespace so that ::kw does not fail; :form is used only by the
+  class scripts and regex data."
+  [^File f]
+  (with-open [r (LineNumberingPushbackReader. (io/reader f))]
+    (binding [*ns* (create-ns 'oracle.scratch)
+              ;; ::alias/name with an alias made by an earlier case: any alias resolves
+              *reader-resolver* (reify arbace.lang.LispReader$Resolver
+                                  (currentNS [_] 'user)
+                                  (resolveClass [_ s] s)
+                                  (resolveAlias [_ s] s)
+                                  (resolveVar [_ s] s))]
+      (loop [acc []]
+        (let [line (skip-to-form r)
+              [form text] (try (read+string {:read-cond :allow :eof ::eof} r)
+                               (catch Throwable t
+                                 (throw (ex-info (str (rel f) ": unreadable form at line " line ": "
+                                                      (.getMessage t)
+                                                      " (invalid literals belong inside read-string)")
+                                                 {} t))))]
+          (if (= form ::eof)
+            acc
+            (recur (conj acc {:line line :text (str/trim (first (skip-blank text))) :form form}))))))))
+
+
+(defn- source-files [part]
+  (let [d (io/file oracle-dir part)]
+    (->> (file-seq d)
+         (filter #(and (.isFile ^File %) (.endsWith (.getName ^File %) ".ae")))
+         (sort-by #(.getPath ^File %)))))
+
+(defn- expected-file ^File [part ^File src]
+  (let [base (io/file oracle-dir part)
+        r (subs (.getPath src) (inc (count (.getPath base))))]
+    (io/file expected-dir part (str/replace r #"\.ae$" ".edn"))))
+
+;; ----- class scripts: source forms to steps
+
+(def ^:private class-packages ["arbace.lang." "java.lang." "java.util." "java.math." "java.util.regex." ""])
+
+(def ^:private prim-names #{"int" "long" "double" "float" "boolean" "char" "short" "byte"})
+
+(defn class-name
+  "The full name of a class named in a script: as written when it loads, else in arbace.lang,
+  java.lang, java.util, java.math, java.util.regex. Arrays as T[]."
+  [n]
+  (let [n (str n)]
+    (cond
+      (prim-names n) n
+      (.endsWith n "[]") (str (class-name (subs n 0 (- (count n) 2))) "[]")
+      :else (or (first (for [p (reverse class-packages)
+                             :let [c (str p n)]
+                             :when (try (Class/forName c false (.getContextClassLoader (Thread/currentThread)))
+                                        (catch Throwable _ nil))]
+                         c))
+                (throw (IllegalArgumentException. (str "unknown class " n)))))))
+
+(defn- arg-data [a]
+  (cond
+    (and (symbol? a) (namespace a)) {:static (class-name (namespace a)) :name (name a)}
+    (symbol? a) {:ref (str a)}
+    (and (seq? a) (prim-names (str (first a)))) {:box (str (first a)) :value (second a)}
+    (and (seq? a) (= 'biginteger (first a))) {:biginteger (str (second a))}
+    (and (seq? a) (= 'bigdecimal (first a))) {:bigdecimal (str (second a))}
+    (and (seq? a) (= 'array (first a))) {:array (class-name (second a)) :items (mapv arg-data (nnext a))}
+    (or (nil? a) (boolean? a) (string? a) (char? a) (instance? Long a) (instance? Double a)) a
+    :else (throw (IllegalArgumentException. (str "bad argument " (pr-str a))))))
+
+(defn- sig-of [form]
+  (when-let [s (:sig (meta form))] (mapv class-name s)))
+
+(defn step-of
+  "The step (data, see oracle.driver/step) of a script form."
+  [form]
+  (let [[bind expr] (if (and (seq? form) (= 'def (first form))) [(str (second form)) (nth form 2)] [nil form])
+        s (cond
+            (symbol? expr)
+            (do (when-not (namespace expr) (throw (IllegalArgumentException. (str "bad step " (pr-str form)))))
+                {:op :get-static :class (class-name (namespace expr)) :name (name expr)})
+            (not (seq? expr)) (throw (IllegalArgumentException. (str "bad step " (pr-str form))))
+            (= 'new (first expr))
+            {:op :new :class (class-name (second expr)) :args (mapv arg-data (nnext expr))}
+            (.endsWith (str (first expr)) ".")
+            {:op :new :class (class-name (let [n (str (first expr))] (subs n 0 (dec (count n)))))
+             :args (mapv arg-data (next expr))}
+            (.startsWith (str (first expr)) ".-")
+            (cond-> {:op :get :name (subs (str (first expr)) 2) :target (str (second expr))}
+              (:tag (meta (second expr))) (assoc :class (class-name (:tag (meta (second expr))))))
+            (.startsWith (str (first expr)) ".")
+            (cond-> {:op :invoke :name (subs (str (first expr)) 1) :target (str (second expr))
+                     :args (mapv arg-data (nnext expr))}
+              (:tag (meta (second expr))) (assoc :class (class-name (:tag (meta (second expr))))))
+            (and (symbol? (first expr)) (namespace (first expr)))
+            {:op :static :class (class-name (namespace (first expr))) :name (name (first expr))
+             :args (mapv arg-data (next expr))}
+            :else (throw (IllegalArgumentException. (str "bad step " (pr-str form)))))
+        s (if-let [sig (sig-of expr)] (assoc s :sig sig) s)]
+    (if bind (assoc s :bind bind) s)))
+
+(defn- expand-each
+  "(each [a [x y] b [z]] form...): the forms for every combination, a and b replaced."
+  [form]
+  (if (and (seq? form) (= 'each (first form)))
+    (let [pairs (partition 2 (second form))
+          combos (reduce (fn [acc [sym vals]] (for [m acc v vals] (assoc m sym v))) [{}] pairs)]
+      (for [m combos f (nnext form)] (walk/postwalk-replace m f)))
+    [form]))
+
+;; ----- regex data to cases
+
+(defn regex-cases
+  "The regex cases of a source's data forms: maps with :pattern or :patterns, :inputs, and
+  optionally :flags (one flag set) or :flag-sets (several), :replace."
+  [forms]
+  (for [{:keys [form]} forms
+        :when (map? form)
+        p (or (:patterns form) [(:pattern form)])
+        fs (or (:flag-sets form) [(or (:flags form) [])])]
+    (cond-> {:pattern p :flags (vec fs) :inputs (vec (:inputs form))}
+      (seq (:replace form)) (assoc :replace (vec (:replace form))))))
+
+;; ----- running an implementation
+
+(def driver-text (delay (slurp (str oracle-dir "/driver.ae"))))
+
+(defn- call-text [f & args]
+  (str "(oracle.driver/" f (apply str (map #(str " " (emit %)) args)) ")\n"))
+
+(defn run-impl
+  "Runs the command (bash -c) with input on its standard input; the records it printed (read,
+  normalized), the other lines of its standard output, its standard error and exit status."
+  [cmd ^String input timeout-s]
+  ;; GT6, GTS16 (a): the limit is CPU time (ulimit -t, twice TIMEOUT-S: all of the process's threads),
+  ;; which a busy host barely moves; the wall time is only a cap (eight times TIMEOUT-S) for a run
+  ;; blocked without spending CPU. A run that hits either is run again alone by check
+  (let [pb (doto (ProcessBuilder. ^"[Ljava.lang.String;" (into-array String ["bash" "-c" (str "ulimit -t " (* 2 timeout-s) "; " cmd)]))
+             (.directory (io/file root)))
+        p (.start pb)
+        errf (future (slurp (.getErrorStream p) :encoding "UTF-8"))
+        _ (future (try (with-open [w (io/writer (.getOutputStream p) :encoding "UTF-8")]
+                         (.write w input))
+                       (catch java.io.IOException _ nil)))
+        outf (future (slurp (.getInputStream p) :encoding "UTF-8"))
+        finished (.waitFor p (long (* 8 timeout-s)) TimeUnit/SECONDS)]
+    (when-not finished (.destroyForcibly p) (.waitFor p))
+    (let [lines (str/split-lines @outf)
+          recs (keep #(when (.startsWith ^String % "@@oracle ")
+                        (try (read-string (subs % 9))
+                             (catch Throwable t {:unreadable % :why (.getMessage t)})))
+                     lines)]
+      {:records (vec recs)
+       :noise (vec (remove #(.startsWith ^String % "@@oracle ") lines))
+       :err @errf
+       :exit (if finished (let [x (.exitValue p)] (if (#{137 152} x) :timeout x)) :timeout)})))
+
+;; ----- the parts: their cases from a source file or an expected file, and the input to send
+
+(defn- source-cases [part ^File f]
+  (let [forms (read-source f)]
+    (case part
+      "forms" (mapv (fn [i {:keys [line text]}] {:id (inc i) :line line :form text})
+                    (range) forms)
+      "classes" (vec (map-indexed (fn [i [text form]] (assoc (step-of form) :i (inc i) :src text))
+                                  (mapcat (fn [{:keys [text form]}]
+                                            (let [fs (expand-each form)]
+                                              (if (= 1 (count fs)) [[text (first fs)]]
+                                                  (map (fn [g] [(pr-str g) g]) fs))))
+                                          forms)))
+      "regex" (vec (map-indexed (fn [i c] (assoc c :i (inc i))) (regex-cases forms))))))
+
+(def ^:private step-input-keys [:i :op :class :name :target :args :sig :bind])
+
+(defn- input-text [part ^File src cases]
+  (str @driver-text "\n"
+       (apply str
+              (for [c cases]
+                (case part
+                  "forms" (call-text "form" (:id c) (rel src) (:line c) (:form c))
+                  "classes" (call-text "step" (select-keys c step-input-keys))
+                  "regex" (call-text "regex" (select-keys c [:i :pattern :flags :inputs :replace])))))
+       (call-text "done" (count cases))))
+
+(def ^:private result-keys
+  {"forms" [:value :class :out :err :ex :print-ex]
+   "classes" [:class :sig :ret :result :throws :error]
+   "regex" [:groups :named :results :error]})
+
+(defn- case-key [part] (case part "forms" :id "classes" :i "regex" :i))
+
+(defn merge-results
+  "The cases with the results of the run, by case key; [:missing] for a case without one."
+  [part cases recs]
+  (let [k (case-key part)
+        by (into {} (map (fn [r] [(get r k) r]) recs))]
+    (mapv (fn [c]
+            (if-let [r (by (get c k))]
+              (merge c (mark-helpful-npes (select-keys (normalize r) (result-keys part))))
+              (assoc c :missing true)))
+          cases)))
+
+(def ^:private key-order
+  [:id :i :line :form :src :op :class :name :target :args :sig :bind :ret
+   :pattern :flags :inputs :replace
+   :value :out :err :ex :print-ex :result :throws :error :groups :named :results :missing])
+
+(defn- emit-ordered [m]
+  (let [ks (concat (filter #(contains? m %) key-order) (sort (remove (set key-order) (keys m))))
+        sb (StringBuilder. "{")]
+    (doseq [[i k] (map-indexed vector ks)]
+      (when (pos? i) (.append sb " "))
+      (oracle.driver/emit-to k sb) (.append sb " ") (oracle.driver/emit-to (get m k) sb))
+    (str (.append sb "}"))))
+
+(defn goi-source?
+  "Whether corpus file f's cases are recorded by goi, not by the frozen jar (its first line says
+  so): Go forms, which the frozen JVM Arbace does not have (doc/go/GOI-SPEC.md S54)."
+  [^File f]
+  (with-open [r (io/reader f)]
+    (boolean (some-> (first (line-seq r)) (str/includes? ";; oracle: recorded by goi")))))
+
+(defn expected-text [part ^File src cases]
+  (binding [oracle.driver/*ascii* false]
+    (str ";; Written by bin/oracle record from " (rel src) " (doc/go/ORACLE.md); do not edit.\n"
+         (when (goi-source? src)
+           ";; Recorded by goi (bin/oracle record --goi IMPL), reviewed: the frozen jar has no Go forms (doc/go/GOI-SPEC.md S54).\n")
+         "{:part :" part " :source " (emit (rel src)) " :count " (count cases) "\n :cases\n ["
+         (str/join "\n  " (map emit-ordered cases))
+         "]}\n")))
+
+(defn read-expected [^File f]
+  (with-open [r (java.io.PushbackReader. (io/reader f :encoding "UTF-8"))]
+    (binding [*read-eval* false] (read r))))
+
+;; ----- record and check
+
+(defn- pool-map [jobs f xs]
+  (let [ex (Executors/newFixedThreadPool (int jobs))]
+    (try
+      (let [fs (mapv (fn [x] (.submit ex ^Callable (fn [] (f x)))) xs)]
+        (mapv #(.get ^java.util.concurrent.Future %) fs))
+      (finally (.shutdown ex)))))
+
+(defn- run-file [cmd part ^File src cases timeout]
+  (let [{:keys [records noise err exit]} (run-impl cmd (input-text part src cases) timeout)
+        done (some :done records)
+        bad (filter :unreadable records)]
+    {:src src :part part
+     :cases (merge-results part cases (remove :done records))
+     :done done :noise noise :err err :exit exit :unreadable bad}))
+
+(def ^:private excluded
+  "The parts of file paths --exclude leaves out (the box's subset: doc/go/BOX-NOTES.md, S1)."
+  (atom []))
+
+(defn read-only-list
+  "The ids of the list file f (--only FILE, GT8.4): one a line, blank lines and # lines ignored, each
+  line trimmed; a set. A list that names no id is an error (a run of nothing passes)."
+  [^File f]
+  (let [ids (into #{} (comp (map str/trim) (remove #(or (str/blank? %) (.startsWith ^String % "#"))))
+                  (str/split-lines (slurp f :encoding "UTF-8")))]
+    (when (empty? ids) (throw (ex-info (str "--only " (.getPath f) ": no id listed") {})))
+    ids))
+
+(defn- list-file
+  "The corpus file of a case id (the id is FILE:LINE or FILE:INDEX)."
+  [^String id] (subs id 0 (.lastIndexOf id ":")))
+
+(defn sel-misses
+  "The selectors of sel (parts, or parts of file paths) that select none of the files part-paths
+  ([part path] pairs): a typo selects nothing, and a check of nothing passes."
+  [sel part-paths]
+  (vec (for [^String s sel
+             :when (not-any? (fn [[part p]] (if (some #{s} parts) (= s part) (str/includes? p s))) part-paths)]
+         s)))
+
+(defn- selected [sel part ^File f]
+  (and (or (empty? sel)
+           (some (fn [^String s] (if (some #{s} parts) (= s part) (.contains ^String (rel f) s))) sel))
+       (not-any? (fn [^String s] (.contains ^String (rel f) s)) @excluded)))
+
+;; With -XX:-OmitStackTraceInFastThrow: once C2 compiles a hot path, the JVM otherwise throws
+;; preallocated exceptions without their messages (seen under load: NPE messages turned nil).
+;; ARBACE_ORACLE_JVM: the reference's command, set by bin/oracle (the frozen jar's, D4)
+(def default-impl (or (System/getenv "ARBACE_ORACLE_JVM")
+                      "echo 'ARBACE_ORACLE_JVM is not set: the reference runs through bin/oracle' >&2; exit 1"))
+
+(defn record
+  "Regenerates the expected files of the selected parts (or files) from the frozen JVM Arbace; the
+  files recorded by goi (goi-source?) from goi-impl, the Go build's command (--goi IMPL), or
+  not at all without it."
+  [jobs timeout sel goi-impl]
+  (let [work (for [part parts f (source-files part) :when (selected sel part f)
+                   :when (or goi-impl (not (goi-source? f))
+                             (do (println "skipped" (rel f) ": recorded by goi (S54), bin/oracle record --goi IMPL") false))]
+               [part f])
+        rs (pool-map jobs (fn [[part f]]
+                            (let [t0 (System/nanoTime)
+                                  r (run-file (if (goi-source? f) goi-impl default-impl) part f (source-cases part f) timeout)]
+                              (assoc r :ms (quot (- (System/nanoTime) t0) 1000000))))
+                     work)
+        ok (atom true)]
+    (doseq [{:keys [src part cases done noise err exit unreadable ms]} rs]
+      (let [missing (count (filter :missing cases))
+            errors (if (= part "classes") (count (filter :error cases)) 0)
+            out (expected-file part src)]
+        (when (or (not done) (pos? missing) (seq unreadable) (pos? errors))
+          (reset! ok false)
+          (println "FAILED" (rel src) ":" missing "missing," errors "script errors, exit" exit)
+          (doseq [c (take 5 (filter :error cases))] (println "  " (:src c) (pr-str (:error c))))
+          (when (seq noise) (println "  stdout:" (str/join "\n  " (take 10 noise))))
+          (when-not (str/blank? err) (println "  stderr:" (subs err 0 (min 2000 (count err))))))
+        (when (and done (zero? missing))
+          (.mkdirs (.getParentFile out))
+          (spit out (expected-text part src cases) :encoding "UTF-8")
+          (println (format "%-46s %5d cases %6d ms" (rel out) (count cases) ms)))))
+    @ok))
+
+(defn- short-str [x n]
+  (let [s (if (string? x) x (pr-str x))]
+    (if (> (count s) n) (str (subs s 0 n) "...") s)))
+
+(defn canon
+  "x as check compares it: printed (emit), its maps' keys sorted, so that -0.0 differs from 0.0
+  and ##NaN equals itself."
+  [x]
+  (emit (walk/postwalk #(if (map? %) (into (sorted-map) %) %) x)))
+
+(defn result-kind
+  "A record's kind: value, missing, or the key of its exception chain with the chain's outermost
+  class (ex java.lang.NullPointerException)."
+  [r]
+  (let [k (first (filter #(some? (get r %)) [:missing :ex :print-ex :throws :error]))
+        c (let [c (get r k)] (if (sequential? c) (first c) c))
+        c (if (sequential? c) (first c) c)]
+    (cond
+      (nil? k) "value"
+      (= k :missing) "missing"
+      (string? c) (str (name k) " " c)
+      :else (name k))))
+
+(defn digest
+  "Eight hex digits of the text s (its String hash)."
+  [^String s]
+  (format "%08x" (bit-and (long (.hashCode s)) 0xffffffff)))
+
+(defn result-sig
+  "What a known mismatch remembers of the actual record r (its :got): its kind and a digest of its
+  result keys ks as compared (canon), KIND DIGEST."
+  [ks r]
+  (str (result-kind r) " " (digest (canon (select-keys r ks)))))
+
+;; GTS81 (a): the negative controls (doc/GATE-SURVEY.md, "As built: GTS72, GTS79-GTS82 (write-ahead)";
+;; doc/go/ORACLE.md, "The negative controls"): [{:id :subject CASE :reference CASE :why}...], a case's
+;; record (the oracle: its actual; diffcheck: its first run's) compared by the check's own comparison with
+;; another case's (the oracle: its expected; diffcheck: its second run's); they differ, or the comparison
+;; passes what differs and the check fails (controls-ok?)
+
+(defn read-controls [^File f]
+  (if (.isFile f)
+    (with-open [r (java.io.PushbackReader. (io/reader f :encoding "UTF-8"))]
+      (binding [*read-eval* false] (read r)))
+    []))
+
+(defn controls-ok?
+  "The check's controls (its result's :controls, each with :result :differ, :pass or :missing: a
+  case not run): true when each that ran differs; one that passes, or whose cases did not both run
+  while every run completed, is printed and makes it false"
+  [{:keys [controls incomplete files only]}]
+  (let [ok (atom true)
+        ;; a run of a list (--only) judges the listed cases alone: a control whose subject or reference is
+        ;; not listed is left, not failed
+        ran? (fn [id] (and (contains? files (subs id 0 (.lastIndexOf ^String id ":")))
+                           (or (nil? only) (contains? only id))))]
+    (doseq [{:keys [id subject reference result]} controls]
+      (case result
+        :differ (println (str "   control " id " (" subject " against " reference "): differs, as a control must (GTS81 (a))"))
+        :pass (do (reset! ok false)
+                  (println (str "   control passed: " id " (" subject " against " reference "): the comparison passes what differs")))
+        :missing (if (or (and incomplete (pos? incomplete)) (not (and (ran? subject) (ran? reference))))
+                   (println (str "   control " id ": left (" subject " or " reference " not selected" (when only " or not in the list") ", or runs incomplete)"))
+                   (do (reset! ok false)
+                       (println (str "   control not judged: " id ": " subject " or " reference " has no record though its file ran"))))))
+    @ok))
+
+(defn case-id
+  "A case's name in reports and in a reference of known mismatches: its corpus file and its line
+  (forms) or index (classes, regex), as test/oracle/forms/numbers.ae:42."
+  [^File src e]
+  (str (rel src) ":" (or (:line e) (:i e))))
+
+(def ^:private drift-keys
+  "The keys of a case that come from its source (source-cases), by part."
+  {"forms" [:id :line :form] "classes" [:i :src] "regex" [:i :pattern :flags :inputs :replace]})
+
+(defn case-drift
+  "How the cases of a corpus file's source (source-cases) differ from those of its expected file,
+  compared by the keys ks: nil when they agree."
+  [ks src-cases exp-cases]
+  (let [a (mapv #(select-keys % ks) src-cases)
+        b (mapv #(select-keys % ks) exp-cases)]
+    (if (not= (count a) (count b))
+      (str (count a) " cases in the source, " (count b) " recorded")
+      (when-let [[x y] (first (remove (fn [[x y]] (= x y)) (map vector a b)))]
+        (str "the source's case " (pr-str x) " recorded as " (pr-str y))))))
+
+(defn check
+  "Runs the expected files of the selected parts (or files) against the implementation cmd;
+  prints the mismatches (all of them to .tmp/oracle/check.txt) and a summary. Returns
+  {:ok (every case matches) :mismatches [{:case id :form text}...] :incomplete runs
+   :files #{the corpus files checked} :errors [why the check itself is wrong]}: an error when a
+  selector selects no file or nothing is selected (a typo, an --exclude of everything, an
+  ARBACE_ORACLE_EXPECTED without expected files), and when the expected files are not the
+  selected corpus files' (drift: a source without an expected file, an expected file without its
+  source, a source edited and not recorded again: its cases' texts and lines, case-drift)."
+  ([cmd jobs timeout sel] (check cmd jobs timeout sel nil))
+  ([cmd jobs timeout sel only]
+  (let [only-files (some->> only (into #{} (map list-file)))
+        ;; --only (GT8.4): the corpus files holding a listed case run whole (their cases share state), and
+        ;; only the listed cases are judged, counted and compared with the known ones
+        selected (fn [sel part ^File f] (and (selected sel part f) (or (nil? only-files) (contains? only-files (rel f)))))
+        listed? (fn [id] (or (nil? only) (contains? only id)))
+        controls-wanted (into #{} (mapcat (juxt :subject :reference)) (read-controls (io/file root "test/oracle/controls.edn")))
+        all (for [part parts
+                  ^File f (->> (file-seq (io/file expected-dir part))
+                               (filter #(.endsWith (.getName ^File %) ".edn"))
+                               (sort-by #(.getPath ^File %)))
+                  :let [e (read-expected f)
+                        src (io/file root (:source e))]]
+              [part src e])
+        drift (vec (concat
+                     (for [[part ^File src] all :when (and (selected sel part src) (not (.exists src)))]
+                       (str (rel src) ": an expected file of no source"))
+                     (let [by-src (into {} (map (fn [[_ ^File src e]] [(.getPath src) e])) all)]
+                       (for [part parts ^File f (source-files part) :when (selected sel part f)
+                             :let [e (by-src (.getPath f))
+                                   why (if e
+                                         (case-drift (drift-keys part) (source-cases part f) (:cases e))
+                                         "no expected file")]
+                             :when why]
+                         (str (rel f) ": " why " (bin/oracle record " (rel f) ")")))))
+        work (for [[part ^File src e :as w] all
+                   :when (.exists src)
+                   :when (selected sel part src)
+                   ;; the reference has no Go forms: goi's cases are the Go build's (S54)
+                   :when (not (and (= cmd default-impl) (goi-source? src)))]
+               w)
+        errors (vec (concat (for [s (sel-misses sel (map (fn [[part src]] [part (rel src)]) all))]
+                              (str "the selector " s " selects no corpus file"))
+                            ;; a list that names no recorded case at all (a typo, another tool's ids)
+                            (when (and only (not-any? (fn [[_ ^File src e]] (some #(only (case-id src %)) (:cases e))) all))
+                              [(str "--only: none of the " (count only) " listed ids is a recorded case")])
+                            (when (empty? work)
+                              [(str "no corpus file selected (the expected files under " expected-dir ")")])
+                            drift))
+        ;; the runner's host reads the expected files and compares their records as printed (canon): its reader and
+        ;; printer must be the reference's on them, which wrote them (expected-text), so each selected expected file is
+        ;; read and printed back, byte for byte (stage 0, 2026-11-30: a host that reads or prints a value otherwise could
+        ;; equate what differs); beside the runs
+        host-check (future (vec (for [[part ^File src e] work
+                                      :let [f (expected-file part src)]
+                                      :when (not= (expected-text part src (:cases e)) (slurp f :encoding "UTF-8"))]
+                                  (str (rel f) ": the runner's host reads and prints it back otherwise (its reader or printer"
+                                       " is not the reference's on it: bin/oracle check --jvm)"))))
+        run-one (fn [[part src e]]
+                  (let [ks (result-keys part)
+                        cases (mapv #(apply dissoc % :missing (remove #{:class :sig} ks)) (:cases e))
+                        cases (if (= part "forms") (mapv #(dissoc % :class) cases) cases)
+                        t0 (System/nanoTime)
+                        r (run-file cmd part src cases timeout)]
+                    (assoc r :expected (:cases e) :ms (quot (- (System/nanoTime) t0) 1000000))))
+        rs (pool-map jobs run-one work)
+        ;; GT6, GTS16 (a): a run that timed out among the others (the CPU limit or the wall cap) runs
+        ;; again alone, the second result standing
+        rs (mapv (fn [w r]
+                   (if (= :timeout (:exit r))
+                     (do (println (str "oracle: " (rel (second w)) " timed out among the others, run again alone"))
+                         (run-one w))
+                     r))
+                 work rs)
+        report (StringBuilder.)
+        total (atom 0) bad (atom 0) incomplete (atom 0) v11 (atom 0) ids (atom []) cut (atom (sorted-set))
+        ;; GTS81 (a): each case's expected and actual records by id, for the negative controls
+        by-id (atom {})
+        ;; the comparison: [differs? accepted-by-V11]; compared as printed (canon, mac/013's, the one
+        ;; result-sig's :got digests), so that -0.0 differs from 0.0 and ##NaN equals itself
+        differs (fn [ks e a]
+                  (let [[a n] (accept-helpful-npes e a)]
+                    [(not= (canon (select-keys e ks)) (canon (select-keys a ks))) n]))]
+    (when only
+      (let [recorded (into #{} (for [[_ ^File src e] all, c (:cases e)] (case-id src c)))
+            absent (remove recorded only)]
+        (println (format "== --only: %d listed cases in %d corpus files%s" (count (filter recorded only)) (count (into #{} (map list-file) (filter recorded only)))
+                         (if (seq absent) (str "; " (count absent) " listed ids are no recorded case (ignored), as " (first (sort absent))) "")))))
+    (doseq [{:keys [src part cases expected done noise err exit ms]} rs]
+      (let [ks (conj (result-keys part) :missing)
+            accepted (atom 0)
+            ;; --only: the listed cases alone (the file ran whole)
+            pairs (filter (fn [[e _]] (listed? (case-id src e))) (map vector expected cases))
+            _ (when (seq controls-wanted)
+                (doseq [[e a] pairs :let [id (case-id src e)] :when (controls-wanted id)]
+                  (swap! by-id assoc id {:e e :a a :ks ks})))
+            mism (doall
+                   (keep (fn [[e a]]
+                           (let [[d n] (differs ks e a)]
+                             (if d
+                               [e (first (accept-helpful-npes e a))]
+                               (do (when (pos? n) (swap! accepted inc)) nil))))
+                         pairs))
+            line (format "%-40s %5d/%5d ok %6d ms%s" (rel src) (- (count pairs) (count mism)) (count pairs) ms
+                         (str (when (pos? @accepted) (str ", " @accepted " by V11"))
+                              (when-not done (str ", incomplete (exit " exit ")"))
+                              (when (seq noise) (str ", " (count noise) " other stdout lines"))))]
+        (swap! total + (count pairs)) (swap! bad + (count mism)) (swap! v11 + @accepted)
+        (when-not done (swap! incomplete inc) (swap! cut conj (rel src)))
+        (println line)
+        (.append report (str "== " line "\n"))
+        (when (and (not done) (not (str/blank? err)))
+          (.append report (str "stderr: " (short-str err 4000) "\n")))
+        (doseq [[[e a] i] (map vector mism (range))]
+          (swap! ids conj {:case (case-id src e) :form (short-str (or (:form e) (:src e) (:pattern e)) 100)
+                           :got (result-sig ks a)})
+          (let [what (str "  " (case-id src e) " " (short-str (or (:form e) (:src e) (:pattern e)) 200) "\n"
+                          (str/join (for [k ks :when (not= (get e k) (get a k))]
+                                      (str "    " k "\n      expected " (short-str (get e k) 600)
+                                           "\n      actual   " (short-str (get a k) 600) "\n"))))]
+            (.append report what)
+            (when (< i 5) (print what))))))
+    (.mkdirs (io/file root ".tmp/oracle"))
+    (spit (io/file root ".tmp/oracle/check.txt") (str report))
+    (println (format "== %d of %d cases match (%d by V11: helpful NullPointerException messages compared by class only), %d mismatches (all in .tmp/oracle/check.txt)%s"
+                     (- @total @bad) @total @v11 @bad
+                     (if (pos? @incomplete) (str "; " @incomplete " runs incomplete") "")))
+    (println (format "== the runner reads and prints back %d of the %d expected files checked byte for byte"
+                     (- (count work) (count @host-check)) (count work)))
+    (let [errors (into errors @host-check)]
+    (doseq [x errors] (println "== error:" x))
+    {:ok (and (zero? @bad) (zero? @incomplete) (empty? errors))
+     :errors errors
+     :mismatches @ids
+     :incomplete @incomplete
+     :incomplete-files @cut
+     :files (into #{} (map (fn [[_ src]] (rel src))) work)
+     :only only
+     ;; GTS81 (a): the subject's actual record against the reference's expected one, by the comparison
+     :controls (doall (for [c (read-controls (io/file root "test/oracle/controls.edn"))
+                     :let [sub (@by-id (:subject c)) ref (@by-id (:reference c))]]
+                 ;; a case the run did not reach (merge-results' :missing) is no record: not judged
+                 (assoc c :result (cond (or (not (and sub ref)) (:missing (:a sub))) :missing
+                                        (first (differs (:ks sub) (:e ref) (:a sub))) :differ
+                                        :else :pass))))}))))
+
+;; ----- known mismatches: check --expected FILE, check --write-expected FILE
+;; A reference lists an implementation's known mismatches in groups, each with its reason:
+;; {:impl "..." :about "..." :mismatches [{:reason "..." :cases [{:case id :form text}...]}...]
+;;  :incomplete [file ...]}
+;; The cases' ids (case-id) are compared, and each case's :got (optional: what the mismatching
+;; record was, result-sig's KIND DIGEST; written by --write-expected) with the actual one's as its
+;; group's :match says (optional: :result, the default, the whole; :kind, the kind alone, for a
+;; result not reproducible from run to run, an identity hash; :any, not compared). A case recorded
+;; without :got is accepted, and counted (rewrite the reference to record it). Their forms are
+;; there for the reader. :incomplete
+;; (optional) names the corpus files whose run is known not to complete (the box's memory: a
+;; run's cases after the end are mismatches, recorded as the others).
+
+(defn- id-file [^String id] (subs id 0 (.lastIndexOf id ":")))
+
+(defn read-known [^File f]
+  (if (.exists f)
+    (with-open [r (java.io.PushbackReader. (io/reader f :encoding "UTF-8"))]
+      (binding [*read-eval* false] (read r)))
+    {}))
+
+(defn- got-part
+  "The part of a :got (KIND DIGEST) that match compares."
+  [match got]
+  (case match
+    :any nil
+    :kind (or (second (re-matches #"(?s)(.*) [0-9a-f]{8}" got)) got)
+    got))
+
+(defn known-changes
+  "Over the files a check ran, the known cases of the reference k whose recorded :got differs from
+  the actual mismatch's (as their group's :match says): {:changed [[id recorded actual]...]
+  :unrecorded n}, n the known cases recorded without a :got."
+  [k files mismatches only]
+  (let [now (into {} (map (juxt :case :got)) mismatches)
+        cs (for [g (:mismatches k) c (:cases g) :when (and (contains? files (id-file (:case c))) (or (nil? only) (contains? only (:case c))))]
+             [(:match g :result) c])]
+    {:changed (vec (for [[m c] cs
+                         :let [a (now (:case c))]
+                         :when (and (:got c) a (not= m :any) (not= (got-part m (:got c)) (got-part m a)))]
+                     [(:case c) (:got c) a]))
+     :unrecorded (count (for [[m c] cs :when (and (nil? (:got c)) (not= m :any))] c))}))
+
+(defn check-known
+  "Compares a check's mismatches with the reference f, over the files the check ran: true when
+  they are the same set of cases and no known case's result changed (known-changes). Prints the
+  new mismatches, the newly passing cases and the changed ones."
+  [^File f {:keys [mismatches incomplete-files files only]}]
+  (let [{:keys [changed unrecorded]} (known-changes (read-known f) files mismatches only)
+        known-cut (into (sorted-set) (filter #(contains? files %)) (:incomplete (read-known f)))
+        known (into (sorted-set)
+                    (for [g (:mismatches (read-known f)) c (:cases g)
+                          :when (and (contains? files (id-file (:case c))) (or (nil? only) (contains? only (:case c))))]
+                      (:case c)))
+        actual (into (sorted-set) (map :case) mismatches)
+        new (remove known actual)
+        fixed (remove actual known)]
+    (doseq [id new] (println "   new mismatch:" id))
+    (doseq [id fixed] (println "   now passing: " id))
+    (doseq [[id was now] changed] (println "   result changed:" id "recorded" was "now" now))
+    (when (pos? unrecorded)
+      (println "   " unrecorded "known cases recorded without their result (:got): rewrite the reference with --write-expected to record them"))
+    (when (not= known-cut (set incomplete-files))
+      (println "   incomplete runs:" (vec incomplete-files) "recorded:" (vec known-cut)))
+    (println (format "== known mismatches (%s): %d recorded, %d new, %d now passing, %d changed%s"
+                     (.getPath f) (count known) (count new) (count fixed) (count changed)
+                     (if (and (empty? new) (empty? fixed) (empty? changed))
+                       ", as recorded"
+                       "; fix them, or rewrite the reference with --write-expected and give the reasons")))
+    (and (empty? new) (empty? fixed) (empty? changed) (= known-cut (set incomplete-files)))))
+
+(defn write-known
+  "Rewrites the reference f from a check's mismatches: a recorded case of a file the check ran
+  stays (with its group's reason and :match) while it still mismatches, its :got this run's; a
+  new one goes into a group of its own, to be given a reason by hand. True when every run
+  completed."
+  [^File f impl {:keys [mismatches incomplete incomplete-files files]}]
+  (let [old (read-known f)
+        now (into {} (map (juxt :case :got)) mismatches)
+        keep? (fn [c] (or (not (contains? files (id-file (:case c)))) (contains? now (:case c))))
+        got (fn [c] (if-let [a (now (:case c))] (assoc c :got a) c))
+        groups (vec (for [g (:mismatches old)
+                          :let [cs (mapv got (filterv keep? (:cases g)))]
+                          :when (seq cs)]
+                      (assoc g :cases cs)))
+        recorded (into #{} (comp (mapcat :cases) (map :case)) groups)
+        fresh (vec (remove #(recorded (:case %)) mismatches))
+        groups (cond-> groups
+                 (seq fresh) (conj {:reason "(new: give the reason)" :cases fresh}))
+        text (str ";; The known mismatches of an implementation in the oracle (doc/go/ORACLE.md):\n"
+                  ";; bin/oracle check IMPL --expected FILE passes when the mismatching cases are\n"
+                  ";; exactly these. Rewritten by bin/oracle check IMPL --write-expected FILE, which\n"
+                  ";; keeps the reasons of the cases still mismatching; edit the reasons by hand.\n"
+                  ";; :got is what the case's record was (KIND DIGEST), compared as its group's\n"
+                  ";; :match says (:result, the default; :kind; :any).\n"
+                  "{:impl " (pr-str (or (:impl old) impl)) "\n"
+                  (when (:about old) (str " :about " (pr-str (:about old)) "\n"))
+                  (when-let [cut (seq (into (sorted-set) (concat (remove #(contains? files %) (:incomplete old)) incomplete-files)))]
+                    (str " :incomplete " (pr-str (vec cut)) "\n"))
+                  " :mismatches\n ["
+                  (str/join "\n\n  "
+                            (for [g groups]
+                              (str "{:reason " (pr-str (:reason g))
+                                   (when (:match g) (str "\n   :match " (pr-str (:match g))))
+                                   "\n   :cases\n   ["
+                                   (str/join "\n    " (map #(str "{:case " (pr-str (:case %)) " :form " (pr-str (:form %))
+                                                                (when (:got %) (str " :got " (pr-str (:got %)))) "}")
+                                                          (:cases g)))
+                                   "]}")))
+                  "]}\n")]
+    (spit f text :encoding "UTF-8")
+    (println (format "== wrote %s: %d known mismatches in %d groups (%d new)"
+                     (.getPath f) (count (mapcat :cases groups)) (count groups) (count fresh)))
+    (zero? incomplete)))
+
+(defn -main [& args]
+  (let [[cmd & args] args
+        opts (loop [args args o {:jobs 16 :timeout 300 :sel []}]
+               (cond
+                 (empty? args) o
+                 (= "-j" (first args)) (recur (nnext args) (assoc o :jobs (Long/parseLong (second args))))
+                 (= "--timeout" (first args)) (recur (nnext args) (assoc o :timeout (Long/parseLong (second args))))
+                 (= "--expected" (first args)) (recur (nnext args) (assoc o :expected (second args)))
+                 (= "--write-expected" (first args)) (recur (nnext args) (assoc o :write-expected (second args)))
+                 (= "--exclude" (first args)) (do (swap! excluded conj (second args)) (recur (nnext args) o))
+                 (= "--goi" (first args)) (recur (nnext args) (assoc o :goi (second args)))
+                 (= "--only" (first args)) (recur (nnext args) (assoc o :only (second args)))
+                 :else (recur (next args) (update o :sel conj (first args)))))
+        only (when (:only opts)
+               (try (read-only-list (io/file (:only opts)))
+                    (catch Throwable t (println "bin/oracle:" (.getMessage t)) (System/exit 2))))
+        _ (when (and only (or (= cmd "record") (:write-expected opts)))
+            (println "bin/oracle: --only is a partial run: it does not go with record or --write-expected")
+            (System/exit 2))
+        ok (case cmd
+             "record" (record (:jobs opts) (:timeout opts) (:sel opts) (:goi opts))
+             "check" (let [[impl & sel] (:sel opts)
+                           impl (if (= impl "jvm") default-impl impl)]
+                       (let [r (check impl (:jobs opts) (:timeout opts) (vec sel) only)]
+                         ;; a check of nothing (or of a selector that selects nothing) fails whatever
+                         ;; the reference (mac/013); GTS81 (a): the controls judged in every mode, and printed
+                         (let [k (and (empty? (:errors r))
+                                      (cond
+                                        (:write-expected opts) (write-known (io/file (:write-expected opts)) impl r)
+                                        (:expected opts) (check-known (io/file (:expected opts)) r)
+                                        :else (:ok r)))
+                               c (controls-ok? r)]
+                           (and k c)))))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

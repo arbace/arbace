@@ -1,0 +1,3460 @@
+(ns arbace.go.build
+  "goi's builder (doc/go/GOI-SPEC.md §4.1): the checked tree (§3.7) made nodes, typed Go
+  closures of the back end arbace/goi, by its factories through arbace.lang.GoInterp's op
+  native (go/arbace/goi/registry.ae). It numbers each function's slots per kind (parameters and
+  results first, as the signature lays them out), makes the variables that live in Go memory
+  cells (captured, addressed, of a struct or array type, every package variable), gives each
+  jump target its codes, chooses each node's variant by its operands' types, and resolves each
+  call to the callee's cell, a closure, or the table's member. It decides nothing the checker
+  has not: no type, no constant, no resolution.
+
+  GR3 builds the interpreter's core: scalars, strings, slices, arrays, maps, structs, pointers,
+  functions and closures, all control flow with labels and goto, defer, panic and recover,
+  interface values without methods (§5.3 rules 1 and 2), the calls of compiled Go. GR4 adds
+  methods (their receiver laid after the parameters and results), method values and
+  expressions, the method sets of the types that go into interfaces (each entry the method or a
+  thunk: §5.3), interface method calls, type assertions and switches, embedding and promotion,
+  goroutines, channels, select and range over functions and channels. GR6 adds generics (§9.2):
+  each instance of a generic function, method or type built per type-argument list from the
+  generic declaration's checked tree with its type parameters substituted (inst-tree). A form
+  that needs what goi does not run is \"not supported by goi yet\" (§3.4), an ex-info with
+  :goi/unsupported."
+  (:require [arbace.string :as str]
+            [arbace.go.check.types :as t]
+            [arbace.go.check.const :as c]
+            [arbace.go.check.env :as e]
+            [arbace.go.check.code :as code]
+            [arbace.go.check.decl :as decl])
+  (:import (arbace.lang GoInterp)
+           (java.util HashMap IdentityHashMap)))
+
+;;; The factories
+
+(defn op
+  "Makes what goi's factory nm makes of args (GoInterp's op native)."
+  [^String nm & args]
+  (GoInterp/op nm (object-array args)))
+
+(defn- oa [xs] (object-array xs))
+
+(def ^:private code-frames?
+  "Whether goi's back end takes the frames' data (CodeFrame, AtLineR: GOI-SPEC.md, \"Since v1:
+  frames\"); an executable built before it does not."
+  (delay (try (op "CodeFrame" nil "" "" 0 0 false) true (catch Throwable _ false))))
+
+(def ^:private at-line-i?
+  "Whether goi's back end has AtLineI (mode :full's positions within a statement)."
+  (delay (try (op "AtLineI" nil 0) true (catch Throwable _ false))))
+
+(def ^:dynamic *stmt-line*
+  "The line the statement being built stores in its frame (body-node's), or nil."
+  nil)
+
+(defn- at-index-line
+  "Index operand node x of index or slice node n, evaluated at n's line (its [, mode :full's)
+  when that is not its statement's: gc's line of the bounds check's panic."
+  [x n]
+  (let [l (long (or (:line n) 0))]
+    (if (and x (pos? l) *stmt-line* (pos? (long *stmt-line*)) (not= l (long *stmt-line*)) @code-frames? @at-line-i?)
+      (op "AtLineI" x l)
+      x)))
+
+(def ^:private frame-fn*
+  (delay (try (op "FrameFn" nil) true (catch Throwable _ false))))
+
+(defn frame-fn?
+  "Whether goi's back end has FrameFn (the initializers' frames naming each its own file: GOI-SPEC.md,
+  \"Since v1: frames\"); an executable built before it has not."
+  []
+  @frame-fn*)
+
+(defn unsupported!
+  "Ends the build of a form goi does not support yet (§3.4): what, the milestone that brings it."
+  [what gr]
+  (throw (ex-info (str "not supported by goi yet: " what " (" gr ")") {:goi/unsupported (str what " (" gr ")")})))
+
+(defonce ^{:doc "Program mode (bin/goi run, §2.7): set by arbace.go.run."} program-mode (atom false))
+
+(def depth-limits
+  "goi's interpreted call depth (S23, GC42 (b); GOI-SPEC.md \"Since v1: the depth limit\"): the REPL's default (the back end's
+  DepthLimit), program mode's (peano.go's 362,881 frames and more: gc's 1 GB stack holds about a million small frames),
+  and ARBACE_GOI_DEPTH's floor and ceiling. The ceiling is Go's: a goroutine's stack is at most 1 GiB (stackalloc's 32-bit
+  sizes, maxstackceiling), and the back end sizes the stack at 1 KiB a frame (go/arbace/goi/frame.ae's FrameStackBytes),
+  so that the depth error, not Go's fatal stack overflow, ends a runaway recursion."
+  {:repl 100000 :program 1000000 :floor 1000 :ceiling 1048576})
+
+(defn depth-limit
+  "The depth limit goi takes for a run (program? true: program mode) given ARBACE_GOI_DEPTH's value env (nil: unset): env's
+  integer within depth-limits' floor and ceiling (clamped), else program mode's default; nil at the REPL without env (the
+  back end's default stays). An env that is not an integer is warned about (warn, a fn of the message) and ignored."
+  ([program? env] (depth-limit program? env (fn [msg] (binding [*out* *err*] (println msg) (flush)))))
+  ([program? env warn]
+   (let [{:keys [floor ceiling program]} depth-limits
+         s (some-> env str/trim)
+         n (when-not (str/blank? s)
+             (if (re-matches #"[+-]?[0-9]{1,18}" s)
+               (Long/parseLong (cond-> s (str/starts-with? s "+") (subs 1)))
+               (do (warn (str "goi: ARBACE_GOI_DEPTH=" env " is not an integer: ignored")) nil)))]
+     (cond
+       (nil? n) (when program? program)
+       (< n floor) (do (warn (str "goi: ARBACE_GOI_DEPTH=" env " below the floor: " floor)) floor)
+       (> n ceiling) (do (warn (str "goi: ARBACE_GOI_DEPTH=" env " above the ceiling (a 1 GiB stack): " ceiling)) ceiling)
+       :else n))))
+
+(defn set-depth-limit!
+  "Sets goi's depth limit for a run (depth-limit of ARBACE_GOI_DEPTH): the back end's SetDepthLimit, which also raises the
+  goroutines' stack limit (debug.SetMaxStack) to hold it. The limit set, or nil: none to set, or an executable whose back end
+  predates SetDepthLimit (its DepthLimit, 100,000, stays)."
+  [program?]
+  (when-let [n (depth-limit program? (System/getenv "ARBACE_GOI_DEPTH"))]
+    (try (op "SetDepthLimit" (int n)) n
+         (catch Throwable _ nil))))
+
+(defonce ^{:doc "gc's -d=converthash=qy (D358-2 (a)): the architecture whose conversions under the flag goi makes, or false: :amd64,
+  every float-to-integer conversion the back end's SatFto* node (go/arbace/goi/convert.ae's satFto*); :arm64, a uint32's
+  SatA64FtoU32 (arm64's others are native either way); else Fto*'s (Go's own on the executable's architecture).
+  Set by arbace.go.run from the run's GOI_GCFLAGS (GOI-SPEC.md, \"Since v1: gc's converthash\")."}
+  convert-hash (atom false))
+
+(defn lazily
+  "Builder f of a function's code for SetCode, built on its first call; in program mode a form
+  goi does not support ends the run as it would before the run (goi: unsupported, status 125:
+  GR6, the generic code built per instance)."
+  [f]
+  (fn []
+    (try (f)
+         (catch Exception ex
+           (if (and @program-mode (:goi/unsupported (ex-data ex)))
+             (do (binding [*out* *err*]
+                   (println (str "goi: unsupported: " (:goi/unsupported (ex-data ex))))
+                   (flush))
+                 (System/exit 125))
+             (throw ex))))))
+
+;;; The build's context
+
+(def ^:dynamic *ctx*
+  "The package's build context: {:path :name :compiled? (path -> listed?) :types (a HashMap of
+  descriptors by checker type) :gen (named type -> its generation) :func-cell (function object
+  -> its *goi.Func) :global (variable object -> {:ptr :type}) :local-gen (an atom)}."
+  nil)
+
+(defonce ^{:doc "The generations of local named types: one counter for every build, so that their
+  descriptors (interned by package, name and generation) stay distinct."} local-gen (atom 1000000))
+
+(defn method-data
+  "The checker's method data of method object m (its declaration checked): t/*method-obj*
+  while building."
+  [m]
+  {:name (e/o m :name) :pkg (when-not (t/exported? (e/o m :name)) (e/o m :pkg))
+   :type (or (e/o m :type) [:func [] [] false]) :ptr-recv (e/o m :ptr-recv) :obj m :tparams (e/o m :tparams)})
+
+(defn complete-instance!
+  "Completes a generic type's instance (its underlying type, made lazily) while building."
+  [nt]
+  (when (:lazy-under (t/info nt)) (decl/instance-under! nt)))
+
+(defn with-ctx
+  "Calls f with the package's build context ctx bound (and the checker's method data, the
+  instances' completion and methods: GR6)."
+  [ctx f]
+  (binding [*ctx* ctx t/*method-obj* method-data t/*subst-method* decl/subst-method
+            t/*resolve-named* complete-instance!]
+    (f)))
+
+(def ^:dynamic *fn*
+  "The function being built: {:slots (volatile counts per kind) :locs (an IdentityHashMap of
+  variables to [:slot k n] or [:cell c]) :code (the next jump code) :defer (volatile) :targets
+  (the breakable statements, innermost last) :labels (a HashMap of label names to codes)
+  :results :calls (the calls of several results, by identity: their temporaries) :name}."
+  nil)
+
+(defn- compiled? [path] (boolean (and path ((:compiled? *ctx*) path))))
+
+(defn- tstr
+  "Go's text of checker type ty without its spellings (uint8, int32, aliases resolved: GC157), as
+  gc's runtime names types."
+  [ty]
+  (t/type-str (t/canon ty)))
+
+;;; Kinds and types
+
+(def ^:private int-kws #{:bool :int8 :int16 :int32 :int64 :int :uint8 :uint16 :uint32 :uint64 :uint :uintptr
+                         :untyped-bool :untyped-int :untyped-rune})
+
+(defn kind
+  "The slot kind of a value of checker type ty: :I (integers, bool), :F, :S or :R."
+  [ty]
+  (let [u (t/under ty)]
+    (cond
+      (keyword? u) (cond
+                     (int-kws u) :I
+                     (#{:float32 :float64 :untyped-float} u) :F
+                     (#{:string :untyped-string} u) :S
+                     :else :R)
+      :else :R)))
+
+(def ^:private int-sfx
+  {:int8 "I8" :int16 "I16" :int32 "I32" :int64 "I64" :int "I" :uint8 "U8" :uint16 "U16" :uint32 "U32"
+   :uint64 "U64" :uint "U" :uintptr "UP" :untyped-int "I" :untyped-rune "I32"})
+
+(defn- basic-of [ty] (let [u (t/under ty)] (when (keyword? u) (if (t/untyped? u) (t/default-type u) u))))
+(defn- unsigned? [ty] (t/unsigned? ty))
+(defn- wide? [ty] (contains? #{:int64 :int :uint64 :uint :uintptr} (basic-of ty)))
+(defn- struct-or-array? [ty] (let [u (t/under ty)] (and (vector? u) (#{:struct :array} (nth u 0)))))
+(defn- iface? [ty] (and (t/interface? ty) (not (t/tparam? ty))))
+
+(declare desc)
+
+(defn- inst-type? [ty] (and (t/named? ty) (seq (:targs (t/info ty)))))
+
+(defn- interpreted-named?
+  "Whether named type ty is interpreted: of an interpreted package, or a generic type's instance
+  (a compiled package's too: gc compiled none of them for goi, §9.3)."
+  [ty]
+  (and (t/named? ty) (:pkg (t/info ty)) (or (inst-type? ty) (not (compiled? (:pkg (t/info ty)))))))
+
+(defn- recursive?
+  "Whether named type nt is reachable from its own underlying type."
+  [nt]
+  (let [seen (IdentityHashMap.)]
+    (letfn [(walk [ty]
+              (cond
+                (keyword? ty) false
+                (t/named? ty) (cond
+                                (identical? (nth ty 1) (nth nt 1)) true
+                                (not (interpreted-named? ty)) false
+                                (.containsKey seen (nth ty 1)) false
+                                :else (do (.put seen (nth ty 1) true) (walk (t/under ty))))
+                (t/tparam? ty) false
+                :else (case (nth ty 0)
+                        (:pointer :slice) (walk (nth ty 1))
+                        :array (walk (nth ty 2))
+                        (:map) (or (walk (nth ty 1)) (walk (nth ty 2)))
+                        :chan (walk (nth ty 2))
+                        :func (or (some walk (nth ty 1)) (some walk (nth ty 2)))
+                        :struct (some #(walk (:type %)) (nth ty 1))
+                        false)))]
+      (boolean (walk (t/under nt))))))
+
+(defn- layout-needed?
+  "Whether named type nt's layout is read before its underlying type is complete (GC70): nt is
+  the type of a struct's field, an array's element or a map's key or element (whose
+  constructors, StructOf, ArrayOf and MapOf, read their parts' layouts) among the types made
+  while nt's is (its parts, and the underlying types of the named types they reach). Its RT then
+  has its shape's layout first (`shape-type`, reflect.ArbaceSetLayout); a type reaching itself
+  only through pointers, slices, channels and functions needs nothing: its RT exists before its
+  underlying type is built (GR9a-c)."
+  [nt]
+  (let [seen (IdentityHashMap.)]
+    (letfn [(walk [ty direct]
+              (cond
+                (keyword? ty) false
+                (t/named? ty) (cond
+                                (identical? (nth ty 1) (nth nt 1)) direct
+                                (not (interpreted-named? ty)) false
+                                (.containsKey seen (nth ty 1)) false
+                                :else (do (.put seen (nth ty 1) true) (walk (t/under ty) false)))
+                (t/tparam? ty) false
+                :else (case (nth ty 0)
+                        (:pointer :slice) (walk (nth ty 1) false)
+                        :chan (walk (nth ty 2) false)
+                        :func (or (some #(walk % false) (nth ty 1)) (some #(walk % false) (nth ty 2)))
+                        :array (walk (nth ty 2) true)
+                        :map (or (walk (nth ty 1) true) (walk (nth ty 2) true))
+                        :struct (some #(walk (:type %) true) (nth ty 1))
+                        false)))]
+      (boolean (walk (t/under nt) false)))))
+
+(defn- shape-type
+  "The shape of type ty (GR7a; since GR9a-c only a layout, GC70): a checker type of its layout
+  and pointer words, every pointer, map, channel and function an unsafe.Pointer, every slice a
+  []unsafe.Pointer, a recursive interpreted named type its underlying type's shape; other named
+  types themselves."
+  [ty]
+  (cond
+    (keyword? ty) ty
+    (t/named? ty) (if (and (interpreted-named? ty) (recursive? ty)) (shape-type (t/under ty)) ty)
+    :else (case (nth ty 0)
+            (:pointer :map :chan :func) :unsafe-pointer
+            :slice [:slice :unsafe-pointer]
+            :array [:array (nth ty 1) (shape-type (nth ty 2))]
+            :struct [:struct (mapv #(assoc % :type (shape-type (:type %)) :tag nil :embedded false) (nth ty 1))]
+            ty)))
+
+(defn- tag-text [tag] (if tag (c/value-text tag) ""))
+
+(defn- struct-parts
+  "The parts of struct type u for the factories: names, field descriptors, tags, package paths
+  of unexported names, embedded flags."
+  [u]
+  (let [fs (nth u 1)]
+    [(oa (map :name fs)) (oa (map #(desc (:type %)) fs)) (oa (map #(tag-text (:tag %)) fs))
+     ;; the path gc's linker gives a main package's names: main
+     (oa (map #(or (when-not (t/exported? (:name %)) (let [p (or (:pkg %) (:path *ctx*))] (if (= p "command-line-arguments") "main" p))) "") fs))
+     (oa (map #(boolean (:embedded %)) fs))]))
+
+(defn method-key
+  "A method's key in method sets (§5.3): its name, path.name when unexported."
+  [nm pkg]
+  (if (or (t/exported? nm) (nil? pkg)) nm (str pkg "." nm)))
+
+(def ^:dynamic ^:private *iface-pending*
+  "The interface descriptors whose methods wait for the outermost `desc` (GR7a): their
+  signatures may name a type still being built (`type Cons[a] struct{Tail List[a]}`, `List[a]`'s
+  method naming `Cons[a]`)."
+  nil)
+
+(declare set-iface-methods-now!)
+
+(defn- set-iface-methods!
+  "Gives interface descriptor d of type ty its methods, once the outermost descriptor is built."
+  [d ty]
+  (if-let [^java.util.ArrayList q *iface-pending*]
+    (.add q [d ty])
+    (set-iface-methods-now! d ty)))
+
+(defn- set-iface-methods-now!
+  "Gives interface descriptor d of type ty its methods (keys and signatures' descriptors)."
+  [d ty]
+  (let [ms (nth (t/under ty) 1)
+        ;; a compiled interface's method may name a type the digest does not hold: never matched
+        sig (fn [m] (try (desc (:type m)) (catch Exception ex (if (:goi/unsupported (ex-data ex)) nil (throw ex)))))]
+    (op "TSetIfaceMethods" d (oa (map #(method-key (:name %) (:pkg %)) ms)) (oa (map sig ms)))))
+
+(def ^:dynamic ^:private *methods-pending*
+  "The interpreted named types whose method sets wait for the outermost `desc` (GR9a): [descriptor
+  type] pairs, their methods' signatures possibly naming types still being built."
+  nil)
+
+(declare method-count set-named-methods!)
+
+(defn- reflect-kind
+  "The reflect.Kind of the Go kind of underlying type u."
+  [u]
+  (if (keyword? u)
+    (case u
+      :bool 1 :int 2 :int8 3 :int16 4 :int32 5 :int64 6 :uint 7 :uint8 8 :uint16 9 :uint32 10
+      :uint64 11 :uintptr 12 :float32 13 :float64 14 :complex64 15 :complex128 16 :string 24
+      :unsafe-pointer 26
+      (unsupported! (str "a named type of " (tstr u)) "an invalid type"))
+    (case (nth u 0)
+      :array 17 :chan 18 :func 19 :interface 20 :map 21 :pointer 22 :slice 23 :struct 25
+      (unsupported! (str "a named type of " (tstr u)) "an invalid type"))))
+
+(defn- local-gen-of [ty]
+  (let [i (t/info ty)]
+    (or (:goi/gen i) (let [g (swap! local-gen inc)] (t/update-info! ty assoc :goi/gen g) g))))
+
+(declare inst-gen inst-type-name)
+
+(defonce ^{:doc "The checker types of interpreted named types' descriptors (GR9d): descriptor ->
+  the type it was last made for, by which arbace.go.generic types Go values for inference."}
+  desc-types (java.util.concurrent.ConcurrentHashMap.))
+
+(declare named-desc1)
+
+(defn- named-desc [ty]
+  (let [d (named-desc1 ty)]
+    (when-not (and (t/named? ty) (compiled? (:pkg (t/info ty))) (not (inst-type? ty)) (t/exported? (:name (t/info ty))))
+      (when (and d (:pkg (t/info ty)))
+        (.put ^java.util.concurrent.ConcurrentHashMap desc-types d ty)))
+    d))
+
+(defn- named-desc1 [ty]
+  (let [i (t/info ty)
+        pkg (:pkg i)
+        ^HashMap types (:types *ctx*)
+        inst (inst-type? ty)]
+    (cond
+      (nil? pkg) (if (= "error" (:name i))
+                   (let [d (op "TBasic" "error")] (.put types ty d) (set-iface-methods! d ty) d)
+                   (unsupported! (str "the type " (:name i)) "GR6"))
+      ;; a compiled package's type (the table holds its exported ones; an unexported one, met in
+      ;; a generic type's instance from the digest, is described as interpreted: §9.3)
+      (and (compiled? pkg) (not inst)
+           (or (t/exported? (:name i))
+               ;; an unexported type the table describes by its variable (GR8a:
+               ;; encoding/binary's littleEndian)
+               (when-let [tt (:table-type? *ctx*)] (tt pkg (:name i)))))
+      (let [d (op "TCompiled" pkg (:name i))]
+        (.put types ty d)
+        (when (t/interface? ty) (set-iface-methods! d ty))
+        d)
+      (t/interface? ty)
+      (let [gen (cond inst (inst-gen ty) (:local i) (local-gen-of ty) :else ((:gen *ctx*) ty))
+            d (op "TNamedIface" (inst-type-name ty) pkg (long gen))]
+        (.put types ty d)
+        (set-iface-methods! d ty)
+        d)
+      :else
+      (let [gen (cond inst (inst-gen ty) (:local i) (local-gen-of ty) :else ((:gen *ctx*) ty))
+            u (t/under ty)
+            _ (when (= :invalid u) (unsupported! (str "the type " (:name i)) "an invalid type"))
+            ;; its RT, a runtime type of its own (reflect.ArbaceNamed), with room for its method
+            ;; set's and its pointer type's (GR9a)
+            nd (op "TNamed" (inst-type-name ty) pkg (long gen)
+                   (long (reflect-kind u)) (long (if (and (vector? u) (= :func (nth u 0))) (+ (count (nth u 1)) (count (nth u 2))) 0))
+                   (long (method-count ty)) (long (method-count [:pointer ty])))
+            ^HashMap types (:types *ctx*)]
+        (.put types ty nd)
+        ;; its layout read before its underlying type is complete: its shape's first (GC70)
+        (when (and (recursive? ty) (layout-needed? ty))
+          (op "TShape" nd (desc (shape-type u))))
+        (let [ud (try (desc u)
+                      (catch Exception ex
+                        (if (some-> (ex-message ex) (str/includes? "used before it is complete"))
+                          (unsupported! (str "the type " (:name i) ", recursive, used before it is complete")
+                                        "as built: GR9a-c")
+                          (throw ex))))]
+          (if (and (vector? u) (= :struct (nth u 0)))
+            (let [[ns ds ts ps es] (struct-parts u)]
+              (op "TSetUnder" nd ud ns ds ts ps es))
+            (op "TSetUnder" nd ud (oa []) (oa []) (oa []) (oa []) (oa []))))
+        ;; its method set and its pointer type's, once the outermost descriptor is built: before
+        ;; any value of it exists, since its RT's method table is fixed once set (GC68)
+        (if-let [^java.util.ArrayList mq *methods-pending*]
+          (.add mq [nd ty])
+          (set-named-methods! nd ty))
+        nd))))
+
+(declare desc1)
+
+(defn desc
+  "The descriptor (a *goi.Type) of checker type ty, one per type in the build."
+  [ty]
+  (let [^HashMap types (:types *ctx*)
+        ;; the checker's spellings (byte, rune, aliases: GC157) are the types they denote
+        ty (t/canon ty)]
+    (or (.get types ty)
+        (if *iface-pending*
+          (desc1 ty)
+          ;; the outermost: interfaces' methods given once the types they name are complete, then
+          ;; the named types' method sets (GR9a)
+          (let [q (java.util.ArrayList.)
+                mq (java.util.ArrayList.)
+                d (binding [*iface-pending* q *methods-pending* mq] (desc1 ty))]
+            (binding [*iface-pending* q *methods-pending* mq]
+              (loop []
+                (cond
+                  (not (.isEmpty q))
+                  (let [[id ity] (.remove q (int (dec (.size q))))]
+                    (set-iface-methods-now! id ity)
+                    (recur))
+                  (not (.isEmpty mq))
+                  (let [[nd nty] (.remove mq (int 0))]
+                    (set-named-methods! nd nty)
+                    (recur)))))
+            d)))))
+
+(defn- desc1 [ty]
+  (let [^HashMap types (:types *ctx*)]
+    (or (.get types ty)
+        (let [d (cond
+                  (keyword? ty)
+                  (case ty
+                    (:untyped-bool :untyped-int :untyped-rune :untyped-float :untyped-complex :untyped-string)
+                    (desc (t/default-type ty))
+                    :unsafe-pointer (op "TBasic" "unsafe.Pointer")
+                    (:untyped-nil :invalid) (unsupported! (str "a value of type " (tstr ty)) "an invalid type")
+                    (op "TBasic" (name ty)))
+                  (t/named? ty) (named-desc ty)
+                  (t/tparam? ty) (throw (ex-info (str "goi's builder: the type parameter " (tstr ty) " of an uninstantiated tree") {}))
+                  :else
+                  (case (nth ty 0)
+                    :pointer (op "TPtr" (desc (nth ty 1)))
+                    :slice (op "TSlice" (desc (nth ty 1)))
+                    :array (op "TArray" (long (nth ty 1)) (desc (nth ty 2)))
+                    :map (op "TMap" (desc (nth ty 1)) (desc (nth ty 2)))
+                    :chan (op "TChan" (case (nth ty 1) :both 0 :recv 1 :send 2) (desc (nth ty 2)))
+                    :func (op "TFunc" (oa (map desc (nth ty 1))) (oa (map desc (nth ty 2))) (boolean (nth ty 3)))
+                    :struct (let [[ns ds ts ps es] (struct-parts ty)] (op "TStruct" ns ds ts ps es))
+                    :interface (if (and (empty? (nth ty 1)) (nil? (nth ty 2)))
+                                 (op "TBasic" "any")
+                                 (let [d (op "TIface" (tstr ty))]
+                                   (.put types ty d)
+                                   (set-iface-methods! d ty)
+                                   d))
+                    (unsupported! (str "the type " (tstr ty)) "GR6")))]
+          (.put types ty d)
+          d))))
+
+;;; Constants
+
+(defn- int-bits
+  "Integer constant v as the int64 of its normalized I slot."
+  [v]
+  (.longValue (biginteger v)))
+
+(defn- go-string-node
+  "A string constant node of value v (the checker's: one char per byte)."
+  [^String v]
+  (if (every? #(< (int %) 128) v)
+    (op "ConstS" v)
+    (op "ConstSB" (byte-array (map #(unchecked-byte (int %)) v)))))
+
+(defn- complex-value [ty v]
+  (let [z (c/complex-val v)
+        cv (GoInterp/complex (c/to-double (nth z 1)) (c/to-double (nth z 2)))]
+    (if (= :complex64 (basic-of ty))
+      (op "CvC64" (op "ConstR" cv))
+      (op "ConstR" cv))))
+
+(defn const-node
+  "[kind node] of constant value v of type ty (want :B: a condition)."
+  [ty v want]
+  (let [b (basic-of ty)]
+    (cond
+      (and (boolean? v) (= want :B)) [:B (op "ConstB" v)]
+      (boolean? v) [:I (op "ConstI" (if v 1 0))]
+      (#{:complex64 :complex128} b) [:R (complex-value ty v)]
+      (= :string b) [:S (go-string-node v)]
+      (#{:float32 :float64} b) [:F (op "ConstF" (c/to-double v))]
+      (int-kws b) [:I (op "ConstI" (int-bits (if (and (not (integer? v)) (c/int-val v)) (c/int-val v) v)))]
+      :else (unsupported! (str "a constant of type " (tstr ty)) "GR3"))))
+
+;;; The function's state
+
+(defn- new-slot! [k]
+  (let [v (:slots *fn*)
+        n (get @v k)]
+    (vswap! v update k inc)
+    n))
+
+(defn- next-code! []
+  (let [v (:code *fn*) n @v] (vswap! v inc) n))
+
+(defn- label-code!
+  "The goto code of label nm (assigned on first use)."
+  [nm]
+  (let [^HashMap ls (:labels *fn*)
+        e (or (.get ls nm) (let [e (volatile! {})] (.put ls nm e) e))]
+    (or (:goto @e) (let [c (next-code!)] (vswap! e assoc :goto c) c))))
+
+(defn- label-entry [nm]
+  (let [^HashMap ls (:labels *fn*)]
+    (or (.get ls nm) (let [e (volatile! {})] (.put ls nm e) e))))
+
+(defn cell-var?
+  "Whether variable x lives in Go memory (a cell, §4.3)."
+  [x]
+  (boolean (or (e/o x :captured?) (e/o x :addressed?) (struct-or-array? (e/o x :type)))))
+
+(defn- loc [x]
+  (or (.get ^IdentityHashMap (:locs *fn*) x)
+      (throw (ex-info (str "goi's builder: no location for " (e/o x :name)) {:obj (e/o x :name)}))))
+
+(defn- new-loc!
+  "A location for a new variable x: a slot of its kind, or a C slot for a cell."
+  [x]
+  (let [l (if (cell-var? x) [:cell (new-slot! :C)] [:slot (kind (e/o x :type)) (new-slot! (kind (e/o x :type)))])]
+    (.put ^IdentityHashMap (:locs *fn*) x l)
+    l))
+
+(defn- temp!
+  "A new temporary slot of kind k; one of R or S is logged for the statement being built, which clears it
+  when it has run (liveness: a temporary holds what no variable does)."
+  [k]
+  (let [s (new-slot! k)]
+    (when-let [lg (:tmp-log *fn*)]
+      (when (and (#{:R :S} k)) (vswap! lg conj [k s])))
+    s))
+
+;;; Kinds of nodes
+
+(defn- local-node [k s] (op (case k :I "LocalI" :F "LocalF" :S "LocalS" :R "LocalR") (long s)))
+
+(defn as-kind
+  "Node [k n] as kind want (:B from an :I bool and back)."
+  [[k n] want]
+  (cond
+    (= k want) n
+    (and (= k :B) (= want :I)) (op "BI" n)
+    (and (= k :I) (= want :B)) (op "IB" n)
+    :else (throw (ex-info (str "goi's builder: a " k " node where a " want " is wanted") {}))))
+
+(defn- load-p
+  "The value of type ty at place p, as a node of its kind."
+  [p ty]
+  (let [k (kind ty)
+        d (desc ty)]
+    [k (case k
+         :I (op "LoadI" p d)
+         :F (op "LoadF" p d)
+         :S (op "LoadS" p)
+         :R (op "LoadR" p d))]))
+
+(defn- store-p
+  "The statement storing node [k n] (of type ty) at place p."
+  [p kn ty]
+  (let [k (kind ty)
+        n (as-kind kn k)
+        d (desc ty)]
+    (case k
+      :I (op "StoreI" p n d)
+      :F (op "StoreF" p n d)
+      :S (op "StoreS" p n)
+      :R (op "StoreR" p n d))))
+
+(defn- set-slot [k s n]
+  (op (case k :I "SetI" :F "SetF" :S "SetS" :R "SetR") (long s) n))
+
+(defn- expr-stmt-of [[k n]]
+  (op (case k :I "ExprI" :F "ExprF" :S "ExprS" :R "ExprR" :B "ExprB" :T "ExprT") n))
+
+(declare ex ex-as place lit-place lit-node call-node call-results build-fn-lit builtin expr-or-stmt stmt stmt-list rhs-nodes
+         method-value-node iface-method-value-node method-expr-node assert-kn elem-type)
+
+(defn exk [n k] (as-kind (ex n) k))
+
+;;; Interfaces' contents (§5.3)
+
+(declare ensure-methods!)
+
+(defn- iface-content
+  "Node [k n] of type ty as an interface's content (an R node): the value itself, its type's
+method set given first (§5.3; an interpreted named type's is given when its descriptor is made,
+GR9a)."
+  [[k n] ty]
+  (if (iface? ty)
+    n
+    (let [d (desc ty)]
+      (ensure-methods! ty d)
+      (case k
+        :I (op "IfaceI" n d)
+        :B (op "IfaceI" (op "BI" n) d)
+        :F (op "IfaceF" n d)
+        :S (op "IfaceS" n d)
+        :R (op "IfaceR" n d)))))
+
+;;; Operators
+
+(defn- arith-name [op*]
+  (get {"+" "Add" "-" "Sub" "*" "Mul" "/" "Div" "%" "Rem" "bit-and" "And" "bit-or" "Or" "bit-xor" "Xor"
+        "bit-and-not" "AndNot"} op*))
+
+(def ^:private cmp-name {"==" "Eq" "!=" "Ne" "<" "Lt" "<=" "Le" ">" "Gt" ">=" "Ge"})
+
+(defn- const-of
+  "The constant value of node n when it is one (an operand's), else nil."
+  [n]
+  (when (and (= :constant (:mode n)) (not= :unknown (:val n))) {:val (:val n)}))
+
+(defn- local-slot-of
+  "The I slot of node n when it reads a local held in an I slot, else nil."
+  [n]
+  (when (and (= :local (:op n)) (:obj n))
+    (let [l (.get ^IdentityHashMap (:locs *fn*) (:obj n))]
+      (when (and l (= :slot (nth l 0)) (= :I (nth l 1)))
+        (nth l 2)))))
+
+(defn int-binop
+  "x op y on integer type ty (nodes of the operands' checked trees xn, yn)."
+  [op* ty xn yn]
+  (let [sfx (int-sfx (basic-of ty))
+        nm (arith-name op*)
+        yc (const-of yn)
+        xs (local-slot-of xn)
+        ys (local-slot-of yn)]
+    (cond
+      (and (wide? ty) (#{"+" "-" "*"} op*) xs yc) (op (str nm "LK64") (long xs) (int-bits (:val yc)))
+      (and (wide? ty) (#{"+" "-" "*"} op*) xs ys) (op (str nm "LL64") (long xs) (long ys))
+      yc (op (str nm "K" sfx) (exk xn :I) (int-bits (:val yc)))
+      :else (op (str nm sfx) (exk xn :I) (exk yn :I)))))
+
+(defn- float-binop [op* ty x y]
+  (let [sfx (if (= :float32 (basic-of ty)) "F32" "F64")]
+    (op (str (arith-name op*) sfx) x y)))
+
+(defn binop-nodes
+  "[k node] of arithmetic x op y of type ty on built operand nodes (for op= statements)."
+  [op* ty xk yk ycount-ty]
+  (let [k (kind ty)]
+    (case k
+      :I (if (#{"<<" ">>"} op*)
+           (op (str (if (= op* "<<") "Shl" "Shr") (if (unsigned? ycount-ty) "U" "") (int-sfx (basic-of ty)))
+               (as-kind xk :I) (as-kind yk :I))
+           [:I (op (str (arith-name op*) (int-sfx (basic-of ty))) (as-kind xk :I) (as-kind yk :I))])
+      :F [:F (float-binop op* ty (as-kind xk :F) (as-kind yk :F))]
+      :S [:S (op "ConcatS" (as-kind xk :S) (as-kind yk :S))]
+      :R [:R (op (str (arith-name op*) (if (= :complex64 (basic-of ty)) "C64" "C128")) (as-kind xk :R) (as-kind yk :R))])))
+
+(defn- count-node
+  "A shift count's node: an I (a constant count of any numeric kind as its integer)."
+  [yn]
+  (if-let [{:keys [val]} (const-of yn)]
+    (op "ConstI" (int-bits (cond
+                             (integer? val) val
+                             (c/complex? val) (c/int-val (c/re-part val))
+                             :else (c/int-val val))))
+    (exk yn :I)))
+
+(defn- shift-node [op* ty xn yn]
+  (let [sfx (int-sfx (basic-of ty))]
+    (op (str (if (= op* "<<") "Shl" "Shr") (if (or (const-of yn) (unsigned? (:type yn))) "U" "") sfx)
+        (exk xn :I) (count-node yn))))
+
+(defn- nil-node? [n] (or (= :nil (:op n)) (= :untyped-nil (:type n))))
+
+(defn compare-nodes
+  "[:B node] of x op y (a comparison)."
+  [op* xn yn]
+  (let [tx (:type xn) ty (:type yn)]
+    (cond
+      (nil-node? yn) (let [b (op "IsNilR" (exk xn :R) (desc tx))] [:B (if (= op* "==") b (op "NotB" b))])
+      (nil-node? xn) (let [b (op "IsNilR" (exk yn :R) (desc ty))] [:B (if (= op* "==") b (op "NotB" b))])
+      ;; an interface against a value of another type: the value as an interface's content
+      (and (iface? tx) (not (iface? ty))) [:B (op (str (cmp-name op*) "R") (exk xn :R) (iface-content (ex yn) ty))]
+      (and (iface? ty) (not (iface? tx))) [:B (op (str (cmp-name op*) "R") (iface-content (ex xn) tx) (exk yn :R))]
+      ;; structs with blank fields: Go's == ignores them
+      (let [u (t/under tx)] (and (vector? u) (= :struct (nth u 0)) (some #(= "_" (:name %)) (nth u 1))))
+      (let [d (desc tx)
+            sx (temp! :R) sy (temp! :R)
+            fs (nth (t/under tx) 1)
+            field (fn [s i] (let [fty (:type (nth fs i))]
+                              (let [[k n] (load-p (op "FieldP" (op "BoxP" (local-node :R s) d) (GoInterp/op "FieldOff" (oa [d (long i)]))) fty)]
+                                {:op ::node :k k :node n :type fty :mode :value})))
+            eqs (for [i (range (count fs)) :when (not= "_" (:name (nth fs i)))]
+                  (as-kind (compare-nodes "==" (field sx i) (field sy i)) :B))
+            all (reduce (fn [a b] (op "AndB" a b)) (op "ConstB" true) eqs)
+            b (op "ThenB" (op "StmtT" (op "Seq" (oa [(set-slot :R sx (exk xn :R)) (set-slot :R sy (exk yn :R))]) (oa []))) all)]
+        [:B (if (= op* "==") b (op "NotB" b))])
+      :else
+      (let [k (kind tx)]
+        (case k
+          :I (let [cls (if (unsigned? tx) "U" "I")
+                   yc (const-of yn)
+                   xs (local-slot-of xn)
+                   ys (local-slot-of yn)
+                   nm (cmp-name op*)]
+               [:B (cond
+                     (and xs yc) (op (str nm "LK" cls) (long xs) (int-bits (if (boolean? (:val yc)) (if (:val yc) 1 0) (:val yc))))
+                     (and xs ys) (op (str nm "LL" cls) (long xs) (long ys))
+                     (and yc (not (boolean? (:val yc)))) (op (str nm "K" cls) (exk xn :I) (int-bits (:val yc)))
+                     :else (op (str nm cls) (exk xn :I) (exk yn :I)))])
+          :F [:B (op (str (cmp-name op*) "F") (exk xn :F) (exk yn :F))]
+          :S [:B (op (str (cmp-name op*) "S") (exk xn :S) (exk yn :S))]
+          ;; operands of two types (one named, one not: assignable), y converted to x's: their
+          ;; RTs differ (GR9a-c)
+          :R [:B (let [u (t/under tx)
+                       k* (when (vector? u) (nth u 0))]
+                   (cond
+                     (identical? (desc tx) (desc ty)) (op (str (cmp-name op*) "R") (exk xn :R) (exk yn :R))
+                     ;; pointers and channels of two types (a channel's frame value of either
+                     ;; direction): their words
+                     (#{:pointer :chan} k*) (op (str (cmp-name op*) "R") (op "PtrToUnsafe" (exk xn :R)) (op "PtrToUnsafe" (exk yn :R)))
+                     :else (op (str (cmp-name op*) "R") (exk xn :R) (op "ConvR" (exk yn :R) (desc tx)))))])))))
+
+(defn- binary-node [n]
+  (let [op* (:go/op n) xn (:x n) yn (:y n)]
+    (cond
+      (= op* "and") [:B (op "AndB" (exk xn :B) (exk yn :B))]
+      (= op* "or") [:B (op "OrB" (exk xn :B) (exk yn :B))]
+      (cmp-name op*) (compare-nodes op* xn yn)
+      (#{"<<" ">>"} op*) [:I (shift-node op* (:type n) xn yn)]
+      :else
+      (let [ty (:type n)]
+        (case (kind ty)
+          :I [:I (int-binop op* ty xn yn)]
+          :F (let [yc (const-of yn)]
+               [:F (if yc
+                     (op (str (arith-name op*) "K" (if (= :float32 (basic-of ty)) "F32" "F64")) (exk xn :F) (c/to-double (:val yc)))
+                     (float-binop op* ty (exk xn :F) (exk yn :F)))])
+          :S [:S (op "ConcatS" (exk xn :S) (exk yn :S))]
+          :R [:R (op (str (arith-name op*) (if (= :complex64 (basic-of ty)) "C64" "C128")) (exk xn :R) (exk yn :R))])))))
+
+(defn- unary-node [n]
+  (let [op* (:go/op n) x (:x n) ty (:type n)]
+    (case op*
+      "+" (ex x)
+      "not" [:B (op "NotB" (exk x :B))]
+      "-" (case (kind ty)
+            :I [:I (op (str "Neg" (int-sfx (basic-of ty))) (exk x :I))]
+            :F [:F (op "NegF" (exk x :F))]
+            :R [:R (op (if (= :complex64 (basic-of ty)) "NegC64" "NegC128") (exk x :R))])
+      "bit-not" [:I (op (str "Compl" (int-sfx (basic-of ty))) (exk x :I))])))
+
+;;; Conversions (§4.4)
+
+(defn- bytes-type? [ty] (let [u (t/under ty)] (and (vector? u) (= :slice (nth u 0)) (= :uint8 (t/under (nth u 1))))))
+(defn- runes-type? [ty] (let [u (t/under ty)] (and (vector? u) (= :slice (nth u 0)) (= :int32 (t/under (nth u 1))))))
+
+(defn conv-node
+  "[k node] of conversion T(x) (a non-constant one)."
+  [n]
+  (let [x (:x n) F (:type x) T (:to n)
+        fk (kind F) tk (kind T)
+        fb (basic-of F) tb (basic-of T)
+        uF (t/under F) uT (t/under T)]
+    (cond
+      (iface? T) (cond (nil-node? x) [:R (op "ConstR" nil)]
+                       (iface? F) (ex x)
+                       :else [:R (iface-content (ex x) F)])
+      (and (= fk :I) (= tk :I)) [:I (if (or (wide? T) (= :bool tb)) (exk x :I) (op (str "Cv" (int-sfx tb)) (exk x :I)))]
+      (and (= fk :I) (= tk :F)) [:F (op (str (if (and (unsigned? F) (wide? F)) "Uto" "Ito") (if (= tb :float32) "F32" "F64")) (exk x :I))]
+      (and (= fk :F) (= tk :I)) [:I (op (case @convert-hash
+                                          :amd64 (str "SatFto" (int-sfx tb))
+                                          :arm64 (if (= :uint32 tb) "SatA64FtoU32" (str "Fto" (int-sfx tb)))
+                                          (str "Fto" (int-sfx tb)))
+                                        (exk x :F))]
+      (and (= fk :F) (= tk :F)) [:F (if (= tb :float32) (op "CvF32" (exk x :F)) (exk x :F))]
+      (and (= fk :I) (= tk :S)) [:S (op "StrFromRune" (exk x :I) (boolean (unsigned? F)))]
+      (and (= fk :S) (= tk :S)) (ex x)
+      (and (= fk :R) (= tk :S) (bytes-type? F)) [:S (op "StrFromBytes" (exk x :R))]
+      (and (= fk :R) (= tk :S) (runes-type? F)) [:S (op "StrFromRunes" (exk x :R))]
+      (and (= fk :S) (bytes-type? T)) [:R (op "BytesFromStr" (exk x :S) (desc T))]
+      (and (= fk :S) (runes-type? T)) [:R (op "RunesFromStr" (exk x :S) (desc T))]
+      (and (#{:complex64 :complex128} fb) (#{:complex64 :complex128} tb))
+      [:R (if (= fb tb) (exk x :R) (op (if (= tb :complex64) "CvC64" "CvC128") (exk x :R)))]
+      (= tb :unsafe-pointer) (if (= fk :I)
+                               [:R (op "UintptrToUnsafe" (exk x :I))]
+                               [:R (if (= fb :unsafe-pointer) (exk x :R) (op "PtrToUnsafe" (exk x :R)))])
+      (= fb :unsafe-pointer) (if (= tk :I)
+                               [:I (op "UnsafeToUintptr" (exk x :R))]
+                               [:R (op "UnsafeToPtr" (exk x :R) (desc T))])
+      (and (vector? uF) (= :slice (nth uF 0)) (vector? uT) (= :array (nth uT 0)))
+      [:R (op "SliceToArray" (exk x :R) (desc T))]
+      (and (vector? uF) (= :slice (nth uF 0)) (vector? uT) (= :pointer (nth uT 0)))
+      [:R (op "SliceToArrayPtr" (exk x :R) (desc T))]
+      ;; between function types: the frame's value (a closure or a Go func) unchanged; between
+      ;; channel types too (a channel's frame value is its channel, of any direction: §8.2)
+      ;; NH19 (a): a func to another func type (T named or not) of another descriptor: the value
+      ;; as Go memory holds it (an interpreted closure a real Go func of F, a Go func, such as an
+      ;; Arbace fn's adapter, itself), converted by reflect to T; unchanged for a nil operand
+      (and (vector? uF) (= :func (nth uF 0)) (not (nil-node? x)) (not (identical? (desc F) (desc T))))
+      [:R (op "ConvR" (iface-content (ex x) F) (desc T))]
+      (and (vector? uF) (#{:func :chan} (nth uF 0))) [:R (exk x :R)]
+      (= fk :R) [:R (op "ConvR" (exk x :R) (desc T))]
+      :else (unsupported! (str "the conversion " (tstr F) " to " (tstr T)) "GR3"))))
+
+;;; Places (§4.4)
+
+(defn- addressable? [n]
+  (or (= :variable (:mode n)) (#{:place-local :place-global :place-field :place-index :place-deref} (:op n))))
+
+(defn- struct-of
+  "The struct type and its descriptor a field selection's step is on."
+  [ty]
+  [ty (desc ty)])
+
+(defn- value-place
+  "A place holding the value of node n (of struct or array type): its own when addressable, else
+  its value's box."
+  [n]
+  (if (addressable? n)
+    (place n)
+    (op "BoxP" (exk n :R) (desc (:type n)))))
+
+(defn field-place
+  "The place of field selection n ({:op :field :path :derefs :x})."
+  [n]
+  (let [x (:x n) path (:path n) derefs (:derefs n)]
+    (loop [p (if (first derefs) (op "DerefP" (exk x :R)) (value-place x))
+           ty (if (first derefs) (nth (t/under (:type x)) 1) (:type x))
+           path path
+           derefs (rest derefs)]
+      (let [i (first path)
+            d (desc ty)
+            off (GoInterp/op "FieldOff" (oa [d (long i)]))
+            fty (:type (nth (nth (t/under ty) 1) i))
+            p (op "FieldP" p off)]
+        (if (empty? (rest path))
+          p
+          (if (first derefs)
+            (recur (op "DerefP" (op "LoadR" p (desc fty))) (nth (t/under fty) 1) (rest path) (rest derefs))
+            (recur p fty (rest path) (rest derefs))))))))
+
+(defn- uidx?
+  "Whether index or bound n is of an unsigned type (gc's bounds errors print it unsigned)."
+  [n]
+  (boolean (and n (unsigned? (:type n)))))
+
+(defn- uidx-mask
+  "Bits 0, 1, 2 set when a slice expression's bounds lo, hi, max are of unsigned types."
+  [idxs]
+  (long (reduce + (map-indexed (fn [i x] (if (uidx? x) (bit-shift-left 1 i) 0)) (take 3 idxs)))))
+
+(defn- index-place
+  "The place of element (aget x i) of an array, a pointer to an array or a slice."
+  [n]
+  (let [x (:x n) u (t/under (:type x))]
+    (cond
+      (and (vector? u) (= :slice (nth u 0)))
+      (op "SliceElemP" (exk x :R) (at-index-line (exk (:index n) :I) n) (desc (nth u 1)) (uidx? (:index n)))
+      (and (vector? u) (= :array (nth u 0)))
+      (op "ArrayElemP" (value-place x) (at-index-line (exk (:index n) :I) n) (desc (:type x)) (uidx? (:index n)))
+      (and (vector? u) (= :pointer (nth u 0)))
+      (op "ArrayElemP" (op "DerefP" (exk x :R)) (at-index-line (exk (:index n) :I) n) (desc (nth u 1)) (uidx? (:index n)))
+      :else (unsupported! (str "indexing " (tstr (:type x))) "GR3"))))
+
+(defn place
+  "The place (a P node) of addressable node n."
+  [n]
+  (case (:op n)
+    (:local :place-local) (let [l (loc (:obj n))]
+                            (if (= :cell (nth l 0))
+                              (op "CellP" (long (nth l 1)))
+                              (throw (ex-info (str "goi's builder: " (e/o (:obj n) :name) " is not a cell") {}))))
+    (:global :place-global) (let [x (:obj n)]
+                              (if (compiled? (e/o x :pkg))
+                                (op "VarP" (e/o x :pkg) (e/o x :name))
+                                (op "GlobalP" (:ptr ((:global *ctx*) x)))))
+    (:field :place-field) (field-place n)
+    (:index :place-index) (index-place n)
+    (:deref :place-deref) (op "DerefP" (exk (:x n) :R))
+    :lit (lit-place n)
+    (unsupported! (str "the address of a " (name (:op n))) "GR3")))
+
+;;; Composite literals
+
+(defn- elem-node
+  "An element value node of type ty, as the factories take it (its kind's node)."
+  [v ty]
+  (as-kind (ex v ty) (kind ty)))
+
+(defn lit-place
+  "A struct or array literal as a new variable (its place)."
+  [n]
+  (let [T (:type n) d (desc T) u (t/under T)]
+    (case (:kind n)
+      :struct (let [;; a blank field keeps its zero value (its constant value is not stored)
+                    fs (remove #(and (= "_" (:name (:field %))) (const-of (:value %))) (:fields n))
+                    offs (for [f fs]
+                           (loop [ty T path (:path f) off 0]
+                             (let [i (first path)
+                                   o (GoInterp/op "FieldOff" (oa [(desc ty) (long i)]))
+                                   fty (:type (nth (nth (t/under ty) 1) i))]
+                               (if (empty? (rest path))
+                                 (+ off (long o))
+                                 (if (t/pointer? fty)
+                                   (unsupported! "a literal key promoted through a pointer" "GR3")
+                                   (recur fty (rest path) (+ off (long o))))))))]
+                (op "LitP" d (oa (map long offs))
+                    (oa (map (fn [f] (elem-node (:value f) (:type (:field f)))) fs))
+                    (oa (map (fn [f] (desc (:type (:field f)))) fs))))
+      :array (let [el (nth u 2)
+                   size (GoInterp/op "ElemSize" (oa [(desc el)]))]
+               (op "LitP" d (oa (map #(* (long (:index %)) (long size)) (:elems n)))
+                   (oa (map #(elem-node (:value %) el) (:elems n)))
+                   (oa (repeat (count (:elems n)) (desc el)))))
+      ;; a slice's or a map's literal: a new variable holding it
+      (op "LitP" d (oa [0]) (oa [(second (lit-node n))]) (oa [d])))))
+
+(defn- lit-node [n]
+  (let [T (:type n) u (t/under T)]
+    (case (:kind n)
+      (:struct :array) [:R (op "LoadR" (lit-place n) (desc T))]
+      :slice (let [el (nth u 1)
+                   es (:elems n)
+                   len (if (seq es) (inc (apply max (map :index es))) 0)]
+               [:R (op "LitSlice" (desc T) (long len) (oa (map #(long (:index %)) es))
+                       (oa (map #(elem-node (:value %) el) es)))])
+      :map (let [[_ K V] u]
+             [:R (op "LitMap" (desc T) (oa (map #(elem-node (:key %) K) (:entries n)))
+                     (oa (map #(elem-node (:value %) V) (:entries n))))]))))
+
+;;; Expressions
+
+(defn- var-node [x]
+  (let [l (loc x) ty (e/o x :type)]
+    (case (nth l 0)
+      :slot [(nth l 1) (local-node (nth l 1) (nth l 2))]
+      :cell (load-p (op "CellP" (long (nth l 1))) ty))))
+
+(defn- global-node [n]
+  (load-p (place n) (:type n)))
+
+(declare instance-cell isubst)
+
+(defn- func-value-node
+  "The value of function node n: a generic function's instance (§9.2), a compiled member, an
+  interpreted function's cell."
+  [n]
+  (let [x (:obj n)]
+    (cond
+      (seq (:targs n)) [:R (op "FuncValue" (instance-cell x (:targs n)))]
+      (compiled? (e/o x :pkg)) [:R (op "ConstR" (op "MemberValue" (e/o x :pkg) (e/o x :name)))]
+      :else [:R (op "FuncValue" ((:func-cell *ctx*) x))])))
+
+(declare ex*)
+
+(defn- coerce
+  "Value [k n] of type from as one of type to it is assigned to (a named and an unnamed composite
+  type of one underlying type): converted, their RTs being two (GR9a-c)."
+  [[k n :as kn] from to]
+  (if (and (= k :R) (vector? to) (vector? from) (not (iface? to)) (not (iface? from))
+           (not (t/tparam? to)) (not (t/tparam? from)) (not= from to))
+    (let [u (t/under to)]
+      (if (and (vector? u) (#{:struct :array :slice :map :pointer} (nth u 0)))
+        (let [dt (desc to) df (desc from)]
+          (if (identical? dt df) kn [:R (op "ConvR" n dt)]))
+        kn))
+    kn))
+
+(defn ex
+  "[kind node] of expression node n (want: the type a nil takes, or :B for a condition; a value
+  of another composite type converted to it)."
+  ([n] (ex* n nil))
+  ([n want] (coerce (ex* n want) (:type n) want)))
+
+(defn- ex*
+  ([n want]
+   (let [n (if (and (= :constant (:mode n)) (not= :unknown (:val n))) n n)]
+     (cond
+       (and (= :constant (:mode n)) (not= :unknown (:val n)) (not (#{:nil} (:op n))))
+       (const-node (:type n) (:val n) want)
+       :else
+       (case (:op n)
+         ::mini [(:k n) (local-node (:k n) (:slot n))]
+         ::node [(:k n) (:node n)]
+         :local (var-node (:obj n))
+         :global (global-node n)
+         :func (func-value-node n)
+         :nil (if (and want (not (keyword? want)) (not (iface? want)))
+                [:R (op "ZeroR" (desc want))]
+                [:R (op "ConstR" nil)])
+         :unary (unary-node n)
+         :binary (binary-node n)
+         :paren (ex (:x n) want)
+         :conv (conv-node n)
+         :convert-iface [:R (iface-content (ex (:x n) (:type (:x n))) (:type (:x n)))]
+         :field (load-p (field-place n) (:type n))
+         :index (if (t/string-type? (:type (:x n)))
+                  [:I (op "IndexS" (exk (:x n) :S) (at-index-line (exk (:index n) :I) n) (uidx? (:index n)))]
+                  (load-p (index-place n) (:type n)))
+         :map-index (let [m (:x n) mt (:type m) [_ K V] (t/under mt)
+                          kn (elem-node (:key n) K)]
+                      [(kind V) (op (str "MapGet" (name (kind V))) (exk m :R) kn (desc mt))])
+         :slice (let [x (:x n) u (t/under (:type x))
+                      [lo hi mx] (map #(when % (exk % :I)) (concat (:indexes n) (repeat nil)))
+                      ;; the first bound evaluated at the expression's line (at-index-line)
+                      [lo hi mx] (cond lo [(at-index-line lo n) hi mx] hi [lo (at-index-line hi n) mx] :else [lo hi mx])
+                      um (uidx-mask (:indexes n))]
+                  (cond
+                    (t/string-type? (:type x)) [:S (op "SliceString" (exk x :S) lo hi um)]
+                    (and (vector? u) (= :slice (nth u 0))) [:R (op "SliceSlice" (exk x :R) lo hi mx (desc (:type x)) um)]
+                    (and (vector? u) (= :array (nth u 0))) [:R (op "SliceArray" (value-place x) lo hi mx (desc (:type x)) um)]
+                    (and (vector? u) (= :pointer (nth u 0)))
+                    [:R (op "SliceArray" (op "DerefP" (exk x :R)) lo hi mx (desc (nth u 1)) um)]))
+         :addr (let [x (:x n)]
+                 [:R (op "AddrOf" (place x) (desc (:type x)))])
+         :deref (load-p (op "DerefP" (exk (:x n) :R)) (:type n))
+         :lit (lit-node n)
+         :fn [:R (build-fn-lit n)]
+         :call (call-node n)
+         :result (let [{:keys [t temps]} (call-results (:call n))
+                       [k s] (nth temps (:index n))
+                       r (local-node k s)]
+                   [k (if (zero? (:index n))
+                        (op (case k :I "ThenI" :F "ThenF" :S "ThenS" :R "ThenR") t r)
+                        r)])
+         :method (method-value-node n)
+         :iface-method (iface-method-value-node n)
+         :method-expr (method-expr-node n)
+         :assert (assert-kn (exk (:x n) :R) (:to n) (:type (:x n)))
+         :recv (let [ch (:x n) ct (:type ch) et (elem-type ct) k (kind et)]
+                 [k (op (str "Recv" (name k)) (exk ch :R) (desc ct))])
+         ::selrecv [(:k n) (local-node (:k n) (:vs n))]
+         ;; an operand the checker left invalid without an error: its type comes from a package
+         ;; the table does not hold (a digest's declaration naming an unlisted package's type)
+         :invalid (unsupported! (str "a type of a package not in the table, in " (pr-str (:form n))) "GR5")
+         (unsupported! (str "the expression " (name (:op n))) "GR3"))))))
+
+(defn ex-as [n k] (as-kind (ex n) k))
+
+;;; Calls (§4.6)
+
+(defn- slot-layout
+  "The callee's slots of a signature [:func ps rs variadic]: the parameters', then the results',
+  numbered per kind in order (the variadic parameter an R); a method's receiver (of type recv)
+  after them (GR4), so that the arguments' slots are the signature's whatever the receiver."
+  ([sig] (slot-layout sig nil))
+  ([[_ ps rs variadic] recv]
+   (let [cnt (volatile! {:I 0 :F 0 :S 0 :R 0})
+         take! (fn [k] (let [n (get @cnt k)] (vswap! cnt update k inc) [k n]))
+         pk (vec (map-indexed (fn [i p] (take! (if (and variadic (= i (dec (count ps)))) :R (kind p)))) ps))
+         rk (mapv #(take! (kind %)) rs)
+         rv (when recv (take! (kind recv)))]
+     {:params pk :results rk :recv rv :counts @cnt})))
+
+(defn- arg-setter [[k s] node]
+  (op (case k :I "ArgI" :F "ArgF" :S "ArgS" :R "ArgR") node (long s)))
+
+(declare error-type? compiled-iface? kill-arg with-temp-clears)
+
+(defn- mem-converted?
+  "Whether a value of type ty differs in Go memory from a frame: a function (a closure as a Go
+  func). An interface's content is the value itself (GR9a-c)."
+  [ty]
+  (and (= :R (kind ty))
+       (let [u (t/under ty)] (and (vector? u) (= :func (nth u 0))))))
+
+(defn- mem-node
+  "Node [k n] of type ty as compiled Go takes it (a closure as a Go func: MemR)."
+  [kn ty]
+  (let [n (as-kind kn (kind ty))]
+    (if (mem-converted? ty) (op "MemR" n (desc ty)) n)))
+
+(defn- arg-nodes
+  "The argument nodes of a call to signature sig: fixed parameters', then the variadic slice's
+  (made from the trailing arguments, or the spread one); for compiled code (cmp) closures as Go
+  funcs."
+  [sig args cmp]
+  (let [[_ ps _ variadic] sig
+        mem-node (if cmp mem-node (fn [kn ty] (as-kind kn (kind ty))))
+        nfix (if variadic (dec (count ps)) (count ps))
+        fixed (mapv (fn [a p] (mem-node (kill-arg (ex a p) a) p)) (take nfix args) ps)]
+    (if-not variadic
+      fixed
+      (let [st (last ps)
+            more (drop nfix args)]
+        (conj fixed
+              (if (and (= 1 (count more)) (:spread (first more)))
+                (exk (first more) :R)
+                (op "MakeSliceOf" (desc st) (oa (map #(mem-node (ex % (nth (t/under st) 1)) (nth (t/under st) 1)) more)))))))))
+
+(defn- call-results
+  "The call of several results n, built once: {:t T :temps [[k slot]...]}."
+  [n]
+  (let [^IdentityHashMap calls (:calls *fn*)]
+    (or (.get calls n)
+        (let [r (call-node n :multi)]
+          (.put calls n r)
+          r))))
+
+(defn- sig-of [ty] (let [u (t/under ty)] (when (and (vector? u) (= :func (nth u 0))) u)))
+
+(defn- cell-call
+  "A call of function cell cell with setters, the callee's results in slots results: [k node] of
+  one result, else {:t T :temps}."
+  [cell setters results mode]
+  (if (and (not= mode :multi) (= 1 (count results)))
+    (let [[k s] (first results)]
+      [k (op (str "Call" (name k)) cell setters (long s))])
+    (let [temps (mapv (fn [[k _]] [k (temp! k)]) results)
+          rs (op "resCopies" (apply str (map (comp name first) results)) (oa (map (comp long second) results))
+                 (oa (map (comp long second) temps)))]
+      {:t (op "CallT" cell setters rs) :temps temps})))
+
+(defn- static-call [cell sig args mode]
+  (let [{:keys [params results]} (slot-layout sig)
+        nodes (arg-nodes sig args false)
+        setters (oa (map arg-setter params nodes))]
+    (cell-call cell setters results mode)))
+
+(defn- value-call [callee sig args mode]
+  (let [{:keys [params results]} (slot-layout sig)
+        nodes (arg-nodes sig args false)
+        setters (oa (map arg-setter params nodes))
+        cn (exk callee :R)
+        ft (desc (:type callee))]
+    (if (and (not= mode :multi) (= 1 (count results)))
+      (let [[k s] (first results)]
+        [k (op (str "CallValue" (name k)) cn ft setters (long s))])
+      (let [temps (mapv (fn [[k _]] [k (temp! k)]) results)
+            rs (op "resCopies" (apply str (map (comp name first) results)) (oa (map (comp long second) results))
+                   (oa (map (comp long second) temps)))]
+        {:t (op "CallValueT" cn ft setters rs) :temps temps}))))
+
+(defn- from-mem [[k n] ty]
+  (if (and (= k :R) (mem-converted? ty))
+    [:R (op "FromMemR" n (desc ty))]
+    [k n]))
+
+(defn- compiled-call-node
+  "A compiled call of listed member path.nm of signature sig on argument nodes (a method's
+  receiver first): [k node], or {:t :temps} writing temps (made when nil)."
+  [path nm sig nodes mode temps]
+  (let [rs (nth sig 2)]
+    (if (and (not= mode :multi) (= 1 (count rs)) (nil? temps))
+      (from-mem [(kind (first rs)) (op "CallCompiled" path nm (oa nodes) (oa []))] (first rs))
+      (let [temps (or temps (mapv (fn [r] [(kind r) (temp! (kind r))]) rs))]
+        {:t (op "CallCompiled" path nm (oa nodes) (oa (map (comp long second) temps))) :temps temps}))))
+
+(defn- compiled-call [path nm sig args recv mode]
+  (compiled-call-node path nm sig (vec (concat (when recv [recv]) (arg-nodes sig args true)))
+                      mode nil))
+
+;;; Methods (§4.6, GR4)
+
+(defn- recv-type-of
+  "The receiver type of method object m: its base named type, or a pointer to it."
+  [m]
+  (let [nt (e/o m :recv-named)]
+    (when-not nt
+      (throw (ex-info (str "goi's builder: no receiver type for the method " (e/o m :name)) {})))
+    (if (e/o m :ptr-recv) [:pointer nt] nt)))
+
+(defn- method-cell
+  "The *goi.Func of interpreted method object m."
+  [m]
+  ((:method-cell *ctx*) m))
+
+(defn generic-method?
+  "Whether method object m is a generic type's or has type parameters of its own (go1.27)."
+  [m]
+  (boolean (or (seq (e/o m :rtparams)) (seq (e/o m :tparams)))))
+
+(defn- method-target
+  "[cell receiver-type] of interpreted method m selected on named type rt (a generic type's
+  instance, for its methods; nil: m's own type) with a generic method's own type arguments
+  mtargs: an instance's cell (§9.2), else m's."
+  [m rt mtargs]
+  (if (generic-method? m)
+    (let [rt (or rt (e/o m :recv-named))
+          rty (if (e/o m :ptr-recv) [:pointer rt] rt)
+          targs (vec (concat (when (seq (e/o m :rtparams)) (:targs (t/info rt))) mtargs))]
+      [(instance-cell m targs) rty])
+    [(method-cell m) (recv-type-of m)]))
+
+(defn method-callable
+  "The Callable of interpreted method object m (its cell) as Arbace calls it, the receiver
+  first: the var T.M's (§2.1, §7.1; GR5)."
+  [m cell nm]
+  (let [rty (recv-type-of m)
+        sig (e/o m :type)
+        {:keys [recv]} (slot-layout sig rty)]
+    (op "InterpMethodCallable" cell (long (int (first (name (first recv))))) (long (second recv))
+        (desc rty) (desc sig) nm)))
+
+(defn instance-callable
+  "GR9d: the Callable of generic function or method x's instance for targs (its receiver's type
+  arguments first) as Arbace calls it (a method: the receiver first, rt its instance type),
+  and the instance's signature: [callable sig]."
+  [x targs rt nm]
+  (let [tps (vec (concat (e/o x :rtparams) (e/o x :tparams)))
+        m (zipmap tps targs)
+        sig (decl/subst (e/o x :type) m)
+        cell (instance-cell x targs)]
+    (if (e/o x :method)
+      (let [rty (if (e/o x :ptr-recv) [:pointer rt] rt)
+            {:keys [recv]} (slot-layout sig rty)]
+        [(op "InterpMethodCallable" cell (long (int (first (name (first recv))))) (long (second recv))
+             (desc rty) (desc sig) nm)
+         sig])
+      [(op "InterpCallable" cell (desc sig) nm) sig])))
+
+(defn- path-derefs
+  "The implicit dereferences of a field selection along path from type ty (the checker's)."
+  [ty path]
+  (loop [t ty path path acc []]
+    (if (empty? path)
+      acc
+      (let [p (t/pointer? t)
+            t (if p (nth (t/under t) 1) t)
+            u (t/under t)
+            fd (when (and (vector? u) (= :struct (nth u 0))) (get (nth u 1) (first path)))]
+        (if fd
+          (recur (:type fd) (rest path) (conj acc p))
+          (conj acc p))))))
+
+(defn- field-sel
+  "The selection of the embedded fields fpath from node x: a :field node."
+  [x fpath]
+  (let [fty (loop [t (:type x) path fpath]
+              (if (empty? path)
+                t
+                (let [t (if (t/pointer? t) (nth (t/under t) 1) t)]
+                  (recur (:type (nth (nth (t/under t) 1) (first path))) (rest path)))))
+        derefs (path-derefs (:type x) fpath)]
+    {:op :field :x x :path (vec fpath) :derefs derefs :type fty
+     :mode (if (or (some true? derefs) (addressable? x)) :variable :value)}))
+
+(defn recv-node
+  "The receiver of method selection sel ({:op :method :recv :path :recv-adjust}) as the method
+  takes it: the embedded fields of its path selected, then its address or the value it points
+  to as the method's receiver asks: [k node]."
+  [sel]
+  (let [x (:recv sel) m (:method sel)
+        fpath (pop (vec (:path sel)))
+        ptr (e/o m :ptr-recv)]
+    (if (empty? fpath)
+      (case (:recv-adjust sel)
+        :addr [:R (op "AddrOf" (place x) (desc (:type x)))]
+        :deref (load-p (if-let [msg (:panicwrap sel)] (op "DerefWrapP" (exk x :R) msg) (op "DerefP" (exk x :R)))
+                       (nth (t/under (:type x)) 1))
+        (ex x))
+      (let [fsel (field-sel x fpath)
+            FT (:type fsel)]
+        (cond
+          (and ptr (t/pointer? FT)) (ex fsel)
+          ptr [:R (op "AddrOf" (field-place fsel) (desc FT))]
+          (t/pointer? FT) (load-p (op "DerefP" (exk fsel :R)) (nth (t/under FT) 1))
+          :else (ex fsel))))))
+
+(defn- interp-method-call
+  "A call of interpreted method selection callee: its cell, the receiver laid after the
+  arguments (evaluated first, as Go does)."
+  [callee args mode]
+  (let [m (:method callee)
+        sig (sig-of (:type callee))
+        [cell rty] (method-target m (:recv-type callee) (:targs callee))
+        {:keys [params results recv]} (slot-layout sig rty)
+        rn (recv-node callee)
+        nodes (arg-nodes sig args false)
+        setters (oa (cons (arg-setter recv (as-kind rn (first recv))) (map arg-setter params nodes)))]
+    (cell-call cell setters results mode)))
+
+(defn- via-iface
+  "The listed interface method I.name of compiled package pkg that type rty implements, its
+  signature identical to sig's (GR8a), as the table names it, or nil: the interfaces by name."
+  [pkg rty mname sig]
+  (when-let [scope (some-> (:pkg-scope *ctx*) (apply [pkg]))]
+    (first (for [[n x] (sort-by key scope)
+                 :when (and (t/exported? n) (= :type (e/o x :kind)) (not (e/o x :alias)))
+                 :let [it (e/o x :type)]
+                 :when (and (t/interface? it) (not (e/o x :tparams-count)))
+                 :when (some #(and (= mname (:name %)) (t/identical-ignore-tags? (:type %) sig)) (nth (t/under it) 1))
+                 :when (nil? (t/missing-method rty it false))]
+             (str n "." mname)))))
+
+(defn- method-call [callee args mode]
+  (let [m (:method callee)
+        pkg (e/o m :pkg)]
+    (if (and (compiled? pkg) (not (generic-method? m)))
+      (let [rty (recv-type-of m)
+            [nt] (t/deref-type rty)
+            rn (recv-node callee)
+            tname (:name (t/info nt))
+            ;; a method of an unexported compiled type, through a listed interface of its
+            ;; package that the type implements and that has the method (GR8a, the survey's
+            ;; §4.4: binary.LittleEndian.Uint32 as ByteOrder.Uint32)
+            mname (if (t/exported? tname)
+                    (str tname "." (e/o m :name))
+                    (or (via-iface pkg rty (e/o m :name) (:type callee))
+                        (unsupported! (str "the method " tname "." (e/o m :name) " of an unexported compiled type: no listed interface of "
+                                           pkg " has it") "GR8a")))]
+        ;; the receiver as the method expression takes it: an R holding its Go value
+        (compiled-call pkg mname (sig-of (:type callee)) args
+                       (if (= :R (first rn)) (second rn) (iface-content rn rty))
+                       mode))
+      (interp-method-call callee args mode))))
+
+(defn- error-type? [ty] (and (t/named? ty) (nil? (:pkg (t/info ty))) (= "error" (:name (t/info ty)))))
+
+(defn- compiled-iface? [ty] (and (t/named? ty) (compiled? (:pkg (t/info ty))) (not (inst-type? ty))))
+
+(defn- iface-recv-node
+  "The interface content an interface method selection is called on (its embedded fields
+  selected): an R node."
+  [callee]
+  (let [x (:recv callee) fpath (pop (vec (:path callee)))]
+    (if (empty? fpath) (exk x :R) (exk (field-sel x fpath) :R))))
+
+(defn- iface-call
+  "A call of interface method selection callee (§5.3): the content evaluated into a temporary,
+  then an interpreted type's method (its type's method set, an inline cache by the content's
+  reflect type), else the compiled
+  value's method (the static compiled interface's method expression, error's Error, or the
+  table's method of the dynamic type)."
+  [callee args mode]
+  (let [m (:method callee)
+        key (method-key (:name m) (:pkg m))
+        sig (sig-of (:type callee))
+        tmp (temp! :R)
+        pre (op "StmtT" (set-slot :R tmp (iface-recv-node callee)))
+        xr (local-node :R tmp)
+        {:keys [params results]} (slot-layout sig)
+        setters (oa (map arg-setter params (arg-nodes sig args false)))
+        IT (:iface callee)
+        multi (or (= mode :multi) (not= 1 (count results)))
+        temps (when multi (mapv (fn [[k _]] [k (temp! k)]) results))
+        cargs (arg-nodes sig args true)
+        fb (cond
+             (error-type? IT) [:S (op "ErrorCall" xr)]
+             (compiled-iface? IT)
+             (let [r (compiled-call-node (:pkg (t/info IT)) (str (:name (t/info IT)) "." (:name m)) sig (vec (cons xr cargs))
+                                         mode temps)]
+               (if (map? r) [:T (:t r)] r))
+             multi [:T (op "CompiledDispatchT" xr (:name m) (oa cargs) (oa (map (comp long second) temps)))]
+             :else (let [k (first (first results))]
+                     [k (op (str "CompiledDispatch" (name k)) xr (:name m) (oa cargs))]))]
+    (if multi
+      (let [rs (op "resCopies" (apply str (map (comp name first) results)) (oa (map (comp long second) results))
+                   (oa (map (comp long second) temps)))]
+        {:t (op "ThenT" pre (op "CallIfaceT" xr key setters rs (second fb))) :temps temps})
+      (let [[k s] (first results)
+            fbn (as-kind fb k)]
+        [k (op (str "Then" (name k)) pre (op (str "CallIface" (name k)) xr key setters (long s) fbn))]))))
+
+(defn- method-value-node
+  "x.M of a concrete type (a method value): the receiver evaluated now, bound (§4.6)."
+  [n]
+  (let [m (:method n)
+        pkg (e/o m :pkg)]
+    (let [[cell rty] (if (and (compiled? pkg) (not (generic-method? m)))
+                       [nil (recv-type-of m)]
+                       (method-target m (:recv-type n) (:targs n)))
+          rn (recv-node n)
+          sig (:type n)]
+      (if (nil? cell)
+        (let [[nt] (t/deref-type rty)]
+          [:R (op "BoundCompiled" (op "MemberValue" pkg (str (:name (t/info nt)) "." (e/o m :name)))
+                  (if (= :R (first rn)) (second rn) (iface-content rn rty)))])
+        (let [{:keys [recv]} (slot-layout (sig-of sig) rty)]
+          [:R (op "MethodValue" cell (long (int (first (name (first recv))))) (long (second recv))
+                  (desc rty) (desc sig) (as-kind rn (first recv)))])))))
+
+(defn- iface-method-value-node
+  "x.M of an interface (a method value): the content's method bound to it (§4.6)."
+  [n]
+  (let [m (:method n)
+        IT (:iface n)
+        gofn (cond
+               (compiled-iface? IT) (op "MemberValue" (:pkg (t/info IT)) (str (:name (t/info IT)) "." (:name m)))
+               :else nil)]
+    [:R (op "IfaceMethodValue" (iface-recv-node n) (method-key (:name m) (:pkg m)) (:name m) gofn)]))
+
+(declare build-code)
+
+(defn- local-obj [nm ty] (e/obj {:kind :var :name nm :type ty :local? true}))
+
+(defn- local-ref [x] {:op :local :obj x :type (e/o x :type) :mode :variable})
+
+(defn- selection
+  "The checker's selection node of lookup result r ({:kind :method|:iface-method ...}) on node x
+  (code_call.ae's select-expr)."
+  [x r]
+  (case (:kind r)
+    :method (let [m (:obj r) ptr (e/o m :ptr-recv)
+                  adj (cond
+                        (and ptr (not (:indirect r))) :addr
+                        (and (not ptr) (:indirect r) (empty? (:via r)) (t/pointer? (:type x))) :deref
+                        :else nil)]
+              {:op :method :method m :recv x :recv-adjust adj :path (:index r) :via (:via r)
+               :recv-type (:recv-type r)
+               :type (:type (t/*subst-method* (:recv-type r) (t/method-data m))) :mode :value})
+    :iface-method {:op :iface-method :method (:obj r) :iface (:iface r) :recv x :path (:index r)
+                   :type (:type (:obj r)) :mode :value}))
+
+(defn- thunk-body
+  "The body of a thunk calling selection sel with parameters params (of signature sig)."
+  [sel params sig]
+  (let [[_ _ rs v] sig
+        args (vec (map-indexed (fn [i x] (cond-> (local-ref x) (and v (= i (dec (count params)))) (assoc :spread true))) params))
+        call {:op :call :kind (if (= :method (:op sel)) :method :iface) :callee sel :args args :mode :value
+              :type (if (= 1 (count rs)) (first rs) (into [:tuple] rs))}]
+    {:op :block
+     :stmts [(cond
+               (empty? rs) {:op :expr :x call}
+               (= 1 (count rs)) {:op :return :values [call]}
+               :else {:op :return :values (vec (map-indexed (fn [i t] {:op :result :index i :call call :mode :value :type t}) rs))})]}))
+
+(defn- build-method-thunk
+  "The code of the method set entry of type D for lookup result r (signature sig): a method of
+  receiver D (laid last) calling the method through the embedded fields and pointers of its
+  path (§5.3)."
+  [D r sig nm]
+  (let [rcv (local-obj "r" D)
+        params (vec (map-indexed (fn [i p] (local-obj (str "p" i) p)) (nth sig 1)))
+        sel (selection (local-ref rcv) r)
+        ;; a value method through a nil pointer: gc's panicwrap
+        sel (if (= :deref (:recv-adjust sel))
+              (let [nt (e/o (:obj r) :recv-named) i (t/info nt)]
+                (assoc sel :panicwrap (str "value method " (:pkg-name i) "." (:name i) "." (e/o (:obj r) :name)
+                                           " called using nil *" (:name i) " pointer")))
+              sel)]
+    (let [code (build-code {:op :func :recv rcv :recv-type D :params params :results (mapv (fn [t] {:type t}) (nth sig 2))
+                            :sig sig :body (thunk-body sel params sig)}
+                           nm [])]
+      ;; a wrapper's frames, which traces skip (GOI-SPEC.md, "Since v1: frames")
+      (when @code-frames?
+        (op "CodeWrapper" code))
+      code)))
+
+(defn- method-expr-node
+  "T.M (a method expression): a function of the receiver first, a thunk (§4.6)."
+  [n]
+  (let [T (:recv-type n)
+        m (:method n)
+        md0 (t/method-data m)
+        r (t/lookup-impl T false (:name md0) (or (:pkg md0) (:path *ctx*)))
+        md (if (= :method (:kind r)) (t/*subst-method* (:recv-type r) md0) md0)
+        ;; a generic method's (go1.27): its own type arguments
+        md (if (seq (:targs n)) (update md :type isubst (zipmap (:tparams md) (:targs n))) md)
+        sig (:type n)
+        rcv (local-obj "r" T)
+        msig (:type md)
+        params (vec (map-indexed (fn [i p] (local-obj (str "p" i) p)) (nth msig 1)))
+        sel (cond-> (selection (local-ref rcv) r) (seq (:targs n)) (assoc :targs (:targs n) :type msig))
+        nm (str (tstr T) "." (:name md) "-fm")
+        cell (op "FuncCell" nm (:name *ctx*) nil)
+        code (build-code {:op :func :params (into [rcv] params) :results (mapv (fn [t] {:type t}) (nth sig 2))
+                          :sig sig :body (thunk-body sel params msig)}
+                         nm [])]
+    (op "SetCode" cell code nil)
+    [:R (op "FuncValue" cell)]))
+
+(defn- method-candidates
+  "[name pkg] of the methods that may be in type ty's method set: its named types' declared
+  methods, its embedded fields' and embedded interfaces', in order."
+  [ty]
+  (let [out (java.util.LinkedHashSet.)
+        seen (IdentityHashMap.)]
+    (letfn [(walk [t]
+              (let [[b _] (t/deref-type t)]
+                (when-not (and (t/named? b) (.containsKey seen (nth b 1)))
+                  (when (t/named? b)
+                    (.put seen (nth b 1) true)
+                    (doseq [m (t/methods-of b)] (.add out [(e/o m :name) (e/o m :pkg)])))
+                  (let [u (t/under b)]
+                    (cond
+                      (and (vector? u) (= :struct (nth u 0)))
+                      (doseq [f (nth u 1) :when (:embedded f)] (walk (:type f)))
+                      (and (vector? u) (= :interface (nth u 0)) (not (identical? t ty)))
+                      (doseq [m (nth u 1)] (.add out [(:name m) (:pkg m)])))))))]
+      (walk ty))
+    (vec out)))
+
+(defn- may-have-methods?
+  "Whether type ty (concrete) may have an interpreted method set: an interpreted named type, a
+  pointer to one, a struct with embedded fields."
+  [ty]
+  (let [[b _] (t/deref-type ty)]
+    (if (t/named? b)
+      (interpreted-named? b)
+      (let [u (t/under b)] (and (vector? u) (= :struct (nth u 0)) (some :embedded (nth u 1)))))))
+
+;; NH18 (c), doc/go/NET-HTTP-SURVEY.md: the keys of the method sets given to each descriptor. Every
+;; build context gives the types it describes their sets again; a set that lacks a key given before is a
+;; bug (NH11's: a context that found no method's cell gave the set empty over the right one) and ends the
+;; build loudly. Descriptors are interned, one per type and generation (held for the process, as the registry holds them), so a redefinition is a new one.
+(defonce ^:private methods-given (java.util.IdentityHashMap.))
+
+(defn- check-methods-kept!
+  "Fails when the keys of the set about to be given to descriptor d of type ty lack one it already has."
+  [ty d keys]
+  (let [ks (set keys)]
+    (locking methods-given
+      (let [old (.get ^java.util.IdentityHashMap methods-given d)]
+        (when-let [lost (seq (remove ks old))]
+          (throw (ex-info (str "goi: internal error: the method set of type " (tstr ty) " would shrink from "
+                               (count old) " to " (count ks) " methods (lost " (str/join ", " (sort lost))
+                               "): a build context found no cell for methods another one gave (NH18)")
+                          {:goi/internal true :type (tstr ty)})))
+        (.put ^java.util.IdentityHashMap methods-given d (into (set old) ks))
+        nil))))
+
+(defn ensure-methods!
+  "Gives the descriptor d of concrete type ty its method set (once per build context, §5.3):
+  each method of ty's method set the method itself (its receiver is ty) or a thunk."
+  [ty d]
+  (let [^IdentityHashMap done (:methods-done *ctx*)]
+    (when (and (not (iface? ty)) (not (.containsKey done d)) (may-have-methods? ty))
+      (.put done d true)
+      (let [entries (for [[nm pkg] (method-candidates ty)
+                          :let [r (t/lookup-impl ty false nm pkg)]
+                          :when (and r (#{:method :iface-method} (:kind r)) (not (:ptr-recv r)) (not (:ambiguous r))
+                                     ;; the table holds compiled types' exported methods only
+                                     (or (t/exported? nm) (not (compiled? pkg)))
+                                     ;; a generic method is in no method set (go1.27)
+                                     (not (and (= :method (:kind r)) (seq (e/o (:obj r) :tparams)))))]
+                      (let [m (:obj r)
+                            key (method-key nm pkg)
+                            sig (if (= :method (:kind r)) (:type (t/*subst-method* (:recv-type r) (t/method-data m))) (:type m))
+                            ;; a method goi has no cell for (a compiled package's unexported type's,
+                            ;; GC30): left out, as an entry the digest cannot describe
+                            [mcell rty] (when (and (= :method (:kind r)) (or (generic-method? m) (not (compiled? (e/o m :pkg)))))
+                                          (try (method-target m (:recv-type r) nil)
+                                               (catch arbace.lang.ExceptionInfo ex
+                                                 (if (some-> (ex-message ex) (str/starts-with? "goi: no method ")) [::none nil] (throw ex)))))
+                            direct (and (= :method (:kind r)) (= 1 (count (:index r)))
+                                        (or (generic-method? m) (not (compiled? (e/o m :pkg))))
+                                        (= ty rty))]
+                        (cond
+                          (= ::none mcell) nil
+                          direct
+                          (let [{:keys [recv]} (slot-layout sig ty)]
+                            [key mcell recv d sig])
+                          :else
+                          (let [ctx *ctx*
+                                tnm (str (tstr ty) "." nm)
+                                cell (op "FuncCell" tnm (:name *ctx*) nil)
+                                {:keys [recv]} (slot-layout sig ty)]
+                            (if-let [code (when (:eager *ctx*)
+                                            (try (build-method-thunk ty r sig tnm)
+                                                 ;; unsupported (a compiled method the table leaves out,
+                                                 ;; S39): built when first called, as at the REPL
+                                                 (catch Exception ex (when-not (or (:goi/unsupported (ex-data ex))
+                                                                                   (some-> (ex-message ex) (str/includes? "not supported by goi yet")))
+                                                                       (throw ex)))))]
+                              (op "SetCode" cell code nil)
+                              (op "SetCode" cell nil (lazily (fn [] (with-ctx ctx #(build-method-thunk ty r sig tnm))))))
+                            [key cell recv d sig]))))
+            ;; an entry whose signature names a type the digest does not hold is left out
+            es (vec (keep (fn [e] (try (when e (desc (nth e 4)) e)
+                                        (catch Exception ex (when-not (:goi/unsupported (ex-data ex)) (throw ex)))))
+                          entries))]
+        (check-methods-kept! ty d (map first es))
+        (op "TSetMethods" d (oa (map first es)) (oa (map second es))
+            (oa (map #(long (int (first (name (first (nth % 2)))))) es))
+            (oa (map #(long (second (nth % 2))) es))
+            (oa (map #(nth % 3) es))
+            (oa (map #(desc (nth % 4)) es)))))))
+
+(defn- method-count
+  "The number of methods in concrete type ty's method set that `ensure-methods!` may give (its
+  RT's method table's room, GR9a)."
+  [ty]
+  (if-not (may-have-methods? ty)
+    0
+    (count (for [[nm pkg] (method-candidates ty)
+                 :let [r (t/lookup-impl ty false nm pkg)]
+                 :when (and r (#{:method :iface-method} (:kind r)) (not (:ptr-recv r)) (not (:ambiguous r))
+                            (or (t/exported? nm) (not (compiled? pkg)))
+                            (not (and (= :method (:kind r)) (seq (e/o (:obj r) :tparams)))))]
+             nm))))
+
+(defn- set-named-methods!
+  "Gives interpreted named type ty (descriptor nd) and its pointer type their method sets, and so
+  their RTs their method tables (GR9a: before any value of the type exists)."
+  [nd ty]
+  (ensure-methods! ty nd)
+  (let [pt [:pointer ty]]
+    (ensure-methods! pt (desc pt))))
+
+;;; Type assertions and switches (§5.3)
+
+(declare rt-name)
+
+(defn- iface-name
+  "The name gc's runtime gives static interface type ty in a failed assertion's message."
+  [ty]
+  (cond
+    (t/empty-interface? ty) (if (t/named? ty) (let [i (t/info ty)] (if (:pkg i) (str (:pkg-name i) "." (:name i)) (:name i))) "interface {}")
+    (t/named? ty) (let [i (t/info ty)] (if (:pkg i) (str (:pkg-name i) "." (:name i)) (:name i)))
+    :else (rt-name ty)))
+
+(defn- assert-desc [T]
+  (let [d (desc T)]
+    (when-not (iface? T) (ensure-methods! T d))
+    d))
+
+(defn- assert-kn
+  "[k node] of content node xr asserted to type T (the static interface type st)."
+  [xr T st]
+  (let [d (assert-desc T)
+        iname (iface-name st)]
+    (case (kind T)
+      :I [:I (op "AssertI" xr d iname)]
+      :F [:F (op "AssertF" xr d iname)]
+      :S [:S (op "AssertS" xr d iname)]
+      :R [:R (op "AssertR" xr d iname)])))
+
+;;; //go:uintptrescapes (GOI-SPEC.md, "As built: liveness")
+;;;
+;;; An argument uintptr(p) of a call of a function with the pragma keeps the pointer p alive until the call
+;;; returns (gc's escape analysis makes it escape). The pointer is held in a slot of the caller's frame (a
+;;; deferred or go call's: also in its own frame) for the call, cleared when it returns.
+
+(defn- ptr-conv?
+  "Whether argument node a is a conversion of an unsafe.Pointer to a uintptr."
+  [a]
+  (and (= :conv (:op a)) (not= :constant (:mode a)) (:x a) (not (:kept a))
+       (= :uintptr (basic-of (:to a))) (= :unsafe-pointer (basic-of (:type (:x a))))))
+
+(defn- call-escapes?
+  "Whether call n is of a function or method with the pragma //go:uintptrescapes."
+  [n]
+  (let [callee (:callee n)
+        o (case (:kind n)
+            :static (:obj callee)
+            :closure (when (= :func (:op callee)) (:obj callee))
+            :method (:method callee)
+            nil)]
+    (boolean (and o (e/obj? o) (e/o o :uintptrescapes)))))
+
+(defn- kept-arg
+  "Argument node a (a pointer's conversion) with the pointer taken from caller slot s."
+  [a s]
+  (assoc a :kept true :x {:op ::node :k :R :node (local-node :R s) :type (:type (:x a)) :mode :value}))
+
+(declare call-node* slots-clear)
+
+(defn- keep-call
+  "Call n of a function with //go:uintptrescapes: its pointer conversions' operands are held in slots
+  during the call; [k node] or {:t :temps} as call-node*."
+  [n mode]
+  (let [args (vec (:args n))
+        idx (vec (keep-indexed (fn [i a] (when (ptr-conv? a) i)) args))]
+    (if (empty? idx)
+      (call-node* n mode)
+      (let [slots (mapv (fn [_] (temp! :R)) idx)
+            sets (mapv (fn [i s] (set-slot :R s (exk (:x (nth args i)) :R))) idx slots)
+            args2 (reduce (fn [as [i s]] (assoc as i (kept-arg (nth args i) s))) args (map vector idx slots))
+            r (call-node* (assoc n :args args2) mode)
+            clear (slots-clear slots [] [])
+            pre (op "StmtT" (op "Seq" (oa sets) (oa [])))]
+        (if (map? r)
+          ;; a new map: assoc over a func-valued key compares the old and new funcs, which Go cannot
+          {:t (op "ThenT" pre (op "ThenT" (:t r) (op "StmtT" clear))) :temps (:temps r)}
+          (let [[k nd] r
+                tmp (temp! k)
+                seqn (op "Seq" (oa [(set-slot k tmp nd) clear]) (oa []))]
+            [k (op (case k :I "ThenI" :F "ThenF" :S "ThenS" :R "ThenR") (op "ThenT" pre (op "StmtT" seqn)) (local-node k tmp))]))))))
+
+(defn call-node
+  "[kind node] of a call of one result (mode :multi, or no result: {:t T :temps})."
+  ([n] (call-node n nil))
+  ([n mode] (if (call-escapes? n) (keep-call n mode) (call-node* n mode))))
+
+(defn- call-node*
+  [n mode]
+  (do
+   (let [callee (:callee n) args (:args n)]
+     (case (:kind n)
+       :builtin (builtin n mode)
+       :static (let [f (:obj callee)]
+                 (cond
+                   ;; a generic function's instance (§9.2; a compiled package's from its digest: §9.3)
+                   (seq (:targs callee)) (static-call (instance-cell f (:targs callee)) (sig-of (:type callee)) args mode)
+                   (compiled? (e/o f :pkg)) (compiled-call (e/o f :pkg) (e/o f :name) (sig-of (:type callee)) args nil mode)
+                   :else (static-call ((:func-cell *ctx*) f) (sig-of (:type callee)) args mode)))
+       :closure (cond
+                  (and (= :func (:op callee)) (seq (:targs callee)))
+                  (static-call (instance-cell (:obj callee) (:targs callee)) (sig-of (:type callee)) args mode)
+                  (and (= :func (:op callee)) (compiled? (e/o (:obj callee) :pkg)))
+                  (compiled-call (e/o (:obj callee) :pkg) (e/o (:obj callee) :name) (sig-of (:type callee)) args nil mode)
+                  :else (value-call callee (sig-of (:type callee)) args mode))
+       :method (method-call callee args mode)
+       :iface (iface-call callee args mode)
+       (unsupported! (str "the call kind " (:kind n)) "GR3")))))
+
+(defn- call-stmt
+  "The statement of call n as an expression statement."
+  [n]
+  (if (= :builtin (:kind n))
+    (builtin n :stmt)
+    (let [r (call-node n :stmt)]
+      (if (map? r)
+        (op "ExprT" (:t r))
+        (expr-stmt-of r)))))
+
+;;; Builtins
+
+(defn- elem-type [ty] (let [u (t/under ty)] (case (nth u 0) (:slice :pointer) (nth u 1) (:array :chan :map) (nth u 2))))
+
+(defn builtin
+  "A builtin's call: [k node], {:t ...} for mode :multi, a statement for mode :stmt."
+  [n mode]
+  (let [nm (:builtin n) args (:args n) ty (:type n)
+        stmt? (= mode :stmt)
+        value (fn [kn] (if stmt? (expr-stmt-of kn) kn))]
+    (case nm
+      "len" (let [x (first args) u (t/under (:type x))]
+              (value
+                (cond
+                  (t/string-type? (:type x)) [:I (op "LenS" (exk x :S))]
+                  (and (vector? u) (= :slice (nth u 0))) [:I (op "LenSlice" (exk x :R))]
+                  (and (vector? u) (= :map (nth u 0))) [:I (op "LenMap" (exk x :R))]
+                  (and (vector? u) (= :chan (nth u 0))) [:I (op "LenChan" (exk x :R))]
+                  ;; an array's (a pointer to one's) length, its operand evaluated for its calls
+                  (and (vector? u) (= :pointer (nth u 0)) (let [b (t/under (nth u 1))] (and (vector? b) (= :array (nth b 0)))))
+                  [:I (op "ThenI" (op "StmtT" (expr-stmt-of (ex x))) (op "ConstI" (long (nth (t/under (nth u 1)) 1))))]
+                  (and (vector? u) (= :array (nth u 0)))
+                  [:I (op "ThenI" (op "StmtT" (expr-stmt-of (ex x))) (op "ConstI" (long (nth u 1))))]
+                  :else (unsupported! (str "len of " (tstr (:type x))) "GR4"))))
+      "cap" (let [x (first args) u (t/under (:type x))]
+              (value
+                (cond
+                  (and (vector? u) (= :slice (nth u 0))) [:I (op "CapSlice" (exk x :R))]
+                  (and (vector? u) (= :chan (nth u 0))) [:I (op "CapChan" (exk x :R))]
+                  ;; an array's (a pointer to one's) capacity, its operand evaluated for its calls
+                  (and (vector? u) (= :pointer (nth u 0)) (let [b (t/under (nth u 1))] (and (vector? b) (= :array (nth b 0)))))
+                  [:I (op "ThenI" (op "StmtT" (expr-stmt-of (ex x))) (op "ConstI" (long (nth (t/under (nth u 1)) 1))))]
+                  (and (vector? u) (= :array (nth u 0)))
+                  [:I (op "ThenI" (op "StmtT" (expr-stmt-of (ex x))) (op "ConstI" (long (nth u 1))))]
+                  :else (unsupported! (str "cap of " (tstr (:type x))) "GR4"))))
+      "append" (let [[s & more] args
+                     st (:type n)
+                     el (nth (t/under st) 1)]
+                 (value
+                   (cond
+                     (and (= 1 (count more)) (:spread (first more)) (t/string-type? (:type (first more))))
+                     [:R (op "AppendString" (desc st) (exk s :R) (exk (first more) :S))]
+                     (and (= 1 (count more)) (:spread (first more)))
+                     [:R (op "AppendSpread" (desc st) (exk s :R) (exk (first more) :R))]
+                     :else [:R (op "Append" (desc st) (exk s :R) (oa (map #(elem-node % el) more)))])))
+      "copy" (let [[d s] args]
+               (value [:I (if (t/string-type? (:type s))
+                            (op "CopyString" (exk d :R) (exk s :S))
+                            (op "Copy" (exk d :R) (exk s :R)))]))
+      "delete" (let [[m k] args mt (:type m)]
+                 (expr-or-stmt mode (op "Delete" (exk m :R) (elem-node k (nth (t/under mt) 1)) (desc mt))))
+      "clear" (let [x (first args) u (t/under (:type x))]
+                (expr-or-stmt mode (if (= :map (nth u 0)) (op "ClearMap" (exk x :R)) (op "ClearSlice" (exk x :R)))))
+      "make" (let [[tn & sizes] args T (:type tn) u (t/under T)]
+               (value
+                 (case (nth u 0)
+                   :slice [:R (op "MakeSlice" (desc T) (exk (first sizes) :I) (when (second sizes) (exk (second sizes) :I)))]
+                   :map [:R (op "MakeMap" (desc T) (when (first sizes) (exk (first sizes) :I)))]
+                   :chan [:R (op "MakeChan" (desc T) (when (first sizes) (exk (first sizes) :I)))])))
+      "new" (if (:new-value n)
+              ;; new(v) (go1.26): a new variable holding v
+              (let [vt (:type (first args)) d (desc vt)]
+                (value [:R (op "AddrOf" (op "LitP" d (oa [0]) (oa [(elem-node (first args) vt)]) (oa [d])) d)]))
+              (value [:R (op "NewR" (desc (:type (first args))))]))
+      "panic" (let [s (op "Panic" (exk (first args) :R))]
+                (if stmt? s [:T (op "StmtT" s)]))
+      ("print" "println") (let [s (op "Print" (oa (for [a args] (op "PrintArg" (as-kind (ex a) (kind (:type a))) (desc (:type a)))))
+                                    (= nm "println"))]
+                            (if stmt? s [:T (op "StmtT" s)]))
+      "recover" (value [:R (op (if (:deferred n) "DeferredRecover" "Recover"))])
+      "complex" (let [[re im] args]
+                  (value [:R (op "ComplexR" (exk re :F) (exk im :F) (desc ty))]))
+      "real" (value [:F (op "RealF" (exk (first args) :R))])
+      "imag" (value [:F (op "ImagF" (exk (first args) :R))])
+      ("min" "max") (let [k (kind ty) mx (= nm "max")]
+                      (value
+                        (case k
+                          :I [:I (op "MinMaxI" (oa (map #(exk % :I) args)) mx (boolean (unsigned? ty)))]
+                          :F [:F (op "MinMaxF" (oa (map #(exk % :F) args)) mx (= :float32 (basic-of ty)))]
+                          :S [:S (op "MinMaxS" (oa (map #(exk % :S) args)) mx)])))
+      "close" (let [x (first args)] (expr-or-stmt mode (op "Close" (exk x :R) (desc (:type x)))))
+      ;; package unsafe's (§5.4)
+      "Add" (value [:R (op "UnsafeAdd" (exk (first args) :R) (exk (second args) :I))])
+      "Slice" (value [:R (op "UnsafeSlice" (exk (first args) :R) (exk (second args) :I) (desc ty))])
+      "SliceData" (value [:R (op "UnsafeSliceData" (exk (first args) :R) (desc ty))])
+      "String" (value [:S (op "UnsafeString" (exk (first args) :R) (exk (second args) :I))])
+      "StringData" (value [:R (op "UnsafeStringData" (exk (first args) :S))])
+      (unsupported! (str "the builtin " (when (:unsafe (:callee n)) "unsafe.") nm) "GR3"))))
+
+(defn- expr-or-stmt [mode s] (if (= mode :stmt) s [:T (op "StmtT" s)]))
+
+;;; Assignment targets
+
+(defn- slot-of-place
+  "[k slot] when place p is a local held in a slot, else nil."
+  [p]
+  (when (#{:place-local :local} (:op p))
+    (let [l (loc (:obj p))]
+      (when (= :slot (nth l 0)) [(nth l 1) (nth l 2)]))))
+
+(defn assign-to
+  "The statement assigning [k node] (of the place's type) to place p (:blank: evaluated, dropped)."
+  [p kn]
+  (cond
+    (= :blank p) (expr-stmt-of kn)
+    (= ::map-temp (:op p)) (op "MapSet" (:m p) (:k p) (as-kind kn (kind (:vtype p))) (desc (:mt p)))
+    (= ::p-temp (:op p)) (store-p (op "CellP" (long (:c p))) kn (:type p))
+    (slot-of-place p) (let [[k s] (slot-of-place p)] (set-slot k s (as-kind kn k)))
+    (= :place-map (:op p)) (let [m (:x p) mt (:type m) [_ K V] (t/under mt)]
+                             (op "MapSet" (exk m :R) (elem-node (:key p) K) (as-kind kn (kind V)) (desc mt)))
+    :else (store-p (place p) kn (:type p))))
+
+(defn- temps-of
+  "Statements evaluating nodes kns into new temporaries, and the temporaries' nodes."
+  [kns]
+  (let [ts (mapv (fn [[k _]] (let [k (if (= k :B) :I k)] [k (temp! k)])) kns)]
+    [(mapv (fn [[k n] [tk s]] (set-slot tk s (as-kind [k n] tk))) kns ts)
+     (mapv (fn [[k s]] [k (local-node k s)]) ts)]))
+
+(defn rhs-nodes
+  "The [k node]s of the right-hand values of an assignment or declaration (comma-ok forms as
+  two), for targets of types tys (a nil's type)."
+  [nodes tys]
+  (cond
+    ;; comma-ok values converted to the targets' interface types
+    (and (= 2 (count nodes)) (some #(= :convert-iface (:op %)) nodes)
+         (let [[a b] (map #(if (= :convert-iface (:op %)) (:x %) %) nodes)]
+           (and (:comma-ok a) (= :ok (:op b)))))
+    (let [un (mapv #(if (= :convert-iface (:op %)) (:x %) %) nodes)
+          kns (rhs-nodes un [nil nil])]
+      (mapv (fn [n u kn] (if (= :convert-iface (:op n)) [:R (iface-content kn (if (= :ok (:op u)) :bool (:type u)))] kn))
+            nodes un kns))
+    :else
+  (if (and (= 2 (count nodes)) (:comma-ok (first nodes)) (= :ok (:op (second nodes))))
+    (let [v (first nodes)]
+      (case (:op v)
+        :map-index (let [m (:x v) mt (:type m) [_ K V] (t/under mt)
+                         vs (temp! (kind V)) oks (temp! :I)
+                         t (op "MapGet2" (exk m :R) (elem-node (:key v) K) (desc mt) (long vs) (long oks))]
+                     [[(kind V) (op (str "Then" (name (kind V))) t (local-node (kind V) vs))]
+                      [:I (local-node :I oks)]])
+        :assert (let [x (:x v) T (:to v) d (assert-desc T) k (kind T)
+                      vs (temp! k) oks (temp! :I)
+                      t (op "Assert2" (exk x :R) d (long (int (first (name k)))) (long vs) (long oks))]
+                  [[k (op (str "Then" (name k)) t (local-node k vs))]
+                   [:I (local-node :I oks)]])
+        :recv (let [ch (:x v) ct (:type ch) et (elem-type ct) k (kind et)
+                    vs (temp! k) oks (temp! :I)
+                    t (op "Recv2" (exk ch :R) (desc ct) (long (int (first (name k)))) (long vs) (long oks))]
+                [[k (op (str "Then" (name k)) t (local-node k vs))]
+                 [:I (local-node :I oks)]])
+        ::selrecv [[(:k v) (local-node (:k v) (:vs v))] [:I (local-node :I (:oks v))]]))
+    (mapv (fn [n ty] (ex n ty)) nodes (concat tys (repeat nil))))))
+
+(defn- prepare-place
+  "[statements place]: the operands of place p evaluated into temporaries now (an assignment's
+  first phase, §4.5: Go evaluates the places' index and pointer operands, then the values)."
+  [p]
+  (cond
+    (or (= :blank p) (slot-of-place p)) [[] p]
+    (and (#{:place-local :local} (:op p)) (= :cell (nth (loc (:obj p)) 0))) [[] p]
+    (= :place-map (:op p))
+    (let [m (:x p) mt (:type m) [_ K V] (t/under mt)
+          tm (temp! :R) kk (kind K) tk (temp! kk)]
+      [[(set-slot :R tm (exk m :R)) (set-slot kk tk (as-kind (ex (:key p) K) kk))]
+       {:op ::map-temp :m (local-node :R tm) :k (local-node kk tk) :mt mt :vtype V}])
+    :else
+    ;; the place's pointer and index operands frozen into temporaries; its address, with Go's
+    ;; nil and bounds checks, is made when it is assigned
+    (let [pre (volatile! [])
+          freeze (fn [x]
+                   (if (or (nil? x) (const-of x))
+                     x
+                     (let [kn (ex x) k (if (= :B (first kn)) :I (first kn)) s (temp! k)]
+                       (vswap! pre conj (set-slot k s (as-kind kn k)))
+                       {:op ::node :k k :node (local-node k s) :type (:type x) :mode :value})))
+          u (when (:x p) (t/under (:type (:x p))))
+          ;; a selection's chain down to the pointer it indirects (x.f.g's x when x.f is not one)
+          chain (fn chain [x]
+                  (if (#{:field :place-field} (:op x))
+                    (if (first (:derefs x)) (assoc x :x (freeze (:x x))) (assoc x :x (chain (:x x))))
+                    x))
+          p2 (case (:op p)
+               :place-deref (assoc p :x (freeze (:x p)))
+               :place-index (if (and (vector? u) (#{:slice :pointer} (nth u 0)))
+                              (assoc p :x (freeze (:x p)) :index (freeze (:index p)))
+                              (assoc p :x (chain (:x p)) :index (freeze (:index p))))
+               :place-field (chain p)
+               p)]
+      [@pre p2])))
+
+(defn assign-stmt [n]
+  (let [ps (:lhs n)]
+    (if (= 1 (count ps))
+      (assign-to (first ps) (first (rhs-nodes (:rhs n) [(when (map? (first ps)) (:type (first ps)))])))
+      (let [prepared (mapv prepare-place ps)
+            vals (rhs-nodes (:rhs n) (map #(when (map? %) (:type %)) ps))
+            [evals ts] (temps-of vals)]
+        (op "Assign" (oa (concat (mapcat first prepared) evals)) (oa (map assign-to (map second prepared) ts)))))))
+
+(defn op-assign-stmt [n]
+  (let [p (:place n) op* (:go/op n) ty (:type p) v (:value n)]
+    (cond
+      (slot-of-place p)
+      (let [[k s] (slot-of-place p)
+            cur {:op ::node :k k :node (local-node k s) :type ty :mode :value}
+            r (if (#{"<<" ">>"} op*)
+                [:I (shift-node op* ty (assoc cur :op :local :obj (:obj p)) v)]
+                (binop-nodes op* ty [k (local-node k s)] (ex v ty) (:type v)))]
+        (set-slot k s (as-kind (if (vector? r) r [:I r]) k)))
+      (= :place-map (:op p))
+      (let [m (:x p) mt (:type m) [_ K V] (t/under mt)
+            mk (temp! :R) kk (kind K) ks (temp! kk)
+            mn (local-node :R mk) kn (local-node kk ks)
+            cur [(kind V) (op (str "MapGet" (name (kind V))) mn kn (desc mt))]
+            r (if (#{"<<" ">>"} op*)
+                (op (str (if (= op* "<<") "Shl" "Shr") (if (unsigned? (:type v)) "U" "") (int-sfx (basic-of ty))) (as-kind cur :I) (exk v :I))
+                (binop-nodes op* ty cur (ex v ty) (:type v)))]
+        (op "Seq" (oa [(set-slot :R mk (exk m :R)) (set-slot kk ks (as-kind (ex (:key p) K) kk))
+                       (op "MapSet" mn kn (as-kind (if (vector? r) r [:I r]) (kind V)) (desc mt))])
+            (oa [])))
+      :else
+      (let [c (temp! :C)
+            pn (op "CellP" (long c))
+            cur (load-p pn ty)
+            r (if (#{"<<" ">>"} op*)
+                [:I (op (str (if (= op* "<<") "Shl" "Shr") (if (unsigned? (:type v)) "U" "") (int-sfx (basic-of ty))) (as-kind cur :I) (exk v :I))]
+                (binop-nodes op* ty cur (ex v ty) (:type v)))]
+        (op "Seq" (oa [(op "SetC" (long c) (place p)) (store-p pn (if (vector? r) r [:I r]) ty)]) (oa []))))))
+
+(defn- one-of [ty]
+  (case (kind ty)
+    :I 1
+    :F 1
+    :R [:c 1 0]))
+
+(defn incdec-stmt [n]
+  (let [p (:place n) ty (:type p)]
+    (op-assign-stmt {:place p :go/op (if (:inc n) "+" "-") :line (:line n)
+                     :value {:op :const :mode :constant :type ty :val (one-of ty)}})))
+
+;;; Declarations
+
+(defn- zero-init [x]
+  (let [l (new-loc! x) ty (e/o x :type)]
+    (case (nth l 0)
+      :cell (op "NewCell" (long (nth l 1)) (desc ty))
+      :slot (let [[_ k s] l]
+              (set-slot k s (case k
+                              :I (op "ConstI" 0)
+                              :F (op "ConstF" 0.0)
+                              :S (op "ConstS" "")
+                              :R (op "ZeroR" (desc ty))))))))
+
+(defn- init-var
+  "The statement giving new variable x its initial value [k node]."
+  [x kn]
+  (let [ty (e/o x :type)
+        l (new-loc! x)]
+    (case (nth l 0)
+      :cell (op "NewCellInit" (long (nth l 1)) (desc ty) (as-kind kn (kind ty)))
+      :slot (set-slot (nth l 1) (nth l 2) (as-kind kn (nth l 1))))))
+
+(defn decl-stmt
+  "A declaration {:op :decl :objs :init}: new variables (a reused one of := assigned)."
+  [d]
+  (if (:const d)
+    (op "Nop")
+    (let [objs (:objs d) inits (:init d)]
+      (if (empty? inits)
+        (op "Seq" (oa (map zero-init objs)) (oa []))
+        (let [vals (rhs-nodes inits (map #(e/o % :type) objs))
+              target (fn [x kn]
+                       (cond
+                         (= "_" (e/o x :name)) (expr-stmt-of kn)
+                         (.containsKey ^IdentityHashMap (:locs *fn*) x)
+                         (assign-to {:op :place-local :obj x :type (e/o x :type)} kn)
+                         :else (init-var x kn)))]
+          (if (= 1 (count objs))
+            (target (first objs) (first vals))
+            (let [[evals ts] (temps-of vals)]
+              (op "Seq" (oa (concat evals (map target objs ts))) (oa [])))))))))
+
+;;; Liveness (GOI-SPEC.md, "As built: liveness")
+;;;
+;;; gc's collector sees a function's variables only up to their last use; goi's frame slots live
+;;; to the call's end. A plan made before a function's body is built (plan-fn) names, per
+;;; statement, the variables whose last use it is: the statement's node is followed by a
+;;; ClearSlots of their slots, and an argument that holds their only references in a simple
+;;; statement clears them as it is evaluated (Kill: the value moves into the callee's frame).
+;;; Cells (the variables in Go memory) are cleared in their C slot: the closures and pointers
+;;; that hold them keep them. A function with a goto is not planned.
+
+(def ^:private live-off? (delay (= "0" (System/getenv "GOI_LIVENESS"))))
+
+(def ^:private clear-op?
+  "Whether goi's back end has ClearSlots, KillR and KillS (an older executable has not: the slots are
+  then set by SetR and SetS, and no argument moves)."
+  (delay (try (op "ClearSlots" (oa []) (oa []) (oa [])) true (catch Throwable _ false))))
+
+(def ^:private ref-skip
+  #{:form :type :obj :method :field :val :to :recv-type :iface :sig :tag-type :refs :params :results :var :objs :goi/label :goi/orig})
+
+(defn- walk-objs
+  "Calls (f obj) for each object that tree x names: a node's :obj, a declaration's :objs, a clause's :var."
+  [f x]
+  (cond
+    (map? x) (do (when-let [o (:obj x)] (f o))
+                 (doseq [o (:objs x)] (when o (f o)))
+                 (when-let [o (:var x)] (f o))
+                 (doseq [[k v] x :when (not (contains? ref-skip k))] (walk-objs f v)))
+    (sequential? x) (doseq [y x] (walk-objs f y))
+    :else nil))
+
+(defn- refs-of
+  "The references in tree x to the candidates cands: an IdentityHashMap object -> count."
+  ^IdentityHashMap [^IdentityHashMap cands x]
+  (let [m (IdentityHashMap.)]
+    (walk-objs (fn [o] (when (.containsKey cands o) (.put m o (inc (long (or (.get m o) 0)))))) x)
+    m))
+
+(defn- id-set ^IdentityHashMap [xs]
+  (let [m (IdentityHashMap.)] (doseq [x xs] (when x (.put m x true))) m))
+
+(defn- has-goto?
+  [body]
+  (letfn [(walk [x]
+            (cond
+              (map? x) (or (= :goto (:op x))
+                           (some (fn [[k v]] (and (not (contains? ref-skip k)) (walk v))) x))
+              (sequential? x) (some walk x)
+              :else false))]
+    (boolean (walk body))))
+
+(defn- candidates
+  "The variables of function tree that liveness may clear: its parameters, receiver and locals held in
+  an R or S slot or a cell, not its named results."
+  [tree]
+  (let [cands (IdentityHashMap.)
+        res (id-set (keep :obj (:results tree)))
+        cand? (fn [o]
+                (and (some? o) (not (.containsKey res o)) (= :var (e/o o :kind)) (e/o o :local?)
+                     (let [ty (e/o o :type)]
+                       (and ty (or (cell-var? o)
+                                   (contains? #{:R :S} (try (kind ty) (catch Throwable _ nil))))))))]
+    (walk-objs (fn [o] (when (cand? o) (.put cands o true))) (:body tree))
+    (doseq [p (:params tree)] (when (and p (cand? p)) (.put cands p true)))
+    (when-let [x (:recv tree)] (when (cand? x) (.put cands x true)))
+    cands))
+
+(def ^:private simple-ops #{:expr :assign :op-assign :incdec :return :send})
+(def ^:private terminal-ops #{:return :break :continue :goto :fallthrough})
+
+(declare plan-list)
+
+(defn- plan-block
+  "The plan of block b, the statement whose last use of di is in it: its let's declared variables and the
+  dead outer ones; a variable only its declarations use is cleared once they ran (:start)."
+  [^IdentityHashMap plan cands b di]
+  (let [decl-objs (when (and (:let b) (not (:let-type b))) (mapcat :objs (:decls b)))
+        dead (id-set (concat di decl-objs))
+        stmts (:stmts b)
+        srefs (refs-of cands stmts)
+        drefs (refs-of cands (:decls b))
+        start (vec (for [x (.keySet dead) :when (and (.containsKey drefs x) (not (.containsKey srefs x)))] x))]
+    (when (seq start) (.put plan b (assoc (or (.get plan b) {}) :start start)))
+    (plan-list plan cands stmts dead)))
+
+(defn- plan-stmt
+  "Plans statement s, the last use of the variables di (a vector): its sub-lists, and its entry."
+  [^IdentityHashMap plan cands s di]
+  (let [dset (id-set di)
+        sub (fn [stmts extra loop?] (plan-list plan cands stmts (id-set (concat (when-not loop? di) extra))))]
+    (case (:op s)
+      :block (plan-block plan cands s di)
+      :if (do (when (:then s) (plan-list plan cands [(:then s)] dset))
+              (when (:else s) (plan-list plan cands [(:else s)] dset)))
+      (:for :range) (sub (:body s) nil true)
+      ;; a clause that ends in fallthrough runs the next clause's body after its own (and that one the next's, while
+      ;; they fall through): a variable those bodies use is not dead in it, it dies after the switch (2026-11-19)
+      :switch (let [cls (vec (:clauses s))
+                    n (count cls)
+                    falls? (fn [cl] (= :fallthrough (:op (last (:body cl)))))]
+                (dotimes [i n]
+                  (let [cl (nth cls i)
+                        later (when (falls? cl)
+                                (loop [j (inc i) acc []]
+                                  (if (< j n)
+                                    (let [c (nth cls j) acc (conj acc (:body c))]
+                                      (if (falls? c) (recur (inc j) acc) acc))
+                                    acc)))
+                        live (when (seq later) (refs-of cands later))]
+                    (plan-list plan cands (:body cl)
+                               (id-set (remove #(and live (.containsKey ^IdentityHashMap live %)) di))))))
+      :type-switch (doseq [cl (:clauses s)] (sub (:body cl) (when (:var cl) [(:var cl)]) false))
+      :select (doseq [cl (:clauses s)]
+                (sub (:body cl) (when (= :decl (:op (:comm cl))) (:objs (:comm cl))) false))
+      :label (when (:stmt s) (plan-list plan cands [(:stmt s)] dset))
+      nil)
+    (when (seq di)
+      (let [simple? (contains? simple-ops (:op s))
+            refs (when simple? (refs-of cands s))
+            e (cond-> {}
+                (not (contains? terminal-ops (:op s))) (assoc :after di)
+                simple? (assoc :moves (let [m (IdentityHashMap.)] (doseq [x di] (.put m x (long (.get refs x)))) m)))]
+        ;; a statement can be keyed twice (a label's statement): the entries merge
+        (.put plan s (merge (.get plan s) e))))))
+
+(defn- plan-list
+  "Plans a statement list: for each variable of dead (an IdentityHashMap) the statement of its last use."
+  [^IdentityHashMap plan cands stmts ^IdentityHashMap dead]
+  (let [stmts (vec stmts)
+        n (count stmts)
+        last-at (IdentityHashMap.)]
+    (when-not (.isEmpty dead)
+      (dotimes [i n]
+        (doseq [x (.keySet (refs-of cands (nth stmts i)))]
+          (when (.containsKey dead x) (.put last-at x i)))))
+    (dotimes [i n]
+      (plan-stmt plan cands (nth stmts i)
+                 (vec (for [x (.keySet last-at) :when (= i (long (.get last-at x)))] x))))))
+
+(declare plan-fn*)
+
+(defn plan-fn
+  "The liveness plan of function tree (an IdentityHashMap statement -> entry), nil when there is none to make:
+  the function has a goto, or liveness is off (GOI_LIVENESS=0), or its tree is not of the shape the plan reads."
+  [tree]
+  (try (plan-fn* tree)
+       (catch Throwable ex
+         (when (System/getenv "GOI_LIVENESS_TRACE") (binding [*out* *err*] (println "liveness: no plan:" (str ex))))
+         nil)))
+
+(defn- plan-fn*
+  [tree]
+  (when-not (or @live-off? (has-goto? (:body tree)))
+    (let [cands (candidates tree)]
+      (when-not (.isEmpty cands)
+        (let [plan (IdentityHashMap.)
+              ps (id-set (concat (:params tree) [(:recv tree)]))
+              ;; parameters the body never mentions are dead from the start
+              body (:body tree)
+              brefs (refs-of cands body)
+              unused (vec (for [x (.keySet ps) :when (and (.containsKey cands x) (not (.containsKey brefs x)))] x))
+              used (id-set (for [x (.keySet ps) :when (.containsKey brefs x)] x))]
+          (when (seq unused) (.put plan body {:start unused}))
+          (plan-list plan cands [body] used)
+          (when (System/getenv "GOI_LIVENESS_TRACE")
+            (binding [*out* *err*]
+              (println "liveness" (:name tree) (str (:line tree)))
+              (doseq [[s e] (sort-by (fn [[s _]] (long (or (:line s) 0))) (map (fn [[k v]] [k v]) plan))]
+                (println "  " (:op s) (:line s) "after" (mapv #(e/o % :name) (:after e)) "start" (mapv #(e/o % :name) (:start e))
+                         "moves" (when-let [m (:moves e)] (vec (map #(e/o % :name) (.keySet ^IdentityHashMap m))))))))
+          plan)))))
+
+(defn- slots-clear
+  "The statement clearing R slots rs, S slots ss and C slots cs."
+  [rs ss cs]
+  (if @clear-op?
+    (op "ClearSlots" (oa rs) (oa ss) (oa cs))
+    (op "Seq" (oa (concat (map #(op "SetR" % (op "ConstR" nil)) rs) (map #(op "SetS" % (op "ConstS" "")) ss))) (oa []))))
+
+(defn- clear-slots-of
+  "The node clearing the slots of objects objs (those with a slot of R or S kind, or a cell), or nil."
+  [objs]
+  (let [rs (volatile! []) ss (volatile! []) cs (volatile! [])]
+    (doseq [x objs]
+      (when-let [l (.get ^IdentityHashMap (:locs *fn*) x)]
+        (case (nth l 0)
+          :slot (case (nth l 1) :R (vswap! rs conj (long (nth l 2))) :S (vswap! ss conj (long (nth l 2))) nil)
+          :cell (vswap! cs conj (long (nth l 1)))
+          nil)))
+    (when (or (seq @rs) (seq @ss) (seq @cs))
+      (slots-clear @rs @ss @cs))))
+
+(defn- kill-arg
+  "Node [k n] of an argument of the current simple statement, clearing the variables whose every reference
+  in the statement it holds as it is evaluated (the value then lives in the callee's frame alone)."
+  [[k n :as kn] a]
+  (let [^IdentityHashMap moves (:moves *fn*)]
+    (if (and moves @clear-op? (#{:R :S} k) (not (.isEmpty moves)))
+      (let [refs (refs-of moves a)
+            xs (vec (for [x (.keySet refs) :when (= (long (.get refs x)) (long (.get moves x)))] x))]
+        (if (seq xs)
+          (let [rs (volatile! []) ss (volatile! []) cs (volatile! [])]
+            (doseq [x xs]
+              (when-let [l (.get ^IdentityHashMap (:locs *fn*) x)]
+                (case (nth l 0)
+                  :slot (case (nth l 1) :R (vswap! rs conj (long (nth l 2))) :S (vswap! ss conj (long (nth l 2))) nil)
+                  :cell (vswap! cs conj (long (nth l 1)))
+                  nil)))
+            (if (or (seq @rs) (seq @ss) (seq @cs))
+              (do (doseq [x xs] (.remove moves x))
+                  [k (op (if (= k :R) "KillR" "KillS") n (oa @rs) (oa @ss) (oa @cs))])
+              kn))
+          kn))
+      kn)))
+
+;;; Statements
+
+(defn- jump [c] (op "Jump" (long c)))
+
+(defn- push-target [t f] (binding [*fn* (update *fn* :targets conj t)] (f)))
+
+(defn- innermost [pred] (last (filter pred (:targets *fn*))))
+
+(defn- block-stmts [n] (stmt-list (:stmts n)))
+
+(defn- stmt-line
+  "A statement's line (S51), or 0."
+  [s]
+  (long (or (:line s) (when (= :label (:op s)) (some-> (:stmt s) :line)) 0)))
+
+;; Which statements store their lines (GC26 (b), GR5.1): a statement whose own part (not its
+;; nested statement lists, which store their own) can panic or call stores its line before it
+;; runs; one that can do neither leaves the frame's line its predecessor's, which no trace can
+;; see, since only a panic or a call makes one. Decided here statically, conservatively: an
+;; expression is quiet only when it is one of the kinds below that cannot panic (a constant, a
+;; variable, arithmetic but integer division and signed shifts, comparisons of basic types, a
+;; field without a pointer on its path, an array's constant index, a conversion between basic
+;; types, a map read by a basic key, a literal of quiet elements, a function literal, len, cap,
+;; min, max ...); any other kind, and any kind not listed, can panic or call.
+
+(declare quiet-header?)
+
+(defn- quiet-basic? [ty] (let [u (t/under ty)] (and (keyword? u) (not= :invalid u))))
+
+(defn- quiet-const? [n] (and (= :constant (:mode n)) (not= :unknown (:val n))))
+
+(def ^:private quiet-builtins #{"len" "cap" "min" "max" "real" "imag" "complex" "new"})
+
+(defn- quiet-cmp-type? [ty]
+  (or (quiet-basic? ty) (t/pointer? ty)
+      (let [u (t/under ty)] (and (vector? u) (= :chan (nth u 0))))))
+
+(defn- quiet-expr?
+  "Whether checked expression n can neither panic nor call (conservative: unknown kinds can)."
+  [n]
+  (cond
+    (nil? n) true
+    (not (map? n)) false
+    (quiet-const? n) true
+    :else
+    (case (:op n)
+      (:local :global :func :nil :method-expr :ok :type ::mini :fn) true
+      (:paren :convert-iface) (quiet-expr? (:x n))
+      :unary (and (#{"+" "-" "not" "bit-not"} (:go/op n)) (quiet-expr? (:x n)))
+      :binary (let [op* (:go/op n) x (:x n) y (:y n)]
+                (and (quiet-expr? x) (quiet-expr? y)
+                     (cond
+                       (#{"and" "or"} op*) true
+                       (cmp-name op*) (or (nil-node? x) (nil-node? y)
+                                          (and (quiet-cmp-type? (:type x)) (quiet-cmp-type? (:type y))))
+                       (#{"<<" ">>"} op*) (or (quiet-const? y) (and (quiet-basic? (:type y)) (t/unsigned? (:type y))))
+                       (#{"/" "%"} op*) (or (quiet-const? y)
+                                            (and (quiet-basic? (:type n)) (contains? #{:F :R} (kind (:type n)))))
+                       :else (quiet-basic? (:type n)))))
+      ;; a conversion between basic types (no slice to array), or a string's to and from bytes or runes
+      :conv (let [T (:type n) S (:type (:x n))]
+              (and (quiet-expr? (:x n))
+                   (or (and (quiet-basic? T) (quiet-basic? S))
+                       (and (quiet-basic? T) (or (bytes-type? S) (runes-type? S)))
+                       (and (quiet-basic? S) (or (bytes-type? T) (runes-type? T))))))
+      :field (and (not-any? true? (:derefs n)) (quiet-expr? (:x n)))
+      :index (let [u (t/under (:type (:x n)))]
+               (and (vector? u) (= :array (nth u 0)) (quiet-const? (:index n)) (quiet-expr? (:x n))))
+      :map-index (let [[_ K] (t/under (:type (:x n)))]
+                   (and (quiet-basic? K) (quiet-expr? (:x n)) (quiet-expr? (:key n))))
+      :addr (quiet-expr? (:x n))
+      :lit (case (:kind n)
+             :struct (every? #(quiet-expr? (:value %)) (:fields n))
+             (:array :slice) (every? #(quiet-expr? (:value %)) (:elems n))
+             :map (let [[_ K] (t/under (:type n))]
+                    (and (quiet-basic? K) (every? #(and (quiet-expr? (:key %)) (quiet-expr? (:value %))) (:entries n))))
+             false)
+      :call (and (= :builtin (:kind n)) (not (:unsafe n)) (contains? quiet-builtins (:builtin n))
+                 (vector? (:args n)) (every? quiet-expr? (:args n)))
+      false)))
+
+(defn- quiet-place?
+  "Whether assigning to place p can neither panic nor call."
+  [p]
+  (cond
+    (= :blank p) true
+    (not (map? p)) false
+    :else
+    (case (:op p)
+      (:place-local :place-global) true
+      :place-field (and (not-any? true? (:derefs p)) (quiet-expr? (:x p)))
+      :place-index (quiet-expr? (assoc p :op :index))
+      false)))
+
+(defn- quiet-block-header? [b]
+  (or (nil? b) (not= :block (:op b))
+      (not (or (:let b) (:let-type b)))
+      (every? quiet-header? (:decls b))))
+
+(defn- quiet-header?
+  "Whether statement n's own part (its nested statement lists left out: they store their own
+  lines) can neither panic nor call (GC26 (b))."
+  [n]
+  (cond
+    (nil? n) true
+    (not (map? n)) false
+    :else
+    (case (:op n)
+      (:break :continue :goto :fallthrough :directive :local-type) true
+      :block (quiet-block-header? n)
+      :label (quiet-header? (:stmt n))
+      :expr (quiet-expr? (:x n))
+      :decl (or (boolean (:const n)) (every? quiet-expr? (:init n)))
+      :assign (and (every? quiet-place? (:lhs n)) (every? quiet-expr? (:rhs n)))
+      :op-assign (let [op* (:go/op n) y (:value n) ty (or (:type n) (:type (:place n)))]
+                   (and (quiet-place? (:place n)) (quiet-expr? y)
+                        (quiet-basic? ty)
+                        (cond
+                          (#{"<<" ">>"} op*) (or (quiet-const? y) (and (quiet-basic? (:type y)) (t/unsigned? (:type y))))
+                          (#{"/" "%"} op*) (or (quiet-const? y) (contains? #{:F :R} (kind ty)))
+                          :else true)))
+      :incdec (quiet-place? (:place n))
+      ;; a return runs the deferred calls of a function that defers: it stores its line there
+      :return (and (not (get *fn* :has-defer true)) (every? quiet-expr? (:values n)))
+      :if (and (quiet-header? (:init n)) (quiet-expr? (:cond n))
+               (quiet-block-header? (:then n))
+               (if (= :block (:op (:else n))) (quiet-block-header? (:else n)) (quiet-header? (:else n))))
+      :for (and (quiet-header? (:init n)) (quiet-expr? (:cond n)) (quiet-header? (:post n)))
+      :range (and (contains? #{:int :slice :array :string :map} (:over n))
+                  (quiet-expr? (:x n))
+                  (every? quiet-place? (remove nil? (:places n))))
+      :switch (and (quiet-header? (:init n))
+                   (or (nil? (:tag n)) (quiet-basic? (:type (:tag n))))
+                   (quiet-expr? (:tag n))
+                   (every? (fn [cl] (every? quiet-expr? (:values cl))) (:clauses n)))
+      :type-switch (and (quiet-header? (:init n)) (quiet-expr? (:x n)))
+      false)))
+
+(defn- hoisted-line
+  "A loop's hoisted line (GR5.1): a for or range statement whose own part is quiet and whose
+  body is one statement without statement lists of its own that can panic or call stores that
+  statement's line once, before the loop, rather than at each iteration (the frame's line is
+  then the same at every point that can raise); else nil."
+  [n]
+  (if (= :label (:op n))
+    (some-> (:stmt n) hoisted-line)
+    (when (and (#{:for :range} (:op n)) (quiet-header? n))
+      (let [b (:body n)]
+        (when (and (= 1 (count b))
+                   (contains? #{:expr :assign :op-assign :incdec :decl :send :go :defer} (:op (first b)))
+                   (not (quiet-header? (first b))))
+          (let [l (stmt-line (first b))] (when (pos? l) l)))))))
+
+(defn- stored-line
+  "The line statement s stores in the frame before it runs (0: none, it can neither panic nor
+  call; GC26 (b)); a loop's hoisted line (GR5.1)."
+  [s]
+  (cond
+    (hoisted-line s) (hoisted-line s)
+    (quiet-header? s) 0
+    :else (stmt-line s)))
+
+(defn- loop-body
+  "A for or range statement's body: a statement list storing its lines, or a hoisted line's
+  one statement without its line (GR5.1)."
+  [n]
+  (if (hoisted-line n)
+    (stmt (first (:body n)))
+    (stmt-list (:body n))))
+
+(defn- body-node
+  "A statement list's node (a SeqL with its labels' goto codes and the lines its statements that
+  can panic or call store in the frame, for traces: §10.6, GR5, GR5.1)."
+  [stmts]
+  (let [ss (vec stmts)
+        built (mapv #(binding [*stmt-line* (stored-line %)] (stmt %)) ss)
+        labels (mapv (fn [s] (cond
+                               (= :label (:op s)) (label-code! (:label s))
+                               ;; a let's block whose first declaration is labeled (F1)
+                               (and (= :block (:op s)) (:let s))
+                               (if-let [l (:decl-label (first (:decls s)))] (label-code! l) 0)
+                               :else 0))
+                     ss)
+        lines (mapv stored-line ss)]
+    (op "SeqL" (oa built) (oa (map long (if (some pos? labels) labels [])))
+        (oa (if (some pos? lines) lines [])))))
+
+(defn stmt-list [stmts] (body-node stmts))
+
+(defn- start-clear
+  "The node clearing the variables dead from the start of block n (the liveness plan's :start), or nil."
+  [n]
+  (when-let [^IdentityHashMap plan (:plan *fn*)]
+    (some-> (.get plan n) :start clear-slots-of)))
+
+(defn- block-node
+  "A block's node: its declarations (a let's) and its statements."
+  [n]
+  (if (or (:let n) (:let-type n))
+    (let [ds (if (:let-type n) [] (mapv #(with-temp-clears (fn [] (decl-stmt %)) nil) (:decls n)))
+          ;; variables only the declarations use are dead once they ran (liveness)
+          rest (body-node (:stmts n))
+          rest (if-let [c (start-clear n)] (op "Seq" (oa [c rest]) (oa [])) rest)
+          ;; labeled declarations (L: x := e) resume the block there (GR8a, F1): a goto from
+          ;; the block's body to any of them; one from before the block reaches the first
+          ;; through the enclosing list's label (body-node)
+          labels (if (:let-type n) [] (mapv #(if-let [l (:decl-label %)] (label-code! l) 0) (:decls n)))
+          ;; a declaration on a line of its own after the let's first stores its line, as a
+          ;; statement does (§10.6; gc's line of a call or panic in it: GOI-SPEC.md, "Since v1: frames")
+          lines (if (or (:let-type n) (not @code-frames?))
+                  []
+                  (let [l0 (long (or (:line n) 0))
+                        ls (mapv #(let [l (stored-line %)] (if (= l l0) 0 l)) (:decls n))]
+                    (if (some pos? ls) (conj ls 0) [])))]
+      (op "SeqL" (oa (conj ds rest)) (oa (map long (if (some pos? labels) (conj labels 0) []))) (oa (map long lines))))
+    (if-let [c (start-clear n)]
+      (op "Seq" (oa [c (body-node (:stmts n))]) (oa []))
+      (body-node (:stmts n)))))
+
+(defn- loop-target [n]
+  (let [brk (next-code!) cont (next-code!)
+        lbl (when-let [nm (:goi/label n)] nm)]
+    (when lbl
+      (vswap! (label-entry lbl) assoc :brk brk :cont cont))
+    {:kind :loop :brk brk :cont cont :id (:id n)}))
+
+(defn- per-iteration-cells [objs]
+  (let [cs (filter #(and % (e/o % :per-iteration?) (cell-var? %) (.containsKey ^IdentityHashMap (:locs *fn*) %)) objs)]
+    (when (seq cs)
+      (op "RenewCells" (oa (map #(long (nth (loc %) 1)) cs)) (oa (map #(desc (e/o % :type)) cs))))))
+
+(defn- for-stmt [n]
+  (let [{:keys [brk cont] :as tg} (loop-target n)
+        init (when (:init n) (stmt (:init n)))
+        cnd (when (:cond n) (exk (:cond n) :B))
+        objs (when (= :decl (:op (:init n))) (:objs (:init n)))
+        iter (per-iteration-cells objs)
+        post (when (:post n) (stmt (:post n)))
+        body (push-target tg #(loop-body n))]
+    (op "For" init cnd post body (long brk) (long cont) iter)))
+
+(defn- range-targets
+  "The key and value targets of a range: [obj-or-place-or-nil ...] and whether they are new variables."
+  [n]
+  (if (:objs n)
+    [(mapv #(when (and % (not= "_" (e/o % :name))) %) (:objs n)) true]
+    [(mapv #(when (and (map? %) (not= :blank %)) %) (:places n)) false]))
+
+(defn- idx-setter [t new? ty]
+  (cond
+    (nil? t) nil
+    (::temp t) (op "IdxSlot" (long (second (::temp t))))
+    new? (let [l (new-loc! t)]
+           (case (nth l 0)
+             :slot (op "IdxSlot" (long (nth l 2)))
+             :cell (if (e/o t :per-iteration?) (op "IdxNewCell" (long (nth l 1)) (desc ty)) (op "IdxStore" (op "CellP" (long (nth l 1))) (desc ty)))))
+    (slot-of-place t) (op "IdxSlot" (long (second (slot-of-place t))))
+    :else (op "IdxStore" (place t) (desc (:type t)))))
+
+(defn- at-setter [t new? ty]
+  (cond
+    (nil? t) nil
+    (::temp t) (let [[k s] (::temp t)] (op "AtSlot" (int (first (name k))) (long s) (desc (:type t))))
+    new? (let [l (new-loc! t)]
+           (case (nth l 0)
+             :slot (op "AtSlot" (int (first (name (nth l 1)))) (long (nth l 2)) (desc ty))
+             :cell (if (e/o t :per-iteration?) (op "AtNewCell" (long (nth l 1)) (desc ty)) (op "AtCell" (long (nth l 1)) (desc ty)))))
+    (slot-of-place t) (let [[k s] (slot-of-place t)] (op "AtSlot" (int (first (name k))) (long s) (desc (:type t))))
+    :else (op "AtPlace" (place t) (desc (:type t)))))
+
+(defn- any-setter [t new? ty]
+  (cond
+    (nil? t) nil
+    (::temp t) (let [[k s] (::temp t)] (op "AnySlot" (int (first (name k))) (long s)))
+    new? (let [l (new-loc! t)]
+           (case (nth l 0)
+             :slot (op "AnySlot" (int (first (name (nth l 1)))) (long (nth l 2)))
+             :cell (if (e/o t :per-iteration?) (op "AnyNewCell" (long (nth l 1)) (desc ty)) (op "AnyCell" (long (nth l 1)) (desc ty)))))
+    (slot-of-place t) (let [[k s] (slot-of-place t)] (op "AnySlot" (int (first (name k))) (long s)))
+    :else (op "AnyPlace" (place t) (desc (:type t)))))
+
+(defn- has-call?
+  "Whether checked node n has a call (not of a constant) or a receive in it (an array's length is
+  then not constant: the specification's len and range rules)."
+  [n]
+  (cond
+    (map? n) (or (and (= :call (:op n)) (not= :constant (:mode n)))
+                 (= :recv (:op n))
+                 (some has-call? (vals (dissoc n :form :type :obj :method :field :val :to :recv-type :iface))))
+    (vector? n) (some has-call? n)
+    :else false))
+
+(defn- range-elem-types
+  "The types of a range's iteration values: [key value] (nil: none)."
+  [n]
+  (let [x (:x n) xt (:type x) u (t/under xt)]
+    (case (:over n)
+      :int [xt nil]
+      :slice [:int (nth u 1)]
+      :array [:int (nth u 2)]
+      :ptr-array [:int (nth (t/under (nth u 1)) 2)]
+      :string [:int :int32]
+      :map [(nth u 1) (nth u 2)]
+      :chan [(nth u 2) nil]
+      :func (let [yps (nth (t/under (first (nth u 1))) 1)] [(first yps) (second yps)])
+      [nil nil])))
+
+(defn- range-stmt [n]
+  (let [x (:x n) xt (:type x) u (t/under xt)
+        [[kt vt] new?] (range-targets n)
+        ets (range-elem-types n)
+        ;; a map element target is assigned at each iteration from a temporary (its operands
+        ;; evaluated then, as Go's assignment)
+        pre (volatile! [])
+        ;; an interface target of a value that is not one: converted (its assignment's implicit
+        ;; conversion)
+        conv? (fn [t et] (and t et (iface? (:type t)) (not (iface? et))))
+        ;; targets that are not plain variables (x[i], *p, m[k]) are assigned at each iteration
+        ;; from temporaries, as one assignment: their operands evaluated first (§4.5)
+        complex (and (not new?) (some (fn [[t et]] (and t (or (not (slot-of-place t)) (conv? t et)))) (map vector [kt vt] ets)))
+        temps (when complex
+                (mapv (fn [t et] (when t (let [k (kind (or et (:type t)))] [k (temp! k)]))) [kt vt] ets))
+        _ (when complex
+            (let [ps (filterv some? (map (fn [t ks et] (when t [t ks et])) [kt vt] temps ets))]
+              (vswap! pre conj (assign-stmt {:lhs (mapv first ps)
+                                             :rhs (mapv (fn [[t [k s] et]]
+                                                          (let [v {:op ::node :k k :node (local-node k s) :type (or et (:type t)) :mode :value}]
+                                                            (if (conv? t et) {:op :convert-iface :x v :to (:type t) :type (:type t) :mode :value} v)))
+                                                        ps)}))))
+        kt (if complex (when kt {::temp (first temps) :type (or (first ets) (:type kt))}) kt)
+        vt (if complex (when vt {::temp (second temps) :type (or (second ets) (:type vt))}) vt)
+        tg (loop-target n)
+        brk (long (:brk tg)) cont (long (:cont tg))
+        iter (when new? (per-iteration-cells []))
+        mk (fn [f] (let [body (push-target tg #(loop-body n))
+                         body (if (seq @pre) (op "Seq" (oa (conj @pre body)) (oa [])) body)]
+                     (f body)))]
+    (case (:over n)
+      :int (let [xn (exk x :I) ks (idx-setter kt new? (:type x))]
+             (mk #(op "RangeInt" xn ks % brk cont iter)))
+      :slice (let [xn (exk x :R) et (nth u 1)
+                   ks (idx-setter kt new? :int) vs (at-setter vt new? et)]
+               (mk #(op "RangeSlice" xn (desc et) ks vs % brk cont iter)))
+      ;; with at most the index, an array's length is constant and the range expression is not
+      ;; evaluated (the specification's exception)
+      (:array :ptr-array) (if (nil? vt)
+                            (let [n (if (= :array (:over n)) (nth u 1) (nth (t/under (nth u 1)) 1))
+                                  ks (idx-setter kt new? :int)
+                                  ;; with a call in it, the range expression is evaluated
+                                  pre (when (has-call? x) (op "StmtT" (expr-stmt-of (ex x))))
+                                  cn (op "ConstI" (long n))]
+                              (mk #(op "RangeInt" (if pre (op "ThenI" pre cn) cn) ks % brk cont iter)))
+                            (if (= :array (:over n))
+                              (let [p (value-place x) et (nth u 2)
+                                    ks (idx-setter kt new? :int) vs (at-setter vt new? et)]
+                                (mk #(op "RangeArray" p (desc xt) ks vs % brk cont iter)))
+                              (let [xn (exk x :R) at (nth u 1) et (nth (t/under at) 2)
+                                    ks (idx-setter kt new? :int) vs (at-setter vt new? et)]
+                                (mk #(op "RangePtrArray" xn (desc at) ks vs % brk cont iter)))))
+      :string (let [xn (exk x :S)
+                    ks (idx-setter kt new? :int) vs (idx-setter vt new? :int32)]
+                (mk #(op "RangeString" xn ks vs % brk cont iter)))
+      :map (let [xn (exk x :R) [_ K V] u
+                 ks (any-setter kt new? K) vs (any-setter vt new? V)]
+             (mk #(op "RangeMap" xn (desc xt) ks vs % brk cont iter)))
+      :chan (let [xn (exk x :R) et (nth u 2)
+                  vs (any-setter kt new? et)]
+              (mk #(op "RangeChan" xn (desc xt) vs % brk cont iter)))
+      :func (let [[_ [yt]] u
+                  yps (nth (t/under yt) 1)
+                  ts (mapv (fn [p] (let [k (kind p)] [k (temp! k)])) yps)
+                  ;; the iteration's values, given by the yield in temporaries, bound to the
+                  ;; targets (new variables: new cells each iteration)
+                  bind (op "Seq" (oa (keep identity
+                                           (map (fn [target p [k s]]
+                                                  (when target
+                                                    (let [kn [k (local-node k s)]]
+                                                      (cond
+                                                        (::temp target) (set-slot (first (::temp target)) (second (::temp target)) (as-kind kn (first (::temp target))))
+                                                        new? (init-var target kn)
+                                                        :else (assign-to target kn)))))
+                                                [kt vt] yps ts)))
+                           (oa []))
+                  body (push-target tg #(loop-body n))
+                  body (if (seq @pre) (op "Seq" (oa (conj @pre body)) (oa [])) body)]
+              (op "RangeFunc" (exk x :R) (desc xt) (desc yt) (oa (map (comp long second) ts)) bind body brk cont)))))
+
+(defn- switch-stmt [n]
+  (let [brk (next-code!) fall (next-code!)
+        lbl (:goi/label n)
+        _ (when lbl (vswap! (label-entry lbl) assoc :brk brk))
+        tg {:kind :switch :brk brk :id (:id n)}
+        init (when (:init n) (stmt (:init n)))
+        tag (:tag n)
+        tagless (and (= :constant (:mode tag)) (true? (:val tag)) (= 'true (:form tag)))
+        [pre tag-node] (if tagless
+                         [nil nil]
+                         (let [kn (ex tag) k (if (= :B (first kn)) :I (first kn)) s (temp! k)]
+                           [(set-slot k s (as-kind kn k)) {:op ::node :k k :node (local-node k s) :type (:type tag) :mode :value}]))
+        pre (op "Seq" (oa (remove nil? [init pre])) (oa []))
+        cases (binding [*fn* (assoc *fn* :fall fall)]
+                (oa (doall
+                      (for [cl (:clauses n)]
+                        (op "NewCase"
+                            (oa (doall
+                                  (for [v (:values cl)]
+                                    (if (and tagless (t/boolean-type? (:type v)))
+                                      (exk v :B)
+                                      (as-kind (compare-nodes "==" (or tag-node tag) v) :B)))))
+                            (push-target tg #(stmt-list (:body cl)))
+                            (boolean (:default cl)))))))]
+    (op "Switch" pre cases (long brk) (long fall))))
+
+(defn- return-stmt [n]
+  (let [rs (:results *fn*)
+        vals (:values n)]
+    (if (empty? vals)
+      (jump 1)
+      (let [kns (rhs-nodes vals (map :type rs))
+            store (fn [r kn]
+                    (let [l (:loc r)]
+                      (case (nth l 0)
+                        :slot (set-slot (nth l 1) (nth l 2) (as-kind kn (nth l 1)))
+                        :cell (store-p (op "CellP" (long (nth l 1))) kn (:type r)))))]
+        (if (= 1 (count rs))
+          (op "Seq" (oa [(store (first rs) (first kns)) (jump 1)]) (oa []))
+          (let [[evals ts] (temps-of kns)]
+            (op "Seq" (oa (concat evals (map store rs ts) [(jump 1)])) (oa []))))))))
+
+(defn- deferred-call
+  "The parts of a deferred or go statement's call n (SPEC.md §7.9, §8.1): its callee and
+  arguments evaluated now into a frame of their own, the call made later from it: [setters T
+  counts]."
+  [call]
+  (let [mini (volatile! {:I 0 :F 0 :S 0 :R 0})
+        setters (volatile! [])
+        escapes? (call-escapes? call)
+        hidden (volatile! [])
+        to-mini (fn to-mini [an]
+                  (cond
+                    (and (= :constant (:mode an)) (not= :unknown (:val an)))
+                    an
+                    ;; //go:uintptrescapes: the pointer stays alive in the deferred frame too, until the call is made
+                    (and escapes? (ptr-conv? an))
+                    (let [t (temp! :R)
+                          s2 (get @mini :R)]
+                      (vswap! mini update :R inc)
+                      (vswap! hidden conj (long s2))
+                      (vswap! setters conj (arg-setter [:R s2] (op "ThenR" (op "StmtT" (set-slot :R t (exk (:x an) :R))) (local-node :R t))))
+                      (to-mini (kept-arg an t)))
+                    :else
+                    (let [kn (ex an)
+                          k (if (= :B (first kn)) :I (first kn))
+                          node (as-kind kn k)
+                          s (get @mini k)]
+                      (vswap! mini update k inc)
+                      (vswap! setters conj (arg-setter [k s] node))
+                      (assoc an :op ::mini :k k :slot s))))
+        callee (:callee call)
+        call* (cond
+                (= :builtin (:kind call)) (assoc call :deferred true :args (mapv (fn [a] (if (= :type (:op a)) a (to-mini a))) (:args call)))
+                (= :static (:kind call)) (assoc call :args (mapv to-mini (:args call)))
+                (= :closure (:kind call)) (assoc call :callee (to-mini callee) :args (mapv to-mini (:args call)))
+                (= :method (:kind call))
+                ;; the receiver evaluated now: its embedded fields selected, its address taken
+                (let [m (:method callee)
+                      [k node] (recv-node callee)
+                      rty (if (and (compiled? (e/o m :pkg)) (not (generic-method? m)))
+                            (recv-type-of m)
+                            (second (method-target m (:recv-type callee) (:targs callee))))
+                      rm (to-mini {:op ::node :k k :node node :type rty :mode :value})]
+                  (assoc call :callee (assoc callee :recv rm :recv-adjust nil :path [(last (:path callee))])
+                         :args (mapv to-mini (:args call))))
+                (= :iface (:kind call))
+                (let [rm (to-mini {:op ::node :k :R :node (op "NonNilR" (iface-recv-node callee)) :type (:iface callee) :mode :value})]
+                  (assoc call :callee (assoc callee :recv rm :path [(last (:path callee))])
+                         :args (mapv to-mini (:args call))))
+                :else (unsupported! (str "deferring a call of kind " (name (:kind call))) "GR4"))
+        ;; the call runs with the deferred call's frame as its caller: its temporaries there
+        t (binding [*fn* (assoc *fn* :slots mini :tmp-log nil)] (op "StmtT" (call-stmt call*)))
+        ;; the frame's hidden pointers (//go:uintptrescapes) are read again after the call: the frame, and
+        ;; they, live for the call (Go's liveness would end the frame's at the call)
+        t (if (seq @hidden) (op "ThenT" t (op "StmtT" (slots-clear @hidden [] []))) t)
+        {:keys [I F S R]} @mini]
+    [(oa @setters) t [(long I) (long F) (long S) (long R)]]))
+
+(defn- defer-stmt [n]
+  (vreset! (:defer *fn*) true)
+  (let [[setters t [I F S R]] (deferred-call (:call n))]
+    (op "Defer" setters t I F S R)))
+
+(defn- go-stmt [n]
+  (let [[setters t [I F S R]] (deferred-call (:call n))]
+    (op "GoStmt" setters t I F S R)))
+
+(defn- send-stmt [n]
+  (let [ch (:ch n) ct (:type ch)]
+    (op "Send" (exk ch :R) (elem-node (:value n) (elem-type ct)) (desc ct))))
+
+(defn- type-switch-stmt [n]
+  (let [brk (next-code!)
+        lbl (:goi/label n)
+        _ (when lbl (vswap! (label-entry lbl) assoc :brk brk))
+        tg {:kind :switch :brk brk :id (:id n)}
+        init (when (:init n) (stmt (:init n)))
+        x (:x n)
+        tmp (temp! :R)
+        pre (op "Seq" (oa (remove nil? [init (set-slot :R tmp (exk x :R))])) (oa []))
+        xr (local-node :R tmp)
+        st (:type x)
+        cases (doall
+                (for [cl (:clauses n)]
+                  (let [types (:types cl)
+                        has-nil (boolean (some #(= :untyped-nil %) types))
+                        ts (remove #(= :untyped-nil %) types)
+                        ds (mapv assert-desc ts)
+                        v (:var cl)
+                        bind (when (and v (not= "_" (e/o v :name)))
+                               (init-var v (if (and (= 1 (count types)) (not has-nil))
+                                             (assert-kn xr (first ts) st)
+                                             [:R xr])))
+                        body (push-target tg #(stmt-list (:body cl)))
+                        body (if bind (op "Seq" (oa [bind body]) (oa [])) body)]
+                    (op "NewTCase" (oa ds) has-nil (boolean (:default cl)) body))))]
+    (op "TypeSwitch" pre xr (oa cases) (long brk))))
+
+(defn- select-recv
+  "A receive clause's communication c (an expression statement, a declaration or an
+  assignment of a receive): [the receive node, the statement binding its values (nil: none)]
+  with the receive replaced by the select's temporaries."
+  [c]
+  (let [;; the receive, maybe under the conversion of its assignment
+        find-recv (fn find-recv [n] (cond (= :recv (:op n)) n (map? (:x n)) (find-recv (:x n))))
+        replace-recv (fn replace-recv [n m] (if (= :recv (:op n)) m (assoc n :x (replace-recv (:x n) m))))
+        r0 (case (:op c)
+             :expr (:x c)
+             :decl (first (:init c))
+             :assign (first (:rhs c)))
+        r (find-recv r0)
+        ch (:x r) ct (:type ch) et (elem-type ct) k (kind et)
+        comma (or (:comma-ok r0) (:comma-ok r))
+        vs (temp! k)
+        oks (if comma (temp! :I) -1)
+        marker (replace-recv r0 (assoc r :op ::selrecv :k k :vs vs :oks oks))
+        bind (case (:op c)
+               :expr nil
+               :decl (decl-stmt (assoc c :init (assoc (vec (:init c)) 0 marker)))
+               :assign (assign-stmt (assoc c :rhs (assoc (vec (:rhs c)) 0 marker))))]
+    {:ch ch :ct ct :k k :vs vs :oks oks :bind bind}))
+
+(defn- at-case-line
+  "A select case's channel node, at the case's line when it has one of its own (gc's line of a
+  panic evaluating it: GOI-SPEC.md, \"Since v1: frames\")."
+  [node n cl c]
+  (let [l (long (or (:line c) (:line cl) 0))]
+    (if (and (pos? l) (not= l (long (or (:line n) 0))) @code-frames?)
+      (op "AtLineR" node l)
+      node)))
+
+(defn- select-stmt [n]
+  (let [brk (next-code!)
+        lbl (:goi/label n)
+        _ (when lbl (vswap! (label-entry lbl) assoc :brk brk))
+        tg {:kind :switch :brk brk :id (:id n)}
+        defcl (first (filter :default (:clauses n)))
+        cases (doall
+                (for [cl (:clauses n) :when (not (:default cl))]
+                  (let [c (:comm cl)]
+                    (if (= :send (:op c))
+                      (let [ch (:ch c) ct (:type ch)
+                            v (elem-node (:value c) (elem-type ct))
+                            body (push-target tg #(stmt-list (:body cl)))]
+                        (op "NewSelCase" true (at-case-line (exk ch :R) n cl c) (desc ct) v 0 -1 -1 nil body))
+                      (let [{:keys [ch ct k vs oks bind]} (select-recv c)
+                            body (push-target tg #(stmt-list (:body cl)))]
+                        (op "NewSelCase" false (at-case-line (exk ch :R) n cl c) (desc ct) nil (long (int (first (name k)))) (long vs) (long oks)
+                            bind body))))))
+        def (when defcl (push-target tg #(stmt-list (:body defcl))))]
+    (op "Select" (oa cases) (boolean defcl) def (long brk))))
+
+(defn- stmt*
+  "The node of statement n."
+  [n]
+  (case (:op n)
+    :block (block-node n)
+    :decl (decl-stmt n)
+    :expr (let [x (:x n)]
+            (if (= :call (:op x))
+              (call-stmt x)
+              (expr-stmt-of (ex x))))
+    :assign (assign-stmt n)
+    :op-assign (op-assign-stmt n)
+    :incdec (incdec-stmt n)
+    :return (return-stmt n)
+    :if (let [init (when (:init n) (stmt (:init n)))
+              s (op "If" (exk (:cond n) :B) (stmt (:then n)) (when (:else n) (stmt (:else n))))]
+          (if init (op "Seq" (oa [init s]) (oa [])) s))
+    :for (for-stmt n)
+    :range (range-stmt n)
+    :switch (switch-stmt n)
+    :label (if-let [s (:stmt n)]
+             (stmt (assoc s :goi/label (:label n) :goi/orig s))
+             (op "Nop"))
+    :break (if-let [nm (:label n)]
+             (jump (or (:brk @(label-entry nm)) (throw (ex-info (str "goi's builder: no break target " nm) {}))))
+             (jump (:brk (innermost #(contains? #{:loop :switch} (:kind %))))))
+    :continue (if-let [nm (:label n)]
+                (jump (or (:cont @(label-entry nm)) (throw (ex-info (str "goi's builder: no continue target " nm) {}))))
+                (jump (:cont (innermost #(= :loop (:kind %))))))
+    :goto (jump (label-code! (:label n)))
+    :fallthrough (jump (or (:fall *fn*) (throw (ex-info "goi's builder: fallthrough outside a switch" {}))))
+    :defer (defer-stmt n)
+    :directive (op "Nop")
+    :local-type (op "Nop")
+    :go (go-stmt n)
+    :send (send-stmt n)
+    :select (select-stmt n)
+    :type-switch (type-switch-stmt n)
+    (unsupported! (str "the statement " (name (:op n))) "GR3")))
+
+(defn- with-temp-clears
+  "The node (f) builds, with the logged temporaries it used and the nodes after cleared once it has run; extra
+  (nodes) come first."
+  [f extra]
+  (let [lg (volatile! [])
+        node (binding [*fn* (assoc *fn* :tmp-log lg)] (f))
+        tmps @lg
+        tc (when (and (seq tmps) @clear-op? (not @live-off?))
+             (slots-clear (vec (for [[k s] tmps :when (= k :R)] (long s))) (vec (for [[k s] tmps :when (= k :S)] (long s))) []))
+        cs (cond-> (vec extra) tc (conj tc))]
+    (if (empty? cs) node (op "Seq" (oa (cons node cs)) (oa [])))))
+
+(defn stmt
+  "The node of statement n, followed by the clearing of the variables the liveness plan ends with it and of
+  the temporaries it used."
+  [n]
+  (let [^IdentityHashMap plan (:plan *fn*)
+        pl (when plan (or (.get plan n) (when-let [o (:goi/orig n)] (.get plan o))))]
+    (if (or @live-off? (and (nil? pl) (not @clear-op?)))
+      (stmt* n)
+      (let [^IdentityHashMap m (:moves pl)
+            node-fn (fn [] (if m (binding [*fn* (assoc *fn* :moves m)] (stmt* n)) (stmt* n)))
+            ;; the plan's variables are cleared after the statement's own temporaries are logged: the node is
+            ;; built first, and a variable an argument moved is gone from the plan's moves
+            lg (volatile! [])
+            node (binding [*fn* (assoc *fn* :tmp-log lg)] (node-fn))
+            after (if m (remove #(not (.containsKey m %)) (:after pl)) (:after pl))
+            c (when (seq after) (clear-slots-of after))
+            tmps @lg
+            tc (when (and (seq tmps) @clear-op?)
+                 (slots-clear (vec (for [[k s] tmps :when (= k :R)] (long s))) (vec (for [[k s] tmps :when (= k :S)] (long s))) []))
+            cs (cond-> [] c (conj c) tc (conj tc))]
+        (case (count cs)
+          0 node
+          1 (op "Seq" (oa [node (first cs)]) (oa []))
+          (op "Seq" (oa (cons node cs)) (oa [])))))))
+
+;;; Functions (§4.6)
+
+(defn- has-defer?
+  "Whether a function's body defers (not counting its function literals')."
+  [body]
+  (letfn [(walk [x]
+            (cond
+              (map? x) (cond
+                         (= :fn (:op x)) false
+                         (= :defer (:op x)) true
+                         :else (some walk (vals (dissoc x :form :type :obj :method :field :val :to :recv-type :iface :sig :tag-type :refs :params :results :recv :objs :lhs :var))))
+              (vector? x) (some walk x)
+              :else false))]
+    (boolean (walk body))))
+
+(defn- free-locals
+  "The local variables a function literal's body refers to that it does not declare: the cells
+  it captures, in order of first reference."
+  [lit]
+  (let [declared (IdentityHashMap.)
+        out (java.util.LinkedHashMap.)]
+    (doseq [p (:params lit)] (when p (.put declared p true)))
+    (doseq [r (:results lit)] (when-let [o (:obj r)] (.put declared o true)))
+    (letfn [(walk [x]
+              (cond
+                (map? x)
+                (do
+                  (case (:op x)
+                    :decl (doseq [o (:objs x)] (when o (.put declared o true)))
+                    :range (doseq [o (:objs x)] (when o (.put declared o true)))
+                    ;; a type switch clause's variable (GR8a, F4: json/v2's (type-switch [src src])
+                    ;; in a literal whose parameter is src too)
+                    :case (when-let [o (:var x)] (.put declared o true))
+                    :fn (do (doseq [p (:params x)] (when p (.put declared p true)))
+                            (doseq [r (:results x)] (when-let [o (:obj r)] (.put declared o true))))
+                    nil)
+                  (when (and (#{:local :place-local} (:op x)) (:obj x) (e/o (:obj x) :local?))
+                    (when-not (.containsKey declared (:obj x))
+                      (.put out (:obj x) true)))
+                  (doseq [[k v] x :when (not (#{:form :type :obj :method :field :val :to :recv-type :iface :sig :tag-type :refs :params :results :var :objs} k))]
+                    (walk v)))
+                (vector? x) (doseq [y x] (walk y))
+                :else nil))]
+      (walk (:body lit))
+      ;; variables referenced before their declaration's walk (a nested literal's) stay free
+      ;; only when not declared inside
+      (vec (remove #(.containsKey declared %) (keys out))))))
+
+(defn gc-prefix
+  "The package part of gc's names of the functions of the package being built: main's main, else
+  its path."
+  []
+  (if (= "main" (:name *ctx*)) "main" (str (:path *ctx*))))
+
+(defn- gc-func-name
+  "gc's name of the function of tree (built as fname): a literal's or an initialization's given
+  (:gc-name), a method's pkg.T.M or pkg.(*T).M (a generic type's pkg.T[...].M, pkg.(*T[...]).M),
+  else pkg.fname."
+  [tree fname]
+  (or (:gc-name tree)
+      (let [o (:obj tree)]
+        (if (and o (e/o o :method) (e/o o :recv-named))
+          (let [base (str (:name (t/info (e/o o :recv-named))) (if (seq (e/o o :rtparams)) "[...]" ""))]
+            (str (gc-prefix) "." (if (e/o o :ptr-recv) (str "(*" base ")") base) "." (e/o o :name)))
+          (str (gc-prefix) "." fname)))))
+
+(defn code-frame!
+  "Gives code its frames' data for runtime's API (GOI-SPEC.md, \"Since v1: frames\"): gc's name,
+  the source directory, its first and last lines, whether it has arguments."
+  [code gc-name line0 end args?]
+  (when @code-frames?
+    (op "CodeFrame" code (str gc-name) (str (or (:dir *ctx*) "")) (long (or line0 0)) (long (or end 0)) (boolean args?)))
+  code)
+
+(defn- code-end
+  "The last line of a function's code as gc's line table has it: its closing brace's (:go/end,
+  where a function that ends without a return returns and runs its deferred calls), or the line
+  of its last statement when that is a return (gc emits no code at the brace then)."
+  [tree]
+  (let [end (some-> (:form tree) meta :go/end)
+        last-stmt (loop [s (last (:stmts (:body tree)))]
+                    ;; a let's block holds the rest of its list
+                    (if (and (map? s) (= :block (:op s)) (seq (:stmts s))) (recur (last (:stmts s))) s))]
+    (if (and (map? last-stmt) (= :return (:op last-stmt)) (:line last-stmt))
+      (:line last-stmt)
+      end)))
+
+(defn file-line-dirs
+  "The //line directives of a Go file's declaration forms decls, between the declarations and in
+  the functions' bodies, in order: [{:line :text}] (gc applies one to the rest of its file)."
+  [decls]
+  (let [out (java.util.ArrayList.)
+        walk (fn walk [f]
+               (cond
+                 (and (seq? f) (= "go/directive" (code/head-name f)))
+                 (let [t (second f) l (code/fline f)]
+                   (when (and (string? t) (str/starts-with? t "//line ") l)
+                     (.add out {:line (long l) :text t})))
+                 (or (seq? f) (vector? f)) (doseq [x f] (walk x))
+                 (map? f) (doseq [x (vals f)] (walk x))
+                 :else nil))]
+    (doseq [d decls] (walk d))
+    (vec (sort-by :line (vec out)))))
+
+(defn- line-dirs!
+  "Gives code the //line directives that apply to function tree (gc's updateBase: a comment //line
+  FILE:LINE or FILE:LINE:COL makes the next line LINE of FILE, to the next directive or the file's
+  end; an empty FILE is ?? without COL, the file before with it), for its frames (GOI-SPEC.md,
+  \"Since v1: frames\"): its Go file's (go-file; the context's :line-dirs, every directive before
+  the function's end, between declarations and in other functions' bodies too), else its body's."
+  [code tree src-file go-file]
+  (when @code-frames?
+    (let [walk (fn walk [n]
+                 (cond
+                   (vector? n) (mapcat walk n)
+                   (map? n) (if (= :directive (:op n)) [n] (mapcat #(walk (get n %)) [:stmts :body :then :else :clauses :stmt]))
+                   :else nil))
+          end (code-end tree)
+          file-ds (when-let [lds (:line-dirs *ctx*)] (get @lds go-file))
+          ds (if file-ds
+               (cond->> file-ds end (filter #(< (long (:line %)) (long end))))
+               (->> (walk (:body tree))
+                    (filter #(and (string? (:text %))
+                                  (str/starts-with? (:text %) "//line ") (:line %)))
+                    (sort-by :line)))]
+      (when (seq ds)
+        (let [rows (loop [ds ds prev src-file acc []]
+                     (if-let [d (first ds)]
+                       (let [text (subs (:text d) 7)
+                             [f n] (or (when-let [[_ f n] (re-find #"^(.*):([0-9]+):[0-9]+$" text)]
+                                         [(if (= "" f) prev f) (Long/parseLong n)])
+                                       (when-let [[_ f n] (re-find #"^(.*):([0-9]+)$" text)]
+                                         [f (Long/parseLong n)]))]
+                         (if (and f (pos? (long n)))
+                           (recur (rest ds) f (conj acc [(long (:line d)) f n]))
+                           (recur (rest ds) prev acc)))
+                       acc))]
+          (when (seq rows)
+            (op "CodeLineDirs" code (oa (map #(long (nth % 0)) rows)) (oa (map #(str (nth % 1)) rows))
+                (oa (map #(long (nth % 2)) rows))))))))
+  code)
+
+(defn build-code
+  "The *goi.Code of a function node (:func, :fn, :body) with its signature sig; captures, the
+  cells it receives first (a literal's); a method's receiver (:recv, of type :recv-type or its
+  method object's) laid after the parameters and results."
+  [tree fname captures]
+  (let [sig (or (:sig tree) (sig-of (:type tree)))
+        gc-name (gc-func-name tree fname)
+        rty (or (:recv-type tree) (when (and (:obj tree) (e/o (:obj tree) :method)) (recv-type-of (:obj tree))))
+        {:keys [params results counts recv]} (slot-layout sig rty)
+        src (or (when-let [o (:obj tree)] (when-let [sf (:source *ctx*)] (sf (e/o o :file)))) (:src *fn*))
+        go-file (or (some-> (:obj tree) (e/o :file)) (:go-file *fn*))
+        f {:slots (volatile! (assoc counts :C 0)) :locs (IdentityHashMap.) :code (volatile! 2)
+           :defer (volatile! false) :targets [] :labels (HashMap.) :calls (IdentityHashMap.) :name fname
+           :src src :go-file go-file :has-defer (has-defer? (:body tree)) :gc-name gc-name :gc-lits (volatile! 0) :gc-lit (boolean (:gc-lit tree))
+           :plan (plan-fn tree)}]
+    (binding [*fn* f]
+      ;; the captured cells, the first C slots
+      (doseq [x captures]
+        (.put ^IdentityHashMap (:locs *fn*) x [:cell (new-slot! :C)]))
+      (let [pro (volatile! [])
+            epi (volatile! [])
+            ;; the argument slots of the parameters that moved into cells: dead once copied (liveness)
+            dead-args (volatile! [])
+            pobjs (:params tree)]
+        (doseq [[x [k s]] (map vector pobjs params)]
+          (when x
+            (if (cell-var? x)
+              (let [c (new-slot! :C)]
+                (vswap! pro conj (op (str "ProCell" (name k)) (long s) (long c) (desc (e/o x :type))))
+                (when (and (:plan *fn*) (#{:R :S} k)) (vswap! dead-args conj [k s]))
+                (.put ^IdentityHashMap (:locs *fn*) x [:cell c]))
+              (.put ^IdentityHashMap (:locs *fn*) x [:slot k s]))))
+        (when-let [x (:recv tree)]
+          (let [[k s] recv]
+            (if (cell-var? x)
+              (let [c (new-slot! :C)]
+                (vswap! pro conj (op (str "ProCell" (name k)) (long s) (long c) (desc (e/o x :type))))
+                (.put ^IdentityHashMap (:locs *fn*) x [:cell c]))
+              (.put ^IdentityHashMap (:locs *fn*) x [:slot k s]))))
+        (let [rs (vec (for [[r [k s]] (map vector (:results tree) results)]
+                        (let [x (:obj r) ty (or (:type r) (when x (e/o x :type)))]
+                          (cond
+                            (and x (cell-var? x))
+                            (let [c (new-slot! :C)]
+                              (vswap! pro conj (op "ProNewCell" (long c) (desc ty)))
+                              (vswap! epi conj (op "EpiCell" (long c) (long s) (desc ty)))
+                              (.put ^IdentityHashMap (:locs *fn*) x [:cell c])
+                              {:loc [:cell c] :type ty})
+                            :else
+                            (do (when (= k :R) (vswap! pro conj (op "ProZeroR" (long s) (desc ty))))
+                                (when x (.put ^IdentityHashMap (:locs *fn*) x [:slot k s]))
+                                {:loc [:slot k s] :type ty})))))]
+          (binding [*fn* (assoc *fn* :results rs)]
+            (let [body (stmt (:body tree))
+                  body (if (and @clear-op? (seq @dead-args))
+                         (op "Seq" (oa [(op "ClearSlots" (oa (for [[k s] @dead-args :when (= k :R)] (long s)))
+                                            (oa (for [[k s] @dead-args :when (= k :S)] (long s))) (oa []))
+                                        body])
+                             (oa []))
+                         body)
+                  {:keys [I F S R C]} @(:slots *fn*)]
+              (line-dirs! (code-frame! (op "NewCode" (long I) (long F) (long S) (long R) (long C) (oa @pro) body
+                                           (or @(:defer *fn*) (has-defer? (:body tree))) (oa @epi))
+                                       gc-name (:line tree) (code-end tree)
+                                       (or (seq (:params tree)) (:recv tree)))
+                          tree (second src) go-file))))))))
+
+(defn build-fn-lit
+  "A function literal's closure node (its code built now)."
+  [n]
+  (let [caps (free-locals n)
+        nm (str (:name *fn*) ".func" (swap! (:lit-count *ctx*) inc))
+        ;; gc's name: its enclosing function's, .funcN after a declared function's, .N after a
+        ;; literal's (the literals numbered per enclosing function)
+        gc-name (when-let [pn (:gc-name *fn*)]
+                  (str pn (if (:gc-lit *fn*) "." ".func") (vswap! (:gc-lits *fn*) inc)))
+        cell (op "FuncCell" nm (:name *ctx*) nil)
+        _ (when-let [[ns f] (:src *fn*)] (op "FuncSource" cell ns f))
+        code (build-code (cond-> (assoc n :gc-lit true) gc-name (assoc :gc-name gc-name)) nm caps)]
+    (op "SetCode" cell code nil)
+    (op "MakeClosure" cell (oa (map #(long (nth (loc %) 1)) caps)))))
+
+(defn build-func
+  "The code of a package-level function's checked tree (built on its first call, S18)."
+  [tree]
+  (when (nil? tree)
+    (unsupported! "a function without a body (assembly)" "out of scope: §1.1"))
+  (build-code tree (e/o (:obj tree) :name) []))
+
+(defn build-inits
+  "The code of a package's initialization: its variables' initializers in initialization order
+  (trees {:op :var-init :lhs :rhs}), as a function of no parameters. cell-of, when given: an
+  initializer's function cell (its file's), made its frame's function before it runs when it is
+  not the one before's (FrameFn: gc's package init function, one function whose lines are in each
+  initializer's file)."
+  [inits cell-of]
+  (let [f {:slots (volatile! {:I 0 :F 0 :S 0 :R 0 :C 0}) :locs (IdentityHashMap.) :code (volatile! 2)
+           :defer (volatile! false) :targets [] :labels (HashMap.) :calls (IdentityHashMap.) :name "init"
+           :gc-name (str (gc-prefix) ".init") :gc-lits (volatile! 0)}]
+    (binding [*fn* (assoc f :results [])]
+      (let [ss (vec (for [tr inits]
+                      (let [lhs (:lhs tr)
+                            places (mapv (fn [x] (if (= "_" (e/o x :name)) :blank {:op :place-global :obj x :type (e/o x :type)})) lhs)]
+                        ;; its Go file: its literals' //line directives (line-dirs!)
+                        (binding [*fn* (assoc *fn* :go-file (some-> (first lhs) (e/o :file)))]
+                          (assign-stmt {:lhs places :rhs (:rhs tr)})))))
+            ;; each initializer's line, its frame's (gc's package init function's lines)
+            lines (mapv #(long (or (:line %) (some-> (first (:lhs %)) (e/o :line)) 0)) inits)
+            ;; each file's cell before its initializers (cell-of)
+            [ss lines] (if cell-of
+                         (loop [ts inits ss ss ls lines cur ::none acc-s [] acc-l []]
+                           (if (empty? ts)
+                             [acc-s acc-l]
+                             (let [c (cell-of (first ts))
+                                   sw? (and c (not (identical? c cur)))]
+                               (recur (rest ts) (rest ss) (rest ls) (if sw? c cur)
+                                      (cond-> (if sw? (conj acc-s (op "FrameFn" c)) acc-s) true (conj (first ss)))
+                                      (cond-> (if sw? (conj acc-l 0) acc-l) true (conj (first ls)))))))
+                         [ss lines])
+            body (op "SeqL" (oa ss) (oa []) (oa (if (some pos? lines) lines [])))
+            {:keys [I F S R C]} @(:slots *fn*)
+            ls (filter pos? lines)]
+        (code-frame! (op "NewCode" (long I) (long F) (long S) (long R) (long C) (oa []) body (boolean @(:defer *fn*)) (oa []))
+                     (:gc-name f) (when (seq ls) (apply min ls)) (when (seq ls) (apply max ls)) false)))))
+
+;;; Generics: instances per type-argument list (§9.2, GR6)
+
+(defn isubst
+  "Type ty with the types of map m replaced: type parameters, and the local named types of a
+  generic declaration copied for an instance."
+  [ty m]
+  (cond
+    (empty? m) ty
+    (keyword? ty) ty
+    (contains? m ty) (get m ty)
+    (t/tparam? ty) ty
+    (t/named? ty) (let [i (t/info ty)]
+                    (if (seq (:targs i))
+                      ;; an instance of a local generic type: of the instance's copy of it (GR9c)
+                      (let [targs (mapv #(isubst % m) (:targs i))
+                            o (get m (:origin i) (:origin i))]
+                        (if (and (= targs (:targs i)) (identical? o (:origin i))) ty (decl/instantiate nil o targs)))
+                      ty))
+    :else
+    (let [terms (fn [ts] (if (= :all ts) :all (t/terms-norm (map (fn [[tl x]] [tl (isubst x m)]) ts))))]
+      (case (nth ty 0)
+        :pointer [:pointer (isubst (nth ty 1) m)]
+        :slice [:slice (isubst (nth ty 1) m)]
+        :array [:array (nth ty 1) (isubst (nth ty 2) m)]
+        :map [:map (isubst (nth ty 1) m) (isubst (nth ty 2) m)]
+        :chan [:chan (nth ty 1) (isubst (nth ty 2) m)]
+        :func [:func (mapv #(isubst % m) (nth ty 1)) (mapv #(isubst % m) (nth ty 2)) (nth ty 3)]
+        :struct [:struct (mapv #(update % :type isubst m) (nth ty 1))]
+        :interface [:interface (t/sort-methods (map #(update % :type isubst m) (nth ty 1)))
+                    (let [ts (nth ty 2)] (if (map? ts) (t/make-tset (terms (:terms ts)) (:comparable ts)) ts))]
+        :union [:union (terms (nth ty 1))]
+        :tuple (into [:tuple] (map #(isubst % m) (rest ty)))
+        ty))))
+
+(def ^:private type-keys #{:type :to :recv-type :sig :iface :tag-type :gtype})
+(def ^:private obj-keys #{:obj :recv :var})
+(def ^:private objs-keys #{:objs :params :lhs})
+(def ^:private skip-keys #{:form :method :refs :rmap :inst-form :id :label-id :goi/label :tparams :underlying})
+
+(defn- local-types
+  "The local named types a checked tree declares, in order."
+  [tree]
+  (let [out (java.util.ArrayList.)]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (do (when (and (= :local-type (:op x)) (t/named? (:type x))) (.add out (:type x)))
+                             (doseq [[k v] x :when (not (or (skip-keys k) (type-keys k)))] (walk v)))
+                (vector? x) (doseq [y x] (walk y))
+                :else nil))]
+      (walk tree))
+    (vec out)))
+
+(defn- resolve-on
+  "A method selection on a type parameter (an interface method of its constraint) resolved for
+  the instance's type T: the method T's method set has (§9.2): a method, or an interface's."
+  [n x]
+  (let [T (:type x)
+        mm (:method n)
+        r (t/lookup-impl T (= :variable (:mode x)) (:name mm) (:pkg mm))]
+    (case (:kind r)
+      :method (let [m (:obj r) ptr (e/o m :ptr-recv)
+                    adj (cond
+                          (and ptr (not (:indirect r))) :addr
+                          (and (not ptr) (:indirect r) (empty? (:via r)) (t/pointer? T)) :deref
+                          :else nil)]
+                (assoc (dissoc n :iface) :op :method :method m :recv x :recv-adjust adj :path (:index r) :via (:via r)
+                       :recv-type (:recv-type r)))
+      :iface-method (assoc n :method (:obj r) :iface (:iface r) :recv x :path (:index r) :via (:via r))
+      (throw (ex-info (str "goi's builder: no method " (:name mm) " of " (tstr T)) {})))))
+
+(defn inst-tree
+  "The checked tree of a generic declaration for the type arguments of map m (type parameter ->
+  type): every type substituted, its local variables and local named types copied with their
+  types, the method selections on its type parameters resolved, its constants represented at
+  their types (a float32's rounded), the sizes that depended on type parameters constant."
+  ([tree m] (inst-tree tree m nil))
+  ([tree m implicits]
+  (let [m (volatile! m)
+        objs (IdentityHashMap.)
+        ;; nodes copied once each: a node of several references (a call of several results)
+        ;; keeps one copy
+        copies (IdentityHashMap.)]
+    ;; the local named types first: one each per instance
+    (doseq [lt (local-types tree)]
+      (let [i (t/info lt)
+            ;; its runtime name gc's (noder's mangle): the instance's type arguments, its ·N (GR9c)
+            nt (t/new-named (assoc (select-keys i [:obj :name :pkg :pkg-name :local :goi/vargen]) :tparams (:tparams i)
+                                   :goi/implicits (vec implicits)))]
+        (vswap! m assoc lt nt)
+        (t/update-info! nt assoc :underlying (isubst (t/under lt) @m))))
+    (letfn [(ty [x] (isubst x @m))
+            (obj [x]
+              (cond
+                (not (e/obj? x)) (node x)
+                (not (e/o x :local?)) x
+                :else (or (.get objs x)
+                          (let [c (e/obj (assoc @x :type (when-let [t0 (e/o x :type)] (ty t0))))]
+                            (.put objs x c)
+                            c))))
+            (const-fix [n]
+              (if (and (= :constant (:mode n)) (not= :unknown (:val n)) (keyword? (t/under (:type n))))
+                (let [[v] (code/representation (:val n) (:type n) (t/under (:type n)))]
+                  (if (some? v) (assoc n :val v) n))
+                n))
+            (node [x]
+              (cond
+                (and (map? x) (.containsKey copies x)) (.get copies x)
+                (map? x)
+                (let [_ (.put copies x x)
+                      tp-recv (and (#{:iface-method} (:op x)) (t/tparam? (:iface x)))
+                      n (persistent!
+                         (reduce-kv
+                          (fn [acc k v]
+                            (assoc! acc k
+                                    (cond
+                                      (skip-keys k) v
+                                      (type-keys k) (if (or (vector? v) (keyword? v)) (ty v) v)
+                                      (= :targs k) (mapv ty v)
+                                      (= :types k) (mapv ty v)
+                                      (obj-keys k) (obj v)
+                                      (objs-keys k) (mapv obj v)
+                                      :else (node v))))
+                          (transient {}) x))
+                      n (if tp-recv (resolve-on n (:recv n)) n)
+                      n (if (and (= :call (:op n)) (#{:iface :method} (:kind n)) (#{:method :iface-method} (:op (:callee n))))
+                          (assoc n :kind (if (= :method (:op (:callee n))) :method :iface))
+                          n)
+                      ;; unsafe's sizes of types that depended on type parameters
+                      n (if (and (= :call (:op n)) (= :builtin (:kind n)) (#{"Sizeof" "Alignof" "Offsetof"} (:builtin n))
+                                 (not= :constant (:mode n)))
+                          (let [a (first (:args n)) at (:type a)]
+                            (assoc n :mode :constant
+                                   :val (case (:builtin n)
+                                          "Sizeof" (t/sizeof at)
+                                          "Alignof" (t/alignof at)
+                                          "Offsetof" (code/offsetof-value (first (t/deref-type (:type (:x a)))) (:path a)))))
+                          n)
+                      ;; a constant's conversion to a type parameter: constant in the instance
+                      n (if (and (= :conv (:op n)) (not= :constant (:mode n)) (= :constant (:mode (:x n)))
+                                 (t/const-type? (:to n)))
+                          (let [r (code/conversion {} (:form n) (:x n) (:to n))]
+                            (if (= :constant (:mode r)) (merge n (select-keys r [:mode :val])) n))
+                          n)
+                      n (const-fix n)]
+                  (.put copies x n)
+                  n)
+                (vector? x) (mapv node x)
+                :else x))]
+      (node tree)))))
+
+(defonce ^{:doc "The instances of generic functions and methods (§9.2): [object descriptors] -> *goi.Func."}
+  instances (java.util.concurrent.ConcurrentHashMap.))
+
+(defonce ^:private inst-gens (java.util.concurrent.ConcurrentHashMap.))
+
+(declare rt-sig)
+
+(declare sym-name)
+
+(defn rt-name
+  "A type's name as gc's runtime writes it in an instance's name (its type arguments: cmd/compile's
+  LinkString), an assertion's message: named types by package path, a function-scoped one with its
+  ·N, an instance's and a generic function's local type's type arguments in brackets (GR9c)."
+  [ty]
+  (let [ty (t/canon ty)]
+  (cond
+    (keyword? ty) (case ty :uint8 "uint8" :int32 "int32" (get t/basic-names ty (name ty)))
+    (t/named? ty) (let [i (t/info ty)
+                        p (:pkg i)]
+                    (cond (nil? p) (:name i)
+                          (#{"command-line-arguments" "main"} p) (str "main." (sym-name i true))
+                          :else (str p "." (sym-name i true))))
+    :else
+    (case (nth ty 0)
+      :pointer (str "*" (rt-name (nth ty 1)))
+      :slice (str "[]" (rt-name (nth ty 1)))
+      :array (str "[" (nth ty 1) "]" (rt-name (nth ty 2)))
+      :map (str "map[" (rt-name (nth ty 1)) "]" (rt-name (nth ty 2)))
+      :chan (str (case (nth ty 1) :both "chan " :send "chan<- " :recv "<-chan ") (rt-name (nth ty 2)))
+      :func (str "func" (rt-sig ty))
+      :interface (let [ms (nth ty 1)]
+                   (if (empty? ms)
+                     "interface {}"
+                     (str "interface { " (str/join "; " (for [m ms] (str (:name m) (rt-sig (:type m))))) " }")))
+      :struct (let [fs (nth ty 1)]
+                (if (empty? fs)
+                  "struct {}"
+                  (str "struct { " (str/join "; " (for [f fs]
+                                                    (str (if (:embedded f) "" (str (:name f) " ")) (rt-name (:type f))
+                                                         (when (:tag f) (str " " (pr-str (c/value-text (:tag f))))))))
+                       " }")))
+      (tstr ty)))))
+
+(defn- rt-sig
+  "A signature's text as gc's runtime writes it: (params) results."
+  [[_ ps rs variadic]]
+  (str "(" (str/join ", " (map-indexed (fn [i p] (if (and variadic (= i (dec (count ps)))) (str "..." (rt-name (nth p 1))) (rt-name p))) ps)) ")"
+       (case (count rs)
+         0 ""
+         1 (str " " (rt-name (first rs)))
+         (str " (" (str/join ", " (map rt-name rs)) ")"))))
+
+(defn- sym-name
+  "A named type's symbol as gc's noder names it (reader.go's mangle): its name, then in brackets
+  the type arguments of the generic function it is local to (an instance's copy of it,
+  :goi/implicits), ';', and its own (an instance's), each by rt-name; with vargen? a function-scoped
+  type's ·N after them (writer.go's qualifiedIdent), which the runtime's name of the type itself
+  leaves out (types/fmt.go's SplitVargenSuffix)."
+  [i vargen?]
+  (let [oi (if-let [o (:origin i)] (t/info o) i)
+        im (:goi/implicits oi)
+        own (:targs i)]
+    (str (:name i)
+         (when (or (seq im) (seq own))
+           (str "[" (str/join "," (map rt-name im)) (when (and (seq im) (seq own)) ";") (str/join "," (map rt-name own)) "]"))
+         (when (and vargen? (:local oi) (:goi/vargen oi)) (str "·" (:goi/vargen oi))))))
+
+(defn inst-type-name
+  "A generic type's instance's name, as gc's runtime names it: pkg.T[args] (GC31), and a generic
+  function's local type's: pkg.T[implicit args;args] (GR9c)."
+  [ty]
+  (let [i (t/info ty)]
+    (str (:pkg-name i) "." (sym-name i false))))
+
+(defn inst-gen
+  "The generation of a generic type's instance: one per origin and type arguments' descriptors,
+  so that the instances' descriptors (interned by package, name and generation) are distinct."
+  [ty]
+  (let [i (t/info ty)
+        o (:origin i)
+        oi (t/info o)
+        og (cond (:local oi) (local-gen-of o) (compiled? (:pkg oi)) 1 :else ((:gen *ctx*) o))
+        k [(:pkg oi) (:name oi) og (mapv desc (:targs i))]]
+    (or (.get ^java.util.concurrent.ConcurrentHashMap inst-gens k)
+        (let [g (swap! local-gen inc)]
+          (or (.putIfAbsent ^java.util.concurrent.ConcurrentHashMap inst-gens k g) g)))))
+
+(defn- instance-name
+  "An instance's function name in traces, gc's: F[...], (*T[...]).M."
+  [x]
+  (if (e/o x :method)
+    (let [rn (:name (t/info (e/o x :recv-named)))
+          base (str rn (if (seq (e/o x :rtparams)) "[...]" ""))
+          mn (str (e/o x :name) (if (seq (e/o x :tparams)) "[...]" ""))]
+      (if (e/o x :ptr-recv) (str "(*" base ")." mn) (str base "." mn)))
+    (str (e/o x :name) "[...]")))
+
+(defn- build-instance
+  "The code of generic function or method x's instance for targs (its receiver's type arguments
+  first, then its own)."
+  [x targs nm]
+  (let [d (e/o x :decl)
+        tree (:tree @d)
+        _ (when-not tree
+            (unsupported! (str "the generic function " (e/o x :pkg) "." nm " (its body is not in the forms)") "GR6"))
+        tps (vec (concat (e/o x :rtparams) (e/o x :tparams)))
+        m (zipmap tps targs)
+        tree (inst-tree tree m targs)
+        tree (if (e/o x :method) (assoc tree :recv-type (isubst (:type (:recv @d)) m)) tree)]
+    (build-code tree nm [])))
+
+(declare instance-cell*)
+
+(defn instance-cell
+  "The *goi.Func of generic function or method x instantiated with targs: one per type-argument
+  list (by their descriptors, G7 (a): no body shared between lists), its code built by its
+  package's build context (:ctx-of) on its first call, or now when building eagerly. GR8a:
+  reflect.TypeFor of an interpreted interface is reflect's goiNilType (nil, GC62 (a))."
+  [x targs]
+  (try (instance-cell* x targs)
+       (catch arbace.lang.ExceptionInfo ex
+         (if-let [nx (::nil-type (ex-data ex))]
+           (instance-cell* nx targs)
+           (throw ex)))))
+
+(defn- instance-cell*
+  [x targs]
+  ;; reflect.TypeFor of an interpreted interface (GR8a, GC62 (a)): its reflect type would be any
+  ;; (§5.2), so Implements would hold for every type
+  (when (and (= "reflect" (e/o x :pkg)) (= "TypeFor" (e/o x :name)))
+    (let [ty (first targs)]
+      (when (and (t/interface? ty)
+                 (not (and (t/named? ty) (let [i (t/info ty)]
+                                           (or (and (nil? (:pkg i)) (= "error" (:name i)))
+                                               (and (compiled? (:pkg i)) (t/exported? (:name i)) (not (inst-type? ty)))))))
+                 (seq (nth (t/under ty) 1)))
+        ;; nil: Implements(nil) panics where it is asked, never true for every type; the
+        ;; reflect forms' goiNilType (the list's :replace) of the same signature
+        (if-let [nx (some-> (:pkg-scope *ctx*) (apply ["reflect"]) (get "goiNilType"))]
+          (throw (ex-info "goi: TypeFor of an interpreted interface" {::nil-type nx}))
+          (unsupported! (str "reflect.TypeFor of the interpreted interface " (tstr ty)
+                             ": its reflect type is any (§5.2)") "G8")))))
+  (let [k [x (mapv desc targs)]
+        ^java.util.concurrent.ConcurrentHashMap reg instances]
+    (or (.get reg k)
+        (let [eager (:eager *ctx*)
+              ctx (assoc ((:ctx-of *ctx*) (e/o x :pkg)) :eager eager)
+              nm (instance-name x)
+              cell (op "FuncCell" nm (:name ctx) nil)]
+          (if-let [prev (.putIfAbsent reg k cell)]
+            prev
+            (do (when-let [[ns f] (when-let [sf (:source ctx)] (sf (e/o x :file)))] (op "FuncSource" cell ns f))
+                (if eager
+                  (op "SetCode" cell (with-ctx ctx #(build-instance x targs nm)) nil)
+                  (op "SetCode" cell nil (lazily (fn [] (with-ctx ctx #(build-instance x targs nm))))))
+                cell))))))

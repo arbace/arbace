@@ -1,0 +1,296 @@
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/decompose/FastExtendedPostdominanceHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'decompiler.modules.decompiler.decompose)
+
+(import '(decompiler.modules.decompiler StatEdge)
+        '(decompiler.modules.decompiler.stats GeneralStatement Statement)
+        '(decompiler.util InterpreterUtil)
+        '(decompiler.util.collections.fixed FastFixedSet FastFixedSetFactory)
+        '(java.util ArrayDeque
+                    ArrayList
+                    Collections
+                    Deque
+                    HashMap
+                    HashSet
+                    Iterator
+                    LinkedHashMap
+                    LinkedHashSet
+                    List
+                    Map$Entry
+                    Set)
+        '(java.util.function Function))
+
+(defclass ^:public FastExtendedPostdominanceHelper
+  (field ^:private ^{:tag (List Statement)} lstReversePostOrderList)
+
+  (field ^:private ^{:tag (HashMap Integer (FastFixedSet Integer))} mapSupportPoints
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^:final ^{:tag (HashMap Integer (FastFixedSet Integer))} mapExtPostdominators
+    (^:diamond LinkedHashMap.))
+
+  (field ^:private ^Statement statement)
+
+  (field ^:private ^{:tag (FastFixedSetFactory Integer)} factory)
+
+  (method ^:public getExtendedPostdominators ^{:tag (HashMap Integer (Set Integer))} [this
+                                                                                      ^Statement statement]
+    (when-not (instance? GeneralStatement statement)
+      (throw (IllegalStateException.
+               "Cannot find extended post dominators of non generalized statement")))
+    (set! (.-statement this) statement)
+    (let [^{:tag (HashSet Integer)} set (^:diamond LinkedHashSet.)]
+      (for-each [^Statement st (.getStats statement)] (.add set (Integer/valueOf (.-id st))))
+      (set! (.-factory this) (FastFixedSetFactory/create set))
+      (set! (.-lstReversePostOrderList this) (.getReversePostOrderList statement))
+      (.calcDefaultReachableSets this)
+      (.removeErroneousNodes this)
+      (let [filter (DominatorTreeExceptionFilter. statement)]
+        (.initialize filter)
+        (.filterOnExceptionRanges this filter)
+        (.filterOnDominance this filter)
+        (.addSupportedComponents this filter)
+        (let [^{:tag (Set (Map$Entry Integer (FastFixedSet Integer)))} entries (.entrySet
+                                                                                 (.-mapExtPostdominators
+                                                                                   this))
+              ^{:tag (HashMap Integer (Set Integer))} res (^:diamond HashMap. (.size entries))]
+          (for-each [^{:tag (Map$Entry Integer (FastFixedSet Integer))} entry entries]
+            (let [^{:tag (List Integer)} lst (^:diamond ArrayList.
+                                               (.toPlainSet (cast FastFixedSet (.getValue entry))))]
+              (Collections/sort lst)
+              (.put res (cast Integer (.getKey entry)) (^:diamond LinkedHashSet. lst))))
+          res))))
+
+  (method ^:private addSupportedComponents ^void [this ^DominatorTreeExceptionFilter filter]
+    (let [schelp (StrongConnectivityHelper. (.-statement this))]
+      (for-each [^{:tag (List Statement)} comp (.getComponents schelp)]
+        (let [supcomp (SupportComponent/identify
+                        comp
+                        (.-mapSupportPoints this)
+                        (.getDomEngine filter))]
+          (when (some? supcomp)
+            (for-each [^Statement st (.-stats supcomp)]
+              (when-not (identical? st (.-supportedPoint supcomp))
+                (.add (cast FastFixedSet
+                            (.computeIfAbsent (.-mapExtPostdominators this)
+                                              (Integer/valueOf (.-id st))
+                                              (lambda Function ^FastFixedSet [^Integer i]
+                                                (.createEmptySet (.-factory this)))))
+                      (Integer/valueOf (.-id (.-supportedPoint supcomp)))))))))))
+
+  (method ^:private filterOnDominance ^void [this ^DominatorTreeExceptionFilter filter]
+    (let [engine (.getDomEngine filter)
+          ^{:tag (Deque Statement)} stack (^:diamond ArrayDeque.)
+          ^{:tag (Deque (FastFixedSet Integer))} stackPath (^:diamond ArrayDeque.)
+          ^{:tag (Set Statement)} setVisited (^:diamond HashSet.)]
+      (for-each [^int head (^:diamond HashSet. (.keySet (.-mapExtPostdominators this)))]
+        (let [^{:tag (FastFixedSet Integer)} setPostdoms (cast
+                                                           FastFixedSet
+                                                           (.get
+                                                             (.-mapExtPostdominators this)
+                                                             (Integer/valueOf head)))]
+          (.clear stack)
+          (.clear stackPath)
+          (.add
+            stack
+            (cast Statement (.getWithKey (.getStats (.-statement this)) (Integer/valueOf head))))
+          (.add stackPath (.createEmptySet (.-factory this)))
+          (.clear setVisited)
+          (.add setVisited (cast Statement (.getFirst stack)))
+          (while (not (.isEmpty stack))
+            (let [stat (cast Statement (.removeFirst stack))
+                  ^{:tag (FastFixedSet Integer)} path (cast FastFixedSet (.removeFirst stackPath))]
+              (when-not (.containsKey setPostdoms (Integer/valueOf (.-id stat)))
+                (throw (IllegalStateException. "Inconsistent statement structure!")))
+              (when (.contains setPostdoms (Integer/valueOf (.-id stat)))
+                (.add path (Integer/valueOf (.-id stat))))
+              (when-not (.contains path setPostdoms)
+                (if (.isDominator engine (Integer/valueOf (.-id stat)) (Integer/valueOf head))
+                    (for-each [^StatEdge edge (.getSuccessorEdges stat 1)]
+                      (let [destination (.getDestination edge)]
+                        (when-not (.contains setVisited destination)
+                          (.add stack destination)
+                          (.add stackPath (.getCopy path))
+                          (.add setVisited destination))))
+                    (.complement setPostdoms path)))))
+          (when (.isEmpty setPostdoms)
+            (.remove (.-mapExtPostdominators this) (Integer/valueOf head)))))))
+
+  (method ^:private filterOnExceptionRanges ^void [this ^DominatorTreeExceptionFilter filter]
+    (for-each [^int head (^:diamond HashSet. (.keySet (.-mapExtPostdominators this)))]
+      (let [^{:tag (FastFixedSet Integer)} set (cast
+                                                 FastFixedSet
+                                                 (.get
+                                                   (.-mapExtPostdominators this)
+                                                   (Integer/valueOf head)))
+            ^{:tag (Iterator Integer)} it (.iterator set)]
+        (while (.hasNext it)
+          (let [next (cast Integer (.next it))]
+            (when-not (.acceptStatementPair filter (Integer/valueOf head) next) (.remove it))))
+        (when (.isEmpty set) (.remove (.-mapExtPostdominators this) (Integer/valueOf head))))))
+
+  (method ^:private removeErroneousNodes ^void [this]
+    (set! (.-mapSupportPoints this) (^:diamond HashMap.))
+    (.calcReachabilitySuppPointsEx this)
+    (.iterateReachability
+      this
+      (lambda IReachabilityAction ^boolean [^Statement node ^HashMap mapSets]
+        (let [nodeid (Integer/valueOf (.-id node))
+              ^{:tag (FastFixedSet Integer)} setReachability (cast
+                                                               FastFixedSet
+                                                               (.get mapSets nodeid))
+              ^{:tag (List (FastFixedSet Integer))} lstPredSets (^:diamond ArrayList.)]
+          (for-each [^StatEdge prededge (.getPredecessorEdges node 1)]
+            (let [^:mutable ^{:tag (FastFixedSet Integer)} setPred (cast
+                                                                     FastFixedSet
+                                                                     (.get
+                                                                       mapSets
+                                                                       (Integer/valueOf
+                                                                         (.-id
+                                                                           (.getSource prededge)))))]
+              (when (nil? setPred)
+                (set! setPred
+                      (cast FastFixedSet
+                            (.get (.-mapSupportPoints this)
+                                  (Integer/valueOf (.-id (.getSource prededge)))))))
+              (.add lstPredSets setPred)))
+          (for-each [^int id setReachability]
+            (let [^{:tag (FastFixedSet Integer)} setReachabilityCopy (.getCopy setReachability)
+                  ^{:tag (FastFixedSet Integer)} setIntersection (.createEmptySet (.-factory this))
+                  ^:mutable isIntersectionInitialized false]
+              (for-each [^{:tag (FastFixedSet Integer)} predset lstPredSets]
+                (when (.contains predset (Integer/valueOf id))
+                  (if isIntersectionInitialized
+                      (.intersection setIntersection predset)
+                      (do (.union setIntersection predset) (set! isIntersectionInitialized true)))))
+              (if (== nodeid id) (.remove setIntersection nodeid) (.add setIntersection nodeid))
+              (.complement setReachabilityCopy setIntersection)
+              (.complement (cast FastFixedSet
+                                 (.get (.-mapExtPostdominators this) (Integer/valueOf id)))
+                           setReachabilityCopy)))
+          false))
+      1)
+    (let [^{:tag (FastFixedSet Integer)} setHandlers (.createEmptySet (.-factory this))
+          ^:mutable handlerfound false]
+      (for-each [^Statement stat (.getStats (.-statement this))]
+        (when (and (.isEmpty (.getPredecessorEdges stat 1073741824))
+                   (not (.isEmpty (.getPredecessorEdges stat 2))))
+          (.add setHandlers (Integer/valueOf (.-id stat)))
+          (set! handlerfound true)))
+      (when handlerfound
+        (for-each [^{:tag (FastFixedSet Integer)} set (.values (.-mapExtPostdominators this))]
+          (.complement set setHandlers)))))
+
+  (method ^:private calcDefaultReachableSets ^void [this]
+    (let [^int edgetype 3]
+      (.calcReachabilitySuppPoints this edgetype)
+      (for-each [^Statement stat (.getStats (.-statement this))]
+        (.put (.-mapExtPostdominators this)
+              (Integer/valueOf (.-id stat))
+              (.createEmptySet (.-factory this))))
+      (.iterateReachability this
+                            (lambda IReachabilityAction ^boolean [^Statement node ^HashMap mapSets]
+                              (let [nodeid (Integer/valueOf (.-id node))]
+                                (for-each [^int id (cast FastFixedSet (.get mapSets nodeid))]
+                                  (.add (cast FastFixedSet
+                                              (.get
+                                                (.-mapExtPostdominators this)
+                                                (Integer/valueOf id)))
+                                        nodeid))
+                                false))
+                            edgetype)))
+
+  (method ^:private calcReachabilitySuppPoints ^void [this ^int edgetype]
+    (.iterateReachability
+      this
+      (lambda IReachabilityAction ^boolean [^Statement node ^HashMap mapSets]
+        (for-each [^StatEdge sucedge (.getAllSuccessorEdges node)]
+          (when (and (not (== (bit-and-int (.getType sucedge) edgetype) 0))
+                     (.containsKey mapSets (Integer/valueOf (.-id (.getDestination sucedge)))))
+            (let [^{:tag (FastFixedSet Integer)} setReachability (cast
+                                                                   FastFixedSet
+                                                                   (.get
+                                                                     mapSets
+                                                                     (Integer/valueOf (.-id node))))]
+              (when-not (InterpreterUtil/equalObjects
+                          setReachability
+                          (.get (.-mapSupportPoints this) (Integer/valueOf (.-id node))))
+                (.put (.-mapSupportPoints this) (Integer/valueOf (.-id node)) setReachability)
+                (return true)))))
+        false)
+      edgetype))
+
+  (method ^:private calcReachabilitySuppPointsEx ^void [this]
+    (.iterateReachability
+      this
+      (lambda IReachabilityAction ^boolean [^Statement node ^HashMap mapSets]
+        (for-each [^StatEdge sucedge (.getAllSuccessorEdges node)]
+          (when (or (not (== (bit-and-int (.getType sucedge) 1) 0))
+                    (and (not (== (bit-and-int (.getType sucedge) 8) 0))
+                         (identical? (.getDestination sucedge) (.-statement this))))
+            (let [^Statement destination (if (and
+                                               (== (.getType sucedge) 8)
+                                               (identical?
+                                                 (.getDestination sucedge)
+                                                 (.-statement this)))
+                                             (.getFirst (.getDestination sucedge))
+                                             (.getDestination sucedge))]
+              (when (.containsKey mapSets (Integer/valueOf (.-id destination)))
+                (let [^{:tag (FastFixedSet Integer)} setReachability (cast
+                                                                       FastFixedSet
+                                                                       (.get
+                                                                         mapSets
+                                                                         (Integer/valueOf
+                                                                           (.-id node))))]
+                  (when-not (InterpreterUtil/equalObjects
+                              setReachability
+                              (.get (.-mapSupportPoints this) (Integer/valueOf (.-id node))))
+                    (.put (.-mapSupportPoints this) (Integer/valueOf (.-id node)) setReachability)
+                    (return true)))))))
+        false)
+      1))
+
+  (method ^:private iterateReachability ^void [this ^IReachabilityAction action ^int edgetype]
+    (let [^{:tag (HashMap Integer (FastFixedSet Integer))} mapSets (^:diamond HashMap.)
+          ^:mutable ^boolean iterate false]
+      (loop []
+        (set! iterate false)
+        (.clear mapSets)
+        (for-each [^Statement stat (.-lstReversePostOrderList this)]
+          (let [^{:tag (FastFixedSet Integer)} set (.createEmptySet (.-factory this))]
+            (.add set (Integer/valueOf (.-id stat)))
+            (for-each [^StatEdge prededge (.getAllPredecessorEdges stat)]
+              (when-not (== (bit-and-int (.getType prededge) edgetype) 0)
+                (let [pred (.getSource prededge)
+                      ^:mutable ^{:tag (FastFixedSet Integer)} setPred (cast
+                                                                         FastFixedSet
+                                                                         (.get
+                                                                           mapSets
+                                                                           (Integer/valueOf
+                                                                             (.-id pred))))]
+                  (when (nil? setPred)
+                    (set! setPred
+                          (cast FastFixedSet
+                                (.get (.-mapSupportPoints this) (Integer/valueOf (.-id pred))))))
+                  (when (some? setPred) (.union set setPred)))))
+            (.put mapSets (Integer/valueOf (.-id stat)) set)
+            (when (some? action)
+              (set! iterate (let [a-1 iterate b-2 (.action action stat mapSets)] (or a-1 b-2))))
+            (for-each [^StatEdge prededge (.getAllPredecessorEdges stat)]
+              (when-not (== (bit-and-int (.getType prededge) edgetype) 0)
+                (let [pred (.getSource prededge)]
+                  (when (.containsKey mapSets (Integer/valueOf (.-id pred)))
+                    (let [^:mutable remstat true]
+                      (for-each [^StatEdge sucedge (.getAllSuccessorEdges pred)]
+                        (when (and (not (== (bit-and-int (.getType sucedge) edgetype) 0))
+                                   (not (.containsKey
+                                          mapSets
+                                          (Integer/valueOf (.-id (.getDestination sucedge))))))
+                          (set! remstat false)
+                          (break)))
+                      (when remstat (.put mapSets (Integer/valueOf (.-id pred)) nil)))))))))
+        (when iterate (recur)))))
+
+  (defclass ^:private ^:interface IReachabilityAction
+    (method action ^boolean [this ^Statement var1
+                             ^{:tag (HashMap Integer (FastFixedSet Integer))} var2])))

@@ -1,0 +1,120 @@
+;; Converted from jdk26u src/java.base/share/classes/java/nio/BufferCleaner.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'java.nio)
+
+(import '(java.lang.ref PhantomReference Reference ReferenceQueue)
+        '(java.util Objects)
+        '(jdk.internal.misc InnocuousThread)
+        '(sun.nio Cleaner))
+
+(defclass BufferCleaner
+  (defclass ^:private ^:static ^:final PhantomCleaner
+    :extends (PhantomReference Object)
+    :implements [Cleaner]
+
+    (field ^:private ^:final ^Runnable action)
+
+    (field ^BufferCleaner$CleanerList$Node node)
+
+    (field ^int index)
+
+    (constructor ^:public [this obj ^Runnable action]
+      (super. obj queue)
+      (set! (.-action this) action))
+
+    (method ^:public clean ^void [this]
+      (when (.remove cleanerList this)
+        (.clear this)
+        (try
+          (.run action)
+          (catch Throwable x
+            (when (some? System/err)
+              (.printStackTrace (Error. "nio Cleaner terminated abnormally" x)))
+            (System/exit 1))))))
+
+  (defclass ^:static ^:final CleanerList
+    (field ^:static ^:final ^int NODE_CAPACITY 4096)
+
+    (field ^:private ^Node head)
+
+    (field ^:private ^Node cache)
+
+    (constructor ^:public [this] (set! (.-head this) (Node.)))
+
+    (method ^:public ^:synchronized insert ^void [this ^PhantomCleaner phc]
+      (when (== (.-size head) NODE_CAPACITY)
+        (let [^:mutable ^Node newHead nil]
+          (if (some? cache) (do (set! newHead cache) (set! cache nil)) (set! newHead (Node.)))
+          (set! (.-next newHead) head)
+          (set! head newHead)))
+      (java-assert (< (.-size head) NODE_CAPACITY))
+      (let [^:final lastIndex (.-size head)]
+        (set! (.-node phc) head)
+        (set! (.-index phc) lastIndex)
+        (aset (.-arr head) lastIndex phc)
+        (set! (.-size head) (unchecked-inc-int (.-size head)))))
+
+    (method ^:public ^:synchronized remove ^boolean [this ^PhantomCleaner phc]
+      (if (nil? (.-node phc))
+          false
+          (do
+            (java-assert (identical? (aget (.-arr (.-node phc)) (.-index phc)) phc))
+            (let [^:final lastIndex (unchecked-subtract-int (.-size head) 1)]
+              (java-assert (>= lastIndex 0))
+              (when (or (not (identical? head (.-node phc))) (not (== (.-index phc) lastIndex)))
+                (let [mover (aget (.-arr head) lastIndex)]
+                  (set! (.-node mover) (.-node phc))
+                  (set! (.-index mover) (.-index phc))
+                  (aset (.-arr (.-node phc)) (.-index phc) mover)))
+              (set! (.-node phc) nil)
+              (aset (.-arr head) lastIndex nil)
+              (set! (.-size head) (unchecked-dec-int (.-size head)))
+              (when (and (== (.-size head) 0) (some? (.-next head)))
+                (let [newHead (.-next head)]
+                  (when (nil? cache) (set! cache head) (set! (.-next cache) nil))
+                  (set! head newHead)))
+              true))))
+
+    (defclass ^:static Node
+      (field ^:final ^PhantomCleaner/1 arr (new PhantomCleaner/1 NODE_CAPACITY))
+
+      (field ^int size)
+
+      (field ^Node next)))
+
+  (defclass ^:private ^:static ^:final CleaningRunnable
+    :implements [Runnable]
+
+    (constructor ^:public [this])
+
+    (method ^:public run ^void [this]
+      (while true
+        (try (let [c (cast Cleaner (.remove queue))] (.clean c)) (catch InterruptedException e)))))
+
+  (method ^:public ^:static tryCleaning ^boolean []
+    (let [c (cast Cleaner (.poll queue))] (if (nil? c) false (do (.clean c) true))))
+
+  (field ^:private ^:static ^:final ^CleanerList cleanerList (CleanerList.))
+
+  (field ^:private ^:static ^:final ^{:tag (ReferenceQueue Object)} queue
+    (^{:type-args [Object]} ReferenceQueue.))
+
+  (field ^:private ^:static ^Thread cleaningThread)
+
+  (method ^:private ^:static startCleaningThreadIfNeeded ^void []
+    (locking cleanerList
+      (when (some? cleaningThread) (return))
+      (set! cleaningThread (InnocuousThread/newThread (CleaningRunnable.))))
+    (.setDaemon cleaningThread true)
+    (.start cleaningThread))
+
+  (constructor ^:private [this])
+
+  (method ^:public ^:static register ^Cleaner [obj ^Runnable action]
+    (Objects/requireNonNull obj "obj")
+    (Objects/requireNonNull action "action")
+    (BufferCleaner/startCleaningThreadIfNeeded)
+    (let [cleaner (PhantomCleaner. obj action)]
+      (.insert cleanerList cleaner)
+      (Reference/reachabilityFence obj)
+      cleaner)))

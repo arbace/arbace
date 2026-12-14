@@ -1,0 +1,124 @@
+;; Converted from jdk26u src/jdk.crypto.cryptoki/share/classes/sun/security/pkcs11/P11PBECipher.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'sun.security.pkcs11)
+
+(import '(java.security AlgorithmParameters
+                        InvalidAlgorithmParameterException
+                        InvalidKeyException
+                        Key
+                        NoSuchAlgorithmException
+                        SecureRandom)
+        '(java.security.spec AlgorithmParameterSpec InvalidKeySpecException)
+        '(javax.crypto BadPaddingException
+                       CipherSpi
+                       IllegalBlockSizeException
+                       NoSuchPaddingException
+                       ShortBufferException)
+        '(sun.security.jca JCAUtil)
+        '(sun.security.pkcs11.wrapper PKCS11Constants PKCS11Exception)
+        '(sun.security.util PBEUtil$PBES2Params))
+
+(defclass ^:final P11PBECipher
+  :extends CipherSpi
+
+  (field ^:private ^:final ^Token token)
+
+  (field ^:private ^:final ^String pbeAlg)
+
+  (field ^:private ^:final ^P11Cipher cipher)
+
+  (field ^:private ^:final ^int blkSize)
+
+  (field ^:private ^:final ^P11SecretKeyFactory$PBEKeyInfo svcPbeKi)
+
+  (field ^:private ^:final ^PBEUtil$PBES2Params pbes2Params (PBEUtil$PBES2Params.))
+
+  (constructor :throws [PKCS11Exception NoSuchAlgorithmException] [this ^Token token ^String pbeAlg
+                                                                   ^long cipherMech]
+    (super.)
+    (let [^:mutable ^String cipherTrans nil]
+      (if (or (== cipherMech PKCS11Constants/CKM_AES_CBC_PAD)
+              (== cipherMech PKCS11Constants/CKM_AES_CBC))
+          (set! cipherTrans "AES/CBC/PKCS5Padding")
+          (throw (NoSuchAlgorithmException. "Cipher transformation not supported.")))
+      (set! cipher (P11Cipher. token cipherTrans cipherMech))
+      (set! blkSize (.engineGetBlockSize cipher))
+      (set! (.-pbeAlg this) pbeAlg)
+      (set! svcPbeKi (P11SecretKeyFactory/getPBEKeyInfo pbeAlg))
+      (java-assert (some? svcPbeKi) "algorithm must be in KeyInfo map")
+      (set! (.-token this) token)))
+
+  (method ^:protected engineSetMode :throws [NoSuchAlgorithmException] ^void [this ^String mode]
+    (.engineSetMode cipher mode))
+
+  (method ^:protected engineSetPadding :throws [NoSuchPaddingException] ^void [this ^String padding]
+    (.engineSetPadding cipher padding))
+
+  (method ^:protected engineGetBlockSize ^int [this]
+    (.engineGetBlockSize cipher))
+
+  (method ^:protected engineGetOutputSize ^int [this ^int inputLen]
+    (.engineGetOutputSize cipher inputLen))
+
+  (method ^:protected engineGetIV ^byte/1 [this] (.engineGetIV cipher))
+
+  (method ^:protected engineGetParameters ^AlgorithmParameters [this]
+    (.getAlgorithmParameters pbes2Params
+                             blkSize
+                             pbeAlg
+                             (P11Util/getSunJceProvider)
+                             (JCAUtil/getSecureRandom)))
+
+  (method ^:protected engineInit :throws [InvalidKeyException] ^void [this ^int opmode ^Key key
+                                                                      ^SecureRandom random]
+    (try
+      (.engineInit this opmode key (cast AlgorithmParameterSpec nil) random)
+      (catch InvalidAlgorithmParameterException e
+        (throw (InvalidKeyException. "requires PBE parameters" e)))))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^int opmode
+                                                                                                         ^:mutable ^Key key
+                                                                                                         ^AlgorithmParameterSpec params
+                                                                                                         ^SecureRandom random]
+    (let [pbeSpec (.getPBEKeySpec pbes2Params blkSize (.-keyLen svcPbeKi) opmode key params random)]
+      (try
+        (let [derivedKey (P11SecretKeyFactory/derivePBEKey token pbeSpec svcPbeKi)]
+          (.clearPassword derivedKey)
+          (set! key derivedKey))
+        (catch InvalidKeySpecException e (throw (InvalidKeyException. e)))
+        (finally (.clearPassword pbeSpec)))
+      (.engineInit cipher opmode key (.getIvSpec pbes2Params) random)))
+
+  (method ^:protected engineInit :throws [InvalidKeyException InvalidAlgorithmParameterException] ^void [this
+                                                                                                         ^int opmode
+                                                                                                         ^Key key
+                                                                                                         ^AlgorithmParameters params
+                                                                                                         ^SecureRandom random]
+    (.engineInit this opmode key (PBEUtil$PBES2Params/getParameterSpec params) random))
+
+  (method ^:protected engineUpdate ^byte/1 [this ^byte/1 input ^int inputOffset ^int inputLen]
+    (.engineUpdate cipher input inputOffset inputLen))
+
+  (method ^:protected engineUpdate :throws [ShortBufferException] ^int [this ^byte/1 input
+                                                                        ^int inputOffset
+                                                                        ^int inputLen ^byte/1 output
+                                                                        ^int outputOffset]
+    (.engineUpdate cipher input inputOffset inputLen output outputOffset))
+
+  (method ^:protected engineDoFinal :throws [IllegalBlockSizeException BadPaddingException] ^byte/1 [this
+                                                                                                     ^byte/1 input
+                                                                                                     ^int inputOffset
+                                                                                                     ^int inputLen]
+    (.engineDoFinal cipher input inputOffset inputLen))
+
+  (method ^:protected engineDoFinal :throws [ShortBufferException
+                                             IllegalBlockSizeException
+                                             BadPaddingException] ^int [this ^byte/1 input
+                                                                        ^int inputOffset
+                                                                        ^int inputLen ^byte/1 output
+                                                                        ^int outputOffset]
+    (.engineDoFinal cipher input inputOffset inputLen output outputOffset))
+
+  (method ^:protected engineGetKeySize ^int [this ^Key key]
+    (.-keyLen svcPbeKi)))

@@ -1,0 +1,1705 @@
+#!/bin/bash
+# Arbace as a static Go executable (B1a; doc/go/EVAL-NOTES.md, doc/go/EXEC-NOTES.md): run it
+# (any arbace.main option: -e, -m, a script, - for stdin, none for the REPL), build it, or
+# smoke-test it. Since standalone S4 (doc/STANDALONE-NOTES.md, "S4: the JVM removed") the build is
+# Go-hosted: j2g and repr/go run on the host executable (bin/lib/host.bash: stage 0, built from the
+# Go-source seed by bin/seed --build, unless ARBACE_HOST_EXE names another).
+#
+# Usage: bin/arbace-go [ARG...]        run target/arbace-go/<arch>/arbace (built first when
+#                                      missing); arm64 runs under qemu-aarch64
+#        bin/arbace-go --build         translate (bin/j2g --program, on the host executable) and
+#                                      build the executables of $ARBACE_GO_ARCHES into
+#                                      target/arbace-go/<arch>/arbace
+#        bin/arbace-go --build --pgo   the same, then a profile-guided build (doc/go/SPEED-NOTES.md):
+#                                      the host's executable runs test/arbace-go-pgo.ae with a
+#                                      CPU profile (target/arbace-go/pgo.pprof), and every
+#                                      executable is built again with it (go build -pgo)
+#        bin/arbace-go --build-tests [DIR]
+#                                      the test build (doc/go/EVAL-NOTES.md, "The suite's Java
+#                                      fixtures"): the same program with the Java forms of DIR
+#                                      (default: Clojure's suite's Java fixtures, test/java, as
+#                                      repr/java converts them, committed in test/java-fixtures/forms:
+#                                      test/java-fixtures/README.md; bin/clojure-tests
+#                                      --java-fixtures OUT converts them afresh)
+#                                      translated into it, built into
+#                                      target/arbace-go/<arch>/arbace-tests for
+#                                      $ARBACE_GO_ARCHES; what bin/clojure-tests runs the suite
+#                                      on. The shipped executable does not carry them
+#        bin/arbace-go --build-java [DIR...]
+#                                      javac's tool build (doc/classes/JAVA-FRONTEND-SURVEY.md,
+#                                      JFS4 (b), "As built: JN2"): the same program with javac's
+#                                      forms (jdk/javac/forms, bin/javac-vendor), the tool's
+#                                      variants (overlay/jdk/javac/variants) and the Java forms of
+#                                      the DIRs (a driver) translated into it, with the edges
+#                                      jdk/edge.edn and jdk/javac/edge.edn ($J2G_JAVA_ARGS: more
+#                                      of j2g's arguments, e.g. --qualify for a driver's package,
+#                                      --edge for its edge), built into
+#                                      target/arbace-go/<arch>/arbace-javac for
+#                                      $ARBACE_GO_ARCHES; with repr/java's namespaces embedded
+#                                      and compiled into it (the survey's "As built: JN4",
+#                                      JFS28: repr/java's read on javac's tool executable,
+#                                      bin/repr-java's only host since JN6) by c2j on a first
+#                                      tool build, target/arbace-go/aot-reader, kept while its
+#                                      key holds (the runtime, javac's world, repr/java and the
+#                                      sources its compilation loaded, aot-reader.loaded, round 54;
+#                                      ARBACE_AOT=0: the reader evaluated); the key of its
+#                                      sources beside it, arbace-javac.key
+#                                      (bin/lib/javac-key.bash: the provenance files repr/java
+#                                      writes on it name it, JFS30 (b)). Not shipped; in
+#                                      bin/gate --full's javac step
+#        bin/arbace-go --build-program DIR [--arch ARCH[,ARCH]] [-o OUT]
+#                                      a user's program (REAP7, doc/go/BUILD.md, "A user's
+#                                      program"): DIR's Clojure namespaces (src/, compiled by
+#                                      c2j), Java forms (java/, translated by j2g) and Go forms
+#                                      (go/: embedded, goi's; or, with no :main and no
+#                                      :main-class in DIR/program.edn, a Go program built by
+#                                      arbace.build.go alone) with the shipped build's compiled
+#                                      namespaces (reused when their key is the checkout's: else
+#                                      a --build first), into target/arbace-go/programs/NAME/
+#                                      ARCH/NAME (and OUT), cached by key; prints where it is.
+#                                      j2g runs under J2G_LOCK when set (bin/j2g)
+#        bin/arbace-go --build-program DIR --mutant FILE [--arch ARCH[,ARCH]]
+#                                      the kept program's mutant (doc/go/BUILD.md, "A mutant"):
+#                                      its forms (ARBACE_PROGRAM_KEEP=1's j2g/prog) built by
+#                                      bin/build-go --mutant FILE alone, no j2g run, into
+#                                      programs/NAME/mutant-ARCH/NAME with NAME.mutant.edn
+#        bin/arbace-go --build-program --check [NAME...]
+#                                      test/programs' samples built and run against their
+#                                      runs/ (stdout, exit code, stderr; each namespace compiled)
+#        bin/arbace-go --fixpoint      the Go-hosted fixpoint (standalone S3, S4;
+#                                      doc/STANDALONE-NOTES.md): G1 built by the host executable
+#                                      (stage 0 by default), G2 by G1 (j2g and repr/go on G1), G3 by
+#                                      G2, for amd64, into target/arbace-go/fixpoint/g{1,2,3}. The
+#                                      fixpoint holds when j2g's program trees of G2 and G3 are
+#                                      identical (diff -r, but report.edn's times) and G2 = G3
+#                                      byte for byte; G1 = G2 and the host = G1 are reported (they
+#                                      hold when the host is stage 0 of a seed printed from these
+#                                      sources: bin/seed --verify); prints the hashes
+#        bin/arbace-go --fixpoint --g1 DIR
+#                                      the same with G1 given (GT3, doc/GATE-SURVEY.md, GTS10 (a)):
+#                                      DIR a --gate-build's cache (ARBACE_GATE_EXES/KEY20: amd64/arbace,
+#                                      amd64/j2g, its key the checkout's gate_key), G2 and G3 built;
+#                                      bin/gate --full's, "$GATE_CACHE" (else G1 built as above: the
+#                                      clean run's, GATE_FRESH_G1=1; a DIR whose key is not the
+#                                      checkout's gate_key builds G1 here too, with a note)
+#        bin/arbace-go --image         prepare the namespaces again (the image of their analyzed
+#                                      forms, doc/go/EXEC-NOTES.md) with the built executables
+#                                      and link them again with it
+#        bin/arbace-go --gate-build    the essential bin/gate's builds: the executable and the
+#                                      test build (amd64), cached in ARBACE_GATE_EXES/KEY20/amd64/
+#                                      (arbace, arbace-tests; and the compiled namespaces, aot/,
+#                                      aot.key and aot.runtime, since REAP8; j2g's program, j2g/,
+#                                      since GT3) and built again only when what they are built
+#                                      from changed (gate_key, narrowed to what the builds read
+#                                      since GT2), by stage 0
+#        bin/arbace-go --gate-build --check-cached
+#                                      only whether that build is there at the checkout's key (exit 0
+#                                      for a hit): bin/gate takes no heavy lock for a hit (GTS57 (a))
+#        bin/arbace-go --gate-build --cover [--check-cached]
+#                                      the cover build (doc/GATE-SURVEY.md, GT8.3, GTS206 (a)): the
+#                                      gate's executable and test build with Go's coverage of the
+#                                      crops' code under check (bin/lib/cover.bash), kept by key in
+#                                      ARBACE_GATE_EXES/cover-KEY20 beside the gate's; made from
+#                                      the gate's build (built first when missing); bin/cover
+#        bin/arbace-go --cover-key     prints the cover build's key (gate_key, the hook, bin/lib/cover.bash)
+#        bin/arbace-go --gate-key      prints gate_key (bin/gate's host :gate)
+#        bin/arbace-go --gate-rest-key prints gate_rest_key (the rest of bin/gate's program host :prog:
+#                                      gate_key's files less those the program's units hold, GT5)
+#        bin/arbace-go --compile-aot HOST OUT
+#                                      the checkout's namespaces compiled by HOST (an executable
+#                                      of the checkout's runtime) into OUT/aot, with OUT/aot.key
+#                                      and OUT/aot.runtime: stage 0's, made by bin/seed --build
+#                                      (RPS95 (b)), so that --build-program has a base without a
+#                                      --build; status 1: HOST's runtime is not the checkout's
+#        bin/arbace-go --gate          --gate-build, then --smoke on the cached executable
+#        bin/arbace-go --smoke         the smoke test: -e, a script, the REPL on stdin, an
+#                                      error's exit status, for each of $ARBACE_GO_ARCHES; on
+#                                      amd64 the REPL under rlwrap on a pseudo-terminal
+#                                      (test/arbace-go-rlwrap.py)
+#        bin/arbace-go --build --box   the box (B1b, doc/go/BOX-NOTES.md, S1): the same program
+#                                      (j2g's output and the image of prepared namespaces of the
+#                                      last --build, made first when missing) built for TamaGo,
+#                                      GOOS=tamago, with the board of box/, into
+#                                      target/arbace-go/box-<arch>/arbace.elf, and the launcher
+#                                      (box/'s arbace/box/cmd/arbace-box, a linux program) with
+#                                      the image appended, target/arbace-go/box-<arch>/arbace-box,
+#                                      for $ARBACE_BOX_ARCHES (default amd64)
+#        bin/arbace-go --smoke --box   the box's smoke test (bin/box-smoke) on /dev/kvm, on 4 and 1
+#                                      vCPUs, for the host's architecture (arm64: bin/box-arm64-vm
+#                                      smoke)
+#        bin/arbace-go --box [ARG...]  run the box's launcher (built first when missing)
+# Environment:
+#   ARBACE_GO_ARCH    the architecture run (default amd64)
+#   ARBACE_GO_ARCHES  the architectures built and smoke-tested (default amd64,arm64)
+#   ARBACE_GO_SYMBOLS 1: keep the executables' symbol table and DWARF (stripped by default),
+#                     and the box guest's whole symbol table (cut to the monitor's symbols by
+#                     default: tools/elfsyms)
+#   ARBACE_BOX_ARCHES the box's architectures built (default amd64; arm64 runs on KVM/arm64, in the
+#                     aarch64 VM here (bin/box-arm64-vm), or Hypervisor.framework: S4)
+#   ARBACE_BOX_GO     the box guest's own Go (amd64, arm64): forms (default), TamaGo's std and goos
+#                     module printed from tamago/ (bin/tamago-vendor print, into
+#                     target/arbace-go/tamago); orig, the toolchain's tree and Go's module cache
+#   ARBACE_BOX_*      the launcher's settings (box/go/arbace/box/cmd/arbace_box/main.ae: CPUS,
+#                     WATCHDOG, STATS, IMAGE, ...)
+#   ARBACE_PATH       directories (separated by :) where RT.load finds namespaces after the
+#                     sources embedded in the executable (the JVM's class path)
+#   ARBACE_AOT        1 (default): the namespaces compiled into the program (standalone S6,
+#                     doc/STANDALONE-NOTES.md, "S6: Arbace compiled to Go"): compiled by the
+#                     host when its runtime is the checkout's (one j2g run), else by a first
+#                     build of the program (two); 0: the namespaces evaluated (the image of
+#                     prepared namespaces), as before S6
+#   ARBACE_AOT_BASE   a directory holding aot/ and aot.key (the gate's ARBACE_GATE_EXES/KEY20/amd64):
+#                     the compiled namespaces a test or javac's tool build reuses when their key is
+#                     the checkout's (default target/arbace-go; bin/javac-vendor tool's, GT3)
+#   ARBACE_PROGRAM_BASE  --build-program: a shipped build to reuse (a --build's directory, or one
+#                     holding arbace, aot/ and aot.key, as ARBACE_GATE_EXES/KEY20/amd64), when its
+#                     compiled namespaces' key is the checkout's; ARBACE_PROGRAM_KEEP=1 keeps the
+#                     program's intermediate trees (c2j's, j2g's, the work modules), which
+#                     --build-program DIR --mutant FILE builds again with one function rewritten
+#                     (doc/go/BUILD.md, "A mutant")
+#   ARBACE_PROGRAM_JAVA_ARGS  --build-program of a program.edn with :java: bin/java-project's options (its
+#                     --root NAME=DIR and --repository DIR); its read needs javac's tool (REPR_JAVA_EXE)
+#   ARBACE_HOST_EXE   the executable that runs the build's Arbace tools, j2g and repr/go (bin/lib/
+#                     host.bash; default stage 0, target/seed/<arch>/arbace, which bin/seed --build
+#                     makes from the seed when missing); J2G_GO_EXE and REPR_GO_EXE name one per tool
+# The build reads the JDK's Java forms and resource data committed under jdk/ (bin/j2g;
+# regenerated by bin/jrt-convert update), and the test build the suite's Java fixtures' forms
+# committed under test/java-fixtures (regenerated by bin/clojure-tests --java-fixtures update);
+# no JVM, javac or jdk26u's checkout. Exit status: the program's; for --build and --smoke 0 when
+# all went well.
+set -uo pipefail
+export CGO_ENABLED=0 # Go's builds never use cgo (doc/go/BOX-NOTES.md, "... cgo dropped", 2026-10-16)
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+discard=$TMPDIR/arbace-go.discard # stderr of probes whose failures are expected (a file, not the null device)
+. "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
+. "$root/bin/lib/gocache.bash"
+dir=$root/target/arbace-go
+arch=${ARBACE_GO_ARCH:-amd64}
+arches=${ARBACE_GO_ARCHES:-amd64,arm64}
+
+# the build's environment for go build, as bin/build-go sets it (arbace.build.go/go-env):
+# GOOS linux, or tamago (the box) with TamaGo's goos module as GOOSPKG
+go_env() { # go_env ARCH [GOOS]
+  local a=$1 goos=${2:-linux} goroot=${ARBACE_GOROOT:-/root/tamago-go}
+  echo GOROOT="$goroot" GOENV=off GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
+    GOEXPERIMENT= CGO_ENABLED=0 GOOS="$goos" GOARCH="$a" \
+    "$( [ "$a" = amd64 ] && echo GOAMD64=v1 || echo GOARM64=v8.0 )" \
+    $( [ "$goos" = tamago ] && echo GOOSPKG=github.com/usbarmory/tamago )
+}
+
+. "$root/bin/lib/version.bash"
+. "$root/bin/lib/javac-key.bash"
+. "$root/bin/lib/box-overlay.bash"
+. "$root/bin/lib/program.bash" # the base, the linker's flags, j2g and build-go calls (RPS97 (b))
+. "$root/bin/lib/gate-cache.bash" # arbace_gate_cache: the gate's builds, ARBACE_GATE_EXES/KEY20
+. "$root/bin/lib/go-build.bash" # the compile's memory policy (go_build_policy; doc/go/BUILD.md, "The build in bounded steps")
+
+# the seconds since $1 (date +%s)
+since() { echo "$(( $(date +%s) - $1 )) s"; }
+
+# what a build makes: the shipped executable (the defaults), or the test build (--build-tests:
+# its own j2g output, work modules, executables and logs, beside the shipped one's)
+variant=          # "" or "-tests"
+j2g_args=()       # bin/j2g's extra arguments (--input DIR for the test build)
+exe=arbace        # the executable's name in target/arbace-go/<arch>/
+
+build() {
+  mkdir -p "$dir"
+  local t0
+  t0=$(date +%s)
+  # Go's build cache held to its cap before each build, by the gate's rule (bin/lib/gocache.bash: the least recently
+  # used, only over the cap, only when no other Go build runs)
+  gocache_trim "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" >&2
+  build_go_print_cache_trim "$root/.tmp/repr-go-print-cache"
+  local hostexe
+  hostexe=${J2G_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || return 1
+  # goi's table of compiled packages (doc/go/GOI-SPEC.md §6), for every configuration, by the
+  # host (bin/goi table; kept when its inputs are unchanged): j2g puts it in the program
+  echo "== bin/goi table (on $hostexe)" >&2
+  (cd "$root" && GOI_EXE=$hostexe bin/goi table --out "$dir/gotable") > "$dir/gotable.log" 2>&1 \
+    || { tail -20 "$dir/gotable.log" >&2; echo "arbace-go: goi's table failed ($dir/gotable.log)" >&2; return 1; }
+  # standalone S6, one j2g run (SA144): a host of the checkout's runtime (its version's
+  # :runtime, bin/lib/version.bash) compiles the checkout's namespaces itself, as the program
+  # built from them would
+  local saved1=("${j2g_args[@]}") onepass= j2g_pid= aot_base=${ARBACE_AOT_BASE:-$dir} aot_tree=aot
+  if [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && [ -n "$variant" ] && aot_reusable "$hostexe"; then
+    # the test build: the shipped build's compiled namespaces, when made from the same
+    # namespaces and runtime (SA157)
+    echo "== the namespaces compiled: the shipped build's ($aot_base/$aot_tree, key ${aot_key:0:12})" >&2
+    onepass=1
+    j2g_args+=(--input "$aot_base/$aot_tree")
+  elif [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && host_compiles "$hostexe" && [ "${ARBACE_BUILD_CHUNKS:-1}" != 0 ]; then
+    # the build in bounded steps (doc/go/BUILD.md, 2026-11-20): the host compiles the namespaces, then
+    # j2g runs on its own, the compiled tree an input as --await would have read it (its packages.edn:
+    # a late input, the same rounds), so that the two processes' heaps are never resident at once
+    onepass=1
+    rm -rf "$dir/aot$variant" "$dir/aot$variant.key"
+    host_compile "$hostexe" "$dir/aot$variant" || return 1
+    aot_key_write "$dir/aot$variant"
+    j2g_args+=(--input "$dir/aot$variant")
+  elif [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && host_compiles "$hostexe"; then
+    # j2g started at once: it loads the runtime and analyzes it while the host compiles the
+    # namespaces, and reads them when they are there (--await: DIR/aot.edn, the compiling's
+    # last file); ARBACE_BUILD_CHUNKS=0 (until 2026-11-20 the default, SA160)
+    onepass=1
+    rm -rf "$dir/aot$variant" "$dir/aot$variant.key"
+    echo "== bin/j2g --program ${j2g_args[*]} --await $dir/aot$variant (on $hostexe), at the same time" >&2
+    (cd "$root" && bin/j2g --program "${j2g_args[@]}" --gotable "$dir/gotable" --await "$dir/aot$variant" --out "$dir/j2g$variant") > "$dir/j2g$variant.log" 2>&1 &
+    j2g_pid=$!
+    if ! host_compile "$hostexe" "$dir/aot$variant"; then
+      kill "$j2g_pid" 2>"$discard"; wait "$j2g_pid" 2>"$discard"
+      return 1
+    fi
+    aot_key_write "$dir/aot$variant"
+  fi
+  if [ -n "$j2g_pid" ]; then
+    wait "$j2g_pid" \
+      || { tail -20 "$dir/j2g$variant.log" >&2; echo "arbace-go: j2g failed ($dir/j2g$variant.log)" >&2; return 1; }
+  else
+    echo "== bin/j2g --program ${j2g_args[*]} (on $hostexe)" >&2
+    (cd "$root" && bin/j2g --program "${j2g_args[@]}" --gotable "$dir/gotable" --out "$dir/j2g$variant") > "$dir/j2g$variant.log" 2>&1 \
+      || { tail -20 "$dir/j2g$variant.log" >&2; echo "arbace-go: j2g failed ($dir/j2g$variant.log)" >&2; return 1; }
+  fi
+  echo "   j2g: $(since "$t0")" >&2
+  local overlay host
+  overlay=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
+  host=$(host_arch)
+  # the architectures at once (each its own work module and log; the print cache's entries are
+  # written atomically, and Go's build cache is shared safely); in bounded steps (doc/go/BUILD.md,
+  # 2026-11-20) one after another: the second's print is the print cache's, its compile alone
+  local pids=() archs=() sts=() st=0 i
+  t0=$(date +%s)
+  for a in $(build_order); do
+    echo "== bin/build-go $a" >&2
+    mkdir -p "$dir/$a"
+    (cd "$root" && bin/build-go --line-file --arch "$a" --work "$dir/work$variant-$a" -o "$dir/$a/$exe" \
+       --print-cache "$root/.tmp/repr-go-print-cache" \
+       --overlay "$overlay" --root "$root/x509roots" "$dir/j2g$variant/prog") > "$dir/build$variant-$a.log" 2>&1 &
+    pids+=($!); archs+=("$a") sts+=("")
+    if [ "${ARBACE_BUILD_CHUNKS:-1}" != 0 ]; then
+      i=$(( ${#pids[@]} - 1 )); sts[$i]=0; wait "${pids[$i]}" || sts[$i]=$?
+    fi
+  done
+  for i in "${!pids[@]}"; do
+    a=${archs[$i]}
+    [ -n "${sts[$i]}" ] || { sts[$i]=0; wait "${pids[$i]}" || sts[$i]=$?; }
+    if [ "${sts[$i]}" = 0 ]; then
+      echo "   build-go $a: $(since "$t0")" >&2
+    else
+      grep -v '^==' "$dir/build$variant-$a.log" | tail -20 >&2; echo "arbace-go: $a: build failed" >&2; st=1
+    fi
+  done
+  [ $st = 0 ] || return 1
+  if [ -n "$onepass" ]; then j2g_args=("${saved1[@]}"); fi
+  if [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && [ -z "$onepass" ]; then
+    # standalone S6: the program just built prepares its namespaces and compiles them to class
+    # forms ($dir/aot$variant); j2g translates the program again with them, and that program,
+    # built and given the image of what stays evaluated, is the build's
+    echo "== the namespaces compiled (arbace.c2j)" >&2
+    t0=$(date +%s)
+    aot_out=$dir/aot$variant prepare "$dir/$(host_arch)/$exe" "$dir/aot$variant.image" || return 1
+    aot_key_write "$dir/aot$variant"
+    echo "   compiled: $(since "$t0")" >&2
+    local saved=("${j2g_args[@]}")
+    j2g_args+=(--input "$dir/aot$variant")
+    # j2g and repr/go run again on the host, or on that first program when the host has no id
+    # spaces (a program older than S6: RT.ID_SPACE, SA143), so that the second run translates as
+    # a one-run build's host would
+    local host2=$hostexe
+    if [ "$(env -u ARBACE_NO_AOT "$hostexe" -e '(print (some? (try (.getField arbace.lang.RT "ID_SPACE") (catch Throwable _ nil))))' 2>"$discard")" != true ]; then
+      cp "$dir/$(host_arch)/$exe" "$dir/aot-host$variant"
+      host2=$dir/aot-host$variant
+    fi
+    J2G_GO_EXE=$host2 REPR_GO_EXE=$host2 aot_phase2=1 build
+    local st=$?
+    j2g_args=("${saved[@]}")
+    return $st
+  fi
+  image || return 1
+  # what printed the module (bin/seed --make records it in the seed's SEED.edn)
+  [ -n "$variant" ] || echo "bin/arbace-go --build: j2g and repr/go on the host executable" > "$dir/printed-by"
+  [ "${pgo:-}" ] || return 0
+  pgo_build
+}
+
+# aot_reusable HOST: does the shipped build's tree ($aot_base/aot: ARBACE_AOT_BASE, a directory
+# holding aot/ and aot.key such as the gate's ARBACE_GATE_EXES/KEY20/amd64, else $dir), or else this
+# variant's own of an earlier build ($dir/aot$variant, as javac's tool build's first build leaves it; sets
+# aot_base and aot_tree), hold what the test build would compile (its key the checkout's)? Not when HOST has no id spaces (a program older than S6:
+# the test build then compiles as before, SA151); sets aot_key
+aot_reusable() {
+  aot_key=$(aot_key)
+  # the build's own tree of this variant (a first build's, javac's tool build's second build) when the
+  # base's is not current
+  if ! { [ -f "$aot_base/aot/packages.edn" ] && [ "$(cat "$aot_base/aot.key" 2>"$discard")" = "$aot_key" ]; }; then
+    [ -f "$dir/aot$variant/packages.edn" ] && [ "$(cat "$dir/aot$variant.key" 2>"$discard")" = "$aot_key" ] || return 1
+    aot_base=$dir aot_tree=aot$variant
+  fi
+  [ "$(env -u ARBACE_NO_AOT "$1" -e '(print (some? (try (.getField arbace.lang.RT "ID_SPACE") (catch Throwable _ nil))))' 2>"$discard")" = true ]
+}
+
+# pgo_build: the training run of the host's executable with a CPU profile, then each
+# architecture's executable built again with it (the profile names functions, so the host's
+# serves the others; the image stays in each work module)
+pgo_build() {
+  local overlay t0 a
+  overlay=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
+  link_flags || return 1
+  t0=$(date +%s)
+  echo "== the training run (test/arbace-go-pgo.ae)" >&2
+  rm -f "$dir/pgo.pprof"
+  ARBACE_CPUPROFILE=$dir/pgo.pprof "$dir/$(host_arch)/arbace" "$root/test/arbace-go-pgo.ae" > "$dir/pgo.log" 2>&1 \
+    || { tail -20 "$dir/pgo.log" >&2; echo "arbace-go: the training run failed ($dir/pgo.log)" >&2; return 1; }
+  echo "   training: $(since "$t0")" >&2
+  for a in $(build_order); do
+    t0=$(date +%s)
+    go_build_policy || return 1
+    (cd "$dir/work-$a/mod" && env $(go_env "$a") ${go_policy_env[@]+"${go_policy_env[@]}"} "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" build \
+       ${go_policy_flags[@]+"${go_policy_flags[@]}"} -trimpath \
+       -buildvcs=false "${ldflags[@]}" -overlay "$overlay" -pgo "$dir/pgo.pprof" -o "$dir/$a/arbace" arbace/cmd/arbace) >> "$dir/build-$a.log" 2>&1 \
+      || { go_build_done; tail -20 "$dir/build-$a.log" >&2; echo "arbace-go: $a: the profile-guided build failed" >&2; return 1; }
+    go_build_done
+    echo "arbace-go: $dir/$a/arbace ($(stat -c %s "$dir/$a/arbace") bytes, profile-guided; built in $(since "$t0"))" >&2
+  done
+}
+
+# the host's architecture first: its executable prepares the namespaces
+build_order() {
+  local host order
+  host=$(host_arch); order=$host
+  for a in ${arches//,/ }; do [ "$a" = "$host" ] || order="$order $a"; done
+  echo $order
+}
+
+# image: prepare the namespaces with the host's executable (built without an image or with
+# a previous one, which preparing ignores), then link each architecture's executable again
+# with the image, the main package's embedded file (the other packages are in go build's
+# cache: only the main package changes)
+image() {
+  local overlay main=$dir/j2g$variant/prog/go/arbace/cmd/arbace a
+  overlay=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
+  local t0
+  t0=$(date +%s)
+  prepare "$dir/$(host_arch)/$exe" "$main/image.bin" || return 1
+  link_flags || return 1
+  echo "   prepare: $(since "$t0")" >&2
+  for a in $(build_order); do
+    t0=$(date +%s)
+    [ -d "$dir/work$variant-$a/mod" ] || { echo "arbace-go: $a: not built" >&2; return 1; }
+    cp "$main/image.bin" "$dir/work$variant-$a/mod/cmd/arbace/image.bin"
+    # the compile's memory policy (bin/lib/go-build.bash): the packages are the first link's, in Go's
+    # build cache; a cache that lost them compiles them again within it
+    go_build_policy || return 1
+    (cd "$dir/work$variant-$a/mod" && env $(go_env "$a") ${go_policy_env[@]+"${go_policy_env[@]}"} "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" build \
+       ${go_policy_flags[@]+"${go_policy_flags[@]}"} -trimpath \
+       -buildvcs=false "${ldflags[@]}" -overlay "$overlay" -o "$dir/$a/$exe" arbace/cmd/arbace) >> "$dir/build$variant-$a.log" 2>&1 \
+      || { go_build_done; tail -20 "$dir/build$variant-$a.log" >&2; echo "arbace-go: $a: link with the image failed" >&2; return 1; }
+    go_build_done
+    echo "arbace-go: $dir/$a/$exe ($(stat -c %s "$dir/$a/$exe") bytes; linked in $(since "$t0"))" >&2
+  done
+}
+
+# build_tests [DIR]: the test build, the program with the Java forms of DIR (default: the
+# suite's Java fixtures as committed, test/java-fixtures/forms; bin/clojure-tests
+# --java-fixtures verify proves them repr/java's output), into target/arbace-go/<arch>/arbace-tests
+build_tests() {
+  local fx=${1:-$root/test/java-fixtures/forms} t0
+  t0=$(date +%s)
+  [ -d "$fx" ] || { echo "arbace-go: --build-tests: no directory $fx" >&2; return 1; }
+  echo "== the Java forms of $fx" >&2
+  fx=$(cd "$fx" && pwd)
+  variant=-tests exe=arbace-tests j2g_args=(--input "$fx")
+  build || return 1
+  echo "arbace-go: the test build in $(since "$t0")" >&2
+}
+
+# reader_key: what repr/java's reader compiled for javac's tool ($dir/aot-reader) is a function of
+# (round 54, doc/classes/JAVA-FRONTEND-SURVEY.md, "As built / proposed: the reader's key by its load
+# closure"): the host's runtime as the compilation uses it (arbace_reader_runtime_key: the compiler, the
+# classes the compiled code names, jrt's natives), javac's world, whose classes the reader's code names
+# (jdk/javac, overlay/jdk/javac, the edges), repr/java's own sources, and the sources the last
+# compilation loaded ($dir/aot-reader.loaded, recorded by reader_compile from ARBACE_LOADED_LOG: core,
+# c2j, the Java forms' analysis, j2g's names and repr/go's printer that c2j's emitter requires), each
+# hashed: a change to one of them is the only way the closure itself can change, so the recorded list
+# keys the next compilation soundly (an early cutoff, as GD3's load closures key the gate's steps). No
+# record: no key (the compilation runs and records one). Until round 54 (GTS28 (a)) arbace/ less a list
+# of namespaces the compilation was said never to load: the crops' namespaces moved it, and j2g's and
+# repr/go's, which c2j loads, did not. Review 402: also the compilation's own commands (reader_compile's and
+# reader_closure's text), and the startup's scripts the checkout may hold on ARBACE_PATH (user.ae, data_readers.ae:
+# RT's init and arbace.core load them, RT.load does not log them); not jdk/javac/provenance.edn (repr/java's
+# output on the tool, rewritten after each reader change: arbace_javac_key leaves it out likewise)
+reader_key() {
+  local closure=$dir/aot-reader.loaded
+  [ -f "$closure" ] || { echo none; return 0; }
+  { reader_key_base
+    (cd "$root" && while read -r f; do if [ -f "$f" ]; then sha256sum "$f"; else echo "missing $f"; fi; done < "$closure"); } \
+    | sha256sum | cut -c1-64
+}
+
+# reader_key_base: reader_key's lines but the closure's
+reader_key_base() {
+  (cd "$root" && { echo "reader-key: the load closure (round 54, review 402)"; arbace_reader_runtime_key "$root"
+                   sed -n '/^reader_compile() {/,/^}/p; /^reader_closure() {/,/^}/p' bin/arbace-go | sha256sum
+                   find arbace/repr/java.ae arbace/repr/java jdk/javac overlay/jdk/javac jdk/edge.edn -type f ! -path jdk/javac/provenance.edn \
+                     | LC_ALL=C sort | xargs -d '\n' sha256sum
+                   for f in user.ae user.clj user.cljc data_readers.ae data_readers.clj data_readers.cljc; do
+                     [ ! -f "$f" ] || sha256sum "$f"; done; })
+}
+
+# reader_guard: reader_key_base and every file of arbace/ but the crops' (a superset of the closure: its scriptbases are
+# arbace/'s, and no crop's; the crops' left out as arbace_javac_key, the :javac host's identity, leaves them out).
+# reader_key is computed after the reader's compilation, from the closure it recorded; build_java compares this
+# before the first tool build and after the compilation and records no key when a source changed in between, so
+# that a tree compiled from older sources is never kept under the newer sources' key (review 402)
+reader_guard() {
+  { reader_key_base; (cd "$root" && find arbace -type f "${arbace_not_crops[@]}" | LC_ALL=C sort | xargs -d '\n' sha256sum); } \
+    | sha256sum | cut -c1-64
+}
+
+# reader_closure LOG OUT: the files of the scriptbases LOG names (RT.load's ARBACE_LOADED_LOG: each load's
+# scriptbase), the checkout's .ae, else .clj, else .cljc, sorted and once, repr/java's own left out (the key
+# hashes its tree whole); a scriptbase with no file in the checkout as itself (the key says it is missing)
+reader_closure() {
+  local s f e
+  LC_ALL=C sort -u "$1" | while read -r s; do
+    case $s in arbace/repr/java|arbace/repr/java/*) continue ;; esac
+    f=$s
+    for e in .ae .clj .cljc; do [ -f "$root/$s$e" ] && { f=$s$e; break; }; done
+    echo "$f"
+  done | LC_ALL=C sort -u > "$2"
+}
+
+# reader_compile TOOL OUT: repr/java's namespaces (arbace/repr/java{.ae,/}) compiled to Java forms
+# by c2j into OUT, on TOOL (a javac tool executable of the checkout's runtime, whose world holds
+# the javac classes the reader names): loaded from the checkout as embedded sources
+# (ARBACE_PATH_FIRST), the program's own compiled namespaces kept, so that only the reader's
+# units are recorded (each source in its own id space)
+reader_compile() {
+  local tool=$1 out=$2 nss t0
+  t0=$(date +%s)
+  echo "== repr/java's reader compiled (arbace.c2j, on $tool)" >&2
+  nss=$(cd "$root" && find arbace/repr/java.ae arbace/repr/java -name '*.ae' | LC_ALL=C sort | sed 's/\.ae$//; s|/|.|g; s/_/-/g' | tr '\n' ' ')
+  rm -rf "$out"
+  printf '(doseq [n (quote [%s])] (require n))
+(require (quote arbace.c2j.main))
+(let [srcs (vec (distinct (filter #(re-find #"^arbace/repr/java[./]" %%) (map #(aget ^objects %% 0) (arbace.lang.Compiler$AST/units)))))
+      r (arbace.c2j.main/run "%s" srcs)]
+  (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")
+  (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
+  (System/exit (if (seq (:failed r)) 1 0)))
+' "$nss" "$out" > "$dir/reader-compile.ae"
+  rm -f "$dir/reader-compile.loads" "$out.loaded"
+  local mem; mem=$(compile_memlimit)
+  (cd "$root" && { [ -z "$mem" ] || export "$mem"; } && GOGC=${GOGC:-400} ARBACE_COMPILE=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH=$root \
+     ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$dir/reader-compile.image ARBACE_LOADED_LOG=$dir/reader-compile.loads \
+     "$tool" "$dir/reader-compile.ae") \
+    > "$dir/reader-compile.log" 2>&1 \
+    || { tail -20 "$dir/reader-compile.log" >&2; echo "arbace-go: repr/java's reader was not compiled" >&2; return 1; }
+  grep '^aot:' "$dir/reader-compile.log" >&2
+  [ -f "$out/packages.edn" ] || { echo "arbace-go: the reader compiled nothing ($dir/reader-compile.log)" >&2; return 1; }
+  # the load closure that keys the next compilation (reader_key)
+  [ -s "$dir/reader-compile.loads" ] || { echo "arbace-go: the reader's compilation recorded no loads ($dir/reader-compile.loads)" >&2; return 1; }
+  reader_closure "$dir/reader-compile.loads" "$out.loaded" || return 1
+  echo "   the load closure: $(wc -l < "$out.loaded") files ($out.loaded)" >&2
+  echo "   compiled: $(since "$t0")" >&2
+}
+
+# build_java DIR...: javac's tool build (--build-java)
+build_java() {
+  local t0 d extra=() saved rkey jkey a guard
+  t0=$(date +%s)
+  # the key of the tool's sources (bin/lib/javac-key.bash, JFS30 (b)), recorded beside each
+  # executable when it is built: the provenance files repr/java writes on it name it
+  jkey=$(arbace_javac_key "$root")
+  for a in ${arches//,/ }; do rm -f "$dir/$a/arbace-javac.key"; done
+  [ -d "$root/jdk/javac/forms" ] || { echo "arbace-go: --build-java: no jdk/javac/forms (bin/javac-vendor convert)" >&2; return 1; }
+  # shellcheck disable=SC2206
+  extra=(${J2G_JAVA_ARGS:-})
+  variant=-javac exe=arbace-javac
+  j2g_args=(--input "$root/jdk/javac/forms" --variants "$root/overlay/jdk/javac/variants"
+            --edge "$root/jdk/edge.edn" --edge "$root/jdk/javac/edge.edn")
+  for d in "$@"; do
+    [ -d "$d" ] || { echo "arbace-go: --build-java: no directory $d" >&2; return 1; }
+    j2g_args+=(--input "$(cd "$d" && pwd)")
+  done
+  j2g_args+=("${extra[@]}")
+  if [ "${ARBACE_AOT:-1}" = 1 ]; then
+    # repr/java's reader compiled into the tool (doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
+    # JN4", JFS28): by a first tool build when the compiled reader's tree is not of this key
+    rkey=$(reader_key)
+    if [ "$rkey" = none ] || [ "$(cat "$dir/aot-reader.key" 2>"$discard")" != "$rkey" ] || [ ! -f "$dir/aot-reader/packages.edn" ]; then
+      echo "== javac's tool build, first (the host that compiles repr/java's reader): ${j2g_args[*]}" >&2
+      rm -f "$dir/aot-reader.key"
+      guard=$(reader_guard)
+      saved=("${j2g_args[@]}")
+      build || return 1
+      j2g_args=("${saved[@]}")
+      reader_compile "$dir/$(host_arch)/$exe" "$dir/aot-reader" || return 1
+      # the key of the closure just recorded (reader_key reads $dir/aot-reader.loaded), when the sources are those
+      # the build started from (review 402)
+      rkey=$(reader_key)
+      if [ "$(reader_guard)" = "$guard" ]; then
+        echo "$rkey" > "$dir/aot-reader.key"
+      else
+        echo "arbace-go: warning: repr/java's reader's sources changed during its compilation: no key recorded (the next --build-java compiles it again)" >&2
+      fi
+    else
+      echo "== repr/java's reader compiled: $dir/aot-reader (key ${rkey:0:12})" >&2
+    fi
+    j2g_args+=(--input "$dir/aot-reader" --embed arbace/repr/java)
+  fi
+  echo "== javac's tool build: ${j2g_args[*]}" >&2
+  build || return 1
+  for a in ${arches//,/ }; do echo "$jkey" > "$dir/$a/$exe.key"; done
+  echo "arbace-go: javac's tool build in $(since "$t0") (key ${jkey:0:12}, $exe.key)" >&2
+}
+
+# ---------------------------------------------------------------------------------------
+# A user's program (REAP7, doc/FULL-SUPPORT-SURVEY.md, "As built: REAP7"; doc/go/BUILD.md, "A
+# user's program"): bin/arbace-go --build-program DIR, the tool bin/clojure-tests --aot and
+# bin/java-check's compiled level build for their corpora, made general. DIR:
+#   program.edn  {:main NS} (a Clojure program: NS's -main), {:main-class CLASS} (a Java forms
+#                program: CLASS's static main), or neither (a Go program); :name, the executable's
+#                name (default DIR's); a Go program's :module and :go (bin/build-go's)
+#   src/         Clojure namespaces (.ae, .clj, .cljc) and resources, as a directory of the class
+#                path: compiled by c2j (the namespaces) and embedded
+#   java/        Java forms (doc/classes/SPEC.md §9.2: a package's ns file, its classes' files),
+#                translated by j2g: classes of the program, which namespaces import
+#   go/          Go forms (doc/go/SPEC.md §4.1): with :main or :main-class, namespaces of Go forms
+#                (go.P) compiled through a goi table of the program's own (a package goi's checker refuses is a
+#                build error); without, a Go program
+#                built by arbace.build.go alone
+#   resources/   (A5 of the Ghidra case study's G1 plan) the class path's resource directories, one a
+#                subdirectory (a jar's: META-INF/services, native-image metadata, data), in their
+#                names' order: embedded (j2g --resources each), a path several hold once a directory
+#                (ClassLoader.getResources finds each), their services registered and their
+#                metadata's roots rooted (J2G-SPEC §4.1, "Roots from a program's metadata")
+#   :java        (program.edn) Java sources by module, Maven artifacts sources-first, jars on the class
+#                path (doc/go/BUILD.md, "Java sources by module"): read by bin/java-project into forms
+#                j2g translates with java/'s (ARBACE_PROGRAM_JAVA_ARGS: its --root, --repository);
+#                :java's :outside [:platform :class-path] (A8, A8b): the classes the sources were
+#                compiled against outside the world declared from their class files, their uses
+#                J2g_Missing (j2g --outside-platform, --outside-classes; J2G-SPEC §4.1)
+#                a module's :location (the Ghidra demo's job 4, round 5): j2g --entry-location of its entry, its
+#                classes' class files answering getResource under it as the JDK's class path names the entry
+#   runs/        the program's runs for --check (bin/build-go test's format)
+# program.edn's :roots :entry (j2g --own-roots entry): the program's own Java classes rooted from its
+# entry, services and metadata alone, not every member (the default, :all: the REPL's world)
+# program.edn's :prune true (with :roots :entry; G4's A30, j2g --prune): the program's own classes no root reaches
+# (by their forms' names and constant strings, the metadata, the services, :java :roots-by, the resources' names)
+# pruned before j2g's analysis: never analyzed nor translated. A rule {:names-in GLOB-or-[GLOB ...]} of :java :roots-by
+# keeps and roots (by its initializer, as Class.forName) every own class a file of the tree the globs match names
+# ($NAME/... as the model's paths; Ghidra's data/*.serial.filter); an A28 rule's :name-suffixes glob that is $NAME/... or
+# absolute reads the tree's files too (Ghidra's data/ExtensionPoint.manifest): both kinds' files' digests in the program's key
+# program.edn's :properties {"K" "V" ...} (A13 of the Ghidra case study's G1 plan; j2g --property): system
+# properties set at the start, before any class of the program is initialized, in the keys' order
+# (java.awt.headless, a library's switches): the glue as data, not a launcher class
+# The executable: target/arbace-go/programs/NAME/ARCH/NAME (-o OUT: there too), cached by the key
+# of what it is built from (programs/NAME/key)
+
+programs=$dir/programs
+
+# program_edn DIR: program.edn's :main, :main-class and :name, one per line (empty when absent), then
+# "java" when it has :java (Java sources by module: bin/java-project),
+# read by the tools' host with the Clojure reader; status 1 on an unknown key
+program_edn() {
+  local exe
+  exe=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
+  "$exe" -e "(let [f (java.io.File. \"$1/program.edn\")
+      m (if (.isFile f) (read-string (slurp f)) {})
+      bad (remove #{:main :main-class :name :module :go :roots :java :properties :split :split-pkg-bytes :prune} (keys m))
+      props (:properties m)]
+  (when-not (map? m) (println \"program.edn: not a map\") (System/exit 1))
+  (when (seq bad) (println \"program.edn: unknown keys\" (vec bad)) (System/exit 1))
+  (when (and (:main m) (:main-class m)) (println \"program.edn: :main and :main-class\") (System/exit 1))
+  (when-not (contains? #{nil :all :entry} (:roots m)) (println \"program.edn: :roots is :all or :entry\") (System/exit 1))
+  (when-not (contains? #{nil true false} (:split m)) (println \"program.edn: :split is true or false\") (System/exit 1))
+  (when-not (contains? #{nil true false} (:prune m)) (println \"program.edn: :prune is true or false\") (System/exit 1))
+  (when (and (:prune m) (not= :entry (:roots m))) (println \"program.edn: :prune needs :roots :entry\") (System/exit 1))
+  (when-not (or (nil? (:split-pkg-bytes m)) (pos-int? (:split-pkg-bytes m))) (println \"program.edn: :split-pkg-bytes is a positive integer\") (System/exit 1))
+  (when-not (or (nil? props) (and (map? props) (every? (fn [[k v]] (and (string? k) (string? v) (pos? (count k))
+                                                                          (not (re-find #\"[=\\n]\" k)) (not (re-find #\"\\n\" v))))
+                                                         props)))
+    (println \"program.edn: :properties is a map of strings to strings (a key without = or a newline, a value without a newline)\") (System/exit 1))
+  (doseq [k [:main :main-class :name :roots]] (println (str (some-> (get m k) name) \"\")))
+  (println (if (:java m) \"java\" \"\"))
+  (println (if (:split m) \"on\" \"\"))
+  (println (str (or (:split-pkg-bytes m) \"\")))
+  (println (if (:prune m) \"on\" \"\"))
+  (doseq [[k v] (sort-by key props)] (println (str k \"=\" v))))"
+}
+
+# --- program-key-write begin (test/gate/program-key-test.bash evaluates this block alone)
+# program_write_key KEY DIR: DIR/key written through a temporary name beside it, then renamed (queue 649, 648's Low; as
+# bin/lib/gate-run.bash's record_pass writes each file): an interrupted or failed write leaves no key, so the next build never
+# takes a cut key for the program's; status 1, the temporary removed, when the write or the rename fails
+program_write_key() {
+  local tmp=$2/key.tmp.$$
+  { printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$2/key"; } || { rm -f "$tmp"; return 1; }
+}
+# --- program-key-write end
+
+# program_key SRC GOTABLE: what the executable of SRC is built from (beside the base's executable
+# and compiled namespaces): SRC's files, goi's table, the runtime and the build's scripts
+program_key() {
+  { sha256sum < "$base_exe"; cat "$base_aot/../aot.key"; echo "$base_aot"
+    cat "$2/key"
+    (cd "$1" && find . -type f ! -path './runs/*' | LC_ALL=C sort | xargs -d '\n' sha256sum)
+    arbace_runtime_key "$root"
+    (cd "$root" && find x509roots jdk/edge.edn -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+     sha256sum bin/arbace-go bin/lib/program.bash bin/j2g bin/build-go bin/java-project test/java/project.ae)
+    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; echo "${ARBACE_GO_SYMBOLS:-}"
+    # j2g's split of a big program (J2G-SPEC §4.2): its knobs
+    echo "split ${J2G_SPLIT:-} ${J2G_SPLIT_BYTES:-} ${J2G_SPLIT_SHARD_METHODS:-} ${J2G_SPLIT_PKG_BYTES:-} ${J2G_SPLIT_CHECK:-}"; } | sha256sum | cut -c1-64
+}
+
+# build_program DIR [--arch ARCH[,ARCH]] [-o OUT]
+build_program() {
+  local src="" out="" parch main cls name roots w t0 t1 a nss jnss usrc go_prog mutant=""
+  parch=$(host_arch)
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --arch) parch=$2; shift 2 ;;
+      -o) out=$2; shift 2 ;;
+      --mutant) mutant=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); [ -f "$mutant" ] || { echo "arbace-go --build-program: no mutant record $2" >&2; return 2; }; shift 2 ;;
+      -*) echo "arbace-go --build-program: unknown option $1" >&2; return 2 ;;
+      *) [ -z "$src" ] || { echo "arbace-go --build-program: one DIR" >&2; return 2; }; src=$1; shift ;;
+    esac
+  done
+  [ -n "$src" ] && [ -d "$src" ] || { echo "arbace-go --build-program: no program directory ${src:-(none)}" >&2; return 2; }
+  src=$(cd "$src" && pwd)
+  t0=$(date +%s)
+  mkdir -p "$programs"
+  local edn=$programs/.program-edn.$$
+  if ! program_edn "$src" > "$edn" 2>&1; then
+    echo "arbace-go --build-program: $src/$(head -1 "$edn")" >&2; rm -f "$edn"; return 1
+  fi
+  local javap splitp splitpb prunep
+  local props=()
+  { read -r main; read -r cls; read -r name; read -r roots; read -r javap; read -r splitp; read -r splitpb; read -r prunep; mapfile -t props; } < "$edn"
+  rm -f "$edn"
+  [ -n "$name" ] || name=$(basename "$src")
+  w=$programs/$name
+  mkdir -p "$w"
+  # one build of programs/NAME at a time (review 419, L4): the essential programs step's mixed and programs-full's
+  # part mixed (or two hand runs) build into the same programs/NAME at the same key; under the memory lanes they could
+  # overlap, each writing work-ARCH, aot, j2g and key at once. The second waits on programs/NAME.lock and then finds
+  # the first's executable at its key (a cache hit, seconds) instead of a second whole-program j2g run
+  local plock st
+  exec {plock}> "$w.lock" || return 1
+  flock "$plock" || { exec {plock}>&-; return 1; }
+  build_program_locked; st=$?
+  exec {plock}>&-
+  return $st
+}
+
+# build_program_locked: build_program's work once it holds programs/NAME.lock (its locals by bash's dynamic scope)
+build_program_locked() {
+  link_flags || return 1
+  if [ -z "$main" ] && [ -z "$cls" ]; then
+    # a Go program: arbace.build.go alone
+    [ -d "$src/go" ] || { echo "arbace-go --build-program: $src: no :main, no :main-class and no go/" >&2; return 1; }
+    for a in src java; do
+      [ ! -d "$src/$a" ] || { echo "arbace-go --build-program: $src/$a/ needs :main or :main-class (program.edn)" >&2; return 1; }
+    done
+    [ -z "$javap" ] || { echo "arbace-go --build-program: $src: :java needs :main or :main-class (program.edn)" >&2; return 1; }
+    for a in ${parch//,/ }; do
+      local mw="" mo=$w/$a/$name mf=()
+      [ -z "$mutant" ] || { mw=mutant-; mo=$w/mutant-$a/$name; mf=(--mutant "$mutant"); }
+      mkdir -p "$(dirname "$mo")"
+      echo "== bin/build-go $a (a Go program: $src)${mutant:+ --mutant $mutant}" >&2
+      (cd "$root" && bin/build-go --line-file --arch "$a" --work "$w/${mw}work-$a" -o "$mo" \
+         --print-cache "$root/.tmp/repr-go-print-cache" --go-flag "-ldflags=-s -w" ${mf[@]+"${mf[@]}"} "$src") > "$w/${mw}build-$a.log" 2>&1 \
+        || { grep -v '^==' "$w/${mw}build-$a.log" | tail -20 >&2; echo "arbace-go: $name: $a: the build failed ($w/${mw}build-$a.log)" >&2; return 1; }
+      if [ -n "$mutant" ]; then grep '^build-go: mutant' "$w/${mw}build-$a.log" >&2 || true; echo "arbace-go: the mutant of $name ($a): $mo"
+      else program_done "$a" ""; fi
+    done
+    return 0
+  fi
+  # an Arbace program: the shipped build's compiled namespaces, the program's compiled by c2j,
+  # its Go packages compiled through a goi table of its own, j2g, bin/build-go
+  program_base || return 1
+  # --mutant FILE (doc/go/BUILD.md, "A mutant"; a program's sensitivity control, the Ghidra demo's A20):
+  # the kept program's forms (ARBACE_PROGRAM_KEEP=1: j2g's $w/j2g/prog) built again by bin/build-go
+  # with one function's body rewritten by the record FILE, into $w/mutant-ARCH/NAME (its applied
+  # record NAME.mutant.edn beside it); no c2j, no goi table, no j2g run: Go's build alone
+  if [ -n "$mutant" ]; then
+    [ -d "$w/j2g/prog/go" ] || { echo "arbace-go --build-program --mutant: no kept program $w/j2g/prog (build it first with ARBACE_PROGRAM_KEEP=1)" >&2; return 1; }
+    local mroot=()
+    [ ! -d "$src/go" ] || mroot=(--root "$src")
+    for a in ${parch//,/ }; do
+      t1=$(date +%s)
+      mkdir -p "$w/mutant-$a"
+      echo "== bin/build-go $a --mutant $mutant $w/j2g/prog (the kept program, key $(cut -c1-12 "$w/key" 2>"$discard" || echo none))" >&2
+      program_build_go "$base_exe" "$a" "$w/mutant-work-$a" "$w/mutant-$a/$name" "$w/mutant-build-$a.log" "$w/j2g/prog" \
+         ${mroot[@]+"${mroot[@]}"} --go-flag "${ldflags[0]}" "${program_dwarf_flags[@]}" --mutant "$mutant" \
+        || { grep -v '^==' "$w/mutant-build-$a.log" | tail -20 >&2; echo "arbace-go: $name: $a: the mutant's build failed ($w/mutant-build-$a.log)" >&2; return 1; }
+      grep '^build-go: mutant' "$w/mutant-build-$a.log" >&2 || true
+      echo "   build-go $a: $(since "$t1")" >&2
+      echo "arbace-go: the mutant of $name ($a): $w/mutant-$a/$name"
+    done
+    return 0
+  fi
+  # src/'s .clj and .cljc sources translated into .ae by repr/clojure first (RPS94 (c), as
+  # bin/clojure-tests translates the suite): the tree compiled and embedded is then
+  # programs/NAME/src
+  local ssrc=
+  if [ -d "$src/src" ]; then
+    ssrc=$src/src
+    if [ -n "$(cd "$src/src" && find . -type f \( -name '*.clj' -o -name '*.cljc' \) | head -1)" ]; then
+      ssrc=$w/src
+      echo "== bin/repr-clojure read -o $ssrc $src/src (the .clj and .cljc sources into .ae)" >&2
+      rm -rf "$ssrc"
+      (cd "$root" && bin/repr-clojure read -q -o "$ssrc" "$src/src") > "$w/repr-clojure.log" 2>&1 \
+        || { tail -20 "$w/repr-clojure.log" >&2; echo "arbace-go: $name: repr/clojure failed ($w/repr-clojure.log)" >&2; return 1; }
+    fi
+  fi
+  # goi's table: with go/, a table of the program's own (RPS92 (b)): its Go packages listed with
+  # the list's, compiled into the program (printed into the module by bin/build-go --root DIR); a
+  # package that does not check for the table is a build error (RPS102 (b); the interpreted
+  # fallback of RPS92 (a) is gone)
+  local gotable=$dir/gotable configs="" goi_refused=
+  if [ -d "$src/go" ]; then
+    gotable=$w/gotable
+    for a in ${parch//,/ }; do configs+=${configs:+,}linux/$a; done
+    local gopaths
+    gopaths=$(cd "$src/go" && grep -rlE '^\(ns( |$)' --include='*.ae' . | LC_ALL=C sort | xargs -r -d '\n' grep -h -o ':path "[^"]*"' | sed 's/^:path //' | tr '\n' ' ')
+    printf '{:packages [%s]}\n' "${gopaths% }" > "$w/gotable-program.edn"
+    echo "== bin/goi table --program-list $w/gotable-program.edn --program-root $src (on $base_exe; $(cat "$w/gotable-program.edn"))" >&2
+    (cd "$root" && GOI_EXE=$base_exe bin/goi table --out "$gotable" --configs "$configs" \
+       --program-list "$w/gotable-program.edn" --program-root "$src") > "$w/gotable.log" 2>&1 \
+      || { tail -20 "$w/gotable.log" >&2; echo "arbace-go: $name: goi's table failed ($w/gotable.log)" >&2; return 1; }
+    # a package goi's checker refuses for the table is a build error, as `go build` refuses a
+    # package that does not compile (RPS102 (b)); the checker's message, the first error
+    goi_refused=$(env -u ARBACE_NO_AOT "$base_exe" -e "(doseq [[p w] (:refused-program (read-string (slurp \"$gotable/report.edn\")))] (println (str p \": \" w)))" 2> "$w/gotable-report.err") \
+      || { cat "$w/gotable-report.err" >&2; return 1; }
+    if [ -n "$goi_refused" ]; then
+      printf '%s\n' "$goi_refused" >&2
+      echo "arbace-go: $name: the Go packages above do not check (goi's checker, as go build's compiler would refuse them; $gotable/report.edn)" >&2
+      return 1
+    fi
+    echo "   the Go packages compiled: $(sed 's/^{:packages \[//; s/\]}$//' "$w/gotable-program.edn")" >&2
+  else
+    echo "== bin/goi table (on $base_exe)" >&2
+    (cd "$root" && GOI_EXE=$base_exe bin/goi table --out "$gotable") > "$w/gotable.log" 2>&1 \
+      || { tail -20 "$w/gotable.log" >&2; echo "arbace-go: goi's table failed ($w/gotable.log)" >&2; return 1; }
+  fi
+  # :java (doc/go/BUILD.md, "Java sources by module"): the modules' sources read by repr/java on javac's
+  # tool (bin/java-project read, each module's step cached by its key; ARBACE_PROGRAM_JAVA_ARGS: its
+  # --root and --repository options), their forms merged as one of j2g's inputs, their resources embedded
+  local jproj=
+  if [ -n "$javap" ]; then
+    jproj=$w/java-project
+    local jargs=()
+    [ -z "${ARBACE_PROGRAM_JAVA_ARGS:-}" ] || read -r -a jargs <<< "$ARBACE_PROGRAM_JAVA_ARGS"
+    echo "== bin/java-project read $src $jproj --no-classes ${jargs[*]:-}" >&2
+    "$root/bin/java-project" read "$src" "$jproj" --no-classes ${jargs[@]+"${jargs[@]}"} > "$w/java-project.log" 2>&1 \
+      || { tail -20 "$w/java-project.log" >&2; echo "arbace-go: $name: the Java sources were not read ($w/java-project.log)" >&2; return 1; }
+    grep '^  ' "$w/java-project.log" >&2
+  fi
+  local key; key=$( { program_key "$src" "$gotable"
+                      [ -z "$jproj" ] || (cd "$jproj" && find forms.all resources.jars manifests locations roots-by-files.sha256 -type f 2>"$discard" | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
+                      # :outside's sources (A8, A8b): the platform by its pin, the jars' directories by their digests
+                      [ ! -s "$jproj/outside.args" ] || { cat "$jproj/outside.args" "$root/jdk/javac/platform.sha256"; } ; } | sha256sum | cut -c1-64)
+  local cached=1
+  for a in ${parch//,/ }; do [ -x "$w/$a/$name" ] || cached=; done
+  if [ -n "$cached" ] && [ -f "$w/key" ] && [ "$(cat "$w/key")" = "$key" ]; then
+    echo "== the cached program (key ${key:0:12})" >&2
+    for a in ${parch//,/ }; do program_done "$a" cached; done
+    return 0
+  fi
+  rm -rf "$w/key" "$w"/key.tmp.* "$w/aot" "$w/j2g" "$w"/work-*
+  local j2g_in=(--input "$base_aot") go_root=()
+  if [ -n "$main" ]; then
+    [ -n "$ssrc" ] || { echo "arbace-go --build-program: $src: :main $main but no src/" >&2; return 1; }
+    j2g_in+=(--entry-arg -m --entry-arg "$main" --resources "$ssrc")
+  else
+    j2g_in+=(--entry "$cls")
+  fi
+  if [ -d "$src/go" ]; then
+    go_root=(--root "$src")
+  fi
+  # java/'s package namespaces embedded as no-op loaders (RPS93 (c))
+  [ ! -d "$src/java" ] || j2g_in+=(--java-namespaces "$src/java")
+  # resources/'s directories, the class path's jars in their names' order (A5)
+  if [ -d "$src/resources" ]; then
+    for a in $(cd "$src/resources" && ls -d */ 2>"$discard" | tr -d / | LC_ALL=C sort); do
+      j2g_in+=(--resources "$src/resources/$a")
+    done
+  fi
+  [ "$roots" != entry ] || j2g_in+=(--own-roots entry)
+  # program.edn's :prune true (G4's A30; j2g --prune, J2G-SPEC §4.1, "Pruning before the analysis"): the program's own
+  # classes no root reaches pruned before j2g's analysis (with :roots :entry)
+  [ "$prunep" != on ] || j2g_in+=(--prune)
+  # the program's own classes in packages of their own (J2G-SPEC §4.2, "As built: the program's packages"): J2G_SPLIT
+  # (on, off, auto) when set, else program.edn's :split true, else j2g's default (auto: by their size)
+  if [ -n "${J2G_SPLIT:-}" ]; then j2g_in+=(--split "$J2G_SPLIT"); elif [ "$splitp" = on ]; then j2g_in+=(--split on); fi
+  # stage (c): a package's budget of the program's classes, program.edn's :split-pkg-bytes unless J2G_SPLIT_PKG_BYTES is
+  # set (j2g reads it from the environment)
+  if [ -z "${J2G_SPLIT_PKG_BYTES:-}" ] && [ -n "$splitpb" ]; then j2g_in+=(--split-pkg-bytes "$splitpb"); fi
+  # program.edn's :properties: system properties set at the start (A13; j2g --property); the loop's name local, as the
+  # caller check_programs' p is the sample's (a global p ran none of properties' runs: the Ghidra demo's job 1, 2026-12-01)
+  local prop
+  for prop in ${props[@]+"${props[@]}"}; do j2g_in+=(--property "$prop"); done
+  # :java's resources, a directory a module in the plan's order (bin/java-project's resources.jars: A5's
+  # one URL a jar for getResources, each module's services and metadata)
+  if [ -n "$jproj" ]; then
+    j2g_in+=(--java-namespaces "$jproj/forms.all")
+    for a in $(cd "$jproj/resources.jars" && ls -d */ 2>"$discard" | tr -d / | LC_ALL=C sort); do
+      j2g_in+=(--resources "$jproj/resources.jars/$a")
+      # A17 (the Ghidra case study's G2 plan, GH15 (a)): the entry's classes, its module's forms (WORK/forms/MODULE),
+      # listed in the entry's listing as names-only class files
+      [ ! -d "$jproj/forms/${a#*-}" ] || j2g_in+=(--entry-classes "$a=$jproj/forms/${a#*-}")
+      # the module's :location (the Ghidra demo's job 4, round 5; bin/java-project's WORK/locations): its classes' class
+      # files answer getResource under it, as the JDK's class path names the entry (J2G-SPEC §10.3)
+      local loc; loc=$(awk -F '\t' -v a="$a" '$1 == a { print $2; exit }' "$jproj/locations" 2>"$discard")
+      [ -z "$loc" ] || j2g_in+=(--entry-location "$a=$loc")
+    done
+    # the binary jars' manifests (bin/java-project's manifests/NNN-MODULE.MF, jar-manifest-1201): the packages of
+    # each such module's classes (its forms, WORK/forms/MODULE) defined with its manifest's attributes, as the JDK's
+    # class path loader defines a jar's packages
+    for f in $(cd "$jproj/manifests" 2>"$discard" && ls -- *.MF 2>"$discard" | LC_ALL=C sort); do
+      a=${f%.MF}
+      [ ! -d "$jproj/forms/${a#*-}" ] || j2g_in+=(--package-manifest "$jproj/manifests/$f=$jproj/forms/${a#*-}")
+    done
+    # :java's :outside (A8, A8b): the declarations outside the world (bin/java-project's outside.args)
+    if [ -s "$jproj/outside.args" ]; then mapfile -t a < "$jproj/outside.args"; j2g_in+=("${a[@]}"); fi
+  fi
+  if [ -n "$ssrc" ]; then
+    # the program's namespaces (src/'s)
+    # compiled by c2j on the base's executable, as bin/arbace-go --build-java compiles repr/java's
+    # reader: the runtime's from their compiled loaders, the program's sources
+    # (ARBACE_PATH_FIRST) recorded as embedded ones, java/'s packages loaded first (their
+    # classes, which the namespaces import); only the program's units compiled (src/'s);
+    # a namespace of src/ requiring a Java package's namespace warned
+    # of (RPS93: a no-op loader in the program)
+    t1=$(date +%s)
+    echo "== the program's namespaces compiled (arbace.c2j, on $base_exe)" >&2
+    nss=$(cd "$ssrc" && grep -rlE '^\(ns( |$)' --include='*.ae' . | LC_ALL=C sort \
+            | sed 's|^\./||; s/\.ae$//; s|/|.|g; s/_/-/g' | tr '\n' ' ')
+    jnss=$( [ -d "$src/java" ] && cd "$src/java" && grep -rlE '^\(ns( |$)' --include='*.ae' . | LC_ALL=C sort \
+            | sed 's|^\./||; s/\.ae$//; s|/|.|g; s/_/-/g' | tr '\n' ' ')
+    usrc=$( (cd "$ssrc" && find . -type f -name '*.ae') | sed 's|^\./||' \
+            | LC_ALL=C sort | sed 's/.*/"&"/' | tr '\n' ' ')
+    printf '(doseq [n (quote [%s])] (require n))
+(let [jns (set (quote [%s]))
+      libs (fn [form] (for [c (rest form) :when (and (seq? c) (= :require (first c)))
+                            x (rest c)
+                            l (cond (symbol? x) [x]
+                                    (vector? x) [(first x)]
+                                    (seq? x) (for [y (rest x)] (symbol (str (first x) "." (if (vector? y) (first y) y))))
+                                    :else [])]
+                        l))]
+  (doseq [n (quote [%s])
+          :let [form (try (read-string (slurp (str "%s/" (.replace (.replace (str n) "-" "_") "." "/") ".ae"))) (catch Throwable _ nil))]
+          :when (and (seq? form) (= (quote ns) (first form)))
+          l (libs form)
+          :when (jns l)]
+    (println "aot: warning:" n "requires the Java package" l "(a no-op loader in the program: its classes are the program'"'"'s, RPS93)")))
+(doseq [n (quote [%s])]
+  (try (require n) (catch Throwable e (println "aot: not loaded:" n (.getMessage e)) (System/exit 1))))
+(require (quote arbace.c2j.main))
+(let [srcs (vec (distinct (filter #{%s} (map #(aget ^objects %% 0) (arbace.lang.Compiler$AST/units)))))
+      r (arbace.c2j.main/run "%s" srcs)]
+  (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")
+  (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))
+  (shutdown-agents)
+  (System/exit 0))
+' "$jnss" "$jnss" "$nss" "$ssrc" "$nss" "$usrc" "$w/aot" > "$w/compile.ae"
+    (cd "$src" && GOGC=${GOGC:-400} ARBACE_COMPILE=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 \
+       ARBACE_PATH=$ssrc${jnss:+:$src/java}:$src ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$w/compile.image \
+       "$base_exe" "$w/compile.ae") > "$w/compile.log" 2>&1 \
+      || { tail -20 "$w/compile.log" >&2; echo "arbace-go: $name: the namespaces were not compiled ($w/compile.log)" >&2; return 1; }
+    grep '^aot:' "$w/compile.log" >&2
+    [ -f "$w/aot/packages.edn" ] || { echo "arbace-go: $name: c2j compiled nothing ($w/compile.log)" >&2; return 1; }
+    echo "   compiled: $(since "$t1")" >&2
+    j2g_in+=(--input "$w/aot")
+  fi
+  [ ! -d "$src/java" ] || j2g_in+=(--input "$src/java")
+  [ -z "$jproj" ] || j2g_in+=(--input "$jproj/forms.all")
+  t1=$(date +%s)
+  echo "== bin/j2g --program ${j2g_in[*]} (on $base_exe)" >&2
+  program_j2g "$base_exe" "$w/j2g.log" "$w/j2g" "${j2g_in[@]}" --gotable "$gotable" \
+    || { tail -20 "$w/j2g.log" >&2; echo "arbace-go: $name: j2g failed ($w/j2g.log)" >&2; return 1; }
+  grep '^j2g: error\|analysis failure' "$w/j2g.log" | head -20 >&2
+  echo "   j2g: $(since "$t1")" >&2
+  for a in ${parch//,/ }; do
+    t1=$(date +%s)
+    mkdir -p "$w/$a"
+    echo "== bin/build-go $a ${go_root[*]:-}" >&2
+    program_build_go "$base_exe" "$a" "$w/work-$a" "$w/$a/$name" "$w/build-$a.log" "$w/j2g/prog" \
+       ${go_root[@]+"${go_root[@]}"} --go-flag "${ldflags[0]}" "${program_dwarf_flags[@]}" \
+      || { grep -v '^==' "$w/build-$a.log" | tail -20 >&2; echo "arbace-go: $name: $a: the build failed ($w/build-$a.log)" >&2; return 1; }
+    echo "   build-go $a: $(since "$t1")" >&2
+  done
+  program_write_key "$key" "$w" || { echo "arbace-go: $name: could not write $w/key" >&2; return 1; }
+  # the intermediate trees removed (hundreds of MB; ARBACE_PROGRAM_KEEP=1 keeps them)
+  [ "${ARBACE_PROGRAM_KEEP:-}" = 1 ] || rm -rf "$w/aot" "$w/j2g" "$w"/work-* "$w/compile.image" "$w/src"
+  for a in ${parch//,/ }; do program_done "$a" ""; done
+  echo "arbace-go: $name built in $(since "$t0")" >&2
+}
+
+# program_done ARCH CACHED: the executable copied to -o OUT when given, and where it is printed
+program_done() {
+  local exe=$w/$1/$name
+  if [ -n "$out" ]; then
+    mkdir -p "$(dirname "$out")" && cp -f "$exe" "$out.new.$$" && mv -f "$out.new.$$" "$out" || return 1
+    exe=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
+  fi
+  echo "arbace-go: the program $name ($1${2:+, $2}): $exe ($(stat -c %s "$exe") bytes)"
+}
+
+# check_programs [NAME...]: test/programs' samples (default all), each built (--build-program, for
+# the host's architecture) and run on its runs/NAME.args (arguments, one per line), stdin NAME.in
+# (none: empty): stdout must equal NAME.out, the exit code NAME.code (default 0), stderr begin with
+# NAME.err (none: empty); an Arbace program's runs with ARBACE_LOAD_TIMES=1, and none of its
+# sources may load from source (each ran compiled)
+check_programs() {
+  local pdir=$root/test/programs t p n b st code want out_dir names=("$@") fails=0 total=0 bad loads
+  [ ${#names[@]} -gt 0 ] || names=($(cd "$pdir" && ls -d */ | tr -d /))
+  # a directory of each run's own, named by its samples (review 419, L4): the essential programs step (mixed bad-go)
+  # and programs-full's parts (one sample each) no longer remove each other's logs and outputs; all: no names given
+  local okey="$*"; okey=${okey// /+}
+  out_dir=$root/.tmp/programs-check/${okey:-all}
+  rm -rf "$out_dir"; mkdir -p "$out_dir"
+  : > "$out_dir/empty.in"
+  # the samples that must not build (test/programs-fail, RPS102 (b)): all of them with every sample
+  [ $# -gt 0 ] || names+=($(cd "$root/test/programs-fail" 2>"$discard" && ls -d */ 2>"$discard" | tr -d /))
+  for p in "${names[@]}"; do
+    if [ ! -d "$pdir/$p" ] && [ -d "$root/test/programs-fail/$p" ]; then
+      # a build error expected: the build fails and its messages hold expected-error's text
+      echo "== $p (must not build)"
+      total=$((total+1))
+      if build_program "$root/test/programs-fail/$p" > "$out_dir/$p.build" 2> "$out_dir/$p.build.log"; then
+        echo "  FAIL $p: built, a build error was expected"; fails=$((fails+1))
+      elif grep -qF -f "$root/test/programs-fail/$p/expected-error" "$out_dir/$p.build.log"; then
+        echo "  ok   $p: the build failed as expected: $(sed -n 1p "$root/test/programs-fail/$p/expected-error")"
+      else
+        tail -20 "$out_dir/$p.build.log"; echo "  FAIL $p: the build failed, but not with the expected error ($out_dir/$p.build.log)"; fails=$((fails+1))
+      fi
+      continue
+    fi
+    [ -d "$pdir/$p" ] || { echo "arbace-go --build-program --check: no sample $pdir/$p" >&2; return 2; }
+    echo "== $p"
+    if ! build_program "$pdir/$p" > "$out_dir/$p.build" 2> "$out_dir/$p.build.log"; then
+      tail -20 "$out_dir/$p.build.log"; echo "  FAIL $p: not built ($out_dir/$p.build.log)"; fails=$((fails+1)); total=$((total+1)); continue
+    fi
+    local exe; exe=$(sed -n 's/^arbace-go: the program .*: \(.*\) ([0-9]* bytes)$/\1/p' "$out_dir/$p.build" | tail -1)
+    grep '^   \|^aot:\|^arbace-go:' "$out_dir/$p.build.log" "$out_dir/$p.build" | sed 's/^[^:]*://; s/^/  /'
+    local ran=0
+    for t in "$pdir/$p"/runs/*.args; do
+      [ -e "$t" ] || continue
+      ran=$((ran+1))
+      n=$(basename "$t" .args) b=${t%.args} bad=
+      mapfile -t args < "$t"
+      local in=$b.in; [ -f "$in" ] || in=$out_dir/empty.in
+      ARBACE_LOAD_TIMES=1 timeout 120 "$exe" "${args[@]}" < "$in" > "$out_dir/$p.$n.out" 2> "$out_dir/$p.$n.err.raw"; code=$?
+      grep -v '^load .* [0-9]* ms$' "$out_dir/$p.$n.err.raw" > "$out_dir/$p.$n.err"
+      want=0; [ -f "$b.code" ] && want=$(cat "$b.code")
+      [ "$code" = "$want" ] || bad="exit $code, not $want"
+      cmp -s "$b.out" "$out_dir/$p.$n.out" || bad="$bad${bad:+; }stdout differs (diff $b.out $out_dir/$p.$n.out)"
+      if [ -f "$b.err" ]; then
+        head -c "$(stat -c %s "$b.err")" "$out_dir/$p.$n.err" | cmp -s "$b.err" - || bad="$bad${bad:+; }stderr does not begin with $b.err"
+      elif [ -s "$out_dir/$p.$n.err" ]; then
+        bad="$bad${bad:+; }stderr not empty ($out_dir/$p.$n.err)"
+      fi
+      # the program's own sources ran compiled: none loaded from source
+      loads=$( { [ ! -d "$pdir/$p/src" ] || (cd "$pdir/$p/src" && find . -type f | sed 's|^\./||; s/\.cljc\{0,1\}$/.ae/')
+                 [ ! -d "$pdir/$p/src" ] || [ ! -d "$pdir/$p/go" ] || (cd "$pdir/$p/go" && find . -type f | sed 's|^\./|go/|'); } \
+               | while read -r f; do grep -F "load $f " "$out_dir/$p.$n.err.raw"; done)
+      [ -z "$loads" ] || bad="$bad${bad:+; }loaded from source: $(echo "$loads" | tr '\n' ' ')"
+      total=$((total+1))
+      if [ -z "$bad" ]; then echo "  ok   $p $n"; else echo "  FAIL $p $n: $bad"; fails=$((fails+1)); fi
+    done
+    # every sample has a run: none found is a failure, not a silent pass
+    [ $ran -gt 0 ] || { echo "  FAIL $p: no run ($pdir/$p/runs/*.args)"; fails=$((fails+1)); total=$((total+1)); }
+  done
+  echo "arbace-go --build-program --check: $((total - fails)) of $total passed"
+  [ $fails = 0 ]
+}
+
+# prepare EXE IMAGE: run the executable once with ARBACE_PREPARE, requiring every namespace
+# embedded in it (the sources whose first form is ns), and write the image of their analyzed
+# forms (Compiler$Image)
+prepare() {
+  local exe=$1 image=$2 nss
+  echo "== prepare the namespaces (the image)" >&2
+  # the embedded namespaces, as j2g lists them (its sources may be compressed: amendment SZ2)
+  nss=${PREPARE_NSS:-$(tr '\n' ' ' < "$dir/j2g$variant/prog/namespaces.txt")}
+  rm -f "$image"
+  # a namespace that does not load (a syntax error, a forward reference: jcs127's day test, 2026-11-15, interp.ae:537 left
+  # arbace.classes.interp and arbace.classes.native out of the image of a build that passed) fails the prepare, and so the build:
+  # each one named, then exit 1 after the c2j part, whose failures fail it too
+  printf '(def prepare-bad (atom []))\n(doseq [n (quote [%s])]\n  (try (require n) (catch Throwable e (println "image: not prepared:" n (.getMessage e)) (swap! prepare-bad conj n))))\n' "$nss" \
+    > "$dir/prepare$variant.ae"
+  # the namespaces compiled to Java forms too (standalone S6, arbace.c2j): the units the run
+  # records, compiled when all are loaded into the tree $aot_out
+  local compile=()
+  if [ -n "${aot_out:-}" ]; then
+    rm -rf "$aot_out"
+    printf '(require (quote arbace.c2j.main))\n(let [r (arbace.c2j.main/run "%s" nil)]\n  (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")\n  (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m))\n  (when (seq (:failed r)) (swap! prepare-bad conj :c2j)))\n' "$aot_out" \
+      >> "$dir/prepare$variant.ae"
+    compile=(env ARBACE_COMPILE=1 ARBACE_PATH="$root" ARBACE_AOT_ROOT="$root")
+  fi
+  printf '(when (seq @prepare-bad) (println "image:" (count @prepare-bad) "namespaces not prepared") (shutdown-agents) (System/exit 1))\n' >> "$dir/prepare$variant.ae"
+  "${compile[@]}" env GOGC=${GOGC:-400} $(compile_memlimit) ARBACE_PREPARE=$image "$exe" "$dir/prepare$variant.ae" > "$dir/prepare$variant.log" 2>&1 \
+    || { tail -20 "$dir/prepare$variant.log" >&2; echo "arbace-go: prepare failed ($dir/prepare$variant.log)" >&2; return 1; }
+  # the same from the log, whatever the script's exit: a namespace not prepared, or a source c2j did not compile
+  if grep -q '^image: not prepared:\|^aot: not compiled:' "$dir/prepare$variant.log"; then
+    grep '^image: not prepared:\|^aot: not compiled:' "$dir/prepare$variant.log" | head -20 >&2
+    echo "arbace-go: prepare failed: a namespace not prepared or not compiled ($dir/prepare$variant.log)" >&2; return 1
+  fi
+  [ -s "$image" ] || { echo "arbace-go: prepare wrote no image ($dir/prepare$variant.log)" >&2; return 1; }
+  grep '^image:\|^aot:' "$dir/prepare$variant.log" >&2
+  echo "arbace-go: image $(stat -c %s "$image") bytes" >&2
+}
+
+run() { # run ARCH ARG...
+  local a=$1; shift
+  if [ "$a" = arm64 ]; then
+    exec_cmd=(/usr/bin/qemu-aarch64 "$dir/$a/arbace")
+  else
+    exec_cmd=("$dir/$a/arbace")
+  fi
+  "${exec_cmd[@]}" "$@"
+}
+
+run_for() { # run_for SECONDS ARCH ARG...: run, killed after SECONDS (status 124)
+  local s=$1 a=$2; shift 2
+  if [ "$a" = arm64 ]; then
+    exec_cmd=(/usr/bin/qemu-aarch64 "$dir/$a/arbace")
+  else
+    exec_cmd=("$dir/$a/arbace")
+  fi
+  timeout "$s" "${exec_cmd[@]}" "$@"
+}
+
+# store_checks: bin/lib/store-checks.bash (shared with bin/box-smoke)
+. "$root/bin/lib/store-checks.bash"
+# tls_checks, tls_server: bin/lib/tls-checks.bash (shared with bin/box-smoke)
+. "$root/bin/lib/tls-checks.bash"
+
+smoke() {
+  local status=0 t
+  t=$(mktemp -d "$root/.tmp/arbace-go-smoke.XXXXXX")
+  cat > "$t/script.ae" <<'EOF'
+(ns smoke.script (:require [arbace.string :as str]))
+(defprotocol Shape (area [s]))
+(defrecord Rect [w h] Shape (area [_] (* w h)))
+(deftype Circle [r] Shape (area [_] (* 3 r r)))
+(defn total [shapes] (reduce + (map area shapes)))
+(println (total [(->Rect 2 3) (Circle. 2)]) (str/join "," (map inc [1 2 3])))
+(println (try (throw (ex-info "boom" {:a 1})) (catch Exception e [(ex-message e) (ex-data e)])))
+(println (loop [i 0 acc []] (if (< i 5) (recur (inc i) (conj acc (* i i))) acc)))
+EOF
+  mkdir -p "$t/dr/dr"
+  echo '{dr.ae/tag dr.fns/from-ae}' > "$t/dr/data_readers.ae"
+  echo '{dr.clj/tag dr.fns/from-clj}' > "$t/dr/data_readers.clj"
+  echo '(ns dr.fns) (defn from-ae [x] [:ae x]) (defn from-clj [x] [:clj x])' > "$t/dr/dr/fns.ae"
+  # a package of Java forms whose first file names a class of its second (SPEC §9.2 (3), the
+  # source lookup; JC4, doc/classes/JAVA-CONFORMANCE-SURVEY.md, JCS8 (b))
+  mkdir -p "$t/jl/jl"
+  printf '(ns jl)\n(load "jl/A")\n(load "jl/B")\n' > "$t/jl/jl.ae"
+  printf '%s\n' "(in-ns 'jl)" '(defclass ^:public A' '  (method ^:public ^:static make ^B [^int n] (B. n))' \
+    '  (method ^:public ^:static run ^String [] (java-str (B/name) " " (.-n (A/make 3)))))' > "$t/jl/jl/A.ae"
+  printf '%s\n' "(in-ns 'jl)" '(defclass ^:public B' '  (field ^:public ^int n)' \
+    '  (constructor ^:public [this ^int n] (set! (.-n this) n))' '  (method ^:public ^:static name ^String [] "B"))' \
+    > "$t/jl/jl/B.ae"
+  printf '(+ 1 2)\n(* *1 10)\n(defn twice\n  "Doubles x."\n  [x]\n  (* 2 x))\n(twice 21)\n(doc twice)\n(/ 1 0)\n(class *e)\n(ex-message *e)\n[*1 *2 *3]\n"multi\nline"\n' \
+    > "$t/repl.in"
+  cat > "$t/repl.expected" <<'EOF'
+Arbace DESCRIBE (HASH)
+user=> 3
+user=> 30
+user=> #'user/twice
+user=> 42
+user=> -------------------------
+user/twice
+([x])
+  Doubles x.
+nil
+user=> Execution error (ArithmeticException) at user/evalN (REPL:1).
+Divide by zero
+user=> java.lang.ArithmeticException
+user=> "Divide by zero"
+user=> ["Divide by zero" java.lang.ArithmeticException nil]
+user=> "multi\nline"
+user=> 
+EOF
+  # TLS's test server (bin/lib/tls-checks.bash), when Go's toolchain builds it
+  if tls_build_server "$t/tlsserver" > "$t/tlsserver.log" 2>&1; then
+    tls_server "$t/tlsserver" "$t/tls" || TLS_SERVER_PID=""
+  fi
+  for a in ${arches//,/ }; do
+    local fails=0
+    check() { # check NAME EXPECTED ACTUAL
+      if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1"; echo "    expected: $2"; echo "    got:      $3"; fails=$((fails+1)); fi
+    }
+    echo "== $a"
+    check "-e (+ 1 2)" "3" "$(run "$a" -e '(+ 1 2)' 2>&1)"
+    check "a script" "$(printf '18 2,3,4\n[boom {:a 1}]\n[0 1 4 9 16]')" "$(run "$a" "$t/script.ae" 2>&1)"
+    check "the REPL on stdin" "$(printf 'user=> 3\nuser=> #'"'"'user/sq\nuser=> 49\nuser=> ')" \
+      "$(printf '(+ 1 2)\n(defn sq [x] (* x x))\n(sq 7)\n' | run "$a" 2>&1 | tail -n +2)"
+    # the REPL as a user process: multi-line input, doc, an error and the REPL going on, *1
+    # *2 *3 and *e, end of input ending it with status 0 (the transcript was the JVM Arbace's
+    # until S4, but for the eval class's number)
+    run "$a" < "$t/repl.in" > "$t/repl.out" 2>&1; st=$?
+    check "a REPL session" "$(cat "$t/repl.expected")" \
+      "$(sed -e 's/user\/eval[0-9]*/user\/evalN/' -e '1s/^Arbace [^ ]* ([0-9a-f]\{7\})$/Arbace DESCRIBE (HASH)/' "$t/repl.out")"
+    # Arbace's version (the link's -X; doc/VENDOR-NOTES.md, hand change 20): the banner says
+    # the describe and the commit of *arbace-version* (a cached gate executable keeps the
+    # commit it was built at: gate_key), *clojure-version* stays
+    check "the banner is *arbace-version*'s" "$(head -1 "$t/repl.out")" \
+      "$(run "$a" -e '(let [{:keys [describe commit dirty]} *arbace-version*] (if (and (string? commit) (re-matches #"[0-9a-f]{40}" commit) (boolean? dirty) (= describe (arbace-version))) (println "Arbace" describe (str "(" (subs commit 0 7) ")")) (prn *arbace-version*)))' 2>&1)"
+    check "(clojure-version)" "1.13.0-master-SNAPSHOT" "$(run "$a" -e '(print (clojure-version))' 2>&1)"
+    # data_readers.ae (doc/VENDOR-NOTES.md, hand change 21) beside a data_readers.clj, at the
+    # root of ARBACE_PATH
+    check "data_readers.ae and .clj on ARBACE_PATH" "[[:ae 1] [:clj 2]]" \
+      "$(ARBACE_PATH=$t/dr run "$a" -e '(require (quote dr.fns)) (prn (read-string "[#dr.ae/tag 1 #dr.clj/tag 2]"))' 2>&1)"
+    check "Java forms: a class of a later file of the package (the source lookup)" "B 3" \
+      "$(ARBACE_PATH=$t/jl run "$a" -e '(require (quote jl)) (print (jl.A/run))' 2>&1)"
+    check "the REPL's exit status at end of input" "0" "$st"
+    # an embedded namespace is loaded once, as the JVM initializes an AOT-compiled one's class
+    # once (doc/go/BOX-NOTES.md, S2): a require of arbace.core keeps its protocols' interfaces
+    check "an embedded namespace loaded once" "true" \
+      "$(run "$a" -e '(let [c arbace.core.protocols.CollReduce] (require (quote arbace.core) :reload) (print (identical? c arbace.core.protocols.CollReduce)))' 2>&1)"
+    run "$a" -e '(/ 1 0)' > "$t/err.txt" 2>&1; local st=$?
+    check "an error's exit status" "1" "$st"
+    check "an error's message" "Divide by zero" "$(grep -o 'Divide by zero' "$t/err.txt" | head -1)"
+    check "stdin as a script (-)" "6" "$(echo '(println (* 2 3))' | run "$a" - 2>&1)"
+    # goi (doc/go/GOI-SPEC.md, GR1): Arbace calling compiled Go through the table of compiled
+    # packages, against expected values written by hand
+    run "$a" "$root/test/goi/calls.ae" > "$t/goi.txt" 2>&1; st=$?
+    check "goi: Arbace calls compiled Go (test/goi/calls.ae: $(tail -1 "$t/goi.txt" | grep -o '[0-9]* passed'))" \
+      "0 failed 0" "$(tail -1 "$t/goi.txt" | grep -o '[0-9]* failed') $st"
+    [ "$st" = 0 ] || grep -v '^goi calls:' "$t/goi.txt" | head -40 | sed 's/^/    /'
+    # goi (GR3): Go forms at the REPL, against expected values written by hand, and interpreted
+    # programs in program mode, against gc's outputs recorded (bin/goi test)
+    ARBACE_PATH=$root/test/goi/repl-pkgs run "$a" "$root/test/goi/repl.ae" > "$t/goi-repl.txt" 2>&1; st=$?
+    check "goi: Go forms at the REPL (test/goi/repl.ae: $(tail -1 "$t/goi-repl.txt" | grep -o '[0-9]* passed'))" \
+      "0 failed 0" "$(tail -1 "$t/goi-repl.txt" | grep -o '[0-9]* failed') $st"
+    [ "$st" = 0 ] || grep -v '^goi repl:' "$t/goi-repl.txt" | head -40 | sed 's/^/    /'
+    # goi (GR5): GOI-SPEC.md §1.4's session typed at the REPL, against its transcript
+    run "$a" < "$root/test/goi/session.in" > "$t/goi-session.out" 2>&1
+    check "goi: §1.4's session at the REPL (test/goi/session.in)" "$(cat "$root/test/goi/session.expected")" \
+      "$(sed -e '1s/^Arbace [^ ]* ([0-9a-f]\{7\})$/Arbace DESCRIBE (HASH)/' "$t/goi-session.out")"
+    local gp=0 gfail="" gn gf
+    for gf in "$root"/test/goi/run/go/t/*.ae; do
+      gn=$(basename "$gf" .ae)
+      run "$a" -m arbace.go.run "$root/test/goi/run" "go.t.$gn" > "$t/goi-$gn.out" 2> "$t/goi-$gn.err.raw"; st=$?
+      awk '/^goroutine /{exit} {print}' "$t/goi-$gn.err.raw" > "$t/goi-$gn.err"
+      if [ "$st" = "$(cat "${gf%.ae}.exit")" ] && cmp -s "$t/goi-$gn.out" "${gf%.ae}.out" && cmp -s "$t/goi-$gn.err" "${gf%.ae}.err"; then
+        gp=$((gp + 1))
+      else
+        gfail="$gfail $gn"
+      fi
+    done
+    check "goi: interpreted programs (test/goi/run: $gp passed)" "" "$gfail"
+    # main's end (doc/go/JRT-NOTES.md, "Concurrency", JC9): the process waits for the
+    # non-daemon threads, as the JVM does; threads that wait forever (agents' fixed pool
+    # without shutdown-agents) keep it, as they keep the JVM, without Go's deadlock crash
+    check "non-daemon threads at main's end" "$(printf 'main ends\nthread ends')" \
+      "$(run "$a" -e '(do (.start (Thread. (fn [] (Thread/sleep 200) (println "thread ends")))) (println "main ends"))' 2>&1)"
+    run_for 5 "$a" -e '(send (agent 1) inc)' > "$t/agents.txt" 2>&1; st=$?
+    check "agents without shutdown-agents keep the process (killed after 5 s)" "124" "$st"
+    check "... without Go's deadlock crash" "" "$(grep -o 'fatal error.*' "$t/agents.txt")"
+    run_for 60 "$a" -e '(do (send (agent 1) inc) (deref (future 2)) (shutdown-agents))' > "$t/agents-ok.txt" 2>&1; st=$?
+    check "agents with shutdown-agents end the process" "0" "$st"
+    # the store (doc/go/BOX-NOTES.md, S3), a directory natively; snapshots of a named directory
+    native() { run "$a" "$@"; }
+    store_checks native "$t"
+    mkdir -p "$t/fsrc/d" && echo A > "$t/fsrc/a.txt" && echo B > "$t/fsrc/d/b.ae"
+    check "a directory's snapshot saved to the store and loaded into another" "[\"A\\n\" \"B\\n\" true]" \
+      "$(ARBACE_BOX_STORE=$t/store run "$a" -e "(require (quote [arbace.box :as box])) (let [h (box/save-fs! \"snap\" \"$t/fsrc\")] (box/load-fs! \"snap\" \"$t/fdst\") (prn [(slurp \"$t/fdst/a.txt\") (slurp \"$t/fdst/d/b.ae\") (= h (box/save-fs! \"snap2\" \"$t/fdst\"))]))" 2>&1)"
+    check "natively, a snapshot names its directory" "java.lang.IllegalArgumentException" \
+      "$(ARBACE_BOX_STORE=$t/store run "$a" -e '(require (quote arbace.box))' -e '(try (arbace.box/save-fs! "snap") (catch Exception e (print (.getName (class e)))))' 2>&1)"
+    # TLS (doc/go/BOX-NOTES.md, "TLS (option 2)"): arbace.tls and arbace.http against the test
+    # server on the loopback (tools/tlsserver)
+    if [ -n "${TLS_SERVER_PID:-}" ]; then
+      tls_checks native "$t/tls" "$t/tls/ca.pem"
+    else
+      echo "  skip TLS (tools/tlsserver not built: Go's toolchain needed)"
+    fi
+    # the interactive REPL under rlwrap (doc/go/EXEC-NOTES.md, "Line editing: rlwrap"), on a
+    # pseudo-terminal: amd64 only (under qemu-aarch64 rlwrap would run the arm64 executable
+    # directly), when python3 and rlwrap are installed. The checks above run without a
+    # terminal, so without rlwrap
+    if [ "$a" = amd64 ] && [ -n "$(command -v python3)" ] && [ -n "$(command -v rlwrap)" ]; then
+      "$root/test/arbace-go-rlwrap.py" "$dir/$a/arbace" "$t" || fails=$((fails+1))
+    else
+      echo "  skip the REPL under rlwrap (amd64, python3 and rlwrap needed)"
+    fi
+    [ $fails -eq 0 ] || status=1
+  done
+  tls_server_stop
+  rm -rf "$t"
+  return $status
+}
+
+# gate_key: the hash of what the executables are built from (not the commit: a commit that
+# changes none of these keeps the cached executables, whose *arbace-version* then names the
+# commit they were built at; right for the smoke test, which checks only that the banner shows
+# the executable's own version, and it keeps the gate's hits; a release builds anew): Arbace's
+# sources (the runtime's Java forms and their Go variants, the embedded namespaces, j2g, repr/go,
+# the Java forms' analysis), the JDK's forms and resource data (jdk/), jrt's forms and the
+# overlays, the suite's Java fixtures' forms (the test build), the scripts of the build, the
+# seed and the toolchain's pins (stage 0, the host of j2g and repr/go, is built from the seed; or the
+# host executable ARBACE_HOST_EXE names), and Go's version
+# Since GT2 (doc/GATE-SURVEY.md, GTS5 (a)) narrowed to what the shipped and test builds read:
+# arbace/ less the namespaces no executable embeds (bin/lib/version.bash's arbace_embedded_sources:
+# repr/java, repr/haskell, repr/rust, repr/c), jdk/ less javac's forms (jdk/javac/, javac's tool's input)
+# and the provenance repr/java writes (jdk/provenance.edn, test/java-fixtures/provenance.edn: they
+# name javac's tool), overlay/ less javac's world's (overlay/jdk/javac/), bin/lib less the check
+# scripts of repr/java, repr/haskell, repr/rust and repr/c. bin/gate's checks name it as their host :gate
+# Since GT7 also what goi's table (bin/goi table, embedded in the program) is made from beside goi's
+# sources: tamago/goroot (the tamago configurations' std) and tools/godump (the linux std's read):
+# the clean run's audit of go-build found them read and unkeyed (doc/GATE-SURVEY.md, "As built: GT7 (tooling)")
+# Since queue 111 (054's finding 9) also less the crops' files no build reads, evaluated from the checkout or
+# built by the crops' own scripts: bin/lib/ci, bin/lib/oi and bin/lib/repr-cpp (only bin/ci, bin/oi and
+# bin/repr-cpp run them), the Go forms of oi, scm and pyi (go/arbace/{oi,scm,py}{.ae,/}, PYS18 (a); ci, cinterp and crt are read since C9:
+# j2g --program copies only go/arbace/jrt, goi, api, arbace.ae, repr and the main package's files,
+# arbace/j2g/main.ae; goi's table reads only arbace and arbace/repr/*, arbace/go/table.ae's program-path?),
+# and OCaml's runtime jdk/ocaml (j2g reads jdk/forms, jdk/data and jdk/edge.edn; arbace.o2j reads jdk/ocaml at
+# its own run, -main). The embedding's gaps (doc/scheme/SCHEME-SURVEY.md, doc/ocaml/OCAML-SURVEY.md, "As built: the embedding's gaps";
+# SC240, OC170): scm, scminterp and oi are read too (j2g copies them into the program, goi's table lists arbace/oi), and the files the
+# program's generated resources are made from (bin/lib/version.bash's arbace_embedded_resources: si's psyntax.pp). Since W2
+# (doc/W-WINDOW.md) also pyi's py and libm (copied, listed) and ci's ci and crt (listed), and the crops' embedded namespaces: the
+# crops' paths gate_key leaves out are bin/lib/version.bash's arbace_crop_paths alone. Must stay: arbace/o2j.ae (embedded: arbace/j2g/embed.ae excludes it not), arbace/http.ae
+# and arbace/tls (embedded, net/http), bin/lib/tls-checks.bash (the smoke test), the rest of go/arbace and jdk/
+gate_key() {
+  (cd "$root" && {
+    { arbace_embedded_sources "$root"
+      arbace_embedded_resources "$root"
+      find go overlay jdk x509roots bin/lib test/java-fixtures tamago/goroot tools/godump -type f ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
+        ! -path 'jdk/platform/*' \
+        ! -path 'overlay/jdk/javac/*' ! -path test/java-fixtures/provenance.edn ! -path 'bin/lib/repr-java/*' \
+        ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' ! -path bin/lib/jdk26u.bash ! -path bin/lib/arbace2026.bash \
+        "${arbace_not_crops[@]}"; } | LC_ALL=C sort
+    printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
+  } | xargs -d '\n' sha256sum
+    [ -z "${ARBACE_HOST_EXE:-}" ] || sha256sum < "$ARBACE_HOST_EXE"
+    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
+}
+
+# gate_rest_key: what the executables are built from beside the program j2g makes of Arbace's sources
+# (doc/GATE-SURVEY.md, GT5, GTS4 (b)): gate_key's files less those that reach the executables only as
+# the program's Go forms (arbace/, go/, jdk/, overlay/jdk/, the fixtures' forms: j2g's input), so the
+# build's scripts, bin/lib, overlay/go (Go's runtime patched), x509roots (a root of the build), the
+# pins and Go's version. bin/gate's program host :prog is this and the program's units (units.tsv);
+# its bin/lib less the crops' scripts, as gate_key's (queue 111)
+gate_rest_key() {
+  (cd "$root" && {
+    { find overlay x509roots bin/lib -type f ! -path 'overlay/jdk/*' ! -path 'bin/lib/repr-java/*' \
+        ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' ! -path bin/lib/jdk26u.bash ! -path bin/lib/arbace2026.bash \
+        "${arbace_not_crops[@]}"; } | LC_ALL=C sort
+    printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
+  } | xargs -d '\n' sha256sum
+    [ -z "${ARBACE_HOST_EXE:-}" ] || sha256sum < "$ARBACE_HOST_EXE"
+    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
+}
+
+# gate_build: the essential bin/gate's builds (amd64), cached in ARBACE_GATE_EXES/KEY20 (bin/lib/gate-cache.bash; ARBACE_GATE_CACHE overrides): the
+# executable (--build) and the test build (--build-tests), built again only when gate_key
+# changed; with the compiled namespaces (aot/, aot.key) and j2g's program (j2g/: the executable
+# is a G1 of the fixpoint, built by stage 0 from the sources gate_key hashes). A hit takes seconds; a miss two Go-hosted builds. Prints where they are
+# gate_made DIR: DIR is a directory gate_miss made: a key file holding a gate key (64 hex), version.edn and amd64/
+# (other tools keep a file named key in their work directories: bin/diffcheck's, the box VM's ssh key)
+gate_made() {
+  [[ $(cat "$1/key" 2>"$discard") =~ ^[0-9a-f]{64}$ ]] && [ -f "$1/version.edn" ] && [ -d "$1/amd64" ]
+}
+
+gate_build() {
+  local cache key t0 cached= b out
+  t0=$(date +%s)
+  key=$(gate_key)
+  cache=$(arbace_gate_cache "$root" "$key") || return 1
+  # a spelling with trailing slashes names the same directory (KEY20/.tmp.PID would be inside the one replaced);
+  # a . or .. as the last name does not name a directory to replace
+  while [ "${cache%/}" != "$cache" ] && [ "$cache" != / ]; do cache=${cache%/}; done
+  case $(basename "$cache") in .|..|/) echo "arbace-go: $cache does not name a gate build's directory: not removed" >&2; return 1 ;; esac
+  [ -x "$cache/amd64/arbace" ] && [ -x "$cache/amd64/arbace-tests" ] && [ "$(cat "$cache/key" 2>"$discard")" = "$key" ] && cached=1
+  # --check-cached (GTS57 (a)): only whether the build is there at its key, so that bin/gate takes no lock for a hit
+  if [ "${1:-}" = --check-cached ]; then
+    [ -n "$cached" ] && echo "arbace-go: the cached executables (their inputs unchanged, key ${key:0:12})" \
+      || echo "arbace-go: no executables at the checkout's key (${key:0:12})"
+    [ -n "$cached" ]; return
+  fi
+  if [ -n "$cached" ]; then
+    echo "arbace-go: the cached executables (their inputs unchanged, key ${key:0:12})"
+  else
+    # a miss replaces a directory gate_build made, nothing else (an allow-list, GTS121): none yet, this
+    # key's, or one of a gate build's shape (gate_made: a 64-hex key file, version.edn, amd64/) whose name is neither javac's tool's nor another key's (EXES/OTHERKEY).
+    # Refused before anything is built or removed: the executables' root, its parents, javac's tool's directory
+    # and any other directory an ARBACE_GATE_CACHE can name
+    b=$(basename "$cache")
+    if [ -e "$cache" ] && [ "$b" != "${key:0:20}" ] && { ! gate_made "$cache" || [[ $b == javac-* || $b == cover-* || $b =~ ^[0-9a-f]{20}$ ]]; }; then
+      echo "arbace-go: $cache is not this key's directory (the checkout's is ${key:0:20}) nor a gate build: not removed; unset ARBACE_GATE_CACHE or name another directory" >&2
+      return 1
+    fi
+    mkdir -p "$(dirname "$cache")" || return 1
+    # one miss of a key at a time (GTS126 (b)): a second run waits on the lock, then finds the first's build
+    gate_miss "$cache" "$key" "$t0" 9> "$(dirname "$cache")/.$b.lock" || return 1
+  fi
+  echo "arbace-go: $cache/amd64/arbace $cache/amd64/arbace-tests"
+}
+
+# gate_miss CACHE KEY T0 (fd 9 the key's lock): build the executables and the test build, copy them beside
+# CACHE and put the copy in its place. A reader sees the old directory or the whole new one (but for the
+# instant between the two renames), a failed build or copy leaves the old, and a run that waited on the lock
+# finds the build the first made
+gate_miss() {
+  local cache=$1 key=$2 t0=$3 out
+  flock 9 || return 1
+  if [ -x "$cache/amd64/arbace" ] && [ -x "$cache/amd64/arbace-tests" ] && [ "$(cat "$cache/key" 2>"$discard")" = "$key" ]; then
+    echo "arbace-go: the cached executables (built meanwhile by another run, key ${key:0:12})"
+    return 0
+  fi
+  echo "arbace-go: building the executables (key ${key:0:12})"
+  arches=amd64 build 2>&1 || return 1
+  arches=amd64 build_tests 2>&1 || return 1
+  out=$cache.tmp.$$
+  rm -rf "${out:?}"
+  # every copy is checked: an incomplete directory with a valid key file would count as a hit for ever (N4)
+  { mkdir -p "$out/amd64" \
+    && cp "$dir/amd64/arbace" "$dir/amd64/arbace-tests" "$out/amd64/" \
+    && cp -r "$dir/aot" "$out/amd64/aot" && cp "$dir/aot.key" "$out/amd64/aot.key" && cp "$dir/aot.runtime" "$out/amd64/aot.runtime" \
+    && cp -r "$dir/j2g" "$out/amd64/j2g" \
+    && mkdir -p "$out/amd64/j2g-tests" && cp "$dir/j2g-tests/edge-asked.edn" "$out/amd64/j2g-tests/edge-asked.edn"; } \
+    || { rm -rf "${out:?}"; echo "arbace-go: could not copy the build into $out" >&2; return 1; }
+  # the programs' units, the executable's and the test build's (GT5, GTS4 (b), (c): bin/gate's :prog)
+  . "$root/bin/lib/prog-units.bash"
+  prog_units "$dir/j2g/prog:prog" "$dir/j2g-tests/prog:tests" > "$out/amd64/units.tsv.tmp" \
+    && mv "$out/amd64/units.tsv.tmp" "$out/amd64/units.tsv" || { rm -f "$out/amd64/units.tsv.tmp"; echo "arbace-go: no units of the programs" >&2; }
+  { arbace_version "$root" > "$out/version.edn" && echo "$key" > "$out/key"; } \
+    || { rm -rf "${out:?}"; echo "arbace-go: could not write $out/key" >&2; return 1; }
+  if [ -e "$cache" ]; then
+    mv -T "$cache" "$cache.old.$$" || { rm -rf "${out:?}"; echo "arbace-go: could not move $cache aside" >&2; return 1; }
+    mv -T "$out" "$cache" \
+      || { mv -T "$cache.old.$$" "$cache"; rm -rf "${out:?}"; echo "arbace-go: could not put $out in place of $cache (the old directory kept)" >&2; return 1; }
+    rm -rf "${cache:?}.old.$$" || echo "arbace-go: could not remove $cache.old.$$ (the new directory is in place)" >&2
+  else
+    mv -T "$out" "$cache" || { rm -rf "${out:?}"; echo "arbace-go: could not put $out in place of $cache" >&2; return 1; }
+  fi
+  echo "   built in $(since "$t0")"
+}
+
+# cover_build [--check-cached]: the cover build (doc/GATE-SURVEY.md, GT8.3, GTS206 (a); bin/lib/cover.bash): the
+# gate's executable and test build again with Go's coverage, -cover -coverpkg the code under check of every crop
+# (cover_pkgs), -tags arbacecover with tools/covsubset/hook/cover.go added to the main package by an -overlay entry
+# (added to Go's internal/coverage/cfile: the counters written at SIGTERM and every ARBACE_COVER_FLUSH seconds), kept by key beside the gate's builds in
+# ARBACE_GATE_EXES/cover-KEY20 (cover_cache; ARBACE_COVER_CACHE overrides): amd64/arbace, amd64/arbace-tests,
+# meta-arbace/ and meta-arbace-tests/ (each executable's meta-data file, covmeta.HASH, from a first run),
+# pkgs-NAME.txt (the packages covered), key (gate_key and the hook's digest). Made from the gate's build
+# at the same key (gate_build first, a miss two Go-hosted builds): the executable from its j2g program
+# (KEY20/amd64/j2g/prog) printed and built again by bin/build-go, no j2g run; the test build from one j2g run of
+# the fixtures with the gate's compiled namespaces (KEY20/amd64/aot), as --build-tests makes it. About 4 minutes
+# on a hit of the gate's build, else 12. Not the gate's: no step runs it; run it under the heavy lock
+# cover_key GATE_KEY: the cover build's key: the gate's key and what the cover build adds, the hook and
+# bin/lib/cover.bash (the crops' packages, the flags; out of gate_key, review 182 finding 6)
+cover_key() {
+  { echo "$1"; sha256sum < "$root/tools/covsubset/hook/cover.go"; sha256sum < "$root/bin/lib/cover.bash"; } | sha256sum | cut -c1-64
+}
+
+cover_build() {
+  local gkey ckey gc cache t0 out
+  . "$root/bin/lib/cover.bash"
+  t0=$(date +%s)
+  gkey=$(gate_key); ckey=$(cover_key "$gkey")
+  cache=$(cover_cache "$root" "$gkey") || return 1
+  if [ -x "$cache/amd64/arbace" ] && [ -x "$cache/amd64/arbace-tests" ] && [ "$(cat "$cache/key" 2>"$discard")" = "$ckey" ]; then
+    echo "arbace-go: the cover build (key ${ckey:0:12}): $cache"; return 0
+  fi
+  [ "${1:-}" != --check-cached ] || { echo "arbace-go: no cover build at the checkout's key (${ckey:0:12})"; return 1; }
+  gate_build || return 1
+  gc=$(arbace_gate_cache "$root" "$gkey") || return 1
+  [ -f "$gc/amd64/j2g/prog/program.edn" ] && [ -f "$gc/amd64/aot/packages.edn" ] \
+    || { echo "arbace-go: the gate's build $gc holds no j2g program or compiled namespaces" >&2; return 1; }
+  # a miss replaces a cover build's directory, nothing else (GTS121's allow-list, review 182 L6)
+  case $(basename "$cache") in cover-*) ;; *) echo "arbace-go: $cache is not a cover build's directory (cover-KEY20): not replaced" >&2; return 1 ;; esac
+  mkdir -p "$(dirname "$cache")" || return 1
+  cover_miss "$cache" "$ckey" "$gc" "$t0" 9> "$(dirname "$cache")/.$(basename "$cache").lock"
+}
+
+# cover_one OUT NAME PROG LOG: PROG (a j2g program) built with the cover flags into OUT/amd64/NAME, its work
+# module OUT/work-NAME (removed after), then run once with GOCOVERDIR OUT/meta-NAME for its meta-data
+cover_one() {
+  local out=$1 n=$2 prog=$3 log=$4 overlay flags=() f
+  overlay=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
+  cover_go_flags "$root" "$prog" "$out/work-$n" "$overlay" "$out/overlay-$n.json" > "$out/flags-$n.txt" || return 1
+  while IFS= read -r f; do flags+=("$f"); done < "$out/flags-$n.txt"
+  cover_pkgs "$prog" | tr , '\n' > "$out/pkgs-$n.txt"
+  echo "== bin/build-go -cover ($n: $(wc -l < "$out/pkgs-$n.txt") packages covered)" >&2
+  (cd "$root" && bin/build-go --line-file --arch amd64 --work "$out/work-$n" -o "$out/amd64/$n" \
+     --print-cache "$root/.tmp/repr-go-print-cache" --root "$root/x509roots" "${flags[@]}" \
+     --go-flag "${ldflags[0]}" "$prog") > "$log" 2>&1 \
+    || { grep -v '^==' "$log" | tail -20 >&2; echo "arbace-go: the cover build of $n failed ($log)" >&2; return 1; }
+  rm -rf "${out:?}/work-$n"
+  mkdir -p "$out/meta-$n"
+  GOCOVERDIR=$out/meta-$n ARBACE_COVER_FLUSH=0 "$out/amd64/$n" -e '(+ 1 2)' > "$out/meta-$n.log" 2>&1 \
+    || { cat "$out/meta-$n.log" >&2; echo "arbace-go: the cover build $n does not run" >&2; return 1; }
+  rm -f "$out/meta-$n"/covcounters.*
+  ls "$out/meta-$n"/covmeta.* > "$discard" 2>&1 || { echo "arbace-go: $n wrote no meta-data" >&2; return 1; }
+}
+
+cover_miss() {
+  local cache=$1 ckey=$2 gc=$3 t0=$4 out hostexe fx=$root/test/java-fixtures/forms
+  flock 9 || return 1
+  if [ -x "$cache/amd64/arbace-tests" ] && [ "$(cat "$cache/key" 2>"$discard")" = "$ckey" ]; then
+    echo "arbace-go: the cover build (built meanwhile by another run, key ${ckey:0:12}): $cache"; return 0
+  fi
+  out=$cache.tmp.$$
+  rm -rf "${out:?}"; mkdir -p "$out/amd64" || return 1
+  link_flags || return 1
+  cover_one "$out" arbace "$gc/amd64/j2g/prog" "$out/build-arbace.log" || { rm -rf "${out:?}"; return 1; }
+  echo "   the executable: $(since "$t0")" >&2
+  # the test build's program: j2g of the fixtures with the gate's compiled namespaces (build_tests' one run)
+  hostexe=${J2G_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || { rm -rf "${out:?}"; return 1; }
+  (cd "$root" && GOI_EXE=$hostexe bin/goi table --out "$out/gotable") > "$out/gotable.log" 2>&1 \
+    || { tail -20 "$out/gotable.log" >&2; rm -rf "${out:?}"; return 1; }
+  echo "== bin/j2g --program --input $fx --input $gc/amd64/aot (on $hostexe)" >&2
+  (cd "$root" && bin/j2g --program --input "$fx" --input "$gc/amd64/aot" --gotable "$out/gotable" --out "$out/j2g-tests") > "$out/j2g-tests.log" 2>&1 \
+    || { tail -20 "$out/j2g-tests.log" >&2; echo "arbace-go: j2g failed ($out/j2g-tests.log)" >&2; rm -rf "${out:?}"; return 1; }
+  # the image (empty since S6's compiled namespaces) as the gate's: prepare writes it into the program
+  [ -f "$out/j2g-tests/prog/go/arbace/cmd/arbace/image.bin" ] \
+    || cp "$gc/amd64/j2g/prog/go/arbace/cmd/arbace/image.bin" "$out/j2g-tests/prog/go/arbace/cmd/arbace/image.bin"
+  cover_one "$out" arbace-tests "$out/j2g-tests/prog" "$out/build-arbace-tests.log" || { rm -rf "${out:?}"; return 1; }
+  rm -rf "${out:?}/j2g-tests" "${out:?}/gotable"
+  { arbace_version "$root" > "$out/version.edn" && echo "$ckey" > "$out/key"; } || { rm -rf "${out:?}"; return 1; }
+  [ ! -e "$cache" ] || mv -T "$cache" "$cache.old.$$" || { rm -rf "${out:?}"; return 1; }
+  mv -T "$out" "$cache" || { rm -rf "${out:?}"; return 1; }
+  rm -rf "${cache:?}.old.$$"
+  echo "arbace-go: the cover build in $(since "$t0"): $cache"
+}
+
+# gate: gate_build, then the smoke test on the cached executable
+gate() {
+  gate_build || return 1
+  dir=$(arbace_gate_cache "$root") arches=amd64 smoke
+}
+
+# fixpoint: the Go-hosted fixpoint (standalone S3, S4, doc/STANDALONE-NOTES.md): G1 built by the
+# host executable (stage 0 by default, or ARBACE_HOST_EXE), G2 by G1 (j2g and repr/go on G1), G3 by
+# G2; each a whole --build for amd64 in its own directory (target/arbace-go/fixpoint/gN: j2g's
+# output, the work module, the executable). Then j2g's program trees are compared (diff -r,
+# report.edn's times left out) and the executables byte for byte. Status 0 when G2 = G3 (the
+# trees and the executables); G1 = G2 and host = G1 are reported: they hold when the host is
+# the fixpoint of these sources already (stage 0 of a seed printed from them)
+fixpoint() {
+  local fp=$root/target/arbace-go/fixpoint n prev status=0 t0 h host g1=${1:-}
+  [ "$(host_arch)" = amd64 ] || { echo "arbace-go: --fixpoint runs on amd64" >&2; return 1; }
+  host=$(. "$root/bin/lib/host.bash" && arbace_host_exe) || return 1
+  if [ -n "$g1" ]; then
+    # G1 given (GT3, GTS10 (a)): the gate's cached build (--gate-build: amd64/arbace and j2g's
+    # program amd64/j2g), a build by the host from the sources gate_key hashes, when it is the
+    # checkout's; else built here as without --g1
+    if [ -x "$g1/amd64/arbace" ] && [ -f "$g1/amd64/j2g/report.edn" ] && [ "$(cat "$g1/key" 2>"$discard")" = "$(gate_key)" ]; then
+      echo "== G1: the gate's build, $g1 (key $(cut -c1-12 "$g1/key"))" >&2
+    else
+      echo "== G1: $g1 is not the checkout's gate build (bin/arbace-go --gate-build): G1 built here" >&2
+      g1=
+    fi
+  fi
+  # the tree the builds read (queue 132): only a checkout with no change, staged, unstaged or untracked, when the builds
+  # begin and when they end may vouch for G3 below; git describe --dirty sees no untracked file, which the builds' directory
+  # scans take in, and a change committed after the builds makes the version fixpoint.edn names another commit than --make's
+  local dirty0
+  dirty0=$(git -C "$root" status --porcelain --untracked-files=all 2>&1) || dirty0="git status failed: $dirty0"
+  rm -rf "$fp"
+  mkdir -p "$fp"
+  cp "$host" "$fp/host"
+  for n in 1 2 3; do
+    t0=$(date +%s)
+    if [ $n = 1 ] && [ -n "$g1" ]; then
+      mkdir -p "$fp/g1/amd64"
+      cp "$g1/amd64/arbace" "$fp/g1/amd64/arbace" && cp -r "$g1/amd64/j2g" "$fp/g1/j2g" || return 1
+    else
+      if [ $n = 1 ]; then prev=$fp/host; else prev=$fp/g$((n-1))/amd64/arbace; fi
+      echo "== G$n: built by $( [ $n = 1 ] && echo "the host ($host)" || echo "G$((n-1))")" >&2
+      (dir=$fp/g$n arches=amd64 J2G_GO_EXE=$prev REPR_GO_EXE=$prev build) || return 1
+      echo "   G$n in $(since "$t0"); j2g: $(grep -o ':times {[^}]*}' "$fp/g$n/j2g/report.edn")" >&2
+    fi
+    # report.edn's times differ from run to run: the rest of it is compared
+    sed -i 's/ :times {[^}]*}//' "$fp/g$n/j2g/report.edn"
+  done
+  [ -n "$g1" ] && echo "fixpoint: G1 the gate's build ($g1, built at $(sed -n 's/.*:describe "\([^"]*\)".*/\1/p' "$g1/version.edn" 2>"$discard")); G1 = G2 byte for byte holds only when it was built at this commit"
+  for n in 2 3; do
+    if diff -r "$fp/g$((n-1))/j2g" "$fp/g$n/j2g" > "$fp/diff-j2g-$((n-1))-$n.txt"; then
+      echo "fixpoint: j2g's program G$((n-1)) = G$n (diff -r)"
+    else
+      echo "fixpoint: j2g's program G$((n-1)) != G$n: $fp/diff-j2g-$((n-1))-$n.txt"
+      [ $n = 3 ] && status=1
+    fi
+  done
+  h=$(sha256sum < "$fp/host" | cut -c1-64)
+  echo "fixpoint: host $h $(stat -c %s "$fp/host") bytes"
+  for n in 1 2 3; do
+    h=$(sha256sum < "$fp/g$n/amd64/arbace" | cut -c1-64)
+    echo "fixpoint: G$n $h $(stat -c %s "$fp/g$n/amd64/arbace") bytes"
+  done
+  cmp -s "$fp/host" "$fp/g1/amd64/arbace" && echo "fixpoint: host = G1 byte for byte" || echo "fixpoint: host != G1"
+  for n in 2 3; do
+    if cmp -s "$fp/g$((n-1))/amd64/arbace" "$fp/g$n/amd64/arbace"; then
+      echo "fixpoint: G$((n-1)) = G$n byte for byte"
+    else
+      echo "fixpoint: G$((n-1)) != G$n"; [ $n = 3 ] && status=1
+    fi
+  done
+  if [ $status = 0 ]; then
+    # only a fixpoint that held vouches for G3 (queue 037, finding 2, CS256 (a)): what bin/seed --make records
+    # when it packs G3 (ARBACE_SEED_GO_BUILD=$fp/g3), the procedure, not the host, so that bin/seed --verify,
+    # which runs it from the seed's own stage 0, prints the same seed; and fixpoint.edn, G3's hash and the
+    # version map it was built at, which --make requires of a seed to commit
+    local v dirty1
+    v=$(arbace_version "$root") || return 1
+    echo "the Go-hosted fixpoint (bin/arbace-go --fixpoint): G3, j2g and repr/go on G2, G2 built by G1, G1 by the host executable" > "$fp/g3/printed-by"
+    dirty1=$(git -C "$root" status --porcelain --untracked-files=all 2>&1) || dirty1="git status failed: $dirty1"
+    if [ -z "$dirty0" ] && [ -z "$dirty1" ]; then
+      printf '{:holds true :g3-sha256 "%s" :version %s}\n' "$(sha256sum < "$fp/g3/amd64/arbace" | cut -c1-64)" "$v" > "$fp/g3/fixpoint.edn"
+      echo "fixpoint: holds (G2 = G3)"
+    else
+      echo "fixpoint: holds (G2 = G3), but the checkout was not clean (git status --porcelain, at the start or the end): G3 not vouched (no fixpoint.edn; bin/seed --make refuses it for the committed seed): $(printf '%s\n' "$dirty0" "$dirty1" | grep -v '^$' | head -3 | tr '\n' ' ')"
+    fi
+  else
+    echo "fixpoint: does not hold"
+  fi
+  return $status
+}
+
+# ---------------------------------------------------------------------------------------
+# The box (B1b; doc/go/BOX-NOTES.md, S1)
+
+box_arches=${ARBACE_BOX_ARCHES:-amd64}
+# the guest's own Go (B1b S6, doc/go/BOX-NOTES.md): forms (the default), TamaGo's std and goos
+# module printed from tamago/ (bin/tamago-vendor print), or orig, the toolchain's tree and Go's
+# module cache, from which the forms were converted (the two give the same image but for its
+# build ID: bin/tamago-vendor check)
+box_go=${ARBACE_BOX_GO:-forms}
+# a box guest's link (arbace.build.go/tamago-ldflags): text at 0x201000, 4 KiB segments,
+# the symbol table kept (the monitor reads it), DWARF dropped
+box_ldflags="-T 0x201000 -R 0x1000 -w"
+# the symbols the monitor reads (vmm: the vectors, the other vCPUs' entry, a TamaGo image's
+# mark): the guest's symbol table is cut to them (tools/elfsyms; doc/go/BOX-NOTES.md, S2,
+# BX11), unless ARBACE_GO_SYMBOLS=1
+box_symbols="whim_vectors whim_apentry runtime/goos.RamStart"
+
+# box_key: what the box's guest is built from, beside box/: j2g's program (the image's types)
+# and the image of prepared namespaces it embeds (R6: the image is valid for the same program)
+box_key() {
+  local main=$dir/j2g/prog/go/arbace/cmd/arbace
+  cat "$main/image_types.ae" "$main/image.bin" | sha256sum | cut -c1-64
+}
+
+# box_build: the guest image and the launcher for each of $box_arches, from the last --build's
+# j2g output and image (a --build for the host's architecture first, when there is none)
+box_build() {
+  local main=$dir/j2g/prog/go/arbace/cmd/arbace overlay ovl0 a t0 v goroot goos go
+  if [ ! -s "$main/image.bin" ] || [ ! -x "$dir/$(host_arch)/arbace" ]; then
+    echo "== no image of prepared namespaces: --build for $(host_arch) first" >&2
+    arches=$(host_arch) build || return 1
+  fi
+  ovl0=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
+  if [ "$box_go" = forms ]; then
+    # the guest's own Go from its forms (B1b S6): tamago/ printed into $dir/tamago, a GOROOT
+    # (std) and TamaGo's goos module, with jrt's runtime overlay for that GOROOT
+    (cd "$root" && bin/tamago-vendor print "$dir/tamago") || return 1
+  fi
+  v=$(arbace_version "$root") || return 1
+  for a in ${box_arches//,/ }; do
+    mkdir -p "$dir/box-$a"
+    t0=$(date +%s)
+    # tamago/ holds tamago/amd64's and tamago/arm64's Go (S6; BX63): one printing serves both
+    goroot=${ARBACE_GOROOT:-/root/tamago-go} overlay=$ovl0 goos=() go=orig
+    if [ "$box_go" = forms ]; then
+      goroot=$dir/tamago/goroot overlay=$dir/tamago/overlay.json goos=(--goos-dir "$dir/tamago/goos") go=forms
+    fi
+    # and the guests' file system patched (overlay/go/syscall.ae; BX95, doc/go/BOX-NOTES.md, S7)
+    box_overlay "$overlay" "$goroot" "$dir/box-overlay-$a.json" || return 1
+    overlay=$dir/box-overlay-$a.json
+    echo "== bin/build-go --goos tamago $a (the guest; its Go: $go)" >&2
+    (cd "$root" && ARBACE_GOROOT=$goroot bin/build-go --goos tamago ${goos[@]+"${goos[@]}"} --root "$root/box" --root "$root/x509roots" --line-file \
+       --arch "$a" --work "$dir/work-box-$a" -o "$dir/box-$a/arbace.elf" --overlay "$overlay" "$dir/j2g/prog") \
+       > "$dir/build-box-$a.log" 2>&1 \
+      || { grep -v '^==' "$dir/build-box-$a.log" | tail -20 >&2; echo "arbace-go: box $a: build failed" >&2; return 1; }
+    # linked again with Arbace's version (as the executables' final links)
+    (cd "$dir/work-box-$a/mod" && env $(ARBACE_GOROOT=$goroot go_env "$a" tamago) "$goroot/bin/go" build -trimpath \
+       -buildvcs=false "-ldflags=$box_ldflags -X 'main.arbaceVersion=$v'" -overlay "$overlay" -o "$dir/box-$a/arbace.elf" arbace/cmd/arbace) \
+       >> "$dir/build-box-$a.log" 2>&1 \
+      || { tail -20 "$dir/build-box-$a.log" >&2; echo "arbace-go: box $a: link failed" >&2; return 1; }
+    if [ "${ARBACE_GO_SYMBOLS:-}" != 1 ]; then
+      (cd "$root/tools/elfsyms" && env -u GOOS -u GOARCH GOROOT="${ARBACE_GOROOT:-/root/tamago-go}" GOTOOLCHAIN=local \
+         GOFLAGS= GOWORK=off GOPROXY=off CGO_ENABLED=0 "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" build -o "$dir/elfsyms" .) \
+         >> "$dir/build-box-$a.log" 2>&1 \
+        && "$dir/elfsyms" "$dir/box-$a/arbace.elf" "$dir/box-$a/arbace.elf.new" $box_symbols >> "$dir/build-box-$a.log" 2>&1 \
+        && mv -f "$dir/box-$a/arbace.elf.new" "$dir/box-$a/arbace.elf" \
+        || { tail -5 "$dir/build-box-$a.log" >&2; echo "arbace-go: box $a: the symbol table not cut" >&2; return 1; }
+    fi
+    box_key > "$dir/box-$a/image.key"
+    echo "   guest $a: $(since "$t0")" >&2
+    echo "== bin/build-go $a (the launcher, box/)" >&2
+    (cd "$root" && bin/build-go --module arbace --main arbace/box/cmd/arbace-box --arch "$a" --work "$dir/work-box-launcher-$a" \
+       -o "$dir/box-$a/arbace-box.bin" "$root/box") >> "$dir/build-box-$a.log" 2>&1 \
+      || { grep -v '^==' "$dir/build-box-$a.log" | tail -20 >&2; echo "arbace-go: box $a: the launcher failed" >&2; return 1; }
+    box_append "$dir/box-$a/arbace-box.bin" "$dir/box-$a/arbace.elf" "$dir/box-$a/arbace-box" || return 1
+    echo "arbace-go: $dir/box-$a/arbace-box ($(stat -c %s "$dir/box-$a/arbace-box") bytes: the launcher $(stat -c %s "$dir/box-$a/arbace-box.bin"), the guest $(stat -c %s "$dir/box-$a/arbace.elf"); built in $(since "$t0"))" >&2
+  done
+}
+
+# box_append LAUNCHER ELF OUT: the launcher with the guest appended (vmm.Append: zeros to the
+# next multiple of 64 KiB, vmm.ImageAlign, so that the monitor maps the image's segments from
+# the file; the image, its length as 8 bytes little-endian, the magic WHIMGST1)
+box_append() {
+  local n p i len=""
+  n=$(stat -c %s "$2")
+  p=$(( (65536 - $(stat -c %s "$1") % 65536) % 65536 ))
+  for i in 0 1 2 3 4 5 6 7; do len+=$(printf '\\x%02x' $(( (n >> (8 * i)) & 255 ))); done
+  { cat "$1"; printf "%*s" "$p" "" | tr " " "\\0"; cat "$2"; printf "$len"; printf 'WHIMGST1'; } > "$3.new" \
+    && chmod +x "$3.new" && mv -f "$3.new" "$3"
+}
+
+# box_smoke: the box's smoke test (bin/box-smoke, doc/go/BOX-NOTES.md, S1, S4), on /dev/kvm, for
+# each of $box_arches the host runs; arm64's runs in the aarch64 VM (bin/box-arm64-vm smoke)
+box_smoke() {
+  local status=0 a
+  for a in ${box_arches//,/ }; do
+    [ "$a" = "$(host_arch)" ] || { echo "== box $a: not run here (bin/box-arm64-vm smoke; the Mac: bin/box-mac-bundle)"; continue; }
+    [ -x "$dir/box-$a/arbace-box" ] || { echo "== box $a: not built (--build --box)"; status=1; continue; }
+    "$root/bin/box-smoke" --arch "$a" ${dir:+--native "$dir/$a/arbace"} "$dir/box-$a/arbace-box" || status=1
+  done
+  return $status
+}
+
+case ${1:-} in
+  --gate) gate ;;
+  --gate-build) shift; if [ "${1:-}" = --cover ]; then shift; cover_build "$@"; else gate_build "$@"; fi ;;
+  --fixpoint) if [ "${2:-}" = --g1 ]; then fixpoint "${3:?--fixpoint --g1 DIR}"; else fixpoint; fi ;;
+  --gate-key) gate_key ;;
+  --cover-key) cover_key "$(gate_key)" ;;
+  --gate-rest-key) gate_rest_key ;;
+  --build) if [ "${2:-}" = --box ]; then box_build; else [ "${2:-}" = --pgo ] && pgo=1; build; fi ;;
+  --build-tests) build_tests "${2:-}" ;;
+  --build-java) shift; build_java "$@" ;;
+  --build-program)
+    shift
+    if [ "${1:-}" = --check ]; then shift; check_programs "$@"; else build_program "$@"; fi ;;
+  --compile-aot)
+    # --compile-aot HOST OUT: stage 0's compiled namespaces (seed_aot; bin/seed --build's)
+    [ $# = 3 ] || { echo "usage: bin/arbace-go --compile-aot HOST OUT" >&2; exit 2; }
+    seed_aot "$2" "$3" ;;
+  --image) image ;;
+  # --prepare-check EXE DIR NS...: prepare's run alone over the namespaces NS (from ARBACE_PATH's sources), its work in DIR; the
+  # status prepare gives the build (test/gate/prepare-fail-test.bash)
+  # --host-compile-check HOST DIR NS...: host_compile's run alone (bin/lib/program.bash) over NS, HOST_COMPILE_PATH their root
+  --host-compile-check) shift; h=$1 dir=$2; shift 2; mkdir -p "$dir"; HOST_COMPILE_NSS="$*" host_compile "$h" "$dir/aot" ;;
+  --prepare-check) shift; e=$1 dir=$2; shift 2; mkdir -p "$dir"; PREPARE_NSS="$*" prepare "$e" "$dir/image.bin" ;;
+  --smoke)
+    if [ "${2:-}" = --box ]; then box_smoke; exit; fi
+    for a in ${arches//,/ }; do [ -x "$dir/$a/arbace" ] || { build || exit 1; break; }; done; smoke ;;
+  --box)
+    shift
+    [ -x "$dir/box-$arch/arbace-box" ] || box_arches=$arch box_build || exit 1
+    exec "$dir/box-$arch/arbace-box" "$@" ;;
+  *)
+    if [ ! -x "$dir/$arch/arbace" ]; then arches=$arch build || exit 1; fi
+    run "$arch" "$@" ;;
+esac

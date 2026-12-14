@@ -1,0 +1,113 @@
+;; Converted from jdk26u src/jdk.security.jgss/share/classes/com/sun/security/sasl/gsskerb/GssKrb5Base.java by arbace.repr.java. Regenerate rather than edit.
+
+(in-ns 'com.sun.security.sasl.gsskerb)
+
+(import '(com.sun.security.jgss ExtendedGSSContext InquireType)
+        '(com.sun.security.sasl.util AbstractSaslImpl)
+        '(java.util Locale Map)
+        '(java.util.logging Level)
+        '(javax.security.sasl SaslException)
+        '(org.ietf.jgss GSSContext GSSException MessageProp Oid))
+
+(defclass ^:abstract GssKrb5Base
+  :extends AbstractSaslImpl
+
+  (field ^:private ^:static ^:final ^String KRB5_OID_STR "1.2.840.113554.1.2.2")
+
+  (field ^:protected ^:static ^Oid KRB5_OID)
+
+  (field ^:protected ^:static ^:final ^byte/1 EMPTY (new byte/1 0))
+
+  (static-initializer (try (set! KRB5_OID (Oid. KRB5_OID_STR)) (catch GSSException ignore)))
+
+  (field ^:protected ^GSSContext secCtx nil)
+
+  (field ^:protected ^:static ^:final ^int JGSS_QOP 0)
+
+  (constructor :throws [SaslException] ^:protected [this ^{:tag (Map String ?)} props
+                                                    ^String className]
+    (super. props className))
+
+  (method ^:public getMechanismName ^String [this] "GSSAPI")
+
+  (method ^:public getNegotiatedProperty [this ^String propName]
+    (when-not (.-completed this) (throw (IllegalStateException. "Authentication incomplete")))
+    (let [xprefix "com.sun.security.jgss.inquiretype."]
+      (when (.startsWith propName xprefix)
+        (let [type (.substring propName (.length xprefix))]
+          (when (.isLoggable GssKrb5Base/logger Level/FINEST)
+            (.logp GssKrb5Base/logger Level/FINE "GssKrb5Base" "getNegotiatedProperty" propName))
+          (for-each [^InquireType t (InquireType/values)]
+            (when (.equals (.toLowerCase (.name t) Locale/US) type)
+              (try
+                (return (.inquireSecContext (cast ExtendedGSSContext secCtx) t))
+                (catch GSSException e
+                  (when (.isLoggable GssKrb5Base/logger Level/FINEST)
+                    (.log GssKrb5Base/logger Level/WARNING "inquireSecContext error" e))
+                  (return nil)))))))
+      (.getNegotiatedProperty super propName)))
+
+  (method ^:public unwrap :throws [SaslException] ^byte/1 [this ^byte/1 incoming ^int start ^int len]
+    (when-not (.-completed this)
+      (throw (IllegalStateException. "GSSAPI authentication not completed")))
+    (when-not (.-integrity this) (throw (IllegalStateException. "No security layer negotiated")))
+    (try
+      (let [msgProp (MessageProp. JGSS_QOP false)
+            answer (.unwrap secCtx incoming start len msgProp)]
+        (when (and (.-privacy this) (not (.getPrivacy msgProp)))
+          (throw (SaslException. "Privacy not protected")))
+        (.checkMessageProp this "" msgProp)
+        (when (.isLoggable GssKrb5Base/logger Level/FINEST)
+          (GssKrb5Base/traceOutput (.-myClassName this)
+                                   "KRB501:Unwrap"
+                                   "incoming: "
+                                   incoming
+                                   start
+                                   len)
+          (GssKrb5Base/traceOutput (.-myClassName this)
+                                   "KRB502:Unwrap"
+                                   "unwrapped: "
+                                   answer
+                                   0
+                                   (alength answer)))
+        answer)
+      (catch GSSException e (throw (SaslException. "Problems unwrapping SASL buffer" e)))))
+
+  (method ^:public wrap :throws [SaslException] ^byte/1 [this ^byte/1 outgoing ^int start ^int len]
+    (when-not (.-completed this)
+      (throw (IllegalStateException. "GSSAPI authentication not completed")))
+    (when-not (.-integrity this) (throw (IllegalStateException. "No security layer negotiated")))
+    (try
+      (let [msgProp (MessageProp. JGSS_QOP (.-privacy this))
+            answer (.wrap secCtx outgoing start len msgProp)]
+        (when (.isLoggable GssKrb5Base/logger Level/FINEST)
+          (GssKrb5Base/traceOutput (.-myClassName this)
+                                   "KRB503:Wrap"
+                                   "outgoing: "
+                                   outgoing
+                                   start
+                                   len)
+          (GssKrb5Base/traceOutput (.-myClassName this)
+                                   "KRB504:Wrap"
+                                   "wrapped: "
+                                   answer
+                                   0
+                                   (alength answer)))
+        answer)
+      (catch GSSException e (throw (SaslException. "Problem performing GSS wrap" e)))))
+
+  (method ^:public dispose :throws [SaslException] ^void [this]
+    (when (some? secCtx)
+      (try
+        (.dispose secCtx)
+        (catch GSSException e (throw (SaslException. "Problem disposing GSS context" e))))
+      (set! secCtx nil)))
+
+  (method ^:protected finalize :throws [Throwable] ^void [this]
+    (.dispose this))
+
+  (method checkMessageProp :throws [SaslException] ^void [this ^String label ^MessageProp msgProp]
+    (when (.isDuplicateToken msgProp) (throw (SaslException. (java-str label "Duplicate token"))))
+    (when (.isGapToken msgProp) (throw (SaslException. (java-str label "Gap token"))))
+    (when (.isOldToken msgProp) (throw (SaslException. (java-str label "Old token"))))
+    (when (.isUnseqToken msgProp) (throw (SaslException. (java-str label "Token not in sequence"))))))

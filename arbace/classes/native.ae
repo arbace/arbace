@@ -1,0 +1,223 @@
+(ns arbace.classes.native
+  "The boundary between arbace.lang.Compiler and the Java forms compiler (SPEC §9.5).
+
+  arbace.lang.Compiler knows the Java forms' special forms (class*, label*, switch*, ...) but
+  does not compile them itself: there is one implementation of the Java forms, this library.
+  The compiler loads this namespace on first use and calls the functions below:
+
+  - `compile-top`, for (class* :top form) and (class* :tops forms), the expansions of
+    `defclass` and `defclasses`: compiles and defines the classes, and returns the form the
+    compiler analyzes in place of the Java form (imports and the class or classes).
+  - `compile-fn`, for a fn* whose code uses the Java forms (a special form of theirs in it, or
+    a form whose new meaning only they know): the compiler hands the whole fn over, at the
+    innermost fn* that is not one of its own wrappers (`(fn* ^:once [] ...)`); this compiles
+    it into a fn class, a subclass of arbace.lang.AFunction or RestFn named as the compiler
+    names its fn classes, whose code is compiled with Clojure's meaning (SPEC §5.13), and
+    returns the form the compiler analyzes in its place: (new C captured-local...).
+    The locals of the compiler's environment that the fn uses become the class's fields.
+  - `compile-deftype`, for a deftype* one of whose method bodies uses the Java forms: compiles
+    and defines the deftype class, with the shape arbace.lang.Compiler gives it, and returns
+    nil, the value of deftype*.
+  - `defer-import`, for an import of a class not loadable yet (ImportExpr, its
+    ClassNotFoundException): whether a source on the path declares it, its name then mapped
+    for the Java forms (arbace.classes.analyze/defer-import!, the lazy import)."
+  (:require [arbace.string :as str]
+            [arbace.classes.env :as env]
+            [arbace.classes.lower :as lower]
+            [arbace.classes.analyze :as analyze]
+            [arbace.classes.interp :as compiler]))
+
+(def compiled
+  "While the program records the units of the namespaces it prepares to compile them
+  (ARBACE_COMPILE, Compiler$AST; the back end arbace.c2j), the Java forms compiled here, in
+  order: {:ns the namespace's name, :imports its class imports then (symbol -> binary name),
+  :forms the Java forms (each the rest of a defclass form), :names the top-level classes'
+  binary names, :vars the vars the forms' symbols name in the namespace then (form-vars)}. The back end puts them in the compiled tree, so that a deftype, a fn (a reify
+  in it) or a defclass using the Java forms is a class of the compiled program, as the
+  namespace's other classes are (Futamura F2.6, doc/FUTAMURA-SURVEY.md \"F3 and the back end's
+  limits as built\"). Else nil."
+  (when (System/getenv "ARBACE_COMPILE") (atom [])))
+
+(defn- symbols
+  "The symbols occurring in form (any position, qualified or not)."
+  [form]
+  (cond
+    (symbol? form) #{form}
+    (or (seq? form) (vector? form) (set? form)) (reduce into #{} (map symbols form))
+    (map? form) (reduce into #{} (map symbols (mapcat identity form)))
+    :else #{}))
+
+(defn- form-vars
+  "The vars the symbols of forms name in namespace ns, after their compilation: [[symbol var's
+  namespace var's name metadata] ...] sorted, the metadata the analysis of Clojure code reads (its
+  :tag, :arglists, :dynamic, :macro, :private) where printable. j2g's analysis of the compiled
+  classes, in a program that has not loaded ns, refers them so, as the edge of the compiled tree
+  (REAP3, RPS6 (a): the namespace's own vars, its aliases' and referred ones)."
+  [ns forms]
+  (vec (sort-by (comp str first)
+                (for [s (symbols forms)
+                      :let [v (try (ns-resolve ns s) (catch Throwable _ nil))]
+                      ;; arbace.core's, by its own names, are every program's
+                      :when (and (var? v)
+                                 (not (and (= "arbace.core" (str (ns-name (.ns ^arbace.lang.Var v))))
+                                           (contains? #{nil "arbace.core"} (namespace s)))))
+                      :let [m (meta v)
+                            tag (:tag m)]]
+                  [(with-meta s nil) (str (ns-name (.ns ^arbace.lang.Var v))) (str (.sym ^arbace.lang.Var v))
+                   (cond-> (select-keys m [:dynamic :macro :private])
+                     (or (symbol? tag) (string? tag)) (assoc :tag tag)
+                     (instance? Class tag) (assoc :tag (symbol (.getName ^Class tag)))
+                     (and (seq? (:arglists m)) (every? vector? (:arglists m))) (assoc :arglists (:arglists m)))]))))
+
+(defn- compile-and-load!
+  "compiler/compile-and-load!, its classes recorded in compiled."
+  [ns forms & {:keys [siblings]}]
+  (let [loaded (compiler/compile-and-load! ns forms :siblings siblings)]
+    (when compiled
+      (swap! compiled conj
+             {:ns (ns-name ns)
+              :imports (into (sorted-map)
+                             (for [[sym ^Class c] (ns-imports ns)
+                                   :when (not (identical? c (get arbace.lang.RT/DEFAULT_IMPORTS sym)))]
+                               [sym (.getName c)]))
+              :forms (vec forms)
+              :names (mapv first loaded)
+              :vars (form-vars ns forms)}))
+    loaded))
+
+(defn compile-top
+  "(class* :top form) or (class* :tops forms), each form the rest of a defclass form, in
+  namespace ns: compiles the classes as one compilation, with `siblings` (the Java forms of
+  the enclosing top-level do, SPEC §9.2) entered as declarations, and defines them (and writes
+  them under *compile-files*). Returns the form evaluating to the class (:top) or a vector of
+  the classes (:tops) after importing them."
+  [ns kind forms siblings]
+  (let [forms (if (= :top kind) [forms] (vec forms))
+        loaded (compile-and-load! ns forms :siblings siblings)]
+    ;; a class of the package named as a java.lang class (t05485's Enum, t04829's a.Package) shadows
+    ;; it, as javac's package scope shadows java.lang's implicit import (JLS 6.4.1): the namespace's
+    ;; default import of that name is unmapped before the class is imported (Namespace.referenceClass
+    ;; refuses to replace one class by another)
+    (doseq [[^String n c] loaded
+            :let [sym (symbol (subs n (inc (.lastIndexOf n "."))))
+                  old (get (ns-map ns) sym)]
+            :when (and (class? old) (not (identical? old c))
+                       (identical? old (get arbace.lang.RT/DEFAULT_IMPORTS sym)))]
+      (ns-unmap ns sym))
+    ;; the classes themselves, not their names: a name in the unnamed package would not resolve
+    `(do ~@(for [[n] loaded] (list 'arbace.core/import* n))
+         ~(if (= :top kind) (second (first loaded)) (mapv second loaded)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; deftypes handed over by arbace.lang.Compiler
+
+(defn compile-deftype
+  "Compiles (deftype* tagname classname [fields] :implements [interfaces] ...) in namespace ns
+  into the deftype class (arbace.classes.lower/deftype-class-form) and defines it (writing it
+  under *compile-files*). Returns nil, the form to analyze in place of deftype*."
+  [ns form]
+  (binding [*ns* ns]
+    (compile-and-load! ns [(lower/deftype-class-form form)]))
+  nil)
+
+;; ---------------------------------------------------------------------------------------------
+;; fns handed over by arbace.lang.Compiler
+
+(defn- public-class? [^Class c]
+  (loop [c c]
+    (cond (nil? c) true
+          (not (java.lang.reflect.Modifier/isPublic (.getModifiers c))) false
+          :else (recur (.getDeclaringClass c)))))
+
+(defn- type-form
+  "The type form of class c (SPEC §4.3): long, java.lang.String, java.lang.String/2."
+  [^Class c]
+  (if (.isArray c)
+    (loop [c c n 0]
+      (if (.isArray c) (recur (.getComponentType c) (inc n)) (symbol (.getName c) (str n))))
+    (symbol (.getName c))))
+
+(defn- local-class
+  "The class of a local binding of the compiler, as precise as a field of a class compiled
+  elsewhere can have it: its primitive type, its tag's class if public, else Object."
+  [lb]
+  (let [prim (try (.getPrimitiveType ^arbace.lang.Compiler$LocalBinding lb) (catch Throwable _ nil))]
+    (or prim
+        (let [c (try (when (.hasJavaClass ^arbace.lang.Compiler$LocalBinding lb)
+                       (.getJavaClass ^arbace.lang.Compiler$LocalBinding lb))
+                     (catch Throwable _ nil))]
+          (if (and (instance? Class c) (not (.isPrimitive ^Class c)) (public-class? c)
+                   (not (str/includes? (.getName ^Class c) "compile__stub")))
+            c
+            Object)))))
+
+(defn- field-names
+  "Unique field names for the captured locals."
+  [syms]
+  (loop [[s & more] syms seen #{} out []]
+    (if-not s
+      out
+      (let [base (munge (name s))
+            n (if (seen base) (str base "__" (count out)) base)]
+        (recur more (conj seen n) (conj out n))))))
+
+(defn fn-class-form
+  "The Java form (rest of a defclass form) of the fn class `cname` (dotted binary name) for
+  fn* form `form`, capturing the locals `captured` ([[sym Class] ...])."
+  [cname form captured]
+  (let [{nm :name arities :arities} (lower/fn-parts form)
+        i (.lastIndexOf ^String cname ".")
+        pkg (if (neg? i) "" (subs cname 0 i))
+        simple (subs cname (inc i))
+        rcv (gensym "fn__this")
+        fields (field-names (map first captured))
+        super (if (some lower/variadic? arities) 'arbace.lang.RestFn 'arbace.lang.AFunction)
+        typed (fn [s c] (if (= c Object) s (with-meta s {:tag (type-form c)})))]
+    (concat
+      [(with-meta (symbol simple) {:public true :final true :clojure-fn true :reflection :clojure})
+       :package pkg
+       :extends super
+       :implements (lower/prim-interfaces arities)]
+      (for [[f [_ c]] (map vector fields captured)]
+        (list 'field (vary-meta (typed (symbol f) c) assoc :final true)))
+      [(list* 'constructor (with-meta (vec (cons rcv (map (fn [f [_ c]] (typed (symbol f) c)) fields captured)))
+                             {:public true})
+              (list 'super.)
+              (for [f fields] (list 'set! (list (symbol (str ".-" f)) rcv) (symbol f))))]
+      (lower/fn-methods rcv nm arities
+                        (vec (mapcat (fn [f [s _]] [s (list (symbol (str ".-" f)) rcv)]) fields captured))))))
+
+(defn compile-fn
+  "Compiles fn* form `form` in namespace ns into the fn class `cname` (the compiler's name for
+  it) and defines it (writing it under *compile-files*). `env` is the compiler's local
+  environment (symbol -> LocalBinding). Returns the form to analyze in place of the fn:
+  (new cname captured-local...), with the fn's metadata."
+  [ns cname form env]
+  (let [host (into {} (for [[s lb] env] [s (local-class lb)]))
+        mentioned (lower/symbols-in form)]
+    (loop [syms (filterv #(contains? host %) (sort-by str mentioned))]
+      (let [captured (mapv (fn [s] [s (host s)]) syms)
+            r (try
+                (binding [*ns* ns]
+                  (compile-and-load! ns [(fn-class-form cname form captured)]))
+                (catch arbace.lang.ExceptionInfo e
+                  ;; a local of the compiler's environment used though not in the form (a
+                  ;; macro's expansion): capture it too
+                  (let [u (some #(:unresolved (ex-data %)) (take-while some? (iterate #(.getCause ^Throwable %) e)))]
+                    (if (and u (contains? host u) (not (some #{u} syms)))
+                      [::retry u]
+                      (throw e)))))]
+        (if (= ::retry (first r))
+          (recur (conj syms (second r)))
+          ;; the class itself, not its name: a name in the unnamed package would not resolve
+          (let [new (list* 'new (second (first r)) syms)]
+            (if-let [m (lower/fn-meta form)]
+              (list 'arbace.core/with-meta new m)
+              new)))))))
+
+(defn defer-import
+  "The lazy import (arbace.lang.Compiler's ImportExpr, on a ClassNotFoundException of class name
+  cname in namespace ns): true when a source on the path declares the class, its simple name then
+  resolved by the Java forms through it (analyze/defer-import!); false, and the import throws, else."
+  [ns cname]
+  (analyze/defer-import! ns cname))
