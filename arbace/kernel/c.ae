@@ -158,7 +158,7 @@
 (defn- emit!
   "An operation appended to the current block: its id taken (after its operands' operations', before its regions'), its
   regions made by regions-fn, its result (of type rt, nil: none) named and returned. The ids follow the text's order, an
-  operation before its regions' operations (SPEC.md §6, as k/assign-ids gives them)."
+  operation before its regions' blocks, a block before its operations (SPEC.md §6, as k/assign-ids gives them)."
   [nm operands attrs rt & [regions-fn]]
   (let [id (next-id!)
         regions (when regions-fn (regions-fn))
@@ -170,21 +170,21 @@
     r))
 
 (defn mk-block
-  "A block's form: the one place its syntax is written (the user's ruling of 2026-12-15 gives blocks ids from the unit's id
-  space; until the kernel's block form has its key, a block is (block NAME ARGS OP ...), NAME nil for an entry block)."
-  [args ops]
-  (apply list 'block nil args ops))
+  "A block's form, (block NAME ARGS :id ID OP ...) (SPEC.md §4; the user's ruling of 2026-12-15: blocks take ids from the unit's
+  id space): NAME nil, every block the raising makes its region's only one. id: taken before its operations' (next-id!)."
+  [id args ops]
+  (apply list 'block nil args :id id ops))
 
-(defn block-args "A block's arguments (mk-block's form)." [b] (nth b 2))
-(defn block-ops "A block's operations (mk-block's form)." [b] (drop 3 b))
+(defn block-args "A block's arguments." [b] (nth b 2))
+(def block-ops k/block-ops)
 
 (defn- in-region
   "A region of one block holding what f emits; f's value, when it gives one, yielded."
   [f]
-  (let [ops (ArrayList.)]
+  (let [id (next-id!) ops (ArrayList.)]
     (binding [*ops* ops]
       (when-let [v (f)] (emit! 'scf.yield [v] nil nil)))
-    (list 'region (mk-block [] (vec ops)))))
+    (list 'region (mk-block id [] (vec ops)))))
 
 (def ^:private empty-region (list 'region))
 
@@ -363,9 +363,9 @@
                (let [[_ id ni nf frame variadic retf32 ps body] c
                      [args binds] (raise-params ps)]
                  (top 'core.code {:fn id :ni ni :nf nf :frame frame :variadic variadic :ret-f32 retf32 :params binds}
-                      (fn [] (let [ops (ArrayList.)]
+                      (fn [] (let [bid (next-id!) ops (ArrayList.)]
                                (binding [*ops* ops] (raise-s body))
-                               [(list 'region (mk-block args (vec ops)))]))))
+                               [(list 'region (mk-block bid args (vec ops)))]))))
                (bad))
         init (case n
                2 (top 'unit.init nil (stmt-region (nth c 1)))
@@ -705,8 +705,25 @@
     :spacing (str/replace-first t "(op " "(op  ")
     t))
 
+(def ^:dynamic *defs* nil)   ; flat.edn's definitions by name (a string), for where each recursive operation stands
+
+(defn holds-place?
+  "Whether an operation's regions hold a place operation where they stand (SPEC.md §7, as arbace.kernel.mlir/holds-place?): an
+  operation of its regions defined as a place operation or not defined, or such an operation in the regions of a recursive one
+  among them; a command (a definition) and a value operation's regions not entered."
+  [defs op]
+  (boolean
+    (some (fn [o] (let [d (get defs (str (k/op-name o)))]
+                    (cond (nil? d) true
+                          (:definition d) false
+                          (= :place (:family d)) true
+                          (:recursive d) (holds-place? defs o)
+                          :else false)))
+          (for [r (:regions (k/op-opts op)) b (rest r) o (k/block-ops b) :when (k/op? o)] o))))
+
 (defn judge
-  "A node program's text judged: [:pass \"\" {OP-NAME COUNT} COMMANDS] or [:fail WHY]. With a control's kind, its mutation."
+  "A node program's text judged: [:pass \"\" {OP-NAME COUNT} COMMANDS HELD] or [:fail WHY], HELD {OP-NAME COUNT} the recursive
+  operations whose regions hold a place operation (by *defs*; {} when unbound). With a control's kind, its mutation."
   ([^String text ^String file source] (judge text file source nil))
   ([^String text ^String file source kind]
    (let [cmds (read-program text)
@@ -727,7 +744,12 @@
                (let [t2 (program-text c2)
                      t2 (if (= kind :nodes-changed) (str t2 "\n") t2)]
                  (if (= text t2)
-                   [:pass "" (frequencies (map (fn [[_ op]] (str (k/op-name op))) (k/all-ops (:forms u2)))) (count cmds)]
+                   (let [ops (map second (k/all-ops (:forms u2)))
+                         nm #(str (k/op-name %))]
+                     [:pass "" (frequencies (map nm ops)) (count cmds)
+                      (if-let [ds *defs*]
+                        (frequencies (for [op ops :let [d (get ds (nm op))] :when (and (:recursive d) (holds-place? ds op))] (nm op)))
+                        {})])
                    [:fail (str "nodes: other bytes, from line " (first-diff-line text t2))]))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -755,7 +777,7 @@
 (defn defs-problems
   "test/core/flat.edn against the raising's table: every emitted operation defined, with the node kinds it comes from; every
   definition emitted; every node kind of ci's loader (the inventory's universe) raised; families and effects in SPEC.md §7's
-  shape (with :partial)."
+  shape."
   [root]
   (let [d (defs root)
         ops (:ops d)
@@ -782,24 +804,33 @@
                                                                  (keyword? (x 1))
                                                                  (or (= :op (x 2))
                                                                      (and (vector? (x 2)) (#{:operand :result} (first (x 2))) (integer? (second (x 2)))))
-                                                                 (or (= 3 (count x)) (= :partial (x 3)))))
+                                                                 (or (= 3 (count x)) (and (map? (x 3)) (every? #{:full :stage} (keys (x 3)))))))
                                                     e)))
-                           [(str (:name o) ": :effects is :unknown or [[KIND RESOURCE ON (:partial)] ...]")])))
+                           [(str (:name o) ": :effects is :unknown or [[KIND RESOURCE ON (OPTS)] ...]")])))
                      (when (and (= :value (:family o)) (contains? o :effects)) [(str (:name o) ": a value operation with :effects")])
                      (for [c (:candidates o) :when (not (contains? cands c))] (str (:name o) ": candidate " c " is not in candidates.edn")))]
              p)))))
 
+(defn defs-by-name [root] (into {} (for [o (:ops (defs root))] [(str (:name o)) o])))
+
 (defn census-by-family
-  "The operations of a census {NAME COUNT} by their definitions' family: {[FAMILY RULE] COUNT}, RULE :definition (a command),
-  :none, :recursive, :effects, :unknown."
-  [root census]
-  (let [by (into {} (for [o (:ops (defs root))] [(str (:name o)) o]))
+  "The operations of a census {NAME COUNT} by their family where they stand: {[FAMILY RULE] COUNT}, RULE :definition (a
+  command), :none, :recursive, :effects, :unknown; a recursive operation [:place :recursive] where its regions hold a place
+  operation (HELD {NAME COUNT}, judge's), [:value :recursive] where they do not (SPEC.md §7)."
+  [root census held]
+  (let [by (defs-by-name root)
         rule (fn [o] (cond (nil? o) [:place :undefined]
                            (:definition o) [(:family o) :definition]
                            (= :value (:family o)) [:value (if (:recursive o) :recursive :none)]
                            (= :unknown (:effects o)) [:place :unknown]
-                           :else [:place :effects]))]
-    (into (sorted-map) (reduce (fn [m [nm c]] (update m (rule (by nm)) (fnil + 0) c)) {} census))))
+                           :else [:place :effects]))
+        rows (for [[nm c] census
+                   :let [h (long (get held nm 0))]
+                   row (if (pos? h)
+                         (cond-> [[[:place :recursive] h]] (< h (long c)) (conj [(rule (by nm)) (- (long c) h)]))
+                         [[(rule (by nm)) c]])]
+               row)]
+    (into (sorted-map) (reduce (fn [m [kk c]] (update m kk (fnil + 0) c)) {} rows))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample and its controls
@@ -811,13 +842,25 @@
   (let [dir (str root "/test/core/kernel/")
         text (slurp (str dir "c-sample.nodes"))
         src {:crop :c :nodes "c-sample"}
-        core (k/print-unit (raise (read-program text) "c-sample.nodes" src))
+        u (raise (read-program text) "c-sample.nodes" src)
+        core (k/print-unit u)
+        ;; the raising gives ids as it makes the operations and blocks: the kernel's creation order (SPEC.md §6), as
+        ;; k/assign-ids gives them to the same forms without ids
+        [again n] (k/assign-ids (k/strip-ids (:forms u)) 1)
+        order? (and (= again (:forms u)) (= n (:next-id (:header u))))
         want (slurp (str dir "c-sample.core"))
-        [v why] (judge text "c-sample.nodes" src)
+        [v why ops _ held] (binding [*defs* (defs-by-name root)] (judge text "c-sample.nodes" src))
         dp (defs-problems root)]
     (vec (concat
            [[:sample "c-sample.core" (= core want) (if (= core want) "the raising's text, byte for byte" (str "differs from the raising's text at line " (first-diff-line want core)))]
-            [:sample "c-sample.nodes" (= v :pass) (if (= v :pass) "raised, printed, read back, lowered: the node text byte for byte" why)]
+            [:sample "ids" order? (if order? "given in the kernel's creation order, as k/assign-ids gives them" "not in the kernel's creation order")]
+            (let [sp (k/succession-problems u (k/read-unit core))]
+              [:sample "succession" (empty? sp) (if (seq sp) (str/join "; " (take 3 sp)) "the unit read back holds as a later version of the raised one (k/succession-problems)")])
+            [:sample "c-sample.nodes" (= v :pass)
+             (if (= v :pass)
+               (str "raised, printed, read back, lowered: the node text byte for byte; by family where they stand "
+                    (k/pr-data (census-by-family root ops held)))
+               why)]
             [:defs "test/core/flat.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp)) "every emitted operation defined, every definition emitted, every kind of ci's loader covered")]]
            (for [[kind _ expect] controls]
              (let [[cv cwhy] (judge text "c-sample.nodes" src kind)]
@@ -837,6 +880,7 @@
         musl-var (requiring-resolve 'arbace.c.run/*musl*)
         h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
         lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        ds (defs-by-name root)
         q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection lines)
         out (java.util.concurrent.ConcurrentHashMap.)
         workers (doall
@@ -855,24 +899,26 @@
                                           (if (not= :ok (:status n))
                                             [:refused (str (name (:class n)) ": " (:message n))]
                                             (let [t1 (System/currentTimeMillis)
-                                                  r (judge (:text n) (str id ".nodes") {:crop :c :nodes id})]
-                                              (conj (vec (take 2 r)) (nth r 2 {}) (nth r 3 0) (- t1 t0)))))))
+                                                  r (binding [*defs* ds] (judge (:text n) (str id ".nodes") {:crop :c :nodes id}))]
+                                              (conj (vec (take 2 r)) (nth r 2 {}) (nth r 3 0) (- t1 t0) (nth r 4 {})))))))
                                     (catch Throwable e [:build-error (str (.getName (class e)) ": " (.getMessage e))]))
                                 ms (- (System/currentTimeMillis) t0)
-                                [res why ops ncmd bms] r]
-                            (.put out id [id res why (or ops {}) (or ncmd 0) ms (or bms ms)]))
+                                [res why ops ncmd bms held] r]
+                            (.put out id [id res why (or ops {}) (or ncmd 0) ms (or bms ms) (or held {})]))
                           (recur))))))]
     (doseq [w workers] @w)
     (vec (sort-by first (vals out)))))
 
 (defn summary [root rows]
-  (let [census (apply merge-with + {} (map #(nth % 3) (filter #(= :pass (second %)) rows)))]
+  (let [pass (filter #(= :pass (second %)) rows)
+        census (apply merge-with + {} (map #(nth % 3) pass))
+        held (apply merge-with + {} (map #(nth % 7 {}) pass))]
     {:programs (count rows)
      :results (into (sorted-map) (frequencies (map second rows)))
      :commands (reduce + 0 (map #(nth % 4) (filter #(= :pass (second %)) rows)))
      :operations (reduce + 0 (vals census))
      :ops (into (sorted-map) (for [[n c] census] [(symbol n) c]))
-     :families (census-by-family root census)}))
+     :families (census-by-family root census held)}))
 
 (defn- record-text ^String [m]
   (str ";; The flat dialect by raising over C's run corpora (doc/core/SPEC.md §10; bin/core-kernel c --record): each program built\n"
@@ -897,7 +943,8 @@
               secs (quot (- (System/currentTimeMillis) t0) 1000)
               m (summary root rows)
               rec-path (str root "/test/core/kernel/c-results.edn")
-              rec (when-not (or record? only?) (first (k/read-forms (slurp rec-path))))
+              missing? (and (not (or record? only?)) (not (.exists (java.io.File. rec-path))))
+              rec (when-not (or record? only? missing?) (first (k/read-forms (slurp rec-path))))
               ;; the controls on the first three passing programs (rebuilt: the text is not kept)
               ctl-ids (set (take 3 (map first (filter #(= :pass (second %)) rows))))
               ctl-lines (filter #(ctl-ids (first (str/split % #"\t"))) lines)
@@ -907,13 +954,24 @@
                                musl-var (requiring-resolve 'arbace.c.run/*musl*)
                                h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
                                lib ((requiring-resolve 'arbace.c.runtime/library) h root)]
-                           (vec (for [l ctl-lines
-                                      :let [[id base std argstr rdn] (str/split l #"\t" -1)
-                                            opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
-                                            text (:text (with-bindings {musl-var lib} (run-nodes [(run-read h opts base rdn)])))]
-                                      [kind _ expect] controls]
-                                  (let [[v why] (judge text (str id ".nodes") {:crop :c :nodes id} kind)]
-                                    [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)])))))]
+                           ;; each program built once, its controls judged on `threads` workers
+                           (let [texts (into {} (map deref (doall (for [l ctl-lines]
+                                                                   (future
+                                                                     (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                                                           opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]
+                                                                       [id (:text (with-bindings {musl-var lib} (run-nodes [(run-read h opts base rdn)])))]))))))
+                                 jobs (vec (for [l ctl-lines :let [id (first (str/split l #"\t"))] c controls] [id c]))
+                                 q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (range (count jobs)))
+                                 res (java.util.concurrent.ConcurrentHashMap.)]
+                             (doseq [w (doall (for [_ (range (Long/parseLong threads))]
+                                                (future (loop []
+                                                          (when-let [i (.poll q)]
+                                                            (let [[id [kind _ expect]] (jobs i)
+                                                                  [v why] (judge (texts id) (str id ".nodes") {:crop :c :nodes id} kind)]
+                                                              (.put res i [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))
+                                                            (recur))))))]
+                               @w)
+                             (mapv #(.get res %) (range (count jobs))))))]
           (spit (str work "/c.tsv")
                 (apply str (for [[id r why ops ncmd ms bms] rows]
                              (str id "\t" (name r) "\t" (tsv-esc why) "\t" ncmd "\t" (reduce + 0 (vals ops)) "\t" bms "\t" ms "\n"))))
@@ -923,12 +981,13 @@
           (doseq [[kk v] (:families m)] (println (str "   " (k/pr-data kk) " " v)))
           (if record?
             (do (spit rec-path (record-text m)) (println (str "core.kernel c: recorded " rec-path)))
-            (when rec
-              (doseq [kk (sort (set (concat (keys m) (keys rec)))) :when (not= (get m kk) (get rec kk))]
+            (cond
+              missing? (println (str "   MISSING " rec-path ": bin/core-kernel c --record writes it at the proof run"))
+              rec (doseq [kk (sort (set (concat (keys m) (keys rec)))) :when (not= (get m kk) (get rec kk))]
                 (println (str "   DIFFERS " kk ": the record " (k/pr-data (get rec kk)) ", the run " (k/pr-data (get m kk)))))))
           (doseq [[id kind ok d] ctl-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ": " d)))
           (println (str "core.kernel c controls: " (count (remove #(nth % 2) ctl-rows)) " failed of " (count ctl-rows)))
-          (when (or (some #(= :fail (second %)) rows) (and rec (not= m rec)) (empty? ctl-rows) (some #(not (nth % 2)) ctl-rows))
+          (when (or (some #(= :fail (second %)) rows) missing? (and rec (not= m rec)) (empty? ctl-rows) (some #(not (nth % 2)) ctl-rows))
             (System/exit 1)))
     "sample" (let [rs (check-sample (second args))
                    bad (remove #(nth % 2) rs)]

@@ -356,3 +356,108 @@ stands), on the same host beside GG5's clean run: the MLIR level 76 to 97 s, the
 **Left for the stages that need it**: the core's own dialects' definitions in §7's shape (CR2, CR3, CR7); a structural check of
 values (each name defined once in its scope, each use defined: MLIR's verifier in the crop, `arbace.mlir.verify`, does it for
 MLIR's dialects); units across files and ids beyond a unit (D3, CRS21).
+
+## 10. The flat dialect (CR2, as built)
+
+CR2 of doc/core/PLAN.md §5: C's node program (ci's input, doc/C23-SURVEY.md; `go/arbace/ci/load.ae` reads it) raised into core
+forms, one operation per node, and lowered back to the node program byte for byte. The namespace `arbace.kernel.c`
+(`arbace/kernel/c.ae`); the definitions `test/core/flat.edn`; the sample `test/core/kernel/c-sample.{c,nodes,core}`; the verbs
+`bin/core-kernel c-sample` and `bin/core-kernel c`.
+
+### 10.1 The unit
+
+- **One unit a program**: its whole node program, a C program with musl's parts linked, as `bin/ci check` builds it (`arbace.c.run/nodes`). The
+  header is `{:next-id N :source {:crop :c :nodes "CORPUS/NAME.c"}}`. Its top-level forms are the program's commands, one
+  operation each, in the text's order; each command's operation has the location `(file-loc "CORPUS/NAME.c.nodes" LINE 1)`, its
+  line in the node text (the node program carries no source location: the line is the only place a C form could be named
+  from, and `lower` checks it).
+- **Ids** start at 1 and follow creation order (§6): an operation, then each of its regions' blocks, a block's id before its
+  operations'. The raising gives each id as it makes the operation or block (`next-id!`), not by a pass over the finished forms;
+  the sample's check proves the order: `k/assign-ids` over the same forms with their ids stripped gives the same forms and the same
+  `:next-id`. No operation has `:from`: the raising is an import, the first version of its unit.
+- **No split** (the user, 2026-12-15): one unit is the whole node program, musl's part included; there is no unit per
+  function or command and no `:source` `:parent`. A finer granularity waits for D3 (CRS21).
+- **Blocks**: every region the raising makes has one block, written `(block nil ARGS :id N OP ...)`; the only place that writes
+  the form is `mk-block`. A code command's region's block has the parameters as its arguments (`%a0`, ...). Nothing is keyed
+  by a block's position: the labels and jumps are operations with their codes as attributes (below), not blocks.
+- **Values**: `%0`, `%1`, ... a command (the counter restarts at each top-level operation: a value never crosses a command). Each
+  value is used once, by the operation that consumed the node it stands for; the lowering refuses a value used twice or not
+  defined.
+
+### 10.2 The representation (CRS8 (b), CRS9 (b), CRS3 (b))
+
+- **Types are the node classes**: `i64` (ci's I: integers and addresses), `f64` (F: a float held widened) and
+  `(dialect-type "flat" "wide" {})` (W: crt's Wide, the 128-bit and decimal and x87 types). Each operation carries
+  `:type (fn [OPERAND-TYPES] [RESULT-TYPES])`. The C type an operation computes in (`i32`, `u8`, `p`, `f32`, `s128`, `q80`,
+  ...) is its attribute `:ty`, as ci's node carries it: the representation type is checked, the source type is an attribute.
+- **Overflow is the operation's** (CRS9 (b)): `num.int` wraps to its `:ty` (ci's normalisation), `:overflow :wrap` in its
+  definition; its division traps, so it is not speculatable.
+- **Two memory worlds** (CRS3 (b)): the flat one is ci's single memory, resource `:default`, reached by addresses (`flat.load`,
+  `flat.store`, the bit-fields, `flat.copy`, `flat.zero`); the function's slots are places, resource `:frame` (`place.get`,
+  `place.set` on `:slot`); the C stack's pointer is `:stack` (alloca and the VLAs).
+- **An effect's value unused is the effect**: ci's `ei`, `ef`, `ew` (an expression run for its effects) are not operations; the
+  raised operation's result is simply not used, and the lowering wraps an unused result back by its type. A statement `x` is
+  implicit the same way.
+- **Evaluation order is the operations' order**: operands are emitted left to right, except a call's, whose callee comes first
+  and its arguments right to left (ci's order, CS31 (a)); the order in a block is the order ci evaluates.
+
+Rejected, with the reasons:
+
+| alternative | why not |
+|---|---|
+| addresses as a pointer type `!flat.ptr` beside `i64` | the node program erases the distinction (an `adds` adds an integer to either; `pdiff`, `cv` move between them); a pointer type would be a guess the lowering cannot check |
+| a value type per C type (`i8` ... `u64`, `f32`) | ci computes in its three classes and normalises by `:ty`; per-C-type values would need conversions the node program does not write, and the round trip would have to invent them |
+| an explicit discard operation for `ei`/`ef`/`ew` | an unused result says the same; a discard would be an operation with no meaning in the core |
+| a control-flow graph: labels as blocks, `jmp` as `cf.br` to a block | blocks have no positional identity (the review's finding 4), and C's `goto` into a scope cannot be a CFG without restructuring the scopes; the labels stay operations with their codes (`cf.label {:label N}`, `cf.br {:label N}`), independent of the blocks; the structured dialect (CR4a) builds the graph |
+| one operation per candidate, its node kind an attribute (`flat.load {:kind "fld"}`) | an operation is one evaluation rule: the kinds of one rule (`ld`, `fld`, `wld`) share an operation, told apart by their classes; kinds of different rules (`bld`, a bit-field) are other operations |
+| `num.conv` by kind (`f2i`, `i2f`, ...) | the direction is the operand's and the result's class; `r32`, `r16` (rounding to a narrower float) keep `:round` |
+
+### 10.3 The operations (test/core/flat.edn)
+
+60 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
+`:kinds` are the node kinds of ci's loader each comes from, and the kinds cover the loader's universe (the inventory's `:nodes`
+level, test/core/inventory/c.edn) exactly:
+
+| family | operations |
+|---|---|
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start); `flat.data` writes its static (`[[:write :default :op]]`); `unit.init` is recursive |
+| value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.trap`, `core.return` (ret and its reti retf retw retm), `core.nop`, `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto) |
+| value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
+| place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start` |
+| place, unknown | `core.call` and `core.call-indirect` (call fcall wcall ecall, the arguments ai af aw am apack), `dc.capture` (sj: setjmp's capture) and `dc.prompt` (sjbody) |
+
+A branch, a return and a trap are value operations: they change where control goes, not memory (CRS9 (b): a trap is a defined
+result). **Effects** name operands by position, `[:operand I]`: no operation here has a variadic group before an operand an
+effect names, so the group is the position. Every effect is partial, the kernel's default (§7): a flat address names no whole
+object (a store of 4 bytes does not kill one of 8 at the same address), so none is `:full`; an extent rule (the size attribute)
+waits for a pass that reads it. A bit-field's store reads and writes its unit.
+
+### 10.4 The lowering and the judges
+
+`lower` reads a unit back into the node program: each operation's signature, `[NAME OPERAND-CLASSES RESULT-CLASS ATTR-KEYS]`
+(the classes from its `:type`), names the node kind, the definition's fixed attributes telling apart kinds of one signature;
+each operand's declared type must be its definition's, each value used once, each top-level operation's location the line of
+its command. `arbace.c.build/program-text` prints the program. `judge` runs, in order: the node text read
+(`arbace.c.build/read-program`), raised, printed; read back (`k/read-unit`, its problems); the same header and forms; printed
+again, the same bytes; lowered; printed by `program-text`, the original's bytes. A pass is the node text byte for byte, so ci
+runs the lowered program exactly as `bin/ci check` runs the original: its verdicts are `test/c/check*.edn`'s by construction,
+and the run of the corpus runs no program.
+
+**The controls** (each must fail with its message; on the sample, and on the first three passing programs of a corpus run):
+
+| control | the change | rejected by |
+|---|---|---|
+| renamed | `num.int` renamed `num.intx` | `lower: num.intx ...: no node kind has this operation's name, classes and attributes` |
+| attr-dropped | a `num.int`'s `:ty` removed | the same signature check |
+| type-changed | `core.return`'s operand declared `f64` | `... is declared f64, not its definition's type i64` |
+| class-changed | a `core.const`'s result `f64` | the signature check |
+| command-dropped | the first `core.func` line removed | `its location is not the command's line` |
+| used-twice | a value used by two operations | `the value %N used twice` |
+| next-id | `:next-id` lowered to 1 | the kernel's identity: `unit: ... id 1 is not below :next-id 1` |
+| spacing | a space added | `unit: printed again, other bytes` |
+| nodes-changed | a newline appended to the lowered text | `nodes: other bytes` |
+
+The sample's check also proves the ids' order (10.1), the unit read back holds as a later version of the raised one
+(`k/succession-problems`), and `test/core/flat.edn` against the raising (every emitted operation defined with its kinds, every
+definition emitted, ci's loader's kinds covered, the effects in §7's shape, the candidates in candidates.edn). The census
+counts the operations by family where they stand (§7, as the MLIR level's).
