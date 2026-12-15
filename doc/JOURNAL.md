@@ -506,3 +506,35 @@ it); `static` carries a sixth element, the name, which the loader ignores (kept 
 locations, so an operation's location is its command's line in the node text.
 
 **Next**: the Mac's review; `bin/core-kernel c --record`, the proof at the merged head, after the clean run (rule 7); then CR4a.
+
+## 2026-12-15: CR2's review: the lowering judges where an operation stands; control operations ordered
+
+The Mac reviewed CR2 (`589349e59`): five findings, two important.
+
+- **The lowering ignored where an operation stands**: it rebuilt each node tree from its values' uses, with the values shared by
+  every block of a command, so two mutations of the sample, a read swapped before the write it depends on and a read hoisted out of a
+  loop's condition, lowered to the node text byte for byte and passed every judge. It would have hidden from CR3 an evaluator's order
+  and from CR4a a hoisted value. Options: a stack discipline in the lowering (chosen: it states the rule CR3's evaluator also needs),
+  or the lowering's result raised again and compared (simpler, but it refuses every unit that is not the raising's own). Now each
+  block keeps the values defined and not yet used; an operation's operands must be the top of that stack in ci's order (a call's
+  callee, then its arguments right to left); a value from another block is refused; a value left pending at a block's end is an
+  effect, lowered as ci's `ei`, `ef`, `ew` where it stands. The two mutations are controls, applied to every program. SPEC §10 states
+  CR4a's contract: values block-local, each used once, in ci's order; a shared or hoisted value needs a spill to a fresh slot, a later
+  lowering's work; §7's merging of equal operations gives units this dialect refuses.
+- **`core.return`, `cf.br`, `cf.indirect-br`, `cf.label` and `core.trap` were values with no effect**, so §7 let a pass move a store
+  across them or remove them (a trap in statement position, and its exit 132, lost). MLIR's terminators are pure only because they
+  end a block; here they stand mid-block. Options: place with unknown effects now (chosen: D1's two families kept, MLIR's rule for an
+  operation without the interface), or a control mark in §7 (D4's, CRS7).
+- `unit.init` is a definition: ci runs the inits at program start, after every command has loaded, in their commands' order; the
+  one-unit rule can now fire in a run (the rows kept by list line: a list naming one program twice fails on its shared `:source`);
+  the `:next-id` control names its judge's message. In §10 for later stages: slot accesses all conflict on `:frame` (a target by
+  slot is a later pass's); a loop whose condition is empty or constant is never removed as dead (C11 6.8.5p6); the entry block's
+  arguments are unused (parameters go through slots); CR3's structured nodes need ci's re-entry at a label (Has/Enter).
+
+The round (`7c0cd99d6`, the same agent, fast-forwarded into core-1215): the sample 19 judged, 0 failed; `bin/core-kernel check` and the
+coverage tests pass; the 8 programs pass with 35 controls rejected, 50 s for the programs, 318 s in all, peak 4.2 GiB. By family where
+they stand: value 53.0% (104,830 with no effect, 627 recursive), place unknown 10,421 (3,315 labels, jumps and returns more),
+definitions 13,348 (the 229 inits). The raising did not change.
+
+**Next**: the Mac's look at its two mutations against the new lowering (the morning); CR2's proof, `bin/core-kernel c --record`,
+after the clean run.
