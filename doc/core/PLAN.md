@@ -73,9 +73,11 @@ It also holds the head's values on the axes it touches, and a note where the cho
 **The universe.** Each level names where its heads come from, so completeness is checked against the crop's own source, not against
 what the inventory happens to list. The pilot found that a consumer's dispatch is the most exact source: the heads a printer, a
 loader or an evaluator can take (C's forms from `print.ae`'s `case` forms, its node program from ci's loader's switches). Next come
-the tables, then the SPEC tables, whose prose cells add noise (C's §5.1 named `bool`, `n` and `<stddef.h>`). The check reads nine
-shapes (its docstring): `:def`, `:calls`, `:fields`, `:case`, `:switch`, `:spec-table`, `:spec-spans`, `:lines` and `:list`. The
-order of preference, as planned:
+the tables, then the SPEC tables, whose prose cells add noise (C's §5.1 named `bool`, `n` and `<stddef.h>`). The check reads eleven
+shapes (its docstring): `:def`, `:edn` (a data file, as MLIR's `mlir/ods.edn`), `:calls`, `:fields`, `:case`, `:switch`, `:consts`
+(a Go forms' `const` block, as wai's internal opcodes), `:spec-table`, `:spec-spans`, `:lines` and `:list`; a generated table
+kept as one string is taken by each line's first word (`:take :first-words`, LLVM's 16,423 intrinsics). The order of preference,
+as planned:
 
 1. a table in the tree, read with the Clojure reader: a `def`'s value (`arbace/repr/wasm/ops.ae`'s `rows`, `arbace/repr/jvm/ops.ae`'s
    `table`), or the first argument of every registration call in a file (si's `Def` and `DefCtl` in `go/arbace/scm/prim*.ae`);
