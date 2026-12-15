@@ -206,15 +206,20 @@
 (defn- pos-integer? [x] (and (integer? x) (pos? x)))
 
 (def ^:private readable-names
-  "Each symbol and keyword met: whether its printed text reads back to it (a cache: a name is judged once)."
+  "Each symbol and keyword met: whether its printed text reads back to it (a cache: a name is judged once; cleared past
+  readable-names-max names, so that a long REPL session does not grow it without bound)."
   (java.util.concurrent.ConcurrentHashMap.))
 
+(def ^:private readable-names-max 200000)
+
 (defn- readable-name? [x]
-  (let [c (.get ^java.util.concurrent.ConcurrentHashMap readable-names x)]
+  (let [^java.util.concurrent.ConcurrentHashMap m readable-names
+        c (.get m x)]
     (if (some? c)
       c
       (let [ok (boolean (try (= x (binding [*read-eval* false] (read-string (pr-str x)))) (catch Exception _ false)))]
-        (.put ^java.util.concurrent.ConcurrentHashMap readable-names x ok)
+        (when (>= (.size m) (long readable-names-max)) (.clear m))
+        (.put m x ok)
         ok))))
 
 (defn- not-data
@@ -300,7 +305,7 @@
 
 (defn- source-problems
   "The problems of a header's :source (SPEC.md §2), WHAT naming it: a map, :crop a keyword, the crop's names for the place
-  strings, integers, keywords or vectors of them, and :parent (a unit made from another) the parent's :source."
+  strings, integers, keywords or vectors of them. :parent is refused: no unit is split before D3 (SPEC.md §6)."
   [what s]
   (if-not (map? s)
     [(str what " is a map: " (pr-data s))]
@@ -309,7 +314,8 @@
       (for [[k v] s
             p (cond
                 (not (keyword? k)) [(str what "'s key " (pr-data k) " is not a keyword")]
-                (= k :parent) (source-problems (str what "'s :parent") v)
+                (= k :parent) [(str what "'s :parent: a unit is not split before D3 (CRS21 decides a unit's granularity, its keys and"
+                                    " a split's ids together)")]
                 (not (let [atom? #(or (string? %) (integer? %) (keyword? %))] (or (atom? v) (and (vector? v) (every? atom? v)))))
                 [(str what "'s " k " is a string, an integer, a keyword or a vector of them: " (pr-data v))])]
         p))))
@@ -361,20 +367,25 @@
 (defn succession-problems
   "NEW judged as a later version of OLD (SPEC.md §6, a unit's versions share one id space), both units whose shape and identity
   hold: NEW's :next-id not below OLD's; every id live in NEW live in OLD or new (at or above OLD's :next-id), never given again
-  nor resurrected; every id in NEW's :from given by OLD (below its :next-id), live there or already superseded there."
+  nor resurrected, and of the same kind (an operation or a block) when live in both; every id in NEW's :from given by OLD
+  (below its :next-id), live there or already superseded there."
   [old new]
   (let [ids (fn [u] (into {} (for [[path x] (id-items (:forms u)) :let [i (:id (node-opts x))] :when i] [i path])))
         froms (fn [u] (into {} (for [[path x] (id-items (:forms u)) f (:from (node-opts x))] [f path])))
         on (:next-id (:header old))
         nn (:next-id (:header new))
         old-live (ids old)
-        old-from (froms old)]
+        old-from (froms old)
+        old-kind (into {} (for [[_ x] (id-items (:forms old)) :let [i (:id (node-opts x))] :when i] [i (if (op? x) "an operation" "a block")]))]
     (vec
       (concat
         (when (< (long nn) (long on)) [(str "the new :next-id " nn " is below the old :next-id " on)])
         (for [[path x] (id-items (:forms new))
               :let [{:keys [id from]} (node-opts x)]
               p (concat
+                  (let [kind (if (op? x) "an operation" "a block")]
+                    (when (and id (contains? old-kind id) (not= kind (old-kind id)))
+                      [(str path ": id " id " is " kind " here and " (old-kind id) " in the old version (" (old-live id) ")")]))
                   (when (and id (< (long id) (long on)) (not (contains? old-live id)))
                     (if (contains? old-from id)
                       [(str path ": id " id " resurrected: the old version superseded it (" (old-from id) ")")]
@@ -417,13 +428,14 @@
   (let [d (java.io.File. (str root "/test/core/kernel"))]
     (sort (for [^java.io.File f (.listFiles d) :when (str/ends-with? (.getName f) ".core")] (.getName f)))))
 
-(defn- apply-edit [^String s [op a b]]
+(defn- apply-edit [^String s [op a b :as e]]
   (case op
     :replace (let [i (.indexOf s ^String a)]
                (when (neg? i) (throw (ex-info (str "the control's text is not in the sample: " a) {})))
                (str (subs s 0 i) b (subs s (+ i (count a)))))
     :append (str s a)
-    :prepend (str a s)))
+    :prepend (str a s)
+    :each (reduce apply-edit s (rest e))))
 
 (defn check-succession
   "Two units' texts judged as versions: each read with no problem, then NEW as a later version of OLD; the problems."
