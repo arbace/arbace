@@ -71,7 +71,11 @@ operations, Wasm's instructions). It has one of four dispositions:
 It also holds the head's values on the axes it touches, and a note where the choice is not obvious.
 
 **The universe.** Each level names where its heads come from, so completeness is checked against the crop's own source, not against
-what the inventory happens to list. In order of preference:
+what the inventory happens to list. The pilot found that a consumer's dispatch is the most exact source: the heads a printer, a
+loader or an evaluator can take (C's forms from `print.ae`'s `case` forms, its node program from ci's loader's switches). Next come
+the tables, then the SPEC tables, whose prose cells add noise (C's §5.1 named `bool`, `n` and `<stddef.h>`). The check reads nine
+shapes (its docstring): `:def`, `:calls`, `:fields`, `:case`, `:switch`, `:spec-table`, `:spec-spans`, `:lines` and `:list`. The
+order of preference, as planned:
 
 1. a table in the tree, read with the Clojure reader: a `def`'s value (`arbace/repr/wasm/ops.ae`'s `rows`, `arbace/repr/jvm/ops.ae`'s
    `table`), or the first argument of every registration call in a file (si's `Def` and `DefCtl` in `go/arbace/scm/prim*.ae`);
@@ -101,10 +105,43 @@ rest of the branch after the tag.
 | step | what | who | size |
 |---|---|---|---|
 | CR0.1 | `axes.edn` (eleven axes, 83 values) and `candidates.edn` (133 candidates in 17 dialects; done 2026-12-15). The sources: §2's "the core needs" paragraphs, the sections on the memory worlds and on values and places, and MLIR's standard dialects (`func`, `cf`, `scf`, `arith`, `memref`, `llvm`) for the flat side | the main session | half a day |
-| CR0.2 | the format, the check, its negative controls, the gate step | the main session | half a day |
-| CR0.3 | the pilot, on three crops that span the space. Scheme: 10 core forms and 6 escapes, managed, multi-shot control. C: about 115 heads and the node program's commands, flat, two levels. WebAssembly: 493 instructions from a table, both kinds of memory. The vocabulary is revised from what they show | the main session | one day |
+| CR0.2 | the format, the check, its negative controls, the gate step. Done 2026-12-15: `test/core/inventory.ae`, `bin/core-inventory`, the full tier's step `core-inventory` (`make core-inventory`); eight controls an inventory | the main session | half a day |
+| CR0.3 | the pilot, on three crops that span the space. Done 2026-12-15, the measured counts below. The vocabulary gained seven candidates: 140 | the main session | one day |
 | CR0.4 | the other fifteen crops, each crop's forms and lowered representations together, in worktrees, three or four agents at a time (below) | agents; the Mac if it is free | two to four days elapsed |
 | CR0.5 | the report: for each candidate, the crops that need it; for each axis, each crop's position; the measured head counts; the gaps both ways (heads no candidate covers, candidates no crop needs) | the main session | half a day |
+
+**The pilot (2026-12-15).** Measured, against §1.1's estimates:
+
+| crop | level | universe | heads | core | front | syntax | library |
+|---|---|---|---|---|---|---|---|
+| Scheme | core forms | SPEC §5's table | 10 | 10 | | | |
+| Scheme | primitives | si's registrations in five shapes (`Def`... `DefCtl`, `Alias`, `reg`'s literals, one `aset`) | 472 | 245 | 5 | | 222 |
+| Wasm | items | SPEC §2's table | 23 | 20 | | 3 | |
+| Wasm | structured | `text.ae`'s `label-kws` | 4 | 4 | | | |
+| Wasm | instructions | `ops.ae`'s `rows` (the estimate was 493) | 567 | 562 | 4 | 1 | |
+| C | expressions | `print.ae`'s `expr`, and its four fallbacks | 56 | 48 | 7 | 1 | |
+| C | statements | `print.ae`'s `stmt!` | 20 | 19 | | 1 | |
+| C | declarations | `print.ae`'s `decl-str`, `directive-str` | 18 | 8 | 9 | 1 | |
+| C | types | `print.ae`'s `base-spec`, `quals`; `check.ae`'s `base-syms` | 53 | 47 | 6 | | |
+| C | node program | ci's loader's switches | 114 | 101 | 4 | 8 | 1 |
+
+What it showed, beyond the counts:
+
+- **The vocabulary was short by seven:** `core/params` (arity dispatch, defaults, rest and keywords), `num/generic` (arithmetic on
+  a dynamic numeric tower), `obj/array-copy`, `obj/bytes-get` and `obj/bytes-set` (a managed byte array read at a byte offset),
+  `flat/memory` (an address space declared), `type/decimal` (C23's decimal floats). The axes held.
+- **Scheme's conditions are effects, not unwinding:** `with-exception-handler` installs a handler that runs in the raiser's context
+  (`dc/prompt`), `raise` and `raise-continuable` are `dc/perform`, and only `guard` unwinds, through a continuation. This is
+  evidence for CRS7: delimited control as the one mechanism.
+- **C's `setjmp` is a prompt** (`sj`, `sjbody`: `dc/prompt` with `dc/abort`), and its node program is typed by value class
+  (integer, float, wide), which the core's representation types subsume.
+- **Wasm maps one to one:** GC's structs and arrays onto `obj/`, the linear memory onto `flat/`, its tables onto managed arrays.
+- **The disposition `:syntax` widened** to a lowered representation's wrappers (C's `ei`, `ef`, `ew`: an expression for its effect),
+  which have no semantics of their own. No fifth disposition was needed.
+- **The node program's two consumers agree:** cf2g takes the same 102 expression and statement kinds as ci's loader. The 12 it
+  lacks are the top-level commands, which it hands to the loader as data.
+- **Two findings for the crops' owners:** ci's `iBuiltins` and `fBuiltins` are consulted but filled nowhere in the tree, and
+  `doc/c/CI.md`, which `go/arbace/ci/load.ae` names as the kinds' reference, is not in the tree (nor in doc/ARBACE-2026.md's list).
 
 The agents' batches, with the effort each crop's judgment needs. The user's rules apply: Sonnet for mechanical work, never below
 medium, never xhigh.
@@ -117,7 +154,7 @@ medium, never xhigh.
 
 **Exit.** The check passes on all eighteen crops, its controls fail as they must, the report is committed on the branch, and the user
 has read the report. **Cost.** No build and no lock; the check runs in seconds. The agents' batches are paced by the shared allowance
-(55% used at 34% of the week on 2026-12-15).
+(on 2026-12-15 about 144% until 2026-12-19 21:00 UTC over two subscriptions, shared with the Mac, the user's word).
 
 ## 3. The measurements the survey left open, after the clean run
 
