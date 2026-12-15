@@ -1,0 +1,321 @@
+;; CR0.4's C++ inventory (doc/core/PLAN.md §2.3). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; C++ is held at four representations, all from the crop's own sources:
+;;  - C++'s forms (doc/cpp/SPEC.md): C's forms extended (CP10), but printed by a printer of their own, arbace/repr/cpp/print.ae,
+;;    which does not delegate to C's: its dispatch takes C's heads it keeps (if, while, set!, c/var, c/defn, ...) beside the cpp/
+;;    heads, so every head it takes is classified here, C's the way test/core/inventory/c.edn classifies them (C++'s meaning of the
+;;    same head is C's, its operands' types apart: an overloaded operator is the front's call). Levels :expressions (expr's case and
+;;    name-str's, and expr's fallbacks), :statements (stmt!*'s case), :declarations (item!'s, decl-str's and tparam-str's cases) and
+;;    :types (base-str's case, the builtin types' words of arbace/repr/cpp/types.ae, the declarators split-type takes).
+;;  - sema's typed program, the representation C++'s semantics sit in after the front (overloads, conversions, templates, implicit
+;;    members, cleanups all made explicit by arbace.cpp.sema and arbace.cpp.template): maps keyed :op (expressions), :ck (a cast's
+;;    kind), :s (statements) and :i (initializers), as arbace/cpp/codegen.ae dispatches on them (emit-rv, emit-lv, emit-into, cast!,
+;;    emit-stmt*, emit-init). Levels :sema-expressions, :sema-statements, :sema-initializers. It is C++'s own lowered level: codegen
+;;    writes it as LLVM forms, which the llvm crop's inventory covers, and arbace/cpp/lower.ae lowers those to C's forms and so to
+;;    C's node program, which is C's level (test/core/inventory/c.edn), not C++'s. Clang's recorded packs enter at the LLVM forms.
+;;  - The runtime C++'s semantics sit in (:runtime): the functions codegen's output calls (every declare! of codegen.ae: the Itanium
+;;    ABI's __cxa_* entry points, the allocation functions, the LLVM intrinsics it uses) and the pending-flag layer written as C forms
+;;    (arbace/cpp/rt/eh.c.ae's functions), which replaces the unwinder and the personality routine. The rest of the Itanium runtime
+;;    (__cxa_throw's body, type_info's __do_catch, std::terminate) is libsupc++'s own code compiled by the oracle to IR: not in the
+;;    tree, so classified here by the entry points codegen names.
+;;
+;; How C++ lands on the candidates: classes are flat layouts (type/struct, Itanium's) with their vtables as data (disp/table,
+;; :dispatch :virtual), constructors and destructors functions (core/func; C1 and D1 aliases unit/symbol), destructors run at a scope's
+;; exits and a full-expression's end (dc/finally, RAII, :control :defer); exceptions dc/throw and dc/try lowered without host
+;; unwinding (dc/unwind-check, :control :flat-unwinding: a pending flag tested after each call that may unwind); RTTI obj/tag and
+;; obj/cast over flat objects (the type_info at the vptr's slot -1, __dynamic_cast walking type_info's graph in flat memory: no
+;; managed object involved); lambdas are classes (type/struct of the captures plus a member core/func: a flat closure, not
+;; obj/closure); references are addresses (type/ptr: go's proposed place/ref is managed); coroutines dc/suspend, lowered by codegen to
+;; a state machine with its frame in flat memory; templates, concepts, overloads, namespaces and using the front's (:typing
+;; :templates). A static local's guarded initialization is a proposed conc/once (unit/init runs at load, not at first reach).
+
+{:crop :cpp
+ :levels
+ [{:level :expressions
+   :doc "C++'s expression and name forms (SPEC): the heads print.ae's expr and name-str dispatch on, and expr's fallbacks"
+   :universe [{:case "arbace/repr/cpp/print.ae" :fn [expr name-str] :on [h (first x)]}
+              {:list ["literal" "identifier" ".-member" "call by name"]
+               :reason "print.ae's expr before and after its case: a literal (literal-text, its lit and byte-string forms), a symbol, (.-NAME x), (f args)"}]
+   :entries
+   [["c/id" :syntax "an identifier spelled as a string where a symbol cannot hold it"]
+    ["cpp/text" :front "a construct kept as its text (the converter's fallback): the front reads it, the forms hold no semantics"]
+    ["cpp/macro" :syntax "a macro invocation's text kept for the printer (CP73 (c)); the value is the forms'"]
+    ["cpp/extension" :syntax "__extension__: silences a diagnostic"]
+    [#"cpp/global|cpp/scope|template|cpp/dtor-name|<>|pack-expand|decltype" :front {:typing :templates}
+     "qualified and template names, a pack's expansion, decltype: name lookup and template instantiation"]
+    ["operator" :front "an operator function's name; an overloaded operator in an expression is resolved to a call by the front"]
+    [#"\+|-|\*|/|%|<<|>>|bit-and|bit-xor|bit-or|bit-not" :core [num/int num/float flat/offset]
+     {:numerics #{:wrap :assume-no-overflow :ieee} :undefined :gcc-O0 :evaluation :unsequenced}
+     "C's operators; on a class operand the front's call of an operator function; signed overflow undefined (gcc -O0's wrap)"]
+    [#"<|>|<=|>=|==|!=|not" :core [num/cmp]]
+    ["<=>" :core [num/cmp core/const] "the three-way comparison: a std::strong_ordering (or weak, partial) value, a class of one byte"]
+    [#"and|or" :core [scf/if] {:evaluation :order-specified}]
+    ["comma" :core [scf/seq] {:evaluation :order-specified}]
+    ["set!" :core [flat/store flat/load num/int] {:state #{:place-write :place-rmw}} "= and the compound assignments; a class's operator= is a call"]
+    [#"inc!|dec!|pre-inc!|pre-dec!" :core [flat/load num/int flat/store] {:state :place-rmw}]
+    ["addr" :core [flat/offset flat/global flat/stack-alloc] {:memory :flat} "&x; &C::m is a pointer to member (a constant)"]
+    [#"(arbace\.core/)?deref" :core [flat/load] {:state :place-read}]
+    [#"\.\*|->\*" :core [flat/offset flat/load disp/table] {:memory :layout :dispatch :virtual}
+     "a pointer to member applied: a data member's offset, or a member function's {address-or-vtable-offset, this adjustment}"]
+    [#"real|imag" :core [num/complex] {:numerics :complex}]
+    [#"co-await|co-yield" :core [dc/suspend] {:control :generators}
+     "C++20's coroutines; codegen lowers them to a state machine (the switch ABI) whose frame is in flat memory"]
+    [#"sizeof|alignof|cpp/gnu-alignof|sizeof-type|alignof-type|cpp/gnu-alignof-type|sizeof\.\.\.|noexcept" :front
+     "constants the front computes: sizes, alignments, a pack's length, whether an expression can throw"]
+    [#"typeid|typeid-type" :core [obj/tag] {:dispatch :virtual}
+     "RTTI over a flat object: a polymorphic glvalue's type_info read from its vtable's slot -1, else a constant"]
+    ["conv" :core [num/conv flat/ptr-int flat/int-ptr flat/offset] "a C-style cast: the front picks static_cast, const_cast or reinterpret_cast"]
+    ["cpp/static-cast" :core [num/conv flat/offset] "arithmetic conversions, and a base's or derived class's address adjusted by its offset"]
+    ["cpp/reinterpret-cast" :core [num/conv flat/ptr-int flat/int-ptr] "the bits kept"]
+    ["cpp/const-cast" :front "no value changes"]
+    ["cpp/dynamic-cast" :core [obj/cast] {:dispatch :virtual}
+     "__dynamic_cast over flat objects and their type_info graph: null for a pointer, std::bad_cast thrown for a reference"]
+    [#"cpp/construct|cpp/brace" :core [core/call core/tuple] "T(args), T{args}: a constructor's call (overload resolution the front's), or an aggregate"]
+    ["cpp/init-list" :core [core/tuple] {:state :value} "a braced initializer list"]
+    ["cpp/paren" :syntax "a parenthesized initializer's arguments"]
+    ["?" :core [scf/if core/select]]
+    [#"aget|->|\.-member" :core [flat/offset flat/load] {:state :place-read :memory :layout} "a class's operator[] or operator-> is a call"]
+    ["throw" :core [dc/throw] {:control :flat-unwinding}
+     "__cxa_allocate_exception, the object constructed in it, __cxa_throw: the pending flag raised, no host unwinding"]
+    [#"cpp/new|cpp/new-array" :core [core/call dc/finally flat/offset] {:memory :flat}
+     "an allocation function called (replaceable, or a placement's), the object constructed in it, the storage freed if the constructor throws; an array's cookie when its element has a destructor"]
+    [#"cpp/delete|cpp/delete-array" :core [core/call disp/table] {:memory :flat :dispatch :virtual}
+     "the destructor (the deleting destructor of a virtual one) then the deallocation function"]
+    ["cpp/lambda" :core [type/struct core/func] {:memory :layout}
+     "a closure type: an unnamed class whose fields are the captures (a copy, or an address for a capture by reference) and whose operator() is a member function; a flat closure, not obj/closure"]
+    ["cpp/udl" :front "a user-defined literal: the front's call of its operator\"\""]
+    ["stmt-expr" :core [scf/scope scf/seq] "GNU's ({ ... })"]
+    [#"c/call|call by name" :core [core/call core/call-indirect disp/table] {:evaluation :unsequenced}
+     "a function, a function pointer, a member function (virtual through the vtable), or a callable class's operator()"]
+    ["literal" :core [core/const str/const] {:state :value :strings :bytes} "nullptr, true, false, characters, strings (u8, u, U, L), numbers"]
+    ["identifier" :core [flat/load flat/global] {:state :place-read} "an object read, or a reference followed"]]}
+
+  {:level :statements
+   :doc "C++'s statement forms: the heads print.ae's stmt!* dispatches on (a declaration in a block is the declarations level's), and the clauses body! and fn-body! print"
+   :universe [{:case "arbace/repr/cpp/print.ae" :fn stmt!* :on [h]}
+              {:list ["cpp/catch" "cpp/function-try"]
+               :reason "print.ae's body! prints a catch clause without dispatching on its head, and fn-body! tests a function-try-block with ="}]
+   :entries
+   [[#"c/include|c/pragma|c/directive" :front "the preprocessor's, kept as forms"]
+    ["c/null" :syntax "the empty statement"]
+    ["cpp/text" :front "a statement kept as its text"]
+    ["do" :core [scf/scope dc/finally] {:control :defer} "a block: its locals' destructors at every exit"]
+    ["let" :core [scf/scope flat/stack-alloc dc/finally] {:memory :stack :control :defer} "a block's declarations, their storage and their destruction"]
+    [#"when|if" :core [scf/if] {:control :structured} "if constexpr's discarded branch is the front's"]
+    ["switch" :core [scf/switch] {:control #{:structured :unstructured}}]
+    [#"case|default" :core [scf/switch]]
+    [#"while|do-while|for" :core [scf/loop] {:control :structured}]
+    ["cpp/for-each" :core [scf/loop core/call] {:control :structured} "the range for: begin, end, != and ++ called (the front's lookup), the range's temporary extended"]
+    [#"label|goto" :core [cf/br] {:control :unstructured} "a jump out of a scope runs its destructors"]
+    [#"break|continue" :core [scf/break scf/continue dc/finally] "the scopes left run their destructors"]
+    ["return" :core [core/return dc/finally] "the locals destroyed after the result is made (the named return value elided)"]
+    ["co-return" :core [core/return dc/suspend] {:control :generators} "the promise's return_value, then the final suspend point"]
+    ["c/expr" :core [dc/finally] {:control :defer} "an expression statement: its temporaries destroyed at its end"]
+    [#"cpp/try|cpp/function-try" :core [dc/try dc/unwind-check] {:control :flat-unwinding}
+     "a handler over a region: each call in it that may unwind followed by the pending flag's test and a jump to the landing pad"]
+    ["cpp/catch" :core [dc/try] {:control :flat-unwinding} "a clause matched by the runtime (cx$catches: the type_info's __do_catch); ... catches all"]]}
+
+  {:level :declarations
+   :doc "C++'s declaration and directive forms: print.ae's item!, decl-str and tparam-str dispatch, and the forms fn-body!, cond-str and params-str test"
+   :universe [{:case "arbace/repr/cpp/print.ae" :fn [item! decl-str tparam-str] :on [(first f) h]}
+              {:list ["cpp/defaulted" "cpp/deleted" "cpp/decl" "cpp/this"]
+               :reason "print.ae's fn-body! tests = default and = delete with =, cond-str a condition's declaration, params-str an explicit object parameter: no case"}]
+   :entries
+   [["c/var" :core [flat/global flat/stack-alloc unit/init dc/finally] {:memory :flat :control :defer}
+     "an object: static (its dynamic initialization in a global constructor, its destructor registered by __cxa_atexit), automatic (destroyed at its scope's exits), thread_local (a wrapper initializing it on first use)"]
+    ["c/declare" :core [unit/import] {:linking :symbols} "a function declared, linked by its mangled symbol"]
+    ["c/defn" :core [core/func unit/symbol] {:linking :symbols} "an inline or template function's symbol linkonce_odr"]
+    ["cpp/ctor" :core [core/func unit/symbol] {:linking :symbols}
+     "a constructor: bases, then members in declaration order, from its initializers, then the vptr's stores, then its body; C1 an alias of C2"]
+    ["cpp/dtor" :core [core/func dc/finally] {:control :defer}
+     "a destructor: its body, then members and bases in reverse; D0 deletes, D1 an alias of D2; virtual through the vtable"]
+    [#"cpp/defaulted|cpp/deleted" :front "a special member the front defines (or forbids)"]
+    ["cpp/this" :front "C++23's explicit object parameter: the object passed as the first parameter"]
+    ["cpp/decl" :core [flat/stack-alloc scf/scope] {:memory :stack} "a declaration in a condition: its scope the statement's"]
+    ["cpp/structured" :core [flat/stack-alloc flat/offset core/call] "a structured binding: a hidden object, the names its members, or get<i>'s results (the front's lookup)"]
+    [#"c/typedef|cpp/alias|cpp/using|cpp/using-namespace|cpp/using-enum|c/static-assert" :front "names and assertions: lookup's"]
+    [#"cpp/struct|cpp/class|cpp/union" :core [type/struct disp/table] {:memory :layout :dispatch :virtual}
+     "a class: Itanium's layout (bases, virtual bases, the vptr), its vtable group, VTT and type_info emitted where its key function is defined"]
+    [#"cpp/enum|cpp/enum-class|cpp/enum-struct" :core [type/int core/const] "an enumeration over its underlying type; a scoped one's names its own"]
+    [#"cpp/decls|cpp/group" :syntax "declarators that share specifiers, or a class declared in place, as written"]
+    [#"c/include|c/pragma|c/directive" :front "the preprocessor's, kept as forms"]
+    ["c/null" :syntax]
+    ["cpp/text" :front "a declaration kept as its text"]
+    ["cpp/module" :core [unit/module] "C++20's module declaration; a partition its name's part"]
+    ["cpp/module-private" :front "the private module fragment: what importers do not reach"]
+    ["cpp/import" :core [unit/import] "a module, a partition or a header unit imported"]
+    ["cpp/export" :core [unit/export]]
+    ["cpp/instantiate" :front {:typing :templates} "an explicit instantiation (extern: declared only): the front instantiates, codegen emits the instance's symbols"]
+    ["cpp/namespace" :front {:linking :symbols} "a scope of names, kept in the mangled symbols; an inline one's names its parent's too"]
+    ["cpp/linkage" :core [unit/symbol] {:linking :symbols} "extern \"C\": its names not mangled"]
+    ["cpp/template" :front {:typing :templates} "a template, kept as written; its instances made by the front (arbace.cpp.template) for their arguments"]
+    [#"typename|value" :front {:typing :templates} "a template's type and non-type parameters, with their constraints and defaults"]
+    [#"cpp/friend|access" :front "access control, checked by the front"]]}
+
+  {:level :types
+   :doc "C++'s type forms: print.ae's base-str dispatch, the builtin types' words (arbace/repr/cpp/types.ae's builtin-words), and the declarators split-type takes"
+   :universe [{:case "arbace/repr/cpp/print.ae" :fn base-str :on [(first t)]}
+              {:def "arbace/repr/cpp/types.ae" :name builtin-words}
+              {:list ["*" "&" "&&" "member-ptr" "array" "fn" "const" "volatile" "restrict" "auto" "decltype-auto" "class name"]
+               :reason "print.ae's split-type takes the declarators and qualifiers by cond and a set, not a case; base-str prints a symbol as it is: the placeholders and a class's name"}]
+   :entries
+   [["c/id" :syntax]
+    ["cpp/text" :front "a type kept as its text"]
+    [#"cpp/global|cpp/scope|<>|template|typename|cpp/elaborated|decltype|typeof-text|class name" :front {:typing :templates}
+     "a named type: lookup's, a template-id the front instantiates"]
+    [#"constrained|auto|decltype-auto" :front {:typing :templates} "placeholders the front deduces; a constrained one checks its concept"]
+    ["atomic" :core [conc/atomic] {:concurrency :c11}]
+    [#"complex|_Complex" :core [type/float num/complex] {:numerics :complex}]
+    ["void" :core [type/opaque]]
+    [#"bool|char|short|int|long|signed|unsigned|wchar_t|char8_t|char16_t|char32_t|__int128|__int128_t|__uint128_t" :core [type/int]
+     "the words of the integer types; char8_t, char16_t and char32_t distinct types for overloading"]
+    [#"float|double|__float128|_Float16|__bf16|__ibm128|_Float32|_Float64|_Float128|_Float32x|_Float64x" :core [type/float] {:numerics :ieee}
+     "long double is x87's 80-bit extended; __ibm128 is PowerPC's double-double, which the x86-64 target rejects"]
+    [#"\*|member-ptr" :core [type/ptr type/struct] {:memory :flat}
+     "a pointer; a pointer to data member an offset, to member function a pair {address or vtable offset + 1, this adjustment}"]
+    [#"&|&&" :core [type/ptr] {:memory :flat}
+     "a reference is an address that cannot be reseated (go's proposed place/ref is managed, not this); an rvalue reference the same, its difference overload resolution's"]
+    ["array" :core [type/array]]
+    ["fn" :core [type/fn] "with its noexcept, its ref-qualifier and cv-qualifiers (the front's)"]
+    ["const" :front]
+    ["volatile" :core [flat/load flat/store]]
+    ["restrict" :core [core/hint]]]}
+
+  {:level :sema-expressions
+   :doc "sema's typed program's expressions and their casts' kinds: the :op keys codegen's emit-rv, emit-lv and emit-into dispatch on, and cast!'s :ck keys"
+   :universe [{:case "arbace/cpp/codegen.ae" :fn [emit-rv emit-lv emit-into] :on [(:op e)]}
+              {:case "arbace/cpp/codegen.ae" :fn cast! :on [(:ck e)]}]
+   :entries
+   [[#"int|float|null|zero-val|mptr-data" :core [core/const] {:state :value}
+     "a constant, the zero of a type, a pointer to data member's offset; as a cast's kind (int), an integer conversion: num/conv's"]
+    ["mptr-fn" :core [core/const disp/table] {:dispatch :virtual} "a pointer to member function: an address, or a virtual function's vtable offset + 1"]
+    ["mptr-adj" :core [num/int] "a pointer to member converted between classes: its offset adjusted"]
+    ["mcall" :core [core/call disp/table] {:dispatch #{:direct :virtual}} "a member function's call: through the vptr when virtual and not qualified"]
+    [#"call|late-dtor-call" :core [core/call] {:dispatch :direct :evaluation :unsequenced} "late-dtor-call: a destructor called at the end of a full-expression"]
+    ["icall" :core [core/call-indirect] {:dispatch :indirect}]
+    ["load" :core [flat/load] {:state :place-read}]
+    ["cast" :core [num/conv] "a conversion, its kind cast!'s :ck"]
+    [#"decay|addr|ptradd|field|base-lv|derived-lv|mfield|cpart" :core [flat/offset] {:memory :layout}
+     "an address computed: array to pointer, &, + on a pointer, a member, a base (a virtual base's offset read from the vtable), a pointer to member applied, a complex's part"]
+    ["fnaddr" :core [core/fn-ref flat/global]]
+    ["this" :core [flat/load] "the implicit object parameter, from its slot"]
+    [#"unop|binop" :core [num/int num/float] {:numerics #{:wrap :assume-no-overflow :ieee} :undefined :gcc-O0}]
+    [#"not|cmp|cmp3|to-bool" :core [num/cmp] "cmp3: <=>'s result stored as a comparison category's byte; to-bool: a cast to bool"]
+    ["ord" :core [core/const] {:state :value} "a comparison category's value (std::strong_ordering::less, ...)"]
+    [#"land|lor" :core [scf/if] {:evaluation :order-specified}]
+    ["cond" :core [scf/if core/select]]
+    ["ptrdiff" :core [flat/ptr-int num/int]]
+    [#"assign|cassign|incdec" :core [flat/load num/int flat/store] {:state #{:place-write :place-rmw}} "scalar assignments; a class's are calls of its operator="]
+    ["ccompound" :core [num/complex] {:numerics :complex} "a compound assignment on a complex lvalue"]
+    ["comma" :core [scf/seq] {:evaluation :order-specified}]
+    ["bind-opaque" :core [scf/scope] "a value computed once and referred to more than once (GNU's ?:, a coroutine's awaiter)"]
+    [#"opaque|raw|reinterpret-lv|noop|void" :syntax "a bound value's use, an operand codegen has already made, a glvalue reinterpreted, a cast with no effect, a value discarded"]
+    ["co-await" :core [dc/suspend] {:control :generators} "await_ready, await_suspend, await_resume around a suspend point of the state machine"]
+    ["coro-frame" :core [dc/capture] {:control :generators} "the coroutine's frame: its handle, a one-shot continuation held as a flat address"]
+    ["coro-builtin" :core [dc/resume] {:control :generators} "coroutine_handle's resume, destroy, done and promise on the frame's resume and destroy functions"]
+    ["stmt-expr" :core [scf/scope scf/seq]]
+    ["new" :core [core/call dc/finally flat/offset] {:memory :flat} "the allocation function, the construction, its cleanup if it throws, an array's cookie"]
+    ["delete" :core [core/call disp/table] {:dispatch :virtual} "the (deleting) destructor and the deallocation function; nothing for null"]
+    ["throw" :core [dc/throw] {:control :flat-unwinding} "__cxa_allocate_exception, the object constructed, __cxa_throw; a rethrow __cxa_rethrow"]
+    [#"exn-ptr|exn-obj" :core [dc/try] {:control :flat-unwinding} "the caught exception's adjusted pointer, from the landing pad"]
+    ["alloca" :core [flat/stack-alloc] {:memory :stack}]
+    ["vshuffle" :core [num/vector] {:numerics :vector}]
+    ["clear-padding" :core [flat/copy] "__builtin_clear_padding: a type's padding bytes zeroed"]
+    ["pause" :core [core/hint] "__builtin_ia32_pause, a spin loop's hint"]
+    ["atomic" :core [conc/atomic conc/fence] {:concurrency :c11} "__atomic_* builtins with their orderings"]
+    ["bitop" :core [num/bits]]
+    ["fmath" :core [num/math] {:numerics :ieee}]
+    [#"va-arg|va" :core [core/varargs]]
+    ["dyncast" :core [obj/cast] {:dispatch :virtual} "__dynamic_cast; to void* the most derived object, by the vtable's offset-to-top"]
+    [#"var|deref" :core [flat/global flat/stack-alloc flat/load] {:state :place-read} "a variable's address (a reference's, its pointee), a pointer's target"]
+    ["str" :core [str/const flat/global] {:strings :bytes}]
+    ["typeid" :core [obj/tag] {:dispatch :virtual} "the type_info from the vtable's slot -1, or a constant; __cxa_bad_typeid on null"]
+    [#"temp|temp-obj" :core [flat/stack-alloc dc/finally] {:memory :stack :control :defer}
+     "a temporary materialized, destroyed at its full-expression's end (a flag when made in a conditional branch) or extended by a reference"]
+    ["std-init-list" :core [flat/global flat/stack-alloc core/tuple] "a std::initializer_list's backing array and its {pointer, length}"]
+    [#"base|derived" :core [flat/offset disp/table] {:memory :layout} "a cast to a base or derived class's address: an offset, a virtual base's from the vtable"]
+    [#"int->fp|fp->int|fp" :core [num/conv]]
+    ["int->ptr" :core [flat/int-ptr]]
+    ["ptr->int" :core [flat/ptr-int]]]}
+
+  {:level :sema-statements
+   :doc "sema's typed program's statements: the :s keys codegen's emit-stmt* dispatches on"
+   :universe {:case "arbace/cpp/codegen.ae" :fn emit-stmt* :on [(:s s)]}
+   :entries
+   [["null" :syntax]
+    ["asm" :core [mach/inline-asm] {:typing :untyped}]
+    ["block" :core [scf/scope dc/finally] {:control :defer} "its cleanups (locals' destructors) on every exit"]
+    ["decl" :core [flat/stack-alloc dc/finally] {:memory :stack :control :defer} "a local in its alloca, initialized, its destructor pushed"]
+    ["static-local" :core [flat/global conc/once] {:concurrency :c11}
+     "a static local: a constant, or its initialization behind its guard variable (__cxa_guard_acquire, release, abort), its destructor registered by __cxa_atexit"]
+    ["expr" :core [dc/finally] {:control :defer} "an expression evaluated, its temporaries destroyed at its end"]
+    ["try" :core [dc/try dc/unwind-check] {:control :flat-unwinding} "invokes to a landing pad, its clauses matched in order, __cxa_begin_catch and __cxa_end_catch"]
+    ["copy-bytes" :core [flat/copy] "a trivial copy of a class object"]
+    [#"while|do|for" :core [scf/loop] {:control :structured}]
+    ["break" :core [scf/break dc/finally]]
+    ["continue" :core [scf/continue dc/finally]]
+    ["return" :core [core/return dc/finally] "into the result's slot (sret) or by value, then the cleanups"]
+    ["co-return" :core [core/return dc/suspend] {:control :generators}]
+    [#"switch|case|default" :core [scf/switch] {:control #{:structured :unstructured}}]
+    [#"label|goto" :core [cf/br] {:control :unstructured}]]}
+
+  {:level :sema-initializers
+   :doc "sema's typed program's initializers: the :i keys codegen's emit-init dispatches on"
+   :universe {:case "arbace/cpp/codegen.ae" :fn emit-init :on [(:i init)]}
+   :entries
+   [["none" :syntax "default initialization of a trivial type: nothing done"]
+    [#"zero|zero-then" :core [flat/copy core/const] "value initialization: the bytes zeroed (then a constructor)"]
+    ["expr" :core [flat/store] {:state :place-write} "copy initialization from an expression; a class prvalue constructed in place (elided)"]
+    ["ctor" :core [core/call] "a constructor called on the object's address"]
+    [#"copy|copy-bytes" :core [flat/copy] "a trivial copy of an object's bytes"]
+    ["complex" :core [num/complex] {:numerics :complex}]
+    ["vec" :core [num/vector] {:numerics :vector}]
+    ["string" :core [flat/copy str/const] {:strings :bytes} "a character array from a string literal"]
+    ["bind" :core [flat/store] "a reference bound: the glvalue's address stored"]
+    ["bind-temp" :core [flat/stack-alloc dc/finally] {:control :defer} "a reference bound to a temporary whose lifetime it extends"]
+    ["list" :core [core/tuple flat/store] "an aggregate's or an array's elements in order, each by its own initializer"]]}
+
+  {:level :runtime
+   :doc "the runtime C++'s semantics sit in: every function codegen's output declares (codegen.ae's declare!) and the pending-flag layer's functions (arbace/cpp/rt/eh.c.ae)"
+   :universe [{:calls ["arbace/cpp/codegen.ae"] :heads [declare!] :arg 1}
+              {:calls ["arbace/cpp/rt/eh.c.ae"] :heads [c/defn] :arg 1 :symbols true}]
+   :entries
+   [;; the LLVM intrinsics codegen calls
+    [#"llvm\.memcpy\.p0\.p0\.i64|llvm\.memset\.p0\.i64" :core [flat/copy]]
+    [#"llvm\.stacksave\.p0|llvm\.stackrestore\.p0" :core [flat/stack-alloc] {:memory :stack} "a scope's variable length arrays released"]
+    ["llvm.trap" :core [core/trap] {:control :trap}]
+    ["llvm.x86.sse2.pause" :core [core/hint]]
+    ["llvm.eh.typeid.for.p0" :core [dc/try] {:control :flat-unwinding} "a catch clause's type id, compared with the landing pad's selector"]
+    ["llvm.threadlocal.address.p0" :core [flat/global] "a thread_local's address in the current thread"]
+    ["codegen.ae emit-bitop!: nm" :core [num/bits] "llvm.bswap, ctlz, cttz, ctpop by width"]
+    ["codegen.ae emit-fmath!: nm" :core [num/math] {:numerics :ieee} "llvm's math intrinsics by float type"]
+    ["codegen.ae emit-rv: nm" :core [core/varargs] "llvm.va_start, va_end, va_copy"]
+    ;; the program's own functions codegen refers to
+    ["codegen.ae want-fn!: nm" :core [core/func core/call] "a function of the program (a variant: C1, C2, D0, D1, D2) declared where first referred to"]
+    ["codegen.ae want-d0!: (abi/mangle-fn (sema/fnd fid) 0)" :core [core/func dc/finally] "a deleting destructor: the destructor, then operator delete"]
+    ["codegen.ae thunk!: nm" :core [disp/table] {:dispatch :virtual} "a vtable's this-adjusting (or covariant result) thunk"]
+    ;; the Itanium ABI's entry points (libsupc++'s, compiled by the oracle and lowered)
+    [#"__cxa_allocate_exception|__cxa_throw|__cxa_rethrow|__cxa_free_exception|__cxa_bad_cast|__cxa_bad_typeid" :core [dc/throw]
+     {:control :flat-unwinding} "an exception object allocated and thrown, or std::bad_cast and std::bad_typeid"]
+    [#"__cxa_begin_catch|__cxa_end_catch|__gxx_personality_v0" :core [dc/try] {:control :flat-unwinding}
+     "a handler entered and left (the exception's handler count, its destruction); the personality named by landing pads, not run (eh.c.ae's cx$catches matches)"]
+    [#"_ZSt9terminatev|__cxa_pure_virtual" :core [core/trap] {:control :trap} "std::terminate, a pure virtual function called"]
+    ["__cxa_call_unexpected" :core [dc/try core/trap] {:control :flat-unwinding}
+     "a dynamic exception specification violated: std::unexpected's handler, then bad_exception or terminate"]
+    [#"__cxa_guard_acquire|__cxa_guard_release|__cxa_guard_abort" :core [conc/once] {:concurrency :c11}
+     "a static local's guard: acquired (waiting while another thread initializes), released when initialized, aborted when the initializer throws"]
+    ["__cxa_atexit" :core [dc/finally] {:control :defer} "a static object's destructor registered, run at exit in reverse order"]
+    ["__dynamic_cast" :core [obj/cast] {:dispatch :virtual}]
+    [#"_ZdlPvm|_ZdaPvm|_ZdaPv|codegen\.ae (alloc-call!|dealloc-call!): nm" :library {:memory :flat}
+     "the allocation and deallocation functions (operator new and delete, their array, sized, aligned and nothrow forms): replaceable, libsupc++'s over musl's malloc and free"]
+    ;; the pending-flag layer (eh.c.ae)
+    [#"cx\$raise|_Unwind_RaiseException|_Unwind_Resume_or_Rethrow|_Unwind_Resume|cx\$resume" :core [dc/unwind-check]
+     {:control :flat-unwinding} "the unwinder's entry points and the lowering's resume: the pending flag raised and the exception recorded, no stack unwound"]
+    [#"cx\$gxx|cx\$exception|cx\$match|cx\$catches|cx\$spec_catches" :core [dc/try] {:control :flat-unwinding}
+     "a landing pad's in-flight exception and the match of its clauses (the personality's search phase for one clause, get_adjusted_ptr, a filter)"]
+    ["cx$uncaught" :core [core/trap] {:control :trap} "an exception that leaves main or a thread: std::terminate"]
+    ["_Unwind_DeleteException" :library "the exception's cleanup function called"]
+    [#"cx\$thread_start|cx\$pthread_create" :core [conc/spawn] {:control :threads}
+     "a thread's start through a trampoline: its own pending flag, an exception leaving it terminates"]
+    [#"cx\$exit_run|cx\$exit_new|cx\$cxa_atexit|cx\$atexit|cx\$qtake|cx\$qgive|cx\$quick_run|cx\$at_quick_exit" :core [dc/finally]
+     {:control :defer} "the exit handlers (atexit, __cxa_atexit, at_quick_exit) and their lock, run in reverse with the pending flag checked after each"]]}]}
