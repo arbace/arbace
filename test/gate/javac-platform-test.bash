@@ -74,6 +74,17 @@ rm "$o/gensrc/java.logging/Z.java"
 # 6. the pack: deterministic, and repr_java_gensrc_root unpacks it for the own kind
 own_gensrc_pack "$o/gensrc" "$t/p1.tar.xz" && sleep 1 && touch "$o/gensrc/java.base/a/X.java" && own_gensrc_pack "$o/gensrc" "$t/p2.tar.xz"
 cmp -s "$t/p1.tar.xz" "$t/p2.tar.xz" && ok "own_gensrc_pack: the same bytes twice (an mtime apart)" || no "own_gensrc_pack is not deterministic"
+# a generated module without a .java file (jdk.hotspot.agent: sa.properties; GG5): not in the pack, its directory made by
+# own_gensrc_unpack, so that the pin's lines of the unpacked sources are those of the sources packed; the control: tar alone
+gp=$t/gp; mkdir -p "$gp/src/modules" "$gp/own/modules" "$gp/own/gensrc" "$gp/tar/modules" "$gp/tar/gensrc"
+for m in $gensrc_modules; do mkdir -p "$gp/src/gensrc/$m"; echo "class X {} // $m" > "$gp/src/gensrc/$m/X.java"; done
+rm "$gp/src/gensrc/jdk.hotspot.agent/X.java"; echo v > "$gp/src/gensrc/jdk.hotspot.agent/sa.properties"
+own_gensrc_pack "$gp/src/gensrc" "$gp/p.tar.xz" && own_gensrc_unpack "$gp/p.tar.xz" "$gp/own/gensrc" && xz -dc "$gp/p.tar.xz" | tar -x -C "$gp/tar/gensrc"
+for m in src own tar; do (own_modules() { :; }; own_pin_lines "$gp/$m") > "$gp/$m.pin"; done
+cmp -s "$gp/src.pin" "$gp/own.pin" && ok "own_gensrc_unpack: the pin's lines of the sources packed, a module without a .java file among them" \
+  || no "own_gensrc_unpack: other lines than the sources' ($(diff "$gp/src.pin" "$gp/own.pin" | tr '\n' ' '))"
+if ! cmp -s "$gp/src.pin" "$gp/tar.pin" && grep -q ' gensrc/jdk.hotspot.agent$' "$gp/src.pin"; then ok "control: the pack unpacked by tar alone lacks that module's line"
+else no "control: tar alone gives the sources' lines"; fi
 r=$t/root; mkdir -p "$r/jdk/javac" "$r/bin/lib" "$r/.git"; # (bin/lib, .git: queue 638, the libraries load in a checkout)
  cp "$t/out/platform.sha256" "$r/jdk/javac/"; cp "$t/p1.tar.xz" "$r/jdk/javac/platform-gensrc.tar.xz"
 g=$( (root=$r; . "$here/bin/lib/repr-java/platform.bash"; repr_java_gensrc_root) )

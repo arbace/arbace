@@ -24,6 +24,7 @@
 #                            a miss (own_build, then own_check against the pin, then moved in place under a lock), printed
 #   own_gensrc_pack SRC FILE the generated sources' .java files of SRC (MODULE/...) packed into FILE, deterministic (sorted
 #                            names, no owners, mtime 0, xz -9e on one thread)
+#   own_gensrc_unpack FILE DIR  the pack unpacked into DIR, a directory for each generated module (one may hold no .java file)
 
 # platform_kind: own when OUT/platform.sha256 says "# kind: own", else build
 platform_kind() { if grep -qx '# kind: own' "$out/platform.sha256" 2>"$quiet"; then echo own; else echo build; fi; }
@@ -42,6 +43,16 @@ own_gensrc_pack() {
   (cd "$s" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort > "$TMPDIR/javac-vendor.pack-list" &&
    tar --no-recursion --owner=0 --group=0 --numeric-owner --mode=0644 --mtime=@0 --format=gnu \
        -cf - -T "$TMPDIR/javac-vendor.pack-list") | xz -9e -T1 > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# own_gensrc_unpack FILE DIR: the pack unpacked into DIR, each of the build's generated modules (gensrc_modules) a directory:
+# the pack holds .java files alone, so a module that generates none (jdk.hotspot.agent: sa.properties) is not in it, while the
+# pin, made from the generated sources themselves, has its line, the empty listing's (GG5, 2026-12-14: the first platform
+# built from the pack in a clean clone was the pin's but for that line)
+own_gensrc_unpack() {
+  local m
+  xz -dc "$1" | tar -x -C "$2" || return 1
+  for m in $gensrc_modules; do mkdir -p "$2/$m" || return 1; done
 }
 
 # own_compile MODULE OUT: one module by javac on Arbace into OUT/classes/MODULE (javac's -d of a multi-module compilation:
@@ -120,7 +131,7 @@ own_build() {
   if [ -n "$g" ]; then cp -r "$g/." "$o/gensrc/" || return 1
   else
     [ -f "$own_pack" ] || { echo "javac-vendor: no $own_pack (the own generated sources; bin/javac-vendor platform-own --gensrc DIR)" >&2; return 1; }
-    xz -dc "$own_pack" | tar -x -C "$o/gensrc" || return 1
+    own_gensrc_unpack "$own_pack" "$o/gensrc" || return 1
   fi
   echo "   own platform: $(own_modules | wc -l) modules, $own_jobs at once (javac on Arbace $javac_exe)" >&2
   for m in $(own_modules); do
