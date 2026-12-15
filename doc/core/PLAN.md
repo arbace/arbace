@@ -179,6 +179,9 @@ a batch counts as decided until the user rules on it.
 | D3 | before CR6 and CR10 | CRS20 (the encoding); CRS21 (keys per unit, with the definition-hash survey's findings); CRS19 (attachment) | (b); (b), then (c); (c) for readers and printers |
 | D4 | before CR7-CR9 | CRS7 (control); CRS4, CRS5 and CRS6 (the boundary); CRS10 (strings); CRS11 (concurrency); CRS12 (laziness) | (b); (b), (b), and (a) with pinned byte arrays as the zero-copy case; (b); (a); (a), late |
 
+**D1, ruled 2026-12-15** (doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)"): every recommendation of D1's row, and the
+inventory's own (INVENTORY.md §3-§5): the 32 proposals adopted with the two merges, the axes' values added, `num/transcendental`.
+
 ## 5. The stages after CR0
 
 The survey's §5, with what each needs first. Sizes are the survey's estimates (S: days; M: one to two weeks; L: more).

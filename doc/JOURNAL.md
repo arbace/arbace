@@ -291,3 +291,30 @@ exit waits for the user's reading; D1 follows it.
 - Listing Python's ten registering files instead of its directory: faster without the prefilter, but a registration in an eleventh file
   would go unseen.
 - Reading LLVM's intrinsics with `:lines` and patterns over whole lines, as the agent did: the heads would be table rows, not names.
+
+## 2026-12-15: D1 ruled, and the vocabulary and the inventories follow
+
+The user read CR0's report (doc/core/INVENTORY.md: "The inventory is absolutely marvellous. Ask the decidables, please") and ruled
+D1 in two dialogs of four questions, each with the survey's options, its recommendation and the inventory's evidence. Every
+recommendation was taken:
+
+- CRS3 (b), two memory worlds with explicit boundary operations, lifetime an attribute of allocation; CRS8 (b), representation types
+  checked, source types as attributes; CRS9 (b), one defined result or a trap, the UB flags checked in a checked mode; CRS13 (b),
+  locations and go-whim's stable ids with the record of superseded ids; the kernel's two families, values pure and places as effects
+  with a declared ordering. Recorded in doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)", and doc/core/PLAN.md §4.
+- The inventory's own: the 32 proposals adopted (their comment headers now say so), `mach/target-op` merged into `mach/intrinsic`,
+  `place/ref` widened to the flat world (a candidate's axis may now hold a set: the check's vocabulary rule reads each member); the
+  axes' values added (`:erased-gradual`; `:saturating`, `:scalable-vector`; `:event-loop`, `:ocaml5`, `:x86-tso`, `:arm64-mca`,
+  `:rvwmo`; `:defined-result`; `:token`); the transcendentals a candidate of their own, `num/transcendental`.
+
+What moved in the inventories: the transcendentals of LLVM IR and Haskell (from `:library`), MLIR's `math.*`, `llvm.intr.*` and
+`spirv.CL.*` (split from their exact neighbours), Rust's intrinsics, Scheme's tower and `fl` functions, JavaScript's `Math`, x87's;
+the assembly crops' 34 atomic and fence entries given their ISA's model; arm64's and RISC-V's division `:defined-result`;
+JavaScript's jobs `:event-loop` and TypeScript's types `:erased-gradual`; OCaml's atomics and domains `:ocaml5`; Haskell's 12 primop
+families that touch places or the world `:state :token`; LLVM's saturating intrinsics and conversions and Wasm's `trunc_sat`
+`:saturating`; arm64's SVE, RISC-V's V and LLVM's scalable types and vector intrinsics `:scalable-vector`; C++'s `new`, `delete` and
+allocation functions `flat/alloc`, its references `place/ref`. `bin/core-inventory` passes on all eighteen crops (115 levels, 0
+problems, 144 of 144 controls); the report's tables were regenerated (37,189 core heads, 59 more than before the ruling), its sections
+1 to 8 kept as written, with a note of the ruling.
+
+**Next**: CR1, the kernel, from the ruled vocabulary (doc/core/PLAN.md §5), after the clean run's record and the tag.

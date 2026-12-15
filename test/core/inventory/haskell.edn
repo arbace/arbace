@@ -16,7 +16,8 @@
 ;;  - :stg, GHC's final STG (doc/haskell/STG-SPEC.md), the universe hsi's compiler and loader: go/arbace/hs/compile.ae's switches
 ;;    (expr, let, letne, literal, caseExpr) and load.ae's loadForms. This is where Haskell's semantics are exact: closures with
 ;;    their update flag (a thunk, a function, a join point), case as evaluation to WHNF, constructors with tags, unboxed tuples
-;;    as several values, primops and foreign calls; the State# token is a representation (:v), not a head.
+;;    as several values, primops and foreign calls; the State# token is a representation (:v), not a head: the primops that
+;;    take it carry :state :token (D1).
 ;;  - :machine, hsi's frames (machine.ae's const block of Frame kinds) and heap objects (value.ae's types): the frames are the
 ;;    machine's dispatch on return (Machine.ret, unwind), and where laziness, exceptions, STM and continuations happen.
 ;;  - :primops, GHC's primop table (arbace/repr/haskell/primops.ae, generated from primops.txt.pp), by family patterns. hsi
@@ -241,8 +242,8 @@
     ;; floating point
     [#"(plus|minus|times|divide|negate|fabs)(Float|Double)#|[+*/-]##" :core [num/float] {:numerics :ieee}]
     [#"(sqrt|min|max|f?n?m(add|sub))(Float|Double)#|f?n?m(add|sub)#" :core [num/math] {:numerics :ieee} "sqrt, min and max (a literal operand second, GHC's code's order), fused multiply-add"]
-    [#"(exp|expm1|log|log1p|sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|asinh|acosh|atanh|power)(Float|Double)#|\*\*##" :library {:numerics :ieee}
-     "the transcendental functions: libm (arbace/libm in hsi), not correctly rounded"]
+    [#"(exp|expm1|log|log1p|sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|asinh|acosh|atanh|power)(Float|Double)#|\*\*##" :core [num/transcendental] {:numerics :ieee}
+     "the transcendental functions: libm (arbace/libm in hsi), not correctly rounded; the result the named libm's (D1)"]
 
     ;; SIMD: the table holds primops.txt.pp's vector templates, uninstantiated
     [#"(plus|minus|times|divide|quot|rem|negate|min|max|broadcast|pack|unpack|insert|shuffle)#|(index|read|write)(OffAddr|ArrayAs|OffAddrAs)#" :core [num/vector] {:numerics :vector}
@@ -250,13 +251,13 @@
 
     ;; boxed arrays: Array#, MutableArray#, SmallArray#, SmallMutableArray#
     [#"new(Small)?Array#" :core [obj/array-new] {:memory :managed}]
-    [#"(read|index)(Small)?Array#" :core [obj/array-get] {:state :place-read}]
-    [#"write(Small)?Array#" :core [obj/array-set] {:state :place-write}]
+    [#"(read|index)(Small)?Array#" :core [obj/array-get] {:state #{:place-read :token}}]
+    [#"write(Small)?Array#" :core [obj/array-set] {:state #{:place-write :token}}]
     [#"(sizeof|getSizeof)(Small)?(Mutable)?Array#" :core [obj/array-len]]
     [#"(copy|copyMutable|clone|cloneMutable|freeze|thaw)(Small)?(Mutable)?Array#|copySmallMutableArray#|cloneSmallMutableArray#|shrinkSmallMutableArray#" :core [obj/array-copy]
      "copies, clones, freezes and thaws by copying; shrink in place"]
     [#"unsafe(Freeze|Thaw)(Small)?(Byte)?Array#" :syntax "the same object at run time: mutability is the type's"]
-    [#"cas(Small)?Array#" :core [place/cas] {:state :place-rmw}]
+    [#"cas(Small)?Array#" :core [place/cas] {:state #{:place-rmw :token}}]
 
     ;; byte arrays: ByteArray#, MutableByteArray#
     [#"new(Aligned)?(Pinned)?ByteArray#" :core [obj/array-new] {:memory :managed} "pinned ones may be given an address (bound/pin)"]
@@ -270,7 +271,7 @@
     [#"(mutable)?[bB]yteArrayContents#|is(Mutable)?ByteArray(Weakly)?Pinned#|anyToAddr#" :core [bound/pin] {:memory :pointer-into-managed}
      "a pinned array's (or an object's) address in flat memory"]
     ["compareByteArrays#" :core [str/compare] {:state :value} "memcmp's ordering of two byte ranges (ShortByteString's, Text's comparisons)"]
-    [#"cas(Int|Int8|Int16|Int32|Int64)Array#|fetch(Add|Sub|And|Nand|Or|Xor)IntArray#|atomic(Read|Write)IntArray#" :core [conc/atomic] {:state :place-rmw}
+    [#"cas(Int|Int8|Int16|Int32|Int64)Array#|fetch(Add|Sub|And|Nand|Or|Xor)IntArray#|atomic(Read|Write)IntArray#" :core [conc/atomic] {:state #{:place-rmw :token}}
      "sequentially consistent, as GHC's"]
 
     ;; Addr#: the flat world
@@ -285,12 +286,12 @@
     [#"prefetch(ByteArray|MutableByteArray|Addr|Value)[0-3]#" :core [core/hint]]
 
     ;; MutVar#
-    ["newMutVar#" :core [place/cell] {:state :place-write}]
-    ["readMutVar#" :core [place/get] {:state :place-read}]
-    ["writeMutVar#" :core [place/set] {:state :place-write}]
-    [#"atomicModifyMutVar2#|atomicModifyMutVar_#|atomicSwapMutVar#" :core [place/swap] {:state :place-rmw}
+    ["newMutVar#" :core [place/cell] {:state #{:place-write :token}}]
+    ["readMutVar#" :core [place/get] {:state #{:place-read :token}}]
+    ["writeMutVar#" :core [place/set] {:state #{:place-write :token}}]
+    [#"atomicModifyMutVar2#|atomicModifyMutVar_#|atomicSwapMutVar#" :core [place/swap] {:state #{:place-rmw :token}}
      "atomicModify's new value a thunk of the function's application (lazy), installed by a CAS"]
-    ["casMutVar#" :core [place/cas] {:state :place-rmw}]
+    ["casMutVar#" :core [place/cas] {:state #{:place-rmw :token}}]
 
     ;; exceptions, masking, continuations
     ["catch#" :core [dc/try] {:control :exceptions} "a catch frame: any exception, the handler run masked"]
@@ -306,8 +307,8 @@
     [#"atomically#|retry#|catchRetry#" :core [place/tx] {:concurrency :stm} "a transaction; retry blocks until a TVar read is written; catchRetry# is orElse"]
     ["catchSTM#" :core [place/tx dc/try] {:concurrency :stm :control :exceptions}]
     ["newTVar#" :core [place/cell] {:concurrency :stm}]
-    [#"readTVar#|readTVarIO#" :core [place/get] {:concurrency :stm :state :place-read} "readTVarIO# outside a transaction"]
-    ["writeTVar#" :core [place/set] {:concurrency :stm :state :place-write}]
+    [#"readTVar#|readTVarIO#" :core [place/get] {:concurrency :stm :state #{:place-read :token}} "readTVarIO# outside a transaction"]
+    ["writeTVar#" :core [place/set] {:concurrency :stm :state #{:place-write :token}}]
 
     ;; MVar#, threads, waiting
     [#"newMVar#|(try)?(Take|Put|Read)MVar#|takeMVar#|putMVar#|readMVar#|isEmptyMVar#" :core [conc/chan] {:concurrency :stm}
@@ -315,7 +316,7 @@
     [#"fork#|forkOn#" :core [conc/spawn] {:control :green-threads} "the child inherits the masking state; forkOn# locked to a capability"]
     ["yield#" :core [conc/yield] {:control :green-threads}]
     ["myThreadId#" :core [conc/thread-local] "the current thread's identity"]
-    [#"delay#|waitRead#|waitWrite#" :core [conc/wait] {:control :green-threads :state :io} "the thread blocked until a time or a descriptor is ready (interruptibly)"]
+    [#"delay#|waitRead#|waitWrite#" :core [conc/wait] {:control :green-threads :state #{:io :token}} "the thread blocked until a time or a descriptor is ready (interruptibly)"]
     [#"labelThread#|threadLabel#|threadStatus#|listThreads#|isCurrentThreadBound#" :library "the scheduler's view of threads"]
     ["noDuplicate#" :core [conc/once] "the thunks under evaluation claimed, so that two threads never run the same unsafePerformIO"]
     [#"par#|spark#" :core [core/hint] "a spark: a hint to evaluate in parallel, no meaning (hsi's non-threaded way drops it)"]

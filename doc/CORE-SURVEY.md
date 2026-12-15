@@ -1034,6 +1034,21 @@ protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the
 - **CRS22 (a):** the semantic inventory now, as data, beside GG5's clean run ("its first step is light, we could start it beside the
   clean run"). It is CR0 of doc/core/PLAN.md, the plan made from this survey the same day. The other questions stay open; the plan
   brings them to the user in four batches, each before the stage that needs it.
+- **D1, after CR0's report (doc/core/INVENTORY.md; the user: "The inventory is absolutely marvellous. Ask the decidables,
+  please"), every recommendation taken:**
+  - **CRS3 (b):** two memory worlds with explicit boundary operations, managed objects on Go's heap and flat memory as address
+    spaces with layout; lifetime an attribute of allocation.
+  - **CRS8 (b):** representation types checked by the core; source types carried as attributes, for printers and transpilation;
+    each crop's own checker stays the judge of its type system.
+  - **CRS9 (b):** every core operation has one defined result or traps; overflow behaviour part of the operation; the UB-licensing
+    flags checked by the evaluator's checked mode and ignored by the compiler.
+  - **CRS13 (b):** core operations carry locations and go-whim's stable ids, a pass recording the ids it supersedes back to the
+    crop's form; the crop forms stay the source of truth, and only transpiled or rewritten code prints from the core.
+  - **The kernel's two families** ("Values immutable, places explicit", 2026-12-13): value operations pure, place operations
+    effects with a declared ordering under the crop's memory model; places erased by optimisations where proved safe.
+  - **The vocabulary** (INVENTORY.md §3-§5): the 32 proposals adopted, `mach/intrinsic` and `mach/target-op` merged, `place/ref`
+    widened to the flat world; the axes' missing values added; the transcendentals a candidate of their own,
+    `num/transcendental`, their result defined by a named libm.
 
 ## Futamura's lessons for the core (the user's request, 2026-12-12)
 
