@@ -707,6 +707,32 @@
 
 (def ^:dynamic *defs* nil)   ; flat.edn's definitions by name (a string), for where each recursive operation stands
 
+(defn one-unit-problems
+  "A run's units against the rule that no stage splits a unit before D3 (the user, 2026-12-15; CRS21): each program raised into
+  exactly one unit, whose :source names it, and no two units of the run with one :source (two children of one program without
+  :parent would each hold as a later version of it while giving the same new id: the kernel's refusal of :parent catches only
+  a split that declares itself). runs: [[PROGRAM-ID [SOURCE ...]] ...], the sources of each program's units."
+  [runs]
+  (let [owners (reduce (fn [m [id srcs]] (reduce #(update %1 %2 (fnil conj []) id) m srcs)) {} runs)]
+    (vec (concat
+           (for [[id srcs] runs :when (not= 1 (count srcs))] (str "one unit a program: " id " raised into " (count srcs) " units"))
+           (for [[id srcs] runs src srcs :when (not= src {:crop :c :nodes id})]
+             (str "one unit a program: " id "'s unit has :source " (k/pr-data src)))
+           (for [[src ids] (sort-by (comp str key) owners) :when (< 1 (count ids))]
+             (str "one unit a program: " (count ids) " units share :source " (k/pr-data src) " (" (str/join ", " ids) ")"))))))
+
+(def unit-controls
+  "The rule's negative controls: a run changed one way, rejected with the message named."
+  [[:two-units "a program raised into two units, both with its :source" "raised into 2 units"]
+   [:shared-source "a second program's unit given the first's :source" "units share :source"]])
+
+(defn unit-control
+  "A run's [[ID SOURCES] ...] changed by a unit control's kind (it needs two programs for :shared-source)."
+  [kind runs]
+  (case kind
+    :two-units (update-in (vec runs) [0 1] #(vec (concat % %)))
+    :shared-source (assoc-in (vec runs) [1 1] (get-in (vec runs) [0 1]))))
+
 (defn holds-place?
   "Whether an operation's regions hold a place operation where they stand (SPEC.md §7, as arbace.kernel.mlir/holds-place?): an
   operation of its regions defined as a place operation or not defined, or such an operation in the regions of a recursive one
@@ -722,8 +748,9 @@
           (for [r (:regions (k/op-opts op)) b (rest r) o (k/block-ops b) :when (k/op? o)] o))))
 
 (defn judge
-  "A node program's text judged: [:pass \"\" {OP-NAME COUNT} COMMANDS HELD] or [:fail WHY], HELD {OP-NAME COUNT} the recursive
-  operations whose regions hold a place operation (by *defs*; {} when unbound). With a control's kind, its mutation."
+  "A node program's text judged: [:pass \"\" {OP-NAME COUNT} COMMANDS HELD SOURCES] or [:fail WHY], HELD {OP-NAME COUNT} the
+  recursive operations whose regions hold a place operation (by *defs*; {} when unbound), SOURCES the :source of each unit the
+  program was raised into (one). With a control's kind, its mutation."
   ([^String text ^String file source] (judge text file source nil))
   ([^String text ^String file source kind]
    (let [cmds (read-program text)
@@ -749,7 +776,8 @@
                      [:pass "" (frequencies (map nm ops)) (count cmds)
                       (if-let [ds *defs*]
                         (frequencies (for [op ops :let [d (get ds (nm op))] :when (and (:recursive d) (holds-place? ds op))] (nm op)))
-                        {})])
+                        {})
+                      [(:source (:header u2))]])
                    [:fail (str "nodes: other bytes, from line " (first-diff-line text t2))]))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -849,7 +877,11 @@
         [again n] (k/assign-ids (k/strip-ids (:forms u)) 1)
         order? (and (= again (:forms u)) (= n (:next-id (:header u))))
         want (slurp (str dir "c-sample.core"))
-        [v why ops _ held] (binding [*defs* (defs-by-name root)] (judge text "c-sample.nodes" src))
+        [v why ops _ held srcs] (binding [*defs* (defs-by-name root)] (judge text "c-sample.nodes" src))
+        ;; the unit rule on a run of two programs: the sample, and the sample again under another name
+        [_ _ _ _ _ srcs2] (judge text "c-sample-2.nodes" {:crop :c :nodes "c-sample-2"})
+        runs [["c-sample" srcs] ["c-sample-2" srcs2]]
+        up (one-unit-problems runs)
         dp (defs-problems root)]
     (vec (concat
            [[:sample "c-sample.core" (= core want) (if (= core want) "the raising's text, byte for byte" (str "differs from the raising's text at line " (first-diff-line want core)))]
@@ -862,9 +894,13 @@
                     (k/pr-data (census-by-family root ops held)))
                why)]
             [:defs "test/core/flat.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp)) "every emitted operation defined, every definition emitted, every kind of ci's loader covered")]]
+           [[:sample "one unit a program" (empty? up) (if (seq up) (str/join "; " up) "two programs judged: one unit each, each its own :source")]]
            (for [[kind _ expect] controls]
              (let [[cv cwhy] (judge text "c-sample.nodes" src kind)]
-               [:control (name kind) (and (= cv :fail) (str/includes? cwhy expect)) (str (name cv) ": " cwhy)]))))))
+               [:control (name kind) (and (= cv :fail) (str/includes? cwhy expect)) (str (name cv) ": " cwhy)]))
+           (for [[kind _ expect] unit-controls]
+             (let [ps (one-unit-problems (unit-control kind runs))]
+               [:control (name kind) (boolean (some #(str/includes? % expect) ps)) (if (seq ps) (str "fail: " (first ps)) "passed")]))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the corpus run
@@ -900,11 +936,11 @@
                                             [:refused (str (name (:class n)) ": " (:message n))]
                                             (let [t1 (System/currentTimeMillis)
                                                   r (binding [*defs* ds] (judge (:text n) (str id ".nodes") {:crop :c :nodes id}))]
-                                              (conj (vec (take 2 r)) (nth r 2 {}) (nth r 3 0) (- t1 t0) (nth r 4 {})))))))
+                                              (conj (vec (take 2 r)) (nth r 2 {}) (nth r 3 0) (- t1 t0) (nth r 4 {}) (nth r 5 [])))))))
                                     (catch Throwable e [:build-error (str (.getName (class e)) ": " (.getMessage e))]))
                                 ms (- (System/currentTimeMillis) t0)
-                                [res why ops ncmd bms held] r]
-                            (.put out id [id res why (or ops {}) (or ncmd 0) ms (or bms ms) (or held {})]))
+                                [res why ops ncmd bms held srcs] r]
+                            (.put out id [id res why (or ops {}) (or ncmd 0) ms (or bms ms) (or held {}) (or srcs [])]))
                           (recur))))))]
     (doseq [w workers] @w)
     (vec (sort-by first (vals out)))))
@@ -948,6 +984,14 @@
               ;; the controls on the first three passing programs (rebuilt: the text is not kept)
               ctl-ids (set (take 3 (map first (filter #(= :pass (second %)) rows))))
               ctl-lines (filter #(ctl-ids (first (str/split % #"\t"))) lines)
+              ;; one unit a program (until D3): every passing program's units, and the rule's controls on the first two
+              runs (vec (for [r rows :when (= :pass (second r))] [(first r) (nth r 8 [])]))
+              unit-ps (one-unit-problems runs)
+              unit-ctl (when (<= 2 (count runs))
+                         (vec (for [[kind _ expect] unit-controls
+                                    :let [ps (one-unit-problems (unit-control kind (take 2 runs)))]]
+                                [(str (ffirst runs) ", " (first (second runs))) kind (boolean (some #(str/includes? % expect) ps))
+                                 (if (seq ps) (str "fail: " (first ps)) "passed")])))
               ctl-rows (when (seq ctl-lines)
                          (let [run-read (requiring-resolve 'arbace.c.run/read-unit)
                                run-nodes (requiring-resolve 'arbace.c.run/nodes)
@@ -971,7 +1015,7 @@
                                                               (.put res i [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))
                                                             (recur))))))]
                                @w)
-                             (mapv #(.get res %) (range (count jobs))))))]
+                             (into (vec unit-ctl) (map #(.get res %) (range (count jobs)))))))]
           (spit (str work "/c.tsv")
                 (apply str (for [[id r why ops ncmd ms bms] rows]
                              (str id "\t" (name r) "\t" (tsv-esc why) "\t" ncmd "\t" (reduce + 0 (vals ops)) "\t" bms "\t" ms "\n"))))
@@ -985,9 +1029,10 @@
               missing? (println (str "   MISSING " rec-path ": bin/core-kernel c --record writes it at the proof run"))
               rec (doseq [kk (sort (set (concat (keys m) (keys rec)))) :when (not= (get m kk) (get rec kk))]
                 (println (str "   DIFFERS " kk ": the record " (k/pr-data (get rec kk)) ", the run " (k/pr-data (get m kk)))))))
+          (doseq [p unit-ps] (println (str "   FAIL " p)))
           (doseq [[id kind ok d] ctl-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ": " d)))
           (println (str "core.kernel c controls: " (count (remove #(nth % 2) ctl-rows)) " failed of " (count ctl-rows)))
-          (when (or (some #(= :fail (second %)) rows) missing? (and rec (not= m rec)) (empty? ctl-rows) (some #(not (nth % 2)) ctl-rows))
+          (when (or (some #(= :fail (second %)) rows) (seq unit-ps) missing? (and rec (not= m rec)) (empty? ctl-rows) (some #(not (nth % 2)) ctl-rows))
             (System/exit 1)))
     "sample" (let [rs (check-sample (second args))
                    bad (remove #(nth % 2) rs)]

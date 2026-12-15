@@ -2,9 +2,10 @@
 
 The kernel is the shape every core form has (doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b)) and what D1 ruled about it (the survey's
 "Decided (the user, 2026-12-15)": CRS3 (b), CRS8 (b), CRS9 (b), CRS13 (b), the two families). It is CR1 of doc/core/PLAN.md.
-§1-§7 are the forms and their rules; §8 the checks; §9 as built. The namespaces: `arbace.kernel` (`arbace/kernel.ae`: the
-reader, the printer, the checks of shape and identity) and `arbace.kernel.mlir` (`arbace/kernel/mlir.ae`: MLIR's forms as
-units and back, MLIR's dialects' definitions from ODS); the command `bin/core-kernel`.
+§1-§7 are the forms and their rules; §8 the checks; §9 as built; §10 the flat dialect, CR2, as built. The namespaces:
+`arbace.kernel` (`arbace/kernel.ae`: the reader, the printer, the checks of shape and identity), `arbace.kernel.mlir`
+(`arbace/kernel/mlir.ae`: MLIR's forms as units and back, MLIR's dialects' definitions from ODS) and `arbace.kernel.c`
+(`arbace/kernel/c.ae`: C's node program as units and back, §10); the command `bin/core-kernel`.
 
 ## 1. Principles
 
@@ -265,6 +266,7 @@ them, from the ruled vocabulary (test/core/candidates.edn): CR2 and CR3 the flat
     naming an id the earlier version never gave, a `:from` naming an id neither live nor superseded there, a version that fails
     as a unit.
 - **`succession OLD NEW`**: NEW judged as a later version of OLD, each read with no problem first.
+- **`c-sample`** and **`c`**: the flat dialect's sample and its run over C's corpora (§10.4, §10.5).
 - **`mlir`**: every section of the MLIR crop's read corpora (its core tier, its core conversions' inputs and its samples,
   doc/mlir/SPEC.md §7.1) that MLIR's reader reads, as a unit: its forms given ids, printed, read back to the same unit,
   printed again the same bytes, with no problem; its ids dropped, the same forms as MLIR's reader gave; printed with its layer,
@@ -390,7 +392,10 @@ forms, one operation per node, and lowered back to the node program byte for byt
   the sample's check proves the order: `k/assign-ids` over the same forms with their ids stripped gives the same forms and the same
   `:next-id`. No operation has `:from`: the raising is an import, the first version of its unit.
 - **No split** (the user, 2026-12-15): one unit is the whole node program, musl's part included; there is no unit per
-  function or command and no `:source` `:parent`. A finer granularity waits for D3 (CRS21).
+  function or command and no `:source` `:parent`. A finer granularity waits for D3 (CRS21). The rule is checked, since the
+  kernel's refusal of `:parent` catches only a split that declares itself (two children of one program without `:parent`
+  would each hold as a later version of it while giving the same new id): every program of a run raised into exactly one
+  unit, whose `:source` names it, and no two units of a run with one `:source` (`one-unit-problems`, with its two controls).
 - **Blocks**: every region the raising makes has one block, written `(block nil ARGS :id N OP ...)`; the only place that writes
   the form is `mk-block`. A code command's region's block has the parameters as its arguments (`%a0`, ...). Nothing is keyed
   by a block's position: the labels and jumps are operations with their codes as attributes (below), not blocks.
@@ -434,7 +439,7 @@ level, test/core/inventory/c.edn) exactly:
 
 | family | operations |
 |---|---|
-| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start); `flat.data` writes its static (`[[:write :default :op]]`); `unit.init` is recursive |
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start); `flat.data` writes its static (`[[:write :default :op]]`); `unit.init` (init) is no definition: it runs its initializers where it stands, a recursive value operation counted where it stands like the `scf` ones |
 | value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.trap`, `core.return` (ret and its reti retf retw retm), `core.nop`, `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
 | place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start` |
@@ -470,8 +475,57 @@ and the run of the corpus runs no program.
 | next-id | `:next-id` lowered to 1 | the kernel's identity: `unit: ... id 1 is not below :next-id 1` |
 | spacing | a space added | `unit: printed again, other bytes` |
 | nodes-changed | a newline appended to the lowered text | `nodes: other bytes` |
+| two-units | a program raised into two units with its `:source` (the run's record of its units changed) | `one unit a program: ... raised into 2 units` |
+| shared-source | a second program's unit given the first's `:source` | `one unit a program: 2 units share :source ...` |
 
 The sample's check also proves the ids' order (10.1), the unit read back holds as a later version of the raised one
 (`k/succession-problems`), and `test/core/flat.edn` against the raising (every emitted operation defined with its kinds, every
 definition emitted, ci's loader's kinds covered, the effects in §7's shape, the candidates in candidates.edn). The census
 counts the operations by family where they stand (§7, as the MLIR level's).
+
+### 10.5 As built: results and bounds (2026-12-15, branch core-cr2-1215)
+
+**The sample** (`bin/core-kernel c-sample`, seconds): `c-sample.c`, a program of varargs, a bit-field, statics, a long double,
+`__int128`, a function pointer, a returned struct, a VLA, a switch with a case range and a fall-through, a statement expression,
+a `goto` and `?:`, built without musl into `c-sample.nodes` (18 commands) and raised into `c-sample.core` (295 operations and
+49 blocks, `:next-id 345`): byte for byte both ways, the ids in creation order, the succession, the definitions, one unit a program,
+and every control rejected (17 judged, 0 failed). By family where they stand: value 143 with no effect and 1 recursive; place
+96 declared, 3 unknown, 14 definitions, 38 recursive.
+
+**Eight programs** of C's run corpora (`bin/core-kernel c --only`, one of each kind: benchmarksgame's binary-trees, ci-run's
+atomic-gcc, compcert's fft, gcc's bitint-122 and c23-float-7a, mir's lacc long-double-load, tcc's 85_asm-outside-function, a
+function of machine code, and torture's 20000112-1), each with musl's parts linked: 8 pass, 13,348 commands, 199,063
+operations; the 29 controls (9 on each of three programs, the unit rule's 2) rejected. By family where they stand: value
+108,145 with no effect (54.3%), 1,165 recursive over value operations; place 50,083 declared, 19,445 recursive (their regions
+hold a place operation: C's statements read and write slots), 7,106 unknown (the calls), 13,119 definitions (the commands).
+**End to end through ci**: five programs (the sample, fft, bitint-122, long-double-load, 20000112-1) raised, printed, read back
+from the printed text, lowered, and run by stage 0's ci (`arbace.c.repl run-nodes`) beside the originals: the lowered text
+identical, the same exit status and stdout's SHA-256, which are gcc's recorded ones (`test/c/ref-gcc15.edn`).
+
+**The record** `test/core/kernel/c-results.edn` is written by the first whole run, `bin/core-kernel c --record`, at the merged
+head (the step `core-kernel-c`, the full tier, heavy); until then the run reports it MISSING and fails.
+
+**Bounds** (doc/core/PLAN.md §1, rule 4), on the host beside other work:
+
+| what | time | peak |
+|---|---|---|
+| ci's own build of a node program (`bin/ci nodes`, hello with musl, a fresh process) | 15 s | 1.1 GB |
+| c-check-essential, ci's build and run (clean run of arbace-reaps-4, 49 programs) | 405 s wall, 1,401 CPU-s: 29 CPU-s a program | 1.6 GB |
+| the judge of binary-trees (49,401 operations, 6 MB of core text, one thread, warm) | 25-30 s: read-program 0.3, raise 1.4-1.7, print 4.8-5.8, read-unit 8-11, lower 2.5-4, program-text 0.3 (the rest the second print) | |
+| the judge of a torture program (8,650 operations) | 5 s | |
+| eight programs, 4 threads, GOMEMLIMIT 4GiB | 47 s for the programs; 278 s with the corpora's lists and the controls; 1,159 CPU-s | 4.2 GiB |
+| the same, 2 threads, no limit (before the controls ran on the workers) | 82 s for the programs; 583 s in all | 2.8 GiB |
+| the same, 4 threads, no limit, under a 6 GiB address-space cap | out of memory after 78 s | |
+
+The kernel's reader is the cost: `k/read-unit` takes a third of a judge, the canonical print another third; the unit's text is
+about 11 times the node text (its indentation, the `:type` of each operation and the ids). The raising gives ids as it goes
+(no `assign-ids` pass: 1.5 s instead of 4-5.7 s on binary-trees). **The whole corpus**: 2,359 programs in C's run corpora's
+records, about 2,100 that gcc builds; three quarters torture and gcc's tests at about 6 s a program, mir's 312 at about 15 s,
+the rest at about 20 s: about 18,000 thread-seconds, **about 1.25 to 1.5 h on 4 threads, peak about 4.5 GiB** with
+GOMEMLIMIT 4GiB (`bin/core-kernel c` sets it). Unmeasured: the corpora's largest programs; a unit ten times binary-trees'
+would hold several GiB alone.
+
+**Findings for the C crop** (nothing of its records changed): ci's loader takes an integer node as an effect without `ei`, but
+the builder always wraps it, so the raising refuses the bare form (a program with one would fail as `raise:`); `static` commands
+carry a sixth element, the name, which the loader ignores and the raising keeps as `:name`; the node program carries no source
+location, so a command's line is the only location a raised operation has.
