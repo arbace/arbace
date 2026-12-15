@@ -318,3 +318,66 @@ problems, 144 of 144 controls); the report's tables were regenerated (37,189 cor
 1 to 8 kept as written, with a note of the ruling.
 
 **Next**: CR1, the kernel, from the ruled vocabulary (doc/core/PLAN.md §5), after the clean run's record and the tag.
+
+## 2026-12-15: CR1 built on the branch: the kernel, its reader and printer, MLIR's corpus as units
+
+The user: "Go ahead with CR1, please". CR1 is doc/core/PLAN.md §5's first stage after D1: the kernel's spec, its reader and its
+printer, proved by core forms printing back byte for byte and by MLIR's generic-form corpus read and printed as core forms byte
+for byte. Built on branch core-1215 (rule 6: nothing on main before the tag), beside GG5's clean run, light (no build, the light
+cap, stage 0 of the clean run's clone as the tools' host).
+
+**The spec**, doc/core/SPEC.md:
+
+- **The kernel's forms are the MLIR crop's, unchanged** (doc/mlir/SPEC.md §2-§5, doc/mlir/ATTRS.md's `dialect-attr` and
+  `dialect-type`). CRS2 (b) took MLIR's generic shape on the condition that the crop's forms double as the kernel's; they do, and
+  the kernel adds three things: a unit's header `(core/unit {:next-id N :source S})`, every operation's `:id`, and `:from`, the ids
+  it supersedes (CRS13 (b), go-whim's rule: an id survives every edit, is never given twice, `:next-id` never goes down).
+  Considered: a shape of the core's own with MLIR as one printer (against CRS2 (b)'s condition, and two vocabularies to keep in
+  step); go-whim's `#N` marks (a `#` dispatch, which the forms' plain-data rule excludes; `:id N` is a key); ids on blocks and
+  values too (blocks are addressed by their operation's id and an index, values by their names, as go-whim ids lists and the atoms
+  edges start from); ids unique beyond a unit (left to D3's CRS21; units name each other by symbol).
+- **One canonical text, no layer**: the crop forms stay the source of truth and only transpiled or rewritten code prints from the
+  core (CRS13 (b)), so keeping a writer's spacing is the crops' business. Maps and sets print in their members' printed order.
+- **Types, numerics, memory** as D1 ruled: representation types in signatures, a crop's source type an attribute in its dialect
+  (CRS8 (b)); one defined result or a trap, licences such as `nsw` attributes the checked mode traps on (CRS9 (b)); two worlds,
+  the world a value lives in its type's, crossing an operation of the boundary (CRS3 (b)).
+- **Definitions and the two families** (§7): an operation's definition as data, `:family` `:value` or `:place`, a place
+  operation's effects `[KIND RESOURCE ON]` or `:unknown`, `:recursive`, `:speculatable`; ordering rules for place operations
+  under the crop's memory model (the axis `:concurrency`); no definition means place with unknown effects (MLIR's rule). MLIR's
+  dialects' definitions derived from mlir/ods.edn by the traits and decorators MLIR's `MemoryEffectOpInterface` reads.
+
+**Built**: `arbace.kernel` (arbace/kernel.ae: reader, printer, checks of shape, data and identity, samples and controls),
+`arbace.kernel.mlir` (arbace/kernel/mlir.ae: MLIR's forms as units and back, the corpus run, the definitions, the census, the
+record), `bin/core-kernel` (`make core-kernel`), test/core/kernel/ (three samples, 21 controls, the record mlir-results.edn); the
+full tier's step `core-kernel` (`:mem-gib 2.5`); the kernel's paths out of every key like a crop's until a stage embeds them
+(bin/lib/version.bash, arbace/j2g/embed.ae, test/gate/audit.ae; test/gate/gate-key-crops-test.bash passes); the caches row
+`.tmp/core-kernel`; test/gate's costs, chain-needs, crops and caches coverage tests pass; `make check-makefile` passes.
+
+**Results**: the samples read and print back byte for byte, the 21 controls are rejected each with its message. MLIR's read
+corpora (the core tier, the core conversions' inputs, the samples: 10,138 sections): 9,573 pass as units (91,389 operations), 565
+are not read by MLIR's reader (all read errors, the invalid cases), 0 fail, and all of the read level's 9,569 passes pass; the 12
+controls of that level (an operation renamed, `:next-id` lowered, a space added, the layer dropped, on three sections) are rejected
+by their judges.
+
+**A finding, fixed in the MLIR crop**: the first run failed 8 sections (Linalg's and Tensor's) at the last judge, their forms equal
+to the reader's and their text not. MLIR's reader marks the operations it builds (a short form's payload) in the forms' metadata,
+and `linalg.map`'s and `linalg.reduce`'s printers chose the short form by it; no text keeps metadata, the crop's own `.ae` text
+included (its round trip compares forms by equality, which ignores metadata, and prints from the reader's forms). The printers now
+ask the printer's flags (`arbace.repr.mlir.asm/written-as`, mode `:full`'s `c`, `i`, `g`), which equal the metadata whenever the
+forms come from the reader, so the crop's records cannot move (rule 1). Checked: `bin/repr-mlir roundtrip` holds its record (6 min
+13 s, peak 2.5 GiB); print-check binds `*mlir-opt*` and never reaches the test. doc/mlir/SPEC.md §6 states the rule: metadata is no
+part of the forms. Alternatives: printing metadata into the units (`^{...}`: not plain data, and not what equality sees); judging by
+equality alone (it was equality that hid the bug).
+
+**The two families on MLIR** (§9's table): of mlir/ods.edn's 3,460 operations, 1,501 are value operations and 1,959 place; of the
+corpus's 91,389 operations, 56.6% are value operations, 5.9% place operations with declared effects, 10.5% with effects computed in
+C++ (LLVM's load and store, vector transfers, Linalg, the transform dialect: their `getEffects` to port), 17.6% definitions
+(`func.func`, `llvm.func`, `builtin.module`: unknown only by MLIR's rule, counted apart), 7.3% undeclared (calls, NVVM's and
+OpenMP's intrinsics), 2.0% unregistered. No operation needed a third family.
+
+**Bounds** (rule 4): the MLIR level 62 to 70 s for 10,138 sections, the step 98 s, peak 1.6 GiB; the crop's read level on the same
+host and day 6 min 13 s, peak 2.5 GiB (with its attributes' level and controls). GG5's record, the plan's baseline, is not yet
+taken; the kernel's own share of the 62 to 70 s was not measured apart.
+
+Not run: no gate (none asked). The step's proof is at the merged head, after the tag. **Next** by the plan: D2 (CRS23, CRS17,
+CRS18, CRS14 with CRS15) before CR2.

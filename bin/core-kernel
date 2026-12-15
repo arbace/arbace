@@ -1,0 +1,49 @@
+#!/bin/bash
+# The core's kernel (CR1: doc/core/SPEC.md; doc/core/PLAN.md §5; doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b), D1): a unit's text read
+# into forms and printed back canonically, its shape and its operations' identity checked (arbace.kernel), and MLIR's forms as
+# units and back (arbace.kernel.mlir), on the tools' host, evaluated from the checkout. The full tier's step core-kernel.
+#
+# Usage: bin/core-kernel                  check, then mlir
+#        bin/core-kernel check            the samples test/core/kernel/*.core read and printed back byte for byte, and the
+#                                         negative controls test/core/kernel/controls.edn
+#        bin/core-kernel mlir [--record]  every section of the MLIR crop's read corpora (its core tier, its core conversions'
+#                                         inputs, its samples) MLIR's reader reads, as a unit and back to MLIR's text byte for
+#                                         byte; MLIR's definitions (mlir/ods.edn) by the two families, and the corpus's
+#                                         operations counted by family; the counts against test/core/kernel/mlir-results.edn
+#                                         (--record writes it). Needs MLIR's sources (bin/repr-mlir corpus src)
+#        bin/core-kernel read FILE... | print FILE
+#                                         a unit's problems, or its canonical text
+# Environment: ARBACE_HOST_EXE, the tools' host (bin/lib/host.bash; default stage 0); REPR_MLIR_SRC as bin/repr-mlir's.
+# Exit status: 0 when every sample holds, every control is rejected, every section passes and the counts are the record's.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)   # the main checkout, as bin/repr-mlir finds it
+case $root in */.tmp/gate-clean/*) main=${root%%/.tmp/gate-clean/*} ;; esac
+mlir_test=${REPR_MLIR_SRC:-$main/.tmp/mlir/src}/llvm-project-23.1.5.src/mlir/test
+work=$root/.tmp/core-kernel
+
+run_mlir() {
+  [ -d "$mlir_test" ] || { echo "core-kernel: $mlir_test missing (bin/repr-mlir corpus src)" >&2; return 1; }
+  mkdir -p "$work"
+  local c
+  for c in tier conversion; do
+    awk -F'\t' -v t="$mlir_test" 'NR > 1 { printf "%s#%s\t%s/%s\t%s\t%s\t%s\n", $1, $2, t, $1, $4, $5, ($8 > 0 ? "y" : "n") }' \
+      "$root/test/mlir/corpus-$c.tsv" > "$work/core-$c.tsv" || return 1
+  done
+  echo read-samples.mlir > "$work/samples.files"
+  arbace_tool -m arbace.repr.mlir sections "$work/samples.files" "$root/test/mlir" "$work/samples.raw" || return 1
+  awk -F'\t' '{ printf "samples/%s\t%s\t%s\t%s\tn\n", $1, $2, $3, $4 }' "$work/samples.raw" > "$work/samples.tsv"
+  arbace_tool -m arbace.kernel.mlir mlir "$root" "$work/mlir.tsv" "$@" "$work/core-tier.tsv" "$work/core-conversion.tsv" "$work/samples.tsv"
+}
+
+case ${1:-} in
+  check) arbace_tool -m arbace.kernel check "$root" ;;
+  mlir) shift; run_mlir "$@" ;;
+  read|print) arbace_tool -m arbace.kernel "$@" ;;
+  -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1; exit $rc ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, read, print)" >&2; exit 2 ;;
+esac
