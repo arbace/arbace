@@ -1,0 +1,343 @@
+;; CR0.4: LLVM IR's inventory. Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; The crop is LLVM IR held as forms (doc/llvm/SPEC.md): the reader and printer (arbace/repr/llvm/read.ae, print.ae), mode :full
+;; (full.ae, spelling only), the verifier (verify.ae). The lowering to C's node program (arbace/cpp/lower.ae, doc/llvm/LOWER.md) has
+;; no level of its own: C's inventory holds the node program. Nine levels, cut by what a consumer takes:
+;;
+;; - instructions: the words that begin an instruction, the reader's own table (read.ae's opcodes: 71 words, among them the
+;;   words a body can hold that are no instruction: tail/musttail/notail, to, uselistorder), and the debug records (dbg_KIND).
+;;   print.ae's inst-str is a cond over sets, which no universe shape reads, and the lowering's case (cpp/lower.ae's inst-stmts*)
+;;   lacks ptrtoaddr, the debug records and the words above: the reader's table is the one that holds them all.
+;; - constants: the constant expressions and literals of a value (print.ae's value-str is a cond too: its cast-ops and bin-ops
+;;   tables, and an explicit list of the rest, read from SPEC §4 and parse-value's cases).
+;; - types: print.ae's type-str case, read.ae's prim-types, and the two families no table lists (iN, named types).
+;; - items: print.ae's top-str case (the module's top-level forms), and the block a define holds.
+;; - attributes: the attribute words the reader takes on a function, a parameter or a return value (read.ae's tables).
+;; - properties: the words that qualify other heads: linkage and the global's prefix words, the instructions' flag words
+;;   (nsw, nuw, inbounds, fast-math), the atomic orderings, the comparison predicates, the atomicrmw operations.
+;; - intrinsics: the pin's whole table (intr_table.ae, generated from Intrinsics*.td): a line a name, about 16,400 of them, the line as
+;;   the head, classified by family patterns over the name (the target-specific ones by their target, the generic ones, 534, by
+;;   family). The table is one string in a def, so the :lines shape reads the file, and its header lines are entries of their own.
+;; - debug info: di_table.ae (LLParser's specialized nodes' fields and the DWARF names): no semantics, one pattern.
+;;
+;; Explicit :list universes (the weakest kind): the debug records, the constants' literals, the two type families, the block, the
+;; properties no table holds. Each says why. The intrinsics' table is checked complete by the file's own generator.
+
+{:crop :llvm
+ :levels
+ [{:level :instructions
+   :doc "the words that begin an instruction in a block (read.ae's opcodes), and the debug records"
+   :universe [{:def "arbace/repr/llvm/read.ae" :name opcodes}
+              {:list ["dbg_value" "dbg_declare" "dbg_assign" "dbg_label" "dbg_declare_value"]
+               :reason "read.ae's parse-dbg-record accepts them in an inline set literal; no table names them"}]
+   :entries
+   [[#"add|sub|mul|shl|lshr|ashr|and|or|xor" :core [num/int]
+     {:numerics #{:wrap :assume-no-overflow} :undefined :gcc-O0}
+     "the flags nuw and nsw make an overflow poison (:assume-no-overflow, an attribute of the operation); shifts past the width, and exact or disjoint violated, are poison"]
+    [#"udiv|sdiv|urem|srem" :core [num/int] {:numerics #{:wrap :assume-no-overflow} :undefined :gcc-O0}
+     "division by zero and sdiv's INT_MIN / -1 are immediate undefined behaviour (not poison); exact an attribute"]
+    [#"fadd|fsub|fmul|fdiv|frem|fneg" :core [num/float] {:numerics :ieee :undefined :gcc-O0}
+     "fast-math flags (nnan, ninf, nsz, arcp, contract, afn, reassoc) license the optimizer and make a violation poison; without them IEEE"]
+    [#"icmp|fcmp" :core [num/cmp] {:numerics :ieee}
+     "the predicate is a bare word (the properties level); icmp also compares pointers, samesign an attribute"]
+    [#"trunc|zext|sext|fptrunc|fpext|fptoui|fptosi|uitofp|sitofp|bitcast" :core [num/conv]
+     {:numerics #{:wrap :ieee} :undefined :gcc-O0}
+     "fptoui and fptosi of an out-of-range value are poison; nneg on zext and uitofp an attribute; bitcast is a reinterpretation of equal width (also a vector to a scalar)"]
+    ["ptrtoint" :core [flat/ptr-int] {:memory :flat}]
+    ["ptrtoaddr" :core [flat/ptr-int] {:memory :flat}
+     "the address only, without the provenance: the pointer's index-width integer (LLVM 23); the lowering refuses it (its cast list lacks it)"]
+    ["inttoptr" :core [flat/int-ptr] {:memory :flat} "a pointer of no provenance but the integer's (the checked mode's provenance attribute)"]
+    ["addrspacecast" :core [num/conv] {:memory :flat}
+     "a pointer between address spaces: a conversion that may change the representation; the core has no address-space-aware pointer type beyond flat/memory's declaration"]
+    ["alloca" :core [flat/stack-alloc] {:memory :stack} "a count and alignment attribute; freed at the function's return, not at the scope's end"]
+    ["load" :core [flat/load] {:state :place-read :memory :flat}
+     "volatile, align and !nontemporal attributes; `load atomic` with an ordering and a syncscope is an atomic load (conc/atomic)"]
+    ["store" :core [flat/store] {:state :place-write :memory :flat} "the same attributes; `store atomic` is an atomic store (conc/atomic)"]
+    ["getelementptr" :core [flat/offset] {:memory #{:flat :layout} :numerics :assume-no-overflow}
+     "an address from a base, a source element type and indices, by the data layout; inbounds and nusw make an out-of-bounds result poison; also a vector of pointers"]
+    ["phi" :core [cf/br] {:control :unstructured}
+     "the join of SSA values by incoming edge: the core has no phi, its blocks take arguments (MLIR's) and cf/br passes them; the lowering makes parallel copies on each edge"]
+    ["select" :core [core/select] {:state :value} "a poison condition makes the result poison; also lane-wise on a vector condition"]
+    ["call" :core [core/call core/call-indirect] {:dispatch #{:direct :indirect} :control :tail-calls}
+     "a direct call of a global, an indirect one of a pointer, inline asm (a callee asm, mach/inline-asm); operand bundles, attributes and the calling convention attributes; `tail` is a hint and musttail a guarantee (core/tail-call)"]
+    ["invoke" :core [core/call dc/unwind-check] {:control :flat-unwinding :dispatch #{:direct :indirect}}
+     "a call with a normal and an unwind destination: the pending-flag check after it, the unwind edge to a landingpad or a funclet pad"]
+    ["landingpad" :core [dc/unwind-check] {:control :flat-unwinding}
+     "the first instruction of an unwind destination: the exception pointer and selector as a struct, the clauses (catch, filter, cleanup) as attributes; the personality function decides"]
+    ["resume" :core [dc/unwind-check] {:control :flat-unwinding} "continue unwinding with the landingpad's value: dc/throw's rethrow"]
+    ["callbr" :core [mach/inline-asm cf/br] {:control :unstructured}
+     "asm goto: an inline asm that may branch to its indirect labels (a block address each): a call with several successors; the lowering refuses it"]
+    ["catchswitch" :core [dc/try] {:control :flat-unwinding} "Windows funclet EH: the dispatch over catchpads, unwinding to its parent; the lowering refuses all five funclet instructions"]
+    ["catchpad" :core [dc/try] {:control :flat-unwinding} "a handler's entry, its arguments the exception's description"]
+    ["cleanuppad" :core [dc/finally] {:control #{:flat-unwinding :defer}} "a cleanup funclet: code run on the unwind path"]
+    ["catchret" :core [cf/br] {:control :unstructured} "leave a catch funclet to a normal block"]
+    ["cleanupret" :core [dc/unwind-check] {:control :flat-unwinding} "leave a cleanup funclet, continuing unwinding to the caller or another pad"]
+    ["extractvalue" :core [core/tuple] {:state :value} "an element of an aggregate value by constant indices"]
+    ["insertvalue" :core [core/tuple] {:state :value} "a new aggregate with one element replaced"]
+    ["extractelement" :core [num/vector] {:numerics :vector :undefined :gcc-O0} "an out-of-range index is poison"]
+    ["insertelement" :core [num/vector] {:numerics :vector :undefined :gcc-O0} "an out-of-range index is poison"]
+    ["shufflevector" :core [num/vector] {:numerics :vector} "lanes picked by a constant mask; an undef or poison mask lane gives a poison lane"]
+    ["freeze" :core [core/freeze] {:undefined :gcc-O0}
+     "stops poison and undef from spreading: one arbitrary but fixed value; the lowering takes it as the operand itself"]
+    ["va_arg" :core [core/varargs] {:memory :flat} "the next variadic argument, read through the va_list the ABI defines; the front ends of the ABIs lower it, LLVM's own va_arg is the target-independent one"]
+    ["fence" :core [conc/fence] {:concurrency :c11} "an ordering (acquire, release, acq_rel, seq_cst) and a syncscope (singlethread: a signal fence)"]
+    ["atomicrmw" :core [conc/atomic] {:concurrency :c11 :state :place-rmw}
+     "an operation word (the properties level), an ordering and a syncscope; volatile, align; on floats and vectors too (elementwise)"]
+    ["cmpxchg" :core [conc/atomic] {:concurrency :c11 :state :place-rmw}
+     "the value and a success flag as a struct, two orderings (the failure's no stronger than the success's before LLVM 23's relaxation), weak an attribute"]
+    ["ret" :core [core/return] {} "also `ret void`"]
+    ["br" :core [cf/br cf/cond-br] {:control :unstructured} "one successor, or an i1 condition choosing between two (a poison condition is undefined behaviour); metadata !llvm.loop is syntax"]
+    ["switch" :core [cf/switch] {:control :unstructured} "a multiway branch on an integer with a default"]
+    ["indirectbr" :core [cf/indirect-br] {:control :unstructured} "a branch to a blockaddress constant, the possible targets listed"]
+    ["unreachable" :core [core/trap] {:control :trap :undefined :gcc-O0} "reaching it is undefined behaviour (the optimizer may assume it never happens); the lowering emits a trap"]
+    ["tail" :core [core/hint] {:control :tail-calls} "a call marker: the callee does not access the caller's allocas; a hint, no meaning to the evaluator"]
+    ["notail" :core [core/hint] {:control :tail-calls} "the call must not be a tail call"]
+    ["musttail" :core [core/tail-call] {:control :tail-calls} "the call must be a tail call (a guarantee): the callee takes the caller's frame"]
+    ["to" :syntax "a keyword after a call's attributes (invoke ... to label), in the table because the reader stops attribute parsing at it"]
+    ["uselistorder" :syntax "the order of a value's uses in the bitcode: layout, kept for the text's round trip, no semantics"]
+    [#"dbg_.*" :syntax "a debug record: variable and location metadata before the instruction it is attached to; the lowering drops them"]]}
+
+  {:level :constants
+   :doc "a value's literals and constant expressions: print.ae's value-str (a cond), its cast and binary operator tables, SPEC §4"
+   :universe [{:def "arbace/repr/llvm/print.ae" :name cast-ops}
+              {:def "arbace/repr/llvm/print.ae" :name bin-ops}
+              {:list ["int-literal" "true" "false" "null" "undef" "poison" "zeroinitializer" "none" "int" "fp" "c-string" "struct"
+                      "packed" "array" "vector" "getelementptr" "extractelement" "insertelement" "shufflevector" "ptrauth"
+                      "blockaddress" "dso_local_equivalent" "no_cfi" "splat" "asm"]
+               :reason "value-str is a cond and parse-value a case over token kinds: no table of the constants; read from SPEC §4 and the two"}]
+   :entries
+   [["int-literal" :core [core/const] {:state :value} "a decimal integer of the context's type, any width, a BigInt beyond a long"]
+    [#"true|false" :core [core/const] {:state :value} "an i1 (or a vector of them)"]
+    ["int" :core [core/const] {:state :value} "an integer in hex (u0x..., s0x...), the spelling the forms keep"]
+    ["fp" :core [core/const] {:state :value :numerics :ieee} "a float by its text (decimal exact, or hex bits, the K, L, M, H and R forms of x86_fp80, fp128, ppc_fp128, half, bfloat)"]
+    ["null" :core [core/const] {:state :value} "the null pointer (or a null token or metadata): address 0 of its address space"]
+    [#"undef|poison" :core [core/undef] {:undefined :gcc-O0}
+     "undef: an unspecified bit pattern, each use may differ; poison: a deferred undefined behaviour that taints what depends on it. The core has one candidate for both, given one defined value; LLVM's two-level distinction (and freeze) matters for what an optimizer may do, not for an evaluator that picks one value"]
+    ["zeroinitializer" :core [core/const] {:state :value} "all bits zero, of any first-class type"]
+    ["none" :core [core/const] {:state :value} "the empty token constant"]
+    ["c-string" :core [core/const] {:state :value :strings :bytes} "an array of i8 by its text, c\"...\""]
+    [#"struct|packed|array|vector" :core [core/const core/tuple] {:state :value} "an aggregate constant, its elements typed constants"]
+    ["getelementptr" :core [flat/offset] {:memory :flat :numerics :assume-no-overflow} "a constant address (inbounds, nusw, inrange attributes)"]
+    [#"trunc|zext|sext|fptrunc|fpext|fptoui|fptosi|uitofp|sitofp|bitcast|addrspacecast" :core [num/conv] {:state :value}
+     "a constant cast; LLVM 23 keeps only the casts of pointers and integers among its constant expressions, the reader refuses the others"]
+    ["ptrtoint" :core [flat/ptr-int] {:memory :flat}]
+    ["ptrtoaddr" :core [flat/ptr-int] {:memory :flat}]
+    ["inttoptr" :core [flat/int-ptr] {:memory :flat}]
+    [#"add|sub|mul|udiv|sdiv|urem|srem|shl|lshr|ashr|and|or|xor" :core [num/int] {:numerics #{:wrap :assume-no-overflow}}
+     "a constant binary operator: LLVM 23 keeps only add, sub, mul, shl, xor of them (the reader refuses the rest, `no longer supported`)"]
+    [#"fadd|fsub|fmul|fdiv|frem" :core [num/float] {:numerics :ieee} "refused by the reader in LLVM 23 (no longer a constant expression); the printer still takes them"]
+    [#"extractelement|insertelement|shufflevector" :core [num/vector] {:numerics :vector} "a constant lane operation"]
+    ["ptrauth" :core [mach/target-op] {:typing :layout-bearing} "a signed pointer constant (arm64e's pointer authentication): a key, a discriminator"]
+    ["blockaddress" :core [flat/global] {:memory :flat} "the address of a block of a function, the target of an indirectbr"]
+    [#"dso_local_equivalent|no_cfi" :core [flat/global] {:memory :flat :linking :symbols}
+     "a function's address by another route: dso_local_equivalent the local PLT-free one, no_cfi the one that bypasses control-flow-integrity's jump table"]
+    ["splat" :core [num/vector] {:numerics :vector} "a vector of one element repeated (a scalable vector's only constant but zeroinitializer)"]
+    ["asm" :core [mach/inline-asm] {:typing :untyped} "an inline assembly value, the callee of a call; flags sideeffect, alignstack, inteldialect, unwind"]]}
+
+  {:level :types
+   :doc "types: print.ae's type-str, read.ae's prim-types, and the two families no table lists"
+   :universe [{:case "arbace/repr/llvm/print.ae" :fn type-str :on [(first t)]}
+              {:def "arbace/repr/llvm/read.ae" :name prim-types}
+              {:list ["iN" "%NAME"]
+               :reason "an integer type of any width is the regexp i[0-9]+ in read.ae's type-start?, a named type a local name: no table lists them"}]
+   :entries
+   [["void" :syntax "no value: a function with no result; the core's empty result"]
+    [#"half|bfloat|float|double|x86_fp80|fp128|ppc_fp128" :core [type/float] {:typing :layout-bearing :numerics :ieee}
+     "x86_fp80 is x87's extended (64-bit significand, 80 bits stored in 16), ppc_fp128 the double-double pair, bfloat the 16-bit brain float"]
+    ["iN" :core [type/int] {:typing :layout-bearing :numerics :wrap} "an integer of any width 1 to 2^23 bits, signless: signedness is in the operations"]
+    ["ptr" :core [type/ptr] {:memory :flat :typing :layout-bearing} "an opaque pointer of an address space (ptr addrspace(N), or a data layout's named space)"]
+    ["*" :core [type/ptr] {:memory :flat :typing :layout-bearing} "a typed pointer, read and printed as written (LLParser upgrades it to ptr); the lowering does not take it"]
+    [#"array" :core [type/array] {:typing :layout-bearing} "[N x T]"]
+    [#"vector|vscale" :core [type/vector] {:numerics :vector :typing :layout-bearing} "<N x T>; vscale: <vscale x N x T>, a length a multiple of the hardware's, known at run time (the core's vector has fixed lanes; scalable ones are a gap)"]
+    [#"struct|packed" :core [type/struct] {:memory :layout :typing :layout-bearing} "an aggregate with the data layout's field offsets, or none between fields (packed)"]
+    ["%NAME" :core [type/struct type/opaque] {:typing :layout-bearing} "a named type (llvm/type NAME T), an identified struct that may be recursive or opaque"]
+    ["fn" :core [type/fn] {:typing :layout-bearing} "a return type, parameter types and a variadic marker (&)"]
+    ["label" :syntax "the type of a basic block as an operand of a branch: the core's block reference"]
+    ["metadata" :syntax "the type of a metadata operand: no run-time value"]
+    ["token" :core [type/opaque] {:typing :layout-bearing} "a value with no representation, only passed between intrinsics (coroutine, convergence, statepoint tokens)"]
+    ["x86_amx" :core [type/vector] {:numerics :vector :typing :layout-bearing} "an AMX tile: a 2-D register of a target; the core has no such type, so a vector of unspecified shape"]
+    ["target" :core [type/opaque] {:typing :layout-bearing} "target(\"name\", types, ints): an extension type of a target (SPIR-V, AArch64's svcount, RISC-V's tuples), its layout the target's"]]}
+
+  {:level :items
+   :doc "the module's top-level forms (print.ae's top-str), and the block a definition holds"
+   :universe [{:case "arbace/repr/llvm/print.ae" :fn top-str :on [(first x)]}
+              {:list ["block"]
+               :reason "a define's :body is a vector of (block LABEL inst...); print.ae prints it through define-items, not in top-str"}]
+   :entries
+   [["llvm/source-filename" :syntax "the module's source name: metadata of the unit"]
+    ["llvm/datalayout" :core [flat/memory type/struct] {:memory #{:flat :layout} :typing :layout-bearing}
+     "the layout string: endianness, pointer sizes and address spaces, integer and float alignments, the native widths, the stack alignment, mangling; it defines every type's size and a GEP's offsets, so a core holds it as a declaration of the flat world"]
+    ["llvm/triple" :core [unit/module] {:linking :symbols} "the target's triple: a unit's attribute that selects the target-specific intrinsics, the ABI and the calling conventions"]
+    ["llvm/type" :core [type/struct type/opaque] {:typing :layout-bearing} "a named type: an identified struct (recursive or opaque) or another type"]
+    ["llvm/comdat" :core [unit/symbol] {:linking :symbols} "a COMDAT group: the linker keeps one of several definitions (any, exactmatch, largest, nodeduplicate, samesize)"]
+    ["llvm/global" :core [unit/symbol flat/global core/const unit/section] {:linking :symbols :memory :flat}
+     "a global variable: a named object of flat memory with an initializer, linkage, visibility, section, alignment, thread-local and address-space properties, constant or not; llvm.global_ctors and global_dtors are globals the unit's startup reads (unit/init)"]
+    [#"llvm/alias|llvm/ifunc" :core [unit/symbol] {:linking :symbols}
+     "an alias is another name of a definition; an ifunc a function chosen at load time by its resolver (a call run when the unit is linked: unit/init)"]
+    ["llvm/declare" :core [unit/import core/func] {:linking :symbols} "a function defined elsewhere: a signature with attributes, an import by symbol"]
+    ["llvm/define" :core [core/func unit/symbol] {:linking :symbols :dispatch :direct}
+     "a function: a signature, linkage, calling convention, a personality (for unwinding), attributes, a section, a gc name, its blocks"]
+    ["llvm/attributes" :syntax "an attribute group #N = { ... }: a table of attribute words (the attributes level) by number; the groups' sharing is the printer's"]
+    [#"llvm/meta|llvm/named-meta" :syntax "metadata nodes and named metadata (!llvm.module.flags, !llvm.ident, debug info, TBAA, loop hints, profile): no semantics of their own; the optimizer reads them, the evaluator does not"]
+    ["llvm/module-asm" :core [mach/inline-asm] {:typing :untyped} "module-level inline assembly: text the assembler takes (symbols it defines the module may use)"]
+    ["llvm/uselistorder" :syntax "the order of a value's uses: layout for the bitcode's round trip"]
+    ["llvm/summary" :syntax "a module summary entry (ThinLTO's index): data, read and printed, never lowered"]
+    ["block" :syntax "a basic block: a label and its instructions, the thing cf/* branch between; the core's blocks take arguments where LLVM has phi"]]}
+
+  {:level :attributes
+   :doc "the attribute words on functions, parameters and return values (read.ae's tables, the union)"
+   :universe [{:def "arbace/repr/llvm/read.ae" :name fn-attr-words}
+              {:def "arbace/repr/llvm/read.ae" :name param-attrs}]
+   :entries
+   [[#"noundef|nonnull|dereferenceable|dereferenceable_or_null|nofpclass|range|align|alignstack|allocalign|allocptr|captures|nocapture|noalias|nofree|writable|initializes|dead_on_unwind|dead_on_return|immarg|elementtype|nest|noinit"
+     :core [core/hint] {:undefined :gcc-O0 :memory :flat}
+     "an assertion about the argument or result: a violation is poison or undefined behaviour, so the optimizer may use it and the evaluator need not; the checked mode may check it (core/hint). noalias and captures are aliasing promises, immarg a requirement the verifier checks"]
+    [#"zeroext|signext|noext|inreg|byval|byref|sret|preallocated|inalloca|returned|swiftself|swiftasync|swifterror"
+     :core [core/call] {:dispatch :direct :typing :layout-bearing}
+     "the call's ABI: how an argument or result is passed (extended, in a register, by a copy on the stack: byval, inalloca, an indirect return: sret). The core's call carries it as attributes; byval's copy is flat/copy at the call"]
+    [#"nounwind|noreturn|willreturn|nosync|norecurse|mustprogress|noduplicate|nomerge|convergent|nocallback|speculatable|nodivergencesource|noipa|hot|cold|inlinehint|noinline|alwaysinline|flatten|minsize|optsize|optnone|optdebug|optforfuzzing|nonlazybind|readnone|readonly|writeonly|memory|argmemonly|inaccessiblememonly|inaccessiblemem_or_argmemonly|null_pointer_is_valid|vscale_range|allocsize|allockind|nocreateundeforpoison|skipprofile|noprofile"
+     :core [core/hint] {:undefined :gcc-O0}
+     "a promise about the function's effects (nounwind: it never unwinds; readnone, memory(...): which memory it touches) or an optimization request; a violated promise is undefined behaviour, so the evaluator need not use it"]
+    ["strictfp" :core [num/fp-env] {:numerics :ieee-strict} "the function uses the floating point environment: no speculation of operations across its changes"]
+    ["denormal_fpenv" :core [num/fp-env] {:numerics :ieee-strict} "the denormal mode of the environment per type"]
+    ["returns_twice" :core [dc/prompt] {:control :nonlocal-jump} "setjmp-like: the call may return a second time through a longjmp; the evaluator must not assume it returns once"]
+    ["naked" :core [mach/inline-asm] {:typing :untyped} "no prologue or epilogue: the body is asm"]
+    [#"builtin|nobuiltin" :front "whether a call to a library name may be taken as the builtin it names (memcpy): the front's recognition, resolved before the core"]
+    [#"presplitcoroutine|coro_elide_safe|coro_only_destroy_when_complete" :front {:control :generators}
+     "coroutine markers read by CoroSplit, a pass that resolves the coroutine before the core (the lowering sees none: clang -O0 runs it)"]
+    [#"sanitize_.*|nosanitize_.*|disable_sanitizer_instrumentation|safestack|shadowcallstack|speculative_load_hardening|ssp|sspreq|sspstrong|uwtable|noredzone|noimplicitfloat|nocf_check|fn_ret_thunk_extern|jumptable|hybrid_patchable|marked_for_windows_hot_patching|allow_direct_access_in_hot_patch_function|nooutline"
+     :syntax "a build configuration of the function: sanitizer or hardening instrumentation, unwind tables, the red zone, a thunk, hot patching: for the code generator, no semantics for the evaluator"]]}
+
+  {:level :properties
+   :doc "the words that qualify other heads: linkage, instruction flags, atomic orderings, predicates, atomicrmw operations"
+   :universe [{:def "arbace/repr/llvm/read.ae" :name linkages}
+              {:def "arbace/repr/llvm/read.ae" :name flag-words}
+              {:def "arbace/repr/llvm/read.ae" :name orderings}
+              {:list ["dso_local" "dso_preemptable" "default" "hidden" "protected" "dllimport" "dllexport" "thread_local"
+                      "unnamed_addr" "local_unnamed_addr" "externally_initialized"
+                      "eq" "ne" "ugt" "uge" "ult" "ule" "sgt" "sge" "slt" "sle"
+                      "false" "oeq" "ogt" "oge" "olt" "ole" "one" "ord" "uno" "ueq" "une" "true"
+                      "xchg" "add" "sub" "and" "nand" "or" "xor" "max" "min" "umax" "umin" "fadd" "fsub" "fmax" "fmin" "fmaximum" "fminimum"
+                      "uinc_wrap" "udec_wrap" "usub_cond" "usub_sat"]
+               :reason "the reader takes the preemption, visibility, DLL, thread-local and unnamed_addr words from inline sets in parse-global-prefix, the predicates and the atomicrmw operations as bare words: no table lists them (the predicates from the verifier's sets, verify.ae)"}]
+   :entries
+   [[#"private|internal|available_externally|linkonce|weak|common|appending|extern_weak|linkonce_odr|weak_odr|external" :core [unit/symbol]
+     {:linking :symbols} "a symbol's linkage: its visibility to other units, whether another definition may replace it (weak, linkonce), ODR-equivalence (_odr), whether it may be dropped if unused"]
+    [#"dso_local|dso_preemptable|default|hidden|protected|dllimport|dllexport|unnamed_addr|local_unnamed_addr" :core [unit/symbol]
+     {:linking :symbols} "a symbol's preemption, visibility, DLL storage and whether its address is significant"]
+    ["thread_local" :core [conc/thread-local] {:concurrency :c11 :memory :flat} "a global each thread has its own copy of; a TLS model in parentheses"]
+    ["externally_initialized" :core [core/hint] {:memory :flat} "the global may be initialized by something other than the module before it runs: the optimizer must not assume its initializer"]
+    [#"nuw|nsw" :core [num/int] {:numerics :assume-no-overflow :undefined :gcc-O0} "no unsigned / signed wrap: an overflow is poison (the attribute that turns wrap into assume-no-overflow)"]
+    [#"exact|disjoint|nneg|samesign" :core [num/int] {:numerics :assume-no-overflow :undefined :gcc-O0}
+     "a promise about the operands (exact: no remainder or bits lost; disjoint: no common bits; nneg: non-negative; samesign: both operands the same sign): violated, the result is poison"]
+    [#"inbounds|nusw" :core [flat/offset] {:memory :flat :numerics :assume-no-overflow :undefined :gcc-O0}
+     "a getelementptr's result stays in the object (inbounds), or its offset does not wrap as unsigned/signed (nusw): violated, poison"]
+    [#"fast|nnan|ninf|nsz|arcp|contract|afn|reassoc" :core [num/float] {:numerics :ieee :undefined :gcc-O0}
+     "fast-math flags: no NaNs, no infinities, no signed zeros, reciprocal, contraction (fused multiply-add), approximate functions, reassociation; a violated one makes the result poison, and the optimizer may change the result"]
+    [#"unordered|monotonic|acquire|release|acq_rel|seq_cst" :core [conc/atomic] {:concurrency :c11}
+     "an atomic ordering; unordered is LLVM's own (a Java-like one no C11 order matches), monotonic is C11's relaxed"]
+    [#"eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle|false|oeq|ogt|oge|olt|ole|one|ord|uno|ueq|une|true" :core [num/cmp] {:numerics :ieee}
+     "a comparison predicate: integer (eq, ne, signed and unsigned orders) or float (ordered o* and unordered u* orders, ord, uno)"]
+    [#"xchg|add|sub|and|nand|or|xor|max|min|umax|umin|fadd|fsub|fmax|fmin|fmaximum|fminimum|uinc_wrap|udec_wrap|usub_cond|usub_sat" :core [conc/atomic]
+     {:concurrency :c11 :state :place-rmw} "an atomicrmw operation: the read-modify-write's function; the lowering has fetch-and-op builtins for some and a compare-and-exchange loop for the rest"]]}
+
+  {:level :intrinsics
+   :doc "the pin's intrinsics (intr_table.ae, a line a name: llvm.NAME OVERLOADED TYPESIG IMMARGS RANGES PROPS), classified by family"
+   :universe [{:lines "arbace/repr/llvm/intr_table.ae"}]
+   :entries
+   [[#";;.*|\(ns .*|\(def lines" :syntax "the file's header: comments, the namespace, the def"]
+    ;; ---- the targets'
+    [#"\"?llvm\.x86\..*" :core [mach/target-op] {:typing :layout-bearing :numerics :vector}
+     "an x86 instruction by name (SSE, AVX, AVX-512, AMX, BMI, crypto, system instructions): the semantics are the ISA's, the x86i crop's; most are lane-wise vector operations (num/vector). The lowering takes x86.sse2.pause only"]
+    [#"\"?llvm\.(aarch64|arm|arm64ec)\..*" :core [mach/target-op] {:typing :layout-bearing :numerics :vector}
+     "an AArch64 or ARM instruction by name (NEON, SVE, SME, crypto, CRC, memory tagging, system registers): the ISA's semantics, the a64i crop's"]
+    [#"\"?llvm\.riscv\..*" :core [mach/target-op] {:typing :layout-bearing :numerics :vector}
+     "a RISC-V instruction by name (V extension, crypto, bit manipulation, Zicbo...): the ISA's semantics, the rv64i crop's"]
+    [#"\"?llvm\.(ppc|mips|s390|loongarch|hexagon|ve|xcore|avr|bpf)\..*" :core [mach/target-op] {:typing :layout-bearing}
+     "an instruction of another CPU ISA by name: no crop of Arbace holds these ISAs; the ISA's semantics"]
+    [#"\"?llvm\.(nvvm|amdgcn|r600|spv|dx)\..*" :core [mach/target-op] {:typing :layout-bearing :control :threads}
+     "a GPU or shader target's operation (thread and block ids, barriers, wave and warp operations, texture and tensor instructions, resource handles): the device's semantics; no crop of Arbace"]
+    [#"\"?llvm\.wasm\..*" :core [mach/target-op] {:typing :layout-bearing}
+     "a WebAssembly instruction that has no LLVM operation: memory.size and grow, the atomic wait and notify, throw and rethrow, table operations, trunc.saturate: Wasm's crop holds their semantics"]
+    ;; ---- memory
+    [#"\"?llvm\.(memcpy|memmove|memset)(\.inline)? .*|\"?llvm\.experimental\.memset\.pattern .*" :core [flat/copy] {:memory :flat}
+     "bytes copied, moved or filled; the length an immediate on .inline; overlapping is undefined for memcpy; volatile is an immarg"]
+    [#"\"?llvm\.(memcpy|memmove|memset)\.element\.unordered\.atomic .*" :core [flat/copy conc/atomic] {:memory :flat :concurrency :c11}
+     "the same, in element-sized atomic (unordered) accesses"]
+    [#"\"?llvm\.masked\.(load|store|gather|scatter|expandload|compressstore) .*" :core [flat/load flat/store num/vector] {:memory :flat :numerics :vector}
+     "lane-masked memory access: a lane off does not touch memory (a gather and a scatter are a vector of addresses)"]
+    [#"\"?llvm\.masked\.(sdiv|srem|udiv|urem) .*" :core [num/int num/vector] {:numerics #{:vector :wrap}} "lane-masked division: a lane off does not divide, so no undefined behaviour there"]
+    [#"\"?llvm\.(experimental\.vp\.strided\.(load|store)|vp\.(load|store|gather|scatter)) .*" :core [flat/load flat/store num/vector] {:memory :flat :numerics :vector}
+     "vector-predicated memory access: a mask and an explicit vector length"]
+    [#"\"?llvm\.vp\.(?!(load|store|gather|scatter) ).*" :core [num/vector num/int num/float] {:numerics :vector}
+     "a vector-predicated operation (add, fadd, cmp, reduce, select, cast ...): the lane-wise operation under a mask and an explicit vector length; lanes off or past the length are poison or unchanged by the operation's rule"]
+    [#"\"?llvm\.(load\.relative|ptrmask) .*" :core [flat/load flat/offset flat/ptr-int num/int] {:memory :flat} "an address by a relative offset (a 32-bit offset from the global's own address), or a pointer's low bits masked"]
+    [#"\"?llvm\.(stacksave|stackrestore|get\.dynamic\.area\.offset|stackaddress|structured\.alloca) .*" :core [flat/stack-alloc] {:memory :stack}
+     "the stack pointer saved and restored (releases the dynamic allocas since), the dynamic area's offset; the structured form of alloca"]
+    [#"\"?llvm\.(structured\.gep|preserve\.(array|struct|union)\.access\.index|preserve\.static\.offset|protected\.field\.ptr) .*" :core [flat/offset] {:memory :flat}
+     "an address computed as getelementptr does, with a marker for the debug info or for BPF's CO-RE relocations"]
+    [#"\"?llvm\.(threadlocal\.address|thread\.pointer) .*" :core [conc/thread-local] {:concurrency :c11 :memory :flat}
+     "the address of a thread-local global for this thread, or the thread pointer register"]
+    [#"\"?llvm\.(objectsize|is\.constant) .*" :core [core/hint] {:state :value}
+     "a value the optimizer folds: the object's size (or -1 / 0 for unknown), whether the argument is a constant; the lowering gives the conservative constant"]
+    [#"\"?llvm\.dbg\.(assign|declare|label|value) .*" :syntax "the debug intrinsics, the older form of the debug records (dbg_value ...): variable and location metadata, no semantics; the lowering drops them"]
+    ;; ---- hints
+    [#"\"?llvm\.(assume|expect|expect\.with\.probability|prefetch|donothing|sideeffect|fake\.use|lifetime\.(start|end)|invariant\.(start|end)|launder\.invariant\.group|strip\.invariant\.group|annotation|var\.annotation|ptr\.annotation|codeview\.annotation|pcmarker|experimental\.noalias\.scope\.decl|ssa\.copy|arithmetic\.fence|experimental\.convergence\.(anchor|entry|loop)|alloc\.token\.id|allow\.(runtime\.check|ubsan\.check|sanitize\.(address|hwaddress|memory|thread))|type\.(test|checked\.load|checked\.load\.relative)|public\.type\.test|icall\.branch\.funnel|reloc\.none) .*"
+     :core [core/hint] {:state :value}
+     "a hint or an assumption with no meaning to the evaluator: assume (a violated one is undefined behaviour), expect (a branch weight, the value itself), lifetime markers, alias-scope and invariant markers, annotations, convergence tokens, sanitizer and CFI queries (true here), a barrier against reassociation. The checked mode may check assume"]
+    ;; ---- integer and float arithmetic
+    [#"\"?llvm\.(abs|smax|smin|umax|umin|scmp|ucmp) .*" :core [num/int num/cmp] {:numerics :wrap :undefined :gcc-O0}
+     "integer operations with a defined result (abs of INT_MIN is poison when its immarg says so); lane-wise on vectors"]
+    [#"\"?llvm\.(sadd|uadd|ssub|usub|sshl|ushl)\.sat .*|\"?llvm\.(sdiv|udiv|smul|umul)\.fix(\.sat)? .*" :core [num/int] {:numerics :wrap}
+     "saturating arithmetic (the result clamps at the type's bounds), or fixed-point multiply and divide at a scale: neither is a wrap nor an overflow flag, a gap in num/int's attribute (a saturating overflow behaviour)"]
+    [#"\"?llvm\.(sadd|uadd|ssub|usub|smul|umul)\.with\.overflow .*" :core [num/int core/tuple] {:numerics :overflow-flag :state :value}
+     "the wrapped result and an overflow flag as a struct: the overflow behaviour reported as a value"]
+    [#"\"?llvm\.(ctlz|cttz|ctpop|bitreverse|bswap|fshl|fshr|clmul|pdep|pext) .*|\"?llvm\.experimental\.cttz\.elts .*" :core [num/bits] {:numerics :wrap}
+     "bit counting and permutation: leading and trailing zeros (a poison-on-zero immarg), population count, bit reversal, byte swap, funnel shifts (rotation), carry-less multiply, parallel bit deposit and extract; cttz.elts counts a mask's lanes"]
+    [#"\"?llvm\.(fabs|sqrt|floor|ceil|trunc|round|roundeven|rint|nearbyint|copysign|fma|fmuladd|minnum|maxnum|minimum|maximum|minimumnum|maximumnum|ldexp|frexp|modf|canonicalize|is\.fpclass) .*" :core [num/math] {:numerics :ieee}
+     "the operations IEEE defines exactly (sqrt, fma, rounding to integral, min and max, copysign), with fmuladd's licence to fuse (the lowering does not); frexp and modf return a struct"]
+    [#"\"?llvm\.(exp|exp2|exp10|log|log2|log10|pow|powi|sin|cos|tan|sinh|cosh|tanh|asin|acos|atan|atan2|sincos|sincospi) .*" :library {:numerics :ieee}
+     "a libm function: the result is the library's (not exactly specified by IEEE); a call into the runtime's math library"]
+    [#"\"?llvm\.(lround|llround|lrint|llrint|fptosi\.sat|fptoui\.sat|fptrunc\.round|convert\.(to|from)\.arbitrary\.fp) .*" :core [num/conv] {:numerics #{:ieee :ieee-strict}}
+     "conversions: round to an integer, a saturating float to integer, a truncation under an explicit rounding mode, an arbitrary-format float (fp8, fp6, fp4) converted"]
+    [#"\"?llvm\.experimental\.constrained\..*" :core [num/float num/math num/conv num/cmp num/fp-env] {:numerics :ieee-strict}
+     "a floating point operation under the strict floating point environment: an explicit rounding mode and exception behaviour (ignore, maytrap, strict) as metadata operands, the exceptions observable"]
+    [#"\"?llvm\.(get|set|reset)\.(fpenv|fpmode|rounding) .*" :core [num/fp-env] {:numerics :ieee-strict :state :place-rmw}
+     "the floating point environment read, written or reset: the rounding mode and the exception flags as a value"]
+    ;; ---- vectors
+    [#"\"?llvm\.vector\..*|\"?llvm\.experimental\.vector\..*|\"?llvm\.experimental\.(get\.vector\.length|vp\.reverse|vp\.splice) .*|\"?llvm\.(stepvector|vscale|get\.active\.lane\.mask|loop\.dependence\..*) .*" :core [num/vector] {:numerics :vector}
+     "vector operations: reductions (the fp ones ordered or not), partial reductions, extract and insert of a subvector, interleave, reverse, splice, a step vector, compress, histogram, a lane mask; vscale the scalable vectors' multiplier (the core's vector has a fixed length: a gap)"]
+    [#"\"?llvm\.matrix\..*" :core [num/vector] {:numerics :vector} "matrix multiply, transpose and column-major load and store on a flat vector (the front's fixed-size matrix extension)"]
+    ;; ---- control
+    [#"\"?llvm\.(trap|debugtrap|ubsantrap|looptrap) .*" :core [core/trap] {:control :trap} "an explicit trap (debugtrap a debugger's breakpoint, ubsantrap carries a sanitizer's check kind)"]
+    [#"\"?llvm\.va_(start|end|copy) .*" :core [core/varargs] {:memory :flat} "the variadic arguments' va_list: start, end, copy (the lowering reads the x86-64 SysV layout)"]
+    [#"\"?llvm\.eh\.sjlj\.(setjmp|longjmp) .*" :core [dc/prompt dc/abort] {:control :nonlocal-jump} "the builtin setjmp and longjmp of SjLj exception handling: a prompt and an abort to it"]
+    [#"\"?llvm\.eh\.(typeid\.for|exceptionpointer|exceptioncode|dwarf\.cfa|unwind\.init|return\.i32|return\.i64|recoverfp|sjlj\.(callsite|functioncontext|lsda|setup\.dispatch)) .*|\"?llvm\.seh\..*|\"?llvm\.callbr\.landingpad .*"
+     :core [dc/unwind-check] {:control :flat-unwinding}
+     "the exception model's hooks: the type id a landingpad selects by, the exception object, the frame's context, a funclet's frame recovery, SEH scope markers; eh.return transfers control to a handler's address. The lowering numbers typeids, the runtime does the rest"]
+    [#"\"?llvm\.(returnaddress|frameaddress|addressofreturnaddress|sponentry|localaddress|localescape|localrecover|readcyclecounter|readsteadycounter|read_register|read_volatile_register|write_register|write_volatile_register|stackprotector|stackguard|swift\.async\.context\.addr|clear_cache) .*"
+     :core [mach/special] {:typing :untyped}
+     "machine state read or written by name: the return address and frame address, the stack pointer on entry, a cycle counter, a named register, the stack guard, the instruction cache flushed"]
+    [#"\"?llvm\.(loop\.decrement|loop\.decrement\.reg|set\.loop\.iterations|start\.loop\.iterations|test\.set\.loop\.iterations|test\.start\.loop\.iterations|cond\.loop) .*" :core [mach/target-op] {:typing :layout-bearing :control :structured}
+     "a hardware loop's counter (ARM low-overhead loops, Hexagon's, PPC's): a target mechanism the loop pass uses, no meaning to an evaluator beyond the counting"]
+    [#"\"?llvm\.(init\.trampoline|adjust\.trampoline) .*" :core [obj/closure] {:memory #{:flat :layout} :control :tail-calls}
+     "a nested function's trampoline: a closure as machine code in memory that loads its context and jumps; GCC's nested functions; it needs mach/fetch's executable memory"]
+    [#"\"?llvm\.call\.preallocated\..*" :core [flat/stack-alloc core/call] {:memory :stack} "preallocated arguments: the call's argument area made before the call (Windows x86's ABI)"]
+    [#"\"?llvm\.coro\..*" :front {:control :generators}
+     "the coroutine protocol: CoroSplit rewrites a coroutine into plain functions and a frame before the core (the lowering refuses :coroutine; clang -O0's pipeline runs the pass). The semantics are dc/suspend over a one-shot prompt"]
+    ;; ---- runtime services
+    [#"\"?llvm\.(gcroot|gcread|gcwrite|experimental\.gc\.(statepoint|relocate|result|get\.pointer\.base|get\.pointer\.offset)|experimental\.(deoptimize|guard|widenable\.condition|patchpoint|patchpoint\.void|stackmap)) .*" :library {:memory :managed}
+     "a service of the garbage collector or the JIT's deoptimization: a statepoint a collector may move objects at (relocate gives the new address), a guard that deoptimizes, a stackmap or patchpoint for runtime patching; a call into the runtime"]
+    [#"\"?llvm\.(instrprof|xray|asan|hwasan)\..*|\"?llvm\.pseudoprobe .*" :library {:state :io}
+     "instrumentation: profile counters, XRay's events, pseudo-probes, sanitizer checks: a call into the profiling or sanitizer runtime"]
+    [#"\"?llvm\.objc\..*" :library {:memory :managed}
+     "Objective-C's ARC runtime: retain, release, autorelease, weak references and the like: a call into the Objective-C runtime (reference counting's moments are the finalization axis)"]
+    [#"\"?llvm\.ptrauth\..*" :core [mach/target-op] {:typing :layout-bearing :memory :flat}
+     "pointer authentication: sign, authenticate, strip, blend, resign a pointer with a key and a discriminator (arm64e): the target's"]]}
+
+  {:level :debug-info
+   :doc "debug info's tables (di_table.ae): the specialized nodes' fields, the print order, the DWARF names, as lines of the file"
+   :universe [{:lines "arbace/repr/llvm/di_table.ae"}]
+   :entries
+   [[#".*" :syntax
+     "debug information is metadata with no semantics for evaluation or compilation: !DILocation, !DISubprogram, !DILocalVariable, types, expressions, the DWARF tags and operations and the flags; the file's lines (a field of a node a row, then the name sets) are LLParser's tables, kept so the text round-trips. A debug record (dbg_value ...) and the !dbg attachments point at it; the lowering drops all"]]}]}
