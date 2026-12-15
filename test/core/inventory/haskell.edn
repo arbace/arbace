@@ -1,0 +1,343 @@
+;; CR0.4: Haskell's inventory (doc/core/PLAN.md §2). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Eight levels, along the crop's pipeline: Haskell's forms -> (rename, typecheck, desugar) GHC Core -> (simplify, CorePrep,
+;; CoreToStg) STG -> hsi's machine, with the primops beside it.
+;;  - Haskell's forms (:decls, :expressions, :patterns, :types). The forms (doc/haskell/SPEC.md §4-§6) are GHC 9.14.1's HsSyn
+;;    respelled one to one: each SPEC table pairs a GHC constructor with its form. The heads are the constructors, from the
+;;    converter's dispatch (arbace/repr/haskell/convert.ae: decl-forms, bind-forms, sig-forms, local-binds, expr, stmt-form, pat,
+;;    type-form, each a case on the node's constructor): the one consumer that takes every node the parser makes. The printer
+;;    (print.ae) dispatches by cond on keywords and the renamer, typechecker and desugarer each take a subset, so neither is a
+;;    whole universe. One :list: ParStmt, which expr reads by a constructor test inside a comprehension, not by a case key.
+;;    Missing from the converter, so from this inventory, though SPEC §5.1 and §5.5 list them: arrows (HsProc, HsCmd*) and
+;;    TransStmt (a finding: the converter fails on them).
+;;  - :core, GHC Core as the crop has it (core.ae's docstring): untyped (types and Type arguments gone, Tick never made), the
+;;    universe CoreToStg's dispatch (tostg.ae's expr) with core.ae's infer-type!, which adds cast (CorePrep strips casts before
+;;    expr sees them).
+;;  - :stg, GHC's final STG (doc/haskell/STG-SPEC.md), the universe hsi's compiler and loader: go/arbace/hs/compile.ae's switches
+;;    (expr, let, letne, literal, caseExpr) and load.ae's loadForms. This is where Haskell's semantics are exact: closures with
+;;    their update flag (a thunk, a function, a join point), case as evaluation to WHNF, constructors with tags, unboxed tuples
+;;    as several values, primops and foreign calls; the State# token is a representation (:v), not a head.
+;;  - :machine, hsi's frames (machine.ae's const block of Frame kinds) and heap objects (value.ae's types): the frames are the
+;;    machine's dispatch on return (Machine.ret, unwind), and where laziness, exceptions, STM and continuations happen.
+;;  - :primops, GHC's primop table (arbace/repr/haskell/primops.ae, generated from primops.txt.pp), by family patterns. hsi
+;;    implements a subset (machine.ae's PrimopNames), not a level of its own: the same names.
+;;
+;; How Haskell lands on the candidates:
+;;  - Call by need is explicit only from STG on: a closure (closure :u ...) is lazy/thunk, its entry under an update frame
+;;    (fUpd) lazy/force, blackholed while evaluated (another thread waits; a loop is <<loop>>); case is lazy/force with
+;;    scf/switch on the constructor's tag (obj/tag) or a literal. An exception that unwinds an update frame updates the thunk to
+;;    raise again; an asynchronous one freezes it (resumable): lazy/force's "evaluated once" holds only for a value.
+;;  - Calls are eval/apply (Machine.apply): exact, partial (a PAP object) or over-saturated (an apply frame), core/params with
+;;    core/call-indirect; every call in tail position is a tail call; join points (letne) are scf/block with cf/br.
+;;  - The IO state token (State# s, :v) orders effects by data dependency: an IO primop takes and returns it, a case on its
+;;    unboxed tuple sequences the next. No candidate and no axis value names this (the report's finding); its heads take scf/seq
+;;    nowhere, the order being the case nesting's.
+;;  - Exceptions: raise#/raiseIO# dc/throw, catch# dc/try (a catch frame with the masking state); asynchronous exceptions
+;;    (throwTo via killThread#, the mask primops, fMask) the proposed conc/interrupt.
+;;  - Delimited continuations: newPromptTag#, prompt# dc/prompt; control0# dc/capture with dc/abort (the frames above the
+;;    prompt copied into a Cont, the prompt removed: control0, so resumable more than once: :multi-shot).
+;;  - STM: atomically#, retry#, catchRetry# (orElse), catchSTM# place/tx over TVars (place/cell); hsi runs one thread at a time
+;;    and never preempts a transaction (serializable, an undo log). MVars are one-place blocking channels (conc/chan); threads
+;;    are green (conc/spawn, conc/yield; :control :green-threads).
+;;  - Type classes are dictionaries the front passes (:typing :type-classes, :dispatch :dictionary); in Core and STG a method is
+;;    an ordinary selection from a constructor (disp/table's record of functions), so no level has a dispatch head of its own.
+;;  - Integers Int#/Word# wrap (num/int :wrap), Integer is a library over bignat (num/big), floats IEEE; quot#/rem# by zero
+;;    and over-wide unchecked shifts are left to the machine (the libraries check first).
+
+{:crop :haskell
+ :levels
+ [{:level :decls
+   :doc "a module's declarations, bindings, signatures and local bindings: GHC's HsDecl, HsBind, Sig and HsLocalBinds constructors, as the converter takes them (SPEC §4)"
+   :universe [{:case "arbace/repr/haskell/convert.ae" :fn decl-forms :on [(first x)]}
+              {:case "arbace/repr/haskell/convert.ae" :fn bind-forms :on [(first bb)]}
+              {:case "arbace/repr/haskell/convert.ae" :fn sig-forms :on [(first ss)]}
+              {:case "arbace/repr/haskell/convert.ae" :fn local-binds :on [(first x)]}]
+   :entries
+   [[#"SigD|ValD|TyClD|InstD" :syntax "a wrapper of the declaration it holds"]
+    [#"DocD|DocCommentNext|DocCommentPrev|DocCommentNamed|DocGroup" :syntax "Haddock documentation (hs/doc)"]
+    [#"EmptyLocalBinds|HsValBinds" :syntax "the bindings of a let or where: the bindings are the heads"]
+    ["HsIPBinds" :front {:dispatch :dictionary} "implicit parameters bound: a dictionary argument the typechecker passes"]
+    ["FunBind" :core [core/func obj/closure] {:evaluation :call-by-need}
+     "a function or a variable: its equations compiled to a case tree by the desugarer's match; with no arguments a thunk (a CAF at top level)"]
+    ["PatBind" :core [lazy/thunk] {:evaluation :call-by-need} "a pattern binding: lazy, each variable a selector thunk over the shared right-hand side"]
+    ["PatSynBind" :front "a pattern synonym: matcher and builder functions the front makes"]
+    [#"TypeSig|ClassOpSig|PatSynSig|KindSigD|StandaloneKindSig|SynDecl|FamDecl|FamilyDecl|TyFamInstD|DataFamInstD|RoleAnnotD" :front {:typing :type-classes}
+     "types, kinds, type families and roles: the typechecker's, erased before Core"]
+    ["FixSig" :front "a fixity: the renamer re-associates operator chains by it"]
+    [#"InlineSig|SpecSig|SpecSigE|SpecInstSig|SCCFunSig|MinimalSig|CompleteMatchSig|RuleD|WarningD|AnnD" :front
+     "pragmas for the optimizer, the checker of completeness, warnings, annotations: no run-time meaning"]
+    ["DataDecl" :core [obj/class] {:memory :managed}
+     "data constructors with tags 1..n, each field's representation and strictness mark (STG's stg/data); a newtype has none (a cast)"]
+    ["ClassDecl" :front {:typing :type-classes :dispatch :dictionary}
+     "a class becomes a dictionary data type and its selectors (tostg's C:Cls; a one-method class a newtype): disp/table as an ordinary constructor and case"]
+    ["ClsInstD" :front {:typing :type-classes :dispatch :dictionary} "an instance: a dictionary function (a $f binding) the typechecker's evidence names"]
+    ["DerivD" :front "standalone deriving: the instance's code generated by the front"]
+    ["DefD" :front "defaulting of ambiguous type variables"]
+    ["ForD" :core [bound/foreign-call] {:linking :symbols}
+     "foreign import (a call into C by symbol, or a Cmm primcall) and foreign export (a C entry into the machine: rts_* in-calls)"]
+    ["SpliceD" :core [unit/macro] {:linking :phases} "a Template Haskell declaration splice, run at compile time"]]}
+
+  {:level :expressions
+   :doc "expressions and statements: GHC's HsExpr and StmtLR constructors, as the converter takes them (SPEC §5.1)"
+   :universe [{:case "arbace/repr/haskell/convert.ae" :fn expr :on [c]}
+              {:case "arbace/repr/haskell/convert.ae" :fn stmt-form :on [(first x)]}
+              {:list ["ParStmt"] :reason "convert.ae's expr reads a parallel comprehension's qualifiers by a constructor test (= 'ParStmt (con ...)), not by stmt-form's case"}]
+   :entries
+   [["HsVar" :core [core/fn-ref] {:linking :lazy-modules :state :value}
+     "a top-level binder or constructor as a value (its module loaded when first needed); a local one is its binder's value; a reference does not evaluate"]
+    [#"HsIPVar|HsOverLabel|HsOverLit" :front {:dispatch :dictionary}
+     "implicit parameters, labels and overloaded literals: fromInteger, fromString, IsLabel through a dictionary"]
+    ["HsLit" :core [core/const] {:state :value :strings #{:bytes :char-list}} "a literal; a string a list of Char unpacked lazily from its UTF-8 bytes (unpackCString#)"]
+    ["HsApp" :core [core/call-indirect lazy/thunk] {:evaluation :call-by-need}
+     "an application: the arguments thunks (CorePrep let-binds every non-trivial one), the call eval/apply"]
+    [#"HsAppType|ExprWithTySig|HsEmbTy" :front {:typing :type-classes} "types: erased"]
+    [#"OpApp|NegApp|SectionL|SectionR" :front "operator chains re-associated by fixity, negation through Num's negate, sections as lambdas: applications after the front"]
+    ["HsPar" :syntax]
+    ["ExplicitTuple" :core [obj/new core/tuple] {:memory :managed} "a boxed tuple a constructor; an unboxed one several values, never allocated"]
+    ["ExplicitSum" :core [core/tuple] "an unboxed sum: a tag and the alternative's values (Unarise)"]
+    ["HsCase" :core [lazy/force scf/switch] {:evaluation :call-by-need :control :structured}
+     "the patterns compiled to nested cases by the desugarer; each case evaluates its scrutinee to WHNF"]
+    ["HsIf" :core [scf/if] {:control :structured} "a case on Bool"]
+    [#"HsMultiIf|HsDo|ExplicitList|ArithSeq|HsGetField|HsProjection" :front {:dispatch :dictionary}
+     "guards, do through the Monad dictionary's >>=, lists of (:), enumFromTo, HasField: desugared"]
+    ["HsLet" :core [lazy/thunk scf/scope] {:evaluation :call-by-need} "recursive bindings, each a closure allocated, none evaluated"]
+    ["HsLam" :core [core/func obj/closure] {:memory :managed} "\\case and \\cases a lambda over a case"]
+    ["RecordCon" :core [obj/new] {:memory :managed} "a constructor applied by field names; a strict field evaluated first"]
+    ["RecordUpd" :core [obj/new lazy/force] "a case on the record and a new constructor with the fields replaced"]
+    [#"HsUntypedBracket|HsTypedBracket|HsUntypedSplice|HsTypedSplice" :core [unit/macro] {:linking :phases} "Template Haskell: quotes as data, splices run at compile time"]
+    ["HsStatic" :core [unit/export] "a static pointer: a closed expression keyed by a fingerprint in the static pointer table (hsi's sptEntry)"]
+    ["HsPragE" :syntax "an SCC annotation for profiling"]
+    ["HsHole" :front "a typed hole: an error at compile time, or deferred to a run-time error"]
+    [#"BindStmt|BodyStmt|LastStmt|LetStmt|RecStmt|ParStmt" :front {:dispatch :dictionary}
+     "statements: >>=, >>, let and mfix through the monad's dictionary; comprehensions' qualifiers through concatMap or the monad"]]}
+
+  {:level :patterns
+   :doc "patterns: GHC's Pat constructors, as the converter takes them (SPEC §5.3); the desugarer's match compiles them into case trees"
+   :universe {:case "arbace/repr/haskell/convert.ae" :fn pat :on [c]}
+   :entries
+   [[#"WildPat|VarPat|AsPat|SigPat|EmbTyPat|InvisPat" :front "binding a name, or none, or a type: the match compiler's"]
+    ["ParPat" :syntax]
+    ["ConPat" :core [scf/switch obj/tag] {:control :structured} "a case alternative on the constructor's tag; a record pattern by field names"]
+    [#"ListPat|TuplePat|OrPat|ViewPat|NPat|NPlusKPat" :front {:dispatch :dictionary}
+     "sugar for constructor patterns, alternatives, a function's result, overloaded literals compared by Eq's (==) through a dictionary"]
+    ["SumPat" :core [scf/switch core/tuple] "an unboxed sum's alternative: its tag"]
+    ["LitPat" :core [scf/switch num/cmp] "a primitive literal compared"]
+    ["LazyPat" :core [lazy/thunk] {:evaluation :call-by-need} "irrefutable: never matched until a variable is used, each a selector thunk"]
+    ["BangPat" :core [lazy/force] {:evaluation :call-by-need} "the value evaluated to WHNF before the match (seq)"]
+    ["SplicePat" :core [unit/macro] {:linking :phases}]]}
+
+  {:level :types
+   :doc "types and kinds: GHC's HsType constructors, as the converter takes them (SPEC §6); every one the typechecker's, erased before Core"
+   :universe {:case "arbace/repr/haskell/convert.ae" :fn type-form :on [c]}
+   :entries
+   [[#"Hs.*" :front {:typing :type-classes} "types, kinds, constraints and type literals: inference with classes, families and GADTs, then erased"]
+    ["HsParTy" :syntax]
+    ["HsDocTy" :syntax "a type with its Haddock comment"]
+    ["HsSpliceTy" :core [unit/macro] {:linking :phases}]]}
+
+  {:level :core
+   :doc "GHC Core as the crop's desugarer makes it and CoreToStg takes it (core.ae, tostg.ae): untyped, its coercions evidence values"
+   :universe [{:case "arbace/repr/haskell/tostg.ae" :fn expr :on [(first e)]}
+              {:case "arbace/repr/haskell/core.ae" :fn infer-type! :on [(first e)]}]
+   :entries
+   [["lv" :syntax "a local binder's use: no operation of its own (an SSA value's use); STG's (app x []) evaluates it"]
+    ["v" :core [core/fn-ref] {:linking :lazy-modules} "a global Id: a function, a constructor's worker, a primop, a CAF"]
+    ["lit" :core [core/const] {:state :value}]
+    ["co" :core [core/const] "coercion evidence: a zero-width dictionary (Eq#, MkCoercible) at run time"]
+    ["cast" :front {:typing :type-classes} "System FC's cast by a coercion: zero cost, stripped by CorePrep"]
+    ["app" :core [core/call-indirect lazy/thunk] {:evaluation :call-by-need} "an argument not an atom becomes a thunk (CorePrep's sat binders)"]
+    ["lam" :core [core/func obj/closure] {:memory :managed}]
+    [#"let|letrec" :core [lazy/thunk scf/scope] {:evaluation :call-by-need} "a let's right-hand side a thunk, a lambda or a constructor; a join point (:join) a block"]
+    ["case" :core [lazy/force scf/switch] {:evaluation :call-by-need} "Core's case always evaluates its scrutinee to WHNF and binds it"]]}
+
+  {:level :stg
+   :doc "GHC's final STG (STG-SPEC), as hsi compiles and loads it (go/arbace/hs/compile.ae, load.ae): the semantics exact"
+   :universe [{:switch "go/arbace/hs/compile.ae" :fn [expr let letne literal caseExpr] :on [h rh ak]}
+              {:switch "go/arbace/hs/load.ae" :fn loadForms :on [h rh]}]
+   :entries
+   [[#"int(8|16|32|64)?|word(8|16|32|64)?|char|float|double|nulladdr" :core [core/const] {:state :value}
+     "an unboxed literal: Int#, Word# and their sizes, Char#, Float# and Double# by their bits, the null Addr#"]
+    ["bignat" :core [num/big] {:numerics :arbitrary-precision} "a BigNat literal, only before CorePrep"]
+    [#"str|string" :core [flat/global str/const] {:memory :flat :strings :bytes} "an Addr# to static bytes, NUL-terminated: a string literal's storage (top-level: StgTopStringLit)"]
+    ["label" :core [flat/global] {:linking :symbols} "a C symbol's address (foreign import ccall \"&sym\")"]
+    ["rubbish" :core [core/undef] "a value never looked at (LitRubbish), of any representation"]
+    ["app" :core [core/call-indirect core/params core/tail-call lazy/force] {:evaluation :call-by-need :control :tail-calls}
+     "with arguments eval/apply (exact, partial: a PAP, over-saturated: an apply frame); with none the variable's value, a thunk entered; a join point's name a jump (cf/br)"]
+    ["con" :core [obj/new core/tuple] {:memory :managed} "a saturated constructor allocated; an unboxed tuple's constructor several values returned, never allocated"]
+    ["primop" :core [core/call] "a primop applied, saturated: the :primops level classifies each"]
+    ["primcall" :core [bound/foreign-call] "foreign import prim: a Cmm procedure (hsi's Go implementations, or its Cmm interpreter)"]
+    ["ffi" :core [bound/foreign-call] {:linking :symbols}
+     "a C call (static or dynamic) on crt or ci, the State# token dropped; safe and interruptible ones let other threads run"]
+    ["case" :core [lazy/force scf/switch] {:evaluation :call-by-need :control :structured}
+     "the scrutinee evaluated to WHNF under a case frame, its value bound, the alternative chosen by tag, literal or default"]
+    ["let" :core [obj/closure obj/new] {:memory :managed} "closures and constructors allocated, nothing evaluated"]
+    ["letne" :core [scf/block cf/br] {:control :structured} "join points: blocks with arguments, jumped to in tail position, never allocated"]
+    ["tick" :syntax "profiling, coverage, breakpoints, source notes: hsi compiles the body"]
+    ["multi" :core [core/tuple] "the alternatives of an unboxed tuple's or sum's N values"]
+    ["alg" :core [obj/tag] "alternatives on an algebraic type's constructors (by tag)"]
+    ["prim" :core [num/cmp] "alternatives on a primitive value's literals"]
+    ["poly" :syntax "the default alternative alone, on a value of any type (seq)"]
+    ["bind" :syntax "a binder and its right-hand side: the right-hand side is the operation"]
+    ["rec" :core [scf/scope] "mutually recursive closures, allocated together"]
+    ["closure" :core [obj/closure lazy/thunk core/func] {:evaluation :call-by-need :memory :managed}
+     "UPD :u a thunk (updated once, blackholed while evaluated), :r a function or re-entrant closure, :s single entry, :j a join point; its free variables copied"]
+    ["rcon" :core [obj/new] {:memory :managed} "a constructor as a right-hand side: allocated, or static when its fields are literals"]
+    ["stg/module" :core [unit/module] {:linking :lazy-modules} "a module's STG: loaded by name when one of its globals is first needed"]
+    ["stg/data" :core [obj/class] "a type's data constructors: tags, fields' representations, strictness marks"]]}
+
+  {:level :machine
+   :doc "hsi's machine: the kinds of a thread's stack frames (machine.ae) and the heap objects (value.ae)"
+   :universe [{:consts "go/arbace/hs/machine.ae" :mentions fCase}
+              {:calls ["go/arbace/hs/value.ae"] :heads [go/type] :arg 1 :symbols true}]
+   :entries
+   [["fCase" :core [lazy/force scf/switch] {:evaluation :call-by-need} "a case's continuation: the value returned chooses the alternative"]
+    ["fUpd" :core [lazy/force] {:evaluation :call-by-need}
+     "an update frame: on return the thunk overwritten with its value; on an exception updated to raise again; on an asynchronous one frozen, resumable; two in a row squeezed"]
+    ["fApply" :core [core/params core/call-indirect] "an over-saturated call's remaining arguments, applied to the result"]
+    ["fCatch" :core [dc/try] {:control :exceptions} "catch#'s handler with the masking state it runs in"]
+    ["fMask" :core [conc/interrupt] {:control :exceptions} "the masking state restored on return"]
+    ["fAtomically" :core [place/tx] {:concurrency :stm} "a transaction: commit on return, rerun on retry"]
+    ["fCatchRetry" :core [place/tx] {:concurrency :stm} "orElse: a retry runs the alternative, the first's writes undone"]
+    ["fCatchSTM" :core [place/tx dc/try] {:concurrency :stm :control :exceptions} "an exception inside a transaction: the nested writes undone, the handler run"]
+    ["fPrompt" :core [dc/prompt] {:control :multi-shot} "prompt#'s delimiter, by its tag"]
+    ["fKeep" :core [core/hint] {:memory :finalization} "keepAlive#'s value kept reachable while its action runs"]
+    ["Value" :core [type/any] "hsi's representation: every value a Go value under one interface (int64, float64, *Con, *Fun, *Thunk, ...); the types are STG's representations"]
+    [#"DataCon|TyCon" :core [obj/class] "a data constructor's and a type's run-time description, from stg/data"]
+    ["Con" :core [obj/new obj/tag] {:memory :managed} "a constructor's value: its DataCon (the tag) and fields"]
+    ["Lambda" :core [core/func] "a closure's code: arity, update flag, free variables, the compiled body"]
+    ["Fun" :core [obj/closure] {:memory :managed}]
+    ["PAP" :core [obj/closure core/params] "a partial application: a function and fewer arguments than its arity"]
+    ["Thunk" :core [lazy/thunk lazy/force] {:evaluation :call-by-need} "unevaluated, blackholed under evaluation (its waiters), or an indirection to its value"]
+    ["MutVar" :core [place/cell] {:state :place-write}]
+    ["Array" :core [obj/array-new] {:memory :managed}]
+    ["ByteArray" :core [obj/array-new bound/pin] {:memory #{:managed :pointer-into-managed}} "pinned ones moved into crt's space when their address is asked"]
+    ["MVar" :core [conc/chan] {:concurrency :stm} "a one-place blocking channel, FIFO wake-ups"]
+    ["TVar" :core [place/cell place/tx] {:concurrency :stm}]
+    ["Weak" :core [obj/weak obj/finalize] {:memory :finalization} "finalizers never run by a collection in hsi (a class); finalizeWeak# runs them"]
+    ["cfin" :core [obj/finalize] {:memory :finalization} "a C finalizer of a weak pointer"]
+    ["StableName" :core [obj/identity-hash] {:state :value}]
+    ["PromptTag" :core [dc/prompt] "newPromptTag#'s tag, which prompt# and control0# match"]
+    ["Global" :core [unit/import] {:linking :lazy-modules} "a top-level binder by name, its module loaded when first forced (Loader.force)"]]}
+
+  {:level :primops
+   :doc "GHC's primops (arbace/repr/haskell/primops.ae, generated from GHC 9.14.1's primops.txt.pp), by family"
+   :universe {:def "arbace/repr/haskell/primops.ae" :name table :take :keys}
+   :entries
+   [;; integers: Int#, Word# and their sized kin
+    [#"(plus|minus|sub|times|quot|rem|quotRem|negate)(Int|Word)(8|16|32|64)?#|[+*-]#" :core [num/int] {:numerics :wrap}
+     "wrapping; quot and rem by zero left to the machine (a trap), the libraries check first"]
+    [#"(and|or|xor|not)(I|64|Word8|Word16|Word32|Word64)?#" :core [num/int] {:numerics :wrap} "bitwise"]
+    [#"uncheckedI?Shift(L|RL|RA)(Int|Word)?(8|16|32|64)?#" :core [num/int] {:numerics :wrap} "a shift by less than the width; a wider one is left undefined (unchecked)"]
+    [#"addIntC#|subIntC#|mulIntMayOflo#|addWordC#|subWordC#|plusWord2#|timesWord2#|timesInt2#|quotRemWord2#" :core [num/int] {:numerics :overflow-flag}
+     "the carry, the overflow or the double-width result as a value"]
+    [#"(gt|ge|eq|ne|lt|le)(Char|Int|Word|Addr|Float)(8|16|32|64)?#|[<>]=?#|[=/]=#|[<>]=?##|[=/]=##" :core [num/cmp] {:state :value}
+     "an Int# 1 or 0 (the Bool by tagToEnum#)"]
+    [#"(int|word)(8|16|32|64)?To(Int|Word)(8|16|32|64)?#|(int|word|float|double)2(Int|Word|Float|Double)#|narrow(8|16|32)(Int|Word)#|cast(Word32ToFloat|FloatToWord32|DoubleToWord64|Word64ToDouble)#|chr#|ord#|decode(Double_2Int|Double_Int64|Float_Int)#"
+     :core [num/conv] {:state :value} "extend, truncate, between integers and floats, reinterpret the bits, a float's mantissa and exponent"]
+    [#"int2Addr#" :core [flat/int-ptr] {:memory :flat}]
+    [#"addr2Int#" :core [flat/ptr-int] {:memory :flat}]
+    [#"(popCnt|clz|ctz|byteSwap|bitReverse|pdep|pext)(8|16|32|64)?#" :core [num/bits]]
+
+    ;; floating point
+    [#"(plus|minus|times|divide|negate|fabs)(Float|Double)#|[+*/-]##" :core [num/float] {:numerics :ieee}]
+    [#"(sqrt|min|max|f?n?m(add|sub))(Float|Double)#|f?n?m(add|sub)#" :core [num/math] {:numerics :ieee} "sqrt, min and max (a literal operand second, GHC's code's order), fused multiply-add"]
+    [#"(exp|expm1|log|log1p|sin|cos|tan|asin|acos|atan|sinh|cosh|tanh|asinh|acosh|atanh|power)(Float|Double)#|\*\*##" :library {:numerics :ieee}
+     "the transcendental functions: libm (arbace/libm in hsi), not correctly rounded"]
+
+    ;; SIMD: the table holds primops.txt.pp's vector templates, uninstantiated
+    [#"(plus|minus|times|divide|quot|rem|negate|min|max|broadcast|pack|unpack|insert|shuffle)#|(index|read|write)(OffAddr|ArrayAs|OffAddrAs)#" :core [num/vector] {:numerics :vector}
+     "GHC's <VECTOR> templates (Int8X16# ... DoubleX8#) left uninstantiated by the generator: one entry per template"]
+
+    ;; boxed arrays: Array#, MutableArray#, SmallArray#, SmallMutableArray#
+    [#"new(Small)?Array#" :core [obj/array-new] {:memory :managed}]
+    [#"(read|index)(Small)?Array#" :core [obj/array-get] {:state :place-read}]
+    [#"write(Small)?Array#" :core [obj/array-set] {:state :place-write}]
+    [#"(sizeof|getSizeof)(Small)?(Mutable)?Array#" :core [obj/array-len]]
+    [#"(copy|copyMutable|clone|cloneMutable|freeze|thaw)(Small)?(Mutable)?Array#|copySmallMutableArray#|cloneSmallMutableArray#|shrinkSmallMutableArray#" :core [obj/array-copy]
+     "copies, clones, freezes and thaws by copying; shrink in place"]
+    [#"unsafe(Freeze|Thaw)(Small)?(Byte)?Array#" :syntax "the same object at run time: mutability is the type's"]
+    [#"cas(Small)?Array#" :core [place/cas] {:state :place-rmw}]
+
+    ;; byte arrays: ByteArray#, MutableByteArray#
+    [#"new(Aligned)?(Pinned)?ByteArray#" :core [obj/array-new] {:memory :managed} "pinned ones may be given an address (bound/pin)"]
+    [#"(index|read)(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?Array#|(index|read)Word8ArrayAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#"
+     :core [obj/bytes-get] {:state :place-read} "by element index, or (Word8ArrayAs) at a byte offset, unaligned"]
+    [#"write(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?Array#|writeWord8ArrayAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#"
+     :core [obj/bytes-set] {:state :place-write}]
+    [#"sizeof(Mutable)?ByteArray#|getSizeofMutableByteArray#" :core [obj/array-len]]
+    [#"copy(Mutable)?ByteArray(NonOverlapping)?#|setByteArray#|shrinkMutableByteArray#|resizeMutableByteArray#" :core [obj/array-copy] "resize: in place or a copy"]
+    [#"copy(Mutable)?ByteArrayToAddr#|copyAddrToByteArray#" :core [bound/copy] {:memory :flat}]
+    [#"(mutable)?[bB]yteArrayContents#|is(Mutable)?ByteArray(Weakly)?Pinned#|anyToAddr#" :core [bound/pin] {:memory :pointer-into-managed}
+     "a pinned array's (or an object's) address in flat memory"]
+    ["compareByteArrays#" :core [str/compare] {:state :value} "memcmp's ordering of two byte ranges (ShortByteString's, Text's comparisons)"]
+    [#"cas(Int|Int8|Int16|Int32|Int64)Array#|fetch(Add|Sub|And|Nand|Or|Xor)IntArray#|atomic(Read|Write)IntArray#" :core [conc/atomic] {:state :place-rmw}
+     "sequentially consistent, as GHC's"]
+
+    ;; Addr#: the flat world
+    [#"(plus|minus|rem)Addr#" :core [flat/offset] {:memory :flat}]
+    [#"(index|read)(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?OffAddr#|(index|read)Word8OffAddrAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#"
+     :core [flat/load] {:memory :flat :state :place-read} "index (pure, of immutable memory) and read (in IO)"]
+    [#"write(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?OffAddr#|writeWord8OffAddrAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#"
+     :core [flat/store] {:memory :flat :state :place-write}]
+    [#"copyAddrToAddr(NonOverlapping)?#|setAddrRange#" :core [flat/copy] {:memory :flat}]
+    [#"atomicCas(Word|Word8|Word16|Word32|Word64|Addr)Addr#|atomicExchange(Word|Addr)Addr#|fetch(Add|Sub|And|Nand|Or|Xor)WordAddr#|atomic(Read|Write)WordAddr#"
+     :core [conc/atomic] {:memory :flat :state :place-rmw}]
+    [#"prefetch(ByteArray|MutableByteArray|Addr|Value)[0-3]#" :core [core/hint]]
+
+    ;; MutVar#
+    ["newMutVar#" :core [place/cell] {:state :place-write}]
+    ["readMutVar#" :core [place/get] {:state :place-read}]
+    ["writeMutVar#" :core [place/set] {:state :place-write}]
+    [#"atomicModifyMutVar2#|atomicModifyMutVar_#|atomicSwapMutVar#" :core [place/swap] {:state :place-rmw}
+     "atomicModify's new value a thunk of the function's application (lazy), installed by a CAS"]
+    ["casMutVar#" :core [place/cas] {:state :place-rmw}]
+
+    ;; exceptions, masking, continuations
+    ["catch#" :core [dc/try] {:control :exceptions} "a catch frame: any exception, the handler run masked"]
+    [#"raise#|raiseIO#|raise(Overflow|Underflow|DivZero)#" :core [dc/throw] {:control :exceptions}
+     "raise# from pure code: the thunks under evaluation updated to raise again; raiseIO# ordered by the token"]
+    [#"(mask|unmask)AsyncExceptions#|maskUninterruptible#|getMaskingState#|killThread#" :core [conc/interrupt] {:control :exceptions}
+     "killThread# is throwTo: an exception to another thread, delivered when it is unmasked or blocks interruptibly"]
+    [#"newPromptTag#|prompt#" :core [dc/prompt] {:control :multi-shot}]
+    ["control0#" :core [dc/capture dc/abort] {:control :multi-shot}
+     "the frames up to the prompt captured (copied: resumable more than once) and removed with it: control0"]
+
+    ;; STM
+    [#"atomically#|retry#|catchRetry#" :core [place/tx] {:concurrency :stm} "a transaction; retry blocks until a TVar read is written; catchRetry# is orElse"]
+    ["catchSTM#" :core [place/tx dc/try] {:concurrency :stm :control :exceptions}]
+    ["newTVar#" :core [place/cell] {:concurrency :stm}]
+    [#"readTVar#|readTVarIO#" :core [place/get] {:concurrency :stm :state :place-read} "readTVarIO# outside a transaction"]
+    ["writeTVar#" :core [place/set] {:concurrency :stm :state :place-write}]
+
+    ;; MVar#, threads, waiting
+    [#"newMVar#|(try)?(Take|Put|Read)MVar#|takeMVar#|putMVar#|readMVar#|isEmptyMVar#" :core [conc/chan] {:concurrency :stm}
+     "a one-place channel: take and put block, readMVar# atomically; FIFO wake-ups"]
+    [#"fork#|forkOn#" :core [conc/spawn] {:control :green-threads} "the child inherits the masking state; forkOn# locked to a capability"]
+    ["yield#" :core [conc/yield] {:control :green-threads}]
+    ["myThreadId#" :core [conc/thread-local] "the current thread's identity"]
+    [#"delay#|waitRead#|waitWrite#" :core [conc/wait] {:control :green-threads :state :io} "the thread blocked until a time or a descriptor is ready (interruptibly)"]
+    [#"labelThread#|threadLabel#|threadStatus#|listThreads#|isCurrentThreadBound#" :library "the scheduler's view of threads"]
+    ["noDuplicate#" :core [conc/once] "the thunks under evaluation claimed, so that two threads never run the same unsafePerformIO"]
+    [#"par#|spark#" :core [core/hint] "a spark: a hint to evaluate in parallel, no meaning (hsi's non-threaded way drops it)"]
+    [#"getSpark#|numSparks#" :library]
+
+    ;; evaluation and representation
+    [#"dataToTag(Small|Large)#" :core [lazy/force obj/tag] {:evaluation :call-by-need} "the argument evaluated when it is not, then its constructor's tag"]
+    ["tagToEnum#" :core [obj/tag] "the inverse: an enumeration's nullary constructor by its tag (a static object)"]
+    ["reallyUnsafePtrEquality#" :core [obj/eq] {:state :value}]
+    [#"keepAlive#|touch#" :core [core/hint] {:memory :finalization} "a value kept reachable to a point: the collector's, no value"]
+    ["mkApUpd0#" :core [lazy/thunk] {:evaluation :call-by-need} "a thunk made of a nullary BCO"]
+    ["newBCO#" :core [core/eval] {:linking :run-time-code} "GHCi's byte code object"]
+
+    ;; weak and stable pointers, stable names
+    [#"mkWeak#|mkWeakNoFinalizer#|deRefWeak#" :core [obj/weak] {:memory :finalization}]
+    [#"addCFinalizerToWeak#|finalizeWeak#" :core [obj/finalize] {:memory :finalization}]
+    [#"makeStablePtr#|deRefStablePtr#|addrToAny#" :core [bound/handle] {:memory :pointer-into-managed} "an object given to C as a word, or taken back"]
+    ["eqStablePtr#" :core [obj/eq] {:state :value}]
+    [#"makeStableName#|stableNameToInt#" :core [obj/identity-hash] {:state :value}]
+
+    ;; the RTS's odds and ends
+    [#"compact.*" :library "compact regions: a graph copied into a region the collector does not trace"]
+    [#"unpackClosure#|closureSize#|getApStackVal#|whereFrom#|annotateStack#" :library "the heap's and the stack's inspection (ghc-heap, debuggers)"]
+    [#"getCCSOf#|getCurrentCCS#|clearCCS#|traceEvent#|traceBinaryEvent#|traceMarker#|set(Other)?ThreadAllocationCounter#" :library
+     "profiling, the event log, allocation counters"]]}]}
