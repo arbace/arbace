@@ -1,0 +1,164 @@
+;; CR0's pilot (doc/core/PLAN.md §2.3, CR0.3): Scheme's inventory. Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Two levels. The core language the expander produces (doc/scheme/SPEC.md §5): ten kinds, every derived form psyntax's to
+;; expand (:front, not listed: they never reach the core). And si's primitives: the procedures (primitive NAME) names, where
+;; most of Scheme's semantics sit (control, the numeric tower, mutation). Their universe is the registrations in si's runtime
+;; (go/arbace/scm): Def, Def1, Def2, Def3, DefCtl, DefValue and Alias calls, the Prim literals given to reg, and the table's
+;; one direct assignment; a name computed at its registration is the family its installer makes ("FILE INSTALLER: FORM").
+;; si's PrimNames at run time would be exact (a generated universe, PLAN §2.1's third kind) once a build is cheap beside it.
+
+{:crop :scheme
+ :levels
+ [{:level :core-forms
+   :doc "the core language the expander produces and the evaluator and the AOT consume (doc/scheme/SPEC.md §5)"
+   :universe {:spec-table "doc/scheme/SPEC.md" :section "5"}
+   :entries
+   [["constant" :core [core/const] {:state :value}]
+    ["reference" :core [unit/var place/get] {:state :place-read}
+     "a lexical variable is its binder's value; an assigned one is a cell (assignment conversion); a library's global is a location, late-bound only at the REPL"]
+    ["primitive" :core [core/fn-ref] {:linking :late-bound} "the procedure si provides as NAME; the primitives level classifies each"]
+    ["case-lambda" :core [core/func obj/closure core/params] {:memory :managed}
+     "a closure with a clause chosen by the arguments' count: arity dispatch at the call"]
+    ["if" :core [scf/if] {:control :structured} "every value but #f is true"]
+    ["set!" :core [place/set] {:state :place-write} "a lexical variable becomes a cell; a location a unit/var"]
+    ["begin" :core [scf/seq] {:evaluation :order-specified}]
+    ["letrec" :core [scf/scope place/cell] {:evaluation :order-unspecified}
+     "the inits in an unspecified order; a variable referenced before its init is an error the implementation must detect (R6RS 11.4.6), so a cell with an unassigned state"]
+    ["letrec*" :core [scf/scope scf/seq place/cell] {:evaluation :order-specified} "the inits left to right; the same check"]
+    ["application" :core [core/call-indirect core/tail-call] {:evaluation :order-unspecified :control :tail-calls}
+     "the operands' order unspecified (R6RS 11.4.3); a call in tail position must not grow the stack"]]}
+
+  {:level :primitives
+   :doc "si's primitives: the procedures the core form (primitive NAME) names, registered in go/arbace/scm"
+   :universe [{:calls ["go/arbace/scm/*.ae"] :exclude "_test\\.ae$" :heads [Def Def1 Def2 Def3 DefCtl DefValue Alias] :arg 1}
+              {:fields ["go/arbace/scm/*.ae"] :exclude "_test\\.ae$" :lit Prim :key :Name :within reg :skip [Def Def1 Def2 Def3 DefCtl]}
+              {:calls ["go/arbace/scm/*.ae"] :exclude "_test\\.ae$" :heads [aset] :match {1 prims} :arg 2 :skip [reg Alias]}]
+   :entries
+   [;; control (prim_control.ae)
+    ["call-with-current-continuation" :core [dc/capture] {:control :multi-shot} "re-entrant: a continuation may be resumed after its extent ended, and more than once"]
+    ["call/cc" :core [dc/capture] {:control :multi-shot}]
+    ["dynamic-wind" :core [dc/finally] {:control #{:defer :multi-shot}}
+     "before and after thunks run on every entry and exit, re-entry through a continuation included: more than a finally"]
+    ["values" :core [core/tuple] {:state :value}]
+    ["call-with-values" :core [core/tuple core/call-indirect]]
+    ["apply" :core [core/call-indirect core/varargs]]
+    ["with-exception-handler" :core [dc/prompt] {:control :exceptions}
+     "the handler is installed in the dynamic environment and called in the raiser's context, without unwinding (R6RS 7.1); guard unwinds through a continuation"]
+    ["raise" :core [dc/perform] {:control :exceptions} "a perform whose handler may not return: its return is itself an error"]
+    ["raise-continuable" :core [dc/perform] {:control :exceptions} "a perform: the handler's value is raise-continuable's"]
+    ["error" :library {:control :exceptions} "a condition built and raised"]
+    ["assertion-violation" :library {:control :exceptions}]
+    ["exit" :core [sys/call] {:state :io}]
+    ["procedure?" :core [obj/is] {:typing :dynamic}]
+    ["eval-core" :core [core/eval] {:linking :run-time-code} "a core form evaluated: eval's back half, after psyntax expands"]
+    [#"for-each|map|for-all|exists|fold-left|fold-right|vector-map|vector-for-each|string-for-each|list-sort|vector-sort!?"
+     :library "higher-order procedures; si's are control primitives (DefCtl) because they call back into Scheme"]
+    ["prim_control.ae init: md" :library "filter, remp, partition, find, memp, assp"]
+    ["make-promise" :core [lazy/thunk] {:evaluation :explicit-laziness} "delay's procedure; delay itself is the expander's"]
+    ["force" :core [lazy/force] {:evaluation :explicit-laziness}]
+    ["command-line" :core [sys/call] {:state :io}]
+    ["watchdog" :library "si's own time limit for a run (the checks')"]
+    [#"real-time|cpu-time|current-microseconds" :core [sys/call] {:state :io}]
+
+    ;; enumerations and hashtables
+    [#"make-enumeration|enum-set.*" :library]
+    [#"make-(eq|eqv|weak-eq|weak-eqv)?-?hashtable|hashtable(\?|-size|-ref|-contains\?|-copy|-keys|-entries|-equivalence-function|-hash-function|-mutable\?)"
+     :library "Go maps under si's own hash functions"]
+    [#"hashtable-(set|delete|update|clear)!" :library {:state :place-write}]
+    [#"(equal|string|string-ci|symbol)-hash" :library]
+
+    ;; ports and I/O (prim_io.ae)
+    [#"current-(input|output|error)-port|standard-(input|output|error)-port|eof-object\??|(textual-|binary-|input-|output-)?port\?|port-eof\?|buffer-mode\?|output-port-buffer-mode|close(-input|-output)?-port|flush-output-port|read-char|peek-char|get-.*|lookahead-.*|read|write-char|put-.*|newline|display|write|open-.*|call-with-(string|bytevector)-output-port|call-with-output-string|call-with-port|file-exists\?|delete-file|make-file-options|call-with-(input|output)-file|with-(input-from|output-to)-file|port-has-.*|port-(position|length|nonblocking\?)|set-port-(position|length|nonblocking)!|unget-(u8|char)|fresh-line|(utf-8|latin-1|utf-16)-codec|native-eol-style|native-transcoder|make-transcoder|transcoder-.*|port-transcoder|transcoded-port|format"
+     :library {:state :io}]
+    ["bytevector->string" :core [str/transcode] {:strings :bytes}]
+    ["string->bytevector" :core [str/transcode] {:strings :bytes}]
+    ["prim_io.ae init: who" :library {:state :io} "R7RS's write, display, write-shared, write-simple"]
+    ["prim_io.ae init: name" :library {:state :io} "make-custom-binary-input-port and its five siblings"]
+
+    ;; pairs, lists, booleans, symbols (prim_list.ae)
+    [#"pair\?|null\?|list\?|boolean\?|symbol\?" :core [obj/is] {:typing :dynamic}]
+    ["cons" :core [obj/new] {:memory :managed}]
+    [#"car|cdr" :core [obj/get] {:state :place-read}]
+    ["prim_list.ae dlDefCxr: who" :core [obj/get] {:state :place-read} "caar ... cddddr"]
+    [#"set-c[ad]r!" :core [obj/set] {:state :place-write} "R6RS pairs are mutable (in (rnrs mutable-pairs))"]
+    [#"list|length|append|reverse|list-tail|list-ref|mem[qv]|member|ass[qv]|assoc|cons\*|rem[qv]|remove" :library]
+    ["not" :core [core/select] {:state :value}]
+    ["eq?" :core [obj/eq] {:state :value}]
+    ["eqv?" :core [obj/eq num/generic] {:state :value} "identity, and numbers and characters by value"]
+    ["equal?" :library "structural, on cycles too"]
+    [#"boolean=\?|symbol=\?" :core [obj/eq] {:state :value}]
+    [#"symbol->string|string->symbol|gensym" :library "string->symbol interns, in a global table"]
+    ["void" :core [core/const] {:state :value} "the unspecified value"]
+
+    ;; numbers (prim_number.ae): the tower
+    [#"\+|\*|-|/|1\+|1-|max|min|abs|quotient|remainder|modulo|gcd|lcm|numerator|denominator|floor|ceiling|truncate|round|rationalize|exp|log|atan|sqrt|exact-integer-sqrt|expt|\$chez-/|\$chez-angle"
+     :core [num/generic] {:typing :dynamic :numerics #{:arbitrary-precision :rational :ieee :complex}}
+     "the operands' types (fixnum, bignum, ratnum, flonum, complex, exact or inexact) choose the operation"]
+    [#"prim_number.ae (pnDefCmp|pnDefDiv|pnDefTrig): name" :core [num/generic] {:typing :dynamic}
+     "= < > <= >=; div, mod, div0, mod0 and their pairs; sin, cos, tan, asin, acos"]
+    [#"number\?|complex\?|real\?|rational\?|integer\?|real-valued\?|rational-valued\?|integer-valued\?|exact\?|inexact\?|exact-integer\?|exact-nonnegative-integer\?|zero\?|positive\?|negative\?|odd\?|even\?|finite\?|infinite\?|nan\?|fixnum\?|flonum\?"
+     :core [obj/is num/generic] {:typing :dynamic}]
+    [#"exact|inexact|exact->inexact|inexact->exact|fixnum->flonum|real->flonum" :core [num/conv]]
+    [#"number->string|string->number" :library]
+    [#"make-rectangular|make-polar|real-part|imag-part|magnitude|angle" :core [num/complex] {:numerics :complex}]
+    [#"fixnum-width|least-fixnum|greatest-fixnum|native-endianness" :core [core/const] {:state :value}]
+    [#"fx.*" :core [num/int] {:numerics :checked} "R6RS: a result outside the fixnums raises (&implementation-restriction)"]
+    ["fx+/carry" :core [num/int core/tuple] {:numerics :overflow-flag} "the result and its carry, as two values"]
+    ["fx-/carry" :core [num/int core/tuple] {:numerics :overflow-flag}]
+    ["fx*/carry" :core [num/int core/tuple] {:numerics :overflow-flag}]
+    ["prim_number.ae pnFxCmp: name" :core [num/cmp]]
+    ["prim_number.ae pnDefFxDiv: name" :core [num/int] {:numerics :checked}]
+    [#"fl(\+|\*|-|/|max|min|integer\?|zero\?|positive\?|negative\?|odd\?|even\?|finite\?|infinite\?|nan\?|numerator|denominator|log|atan|expt)"
+     :core [num/float] {:numerics :ieee}]
+    [#"prim_number.ae (pnDefFl1|pnDefFlDiv|pnDefFlCmp): name" :core [num/float] {:numerics :ieee}]
+    [#"bitwise-.*" :core [num/big] {:numerics :arbitrary-precision} "on exact integers of any size, two's complement in concept"]
+
+    ;; characters and strings (prim_char.ae)
+    [#"char\?|string\?" :core [obj/is] {:typing :dynamic}]
+    [#"char->integer|integer->char" :core [num/conv] {:strings :code-points}]
+    [#"char-(upcase|downcase|titlecase|foldcase|alphabetic\?|numeric\?|whitespace\?|upper-case\?|lower-case\?|title-case\?|general-category)" :library
+     "Unicode's tables"]
+    ["prim_char.ae init: (+ \"char\" name)" :core [num/cmp] "char=? char<? ... of any number of arguments"]
+    [#"prim_char.ae init: \(\+ \"(char-ci|string|string-ci)\" name\)" :library "folded or lexicographic comparisons"]
+    [#"make-string|string" :core [obj/array-new] {:strings :code-points}]
+    ["string-length" :core [str/length] {:strings :code-points}]
+    ["string-ref" :core [str/index] {:strings :code-points}]
+    ["string-set!" :core [obj/array-set] {:state :place-write :strings :code-points} "Scheme's strings are mutable arrays of characters"]
+    ["string-fill!" :core [obj/array-copy] {:state :place-write}]
+    [#"substring|string-append|string->list|list->string|string-copy|string-(upcase|downcase|titlecase|foldcase)|string-normalize-nfk?[cd]" :library]
+    [#"string->utf(8|16|32)|utf(8|16|32)->string" :core [str/transcode] {:strings #{:code-points :utf-8 :utf-16}}]
+
+    ;; records and conditions (prim_record.ae)
+    ["make-record-type-descriptor" :core [obj/class] {:memory :managed}]
+    [#"record-type-descriptor\?|record\?|condition\?" :core [obj/is] {:typing :dynamic}]
+    ["make-record-constructor-descriptor" :library "the protocol a constructor runs"]
+    ["record-constructor" :core [obj/new] {:memory :managed} "the constructor procedure, made at run time"]
+    ["record-predicate" :core [obj/is] {:typing :dynamic}]
+    ["record-accessor" :core [obj/get] {:state :place-read}]
+    ["record-mutator" :core [obj/set] {:state :place-write}]
+    ["record-rtd" :core [obj/tag] {:typing :dynamic}]
+    [#"record-type-(name|parent|uid|generative\?|sealed\?|opaque\?|field-names)|record-field-mutable\?" :library "reflection"]
+    [#"condition|simple-conditions|condition-predicate|condition-accessor" :library]
+    ["prim_record.ae defCondition: maker" :core [obj/new] "make-error, make-message-condition ... of the standard condition types"]
+    ["prim_record.ae defCondition: pred" :core [obj/is] {:typing :dynamic}]
+    ["prim_record.ae defCondition: name" :core [obj/get] {:state :place-read}]
+    [#"prim_record.ae defCondition: \(\+ \(\.-Name \(\.-Name tt\)\) \"-(rtd|rcd)\"\)" :core [core/const] {:state :value} "&error-rtd ...: values"]
+
+    ;; vectors and bytevectors (prim_vector.ae)
+    [#"vector\?|bytevector\?" :core [obj/is] {:typing :dynamic}]
+    [#"make-vector|vector|make-bytevector|bytevector" :core [obj/array-new] {:memory :managed}]
+    [#"vector-length|bytevector-length" :core [obj/array-len] {:state :value}]
+    [#"vector-ref|bytevector-[us]8-ref" :core [obj/array-get] {:state :place-read}]
+    [#"vector-set!|bytevector-[us]8-set!" :core [obj/array-set] {:state :place-write}]
+    [#"vector-fill!|bytevector-fill!|bytevector-copy!" :core [obj/array-copy] {:state :place-write}]
+    [#"vector->list|list->vector|bytevector-copy|bytevector=\?|bytevector->u8-list|u8-list->bytevector|bytevector->[us]int-list|[us]int-list->bytevector" :library]
+    [#"prim_vector.ae init: \(dvName signed size \"-(native-)?ref\"\)|bytevector-[us]int-ref|bytevector-ieee-(single|double)(-native)?-ref"
+     :core [obj/bytes-get] {:state :place-read} "bytevector-u16-ref ... s64: a width, a signedness and a byte order"]
+    [#"prim_vector.ae init: \(dvName signed size \"-(native-)?set!\"\)|bytevector-[us]int-set!|bytevector-ieee-(single|double)(-native)?-set!"
+     :core [obj/bytes-set] {:state :place-write}]
+
+    ;; the expander's hooks into the runtime
+    ["symbol-value" :core [unit/var] {:state :place-read :linking :late-bound} "the top-level environment's locations, by name"]
+    ["set-symbol-value!" :core [unit/var] {:state :place-write :linking :late-bound}]
+    [#"label-binding|set-label-binding!|remove-location|set-primitive-locations!|read-library-source-file" :front
+     "psyntax's own bookkeeping: what the expander keeps of bindings and libraries"]]}]}

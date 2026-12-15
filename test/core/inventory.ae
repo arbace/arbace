@@ -1,0 +1,415 @@
+(ns core.inventory
+  "CR0, the core's semantic inventory (doc/core/PLAN.md §2; doc/CORE-SURVEY.md, CRS22 (a), the user 2026-12-15): each crop's
+  levels (its forms, each lowered representation, its machine's primitives), every head of a level classified once, checked
+  complete against the crop's own sources (the level's universe), never against what the inventory happens to list.
+
+  -main check ROOT [CROP...]    the rules below over test/core/inventory/CROP.edn (no CROP: every crop of
+                                test/crops/crops.edn, each with an inventory), a summary a level a line; exit 1 on a problem
+  -main controls ROOT CROP...   the negative controls: each mutation of a passing inventory must fail with the problem it
+                                names, and only that one; exit 1 when one does not
+  -main heads ROOT CROP LEVEL   the level's universe, one head a line
+  -main todo ROOT CROP LEVEL    the heads of the level no entry covers, one a line
+
+  The files (doc/core/PLAN.md §2.1):
+    test/core/axes.edn         AXIS -> {VALUE doc}
+    test/core/candidates.edn   {:dialects {D {:doc :mlir}} :ops {D/OP {:doc :axes :mlir}}}
+    test/core/inventory/CROP.edn
+      {:crop CROP
+       :levels [{:level LEVEL :doc \"...\" :universe SPEC-OR-[SPEC...] :entries [ENTRY...]}]}
+
+  A universe SPEC (the heads, by name: a string as it is, a symbol or keyword its name, (quote x) x's name, another form
+  as it prints):
+    {:def FILE :name SYM :take TAKE}       the value of FILE's top-level (def SYM ...), evaluated; TAKE: an index (nth of each
+                                           element), a keyword (get of each), :keys (a map's keys) or :self (the default)
+    {:calls [PATH...] :heads [SYM...] :arg N :match {I FORM} :exclude RE}
+                                           the Nth element of every list headed by one of SYMs (and holding FORM at each index
+                                           I of :match), anywhere in the files' forms; a PATH's last segment may hold *
+                                           (DIR/*.ae), :exclude a regexp of paths left out; an element computed at the call (not
+                                           a string, keyword or quoted form) is the family its top-level form makes, named
+                                           \"FILE TOP: FORM\" (FILE the file's name, TOP the top-level form's)
+    {:fields [PATH...] :lit SYM :key KW :exclude RE}
+                                           the value at KW of every Go forms literal (lit SYM KW VALUE ...), named the same way
+                                           both: :within SYM only inside lists headed by SYM; :skip [SYM...] not in the
+                                           top-level forms of these names (the registering functions themselves)
+    {:spec-table FILE :section S :first-word B}
+                                           the first column of the first table of section S of a markdown file: its code spans,
+                                           else its text; :first-word, of each the first word after a parenthesis ((wasm/func I
+                                           ...) is wasm/func)
+    {:spec-spans FILE :sections [S...]}    every code span of the sections
+    {:lines FILE}                          a generated list, one head a line (# comments), kept current by its own check
+    {:list [HEAD...] :reason \"...\"}        an explicit list, the weakest kind: the reason no source holds the heads
+
+  An ENTRY: [HEAD DISPOSITION OPS? AXES? NOTE?]
+    HEAD         a string, or a pattern #\"...\" for a family (an entry by name wins over a pattern; two patterns may not
+                 share a head)
+    DISPOSITION  :core (OPS, a vector of candidates, follows), :front (the crop's front resolves it before the core), :syntax
+                 (the printer's alone) or :library (a call into a runtime library, not an operation)
+    AXES         {AXIS VALUE-or-#{VALUE...}}, the values of the axes the head touches
+    NOTE         a string, where the choice is not obvious
+
+  The rules (problems): every head has exactly one entry; no entry is stale (a name no head has, a pattern no head matches);
+  no entry twice; every candidate in candidates.edn, every axis and value in axes.edn; a universe that cannot be read, or reads
+  empty, is a problem of its own. Run on stage 0: arbace_tool -p \"$root/test\" -m core.inventory check \"$root\"."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io])
+  (:import (java.io File PushbackReader)))
+
+(def dispositions #{:core :front :syntax :library})
+
+;; ---- reading
+
+(defn read-one [^String f]
+  (with-open [r (PushbackReader. (io/reader f))]
+    (read r)))
+
+(defn read-all
+  "every top-level form of a file"
+  [^String f]
+  (with-open [r (PushbackReader. (io/reader f))]
+    (loop [acc []]
+      (let [x (read r false ::eof)]
+        (if (= x ::eof) acc (recur (conj acc x)))))))
+
+(defn- path [root p] (str root "/" p))
+
+(defn- glob
+  "the files of a PATH whose last segment may hold *, sorted; an exact PATH as it is"
+  [root p]
+  (let [i (.lastIndexOf ^String p "/")
+        dir (if (neg? i) "." (subs p 0 i))
+        pat (subs p (inc i))]
+    (if-not (str/includes? pat "*")
+      [p]
+      (let [re (re-pattern (str "\\Q" (str/replace pat "*" "\\E.*\\Q") "\\E"))
+            fs (.listFiles (File. ^String (path root dir)))]
+        (->> fs (map #(.getName ^File %)) (filter #(re-matches re %)) sort (map #(str dir "/" %)) vec)))))
+
+(defn head-name
+  "a head as the inventory names it"
+  [x]
+  (cond (string? x) x
+        (or (symbol? x) (keyword? x)) (name x)
+        (and (seq? x) (= 'quote (first x)) (= 2 (count x))) (head-name (second x))
+        :else (pr-str x)))
+
+;; ---- universes
+
+(defn- take-of [take x]
+  (cond (= take :self) x
+        (integer? take) (nth x take)
+        (keyword? take) (get x take)
+        :else (throw (ex-info (str "unknown :take " (pr-str take)) {}))))
+
+(defn- def-value [root f sym]
+  (let [d (some #(when (and (seq? %) (= 'def (first %)) (= sym (second %))) %) (read-all (path root f)))]
+    (when-not d (throw (ex-info (str f " has no top-level (def " sym " ...)") {})))
+    (eval (last d))))
+
+(defn- walk-picks
+  "(pick y) of every list y in x for which it is not nil, in order"
+  [pick x]
+  (let [acc (transient [])]
+    (letfn [(walk [y]
+              (cond (seq? y) (do (when-some [v (pick y)] (conj! acc v))
+                                 (run! walk y))
+                    (map? y) (run! walk (concat (keys y) (vals y)))
+                    (coll? y) (run! walk y)))]
+      (walk x))
+    (persistent! acc)))
+
+(defn- call-pick
+  "a :calls spec's picker: the :arg-th element of a list headed by one of :heads whose elements at :match's indices are its forms"
+  [{:keys [heads arg match]}]
+  (let [hs (set heads)]
+    (fn [y] (when (and (contains? hs (first y)) (> (count y) arg)
+                       (every? (fn [[i f]] (and (> (count y) i) (= f (nth y i)))) match))
+              (nth y arg)))))
+
+(defn- lit-pick
+  "a :fields spec's picker: the value at :key of every (lit :lit KEY VALUE ...)"
+  [{:keys [lit key]}]
+  (fn [y] (when (and (= 'lit (first y)) (= lit (second y)))
+            (some (fn [[k v]] (when (= k key) v)) (partition 2 (drop 2 y))))))
+
+(defn- top-name [top] (when (and (seq? top) (symbol? (second top))) (second top)))
+
+(defn- picks
+  "the heads a picker finds in files, inside lists headed by :within when it is given, skipping the top-level forms :skip names
+  (the registering functions themselves): a name computed where it is picked is the family its top-level form makes, \"FILE
+  TOP: FORM\""
+  [root fs pick {:keys [within skip]}]
+  (for [f fs
+        top (read-all (path root f))
+        :when (not (some #{(top-name top)} skip))
+        a (if within
+            (mapcat #(walk-picks pick %) (walk-picks (fn [y] (when (= within (first y)) y)) top))
+            (walk-picks pick top))]
+    (if (or (string? a) (keyword? a) (and (seq? a) (= 'quote (first a))))
+      (head-name a)
+      (str (subs f (inc (.lastIndexOf ^String f "/"))) " "
+           (or (top-name top) "?") ": " (pr-str a)))))
+
+(defn- spec-files [root ps exclude]
+  (let [fs (cond->> (mapcat #(glob root %) ps)
+             exclude (remove #(re-find (re-pattern exclude) %)))]
+    (when-not (seq fs) (throw (ex-info (str "no file of " (pr-str ps)) {})))
+    fs))
+
+(defn- md-sections
+  "a markdown file's sections: [[NUMBER LEVEL LINES]...], the heading's first word without its final dot; fenced code is not
+  a heading"
+  [text]
+  (loop [ls (str/split-lines text) fence false cur nil acc []]
+    (if-let [[l & more] (seq ls)]
+      (let [f? (str/starts-with? l "```")
+            m (when (and (not fence) (not f?)) (re-matches #"(#+)\s+(\S+)\s.*" l))]
+        (cond m (recur more fence [(str/replace (nth m 2) #"\.$" "") (count (nth m 1)) []] (cond-> acc cur (conj cur)))
+              :else (recur more (if f? (not fence) fence) (when cur (update cur 2 conj l)) acc)))
+      (cond-> acc cur (conj cur)))))
+
+(defn- section-lines
+  "section S's lines and its subsections'"
+  [text s]
+  (let [secs (md-sections text)
+        i (first (keep-indexed (fn [i [n]] (when (= n s) i)) secs))]
+    (when-not i (throw (ex-info (str "no section " s) {})))
+    (let [lv (nth (nth secs i) 1)]
+      (->> (drop (inc i) secs)
+           (take-while #(> (nth % 1) lv))
+           (cons (nth secs i))
+           (mapcat #(nth % 2))))))
+
+(defn- spans [s] (map second (re-seq #"`([^`]+)`" s)))
+
+(defn- first-word [s] (second (re-find #"^\(?([^\s()]+)" s)))
+
+(defn- table-first-column [lines word?]
+  (let [rows (->> lines (drop-while #(not (str/starts-with? % "|"))) (take-while #(str/starts-with? % "|")))]
+    (for [r (drop 2 rows)
+          :let [cell (str/trim (second (str/split r #"\|")))]
+          h (or (seq (spans cell)) [cell])]
+      (if word? (first-word h) h))))
+
+(defn universe
+  "the heads of one SPEC, in their order (duplicates kept: the check names them once)"
+  [root spec]
+  (cond
+    (:def spec) (let [v (def-value root (:def spec) (:name spec))
+                      t (:take spec :self)]
+                  (if (= t :keys) (map head-name (keys v)) (map #(head-name (take-of t %)) v)))
+    (:calls spec) (picks root (spec-files root (:calls spec) (:exclude spec)) (call-pick spec) spec)
+    (:fields spec) (picks root (spec-files root (:fields spec) (:exclude spec)) (lit-pick spec) spec)
+    (:spec-table spec) (table-first-column (section-lines (slurp (path root (:spec-table spec))) (:section spec)) (:first-word spec))
+    (:spec-spans spec) (let [t (slurp (path root (:spec-spans spec)))]
+                         (mapcat #(spans (str/join "\n" (section-lines t %))) (:sections spec)))
+    (:lines spec) (->> (str/split-lines (slurp (path root (:lines spec)))) (map str/trim)
+                       (remove #(or (= "" %) (str/starts-with? % "#"))))
+    (:list spec) (do (when (str/blank? (:reason spec)) (throw (ex-info ":list without a :reason" {})))
+                     (map head-name (:list spec)))
+    :else (throw (ex-info (str "unknown universe " (pr-str spec)) {}))))
+
+(defn level-heads
+  "[heads problems]: the level's heads, each once, in order"
+  [root lv]
+  (let [specs (let [u (:universe lv)] (if (map? u) [u] u))]
+    (reduce (fn [[hs ps] s]
+              (try [(into hs (universe root s)) ps]
+                   (catch Exception e [hs (conj ps (str "universe " (pr-str s) ": " (.getMessage e)))])))
+            [[] []] specs)))
+
+;; ---- entries
+
+(defn- pattern? [h] (instance? java.util.regex.Pattern h))
+
+(defn parse-entry
+  "{:head :pattern? :disp :ops :axes :note :problems}"
+  [e]
+  (let [[h d & more] e
+        [ops more] (if (= d :core) [(first more) (rest more)] [nil more])
+        axes (some #(when (map? %) %) more)
+        note (some #(when (string? %) %) more)
+        extra (remove #(or (map? %) (string? %)) more)]
+    {:head h :pattern? (pattern? h) :key (if (pattern? h) (str "#\"" h "\"") h) :disp d :ops ops :axes axes :note note
+     :problems (cond-> []
+                 (not (vector? e)) (conj "not a vector")
+                 (not (or (string? h) (pattern? h))) (conj "its head is neither a string nor a pattern")
+                 (not (contains? dispositions d)) (conj (str "disposition " (pr-str d) " is not one of :core :front :syntax :library"))
+                 (and (= d :core) (not (and (vector? ops) (seq ops)))) (conj ":core without a vector of operations")
+                 (seq extra) (conj (str "unknown parts " (pr-str (vec extra)))))}))
+
+(defn- entry-problems [axes cands {:keys [ops] :as en}]
+  (concat (:problems en)
+          (for [o ops :when (not (contains? (:ops cands) o))] (str "unknown candidate " o))
+          (for [[a v] (:axes en)
+                :let [vs (if (keyword? v) [v] v)]
+                p (if-not (contains? axes a)
+                    [(str "unknown axis " a)]
+                    (for [x vs :when (not (contains? (get axes a) x))] (str "unknown value " x " of axis " a)))]
+            p)))
+
+(defn check-level
+  "{:problems :heads :by} for one level, heads given (no reading)"
+  [axes cands heads lv]
+  (let [ens (map parse-entry (:entries lv))
+        names (filter (complement :pattern?) ens)
+        pats (filter :pattern? ens)
+        by-name (group-by :head names)
+        hs (distinct heads)
+        hset (set hs)
+        cover (fn [h] (if (contains? by-name h) [(first (by-name h))] (filter #(re-matches (:head %) h) pats)))
+        covers (into {} (map (fn [h] [h (cover h)]) hs))]
+    {:heads (count hs)
+     :by (frequencies (keep #(:disp (first (covers %))) hs))
+     :problems
+     (vec (concat
+           (for [[k xs] (group-by :key ens) :when (> (count xs) 1)] (str "entry " (pr-str k) ": duplicate"))
+           (for [en ens p (entry-problems axes cands en)] (str "entry " (pr-str (:key en)) ": " p))
+           (for [h hs :let [c (covers h)] :when (empty? c)] (str "head " (pr-str h) " has no entry"))
+           (for [h hs :let [c (covers h)] :when (> (count c) 1)]
+             (str "head " (pr-str h) " matches " (count c) " patterns: " (str/join " " (map :key c))))
+           (for [en names :when (not (contains? hset (:head en)))] (str "entry " (pr-str (:key en)) ": no such head (stale)"))
+           (for [en pats :when (not (some #(re-matches (:head en) %) (remove by-name hs)))]
+             (str "entry " (pr-str (:key en)) ": matches no head an entry by name leaves (stale)"))))}))
+
+;; ---- crops
+
+(defn- inv-file [root crop] (path root (str "test/core/inventory/" (name crop) ".edn")))
+
+(defn crops
+  "the crops of test/crops/crops.edn, in order"
+  [root]
+  (let [t (read-one (path root "test/crops/crops.edn"))]
+    (mapv :id (:crops t))))
+
+(defn vocab [root]
+  {:axes (read-one (path root "test/core/axes.edn"))
+   :cands (read-one (path root "test/core/candidates.edn"))})
+
+(defn- vocab-problems [{:keys [axes cands]}]
+  (concat
+   (for [[a vs] axes :when (not (and (keyword? a) (map? vs) (seq vs))) ] (str "axes.edn: axis " a " is not a map of values"))
+   (for [[o c] (:ops cands)
+         :let [d (when (symbol? o) (namespace o))]
+         p (concat (when-not (and d (contains? (:dialects cands) (symbol d))) [(str "no dialect " d)])
+                   (when (str/blank? (:doc c)) ["no :doc"])
+                   (for [[a v] (:axes c) :when (not (contains? (get axes a) v))] (str "unknown axis value " a " " v)))]
+     (str "candidates.edn: " o ": " p))))
+
+(defn check-inventory
+  "[[LEVEL result]...] problems prefixed; inv read, heads read from the tree"
+  [root vc crop inv]
+  (let [lvs (:levels inv)
+        pre (str (name crop) " ")]
+    (concat
+     (when (not= crop (:crop inv)) [[nil {:problems [(str pre ":crop is " (pr-str (:crop inv)))]}]])
+     (for [[k xs] (group-by :level lvs) :when (> (count xs) 1)] [k {:problems [(str pre "level " k " twice")]}])
+     (for [lv lvs]
+       (let [[hs ups] (level-heads root lv)
+             r (check-level (:axes vc) (:cands vc) hs lv)
+             lp (str pre (:level lv) ": ")]
+         [(:level lv) (assoc r :problems (vec (map #(str lp %)
+                                                 (concat ups
+                                                         (when (and (empty? ups) (empty? hs)) ["the universe is empty"])
+                                                         (when (str/blank? (:doc lv)) ["no :doc"])
+                                                         (:problems r)))))])))))
+
+(defn check [root names]
+  (let [vc (vocab root)
+        all (crops root)
+        cs (if (seq names) (map keyword names) all)
+        missing (for [c cs :when (not (.exists (File. ^String (inv-file root c))))] c)
+        rs (for [c cs :when (not (some #{c} missing))] [c (check-inventory root vc c (read-one (inv-file root c)))])]
+    {:problems (vec (concat (vocab-problems vc)
+                            (for [c cs :when (not (some #{c} all))] (str (name c) ": not a crop of test/crops/crops.edn"))
+                            (for [c missing] (str (name c) ": no test/core/inventory/" (name c) ".edn"))
+                            (for [[_ ls] rs [_ r] ls p (:problems r)] p)))
+     :summary (for [[c ls] rs [l r] ls :when l] [c l (:heads r) (:by r)])}))
+
+;; ---- negative controls
+
+(defn- mutate-level [inv i f] (update-in inv [:levels i :entries] f))
+
+(defn controls
+  "[[NAME ok? detail]...]: each mutation of crop's passing inventory must add exactly the problem it names"
+  [root crop]
+  (let [vc (vocab root)
+        inv (read-one (inv-file root crop))
+        base (vec (mapcat #(:problems (second %)) (check-inventory root vc crop inv)))
+        ;; the first level with an entry by name that no pattern also covers
+        lvs (vec (:levels inv))
+        [i en] (first (for [[i lv] (map-indexed vector lvs)
+                            :let [ens (:entries lv)
+                                  [hs] (level-heads root lv)
+                                  pats (filter (comp pattern? first) ens)]
+                            e ens
+                            :when (and (string? (first e)) (some #{(first e)} hs)
+                                       (not (some #(re-matches (first %) (first e)) pats)))]
+                        [i e]))
+        lvn (:level (get lvs i))
+        h (first en)
+        ;; a head a pattern covers alone, for the overlap's control
+        [j ph] (first (for [[j lv] (map-indexed vector lvs)
+                            :let [ens (:entries lv)
+                                  [hs] (level-heads root lv)
+                                  named (set (filter string? (map first ens)))
+                                  pats (filter (comp pattern? first) ens)]
+                            x hs
+                            :when (and (not (named x)) (= 1 (count (filter #(re-matches (first %) x) pats))))]
+                        [j x]))
+        run (fn [nm want inv']
+              (let [ps (vec (mapcat #(:problems (second %)) (check-inventory root vc crop inv')))
+                    added (remove (set base) ps)
+                    ok (and (= 1 (count added)) (str/includes? (first added) want))]
+                [nm ok (if ok (first added) (str "wanted one problem with " (pr-str want) ", got " (pr-str (vec added))))]))]
+    (if (or (seq base) (nil? en))
+      [["baseline" false (if (seq base) (str (count base) " problem(s) before any mutation") "no entry by name to mutate")]]
+      [(run "head removed" (str lvn ": head " (pr-str h) " has no entry")
+            (mutate-level inv i (fn [es] (vec (remove #(= h (first %)) es)))))
+       (run "unknown candidate" "unknown candidate core/no-such-operation"
+            (mutate-level inv i (fn [es] (conj (vec (remove #(= h (first %)) es)) [h :core '[core/no-such-operation]]))))
+       (run "duplicate" (str "entry " (pr-str h) ": duplicate")
+            (mutate-level inv i (fn [es] (conj (vec es) en))))
+       (run "stale" "entry \"arbace-control-no-such-head\": no such head (stale)"
+            (mutate-level inv i (fn [es] (conj (vec es) ["arbace-control-no-such-head" :library]))))
+       (run "unknown axis value" "unknown value :no-such-value of axis :state"
+            (mutate-level inv i (fn [es] (conj (vec (remove #(= h (first %)) es)) [h :library {:state :no-such-value}]))))
+       (run "stale pattern" "matches no head an entry by name leaves (stale)"
+            (mutate-level inv i (fn [es] (conj (vec es) [#"arbace-control-no-such-head-[0-9]+" :library]))))
+       (if ph
+         (run "patterns overlap" (str (name (:level (get lvs j))) ": head " (pr-str ph) " matches 2 patterns")
+              (mutate-level inv j (fn [es] (conj (vec es) [(re-pattern (java.util.regex.Pattern/quote ph)) :library]))))
+         ["patterns overlap" true "no pattern in this inventory: not applicable"])])))
+
+;; ---- main
+
+(defn- level-of [inv lv] (some #(when (= (keyword lv) (:level %)) %) (:levels inv)))
+
+(defn -main [& args]
+  (case (first args)
+    "check" (let [[_ root & cs] args
+                  {:keys [problems summary]} (check root cs)]
+              (doseq [[c l n by] summary]
+                (println (str "   " (name c) " " l ": " n " heads; "
+                              (str/join ", " (for [d [:core :front :syntax :library] :when (get by d)] (str (get by d) " " (name d)))))))
+              (doseq [p problems] (println (str "   " p)))
+              (println (str "core.inventory: " (count summary) " level(s), " (count problems) " problem(s)"))
+              (when (seq problems) (System/exit 1)))
+    "controls" (let [[_ root & cs] args
+                     rs (for [c cs [nm ok d] (controls root (keyword c))] [c nm ok d])]
+                 (doseq [[c nm ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " c ": " nm ": " d)))
+                 (println (str "core.inventory controls: " (count (remove #(nth % 2) rs)) " failed of " (count rs)))
+                 (when (or (empty? rs) (some #(not (nth % 2)) rs)) (System/exit 1)))
+    ("heads" "todo") (let [[cmd root c lv] args
+                           inv (read-one (inv-file root (keyword c)))
+                           l (or (level-of inv lv) (throw (ex-info (str "no level " lv) {})))
+                           [hs ps] (level-heads root l)
+                           ens (map parse-entry (:entries l))
+                           names (set (map :head (remove :pattern? ens)))
+                           pats (filter :pattern? ens)]
+                       (doseq [p ps] (binding [*out* *err*] (println p)))
+                       (doseq [h (distinct hs)
+                               :when (or (= cmd "heads")
+                                         (not (or (names h) (some #(re-matches (:head %) h) pats))))]
+                         (println h)))
+    (do (println "usage: core.inventory check ROOT [CROP...] | controls ROOT CROP... | heads ROOT CROP LEVEL | todo ROOT CROP LEVEL")
+        (System/exit 2))))

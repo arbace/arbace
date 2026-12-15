@@ -1,0 +1,129 @@
+;; CR0's pilot (doc/core/PLAN.md §2.3, CR0.3): WebAssembly's inventory. Read by test/core/inventory.ae; the format is its
+;; docstring's.
+;;
+;; Three levels, all from the crop's own sources: the module's items (doc/wasm/SPEC.md §2's table), the structured instructions
+;; the decoder keeps for itself (arbace/repr/wasm/text.ae's label-kws), and the instruction table (arbace/repr/wasm/ops.ae's rows,
+;; generated from WebAssembly/spec at wg-3.0 and the proposals built beyond it). Wasm is the one crop with both memory worlds in
+;; one module: a flat linear memory and, since 3.0, GC's managed structs and arrays.
+
+{:crop :wasm
+ :levels
+ [{:level :items
+   :doc "a module's items, each a list headed by a wasm/ symbol (doc/wasm/SPEC.md §2)"
+   :universe {:spec-table "doc/wasm/SPEC.md" :section "2" :first-word true}
+   :entries
+   [["wasm/type" :core [type/fn type/struct type/array] "a function, struct or array type"]
+    ["wasm/rec" :core [type/struct] {:typing :structural} "a recursive group: types equal by structure, the group canonicalized (isorecursive)"]
+    ["sub" :core [type/struct] {:typing #{:structural :nominal-erased}} "declared subtyping, final or open, checked structurally"]
+    ["exact" :core [type/ref] {:typing :structural} "an exact heap type: no subtype matches (custom descriptors)"]
+    ["wasm/import" :core [unit/import] {:linking :instantiation}]
+    ["wasm/func" :core [core/func]]
+    ["wasm/table" :core [obj/array-new] {:memory :managed} "a table of references; call_indirect calls through one"]
+    ["wasm/memory" :core [flat/memory] {:memory :flat}]
+    [#"struct\.new(_default)?_desc" :core [obj/new] {:memory :managed} "listed in §2 for the descriptors; classified as the instructions are"]
+    ["ref.get_desc" :core [obj/tag] {:typing :dynamic}]
+    ["ref.cast_desc_eq" :core [obj/cast]]
+    [#"br_on_cast_desc_eq(_fail)?" :core [obj/is scf/break]]
+    ["wasm/tag" :core [obj/class] "an exception tag: the type of what a throw carries"]
+    ["wasm/global" :core [place/cell] {:state :place-write} "mutable or not; imported and exported globals are shared places"]
+    ["wasm/export" :core [unit/export]]
+    ["wasm/start" :core [unit/init] {:linking :instantiation}]
+    ["wasm/elem" :core [core/const] {:state :value} "a segment of references: a table's initial contents, or passive"]
+    ["wasm/datacount" :syntax "the binary's count of data segments, for one-pass validation"]
+    ["wasm/data" :core [core/const flat/copy] "a segment of bytes: copied into memory at instantiation, or passive for memory.init"]
+    [#"wasm/(custom|names)" :syntax "custom sections and names: for tools and the printer, no semantics"]]}
+
+  {:level :structured
+   :doc "the structured instructions the decoder keeps for itself, each with its block type and body"
+   :universe {:def "arbace/repr/wasm/text.ae" :name label-kws}
+   :entries
+   [["block" :core [scf/block] {:control :structured} "a label at its end: br to it exits"]
+    ["loop" :core [scf/loop] {:control :structured} "a label at its start: br to it is the next iteration"]
+    ["if" :core [scf/if] {:control :structured}]
+    ["try_table" :core [dc/try] {:control :exceptions} "catch clauses branch to labels outside, by tag or any, with the exception reference or without"]]}
+
+  {:level :instructions
+   :doc "the instruction table (arbace/repr/wasm/ops.ae's rows): Wasm 3.0, the threads, wide arithmetic and custom descriptors"
+   :universe {:def "arbace/repr/wasm/ops.ae" :name rows :take 2}
+   :entries
+   [;; control
+    ["unreachable" :core [core/trap] {:control :trap}]
+    ["nop" :syntax "no operation"]
+    [#"throw(_ref)?" :core [dc/throw] {:control :exceptions}]
+    [#"br|br_if" :core [scf/break scf/continue] {:control :structured} "to a block's label an exit, to a loop's the next iteration"]
+    ["br_table" :core [scf/switch scf/break] {:control :structured}]
+    ["return" :core [core/return]]
+    ["call" :core [core/call] {:dispatch :direct}]
+    ["call_indirect" :core [core/call-indirect] {:dispatch :indirect} "through a table, the callee's type checked at the call (a trap)"]
+    ["call_ref" :core [core/call-indirect] {:dispatch :indirect}]
+    [#"return_call(_indirect|_ref)?" :core [core/tail-call] {:control :tail-calls}]
+    [#"drop|local\.(get|set|tee)" :front "the stack machine's and its locals: SSA values after the front (no local's address is taken)"]
+    ["select" :core [core/select] {:state :value}]
+    ["global.get" :core [place/get] {:state :place-read}]
+    ["global.set" :core [place/set] {:state :place-write}]
+
+    ;; tables: managed arrays of references
+    ["table.get" :core [obj/array-get] {:state :place-read}]
+    ["table.set" :core [obj/array-set] {:state :place-write}]
+    ["table.size" :core [obj/array-len] {:state :value}]
+    ["table.grow" :core [obj/array-new obj/array-copy] {:memory :managed} "a table grown in place; -1 when it cannot"]
+    [#"table\.(fill|copy|init)" :core [obj/array-copy] {:state :place-write}]
+    [#"elem\.drop|data\.drop" :core [place/set] {:state :place-write} "a passive segment emptied"]
+
+    ;; linear memory
+    [#"[if](32|64)\.load(8_[su]|16_[su]|32_[su])?" :core [flat/load] {:state :place-read :memory :flat} "a trap out of bounds"]
+    [#"[if](32|64)\.store(8|16|32)?" :core [flat/store] {:state :place-write :memory :flat}]
+    [#"memory\.(size|grow)" :core [flat/grow] {:memory :flat} "pages; -1 when it cannot grow"]
+    [#"memory\.(init|copy|fill)" :core [flat/copy] {:memory :flat}]
+
+    ;; numbers
+    [#"[if](32|64)\.const" :core [core/const] {:state :value}]
+    [#"i(32|64)\.(eqz|eq|ne|lt_[su]|gt_[su]|le_[su]|ge_[su])|f(32|64)\.(eq|ne|lt|gt|le|ge)" :core [num/cmp]]
+    [#"i(32|64)\.(clz|ctz|popcnt|rotl|rotr)" :core [num/bits]]
+    [#"i(32|64)\.(add|sub|mul|and|or|xor|shl|shr_[su])" :core [num/int] {:numerics :wrap}]
+    [#"i(32|64)\.(div|rem)_[su]" :core [num/int] {:numerics :wrap :control :trap} "a trap on zero, and div_s on overflow"]
+    [#"i64\.(add128|sub128|mul_wide_[su])" :core [num/int core/tuple] {:numerics :wrap} "wide arithmetic: 128 bits as two 64-bit halves"]
+    [#"f(32|64)\.(add|sub|mul|div)" :core [num/float] {:numerics :ieee}]
+    [#"f(32|64)\.(abs|neg|ceil|floor|trunc|nearest|sqrt|min|max|copysign)" :core [num/math] {:numerics :ieee} "min and max propagate NaN, unlike C's fmin"]
+    [#"i32\.wrap_i64|i(32|64)\.extend(8|16|32)?_(i32_)?s|i64\.extend_i32_u|[if](32|64)\.reinterpret_[if](32|64)|f32\.demote_f64|f64\.promote_f32|f(32|64)\.convert_i(32|64)_[su]"
+     :core [num/conv]]
+    [#"i(32|64)\.trunc_f(32|64)_[su]" :core [num/conv] {:control :trap} "a trap when the value does not fit"]
+    [#"i(32|64)\.trunc_sat_f(32|64)_[su]" :core [num/conv] "saturating"]
+
+    ;; references and GC
+    ["ref.null" :core [core/const] {:state :value}]
+    ["ref.is_null" :core [obj/is] {:typing :dynamic}]
+    ["ref.func" :core [core/fn-ref] {:state :value}]
+    ["ref.eq" :core [obj/eq] {:state :value}]
+    ["ref.as_non_null" :core [obj/cast] "a trap on null"]
+    [#"br_on_(null|non_null|cast|cast_fail)" :core [obj/is scf/break] {:typing :dynamic}]
+    [#"struct\.new(_default)?" :core [obj/new] {:memory :managed}]
+    [#"struct\.get(_[su])?" :core [obj/get] {:state :place-read} "_s, _u: a packed i8 or i16 field extended"]
+    ["struct.set" :core [obj/set] {:state :place-write}]
+    [#"array\.new(_default|_fixed|_data|_elem)?" :core [obj/array-new] {:memory :managed}]
+    [#"array\.get(_[su])?" :core [obj/array-get] {:state :place-read}]
+    ["array.set" :core [obj/array-set] {:state :place-write}]
+    ["array.len" :core [obj/array-len] {:state :value}]
+    [#"array\.(fill|copy|init_data|init_elem)" :core [obj/array-copy] {:state :place-write}]
+    ["ref.test" :core [obj/is] {:typing :dynamic}]
+    ["ref.cast" :core [obj/cast] "a trap when it fails"]
+    [#"any\.convert_extern|extern\.convert_any" :core [bound/handle] {:memory :managed} "a host's reference taken in, or given out"]
+    [#"ref\.i31|i31\.get_[su]" :core [obj/box] "a 31-bit integer as an unboxed reference"]
+    [#"struct\.new(_default)?_desc" :core [obj/new] {:memory :managed} "custom descriptors: a struct with its descriptor"]
+    ["ref.get_desc" :core [obj/tag] {:typing :dynamic}]
+    ["ref.cast_desc_eq" :core [obj/cast]]
+    [#"br_on_cast_desc_eq(_fail)?" :core [obj/is scf/break] {:typing :dynamic}]
+
+    ;; SIMD (0xfd): lanes of 128 bits
+    [#"v128\.load(8x8_[su]|16x4_[su]|32x2_[su]|(8|16|32|64)_splat|(8|16|32|64)_lane|32_zero|64_zero)?" :core [flat/load num/vector] {:numerics :vector}]
+    [#"v128\.store((8|16|32|64)_lane)?" :core [flat/store num/vector] {:numerics :vector}]
+    ["v128.const" :core [core/const] {:numerics :vector}]
+    [#"(v128|[if](8x16|16x8|32x4|64x2))\.(?!load|store|const)(?!.*relaxed).*" :core [num/vector] {:numerics :vector}]
+    [#"[if](8x16|16x8|32x4|64x2)\.relaxed_.*" :core [num/vector] {:numerics :vector :undefined :defined-or-trap}
+     "relaxed SIMD: the result one of a set the platform picks, deterministic on one platform"]
+
+    ;; threads (0xfe)
+    [#"memory\.atomic\.(notify|wait32|wait64)" :core [conc/wait] {:concurrency :c11}]
+    ["atomic.fence" :core [conc/fence] {:concurrency :c11}]
+    [#"i(32|64)\.atomic\.(load|store|rmw(8|16|32)?\.(add|sub|and|or|xor|xchg|cmpxchg)).*" :core [conc/atomic] {:concurrency :c11}
+     "sequentially consistent, on shared memories"]]}]}
