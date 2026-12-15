@@ -1,0 +1,175 @@
+;; CR0.4's Java inventory (doc/core/PLAN.md §2.3). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Java is held as the Java forms (doc/classes/SPEC.md): Clojure forms extended with class declarations and starred special forms,
+;; compiled by arbace.classes (analyze, lower, interp) and translated ahead of time by j2g. Five levels, from the front's own code:
+;;  - :members, a class body's member forms: parse.ae's parse-member* dispatch.
+;;  - :code, the heads of code the analyzer takes itself: analyze.ae's analyze-op case (the starred specials of SPEC §9.5, the Clojure
+;;    specials it compiles with Java's meaning, and those it rewrites through arbace.classes.lower). Every other head is a core
+;;    operator (:operators), a method call written as sugar, or a macro expanded first.
+;;  - :macros, the Java forms' macros (core_classes.ae): defclass, label, switch, lambda, ... expand to the starred specials.
+;;  - :operators, the core vars analyze.ae's core-op-node compiles as instructions when the operands are primitive (§5.4, §5.5):
+;;    its tables arith-ops, conversions, checked-conversions and comparisons, and a list of the names its cond tests one by one.
+;;  - :nodes, the analyzed nodes (the front's lowered representation), from their consumer's dispatch: interp.ae's build-op methods,
+;;    which make the evaluator's CF nodes (Compiler.ae's Compiler$CF$*: a class per node, about 90, not a level of their own: no
+;;    universe shape names them, and each is made by one build-op method). j2g reads the same analyzed nodes.
+;; Types are not a level: a form's types are metadata tags and descriptors, resolved by the analyzer (generics erased by the
+;; converter: :front), with no head of their own.
+;;
+;; How Java lands on the candidates: evaluation left to right (:order-specified), types nominal and erased (casts obj/cast, checks
+;; obj/is), virtual calls disp/table and interface calls disp/by-type, exceptions dc/try, dc/throw and dc/finally, synchronized
+;; conc/monitor (the proposal of jvm) under the JMM, lambdas and method references obj/closure over an obj/class made at analysis
+;; (not invokedynamic: the interpreter and j2g need no disp/link, which is the class files' semantics), int and long num/int wrapping,
+;; float and double IEEE, strings UTF-16 (concatenation str/concat), switch on int, string, enum and patterns scf/switch with obj/is.
+
+{:crop :java
+ :levels
+ [{:level :members
+   :doc "a class body's member forms: parse.ae's parse-member*"
+   :universe {:case "arbace/classes/parse.ae" :fn parse-member* :on [(first f)]}
+   :entries
+   [["field" :core [obj/class] {:memory :managed}
+     "an instance field (a slot of the object's layout, zeroed) or a static one (a slot of the class, initialized by <clinit>); volatile: :jmm"]
+    ["method" :core [core/func obj/class] {:dispatch #{:virtual :interface} :typing :nominal-erased}
+     "entered in the class's vtable (overriding by erased signature, bridges derived) or called directly (static, private)"]
+    ["constructor" :core [core/func obj/new] {:evaluation :order-specified}
+     "super(...) or this(...) first, then the field initializers and initializer blocks in order, then the body"]
+    ["initializer" :core [core/func] {:evaluation :order-specified} "an instance initializer, run by each constructor calling super"]
+    ["static-initializer" :core [unit/init] {:linking :closed-world}
+     "the class's <clinit>: run once on its first active use (JLS 12.4.2), its superclass's first; a recursive request sees the class half initialized"]
+    ["constants" :core [obj/new unit/init] {:linking :closed-world} "an enum's constants: instances made by <clinit>, in order"]
+    ["defclass" :core [obj/class] {:memory :managed} "a member class (static nested, or inner with an outer instance)"]]}
+
+  {:level :code
+   :doc "the heads analyze.ae's analyze-op takes itself"
+   :universe {:case "arbace/classes/analyze.ae" :fn analyze-op :on [op]}
+   :entries
+   [["do" :core [scf/seq] {:evaluation :order-specified} "a block"]
+    ["if" :core [scf/if] {:control :structured} "the statement and the ternary: a boolean condition (JLS 15.25's typing of the branches derived)"]
+    ["let*" :core [scf/scope place/set] {:state #{:value :place-write}} "locals, mutable when ^:mutable (a frame slot; a captured one must be effectively final)"]
+    ["loop*" :core [scf/loop scf/scope] {:control :structured} "for and do-while loops are loop* with recur"]
+    ["recur" :core [scf/continue] {:control :structured} "continue's meaning here: allowed anywhere, not only in tail position (SPEC §9.5)"]
+    ["quote" :core [core/const] {:state :value}]
+    ["set!" :core [place/set obj/set] {:state :place-write :evaluation :order-specified} "a local, a field (instance or static) or a var; compound assignment is set! of an operator"]
+    ["." :core [core/call disp/table disp/by-type obj/get] {:dispatch #{:direct :virtual :interface} :typing :nominal-erased}
+     "a method call or a field: the overload chosen by the front (JLS 15.12.2 on erased types) and written by the converter; the call virtual, interface, special or static"]
+    ["new" :core [obj/new obj/array-new] {:memory :managed} "an instance (the constructor chosen by the front) or an array (new int/2 n m)"]
+    ["throw" :core [dc/throw] {:control :exceptions} "null thrown is a NullPointerException"]
+    ["try" :core [dc/try dc/finally] {:control #{:exceptions :defer}}
+     "catch by class (multi-catch a union), finally run on every exit (a return, break or continue through it; finally's own jump overrides)"]
+    ["super." :core [core/call] {:dispatch :direct} "super(...): the superclass's constructor, special invocation"]
+    ["this." :core [core/call] {:dispatch :direct} "this(...): another constructor of the class"]
+    ["class-literal*" :core [core/const obj/tag] {:state :value} "T.class"]
+    ["label*" :core [scf/block] {:control :structured} "a labelled statement"]
+    ["break*" :core [scf/break] {:control :structured} "break, to a label; (break :L v) is yield from a switch expression"]
+    ["continue*" :core [scf/continue] {:control :structured}]
+    ["return*" :core [core/return] {:control :structured} "through the enclosing finally blocks"]
+    ["class*" :core [obj/class obj/closure] {:memory :managed} "a local or anonymous class here (:local, :anon): captures the effectively final locals and the outer instance"]
+    ["java-str*" :core [str/concat] {:strings :utf-16 :evaluation :order-specified} "string concatenation: each operand's String.valueOf (null as \"null\"), left to right"]
+    ["java-assert*" :core [scf/if dc/throw] {:control :exceptions} "run only when the class's assertions are enabled (desiredAssertionStatus): an AssertionError"]
+    ["for-each*" :core [scf/loop disp/by-type] {:control :structured :dispatch :interface} "over an array by index, or an Iterable's iterator"]
+    ["if-instance*" :core [obj/is scf/if] {:typing :nominal-erased} "instanceof with a pattern: type, record deconstruction, the bindings in the true branch"]
+    ["with-resources*" :core [dc/try dc/finally] {:control #{:exceptions :defer}} "resources closed in reverse order on every exit, close's exceptions suppressed onto the primary"]
+    ["switch*" :core [scf/switch obj/is] {:control :structured}
+     "on int-like values, strings (hashCode then equals), enums (by ordinal), or patterns with guards; statement or expression, arrows or fall-through; a null selector a NullPointerException unless case null; an expression's exhaustiveness checked by the front, a MatchException at run time"]
+    ["lambda*" :core [obj/closure obj/class] {:memory :managed}
+     "an instance of the functional interface made by a class the analysis declares, capturing effectively final locals (javac links it by invokedynamic and LambdaMetafactory; the forms' semantics does not)"]
+    ["method-ref*" :core [obj/closure] {:dispatch #{:direct :virtual :interface}} "C::m, x::m (the receiver evaluated and null-checked once), C::new, T[]::new"]
+    [#"fn\*|letfn\*|case\*|def|var|reify\*" :front "Clojure's forms in class bodies: rewritten into Java forms by arbace.classes.lower (SPEC §5.13), then analyzed"]
+    ["deftype*" :front "compiled and defined by arbace.lang.Compiler while the code is analyzed; its value nil"]
+    [#"monitor-(enter|exit)" :front "rejected by the front: synchronized is the locking operator (a monitor node with its finally)"]]}
+
+  {:level :macros
+   :doc "the Java forms' macros: core_classes.ae's defmacro forms"
+   :universe {:calls ["arbace/core_classes.ae"] :heads [defmacro] :arg 1}
+   :entries
+   [[#"core_classes\.ae (defclass|defclasses|anon|letclass): .*" :front "class* forms: a top-level class or several (cycles), an anonymous or local class"]
+    [#"core_classes\.ae (defmodule|defpackage): .*" :front "module-info and package-info: declarations, no code"]
+    [#"core_classes\.ae (label|break|continue|return|switch|lambda|method-ref|java-str|java-assert|for-each|with-resources|if-instance): .*"
+     :front "the starred special form of the same name (:code)"]
+    ["core_classes.ae when-instance: when-instance" :front "if-instance* without an else"]
+    ["core_classes.ae defop: defop" :syntax "defines the typed operators' functions with their :inline expansions (SPEC §5.4)"]]}
+
+  {:level :operators
+   :doc "the core vars analyze.ae's core-op-node compiles as instructions"
+   :universe [{:def "arbace/classes/analyze.ae" :name arith-ops :take :keys}
+              {:def "arbace/classes/analyze.ae" :name conversions :take :keys}
+              {:def "arbace/classes/analyze.ae" :name checked-conversions :take :keys}
+              {:def "arbace/classes/analyze.ae" :name comparisons}
+              {:list ["zero?" "pos?" "neg?" "=" "not=" "not" "nil?" "some?" "identical?" "instance?" "cast" "aget" "aset" "alength"
+                      "and" "or" "locking" "boolean"]
+               :reason "core-op-node's cond tests these names one by one with = and literal sets, not through a table"}]
+   :entries
+   [[#"unchecked-(add|subtract|multiply|divide|remainder|negate|inc|dec)-int|bit-(and|or|xor|not|shift-left|shift-right)-int|unsigned-bit-shift-right-int"
+     :core [num/int] {:numerics :wrap} "int arithmetic: 32 bits, two's complement; division by zero an ArithmeticException, MIN_VALUE / -1 wraps; shift counts masked to 5 bits"]
+    [#"unchecked-(add|subtract|multiply|divide|remainder|negate|inc|dec)" :core [num/int num/float] {:numerics #{:wrap :ieee}}
+     "long arithmetic, wrapping; unchecked-divide and -remainder are double when an operand is a Double or Float (Clojure's rule)"]
+    [#"bit-(and|or|xor|not|and-not|shift-left|shift-right)|unsigned-bit-shift-right" :core [num/int] {:numerics :wrap} "on long (int operands widened); shift counts masked to 6 bits"]
+    [#"unchecked-(add|subtract|multiply|divide|remainder|negate)-float" :core [num/float] {:numerics :ieee} "float arithmetic, rounded to float at each step"]
+    [#"[-+*]|inc|dec|quot|rem" :core [num/int num/float] {:numerics #{:checked :ieee}}
+     "Clojure's checked operators on primitives: long overflow an ArithmeticException, double IEEE"]
+    [#"unchecked-(int|long|short|byte|char|float|double)" :core [num/conv] {:numerics :wrap} "Java's casts: narrowing truncates, float to int saturates (NaN 0)"]
+    [#"int|long|short|byte|char|float|double" :core [num/conv] {:numerics :checked} "RT's checked casts: out of range an IllegalArgumentException"]
+    [#"<|<=|>|>=|==|zero\?|pos\?|neg\?" :core [num/cmp] {:numerics :ieee} "numeric comparison after binary promotion; NaN unordered"]
+    [#"=|not=" :core [num/cmp obj/equal] {:state :value} "== of two primitives (numbers or booleans); else Clojure's = (Util.equiv)"]
+    ["not" :core [num/int] {:state :value} "boolean negation"]
+    [#"nil\?|some\?|identical\?" :core [obj/eq] {:state :value} "reference identity, null"]
+    ["instance?" :core [obj/is] {:typing :nominal-erased} "instanceof: false for null; a generic type is erased"]
+    ["cast" :core [obj/cast] {:typing :nominal-erased} "a checked cast (a ClassCastException) or a primitive conversion"]
+    ["aget" :core [obj/array-get] {:state :place-read :undefined :defined-or-trap} "an ArrayIndexOutOfBoundsException out of bounds"]
+    ["aset" :core [obj/array-set] {:state :place-write :undefined :defined-or-trap} "an ArrayStoreException for a wrong element class"]
+    ["alength" :core [obj/array-len] {:state :value}]
+    [#"and|or" :core [scf/if] {:control :structured} "short-circuit && and ||"]
+    ["locking" :core [conc/monitor dc/finally] {:concurrency :jmm :control :defer} "synchronized (x) { ... }: the monitor entered, released on every exit"]
+    ["boolean" :core [num/conv] {:state :value} "a Boolean unboxed"]]}
+
+  {:level :nodes
+   :doc "the analyzed nodes, as interp.ae's build-op methods make CF nodes of them"
+   :universe {:calls ["arbace/classes/interp.ae"] :heads [defmethod] :arg 2 :match {1 build-op}}
+   :entries
+   [["default" :front "no node: an op the interpreter does not take, an error when the method is built"]
+    [#"const|none" :core [core/const] {:state :value} "a constant (strings interned, JLS 3.10.5); none: null, or no value"]
+    ["local" :core [scf/scope] {:state :place-read} "a frame slot by its type's channel"]
+    ["set-local" :core [place/set] {:state :place-write}]
+    [#"this-path|outer-param-path" :core [obj/get] {:state :place-read} "the enclosing instances through this$0 fields"]
+    ["class-lit" :core [core/const obj/tag] {:state :value}]
+    ["convert" :core [num/conv obj/box] {:numerics #{:wrap :ieee}} "widening, narrowing, boxing and unboxing (JLS 5.1)"]
+    ["null-checked" :core [obj/eq dc/throw] {:control :exceptions} "a NullPointerException for null (a qualified new, a method reference's receiver)"]
+    ["cast" :core [obj/cast] {:typing :nominal-erased}]
+    ["instance?" :core [obj/is] {:typing :nominal-erased}]
+    ["arith" :core [num/int num/float] {:numerics #{:wrap :checked :ieee}} "by family: int and long wrap, Clojure's exact family checked, float and double IEEE"]
+    ["compare" :core [num/cmp]]
+    ["not" :core [num/int] {:state :value}]
+    [#"nil\?|identical\?" :core [obj/eq] {:state :value}]
+    ["bool=" :core [num/cmp] {:state :value}]
+    [#"and|or|if" :core [scf/if] {:control :structured}]
+    ["do" :core [scf/seq] {:evaluation :order-specified}]
+    ["let" :core [scf/scope place/set] {:state :place-write}]
+    ["loop" :core [scf/loop] {:control :structured}]
+    ["label" :core [scf/block] {:control :structured}]
+    ["break" :core [scf/break] {:control :structured} "with a value: a switch expression's yield"]
+    ["recur" :core [scf/continue] {:control :structured}]
+    ["return" :core [core/return]]
+    ["throw" :core [dc/throw] {:control :exceptions}]
+    ["try" :core [dc/try dc/finally] {:control #{:exceptions :defer}}]
+    ["monitor" :core [conc/monitor dc/finally] {:concurrency :jmm} "locking: an object's monitor around a region"]
+    ["assert" :core [scf/if dc/throw] {:control :exceptions}]
+    ["invoke" :core [core/call disp/table disp/by-type obj/send] {:dispatch #{:direct :virtual :interface}}
+     "by kind: static and special calls direct, virtual through the vtable, interface by the receiver's class; a method of a class outside the interpreted world through reflection (CallR)"]
+    ["new" :core [obj/new] {:memory :managed}]
+    ["ctor-call" :core [core/call] {:dispatch :direct} "super(...) or this(...)"]
+    [#"get-static|set-static" :core [obj/get obj/set unit/init] {:linking :closed-world} "a static field; the class initialized first (JLS 12.4.1)"]
+    ["get-field" :core [obj/get] {:state :place-read} "volatile fields under :jmm"]
+    ["set-field" :core [obj/set] {:state :place-write}]
+    ["var-deref" :core [unit/var place/dynamic] {:linking :late-bound} "a Clojure var's value from Java forms code (SPEC §5.13)"]
+    ["var-invoke" :core [unit/var core/call-indirect] {:linking :late-bound :dispatch :indirect}]
+    ["fi-adapter" :core [obj/closure] {:dispatch :interface} "a Clojure fn adapted to a functional interface"]
+    [#"new-array|array-init" :core [obj/array-new] {:memory :managed} "zeroed, or from initializers; a negative length a NegativeArraySizeException"]
+    ["aget" :core [obj/array-get] {:state :place-read :undefined :defined-or-trap}]
+    ["aset" :core [obj/array-set] {:state :place-write :undefined :defined-or-trap}]
+    ["alength" :core [obj/array-len]]
+    ["java-str" :core [str/concat] {:strings :utf-16}]
+    ["for-each" :core [scf/loop disp/by-type] {:control :structured}]
+    ["if-instance" :core [obj/is scf/if] {:typing :nominal-erased}]
+    ["switch" :core [scf/switch obj/is] {:control :structured} "kinds int, string, enum and pattern (Compiler$CF$Switch)"]
+    ["lambda" :core [obj/closure obj/class] {:memory :managed} "MakeLambda: an instance of a class made per lambda, the captures as slots"]
+    ["method-ref" :core [obj/closure] {:memory :managed}]]}]}
