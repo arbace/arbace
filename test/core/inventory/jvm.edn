@@ -1,0 +1,143 @@
+;; CR0.4: the JVM class-file crop's inventory (crop :jvm). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Five levels, each a head of the crop's own forms (doc/jvm/SPEC.md, arbace/repr/jvm/): the class file's items, the constant
+;; pool's kinds, the attributes, the StackMapTable frames, the 202 opcodes. The cut: the :full layer (the file's own numbers) and
+;; the symbolic layer (JV2, references as data) share their heads, so each head is classified once, at the symbolic layer's
+;; meaning. Left out, as they are data inside an item and no operation: the annotation element values' tags (B C D F I J S Z s e c
+;; @ [), the verification types (:top :int ... :object :uninit), and the instructions' operand kinds (ops.ae's :s1 ... :wide).
+;;
+;; What the crop is, for the core: a class file is a nominal-erased, late-bound class (loaded, linked and initialized on first
+;; use) holding methods of a stack machine. The front (verification, the constant pool's resolution, the stack's values named,
+;; locals as SSA values) is :front, as Wasm's; what remains are Java's own operations: object model, virtual and interface
+;; dispatch, invokedynamic's linkage, exceptions that unwind, monitors under the JMM.
+;;
+;; Universes: the pool by symbolic.ae's `resolver` (the case a pool entry's head), the attributes by symbolic.ae's `lift-items`
+;; (the case on an attribute's head), the frames by full.ae's `write-frame`, the opcodes by ops.ae's `table`. The items level has
+;; no dispatch that names them (the decoder builds them in one function, the encoder destructures positions): an explicit list.
+
+{:crop :jvm
+ :levels
+ [{:level :pool
+   :doc "the constant pool's kinds, the head of a :full entry (symbolic.ae's resolver, the case on an entry's head; SPEC §2.1)"
+   :universe {:case "arbace/repr/jvm/symbolic.ae" :fn resolver :on [h]}
+   :entries
+   [["Utf8" :front "modified UTF-8 names and strings, a pool's own text"]
+    [#"Integer|Float|Long|Double" :core [core/const] {:state :value :numerics #{:wrap :ieee}} "ldc's numeric constants; Long and Double take two pool slots"]
+    ["String" :core [str/const] {:strings :utf-16 :state :value} "a string constant: ldc resolves it to an interned java.lang.String"]
+    ["Class" :front {:linking :late-bound} "a class by name, resolved when first used by an instruction; an ldc of one is an obj/class value"]
+    [#"Fieldref|Methodref|InterfaceMethodref" :front {:linking :late-bound} "a member by class, name and descriptor, resolved at first use (JVMS 5.4.3), the check of access and of the member's existence a late error"]
+    ["NameAndType" :front "the name and descriptor half of a member or a dynamic reference"]
+    ["MethodHandle" :core [core/fn-ref] {:dispatch :indirect :linking :late-bound} "a direct handle to a member (getfield ... invokeinterface by its kind 1-9), a function value; ldc and bootstrap arguments make them"]
+    ["MethodType" :core [type/fn] {:typing :nominal-erased} "a method descriptor as a value"]
+    ["Dynamic" :core [disp/link core/const] {:dispatch :by-name :linking :late-bound :state :value} "a constant computed once by a bootstrap method (condy)"]
+    ["InvokeDynamic" :core [disp/link] {:dispatch :by-name :linking :late-bound} "a call site linked on its first execution by a bootstrap method"]
+    [#"Module|Package" :front {:linking :late-bound} "names in module-info"]]}
+
+  {:level :items
+   :doc "the class file's items and the symbolic layer's sections, each a head of the forms (SPEC §2, §3, §7)"
+   :universe {:list ["jvm/class-file" "jvm/class" "pool" "fields" "field" "methods" "method" "attrs" "component" "insns" "handlers"
+                     "trailing" "unreferenced" "choices" "method-order" "pins"]
+              :reason "no consumer dispatches on them: full.ae's decode builds them in one function and encode destructures them by position; SPEC §2 shows them in a code block, not a table"}
+   :entries
+   [[#"jvm/class(-file)?" :core [obj/class unit/module] {:typing :nominal-erased :linking :late-bound :dispatch #{:virtual :interface}}
+     "a class or interface: its super, interfaces, members and flags; loaded by name, linked and initialized on first use (class loading is the late binding); the module-info class is a unit/module"]
+    ["pool" :front "the constant pool: symbolic references resolved on first use and cached; the symbolic layer implies it, and each kind is classified at the pool level"]
+    ["fields" :syntax "the list of fields"]
+    ["field" :core [place/cell unit/var] {:state :place-write :memory :managed} "an instance field is a place of its object, a static one a class variable (unit/var); volatile is an access flag, a conc/atomic ordering on every access (finding)"]
+    ["methods" :syntax "the list of methods"]
+    ["method" :core [core/func disp/table] {:dispatch #{:virtual :direct :interface}} "a function with a name and a descriptor, in the class's virtual or interface table unless static, private or <init>; abstract and native methods have no Code"]
+    ["attrs" :syntax "the list of attributes, a class's, member's, Code's or component's"]
+    ["component" :core [obj/get] {:state :place-read} "a record's component: a name, a descriptor, its accessor and its field are the class's own members; the component only tells reflection and the canonical constructor"]
+    ["insns" :syntax "the code's instruction list, with labels"]
+    ["handlers" :core [dc/try] {:control :exceptions} "the exception table: [start end handler catch-class], searched in order at a throw, nil catches any (a finally)"]
+    ["trailing" :syntax "bytes after the class file's end, kept for the round trip"]
+    ["unreferenced" :front "pool entries nothing refers to: the producer's choice, no meaning"]
+    [#"choices|method-order|pins" :syntax "the producer's choices the assembler would not make: the pool's and the methods' order"]]}
+
+  {:level :attributes
+   :doc "the 36 attributes java.lang.classfile knows (symbolic.ae's lift-items, the case on an attribute's head; SPEC §2.2), and attr for the rest"
+   :universe {:case "arbace/repr/jvm/symbolic.ae" :fn lift-items :on [head]}
+   :entries
+   [["Code" :core [core/func] {:control :exceptions} "a method's body: its instructions, its exception table, its debug and StackMapTable attributes; max-stack and max-locals are the front's"]
+    ["StackMapTable" :front "the verifier's frames (type checking by verification): checked, then erased"]
+    ["ConstantValue" :core [unit/var core/const] {:state :value} "a static final field's value, set at preparation, before the class's initializer"]
+    ["BootstrapMethods" :core [disp/link] {:dispatch :by-name} "the bootstrap methods of the class's invokedynamic and Dynamic entries"]
+    ["Record" :core [obj/class] {:typing :nominal-erased} "a record's components: the class's shape for reflection and the canonical members"]
+    ["PermittedSubclasses" :core [obj/class] {:typing :nominal-erased :linking :late-bound} "a sealed class's permitted direct subclasses, checked when a subclass is loaded"]
+    [#"NestHost|NestMembers" :core [obj/class] {:typing :nominal-erased} "the nest: classes that read each other's private members (since 11, in place of access$ methods)"]
+    ["InnerClasses" :syntax "inner and outer names and flags, for reflection and the compiler"]
+    ["EnclosingMethod" :syntax "the method a local or anonymous class sits in, for reflection"]
+    ["Exceptions" :syntax "a method's declared throws: no run-time check"]
+    ["Module" :core [unit/module unit/import unit/export] {:linking :late-bound} "requires, exports, opens, uses and provides: the module graph's readability and encapsulation, and the services"]
+    [#"ModulePackages|ModuleMainClass|ModuleTarget|ModuleResolution|ModuleHashes" :syntax "module-info's and the jar tool's data for tools"]
+    [#"RuntimeVisibleAnnotations|RuntimeInvisibleAnnotations|RuntimeVisibleParameterAnnotations|RuntimeInvisibleParameterAnnotations|RuntimeVisibleTypeAnnotations|RuntimeInvisibleTypeAnnotations|AnnotationDefault" :syntax "annotations: data read by reflection, no semantics of their own (the visible ones are library: java.lang.reflect)"]
+    ["Signature" :syntax "the generic signature, erased at run time: kept for reflection and the compiler"]
+    ["MethodParameters" :syntax "parameter names and flags, for reflection"]
+    [#"LineNumberTable|LocalVariableTable|LocalVariableTypeTable|CharacterRangeTable|SourceFile|SourceDebugExtension|CompilationID|SourceID" :syntax "debug data"]
+    [#"Synthetic|Deprecated" :syntax "marks of the compiler; no run-time effect"]]}
+
+  {:level :frames
+   :doc "the StackMapTable's frame kinds (full.ae's write-frame; SPEC §3.2)"
+   :universe {:case "arbace/repr/jvm/full.ae" :fn write-frame}
+   :entries
+   [[#"same|same1|same1x|chop|samex|append|full" :front "a frame states the locals and the stack at a branch target, as a delta of the last frame: the verifier's, erased after the check"]]}
+
+  {:level :opcodes
+   :doc "the 202 instructions (ops.ae's table; JVMS 6.5)"
+   :universe {:def "arbace/repr/jvm/ops.ae" :name table :take 1}
+   :entries
+   [;; constants
+    ["nop" :syntax "no operation"]
+    [#"aconst_null|[ilfd]const_(m1|[0-5])|bipush|sipush|ldc|ldc_w|ldc2_w" :core [core/const] {:state :value} "ldc of a Class, MethodHandle, MethodType or Dynamic constant resolves it at first execution"]
+
+    ;; locals and the operand stack: the front's
+    [#"[ilfda](load|store)(_[0-3])?" :front "the locals: SSA values after the front (no local's address is taken); aload and astore of a return address belong to jsr"]
+    [#"pop2?|dup(2)?(_x[12])?|swap" :front "the operand stack's own shuffles: values named after the front; the category-2 forms (long, double) depend on the stack's types"]
+    ["iinc" :core [num/int] {:numerics :wrap :state :value} "a local added a constant: an add, the local an SSA value"]
+
+    ;; arrays
+    [#"[ilfdabcs]aload" :core [obj/array-get] {:state :place-read :memory :managed :control :exceptions} "a trap as an exception: ArrayIndexOutOfBounds, NullPointer; baload reads a byte or a boolean array alike"]
+    [#"[ilfdabcs]astore" :core [obj/array-set] {:state :place-write :memory :managed :control :exceptions} "as the load; aastore also checks the element's type (ArrayStoreException)"]
+    ["arraylength" :core [obj/array-len] {:state :value :control :exceptions}]
+
+    ;; arithmetic
+    [#"[il](add|sub|mul|neg|shl|shr|ushr|and|or|xor)" :core [num/int] {:numerics :wrap :state :value} "shifts take the count mod 32 or 64"]
+    [#"[il](div|rem)" :core [num/int] {:numerics :wrap :control :exceptions} "ArithmeticException on zero; MIN / -1 is MIN, no trap"]
+    [#"[fd](add|sub|mul|div|neg)" :core [num/float] {:numerics :ieee :state :value} "strict since 17: no extended precision"]
+    [#"[fd]rem" :core [num/math] {:numerics :ieee} "fmod: the sign of the dividend, unlike IEEE's remainder"]
+    [#"[ilfd]2[ilfd]|i2[bcs]" :core [num/conv] {:numerics #{:wrap :ieee}} "f2i, d2l ... saturate and map NaN to 0, no trap; i2b i2c i2s narrow and extend"]
+    [#"lcmp|[fd]cmp[lg]" :core [num/cmp] {:numerics :ieee :state :value} "a three-way compare to -1, 0, 1; l and g choose what NaN gives"]
+
+    ;; branches
+    [#"if(eq|ne|lt|ge|gt|le)|if_icmp(eq|ne|lt|ge|gt|le)" :core [num/cmp cf/cond-br] {:control :unstructured} "a branch to a byte offset: the front makes blocks"]
+    [#"if_acmp(eq|ne)|ifnull|ifnonnull" :core [obj/eq cf/cond-br] {:control :unstructured} "reference identity, or against null"]
+    [#"goto|goto_w" :core [cf/br] {:control :unstructured}]
+    [#"tableswitch|lookupswitch" :core [cf/switch] {:control :unstructured} "a dense jump table, or sorted pairs searched"]
+    [#"jsr|jsr_w|ret" :core [cf/br cf/indirect-br] {:control :unstructured} "subroutines for finally, a return address as a value: forbidden from class file version 51, javac stopped at 1.5; no candidate needed: a branch and an indirect branch"]
+    [#"[ilfda]return|return" :core [core/return] {:control :exceptions} "a synchronized method's monitor released on return, IllegalMonitorStateException if the structure is broken"]
+
+    ;; fields
+    ["getstatic" :core [place/get unit/init] {:state :place-read :linking :late-bound} "the class initialized at the first execution"]
+    ["putstatic" :core [place/set unit/init] {:state :place-write :linking :late-bound}]
+    ["getfield" :core [obj/get] {:state :place-read :memory :managed :control :exceptions} "a trap on null: NullPointerException; volatile as a flag of the field: a conc/atomic read (finding)"]
+    ["putfield" :core [obj/set] {:state :place-write :memory :managed :control :exceptions}]
+
+    ;; calls
+    ["invokevirtual" :core [disp/table core/call] {:dispatch :virtual :typing :nominal-erased} "by the receiver's class; signature-polymorphic MethodHandle.invoke and VarHandle's methods are linked at the site by the descriptor"]
+    ["invokeinterface" :core [disp/by-type core/call] {:dispatch :interface :typing :nominal-erased} "by the receiver's class among the interface's methods (itable or search); IncompatibleClassChangeError when none"]
+    ["invokespecial" :core [core/call] {:dispatch :direct} "a constructor, a super call or a private method: the callee fixed by the reference, not the receiver's class"]
+    ["invokestatic" :core [core/call] {:dispatch :direct :linking :late-bound} "the class initialized at the first execution"]
+    ["invokedynamic" :core [disp/link core/call] {:dispatch :by-name :linking :late-bound} "linked at the first execution by the bootstrap method, which returns a call site (a method handle, possibly relinked)"]
+
+    ;; objects
+    ["new" :core [obj/new] {:memory :managed :linking :late-bound} "an uninitialized object: the <init> call is a separate invokespecial, the verifier tracks the uninitialized type until then (new + dup + invokespecial is one obj/new)"]
+    ["newarray" :core [obj/array-new] {:memory :managed :control :exceptions} "NegativeArraySizeException"]
+    ["anewarray" :core [obj/array-new] {:memory :managed :control :exceptions}]
+    ["multianewarray" :core [obj/array-new] {:memory :managed :control :exceptions} "nested arrays of a dimension count"]
+    ["checkcast" :core [obj/cast] {:typing :nominal-erased :control :exceptions} "ClassCastException; null passes; the cast generics erased to"]
+    ["instanceof" :core [obj/is] {:typing :nominal-erased :state :value}]
+    ["athrow" :core [dc/throw] {:control :exceptions} "null throws a NullPointerException; the handler is the first of the exception table whose range holds the pc and whose class matches"]
+
+    ;; monitors and wide
+    [#"monitorenter|monitorexit" :core [conc/monitor] {:concurrency :jmm :control :threads} "an object's reentrant monitor; each pair a happens-before edge; javac pairs them with a catch-all handler (synchronized blocks)"]
+    ["wide" :syntax "a prefix: the next load, store, ret or iinc takes a two-byte local index (and iinc's constant two bytes)"]]}]}
