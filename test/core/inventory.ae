@@ -7,6 +7,7 @@
                                 test/crops/crops.edn, each with an inventory), a summary a level a line; exit 1 on a problem
   -main controls ROOT CROP...   the negative controls: each mutation of a passing inventory must fail with the problem it
                                 names, and only that one; exit 1 when one does not
+  -main report ROOT [CROP...]   the report's generated part (doc/core/INVENTORY.md, CR0.5), markdown on stdout
   -main heads ROOT CROP LEVEL   the level's universe, one head a line
   -main todo ROOT CROP LEVEL    the heads of the level no entry covers, one a line
 
@@ -337,6 +338,7 @@
         covers (into {} (map (fn [h] [h (cover h)]) hs))]
     {:heads (count hs)
      :by (frequencies (keep #(:disp (first (covers %))) hs))
+     :covers (into {} (for [[h c] covers :when (= 1 (count c))] [h (first c)]))
      :problems
      (vec (concat
            (for [[k xs] (group-by :key ens) :when (> (count xs) 1)] (str "entry " (pr-str k) ": duplicate"))
@@ -445,6 +447,82 @@
                             (for [[_ ls] rs [_ r] ls p (:problems r)] p)))
      :summary (for [[c ls] rs [l r] ls :when l] [c l (:heads r) (:by r)])}))
 
+;; ---- the report (CR0.5)
+
+(def ^:private kinds [:def :edn :calls :fields :case :switch :consts :spec-table :spec-spans :lines :list])
+
+(defn- universe-kinds [lv]
+  (let [u (:universe lv)]
+    (vec (distinct (for [sp (if (map? u) [u] u)] (some #(when (contains? sp %) %) kinds))))))
+
+(defn- cell [m] (str/join ", " (for [[c n] (sort-by (comp - val) m)] (str (name c) " (" n ")"))))
+
+(defn report
+  "the report's generated part, markdown: the counts, the candidates by the crops whose heads lower to them, the axes' values by
+  the crops whose heads touch them (an entry's own axes and its candidates'), and the gaps both ways"
+  [root names]
+  (let [vc (vocab root)
+        cands (:cands vc)
+        all (crops root)
+        cs (if (seq names) (map keyword names) all)
+        invs (for [c cs :when (.exists (File. ^String (inv-file root c)))] [c (read-one (inv-file root c))])
+        rows (for [[c inv] invs
+                   lv (:levels inv)
+                   :let [[hs _] (level-heads root lv)
+                         r (check-level (:axes vc) cands hs lv)]]
+               {:crop c :level (:level lv) :kinds (universe-kinds lv) :heads (:heads r) :by (:by r) :covers (:covers r)})
+        tot (fn [k] (reduce + (map #(get (:by %) k 0) rows)))
+        uses (reduce (fn [m {:keys [crop covers]}]
+                       (reduce (fn [m [_ en]] (reduce #(update-in %1 [%2 crop] (fnil inc 0)) m (:ops en))) m covers))
+                     {} rows)
+        touch (reduce (fn [m {:keys [crop covers]}]
+                        (reduce (fn [m [_ en]]
+                                  (let [ax (apply merge-with (fn [a b] (into (if (keyword? a) #{a} (set a)) (if (keyword? b) [b] b)))
+                                                  (concat (keep #(get-in cands [:ops % :axes]) (:ops en)) [(:axes en)]))]
+                                    (reduce (fn [m [a v]] (reduce #(update-in %1 [[a %2] crop] (fnil inc 0)) m (if (keyword? v) [v] v)))
+                                            m ax)))
+                                m covers))
+                      {} rows)
+        out (StringBuilder.)
+        ln (fn [& xs] (.append out (apply str xs)) (.append out "\n"))]
+    (ln "<!-- generated: bin/core-inventory report (test/core/inventory.ae); regenerate, do not edit -->")
+    (ln)
+    (ln "### The levels")
+    (ln)
+    (ln "| crop | level | universe | heads | core | front | syntax | library |")
+    (ln "|---|---|---|---:|---:|---:|---:|---:|")
+    (doseq [{:keys [crop level kinds heads by]} rows]
+      (ln "| " (name crop) " | " (name level) " | " (str/join ", " (map name kinds)) " | " heads " | "
+          (str/join " | " (for [d [:core :front :syntax :library]] (get by d 0))) " |"))
+    (ln "| all | " (count rows) " levels | | " (reduce + (map :heads rows)) " | "
+        (str/join " | " (map tot [:core :front :syntax :library])) " |")
+    (ln)
+    (ln "Crops with an inventory: " (count invs) " of " (count all) "; levels whose universe is an explicit list (the weakest kind): "
+        (let [ls (filter #(some #{:list} (:kinds %)) rows)]
+          (if (seq ls) (str/join ", " (map #(str (name (:crop %)) " " (name (:level %))) ls)) "none")) ".")
+    (ln)
+    (ln "### The candidates and the crops whose heads lower to them")
+    (ln)
+    (ln "| candidate | crops | crops (heads) |")
+    (ln "|---|---:|---|")
+    (doseq [o (sort-by str (keys (:ops cands))) :let [m (get uses o)] :when m]
+      (ln "| `" o "` | " (count m) " | " (cell m) " |"))
+    (ln)
+    (ln "Candidates no head lowers to: "
+        (let [xs (sort-by str (remove uses (keys (:ops cands))))] (if (seq xs) (str/join ", " (map #(str "`" % "`") xs)) "none")) ".")
+    (ln)
+    (ln "### The axes: which crops' heads touch each value")
+    (ln)
+    (ln "| axis | value | crops | crops (heads) |")
+    (ln "|---|---|---:|---|")
+    (doseq [[a vs] (:axes vc) v (keys vs) :let [m (get touch [a v])] :when m]
+      (ln "| " (name a) " | " (name v) " | " (count m) " | " (cell m) " |"))
+    (ln)
+    (ln "Values no head touches: "
+        (let [xs (for [[a vs] (:axes vc) v (keys vs) :when (not (get touch [a v]))] (str (name a) " " (name v)))]
+          (if (seq xs) (str/join ", " xs) "none")) ".")
+    (str out)))
+
 ;; ---- negative controls
 
 (defn- mutate-level [inv i f] (update-in inv [:levels i :entries] f))
@@ -496,10 +574,13 @@
        (run "stale pattern" "matches no head an entry by name leaves (stale)"
             (mutate-level inv i (fn [es] (conj (vec es) [#"arbace-control-no-such-head-[0-9]+" :library]))))
        (let [ins (step-inputs root)
-             f (first (universe-files root (first lvs)))
+             ;; the first file of any level's universe that the inputs declare by name (a :list has none)
+             f (or (first (filter (set ins) (mapcat #(universe-files root %) lvs)))
+                   (first (mapcat #(universe-files root %) lvs)))
              ins' (remove #(= % f) ins)
              ps (vec (input-problems root [[crop inv]] ins'))]
          (cond (empty? ins) ["input dropped" true "no gate step core-inventory in test/gate/steps.edn: not applicable"]
+               (nil? f) ["input dropped" true "no universe reads a file (explicit lists only): not applicable"]
                (= ins ins') ["input dropped" false (str f " is declared only by a directory: no input to drop")]
                :else (let [ok (and (seq ps) (every? #(str/includes? % (str f " is not among the inputs")) ps))]
                        ["input dropped" ok (if ok (first ps) (str "wanted problems naming " f ", got " (pr-str ps)))])))
@@ -527,6 +608,7 @@
                  (doseq [[c nm ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " c ": " nm ": " d)))
                  (println (str "core.inventory controls: " (count (remove #(nth % 2) rs)) " failed of " (count rs)))
                  (when (or (empty? rs) (some #(not (nth % 2)) rs)) (System/exit 1)))
+    "report" (let [[_ root & cs] args] (print (report root cs)) (flush))
     ("heads" "todo") (let [[cmd root c lv] args
                            inv (read-one (inv-file root (keyword c)))
                            l (or (level-of inv lv) (throw (ex-info (str "no level " lv) {})))
@@ -539,5 +621,5 @@
                                :when (or (= cmd "heads")
                                          (not (or (names h) (some #(re-matches (:head %) h) pats))))]
                          (println h)))
-    (do (println "usage: core.inventory check ROOT [CROP...] | controls ROOT CROP... | heads ROOT CROP LEVEL | todo ROOT CROP LEVEL")
+    (do (println "usage: core.inventory check ROOT [CROP...] | controls ROOT CROP... | report ROOT [CROP...] | heads ROOT CROP LEVEL | todo ROOT CROP LEVEL")
         (System/exit 2))))
