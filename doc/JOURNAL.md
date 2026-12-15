@@ -403,3 +403,40 @@ torture `execute` through c2r by its own verdicts) and the idiom counted. The or
 CR5.
 
 **Next**: CR2, the flat dialect by raising C's node program (doc/core/PLAN.md §5).
+
+## 2026-12-15: CR1's review: ten findings fixed, and blocks take ids (the user)
+
+The Mac reviewed CR1 (`8212a2be2`) on its arm64 host: `bin/core-kernel` reproduced the record (33 s, peak 2.0 GB; 9,573 sections
+pass, 565 unread, 0 fail; the 12 MLIR controls rejected) and ten findings came with probes. One finding was a design question, put
+to the user: blocks and their arguments had no stable identity (addressed by an operation's id with region and block indexes, which
+shift when a pass inserts or splits a block; go-whim gives every node an id for that reason). Options: blocks take ids (recommended),
+block names unique and never reused, or positions kept with supersession at operation grain. **The user: blocks take ids.**
+
+The fixes, by an agent on branch core-cr1fix-1215 (one commit, `94ee229c1`, fast-forwarded into core-1215):
+
+- **Blocks take ids**: `(block NAME ARGS :id N :from [N ...] OP ...)`, keys as an operation's, from the unit's one id space, given
+  after the block's operation and before its own operations; block arguments are a block's id with an index, values stay named,
+  regions positional. `strip-ids` gives back the MLIR crop's forms exactly (all 9,573 sections pass).
+- **Identity across versions**: `succession-problems OLD NEW` (the new `:next-id` not below the old; a live id live before or new;
+  never given again nor resurrected; `:from` naming ids the old version gave, live or superseded there), `bin/core-kernel succession
+  OLD NEW`, two pairs of samples (flat-0 → flat → flat-2) and seven controls. A unit's versions share one id space; a split keeps
+  its parent's and names it in `:source`'s `:parent` (SPEC §6).
+- **The checks**: the MLIR level's `:next-id` control expected only the prefix every unit judge prints, so it passed with the
+  identity judge stubbed out; it now expects that judge's message, and each of the four MLIR controls was proved by stubbing its
+  judge (the six judges are vars for that). The header is plain data too, and `:source` checked by its contents. Names must read
+  back equal to themselves. Numbers are integers only: the corpus holds 236,263 numbers, all integers, and a double breaks the forms'
+  equality judge either way (`(= ##NaN ##NaN)` is false, `(= 0.0 -0.0)` true); floating values are MLIR's `(float "TEXT" T)`.
+  Empty `:succ`, `:attrs` and `:regions` refused (MLIR never yields them); `:props {}` kept (MLIR's `<{}>`, twice in the corpus).
+- **The census where each operation stands**: a recursive operation is place when its regions hold a place operation (MLIR's
+  `getEffectsRecursively`: only recursive operations' regions entered, definitions not). Value operations are 48,466 (53.0%), not
+  51,746 (56.6%): 1,063 recursive value, 3,280 recursive place. The reviewer's 3,304 also entered pure operations' regions (24
+  occurrences apart). Definitions widened to a `Symbol` that is isolated, a symbol table, or has no operands and regions (33 → 53;
+  `memref.global` and five others, 73 occurrences, from undeclared). Effects keep ODS's full/partial and stage when not the defaults
+  (20 definitions, e.g. `memref.copy`'s full read); `[:operand I]` is ODS's operand group, resolved through `operandSegmentSizes`.
+
+**Results**: `bin/core-kernel check`: 5 samples, 2 succession pairs, 45 controls (21 kept, their messages made exact; 24 new), each
+rejected with its message, about 3 s. The MLIR level against the new record: 0 fail, 76 to 97 s for the sections, the whole 110 to
+140 s, peak 1.9 GB (the step's 2.5 GiB holds), on a host shared with the clean run. test/gate's coverage tests and `make
+check-makefile` pass. The MLIR crop's records did not move (rule 1).
+
+**Next**: core-1215 merged into CR2's branch (its raising gives blocks their ids); the Mac re-reviews the fixes.
