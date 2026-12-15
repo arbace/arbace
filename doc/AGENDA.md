@@ -14,11 +14,13 @@ arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (thi
    https://github.com/arbace/arbace.git`, the one whole run, its record `test/gate/clean-arbace-reaps-18-crops-v1.edn`; after a fix the
    failed steps alone (`--only`); no essential gate before it. Its steps hold `test/reap/matrix.edn` and `test/crops/scores.edn` to the
    records, which are the final tag's.
-   - **The user decides first:** the run refuses an incomplete rotation (`bin/gate --rotation-status`: 173 parts; no nightly run since
-     about 2026-11-20): `GATE_CLEAN_ROTATION=0` (the subsets alone, said in the record; the host's recommendation), or
-     `GATE_CLEAN_WHOLE=1` (every part whole, much longer).
-   - 38 hours measured for 370 of 599 steps and parts (`bin/gate --full --costs`): 3 to 5 nights, and most of the full tier's steps have
-     not run as gate steps for three weeks or more, so failures are to be expected.
+   - The user chose the subsets (`GATE_CLEAN_ROTATION=0`, 2026-12-14). **The first run** (`a9dadc1c9`, 2026-12-14) stopped at its
+     second build, `javac-tool` (the own platform's empty module); a failed build leaves no record, so the next run is a whole one.
+     The fixes (branch `gg5-fix-1214`): the platform, and the audit's gaps found without a run (every build's trace, the toolchains'
+     pins, the libraries the crops' scripts source; the journal, 2026-12-15). **Waiting for the user:** the fixes to GitHub's main and
+     the second run.
+   - The builds alone take about 5.5 hours, cold and one at a time; 38 hours measured for 370 of 599 steps and parts (`bin/gate --full
+     --costs`), and most of the full tier's steps have not run as gate steps for three weeks or more, so failures are to be expected.
 2. **The tag `arbace-reaps-18-crops-v1`** on the proved commit, in place of GGS2's `arbace-great-great-v1` (the user,
    2026-12-13), only on the user's word, as every GitHub tag, upload or release.
 3. **GG6, after the cut**: the branches ported (`git rebase --onto 3fc09232b8965f5c268b101e36567ce56a37487b arbace-2026-final BRANCH`, GGS21 (a)); the old worktrees
@@ -62,7 +64,7 @@ arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (thi
 
 ## Decisions pending for the user
 
-- **The clean run's extent** in GG5 (above).
+- **GG5's second run** (above): the fixes pushed to GitHub's main, and the run started.
 - **The branches to archive and delete from `mac`**: the six of F4 (a) (doc/GREAT-GREAT-SURVEY.md §8.1), `js114-sweepu-1212`'s held Intl
   and `js-row-1211`.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured (likely: jlink and jmod making HotSpot

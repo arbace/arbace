@@ -159,3 +159,60 @@ The rehearsal's other two failures (`bin/repr-asm corpus check`, `bin/repr-mlir 
   were. The Mac's session was told how to move its clone.
 
 **Next**: GG5, whose extent the user decides (doc/AGENDA.md).
+
+## 2026-12-15: GG5's first clean run stopped at its second build; the fixes, found without another run
+
+**The run** (the user's approval of 2026-12-14, the subsets: `GATE_CLEAN_ROTATION=0`): `bin/gate --full --clean --concurrent --from
+https://github.com/arbace/arbace.git --tag arbace-reaps-18-crops-v1` on `a9dadc1c9`, from 20:24 UTC. The pins, makefile, markers,
+seed, stage 0 and the plan (501 steps: 4 always, 6 builds, 443 checks, 46 after them, 2 absent) passed. `go-build` built (91 min
+under strace, 634 min of CPU, peak 35.3 GiB), its audit one undeclared read. `javac-tool` failed after 65 min: the first own
+platform built from the committed pack in a clean clone matched its pin in all 68 compiled modules but one line. A build that fails
+ends the run with no record (`bin/gate`), so no `--only` can follow it: the next run is a whole one. 190 min. The logs are in
+`.tmp/gate-clean/a9dadc1c9df21fc4e50bae0af1f967f87551c931.logs/`, and the clone is kept beside them.
+
+**The platform.** The pin's line `gensrc/jdk.hotspot.agent` is the empty listing's: that module generates no `.java` file
+(sa.properties alone), the pack holds `.java` files alone, so tar never made its directory, while the pin was written from the
+generated sources themselves. `own_gensrc_unpack` (test/javac-platform/own.bash) makes a directory for each of the build's 16
+generated modules; `test/gate/javac-platform-test.bash` checks the pin's lines against the sources packed, with tar alone as the
+control. Built cold again in the kept clone (572 s): the platform's `pin.sha256` and the ct.sym (11076142 bytes) are the pins'.
+
+**The audit's gaps.** A step's audit runs only in the clean run, and the planner skips a step that passed at its key; a read that
+nobody declared moves no key, so nothing read for the first time since the last clean audit (2026-11-07) had been looked at. Found
+here, each of which fails its step's audit (a passed step whose audit fails is no pass, so it would have taken another round):
+
+- **The builds' own traces**: `go-build`'s from the run, and the other five built cold again in the kept clone with the gate's own
+  runner and audit (`bin/lib/gate-run.bash`'s `step` and `audit_compare`), each alone under the big lock. `bin/gate-policy` (go-build
+  and javac-tool; environment only, in no key by design: an implicit file of the audit, as `bin/heavy-lock` is);
+  `scheme/psyntax/psyntax.pp.ae` (javac-tool: a cold build's first tool, the host that compiles repr/java's reader, is j2g's program
+  without `--embed`, so it holds si's generated resource); `bin/repr-java` (javac-tool: the own ct.sym's read of
+  CreateSymbols.java); `arbace/lang/RT.ae` (cpp-runtime: `bin/cppi rt_closure` reads RT.toolSource's prefixes); and the check
+  `pyi-aot-runtime`'s command runs (one sample against the goldens: `test/python/`, `arbace/repr/python/`, `bin/build-go`; 176
+  files; cold, `bin/repr-go` too), which its declaration, the runtime alone, did not cover.
+- **The oracle toolchains' pins** (the user's ruling of 2026-12-10), which the crops' scripts read when they start: each step's
+  declaration (gate.audit's own functions) against the pins its command's scripts read (strace of each pin library's `*_pin_path`).
+  202 steps read GCC's pin undeclared, 206 `bin/lib/crops/apk-pin.bash`, 26 LLVM's, a few Python's, Scheme's, rustc's, RISC-V's
+  and GHC's. New groups `:apk-pin`, `:gcc-pin` and `:llvm-pin`, joined to the crops' groups and to six steps' own lists.
+- **The libraries a crop's script sources at its top level**, read whenever it runs: each step's command, its scripts and their
+  top-level sources closed over, written as a made-up trace and judged by gate.audit in the kept clone, all 479 steps. 103 failed,
+  on 12 files: go-whim's resolver `bin/lib/crops/gowhim.bash` (2026-12-10; `bin/repr-c`, `bin/repr-ocaml` and `bin/repr-scheme`: 78
+  steps), `bin/lib/heavy.bash`, `bin/lib/repr-c/sysroot.bash`, `tools/pydump/records.bash`, `test/oracle-records/oracle.bash` and
+  `cpp.bash`, `test/javac-platform/`, `bin/lib/limit.bash`, `bin/lib/repr-java/platform.bash` and `bin/repr-mlir`. Each declared
+  where its script is: the groups `:c`, `:scheme`, `:ocaml`, `:ocaml-capi`, `:hsi`, `:rsi`, `:rust`, `:pyi` and `:wai`, and seven
+  steps' own lists.
+
+Afterwards every build's trace and all 479 made-up traces pass gate.audit. Not covered this way: a read behind a function (a
+library sourced on one path, a data file), and the checks' own verdicts; only a whole run tests those.
+
+**Measured**, cold, under strace, each alone: `cpp-runtime` 133 min (7.2 h of CPU, 8.8 GiB in one process); `javad-build` 26 min
+(4.3 h of CPU, 34.6 GiB); `cpp-ppref` 1 s (the main checkout's shared cache, by design); `pyi-aot-runtime` 22 min (6.5 GiB in one process, 7.4 GiB
+anonymous in its cgroup: the 6 GiB it declared was killed at heavy-lock's 7 GiB cap, now 9; one attempt's trace aborted in its Go
+build, `ptrace(PTRACE_LISTEN): I/O error`, which `bin/gate` reruns, twice at most). The builds run one after
+another, so a whole run spends about 5.5 hours on them before its first check.
+
+**Alternatives.** `--only` after the fix (impossible: the failed build left no record); `:audit-known` entries for the gaps (each
+is a real input: a change to one would pass at a stale key); `bin/lib/` whole in `:lib-tools` (every key would move with every
+library, which GTS23 (a) ruled out); every check run cold by hand now (that is the clean run itself, and the user's rule is one
+whole run).
+
+**Next**: the fixes (branch `gg5-fix-1214`, on our own server) go to GitHub's main and a whole clean run starts, both on the user's
+word.
