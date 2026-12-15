@@ -1,0 +1,395 @@
+;; CR0.4's Rust inventory (doc/core/PLAN.md §2.3). Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; The cut, and why. Rust is held at three representations, each from the consumer that takes all of it:
+;;  - Rust's forms. The crop's forms (doc/rust/SPEC.md) and the front's input (rustc's AST in the helper's dump format, which the
+;;    native reader arbace/repr/rust/parse.ae also makes) are one tree: arbace/repr/rust/convert.ae maps each AST kind onto one
+;;    form, so its dispatch (expr-form, stmts-forms, pat-form, ty-form, assoc-or-item-kind, binop-sym, assignop-sym and the unary
+;;    operators' case in expr-form) is the exact universe, named as rustc names the kinds (If, ForLoop, AddrOf...). The printer's
+;;    own dispatch (print.ae's expr-kind) folds them coarser (:jump for break, return and yield; :block for do and unsafe), and
+;;    the front's lowering (arbace/rust/front/lower.ae) takes the expanded crate only, no macro calls. Levels: :items,
+;;    :statements, :expressions, :operators, :patterns, :types. Not levels: HIR and THIR (the front's own, between the AST and MIR,
+;;    resolved and typed: their kinds are the AST's, desugared) and attributes.
+;;  - MIR, where Rust's semantics are exact (doc/rust/MIR.md): the forms the front builds (arbace/rust/front/build.ae, passes.ae)
+;;    and rustc's helper dumps, both printed by arbace/rust/front/mir.ae as rustc prints MIR; the printer takes every shape, so its
+;;    case forms are the universes: :mir-places (projections), :mir-operands, :mir-rvalues, :mir-aggregates, :mir-statements,
+;;    :mir-terminators, :mir-unwind, :mir-asserts (separate levels: their names collide, unreachable and terminate are both a
+;;    terminator and an unwind action, rawptr both an rvalue and an aggregate). :mir-operators: BinOp from the two tables that make
+;;    it (build.ae's bin-ops, passes.ae's intrinsic-binops), UnOp and CastKind from lists (made in cond branches, printed as the
+;;    string they carry). :mir-callees: the callee kinds of a monomorphic dump's calls (a list: tested with = by codegen).
+;;  - :intrinsics: the intrinsics codegen (arbace/rust/back/codegen.ae, MIR to LLVM forms) implements itself, its case on the
+;;    intrinsic's name and its regexp families. The intrinsics passes.ae's lower-intrinsics turns into MIR (transmute,
+;;    ptr_metadata, the wrapping and overflowing operators, read_via_copy...) are MIR's heads above; the rest are std's fallback
+;;    bodies, ordinary Rust.
+;; Below MIR: codegen makes LLVM forms, which the llvm crop's inventory covers; rsi runs them through arbace.cpp.lower's C on ci
+;; with the pending-flag layer (arbace/rust/rt/eh.c.ae, C forms: the C crop's). So MIR is the last level that is Rust's own.
+;;
+;; How Rust lands on the candidates:
+;;  - ownership: moves are copies of bits (place/get) whose source the borrow checker (front) forbids reading again; borrows are
+;;    place/ref of a place in flat memory (:memory #{:ownership :flat}): the checks are the front's and erased, the reference an
+;;    address (codegen: a pointer, flat/offset from an alloca). place/ref was proposed by go for a managed interior reference: Rust
+;;    needs the same operation over flat memory.
+;;  - drops: MIR building makes every destructor explicit (drop terminators on each exit edge, the cleanup blocks on the unwind
+;;    edges), so MIR's drop is a call of the type's drop glue (core/call); dc/finally is the source level's (a block's scope end).
+;;  - unwinding: panic=unwind is flat unwinding (:control :flat-unwinding): a call's unwind action is dc/unwind-check (rsi's
+;;    pending flag, eh.c.ae), resume dc/throw onward, terminate core/trap, catch_unwind dc/try.
+;;  - checked arithmetic: the Assert terminator over AddWithOverflow's flag (:numerics :checked, num/int's :overflow-flag).
+;;  - enums: discriminant and set-discriminant through the layout's encoding (a tag or a niche): a proposed flat/discriminant.
+;;  - trait objects: a virtual callee, its slot loaded from the vtable (disp/table, :dispatch :trait-object); generics
+;;    monomorphized (:front, :typing :traits); closures obj/closure (captured by reference or by move as the capture analysis
+;;    decides); async and generators coroutines (dc/suspend over a state machine).
+
+{:crop :rust
+ :levels
+ [{:level :items
+   :doc "an item's kind (ItemKind, AssocItemKind, ForeignItemKind): convert.ae's assoc-or-item-kind; item-forms takes a macro call"
+   :universe [{:case "arbace/repr/rust/convert.ae" :fn assoc-or-item-kind :on [kk]}
+              {:list ["MacCall"] :reason "item-forms takes an item macro call by an if on its head before assoc-or-item-kind's case"}]
+   :entries
+   [["Fn" :core [core/func] {:dispatch :direct :typing :traits} "a function; a generic one monomorphized by the front, an associated one a method resolved by the front or a vtable slot"]
+    ["Struct" :core [type/struct] {:memory :layout :typing :traits} "a struct's layout (repr(Rust) reordered, repr(C) the program's)"]
+    ["Union" :core [type/struct] {:memory :layout} "a union: fields at offset zero; reading one is unsafe"]
+    ["Enum" :core [type/struct flat/discriminant] {:memory :layout} "a sum type: variants laid out over a tag or a niche"]
+    ["Trait" :front {:typing :traits :dispatch :trait-object} "a trait: resolved statically by the front, or a vtable for dyn Trait (obj/class's table made by mono)"]
+    ["TraitAlias" :front {:typing :traits}]
+    ["Impl" :front {:typing :traits} "an impl: its methods are functions; selection is the front's (trait resolution)"]
+    ["TyAlias" :front "a type alias, or an associated type's definition"]
+    ["Type" :front "an associated type in a trait or impl (AssocItemKind)"]
+    ["Const" :front "a constant: evaluated at compile time (CTFE), inlined as core/const"]
+    ["ConstBlock" :front "a global const block, evaluated at compile time"]
+    ["Static" :core [flat/global] {:linking :symbols :state :place-read} "a static: a global object; static mut written unsafely"]
+    ["Mod" :core [unit/module] {:linking :symbols} "a module: a namespace of items, inline or a file"]
+    ["Use" :front "a use declaration: name resolution"]
+    ["ExternCrate" :front {:linking :symbols} "an extern crate: name resolution; the crate linked by symbols"]
+    ["ForeignMod" :core [unit/import] {:linking :symbols} "an extern block: functions and statics of another unit, C ABI by default"]
+    ["MacroDef" :core [unit/macro] "macro_rules! or a macro 2.0: expanded by the front"]
+    ["MacCall" :front "an item macro call: expanded by the front"]
+    ["Delegation" :front "reuse: a delegation item, desugared to a function calling another"]
+    ["DelegationMac" :front "reuse with a glob or list: desugared to delegation items"]]}
+
+  {:level :statements
+   :doc "a block's statements (StmtKind): convert.ae's stmts-forms"
+   :universe {:case "arbace/repr/rust/convert.ae" :fn stmts-forms :on [(if (seq? k) (first k) k)]}
+   :entries
+   [["Let" :core [place/set] {:state :place-write :memory :ownership}
+     "let: a pattern bound to a local (a MIR local, storage-live to storage-dead); let-else a match with a diverging else; the local's drop scheduled at its scope's end"]
+    ["Item" :syntax "an item inside a block: scoped by name only"]
+    ["Expr" :syntax "an expression in statement position, its value the block's when last"]
+    ["Semi" :syntax "an expression with a semicolon: its value discarded (dropped at the statement's end)"]
+    ["Empty" :syntax "a lone semicolon"]
+    ["MacCall" :front "a statement macro call: expanded by the front"]]}
+
+  {:level :expressions
+   :doc "an expression's kind (ExprKind): convert.ae's expr-form"
+   :universe {:case "arbace/repr/rust/convert.ae" :fn expr-form :on [kk]}
+   :entries
+   [["Path" :core [place/get] {:state :place-read} "a local, a static, a constant, a function item or a unit struct or variant, as resolved by the front"]
+    ["Lit" :core [core/const str/const] {:state :value :strings :utf-8} "a literal; a string literal &'static str, validated UTF-8"]
+    ["Array" :core [core/tuple] {:state :value} "[a, b]: an array value (type/array)"]
+    ["Repeat" :core [core/tuple] {:state :value} "[x; N]: N copies (codegen: a fill loop or memset)"]
+    ["Tup" :core [core/tuple] {:state :value}]
+    ["Struct" :core [core/tuple flat/discriminant] {:state :value} "a struct or variant literal, with ..base's fields moved or copied"]
+    ["Call" :core [core/call core/call-indirect] {:dispatch #{:direct :indirect} :evaluation :order-specified}
+     "a call of a function item (direct), a function pointer or a closure (through the Fn traits: the front)"]
+    ["MethodCall" :core [core/call disp/table] {:dispatch #{:direct :trait-object}} "a method: resolved statically by the front (autoref, autoderef), or through a vtable on dyn Trait"]
+    ["Binary" :core [num/int num/float num/cmp] {:numerics #{:checked :wrap :ieee}} "on primitives an operator (overflow checked in debug, wrapping in release); else the operator trait's method (front); && and || short-circuit (scf/if)"]
+    ["Unary" :core [num/int num/float place/get] "-, ! and * (a deref: a place's read, or Deref::deref by the front)"]
+    ["AddrOf" :core [place/ref] {:memory #{:ownership :flat} :state :value} "&, &mut, &raw const, &raw mut: a place's address; borrows checked by the front and erased"]
+    ["Cast" :core [num/conv flat/ptr-int flat/int-ptr] {:state :value} "as: numeric, pointer, unsizing coercions (MIR's CastKind)"]
+    ["Type" :front "type ascription (type_ascribe!): no run-time effect"]
+    ["Let" :core [scf/if] {:control :structured} "a let condition in if or while (a pattern test and binding)"]
+    ["If" :core [scf/if] {:control :structured}]
+    ["While" :core [scf/loop] {:control :structured} "desugared to loop with an if and break"]
+    ["ForLoop" :core [scf/loop core/call] {:control :structured} "desugared to IntoIterator::into_iter and a loop over Iterator::next with a match"]
+    ["Loop" :core [scf/loop] {:control :structured} "loop, labelled; break with a value"]
+    ["Match" :core [scf/switch] {:control :structured} "a match: tests over discriminants, integers, slices' lengths (MIR's switch)"]
+    ["Closure" :core [obj/closure] {:memory :ownership} "a closure: its upvars captured by reference or by move as the capture analysis decides; async closures coroutines"]
+    ["Block" :core [scf/scope dc/finally] {:control #{:structured :defer}} "a block, unsafe or labelled: its locals dropped at its end, in reverse order, on every exit"]
+    ["ConstBlock" :front "const { ... }: evaluated at compile time"]
+    ["Gen" :core [obj/closure dc/suspend] {:control :generators} "an async, gen or async gen block: a coroutine, a state machine resumed by poll or next"]
+    ["Await" :core [dc/suspend] {:control :generators} ".await: a loop polling the future, yielding while pending"]
+    ["Use" :core [core/call] ".use: an ergonomic clone (UseCloned), a call of Clone::clone or a copy"]
+    ["TryBlock" :core [scf/block] {:control :structured} "try { ... }: ? inside exits to it"]
+    ["Try" :core [scf/switch scf/break core/return] {:control :structured} "?: Try::branch, then a match: the residual returned (or broken out of a try block), the output continued"]
+    ["Assign" :core [place/set] {:state :place-write :memory :ownership} "=: the old value dropped first (drop and replace); destructuring assignment"]
+    ["AssignOp" :core [place/get num/int place/set] {:state :place-write :numerics #{:checked :wrap}} "+= and the like: on primitives in place; else the OpAssign trait's method"]
+    ["Field" :core [flat/offset place/get] {:memory :flat} "a field of a place (after autoderef)"]
+    ["Index" :core [flat/offset place/get] {:undefined :defined-or-trap} "a[i]: bounds-checked on arrays and slices (MIR's assert); else Index::index"]
+    ["Range" :core [core/tuple] {:state :value} "a..b and the like: a Range struct value"]
+    ["Underscore" :syntax "_ on the left of a destructuring assignment"]
+    ["Break" :core [scf/break] {:control :structured} "break, with a label and a value"]
+    ["Continue" :core [scf/continue] {:control :structured}]
+    ["Ret" :core [core/return] {:control :defer} "return: the locals in scope dropped on the way out"]
+    ["Yield" :core [dc/suspend] {:control :generators} "yield in a coroutine"]
+    ["Yeet" :core [core/return] "do yeet: the residual returned (FromResidual)"]
+    ["Become" :core [core/tail-call] {:control :tail-calls} "become: an explicit tail call"]
+    ["MacCall" :front "a macro call: expanded by the front (format_args!, asm!, panic! and the rest)"]
+    ["Paren" :syntax]
+    ["Move" :core [place/get] {:memory :ownership} "move(expr): an explicit move into a closure's captures"]
+    ["UnsafeBinderCast" :front "wrap_binder! and unwrap_binder!: a type-level change, no run-time effect"]
+    ["OffsetOf" :core [core/const] {:memory :layout} "offset_of!: a field's offset, a constant of the layout"]]}
+
+  {:level :operators
+   :doc "the binary, compound assignment and unary operators (BinOpKind, AssignOpKind, UnOp): convert.ae's binop-sym, assignop-sym and expr-form's Unary"
+   :universe [{:case "arbace/repr/rust/convert.ae" :fn [binop-sym assignop-sym] :on [(str k)]}
+              {:case "arbace/repr/rust/convert.ae" :fn expr-form :on [(str op)]}]
+   :entries
+   [[#"Add|Sub|Mul" :core [num/int num/float] {:numerics #{:checked :wrap :ieee} :state :value}
+     "on integers overflow-checked when overflow checks are on (debug), wrapping otherwise; on other types the operator trait's method (front)"]
+    [#"Div|Rem" :core [num/int num/float] {:numerics #{:checked :ieee} :undefined :defined-or-trap :state :value} "division by zero and MIN / -1 panic always"]
+    [#"BitAnd|BitOr|BitXor" :core [num/int] {:state :value}]
+    [#"Shl|Shr" :core [num/int] {:numerics #{:checked :wrap} :state :value} "an amount of the width or more panics with overflow checks, masked otherwise"]
+    [#"Eq|Ne|Lt|Le|Gt|Ge" :core [num/cmp] {:state :value} "on primitives a comparison; else PartialEq or PartialOrd (front)"]
+    [#"And|Or" :core [scf/if] {:control :structured} "&& and ||: short-circuit"]
+    [#"(Add|Sub|Mul|Div|Rem|BitXor|BitAnd|BitOr|Shl|Shr)Assign" :core [place/get num/int num/float place/set] {:state :place-write}
+     "compound assignment, the operator's semantics above; else the OpAssign trait's method"]
+    ["Neg" :core [num/int num/float] {:numerics #{:checked :ieee} :state :value} "negation: MIN overflows (checked in debug)"]
+    ["Not" :core [num/int] {:state :value} "! on bool and integers"]
+    ["Deref" :core [place/get] {:memory #{:ownership :flat}} "*: a reference's or a raw pointer's place (unsafe), or Deref::deref (front)"]]}
+
+  {:level :patterns
+   :doc "a pattern's kind (PatKind): convert.ae's pat-form"
+   :universe {:case "arbace/repr/rust/convert.ae" :fn pat-form :on [(if (seq? k) (first k) k)]}
+   :entries
+   [["Wild" :syntax "_: matches anything, binds nothing"]
+    ["Missing" :syntax "a parameter without a pattern (a trait method's declaration)"]
+    ["Ident" :core [place/set place/ref] {:memory :ownership} "a binding: by value (a move or copy), ref or ref mut (a borrow), with @ a subpattern; or a unit struct, variant or constant (resolved by the front)"]
+    ["Struct" :core [flat/discriminant obj/is] "a struct or variant pattern: the discriminant tested, its fields matched"]
+    ["TupleStruct" :core [flat/discriminant obj/is] "a tuple struct or variant pattern"]
+    ["Path" :core [flat/discriminant obj/is] "a unit variant, unit struct or constant (compared with PartialEq for a constant)"]
+    ["Tuple" :syntax "a tuple's elements matched in place"]
+    ["Or" :core [scf/switch] {:control :structured} "alternatives, the same bindings in each"]
+    ["Box" :core [place/get] "box p: a Box's contents (unstable)"]
+    ["Deref" :core [place/get] "deref!(p): a smart pointer's target through Deref (unstable)"]
+    ["Ref" :core [place/get] "&p and &mut p: a reference's target"]
+    ["Expr" :core [num/cmp] "a literal or a constant: compared"]
+    ["Range" :core [num/cmp] "a..=b: two comparisons"]
+    ["Slice" :core [obj/array-len flat/offset num/cmp] "[a, .., z]: the length tested, elements and a subslice taken"]
+    ["Rest" :syntax ".. in a tuple, struct or slice pattern"]
+    ["Never" :syntax "!: a pattern of an uninhabited type, its arm unreachable"]
+    ["Guard" :core [scf/if] "a pattern with a guard (unstable): the guard evaluated after the bindings"]
+    ["Paren" :syntax]
+    ["MacCall" :front "a pattern macro: expanded by the front"]]}
+
+  {:level :types
+   :doc "a type's kind (TyKind): convert.ae's ty-form"
+   :universe {:case "arbace/repr/rust/convert.ae" :fn ty-form :on [(if (seq? k) (first k) k)]}
+   :entries
+   [["Path" :front {:typing :traits} "a named type: a primitive (type/int, type/float, bool, char), an ADT, a type parameter; resolved and monomorphized by the front"]
+    ["Slice" :core [type/array] {:memory :flat} "[T]: unsized; behind a pointer a fat pointer (address, length)"]
+    ["Array" :core [type/array] {:memory :layout}]
+    ["Tup" :core [type/struct] {:memory :layout} "a tuple: a struct of its elements; () a zero-sized type"]
+    ["Ptr" :core [type/ptr] {:memory :flat} "*const T and *mut T: raw pointers, unchecked"]
+    ["Ref" :core [type/ptr] {:memory #{:ownership :flat}} "&'a T and &'a mut T: a pointer the borrow checker checks (lifetimes erased); to an unsized type a fat pointer"]
+    ["PinnedRef" :core [type/ptr] {:memory :ownership} "&pin mut T: a pinned reference (unstable)"]
+    ["FnPtr" :core [type/fn] {:dispatch :indirect} "fn(A) -> R: a function pointer, with its ABI"]
+    ["Never" :core [type/opaque] "!: the never type, uninhabited"]
+    ["TraitObject" :core [type/ptr disp/table] {:dispatch :trait-object} "dyn Trait: unsized; behind a pointer a fat pointer (data, vtable)"]
+    ["ImplTrait" :front {:typing :traits} "impl Trait: an opaque type, revealed by the front"]
+    ["UnsafeBinder" :front "unsafe<'a> T: lifetimes bound unsafely (unstable)"]
+    ["Infer" :front "_: inferred"]
+    ["ImplicitSelf" :front "self's implied type"]
+    ["CVarArgs" :core [core/varargs] "... in an extern function: C's va_list"]
+    ["FieldOf" :front "field_of!: a field's type (unstable)"]
+    ["Paren" :syntax]
+    ["MacCall" :front "a type macro: expanded by the front"]
+    ["Dummy" :syntax "a recovered type: the converter escapes it as text"]]}
+
+  {:level :mir-places
+   :doc "a place's projections (doc/rust/MIR.md §3): mir.ae's proj-post"
+   :universe {:case "arbace/rust/front/mir.ae" :fn proj-post}
+   :entries
+   [["deref" :core [flat/load] {:memory :flat :state :place-read} "*p: the pointer read, its target the place"]
+    ["field" :core [flat/offset] {:memory :layout} "a field at its layout's offset (a variant's after a downcast)"]
+    ["index" :core [flat/offset] {:memory :flat} "an element by a local's value; the bounds check is a separate assert"]
+    ["cindex" :core [flat/offset] {:memory :flat} "an element by a constant offset, from the start or the end (slice patterns)"]
+    ["subslice" :core [flat/offset] {:memory :flat} "a subslice of an array or slice (slice patterns): an address and a length"]
+    ["downcast" :front {:memory :layout} "the place viewed as one variant of an enum: no code, the next field's offsets the variant's"]
+    ["opaque" :front "an opaque type's place revealed: no code"]
+    ["unwrap-binder" :front "an unsafe binder unwrapped: no code"]]}
+
+  {:level :mir-operands
+   :doc "operands (MIR.md §3): mir.ae's operand"
+   :universe {:case "arbace/rust/front/mir.ae" :fn operand}
+   :entries
+   [["copy" :core [place/get] {:state :place-read} "a place's value copied (a Copy type)"]
+    ["move" :core [place/get] {:state :place-read :memory :ownership}
+     "a place's value moved: the same bits as a copy; the source is not read again (the borrow checker's rule), its drop by drop flags after drop elaboration"]
+    ["const" :core [core/const] {:state :value} "a constant: a scalar, a pointer into an allocation, a function item (:fn-symbol)"]
+    ["runtime-checks" :core [core/const] "UbChecks, OverflowChecks, ContractChecks: the session's flags, decided at codegen"]]}
+
+  {:level :mir-rvalues
+   :doc "rvalues (MIR.md §3): mir.ae's rvalue"
+   :universe {:case "arbace/rust/front/mir.ae" :fn rvalue :on [k]}
+   :entries
+   [["use" :core [place/get] {:state :value} "an operand's value"]
+    ["use-noretag" :core [place/get] {:state :value} "an operand's value, without a retag (Stacked Borrows' only)"]
+    ["repeat" :core [core/tuple] {:state :value} "[x; N]: a fill loop or memset at codegen"]
+    ["ref" :core [place/ref] {:memory #{:ownership :flat} :state :value}
+     "a borrow, shared, mut or fake (borrowck's only): the place's address; the borrow checker's checks erased"]
+    ["tlsref" :core [conc/thread-local] {:concurrency :c11} "a thread-local static's address for this thread"]
+    ["rawptr" :core [place/ref] {:memory :flat :state :value} "&raw const and &raw mut: an address, no borrow"]
+    ["cast" :core [num/conv flat/ptr-int flat/int-ptr] {:state :value} "a cast by its CastKind (:mir-operators)"]
+    ["binop" :core [num/int num/float num/cmp] {:state :value} "a BinOp (:mir-operators)"]
+    ["unop" :core [num/int num/float] {:state :value} "an UnOp (:mir-operators)"]
+    ["discriminant" :core [flat/discriminant] {:memory :layout :state :place-read} "an enum's discriminant, decoded from its tag or niche"]
+    ["copy-for-deref" :core [place/get] {:state :place-read} "a copy made to deref through (deref_copy): a pointer's value"]
+    ["wrap-binder" :front "an unsafe binder wrapped: no code"]
+    ["reborrow" :core [place/ref] {:memory #{:ownership :flat}} "an implicit reborrow or a shared coercion of a reference"]
+    ["aggregate" :core [core/tuple] {:state :value} "an aggregate built from operands (:mir-aggregates)"]]}
+
+  {:level :mir-aggregates
+   :doc "aggregate kinds (MIR.md §3): mir.ae's rvalue's case on the aggregate's kind"
+   :universe {:case "arbace/rust/front/mir.ae" :fn rvalue :on [kk]}
+   :entries
+   [["array" :core [core/tuple] {:memory :layout}]
+    ["tuple" :core [core/tuple] {:memory :layout}]
+    ["adt" :core [core/tuple flat/discriminant] {:memory :layout} "a struct, a union or an enum's variant: its fields stored, a variant's discriminant set"]
+    ["closure" :core [obj/closure] {:memory :ownership} "a closure's upvars: references or moved values, as the capture analysis decided"]
+    ["coroutine" :core [obj/closure dc/suspend] {:control :generators} "a coroutine's initial state: its upvars, the state machine's discriminant unresumed"]
+    ["rawptr" :core [core/tuple] {:memory :flat} "a raw pointer from its data address and metadata (aggregate_raw_ptr)"]]}
+
+  {:level :mir-statements
+   :doc "statements (MIR.md §3): mir.ae's statement"
+   :universe {:case "arbace/rust/front/mir.ae" :fn statement :on [k]}
+   :entries
+   [["assign" :core [place/set] {:state :place-write} "a place written with an rvalue"]
+    ["fake-read" :front "a read for the borrow checker only, removed by CleanupPostBorrowck"]
+    ["set-discriminant" :core [flat/discriminant] {:memory :layout :state :place-write} "an enum's discriminant written through its encoding"]
+    ["storage-live" :core [core/hint] {:memory :stack} "a local's storage begins (LLVM's lifetime.start)"]
+    ["storage-dead" :core [core/hint] {:memory :stack} "a local's storage ends (lifetime.end); its address dead after"]
+    ["place-mention" :front "a place mentioned for the borrow checker (let _ = p), removed by CleanupPostBorrowck"]
+    ["assume" :core [core/hint] "an assumption (intrinsics::assume); the checked mode may check it"]
+    ["copy-nonoverlapping" :core [flat/copy] {:memory :flat :state :place-write} "ptr::copy_nonoverlapping as a statement: memcpy"]
+    ["const-eval-counter" :syntax "a counter for const evaluation's step limit: no run-time effect"]
+    ["nop" :syntax]
+    ["bidh" :front "BackwardIncompatibleDropHint: a lint's hint on edition 2024's drop order, no code"]
+    ["raw" :syntax "the dump's text of what MIR.md §6 leaves raw: user type ascriptions, coverage"]]}
+
+  {:level :mir-terminators
+   :doc "terminators (MIR.md §3): mir.ae's succ"
+   :universe {:case "arbace/rust/front/mir.ae" :fn succ :on [k]}
+   :entries
+   [["goto" :core [cf/br] {:control :unstructured}]
+    ["switch" :core [cf/switch] {:control :unstructured} "switchInt: on an integer, a bool or a discriminant"]
+    ["return" :core [core/return]]
+    ["unreachable" :core [core/trap] {:undefined :gcc-O0} "a point that must not be reached: undefined if it is (LLVM's unreachable)"]
+    ["call" :core [core/call core/call-indirect disp/table dc/unwind-check] {:dispatch #{:direct :indirect :trait-object} :control :flat-unwinding}
+     "a call: its callee kind (:mir-callees), its return block and its unwind action (:mir-unwind); a rust-call function's tuple untupled"]
+    ["tailcall" :core [core/tail-call] {:control :tail-calls} "become's call"]
+    ["drop" :core [core/call dc/unwind-check] {:control #{:defer :flat-unwinding} :memory :ownership}
+     "a place's destructor: a call of its drop glue at the point MIR building chose (every scope exit, the unwind edges' cleanup blocks), drop flags made explicit by drop elaboration; dc/finally is the source's view"]
+    ["assert" :core [cf/cond-br dc/throw] {:numerics :checked :control :flat-unwinding :undefined :defined-or-trap}
+     "a check (:mir-asserts): on failure a panic, a call of the panic_const lang item, which unwinds"]
+    ["resume" :core [dc/throw] {:control :flat-unwinding} "a cleanup block's end: the unwinding continues to the caller (the pending flag stays raised)"]
+    ["terminate" :core [core/trap] {:control :flat-unwinding} "an unwind reaching a nounwind boundary: abort (panic in a drop, in an extern \"C\" function)"]
+    ["yield" :core [dc/suspend] {:control :generators} "a coroutine's yield: its value out, resumed at the resume block"]
+    ["coroutine-drop" :core [core/return] {:control :generators} "the end of a coroutine's drop shim"]
+    ["false-edge" :front "an edge for the borrow checker only, made a goto by CleanupPostBorrowck"]
+    ["false-unwind" :front "a loop's unwind edge for the borrow checker only, made a goto by CleanupPostBorrowck"]
+    ["asm" :core [mach/inline-asm] {:typing :untyped} "asm!: inline assembly (MIR.md §6: its text raw)"]]}
+
+  {:level :mir-unwind
+   :doc "a call's, drop's or assert's unwind action (MIR.md §3): mir.ae's unwind-str, and succ's cleanup"
+   :universe [{:case "arbace/rust/front/mir.ae" :fn unwind-str}
+              {:list ["cleanup"] :reason "succ and the codegen take (cleanup B), an unwind to a cleanup block, by a test of its head (cond), not unwind-str's case"}]
+   :entries
+   [["continue" :core [dc/unwind-check] {:control :flat-unwinding} "the unwinding continues to the caller: no landing pad"]
+    ["cleanup" :core [dc/unwind-check cf/br] {:control :flat-unwinding} "a landing pad: the cleanup block runs (drops), then resume"]
+    ["unreachable" :core [core/hint] "the callee cannot unwind (nounwind)"]
+    ["terminate" :core [core/trap] {:control :flat-unwinding} "an unwind here aborts (a nounwind boundary's filter)"]]}
+
+  {:level :mir-asserts
+   :doc "an Assert terminator's message, the check it makes (MIR.md §3): mir.ae's assert-args"
+   :universe {:case "arbace/rust/front/mir.ae" :fn assert-args :on [k]}
+   :entries
+   [["bounds-check" :core [num/cmp dc/throw] {:undefined :defined-or-trap} "an index below the length, else a panic"]
+    ["overflow" :core [num/int dc/throw] {:numerics #{:checked :overflow-flag}} "a checked operator's overflow flag (AddWithOverflow...), or a shift's amount"]
+    ["overflow-neg" :core [num/cmp dc/throw] {:numerics :checked} "a negation of MIN"]
+    ["div-zero" :core [num/cmp dc/throw] {:undefined :defined-or-trap}]
+    ["rem-zero" :core [num/cmp dc/throw] {:undefined :defined-or-trap}]
+    ["misaligned" :core [num/int dc/throw] {:undefined :gcc-O0} "a raw pointer dereference's alignment: a UB check of debug assertions"]
+    ["null-deref" :core [num/cmp dc/throw] {:undefined :gcc-O0} "a null raw pointer dereferenced: a UB check"]
+    ["null-ref" :core [num/cmp dc/throw] {:undefined :gcc-O0} "a null reference made from a raw pointer: a UB check"]
+    ["invalid-enum" :core [num/cmp dc/throw] {:undefined :gcc-O0} "a transmute to an enum of an invalid discriminant: a UB check"]
+    ["resumed" :core [dc/throw] {:control :generators} "a coroutine resumed after it returned or panicked"]]}
+
+  {:level :mir-operators
+   :doc "BinOp, from the tables that make it; UnOp and CastKind, made in cond branches"
+   :universe [{:def "arbace/rust/front/build.ae" :name bin-ops :take 1}
+              {:def "arbace/rust/front/passes.ae" :name intrinsic-binops :take 1}
+              {:list ["Not" "Neg" "PtrMetadata"]
+               :reason "UnOp: build.ae and passes.ae make the unop forms in cond branches ((mk e :unary ...), (list 'unop \"PtrMetadata\" ...)); mir.ae prints the name each carries"}
+              {:list ["IntToInt" "IntToFloat" "FloatToInt" "FloatToFloat" "PtrToPtr" "FnPtrToPtr" "Transmute" "BoxDerefTransmute" "Subtype"
+                      "PointerExposeProvenance" "PointerWithExposedProvenance" "PointerCoercion(ReifyFnPointer)" "PointerCoercion(UnsafeFnPointer)"
+                      "PointerCoercion(ClosureFnPointer)" "PointerCoercion(MutToConstPointer)" "PointerCoercion(ArrayToPointer)" "PointerCoercion(Unsize)"]
+               :reason "CastKind: build.ae's cast-kind is a cond, passes.ae writes Transmute and PtrToPtr in place, codegen tests the strings with = and startsWith; the kinds as rustc 1.99.1's CastKind Debug prints them, a coercion without its arguments"}]
+   :entries
+   [[#"Add|Sub|Mul" :core [num/int num/float] {:numerics #{:wrap :ieee} :state :value} "wrapping in MIR: overflow checks are the WithOverflow forms and an assert"]
+    [#"(Add|Sub|Mul)Unchecked" :core [num/int] {:numerics :assume-no-overflow :state :value} "the unchecked_* intrinsics: nsw or nuw"]
+    [#"(Add|Sub|Mul)WithOverflow" :core [num/int core/tuple] {:numerics :overflow-flag :state :value} "(value, overflowed)"]
+    [#"Div|Rem" :core [num/int num/float] {:state :value} "the zero and overflow cases excluded by asserts before"]
+    [#"BitAnd|BitOr|BitXor" :core [num/int] {:state :value}]
+    [#"Shl|Shr" :core [num/int] {:numerics :wrap :state :value} "the amount masked to the width"]
+    [#"(Shl|Shr)Unchecked" :core [num/int] {:numerics :assume-no-overflow :state :value} "an amount of the width or more undefined"]
+    [#"Eq|Ne|Lt|Le|Gt|Ge" :core [num/cmp] {:state :value}]
+    ["Cmp" :core [num/cmp] {:state :value} "three-way: -1, 0 or 1 (Ord::cmp; llvm.scmp, llvm.ucmp)"]
+    ["Offset" :core [flat/offset] {:memory :flat :state :value} "ptr::offset: an address plus elements (inbounds)"]
+    ["Not" :core [num/int] {:state :value}]
+    ["Neg" :core [num/int num/float] {:numerics #{:wrap :ieee} :state :value}]
+    ["PtrMetadata" :core [core/tuple] {:memory :flat :state :value} "a fat pointer's metadata: a slice's length or a vtable"]
+    [#"IntToInt|IntToFloat|FloatToInt|FloatToFloat" :core [num/conv] {:numerics :ieee :state :value} "float to int saturates (fpto*i.sat)"]
+    [#"PtrToPtr|FnPtrToPtr|Subtype|PointerCoercion\((MutToConstPointer|ArrayToPointer|UnsafeFnPointer)\)" :core [num/conv] {:memory :flat :state :value}
+     "a pointer as another: no code with opaque pointers (a fat pointer's data part kept)"]
+    [#"Transmute|BoxDerefTransmute" :core [num/conv] {:memory :layout :state :value} "the bits reinterpreted as another type of the same size"]
+    ["PointerExposeProvenance" :core [flat/ptr-int] {:memory :flat :state :value}]
+    ["PointerWithExposedProvenance" :core [flat/int-ptr] {:memory :flat :state :value}]
+    [#"PointerCoercion\((ReifyFnPointer|ClosureFnPointer)\)" :core [core/fn-ref] {:dispatch :indirect :state :value} "a function item or a non-capturing closure as a function pointer"]
+    ["PointerCoercion(Unsize)" :core [core/tuple disp/table] {:dispatch :trait-object :state :value}
+     "a thin pointer made fat: an array's length, or a trait object's vtable (an upcast loads the supertrait's vtable from a slot)"]]}
+
+  {:level :mir-callees
+   :doc "a monomorphic dump's call's callee kind (MIR.md §5b): how the call reaches its function"
+   :universe {:list ["item" "intrinsic" "virtual" "fnptr-shim" "closure-once-shim" "vtable-shim" "reify-shim" "clone-shim" "drop-glue" "drop-glue-empty" "unresolved"]
+              :reason "the callee's :kind, made by mono.ae's conds and the helper, read by codegen with = (codegen-fn's call); MIR.md §5b lists them in prose"}
+   :entries
+   [["item" :core [core/call] {:dispatch :direct} "an instance: a function at its generic arguments (monomorphized)"]
+    ["intrinsic" :core [core/call] "an intrinsic codegen implements (:intrinsics), or its fallback body"]
+    ["virtual" :core [disp/table core/call-indirect] {:dispatch :trait-object} "a dyn Trait method: its slot loaded from the vtable"]
+    [#"fnptr-shim|closure-once-shim|vtable-shim|reify-shim|clone-shim" :core [core/call] {:dispatch :direct} "a shim the front makes: a function pointer's or a closure's call through a Fn trait, a by-value self through a vtable, a builtin Clone"]
+    ["drop-glue" :core [core/call] {:control :defer :memory :ownership} "a type's drop glue: Drop::drop then its fields' glue"]
+    ["drop-glue-empty" :syntax "drop glue of a type with nothing to drop: no call"]
+    ["unresolved" :front "a callee the front left unresolved: the record's"]]}
+
+  {:level :intrinsics
+   :doc "the intrinsics codegen implements itself: codegen-fn's case on the intrinsic's name, and its regexp families (named by their regexp)"
+   :universe [{:case "arbace/rust/back/codegen.ae" :fn codegen-fn :on [intrinsic]}
+              {:calls ["arbace/rust/back/codegen.ae"] :heads [re-matches] :arg 1 :match {2 intrinsic}}]
+   :entries
+   [[#"simd_(splat|eq|ne|lt|le|gt|ge|or|and|xor|add|sub|mul|div|rem|neg|saturating_add|saturating_sub|select|shuffle|bitmask|cast|as)" :core [num/vector] {:numerics :vector} "core::intrinsics::simd: lane-wise operations, a shuffle, a select, a bitmask"]
+    [#"simd_reduce_.*" :core [num/vector] {:numerics :vector} "a reduction over lanes"]
+    ["abort" :core [core/trap] {:control :trap}]
+    ["cold_path" :core [core/hint]]
+    [#"assert_(inhabited|zero_valid|mem_uninitialized_valid)" :core [core/trap] "a panic when the type is uninhabited or not valid zeroed or uninitialized: decided at monomorphization"]
+    ["caller_location" :core [core/const] "#[track_caller]'s location: a constant, or the caller's argument"]
+    ["black_box" :core [core/hint]]
+    [#"ctpop|ctlz|ctlz_nonzero|cttz|cttz_nonzero|bswap|bitreverse|rotate_left|rotate_right|unchecked_funnel_shl|unchecked_funnel_shr" :core [num/bits] {:state :value}]
+    [#"saturating_add|saturating_sub" :core [num/int] {:state :value} "saturating arithmetic"]
+    [#"carrying_mul_add|disjoint_bitor|exact_div" :core [num/int] {:numerics :assume-no-overflow :state :value} "wide or assumption-carrying integer operations"]
+    [#"ptr_offset_from|ptr_offset_from_unsigned|arith_offset" :core [flat/offset] {:memory :flat} "the distance between addresses, or an offset without inbounds"]
+    ["is_val_statically_known" :core [core/const] "false at -O0"]
+    ["select_unpredictable" :core [core/select]]
+    [#"size_of_val|align_of_val" :core [core/const disp/table] {:memory :layout} "a type's size or alignment, read from the vtable or the slice's length for an unsized one"]
+    [#"raw_eq|compare_bytes" :core [flat/load num/cmp] {:memory :flat} "bytes compared (memcmp)"]
+    [#"copy|write_bytes" :core [flat/copy] {:memory :flat :state :place-write} "memmove and memset"]
+    ["typed_swap_nonoverlapping" :core [flat/copy] {:memory :flat :state :place-rmw} "two places' values swapped"]
+    [#"(unaligned_)?volatile_load" :core [flat/load] {:memory :flat :state :place-read} "a volatile load"]
+    [#"(unaligned_)?volatile_store" :core [flat/store] {:memory :flat :state :place-write} "a volatile store"]
+    ["catch_unwind" :core [dc/try] {:control :flat-unwinding} "a call that catches an unwind: __rust_try's invoke and catch-all landing pad"]
+    ["codegen.ae codegen-fn: #\"(fabs|sqrt|sin|cos|exp|exp2|log|log2|log10|floor|ceil|trunc|round|rint|nearbyint|roundeven)f(32|64)\"" :core [num/math num/float] {:numerics :ieee} "the float math intrinsics by width (llvm.sqrt..., the transcendental ones libm's)"]
+    ["codegen.ae codegen-fn: #\"(fabs|sqrt|floor|ceil|trunc|round|rint|nearbyint|roundeven)\"" :core [num/math] {:numerics :ieee} "the generic float math intrinsics, by the argument's type"]
+    ["codegen.ae codegen-fn: #\"(minimum|maximum)_number_nsz_f(32|64)\"" :core [num/math] {:numerics :ieee}]
+    ["codegen.ae codegen-fn: #\"(pow|copysign|minnum|maxnum)f(32|64)\"" :core [num/math num/float] {:numerics :ieee}]
+    ["codegen.ae codegen-fn: #\"(fma|fmuladd)f(32|64)\"" :core [num/math] {:numerics :ieee}]
+    ["codegen.ae codegen-fn: #\"powif(32|64)\"" :core [num/float] {:numerics :ieee} "llvm.powi"]
+    ["codegen.ae codegen-fn: #\"atomic_(load|store|fence|singlethreadfence|cxchg|cxchgweak|xchg|xadd|xsub|and|nand|or|xor|max|min|umax|umin)\"" :core [conc/atomic conc/fence] {:concurrency :c11 :state :place-rmw}
+     "the atomic intrinsics with their orderings from the instance's arguments"]]}]}
