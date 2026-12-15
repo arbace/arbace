@@ -23,7 +23,7 @@
 # MLIR (queue 631, MLS21 (a)): repr/mlir, arbace/mlir, the shared arbace.filecheck, mliri's Go forms, their scripts' libraries, mlir/ and test/mlir/ out of every key.
 # MLS6 (a) (queue 633): the TableGen the assembly and MLIR crops share, arbace/tablegen.ae (arbace/asm/tablegen.ae before), out of every key.
 # JavaScript (queue 658, JS0): repr/js, arbace/js, go/arbace/js and jsi, their scripts' libraries out of every key.
-# CR1 (doc/core/SPEC.md): the core's kernel, arbace/kernel.ae and arbace/kernel/, out of every key.
+# CR1 (doc/core/SPEC.md): the core's kernel, arbace/kernel.ae and arbace/kernel/ (CR2's arbace.kernel.c with them), out of every key.
 # By hand: test/gate/gate-key-crops-test.bash [ARBACE_GO [VERSION_BASH [AUDIT_AE [JAVAC_KEY_BASH]]]]   (older copies to test)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
@@ -64,7 +64,7 @@ arbace/repr/mlir.ae arbace/repr/mlir/lex.ae arbace/mlir/ods.ae arbace/mlir/lit.a
 bin/lib/repr-mlir/x bin/lib/mliri/x mlir/ods.edn test/mlir/corpora.edn arbace/tablegen.ae
 arbace/repr/js.ae arbace/repr/js/lex.ae arbace/js.ae arbace/js/x.ae go/arbace/js.ae go/arbace/js/x.ae go/arbace/jsi.ae go/arbace/jsi/x.ae
 bin/lib/repr-js/x bin/lib/jsi/x
-arbace/kernel.ae arbace/kernel/mlir.ae"
+arbace/kernel.ae arbace/kernel/mlir.ae arbace/kernel/c.ae"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
 arbace/repr/cpp.ae arbace/repr/cpp/convert.ae arbace/repr/llvm.ae arbace/repr/llvm/read.ae arbace/cpp/lower.ae arbace/cpp/rt/eh.c.ae

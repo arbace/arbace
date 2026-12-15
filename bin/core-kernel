@@ -3,7 +3,7 @@
 # into forms and printed back canonically, its shape and its operations' identity checked (arbace.kernel), and MLIR's forms as
 # units and back (arbace.kernel.mlir), on the tools' host, evaluated from the checkout. The full tier's step core-kernel.
 #
-# Usage: bin/core-kernel                  check, then mlir
+# Usage: bin/core-kernel                  check, mlir, then c-sample
 #        bin/core-kernel check            the samples test/core/kernel/*.core read and printed back byte for byte, and the
 #                                         negative controls test/core/kernel/controls.edn
 #        bin/core-kernel mlir [--record]  every section of the MLIR crop's read corpora (its core tier, its core conversions'
@@ -11,6 +11,16 @@
 #                                         byte; MLIR's definitions (mlir/ods.edn) by the two families, and the corpus's
 #                                         operations counted by family; the counts against test/core/kernel/mlir-results.edn
 #                                         (--record writes it). Needs MLIR's sources (bin/repr-mlir corpus src)
+#        bin/core-kernel c-sample         the flat dialect (CR2, SPEC.md §10): test/core/kernel/c-sample.nodes raised to
+#                                         c-sample.core byte for byte and lowered back, test/core/flat.edn against the raising
+#                                         and ci's loader's kinds, the negative controls on the sample (seconds)
+#        bin/core-kernel c [--record] [--only LIST] [--corpus C,...]
+#                                         every program of C's run corpora (bin/ci check's enumeration; --only a file of ids
+#                                         CORPUS/NAME) built into its node program as ci's check builds it, musl's parts
+#                                         linked, raised into a unit, printed, read back, lowered and printed by program-text,
+#                                         byte for byte the original; the counts against test/core/kernel/c-results.edn
+#                                         (--record writes it; not with --only), the controls on the first three passing
+#                                         programs. CORE_KERNEL_THREADS (default 4). Runs no program: the bytes imply ci's run
 #        bin/core-kernel read FILE... | print FILE
 #                                         a unit's problems, or its canonical text
 # Environment: ARBACE_HOST_EXE, the tools' host (bin/lib/host.bash; default stage 0); REPR_MLIR_SRC as bin/repr-mlir's.
@@ -39,11 +49,55 @@ run_mlir() {
   arbace_tool -m arbace.kernel.mlir mlir "$root" "$work/mlir.tsv" "$@" "$work/core-tier.tsv" "$work/core-conversion.tsv" "$work/samples.tsv"
 }
 
+# run_c [--record] [--only LIST] [--corpus C,...]: C's run corpora's programs, as bin/lib/ci/check enumerates them (its list.tsv:
+# the corpora's gcc.list by arbace.repr.c.ppcheck lists, less the programs gcc did not build), each built and judged by
+# arbace.kernel.c in one process; ci's environment as bin/ci sets it (the target's sysroot, the asm table, musl's forms held)
+run_c() {
+  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local record= only= id d cw gowhim modcache gccroot roots
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=--record; shift ;;
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --corpus) corpora=$2; shift 2 ;;
+      *) echo "core-kernel c: [--record] [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel c: --record records whole corpora, not --only's subset" >&2; return 2; }
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path
+  . "$root/test/oracle-records/oracle.bash"
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  . "$root/bin/lib/crops/gowhim.bash"; gowhim=$(gowhim_dir) || return 1
+  modcache=$(GOFLAGS= "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOMODCACHE)
+  gccroot=; case ,$corpora, in *,gcc-*) gccroot=$("$root/bin/repr-c" gcc-tests) || return 1 ;; esac
+  roots="{:gomodcache \"$modcache\" :go-whim \"$gowhim\" :gcc-15.2.0 \"$gccroot\" :checkout \"$root\"}"
+  cw=$work/c; rm -rf "${cw:?}"; mkdir -p "$cw"
+  grep -o '{:id "[^"]*" :status :no-build' "$root/test/c/ref-gcc15.edn" | cut -d'"' -f2 > "$cw/no-build.txt"
+  : > "$cw/list.tsv"
+  IFS=, read -r -a ids <<< "$corpora"
+  # the corpora's lists in one process (GT8, review 188's L2: whole whatever the caller exported)
+  REPR_C_ONLY= arbace_tool -m arbace.repr.c.ppcheck lists "$cw" "$roots" "${ids[@]}" > "$cw/lists.log" 2>&1 || { cat "$cw/lists.log" >&2; return 1; }
+  for id in "${ids[@]}"; do
+    d=$cw/$id
+    awk -F'\t' -v c="$id" -v b="$(cat "$d/base.txt")" -v only="${only:-}" -v nb="$cw/no-build.txt" '
+      BEGIN { while ((getline l < nb) > 0) skip[l] = 1
+              if (only != "") { while ((getline l < only) > 0) want[l] = 1 } }
+      { i = c "/" $1; if (i in skip) next; if (only != "" && !(i in want)) next
+        print i "\t" b "\t" $2 "\t" $3 "\t" $4 }' "$d/gcc.list" >> "$cw/list.tsv"
+  done
+  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.c c "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-4}" $record ${only:+--only})
+}
+
 case ${1:-} in
   check) arbace_tool -m arbace.kernel check "$root" ;;
   mlir) shift; run_mlir "$@" ;;
   read|print) arbace_tool -m arbace.kernel "$@" ;;
-  -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
-  '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, read, print)" >&2; exit 2 ;;
+  c-sample) arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" ;;
+  c) shift; run_c "$@" ;;
+  -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
+      arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1; exit $rc ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, read, print)" >&2; exit 2 ;;
 esac
