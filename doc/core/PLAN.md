@@ -109,8 +109,8 @@ rest of the branch after the tag.
 | CR0.1 | `axes.edn` (eleven axes, 83 values) and `candidates.edn` (133 candidates in 17 dialects; done 2026-12-15). The sources: §2's "the core needs" paragraphs, the sections on the memory worlds and on values and places, and MLIR's standard dialects (`func`, `cf`, `scf`, `arith`, `memref`, `llvm`) for the flat side | the main session | half a day |
 | CR0.2 | the format, the check, its negative controls, the gate step. Done 2026-12-15: `test/core/inventory.ae`, `bin/core-inventory`, the full tier's step `core-inventory` (`make core-inventory`); eight controls an inventory | the main session | half a day |
 | CR0.3 | the pilot, on three crops that span the space. Done 2026-12-15, the measured counts below. The vocabulary gained seven candidates: 140 | the main session | one day |
-| CR0.4 | the other fifteen crops, each crop's forms and lowered representations together, in worktrees, three or four agents at a time (below) | agents; the Mac if it is free | two to four days elapsed |
-| CR0.5 | the report: for each candidate, the crops that need it; for each axis, each crop's position; the measured head counts; the gaps both ways (heads no candidate covers, candidates no crop needs) | the main session | half a day |
+| CR0.4 | the other fifteen crops, each crop's forms and lowered representations together, in worktrees, three or four agents at a time (below). Done 2026-12-15 in one day, ten agents, up to six at once: 115 levels, 40,365 heads, 32 candidates proposed | agents; the Mac if it is free | two to four days elapsed |
+| CR0.5 | the report: for each candidate, the crops that need it; for each axis, each crop's position; the measured head counts; the gaps both ways (heads no candidate covers, candidates no crop needs). Written 2026-12-15: doc/core/INVENTORY.md, its tables generated (`bin/core-inventory report`); the exit waits for the user's reading | the main session | half a day |
 
 **The pilot (2026-12-15).** Measured, against §1.1's estimates:
 
