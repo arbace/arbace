@@ -11,11 +11,20 @@ units and back, MLIR's dialects' definitions from ODS); the command `bin/core-ke
 - **The kernel's forms are the MLIR crop's.** CRS2 (b) took MLIR's generic shape as Clojure data on the condition that the MLIR
   crop's forms double as the kernel's. They do, unchanged: an operation, its regions and blocks, its types, attributes and
   locations are written as doc/mlir/SPEC.md §2-§5 and doc/mlir/ATTRS.md write them. The kernel adds what MLIR's text has not:
-  a unit's header, every operation's stable id and the ids it supersedes (§6), and the definitions' families and effects (§7).
-  An MLIR section is a unit once its operations have ids; a unit is MLIR's generic text once they are dropped.
-- **Plain data for the Clojure reader**, as MLIR's forms are (doc/mlir/SPEC.md §1): lists, vectors, maps, symbols, strings,
-  numbers, booleans, keywords and nil; no data reader, no tagged literal, no `#` dispatch. go-whim's `#N` marks (its
-  doc/GRAPH.md) are keys here: `:id N`.
+  a unit's header, every operation's and every block's stable id and the ids it supersedes (§6), and the definitions' families
+  and effects (§7). An MLIR section is a unit once its operations and blocks have ids; a unit is MLIR's generic text once they
+  are dropped.
+- **Plain data for the Clojure reader**, as MLIR's forms are (doc/mlir/SPEC.md §1): lists, vectors, maps, sets (`#{...}`, the
+  one `#` dispatch allowed), symbols, keywords, strings, integers, booleans and nil; no data reader, no tagged literal, no other
+  `#` dispatch. go-whim's `#N` marks (its doc/GRAPH.md) are keys here: `:id N`.
+  - **Numbers are integers**: longs and big integers (`340282366920938463463374607431768211456N`). Doubles (`1.5`, `##NaN`,
+    `##Inf`), ratios, decimals (`1.5M`) and characters are refused: a double's equality is not its identity (`(= ##NaN ##NaN)`
+    is false and `(= 0.0 -0.0)` true), so the judge that compares the forms read back by equality could not hold. A
+    floating-point value is an attribute, `(float "1.5" f32)`, as MLIR's forms write it. MLIR's read corpora hold no other
+    number (measured 2026-12-15 over the 9,573 sections §9 passes: 236,263 numbers, all integers, 15 of them big; no double, no
+    set).
+  - **Every symbol and keyword reads back to itself** from its printed text: a name built in memory such as `(keyword "a b")`
+    or `(symbol "nil")` is refused, since its text reads as something else. MLIR's read corpora hold none.
 - **One canonical text.** A unit has one printed text. The reader takes it back to the same forms and the printer gives the
   same bytes (§2's layout). Text written by hand is read when it is well formed and printed canonically; keeping a writer's
   spacing is a crop's business (MLIR's mode `:full`), not the kernel's: the crop forms stay the source of truth, and only
@@ -31,9 +40,9 @@ units and back, MLIR's dialects' definitions from ODS); the command `bin/core-ke
 (op [%0] arith.constant [] :attrs {:value (int 1 i32)} :id 1)
 (op [] func.func [] :regions [
   (region
-    (block bb0 [[%a i32]]
-      (op [%1] arith.addi [%a %a] :type (fn [i32 i32] [i32]) :id 3)
-      (op [] func.return [%1] :type (fn [i32] []) :id 4)
+    (block bb0 [[%a i32]] :id 3
+      (op [%1] arith.addi [%a %a] :type (fn [i32 i32] [i32]) :id 4)
+      (op [] func.return [%1] :type (fn [i32] []) :id 5)
     )
   )
 ] :attrs {:function_type (fn [i32] [i32]) :sym_name "f"} :id 2)
@@ -43,8 +52,10 @@ A unit is one text: a header, then its top-level forms. The header is `(core/uni
 
 | key | value |
 |---|---|
-| `:next-id` | required: the id the unit's next new operation takes (§6), a positive integer above every id the unit has given |
-| `:source` | optional: where the unit came from, a map (`:crop` a keyword, and the crop's own names for the place: a file, a section, a form) |
+| `:next-id` | required: the id the unit's next new operation or block takes (§6), a positive integer above every id the unit has given |
+| `:source` | optional: where the unit came from, a map: `:crop`, required, a keyword; the crop's own names for the place (a file, a section, a form), each a string, an integer, a keyword or a vector of them; `:parent`, when the unit was made from another unit (a split, §6), the parent's `:source`, a map of the same shape |
+
+The header is plain data like the forms (§1).
 
 The top-level forms are operations (§3) and MLIR's top-level forms: `(attr-alias-def "n" A)`, `(type-alias-def "n" T)` and
 `(file-metadata ...)` (doc/mlir/SPEC.md §5). A unit is MLIR's section: its operations are the implicit module's body.
@@ -52,7 +63,8 @@ The top-level forms are operations (§3) and MLIR's top-level forms: `(attr-alia
 **The layout** (the printer's, so the reader's input when the text is canonical): the header on the first line; each top-level
 form from column 0; an operation without regions on one line; an operation with regions over lines, `(op RESULTS NAME OPERANDS`,
 the keys before `:regions`, ` :regions [`, a newline, each region `(region` on a line of its own one depth in, each block
-`(block NAME ARGS` one depth further, the block's operations one depth further still, each block's and region's `)` on a line of
+`(block NAME ARGS` with its keys (`:id N :from [...]`) on one line one depth further, the block's operations one depth further
+still, each block's and region's `)` on a line of
 its own at its opening's depth, then `]` at the operation's depth with the keys after `:regions` and the closing `)`. A depth is
 two spaces. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
 other value as `pr-str` prints it. The text ends with a newline.
@@ -77,18 +89,28 @@ other value as `pr-str` prints it. The text ends with a newline.
 | `:id` | the operation's stable id (§6): required in a unit |
 | `:from` | the ids it supersedes (§6): a vector, ascending, without repeats |
 
-The keys after the operands are present only when they hold something, in that order. A successor with arguments is not
+The keys after the operands are present only when they hold something, in that order: `:succ` and `:regions` are non-empty
+vectors, `:attrs` a non-empty map, `:from` a non-empty vector (the reader refuses an empty one). `:props` is an attribute,
+which may be the empty dictionary `{}`: MLIR's `<{}>`, which the text writes and the MLIR crop's forms keep (2 operations of
+MLIR's read corpora); MLIR's reader never gives an empty `:succ`, `:regions` or `:attrs` (measured over the same sections). A
+successor with arguments is not
 MLIR's generic syntax and is not a kernel form either: a branch passes values through its operands, the definition saying which
 go to which successor.
 
 ## 4. Regions, blocks, values and names
 
 ```
-(region BLOCK ...)                       a region: its blocks, the first the entry; (region) has none
-(block NAME [[%a T] [%b T L] ...] OP ...) a block: its name, its arguments (a type, a location third when written), its operations
+(region BLOCK ...)                                       a region: its blocks, the first the entry; (region) has none
+(block NAME [[%a T] [%b T L] ...] :id N :from [N ...] OP ...)
+                                                         a block: its name, its arguments (a type, a location third when
+                                                         written), its keys, its operations
 ```
 
-A block's name is a symbol (`bb0`) or a string; an entry block written without a label is `nil`. Values are named by symbols
+A block's name is a symbol (`bb0`) or a string; an entry block written without a label is `nil`. A block's keys follow its
+arguments and come before its operations, in this order: `:id`, the block's stable id (§6), required in a unit; `:from`, the
+ids it supersedes (§6), a vector, ascending, without repeats, present only when it holds something. The form is unambiguous:
+the keys are keywords, an operation is a list. MLIR's blocks have no keys; the kernel's are dropped with the operations' (§1).
+Values are named by symbols
 starting with `%`: a definition (an operation's result, a block's argument) names one value or, as `%x:N`, N of them, used as
 `%x#0` to `%x#(N-1)`. Names are the text's: the forms do not resolve a use to its definition, and a pass that does keeps the
 resolution beside the forms (doc/CORE-SURVEY.md, "How it meets the core": in memory, resolved edges; in text, names). Symbols
@@ -117,23 +139,35 @@ an unparsed one `(opaque-type "D" "BODY")`, `(opaque-attr "D" "BODY")`. The core
 
 ## 6. Identity and provenance (CRS13 (b))
 
-- **Every operation of a unit has an id**, `:id N`, a positive integer, unique in the unit and below the header's `:next-id`.
-  go-whim's rule (its doc/GRAPH.md; doc/CORE-SURVEY.md, "The program as a graph"): an id survives every edit around its
-  operation, and is never given twice. A new operation takes `:next-id`, which then grows by one; a removed operation's id is
-  not given again, because `:next-id` never goes down.
-- **Supersession.** An operation that replaces others (a pass's rewrite, a lowering's operation made from a crop's form, a split
-  or a merge) names their ids in `:from`. Each is below `:next-id` and none is live in the unit: what is superseded is gone.
-  Two operations may supersede the same id (a split). The chain of `:from` leads back to the operations a crop's import made;
+- **Every operation and every block of a unit has an id**, `:id N`, a positive integer, unique in the unit (an operation's and
+  a block's ids never equal) and below the header's `:next-id`. go-whim's rule (its doc/GRAPH.md; doc/CORE-SURVEY.md, "The
+  program as a graph"): an id survives every edit around its operation or block, and is never given twice. A new operation or
+  block takes `:next-id`, which then grows by one; a removed one's id is not given again, because `:next-id` never goes down.
+  (Blocks take ids by the user's ruling, 2026-12-15: a pass that splits or merges blocks says which blocks it replaced.)
+- **One id space a unit.** A unit's versions (the unit a pass is given and the unit it gives back) share one id space: an id
+  names the same operation or block in every version where it is live. A unit made from another unit (a split: a function
+  taken out into a unit of its own) keeps its parent's id space and names its parent in its header, `:source`'s `:parent` (the
+  parent's `:source`, §2). Another unit's operation is named by its symbol, never by an id.
+- **Supersession.** An operation or a block that replaces others (a pass's rewrite, a lowering's operation made from a crop's
+  form, a split or a merge, of operations or of blocks) names their ids in `:from`: ids of the same id space, given in an
+  earlier version of the unit (or of its parent). Within a unit each is below `:next-id` and none is live: what is superseded
+  is gone. Two operations may supersede the same id (a split). An operation may supersede a block's id and a block an
+  operation's, when a pass turns one into the other. The chain of `:from` leads back to the operations a crop's import made;
   their locations lead to the crop's forms.
-- **What has no id.** Regions and blocks are an operation's parts, addressed by its id with a region's index and a block's
-  index; values are addressed by their names, or by an operation's id with a result's index. An id names an operation within
-  its unit; another unit's operation is named by its symbol.
+- **Across versions** (`succession-problems OLD NEW`, `bin/core-kernel succession OLD NEW`; each pass's input and output from
+  CR2 on): NEW's `:next-id` is not below OLD's; every id live in NEW is live in OLD or new (at or above OLD's `:next-id`):
+  never given again, nor resurrected (live again after OLD's `:from` superseded it); every id in NEW's `:from` was given by OLD
+  (below its `:next-id`) and was live in OLD or already superseded there.
+- **What has no id.** Regions are positional, an operation's parts fixed by its definition: addressed by its id and a region's
+  index. A block's arguments are addressed by the block's id and an argument's index; values are named by the text's names,
+  or addressed by an operation's id and a result's index.
 - **Locations** are MLIR's: a crop's import gives each operation its form's place in the crop's source (`(file-loc "f" L C)`,
   or `(name-loc ...)` and `(fused-loc ...)` where a form has more than one), and a pass keeps or fuses the locations of what it
   replaces.
-- **The order of ids is the order of creation**, not of the text: an import gives ids in the order it meets the operations (the
-  MLIR bridge: the text's, an operation before its regions' operations), and later operations take larger ones wherever they
-  are put.
+- **The order of ids is the order of creation**, not of the text: an import gives ids in the order it makes the operations and
+  blocks (the MLIR bridge, `arbace.kernel.mlir/unit-of`: an operation, then each of its regions' blocks in turn, a block's id
+  after its operation's and before its own operations'), and later operations and blocks take larger ones wherever they are
+  put.
 
 ## 7. Definitions and the two families (D1)
 
@@ -142,6 +176,7 @@ An operation's definition is data:
 ```
 {:name arith.addi :family :value}
 {:name memref.load :family :place :effects [[:read :default [:operand 0]]]}
+{:name gpu.memcpy :family :place :effects [[:write :default [:operand 1] {:full true}] [:read :default [:operand 2] {:full true}]]}
 {:name scf.for :family :value :recursive true}
 {:name func.call :family :place :effects :unknown}
 ```
@@ -150,7 +185,7 @@ An operation's definition is data:
 |---|---|
 | `:name` | the operation's name |
 | `:family` | `:value` or `:place` |
-| `:effects` | a place operation's effects: a vector of `[KIND RESOURCE ON]`, KIND `:read`, `:write`, `:alloc` or `:free`, RESOURCE a keyword (`:default`, the memory of the world its operand is in; a named resource), ON `:op`, `[:operand I]` or `[:result I]`; or `:unknown`, every effect on every resource |
+| `:effects` | a place operation's effects: a vector of `[KIND RESOURCE ON]` or `[KIND RESOURCE ON OPTS]`, KIND `:read`, `:write`, `:alloc` or `:free`, RESOURCE a keyword (`:default`, the memory of the world its operand is in; a named resource), ON `:op`, `[:operand I]` or `[:result I]`, OPTS a map of `:full true` (the effect covers the whole of what it is on) and `:stage N` (its order among the operation's effects, from 0); or `:unknown`, every effect on every resource |
 | `:recursive` | true when the operation's own effects are none and those of its regions' operations count as its own |
 | `:speculatable` | true when a value operation may run where its result is not used (no trap) |
 
@@ -164,8 +199,22 @@ An operation's definition is data:
   operation's ordering is its attribute, under the memory model the unit's crop declares (the axis `:concurrency`: `:jmm`,
   `:go`, `:c11`, `:x86-tso`, `:arm64-mca`, `:rvwmo`, `:ocaml5`, ...), and says what else may move across it. A place a proof
   shows unobserved may be erased (scalar replacement, escape analysis, reuse in place): the optimisations the principle relies on.
-- **An operation with regions** whose definition is `:recursive` has its regions' effects; a loop or a branch over value
-  operations is a value operation.
+- **An effect's operand and result** are the definition's operand and result groups, not positions: in `[:operand I]` I is the
+  index of the definition's I-th operand group (MLIR's ODS operand, which may be variadic or optional), resolved to the
+  operation's operands through its group sizes (`operandSegmentSizes`, or the one variadic group's length when there is one);
+  `[:result I]` likewise (`resultSegmentSizes`). `gpu.memcpy`'s write is `[:operand 1]`, its `dst`, which stands after the
+  variadic `asyncDependencies`: with two dependencies, the operation's third operand. Six of MLIR's operations with effects on
+  operands have a variadic or optional group before the operand (`amdgpu.gather_to_lds`, `amdgpu.global_load_async_to_lds`,
+  `gpu.dealloc`, `gpu.memcpy`, `gpu.memset`, `nvgpu.device_async_copy`).
+- **A partial effect** (the default, MLIR's `PartialEffect`) touches some of what it is on; a full one (`:full true`, MLIR's
+  `FullEffect`: `memref.copy`'s `MemReadAt<0, FullEffect>` and `MemWriteAt<0, FullEffect>`) all of it. Only a full write
+  makes an earlier write to the same thing dead; a partial write kills nothing. ODS's stage (`MemReadAt<1, ...>`, the order
+  of an operation's own effects) is kept as `:stage`, when not 0.
+- **An operation with regions** whose definition is `:recursive` has its regions' effects, so its family is decided where it
+  stands: a value operation where its regions hold no place operation (a loop or a branch over value operations), a place
+  operation where they do. What its regions hold counts transitively through the recursive operations among them; a
+  non-recursive operation counts by its own definition, its regions not entered (MLIR's `getEffectsRecursively`); a definition
+  (below) runs nothing where it stands and does not count.
 - **No definition** is a place operation with `:effects :unknown`: nothing moves across it. This is MLIR's rule for an operation
   without the memory-effect interface, and the kernel's for an unregistered one.
 
@@ -179,45 +228,67 @@ own `MemoryEffectOpInterface` reads:
 | an operand's or result's decorator `MemRead`, `MemWrite`, `MemAlloc`, `MemFree` (`Arg<..., [MemRead]>`, `Res<..., [MemAlloc]>`) | `:place`, those effects on that operand or result, with the trait's |
 | `RecursiveMemoryEffects` | `:recursive`, `:value` unless it also declares effects |
 | the interface declared with its methods (`DeclareOpInterfaceMethods<MemoryEffectsOpInterface>`), or named alone with no decorated operand or result (a trait's `getEffects`): effects computed in C++ | `:place`, `:effects :unknown` until the method is ported |
-| none of these | `:place`, `:effects :unknown`; counted apart when the operation is a symbol isolated from above (`Symbol` and `IsolatedFromAbove`: a function, a module, a global), which runs nothing where it stands |
+| none of these | `:place`, `:effects :unknown`; counted apart, as a definition, when the operation is a symbol that runs nothing where it stands (`Symbol` and one of: `IsolatedFromAbove`, a function or a module; `SymbolTable`, its region a table of symbols, `llvm.comdat`; no operand and no region, a global or a declaration, `memref.global`, `llvm.comdat_selector`, `gpu.binary`, `omp.critical.declare`) |
 
 The core's own dialects (flat, managed, places, control, numerics, ...) are defined in this shape by the stages that build
 them, from the ruled vocabulary (test/core/candidates.edn): CR2 and CR3 the flat dialect, CR7 the managed and control ones.
 
 ## 8. The checks (`bin/core-kernel`)
 
-- **`check`**: the samples (`test/core/kernel/*.core`) read and print back byte for byte, with no problem; then the negative
-  controls (`test/core/kernel/controls.edn`): each a sample changed one way (an id given twice, an operation without an id, an
-  id at or above `:next-id`, a superseded id still live, `:from` out of order, a key out of order, an unknown key, a block
-  without its argument vector, a non-data value, a missing header, a changed form printed against the sample's bytes), each
-  of which the reader or the judge must reject with the message the control names.
+- **`check`**: the samples (`test/core/kernel/*.core`) read and print back byte for byte, with no problem; the pairs of versions
+  (`test/core/kernel/succession.edn`: `flat-0.core`, a C function as a C import would give it, then `flat.core`, lowered into
+  would-be core dialects, then `flat-2.core`, its accumulator's place erased), each later version judged against the earlier
+  (§6, across versions); then the negative controls (`test/core/kernel/controls.edn`), each a sample or a pair changed one way,
+  which the reader or the judge must reject with the message the control names:
+  - a unit's identity: an id given twice (two operations; an operation and a block), an operation or a block without an id,
+    an id at or above `:next-id`, a superseded id still live (by an operation, by a block), a superseded id at or above
+    `:next-id`, `:from` out of order;
+  - a unit's shape: an operation's key out of order or unknown, a block's key out of order or unknown, an empty `:attrs`,
+    `:succ` or `:regions`, a block without its argument vector, a block argument without its type, an operand or a result that
+    is not a value name, a block's form that is not an operation, a top-level form of no kind;
+  - plain data (§1): a regular expression (in a form; in the header's `:source`), an instant in `:source`, `##NaN`, a double,
+    a keyword and a symbol that do not read back (made in memory, as no text can write them);
+  - the header: none, a key of no kind, a `:source` without its crop, a `:parent` that is not a `:source`; a text that does not
+    read;
+  - the canonical text: a spacing, a map's keys out of order, a region's indentation, a block's keys on a line of their own;
+  - across versions: an operation's id given again, a block's id given again, a lowered `:next-id`, a resurrected id, a `:from`
+    naming an id the earlier version never gave, a `:from` naming an id neither live nor superseded there, a version that fails
+    as a unit.
+- **`succession OLD NEW`**: NEW judged as a later version of OLD, each read with no problem first.
 - **`mlir`**: every section of the MLIR crop's read corpora (its core tier, its core conversions' inputs and its samples,
   doc/mlir/SPEC.md §7.1) that MLIR's reader reads, as a unit: its forms given ids, printed, read back to the same unit,
   printed again the same bytes, with no problem; its ids dropped, the same forms as MLIR's reader gave; printed with its layer,
   the section's text byte for byte. Every section the read level passes (test/mlir/read-results.edn) must pass; the sections
   MLIR's reader does not read (custom forms not ported, the invalid cases) are counted and left to the MLIR crop's classes.
   Then MLIR's dialects' definitions from mlir/ods.edn by §7's table, and the census: every operation of the passing sections
-  counted by its definition's family. The counts must equal the record, `test/core/kernel/mlir-results.edn` (`--record` writes
-  it). Its negative controls, on the first three passing sections: an operation renamed in the unit's text, the header's
-  `:next-id` lowered, a space added, the section's layer dropped, each rejected by the judge it names.
+  counted by its family where it stands (§7: a recursive operation by what its regions hold). The counts must equal the record,
+  `test/core/kernel/mlir-results.edn` (`--record` writes it). Its negative controls, on the first three passing sections, each
+  rejected with the message only its judge gives: an operation renamed in the unit's text (the forms read back,
+  `judge-forms`), the header's `:next-id` lowered to 1 (`arbace.kernel/identity-problems`: "id 1 is not below :next-id 1"), a
+  space added (the bytes printed again, `judge-bytes`), the section's layer dropped (MLIR's text, `judge-mlir-text`). Each
+  control fails when its judge is stubbed (the judges are vars, `arbace.kernel.mlir/judges`): proved once for the fix of
+  2026-12-15 (§9).
 
-## 9. As built (2026-12-15, branch core-1215)
+## 9. As built (2026-12-15, branch core-1215; the review's fixes on branch core-cr1fix-1215)
 
 The pieces: `arbace/kernel.ae` (the forms' walks, `assign-ids` and `strip-ids`, the printer, the reader and its checks of shape,
-data and identity, the samples and controls), `arbace/kernel/mlir.ae` (MLIR's forms as units and back, the corpus run, the
-definitions from ODS and the census, the record), `bin/core-kernel` (`make core-kernel`), `test/core/kernel/`: three samples
-(`mlir.core`, MLIR's dialects with branches, successors, properties, block arguments' locations and an alias; `flat.core`, a C
-function lowered into would-be core dialects, with a source type, an overflow licence and `:from`; `top.core`, MLIR's top-level
-forms, a module, an empty region, a big integer, a set and a map of ten keys), `controls.edn` (21 controls) and
-`mlir-results.edn` (the record). The full tier's step `core-kernel`; the kernel's paths are out of every key until a stage embeds
+data and identity, `succession-problems`, the samples, pairs and controls), `arbace/kernel/mlir.ae` (MLIR's forms as units and
+back, the corpus run and its judges, the definitions from ODS and the census, the record), `bin/core-kernel` (`make
+core-kernel`), `test/core/kernel/`: five samples (`mlir.core`, MLIR's dialects with branches, successors, properties, block
+arguments' locations and an alias; `flat-0.core`, a C function as a C import would give it; `flat.core`, the same lowered into
+would-be core dialects, with a source type, an overflow licence and `:from` on operations and blocks; `flat-2.core`, its
+accumulator's place erased into a loop-carried value; `top.core`, MLIR's top-level forms, a module, an empty region, a big
+integer, a set, a map of ten keys and empty properties), `succession.edn` (two pairs of versions), `controls.edn` (45 controls)
+and `mlir-results.edn` (the record). The full tier's step `core-kernel`; the kernel's paths are out of every key until a stage embeds
 them (`bin/lib/version.bash`, `arbace/j2g/embed.ae`, `test/gate/audit.ae`; `test/gate/gate-key-crops-test.bash`).
 
 | level | judged | result |
 |---|---|---|
-| the samples | 3 | read with no problem, printed back byte for byte |
-| the controls | 21 | each rejected with the message it names |
-| MLIR's read corpora | 10,138 sections | 9,573 pass as units (91,389 operations, 2,301 names); 565 not read by MLIR's reader, all of them read errors (the invalid cases); 0 fail. Every one of the read level's 9,569 passes passes |
-| the MLIR level's controls | 12 (4 on each of 3 sections) | each rejected by the judge it names |
+| the samples | 5 | read with no problem, printed back byte for byte |
+| the pairs of versions | 2 | each later version holds against the earlier |
+| the controls | 45 | each rejected with the message it names |
+| MLIR's read corpora | 10,138 sections | 9,573 pass as units (91,389 operations, 2,301 names; their blocks given ids too); 565 not read by MLIR's reader, all of them read errors (the invalid cases); 0 fail. Every one of the read level's 9,569 passes passes |
+| the MLIR level's controls | 12 (4 on each of 3 sections) | each rejected by the judge it names, with that judge's own message; each fails when its judge is stubbed |
 
 **The finding.** Before a fix, 8 sections failed the last judge, MLIR's text: their forms equal to what MLIR's reader gave, their
 bytes not (Linalg's `flatten-elementwise.mlir` #2 and #3, `flatten-unsupported.mlir` #1, `generalize-named-ops.mlir` #15,
@@ -230,30 +301,57 @@ printer's flags (`asm/written-as`: mode `:full`'s `c`, `i`, `g`, which the layer
 come from the reader; the read level holds its record (`bin/repr-mlir roundtrip`: ok). doc/mlir/SPEC.md §6 states the rule.
 
 **The definitions** (§7's table over mlir/ods.edn's 3,460 operations): value 1,501 (1,449 with no effect, 52 recursive; 1,338
-speculatable); place 1,959 (191 with declared effects, 325 computed in C++, 33 definitions, 1,410 undeclared). **The corpus by
-family** (the 91,389 operations of the passing sections):
+speculatable); place 1,959 (191 with declared effects, 325 computed in C++, 53 definitions, 1,390 undeclared). **The corpus by
+family where it stands** (the 91,389 operations of the passing sections):
 
 | family | rule | operations | share | names |
 |---|---|---|---|---|
 | value | no effect | 47,403 | 51.9% | 751 |
-| value | recursive | 4,343 | 4.8% | 33 |
+| value | recursive, its regions holding no place operation | 1,063 | 1.2% | 29 |
 | place | declared | 5,420 | 5.9% | 116 |
 | place | computed (C++'s `getEffects`) | 9,569 | 10.5% | 236 |
-| place | definition (a symbol isolated from above) | 16,093 | 17.6% | 12 |
-| place | undeclared | 6,706 | 7.3% | 712 |
+| place | recursive, its regions holding a place operation | 3,280 | 3.6% | 28 |
+| place | definition (a symbol that runs nothing where it stands) | 16,166 | 17.7% | 18 |
+| place | undeclared | 6,633 | 7.3% | 706 |
 | place | unregistered (no definition) | 1,855 | 2.0% | 441 |
 
-More than half of what MLIR's tests write is value operations. The place operations are of four kinds, and only one is a fact
-about memory: the declared (memref's loads and stores, allocations). The computed (LLVM's load and store, the vector transfers,
-Linalg's structured operations, the transform dialect) wait for their `getEffects` ports; the definitions (`func.func`,
-`llvm.func`, `builtin.module`) run nothing where they stand and are unknown only by MLIR's rule; the undeclared are calls and
-intrinsics (NVVM's, OpenMP's), which are unknown by nature. No operation needed a third family.
+Value operations where they stand: 48,466 (53.0%); place operations 42,923 (47.0%). (A name counts in both recursive rows
+when its occurrences differ: `scf.for` over value operations and over a store.) CR1 had counted the 4,343 recursive operations
+as value operations by their definition, 56.6% in all; §7 decides where each stands. The review's count, 3,304 recursive
+operations holding a place operation (48,442 value, 53.0%), entered the regions of every operation; MLIR's
+`getEffectsRecursively` enters only a recursive operation's, and so does the census: 24 occurrences differ, whose only place
+operations sit in a pure operation's regions. The definitions' rule now takes a `Symbol` operation that is a symbol table or
+has no operand and no region (20 more definitions, 73 occurrences: `memref.global`, `gpu.binary`, `llvm.comdat`,
+`llvm.comdat_selector`, `omp.critical.declare`, `test.symbol_with_result`), which were undeclared; it moves no operation
+between the families, and no recursive operation's count (each count measured with both rules).
+
+More than half of what MLIR's tests write is value operations where they stand. The place operations are of five kinds, and
+only one is a fact about memory: the declared (memref's loads and stores, allocations). The recursive ones are places by what
+their regions hold; the computed (LLVM's load and store, the vector transfers, Linalg's structured operations, the transform
+dialect) wait for their `getEffects` ports; the definitions (`func.func`, `llvm.func`, `builtin.module`, the globals) run
+nothing where they stand and are unknown only by MLIR's rule; the undeclared are calls and intrinsics (NVVM's, OpenMP's),
+which are unknown by nature, and a few operations whose ODS declares nothing though they touch memory: `llvm.atomicrmw` is
+undeclared at its source (LLVMOps.td:2335 names no memory-effect trait or interface on it and no decorator on its operands,
+so MLIR itself takes its effects as unknown), not lost by the ODS reader. No operation needed a third family.
+
+**The effects' operands** are ODS's operand groups (§7): six operations' effects name an operand after a variadic or optional
+group (measured over mlir/ods.edn), and `:full` and `:stage` keep ODS's `FullEffect` and stage (20 definitions carry one). No
+pass reads the effects yet; the census counts families, not effects, so neither changes its numbers.
+
+**The review's fixes** (2026-12-15, branch core-cr1fix-1215): blocks take ids (the user's ruling); identity across versions
+(`succession-problems`, §6); the header checked as plain data and `:source` by its documented contents, `:parent` for a split;
+numbers integers only and names that read back (§1); empty `:succ`, `:regions` and `:attrs` refused (§3); the MLIR level's
+`:next-id` control names its judge's own message (it had expected `unit: `, which every judge's message starts with, and passed
+with the identity judge stubbed); the census decided where each recursive operation stands; the effects' operand groups and
+ranges; the definitions' rule. The MLIR crop's records do not move (rule 1): nothing of `arbace/repr/mlir/` changed.
 
 **Bounds** (doc/core/PLAN.md §1, rule 4). The MLIR level: 62 to 70 s for the 10,138 sections in one process on 4 threads (MLIR's
 read, the unit's print, read and print again, the ids dropped, MLIR's print with the layer); the whole step 98 s, peak 1.6 GiB.
 The crop's own read level on the same host the same day: `bin/repr-mlir roundtrip`, 6 min 13 s for the same three corpora with
 its attributes' level and its controls, peak 2.5 GiB. The kernel's share of the 62 to 70 s (its print and read alone) was not
-measured apart.
+measured apart. With the review's fixes (blocks' ids, the names' read-back check, the census where each operation
+stands), on the same host beside GG5's clean run: the MLIR level 76 to 97 s, the whole step (`check` then `mlir`) 111 s, peak
+1.8 GiB (three runs; the step's `:mem-gib` 2.5 holds).
 
 **Left for the stages that need it**: the core's own dialects' definitions in §7's shape (CR2, CR3, CR7); a structural check of
 values (each name defined once in its scope, each use defined: MLIR's verifier in the crop, `arbace.mlir.verify`, does it for
