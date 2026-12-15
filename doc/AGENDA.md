@@ -32,6 +32,9 @@ arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (thi
 1. **The core** (doc/CORE-SURVEY.md): one representation expressive enough for every crop within bounded time and space (the user's
    challenge, 2026-12-13); CRS1 (c) and CRS2 (b) decided, CRS3-CRS24 open. Its first input measured elsewhere is go-whim's graph (its
    last section). The survey on definition hashes as build keys (the user, 2026-12-13) starts there.
+   **The plan** (the user's request, 2026-12-15): doc/core/PLAN.md, CR0-CR12, with the decisions in four batches (D1-D4), each before
+   the stage that needs it. **CR0, the semantic inventory** (CRS22 (a), the user 2026-12-15), runs now beside GG5's clean run: light,
+   no build, on branch `core-1215`, nothing on main before the tag.
 2. **The own native-ISA back end**, the long-term goal (the user, 2026-12-11; no Bun or Wasm back end for now).
 3. **The kernel-demo's K2** (c2r; doc/KERNEL-DEMO-SURVEY.md, KDS20-KDS24 adopted 2026-12-12); RF14a phase 3 (Rust's front compiled).
 4. **The entangled box**: its resolution discussed with the user (CLAUDE.md, "Parked and entangled"; doc/GREAT-GREAT-SURVEY.md §4.3,

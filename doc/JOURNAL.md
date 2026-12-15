@@ -216,3 +216,33 @@ whole run).
 
 **Next**: the fixes (branch `gg5-fix-1214`, on our own server) go to GitHub's main and a whole clean run starts, both on the user's
 word.
+
+## 2026-12-15: the core's plan, and its first step beside the clean run
+
+The user asked for doc/CORE-SURVEY.md to be read thoroughly and made into an executable plan, and remembered its first step as
+light enough to start beside GG5's clean run. It is: CR0, the semantic inventory (CRS22 (a)), needs no build and no lock.
+
+**The plan**: doc/core/PLAN.md, on branch `core-1215` (from main `240e8b5ee`).
+
+- Seven rules every stage keeps. The two new ones beside the survey's invariants: each stage records its bounds, time and peak memory
+  against the crop's present machine, with GG5's clean record as the baselines (the user's challenge of 2026-12-13); and core work
+  stays on branches until the tag `arbace-reaps-18-crops-v1`.
+- CR0 in five steps:
+  - CR0.1-CR0.3 in the main session: the axes and the candidate core operations; the inventory's format and its check, with negative
+    controls; a pilot on Scheme, C and WebAssembly.
+  - CR0.4: the other fifteen crops, by agents in three batches.
+  - CR0.5: the report.
+- The check reads each crop's heads from the crop's own table or SPEC section (its "universe"), so completeness is not the
+  inventory's own claim.
+- Four measurements the survey left open (§8): M1 the lowered representations' sizes; M2 goi on cf2g's output; M3 go-whim's graph
+  over Arbace's namespaces; M4 the baselines. They run after the clean run.
+- The open questions in four batches, D1-D4, each brought to the user before the stage that needs it. CRS24 is overtaken (MLIR and
+  JavaScript were built as today's crops) and is not asked again.
+
+**Alternatives**:
+
+- Nothing until the tag (the agenda's order). The user chose to start the light step now.
+- Starting with CR1, the kernel. Without the inventory its operations would be chosen from the survey's estimates, and D1 would have
+  no evidence.
+- All eighteen crops by agents at once. The pilot comes first, because a vocabulary fixed before three crops have tried it would be
+  revised in fifteen files instead of three; and the week's allowance (55% used at 34% elapsed) argues for batches.

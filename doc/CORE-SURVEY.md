@@ -12,6 +12,9 @@ the four new rows of §1.1's table, and the word "crop" below. The rest of the s
 CRS2, CRS3 and CRS6; nothing in it is decided. Added 2026-12-14 (the user's request): "The program as a graph: what go-whim
 measured", the last section, an input to CRS2, CRS13, CRS16, CRS20 and CRS21; nothing in it is decided either.
 
+The plan made from this survey (the user's request, 2026-12-15): doc/core/PLAN.md, its first stage CR0 (CRS22 (a)) started
+beside GG5's clean run.
+
 Base: branch `core-survey-1208` from `main` `24aeb29ac`. The work was reading and light counting (`wc -l`, `grep`):
 
 - CLAUDE.md, every crop's SPEC.md and survey (doc/go, doc/c, doc/C23-SURVEY.md, doc/cpp, doc/llvm, doc/rust, doc/scheme,
@@ -1023,8 +1026,14 @@ protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the
   them, and the core's design (and the kernel-demo's c2r) borrows the shape without bending MLIR's forms toward the core.
 - **The crops:** MLIR, JavaScript and JVM class files all count as crops, even though MLIR's concepts serve the core as a first
   approximation. MLIR keeps its REAP row and its crops-score entry.
-- CRS3-CRS24 stay open, recommendations only. The refocus on the core comes after the crops and the kernel-demo, at the "great
+- CRS3-CRS24 stay open, recommendations only (but CRS22, below). The refocus on the core comes after the crops and the kernel-demo, at the "great
   milestone" (the user's sequence, §1).
+
+## Decided (the user, 2026-12-15)
+
+- **CRS22 (a):** the semantic inventory now, as data, beside GG5's clean run ("its first step is light, we could start it beside the
+  clean run"). It is CR0 of doc/core/PLAN.md, the plan made from this survey the same day. The other questions stay open; the plan
+  brings them to the user in four batches, each before the stage that needs it.
 
 ## Futamura's lessons for the core (the user's request, 2026-12-12)
 

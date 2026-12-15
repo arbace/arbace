@@ -1,0 +1,185 @@
+# The core: the plan (CR0-CR12)
+
+Status: plan, 2026-12-15, at the user's request ("read through the core survey thoroughly and let's make an executable plan out of
+it"). Its material is doc/CORE-SURVEY.md (2026-12-08, with the sections added on 2026-12-12, 12-13 and 12-14), read whole for this
+plan; the stages are its §5's, the questions its §4's.
+
+Decided so far:
+
+- **CRS1 (c) and CRS2 (b)** (the user, 2026-12-08): a multi-level core whose kernel borrows MLIR's shape of operations and regions,
+  written as Clojure data, without being identical to MLIR.
+- **CRS22 (a)** (the user, 2026-12-15): the semantic inventory now, as data, beside GG5's clean run: CR0 below.
+
+Every other question stays open. Each stage below names the decisions it needs before it starts, with the survey's
+recommendation; they are brought to the user in four batches (§4), each when its first stage is near. CRS24 (the two new crops built
+for the core or as today's) was overtaken: MLIR and JavaScript were built as today's crops, with their own evaluators, so it is not
+asked again. What it leaves is a fact for CR1: mliri already evaluates MLIR's standard dialects.
+
+## 1. The rules every stage keeps
+
+1. **No crop's record changes while it moves.** A move is a refactoring, judged by the records the crop already has (the survey's
+   §5 invariant).
+2. **Every intermediate form prints back**: the core's text and the crop's forms, so a reviewer can read any stage's output.
+3. **One proof per stage, at its merged head**, on records that exist, with a negative control for every new check. No redundant
+   runs (the user, 2026-12-14).
+4. **Each stage records its bounds.** The user's challenge (2026-12-13) is every crop expressible within bounded time and space.
+   So each stage puts in its journal entry the new path's time and peak memory against the crop's present machine on the same
+   corpus. The baselines are GG5's clean record (`test/gate/clean-arbace-reaps-18-crops-v1.edn`: each step's seconds and peak). A
+   stage over its bound says so; the number is not left out.
+5. **Measure before designing** where the survey says "not measured" (§8): §3's measurements come before the stages that depend on
+   them.
+6. **Core work stays on branches (`mac`) until the tag `arbace-reaps-18-crops-v1`.** Nothing of it lands on main before then, so
+   GG5's fix rounds stay on a main that holds only the milestone.
+7. **Light work runs any time** (reading, data, a check of seconds under the light cap). Builds and corpus runs go in the night shift
+   or on a free host, never beside the clean run's builds. GG5's fixes come before core work whenever both need the session.
+
+## 2. Now: CR0, the semantic inventory
+
+**What.** Each crop's form heads and its lowered representation's operations, classified by the survey's ten axes (§2.1-§2.10) and
+mapped to candidate core operations, as data the Clojure reader reads, checked complete against the crop's own sources.
+
+**Why first.**
+
+- It needs no build and no lock.
+- It is the evidence for every open question: CRS3-CRS12 each ask how the crops do one thing, and the inventory answers with data
+  instead of the survey's tables.
+- It replaces §1.1's estimated head counts (±15%) with measured ones (§8's first item).
+- It is where the "deep understanding of programming paradigms" (§0, 3) becomes a reviewable artifact.
+
+### 2.1 The files
+
+| file | holds |
+|---|---|
+| `test/core/axes.edn` | the ten axes and the values each takes, from §2's tables (evaluation strategy, control, memory, typing, dispatch, modules and linking, numerics, strings, concurrency, undefined behaviour) |
+| `test/core/candidates.edn` | the candidate core operations, by dialect: a name, one line, the axis, and the MLIR operation it corresponds to where one exists. Candidates only: what the kernel holds is CR1's, after D1 |
+| `test/core/inventory/CROP.edn` | one per crop: its levels (the crop forms; each lowered representation of §1.3), each with its universe and its entries |
+| `test/core/inventory.ae` | the check, and its negative controls |
+| `doc/core/INVENTORY.md` | the report, generated from the files (CR0.5) |
+
+**An entry** classifies one head, or a family of heads by a pattern where a table has hundreds (the assembly crops' mnemonics, MLIR's
+operations, Wasm's instructions). It has one of four dispositions:
+
+- `:core [OPS]`: the head lowers to these candidate operations;
+- `:front`: the crop's front resolves it before the core (macro expansion, name and overload resolution, inference); where a
+  printer needs it back, it is kept as a source-type attribute (CRS8 (b));
+- `:syntax`: the printer's alone (layout, grouping, a literal's spelling), kept by the crop forms (CRS13 (b));
+- `:library`: a call into a runtime library, not an operation (Go's `println`, Python's built-in functions).
+
+It also holds the head's values on the axes it touches, and a note where the choice is not obvious.
+
+**The universe.** Each level names where its heads come from, so completeness is checked against the crop's own source, not against
+what the inventory happens to list. In order of preference:
+
+1. a table in the tree, read with the Clojure reader. Examples: `mlir/ods.edn`, `arbace/repr/wasm/ops.ae`, `arbace/repr/jvm/ops.ae`,
+   `go/arbace/py/ops.ae`, `go/arbace/wai/optab.ae`, `go/arbace/goi/ops.ae`, Clojure compiler's special forms;
+2. else the code spans of a named SPEC section (doc/go/SPEC.md §13.5, for one);
+3. else an explicit list in the file, with the reason no source exists. This is the weakest kind, and the report counts it.
+
+### 2.2 The check
+
+`test/core/inventory.ae`, run on stage 0:
+
+- every head of every universe has exactly one entry, by name or by a pattern that matches it;
+- every operation named in `:core` is in `candidates.edn`, and every axis value is in `axes.edn`;
+- an entry that matches no head fails (a stale entry);
+- its negative controls, in the check's own test: a head removed from an inventory fails and is named; an unknown candidate fails;
+  a duplicate fails.
+
+The gate step `core-inventory` is on the full tier: light, its inputs `test/core/` and every universe's file. It joins main with the
+rest of the branch after the tag.
+
+### 2.3 The steps
+
+| step | what | who | size |
+|---|---|---|---|
+| CR0.1 | `axes.edn` and `candidates.edn`. The sources: §2's "the core needs" paragraphs, the sections on the memory worlds and on values and places, and MLIR's standard dialects (`func`, `cf`, `scf`, `arith`, `memref`, `llvm`) for the flat side | the main session | half a day |
+| CR0.2 | the format, the check, its negative controls, the gate step | the main session | half a day |
+| CR0.3 | the pilot, on three crops that span the space. Scheme: 10 core forms and 6 escapes, managed, multi-shot control. C: about 115 heads and the node program's commands, flat, two levels. WebAssembly: 493 instructions from a table, both kinds of memory. The vocabulary is revised from what they show | the main session | one day |
+| CR0.4 | the other fifteen crops, each crop's forms and lowered representations together, in worktrees, three or four agents at a time (below) | agents; the Mac if it is free | two to four days elapsed |
+| CR0.5 | the report: for each candidate, the crops that need it; for each axis, each crop's position; the measured head counts; the gaps both ways (heads no candidate covers, candidates no crop needs) | the main session | half a day |
+
+The agents' batches, with the effort each crop's judgment needs. The user's rules apply: Sonnet for mechanical work, never below
+medium, never xhigh.
+
+| batch | crops | model |
+|---|---|---|
+| 1 | Go (about 107 heads; goi's operations), LLVM IR (about 85), the JVM's class files (the opcodes of `ops.ae`), MLIR (by dialect, from `ods.edn`) | Sonnet, medium |
+| 2 | the three assembly crops together (by the semantic families of x86i, a64i and rv64i, not by mnemonic), Python (112 ASDL nodes, about 80 IR operations) | Sonnet, medium |
+| 3 | Clojure with Java (special forms, `Code` and `CF` nodes), C++ (C's plus about 70), Rust (items, MIR forms), OCaml (Parsetree, Lambda), Haskell (`hs/` heads, STG), JavaScript (ESTree-like nodes, its IR) | Opus, medium |
+
+**Exit.** The check passes on all eighteen crops, its controls fail as they must, the report is committed on the branch, and the user
+has read the report. **Cost.** No build and no lock; the check runs in seconds. The agents' batches are paced by the shared allowance
+(55% used at 34% of the week on 2026-12-15).
+
+## 3. The measurements the survey left open, after the clean run
+
+| id | what | feeds | cost |
+|---|---|---|---|
+| M1 | the lowered representations' sizes per test (node programs, Lambda, STG, pyi's IR, JavaScript's IR) over each crop's essential corpus (§8, third item) | CRS20 | an evening |
+| M2 | CRS17 (b)'s one-day experiment: goi runs cf2g's output of C's essential corpus; the verdicts and time against ci (§8, second item) | CRS17 | one day, its run at night |
+| M3 | go-whim's suggestion (the survey's last section): Arbace's own namespaces, or one jdk26u module's Java forms, imported as a graph. It gives the import's time, the memory per node, the read's time, and the units one commit changes under each of the two keys; `bin/gate-unit-keys` already measures the last per namespace | CRS21; the definition-hash survey | two days |
+| M4 | the baselines of rule 4: GG5's clean record, each crop's steps' seconds and peaks, tabled per crop. Each machine's speed against its reference toolchain (§8, fourth item) stays optional | every stage's bounds | an hour, after the record |
+
+## 4. The decisions, in the order the stages need them
+
+Each batch is brought to the user in one message: the options, the survey's recommendation, and the inventory's evidence. Nothing in
+a batch counts as decided until the user rules on it.
+
+| batch | when | questions | the survey recommends |
+|---|---|---|---|
+| D1 | after CR0's report, before CR1 | CRS13 (provenance: locations, and go-whim's stable ids with the record of superseded ids); CRS8 (types); CRS9 (numerics and undefined behaviour); CRS3 (the memory worlds); the kernel's two families of operations, values and places, with declared effects (the 2026-12-13 section) | (b); (b); (b); (b), with lifetime as an attribute of allocation; two families |
+| D2 | before CR2-CR4, and before the kernel-demo's K2 | CRS23 (the order: the flat hub first); CRS17 (one evaluator); CRS18 (one compiler); CRS14 with CRS15 (how transpilation is built; the first pairs) | (a); (c), each machine kept as its crop's oracle; (a) now, (c) as the horizon; (c) now with (b) the aim, C → Rust then C → Go |
+| D3 | before CR6 and CR10 | CRS20 (the encoding); CRS21 (keys per unit, with the definition-hash survey's findings); CRS19 (attachment) | (b); (b), then (c); (c) for readers and printers |
+| D4 | before CR7-CR9 | CRS7 (control); CRS4, CRS5 and CRS6 (the boundary); CRS10 (strings); CRS11 (concurrency); CRS12 (laziness) | (b); (b), (b), and (a) with pinned byte arrays as the zero-copy case; (b); (a); (a), late |
+
+## 5. The stages after CR0
+
+The survey's §5, with what each needs first. Sizes are the survey's estimates (S: days; M: one to two weeks; L: more).
+
+| stage | what | needs | proof | size |
+|---|---|---|---|---|
+| CR1 | the kernel: `doc/core/SPEC.md` (operations, regions, blocks, attributes, types, locations and ids, as Clojure data), its reader and printer | D1 | core forms print back byte for byte; MLIR's generic-form corpus read and printed as core forms byte for byte | M |
+| CR2 | the flat dialect by raising: C's node program as core forms, one operation per command | D2 (CRS23) | the node program printed back from core forms byte for byte over C's corpora and musl; ci runs the printed programs with per-test verdicts equal to `test/c/check*.edn` | M |
+| CR3 | the core's evaluator and compiler for the flat dialect, from staged definitions (`defnode` extended to a table of core operations) | D2 (CRS17, CRS18), D1 (CRS9) | per test equal to ci; the compiler's Go forms byte for byte cf2g's, then free to differ once the records hold; rule 4's bounds against ci and cf2g | M-L |
+| CR4 | the structured flat dialect (loops, branches and scopes kept from C forms); C → Go printed idiomatically through repr/go; c2r's passes as core passes (the kernel-demo's K2 and after) | D2 (CRS14, CRS15) | goi's checker accepts the Go, gc builds it, C's records hold per test; the kernel's boot transcript for c2r | L |
+| CR5 | LLVM IR, C++ and Rust onto the core: `arbace.cpp.lower` emits the flat dialect instead of C forms | CR3 | llvmi's, cppi's and rsi's records per test unchanged | M |
+| CR6 | the binary encoding and keys per unit, on the flat path | D3 | text ↔ binary byte for byte over every committed forms tree (`jdk/`, `tamago/`, musl's forms); a unit's change rebuilds that unit alone, measured | M |
+| CR7 | the managed and control dialects, with Scheme: its core forms lowered into them; delimited control | D4 | si's records per test (check, R7RS, SRFI, ecraven); its AOT against `arbace.scheme.aot`'s records | L |
+| CR8 | the boundary: interface types and handles; one library bridge (pyi's bzip2 through `clib`, or hsi's `cprog`) rewritten as a core boundary | D4 | the library's tests byte for byte; one mixed C + Scheme (or C + Clojure) program as one core program | M |
+| CR9 | Clojure and Java forms on the core: `Compiler`'s `Expr` trees lowered to core forms (c2j's successor) | CR7, CR8 | diffcheck per form; Clojure's suite per test; Java's essential records | L |
+| CR10 | attachment: a reader as a compiled crop program speaking encoded forms over a pipe, `(attach :CROP)` at the REPL | D3, CR6 | the attached reader's forms byte for byte the evaluated reader's, over the crop's read corpora; its speed measured | M |
+| CR11 | OCaml (Lambda), Python (its IR), Go, Wasm and Haskell (STG, laziness) onto the core, one at a time, each machine kept as its oracle | CR7-CR9 | each crop's records per test | L each |
+| CR12 | the own back end for the flat dialect: machine code from the assembly crops' encoders and linker, loaded in process (wazero's method) | CR3 | the flat dialect's records per test | L, research |
+
+### 5.1 The tracks beside the stages
+
+- **The definition-hash survey** (the user, 2026-12-13: after the tag). It starts from M3 and from go-whim's measured answer: names
+  (stable ids) for identity, hashes as cache keys only. Its first scope is c2j's output for Arbace's own namespaces keyed per
+  definition. That shortens today's gate build without waiting for the core, and it becomes CR6's keys (CRS21).
+- **The kernel-demo's K2** (c2r). Its rulings KDS20-KDS24 are to be read against CRS14 before it starts. If c2r is written as core
+  passes (CRS14 (c)), K2 either waits for CR2's flat dialect or writes its passes over C forms first and ports them in CR4. That
+  choice is part of D2.
+- **The own native-ISA back end**, the long-term goal (the user, 2026-12-11), is CR12. With staged definitions it is a third template
+  set over the same operations, not a third implementation (the survey's "Futamura's lessons").
+
+## 6. On the calendar (an estimate)
+
+- **The week of 2026-12-15**: CR0.1-CR0.3 in the main session, beside the clean run; CR0.4's first batch as the allowance allows.
+- **After the tag**: CR0.4 and CR0.5; M1-M4 in the nights; D1 brought to the user.
+- **Then, in order**: CR1 (one to two weeks); D2; CR2 (one to two weeks); CR3 (two to four weeks); CR4 with K2; CR5. CR0-CR5 is two
+  to three months by these estimates. The definition-hash survey runs beside them from the tag.
+
+## 7. The risks the plan watches
+
+These are the survey's §7, each with what this plan does about it.
+
+- **A second system.** One hub moves first (the flat hub, four crops), and each move is proved on records that exist (rules 1 and
+  3).
+- **Speed.** Each stage's bounds (rule 4), against GG5's baselines; for the value-and-place principle, the measure the survey asks for:
+  a crop lowered through the core reaching its present machine's speed.
+- **The gate's cost while two evaluators run per crop.** The differential runs go to the night's tier (the survey's §7); the
+  essential gate keeps one evaluator per crop.
+- **Coupling to MLIR.** The kernel's SPEC is Arbace's; MLIR's forms stay faithful to MLIR, an instance of the shape, not its source
+  (CRS2 (b) as the user ruled it).
+- **Undefined behaviour as policy** (CRS9 (b)) rules out an optimiser that exploits it. D1 asks it as a choice in favour of the
+  judges, stated as such.
