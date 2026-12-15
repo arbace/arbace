@@ -133,6 +133,27 @@
                [v why] (tools/call-with-file-tool txt #(check-section id s kind))]
            [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))))
 
+(def control-stubs
+  "Each control's judge stubbed (SPEC.md §8): the var and what replaces it, under which the control must not be rejected as it
+  names (its message is its judge's alone)."
+  {:renamed [#'judge-forms (constantly nil)]
+   :next-id [#'k/identity-problems (constantly [])]
+   :spacing [#'judge-bytes (constantly nil)]
+   :layer [#'judge-mlir-text (constantly nil)]})
+
+(defn run-stubbed
+  "Each control on the first passing row's section with its judge stubbed: [[ID KIND OK DETAIL] ...], OK when the control is then
+  not rejected as it names. Run after run-lists, alone: the stub is the var's root while it runs."
+  [rows]
+  (vec (for [[id _ _ _ ^String line] (take 1 (filter #(= :pass (second %)) rows))
+             [kind _ _ expect] controls]
+         (let [[_ f a b] (str/split line #"\t")
+               txt (rm/slurp-latin1 f)
+               s (subs txt (Long/parseLong a) (Long/parseLong b))
+               [v why] (with-redefs-fn (apply hash-map (control-stubs kind))
+                         #(tools/call-with-file-tool txt (fn [] (check-section id s kind))))]
+           [id kind (not (and (= v :fail) (str/includes? (str why) expect))) (str "judge stubbed, " (name v) (when (seq why) (str ": " why)))]))))
+
 (defn- read-level-passes
   "The ids test/mlir/read-results.edn records :pass."
   [root]
@@ -176,10 +197,11 @@
               recursive? {:name (:name op) :family :value :why :recursive}
               none? {:name (:name op) :family :value :why :none}
               ;; a symbol that runs nothing where it stands: isolated from above (a function, a module), a symbol table (its
-              ;; region holds symbols), or with no operand and no region (a global, a declaration): MLIR's rule makes it
-              ;; unknown; counted apart
+              ;; region holds symbols), or with no operand, no result and no region (a global, a declaration): MLIR's rule
+              ;; makes it unknown; counted apart
               (and (has? "Symbol")
-                   (or (has? "IsolatedFromAbove") (has? "SymbolTable") (and (empty? (:operands op)) (empty? (:regions op)))))
+                   (or (has? "IsolatedFromAbove") (has? "SymbolTable")
+                       (and (empty? (:operands op)) (empty? (:results op)) (empty? (:regions op)))))
               {:name (:name op) :family :place :effects :unknown :why :definition}
               :else {:name (:name op) :family :place :effects :unknown :why :undeclared})
       recursive? (assoc :recursive true)
@@ -272,7 +294,8 @@
                  m (summary rows defs census held)
                  rec-path (str root "/test/core/kernel/mlir-results.edn")
                  rec (when-not record? (first (k/read-forms (slurp rec-path))))
-                 control-rows (run-controls rows)]
+                 control-rows (run-controls rows)
+                 stub-rows (run-stubbed rows)]
              (spit out (apply str (for [[id r why ops] rows] (str id "\t" (name r) "\t" (tsv-esc why) "\t" (reduce + 0 (vals ops)) "\n"))))
              (spit (str out ".ops.edn") (str "{" (str/join "\n " (for [[n c] (sort-by key census)] (str (pr-str n) " " c))) "}\n"))
              (spit (str out ".held.edn") (str "{" (str/join "\n " (for [[n c] (sort-by key held)] (str (pr-str n) " " c))) "}\n"))
@@ -289,9 +312,12 @@
                (doseq [k (sort (set (concat (keys m) (keys rec)))) :when (not= (get m k) (get rec k))]
                  (println (str "   DIFFERS " k ": the record " (k/pr-data (get rec k)) ", the run " (k/pr-data (get m k))))))
              (doseq [[id kind ok d] control-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ": " d)))
-             (println (str "core.kernel mlir controls: " (count (remove #(nth % 2) control-rows)) " failed of " (count control-rows)))
+             (doseq [[id kind ok d] stub-rows] (println (str "   " (if ok "ok  " "FAIL") " control " (name kind) " on " id ", " d)))
+             (println (str "core.kernel mlir controls: " (count (remove #(nth % 2) control-rows)) " failed of " (count control-rows)
+                           "; with their judges stubbed, " (count (remove #(nth % 2) stub-rows)) " still rejected of " (count stub-rows)))
              (when (or (seq (:fail by)) (seq missing) (and (not record?) (not= m rec))
-                       (empty? control-rows) (some #(not (nth % 2)) control-rows))
+                       (empty? control-rows) (some #(not (nth % 2)) control-rows)
+                       (empty? stub-rows) (some #(not (nth % 2)) stub-rows))
                (System/exit 1)))
     "defs" (let [[_ root ops held] args
                  census (when ops (into {} (first (k/read-forms (slurp ops)))))

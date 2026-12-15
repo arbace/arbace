@@ -53,7 +53,7 @@ A unit is one text: a header, then its top-level forms. The header is `(core/uni
 | key | value |
 |---|---|
 | `:next-id` | required: the id the unit's next new operation or block takes (§6), a positive integer above every id the unit has given |
-| `:source` | optional: where the unit came from, a map: `:crop`, required, a keyword; the crop's own names for the place (a file, a section, a form), each a string, an integer, a keyword or a vector of them; `:parent`, when the unit was made from another unit (a split, §6), the parent's `:source`, a map of the same shape |
+| `:source` | optional: where the unit came from, a map: `:crop`, required, a keyword; the crop's own names for the place (a file, a section, a form), each a string, an integer, a keyword or a vector of them. `:parent` is refused: no unit is split before D3 (§6) |
 
 The header is plain data like the forms (§1).
 
@@ -145,19 +145,27 @@ an unparsed one `(opaque-type "D" "BODY")`, `(opaque-attr "D" "BODY")`. The core
   block takes `:next-id`, which then grows by one; a removed one's id is not given again, because `:next-id` never goes down.
   (Blocks take ids by the user's ruling, 2026-12-15: a pass that splits or merges blocks says which blocks it replaced.)
 - **One id space a unit.** A unit's versions (the unit a pass is given and the unit it gives back) share one id space: an id
-  names the same operation or block in every version where it is live. A unit made from another unit (a split: a function
-  taken out into a unit of its own) keeps its parent's id space and names its parent in its header, `:source`'s `:parent` (the
-  parent's `:source`, §2). Another unit's operation is named by its symbol, never by an id.
+  names the same operation or block in every version where it is live, and keeps its kind (an operation's id never names a
+  block in a later version, nor a block's an operation). Another unit's operation is named by its symbol, never by an id.
+- **No unit is split before D3** (the user, 2026-12-15): CRS21 decides a unit's granularity, the keys of units across files
+  and a split's ids together, and until then the reader refuses a header whose `:source` names a `:parent`. The reason is the
+  ids: a parent split into children A and B, each a version of the parent's id space, would each give the new id 3 to a
+  different operation, and no check of one child against the parent sees the other. D3 must also tie a child's `:parent` to
+  the `:source` of the version it was split from (succession across a split).
 - **Supersession.** An operation or a block that replaces others (a pass's rewrite, a lowering's operation made from a crop's
   form, a split or a merge, of operations or of blocks) names their ids in `:from`: ids of the same id space, given in an
-  earlier version of the unit (or of its parent). Within a unit each is below `:next-id` and none is live: what is superseded
-  is gone. Two operations may supersede the same id (a split). An operation may supersede a block's id and a block an
-  operation's, when a pass turns one into the other. The chain of `:from` leads back to the operations a crop's import made;
-  their locations lead to the crop's forms.
+  earlier version of the unit. Within a unit each is below `:next-id` and none is live: what is superseded is gone. Two
+  operations may supersede the same id (an operation split in two). An operation may supersede a block's id and a block an
+  operation's, when a pass turns one into the other. `:from` names what the operation replaced in the version before, not
+  the earliest ids: once a superseding operation is superseded in turn, its `:from` goes with it. The chain back to the
+  operations a crop's import made (whose locations lead to the crop's forms) holds over the sequence of versions, a log of
+  the passes (go-whim's acts, its crefactor/pipeline/hybrid.go), not within one version; keeping that log is D3's or CR6's
+  concern.
 - **Across versions** (`succession-problems OLD NEW`, `bin/core-kernel succession OLD NEW`; each pass's input and output from
   CR2 on): NEW's `:next-id` is not below OLD's; every id live in NEW is live in OLD or new (at or above OLD's `:next-id`):
-  never given again, nor resurrected (live again after OLD's `:from` superseded it); every id in NEW's `:from` was given by OLD
-  (below its `:next-id`) and was live in OLD or already superseded there.
+  never given again, nor resurrected (live again after OLD's `:from` superseded it); an id live in both names an operation in
+  both or a block in both; every id in NEW's `:from` was given by OLD (below its `:next-id`) and was live in OLD or already
+  superseded there.
 - **What has no id.** Regions are positional, an operation's parts fixed by its definition: addressed by its id and a region's
   index. A block's arguments are addressed by the block's id and an argument's index; values are named by the text's names,
   or addressed by an operation's id and a result's index.
@@ -228,7 +236,7 @@ own `MemoryEffectOpInterface` reads:
 | an operand's or result's decorator `MemRead`, `MemWrite`, `MemAlloc`, `MemFree` (`Arg<..., [MemRead]>`, `Res<..., [MemAlloc]>`) | `:place`, those effects on that operand or result, with the trait's |
 | `RecursiveMemoryEffects` | `:recursive`, `:value` unless it also declares effects |
 | the interface declared with its methods (`DeclareOpInterfaceMethods<MemoryEffectsOpInterface>`), or named alone with no decorated operand or result (a trait's `getEffects`): effects computed in C++ | `:place`, `:effects :unknown` until the method is ported |
-| none of these | `:place`, `:effects :unknown`; counted apart, as a definition, when the operation is a symbol that runs nothing where it stands (`Symbol` and one of: `IsolatedFromAbove`, a function or a module; `SymbolTable`, its region a table of symbols, `llvm.comdat`; no operand and no region, a global or a declaration, `memref.global`, `llvm.comdat_selector`, `gpu.binary`, `omp.critical.declare`) |
+| none of these | `:place`, `:effects :unknown`; counted apart, as a definition, when the operation is a symbol that runs nothing where it stands (`Symbol` and one of: `IsolatedFromAbove`, a function or a module; `SymbolTable`, its region a table of symbols, `llvm.comdat`; no operand, no result and no region, a global or a declaration, `memref.global`, `llvm.comdat_selector`, `gpu.binary`, `omp.critical.declare`) |
 
 The core's own dialects (flat, managed, places, control, numerics, ...) are defined in this shape by the stages that build
 them, from the ruled vocabulary (test/core/candidates.edn): CR2 and CR3 the flat dialect, CR7 the managed and control ones.
@@ -248,10 +256,12 @@ them, from the ruled vocabulary (test/core/candidates.edn): CR2 and CR3 the flat
     is not a value name, a block's form that is not an operation, a top-level form of no kind;
   - plain data (§1): a regular expression (in a form; in the header's `:source`), an instant in `:source`, `##NaN`, a double,
     a keyword and a symbol that do not read back (made in memory, as no text can write them);
-  - the header: none, a key of no kind, a `:source` without its crop, a `:parent` that is not a `:source`; a text that does not
+  - the header: none, a key of no kind, a `:source` without its crop, a `:source` naming a `:parent` (a split, refused before
+    D3); a text that does not
     read;
   - the canonical text: a spacing, a map's keys out of order, a region's indentation, a block's keys on a line of their own;
-  - across versions: an operation's id given again, a block's id given again, a lowered `:next-id`, a resurrected id, a `:from`
+  - across versions: an operation's id given again, a block's id given again, an id that changes kind (an operation's and a
+    block's ids swapped), a lowered `:next-id`, a resurrected id, a `:from`
     naming an id the earlier version never gave, a `:from` naming an id neither live nor superseded there, a version that fails
     as a unit.
 - **`succession OLD NEW`**: NEW judged as a later version of OLD, each read with no problem first.
@@ -265,9 +275,10 @@ them, from the ruled vocabulary (test/core/candidates.edn): CR2 and CR3 the flat
   `test/core/kernel/mlir-results.edn` (`--record` writes it). Its negative controls, on the first three passing sections, each
   rejected with the message only its judge gives: an operation renamed in the unit's text (the forms read back,
   `judge-forms`), the header's `:next-id` lowered to 1 (`arbace.kernel/identity-problems`: "id 1 is not below :next-id 1"), a
-  space added (the bytes printed again, `judge-bytes`), the section's layer dropped (MLIR's text, `judge-mlir-text`). Each
-  control fails when its judge is stubbed (the judges are vars, `arbace.kernel.mlir/judges`): proved once for the fix of
-  2026-12-15 (§9).
+  space added (the bytes printed again, `judge-bytes`), the section's layer dropped (MLIR's text, `judge-mlir-text`). Then the
+  same four on the first passing section with each control's judge stubbed (the judges are vars,
+  `arbace.kernel.mlir/judges`; `control-stubs`): none may be rejected as it names, so each control's message stays its judge's
+  alone.
 
 ## 9. As built (2026-12-15, branch core-1215; the review's fixes on branch core-cr1fix-1215)
 
@@ -278,7 +289,7 @@ core-kernel`), `test/core/kernel/`: five samples (`mlir.core`, MLIR's dialects w
 arguments' locations and an alias; `flat-0.core`, a C function as a C import would give it; `flat.core`, the same lowered into
 would-be core dialects, with a source type, an overflow licence and `:from` on operations and blocks; `flat-2.core`, its
 accumulator's place erased into a loop-carried value; `top.core`, MLIR's top-level forms, a module, an empty region, a big
-integer, a set, a map of ten keys and empty properties), `succession.edn` (two pairs of versions), `controls.edn` (45 controls)
+integer, a set, a map of ten keys and empty properties), `succession.edn` (two pairs of versions), `controls.edn` (46 controls)
 and `mlir-results.edn` (the record). The full tier's step `core-kernel`; the kernel's paths are out of every key until a stage embeds
 them (`bin/lib/version.bash`, `arbace/j2g/embed.ae`, `test/gate/audit.ae`; `test/gate/gate-key-crops-test.bash`).
 
@@ -286,9 +297,9 @@ them (`bin/lib/version.bash`, `arbace/j2g/embed.ae`, `test/gate/audit.ae`; `test
 |---|---|---|
 | the samples | 5 | read with no problem, printed back byte for byte |
 | the pairs of versions | 2 | each later version holds against the earlier |
-| the controls | 45 | each rejected with the message it names |
+| the controls | 46 | each rejected with the message it names |
 | MLIR's read corpora | 10,138 sections | 9,573 pass as units (91,389 operations, 2,301 names; their blocks given ids too); 565 not read by MLIR's reader, all of them read errors (the invalid cases); 0 fail. Every one of the read level's 9,569 passes passes |
-| the MLIR level's controls | 12 (4 on each of 3 sections) | each rejected by the judge it names, with that judge's own message; each fails when its judge is stubbed |
+| the MLIR level's controls | 12 (4 on each of 3 sections) | each rejected by the judge it names, with that judge's own message; each not rejected so when its judge is stubbed (4 more, on the first section) |
 
 **The finding.** Before a fix, 8 sections failed the last judge, MLIR's text: their forms equal to what MLIR's reader gave, their
 bytes not (Linalg's `flatten-elementwise.mlir` #2 and #3, `flatten-unsupported.mlir` #1, `generalize-named-ops.mlir` #15,
@@ -301,7 +312,7 @@ printer's flags (`asm/written-as`: mode `:full`'s `c`, `i`, `g`, which the layer
 come from the reader; the read level holds its record (`bin/repr-mlir roundtrip`: ok). doc/mlir/SPEC.md §6 states the rule.
 
 **The definitions** (§7's table over mlir/ods.edn's 3,460 operations): value 1,501 (1,449 with no effect, 52 recursive; 1,338
-speculatable); place 1,959 (191 with declared effects, 325 computed in C++, 53 definitions, 1,390 undeclared). **The corpus by
+speculatable); place 1,959 (191 with declared effects, 325 computed in C++, 52 definitions, 1,391 undeclared). **The corpus by
 family where it stands** (the 91,389 operations of the passing sections):
 
 | family | rule | operations | share | names |
@@ -311,8 +322,8 @@ family where it stands** (the 91,389 operations of the passing sections):
 | place | declared | 5,420 | 5.9% | 116 |
 | place | computed (C++'s `getEffects`) | 9,569 | 10.5% | 236 |
 | place | recursive, its regions holding a place operation | 3,280 | 3.6% | 28 |
-| place | definition (a symbol that runs nothing where it stands) | 16,166 | 17.7% | 18 |
-| place | undeclared | 6,633 | 7.3% | 706 |
+| place | definition (a symbol that runs nothing where it stands) | 16,165 | 17.7% | 17 |
+| place | undeclared | 6,634 | 7.3% | 707 |
 | place | unregistered (no definition) | 1,855 | 2.0% | 441 |
 
 Value operations where they stand: 48,466 (53.0%); place operations 42,923 (47.0%). (A name counts in both recursive rows
@@ -321,9 +332,10 @@ as value operations by their definition, 56.6% in all; §7 decides where each st
 operations holding a place operation (48,442 value, 53.0%), entered the regions of every operation; MLIR's
 `getEffectsRecursively` enters only a recursive operation's, and so does the census: 24 occurrences differ, whose only place
 operations sit in a pure operation's regions. The definitions' rule now takes a `Symbol` operation that is a symbol table or
-has no operand and no region (20 more definitions, 73 occurrences: `memref.global`, `gpu.binary`, `llvm.comdat`,
-`llvm.comdat_selector`, `omp.critical.declare`, `test.symbol_with_result`), which were undeclared; it moves no operation
-between the families, and no recursive operation's count (each count measured with both rules).
+has no operand, no result and no region (19 more definitions, 72 occurrences: `memref.global`, `gpu.binary`, `llvm.comdat`,
+`llvm.comdat_selector`, `omp.critical.declare`), which were undeclared; it moves no operation between the families, and no
+recursive operation's count (each count measured with both rules). `test.symbol_with_result` (a symbol with a result, 1
+occurrence) stays undeclared: a result is a value it gives where it stands.
 
 More than half of what MLIR's tests write is value operations where they stand. The place operations are of five kinds, and
 only one is a fact about memory: the declared (memref's loads and stores, allocations). The recursive ones are places by what
@@ -339,7 +351,8 @@ group (measured over mlir/ods.edn), and `:full` and `:stage` keep ODS's `FullEff
 pass reads the effects yet; the census counts families, not effects, so neither changes its numbers.
 
 **The review's fixes** (2026-12-15, branch core-cr1fix-1215): blocks take ids (the user's ruling); identity across versions
-(`succession-problems`, §6); the header checked as plain data and `:source` by its documented contents, `:parent` for a split;
+(`succession-problems`, §6, an id's kind kept); the header checked as plain data and `:source` by its documented contents, a
+split (`:parent`) refused before D3;
 numbers integers only and names that read back (§1); empty `:succ`, `:regions` and `:attrs` refused (§3); the MLIR level's
 `:next-id` control names its judge's own message (it had expected `unit: `, which every judge's message starts with, and passed
 with the identity judge stubbed); the census decided where each recursive operation stands; the effects' operand groups and
@@ -351,7 +364,8 @@ The crop's own read level on the same host the same day: `bin/repr-mlir roundtri
 its attributes' level and its controls, peak 2.5 GiB. The kernel's share of the 62 to 70 s (its print and read alone) was not
 measured apart. With the review's fixes (blocks' ids, the names' read-back check, the census where each operation
 stands), on the same host beside GG5's clean run: the MLIR level 76 to 97 s, the whole step (`check` then `mlir`) 111 s, peak
-1.8 GiB (three runs; the step's `:mem-gib` 2.5 holds).
+1.8 GiB (three runs; the step's `:mem-gib` 2.5 holds). With the second round (an id's kind, splits refused, the stubbed
+controls): the MLIR level 63 to 73 s, the record's run 92 s, the whole step 110 s, peak 1.8 GiB.
 
 **Left for the stages that need it**: the core's own dialects' definitions in §7's shape (CR2, CR3, CR7); a structural check of
 values (each name defined once in its scope, each use defined: MLIR's verifier in the crop, `arbace.mlir.verify`, does it for

@@ -440,3 +440,24 @@ rejected with its message, about 3 s. The MLIR level against the new record: 0 f
 check-makefile` pass. The MLIR crop's records did not move (rule 1).
 
 **Next**: core-1215 merged into CR2's branch (its raising gives blocks their ids); the Mac re-reviews the fixes.
+
+## 2026-12-15: CR1's re-review: an id's kind across versions, and no split before D3 (the user)
+
+The Mac re-reviewed the fixes (`94ee229c1`): all ten addressed, its arm64 run giving the same counts (37 s, 2.1 GB), the census rule
+confirmed as MLIR's `getEffectsRecursively`. Three new gaps in what the fixes added: an id that changes kind between versions (an
+operation's id given to a block) passed the succession judge; split siblings sharing their parent's id space could each give the
+same new id, which no judge sees; a child's `:parent` was not tied to the old unit's `:source`. The second is D3's question (CRS21:
+a unit's granularity, keys and ids beyond a unit), put to the user with four options (defer to D3, recommended; disjoint ranges;
+a fresh id space per child; a judge over siblings). **The user: no stage splits a unit before D3**; CR2 raises one unit per program.
+
+The round (by the same agent, `ec214c2df`, fast-forwarded into core-1215): the succession judge requires an id live in both
+versions to name an operation in both or a block in both (a control, proved against the previous kernel, which passes it); the
+reader refuses `:source`'s `:parent` until D3, with the Mac's case as the reason in SPEC §6, and D3 to tie a child to its parent;
+§6 states that `:from` names what an operation replaced in the version before, so the chain back to the import holds over the
+versions (a log of passes, go-whim's acts: D3's or CR6's); the definitions rule takes a symbol with no operand, result or region
+(`test.symbol_with_result` stays undeclared: one occurrence moves); the name cache is bounded (200,000); and, the Mac's suggestion,
+`bin/core-kernel mlir` runs its four controls again with each judge stubbed, none of which may be rejected as it names (so the
+controls' property is checked by the step, not once by hand).
+
+**Results**: `bin/core-kernel`: 5 samples, 2 pairs, 46 controls, 9,573 sections pass, 565 not read, 0 fail, the 4 stubbed controls
+as required; the census 48,466 value (53.0%), definitions 16,165 and undeclared 6,634; 92 to 110 s, peak 1.87 GB.
