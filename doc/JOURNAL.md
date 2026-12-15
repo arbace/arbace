@@ -461,3 +461,48 @@ controls' property is checked by the step, not once by hand).
 
 **Results**: `bin/core-kernel`: 5 samples, 2 pairs, 46 controls, 9,573 sections pass, 565 not read, 0 fail, the 4 stubbed controls
 as required; the census 48,466 value (53.0%), definitions 16,165 and undeclared 6,634; 92 to 110 s, peak 1.87 GB.
+
+## 2026-12-15: CR2 built on the branch: C's node program as the flat dialect
+
+CR2 (doc/core/PLAN.md §5) by one agent on branch core-cr2-1215, beside GG5's third clean run: light (6 GiB caps, no lock, no build,
+no corpus run), core-1215 merged in twice as the kernel's review rounds landed, fast-forwarded into core-1215 (`589349e59`).
+
+**The dialect** (doc/core/SPEC.md §10, test/core/flat.edn): 60 operations in 9 dialects (core, flat, place, num, scf, cf, dc, mach,
+unit), covering every kind ci's loader takes (the inventory's `:nodes` universe), each defined in §7's shape. The commands are
+definitions (place, effects unknown: functions, code, statics and their aliases, machine code, the entry), `unit.init` recursive;
+22 value operations with no effect (constants, addresses, arithmetic by class, comparisons, `cf.label`, `cf.br`, `return`, `trap`),
+10 recursive structured ones (`scf.scope`, `if`, `and`, `or`, `elvis`, `seq`, `stmt-expr`, `loop`, `switch`, `yield`), 14 places
+with declared effects (slots on `:frame`, loads, stores, bit-fields, copies on `:default`, alloca and the VLAs on `:stack`, the
+varargs), and four with unknown effects (calls, `setjmp` as `dc.capture` and `dc.prompt`). All effects partial (a flat address
+names no whole object).
+
+**The choices** (§10.2, each with its rejected alternative): the representation types are ci's three classes (`i64`, `f64`, a wide
+type), the C type the attribute `:ty` (CRS8 (b)): a pointer type would be a guess the node program cannot check, and per-C-type
+values would need conversions it never writes; overflow is the operation's (`num.int` wraps to its `:ty`, its division traps:
+CRS9 (b)); the flat world is ci's one memory, the frame's slots places, the stack pointer a resource (CRS3 (b)); an unused result
+is the effect (no discard operation for ci's `ei`, `ef`, `ew`); the labels and jumps stay operations with their codes, not a graph
+of blocks (C's `goto` into a scope is no CFG without restructuring: CR4a builds the graph); one operation per evaluation rule, the
+kinds of one rule told apart by their classes. One unit a program, musl's part included, as the user ruled; ids given in creation
+order as the raising makes each operation and block (the sample proves it equal to `assign-ids`), no `:from` (an import is the
+first version). Its check enforces the ruling beyond the reader's `:parent` refusal (the Mac's note): exactly one unit a program,
+whose `:source` names it, and no two units with one `:source`.
+
+**Results** (8 programs of C's run corpora: binary-trees, atomic-gcc, fft, bitint-122, c23-float-7a, lacc's long-double-load,
+tcc's asm test with machine code, torture's 20000112-1; and the sample): every node program raised, printed, read back, lowered and
+printed by `program-text` byte for byte; 13,348 commands, 199,063 operations, by family where they stand: value 54.3% with no
+effect plus 1,165 recursive; place 50,083 declared, 19,445 recursive, 7,106 unknown, 13,119 definitions. The sample and four of the
+programs lowered from their printed core text and run by stage 0's ci: status and output equal to the originals and to gcc's
+recorded runs. 11 controls (9 judges, 2 for the one-unit rule), each rejected with its message. `bin/core-kernel check`, the
+inventory's check (144 controls) and test/gate's coverage tests pass. C's records did not move.
+
+**Bounds** (rule 4): 47 s for the 8 programs on 4 threads (278 s with the controls and the start), peak 4.2 GiB under GOMEMLIMIT
+4GiB (without it, out of memory at the 6 GiB cap: the run now sets it); for binary-trees the judge 25-30 s (the kernel's read 8-11
+s, its print 5-6 s), the raise 1.5 s; the core text about 11 times the node text. ci's own build of the same programs was not timed
+apart. The whole-corpus proof (about 2,100 programs) is estimated at 1.25-1.5 h on 4 threads, peak about 4.5 GiB; the corpora's
+largest programs were not measured.
+
+**Findings for the C crop's owners**: ci's loader accepts a bare integer as an effect the builder never writes (the raising refuses
+it); `static` carries a sixth element, the name, which the loader ignores (kept as `:name`); the node program has no source
+locations, so an operation's location is its command's line in the node text.
+
+**Next**: the Mac's review; `bin/core-kernel c --record`, the proof at the merged head, after the clean run (rule 7); then CR4a.
