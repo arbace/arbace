@@ -400,8 +400,11 @@ forms, one operation per node, and lowered back to the node program byte for byt
   the form is `mk-block`. A code command's region's block has the parameters as its arguments (`%a0`, ...). Nothing is keyed
   by a block's position: the labels and jumps are operations with their codes as attributes (below), not blocks.
 - **Values**: `%0`, `%1`, ... a command (the counter restarts at each top-level operation: a value never crosses a command). Each
-  value is used once, by the operation that consumed the node it stands for; the lowering refuses a value used twice or not
-  defined.
+  value is used once, in its own block, by the operation that consumed the node it stands for, in ci's order (10.4, the stack
+  discipline); the lowering refuses a value used twice, not defined, of another block, or out of order.
+- **The entry block's arguments** `%a0`, ... (a code command's parameters, typed by class) are never used: ci passes the
+  parameters through the frame's slots (the binding `:params`, `[:slot K]` or `[:mem OFF T SIZE]`), so the body reads them with
+  `place.get` and `flat.load` like any local.
 
 ### 10.2 The representation (CRS8 (b), CRS9 (b), CRS3 (b))
 
@@ -439,21 +442,52 @@ level, test/core/inventory/c.edn) exactly:
 
 | family | operations |
 |---|---|
-| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start); `flat.data` writes its static (`[[:write :default :op]]`); `unit.init` (init) is no definition: it runs its initializers where it stands, a recursive value operation counted where it stands like the `scf` ones |
-| value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.trap`, `core.return` (ret and its reti retf retw retm), `core.nop`, `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto) |
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init); `flat.data` writes its static (`[[:write :default :op]]`) |
+| value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.nop` |
+| place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
 | place, declared | `place.get` (il fl), `place.set` (is fs), `flat.load` (ld fld wld), `flat.store` (st fst wst), `flat.load-bits` (bld wbld), `flat.store-bits` (bst wbst), `flat.copy`, `flat.zero`, `flat.stack-alloc` (alloca), `flat.vla-mark`, `flat.vla-alloc`, `flat.vla-restore`, `core.va-arg` (vaarg), `core.va-start` |
 | place, unknown | `core.call` and `core.call-indirect` (call fcall wcall ecall, the arguments ai af aw am apack), `dc.capture` (sj: setjmp's capture) and `dc.prompt` (sjbody) |
 
-A branch, a return and a trap are value operations: they change where control goes, not memory (CRS9 (b): a trap is a defined
-result). **Effects** name operands by position, `[:operand I]`: no operation here has a variadic group before an operand an
+**The control operations are places with unknown effects** (the review of 2026-12-15): a label, a jump, a return and a trap stand
+mid-block, where a statement stands, not at a block's end as MLIR's pure terminators do. As value operations (no result, or a
+trap's result unused in a statement's place) §7 would let a pass move a `flat.store` across them or remove them as unused, and a
+trap's SIGILL (exit 132) would be lost. `:effects :unknown`, MLIR's rule for an operation without the interface, keeps them where
+they stand within D1's two families; a control mark in §7 is D4's (CRS7). No code emits a trap node today (`__builtin_trap` is
+a native of ci's), so `core.trap` is defined and never met.
+
+**`unit.init` is a definition**: ci's loader appends each `init` to the program's initializers (`go/arbace/ci/load.ae`, Prog.Inits)
+and runs them at the program's start, after every command has loaded (`prog.ae`): its effects run there, in the order of the
+`init` commands, not where it stands.
+
+**Effects** name operands by position, `[:operand I]`: no operation here has a variadic group before an operand an
 effect names, so the group is the position. Every effect is partial, the kernel's default (§7): a flat address names no whole
 object (a store of 4 bytes does not kill one of 8 at the same address), so none is `:full`; an extent rule (the size attribute)
-waits for a pass that reads it. A bit-field's store reads and writes its unit.
+waits for a pass that reads it. A bit-field's store reads and writes its unit. `place.get` and `place.set` name the resource
+`:frame` on `:op`, so every two slot accesses of a function conflict, whatever their slots; a target by slot is a later pass's.
+
+**Rules for passes over this dialect:**
+
+- **Values are block-local, each used once, in ci's order** (CR4a's contract, which the structured dialect's lowering keeps):
+  a value is used in the block that defines it, by one operation, and an operation's operands are the values last pending in
+  its block in the order ci evaluates them. A value shared by two uses, or hoisted out of the region that computes it (out of a
+  loop's condition), has no node form: it needs a spill to a fresh slot (the frame's `:ni` plus one) and a `place.get` at each
+  use, a later lowering's job. §7's "merge two that are equal" therefore gives units this dialect refuses until that spill
+  exists.
+- **A loop is never removed as dead because its condition is empty or constant**: C11 6.8.5p6 lets an implementation assume
+  termination only of a loop whose controlling expression is not a constant expression, so `for (;;)` and `while (1)` stay.
+- **Labels stand mid-region**: a `cf.br` re-enters statements at a `cf.label` inside a scope, a branch or a loop, as ci's
+  evaluator does (its statements' Has and Enter). An evaluator of the `scf` operations (CR3) needs that protocol, not plain
+  structured evaluation.
 
 ### 10.4 The lowering and the judges
 
-`lower` reads a unit back into the node program: each operation's signature, `[NAME OPERAND-CLASSES RESULT-CLASS ATTR-KEYS]`
+`lower` reads a unit back into the node program. **The stack discipline**: each block keeps the stack of its values defined and
+not yet used; an operation's operands must be the top of that stack in ci's order (a call's callee, then its arguments right to
+left), and are popped; a value of another block is refused. A value still pending at a block's end is an unused value, which
+this representation defines as an effect (10.2), and is lowered as one (`ei`, `ef`, `ew`) at its place; a block's value is its
+`scf.yield`'s operand, the top of the stack. So an operation in the wrong block or the wrong order is refused, not lowered to
+the same node tree. Then each operation's signature, `[NAME OPERAND-CLASSES RESULT-CLASS ATTR-KEYS]`
 (the classes from its `:type`), names the node kind, the definition's fixed attributes telling apart kinds of one signature;
 each operand's declared type must be its definition's, each value used once, each top-level operation's location the line of
 its command. `arbace.c.build/program-text` prints the program. `judge` runs, in order: the node text read
@@ -472,11 +506,16 @@ and the run of the corpus runs no program.
 | class-changed | a `core.const`'s result `f64` | the signature check |
 | command-dropped | the first `core.func` line removed | `its location is not the command's line` |
 | used-twice | a value used by two operations | `the value %N used twice` |
-| next-id | `:next-id` lowered to 1 | the kernel's identity: `unit: ... id 1 is not below :next-id 1` |
+| next-id | `:next-id` lowered to 1 | the kernel's identity: `... id 1 is not below :next-id 1` |
 | spacing | a space added | `unit: printed again, other bytes` |
 | nodes-changed | a newline appended to the lowered text | `nodes: other bytes` |
+| reordered | the first two adjacent operations of a block whose second is a leaf with a later use swapped (the review's (A): a `place.get` of slot 1 above the `place.set` of slot 1 before it) | `its operands [...] are not the last values pending in its block, in ci's order` |
+| hoisted | a loop condition's first operation, a leaf, moved out before the loop (the review's (B): a `place.get` of the loop's counter read once) | `the value %N is defined in another block` |
 | two-units | a program raised into two units with its `:source` (the run's record of its units changed) | `one unit a program: ... raised into 2 units` |
 | shared-source | a second program's unit given the first's `:source` | `one unit a program: 2 units share :source ...` |
+
+The unit rule is also live in a run: rows are kept by the list's line, not by program, so a list that names a program twice
+fails (`2 units share :source`, tried 2026-12-15 on a list of three lines naming one torture program twice).
 
 The sample's check also proves the ids' order (10.1), the unit read back holds as a later version of the raised one
 (`k/succession-problems`), and `test/core/flat.edn` against the raising (every emitted operation defined with its kinds, every
@@ -489,15 +528,18 @@ counts the operations by family where they stand (§7, as the MLIR level's).
 `__int128`, a function pointer, a returned struct, a VLA, a switch with a case range and a fall-through, a statement expression,
 a `goto` and `?:`, built without musl into `c-sample.nodes` (18 commands) and raised into `c-sample.core` (295 operations and
 49 blocks, `:next-id 345`): byte for byte both ways, the ids in creation order, the succession, the definitions, one unit a program,
-and every control rejected (17 judged, 0 failed). By family where they stand: value 143 with no effect and 1 recursive; place
-96 declared, 3 unknown, 14 definitions, 38 recursive.
+and every control rejected (19 judged, 0 failed). By family where they stand (since the review: the control operations places,
+`unit.init` a definition): value 132 with no effect and 1 recursive; place 96 declared, 14 unknown, 17 definitions, 35
+recursive (before: value 143 and 1; place 96, 3, 14, 38).
 
 **Eight programs** of C's run corpora (`bin/core-kernel c --only`, one of each kind: benchmarksgame's binary-trees, ci-run's
 atomic-gcc, compcert's fft, gcc's bitint-122 and c23-float-7a, mir's lacc long-double-load, tcc's 85_asm-outside-function, a
 function of machine code, and torture's 20000112-1), each with musl's parts linked: 8 pass, 13,348 commands, 199,063
-operations; the 29 controls (9 on each of three programs, the unit rule's 2) rejected. By family where they stand: value
-108,145 with no effect (54.3%), 1,165 recursive over value operations; place 50,083 declared, 19,445 recursive (their regions
-hold a place operation: C's statements read and write slots), 7,106 unknown (the calls), 13,119 definitions (the commands).
+operations; the 35 controls (11 on each of three programs, the unit rule's 2) rejected. By family where they stand: value
+104,830 with no effect (52.7%), 627 recursive over value operations (53.0% value in all); place 50,083 declared, 19,754
+recursive (their regions hold a place operation: C's statements read and write slots), 10,421 unknown (the calls, and since
+the review the 3,315 labels, jumps and returns), 13,348 definitions (the commands, since the review with the 229 `init`s).
+Before the review: value 108,145 and 1,165 (54.9%); place 50,083, 19,445 recursive, 7,106 unknown, 13,119 definitions.
 **End to end through ci**: five programs (the sample, fft, bitint-122, long-double-load, 20000112-1) raised, printed, read back
 from the printed text, lowered, and run by stage 0's ci (`arbace.c.repl run-nodes`) beside the originals: the lowered text
 identical, the same exit status and stdout's SHA-256, which are gcc's recorded ones (`test/c/ref-gcc15.edn`).
@@ -514,6 +556,7 @@ head (the step `core-kernel-c`, the full tier, heavy); until then the run report
 | the judge of binary-trees (49,401 operations, 6 MB of core text, one thread, warm) | 25-30 s: read-program 0.3, raise 1.4-1.7, print 4.8-5.8, read-unit 8-11, lower 2.5-4, program-text 0.3 (the rest the second print) | |
 | the judge of a torture program (8,650 operations) | 5 s | |
 | eight programs, 4 threads, GOMEMLIMIT 4GiB | 47 s for the programs; 278 s with the corpora's lists and the controls; 1,159 CPU-s | 4.2 GiB |
+| the same with the stack discipline and 35 controls (after the review) | 50 s for the programs; 318 s in all; 1,441 CPU-s | 4.2 GiB |
 | the same, 2 threads, no limit (before the controls ran on the workers) | 82 s for the programs; 583 s in all | 2.8 GiB |
 | the same, 4 threads, no limit, under a 6 GiB address-space cap | out of memory after 78 s | |
 

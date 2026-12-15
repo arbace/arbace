@@ -406,6 +406,37 @@
 
 (def ^:dynamic ^HashMap *vals* nil)   ; value name -> [node type], defined and not yet used
 (def ^:dynamic ^HashMap *defined* nil) ; value name -> type, every value defined so far (to say "used twice")
+(def ^:dynamic ^ArrayList *pending* nil) ; the current block's values defined and not yet used, in the order defined: a stack
+
+(defn- ci-order
+  "An operation's operands in the order ci evaluates them, which the raising emitted them in: left to right, except a call's,
+  the callee first and then its arguments right to left (CS31 (a))."
+  [op]
+  (let [vs (nth op 3)]
+    (case (k/op-name op)
+      core.call (vec (reverse vs))
+      core.call-indirect (vec (cons (first vs) (reverse (rest vs))))
+      vs)))
+
+(defn- take-stack!
+  "The stack discipline (SPEC.md §10.4): an operation's operands are the values last pending in its block, in ci's order, so
+  that each value is used where ci evaluates its node. A value of another block, or operands under another pending value, are
+  refused; they are popped."
+  [op]
+  (let [want (ci-order op)
+        n (count want)
+        size (.size *pending*)]
+    (doseq [v want]
+      (when (and (.containsKey *vals* v) (not (.contains *pending* v)))
+        (bad (k/op-name op) " (id " (:id (opts op)) "): the value " v " is defined in another block: a value is used in its own block")))
+    (when (pos? n)
+      (let [top (when (<= n size) (vec (.subList *pending* (- size n) size)))]
+        ;; a value used twice or not defined is take-val!'s to name
+        (when (and (apply distinct? want) (every? #(.containsKey *vals* %) want) (not= top want))
+          (bad (k/op-name op) " (id " (:id (opts op)) "): its operands " (k/pr-data want)
+               " are not the last values pending in its block, in ci's order (pending "
+               (k/pr-data (vec (take-last (max n 3) (vec *pending*)))) ")"))
+        (when (= top want) (.clear (.subList *pending* (- size n) size)))))))
 
 (defn- take-val!
   "The node of the value named v, which the operation uses as an operand declared of type t."
@@ -438,6 +469,7 @@
   "A block's operations lowered: {:roots [[KIND NODE] ...] :yield NODE}; KIND :stmt, :effect (a value unused, or an effect
   operation) or :val (an unused value's node and type)."
   [ops]
+  (binding [*pending* (ArrayList.)]
   (let [roots (ArrayList.)
         yielded (volatile! nil)]
     (doseq [[i op] (map-indexed vector ops)]
@@ -447,6 +479,7 @@
         (let [[ts _] (sig op)
               [_ _ _ operands] op]
           (when-not (= 1 (count operands)) (bad "scf.yield yields one value"))
+          (take-stack! op)
           (vreset! yielded (take-val! op (first operands) (first ts))))
         (let [[ts rt] (sig op)
               [_ results] op
@@ -456,6 +489,7 @@
               (when (.containsKey *defined* r) (bad (k/op-name op) ": the value " r " defined twice"))
               (.put *defined* r rt)
               (.put *vals* r [node rt])
+              (.add *pending* r)
               (.add roots [:val r]))
             (.add roots [kind node])))))
     {:roots (vec (for [[kind x :as e] roots
@@ -463,7 +497,7 @@
                    (if (= :val kind)
                      (let [[node t] (.get *vals* x)] (.remove *vals* x) [:val node t])
                      e)))
-     :yield @yielded}))
+     :yield @yielded})))
 
 (defn- as-effect
   "A root in an effect's place: an unused value of a class wrapped as ci's ei, ef or ew."
@@ -502,7 +536,7 @@
     (when-not (some #(= % (count rs)) ns) (bad (k/op-name op) " (id " (:id (opts op)) "): " (count rs) " regions"))
     rs))
 
-(defn- operands-of [op ts] (mapv (fn [v t] (take-val! op v t)) (nth op 3) ts))
+(defn- operands-of [op ts] (take-stack! op) (mapv (fn [v t] (take-val! op v t)) (nth op 3) ts))
 
 (defn- lower-table [op ts rt]
   (let [as (or (:attrs (opts op)) {})
@@ -686,9 +720,59 @@
    [:class-changed "a value's class changed (its result's type)" "no node kind has this operation's name, classes and attributes"]
    [:command-dropped "a command's operation dropped" "its location is not the command's line"]
    [:used-twice "a value used twice" "used twice"]
-   [:next-id "the header's :next-id lowered to 1" "unit: "]
+   [:next-id "the header's :next-id lowered to 1" "is not below :next-id"]
    [:spacing "a space added" "unit: printed again, other bytes"]
-   [:nodes-changed "the node text changed by a byte after the round trip" "nodes: other bytes"]])
+   [:nodes-changed "the node text changed by a byte after the round trip" "nodes: other bytes"]
+   [:reordered "two operations of a block swapped, a leaf's value used later moved above the operation before it (the review's (A))"
+    "are not the last values pending in its block, in ci's order"]
+   [:hoisted "a loop condition's first operation, a leaf, moved out of its region before the loop (the review's (B))"
+    "is defined in another block"]])
+
+(defn- swap-leaf
+  "The text with the first pair of adjacent operations of one block swapped where the second is a leaf (no operand) whose
+  value a later line uses and the first has a result: the leaf then stands before the operation ci evaluates before it."
+  ^String [^String t]
+  (let [ls (vec (str/split t #"\n" -1))
+        re1 #"^(\s*)\(op \[(%\d+)\] \S+ \[[^\]]*\] [^\n]*\)$"
+        re2 #"^(\s*)\(op \[(%\d+)\] \S+ \[\] [^\n]*\)$"
+        i (first (for [i (range (dec (count ls)))
+                       :let [a (re-find re1 (ls i)) b (re-find re2 (ls (inc i)))]
+                       :when (and a b (= (second a) (second b))
+                                  (some #(re-find (re-pattern (str "\\[[^\\]]*" (nth b 2) "[\\] ]")) %) (subvec ls (+ i 2))))]
+                   i))]
+    (if i (str/join "\n" (assoc ls i (ls (inc i)) (inc i) (ls i))) t)))
+
+(defn- hoist-leaf
+  "The unit with the first scf.loop whose condition region's block begins with a leaf (no operand, one result) changed: that
+  operation moved out, before the loop in the loop's block."
+  ^String [^String t]
+  (let [u (k/read-unit t)
+        done (volatile! false)
+        with-pairs (fn [x n pairs tail] (apply list (concat (take n x) (mapcat identity pairs) tail)))
+        leaf? (fn [o] (and (k/op? o) (= 1 (count (nth o 1))) (empty? (nth o 3)) (not (:regions (k/op-opts o)))))
+        cond-leaf (fn [o] (when (= 'scf.loop (k/op-name o))
+                            (let [b (second (first (:regions (k/op-opts o))))]
+                              (when (and (seq? b) (leaf? (first (k/block-ops b)))) (first (k/block-ops b))))))]
+    (letfn [(walk-op [o]
+              (if-let [rs (:regions (k/op-opts o))]
+                (with-pairs o 4 (for [[kk v] (k/op-pairs o)] [kk (if (= kk :regions) (mapv walk-region v) v)]) nil)
+                o))
+            (walk-region [r] (apply list 'region (map walk-block (rest r))))
+            (walk-block [b]
+              (with-pairs b 3 (k/block-pairs b)
+                (vec (mapcat (fn [o]
+                               (if-let [l (and (not @done) (cond-leaf o))]
+                                 (do (vreset! done true)
+                                     (let [rs (:regions (k/op-opts o))
+                                           b0 (second (first rs))
+                                           b0' (with-pairs b0 3 (k/block-pairs b0) (rest (k/block-ops b0)))
+                                           o' (with-pairs o 4 (for [[kk v] (k/op-pairs o)]
+                                                                [kk (if (= kk :regions) (assoc rs 0 (list 'region b0')) v)]) nil)]
+                                       [l (walk-op o')]))
+                                 [(walk-op o)]))
+                             (k/block-ops b)))))]
+      (let [fs (mapv #(if (k/op? %) (walk-op %) %) (:forms u))]
+        (if @done (k/print-unit {:header (:header u) :forms fs}) t)))))
 
 (defn- mutate ^String [kind ^String t]
   (case kind
@@ -703,6 +787,8 @@
                       t))
     :next-id (str/replace-first t #"\{:next-id \d+" "{:next-id 1")
     :spacing (str/replace-first t "(op " "(op  ")
+    :reordered (swap-leaf t)
+    :hoisted (hoist-leaf t)
     t))
 
 (def ^:dynamic *defs* nil)   ; flat.edn's definitions by name (a string), for where each recursive operation stands
@@ -917,13 +1003,15 @@
         h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
         lib ((requiring-resolve 'arbace.c.runtime/library) h root)
         ds (defs-by-name root)
-        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection lines)
+        ;; keyed by the line's index, not its id: a list that names a program twice keeps both rows, so that the unit rule sees
+        ;; two units of one :source
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
         out (java.util.concurrent.ConcurrentHashMap.)
         workers (doall
                   (for [_ (range threads)]
                     (future
                       (loop []
-                        (when-let [^String l (.poll q)]
+                        (when-let [[idx ^String l] (.poll q)]
                           (let [[id base std argstr rdn] (str/split l #"\t" -1)
                                 opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
                                 t0 (System/currentTimeMillis)
@@ -940,10 +1028,10 @@
                                     (catch Throwable e [:build-error (str (.getName (class e)) ": " (.getMessage e))]))
                                 ms (- (System/currentTimeMillis) t0)
                                 [res why ops ncmd bms held srcs] r]
-                            (.put out id [id res why (or ops {}) (or ncmd 0) ms (or bms ms) (or held {}) (or srcs [])]))
+                            (.put out idx [id res why (or ops {}) (or ncmd 0) ms (or bms ms) (or held {}) (or srcs [])]))
                           (recur))))))]
     (doseq [w workers] @w)
-    (vec (sort-by first (vals out)))))
+    (vec (sort-by first (map #(.get out %) (range (count lines)))))))
 
 (defn summary [root rows]
   (let [pass (filter #(= :pass (second %)) rows)
