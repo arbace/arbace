@@ -1,0 +1,175 @@
+;; CR0's pilot (doc/core/PLAN.md §2.3, CR0.3): C's inventory. Read by test/core/inventory.ae; the format is its docstring's.
+;;
+;; Two representations. C's forms (doc/c/SPEC.md §4-§9), their universe the printer's dispatch (arbace/repr/c/print.ae: every head
+;; it can print) and the C checker's base types (arbace/c/check.ae's base-syms). And the node program arbace.c.build lowers them
+;; to, the one ci interprets and cf2g compiles: its universe ci's loader (go/arbace/ci/load.ae), whose switches take every kind
+;; (its iBuiltins and fBuiltins tables are consulted but filled nowhere in the tree). The node program is typed by class: an
+;; integer or pointer (I, int64), a float (F, float64), a wide (W: __int128, long double, binary128, decimal) and the effects (E)
+;; and statements (S) over them, all over crt's one flat address space.
+
+{:crop :c
+ :levels
+ [{:level :expressions
+   :doc "C's expression forms (SPEC §7.4-§7.9): the heads print.ae's expr dispatches on, and its fallbacks"
+   :universe [{:case "arbace/repr/c/print.ae" :fn expr :on [h]}
+              {:list ["literal" "identifier" ".-member" "call by name"]
+               :reason "print.ae's expr before and after its case: a literal (literal-text), a symbol, (.-NAME x), (f args)"}]
+   :entries
+   [["c/id" :syntax "an identifier spelled as a string where a symbol cannot hold it"]
+    ["init" :core [core/tuple] {:state :value} "an initializer list: an aggregate's elements, designated or in order"]
+    [#"\+|-|\*|/|%|<<|>>|bit-and|bit-xor|bit-or|bit-not" :core [num/int num/float flat/offset]
+     {:numerics #{:wrap :assume-no-overflow :ieee} :undefined :gcc-O0 :evaluation :unsequenced}
+     "the usual arithmetic conversions choose the operation; + and - on a pointer offset it; signed overflow undefined (gcc -O0's wrap, CRS9 (b))"]
+    [#"<|>|<=|>=|==|!=|not" :core [num/cmp]]
+    [#"and|or" :core [scf/if] {:evaluation :order-specified} "short-circuit, a sequence point after the first operand"]
+    ["comma" :core [scf/seq] {:evaluation :order-specified}]
+    ["set!" :core [flat/store flat/load num/int] {:state #{:place-write :place-rmw}} "= and the compound assignments; an lvalue"]
+    ["aset" :core [flat/offset flat/store] {:state :place-write}]
+    [#"inc!|dec!|pre-inc!|pre-dec!" :core [flat/load num/int flat/store] {:state :place-rmw}]
+    ["addr" :core [flat/offset flat/global flat/stack-alloc] {:memory :flat}
+     "an object's address: a local whose address is taken lives in its frame's memory"]
+    [#"(arbace\.core/|clojure\.core/)?deref" :core [flat/load] {:state :place-read} "* : an lvalue, read where its value is used"]
+    [#"sizeof|alignof|sizeof-type|alignof-type|offsetof|types-compatible\?" :front
+     "constants the front computes from layouts; sizeof of a variable length array is computed at run time"]
+    ["label-addr" :core [core/const] {:control :unstructured} "GNU's &&label, for goto *"]
+    [#"real|imag" :core [num/complex] {:numerics :complex}]
+    ["conv" :core [num/conv flat/ptr-int flat/int-ptr] "a cast: arithmetic, or between pointers and integers"]
+    ["?" :core [scf/if core/select] "one operand evaluated; GNU's ?: with the middle omitted evaluates the first once"]
+    [#"aget|->|\.-member" :core [flat/offset flat/load] {:state :place-read :memory :layout}]
+    ["compound-lit" :core [flat/stack-alloc core/tuple] {:memory :stack} "an object with automatic storage, static at file scope"]
+    ["stmt-expr" :core [scf/scope scf/seq] "GNU's ({ ... }): a block whose last expression is its value"]
+    ["generic" :front "_Generic: chosen by the controlling expression's type"]
+    ["va-arg" :core [core/varargs]]
+    ["bit-cast" :core [num/conv] "__builtin_bit_cast: the bits reinterpreted"]
+    [#"c/call|call by name" :core [core/call core/call-indirect] {:evaluation :unsequenced} "the arguments in an unspecified order"]
+    ["literal" :core [core/const str/const] {:state :value :strings :bytes} "a string literal is an array of static storage"]
+    ["identifier" :core [flat/load flat/global] {:state :place-read}
+     "an object read (lvalue conversion; a local never addressed is an SSA value after the front); a function's name decays to its address"]]}
+
+  {:level :statements
+   :doc "C's statement forms (SPEC §7.2, §7.3): the heads print.ae's stmt! dispatches on (a declaration in a block is the declarations level's)"
+   :universe {:case "arbace/repr/c/print.ae" :fn stmt! :on [h]}
+   :entries
+   [["do" :core [scf/scope]]
+    ["let" :core [scf/scope flat/stack-alloc] {:memory :stack} "a block's declarations and their storage"]
+    [#"when|if|cond" :core [scf/if] {:control :structured}]
+    ["switch" :core [scf/switch] {:control #{:structured :unstructured}}
+     "fall-through, and its case labels anywhere in its body (Duff's device): unstructured inside"]
+    [#"case|default" :core [scf/switch] "a switch's labels"]
+    [#"while|do-while|for" :core [scf/loop] {:control :structured}]
+    ["label" :core [cf/br] {:control :unstructured} "a goto's target"]
+    ["goto" :core [cf/br] {:control :unstructured}]
+    ["goto*" :core [cf/indirect-br] {:control :unstructured}]
+    ["break" :core [scf/break]]
+    ["continue" :core [scf/continue]]
+    ["return" :core [core/return]]
+    ["c/expr" :syntax "an expression as a statement, its value discarded"]
+    ["c/asm" :core [mach/inline-asm] {:typing :untyped}]
+    ["c/attr-decl" :core [core/hint] "an attribute declaration: [[fallthrough]], [[assume(e)]]"]]}
+
+  {:level :declarations
+   :doc "C's declaration and directive forms (SPEC §4, §6, §9.2): print.ae's decl-str and directive-str dispatch"
+   :universe {:case "arbace/repr/c/print.ae" :fn [decl-str directive-str] :on [(first f)]}
+   :entries
+   [["c/var" :core [flat/global flat/stack-alloc] {:memory :flat}
+     "an object: static storage (file scope, or a block's static), automatic, or a thread's (_Thread_local)"]
+    ["c/declare" :core [unit/import] {:linking :symbols} "a function declared, linked by its symbol"]
+    [#"c/typedef|c/declare-specs|c/local-labels|c/static-assert" :front
+     "a type's name, a tag declared alone, GNU's __label__ scope, a static assertion: the front's"]
+    [#"c/struct|c/union" :core [type/struct] {:memory :layout}]
+    ["c/enum" :core [type/int core/const] "enumerators are constants of int, or of the underlying type (C23)"]
+    ["c/group" :syntax "declarators that share a defined type, as written"]
+    ["c/asm" :core [mach/inline-asm] {:typing :untyped} "file-scope asm: assembler text in the object (ci runs it as mcode)"]
+    ["c/attr-decl" :core [core/hint]]
+    ["c/defn" :core [core/func unit/symbol] {:linking :symbols}]
+    [#"c/include|c/define|c/undef|c/pragma|c/directive" :front "the preprocessor's, kept as forms (SPEC §9) and expanded before the core"]]}
+
+  {:level :types
+   :doc "C's type forms (SPEC §5.1): print.ae's base-spec dispatch, its qualifiers, the declarators split-type prints, and the checker's base types"
+   :universe [{:case "arbace/repr/c/print.ae" :fn base-spec :on [(first t)]}
+              {:def "arbace/repr/c/print.ae" :name quals}
+              {:def "arbace/c/check.ae" :name base-syms :take :keys}
+              {:list ["*" "array" "fn" "typedef name"] :reason "print.ae's split-type: the declarators, and a type named by a symbol the base types do not hold"}]
+   :entries
+   [[#"struct|union" :core [type/struct] {:memory :layout}]
+    ["enum" :core [type/int]]
+    ["complex" :core [type/float] {:numerics :complex} "two of the floating type"]
+    [#"bit-int|unsigned-bit-int" :core [type/int] "_BitInt(N): any width"]
+    [#"typeof|typeof-unqual|typeof-type|typeof-unqual-type|typedef name" :front]
+    ["atomic" :core [conc/atomic] {:concurrency :c11} "every access atomic, sequentially consistent unless an operation says otherwise"]
+    ["const" :front "checked by the front; a const object may be placed in read-only memory"]
+    ["volatile" :core [flat/load flat/store] "every access observable: an attribute of the loads and stores"]
+    [#"restrict|_Nonnull" :core [core/hint] "an assumption the optimizer may use: no other access aliases"]
+    [#"__seg_gs|__seg_fs" :core [mach/special] "x86's segment-relative address spaces"]
+    ["void" :core [type/opaque] "no value; a pointer to it is untyped memory"]
+    [#"_Bool|char|signed-char|unsigned-char|short|unsigned-short|int|unsigned|long|unsigned-long|long-long|unsigned-long-long|__int128|unsigned-__int128"
+     :core [type/int]]
+    [#"float|double|long-double|_Float(16|32|64|128|32x|64x|128x)|__bf16|__float128|__float80" :core [type/float] {:numerics :ieee}
+     "long double and __float80 are x87's 80-bit extended"]
+    [#"_Decimal(32|64|128|64x)" :core [type/decimal] {:numerics :ieee}]
+    ["*" :core [type/ptr] {:memory :flat}]
+    ["array" :core [type/array] "a variable length array when its size is not a constant"]
+    ["fn" :core [type/fn]]]}
+
+  {:level :nodes
+   :doc "the node program arbace.c.build lowers C's forms to, as ci's loader takes it (go/arbace/ci/load.ae): commands, effects, integer, float and wide expressions, statements"
+   :universe {:switch "go/arbace/ci/load.ae" :fn [Top E call I F W S retE] :on [(toS (aget c 0)) (toS (aget q 0)) k]}
+   :entries
+   [;; commands
+    [#"fn|code" :core [core/func] "a function declared, and its body with its frame's slots"]
+    [#"pi|pf|pm|pw" :core [core/func] "a parameter by class: an integer, a float, a struct by value (in memory), a wide"]
+    ["mcode" :core [mach/fetch] {:typing :untyped} "a file-scope asm's function: machine code, run on x86i over ci's memory"]
+    ["native" :library "a function of the C library implemented in Go (ci's Natives)"]
+    ["static" :core [flat/global] {:memory :flat}]
+    ["alias" :core [flat/global flat/offset] "a static that is another's address plus an offset"]
+    ["at" :core [flat/global] "a static placed at a fixed address"]
+    ["fnalias" :core [unit/symbol] {:linking :symbols}]
+    ["data" :core [core/const flat/copy] "a static's initial bytes"]
+    ["init" :core [unit/init] "a static initializer that runs code"]
+    [#"entry|start" :core [unit/init] "the program's entry (main) and its start"]
+    ;; effects and call arguments
+    [#"ei|ef|ew|x" :syntax "an expression of a class evaluated for its effect"]
+    [#"ecall|call|fcall|wcall" :core [core/call core/call-indirect] {:evaluation :unsequenced}]
+    [#"ai|af|aw" :syntax "a call's argument by class"]
+    ["am" :core [flat/copy] "a struct argument by value, copied"]
+    ["apack" :core [core/varargs] "the variadic arguments packed"]
+    [#"vastart|va|vplen|vaarg" :core [core/varargs]]
+    ["nop" :syntax]
+    ;; integer and pointer expressions
+    [#"i|f|w" :core [core/const] {:state :value}]
+    [#"il|is|fl|fs" :front "a frame slot read or written: a local never addressed, an SSA value after the front"]
+    ["fp" :core [flat/stack-alloc] {:memory :stack} "the frame's memory: a local whose address is taken"]
+    ["g" :core [flat/global]]
+    ["fa" :core [core/fn-ref flat/global] "a function's address"]
+    [#"ld|fld|wld" :core [flat/load] {:state :place-read} "by its type: i8 ... u64, p, f32, f64, a wide's"]
+    [#"st|fst|wst" :core [flat/store] {:state :place-write}]
+    [#"bld|wbld" :core [flat/load] {:state :place-read :memory :layout} "a bit-field read"]
+    [#"bst|wbst" :core [flat/store] {:state :place-write :memory :layout} "a bit-field written"]
+    [#"cv|f2i|i2f|r32|r16|w2i|w2f|i2w|w2w|f2w" :core [num/conv] "r32, r16: rounded to float, _Float16"]
+    [#"bin|neg|bnot" :core [num/int] {:numerics #{:wrap :assume-no-overflow} :undefined :gcc-O0}
+     "the operator and its signedness; signed overflow undefined, given gcc -O0's wrap (CRS9 (b))"]
+    [#"cmp|lnot|fcmp|ftest|wcmp|wtest" :core [num/cmp]]
+    [#"and|or" :core [scf/if] {:evaluation :order-specified} "short-circuit"]
+    [#"if|elvis|fif|wif" :core [scf/if core/select] "one operand evaluated; elvis is GNU's ?: with the middle omitted"]
+    [#"seq|sx|fseq|fsx|wseq" :core [scf/seq] {:evaluation :order-specified} "effects, or a statement, then a value"]
+    [#"copy|zero" :core [flat/copy] {:memory :flat}]
+    ["adds" :core [flat/offset] {:memory :flat} "an address plus a scaled index"]
+    ["pdiff" :core [flat/ptr-int num/int] "two addresses' difference, in elements"]
+    [#"alloca|vlarestore|vlamark|vlalloc" :core [flat/stack-alloc] {:memory :stack}
+     "alloca, and variable length arrays' frame memory, released at their scope's exit and by a jump out of it"]
+    ["labaddr" :core [core/const] {:control :unstructured}]
+    ["trap" :core [core/trap] {:control :trap}]
+    ;; floats and wides
+    [#"fbin|fneg" :core [num/float] {:numerics :ieee}]
+    [#"wbin|wsh|wneg|wnot" :core [num/int num/float] "128-bit integers, x87's extended, binary128 and decimal by the wide type"]
+    ;; statements
+    ["do" :core [scf/scope]]
+    ["when" :core [scf/if] {:control :structured}]
+    ["loop" :core [scf/loop] {:control :structured}]
+    [#"lab|jmp" :core [cf/br] {:control :unstructured} "a label's code, and a jump to it"]
+    ["igoto" :core [cf/indirect-br] {:control :unstructured}]
+    ["sw" :core [scf/switch] {:control #{:structured :unstructured}}]
+    [#"sj|sjbody" :core [dc/prompt dc/abort] {:control :nonlocal-jump}
+     "setjmp: a statement re-entered when a longjmp returns to it, and the body it guards"]
+    [#"ret|reti|retf|retw" :core [core/return]]
+    ["retm" :core [core/return flat/copy] "a struct returned by value, copied"]]}]}

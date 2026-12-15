@@ -31,10 +31,18 @@
                                            the value at KW of every Go forms literal (lit SYM KW VALUE ...), named the same way
                                            both: :within SYM only inside lists headed by SYM; :skip [SYM...] not in the
                                            top-level forms of these names (the registering functions themselves)
-    {:spec-table FILE :section S :first-word B}
-                                           the first column of the first table of section S of a markdown file: its code spans,
-                                           else its text; :first-word, of each the first word after a parenthesis ((wasm/func I
-                                           ...) is wasm/func)
+    {:case FILE :fn SYM-or-[SYM...] :on [FORM...]}
+                                           the keys of every case form inside the top-level forms SYMs name (a defn's name),
+                                           whose dispatch expression is one of FORMs (any, without :on): a consumer's dispatch,
+                                           the exact universe of what it can take (a printer's, a translator's)
+    {:switch FILE :fn SYM-or-[SYM...] :on [FORM...]}
+                                           the same over Go forms: the KEYs of each clause (case [KEY...] ...) of the switch
+                                           forms whose tag is one of FORMs
+    {:spec-table FILE :section S :column N :first-word B}
+                                           column N (1, the first, by default) of the first table of section S of a markdown
+                                           file: its code spans, else its text (a cell beyond the first with no code span takes
+                                           the first's); :first-word, of each the first word after its metadata and a
+                                           parenthesis ((wasm/func I ...) is wasm/func)
     {:spec-spans FILE :sections [S...]}    every code span of the sections
     {:lines FILE}                          a generated list, one head a line (# comments), kept current by its own check
     {:list [HEAD...] :reason \"...\"}        an explicit list, the weakest kind: the reason no source holds the heads
@@ -43,13 +51,15 @@
     HEAD         a string, or a pattern #\"...\" for a family (an entry by name wins over a pattern; two patterns may not
                  share a head)
     DISPOSITION  :core (OPS, a vector of candidates, follows), :front (the crop's front resolves it before the core), :syntax
-                 (the printer's alone) or :library (a call into a runtime library, not an operation)
+                 (no semantics of its own: the printer's layout and spelling, or a lowered representation's wrapper) or
+                 :library (a call into a runtime library, not an operation)
     AXES         {AXIS VALUE-or-#{VALUE...}}, the values of the axes the head touches
     NOTE         a string, where the choice is not obvious
 
   The rules (problems): every head has exactly one entry; no entry is stale (a name no head has, a pattern no head matches);
   no entry twice; every candidate in candidates.edn, every axis and value in axes.edn; a universe that cannot be read, or reads
-  empty, is a problem of its own. Run on stage 0: arbace_tool -p \"$root/test\" -m core.inventory check \"$root\"."
+  empty, is a problem of its own; every file a universe reads is among the :inputs of the gate step core-inventory
+  (test/gate/steps.edn), so that the step's key changes with it. Run on stage 0: arbace_tool -p \"$root/test\" -m core.inventory check \"$root\"."
   (:require [arbace.string :as str]
             [arbace.java.io :as io])
   (:import (java.io File PushbackReader)))
@@ -88,7 +98,8 @@
   "a head as the inventory names it"
   [x]
   (cond (string? x) x
-        (or (symbol? x) (keyword? x)) (name x)
+        (symbol? x) (str x)
+        (keyword? x) (name x)
         (and (seq? x) (= 'quote (first x)) (= 2 (count x))) (head-name (second x))
         :else (pr-str x)))
 
@@ -149,6 +160,43 @@
       (str (subs f (inc (.lastIndexOf ^String f "/"))) " "
            (or (top-name top) "?") ": " (pr-str a)))))
 
+(defn- case-keys
+  "the keys of a case form: a list of keys each of its elements"
+  [form]
+  (let [cl (drop 2 form)
+        cl (if (odd? (count cl)) (butlast cl) cl)]
+    (mapcat #(if (seq? %) % [%]) (take-nth 2 cl))))
+
+(defn- case-heads
+  "the keys of the case forms inside the top-level forms :fn names whose dispatch expression is one of :on (any when :on is
+  not given)"
+  [root {f :case fns :fn on :on}]
+  (let [fns (set (if (symbol? fns) [fns] fns))
+        tops (filter #(and (contains? '#{defn defn- def} (first %)) (contains? fns (top-name %))) (read-all (path root f)))
+        ok? (if on (set on) (constantly true))]
+    (when (not= (count fns) (count (set (map top-name tops))))
+      (throw (ex-info (str f " has no top-level form " (pr-str (remove (set (map top-name tops)) fns))) {})))
+    (for [t tops
+          c (walk-picks (fn [y] (when (and (= 'case (first y)) (ok? (second y))) y)) t)
+          k (case-keys c)]
+      (head-name k))))
+
+(defn- switch-heads
+  "the keys of the Go forms switch statements inside the top-level forms :fn names whose tag expression is one of :on: each
+  clause (case [KEY...] ...)'s KEYs"
+  [root {f :switch fns :fn on :on}]
+  (let [fns (set (if (symbol? fns) [fns] fns))
+        tops (filter #(contains? fns (top-name %)) (read-all (path root f)))
+        ok? (if on (set on) (constantly true))]
+    (when (not= (count fns) (count (set (map top-name tops))))
+      (throw (ex-info (str f " has no top-level form " (pr-str (remove (set (map top-name tops)) fns))) {})))
+    (for [t tops
+          sw (walk-picks (fn [y] (when (and (= 'switch (first y)) (ok? (second y))) y)) t)
+          c (drop 2 sw)
+          :when (and (seq? c) (= 'case (first c)) (vector? (second c)))
+          k (second c)]
+      (head-name k))))
+
 (defn- spec-files [root ps exclude]
   (let [fs (cond->> (mapcat #(glob root %) ps)
              exclude (remove #(re-find (re-pattern exclude) %)))]
@@ -181,13 +229,21 @@
 
 (defn- spans [s] (map second (re-seq #"`([^`]+)`" s)))
 
-(defn- first-word [s] (second (re-find #"^\(?([^\s()]+)" s)))
+(defn- first-word
+  "the first word of a form's text, after its metadata and an opening parenthesis: (wasm/func I ...) is wasm/func"
+  [s]
+  (second (re-find #"^(?:\^(?:\{[^}]*\}|\S+)\s+)*\(?([^\s()]+)" s)))
 
-(defn- table-first-column [lines word?]
+(defn- table-column
+  "the code spans of column col (1, the first) of the first table among lines, else its text; a cell of col with no code span
+  takes the first column's (\"the same symbols\")"
+  [lines col word?]
   (let [rows (->> lines (drop-while #(not (str/starts-with? % "|"))) (take-while #(str/starts-with? % "|")))]
     (for [r (drop 2 rows)
-          :let [cell (str/trim (second (str/split r #"\|")))]
-          h (or (seq (spans cell)) [cell])]
+          :let [cells (mapv str/trim (rest (str/split r #"\|")))
+                cell (get cells (dec col) "")
+                hs (or (seq (spans cell)) (when (> col 1) (seq (spans (cells 0)))) [cell])]
+          h hs]
       (if word? (first-word h) h))))
 
 (defn universe
@@ -199,7 +255,10 @@
                   (if (= t :keys) (map head-name (keys v)) (map #(head-name (take-of t %)) v)))
     (:calls spec) (picks root (spec-files root (:calls spec) (:exclude spec)) (call-pick spec) spec)
     (:fields spec) (picks root (spec-files root (:fields spec) (:exclude spec)) (lit-pick spec) spec)
-    (:spec-table spec) (table-first-column (section-lines (slurp (path root (:spec-table spec))) (:section spec)) (:first-word spec))
+    (:case spec) (case-heads root spec)
+    (:switch spec) (switch-heads root spec)
+    (:spec-table spec) (table-column (section-lines (slurp (path root (:spec-table spec))) (:section spec)) (:column spec 1)
+                                      (:first-word spec))
     (:spec-spans spec) (let [t (slurp (path root (:spec-spans spec)))]
                          (mapcat #(spans (str/join "\n" (section-lines t %))) (:sections spec)))
     (:lines spec) (->> (str/split-lines (slurp (path root (:lines spec)))) (map str/trim)
@@ -271,6 +330,45 @@
            (for [en pats :when (not (some #(re-matches (:head en) %) (remove by-name hs)))]
              (str "entry " (pr-str (:key en)) ": matches no head an entry by name leaves (stale)"))))}))
 
+;; ---- the gate step's inputs
+
+(defn universe-files
+  "the files a level's universe reads, relative to root"
+  [root lv]
+  (let [specs (let [u (:universe lv)] (if (map? u) [u] u))]
+    (distinct
+     (for [sp specs
+           f (cond (:def sp) [(:def sp)]
+                   (:calls sp) (mapcat #(glob root %) (:calls sp))
+                   (:fields sp) (mapcat #(glob root %) (:fields sp))
+                   (:case sp) [(:case sp)]
+                   (:switch sp) [(:switch sp)]
+                   (:spec-table sp) [(:spec-table sp)]
+                   (:spec-spans sp) [(:spec-spans sp)]
+                   (:lines sp) [(:lines sp)]
+                   :else [])]
+       f))))
+
+(defn- step-inputs
+  "the :inputs strings of test/gate/steps.edn's step core-inventory, or nil when the table has none"
+  [root]
+  (let [t (read-one (path root "test/gate/steps.edn"))]
+    (some #(when (= 'core-inventory (:name %)) (filter string? (:inputs %))) (:steps t))))
+
+(defn- covered? [inputs f]
+  (some #(or (= % f) (and (str/ends-with? % "/") (str/starts-with? f %))) inputs))
+
+(defn input-problems
+  "a universe's file the step core-inventory does not declare would leave its key unchanged when the file changes"
+  ([root invs] (input-problems root invs (step-inputs root)))
+  ([root invs ins]
+  (when (seq ins)
+    (for [[c inv] invs
+          lv (:levels inv)
+          f (try (universe-files root lv) (catch Exception _ []))
+          :when (not (covered? ins f))]
+      (str (name c) " " (:level lv) ": " f " is not among the inputs of the gate step core-inventory (test/gate/steps.edn)")))))
+
 ;; ---- crops
 
 (defn- inv-file [root crop] (path root (str "test/core/inventory/" (name crop) ".edn")))
@@ -318,8 +416,10 @@
         all (crops root)
         cs (if (seq names) (map keyword names) all)
         missing (for [c cs :when (not (.exists (File. ^String (inv-file root c))))] c)
-        rs (for [c cs :when (not (some #{c} missing))] [c (check-inventory root vc c (read-one (inv-file root c)))])]
+        invs (for [c cs :when (not (some #{c} missing))] [c (read-one (inv-file root c))])
+        rs (for [[c inv] invs] [c (check-inventory root vc c inv)])]
     {:problems (vec (concat (vocab-problems vc)
+                            (input-problems root invs)
                             (for [c cs :when (not (some #{c} all))] (str (name c) ": not a crop of test/crops/crops.edn"))
                             (for [c missing] (str (name c) ": no test/core/inventory/" (name c) ".edn"))
                             (for [[_ ls] rs [_ r] ls p (:problems r)] p)))
@@ -375,6 +475,14 @@
             (mutate-level inv i (fn [es] (conj (vec (remove #(= h (first %)) es)) [h :library {:state :no-such-value}]))))
        (run "stale pattern" "matches no head an entry by name leaves (stale)"
             (mutate-level inv i (fn [es] (conj (vec es) [#"arbace-control-no-such-head-[0-9]+" :library]))))
+       (let [ins (step-inputs root)
+             f (first (universe-files root (first lvs)))
+             ins' (remove #(= % f) ins)
+             ps (vec (input-problems root [[crop inv]] ins'))]
+         (cond (empty? ins) ["input dropped" true "no gate step core-inventory in test/gate/steps.edn: not applicable"]
+               (= ins ins') ["input dropped" false (str f " is declared only by a directory: no input to drop")]
+               :else (let [ok (and (seq ps) (every? #(str/includes? % (str f " is not among the inputs")) ps))]
+                       ["input dropped" ok (if ok (first ps) (str "wanted problems naming " f ", got " (pr-str ps)))])))
        (if ph
          (run "patterns overlap" (str (name (:level (get lvs j))) ": head " (pr-str ph) " matches 2 patterns")
               (mutate-level inv j (fn [es] (conj (vec es) [(re-pattern (java.util.regex.Pattern/quote ph)) :library]))))
