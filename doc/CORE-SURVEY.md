@@ -1049,6 +1049,20 @@ protection), the STG paper and Leroy's memory-model paper (unreadable PDFs), the
   - **The vocabulary** (INVENTORY.md §3-§5): the 32 proposals adopted, `mach/intrinsic` and `mach/target-op` merged, `place/ref`
     widened to the flat world; the axes' missing values added; the transcendentals a candidate of their own,
     `num/transcendental`, their result defined by a named libm.
+- **D2, before CR2 (the user, 2026-12-15, in two dialogs), every recommendation taken:**
+  - **CRS23 (a):** the flat hub first (C, then LLVM IR, C++ and Rust on its node program), then Scheme, then Clojure and Java, then
+    OCaml, Python, Go, Wasm and Haskell, the assembly crops last.
+  - **CRS17 (c):** one evaluator built from staged definitions, each core operation defined once and generating the evaluator's
+    node and the compiler's template; checked per test against each crop's machine, which stays its crop's oracle and, once the
+    core passes its records, leaves the hot path as the reference.
+  - **CRS18 (a) now, (c) as the horizon:** one emitter, core → Go forms, gc below it, replacing the crops' emitters progressively;
+    the own native back end one more template set over the same operations.
+  - **CRS14 (c) now, (b) as the aim, with CRS15:** pairwise translators written as core passes, sharing the core's goto
+    structuring, integer semantics, layout and naming; the first pairs C → Rust (c2r, the kernel-demo's K2), then C → Go as the
+    core's own test, then Java → Go made idiomatic; idiom measured per corpus (Rust's share of `unsafe` and raw pointers, Go's
+    `gofmt` and `vet`).
+  - **K2's timing** (doc/core/PLAN.md §5): the structured flat dialect is raised right after CR2 (CR4a), and c2r is written over
+    it as core passes from its first line, beside CR3; nothing of c2r is written over C forms to be ported later.
 
 ## Futamura's lessons for the core (the user's request, 2026-12-12)
 

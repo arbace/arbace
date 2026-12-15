@@ -381,3 +381,25 @@ taken; the kernel's own share of the 62 to 70 s was not measured apart.
 
 Not run: no gate (none asked). The step's proof is at the merged head, after the tag. **Next** by the plan: D2 (CRS23, CRS17,
 CRS18, CRS14 with CRS15) before CR2.
+
+## 2026-12-15: D2 ruled, and K2 moves beside CR3
+
+After the restart (18:05 UTC) and with GG5's third clean run started, the user ruled D2 in two dialogs, each question with the
+survey's options and its recommendation. Every recommendation was taken:
+
+- CRS23 (a), the flat hub first (C, then LLVM IR, C++ and Rust), then Scheme, then Clojure and Java; CRS17 (c), one evaluator from
+  staged definitions, each crop's machine its oracle; CRS18 (a) now, core → Go forms, with (c), the own back end, as the horizon;
+  CRS14 (c) now and (b) as the aim, with CRS15's pairs C → Rust, then C → Go, then Java → Go made idiomatic. Recorded in
+  doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)", and doc/core/PLAN.md §4.
+- The choice the plan's §5 left to D2: with c2r written as core passes, its passes need C in the core's structured flat dialect,
+  which the plan had in CR4, after CR3. Asked with three options: the structured dialect right after CR2 and K2 over it beside CR3
+  (recommended); K2 waits for CR4, as the plan's calendar had it (K2 about 1.5 to 2 months away); c2r over C forms now, its shared
+  passes ported in CR4 (K2 at once, a port later, and c2r not core passes from its first line). The user took the first.
+
+The plan's stages follow: CR4 splits into CR4a (C forms raised into the structured flat dialect; judged by C forms printed back from
+the core and by lowering to the node program, which ci runs with per-test verdicts equal to C's records) and CR4b (C → Go printed
+idiomatically, K3 onwards); K2 becomes a row of its own, over CR4a, beside CR3, with the kernel-demo survey's K2 proof (GCC's
+torture `execute` through c2r by its own verdicts) and the idiom counted. The order: CR2, CR4a, then CR3 and K2 side by side, CR4b,
+CR5.
+
+**Next**: CR2, the flat dialect by raising C's node program (doc/core/PLAN.md §5).

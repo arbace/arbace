@@ -182,6 +182,10 @@ a batch counts as decided until the user rules on it.
 **D1, ruled 2026-12-15** (doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)"): every recommendation of D1's row, and the
 inventory's own (INVENTORY.md §3-§5): the 32 proposals adopted with the two merges, the axes' values added, `num/transcendental`.
 
+**D2, ruled 2026-12-15** (doc/CORE-SURVEY.md, "Decided (the user, 2026-12-15)"): every recommendation of D2's row, and the choice
+§5 left to it: the structured flat dialect is raised right after CR2 (CR4a below), and K2's c2r is written over it as core passes
+from its first line, beside CR3; nothing of c2r is written over C forms to be ported later.
+
 ## 5. The stages after CR0
 
 The survey's §5, with what each needs first. Sizes are the survey's estimates (S: days; M: one to two weeks; L: more).
@@ -191,7 +195,9 @@ The survey's §5, with what each needs first. Sizes are the survey's estimates (
 | CR1 | the kernel: `doc/core/SPEC.md` (operations, regions, blocks, attributes, types, locations and ids, as Clojure data), its reader and printer. **Built 2026-12-15 on the branch** (SPEC.md §9): three samples and 21 controls; 9,573 MLIR sections as units and back byte for byte, every read-level pass among them; MLIR's 3,460 definitions and the corpus's 91,389 operations by the two families; the step `core-kernel`, its proof at the merged head | D1 | core forms print back byte for byte; MLIR's generic-form corpus read and printed as core forms byte for byte | M |
 | CR2 | the flat dialect by raising: C's node program as core forms, one operation per command | D2 (CRS23) | the node program printed back from core forms byte for byte over C's corpora and musl; ci runs the printed programs with per-test verdicts equal to `test/c/check*.edn` | M |
 | CR3 | the core's evaluator and compiler for the flat dialect, from staged definitions (`defnode` extended to a table of core operations) | D2 (CRS17, CRS18), D1 (CRS9) | per test equal to ci; the compiler's Go forms byte for byte cf2g's, then free to differ once the records hold; rule 4's bounds against ci and cf2g | M-L |
-| CR4 | the structured flat dialect (loops, branches and scopes kept from C forms); C → Go printed idiomatically through repr/go; c2r's passes as core passes (the kernel-demo's K2 and after) | D2 (CRS14, CRS15) | goi's checker accepts the Go, gc builds it, C's records hold per test; the kernel's boot transcript for c2r | L |
+| CR4a | the structured flat dialect: C forms raised into core forms, loops, branches and scopes kept (moved after CR2 by D2) | CR2, D2 | C forms printed from the core equal to the reader's over C's corpora and musl; the structured dialect lowered to the flat one and on to the node program, which ci runs with per-test verdicts equal to `test/c/check*.edn` | M |
+| K2 | the kernel-demo's c2r (C → Rust) written as core passes over CR4a from its first line, beside CR3: its types, layout, integers, pointers, unions, bit-fields, statics, symbols, calls, goto's tiers 1-2 and varargs (doc/KERNEL-DEMO-SURVEY.md §8) | CR4a, D2 (CRS14, CRS15) | the survey's K2 proof: GCC's torture `execute` through c2r on the hosted target, each test by its own verdict, every non-pass classed; determinism; the idiom counted (the share of `unsafe` and raw pointers) | M-L |
+| CR4b | C → Go printed idiomatically through repr/go from the structured dialect; K3 onwards on c2r's core passes (the kernel's boot transcript) | CR3, CR4a | goi's checker accepts the Go, gc builds it, C's records hold per test, `gofmt` and `vet` counted; the kernel's boot transcript for c2r | L |
 | CR5 | LLVM IR, C++ and Rust onto the core: `arbace.cpp.lower` emits the flat dialect instead of C forms | CR3 | llvmi's, cppi's and rsi's records per test unchanged | M |
 | CR6 | the binary encoding and keys per unit, on the flat path | D3 | text ↔ binary byte for byte over every committed forms tree (`jdk/`, `tamago/`, musl's forms); a unit's change rebuilds that unit alone, measured | M |
 | CR7 | the managed and control dialects, with Scheme: its core forms lowered into them; delimited control | D4 | si's records per test (check, R7RS, SRFI, ecraven); its AOT against `arbace.scheme.aot`'s records | L |
@@ -208,7 +214,8 @@ The survey's §5, with what each needs first. Sizes are the survey's estimates (
   definition. That shortens today's gate build without waiting for the core, and it becomes CR6's keys (CRS21).
 - **The kernel-demo's K2** (c2r). Its rulings KDS20-KDS24 are to be read against CRS14 before it starts. If c2r is written as core
   passes (CRS14 (c)), K2 either waits for CR2's flat dialect or writes its passes over C forms first and ports them in CR4. That
-  choice is part of D2.
+  choice is part of D2. **Ruled with D2 (2026-12-15)**: neither; the structured flat dialect comes right after CR2 (CR4a), and K2
+  is written over it as core passes beside CR3.
 - **The own native-ISA back end**, the long-term goal (the user, 2026-12-11), is CR12. With staged definitions it is a third template
   set over the same operations, not a third implementation (the survey's "Futamura's lessons").
 
@@ -217,7 +224,8 @@ The survey's §5, with what each needs first. Sizes are the survey's estimates (
 - **The week of 2026-12-15**: CR0.1-CR0.3 in the main session, beside the clean run; CR0.4's first batch as the allowance allows.
 - **After the tag**: CR0.4 and CR0.5; M1-M4 in the nights; D1 brought to the user.
 - **Then, in order**: CR1 (one to two weeks); D2; CR2 (one to two weeks); CR3 (two to four weeks); CR4 with K2; CR5. CR0-CR5 is two
-  to three months by these estimates. The definition-hash survey runs beside them from the tag.
+  to three months by these estimates. **Since D2 (2026-12-15)**: CR1 (built); D2 (ruled); CR2; CR4a (one to two weeks); CR3 and K2
+  side by side; CR4b; CR5. The definition-hash survey runs beside them from the tag.
 
 ## 7. The risks the plan watches
 
