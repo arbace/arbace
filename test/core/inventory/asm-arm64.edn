@@ -1,0 +1,185 @@
+;; CR0.4: asm-arm64's inventory (doc/core/PLAN.md section 2; the format is test/core/inventory.ae's docstring).
+;;
+;; The instruction table is generated from llvm-project 23.1.5's AArch64 TableGen as one record per encoding (7484 records: ADDXrr,
+;; ADDXri, ABS_ZPmZ_B, LD1Onev8b ...), not per mnemonic, and the records are the heads: the table's :asm holds the mnemonic but the
+;; check reads a table by a key, a field or an index, never by a prefix of a string. The records are classified by regular expressions
+;; over their names, which LLVM builds as MNEMONIC + operand-class suffix: a w or x register (Wr, Xri), a NEON arrangement (v8i8,
+;; v2f64), an SVE form (_ZPmZ_B, _ZZZ_S), an SME or SME2 tile or group form (MOPA, _VG4_M4Z). The families are those of a64i
+;; (go/arbace/a64i): the integer core, FP, NEON, and the extensions beyond a64i (SVE, SME, PAC, MTE, MOPS, LSE) by their names.
+;; Four levels:
+;;   :instructions      the 7484 records of asm/arm64/table.edn's :insns, 3 SVE and SME groups large by size. Patterns are disjoint (a family
+;;                      that shares records with an earlier one is written as its complement with a negative lookahead; read the
+;;                      broad ones as "the family, except what the patterns above it take"). The order of the entries is the order of
+;;                      precedence: atomics, memory tagging, system, branches, scalar integer, loads and stores, scalar FP, crypto,
+;;                      SME, NEON by arrangement, SVE by suffix.
+;;   :a64i-operations   a64i's own operation set (the Arm ARM's instruction classes after aliases, 125 heads): a decoded form with its
+;;                      fields, what the emulator executes. a64i implements the base ISA, FP, NEON, the crypto, LSE, FlagM and
+;;                      CRC32 extensions and the A64 system registers a program reads; SVE, SME, MTE, PAC, MOPS and GCS are not
+;;                      implemented (SIGILL, test/asm/divergences-a64i.edn), which is most of the 7484 records.
+;;   :directives        the assembler's directives (arbace/asm/obj.ae's and arm64's own), 62 heads
+;;   :items             the file's items beyond instructions (the reader's forms)
+;; Not levels: the operand grammar (registers, shifts and extends, memory operands with writeback, relocation specifiers :lo12:,
+;; :got:, the GNU, Apple and Plan 9 spellings) is the printer's, kept by the forms (doc/asm/SPEC.md sections 10, 11).
+;;
+;; Memory model: arm64's is weak and other-multi-copy-atomic: ordinary accesses are reordered unless a dependency or an acquire,
+;; release, exclusive or barrier orders them (LDAR, STLR, LDAXR/STLXR, the LSE atomics with their A and L ordering letters, DMB,
+;; DSB, ISB). axes.edn's :concurrency has no value for it, so the axis is left off and the notes say it.
+;; Flags: the S forms of arithmetic and logic set NZCV (mach/flags), CCMP, CSEL, FCMP and the conditional branches read them; the
+;; compare-and-branch forms (CBZ, TBZ, FEAT_CMPBR's CB) and the SVE and CSSC instructions are flagless, as RISC-V's are throughout.
+
+{:crop :asm-arm64
+ :levels
+ [{:level :instructions
+   :doc "the instruction table's records: asm/arm64/table.edn's :insns keys, one per encoding (LLVM's names)"
+   :universe {:edn "asm/arm64/table.edn" :path [:insns] :take :keys}
+   :entries
+   [[#"LD(?:ADD|CLR|EOR|SET|SMAX|SMIN|UMAX|UMIN)[A-Z]*|LDT(?:ADD|CLR|SET)[A-Z]*|LD(?:BF|F)(?:ADD|MAX|MIN)[A-Z]*|ST(?:BF|F)?(?:ADD|CLR|EOR|SET|SMAX|SMIN|UMAX|UMIN|MAX|MIN)[A-Z]*" :core [conc/atomic] {:state :place-rmw :memory :flat} "LSE (FEAT_LSE, LSE128, LSUI, LSFE): a single-copy-atomic read-modify-write in one instruction (add, clear, exclusive-or, set, signed and unsigned max and min; floating point forms); the A, L, AL letters are the acquire and release ordering; the ST forms discard the old value"]
+    [#"SWP[A-Z]*" :core [conc/atomic place/swap] {:state :place-rmw :memory :flat} "swap (and the 128-bit SWPP, unprivileged SWPT): the A, L letters the acquire and release ordering"]
+    [#"CAS[A-Z]*" :core [conc/atomic place/cas] {:state :place-rmw :memory :flat} "compare and swap, with the pair form CASP: the hardware compare-and-swap on arm64 (the exclusives below are the older LL/SC)"]
+    [#"RCW[A-Z]*" :core [conc/atomic] {:state :place-rmw :memory :flat} "FEAT_THE read-check-write: an atomic update of a 128-bit translation entry, the software variants"]
+    [#"(?:LD|ST)(?:A|L|AT|LT|T)?X[PR][A-Za-z]*" :core [conc/atomic] {:state :place-rmw :memory :flat} "load-exclusive and store-exclusive: the LL/SC pair; a store-exclusive writes a status register (0 = stored) and fails when the exclusive monitor was lost; the A, L letters are acquire and release"]
+    [#"LDAR[A-Z]*|STLR[A-Za-z]*|LDAPR[A-Za-z]*|LDLAR[A-Z]*|STLLR[A-Z]*|LDAPUR[A-Za-z]*|STLUR[A-Za-z]*|LDAPi|LDAPPi|LDAP1|LDIAPP[A-Za-z]*|STILP[A-Za-z]*|STLP[A-Za-z]*|STL1" :core [conc/atomic] {:state :place-rmw :memory :flat} "a load-acquire, store-release, or their RCpc and LORegion forms (LDAPR: release-consistency processor-consistent): ordered single accesses, the C11 acquire and release made instructions"]
+    [#"LD64B|ST64B|ST64BV0?" :core [conc/atomic flat/load flat/store] {:memory :flat :state :place-rmw} "FEAT_LS64: a 64-byte single-copy-atomic load or store to a device, ST64BV returning a status"]
+    [#"CPY[A-Z]+" :core [flat/copy] {:memory :flat} "FEAT_MOPS: memory copy as a prologue, main and epilogue triple (P, M, E), forward-only (F) variants, with unprivileged and non-temporal letters; the instruction is restartable"]
+    [#"SETG?O?[EMP]T?N?" :core [flat/copy] {:memory :flat} "FEAT_MOPS: memory set as a prologue, main and epilogue triple, with tag-setting (SETG) variants"]
+    [#"(?:PAC|AUT|XPAC)[A-Za-z0-9]*" :core [num/crypto] "pointer authentication: a keyed MAC over a pointer written into its unused upper bits (PAC*), verified and stripped (AUT*), or stripped (XPAC*): the hardware CFI of return addresses; the A, B keys and the SP or zero modifier are in the name"]
+    [#"LDGM?" :core [flat/load mach/special] {:memory :flat :state :place-read} "MTE: loads the allocation tag of a granule"]
+    [#"ST(?:Z2|Z|2)?G(?:M|P)?[A-Za-z]*" :core [flat/store mach/special] {:memory :flat :state :place-write} "MTE: stores allocation tags (and zeroes the memory for the Z forms), STGP storing a pair with the tag"]
+    [#"IRG|GMI|ADDG|SUBG|SUBPS?" :core [num/int] {:numerics :wrap} "MTE: tag arithmetic on pointers: a random tag, an excluded-tag mask, an address offset keeping the tag"]
+    [#"GCS[A-Z0-9]*|CHKFEAT" :core [mach/special flat/store flat/load] {:memory :stack} "guarded control stack: a separate hardware-protected stack of return addresses, push, pop, switch and store; CHKFEAT reports which features are enabled"]
+    ["SVC" :core [mach/syscall] {:state :io} "the supervisor call: Linux's system call by x8 and the number, arguments in x0-x5"]
+    [#"HVC|SMC" :core [mach/special mach/syscall] {:state :io} "a call to the hypervisor or the secure monitor"]
+    [#"BRK|UDF|HLT|DCPS[123]" :core [core/trap] {:control :trap} "a breakpoint, an always-undefined instruction or a halt into the debugger: the compilers' abort and trap"]
+    [#"DMB|DSB[a-zA-Z]*|ISB|SB|SSBB|PSSBB" :core [conc/fence] "barriers: DMB orders memory accesses by a shareability domain and a kind of access (load, store, full), DSB also completes them, ISB flushes the pipeline (instruction fetch); the arm64 model is weak, other-multi-copy-atomic"]
+    ["CLREX" :core [mach/special] {:state :place-write} "clears the local exclusive monitor: abandons a pending load-exclusive"]
+    [#"NOP|HINTE?|YIELD|WFE|WFI|WFET|WFIT|SEV|SEVL" :core [core/hint] "a hint: NOP, YIELD, WFE, WFI (wait for event, interrupt), SEV: the wait forms stall the core until a wake-up, the others do nothing a program sees"]
+    [#"MRS|MSR|MRRS|MSRR|MSRpstate[A-Za-z0-9]*|SYS[LP]?[a-z]*" :core [mach/special] {:state :place-rmw} "reads and writes system registers (NZCV, FPCR, FPSR, TPIDR_EL0, CNTVCT_EL0 at user level) and the SYS operations (cache and TLB maintenance: dc, ic, tlbi)"]
+    [#"T(?:ENTER|EXIT|CHANGE[BF])[A-Za-z]*" :core [mach/special] "FEAT_SME2p2 and later: transaction and streaming state transitions"]
+    [#"ERET[A-Z]*|DRPS" :core [core/return mach/special] "the privileged return from an exception level (to the saved pc and state)"]
+    [#"AXFLAG|XAFLAG|CFINV|RMIF|SETF8|SETF16" :core [mach/flags] "FEAT_FlagM, FlagM2: converts or inverts the condition flags, rotates a register's bits into them, sets them from a byte or half word"]
+    [#"Bcc|BCcc" :core [cf/cond-br mach/flags] {:control :unstructured} "a conditional branch on the condition flags NZCV (the BC form a hinted one, FEAT_HBC)"]
+    ["B" :core [cf/br] {:control :unstructured} "an unconditional pc-relative branch"]
+    ["BL" :core [core/call] {:dispatch :direct} "a branch with link: the return address into x30"]
+    [#"BR|BRAAZ?|BRABZ?" :core [cf/indirect-br] {:control :unstructured :dispatch :indirect} "a branch to a register (the AA, AB forms authenticate the target pointer first)"]
+    [#"BLR|BLRAAZ?|BLRABZ?" :core [core/call-indirect] {:dispatch :indirect} "a call through a register (authenticated for AA, AB)"]
+    [#"RET[A-Za-z]*" :core [core/return] {:control :unstructured} "a return through x30 (authenticated for AA, AB; the SPPC forms use the pc stored by the exception)"]
+    [#"CB(?:Z|NZ)[WX]|TBN?Z[WX]|CB[BH]?(?:EQ|NE|GT|GE|HI|HS|LO|LT)[WX]r[ri]" :core [cf/cond-br num/cmp] {:control :unstructured} "a compare-and-branch without flags: against zero (CBZ, CBNZ), a bit (TBZ, TBNZ), or in FEAT_CMPBR a register or immediate (with byte and half forms); the flagless branches of arm64, like RISC-V's"]
+    [#"(?:ADD|SUB|AND|BIC|ADC|SBC)S[WX][A-Za-z0-9]*" :core [num/int mach/flags] {:numerics :overflow-flag} "the S forms of add, subtract, and, bit-clear, with carry: the result and the NZCV flags (carry, overflow) as values: CMP, CMN and TST are these with the zero register as the destination"]
+    [#"CCM[NP][WX][ir]" :core [num/cmp mach/flags] {:numerics :overflow-flag :state :value} "conditional compare: when the condition on the flags holds, compare, else load NZCV from an immediate: a chain of conditions without a branch"]
+    [#"CS(?:EL|INC|INV|NEG)[WX]r" :core [core/select mach/flags] {:state :value} "conditional select, increment, invert, negate by a condition on the flags: CSET, CINC, CNEG, CMOV are these"]
+    [#"(?:ADD|SUB|AND|ORR|EOR|ORN|EON|BIC|ADC|SBC)[WX][A-Za-z0-9]*|(?:ADD|SUB)PT[A-Za-z_]*" :core [num/int] {:numerics :wrap} "integer arithmetic and logic on w and x registers, with an immediate, a shifted, or an extended register operand (rs, rx): no flags, wrapping; writing a w register zero-extends into x"]
+    [#"(?:ASR|LSL|LSR|ROR)V[WX]r" :core [num/int] {:numerics :wrap} "a shift or rotate by a register (the count taken modulo the width)"]
+    [#"(?:SBFM|UBFM|BFM)[WX]ri|EXTR[WX]rri" :core [num/bits] "bitfield move and extract: the encoding behind the shifts by immediate, sign and zero extensions, and BFI, UBFX"]
+    [#"(?:MADD|MSUB|SMADDL|SMSUBL|UMADDL|UMSUBL|SMULH|UMULH)[A-Za-z0-9]*|MADDPT|MSUBPT" :core [num/int] {:numerics :wrap} "multiply-add and -subtract, long multiplies, the high half of the product"]
+    [#"(?:UDIV|SDIV)[WX]r" :core [num/int] {:numerics :wrap :undefined :defined-or-trap} "division: a divisor of zero gives zero and no trap, the overflowing quotient wraps: defined for all operands, unlike x86's trap"]
+    [#"(?:CLZ|CLS|CTZ|CNT|ABS|RBIT|REV|REV16|REV32|REV64)[WX]r" :core [num/bits] {:numerics :wrap} "count leading zeros or sign bits (CSSC: trailing zeros, population count), reverse bits and bytes, absolute value"]
+    [#"(?:SMAX|SMIN|UMAX|UMIN)[WX]r[ri]" :core [num/int] {:numerics :wrap} "CSSC: signed and unsigned min and max in one instruction"]
+    [#"MOV[ZNK][WX]i" :core [core/const] {:state :value} "a 16-bit immediate at a shift (zero, not, keep the other bits): constants built by two to four of them"]
+    [#"(?!(?:(?:ADD|SUB|AND|ORR|EOR|ORN|EON|BIC|ADC|SBC)[WX][A-Za-z0-9]*|(?:ADD|SUB)PT[A-Za-z_]*)$)(?:ADRP?|ADDPT_shift)" :core [flat/offset] {:memory :flat :state :value} "a pc-relative address (page-relative for ADRP): the reference to a symbol, with a relocation"]
+    [#"CRC32C?[BHWX]rr" :core [num/crypto] "CRC32 and CRC32C of a byte, half word, word or double word accumulating into a register"]
+    [#"LD(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*" :core [flat/load] {:state :place-read :memory :flat} "loads of a byte, half word, word, double word or vector register: with an unsigned, a register, a pre- or post-indexed, a literal (pc-relative) or an unscaled offset, pairs (LDP), non-temporal (LDNP), unprivileged (LDTR), sign-extending (S in the name); a misaligned access is allowed for normal memory"]
+    [#"ST(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*" :core [flat/store] {:state :place-write :memory :flat} "stores, in the forms of the loads"]
+    [#"G?LD(?:FF|NF|NT)?[1-4][A-Za-z0-9_]*" :core [flat/load num/vector] {:state :place-read :memory :flat :numerics :vector} "vector loads: NEON structures (LD1-LD4, whole registers, one lane, replicate) and SVE (contiguous, first-fault FF, non-fault NF, non-temporal NT, gathers G with scalar, vector or scaled offsets), the 2Z and 4Z forms loading into a group of vectors; predicated by a mask in SVE"]
+    [#"(?!(?:ST(?:Z2|Z|2)?G(?:M|P)?[A-Za-z]*)$)(?:S?ST(?:NT)?[1-4][A-Za-z0-9_]*)" :core [flat/store num/vector] {:state :place-write :memory :flat :numerics :vector} "vector stores in the forms of the vector loads; SVE scatters (SST)"]
+    [#"RPRFM|PRF[A-Za-z0-9_]*" :core [core/hint] "a prefetch: no architectural effect"]
+    [#"FCMPE?[HSD]r[ir]|FCCMPE?[HSD]rr" :core [num/cmp mach/flags num/fp-env] {:numerics :ieee :state :value} "floating point compare into NZCV (the E forms signal on quiet NaNs) and the conditional compare; unordered sets C and V"]
+    [#"FCSEL[HSD]rrr" :core [core/select mach/flags] {:state :value} "floating point select by the flags"]
+    [#"F(?:ADD|SUB|MUL|DIV|NMUL)[HSD]rr" :core [num/float num/fp-env] {:numerics :ieee} "scalar floating point arithmetic in half, single and double; rounding by FPCR, exceptions accumulated in FPSR; division by zero gives infinity"]
+    [#"F(?:ABS|NEG|SQRT|MAX|MIN|MAXNM|MINNM|MADD|MSUB|NMADD|NMSUB)[HSD]r+|FRINT(?:[AIMNPXZ]|32X|32Z|64X|64Z)[HSD]r" :core [num/math num/fp-env] {:numerics :ieee} "scalar absolute value, negate, square root, fused multiply-add (one rounding), min and max (FMAXNM the number of two), rounding to integral in a given mode; FP16 forms and FRINT32 and FRINT64 (the integer-range roundings)"]
+    [#"F(?:CVT[A-Z0-9]*(?:r|ri|d|h|s)|JCVTZS)|[SU]CVTF(?!v)[A-Za-z0-9]*" :core [num/conv num/fp-env] {:numerics :ieee} "floating point conversions: between precisions, to and from integers in a rounding mode (A away, M minus, N nearest even, P plus, Z zero), fixed point (ri), saturating on out of range: unlike x86 there is no integer indefinite; FJCVTZS is JavaScript's"]
+    [#"FMOV[A-Za-z]*" :core [mach/reg num/conv] {:numerics :ieee} "a move between floating point registers, to and from an x or w register (a raw bit pattern, reinterpret) or of an immediate"]
+    [#"F(?:ABD|ACGE|ACGT|CMEQ|CMGE|CMGT|MULX|RECPS|RSQRTS)(?:16|32|64)" :core [num/float num/cmp] {:numerics :ieee} "scalar forms of the vector floating point compares, absolute difference and Newton steps, on the SIMD registers"]
+    [#"AES[A-Za-z0-9_]*|SHA(?:1|256|512)[A-Za-z0-9_]*|SM3[A-Za-z0-9_]*|SM4E[A-Za-z0-9_]*" :core [num/crypto num/vector] {:numerics :vector} "the AES, SHA-1, SHA-2, SHA-512, SM3 and SM4 round steps, NEON and SVE2"]
+    [#"BCAX|EOR3|RAX1|XAR" :core [num/bits num/vector] {:numerics :vector} "SHA-3's bit algebra: bit-clear-and-xor, three-way xor, rotate-and-xor"]
+    [#"(?!(?:LD(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*|ST(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*)$)(?:[A-Za-z0-9]*(?:MOP4?[AS]|MOPA|MOPS|TMOPA)[A-Za-z0-9_]*|[A-Z0-9]+_M[A-Z0-9]*[Z][A-Za-z0-9_]*|[A-Za-z0-9]+_(?:2|4)ZMX[A-Za-z0-9_]*|[A-Z0-9]*MXI[A-Za-z0-9_]*|ADD[HV]A[A-Za-z0-9_]*|MOVA[Z]?_[A-Za-z0-9_]*|ZERO_[A-Za-z0-9_]*|[A-Z0-9]+_ZA[A-Za-z0-9_]*|[A-Z0-9]+_VG[24][A-Za-z0-9_]*|LUTI[246][A-Za-z0-9_]*|SMSTART|SMSTOP|[A-Z0-9]+_MZZ[A-Za-z0-9_]*|[A-Z0-9]+_MPPZZ[A-Za-z0-9_]*)" :core [num/vector] {:numerics :vector} "SME and SME2: outer products accumulating into the ZA tile array (MOPA, MOPS, the 4-way forms), tile moves and slices, loads and stores of tile rows, multi-vector (VG2, VG4) operations, lookup-table expansion (LUTI), the start and stop of streaming mode"]
+    [#"(?!(?:[A-Za-z0-9]*(?:MOP4?[AS]|MOPA|MOPS|TMOPA)[A-Za-z0-9_]*|[A-Z0-9]+_M[A-Z0-9]*[Z][A-Za-z0-9_]*|[A-Za-z0-9]+_(?:2|4)ZMX[A-Za-z0-9_]*|[A-Z0-9]*MXI[A-Za-z0-9_]*|ADD[HV]A[A-Za-z0-9_]*|MOVA[Z]?_[A-Za-z0-9_]*|ZERO_[A-Za-z0-9_]*|[A-Z0-9]+_ZA[A-Za-z0-9_]*|[A-Z0-9]+_VG[24][A-Za-z0-9_]*|LUTI[246][A-Za-z0-9_]*|SMSTART|SMSTOP|[A-Z0-9]+_MZZ[A-Za-z0-9_]*|[A-Z0-9]+_MPPZZ[A-Za-z0-9_]*)$)(?:F[A-Za-z0-9]*v\d+(?:i|f|bf)\d+[A-Za-z0-9_]*|BF[A-Za-z0-9]*v\d+bf\d+[A-Za-z0-9_]*|F[A-Za-z0-9]*(?:lane|Idx)[A-Za-z0-9_]*|BF(?:CVT|MLAL|MMLA|[12]CVT)[A-Za-z0-9_]*|F[12]CVTL2?|[SU]CVTFv[A-Za-z0-9_]*)" :core [num/vector num/float num/fp-env] {:numerics :vector} "NEON floating point on 64 or 128-bit vectors of half, single, double and bfloat16 lanes (the arrangement in the name: v4f32, v2f64...), by element, scalar (v1f64) or across lanes"]
+    [#"(?!(?:(?:ADD|SUB|AND|ORR|EOR|ORN|EON|BIC|ADC|SBC)[WX][A-Za-z0-9]*|(?:ADD|SUB)PT[A-Za-z_]*|ADRP?|ADDPT_shift|[A-Za-z0-9]*(?:MOP4?[AS]|MOPA|MOPS|TMOPA)[A-Za-z0-9_]*|[A-Z0-9]+_M[A-Z0-9]*[Z][A-Za-z0-9_]*|[A-Za-z0-9]+_(?:2|4)ZMX[A-Za-z0-9_]*|[A-Z0-9]*MXI[A-Za-z0-9_]*|ADD[HV]A[A-Za-z0-9_]*|MOVA[Z]?_[A-Za-z0-9_]*|ZERO_[A-Za-z0-9_]*|[A-Z0-9]+_ZA[A-Za-z0-9_]*|[A-Z0-9]+_VG[24][A-Za-z0-9_]*|LUTI[246][A-Za-z0-9_]*|SMSTART|SMSTOP|[A-Z0-9]+_MZZ[A-Za-z0-9_]*|[A-Z0-9]+_MPPZZ[A-Za-z0-9_]*)$)(?:(?:ADDP|ADDV|SADDLV|UADDLV|SMAXV|SMINV|UMAXV|UMINV)[A-Za-z0-9_]*)" :core [num/vector num/int] {:numerics :vector} "NEON reductions across the lanes of a vector"]
+    [#"(?!(?:G?LD(?:FF|NF|NT)?[1-4][A-Za-z0-9_]*|S?ST(?:NT)?[1-4][A-Za-z0-9_]*|F(?:CVT[A-Z0-9]*(?:r|ri|d|h|s)|JCVTZS)|[SU]CVTF(?!v)[A-Za-z0-9]*|F[A-Za-z0-9]*v\d+(?:i|f|bf)\d+[A-Za-z0-9_]*|BF[A-Za-z0-9]*v\d+bf\d+[A-Za-z0-9_]*|F[A-Za-z0-9]*(?:lane|Idx)[A-Za-z0-9_]*|BF(?:CVT|MLAL|MMLA|[12]CVT)[A-Za-z0-9_]*|F[12]CVTL2?|[SU]CVTFv[A-Za-z0-9_]*|(?:ADDP|ADDV|SADDLV|UADDLV|SMAXV|SMINV|UMAXV|UMINV)[A-Za-z0-9_]*)$)(?:[A-Z0-9]+v\d+i\d+[A-Za-z0-9_]*|[A-Z0-9]+v\d+(?:i|f|bf)\d+[A-Za-z0-9_]*|[A-Z0-9]+i(?:8|16|32|64)(?:gpr|lane)[A-Za-z0-9_]*|[A-Z0-9]+v(?:8|16)i(?:8|16)[A-Za-z0-9_]*|DUPi(?:8|16|32|64)|(?:S|U|US)MMLA|MOVID|[A-Z]+[bhsd]|[A-Z]+i(?:16|32)|[A-Z0-9]+vi(?:8|16|32|64)(?:gpr|lane)|(?:UMOV|SMOV)v[A-Za-z0-9_]*|ADDHN[A-Za-z0-9_]*|[A-Z0-9]+[a-z]*v\d+[a-z]+\d*[A-Za-z0-9_]*)" :core [num/vector num/int] {:numerics :vector} "NEON integer lanes on 64 or 128-bit vectors (the arrangement in the name: v8i8, v4i16, v2i32, v16i8...): arithmetic, saturating arithmetic (the SQ and UQ stems), halving and rounding, shifts, multiplies, compares, permutes (zip, unzip, transpose, ext, tbl), moves between lanes and general registers; no flags (saturation sets the sticky QC bit in FPSR)"]
+    [#"(?!(?:[A-Za-z0-9]*(?:MOP4?[AS]|MOPA|MOPS|TMOPA)[A-Za-z0-9_]*|[A-Z0-9]+_M[A-Z0-9]*[Z][A-Za-z0-9_]*|[A-Za-z0-9]+_(?:2|4)ZMX[A-Za-z0-9_]*|[A-Z0-9]*MXI[A-Za-z0-9_]*|ADD[HV]A[A-Za-z0-9_]*|MOVA[Z]?_[A-Za-z0-9_]*|ZERO_[A-Za-z0-9_]*|[A-Z0-9]+_ZA[A-Za-z0-9_]*|[A-Z0-9]+_VG[24][A-Za-z0-9_]*|LUTI[246][A-Za-z0-9_]*|SMSTART|SMSTOP|[A-Z0-9]+_MZZ[A-Za-z0-9_]*|[A-Z0-9]+_MPPZZ[A-Za-z0-9_]*|F[A-Za-z0-9]*v\d+(?:i|f|bf)\d+[A-Za-z0-9_]*|BF[A-Za-z0-9]*v\d+bf\d+[A-Za-z0-9_]*|F[A-Za-z0-9]*(?:lane|Idx)[A-Za-z0-9_]*|BF(?:CVT|MLAL|MMLA|[12]CVT)[A-Za-z0-9_]*|F[12]CVTL2?|[SU]CVTFv[A-Za-z0-9_]*)$)(?:F[A-Z0-9]+_[A-Za-z0-9_]+|BF[A-Z0-9]+_[A-Za-z0-9_]+)" :core [num/vector num/float num/fp-env] {:numerics :vector} "SVE floating point on scalable vectors under a predicate (the Z registers, 128 to 2048 bits): arithmetic, fused multiply-add, compares, conversions, reductions (FADDA is strictly ordered), estimates"]
+    [#"(?!(?:(?:CLZ|CLS|CTZ|CNT|ABS|RBIT|REV|REV16|REV32|REV64)[WX]r|(?:ADDP|ADDV|SADDLV|UADDLV|SMAXV|SMINV|UMAXV|UMINV)[A-Za-z0-9_]*)$)(?:(?:INC|DEC|CNT)[BDHWP][A-Za-z0-9_]*|(?:SQ|UQ)(?:INC|DEC)[BDHWP][A-Za-z0-9_]*|ADDVL[A-Za-z0-9_]*|ADDPL[A-Za-z0-9_]*|ADDSVL|ADDSPL|RDVL[A-Za-z0-9_]*|RDSVL[A-Za-z0-9_]*)" :core [num/vector num/int] {:numerics :vector} "SVE: counting and adding multiples of the vector length (the one run-time value the scalable code depends on)"]
+    [#"(?!(?:BRK|UDF|HLT|DCPS[123]|LD(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*|ST(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*|RPRFM|PRF[A-Za-z0-9_]*|[A-Za-z0-9]*(?:MOP4?[AS]|MOPA|MOPS|TMOPA)[A-Za-z0-9_]*|[A-Z0-9]+_M[A-Z0-9]*[Z][A-Za-z0-9_]*|[A-Za-z0-9]+_(?:2|4)ZMX[A-Za-z0-9_]*|[A-Z0-9]*MXI[A-Za-z0-9_]*|ADD[HV]A[A-Za-z0-9_]*|MOVA[Z]?_[A-Za-z0-9_]*|ZERO_[A-Za-z0-9_]*|[A-Z0-9]+_ZA[A-Za-z0-9_]*|[A-Z0-9]+_VG[24][A-Za-z0-9_]*|LUTI[246][A-Za-z0-9_]*|SMSTART|SMSTOP|[A-Z0-9]+_MZZ[A-Za-z0-9_]*|[A-Z0-9]+_MPPZZ[A-Za-z0-9_]*|(?:INC|DEC|CNT)[BDHWP][A-Za-z0-9_]*|(?:SQ|UQ)(?:INC|DEC)[BDHWP][A-Za-z0-9_]*|ADDVL[A-Za-z0-9_]*|ADDPL[A-Za-z0-9_]*|ADDSVL|ADDSPL|RDVL[A-Za-z0-9_]*|RDSVL[A-Za-z0-9_]*)$)(?:WHILE[A-Z]+_[A-Za-z0-9_]+|CMP[A-Z]+_[A-Za-z0-9_]+|(?:PTEST|PTRUE[S]?|PFALSE|PFIRST|PNEXT|BRK[A-Z]*|CTERM[A-Z]+|PSEL|PMOV|RDFFR[S]?|WRFFR|SETFFR|CNTP|INCP|DECP|SQINCP|SQDECP|UQINCP|UQDECP|LASTP|NOT[S]?|NAND[S]?|NOR[S]?|ORN[S]?|ORR[S]?|AND[S]?|EOR[S]?|BIC[S]?|SEL)(?:_[A-Za-z0-9_]*)?|[A-Z]+_P[A-Za-z0-9]*)" :core [num/vector num/cmp mach/flags] {:numerics :vector} "SVE predicates: loop-control predicates (WHILE), compares into a predicate, and predicate logic, which set NZCV on the first-active, none-active and last-active tests: the vector length agnostic loop"]
+    [#"(?!(?:(?:ADD|SUB|AND|ORR|EOR|ORN|EON|BIC|ADC|SBC)[WX][A-Za-z0-9]*|(?:ADD|SUB)PT[A-Za-z_]*|ADRP?|ADDPT_shift|LD(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*|ST(?:R|UR|P|NP|TR|TP|TNP)[A-Za-z0-9_]*|G?LD(?:FF|NF|NT)?[1-4][A-Za-z0-9_]*|S?ST(?:NT)?[1-4][A-Za-z0-9_]*|RPRFM|PRF[A-Za-z0-9_]*|AES[A-Za-z0-9_]*|SHA(?:1|256|512)[A-Za-z0-9_]*|SM3[A-Za-z0-9_]*|SM4E[A-Za-z0-9_]*|[A-Za-z0-9]*(?:MOP4?[AS]|MOPA|MOPS|TMOPA)[A-Za-z0-9_]*|[A-Z0-9]+_M[A-Z0-9]*[Z][A-Za-z0-9_]*|[A-Za-z0-9]+_(?:2|4)ZMX[A-Za-z0-9_]*|[A-Z0-9]*MXI[A-Za-z0-9_]*|ADD[HV]A[A-Za-z0-9_]*|MOVA[Z]?_[A-Za-z0-9_]*|ZERO_[A-Za-z0-9_]*|[A-Z0-9]+_ZA[A-Za-z0-9_]*|[A-Z0-9]+_VG[24][A-Za-z0-9_]*|LUTI[246][A-Za-z0-9_]*|SMSTART|SMSTOP|[A-Z0-9]+_MZZ[A-Za-z0-9_]*|[A-Z0-9]+_MPPZZ[A-Za-z0-9_]*|F[A-Za-z0-9]*v\d+(?:i|f|bf)\d+[A-Za-z0-9_]*|BF[A-Za-z0-9]*v\d+bf\d+[A-Za-z0-9_]*|F[A-Za-z0-9]*(?:lane|Idx)[A-Za-z0-9_]*|BF(?:CVT|MLAL|MMLA|[12]CVT)[A-Za-z0-9_]*|F[12]CVTL2?|[SU]CVTFv[A-Za-z0-9_]*|(?:ADDP|ADDV|SADDLV|UADDLV|SMAXV|SMINV|UMAXV|UMINV)[A-Za-z0-9_]*|[A-Z0-9]+v\d+i\d+[A-Za-z0-9_]*|[A-Z0-9]+v\d+(?:i|f|bf)\d+[A-Za-z0-9_]*|[A-Z0-9]+i(?:8|16|32|64)(?:gpr|lane)[A-Za-z0-9_]*|[A-Z0-9]+v(?:8|16)i(?:8|16)[A-Za-z0-9_]*|DUPi(?:8|16|32|64)|(?:S|U|US)MMLA|MOVID|[A-Z]+[bhsd]|[A-Z]+i(?:16|32)|[A-Z0-9]+vi(?:8|16|32|64)(?:gpr|lane)|(?:UMOV|SMOV)v[A-Za-z0-9_]*|ADDHN[A-Za-z0-9_]*|[A-Z0-9]+[a-z]*v\d+[a-z]+\d*[A-Za-z0-9_]*|F[A-Z0-9]+_[A-Za-z0-9_]+|BF[A-Z0-9]+_[A-Za-z0-9_]+|(?:INC|DEC|CNT)[BDHWP][A-Za-z0-9_]*|(?:SQ|UQ)(?:INC|DEC)[BDHWP][A-Za-z0-9_]*|ADDVL[A-Za-z0-9_]*|ADDPL[A-Za-z0-9_]*|ADDSVL|ADDSPL|RDVL[A-Za-z0-9_]*|RDSVL[A-Za-z0-9_]*|WHILE[A-Z]+_[A-Za-z0-9_]+|CMP[A-Z]+_[A-Za-z0-9_]+|(?:PTEST|PTRUE[S]?|PFALSE|PFIRST|PNEXT|BRK[A-Z]*|CTERM[A-Z]+|PSEL|PMOV|RDFFR[S]?|WRFFR|SETFFR|CNTP|INCP|DECP|SQINCP|SQDECP|UQINCP|UQDECP|LASTP|NOT[S]?|NAND[S]?|NOR[S]?|ORN[S]?|ORR[S]?|AND[S]?|EOR[S]?|BIC[S]?|SEL)(?:_[A-Za-z0-9_]*)?|[A-Z]+_P[A-Za-z0-9]*)$)(?:[A-Za-z0-9]+_[A-Za-z0-9_]+)" :core [num/vector num/int] {:numerics :vector} "SVE and SVE2 integer arithmetic, logic, shifts, multiplies, permutes, reductions, scatter and gather index operations, and lookups on scalable vectors, under a predicate; the element size in the last letter"]]}
+
+  ;; a64i is the one emulator with an operation set of its own (85 integer-core classes, 12 FP, 28 SIMD: 125 heads with the 3 boundary markers and OpInvalid; OpSYS, which the executor takes for DC and IC past opSIMDEnd, is a const outside a block and is not in the universe). The 18 SIMD classes are by shape (OpV3, OpV2...) and each holds the table's hundreds of NEON mnemonics.
+  {:level :a64i-operations
+   :doc "a64i's own operation set: the Arm ARM's instruction classes after the aliases (go/arbace/a64i/inst.ae, fp.ae, simd.ae), what its decoder and its lowering from forms give and its executor runs; every field the class needs (Sys, Size, S, N) is a field of the decoded form, not another operation"
+   :universe [{:consts "go/arbace/a64i/inst.ae" :mentions opCount} {:consts "go/arbace/a64i/fp.ae" :mentions opCount} {:consts "go/arbace/a64i/simd.ae" :mentions opFPEnd}]
+   :entries
+   [["OpInvalid" :syntax "the zero value: no instruction (an unmodelled encoding)"]
+    [#"opCount|opFPEnd|opSIMDEnd" :syntax "a boundary of the operation numbering (the integer core, the floating point, the SIMD operations), not an operation"]
+    [#"OpADDI|OpSUBI|OpADDR|OpSUBR|OpADDX|OpSUBX|OpADC|OpSBC" :core [num/int mach/flags] {:numerics :overflow-flag} "add and subtract with an immediate, a shifted or an extended register, with carry: the S bit (flags) a field of the decoded form, so NZCV is one of the results"]
+    [#"OpANDI|OpORRI|OpEORI|OpAND|OpORR|OpEOR" :core [num/int mach/flags] {:numerics :wrap} "logic with a decoded bitmask immediate or a shifted register; N inverts the operand (BIC, ORN, EON), S sets NZCV (ANDS, BICS)"]
+    [#"OpMOVZ|OpMOVN|OpMOVK" :core [core/const] {:state :value} "a 16-bit immediate at a shift: the constant builders"]
+    [#"OpSBFM|OpBFM|OpUBFM|OpEXTR" :core [num/bits] "bitfield move and extract: the shifts by immediate and extensions are these"]
+    [#"OpADR|OpADRP" :core [flat/offset] {:memory :flat :state :value} "a pc-relative address"]
+    ["OpB" :core [cf/br] {:control :unstructured}]
+    ["OpBL" :core [core/call] {:dispatch :direct}]
+    ["OpBCOND" :core [cf/cond-br mach/flags] {:control :unstructured} "a branch on the NZCV flags by a condition"]
+    [#"OpCBZ|OpCBNZ|OpTBZ|OpTBNZ" :core [cf/cond-br num/cmp] {:control :unstructured} "a branch on a register being zero or a bit being set: no flags"]
+    ["OpBR" :core [cf/indirect-br] {:control :unstructured :dispatch :indirect}]
+    ["OpBLR" :core [core/call-indirect] {:dispatch :indirect}]
+    ["OpRET" :core [core/return]]
+    [#"OpCSEL|OpCSINC|OpCSINV|OpCSNEG" :core [core/select mach/flags] {:state :value} "a select by a condition on the flags"]
+    ["OpCCMP" :core [num/cmp mach/flags] {:numerics :overflow-flag :state :value} "conditional compare (N set for CCMN)"]
+    [#"OpRBIT|OpREV16|OpREV32|OpREV|OpCLZ|OpCLS" :core [num/bits]]
+    [#"OpUDIV|OpSDIV|OpLSLV|OpLSRV|OpASRV|OpRORV|OpMADD|OpMSUB|OpSMADDL|OpSMSUBL|OpUMADDL|OpUMSUBL|OpSMULH|OpUMULH" :core [num/int] {:numerics :wrap} "division by zero gives zero without a trap; shifts by a register modulo the width"]
+    [#"OpLDR|OpLDRLIT|OpLDP" :core [flat/load] {:state :place-read :memory :flat} "loads of every width, extension and addressing mode (offset, register, pre, post, literal), pairs"]
+    [#"OpSTR|OpSTP" :core [flat/store] {:state :place-write :memory :flat}]
+    ["OpPRFM" :core [core/hint]]
+    [#"OpLDXR|OpSTXR" :core [conc/atomic] {:state :place-rmw :memory :flat} "load and store exclusive: the LL/SC pair, with the acquire and release letters as fields"]
+    [#"OpLDAR|OpSTLR|OpLDAPUR|OpSTLUR" :core [conc/atomic] {:state :place-rmw :memory :flat} "load-acquire and store-release"]
+    [#"OpLDOP|OpSWP" :core [conc/atomic] {:state :place-rmw :memory :flat} "the LSE read-modify-writes (LDOP: Sys the operation, add, clear, eor, set, max, min) and swap"]
+    [#"OpCAS|OpCASP" :core [conc/atomic place/cas] {:state :place-rmw :memory :flat}]
+    ["OpSVC" :core [mach/syscall] {:state :io} "the system call, Linux's numbers by name"]
+    ["OpHINT" :core [core/hint]]
+    ["OpBARRIER" :core [conc/fence] "dmb, dsb, isb"]
+    ["OpCLREX" :core [mach/special]]
+    [#"OpMRS|OpMSR" :core [mach/special] {:state :place-rmw} "the system registers a64i models (NZCV, FPCR, FPSR, TPIDR_EL0, CNTVCT_EL0)"]
+    [#"OpBRK|OpUDF" :core [core/trap] {:control :trap}]
+    ["OpCRC32" :core [num/crypto]]
+    ["OpFLAGM" :core [mach/flags] "FEAT_FlagM: axflag, xaflag, cfinv, rmif, setf8, setf16"]
+    [#"OpFMOV|OpFMOVI|OpFMOVG" :core [mach/reg num/conv] {:numerics :ieee} "FP moves: register, immediate, to and from a general register"]
+    [#"OpFP1|OpFP2|OpFP3" :core [num/float num/math num/fp-env] {:numerics :ieee} "one, two and three-source floating point: abs, neg, sqrt, round; mul, div, add, sub, max, min; fused multiply-add (Sys the operation)"]
+    [#"OpFCMP|OpFCCMP" :core [num/cmp mach/flags num/fp-env] {:numerics :ieee :state :value}]
+    ["OpFCSEL" :core [core/select mach/flags] {:state :value}]
+    [#"OpFCVT|OpCVTF|OpFCVTI" :core [num/conv num/fp-env] {:numerics :ieee} "precision, integer to float, float to integer by a rounding mode"]
+    [#"OpV3|OpV2|OpVACR|OpVIMM|OpVINT|OpVEST|OpVX|OpV3D|OpVSAT" :core [num/vector num/int] {:numerics :vector} "the integer lanes of NEON by shape: three-same, two-register, across lanes, modified immediate, saturating, estimates, dot-product and complex extensions, three-different"]
+    [#"OpVDUP|OpVDUPG|OpVMOVG|OpVINSG|OpVINSE|OpVPERM|OpVEXT|OpVTBL|OpVSHI" :core [num/vector] {:numerics :vector} "lane moves, inserts, extracts, permutes (zip, unzip, transpose), table lookup, shifts by immediate"]
+    [#"OpVLDM|OpVLDS|OpVLDR" :core [flat/load flat/store num/vector] {:memory :flat :numerics :vector} "NEON structure loads and stores: multiple (ld1-ld4), single lane, replicate"]
+    [#"OpVF3|OpVF2|OpVEL|OpVFCVT|OpVFIX" :core [num/vector num/float num/fp-env] {:numerics :vector} "NEON floating point: three-same, two-register, by element, conversions, fixed point"]
+    ["OpVC" :core [num/crypto num/vector] {:numerics :vector} "the cryptographic extension: AES, SHA-1, SHA-256, SHA-512, SHA-3, PMULL 1q"]]}
+
+  {:level :directives
+   :doc "the assembler's directives: the heads of the generic directive dispatch (arbace/asm/obj.ae) and the architecture's own (arbace/asm/arm64/obj.ae), what the object writer takes of the forms (asm/NAME ARGS...) the reader makes"
+   :universe [{:case "arbace/asm/obj.ae" :fn directive! :on [(if (= own :unhandled) h "\u0000handled")]} {:case "arbace/asm/arm64/obj.ae" :fn directive :on [h]}]
+   :entries
+   [["\u0000handled" :syntax "the head the directive dispatch gives a directive an architecture or a format took by itself"]
+    [#"byte|short|value|2byte|word|hword|long|int|4byte|quad|8byte|xword|dword|single|float|double" :core [core/const] {:state :value :memory :layout :strings :bytes} "bytes of data laid into the current section; the width in the name (.byte 1, .short, .word, .long, .quad 8); a symbol's address inside is a relocation"]
+    [#"ascii|asciz|string" :core [str/const] {:state :value :strings :bytes} ".ascii, .asciz and .string: bytes, the last two with a NUL"]
+    [#"zero|skip|space|fill" :core [core/const] {:state :value :memory :layout} "zero bytes or a fill pattern of a stated size: .zero, .skip, .space, .fill"]
+    [#"text|data|bss|section|pushsection|popsection|previous|subsection" :core [unit/section] {:linking :symbols} "a named section made or entered (a stack of them for .pushsection), flags and type attributes"]
+    [#"globl|global|weak|local|hidden|protected|internal|type|size|comm|lcomm|variant_pcs" :core [unit/symbol] {:linking :symbols} "a symbol's binding, visibility, type or size; .comm and .lcomm declare a common or local-common object"]
+    [#"set|equ|=" :core [core/const] {:state :value :linking :symbols} "a symbol given an expression's value at assembly time (.set, .equ, =): a constant of the unit, resolved by the assembler"]
+    ["reloc" :core [unit/reloc] {:linking :symbols} "a relocation written by hand: a type, an offset and a symbol"]
+    [#"align|balign|p2align|balignw|balignl|p2alignw|p2alignl|org|even|prefalign|ltorg|pool" :syntax "layout only: an alignment, an origin or padding with no-ops decides where the next bytes go, not what they mean"]
+    [#"file|ident|addrsig|addrsig_sym|loc|cfi_sections|aeabi_subsection|aeabi_attribute" :syntax "information for tools, no run-time semantics: file name, ident string, line table, unwind and address-significance tables, build attributes"]
+    [#"arch|arch_extension|cpu" :syntax "a mode of the assembler: the syntax read (Intel or AT&T), the code size (16, 32, 64 bits), the target extensions enabled, the compressed-instruction option; it changes how later text is encoded, never a value"]
+    ["inst" :core [core/const] {:state :value :memory :layout} "an instruction given as its encoding: bytes laid into code (.insn, .inst); the decoder reads them back as the instruction they are"]
+    ["tlsdesccall" :core [unit/reloc] {:linking :symbols} "marks the next call as a TLS descriptor call: a relocation on it"]]}
+
+  {:level :items
+   :doc "the items of a file beyond instructions: labels, assignments, macros and preprocessor lines, as the reader makes them (doc/asm/SPEC.md section 4)"
+   :universe [{:list ["asm/unit" "asm/label" "asm/=" "asm/==" "asm/invoke" "asm/cpp-line" "asm/cpp-invoke" "asm/unread" "asm/reg-alias" "asm/layer" "asm/directive"] :reason "gnu.ae's item-text dispatches by cond on the head, with no table; the heads are those of its branches and of the reader (doc/asm/SPEC.md section 4)"} {:def "arbace/repr/asm/gnu.ae" :name blocks :take :keys}]
+   :entries
+   [["asm/unit" :syntax "the header form: the architecture and the syntax of the text; no semantics"]
+    ["asm/label" :core [unit/symbol flat/global] {:linking :symbols :memory :flat} "a symbol defined at the current place of the current section: a name for an address"]
+    ["asm/=" :core [core/const] {:state :value :linking :symbols} "a symbol given the value of an expression (one assignment, redefinable)"]
+    ["asm/==" :core [core/const] {:state :value :linking :symbols} "a symbol given the value of an expression once (the .equiv form)"]
+    ["asm/invoke" :front "a macro invocation by name: expanded by the assembler before encoding"]
+    ["asm/cpp-line" :front "a line of the C preprocessor (#include, #define, #if) kept as text: resolved before assembly"]
+    ["asm/cpp-invoke" :front "a use of a preprocessor macro as a statement: expanded before assembly"]
+    ["asm/unread" :syntax "text the reader keeps unparsed, so that the printer gives it back byte for byte"]
+    ["asm/reg-alias" :front "a register given another name (.req): a name resolution"]
+    ["asm/layer" :syntax "the layer of the mode :full: the bytes of the text the forms print to, for the round trip"]
+    ["asm/directive" :front "the reader's generic form of a directive it does not name: its NAME is looked up in the directives"]
+    [#"macro|rept|rep|irp|irpc|irpw" :front "a block directive whose body is text, expanded (repeated, or bound to a name) by the assembler before encoding"]]}]}
