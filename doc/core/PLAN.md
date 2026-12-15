@@ -35,8 +35,11 @@ asked again. What it leaves is a fact for CR1: mliri already evaluates MLIR's st
 
 ## 2. Now: CR0, the semantic inventory
 
-**What.** Each crop's form heads and its lowered representation's operations, classified by the survey's ten axes (§2.1-§2.10) and
-mapped to candidate core operations, as data the Clojure reader reads, checked complete against the crop's own sources.
+**What.** Each crop's form heads, its lowered representation's operations and the primitives its machine provides, classified by
+the survey's ten axes (§2.1-§2.10) and an eleventh, value or place (the 2026-12-13 section), and mapped to candidate core
+operations, as data the Clojure reader reads, checked complete against the crop's own sources. The primitives belong to the
+inventory because a crop's semantics often sit there and not in its forms: Scheme's core forms are nine kinds, and call/cc,
+dynamic-wind and the condition system are primitives of si (`go/arbace/scm/prim_control.ae`).
 
 **Why first.**
 
@@ -70,10 +73,15 @@ It also holds the head's values on the axes it touches, and a note where the cho
 **The universe.** Each level names where its heads come from, so completeness is checked against the crop's own source, not against
 what the inventory happens to list. In order of preference:
 
-1. a table in the tree, read with the Clojure reader. Examples: `mlir/ods.edn`, `arbace/repr/wasm/ops.ae`, `arbace/repr/jvm/ops.ae`,
-   `go/arbace/py/ops.ae`, `go/arbace/wai/optab.ae`, `go/arbace/goi/ops.ae`, Clojure compiler's special forms;
+1. a table in the tree, read with the Clojure reader: a `def`'s value (`arbace/repr/wasm/ops.ae`'s `rows`, `arbace/repr/jvm/ops.ae`'s
+   `table`), or the first argument of every registration call in a file (si's `Def` and `DefCtl` in `go/arbace/scm/prim*.ae`);
+   others to place in the pilot: `mlir/ods.edn`, `go/arbace/py/ops.ae`, `go/arbace/wai/optab.ae`, `go/arbace/goi/ops.ae`, Clojure
+   compiler's `specials`;
 2. else the code spans of a named SPEC section (doc/go/SPEC.md §13.5, for one);
-3. else an explicit list in the file, with the reason no source exists. This is the weakest kind, and the report counts it.
+3. else a list generated from the code that consumes the level and kept current by a check, as `bin/generated-check` keeps
+   `CompilerNodes.ae`: for a lowered representation built by code rather than declared in a table (C's node program has ten
+   top-level commands, but its `code` holds expression kinds of its own: `fneg`, `fnref`, `ecall`, `seq`, ...);
+4. else an explicit list in the file, with the reason no source exists. This is the weakest kind, and the report counts it.
 
 ### 2.2 The check
 
@@ -92,7 +100,7 @@ rest of the branch after the tag.
 
 | step | what | who | size |
 |---|---|---|---|
-| CR0.1 | `axes.edn` and `candidates.edn`. The sources: §2's "the core needs" paragraphs, the sections on the memory worlds and on values and places, and MLIR's standard dialects (`func`, `cf`, `scf`, `arith`, `memref`, `llvm`) for the flat side | the main session | half a day |
+| CR0.1 | `axes.edn` (eleven axes, 83 values) and `candidates.edn` (133 candidates in 17 dialects; done 2026-12-15). The sources: §2's "the core needs" paragraphs, the sections on the memory worlds and on values and places, and MLIR's standard dialects (`func`, `cf`, `scf`, `arith`, `memref`, `llvm`) for the flat side | the main session | half a day |
 | CR0.2 | the format, the check, its negative controls, the gate step | the main session | half a day |
 | CR0.3 | the pilot, on three crops that span the space. Scheme: 10 core forms and 6 escapes, managed, multi-shot control. C: about 115 heads and the node program's commands, flat, two levels. WebAssembly: 493 instructions from a table, both kinds of memory. The vocabulary is revised from what they show | the main session | one day |
 | CR0.4 | the other fifteen crops, each crop's forms and lowered representations together, in worktrees, three or four agents at a time (below) | agents; the Mac if it is free | two to four days elapsed |

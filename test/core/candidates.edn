@@ -1,0 +1,201 @@
+;; The core's semantic inventory (doc/core/PLAN.md, CR0.1): the candidate core operations an inventory entry's :core may name.
+;; Read with the Clojure reader by test/core/inventory.ae.
+;;
+;; Candidates, not the kernel: what the kernel holds is CR1's, after the user's decisions D1 (doc/core/PLAN.md §4). They are drawn
+;; from doc/CORE-SURVEY.md's "The core needs" paragraphs (§2.1-§2.10), its sections on the memory worlds (2026-12-12) and on values
+;; and places (2026-12-13), and MLIR's standard dialects for the flat side (CRS2 (b): the kernel borrows MLIR's shape, so an MLIR
+;; operation is named where one corresponds; it is a correspondence, not a promise to use MLIR's name or semantics).
+;;
+;; The granularity is the inventory's, not a compiler's: one candidate per kind of semantics, with what varies inside the kind
+;; (an integer operation's operator and overflow behaviour, a message's name) left to attributes. A head that needs a kind this
+;; file lacks gets a new candidate here, with the reason, not a near miss.
+;;
+;; :dialects  DIALECT -> {:doc :mlir}: the dialect's subject and its nearest MLIR dialects (nil: none upstream)
+;; :ops       OP -> {:doc :axes {AXIS VALUE} :mlir}: the candidate; :axes the values (test/core/axes.edn) it serves
+
+{:dialects
+ {core  {:doc "the kernel's own: functions, calls, constants, values" :mlir "builtin, func"}
+  type  {:doc "representation types (CRS8 (b)): what the evaluator and compiler check" :mlir "builtin types, llvm types"}
+  unit  {:doc "units, linking and binding times (§2.6, CRS21)" :mlir "builtin.module, llvm linkage"}
+  scf   {:doc "structured control, kept in regions for the printers (CR4)" :mlir "scf"}
+  cf    {:doc "unstructured control between blocks" :mlir "cf"}
+  dc    {:doc "delimited control and its cheap special cases (§2.2, CRS7)" :mlir nil}
+  num   {:doc "numerics with the overflow behaviour in the operation (§2.7, CRS9)" :mlir "arith, math, complex, vector"}
+  flat  {:doc "the flat world: a byte-addressed space with layout (§2.3, CRS3)" :mlir "memref, llvm"}
+  obj   {:doc "the managed world: objects Go's collector owns (§2.3, CRS3)" :mlir nil}
+  place {:doc "mutable places in the managed world (values immutable, places explicit)" :mlir nil}
+  disp  {:doc "dispatch beyond direct and indirect calls (§2.5)" :mlir nil}
+  lazy  {:doc "call by need (§2.1, CRS12)" :mlir nil}
+  str   {:doc "strings in several representations (§2.8, CRS10)" :mlir nil}
+  conc  {:doc "threads, atomics, locks and channels (§2.9, CRS11)" :mlir "llvm atomics"}
+  bound {:doc "the boundary between the worlds and between crops (CRS4-CRS6)" :mlir nil}
+  mach  {:doc "machine state, for the assembly crops and inline assembly" :mlir nil}
+  sys   {:doc "effects outside the program's memory" :mlir nil}}
+
+ :ops
+ {;; core
+  core/func {:doc "a function: a signature in representation types and a body region" :mlir "func.func"}
+  core/call {:doc "a call of a known function" :axes {:dispatch :direct} :mlir "func.call"}
+  core/call-indirect {:doc "a call through a function value" :axes {:dispatch :indirect} :mlir "func.call_indirect"}
+  core/tail-call {:doc "a call that replaces the caller's frame" :axes {:control :tail-calls} :mlir "llvm.call musttail"}
+  core/return {:doc "a function's result" :mlir "func.return"}
+  core/fn-ref {:doc "a function as a value, capturing nothing" :axes {:state :value} :mlir "func.constant"}
+  core/const {:doc "a constant: a scalar or an aggregate" :axes {:state :value} :mlir "arith.constant"}
+  core/tuple {:doc "an aggregate value made, or one element taken from it: multiple values, a struct by value" :axes {:state :value} :mlir "llvm.insertvalue, llvm.extractvalue"}
+  core/select {:doc "a choice between two values without a branch" :axes {:state :value} :mlir "arith.select"}
+  core/varargs {:doc "a variable number of arguments: C's va_list, a rest parameter, *args" :mlir "llvm.va_start"}
+  core/undef {:doc "a value the source leaves unspecified (LLVM's undef and poison, C's indeterminate values), given one defined value (CRS9 (b))" :axes {:undefined :gcc-O0} :mlir "llvm.mlir.undef, llvm.mlir.poison"}
+  core/freeze {:doc "an unspecified value fixed once" :axes {:undefined :gcc-O0} :mlir "llvm.freeze"}
+  core/hint {:doc "an assumption or a hint with no meaning to the evaluator (assume, expect, prefetch); the checked mode may check it" :mlir "llvm.intr.assume"}
+  core/trap {:doc "a point the program must not reach, or an explicit trap" :axes {:control :trap} :mlir "llvm.intr.trap, llvm.unreachable"}
+  core/eval {:doc "code made at run time, given to a crop's front and run: eval, exec, a definition at the REPL" :axes {:linking :run-time-code}}
+
+  ;; type
+  type/int {:doc "an integer of a width; signedness an attribute of the operations, not the type" :mlir "builtin integer"}
+  type/float {:doc "an IEEE binary floating point type, or x87's extended" :mlir "builtin float"}
+  type/ptr {:doc "a flat address, with its provenance as an attribute for the checked mode" :axes {:memory :flat} :mlir "llvm.ptr"}
+  type/ref {:doc "a reference to a managed object" :axes {:memory :managed}}
+  type/struct {:doc "a layout: fields at offsets, alignment, packing, bit-fields, unions" :axes {:memory :layout} :mlir "llvm.struct"}
+  type/array {:doc "a fixed number of elements of a type" :mlir "llvm.array, memref"}
+  type/fn {:doc "a function's signature in representation types" :mlir "builtin function"}
+  type/vector {:doc "SIMD lanes of a scalar type" :axes {:numerics :vector} :mlir "builtin vector"}
+  type/handle {:doc "an index into a boundary's table of managed objects (CRS6 (a))"}
+  type/opaque {:doc "a named type whose layout is not known here: an incomplete struct, an extern type" :mlir "llvm.struct opaque"}
+  type/any {:doc "any value, its type a run-time tag" :axes {:typing :dynamic}}
+
+  ;; unit
+  unit/module {:doc "a unit: definitions with imports and exports by name, and a content key (CRS21)" :mlir "builtin.module"}
+  unit/import {:doc "a name taken from another unit"}
+  unit/export {:doc "a name given to other units"}
+  unit/init {:doc "code run when a unit is linked or loaded: static initializers, Go's init, a module's body, a functor's application, a class's initialization" :axes {:linking :executed-imports}}
+  unit/var {:doc "a named place of a unit, bound late: Clojure's var, a global the REPL redefines" :axes {:linking :late-bound}}
+  unit/symbol {:doc "a symbol's linkage: visibility, weak, an alias" :axes {:linking :symbols} :mlir "llvm.linkage"}
+  unit/section {:doc "where an object goes in an object file: a section, an alignment, a retention" :axes {:linking :symbols} :mlir "llvm.section"}
+  unit/macro {:doc "a function the front runs at expansion time: defmacro, define-syntax, a procedural macro" :axes {:linking :phases}}
+
+  ;; scf
+  scf/if {:doc "a branch with its regions" :axes {:control :structured} :mlir "scf.if"}
+  scf/loop {:doc "a loop: while, for, do; its condition and step as regions" :axes {:control :structured} :mlir "scf.while, scf.for"}
+  scf/break {:doc "leave an enclosing loop or labelled block" :axes {:control :structured}}
+  scf/continue {:doc "the next iteration of an enclosing loop" :axes {:control :structured}}
+  scf/switch {:doc "a multiway branch on a value; fall-through an attribute" :axes {:control :structured} :mlir "scf.index_switch"}
+  scf/block {:doc "a labelled region with an exit: Wasm's block, a labelled statement" :axes {:control :structured} :mlir "scf.execute_region"}
+  scf/scope {:doc "a lexical scope of bindings, kept for the printers" :axes {:control :structured}}
+  scf/seq {:doc "evaluation in a stated order: the order a crop fixes, or the one its lowering chose" :axes {:evaluation :order-specified}}
+
+  ;; cf
+  cf/br {:doc "a branch to a block, with arguments" :axes {:control :unstructured} :mlir "cf.br"}
+  cf/cond-br {:doc "a conditional branch" :axes {:control :unstructured} :mlir "cf.cond_br"}
+  cf/switch {:doc "a branch by a value's cases" :axes {:control :unstructured} :mlir "cf.switch"}
+  cf/indirect-br {:doc "a branch to a computed address: C's goto *p, LLVM's indirectbr" :axes {:control :unstructured} :mlir "llvm.indirectbr"}
+
+  ;; dc
+  dc/prompt {:doc "a delimiter with its handlers; every other dc operation is relative to one" :axes {:control :one-shot}}
+  dc/capture {:doc "the continuation up to a prompt, as a value; :shots :one or :multi" :axes {:control :multi-shot}}
+  dc/resume {:doc "resume a captured continuation" :axes {:control :one-shot}}
+  dc/abort {:doc "leave to a prompt with a value, discarding the frames between: longjmp, a non-local exit" :axes {:control :nonlocal-jump}}
+  dc/try {:doc "an exception handler over a region; how it matches (class, tag, any) an attribute" :axes {:control :exceptions}}
+  dc/throw {:doc "raise an exception" :axes {:control :exceptions}}
+  dc/finally {:doc "code run on every exit of a region: finally, defer, dynamic-wind, a destructor at a scope's end" :axes {:control :defer}}
+  dc/suspend {:doc "suspend to the nearest generator or coroutine prompt: yield, await" :axes {:control :generators}}
+  dc/perform {:doc "perform an effect, handled by the nearest prompt that handles it: OCaml's perform" :axes {:control :one-shot}}
+  dc/unwind-check {:doc "flat unwinding without host unwinding: a call that may unwind, and the check of the pending flag after it (invoke, landingpad)" :axes {:control :flat-unwinding} :mlir "llvm.invoke, llvm.landingpad"}
+
+  ;; num
+  num/int {:doc "integer arithmetic and bitwise operations; the operator and the overflow behaviour (wrap, trap, assume none, flag, promote) attributes" :axes {:numerics :wrap} :mlir "arith.addi ... arith.xori"}
+  num/cmp {:doc "a comparison of integers, floats or addresses" :mlir "arith.cmpi, arith.cmpf"}
+  num/float {:doc "floating point arithmetic; strictness and rounding attributes" :axes {:numerics :ieee} :mlir "arith.addf ... arith.remf"}
+  num/conv {:doc "a conversion: extend, truncate, integer and float, reinterpret, saturate" :mlir "arith.extsi ... arith.bitcast"}
+  num/bits {:doc "bit counting and permutation: leading and trailing zeros, population count, rotation, byte swap" :mlir "math.ctlz, math.ctpop, llvm.intr.bswap"}
+  num/math {:doc "the functions IEEE defines exactly: sqrt, fma, min and max, rounding to integral" :axes {:numerics :ieee} :mlir "math.sqrt, math.fma"}
+  num/fp-env {:doc "the floating point environment: the rounding mode, the exception flags" :axes {:numerics :ieee-strict}}
+  num/big {:doc "integers of arbitrary precision, managed" :axes {:numerics :arbitrary-precision}}
+  num/ratio {:doc "exact rationals, managed" :axes {:numerics :rational}}
+  num/complex {:doc "complex numbers" :axes {:numerics :complex} :mlir "complex"}
+  num/vector {:doc "SIMD: lane-wise operations, shuffles, a lane's extraction and insertion" :axes {:numerics :vector} :mlir "vector"}
+
+  ;; flat
+  flat/stack-alloc {:doc "a frame's own memory: alloca, a local whose address is taken" :axes {:memory :stack} :mlir "memref.alloca, llvm.alloca"}
+  flat/load {:doc "read memory at an address; alignment and volatility attributes" :axes {:state :place-read} :mlir "llvm.load, memref.load"}
+  flat/store {:doc "write memory at an address" :axes {:state :place-write} :mlir "llvm.store, memref.store"}
+  flat/offset {:doc "an address computed from another by a layout: getelementptr, a member's or an element's address" :axes {:memory :flat} :mlir "llvm.getelementptr"}
+  flat/ptr-int {:doc "an address as an integer" :axes {:memory :flat} :mlir "llvm.ptrtoint"}
+  flat/int-ptr {:doc "an integer as an address" :axes {:memory :flat} :mlir "llvm.inttoptr"}
+  flat/global {:doc "the address of a global object or a function" :axes {:memory :flat} :mlir "llvm.mlir.addressof"}
+  flat/copy {:doc "bytes copied, moved or filled in bulk: memcpy, memmove, memset" :axes {:memory :flat} :mlir "llvm.intr.memcpy, memref.copy"}
+  flat/grow {:doc "the address space grown: Wasm's memory.grow" :axes {:memory :flat}}
+
+  ;; obj
+  obj/new {:doc "a managed object allocated with its fields: an instance, a record, a constructor's block" :axes {:memory :managed}}
+  obj/get {:doc "a field of an object read" :axes {:state :place-read}}
+  obj/set {:doc "a field of an object written" :axes {:state :place-write}}
+  obj/array-new {:doc "a managed array allocated" :axes {:memory :managed}}
+  obj/array-get {:doc "an element of a managed array read" :axes {:state :place-read}}
+  obj/array-set {:doc "an element of a managed array written" :axes {:state :place-write}}
+  obj/array-len {:doc "a managed array's length" :axes {:state :value}}
+  obj/is {:doc "a type test: instanceof, a constructor's tag, a dynamic type check" :axes {:typing :dynamic}}
+  obj/cast {:doc "a checked cast, failing as the crop fails" :axes {:typing :nominal-erased}}
+  obj/eq {:doc "identity: Java's ==, eq?, is" :axes {:state :value}}
+  obj/identity-hash {:doc "a hash of an object's identity" :axes {:state :value}}
+  obj/box {:doc "a primitive value made an object, or taken back out of one" :axes {:memory :managed}}
+  obj/closure {:doc "a function value with what it captures" :axes {:memory :managed}}
+  obj/class {:doc "a run-time type made: a class, a record type, a prototype, with its method table" :axes {:memory :managed}}
+  obj/send {:doc "a message to any value, answered by its own representation (Truffle's interop, CRS4 (b)): read, write, invoke or test a member by name, ask whether it is callable or indexable" :axes {:dispatch :by-name}}
+  obj/tag {:doc "a value's run-time type, as a value: typeof, type(), class" :axes {:typing :dynamic}}
+  obj/weak {:doc "a weak reference" :axes {:memory :finalization}}
+  obj/finalize {:doc "code registered to run when an object is reclaimed" :axes {:memory :finalization}}
+
+  ;; place
+  place/cell {:doc "a mutable cell made: an atom, a box for an assigned captured variable, a module's mutable global" :axes {:state :place-write}}
+  place/get {:doc "a cell read" :axes {:state :place-read}}
+  place/set {:doc "a cell written" :axes {:state :place-write}}
+  place/cas {:doc "compare and set" :axes {:state :place-rmw}}
+  place/swap {:doc "a function applied to a cell's value, atomically: swap!" :axes {:state :place-rmw}}
+  place/tx {:doc "a transaction over cells: Clojure's refs, Haskell's STM" :axes {:concurrency :stm}}
+
+  ;; disp
+  disp/table {:doc "a function taken from a record of functions: a vtable, an itable, a type class dictionary" :axes {:dispatch :virtual}}
+  disp/by-type {:doc "a function chosen by a value's run-time type: a protocol, an interface method, a trait object" :axes {:dispatch :interface}}
+  disp/multi {:doc "a function chosen by a dispatch function's value: multimethods" :axes {:dispatch :protocol}}
+  disp/link {:doc "a call site linked on its first execution, and relinked when a guard fails: an inline cache, invokedynamic" :axes {:dispatch :by-name}}
+
+  ;; lazy
+  lazy/thunk {:doc "a suspended computation" :axes {:evaluation :call-by-need}}
+  lazy/force {:doc "a thunk evaluated once and updated with its value; a loop detected" :axes {:evaluation :call-by-need}}
+
+  ;; str
+  str/const {:doc "a string literal in a representation: UTF-16, UTF-8, code points, bytes" :axes {:state :value}}
+  str/index {:doc "a unit of a string by its index, in the representation's units" :axes {:state :value}}
+  str/length {:doc "a string's length in the representation's units" :axes {:state :value}}
+  str/transcode {:doc "a string converted between representations, explicitly, at a boundary (CRS10 (b))" :axes {:state :value}}
+
+  ;; conc
+  conc/spawn {:doc "a thread started (a goroutine)" :axes {:control :threads}}
+  conc/atomic {:doc "an atomic load, store or read-modify-write with its ordering" :axes {:concurrency :c11} :mlir "llvm.load atomic, llvm.atomicrmw, llvm.cmpxchg"}
+  conc/fence {:doc "a memory fence with its ordering" :axes {:concurrency :c11} :mlir "llvm.fence"}
+  conc/lock {:doc "a crop's own lock over its threads: the GIL, OCaml's domain lock" :axes {:concurrency :global-lock}}
+  conc/chan {:doc "a channel made, sent to, received from or closed" :axes {:concurrency :go-mm}}
+  conc/select {:doc "a choice among channel operations ready" :axes {:concurrency :go-mm}}
+  conc/wait {:doc "wait on an address or a condition, and wake: a futex, park and unpark" :axes {:concurrency :c11}}
+  conc/yield {:doc "yield to the language's own scheduler" :axes {:control :green-threads}}
+
+  ;; bound
+  bound/handle {:doc "a handle made for a managed object in a boundary's table, or the object taken back, or the handle released" :axes {:memory :pointer-into-managed}}
+  bound/pin {:doc "a managed byte array pinned into flat memory, without copying" :axes {:memory :pointer-into-managed}}
+  bound/copy {:doc "bytes copied between the worlds" :axes {:memory :flat}}
+  bound/view {:doc "a managed view of a flat region: memref's descriptor" :axes {:memory :flat} :mlir "memref"}
+  bound/lift {:doc "a flat value read as an interface type (the component model's canon lift)" :axes {:memory :flat}}
+  bound/lower {:doc "an interface type written as flat values (canon lower)" :axes {:memory :flat}}
+  bound/foreign-call {:doc "a call into the other world, its arguments marshalled by the signatures (CRS5 (b))" :axes {:dispatch :direct}}
+
+  ;; mach
+  mach/reg {:doc "a machine register read or written" :axes {:typing :untyped}}
+  mach/flags {:doc "condition flags computed by an instruction, as values" :axes {:numerics :overflow-flag}}
+  mach/undefined {:doc "a result the ISA leaves undefined, modelled" :axes {:undefined :modelled-bits}}
+  mach/special {:doc "a special or privileged register, CPU identification, a timestamp" :axes {:typing :untyped}}
+  mach/syscall {:doc "the system call instruction" :axes {:state :io}}
+  mach/fetch {:doc "machine code fetched from memory, decoded and executed" :axes {:memory :flat}}
+  mach/inline-asm {:doc "machine instructions inside a function of another crop: C's asm" :axes {:typing :untyped}}
+
+  ;; sys
+  sys/call {:doc "an effect outside the program's memory through the runtime's kernel interface: a system call, the clock" :axes {:state :io}}}}
