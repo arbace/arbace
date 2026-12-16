@@ -2,7 +2,7 @@
    unfaulted it passes every judge of §15.5 (twice the same, the round trip, the layout lines, rust-front's route, its run
    ci's); each fault arbace.kernel.c2r's C2R_FAULT plants breaks one line of it, refused by the judge it names: a plain + the
    overflow checks catch (wrap), a pointer moved by bytes (ptr), p++ as ++p (post), a struct copied by reference (copy), a
-   static mut's writes dropped (static), a call's arguments bound left to right (order), do { } while (0) looping (loop), a
+   static mut's writes dropped (static), a call's arguments unbound, in Rust's order (order), do { } while (0) looping (loop), a
    layout line's offset one off (the layout judge). */
 #include <limits.h>
 #include <stdio.h>
