@@ -1078,51 +1078,71 @@
 
 (defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
 
+(defn- direct-side
+  "The direct path's unit judged, lowered, linked and judged by CR2: [STATUS REASON OPERATIONS BACK] (BACK the unit's fragment
+  read back, for the bar)."
+  [ctx ^String id fr]
+  (let [{:keys [work lib layer-frag layer-defs layer-refs]} ctx
+        [v why text] (kl/fragment-judge fr id)]
+    (spit (str work "/units/" id ".frag.core") text)
+    (if (not= v :pass)
+      [:fail (str "unit: " why) 0 nil]
+      (let [back (kl/fragment-lower (k/read-unit text))
+            n (count (re-seq #"\(op " text))
+            [pd pr] (frag-names back)
+            srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
+            lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+            nodes (try (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
+                                   (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))
+                       (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))]
+        (cond
+          (map? nodes) [:fail (str "link: " (:link nodes)) 0 back]
+          ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
+          ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
+          (> (count nodes) (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000)))
+          [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+          :else
+          (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
+            (spit (str work "/nodes/" id ".nodes") nodes)
+            (if (not= cv :pass)
+              [:fail (str "flat: CR2's judge on the linked program: " cwhy) 0 back]
+              (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
+                  [:pass "" n back]))))))))
+
+(defn- composed-side
+  "The composed path (llvmi's lowering, its C read and checked, its fragment and its linked program, WORK/composed/ID.nodes):
+  the bar's problems against the direct fragment back."
+  [ctx ^String id ^String path back]
+  (let [{:keys [work lib layer layer-keys h]} ctx
+        lc ((requiring-resolve 'arbace.llvm.run/lower-one) path (str id ".c") layer)
+        cdir (str work "/c")
+        _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str cdir "/" id ".c") (:c lc)))
+        tu (when (:c lc) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] cdir (str id ".c")))
+        cf (when (= :ok (:status tu)) ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit tu)))
+        [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
+                   back (bar back cf layer-keys)
+                   :else [nil])
+        cn (when cf ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib [(:unit tu)]))]
+    (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
+    bp))
+
 (defn run-module
-  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS MS]. STATUS :eh (it unwinds: not taken), :refused (REASON its class and
+  "One module: [STATUS REASON BAR-PROBLEMS OPERATIONS]. STATUS :eh (it unwinds: not taken), :refused (REASON its class and
   message), :fail (the unit's judge, the link, CR2's judge), :pass (WORK/units/ID.frag.core, WORK/nodes/ID.nodes and ID.core
-  written; the composed path's node program WORK/composed/ID.nodes)."
+  written; the composed path's node program WORK/composed/ID.nodes). The direct side runs first and its program is let go
+  before the composed side's is linked."
   [ctx ^String id ^String path]
-  (let [{:keys [work lib layer layer-frag layer-defs layer-refs layer-keys h]} ctx
-        read-ll (requiring-resolve 'arbace.repr.llvm/read-ll)
-        normalize (requiring-resolve 'arbace.llvm.run/normalize)
-        forms (normalize (read-ll path))]
-    (if (unwinds? forms)
-      [:eh "the module unwinds (C++'s runtime: bin/llvmi)" nil 0]
-      (let [fr (try (emit-module forms)
+  (let [fr (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))]
+             (if (unwinds? forms)
+               {:eh true}
+               (try (emit-module forms)
                     (catch arbace.lang.ExceptionInfo e
-                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
-        (if (:refused fr)
-          [:refused (:refused fr) nil 0]
-          (let [[v why text] (kl/fragment-judge fr id)]
-            (spit (str work "/units/" id ".frag.core") text)
-            (if (not= v :pass)
-              [:fail (str "unit: " why) nil 0]
-              (let [back (kl/fragment-lower (k/read-unit text))
-                    [pd pr] (frag-names back)
-                    srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
-                    lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
-                    nodes (try (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
-                                           (into [back layer-frag] (map #(lib-fragment lib %) srcs)) :libc-start true))
-                               (catch arbace.lang.ExceptionInfo e {:link (.getMessage e)}))
-                    ;; the composed path: llvmi's lowering, its C read and checked, its fragment and its linked program
-                    lower-one (requiring-resolve 'arbace.llvm.run/lower-one)
-                    lc (lower-one path (str id ".c") layer)
-                    cdir (str work "/c")
-                    _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str cdir "/" id ".c") (:c lc)))
-                    tu (when (:c lc) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] cdir (str id ".c")))
-                    cf (when (= :ok (:status tu)) ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit tu)))
-                    [bp] (if cf (bar back cf layer-keys) [[(str "the composed path: " (or (:message lc) (:message tu)))]])
-                    cn (when cf ((requiring-resolve 'arbace.kernel.cstruct/linked-text) lib [(:unit tu)]))]
-                (when (string? cn) (spit (str work "/composed/" id ".nodes") cn))
-                (if (map? nodes)
-                  [:fail (str "link: " (:link nodes)) bp 0]
-                  (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
-                    (spit (str work "/nodes/" id ".nodes") nodes)
-                    (if (not= cv :pass)
-                      [:fail (str "flat: CR2's judge on the linked program: " cwhy) bp 0]
-                      (do (spit (str work "/nodes/" id ".core") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) nodes id))
-                          [:pass "" bp (count (re-seq #"\(op " text))]))))))))))))
+                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))))]
+    (cond
+      (:eh fr) [:eh "the module unwinds (C++'s runtime: bin/llvmi)" nil 0]
+      (:refused fr) [:refused (:refused fr) nil 0]
+      :else (let [[v why n back] (direct-side ctx id fr)]
+              [v why (composed-side ctx id path back) n]))))
 
 (defn direct
   "Each module of the list (lines ID PATH ...) through run-module on `threads` workers; WORK/direct.tsv: ID STATUS REASON BAR MS
@@ -1173,7 +1193,7 @@
                                   (str id "\t" (name v) "\t" (tsv-esc why) "\t"
                                        (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
                                        "\t" n "\t" ms "\n"))))
-               (doseq [[id v why] rows :when (#{:fail :throw} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
+               (doseq [[id v why] rows :when (#{:fail :throw :heavy} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
                (doseq [[id v _ bp] rows :when (seq bp)] (println (str "   BAR " id ": " (count bp) ": " (first bp))))
                (println (str "core.kernel llvm-direct: " (count rows) " modules, "
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
