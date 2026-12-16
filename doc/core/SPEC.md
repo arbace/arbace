@@ -1814,14 +1814,20 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   code: c2r's layout lines (`size_of`, `align_of`, `offset_of!` against the checker's numbers) judged nothing.
 
 **Status (2026-12-16):**
-- **Closed:** G1 (6f6469c7a: c2r's vocabulary of core exported once and packed as rust-c2r-core, its 531 keys judged by
-  test/core/k2/c2r-core-judge.edn), G2 (50b800c3e), G3 (431767fd2) and G5 (1bb7cee10).
+- **Closed:** G1 (6f6469c7a: c2r's vocabulary of core exported once and packed as rust-c2r-core, its keys judged by
+  test/core/k2/c2r-core-judge.edn; 531 keys, then 681 with core::sync::atomic's at 71c9aa0cc), G2 (50b800c3e), G3 (431767fd2)
+  and G5 (1bb7cee10).
 - **G8, closed** at 59daa44a4: every free `const` item without generics is evaluated at front time with mono's layouts, and
   CTFE's own error (a panic, a failed assert) refuses the program as rustc's E0080 does. Probe s04 (a false assert) is its
   negative control, s05 its positive one. With it, a local ADT's `repr(align(N))` lost its N in lowering (`align_of` 1):
   laid out in lower.ae and mono.ae, codegen's layouts included.
-- **Open:** G4 (three sample programs, each faulting at `__builtin_ldexpl`), G6 (no variadic definition in the sample yet)
-  and G7 (taken as the std-linked mode).
+- **G4, closed:**
+  - 7abf07fa6: the saturating cast's bounds 2^k are exact double constants in rsi's lowering, with no `__builtin_ldexpl`;
+  - 0a7cc6f1d: an integer constant's `transmute` to a float is folded to that float's constant, as LLVM's IRBuilder does,
+    and LLVM's `+nan(0x..)` text is lowered;
+  - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
+    equal.
+- **Open:** G6 (no variadic definition in the sample yet) and G7 (taken as the std-linked mode).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
