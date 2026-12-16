@@ -19,3 +19,59 @@ double nan_pos(void) { return 0.0 / 0.0; }
 double nan_neg(void) { return -(0.0 / 0.0); }
 
 float nanf_neg(void) { return -(0.0f / 0.0f); }
+
+/* Enumerators in expressions, each a core.enum-ref with its value and type (CR4b's coverage: the checker's result of an
+   enumerator has no :entry, and was raised as a place.ref of none): a tagged enum's, an anonymous one's, a typedef's, a
+   fixed underlying type's (C23), one wider than int, a block-scope one's and one shadowing a file-scope enumerator; in
+   arithmetic, a cast, a comparison, a conditional, a compound assignment, a call's argument, unary operators, a scalar
+   initializer, an initializer list, a designated one, a case label and a case range, sizeof's operand; in an array's size, a
+   designator's index and a static assertion they stay data, their results kept. */
+enum color { RED = 2, BLUE = 300 };
+enum { ANON_A = -1, ANON_B, ANON_C = ANON_B + 5 };
+enum wide : long { WIDE = 1L << 40 };
+enum big { BIG = 0x100000000 };
+typedef enum { T_ONE = 1, T_TWO } tenum;
+
+static int e_table[BLUE - RED + 1];
+static int e_scalar = BLUE;
+static int e_list[] = { RED, BLUE, ANON_C };
+struct e_pair { int a; enum color c; };
+static struct e_pair e_des = { .a = ANON_A, .c = BLUE };
+static int e_idx[] = { [RED] = 1, [ANON_C] = 2 };
+
+int e_arith(enum color c) { return c * 2 + BLUE; }
+
+int e_anon(void) { return ANON_C; }
+
+long e_cast(void) { return (long)RED + (long)WIDE + BIG; }
+
+int e_cmp(enum color c) { return c == BLUE || c != RED; }
+
+int e_switch(int x) {
+  switch (x) {
+  case RED: return 1;
+  case BLUE: return 2;
+  case ANON_A: return 3;
+  case T_TWO + 10 ... T_TWO + 13: return 4;
+  default: return 0;
+  }
+}
+
+int e_sizes(void) { int arr[ANON_C]; return sizeof arr + sizeof(RED) + sizeof(int[BLUE]) + _Alignof(int[RED]); }
+
+int e_local(void) {
+  enum inner { IN_X = 7, IN_Y = IN_X * 2 };
+  int v = IN_Y;
+  int a[] = { IN_X, IN_Y };
+  v += IN_X;
+  v = v > IN_Y ? IN_X : T_ONE;
+  return v + a[IN_X - 7];
+}
+
+int e_shadow(void) { int red = RED; { enum { RED = 9 }; return RED + red; } }
+
+static int e_callee(int x) { return x; }
+
+int e_call(void) { tenum t = T_TWO; return e_callee(BLUE) + e_callee(-RED) + t + !ANON_A + ~ANON_B + e_table[0] + e_scalar + e_list[0] + e_des.a + e_idx[0]; }
+
+_Static_assert(BLUE == 300, "an enumerator in a static assertion");
