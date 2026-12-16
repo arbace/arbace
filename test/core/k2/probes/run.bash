@@ -1,0 +1,55 @@
+#!/bin/bash
+# K2 slice 1 (doc/core/SPEC.md §15.5): Rust probes of what c2r prints, each through rust-front's own route with no record (an
+# empty one): Arbace's pipeline to MIR, mono's native facts, codegen, rsi's lowering to C, ci's session (musl's forms linked) and
+# cirun; rustc, rustdoc, cargo, gcc, cc and clang stubbed first on PATH (exit 99, counted). One line a probe: where it stopped, or
+# its status and standard output. Light: one batch process and one ci session, under ulimit -v (K2_ULIMIT KiB, default 8 GiB).
+#
+#   test/core/k2/probes/run.bash [FILE.rs...]   default test/core/k2/probes/[pqr]*.rs
+#   K2_STD=1    the module std-linked (build-run batch's --std): undefined functions declared, linked from musl by ci, not
+#               stubbed to abort (run-built's no_std default)
+#   K2_WORK=D   the work directory's name under .tmp/k2probe/ (default work)
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../../.." && pwd)
+cd "$root"
+. bin/lib/tmpdir.bash
+ulimit -v "${K2_ULIMIT:-$((8<<20))}"
+. bin/lib/tools.bash
+. bin/lib/repr-rust/front-records.bash
+work=$root/.tmp/rust-front
+bw=$root/.tmp/k2probe/${K2_WORK:-work}; mkdir -p "$bw"
+stubs=$bw/stubs; mkdir -p "$stubs"
+for t in rustc rustdoc cargo gcc cc clang; do printf '#!/bin/sh\necho "stub $0 called" >> "%s/stubs.log"\nexit 99\n' "$stubs" > "$stubs/$t"; chmod +x "$stubs/$t"; done
+: > "$stubs/stubs.log"
+# the front's oracle data (std's names and interface, the closures' captures) from the packs, as run-built's records_front
+std=$(rfr_stage std) || exit 1; cap=$(rfr_stage captures) || exit 1
+fd=$bw/front; rm -rf "$fd"; mkdir -p "$fd"; ln -s "$std/std-names.edn" "$std/std-iface.edn" "$fd/"; for f in "$cap"/*.cap.edn; do ln -s "$f" "$fd/"; done
+libsrc=$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library
+[ -d "$libsrc" ] || bin/repr-rust src-take >&2
+[ $# -gt 0 ] || set -- test/core/k2/probes/[pqr]*.rs
+specs=(); names=()
+for g in "$@"; do
+  g=${g#"$root"/}; n=$(basename "$g" .rs); names+=("$n"); mkdir -p "$bw/$n"; rm -f "$bw/$n"/*; : > "$bw/$n/$n.record.edn"
+  ab=""; grep -q '^#!\[no_std\]' "$g" && ab=:abort
+  specs+=("$n$ab=$g")
+done
+(export RF_MONO_LIB=$libsrc RF_SRC_ROOT=$root; PATH=$stubs:$PATH arbace_tool -m arbace.rust.front.build-run batch "$root/test/rust/front/std-crates.edn" "$fd" "$bw" ${K2_STD:+--std} "${specs[@]}" 2>&1 |
+   grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$bw/batch.log")
+printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\n' > "$bw/driver.c"
+: > "$bw/ci.list"; ids=()
+for n in "${names[@]}"; do
+  grep -q "^run-built: $n: ready$" "$bw/batch.log" || continue
+  printf '%s\t%s\t%s\t%s\n' "$n" "$bw/$n/$n.nodes" "$bw/$n/$n.ours.c" "$bw/driver.c" >> "$bw/ci.list"; ids+=("$n")
+done
+if [ ${#ids[@]} -gt 0 ]; then
+  (. bin/lib/repr-c/sysroot.bash
+   c_sysroot && bin/ci musl prepare && bin/ci cirun-build --ensure && PATH=$stubs:$PATH arbace_tool -m arbace.rust.front.ci-batch "$ARBACE_C_HOST" "$bw/ci.list") 2>&1 |
+     grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' > "$bw/ci-batch.log"
+fi
+cirun=${CIRUN:-$root/.tmp/ci/cirun}
+for n in "${names[@]}"; do
+  if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	front: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)"; continue; fi
+  if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then echo "$n	ci: $(grep "^ci-batch: $n " "$bw/ci-batch.log" | head -1)"; continue; fi
+  (ulimit -t 20; PATH=$stubs:$PATH "$cirun" "$bw/$n/$n.nodes" > "$bw/$n/ours.out" 2> "$bw/$n/ci.log"); st=$?
+  echo "$n	ran: status $st, stdout $(wc -c < "$bw/$n/ours.out") bytes: $(head -c 80 "$bw/$n/ours.out" | tr '\n' '|')$(head -1 "$bw/$n/ci.log" | cut -c1-120 | sed 's/^./; &/')"
+done
+echo "stub calls: $(wc -l < "$stubs/stubs.log")"
