@@ -358,10 +358,32 @@
     (vector? t) (mapv proto-flag t)
     :else t))
 
+(defn- type=
+  "a and b equal as the unit holds them (enc's data, judge 5's tkey): a tag's record (the checker's mutable HashMap, enc's
+  d/rec) and an identity object by identity, everything else by value (=, metadata aside). Never Java's equals on two
+  records: a record names its scope, whose tags name the record again, so two records of one shape (a struct defined at
+  file scope and again in a block, gcc's c23-tag-alias-4.c) compared by content recurse without end."
+  [a b]
+  (cond
+    (identical? a b) true
+    (or (instance? HashMap a) (instance? HashMap b)) false
+    (map? a) (and (map? b) (= (count a) (count b))
+                  (every? (fn [[kk v]] (let [e (find b kk)] (and (some? e) (type= v (val e))))) a))
+    (or (vector? a) (seq? a) (instance? ArrayList a))
+    (and (or (vector? b) (seq? b) (instance? ArrayList b))
+         (loop [xs (seq a) ys (seq b)]
+           (cond (nil? xs) (nil? ys)
+                 (nil? ys) false
+                 (type= (first xs) (first ys)) (recur (next xs) (next ys))
+                 :else false)))
+    (map? b) false
+    (or (vector? b) (seq? b) (instance? ArrayList b)) false
+    :else (= a b)))
+
 (defn- same-type?
   "a and b the same type, unqualified at the top, a function type's parameter forms aside (proto-flag): an implicit conversion
-  between them would convert nothing."
-  [a b] (= (proto-flag (chk/unq a)) (proto-flag (chk/unq b))))
+  between them would convert nothing. Records by identity (type=), as judge 5 compares the unit's types."
+  [a b] (type= (proto-flag (chk/unq a)) (proto-flag (chk/unq b))))
 
 (defn rv
   "x, a raised expression [VALUE KIND TYPE], as a value: a place loaded, or (an array, a function) decayed, implicitly."
@@ -1358,7 +1380,7 @@
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
      ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]
-     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits) and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
+     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity) and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
     (for [[kind what expect] controls]
       (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
                            (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]

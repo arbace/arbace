@@ -1,5 +1,6 @@
 /* The structured dialect's regression cases (doc/core/SPEC.md §11.8): a unit of one translation unit, no main, judged by its
-   fragment as musl's sources are (bin/core-kernel cstruct-sample). Each case is a cause found on musl's corpus. */
+   fragment as musl's sources are (bin/core-kernel cstruct-sample). Each case is a cause found on musl's corpus, or on C's run
+   corpora where named. */
 struct hdr { int len; };
 
 /* A function pointer parameter declared twice, its parameters' names and lines differing (musl's src/network/netlink.c):
@@ -12,6 +13,36 @@ int enumerate(int (*cb)(void *c, struct hdr *hh), void *ctx) { return walk(cb, c
 static int ignore(const char *path, int err) { return 0; }
 
 int run(int (*errfunc)(const char *p, int e)) { if (!errfunc) errfunc = ignore; return errfunc("", 0); }
+
+/* A tag defined in a block and again in a block inside it, of one shape (C23's tag compatibility; gcc's
+   gcc.dg/c23-tag-alias-4.c on gcc-c23-run, at file scope and in a block, whose stack overflow ended a whole run): two records,
+   each naming its scope, whose tags name the record again, so compared by content they recurse without end (here each scope
+   holds its one tag, as alias-4's do). A pointer to one initialized from a pointer to the other is converted, the records
+   compared by identity (judge 5's). The self-referential pair too. */
+int tag_alias(void *b) {
+  struct tagged { int x; int f[]; } *a = b;
+  a->x = 1;
+  {
+    struct tagged { int x; int f[]; } *p = b;
+    struct tagged *q = a;
+    struct tagged *r = 0;
+    r = p;
+    p->x = 2;
+    q->x += r->x;
+  }
+  return a->x;
+}
+
+int tag_link(void *b) {
+  struct link { struct link *next; int v; } *a = b;
+  {
+    struct link { struct link *next; int v; } *p = b;
+    struct link *q = a;
+    p->next = q;
+    p->v = a->v;
+  }
+  return a->v;
+}
 
 /* NaN constants, a negative one by its sign bit (musl's src/math, x86_64's 0/0.0 a negative NaN): kept by their bits. */
 double nan_pos(void) { return 0.0 / 0.0; }
