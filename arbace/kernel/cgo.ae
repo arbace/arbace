@@ -537,9 +537,12 @@
     "main" "init" "Main" "P" "M" "F" "G" "math" "os" "ci" "crt" "b2i" "argI" "argF" "argM" "spDown" "spUp" "vlaDown" "t" "args" "sp" "fr" "base" "_"})
 
 (defn- go-name
-  "A C identifier as a Go one: itself, unless Go or the package reserves it (then NAME_)."
+  "A C identifier as a Go one: itself, unless Go or the package reserves it (then NAME_). A `$` (a GNU identifier character, no Go
+  one) is the letter U+A7A9 (an s with a stroke): Go's letter, and no ASCII name's, so the name stays unique."
   [^String s]
-  (if (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t)[0-9]+" s) (str/starts-with? s "WT")) (str s "_") s))
+  (cond (str/includes? s "$") (str/replace s "$" "\uA7A9")
+        (or (go-reserved s) (re-matches #"(cf|CC|in|D|WT|t)[0-9]+" s) (str/starts-with? s "WT")) (str s "_")
+        :else s))
 
 (defn- unmeta [x] (if (and (seq? x) (= 'd/meta (first x))) (recur (second x)) x))
 
@@ -936,9 +939,11 @@
                           new (conv (binary op (conv cur ot) v ot) g)
                           simple (and (#{:local :gelem :gv} (:place p)) (not (:bits p)) (= ot g) (empty? (:s new)) (empty? (:s v)))
                           px (when (not= :mem (:place p)) (place-expr p))
+                          ;; Go's ++ and -- step by 1: a pointer to a wider pointee steps by += its size
+                          unit (or (not ptr?) (= 1 sc))
                           stmt (cond
-                                 (and simple (#{'inc! 'pre-inc!} h)) (list 'inc! px)
-                                 (and simple (#{'dec! 'pre-dec!} h)) (list 'dec! px)
+                                 (and simple unit (#{'inc! 'pre-inc!} h)) (list 'inc! px)
+                                 (and simple unit (#{'dec! 'pre-dec!} h)) (list 'dec! px)
                                  (and simple (not ('#{/ %} op)) (not (and (int-g? g) ('#{<< >>} op) (not (contains? v :c)))))
                                  (list 'set! px (arith-op op g) (:e (rounded v)))
                                  :else nil)
@@ -955,17 +960,19 @@
                               :memw? (or (:memw? v) (= :mem (:place p)))
                               :mem? (= :mem (:place p)) :reads (into (set (:reads v)) (keep identity [(place-name p)]))})))
       (scf.and scf.or)
+      ;; C's a && b && c is one operation, a region for each operand after the first
       (let [x (first vs)
-            [rv] (value-region (first (regions op)))
+            rvs (mapv (comp first value-region) (regions op))
             andp (= nm 'scf.and)]
-        (if (empty? (:s rv))
+        (if (every? #(empty? (:s %)) rvs)
           (let [[s [ex]] (seqv [x])]
-            (merge (merge-flags [x rv]) {:e (list (if andp 'and 'or) (cnd (assoc x :e ex)) (cnd rv)) :g :bool :s s}))
+            (merge (merge-flags (cons x rvs))
+                   {:e (reduce #(list (if andp 'and 'or) %1 (cnd %2)) (cnd (assoc x :e ex)) rvs) :g :bool :s s}))
           (let [b (bind (assoc x :e (cnd x) :g :bool))
                 t (:e b)]
-            (merge (merge-flags [x rv])
+            (merge (merge-flags (cons x rvs))
                    {:e t :g :bool :reads #{t}
-                    :s (conj (vec (:s b)) (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv)))))))}))))
+                    :s (into (vec (:s b)) (for [rv rvs] (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv))))))))}))))
       scf.if
       (let [c (first vs) [r1 r2] (regions op) g (gtype ct)
             [a1] (value-region r1) [a2] (value-region r2)
