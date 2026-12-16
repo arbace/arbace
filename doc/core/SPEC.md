@@ -792,7 +792,7 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
    - (b) `_Bool` an `i1`.
    - (c) ci's three classes, as §10: the dialect would lose the widths c2r needs.
 
-### 11.8 As built (slices 1 and 2)
+### 11.8 As built (slices 1 to 3)
 
 `arbace/kernel/cstruct.ae`, 2026-12-16. Where the build departs from §11.1 to §11.5:
 
@@ -834,10 +834,25 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
   - a call's arguments, to the prototype's parameter types, or by the default argument promotions.
   A condition's comparison with zero is not raised yet. A fold's inner steps take their types from `chk/usual` and
   `chk/promote`, since the checker types only the whole form. C's sequenced operations are not marked yet (Q2).
+- **The lowering to the flat dialect (slice 3).** The lowered units go on two ways.
+  - Without musl (the sample, built as `CI_NO_MUSL=1 bin/ci nodes` built `c-sample.nodes`): the node program is the
+    committed `c-sample.nodes` byte for byte, and CR2's raising of it (`arbace.kernel.c/raise`) is the committed
+    `c-sample.core` byte for byte.
+  - In the corpus run, linked with musl as ci's check links them (`arbace.c.run/nodes` with `*musl*`, the prebuilt
+    library): the node program is the original program's, linked the same way, byte for byte under the normalization
+    above. So CR2's raising of it is the original's flat unit, and CR2's judge on it must pass: raised, printed, read back,
+    and lowered to the same text.
+  ci's loader reads a static's index, size, alignment and kind, never its name (`go/arbace/ci/load.ae`, `static`). The
+  normalized names therefore change nothing ci runs, and the per-test verdicts are the original program's, as the bytes
+  imply (as `bin/core-kernel c` argues for §10). `bin/core-kernel cstruct` links with musl unless `CI_NO_MUSL` is set.
 - **Typing rules.** `test/core/cstruct.edn` names each operation's `:rule`, and the judge checks that every emitted operation
   is defined there. Judge 5, the rules themselves over every operation, comes with slice 4.
 - **Proofs on the VM, on stage 0.**
-  - `bin/core-kernel cstruct-sample`: the sample passes, 218 operations, no `core.form`, in 2.5 s.
+  - `bin/core-kernel cstruct-sample`: the sample passes, 218 operations, no `core.form`. Its lowered node program is
+    `c-sample.nodes` and its flat unit `c-sample.core`, both byte for byte. 2.5 s.
+  - Five of `test/c/run`'s programs linked with musl (`ptr-sub-unsigned.c`, `va-arg-pack.c`, `complex-int.c`,
+    `signal-sync.c`, `vla-struct.c`): all pass the linked judge and CR2's, 2 to 7 s each, with musl's fragments made on
+    demand.
   - `test/c/run`, the 23 programs, each judged with `-std=gnu23`: 23 pass, no `core.form` (6 `core.generic`), in about 55 s
     in one thread.
   - musl, every 40th source: 34 units, 34 pass, in 44 s. Every 100th: 14 units, 14 pass, in 10 s on two threads.

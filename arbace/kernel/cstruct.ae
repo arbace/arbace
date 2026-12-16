@@ -995,9 +995,46 @@
   ^String [units]
   (str/replace (str/join "\n" (map #(pr-str (build/unit-fragment %)) units)) #"Object@[0-9a-f]+" "Object@"))
 
+(defn- normalize ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
+
+(defn linked-text
+  "The node program of checked units linked with musl (lib, arbace.c.runtime/library) as ci's check links it
+  (arbace.c.run/nodes), normalized as nodes-text; or {:status :refused :class :message}."
+  [lib units]
+  (let [r (with-bindings {#'run/*musl* lib} (run/nodes units))]
+    (if (= :ok (:status r)) (normalize (:text r)) r)))
+
+(defn flat-text
+  "CR2's raising of a node program's text (arbace.kernel.c/raise, SPEC.md §10): the flat unit's canonical text."
+  ^String [^String nodes ^String pname]
+  (let [raise-flat (requiring-resolve 'arbace.kernel.c/raise)
+        read-program (requiring-resolve 'arbace.kernel.c/read-program)]
+    (k/print-unit (raise-flat (read-program nodes) (str pname ".nodes") {:crop :c :nodes pname}))))
+
+(defn- linked-judge
+  "Judge 4's second half (SPEC.md §11.4, slice 3): the lowered units linked with musl as ci runs them, the node program the
+  original's (so CR2's raising of it is the original's flat unit), and CR2's judge on it (raised, printed, read back,
+  lowered to the same text) passing."
+  [tus ^String pname lowered lib text]
+  (let [w (linked-text lib (mapv :unit tus))]
+    (if (map? w)
+      [:refused (str (name (:class w)) ": " (:message w)) text]
+      (let [g (linked-text lib (mapv #(dissoc % :read) lowered))]
+        (cond
+          (map? g) [:fail (str "lower: linked with musl, refused: " (:message g)) text]
+          (not= w g) [:fail (str "lower: linked with musl, the node program differs at line "
+                                 (count (take-while true? (map = (str/split-lines w) (str/split-lines g))))) text]
+          :else
+          ;; the two texts are one: CR2's raising of the lowered program is the original's flat unit. CR2's judge raises it,
+          ;; prints it, reads it back and lowers it to the same text
+          (let [[v why] ((requiring-resolve 'arbace.kernel.c/judge) g (str pname ".nodes") {:crop :c :nodes pname})]
+            (if (= v :pass)
+              [:pass "" text {:nodes g}]
+              [:fail (str "flat: CR2's judge on the lowered program: " why) text])))))))
+
 (defn- judge-built
-  [tus ^String name ^HashMap census text-of ^String want]
-  (let [u (raise tus name census)
+  [tus ^String pname ^HashMap census text-of ^String want]
+  (let [u (raise tus pname census)
         _ (when census (doseq [[_ o] (k/all-ops (:forms u))] (let [kk (str (k/op-name o))] (.put census kk (inc (long (or (.get census kk) 0)))))))
         text (k/print-unit u)
         back (k/read-unit text)]
@@ -1017,23 +1054,27 @@
                          :when (not= (print-unit (:forms (:read t))) (print-unit (:forms (:read l))))]
                      [:fail (str "print back: " (:path t) ": the C text differs") text]))
             (let [got (text-of (mapv #(dissoc % :read) lowered))]
-              (if (= want got)
-                [:pass "" text]
+              (cond
+                (not= want got)
                 [:fail (str "lower: the " (if (:library (meta tus)) "fragments" "node program") " differ at line "
-                            (count (take-while true? (map = (str/split-lines want) (str/split-lines got))))) text])))))))
+                            (count (take-while true? (map = (str/split-lines want) (str/split-lines got))))) text]
+                (:musl (meta tus)) (linked-judge tus pname lowered (:musl (meta tus)) text)
+                :else [:pass "" text {:nodes got}])))))))
 
 (defn judge
-  "A program judged (SPEC.md §11.5): [verdict reason unit-text]. tus its read-tu results; census, a HashMap, takes the
-  raising's counts (:rewritten, ...) and the operations' by name. :refused when the builder refuses the original program (as
-  bin/core-kernel c counts it: no node program to compare)."
-  [tus ^String name & [^HashMap census]]
+  "A program judged (SPEC.md §11.5): [verdict reason unit-text extra]. tus its read-tu results, its metadata :library (musl's
+  units: fragments compared) or :musl (the library: the program linked with it as ci runs it, and CR2's raising compared);
+  census, a HashMap, takes the raising's counts (:rewritten, ...) and the operations' by name. :refused when the builder
+  refuses the original program (as bin/core-kernel c counts it: no node program to compare). extra: {:nodes TEXT} the
+  lowered node program, {:flat TEXT} its flat unit when linked."
+  [tus ^String pname & [^HashMap census]]
   (let [text-of (if (:library (meta tus)) fragments-text nodes-text)
         want (try (text-of (mapv :unit tus))
                   (catch arbace.lang.ExceptionInfo e
                     (if-let [c (:ci/refused (ex-data e))] {:refused (str (name c) ": " (.getMessage e))} (throw e))))]
     (if (map? want)
       [:refused (:refused want) ""]
-      (judge-built tus name census text-of want))))
+      (judge-built tus pname census text-of want))))
 
 (defn defs
   "test/core/cstruct.edn read."
@@ -1070,7 +1111,7 @@
                                      [v why] (try
                                                (let [t (read-fn)]
                                                  (if (= :ok (:status t))
-                                                   (let [[v why] (judge (with-meta [t] {:library lib?}) id cen)] [v why])
+                                                   (let [[v why] (judge (with-meta [t] (if (map? lib?) lib? {:library lib?})) id cen)] [v why])
                                                    [(:status t) (str (:message t))]))
                                                (catch arbace.lang.ExceptionInfo e
                                                  (if (:ci/refused (ex-data e))
@@ -1110,7 +1151,10 @@
   (let [h (host/load-host (str root "/test/c/host"))
         t (read-tu h [] root "test/core/kernel/c-sample.c")
         cen (HashMap.)
-        [v why text] (judge [t] "c-sample" cen)
+        [v why text extra] (judge [t] "c-sample" cen)
+        dir (str root "/test/core/kernel/")
+        nodes-ok (= (:nodes extra) (slurp (str dir "c-sample.nodes")))
+        flat-ok (and nodes-ok (= (flat-text (:nodes extra) "c-sample") (slurp (str dir "c-sample.core"))))
         dp (defs-problems root cen)
         emitted (set (map str (keys cen)))
         unseen (vec (for [o (:ops (defs root)) :when (not (emitted (str (:name o))))] (str (:name o))))]
@@ -1118,6 +1162,10 @@
                                  (str "raised, printed, read back, printed back to the read's forms (= with metadata) and C text, "
                                       "lowered to the node program byte for byte; " (get cen 'core.form 0) " core.form")
                                  why)]
+     ["c-sample.nodes" nodes-ok (if nodes-ok "the lowered unit's node program is the committed one (CI_NO_MUSL=1 bin/ci nodes), byte for byte"
+                                  "the lowered unit's node program is not the committed c-sample.nodes")]
+     ["c-sample.core" flat-ok (if flat-ok "CR2's raising of the lowered node program is the committed flat unit, byte for byte"
+                                 "CR2's raising of the lowered node program is not the committed c-sample.core")]
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]]))
 
@@ -1129,10 +1177,11 @@
     ;; c ROOT WORK LIST THREADS: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE STD ARGS FILE)
     "c" (let [[_ root work list threads] args
               h (host/load-host (str root "/test/c/host"))
+              lib (when-not (System/getenv "CI_NO_MUSL") ((requiring-resolve 'arbace.c.runtime/library) h root))
               lines (vec (remove str/blank? (str/split-lines (slurp list))))
               jobs (vec (for [l lines :let [[id base std argstr rdn] (str/split l #"\t" -1)
                                             opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
-                          [id #(read-tu h opts base rdn) false]))
+                          [id #(read-tu h opts base rdn) {:musl lib}]))
               t0 (System/currentTimeMillis)
               rows (run-jobs jobs (Long/parseLong threads))
               m (report! "cstruct" rows (quot (- (System/currentTimeMillis) t0) 1000) (str work "/cstruct.tsv"))
