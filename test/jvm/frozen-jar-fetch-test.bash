@@ -11,7 +11,7 @@
 #   6. mirror: the jar committed on the orphan branch frozen-jars of the cache's mirror.git (no --push), then fetched from that
 #      repository by another cache; a github.com mirror refused; published: passes with the mirror and a URL, fails on a mirror that
 #      lacks it and on a URL serving other bytes;
-#   7. no java executed by 1-4 (strace -f -e trace=execve, when strace is here);
+#   7. no java executed by 1-4 (strace -f -e trace=execve, when strace is here and this process is not traced already);
 #   0. the negative control: a copy of the resolver whose pin check is disabled takes the changed copy of case 3, and this test's
 #      judge (the cached bytes against the pin) must fail it.
 # Usage: test/jvm/frozen-jar-fetch-test.bash
@@ -80,7 +80,10 @@ else no "control: the sabotaged resolver's changed copy passed the judge (status
 
 # 1. fetched from a URL place (the mirror line first: its remote has no branch, falls through), into the main checkout's cache
 reset
-st=0; if command -v strace > /dev/null; then trace=(strace -f -qq -e trace=execve -o "$T/execve.log"); else trace=(); fi
+# a process already traced (bin/gate --audit runs the step under strace) cannot be traced again: case 7 skipped there, as
+# without strace (GG5's third clean run, 2026-12-16: strace refused, cases 1, 2, 5 and 7 failed)
+tracer=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)
+st=0; if command -v strace > /dev/null && [ "${tracer:-0}" = 0 ]; then trace=(strace -f -qq -e trace=execve -o "$T/execve.log"); else trace=(); fi
 (cd "$W" && TMPDIR="$T/tmp" ARBACE_FROZEN_JAR_MIRROR="$T/empty.git" "${trace[@]}" bash -c 'root=$1; . "$root/bin/lib/crops/frozen-jar.bash" && crop_frozen_jar' _ "$W") > "$T/out" 2> "$T/err" || st=$?
 if [ $st = 0 ] && [ "$(cat "$T/out")" = "$cache/$NAME" ] && judge "$cache/$NAME" && [ ! -e "$W/.tmp/oracle-frozen/$NAME" ] \
    && [ -z "$(ls "$cache" | grep '\.part\.')" ] && grep -q "fetched from $good into $cache/$NAME" "$T/err"
@@ -144,7 +147,7 @@ res ARBACE_FROZEN_JAR_URLS="$T/places.url" -- crop_frozen_jar_published
 [ $st = 1 ] && grep -q "NOT the pin's" "$T/out" && ok "6: published: fails on a URL serving other bytes" || no "6: published (changed URL): status $st"
 
 # 7. no java executed (case 1's trace)
-if [ ${#trace[@]} = 0 ]; then ok "7: no strace here: skipped"
+if [ ${#trace[@]} = 0 ]; then if [ "${tracer:-0}" != 0 ]; then ok "7: under a tracer (pid $tracer): skipped, the audit traces the step"; else ok "7: no strace here: skipped"; fi
 elif [ ! -s "$T/execve.log" ]; then no "7: no execve trace written"
 elif grep -E 'execve\("[^"]*/java"' "$T/execve.log" > /dev/null; then no "7: java executed: $(grep -m1 -E 'execve\("[^"]*/java"' "$T/execve.log")"
 else ok "7: no java among the $(grep -c 'execve(' "$T/execve.log") execve calls of case 1 (curl, git, sha256sum ...)"; fi
