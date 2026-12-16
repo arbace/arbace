@@ -1952,27 +1952,6 @@
   (let [(values f _) (.Float64 x)]
     f))
 
-(go/func pnHPExp ^{:tag (* big/Float)} [^{:tag (* big/Float)} x ^uint prec]
-  (let [ln2 (pnLn2 prec)
-      q (.Quo (pnNewF prec) x ln2)
-      (values qf _) (.Float64 q)
-      k (conv int (math/Round qf))
-      r (.Sub (pnNewF prec) x (.Mul (pnNewF prec) (pnFromInt (conv int64 k) prec) ln2))]
-    (.SetMantExp r r -10)
-    (let [sum (pnFromInt 1 prec)
-        term (pnFromInt 1 prec)]
-      (for [i (conv int64 1)] (not (pnTiny term prec)) (inc! i)
-        (watchdogTick)
-        (.Mul term term r)
-        (.Quo term term (pnFromInt i prec))
-        (.Add sum sum term))
-
-      (for [i 0] (< i 10) (inc! i)
-        (watchdogTick)
-        (.Mul sum sum sum))
-
-      (.SetMantExp sum sum k))))
-
 (go/func pnHPLn "pnHPLn is the natural logarithm of x > 0.\n" ^{:tag (* big/Float)} [^{:tag (* big/Float)} x ^uint prec]
   (let [m (pnNewF prec)
       e (.MantExp x m)]
@@ -1992,46 +1971,6 @@
 
       (.Mul sum sum (pnFromInt 2 prec))
       (.Add sum sum (.Mul (pnNewF prec) (pnFromInt (conv int64 e) prec) (pnLn2 prec))))))
-
-(go/func pnHPAtan ^{:tag (* big/Float)} [^{:tag (* big/Float)} x ^uint prec]
-  (let [neg (< (.Sign x) 0)
-      a (.Abs (pnNewF prec) x)
-      one (pnFromInt 1 prec)
-      inv (> (.Cmp a one) 0)]
-    (when inv
-      (.Quo a one a))
-
-    (for [i 0] (< i 4) (inc! i)
-      (watchdogTick)
-      (let [t (.Mul (pnNewF prec) a a)]
-        (.Add t t one)
-        (.Sqrt t t)
-        (.Add t t one)
-        (.Quo a a t)))
-
-    (let [a2 (.Mul (pnNewF prec) a a)
-        sum (pnNewF prec)
-        pow (.Set (pnNewF prec) a)]
-      (for [k (conv int64 0)] (not (pnTiny pow prec)) (inc! k)
-        (watchdogTick)
-        (let [term (.Quo (pnNewF prec) pow (pnFromInt (+ (* 2 k) 1) prec))]
-          (if (== (% k 2) 1)
-            (.Sub sum sum term)
-
-            (.Add sum sum term))
-
-          (.Mul pow pow a2)))
-
-      (.Mul sum sum (pnFromInt 16 prec))
-      (when inv
-        (let [h (.Set (pnNewF prec) (pnPi prec))]
-          (.SetMantExp h h -1)
-          (.Sub sum h sum)))
-
-      (when neg
-        (.Neg sum sum))
-
-      sum)))
 
 (go/func pnHPSinCos [^float64 x] :results [(* big/Float) (* big/Float) int]
   (let [(values _ ex) (math/Frexp x)]
@@ -2069,19 +2008,31 @@
 
 (go/func pnSpecial ^bool [^float64 x] (or (math/IsNaN x) (math/IsInf x 0) (== x 0)))
 
-(go/func pnExp ^float64 [^float64 x]
-  (when (or (pnSpecial x) (> (math/Abs x) 746))
-    (return (libm/Exp x)))
+;; Queue 675 (674-Q3 (a), 674-Q4 (b), the user 2026-12-16): the flonum transcendentals are musl 1.2.6's (go/arbace/libm), as the
+;; references' C on Alpine computes them, bit for bit on every host; they were correctly rounded in 200-bit big.Float since SM5
+;; (musl is within one ulp: about 3% of random arguments differ in the last bit). The polar numbers keep the correctly rounded
+;; cosine and sine (SCS14 (b): the report computes them so), and the logarithm of an exact number beyond the flonums stays pnHPLn's.
+(go/func pnExp ^float64 [^float64 x] (libm/Exp x))
 
-  (pnToF (pnHPExp (.SetFloat64 (pnNewF pnHP) x) pnHP)))
+(go/func pnLn ^float64 [^float64 x] (libm/Log x))
 
-(go/func pnLn ^float64 [^float64 x]
-  (when (or (pnSpecial x) (< x 0) (== x 1))
-    (return (libm/Log x)))
+(go/func pnSin ^float64 [^float64 x] (libm/Sin x))
 
-  (pnToF (pnHPLn (.SetFloat64 (pnNewF pnHP) x) pnHP)))
+(go/func pnCos ^float64 [^float64 x] (libm/Cos x))
 
-(go/func pnSin ^float64 [^float64 x]
+(go/func pnTan ^float64 [^float64 x] (libm/Tan x))
+
+(go/func pnAtan ^float64 [^float64 x] (libm/Atan x))
+
+(go/func pnAsin ^float64 [^float64 x] (libm/Asin x))
+
+(go/func pnAcos ^float64 [^float64 x] (libm/Acos x))
+
+(go/func pnAtan2 ^float64 [^float64 y ^float64 x] (libm/Atan2 y x))
+
+(go/func pnPow ^float64 [^float64 x ^float64 y] (libm/Pow x y))
+
+(go/func pnCRSin "pnCRSin is the sine of x correctly rounded (200-bit big.Float), for the polar numbers (SCS14 (b)).\n" ^float64 [^float64 x]
   (when (pnSpecial x)
     (return (libm/Sin x)))
 
@@ -2096,7 +2047,7 @@
 
     (- (pnToF c))))
 
-(go/func pnCos ^float64 [^float64 x]
+(go/func pnCRCos "pnCRCos is the cosine of x correctly rounded, as pnCRSin.\n" ^float64 [^float64 x]
   (when (pnSpecial x)
     (return (libm/Cos x)))
 
@@ -2110,82 +2061,3 @@
         (return (- (pnToF c)))))
 
     (pnToF s)))
-
-(go/func pnTan ^float64 [^float64 x]
-  (when (pnSpecial x)
-    (return (libm/Tan x)))
-
-  (let [(values s c k) (pnHPSinCos x)]
-    (when (== (% k 2) 0)
-      (return (pnToF (.Quo (pnNewF (.Prec s)) s c))))
-
-    (let [r (.Quo (pnNewF (.Prec s)) c s)]
-      (- (pnToF r)))))
-
-(go/func pnAtan ^float64 [^float64 x]
-  (when (pnSpecial x)
-    (return (libm/Atan x)))
-
-  (pnToF (pnHPAtan (.SetFloat64 (pnNewF pnHP) x) pnHP)))
-
-(go/func pnAsin ^float64 [^float64 x]
-  (when (or (pnSpecial x) (>= (math/Abs x) 1))
-    (return (libm/Asin x)))
-
-  (let [xf (.SetFloat64 (pnNewF pnHP) x)
-      d (.Mul (pnNewF pnHP) xf xf)]
-    (.Sub d (pnFromInt 1 pnHP) d)
-    (.Sqrt d d)
-    (pnToF (pnHPAtan (.Quo (pnNewF pnHP) xf d) pnHP))))
-
-(go/func pnAcos ^float64 [^float64 x]
-  (when (or (pnSpecial x) (>= (math/Abs x) 1))
-    (return (libm/Acos x)))
-
-  (let [xf (.SetFloat64 (pnNewF pnHP) x)
-      one (pnFromInt 1 pnHP)
-      q (.Quo (pnNewF pnHP) (.Sub (pnNewF pnHP) one xf) (.Add (pnNewF pnHP) one xf))]
-    (.Sqrt q q)
-    (let [r (pnHPAtan q pnHP)]
-      (pnToF (.Mul r r (pnFromInt 2 pnHP))))))
-
-(go/func pnAtan2 ^float64 [^float64 y ^float64 x]
-  (when (or (pnSpecial x) (pnSpecial y))
-    (return (libm/Atan2 y x)))
-
-  (let [q (.SetFloat64 (pnNewF pnHP) (/ y x))
-      a (pnHPAtan q pnHP)]
-    (when (< x 0)
-      (if (> y 0)
-        (.Add a a (pnPi pnHP))
-
-        (.Sub a a (pnPi pnHP))))
-
-    (pnToF a)))
-
-(go/func pnPow ^float64 [^float64 x ^float64 y]
-  (when (or (pnSpecial x) (pnSpecial y) (== x 1) (== y 1) (== y -1))
-    (return (libm/Pow x y)))
-
-  (let [neg false]
-    (when (< x 0)
-      (when (!= y (math/Trunc y))
-        (return (math/NaN)))
-
-      (set! neg (and (< (math/Abs y) 9007199254740992) (!= (math/Mod y 2) 0)))
-      (set! x (- x)))
-
-    (let [t (.Mul (pnNewF pnHP) (pnHPLn (.SetFloat64 (pnNewF pnHP) x) pnHP) (.SetFloat64 (pnNewF pnHP) y))
-        tf (pnToF t)
-        ^{:line 2176 :tag float64} r (zero float64)]
-      (cond (> tf 750)
-        (set! r (math/Inf 1))
-        (< tf -760)
-        (set! r 0) :else
-
-        (set! r (pnToF (pnHPExp t pnHP))))
-
-      (when neg
-        (return (- r)))
-
-      r)))
