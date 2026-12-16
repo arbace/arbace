@@ -1,0 +1,264 @@
+(ns core.cgo
+  "CR4b's corpus judge and its in-process controls (doc/core/SPEC.md §14.7; queue task 669, slices 3 and 4), for
+  bin/core-kernel cgo and cgo-controls (bin/lib/core/cgo, its header).
+
+  judge WORK REF CI-RECORD CGO-CLASSES CI-CLASSES ARCH CGO-RECORD [--record] [--subset] CORPUS...
+    WORK/rows.tsv (bin/lib/core/cgo's rows, one a program) judged a test at a time as ci's check judges a run
+    (arbace.c.run/result against REF, c_run_ref's file: each case's own verdict where it has one, gcc's run for the rest),
+    the Go executable's run in place of ci's. A test ci's record (CI-RECORD, test/c/check-linux-amd64.edn) does not pass
+    keeps ci's class (CI-CLASSES, test/c/divergences.edn): :ci-record. Every other non-pass takes the first class of
+    CGO-CLASSES (test/core/cgo-divergences.edn) whose :match finds \"RESULT REASON\". It fails (exit 1) on: a test ci's record
+    passes that does not pass, unless its class is of :kind :design (cgo-bounds, CR4b-Q8 (a)); a non-pass of no class; the
+    idiom bar broken in a package (§14.7 with CR4b-Q9 (c): gofmt changes a file, vet's \"unreachable code\" in a plain
+    function, the package's vet findings above cf2g's, the program's own functions' findings neither fewer than cf2g's nor
+    none); a row CGO-RECORD (test/core/kernel/cgo-results-ARCH.edn) passes that does not pass now; one of its rows absent
+    (not --subset); a :run control of test/c/controls.edn whose subject ran that passes. --record writes CGO-RECORD (not
+    with --subset). Prints a line a corpus, the total, the FAIL lines.
+
+  controls ROOT OUT
+    The controls' programs (slice 4, §10.4's style): test/core/kernel/c-sample.c translated (arbace.kernel.cgo) into OUT/base
+    (prog.go, prog.nodes, own.txt, own-cf2g.txt, cf2g/prog.go), OUT/const (twice's constant 2 made 3 in its Go forms) and
+    OUT/unreach (a panic before twice's first statement), which the driver measures, builds and runs; and judged here:
+    type (an integer constant of twice's made a string in the forms: goi's checker must report it) and admit (cstruct-cases.c's
+    walk, whose local's address escapes, admitted at P2 by force: the census of the unit must refuse it). OUT/controls.tsv:
+    NAME ok|FAIL MESSAGE."
+  (:require [arbace.string :as str]
+            [arbace.c.run :as run]
+            [arbace.c.cf2g :as cf2g]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.cgo :as cgo]
+            [arbace.kernel.cgo.census :as census]
+            [arbace.repr.c.host :as host]))
+
+(defn- tsv [^String f]
+  (let [x (java.io.File. f)]
+    (if (.exists x) (mapv #(str/split % #"\t" -1) (remove str/blank? (str/split-lines (slurp x)))) [])))
+
+(defn- read-all-forms [^String f]
+  (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (slurp f))) eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x)))))))
+
+(defn- longv [s] (when (and s (re-matches #"-?[0-9]+" s)) (Long/parseLong s)))
+(defn- rung-v [s] (if-let [m (and s (re-matches #"([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)" s))] (mapv #(Long/parseLong %) (rest m)) [0 0 0 0]))
+
+;; the row: ID STAGE PLAIN TOTAL RUNGS CENSUS GOI GOFMT VET VETB OWN OWNB UNREACH BUILD RUN-STATUS SHA BYTES FAULT SECONDS DETAIL
+(def ^:private cols [:id :stage :plain :total :rungs :census :goi :gofmt :vet :vetb :own :ownb :unreach :build :st :sum :bytes :fault :secs :detail])
+(defn- row-map [r] (zipmap cols (concat r (repeat ""))))
+
+(defn- outcome
+  "[ID RESULT REASON] of a row, as arbace.c.run/result decides a run, the Go executable's in place of ci's."
+  [ref {:keys [id stage build st sum bytes fault detail goi]}]
+  (case stage
+    ("ok" "goi-error")
+    (let [g (or (longv goi) 0)]
+      (cond
+        ;; judge 2 before judge 4: goi's errors first, the build's outcome in the reason
+        (pos? g) [id :cgo-goi (str g " errors" (when (not= "ok" build) ", not built") ": " detail)]
+        (not= "ok" build) [id :cgo-build (str "go build: " detail)]
+        :else (run/result id ref [id "ok" "" "" ""] [id st sum bytes fault])))
+    "error" [id :cgo-raise detail]
+    "no-main" [id :cgo-no-main detail]
+    [id (keyword stage) detail]))
+
+(defn- klass [classes [_ r reason]]
+  (let [s (str (name r) " " reason)]
+    (some (fn [c] (when (some #(re-find % s) (:match c)) c)) classes)))
+
+(defn- idiom-bars
+  "The idiom bar's breaks of a measured row that built (§14.7, CR4b-Q9 (c)): [WHY ...]."
+  [{:keys [stage gofmt vet vetb own ownb unreach build]}]
+  (when (and (#{"ok" "goi-error"} stage) (= "ok" build))
+    (let [[gf v vb o ob u] (map longv [gofmt vet vetb own ownb unreach])]
+      (cond-> []
+        (and gf (pos? gf)) (conj (str "gofmt changes " gf " file(s)"))
+        (and u (pos? u)) (conj (str u " unreachable code finding(s) in a plain function"))
+        (and v vb (neg? v)) (conj "vet: the package does not type-check")
+        (and v vb (>= v 0) (> v vb)) (conj (str "vet " v " above cf2g's " vb " (Q9 (c): the package not above)"))
+        (and o ob (not (or (zero? o) (< o ob)))) (conj (str "own functions' vet " o ", cf2g's " ob " (Q9 (c): fewer, or none)"))))))
+
+(defn- pct [a b] (if (zero? (long b)) "-" (format "%.1f%%" (/ (* 100.0 (double a)) (double b)))))
+
+(defn- sums [rows]
+  (let [ms (filter #(#{"ok" "goi-error"} (:stage %)) (map :m rows))
+        s (fn [k] (reduce + 0 (keep #(let [n (longv (k %))] (when (and n (>= n 0)) n)) ms)))]
+    {:n (count rows) :pass (count (filter #(= :pass (:result %)) rows))
+     :classes (frequencies (keep #(some-> (:class %) :id) rows))
+     :plain (reduce + 0 (keep #(longv (:plain (:m %))) rows)) :total (reduce + 0 (keep #(longv (:total (:m %))) rows))
+     :rungs (reduce #(mapv + %1 %2) [0 0 0 0] (map #(rung-v (:rungs (:m %))) rows))
+     :gofmt-changed (count (filter #(some-> (longv (:gofmt %)) pos?) ms))
+     :vet [(s :vet) (s :vetb)] :vet-above (count (filter #(let [v (longv (:vet %)) b (longv (:vetb %))] (and v b (> v b))) ms))
+     :own [(s :own) (s :ownb)] :own-fewer-or-none (count (filter #(let [o (longv (:own %)) b (longv (:ownb %))] (and o b (or (zero? o) (< o b)))) ms))
+     :unreach (count (filter #(some-> (longv (:unreach %)) pos?) ms)) :measured (count ms)}))
+
+(defn- line [label {:keys [n pass classes plain total rungs gofmt-changed vet vet-above own own-fewer-or-none unreach measured]}]
+  (format "%-24s %5d tests, %5d pass; %s; plain %d of %d (%s), P3/P2/P1/M %s; gofmt changed %d; vet %d (cf2g %d), above in %d; own %d (cf2g %d), fewer or none in %d of %d; unreach %d"
+          label n pass (if (empty? classes) "no class" (str/join ", " (map (fn [[k v]] (str (name k) " " v)) (sort-by (comp - val) classes))))
+          plain total (pct plain total) (str/join "/" rungs) gofmt-changed (first vet) (second vet) vet-above (first own) (second own)
+          own-fewer-or-none measured unreach))
+
+(defn- counts-of [{:keys [plain total rungs goi gofmt vet vetb own ownb unreach]}]
+  (into {} (remove (comp nil? val)
+                   {:plain (longv plain) :total (longv total) :rungs (when (seq rungs) (when (not= "-" rungs) (rung-v rungs)))
+                    :goi (longv goi) :gofmt (longv gofmt) :vet (when (longv vet) [(longv vet) (longv vetb)])
+                    :own (when (longv own) [(longv own) (longv ownb)]) :unreach (longv unreach)})))
+
+(defn- judge [[work reff cirecf cgoclf ciclf arch cgorecf & more]]
+  (let [record (some #{"--record"} more)
+        subset (some #{"--subset"} more)
+        corpora (remove #{"--record" "--subset" ""} more)
+        _ (when (and record subset)
+            (binding [*out* *err*] (println "cgo judge: --record records whole corpora, not a subset (--only, --sample)")) (System/exit 2))
+        refs (into {} (map (juxt :id identity) (read-all-forms reff)))
+        cirec (into {} (map (juxt first identity) (read-string (slurp cirecf))))
+        cgocl (read-string (slurp cgoclf))
+        cicl (read-string (slurp ciclf))
+        ci-class (fn [[id r reason]] (some (fn [c] (when (some #(re-find % (str (name r) " " reason)) (:match c)) (:id c))) cicl))
+        inherited (some #(when (= :ci-record (:id %)) %) cgocl)
+        unrecorded (some #(when (= :ci-unrecorded (:id %)) %) cgocl)
+        rows (vec (for [r (tsv (str work "/rows.tsv"))
+                        :let [m (row-map r) [id res reason] (outcome (get refs (:id m)) m)
+                              cr (get cirec id)
+                              c (cond (= :pass res) nil
+                                      (nil? cr) unrecorded
+                                      (not= :pass (second cr)) inherited
+                                      :else (klass cgocl [id res reason]))]]
+                    {:id id :m m :result (if (= :pass res) :pass :fail) :raw res :reason reason :class c
+                     :ci (second cr) :ci-class (when (and cr (not= :pass (second cr))) (ci-class cr))
+                     :bars (idiom-bars m)}))
+        old (let [f (java.io.File. ^String cgorecf)] (when (.exists f) (:tests (read-string (slurp f)))))
+        in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
+        now (into {} (map (juxt :id identity) rows))
+        old-in (filter #(in? (first %)) old)
+        fails (concat
+               (for [{:keys [id result raw reason class ci]} rows :when (= :fail result)
+                     :when (or (nil? class) (and (= :pass ci) (not= :design (:kind class))))]
+                 [id (str (name raw) " " reason (if class (str " [" (name (:id class)) "]") " [no class]"))])
+               (for [{:keys [id bars]} rows :when (seq bars)] [id (str "idiom: " (str/join "; " bars))])
+               (for [[id r] old-in :let [n (get now id)] :when (and n (= :pass r) (not= :pass (:result n)))]
+                 [id (str "regression: recorded pass in " cgorecf ", now " (name (:raw n)) " " (:reason n))])
+               (when-not subset
+                 (for [[id] old-in :when (not (contains? now id))] [id (str "absent from the run (recorded in " cgorecf ")")]))
+               ;; GTS81 (a): test/c/controls.edn's :run controls whose subject ran: its Go run against the reference's run fails
+               (for [{:keys [id subject reference]} (run/controls :run)
+                     :let [n (get now subject) ref (get refs reference)]
+                     :when (and n ref (#{"ok" "goi-error"} (:stage (:m n))) (= "ok" (:build (:m n))))
+                     :let [m (:m n) r (run/result subject ref [subject "ok" "" "" ""] [subject (:st m) (:sum m) (:bytes m) (:fault m)])
+                           _ (println (str "cgo judge: control " id " (" subject " against " reference "'s run): "
+                                           (if (= :pass (second r)) "passes: the judge passes what differs" "differs, as a control must")))]
+                     :when (= :pass (second r))]
+                 [id "control passed (test/c/controls.edn)"]))
+        improved (for [[id r] old-in :let [n (get now id)] :when (and n (not= :pass r) (= :pass (:result n)))] id)]
+    (spit (str work "/results.edn")
+          (str "[\n" (str/join "\n" (map (fn [{:keys [id result class reason ci-class]}]
+                                           (pr-str [id result (some-> class :id) (if (= :pass result) "" reason) ci-class])) rows)) "\n]\n"))
+    (doseq [c corpora :let [rs (filter #(str/starts-with? (:id %) (str c "/")) rows)] :when (seq rs)]
+      (println (line c (sums rs))))
+    (let [t (sums rows)]
+      (println (str "core.kernel cgo: " (line "all" t)))
+      (when (seq improved) (println (count improved) "recorded non-passes now pass (re-record):" (pr-str (vec (take 10 improved)))))
+      (when record
+        (spit cgorecf
+              (str ";; CR4b over C's run corpora (doc/core/SPEC.md §14.7; bin/core-kernel cgo --record), on " arch ": each program's\n"
+                   ";; package (cf2g's with its plain functions printed from the structured unit) built and run, judged as ci's check judges\n"
+                   ";; a run; [ID RESULT CLASS COUNTS], the classes test/core/cgo-divergences.edn's (:ci-record: ci's own record does not\n"
+                   ";; pass it, ci's class beside); the idiom counts as bin/lib/core/go-idiom measures them (vet [ours cf2g's], own: the\n"
+                   ";; program's own functions'). Generated.\n"
+                   (pr-str (assoc (dissoc t :measured) :arch arch)) "\n"
+                   "{:tests [\n"
+                   (str/join "\n" (map (fn [{:keys [id result class ci-class m]}]
+                                         (pr-str (cond-> [id result (some-> class :id) (counts-of m)] ci-class (conj ci-class)))) (sort-by :id rows)))
+                   "\n]}\n"))
+        (println "core.kernel cgo: recorded" cgorecf)))
+    (doseq [[id why] (take 60 fails)] (println (str "   FAIL " id "\t" why)))
+    (when-let [f (not-empty (System/getenv "GATE_FAIL_LINES"))]
+      (spit f (apply str (map (fn [[id why]] (str "FAIL " id "\t" why "\n")) fails)) :append true))
+    (println (str "core.kernel cgo: " (count fails) " failing"))
+    (System/exit (if (seq fails) 1 0))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls
+
+(defn- replace-first
+  "x with the first subform for which (pred f) holds replaced by (f2 f); [x' replaced?]. Lists, vectors and their metadata kept."
+  [pred f2 x]
+  (cond
+    (pred x) [(f2 x) true]
+    (or (seq? x) (vector? x))
+    (let [[ys done] (reduce (fn [[acc done] y] (if done [(conj acc y) true] (let [[y' d] (replace-first pred f2 y)] [(conj acc y') d])))
+                            [[] false] x)
+          ys (if (vector? x) ys (apply list ys))]
+      [(if (meta x) (with-meta ys (meta x)) ys) done])
+    :else [x false]))
+
+(defn- in-func
+  "forms with (g (go/func NAME ...)) in place of that function's form; [forms' found?]."
+  [forms ^String fname g]
+  (let [hit? #(and (seq? %) (= 'go/func (first %)) (= fname (str (second %))))]
+    [(mapv #(if (hit? %) (g %) %) forms) (boolean (some hit? forms))]))
+
+(defn- write-pkg! [^String dir r forms n]
+  (let [d (java.io.File. dir)]
+    (.mkdirs (java.io.File. d "cf2g"))
+    (spit (java.io.File. d "prog.go") (cf2g/go-text forms))
+    (spit (java.io.File. d "prog.nodes") (:text r))
+    (spit (java.io.File. d "own.txt") (str (str/join "\n" (:own r)) "\n"))
+    (spit (java.io.File. d "own-cf2g.txt") (str (str/join "\n" (:own-cf2g r)) "\n"))
+    (spit (java.io.File. d "cf2g/prog.go") (cf2g/go-text (first (cf2g/translate (:cmds r) "main" (str "arbace/progs/" n)))))))
+
+(def ^:private order {:M 0 :P1 1 :P2 2 :P3 3})
+
+(defn admission-refusals
+  "The rungs claimed (FUNCTION -> :P3|:P2|:P1|:M) against the census of the unit raised afresh: [[FUNCTION WHY] ...] for each
+  claim above the census's rung (its causes named)."
+  [unit claims]
+  (let [fs (into {} (map (juxt :name identity) (:functions (census/census unit))))]
+    (vec (for [[n c] (sort-by key claims) :let [f (get fs n)]
+               :when (or (nil? f) (> (long (order c)) (long (order (:rung f)))))]
+           [n (if f
+                (str "claimed " (name c) ", the census places it " (name (:rung f)) " ("
+                     (str/join ", " (map name (concat (:machine f) (:p2 f) (when (= :P3 c) (:p3 f))))) ")")
+                (str "claimed " (name c) ", no function of the unit"))]))))
+
+(defn- controls [[root out]]
+  (let [h (host/load-host (str root "/test/c/host"))
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        res (java.util.ArrayList.)
+        note! (fn [nm ok? msg] (println (str "   " (if ok? "ok  " "FAIL") " control " nm ": " msg)) (.add res (str nm "\t" (if ok? "ok" "FAIL") "\t" msg)))
+        tu (cs/read-tu h ["-std=gnu23"] root "test/core/kernel/c-sample.c")
+        r (cgo/translate-program tu lib "main" "arbace/progs/ctl")
+        forms (:forms r)
+        _ (when-not (some #{"twice"} (:plain r)) (throw (ex-info "c-sample.c's twice is not plain: the controls need it" {:plain (:plain r)})))
+        base-errs (cgo/goi-check forms root)
+        _ (note! "goi-base" (empty? base-errs) (if (empty? base-errs) "the sample's package checks (no error)" (str "goi on the unchanged package: " (first base-errs))))
+        _ (write-pkg! (str out "/base") r forms "ctl")
+        ;; const: twice's constant 2 made 3 (its run must differ from ci's: the driver's judge)
+        [cforms found] (in-func forms "twice" #(first (replace-first (fn [x] (= 2 x)) (fn [_] 3) %)))
+        _ (when-not (and found (not= cforms forms)) (throw (ex-info "no constant 2 in twice's Go form" {})))
+        _ (write-pkg! (str out "/const") r cforms "ctl")
+        ;; unreach: a panic before twice's first statement (vet's unreachable code, inside a plain function)
+        [uforms _] (in-func forms "twice" (fn [f] (let [[hd nm ps & body] f] (with-meta (apply list hd nm ps (list 'panic "cgo control: unreachable") body) (meta f)))))
+        _ (write-pkg! (str out "/unreach") r uforms "ctl")
+        ;; type: an integer constant of twice's made a string: goi's checker must report it
+        [tforms _] (in-func forms "twice" #(first (replace-first (fn [x] (and (integer? x) (not (zero? (long x))))) (fn [_] "cgo control") %)))
+        terrs (cgo/goi-check tforms root)
+        _ (note! "type" (seq terrs) (if (seq terrs) (str "refused by goi's checker: " (first terrs)) "goi's checker accepts a string where twice's integer stands"))
+        ;; admit: cstruct-cases.c's walk (its local's address taken) admitted at P2 by force; the census refuses it
+        ctu (cs/read-tu h ["-std=gnu23"] root "test/core/kernel/cstruct-cases.c")
+        unit (cs/raise [ctu] "prog")
+        claims (:rungs (cgo/plain-only ctu))
+        real (admission-refusals unit claims)
+        _ (note! "admit-base" (empty? real) (if (empty? real) (str "the raiser's rungs within the census's: " (pr-str (into (sorted-map) claims))) (str "refused: " (pr-str real))))
+        _ (when-not (= :P1 (:rung (some #(when (= "walk" (:name %)) %) (:functions (census/census unit)))))
+            (throw (ex-info "cstruct-cases.c's walk is not P1 in the census: the admission control needs a local that escapes" {})))
+        forced (admission-refusals unit (assoc claims "walk" :P2))]
+    (note! "admit" (seq forced) (if (seq forced) (str "refused by the census: " (ffirst forced) " " (second (first forced))) "the census admits walk at P2"))
+    (spit (str out "/controls.tsv") (str (str/join "\n" res) "\n"))
+    (shutdown-agents)
+    (System/exit 0)))
+
+(defn -main [& args]
+  (case (first args)
+    "judge" (judge (rest args))
+    "controls" (controls (rest args))
+    (do (println "core.cgo: judge WORK REF CI-RECORD CGO-CLASSES CI-CLASSES ARCH CGO-RECORD [--record] [--subset] CORPUS... | controls ROOT OUT")
+        (System/exit 2))))
