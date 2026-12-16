@@ -18,9 +18,9 @@
 # Before the front, the layout judge (test/core/c2r.ae's layout, §15.5 judge 3, c2r's own; rust-front's front evaluates the
 # lines too since G8 closed, refusing a false one as rustc's E0080):
 # each repr(C) struct's and union's layout computed from the printed members, every layout line's numbers held to it. A
-# program whose text needs a gap of rust-front's still open (§15.5: G4 a float to integer cast; G1,
-# G2, G3 and G5 closed) runs too: equal is a pass (the gap not reached), a run faulting at the gap (G4: ci lacks rsi's
-# __builtin_ldexpl) is classed c2r-judge-gap with its fault line, any other difference the run's. C2R_WRAP=widen prints C's
+# program whose text needs a gap of rust-front's still open (§15.5's live gaps, c2r_live_gaps: G6 a variadic definition, G7 the
+# std-linked mode; G1-G5 and G8 closed) runs too: equal is a pass (the gap not reached), the front's refusal of it classed
+# c2r-judge-gap with the front's line, any other difference the run's (G4's fault match went with G4, fcb30d289). C2R_WRAP=widen prints C's
 # + - * through a wider type's operators instead of wrapping_*: an interim mode only, never the default nor a recorded row.
 #
 # c2r-sample: test/core/kernel/c2r-rung1.c, c2r-statics.c, c2r-pointers.c and c2r-bitfields.c (by path), then CR4b's sample test/core/kernel/cgo-sample.txt
@@ -65,6 +65,11 @@ c2r_route() {
   core=$("$root/bin/rust-front" c2r-core stage) || { echo "core-kernel c2r: no rust-c2r-core pack (bin/rust-front c2r-core stage)" >&2; return 1; }
   export RF_CORE_NATIVE=$core
 }
+
+# c2r_live_gaps GAPS: of the raiser's GAPS column (G1,G4,...), the gaps of rust-front's still open (§15.5: G6 a C-variadic
+# definition, G7 the std-linked mode), comma-separated, or - when none (a closed gap the raiser still names is no gap: G4,
+# closed at fcb30d289)
+c2r_live_gaps() { local g; g=$(tr ',' '\n' <<< "$1" | grep -xE 'G6|G7' | paste -sd, -); echo "${g:--}"; }
 
 # c2r_fault ST FAULT: whether a run faulted: a status of 128 or more (a signal's; ci's runners end a C program's raise() and
 # abort() by exit 128+N) or a fault line
@@ -117,7 +122,7 @@ c2r_lone() {
 # differs; killed: a run stopped from outside). A timeout of a test ci's record passes is run again once
 c2r_run_one() {
   local cw=$1 n=$2 bw=$1/judge id gp cr ci v d f
-  id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv"); gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
+  id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv"); gp=$(c2r_live_gaps "$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")")
   # the Rust program's budget C2R_BUDGET_FACTOR (default 8) times ci's: rust-front's route stops at runtime MIR before the
   # optimizations (no inlining: each wrapping_* and pointer method a call of core's body under cirun; fft and bisect 15-20x).
   # 4 until slice 3: compcert/fft's Rust ran 31 s (round 3) and 40.5 s alone on the VM loaded (2026-12-16), ci's budget 10 s
@@ -131,9 +136,6 @@ c2r_run_one() {
     # a run where both sides fault is not a pass (the user, 2026-12-16): no verdict, each side's evidence
     if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')"
     else v=equal d="status ${ci%%$'\t'*}$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")"; fi
-  # a gap the text needs (G4: rsi's saturating cast calls __builtin_ldexpl, which ci lacks) classed only by its own evidence, the
-  # run's fault naming it; any other difference is the run's
-  elif [ "$gp" != - ] && grep -q 'undefined function __builtin_ldexpl' <<< "$f"; then v=gap d="c2r-judge-gap $gp: the run faults at the gap (${f:0:140})"
   else v=differs d="rust $(tr '\t' ' ' <<< "$cr" | cut -c1-120); ci $(tr '\t' ' ' <<< "$ci" | cut -c1-120)"; fi
   printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$v" "$d" "$cr" "$(cut -f1 <<< "$ci") $(cut -f4 <<< "$ci")" > "$bw/$n/verdict"
 }
@@ -161,7 +163,7 @@ c2r_judge() {
   for n in "$@"; do
     grep -qx "$n" "$bw/killed.txt" && continue
     grep -q "^$n"$'\t' "$bw/verdict.tsv" && continue
-    gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
+    gp=$(c2r_live_gaps "$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")")
     if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then
       # a program needing a gap of rust-front's (SPEC §15.5) is classed, never passed nor failed by the run
       if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s: %s\t-\t-\t-\t-\t-\n' "$n" "$gp" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-160)" >> "$bw/verdict.tsv"
@@ -184,7 +186,7 @@ c2r_judge() {
   for n in "${ids[@]}"; do
     grep -qx "$n" "$bw/killed.txt" && continue
     grep -q "^$n"$'\t' "$bw/verdict.tsv" && continue
-    gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
+    gp=$(c2r_live_gaps "$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")")
     if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then
       if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s (front ready; ci: %s)\t-\t-\t-\t-\t-\n' "$n" "$gp" "$(grep -m1 "^ci-batch: $n " "$bw/ci-batch.log" | cut -c1-120)" >> "$bw/verdict.tsv"
       else printf '%s\trefused\tci: %s\t-\t-\t-\t-\t-\n' "$n" "$(grep -m1 "^ci-batch: $n " "$bw/ci-batch.log" | cut -c1-200)" >> "$bw/verdict.tsv"; fi
