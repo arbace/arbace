@@ -113,6 +113,278 @@
   [t]
   (walk/postwalk (fn [x] (if-let [h (and (seq? x) (holes (first x)))] (apply h (rest x)) x)) t))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the bodies (SPEC.md §12.5, FL1 (b)): each value or effect kind's body, one text read by both halves. A body is Go forms over
+;; the holes, with staged forms decided by the attributes (their binding time: known when the unit loads, constants to the
+;; compiler) and macros (body-macros) that expand into them:
+;;   ($i N) ($f N) ($w N)   the N-th operand of class i, f, w: the compiler's Go expression, the evaluator's register
+;;   ($s :K) ($n :K) ($n T :K) ($u64 :K)
+;;                          an attribute as a string, an int64 (of Go type T where it meets one), the unsigned bits of an int64
+;;   ($wt :K) ($wconst :T :V) ($global :K) ($slot C :K)
+;;                          a wide type, a wide constant, a static's address, a slot's place (C :i or :f)
+;;   ($M) ($t) ($fr) ($base) ($vaa)
+;;                          the memory, the thread, the frame, the frame's base, the variadic area
+;;   (static [T] E)         E computed from the attributes alone (the compiler's constant, the evaluator's load-time value)
+;;   (static-case E [V ...] BODY ... :else BODY) (static-if E A B)
+;;                          a choice by the attributes: the compiler takes it, the evaluator takes it when the operation loads
+;;   (let-stable C [?v E] BODY) (let-bind C [?v E] BODY)
+;;                          E named: the compiler binds a temporary of class C when E is not stable (always: let-bind), cf2g's
+;;   (then S ... V) (effect S ...)
+;;                          statements, then the value V; an effect's statements
+;; The statics' functions (sWidth ...) have two readings, the compiler's here (static-fns) and the evaluator's Go (coreflat).
+
+(defn- bit-width
+  "[n signed] of a _BitInt type sN/uN (and gcc's wide bit-field types), nil for the others (cf2g's)."
+  [^String t]
+  (when (and (>= (count t) 2) (#{\s \u} (first t)) (not (#{"u8" "u16" "u32" "u64"} t))
+             (every? #(Character/isDigit (char %)) (subs t 1)))
+    [(Long/parseLong (subs t 1)) (= \s (first t))]))
+
+(def static-fns
+  "The statics' functions over attribute values, the compiler's reading (the evaluator's: coreflat's Go functions of these names)."
+  {'sBitN (fn [t] (if-let [[n] (bit-width t)] n 0))
+   'sBitSigned (fn [t] (boolean (second (bit-width t))))
+   'sUnsigned (fn [t] (if-let [[n s] (bit-width t)] (and (pos? n) (not s)) (contains? #{"u8" "u16" "u32" "u64" "b" "p"} t)))
+   'sWidth (fn [t] (if-let [[n] (bit-width t)] (if (pos? n) n 64) (case t ("i8" "u8" "b") 8 ("i16" "u16") 16 ("i32" "u32") 32 64)))
+   'sStoreWidth (fn [t] (let [t (if-let [[n] (bit-width t)]
+                                  (if (pos? n) (cond (<= n 8) "u8" (<= n 16) "u16" (<= n 32) "u32" :else "u64") t)
+                                  t)]
+                          (case t ("i8" "u8" "b") 8 ("i16" "u16") 16 ("i32" "u32") 32 64)))
+   'sWideFloat (fn [t] (contains? #{\q \d} (first t)))})
+
+(def body-macros
+  "The bodies' macros: a name and a function of its argument forms to a body form."
+  {'norm (fn [t e]
+           (list 'static-case t
+                 ["i8"] (list 'conv 'int64 (list 'conv 'int8 e))
+                 ["u8"] (list 'conv 'int64 (list 'conv 'uint8 e))
+                 ["i16"] (list 'conv 'int64 (list 'conv 'int16 e))
+                 ["u16"] (list 'conv 'int64 (list 'conv 'uint16 e))
+                 ["i32"] (list 'conv 'int64 (list 'conv 'int32 e))
+                 ["u32"] (list 'conv 'int64 (list 'conv 'uint32 e))
+                 ["b"] (list 'ci/Bool e)
+                 :else (let [sh (list 'static (list '- 64 (list 'sBitN t)))]
+                         (list 'static-if (list 'and (list '> (list 'sBitN t) 0) (list '< (list 'sBitN t) 64))
+                               (list 'static-if (list 'sBitSigned t)
+                                     (list '>> (list '<< e sh) sh)
+                                     (list 'conv 'int64 (list '>> (list '<< (list 'conv 'uint64 e) sh) sh)))
+                               e))))
+   'load (fn [t a]
+           (let [ua (list 'conv 'uint64 a)]
+             (list 'static-case t
+                   ["i8"] (list 'conv 'int64 (list 'conv 'int8 (list '.Load8 '($M) ua)))
+                   ["u8" "b"] (list 'conv 'int64 (list '.Load8 '($M) ua))
+                   ["i16"] (list 'conv 'int64 (list 'conv 'int16 (list '.Load16 '($M) ua)))
+                   ["u16"] (list 'conv 'int64 (list '.Load16 '($M) ua))
+                   ["i32"] (list 'conv 'int64 (list 'conv 'int32 (list '.Load32 '($M) ua)))
+                   ["u32"] (list 'conv 'int64 (list '.Load32 '($M) ua))
+                   ["i64" "u64" "p"] (list 'conv 'int64 (list '.Load64 '($M) ua))
+                   :else (list 'ci/Load '($M) t ua))))
+   'store (fn [t a x]
+            (let [ua (list 'conv 'uint64 a)]
+              (list 'static-case (list 'sStoreWidth t)
+                    [8] (list '.Store8 '($M) ua (list 'conv 'uint8 x))
+                    [16] (list '.Store16 '($M) ua (list 'conv 'uint16 x))
+                    [32] (list '.Store32 '($M) ua (list 'conv 'uint32 x))
+                    :else (list '.Store64 '($M) ua (list 'conv 'uint64 x)))))
+   'bin-int (fn [op t a b]
+              (let [w (list 'sWidth t)
+                    umask (list 'static-if (list '< w 64) (list 'static 'uint64 (list '- (list '<< 1 w) 1)) 18446744073709551615N)
+                    smin (list 'static-if (list '< w 64) (list 'static (list '- (list '<< 1 (list '- w 1)))) Long/MIN_VALUE)
+                    smask (list 'static-if (list '<= w 32) 31 63)
+                    cnt (list 'conv 'uint (list 'bit-and b smask))
+                    nr (fn [e] (list 'norm t e))]
+                (list 'static-case op
+                      ["add"] (nr (list '+ a b))
+                      ["sub"] (nr (list '- a b))
+                      ["mul"] (nr (list '* a b))
+                      ["and"] (nr (list 'bit-and a b))
+                      ["or"] (nr (list 'bit-or a b))
+                      ["xor"] (nr (list 'bit-xor a b))
+                      ["div"] (list 'static-if (list 'sUnsigned t) (nr (list 'ci/UDiv a b umask)) (nr (list 'ci/SDiv a b smin)))
+                      ["rem"] (list 'static-if (list 'sUnsigned t) (nr (list 'ci/URem a b umask)) (nr (list 'ci/SRem a b smin)))
+                      ["shl"] (nr (list '<< a cnt))
+                      ["shr"] (list 'static-if (list 'sUnsigned t)
+                                    (nr (list 'conv 'int64 (list '>> (list 'static-if (list '< w 64)
+                                                                          (list 'bit-and (list 'conv 'uint64 a) umask)
+                                                                          (list 'conv 'uint64 a))
+                                                                    cnt)))
+                                    (nr (list '>> a cnt))))))
+   'cmp-op (fn [op a b]
+             (list 'static-case op
+                   ["eq"] (list '== a b) ["ne"] (list '!= a b) ["lt"] (list '< a b)
+                   ["le"] (list '<= a b) ["gt"] (list '> a b) ["ge"] (list '>= a b)))
+   'uw (fn [t e] (list 'static-if (list 'sUnsigned t) (list 'conv 'uint64 e) e))
+   'u64p (fn [t e] (list 'static-if (list 'or (list '== t "u64") (list '== t "p")) (list 'conv 'uint64 e) e))
+   'fround (fn [f32 e] (list 'static-if f32 (list 'crt/F32ToF64 (list 'crt/F64ToF32 e)) (list 'conv 'float64 e)))
+   'fop (fn [op a b]
+          (list 'static-case op
+                ["add"] (list 'crt/FAdd a b) ["sub"] (list 'crt/FSub a b) ["mul"] (list 'crt/FMul a b) ["div"] (list 'crt/FDiv a b)))})
+
+(def bodies
+  "Each value and effect kind's body (the statement kinds, cf.label, cf.br and cf.indirect-br, are control: each half's own)."
+  '{i       ($n :value)
+    f       (math/Float64frombits ($u64 :bits))
+    w       ($wconst :ty :value)
+    il      ($slot :i :slot)
+    fl      ($slot :f :slot)
+    is      (let-stable :i [?v ($i 0)] (then (set! ($slot :i :slot) ?v) ?v))
+    fs      (let-stable :f [?v ($f 0)] (then (set! ($slot :f :slot) ?v) ?v))
+    fp      (+ ($base) ($n :offset))
+    g       ($global :static)
+    fa      (static (+ 4194304 (* 16 ($n :fn))))
+    ld      (load ($s :ty) ($i 0))
+    fld     (static-case ($s :ty)
+              ["f16"] (crt/F16ToF64 (.Load16 ($M) (conv uint64 ($i 0))))
+              ["f32"] (crt/F32ToF64 (.LoadF32 ($M) (conv uint64 ($i 0))))
+              :else (.LoadF64 ($M) (conv uint64 ($i 0))))
+    wld     (.LoadWide ($M) (conv uint64 ($i 0)) ($wt :ty))
+    st      (let-bind :i [?x (norm ($s :ty) ($i 1))] (then (store ($s :ty) ($i 0) ?x) ?x))
+    fst     (let-bind :f [?x (static-case ($s :ty) ["f32"] (fround true ($f 1)) ["f16"] (crt/F16ToF64 (crt/F64ToF16 ($f 1))) :else ($f 1))]
+              (then (static-case ($s :ty)
+                      ["f32"] (.StoreF32 ($M) (conv uint64 ($i 0)) (crt/F64ToF32 ?x))
+                      ["f16"] (.Store16 ($M) (conv uint64 ($i 0)) (crt/F64ToF16 ?x))
+                      :else (.StoreF64 ($M) (conv uint64 ($i 0)) ?x))
+                    ?x))
+    wst     (let-bind :w [?x (.Norm ($wt :ty) ($w 1))] (then (.StoreWide ($M) (conv uint64 ($i 0)) ($wt :ty) ?x) ?x))
+    bld     (ci/BitLoad ($M) ($s :ty) (conv uint64 ($i 0)) ($n uint :offset) ($n uint :width) (static (!= ($n :signed) 0)))
+    wbld    (.LoadWideBits ($M) (conv uint64 ($i 0)) ($n uint :offset) ($n uint :width) ($wt :ty))
+    bst     (let-bind :i [?v (ci/BitStore ($M) ($s :ty) (conv uint64 ($i 0)) ($i 1) ($n uint :offset) ($n uint :width) (static (!= ($n :signed) 0)))] ?v)
+    wbst    (let-bind :w [?v (.StoreWideBits ($M) (conv uint64 ($i 0)) ($n uint :offset) ($n uint :width) ($wt :ty) ($w 1))] ?v)
+    copy    (let-stable :i [?d ($i 0)] (then (.Move ($M) (conv uint64 ?d) (conv uint64 ($i 1)) ($n uint64 :size)) ?d))
+    zero    (let-bind :i [?d ($i 0)] (then (.Fill ($M) (conv uint64 ?d) 0 ($n uint64 :size)) ?d))
+    adds    (+ ($i 0) (* ($i 1) ($n :scale)))
+    pdiff   (static-if (== ($n :size) 0) (- ($i 0) ($i 1)) (/ (- ($i 0) ($i 1)) ($n :size)))
+    alloca  (let-bind :i [?v (ci/AllocaT ($t) ($i 0))] ?v)
+    vlarestore (then (when (!= ($slot :i :slot) 0) (set! (.-SP ($t)) (conv uint64 ($slot :i :slot)))) 0)
+    vlamark (then (ci/VlaMarkAt ($t) (addr ($slot :i :slot)) ($slot :i :last)) 0)
+    vlalloc (let-bind :i [?v (ci/VlaAllocAt ($t) (addr ($slot :i :start)) (addr ($slot :i :end)) (addr ($slot :i :last)) ($i 0))] ?v)
+    cv      (norm ($s :ty) ($i 0))
+    f2i     (ci/F2IConv ($s :ty) ($f 0))
+    i2f     (static-if (!= ($n :f32) 0) (conv float64 (conv float32 (u64p ($s :ty) ($i 0)))) (conv float64 (u64p ($s :ty) ($i 0))))
+    r32     (fround true ($f 0))
+    r16     (crt/F16ToF64 (crt/F64ToF16 ($f 0)))
+    w2i     (norm ($s :ty) (conv int64 (.Uint64 ($wt :from) ($w 0))))
+    w2f     (static-case ($n :mode)
+              [1] (conv float64 (.Float32 ($wt :from) ($w 0)))
+              [2] (crt/F16ToF64 (.Float16 ($wt :from) ($w 0)))
+              :else (.Float64 ($wt :from) ($w 0)))
+    i2w     (static-if (sUnsigned ($s :from)) (crt/WFromUint64 ($wt :ty) (conv uint64 ($i 0))) (crt/WFromInt64 ($wt :ty) ($i 0)))
+    w2w     (.Conv ($wt :ty) ($w 0) ($wt :from))
+    f2w     (crt/WFromFloat64 ($wt :ty) ($f 0))
+    bin     (bin-int ($s :op) ($s :ty) ($i 0) ($i 1))
+    wbin    (static-case ($s :op)
+              ["add"] (.Add ($wt :ty) ($w 0) ($w 1)) ["sub"] (.Sub ($wt :ty) ($w 0) ($w 1)) ["mul"] (.Mul ($wt :ty) ($w 0) ($w 1))
+              ["and"] (.And ($wt :ty) ($w 0) ($w 1)) ["or"] (.Or ($wt :ty) ($w 0) ($w 1)) ["xor"] (.Xor ($wt :ty) ($w 0) ($w 1))
+              ["div"] (ci/WDiv ($wt :ty) ($w 0) ($w 1)) ["rem"] (ci/WRem ($wt :ty) ($w 0) ($w 1)))
+    wsh     (static-case ($s :op)
+              ["shl"] (.Shl ($wt :ty) ($w 0) (conv uint64 ($i 1)))
+              :else (.Shr ($wt :ty) ($w 0) (conv uint64 ($i 1))))
+    neg     (norm ($s :ty) (- ($i 0)))
+    bnot    (norm ($s :ty) (bit-not ($i 0)))
+    wneg    (.Neg ($wt :ty) ($w 0))
+    wnot    (.Not ($wt :ty) ($w 0))
+    fbin    (fround (static (!= ($n :f32) 0)) (fop ($s :op) ($f 0) ($f 1)))
+    fneg    (- ($f 0))
+    cmp     (ci/B (cmp-op ($s :op) (uw ($s :ty) ($i 0)) (uw ($s :ty) ($i 1))))
+    wcmp    (static-if (sWideFloat ($s :ty))
+              (ci/B (.CmpOp ($wt :ty) ($s :op) ($w 0) ($w 1)))
+              (ci/B (cmp-op ($s :op) (.Cmp ($wt :ty) ($w 0) ($w 1)) 0)))
+    fcmp    (ci/B (cmp-op ($s :op) ($f 0) ($f 1)))
+    lnot    (ci/B (== ($i 0) 0))
+    ftest   (ci/B (!= ($f 0) 0))
+    wtest   (ci/B (not (.IsZero ($wt :ty) ($w 0))))
+    va      ($vaa)
+    vplen   (conv int64 (len (.-VArgs ($fr))))
+    vaarg   (let-bind :i [?v (ci/VaArgAt ($M) ($i 0) ($n uint64 :size))] ?v)
+    labaddr (static (+ 6291456 ($n :label)))
+    trap    (let-bind :i [?v (ci/Trap ($s :message))] ?v)
+    vastart (effect (.Store64 ($M) (conv uint64 ($i 0)) (conv uint64 ($vaa))))
+    nop     (effect)})
+
+(def control-kinds "The statement kinds, each half's own (control: a label, a jump, an indirect jump)." '#{lab jmp igoto})
+
+(def ^:dynamic *bodies* "The bodies the halves read (a control's mutation rebinds it)." bodies)
+(def ^:dynamic *body-macros* "The macros the bodies' expansion reads (a control's mutation rebinds it)." body-macros)
+
+(defn expand
+  "A body with its macros expanded (*body-macros*), everywhere."
+  [x]
+  (cond
+    (and (seq? x) (contains? *body-macros* (first x))) (recur (apply (*body-macros* (first x)) (rest x)))
+    (seq? x) (apply list (map expand x))
+    (vector? x) (mapv expand x)
+    :else x))
+
+(def unknown ::unknown)
+
+(def ^:private attr-holes '#{$s $n $u64})
+
+(defn hole? [x] (and (seq? x) (symbol? (first x)) (.startsWith ^String (name (first x)) "$")))
+(defn hole-key "An attribute hole's key (its last element)." [h] (last h))
+
+(defn sval
+  "A static form's value, attr-of giving an attribute hole's value (or unknown); unknown when it needs one not known."
+  [x attr-of]
+  (letfn [(v [x]
+            (cond
+              (or (number? x) (string? x) (boolean? x)) x
+              (hole? x) (if (attr-holes (first x)) (attr-of x) (throw (ex-info (str "a static form reads the hole " (pr-str x)) {})))
+              (seq? x)
+              (let [[h & as] x]
+                (case h
+                  static (v (last x))
+                  and (reduce (fn [acc a] (let [y (v a)] (cond (= unknown acc) acc (= unknown y) y :else (and acc y)))) true as)
+                  or (reduce (fn [acc a] (let [y (v a)] (cond (= unknown acc) acc (= unknown y) y :else (or acc y)))) false as)
+                  (let [ys (map v as)]
+                    (if (some #(= unknown %) ys)
+                      unknown
+                      (case h
+                        + (apply + ys) * (apply * ys) - (apply - ys)
+                        << (bit-shift-left (first ys) (second ys))
+                        == (= (first ys) (second ys)) != (not= (first ys) (second ys))
+                        < (< (first ys) (second ys)) <= (<= (first ys) (second ys))
+                        > (> (first ys) (second ys)) >= (>= (first ys) (second ys))
+                        not (not (first ys))
+                        (if-let [f (static-fns h)]
+                          (apply f ys)
+                          (throw (ex-info (str "no static function " h) {}))))))))
+              :else (throw (ex-info (str "not a static form: " (pr-str x)) {}))))]
+    (v x)))
+
+(defn- case-pick
+  "The body a static-case's value picks, nil when none does and there is no :else."
+  [clauses value]
+  (loop [cs (seq clauses)]
+    (when cs
+      (let [[k b] cs]
+        (cond (= :else k) b
+              (some #(= value %) k) b
+              :else (recur (nnext cs)))))))
+
+(defn resolve-statics
+  "A body with every static choice and value attr-of decides taken (folded): what is left needs an attribute not known."
+  [x attr-of]
+  (cond
+    (and (seq? x) (= 'static-case (first x)))
+    (let [s (sval (second x) attr-of)]
+      (if (= unknown s)
+        (apply list 'static-case (second x) (map-indexed (fn [i y] (if (odd? i) (resolve-statics y attr-of) y)) (drop 2 x)))
+        (if-let [b (case-pick (drop 2 x) s)]
+          (recur b attr-of)
+          (throw (ex-info (str "static-case: no clause for " (pr-str s) " in " (pr-str (second x))) {:flat/no-clause s})))))
+    (and (seq? x) (= 'static-if (first x)))
+    (let [[_ c a b] x s (sval c attr-of)]
+      (if (= unknown s)
+        (list 'static-if c (resolve-statics a attr-of) (resolve-statics b attr-of))
+        (recur (if s a b) attr-of)))
+    (and (seq? x) (= 'static (first x)))
+    (let [s (sval x attr-of)] (if (= unknown s) x s))
+    (hole? x) x
+    (seq? x) (apply list (map #(resolve-statics % attr-of) x))
+    (vector? x) (mapv #(resolve-statics % attr-of) x)
+    :else x))
+
 (defn rows
   "The table: [KIND CLASS OP OPERAND-CLASSES ATTR-KEYS FIXED EVAL] a node kind of the raising's table, in its order."
   []

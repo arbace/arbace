@@ -48,6 +48,15 @@
 #                                         against gcc's record beside it; test/core/kernel/flat-results.edn (--record).
 #                                         CORE_KERNEL_THREADS (default 2: the raising), CORE_KERNEL_JOBS (default 4: the
 #                                         runs), GOMEMLIMIT (default 3GiB)
+#        bin/core-kernel flat-compile-sample
+#                                         the flat dialect's compiler (CR3, SPEC.md §12.5, arbace.kernel.flatc): c-sample.core
+#                                         compiled to Go forms, cf2g's of c-sample.nodes byte for byte (the forms and the Go
+#                                         text), and the negative controls (a macro of the bodies changed, a kind's body
+#                                         changed, the unit changed: each other forms) (seconds)
+#        bin/core-kernel flat-compile [--only LIST] [--corpus C,...]
+#                                         every program of C's run corpora built and raised (as flat's), its unit compiled and
+#                                         its node program translated by cf2g: the same forms; $work/flat-compile/compile.tsv.
+#                                         CORE_KERNEL_THREADS (default 2), GOMEMLIMIT (default 3GiB)
 #        bin/core-kernel flat-gen         go/arbace/coreflat/table.ae written from arbace.kernel.flat's table
 #        bin/core-kernel flat-build [--ensure]
 #                                         tools/flatrun built (bin/lib/core/flat-build)
@@ -257,6 +266,28 @@ run_flat() {
   awk -F'\t' '$2 == "differs" { bad = 1 } END { exit bad }' "$fw/flat.tsv"
 }
 
+# run_flat_compile [--only LIST] [--corpus C,...]: C's run corpora's programs built and raised (arbace.kernel.flat units, as
+# run_flat's), each unit compiled by arbace.kernel.flatc against cf2g's forms of its node program (no prebuilt library units)
+run_flat_compile() {
+  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local only= fw t0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --corpus) corpora=$2; shift 2 ;;
+      *) echo "core-kernel flat-compile: [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+    esac
+  done
+  t0=$(date +%s)
+  fw=$work/flat-compile; c_list "$fw" "$corpora" "$only" || return 1
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$fw" "$fw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  awk -F'\t' '$2 != "ok" { print "   not built " $1 ": " $2 }' "$fw/units.tsv"
+  awk -F'\t' '$2 == "ok" { print $1 }' "$fw/units.tsv" > "$fw/built.list"
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flatc compare "$root" "$fw" "$fw/built.list" "${CORE_KERNEL_THREADS:-2}"); local rc=$?
+  echo "core.kernel flat-compile: $(wc -l < "$fw/units.tsv") programs listed, $(wc -l < "$fw/built.list") built; $(( $(date +%s) - t0 )) s in all"
+  [ $rc = 0 ] && [ "$(wc -l < "$fw/units.tsv")" = "$(wc -l < "$fw/built.list")" ]
+}
+
 case ${1:-} in
   check) arbace_tool -m arbace.kernel check "$root" ;;
   mlir) shift; run_mlir "$@" ;;
@@ -269,9 +300,11 @@ case ${1:-} in
   flat-gen) arbace_tool -p "$root/test" -m arbace.kernel.flat gen "$root" ;;
   flat-build) shift; "$root/bin/lib/core/flat-build" "$@" ;;
   flat-sample) run_flat_sample ;;
+  flat-compile-sample) arbace_tool -p "$root/test" -m arbace.kernel.flatc sample "$root" ;;
+  flat-compile) shift; run_flat_compile "$@" ;;
   flat) shift; run_flat "$@" ;;
-  -h|--help) sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  -h|--help) sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, flat-sample, flat, read, print, succession)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, flat-sample, flat, flat-compile-sample, flat-compile, read, print, succession)" >&2; exit 2 ;;
 esac
