@@ -52,7 +52,10 @@
     (instance? Long x) x
     (instance? arbace.lang.BigInt x) x
     (instance? Integer x) (list 'd/int (long x))
-    (instance? Double x) (list 'd/double (Double/toString x))
+    ;; a NaN by its bits: its sign and payload are the builder's (a negative NaN's sign bit, fbits), which "NaN" loses
+    (instance? Double x) (if (Double/isNaN x)
+                           (list 'd/nan (Double/doubleToRawLongBits x))
+                           (list 'd/double (Double/toString x)))
     (instance? java.math.BigDecimal x) (list 'd/bigdec (.toString ^java.math.BigDecimal x))
     (instance? arbace.lang.Ratio x) (list 'd/ratio (enc (numerator x)) (enc (denominator x)))
     (instance? java.math.BigInteger x) (list 'd/biginteger (str x))
@@ -69,7 +72,7 @@
     (= Object (class x)) (list 'd/obj (or (.get *objs* x) (let [n (.size *objs*)] (.put *objs* x n) n)))
     :else (refuse "a value of no kind the unit can hold: " (.getName (class x)) " " (pr-str x))))
 
-(def ^:private tags '#{d/meta d/int d/double d/bigdec d/ratio d/biginteger d/char d/rec d/obj d/tree-set d/hash-set d/array-list})
+(def ^:private tags '#{d/meta d/int d/double d/nan d/bigdec d/ratio d/biginteger d/char d/rec d/obj d/tree-set d/hash-set d/array-list})
 
 (defn undatum
   "A datum back to the value enc gave it from."
@@ -81,6 +84,7 @@
                    d/meta (with-meta (undatum (second x)) (undatum (nth x 2)))
                    d/int (int (second x))
                    d/double (Double/parseDouble (second x))
+                   d/nan (Double/longBitsToDouble (long (second x)))
                    d/bigdec (java.math.BigDecimal. ^String (second x))
                    d/ratio (/ (undatum (second x)) (undatum (nth x 2)))
                    d/biginteger (java.math.BigInteger. ^String (second x))
@@ -345,7 +349,19 @@
 
 (defn- void? [t] (or (nil? t) (= :void (:k (chk/unq t)))))
 
-(defn- same-type? [a b] (= (chk/unq a) (chk/unq b)))
+(defn- proto-flag
+  "A type as data with every function type's :proto a boolean: the checker keeps there, when the type was declared with a
+  parameter list, the declaration's parameter forms (names and lines), syntax that is no part of the type (6.7.7.4)."
+  [t]
+  (cond
+    (map? t) (into {} (for [[kk v] t] [kk (if (and (= kk :proto) (= :fn (:k t))) (boolean v) (proto-flag v))]))
+    (vector? t) (mapv proto-flag t)
+    :else t))
+
+(defn- same-type?
+  "a and b the same type, unqualified at the top, a function type's parameter forms aside (proto-flag): an implicit conversion
+  between them would convert nothing."
+  [a b] (= (proto-flag (chk/unq a)) (proto-flag (chk/unq b))))
 
 (defn rv
   "x, a raised expression [VALUE KIND TYPE], as a value: a place loaded, or (an array, a function) decayed, implicitly."
@@ -757,17 +773,28 @@
 (defn- tu-op
   "A translation unit: the main file (its rd's other keys as data) or a header unit (its key and its other keys). forms the
   checked forms, read the reader's: a top-level form ci's check-read rewrote (build/lower-asms, patch-fmt-fp) keeps the
-  reader's as data on its operation (:c.read)."
+  reader's as data on its operation (:c.read); a form the rewrite added (patch-fmt-fp's declaration of __ci_fmt_fp before
+  fmt_fp) is marked :c.inserted, which the print-back leaves out."
   [idx kind attrs forms read]
-  (when-not (= (count forms) (count read)) (refuse "the checked forms are not the read's, one for one"))
-  (emit! 'unit.tu [] (merge {:c.tu idx :c.kind kind} attrs) nil
-         #(vector (region (fn []
-                            (doseq [[f rf] (map vector forms read)]
-                              (raise-def f true)
-                              (when-not (identical? f rf)
-                                (count! :rewritten)
-                                (let [i (dec (.size *ops*))]
-                                  (.set *ops* i (with-attr (.get *ops* i) :c.read (enc rf)))))))))))
+  (let [pairs (loop [fs (seq forms) rs (seq read) nf (count forms) nr (count read) out []]
+                (cond
+                  (nil? fs) (if rs (refuse "the checked forms are not the read's, one for one") out)
+                  ;; more checked forms left than read ones: a rewritten form not identical to the read's next one is added
+                  (and (> nf nr) (or (nil? rs) (not (identical? (first fs) (first rs)))))
+                  (recur (next fs) rs (dec nf) nr (conj out [(first fs) ::inserted]))
+                  (nil? rs) (refuse "the checked forms are not the read's, one for one")
+                  :else (recur (next fs) (next rs) (dec nf) (dec nr) (conj out [(first fs) (first rs)]))))]
+    (emit! 'unit.tu [] (merge {:c.tu idx :c.kind kind} attrs) nil
+           #(vector (region (fn []
+                              (doseq [[f rf] pairs]
+                                (raise-def f true)
+                                (when-not (identical? f rf)
+                                  (let [i (dec (.size *ops*))]
+                                    (if (= ::inserted rf)
+                                      (do (count! :inserted)
+                                          (.set *ops* i (with-attr (.get *ops* i) :c.inserted true)))
+                                      (do (count! :rewritten)
+                                          (.set *ops* i (with-attr (.get *ops* i) :c.read (enc rf))))))))))))))
 
 (defn raise
   "A program's unit: tus the read-tu results of its files, in link order; name the program's (:source :program)."
@@ -945,8 +972,9 @@
              (binding [*rs* (IdentityHashMap.)]
                (let [body (fn [op] (lower-items (region-ops (first (regions-of op)))))
                      read-body (fn [op] (let [ops (region-ops (first (regions-of op)))]
-                                          (mapv (fn [o f] (if-let [rf (:c.read (attrs-of o))] (undatum rf) f))
-                                                (remove #(= 'type.layout (k/op-name %)) ops) (body op))))
+                                          (vec (for [[o f] (map vector (remove #(= 'type.layout (k/op-name %)) ops) (body op))
+                                                     :let [oa (attrs-of o)] :when (not (:c.inserted oa))]
+                                                 (if-let [rf (:c.read oa)] (undatum rf) f)))))
                      heads (filter #(= :header (:c.kind (attrs-of %))) ops)
                      main (first (filter #(= :main (:c.kind (attrs-of %))) ops))
                      a (attrs-of main)
@@ -996,9 +1024,10 @@
   (str/replace (str/join "\n" (map #(pr-str (build/unit-fragment %)) units)) #"Object@[0-9a-f]+" "Object@"))
 
 (defn- tkey
-  "A type as data (an encoded checker type), unqualified at the top: what the rules compare."
+  "A type as data (an encoded checker type), unqualified at the top, its function types' parameter forms dropped: what the
+  rules compare."
   [t]
-  (when (map? t) (dissoc t :q)))
+  (when (map? t) (proto-flag (dissoc t :q))))
 
 (def ^:private arith-kinds
   #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128 :bitint :enum
@@ -1302,6 +1331,8 @@
         dir (str root "/test/core/kernel/")
         nodes-ok (= (:nodes extra) (slurp (str dir "c-sample.nodes")))
         flat-ok (and nodes-ok (= (flat-text (:nodes extra) "c-sample") (slurp (str dir "c-sample.core"))))
+        tc (read-tu h [] root "test/core/kernel/cstruct-cases.c")
+        [cv cwhy] (if (= :ok (:status tc)) (judge (with-meta [tc] {:library true}) "cstruct-cases" (HashMap.)) [(:status tc) (:message tc)])
         dp (defs-problems root cen)
         emitted (set (map str (keys cen)))
         unseen (vec (for [o (:ops (defs root)) :when (not (emitted (str (:name o))))] (str (:name o))))]
@@ -1316,7 +1347,8 @@
                                  "CR2's raising of the lowered node program is not the committed c-sample.core")]
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
-     ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]]
+     ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]
+     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) "musl's regression cases (a function type's parameter forms, NaN's bits) judged by their fragment" (str (name cv) ": " cwhy))]]
     (for [[kind what expect] controls]
       (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
                            (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
@@ -1343,10 +1375,12 @@
           (doseq [p dp] (println (str "   DEFS " p)))
           (System/exit (if (and (empty? dp) (every? #(not= :fail (second %)) rows) (every? #(not= :throw (second %)) rows)) 0 1)))
     ;; musl ROOT WORK THREADS [STEP]: musl's sources (arbace.c.musl/sources, CI_MUSL's tree), each a unit of one translation
-    ;; unit judged by its fragment; STEP: every STEP-th source
+    ;; unit judged by its fragment; STEP: every STEP-th source; CSTRUCT_ONLY: a list of sources (src/math/j0.c,...) alone
     "musl" (let [[_ root work threads step] args
                  h (host/load-host (str root "/test/c/host"))
-                 srcs (take-nth (Long/parseLong (or step "1")) ((requiring-resolve 'arbace.c.musl/sources) root))
+                 only (when-let [o (System/getenv "CSTRUCT_ONLY")] (set (remove str/blank? (str/split o #"[, ]+"))))
+                 srcs (cond->> (take-nth (Long/parseLong (or step "1")) ((requiring-resolve 'arbace.c.musl/sources) root))
+                        only (filter only))
                  jobs (vec (for [src srcs] [src #(read-musl h root src) true]))
                  t0 (System/currentTimeMillis)
                  rows (run-jobs jobs (Long/parseLong threads))
