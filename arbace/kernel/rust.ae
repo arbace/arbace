@@ -1,0 +1,190 @@
+(ns arbace.kernel.rust
+  "Rust's programs on the core (CR5; doc/core/SPEC.md §13.4), the composed path: each program's IR (its codegen unit x.ll and
+  its allocator shim shim.ll, as bin/lib/rsi/check lays them out) lowered as rsi's ci route lowers it (arbace.rust.run/lower-ll:
+  arbace.cpp.lower/lower-file, *ci* left false, no pre-pass: std's runtime-forms is the runtime's), each lowered C read and
+  checked as rsi's ci build reads it (arbace.rust.run's prog-opts, the constructors renamed with the tag pNAME, the host
+  ARBACE_C_HOST as arbace.rust.run's -main loads it), then judged on the core:
+  - cstruct: the program's units raised into one structured unit, printed back byte for byte and lowered, the units' fragments
+    (arbace.c.build/unit-fragment) the original's byte for byte (arbace.kernel.cstruct/judge, {:library true}: std's lowered
+    runtime is not linked);
+  - fragments: each unit's fragment through its fragment unit (arbace.kernel.llvm/fragment-judge), lowered back byte for byte;
+  - linked (--linked RTLIB, bin/rsi runtime-ci's directory; the main host's): the units the core lowered linked with ci's
+    ports, std's lowered units and musl as rsi's ci route links them (arbace.rust.run/libs and build-linked), the node program
+    the original's byte for byte (the names of statics of no name normalized, as cstruct's), and CR2's judge on it."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.llvm :as kl]
+            [arbace.rust.run :as rrun]
+            [arbace.repr.c :as rc]
+            [arbace.repr.c.host :as host]
+            [arbace.c.build :as build]
+            [arbace.c.run :as crun]
+            [arbace.string :as str])
+  (:import (java.io File)
+           (java.util HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(defn load-host
+  "C's target description as arbace.rust.run's -main loads it (ARBACE_C_HOST; else gcc's recorded one under ARBACE_C_TARGET=gcc,
+  else Arbace's own c/target)."
+  [^String root]
+  (host/load-host (or (System/getenv "ARBACE_C_HOST")
+                      (str root "/" (if (= "gcc" (System/getenv "ARBACE_C_TARGET")) "test/c/host" "c/target")))))
+
+(defn lower-program
+  "The program's directory's units (arbace.rust.run/unit-names: x, shim) lowered as rsi's ci route lowers them
+  (arbace.rust.run/lower-ll: DIR/NAME.ll to DIR/NAME.c): [names refusal], refusal nil or [\"lower-refused\" class message]."
+  [^String dir]
+  (let [nms (filterv #(.exists (File. (str dir "/" % ".ll"))) rrun/unit-names)]
+    [nms (some #(rrun/lower-ll dir %) nms)]))
+
+(defn read-unit
+  "DIR/NAME.c read and checked as rsi's ci build reads a program's unit (arbace.rust.run/read-program: prog-opts, gnu23, the
+  constructors renamed with the tag pNAME), the reader's forms kept: {:status :ok :read RD :unit U :path}, or {:status
+  :read-error|:read-refused|:check-error :message}."
+  [h ^String dir ^String nm]
+  (let [f (File. (str dir "/" nm ".c"))
+        fc (host/file-config rrun/prog-opts "gnu23")
+        rd (rc/read-c (host/config h fc (.getParent f)) fc (.getName f) false)]
+    (cond
+      (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
+      (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
+      :else (let [[fs ctors] (rrun/ctors (:forms rd) (str "p" nm))
+                  rd (assoc rd :forms fs :ctors ctors)
+                  u (crun/check-read h fc rd)]
+              (if (seq (:errors u))
+                {:status :check-error :message (str (str/join "; " (take 3 (:errors u)))
+                                                    (when (crun/uses-long-double? (:forms rd)) " uses-long-double"))}
+                {:status :ok :read rd :unit (assoc u :status :ok) :path (str nm ".c")})))))
+
+(defn- normalize ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
+
+(defn- refused-or [f]
+  (try (f)
+       (catch arbace.lang.ExceptionInfo e
+         (if-let [c (:ci/refused (ex-data e))] {:refused (str (name c) ": " (.getMessage e))} (throw e)))))
+
+(defn linked-judge
+  "UNTESTED on the VM (the lowered std is the main host's). The program's units linked with rsi's libraries as rsi's ci route
+  links them (arbace.rust.run/build-linked), from the original units and from the units the core lowered back from the unit
+  text (the original's constructors given back to them: build-linked reads :ctors from a unit's :rd, which the lowering does
+  not carry), the node programs equal (normalized as cstruct's), and CR2's judge on it. [verdict reason nodes]."
+  [h libs tus ^String text ^String pname]
+  (let [want (refused-or #(normalize (rrun/build-linked h libs (mapv :unit tus))))]
+    (if (map? want)
+      [:refused (:refused want) nil]
+      (let [lowered (cs/lower (k/read-unit text))
+            units (mapv (fn [t l] (assoc-in (dissoc l :read) [:rd :ctors] (:ctors (:rd (:unit t))))) tus lowered)
+            got (refused-or #(normalize (rrun/build-linked h libs units)))]
+        (cond
+          (map? got) [:fail (str "linked: the lowered units refused: " (:refused got)) nil]
+          (not= want got) [:fail (str "linked: the node program differs at line "
+                                      (count (take-while true? (map = (str/split-lines want) (str/split-lines got))))) nil]
+          :else (let [[v why] ((requiring-resolve 'arbace.kernel.c/judge) got (str pname ".nodes") {:crop :rust :nodes pname})]
+                  (if (= v :pass) [:pass "" got] [:fail (str "flat: CR2's judge on the linked program: " why) nil])))))))
+
+(defn- esc [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn judge-program
+  "One program (ID DIR): lowered, read, judged by cstruct (its fragments) and by the fragment unit, and with libs linked.
+  {:id :lower :cstruct [v why] :fragments [v why] :linked [v why] :ops N :ms}; a stage not reached is nil."
+  [h libs ^String id ^String dir units-dir]
+  (let [t0 (System/currentTimeMillis)
+        ;; each stage's end on the standard error: a process the heap ends says where it was
+        at (fn [stage] (binding [*out* *err*] (println (str "llvm-rust: " id " " stage " " (- (System/currentTimeMillis) t0) " ms")) (flush)))
+        row {:id id}
+        row (try
+              (let [[nms refused] (lower-program dir)]
+                (at "lowered")
+                (cond
+                  (empty? nms) (assoc row :lower [:ir-missing "no x.ll"])
+                  refused (assoc row :lower [:lower-refused (str (nth refused 1) ": " (nth refused 2))])
+                  :else
+                  (let [tus (mapv #(read-unit h dir %) nms)
+                        bad (first (remove #(= :ok (:status %)) tus))]
+                    (at "read")
+                    (if bad
+                      (assoc row :lower [:ok ""] :cstruct [(:status bad) (str (:message bad))])
+                      (let [cen (HashMap.)
+                            [v why text] (try (cs/judge (with-meta tus {:library true}) id cen)
+                                              (catch arbace.lang.ExceptionInfo e
+                                                (if-let [c (:ci/refused (ex-data e))]
+                                                  [:refused (str (name c) ": " (.getMessage e))]
+                                                  [:throw (str "ExceptionInfo: " (.getMessage e))]))
+                                              (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e))]))
+                            _ (at (str "cstruct " (name v)))
+                            fr (try (or (first (for [[nm t] (map vector nms tus)
+                                                     :let [[fv fwhy] (kl/fragment-judge (build/unit-fragment (:unit t)) (str id "/" nm))]
+                                                     :when (not= :pass fv)]
+                                                 [fv (str nm ": " fwhy)]))
+                                        [:pass ""])
+                                    (catch Throwable e [:throw (str nms " " (.getName (class e)) ": " (.getMessage e))]))
+                            row (assoc row :lower [:ok ""] :cstruct [v why] :fragments fr
+                                       :ops (reduce + 0 (for [[kk c] cen :when (re-find #"\." (str kk))] c)))]
+                        (if (and libs (= :pass v))
+                          (let [[lv lwhy nodes] (try (linked-judge h libs tus text id)
+                                                     (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e)) nil]))]
+                            (when (and nodes units-dir)
+                              (spit (str units-dir "/" (str/replace id #"[/#]" "%") ".nodes") nodes))
+                            (assoc row :linked [lv lwhy]))
+                          row))))))
+              (catch Throwable e (assoc row :lower [:throw (str (.getName (class e)) ": " (.getMessage e))])))]
+    (assoc row :ms (- (System/currentTimeMillis) t0))))
+
+(defn judge-list
+  "Each line (ID DIR) judged by judge-program on `threads` workers, in the list's order."
+  [h libs lines threads units-dir]
+  (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        ws (doall (for [_ (range threads)]
+                    (future
+                      (loop []
+                        (when-let [[i ^String l] (.poll q)]
+                          (let [[id dir] (str/split l #"\t" -1)
+                                r (judge-program h libs id dir units-dir)]
+                            (.put out i r)
+                            (binding [*out* *err*]
+                              (println (str "llvm-rust: " id " " (name (first (or (:cstruct r) (:lower r)))) " " (:ms r) " ms"))
+                              (flush)))
+                          (recur))))))]
+    (doseq [w ws] @w)
+    (mapv #(.get out %) (range (count lines)))))
+
+(defn- cell [[v why]] (if v [(name v) (esc why)] ["-" ""]))
+
+(defn -main
+  "judge ROOT WORK LIST THREADS [--linked RTLIB]: LIST's programs (ID DIR) judged; WORK/rust.tsv (ID LOWER CSTRUCT WHY FRAGMENTS
+  WHY LINKED WHY OPERATIONS MS); with --linked the linked node programs in WORK/units/ID.nodes."
+  [& args]
+  (case (first args)
+    "judge"
+    (let [[_ root work list threads & more] args
+          rtlib (second (drop-while #(not= "--linked" %) more))
+          h (load-host root)
+          libs (when rtlib (rrun/libs h rtlib))
+          units-dir (when rtlib (let [d (str work "/units")] (.mkdirs (File. d)) d))
+          lines (vec (remove str/blank? (str/split-lines (slurp list))))
+          t0 (System/currentTimeMillis)
+          rows (judge-list h libs lines (Long/parseLong threads) units-dir)
+          stage (fn [r kk] (first (kk r)))]
+      (spit (str work "/rust.tsv")
+            (apply str (for [r rows]
+                         (str (str/join "\t" (concat [(:id r) (name (first (:lower r)))]
+                                                     (cell (:cstruct r)) (cell (:fragments r)) (cell (:linked r))
+                                                     [(or (:ops r) 0) (:ms r)]))
+                              "\n"))))
+      (doseq [r rows
+              [what kk] [["lower" :lower] ["cstruct" :cstruct] ["fragments" :fragments] ["linked" :linked]]
+              :let [[v why] (kk r)]
+              :when (and v (not (#{:pass :ok} v)))]
+        (println (str "   " what " " (str/upper-case (name v)) " " (:id r) ": " (first (str/split-lines (str why))))))
+      (let [freq (fn [kk] (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (keep #(stage % kk) rows)))] (str n " " (name v)))))]
+        (println (str "core.kernel llvm-rust: " (count rows) " programs; lowered " (freq :lower) "; cstruct " (freq :cstruct)
+                      "; fragments " (freq :fragments) (when rtlib (str "; linked " (freq :linked)))
+                      "; " (reduce + 0 (keep :ops rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s")))
+      (System/exit (if (every? (fn [r] (and (= :pass (stage r :cstruct)) (= :pass (stage r :fragments))
+                                            (or (not rtlib) (= :pass (stage r :linked)))))
+                               rows)
+                     0 1)))
+    (do (println "arbace.kernel.rust: judge ROOT WORK LIST THREADS [--linked RTLIB]") (System/exit 2))))
