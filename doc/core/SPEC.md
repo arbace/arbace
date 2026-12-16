@@ -1118,10 +1118,15 @@ The linked runs of all three are the main host's.
 ### 13.5 The fragment unit and the link (Q2)
 
 A **fragment unit** is the flat dialect at one translation unit: the C builder's fragment (`arbace.c.build/unit-fragment`:
-`{:fns :sts :objs :fcands}`, symbols by name, internal keys `[:self NAME]`) as operations. Its candidates are
-`unit.fragment-fn` and `unit.fragment-obj` operations: a function's body is a region of §10's operations, as a `core.code`
-command's is, and a static is `flat.static` and `flat.data`. It is raised from the fragment and lowered back to it byte for
-byte (`pr-str` of the data), with the same judges as §10.4.
+`{:fns :sts :objs :fcands}`, symbols by name, internal keys `[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
+`fragment-raise`, `fragment-lower`, `fragment-judge`):
+- `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, in their order;
+- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, and its item's `:ev`),
+  `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
+  command (`core.code`, `unit.init`) raised by CR2 (§10), the fragment's holes `?fN` and `?sN` kept as symbols, its location
+  line 1. An object of no initializer has no region (its `:item` absent).
+- Lowered, each candidate's map is rebuilt in the builder's key order and its command lowered by CR2 and printed as the
+  builder prints it: the fragment's `pr-str` is the builder's, byte for byte, and the unit's printing is a fixpoint.
 - The link stays C's builder's: fragment units are lowered to fragments and linked by `link-text`, as musl's are. The node
   program it gives is CR2's to raise.
 - The first proof is C's own: the composed path's fragments of llvmi's lowered C (and musl's 1,330, the main host's), raised
