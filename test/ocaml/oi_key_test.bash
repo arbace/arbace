@@ -34,6 +34,9 @@ done
 
 # re-review 042's finding 5: a checkout without .tmp/oi and .tmp/o7 (a clean run): the verbs find their directories (a copy of bin/ in a scratch root)
 R=$root/.tmp/w/oi-key-root; rm -rf "$R"; mkdir -p "$R"; cp -r "$root/bin" "$R/bin"
+# (queue 638's guard, bin/lib/root-guard.bash, loads bin/lib only in a checkout: .git, or a VERSION file as git archive writes it;
+# the scratch root takes the archive's shape, a filled VERSION, and no .tmp: what re-review 042/049 test is unchanged)
+printf 'commit %s\ndescribe %s\n' "$(git -C "$root" rev-parse HEAD 2>/dev/null || echo 0000000)" oi-key-test > "$R/VERSION" || { echo "FAIL cannot write the scratch root's VERSION"; exit 1; }
 (cd "$R" && bin/oi oi-limits > "$R.log" 2>&1)
 [ -d "$R/.tmp/oi" ] && [ -d "$R/.tmp/o7" ] && [ -d "$R/.tmp/o6" ] && echo "ok   bin/oi makes .tmp/oi, .tmp/o7 and .tmp/o6 (re-review 049)" || { echo "FAIL bin/oi left .tmp/oi, .tmp/o7 or .tmp/o6 unmade"; bad=1; }
 exit $bad
