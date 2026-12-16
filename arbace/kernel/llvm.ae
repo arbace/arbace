@@ -1,0 +1,112 @@
+(ns arbace.kernel.llvm
+  "LLVM IR on the core (CR5; doc/core/SPEC.md §13). The fragment unit (§13.5): the flat dialect at one translation unit, the C
+  builder's fragment (arbace.c.build/unit-fragment: {:fns :sts :objs :fcands}) as operations. Each function or object
+  candidate is its node command raised by CR2 (arbace.kernel.c, the command's text with the fragment's holes ?fN, ?sN kept as
+  symbols) inside an operation that holds the candidate's linking data; the fragment's keys and statics are operations of their
+  own. Lowered back, the fragment is the builder's byte for byte (pr-str), and link-text links it as it links musl's."
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str]
+            [arbace.kernel.c :as kc]))
+
+(set! *warn-on-reflection* true)
+
+(defn- bad [& msg] (throw (ex-info (apply str msg) {:core/llvm true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the fragment unit (SPEC.md §13.5)
+
+(defn- cmd-op
+  "A fragment item's node command (its :text, holes and all) raised by CR2 into its one operation."
+  [^String text]
+  (let [cmds (kc/read-program text)]
+    (when-not (= 1 (count cmds)) (bad "a fragment item of " (count cmds) " commands: " (subs text 0 (min 120 (count text)))))
+    (first (:forms (kc/raise cmds "fragment" nil)))))
+
+(defn- cmd-text
+  "A command's operation lowered by CR2 and printed as the builder prints a command."
+  ^String [op]
+  (str/trim-newline (kc/program-text (kc/lower {:forms [op]}))))
+
+(defn- holder
+  "An operation holding a candidate: its attributes, and its item's command in its one region's one block."
+  [nm attrs item-op]
+  (kc/mk-op [] nm [] :attrs attrs :regions (when item-op [(list 'region (kc/mk-block nil [] [item-op]))])))
+
+(def ^:private obj-keys
+  "An object candidate's keys, in the order the builder writes them (pr-str prints an array map in its order)."
+  [:size :align :ro :k :init :def :item])
+
+(def ^:private fcand-keys [:k :weak :item])
+
+(defn- candidate-op
+  "A candidate's operation. Its keys are the builder's order, :item left out by an object of no initializer (no region then)."
+  [nm order m]
+  (let [ks (vec (keys m))]
+    (when-not (or (= ks order) (= ks (vec (remove #{:item} order))))
+      (bad nm ": a candidate's keys " (pr-str ks) ", not " (pr-str order)))
+    (when (and (contains? m :item) (not (and (map? (:item m)) (= [:ev :text] (vec (keys (:item m)))))))
+      (bad nm ": an item " (pr-str (:item m))))
+    (holder nm (cond-> (dissoc m :item) (:item m) (assoc :ev (:ev (:item m)))) (when-let [it (:item m)] (cmd-op (:text it))))))
+
+(defn fragment-raise
+  "A fragment (unit-fragment's data) as a unit: unit.fn-key a function key ([KEY NAME]), unit.static-key a static's spec, then
+  unit.object and unit.function each candidate with its item's command raised by CR2; ids in creation order. source: the
+  header's :source."
+  [fr source]
+  (when-not (= [:fns :sts :objs :fcands] (vec (keys fr))) (bad "a fragment's keys " (pr-str (keys fr))))
+  (let [forms (concat (for [[kk n] (:fns fr)] (kc/mk-op [] 'unit.fn-key [] :attrs {:key kk :name n}))
+                      (for [s (:sts fr)] (kc/mk-op [] 'unit.static-key [] :attrs {:spec s}))
+                      (for [o (:objs fr)] (candidate-op 'unit.object obj-keys o))
+                      (for [f (:fcands fr)] (candidate-op 'unit.function fcand-keys f)))
+        [fs n] (k/assign-ids (k/strip-ids (vec forms)) 1)]
+    {:header (cond-> {:next-id n} source (assoc :source source)) :forms (vec fs)}))
+
+(defn- item-of [op]
+  (let [as (:attrs (k/op-opts op))
+        rs (:regions (k/op-opts op))]
+    (when (seq rs)
+      (let [[r] rs bs (rest r)
+            ops (when (= 1 (count bs)) (k/block-ops (first bs)))]
+        (when-not (= 1 (count ops)) (bad (k/op-name op) " (id " (:id (k/op-opts op)) "): its region holds one command"))
+        ;; (CR2's lowering asks a command's location to be its line: cmd-op raised the item alone, at line 1)
+        {:ev (:ev as) :text (cmd-text (first ops))}))))
+
+(defn- candidate-of [op order]
+  (let [as (:attrs (k/op-opts op))
+        it (item-of op)
+        m (dissoc as :ev)]
+    (when-not (= (set (remove #{:item} order)) (set (keys m)))
+      (bad (k/op-name op) " (id " (:id (k/op-opts op)) "): attributes " (pr-str (sort (keys as)))))
+    (apply array-map (mapcat (fn [kk] [kk (if (= kk :item) it (get m kk))]) (if it order (remove #{:item} order))))))
+
+(defn fragment-lower
+  "A fragment unit lowered to the builder's fragment: the same data, its maps in the builder's order."
+  [{:keys [forms]}]
+  (let [by (group-by #(str (k/op-name %)) forms)
+        known #{"unit.fn-key" "unit.static-key" "unit.object" "unit.function"}]
+    (when-let [o (first (remove #(known (str (k/op-name %))) forms))] (bad "a fragment unit's operation " (k/op-name o)))
+    (array-map
+      :fns (vec (for [o (by "unit.fn-key") :let [as (:attrs (k/op-opts o))]] [(:key as) (:name as)]))
+      :sts (vec (for [o (by "unit.static-key")] (:spec (:attrs (k/op-opts o)))))
+      :objs (vec (for [o (by "unit.object")] (candidate-of o obj-keys)))
+      :fcands (vec (for [o (by "unit.function")] (candidate-of o fcand-keys))))))
+
+(defn fragment-judge
+  "A fragment through its unit: raised, printed, read back, printed again the same, lowered to the fragment byte for byte
+  (pr-str). [:pass \"\" unit-text] or [:fail why unit-text]."
+  [fr ^String pname]
+  (let [u (fragment-raise fr {:crop :c :fragment pname})
+        text (k/print-unit u)
+        back (k/read-unit text)]
+    (cond
+      (seq (:problems back)) [:fail (str "unit: read back: " (first (:problems back))) text]
+      (not= text (k/print-unit back)) [:fail "unit: printed again, other bytes" text]
+      :else
+      (let [low (try (fragment-lower back) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+            want (pr-str fr)]
+        (cond
+          (:refused low) [:fail (str "lower: " (:refused low)) text]
+          (not= want (pr-str low))
+          [:fail (str "lower: the fragment differs at character "
+                      (count (take-while true? (map = want (pr-str low))))) text]
+          :else [:pass "" text])))))

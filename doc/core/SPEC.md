@@ -1143,7 +1143,7 @@ The bar (Q6):
 A construct the emitter does not take refuses the module with a class (`:direct/CLASS`), counted; the module stays on the
 composed path.
 
-### 13.7 The questions for the user (taken as recommended, pending a ruling)
+### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
 - **CR5-Q1. The target dialect.** (a) the flat dialect (the plan's row: LLVM's instructions are its machine; the composed
   path through the structured one is its judge); (b) the structured dialect (the lowering's C raises into it, but a direct
