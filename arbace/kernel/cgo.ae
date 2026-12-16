@@ -279,6 +279,12 @@
 
 (declare agg-info)
 
+(defn- nbit-field?
+  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit type (its arithmetic wraps
+  at its width, build.ae's promoted; the unit types it as its declared type)."
+  [m]
+  (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (chk/unq (:t m))))))
+
 (defn- member-g
   "A member type's Go value type: a scalar's, a fixed array of them, a Go struct; nil when it has none."
   [t]
@@ -304,7 +310,7 @@
                   fs (when (and nm (= :struct (:kind r)) (:complete r) (not (:var-size r)) (integer? (:size r)))
                        (vec (for [m ms :when (not (and (nil? (:name m)) (:bits m)))] ; an unnamed bit-field is padding
                               (let [g (when (:name m) (member-g (:t m)))]
-                                (when (and g (integer? (:off m)) (or (not (:bits m)) (int-g? g)))
+                                (when (and g (integer? (:off m)) (or (not (:bits m)) (and (int-g? g) (not (nbit-field? m)))))
                                   {:f (symbol (go-name (:name m))) :g g :m m})))))
                   wg (get '{1 uint8 2 uint16 4 uint32 8 uint64} (:size r))
                   ufs (when (and nm wg (= :union (:kind r)) (:complete r))
@@ -502,6 +508,7 @@
   [p m ct]
   (let [mm (:member m) bits (when (:bits mm) mm)]
     (when-not (integer? (:off mm)) (machine! "a member after one of variable size"))
+    (when (nbit-field? mm) (machine! "a bit-field of gcc's N-bit type"))
     (cond
       (= :mem (:place p))
       {:place :mem :addr (addr+ (:addr p) (:off mm)) :ct ct :g (place-g ct) :bits bits}
@@ -958,7 +965,7 @@
                 t (:e b)]
             (merge (merge-flags [x rv])
                    {:e t :g :bool :reads #{t}
-                    :s (conj (vec (:s b)) (list 'when (if andp t (list 'not t)) (apply list 'do (conj (vec (:s rv)) (list 'set! t (cnd rv))))))}))))
+                    :s (conj (vec (:s b)) (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv)))))))}))))
       scf.if
       (let [c (first vs) [r1 r2] (regions op) g (gtype ct)
             [a1] (value-region r1) [a2] (value-region r2)
@@ -968,14 +975,14 @@
                {:e t :g g :reads #{t}
                 :s (-> (vec (:s c))
                        (conj (list ::decl (with-meta t {:tag g}) (list 'zero g)))
-                       (conj (list 'if (cnd c) (apply list 'do (conj (vec (:s a1)) (list 'set! t (:e (rounded a1)))))
-                                   (apply list 'do (conj (vec (:s a2)) (list 'set! t (:e (rounded a2))))))))}))
+                       (conj (list 'if (cnd c) (apply list 'do (nest (conj (vec (:s a1)) (list 'set! t (:e (rounded a1))))))
+                                   (apply list 'do (nest (conj (vec (:s a2)) (list 'set! t (:e (rounded a2)))))))))}))
       scf.elvis
       (let [g (gtype ct) x (bind (conv (first vs) g)) [b] (value-region (first (regions op))) b (conv b g) t (:e x)]
         (when-not (symbol? t) (machine! "an elvis of a constant"))
         (merge (merge-flags [x b])
                {:e t :g g :reads #{t}
-                :s (conj (vec (:s x)) (list 'when (list '== t (if (float-g? g) 0.0 0)) (apply list 'do (conj (vec (:s b)) (list 'set! t (:e b))))))}))
+                :s (conj (vec (:s x)) (list 'when (list '== t (if (float-g? g) 0.0 0)) (apply list 'do (nest (conj (vec (:s b)) (list 'set! t (:e b)))))))}))
       scf.comma
       (let [rs (regions op)
             parts (mapv value-region rs)
@@ -1229,10 +1236,12 @@
     (when (> (count step) 1) (machine! "a loop's step of several statements"))
     (when (and (= 'do-while h) conts) (machine! "a do-while with continue"))
     (let [csimple (or (nil? cv) (empty? (:s cv)))
-          body (if csimple body (into (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))) body))
+          body0 body
+          ;; a condition's statements before its test, their declarations nested (a do-while's after the body)
+          body (if (or csimple (= 'do-while h)) body (nest (into (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))) body)))
           loop-form
           (cond
-            (= 'do-while h) (apply list 'while true (conj (vec (concat (:s cv) body)) (list 'when (list 'not (cnd cv)) '(break))))
+            (= 'do-while h) (apply list 'while true (nest (conj (into (vec body0) (:s cv)) (list 'when (list 'not (cnd cv)) '(break)))))
             (and (empty? init) (empty? step)) (if (and csimple cv) (apply list 'while (cnd cv) body) (apply list 'while true body))
             :else (let [single-init (and (= 1 (count init)) (seq? (first init)) (= ::decl (ffirst init)) (= 3 (count (first init))))
                         iv (cond (empty? init) []
