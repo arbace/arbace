@@ -20,6 +20,11 @@
 #   bin/si fixpoint                      psyntax on Arbace expands psyntax's sources (as boot prints them): the
 #                                        core forms of psyntax.pp.ae, up to gensyms' names (no Chez)
 #   bin/si unit [GO-TEST-FLAGS...]      si's runtime's unit tests: go/arbace/scm printed by repr/go and go test (TamaGo's go)
+#   bin/si fma-check                     queue 675 (674-Q3 (a)): no floating-point multiply and add of si's runtime fused, so that its
+#                                        flonums are the references' (C on Alpine: unfused, musl's libm) on every host, as hsi's libm-check:
+#                                        tools/fmacheck over go/arbace/scm and go/arbace/libm as printed (every product a conversion of
+#                                        itself), its negative control (pnDivMod's conversion taken out must be found), and the light
+#                                        driver's scm and libm functions disassembled: no FMA instruction (on arm64 gc fuses otherwise)
 #   bin/si unit --control                SCS26 (b): TestWordBreakUAX29's negative control: a copy of the runtime without WB3c's rule
 #                                        must differ from UAX #29's conformance data in exactly 9 positions, else it fails; SCS37 (a):
 #                                        TestNormalizationUAX15's, the same copy with normdata.ae's U+00C0 decomposition changed must
@@ -154,13 +159,14 @@ light() {
   "$root/bin/repr-scheme" print "$root/scheme/psyntax/psyntax.pp.ae" > "$light_dir/psyntax.pp.ss"
   si_print_build build
 }
-# si_print_build test|build ARGS: go/arbace/scm (and the driver) printed by repr/go, then go test or go build
+# si_print_build test|build ARGS: go/arbace/scm (and the driver, and since queue 675 the libm port go/arbace/libm, which scm's
+# transcendentals call) printed by repr/go, then go test or go build
 si_print_build() {
   local what=$1; shift
   local out=$light_dir/print src=$light_dir/print-root
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace"
-  ln -s "$root/go/arbace/scm.ae" "${SI_SCM_DIR:-$root/go/arbace/scm}" "$root/test/scheme/si-driver/go/arbace/sidriver.ae" \
-    "$root/test/scheme/si-driver/go/arbace/sidriver" "$src/go/arbace/"
+  ln -s "$root/go/arbace/scm.ae" "${SI_SCM_DIR:-$root/go/arbace/scm}" "$root/go/arbace/libm.ae" "$root/go/arbace/libm" \
+    "$root/test/scheme/si-driver/go/arbace/sidriver.ae" "$root/test/scheme/si-driver/go/arbace/sidriver" "$src/go/arbace/"
   "$root/bin/build-go" --print-only --tests --module arbace --work "$out" "$src" >&2
   local goroot=${ARBACE_GOROOT:-/root/tamago-go}
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
@@ -169,6 +175,34 @@ si_print_build() {
        test) "$goroot/bin/go" test -p 2 "$@" ./scm/ ;;
        build) "$goroot/bin/go" build -p 2 -trimpath -o "$si_light" ./sidriver/ ;;
      esac)
+}
+# fma_check: bin/si fma-check (queue 675, hsi's libm_fma_check's way): the light driver built from the tree, tools/fmacheck over
+# its printed scm (the files go list takes for linux: clock_other.go is !linux) and libm, a control, and the FMA instructions counted
+fma_check() {
+  light
+  local go=${ARBACE_GOROOT:-/root/tamago-go} d=$light_dir/fma m=$light_dir/print/mod p f
+  rm -rf "$d"; mkdir -p "$d/mod/scm" "$d/mod/libm" "$d/control/scm"
+  (cd "$root/tools/fmacheck" && GOROOT=$go GOCACHE="${SI_GOCACHE:-$light_dir/gocache}" CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOWORK=off \
+     "$go/bin/go" build -o "$d/fmacheck" .) || { echo "fma-check: building tools/fmacheck" >&2; return 1; }
+  printf 'module arbace\n\ngo 1.27\n' > "$d/mod/go.mod"
+  for p in scm libm; do
+    for f in $(cd "$m" && GOROOT=$go GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOPROXY=off "$go/bin/go" list -f '{{join .GoFiles " "}}' "./$p/"); do
+      cp "$m/$p/$f" "$d/mod/$p/"
+    done
+  done
+  (cd "$d/mod" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./scm && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./libm) \
+    || { echo "fma-check: a product of si's runtime may fuse (tools/fmacheck -w)" >&2; return 1; }
+  # the control: pnDivMod's fx - float64(d*fy) as fx - d*fy (674: (mod 10.0 0.1) fused on arm64) must be found
+  cp -r "$d/mod/go.mod" "$d/mod/libm" "$d/control/"; cp "$d/mod/scm/"*.go "$d/control/scm/"
+  sed -i 's/fx - float64(d\*fy)/fx - d*fy/' "$d/control/scm/prim_number.go"
+  cmp -s "$d/control/scm/prim_number.go" "$d/mod/scm/prim_number.go" && { echo "fma-check: the control's change was not made (prim_number.go)" >&2; return 1; }
+  if (cd "$d/control" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./scm > "$d/control.log" 2>&1); then
+    echo "fma-check: the control passed: fmacheck did not find pnDivMod's unconverted product" >&2; return 1; fi
+  grep -q 'prim_number.go:.*d\*fy' "$d/control.log" || { echo "fma-check: the control failed otherwise ($d/control.log)" >&2; return 1; }
+  echo "fma-check: the control (pnDivMod's product unconverted) found by fmacheck, as it must"
+  local n; n=$("$go/bin/go" tool objdump -s '^arbace/(scm|libm)\.' "$si_light" | grep -ciE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' || true)
+  [ "$n" = 0 ] || { echo "fma-check: $n fused multiply-add instructions in $si_light's scm and libm functions" >&2; return 1; }
+  echo "fma-check: no product of si's runtime (go/arbace/scm, go/arbace/libm) fused (tools/fmacheck; 0 FMA instructions in its functions)"
 }
 # si_exec [--lib DIR]... FILE ARGS: the light driver, under the light tier's memory and threads
 si_exec() { GOMEMLIMIT=${SI_GOMEMLIMIT:-1500MiB} GOMAXPROCS=${GOMAXPROCS:-4} "$si_light" --pp "$light_dir/psyntax.pp.ss" --lib "$root/scheme/lib" "$@"; }
@@ -259,10 +293,11 @@ aot_go() {
 # package compiled (cached by its input's and the compiler's hash)
 aot_module() {
   [ -x "$si_light" ] || light
-  mkdir -p "$aot_mod/scm" "$aot_mod/scmaot" "$aot_dir/bin"
+  mkdir -p "$aot_mod/scm" "$aot_mod/libm" "$aot_mod/scmaot" "$aot_dir/bin"
   printf 'module arbace\n\ngo 1.27\n' > "$aot_mod/go.mod"
-  rm -f "$aot_mod"/scm/*.go
+  rm -f "$aot_mod"/scm/*.go "$aot_mod"/libm/*.go
   for f in "$light_dir"/print/mod/scm/*.go; do case $f in *_test.go) ;; *) cp "$f" "$aot_mod/scm/" ;; esac; done
+  cp "$light_dir"/print/mod/libm/*.go "$aot_mod/libm/"
   si_exec --aot-boot "$aot_dir/psyntax.ir"
   local key; key=$(cat "$aot_dir/psyntax.ir" "$root/arbace/scheme/aot.ae" | sha256sum | cut -c1-16)
   local cached=$aot_dir/psyntax-$key
@@ -442,7 +477,7 @@ interp_check() {
     local goroot=${ARBACE_GOROOT:-/root/tamago-go} p
     mkdir -p "$w/go/jrt" "$w/go/cmain"
     printf 'module arbace\n\ngo 1.27\n' > "$w/go/go.mod"
-    for p in scm scminterp; do
+    for p in scm scminterp libm; do
       mkdir -p "$w/go/$p"
       "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/$p.ae" "$w/go/$p" > "$w/print-$p.log" 2>&1 \
         || { cat "$w/print-$p.log" >&2; echo "interp-check: $p did not print" >&2; return 1; }
@@ -576,6 +611,7 @@ case $cmd in
     fi
     si_print_build test "$@" ;;
   light) light ;;
+  fma-check) fma_check ;;
   interp-check) interp_check "$@" ;;
   aot)
     aot_module; : > "$light_dir/empty.in"
