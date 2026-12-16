@@ -708,7 +708,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions and statements of a block
 
-(declare block-stmts value-region uses-of)
+(declare block-stmts value-region effect-region uses-of)
 
 (def ^:private go-reserved
   #{"break" "case" "chan" "const" "continue" "default" "defer" "else" "fallthrough" "for" "func" "go" "goto" "if" "import"
@@ -1209,7 +1209,11 @@
       core.lit (lit-of a)
       core.enum-ref (lit-of a)
       num.conv (cond
-                 (= :void (:k (chk/unq ct))) (assoc (first vs) :void true)
+                 ;; a cast to void: cstruct holds its expression in a region (no operand), computed for its effects alone
+                 (= :void (:k (chk/unq ct)))
+                 (if-let [rs (seq (regions op))]
+                   {:e nil :g nil :void true :s (vec (mapcat effect-region rs)) :mem? true :memw? true :call? false}
+                   (assoc (first vs) :void true))
                  (= :bool (:k (chk/unq ct))) (let [x (first vs)] (conv (assoc x :e (cnd x) :g :bool) 'uint8))
                  ;; the value's C type its own (an operand's kept would name the pointee of a cast pointer wrongly)
                  (and (fault? "conv-narrow") (int-g? (:g (first vs))) (int-g? (gtype ct)) (not (go-const? (first vs)))
@@ -1461,11 +1465,7 @@
       scf.comma
       (let [rs (regions op)
             ;; a part before the last computed for its effects (a void one yields nothing: (void)y, 1)
-            effs (mapcat (fn [r] (let [ops (region-ops r)]
-                                   (if (= 'scf.yield (some-> (last ops) op-nm))
-                                     (let [[v ss] (value-region r)] (concat ss (expr-stmt v)))
-                                     (block-stmts ops (HashMap.) (uses-of ops)))))
-                         (butlast rs))
+            effs (mapcat effect-region (butlast rs))
             [lv ls] (value-region (last rs))]
         (assoc lv :s (vec (concat effs ls (:s lv)))))
       ;; GNU's statement expression: its block's statements, then its last expression statement's value (a void one: the
@@ -1504,6 +1504,16 @@
           v (.get vals (first (op-args y)))]
       (when-not v (machine! "a yield of no value"))
       [(assoc v :s (vec (concat stmts (:s v)))) []])))
+
+;; Where the value is not wanted, the yield is not counted as its use: the operation it names is computed as a statement (a
+;; post-increment's old value never bound, which Go refuses as declared and not used; a call as Go's expression statement).
+(defn- effect-region
+  "A region computed for its effects alone (a comma's part before its last, every part of a comma of no value, a cast to
+  void's expression): its statements, the value it yields unused."
+  [r]
+  (let [ops (region-ops r)
+        ops (if (= 'scf.yield (some-> (last ops) op-nm)) (vec (butlast ops)) ops)]
+    (block-stmts ops (HashMap.) (uses-of ops))))
 
 (defn- gtype-of
   "A Go value's type: a scalar's, a Go struct's, or a fixed array of them (nested) as (array N T)."
@@ -1842,6 +1852,9 @@
                      (cond (and (seq b2) (empty? b1)) (apply list 'when (list 'not e) (nest b2))
                            (seq b2) (list 'if e (apply list 'do (nest b1)) (apply list 'do (nest b2)))
                            :else (apply list 'when e (nest b1)))))))
+      ;; a comma of no value (a void one returned, CR4a's §11.7 Q9 (b): the statement before core.return): each part for its
+      ;; effects, in order, as the valued comma's parts before its last
+      scf.comma (vec (mapcat effect-region (regions op)))
       scf.for (loop-stmts op)
       scf.switch (switch-stmts (first vs) (region-ops (first (regions op))))
       scf.break ['(break)]
@@ -2524,6 +2537,7 @@
                                  n (str "p" i)
                                  opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
                                  t0 (System/currentTimeMillis)
+                                 _ (when (= id (System/getenv "CGO_CRASH")) (let [d #(loop [a nil i 0] (if (< i 3000000) (recur (conj () a) (inc i)) a))] (= (d) (d)))) ; CGO_CRASH=ID: a Go stack overflow raising ID (deep =), the driver's crash test
                                  row (try
                                        (let [tu (cs/read-tu h opts base rdn)]
                                          (if (not= :ok (:status tu))
