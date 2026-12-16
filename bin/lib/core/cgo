@@ -11,12 +11,15 @@
 # The programs: test/core/kernel/c-sample.c and cstruct-cases.c (by path), then test/core/kernel/cgo-sample.txt's ids (CORPUS/NAME,
 # bin/ci check's enumeration: c_list; the corpora of ccorpus2 need the pinned module in GOMODCACHE, as bin/ci check does).
 # --only LIST: a file of ids or checkout paths instead. A row a program:
-#   ID  PLAIN/TOTAL  gofmt=N  vet=M  goi=E  run=equal|differs|n/a  (seconds)  then the functions left machine-level, with why
-# then the counts. Writes $work/cgo/ (cgo.tsv: the raiser's rows; rows.tsv: the rows; N/prog.go, N/prog.nodes).
+#   ID  PLAIN/TOTAL  P3/P2/P1/M (the tier each function took: its census rung when plain, M when left to cf2g)  census=P3/P2/P1/M
+#   (the rungs §14.4's rules allow)  gofmt=N  vet=M/B (B: cf2g's package of the same program)  unreach=U (vet's "unreachable code"
+#   in a plain function)  goi=E  run=equal|differs|n/a  (seconds)  then the functions left machine-level, with why
+# then the counts, with the share of plain functions and the totals at each rung. The bar (§14.7): gofmt 0, vet below cf2g's in
+# every package, no unreachable code in a plain function, every run ci's. Writes $work/cgo/ (cgo.tsv: the raiser's rows; rows.tsv: the rows; N/prog.go, N/prog.nodes).
 # CGO_GOI=0: no goi check. Exit 0 when every program checks, gofmt changes no file and every run is ci's.
 
 run_cgo_sample() {
-  local only= cw t0 ids paths l id n st plain total gerr detail ms dir idiom gofmt vet budget rc=0 exe ci go out
+  local only= cw t0 ids paths l id n st plain total gerr rungs census detail ms dir idiom gofmt vet base unr budget rc=0 exe ci go out
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
@@ -49,12 +52,18 @@ run_cgo_sample() {
   . "$root/bin/lib/ci/budget.bash"
   go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
   : > "$cw/empty-stdin"; : > "$cw/rows.tsv"
-  while IFS=$'\t' read -r id n st plain total gerr detail ms; do
-    dir=$cw/$n idiom= gofmt=- vet=- out=n/a
+  while IFS=$'\t' read -r id n st plain total gerr rungs census detail ms; do
+    dir=$cw/$n idiom= gofmt=- vet=- base=- unr=- out=n/a
     if [ "$st" = ok ] || [ "$st" = goi-error ]; then
-      idiom=$("$root/bin/lib/core/go-idiom" --max 3 "$dir" 2>&1)
+      idiom=$("$root/bin/lib/core/go-idiom" --max 100000 "$dir/cf2g" 2>&1)
+      base=$(sed -n 's/^vet-findings //p' <<< "$idiom"); printf '%s\n' "$idiom" > "$dir/idiom-cf2g.txt"
+      idiom=$("$root/bin/lib/core/go-idiom" --max 100000 "$dir" 2>&1)
       gofmt=$(sed -n 's/^gofmt-changed //p' <<< "$idiom"); vet=$(sed -n 's/^vet-findings //p' <<< "$idiom")
       printf '%s\n' "$idiom" > "$dir/idiom.txt"
+      # an unreachable-code finding inside a function not cf2g's (cfN) is in a plain function
+      unr=$(sed -n 's/^  vet [^:]*prog\.go:\([0-9]*\):.*unreachable code.*/\1/p' "$dir/idiom.txt" | awk -v f="$dir/prog.go" '
+        { want[$1] = 1 } END { while ((getline l < f) > 0) { i++; if (l ~ /^func [A-Za-z_]/) { fn = l; sub(/^func /, "", fn); sub(/\(.*/, "", fn) }
+                                 if ((i in want) && fn !~ /^cf[0-9]+$/) n++ } print n + 0 }')
       exe=$dir/prog.exe
       if (cd "$root/.tmp/go-idiom/mod" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOPROXY=off GOCACHE=${GO_IDIOM_GOCACHE:-$root/.tmp/gocache} GOMAXPROCS=4 \
             "$go" build -p 2 -trimpath -o "$exe" ./progs/p) > "$dir/build.log" 2>&1; then
@@ -68,16 +77,23 @@ run_cgo_sample() {
         out="no-build ($(grep -m1 'prog.go' "$dir/build.log" | cut -c1-160))"
       fi
     fi
-    printf '%s\t%s/%s\tgofmt=%s\tvet=%s\tgoi=%s\trun=%s\t%s\t%s\t%s\n' "$id" "$plain" "$total" "$gofmt" "$vet" "${gerr:--}" "$out" "$((ms / 1000))s" "$st" "$detail" >> "$cw/rows.tsv"
+    printf '%s\t%s/%s\tgofmt=%s\tvet=%s/%s\tgoi=%s\trun=%s\t%s\t%s\t%s\t%s\t%s\tunreach=%s\n' "$id" "$plain" "$total" "$gofmt" "$vet" "$base" "${gerr:--}" "$out" "$((ms / 1000))s" "$st" "$detail" "${rungs:--}" "census=${census:--}" "$unr" >> "$cw/rows.tsv"
   done < "$cw/cgo.tsv"
-  awk -F'\t' '{ printf "   %-44s %-6s %-9s %-7s %-6s %-26s %s\n", $1, $2, $3, $4, $5, $6, $7; if ($8 != "ok") printf "      %s: %s\n", $8, substr($9, 1, 300); else printf "      %s\n", substr($9, 1, 300) }' "$cw/rows.tsv"
+  awk -F'\t' '{ printf "   %-44s %-6s %-9s %-16s %-8s %-9s %-11s %-6s %-26s %s\n", $1, $2, $10, $11, $3, $4, $12, $5, $6, $7; if ($8 != "ok") printf "      %s: %s\n", $8, substr($9, 1, 300); else printf "      %s\n", substr($9, 1, 300) }' "$cw/rows.tsv"
   awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '
     { n++; split($2, pt, "/"); p += pt[1]; t += pt[2]
       g = $3; sub(/gofmt=/, "", g); if (g != "-" && g + 0 > 0) gbad++
       v = $4; sub(/vet=/, "", v); if (v != "-" && v + 0 >= 0) vs += v
+      split(v, vb, "/"); if (vb[2] != "-" && vb[2] != "") { bs += vb[2]; if (vb[1] + 0 >= vb[2] + 0 && vb[2] + 0 > 0) vnb++ }
+      u = $12; sub(/unreach=/, "", u); if (u != "-" && u + 0 > 0) ub++
+      split($10, r, "/"); for (k = 1; k <= 4; k++) rs[k] += r[k]
+      c = $11; sub(/census=/, "", c); split(c, cr, "/"); for (k = 1; k <= 4; k++) cs[k] += cr[k]
       if ($6 ~ /^run=equal/) eq++; else if ($6 ~ /^run=n\/a/) na++; else ne++
       e = $5; sub(/goi=/, "", e); if (e != "-" && e + 0 > 0) gi++ }
-    END { printf "core.kernel cgo-sample: %d programs; %d of %d functions plain; runs equal to ci %d, not %d, none %d; gofmt changed files in %d; vet findings %d; goi errors in %d; %d s\n", n, p, t, eq, ne, na, gbad, vs, gi, secs }' "$cw/rows.tsv"
-  awk -F'\t' '$6 ~ /^run=(differs|no-build)/ || ($3 != "gofmt=0" && $3 != "gofmt=-") || ($5 != "goi=0" && $5 != "goi=-") || $8 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
+    END { printf "core.kernel cgo-sample: %d programs; %d of %d functions plain (%.1f%%), P3/P2/P1/M %d/%d/%d/%d (census %d/%d/%d/%d); runs equal to ci %d, not %d, none %d; gofmt changed files in %d; vet findings %d (cf2g %d), not below cf2g in %d; unreachable code in a plain function in %d; goi errors in %d; %d s\n", n, p, t, (t ? 100 * p / t : 0), rs[1], rs[2], rs[3], rs[4], cs[1], cs[2], cs[3], cs[4], eq, ne, na, gbad, vs, bs, vnb, ub, gi, secs }' "$cw/rows.tsv"
+  awk -F'\t' '$6 ~ /^run=(differs|no-build)/ || ($3 != "gofmt=0" && $3 != "gofmt=-") || ($5 != "goi=0" && $5 != "goi=-") || $8 == "error" { bad = 1 }
+               $12 != "unreach=0" && $12 != "unreach=-" { bad = 1 }
+               { v = $4; sub(/vet=/, "", v); split(v, vb, "/"); if (vb[2] != "-" && vb[2] != "" && vb[1] + 0 >= vb[2] + 0 && vb[2] + 0 > 0) bad = 1 }
+               END { exit bad }' "$cw/rows.tsv" || rc=1
   return $rc
 }
