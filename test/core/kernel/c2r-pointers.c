@@ -1,7 +1,8 @@
 /* K2's c2r, rungs V and U (arbace.kernel.c2r; SPEC §15.2, §15.3): raw pointers (*mut T, wrapping_add and wrapping_sub by
    the pointee, compared and subtracted as addresses), locals and arrays whose address escapes (&raw mut), #[repr(C)] structs
    copied, changed and reached through pointers, function pointers (Option<unsafe extern "C" fn>), a static mut counter and a
-   block-scope static; each effect printed, the run judged against ci's (rust-front's G1 and G2 until they land). */
+   block-scope static, a struct whose initializer names its own address (20020529-1: declared zero, then assigned); each
+   effect printed, the run judged against ci's (rust-front's G1 and G2 until they land). */
 #include <stdio.h>
 
 struct point { int x; int y; };
@@ -24,7 +25,7 @@ int main(int argc, char **argv) {
   long *lp = table;
   char s[8] = "pointer", *c = s;
   struct point u = {1, 2}, v, *pp = &v;
-  struct node n2 = {2, 0, 9}, n1 = {1, &n2, 8};
+  struct node n2 = {2, 0, 9}, n1 = {1, &n2, 8}, self = {5, &self, 3};
   int (*ops[3])(int) = {twice, neg, 0};
   int i, t = 0;
 
@@ -41,7 +42,7 @@ int main(int argc, char **argv) {
   shift(pp, 3); printf("shift %d %d\n", pp->x, v.y);
   u = mid(u, v); printf("mid %d %d\n", u.x, u.y);
   for (struct node *n = &n1; n; n = n->next) t += n->v * n->tag;
-  printf("nodes %d\n", t);
+  printf("nodes %d self %d %d\n", t, self.next == &self, (int) self.next->next->v);
   for (i = 0; i < 3; i++) printf("apply %d\n", apply(ops[i], 21));
   for (i = 0; i < 3; i++) { counter += i; printf("id %d\n", next_id()); }
   table[0] = counter;

@@ -1087,7 +1087,7 @@
                                  "nand" (binary 'bit-xor (binary 'bit-and ov vv r) (lit (wrap-n -1 r) r) r)))))
                        r))))))))))
 
-(declare overflow-value)
+(declare overflow-value float-class)
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -1117,6 +1117,13 @@
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
+      ;; its arguments evaluated for their effects, nothing else (ci's builder: a nop)
+      "__builtin_prefetch" {:stmts (vec (for [v args :when (:fx v)] (list :semi (:e v)))) :void true}
+      ;; the classifications as ci's natives (go/arbace/ci/builtins.ae): the operand as a double, 1 or 0
+      ("__builtin_isnan" "__builtin_isnanf" "__builtin_isinf" "__builtin_isinff" "__builtin_isfinite" "__builtin_finite"
+       "__builtin_finitef" "__builtin_isnormal" "__builtin_signbit" "__builtin_signbitf" "__builtin_isunordered"
+       "__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless" "__builtin_islessequal" "__builtin_islessgreater")
+      (float-class b args)
       (cond
         (build/atomic-name b) (atomic-value b op args)
         ;; __builtin_X that is the library's X (ci's builder calls X by name, build.ae's builtin-aliases): musl's X declared and
@@ -1131,6 +1138,35 @@
             (abs-value (first args) (scalar-t (:c.type a)))
             (call-value* op args a {:name lib :t ft} lib ft)))
         :else (machine! :builtin (str b))))))
+
+(defn- float-class
+  "A float classification or quiet comparison builtin as ci runs it: each operand converted to f64 (exact from f32), bound once
+  in order, then compared (Rust's float comparisons are ordered and quiet, as fcmp's); infinity by its bits, the sign by to_bits."
+  [b args]
+  (let [[x y] (mapv #(if (float-t? (:t %)) % (if (= 'bool (:t %)) (conv % 'i32) %)) args)
+        two? (contains? #{"__builtin_isunordered" "__builtin_isgreater" "__builtin_isgreaterequal" "__builtin_isless"
+                          "__builtin_islessequal" "__builtin_islessgreater"} b)
+        _ (when-not (and x (if two? (and y (or (float-t? (:t x)) (float-t? (:t y)))) (float-t? (:t x))))
+            (machine! :builtin (str b " of no float operand")))
+        _ (when-not (every? #(or (float-t? (:t %)) (int-t? (:t %))) (if two? [x y] [x])) (machine! :builtin (str b " of a non-arithmetic operand")))
+        a (fresh! "x") c (when two? (fresh! "y"))
+        inf (list (symbol "f64" "from_bits") (list :lit 0x7ff0000000000000 'u64))
+        ninf (list (symbol "f64" "from_bits") (list :lit 0xfff0000000000000 'u64))
+        r (case b
+            ("__builtin_isnan" "__builtin_isnanf") (list '!= a a)
+            ("__builtin_isinf" "__builtin_isinff") (list '|| (list '== a inf) (list '== a ninf))
+            ("__builtin_isfinite" "__builtin_finite" "__builtin_finitef") (list '&& (list '&& (list '== a a) (list '!= a inf)) (list '!= a ninf))
+            "__builtin_isnormal" (list '&& (list '>= (list 'if (list '< a 0.0) (list '- a) (list 'else a)) 2.2250738585072014E-308)
+                                       (list '!= (list 'if (list '< a 0.0) (list '- a) (list 'else a)) inf))
+            ("__builtin_signbit" "__builtin_signbitf") (list '!= (list '>> (list '.to_bits a) (list :lit 63 'u32)) (list :lit 0 'u64))
+            "__builtin_isunordered" (list '|| (list '!= a a) (list '!= c c))
+            "__builtin_isgreater" (list '> a c)
+            "__builtin_isgreaterequal" (list '>= a c)
+            "__builtin_isless" (list '< a c)
+            "__builtin_islessequal" (list '<= a c)
+            "__builtin_islessgreater" (list '|| (list '< a c) (list '> a c)))]
+    {:e (apply list 'do (concat [(list 'let a (:e (conv x 'f64)))] (when two? [(list 'let c (:e (conv y 'f64)))]) [r]))
+     :t 'bool :fx (fx x y)}))
 
 (defn- overflow-value
   "__builtin_OP_overflow(a, b, res) as ci's builder (build.ae's overflow-call; gcc's \"Integer Overflow Builtins\"): the
@@ -1203,7 +1239,9 @@
                              ;; an array decayed to a pointer: its first element's address, &raw mut (U: the object escapes)
                              (do (when-let [l (:local p)] (swap! *f* update :mut conj l))
                                  (let [f (if (:sbase p) (list 'as (list '&raw 'mut (:sbase p)) (ty-form (rtype (:c.type a)))) (list '&raw 'mut (list :index (:p p) 0)))]
-                                   {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)})))
+                                   ;; a whole static array's first element: a constant address, as flat.addr's
+                                   (cond-> {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)}
+                                     (and (:sbase p) (:static p) (not (:fx p))) (assoc :caddr true)))))
                            :else (machine! :pointer "a decay")))
       "flat.addr" (let [p (first args)]
                     (cond (:fnval p) (dissoc p :fnval)
@@ -1741,7 +1779,14 @@
                                    i (.get marks p)
                                    x (take-val v)]
                                (when-not (and dop i) (machine! :shape "an initializer away from its declaration"))
-                               (.set out (int i) [:let (decl-stmt dop x)]))
+                               (let [d (decl-stmt dop x)]
+                                 (if (some #{(:sym d)} (tree-seq coll? seq (:init d)))
+                                   ;; an initializer naming its own object (`struct xx s = {0, &s}`: C's scope begins at the
+                                   ;; declarator, Rust's after the let): the object declared zero, then assigned
+                                   (do (swap! *f* update :mut conj (:pv d))
+                                       (.set out (int i) [:let (assoc d :init (zero-form (:type d)) :noinit true)])
+                                       (.add out (list '= (:sym d) (:init d))))
+                                   (.set out (int i) [:let d]))))
           (and (seq (results op)) (used? op))
           (swap! *env* assoc (first (results op))
                  (if (= n "core.init-list") (init-list op (mapv take-val (operands op))) (op-value op)))

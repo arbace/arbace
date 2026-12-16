@@ -2,11 +2,13 @@
    __builtin_mul_overflow with C's rule for mixed types (the infinitely precise result, its wrap stored, the flag when it does
    not fit: gcc's "Integer Overflow Builtins", ci's builder's overflow-call), in i128 and, for two unsigned 64-bit factors, in
    u128; __builtin_X that is the library's X (strncpy, memcpy, strlen: musl's, as ci's builder calls them); float constants at
-   FLT_MAX, rounded once to f32 with no range check (pr39228). Arbace's own, EPL-1.0. */
+   FLT_MAX, rounded once to f32 with no range check (pr39228); the classifications and quiet comparisons as ci's natives (each
+   operand as a double), __builtin_prefetch's arguments evaluated for their effects alone. Arbace's own, EPL-1.0. */
 #include <stdio.h>
 
 static int note(int x) { printf("note %d\n", x); return x; }
 static float fhalf(float x) { return x / 2; }
+static double zero(void) { return 0.0; }
 
 int main(void) {
   int i; unsigned u; long l; unsigned long ul; unsigned char uc; signed char sc; long long ll;
@@ -31,5 +33,14 @@ int main(void) {
   float fm = __FLT_MAX__;
   double dm = (double) __FLT_MAX__ / 2;
   printf("flt %a %a %a\n", (double) fm, dm, (double) fhalf(__FLT_MAX__));
+
+  double nan = zero() / zero(), inf = 1.0 / zero();
+  float fn = (float) nan, fi = (float) -inf;
+  printf("cls %d %d %d %d %d %d %d %d\n", __builtin_isnan(nan), __builtin_isnan(fm), __builtin_isinf(-inf), __builtin_isinf(fi),
+         __builtin_isfinite(fn), __builtin_isfinite(fm), __builtin_isnormal(zero() + 1e-310), __builtin_isnormal(-dm));
+  printf("sgn %d %d %d\n", __builtin_signbit(-zero()), __builtin_signbit(fi), __builtin_signbit(dm));
+  printf("cmp %d %d %d %d %d %d %d\n", __builtin_isunordered(nan, dm), __builtin_isunordered(fm, i), __builtin_isgreater(dm, fm),
+         __builtin_isgreaterequal(nan, nan), __builtin_isless(i, dm), __builtin_islessequal(fn, dm), __builtin_islessgreater(fm, dm));
+  __builtin_prefetch(&dst[note(5)]);
   return 0;
 }

@@ -1706,7 +1706,8 @@ no hoisting into statements as Go needs.
 - **Statics**: a file-scope or block-scope static is a Rust `static` when nothing writes it and no address of it is stored where
   it could be written through and its type holds no raw pointer (a Rust `static` must be `Sync`), else `static mut`; a static's
   address is always `&raw mut S` or `&raw const S` (edition 2024 denies a reference to a `static mut`, `static_mut_refs`). An
-  initializer holding an address is `&raw` in the static's initializer (valid in a Rust static); one whose value is an address
+  initializer holding an address is `&raw` in the static's initializer (valid in a Rust static; a whole static's address or a
+  static array's first element, and the statics so named are printed too); one whose value is an address
   as an integer (`(long)&x + 4`) is not const-evaluable: the static is set by an initializer function in `.init_array` (musl
   runs it before `main`), or classed (KDS's R7) until then. String literals are private statics `[u8; N]` with their NUL, a
   pointer to one `&raw const STR_n as *const c_char`.
@@ -1730,7 +1731,9 @@ no hoisting into statements as Go needs.
   since 1.75). A `__builtin_X` that is the library's X (ci's builder's `builtin-aliases`: `__builtin_memcpy`, `__builtin_strncpy`,
   `__builtin_strlen`, ...) is a call of musl's X, as ci's builder calls it by name. `__builtin_add_overflow`, `_sub_` and
   `_mul_` as ci's builder (`overflow-call`, gcc's rule for mixed types): the exact result in `i128` (in `u128` for a product of
-  two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`.
+  two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`. The
+  classifications (`isnan`, `isinf`, `isfinite`, `isnormal`, `signbit`) and the quiet comparisons (`isunordered`, `isgreater`
+  and kin) as ci's natives: each operand as `f64`, infinity by its bits; `__builtin_prefetch` its arguments' effects alone.
 
 ### 15.4 The runtime and the memory
 
