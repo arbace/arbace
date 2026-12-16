@@ -772,21 +772,22 @@
     :else (:e (conv v (scalar-t pt)))))
 
 (defn- bound-args
-  "A call's argument forms, [forms binds bound]: ci evaluates a call's arguments right to left (CS31 (a)), Rust left to right.
-  With w0 the leftmost argument with an effect (a call, an assignment, x++), the arguments from w0 rightwards that are not
-  constants are bound first, right to left, when another such one follows w0 or another has an effect: what ci evaluates
-  before an effect (a read of an object the call or the assignment writes, `printf(\"%d %d\", f(&c), c)`) stays before it;
-  the arguments left of w0, which ci evaluates after every effect, stay in place."
-  [args params]
-  (let [forms (vec (map-indexed (fn [i v] (arg-for v (get params i))) args))
+  "A call's argument forms, [forms binds bound]: ci evaluates a call's arguments right to left (CS31 (a)), Rust the unbound
+  ones left to right after every binding. cgo's pairwise rule (arbace.kernel.cgo's call-value): an argument is
+  order-sensitive when it is no constant (a read, a call, an assignment, x++), and the argument j is bound, right to left as
+  ci evaluates it, when an order-sensitive argument left of it exists and at least one of the pair has an effect (a call, an
+  assignment, x++: writes?); the rest stay in place. `printf(\"%d %d\", c, f(&c))` binds f(&c), `printf(\"%d %d\", f(&c), c)`
+  binds c, a call whose only argument that is no constant is the effect binds nothing. With a callee (a call through a
+  pointer, evaluated by ci before the arguments) it is the last of the list, its form :e, bound as one more argument."
+  [args params & [callee]]
+  (let [vs (cond-> (vec args) callee (conj callee))
+        forms (cond-> (vec (map-indexed (fn [i v] (arg-for v (get params i))) args)) callee (conj (:e callee)))
         writes? (fn [v] (or (:fx v) (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq (:e v)))))
-        w0 (first (filter #(writes? (nth args %)) (range (count args))))
-        plain? (fn [v] (or (some? (:c v)) (:str v) (:fnval v)))
-        need? (and w0 (or (> (count (filter writes? args)) 1)
-                          (some #(not (plain? (nth args %))) (range (inc (long w0)) (count args)))))
-        bind? (fn [i] (let [v (nth args i)]
-                        (and need? (>= i (long w0)) (not (plain? v)))))
-        binds (vec (for [i (reverse (range (count args))) :when (bind? i)] [i (fresh! "a")]))]
+        sens? (fn [v] (not (or (some? (:c v)) (:str v) (:fnval v))))
+        must (set (for [j (range (count vs)) :let [r (nth vs j)] :when (sens? r)
+                        :when (some (fn [l] (and (sens? l) (or (writes? l) (writes? r)))) (subvec vs 0 j))]
+                    j))
+        binds (vec (for [i (reverse (range (count vs))) :when (must i)] [i (fresh! "a")]))]
     [forms binds (reduce (fn [fs [i s]] (assoc fs i s)) forms binds)]))
 
 (defn- call-indirect
@@ -797,10 +798,10 @@
         ft (:fnp (:t fv))
         params (:params ft)
         _ (when-not (= (count params) (count args)) (machine! :call "a call through a pointer with another number of arguments"))
-        [forms binds bound] (bound-args (vec args) params)
+        [forms binds bound] (bound-args (vec args) params fv)
         g (fresh! "g")
-        m (list 'match (:e fv)
-                (list '=> (list 'Some g) (in-unsafe (apply list g bound)))
+        m (list 'match (peek bound)
+                (list '=> (list 'Some g) (in-unsafe (apply list g (pop bound))))
                 (list '=> 'None (list (rt! "null_call"))))
         m (if (seq binds) (apply list 'do (concat (for [[i s] binds] (list 'let s (nth forms i))) [m])) m)
         rt (:ret ft) void? (= :void (:k (ct rt)))]
@@ -1074,7 +1075,10 @@
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
-      "__builtin_expect" (first args)
+      ;; its other arguments evaluated for their effects first, then its value, as ci's builder (pr85156: z++)
+      ("__builtin_expect" "__builtin_expect_with_probability")
+      (let [fx (filter :fx (rest args)) v (first args)]
+        (if (seq fx) {:e (apply list 'do (concat (map #(list :semi (:e %)) fx) [(:e v)])) :t (:t v) :fx true} v))
       ;; the bit builtins as the integer methods (§15.3), on the operand's unsigned type
       ("__builtin_clz" "__builtin_clzl" "__builtin_clzll" "__builtin_ctz" "__builtin_ctzl" "__builtin_ctzll"
        "__builtin_popcount" "__builtin_popcountl" "__builtin_popcountll")

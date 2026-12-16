@@ -4,7 +4,9 @@
    width; load, store and exchange, n and generic (a float and a double moved as their bits); compare-exchange succeeding and
    failing (the failure writes the current value to *expected); __sync_bool_compare_and_swap and __sync_val_compare_and_swap,
    hit and miss; test-and-set and clear on a _Bool and on a char; a pointer's fetch_add by bytes (gcc's: unscaled) against an
-   element step; arguments with effects evaluated once, left to right; fences. Arbace's own, EPL-1.0. */
+   element step; arguments with effects evaluated once, left to right; fences. And a call's arguments in ci's order (right to
+   left, CS31 (a)) wherever an effect meets another argument: an effect last with a read of its object before it, an effect
+   in the middle, two effects, x++ with a read of x on each side, an atomic's effect beside a read, a call through a pointer; __builtin_expect's second argument's effect. Arbace's own, EPL-1.0. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -12,6 +14,9 @@
 static int order[8], norder;
 static int *arg(int *p, int tag) { order[norder++] = tag; return p; }
 static int val(int v, int tag) { order[norder++] = tag; return v; }
+static int setp(int *p, int v) { *p = v; return v * 10; }
+static int sc = 1;
+static int two(int a, int b) { return a * 100 + b; }
 
 int main(void) {
   int8_t c = 120; uint8_t uc = 250; int16_t s = -32768; uint16_t us = 65535;
@@ -76,5 +81,23 @@ int main(void) {
   int got = __atomic_fetch_add(arg(&cell, 1), val(5, 2), __ATOMIC_SEQ_CST);
   printf("order %d %d %d %d\n", got, cell, order[0], order[1]);
   __atomic_thread_fence(__ATOMIC_SEQ_CST); __atomic_signal_fence(__ATOMIC_ACQ_REL);
+
+  /* ci's argument order: right to left */
+  printf("static %d %d\n", sc, setp(&sc, 5));
+  int k = 1;
+  printf("last %d %d\n", k, setp(&k, 5));
+  k = 1;
+  printf("mid %d %d %d\n", k, setp(&k, 6), k);
+  k = 1;
+  printf("two %d %d %d k %d\n", setp(&k, 7), k, setp(&k, 8), k);
+  k = 1;
+  printf("inc %d %d %d\n", k, k++, k);
+  k = 1;
+  printf("atomic %d %d %d\n", k, __atomic_add_fetch(&k, 3, __ATOMIC_SEQ_CST), k);
+  int (*tp)(int, int) = two;
+  k = 1;
+  printf("ind %d %d\n", tp(k, setp(&k, 4)), k);
+  int zz = 0, ex1 = __builtin_expect(zz == 0, zz++);   /* ci's builder: the second argument's effect first (pr85156) */
+  printf("expect %d %d\n", ex1, zz);
   return 0;
 }
