@@ -1113,3 +1113,290 @@ cf2g's byte for byte expected. ESTIMATED from the eight: about 10-13 thread-s a 
 about 32,000-39,000 thread-s: **about 2 to 2.7 h on 4 threads (CORE_KERNEL_THREADS=4, GOMEMLIMIT=4GiB), peak about 4.5 GiB**; the units' step is `flat`'s, so a run beside `flat` could reuse its nodes (FL10). A
 program whose forms differ is a fault of the compiler or of a body, fixed or classified; an unexpected refusal
 (`flatc-unit`, `flatc-node`) the same.
+
+## 14. C → Go printed idiomatically from the structured dialect (CR4b)
+
+CR4b of doc/core/PLAN.md §5, the second pair of CRS15 and the route of CRS16 (b): a program's structured unit (§11) raised into
+Go forms, printed by repr/go's printer (byte for byte tested), judged by goi's checker before anything is built. The pair today
+is cf2g (`arbace.c.cf2g`): machine-level Go over ci's node program and `go/arbace/crt`, every function one block of assignments,
+conditional gotos and labels. CR4b keeps cf2g's address space and libc, and prints as plain Go what §14.4's ladder admits.
+The namespaces: `arbace.kernel.cgo` (the raiser, slice 2) and `arbace.kernel.cgo.census` (§14.6, this slice). Until the user
+rules, each question of §14.9 takes its recommendation, marked **(CR4b-Qn, taken)** where it is used.
+
+### 14.1 The program: one Go package, two tiers a function
+
+- **One Go package a program (CR4b-Q1, taken).** The program's data is laid out as cf2g lays it out: the node program's data
+  commands (fn, native, static, data, at, alias, fnalias, start) stay node-program text, loaded by ci's Loader into crt's
+  address space (`ci.AotMain`'s setup, `l.TopText`), so the static addresses, the string literals and musl's memory are ci's.
+  Every function of the program keeps its `Func` and its `Code`.
+- **Two tiers, chosen per function.**
+  - **plain** (P1, P2, P3: §14.4): the function printed from its structured operations as Go under its own Go name (the C name,
+    `Go_` before a Go keyword or a predeclared name it would shadow), with a thin adapter `cfID` of cf2g's signature
+    (`func(t *ci.Thread, args []ci.Arg) ci.Arg`) that reads its arguments from `args`, calls it and writes the result; the
+    adapter is the Func's Native (`l.SetCompiled`), so ci, machine functions and function pointers reach it unchanged.
+  - **machine** (M): cf2g's function, unchanged, from the node program the unit lowers to (§11.4; **CR4b-Q5, taken**).
+- **Calls.** Plain calls plain directly, by its Go name, with Go values. Every other call goes through ci's call path, as cf2g
+  calls: a machine function (`.Call P t (aget F id) argv`), musl's libc (the native or musl's compiled function of its name), a
+  call through a pointer (`.CallAddr`), a variadic callee. A plain function that calls through ci, or has a C frame (below),
+  takes `t *ci.Thread` first; a P3 function takes nothing but its C parameters.
+- **libc is musl (CR4b-Q4, taken)**, linked and run as ci and cf2g run it: printf, malloc, the string and math functions
+  through ci's call path. Go's library is used by no translated program.
+
+### 14.2 What maps to Go directly
+
+What the structured unit holds as structure, and Go has with the same meaning:
+
+- **Control.** `scf.if` is `if`/`else` (a `cond`'s clauses an `else if` chain); `scf.for` is `for`: `while` `for cond {}`,
+  `for` `for init; cond; step {}` when its parts are simple statements, else `for { if !cond { break }; body; step }` with the
+  step reached by a labelled `continue`; `do-while` `for { body; if !cond { break } }`, or with a `continue` in its body
+  `for ok := true; ok; ok = cond {}`. `scf.switch` is Go's `switch` when every `scf.case` and `scf.default` stands in the switch's
+  own block (§14.4): a case falling into the next ends in `fallthrough`, a range `case 3 ... 5` is `case 3, 4, 5` (a tagless
+  `case x >= lo && x <= hi` for a wide range), `break` and `continue` mean what C's mean. `scf.break`, `scf.continue` and
+  `core.return` are Go's. `scf.and`, `scf.or` and `scf.elvis` are `&&`, `||` and an `if`; `?:` an `if` into a temporary
+  unless both arms are pure. `cf.label` and `cf.br` are Go's labels and `goto` when the label stands in a block enclosing the jump (Go
+  enters no block); every local is declared at the top of its function (Go's goto jumps over no declaration), and an unused
+  label is not printed.
+- **Scalars.** C's integer types are Go's fixed-width ones by size and sign (`_Bool` `bool` where only tested, else `uint8`,
+  `char` `int8` or `uint8` by `-funsigned-char`, `long` `int64`), `float` `float32`, `double` `float64`. Every implicit
+  conversion of the unit (§11.2, Q3: promotions, the usual arithmetic conversions, as-if-by-assignment) is a Go conversion where
+  the Go types differ, and nothing where they are the same; a comparison's `int` result is a Go `bool`, converted to
+  an integer only where it is used as a number.
+- **Structs and arrays** that no address leaves (§14.4's escape rule): Go struct types (one a C tag, its members in order, a
+  bit-field a field of its declared type's Go width) and Go arrays `[N]T`, copied by value as C copies them; a VLA that does
+  not escape is a Go slice `make([]T, n)`.
+- **Functions**: Go functions, parameters and results by value (a struct by value a Go struct value).
+- **Statics** that no address leaves and no machine function names: Go package variables, initialized from their initializer's
+  constants (**CR4b-Q3, taken**); a block-scope static the same, under a package-level name.
+- **Expressions** in ci's order of evaluation (**CR4b-Q6, taken**): Go evaluates calls left to right but leaves a variable's
+  read against a call unordered, so an operand is bound to a temporary when a later operand may write what it reads (cf2g's
+  `seqx`, kept only where an effect could interfere: a constant, a Go local no call writes, a P3 call stay inline). An
+  assignment used as a value, `++` inside an expression, the comma operator and a statement expression become statements before
+  the expression (Go has none of them as expressions).
+
+### 14.3 What needs the runtime, and how
+
+- **Memory is crt's.** A pointer is a crt address, cf2g's `int64`, read and written through crt's accessors by width
+  (`M.Load32(uint64(p))`, `M.Store32`, `M.LoadF32` ...): what a plain function names through a pointer, every address-taken
+  local, every static that is not a Go variable, musl's data. Go pointers into crt's memory (cxgo's and ccgo's
+  `unsafe.Pointer`) are not used (**CR4b-Q7, taken**): vet's unsafe checks, the collector and crt's own layout stay out of it.
+- **Pointers into arrays and struct fields.** `flat.decay` is the object's address; `place.index` on a pointer `p + i*size`;
+  `place.member` and `place.arrow` `p + off`, the member's offset from the tag's `type.layout` (§11.8); a Go-value object's
+  member or element is Go's `x.f`, `a[i]` instead. **Pointer arithmetic** (`flat.offset`, `flat.ptr-diff`) is `int64`
+  arithmetic with the scale the unit writes; a comparison of pointers an unsigned comparison of addresses.
+- **Address-taken locals** live in the function's C frame, `ci.Enter` with the lowered node program's frame size and the
+  builder's offsets (§11.4), `ci.Leave` at every return: their addresses are then ci's, so a program printing `%p` of a local
+  prints ci's. A function with a C frame is P1.
+- **Unions** are layout-visible (a member written, another read): every union object lives in crt memory (a local in the C
+  frame), and a union value passed or returned crosses as bytes in crt memory, as cf2g passes an aggregate (`ci.Arg` K `m`).
+- **Bit-fields**: in crt memory, crt's load and store of the storage unit with the field's bit offset and width, as cf2g; in a
+  Go-value struct, a field masked and sign-extended on every store (`x.flag = v & 7`), read as it stands.
+- **Varargs.** A call to a variadic function (printf) is a ci call, its arguments promoted (the unit holds the default argument
+  promotions) and passed as `ci.Arg`s; a variadic definition reads its arguments from ci's frame (`va_list` in the VA area) and
+  is machine (§14.4). `va_copy`, `__builtin_va_arg_pack` likewise.
+- **setjmp and longjmp.** A function that calls setjmp is machine (cf2g's `ci.SjRun`, which re-enters the body at the setjmp's
+  code). longjmp is ci's Go panic, recovered by the SjRun of the frame that set the buffer, which restores the thread's stack
+  pointer, depth and top (`sjTry`): plain Go frames between them unwind as any Go frames, their C frames released with it.
+- **goto into a block** (a label in no block enclosing the jump, Duff's device's cases inside the loop): machine.
+- **C's integer promotions and wrapping.** The promotions are the unit's explicit conversions (§14.2); Go's fixed-width
+  arithmetic wraps as ci's `Norm` does, so `+ - * & | ^` need nothing. Where ci and Go differ, a helper of ci's: integer
+  division and remainder by a non-constant (`ci.SDiv`, `ci.SRem`, `ci.UDiv`, `ci.URem`: SIGFPE on zero and on MIN / -1, which Go
+  answers with a panic and with MIN), a shift by a non-constant count masked as x86 masks it (`x << (uint(n) & 31)`), a float
+  converted to an integer by cvttsd2si's rule (crt's, where Go's conversion of an out-of-range value is the platform's), a float
+  product kept apart from a sum by an explicit conversion (`float64(x*y) + z`: Go's spec allows fusing, arm64's gc fuses, ci
+  does not), a `float` result rounded to float as ci rounds it.
+- **Signed overflow** wraps (**CR4b-Q2, taken**): C leaves it undefined, ci (CS10 (a)) and Go both wrap, and §12.4's flat
+  dialect carries no licence to assume otherwise.
+- **Wide types** (`__int128`, `_BitInt` over 64 bits, `long double` as x87's extended, `_Float128`, the decimal types): crt's
+  `Wide` values and their functions, as cf2g (`crt.WType`, `ci.MustWide`); `_Complex double` and `_Complex float` are Go's
+  `complex128` and `complex64` only for `+ - real imag conj`, crt's multiplication and division otherwise (Annex G's
+  infinities, gcc's `__muldc3`).
+- **Alignment and layout-visible casts.** A cast between pointer types is the same address (nothing to print); a cast between a
+  pointer and an integer `int64`; a read through a cast pointer is crt's load of the pointee's type at that address, which is
+  why memory stays crt's and not Go's: the layout is the checker's (`type.layout`), never Go's.
+
+### 14.4 The idiom ladder
+
+Each function stands on the highest rung whose admission rule its operations meet. Every rule is read off the structured unit
+alone: the operations' names, their operands and uses (values are used once, a declaration's place by its references, §11.2),
+the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
+
+- **The escape rule (an object's fate).** An object's place (`place.local`, `place.param`, a static's `place.ref`) is followed
+  through `place.ref`, `place.member` and `num.part` to its uses. It is a Go value when every use is `flat.load`, `flat.store`,
+  `flat.update` or `place.init`, or a `flat.decay` whose every use is a `place.index` on it (an array indexed). Any other use lets
+  its address out: `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
+  `core.va-arg` or a builtin (a `va_list`), a region's yield.
+- **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised); `mach.asm`; `cf.indirect-br` or
+  `core.label-addr` (computed goto); a variadic definition (its type's `:variadic`); a call of setjmp (`setjmp`, `_setjmp`,
+  `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_alloca`, `__builtin_frame_address`,
+  `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack*`); an `scf.case` or `scf.default` whose parent is not
+  its `scf.switch` (a case in a nested block); a `cf.br` whose `cf.label` stands in no block enclosing it; a return, goto, or a
+  break or continue leaving an `scf.stmt-expr`.
+- **P1, structured over crt** (no machine cause): Go's control and Go locals for the objects that do not escape; the escaping
+  ones in the C frame, pointers and crt statics through crt's accessors, calls out of the plain set through ci.
+- **P2, Go values**: P1, and every own object (local and parameter) is a Go value: none escapes, none is or holds a union, no
+  operation's value is a union.
+- **P3, pure Go**: P2, and nothing of crt or ci: no operation whose value is a pointer (but a decay only indexed), no
+  `flat.deref` or `place.arrow`, no static that is not a Go variable (by the static rule below), no string literal, no call
+  through a pointer, no builtin but the pure ones (bits, constants, `__builtin_expect`, ...), and every direct callee P3 (a
+  fixpoint over the call graph; a callee the unit does not define is musl's).
+- **Statics.** A file-scope or block-scope static is a Go variable when no reference to it (in a function or in another
+  static's initializer) lets its address out, its initializer holds no address (`flat.addr`, a pointer-valued operation), its
+  type holds no union, and no machine function names it. Otherwise it stays in crt (cf2g's `G[i]` addresses), and its readers
+  use crt's accessors.
+- **Rungs to come, counted now** (they need the callers' agreement, so they are admitted per call graph, not per function):
+  - **slices**: a pointer parameter only indexed (`place.index` on its loaded value) or dereferenced, never assigned, offset,
+    stored, passed on or compared, is a Go slice `[]T` when every caller passes a Go array or a slice of one;
+  - **out-parameters**: a pointer parameter only dereferenced (`flat.deref` then a store or load) is a Go pointer `*T`, or a
+    result when it is written before it is read on every path, when every caller passes `&x` of a Go-value local;
+  - **struct references**: a pointer parameter only used by `->` is a `*T` to a Go struct, under the same condition;
+  - **address-taken locals passed to such parameters** then stay Go values: today they are most of P1's address-taken cause.
+  The census counts each shape; the raiser takes them after P1 to P3 hold the sample (§14.7).
+
+### 14.5 What the raiser builds on (the provisional architecture, kept with these changes)
+
+The architecture the raiser was started on (one package, plain and machine tiers per function, plain calls plain, the rest
+through ci, statics in crt unless the ladder makes them Go variables, libc musl's) stands. The census refines it:
+
+1. **The plain tier is the bulk, and P2 is its common case**: on the sample's 161 functions 1 is machine, and 125 are P2. The
+   raiser starts at P2 and P1 (Go locals, memory through crt), not at P3: P3 holds 14 functions and 124 of 13,559 operations.
+2. **Pointers are crt addresses in every plain rung** (CR4b-Q7): the provisional "pointers into arrays" through Go slices is
+   the later slices rung, admitted per call graph.
+3. **A P1 function keeps the builder's C frame** (`ci.Enter` with the lowered code's frame size, the builder's offsets), so
+   address-taken locals have ci's addresses; its other locals are Go variables.
+4. **A static's tier is decided after the functions' machine causes** (a static a machine function names stays in crt, since
+   the machine function is cf2g's unchanged), and a function's P3 admission after the statics'.
+5. **An adapter for every plain function**, P3 included: a Func's Native is reached by index from ci, a machine function or a
+   function pointer, and the census cannot see a program's indirect targets.
+6. **The machine tier's forms come from the unit** (CR4b-Q5): the unit lowered to the node program (§11.4, byte for byte the
+   builder's by CR4a's judge), then cf2g on the node program's machine functions; the same node program's data commands are the
+   package's data. FL11 (a) holds: when cf2g's expression cases retire, flatc's forms replace them.
+
+### 14.6 The census (measured, `arbace.kernel.cgo.census`, 2026-12-16)
+
+`arbace.kernel.cgo.census` raises each program with `arbace.kernel.cstruct` (`read-tu` with the list's options, `raise`) and
+places each function on the ladder by §14.4's rules, with the causes that keep it below each rung. `-main files ROOT FILE...` takes
+files, `-main list ROOT LIST THREADS` a list of `bin/core-kernel`'s `c_list` (lines ID BASE STD ARGS FILE); `CGO_CENSUS_FNS=FILE`
+writes a row per function. Run on stage 0, two threads, GOMEMLIMIT 3GiB, under a 6 GiB address-space cap. Operations are counted
+inside each function's `unit.defn`, the definition included.
+
+| list | programs | functions P3 / P2 / P1 / M | operations P3 / P2 / P1 / M | time |
+|---|---|---|---|---|
+| c-sample.c, cstruct-cases.c | 2 | 6 / 3 / 1 / 1 | 46 / 168 / 16 / 37 | 3 s |
+| slice 2's sample (cgo-sample.txt's 23) | 23 | 8 / 122 / 20 / 0 (5.3 / 81.3 / 13.3 / 0 %) | 78 / 10,978 / 2,236 / 0 (0.6 / 82.6 / 16.8 / 0 %) | 8 s |
+| test/c/essential-check.txt (48; one not read: c23-float-7a, a read error, "FLT_SNAN undefined") | 47 | 10 / 153 / 231 / 0 (2.5 / 38.8 / 58.6 / 0 %) | 103 / 13,321 / 11,459 / 0 (0.4 / 53.5 / 46.1 / 0 %) | 19 s |
+| a stratified list of seven run corpora (123: every 40th of torture-execute, every 4th of tcc-tests2, every 20th of mir, every 2nd of compcert, every 3rd of benchmarksgame, all of ci-run and cxgo; one not read: ci-run/builtin-lockfree, no `<stdatomic.h>`) | 122 | 68 / 391 / 64 / 15 (12.6 / 72.7 / 11.9 / 2.8 %) | 1,193 / 48,097 / 41,167 / 593 (1.3 / 52.8 / 45.2 / 0.7 %) | 31 s |
+
+**Machine causes** (the stratified list, a function counted under each of its causes): variadic definition 8 (ci-run's
+va-arg-pack and vla-struct, torture's 20020412-1), of which 4 with a frame builtin (`__builtin_va_arg_pack`); `asm` 5 (torture's
+bitfld-5, pr49390, pr65053-2, pr84524: every template empty, `asm("")` or `"+r"(x)`, an optimization barrier; an
+empty template whose operands only pass through could print as nothing, a later refinement of the rule); setjmp 1
+(ci-run/signal-sync's main);
+goto into a block 1 (torture's 20040704-1). None on slice 2's sample but c-sample's `sum` (variadic). No `core.form`, no case in a
+nested block, no computed goto in these lists (they are in gcc's torture tests at large: the main host's run, §14.7).
+
+**P1's causes** (what keeps a plain function off P2): address-taken locals 11 / 27 (sample / stratified), an array decayed into
+something but an index 1 / 21, a union object 8 / 21, a union value 0 / 2. By operations P1 is a few large functions: ci-run's
+builtin-stdc, builtin-bitg and ms-struct and tcc's 95_bitfields_ms hold 31,135 of the stratified list's 41,167 P1 operations
+(their `main`s take addresses to check layouts). In the essential list gcc-bitint-run's bitint-29 alone has 204 P1 functions
+(each passes a `_BitInt`'s address to a checker).
+
+**P2's causes** (what keeps it off P3; a function under each): a pointer value 50 / 214, a call to libc 66 / 167, a call to a
+plain non-P3 function 64 / 139, a string literal 18 / 88, a crt static 7 / 36, a memory builtin 18 / 20, a call through a pointer
+0 / 4, a call to a machine function 0 / 2.
+
+**Statics** (stratified): 91 Go variables, 23 address-taken, 12 with an address in their initializer, 7 named by a machine
+function, 180 unreferenced (header-defined, or never read); block-scope statics: 10 Go variables, 7 crt. On the sample: 21 Go
+variables, 7 address-taken, 2 address in initializer, 32 unreferenced. Of the referenced statics, 68 % (stratified) and 70 %
+(sample) are Go variables.
+
+**Objects of plain functions** (stratified): 1,285 scalar locals and 59 aggregate locals are Go values, 321 locals are in the C
+frame; 784 scalar and 6 aggregate parameters Go values, 3 in the C frame. **Pointer parameters of plain functions** by shape:
+slice 59, out-parameter 9, struct reference 9, other 136, unused 12 (sample: 14, 5, 1, 42, 2).
+
+**The helpers plain Go needs** (operations in plain functions, stratified / sample): a wide value 3,581 / 344 (crt's `Wide`),
+an assignment used as a value 442 / 9, a comma or statement expression 268 / 60, a fusable float `+ - *` 223 / 75 (the explicit
+conversion), a shift by a variable 163 / 2 (the mask), a bit-field member 48 / 3, an integer division by a non-constant 43 / 8,
+a float converted to an integer 12 / 9, a `float` operation 6 / 0.
+
+What the numbers decide: per function is enough (CR4b-Q1): 0.7 % of the stratified list's operations are in machine functions,
+and the sample's only one is variadic. P2 is where the raiser's work is. Statics as Go variables pay (CR4b-Q3). The idiom rungs to
+come (slices, out-parameters) touch 68 of 225 pointer parameters (stratified), and the address-taken locals they would free are
+P1's largest cause.
+
+### 14.7 The judges and the sample
+
+- **The sample of slice 2** is `test/core/kernel/cgo-sample.txt`: `test/core/kernel/c-sample.c` and `cstruct-cases.c` taken by
+  path (cstruct-cases has no `main`: built and vetted, not run) and 23 programs of the run corpora, each passing ci's record
+  (`test/c/check-linux-amd64.edn`) and cf2g's (`test/c/check-aot-linux-amd64.edn`): mir's 0001-sanity, 0002-global1 and
+  long-double-load; cxgo's main no args; tcc-tests2's 00_assignment; torture-execute's 20021127-1, 20000113-1, 20000112-1;
+  torture-execute-mirror's 20030913-1, 20030125-1, 20101011-1; ci-run's ptr-sub-unsigned, ptr-sub-narrow, pack-in-include,
+  nan-to-unsigned, include-in-body, atomic-gcc; benchmarksgame's fannkuchredux, binary-trees, mandelbrot-3, fasta; compcert's
+  fft and bisect. It is the gate step's list (light, beside `core-kernel-cstruct-sample`).
+- **The judges, a program at a time, in order:**
+  1. the structured unit raised and its judges (§11.5) pass;
+  2. the raiser's Go forms are checked by goi's checker (no error), before any text is printed;
+  3. printed by repr/go's printer, read back, printed again: the same bytes;
+  4. built by gc with the pinned toolchain only (`seed/goroot.sha256`, `ARBACE_GOROOT`, TamaGo's go1.27.1; never a host `go`;
+     `CGO_ENABLED=0`), beside ci, crt and their imports as cf2g's packages are built;
+  5. run with the program's budget on an empty standard input: the status, the standard output (its SHA-256 and size) and the
+     fault line equal ci's run of the same program;
+  6. idiom measured by `bin/lib/core/go-idiom` (the pinned gofmt and vet): `gofmt-changed` (files gofmt would change) and
+     `vet-findings` with their kinds, recorded per program and per corpus, and the fallback share (machine functions and
+     operations, §14.6's columns).
+- **cf2g's baseline** (the harness, `go-idiom` on cf2g's packages of the 23): gofmt changes no file (repr/go's printing is
+  gofmt-clean); vet reports 4 to 16 findings a package, almost all "unreachable code" from cf2g's flattened gotos, and one
+  self-assignment in compcert/fft; every run is ci's. CR4b's bar on the same 23: gofmt 0, vet's findings fewer than cf2g's in
+  every package and no "unreachable code" in a plain function, every run ci's, the machine share recorded.
+- **The run corpora** (slice 3): C's 15 run corpora as `bin/core-kernel flat` lists them; the main host's run.
+
+### 14.8 Prior art
+
+- **ccgo** (modernc.org/ccgo, cznic; the ccorpus2 module our corpora come from, test/c's cxgo and others): C to Go at the
+  machine level, every pointer a `uintptr` into memory its Go libc (modernc.org/libc, a translation of musl) allocates, a `*TLS`
+  first parameter, address-taken locals on a stack of its own (`tls.Alloc`), the others Go locals, varargs as a pointer to a
+  packed area. Complete and exact, unidiomatic. cf2g with ci and crt is the same design; we take its split of locals (P1) and
+  keep its exactness; we leave its libc (ours is musl itself, run as ci runs it).
+- **cxgo** (github.com/gotranspile/cxgo; its tests are the cxgo corpus here): C to readable Go, its own Go libc (`runtime/libc`,
+  `stdio`: printf by its own formatter), C pointers as Go pointers `*T` and `unsafe.Pointer` with `unsafe.Add` for arithmetic,
+  fixed arrays as Go arrays and, by configuration, chosen pointers as slices; gotos kept as Go's, switches with `fallthrough`,
+  variadics as `...interface{}`, signed arithmetic Go's. It aims at code a human finishes porting, not at exact runs, and its
+  rewrites are taken whether or not they hold. We take its target shapes (Go arrays, slices, `*T` for structs, Go's `switch`
+  and `goto`), each only where §14.4's rule proves it; we leave unsafe pointers into Go memory, its libc and its
+  configuration-driven types.
+- **c2go** (github.com/elliotchance/c2go, unmaintained since 2019): C to Go from clang's AST dump, its libc in Go (`noarch`,
+  `linux`), arrays and many pointers as slices, the rest through `unsafe`, many C constructs refused. Taken: nothing beyond
+  cxgo's lessons; left: the dependence on clang's AST and a Go libc.
+- None of the three measures idiom; CR4b counts it per program (§14.6, §14.7) with gofmt and vet.
+
+### 14.9 Questions for the user (each recommendation taken and marked; the user's ruling open)
+
+1. **CR4b-Q1, the tier boundary.** (a) Per function: a function is plain or machine whole, plain functions differing inside
+   only by where each object lives (a Go value or the C frame); (b) finer: a machine island (cf2g's flattened statements) inside a
+   plain function, around a goto into a block or Duff's switch; (c) per program: plain only when every function is.
+   *Recommended and taken: (a).* §14.6: machine functions hold 0.7 % of the stratified list's operations; (b) would double the
+   printer's control rules for that, (c) would lose the plain share of any program with one variadic function.
+2. **CR4b-Q2, signed overflow.** (a) Wrap, as ci and Go do (CS10 (a)); (b) a checked mode trapping where C's behaviour is
+   undefined (CRS9 (b)), off by default. *Recommended and taken: (a)*; (b) with the first dialect that carries a licence (§12.4,
+   FL5).
+3. **CR4b-Q3, statics.** (a) Always crt memory, read and written through accessors; (b) a Go variable when §14.4's static rule
+   admits it, crt otherwise; (c) always a Go variable, mirrored into crt where an address leaves. *Recommended and taken: (b)*:
+   about 70 % of the referenced statics qualify; (c) would keep two copies coherent across ci's calls.
+4. **CR4b-Q4, libc.** (a) musl through ci's call path, as ci and cf2g run it; (b) Go's library for some calls (printf through
+   `fmt`, the math functions through `math`); (c) a Go libc as cxgo's or ccgo's. *Recommended and taken: (a)*: the runs equal
+   ci's by construction (Go's `fmt` formats floats and `%p` otherwise, Go's `math` rounds otherwise in the last place); (b) is a
+   later idiom rung for calls whose result is proved the same.
+5. **CR4b-Q5, where the machine tier's forms come from.** (a) The structured unit lowered to the node program (§11.4, equal to
+   the builder's by CR4a's judge), then cf2g on it; (b) ci's builder on the C forms, as `bin/ci aot` does today; (c) the flat
+   unit compiled by flatc (§12.5). *Recommended and taken: (a)*: one source, the unit, and the same node program's data;
+   (c) once FL11 (a) retires cf2g's expression cases (flatc's forms are cf2g's byte for byte meanwhile).
+6. **CR4b-Q6, the order of evaluation.** (a) ci's order (the lowering's: a call's arguments right to left), temporaries where two
+   operands' effects could interfere; (b) the form's order, left to right (§11, Q2), leaving C's unspecified orders to Go's
+   left-to-right calls. *Recommended and taken: (a)*: §14.7's fifth judge requires ci's run, and a program whose output depends on
+   the order C leaves open (two calls with output in one printf) would differ under (b); the temporaries are counted.
+7. **CR4b-Q7, pointers in plain code.** (a) crt addresses (`int64`) through crt's accessors, Go pointers and slices only for
+   Go-value objects under the call graph's agreement (§14.4's rungs to come); (b) Go pointers into crt's memory through `unsafe`
+   (cxgo's, ccgo's). *Recommended and taken: (a)*: vet's unsafe-pointer findings, the collector and crt's layout stay out.
+8. **CR4b-Q8, Go's bounds checks.** A C program reading past a Go-value array reads ci's neighbouring memory, where Go panics.
+   (a) Go arrays where §14.4 admits them, a run differing from ci's only in undefined behaviour, then classified (a divergence
+   class of its own, `cgo-bounds`); (b) every array in crt memory. *Recommended and taken: (a)*: the sample's programs pass, and
+   (b) gives up Go arrays, the first idiom of the ladder.
