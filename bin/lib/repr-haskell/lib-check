@@ -283,7 +283,7 @@ closure_dir() { # M L [SEED]: the links of M's closure (the pack's list, or SEED
   rm -rf "$l"; mkdir -p "$l"
   declare -A have=(); local todo=()
   while read -r x; do [ -n "$x" ] && [ "$x" != "# done" ] && { have[$x]=1; todo+=("$x"); }; done < "$seed"
-  for e in $extra; do y=$e.iface.edn; [ "$e" = "$m" ] || [ -n "${have[$y]:-}" ] || [ ! -f "$pool/$y" ] || { have[$y]=1; todo+=("$y"); }; done
+  for e in $extra ${demand:-}; do y=$e.iface.edn; [ "$e" = "$m" ] || [ -n "${have[$y]:-}" ] || [ ! -f "$pool/$y" ] || { have[$y]=1; todo+=("$y"); }; done
   while [ ${#todo[@]} -gt 0 ]; do
     x=${todo[0]}; todo=("${todo[@]:1}")
     case $x in *.iface.edn) ;; *) continue ;; esac
@@ -302,7 +302,7 @@ if [ -n "${above:-}" ]; then
   if gu=$(oracle_unpack "$gpin" 2> "$w/gifaces.err"); then gif=$gu/$(oracle_pin_name "$gpin"); else echo "lib-check: no GHC interfaces of $pkg to judge with ($(head -1 "$w/gifaces.err"))" >&2; fi
 fi
 while read -r f; do
-  m=$(echo "$f" | tr / .)
+  m=$(echo "$f" | tr / .) demand=""
   d=$sdp/$f.hs.edn; [ -f "$d" ] || d=$sdp/$f.hsc.edn
   # hs-judge-1120, round 5: a package's Setup script (PKG-Setup): the literate Setup.lhs, its module Main (the corpus's)
   case $pkg in *-Setup) [ -f "$d" ] || d=$sdp/$f.lhs.edn; m=Main ;; esac
@@ -322,6 +322,12 @@ while read -r f; do
     printf '%s\t%s\t%s\t%s\n' "$m" "$d" "$w/ln/$m" "$g" >> "$plan"; continue
   fi
   [ -f "$pool/$m.iface.edn" ] || { hidden=$((hidden + 1)); continue; }
+  # a derived Data instance's code names GHC.Internal.Data.Typeable's gcast1 and gcast2 (gen_Data_binds' dataCast1/2, GHC's
+  # Orig names, whose interface GHC loads on demand; arbace-2026 80eb6c5e5 derives them since 2026-11-20): a module that names
+  # the class Data has that interface in its closure (GHC.Internal.Functor.ZipList's `deriving instance Data a => Data (ZipList
+  # a)`, whose pack closure lacks it: "no type for gcast1", GG5's third clean run), as libcheck.ae's grown closures add TH.Lib's
+  # for a derived Lift
+  [ -f "$d" ] && grep -q -E 'tc ("[^"]*" )?"Data"\)' "$d" && demand=GHC.Internal.Data.Typeable
   closure_dir "$m" "$w/ln/$m"
   printf '%s\t%s\t%s\t%s\n' "$m" "$d" "$w/ln/$m" "$pool/$m.iface.edn" >> "$plan"
 done < "$w/files.txt"
