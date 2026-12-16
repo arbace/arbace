@@ -1,0 +1,245 @@
+(ns arbace.kernel.flat
+  "The flat dialect's evaluator from staged definitions (doc/core/SPEC.md §12; doc/core/PLAN.md, CR3; doc/CORE-SURVEY.md, CRS17
+  (c), CRS18 (a)): the table of the flat dialect's operations by node kind (arbace.kernel.c/kinds, CR2's raising table: KIND
+  CLASS OP FIELDS FIXED), each row given its evaluation, a Go forms template over the operation's operands and attributes. The
+  generator stages the table into the evaluator's Go forms, go/arbace/coreflat/table.ae (the signatures the evaluator resolves an
+  operation by, and one constructor a kind), which the evaluator go/arbace/coreflat (tools/flatrun) calls for every operation
+  that is not a region's, a call's or a return's; the check holds the generated file current and the table whole.
+
+  The templates' holes (the binding-time boundary, SPEC.md §12.2): ($s :K) an attribute as a string, ($n :K) as an int64, ($wt
+  :K) a wide type's name as crt.WType, ($i N) ($f N) ($w N) the N-th operand as ci's I, F or W (a register's read), ($P) the
+  program, ($wconst :T :V) a wide constant, ($trap :K) a trap of message K, ($nop) the effect that does nothing, ($label :K) a
+  label's code. Everything else is Go forms, as printed into the file.
+
+  -main gen ROOT                  go/arbace/coreflat/table.ae written from the table
+  -main check ROOT                the table against the raising's kinds (every kind evaluated, no row more) and the committed
+                                  table.ae against the generator's text, byte for byte; exit 1 when one fails
+  -main units ROOT WORK LIST THREADS
+                                  each program of LIST (lines ID BASE STD ARGS READNAME, as bin/ci check's list.tsv) built into
+                                  its node program as ci's check builds it (musl's parts linked) and raised into its unit:
+                                  WORK/nodes/ID.nodes and WORK/nodes/ID.core; a row ID STATUS MS a program into WORK/units.tsv"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table: each node kind's evaluation, staged from ci's definitions (go/arbace/ci's constructors, one a kind: the loader's
+;; switches, go/arbace/ci/load.ae), over the operation's operands (registers) and attributes
+
+(def evals
+  '{i       (ci/IConst ($n :value))
+    f       (ci/FConst (math/Float64frombits (conv uint64 ($n :bits))))
+    w       (ci/WConst ($wconst :ty :value))
+    il      (ci/ILocal (conv int ($n :slot)))
+    fl      (ci/FLocal (conv int ($n :slot)))
+    is      (ci/ISet (conv int ($n :slot)) ($i 0))
+    fs      (ci/FSet (conv int ($n :slot)) ($f 0))
+    fp      (ci/FPAddr ($n :offset))
+    g       (ci/IStatic ($P) (conv int ($n :static)))
+    fa      (ci/IFunc (aget (.-Funcs ($P)) ($n :fn)))
+    ld      (ci/ILoad ($s :ty) ($i 0))
+    fld     (ci/FLoad ($s :ty) ($i 0))
+    wld     (ci/WLoad ($wt :ty) ($i 0))
+    st      (ci/IStore ($s :ty) ($i 0) ($i 1))
+    fst     (ci/FStore ($s :ty) ($i 0) ($f 1))
+    wst     (ci/WStore ($wt :ty) ($i 0) ($w 1))
+    bld     (ci/IBitLoad ($s :ty) ($i 0) (conv uint ($n :offset)) (conv uint ($n :width)) (!= ($n :signed) 0))
+    wbld    (ci/WBitLoad ($wt :ty) ($i 0) (conv uint ($n :offset)) (conv uint ($n :width)))
+    bst     (ci/IBitStore ($s :ty) ($i 0) ($i 1) (conv uint ($n :offset)) (conv uint ($n :width)) (!= ($n :signed) 0))
+    wbst    (ci/WBitStore ($wt :ty) ($i 0) ($w 1) (conv uint ($n :offset)) (conv uint ($n :width)))
+    copy    (ci/ICopy ($i 0) ($i 1) (conv uint64 ($n :size)))
+    zero    (ci/IZero ($i 0) (conv uint64 ($n :size)))
+    adds    (ci/IAddScaled ($i 0) ($i 1) ($n :scale))
+    pdiff   (ci/IPtrDiff ($i 0) ($i 1) ($n :size))
+    alloca  (ci/Alloca ($i 0))
+    vlarestore (ci/VlaRestore (conv int ($n :slot)))
+    vlamark (ci/VlaMark (conv int ($n :slot)) (conv int ($n :last)))
+    vlalloc (ci/VlaAlloc (conv int ($n :start)) (conv int ($n :end)) (conv int ($n :last)) ($i 0))
+    cv      (ci/IConv ($s :ty) ($i 0))
+    f2i     (ci/F2I ($s :ty) ($f 0))
+    i2f     (ci/I2F ($s :ty) (!= ($n :f32) 0) ($i 0))
+    r32     (ci/FRound32 ($f 0))
+    r16     (ci/FRound16 ($f 0))
+    w2i     (ci/W2I ($s :ty) ($wt :from) ($w 0))
+    w2f     (ci/W2F ($wt :from) (conv int ($n :mode)) ($w 0))
+    i2w     (ci/I2W ($wt :ty) ($s :from) ($i 0))
+    w2w     (ci/W2W ($wt :ty) ($wt :from) ($w 0))
+    f2w     (ci/F2W ($wt :ty) ($f 0))
+    bin     (ci/IBin ($s :op) ($s :ty) ($i 0) ($i 1))
+    wbin    (ci/WBin ($s :op) ($wt :ty) ($w 0) ($w 1))
+    wsh     (ci/WShift ($s :op) ($wt :ty) ($w 0) ($i 1))
+    neg     (ci/INeg ($s :ty) ($i 0))
+    bnot    (ci/INot ($s :ty) ($i 0))
+    wneg    (ci/WNeg ($wt :ty) ($w 0))
+    wnot    (ci/WNot ($wt :ty) ($w 0))
+    fbin    (ci/FBin ($s :op) (!= ($n :f32) 0) ($f 0) ($f 1))
+    fneg    (ci/FNeg ($f 0))
+    cmp     (ci/ICmp ($s :op) ($s :ty) ($i 0) ($i 1))
+    wcmp    (ci/WCmp ($s :op) ($wt :ty) ($w 0) ($w 1))
+    fcmp    (ci/FCmp ($s :op) ($f 0) ($f 1))
+    lnot    (ci/ILNot ($i 0))
+    ftest   (ci/FTest ($f 0))
+    wtest   (ci/WTest ($wt :ty) ($w 0))
+    va      (ci/VAAddr)
+    vplen   (ci/VAPackLen)
+    vaarg   (ci/VaArg ($i 0) (conv uint64 ($n :size)))
+    labaddr (ci/IConst (+ (conv int64 crt/LabelBase) ($n :label)))
+    trap    ($trap :message)
+    vastart (ci/VaStart ($i 0))
+    nop     ($nop)
+    lab     (addr (lit ci/Label :Code ($label :label)))
+    jmp     (addr (lit ci/Jump :C (conv ci/Ctl ($n :label))))
+    igoto   (addr (lit ci/IGoto :E ($i 0)))})
+
+(def ^:private holes
+  "The templates' holes as the Go forms of the evaluator's args (go/arbace/coreflat/load.ae)."
+  {'$s (fn [kk] (list '.S 'a (name kk)))
+   '$n (fn [kk] (list '.N 'a (name kk)))
+   '$wt (fn [kk] (list '.WT 'a (name kk)))
+   '$i (fn [n] (list '.I 'a n))
+   '$f (fn [n] (list '.F 'a n))
+   '$w (fn [n] (list '.W 'a n))
+   '$P (fn [] (list '.-P 'a))
+   '$wconst (fn [t v] (list '.WConst 'a (name t) (name v)))
+   '$trap (fn [kk] (list '.Trap 'a (name kk)))
+   '$nop (fn [] (list '.Nop 'a))
+   '$label (fn [kk] (list '.Label 'a (name kk)))})
+
+(defn stage-eval
+  "A template staged for the evaluator: its holes replaced by the args' accessors."
+  [t]
+  (walk/postwalk (fn [x] (if-let [h (and (seq? x) (holes (first x)))] (apply h (rest x)) x)) t))
+
+(defn rows
+  "The table: [KIND CLASS OP OPERAND-CLASSES ATTR-KEYS FIXED EVAL] a node kind of the raising's table, in its order."
+  []
+  (vec (for [[kd cls op fields fixed] c/kinds]
+         [kd cls op (apply str (map name (remove vector? fields)))
+          (vec (sort (map name (into (set (keys fixed)) (for [f fields :when (vector? f)] (second f))))))
+          (or fixed {}) (get evals kd)])))
+
+(defn table-problems
+  "The table whole: every kind of the raising's table evaluated, no evaluation of a kind it has not."
+  ([] (table-problems evals))
+  ([evals]
+  (let [ks (set (map first c/kinds))]
+    (vec (concat (for [kd (map first c/kinds) :when (not (contains? evals kd))] (str "the kind " kd " has no evaluation"))
+                 (for [kd (sort (map str (keys evals))) :when (not (ks (symbol kd)))] (str "the evaluation of " kd " is no kind of the raising's table")))))))
+
+(defn- go-str [x] (pr-str (str x)))
+
+(defn table-text
+  "go/arbace/coreflat/table.ae, the table staged for the evaluator."
+  ^String []
+  (let [rs (rows)
+        sb (StringBuilder.)
+        line (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))]
+    (line ";; GENERATED by arbace.kernel.flat from its table (`bin/core-kernel flat-gen`; `bin/core-kernel flat-sample` checks it current):")
+    (line ";; the flat dialect's operations by node kind, each its signature (the operation's name, its operands' and result's classes,")
+    (line ";; its attributes' keys, the attributes the kind fixes) and its evaluation staged from ci's constructors (doc/core/SPEC.md §12).")
+    (line "(in-ns 'go.arbace.coreflat) (go/file \"table.go\" :doc \"GENERATED by arbace.kernel.flat: the flat dialect's operations by node kind, their signatures and evaluations (doc/core/SPEC.md §12).\\n\" :imports [")
+    (line "    [math \"math\"]")
+    (line "    [ci \"arbace/ci\"]")
+    (line "    [crt \"arbace/crt\"]])")
+    (line "")
+    (line "(go/var ^{:doc \"sigs is the table's signatures, a kind each, in the table's order.\\n\"} sigs (lit (slice sig)")
+    (doseq [[kd cls op ocls ks fixed] rs]
+      (line "  (lit _ :Kind " (go-str kd) " :Class " (go-str (name cls)) " :Name " (go-str op) " :Ops " (go-str ocls)
+            " :Keys " (go-str (str/join "," ks))
+            (if (seq fixed)
+              (str " :Fixed (lit (map string string) " (str/join " " (for [[kk v] (sort-by key fixed)] (str "[" (go-str (name kk)) " " (go-str v) "]"))) ")")
+              "")
+            ")"))
+    (line "))")
+    (line "")
+    (line "(go/func tableOp \"tableOp is the evaluation of an operation of the node kind kind: ci's I, F or W (its value), E or Stmt.\\n\" ^any [^string kind ^{:tag (* args)} a]")
+    (line "  (switch kind")
+    (doseq [[kd _ _ _ _ _ ev] rs]
+      (line "    (case [" (go-str kd) "]")
+      (line "      (return " (pr-str (stage-eval ev)) "))"))
+    (line "    (default")
+    (line "      (panic (+ \"coreflat: no evaluation of the node kind \" kind)))))")
+    (.toString sb)))
+
+(def table-file "go/arbace/coreflat/table.ae")
+
+(defn check-table
+  "[[NAME OK DETAIL] ...]: the table whole, the committed table.ae the generator's text."
+  [root]
+  (let [tp (table-problems)
+        want (table-text)
+        f (java.io.File. (str root "/" table-file))
+        have (when (.exists f) (slurp f))]
+    [["the table" (empty? tp) (if (seq tp) (str/join "; " tp) (str (count c/kinds) " kinds, each evaluated"))]
+     [table-file (= want have) (if (= want have) "the generator's text, byte for byte" "not the generator's text: bin/core-kernel flat-gen")]
+     ;; the negative controls: a kind without its evaluation, an evaluation of no kind, the committed text one byte off
+     (let [ps (table-problems (dissoc evals 'bin))]
+       ["control kind-unevaluated" (boolean (some #(str/includes? % "the kind bin has no evaluation") ps)) (or (first ps) "passed")])
+     (let [ps (table-problems (assoc evals 'binx '(ci/IConst 0)))]
+       ["control evaluation-of-no-kind" (boolean (some #(str/includes? % "the evaluation of binx is no kind") ps)) (or (first ps) "passed")])
+     (let [stale (str want " ")]
+       ["control table-stale" (not= want stale) "a text one byte off is not the generator's"])]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the programs' node programs and units
+
+(defn units
+  "Each program of the list built as ci's check builds it (arbace.kernel.c/run-list's way) and raised: WORK/nodes/ID.nodes and
+  WORK/nodes/ID.core. [[ID STATUS MS] ...], STATUS :ok or the build's or the raising's failure."
+  [root work lines threads]
+  (let [run-read (requiring-resolve 'arbace.c.run/read-unit)
+        run-nodes (requiring-resolve 'arbace.c.run/nodes)
+        musl-var (requiring-resolve 'arbace.c.run/*musl*)
+        h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        workers (doall
+                  (for [_ (range threads)]
+                    (future
+                      (loop []
+                        (when-let [[idx ^String l] (.poll q)]
+                          (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                                t0 (System/currentTimeMillis)
+                                st (try
+                                     (let [u (run-read h opts base rdn)]
+                                       (if (not= :ok (:status u))
+                                         (str (name (:status u)) ": " (:message u))
+                                         (let [n (with-bindings {musl-var lib} (run-nodes [u]))]
+                                           (if (not= :ok (:status n))
+                                             (str "refused: " (name (:class n)) ": " (:message n))
+                                             (let [f (java.io.File. (str work "/nodes/" id ".nodes"))
+                                                   text (:text n)]
+                                               (.mkdirs (.getParentFile f))
+                                               (spit f text)
+                                               (spit (str work "/nodes/" id ".core")
+                                                     (k/print-unit (c/raise (c/read-program text) (str id ".nodes") {:crop :c :nodes id})))
+                                               "ok")))))
+                                     (catch Throwable e (str "error: " (.getName (class e)) ": " (.getMessage e))))]
+                            (.put out idx [id st (- (System/currentTimeMillis) t0)]))
+                          (recur))))))]
+    (doseq [w workers] @w)
+    (vec (map #(.get out %) (range (count lines))))))
+
+(defn -main [& args]
+  (case (first args)
+    "gen" (let [f (str (second args) "/" table-file)]
+            (spit f (table-text))
+            (println (str "core.kernel flat: wrote " table-file ", " (count c/kinds) " kinds")))
+    "check" (let [rs (check-table (second args))]
+              (doseq [[n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
+              (when-not (every? second rs) (System/exit 1)))
+    "units" (let [[_ root work list threads] args
+                  lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                  rs (units root work lines (Long/parseLong threads))]
+              (spit (str work "/units.tsv") (apply str (for [[id st ms] rs] (str id "\t" (str/replace (str st) #"[\t\n]" " ") "\t" ms "\n"))))
+              (println (str "core.kernel flat units: " (count rs) " programs, " (count (filter #(= "ok" (second %)) rs)) " raised"))
+              (flush)
+              ;; the workers' pool would keep the process a minute longer
+              (System/exit (if (every? #(= "ok" (second %)) rs) 0 1)))
+    (do (println "usage: arbace.kernel.flat gen ROOT | check ROOT | units ROOT WORK LIST THREADS")
+        (System/exit 2))))
