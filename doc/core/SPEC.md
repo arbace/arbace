@@ -1431,3 +1431,12 @@ Raised by slices 3 and 4 (the driver, cdc5d0160); CR4b-Q12 (b) ruled as recommen
     named as its evidence), counted per corpus, the bar failing only on a finding in a plain function or a package above
     cf2g's; (c) as written, the step failing until every function holding a finding is raised. *Recommended and taken: (b)*:
     the bar's words stay, each package short of it is recorded with its evidence, and the count falls as functions are raised.
+
+Raised by round 2 (the value side, b85f83730); CR4b-Q13 (a) ruled as recommended (the user, 2026-12-16):
+
+13. **CR4b-Q13, the builder's private functions.** The raiser does what ci's builder does by the builder's own functions,
+    read through their vars as private ones (`#'build/...`): `hex-of`, `string-units`, `units->bytes`, `q128-hex`,
+    `atomic-name`, `builtin-aliases`, `builtin-natives`. (a) Made public in `arbace.c.build`, no behaviour change (the
+    `^:private` dropped), C's essential check rerun as for Q10; (b) left private, read through their vars (a rename in C's crop
+    breaks the raiser at load, not silently); (c) copied into the raiser (two sources of one rule). *Recommended and ruled:
+    (a)*, in a commit of `arbace/c/build.ae` alone.
