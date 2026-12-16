@@ -4104,6 +4104,15 @@
   [d]
   (boolean (try ((:names (mono/attrs-of d)) "inline(always)") (catch Throwable _ nil))))
 
+(def ^:dynamic *record-less*
+  "K2 (doc/core/SPEC.md §15.5, G1): within native-run's plan of a run with no record (c2r's programs): the roots are the collector's
+  items, the program's upstream callees and the Assert terminators' lang items that the exported vocabulary (RF_CORE_NATIVE: bin/
+  rust-front c2r-core's pack) has a body of; no record's body judges them (pack-compare is not run: a body equal to rustc's built
+  MIR, :equal, was judged at the export against the pack rust-core-built, one judged at the instance, :judge :instance, has its
+  judge in the oracle tier, K2-Q2 (a)), and every callee with a native body is entered, an upstream one too (rustc calls core's
+  symbol, which no object here defines: the module defines it at that symbol)"
+  false)
+
 (defn closure-callee?
   "queue 600-14 (C; the host's decision of 2026-12-04, (A) dropped): whether native-core-plan's closure enters callee CD (its
   native body built and judged with the root) or leaves the call external. rustc's partitioning: a program's crate codegens an
@@ -4123,6 +4132,7 @@
   record does hold the instance, UPSTREAM is wrong, which native-core-plan's upstream-check line of the callees reports)"
   [cd native? rec-has? & [upstream]]
   (cond
+    (and *record-less* native?) true
     upstream false
     (not native?)
     (boolean (mono/mir-available? cd))
@@ -4171,7 +4181,7 @@
                     ;; inlined into its callers by LLVM's -O0 AlwaysInliner and dropped, so no program's record has an
                     ;; instance of it, and its callers are judged with it; an `inline-always` line names it)
                     (and (= :instance (:judge e)) (seq seen) (empty? (get rec-by-path def))
-                         (not (inline-always? def)))
+                         (not (inline-always? def)) (not *record-less*))
                     (throw (ex-info (str def ": no record's instance to judge its body by") {}))
                     (and (not (:equal e)) (not= :instance (:judge e))) (throw (ex-info (str def "'s built MIR differs from rustc's") {}))
                     (contains? seen [def args]) []
@@ -4361,7 +4371,11 @@
                     inst? (= :instance (:judge (get nc def)))]
               (try (let [[root & extra] (close def (vec args) #{})
                          ;; (queue 600e, the host's review batch C, 2: the body's crate, a static's symbol's)
-                         [k w drop?] (try (pack-compare (assoc (:body root) :crate crate) rec) (catch Throwable e [:differs (str "the compare: " (.getMessage e))]))]
+                         ;; (K2, G1: with no record, nothing to compare with)
+                         [k w drop?] (if *record-less*
+                                       [:record-less nil nil]
+                                       (try (pack-compare (assoc (:body root) :crate crate) rec) (catch Throwable e [:differs (str "the compare: " (.getMessage e))])))]
+                     (when-not *record-less*
                      (swap! lines conj (str (if inst? (str "pack-compare-" crate) "pack-compare") " " (name k) " " (:name rec) (when w (str " (" w ")"))))
                      (when (:perturbed root)
                        (swap! lines conj (str "native-control " (if (pack-equal? k) "PASSED (a bug)" "differs, as it must") " " (:name rec))))
@@ -4372,10 +4386,13 @@
                      ;; queue 498 (493-1 (b)): a core-judged root (taken whatever the compare says) too, when the record's
                      ;; body drops with glue where ours drops nothing
                      (when-let [dw (and (not inst?) (or (when (= :drop drop?) w) (drop-glue-missing (:body root) rec)))]
-                       (throw (ex-info dw {})))
-                     (swap! lines conj (str "native " (:name rec) (if inst?
+                       (throw (ex-info dw {}))))
+                     (swap! lines conj (str "native " (:name rec) (if *record-less*
+                                                                    (str " (core's body built by Arbace from c2r's vocabulary, "
+                                                                         (if (:equal (get nc def)) "equal to rustc's built MIR" "its judge the oracle tier's") ", no record")
+                                                                    (if inst?
                                                                     (str " (" crate "'s body built by Arbace, equal to the record's instance")
-                                                                    " (core's body built by Arbace, equal to rustc's built MIR")
+                                                                    " (core's body built by Arbace, equal to rustc's built MIR"))
                                             (when (seq extra) (str "; with " (count extra) " more: " (str/join ", " (map :def extra)))) ")"))
                      (-> acc (assoc-in [:taken (:symbol rec)] root) (update :extra into extra)))
                    (catch Throwable e
@@ -4759,6 +4776,23 @@
                                                                     {:path (str c "::" p) :body b}))
                                                                #(mapv :body %)))))
                     core-plan (when (and (seq (native-core-map)) (not (System/getenv "RF_CORE_PACK")))
+                                (if record-less?
+                                  ;; K2 (G1): with no record, the roots the vocabulary has bodies of: the collector's items (the
+                                  ;; local copies: wrapping_add, the pointers' methods), the program's calls of upstream functions
+                                  ;; (callee facts :external) and the lang items its Asserts call (panic_const_add_overflow ..)
+                                  (binding [*record-less* true]
+                                    (plan-run (let [nc (native-core-map) seen (java.util.HashSet.)
+                                                    ext (for [x (:ext-items facts) :when (and (not (glue-item? x)) (string? (:def x)) (get nc (:def x)) (string? (:symbol x)))]
+                                                          [(:def x) (:args x) (:symbol x)])
+                                                    ups (for [[_ c] (:callees facts) :when (and (map? c) (not (mono/error? c)) (:external c) (string? (:def c)) (string? (:symbol c))
+                                                                                                 (= 0 (:generics (get nc (:def c)))))]
+                                                          [(:def c) [] (:symbol c)])
+                                                    langs (for [[ln sym] (:langsyms facts) :when (string? sym)
+                                                                :let [d (try (mono/print-path (c/lang ln)) (catch Throwable _ nil))]
+                                                                :when (and (string? d) (= 0 (:generics (get nc d))))]
+                                                            [d [] sym])]
+                                                (vec (for [[d args sym] (concat ext ups langs) :when (.add seen sym)]
+                                                       [{:symbol sym :name (str d (when (seq args) (pr-str (vec args))))} d (vec args)])))))
                                 (plan-run (let [rec-by-sym (into {} (for [r rec-bodies] [(:symbol r) r])) seen (java.util.HashSet.)
                                                         ;; queue 600g (55g): rsi-probe's roots alone (RF_PROBE)
                                                         ;; (queue 600g: and the entry's start instance, lang_start::<T> at main's return type, which
@@ -4775,7 +4809,7 @@
                                                                      [rec (:def x) (:args x)]))]
                                                     ;; queue 448b: drop glue (the collector's shims and those reached through the record's
                                                     ;; bodies) is no root: its shims are glue-shims' (below), none has a native body
-                                                    (probe-roots roots))))
+                                                    (probe-roots roots)))))
                     ;; queue 600g (55g): rsi-probe stops after the plan, its pack-compare lines (and the control's) printed
                     ;; (queue 632b: RF_PROBE_ROUNDS=1, on through the rounds, probe-rounds-exit! below)
                     _ (when (and (System/getenv "RF_PROBE") core-plan (not (System/getenv "RF_PROBE_ROUNDS"))) (probe-exit! n core-plan))
@@ -5012,6 +5046,9 @@
                              (mono/core-facts n (for [i (concat core-insts glue-shims shim-items)] {:def (:def i) :args (:args i) :name (str "native " (:def i) (pr-str (:args i)) (when (:kind i) (str " " (:kind i)))) :body (:body i)}))))
                     core-items (for [i core-insts :let [h (get (:items core-f) (str "native " (:def i) (pr-str (:args i))))] :when (and (map? h) (not (mono/error? h)))]
                                  [h i])
+                    ;; K2 (G1): a planned native body whose header mono's facts refuse (no symbol, no layout) is left out: named
+                    _ (doseq [i core-insts :let [k (str "native " (:def i) (pr-str (:args i))) h (get (:items core-f) k)] :when (not (and (map? h) (not (mono/error? h))))]
+                        (swap! lines conj (str "native-refused " (:def i) (pr-str (:args i)) " (mono's header: " (if (mono/error? h) (second h) (pr-str h)) ")")))
                     native-syms (into (into (set (map (comp :symbol first) core-items)) (map (comp :symbol :rec) glue-shims)) (map :sym shim-items))
                     _ (when (System/getenv "RF_CORE_DEBUG")
                         (doseq [[h i] core-items] (swap! lines conj (str "debug native " (:def i) " " (:symbol h))))

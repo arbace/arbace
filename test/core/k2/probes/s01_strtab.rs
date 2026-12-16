@@ -25,7 +25,7 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         if *(*t.wrapping_add(1)).wrapping_add(4) != b'o' { return 3; }
         let e = &raw const ENTRY;
         if (*e).id != 7 || (*e).flags != 0x8001 || len((*e).name) != 5 { return 4; }
-        if *PP != *t || len(*(*PP).wrapping_add(1)) != 5 { return 5; }
+        if *PP != *t || len(*PP.wrapping_add(1)) != 5 { return 5; }
         (*(&raw mut NAMES))[2] = (*e).name;
         if len(*t.wrapping_add(2)) != 5 { return 6; }
     }
