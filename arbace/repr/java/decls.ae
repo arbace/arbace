@@ -216,7 +216,11 @@
   file's base name in the package's directory of each source directory, a class file's (without `$`)
   in the run's module's platform directory, and the top-level classes the run's units declare there
   (Enter's, a file's secondary classes too); package-info and module-info left out. A member class
-  file (`A$B`), which javac may list too, is not a top-level name."
+  file (`A$B`), which javac may list too, is not a top-level name. No name with `$` is listed, as
+  model's comparison leaves them out of javac's: nor a unit's top-level class named by a member class's
+  binary name (jrt's overlays java/lang/System$Logger.java and Enum$EnumDesc.java, queue 562), which
+  javac lists among the member class files' names (GG5's third clean run: the jdk attr-check's
+  :names/package-classes differed by these two in their own units)."
   [reg ^String pkg]
   (let [rel (str/replace pkg "." "/")
         names-in (fn [^File d ext]
@@ -226,7 +230,7 @@
                          :let [b (subs n 0 (- (count n) (count ext)))]
                          :when (and (not (#{"package-info" "module-info"} b)) (not (str/includes? b "$")))]
                      b))]
-    (into (into #{} (keys (or (.get ^ConcurrentHashMap (:unit-classes reg) pkg) {})))
+    (into (into #{} (remove #(str/includes? % "$")) (keys (or (.get ^ConcurrentHashMap (:unit-classes reg) pkg) {})))
           (concat
            (mapcat #(names-in (File. (str % (when (seq rel) "/") rel)) ".java") (:source-dirs reg))
            (when-let [m (:module reg)]
@@ -1101,10 +1105,15 @@
   (let [cfd (:cf c) reg (:reg c)]
     {:fields (vec (for [f (:fields cfd) :when (cf-entered? f false)] (field-sym (assoc f :owner c))))
      :methods (vec (for [m (:methods cfd) :when (cf-entered? m true)] (method-sym (assoc m :owner c))))
+     ;; ClassReader.readInnerClasses enters a member only when the class of its flat name is c's
+     ;; (member.owner == c): a run's top-level source class of that flat name (jrt's overlay
+     ;; java/lang/Enum$EnumDesc.java, queue 562) keeps it, Symtab.enterClass moving only a class read
+     ;; from a class file (FROMCLASS), so Enum has no member EnumDesc in javac's world then (GG5's third
+     ;; clean run: the jdk attr-check's :enter/platform-members of java.lang.Enum)
      :classes (into {} (for [e (:inner cfd)
                              :when (and (:name e) (= (:outer e) (:this cfd)))
                              :let [m (class-named reg (str/replace (:inner e) "/" "."))]
-                             :when m]
+                             :when (and m (= (:flat c) (some-> (outer m) :flat)))]
                          [(:name e) m]))}))
 
 (declare deprecated-flags-of field-env method-env)
