@@ -1301,8 +1301,9 @@
 
 (defn run-jobs
   "Each job [ID READ-FN LIBRARY?] read and judged on `threads` workers: [[ID RESULT REASON CENSUS MS] ...] in the jobs' order;
-  RESULT :pass, :fail, or the read's status (read-error, read-refused, check-error) or :throw."
-  [jobs threads]
+  RESULT :pass, :fail, or the read's status (read-error, read-refused, check-error) or :throw. on-row, when given, is called
+  with each row as it is done (from its worker)."
+  [jobs threads & [on-row]]
   (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector jobs)))
         out (java.util.concurrent.ConcurrentHashMap.)
         workers (doall (for [_ (range threads)]
@@ -1321,7 +1322,9 @@
                                                    [:refused (str (name (:ci/refused (ex-data e))) ": " (.getMessage e))]
                                                    [:throw (str "ExceptionInfo: " (.getMessage e))]))
                                                (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e))]))]
-                                 (.put out idx [id v why (into {} cen) (- (System/currentTimeMillis) t0)]))
+                                 (let [row [id v why (into {} cen) (- (System/currentTimeMillis) t0)]]
+                                   (.put out idx row)
+                                   (when on-row (on-row row))))
                                (recur))))))]
     (doseq [w workers] @w)
     (mapv #(.get out %) (range (count jobs)))))
@@ -1337,6 +1340,37 @@
      :operations (reduce + 0 (for [[kk v] tot :when (re-find #"\." kk)] v))
      :data (into (sorted-map) (for [[kk v] tot :when (not (re-find #"\." kk))] [(keyword kk) v]))
      :ops (into (sorted-map) (for [[kk v] tot :when (re-find #"\." kk)] [(symbol kk) v]))}))
+
+;; the rows as they finish (bin/core-kernel cstruct's resume state): a line a program, ID RESULT REASON MS CENSUS (tabs; the
+;; reason escaped as cstruct.tsv's, the census a map in the reader's syntax), each appended whole by one write to a file
+;; opened for appending, under one lock. A program killed from outside has no line, and is judged again on resume.
+
+(defn- row-line ^String [[id r why cen ms]]
+  (str id "\t" (name r) "\t" (tsv-esc why) "\t" ms "\t" (binding [*print-length* nil *print-level* nil *print-meta* false]
+                                                       (pr-str (into {} cen))) "\n"))
+
+(defn- append-row! [lock ^String path row]
+  (let [b (.getBytes (row-line row) java.nio.charset.StandardCharsets/UTF_8)]
+    (locking lock
+      (with-open [o (java.io.FileOutputStream. path true)] (.write o b)))))
+
+(defn read-rows
+  "The rows file's complete rows by ID (the first of an ID's), and the file cut back to its last complete line: a line not
+  ended by its newline (a write cut short) or of no row's shape is no row. {} when there is no file."
+  [^String path]
+  (if-not (.exists (java.io.File. path))
+    {}
+    (let [text (slurp path)
+          end (inc (.lastIndexOf ^String text "\n"))
+          whole (subs text 0 end)]
+      (when (< end (count text)) (spit path whole))
+      (reduce (fn [m l]
+                (let [[id r why ms cen :as f] (str/split l #"\t" -1)]
+                  (if (or (not= 5 (count f)) (contains? m id) (str/blank? id) (not (re-matches #"[0-9]+" ms)))
+                    m
+                    (let [c (try (read-string cen) (catch Throwable _ ::bad))]
+                      (if (map? c) (assoc m id [id (keyword r) why c (Long/parseLong ms)]) m)))))
+              {} (str/split-lines whole)))))
 
 (defn- report! [^String what rows secs ^String tsv]
   (spit tsv (apply str (for [[id r why cen ms] rows]
@@ -1392,20 +1426,33 @@
     "sample" (let [rows (check-sample (second args))]
                (doseq [[nm ok detail] rows] (println (str (if ok "   ok   " "   FAIL ") nm ": " detail)))
                (System/exit (if (every? second rows) 0 1)))
-    ;; c ROOT WORK LIST THREADS: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE STD ARGS FILE)
-    "c" (let [[_ root work list threads] args
+    ;; c ROOT WORK LIST THREADS [--resume]: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE STD ARGS FILE), each
+    ;; program's row appended to WORK/rows.tsv as it is done (read-rows); --resume judges only the programs it has no row of,
+    ;; else it starts empty. The report and WORK/cstruct.tsv are of every row of the list, old and new, in the list's order
+    "c" (let [[_ root work list threads resume] args
+              rows-path (str work "/rows.tsv")
+              _ (when-not (= resume "--resume") (spit rows-path ""))
+              old (read-rows rows-path)
               h (host/load-host (str root "/test/c/host"))
-              lib (when-not (System/getenv "CI_NO_MUSL") ((requiring-resolve 'arbace.c.runtime/library) h root))
               lines (vec (remove str/blank? (str/split-lines (slurp list))))
-              jobs (vec (for [l lines :let [[id base std argstr rdn] (str/split l #"\t" -1)
-                                            opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
+              ids (mapv #(first (str/split % #"\t" -1)) lines)
+              todo (vec (remove #(contains? old (first (str/split % #"\t" -1))) lines))
+              lib (when (and (seq todo) (not (System/getenv "CI_NO_MUSL"))) ((requiring-resolve 'arbace.c.runtime/library) h root))
+              jobs (vec (for [l todo :let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                           opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
                           [id #(read-tu h opts base rdn) {:musl lib}]))
+              _ (when (seq old) (println (str "   resumed: " (count (filter #(contains? old %) ids)) " rows kept, " (count todo) " to judge")))
               t0 (System/currentTimeMillis)
-              rows (run-jobs jobs (Long/parseLong threads))
+              lock (Object.)
+              _ (run-jobs jobs (Long/parseLong threads) #(append-row! lock rows-path %))
+              all (read-rows rows-path)
+              rows (vec (keep all ids))
               m (report! "cstruct" rows (quot (- (System/currentTimeMillis) t0) 1000) (str work "/cstruct.tsv"))
-              dp (defs-problems root (:ops m))]
+              dp (defs-problems root (:ops m))
+              missing (remove #(contains? all %) ids)]
           (doseq [p dp] (println (str "   DEFS " p)))
-          (System/exit (if (and (empty? dp) (every? #(not= :fail (second %)) rows) (every? #(not= :throw (second %)) rows)) 0 1)))
+          (doseq [id missing] (println (str "   NO ROW " id)))
+          (System/exit (if (and (empty? dp) (empty? missing) (every? #(not= :fail (second %)) rows) (every? #(not= :throw (second %)) rows)) 0 1)))
     ;; musl ROOT WORK THREADS [STEP]: musl's sources (arbace.c.musl/sources, CI_MUSL's tree), each a unit of one translation
     ;; unit judged by its fragment; STEP: every STEP-th source; CSTRUCT_ONLY: a list of sources (src/math/j0.c,...) alone
     "musl" (let [[_ root work threads step] args
