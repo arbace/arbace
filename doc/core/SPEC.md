@@ -1420,3 +1420,14 @@ Raised by slice 2 (the raiser, 4835efc2f); CR4b-Q9 (c), Q10 (b) and Q11 (a) rule
     address is ci's (a printed `%p`, an address hashed or compared); (b) left as is, a run that differs by an address alone
     classed. *Recommended and taken: (a)*, as the next change to the raiser: the runs are judged equal to ci's, and the cost is
     two statements a function.
+
+Raised by slices 3 and 4 (the driver, cdc5d0160); the recommendation taken and marked, the user's ruling open:
+
+12. **CR4b-Q12, findings in machine functions.** Under Q9 (c) a package fails when its own functions' findings are not fewer
+    than cf2g's; where every finding stands in a function left machine (cf2g's code, the same in both packages), they are
+    equal by construction: 36 of the stratified list's 122 packages, and c-sample.c's, whose `sum` is a varargs definition
+    (machine by Q1). (a) "Own" read as the plain functions: none of their findings, the package's not above cf2g's; (b) Q9 (c)
+    as written, a package whose findings all stand in machine functions a classed idiom gap (`cgo-vet-machine`, the functions
+    named as its evidence), counted per corpus, the bar failing only on a finding in a plain function or a package above
+    cf2g's; (c) as written, the step failing until every function holding a finding is raised. *Recommended and taken: (b)*:
+    the bar's words stay, each package short of it is recorded with its evidence, and the count falls as functions are raised.
