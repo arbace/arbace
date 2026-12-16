@@ -24,6 +24,19 @@
 #                                         (--record writes it; not with --only), the controls on the first three passing
 #                                         programs. CORE_KERNEL_THREADS (default 4), GOMEMLIMIT (default 4GiB). Runs no
 #                                         program: the bytes imply ci's run
+#        bin/core-kernel cstruct-sample   the structured dialect (CR4a, SPEC.md §11): test/core/kernel/c-sample.c read and
+#                                         checked as ci's check reads it, raised into a unit (C's forms and the checker's
+#                                         results as operations), printed, read back, printed back to the reader's forms (=
+#                                         with metadata) and C text, lowered (the forms and results rebuilt from the unit, the
+#                                         builder run) to the node program byte for byte; test/core/cstruct.edn against it
+#        bin/core-kernel cstruct [--only LIST] [--corpus C,...]
+#                                         the same over c's programs (c's enumeration), each judged without musl: the node
+#                                         program of the lowered units byte for byte the original's (the names of statics of no
+#                                         name normalized, as arbace.c.runtime's); writes $work/c/cstruct.tsv
+#        bin/core-kernel cstruct-musl [STEP]
+#                                         musl's sources (arbace.c.musl/sources; STEP: every STEP-th), each a unit of one
+#                                         translation unit, judged by its fragment (arbace.c.build/unit-fragment) byte for
+#                                         byte; writes $work/cstruct-musl.tsv
 #        bin/core-kernel read FILE... | print FILE
 #                                         a unit's problems, or its canonical text
 #        bin/core-kernel succession OLD NEW
@@ -59,7 +72,25 @@ run_mlir() {
 # run_c [--record] [--only LIST] [--corpus C,...]: C's run corpora's programs, as bin/lib/ci/check enumerates them (its list.tsv:
 # the corpora's gcc.list by arbace.repr.c.ppcheck lists, less the programs gcc did not build), each built and judged by
 # arbace.kernel.c in one process; ci's environment as bin/ci sets it (the target's sysroot, the asm table, musl's forms held)
-run_c() {
+run_c() { c_list "$@" || return; [ -n "$c_cw" ] || return 0
+  # four workers' units live at once: without a limit Go's heap outgrew 6 GiB of address space on 8 programs (2026-12-15); with
+  # GOMEMLIMIT 4GiB the same run peaked at 4.2 GiB resident
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.c c "$root" "$c_cw" "$c_cw/list.tsv" "${CORE_KERNEL_THREADS:-4}" $c_record ${c_only:+--only})
+}
+
+# run_cstruct [--only LIST] [--corpus C,...]: the structured dialect (CR4a, SPEC.md §11) over c's list, no musl linked
+run_cstruct() { c_list "$@" || return; [ -n "$c_cw" ] || return 0
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct c "$root" "$c_cw" "$c_cw/list.tsv" "${CORE_KERNEL_THREADS:-4}")
+}
+
+# run_cstruct_musl [STEP]: musl's sources, each its own unit (CR4a, SPEC.md §11.1, Q1)
+run_cstruct_musl() { mkdir -p "$work"
+  "$root/bin/lib/ci/musl" prepare > "$work/musl-prepare.log" 2>&1 || { cat "$work/musl-prepare.log" >&2; return 1; }
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct musl "$root" "$work" "${CORE_KERNEL_THREADS:-4}" "${1:-1}")
+}
+
+# c_list [--record] [--only LIST] [--corpus C,...]: c's list of programs, $c_cw/list.tsv (c_cw, c_record and c_only set)
+c_list() {
   local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
   local record= only= id d cw gowhim modcache gccroot roots
   while [ $# -gt 0 ]; do
@@ -70,6 +101,7 @@ run_c() {
       *) echo "core-kernel c: [--record] [--only LIST] [--corpus C,...]" >&2; return 2 ;;
     esac
   done
+  c_cw= c_record=$record c_only=$only
   [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel c: --record records whole corpora, not --only's subset" >&2; return 2; }
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
   . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path
@@ -94,9 +126,7 @@ run_c() {
       { i = c "/" $1; if (i in skip) next; if (only != "" && !(i in want)) next
         print i "\t" b "\t" $2 "\t" $3 "\t" $4 }' "$d/gcc.list" >> "$cw/list.tsv"
   done
-  # four workers' units live at once: without a limit Go's heap outgrew 6 GiB of address space on 8 programs (2026-12-15); with
-  # GOMEMLIMIT 4GiB the same run peaked at 4.2 GiB resident
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.c c "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-4}" $record ${only:+--only})
+  c_cw=$cw
 }
 
 case ${1:-} in
@@ -105,8 +135,11 @@ case ${1:-} in
   read|print|succession) arbace_tool -m arbace.kernel "$@" ;;
   c-sample) arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" ;;
   c) shift; run_c "$@" ;;
-  -h|--help) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  cstruct-sample) arbace_tool -p "$root/test" -m arbace.kernel.cstruct sample "$root" ;;
+  cstruct) shift; run_cstruct "$@" ;;
+  cstruct-musl) shift; run_cstruct_musl "$@" ;;
+  -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, read, print, succession)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, read, print, succession)" >&2; exit 2 ;;
 esac

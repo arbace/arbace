@@ -2,7 +2,8 @@
 
 The kernel is the shape every core form has (doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b)) and what D1 ruled about it (the survey's
 "Decided (the user, 2026-12-15)": CRS3 (b), CRS8 (b), CRS9 (b), CRS13 (b), the two families). It is CR1 of doc/core/PLAN.md.
-§1-§7 are the forms and their rules; §8 the checks; §9 as built; §10 the flat dialect, CR2, as built. The namespaces:
+§1-§7 are the forms and their rules; §8 the checks; §9 as built; §10 the flat dialect, CR2, as built; §11 the structured
+dialect, CR4a. The namespaces:
 `arbace.kernel` (`arbace/kernel.ae`: the reader, the printer, the checks of shape and identity), `arbace.kernel.mlir`
 (`arbace/kernel/mlir.ae`: MLIR's forms as units and back, MLIR's dialects' definitions from ODS) and `arbace.kernel.c`
 (`arbace/kernel/c.ae`: C's node program as units and back, §10); the command `bin/core-kernel`.
@@ -580,3 +581,308 @@ would hold several GiB alone.
 the builder always wraps it, so the raising refuses the bare form (a program with one would fail as `raise:`); `static` commands
 carry a sixth element, the name, which the loader ignores and the raising keeps as `:name`; the node program carries no source
 location, so a command's line is the only location a raised operation has.
+
+## 11. The structured dialect (CR4a)
+
+CR4a of doc/core/PLAN.md §5 (D2: right after CR2; K2's c2r is written over it, from its first line, as core passes): C's forms
+(repr/c's reader output, doc/c/SPEC.md) and the C checker's results raised into core forms. Loops, branches, scopes, labels and
+expressions are kept as C writes them, and every decision of the checker is written into the unit. That covers types, constants,
+layout, linkage, conversions and the chosen `_Generic` association. Lowered, the unit gives §10's flat dialect and ci's node
+program, equal to what the builder and CR2's raising give.
+The namespace `arbace.kernel.cstruct` (`arbace/kernel/cstruct.ae`); the definitions `test/core/cstruct.edn`.
+
+Where §10 is the level of ci's machine (three classes of value, slots, frame offsets, label codes), §11 is the level of C's
+checked program: C's types, C's objects and places, C's operators. K2 and CR4b read it, and the builder's decisions (slots, the
+frame, label codes, the conversions' nodes, ci's order) are the lowering's. The questions this section leaves to the user are
+§11.7's. Until the user rules, each takes its recommendation, marked **(Qn, taken)** where it is used.
+
+### 11.1 The unit
+
+- **One unit a program** (D3 not yet; **Q1, taken**). The unit holds the program's own translation units and their header
+  units, as ci's check reads them (`arbace.c.run/read-unit`). musl is a library linked at the node program's level
+  (`arbace.c.runtime/link-text`), not part of a program's unit. musl's sources are a corpus of their own, raised and printed
+  back one unit to a translation unit, since the library is no program. The header is `{:next-id N :source {:crop :c :program
+  "CORPUS/NAME.c"}}`, plus `:std`, `:unsigned-char` and `:no-builtin`: the read's configuration, which the builder takes beside
+  the forms.
+- **Translation units.** Each file is one top-level operation `unit.tu`: a header unit (`rd`'s `:units`, in the order of first
+  inclusion) before the main file. Its attributes are the file's own form, `:c.file` (`c/file`), its namespace and, for a
+  header unit, its key (`:c.unit`). Its one region's block holds the file's top-level forms in order, one operation each.
+- **Ids** follow creation order as §10.1 says (an operation, then its regions' blocks, a block's id before its operations'),
+  given as the raising makes them. No operation has `:from`.
+- **Locations.** A form with a `:line` has `:loc (file-loc FILE LINE 0)`, FILE its translation unit's file and column 0 for
+  unknown (C's forms keep lines, not columns, in mode `:lines`). A header unit's forms carry no line and have no `:loc`.
+
+### 11.2 The representation
+
+- **One operation a form** of code and declarations (§11.3). An expression form is an operation with one result, unless its
+  type is `void`. A statement is an operation with no result, or an expression whose result is unused. A declaration is an
+  operation. C's syntax that has no meaning of its own stays attributes: a form's metadata, `:c.meta` (its `:tag` type
+  syntax, `:c/paren`, `:c/macro`, ...), and its head where several heads share an operation (`:c.head`). The printers take
+  them back. `:line` is the operation's `:loc`.
+- **Every decision of the checker is data on the operation.** `:c.type` is the checker's type of the form's result (`:t`),
+  written as a resolved type (below). `:value` is its constant value (`:v`), when it has one. `:c.res` holds the result's
+  other keys (`:lv`, `:bits`, `:member`, `:entry`, a declarator's `:linkage`, `:kind`, `:feats`, `:dalign`, ...). A
+  sub-form that is not an operation of its own (a parameter vector, a type syntax's array size) keeps its result in its
+  operation's `:c.sub {PATH RES}`. **The checker is never run again**: the lowering rebuilds the checker's results from these
+  attributes alone (§11.4).
+- **Resolved types** use C forms' type syntax (doc/c/SPEC.md §5.1) with every name resolved. The base types are symbols (`int`,
+  `unsigned-long`, `long-double`, `_Bool`, `__int128`, ...). The derived types are `(* T)`, `(array N T)`, `(array T)`
+  (incomplete), `(vla T)`, `(fn [T ...] R)` with `&` for a variadic one, `(bit-int N)`, `(unsigned-bit-int N)`, `(complex T)`,
+  `(vector N T)`, and the qualifiers `(const T)`, `(volatile T)`, `(restrict T)`, `(atomic T)`. A typedef name is its type. A
+  tag is `(struct K)`, `(union K)` or `(enum K)`, K the tag's key in the unit, which names its `type.tag` operation. That
+  operation carries the layout, the checker's: `:size`, `:align`, `:complete`, `:packed`, and each member's name, type, offset
+  and, for a bit-field, its width and bit offset.
+- **Representation types (CRS8 (b); Q8, taken)** are a function of the resolved type, in each operation's `:type`:
+  - `i8`, `i16`, `i32`, `i64` and `i128` for the integer types by size (`_Bool` is `i8`, an enumeration its compatible type's),
+    and `iN` for `_BitInt(N)`;
+  - `f16`, `bf16`, `f32`, `f64`, `f80` (x87's extended: `long double`) and `f128`;
+  - `(dialect-type "num" "dec" {:bits N})` for the decimal types, `(complex T)` and `(vector [N] T)`;
+  - `!flat.ptr`, written `(dialect-type "flat" "ptr" {})`, for pointers and `nullptr_t`;
+  - `!flat.place`, `(dialect-type "flat" "place" {})`, for an lvalue: an object's address, with the object's resolved type
+    as its `:c.type`;
+  - `!flat.agg`, `(dialect-type "flat" "agg" {})`, for a struct, union or array value.
+  `void` gives no result.
+- **Values** follow §10.3's first rule: a value is used once, in the block that defines it, by the operation that consumes
+  its form, and an operation's operands are the values last pending in its block. **The order is the form's (Q2, taken)**:
+  operands left to right as the form writes them, a callee before its arguments. C leaves the order of most operands
+  unspecified (6.5p3). The definitions mark C's sequenced operations (`scf.and`, `scf.or`, `scf.select`, `scf.comma`, a call's
+  sequence point), and the lowering takes ci's order (CS31 (a): a call's arguments right to left), as the builder does.
+- **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
+  is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
+  place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
+  namespace. An lvalue is a place. A place is read by an explicit `flat.load` (lvalue conversion) and decays by an explicit
+  `flat.decay` (array and function designators).
+- **Conversions are explicit (Q3, taken).** This covers C's implicit conversions: lvalue conversion, array and function
+  decay, the integer promotions, the usual arithmetic conversions, the conversions as if by assignment (an assignment, an
+  argument with a prototype, a return, an initializer), the default argument promotions, and a condition's comparison with
+  zero. Each is an operation marked `:implicit true` (`num.conv`, `flat.load`, `flat.decay`), its types the checker's
+  rules' (`chk/decay`, `chk/promote`, `chk/usual`, the builder's `promoted`). The printers drop them. A cast is `num.conv`
+  without `:implicit`. Pointer arithmetic is `flat.offset` and `flat.ptr-diff`, their scale the pointee's size, so no pass
+  derives a conversion or a scale.
+- **Regions** hold what C evaluates conditionally, repeatedly or apart. These are a block's statements (`scf.scope`), a
+  branch's arms, a loop's parts (`for`'s init, condition, step and body; an omitted part an empty region), a switch's body,
+  the second operand of `&&` and `||`, `?:`'s arms, the comma's operands, a statement expression, and the unevaluated
+  operands of `sizeof`, `_Generic` and the case labels' constants. Each region has one block (`(block nil [] :id N ...)`). A
+  region that gives a value ends in `scf.yield`.
+- **Labels stand mid-region** (§10.3's third rule): `cf.label`, `scf.case` and `scf.default` are operations among a region's
+  statements, `cf.br` names its label by name. A `case` inside a loop of its switch (Duff's device) stands where C writes it.
+- **What is not raised yet stays data (Q7, taken).** A form that has no structural raising yet is one operation `core.form`.
+  The form itself is written as a datum (below), and its sub-forms' results are in `:c.sub`. Printing and lowering hold for
+  it as for any operation. The share of forms kept this way is the dialect's measure of what is still implicit, and it is
+  counted in every run (§11.5). The target is none over the corpora.
+- **Data that the kernel's text cannot hold (§1)** is written as tagged lists, their heads in the namespace `d`, which no C
+  identifier and no C form uses:
+  - `(d/double "1.5")` for a double, `(d/bigdec "1.50")` for a BigDecimal (with its scale), `(d/ratio N D)` for a ratio, and
+    `(d/char N)` for a character;
+  - `(d/meta X M)` for a form X with metadata M;
+  - `(d/obj N)` for the checker's identity objects (a declarator's `:id`), numbered in the unit;
+  - `(d/rec N)` for a tag's record, `type.tag`'s.
+  Decoding a datum gives back the same form, metadata, identity and sharing.
+
+### 11.3 The operations (test/core/cstruct.edn)
+
+The table gives each operation its forms (the C heads it comes from), family, effects, operands, regions and attributes, and
+the candidates it realizes (test/core/candidates.edn). **Names (Q6, taken).** Where an operation's rule and family are the
+flat dialect's, it takes the flat dialect's name, and each level's table gives its attributes. These are `scf.scope`,
+`scf.if`, `scf.switch`, `scf.and`, `scf.or`, `scf.elvis`, `scf.stmt-expr`, `scf.yield`, `cf.label`, `cf.br`,
+`cf.indirect-br`, `core.return`, `core.call`, `core.call-indirect`, `core.label-addr`, `core.va-arg`, `flat.load`,
+`flat.store`, `flat.offset`, `flat.ptr-diff`, `num.conv`, `num.cmp` and `num.not`. Where the rule or the shape differs, the
+operation has a name of its own: C's operators at C's types, places, declarations, C's loops. A unit's level is its header's
+`:source`: `:nodes` for §10, `:program` for §11. In outline:
+
+| family | operations |
+|---|---|
+| definitions (place, `:effects :unknown`, `:definition`) | `unit.tu`, `unit.directive` (c/include, c/define, c/undef, c/pragma, c/directive), `unit.defn` (c/defn), `unit.declare` (c/declare), `unit.var` (c/var at file scope), `type.tag` (c/struct, c/union, c/enum), `type.typedef`, `unit.group` (c/group), `unit.static-assert` |
+| value, no effect | `core.lit` (numbers, characters, `true`, `false`, `nil`, `lit`), `core.enum-ref` (an enumerator), `num.conv` (conv, and the implicit conversions), `num.arith` (`+ - * / % << >> bit-and bit-or bit-xor` at a C type), `num.unary` (`- + bit-not`), `num.not`, `num.cmp`, `flat.offset` (a pointer plus or minus an integer, its scale the pointee's size), `flat.ptr-diff`, `flat.addr` (addr), `flat.decay`, `core.query` (sizeof, alignof, sizeof-type, alignof-type, offsetof, types-compatible?), `core.generic`, `core.init-list` (init), `core.label-addr`, `num.bit-cast`, `num.part` (real, imag) |
+| value, no effect: a place computed | `place.ref` (an identifier: an object or a function), `flat.deref` (deref), `place.index` (aget), `place.member` (`.-f`), `place.arrow` (->), `flat.string` (string literals: an array of static storage) |
+| place, declared | `flat.load` (lvalue conversion, `va-arg`'s value: a read of its operand), `flat.store` (set!, aset: a write), `flat.update` (`set!` with an operator, `inc!`, `dec!`, `pre-inc!`, `pre-dec!`: a read and a write), `place.local` (c/var in a block, and a `let` binding: an allocation), `place.param` (a parameter's object: an allocation and the argument written), `place.init` (an initializer stored), `place.compound-lit`, `core.va-arg` (the next argument's place; the va_list advanced) |
+| place, unknown | `core.call` (a call of a function by its name), `core.call-indirect` (a call through a pointer, the callee an operand; c/call), `core.builtin` (a call of a builtin), `mach.asm` (c/asm), `core.form` (a form kept as data) |
+| value, recursive | `scf.scope` (let, do), `scf.if` (if, when, cond; `?` with three operands, its two value regions), `scf.for` (while, do-while, for: init, condition, step and body, an empty region for a part C omits), `scf.switch`, `scf.and`, `scf.or`, `scf.elvis` (`?` with two operands), `scf.comma`, `scf.stmt-expr`, `scf.yield` |
+| place, unknown: control | `core.return`, `cf.label` (label), `cf.br` (goto), `cf.indirect-br` (goto*), `scf.break`, `scf.continue`, `scf.case`, `scf.default` |
+
+The address computations (`place.ref`, `flat.deref`, `place.index`, `place.member`, `place.arrow`, `flat.string`) read nothing:
+they are values in §7's sense, their result a place, and reading it is `flat.load`'s effect. A call of a function named by its
+own identifier is `core.call`: the callee is the symbol, and its form's data is the call's. That makes a direct call explicit for
+c2r. Any other callee is an operand of `core.call-indirect`.
+
+### 11.4 The relation to §10, and the lowering
+
+- **What lowers to what.**
+  - The structured unit's definitions become §10's commands: `unit.defn` a `core.func` and a `core.code`, `unit.var` a
+    `flat.static` with its `flat.data` and `unit.init`.
+  - Its places become slots or frame memory (the builder's choice by address-taking).
+  - Its operators at C types become `num.int`, `num.float` and `num.conv` at ci's classes with `:ty`.
+  - Its control keeps its shape: `scf.for`, `scf.if` and `scf.switch` become §10's `scf.loop`, `scf.if` and `scf.switch`,
+    and `cf.label`, `cf.br`, `scf.case` and `scf.default` take label codes.
+  - The implicit conversions become ci's conversion nodes or nothing, when the class does not change.
+- **§10.3's rules are kept.** Values are block-local and used once (except a declaration's place, §11.2). The order becomes
+  ci's in the lowering. A loop is never removed. Labels stand mid-region.
+- **The lowering (Q5, taken)** rebuilds, from the unit alone, the C forms ci's check would check (the reader's, with ci's two
+  rewrites, `build/lower-asms` and `run/patch-fmt-fp`, which the unit holds) and the checker's results (identity included:
+  the declarators' entries, the tags' records). It then runs the builder (`build/unit-fragment`, `build/link-text`). The
+  checker does not run. The node program must be the original's byte for byte, and CR2's raising of it is the flat unit. This
+  proves the unit holds every decision the builder takes from the checker. A lowering operation by operation, the builder's
+  emission written over this dialect, is the next stage's, CR3's or K2's: its judge will be this one's output.
+
+### 11.5 The judges
+
+For a program, in order:
+
+1. Its files read and checked as ci's check does them.
+2. Raised, printed, read back (`k/read-unit`, no problem), printed again: the same bytes.
+3. **Printed back to C forms**: equal, by `=` with metadata at every depth, to the reader's forms (and the header units'),
+   and their text by `arbace.repr.c.print/print-unit` byte for byte the reader's forms' text.
+4. **Lowered** (§11.4): the node program byte for byte the builder's from the original read; CR2's raising of it gives the same
+   flat unit.
+5. The type rules of `test/core/cstruct.edn` hold over every operation. An operation's operands have the types its rule
+   says, after the explicit conversions: an arithmetic operation's operands and result one type, a store's value the
+   place's unqualified type, a call's arguments the callee's parameter types or promoted. The checker's types end every
+   chain.
+
+The ids follow creation order (`k/assign-ids` over the stripped forms gives the same forms), and the unit read back holds as
+a later version of the raised one (`k/succession-problems`). The census counts operations by family where they stand (§7),
+and `core.form` operations apart.
+
+### 11.6 The verbs and the corpora
+
+`bin/core-kernel cstruct-sample` runs the sample, `test/core/kernel/c-sample.c`, the same program as §10's (its nodes are
+`c-sample.nodes`, built without musl), and `bin/core-kernel cstruct` runs C's run corpora as `bin/core-kernel c` does (its
+list, `c_list`), with the controls. musl's round trip is a corpus of its own, `bin/core-kernel cstruct-musl`: units of one
+translation unit (Q1), each judged by its fragment, since a library has no `main` to link.
+
+### 11.7 The questions for the user
+
+Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options stay below as they were put.
+
+1. **Q1, a unit's scope.**
+   - (a) A program's own translation units and their header units. musl stays linked at the node program's level, and
+     musl's sources are round-tripped as units of one translation unit.
+   - (b) A program's unit including musl's translation units, as §10's unit includes musl's linked parts: every program's
+     unit would hold the library.
+2. **Q2, the order of operations in a block.**
+   - (a) The form's order, operands left to right, with C's sequenced operations marked and the lowering taking ci's.
+   - (b) ci's order, a call's arguments right to left as in §10. The printers would reorder, and c2r would inherit ci's
+     choice where C leaves it open.
+3. **Q3, the implicit conversions.**
+   - (a) Explicit operations marked `:implicit`, from the checker's rules.
+   - (b) Left implicit, each operation's types the only record. Every pass would derive C's conversions again, as the
+     builder does.
+4. **Q4, places and declared objects.**
+   - (a) A declaration defines its object's place as a value that only references use, any number of times. File-scope
+     objects and functions are named by symbol.
+   - (b) References by name, resolved by a pass.
+   - (c) Every reference a use of the declaration's value, multi-use without a reference operation. The reference's own form
+     (its line, its metadata) would then have no operation to hold it.
+5. **Q5, the first lowering.**
+   - (a) The C forms and the checker's results rebuilt from the unit, the builder run on them: equal by construction where
+     the unit is complete. The builder ported onto the dialect is the next stage's.
+   - (b) The port now, a CR4a of weeks more.
+6. **Q6, the operations' names.**
+   - (a) The flat dialect's names where an operation's rule and family are the same at both levels, each level's table
+     giving its attributes. Names of their own where the rule or shape differs. A unit's level is its header's (`:nodes`
+     or `:program`). One vocabulary is the core's purpose (CRS1 (c)).
+   - (b) No name shared with the flat dialect: passes tell the levels apart by name alone.
+7. **Q7, syntax and unraised forms.**
+   - (a) Metadata and spellings kept as attributes for the printers; mode `:lines` only (`:full`'s text layer is the crop's);
+     a form without a structural raising kept as `core.form`, counted, its count driven to none.
+   - (b) Every form raised structurally before anything is pushed.
+8. **Q8, representation types.**
+   - (a) By size and kind (`i8` ... `i128`, `iN`, `f16` ... `f128`, `!flat.ptr`, `!flat.place`, `!flat.agg`), `_Bool` an
+     `i8`.
+   - (b) `_Bool` an `i1`.
+   - (c) ci's three classes, as §10: the dialect would lose the widths c2r needs.
+
+### 11.8 As built (slices 1 to 4)
+
+`arbace/kernel/cstruct.ae`, 2026-12-16. Where the build departs from §11.1 to §11.5:
+
+- **`:c.type` is the checker's type map as data**, not C forms' type syntax (`{:k :int}`,
+  `{:k :ptr :to {:k :char :q #{:const}}}`). A tag's record is `(d/rec N)`, N its `type.layout` operation's `:c.key`. That
+  operation holds the record (`:c.rec`: `:tag`, `:members` with offsets and bit-fields, `:size`, `:align`, ...). `type.tag` is
+  the `c/struct`, `c/union` or `c/enum` form as written. The map rebuilds the checker's own value exactly, which a printed type
+  syntax would not (its decorations, its typedef names). A printer of resolved types is a reading aid still to come.
+- **No `:loc`.** A form's `:line` stays in `:c.meta` with the rest of its metadata, which is kept even when empty (`{}`; the
+  reader gives some symbols empty metadata, and `=` with metadata tells it from none).
+- **A form's shape is attributes.** A leaf, kept whole as data, is `:c.form`: an identifier, a literal, a declaration, a
+  label, a directive. An operation with operands or regions has `:c.head` (when the head is data), `:c.data` (its other data
+  positions: a type name, an operator, a designator, `_`) and `:c.n` (its length). Its kids fill the remaining positions in
+  order: its operands' forms, then its regions' items. Implicit operations print as their operand. Two kinds of operation have
+  no form of their own and print as their operands spliced into their parent's form: a fold's inner steps (`:c.fold`: `(+ a b
+  c)` is `num.arith` of a `num.arith`) and `aset`'s `place.index` (`:c.part`). An expression statement's `c/expr` is
+  `:c.wrap` on its expression's operation. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
+  one's else region. A `let` is an `scf.scope` whose first `:c.bind` vector elements are its bindings: `place.local`, with
+  `:c.pair` for a declarator and initializer pair, or `:c.var` for a `c/var` form.
+- **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
+  region defines what its condition, step and body use, and a `c/group`'s region what the rest of its block uses. The kernel
+  checks a value's shape, not its dominance (§3), and §11.2's rule is widened to these two.
+- **More data codecs**: `(d/int N)` for an Integer, `(d/biginteger "N")`, and `(d/tree-set X ...)`, `(d/hash-set X ...)` and
+  `(d/array-list X ...)` for the checker's Java collections (a declarator's `:feats`).
+- **ci's rewrites.** A top-level form that `check-read` rewrote (`build/lower-asms`, `patch-fmt-fp`) is raised from the
+  rewritten form, and the reader's form is kept as data on its operation (`:c.read`), counted (`:rewritten`). The print-back
+  takes the reader's form, the lowering the rewritten one.
+- **The lowering's judge** compares the node programs with the names of statics that have no name made equal
+  (`Object@[0-9a-f]+` to `Object@`). Those names print an identity's hash (`build/static-idx`), and a rebuilt identity prints
+  another one. `arbace.c.runtime`'s `normalize` makes them equal for the same reason. musl's units, which have no `main`, are
+  judged by their fragments (`build/unit-fragment`, printed).
+- **Implicit conversions are raised for:**
+  - lvalue conversion and decay;
+  - an arithmetic operator's operands, to its type;
+  - a shift's operands, each promoted;
+  - a comparison's operands, by the usual conversions;
+  - a compound assignment's value, to `:c.op-type`;
+  - an assignment's, an initializer's and a return's value, to the place's, the object's and the function's type;
+  - a call's arguments, to the prototype's parameter types, or by the default argument promotions.
+  A condition's comparison with zero is not raised yet. A fold's inner steps take their types from `chk/usual` and
+  `chk/promote`, since the checker types only the whole form. C's sequenced operations are not marked yet (Q2).
+- **The lowering to the flat dialect (slice 3).** The lowered units go on two ways.
+  - Without musl (the sample, built as `CI_NO_MUSL=1 bin/ci nodes` built `c-sample.nodes`): the node program is the
+    committed `c-sample.nodes` byte for byte, and CR2's raising of it (`arbace.kernel.c/raise`) is the committed
+    `c-sample.core` byte for byte.
+  - In the corpus run, linked with musl as ci's check links them (`arbace.c.run/nodes` with `*musl*`, the prebuilt
+    library): the node program is the original program's, linked the same way, byte for byte under the normalization
+    above. So CR2's raising of it is the original's flat unit, and CR2's judge on it must pass: raised, printed, read back,
+    and lowered to the same text.
+  ci's loader reads a static's index, size, alignment and kind, never its name (`go/arbace/ci/load.ae`, `static`). The
+  normalized names therefore change nothing ci runs, and the per-test verdicts are the original program's, as the bytes
+  imply (as `bin/core-kernel c` argues for §10). `bin/core-kernel cstruct` links with musl unless `CI_NO_MUSL` is set.
+- **Judge 5, the type rules (slice 4).** `type-problems` walks every operation of the unit read back. A value's type is its
+  producer's `:c.type` (a literal without a checker result has `:c.lit-type`). After the explicit conversions:
+  - an arithmetic `num.arith`'s two operands have its type (a fold's inner steps excepted: their types are derived), and a
+    shift's left operand its type;
+  - a `num.cmp`'s operands have its `:c.op-type`;
+  - a scalar `flat.store`'s value has its place's type;
+  - an arithmetic `flat.update`'s value has its `:c.op-type` (a pointer's `+=` offsets, scaled, without a conversion);
+  - a scalar `place.init`'s value has its object's type;
+  - a `core.return`'s value has the function's return type;
+  - a prototyped `core.call`'s scalar arguments have their parameters' types;
+  - an implicit `num.conv` never converts to its operand's own type.
+  The rules are compared with the top qualifiers dropped. The other operations' `:rule` names stand in the table for the
+  rules still to write. Judge 5 runs after the read-back and before the print-back, so a dropped implicit conversion, which
+  the printers and the builder never see, fails here. On its first run it found one rule of its own wrong (a pointer's
+  compound assignment), fixed before any push.
+- **Ids and succession.** After the lowering, the ids are checked: `k/assign-ids` over the stripped forms gives the same
+  forms and `:next-id`, and the unit read back is a later version of the raised one (`k/succession-problems`).
+- **The controls (slice 4)** are mutations of the raised unit's text, run on the sample by `bin/core-kernel cstruct-sample`.
+  Each must fail with the judge it names:
+  - a scope's block moved out (an `scf.scope` replaced by its region's operations): print back, the unit does not rebuild;
+  - a loop's body swapped with its condition: print back;
+  - a goto's target renamed: print back;
+  - a line changed in a form's metadata: print back;
+  - a tag's layout changed (its record's `:size`, 8 more): lower, the node program differs;
+  - an implicit conversion dropped (its consumer given its operand): type;
+  - two operations' ids swapped: ids.
+- **The gate fragment** is `test/gate/core-cstruct-steps.edn`, for the main host to splice beside `core-kernel-c`:
+  `core-kernel-cstruct-sample` (light), `core-kernel-cstruct` and `core-kernel-cstruct-musl` (heavy). `bin/core-kernel`'s
+  default run is unchanged.
+- **Proofs on the VM, on stage 0.**
+  - `bin/core-kernel cstruct-sample`: the sample passes, 218 operations, no `core.form`. Its lowered node program is
+    `c-sample.nodes` and its flat unit `c-sample.core`, both byte for byte. 38 type rules checked; the seven controls are
+    rejected, each by its judge. About 3 s.
+  - With every judge, `test/c/run`'s 23 programs pass (8,289 type rules checked), as do musl's every 40th source (34).
+  - Five of `test/c/run`'s programs linked with musl (`ptr-sub-unsigned.c`, `va-arg-pack.c`, `complex-int.c`,
+    `signal-sync.c`, `vla-struct.c`): all pass the linked judge and CR2's, 2 to 7 s each, with musl's fragments made on
+    demand.
+  - `test/c/run`, the 23 programs, each judged with `-std=gnu23`: 23 pass, no `core.form` (6 `core.generic`), in about 55 s
+    in one thread.
+  - musl, every 40th source: 34 units, 34 pass, in 44 s. Every 100th: 14 units, 14 pass, in 10 s on two threads.
+  - The whole corpora are the main host's run (the C corpora's trees are not on the VM).

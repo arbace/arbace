@@ -1,0 +1,1363 @@
+(ns arbace.kernel.cstruct
+  "The structured dialect (doc/core/SPEC.md §11; doc/core/PLAN.md, CR4a): C's forms (repr/c's reader output) and the C checker's
+  results raised into a kernel unit, a program's translation units as unit.tu operations, their forms as operations with every
+  decision of the checker as data; printed back to the reader's forms, and lowered: the forms and the checker's results
+  rebuilt from the unit alone, the builder run on them (no checker), the node program the original's byte for byte.
+
+  -main sample ROOT     test/core/kernel/c-sample.c read, checked, raised, printed, read back, printed back to C forms and
+                        lowered; the judges of SPEC.md §11.5 and the table test/core/cstruct.edn against the raising
+  -main raise FILE...   a program's unit on stdout (its files read as ci's check reads them, without musl)"
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str]
+            [arbace.repr.c :as rc]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.convert]
+            [arbace.repr.c.pp]
+            [arbace.repr.c.print :as cprint]
+            [arbace.c.run :as run]
+            [arbace.c.build :as build]
+            [arbace.c.check :as chk])
+  (:import (java.util ArrayList HashMap IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; data the kernel's text cannot hold (SPEC.md §11.2): tagged lists in the namespace d, which no C identifier and no C form uses
+
+(def ^:dynamic ^IdentityHashMap *objs* nil)  ; encoding: an identity object -> its number
+(def ^:dynamic ^IdentityHashMap *recs* nil)  ; encoding: a record -> its number
+(def ^:dynamic ^ArrayList *rec-list* nil)    ; encoding: the records by number
+(def ^:dynamic ^HashMap *dobjs* nil)         ; decoding: a number -> its identity object
+(def ^:dynamic ^HashMap *drecs* nil)         ; decoding: a number -> its record
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/cstruct true})))
+
+(declare enc)
+
+(defn- enc-meta [x y]
+  (let [m (meta x)]
+    (if (nil? m) y (list 'd/meta y (enc m)))))
+
+(defn- rec-number [^HashMap r]
+  (if-let [n (.get *recs* r)]
+    n
+    (let [n (.size *rec-list*)] (.put *recs* r n) (.add *rec-list* r) n)))
+
+(defn enc
+  "A value of C's forms or the checker's results as the kernel's plain data (SPEC.md §1, §11.2)."
+  [x]
+  (cond
+    (nil? x) nil
+    (or (true? x) (false? x) (string? x) (keyword? x)) x
+    (instance? Long x) x
+    (instance? arbace.lang.BigInt x) x
+    (instance? Integer x) (list 'd/int (long x))
+    (instance? Double x) (list 'd/double (Double/toString x))
+    (instance? java.math.BigDecimal x) (list 'd/bigdec (.toString ^java.math.BigDecimal x))
+    (instance? arbace.lang.Ratio x) (list 'd/ratio (enc (numerator x)) (enc (denominator x)))
+    (instance? java.math.BigInteger x) (list 'd/biginteger (str x))
+    (instance? Character x) (list 'd/char (long (int (.charValue ^Character x))))
+    (symbol? x) (enc-meta x x)
+    (seq? x) (enc-meta x (apply list (map enc x)))
+    (vector? x) (enc-meta x (mapv enc x))
+    (map? x) (enc-meta x (into {} (for [[a b] x] [(enc a) (enc b)])))
+    (set? x) (enc-meta x (into #{} (map enc x)))
+    (instance? HashMap x) (list 'd/rec (rec-number x))
+    (instance? java.util.TreeSet x) (apply list 'd/tree-set (map enc x))
+    (instance? java.util.HashSet x) (apply list 'd/hash-set (map enc (sort-by pr-str x)))
+    (instance? ArrayList x) (apply list 'd/array-list (map enc x))
+    (= Object (class x)) (list 'd/obj (or (.get *objs* x) (let [n (.size *objs*)] (.put *objs* x n) n)))
+    :else (refuse "a value of no kind the unit can hold: " (.getName (class x)) " " (pr-str x))))
+
+(def ^:private tags '#{d/meta d/int d/double d/bigdec d/ratio d/biginteger d/char d/rec d/obj d/tree-set d/hash-set d/array-list})
+
+(defn undatum
+  "A datum back to the value enc gave it from."
+  [x]
+  (cond
+    (seq? x) (let [h (first x)]
+               (if (contains? tags h)
+                 (case h
+                   d/meta (with-meta (undatum (second x)) (undatum (nth x 2)))
+                   d/int (int (second x))
+                   d/double (Double/parseDouble (second x))
+                   d/bigdec (java.math.BigDecimal. ^String (second x))
+                   d/ratio (/ (undatum (second x)) (undatum (nth x 2)))
+                   d/biginteger (java.math.BigInteger. ^String (second x))
+                   d/char (char (second x))
+                   d/rec (or (.get *drecs* (second x)) (refuse "no record " (second x)))
+                   d/obj (or (.get *dobjs* (second x)) (let [o (Object.)] (.put *dobjs* (second x) o) o))
+                   d/tree-set (java.util.TreeSet. ^java.util.Collection (map undatum (rest x)))
+                   d/hash-set (java.util.HashSet. ^java.util.Collection (map undatum (rest x)))
+                   d/array-list (ArrayList. ^java.util.Collection (map undatum (rest x))))
+                 (apply list (map undatum x))))
+    (vector? x) (mapv undatum x)
+    (map? x) (into {} (for [[a b] x] [(undatum a) (undatum b)]))
+    (set? x) (into #{} (map undatum x))
+    :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the forms' sub-forms by path: an index into a list or a vector, a key of a map, "^" into a value's metadata
+
+(defn- sub-results
+  "Every sub-form of f with a result in rs, by path: [[PATH RESULT] ...] in the walk's order."
+  [f ^IdentityHashMap rs]
+  (let [out (ArrayList.)]
+    (letfn [(walk [x path]
+              (when (and (or (seq? x) (symbol? x) (vector? x)) (.containsKey rs x))
+                (.add out [path (.get rs x)]))
+              (when-let [m (and (instance? arbace.lang.IObj x) (meta x))]
+                (doseq [[a b] m] (walk b (conj path "^" a))))
+              (cond
+                (or (seq? x) (vector? x)) (doseq [[i y] (map-indexed vector x)] (walk y (conj path i)))
+                (map? x) (doseq [[a b] x] (walk b (conj path a)))))]
+      (walk f []))
+    (vec out)))
+
+(defn- at-path [x path]
+  (loop [x x [s & more :as p] (seq path)]
+    (cond
+      (nil? p) x
+      (= "^" s) (recur (get (meta x) (first more)) (next more))
+      (integer? s) (recur (nth (if (seq? x) (vec x) x) s) more)
+      :else (recur (get x s) more))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit: operations and blocks, their ids in creation order (SPEC.md §6, §11.1)
+
+(def ^:dynamic *ids* nil)  ; the unit's next id, a volatile
+
+(defn- next-id! [] (let [i (long @*ids*)] (vreset! *ids* (inc i)) i))
+
+(defn- mk-op [results nm operands & {:keys [regions attrs type loc id]}]
+  (apply list (concat ['op results nm operands]
+                      (when (seq regions) [:regions regions])
+                      (when (seq attrs) [:attrs attrs])
+                      (when type [:type type])
+                      (when loc [:loc loc])
+                      (when id [:id id]))))
+
+(defn- region-of
+  "A region of one block (its id taken before its operations') holding what f adds to the ArrayList it is given."
+  [f]
+  (let [id (next-id!) ops (ArrayList.)]
+    (f ops)
+    (list 'region (apply list 'block nil [] :id id (vec ops)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; reading a program as ci's check does (arbace.c.run/read-unit), the reader's forms kept beside the checked ones
+
+(defn read-tu
+  "The C file `path` (relative to `base`) read and checked for ci: {:read the reader's rd, :unit the checked unit (check-read's,
+  with :no-builtin), :status}, or {:status :read-error|:read-refused|:check-error :message}."
+  [h opts ^String base ^String path]
+  (let [fc (host/file-config opts "gnu23")
+        rd (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true]
+             (rc/read-c (host/config h fc base) fc path false))]
+    (cond
+      (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
+      (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
+      :else (let [u (run/check-read h fc rd)
+                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) opts)))
+                  u (update u :errors (fn [es] (vec (remove #(re-find #"implicit declaration of function" %) es))))]
+              (if (seq (:errors u))
+                {:status :check-error :message (str/join "; " (take 3 (:errors u)))}
+                {:status :ok :read rd :unit u :path path})))))
+
+(defn read-musl
+  "musl's source `src` read and checked as ci reads its library (arbace.c.musl's config, check-read), as read-tu gives it."
+  [h ^String root ^String src]
+  (let [[fc cfg] ((requiring-resolve 'arbace.c.musl/config) h root)
+        rd (binding [arbace.repr.c.convert/*include-inside* true] (rc/read-c cfg fc src false))]
+    (cond
+      (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
+      (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
+      :else (let [u (run/check-read h fc rd)]
+              (if (seq (:errors u))
+                {:status :check-error :message (str/join "; " (take 3 (:errors u)))}
+                {:status :ok :read rd :unit u :path src})))))
+
+(defn- unit-order
+  "The header units of a read in the order of their first inclusion (the builder's unit-forms walk), then any other."
+  [rd]
+  (let [units (into {} (for [[kk u] (:units rd)] [(str kk) [kk u]]))
+        seen (java.util.LinkedHashMap.)]
+    (letfn [(walk [forms]
+              (doseq [f forms]
+                (when (and (seq? f) (= 'c/include (first f)))
+                  (let [u (second (drop-while #(not= % :unit) f))]
+                    (when (and u (not (.containsKey seen (str u))))
+                      (when-let [[kk uf] (get units (str u))]
+                        (.put seen (str u) kk)
+                        (walk (:forms uf))))))))]
+      (walk (:forms rd)))
+    (into (vec (vals seen)) (sort-by str (remove #(.containsKey seen (str %)) (map first (vals units)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the representation types (SPEC.md §11.2, Q8)
+
+(def ptr-type '(dialect-type "flat" "ptr" {}))
+(def place-type '(dialect-type "flat" "place" {}))
+(def agg-type '(dialect-type "flat" "agg" {}))
+
+(def ^:private rep-bytes '{i8 1 i16 2 i32 4 i64 8 i128 16 f16 2 bf16 2 f32 4 f64 8 f80 16 f128 16})
+
+(defn rep
+  "A C type's representation type (SPEC.md §11.2), nil for void."
+  [t]
+  (let [t (chk/unq t)]
+    (case (:k t)
+      (:bool :char :schar :uchar) 'i8
+      (:short :ushort) 'i16
+      (:int :uint) 'i32
+      (:long :ulong :llong :ullong) 'i64
+      (:int128 :uint128) 'i128
+      :bitint (symbol (str "i" (:n t)))
+      :enum (if (:rec t) (rep (chk/enum-under t)) 'i32)
+      :float16 'f16
+      :bf16 'bf16
+      (:float :float32) 'f32
+      (:double :float64 :float32x) 'f64
+      (:ldouble :float64x) 'f80
+      (:float128 :float128x) 'f128
+      :dec32 (list 'dialect-type "num" "dec" {:bits 32})
+      :dec64 (list 'dialect-type "num" "dec" {:bits 64})
+      (:dec128 :dec64x) (list 'dialect-type "num" "dec" {:bits 128})
+      :complex (list 'complex (rep (:of t)))
+      :vector (let [e (rep (:of t)) b (get rep-bytes e)] (list 'vector [(if (and b (integer? (:n t))) (quot (long (:n t)) (long b)) 0)] e))
+      (:ptr :nullptr :fn) ptr-type
+      (:struct :union :array) agg-type
+      :void nil
+      agg-type)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the raising (SPEC.md §11.2, §11.3)
+
+(def ^:dynamic ^IdentityHashMap *res* nil)  ; the checker's results of the unit being raised
+(def ^:dynamic ^ArrayList *ops* nil)        ; the current block's operations
+(def ^:dynamic ^HashMap *types* nil)        ; a value's representation type
+(def ^:dynamic *n* nil)                     ; the next value's number, a volatile
+(def ^:dynamic ^HashMap *env* nil)          ; a declaration's entry's :id -> its place's value
+(def ^:dynamic *ret* nil)                   ; the function's return type
+(def ^:dynamic ^HashMap *census* nil)       ; :unraised (expression positions kept as data) and the like
+
+(defn- count! [kk] (when *census* (.put *census* kk (inc (long (or (.get *census* kk) 0))))))
+
+(defn- fresh [] (let [i (long @*n*)] (vreset! *n* (inc i)) (symbol (str "%" i))))
+
+(defn- res-of [x] (when (or (seq? x) (symbol? x) (vector? x)) (.get *res* x)))
+
+(defn- walk-res
+  "The results of x and everything under it (its metadata's too) into out: [PATH RESULT], PATH from path."
+  [x path ^ArrayList out]
+  (when-let [r (res-of x)] (.add out [path r]))
+  (when-let [m (and (instance? arbace.lang.IObj x) (meta x))]
+    (doseq [[a b] m] (walk-res b (conj path "^" a) out)))
+  (cond
+    (or (seq? x) (vector? x)) (doseq [[i y] (map-indexed vector x)] (walk-res y (conj path i) out))
+    (map? x) (doseq [[a b] x] (walk-res b (conj path a) out))))
+
+(defn- own-attrs
+  "The form's own result as attributes: :c.type (the checker's :t), :value (its :v), :c.res (its other keys)."
+  [r]
+  (when r
+    (let [more (dissoc r :t :v)]
+      (cond-> {}
+        (contains? r :t) (assoc :c.type (enc (:t r)))
+        (contains? r :v) (assoc :value (enc (:v r)))
+        (or (seq more) (not (or (contains? r :t) (contains? r :v)))) (assoc :c.res (enc more))))))
+
+(defn- subs-attr [^ArrayList out] (when (pos? (.size out)) {:c.sub (into {} (for [[p r] out] [(enc p) (enc r)]))}))
+
+(defn- leaf-attrs
+  "A form kept whole as data (:c.form), its own result and its sub-forms'."
+  [f]
+  (let [out (ArrayList.)]
+    (when-let [m (and (instance? arbace.lang.IObj f) (meta f))]
+      (doseq [[a b] m] (walk-res b ["^" a] out)))
+    (cond
+      (or (seq? f) (vector? f)) (doseq [[i y] (map-indexed vector f)] (walk-res y [i] out))
+      (map? f) (doseq [[a b] f] (walk-res b [a] out)))
+    (merge {:c.form (enc f)} (own-attrs (res-of f)) (subs-attr out))))
+
+(defn- form-attrs
+  "A form whose positions in `kids` are operations or regions: its head (when not a kid), its other positions as data
+  (:c.data), its length, its metadata, its own result and the results under its data."
+  [f kids]
+  (let [kids (set kids)
+        out (ArrayList.)
+        m (meta f)]
+    (doseq [[a b] m] (walk-res b ["^" a] out))
+    (doseq [[i y] (map-indexed vector f) :when (not (kids i))] (walk-res y [i] out))
+    (merge (cond-> {:c.n (count f)}
+             (not (kids 0)) (assoc :c.head (enc (first f)))
+             (some? m) (assoc :c.meta (enc m)))
+           (let [d (into {} (for [[i y] (map-indexed vector f) :when (and (pos? i) (not (kids i)))] [i (enc y)]))]
+             (when (seq d) {:c.data d}))
+           (own-attrs (res-of f))
+           (subs-attr out))))
+
+(defn- emit!
+  "An operation appended to the current block: its id taken (after its operands' operations', before its regions'), its
+  regions made by regions-fn, its result (rt: a C type, :place, or nil) named and returned."
+  [nm operands attrs rt & [regions-fn]]
+  (let [id (next-id!)
+        regions (when regions-fn (vec (regions-fn)))
+        ty (cond (= rt :place) place-type (nil? rt) nil :else (rep rt))
+        r (when ty (fresh))
+        ts (mapv #(.get *types* %) operands)]
+    (when r (.put *types* r ty))
+    (.add *ops* (mk-op (if r [r] []) nm (vec operands) :regions regions :attrs attrs
+                       :type (when (or (seq operands) r) (list 'fn ts (if r [ty] [])))
+                       :id id))
+    r))
+
+(defn- with-attr [op kk v]
+  (let [o (k/op-opts op)]
+    (mk-op (nth op 1) (nth op 2) (nth op 3) :regions (:regions o) :attrs (assoc (:attrs o) kk v) :type (:type o) :id (:id o))))
+
+(defn- region [f]
+  (region-of (fn [^ArrayList ops] (binding [*ops* ops] (f)))))
+
+(declare raise-e raise-s raise-def raise-items rv)
+
+(defn- vregion
+  "A region holding x's operations, its value yielded."
+  [x]
+  (region #(when-let [v (raise-e x)] (emit! 'scf.yield [(first (rv v))] nil nil))))
+
+(defn- lit? [x] (and (not (symbol? x)) (some? (cprint/literal-text x))))
+
+(defn- lit-type
+  "A bare literal's type, as the builder gives it (arbace.c.build's lit-res)."
+  [x]
+  (cond
+    (instance? Long x) (if (<= -2147483648 (long x) 2147483647) chk/t-int chk/t-long)
+    (instance? arbace.lang.BigInt x) (if (<= (compare x 18446744073709551615N) 0) chk/t-ulong {:k :int128})
+    (instance? Character x) chk/t-int
+    (or (instance? Double x) (instance? java.math.BigDecimal x) (ratio? x)) chk/t-double
+    (instance? Boolean x) chk/t-bool
+    (nil? x) chk/t-nullptr
+    (string? x) (chk/arr chk/t-char 0)
+    :else (:t (res-of x))))
+
+(defn- form-type [x] (or (:t (res-of x)) (lit-type x)))
+
+(defn- void? [t] (or (nil? t) (= :void (:k (chk/unq t)))))
+
+(defn- same-type? [a b] (= (chk/unq a) (chk/unq b)))
+
+(defn rv
+  "x, a raised expression [VALUE KIND TYPE], as a value: a place loaded, or (an array, a function) decayed, implicitly."
+  [[v kind t :as x]]
+  (if (= kind :place)
+    (let [ut (chk/unq t)]
+      (if (#{:array :fn} (:k ut))
+        (let [d (chk/decay ut)] [(emit! 'flat.decay [v] {:implicit true :c.type (enc d)} d) :value d])
+        [(emit! 'flat.load [v] {:implicit true :c.type (enc ut)} ut) :value ut]))
+    x))
+
+(defn- conv-to
+  "A value converted to t implicitly where its type differs (scalars and pointers)."
+  [[v _ tv :as x] t]
+  (if (or (nil? t) (nil? tv) (void? t) (same-type? tv t) (#{:struct :union :array :fn} (:k (chk/unq t))))
+    x
+    (let [ut (chk/unq t)] [(emit! 'num.conv [v] {:implicit true :c.type (enc ut)} ut) :value ut])))
+
+(defn- value-of [x] (when-let [r (raise-e x)] (rv r)))
+
+(defn- arith? [t] (let [t (chk/unq t)] (or (chk/int-type? t) (chk/float-type? t) (chk/complex-type? t) (= :bool (:k t)))))
+
+(defn- promoted [x t] (chk/promote t (:bits (res-of x))))
+
+(def ^:private arith-heads '#{+ - * / % bit-and bit-or bit-xor})
+(def ^:private shift-heads '#{<< >>})
+(def ^:private cmp-heads '#{< > <= >= == !=})
+
+(defn- step-type
+  "The type of a fold's inner step x0 h x1 (the checker gives the whole form's only)."
+  [h [_ _ ta] [_ _ tb]]
+  (let [ua (chk/unq ta) ub (chk/unq tb)]
+    (cond
+      (cmp-heads h) chk/t-int
+      (shift-heads h) (chk/promote ua)
+      (and (= :ptr (:k ua)) (= :ptr (:k ub))) chk/t-long
+      (= :ptr (:k ua)) ua
+      (= :ptr (:k ub)) ub
+      (and (arith? ua) (arith? ub)) (chk/usual (chk/promote ua) (chk/promote ub))
+      :else ua)))
+
+(defn- binary!
+  "One step x op y of an operator's fold: its operation (num.arith, num.cmp, flat.offset, flat.ptr-diff), the operands
+  converted (SPEC.md §11.3); attrs the form's, or a fold step's."
+  [h a b t attrs]
+  (let [ua (chk/unq (nth a 2)) ub (chk/unq (nth b 2))
+        pa (= :ptr (:k ua)) pb (= :ptr (:k ub))]
+    (cond
+      (and ('#{+ -} h) (or pa pb) (not (and pa pb)))
+      [(emit! 'flat.offset [(first a) (first b)] attrs t) :value t]
+      (and (= '- h) pa pb)
+      [(emit! 'flat.ptr-diff [(first a) (first b)] attrs t) :value t]
+      (cmp-heads h)
+      (let [ct (when (and (arith? ua) (arith? ub)) (chk/usual (chk/promote ua) (chk/promote ub)))
+            a (if ct (conv-to a ct) a) b (if ct (conv-to b ct) b)]
+        [(emit! 'num.cmp [(first a) (first b)] (cond-> attrs ct (assoc :c.op-type (enc ct))) t) :value t])
+      (shift-heads h)
+      (let [a (conv-to a t) b (if (arith? ub) (conv-to b (chk/promote ub)) b)]
+        [(emit! 'num.arith [(first a) (first b)] attrs t) :value t])
+      :else
+      (let [a (if (arith? t) (conv-to a t) a) b (if (arith? t) (conv-to b t) b)]
+        [(emit! 'num.arith [(first a) (first b)] attrs t) :value t]))))
+
+(defn- operator!
+  "(h x0 x1 ...): a left fold of binary steps, the inner ones (:c.fold) without a form of their own."
+  [f]
+  (let [h (first f) xs (rest f) r (res-of f) t (or (:t r) chk/t-int)
+        vals (mapv value-of xs)
+        n (count vals)]
+    (loop [acc (first vals) i 1]
+      (let [last? (= i (dec n))
+            st (if last? t (step-type h acc (vals i)))
+            attrs (if last? (form-attrs f (range 1 (count f))) {:c.fold true :c.type (enc st)})
+            x (binary! h acc (vals i) st attrs)]
+        (if last? x (recur x (inc i)))))))
+
+(defn- place-of
+  "x raised as a place where C wants one (an lvalue), or as a value (a struct returned, a compound literal's ...)."
+  [x]
+  (raise-e x))
+
+(defn- data-pos?
+  "Whether position i of f is an expression without a result (a type name, a builtin's type argument): kept as data."
+  [x]
+  (and (not (lit? x)) (or (seq? x) (symbol? x)) (nil? (res-of x))))
+
+(defn- call-type
+  "The function type a call's callee has: a function's, or a pointer's to one."
+  [t]
+  (let [t (chk/unq t)] (cond (= :fn (:k t)) t (and (= :ptr (:k t)) (= :fn (:k (chk/unq (:to t))))) (chk/unq (:to t)))))
+
+(defn- args!
+  "A call's arguments as values, converted to their parameters' types (a prototype's) or promoted (6.5.3.3)."
+  [ft args]
+  (let [ps (:params ft)]
+    (vec (for [[i x] (map-indexed vector args)]
+           (let [v (value-of x) t (nth v 2)]
+             (cond
+               (and ft (:proto ft) (< i (count ps))) (conv-to v (nth ps i))
+               (and t (#{:float} (:k (chk/unq t)))) (conv-to v chk/t-double)
+               (and t (arith? t) (not (chk/float-type? t)) (not (chk/complex-type? t))) (conv-to v (chk/promote t))
+               :else v))))))
+
+(defn- init-els!
+  "An initializer list's elements from position `from`: the values' positions (operands), the designators and directives
+  data."
+  [f from]
+  (let [v (vec f)]
+    (loop [i from kids [] vals []]
+      (if (< i (count v))
+        (let [x (v i)]
+          (cond
+            (keyword? x) (recur (+ i 2) (conj kids (inc i)) (conj vals (first (value-of (v (inc i))))))
+            (and (seq? x) (= 'at (first x))) (recur (+ i 2) (conj kids (inc i)) (conj vals (first (value-of (v (inc i))))))
+            (or (cprint/directive? x) (and (seq? x) (= 'c/embed (first x)))) (recur (inc i) kids vals)
+            :else (recur (inc i) (conj kids i) (conj vals (first (value-of x))))))
+        [kids vals]))))
+
+(defn raise-e
+  "An expression form's operations: [VALUE KIND TYPE], KIND :place (an lvalue) or :value; nil when it gives no value."
+  [f]
+  (let [r (res-of f) t (form-type f)]
+    (cond
+      (lit? f)
+      (if (string? f)
+        [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
+        (if (and (seq? f) (#{'byte-string 'code-units} (first f)))
+          [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
+          (if (and (seq? f) (= 'lit (first f)) (string? (last f)))
+            [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
+            [(emit! 'core.lit [] (cond-> (leaf-attrs f) (nil? (res-of f)) (assoc :c.lit-type (enc t))) t) :value t])))
+
+      (symbol? f)
+      (let [e (:entry r)]
+        (cond
+          (= :enumconst (:kind e)) [(emit! 'core.enum-ref [] (leaf-attrs f) t) :value t]
+          (:builtin r) [(emit! 'core.lit [] (assoc (leaf-attrs f) :c.builtin true) t) :value t]
+          :else (let [d (when e (.get *env* (:id e)))]
+                  [(emit! 'place.ref (if d [d] []) (leaf-attrs f) :place) :place t])))
+
+      (not (seq? f)) [(emit! 'core.form [] (leaf-attrs f) t) :value t]
+
+      :else
+      (let [h (first f) n (count f)]
+        (case h
+          c/id [(emit! 'place.ref [] (leaf-attrs f) :place) :place t]
+          init (let [[kids vals] (init-els! f 1)]
+                 [(emit! 'core.init-list vals (form-attrs f kids) (or t {:k :struct})) :value t])
+          (+ -) (if (= 2 n)
+                  (let [x (conv-to (value-of (second f)) t)]
+                    [(emit! 'num.unary [(first x)] (form-attrs f [1]) t) :value t])
+                  (operator! f))
+          (* / % << >> bit-and bit-xor bit-or < > <= >= == !=) (operator! f)
+          (and or) (let [x (value-of (second f))]
+                     [(emit! (if (= 'and h) 'scf.and 'scf.or) [(first x)] (form-attrs f (range 1 n)) t
+                             #(for [y (drop 2 f)] (vregion y)))
+                      :value t])
+          comma (let [v (emit! 'scf.comma [] (form-attrs f (range 1 n)) (when-not (void? t) t) #(for [y (rest f)] (vregion y)))]
+                  (when v [v :value t]))
+          set! (let [p (place-of (nth f 1))]
+                 (if (= 3 n)
+                   (let [x (conv-to (value-of (nth f 2)) (nth p 2))]
+                     [(emit! 'flat.store [(first p) (first x)] (form-attrs f [1 2]) t) :value t])
+                   (let [x (value-of (nth f 3))
+                         op (nth f 2)
+                         pt (chk/unq (nth p 2)) xt (chk/unq (nth x 2))
+                         ot (cond (shift-heads op) (chk/promote pt)
+                                  (and (arith? pt) (arith? xt)) (chk/usual (chk/promote pt) (chk/promote xt))
+                                  :else pt)
+                         x (if (and (arith? ot) (not (shift-heads op))) (conv-to x ot) x)]
+                     [(emit! 'flat.update [(first p) (first x)] (assoc (form-attrs f [1 3]) :c.op-type (enc ot)) t) :value t])))
+          aset (let [a (value-of (nth f 1)) i (value-of (nth f 2))
+                     p (emit! 'place.index [(first a) (first i)] {:c.part 2} :place)
+                     x (conv-to (value-of (nth f 3)) t)]
+                 [(emit! 'flat.store [p (first x)] (form-attrs f [1 2 3]) t) :value t])
+          (inc! dec! pre-inc! pre-dec!) (let [p (place-of (nth f 1))]
+                                          [(emit! 'flat.update [(first p)] (form-attrs f [1]) t) :value t])
+          addr (let [p (place-of (nth f 1))] [(emit! 'flat.addr [(first p)] (form-attrs f [1]) t) :value t])
+          (deref arbace.core/deref clojure.core/deref)
+          (let [x (value-of (nth f 1))] [(emit! 'flat.deref [(first x)] (form-attrs f [1]) :place) :place t])
+          not (let [x (value-of (nth f 1))] [(emit! 'num.not [(first x)] (form-attrs f [1]) t) :value t])
+          bit-not (let [x (conv-to (value-of (nth f 1)) t)] [(emit! 'num.unary [(first x)] (form-attrs f [1]) t) :value t])
+          (sizeof alignof) (if (data-pos? (nth f 1))
+                             [(emit! 'core.query [] (leaf-attrs f) t) :value t]
+                             [(emit! 'core.query [] (form-attrs f [1]) t #(vector (vregion (nth f 1)))) :value t])
+          (sizeof-type alignof-type offsetof types-compatible?) [(emit! 'core.query [] (leaf-attrs f) t) :value t]
+          label-addr [(emit! 'core.label-addr [] (leaf-attrs f) t) :value t]
+          (real imag) (let [[v kind] (raise-e (nth f 1))]
+                        [(emit! 'num.part [v] (form-attrs f [1]) (if (= kind :place) :place t)) kind t])
+          conv (if (void? t)
+                 (do (emit! 'num.conv [] (form-attrs f [2]) nil #(vector (region (fn [] (raise-e (nth f 2)))))) nil)
+                 (let [x (value-of (nth f 2))] [(emit! 'num.conv [(first x)] (form-attrs f [2]) t) :value t]))
+          ? (let [c (value-of (nth f 1))]
+              (if (= 4 n)
+                (let [v (emit! 'scf.if [(first c)] (form-attrs f [1 2 3]) (when-not (void? t) t)
+                               #(vector (vregion (nth f 2)) (vregion (nth f 3))))]
+                  (when v [v :value t]))
+                [(emit! 'scf.elvis [(first c)] (form-attrs f [1 2]) t #(vector (vregion (nth f 2)))) :value t]))
+          aget (let [a (value-of (nth f 1)) i (value-of (nth f 2))]
+                 [(emit! 'place.index [(first a) (first i)] (form-attrs f [1 2]) :place) :place t])
+          -> (let [x (value-of (nth f 1))] [(emit! 'place.arrow [(first x)] (form-attrs f [1]) :place) :place t])
+          compound-lit (let [[kids vals] (init-els! f 2)]
+                         [(emit! 'place.compound-lit vals (form-attrs f kids) :place) :place t])
+          stmt-expr (let [v (emit! 'scf.stmt-expr [] (form-attrs f (range 1 n)) (when-not (void? t) t)
+                                   #(vector (region (fn [] (let [last-x (raise-items (rest f))]
+                                                              (when (and last-x (not (void? t)))
+                                                                (emit! 'scf.yield [(first (rv last-x))] nil nil)))))))]
+                      (when v [v :value t]))
+          va-arg (let [p (value-of (nth f 1))] [(emit! 'core.va-arg [(first p)] (form-attrs f [1]) :place) :place t])
+          bit-cast (let [x (value-of (nth f 2))] [(emit! 'num.bit-cast [(first x)] (form-attrs f [2]) t) :value t])
+          c/call (let [c (value-of (nth f 1)) ft (call-type (nth c 2)) as (args! ft (drop 2 f))
+                       v (emit! 'core.call-indirect (into [(first c)] (map first as)) (form-attrs f (range 1 n)) (when-not (void? t) t))]
+                   (when v [v :value t]))
+          generic (let [ctl? (not (:c/type (meta f)))
+                        as (drop 2 f)
+                        a (assoc (form-attrs f (concat (when ctl? [1]) (range 2 n)))
+                                 :c.assoc (vec (for [x as]
+                                                 (let [out (ArrayList.)]
+                                                   (when-let [r (res-of x)] (.add out [[] r]))
+                                                   (doseq [[mk mv] (meta x)] (walk-res mv ["^" mk] out))
+                                                   (walk-res (first x) [0] out)
+                                                   (merge {:c.type-name (enc (first x))}
+                                                          (when (some? (meta x)) {:c.meta (enc (meta x))})
+                                                          (subs-attr out))))))
+                        v (emit! 'core.generic [] a (when-not (void? t) t)
+                                 #(concat (when ctl? [(vregion (nth f 1))]) (for [x as] (vregion (second x)))))]
+                    (when v [v :value t]))
+          (cond
+            (and (symbol? h) (.startsWith (name h) ".-") (= 2 n))
+            (let [[v kind] (place-of (nth f 1))]
+              [(emit! 'place.member [v] (form-attrs f [1]) (if (= kind :place) :place t)) kind t])
+
+            (and (symbol? h) (let [rh (res-of h)] (or (:builtin rh) (:builtin-call r))))
+            (let [kids (vec (remove #(data-pos? (nth f %)) (range 1 n)))
+                  as (vec (for [i kids] (first (value-of (nth f i)))))
+                  v (emit! 'core.builtin as (form-attrs f kids) (when-not (void? t) t))]
+              (when v [v :value t]))
+
+            (and (symbol? h) (= :fn (:k (chk/unq (or (:t (res-of h)) {})))))
+            (let [as (args! (chk/unq (:t (res-of h))) (rest f))
+                  v (emit! 'core.call (mapv first as) (form-attrs f (range 1 n)) (when-not (void? t) t))]
+              (when v [v :value t]))
+
+            (or (symbol? h) (seq? h))
+            (let [c (value-of h) ft (call-type (nth c 2)) as (args! ft (rest f))
+                  v (emit! 'core.call-indirect (into [(first c)] (map first as)) (form-attrs f (range 0 n)) (when-not (void? t) t))]
+              (when v [v :value t]))
+
+            :else (do (count! :expression) [(emit! 'core.form [] (leaf-attrs f) t) :value t])))))))
+
+;; statements and declarations
+
+(def ^:private decl-heads '#{c/var c/declare c/typedef c/struct c/union c/enum c/group c/static-assert c/defn c/local-labels c/declare-specs})
+
+(defn- init-value
+  "An initializer's value for an object of type dt: a string literal of an array's its place; else converted as if by
+  assignment (a scalar's)."
+  [dt init]
+  (if (and dt (= :array (:k (chk/unq dt))) (lit? init) (= :array (:k (chk/unq (or (form-type init) {})))))
+    (raise-e init)
+    (let [x (value-of init)]
+      (if (and dt x (not (and (seq? init) (= 'init (first init))))) (conv-to x dt) x))))
+
+(defn- local!
+  "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it."
+  [sym init has-init wrapper]
+  (let [r (res-of sym) e r
+        attrs (cond-> (leaf-attrs sym)
+                wrapper (assoc :c.var (form-attrs wrapper (if has-init [1 2] [1])))
+                (not wrapper) (assoc :c.pair true))
+        p (emit! 'place.local [] attrs :place)]
+    (when (and e (:id e)) (.put *env* (:id e) p))
+    (when has-init
+      (emit! 'place.init [p (first (init-value (:t r) init))] {} nil))
+    p))
+
+(defn raise-def
+  "A declaration or a directive: its operation (a block's c/var: place.local). top: at file scope."
+  [f top]
+  (let [h (when (seq? f) (first f))]
+    (cond
+      (cprint/directive? f) (emit! 'unit.directive [] (leaf-attrs f) nil)
+      (= h 'c/var) (if top
+                     (emit! 'unit.var [] (form-attrs f (if (> (count f) 2) [2] [])) nil
+                            #(when (> (count f) 2)
+                               [(region (fn [] (when-let [x (init-value (:t (res-of (second f))) (nth f 2))]
+                                                 (emit! 'scf.yield [(first x)] nil nil))))]))
+                     (local! (second f) (nth f 2 nil) (> (count f) 2) f))
+      (= h 'c/defn) (let [[_ nm ps & body] f
+                          ft (:t (res-of ps))
+                          rt (or (:ret (chk/unq (or ft {}))) (:ret (chk/unq (or (:t (res-of nm)) {}))))]
+                      (emit! 'unit.defn [] (form-attrs f (range 3 (count f))) nil
+                             #(vector (region (fn []
+                                                (doseq [p ps :when (symbol? p) :let [e (res-of p)] :when (and e (:id e))]
+                                                  (.put *env* (:id e) (emit! 'place.param [] {:c.name (name p) :c.type (enc (:t e))} :place)))
+                                                (binding [*ret* rt] (raise-items body)))))))
+      (= h 'c/declare) (emit! 'unit.declare [] (leaf-attrs f) nil)
+      (#{'c/struct 'c/union 'c/enum} h) (emit! 'type.tag [] (leaf-attrs f) nil)
+      (= h 'c/typedef) (emit! 'type.typedef [] (leaf-attrs f) nil)
+      (= h 'c/static-assert) (emit! 'unit.static-assert [] (leaf-attrs f) nil)
+      (= h 'c/group) (emit! 'unit.group [] (form-attrs f (range 2 (count f))) nil
+                            #(vector (region (fn [] (doseq [d (drop 2 f)] (raise-def d top))))))
+      (= h 'c/attr-decl) (emit! 'core.hint [] (leaf-attrs f) nil)
+      (= h 'c/asm) (emit! 'mach.asm [] (leaf-attrs f) nil)
+      :else (do (count! (if top :top :declaration)) (emit! 'core.form [] (leaf-attrs f) nil)))))
+
+(defn- bindings!
+  "A let's or a for's binding vector: pairs (a declarator and its initializer) and declarations, each a binding entry."
+  [v]
+  (loop [xs (seq v)]
+    (when xs
+      (let [x (first xs)]
+        (if (and (seq? x) (or (decl-heads (first x)) (cprint/directive? x)))
+          (do (raise-def x false) (recur (next xs)))
+          (do (local! x (second xs) true nil) (recur (nnext xs))))))))
+
+(defn- vec-attrs
+  "A binding vector's metadata and results, on its scope's operation."
+  [v]
+  (let [out (ArrayList.)]
+    (doseq [[a b] (meta v)] (walk-res b ["^" a] out))
+    (when-let [r (res-of v)] (.add out [[] r]))
+    (cond-> {}
+      (some? (meta v)) (assoc :c.vmeta (enc (meta v)))
+      (pos? (.size out)) (assoc :c.vsub (:c.sub (subs-attr out))))))
+
+(defn- cond!
+  "(cond c s c s ... :else s) from clause i: an scf.if a clause, the later clauses in its else region (:c.clause)."
+  [f i]
+  (let [c (nth f i) s (nth f (inc i)) more (drop (+ i 2) f)]
+    (let [x (value-of c)]
+      (emit! 'scf.if [(first x)] (if (= i 1) (form-attrs f (range 1 (count f))) {:c.clause true}) nil
+             #(cond-> [(region (fn [] (raise-s s)))]
+                (seq more) (conj (region (fn [] (if (= :else (first more))
+                                                  (raise-s (second more))
+                                                  (cond! f (+ i 2)))))))))))
+
+(defn raise-s
+  "A statement's operations; an expression statement's raised value, nil for another."
+  [s]
+  (cond
+    (not (seq? s)) (raise-e s)
+    :else
+    (let [h (first s) n (count s)]
+      (cond
+        (cprint/directive? s) (do (raise-def s false) nil)
+        (decl-heads h) (do (raise-def s false) nil)
+        :else
+        (case h
+          do (do (emit! 'scf.scope [] (form-attrs s (range 1 n)) nil #(vector (region (fn [] (raise-items (rest s)))))) nil)
+          let (do (emit! 'scf.scope [] (merge (form-attrs s (range 1 n)) (vec-attrs (second s))
+                                               {:c.bind (count (second s))})
+                         nil #(vector (region (fn [] (bindings! (second s)) (raise-items (drop 2 s))))))
+                  nil)
+          when (let [c (value-of (nth s 1))]
+                 (emit! 'scf.if [(first c)] (form-attrs s (range 1 n)) nil #(vector (region (fn [] (raise-items (drop 2 s))))))
+                 nil)
+          if (let [c (value-of (nth s 1))]
+               (emit! 'scf.if [(first c)] (form-attrs s (range 1 n)) nil
+                      #(for [i (range 2 n)] (region (fn [] (raise-s (nth s i))))))
+               nil)
+          cond (do (cond! s 1) nil)
+          switch (let [c (value-of (nth s 1))]
+                   (emit! 'scf.switch [(first c)] (form-attrs s (range 1 n)) nil #(vector (region (fn [] (raise-items (drop 2 s))))))
+                   nil)
+          (while do-while) (do (emit! 'scf.for [] (form-attrs s (range 1 n)) nil
+                                      #(vector (region (fn [])) (vregion (nth s 1)) (region (fn []))
+                                               (region (fn [] (raise-items (drop 2 s))))))
+                               nil)
+          for (let [[_ init c st] s]
+                (emit! 'scf.for [] (merge (form-attrs s (concat [1] (when-not (= '_ c) [2]) (when-not (= '_ st) [3]) (range 4 n)))
+                                          (vec-attrs init))
+                       nil
+                       #(vector (region (fn [] (if (and (= 1 (count init))
+                                                        (not (and (seq? (first init)) (decl-heads (first (first init))))))
+                                                 (raise-e (first init))
+                                                 (bindings! init))))
+                                (if (= '_ c) (region (fn [])) (vregion c))
+                                (if (= '_ st) (region (fn [])) (region (fn [] (raise-e st))))
+                                (region (fn [] (raise-items (drop 4 s))))))
+                nil)
+          case (do (emit! 'scf.case [] (form-attrs s (range 1 n)) nil #(for [x (rest s)] (vregion x))) nil)
+          default (do (emit! 'scf.default [] (leaf-attrs s) nil) nil)
+          label (do (emit! 'cf.label [] (leaf-attrs s) nil) nil)
+          goto (do (emit! 'cf.br [] (leaf-attrs s) nil) nil)
+          goto* (let [x (value-of (nth s 1))] (emit! 'cf.indirect-br [(first x)] (form-attrs s [1]) nil) nil)
+          break (do (emit! 'scf.break [] (leaf-attrs s) nil) nil)
+          continue (do (emit! 'scf.continue [] (leaf-attrs s) nil) nil)
+          return (if (= 1 n)
+                   (do (emit! 'core.return [] (leaf-attrs s) nil) nil)
+                   (let [x (value-of (nth s 1)) x (if *ret* (conv-to x *ret*) x)]
+                     (emit! 'core.return [(first x)] (form-attrs s [1]) nil) nil))
+          c/expr (let [x (raise-e (nth s 1))
+                       ^ArrayList ops *ops*
+                       i (dec (.size ops))
+                       op (.get ops i)]
+                   (.set ops i (with-attr op :c.wrap (form-attrs s [1])))
+                   x)
+          c/asm (do (emit! 'mach.asm [] (leaf-attrs s) nil) nil)
+          c/attr-decl (do (emit! 'core.hint [] (leaf-attrs s) nil) nil)
+          (raise-e s))))))
+
+(defn raise-items
+  "Statements in order; the last one's raised value when it is an expression statement."
+  [items]
+  (loop [xs (seq items) last-x nil]
+    (if xs (recur (next xs) (raise-s (first xs))) last-x)))
+
+(defn- tu-op
+  "A translation unit: the main file (its rd's other keys as data) or a header unit (its key and its other keys). forms the
+  checked forms, read the reader's: a top-level form ci's check-read rewrote (build/lower-asms, patch-fmt-fp) keeps the
+  reader's as data on its operation (:c.read)."
+  [idx kind attrs forms read]
+  (when-not (= (count forms) (count read)) (refuse "the checked forms are not the read's, one for one"))
+  (emit! 'unit.tu [] (merge {:c.tu idx :c.kind kind} attrs) nil
+         #(vector (region (fn []
+                            (doseq [[f rf] (map vector forms read)]
+                              (raise-def f true)
+                              (when-not (identical? f rf)
+                                (count! :rewritten)
+                                (let [i (dec (.size *ops*))]
+                                  (.set *ops* i (with-attr (.get *ops* i) :c.read (enc rf)))))))))))
+
+(defn raise
+  "A program's unit: tus the read-tu results of its files, in link order; name the program's (:source :program)."
+  [tus ^String name & [^HashMap census]]
+  (binding [*ids* (volatile! 1) *objs* (IdentityHashMap.) *recs* (IdentityHashMap.) *rec-list* (ArrayList.)
+            *n* (volatile! 0) *types* (HashMap.) *census* census]
+    (let [top (ArrayList.)]
+      (binding [*ops* top]
+        (doseq [[i {:keys [unit read]}] (map-indexed vector tus)]
+          (let [rd (:rd unit)]
+            (binding [*res* (:results unit) *env* (HashMap.)
+                      chk/*cx* (merge {:ldouble-size 16} {:unsigned-char (:unsigned-char unit)})]
+              (doseq [kk (unit-order rd) :let [u (get (:units rd) kk)]]
+                (tu-op i :header {:c.unit (enc kk) :c.unit-data (enc (dissoc u :forms))} (:forms u)
+                       (:forms (get (:units read) kk))))
+              (tu-op i :main {:c.std (:std unit) :c.unsigned-char (boolean (:unsigned-char unit))
+                              :c.no-builtin (boolean (:no-builtin unit))
+                              :c.ns (enc (:ns rd)) :c.file (enc (:file-form rd))}
+                     (:forms rd) (:forms read)))))
+        ;; the records, each a type.layout (SPEC.md §11.2): their contents may name more records, so until none is new
+        (loop [i 0]
+          (when (< i (.size *rec-list*))
+            (let [^HashMap r (.get *rec-list* i)
+                  c (into {} (for [[a b] r] [(enc a) (enc b)]))]
+              (emit! 'type.layout [] {:c.key i :c.rec c} nil)
+              (recur (inc i))))))
+      {:header {:next-id @*ids* :source {:crop :c :program name}}
+       :forms (vec top)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the printing back and the lowering: the forms and the checker's results rebuilt from the unit alone
+
+(defn- attrs-of [op] (:attrs (k/op-opts op)))
+(defn- regions-of [op] (:regions (k/op-opts op)))
+(defn- region-ops [r] (if-let [b (second r)] (k/block-ops b) []))
+
+(defn- records!
+  "The records of the unit's type.layout operations, made empty first (their contents name each other), then filled."
+  [forms]
+  (let [tags (filter #(and (k/op? %) (= 'type.layout (k/op-name %))) forms)]
+    (doseq [t tags] (.put *drecs* (:c.key (attrs-of t)) (HashMap.)))
+    (doseq [t tags :let [a (attrs-of t) ^HashMap r (.get *drecs* (:c.key a))]]
+      (doseq [[kk v] (:c.rec a)] (.put r (undatum kk) (undatum v))))))
+
+(def ^:dynamic ^IdentityHashMap *rs* nil)   ; the results being rebuilt
+
+(defn- put-results!
+  "A rebuilt form's own result and the results under its data."
+  [f a]
+  (when (or (contains? a :c.type) (contains? a :value) (contains? a :c.res))
+    (.put *rs* f (cond-> (undatum (or (:c.res a) {}))
+                   (contains? a :c.type) (assoc :t (undatum (:c.type a)))
+                   (contains? a :value) (assoc :v (undatum (:value a))))))
+  (doseq [[p r] (:c.sub a)] (.put *rs* (at-path f (undatum p)) (undatum r)))
+  f)
+
+(defn- part? [x] (and (map? x) (contains? x ::part)))
+(defn- part [forms] {::part (vec (mapcat #(if (part? %) (::part %) [%]) forms))})
+
+(defn- build
+  "A form from its attributes and its kids' forms, in position order (a part's spliced)."
+  [a kids]
+  (if (contains? a :c.form)
+    (put-results! (undatum (:c.form a)) a)
+    (let [kids (mapcat #(if (part? %) (::part %) [%]) kids)
+          data (into {} (for [[i d] (:c.data a)] [i (undatum d)]))
+          n (:c.n a)
+          xs (loop [i 0 ks (seq kids) out []]
+               (cond
+                 (= i n) (do (when ks (refuse "build: kids left over: " (pr-str (take 3 ks)))) out)
+                 (and (= i 0) (contains? a :c.head)) (recur 1 ks (conj out (undatum (:c.head a))))
+                 (contains? data i) (recur (inc i) ks (conj out (data i)))
+                 ks (recur (inc i) (next ks) (conj out (first ks)))
+                 :else (refuse "build: too few kids for " (pr-str (:c.head a)))))
+          f (apply list xs)
+          f (if (contains? a :c.meta) (with-meta f (undatum (:c.meta a))) f)]
+      (put-results! f a))))
+
+(declare lower-items)
+
+(defn- wrap [a f] (if-let [w (:c.wrap a)] (build w [f]) f))
+
+(defn- vec-of
+  "A binding vector from its entries' forms, its metadata and results back."
+  [a xs]
+  (let [v (vec xs)
+        v (if (contains? a :c.vmeta) (with-meta v (undatum (:c.vmeta a))) v)]
+    (doseq [[p r] (:c.vsub a)] (.put *rs* (at-path v (undatum p)) (undatum r)))
+    v))
+
+(defn- entries
+  "Items as binding-vector elements: a pair's two, a declaration's one."
+  [items]
+  (mapcat #(if (part? %) (::part %) [%]) items))
+
+(defn- split-binding
+  "A scope's items: its binding vector's (nb elements) and its body's."
+  [items nb]
+  (loop [its (seq items) k 0 acc []]
+    (if (or (>= k (long nb)) (nil? its))
+      [acc its]
+      (let [x (first its)] (recur (next its) (+ k (long (if (part? x) (count (::part x)) 1))) (conj acc x))))))
+
+(defn- region-items [r] (lower-items (region-ops r)))
+
+(defn lower-items
+  "A block's operations back to forms: [FORM ...], the statements in order (a value region: its one value); a binding's
+  pair as a part."
+  [ops]
+  (let [vals (HashMap.)
+        consumed (java.util.HashSet.)
+        items (ArrayList.)]
+    (doseq [op ops]
+      (let [nm (k/op-name op) a (attrs-of op) res (first (nth op 1)) operands (nth op 3)
+            arg #(.get vals (nth operands %))
+            args (fn [from] (mapv #(.get vals %) (drop from operands)))
+            rs (regions-of op)
+            ritems (fn [i] (region-items (nth rs i)))
+            all-ritems (fn [] (mapcat #(ritems %) (range (count rs))))]
+        (case nm
+          place.param nil
+          type.layout nil
+          place.local (let [d (volatile! {:sym (build (dissoc a :c.var :c.pair) []) :a a})]
+                        (.put vals res d)
+                        (.add items [:decl d]))
+          place.init (do (.add consumed (nth operands 1))
+                         (vswap! (.get vals (nth operands 0)) assoc :init (.get vals (nth operands 1)) :has-init true))
+          scf.yield (when (seq operands) (.add consumed (first operands)) (.add items [:form (arg 0)]))
+          (do
+            (when-not (= 'place.ref nm) (doseq [o operands] (.add consumed o)))
+            (let [f (cond
+                      (:implicit a) (arg 0)
+                      (or (:c.fold a) (:c.part a)) (part (args 0))
+                      (or (:c.clause a) (and (= 'scf.if nm) (= 'cond (undatum (:c.head a)))))
+                      ;; a cond's clause: its else region a later clause's (a part) or :else's statement
+                      (let [els (when (> (count rs) 1)
+                                  (let [its (ritems 1)] (if (and (= 1 (count its)) (part? (first its))) its (cons :else its))))
+                            xs (concat (args 0) (ritems 0) els)]
+                        (if (:c.clause a) (part xs) (build a xs)))
+                      (= 'core.generic nm)
+                      (let [ctl (when (= (count rs) (inc (count (:c.assoc a)))) (ritems 0))
+                            vs (mapcat #(ritems %) (range (if ctl 1 0) (count rs)))
+                            assocs (for [[aa v] (map vector (:c.assoc a) vs)]
+                                     (let [x [(undatum (:c.type-name aa)) v]
+                                           x (if (contains? aa :c.meta) (with-meta x (undatum (:c.meta aa))) x)]
+                                       (doseq [[p r] (:c.sub aa)] (.put *rs* (at-path x (undatum p)) (undatum r)))
+                                       x))]
+                        (build a (concat ctl assocs)))
+                      (contains? a :c.bind) (let [[bs body] (split-binding (ritems 0) (:c.bind a))]
+                                              (build a (cons (vec-of a (entries bs)) body)))
+                      (and (= 'scf.for nm) (= 'for (undatum (:c.head a))))
+                      (build a (concat [(vec-of a (entries (ritems 0)))] (ritems 1) (ritems 2) (ritems 3)))
+                      (= 'scf.for nm) (build a (concat (ritems 1) (ritems 3)))
+                      :else (build a (concat (when-not (= 'place.ref nm) (args 0)) (all-ritems))))
+                  f (wrap a f)]
+              (if res (do (.put vals res f) (.add items [:val res])) (.add items [:form f])))))))
+    (vec (for [[kind x] items
+               :when (not (and (= kind :val) (.contains consumed x)))]
+           (case kind
+             :val (.get vals x)
+             :form x
+             :decl (let [{:keys [sym a init has-init]} @x]
+                     (if (:c.pair a)
+                       (part [sym init])
+                       (build (:c.var a) (if has-init [sym init] [sym])))))))))
+
+(defn lower
+  "The unit's programs' checked units, rebuilt: [{:rd {:forms :units :ns :file-form} :results :std :unsigned-char :no-builtin}
+  ...] in the order of their main files."
+  [{:keys [forms]}]
+  (binding [*dobjs* (HashMap.) *drecs* (HashMap.)]
+    (records! forms)
+    (let [tus (filter #(and (k/op? %) (= 'unit.tu (k/op-name %))) forms)]
+      (vec (for [[i ops] (sort-by key (group-by #(:c.tu (attrs-of %)) tus))]
+             (binding [*rs* (IdentityHashMap.)]
+               (let [body (fn [op] (lower-items (region-ops (first (regions-of op)))))
+                     read-body (fn [op] (let [ops (region-ops (first (regions-of op)))]
+                                          (mapv (fn [o f] (if-let [rf (:c.read (attrs-of o))] (undatum rf) f))
+                                                (remove #(= 'type.layout (k/op-name %)) ops) (body op))))
+                     heads (filter #(= :header (:c.kind (attrs-of %))) ops)
+                     main (first (filter #(= :main (:c.kind (attrs-of %))) ops))
+                     a (attrs-of main)
+                     units (into {} (for [h heads :let [ha (attrs-of h)]]
+                                      [(undatum (:c.unit ha)) (assoc (undatum (:c.unit-data ha)) :forms (body h))]))
+                     forms (body main)]
+                 {:rd {:forms forms :units units :ns (undatum (:c.ns a)) :file-form (undatum (:c.file a))}
+                  :read {:forms (read-body main)
+                         :units (into {} (for [h heads] [(undatum (:c.unit (attrs-of h))) {:forms (read-body h)}]))}
+                  :results *rs* :std (:c.std a) :unsigned-char (:c.unsigned-char a) :no-builtin (:c.no-builtin a)})))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judges (SPEC.md §11.5)
+
+(defn same?
+  "a and b equal, and their metadata at every depth."
+  [a b]
+  (and (= a b)
+       (= (meta a) (meta b))
+       (every? true? (for [[kk v] (meta a)] (same? v (get (meta b) kk))))
+       (cond
+         (or (seq? a) (vector? a)) (every? true? (map same? a b))
+         (map? a) (every? true? (for [[kk v] a] (same? v (get b kk))))
+         :else true)))
+
+(defn- first-diff
+  "The path of the first difference between a and b (same?'s), for a judge's message."
+  [a b path]
+  (cond
+    (not= a b) (if (and (or (seq? a) (vector? a)) (or (seq? b) (vector? b)) (= (count a) (count b)))
+                 (or (first (keep (fn [[i x y]] (first-diff x y (conj path i))) (map vector (range) a b))) path)
+                 path)
+    (not= (meta a) (meta b)) (conj path "^")
+    :else (or (first (keep (fn [[kk v]] (first-diff v (get (meta b) kk) (conj path "^" kk))) (meta a)))
+              (when (or (seq? a) (vector? a)) (first (keep (fn [[i x y]] (first-diff x y (conj path i))) (map vector (range) a b)))))))
+
+(defn nodes-text
+  "The node program of checked units, as ci's check without musl builds it (arbace.c.run/nodes), the names of statics of no
+  name (an identity's print, which a rebuilt identity prints otherwise) made equal as arbace.c.runtime's normalize makes them."
+  ^String [units]
+  (str/replace (build/link-text (mapv build/unit-fragment units)) #"Object@[0-9a-f]+" "Object@"))
+
+(defn fragments-text
+  "Each unit's fragment (arbace.c.build/unit-fragment: a library's unit, as musl's prebuilt cache keeps it) printed, the
+  identities' names made equal as in nodes-text: the lowering's judge for units without a main."
+  ^String [units]
+  (str/replace (str/join "\n" (map #(pr-str (build/unit-fragment %)) units)) #"Object@[0-9a-f]+" "Object@"))
+
+(defn- tkey
+  "A type as data (an encoded checker type), unqualified at the top: what the rules compare."
+  [t]
+  (when (map? t) (dissoc t :q)))
+
+(def ^:private arith-kinds
+  #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128 :bitint :enum
+    :float16 :bf16 :float :float32 :double :float64 :float32x :ldouble :float64x :float128 :float128x
+    :dec32 :dec64 :dec128 :dec64x :complex})
+
+(defn- scalar? [t] (and (map? t) (or (arith-kinds (:k t)) (#{:ptr :nullptr} (:k t)))))
+
+(defn type-problems
+  "Judge 5 (SPEC.md §11.5): the typing rules of test/core/cstruct.edn over a unit's operations, after the explicit
+  conversions: [PROBLEMS CHECKS]. An operation's type is its :c.type (a literal's :c.lit-type); a rule holds where its types
+  are known."
+  [{:keys [forms]}]
+  (let [ty (HashMap.) problems (ArrayList.) checks (volatile! 0)
+        want! (fn [path what a b]
+                (vswap! checks inc)
+                (when (and a b (not= (tkey a) (tkey b)))
+                  (.add problems (str "type: " path ": " what ": " (k/pr-data (tkey a)) ", not " (k/pr-data (tkey b))))))]
+    (letfn [(walk [path op ret]
+              (let [o (k/op-opts op) a (:attrs o) nm (k/op-name op) operands (nth op 3) res (first (nth op 1))
+                    t (or (:c.type a) (:c.lit-type a))
+                    ot #(.get ty (nth operands %))
+                    ret (if (= 'unit.defn nm) (or (get-in (:c.sub a) [[2] :t :ret]) :unknown) ret)]
+                (when res (.put ty res t))
+                (case nm
+                  num.arith (when (and (arith-kinds (:k t)) (= 2 (count operands)))
+                              (if (shift-heads (:c.head a))
+                                (want! path "a shift's left operand, the operation's type" (ot 0) t)
+                                (if (:c.fold a)
+                                  nil
+                                  (do (want! path "an operand, the operation's type" (ot 0) t)
+                                      (want! path "an operand, the operation's type" (ot 1) t)))))
+                  num.cmp (when-let [ct (:c.op-type a)]
+                            (want! path "a comparison's operand, its usual conversions' type" (ot 0) ct)
+                            (want! path "a comparison's operand, its usual conversions' type" (ot 1) ct))
+                  flat.store (let [pt (ot 0)] (when (scalar? (tkey pt)) (want! path "a store's value, the place's type" (ot 1) pt)))
+                  flat.update (when (and (= 2 (count operands)) (not (shift-heads (get (:c.data a) 2))))
+                                (when-let [ct (:c.op-type a)]
+                                  ;; a pointer's += and -= offset it by an integer, scaled, not converted (flat.offset's rule)
+                                  (when (arith-kinds (:k ct)) (want! path "a compound assignment's value, its operation type" (ot 1) ct))))
+                  place.init (let [pt (ot 0)]
+                               (when (and (scalar? (tkey pt)) (scalar? (tkey (ot 1))))
+                                 (want! path "an initializer's value, the object's type" (ot 1) pt)))
+                  core.return (when (and (seq operands) (map? ret) (scalar? (tkey ret)))
+                                (want! path "a return's value, the function's return type" (ot 0) ret))
+                  core.call (let [ft (get-in (:c.sub a) [[0] :t])]
+                              (when (and (map? ft) (:proto ft))
+                                (doseq [[i p] (map-indexed vector (:params ft)) :when (and (< i (count operands)) (scalar? (tkey p)))]
+                                  (want! path "an argument, its parameter's type" (ot i) p))))
+                  num.conv (when (and (:implicit a) (seq operands))
+                             (vswap! checks inc)
+                             (when (= (tkey (ot 0)) (tkey t))
+                               (.add problems (str "type: " path ": an implicit conversion to its operand's own type"))))
+                  nil)
+                (doseq [[ri r] (map-indexed vector (:regions o))
+                        :let [b (second r)] :when b
+                        [oi x] (map-indexed vector (k/block-ops b)) :when (k/op? x)]
+                  (walk (str path "/" ri "." oi " " (k/op-name x)) x ret))))]
+      (doseq [[i x] (map-indexed vector forms) :when (k/op? x)] (walk (str i " " (k/op-name x)) x nil)))
+    [(vec problems) @checks]))
+
+(defn- normalize ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
+
+(defn linked-text
+  "The node program of checked units linked with musl (lib, arbace.c.runtime/library) as ci's check links it
+  (arbace.c.run/nodes), normalized as nodes-text; or {:status :refused :class :message}."
+  [lib units]
+  (let [r (with-bindings {#'run/*musl* lib} (run/nodes units))]
+    (if (= :ok (:status r)) (normalize (:text r)) r)))
+
+(defn flat-text
+  "CR2's raising of a node program's text (arbace.kernel.c/raise, SPEC.md §10): the flat unit's canonical text."
+  ^String [^String nodes ^String pname]
+  (let [raise-flat (requiring-resolve 'arbace.kernel.c/raise)
+        read-program (requiring-resolve 'arbace.kernel.c/read-program)]
+    (k/print-unit (raise-flat (read-program nodes) (str pname ".nodes") {:crop :c :nodes pname}))))
+
+(defn- linked-judge
+  "Judge 4's second half (SPEC.md §11.4, slice 3): the lowered units linked with musl as ci runs them, the node program the
+  original's (so CR2's raising of it is the original's flat unit), and CR2's judge on it (raised, printed, read back,
+  lowered to the same text) passing."
+  [tus ^String pname lowered lib text]
+  (let [w (linked-text lib (mapv :unit tus))]
+    (if (map? w)
+      [:refused (str (name (:class w)) ": " (:message w)) text]
+      (let [g (linked-text lib (mapv #(dissoc % :read) lowered))]
+        (cond
+          (map? g) [:fail (str "lower: linked with musl, refused: " (:message g)) text]
+          (not= w g) [:fail (str "lower: linked with musl, the node program differs at line "
+                                 (count (take-while true? (map = (str/split-lines w) (str/split-lines g))))) text]
+          :else
+          ;; the two texts are one: CR2's raising of the lowered program is the original's flat unit. CR2's judge raises it,
+          ;; prints it, reads it back and lowers it to the same text
+          (let [[v why] ((requiring-resolve 'arbace.kernel.c/judge) g (str pname ".nodes") {:crop :c :nodes pname})]
+            (if (= v :pass)
+              [:pass "" text {:nodes g}]
+              [:fail (str "flat: CR2's judge on the lowered program: " why) text])))))))
+
+(defn- op-with [op operands regions]
+  (let [o (k/op-opts op)]
+    (mk-op (nth op 1) (nth op 2) (vec operands) :regions regions :attrs (:attrs o) :type (:type o) :id (:id o))))
+
+(defn- block-with [b ops] (apply list 'block (nth b 1) (nth b 2) (concat (mapcat identity (k/block-pairs b)) ops)))
+
+(defn- edit-first
+  "forms with f applied to the first block (in the text's order) holding an operation that satisfies pred: (f OPS I), I its
+  index, gives the block's new operations."
+  [forms pred f]
+  (let [done (volatile! false)]
+    (letfn [(in-op [op] (let [rs (:regions (k/op-opts op))]
+                          (if (and (seq rs) (not @done)) (op-with op (nth op 3) (mapv in-region rs)) op)))
+            (in-region [r] (if-let [b (second r)] (list 'region (in-block b)) r))
+            (in-block [b] (if @done
+                            b
+                            (let [ops (vec (k/block-ops b))]
+                              (if-let [i (first (keep-indexed (fn [i o] (when (and (k/op? o) (pred o)) i)) ops))]
+                                (do (vreset! done true) (block-with b (f ops i)))
+                                (block-with b (mapv in-op ops))))))]
+      (mapv #(if (k/op? %) (in-op %) %) forms))))
+
+(def controls
+  "The negative controls (SPEC.md §11.5): [KIND WHAT EXPECT], each a mutation of the raised unit that the judge must fail with a
+  reason holding EXPECT."
+  [[:scope-moved-out "a scope's block moved out (an scf.scope replaced by its region's operations)" "print back"]
+   [:loop-swapped "a loop's body swapped with its condition (an scf.for's regions 1 and 3)" "print back"]
+   [:goto-renamed "a goto's target renamed" "print back"]
+   [:line-changed "a form's line changed in its metadata" "print back"]
+   [:layout-changed "a tag's layout changed (its record's :size, 8 more)" "lower"]
+   [:conv-dropped "an implicit conversion dropped (its consumer given its operand)" "type:"]
+   [:ids-swapped "two operations' ids swapped" "ids"]])
+
+(defn- first-match-replace [^String s re f]
+  (let [m (re-matcher re s)]
+    (if (.find m)
+      (str (subs s 0 (.start m)) (f m) (subs s (.end m)))
+      (refuse "control: nothing to mutate for " re))))
+
+(defn mutate
+  "A control's mutation of the unit's text (nil kind: the text)."
+  [kind ^String text]
+  (let [fu #(let [u (k/read-unit text)] (k/print-unit (assoc u :forms (% (:forms u)))))]
+    (case kind
+      nil text
+      :scope-moved-out (fu (fn [forms] (edit-first forms #(= 'scf.scope (k/op-name %))
+                                                   (fn [ops i] (let [b (second (first (:regions (k/op-opts (ops i)))))]
+                                                                 (vec (concat (subvec ops 0 i) (k/block-ops b) (subvec ops (inc i)))))))))
+      :loop-swapped (fu (fn [forms] (edit-first forms #(= 'scf.for (k/op-name %))
+                                                (fn [ops i] (let [op (ops i) [r0 r1 r2 r3] (:regions (k/op-opts op))]
+                                                              (assoc ops i (op-with op (nth op 3) [r0 r3 r2 r1])))))))
+      :conv-dropped (fu (fn [forms] (edit-first forms #(and (= 'num.conv (k/op-name %)) (:implicit (:attrs (k/op-opts %))) (seq (nth % 3)))
+                                                (fn [ops i] (let [op (ops i) from (first (nth op 1)) to (first (nth op 3))]
+                                                              (vec (concat (subvec ops 0 i)
+                                                                           (for [o (subvec ops (inc i))]
+                                                                             (if (k/op? o) (op-with o (mapv #(if (= % from) to %) (nth o 3)) (:regions (k/op-opts o))) o)))))))))
+      :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
+      :line-changed (first-match-replace text #":line (\d+)" #(str ":line " (+ 1000 (Long/parseLong (.group ^java.util.regex.Matcher % 1)))))
+      :layout-changed (first-match-replace text #"(type\.layout [^\n]*?:size )(\d+)"
+                                           #(str (.group ^java.util.regex.Matcher % 1) (+ 8 (Long/parseLong (.group ^java.util.regex.Matcher % 2)))))
+      :ids-swapped (let [m (re-matcher #"place\.ref [^\n]*?:id (\d+)" text)
+                         _ (when-not (.find m) (refuse "control: no place.ref"))
+                         a (.group m 1) sa (.start m 1) ea (.end m 1)
+                         _ (when-not (.find m) (refuse "control: one place.ref"))
+                         b (.group m 1) sb (.start m 1) eb (.end m 1)]
+                     (str (subs text 0 sa) b (subs text ea sb) a (subs text eb))))))
+
+(defn- judge-built
+  [tus ^String pname ^HashMap census text-of ^String want]
+  (let [u (raise tus pname census)
+        _ (when census (doseq [[_ o] (k/all-ops (:forms u))] (let [kk (str (k/op-name o))] (.put census kk (inc (long (or (.get census kk) 0)))))))
+        text (mutate (:control (meta tus)) (k/print-unit u))
+        back (k/read-unit text)
+        [tps checks] (if (seq (:problems back)) [[] 0] (type-problems back))]
+    (when census (.put census :type-checks checks))
+    (cond
+      (seq (:problems back)) [:fail (str "unit: read back: " (first (:problems back))) text]
+      (not= text (k/print-unit back)) [:fail "unit: printed again, other bytes" text]
+      (seq tps) [:fail (str (first tps) (when (next tps) (str " (and " (dec (count tps)) " more)"))) text]
+      :else
+      (let [lowered (try (lower back)
+                         (catch arbace.lang.ExceptionInfo e
+                           (if (:core/cstruct (ex-data e)) {:refused (.getMessage e)} (throw e))))]
+       (if (map? lowered)
+        [:fail (str "print back: the unit does not rebuild: " (:refused lowered)) text]
+        (let [print-unit cprint/print-unit]
+        (or (first (for [[t l] (map vector tus lowered)
+                         :let [rd (:read t) lrd (:read l)]
+                         [what a b] (into [["forms" (:forms rd) (:forms lrd)]]
+                                          (for [[kk uu] (:units rd)] [(str "unit " kk) (:forms uu) (:forms (get (:units lrd) kk))]))
+                         :when (not (same? a b))]
+                     [:fail (str "print back: " (:path t) " " what " differ at " (pr-str (first-diff (vec a) (vec b) []))) text]))
+            (first (for [[t l] (map vector tus lowered)
+                         :when (not= (print-unit (:forms (:read t))) (print-unit (:forms (:read l))))]
+                     [:fail (str "print back: " (:path t) ": the C text differs") text]))
+            (let [got (text-of (mapv #(dissoc % :read) lowered))]
+              (cond
+                (not= want got)
+                [:fail (str "lower: the " (if (:library (meta tus)) "fragments" "node program") " differ at line "
+                            (count (take-while true? (map = (str/split-lines want) (str/split-lines got))))) text]
+                :else
+                (let [[again n] (k/assign-ids (k/strip-ids (:forms back)) 1)
+                      sp (k/succession-problems u back)]
+                  (cond
+                    (not (and (= again (:forms back)) (= n (:next-id (:header back)))))
+                    [:fail "ids: not in the kernel's creation order (k/assign-ids over the stripped forms gives others)" text]
+                    (seq sp) [:fail (str "ids: the unit read back is no later version of the raised one: " (first sp)) text]
+                    (:musl (meta tus)) (linked-judge tus pname lowered (:musl (meta tus)) text)
+                    :else [:pass "" text {:nodes got}])))))))))))
+
+(defn judge
+  "A program judged (SPEC.md §11.5): [verdict reason unit-text extra]. tus its read-tu results, its metadata :library (musl's
+  units: fragments compared) or :musl (the library: the program linked with it as ci runs it, and CR2's raising compared);
+  census, a HashMap, takes the raising's counts (:rewritten, ...) and the operations' by name. :refused when the builder
+  refuses the original program (as bin/core-kernel c counts it: no node program to compare). extra: {:nodes TEXT} the
+  lowered node program, {:flat TEXT} its flat unit when linked."
+  [tus ^String pname & [^HashMap census]]
+  (let [text-of (if (:library (meta tus)) fragments-text nodes-text)
+        want (try (text-of (mapv :unit tus))
+                  (catch arbace.lang.ExceptionInfo e
+                    (if-let [c (:ci/refused (ex-data e))] {:refused (str (name c) ": " (.getMessage e))} (throw e))))]
+    (if (map? want)
+      [:refused (:refused want) ""]
+      (judge-built tus pname census text-of want))))
+
+(defn defs
+  "test/core/cstruct.edn read."
+  [^String root]
+  (first (k/read-forms (slurp (str root "/test/core/cstruct.edn")))))
+
+(defn defs-problems
+  "The table against a census {NAME COUNT}: an emitted operation it does not define; candidates.edn's names."
+  [^String root census]
+  (let [d (defs root)
+        names (set (map (comp str :name) (:ops d)))
+        cands (set (keys (:ops (first (k/read-forms (slurp (str root "/test/core/candidates.edn")))))))]
+    (vec (concat
+           (for [nm (sort (map #(if (keyword? %) (name %) (str %)) (keys census))) :when (and (re-find #"\." nm) (not (names nm)))]
+             (str nm ": emitted, not in test/core/cstruct.edn"))
+           (for [o (:ops d) c (:candidates o) :when (not (cands c))] (str (:name o) ": candidate " c " is not in candidates.edn"))))))
+
+(defn- add-census! [^HashMap tot cen]
+  (doseq [[kk c] cen :let [kk (if (keyword? kk) (name kk) (str kk))]] (.put tot kk (+ (long (or (.get tot kk) 0)) (long c)))))
+
+(defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn run-jobs
+  "Each job [ID READ-FN LIBRARY?] read and judged on `threads` workers: [[ID RESULT REASON CENSUS MS] ...] in the jobs' order;
+  RESULT :pass, :fail, or the read's status (read-error, read-refused, check-error) or :throw."
+  [jobs threads]
+  (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector jobs)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        workers (doall (for [_ (range threads)]
+                         (future
+                           (loop []
+                             (when-let [[idx [id read-fn lib?]] (.poll q)]
+                               (let [t0 (System/currentTimeMillis)
+                                     cen (HashMap.)
+                                     [v why] (try
+                                               (let [t (read-fn)]
+                                                 (if (= :ok (:status t))
+                                                   (let [[v why] (judge (with-meta [t] (if (map? lib?) lib? {:library lib?})) id cen)] [v why])
+                                                   [(:status t) (str (:message t))]))
+                                               (catch arbace.lang.ExceptionInfo e
+                                                 (if (:ci/refused (ex-data e))
+                                                   [:refused (str (name (:ci/refused (ex-data e))) ": " (.getMessage e))]
+                                                   [:throw (str "ExceptionInfo: " (.getMessage e))]))
+                                               (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e))]))]
+                                 (.put out idx [id v why (into {} cen) (- (System/currentTimeMillis) t0)]))
+                               (recur))))))]
+    (doseq [w workers] @w)
+    (mapv #(.get out %) (range (count jobs)))))
+
+(defn summary
+  "The rows' results by kind, and the passing ones' census: the operations by name (core.form apart: what is still raised as
+  data, by why), the implicit ones (loads, decays, conversions) inside their names' counts."
+  [rows]
+  (let [tot (HashMap.)]
+    (doseq [r rows :when (= :pass (second r))] (add-census! tot (nth r 3)))
+    {:programs (count rows)
+     :results (into (sorted-map) (frequencies (map second rows)))
+     :operations (reduce + 0 (for [[kk v] tot :when (re-find #"\." kk)] v))
+     :data (into (sorted-map) (for [[kk v] tot :when (not (re-find #"\." kk))] [(keyword kk) v]))
+     :ops (into (sorted-map) (for [[kk v] tot :when (re-find #"\." kk)] [(symbol kk) v]))}))
+
+(defn- report! [^String what rows secs ^String tsv]
+  (spit tsv (apply str (for [[id r why cen ms] rows]
+                         (str id "\t" (name r) "\t" (tsv-esc why) "\t" (reduce + 0 (for [[kk v] cen :when (re-find #"\." (str kk))] v)) "\t" ms "\n"))))
+  (doseq [[id r why] rows :when (not= :pass r)] (println (str "   " (str/upper-case (name r)) " " id ": " why)))
+  (let [m (summary rows)]
+    (println (str "core.kernel " what ": " (:programs m) " units, " (str/join ", " (for [[r n] (:results m)] (str n " " (name r))))
+                  "; " (:operations m) " operations; core.form and data " (k/pr-data (:data m)) "; " secs " s"))
+    (println (str "   ops " (k/pr-data (:ops m))))
+    m))
+
+(defn check-sample
+  "The sample (test/core/kernel/c-sample.c) judged; the table against its census. [[NAME OK DETAIL] ...]."
+  [^String root]
+  (let [h (host/load-host (str root "/test/c/host"))
+        t (read-tu h [] root "test/core/kernel/c-sample.c")
+        cen (HashMap.)
+        [v why text extra] (judge [t] "c-sample" cen)
+        dir (str root "/test/core/kernel/")
+        nodes-ok (= (:nodes extra) (slurp (str dir "c-sample.nodes")))
+        flat-ok (and nodes-ok (= (flat-text (:nodes extra) "c-sample") (slurp (str dir "c-sample.core"))))
+        dp (defs-problems root cen)
+        emitted (set (map str (keys cen)))
+        unseen (vec (for [o (:ops (defs root)) :when (not (emitted (str (:name o))))] (str (:name o))))]
+    (concat
+    [["c-sample.c" (= v :pass) (if (= v :pass)
+                                 (str "raised, printed, read back, printed back to the read's forms (= with metadata) and C text, "
+                                      "lowered to the node program byte for byte; " (get cen 'core.form 0) " core.form")
+                                 why)]
+     ["c-sample.nodes" nodes-ok (if nodes-ok "the lowered unit's node program is the committed one (CI_NO_MUSL=1 bin/ci nodes), byte for byte"
+                                  "the lowered unit's node program is not the committed c-sample.nodes")]
+     ["c-sample.core" flat-ok (if flat-ok "CR2's raising of the lowered node program is the committed flat unit, byte for byte"
+                                 "CR2's raising of the lowered node program is not the committed c-sample.core")]
+     ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
+                                              (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
+     ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]]
+    (for [[kind what expect] controls]
+      (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
+                           (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
+        [(str "control " (name kind)) (and (= cv :fail) (str/includes? cwhy expect))
+         (str what ": " (name cv) ": " (subs (str cwhy) 0 (min 160 (count (str cwhy)))))])))))
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rows (check-sample (second args))]
+               (doseq [[nm ok detail] rows] (println (str (if ok "   ok   " "   FAIL ") nm ": " detail)))
+               (System/exit (if (every? second rows) 0 1)))
+    ;; c ROOT WORK LIST THREADS: the list's programs (bin/core-kernel run_c's list.tsv: ID BASE STD ARGS FILE)
+    "c" (let [[_ root work list threads] args
+              h (host/load-host (str root "/test/c/host"))
+              lib (when-not (System/getenv "CI_NO_MUSL") ((requiring-resolve 'arbace.c.runtime/library) h root))
+              lines (vec (remove str/blank? (str/split-lines (slurp list))))
+              jobs (vec (for [l lines :let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                            opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]]
+                          [id #(read-tu h opts base rdn) {:musl lib}]))
+              t0 (System/currentTimeMillis)
+              rows (run-jobs jobs (Long/parseLong threads))
+              m (report! "cstruct" rows (quot (- (System/currentTimeMillis) t0) 1000) (str work "/cstruct.tsv"))
+              dp (defs-problems root (:ops m))]
+          (doseq [p dp] (println (str "   DEFS " p)))
+          (System/exit (if (and (empty? dp) (every? #(not= :fail (second %)) rows) (every? #(not= :throw (second %)) rows)) 0 1)))
+    ;; musl ROOT WORK THREADS [STEP]: musl's sources (arbace.c.musl/sources, CI_MUSL's tree), each a unit of one translation
+    ;; unit judged by its fragment; STEP: every STEP-th source
+    "musl" (let [[_ root work threads step] args
+                 h (host/load-host (str root "/test/c/host"))
+                 srcs (take-nth (Long/parseLong (or step "1")) ((requiring-resolve 'arbace.c.musl/sources) root))
+                 jobs (vec (for [src srcs] [src #(read-musl h root src) true]))
+                 t0 (System/currentTimeMillis)
+                 rows (run-jobs jobs (Long/parseLong threads))
+                 m (report! "cstruct-musl" rows (quot (- (System/currentTimeMillis) t0) 1000) (str work "/cstruct-musl.tsv"))
+                 dp (defs-problems root (:ops m))]
+             (doseq [p dp] (println (str "   DEFS " p)))
+             (System/exit (if (and (empty? dp) (every? #(= :pass (second %)) rows)) 0 1)))
+    "raise" (let [h (host/load-host "test/c/host")
+                  tus (mapv #(read-tu h [] "." %) (rest args))
+                  bad (first (remove #(= :ok (:status %)) tus))]
+              (if bad
+                (do (binding [*out* *err*] (println (name (:status bad)) (:message bad))) (System/exit 1))
+                (print (k/print-unit (raise tus (str/replace (str (last (str/split (last (rest args)) #"/"))) #"\.c$" ""))))))
+    (do (println "cstruct: sample ROOT | c ROOT WORK LIST THREADS | musl ROOT WORK THREADS [STEP] | raise FILE...") (System/exit 2))))
