@@ -331,13 +331,19 @@
 
 (defn- tmp! [] (let [n (:n (swap! *f* update :n inc))] (fresh-name (str "t" n))))
 
+(defn- decl-g!
+  "Records the Go type of a variable a ::decl declares untagged (a temporary's, an aggregate's), for hoist-decls; sym."
+  [sym g]
+  (swap! *f* update :decl-g assoc sym (if (= :bool g) 'bool g))
+  sym)
+
 (defn- bind
   "v's value in a temporary (its statements, then tN := e, an untyped constant given v's type): a value whose expression is
   the temporary."
   [v]
   (if (or (go-const? v) (and (symbol? (:e v)) (::tmp (meta (:e v)))))
     v
-    (let [t (with-meta (tmp!) {::tmp true})]
+    (let [t (decl-g! (with-meta (tmp!) {::tmp true}) (:g v))]
       {:e t :g (:g v) :s (conj (vec (:s v)) (list ::decl t (if (= :bool (:g v)) (:e v) (if (or (go-const? v) (number? (:e v))) (list 'conv (:g v) (:e v)) (:e v)))))
        :writes (:writes v) :memw? (:memw? v) :reads #{t}})))
 
@@ -411,10 +417,49 @@
 (declare agg-info)
 
 (defn- nbit-field?
-  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit type (its arithmetic wraps
-  at its width, build.ae's promoted; the unit types it as its declared type)."
+  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit or 128-bit type (its
+  arithmetic wraps at its width, build.ae's promoted; the unit types it as its declared type)."
   [m]
   (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (chk/unq (:t m))))))
+
+(defn- wide-nbit-field? "An N-bit bit-field of a 128-bit type: no Go value." [m]
+  (and (nbit-field? m) (#{:int128 :uint128} (:k (chk/unq (:t m))))))
+
+(def ^:private ring-heads '#{+ - * bit-and bit-or bit-xor})
+
+(defn- nbit-uses!
+  "CR4b: a bit-field of gcc's N-bit type (nbit-field?) is read and written as its declared 64-bit type, sound wherever its
+  N-bit arithmetic cannot show: its value converted, stored, passed, returned or tested; an operand of + - * & | ^ or a
+  comparison beside an operand of 64 bits of its own (the operation is then 64-bit in gcc too); a shift's count; the value
+  of a compound assignment of + - * & | ^ << >> (the result converted to the target's type); a compound assignment to it
+  of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Any other use is machine: an N-bit
+  value is an operand of arithmetic at its own width (bitfld-3)."
+  [walk]
+  (let [prod (into {} (for [[o] walk r (op-res o)] [r o]))
+        nbit-place? (fn [o] (and o (= 'place.member (op-nm o)) (nbit-field? (:member (:c.res (attrs o))))))
+        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (op-args o))))))
+        own-64? (fn [o] (and o (not (nbit-load? o)) (not (and (= 'num.conv (op-nm o)) (:implicit (attrs o))))
+                             (#{:long :ulong :llong :ullong} (:k (chk/unq (or (:c.type (attrs o)) (:c.lit-type (attrs o))))))))
+        upd-op (fn [o] (case (:c.head (attrs o)) (inc! dec!) '+ (get (:c.data (attrs o)) 2)))
+        us (#'census/uses walk)
+        bad! #(machine! "a bit-field of gcc's N-bit type " %)]
+    (doseq [[o] walk]
+      (when (and (= 'flat.update (op-nm o)) (nbit-place? (get prod (first (op-args o)))))
+        (when-not (contains? (conj ring-heads '<<) (upd-op o)) (bad! "updated by an operation that does not wrap alike")))
+      (when (nbit-load? o)
+        (doseq [[u i] (.get ^java.util.HashMap us (first (op-res o)))]
+          (case (op-nm u)
+            num.conv nil
+            (num.arith num.cmp)
+            (let [h (:c.head (attrs u))]
+              (cond
+                ('#{<< >>} h) (when-not (= 1 i) (bad! "shifted"))
+                (and (or (= 'num.cmp (op-nm u)) (ring-heads h)) (own-64? (get prod (nth (op-args u) (- 1 (long i))))))  nil
+                :else (bad! "an operand at its own width")))
+            flat.update (when-not (contains? (into ring-heads '[<< >>]) (upd-op u)) (bad! "an operand at its own width"))
+            scf.yield (bad! "a branch's value")
+            (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
+              (bad! "an operand at its own width"))))))))
 
 (defn- member-g
   "A member type's Go value type: a scalar's, a fixed array of them, a Go struct; nil when it has none."
@@ -441,7 +486,7 @@
                   fs (when (and nm (= :struct (:kind r)) (:complete r) (not (:var-size r)) (integer? (:size r)))
                        (vec (for [m ms :when (not (and (nil? (:name m)) (:bits m)))] ; an unnamed bit-field is padding
                               (let [g (when (:name m) (member-g (:t m)))]
-                                (when (and g (integer? (:off m)) (or (not (:bits m)) (and (int-g? g) (not (nbit-field? m)))))
+                                (when (and g (integer? (:off m)) (or (not (:bits m)) (and (int-g? g) (not (wide-nbit-field? m)))))
                                   {:f (symbol (go-name (:name m))) :g g :m m})))))
                   wg (get '{1 uint8 2 uint16 4 uint32 8 uint64} (:size r))
                   ufs (when (and nm wg (= :union (:kind r)) (:complete r))
@@ -645,7 +690,7 @@
   [p m ct]
   (let [mm (:member m) bits (when (:bits mm) mm)]
     (when-not (integer? (:off mm)) (machine! "a member after one of variable size"))
-    (when (nbit-field? mm) (machine! "a bit-field of gcc's N-bit type"))
+    (when (wide-nbit-field? mm) (machine! "a bit-field of gcc's N-bit 128-bit type"))
     (cond
       (= :mem (:place p))
       {:place :mem :addr (addr+ (:addr p) (:off mm)) :ct ct :g (place-g ct) :bits bits}
@@ -904,6 +949,7 @@
               return true
               goto true
               panic true
+              label (and (= 3 (count x)) (terminating? [(nth x 2)]))
               do (terminating? (rest x))
               let (terminating? (drop 2 x))
               if (and (= 4 (count x)) (every? #(terminating? (if (and (seq? %) (= 'do (first %))) (rest %) [%])) (drop 2 x)))
@@ -1077,7 +1123,7 @@
         neg (list 'or (c "lt" e zero) (list 'and (c "eq" e zero) (c "lt" (list 'ci/WDiv wt (k 1) e) zero)))
         b (fn [ex] (merge x {:e ex :g :bool}))]
     (if fabs?
-      (let [r (with-meta (tmp!) {::tmp true})]
+      (let [r (decl-g! (with-meta (tmp!) {::tmp true}) 'crt/Wide)]
         (merge x {:e r :g 'crt/Wide :reads #{r}
                   :s (conj (vec (:s x)) (list ::decl r e) (list 'when (c "lt" r zero) (list 'set! r (list '.Neg wt r))))}))
       (case (str/replace nm #"l$" "")
@@ -1169,7 +1215,21 @@
                  (and (fault? "conv-narrow") (int-g? (:g (first vs))) (int-g? (gtype ct)) (not (go-const? (first vs)))
                       (< (long (widths (gtype ct))) (long (widths (:g (first vs)))))) (first vs)
                  :else (assoc (conv (first vs) (gtype ct)) :ct ct))
-      core.query (if (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct)) (machine! "a query of no constant"))
+      core.query (cond
+                   (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct))
+                   ;; sizeof of a VLA held as a Go slice: its length (fixed at its declaration, as ci's) times its element's size
+                   (= 'sizeof (:c.head a))
+                   (let [ops (region-ops (first (regions op)))
+                         r (first ops)
+                         p (when (and r (= 'place.ref (op-nm r)) (seq (op-args r))
+                                      (every? #(#{'flat.decay 'scf.yield} (op-nm %)) (rest ops)))
+                             (get (:vars @*f*) (first (op-args r))))
+                         u (when p (chk/unq (:ct p)))]
+                     (if (and (= :garr (:place p)) (:vla u) (not (:vla (chk/unq (:of u)))))
+                       (let [es (csize (:of u)) n (list 'conv (gtype ct) (list 'len (:name p)))]
+                         {:e (if (= 1 es) n (list '* n es)) :g (gtype ct) :s [] :reads #{(:name p)}})
+                       (machine! "a query of no constant")))
+                   :else (machine! "a query of no constant"))
       flat.offset (let [[x y] vs
                         [pv iv h] (if (= :ptr (:k (ctype (:ct x)))) [x y (:c.head a)] [y x '+])
                         sc (csize (:to (ctype ct)))]
@@ -1408,6 +1468,24 @@
                          (butlast rs))
             [lv ls] (value-region (last rs))]
         (assoc lv :s (vec (concat effs ls (:s lv)))))
+      ;; GNU's statement expression: its block's statements, then its last expression statement's value (a void one: the
+      ;; statements alone). A jump out of it (or a label in it) stays machine: Go would leave the enclosing expression half done.
+      scf.stmt-expr
+      (let [ws (#'census/walk op)
+            _ (when (#'census/jump-out-of-stmt-expr? ws) (machine! "a jump out of a statement expression"))
+            _ (when (some (fn [[o]] (#{'cf.label 'cf.br} (op-nm o))) ws) (machine! "a goto or a label in a statement expression"))
+            ops (region-ops (first (regions op)))
+            ops (if (and (= 1 (count ops)) (= 'scf.scope (op-nm (first ops)))) (region-ops (first (regions (first ops)))) ops)
+            env0 (:cenv @*f*)
+            lst (last ops)
+            r (when (and lst (not (= :void (:k (chk/unq ct))))) (first (op-res lst)))
+            vals (HashMap.)
+            st (block-stmts ops vals (cond-> (uses-of ops) r (update r (fnil inc 0))))
+            _ (swap! *f* assoc :cenv env0)]
+        (if (= :void (:k (chk/unq ct)))
+          {:e nil :g nil :void true :s st :mem? true :memw? true :call? false}
+          (let [v (or (and r (.get vals r)) (machine! "a statement expression of no value"))]
+            (assoc v :s (vec (concat st (:s v)))))))
       (machine! "an operation " nm))))
 
 (defn- uses-of
@@ -1459,7 +1537,11 @@
                         (when (> m 64) (machine! "an array of " m " elided wide values as a Go value"))
                         (repeat m (zero-of eg))))]
             [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (concat (map second parts) pad))]))
-      :union (machine! "a union initialized")
+      :union (let [info (agg-info u)]
+               ;; a word union from a union value of its type (a copy of its word); a list stays machine
+               (if (and info (not xs) (= (:g v) (:name info)))
+                 (let [[s [e]] (seqv [v])] [s e])
+                 (machine! "a union initialized from a list or of no Go value")))
       :struct
       (let [info (or (agg-info u) (machine! "a struct of no Go value"))]
         (if xs
@@ -1535,19 +1617,32 @@
     (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize (:ct p)))] (stores (:ct p) a init))))
 
 (defn- vla-size
-  "A VLA's length as Go's int: its declarator's size (the checker's :tag (array SIZE ELEM)) a constant or the name of an
-  object in scope (the unit holds no operation for it); [stmts expr]."
+  "A VLA's length as Go's int: its declarator's size (the checker's :tag (array SIZE ELEM)), a constant, the name of an
+  object in scope, or + - * / % over them (the unit holds no operation for it); [stmts int-expr int64-expr]. The names are
+  of signed types, so int64's arithmetic is C's wherever C's is defined (a signed overflow and a zero divisor are
+  undefined); an unsigned name (its arithmetic wraps) or any other form stays machine."
   [e]
   (let [tag (try (cs/undatum (:tag (:m e))) (catch Exception _ nil))
-        n (when (and (seq? tag) (= 'array (first tag))) (second tag))]
-    (cond
-      (integer? n) [[] n n]
-      (symbol? n) (let [p (or (get (:cenv @*f*) (name n)) (machine! "a VLA's size of no object in scope"))
-                        v (place-read p)
-                        v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
-                    (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
-                    [(:s v) (list 'conv 'int (:e v)) (if (= 'int64 (:g v)) (:e v) (list 'conv 'int64 (:e v)))])
-      :else (machine! "a VLA's size of no name or constant"))))
+        n (when (and (seq? tag) (= 'array (first tag))) (second tag))
+        ss (volatile! [])
+        ev (fn ev [x]
+             (cond
+               (integer? x) x
+               (symbol? x) (let [p (or (get (:cenv @*f*) (name x)) (machine! "a VLA's size of no object in scope"))
+                                 v (place-read p)
+                                 v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
+                             (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
+                             (when (unsigned-g? (:g v)) (machine! "a VLA's size of an unsigned name (its arithmetic wraps)"))
+                             (vswap! ss into (:s v))
+                             (if (= 'int64 (:g v)) (:e v) (list 'conv 'int64 (:e v))))
+               (and (seq? x) (= 3 (count x)) ('#{+ - * / %} (first x)))
+               (let [[h a b] x a (ev a) b (ev b)]
+                 (if (and (integer? a) (integer? b) (not (and ('#{/ %} h) (zero? (long b)))))
+                   (case h + (+ a b) - (- a b) * (* a b) / (quot a b) % (rem a b))
+                   (list h a b)))
+               :else (machine! "a VLA's size of no name, constant or arithmetic over them")))
+        r (ev n)]
+    (if (integer? r) [@ss r r] [@ss (list 'conv 'int r) r])))
 
 (defn- declare-local
   "A place.local's declaration: (::decl ...) statements; the variable registered. A block-scope static is a package variable;
@@ -1599,19 +1694,22 @@
             [vs ve vn] (when vla? (vla-size (:c.res a)))
             _ (swap! *f* update :vars assoc pv p)
             _ (swap! *f* assoc-in [:cenv nm] p)
-            ;; a VLA of the function's outermost block in a function with no label lowers the C stack as ci's VlaAlloc
-            ;; does, when the function takes t (plain-fn's ::vla-down): the frames below it are then at ci's addresses
-            top? (and vla? (<= (long (:bdepth @*f*)) (long (:top-depth @*f*))) (not (:labels @*f*)))
+            ;; a VLA of the function's outermost block with no goto's label before it (no jump passes its declaration
+            ;; again) lowers the C stack as ci's VlaAlloc does, when the function takes t (plain-fn's ::vla-down): the
+            ;; frames below it are then at ci's addresses
+            top? (and vla? (<= (long (:bdepth @*f*)) (long (:top-depth @*f*))) (not (:label-seen @*f*)))
             _ (when vla? (swap! *f* update :vla (fnil conj []) top?))
             read? (or (contains? (:will-read @*f*) pv) (and agg? (contains? (:touched @*f*) pv)))
             [is ie] (when init (when vla? (machine! "a VLA initialized")) (init-expr init ct))
             decl (cond
                    vla? (do (when (wide-in? (second g)) (machine! "a VLA of wide values (Go's make zeroes them nil)"))
-                            (list ::decl sym (list 'make g ve)))
-                   (nil? init) (list ::decl (with-meta sym {:tag g}) (zero-of g))
+                            (list ::decl (decl-g! sym g) (list 'make g ve)))
+                   ;; no initializer: a goto's hoisted variable keeps its value when the declaration is passed again, as ci's
+                   ;; slot does (hoist-decls)
+                   (nil? init) (list ::decl (with-meta sym {:tag g ::noinit true}) (zero-of g))
                    (zero-init? init) (list ::decl (with-meta sym {:tag g}) (zero-of g))
                    (and (not agg?) (go-const? init)) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
-                   :else (list ::decl sym ie))]
+                   :else (list ::decl (decl-g! sym g) ie))]
         (cond-> (conj (into (vec vs) is) decl)
           top? (conj (list ::vla-down (let [es (csize (:of u))] (if (= 1 es) vn (list '* vn es)))))
           (not read?) (conj (list 'set! '_ sym)))))))
@@ -1638,7 +1736,8 @@
         clauses (vec (for [[lab body] groups]
                        (let [st (block-stmts body (HashMap.) (uses-of body))
                              st (if (and (seq? (last st)) (= '(break) (last st))) (vec (butlast st)) st)]
-                         [lab st])))
+                         ;; a clause's own temporaries (a statement expression's) nested in it
+                         [lab (nest st)])))
         n (count clauses)]
     (conj (vec s)
           (apply list 'switch e
@@ -1650,12 +1749,19 @@
                          st (if (and falls (not ended-break)) (conj st '(fallthrough)) st)]
                      (if (= 'scf.default (op-nm lab))
                        (with-meta (apply list 'default st) (when (has-break? st #{'break}) {::breaks true}))
-                       (let [rs (regions lab)]
-                         (when-not (= 1 (count rs)) (machine! "a case range"))
-                         (let [[cv] (value-region (first rs))
-                               cv (conv cv g)]
-                           (when-not (contains? cv :c) (machine! "a case of no constant"))
-                           (with-meta (apply list 'case [(:e cv)] st) (when (has-break? st #{'break}) {::breaks true})))))))))))
+                       (let [rs (regions lab)
+                             const (fn [r] (let [[cv] (value-region r) cv (conv cv g)]
+                                             (when-not (contains? cv :c) (machine! "a case of no constant"))
+                                             cv))
+                             es (case (count rs)
+                                  1 [(:e (const (first rs)))]
+                                  ;; GNU's case range lo ... hi: each value of it, when there are few (Go's case list)
+                                  2 (let [lo (:c (const (first rs))) hi (:c (const (second rs)))]
+                                      (when-not (and (integer? lo) (integer? hi) (<= 0 (- hi lo) 63))
+                                        (machine! "a case range of more than 64 values"))
+                                      (vec (for [k (range lo (inc hi))] (:e (lit-val k g)))))
+                                  (machine! "a case of " (count rs) " parts"))]
+                         (with-meta (apply list 'case es st) (when (has-break? st #{'break}) {::breaks true}))))))))))
 
 (defn- loop-stmts [op]
   (let [a (attrs op) h (:c.head a) [ri rc rs rb] (regions op)
@@ -1699,6 +1805,13 @@
           [(apply list 'do (nest (conj (vec init) loop-form)))]
           [loop-form])))))
 
+(defn- label-of "A cf.label's or cf.br's C label name." [op]
+  (let [f (cs/undatum (:c.form (attrs op)))]
+    (or (when (and (seq? f) (or (keyword? (second f)) (symbol? (second f)))) (name (second f))) (machine! "a label of no name"))))
+
+(defn- label-kw "A C label as Go's (labels are a namespace of their own; a Go keyword gets go-name's suffix)." [l]
+  (keyword (str (go-name l))))
+
 (defn- stmt-of
   "The statements of an operation with no result (or one whose value no operation uses)."
   [op vs ^HashMap vals]
@@ -1712,7 +1825,10 @@
                     ['(return)])
       scf.scope (let [ops (region-ops (first (regions op)))
                       st (block-stmts ops (HashMap.) (uses-of ops))]
-                  (if (some #(and (seq? %) (= ::decl (first %))) st) [(apply list 'do (nest st))] st))
+                  ;; a let scope continues its C block (a declaration after statements): hoist-decls splices it back
+                  (if (some #(and (seq? %) (= ::decl (first %))) st)
+                    [(with-meta (apply list 'do (nest st)) {::c-let (= 'let (:c.head a))})]
+                    st))
       scf.if (let [c (first vs) [r1 r2] (regions op)]
                (if-let [[k] (const-branch c r1 r2)]
                  (let [b (when k (body-of k))]
@@ -1730,6 +1846,12 @@
       scf.switch (switch-stmts (first vs) (region-ops (first (regions op))))
       scf.break ['(break)]
       scf.continue ['(continue)]
+      ;; C's goto and labels as Go's (§14.4): a label no goto names is left out (Go refuses one unused); goto-pass checks the
+      ;; rest
+      cf.br [(list 'goto (label-kw (label-of op)))]
+      cf.label (if (contains? (:goto-targets @*f*) (label-of op))
+                 (do (swap! *f* assoc :label-seen true) [(list 'label (label-kw (label-of op)))])
+                 [])
       (unit.directive type.tag type.layout) []
       (core.call core.call-indirect flat.store flat.update core.builtin num.conv) (expr-stmt (op-value op vs))
       (machine! "a statement " nm))))
@@ -1875,6 +1997,101 @@
               :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))}))
     v))
 
+(defn- zero-val
+  "Go type g's zero as an expression (a hoisted variable's assignment from (zero g))."
+  [g]
+  (cond
+    (= 'bool g) false
+    (float-g? g) 0.0
+    (int-g? g) 0
+    (and (seq? g) (= 'slice (first g))) nil
+    (and (seq? g) (= 'array (first g))) (list 'lit g)
+    (agg-named g) (list 'lit g)
+    :else (machine! "a hoisted variable of no zero")))
+
+(defn- hoist-decls
+  "A function with a goto: every variable its body declares (its ::decl and let bindings, of unique names) declared at its
+  start instead and assigned where it was declared, so that no goto passes a declaration in scope at its label (Go's rule).
+  A declaration of no initializer assigns nothing: the variable keeps its value when a jump passes it again, as ci's slot
+  does. [declarations body]."
+  [body]
+  (let [vars (java.util.LinkedHashMap.)
+        bare (fn [sym] (with-meta sym nil))
+        add! (fn [sym]
+               (when-not (symbol? sym) (machine! "a declaration of several values beside a goto"))
+               (let [g (or (:tag (meta sym)) (get (:decl-g @*f*) (bare sym)) (get (:decl-g @*f*) sym)
+                           (machine! "a declaration of no known type beside a goto"))]
+                 (.put vars (bare sym) g)))
+        assign (fn [sym e]
+                 (add! sym)
+                 (when-not (::noinit (meta sym))
+                   [(list 'set! (bare sym) (if (and (seq? e) (= 'zero (first e))) (zero-val (second e)) e))]))
+        decl? (fn [c] (and (seq? c) (= ::decl (first c))))
+        let? (fn [c] (and (seq? c) (= 'let (first c))))
+        walk (fn walk [x]
+               (letfn [(stmts [xs]
+                         (vec (mapcat (fn [c]
+                                        (cond
+                                          (decl? c) (let [[_ sym e] c] (assign sym e))
+                                          (let? c) (let [[_ bv & body] c]
+                                                     (concat (mapcat (fn [[sym e]] (assign sym (walk e))) (partition 2 bv))
+                                                             (stmts body)))
+                                          ;; a C let scope's block (its declarations hoisted, no scope left to keep)
+                                          (and (seq? c) (= 'do (first c)) (::c-let (meta c))) (stmts (rest c))
+                                          :else [(walk c)]))
+                                      xs)))]
+                 (cond
+                   (and (seq? x) (= 'if (first x)))
+                   (with-meta (apply list 'if (walk (second x))
+                                     (for [b (drop 2 x)] (if (or (decl? b) (let? b)) (apply list 'do (stmts [b])) (walk b))))
+                     (meta x))
+                   (seq? x) (with-meta (apply list (stmts x)) (meta x))
+                   (vector? x) (with-meta (stmts x) (meta x))
+                   :else x)))
+        body (walk (vec body))]
+    [(vec (for [[sym g] vars] (list ::decl (with-meta sym {:tag g}) (zero-of g)))) body]))
+
+(defn- goto-pass
+  "C's gotos as Go's (§14.4): the function's variables hoisted (hoist-decls); each goto's label in a block enclosing it (Go
+  cannot jump into a block; C can, which stays machine), no label twice, no statement after a goto but a label (Go's vet
+  would find it unreachable); each label then labels the statement after it."
+  [body]
+  (let [[decls body] (hoist-decls body)
+        parents (HashMap.)
+        gotos (java.util.ArrayList.)
+        stmt-list? (fn [x] (or (vector? x) (and (seq? x) (not= 'if (first x)))))
+        label? (fn [c] (and (seq? c) (= 'label (first c))))
+        goto? (fn [c] (and (seq? c) (= 'goto (first c))))]
+    (letfn [(scan [x path]
+              (when (or (seq? x) (vector? x))
+                (doseq [[c d] (map vector x (concat (rest x) [nil]))]
+                  (when (label? c)
+                    (when (.containsKey parents (second c)) (machine! "a label twice"))
+                    (when-not (stmt-list? x) (machine! "a label as an if's branch"))
+                    (.put parents (second c) x))
+                  (when (goto? c)
+                    (when (and d (not (label? d))) (machine! "a statement after a goto (unreachable)"))
+                    (.add gotos [(second c) (cons x path)]))
+                  (scan c (cons x path)))))
+            (merge-labels [x]
+              (cond
+                (or (seq? x) (vector? x))
+                (let [xs (vec (map merge-labels x))
+                      out (loop [i 0 out []]
+                            (if (>= i (count xs))
+                              out
+                              (let [c (nth xs i) d (get xs (inc i))]
+                                (if (and (label? c) (= 2 (count c)) (seq? d))
+                                  (recur (+ i 2) (conj out (list 'label (second c) d)))
+                                  (recur (inc i) (conj out c))))))]
+                  (if (vector? x) (with-meta out (meta x)) (with-meta (apply list out) (meta x))))
+                :else x))]
+      (scan body nil)
+      (doseq [[l anc] gotos]
+        (let [p (.get parents l)]
+          (when-not (and p (some #(identical? p %) anc)) (machine! "a goto into a block"))))
+      (into decls (merge-labels body)))))
+
 (defn- evaluated-walk
   "census's walk of op without the operations of an operand C does not evaluate (core.query's: sizeof, alignof, typeof, a
   _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
@@ -1902,6 +2119,7 @@
         ret (:ret t)
         ret-g (when-not (= :void (:k (chk/unq ret))) (value-g ret))
         all (ops-of ops)
+        _ (nbit-uses! (#'census/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
         will-read (set (for [o all :when (#{'flat.load 'flat.update} (op-nm o))
                              :let [p (get refs (first (op-args o)))] :when p] p))
@@ -1944,10 +2162,11 @@
                             (with-meta sym {:tag g}))))
             body-ops (remove #(= 'place.param (op-nm %)) ops)
             _ (swap! *f* assoc :bdepth 0
-                     :top-depth (if (and (= 1 (count body-ops)) (= 'scf.scope (op-nm (first body-ops)))) 2 1)
-                     :labels (boolean (some #(= 'cf.label (op-nm %)) all)))
+                     :top-depth (if (and (= 1 (count body-ops)) (= 'scf.scope (op-nm (first body-ops)))) 2 1))
+            _ (swap! *f* assoc :goto-targets (set (for [o all :when (= 'cf.br (op-nm o))] (label-of o))))
             body (block-stmts body-ops (HashMap.) (uses-of body-ops))
             body (if (and (= 1 (count body)) (seq? (first body)) (= 'do (ffirst body))) (vec (rest (first body))) body)
+            body (if (seq (:goto-targets @*f*)) (goto-pass body) body)
             id (get (:fn-ids *ctx*) name)
             needs-t (contains? (:needs-t *ctx*) name)
             takes-t (or (:frame @*f*) needs-t (:uses-t @*f*))
@@ -2183,7 +2402,9 @@
                                            [(:name d) (try (plain-fn (:op d))
                                                            (catch arbace.lang.ExceptionInfo e
                                                              (if (:cgo/machine (ex-data e)) {:machine (.getMessage e)} (throw e))))]))))
-                    plain (loop [plain (set names) i 0]
+                    ;; a varargs definition is never plain (plain-fn): left out from the start, so that no caller is
+                    ;; refused in a first round for calling it as a plain function and then kept out
+                    plain (loop [plain (set (remove #(:variadic (get (:ftypes ctx) %)) names)) i 0]
                             (let [r (try-all plain plain)
                                   ok (set (for [[n x] r :when (not (:machine x)) :when (contains? plain n)] n))]
                               (if (or (= ok plain) (> i 8)) ok (recur ok (inc i)))))]

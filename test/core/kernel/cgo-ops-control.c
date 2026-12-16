@@ -145,7 +145,7 @@ static int union_copy(float f) {
   return w2.i;
 }
 
-/* machine today: a union initialized from a union value ("a union initialized") */
+/* a union initialized from a union value: a copy of its word */
 static int union_init(union word w) {
   union word w3 = w;
   printf("union_init %d\n", w3.i);
@@ -169,7 +169,7 @@ static long vla(int n) {
   return w[n];
 }
 
-/* machine today: a VLA sized by an expression (not a name or a constant), and a VLA's sizeof (no constant) */
+/* a VLA sized by an expression (int64 arithmetic over signed names), and its sizeof (its length times its element size) */
 static int vla_expr(int n) {
   short v[n * 2];
   for (int i = 0; i < n * 2; i++) v[i] = (short)(i * 1000);
