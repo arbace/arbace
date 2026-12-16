@@ -752,8 +752,8 @@ translation unit (Q1), each judged by its fragment, since a library has no `main
 
 ### 11.7 The questions for the user
 
-Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options stay below as they were put. Q9 (2026-12-16)
-is taken as recommended, for the user's ruling.
+Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended, and Q9 (b), as recommended and taken at 63ffb2107. The
+options stay below as they were put.
 
 1. **Q1, a unit's scope.**
    - (a) A program's own translation units and their header units. musl stays linked at the node program's level, and
@@ -1523,7 +1523,7 @@ Raised by round 2 (the value side, b85f83730); CR4b-Q13 (a) ruled as recommended
   comma, and a void cast's expression. Its yield counts as no use.
   - The fault it fixes: cstruct holds `(void)E` as `num.conv` with no operand and E in a region, and the raiser had dropped E's
     effects (`(void)(vn += x)` printed as nothing).
-  - A void comma statement (§11.7 Q9 (b), taken, the user's ruling pending) is now plain.
+  - A void comma statement (§11.7 Q9 (b), ruled) is now plain.
 - **The run-corpus gaps** of the stratified list (2ca2bcaab), among them:
   - a pointer's `++` and `--` step by the pointee's size;
   - every operand of `scf.and` and `scf.or` is raised (only the first had been);
@@ -1592,7 +1592,7 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
 - The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
   core-k2-1216).
-- §11.7's Q9 is taken, its ruling pending. CR4b-Q1-Q13 are ruled.
+- §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
@@ -1902,6 +1902,10 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
   §15.5's addition, at the cost G1-G7.
 
 ### 15.10 Questions for the user
+
+Ruled by the user, 2026-12-16: K2-Q1 (a), rust-front judges, rustc 1.99.1 in the oracle tier only, a program the route cannot
+run classed `c2r-judge-gap` with its gap and never passed; K2-Q2 to Q12 each as recommended, as taken at 30739e161. The options
+stay below as they were put.
 
 1. **K2-Q1, the judge.** (a) rust-front's route (Arbace's own Rust: front, MIR, codegen, rsi's lowering, ci with musl) with no
    record, std-linked, overflow checks on, as §15.5's judges 3 and 4, widened by G1-G7 (rust-front's work, not c2r's); rustc
