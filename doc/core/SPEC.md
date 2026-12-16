@@ -1288,8 +1288,9 @@ host's):
   verdict is `:equal`, the node program the C path's byte for byte (§13.4's claim) and its size in the reason.
 - **`llvm-rust`, rsi's programs at the fragment level**: samples 6 and synthetic 67, the packs' `x.ll` with Arbace's own
   allocator shims, lowered by `arbace.rust.run/lower-ll`, read as rsi's read-program reads them, x and the shim one unit;
-  cstruct and the fragment unit 68 of 68 judged; 5 programs of 3.4 to 7 MB of IR past the VM's 6 GiB (the main host's, 12
-  GiB). `--linked RTLIB` links with `arbace.rust.run/libs` as rsi's ci route does.
+  cstruct and the fragment unit 73 of 73: 68 on the VM (6 GiB), and the 5 programs of 3.4 to 7 MB of IR on the main host
+  (x86_64, 12 GiB, one a process, 52392dba1: 1,708,758 operations, 5,052 s judging). `--linked RTLIB` links with
+  `arbace.rust.run/libs` as rsi's ci route does.
 - **`llvm-direct`, the direct emission** (§13.6; `arbace.kernel.llvm.emit`): each item written as ci's node command and
   raised by CR2 into §10's operations (valid by construction, judged by the fragment unit's judge anyway); the semantics the
   lowering's (`*ci*`: an iN held zero-extended, undef and poison zero, the licences dropped; `main` as `cx$main` under the
