@@ -1,0 +1,116 @@
+# CR4b's sample (queue task 669; doc/core/SPEC.md §14): C printed as Go from the structured dialect, sourced by bin/core-kernel
+# (its c_list, $root, $work) for `bin/core-kernel cgo-sample [--only LIST]`.
+#
+# Each program read and checked as ci's check reads it, raised (arbace.kernel.cstruct), built into its node program linked with
+# musl, translated by cf2g and its plain functions printed from the unit (arbace.kernel.cgo): one Go package, checked by goi's
+# checker (arbace/ci and arbace/crt from the checkout's forms, the standard library tamago/goroot's); then, here, its idiom
+# measured by bin/lib/core/go-idiom (gofmt's changed files, go vet's findings, the pinned toolchain), built by the pinned go and
+# run as bin/ci check runs a program (no argument, an empty standard input, its budget), its status and standard output against
+# ci's run of the same node program (tools/cirun).
+#
+# The programs: test/core/kernel/c-sample.c and cstruct-cases.c (by path), then test/core/kernel/cgo-sample.txt's ids (CORPUS/NAME,
+# bin/ci check's enumeration: c_list; the corpora of ccorpus2 need the pinned module in GOMODCACHE, as bin/ci check does).
+# --only LIST: a file of ids or checkout paths instead. A row a program:
+#   ID  PLAIN/TOTAL  P3/P2/P1/M (the tier each function took: its census rung when plain, M when left to cf2g)  census=P3/P2/P1/M
+#   (the rungs §14.4's rules allow)  gofmt=N  vet=M/B (B: cf2g's package of the same program)  own=m/b (the same in the program's
+#   own functions: musl's compiled functions are cf2g's in both)  unreach=U (vet's "unreachable code" in a plain function)  goi=E
+#   run=equal|differs|n/a  (seconds)  then the functions left machine-level, with why. The counts are of the functions the link
+#   keeps (a header's static inline function no one calls is not in the package: "not linked").
+# then the counts, with the share of plain functions and the totals at each rung. The bar (§14.7): gofmt 0, vet below cf2g's in
+# every package (here: the own functions' findings below cf2g's, the package's not above), no unreachable code in a plain
+# function, every run ci's. Writes $work/cgo/ (cgo.tsv: the raiser's rows; rows.tsv: the rows; N/prog.go, N/prog.nodes).
+# CGO_GOI=0: no goi check. Exit 0 when every program checks, gofmt changes no file and every run is ci's.
+
+# cgo_findings_in IDIOM GOFILE NAMES [unreachable]: vet's findings of IDIOM inside the functions NAMES lists (a file, one Go
+# function name a line), or with NAMES empty inside any function that is not cf2g's (cfN); unreachable: that kind only
+cgo_findings_in() {
+  sed -n "s/^  vet [^:]*prog\.go:\([0-9]*\):.*${4:+unreachable code}.*/\1/p" "$1" | awk -v f="$2" -v names="$3" '
+    BEGIN { if (names != "") while ((getline n < names) > 0) own[n] = 1 }
+    { want[$1] = 1 }
+    END { while ((getline l < f) > 0) { i++; if (l ~ /^func [A-Za-z_]/) { fn = l; sub(/^func /, "", fn); sub(/\(.*/, "", fn) }
+            if (i in want) { if (names == "" ? fn !~ /^cf[0-9]+$/ : (fn in own)) n++ } }
+          print n + 0 }'
+}
+
+run_cgo_sample() {
+  local only= cw t0 ids paths l id n st plain total gerr rungs census detail ms dir idiom gofmt vet base unr own ownb budget rc=0 exe ci go out
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      *) echo "core-kernel cgo-sample: [--only LIST]" >&2; return 2 ;;
+    esac
+  done
+  t0=$(date +%s)
+  cw=$work/cgo; rm -rf "${cw:?}"; mkdir -p "$cw"
+  if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
+  else { echo test/core/kernel/c-sample.c; echo test/core/kernel/cstruct-cases.c; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
+  grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
+  : > "$cw/list.tsv"
+  while IFS= read -r l; do printf '%s\t%s\tgnu23\t\t%s\n' "$l" "$root" "$l" >> "$cw/list.tsv"; done < "$cw/paths.txt"
+  if [ -s "$cw/ids.txt" ]; then
+    local corpora; corpora=$(cut -d/ -f1 "$cw/ids.txt" | sort -u | paste -sd, -)
+    c_list "$cw/lists" "$corpora" "$cw/ids.txt" || return 1
+    # c_list's order is the corpora's; the rows keep the list's
+    while IFS= read -r l; do awk -F'\t' -v i="$l" '$1 == i' "$cw/lists/list.tsv" >> "$cw/list.tsv"; done < "$cw/ids.txt"
+    awk -F'\t' 'NR == FNR { have[$1] = 1; next } !($1 in have) { print "   not listed " $1 " (not in the run corpora, or gcc did not build it)" }' "$cw/list.tsv" "$cw/ids.txt"
+  else
+    . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+    export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  fi
+  "$root/bin/ci" cirun-build --ensure > "$cw/cirun-build.log" 2>&1 || { cat "$cw/cirun-build.log" >&2; return 1; }
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-1}") \
+    2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+  [ -f "$cw/cgo.tsv" ] || { echo "core-kernel cgo-sample: the raiser wrote no rows" >&2; return 1; }
+  . "$root/bin/lib/ci/budget.bash"
+  go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
+  : > "$cw/empty-stdin"; : > "$cw/rows.tsv"
+  while IFS=$'\t' read -r id n st plain total gerr rungs census detail ms; do
+    dir=$cw/$n idiom= gofmt=- vet=- base=- unr=- own=- ownb=- out=n/a
+    if [ "$st" = ok ] || [ "$st" = goi-error ]; then
+      idiom=$("$root/bin/lib/core/go-idiom" --max 100000 "$dir/cf2g" 2>&1)
+      base=$(sed -n 's/^vet-findings //p' <<< "$idiom"); printf '%s\n' "$idiom" > "$dir/idiom-cf2g.txt"
+      idiom=$("$root/bin/lib/core/go-idiom" --max 100000 "$dir" 2>&1)
+      gofmt=$(sed -n 's/^gofmt-changed //p' <<< "$idiom"); vet=$(sed -n 's/^vet-findings //p' <<< "$idiom")
+      printf '%s\n' "$idiom" > "$dir/idiom.txt"
+      # an unreachable-code finding inside a function not cf2g's (cfN) is in a plain function
+      unr=$(cgo_findings_in "$dir/idiom.txt" "$dir/prog.go" '' unreachable)
+      # the findings in the program's own functions (musl's compiled functions are the same in both packages)
+      own=$(cgo_findings_in "$dir/idiom.txt" "$dir/prog.go" "$dir/own.txt")
+      ownb=$(cgo_findings_in "$dir/idiom-cf2g.txt" "$dir/cf2g/prog.go" "$dir/own-cf2g.txt")
+      exe=$dir/prog.exe
+      if (cd "$root/.tmp/go-idiom/mod" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOPROXY=off GOCACHE=${GO_IDIOM_GOCACHE:-$root/.tmp/gocache} GOMAXPROCS=4 \
+            "$go" build -p 2 -trimpath -o "$exe" ./progs/p) > "$dir/build.log" 2>&1; then
+        budget=$(ci_budget "$id")
+        go_run() { (cd "$dir" && timeout "$budget" "$@" < "$cw/empty-stdin" > "$dir/out.$$" 2> /dev/null); local s=$?; [ $s = 124 ] && s=timeout
+                   printf '%s %s' "$s" "$(sha256sum < "$dir/out.$$" | cut -d' ' -f1)"; rm -f "$dir/out.$$"; }
+        local cg; cg=$(go_run "$exe"); ci=$(go_run "$root/.tmp/ci/cirun" "$dir/prog.nodes")
+        if [ "$cg" = "$ci" ]; then out="equal (status ${ci%% *})"; else out="differs (go ${cg%% *}, ci ${ci%% *})"; fi
+        rm -f "$exe"
+      else
+        out="no-build ($(grep -m1 'prog.go' "$dir/build.log" | cut -c1-160))"
+      fi
+    fi
+    printf '%s\t%s/%s\tgofmt=%s\tvet=%s/%s\tgoi=%s\trun=%s\t%s\t%s\t%s\t%s\t%s\tunreach=%s\town=%s/%s\n' "$id" "$plain" "$total" "$gofmt" "$vet" "$base" "${gerr:--}" "$out" "$((ms / 1000))s" "$st" "$detail" "${rungs:--}" "census=${census:--}" "$unr" "$own" "$ownb" >> "$cw/rows.tsv"
+  done < "$cw/cgo.tsv"
+  awk -F'\t' '{ printf "   %-44s %-6s %-9s %-16s %-8s %-9s %-9s %-11s %-6s %-26s %s\n", $1, $2, $10, $11, $3, $4, $13, $12, $5, $6, $7; if ($8 != "ok") printf "      %s: %s\n", $8, substr($9, 1, 300); else printf "      %s\n", substr($9, 1, 300) }' "$cw/rows.tsv"
+  awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '
+    { n++; split($2, pt, "/"); p += pt[1]; t += pt[2]
+      g = $3; sub(/gofmt=/, "", g); if (g != "-" && g + 0 > 0) gbad++
+      v = $4; sub(/vet=/, "", v); if (v != "-" && v + 0 >= 0) vs += v
+      split(v, vb, "/"); if (vb[2] != "-" && vb[2] != "") { bs += vb[2]; if (vb[1] + 0 >= vb[2] + 0 && vb[2] + 0 > 0) vnb++ }
+      o = $13; sub(/own=/, "", o); split(o, ob, "/"); if (ob[2] != "-" && ob[2] != "") { os += ob[1]; obs += ob[2]; if (ob[1] + 0 >= ob[2] + 0 && ob[2] + 0 > 0) onb++ }
+      u = $12; sub(/unreach=/, "", u); if (u != "-" && u + 0 > 0) ub++
+      split($10, r, "/"); for (k = 1; k <= 4; k++) rs[k] += r[k]
+      c = $11; sub(/census=/, "", c); split(c, cr, "/"); for (k = 1; k <= 4; k++) cs[k] += cr[k]
+      if ($6 ~ /^run=equal/) eq++; else if ($6 ~ /^run=n\/a/) na++; else ne++
+      e = $5; sub(/goi=/, "", e); if (e != "-" && e + 0 > 0) gi++ }
+    END { printf "core.kernel cgo-sample: %d programs; %d of %d functions plain (%.1f%%), P3/P2/P1/M %d/%d/%d/%d (census %d/%d/%d/%d); runs equal to ci %d, not %d, none %d; gofmt changed files in %d; vet findings %d (cf2g %d), not below cf2g in %d; in the program'"'"'s own functions %d (cf2g %d), not below in %d; unreachable code in a plain function in %d; goi errors in %d; %d s\n", n, p, t, (t ? 100 * p / t : 0), rs[1], rs[2], rs[3], rs[4], cs[1], cs[2], cs[3], cs[4], eq, ne, na, gbad, vs, bs, vnb, os, obs, onb, ub, gi, secs }' "$cw/rows.tsv"
+  awk -F'\t' '$6 ~ /^run=(differs|no-build)/ || ($3 != "gofmt=0" && $3 != "gofmt=-") || ($5 != "goi=0" && $5 != "goi=-") || $8 == "error" { bad = 1 }
+               $12 != "unreach=0" && $12 != "unreach=-" { bad = 1 }
+               { v = $4; sub(/vet=/, "", v); split(v, vb, "/"); if (vb[2] != "-" && vb[2] != "" && vb[1] + 0 > vb[2] + 0) bad = 1
+                 o = $13; sub(/own=/, "", o); split(o, ob, "/"); if (ob[2] != "-" && ob[2] != "" && ob[1] + 0 >= ob[2] + 0 && ob[2] + 0 > 0) bad = 1 }
+               END { exit bad }' "$cw/rows.tsv" || rc=1
+  return $rc
+}
