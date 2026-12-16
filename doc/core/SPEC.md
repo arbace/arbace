@@ -1401,7 +1401,7 @@ P1's largest cause.
    class of its own, `cgo-bounds`); (b) every array in crt memory. *Recommended and taken: (a)*: the sample's programs pass, and
    (b) gives up Go arrays, the first idiom of the ladder.
 
-Raised by slice 2 (the raiser, 4835efc2f); each recommendation taken and marked, the user's ruling open:
+Raised by slice 2 (the raiser, 4835efc2f); CR4b-Q9 (c), Q10 (b) and Q11 (a) ruled as recommended (the user, 2026-12-16):
 
 9. **CR4b-Q9, the vet bar.** Every package carries musl's linked functions as cf2g's code, the same in cf2g's package, and
    they hold about 4 "unreachable code" findings in both: where cf2g's findings in the program's own functions are none
@@ -1412,8 +1412,8 @@ Raised by slice 2 (the raiser, 4835efc2f); each recommendation taken and marked,
 10. **CR4b-Q10, the P1 frame's offsets.** A P1 function's address-taken objects and aggregates stand in ci's C frame at the
     builder's offsets. (a) Recomputed from the unit in `arbace.c.build`'s order (`bind-local!`, `frame-alloc!`), checked
     against the Func's FrameSize, the function machine on a mismatch; (b) a public function of `arbace.c.build` giving a
-    function's `:locals` offsets, one source. *Recommended: (b)*, a one-function hook in C's crop; (a) taken meanwhile,
-    guarded by the FrameSize check.
+    function's `:locals` offsets, one source. *Recommended and ruled: (b)*, a one-function hook in C's crop, no behaviour change; (a)
+    until the hook lands, guarded by the FrameSize check.
 11. **CR4b-Q11, frame addresses.** `ci.Enter` lowers the thread's stack pointer by the frame and 16 bytes a call; a plain
     function without a C frame does not, so a P1 frame's addresses equal ci's only when no plain frame stands between it and
     the last ci frame. (a) Every plain function that takes the thread lowers and restores `t.SP` as `ci.Enter` does, so every
