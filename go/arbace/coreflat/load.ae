@@ -439,11 +439,13 @@
         (return (lit step :S (addr (lit ci/SjBody :S (.stmts c (aget rs 0)))))))
       (case ["scf.yield"]
         (fail "scf.yield before its region's end")))
-    ;; the table's operations (table.go)
+    ;; the table's operations (table.go), but control: a label, a jump, an indirect jump
     (when (> (len rs) 0)
       (fail "%s: regions" (.-Name o)))
     (let [s (kindOf o)
           a (addr (lit args :c c :o o :P (.-P (.-fl c))))]
+      (when (== (.-Class s) "s")
+        (return (.control c o (.-Kind s))))
       (when (and (== Mutate "add-sub") (== (.-Kind s) "bin") (== (aget (.-Attrs o) "op") (conv any "add")))
         (let [m (lit (map string any))]
           (range [kk v (.-Attrs o)]
@@ -455,10 +457,21 @@
           (case ["e"]
             (return (lit step :E (assert ci/E x))))
           (case ["s"]
-            (return (lit step :S (assert ci/Stmt x)))))
+            (fail "%s: a statement of the table" (.-Name o))))
         (when (!= (len (.-Res o)) 1)
           (fail "%s: a value operation without its result" (.-Name o)))
         (return (lit step :E (.put c (aget (.-Res o) 0) x)))))))
+
+(go/method control "control is a label's, a jump's or an indirect jump's step: ci's statement (the table's control kinds, each\nhalf's own: arbace.kernel.flat/control-kinds).\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o ^string kind]
+  (switch kind
+    (case ["lab"]
+      (let [code (conv ci/Ctl (attrI o "label"))]
+        (when (== Mutate "label-skip")
+          (set! code + (<< 1 20)))
+        (return (lit step :S (addr (lit ci/Label :Code code))))))
+    (case ["jmp"]
+      (return (lit step :S (addr (lit ci/Jump :C (conv ci/Ctl (attrI o "label"))))))))
+  (return (lit step :S (addr (lit ci/IGoto :E (.ri c (aget (.-Args o) 0)))))))
 
 (go/method call "call is a call's step: ci's call node over the operands' registers (the callee first when indirect), the\narguments marked by :args (an aggregate [:m SIZE], the variadic pack :pack), the hidden result by :sret [SRET SOFF].\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o]
   (let [cs (addr (lit ci/CallSpec))
@@ -523,9 +536,16 @@
 (go/method S ^string [^{:tag (* args)} a ^string k] (return (attrS (.-o a) k)))
 (go/method N ^int64 [^{:tag (* args)} a ^string k] (return (attrI (.-o a) k)))
 (go/method WT ^crt/WType [^{:tag (* args)} a ^string k] (return (wtype (attrS (.-o a) k))))
-(go/method I ^ci/I [^{:tag (* args)} a ^int i] (return (.ri (.-c a) (aget (.-Args (.-o a)) i))))
-(go/method F ^ci/F [^{:tag (* args)} a ^int i] (return (.rf (.-c a) (aget (.-Args (.-o a)) i))))
-(go/method W ^ci/W [^{:tag (* args)} a ^int i] (return (.rw (.-c a) (aget (.-Args (.-o a)) i))))
+(go/method RI "RI is the N-th operand's integer register: its index in the frame's integer slots.\n" ^int [^{:tag (* args)} a ^int i]
+  (let [c (.-c a)]
+    (return (+ (.-ni c) (.-k (.regOf c (aget (.-Args (.-o a)) i) "i"))))))
+
+(go/method RF "RF is the N-th operand's float register: its index in the frame's float slots.\n" ^int [^{:tag (* args)} a ^int i]
+  (let [c (.-c a)]
+    (return (+ (.-nf c) (.-k (.regOf c (aget (.-Args (.-o a)) i) "f"))))))
+
+(go/method RW "RW is the N-th operand's wide register: its index in the frame's wide registers (wregs).\n" ^int [^{:tag (* args)} a ^int i]
+  (return (.-k (.regOf (.-c a) (aget (.-Args (.-o a)) i) "w"))))
 
 (go/method WConst ^crt/Wide [^{:tag (* args)} a ^string t ^string v]
   (let [(values w ok) (crt/WParse (.WT a t) (.S a v))]
@@ -533,17 +553,68 @@
       (fail "a bad wide constant %s" (.S a v)))
     (return w)))
 
-(go/method Trap ^ci/I [^{:tag (* args)} a ^string k]
-  (let [msg (.S a k)]
-    (return (fn ^int64 [(* ci/Frame)] (panic (addr (lit crt/Fault :Sig crt/SIGILL :Msg msg)))))))
+;; ---------------------------------------------------------------------------------------------------------------
+;; the statics' functions: the evaluator's reading of arbace.kernel.flat/static-fns, over the attributes when an operation loads
 
-(go/method Nop ^ci/E [^{:tag (* args)} a] (return (fn [(* ci/Frame)])))
+(go/func isBit "isBit is whether t names a _BitInt type sN or uN (and gcc's wide bit-field types), not u8 u16 u32 u64.\n" ^bool [^string t]
+  (when (or (< (len t) 2) (and (!= (aget t 0) \s) (!= (aget t 0) \u)) (== t "u8") (== t "u16") (== t "u32") (== t "u64"))
+    (return false))
+  (for [i 1] (< i (len t)) (inc! i)
+    (when (or (< (aget t i) \0) (> (aget t i) \9))
+      (return false)))
+  (return true))
 
-(go/method Label ^ci/Ctl [^{:tag (* args)} a ^string k]
-  (let [code (conv ci/Ctl (.N a k))]
-    (when (== Mutate "label-skip")
-      (set! code + (<< 1 20)))
-    (return code)))
+(go/func sBitN "sBitN is a _BitInt type's width N, 0 for the other types.\n" ^int64 [^string t]
+  (when (not (isBit t))
+    (return 0))
+  (let [(values n _) (strconv/ParseInt (subslice t 1) 10 64)]
+    (return n)))
+
+(go/func sBitSigned "sBitSigned is whether t is a signed _BitInt type.\n" ^bool [^string t] (return (and (isBit t) (== (aget t 0) \s))))
+
+(go/func sUnsigned "sUnsigned is whether the integer type t is unsigned.\n" ^bool [^string t]
+  (when (isBit t)
+    (return (and (> (sBitN t) 0) (== (aget t 0) \u))))
+  (switch t
+    (case ["u8" "u16" "u32" "u64" "b" "p"]
+      (return true)))
+  (return false))
+
+(go/func sWidth "sWidth is the integer type t's width in bits.\n" ^int64 [^string t]
+  (when (isBit t)
+    (when (> (sBitN t) 0)
+      (return (sBitN t)))
+    (return 64))
+  (switch t
+    (case ["i8" "u8" "b"]
+      (return 8))
+    (case ["i16" "u16"]
+      (return 16))
+    (case ["i32" "u32"]
+      (return 32)))
+  (return 64))
+
+(go/func sStoreWidth "sStoreWidth is the width a store of the integer type t writes: a _BitInt type's its unit's.\n" ^int64 [^string t]
+  (when (and (isBit t) (> (sBitN t) 0))
+    (let [n (sBitN t)]
+      (when (<= n 8)
+        (return 8))
+      (when (<= n 16)
+        (return 16))
+      (when (<= n 32)
+        (return 32))
+      (return 64)))
+  (switch t
+    (case ["i8" "u8" "b"]
+      (return 8))
+    (case ["i16" "u16"]
+      (return 16))
+    (case ["i32" "u32"]
+      (return 32)))
+  (return 64))
+
+(go/func sWideFloat "sWideFloat is whether the wide type t is a floating one (qN _Float128, dN a decimal type).\n" ^bool [^string t]
+  (return (and (> (len t) 0) (or (== (aget t 0) \q) (== (aget t 0) \d)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit
