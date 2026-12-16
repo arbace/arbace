@@ -14,6 +14,8 @@
 #   K2_CORE=0   no core bodies; else (G1, K2-Q2 (a)) c2r's vocabulary of core from the pack rust-c2r-core (bin/rust-front c2r-core
 #               stage: test/core/k2/c2r-core-keys.txt's bodies, exported once from core's sources), RF_CORE_NATIVE, when its pin is
 #               there (K2_CORE_FILE: another export file)
+# A probe with a line `// expect: refused WORDS` is a negative control (G8's s04: a program rustc refuses, E0080): its line
+# then ends `control: refused, as it must` when the front refused it with WORDS, else `control: FAIL (..)`, and the exit is 1.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -58,10 +60,18 @@ if [ ${#ids[@]} -gt 0 ]; then
      grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' > "$bw/ci-batch.log"
 fi
 cirun=${CIRUN:-$root/.tmp/ci/cirun}
+ctl=0; declare -A srcs; for sp in "${specs[@]}"; do srcs[${sp%%[:=]*}]=${sp#*=}; done
 for n in "${names[@]}"; do
+  if exp=$(sed -n 's|^// expect: refused ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)
+    if [[ $got == *"refused ($exp"* ]]; then echo "$n	control: refused, as it must: ${got#run-built: $n: }"
+    else echo "$n	control: FAIL (not refused with $exp: ${got:-no line})"; ctl=1; fi
+    continue
+  fi
   if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	front: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)"; continue; fi
   if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then echo "$n	ci: $(grep "^ci-batch: $n " "$bw/ci-batch.log" | head -1)"; continue; fi
   (ulimit -t 20; PATH=$stubs:$PATH "$cirun" "$bw/$n/$n.nodes" > "$bw/$n/ours.out" 2> "$bw/$n/ci.log"); st=$?
   echo "$n	ran: status $st, stdout $(wc -c < "$bw/$n/ours.out") bytes: $(head -c 80 "$bw/$n/ours.out" | tr '\n' '|')$(head -1 "$bw/$n/ci.log" | cut -c1-120 | sed 's/^./; &/')"
 done
 echo "stub calls: $(wc -l < "$stubs/stubs.log")"
+exit $ctl
