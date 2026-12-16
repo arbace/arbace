@@ -411,10 +411,49 @@
 (declare agg-info)
 
 (defn- nbit-field?
-  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit type (its arithmetic wraps
-  at its width, build.ae's promoted; the unit types it as its declared type)."
+  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit or 128-bit type (its
+  arithmetic wraps at its width, build.ae's promoted; the unit types it as its declared type)."
   [m]
   (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (chk/unq (:t m))))))
+
+(defn- wide-nbit-field? "An N-bit bit-field of a 128-bit type: no Go value." [m]
+  (and (nbit-field? m) (#{:int128 :uint128} (:k (chk/unq (:t m))))))
+
+(def ^:private ring-heads '#{+ - * bit-and bit-or bit-xor})
+
+(defn- nbit-uses!
+  "CR4b: a bit-field of gcc's N-bit type (nbit-field?) is read and written as its declared 64-bit type, sound wherever its
+  N-bit arithmetic cannot show: its value converted, stored, passed, returned or tested; an operand of + - * & | ^ or a
+  comparison beside an operand of 64 bits of its own (the operation is then 64-bit in gcc too); a shift's count; the value
+  of a compound assignment of + - * & | ^ << >> (the result converted to the target's type); a compound assignment to it
+  of + - * & | ^ << or ++ -- (the store keeps the low N bits, which wrap alike). Any other use is machine: an N-bit
+  value is an operand of arithmetic at its own width (bitfld-3)."
+  [walk]
+  (let [prod (into {} (for [[o] walk r (op-res o)] [r o]))
+        nbit-place? (fn [o] (and o (= 'place.member (op-nm o)) (nbit-field? (:member (:c.res (attrs o))))))
+        nbit-load? (fn [o] (and o (= 'flat.load (op-nm o)) (nbit-place? (get prod (first (op-args o))))))
+        own-64? (fn [o] (and o (not (nbit-load? o)) (not (and (= 'num.conv (op-nm o)) (:implicit (attrs o))))
+                             (#{:long :ulong :llong :ullong} (:k (chk/unq (or (:c.type (attrs o)) (:c.lit-type (attrs o))))))))
+        upd-op (fn [o] (case (:c.head (attrs o)) (inc! dec!) '+ (get (:c.data (attrs o)) 2)))
+        us (#'census/uses walk)
+        bad! #(machine! "a bit-field of gcc's N-bit type " %)]
+    (doseq [[o] walk]
+      (when (and (= 'flat.update (op-nm o)) (nbit-place? (get prod (first (op-args o)))))
+        (when-not (contains? (conj ring-heads '<<) (upd-op o)) (bad! "updated by an operation that does not wrap alike")))
+      (when (nbit-load? o)
+        (doseq [[u i] (.get ^java.util.HashMap us (first (op-res o)))]
+          (case (op-nm u)
+            num.conv nil
+            (num.arith num.cmp)
+            (let [h (:c.head (attrs u))]
+              (cond
+                ('#{<< >>} h) (when-not (= 1 i) (bad! "shifted"))
+                (and (or (= 'num.cmp (op-nm u)) (ring-heads h)) (own-64? (get prod (nth (op-args u) (- 1 (long i))))))  nil
+                :else (bad! "an operand at its own width")))
+            flat.update (when-not (contains? (into ring-heads '[<< >>]) (upd-op u)) (bad! "an operand at its own width"))
+            scf.yield (bad! "a branch's value")
+            (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
+              (bad! "an operand at its own width"))))))))
 
 (defn- member-g
   "A member type's Go value type: a scalar's, a fixed array of them, a Go struct; nil when it has none."
@@ -441,7 +480,7 @@
                   fs (when (and nm (= :struct (:kind r)) (:complete r) (not (:var-size r)) (integer? (:size r)))
                        (vec (for [m ms :when (not (and (nil? (:name m)) (:bits m)))] ; an unnamed bit-field is padding
                               (let [g (when (:name m) (member-g (:t m)))]
-                                (when (and g (integer? (:off m)) (or (not (:bits m)) (and (int-g? g) (not (nbit-field? m)))))
+                                (when (and g (integer? (:off m)) (or (not (:bits m)) (and (int-g? g) (not (wide-nbit-field? m)))))
                                   {:f (symbol (go-name (:name m))) :g g :m m})))))
                   wg (get '{1 uint8 2 uint16 4 uint32 8 uint64} (:size r))
                   ufs (when (and nm wg (= :union (:kind r)) (:complete r))
@@ -645,7 +684,7 @@
   [p m ct]
   (let [mm (:member m) bits (when (:bits mm) mm)]
     (when-not (integer? (:off mm)) (machine! "a member after one of variable size"))
-    (when (nbit-field? mm) (machine! "a bit-field of gcc's N-bit type"))
+    (when (wide-nbit-field? mm) (machine! "a bit-field of gcc's N-bit 128-bit type"))
     (cond
       (= :mem (:place p))
       {:place :mem :addr (addr+ (:addr p) (:off mm)) :ct ct :g (place-g ct) :bits bits}
@@ -1169,7 +1208,21 @@
                  (and (fault? "conv-narrow") (int-g? (:g (first vs))) (int-g? (gtype ct)) (not (go-const? (first vs)))
                       (< (long (widths (gtype ct))) (long (widths (:g (first vs)))))) (first vs)
                  :else (assoc (conv (first vs) (gtype ct)) :ct ct))
-      core.query (if (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct)) (machine! "a query of no constant"))
+      core.query (cond
+                   (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct))
+                   ;; sizeof of a VLA held as a Go slice: its length (fixed at its declaration, as ci's) times its element's size
+                   (= 'sizeof (:c.head a))
+                   (let [ops (region-ops (first (regions op)))
+                         r (first ops)
+                         p (when (and r (= 'place.ref (op-nm r)) (seq (op-args r))
+                                      (every? #(#{'flat.decay 'scf.yield} (op-nm %)) (rest ops)))
+                             (get (:vars @*f*) (first (op-args r))))
+                         u (when p (chk/unq (:ct p)))]
+                     (if (and (= :garr (:place p)) (:vla u) (not (:vla (chk/unq (:of u)))))
+                       (let [es (csize (:of u)) n (list 'conv (gtype ct) (list 'len (:name p)))]
+                         {:e (if (= 1 es) n (list '* n es)) :g (gtype ct) :s [] :reads #{(:name p)}})
+                       (machine! "a query of no constant")))
+                   :else (machine! "a query of no constant"))
       flat.offset (let [[x y] vs
                         [pv iv h] (if (= :ptr (:k (ctype (:ct x)))) [x y (:c.head a)] [y x '+])
                         sc (csize (:to (ctype ct)))]
@@ -1459,7 +1512,11 @@
                         (when (> m 64) (machine! "an array of " m " elided wide values as a Go value"))
                         (repeat m (zero-of eg))))]
             [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (concat (map second parts) pad))]))
-      :union (machine! "a union initialized")
+      :union (let [info (agg-info u)]
+               ;; a word union from a union value of its type (a copy of its word); a list stays machine
+               (if (and info (not xs) (= (:g v) (:name info)))
+                 (let [[s [e]] (seqv [v])] [s e])
+                 (machine! "a union initialized from a list or of no Go value")))
       :struct
       (let [info (or (agg-info u) (machine! "a struct of no Go value"))]
         (if xs
@@ -1535,19 +1592,32 @@
     (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize (:ct p)))] (stores (:ct p) a init))))
 
 (defn- vla-size
-  "A VLA's length as Go's int: its declarator's size (the checker's :tag (array SIZE ELEM)) a constant or the name of an
-  object in scope (the unit holds no operation for it); [stmts expr]."
+  "A VLA's length as Go's int: its declarator's size (the checker's :tag (array SIZE ELEM)), a constant, the name of an
+  object in scope, or + - * / % over them (the unit holds no operation for it); [stmts int-expr int64-expr]. The names are
+  of signed types, so int64's arithmetic is C's wherever C's is defined (a signed overflow and a zero divisor are
+  undefined); an unsigned name (its arithmetic wraps) or any other form stays machine."
   [e]
   (let [tag (try (cs/undatum (:tag (:m e))) (catch Exception _ nil))
-        n (when (and (seq? tag) (= 'array (first tag))) (second tag))]
-    (cond
-      (integer? n) [[] n n]
-      (symbol? n) (let [p (or (get (:cenv @*f*) (name n)) (machine! "a VLA's size of no object in scope"))
-                        v (place-read p)
-                        v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
-                    (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
-                    [(:s v) (list 'conv 'int (:e v)) (if (= 'int64 (:g v)) (:e v) (list 'conv 'int64 (:e v)))])
-      :else (machine! "a VLA's size of no name or constant"))))
+        n (when (and (seq? tag) (= 'array (first tag))) (second tag))
+        ss (volatile! [])
+        ev (fn ev [x]
+             (cond
+               (integer? x) x
+               (symbol? x) (let [p (or (get (:cenv @*f*) (name x)) (machine! "a VLA's size of no object in scope"))
+                                 v (place-read p)
+                                 v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
+                             (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
+                             (when (unsigned-g? (:g v)) (machine! "a VLA's size of an unsigned name (its arithmetic wraps)"))
+                             (vswap! ss into (:s v))
+                             (if (= 'int64 (:g v)) (:e v) (list 'conv 'int64 (:e v))))
+               (and (seq? x) (= 3 (count x)) ('#{+ - * / %} (first x)))
+               (let [[h a b] x a (ev a) b (ev b)]
+                 (if (and (integer? a) (integer? b) (not (and ('#{/ %} h) (zero? (long b)))))
+                   (case h + (+ a b) - (- a b) * (* a b) / (quot a b) % (rem a b))
+                   (list h a b)))
+               :else (machine! "a VLA's size of no name, constant or arithmetic over them")))
+        r (ev n)]
+    (if (integer? r) [@ss r r] [@ss (list 'conv 'int r) r])))
 
 (defn- declare-local
   "A place.local's declaration: (::decl ...) statements; the variable registered. A block-scope static is a package variable;
@@ -1902,6 +1972,7 @@
         ret (:ret t)
         ret-g (when-not (= :void (:k (chk/unq ret))) (value-g ret))
         all (ops-of ops)
+        _ (nbit-uses! (#'census/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
         will-read (set (for [o all :when (#{'flat.load 'flat.update} (op-nm o))
                              :let [p (get refs (first (op-args o)))] :when p] p))
