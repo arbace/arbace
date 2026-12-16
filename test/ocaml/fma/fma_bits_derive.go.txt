@@ -1,0 +1,134 @@
+// Queue 675 (674-Q3 (a), 674-Q4 (b)): the expected output of test/ocaml/fma/fma_bits.ml derived without OCaml, as OCaml 5.5.0
+// computes it on Alpine's x86_64 (C: unfused arithmetic, an ISA without FMA, musl's libm, here go/arbace/libm, its port):
+// every product a conversion of itself (Go never fuses across one), Float.fma C's fma (math.FMA, exact), Float.rem C's fmod
+// (math.Mod, exact), stdlib/complex.ml's mul, div, exp, log, pow and sqrt as 5.5.0 writes them, %h as
+// caml_hexstring_of_float prints it and %.17g as C's printf.
+// Run (bin/oi fma-check does it, then compares with test/ocaml/fma/fma_bits.out): in a module "arbace" holding
+// go/arbace/libm printed by bin/repr-go, as main.go, `go run .`. The oracle tier records OCaml's own run over the derived
+// one (bin/oi fma-check --record, where ocaml is the oracle at its pin).
+package main
+
+import (
+	"arbace/libm"
+	"fmt"
+	"math"
+)
+
+// hexOf is %h (caml_hexstring_of_float, no precision) of a finite double that is zero or normal (the fixture prints no other)
+func hexOf(x float64) string {
+	b := math.Float64bits(x)
+	s := ""
+	if b>>63 != 0 {
+		s = "-"
+	}
+	if b<<1 == 0 {
+		return s + "0x0p+0"
+	}
+	m := fmt.Sprintf("%013x", b&(1<<52-1))
+	for len(m) > 0 && m[len(m)-1] == '0' {
+		m = m[:len(m)-1]
+	}
+	if m != "" {
+		m = "." + m
+	}
+	return fmt.Sprintf("%s0x1%sp%+d", s, m, int(b>>52&0x7ff)-1023)
+}
+
+func p(name string, x float64) { fmt.Printf("%s %s %.17g\n", name, hexOf(x), x) }
+
+type cx struct{ re, im float64 }
+
+func c(name string, z cx) { p(name+".re", z.re); p(name+".im", z.im) }
+
+// stdlib/complex.ml, each OCaml operation rounded
+func mul(x, y cx) cx {
+	return cx{float64(x.re*y.re) - float64(x.im*y.im), float64(x.re*y.im) + float64(x.im*y.re)}
+}
+
+func div(x, y cx) cx {
+	if math.Abs(y.re) >= math.Abs(y.im) {
+		r := y.im / y.re
+		d := y.re + float64(r*y.im)
+		return cx{(x.re + float64(r*x.im)) / d, (x.im - float64(r*x.re)) / d}
+	}
+	r := y.re / y.im
+	d := y.im + float64(r*y.re)
+	return cx{(float64(r*x.re) + x.im) / d, (float64(r*x.im) - x.re) / d}
+}
+
+func norm(x cx) float64 { return libm.Hypot(x.re, x.im) }
+
+func cexp(x cx) cx {
+	e := libm.Exp(x.re)
+	return cx{float64(e * libm.Cos(x.im)), float64(e * libm.Sin(x.im))}
+}
+
+func clog(x cx) cx { return cx{libm.Log(norm(x)), libm.Atan2(x.im, x.re)} }
+
+func cpow(x, y cx) cx { return cexp(mul(y, clog(x))) }
+
+func csqrt(x cx) cx {
+	if x.re == 0 && x.im == 0 {
+		return cx{0, 0}
+	}
+	r, i := math.Abs(x.re), math.Abs(x.im)
+	var w float64
+	if r >= i {
+		q := i / r
+		w = float64(math.Sqrt(r) * math.Sqrt(float64(0.5*(1.0+math.Sqrt(1.0+float64(q*q))))))
+	} else {
+		q := r / i
+		w = float64(math.Sqrt(i) * math.Sqrt(float64(0.5*(q+math.Sqrt(1.0+float64(q*q))))))
+	}
+	if x.re >= 0 {
+		return cx{w, float64(0.5*x.im) / w}
+	}
+	if x.im >= 0 {
+		return cx{float64(0.5*i) / w, w}
+	}
+	return cx{float64(0.5*i) / w, -w}
+}
+
+func main() {
+	p("sin(-6.975216737651786)", libm.Sin(-6.975216737651786))
+	p("atan(2.0415188436342513)", libm.Atan(2.0415188436342513))
+	p("asin(0.6669098803912634)", libm.Asin(0.6669098803912634))
+	p("log1p(4.540215212262185)", libm.Log1p(4.540215212262185))
+	p("expm1(1.6054763628966084)", libm.Expm1(1.6054763628966084))
+	p("atan2(9.763006047407835,14.753874424874187)", libm.Atan2(9.763006047407835, 14.753874424874187))
+	p("exp(8.8710708860371)", libm.Exp(8.8710708860371))
+	p("exp2(-17.45019046364724)", libm.Exp2(-17.45019046364724))
+	p("expm1(-0.41097832930443723)", libm.Expm1(-0.41097832930443723))
+	p("log(12.337016040976827)", libm.Log(12.337016040976827))
+	p("log10(94.07030497861084)", libm.Log10(94.07030497861084))
+	p("log2(19.404573121562905)", libm.Log2(19.404573121562905))
+	p("log1p(0.6453068295132057)", libm.Log1p(0.6453068295132057))
+	p("cbrt(19.082793648883523)", libm.Cbrt(19.082793648883523))
+	p("sin(-6.991052276826407)", libm.Sin(-6.991052276826407))
+	p("cos(-3.236269415944272)", libm.Cos(-3.236269415944272))
+	p("tan(6.044833636975218)", libm.Tan(6.044833636975218))
+	p("asin(0.8491152729510516)", libm.Asin(0.8491152729510516))
+	p("acos(0.7405579222655259)", libm.Acos(0.7405579222655259))
+	p("atan(-3.8439228600741915)", libm.Atan(-3.8439228600741915))
+	p("sinh(0.00589679501953988)", libm.Sinh(0.00589679501953988))
+	p("cosh(3.251162864426387)", libm.Cosh(3.251162864426387))
+	p("tanh(-0.23753584030415265)", libm.Tanh(-0.23753584030415265))
+	p("asinh(-2.554867850124938)", libm.Asinh(-2.554867850124938))
+	p("acosh(11.746934898758933)", libm.Acosh(11.746934898758933))
+	p("atanh(0.15949237964462037)", libm.Atanh(0.15949237964462037))
+	p("erf(0.9897660928719736)", libm.Erf(0.9897660928719736))
+	p("erfc(2.633065888401691)", libm.Erfc(2.633065888401691))
+	p("pow(16.631751715038494,3.260921942730227)", libm.Pow(16.631751715038494, 3.260921942730227))
+	p("atan2(18.230687143363312,5.428666393637206)", libm.Atan2(18.230687143363312, 5.428666393637206))
+	p("hypot(3.5368782148238767,14.875717428326958)", libm.Hypot(3.5368782148238767, 14.875717428326958))
+	a, b := math.Float64frombits(0x3ff0000002000000), math.Float64frombits(0x3ff0000004000000) // 0x1.0000002p+0, 0x1.0000004p+0
+	p("a*a-b", float64(a*a)-b)
+	p("fma(a,a,-b)", math.FMA(a, a, -b))
+	p("rem(10.0,0.1)", math.Mod(10.0, 0.1))
+	c("mul(a+ai,a+ai)", mul(cx{a, a}, cx{a, a}))
+	c("div(1+2i,3+4i)", div(cx{1, 2}, cx{3, 4}))
+	c("exp(1+2i)", cexp(cx{1, 2}))
+	c("log(1+2i)", clog(cx{1, 2}))
+	c("pow(1+2i,0.5+0.25i)", cpow(cx{1, 2}, cx{0.5, 0.25}))
+	c("sqrt(1+2i)", csqrt(cx{1, 2}))
+}

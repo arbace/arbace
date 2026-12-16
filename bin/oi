@@ -17,6 +17,13 @@
 #                                  hash); OI_GO_SRC=DIR builds from a Go tree instead (development)
 #   bin/oi test                    go vet and go test on the printed package (its _test files' forms; the golden
 #                                  data in test/ocaml/oi/testdata/)
+#   bin/oi fma-check [--record]    queue 675 (674-Q3 (a), 674-Q4 (b)): oi's floats the reference's (OCaml on Alpine: C, unfused, musl's
+#                                  libm) on every host: tools/fmacheck over go/arbace/oi, oicapi and libm as printed (every float product
+#                                  a conversion of itself), its negative control (caml_mul_float's conversion taken out must be found),
+#                                  the driver's oi, oicapi and libm functions disassembled (no FMA instruction but at math.FMA's lines:
+#                                  Float.fma), and test/ocaml/fma/fma_bits.ml run natively equal to fma_bits.out, which
+#                                  fma_bits_derive.go.txt derives from go/arbace/libm; --record (the oracle tier) writes fma_bits.out from
+#                                  the pinned ocaml toplevel's run
 #   bin/oi run [--ocdump] FILE.ml [ARG...]
 #                                  FILE run on oi with the stdlib: typed and translated by Arbace (run-native's path, the default since
 #                                  2026-11-07); --ocdump: its Lambda dumped by the oracle's ocdump
@@ -738,9 +745,10 @@ forms_key() {
   if [ -n "${OI_GO_SRC:-}" ]; then
     find "$OI_GO_SRC" -name '*.go' -not -name '*_test.go' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1
   else
-    # the C API (go/arbace/oicapi) and ci's back end it loads the stubs into (go/arbace/ci, go/arbace/crt) are the driver's too
-    { find "$root/go/arbace/oi" "$root/go/arbace/oicapi" "$root/go/arbace/ci" "$root/go/arbace/crt" "$root/test/ocaml/oi" -type f | LC_ALL=C sort | xargs sha256sum
-      sha256sum "$root/go/arbace/oi.ae" "$root/go/arbace/oicapi.ae" "$root/go/arbace/ci.ae" "$root/go/arbace/crt.ae"; } | sha256sum | cut -d' ' -f1
+    # the C API (go/arbace/oicapi) and ci's back end it loads the stubs into (go/arbace/ci, go/arbace/crt) are the driver's too, and
+    # since queue 675 (674-Q3 (a)) the musl libm port go/arbace/libm, which the caml_*_float transcendentals call
+    { find "$root/go/arbace/oi" "$root/go/arbace/oicapi" "$root/go/arbace/ci" "$root/go/arbace/crt" "$root/go/arbace/libm" "$root/test/ocaml/oi" -type f | LC_ALL=C sort | xargs sha256sum
+      sha256sum "$root/go/arbace/oi.ae" "$root/go/arbace/oicapi.ae" "$root/go/arbace/ci.ae" "$root/go/arbace/crt.ae" "$root/go/arbace/libm.ae"; } | sha256sum | cut -d' ' -f1
   fi
 }
 
@@ -749,18 +757,18 @@ cmd_build() {
   local key; key=$(forms_key)
   if [ -x "$EXE" ] && [ "$(cat "$OI_DIR/bin/key" 2>&1)" = "$key" ]; then return 0; fi
   local mod=$OI_DIR/mod
-  rm -rf "$mod"; mkdir -p "$mod/oi/cmd/oi" "$mod/oicapi" "$mod/ci" "$mod/crt"
+  rm -rf "$mod"; mkdir -p "$mod/oi/cmd/oi" "$mod/oicapi" "$mod/ci" "$mod/crt" "$mod/libm"
   printf 'module arbace\n\ngo 1.27\n' > "$mod/go.mod"
   if [ -n "${OI_GO_SRC:-}" ]; then
     cp "$OI_GO_SRC"/oi/*.go "$mod/oi/"; rm -f "$mod"/oi/*_test.go
     cp "$OI_GO_SRC"/oi/cmd/oi/*.go "$mod/oi/cmd/oi/"
-    for p in oicapi ci crt; do cp "$OI_GO_SRC/$p"/*.go "$mod/$p/"; rm -f "$mod/$p"/*_test.go; done
+    for p in oicapi ci crt libm; do cp "$OI_GO_SRC/$p"/*.go "$mod/$p/"; rm -f "$mod/$p"/*_test.go; done
   else
     local exe; exe=$(arbace_exe)
     ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/go/arbace/oi.ae" "$mod/oi" > "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print go/arbace/oi"; }
     ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/test/ocaml/oi/cmd.ae" "$mod/oi/cmd/oi" >> "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print the driver"; }
     local p
-    for p in oicapi ci crt; do
+    for p in oicapi ci crt libm; do
       ARBACE_HOST_EXE=$exe GOMAXPROCS=4 "$root/bin/repr-go" print "$root/go/arbace/$p.ae" "$mod/$p" >> "$OI_DIR/print.log" 2>&1 || { cat "$OI_DIR/print.log" >&2; die "print go/arbace/$p"; }
     done
   fi
@@ -774,6 +782,66 @@ cmd_test() {
   cmd_build
   (cd "$OI_DIR/mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" vet ./oi/... && \
     GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi)
+}
+
+# fma_check [--record]: bin/oi fma-check (queue 675, si's and pyi's fma-check's way)
+fma_check() {
+  local go=${ARBACE_GOROOT:-/root/tamago-go} d=$OI_DIR/fma m=$OI_DIR/mod fx=$root/test/ocaml/fma/fma_bits.ml p f e n
+  local want=$root/test/ocaml/fma/fma_bits.out
+  if [ "${1:-}" = --record ]; then
+    command -v ocaml > /dev/null || die "fma-check --record: no ocaml (the oracle's, at its pin: bin/repr-ocaml apks)"
+    local v; v=$(ocaml -version | grep -o '[0-9][0-9.]*$'); [ "$v" = "$(cat "$root/tools/ocdump/OCAML_VERSION")" ] || die "fma-check --record: ocaml is $v, not the pin"
+    (cd "$(dirname "$fx")" && ocaml "$(basename "$fx")") > "$want.new" || die "fma-check --record: ocaml failed"
+    mv "$want.new" "$want"; echo "fma-check: $want recorded from ocaml $v's run ($(wc -l < "$want") lines)"
+  fi
+  cmd_stdlib > "$OI_DIR/stdlib.log"; cmd_build
+  rm -rf "$d"; mkdir -p "$d/mod/oi" "$d/mod/oicapi" "$d/control" "$d/derive" "$d/run"
+  (cd "$root/tools/fmacheck" && GOROOT=$go GOCACHE=$OI_DIR/gocache CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOWORK=off \
+     "$go/bin/go" build -o "$d/fmacheck" .) || die "fma-check: building tools/fmacheck"
+  # the module's other packages linked (fmacheck's importer reads them from source), oi's and oicapi's linux files copied
+  printf 'module arbace\n\ngo 1.27\n' > "$d/mod/go.mod"; cp "$d/mod/go.mod" "$d/control/"
+  for p in ci crt libm; do ln -s "$m/$p" "$d/mod/"; ln -s "$m/$p" "$d/control/"; done
+  for p in oi oicapi; do
+    for f in $(cd "$m" && GOROOT=$go GOOS=linux GOARCH=amd64 CGO_ENABLED=0 GOTOOLCHAIN=local GOFLAGS= GOWORK=off GOPROXY=off "$go/bin/go" list -f '{{join .GoFiles " "}}' "./$p/"); do
+      cp "$m/$p/$f" "$d/mod/$p/"
+    done
+  done
+  for p in oi oicapi libm; do
+    (cd "$d/mod" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" "./$p") || die "fma-check: a product of $p may fuse (tools/fmacheck -w)"
+  done
+  # the control: caml_mul_float's float64(x * y) as x * y must be found
+  cp -r "$d/mod/oi" "$d/mod/oicapi" "$d/control/"
+  sed -i 's/f2("caml_mul_float", func(x, y float64) float64 { return float64(x \* y) })/f2("caml_mul_float", func(x, y float64) float64 { return x * y })/' "$d/control/oi/ext_num.go"
+  cmp -s "$d/control/oi/ext_num.go" "$d/mod/oi/ext_num.go" && die "fma-check: the control's change was not made (ext_num.go)"
+  if (cd "$d/control" && GOROOT=$go GOFLAGS= GOWORK=off GOPROXY=off "$d/fmacheck" ./oi > "$d/control.log" 2>&1); then
+    die "fma-check: the control passed: fmacheck did not find caml_mul_float's unconverted product"; fi
+  grep -q 'ext_num.go:.*x \* y$' "$d/control.log" || die "fma-check: the control failed otherwise ($d/control.log)"
+  echo "fma-check: the control (caml_mul_float's product unconverted) found by fmacheck, as it must"
+  # the driver's FMA instructions (objdump's FILE:LINE) allowed only where the line calls math.FMA (caml_fma_float)
+  "$go/bin/go" tool objdump -s '^arbace/(oi|oicapi|libm)\.' "$EXE" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' | sort | uniq -c > "$d/fma.txt" || true
+  local bad=0 allowed="" file line src
+  while read -r n e; do
+    file=${e%:*}; line=${e##*:}
+    src=""; for p in oi oicapi libm; do if [ -z "$src" ] && [ -f "$m/$p/$file" ]; then src=$(sed -n "${line}p" "$m/$p/$file"); fi; done
+    if [[ $src == *math.FMA\(* ]]; then allowed+=" $e ($n)"; else echo "fma-check: $n fused instructions at $e: $src" >&2; bad=1; fi
+  done < "$d/fma.txt"
+  [ $bad = 0 ] || die "fma-check: fused multiply-adds in $EXE's oi, oicapi and libm functions ($d/fma.txt)"
+  echo "fma-check: tools/fmacheck finds every product of go/arbace/oi, oicapi and libm converted; the driver has no FMA instruction in their functions but math.FMA's:${allowed:- none}"
+  # the fixture: the derivation and the native run each equal to fma_bits.out
+  printf 'module arbace\n\ngo 1.27\n' > "$d/derive/go.mod"; ln -s "$m/libm" "$d/derive/libm"
+  cp "$root/test/ocaml/fma/fma_bits_derive.go.txt" "$d/derive/main.go"
+  (cd "$d/derive" && GOROOT=$go GOCACHE=$OI_DIR/gocache CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOWORK=off GOPROXY=off \
+     "$go/bin/go" run .) > "$d/derived.out" || die "fma-check: the derivation did not run"
+  cmp -s "$want" "$d/derived.out" || { diff "$want" "$d/derived.out" | head -10 >&2; die "fma-check: fma_bits_derive.go.txt's output differs from fma_bits.out"; }
+  ARBACE_HOST_EXE=$(arbace_exe) typer_ns lambda --simplify --stdlib "$(native_dir)" --file fma_bits.ml "$fx" > "$d/run/$(unit_of "$fx").ae" \
+    || die "fma-check: the fixture does not type natively"
+  local rc=0; (cd "$d/run" && "$EXE" run "$LIB" "$d/run/$(unit_of "$fx").ae") > "$d/run.out" 2>&1 || rc=$?
+  [ $rc = 0 ] || { head -5 "$d/run.out" >&2; die "fma-check: the fixture on oi exited $rc"; }
+  if ! cmp -s "$want" "$d/run.out"; then
+    diff "$want" "$d/run.out" | head -20 >&2
+    die "fma-check: the fixture on oi differs from fma_bits.out in $(diff "$want" "$d/run.out" | grep -c '^>') lines"
+  fi
+  echo "fma-check: test/ocaml/fma/fma_bits.ml on oi prints fma_bits.out, $(wc -l < "$want") lines, as the derivation does"
 }
 
 # dump OUT FILE.ml [FLAGS...]: FILE's Lambda as ocamlc would compile it with FLAGS
@@ -2133,12 +2201,13 @@ c2_programs() {
 }
 
 # c2_capi_main: C2/capi-main, the main's tree with the C API (OC215 (a)): test/ocaml/o2j/capi (capi.go and the package's listing with
-# it) and the packages arbace/oi and arbace/oicapi as Go forms (j2g copies ci and crt into every program itself)
+# it) and the packages arbace/oi and arbace/oicapi as Go forms (j2g copies ci and crt into every program itself), with the musl libm
+# port arbace/libm oi imports (queue 675)
 c2_capi_main() {
   local m=$C2/capi-main p
   rm -rf "$m"; mkdir -p "$m/go/arbace"
   cp -r "$root/test/ocaml/o2j/capi/go" "$m/"
-  for p in oi oicapi; do
+  for p in oi oicapi libm; do
     cp "$root/go/arbace/$p.ae" "$m/go/arbace/"
     mkdir -p "$m/go/arbace/$p"; cp "$root/go/arbace/$p"/*.ae "$m/go/arbace/$p/"
   done
@@ -2386,6 +2455,7 @@ case $cmd in
   stdlib) [ $# -eq 0 ] || [ "$1" = --ocamlc ] || die "usage: bin/oi stdlib [--ocamlc]"; cmd_stdlib ;;
   build) cmd_build ;;
   test) cmd_test ;;
+  fma-check) fma_check "$@" ;;
   run) if [ "${1:-}" = --ocdump ]; then shift; cmd_run "$@"; else cmd_run_native "$@"; fi ;;
   run-native) cmd_run_native "$@" ;;
   depend) cmd_depend "$@" ;;
