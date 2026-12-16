@@ -106,11 +106,20 @@ static void through(int *p, struct rec *r, long *l) {
 }
 
 /* updates of Go values: array elements, struct members, bit-fields, an array in a struct */
-struct bits { unsigned lo : 3; int mid : 5; unsigned long wide : 40; char tag; short arr[3]; };
+struct bits { unsigned lo : 3; int mid : 5; unsigned long wide : 20; char tag; short arr[3]; };
+/* machine today: a bit-field of more than 32 bits has no Go struct (a frame struct of no Go value) */
+struct wide { unsigned lo : 3; unsigned long w : 40; };
+
+static unsigned long wide_bits(unsigned long k) {
+  struct wide x = { 5, 0xffffffffffUL };
+  x.w += k; x.lo++;
+  printf("wide_bits %lu %u\n", (unsigned long)x.w, x.lo);
+  return x.w;
+}
 
 static int go_values(int k) {
   int a[5] = { 1, 2, 3, 4, 5 };
-  struct bits b = { 5, -3, 0xffffffffffUL, 'x', { 10, 20, 30 } };
+  struct bits b = { 5, -3, 0xfffffUL, 'x', { 10, 20, 30 } };
   a[k] += 10; a[k + 1] <<= 3; a[0]--; ++a[1]; a[4] %= 3;
   int old = a[2]++;
   b.lo += 4; b.mid -= 20; b.wide += 2; b.tag++; b.arr[k] *= -2; b.arr[2] >>= 1;
@@ -151,6 +160,7 @@ int main(void) {
   through(is, rs, ls);
   through(is + 3, rs + 2, ls + 4);
   printf("go_values %d %d\n", go_values(1), go_values(2));
+  printf("wide_bits %lu\n", wide_bits(3));
   printf("scalars %a\n", scalars(1, -5, 250, -300, 60000, -70000, 3000000000u, -1L, 1UL << 50, 0.3f, 1.0 / 3));
   return 0;
 }

@@ -398,8 +398,8 @@
 
 (def raiser-ops
   "The operations arbace.kernel.cgo's plain tier translates (its op-value*, stmt-of, block-stmts and plain-fn cases, read at
-  2ca2bcaab): every other operation sends its function to the machine tier."
-  '#{unit.defn unit.directive type.tag type.layout core.lit core.enum-ref num.conv num.arith num.unary num.not num.cmp
+  2ca2bcaab, with core.builtin since b85f83730): every other operation sends its function to the machine tier."
+  '#{core.builtin unit.defn unit.directive type.tag type.layout core.lit core.enum-ref num.conv num.arith num.unary num.not num.cmp
      flat.offset flat.ptr-diff flat.addr flat.decay core.query core.init-list place.ref flat.deref place.index place.member
      place.arrow flat.string flat.load flat.store flat.update place.local place.param place.init core.call core.call-indirect
      scf.scope scf.if scf.for scf.switch scf.and scf.or scf.elvis scf.comma scf.yield core.return scf.break scf.continue
@@ -411,7 +411,7 @@
   (let [t (un t) kd (:k t)]
     (case kd
       :bool "bool" (:char :schar) "s8" :uchar "u8" :short "s16" :ushort "u16" :int "s32" :uint "u32" (:long :llong) "s64"
-      (:ulong :ullong) "u64" :float "f32" :double "f64" (:ptr :nullptr) "ptr"
+      (:ulong :ullong) "u64" :float "f32" :double "f64" :ldouble "f80" (:ptr :nullptr) "ptr"
       :enum (let [u (:under (rec-of recs t))] (if (map? u) (tclass recs u) "enum"))
       (if kd (name kd) "none"))))
 
@@ -419,31 +419,45 @@
   "A pointee's or an element's size class: 1, 2, 4, 8, or agg (a struct, a union, an array)."
   [recs t]
   (case (tclass recs t)
-    ("bool" "s8" "u8") "1" ("s16" "u16") "2" ("s32" "u32" "f32") "4" ("s64" "u64" "f64" "ptr") "8" "agg"))
+    ("bool" "s8" "u8") "1" ("s16" "u16") "2" ("s32" "u32" "f32") "4" ("s64" "u64" "f64" "ptr") "8" "f80" "16" "agg"))
 
 (def ^:private int-classes ["s8" "u8" "s16" "u16" "s32" "u32" "s64" "u64"])
 (def ^:private arith-classes ["s32" "u32" "s64" "u64"])
 (def ^:private scalar-classes (into ["bool"] (concat int-classes ["f32" "f64"])))
 (def ^:private int-heads '[+ - * / % << >> bit-and bit-or bit-xor])
 (def ^:private sizes ["1" "2" "4" "8" "agg"])
+(def ^:private builtin-names
+  "The builtins the coverage asks for: the bit builtins at each width, the atomics (__atomic_*, _n and generic, and __sync_*)."
+  (concat (for [b ["clz" "ctz" "popcount" "parity" "ffs"] w ["" "l" "ll"]] (str "__builtin_" b w))
+          ["__builtin_bswap16" "__builtin_bswap32" "__builtin_bswap64" "__builtin_expect"]
+          (for [o ["load_n" "store_n" "exchange_n" "compare_exchange_n" "load" "store" "exchange" "fetch_add" "fetch_sub"
+                   "fetch_and" "fetch_or" "fetch_xor" "fetch_nand" "add_fetch" "sub_fetch" "and_fetch" "or_fetch" "xor_fetch"
+                   "nand_fetch" "thread_fence"]]
+            (str "__atomic_" o))
+          (for [o ["fetch_and_add" "fetch_and_sub" "fetch_and_or" "fetch_and_and" "fetch_and_xor" "add_and_fetch" "sub_and_fetch"
+                   "val_compare_and_swap" "bool_compare_and_swap" "lock_test_and_set" "lock_release" "synchronize"]]
+            (str "__sync_" o))))
 
 (def variant-universe
   "Every attribute value the coverage asks for, by operation: what C can write in a plain function."
   (into (sorted-map)
-        {"num.arith" (concat (for [h int-heads c arith-classes] (str h " " c)) (for [h '[+ - * /] c ["f32" "f64"]] (str h " " c)))
-         "num.unary" (concat (for [h '[- + bit-not] c arith-classes] (str h " " c)) (for [h '[- +] c ["f32" "f64"]] (str h " " c)))
-         "num.cmp" (for [h '[== != < <= > >=] c (conj arith-classes "f32" "f64" "ptr")] (str h " " c))
+        {"num.arith" (concat (for [h int-heads c arith-classes] (str h " " c)) (for [h '[+ - * /] c ["f32" "f64" "f80"]] (str h " " c)))
+         "num.unary" (concat (for [h '[- + bit-not] c arith-classes] (str h " " c)) (for [h '[- +] c ["f32" "f64" "f80"]] (str h " " c)))
+         "num.not" (conj scalar-classes "f80" "ptr")
+         "num.cmp" (for [h '[== != < <= > >=] c (conj arith-classes "f32" "f64" "f80" "ptr")] (str h " " c))
          "num.conv" (concat (for [a scalar-classes b scalar-classes :when (not= a b)] (str a "->" b))
+                            (for [a scalar-classes] (str a "->f80")) (for [b scalar-classes] (str "f80->" b))
                             ["ptr->s64" "ptr->u64" "s64->ptr" "u64->ptr" "ptr->bool" "->void"])
          "flat.offset" (for [h '[+ -] z sizes] (str h " " z))
          "flat.ptr-diff" sizes
          "flat.update" (concat (for [h int-heads c int-classes] (str "set!" h " " c))
-                               (for [h '[+ - * /] c ["f32" "f64"]] (str "set!" h " " c))
-                               (for [h '[inc! dec! pre-inc! pre-dec!] c (concat int-classes ["f32" "f64"] (map #(str "ptr" %) sizes))]
+                               (for [h '[+ - * /] c ["f32" "f64" "f80"]] (str "set!" h " " c))
+                               (for [h '[inc! dec! pre-inc! pre-dec!] c (concat int-classes ["f32" "f64" "f80"] (map #(str "ptr" %) sizes))]
                                  (str h " " c))
                                (for [h '[+ -] z sizes] (str "set!" h " ptr" z)))
-         "flat.load" (conj scalar-classes "ptr" "struct" "union")
-         "flat.store" (conj scalar-classes "ptr" "struct" "union")
+         "core.builtin" builtin-names
+         "flat.load" (conj scalar-classes "f80" "ptr" "struct" "union")
+         "flat.store" (conj scalar-classes "f80" "ptr" "struct" "union")
          "place.index" sizes
          "scf.and" ["2" "3" "4+"]
          "scf.or" ["2" "3" "4+"]
@@ -451,11 +465,11 @@
          "scf.if" ["statement" "statement with else" "value"]}))
 
 (defn- fold-head
-  "An inner step of an operator's fold (:c.fold): its outer operation's head, through the uses us."
+  "An inner step of an operator's fold (:c.fold): its outer operation's head, through the uses us (and a conversion between)."
   [^HashMap us o]
   (loop [o o i 0]
     (let [a (attrs o)]
-      (if (and (:c.fold a) (< i 1000))
+      (if (and (or (:c.fold a) (= "num.conv" (oname o))) (< i 1000))
         (if-let [[u] (first (.get us (first (results o))))] (recur u (inc i)) nil)
         (un (:c.head a))))))
 
@@ -467,6 +481,8 @@
         src (fn [i] (when-let [v (nth (operands o) i nil)] (when-let [p (.get prod v)] (:c.type (attrs p)))))]
     (case n
       ("num.arith" "num.unary") [(str h " " (cl t))]
+      "num.not" [(cl (src 0))]
+      ("core.builtin" "core.call") (let [c (callee o)] (when (and c (re-find #"^__(builtin|atomic|sync)_" c)) [["core.builtin" c]]))
       "num.cmp" [(str h " " (cl (or (:c.op-type a) (src 0))))]
       "num.conv" [(if (empty? (operands o))
                     "->void"
@@ -511,7 +527,7 @@
                 (-> acc
                     (update :fns inc)
                     (update :ops add-all (map (fn [o] [(oname o) 1]) ops))
-                    (update :variants add-all (for [o ops v (variants recs prod us o)] [[(oname o) v] 1])))))
+                    (update :variants add-all (for [o ops v (variants recs prod us o)] [(if (vector? v) v [(oname o) v]) 1])))))
             {:ops {} :variants {} :fns 0} defs)))
 
 (defn- ops-main [root list cgo-tsv threads]

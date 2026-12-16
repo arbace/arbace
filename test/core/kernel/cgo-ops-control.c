@@ -15,6 +15,8 @@ static int t(int v) {
   return v;
 }
 
+static int pair(int x, int y) { return x * 10 + y; }
+
 static void logic(int a, int b) {
   int r;
   r = t(a) && t(b); printf("| and2 %d\n", r);
@@ -31,6 +33,8 @@ static void logic(int a, int b) {
   if (t(a) && t(b)) printf("| if-and\n"); else printf("| else-and\n");
   if (t(a) || t(b) || t(0)) printf("| if-or\n");
   while (t(a) && trace < 0) printf("never\n");
+  printf("| args %d %d %d\n", t(1), t(2), t(a + 3));   /* ci evaluates the arguments right to left */
+  printf("| pair %d\n", pair(t(4), t(b + 5)));
   printf("| trace %d\n", trace);
 }
 
@@ -131,13 +135,46 @@ static unsigned word_bits(float f) {
   return u;
 }
 
+/* a union value assigned (in the C frame) */
+static int union_copy(float f) {
+  union word w, w2;
+  w.f = f;
+  w2 = w;
+  w2.u ^= 0xff;
+  printf("union_copy %08x %d\n", w2.u, w2.i);
+  return w2.i;
+}
+
+/* machine today: a union initialized from a union value ("a union initialized") */
+static int union_init(union word w) {
+  union word w3 = w;
+  printf("union_init %d\n", w3.i);
+  return w3.i;
+}
+
+/* a union value passed to a function */
+static int union_pass(int k) {
+  union word w;
+  w.i = k;
+  return union_init(w) + 1;
+}
+
 static long vla(int n) {
+  int m = n + 1;
   int v[n];
-  long w[n + 1];
+  long w[m];
   for (int i = 0; i < n; i++) v[i] = i * i - 3;
   for (int i = 0; i <= n; i++) w[i] = i ? w[i - 1] * 2 + v[i - 1] : 1;
-  printf("vla %d %ld %d\n", v[n - 1], w[n], (int)sizeof v);
+  printf("vla %d %ld\n", v[n - 1], w[n]);
   return w[n];
+}
+
+/* machine today: a VLA sized by an expression (not a name or a constant), and a VLA's sizeof (no constant) */
+static int vla_expr(int n) {
+  short v[n * 2];
+  for (int i = 0; i < n * 2; i++) v[i] = (short)(i * 1000);
+  printf("vla_expr %d %d\n", v[n * 2 - 1], (int)sizeof v);
+  return v[n];
 }
 
 static int hits;              /* a file-scope static, a Go variable */
@@ -153,6 +190,13 @@ static int stat(int k) {
   last = k;
   printf("stat %d %d %ld %ld %ld\n", calls, hits, prev, table[0], table[k & 3]);
   return calls;
+}
+
+static int nots(signed char c, unsigned char uc, short s, unsigned short us) {
+  struct local { char a; short b; } l = { c, s };   /* a tag declared in a function */
+  int r = !c + 2 * !uc + 4 * !s + 8 * !us + 16 * !l.a + 32 * !l.b;
+  printf("nots %d\n", r);
+  return r;
 }
 
 static int sq(int x) { return x * x; }
@@ -187,12 +231,14 @@ int main(void) {
   show(a); show(b); show(c);
   struct pt p = pt_add(a.a, c.b);
   printf("pt %d %d\n", p.x, p.y);
-  printf("word %u %u\n", word_bits(1.0f), word_bits(-0.1f));
-  printf("vla %ld %ld\n", vla(1), vla(9));
+  printf("word %u %u %d\n", word_bits(1.0f), word_bits(-0.1f), union_copy(2.5f));
+  printf("union_init %d\n", union_pass(77));
+  printf("vla %ld %ld %d\n", vla(1), vla(9), vla_expr(20));
   for (int k = 0; k < 4; k++) stat(k * 3);
   printf("hits %d\n", hits);
   printf("indirect %d %d\n", indirect(3), indirect(4));
   printf("frame %d\n", frame(6));
+  printf("nots %d %d\n", nots(0, 1, 0, 2), nots(-1, 0, 3, 0));
   printf("sizeof %d %d %d\n", (int)sizeof(struct shape), (int)sizeof a.tag, (int)sizeof(union word));
   return 0;
 }
