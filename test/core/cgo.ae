@@ -9,16 +9,18 @@
     keeps ci's class (CI-CLASSES, test/c/divergences.edn): :ci-record. Every other non-pass takes the first class of
     CGO-CLASSES (test/core/cgo-divergences.edn) whose :match finds \"RESULT REASON\". It fails (exit 1) on: a test ci's record
     passes that does not pass, unless its class is of :kind :design (cgo-bounds, CR4b-Q8 (a)); a non-pass of no class; the
-    idiom bar broken in a package (§14.7 with CR4b-Q9 (c): gofmt changes a file, vet's \"unreachable code\" in a plain
+    idiom bar broken in a package (§14.7 with CR4b-Q9 (c) and Q12 (b): gofmt changes a file, a vet finding in a plain
     function, the package's vet findings above cf2g's, the program's own functions' findings neither fewer than cf2g's nor
-    none); a row CGO-RECORD (test/core/kernel/cgo-results-ARCH.edn) passes that does not pass now; one of its rows absent
+    none while a plain function holds a finding; short of Q9 (c) with every finding in machine functions, the package is the
+    idiom gap cgo-vet-machine, printed with its evidence and counted, not failing); a row CGO-RECORD (test/core/kernel/cgo-results-ARCH.edn) passes that does not pass now; one of its rows absent
     (not --subset); a :run control of test/c/controls.edn whose subject ran that passes. --record writes CGO-RECORD (not
     with --subset). Prints a line a corpus, the total, the FAIL lines.
 
   controls ROOT OUT
     The controls' programs (slice 4, §10.4's style): test/core/kernel/c-sample.c translated (arbace.kernel.cgo) into OUT/base
     (prog.go, prog.nodes, own.txt, own-cf2g.txt, cf2g/prog.go), OUT/const (twice's constant 2 made 3 in its Go forms) and
-    OUT/unreach (a panic before twice's first statement), which the driver measures, builds and runs; and judged here:
+    OUT/unreach (a panic before twice's first statement) and OUT/plainvet (a self-assignment of twice's parameter, a vet
+    finding in a plain function), which the driver measures, builds and runs; and judged here:
     type (an integer constant of twice's made a string in the forms: goi's checker must report it) and admit (cstruct-cases.c's
     walk, whose local's address escapes, admitted at P2 by force: the census of the unit must refuse it). OUT/controls.tsv:
     NAME ok|FAIL MESSAGE."
@@ -42,7 +44,9 @@
 (defn- rung-v [s] (if-let [m (and s (re-matches #"([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)" s))] (mapv #(Long/parseLong %) (rest m)) [0 0 0 0]))
 
 ;; the row: ID STAGE PLAIN TOTAL RUNGS CENSUS GOI GOFMT VET VETB OWN OWNB UNREACH BUILD RUN-STATUS SHA BYTES FAULT SECONDS DETAIL
-(def ^:private cols [:id :stage :plain :total :rungs :census :goi :gofmt :vet :vetb :own :ownb :unreach :build :st :sum :bytes :fault :secs :detail])
+;; PLAIN-FINDINGS MACHINE-FINDINGS (NAME:N,... or -)
+(def ^:private cols [:id :stage :plain :total :rungs :census :goi :gofmt :vet :vetb :own :ownb :unreach :build :st :sum :bytes :fault :secs :detail
+                     :pf :mach])
 (defn- row-map [r] (zipmap cols (concat r (repeat ""))))
 
 (defn- outcome
@@ -64,17 +68,35 @@
   (let [s (str (name r) " " reason)]
     (some (fn [c] (when (some #(re-find % s) (:match c)) c)) classes)))
 
+(defn- measured? [{:keys [stage build]}] (and (#{"ok" "goi-error"} stage) (= "ok" build)))
+
+(defn- own-short?
+  "Q9 (c) not met: the own functions' findings neither fewer than cf2g's nor none."
+  [{:keys [own ownb]}]
+  (let [o (longv own) ob (longv ownb)] (boolean (and o ob (not (or (zero? o) (< o ob)))))))
+
+(defn- vet-machine
+  "CR4b-Q12 (b): the evidence of a package short of Q9 (c) whose findings all stand in machine functions (no plain function
+  holds one): the machine functions with their counts, else nil."
+  [{:keys [pf mach] :as m}]
+  (when (and (measured? m) (own-short? m) (= 0 (longv pf)))
+    (str "own " (:own m) ", cf2g's " (:ownb m) ", all in machine functions: " (if (str/blank? mach) "-" mach))))
+
 (defn- idiom-bars
-  "The idiom bar's breaks of a measured row that built (§14.7, CR4b-Q9 (c)): [WHY ...]."
-  [{:keys [stage gofmt vet vetb own ownb unreach build]}]
-  (when (and (#{"ok" "goi-error"} stage) (= "ok" build))
-    (let [[gf v vb o ob u] (map longv [gofmt vet vetb own ownb unreach])]
+  "The idiom bar's breaks of a measured row that built (§14.7, CR4b-Q9 (c) and Q12 (b)): [WHY ...]. The bar fails on gofmt, a
+  finding in a plain function, a package above cf2g's, and the own functions short of Q9 (c) while a plain function holds a
+  finding (with none there, the package is cgo-vet-machine: classed, not failing). A row of no PLAIN-FINDINGS column (written
+  before Q12) is held to Q9 (c) alone."
+  [{:keys [gofmt vet vetb unreach pf] :as m}]
+  (when (measured? m)
+    (let [[gf v vb u p] (map longv [gofmt vet vetb unreach pf])]
       (cond-> []
         (and gf (pos? gf)) (conj (str "gofmt changes " gf " file(s)"))
-        (and u (pos? u)) (conj (str u " unreachable code finding(s) in a plain function"))
+        (and p (pos? p)) (conj (str p " vet finding(s) in a plain function" (when (and u (pos? u)) (str ", " u " of them unreachable code"))))
+        (and (nil? p) u (pos? u)) (conj (str u " unreachable code finding(s) in a plain function"))
         (and v vb (neg? v)) (conj "vet: the package does not type-check")
         (and v vb (>= v 0) (> v vb)) (conj (str "vet " v " above cf2g's " vb " (Q9 (c): the package not above)"))
-        (and o ob (not (or (zero? o) (< o ob)))) (conj (str "own functions' vet " o ", cf2g's " ob " (Q9 (c): fewer, or none)"))))))
+        (and (own-short? m) (or (nil? p) (pos? p))) (conj (str "own functions' vet " (:own m) ", cf2g's " (:ownb m) " (Q9 (c): fewer, or none) while a plain function holds a finding"))))))
 
 (defn- pct [a b] (if (zero? (long b)) "-" (format "%.1f%%" (/ (* 100.0 (double a)) (double b)))))
 
@@ -88,19 +110,24 @@
      :gofmt-changed (count (filter #(some-> (longv (:gofmt %)) pos?) ms))
      :vet [(s :vet) (s :vetb)] :vet-above (count (filter #(let [v (longv (:vet %)) b (longv (:vetb %))] (and v b (> v b))) ms))
      :own [(s :own) (s :ownb)] :own-fewer-or-none (count (filter #(let [o (longv (:own %)) b (longv (:ownb %))] (and o b (or (zero? o) (< o b)))) ms))
-     :unreach (count (filter #(some-> (longv (:unreach %)) pos?) ms)) :measured (count ms)}))
+     :unreach (count (filter #(some-> (longv (:unreach %)) pos?) ms))
+     :plain-findings (count (filter #(some-> (longv (:pf %)) pos?) ms))
+     :vet-machine (count (filter #(:vet-machine %) rows)) :measured (count ms)}))
 
-(defn- line [label {:keys [n pass classes plain total rungs gofmt-changed vet vet-above own own-fewer-or-none unreach measured]}]
-  (format "%-24s %5d tests, %5d pass; %s; plain %d of %d (%s), P3/P2/P1/M %s; gofmt changed %d; vet %d (cf2g %d), above in %d; own %d (cf2g %d), fewer or none in %d of %d; unreach %d"
+(defn- line [label {:keys [n pass classes plain total rungs gofmt-changed vet vet-above own own-fewer-or-none unreach plain-findings vet-machine measured]}]
+  (format "%-24s %5d tests, %5d pass; %s; plain %d of %d (%s), P3/P2/P1/M %s; gofmt changed %d; vet %d (cf2g %d), above in %d; own %d (cf2g %d), fewer or none in %d of %d; cgo-vet-machine %d; a finding in a plain function in %d (unreachable %d)"
           label n pass (if (empty? classes) "no class" (str/join ", " (map (fn [[k v]] (str (name k) " " v)) (sort-by (comp - val) classes))))
           plain total (pct plain total) (str/join "/" rungs) gofmt-changed (first vet) (second vet) vet-above (first own) (second own)
-          own-fewer-or-none measured unreach))
+          own-fewer-or-none measured vet-machine plain-findings unreach))
 
 (defn- counts-of [{:keys [plain total rungs goi gofmt vet vetb own ownb unreach]}]
   (into {} (remove (comp nil? val)
                    {:plain (longv plain) :total (longv total) :rungs (when (seq rungs) (when (not= "-" rungs) (rung-v rungs)))
                     :goi (longv goi) :gofmt (longv gofmt) :vet (when (longv vet) [(longv vet) (longv vetb)])
                     :own (when (longv own) [(longv own) (longv ownb)]) :unreach (longv unreach)})))
+
+(defn- counts+ [m] (cond-> (counts-of m) (longv (:pf m)) (assoc :plain-findings (longv (:pf m)))
+                     (and (not (str/blank? (:mach m))) (not= "-" (:mach m))) (assoc :machine-findings (:mach m))))
 
 (defn- judge [[work reff cirecf cgoclf ciclf arch cgorecf & more]]
   (let [record (some #{"--record"} more)
@@ -124,7 +151,7 @@
                                       :else (klass cgocl [id res reason]))]]
                     {:id id :m m :result (if (= :pass res) :pass :fail) :raw res :reason reason :class c
                      :ci (second cr) :ci-class (when (and cr (not= :pass (second cr))) (ci-class cr))
-                     :bars (idiom-bars m)}))
+                     :bars (idiom-bars m) :vet-machine (vet-machine m)}))
         old (let [f (java.io.File. ^String cgorecf)] (when (.exists f) (:tests (read-string (slurp f)))))
         in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
         now (into {} (map (juxt :id identity) rows))
@@ -149,8 +176,10 @@
                  [id "control passed (test/c/controls.edn)"]))
         improved (for [[id r] old-in :let [n (get now id)] :when (and n (not= :pass r) (= :pass (:result n)))] id)]
     (spit (str work "/results.edn")
-          (str "[\n" (str/join "\n" (map (fn [{:keys [id result class reason ci-class]}]
-                                           (pr-str [id result (some-> class :id) (if (= :pass result) "" reason) ci-class])) rows)) "\n]\n"))
+          (str "[\n" (str/join "\n" (map (fn [{:keys [id result class reason ci-class vet-machine]}]
+                                           (pr-str (cond-> [id result (some-> class :id) (if (= :pass result) "" reason) ci-class]
+                                                     vet-machine (conj :cgo-vet-machine vet-machine)))) rows)) "\n]\n"))
+    (doseq [{:keys [id vet-machine]} rows :when vet-machine] (println (str "   cgo-vet-machine " id ": " vet-machine)))
     (doseq [c corpora :let [rs (filter #(str/starts-with? (:id %) (str c "/")) rows)] :when (seq rs)]
       (println (line c (sums rs))))
     (let [t (sums rows)]
@@ -162,11 +191,12 @@
                    ";; package (cf2g's with its plain functions printed from the structured unit) built and run, judged as ci's check judges\n"
                    ";; a run; [ID RESULT CLASS COUNTS], the classes test/core/cgo-divergences.edn's (:ci-record: ci's own record does not\n"
                    ";; pass it, ci's class beside); the idiom counts as bin/lib/core/go-idiom measures them (vet [ours cf2g's], own: the\n"
-                   ";; program's own functions'). Generated.\n"
+                   ";; program's own functions'; :idiom :cgo-vet-machine: CR4b-Q12 (b), its :machine-findings the evidence). Generated.\n"
                    (pr-str (assoc (dissoc t :measured) :arch arch)) "\n"
                    "{:tests [\n"
-                   (str/join "\n" (map (fn [{:keys [id result class ci-class m]}]
-                                         (pr-str (cond-> [id result (some-> class :id) (counts-of m)] ci-class (conj ci-class)))) (sort-by :id rows)))
+                   (str/join "\n" (map (fn [{:keys [id result class ci-class m vet-machine]}]
+                                         (pr-str (cond-> [id result (some-> class :id) (cond-> (counts+ m) vet-machine (assoc :idiom :cgo-vet-machine))]
+                                                   ci-class (conj ci-class)))) (sort-by :id rows)))
                    "\n]}\n"))
         (println "core.kernel cgo: recorded" cgorecf)))
     (doseq [[id why] (take 60 fails)] (println (str "   FAIL " id "\t" why)))
@@ -238,6 +268,10 @@
         ;; unreach: a panic before twice's first statement (vet's unreachable code, inside a plain function)
         [uforms _] (in-func forms "twice" (fn [f] (let [[hd nm ps & body] f] (with-meta (apply list hd nm ps (list 'panic "cgo control: unreachable") body) (meta f)))))
         _ (write-pkg! (str out "/unreach") r uforms "ctl")
+        ;; plainvet: a self-assignment of twice's first parameter before its first statement (vet: self-assignment)
+        [pforms _] (in-func forms "twice" (fn [f] (let [[hd nm ps & body] f p (first ps)]
+                                                    (with-meta (apply list hd nm ps (list 'set! p p) body) (meta f)))))
+        _ (write-pkg! (str out "/plainvet") r pforms "ctl")
         ;; type: an integer constant of twice's made a string: goi's checker must report it
         [tforms _] (in-func forms "twice" #(first (replace-first (fn [x] (and (integer? x) (not (zero? (long x))))) (fn [_] "cgo control") %)))
         terrs (cgo/goi-check tforms root)

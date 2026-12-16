@@ -752,7 +752,8 @@ translation unit (Q1), each judged by its fragment, since a library has no `main
 
 ### 11.7 The questions for the user
 
-Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options stay below as they were put.
+Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options stay below as they were put. Q9 (2026-12-16)
+is taken as recommended, for the user's ruling.
 
 1. **Q1, a unit's scope.**
    - (a) A program's own translation units and their header units. musl stays linked at the node program's level, and
@@ -791,6 +792,17 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
      `i8`.
    - (b) `_Bool` an `i1`.
    - (c) ci's three classes, as §10: the dialect would lose the widths c2r needs.
+9. **Q9, a void expression returned.** gcc accepts `return f();` in a void function where f returns nothing (C forbids it;
+   torture-execute's `20000314-3.c`: `return attr_rtx (attr_string (name), attr_string (value));`). Its value is none, and
+   `core.return [nil]` is no unit (the read-back refused it: "the operands are a vector of value names").
+   - (a) `core.return` given a region holding the expression's operations: a shape of its own for one case.
+   - (b) The expression raised as a statement, its operations in order before the return, then `core.return` of no operand,
+     marked `:c.return-void-expr` so the lowering rebuilds `(return f ...)` byte for byte. The operation set stays as it is,
+     the semantics are explicit (evaluate, then return), and Go, which CR4b prints, forbids `return f()` where f returns
+     nothing.
+   - (c) A void value as the return's operand: D1's values would hold one of no type.
+
+   *Recommended and taken: (b).*
 
 ### 11.8 As built (slices 1 to 4)
 
@@ -809,7 +821,8 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
   order: its operands' forms, then its regions' items. Implicit operations print as their operand. Two kinds of operation have
   no form of their own and print as their operands spliced into their parent's form: a fold's inner steps (`:c.fold`: `(+ a b
   c)` is `num.arith` of a `num.arith`) and `aset`'s `place.index` (`:c.part`). An expression statement's `c/expr` is
-  `:c.wrap` on its expression's operation. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
+  `:c.wrap` on its expression's operation. A void expression returned (Q9) is raised as a statement, and its `core.return`
+  has no operand and `:c.return-void-expr`: the lowering takes the statement before it back as the return's operand. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
   one's else region. A `let` is an `scf.scope` whose first `:c.bind` vector elements are its bindings: `place.local`, with
   `:c.pair` for a declarator and initializer pair, or `:c.var` for a `c/var` form.
 - **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
