@@ -1828,9 +1828,12 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
     equal.
 - **Open:** G6 (no variadic definition in the sample yet) and G7 (taken as the std-linked mode).
-- **G9, open** (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin is refused by rust-front's
-  run-built, "p17: a local instance not collected" (a mono item of the program's own crate missed by the collector). The
-  program's row is `c2r-front` with that line as its evidence, a failure: rust-front's to close, not c2r's.
+- **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
+  rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
+  Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
+  (`MirUsedCollector::visit_terminator`); rust-front's took only constant callees. mono.ae's walk over the local items and
+  `ext-items` (the upstream instances) now take a local's callee too. Probe s09 calls through a local four ways and runs; perlin
+  runs equal to ci.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
