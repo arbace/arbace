@@ -4,10 +4,16 @@
 # cirun; rustc, rustdoc, cargo, gcc, cc and clang stubbed first on PATH (exit 99, counted). One line a probe: where it stopped, or
 # its status and standard output. Light: one batch process and one ci session, under ulimit -v (K2_ULIMIT KiB, default 8 GiB).
 #
-#   test/core/k2/probes/run.bash [FILE.rs...]   default test/core/k2/probes/[pqr]*.rs
+#   test/core/k2/probes/run.bash [FILE.rs...]   default test/core/k2/probes/[pqrs]*.rs
 #   K2_STD=1    the module std-linked (build-run batch's --std): undefined functions declared, linked from musl by ci, not
 #               stubbed to abort (run-built's no_std default)
 #   K2_WORK=D   the work directory's name under .tmp/k2probe/ (default work)
+#   K2_BUILT=1  the program's bodies as MIR building leaves them (run-built's default); else (since G1-G2) through the 21 passes to
+#               runtime MIR's SimplifyCfg-pre-optimizations, as rsi-build's route takes them (BUILD_PASS; the exported core bodies
+#               are runtime MIR too)
+#   K2_CORE=0   no core bodies; else (G1, K2-Q2 (a)) c2r's vocabulary of core from the pack rust-c2r-core (bin/rust-front c2r-core
+#               stage: test/core/k2/c2r-core-keys.txt's bodies, exported once from core's sources), RF_CORE_NATIVE, when its pin is
+#               there (K2_CORE_FILE: another export file)
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -25,14 +31,20 @@ std=$(rfr_stage std) || exit 1; cap=$(rfr_stage captures) || exit 1
 fd=$bw/front; rm -rf "$fd"; mkdir -p "$fd"; ln -s "$std/std-names.edn" "$std/std-iface.edn" "$fd/"; for f in "$cap"/*.cap.edn; do ln -s "$f" "$fd/"; done
 libsrc=$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library
 [ -d "$libsrc" ] || bin/repr-rust src-take >&2
-[ $# -gt 0 ] || set -- test/core/k2/probes/[pqr]*.rs
+[ $# -gt 0 ] || set -- test/core/k2/probes/[pqrs]*.rs
+[ "${K2_BUILT:-0}" = 1 ] || export BUILD_PASS=${BUILD_PASS:-SimplifyCfg-pre-optimizations}
+core=""
+if [ "${K2_CORE:-1}" != 0 ]; then
+  if [ -n "${K2_CORE_FILE:-}" ]; then core=$K2_CORE_FILE
+  elif [ -f test/rust/records/rust-c2r-core.sha256 ]; then core=$(bin/rust-front c2r-core stage) || exit 1; fi
+fi
 specs=(); names=()
 for g in "$@"; do
   g=${g#"$root"/}; n=$(basename "$g" .rs); names+=("$n"); mkdir -p "$bw/$n"; rm -f "$bw/$n"/*; : > "$bw/$n/$n.record.edn"
   ab=""; grep -q '^#!\[no_std\]' "$g" && ab=:abort
   specs+=("$n$ab=$g")
 done
-(export RF_MONO_LIB=$libsrc RF_SRC_ROOT=$root; PATH=$stubs:$PATH arbace_tool -m arbace.rust.front.build-run batch "$root/test/rust/front/std-crates.edn" "$fd" "$bw" ${K2_STD:+--std} "${specs[@]}" 2>&1 |
+(export RF_MONO_LIB=$libsrc RF_SRC_ROOT=$root; [ -z "$core" ] || export RF_CORE_NATIVE=$core; PATH=$stubs:$PATH arbace_tool -m arbace.rust.front.build-run batch "$root/test/rust/front/std-crates.edn" "$fd" "$bw" ${K2_STD:+--std} "${specs[@]}" 2>&1 |
    grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$bw/batch.log")
 printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\n' > "$bw/driver.c"
 : > "$bw/ci.list"; ids=()
