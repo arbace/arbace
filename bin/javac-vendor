@@ -90,7 +90,10 @@
 #                             provenance's host, the tool that wrote it, reported, not compared:
 #                             JFS32): the tree is what the conversion and the recording give, byte
 #                             for byte; then the own edge's negative control (edge-verify's). No JVM since
-#                             2026-11-30 (the edge's own record)
+#                             2026-11-30 (the edge's own record). The conversion's outputs alone
+#                             (conv_outputs): OUT's other records, the own platform's and the build's,
+#                             are their own steps' (conv_records), and any other file of OUT fails
+#                             (verify_tree), with a negative control of its own
 #   bin/javac-vendor check    j2g translates javac's world (bin/j2g --program with OUT/forms,
 #                             the tool's variants and both edges): status 0 and no class failing
 #                             its analysis (WORK/check/j2g.log, report.edn). On the program built
@@ -631,6 +634,49 @@ edge_control() {
     echo "javac-vendor: the edge's control passed (an edge with wrong answers is the own record): the check proves nothing" >&2; return 1
   fi
   echo "   control: $(head -1 "$work/log/edge-control.log"), differs from the record, as it must"
+}
+
+# The conversion's outputs, what convert writes into OUT (verify compares them; the provenance but its host), and the
+# records OUT holds beside them, each its own step's and never a conversion's (GG5's third clean run: verify's diff -r
+# of the whole of jdk/javac failed on them since the own platform's records came): the own platform's build and gensrc
+# records and its known files (javac-platform-rebuild, platform-own --pin; javac-platform-oracle), ct.sym's
+# (javac-ctsym-rebuild, the pin ct-sym.sha256) and the build tree's generated files' (generated-record; read by
+# convert's generate step, checked by javac-platform-oracle)
+conv_outputs="edge.edn forms platform.sha256 provenance.edn sources.txt"
+conv_records="ct-sym-build.edn ct-sym.sha256 generated.sha256 platform-build.edn platform-descriptors-known.edn
+  platform-gensrc-known.edn platform-gensrc.edn platform-gensrc.tar.xz platform-own-known.edn platform-records"
+# verify_tree OUT FRESH DIFF: OUT's conversion's outputs the same as FRESH's (diff -r, the provenance apart), no record
+# written by the conversion, and nothing else in either (a stale output, a file nothing writes), each difference into
+# DIFF; status 1 on any
+verify_tree() {
+  local o=$1 f=$2 d=$3 e st=0
+  : > "$d"
+  for e in $( { ls -A "$o"; ls -A "$f"; } | LC_ALL=C sort -u); do
+    case " $conv_outputs " in
+      *" $e "*) [ "$e" = provenance.edn ] || diff -r "$o/$e" "$f/$e" >> "$d" 2>&1 || st=1; continue ;;
+    esac
+    # shellcheck disable=SC2086
+    case " $(echo $conv_records) " in
+      *" $e "*) [ ! -e "$f/$e" ] || { echo "$f/$e: the conversion wrote a record its own step holds" >> "$d"; st=1; } ;;
+      *) echo "$e: in $([ -e "$o/$e" ] && echo "$o" || echo "$f"), neither an output of the conversion nor a record" >> "$d"; st=1 ;;
+    esac
+  done
+  return $st
+}
+# verify_control FRESH: verify_tree's negative control: a conversion's tree (FRESH's hard links) with a stale forms file,
+# with a file nothing writes, and with a record its own step holds, each compared with FRESH, must fail
+verify_control() {
+  local f=$1 c=$work/verify-control x n=0
+  for x in forms/arbace-verify-control.ae arbace-verify-control.edn platform-build.edn; do
+    rm -rf "$c"; cp -al "$f" "$c" || return 1
+    rm -f "$c/$x"; echo ';; verify_control' > "$c/$x"
+    if verify_tree "$f" "$c" "$work/verify-control.diff"; then
+      echo "javac-vendor verify: the control passed with $x added (verify_tree proves nothing)" >&2; rm -rf "$c"; return 1
+    fi
+    n=$((n + 1))
+  done
+  rm -rf "$c"
+  echo "   control: $n trees with a file the conversion does not write differ from the fresh one, as they must"
 }
 
 # record_edge_jvm OUT: (the oracle tier's, by hand: bin/javac-vendor edge --jvm, edge-verify --jvm; the step javac-edge-jvm) the
@@ -1264,14 +1310,16 @@ case $cmd in
     rm -rf "$work/fresh"
     convert "$work/fresh" || exit 1
     . "$root/bin/lib/repr-java/host.bash"
-    # the provenance but its host (the tool that wrote it, JFS32): reported
-    if diff -r -x provenance.edn "$out" "$work/fresh" > "$work/verify.diff" &&
+    # the conversion's outputs (verify_tree) and the provenance but its host (the tool that wrote it, JFS32): reported
+    if verify_tree "$out" "$work/fresh" "$work/verify.diff" &&
        repr_java_provenance_same "$out/provenance.edn" "$work/fresh/provenance.edn"; then
+      verify_control "$work/fresh" || exit 1
       # the own edge's negative control (GTS81 (a)): jdk/javac/edge.edn with wrong answers must differ from the record
       edge_control "$work/fresh/edge.edn" || exit 1
       echo "javac-vendor verify: ${out#$root/} is the conversion and the recording, byte for byte ($(find "$out" -type f | wc -l) files; the provenance's host $(grep -o ':host "[^ ]* [0-9a-f]\{12\}' "$out/provenance.edn" | cut -c8-), this run's $(grep -o ':host "[^ ]* [0-9a-f]\{12\}' "$work/fresh/provenance.edn" | cut -c8-))"
     else
-      diff -r "$out" "$work/fresh" > "$work/verify.diff"
+      diff -r "$out/provenance.edn" "$work/fresh/provenance.edn" >> "$work/verify.diff"
+      head -20 "$work/verify.diff"
       echo "javac-vendor verify: ${out#$root/} differs from a fresh conversion ($work/verify.diff: $(wc -l < "$work/verify.diff") lines)"
       exit 1
     fi ;;

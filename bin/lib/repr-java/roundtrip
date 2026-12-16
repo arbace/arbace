@@ -90,13 +90,44 @@ read_forms() {
 
 # compile OUT SRC [JAVAC-OPTION...]: every .java under SRC, -g:none (no LineNumberTable,
 # LocalVariableTable, SourceFile), into OUT
+#
+# A --patch-module compile of a tree holding a top-level class named by a nested class's binary name
+# (jrt's overlays java/lang/System$Logger.java and Enum$EnumDesc.java, queue 562) compiles those files
+# apart, as bin/jrt-convert's javac step does: listed in the joint compile, or only on its patch path,
+# they hide the platform's members System.Logger and Enum.EnumDesc from the other files ("cannot find
+# symbol", GG5's third clean run: no class of java.base's originals). The joint compile reads OUT.joint
+# (hard links of SRC without them) and the apart one OUT.apart (their copies), both into OUT.
 compile() {
-  local out=$1 src=$2 t0=$SECONDS
+  local out=$1 src=$2 t0=$SECONDS joint a args=() skip=
   shift 2
-  rm -rf "$out"; mkdir -p "$out"
-  (cd "$src" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort > "$root/$out.list" &&
-     "$root/bin/repr-java" javac -Xmaxerrs 100000 -g:none -nowarn -XDsuppressNotes -proc:none -implicit:none -d "$root/$out" "$@" "@$root/$out.list") \
-     > "$out.log" 2>&1 || echo "javac failed in $src: $out.log ($(grep -c 'error:' "$out.log") errors)"
+  rm -rf "$out" "$out.joint" "$out.apart"; mkdir -p "$out"
+  (cd "$src" && find . -name '*.java' | sed 's|^\./||' | LC_ALL=C sort) > "$out.list"
+  joint=$src
+  if [[ " $* " == *" --patch-module "* ]] && grep -q '\$' "$out.list"; then
+    grep '\$' "$out.list" > "$out.apart.list"
+    grep -v '\$' "$out.list" > "$out.joint.list"; mv "$out.joint.list" "$out.list"
+    joint=$out.joint
+    cp -al "$src" "$joint" && while read -r f; do rm -f "$joint/$f"; done < "$out.apart.list"
+    while read -r f; do mkdir -p "$out.apart/$(dirname "$f")"; cp "$src/$f" "$out.apart/$f"; done < "$out.apart.list"
+    # the apart compile's options: the caller's, its --patch-module the apart tree's
+    for a in "$@"; do
+      if [ -n "$skip" ]; then skip=; continue; fi
+      if [ "$a" = --patch-module ]; then skip=1; continue; fi
+      args+=("$a")
+    done
+  else
+    rm -f "$out.apart.list"
+  fi
+  ( st=0
+    (cd "$joint" &&
+     "$root/bin/repr-java" javac -Xmaxerrs 100000 -g:none -nowarn -XDsuppressNotes -proc:none -implicit:none -d "$root/$out" \
+       "${@//"java.base=$root/$src"/"java.base=$root/$joint"}" "@$root/$out.list") || st=1
+    if [ -f "$out.apart.list" ]; then
+      (cd "$out.apart" &&
+       "$root/bin/repr-java" javac -Xmaxerrs 100000 -g:none -nowarn -XDsuppressNotes -proc:none -implicit:none -d "$root/$out" \
+         --patch-module "java.base=$root/$out.apart" "${args[@]}" "@$root/$out.apart.list") || st=1
+    fi
+    exit $st ) > "$out.log" 2>&1 || echo "javac failed in $src: $out.log ($(grep -c 'error:' "$out.log") errors)"
   echo "javac $src: $(find "$out" -name '*.class' | wc -l) classes, $((SECONDS - t0)) s"
 }
 
@@ -120,7 +151,7 @@ compile_printed() {
     grep -q 'error:' "$out.log" || break
     before=$(wc -l < "$out.rejected")
     grep -o '^[^ :]*\.java:[0-9]*: error:' "$out.log" | sed 's/:[0-9]*: error:$//; s|^\./||' |
-      sed "s|^$root/$printed/||; s|^$root/$tree/||" >> "$out.rejected"
+      sed "s|^$root/$printed/||; s|^$root/$tree/||; s|^$root/$out.joint/||; s|^$root/$out.apart/||" >> "$out.rejected"
     sort -u -o "$out.rejected" "$out.rejected"
     if [ "$(wc -l < "$out.rejected")" = "$before" ]; then
       echo "javac still fails with $before printed files replaced by their originals ($out.log): no new file to replace"; status=1; break
