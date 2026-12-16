@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
+// (the panic handler c2r prints, §15.1: musl's abort, status 134; since G1 core's panic path runs to it)
+unsafe extern "C" { fn abort() -> !; }
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+fn panic(_: &core::panic::PanicInfo) -> ! { unsafe { abort() } }
 
 // rf: overflow-checks
 // r03: a plain + that overflows, run with overflow checks on (rustc's debug profile): the judge must see the panic

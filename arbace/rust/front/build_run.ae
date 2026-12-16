@@ -282,6 +282,17 @@
   ReifyFnPointer cast outside inline-fn-item"
   nil)
 
+(def ^:dynamic *static-ptr-value*
+  "K2 (doc/core/SPEC.md §15.5, G2): within the CTFE of a program's own static (native-run's :static-value, a run with no
+  record), a static's address in the initializer (`&raw mut COUNTER`, our `(static-ptr ID)`) evaluates to a pointer whose
+  relocation names that static, `{:static-ptr ID}`, which runtime-body's static laid out points at the static's own global"
+  false)
+
+(def ^:dynamic *statics-laying*
+  "K2 (G2): the ids of the statics runtime-body is laying out, whose relocations to one another name their globals (a cycle of
+  addresses, `static A: *const B = &raw const B`, B's pointing back)"
+  #{})
+
 (def ^:dynamic *reify-fn-item*
   "queue 600 (slice 16): within inline-fn-item, a function item reified to a function pointer (PointerCoercion(ReifyFnPointer))
   evaluates to a value that names the item ({:fn-item [:fndef PATH ARGS]}, no allocation: the value is read back as the item,
@@ -378,6 +389,9 @@
                               (let [[_ hx al] v]
                                 {:bytes (mapv #(Long/parseLong (subs hx (* 2 %) (+ 2 (* 2 %))) 16) (range (quot (count hx) 2)))
                                  :align al :relocs [] :ty tyf})
+                              ;; K2 (G2): a static's address within a program's static's initializer
+                              (and *static-ptr-value* (seq? v) (= 'static-ptr (first v)))
+                              {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 {:static-ptr (second v) :name (static-name pb (second v))}]] :ty tyf}
                               ;; queue 542: a zero-sized constant (a function item's, `&stat` promoted as a ZST): no bytes
                               (and (seq? v) (= 'zst (first v)))
                               {:bytes [] :align 1 :ty tyf}
@@ -960,7 +974,7 @@
 (defn- runtime-body* [ours rec facts abort?]
   (let [static-data (atom [])
         vt-fn (atom (fn [_ _] nil))   ; RF16: a promoted constant's casts' vtables (set below)
-        fix-static (fn [x]
+        fix-static (fn fix-static [x]
                      (cond
                        ;; queue 448: a native instance's evaluated constant allocation (sized-const-eval's LAYOUT): an immutable
                        ;; memory allocation of its bytes, named by them
@@ -979,7 +993,7 @@
                          (list 'indirect (symbol a) 0))
                        :else
                      (if (and (seq? x) (= 'static-ptr (first x)))
-                       (let [id (second x) nm (static-name ours id)
+                       (let [id (second x) nm (or (nth x 2 nil) (static-name ours id))
                              st (let [o (get (:statics facts) nm)]
                                   (cond
                                     (map? o) o
@@ -1020,7 +1034,20 @@
                                                               :align (or (when-let [sv (:static-value facts)] (when-not (alloc-bytes+relocs ours id) (:align (sv nm))))
                                                                          (parse-long (or (second (re-find #"align: (\d+)\)" (get (:alloc-texts ours) id))) "1")))
                                                               :relocs (vec (for [[off tid] rs]
-                                                                             (if (map? tid)
+                                                                             (cond
+                                                                               ;; K2 (G2): a program static's value pointing at a static (its global,
+                                                                               ;; laid out once by fix-static) or at a function (its allocation)
+                                                                               (and (map? tid) (:static-ptr tid))
+                                                                               [off (if (contains? *statics-laying* (:static-ptr tid))
+                                                                                      (str "allocS" (:static-ptr tid))
+                                                                                      (binding [*statics-laying* (conj *statics-laying* id)]
+                                                                                        (str (second (fix-static (list 'static-ptr (:static-ptr tid) (:name tid)))))))]
+                                                                               (and (map? tid) (:fn-symbol tid))
+                                                                               (let [fa (str "allocF" (Math/abs (long (hash (:fn-symbol tid)))))]
+                                                                                 (when-not (some #(= fa (first %)) @static-data)
+                                                                                   (swap! static-data conj [fa {:kind :fn :symbol (:fn-symbol tid)}]))
+                                                                                 [off fa])
+                                                                               (map? tid)
                                                                                ;; queue 600c: a CTFE value's nested allocation (static-value's)
                                                                                [off (letfn [(lay! [v] (let [a (str "allocV" (Math/abs (long (hash v))))]
                                                                                                         (swap! static-data conj [a {:kind :memory :align (or (:align v) 1) :mutable false
@@ -1029,6 +1056,7 @@
                                                                                                                                     :relocs (vec (for [[o t] (:relocs v)] [o (lay! t)]))}])
                                                                                                         a))]
                                                                                      (lay! tid))]
+                                                                             :else
                                                                              (if (re-find #"^\s*alloc\d+ \(typeid for " (str (get (:alloc-texts ours) tid)))
                                                                                ;; queue 600 (rust-host-1203b): a TypeId's half, its target the
                                                                                ;; type's GlobalAlloc::TypeId (:other), as indirect-type-id's
@@ -4549,6 +4577,10 @@
         rec-statics (into {} (for [f forms :when (= 'mir/static (first f)) :let [m (second f)]]
                                [(str/replace (last (str/split (str (:def m)) #"::")) #"\)$" "") m]))
         rec-layouts (into {} (second (some #(when (= 'mir/layouts (first %)) %) forms)))
+        ;; K2 (doc/core/SPEC.md §15.5): a run with no record (an empty one: c2r's programs, test/core/k2/probes/run.bash): the
+        ;; program's statics mono's facts alone (G2), their values the program's own (static-bytes, else the CTFE of the static's
+        ;; body), and core's bodies the exported vocabulary's (RF_CORE_NATIVE, G1) with no record's body to judge them by
+        record-less? (and (empty? rec-bodies) (not-any? #(= 'mir/static (first %)) forms))
         rec-langs (or (second (some #(when (= 'mir/langsyms (first %)) %) forms)) {})
         tally (atom {})
         refusals (atom {})
@@ -4596,7 +4628,8 @@
                   ;; queue 600c (board 600c-5): the attributes a function item's type text reads (#[target_feature])
                   c/*fn-attrs* (fn [d] (when (string? d) (get mono/*native-attrs* d)))]
           (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
-                    bc/*no-bodies* (boolean warm)]
+                    bc/*no-bodies* (boolean warm)
+                    build/*static-bytes-defer-own* record-less?]
           (bc/build-program front-dir n
             (fn [bodies]
               (mem-mark (str n (if warm " front (probe state: no body built)" " bodies built")))
@@ -5103,7 +5136,14 @@
                                     [cal l]))
                     fsym (into {} (for [[txt s] (:fsyms facts)]
                                     [txt (if (mono/error? s) (do (fact! :fn-symbols false #(str txt ": " (pr-str s))) (get (:fsym rfacts) txt)) (do (fact! :fn-symbols true) s))]))
-                    statics (into {} (for [[nm m] rec-statics]
+                    ;; K2 (G2): with no record, the program's statics mono's, by name and by their path in the crate (a deferred
+                    ;; static's allocation names it by its path)
+                    statics (into (if record-less?
+                                    (into {} (for [[nm m] (:statics facts) :when (map? m)
+                                                   k (distinct [nm (or (second (re-find #" ~ [^:]+::(.*)\)$" (str (:def m)))) nm)])]
+                                               [k m]))
+                                    {})
+                                  (for [[nm m] rec-statics]
                                        [nm (let [o (get (:statics facts) nm)] (if (map? o) (do (fact! :statics true) o) (do (fact! :statics false #(str nm ": " (pr-str o))) m)))]))
                     header (fn [rec]
                              (let [o (or (:native-header rec) (get (:items facts) (:name rec)) (get (:items core-f) (:name rec)))]
@@ -5140,6 +5180,47 @@
                                               (when *data-alloc*
                                                 (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t)))))))))))
                     nf {:fsym fsym :statics statics :native-call native-call :header header :assert-loc assert-loc
+                        ;; K2 (G2): with no record, a program static static-bytes deferred (an address, a function pointer, a
+                        ;; struct) evaluated as CTFE evaluates it: its built body by eval-promoted, a static's address its
+                        ;; relocation to that static's global (*static-ptr-value*), a function's its function allocation
+                        :static-value (when record-less?
+                                        (let [memo (atom {})]
+                                          (fn [p]
+                                            (if (contains? @memo p)
+                                              (get @memo p)
+                                              (let [sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b)) (= (str nm) (str p))) b)) bodies)
+                                                    v (when sb
+                                                        (try (let [raw-alloc (fn [_ id] (let [bs (or (alloc-bytes sb id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                                                                                          [{:bytes bs :align 1 :relocs []} (count bs)]))
+                                                                   nest (fn [v] (select-keys v [:bytes :align :relocs :init]))]
+                                                               (binding [*static-ptr-value* true
+                                                                         *fn-alloc* (fn [sym] {:fn-symbol sym})
+                                                                         *fn-ptr-symbol* (fn [ft] (mono/fn-ptr-symbol n ft))
+                                                                         *closure-fnptr* (fn [tyf] (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil)))
+                                                                         *data-alloc* nest
+                                                                         ;; (a const fn's call, `core::ptr::null()`, by its exported body as
+                                                                         ;; eval-static-body calls one)
+                                                                         *const-call* (let [depth (atom 0)]
+                                                                                        (fn [cd targs vals]
+                                                                                          (when-let [e (and (< @depth 8) (get (native-core-map) cd))]
+                                                                                            (swap! depth inc)
+                                                                                            (try (binding [*arg-values* vals]
+                                                                                                   (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil unit-variant nil nil
+                                                                                                                  (fn [tyf] (mono/type-layout-form n tyf)) lib-const true))
+                                                                                                 (catch Throwable _ nil)
+                                                                                                 (finally (swap! depth dec))))))
+                                                                         *arg-values* nil]
+                                                                 (eval-promoted sb raw-alloc nest unit-variant
+                                                                                (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
+                                                                                nil (fn [tyf] (mono/type-layout-form n tyf)) lib-const true)))
+                                                             (catch Throwable e
+                                                               (swap! lines conj (str "static refused " p ": " (.getMessage e)
+                                                                                      (when (System/getenv "RF_PROMOTED_TRACE") (str " " (pr-str (:x (ex-data e)))))))
+                                                               nil)))
+                                                    v (when (and v (vector? (:bytes v))) v)]
+                                                (when-not sb (swap! lines conj (str "static without its built body " p)))
+                                                (swap! memo assoc p v)
+                                                v)))))
                         ;; queue 600c: the library statics the record's bodies point at (`static: core::..::WHITESPACE_MAP`), by
                         ;; their crate-qualified path and their path in their crate: runtime-body's static of another crate
                         :lib-statics (record-lib-statics rec-bodies)

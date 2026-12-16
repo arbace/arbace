@@ -4,10 +4,12 @@
 # cirun; rustc, rustdoc, cargo, gcc, cc and clang stubbed first on PATH (exit 99, counted). One line a probe: where it stopped, or
 # its status and standard output. Light: one batch process and one ci session, under ulimit -v (K2_ULIMIT KiB, default 8 GiB).
 #
-#   test/core/k2/probes/run.bash [FILE.rs...]   default test/core/k2/probes/[pqr]*.rs
+#   test/core/k2/probes/run.bash [FILE.rs...]   default test/core/k2/probes/[pqrs]*.rs
 #   K2_STD=1    the module std-linked (build-run batch's --std): undefined functions declared, linked from musl by ci, not
 #               stubbed to abort (run-built's no_std default)
 #   K2_WORK=D   the work directory's name under .tmp/k2probe/ (default work)
+#   K2_BUILT=1  the program's bodies as MIR building leaves them (run-built's default); else (since G2) through the 21 passes to
+#               runtime MIR's SimplifyCfg-pre-optimizations, as rsi-build's route takes them (BUILD_PASS)
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -25,7 +27,8 @@ std=$(rfr_stage std) || exit 1; cap=$(rfr_stage captures) || exit 1
 fd=$bw/front; rm -rf "$fd"; mkdir -p "$fd"; ln -s "$std/std-names.edn" "$std/std-iface.edn" "$fd/"; for f in "$cap"/*.cap.edn; do ln -s "$f" "$fd/"; done
 libsrc=$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library
 [ -d "$libsrc" ] || bin/repr-rust src-take >&2
-[ $# -gt 0 ] || set -- test/core/k2/probes/[pqr]*.rs
+[ $# -gt 0 ] || set -- test/core/k2/probes/[pqrs]*.rs
+[ "${K2_BUILT:-0}" = 1 ] || export BUILD_PASS=${BUILD_PASS:-SimplifyCfg-pre-optimizations}
 specs=(); names=()
 for g in "$@"; do
   g=${g#"$root"/}; n=$(basename "$g" .rs); names+=("$n"); mkdir -p "$bw/$n"; rm -f "$bw/$n"/*; : > "$bw/$n/$n.record.edn"

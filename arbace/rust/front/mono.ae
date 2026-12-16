@@ -3697,8 +3697,18 @@
                                               :when (contains? std-fn-syms sy)]
                                           d)))
                       std-roots)
+          ;; K2 (G2): the local functions the statics' initializers reify (rustc's collector roots every static and walks its
+          ;; allocation's function pointers, collect_alloc: a static table of `Some(f)`), from the statics' built bodies
+          static-roots (distinct (for [b (vals ours) :when (and (map? b) (= :static (:const-kind b)))
+                                       blk (:blocks b) st (:stmts blk)
+                                       :when (and (seq? st) (= 'assign (first st)))
+                                       :let [rv (nth st 2 nil)]
+                                       :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                       :let [o (nth rv 2) ft (when (and (seq? o) (= 'const (first o))) (:tc (meta (nth o 2 nil))))]
+                                       :when (and (vector? ft) (= :fndef (first ft)) (number? (second ft)) (empty? (filter type-arg? (nth ft 2))))]
+                                   (second ft)))
           ;; the collector: from the roots through the calls of our bodies (core's bodies' own uses are the pack's)
-          items (loop [todo (vec (concat roots std-roots)) seen #{} acc []]
+          items (loop [todo (vec (concat roots std-roots static-roots)) seen #{} acc []]
                   (if-let [d (first todo)]
                     (if (contains? seen d)
                       (recur (subvec todo 1) seen acc)
@@ -4235,7 +4245,8 @@
         (fn []
           (let [[_ d args] ft
                 [d' a' shim] (resolve-instance d (erase-regions (vec args)))]
-            (when (and (string? d') (nil? shim) (not ((:names (attrs-of d')) "track_caller")))
+            ;; (K2, G2: and a local function's, a program static's `Some(f)` in a run with no record)
+            (when (and (or (string? d') (number? d')) (nil? shim) (not ((:names (attrs-of d')) "track_caller")))
               (instance-symbol {:def d' :args (vec a')}))))))
     (catch Throwable _ nil)))
 
