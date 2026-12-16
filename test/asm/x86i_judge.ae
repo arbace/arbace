@@ -110,6 +110,16 @@
              :when (some #(re-matches #"#\s*cpu:\s*cpuid\s*" %) (take-while #(str/starts-with? % "#") (str/split-lines (slurp p))))]
          n)))
 
+(defn traced?
+  "GG5 (2026-12-16): the check ran under a tracer (bin/repr-asm x86i-check's WORK/traced: the clean run's audit), where nothing
+  can be ptraced again: no lockstep (sys, step, loader rows), no ptrace control, no `x86i cpu` run of a cpuid program."
+  [work]
+  (.exists (java.io.File. (str work "/traced"))))
+
+(def ptrace-kinds #{"lockstep" "step" "bisect" "loader"})
+
+(defn- ptrace-row? [id] (some #(str/starts-with? id %) ["lockstep/" "step/" "loader/"]))
+
 (defn- wants
   "Each program's verdict [EXIT STDOUT-HEX], the stdout nil for one the CPU judges."
   [work lst]
@@ -135,7 +145,9 @@
 (defn rows
   "The run's rows: x86i/NAME and decode/NAME for each program WORK/build.tsv says was built."
   [work lst]
-  (let [built (read-tsv (str work "/build.tsv")) want (wants work lst) cpuid (cpuid-marked lst) none (cpu-none lst)
+  (let [built (read-tsv (str work "/build.tsv")) want (wants work lst) cpuid (cpuid-marked lst) tr (traced? work)
+        ;; under a tracer a cpuid program's CPU run has not the model's answer (no `x86i cpu`): its verdict alone
+        none (if tr (into (cpu-none lst) cpuid) (cpu-none lst))
         by-cpuid (fn [n [id r dt]] (if (and (cpuid n) (#{:cpu :lockstep} r)) [id :cpuid dt] [id r dt]))]
     (vec (apply concat
                 (for [[n [c]] (sort-by key built) :when (= c "built")]
@@ -143,7 +155,7 @@
                         dec (str work "/" n ".dec")
                         [dr ddt k] (if (.exists (java.io.File. dec)) (judge-decode (str/split-lines (slurp dec))) [:missing "no decode-text" 0])
                         own [(by-cpuid n [(str "x86i/" n) r dt]) [(str "decode/" n) dr (if (= dr :pass) (str k " instructions") ddt)]]]
-                    (if (none n)
+                    (if (or tr (none n))
                       own
                       (into (conj own (by-cpuid n (judge-trace n (str work "/" n ".trace"))))
                             (judge-step n (str work "/" n ".step"))))))))))
@@ -175,7 +187,7 @@
                        (when (.exists (java.io.File. p))
                          (if (some #(str/starts-with? % "x86i loader: DIFF") (str/split-lines (slurp p))) :differs :pass)))
             "inject" (let [xi (run-of work subj (str "inject-" (str/replace ref ":" "-") "."))
-                           cpu (if ((cpu-none lst) subj) :none (run-of work subj ""))]
+                           cpu (if (or ((cpu-none lst) subj) (and (traced? work) ((cpuid-marked lst) subj))) :none (run-of work subj ""))]
                        (when (and xi cpu) (first (judge-run xi cpu (want subj)))))
             "decode" (let [a (str work "/" subj ".dec") b (str work "/" ref ".dec")]
                        (when (and (.exists (java.io.File. a)) (.exists (java.io.File. b)))
@@ -212,6 +224,8 @@
         partial? (seq partial)
         names (names-of lst)
         all-old (if (.exists (java.io.File. ^String results)) (read-string (slurp results)) [])
+        tr (traced? work)
+        all-old (if tr (filterv (fn [[i]] (not (ptrace-row? i))) all-old) all-old)
         old (if partial? (filterv (fn [[i]] (names (row-name i))) all-old) all-old)
         classes (set (map :id (read-string (slurp classes-path))))
         problems (atom [])
@@ -231,6 +245,8 @@
     (doseq [[i c dt] run]
       (cond (failing c) (swap! problems conj (str "failing: " i " " (name c) " " dt))
             (and (not= c :pass) (not (classes c))) (swap! problems conj (str "unclassed: " i " " (name c) " " dt))))
+    (when tr (println "repr-asm x86i-check: under a tracer: the lockstep's rows (lockstep/, step/, loader/) not run, their recorded rows left unjudged"))
+    (when (and (seq record) tr) (swap! problems conj "--record under a tracer: the lockstep's rows cannot run; record from an untraced run"))
     (if (and (seq record) (not partial?) (empty? @problems))
       (do (spit results (str header "[\n" (apply str (map (fn [r] (str (pr-str r) "\n")) (sort-by first run))) "]\n"))
           (println (str "repr-asm: recorded " (count run) " rows into " results)))
@@ -252,16 +268,22 @@
   program, is not in the list is not judged (its programs were not run), the count printed."
   ([work lst file] (controls work lst file ""))
   ([work lst file partial]
-   (let [bad (atom 0) skipped (atom 0) judged (atom 0)
-         names (when (seq partial) (names-of lst))]
+   (let [bad (atom 0) skipped (atom 0) judged (atom 0) traced (atom 0)
+         names (when (seq partial) (names-of lst))
+         tr (traced? work)]
      (doseq [l (str/split-lines (slurp file)) :let [l (str/trim l)] :when (and (seq l) (not (str/starts-with? l "#")))]
        (let [[id kind subj ref] (str/split l #"\s+")]
-         (if (and names (not (and (names subj) (or (not (#{"verdict" "cpu" "decode"} kind)) (names ref)))))
+         (cond
+           (and names (not (and (names subj) (or (not (#{"verdict" "cpu" "decode"} kind)) (names ref)))))
            (swap! skipped inc)
+           (and tr (ptrace-kinds kind))
+           (swap! traced inc)
+           :else
            (let [v (control work lst kind subj ref)]
              (swap! judged inc)
              (if (= v "differs")
                (println (str "control " id ": fails as it must"))
                (do (swap! bad inc) (println (str "FAIL: control " id ": " v))))))))
      (when names (println (str "controls: " @judged " judged, " @skipped " of other slices' programs not judged")))
+     (when (pos? @traced) (println (str "controls: " @traced " of the lockstep's (ptrace) not run under a tracer")))
      (when (pos? @bad) (System/exit 1)))))
