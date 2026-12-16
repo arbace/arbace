@@ -1,10 +1,10 @@
 /* CR4b's frames and aggregates (doc/core/SPEC.md §14; queue task 669), a program of bin/core-kernel cgo-sample: each run
    must equal ci's. leaf's local and addr_param's parameter are in their C frames (their addresses taken) and printed with
    %p: their addresses are ci's only when every plain function between them and main lowers the C stack as ci.Enter does
-   (CR4b-Q11). The rest are Go values: struct
-   values made, copied, passed and returned between plain functions, bit-fields masked on store, a struct static as a Go
-   variable, a struct and its result crossing ci's frame (shift is variadic, so machine), a struct in the C frame (its
-   address taken), a VLA as a Go slice, a union as one word (a member written over another's bytes). */
+   (CR4b-Q11), and vla_frames as ci's VlaAlloc does for its VLA. The rest are Go values: struct values made, copied, passed
+   and returned between plain functions, bit-fields masked on store, a struct static as a Go variable, a struct and its
+   result crossing ci's frame (shift is variadic, so machine), a struct in the C frame (its address taken), VLAs as Go
+   slices, a union as one word (a member written over another's bytes). */
 #include <stdio.h>
 
 struct pt { int x; unsigned flag : 3; int neg : 4; double w; };
@@ -65,6 +65,12 @@ static int vla(int n) {
   return s;
 }
 
+static long vla_frames(int n) {
+  int a[n];
+  for (int i = 0; i < n; i++) a[i] = i;
+  return leaf(a[n - 1]);
+}
+
 static unsigned long long dbits(double d) { union bits b; b.d = d; return b.u; }
 
 static double mixed(void) { union bits b; b.u = 0x4000000000000000ull; b.f = 1.5f; return b.d; }
@@ -77,7 +83,7 @@ int main(void) {
   printf("%g\n", sum(b));
   struct pt q = shift(p, 10);
   printf("%d %u %d %g\n", q.x, q.flag, q.neg, q.w);
-  printf("%d\n", vla(5));
+  printf("%d %ld\n", vla(5), vla_frames(7));
   printf("%llx %g\n", dbits(2.0), mixed());
   gp = bump(gp);
   printf("%d %u %d %g\n", gp.x, gp.flag, gp.neg, gp.w);

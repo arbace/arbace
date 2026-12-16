@@ -527,7 +527,7 @@
     "bool" "byte" "complex64" "complex128" "error" "float32" "float64" "int" "int8" "int16" "int32" "int64" "rune" "string"
     "uint" "uint8" "uint16" "uint32" "uint64" "uintptr" "any" "comparable" "true" "false" "iota" "nil" "append" "cap" "clear"
     "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover"
-    "main" "init" "Main" "P" "M" "F" "G" "math" "os" "ci" "crt" "b2i" "argI" "argF" "argM" "spDown" "spUp" "t" "args" "sp" "fr" "base" "_"})
+    "main" "init" "Main" "P" "M" "F" "G" "math" "os" "ci" "crt" "b2i" "argI" "argF" "argM" "spDown" "spUp" "vlaDown" "t" "args" "sp" "fr" "base" "_"})
 
 (defn- go-name
   "A C identifier as a Go one: itself, unless Go or the package reserves it (then NAME_)."
@@ -1102,11 +1102,12 @@
   (let [tag (try (cs/undatum (:tag (:m e))) (catch Exception _ nil))
         n (when (and (seq? tag) (= 'array (first tag))) (second tag))]
     (cond
-      (integer? n) [[] n]
+      (integer? n) [[] n n]
       (symbol? n) (let [p (or (get (:cenv @*f*) (name n)) (machine! "a VLA's size of no object in scope"))
-                        v (place-read p)]
+                        v (place-read p)
+                        v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
                     (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
-                    [(:s v) (list 'conv 'int (:e v))])
+                    [(:s v) (list 'conv 'int (:e v)) (if (= 'int64 (:g v)) (:e v) (list 'conv 'int64 (:e v)))])
       :else (machine! "a VLA's size of no name or constant"))))
 
 (defn- declare-local
@@ -1155,10 +1156,13 @@
             []))
       (let [sym (fresh-name (go-name (str nm)))
             p (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct})
-            [vs ve] (when vla? (vla-size (:c.res a)))
+            [vs ve vn] (when vla? (vla-size (:c.res a)))
             _ (swap! *f* update :vars assoc pv p)
             _ (swap! *f* assoc-in [:cenv nm] p)
-            _ (when vla? (swap! *f* assoc :vla true))
+            ;; a VLA of the function's outermost block in a function with no label lowers the C stack as ci's VlaAlloc
+            ;; does, when the function takes t (plain-fn's ::vla-down): the frames below it are then at ci's addresses
+            top? (and vla? (<= (long (:bdepth @*f*)) (long (:top-depth @*f*))) (not (:labels @*f*)))
+            _ (when vla? (swap! *f* update :vla (fnil conj []) top?))
             read? (or agg? (contains? (:will-read @*f*) pv))
             [is ie] (when init (when vla? (machine! "a VLA initialized")) (init-expr init ct))
             decl (cond
@@ -1168,6 +1172,7 @@
                    (and (not agg?) (go-const? init)) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
                    :else (list ::decl sym ie))]
         (cond-> (conj (into (vec vs) is) decl)
+          top? (conj (list ::vla-down (let [es (csize (:of u))] (if (= 1 es) vn (list '* vn es)))))
           (not read?) (conj (list 'set! '_ sym)))))))
 
 (defn- body-of
@@ -1285,7 +1290,8 @@
   [ops ^HashMap vals uses]
   (let [out (ArrayList.)
         ops (vec ops)
-        env0 (:cenv @*f*)] ; the names in scope (a VLA's size names one): the block's own end with it
+        env0 (:cenv @*f*) ; the names in scope (a VLA's size names one): the block's own end with it
+        _ (swap! *f* update :bdepth (fnil inc 0))]
     (doseq [[i op] (map-indexed vector ops)]
       (let [nm (op-nm op)
             vs (mapv (fn [x] (or (.get vals x) (get (:vars @*f*) x)
@@ -1315,6 +1321,7 @@
           r (let [v (op-value op vs)] (doseq [s (expr-stmt v)] (.add out s)))
           :else (doseq [s (stmt-of op vs vals)] (.add out s)))))
     (swap! *f* assoc :cenv env0)
+    (swap! *f* update :bdepth dec)
     (vec out)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1419,6 +1426,24 @@
               :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))}))
     v))
 
+(defn- evaluated-walk
+  "census's walk of op without the operations of an operand C does not evaluate (core.query's: sizeof, alignof, typeof, a
+  _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
+  [op]
+  (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (#'census/walk op)))
+
+(defn- vla-downs
+  "Statements with each (::vla-down BYTES) made vlaDown's call when the function takes t (a VLA of its outermost block lowers
+  the C stack as ci's VlaAlloc does), left out when it does not (no ci frame is below it)."
+  [body takes-t]
+  (let [walk (fn walk [x]
+               (cond
+                 (and (seq? x) (= ::vla-down (first x))) (if takes-t (list 'vlaDown 't (second x)) ::drop)
+                 (seq? x) (with-meta (apply list (remove #{::drop} (map walk x))) (meta x))
+                 (vector? x) (with-meta (vec (remove #{::drop} (map walk x))) (meta x))
+                 :else x))]
+    (vec (remove #{::drop} (map walk body)))))
+
 (defn plain-fn
   "The Go function of a unit.defn under the plain tier: [go/func-form info] or throws {:cgo/machine}."
   [op]
@@ -1441,7 +1466,7 @@
                                                       x (take-while #(and % (:c.fold (attrs %)))
                                                                     (iterate #(get prod (first (op-args %))) (get prod (first (op-args o)))))]
                                                   [(first (op-res x)) h])))
-                         :fates (let [ws (#'census/walk op) us (#'census/uses ws)]
+                         :fates (let [ws (evaluated-walk op) us (#'census/uses ws)]
                                   (into {} (for [[o] ws :when (#{'place.local 'place.param} (op-nm o))
                                                  :let [r (first (op-res o))]]
                                              [r (#'census/place-fate us r)])))})]
@@ -1463,12 +1488,17 @@
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g}))))
             body-ops (remove #(= 'place.param (op-nm %)) ops)
+            _ (swap! *f* assoc :bdepth 0
+                     :top-depth (if (and (= 1 (count body-ops)) (= 'scf.scope (op-nm (first body-ops)))) 2 1)
+                     :labels (boolean (some #(= 'cf.label (op-nm %)) all)))
             body (block-stmts body-ops (HashMap.) (uses-of body-ops))
             body (if (and (= 1 (count body)) (seq? (first body)) (= 'do (ffirst body))) (vec (rest (first body))) body)
             id (get (:fn-ids *ctx*) name)
             needs-t (contains? (:needs-t *ctx*) name)
-            _ (when (and (:vla @*f*) (or (:uses-t @*f*) (some #(contains? (:needs-t *ctx*) %) (:calls @*f*))))
-                (machine! "a VLA beside ci's frames (ci keeps it in the C stack)"))
+            takes-t (or (:frame @*f*) needs-t (:uses-t @*f*))
+            _ (when (and (some false? (:vla @*f*)) (or (:uses-t @*f*) (some #(contains? (:needs-t *ctx*) %) (:calls @*f*))))
+                (machine! "a VLA in a nested block beside ci's frames (ci keeps it in the C stack)"))
+            body (vla-downs body takes-t)
             body (cond
                    (:frame @*f*)
                    (into [(list ::decl (list 'values 'fr 'sp) (list 'ci/Enter 't (list 'aget 'F id) (symbol (str "CC" id)) nil))
@@ -1541,7 +1571,13 @@
                (set! (.-SP t) nsp)
                (return sp)))
    '(go/func spUp "spUp restores the thread's C stack pointer spDown lowered, as ci.Leave does.\n"
-             [^{:tag (* ci/Thread)} t ^uint64 sp] (set! (.-SP t) sp))])
+             [^{:tag (* ci/Thread)} t ^uint64 sp] (set! (.-SP t) sp))
+   '(go/func vlaDown "vlaDown lowers the thread's C stack pointer by a VLA's n bytes, 16-aligned, as ci's VlaAllocAt does (the VLA\nitself a Go slice): the frames below it are at ci's addresses.\n"
+             [^{:tag (* ci/Thread)} t ^int64 n]
+             (let [nsp (- (.-SP t) (bit-and-not (+ (conv uint64 n) 15) 15))]
+               (when (< nsp (.-Lo t))
+                 (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg "stack overflow (alloca)"))))
+               (set! (.-SP t) nsp)))])
 
 (defn- uses-sym? [forms s]
   (boolean (some #(= s %) (tree-seq coll? seq forms))))
@@ -1572,7 +1608,7 @@
   [unit own]
   (let [tops (filter #(and (k/op? %) (= 'unit.tu (op-nm %))) (:forms unit))
         all (vec (for [t tops [o] (#'census/walk t) :when (#{'unit.defn 'unit.var} (op-nm o))] o))
-        escapes (set (for [o all :let [ws (#'census/walk o) us (#'census/uses ws)]
+        escapes (set (for [o all :let [ws (evaluated-walk o) us (#'census/uses ws)]
                            [x nm] (file-obj-refs o)
                            :when (not= :ok (#'census/place-fate us (first (op-res x))))]
                        nm))
