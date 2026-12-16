@@ -257,14 +257,27 @@
 (defn- body-of [kd]
   (or (get flat/*bodies* kd) (refuse :flatc-body "the kind " kd " has no body")))
 
+(def ^:dynamic *resolved* nil) ; a unit's bodies resolved, by [KIND ATTRS] (an atom; compile-unit's)
+
+(defn- resolved-body
+  "A kind's body expanded and its static choices taken by the attributes as."
+  [kd as]
+  (if-let [c *resolved*]
+    (let [kk [kd as]]
+      (or (get @c kk)
+          (let [x (or (get @c kd) (let [x (flat/expand (body-of kd))] (swap! c assoc kd x) x))
+                b (flat/resolve-statics x (fn [h] (attr-value as h)))]
+            (swap! c assoc kk b)
+            b)))
+    (flat/resolve-statics (flat/expand (body-of kd)) (fn [h] (attr-value as h)))))
+
 (defn- compile-body
   "A table operation compiled by its kind's body: its operands compiled in order (cf2g's seqx), then the body. [stmts expr]."
   [e]
   (let [[kd _ _ fields] (:row e)
         ocls (vec (remove vector? fields))
         [s ops] (seqx (mapv (fn [k x] [k (cx x)]) ocls (:in e)))
-        as (:attrs e)
-        body (flat/resolve-statics (flat/expand (body-of kd)) #(attr-value as %))]
+        body (resolved-body kd (:attrs e))]
     (go-tail body e ops {} (vec s))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -662,7 +675,8 @@
   [{:keys [forms]} pkg path]
   (let [cmds (vec forms)
         opt (fn [op] (k/op-opts op))]
-    (binding [*pkg* (atom {:wtypes (sorted-map) :wconsts []
+    (binding [*resolved* (atom {})
+              *pkg* (atom {:wtypes (sorted-map) :wconsts []
                            :tls (set (for [op cmds :let [as (:attrs (opt op))]
                                            :when (and (= 'flat.static (k/op-name op)) (= 2 (lng (:ro as))))]
                                        (lng (:static as))))
