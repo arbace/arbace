@@ -86,6 +86,8 @@
         (if (map? u) (ctype u) (machine! "an enumeration without its compatible type")))
       t)))
 
+(declare wide-g)
+
 (defn- gtype
   "A scalar C type's Go type."
   [t]
@@ -99,6 +101,13 @@
       ;; long double (and _Float64x): x87's extended in software, crt's Wide of WType q80, as ci and cf2g hold it (c/SPEC
       ;; §14, queue 522)
       (:ldouble :float64x) 'crt/Wide
+      ;; the other wide types (CR4b-LD6): crt's Wide of their WType, as ci and cf2g hold them (build.ae's wty), each its own
+      ;; Go-type marker (wide-g)
+      :int128 (wide-g "s128") :uint128 (wide-g "u128") :float128 (wide-g "q128")
+      :dec32 (wide-g "d32") :dec64 (wide-g "d64") (:dec128 :dec64x) (wide-g "d128")
+      ;; GNU vector types (CS320 (a)): the builder's lanes in the C frame, its operators lane by lane into frame temporaries;
+      ;; no Go value form yet (CR4b-LD7)
+      :vector (machine! "a GNU vector value (CS320's lanes in the C frame; no Go form)")
       (machine! "a value of type " (pr-str (:k t))))))
 
 (defn- csize
@@ -110,7 +119,8 @@
       (:short :ushort) 2
       (:int :uint :float) 4
       (:long :ulong :llong :ullong :double :ptr :nullptr) 8
-      (:ldouble :int128 :uint128) 16
+      (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
+      :dec32 4 :dec64 8
       (:struct :union) (let [r (rec-of t)] (or (:size r) (machine! "a tag of no size")))
       :array (if (integer? (:n t)) (* (long (:n t)) (csize (:of t))) (machine! "an array of no length"))
       (machine! "the size of " (pr-str (:k t))))))
@@ -122,14 +132,21 @@
     (case (:k t)
       (:struct :union) (let [r (rec-of t)] (or (:align r) (machine! "a tag of no alignment")))
       :array (calign (:of t))
-      (:ldouble :int128 :uint128) 16
+      (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
       (csize t))))
 
 (defn- scalar? [t] (#{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :float :double :ptr :nullptr :enum
-                      :ldouble :float64x}
+                      :ldouble :float64x :int128 :uint128 :float128 :dec32 :dec64 :dec128 :dec64x}
                     (:k (chk/unq t))))
 
-(defn- wide-g? "Whether Go type g is long double's crt.Wide." [g] (= 'crt/Wide g))
+;; the wide types' Go-type markers (CR4b-LD6): every wide value is Go's crt.Wide, its WType (build.ae's wty) told by the
+;; marker, long double's 'crt/Wide itself and another's crt/Wide.WTY; unmark-wide prints each as crt.Wide
+(defn- wide-g "The Go-type marker of wty w's values." [w] (if (= w "q80") 'crt/Wide (symbol "crt" (str "Wide." w))))
+(defn- wide-g? "Whether Go type g is a wide type's crt.Wide." [g]
+  (and (symbol? g) (= "crt" (namespace g)) (let [n (name g)] (or (= n "Wide") (.startsWith n "Wide.")))))
+(defn- wty-of "A wide marker's wty." [g] (if (= "Wide" (name g)) "q80" (subs (name g) 5)))
+(defn- wt-of "The package variable of a wide marker's WType (cf2g's wtype! name)." [g] (symbol (str "WT" (wty-of g))))
+(defn- wint-g? "Whether wide marker g is an integer's (sN, uN)." [g] (and (wide-g? g) (contains? #{\s \u} (first (wty-of g)))))
 (def ^:private wt
   "The package variable of long double's WType (cf2g's wtype! name for wty q80)."
   'WTq80)
@@ -175,49 +192,93 @@
 ;; (wx) compute it, so the bits are ci's. A constant is a package variable (ci.MustWide of the builder's hex text, cf2g's WC);
 ;; a wide value carries no :c (nothing folds it in Java's doubles).
 
+(defn- wide-text
+  "The builder's text of wide constant v (ld: the checker's exact value) at wty w (const-node's: q128-hex for q80 and q128, an
+  integer's value wrapped; a decimal's BID encoding is build.ae's private dec-hex, machine here)."
+  [w v ld]
+  (case (first w)
+    \q (build/q128-hex v ld {:k (if (= w "q80") :ldouble :float128)})
+    (\s \u) (str (chk/wrap (if (integer? v) v (bigint (long v))) {:k (if (= \s (first w)) :int128 :uint128)}))
+    (machine! "a constant of wty " w)))
+
 (defn- wide-const
-  "The long double constant of value v (the checker's exact value ld when it has one), its bits the builder's (const-node's
-  q128-hex): a package variable WTq80_N, shared by the program's functions."
-  [v ld]
-  (let [w (or (:wide *ctx*) (machine! "a long double constant outside a program"))
-        text (#'build/q128-hex v ld {:k :ldouble})
-        sym (or (get-in @w [:consts text])
-                (let [sy (symbol (str (name wt) "_" (count (:consts @w))))]
-                  (swap! w assoc-in [:consts text] sy)
+  "The wide constant of value v at marker g (the checker's exact value ld when it has one), its bits the builder's
+  (const-node's): a package variable WTwty_N, shared by the program's functions."
+  [g v ld]
+  (let [w (or (:wide *ctx*) (machine! "a wide constant outside a program"))
+        wty (wty-of g)
+        text (wide-text wty v ld)
+        sym (or (get-in @w [:consts [wty text]])
+                (let [sy (symbol (str (name (wt-of g)) "_" (count (filter #(= wty (first %)) (keys (:consts @w))))))]
+                  (swap! w assoc-in [:consts [wty text]] sy)
                   sy))]
-    {:e sym :g 'crt/Wide :s [] :wc text}))
+    {:e sym :g g :s [] :wc text}))
+
+(declare agg-named)
+
+(defn- wide-in?
+  "Whether Go type g holds a wide value (itself, an array's element, a Go struct's field): its Go zero holds nil Wides."
+  [g]
+  (cond (wide-g? g) true
+        (and (seq? g) (= 'array (first g))) (wide-in? (nth g 2))
+        (symbol? g) (boolean (some #(wide-in? (:g %)) (:fields (agg-named g))))
+        :else false))
 
 (defn- zero-of
-  "Go type g's zero for a declaration: Go's, but a long double's crt zero (a nil Wide is no value of crt's)."
+  "Go type g's zero for a declaration: Go's, but a wide value's crt zero (a nil Wide is no value of crt's), and an array or a
+  struct holding one spelled out with it (CR4b-LD5)."
   [g]
-  (if (wide-g? g) (:e (wide-const 0 nil)) (list 'zero g)))
+  (cond
+    (wide-g? g) (:e (wide-const g 0 nil))
+    (not (wide-in? g)) (list 'zero g)
+    (seq? g) (let [n (long (second g))]
+               (when (> n 64) (machine! "an array of " n " wide values as a Go value"))
+               (apply list 'lit g (repeat n (zero-of (nth g 2)))))
+    :else (apply list 'lit g (mapcat (fn [{:keys [f g]}] (when (wide-in? g) [(keyword (str f)) (zero-of g)])) (:fields (agg-named g))))))
 
 (defn- conv-wide
-  "v converted to or from long double (Go type g), as cf2g's i2w, w2i, f2w and w2f: crt's conversions."
+  "v converted to or from a wide type (Go type g), as cf2g's i2w, w2i, w2w, f2w and w2f: crt's conversions."
   [v g]
   (let [from (:g v) e (:e v)
+        ;; an integer constant to a wide integer, long double or _Float128: the constant itself (exact in each)
+        k (when (and (go-const? v) (integer? (:c v)) (not= from :bool) (wide-g? g) (not= \d (first (wty-of g)))
+                     (or (wint-g? g) (< (.bitLength (biginteger (:c v))) 64)))
+            (wide-const g (:c v) nil))
         e (cond
-            (and (wide-g? g) (float-g? from)) (list 'crt/WFromFloat64 wt (if (= from 'float64) e (list 'conv 'float64 e)))
+            k (:e k)
+            (and (wide-g? g) (wide-g? from)) (list '.Conv (wt-of g) e (wt-of from))
+            (and (wide-g? g) (float-g? from)) (list 'crt/WFromFloat64 (wt-of g) (if (= from 'float64) e (list 'conv 'float64 e)))
             (wide-g? g) (if (unsigned-g? from)
-                          (list 'crt/WFromUint64 wt (if (= from 'uint64) e (list 'conv 'uint64 e)))
-                          (list 'crt/WFromInt64 wt (if (= from 'int64) e (list 'conv 'int64 e))))
-            (= g 'float64) (list '.Float64 wt e)
-            (= g 'float32) (list '.Float32 wt e)
+                          (list 'crt/WFromUint64 (wt-of g) (if (= from 'uint64) e (list 'conv 'uint64 e)))
+                          (list 'crt/WFromInt64 (wt-of g) (if (= from 'int64) e (list 'conv 'int64 e))))
+            (= g 'float64) (list '.Float64 (wt-of from) e)
+            (= g 'float32) (list '.Float32 (wt-of from) e)
             ;; w2i: the low 64 bits of the value truncated, wrapped to the type (ci.Norm's, Go's conversion)
-            (int-g? g) (let [u (list '.Uint64 wt e)] (if (= g 'uint64) u (list 'conv g u)))
-            :else (machine! "a long double converted to " g))]
+            (int-g? g) (let [u (list '.Uint64 (wt-of from) e)] (if (= g 'uint64) u (list 'conv g u)))
+            :else (machine! "a wide value converted to " g))]
     (-> v (dissoc :c :wc) (assoc :e e :g g :fmul nil))))
 
-(declare seqv merge-flags)
+(declare seqv merge-flags conv)
 
 (defn- wide-binary
-  "C's arithmetic operator h on long doubles a and b: crt's Add, Sub, Mul, ci's WDiv (cf2g's wbin)."
+  "C's operator h on wide values a and b (a shift's count b its own type): crt's Add, Sub, Mul, And, Or, Xor, Shl, Shr, ci's
+  WDiv and WRem (cf2g's wbin and wsh)."
   [h a b]
-  (let [[s [x y]] (seqv [a b])
+  (let [g (:g a) wt (wt-of g)
+        shift? ('#{<< >>} h)
+        b (if shift? (conv b 'int64) b)
+        [s [x y]] (seqv [a b])
+        y (if shift? (if (go-const? b) (wrap-int (:c b) 'uint64) (list 'conv 'uint64 y)) y)
+        int? (wint-g? g)
         e (case h
             + (list '.Add wt x y) - (list '.Sub wt x y) * (list '.Mul wt x y) / (list 'ci/WDiv wt x y)
-            (machine! "a long double operator " h))]
-    (merge (merge-flags [a b]) {:e e :g 'crt/Wide :s s})))
+            % (if int? (list 'ci/WRem wt x y) (machine! "a wide float's %"))
+            bit-and (if int? (list '.And wt x y) (machine! "a wide float's &"))
+            bit-or (if int? (list '.Or wt x y) (machine! "a wide float's |"))
+            bit-xor (if int? (list '.Xor wt x y) (machine! "a wide float's ^"))
+            << (list '.Shl wt x y) >> (list '.Shr wt x y)
+            (machine! "a wide operator " h))]
+    (merge (merge-flags [a b]) {:e e :g g :s s})))
 
 (defn- conv
   "v converted to Go type g (C's conversion)."
@@ -245,7 +306,7 @@
 
 (defn- cnd "v as a Go condition." [v]
   (cond (= :bool (:g v)) (:e v)
-        (wide-g? (:g v)) (list 'not (list '.IsZero wt (:e v)))
+        (wide-g? (:g v)) (list 'not (list '.IsZero (wt-of (:g v)) (:e v)))
         :else (list '!= (:e v) (if (float-g? (:g v)) 0.0 0))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -431,7 +492,7 @@
 (defn- value-g
   "A value's Go type where an aggregate may be one: a scalar's or a Go struct's."
   [t]
-  (or (place-g t) (machine! "a value of type " (pr-str (:k (chk/unq t))))))
+  (or (place-g t) (if (= :vector (:k (chk/unq t))) (gtype t) (machine! "a value of type " (pr-str (:k (chk/unq t)))))))
 
 (defn- bit-unit
   "A bit-field member's storage unit, bit position, width and signedness, as the builder's member-place gives them."
@@ -458,7 +519,7 @@
   (cond
     bits (let [{:keys [unit pos n signed]} (bit-unit bits)] (list 'conv g (list 'ci/BitLoad 'M unit (addr-u a) pos n signed)))
     ;; a long double: its 16 bytes (cf2g's wld)
-    (wide-g? g) (list '.LoadWide 'M (addr-u a) wt)
+    (wide-g? g) (list '.LoadWide 'M (addr-u a) (wt-of g))
     (loads g) (let [[m raw] (loads g) e (list (symbol (str "." m)) 'M (addr-u a))] (if (= raw g) e (list 'conv g e)))
     (agg-named g) (list (:load (agg-named g)) a)
     :else (machine! "an aggregate read whole")))
@@ -470,7 +531,7 @@
     bits (let [{:keys [unit pos n signed]} (bit-unit bits)]
            (list 'ci/BitStore 'M unit (addr-u a) (if (= 'int64 g) e (list 'conv 'int64 e)) pos n signed))
     ;; a long double: the value normalized, then its 16 bytes (cf2g's wst)
-    (wide-g? g) (list '.StoreWide 'M (addr-u a) wt (list '.Norm wt e))
+    (wide-g? g) (list '.StoreWide 'M (addr-u a) (wt-of g) (list '.Norm (wt-of g) e))
     ;; a constant converted by its value (a negative one to an unsigned word wraps)
     (stores g) (let [[m raw] (stores g)]
                  (list (symbol (str "." m)) 'M (addr-u a) (cond (= raw g) e (integer? e) (wrap-int e raw) :else (list 'conv raw e))))
@@ -696,9 +757,25 @@
                 (number? v) v
                 :else (machine! "a literal " (pr-str (:c.form a))))]
     (cond
-      (wide-g? g) (wide-const v (cs/undatum (:ld (:c.res a))))
+      (wide-g? g) (wide-const g v (cs/undatum (:ld (:c.res a))))
       (float-g? g) (lit-val (if (= g 'float32) (double (float (double v))) (double v)) g)
       :else (lit-val (wrap-int v g) g))))
+
+;; a constant condition (musl's sizeof dispatch, `sizeof (x) == sizeof (float) ? ... : ...`): only the branch taken is
+;; translated, the other neither evaluated nor its calls counted
+(defn- const-branch
+  "When condition value c is a constant: [the region taken (nil: none)], counted in the function's :folds; nil when it is not
+  one, or when the region dropped reads a Go local of the function (Go would find it unused) or holds a label."
+  [c r1 r2]
+  (when (and (go-const? c) (empty? (:s c)) (number? (:c c)))
+    (let [[k d] (if (zero? (double (:c c))) [r2 r1] [r1 r2])
+          local? (fn [pv] (let [p (get (:vars @*f*) pv)] (and p (= :local (:place p)) (not (:gvar p)) (not (:param p)))))
+          bad (when d (some (fn [o] (or (= 'cf.label (op-nm o))
+                                        (and (= 'place.ref (op-nm o)) (seq (op-args o)) (local? (first (op-args o))))))
+                            (ops-of (region-ops d))))]
+      (when-not bad
+        (swap! *f* update :folds (fnil inc 0))
+        [k]))))
 
 (def ^:private folding-ops
   "The operations whose value the builder takes from the checker's constant when it has one (build.ae's ex: every form with a
@@ -713,7 +790,7 @@
     (when (and (contains? folding-ops (op-nm op)) (some? v) ct (scalar? ct)
                (or (wide-g? (gtype ct)) (some #(wide-g? (:g %)) vs)))
       (if (wide-g? (gtype ct))
-        (wide-const v (cs/undatum (:ld (:c.res a))))
+        (wide-const (gtype ct) v (cs/undatum (:ld (:c.res a))))
         (lit-of a)))))
 
 (declare scratch! ci-agg-arg frame-addr)
@@ -780,8 +857,8 @@
   function's Go is machine (plain-fn's ::no-static)."
   [a]
   (let [f (cs/undatum (:c.form a))
-        [units esize] (#'build/string-units f)
-        hx (#'build/hex-of (#'build/units->bytes units esize))]
+        [units esize] (build/string-units f)
+        hx (build/hex-of (build/units->bytes units esize))]
     (get (:strings *ctx*) [esize hx])))
 
 (defn- designated?
@@ -800,7 +877,7 @@
         (case (gtype (:c.type a))
           float64 {:e '(math/Float64frombits 9221120237041090560) :g 'float64 :s []}
           float32 {:e '(math/Float32frombits 2143289344) :g 'float32 :s []}
-          crt/Wide (wide-const Double/NaN nil)
+          crt/Wide (wide-const 'crt/Wide Double/NaN nil)
           nil)))))
 
 (defn- expr-stmt
@@ -880,7 +957,7 @@
   "An __atomic_* or __sync_* builtin (build.ae's atomic-call: ci runs one thread, so every memory order is sequential
   consistency, and a read-modify-write is plain loads and stores of the object's type at its address)."
   [nm ct vs]
-  (let [[op generic?] (#'build/atomic-name nm)
+  (let [[op generic?] (build/atomic-name nm)
         p0 (first vs)
         pt (if (= :fence op)
              {:k :int}
@@ -993,7 +1070,7 @@
         ;; the operand read more than once: a temporary unless a variable (or fabs's own result)
         x (if (or fabs? (and (symbol? (:e v)) (empty? (:s v)))) v (bind v)) e (:e x)
         c (fn [o p q] (list '.CmpOp wt o p q))
-        k (fn [d] (:e (wide-const d nil)))
+        k (fn [d] (:e (wide-const 'crt/Wide d nil)))
         zero (k 0)
         nan (c "ne" e e)
         inf (list 'or (c "eq" e (k Double/POSITIVE_INFINITY)) (c "eq" e (k Double/NEGATIVE_INFINITY)))
@@ -1018,8 +1095,8 @@
              (not (re-matches #"__builtin_(inf|huge_val|nan|nans).*" nm))
              (not (and (re-matches wide-classes nm) (wide-g? (:g (first vs))))))
     (let [lib (subs nm 10)]
-      (cond (contains? @#'build/builtin-aliases lib) lib
-            (contains? @#'build/builtin-natives nm) nm))))
+      (cond (contains? build/builtin-aliases lib) lib
+            (contains? build/builtin-natives nm) nm))))
 
 (defn- promoted
   "An argument passed with no prototype: C's default argument promotions (a float a double, a narrow integer an int)."
@@ -1034,14 +1111,14 @@
   (let [nm (or (builtin-name a) (machine! "a builtin of no name"))
         g (when (and ct (not= :void (:k (chk/unq ct)))) (gtype ct))]
     (cond
-      (#'build/atomic-name nm) (let [v (atomic-value nm ct vs)]
+      (build/atomic-name nm) (let [v (atomic-value nm ct vs)]
                                  (if (or (:void v) (nil? g) (= g (:g v)) (and (= :bool (:g v)) (= :bool (:k (ctype ct))))) v (conv v g)))
       (#{"__builtin_inf" "__builtin_huge_val" "__builtin_infl" "__builtin_huge_vall" "__builtin_inff" "__builtin_huge_valf"} nm)
-      (if (wide-g? g) (wide-const Double/POSITIVE_INFINITY nil) (lit-val Double/POSITIVE_INFINITY g))
+      (cond (= 'crt/Wide g) (wide-const g Double/POSITIVE_INFINITY nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/POSITIVE_INFINITY g))
       (#{"__builtin_nan" "__builtin_nanl" "__builtin_nanf"} nm)
-      (if (wide-g? g) (wide-const Double/NaN nil) (lit-val Double/NaN g))
+      (cond (= 'crt/Wide g) (wide-const g Double/NaN nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/NaN g))
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
-      (and (re-matches wide-classes nm) (seq vs) (wide-g? (:g (first vs))))
+      (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (first vs))))
       (let [v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
       ;; the library's function or ci's native, called through ci with its arguments as the builder's arg-node passes them
       (library-builtin nm vs)
@@ -1125,12 +1202,15 @@
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
                   (let [[x y] vs]
                     (if ('#{<< >>} h)
-                      (binary h (conv x g) y g)
+                      ;; a wide count read as its low 64 bits (the builder's conv to long)
+                      (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
                       (binary h (conv x g) (conv y g) g))))
       num.unary (let [g (gtype ct) x (conv (first vs) g) h (:c.head a)]
                   (cond
                     (= h '+) x
-                    (wide-g? g) (if (= h '-) (assoc x :e (list '.Neg wt (:e x))) (machine! "a long double's " h))
+                    (wide-g? g) (cond (= h '-) (assoc x :e (list '.Neg (wt-of g) (:e x)))
+                                      (and (= h 'bit-not) (wint-g? g)) (assoc x :e (list '.Not (wt-of g) (:e x)))
+                                      :else (machine! "a wide value's " h))
                     (and (contains? x :c) (= h '-)) (if (float-g? g) (lit-val (- (double (:c x))) g) (lit-val (wrap-int (- (biginteger (:c x))) g) g))
                     (and (contains? x :c) (= h 'bit-not)) (lit-val (wrap-int (.not (biginteger (:c x))) g) g)
                     (= h '-) (assoc x :e (list '- (:e x)) :fmul nil)
@@ -1149,7 +1229,9 @@
                         r (case h < (neg? c) > (pos? c) <= (<= c 0) >= (>= c 0) == (zero? c) != (not (zero? c)))]
                     (if (float-g? ot) (machine! "a float comparison of constants") {:e (if r 1 0) :g 'int32 :c (if r 1 0) :s []}))
                   (let [[s [ex ey]] (seqv [x y])]
-                    (merge (merge-flags [x y]) {:e (if (wide-g? ot) (list '.CmpOp wt (wide-cmp h) ex ey) (list (cmp-sym h) ex ey))
+                    (merge (merge-flags [x y]) {:e (cond (wint-g? ot) (list (cmp-sym h) (list '.Cmp (wt-of ot) ex ey) 0)
+                                                          (wide-g? ot) (list '.CmpOp (wt-of ot) (wide-cmp h) ex ey)
+                                                          :else (list (cmp-sym h) ex ey))
                                                 :g :bool :s s})))))
       place.ref (let [p (first (op-args op))]
                   (if p
@@ -1242,7 +1324,7 @@
                           ptr? (= :ptr (:k (ctype (:ct p))))
                           ot (if ptr? 'int64 ot)
                           sc (when ptr? (csize (:to (ctype (:ct p)))))
-                          one (if (wide-g? ot) (wide-const 1 nil) (lit-val (if (float-g? ot) 1.0 (or sc 1)) ot))
+                          one (if (wide-g? ot) (wide-const ot 1 nil) (lit-val (if (float-g? ot) 1.0 (or sc 1)) ot))
                           v (if v (conv v (if ('#{<< >>} op) (:g v) ot)) one)
                           v (if (and ptr? (> (count vs) 1) (not= 1 sc)) (binary '* v (lit-val sc 'int64) 'int64) v)
                           go-var (= :local (:place p))
@@ -1297,6 +1379,8 @@
                    {:e t :g :bool :reads #{t}
                     :s (into (vec (:s b)) (for [rv rvs] (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv))))))))}))))
       scf.if
+      (if-let [[k] (const-branch (first vs) (first (regions op)) (second (regions op)))]
+        (let [[a] (value-region k)] (conv a (gtype ct)))
       (let [c (first vs) [r1 r2] (regions op) g (gtype ct)
             [a1] (value-region r1) [a2] (value-region r2)
             a1 (conv a1 g) a2 (conv a2 g)
@@ -1306,7 +1390,7 @@
                 :s (-> (vec (:s c))
                        (conj (list ::decl (with-meta t {:tag g}) (list 'zero g)))
                        (conj (list 'if (cnd c) (apply list 'do (nest (conj (vec (:s a1)) (list 'set! t (:e (rounded a1))))))
-                                   (apply list 'do (nest (conj (vec (:s a2)) (list 'set! t (:e (rounded a2)))))))))}))
+                                   (apply list 'do (nest (conj (vec (:s a2)) (list 'set! t (:e (rounded a2)))))))))})))
       scf.elvis
       (let [g (gtype ct) x (bind (conv (first vs) g)) [b] (value-region (first (regions op))) b (conv b g) t (:e x)]
         (when-not (symbol? t) (machine! "an elvis of a constant"))
@@ -1349,11 +1433,10 @@
   (let [u (chk/unq t)]
     (case (:k u)
       :array (let [e (if (and (integer? (:n u)) (pos? (long (:n u)))) (gtype-of (:of u)) (machine! "an array of no length"))]
-               ;; a long double element Go zeroes (elided, or the whole array zero) would be a nil Wide, no value of crt's
-               (when (wide-g? e) (machine! "an array of long doubles as a Go value"))
+               ;; a wide element's zero is spelled out where Go would zero it (zero-of, init-expr's padding; CR4b-LD5)
                (list 'array (:n u) e))
       (:struct :union) (or (agg-g u) (machine! "an aggregate of no Go value"))
-      (if (scalar? u) (gtype u) (machine! "a value of type " (pr-str (:k u)))))))
+      (if (or (scalar? u) (= :vector (:k u))) (gtype u) (machine! "a value of type " (pr-str (:k u)))))))
 
 (defn- init-expr
   "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array or a struct a composite literal
@@ -1368,8 +1451,14 @@
           (when (> (count xs) (long (:n u))) (machine! "an initializer list longer than its array"))
           (when (and (#{:array :struct :union} (:k (chk/unq (:of u)))) (some #(not (:init-list %)) xs))
             (machine! "an initializer's braces elided"))
-          (let [parts (mapv #(init-expr % (:of u) true) xs)]
-            [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (map second parts))]))
+          (let [parts (mapv #(init-expr % (:of u) true) xs)
+                eg (gtype-of (:of u))
+                ;; the elements the list elides, when Go's zero would be a nil Wide: their crt zero (CR4b-LD5)
+                pad (when (wide-in? eg)
+                      (let [m (- (long (:n u)) (count xs))]
+                        (when (> m 64) (machine! "an array of " m " elided wide values as a Go value"))
+                        (repeat m (zero-of eg))))]
+            [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (concat (map second parts) pad))]))
       :union (machine! "a union initialized")
       :struct
       (let [info (or (agg-info u) (machine! "a struct of no Go value"))]
@@ -1381,7 +1470,12 @@
                                   (let [[s e] (init-expr x (:t m) true)]
                                     [s (keyword (str f)) (if (:bits m) (bits-mask e m g) e)]))
                                 xs (:fields info))]
-                [(vec (mapcat first parts)) (apply list 'lit (:name info) (mapcat rest parts))]))
+                [(vec (mapcat first parts))
+                 (apply list 'lit (:name info)
+                        (concat (mapcat rest parts)
+                                ;; the fields the list elides, when Go's zero would be a nil Wide: their crt zero (CR4b-LD5)
+                                (mapcat (fn [{:keys [f g]}] (when (wide-in? g) [(keyword (str f)) (zero-of g)]))
+                                        (drop (count xs) (:fields info)))))]))
           (do (when-not (= (:g v) (:name info)) (machine! "a struct initialized from a value of another type"))
               (let [[s [e]] (seqv [v])] [s e]))))
       (do (when xs (machine! "a scalar initialized from a list"))
@@ -1493,7 +1587,7 @@
           (let [sym (fresh-name (str (go-name (:fname @*f*)) "_" nm))
                 [_ ie] (when (and init (not (zero-init? init))) (init-expr init ct true))
                 p (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct :gvar true})]
-            (swap! *f* update :globals conj (cond (wide-g? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
+            (swap! *f* update :globals conj (cond (wide-in? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
                                                   (nil? ie) (list 'go/var (with-meta sym {:tag g}))
                                                   agg? (list 'go/var sym ie)
                                                   :else (list 'go/var (with-meta sym {:tag g}) ie)))
@@ -1512,7 +1606,8 @@
             read? (or (contains? (:will-read @*f*) pv) (and agg? (contains? (:touched @*f*) pv)))
             [is ie] (when init (when vla? (machine! "a VLA initialized")) (init-expr init ct))
             decl (cond
-                   vla? (list ::decl sym (list 'make g ve))
+                   vla? (do (when (wide-in? (second g)) (machine! "a VLA of wide values (Go's make zeroes them nil)"))
+                            (list ::decl sym (list 'make g ve)))
                    (nil? init) (list ::decl (with-meta sym {:tag g}) (zero-of g))
                    (zero-init? init) (list ::decl (with-meta sym {:tag g}) (zero-of g))
                    (and (not agg?) (go-const? init)) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
@@ -1588,7 +1683,7 @@
                                  (and single-init (not (:tag (meta (second (first init))))))
                                  [(second (first init)) (nth (first init) 2)]
                                  single-init (let [[_ sy e] (first init) g (:tag (meta sy))]
-                                               [(with-meta sy nil) (list 'conv g (if (and (seq? e) (= 'zero (first e))) (if (float-g? g) 0.0 0) e))])
+                                               [(with-meta sy nil) (if (wide-g? g) e (list 'conv g (if (and (seq? e) (= 'zero (first e))) (if (float-g? g) 0.0 0) e)))])
                                  (and (= 1 (count init)) (seq? (first init)) (not= ::decl (ffirst init))) [(first init)]
                                  :else nil)]
                     (if (nil? iv)
@@ -1618,14 +1713,19 @@
       scf.scope (let [ops (region-ops (first (regions op)))
                       st (block-stmts ops (HashMap.) (uses-of ops))]
                   (if (some #(and (seq? %) (= ::decl (first %))) st) [(apply list 'do (nest st))] st))
-      scf.if (let [c (first vs) [r1 r2] (regions op)
-                   b1 (body-of r1)
-                   b2 (when r2 (body-of r2))
-                   [s [e]] (seqv [(assoc c :e (cnd c) :g :bool)])]
+      scf.if (let [c (first vs) [r1 r2] (regions op)]
+               (if-let [[k] (const-branch c r1 r2)]
+                 (let [b (when k (body-of k))]
+                   (cond (empty? b) []
+                         (some #(and (seq? %) (= 'let (first %))) b) [(apply list 'do b)]
+                         :else (vec b)))
+               (let [b1 (body-of r1)
+                     b2 (when r2 (body-of r2))
+                     [s [e]] (seqv [(assoc c :e (cnd c) :g :bool)])]
                (conj (vec s)
                      (cond (and (seq b2) (empty? b1)) (apply list 'when (list 'not e) (nest b2))
                            (seq b2) (list 'if e (apply list 'do (nest b1)) (apply list 'do (nest b2)))
-                           :else (apply list 'when e (nest b1)))))
+                           :else (apply list 'when e (nest b1)))))))
       scf.for (loop-stmts op)
       scf.switch (switch-stmts (first vs) (region-ops (first (regions op))))
       scf.break ['(break)]
@@ -1838,7 +1938,7 @@
                                 (swap! *f* assoc-in [:cenv (:c.name a)] p)
                                 (swap! *f* update :prologue conj (place-write p sym)))
                               (do (when (not= :ok (get (:fates @*f*) pv)) (machine! "an address-taken parameter"))
-                                  (let [p {:place :local :name sym :g g :pv pv :ct ct}]
+                                  (let [p {:place :local :name sym :g g :pv pv :ct ct :param true}]
                                     (swap! *f* update :vars assoc pv p)
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g}))))
@@ -1872,7 +1972,7 @@
             body (if (terminating? body)
                    body
                    (conj (vec body) (if ret-g
-                                      (list 'return (cond (float-g? ret-g) 0.0 (int-g? ret-g) 0 (wide-g? ret-g) (zero-of ret-g) :else (list 'zero ret-g)))
+                                      (list 'return (cond (float-g? ret-g) 0.0 (int-g? ret-g) 0 :else (zero-of ret-g)))
                                       '(return))))
             body (if (and (nil? ret-g) (= '(return) (last body))) (vec (butlast body)) body)
             body (nest body)
@@ -1881,7 +1981,7 @@
                 (binding [*out* *err*] (prn :undeclared name body)))
             f @*f*]
         {:name name :ret-g ret-g :params params :body body :calls (:calls f) :uses-t (:uses-t f) :globals (:globals f)
-         :frame (boolean (:frame f))
+         :frame (boolean (:frame f)) :folds (or (:folds f) 0)
          :param-gs (mapv #(:tag (meta %)) params) :f32 (= 'float32 ret-g)}))))
 
 (defn- go-func
@@ -1899,7 +1999,7 @@
         args (for [[i g] (map-indexed vector param-gs) :let [i (if sret (inc i) i)]]
                (cond
                  (agg-named g) (list (:load (agg-named g)) (list 'argM 'args i))
-                 (wide-g? g) (list 'argW 'args i)
+                 (wide-g? g) (list 'argW 'args i (wt-of g))
                  (float-g? g) (let [e (list 'argF 'args i)] (if (= g 'float64) e (list 'conv g e)))
                  :else (let [e (list 'argI 'args i)] (if (= g 'int64) e (list 'conv g e)))))
         call (apply list (symbol gname) (concat (when needs-t ['t]) args))
@@ -1918,9 +2018,9 @@
              ^int64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (.-I (aget args i)))) (return 0))
    '(go/func argF "argF is the floating argument i of a compiled function's call, 0 when the caller gave fewer.\n"
              ^float64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (.-F (aget args i)))) (return 0))
-   '(go/func argW "argW is the long double argument i of a compiled function's call, 0 when the caller gave fewer.\n"
-             ^crt/Wide [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (.-W (aget args i))))
-             (return (crt/WFromInt64 WTq80 0)))
+   '(go/func argW "argW is the wide argument i (of WType wt) of a compiled function's call, 0 when the caller gave fewer.\n"
+             ^crt/Wide [^{:tag (slice ci/Arg)} args ^int i ^crt/WType wt] (when (> (len args) i) (return (.-W (aget args i))))
+             (return (crt/WFromInt64 wt 0)))
 
    '(go/func argM "argM is the address of the aggregate argument i of a compiled function's call (its bytes in crt's memory).\n"
              ^int64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (conv int64 (.-Addr (aget args i))))) (return 0))
@@ -1943,18 +2043,46 @@
 (defn- uses-sym? [forms s]
   (boolean (some #(= s %) (tree-seq coll? seq forms))))
 
+(defn- wtype-lit "A wty's crt.WType literal, as cf2g's wvars." [w]
+  (let [n (Long/parseLong (subs w 1))]
+    (case (first w)
+      \q (list 'lit 'crt/WType :N n :Signed false :Float true)
+      \d (list 'lit 'crt/WType :N n :Signed false :Dec true)
+      (list 'lit 'crt/WType :N n :Signed (= \s (first w))))))
+
 (defn- wide-decls
-  "The package variables the plain tier's long doubles name: the constants used (ci.MustWide of the builder's text, as
-  cf2g's WC) and WTq80 when cf2g's own forms do not declare it."
+  "The package variables the plain tier's wide values name: the constants used (ci.MustWide of the builder's text, as
+  cf2g's WC) and each WTwty when cf2g's own forms do not declare it."
   [forms w]
   (let [fns (filter #(and (seq? %) (#{'go/func 'go/var} (first %))) forms)
-        used #(uses-sym? fns %)
-        cs (for [[text sym] (sort-by (comp str val) (:consts @w)) :when (used sym)]
-             (list 'go/var sym (list 'ci/MustWide wt text)))
-        have (some #(and (seq? %) (= 'go/var (first %)) (= wt (second %))) forms)]
-    (concat (when (and (not have) (or (seq cs) (used wt)))
-              [(list 'go/var wt '(lit crt/WType :N 80 :Signed false :Float true))])
+        syms (set (filter symbol? (tree-seq coll? seq fns)))
+        cs (for [[[wty text] sym] (sort-by (comp str val) (:consts @w)) :when (contains? syms sym)]
+             (list 'go/var sym (list 'ci/MustWide (symbol (str "WT" wty)) text)))
+        have (set (for [f forms :when (and (seq? f) (= 'go/var (first f)))] (second f)))
+        wtys (sort (distinct (concat (map (comp first key) (:consts @w))
+                                     (for [x syms :let [[_ wty] (re-matches #"WT([sudq][0-9]+)" (name x))] :when (and wty (nil? (namespace x)))] wty))))]
+    (concat (for [wty wtys :let [sym (symbol (str "WT" wty))]
+                  :when (and (not (have sym)) (or (syms sym) (some #(= (symbol (str "WT" wty)) (second (nth % 2))) cs)))]
+              (list 'go/var sym (wtype-lit wty)))
             cs)))
+
+(defn- unmark-wide
+  "Form x with every wide marker (wide-g) printed as Go's crt.Wide: in the form and in its tags."
+  [x]
+  (let [y (cond (and (symbol? x) (wide-g? x)) 'crt/Wide
+                (seq? x) (with-meta (apply list (map unmark-wide x)) (meta x))
+                (vector? x) (with-meta (mapv unmark-wide x) (meta x))
+                (map? x) (with-meta (into {} (map (fn [[k v]] [(unmark-wide k) (unmark-wide v)]) x)) (meta x))
+                :else x)
+        m (meta y)]
+    (if (and m (contains? m :tag)) (with-meta y (update m :tag unmark-wide)) y)))
+
+(defn- marked?
+  "Whether form x names a wide marker other than long double's (in the form or in its tags)."
+  [x]
+  (or (and (symbol? x) (wide-g? x) (not= 'crt/Wide x))
+      (when-let [t (:tag (meta x))] (marked? t))
+      (and (coll? x) (boolean (some marked? (if (map? x) (mapcat identity x) x))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program
@@ -2003,7 +2131,7 @@
                                   _ (when (and iv (not (const-init? iv))) (machine! "no constant"))
                                   sym (symbol (go-name nm))
                                   [_ ie] (when (and iv (not (zero-init? iv))) (init-expr iv t true))]
-                              {:sym sym :t t :decl (cond (wide-g? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
+                              {:sym sym :t t :decl (cond (wide-in? g) (list 'go/var (with-meta sym {:tag g}) (or ie (zero-of g)))
                                                          (nil? ie) (list 'go/var (with-meta sym {:tag g}))
                                                          (seq? g) (list 'go/var sym ie)
                                                          :else (list 'go/var (with-meta sym {:tag g}) ie))}))
@@ -2096,13 +2224,15 @@
         used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
         crung (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))
         forms (into forms (filter #(used (second %)) helpers))
-        forms (into forms (wide-decls forms (:wide ctx)))]
+        forms (into forms (wide-decls forms (:wide ctx)))
+        forms (mapv #(if (marked? %) (unmark-wide %) %) forms)]
     {:forms forms :plain (vec (filter plain names)) :total (count names)
      :rungs (into {} (for [n names] [n (if (plain n) (get crung n :P1) :M)]))
      :census (select-keys crung names) :absent absent :gvars (count (:gvars ctx))
      :own-cf2g (vec (for [n names] (str "cf" (get fn-ids n))))
      :own (vec (concat (for [n names] (str "cf" (get fn-ids n))) (for [n names :when (plain n)] (gname n))))
      :machine (into (sorted-map) (for [n names :when (not (plain n))] [n (:machine (r n))]))
+     :folds (reduce + (for [n names :when (plain n)] (or (:folds (r n)) 0)))
      :cmds cmds :text (:text lt)}))
 
 (defn plain-only
@@ -2198,6 +2328,7 @@
                                                   (rung-str (:rungs r)) (rung-str (:census r))
                                                   (str "plain: " (str/join " " (:plain r)) "; machine: " (pr-str (:machine r))
                                                        (when (seq (:absent r)) (str "; not linked: " (count (:absent r))))
+                                                       (when (pos? (long (:folds r))) (str "; constant ifs folded: " (:folds r)))
                                                        (when (seq errs) (str "; goi: " (str/join " | " (take 3 errs)))))])))))
                                        (catch Throwable e
                                          (when (System/getenv "CGO_DEBUG") (.printStackTrace e))
