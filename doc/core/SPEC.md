@@ -815,11 +815,16 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
 - **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
   region defines what its condition, step and body use, and a `c/group`'s region what the rest of its block uses. The kernel
   checks a value's shape, not its dominance (§3), and §11.2's rule is widened to these two.
-- **More data codecs**: `(d/int N)` for an Integer, `(d/biginteger "N")`, and `(d/tree-set X ...)`, `(d/hash-set X ...)` and
-  `(d/array-list X ...)` for the checker's Java collections (a declarator's `:feats`).
+- **More data codecs**: `(d/int N)` for an Integer, `(d/biginteger "N")`, `(d/nan BITS)` for a NaN by its raw bits (the
+  builder writes a NaN's sign, and x86_64's `0/0.0` is a negative NaN, which `(d/double "NaN")` lost), and `(d/tree-set X ...)`,
+  `(d/hash-set X ...)` and `(d/array-list X ...)` for the checker's Java collections (a declarator's `:feats`).
 - **ci's rewrites.** A top-level form that `check-read` rewrote (`build/lower-asms`, `patch-fmt-fp`) is raised from the
-  rewritten form, and the reader's form is kept as data on its operation (`:c.read`), counted (`:rewritten`). The print-back
-  takes the reader's form, the lowering the rewritten one.
+  rewritten form, and the reader's form is kept as data on its operation (`:c.read`), counted (`:rewritten`). A form the
+  rewrite added (`patch-fmt-fp`'s declaration of `__ci_fmt_fp` before musl's `fmt_fp`) is marked `:c.inserted`, counted
+  (`:inserted`). The print-back takes the reader's forms and leaves the added ones out; the lowering takes the rewritten ones.
+- **A function type's parameter forms.** The checker keeps in a prototyped function type's `:proto` the declaration's
+  parameter forms (their names and lines), so one type declared twice gives two unequal maps. Types are compared with `:proto`
+  as a boolean at every depth: the raising emits no implicit conversion between two such types, and judge 5 holds them equal.
 - **The lowering's judge** compares the node programs with the names of statics that have no name made equal
   (`Object@[0-9a-f]+` to `Object@`). Those names print an identity's hash (`build/static-idx`), and a rebuilt identity prints
   another one. `arbace.c.runtime`'s `normalize` makes them equal for the same reason. musl's units, which have no `main`, are
@@ -876,8 +881,13 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
   default run is unchanged.
 - **Proofs on the VM, on stage 0.**
   - `bin/core-kernel cstruct-sample`: the sample passes, 218 operations, no `core.form`. Its lowered node program is
-    `c-sample.nodes` and its flat unit `c-sample.core`, both byte for byte. 38 type rules checked; the seven controls are
-    rejected, each by its judge. About 3 s.
+    `c-sample.nodes` and its flat unit `c-sample.core`, both byte for byte. 37 type rules checked (38 before a function
+    pointer's conversion between two declarations of one type was dropped); the seven controls are rejected, each by its judge.
+    The regression cases `test/core/kernel/cstruct-cases.c` (a function type declared twice, a negative NaN) pass, judged
+    by their fragment as musl's units are. About 3 s.
+  - musl's 16 non-passes of the main host's first whole run (13 of src/math, a negative NaN; src/network/netlink.c and
+    src/regex/glob.c, a function type's parameter forms; src/stdio/vfprintf.c, `patch-fmt-fp`'s added declaration): 16 pass
+    on the VM (`CSTRUCT_ONLY=LIST bin/core-kernel cstruct-musl` runs a list of sources alone).
   - With every judge, `test/c/run`'s 23 programs pass (8,289 type rules checked), as do musl's every 40th source (34).
   - Five of `test/c/run`'s programs linked with musl (`ptr-sub-unsigned.c`, `va-arg-pack.c`, `complex-int.c`,
     `signal-sync.c`, `vla-struct.c`): all pass the linked judge and CR2's, 2 to 7 s each, with musl's fragments made on
