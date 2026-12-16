@@ -1,0 +1,83 @@
+# CR4b's sample (queue task 669; doc/core/SPEC.md §14): C printed as Go from the structured dialect, sourced by bin/core-kernel
+# (its c_list, $root, $work) for `bin/core-kernel cgo-sample [--only LIST]`.
+#
+# Each program read and checked as ci's check reads it, raised (arbace.kernel.cstruct), built into its node program linked with
+# musl, translated by cf2g and its plain functions printed from the unit (arbace.kernel.cgo): one Go package, checked by goi's
+# checker (arbace/ci and arbace/crt from the checkout's forms, the standard library tamago/goroot's); then, here, its idiom
+# measured by bin/lib/core/go-idiom (gofmt's changed files, go vet's findings, the pinned toolchain), built by the pinned go and
+# run as bin/ci check runs a program (no argument, an empty standard input, its budget), its status and standard output against
+# ci's run of the same node program (tools/cirun).
+#
+# The programs: test/core/kernel/c-sample.c and cstruct-cases.c (by path), then test/core/kernel/cgo-sample.txt's ids (CORPUS/NAME,
+# bin/ci check's enumeration: c_list; the corpora of ccorpus2 need the pinned module in GOMODCACHE, as bin/ci check does).
+# --only LIST: a file of ids or checkout paths instead. A row a program:
+#   ID  PLAIN/TOTAL  gofmt=N  vet=M  goi=E  run=equal|differs|n/a  (seconds)  then the functions left machine-level, with why
+# then the counts. Writes $work/cgo/ (cgo.tsv: the raiser's rows; rows.tsv: the rows; N/prog.go, N/prog.nodes).
+# CGO_GOI=0: no goi check. Exit 0 when every program checks, gofmt changes no file and every run is ci's.
+
+run_cgo_sample() {
+  local only= cw t0 ids paths l id n st plain total gerr detail ms dir idiom gofmt vet budget rc=0 exe ci go out
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      *) echo "core-kernel cgo-sample: [--only LIST]" >&2; return 2 ;;
+    esac
+  done
+  t0=$(date +%s)
+  cw=$work/cgo; rm -rf "${cw:?}"; mkdir -p "$cw"
+  if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
+  else { echo test/core/kernel/c-sample.c; echo test/core/kernel/cstruct-cases.c; grep -v '^#' "$root/test/core/kernel/cgo-sample.txt" | grep .; } > "$cw/all.txt"; fi
+  grep '^test/.*\.c$' "$cw/all.txt" > "$cw/paths.txt" || true
+  grep -v '^test/.*\.c$' "$cw/all.txt" > "$cw/ids.txt" || true
+  : > "$cw/list.tsv"
+  while IFS= read -r l; do printf '%s\t%s\tgnu23\t\t%s\n' "$l" "$root" "$l" >> "$cw/list.tsv"; done < "$cw/paths.txt"
+  if [ -s "$cw/ids.txt" ]; then
+    local corpora; corpora=$(cut -d/ -f1 "$cw/ids.txt" | sort -u | paste -sd, -)
+    c_list "$cw/lists" "$corpora" "$cw/ids.txt" || return 1
+    # c_list's order is the corpora's; the rows keep the list's
+    while IFS= read -r l; do awk -F'\t' -v i="$l" '$1 == i' "$cw/lists/list.tsv" >> "$cw/list.tsv"; done < "$cw/ids.txt"
+    awk -F'\t' 'NR == FNR { have[$1] = 1; next } !($1 in have) { print "   not listed " $1 " (not in the run corpora, or gcc did not build it)" }' "$cw/list.tsv" "$cw/ids.txt"
+  else
+    . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+    export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  fi
+  "$root/bin/ci" cirun-build --ensure > "$cw/cirun-build.log" 2>&1 || { cat "$cw/cirun-build.log" >&2; return 1; }
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-1}") \
+    2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+  [ -f "$cw/cgo.tsv" ] || { echo "core-kernel cgo-sample: the raiser wrote no rows" >&2; return 1; }
+  . "$root/bin/lib/ci/budget.bash"
+  go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
+  : > "$cw/empty-stdin"; : > "$cw/rows.tsv"
+  while IFS=$'\t' read -r id n st plain total gerr detail ms; do
+    dir=$cw/$n idiom= gofmt=- vet=- out=n/a
+    if [ "$st" = ok ] || [ "$st" = goi-error ]; then
+      idiom=$("$root/bin/lib/core/go-idiom" --max 3 "$dir" 2>&1)
+      gofmt=$(sed -n 's/^gofmt-changed //p' <<< "$idiom"); vet=$(sed -n 's/^vet-findings //p' <<< "$idiom")
+      printf '%s\n' "$idiom" > "$dir/idiom.txt"
+      exe=$dir/prog.exe
+      if (cd "$root/.tmp/go-idiom/mod" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOPROXY=off GOCACHE=${GO_IDIOM_GOCACHE:-$root/.tmp/gocache} GOMAXPROCS=4 \
+            "$go" build -p 2 -trimpath -o "$exe" ./progs/p) > "$dir/build.log" 2>&1; then
+        budget=$(ci_budget "$id")
+        go_run() { (cd "$dir" && timeout "$budget" "$@" < "$cw/empty-stdin" > "$dir/out.$$" 2> /dev/null); local s=$?; [ $s = 124 ] && s=timeout
+                   printf '%s %s' "$s" "$(sha256sum < "$dir/out.$$" | cut -d' ' -f1)"; rm -f "$dir/out.$$"; }
+        local cg; cg=$(go_run "$exe"); ci=$(go_run "$root/.tmp/ci/cirun" "$dir/prog.nodes")
+        if [ "$cg" = "$ci" ]; then out="equal (status ${ci%% *})"; else out="differs (go ${cg%% *}, ci ${ci%% *})"; fi
+        rm -f "$exe"
+      else
+        out="no-build ($(grep -m1 'prog.go' "$dir/build.log" | cut -c1-160))"
+      fi
+    fi
+    printf '%s\t%s/%s\tgofmt=%s\tvet=%s\tgoi=%s\trun=%s\t%s\t%s\t%s\n' "$id" "$plain" "$total" "$gofmt" "$vet" "${gerr:--}" "$out" "$((ms / 1000))s" "$st" "$detail" >> "$cw/rows.tsv"
+  done < "$cw/cgo.tsv"
+  awk -F'\t' '{ printf "   %-44s %-6s %-9s %-7s %-6s %-26s %s\n", $1, $2, $3, $4, $5, $6, $7; if ($8 != "ok") printf "      %s: %s\n", $8, substr($9, 1, 300); else printf "      %s\n", substr($9, 1, 300) }' "$cw/rows.tsv"
+  awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '
+    { n++; split($2, pt, "/"); p += pt[1]; t += pt[2]
+      g = $3; sub(/gofmt=/, "", g); if (g != "-" && g + 0 > 0) gbad++
+      v = $4; sub(/vet=/, "", v); if (v != "-" && v + 0 >= 0) vs += v
+      if ($6 ~ /^run=equal/) eq++; else if ($6 ~ /^run=n\/a/) na++; else ne++
+      e = $5; sub(/goi=/, "", e); if (e != "-" && e + 0 > 0) gi++ }
+    END { printf "core.kernel cgo-sample: %d programs; %d of %d functions plain; runs equal to ci %d, not %d, none %d; gofmt changed files in %d; vet findings %d; goi errors in %d; %d s\n", n, p, t, eq, ne, na, gbad, vs, gi, secs }' "$cw/rows.tsv"
+  awk -F'\t' '$6 ~ /^run=(differs|no-build)/ || ($3 != "gofmt=0" && $3 != "gofmt=-") || ($5 != "goi=0" && $5 != "goi=-") || $8 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
+  return $rc
+}
