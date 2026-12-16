@@ -1229,8 +1229,9 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
   `core.label-addr` (computed goto); a variadic definition (its type's `:variadic`); a call of setjmp (`setjmp`, `_setjmp`,
   `sigsetjmp`, `__builtin_setjmp`, `vfork`, `getcontext`); a frame builtin (`__builtin_alloca`, `__builtin_frame_address`,
   `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack*`); an `scf.case` or `scf.default` whose parent is not
-  its `scf.switch` (a case in a nested block); a `cf.br` whose `cf.label` stands in no block enclosing it; a return, goto, or a
-  break or continue leaving an `scf.stmt-expr`.
+  its `scf.switch` (a case in a nested block); a `cf.br` whose `cf.label` stands in no C block enclosing it (a let
+  scope's block, a declaration after statements, continues the C block it stands in: the raiser hoists the declarations); a
+  return, goto, or a break or continue leaving an `scf.stmt-expr`.
 - **P1, structured over crt** (no machine cause): Go's control and Go locals for the objects that do not escape; the escaping
   ones in the C frame, pointers and crt statics through crt's accessors, calls out of the plain set through ci.
 - **P2, Go values**: P1, and every own object (local and parameter) is a Go value: none escapes, none is or holds a union, no
