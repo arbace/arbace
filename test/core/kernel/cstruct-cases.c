@@ -1,5 +1,6 @@
 /* The structured dialect's regression cases (doc/core/SPEC.md §11.8): a unit of one translation unit, no main, judged by its
-   fragment as musl's sources are (bin/core-kernel cstruct-sample). Each case is a cause found on musl's corpus. */
+   fragment as musl's sources are (bin/core-kernel cstruct-sample). Each case is a cause found on musl's corpus, or on C's run
+   corpora where named. */
 struct hdr { int len; };
 
 /* A function pointer parameter declared twice, its parameters' names and lines differing (musl's src/network/netlink.c):
@@ -12,6 +13,51 @@ int enumerate(int (*cb)(void *c, struct hdr *hh), void *ctx) { return walk(cb, c
 static int ignore(const char *path, int err) { return 0; }
 
 int run(int (*errfunc)(const char *p, int e)) { if (!errfunc) errfunc = ignore; return errfunc("", 0); }
+
+/* A tag defined in a block and again in a block inside it, of one shape (C23's tag compatibility; gcc's
+   gcc.dg/c23-tag-alias-4.c on gcc-c23-run, at file scope and in a block, whose stack overflow ended a whole run): two records,
+   each naming its scope, whose tags name the record again, so compared by content they recurse without end (here each scope
+   holds its one tag, as alias-4's do). A pointer to one initialized from a pointer to the other is converted, the records
+   compared by identity (judge 5's). The self-referential pair too. */
+int tag_alias(void *b) {
+  struct tagged { int x; int f[]; } *a = b;
+  a->x = 1;
+  {
+    struct tagged { int x; int f[]; } *p = b;
+    struct tagged *q = a;
+    struct tagged *r = 0;
+    r = p;
+    p->x = 2;
+    q->x += r->x;
+  }
+  return a->x;
+}
+
+int tag_link(void *b) {
+  struct link { struct link *next; int v; } *a = b;
+  {
+    struct link { struct link *next; int v; } *p = b;
+    struct link *q = a;
+    p->next = q;
+    p->v = a->v;
+  }
+  return a->v;
+}
+
+/* A void expression returned from a void function (gcc's extension; torture-execute's 20000314-3.c): raised as a statement,
+   then a core.return of no value (:c.return-void-expr), the form rebuilt as written (SPEC.md §11.7, Q9 (b)). A call, a
+   conditional of two calls, a comma expression ending in a call, and a cast to void. */
+static void v_sink(int x) { (void)x; }
+
+static void v_other(int x) { v_sink(x + 1); }
+
+void v_call(int x) { return v_sink(x); }
+
+void v_cond(int c, int x) { if (x) return c ? v_sink(x) : v_other(x); return v_other(c); }
+
+void v_comma(int x) { return x++, v_sink(x); }
+
+void v_cast(int x) { return (void)x; }
 
 /* NaN constants, a negative one by its sign bit (musl's src/math, x86_64's 0/0.0 a negative NaN): kept by their bits. */
 double nan_pos(void) { return 0.0 / 0.0; }
