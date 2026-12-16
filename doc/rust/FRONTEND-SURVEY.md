@@ -6165,6 +6165,10 @@ but for alloc's to_uppercase), 199 refused; alloc 21 of 25; core not compared ag
 built again on the own path (C1 with C4's native interface and names), the eval, synthetic and AOT records; the UI pack where its
 sources are (JOURNAL 2026-11-23, rust-indep-1123).
 
+2026-12-16 (GG5, the user's ruling): the UI pack's item was left undone until then (`test/rust/ir/ui.sha256` still the old std's,
+which 34 of its 93 programs could not link against: 62 shared instances internal in the new std); re-made at the current std pin
+and re-pinned, `link-ir` stripping the thin-LTO `x.ll`'s ModuleID so that the pack is the same wherever it is made.
+
 ## As built: C6's L1, round 11 (2026-11-24, branch `rust-l1-1124`, WIP)
 
 The constants left by round 10 evaluated by CTFE with their pointers (`eval-const-whole` in build_run: a constant an allocation
