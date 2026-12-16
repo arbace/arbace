@@ -504,7 +504,8 @@ again, the same bytes; lowered; printed by `program-text`, the original's bytes.
 runs the lowered program exactly as `bin/ci check` runs the original: its verdicts are `test/c/check*.edn`'s by construction,
 and the run of the corpus runs no program.
 
-**The controls** (each must fail with its message; on the sample, and on the first three passing programs of a corpus run):
+**The controls** (each must fail with its message; on the sample, and on the first three passing programs of a corpus run that
+hold its site: a program whose text a control's mutation leaves as it is gives way to the next, `control-site?`):
 
 | control | the change | rejected by |
 |---|---|---|
@@ -519,7 +520,8 @@ and the run of the corpus runs no program.
 | nodes-changed | a newline appended to the lowered text | `nodes: other bytes` |
 | reordered | the first two adjacent operations of a block whose second is a leaf with a later use swapped (the review's (A): a `place.get` of slot 1 above the `place.set` of slot 1 before it) | `its operands [...] are not the last values pending in its block, in ci's order` |
 | hoisted | a loop condition's first operation, a leaf, moved out before the loop (the review's (B): a `place.get` of the loop's counter read once) | `the value %N is defined in another block` |
-| barrier | a leaf whose value the next operation uses moved above the one-line operation with no result before it (queue 665's (C1): the sample's frame address above `cf.label 19`) | `its operand %N is pending under cf.label (id N), an operation with no result, which ci evaluates after it` |
+| barrier | a leaf whose value the next operation uses moved above the one-line operation with no result and no operand before it (a call with operands is not a site: the stack
+order's judge would reject it first, as the corpus run of 2026-12-16 found on benchmarksgame/binary-trees-5.c) (queue 665's (C1): the sample's frame address above `cf.label 19`) | `its operand %N is pending under cf.label (id N), an operation with no result, which ci evaluates after it` |
 | two-units | a program raised into two units with its `:source` (the run's record of its units changed) | `one unit a program: ... raised into 2 units` |
 | shared-source | a second program's unit given the first's `:source` | `one unit a program: 2 units share :source ...` |
 

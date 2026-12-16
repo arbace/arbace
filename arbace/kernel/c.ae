@@ -755,11 +755,13 @@
     "an operation with no result, which ci evaluates after it"]])
 
 (defn- lift-leaf
-  "The text with the first operation of one line and no result (a label, a jump, an unused call) that a leaf (no operand) follows
-  whose value the next line uses, swapped with that leaf: the leaf then stands before the operation ci evaluates before it."
+  "The text with the first operation of one line, no result and no operand (a label, a jump without arguments: queue 665's
+  (C1)) that a leaf (no operand) follows whose value the next line uses, swapped with that leaf: the leaf then stands before
+  the operation ci evaluates before it. An operation with operands (a call whose result is unused) is not a site: its operands
+  pending, the stack order's judge would reject the swap before the barrier's."
   ^String [^String t]
   (let [ls (vec (str/split t #"\n" -1))
-        re0 #"^(\s*)\(op \[\] \S+ [^\n]*\)$"
+        re0 #"^(\s*)\(op \[\] \S+ \[\](?: [^\n]*)?\)$"
         re1 #"^(\s*)\(op \[(%\d+)\] \S+ \[\] [^\n]*\)$"
         re2 #"^(\s*)\(op \[[^\]]*\] \S+ \[([^\]]*)\] [^\n]*\)$"
         i (first (for [i (range (- (count ls) 2))
@@ -832,6 +834,15 @@
     :hoisted (hoist-leaf t)
     :barrier (lift-leaf t)
     t))
+
+(defn control-site?
+  "Whether a control's mutation changes a node program's raised unit (a program without the control's site leaves the text
+  as it is, and the control falls to the next program). :nodes-changed changes the lowered text, which every program has."
+  [^String text ^String file source kind]
+  (or (= kind :nodes-changed)
+      (let [u (try (raise (read-program text) file source)
+                   (catch arbace.lang.ExceptionInfo e (if (:core/raise (ex-data e)) nil (throw e))))]
+        (boolean (when u (let [t (k/print-unit u)] (not= t (mutate kind t))))))))
 
 (def ^:dynamic *defs* nil)   ; flat.edn's definitions by name (a string), for where each recursive operation stands
 
@@ -1111,9 +1122,10 @@
               rec-path (str root "/test/core/kernel/c-results.edn")
               missing? (and (not (or record? only?)) (not (.exists (java.io.File. rec-path))))
               rec (when-not (or record? only? missing?) (first (k/read-forms (slurp rec-path))))
-              ;; the controls on the first three passing programs (rebuilt: the text is not kept)
-              ctl-ids (set (take 3 (map first (filter #(= :pass (second %)) rows))))
-              ctl-lines (filter #(ctl-ids (first (str/split % #"\t"))) lines)
+              ;; the controls on the first three passing programs where each has its site (rebuilt: the text is not kept);
+              ;; a program without a control's site (its mutation leaves the text as it is) gives way to the next
+              pass-lines (let [ok (set (map first (filter #(= :pass (second %)) rows)))]
+                           (filter #(ok (first (str/split % #"\t"))) lines))
               ;; one unit a program (until D3): every passing program's units, and the rule's controls on the first two
               runs (vec (for [r rows :when (= :pass (second r))] [(first r) (nth r 8 [])]))
               unit-ps (one-unit-problems runs)
@@ -1122,30 +1134,42 @@
                                     :let [ps (one-unit-problems (unit-control kind (take 2 runs)))]]
                                 [(str (ffirst runs) ", " (first (second runs))) kind (boolean (some #(str/includes? % expect) ps))
                                  (if (seq ps) (str "fail: " (first ps)) "passed")])))
-              ctl-rows (when (seq ctl-lines)
+              ctl-rows (when (seq pass-lines)
                          (let [run-read (requiring-resolve 'arbace.c.run/read-unit)
                                run-nodes (requiring-resolve 'arbace.c.run/nodes)
                                musl-var (requiring-resolve 'arbace.c.run/*musl*)
                                h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
-                               lib ((requiring-resolve 'arbace.c.runtime/library) h root)]
-                           ;; each program built once, its controls judged on `threads` workers
-                           (let [texts (into {} (map deref (doall (for [l ctl-lines]
-                                                                   (future
-                                                                     (let [[id base std argstr rdn] (str/split l #"\t" -1)
-                                                                           opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]
-                                                                       [id (:text (with-bindings {musl-var lib} (run-nodes [(run-read h opts base rdn)])))]))))))
-                                 jobs (vec (for [l ctl-lines :let [id (first (str/split l #"\t"))] c controls] [id c]))
-                                 q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (range (count jobs)))
-                                 res (java.util.concurrent.ConcurrentHashMap.)]
-                             (doseq [w (doall (for [_ (range (Long/parseLong threads))]
-                                                (future (loop []
-                                                          (when-let [i (.poll q)]
-                                                            (let [[id [kind _ expect]] (jobs i)
-                                                                  [v why] (judge (texts id) (str id ".nodes") {:crop :c :nodes id} kind)]
-                                                              (.put res i [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))
-                                                            (recur))))))]
-                               @w)
-                             (into (vec unit-ctl) (map #(.get res %) (range (count jobs)))))))]
+                               lib ((requiring-resolve 'arbace.c.runtime/library) h root)
+                               ;; read-program and program-text's namespace loaded here, before the workers: the host interns
+                               ;; a namespace's vars before it binds them, and resolve takes no lock (see arbace.kernel.flatc)
+                               _ (require 'arbace.c.build)
+                               ;; each program built once, when a control first needs it; the first three built at once
+                               ids (vec (map #(first (str/split % #"\t")) pass-lines))
+                               texts (into {} (for [l pass-lines]
+                                                (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                                      opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))]
+                                                  [id (delay (:text (with-bindings {musl-var lib} (run-nodes [(run-read h opts base rdn)]))))])))
+                               _ (doseq [f (doall (for [id (take 3 ids)] (future @(texts id))))] @f)
+                               ;; each control's programs: the first three passing ones with its site
+                               picks (into {} (map deref (doall (for [[kind :as c] controls]
+                                                                  (future [kind (vec (take 3 (filter #(control-site? @(texts %) (str % ".nodes") {:crop :c :nodes %} kind) ids)))])))))
+                               pos (zipmap ids (range))
+                               jobs (vec (sort-by (fn [[id [kind]]] [(pos id) (.indexOf ^java.util.List (mapv first controls) kind)])
+                                                  (for [[kind :as c] controls id (picks kind)] [id c])))
+                               none (vec (for [[kind] controls :when (empty? (picks kind))]
+                                           [(str (count ids) " passing programs") kind false "no program has its site"]))
+                               q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (range (count jobs)))
+                               res (java.util.concurrent.ConcurrentHashMap.)]
+                           ;; the controls judged on `threads` workers
+                           (doseq [w (doall (for [_ (range (Long/parseLong threads))]
+                                              (future (loop []
+                                                        (when-let [i (.poll q)]
+                                                          (let [[id [kind _ expect]] (jobs i)
+                                                                [v why] (judge @(texts id) (str id ".nodes") {:crop :c :nodes id} kind)]
+                                                            (.put res i [id kind (and (= v :fail) (str/includes? why expect)) (str (name v) ": " why)]))
+                                                          (recur))))))]
+                             @w)
+                           (-> (vec unit-ctl) (into (map #(.get res %) (range (count jobs)))) (into none))))]
           (spit (str work "/c.tsv")
                 (apply str (for [[id r why ops ncmd ms bms] rows]
                              (str id "\t" (name r) "\t" (tsv-esc why) "\t" ncmd "\t" (reduce + 0 (vals ops)) "\t" bms "\t" ms "\n"))))
