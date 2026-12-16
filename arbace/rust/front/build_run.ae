@@ -843,6 +843,22 @@
                                       (let [v (operand (first cargs)) l (when layout-of (layout-or-nil (local-ty (loc-of dest))))]
                                         (when (and (vector? (:bytes v)) l (= (:size l) (count (:bytes v))))
                                           (assoc (select-keys v [:bytes :align :relocs :init]) :align (:align l)))))
+                                    ;; K2 (G5): `offset_of!`'s intrinsic (THIR's OffsetOf, `offset_of::<C>(variant, field)` in
+                                    ;; its inline const) as CTFE evaluates it: the field's offset in C's layout (mono's), the
+                                    ;; variant's for an enum, a usize
+                                    "core::intrinsics::offset_of"
+                                    (when (and layout-of (= 2 (count cargs)))
+                                      (let [tyf (nth f 2 nil) st (when (seq? tyf) (nth tyf 2 nil))
+                                            ta (when (and (seq? st) (= 'fndef (first st))) (first (nth st 2 nil)))
+                                            l (when ta (layout-or-nil ta))
+                                            [vi fi] (map #(long (bytes->int (:bytes (operand %)))) cargs)
+                                            vs (:variants l)
+                                            offs (case (str (first vs))
+                                                   "single" (:fields l)
+                                                   "multiple" (:offsets (nth (:variants (second vs)) vi nil))
+                                                   nil)
+                                            off (when (vector? offs) (nth offs fi nil))]
+                                        (when (integer? off) {:bytes (le-bytes off 8) :align 8})))
                                     "core::intrinsics::ctpop"
                                     (when (= 1 (count cargs))
                                       (let [v (operand (first cargs))]
@@ -4646,7 +4662,8 @@
                   c/*fn-attrs* (fn [d] (when (string? d) (get mono/*native-attrs* d)))]
           (binding [bc/*before-bodies* (fn [] (try (set! c/*si* (with-incoherent-impls c/*si*)) (catch IllegalStateException _ nil)))
                     bc/*no-bodies* (boolean warm)
-                    build/*static-bytes-defer-own* record-less?]
+                    build/*static-bytes-defer-own* record-less?
+                    bc/*fn-inline-consts* record-less?]
           (bc/build-program front-dir n
             (fn [bodies]
               (mem-mark (str n (if warm " front (probe state: no body built)" " bodies built")))
@@ -5069,7 +5086,11 @@
                     ;; function pointer)
                     const-bodies (into {} (for [[nm b _] bodies :when (and b (or (= :const (:kind b))
                                                                                  (and (= :anon-const (:kind b)) (map? (:def b))
-                                                                                      (str/starts-with? (str (:kind (:def b))) "Const"))))]
+                                                                                      ;; K2 (G5): and an inline const block (`offset_of!`'s
+                                                                                      ;; `const { .. }`), the record-less run's own
+                                                                                      (or (str/starts-with? (str (:kind (:def b))) "Const")
+                                                                                          (and record-less? (#{"Fn" "AssocFn"} (str (:kind (:def b))))
+                                                                                               (re-find #"::\{constant#\d+\}$" (str nm)))))))]
                                             [(str "const " nm) b]))
                     const-by-def (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))] [(:id (:def b)) b]))
                     const-vals (atom {})
@@ -5112,7 +5133,11 @@
                                                             nil)
                                                           (finally (swap! depth dec)))))
                                             v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *arg-values* nil]
-                                                                                          (eval-promoted b nil nil nil nil nil nil local-const true))]
+                                                                                          ;; K2 (G5): with no record, the types' layouts mono's (an
+                                                                                          ;; inline const's size_of, offset_of)
+                                                                                          (eval-promoted b nil nil nil nil nil
+                                                                                                         (when record-less? (fn [tyf] (mono/type-layout-form n tyf)))
+                                                                                                         local-const true))]
                                                      (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
                                                            (list 'scalar (bytes->int bytes) (count bytes))
                                                            ;; queue 542: a value with pointers (a function's allocation, named in the
