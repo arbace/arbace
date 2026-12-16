@@ -96,16 +96,18 @@
       :fcands (vec (for [o (by "unit.function")]
                      (candidate-of o (if (contains? (:attrs (k/op-opts o)) :alias) alias-keys fcand-keys)))))))
 
-(defn fragment-judge
-  "A fragment through its unit: raised, printed, read back, printed again the same, lowered to the fragment byte for byte
-  (pr-str). [:pass \"\" unit-text] or [:fail why unit-text]."
-  [fr ^String pname]
-  (let [u (fragment-raise fr {:crop :c :fragment pname})
-        text (k/print-unit u)
-        back (k/read-unit text)]
+(defn- unit-judge
+  "fragment-judge's stages after the raising, on a unit's `text`: read back, printed again the same, its ids in the kernel's
+  creation order (as fragment-raise gives them: SPEC.md §6, cstruct's judge's rule), lowered to the fragment `fr` byte for byte
+  (pr-str). The sample's controls judge their changed texts here."
+  [fr ^String text]
+  (let [back (k/read-unit text)
+        [again n] (when-not (seq (:problems back)) (k/assign-ids (k/strip-ids (:forms back)) 1))]
     (cond
       (seq (:problems back)) [:fail (str "unit: read back: " (first (:problems back))) text]
       (not= text (k/print-unit back)) [:fail "unit: printed again, other bytes" text]
+      (not (and (= again (:forms back)) (= n (:next-id (:header back)))))
+      [:fail "unit: ids not in the kernel's creation order (k/assign-ids over the stripped forms gives others)" text]
       :else
       (let [low (try (fragment-lower back) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
             want (pr-str fr)]
@@ -115,6 +117,12 @@
           [:fail (str "lower: the fragment differs at character "
                       (count (take-while true? (map = want (pr-str low))))) text]
           :else [:pass "" text])))))
+
+(defn fragment-judge
+  "A fragment through its unit: raised, printed, read back, printed again the same, its ids in creation order, lowered to the
+  fragment byte for byte (pr-str). [:pass \"\" unit-text] or [:fail why unit-text]."
+  [fr ^String pname]
+  (unit-judge fr (k/print-unit (fragment-raise fr {:crop :c :fragment pname}))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the verbs
@@ -152,8 +160,116 @@
     (doseq [w ws] @w)
     (mapv #(.get out %) (range (count lines)))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls (bin/core-kernel llvm-sample; SPEC.md §13.8)
+
+(defn- edit1
+  "s with its first `a` made `b`; refuses when s lacks `a` (a control that changes nothing would pass for a refusal)."
+  ^String [^String s ^String a ^String b]
+  (let [i (.indexOf s a)]
+    (when (neg? i) (bad "the control's text is not in its subject: " a))
+    (str (subs s 0 i) b (subs s (+ i (count a))))))
+
+(defn- edit-item
+  "A fragment with the item text of the candidate keyed `kk` (in :objs or :fcands) given to f."
+  [fr kk f]
+  (let [hit (atom false)
+        upd (fn [cs] (mapv #(if (= kk (:k %)) (do (reset! hit true) (update-in % [:item :text] f)) %) cs))
+        fr2 (-> fr (update :objs upd) (update :fcands upd))]
+    (when-not @hit (bad "no candidate " (pr-str kk)))
+    fr2))
+
+(defn- cut [x] (let [s (str x)] (subs s 0 (min 200 (count s)))))
+
+(defn check-sample
+  "The fragment unit and the direct emission on one C program and one LLVM module, with the negative controls: [[NAME OK DETAIL]
+  ...]. c-sample.c's fragment and the module's composed fragment (llvmi's lowering, C's builder) through the fragment unit; the
+  module emitted with no C (arbace.kernel.llvm.emit), its unit judged, linked with the layer's and musl's fragments and judged
+  by CR2, and set beside the composed fragment by the bar. No program runs (the runs are llvm-direct's). `ll` the module's IR
+  (bin/core-kernel takes it from the C pack by its pin), `id` its name, `work` the run's directory."
+  [^String root ^String work ^String id ^String ll]
+  (let [emit-ns (do (require 'arbace.kernel.llvm.emit) 'arbace.kernel.llvm.emit)
+        em (fn [s] (or (ns-resolve emit-ns s) (bad "arbace.kernel.llvm.emit has no " s)))
+        read-tu (requiring-resolve 'arbace.kernel.cstruct/read-tu)
+        unit-fragment (requiring-resolve 'arbace.c.build/unit-fragment)
+        ctx ((em 'context) root work)
+        h (:h ctx)
+        rows (java.util.ArrayList.)
+        row! (fn [nm ok detail] (.add rows [nm (boolean ok) detail]))
+        ;; a control: the changed subject judged; refused when the judge fails with `expect` in its reason
+        control! (fn [nm what thunk expect]
+                   (let [[v why] (try (thunk) (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
+                     (row! (str "control " nm) (and (= v :fail) (str/includes? (str why) expect))
+                           (str what ": " (if (= v :fail) (cut why) (str (name v) ", not refused " (cut why)))))))
+        ;; (a) c-sample.c's fragment through the fragment unit
+        t (read-tu h [] root "test/core/kernel/c-sample.c")
+        cfr (when (= :ok (:status t)) (unit-fragment (:unit t)))
+        [cv cwhy ctext] (if cfr (fragment-judge cfr "c-sample") [:fail (str (:status t) " " (:message t)) ""])
+        _ (row! "c-sample.c" (= cv :pass)
+                (if (= cv :pass) (str "its fragment raised into a unit of " (count (re-seq #"\(op " ctext)) " operations, printed, read back, lowered to the builder's fragment byte for byte") cwhy))
+        ;; (a) the module's composed fragment: llvmi's lowering with the layer, read and checked as ci reads it
+        lc ((requiring-resolve 'arbace.llvm.run/lower-one) ll (str id ".c") (:layer ctx))
+        _ (when (:c lc) ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" id ".c") (:c lc)))
+        tu (when (:c lc) (read-tu h ["-std=gnu23"] (str work "/c") (str id ".c")))
+        mfr (when (= :ok (:status tu)) (unit-fragment (:unit tu)))
+        [mv mwhy mtext] (if mfr (fragment-judge mfr id) [:fail (str "the composed path: " (or (:message lc) (:message tu))) ""])
+        _ (row! (str id " composed") (= mv :pass)
+                (if (= mv :pass) (str "llvmi's lowering's fragment raised into a unit of " (count (re-seq #"\(op " mtext)) " operations, lowered byte for byte") mwhy))
+        ;; (b) the direct emission: the unit judged, linked with the layer's and musl's fragments, CR2's judge; then the bar
+        forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) ll))
+        dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
+        direct-side (em 'direct-side)
+        bar (em 'bar)
+        [dv dwhy dn back] (if (:refused dfr) [:refused (:refused dfr) 0 nil] (direct-side ctx id dfr))
+        _ (row! (str id " direct") (= dv :pass)
+                (if (= dv :pass) (str "emitted with no C, its unit of " dn " operations judged byte for byte, linked with the layer's and musl's fragments, CR2's judge on the linked program") (str (name dv) ": " dwhy)))
+        [bp bn] (if (and back mfr) (bar back mfr (:layer-keys ctx)) [["no fragment to compare"] {}])
+        _ (row! (str id " the bar") (empty? bp)
+                (if (empty? bp) (str (:objects bn) " objects' size, alignment, read-only bit and bytes and " (:functions bn) " functions' names, linkage and arities byte for byte with the composed path's")
+                    (str/join "; " (take 3 bp))))]
+    ;; (c) the controls: the fragment unit's, on c-sample.c's unit text, each judged by unit-judge
+    (when (= cv :pass)
+      (control! "static-bytes" "the string static's bytes [:str 6 1 \"636f726500\"] made \"636f726600\" in the unit"
+                #(unit-judge cfr (edit1 ctext "[:str 6 1 \"636f726500\"]" "[:str 6 1 \"636f726600\"]")) "lower: the fragment differs")
+      (control! "attr-dropped" "unit.object counter's :align removed"
+                #(unit-judge cfr (edit1 ctext ":attrs {:align 4 :def true :ev [[:o 2 " ":attrs {:def true :ev [[:o 2 ")) "attributes")
+      (control! "ids-swapped" "the first two operations' ids swapped (unit.fn-key sum 2, twice 1)"
+                #(unit-judge cfr (-> ctext (edit1 ":name \"sum\"} :id 1)" ":name \"sum\"} :id 2)") (edit1 ":name \"twice\"} :id 2)" ":name \"twice\"} :id 1)")))
+                "ids not in the kernel's creation order")
+      (control! "hole-renamed" "sum's code command's hole ?f0 made ?f1"
+                #(unit-judge cfr (edit1 ctext ":attrs {:fn ?f0 :frame 8" ":attrs {:fn ?f1 :frame 8")) "lower: the fragment differs"))
+    ;; the direct emission's: the bar on the emitted fragment changed, then a change of the code the bar does not read
+    (when (and back mfr)
+      (let [bar-of (fn [fr] (let [[ps] (bar fr mfr (:layer-keys ctx))] (if (seq ps) [:fail (str/join "; " ps)] [:pass ""])))]
+        (control! "direct-static-byte" "the static main.si's initial 7 made 8 in the emitted fragment"
+                  #(bar-of (edit-item back [:self "g$main$_si"] (fn [s] (edit1 s "(i 7)" "(i 8)")))) "object [:self \"g$main$_si\"]: bytes")
+        (control! "direct-arity" "cx$main (the module's main) given a parameter in the emitted fragment"
+                  #(bar-of (edit-item back "cx$main" (fn [s] (pr-str (apply list (assoc (vec (read-string s)) 7 '[(pi 0)]))))))
+                  "function \"cx$main\"")
+        ;; an add emitted as sub: a well-formed program of other code. The unit, the bar and CR2's judge all hold it, as §13.6's
+        ;; bar intends (the code is judged by runs); the row proves that, and llvm-direct's runs and flat-sample's add-sub are
+        ;; its refusals
+        (let [sid (str id ".add-as-sub")
+              fr2 (edit-item dfr "cx$main" (fn [s] (edit1 s "(bin \"add\" \"u32\"" "(bin \"sub\" \"u32\"")))
+              [v why _ b2] (try (direct-side ctx sid fr2) (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e) 0 nil]))
+              [ps] (when b2 (bar b2 mfr (:layer-keys ctx)))]
+          (row! "runs-only add-as-sub" (and (= v :pass) (empty? ps))
+                (str "cx$main's first add emitted as sub: "
+                     (if (and (= v :pass) (empty? ps))
+                       "held by the unit's judge, the bar and CR2's judge (a program of other code: only a run refuses it, llvm-direct's)"
+                       (str "refused statically: " (name v) " " (cut why) " " (cut (first ps)))))))))
+    (vec rows)))
+
 (defn -main [& args]
   (case (first args)
+    ;; sample ROOT WORK ID LL: check-sample's rows, one line each; exit 0 when every row holds
+    "sample" (let [[_ root work id ll] args
+                   t0 (System/currentTimeMillis)
+                   rows (check-sample root work id ll)]
+               (doseq [[nm ok detail] rows] (println (str (if ok "   ok   " "   FAIL ") nm ": " detail)))
+               (println (str "core.kernel llvm-sample: " (count rows) " rows, " (count (remove second rows)) " failed; "
+                             (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+               (System/exit (if (every? second rows) 0 1)))
     ;; fragments ROOT WORK LIST THREADS: each program's fragment through its fragment unit, rows in WORK/fragments.tsv
     "fragments" (let [[_ root work list threads] args
                       lines (vec (remove str/blank? (str/split-lines (slurp list))))
@@ -166,4 +282,4 @@
                                 (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
                                 "; " (reduce + 0 (map #(nth % 3) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
                   (System/exit (if (every? #(= :pass (second %)) rows) 0 1)))
-    (do (println "arbace.kernel.llvm: fragments ROOT WORK LIST THREADS") (System/exit 2))))
+    (do (println "arbace.kernel.llvm: fragments ROOT WORK LIST THREADS | sample ROOT WORK ID LL") (System/exit 2))))
