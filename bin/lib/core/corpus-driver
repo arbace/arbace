@@ -1,0 +1,168 @@
+# The corpus driver shared by CR4b's cgo (bin/lib/core/cgo) and K2's c2r (bin/lib/core/c2r) (queue task 670, slice 3; doc/core/SPEC.md
+# §14.10's "The corpus driver", §15.11): C's run corpora (bin/core-kernel's c_list, bin/ci check's enumeration), a stratified list,
+# shards of a raiser's process, a row a program kept whole across kills, --resume, and the raiser's own crash isolated to the
+# program that crashes alone. Sourced by bin/lib/core/cgo and bin/lib/core/c2r, after bin/core-kernel (its c_list, $root, $work).
+# Factored out of bin/lib/core/cgo's run_cgo (669), its behaviour unchanged: the same messages, files and rows.
+#
+# The driver NAME (cgo, c2r) names its messages ("core.kernel NAME: ...") and its verb ("bin/core-kernel NAME"). The caller's
+# variables, read and set here by bash's dynamic scope (the caller declares them local): corpora only sample jobs resume record
+# subset (cd_parse's), cw (the work directory), t0 (the run's start, seconds), stop (set when the run stops from outside).
+#
+# The resume state (a guard may kill the run, or any process of it, at any moment): CW/done/KEY.tsv a row a program (KEY the
+# first 16 hex digits of the SHA-256 of its id), written to a temporary done/KEY.tsv.PID and renamed: a row is there whole or
+# not at all, and only for a program whose verdict is complete. --resume keeps done/ (the temporary files a kill left are
+# deleted) and runs every program of the list with no row in done/, from its raising (a shard's files, shard/, are never
+# kept); without it CW starts empty. CW/rows.tsv (done/'s rows in the list's order) is written at each run's end.
+#
+# The shard (cd_shards): CW/shard/list.tsv's programs (the next SHARD of todo.tsv) raised by one process (the driver's RAISE
+# DIR THREADS: DIR/list.tsv in, DIR/TSV out, written last, DIR/raise.log its output, its exit status returned). A raiser
+# stopped from outside (cd_outside: a status 128+N, a signal of a process under it, out of memory) leaves its shard without
+# rows and stops the run (exit 3, --resume). A raiser failing on its own (any other status: a Go fatal error or panic, as a
+# stack overflow in the raising, exits 2 with "fatal error:" or "panic:" on its stderr; an exception it does not catch, 1)
+# splits its shard: the shard's programs raised one at a time, each alone; a program whose raiser fails alone gets the
+# driver's error row (ERROR-ROW ID WHY, its evidence cd_crash_line's), so --resume never raises it again, and the others their
+# own verdicts (each lone raiser's files moved where the shard's raiser would have put them: cd_take); a lone raiser stopped
+# from outside stops the run as above. Then the driver's ROWS SW judges the shard's programs, each row put by cd_put; a
+# program stopped from outside there gets no row, its id appended to SW/killed.txt, and the run stops after the shard.
+
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
+
+# cd_parse NAME DEFAULT-CORPORA ARGS...: the verb's options into the caller's corpora only sample jobs resume record subset;
+# returns 2 (its usage printed) on an unknown option or --record of a subset
+cd_parse() {
+  local nm=$1; corpora=$2; shift 2
+  only= sample=1 jobs=2 resume= record= subset=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --corpus) corpora=$2; shift 2 ;;
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --sample) sample=$2; shift 2 ;;
+      --jobs) jobs=$2; shift 2 ;;
+      --resume) resume=1; shift ;;
+      --record) record=--record; shift ;;
+      *) echo "core-kernel $nm: [--corpus C,...] [--only LIST] [--sample N] [--jobs N] [--resume] [--record]" >&2; return 2 ;;
+    esac
+  done
+  { [ -n "$only" ] || [ "$sample" != 1 ]; } && subset=--subset
+  [ -n "$record" ] && [ -n "$subset" ] && { echo "core-kernel $nm: --record records whole corpora, not --only's or --sample's subset" >&2; return 2; }
+  return 0
+}
+
+# cd_prepare NAME SHARD: CW made (emptied unless --resume), done/'s temporary files deleted, the list (c_list of corpora and
+# only; the stratified list: each corpus's first program, then every Nth) CW/list.tsv, the programs with no row CW/todo.tsv
+cd_prepare() {
+  local nm=$1 shard=$2
+  [ -n "$resume" ] || rm -rf "${cw:?}"
+  mkdir -p "$cw/done"
+  # a row's temporary file a kill left behind (its rename never happened): the program is not done
+  find "$cw/done" -name '*.tsv.*' -delete
+  c_list "$cw/lists" "$corpora" "$only" || return 1
+  # the stratified list: each corpus's first program, then every Nth
+  awk -F'\t' -v n="$sample" '{ c = $1; sub(/\/.*/, "", c); if ((k[c]++) % n == 0) print }' "$cw/lists/list.tsv" > "$cw/list.tsv"
+  # --resume: a program whose row is in done/ is done; every other is run (the shard it was in, its packages, are not kept)
+  find "$cw/done" -name '*.tsv' -exec cat {} + | cut -f1 > "$cw/done.txt"
+  awk -F'\t' 'BEGIN { while ((getline l < ARGV[1]) > 0) done[l] = 1; ARGV[1] = "" } !($1 in done)' "$cw/done.txt" "$cw/list.tsv" > "$cw/todo.tsv"
+  echo "core.kernel $nm: $(wc -l < "$cw/list.tsv") programs listed (${subset:+a subset, }$(wc -l < "$cw/done.txt") done, $(wc -l < "$cw/todo.tsv") to run), --jobs $jobs, shards of $shard"
+}
+
+# cd_outside RC < OUTPUT: whether a tool's process was stopped from outside, not by its own fault: its status 128+N (the Go
+# toolchain's and Arbace's processes exit 1 or 2 by themselves, never above 127), a process under it killed or terminated
+# ("signal: killed", "signal: terminated", go's report of its compile or vet), or out of memory (the guard's ulimit or
+# GOMEMLIMIT: "out of memory", "cannot allocate memory")
+cd_outside() { [ "${1:-0}" -ge 128 ] 2>/dev/null && return 0; grep -qE 'signal: (killed|terminated)|out of memory|cannot allocate memory'; }
+
+# cd_key ID: the file name of ID's row in done/
+cd_key() { printf '%s' "$1" | sha256sum | cut -c1-16; }
+
+# cd_put ID ROW: ID's row written whole into $cw/done/KEY.tsv: a temporary file renamed (rename is atomic: the row is there
+# whole or not at all, whatever kills the process)
+cd_put() { local k; k=$(cd_key "$1"); printf '%s\n' "$2" > "$cw/done/$k.tsv.$BASHPID" && mv -f "$cw/done/$k.tsv.$BASHPID" "$cw/done/$k.tsv"; }
+
+# cd_crash_line LOG: a failed raiser's evidence: Go's "fatal error:" or "panic:" line with the log's first "runtime:" line
+# (a stack overflow's "runtime: goroutine stack exceeds ..."); else an uncaught exception's message and cause from the tool's
+# error report (the log's last line, a temporary .edn); else the log's last line that is not a compiler warning
+cd_crash_line() {
+  local f r
+  f=$(grep -m1 -E '^(fatal error|panic): ' "$1")
+  r=$(grep -m1 -E '^runtime: ' "$1")
+  if [ -n "$f" ]; then printf '%s%s' "$f" "${r:+ ($r)}"
+  else
+    # an exception the raiser did not catch: the tool's error report (its last line a temporary .edn), its message and cause
+    f=$(grep -v '^Reflection warning\|recur arg\|^Auto-boxing' "$1" | tail -1)
+    if [[ $f =~ ^/.*/arbace-[0-9]+\.edn$ ]] && [ -r "$f" ]; then
+      r=$(grep -o ':arbace.error/cause "[^"\\]*' "$f" | head -1 | sed 's/^:arbace.error\/cause "//')
+      f=$(grep -o ':arbace.main/message "[^"\\]*' "$f" | head -1 | sed 's/^:arbace.main\/message "//')
+      printf '%s%s' "$f" "${r:+ $r}"
+    else printf '%s' "$f"; fi
+  fi | tr '\t' ' '
+}
+
+# cd_take OD SW I TSV: a lone raiser's program (OD/p0, its files OD/SUB/p0.*, its row of OD/TSV) put where the shard's raiser
+# would have put it: SW/pN, SW/SUB/pN.*, its row's second column pN (N = I - 1, its line's index in the shard from 0)
+cd_take() {
+  local od=$1 sw=$2 n=p$(( $3 - 1 )) f sub
+  [ -d "$od/p0" ] && mv "$od/p0" "$sw/$n"
+  for f in "$od"/*/p0.*; do
+    [ -e "$f" ] || continue
+    sub=${f%/*}; sub=${sub##*/}; mkdir -p "$sw/$sub"; mv "$f" "$sw/$sub/$n.${f##*/p0.}"
+  done
+  awk -F'\t' -v OFS='\t' -v n="$n" '{ $2 = n; print }' "$od/$4" >> "$sw/$4"
+}
+
+# cd_shards RAISE ERROR-ROW ROWS SHARD TSV: the shard loop over CW/todo.tsv (the header's): RAISE DIR THREADS, ERROR-ROW ID WHY
+# (the row of a program whose raiser crashed alone), ROWS SW (the shard's programs judged, their rows put); SHARD programs a
+# shard, TSV the raiser's rows' file. Sets the caller's stop when the run stops from outside
+cd_shards() {
+  local raise=$1 errrow=$2 rows=$3 shard=$4 tsv=$5 k=0 rrc orc od i l why
+  while [ -s "$cw/todo.tsv" ] && [ -z "$stop" ]; do
+    k=$((k + 1)); sw=$cw/shard; rm -rf "${sw:?}"; mkdir -p "$sw"
+    head -n "$shard" "$cw/todo.tsv" > "$sw/list.tsv"; tail -n +"$((shard + 1))" "$cw/todo.tsv" > "$cw/todo.next"; mv "$cw/todo.next" "$cw/todo.tsv"
+    "$raise" "$sw" "$jobs"; rrc=$?
+    # the raiser stopped from outside (a signal, out of memory): no verdict for its shard, the run stops, --resume runs it again;
+    # a raiser that wrote its rows exited 0 (it writes the file last)
+    if [ "$rrc" != 0 ] && cd_outside "$rrc" < "$sw/raise.log"; then
+      echo "   killed from outside: the raiser of shard $k (status $rrc$(grep -m1 'out of memory\|cannot allocate' "$sw/raise.log" | sed 's/^/, /' | cut -c1-120)): its $(wc -l < "$sw/list.tsv") programs left for --resume" >&2
+      stop=1; break
+    fi
+    if [ "$rrc" != 0 ] || [ ! -s "$sw/$tsv" ]; then
+      # the raiser failed on its own (a Go fatal error or panic, status 2, or any other status not from outside): the shard
+      # split, its programs raised one at a time, each alone in its own process; a program whose raiser fails alone gets its
+      # verdict (an error row, the fatal line its evidence), the others go on as the shard would have
+      echo "   shard $k: the raiser failed on its own (status $rrc: $(cd_crash_line "$sw/raise.log" | cut -c1-160)): its $(wc -l < "$sw/list.tsv") programs raised one at a time" >&2
+      : > "$sw/$tsv"; i=0
+      while IFS= read -r l; do
+        i=$((i + 1)); od=$sw/one$i; rm -rf "${od:?}"; mkdir -p "$od"; printf '%s\n' "$l" > "$od/list.tsv"
+        "$raise" "$od" 1; orc=$?
+        if [ "$orc" = 0 ] && [ -s "$od/$tsv" ]; then
+          cd_take "$od" "$sw" "$i" "$tsv"
+        elif [ "$orc" != 0 ] && cd_outside "$orc" < "$od/raise.log"; then
+          echo "   killed from outside: the raiser of ${l%%$'\t'*} alone, shard $k (status $orc): the shard left for --resume" >&2
+          stop=1; break
+        else
+          why="the raiser crashed on this program alone (status $orc): $(cd_crash_line "$od/raise.log" | cut -c1-300)"
+          echo "   ${l%%$'\t'*}: $why" >&2
+          cd_put "${l%%$'\t'*}" "$("$errrow" "${l%%$'\t'*}" "$why")"
+        fi
+        rm -rf "${od:?}"
+      done < "$sw/list.tsv"
+      [ -n "$stop" ] && break
+    fi
+    export sw
+    "$rows" "$sw"
+    echo "   shard $k: $(find "$cw/done" -name '*.tsv' | wc -l) of $(wc -l < "$cw/list.tsv") done, $(( $(date +%s) - t0 )) s"
+    [ -s "$sw/killed.txt" ] && { echo "   shard $k: $(wc -l < "$sw/killed.txt") program(s) stopped from outside: the run stops (--resume)" >&2; stop=1; }
+    rm -rf "${sw:?}"
+  done
+}
+
+# cd_rows NAME: CW/rows.tsv, done/'s rows in the list's order; returns 3 (the run stopped, or rows missing: not judged), its
+# line printed
+cd_rows() {
+  find "$cw/done" -name '*.tsv' -exec cat {} + > "$cw/rows.all"
+  awk -F'\t' 'BEGIN { while ((getline l < ARGV[1]) > 0) { split(l, f, "\t"); row[f[1]] = l }; ARGV[1] = "" } ($1 in row) { print row[$1] }' \
+    "$cw/rows.all" "$cw/list.tsv" > "$cw/rows.tsv"; rm -f "$cw/rows.all"
+  if [ -n "$stop" ] || [ "$(wc -l < "$cw/rows.tsv")" != "$(wc -l < "$cw/list.tsv")" ]; then
+    echo "core.kernel $1: stopped, $(wc -l < "$cw/rows.tsv") of $(wc -l < "$cw/list.tsv") programs done: not judged; bin/core-kernel $1 --resume (the same arguments) runs the rest; $(( $(date +%s) - t0 )) s"
+    return 3
+  fi
+}

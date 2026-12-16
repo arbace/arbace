@@ -109,6 +109,11 @@
 (def ^:dynamic *f* nil)   ; the function's (an atom): :names {place-value sym} :mut #{place-value} :n :labels :used #{label} :unsafe
 (def ^:dynamic *uses* nil) ; value -> number of uses (HashMap), over the function
 (def ^:dynamic *cons* nil) ; value -> [[consumer-op-name operand-position] ...], over the function
+;; C2R_FAULT=NAME plants one fault in the raiser, read once: the controls of bin/core-kernel c2r-controls, each raised into
+;; test/core/kernel/c2r-controls.c and refused by the judge it names (bin/lib/core/c2r's c2r_faults)
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [nm] (= fault nm))
+
 (def ^:dynamic *wrap* :method)   ; SPEC §15.3 (K2-Q3): wrapping_*; :widen (C2R_WRAP=widen) the casts through a wider type, the run judge's interim (G1)
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -349,7 +354,9 @@
     (list 'rs/const '_ '()
           (list 'assert! (apply list '&& (list '== (list (list :turbofish 'core.mem/size_of s)) (:size rec))
                                 (list '== (list (list :turbofish 'core.mem/align_of s)) al)
-                                (for [{:keys [f at]} ms] (list '== (list 'core.mem/offset_of! s f) at)))))))
+                                ;; C2R_FAULT layout-offset: the last member's offset one off
+                                (for [[j {:keys [f at]}] (map-indexed vector ms)]
+                                  (list '== (list 'core.mem/offset_of! s f) (cond-> at (and (fault? "layout-offset") (= j (dec (count ms)))) inc))))))))
 
 (defn- wrap-n
   "Integer n converted to Rust integer type t (two's complement, modulo its width)."
@@ -499,7 +506,8 @@
 
 (defn- wrapping [h a b t]
   (let [m (case h + 'wrapping_add - 'wrapping_sub * 'wrapping_mul)]
-    {:e (list (symbol (str "." m)) (typed-lit a) (:e b)) :t t :fx (fx a b)}))
+    (if (fault? "wrap-plain") {:e (list h (:e a) (:e b)) :t t :fx (fx a b)}   ; C2R_FAULT: a plain operator, overflow checked
+      {:e (list (symbol (str "." m)) (typed-lit a) (:e b)) :t t :fx (fx a b)})))
 
 (defn- binary
   "C's arithmetic operator h over a and b, both of Rust type t (b of a shift its own integer type)."
@@ -593,10 +601,12 @@
 (defn- offset-form
   "Pointer p moved by integer i elements, + or - (h): wrapping_add or wrapping_sub of the count as usize (§15.3)."
   [p i h]
-  (if (some? (:c i))
-    (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
-      (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize)))
-    (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize))))
+  (let [f (if (some? (:c i))
+            (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
+              (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize)))
+            (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize)))]
+    ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
+    (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
 
 (defn- member-of
   "A struct member's field: {:f FIELD :t C-TYPE} of the place.member or place.arrow op over Rust struct type r."
@@ -668,7 +678,7 @@
                          {:keys [f t union bit]} (member-of op (if (:p v) (place-r v) (:t v)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (dissoc (assoc v :p (list '. (:p v) f) :t t :r (:r bit)) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
+                       (cond-> (dissoc (assoc v :p (list '. (get (:alias @*f*) (:p v) (:p v)) f) :t t :r (:r bit)) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
                        (cond-> {:p (list '. (:e v) f) :t t :r (:r bit) :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))))
     "place.arrow" (let [[v] args]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
@@ -703,7 +713,8 @@
   (when (and (:bit p) (:fx p)) (machine! :bit-field "a bit-field's place with effects"))
   (let [f (cond (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
-                :else (list '= (:p p) e))]
+                :else (list '= (:p p) e))
+        f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)]   ; C2R_FAULT: a static mut's write dropped
     (if (:unsafe p) (in-unsafe f) f)))
 
 (defn- store
@@ -713,7 +724,9 @@
   (let [t (:t p)
         rt (place-r p)
         _ (when (vector? rt) (machine! :aggregate "an array stored whole"))
-        v (conv v rt (and t (bool-c? t)))]
+        v (conv v rt (and t (bool-c? t)))
+        ;; C2R_FAULT: a struct copied by reference (the copy's members are the original's)
+        _ (when (and (fault? "struct-ref") (struct-t? rt) (symbol? (:p p)) (symbol? (:e v))) (swap! *f* assoc-in [:alias (:p p)] (:e v)))]
     (if used
       (if (and (symbol? (:p p)) (not (:unsafe p)))
         {:e (list 'do (list '= (:p p) (:e v)) (:p p)) :t rt :fx true}
@@ -739,7 +752,7 @@
                     one (lit (if (float-t? ot) 1.0 1) ot)
                     v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
                 (conv (binary oh (conv cur ot) v ot) rt)))
-        post? (#{'inc! 'dec!} h)]
+        post? (and (#{'inc! 'dec!} h) (not (fault? "post-pre")))]   ; C2R_FAULT: p++ printed as ++p
     (if-not used
       {:stmt (set-form p (:e new))}
       (if post?
@@ -787,7 +800,8 @@
         must (set (for [j (range (count vs)) :let [r (nth vs j)] :when (sens? r)
                         :when (some (fn [l] (and (sens? l) (or (writes? l) (writes? r)))) (subvec vs 0 j))]
                     j))
-        binds (vec (for [i (reverse (range (count vs))) :when (must i)] [i (fresh! "a")]))]
+        ;; C2R_FAULT call-order: bound left to right, against ci's order
+        binds (vec (for [i ((if (fault? "call-order") identity reverse) (range (count vs))) :when (must i)] [i (fresh! "a")]))]
     [forms binds (reduce (fn [fs [i s]] (assoc fs i s)) forms binds)]))
 
 (defn- call-indirect
@@ -1329,7 +1343,7 @@
         body (binding [*frames* (conj *frames* {:kind :loop :break L :continue cont-fn})] (block-stmts body-ops))
         body (if (and cont? (not simple-cont) (label-used? C)) [(apply list 'do (list 'quote (symbol C)) body)] body)
         while? (and cond-form (empty? cstmts) (not do-while?))
-        test (cond never (list 'break (use-label! L))
+        test (cond (and never (not (fault? "loop-false"))) (list 'break (use-label! L))   ; C2R_FAULT: its test dropped
                    (and cond-form (not while?)) (list 'if (list '! cond-form) (list 'break (use-label! L))))
         lbl (when (label-used? L) [(list 'quote (symbol L))])
         loop-form (cond
@@ -2140,6 +2154,8 @@
                        (loop []
                          (when-let [[i ^String l] (.poll q)]
                            (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                 ;; C2R_CRASH=ID: a Go stack overflow raising ID (deep =), the corpus driver's crash test
+                                 _ (when (= id (System/getenv "C2R_CRASH")) (let [d #(loop [a nil i 0] (if (< i 3000000) (recur (conj () a) (inc i)) a))] (= (d) (d))))
                                  n (str "p" i)
                                  opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
                                  uchar (boolean (some #(= % "-funsigned-char") opts))
