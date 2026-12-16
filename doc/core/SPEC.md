@@ -1814,7 +1814,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   code: c2r's layout lines (`size_of`, `align_of`, `offset_of!` against the checker's numbers) judged nothing.
 
 **Status (2026-12-16):**
-- **Closed:** G1 (6f6469c3c: c2r's vocabulary of core exported once and packed as rust-c2r-core, its 531 keys judged by
+- **Closed:** G1 (6f6469c7a: c2r's vocabulary of core exported once and packed as rust-c2r-core, its 531 keys judged by
   test/core/k2/c2r-core-judge.edn), G2 (50b800c3e), G3 (431767fd2) and G5 (1bb7cee10).
 - **G8, closed** at 59daa44a4: every free `const` item without generics is evaluated at front time with mono's layouts, and
   CTFE's own error (a panic, a failed assert) refuses the program as rustc's E0080 does. Probe s04 (a false assert) is its
