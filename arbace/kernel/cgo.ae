@@ -43,6 +43,13 @@
 
 (set! *warn-on-reflection* true)
 
+;; CGO_FAULT=NAME plants one fault in the raiser, read once: the controls of cgo-sample's fixtures (test/core/kernel/cgo-ops-*.c)
+;; must each see a run differ from ci's. and-or-last: an n-ary && or || loses its last operand; ptr-step: a pointer's ++ and --
+;; step by 1; do-while-twice: a do-while's condition evaluated twice; call-args: a call's arguments evaluated left to right;
+;; conv-narrow: an integer conversion to a narrower type left out; static-crt: a Go-variable static read from crt's copy.
+(def ^:private fault (System/getenv "CGO_FAULT"))
+(defn- fault? [nm] (= fault nm))
+
 (defn- machine! [& msg] (throw (ex-info (apply str msg) {:cgo/machine true})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -733,8 +740,8 @@
                         :when (some (fn [l] (and (sens? l) (or (:call? l) (:call? r)))) (subvec args-v 0 j))]
                     j))
         order (vec (for [j (reverse (range (count args-v)))] (if (must j) (bind (nth args-v j)) (nth args-v j))))
-        [s es] (seqv order)
-        es (vec (rseq es))
+        [s es] (if (fault? "call-args") (seqv (mapv bind args-v)) (seqv order))
+        es (if (fault? "call-args") (vec es) (vec (rseq es)))
         fl (merge-flags args)
         [args es ce] (if callee [(pop (vec args)) (pop es) (peek es)] [args es nil])]
     (cond
@@ -1082,6 +1089,8 @@
                  (= :void (:k (chk/unq ct))) (assoc (first vs) :void true)
                  (= :bool (:k (chk/unq ct))) (let [x (first vs)] (conv (assoc x :e (cnd x) :g :bool) 'uint8))
                  ;; the value's C type its own (an operand's kept would name the pointee of a cast pointer wrongly)
+                 (and (fault? "conv-narrow") (int-g? (:g (first vs))) (int-g? (gtype ct)) (not (go-const? (first vs)))
+                      (< (long (widths (gtype ct))) (long (widths (:g (first vs)))))) (first vs)
                  :else (assoc (conv (first vs) (gtype ct)) :ct ct))
       core.query (if (integer? (:value a)) (lit-val (wrap-int (:value a) (gtype ct)) (gtype ct)) (machine! "a query of no constant"))
       flat.offset (let [[x y] vs
@@ -1153,7 +1162,7 @@
                                                         (swap! *f* update :statics conj nm)
                                                         (if (= :array (:k (chk/unq t)))
                                                           {:place :garr :name sym :ct t}
-                                                          {:place :local :name sym :g (value-g t) :ct t :gvar true}))
+                                                          {:place :local :name sym :g (value-g t) :ct t :gvar true :sname nm}))
                         (not (contains? (:statics *ctx*) nm)) (machine! "a static with no index: " nm)
                         :else (let [idx (get (:statics *ctx*) nm)]
                                 (swap! *f* update :statics conj nm)
@@ -1162,7 +1171,9 @@
                                  :g (place-g (:t e))})))))
       flat.load (let [p (first vs)]
                   (when-not (:place p) (machine! "a load of no place"))
-                  (place-read p))
+                  (if-let [idx (and (fault? "static-crt") (:sname p) (get (:statics *ctx*) (:sname p)))]
+                    (place-read {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct (:ct p) :g (place-g (:ct p))})
+                    (place-read p)))
       flat.string (if-let [i (string-static a)] {:string i} {:no-static true})
       flat.decay (let [p (first vs)]
                    (cond
@@ -1248,11 +1259,14 @@
                           simple (and (#{:local :gelem :gv} (:place p)) (not (:bits p)) (= ot g) (empty? (:s new)) (empty? (:s v)) (not (wide-g? g)))
                           px (when (not= :mem (:place p)) (place-expr p))
                           ;; Go's ++ and -- step by 1: a pointer to a wider pointee steps by += its size
-                          unit (or (not ptr?) (= 1 sc))
+                          unit (or (not ptr?) (= 1 sc) (fault? "ptr-step"))
                           stmt (cond
                                  (and simple unit (#{'inc! 'pre-inc!} h)) (list 'inc! px)
                                  (and simple unit (#{'dec! 'pre-dec!} h)) (list 'dec! px)
-                                 (and simple (not ('#{/ %} op)) (not (and (int-g? g) ('#{<< >>} op) (not (contains? v :c)))))
+                                 ;; a shift by a constant count below the width is Go's x <<= c; any other count the mask's
+                                 (and simple (int-g? g) ('#{<< >>} op) (contains? v :c) (<= 0 (long (:c v)) (dec (long (widths g)))))
+                                 (list 'set! px op (:c v))
+                                 (and simple (not ('#{/ % << >>} op)))
                                  (list 'set! px (arith-op op g) (:e (rounded v)))
                                  :else nil)
                           [ns [ne]] (if stmt [nil nil] (seqv [new]))
@@ -1271,6 +1285,7 @@
       ;; C's a && b && c is one operation, a region for each operand after the first
       (let [x (first vs)
             rvs (mapv (comp first value-region) (regions op))
+            rvs (if (and (fault? "and-or-last") (> (count rvs) 1)) (pop rvs) rvs)
             andp (= nm 'scf.and)]
         (if (every? #(empty? (:s %)) rvs)
           (let [[s [ex]] (seqv [x])]
@@ -1565,7 +1580,8 @@
           body (if (or csimple (= 'do-while h)) body (nest (into (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))) body)))
           loop-form
           (cond
-            (= 'do-while h) (apply list 'while true (nest (conj (into (vec body0) (:s cv)) (list 'when (list 'not (cnd cv)) '(break)))))
+            (= 'do-while h) (apply list 'while true (nest (conj (into (cond-> (vec body0) (fault? "do-while-twice") (into (:s cv))) (:s cv))
+                                                                (list 'when (list 'not (cnd cv)) '(break)))))
             (and (empty? init) (empty? step)) (if (and csimple cv) (apply list 'while (cnd cv) body) (apply list 'while true body))
             :else (let [single-init (and (= 1 (count init)) (seq? (first init)) (= ::decl (ffirst init)) (= 3 (count (first init))))
                         iv (cond (empty? init) []
