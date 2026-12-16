@@ -1421,7 +1421,7 @@ Raised by slice 2 (the raiser, 4835efc2f); CR4b-Q9 (c), Q10 (b) and Q11 (a) rule
     classed. *Recommended and taken: (a)*, as the next change to the raiser: the runs are judged equal to ci's, and the cost is
     two statements a function.
 
-Raised by slices 3 and 4 (the driver, cdc5d0160); the recommendation taken and marked, the user's ruling open:
+Raised by slices 3 and 4 (the driver, cdc5d0160); CR4b-Q12 (b) ruled as recommended (the user, 2026-12-16):
 
 12. **CR4b-Q12, findings in machine functions.** Under Q9 (c) a package fails when its own functions' findings are not fewer
     than cf2g's; where every finding stands in a function left machine (cf2g's code, the same in both packages), they are
