@@ -397,16 +397,22 @@
 
 (defn- regions-of [op] (:regions (opts op)))
 (defn- block-of
-  "A region's one block's operations (nil for an empty region)."
+  "A region's one block's operations (nil for an empty region). Only a code command's block has arguments (its parameters): an
+  argument of another block would be a value no node holds, so it is refused."
   [op r]
   (let [bs (rest r)]
     (cond (empty? bs) nil
-          (= 1 (count bs)) (block-ops (first bs))
+          (= 1 (count bs)) (let [b (first bs)]
+                             (when (and (seq (nth b 2)) (not= 'core.code (k/op-name op)))
+                               (bad (k/op-name op) " (id " (:id (opts op)) "): its block has arguments " (k/pr-data (nth b 2))
+                                    ": only a code command's block has (its parameters)"))
+                             (block-ops b))
           :else (bad (k/op-name op) ": a region of more than one block"))))
 
 (def ^:dynamic ^HashMap *vals* nil)   ; value name -> [node type], defined and not yet used
 (def ^:dynamic ^HashMap *defined* nil) ; value name -> type, every value defined so far (to say "used twice")
-(def ^:dynamic ^ArrayList *pending* nil) ; the current block's values defined and not yet used, in the order defined: a stack
+(def ^:dynamic ^ArrayList *pending* nil) ; the current block's values defined and not yet used, in the order defined: a stack,
+                                         ; with a barrier {:after "NAME (id N)"} above them at each operation with no result
 
 (defn- ci-order
   "An operation's operands in the order ci evaluates them, which the raising emitted them in: left to right, except a call's,
@@ -420,8 +426,8 @@
 
 (defn- take-stack!
   "The stack discipline (SPEC.md §10.4): an operation's operands are the values last pending in its block, in ci's order, so
-  that each value is used where ci evaluates its node. A value of another block, or operands under another pending value, are
-  refused; they are popped."
+  that each value is used where ci evaluates its node. A value of another block, operands under another pending value, or an
+  operand pending under an operation with no result (a barrier), are refused; they are popped."
   [op]
   (let [want (ci-order op)
         n (count want)
@@ -430,9 +436,17 @@
       (when (and (.containsKey *vals* v) (not (.contains *pending* v)))
         (bad (k/op-name op) " (id " (:id (opts op)) "): the value " v " is defined in another block: a value is used in its own block")))
     (when (pos? n)
-      (let [top (when (<= n size) (vec (.subList *pending* (- size n) size)))]
+      (let [top (when (<= n size) (vec (.subList *pending* (- size n) size)))
+            ok? (and (apply distinct? want) (every? #(.containsKey *vals* %) want))]
+        ;; an operation with no result (a statement, an effect: a label, a jump, a call whose value is unused, a scope) is a
+        ;; whole node of its own, evaluated after every value pending under it: none of those is an operand of a later operation
+        (when ok?
+          (let [lo (apply min (map #(.indexOf *pending* %) want))]
+            (when-let [b (first (filter map? (.subList *pending* lo size)))]
+              (bad (k/op-name op) " (id " (:id (opts op)) "): its operand " (.get *pending* lo) " is pending under " (:after b)
+                   ", an operation with no result, which ci evaluates after it: a value is used before its block's next operation with no result"))))
         ;; a value used twice or not defined is take-val!'s to name
-        (when (and (apply distinct? want) (every? #(.containsKey *vals* %) want) (not= top want))
+        (when (and ok? (not= top want))
           (bad (k/op-name op) " (id " (:id (opts op)) "): its operands " (k/pr-data want)
                " are not the last values pending in its block, in ci's order (pending "
                (k/pr-data (vec (take-last (max n 3) (vec *pending*)))) ")"))
@@ -491,7 +505,8 @@
               (.put *vals* r [node rt])
               (.add *pending* r)
               (.add roots [:val r]))
-            (.add roots [kind node])))))
+            (do (.add *pending* {:after (str (k/op-name op) " (id " (:id (opts op)) ")")})
+                (.add roots [kind node]))))))
     {:roots (vec (for [[kind x :as e] roots
                        :when (or (not= :val kind) (.containsKey *vals* x))]
                    (if (= :val kind)
@@ -580,12 +595,21 @@
     (when (and (not direct?) (not= I (first (nth (sig op) 0)))) (bad "core.call-indirect: a callee not of class i"))
     [(if rt :value :effect) (apply list (concat [hd callee args] (:sret as)))]))
 
+(def ^:private special-arity
+  "The operations lowered by hand and how many operands each takes (the table's take as many as their fields' operands; a
+  call's are its arguments'): an operand more would be a value no node holds."
+  '{scf.and #{1} scf.or #{1} scf.elvis #{1} scf.if #{1} scf.switch #{1} core.return #{0 1}
+    scf.seq #{0} scf.stmt-expr #{0} scf.scope #{0} scf.loop #{0} dc.capture #{0} dc.prompt #{0}})
+
 (defn lower-op
   "An operation lowered to its node: [KIND NODE], KIND :value (it has a result), :effect or :stmt."
   [op ts rt]
   (let [nm (k/op-name op)
         id (:id (opts op))
         need-class (fn [c] (when-not (= c (type-class rt)) (bad nm " (id " id "): a result of another class " (k/pr-data rt))))]
+    (when-let [allowed (special-arity nm)]
+      (when-not (allowed (count (nth op 3)))
+        (bad nm " (id " id "): " (count (nth op 3)) " operands, not " (str/join " or " (sort allowed)))))
     (case nm
       (scf.and scf.or) (do (need-class :i) (attrs! op #{}) (let [[r] (nregions! op [1]) [a] (operands-of op ts)]
                                                            [:value (list (if (= nm 'scf.and) 'and 'or) a (value-of op r))]))
@@ -726,7 +750,24 @@
    [:reordered "two operations of a block swapped, a leaf's value used later moved above the operation before it (the review's (A))"
     "are not the last values pending in its block, in ci's order"]
    [:hoisted "a loop condition's first operation, a leaf, moved out of its region before the loop (the review's (B))"
-    "is defined in another block"]])
+    "is defined in another block"]
+   [:barrier "a leaf whose value the next operation uses moved above the operation with no result before it (queue 665's (C1): a frame address above a label)"
+    "an operation with no result, which ci evaluates after it"]])
+
+(defn- lift-leaf
+  "The text with the first operation of one line and no result (a label, a jump, an unused call) that a leaf (no operand) follows
+  whose value the next line uses, swapped with that leaf: the leaf then stands before the operation ci evaluates before it."
+  ^String [^String t]
+  (let [ls (vec (str/split t #"\n" -1))
+        re0 #"^(\s*)\(op \[\] \S+ [^\n]*\)$"
+        re1 #"^(\s*)\(op \[(%\d+)\] \S+ \[\] [^\n]*\)$"
+        re2 #"^(\s*)\(op \[[^\]]*\] \S+ \[([^\]]*)\] [^\n]*\)$"
+        i (first (for [i (range (- (count ls) 2))
+                       :let [a (re-find re0 (ls i)) b (re-find re1 (ls (inc i))) c (re-find re2 (ls (+ i 2)))]
+                       :when (and a b c (= (second a) (second b) (second c))
+                                  (some #{(nth b 2)} (str/split (nth c 2) #" ")))]
+                   i))]
+    (if i (str/join "\n" (assoc ls i (ls (inc i)) (inc i) (ls i))) t)))
 
 (defn- swap-leaf
   "The text with the first pair of adjacent operations of one block swapped where the second is a leaf (no operand) whose
@@ -789,6 +830,7 @@
     :spacing (str/replace-first t "(op " "(op  ")
     :reordered (swap-leaf t)
     :hoisted (hoist-leaf t)
+    :barrier (lift-leaf t)
     t))
 
 (def ^:dynamic *defs* nil)   ; flat.edn's definitions by name (a string), for where each recursive operation stands

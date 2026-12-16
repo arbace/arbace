@@ -401,7 +401,8 @@ forms, one operation per node, and lowered back to the node program byte for byt
   by a block's position: the labels and jumps are operations with their codes as attributes (below), not blocks.
 - **Values**: `%0`, `%1`, ... a command (the counter restarts at each top-level operation: a value never crosses a command). Each
   value is used once, in its own block, by the operation that consumed the node it stands for, in ci's order (10.4, the stack
-  discipline); the lowering refuses a value used twice, not defined, of another block, or out of order.
+  discipline); the lowering refuses a value used twice, not defined, of another block, out of order, or pending under an
+  operation with no result (queue 665).
 - **The entry block's arguments** `%a0`, ... (a code command's parameters, typed by class) are never used: ci passes the
   parameters through the frame's slots (the binding `:params`, `[:slot K]` or `[:mem OFF T SIZE]`), so the body reads them with
   `place.get` and `flat.load` like any local.
@@ -484,7 +485,13 @@ waits for a pass that reads it. A bit-field's store reads and writes its unit. `
 
 `lower` reads a unit back into the node program. **The stack discipline**: each block keeps the stack of its values defined and
 not yet used; an operation's operands must be the top of that stack in ci's order (a call's callee, then its arguments right to
-left), and are popped; a value of another block is refused. A value still pending at a block's end is an unused value, which
+left), and are popped; a value of another block is refused. **An operation with no result** (a statement or an effect: a
+label, a jump, a return, a call whose value is unused, a scope, a branch or a loop as a statement) is a whole node of its own,
+which consumes its operands just before it: it leaves a barrier on the stack, and a value pending under a barrier is never an
+operand (queue 665: a leaf moved above a label, or a load of an array moved above the loop that fills it, was lowered to the
+same text). A block's arguments are only a code command's (its parameters), and an operation lowered by hand takes the number of
+operands its node has (`scf.scope` none, `scf.if` one, `core.return` none or one): an argument or an operand more would be a
+value no node holds, and is refused. A value still pending at a block's end is an unused value, which
 this representation defines as an effect (10.2), and is lowered as one (`ei`, `ef`, `ew`) at its place; a block's value is its
 `scf.yield`'s operand, the top of the stack. So an operation in the wrong block or the wrong order is refused, not lowered to
 the same node tree. Then each operation's signature, `[NAME OPERAND-CLASSES RESULT-CLASS ATTR-KEYS]`
@@ -511,6 +518,7 @@ and the run of the corpus runs no program.
 | nodes-changed | a newline appended to the lowered text | `nodes: other bytes` |
 | reordered | the first two adjacent operations of a block whose second is a leaf with a later use swapped (the review's (A): a `place.get` of slot 1 above the `place.set` of slot 1 before it) | `its operands [...] are not the last values pending in its block, in ci's order` |
 | hoisted | a loop condition's first operation, a leaf, moved out before the loop (the review's (B): a `place.get` of the loop's counter read once) | `the value %N is defined in another block` |
+| barrier | a leaf whose value the next operation uses moved above the one-line operation with no result before it (queue 665's (C1): the sample's frame address above `cf.label 19`) | `its operand %N is pending under cf.label (id N), an operation with no result, which ci evaluates after it` |
 | two-units | a program raised into two units with its `:source` (the run's record of its units changed) | `one unit a program: ... raised into 2 units` |
 | shared-source | a second program's unit given the first's `:source` | `one unit a program: 2 units share :source ...` |
 
@@ -528,9 +536,9 @@ counts the operations by family where they stand (§7, as the MLIR level's).
 `__int128`, a function pointer, a returned struct, a VLA, a switch with a case range and a fall-through, a statement expression,
 a `goto` and `?:`, built without musl into `c-sample.nodes` (18 commands) and raised into `c-sample.core` (295 operations and
 49 blocks, `:next-id 345`): byte for byte both ways, the ids in creation order, the succession, the definitions, one unit a program,
-and every control rejected (19 judged, 0 failed). By family where they stand (since the review: the control operations places,
-`unit.init` a definition): value 132 with no effect and 1 recursive; place 96 declared, 14 unknown, 17 definitions, 35
-recursive (before: value 143 and 1; place 96, 3, 14, 38).
+and every control rejected (19 judged, 0 failed; 20 with queue 665's barrier control). By family where they stand
+(since the review: the control operations places, `unit.init` a definition): value 132 with no effect and 1 recursive; place 96
+declared, 14 unknown, 17 definitions, 35 recursive (before: value 143 and 1; place 96, 3, 14, 38).
 
 **Eight programs** of C's run corpora (`bin/core-kernel c --only`, one of each kind: benchmarksgame's binary-trees, ci-run's
 atomic-gcc, compcert's fft, gcc's bitint-122 and c23-float-7a, mir's lacc long-double-load, tcc's 85_asm-outside-function, a
