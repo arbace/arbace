@@ -37,6 +37,20 @@
 #                                         musl's sources (arbace.c.musl/sources; STEP: every STEP-th), each a unit of one
 #                                         translation unit, judged by its fragment (arbace.c.build/unit-fragment) byte for
 #                                         byte; writes $work/cstruct-musl.tsv
+#        bin/core-kernel flat-sample      the flat dialect's evaluator (CR3, SPEC.md §12): the table of evaluations
+#                                         (arbace.kernel.flat) whole and go/arbace/coreflat/table.ae its generator's text, the
+#                                         evaluator built (tools/flatrun, .tmp/core-flat), c-sample.core run on it with ci's run
+#                                         of c-sample.nodes, and the negative controls (the evaluator's definitions mutated: add
+#                                         as sub, a branch's arms swapped, a label's re-entry lost; the unit changed) (a minute)
+#        bin/core-kernel flat [--record] [--only LIST] [--corpus C,...]
+#                                         every program of C's run corpora built and raised (as c's), its unit run on the
+#                                         evaluator and its node program on ci: equal status, output and fault line; ci's run
+#                                         against gcc's record beside it; test/core/kernel/flat-results.edn (--record).
+#                                         CORE_KERNEL_THREADS (default 2: the raising), CORE_KERNEL_JOBS (default 4: the
+#                                         runs), GOMEMLIMIT (default 3GiB)
+#        bin/core-kernel flat-gen         go/arbace/coreflat/table.ae written from arbace.kernel.flat's table
+#        bin/core-kernel flat-build [--ensure]
+#                                         tools/flatrun built (bin/lib/core/flat-build)
 #        bin/core-kernel read FILE... | print FILE
 #                                         a unit's problems, or its canonical text
 #        bin/core-kernel succession OLD NEW
@@ -72,37 +86,10 @@ run_mlir() {
 # run_c [--record] [--only LIST] [--corpus C,...]: C's run corpora's programs, as bin/lib/ci/check enumerates them (its list.tsv:
 # the corpora's gcc.list by arbace.repr.c.ppcheck lists, less the programs gcc did not build), each built and judged by
 # arbace.kernel.c in one process; ci's environment as bin/ci sets it (the target's sysroot, the asm table, musl's forms held)
-run_c() { c_list "$@" || return; [ -n "$c_cw" ] || return 0
-  # four workers' units live at once: without a limit Go's heap outgrew 6 GiB of address space on 8 programs (2026-12-15); with
-  # GOMEMLIMIT 4GiB the same run peaked at 4.2 GiB resident
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.c c "$root" "$c_cw" "$c_cw/list.tsv" "${CORE_KERNEL_THREADS:-4}" $c_record ${c_only:+--only})
-}
-
-# run_cstruct [--only LIST] [--corpus C,...]: the structured dialect (CR4a, SPEC.md §11) over c's list, no musl linked
-run_cstruct() { c_list "$@" || return; [ -n "$c_cw" ] || return 0
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct c "$root" "$c_cw" "$c_cw/list.tsv" "${CORE_KERNEL_THREADS:-4}")
-}
-
-# run_cstruct_musl [STEP]: musl's sources, each its own unit (CR4a, SPEC.md §11.1, Q1)
-run_cstruct_musl() { mkdir -p "$work"
-  "$root/bin/lib/ci/musl" prepare > "$work/musl-prepare.log" 2>&1 || { cat "$work/musl-prepare.log" >&2; return 1; }
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct musl "$root" "$work" "${CORE_KERNEL_THREADS:-4}" "${1:-1}")
-}
-
-# c_list [--record] [--only LIST] [--corpus C,...]: c's list of programs, $c_cw/list.tsv (c_cw, c_record and c_only set)
+# c_list DIR CORPORA ONLY: C's run corpora's programs (bin/ci check's enumeration, less those gcc did not build; ONLY a file of
+# ids CORPUS/NAME, or empty) into DIR/list.tsv, lines ID BASE STD ARGS READNAME; ci's environment exported as bin/ci sets it
 c_list() {
-  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
-  local record= only= id d cw gowhim modcache gccroot roots
-  while [ $# -gt 0 ]; do
-    case $1 in
-      --record) record=--record; shift ;;
-      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
-      --corpus) corpora=$2; shift 2 ;;
-      *) echo "core-kernel c: [--record] [--only LIST] [--corpus C,...]" >&2; return 2 ;;
-    esac
-  done
-  c_cw= c_record=$record c_only=$only
-  [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel c: --record records whole corpora, not --only's subset" >&2; return 2; }
+  local cw=$1 corpora=$2 only=$3 id d gowhim modcache gccroot roots
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
   . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_path
   . "$root/test/oracle-records/oracle.bash"
@@ -112,7 +99,7 @@ c_list() {
   modcache=$(GOFLAGS= "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOMODCACHE)
   gccroot=; case ,$corpora, in *,gcc-*) gccroot=$("$root/bin/repr-c" gcc-tests) || return 1 ;; esac
   roots="{:gomodcache \"$modcache\" :go-whim \"$gowhim\" :gcc-15.2.0 \"$gccroot\" :checkout \"$root\"}"
-  cw=$work/c; rm -rf "${cw:?}"; mkdir -p "$cw"
+  rm -rf "${cw:?}"; mkdir -p "$cw"
   grep -o '{:id "[^"]*" :status :no-build' "$root/test/c/ref-gcc15.edn" | cut -d'"' -f2 > "$cw/no-build.txt"
   : > "$cw/list.tsv"
   IFS=, read -r -a ids <<< "$corpora"
@@ -126,7 +113,148 @@ c_list() {
       { i = c "/" $1; if (i in skip) next; if (only != "" && !(i in want)) next
         print i "\t" b "\t" $2 "\t" $3 "\t" $4 }' "$d/gcc.list" >> "$cw/list.tsv"
   done
-  c_cw=$cw
+}
+
+run_c() {
+  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local record= only= cw
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=--record; shift ;;
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --corpus) corpora=$2; shift 2 ;;
+      *) echo "core-kernel c: [--record] [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel c: --record records whole corpora, not --only's subset" >&2; return 2; }
+  cw=$work/c; c_list "$cw" "$corpora" "$only" || return 1
+  # four workers' units live at once: without a limit Go's heap outgrew 6 GiB of address space on 8 programs (2026-12-15); with
+  # GOMEMLIMIT 4GiB the same run peaked at 4.2 GiB resident
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.c c "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-4}" $record ${only:+--only})
+}
+
+# run_cstruct [--only LIST] [--corpus C,...]: the structured dialect (CR4a, SPEC.md §11) over c's list, no musl linked
+run_cstruct() {
+  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local only= cw
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --corpus) corpora=$2; shift 2 ;;
+      *) echo "core-kernel cstruct: [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+    esac
+  done
+  cw=$work/c; c_list "$cw" "$corpora" "$only" || return 1
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct c "$root" "$cw" "$cw/list.tsv" "${CORE_KERNEL_THREADS:-4}")
+}
+
+# run_cstruct_musl [STEP]: musl's sources, each its own unit (CR4a, SPEC.md §11.1, Q1)
+run_cstruct_musl() { mkdir -p "$work"
+  "$root/bin/lib/ci/musl" prepare > "$work/musl-prepare.log" 2>&1 || { cat "$work/musl-prepare.log" >&2; return 1; }
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-4GiB} arbace_tool -p "$root/test" -m arbace.kernel.cstruct musl "$root" "$work" "${CORE_KERNEL_THREADS:-4}" "${1:-1}")
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# CR3: the flat dialect's evaluator (doc/core/SPEC.md §12), tools/flatrun over go/arbace/coreflat, against ci (flatrun --nodes)
+
+flat_exe=$root/.tmp/core-flat/flatrun
+
+# flat_one MODE... FILE BUDGET: one run in a fresh directory on an empty standard input; prints STATUS SHA BYTES FAULT SECONDS KB
+flat_one() {
+  local budget=${*: -1} f=${*: -2:1} rd st
+  local mode=("${@:1:$#-2}")
+  rd=$(mktemp -d "$TMPDIR/flat.XXXXXX")
+  : > "$rd/in"
+  (cd "$rd" && /usr/bin/time -f '%e %M' -o "$rd/time" timeout "$budget" "$flat_exe" "${mode[@]}" "$f" < "$rd/in" > out 2> err); st=$?
+  [ $st = 124 ] && st=timeout
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
+    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: ' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
+    "$(tail -1 "$rd/time" | cut -d' ' -f1)" "$(tail -1 "$rd/time" | cut -d' ' -f2)"
+  rm -rf "$rd"
+}
+
+# flat_row ID: one program's row of flat.tsv (run_flat's): ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB DETAIL
+flat_row() {
+  local id=$1 b ci core ref g verdict
+  b=$(( $(ci_budget "$id") * 4 ))
+  ci=$(flat_one --nodes "$fw/nodes/$id.nodes" "$b")
+  core=$(flat_one "$fw/nodes/$id.core" "$b")
+  ref=$(grep -m1 "{:id \"$id\" " "$root/test/c/ref-gcc15.edn" | sed -n 's/.*:status \([0-9]*\) :stdout "\([0-9a-f]*\)".*/\1 \2/p')
+  g=no-gcc-record; [ -n "$ref" ] && g=not-gcc; [ -n "$ref" ] && [ "$ref" = "$(cut -f1 <<< "$ci") $(cut -f2 <<< "$ci")" ] && g=gcc
+  verdict=equal; [ "$(cut -f1-4 <<< "$core")" = "$(cut -f1-4 <<< "$ci")" ] || verdict=differs
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$verdict" "$(cut -f1 <<< "$ci")" "$(cut -f1 <<< "$core")" "$g" \
+    "$(cut -f5 <<< "$ci")" "$(cut -f5 <<< "$core")" "$(cut -f6 <<< "$ci")" "$(cut -f6 <<< "$core")" \
+    "$( [ $verdict = equal ] || echo "ci $(cut -f1-4 <<< "$ci" | tr '\t' ' '); core $(cut -f1-4 <<< "$core" | tr '\t' ' ')")"
+}
+
+# run_flat_sample: the table and its generated Go forms (arbace.kernel.flat check), the evaluator built, the sample's unit run on it
+# against the sample's node program on ci, and the negative controls: each mutation of the evaluator's definitions, and the unit
+# changed, must give another run than ci's
+run_flat_sample() {
+  local rc=0 n=0 bad=0 ci core r k dir=$root/test/core/kernel t
+  arbace_tool -p "$root/test" -m arbace.kernel.flat check "$root" || rc=1
+  "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  ci=$(flat_one --nodes "$dir/c-sample.nodes" 60 | cut -f1-4)
+  core=$(flat_one "$dir/c-sample.core" 60 | cut -f1-4)
+  n=$((n + 1))
+  if [ "$core" = "$ci" ]; then echo "   ok   c-sample.core: the evaluator's run is ci's: $(cut -f1 <<< "$ci")"
+  else echo "   FAIL c-sample.core: the evaluator's run $(tr '\t' ' ' <<< "$core"), ci's $(tr '\t' ' ' <<< "$ci")"; bad=$((bad + 1)); fi
+  for k in add-sub if-swap label-skip; do
+    r=$(flat_one --mutate "$k" "$dir/c-sample.core" 60 | cut -f1-4); n=$((n + 1))
+    if [ "$r" != "$ci" ]; then echo "   ok   control $k: rejected (status $(cut -f1 <<< "$r"), ci's $(cut -f1 <<< "$ci"))"
+    else echo "   FAIL control $k: its run is ci's"; bad=$((bad + 1)); fi
+  done
+  # the unit is what runs: twice's constant 2 made 3 in the unit's text alone
+  t=$(mktemp "$TMPDIR/flat-unit.XXXXXX.core")
+  sed '0,/core.const \[\] :attrs {:value 2}/s//core.const [] :attrs {:value 3}/' "$dir/c-sample.core" > "$t"
+  r=$(flat_one "$t" 60 | cut -f1-4); n=$((n + 1)); rm -f "$t"
+  if [ "$r" != "$ci" ]; then echo "   ok   control unit-changed: rejected (status $(cut -f1 <<< "$r"), ci's $(cut -f1 <<< "$ci"))"
+  else echo "   FAIL control unit-changed: its run is ci's"; bad=$((bad + 1)); fi
+  echo "core.kernel flat sample: $n judged, $bad failed"
+  [ $bad = 0 ] && [ $rc = 0 ]
+}
+
+# run_flat [--record] [--only LIST] [--corpus C,...]: C's run corpora's programs (bin/ci check's enumeration) built and raised
+# (arbace.kernel.flat units), each unit run on the evaluator and its node program on ci, each with 4 times its budget
+# (test/c/check-budget.edn): the status, standard output's SHA-256 and size and the fault line equal; ci's run against gcc's
+# recorded one (test/c/ref-gcc15.edn) beside it. WORK/flat/flat.tsv: ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB
+run_flat() {
+  local corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
+  local record= only= fw t0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --record) record=1; shift ;;
+      --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+      --corpus) corpora=$2; shift 2 ;;
+      *) echo "core-kernel flat: [--record] [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+    esac
+  done
+  [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel flat: --record records whole corpora, not --only's subset" >&2; return 2; }
+  t0=$(date +%s)
+  fw=$work/flat; c_list "$fw" "$corpora" "$only" || return 1
+  "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$fw" "$fw/list.tsv" "${CORE_KERNEL_THREADS:-2}")
+  . "$root/bin/lib/ci/budget.bash"
+  awk -F'\t' '$2 != "ok" { printf "%s\tnot-built\t\t\t\t\t\t\t\t%s\n", $1, $2 }' "$fw/units.tsv" > "$fw/rows.tsv"
+  export -f flat_one flat_row ci_budget; export flat_exe fw root TMPDIR
+  awk -F'\t' '$2 == "ok" { print $1 }' "$fw/units.tsv" | xargs -P "${CORE_KERNEL_JOBS:-4}" -I{} bash -c 'flat_row "$1"' _ {} >> "$fw/rows.tsv"
+  # the rows in the list's order
+  awk -F'\t' 'NR == FNR { row[$1] = $0; next } ($1 in row) { print row[$1] }' "$fw/rows.tsv" "$fw/units.tsv" > "$fw/flat.tsv"
+  awk -F'\t' '$2 == "differs" { print "   FAIL " $1 ": " $10 } $2 == "not-built" { print "   not built " $1 ": " $10 }' "$fw/flat.tsv"
+  awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '
+    { n++; v[$2]++ } $2 != "not-built" { g[$5]++; cs += $6; ks += $7; if ($8 > cm) cm = $8; if ($9 > km) km = $9 }
+    END { printf "core.kernel flat: %d programs, %d equal to ci, %d differ, %d not built; ci against gcc'"'"'s record: %d the same, %d not, %d without one; run seconds ci %.1f, the evaluator %.1f; peak KB ci %d, the evaluator %d; %d s in all\n",
+                 n, v["equal"], v["differs"], v["not-built"], g["gcc"], g["not-gcc"], g["no-gcc-record"], cs, ks, cm, km, secs }' "$fw/flat.tsv"
+  if [ -n "$record" ]; then
+    { echo ';; The flat dialect'"'"'s evaluator over C'"'"'s run corpora (doc/core/SPEC.md §12; bin/core-kernel flat --record): each'
+      echo ';; program built and raised into its unit, the unit run on the evaluator (tools/flatrun) and the node program on ci, judged'
+      echo ';; equal by status, standard output and fault line; ci'"'"'s run against gcc'"'"'s recorded one beside it. Generated.'
+      awk -F'\t' '{ n++; v[$2]++; if ($2 != "not-built") g[$5]++; if ($2 == "differs") d = d "\n  \"" $1 "\"" }
+        END { printf "{:programs %d :equal %d :differs %d :not-built %d :ci-as-gcc %d\n :differing [%s]}\n", n, v["equal"], v["differs"], v["not-built"], g["gcc"], d }' "$fw/flat.tsv"
+    } > "$root/test/core/kernel/flat-results.edn"
+    echo "core.kernel flat: recorded test/core/kernel/flat-results.edn"
+  fi
+  awk -F'\t' '$2 == "differs" { bad = 1 } END { exit bad }' "$fw/flat.tsv"
 }
 
 case ${1:-} in
@@ -138,8 +266,12 @@ case ${1:-} in
   cstruct-sample) arbace_tool -p "$root/test" -m arbace.kernel.cstruct sample "$root" ;;
   cstruct) shift; run_cstruct "$@" ;;
   cstruct-musl) shift; run_cstruct_musl "$@" ;;
-  -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  flat-gen) arbace_tool -p "$root/test" -m arbace.kernel.flat gen "$root" ;;
+  flat-build) shift; "$root/bin/lib/core/flat-build" "$@" ;;
+  flat-sample) run_flat_sample ;;
+  flat) shift; run_flat "$@" ;;
+  -h|--help) sed -n '2,61p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, read, print, succession)" >&2; exit 2 ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, flat-sample, flat, read, print, succession)" >&2; exit 2 ;;
 esac

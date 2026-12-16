@@ -1,0 +1,654 @@
+;; coreflat: a flat-dialect unit loaded into ci's program and evaluated (doc/core/SPEC.md §12). The definitions (core.func,
+;; flat.static, flat.data, ..., §10.3's commands that run nothing where they stand) are given to ci's Loader as the data they
+;; are, as cf2g's compiled programs give theirs, so the address space is laid out alike; a code command (core.code) and a static
+;; initializer (unit.init) are the evaluator's. Every value an operation defines is a register: an integer's and a float's a
+;; slot of the frame past the function's own (:ni and :nf, §10.3's spill to a fresh slot), a wide one's in the frame's wide
+;; registers. An operation is a step that runs where it stands: a value operation writes its register, an effect runs, a
+;; statement (a label, a jump, a scope, a branch, a loop, a switch, a return) is ci's statement over the steps of its regions,
+;; so a cf.br re-enters statements at a cf.label inside a scope, a branch or a loop through ci's Has and Enter (§10.3's rule).
+(in-ns 'go.arbace.coreflat) (go/file "load.go" :doc "coreflat: a flat-dialect unit loaded into ci's program and evaluated (doc/core/SPEC.md §12): the definitions\ngiven to ci's Loader as data, the code and the static initializers evaluated operation by operation, the values in registers.\n" :imports [
+    [fmt "fmt"]
+    [sort "sort"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [sync "sync"]
+    [ci "arbace/ci"]
+    [crt "arbace/crt"]])
+
+(go/var ^{:tag string :doc "Mutate names a negative control's mutation of the evaluator's definitions (the judge must catch it): add-sub (num.int's\nadd evaluated as sub), if-swap (a branch's arms swapped), label-skip (a label's re-entry not found); empty: none.\n"} Mutate)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit's operations
+
+(go/type Op "Op is an operation of the unit: its results, name, operands, regions, attributes and the classes of its type\n(i, f, w: the operands' in order, the result's).\n" (struct
+    ^{:tag (slice string)} Res
+    ^{:tag string} Name
+    ^{:tag (slice string)} Args
+    ^{:tag (slice Region)} Regions
+    ^{:tag (map string any)} Attrs
+    ^{:tag string} Ops
+    ^{:tag string} Cls))
+
+(go/type Region "Region is a region's blocks (the flat dialect's: none, or one).\n" (slice (slice (* Op))))
+
+(go/func fail "fail refuses the unit." [^string format & ^{:tag (slice any)} a]
+  (panic (fmt/Sprintf (+ "coreflat: " format) (spread a))))
+
+(go/func class "class is a representation type's class: i (i64), f (f64), w (flat's wide).\n" ^string [^any t]
+  (switch
+    (case [(== t (conv any (conv Sym "i64")))]
+      (return "i"))
+    (case [(== t (conv any (conv Sym "f64")))]
+      (return "f")))
+  (when [(values l ok) (assert List t)] (and ok (== (len l) 4) (== (aget l 0) (conv any (conv Sym "dialect-type"))) (== (aget l 2) (conv any "wide")))
+    (return "w"))
+  (fail "a type of no class: %v" t)
+  (return ""))
+
+(go/func names ^{:tag (slice string)} [^any x]
+  (let [v (assert Vec x)
+        out (make (slice string) (len v))]
+    (range [i n v]
+      (aset out i (conv string (assert Sym n))))
+    (return out)))
+
+(go/func ToOp "ToOp is the operation of the form x: (op [RESULTS] NAME [OPERANDS] :KEY VALUE ...).\n" ^{:tag (* Op)} [^any x]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv Sym "op"))))
+      (fail "not an operation: %v" x))
+    (let [o (addr (lit Op :Res (names (aget l 1)) :Args (names (aget l 3)) :Attrs (lit (map string any))))]
+      (type-switch [n (aget l 2)]
+        (case [Sym]
+          (set! (.-Name o) (conv string n)))
+        (case [string]
+          (set! (.-Name o) n))
+        (default
+          (fail "an operation's name: %v" (aget l 2))))
+      (for [i 4] (< (+ i 1) (len l)) (set! i + 2)
+        (switch (aget l i)
+          (case [(conv any (conv Kw "regions"))]
+            (range [_ r (assert Vec (aget l (+ i 1)))]
+              (set! (.-Regions o) (append (.-Regions o) (toRegion r)))))
+          (case [(conv any (conv Kw "attrs"))]
+            (let [m (assert Map (aget l (+ i 1)))]
+              (range [j kk (.-K m)]
+                (aset (.-Attrs o) (conv string (assert Kw kk)) (aget (.-V m) j)))))
+          (case [(conv any (conv Kw "type"))]
+            (let [t (assert List (aget l (+ i 1)))]
+              (range [_ a (assert Vec (aget t 1))]
+                (set! (.-Ops o) + (class a)))
+              (range [_ a (assert Vec (aget t 2))]
+                (set! (.-Cls o) + (class a)))))))
+      (return o))))
+
+(go/func toRegion ^Region [^any x]
+  (let [l (assert List x)
+        ^Region r (zero Region)]
+    (range [_ b (subslice l 1)]
+      (let [bl (assert List b)
+            i 3]
+        ;; the block's keys (:id, :from) after its arguments, then its operations
+        (while (and (< i (len bl)) (not (isList (aget bl i))))
+          (set! i + 2))
+        (let [ops (lit (slice (* Op)))]
+          (range [_ o (subslice bl i)]
+            (set! ops (append ops (ToOp o))))
+          (set! r (append r ops)))))
+    (return r)))
+
+(go/func isList ^bool [^any x]
+  (let [(values _ ok) (assert List x)]
+    (return ok)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; attributes
+
+(go/func attrI "attrI is an integer attribute.\n" ^int64 [^{:tag (* Op)} o ^string k]
+  (let [(values v ok) (assert int64 (aget (.-Attrs o) k))]
+    (when (not ok)
+      (fail "%s: the attribute :%s is not an integer: %v" (.-Name o) k (aget (.-Attrs o) k)))
+    (return v)))
+
+(go/func attrS "attrS is a string attribute.\n" ^string [^{:tag (* Op)} o ^string k]
+  (let [(values v ok) (assert string (aget (.-Attrs o) k))]
+    (when (not ok)
+      (fail "%s: the attribute :%s is not a string: %v" (.-Name o) k (aget (.-Attrs o) k)))
+    (return v)))
+
+(go/func wtype "wtype is a wide type by its name (sN, uN; qN _Float128, dN a decimal type), as ci's loader reads it.\n" ^crt/WType [^string s]
+  (let [(values n _) (strconv/Atoi (subslice s 1))]
+    (return (lit crt/WType :N n :Signed (== (aget s 0) \s) :Float (== (aget s 0) \q) :Dec (== (aget s 0) \d)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table's signatures (table.go)
+
+(go/type sig "sig is a node kind's signature in the table: its kind and class (i f w: a value; e an effect; s a statement), the\noperation's name, its operands' classes, its attributes' keys (sorted, by commas) and the attributes the kind fixes.\n" (struct
+    ^{:tag string} Kind
+    ^{:tag string} Class
+    ^{:tag string} Name
+    ^{:tag string} Ops
+    ^{:tag string} Keys
+    ^{:tag (map string string)} Fixed))
+
+(go/var ^{:doc "sigIndex is the signatures by NAME|OPERANDS|RESULT|KEYS.\n"} sigIndex (indexSigs))
+
+(go/func indexSigs ^{:tag (map string (slice (* sig)))} []
+  (let [m (lit (map string (slice (* sig))))]
+    (range [i _ sigs]
+      (let [s (addr (aget sigs i))
+            res (.-Class s)]
+        (when (or (== res "e") (== res "s"))
+          (set! res ""))
+        (let [kk (+ (.-Name s) "|" (.-Ops s) "|" res "|" (.-Keys s))]
+          (aset m kk (append (aget m kk) s)))))
+    (return m)))
+
+(go/func kindOf "kindOf is the node kind whose signature the operation shows, by the table.\n" ^{:tag (* sig)} [^{:tag (* Op)} o]
+  (let [ks (make (slice string) 0 (len (.-Attrs o)))]
+    (range [kk (.-Attrs o)]
+      (set! ks (append ks kk)))
+    (sort/Strings ks)
+    (let [^{:tag (* sig)} found nil
+          n 0]
+      (range [_ s (aget sigIndex (+ (.-Name o) "|" (.-Ops o) "|" (.-Cls o) "|" (strings/Join ks ",")))]
+        (let [ok true]
+          (range [kk v (.-Fixed s)]
+            (when (!= (aget (.-Attrs o) kk) (conv any v))
+              (set! ok false)))
+          (when ok
+            (set! found s)
+            (inc! n))))
+      (when (!= n 1)
+        (fail "%s: no node kind has this operation's name, classes and attributes (%s, %s, %v)" (.-Name o) (.-Ops o) (.-Cls o) ks))
+      (return found))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registers
+
+(go/type reg (struct
+    ^{:tag string} cls
+    ^{:tag int} k))
+
+(go/var ^{:tag sync/Mutex} wmu)
+(go/var ^{:doc "wfr holds each running frame's wide registers (ci's Frame has slots of integers and floats only).\n"} wfr (lit (map (* ci/Frame) (slice crt/Wide))))
+
+(go/func wregs ^{:tag (slice crt/Wide)} [^{:tag (* ci/Frame)} fr]
+  (.Lock wmu)
+  (let [w (aget wfr fr)]
+    (.Unlock wmu)
+    (return w)))
+
+(go/type wbody "wbody is the body of a code or an initializer with wide registers: they live while it runs.\n" (struct
+    ^{:tag ci/Stmt} S
+    ^{:tag int} N))
+
+(go/method enter [^{:tag (* wbody)} b ^{:tag (* ci/Frame)} fr]
+  (.Lock wmu)
+  (aset wfr fr (make (slice crt/Wide) (.-N b)))
+  (.Unlock wmu))
+
+(go/method leave [^{:tag (* wbody)} b ^{:tag (* ci/Frame)} fr]
+  (.Lock wmu)
+  (delete wfr fr)
+  (.Unlock wmu))
+
+(go/method Run ^ci/Ctl [^{:tag (* wbody)} b ^{:tag (* ci/Frame)} fr]
+  (.enter b fr)
+  (defer (.leave b fr))
+  (return (.Run (.-S b) fr)))
+
+(go/method Enter ^ci/Ctl [^{:tag (* wbody)} b ^{:tag (* ci/Frame)} fr ^ci/Ctl l]
+  (.enter b fr)
+  (defer (.leave b fr))
+  (return (.Enter (.-S b) fr l)))
+
+(go/method Has ^bool [^{:tag (* wbody)} b ^ci/Ctl l] (return (.Has (.-S b) l)))
+
+(go/type cmd "cmd is a code command or an initializer being loaded: its own slots (ni, nf), its values' registers and their\nnumbers by class.\n" (struct
+    ^{:tag (* Loader)} fl
+    ^{:tag int} ni
+    ^{:tag int} nf
+    ^{:tag (map string reg)} regs
+    ^{:tag int} nI
+    ^{:tag int} nF
+    ^{:tag int} nW))
+
+(go/method assign "assign gives each value the regions define a register of its class.\n" [^{:tag (* cmd)} c ^{:tag (slice Region)} rs]
+  (range [_ r rs]
+    (range [_ b r]
+      (range [_ o b]
+        (when (> (len (.-Res o)) 1)
+          (fail "%s: more than one result" (.-Name o)))
+        (when (== (len (.-Res o)) 1)
+          (let [v (aget (.-Res o) 0)]
+            (when [(values _ dup) (aget (.-regs c) v)] dup
+              (fail "the value %s defined twice" v))
+            (switch (.-Cls o)
+              (case ["i"]
+                (aset (.-regs c) v (lit reg :cls "i" :k (.-nI c)))
+                (inc! (.-nI c)))
+              (case ["f"]
+                (aset (.-regs c) v (lit reg :cls "f" :k (.-nF c)))
+                (inc! (.-nF c)))
+              (case ["w"]
+                (aset (.-regs c) v (lit reg :cls "w" :k (.-nW c)))
+                (inc! (.-nW c)))
+              (default
+                (fail "%s: a result of no class" (.-Name o))))))
+        (.assign c (.-Regions o))))))
+
+(go/method regOf ^reg [^{:tag (* cmd)} c ^string v ^string cls]
+  (let [(values r ok) (aget (.-regs c) v)]
+    (when (not ok)
+      (fail "the value %s is not defined" v))
+    (when (!= (.-cls r) cls)
+      (fail "the value %s is of class %s, used as %s" v (.-cls r) cls))
+    (return r)))
+
+(go/method ri "ri reads the integer register of v.\n" ^ci/I [^{:tag (* cmd)} c ^string v] (return (ci/ILocal (+ (.-ni c) (.-k (.regOf c v "i"))))))
+(go/method rf "rf reads the float register of v.\n" ^ci/F [^{:tag (* cmd)} c ^string v] (return (ci/FLocal (+ (.-nf c) (.-k (.regOf c v "f"))))))
+(go/method rw "rw reads the wide register of v.\n" ^ci/W [^{:tag (* cmd)} c ^string v]
+  (let [k (.-k (.regOf c v "w"))]
+    (return (fn ^crt/Wide [^{:tag (* ci/Frame)} fr] (return (aget (wregs fr) k))))))
+
+(go/method put "put is the effect that writes x, a value of v's class, into v's register.\n" ^ci/E [^{:tag (* cmd)} c ^string v ^any x]
+  (let [(values r ok) (aget (.-regs c) v)]
+    (when (not ok)
+      (fail "the value %s has no register" v))
+    (switch (.-cls r)
+      (case ["i"]
+        (let [e (assert ci/I x)
+              k (+ (.-ni c) (.-k r))]
+          (return (fn [^{:tag (* ci/Frame)} fr] (aset (.-I fr) k (e fr))))))
+      (case ["f"]
+        (let [e (assert ci/F x)
+              k (+ (.-nf c) (.-k r))]
+          (return (fn [^{:tag (* ci/Frame)} fr] (aset (.-F fr) k (e fr)))))))
+    (let [e (assert ci/W x)
+          k (.-k r)]
+      (return (fn [^{:tag (* ci/Frame)} fr]
+                (let [w (e fr)]
+                  (aset (wregs fr) k w)))))))
+
+(go/method wrap "wrap is a body that holds the command's wide registers while it runs, when it has any.\n" ^ci/Stmt [^{:tag (* cmd)} c ^ci/Stmt s]
+  (when (== (.-nW c) 0)
+    (return s))
+  (return (addr (lit wbody :S s :N (.-nW c)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; steps and regions
+
+(go/type step "step is an operation where it stands: an effect (a value's register written, an effect) or a statement.\n" (struct
+    ^{:tag ci/E} E
+    ^{:tag ci/Stmt} S))
+
+(go/method steps ^{:tag (slice step)} [^{:tag (* cmd)} c ^{:tag (slice (* Op))} ops]
+  (let [out (make (slice step) 0 (len ops))]
+    (range [_ o ops]
+      (set! out (append out (.op c o))))
+    (return out)))
+
+(go/func block "block is a region's one block, nil when it has none.\n" ^{:tag (slice (* Op))} [^Region r]
+  (switch (len r)
+    (case [0]
+      (return nil))
+    (case [1]
+      (return (aget r 0))))
+  (fail "a region of %d blocks" (len r))
+  (return nil))
+
+(go/method stmts "stmts is a statement region as ci's statement list: the effects between two statements one expression statement\n(they hold no label: a cf.label is a statement), so that ci's list runs them in one step.\n" ^ci/Stmt [^{:tag (* cmd)} c ^Region r]
+  (let [l (lit (slice ci/Stmt))
+        es (lit (slice ci/E))
+        flush (fn []
+                (switch (len es)
+                  (case [0])
+                  (case [1]
+                    (set! l (append l (addr (lit ci/ExprStmt :E (aget es 0))))))
+                  (default
+                    (let [run (runEs es)]
+                      (set! l (append l (addr (lit ci/ExprStmt :E run)))))))
+                (set! es nil))]
+    (range [_ s (.steps c (block r))]
+      (if (!= (.-E s) nil)
+        (set! es (append es (.-E s)))
+        (do
+          (flush)
+          (set! l (append l (.-S s))))))
+    (flush)
+    (return (ci/NewSeq l))))
+
+(go/func runEs "runEs is the effects es run in order.\n" ^ci/E [^{:tag (slice ci/E)} es]
+  (return (fn [^{:tag (* ci/Frame)} fr]
+            (range [_ e es]
+              (e fr)))))
+
+(go/func runAll "runAll is the steps run in order, a statement's control ignored (ci's IStmt and ISeq).\n" ^ci/E [^{:tag (slice step)} ss]
+  (return (fn [^{:tag (* ci/Frame)} fr]
+            (range [_ s ss]
+              (if (!= (.-E s) nil)
+                ((.-E s) fr)
+                (.Run (.-S s) fr))))))
+
+(go/method valueSteps "valueSteps is a value region's steps before its scf.yield, and the value it yields.\n" [^{:tag (* cmd)} c ^Region r] :results [(slice step) string]
+  (let [ops (block r)]
+    (when (or (== (len ops) 0) (!= (.-Name (aget ops (- (len ops) 1))) "scf.yield") (!= (len (.-Args (aget ops (- (len ops) 1)))) 1))
+      (fail "a value region without scf.yield"))
+    (return (.steps c (subslice ops 0 (- (len ops) 1))) (aget (.-Args (aget ops (- (len ops) 1))) 0))))
+
+(go/method valueI ^ci/I [^{:tag (* cmd)} c ^Region r]
+  (let [(values ss v) (.valueSteps c r)
+        y (.ri c v)]
+    (when (== (len ss) 0)
+      (return y))
+    (let [run (runAll ss)]
+      (return (fn ^int64 [^{:tag (* ci/Frame)} fr] (run fr) (return (y fr)))))))
+
+(go/method valueF ^ci/F [^{:tag (* cmd)} c ^Region r]
+  (let [(values ss v) (.valueSteps c r)
+        y (.rf c v)
+        run (runAll ss)]
+    (return (fn ^float64 [^{:tag (* ci/Frame)} fr] (run fr) (return (y fr))))))
+
+(go/method valueW ^ci/W [^{:tag (* cmd)} c ^Region r]
+  (let [(values ss v) (.valueSteps c r)
+        y (.rw c v)
+        run (runAll ss)]
+    (return (fn ^crt/Wide [^{:tag (* ci/Frame)} fr] (run fr) (return (y fr))))))
+
+(go/method value "value is a value region's evaluation, of the class cls.\n" ^any [^{:tag (* cmd)} c ^Region r ^string cls]
+  (switch cls
+    (case ["i"]
+      (return (.valueI c r)))
+    (case ["f"]
+      (return (.valueF c r))))
+  (return (.valueW c r)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations
+
+(go/method op "op is the operation o where it stands.\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+  (let [rs (.-Regions o)]
+    (switch (.-Name o)
+      (case ["scf.and" "scf.or" "scf.elvis"]
+        (let [a (.ri c (aget (.-Args o) 0))
+              b (.valueI c (aget rs 0))
+              ^ci/I x (zero ci/I)]
+          (switch (.-Name o)
+            (case ["scf.and"]
+              (set! x (ci/IAnd a b)))
+            (case ["scf.or"]
+              (set! x (ci/IOr a b)))
+            (default
+              (set! x (ci/IElvis a b))))
+          (return (lit step :E (.put c (aget (.-Res o) 0) x)))))
+      (case ["scf.if"]
+        (let [k (.ri c (aget (.-Args o) 0))]
+          (when (== (len (.-Res o)) 1)
+            (let [(values r0 r1) (values (aget rs 0) (aget rs 1))]
+              (when (== Mutate "if-swap")
+                (set! (values r0 r1) (values r1 r0)))
+              (switch (.-Cls o)
+                (case ["i"]
+                  (return (lit step :E (.put c (aget (.-Res o) 0) (ci/IIf k (.valueI c r0) (.valueI c r1))))))
+                (case ["f"]
+                  (return (lit step :E (.put c (aget (.-Res o) 0) (ci/FIf k (.valueF c r0) (.valueF c r1)))))))
+              (return (lit step :E (.put c (aget (.-Res o) 0) (ci/WIf k (.valueW c r0) (.valueW c r1)))))))
+          (let [a (.stmts c (aget rs 0))
+                ^ci/Stmt b nil]
+            (when (and (== (len rs) 2) (> (len (aget rs 1)) 0))
+              (set! b (.stmts c (aget rs 1))))
+            (when (and (== Mutate "if-swap") (!= b nil))
+              (set! (values a b) (values b a)))
+            (return (lit step :S (ci/NewIf k a b))))))
+      (case ["scf.seq" "scf.stmt-expr"]
+        (return (lit step :E (.put c (aget (.-Res o) 0) (.value c (aget rs 0) (.-Cls o))))))
+      (case ["scf.scope"]
+        (return (lit step :S (.stmts c (aget rs 0)))))
+      (case ["scf.loop"]
+        (let [^ci/I k nil
+              ^ci/E st nil]
+          (when (> (len (aget rs 0)) 0)
+            (set! k (.valueI c (aget rs 0))))
+          (when (> (len (aget rs 1)) 0)
+            (set! st (runAll (.steps c (block (aget rs 1))))))
+          (return (lit step :S (ci/NewLoop k st (.stmts c (aget rs 2)) (!= (attrI o "post") 0))))))
+      (case ["scf.switch"]
+        (let [cases (lit (slice ci/Case))]
+          (range [_ q (assert Vec (aget (.-Attrs o) "cases"))]
+            (let [v (assert Vec q)]
+              (set! cases (append cases (lit ci/Case :Lo (assert int64 (aget v 0)) :Hi (assert int64 (aget v 1)) :Code (conv ci/Ctl (assert int64 (aget v 2))))))))
+          (return (lit step :S (ci/NewSwitch (.ri c (aget (.-Args o) 0)) (!= (attrI o "unsigned") 0) cases (conv ci/Ctl (attrI o "default")) (.stmts c (aget rs 0)))))))
+      (case ["core.call" "core.call-indirect"]
+        (return (.call c o)))
+      (case ["core.return"]
+        (when (== (len (.-Args o)) 0)
+          (return (lit step :S (addr (lit ci/Return)))))
+        (let [v (aget (.-Args o) 0)]
+          (when (has o "slot")
+            (return (lit step :S (addr (lit ci/Return :Set (ci/RetM (.ri c v) (conv int (attrI o "slot")) (conv uint64 (attrI o "size"))))))))
+          (switch (.-Ops o)
+            (case ["i"]
+              (return (lit step :S (addr (lit ci/Return :Set (ci/RetI (.ri c v)))))))
+            (case ["f"]
+              (return (lit step :S (addr (lit ci/Return :Set (ci/RetF (.rf c v))))))))
+          (return (lit step :S (addr (lit ci/Return :Set (ci/RetW (.rw c v))))))))
+      (case ["dc.capture"]
+        (return (lit step :S (addr (lit ci/SjStmt :Code (conv ci/Ctl (attrI o "label")) :S (.stmts c (aget rs 0)))))))
+      (case ["dc.prompt"]
+        (return (lit step :S (addr (lit ci/SjBody :S (.stmts c (aget rs 0)))))))
+      (case ["scf.yield"]
+        (fail "scf.yield before its region's end")))
+    ;; the table's operations (table.go)
+    (when (> (len rs) 0)
+      (fail "%s: regions" (.-Name o)))
+    (let [s (kindOf o)
+          a (addr (lit args :c c :o o :P (.-P (.-fl c))))]
+      (when (and (== Mutate "add-sub") (== (.-Kind s) "bin") (== (aget (.-Attrs o) "op") (conv any "add")))
+        (let [m (lit (map string any))]
+          (range [kk v (.-Attrs o)]
+            (aset m kk v))
+          (aset m "op" "sub")
+          (set! (.-o a) (addr (lit Op :Res (.-Res o) :Name (.-Name o) :Args (.-Args o) :Attrs m :Ops (.-Ops o) :Cls (.-Cls o))))))
+      (let [x (tableOp (.-Kind s) a)]
+        (switch (.-Class s)
+          (case ["e"]
+            (return (lit step :E (assert ci/E x))))
+          (case ["s"]
+            (return (lit step :S (assert ci/Stmt x)))))
+        (when (!= (len (.-Res o)) 1)
+          (fail "%s: a value operation without its result" (.-Name o)))
+        (return (lit step :E (.put c (aget (.-Res o) 0) x)))))))
+
+(go/method call "call is a call's step: ci's call node over the operands' registers (the callee first when indirect), the\narguments marked by :args (an aggregate [:m SIZE], the variadic pack :pack), the hidden result by :sret [SRET SOFF].\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+  (let [cs (addr (lit ci/CallSpec))
+        args (.-Args o)
+        cls (.-Ops o)]
+    (if (== (.-Name o) "core.call")
+      (set! (.-Callee cs) (lit ci/Callee :Fn (aget (.-Funcs (.-P (.-fl c))) (attrI o "fn"))))
+      (do
+        (set! (.-Callee cs) (lit ci/Callee :Ptr (.ri c (aget args 0))))
+        (set! (values args cls) (values (subslice args 1) (subslice cls 1)))))
+    (let [^Vec marks nil
+          j 0]
+      (when [m (aget (.-Attrs o) "args")] (!= m nil)
+        (set! marks (assert Vec m)))
+      (let [n (len args)]
+        (when (!= marks nil)
+          (set! n (len marks)))
+        (for [i 0] (< i n) (inc! i)
+          (let [^any m nil]
+            (when (!= marks nil)
+              (set! m (aget marks i)))
+            (switch
+              (case [(== m (conv any (conv Kw "pack")))]
+                (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \p))))
+              (case [(!= m nil)]
+                (let [v (assert Vec m)]
+                  (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \m :I (.ri c (aget args j)) :Size (conv uint64 (assert int64 (aget v 1))))))
+                  (inc! j)))
+              (default
+                (switch (aget cls j)
+                  (case [\i]
+                    (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \i :I (.ri c (aget args j))))))
+                  (case [\f]
+                    (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \f :F (.rf c (aget args j))))))
+                  (default
+                    (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \w :W (.rw c (aget args j)))))))
+                (inc! j)))))
+        (when (!= j (len args))
+          (fail "%s: %d operands, %d arguments" (.-Name o) (len args) j))))
+    (when [sr (aget (.-Attrs o) "sret")] (!= sr nil)
+      (let [v (assert Vec sr)]
+        (when (!= (assert int64 (aget v 0)) 0)
+          (set! (.-SRet cs) true)
+          (set! (.-SOff cs) (assert int64 (aget v 1))))))
+    (when (== (len (.-Res o)) 0)
+      (return (lit step :E (ci/CallE cs))))
+    (switch (.-Cls o)
+      (case ["i"]
+        (return (lit step :E (.put c (aget (.-Res o) 0) (ci/CallI cs)))))
+      (case ["f"]
+        (return (lit step :E (.put c (aget (.-Res o) 0) (ci/CallF cs))))))
+    (return (lit step :E (.put c (aget (.-Res o) 0) (ci/CallW cs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table's accessors (the holes of arbace.kernel.flat's templates)
+
+(go/type args "args is an operation's operands and attributes as the table's templates take them.\n" (struct
+    ^{:tag (* cmd)} c
+    ^{:tag (* Op)} o
+    ^{:tag (* ci/Prog)} P))
+
+(go/method S ^string [^{:tag (* args)} a ^string k] (return (attrS (.-o a) k)))
+(go/method N ^int64 [^{:tag (* args)} a ^string k] (return (attrI (.-o a) k)))
+(go/method WT ^crt/WType [^{:tag (* args)} a ^string k] (return (wtype (attrS (.-o a) k))))
+(go/method I ^ci/I [^{:tag (* args)} a ^int i] (return (.ri (.-c a) (aget (.-Args (.-o a)) i))))
+(go/method F ^ci/F [^{:tag (* args)} a ^int i] (return (.rf (.-c a) (aget (.-Args (.-o a)) i))))
+(go/method W ^ci/W [^{:tag (* args)} a ^int i] (return (.rw (.-c a) (aget (.-Args (.-o a)) i))))
+
+(go/method WConst ^crt/Wide [^{:tag (* args)} a ^string t ^string v]
+  (let [(values w ok) (crt/WParse (.WT a t) (.S a v))]
+    (when (not ok)
+      (fail "a bad wide constant %s" (.S a v)))
+    (return w)))
+
+(go/method Trap ^ci/I [^{:tag (* args)} a ^string k]
+  (let [msg (.S a k)]
+    (return (fn ^int64 [(* ci/Frame)] (panic (addr (lit crt/Fault :Sig crt/SIGILL :Msg msg)))))))
+
+(go/method Nop ^ci/E [^{:tag (* args)} a] (return (fn [(* ci/Frame)])))
+
+(go/method Label ^ci/Ctl [^{:tag (* args)} a ^string k]
+  (let [code (conv ci/Ctl (.N a k))]
+    (when (== Mutate "label-skip")
+      (set! code + (<< 1 20)))
+    (return code)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit
+
+(go/type Loader "Loader loads a unit's operations into a program: ci's Loader for its definitions, its entry and start.\n" (struct
+    ^{:tag (* ci/Loader)} L
+    ^{:tag (* ci/Prog)} P))
+
+(go/func NewLoader ^{:tag (* Loader)} [^{:tag (* ci/Prog)} p] (return (addr (lit Loader :L (ci/NewLoader p) :P p))))
+
+(go/func data "data is a command's attributes as the node program's data, for ci's Loader.\n" ^{:tag (slice any)} [^{:tag (* Op)} o ^string head & ^{:tag (slice string)} keys]
+  (let [out (lit (slice any) head)]
+    (range [_ kk keys]
+      (let [(values v ok) (aget (.-Attrs o) kk)]
+        (when (not ok)
+          (fail "%s: no attribute :%s" (.-Name o) kk))
+        (set! out (append out v))))
+    (return out)))
+
+(go/func has ^bool [^{:tag (* Op)} o ^string k]
+  (let [(values _ ok) (aget (.-Attrs o) k)]
+    (return ok)))
+
+(go/method Unit "Unit loads the unit's forms (its header first, then its top-level operations).\n" [^{:tag (* Loader)} fl ^{:tag (slice any)} forms]
+  (range [i x (subslice forms 1)]
+    (.Top fl (ToOp x) i)))
+
+(go/method Top "Top loads one top-level operation, a command.\n" [^{:tag (* Loader)} fl ^{:tag (* Op)} o ^int i]
+  (switch (.-Name o)
+    (case ["core.func"]
+      (if (has o "native")
+        (.Top (.-L fl) (data o "native" "fn" "sym_name" "native"))
+        (.Top (.-L fl) (data o "fn" "fn" "sym_name"))))
+    (case ["mach.fetch"]
+      (.Top (.-L fl) (data o "mcode" "fn" "sym_name" "text" "offset" "ret" "params")))
+    (case ["flat.static"]
+      (if (has o "name")
+        (.Top (.-L fl) (data o "static" "static" "size" "align" "ro" "name"))
+        (.Top (.-L fl) (data o "static" "static" "size" "align" "ro"))))
+    (case ["flat.static-alias"]
+      (.Top (.-L fl) (data o "alias" "static" "of" "offset")))
+    (case ["flat.static-at"]
+      (.Top (.-L fl) (data o "at" "static" "address")))
+    (case ["unit.fn-alias"]
+      (.Top (.-L fl) (data o "fnalias" "fn" "to")))
+    (case ["flat.data"]
+      (.Top (.-L fl) (data o "data" "static" "offset" "bytes")))
+    (case ["unit.entry"]
+      (if (has o "start")
+        (.Top (.-L fl) (data o "start" "start" "fn"))
+        (.Top (.-L fl) (data o "entry" "fn"))))
+    (case ["core.code"]
+      (.code fl o))
+    (case ["unit.init"]
+      (let [c (addr (lit cmd :fl fl :regs (lit (map string reg))))]
+        (when (has o "ni")
+          (set! (.-ni c) (conv int (attrI o "ni")))
+          (set! (.-nf c) (conv int (attrI o "nf"))))
+        (.assign c (.-Regions o))
+        (let [s (.wrap c (.stmts c (aget (.-Regions o) 0)))]
+          (set! (.-Inits (.-P fl)) (append (.-Inits (.-P fl)) (lit ci/Init :NI (+ (.-ni c) (.-nI c)) :NF (+ (.-nf c) (.-nF c)) :S s))))))
+    (default
+      (fail "a top-level operation of no command: %s (form %d)" (.-Name o) i))))
+
+(go/method code "code loads a code command: the function's Code, its body the evaluator's over the region's operations.\n" [^{:tag (* Loader)} fl ^{:tag (* Op)} o]
+  (let [f (aget (.-Funcs (.-P fl)) (attrI o "fn"))
+        c (addr (lit cmd :fl fl :ni (conv int (attrI o "ni")) :nf (conv int (attrI o "nf")) :regs (lit (map string reg))))]
+    (.assign c (.-Regions o))
+    (let [code (addr (lit ci/Code :FrameSize (conv uint64 (attrI o "frame")) :Variadic (!= (attrI o "variadic") 0) :RetF32 (!= (attrI o "ret-f32") 0)))]
+      (range [_ p (assert Vec (aget (.-Attrs o) "params"))]
+        (let [q (assert Vec p)]
+          (switch
+            (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 2))]
+              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \i :Slot (conv int (assert int64 (aget q 1)))))))
+            (case [(and (== (aget q 0) (conv any (conv Kw "slot"))) (== (len q) 3))]
+              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \f :Slot (conv int (assert int64 (aget q 1))) :F32 (!= (assert int64 (aget q 2)) 0)))))
+            (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 4))]
+              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :T (assert string (aget q 2)) :Size (conv uint64 (assert int64 (aget q 3)))))))
+            (case [(and (== (aget q 0) (conv any (conv Kw "mem"))) (== (len q) 3))]
+              (set! (.-Params code) (append (.-Params code) (lit ci/Param :K \m :Off (conv uint64 (assert int64 (aget q 1))) :Wide true :WT (wtype (assert string (aget q 2)))))))
+            (default
+              (fail "core.code: a parameter's binding %v" q)))))
+      (set! (.-Body code) (.wrap c (.stmts c (aget (.-Regions o) 0))))
+      (set! (.-NI code) (+ (.-ni c) (.-nI c)))
+      (set! (.-NF code) (+ (.-nf c) (.-nF c)))
+      (set! (.-Code f) code)
+      (set! (.-Native f) nil)
+      (aset (.-Defined (.-L fl)) (.-ID f) true))))
+
+(go/func LoadText "LoadText loads a unit's text into the program p: its loader (Entry and Start in its L), or the refusal.\n" [^{:tag (* ci/Prog)} p ^string text] :results [(* Loader) error]
+  (let [(values forms err) (Read text)]
+    (when (!= err nil)
+      (return nil err))
+    (when (or (== (len forms) 0) (not (isList (aget forms 0))) (!= (aget (assert List (aget forms 0)) 0) (conv any (conv Sym "core/unit"))))
+      (return nil (fmt/Errorf "coreflat: no unit header")))
+    (let [fl (NewLoader p)]
+      (return (.load fl forms)))))
+
+(go/method load [^{:tag (* Loader)} fl ^{:tag (slice any)} forms] :results [^{:tag (* Loader)} out ^error err]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (let [(values s ok) (assert string r)]
+                (when (and ok (strings/HasPrefix s "coreflat: "))
+                  (set! (values out err) (values nil (fmt/Errorf "%s" s)))
+                  (return))
+                (panic r))))))
+  (.Unit fl forms)
+  (return fl nil))

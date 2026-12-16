@@ -3,7 +3,7 @@
 The kernel is the shape every core form has (doc/CORE-SURVEY.md, CRS1 (c), CRS2 (b)) and what D1 ruled about it (the survey's
 "Decided (the user, 2026-12-15)": CRS3 (b), CRS8 (b), CRS9 (b), CRS13 (b), the two families). It is CR1 of doc/core/PLAN.md.
 §1-§7 are the forms and their rules; §8 the checks; §9 as built; §10 the flat dialect, CR2, as built; §11 the structured
-dialect, CR4a. The namespaces:
+dialect, CR4a; §12 the flat dialect's evaluator, CR3. The namespaces:
 `arbace.kernel` (`arbace/kernel.ae`: the reader, the printer, the checks of shape and identity), `arbace.kernel.mlir`
 (`arbace/kernel/mlir.ae`: MLIR's forms as units and back, MLIR's dialects' definitions from ODS) and `arbace.kernel.c`
 (`arbace/kernel/c.ae`: C's node program as units and back, §10); the command `bin/core-kernel`.
@@ -886,3 +886,147 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
     in one thread.
   - musl, every 40th source: 34 units, 34 pass, in 44 s. Every 100th: 14 units, 14 pass, in 10 s on two threads.
   - The whole corpora are the main host's run (the C corpora's trees are not on the VM).
+
+## 12. The flat dialect's evaluator and compiler (CR3)
+
+CR3 of doc/core/PLAN.md §5, under D2's CRS17 (c) and CRS18 (a) and D1's CRS9 (b): the core runs a flat-dialect unit (§10) itself,
+not by lowering it back to the node program for ci, from staged definitions; ci stays the crop's oracle, judged per program.
+The pieces: `arbace.kernel.flat` (`arbace/kernel/flat.ae`: the table of evaluations, its generator, the programs' units), the Go
+package `arbace/coreflat` (`go/arbace/coreflat.ae`; `coreflat/read.ae` the kernel's text read, `coreflat/load.ae` the loader and
+the control, `coreflat/table.ae` generated), `tools/flatrun` (the runner, built as tools/cirun is: `bin/lib/core/flat-build`) and
+the verbs `bin/core-kernel flat-gen`, `flat-build`, `flat-sample` and `flat`.
+
+### 12.1 One table, several template sets
+
+`defnode` (doc/FUTAMURA-SURVEY.md, F7) wrote a node kind once and generated the evaluator's node and c2j's template from it. The
+core's table is CR2's: `arbace.kernel.c/kinds` gives each node kind its operation, its operands' classes, its attributes and the
+attributes it fixes, which the raising and the lowering already share (one signature a kind, §10.4). CR3 adds columns:
+
+- **the evaluation** (`arbace.kernel.flat/evals`): a Go forms template over the operation's operands and attributes, e.g.
+  `bin`'s `(ci/IBin ($s :op) ($s :ty) ($i 0) ($i 1))`. The generator stages it into `go/arbace/coreflat/table.ae`: the signatures
+  the evaluator resolves an operation by, and one constructor a kind. `flat-sample` checks the file the generator's text byte for
+  byte (as `bin/generated-check` holds `CompilerNodes.ae`) and the table whole (every kind evaluated, no row more);
+- **the compiler's template** (the next slice, 12.5): cf2g's Go for the kind, over the operands' Go expressions;
+- **the own back end's** (CR12): a third set over the same rows, not a third implementation.
+
+**The binding times are the holes** (the survey's "Futamura's lessons", 4): `($s :K)`, `($n :K)`, `($wt :K)` are attributes,
+known when the unit loads, so the evaluator binds them once into the operation's closure and the compiler writes them as
+constants; `($i N)`, `($f N)`, `($w N)` are operands, known when the operation runs: a register's read in the evaluator, a Go
+expression in the compiler. A template names nothing else of either half.
+
+**What the table does not hold** are the operations whose evaluation is control or a frame (F7's per-half escapes): the
+regions' operations (`scf.*`), the calls, the return, setjmp's capture and prompt, and the commands; the commands that
+run nothing where they stand (§10.3's definitions) are given to ci's loader as the data they are, as cf2g's compiled programs
+give theirs, so the address space is laid out alike, and a code command and an initializer are the evaluator's. `coreflat/load.ae` gives
+each its evaluation by hand: 15 operations and the 10 commands, against the table's 63 kinds.
+
+**Today the evaluation column calls ci's constructors**: each kind's semantics is ci's definition of it (`go/arbace/ci`, the
+loader's switches), staged over registers instead of over ci's node tree. So every operation evaluates as ci's does by
+construction, and what CR3's proof judges is the core's own part: the registers, the order, the regions, the labels, the calls,
+the commands' load. Moving the bodies themselves into the table (Q1) is what lets one text generate both halves.
+
+### 12.2 Registers, and the order of evaluation
+
+- **A value is a register.** An integer's and a float's are slots of the frame past the function's own (`:ni`, `:nf`): §10.3's
+  spill to a fresh slot, for every value. A wide one's (crt's limbs) is in a side table keyed by the frame, live while its body
+  runs, since ci's Frame has no wide slots (Q2).
+- **Each operation runs where it stands**, in its block's order, which is ci's order of evaluation (§10.2: operands left to
+  right, a call's callee then its arguments right to left). A value operation writes its register; an operation of no result
+  is an effect or a statement. A call reads its arguments from their registers; ci's `evalArgs` reads them right to left,
+  which, reading registers, has no effect of its own.
+- **The evaluator needs less than the lowering.** A value used twice, or defined in an enclosing block, is a register read
+  twice or read from inside a region: the evaluator runs it as written. §10.3's first rule (values block-local, used once, in
+  ci's order) stays the dialect's, because the lowering back to the node program needs it; the evaluator's own rule is the
+  next one.
+- **No value is live across a `cf.label`.** A jump enters a block at a label (12.3) and skips what stands before it there, so a
+  register read after a label must be written after it. §10.4's barrier rule (no value pending under an operation with no
+  result) gives it for every unit the raising makes; a pass must keep it (the label is a join point: SSA's dominance).
+
+### 12.3 Labels mid-region (§10.3's third rule)
+
+A statement region is ci's statement list (`ci.NewSeq`) of its steps: the effects between two statements one expression
+statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, `ci.IGoto`, `ci.Return`, `ci.NewIf`,
+`ci.NewLoop`, `ci.NewSwitch`, `ci.SjStmt`, `ci.SjBody`). A `cf.br` returns its label's code; ci's lists, branches, loops and
+switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
+or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
+evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
+steps in order and gives its `scf.yield`'s register; a statement inside one has its control ignored, as ci's `IStmt` ignores it
+(a jump out of a statement expression is not followed: ci's behaviour, inherited).
+
+### 12.4 Numerics (CRS9 (b))
+
+Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
+shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE, a float is rounded to float after each
+operation when `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`,
+the decimal types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program
+holds none, so the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one
+(LLVM IR's, CR5): the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it
+(Q3).
+
+### 12.5 The compiler (the next slice)
+
+cf2g translates the node program's expression trees; the flat dialect holds the same trees as SSA values used once in ci's
+order. The compiler's first cut rebuilds each expression through its operands' definitions and applies, per kind, the
+table's Go template, taken from cf2g's (its `ix`, `fx`, `wx`, `effect` and `stmt` cases; its temporaries, stability and goto
+rules unchanged), so that its Go forms are cf2g's byte for byte for the sample and then per program over C's corpora; once
+the records hold, the templates are free to differ. Not built in this slice.
+
+### 12.6 The checks
+
+- **`bin/core-kernel flat-sample`** (seconds): the table whole and `table.ae` the generator's text, with three controls (a kind
+  without its evaluation, an evaluation of no kind, the text a byte off); the evaluator built; `c-sample.core` run by the
+  evaluator and `c-sample.nodes` by ci in the same executable (`flatrun --nodes`): the same status, output and fault line. Then
+  the evaluator's negative controls, each a run that must differ from ci's: `add-sub` (num.int's add evaluated as sub),
+  `if-swap` (a branch's arms swapped), `label-skip` (a label's re-entry not found), `unit-changed` (the unit's text changed
+  alone, `twice`'s constant 2 made 3: the unit is what runs).
+- **`bin/core-kernel flat [--record] [--only LIST] [--corpus C,...]`**: C's run corpora's programs as `bin/core-kernel c`
+  enumerates them, each built with musl's parts and raised (`arbace.kernel.flat units`), its unit run on the evaluator and its
+  node program on ci, each with 4 times its budget (test/c/check-budget.edn) on an empty standard input: equal when the status,
+  the standard output's SHA-256 and size and the fault line are; ci's run is compared with gcc's record
+  (test/c/ref-gcc15.edn) beside it. `--record` writes test/core/kernel/flat-results.edn.
+
+### 12.7 As built: results and bounds (2026-12-16, branch core-cr3-1216)
+
+**The sample** (`bin/core-kernel flat-sample`, 2.3 s with the evaluator built, 0.8 GB): `c-sample.core` runs on the evaluator
+with ci's status (18), output and fault line; the four controls give 139 (`add-sub`: a segmentation fault), 9 (`if-swap`), 0
+(`label-skip`) and 22 (`unit-changed`); the table's three controls are rejected. The evaluator's build (`flat-build`: repr-go
+prints crt, ci, emu, x86i, cix86 and coreflat, Go builds tools/flatrun with its own cache): 22 s, 0.9 GB, 65 MB kept.
+
+**Eight programs** (§10.5's, `bin/core-kernel flat --only`, 2 threads raising, 4 jobs running, GOMEMLIMIT 2GiB, under a 6 GiB
+address-space cap): 8 equal to ci, 0 differ; ci's run is gcc's recorded one for 7, the eighth (ci-run's atomic-gcc) has no gcc
+record. 110 s in all, 2.0 GB peak (the raising's process); the runs:
+
+| program | ci s | evaluator s | ci MB | evaluator MB |
+|---|---|---|---|---|
+| benchmarksgame/binary-trees.c (status 139, gcc's too) | 0.07 | 0.24 | 44 | 110 |
+| compcert/fft.c | 4.40 | 10.23 | 64 | 119 |
+| the other six | 0.04-0.05 | 0.05-0.15 | 30-35 | 48-76 |
+
+The evaluator is 2.3 times ci on fft (its one long run): every value a register's write and read where ci's tree passes it
+back; its memory is the unit's operations held beside ci's loaded data. Merging the effects between two statements into one
+step took fft from 12.0 s to 10.2 s.
+
+**Not run** (the main session's, light, after the merge): `bin/core-kernel flat --record` over C's 15 run corpora. Expected: 2,280
+programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's no-build), every one equal to ci; ci as gcc's
+record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
+evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
+
+### 12.8 Questions (FL1-FL6 ruled as recommended, the user, 2026-12-16)
+
+- **FL1. Where the bodies live.** (a) the evaluation column calls ci's constructors (built: equal to ci per kind by
+  construction; the table holds the binding of operands and attributes, not the semantics); (b) the table holds each kind's
+  body as Go forms with operand holes, generating the evaluator's closure and the compiler's expression from one text, ci
+  kept as the oracle; (c) the bodies in the kernel's own forms, interpreted, with Go generated from them (CR12's way).
+  Recommended and taken: (a) now, (b) with the compiler slice (one definition, two template sets, F7's lesson), (c) for CR12.
+- **FL2. Wide values.** (a) a side table keyed by the frame (built: ci unchanged); (b) wide slots in ci's Frame (a change of
+  the C crop's machine, rule 1's records unchanged but its code touched). Recommended and taken: (a).
+- **FL3. The data commands.** (a) given to ci's loader as data, as cf2g's programs do (built: one address space layout);
+  (b) the evaluator's own loader. Recommended and taken: (a); (b) when a second dialect has data of its own.
+- **FL4. The compiler's first bar.** (a) rebuild each expression tree from single-use values and apply cf2g's templates, byte
+  for byte per program, then free (the plan's); (b) compile the SSA as it stands (one Go local a value), judged only by runs.
+  Recommended and taken: (a), the plan's row.
+- **FL5. CRS9's checked mode.** (a) none until a dialect carries a licence (LLVM IR's, CR5): C's node program has none;
+  (b) a flag now with nothing to check. Recommended and taken: (a).
+- **FL6. The corpus run's place.** (a) a full-tier step beside `core-kernel-c` (light: the raising is the cost, 2 GiB);
+  (b) the sample only in the gate, the corpus by hand. Recommended and taken: (a) for the sample at once, the corpus step
+  after its first record.
