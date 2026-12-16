@@ -1454,3 +1454,142 @@ Raised by round 2 (the value side, b85f83730); CR4b-Q13 (a) ruled as recommended
     `^:private` dropped), C's essential check rerun as for Q10; (b) left private, read through their vars (a rename in C's crop
     breaks the raiser at load, not silently); (c) copied into the raiser (two sources of one rule). *Recommended and ruled:
     (a)*, in a commit of `arbace/c/build.ae` alone.
+
+### 14.10 As built (slices 1 to 4, 2026-12-16, branch core-cr4b-1216 at e9e47827a)
+
+**What was built, and where.**
+- `arbace/kernel/cgo.ae` (`arbace.kernel.cgo`, the raiser): a program read and checked as ci's check reads it, raised by
+  cstruct, lowered to its node program and linked with musl; cf2g's package of that node program, with every function §14.4
+  admits replaced by Go printed from the unit, the adapter `cfID` its Native. goi's checker runs on the forms before they are
+  printed.
+- `arbace/kernel/cgo/census.ae` (§14.6): the ladder's rungs read off the unit, and `-main ops` (090ab27c2): each operation of
+  `test/core/cstruct.edn` and each attribute value a translation depends on, counted inside plain functions. Before the
+  fixtures 37 of 46 translated operations and 112 of 548 values were covered; after, 44 of 46 and 548 of 548.
+- `bin/lib/core/cgo` (the driver, sourced by `bin/core-kernel`): `cgo-sample [--only LIST] [--controls]`, `cgo-controls`, and
+  `cgo [--corpus C,...] [--only LIST] [--sample N] [--jobs N] [--resume] [--record]`. `test/core/cgo.ae` is the corpus judge,
+  and `test/core/cgo-divergences.edn` holds the classes: `ci-record`, `ci-unrecorded`, `cgo-bounds` (design, Q8 (a)),
+  `cgo-vet-machine` (an idiom gap, Q12 (b)), `cgo-raise`, `cgo-goi`, `cgo-build`, `cgo-read`, `cgo-internal`, `cgo-timeout` and
+  `cgo-run`.
+- The fixtures in `test/core/kernel/`: `cgo-frames.c`, `cgo-gotos.c` and `cgo-ops-{arith,update,control,builtins}.c`, every
+  plain operation and attribute value with an effect the run checks; `cgo-sample.txt` (31 programs, §14.7's 25 and the
+  fixtures); `cgo-resume-test.bash`.
+- In `arbace/c/build.ae`, C's crop: `fn-frames` (312497513, Q10 (b)) and seven helpers made public (a5e6d7541, Q13 (a)), with no
+  output changed.
+- The gate steps, in `test/gate/steps.edn` beside `core-kernel-cstruct-sample`'s: `core-kernel-cgo-sample` (full tier, 2.5 GiB:
+  `bin/core-kernel cgo-sample --controls`) and `core-kernel-cgo` (full tier, heavy, 6 GiB: `bin/core-kernel cgo --jobs 4`,
+  against `test/core/kernel/cgo-results-ARCH.edn` once recorded).
+
+**Where the build departs from §14.1-14.8, or sharpens it.**
+- **goto is Go's goto** (a4c3b9a33). In a function with a goto, every variable is declared at its start and assigned where C
+  declared it. cstruct's let scopes (a declaration after statements) are spliced back into their block, and a declaration
+  without an initializer assigns nothing, so a backward goto keeps the value, as ci's slot does. A label no goto names is
+  dropped. Machine: a goto into a real C block, a label twice, a statement after a goto. The census reads blocks the same way
+  (4a698d104): a let scope's block is no C block. Case ranges are a Go case list of up to 64 values.
+- **Frames come from `fn-frames`** (Q10 (b), 65b282ac7). Locals are matched by name and line, then by bind order; parameters by
+  name. A FrameSize mismatch is an assertion. A struct crossing into ci takes free bytes inside the builder's frame (first fit);
+  the frame never grows, and the function is machine when nothing fits.
+- **t.SP** (Q11 (a), 65b282ac7). A plain function that takes the thread and has no C frame of its own runs
+  `sp := spDown(t, FS+16)` and `defer spUp(t, sp)`, so every address is ci's. Depth is not incremented.
+- **vet's findings in machine functions** (Q12 (b), f496af2f1). A package whose own-function findings all stand in machine
+  functions is `cgo-vet-machine`, recorded with those functions as evidence. The bar fails on a finding in a plain function, or
+  on a package above cf2g's.
+- **The builder's helpers** (Q13 (a), a47bf9273): `hex-of`, `string-units`, `units->bytes`, `q128-hex`, `atomic-name`,
+  `builtin-aliases` and `builtin-natives` are read as public functions. The raiser copies the builder's semantics where ci's
+  differ from C's: `abs`, `labs`, `llabs` and `imaxabs` expanded, `__builtin_X` aliases, undeclared library calls by name, and a
+  function's address `4194304 + 16*id`, as cf2g computes it.
+- **long double is crt's Wide** (LD1, 7b3f1353f): q80, ci's x87 extended in software since queue 522. This supersedes CS35's
+  "a double"; float64 and big.Float were rejected (neither is ci's rounding).
+  - Wide constants are package variables `WTwty_N = ci.MustWide(WTwty, hex)`, the builder's encoding (LD2).
+  - Every wide type has its own marker (s128, u128, q128, d32, d64, d128, LD6).
+  - Every zero Go would leave nil is spelled out (LD5); over 64 of them in one array is machine.
+  - Atomics are crt's loads and stores in the builder's order (LD3; sync/atomic would need unsafe pointers, against Q7).
+  - Library and native builtins go through ci's call path, and the classifications of a wide value are inline (LD4); math/bits
+    is a later rung.
+  - A constant `scf.if` keeps only its branch (LD8): 114 folds in the sample, no run changed.
+- **Statics** (N3): a Go variable when its type is a scalar or a fixed array of scalars, its initializer constants and no
+  address leaves; a fixpoint over the plain set. A block-scope static is a package variable `FUNC_NAME`, its crt copy left
+  unused.
+- **Struct values** are Go structs of keyed fields, passed and returned between plain functions. They meet crt memory member by
+  member at the C layout (`TAG_load`, `TAG_store`, bit-fields through `ci.BitLoad` and `ci.BitStore`).
+- **Unions** of 1, 2, 4 or 8 bytes whose members are all scalars at offset 0 are one `uintN` word: a member read takes its low
+  bits, a write merges `(w &^ mask) | bits`. Every other union stays in the C frame (§14.3).
+- **VLAs** are `make([]T, n)`. In the outermost block of a function with no label before them, they lower the C stack as ci's
+  VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
+  unsigned name.
+- **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
+  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine.
+- **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
+- **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
+  comma, and a void cast's expression. Its yield counts as no use.
+  - The fault it fixes: cstruct holds `(void)E` as `num.conv` with no operand and E in a region, and the raiser had dropped E's
+    effects (`(void)(vn += x)` printed as nothing).
+  - A void comma statement (§11.7 Q9 (b), taken, the user's ruling pending) is now plain.
+- **The run-corpus gaps** of the stratified list (2ca2bcaab), among them:
+  - a pointer's `++` and `--` step by the pointee's size;
+  - every operand of `scf.and` and `scf.or` is raised (only the first had been);
+  - a do-while's condition statements run once, after the body;
+  - `$` in a C name is U+A7A9.
+
+**The judges and the controls as built.** The corpus judge is ci's own rule, `arbace.c.run/result` against ci's reference; the
+sample's comparison with cirun leaves out the frame a fault line names. goi's errors are judged before the build. Each control
+must be refused by its judge, and the unchanged package and the unfaulted fixtures pass every judge:
+
+| control | planted | refused by |
+|---|---|---|
+| gofmt | a function of another layout appended | gofmt-changed above 0 |
+| type | `twice`'s integer constant a string in the forms | goi's checker |
+| const | `twice`'s constant 2 made 3 in the forms | the run against ci's |
+| unreach | a panic before `twice`'s first statement | vet's unreachable code in a plain function |
+| vet | self-assignments appended past cf2g's count | the package's findings above cf2g's (Q9 (c)) |
+| plain-finding | a self-assignment in `twice` and `args = args` in the first own machine function | a finding in a plain function (Q12 (b)) |
+| admit | cstruct-cases.c's `walk` admitted at P2 by force | the census: P1, address-taken |
+| and-or-last, do-while-twice, call-args, static-crt (CGO_FAULT) | the raiser's fault, alone, into cgo-ops-control.c | the run against ci's |
+| ptr-step (CGO_FAULT) | into cgo-ops-update.c | the run against ci's |
+| conv-narrow (CGO_FAULT) | into cgo-ops-arith.c | the run against ci's |
+
+The verb fails when a fault passes or its row is missing, which a temporary no-op fault proved (805fddab6, f3a5255ab).
+
+**The corpus driver** (slices 3 and 4, from cdc5d0160).
+- **Shards.** C's run corpora, as `c_list` lists them, run in shards of `CGO_SHARD` programs (default 20). Each shard is raised
+  by one process with `--jobs` threads, then measured, built and run `--jobs` at once, and its files deleted.
+- **Rows.** A program's row is written whole into `done/`; `rows.tsv` holds them in the list's order.
+- **--resume** runs only the programs with no row; a program stopped from outside has none.
+- **Crash isolation.**
+  - A raiser's own crash (Go's fatal error or panic, exit 2; an uncaught exception, exit 1) splits its shard: each program is
+    raised alone, and the one whose lone raise crashes gets a `cgo-raise` row with deterministic evidence.
+  - A kill from outside (128+N, "signal: killed", out of memory) gives no verdict: exit 3, the shard left for `--resume`.
+  - `CGO_CRASH=ID` plants a real Go stack overflow. `cgo-resume-test.bash` A-E (an uninterrupted run, a group kill, a shard
+    kill, a planted crash, a crash then a lone kill) each resume equal.
+
+**The numbers** (MEASURED, the VM, arm64, stage 0, e9e47827a).
+- `bin/core-kernel cgo-sample --controls`: exit 0, 618 s, peak 3.2 GB.
+- 31 programs: 282 of 287 functions plain (98.3 %), P3/P2/P1/M 44/203/35/5 against the census's 45/205/35/2.
+- 30 runs equal to ci's; the 31st, cstruct-cases.c, has no `main`.
+- gofmt 0, goi 0, unreachable code 0. vet finds 202 against cf2g's 231: no package above cf2g's, none in own functions (cf2g
+  29), `cgo-vet-machine` 0. 13 controls, all refused.
+- **The 5 machine functions:**
+  - `sum` (c-sample.c) and `shift` (cgo-frames.c): varargs definitions, the ladder's M (Q1);
+  - mandelbrot-3's `worker`: a GNU vector value (LD7);
+  - cstruct-cases.c's `e_call` (a static with no index) and `run` (a string literal with no static): a unit with no `main` has
+    no node program to place them.
+  The census's 2 are the varargs pair; the raiser's other 3 are its own limits, not the ladder's.
+- **The stratified list** (a9b20d4d4, before the gap fixes): 123 tests, 119 pass, 4 `cgo-goi`, each fixed since (2ca2bcaab; pr58277-1's bound untyped constant acfcd0aaf).
+- **The whole corpora are run nowhere yet.** They are the main host's run, heavy:
+  `bin/core-kernel cgo --jobs 4 --record`, resumable with `--resume`, over C's 15 run corpora.
+  - Expected: about 2,280 programs (§12.7's list), each judged against ci's record.
+  - Measured on the VM at `--jobs 2`: the stratified list's 123 tests in 952 s (a9b20d4d4), the sample's 31 programs in
+    478 s; the whole corpora's time is the main host's run to measure. The step declares 6 GiB.
+  - It writes `test/core/kernel/cgo-results-ARCH.edn`, and from then on `core-kernel-cgo` holds it.
+
+**What remains.**
+- Decimal constants that are not integer conversions stay machine: build's `dec-hex` is still private. Making it public under
+  Q13's rule is a commit of `arbace/c/build.ae` alone.
+- A vector rung (LD7): lanes as a Go array, lane-wise operators, masks as integer lanes.
+- Q9 (c)'s later part: musl's linked functions raised too, after which the package's vet count is below cf2g's (§14.7's first
+  bar).
+- The five machine causes: varargs definitions (a Go `...ci.Arg` rung), GNU vectors, and the no-`main` unit's statics and
+  strings.
+- The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
+- The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
+  core-k2-1216).
+- §11.7's Q9 is taken, its ruling pending. CR4b-Q1-Q13 are ruled.
