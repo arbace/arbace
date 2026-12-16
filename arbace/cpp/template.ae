@@ -4163,6 +4163,17 @@
       (when (identical? node (:pattern t)) (abi/update-cls! cid assoc :from-primary true) (attach-ool! tid cid)))
     {:k :class :id cid})))
 
+(def ^:dynamic *remake-stack*
+  "cpp-dg-1216: the class templates whose provisional instances class-completed! is making again in place, nested, outermost
+  first (a vector of ids). A remade instance is an instantiation of its template ([temp.inst]/17), and its members may make
+  another provisional instance that a later class completion remakes inside it, without end: template/pr16564.C's `A<A> a;`,
+  each A<A<...>> made provisionally while its enclosing A is still being defined and remade when that one completes. These
+  levels count toward the instantiation depth limits as instantiate-class*'s own do (sema's *max-tmpl-depth*, and the checker's
+  sixteen nested levels of the same template); not counted, the recursion was bounded only by the host's stack: the
+  evaluator's StackOverflowError while arbace.cpp.* ran from source on stage 0, Go's fatal 1 GB stack overflow (or the 300 s
+  read cap first) since stage 0 runs them compiled."
+  [])
+
 (defn- class-completed!
   "CP365 (a): the class `id` complete; each provisional instance that waited for it and for no other incomplete class is
   made again in place (declare-instance! with its class id: the class's record, scope and members made afresh, the old
@@ -4197,7 +4208,7 @@
                                     :let [p (last (filter #(= :cls (first %)) (:path c)))]
                                     :when p]
                                 [[(second p) (:name c)] k]))]
-          (binding [sema/*class-ids* (atom nested)]
+          (binding [sema/*class-ids* (atom nested) *remake-stack* (conj *remake-stack* (:id t))]
             (declare-instance! t args node params bargs false cid))
           (when-let [[ptid pps pb] (:from-partial fp)]
             (abi/update-cls! cid assoc :from-partial [ptid pps pb])
@@ -4717,7 +4728,7 @@
         {:k :class :id cid})
       (binding [*inst-depth* (inc (long *inst-depth*))]
       ;; (cpp-small, G1: the limit sema's, -ftemplate-depth's for the checker, the class nested in the body being analyzed)
-      (when (> (- (+ (long *inst-depth*) (long sema/*tmpl-chain*)) (long sema/*tmpl-slack*)) (long sema/*max-tmpl-depth*))
+      (when (> (- (+ (long *inst-depth*) (count *remake-stack*) (long sema/*tmpl-chain*)) (long sema/*tmpl-slack*)) (long sema/*max-tmpl-depth*))
         (throw (ex-info (str "codegen: recursive template instantiation exceeded maximum depth of " sema/*max-tmpl-depth* " (" (:name (tmpl tid)) ")")
                         {:codegen/refused :depth})))
       (let [t (tmpl tid)]
@@ -4728,7 +4739,8 @@
         ;; 16 such levels nested, is GCC's fatal "template instantiation depth exceeds maximum" at the member (sema's
         ;; depth-fatal!), not the analysis' stack's end, whose refusal left the instance unfinished and a later "no default
         ;; constructor" in its place (template/pr16564.C))
-        (when (and (sema/checking?) (>= (count (filter #(= tid %) *inst-stack*)) 16))
+        ;; (cpp-dg-1216: the remade provisional instances nested, *remake-stack*, counted too)
+        (when (and (sema/checking?) (>= (+ (count (filter #(= tid %) *inst-stack*)) (count (filter #(= tid %) *remake-stack*))) 16))
           (let [[mcid k] sema/*cx-inst-member*]
             (when (and k (= "FieldDecl" (:kind k)) (= tid (:tmpl (abi/cls mcid)))
                        (empty? (:partials t)) (empty? (:specs t)) (empty? (:spec-decls t))
