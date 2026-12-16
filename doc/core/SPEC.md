@@ -1368,7 +1368,7 @@ P1's largest cause.
   cxgo's lessons; left: the dependence on clang's AST and a Go libc.
 - None of the three measures idiom; CR4b counts it per program (§14.6, §14.7) with gofmt and vet.
 
-### 14.9 Questions for the user (each recommendation taken and marked; the user's ruling open)
+### 14.9 Questions for the user (CR4b-Q1-Q8 ruled as recommended, the user, 2026-12-16)
 
 1. **CR4b-Q1, the tier boundary.** (a) Per function: a function is plain or machine whole, plain functions differing inside
    only by where each object lives (a Go value or the C frame); (b) finer: a machine island (cf2g's flattened statements) inside a
