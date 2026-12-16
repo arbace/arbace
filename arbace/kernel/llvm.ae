@@ -110,3 +110,55 @@
           [:fail (str "lower: the fragment differs at character "
                       (count (take-while true? (map = want (pr-str low))))) text]
           :else [:pass "" text])))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the verbs
+
+(defn fragments
+  "Each program of a list (lines ID BASE STD ARGS FILE, bin/core-kernel's) read and checked as ci's check reads it, its
+  fragment (arbace.c.build/unit-fragment) judged through its fragment unit (fragment-judge), on `threads` workers:
+  [[ID RESULT REASON OPERATIONS MS] ...] in the list's order; RESULT :pass, :fail, the read's status or :throw."
+  [^String root lines threads]
+  (let [read-tu (requiring-resolve 'arbace.kernel.cstruct/read-tu)
+        unit-fragment (requiring-resolve 'arbace.c.build/unit-fragment)
+        h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector lines)))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        ws (doall (for [_ (range threads)]
+                    (future
+                      (loop []
+                        (when-let [[i ^String l] (.poll q)]
+                          (let [[id base std argstr rdn] (str/split l #"\t" -1)
+                                opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                                t0 (System/currentTimeMillis)
+                                [v why n] (try
+                                            (let [t (read-tu h opts base rdn)]
+                                              (if (= :ok (:status t))
+                                                (let [[v why text] (fragment-judge (unit-fragment (:unit t)) id)]
+                                                  [v why (count (re-seq #"\(op " text))])
+                                                [(:status t) (str (:message t)) 0]))
+                                            (catch arbace.lang.ExceptionInfo e
+                                              (if (:ci/refused (ex-data e))
+                                                [:refused (str (name (:ci/refused (ex-data e))) ": " (.getMessage e)) 0]
+                                                [:throw (str "ExceptionInfo: " (.getMessage e)) 0]))
+                                            (catch Throwable e [:throw (str (.getName (class e)) ": " (.getMessage e)) 0]))]
+                            (.put out i [id v why n (- (System/currentTimeMillis) t0)]))
+                          (recur))))))]
+    (doseq [w ws] @w)
+    (mapv #(.get out %) (range (count lines)))))
+
+(defn -main [& args]
+  (case (first args)
+    ;; fragments ROOT WORK LIST THREADS: each program's fragment through its fragment unit, rows in WORK/fragments.tsv
+    "fragments" (let [[_ root work list threads] args
+                      lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                      t0 (System/currentTimeMillis)
+                      rows (fragments root lines (Long/parseLong threads))
+                      esc #(str/replace (str %) #"[\t\n]" " ")]
+                  (spit (str work "/fragments.tsv") (apply str (for [[id v why n ms] rows] (str id "\t" (name v) "\t" (esc why) "\t" n "\t" ms "\n"))))
+                  (doseq [[id v why] rows :when (not= :pass v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
+                  (println (str "core.kernel fragments: " (count rows) " units, "
+                                (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
+                                "; " (reduce + 0 (map #(nth % 3) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
+                  (System/exit (if (every? #(= :pass (second %)) rows) 0 1)))
+    (do (println "arbace.kernel.llvm: fragments ROOT WORK LIST THREADS") (System/exit 2))))
