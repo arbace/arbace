@@ -1,5 +1,5 @@
 # K2's driver (queue task 670; doc/core/SPEC.md §15): C printed as Rust from the structured dialect, sourced by bin/core-kernel
-# (its c_list, $root, $work) for `bin/core-kernel c2r-sample [--only LIST]`.
+# (its c_list, $root, $work) for `bin/core-kernel c2r-sample [--only LIST] [--controls]`, `c2r-controls` and `c2r [...]`.
 #
 # Each program read and checked as ci's check reads it, raised (arbace.kernel.cstruct), its functions placed on §15.2's rungs
 # from CR4b's census (arbace.kernel.cgo.census's public census, K2-Q11) and, when every function main reaches is printed (S or
@@ -10,9 +10,14 @@
 # SimplifyCfg-pre-optimizations, c2r's vocabulary of core from the pack rust-c2r-core, K2-Q2 (a)), every translated program
 # through arbace.rust.front.build-run's batch in one process, std-linked (`--std`: the extern block's functions musl's),
 # overflow checks on (RF_OVERFLOW_CHECKS=1), every fact the front's own; the lowered C built by ci in one session
-# (arbace.rust.front.ci-batch) and run by cirun (C2R_BUDGET_FACTOR, default 4, times ci's budget: the route has no inlining),
+# (arbace.rust.front.ci-batch) and run by cirun (C2R_BUDGET_FACTOR, default 8, times ci's budget: the route has no inlining),
 # against ci's run of the C program's own node program: status, standard output and the fault line (bin/lib/core/cgo's
-# cgo_run and cgo_same). A program whose text needs a gap of rust-front's still open (§15.5: G4 a float to integer cast; G1,
+# cgo_run and cgo_same: each program run as ci's check runs it, its corpus's way: no argument, an empty standard input). A run
+# equal to ci's in which the Rust faults (a status of 128 or more, or a fault line) is no pass but both-fault (the user,
+# 2026-12-16: binary-trees with no argument faults in atol on both sides), counted apart from the equal runs, never failing.
+# Before the front, the layout judge (test/core/c2r.ae's layout, §15.5 judge 3 while rust-front evaluates no const _, G8):
+# each repr(C) struct's and union's layout computed from the printed members, every layout line's numbers held to it. A
+# program whose text needs a gap of rust-front's still open (§15.5: G4 a float to integer cast; G1,
 # G2, G3 and G5 closed) runs too: equal is a pass (the gap not reached), a run faulting at the gap (G4: ci lacks rsi's
 # __builtin_ldexpl) is classed c2r-judge-gap with its fault line, any other difference the run's. C2R_WRAP=widen prints C's
 # + - * through a wider type's operators instead of wrapping_*: an interim mode only, never the default nor a recorded row.
@@ -21,10 +26,15 @@
 # (ids and paths, as cgo-sample takes them). --only LIST: a file of ids or checkout paths instead. A row a program:
 #   ID  S=N V=N of TOTAL (the functions main reaches printed safe, printed as unsafe fn: V and U)  unsafe=U (unsafe blocks in the
 #   functions)  raw=R (raw-pointer types in the functions and statics)  det=same|differs  rt=same|differs|error
-#   run=equal|differs|refused|gap|n/a  census=P3/P2/P1/M rust=S/V/U/D/refused  STATUS (ok, not-yet: a function on a rung not
-#   printed yet, refused CLASS: §15.2's refusals)  then the functions with their rungs, or the others with their causes
+#   run=equal|both-fault|differs|refused|gap|n/a  census=P3/P2/P1/M rust=S/V/U/D/refused  STATUS (ok, not-yet: a function on a
+#   rung not printed yet, refused CLASS: §15.2's refusals)  layout=ok|FAIL  then the functions with their rungs, or the others
+#   with their causes
 # then the counts. Writes $work/c2r/: c2r.tsv (the raiser's rows), rows.tsv, rs/pN.rs, pN/c.nodes, judge/ (the batch's work).
-# Exit 0 when every translated program prints the same text twice, round-trips and runs as ci runs the C or is classed.
+# Exit 0 when every translated program prints the same text twice, round-trips, holds its layout lines and runs as ci runs the
+# C, faults on both sides, or is classed. --controls: then c2r-controls.
+
+# CR4b's run and its comparison (cgo_run, cgo_same, cgo_env) and the corpus driver (bin/lib/core/corpus-driver, through cgo)
+. "$root/bin/lib/core/cgo" || return 1
 
 c2r_stubs() {
   local d=$1 t
@@ -55,73 +65,154 @@ c2r_route() {
   export RF_CORE_NATIVE=$core
 }
 
-# c2r_judge CW N...: the run judge over the translated programs pN (CW/rs/pN.rs); writes CW/judge/pN/{pN.nodes,ours.out,...} and
-# CW/judge/verdict.tsv: N VERDICT DETAIL
-c2r_judge() {
-  local cw=$1 bw=$1/judge stubs=$1/stubs fd=$1/judge/front specs=() n ids=() sp cr ci
-  shift
-  rm -rf "$bw"; mkdir -p "$bw"; : > "$bw/verdict.tsv"
-  c2r_stubs "$stubs"; sp=$stubs:$PATH
-  c2r_route "$bw/front" || return 1
-  for n in "$@"; do mkdir -p "$bw/$n"; : > "$bw/$n/$n.record.edn"; specs+=("$n:abort=$n.rs"); done
+# c2r_fault ST FAULT: whether a run faulted: a status of 128 or more (a signal's; ci's runners end a C program's raise() and
+# abort() by exit 128+N) or a fault line
+c2r_fault() { { [ "${1:-0}" -ge 128 ] 2>/dev/null; } || [ -n "${2:-}" ]; }
+
+# c2r_batch CW SP SPEC...: rust-front's batch (arbace.rust.front.build-run batch, std-linked, overflow checks on) over CW/rs's
+# programs into CW/judge; its output CW/judge/batch.raw, appended to batch.log less the compiler's warnings; its status returned
+c2r_batch() {
+  local cw=$1 sp=$2 rc; shift 2
   (cd "$root" && export RF_SRC_ROOT=$cw/rs RF_OVERFLOW_CHECKS=1; PATH=$sp arbace_tool -m arbace.rust.front.build-run batch \
-     "$root/test/rust/front/std-crates.edn" "$fd" "$bw" --std "${specs[@]}" 2>&1 |
-     grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$bw/batch.log")
+     "$root/test/rust/front/std-crates.edn" "$cw/judge/front" "$cw/judge" --std "$@") < /dev/null > "$cw/judge/batch.raw" 2>&1; rc=$?
+  grep -v -E '^Reflection warning|recur arg|^Auto-boxing' "$cw/judge/batch.raw" >> "$cw/judge/batch.log"
+  return $rc
+}
+
+# c2r_cibatch CW LIST: the lowered programs of LIST built by ci in one session (arbace.rust.front.ci-batch); its output
+# appended to CW/judge/ci-batch.log (CW/judge/ci-batch.raw the last), its status returned
+c2r_cibatch() {
+  local cw=$1 rc
+  (. "$root/bin/lib/repr-c/sysroot.bash"
+   c_sysroot && "$root/bin/ci" musl prepare && "$root/bin/ci" cirun-build --ensure &&
+     cd "$root" && PATH=$cw/stubs:$PATH arbace_tool -m arbace.rust.front.ci-batch "$ARBACE_C_HOST" "$2") < /dev/null > "$cw/judge/ci-batch.raw" 2>&1; rc=$?
+  grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' "$cw/judge/ci-batch.raw" >> "$cw/judge/ci-batch.log"
+  return $rc
+}
+
+# c2r_lone CW KIND N...: after a batch (KIND batch: the front's, LINE "run-built: N: "; cibatch: ci's, LINE "ci-batch: N ")
+# failed with status RC (the caller's rc), the programs with no line: stopped from outside (cd_outside) they go to
+# CW/judge/killed.txt; else each built alone, one that crashes alone a front-crash verdict (its crash line the evidence), a
+# lone batch stopped from outside leaving it and the rest killed
+c2r_lone() {
+  local cw=$1 kind=$2 bw=$1/judge n out= orc pre; shift 2
+  [ "$kind" = batch ] && pre=run-built: || pre=ci-batch:
+  cd_outside "$rc" < "$bw/$kind.raw" && out=1
+  [ -n "$out" ] || echo "   the $kind failed on its own (status $rc: $(cd_crash_line "$bw/$kind.raw" | cut -c1-160)): its programs with no line built one at a time" >&2
+  for n in "$@"; do
+    grep -q "^$pre $n[: ]" "$bw/$kind.log" && continue
+    if [ -n "$out" ]; then echo "$n" >> "$bw/killed.txt"; continue; fi
+    if [ "$kind" = batch ]; then c2r_batch "$cw" "$sp" "$n:abort=$n.rs"; else grep "^$n"$'\t' "$bw/ci.list" > "$bw/ci.one"; c2r_cibatch "$cw" "$bw/ci.one"; fi; orc=$?
+    if [ "$orc" != 0 ] && cd_outside "$orc" < "$bw/$kind.raw"; then out=1; echo "$n" >> "$bw/killed.txt"
+    elif ! grep -q "^$pre $n[: ]" "$bw/$kind.log"; then
+      printf '%s\tfront-crash\t%s crashed on this program alone (status %s): %s\t-\t-\t-\t-\t-\n' "$n" "$kind" "$orc" "$(cd_crash_line "$bw/$kind.raw" | cut -c1-300)" >> "$bw/verdict.tsv"
+    fi
+  done
+}
+
+# c2r_run_one CW N: N's Rust program (CW/judge/N/N.nodes) and its C program (CW/N/c.nodes) run as bin/ci check runs a program
+# (cgo_run: no argument, an empty standard input, ID's budget, the Rust's C2R_BUDGET_FACTOR times it); writes
+# CW/judge/N/verdict, N VERDICT DETAIL ST SUM BYTES FAULT CI (equal, both-fault: equal with the Rust run faulting, gap,
+# differs; killed: a run stopped from outside). A timeout of a test ci's record passes is run again once
+c2r_run_one() {
+  local cw=$1 n=$2 bw=$1/judge id gp cr ci v d f
+  id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv"); gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
+  # the Rust program's budget C2R_BUDGET_FACTOR (default 8) times ci's: rust-front's route stops at runtime MIR before the
+  # optimizations (no inlining: each wrapping_* and pointer method a call of core's body under cirun; fft and bisect 15-20x).
+  # 4 until slice 3: compcert/fft's Rust ran 31 s (round 3) and 40.5 s alone on the VM loaded (2026-12-16), ci's budget 10 s
+  printf '{"%s" %s}\n' "$id" "$(( $(ci_budget "$id") * ${C2R_BUDGET_FACTOR:-8} ))" > "$bw/$n/budget.edn"
+  cr=$(CI_BUDGETS=$bw/$n/budget.edn cgo_run "$id" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes")
+  if [ "${cr%%$'\t'*}" = timeout ] && grep -qF "[\"$id\" :pass " "$root/test/c/check-linux-amd64.edn"; then cr=$(CI_BUDGETS=$bw/$n/budget.edn cgo_run "$id" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes"); fi
+  ci=$(cgo_run "$id" "$root/.tmp/ci/cirun" "$cw/$n/c.nodes")
+  f=$(cut -f4 <<< "$cr")
+  if [ "${cr%%$'\t'*}" = killed ] || [ "${ci%%$'\t'*}" = killed ]; then v=killed d="a run stopped from outside"
+  elif cgo_same "$cr" "$ci"; then
+    # a run where both sides fault is not a pass (the user, 2026-12-16): no verdict, each side's evidence
+    if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')"
+    else v=equal d="status ${ci%%$'\t'*}$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")"; fi
+  # a gap the text needs (G4: rsi's saturating cast calls __builtin_ldexpl, which ci lacks) classed only by its own evidence, the
+  # run's fault naming it; any other difference is the run's
+  elif [ "$gp" != - ] && grep -q 'undefined function __builtin_ldexpl' <<< "$f"; then v=gap d="c2r-judge-gap $gp: the run faults at the gap (${f:0:140})"
+  else v=differs d="rust $(tr '\t' ' ' <<< "$cr" | cut -c1-120); ci $(tr '\t' ' ' <<< "$ci" | cut -c1-120)"; fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$v" "$d" "$cr" "$(cut -f1 <<< "$ci") $(cut -f4 <<< "$ci")" > "$bw/$n/verdict"
+}
+
+# c2r_judge CW N...: §15.5's judges 3 and 4 over the translated programs N (CW/rs/N.rs, CW/N/c.nodes, CW/c2r.tsv's rows): the
+# layout judge (test/core/c2r.ae's layout: CW/judge/layout.tsv, N ok COUNT or N FAIL WHY), rust-front's batch, ci's build of
+# the lowered programs, the runs (--jobs, the caller's jobs, else C2R_JOBS, default 2, at once). Writes CW/judge/verdict.tsv:
+# N VERDICT DETAIL ST SUM BYTES FAULT CI (equal, both-fault, gap, differs, refused, front-crash), and CW/judge/killed.txt: the
+# programs stopped from outside (no verdict). Returns 1 when the route cannot be set up
+c2r_judge() {
+  local cw=$1 bw=$1/judge specs=() n ids=() sp gp fl rc
+  shift
+  rm -rf "$bw"; mkdir -p "$bw"; : > "$bw/verdict.tsv"; : > "$bw/killed.txt"; : > "$bw/batch.log"; : > "$bw/ci-batch.log"
+  c2r_stubs "$cw/stubs"; sp=$cw/stubs:$PATH
+  c2r_route "$bw/front" || return 1
+  # the layout lines (G8: rust-front evaluates no const _): repr(C)'s rules over the printed members, as rustc's E0080
+  (cd "$root" && arbace_tool -p "$root/test" -m core.c2r layout "$root" $(for n in "$@"; do echo "$cw/rs/$n.rs"; done)) 2>&1 \
+    | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' | sed "s|^$cw/rs/\(p[0-9]*\)\.rs\t|\1\t|" > "$bw/layout.tsv"
+  for n in "$@"; do mkdir -p "$bw/$n"; : > "$bw/$n/$n.record.edn"; specs+=("$n:abort=$n.rs"); done
+  c2r_batch "$cw" "$sp" "${specs[@]}"; rc=$?
+  [ "$rc" = 0 ] || c2r_lone "$cw" batch "$@"
   printf '#include <stdlib.h>\n_Thread_local int cx$pending;\nvoid cx$uncaught(void) { abort(); }\nvoid cx$resume(void *o) { abort(); }\nvoid *cx$exception(void) { return 0; }\nint cx$catches(void *t) { return 0; }\n' > "$bw/driver.c"
   : > "$bw/ci.list"
   for n in "$@"; do
-    local gp; gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
+    grep -qx "$n" "$bw/killed.txt" && continue
+    grep -q "^$n"$'\t' "$bw/verdict.tsv" && continue
+    gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
     if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then
       # a program needing a gap of rust-front's (SPEC §15.5) is classed, never passed nor failed by the run
-      if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s: %s\n' "$n" "$gp" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-160)" >> "$bw/verdict.tsv"
-      else printf '%s\trefused\t%s\n' "$n" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-200 || echo 'no line')" >> "$bw/verdict.tsv"; fi
+      if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s: %s\t-\t-\t-\t-\t-\n' "$n" "$gp" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-160)" >> "$bw/verdict.tsv"
+      else printf '%s\trefused\t%s\t-\t-\t-\t-\t-\n' "$n" "$(grep -m1 "^run-built: $n: " "$bw/batch.log" | cut -c1-200 || echo 'no line')" >> "$bw/verdict.tsv"; fi
       continue
     fi
     # every fact the front's own (no record), no body of core taken from a pack
-    local fl; fl=$(grep -m1 "^build-run: $n: facts native" "$bw/batch.log")
+    fl=$(grep -m1 "^build-run: $n: facts native" "$bw/batch.log")
     if [ -z "$fl" ] || ! grep -q 'from the pack 0' <<< "$fl" ||
        grep -o -E '[0-9]+/[0-9]+' <<< "$fl" | awk -F/ '$1 != $2 {bad=1} END {exit !bad}'; then
-      printf '%s\trefused\tnot every fact the front'"'"'s own: %s\n' "$n" "$fl" >> "$bw/verdict.tsv"; continue
+      printf '%s\trefused\tnot every fact the front'"'"'s own: %s\t-\t-\t-\t-\t-\n' "$n" "$fl" >> "$bw/verdict.tsv"; continue
     fi
     printf '%s\t%s\t%s\t%s\n' "$n" "$bw/$n/$n.nodes" "$bw/$n/$n.ours.c" "$bw/driver.c" >> "$bw/ci.list"; ids+=("$n")
   done
   if [ ${#ids[@]} -gt 0 ]; then
-    (. "$root/bin/lib/repr-c/sysroot.bash"
-     c_sysroot && "$root/bin/ci" musl prepare && "$root/bin/ci" cirun-build --ensure &&
-       cd "$root" && PATH=$sp arbace_tool -m arbace.rust.front.ci-batch "$ARBACE_C_HOST" "$bw/ci.list") 2>&1 |
-       grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' > "$bw/ci-batch.log"
+    c2r_cibatch "$cw" "$bw/ci.list"; rc=$?
+    [ "$rc" = 0 ] || c2r_lone "$cw" ci-batch "${ids[@]}"
   fi
+  local run=()
   for n in "${ids[@]}"; do
+    grep -qx "$n" "$bw/killed.txt" && continue
+    grep -q "^$n"$'\t' "$bw/verdict.tsv" && continue
     gp=$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")
     if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then
-      if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s (front ready; ci: %s)\n' "$n" "$gp" "$(grep -m1 "^ci-batch: $n " "$bw/ci-batch.log" | cut -c1-120)" >> "$bw/verdict.tsv"
-      else printf '%s\trefused\tci: %s\n' "$n" "$(grep -m1 "^ci-batch: $n " "$bw/ci-batch.log" | cut -c1-200)" >> "$bw/verdict.tsv"; fi
+      if [ "$gp" != - ]; then printf '%s\tgap\tc2r-judge-gap %s (front ready; ci: %s)\t-\t-\t-\t-\t-\n' "$n" "$gp" "$(grep -m1 "^ci-batch: $n " "$bw/ci-batch.log" | cut -c1-120)" >> "$bw/verdict.tsv"
+      else printf '%s\trefused\tci: %s\t-\t-\t-\t-\t-\n' "$n" "$(grep -m1 "^ci-batch: $n " "$bw/ci-batch.log" | cut -c1-200)" >> "$bw/verdict.tsv"; fi
       continue
     fi
-    local id; id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv")
-    # the Rust program's budget C2R_BUDGET_FACTOR (default 4) times ci's: rust-front's route stops at runtime MIR before the
-    # optimizations (no inlining: each wrapping_* and pointer method a call of core's body under cirun; fft and bisect 15-20x)
-    printf '{"%s" %s}\n' "$id" "$(( $(ci_budget "$id") * ${C2R_BUDGET_FACTOR:-4} ))" > "$bw/$n/budget.edn"
-    cr=$(PATH=$sp CI_BUDGETS=$bw/$n/budget.edn cgo_run "$id" "$root/.tmp/ci/cirun" "$bw/$n/$n.nodes"); ci=$(cgo_run "$id" "$root/.tmp/ci/cirun" "$cw/$n/c.nodes")
-    if cgo_same "$cr" "$ci"; then printf '%s\tequal\tstatus %s%s\n' "$n" "${ci%%$'\t'*}" "$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")" >> "$bw/verdict.tsv"
-    # a gap the text needs (G4: rsi's saturating cast calls __builtin_ldexpl, which ci lacks) classed only by its own evidence,
-    # the run's fault naming it; any other difference is the run's
-    elif [ "$gp" != - ] && grep -q 'undefined function __builtin_ldexpl' <<< "$cr"; then
-      printf '%s\tgap\tc2r-judge-gap %s: the run faults at the gap (%s)\n' "$n" "$gp" "$(cut -f4 <<< "$cr" | cut -c1-140)" >> "$bw/verdict.tsv"
-    else printf '%s\tdiffers\trust %s; ci %s\n' "$n" "$(tr '\t' ' ' <<< "$cr" | cut -c1-120)" "$(tr '\t' ' ' <<< "$ci" | cut -c1-120)" >> "$bw/verdict.tsv"; fi
+    run+=("$n")
   done
-  echo "   stub calls: $(wc -l < "$stubs/stubs.log")"
+  if [ ${#run[@]} -gt 0 ]; then
+    export -f c2r_run_one c2r_fault cgo_run cgo_same ci_budget; export root TMPDIR
+    printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
+    for n in "${run[@]}"; do
+      if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
+      else cat "$bw/$n/verdict" >> "$bw/verdict.tsv"; fi
+    done
+  fi
+  echo "   stub calls: $(wc -l < "$cw/stubs/stubs.log")"
 }
 
+# c2r_verdict CW N FIELD: field FIELD (cut's) of N's verdict line, else empty
+c2r_verdict() { awk -F'\t' -v n="$2" '$1 == n' "$1/judge/verdict.tsv" | head -1 | cut -f"$3"; }
+
 run_c2r_sample() {
-  local only= cw t0 l n rc=0 tr
+  local only= controls= cw t0 l n rc=0 tr jobs=${C2R_JOBS:-2}
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
-      *) echo "core-kernel c2r-sample: [--only LIST]" >&2; return 2 ;;
+      --controls) controls=1; shift ;;
+      *) echo "core-kernel c2r-sample: [--only LIST] [--controls]" >&2; return 2 ;;
     esac
   done
-  . "$root/bin/lib/core/cgo"   # cgo_run, cgo_same, cgo_env: the run and its comparison, CR4b's
   t0=$(date +%s)
   cw=$work/c2r; rm -rf "${cw:?}"; mkdir -p "$cw"
   if [ -n "$only" ]; then grep -v '^#' "$only" | grep . > "$cw/all.txt"
@@ -146,22 +237,176 @@ run_c2r_sample() {
   [ -f "$cw/c2r.tsv" ] || { echo "core-kernel c2r-sample: the raiser wrote no rows" >&2; return 1; }
   tr=$(awk -F'\t' '$3 == "ok" {print $2}' "$cw/c2r.tsv")
   # shellcheck disable=SC2086
-  if [ -n "$tr" ]; then c2r_judge "$cw" $tr || return 1; else mkdir -p "$cw/judge"; : > "$cw/judge/verdict.tsv"; fi
+  if [ -n "$tr" ]; then c2r_judge "$cw" $tr || return 1; else mkdir -p "$cw/judge"; : > "$cw/judge/verdict.tsv"; : > "$cw/judge/layout.tsv"; fi
   : > "$cw/rows.tsv"
   while IFS=$'\t' read -r id n st sn vn total uns raw det rt census rungs gp detail ms; do
-    local v vd
-    v=$(awk -F'\t' -v n="$n" '$1 == n {print $2}' "$cw/judge/verdict.tsv"); vd=$(awk -F'\t' -v n="$n" '$1 == n {print $3}' "$cw/judge/verdict.tsv")
-    printf '%s\tS=%s V=%s of %s\tunsafe=%s\traw=%s\tdet=%s\trt=%s\trun=%s\tcensus=%s rust=%s\t%s\t%s\t%s\t%ss\n' "$id" "$sn" "$vn" "$total" "$uns" "$raw" "$det" \
-      "$(cut -d' ' -f1 <<< "$rt")" "${v:-n/a}" "$census" "$rungs" "$st" "${vd:+$vd; }$detail" "$rt" "$((ms / 1000))" >> "$cw/rows.tsv"
+    local v vd lay
+    v=$(c2r_verdict "$cw" "$n" 2); vd=$(c2r_verdict "$cw" "$n" 3)
+    grep -qx "$n" "$cw/judge/killed.txt" 2>/dev/null && v=killed vd="stopped from outside"
+    lay=$(awk -F'\t' -v n="$n" '$1 == n {print $2 ($2 == "ok" ? "" : ": " $3)}' "$cw/judge/layout.tsv")
+    printf '%s\tS=%s V=%s of %s\tunsafe=%s\traw=%s\tdet=%s\trt=%s\trun=%s\tcensus=%s rust=%s\t%s\t%s\t%s\t%ss\tlayout=%s\n' "$id" "$sn" "$vn" "$total" "$uns" "$raw" "$det" \
+      "$(cut -d' ' -f1 <<< "$rt")" "${v:-n/a}" "$census" "$rungs" "$st" "${vd:+$vd; }$detail" "$rt" "$((ms / 1000))" "${lay:--}" >> "$cw/rows.tsv"
   done < "$cw/c2r.tsv"
-  awk -F'\t' '{ printf "   %-44s %-16s %-9s %-7s %-9s %-9s %-8s %s\n", $1, $2, $3, $4, $5, $6, $7, $8; printf "      %s: %s\n", $9, substr($10, 1, 500) }' "$cw/rows.tsv"
+  awk -F'\t' '{ printf "   %-44s %-16s %-9s %-7s %-9s %-9s %-14s %-12s %s\n", $1, $2, $3, $4, $5, $6, $7, substr($13, 1, 12), $8; printf "      %s: %s\n", $9, substr($10, 1, 500); if ($13 ~ /^layout=FAIL/) printf "      %s\n", $13 }' "$cw/rows.tsv"
   awk -F'\t' -v secs=$(( $(date +%s) - t0 )) '
     { n++; split($2, a, /[= ]/); if (a[6] != "-") { s += a[2]; v += a[4]; t += a[6] }
       if ($9 == "ok") { ok++; u = $3; sub(/unsafe=/, "", u); us += u; r = $4; sub(/raw=/, "", r); rs += r }
       else if ($9 ~ /^refused/) ref++; else if ($9 == "not-yet") ny++; else other++
       if ($5 == "det=differs") dd++; if ($9 == "ok" && $6 != "rt=same") rtb++
-      if ($7 == "run=equal") eq++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused)/) ne++ }
-    END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed; unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, round trip failing %d; run equal to ci %d, c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, us, rs, dd, rtb, eq, gap, ne, secs }' "$cw/rows.tsv"
-  awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused)/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
+      if ($13 ~ /^layout=FAIL/) lf++
+      if ($7 == "run=equal") eq++; else if ($7 == "run=both-fault") bf++; else if ($7 == "run=gap") gap++; else if ($7 ~ /^run=(differs|refused|front-crash|killed)/) ne++ }
+    END { printf "core.kernel c2r-sample: %d programs; translated %d, not yet %d (a function on a rung not printed yet), refused %d (classed), not raised %d; of %d functions reached, S %d and V %d printed; unsafe blocks %d, raw-pointer types %d in the translated; printed twice differing %d, round trip failing %d, layout lines failing %d; run equal to ci %d, both faulting %d (no verdict: c2r-both-fault), c2r-judge-gap %d, differing or refused %d; %d s\n", n, ok, ny, ref, other, t, s, v, us, rs, dd, rtb, lf, eq, bf, gap, ne, secs }' "$cw/rows.tsv"
+  awk -F'\t' '$9 == "ok" && ($5 != "det=same" || $6 != "rt=same" || $7 ~ /^run=(differs|refused|front-crash|killed)/ || $13 ~ /^layout=FAIL/) { bad = 1 } $9 == "error" { bad = 1 } END { exit bad }' "$cw/rows.tsv" || rc=1
+  if [ -n "$controls" ]; then run_c2r_controls || rc=1; fi
   return $rc
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# c2r [--corpus C,...] [--only LIST] [--sample N] [--jobs N] [--resume] [--record]: C's run corpora (bin/lib/core/corpus-driver,
+# its header: the list, shards of C2R_SHARD programs (default 20), the rows in C2R_CORPUS_WORK (default WORK/c2r-corpus)/done/,
+# --resume, the raiser's crash split): each shard raised by one arbace.kernel.c2r process (--jobs threads), then judged as
+# c2r-sample judges (c2r_judge: the layout lines, rust-front's batch, ci's build, the runs --jobs at once), then each test by
+# test/core/c2r.ae against the record's reference (c_run_ref). A crash of the front's batch or of ci's on its own splits it
+# as the raiser's (c2r_lone): a program that crashes it alone gets its verdict (c2r-front, the crash line its evidence); a
+# batch stopped from outside leaves its programs without rows (exit 3, --resume). --record writes
+# test/core/kernel/c2r-results-ARCH.edn (not with --only or --sample). Exit 0 when the judge passes, 1 when it fails, 3 when
+# stopped.
+# Rows (rows.tsv, test/core/c2r.ae's): ID STAGE S V TOTAL UNSAFE RAW DET RT CENSUS RUNGS GAPS VERDICT ST SUM BYTES FAULT CI
+# SECONDS DETAIL LAYOUT
+
+c2r_all=$cgo_all
+
+# c2r_raise DIR THREADS: DIR/list.tsv's programs raised and printed by one arbace.kernel.c2r process (cd_shards's RAISE)
+c2r_raise() {
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.c2r sample "$root" "$1" "$1/list.tsv" "$2") \
+    < /dev/null > "$1/raise.log" 2>&1
+}
+
+# c2r_error_row ID WHY: the row of a program whose raiser crashed alone (cd_shards's ERROR-ROW): class c2r-raise
+c2r_error_row() { printf '%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\tn/a\t-\t-\t-\t-\t-\t0\t%s\t-' "$1" "$2"; }
+
+# c2r_shard_rows SW: the shard's translated programs judged (c2r_judge), then every program's row put (cd_shards's ROWS); a
+# program stopped from outside gets no row (SW/killed.txt)
+c2r_shard_rows() {
+  local sw=$1 tr id n st sn vn total uns raw det rt census rungs gp detail ms vl lay
+  tr=$(awk -F'\t' '$3 == "ok" {print $2}' "$sw/c2r.tsv")
+  mkdir -p "$sw/judge"; : > "$sw/judge/verdict.tsv"; : > "$sw/judge/layout.tsv"; : > "$sw/judge/killed.txt"
+  # shellcheck disable=SC2086
+  if [ -n "$tr" ] && ! c2r_judge "$sw" $tr > "$sw/judge.out" 2>&1; then
+    echo "   the judge's route could not be set up: $(tail -1 "$sw/judge.out" | cut -c1-200); the shard left for --resume" >&2
+    cut -f1 "$sw/c2r.tsv" >> "$sw/killed.txt"; return 0
+  fi
+  grep -v '^   stub calls: 0$' "$sw/judge.out" >&2
+  while IFS=$'\t' read -r id n st sn vn total uns raw det rt census rungs gp detail ms; do
+    if grep -qx "$n" "$sw/judge/killed.txt"; then echo "   killed from outside: $id: no verdict, left for --resume" >&2; echo "$id" >> "$sw/killed.txt"; continue; fi
+    vl=$(awk -F'\t' -v n="$n" '$1 == n' "$sw/judge/verdict.tsv" | head -1)
+    lay=$(awk -F'\t' -v n="$n" '$1 == n {print $2 " " $3}' "$sw/judge/layout.tsv")
+    [ "$st" = ok ] && [ -z "$vl" ] && vl="$n"$'\tn/a\tno verdict\t-\t-\t-\t-\t-'
+    [ -n "$vl" ] || vl="$n"$'\tn/a\t\t-\t-\t-\t-\t-'
+    cd_put "$id" "$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$id" "$st" "$sn" "$vn" "$total" "$uns" "$raw" "$det" "$rt" \
+      "$census" "$rungs" "$gp" "$(cut -f2 <<< "$vl")" "$(cut -f4 <<< "$vl")" "$(cut -f5 <<< "$vl")" "$(cut -f6 <<< "$vl")" "$(cut -f7 <<< "$vl" | sed 's/^-$//')" \
+      "$(cut -f8 <<< "$vl")" "$((ms / 1000))" "$(v=$(cut -f3 <<< "$vl"); printf '%s' "${v:+$v; }$detail" | cut -c1-400 | tr -d '\n')" "${lay:--}")"
+  done < "$sw/c2r.tsv"
+}
+
+run_c2r() {
+  local corpora only sample jobs resume record subset cw t0 arch runref stop= sw
+  cd_parse c2r "$c2r_all" "$@" || return 2
+  t0=$(date +%s)
+  case $(uname -m) in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+  cw=${C2R_CORPUS_WORK:-$work/c2r-corpus}
+  cd_prepare c2r "${C2R_SHARD:-20}" || return 1
+  cgo_env "$cw" || return 1
+  . "$root/bin/lib/ci/selfref.bash"
+  runref=$(c_run_ref) || return 1
+  export root TMPDIR cw
+  cd_shards c2r_raise c2r_error_row c2r_shard_rows "${C2R_SHARD:-20}" c2r.tsv
+  cd_rows c2r || return 3
+  IFS=, read -r -a ids <<< "$corpora"
+  (cd "$root" && arbace_tool -p "$root/test" -m core.c2r judge "$cw" "$runref" test/c/check-linux-amd64.edn test/core/c2r-divergences.edn \
+     test/c/divergences.edn "$arch" "test/core/kernel/c2r-results-$arch.edn" $record $subset "${ids[@]}") \
+    2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }; local rc=${PIPESTATUS[0]}
+  echo "core.kernel c2r: $(( $(date +%s) - t0 )) s in all"
+  return $rc
+}
+
+# ---------------------------------------------------------------------------------------------------------------------------
+# c2r-controls (slice 4, as cgo-controls' faults): the raiser's planted faults (arbace.kernel.c2r's C2R_FAULT=NAME, each a small
+# line at the operation it breaks), each raised into test/core/kernel/c2r-controls.c and refused by the judge it names; the
+# fixture raised unfaulted first, every judge passing it (twice the same, the round trip, the layout lines, the front, its run
+# ci's and no double fault). The raisers three at a time, then every translated program judged in one batch (c2r_judge). Exit
+# 1 when the base fails, or a fault is not translated, passes every judge, or is refused by another judge than its own.
+#   wrap-plain     a plain + - * in place of wrapping_*          the run: the overflow check's panic (abort) against ci's run
+#   ptr-scale      a pointer moved by bytes, not by its pointee  the run
+#   post-pre       p++ printed as ++p                            the run
+#   struct-ref     a struct copied by reference, not by value    the run
+#   static-write   a static mut's writes dropped                 the run
+#   call-order     a call's arguments bound left to right        the run (ci binds them right to left)
+#   loop-false     do { } while (0)'s constant false test dropped  the run
+#   layout-offset  a layout line's last offset one off           the layout judge (repr(C)'s offsets, rustc's E0080; G8)
+c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:run static-write:run call-order:run loop-false:run layout-offset:layout)
+c2r_fixture=test/core/kernel/c2r-controls.c
+
+# c2r_refuser CW N: the first judge of §15.5's order that refuses N (print, layout, front, run), none (its run ci's) or
+# both-fault, then its evidence
+c2r_refuser() {
+  local row v lay
+  row=$(awk -F'\t' -v n="$2" '$2 == n' "$1/c2r.tsv")
+  lay=$(awk -F'\t' -v n="$2" '$1 == n' "$1/judge/layout.tsv")
+  v=$(c2r_verdict "$1" "$2" 2)
+  if [ "$(cut -f9 <<< "$row")" != same ] || [ "$(cut -f10 <<< "$row" | cut -d' ' -f1)" != same ]; then echo "print det=$(cut -f9 <<< "$row") rt=$(cut -f10 <<< "$row")"
+  elif [ "$(cut -f2 <<< "$lay")" != ok ]; then echo "layout $(cut -f3 <<< "$lay")"
+  else case $v in
+         equal) echo "none $(c2r_verdict "$1" "$2" 3)" ;;
+         both-fault) echo "both-fault $(c2r_verdict "$1" "$2" 3)" ;;
+         differs) echo "run $(c2r_verdict "$1" "$2" 3)" ;;
+         *) echo "front ${v:-no verdict}: $(c2r_verdict "$1" "$2" 3 | cut -c1-200)" ;;
+       esac
+  fi
+}
+
+run_c2r_controls() {
+  local cc=$work/c2r-controls t0 x f k=0 pids=() bad=0 st row n r want jobs=${C2R_JOBS:-2} tr=()
+  t0=$(date +%s)
+  rm -rf "${cc:?}"; mkdir -p "$cc/all/rs"
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || return 1
+  cgo_env "$cc" || return 1
+  # the fixture raised unfaulted (base) and once a fault, three raisers at a time
+  for x in base "${c2r_faults[@]}"; do
+    f=${x%%:*}
+    ( d=$cc/raise-$f; mkdir -p "$d"; printf '%s\t%s\tgnu23\t\t%s\n' "$c2r_fixture" "$root" "$c2r_fixture" > "$d/list.tsv"
+      unset C2R_FAULT; [ "$f" = base ] || export C2R_FAULT=$f
+      c2r_raise "$d" 1 ) &
+    pids+=($!); if [ ${#pids[@]} -ge 3 ]; then wait "${pids[0]}"; pids=("${pids[@]:1}"); fi
+  done
+  wait
+  # one judge for all: each translated program pK of cc/all, its id control/NAME
+  : > "$cc/all/c2r.tsv"
+  for x in base "${c2r_faults[@]}"; do
+    f=${x%%:*}; row=$(head -1 "$cc/raise-$f/c2r.tsv" 2>/dev/null)
+    if [ "$(cut -f3 <<< "$row")" = ok ]; then
+      mv "$cc/raise-$f/p0" "$cc/all/p$k"; mv "$cc/raise-$f/rs/p0.rs" "$cc/all/rs/p$k.rs"
+      awk -F'\t' -v OFS='\t' -v n="p$k" -v i="control/$f" '{ $1 = i; $2 = n; print }' <<< "$row" >> "$cc/all/c2r.tsv"; tr+=("p$k"); k=$((k + 1))
+    else
+      echo "$f"$'\t'"not translated: $(cut -f3 <<< "$row") $(cut -f14 <<< "$row" | cut -c1-200)$(grep -v '^Reflection warning\|recur arg\|^Auto-boxing' "$cc/raise-$f/raise.log" 2>/dev/null | tail -1 | cut -c1-160)" >> "$cc/untranslated.tsv"
+    fi
+  done
+  [ ${#tr[@]} -gt 0 ] && { c2r_judge "$cc/all" "${tr[@]}" > "$cc/judge.out" 2>&1 || { cat "$cc/judge.out" >&2; return 1; }; }
+  for x in base "${c2r_faults[@]}"; do
+    f=${x%%:*} want=${x#*:}
+    n=$(awk -F'\t' -v i="control/$f" '$1 == i {print $2}' "$cc/all/c2r.tsv")
+    if [ -z "$n" ]; then echo "   FAIL control $( [ "$f" = base ] && echo base || echo "fault $f"): $(awk -F'\t' -v f="$f" '$1 == f {print $2}' "$cc/untranslated.tsv")"; bad=$((bad + 1)); continue; fi
+    r=$(c2r_refuser "$cc/all" "$n")
+    if [ "$f" = base ]; then
+      if [ "${r%% *}" = none ]; then echo "   ok   control base: ${c2r_fixture##*/} unfaulted passes every judge (twice the same, the round trip, the layout lines, the front, its run ci's: ${r#none })"
+      else echo "   FAIL control base: ${c2r_fixture##*/} unfaulted does not pass: $r"; bad=$((bad + 1)); fi
+    elif [ "${r%% *}" = "$want" ]; then echo "   ok   control fault $f: refused by the $want judge (${r#* })"
+    elif [ "${r%% *}" = none ] || [ "${r%% *}" = both-fault ]; then echo "   FAIL control fault $f: every judge passes it (${r})"; bad=$((bad + 1))
+    else echo "   FAIL control fault $f: refused by the ${r%% *} judge, not by the $want judge it names (${r#* })"; bad=$((bad + 1)); fi
+  done | tee "$cc/controls.txt"
+  bad=$(grep -c '^   FAIL' "$cc/controls.txt")
+  echo "core.kernel c2r-controls: ${#c2r_faults[@]} raiser faults and their base (${c2r_fixture##*/}); $bad not refused by their judge or failing; $(( $(date +%s) - t0 )) s"
+  [ "$bad" = 0 ]
 }

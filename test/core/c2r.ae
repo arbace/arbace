@@ -1,0 +1,296 @@
+(ns core.c2r
+  "K2's corpus judge and its layout judge (doc/core/SPEC.md §15.5, §15.8; queue task 670, slices 3 and 4), for bin/core-kernel
+  c2r, c2r-sample and c2r-controls (bin/lib/core/c2r, its header).
+
+  judge WORK REF CI-RECORD C2R-CLASSES CI-CLASSES ARCH C2R-RECORD [--record] [--subset] CORPUS...
+    WORK/rows.tsv (bin/lib/core/c2r's rows, one a program) judged a test at a time: the C program's verdict is ci's record's
+    (CI-RECORD, test/c/check-linux-amd64.edn: a test it does not pass keeps ci's class, CI-CLASSES', :ci-record; one it does
+    not list :ci-unrecorded); the Rust's by §15.5's order: the unit (the raiser's rung: not-yet, a refusal, an error), the
+    text printed twice the same and its round trip (c2r-print), the layout lines (c2r-layout, this namespace's layout judge,
+    rustc's E0080 at check time while rust-front evaluates no `const _`, G8), rust-front's front through MIR, codegen and ci's
+    build (c2r-front, or c2r-judge-gap when the text needs an open gap and the refusal or the run's fault names it), then the
+    run as ci's check judges a run (arbace.c.run/result against REF, c_run_ref's file: each case's own verdict where it has
+    one, gcc's run for the rest), the Rust executable's run in place of ci's. A run that passes while the Rust run faults
+    (a status of 128 or more, or a fault line: the reference faults too, the run of ci's node program beside it) is no pass:
+    c2r-both-fault, its evidence each side's status and fault line, counted apart (\"run equal\" never includes a double
+    fault). Every other non-pass takes the first class of C2R-CLASSES (test/core/c2r-divergences.edn) whose :match finds
+    \"RESULT REASON\". It fails (exit 1) on: a test ci's record passes whose class is of :kind :bug (c2r's own: c2r-raise,
+    c2r-read, c2r-print, c2r-layout, c2r-front, c2r-run, c2r-timeout, c2r-internal); a non-pass of no class; a row
+    C2R-RECORD (test/core/kernel/c2r-results-ARCH.edn) passes that does not pass now; one of its rows absent (not --subset);
+    a :run control of test/c/controls.edn whose subject ran that passes. --record writes C2R-RECORD (not with --subset).
+    Prints a line a corpus (its tests, passes, double faults apart, classes, and the idiom: the translated programs' S, V and
+    U functions, unsafe blocks, raw-pointer types), the total, the FAIL lines.
+
+  layout ROOT FILE...
+    Each Rust file's layout lines judged as rustc's const evaluation would (E0080): every `#[repr(C)]` struct and union's
+    size, alignment and members' offsets computed by repr(C)'s rules from the printed members' types (x86-64's sizes and
+    alignments, a repr's align(N) and packed), against each `const _: () = assert!(size_of::<S>() == N && align_of::<S>() == A
+    && offset_of!(S, f) == O ...)`'s numbers; and every struct and union has its line. Prints FILE<TAB>ok<TAB>N (the numbers
+    checked) or FILE<TAB>FAIL<TAB>WHY, a line a file."
+  (:require [arbace.string :as str]
+            [arbace.c.run :as run]
+            [arbace.repr.rust.native :as rnat]
+            [arbace.repr.rust.convert :as rcv]
+            [arbace.repr.rust.write :as rwr]))
+
+(defn- tsv [^String f]
+  (let [x (java.io.File. f)]
+    (if (.exists x) (mapv #(str/split % #"\t" -1) (remove str/blank? (str/split-lines (slurp x)))) [])))
+
+(defn- read-all-forms [^String f]
+  (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (slurp f))) eof (Object.)]
+    (loop [out []] (let [x (read r false eof)] (if (identical? x eof) out (recur (conj out x)))))))
+
+(defn- longv [s] (when (and s (re-matches #"-?[0-9]+" s)) (Long/parseLong s)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the layout judge
+
+(def ^:private prims
+  '{i8 [1 1] u8 [1 1] bool [1 1] i16 [2 2] u16 [2 2] i32 [4 4] u32 [4 4] f32 [4 4] char [4 4] i64 [8 8] u64 [8 8] f64 [8 8]
+    isize [8 8] usize [8 8] i128 [16 16] u128 [16 16]})
+
+(defn- up [n a] (* (long a) (quot (+ (long n) (dec (long a))) (long a))))
+
+
+(defn- members [body] (let [b (vec (rest body))] (mapv vec (partition 2 b))))
+
+(declare type-layout)
+
+(defn- rec-layout
+  "A struct's or union's layout by repr(C)'s rules: {:size :align :off {FIELD OFFSET}}."
+  [defs memo nm]
+  (or (get @memo nm)
+      (let [{:keys [kind ms align packed]} (get defs nm)
+            _ (when-not kind (throw (ex-info (str "no struct " nm) {})))
+            ls (mapv (fn [[f t]] [f (type-layout defs memo t)]) ms)
+            fa (fn [[_ [_ a]]] (if packed 1 a))
+            al (max (long (or align 1)) (long (reduce max 1 (map fa ls))))
+            [off end] (if (= kind :union)
+                        [(into {} (map (fn [[f]] [f 0]) ls)) (reduce max 0 (map (fn [[_ [s]]] s) ls))]
+                        (reduce (fn [[o at] [f [s] :as l]] (let [at (up at (fa l))] [(assoc o f at) (+ at (long s))])) [{} 0] ls))
+            r {:size (up end al) :align al :off off}]
+        (swap! memo assoc nm r)
+        r)))
+
+(defn- type-layout
+  "[SIZE ALIGN] of a Rust type's form: a primitive, [T N], a raw pointer, a reference, an Option of a function pointer, a
+  struct or union of the file."
+  [defs memo t]
+  (cond
+    (vector? t) (let [[s a] (type-layout defs memo (first t))] [(* (long s) (long (second t))) a])
+    (symbol? t) (or (get prims t) (let [{:keys [size align]} (rec-layout defs memo t)] [size align]))
+    (and (seq? t) (contains? '#{*mut *const & Option} (first t))) [8 8]
+    (and (seq? t) (= 'fn (first t))) [8 8]
+    :else (throw (ex-info (str "a member's type of no layout: " (pr-str t)) {}))))
+
+(defn- rs-forms [^String root ^String f]
+  (let [pin (#'rnat/read-pin (str root "/tools/rsdump/RUSTC_VERSION"))
+        dump (rnat/dump-forms f 2024 false pin nil)]
+    ;; the converter's forms through their text, as bin/repr-rust read writes them (a literal its value)
+    (rwr/read-all (rwr/forms-text (:forms (rcv/convert-file dump {:crate "main" :rel f :src-lines (vec (str/split (slurp f) #"\n" -1))}))))))
+
+(defn- clauses [e] (if (and (seq? e) (= '&& (first e))) (mapcat clauses (rest e)) [e]))
+
+(defn layout-check
+  "The layout lines of a file's forms against repr(C)'s rules: [N-CHECKED nil] or [N WHY]."
+  [forms]
+  (let [defs (loop [fs forms attrs [] out {}]
+               (if-let [f (first fs)]
+                 (cond
+                   (and (seq? f) (= 'rs/attr (first f))) (recur (rest fs) (conj attrs f) out)
+                   (and (seq? f) (#{'rs/struct 'rs/union} (first f)))
+                   (let [repr (some #(when (= 'repr (second %)) (drop 2 %)) attrs)
+                         align (some #(when (and (seq? %) (= 'align (first %))) (second %)) repr)
+                         packed (some #(or (= 'packed %) (and (seq? %) (= 'packed (first %)))) repr)]
+                     (recur (rest fs) [] (assoc out (second f) {:kind (if (= 'rs/union (first f)) :union :struct)
+                                                                :repr (boolean (some #{'C} repr)) :align align :packed packed
+                                                                :ms (members (last f))})))
+                   :else (recur (rest fs) [] out))
+                 out))
+        asserts (for [f forms :when (and (seq? f) (= 'rs/const (first f)) (= '_ (second f)))
+                      :let [a (last f)] :when (and (seq? a) (= 'assert! (first a)))]
+                  (clauses (second a)))
+        memo (atom {})
+        named (atom #{})
+        checks (for [cl asserts c cl]
+                 (let [[op l n] c]
+                   (if-not (and (= '== op) (seq? l) (integer? n))
+                     [:fail (str "a clause of no layout: " (pr-str c))]
+                     (let [[h & xs] l]
+                       (cond
+                         (and (seq? h) (= :turbofish (first h)))
+                         (let [[_ g s] h k (case (str g) "core.mem/size_of" :size "core.mem/align_of" :align nil)]
+                           (swap! named conj s)
+                           (if-not k [:fail (str "a clause of no layout: " (pr-str c))]
+                             (let [v (get (rec-layout defs memo s) k)]
+                               (if (= v n) [:ok] [:fail (str (name k) "_of::<" s ">() asserted " n ", repr(C) gives " v)]))))
+                         (= 'core.mem/offset_of! h)
+                         (let [[s fld] xs v (get-in (rec-layout defs memo s) [:off (keyword (str fld))])
+                               v (or v (get-in (rec-layout defs memo s) [:off fld]))]
+                           (swap! named conj s)
+                           (if (= v n) [:ok] [:fail (str "offset_of!(" s ", " fld ") asserted " n ", repr(C) gives " v)]))
+                         :else [:fail (str "a clause of no layout: " (pr-str c))])))))]
+    (try
+      (let [cs (doall checks)
+            bad (first (keep #(when (= :fail (first %)) (second %)) cs))
+            lineless (first (remove @named (map key (filter (comp :repr val) defs))))]
+        [(count cs) (or bad (when lineless (str "the struct " lineless " has no layout line")))])
+      (catch arbace.lang.ExceptionInfo e [0 (.getMessage e)]))))
+
+(defn- layout [[root & files]]
+  (doseq [f files]
+    (let [[n why] (try (layout-check (rs-forms root f)) (catch Throwable e [0 (str "unread: " (.getMessage e))]))]
+      (println (str f "\t" (if why (str "FAIL\t" (str/replace (str why) #"[\t\n]" " ")) (str "ok\t" n))))
+      (flush)))
+  (shutdown-agents)
+  (System/exit 0))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the corpus judge
+
+;; the row (bin/lib/core/c2r's c2r_corpus_row): ID STAGE S V TOTAL UNSAFE RAW DET RT CENSUS RUNGS GAPS VERDICT ST SUM BYTES
+;; FAULT CI SECONDS DETAIL LAYOUT (STAGE the raiser's: ok, not-yet, refused CLASS, error, a read's failure; VERDICT the
+;; driver's: equal, both-fault, differs, gap, refused, front-crash, n/a; CI ci's run of the C program's node program: STATUS
+;; FAULT; LAYOUT ok N, FAIL WHY or -)
+(def ^:private cols [:id :stage :s :v :total :unsafe :raw :det :rt :census :rungs :gaps :verdict :st :sum :bytes :fault :ci :secs :detail
+                     :layout])
+(defn- row-map [r] (zipmap cols (concat r (repeat ""))))
+
+(defn fault?
+  "A run's fault: a status of 128 or more (a signal's, as ci's runners report raise and abort) or a fault line."
+  [st fault]
+  (boolean (or (some-> (longv st) (>= 128)) (not (str/blank? fault)))))
+
+(defn- outcome
+  "[ID RESULT REASON] of a row, §15.5's judges in order, the run as arbace.c.run/result decides it."
+  [ref {:keys [id stage det rt verdict st sum bytes fault ci detail layout gaps]}]
+  (cond
+    (= "ok" stage)
+    (cond
+      (not= "same" det) [id :c2r-print (str "printed twice, not the same text: " detail)]
+      (not= "same" rt) [id :c2r-print (str "repr/rust's round trip: " rt)]
+      (str/starts-with? (str layout) "FAIL") [id :c2r-layout (subs layout 5)]
+      (= "gap" verdict) [id :c2r-judge-gap (str gaps ": " detail)]
+      (= "front-crash" verdict) [id :c2r-front (str "rust-front crashed: " detail)]
+      (= "refused" verdict) [id :c2r-front detail]
+      (#{"equal" "both-fault" "differs"} verdict)
+      (let [[_ r reason] (run/result id ref [id "ok" "" "" ""] [id st sum bytes fault])]
+        (cond
+          (and (= :pass r) (fault? st fault)) [id :c2r-both-fault (str "rust status " st (when-not (str/blank? fault) (str " " fault))
+                                                                       "; ci " ci "; the reference's status " (:status ref))]
+          (= :pass r) [id :pass ""]
+          :else [id r reason]))
+      :else [id :c2r-front (str "no verdict (" verdict "): " detail)])
+    (= "not-yet" stage) [id :c2r-not-yet detail]
+    (str/starts-with? stage "refused ") [id (keyword (subs stage 8)) detail]
+    (= "error" stage) [id :c2r-raise detail]
+    :else [id (keyword stage) detail]))
+
+(defn- klass [classes [_ r reason]]
+  (let [s (str (name r) " " reason)]
+    (some (fn [c] (when (some #(re-find % s) (:match c)) c)) classes)))
+
+(defn- rungs5 [s] (if-let [m (and s (re-matches #"([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)/([0-9]+)" s))] (mapv #(Long/parseLong %) (rest m)) [0 0 0 0 0]))
+
+(defn- sums [rows]
+  (let [tr (filter #(= "ok" (:stage (:m %))) rows)
+        s (fn [k] (reduce + 0 (keep #(longv (k (:m %))) tr)))]
+    {:n (count rows) :pass (count (filter #(= :pass (:result %)) rows))
+     :both-fault (count (filter #(= :c2r-both-fault (some-> (:class %) :id)) rows))
+     :classes (frequencies (keep #(some-> (:class %) :id) rows))
+     :translated (count tr)
+     :rungs (reduce #(mapv + %1 %2) [0 0 0 0 0] (map #(rungs5 (:rungs (:m %))) tr))
+     :unsafe (s :unsafe) :raw (s :raw)}))
+
+(defn- line [label {:keys [n pass both-fault classes translated rungs unsafe raw]}]
+  (format "%-24s %5d tests, %5d pass, %d both faulting; %s; translated %d: functions S/V/U %s, unsafe blocks %d, raw-pointer types %d"
+          label n pass both-fault
+          (if (empty? classes) "no class" (str/join ", " (map (fn [[k v]] (str (name k) " " v)) (sort-by (comp - val) classes))))
+          translated (str/join "/" (take 3 rungs)) unsafe raw))
+
+(defn- counts-of [{:keys [s v total unsafe raw rungs]}]
+  (into {} (remove (comp nil? val)
+                   {:s (longv s) :v (longv v) :total (longv total) :unsafe (longv unsafe) :raw (longv raw)
+                    :rungs (when (re-matches #"[0-9/]+" (str rungs)) (rungs5 rungs))})))
+
+(defn- judge [[work reff cirecf c2rclf ciclf arch recf & more]]
+  (let [record (some #{"--record"} more)
+        subset (some #{"--subset"} more)
+        corpora (remove #{"--record" "--subset" ""} more)
+        _ (when (and record subset)
+            (binding [*out* *err*] (println "c2r judge: --record records whole corpora, not a subset (--only, --sample)")) (System/exit 2))
+        refs (into {} (map (juxt :id identity) (read-all-forms reff)))
+        cirec (into {} (map (juxt first identity) (read-string (slurp cirecf))))
+        cl (read-string (slurp c2rclf))
+        cicl (read-string (slurp ciclf))
+        ci-class (fn [[id r reason]] (some (fn [c] (when (some #(re-find % (str (name r) " " reason)) (:match c)) (:id c))) cicl))
+        inherited (some #(when (= :ci-record (:id %)) %) cl)
+        unrecorded (some #(when (= :ci-unrecorded (:id %)) %) cl)
+        rows (vec (for [r (tsv (str work "/rows.tsv"))
+                        :let [m (row-map r) [id res reason] (outcome (get refs (:id m)) m)
+                              cr (get cirec id)
+                              c (cond (= :pass res) nil
+                                      (nil? cr) unrecorded
+                                      (not= :pass (second cr)) inherited
+                                      :else (klass cl [id res reason]))]]
+                    {:id id :m m :result (if (= :pass res) :pass :fail) :raw res :reason reason :class c
+                     :ci (second cr) :ci-class (when (and cr (not= :pass (second cr))) (ci-class cr))}))
+        old (let [f (java.io.File. ^String recf)] (when (.exists f) (:tests (read-string (slurp f)))))
+        in? (fn [^String id] (some #(str/starts-with? id (str % "/")) corpora))
+        now (into {} (map (juxt :id identity) rows))
+        old-in (filter #(in? (first %)) old)
+        fails (concat
+               (for [{:keys [id result raw reason class ci]} rows :when (= :fail result)
+                     :when (or (nil? class) (and (= :pass ci) (= :bug (:kind class))))]
+                 [id (str (name raw) " " reason (if class (str " [" (name (:id class)) "]") " [no class]"))])
+               (for [[id r] old-in :let [n (get now id)] :when (and n (= :pass r) (not= :pass (:result n)))]
+                 [id (str "regression: recorded pass in " recf ", now " (name (:raw n)) " " (:reason n))])
+               (when-not subset
+                 (for [[id] old-in :when (not (contains? now id))] [id (str "absent from the run (recorded in " recf ")")]))
+               ;; GTS81 (a): test/c/controls.edn's :run controls whose subject ran: its Rust run against the reference's run fails
+               (for [{:keys [id subject reference]} (run/controls :run)
+                     :let [n (get now subject) ref (get refs reference)]
+                     :when (and n ref (= "ok" (:stage (:m n))) (#{"equal" "both-fault" "differs"} (:verdict (:m n))))
+                     :let [m (:m n) r (run/result subject ref [subject "ok" "" "" ""] [subject (:st m) (:sum m) (:bytes m) (:fault m)])
+                           _ (println (str "c2r judge: control " id " (" subject " against " reference "'s run): "
+                                           (if (= :pass (second r)) "passes: the judge passes what differs" "differs, as a control must")))]
+                     :when (= :pass (second r))]
+                 [id "control passed (test/c/controls.edn)"]))
+        improved (for [[id r] old-in :let [n (get now id)] :when (and n (not= :pass r) (= :pass (:result n)))] id)]
+    (spit (str work "/results.edn")
+          (str "[\n" (str/join "\n" (map (fn [{:keys [id result class reason ci-class]}]
+                                           (pr-str [id result (some-> class :id) (if (= :pass result) "" reason) ci-class])) rows)) "\n]\n"))
+    (doseq [c corpora :let [rs (filter #(str/starts-with? (:id %) (str c "/")) rows)] :when (seq rs)]
+      (println (line c (sums rs))))
+    (let [t (sums rows)]
+      (println (str "core.kernel c2r: " (line "all" t)))
+      (when (seq improved) (println (count improved) "recorded non-passes now pass (re-record):" (pr-str (vec (take 10 improved)))))
+      (when record
+        (spit recf
+              (str ";; K2's c2r over C's run corpora (doc/core/SPEC.md §15.8; bin/core-kernel c2r --record), on " arch ": each program\n"
+                   ";; translated to Rust, printed twice and round-tripped, its layout lines judged, run through rust-front's route\n"
+                   ";; to ci, judged as ci's check judges a run; [ID RESULT CLASS COUNTS], the classes test/core/c2r-divergences.edn's\n"
+                   ";; (:ci-record: ci's own record does not pass it, ci's class beside; :c2r-both-fault: the run equal but both sides\n"
+                   ";; fault, no pass); COUNTS the idiom: :s :v printed functions (V with U), :rungs S/V/U/D/refused of those main\n"
+                   ";; reaches, :unsafe blocks, :raw pointer types. Generated.\n"
+                   (pr-str (assoc t :arch arch)) "\n"
+                   "{:tests [\n"
+                   (str/join "\n" (map (fn [{:keys [id result class ci-class m]}]
+                                         (pr-str (cond-> [id result (some-> class :id) (counts-of m)]
+                                                   ci-class (conj ci-class)))) (sort-by :id rows)))
+                   "\n]}\n"))
+        (println "core.kernel c2r: recorded" recf)))
+    (doseq [[id why] (take 60 fails)] (println (str "   FAIL " id "\t" why)))
+    (when-let [f (not-empty (System/getenv "GATE_FAIL_LINES"))]
+      (spit f (apply str (map (fn [[id why]] (str "FAIL " id "\t" why "\n")) fails)) :append true))
+    (println (str "core.kernel c2r: " (count fails) " failing"))
+    (shutdown-agents)
+    (System/exit (if (seq fails) 1 0))))
+
+(defn -main [& args]
+  (case (first args)
+    "judge" (judge (rest args))
+    "layout" (layout (rest args))
+    (do (println "core.c2r: judge WORK REF CI-RECORD C2R-CLASSES CI-CLASSES ARCH C2R-RECORD [--record] [--subset] CORPUS... | layout ROOT FILE...")
+        (System/exit 2))))
