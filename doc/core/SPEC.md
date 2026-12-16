@@ -1400,3 +1400,34 @@ P1's largest cause.
    (a) Go arrays where §14.4 admits them, a run differing from ci's only in undefined behaviour, then classified (a divergence
    class of its own, `cgo-bounds`); (b) every array in crt memory. *Recommended and taken: (a)*: the sample's programs pass, and
    (b) gives up Go arrays, the first idiom of the ladder.
+
+Raised by slice 2 (the raiser, 4835efc2f); CR4b-Q9 (c), Q10 (b) and Q11 (a) ruled as recommended (the user, 2026-12-16):
+
+9. **CR4b-Q9, the vet bar.** Every package carries musl's linked functions as cf2g's code, the same in cf2g's package, and
+   they hold about 4 "unreachable code" findings in both: where cf2g's findings in the program's own functions are none
+   (cxgo's main, 20000112-1, 20101011-1, 20030913-1), the package's count cannot go below cf2g's. (a) The program's own
+   functions' findings fewer than cf2g's, or none, and the package's not above cf2g's; (b) the package's below cf2g's, as
+   §14.7 first said; (c) (a) now, and musl's linked functions raised too, a later rung, after which (b) holds.
+   *Recommended and taken: (c)*: the rows carry both counts.
+10. **CR4b-Q10, the P1 frame's offsets.** A P1 function's address-taken objects and aggregates stand in ci's C frame at the
+    builder's offsets. (a) Recomputed from the unit in `arbace.c.build`'s order (`bind-local!`, `frame-alloc!`), checked
+    against the Func's FrameSize, the function machine on a mismatch; (b) a public function of `arbace.c.build` giving a
+    function's `:locals` offsets, one source. *Recommended and ruled: (b)*, a one-function hook in C's crop, no behaviour
+    change; (a) until the hook lands, guarded by the FrameSize check.
+11. **CR4b-Q11, frame addresses.** `ci.Enter` lowers the thread's stack pointer by the frame and 16 bytes a call; a plain
+    function without a C frame does not, so a P1 frame's addresses equal ci's only when no plain frame stands between it and
+    the last ci frame. (a) Every plain function that takes the thread lowers and restores `t.SP` as `ci.Enter` does, so every
+    address is ci's (a printed `%p`, an address hashed or compared); (b) left as is, a run that differs by an address alone
+    classed. *Recommended and taken: (a)*, as the next change to the raiser: the runs are judged equal to ci's, and the cost is
+    two statements a function.
+
+Raised by slices 3 and 4 (the driver, cdc5d0160); the recommendation taken and marked, the user's ruling open:
+
+12. **CR4b-Q12, findings in machine functions.** Under Q9 (c) a package fails when its own functions' findings are not fewer
+    than cf2g's; where every finding stands in a function left machine (cf2g's code, the same in both packages), they are
+    equal by construction: 36 of the stratified list's 122 packages, and c-sample.c's, whose `sum` is a varargs definition
+    (machine by Q1). (a) "Own" read as the plain functions: none of their findings, the package's not above cf2g's; (b) Q9 (c)
+    as written, a package whose findings all stand in machine functions a classed idiom gap (`cgo-vet-machine`, the functions
+    named as its evidence), counted per corpus, the bar failing only on a finding in a plain function or a package above
+    cf2g's; (c) as written, the step failing until every function holding a finding is raised. *Recommended and taken: (b)*:
+    the bar's words stay, each package short of it is recorded with its evidence, and the count falls as functions are raised.
