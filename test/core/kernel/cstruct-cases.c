@@ -44,6 +44,21 @@ int tag_link(void *b) {
   return a->v;
 }
 
+/* A void expression returned from a void function (gcc's extension; torture-execute's 20000314-3.c): raised as a statement,
+   then a core.return of no value (:c.return-void-expr), the form rebuilt as written (SPEC.md §11.7, Q9 (b)). A call, a
+   conditional of two calls, a comma expression ending in a call, and a cast to void. */
+static void v_sink(int x) { (void)x; }
+
+static void v_other(int x) { v_sink(x + 1); }
+
+void v_call(int x) { return v_sink(x); }
+
+void v_cond(int c, int x) { if (x) return c ? v_sink(x) : v_other(x); return v_other(c); }
+
+void v_comma(int x) { return x++, v_sink(x); }
+
+void v_cast(int x) { return (void)x; }
+
 /* NaN constants, a negative one by its sign bit (musl's src/math, x86_64's 0/0.0 a negative NaN): kept by their bits. */
 double nan_pos(void) { return 0.0 / 0.0; }
 

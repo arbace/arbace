@@ -779,8 +779,14 @@
           continue (do (emit! 'scf.continue [] (leaf-attrs s) nil) nil)
           return (if (= 1 n)
                    (do (emit! 'core.return [] (leaf-attrs s) nil) nil)
-                   (let [x (value-of (nth s 1)) x (if *ret* (conv-to x *ret*) x)]
-                     (emit! 'core.return [(first x)] (form-attrs s [1]) nil) nil))
+                   (let [r (raise-e (nth s 1))]
+                     (if (nil? (first r))
+                       ;; a void expression returned (gcc's extension in a void function; SPEC.md §11.7, Q9 (b)): its
+                       ;; operations a statement's, then a return of no value, :c.return-void-expr keeping the form's shape
+                       ;; (the lowering takes the statement back as the return's operand, as c/expr's :c.wrap)
+                       (do (emit! 'core.return [] (assoc (form-attrs s [1]) :c.return-void-expr true) nil) nil)
+                       (let [x (rv r) x (if *ret* (conv-to x *ret*) x)]
+                         (emit! 'core.return [(first x)] (form-attrs s [1]) nil) nil))))
           c/expr (let [x (raise-e (nth s 1))
                        ^ArrayList ops *ops*
                        i (dec (.size ops))
@@ -954,6 +960,10 @@
             (when-not (= 'place.ref nm) (doseq [o operands] (.add consumed o)))
             (let [f (cond
                       (:implicit a) (arg 0)
+                      ;; a void expression returned (Q9 (b)): the statement before it is its operand
+                      (:c.return-void-expr a)
+                      (let [[kind x] (when (pos? (.size items)) (.remove items (dec (.size items))))]
+                        (build a [(case kind :form x :val (.get vals x) (refuse "lower: a void expression's return without its statement"))]))
                       (or (:c.fold a) (:c.part a)) (part (args 0))
                       (or (:c.clause a) (and (= 'scf.if nm) (= 'cond (undatum (:c.head a)))))
                       ;; a cond's clause: its else region a later clause's (a part) or :else's statement
@@ -1414,7 +1424,7 @@
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
      ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]
-     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity) and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
+     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
     (for [[kind what expect] controls]
       (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
                            (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
