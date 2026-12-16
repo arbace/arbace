@@ -71,14 +71,21 @@ corpus_src() {
         diff "$TMPDIR/corpus-members.tsv" "$TMPDIR/corpus-present.tsv" | head -20 >&2; return 1
       fi ;;
     --force|"")
-      if [ "$mode" != --force ] && corpus_src_current; then echo "repr-mlir corpus: the extraction under $src is current, nothing done"; return 0; fi
+      # the stamp is written last: without it an extraction under way is not current (its paths exist before its files are whole)
+      if [ "$mode" != --force ] && [ -f "$stamp" ] && corpus_src_current; then echo "repr-mlir corpus: the extraction under $src is current, nothing done"; return 0; fi
       corpus_check || return 1
       mkdir -p "$src"
-      mapfile -t paths < <(corpus_extract_paths | sed "s|^|$top|")
-      echo "repr-mlir corpus: extracting ${#paths[@]} paths of $(basename "$tb") into $src"
-      tar -xJf "$tb" -C "$src" "${paths[@]}"
-      key=$( { corpus_pin :sha256; corpus_extract_paths; } | sha256sum | cut -c1-64)
-      echo "$key" > "$stamp" ;;
+      # GG5 (2026-12-16): one extraction at a time (every mlir chain's first command is corpus src, together in a clean run,
+      # into the main checkout's one tree), the stamp checked again once the lock is ours; the stamp is written last
+      (
+        flock 9
+        if [ "$mode" != --force ] && [ -f "$stamp" ] && corpus_src_current; then echo "repr-mlir corpus: the extraction under $src is current, nothing done"; exit 0; fi
+        mapfile -t paths < <(corpus_extract_paths | sed "s|^|$top|")
+        echo "repr-mlir corpus: extracting ${#paths[@]} paths of $(basename "$tb") into $src"
+        tar -xJf "$tb" -C "$src" "${paths[@]}" || exit 1
+        key=$( { corpus_pin :sha256; corpus_extract_paths; } | sha256sum | cut -c1-64)
+        echo "$key" > "$stamp.$$" && mv "$stamp.$$" "$stamp"
+      ) 9> "$src.lock" ;;
     *) corpus_usage ;;
   esac
 }
