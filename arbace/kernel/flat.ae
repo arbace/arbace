@@ -15,7 +15,11 @@
   -main units ROOT WORK LIST THREADS
                                   each program of LIST (lines ID BASE STD ARGS READNAME, as bin/ci check's list.tsv) built into
                                   its node program as ci's check builds it (musl's parts linked) and raised into its unit:
-                                  WORK/nodes/ID.nodes and WORK/nodes/ID.core; a row ID STATUS MS a program into WORK/units.tsv"
+                                  WORK/nodes/ID.nodes and WORK/nodes/ID.core; a row ID STATUS MS a program into WORK/units.tsv
+  -main results ROOT FLAT-TSV SECONDS [--record]
+                                  bin/core-kernel flat's table judged against test/core/flat-divergences.edn (results): each
+                                  difference classed or not, the summary line; --record writes test/core/kernel/flat-results.edn;
+                                  exit 1 on an unclassed difference"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
             [arbace.string :as str]
@@ -574,8 +578,68 @@
     (doseq [w workers] @w)
     (vec (map #(.get out %) (range (count lines))))))
 
+(def divergences-file "test/core/flat-divergences.edn")
+
+(defn- class-problem
+  "Why a class does not hold a differing row (nil when it holds): :speed only a row whose evaluator's run timed out where
+  ci's finished."
+  [cls [_ _ ci-st core-st]]
+  (case cls
+    :speed (when-not (and (= "timeout" core-st) (not= "timeout" ci-st))
+             (str "class speed: the evaluator's status " core-st ", ci's " ci-st " (a timeout where ci's run finished)"))
+    (str "no such class " (k/pr-data cls))))
+
+(defn results
+  "flat.tsv's rows (bin/core-kernel flat: ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB DETAIL) judged against
+  the classes (test/core/flat-divergences.edn's entries): {:lines [TEXT ...] :summary TEXT :record TEXT :ok BOOLEAN}. Each
+  differing row is classed when an entry names it and its class holds the row (class-problem), otherwise unclassed; only an
+  unclassed difference fails."
+  [^String tsv classes secs]
+  (let [rows (vec (for [l (str/split-lines tsv) :when (not (str/blank? l))] (vec (str/split l #"\t" -1))))
+        by-id (into {} (map (juxt :id identity) classes))
+        judged (vec (for [[id v :as r] rows :when (= "differs" v)]
+                      (let [e (by-id id) p (when e (class-problem (:class e) r))]
+                        {:id id :class (if (and e (not p)) (:class e) :unclassed) :problem p :detail (nth r 9 "")})))
+        cnt (frequencies (map second rows))
+        built (remove #(= "not-built" (second %)) rows)
+        g (frequencies (map #(nth % 4) built))
+        num (fn [i] (reduce + 0.0 (map #(Double/parseDouble (nth % i)) built)))
+        mx (fn [i] (reduce max 0 (map #(Long/parseLong (nth % i)) built)))
+        classed (count (remove #(= :unclassed (:class %)) judged))
+        unclassed (- (count judged) classed)
+        equal-classed (for [{:keys [id]} classes :let [r (first (filter #(= id (first %)) rows))] :when (and r (= "equal" (second r)))] id)]
+    {:lines (vec (concat
+                   (for [{:keys [id class problem detail]} judged]
+                     (if (= :unclassed class)
+                       (str "   FAIL " id ": " detail (when problem (str "; " problem)))
+                       (str "   " (name class) " " id ": " detail)))
+                   (for [[id v _ _ _ _ _ _ _ d] rows :when (= "not-built" v)] (str "   not built " id ": " d))
+                   (for [id equal-classed] (str "   note " id ": classed in " divergences-file ", equal to ci in this run"))))
+     :summary (format "core.kernel flat: %d programs, %d equal to ci, %d differ (%d classed, %d unclassed), %d not built; ci against gcc's record: %d the same, %d not, %d without one; run seconds ci %.1f, the evaluator %.1f; peak KB ci %d, the evaluator %d; %d s in all"
+                      (count rows) (cnt "equal" 0) (cnt "differs" 0) classed unclassed (cnt "not-built" 0)
+                      (g "gcc" 0) (g "not-gcc" 0) (g "no-gcc-record" 0) (num 5) (num 6) (mx 7) (mx 8) (long secs))
+     :record (str ";; The flat dialect's evaluator over C's run corpora (doc/core/SPEC.md §12; bin/core-kernel flat --record): each\n"
+                  ";; program built and raised into its unit, the unit run on the evaluator (tools/flatrun) and the node program on ci, judged\n"
+                  ";; equal by status, standard output and fault line; ci's run against gcc's recorded one beside it. Generated.\n"
+                  "{:programs " (count rows) " :equal " (cnt "equal" 0) " :differs " (cnt "differs" 0) " :not-built " (cnt "not-built" 0)
+                  " :ci-as-gcc " (g "gcc" 0) "\n"
+                  " :classed " classed " :unclassed " unclassed " ;; the classes: " divergences-file "\n"
+                  " :differing ["
+                  (apply str (for [{:keys [id class]} judged] (str "\n  {:id " (k/pr-data id) " :class " (k/pr-data class) "}")))
+                  "]}\n")
+     :ok (zero? unclassed)}))
+
 (defn -main [& args]
   (case (first args)
+    "results" (let [[_ root tsv secs & more] args
+                    r (results (slurp tsv) (first (k/read-forms (slurp (str root "/" divergences-file)))) (Long/parseLong secs))]
+                (doseq [l (:lines r)] (println l))
+                (println (:summary r))
+                (when (some #{"--record"} more)
+                  (spit (str root "/test/core/kernel/flat-results.edn") (:record r))
+                  (println "core.kernel flat: recorded test/core/kernel/flat-results.edn"))
+                (flush)
+                (System/exit (if (:ok r) 0 1)))
     "gen" (let [f (str (second args) "/" table-file)]
             (spit f (table-text))
             (println (str "core.kernel flat: wrote " table-file ", " (count c/kinds) " kinds")))
@@ -590,5 +654,5 @@
               (flush)
               ;; the workers' pool would keep the process a minute longer
               (System/exit (if (every? #(= "ok" (second %)) rs) 0 1)))
-    (do (println "usage: arbace.kernel.flat gen ROOT | check ROOT | units ROOT WORK LIST THREADS")
+    (do (println "usage: arbace.kernel.flat gen ROOT | check ROOT | units ROOT WORK LIST THREADS | results ROOT FLAT-TSV SECONDS [--record]")
         (System/exit 2))))

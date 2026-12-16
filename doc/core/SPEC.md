@@ -1009,7 +1009,12 @@ prebuilt library units (RES34's; FL9). Once the records hold, the bodies are fre
   enumerates them, each built with musl's parts and raised (`arbace.kernel.flat units`), its unit run on the evaluator and its
   node program on ci, each with 4 times its budget (test/c/check-budget.edn) on an empty standard input: equal when the status,
   the standard output's SHA-256 and size and the fault line are; ci's run is compared with gcc's record
-  (test/c/ref-gcc15.edn) beside it. `--record` writes test/core/kernel/flat-results.edn.
+  (test/c/ref-gcc15.edn) beside it. The table is judged by `arbace.kernel.flat results` against the classes,
+  test/core/flat-divergences.edn (each entry `{:id :class :evidence}`): a difference is classed when an entry names it and its
+  class holds the row (`:speed`: the evaluator's run timed out where ci's finished), so a class cannot hide another failure;
+  the summary counts the classed and the unclassed, and only an unclassed difference fails. `--record` writes
+  test/core/kernel/flat-results.edn, each differing program with its class (the corpus run of 2026-12-16: compcert/almabench.c,
+  `:speed`).
 - **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core` compiled
   against cf2g's forms of `c-sample.nodes`, the forms and the Go text byte for byte; three controls, each must give other forms:
   `macro-changed` (the bodies' macro `norm` takes `i32` as `u32`), `body-changed` (`adds`'s body a subtraction), `unit-changed`
