@@ -1568,16 +1568,55 @@
         bit-xor (wrap (.xor a b) t)
         nil))))
 
-(defn- float-op [op a b]
-  (when (and (number? a) (number? b))
+(def ^:dynamic *const-init*
+  "Whether an initializer gcc requires to be constant is being checked (queue 673): c-parser.cc's start_init's
+  require_constant_value, a file-scope, static or constexpr object's or compound literal's (C23 auto's at file scope too).
+  c_fully_fold folds it as fold-const.cc's START_FOLD_INIT does, trapping math off, so an invalid operation folds to real.cc's
+  canonical NaN; anywhere else (code, an integer constant expression's operands) gcc -O0's default -ftrapping-math leaves it
+  to run time."
+  false)
+
+(defn- quiet-nan
+  "The NaN d with its quiet bit set, its sign and payload kept (a float's NaN as a double holds its payload at the top, so its
+  quiet bit too)."
+  [d]
+  (Double/longBitsToDouble (bit-or (Double/doubleToRawLongBits (double d)) 0x0008000000000000)))
+
+(defn- canonical-nan
+  "real.cc's canonical quiet NaN (payload zero) of an invalid operation a op b of non-NaN operands, at its sign: do_divide's
+  0/0 and inf/inf and do_multiply's 0*inf the operands' signs' exclusive or, do_add's inf-inf (any effective subtraction of
+  infinities) always positive."
+  [op a b]
+  (let [neg (case op
+              (* /) (not= (neg? (Double/doubleToRawLongBits (double a))) (neg? (Double/doubleToRawLongBits (double b))))
+              false)]
+    (Double/longBitsToDouble (if neg (unchecked-long 0xfff8000000000000) 0x7ff8000000000000))))
+
+(defn- float-op
+  "A floating operator's value: the host's IEEE double arithmetic for every result that is not a NaN (+ - * / are correctly
+  rounded on every host Go targets, and each is computed alone, so nothing fuses them), a NaN's bits by gcc's rule, never the
+  host's (queue 673: arm64's default NaN is positive, x86-64's negative). fold-const.cc's const_binop: a NaN operand is the
+  result, the first one quieted, in code as in an initializer (SSE computes the same bits); an invalid operation of non-NaN
+  operands folds only in a constant initializer (*const-init*), to real.cc's canonical NaN, else it is left to run time (crt)."
+  [op a b]
+  (when (and (number? a) (number? b) (contains? '#{+ - * /} op))
     (let [a (double a) b (double b)]
-      (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil))))
+      (cond
+        (Double/isNaN a) (quiet-nan a)
+        (Double/isNaN b) (quiet-nan b)
+        :else (let [r (case op + (+ a b) - (- a b) * (* a b) / (/ a b))]
+                (cond (not (Double/isNaN r)) r
+                      *const-init* (canonical-nan op a b)
+                      :else nil))))))
 
 (defn- cmp-val [op a b]
   (when (and (number? a) (number? b))
     (when (or (instance? Double a) (instance? Double b)) (feat! :cc-float-fold))
-    (let [c (compare a b)]
-      (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0))))
+    (if (or (and (instance? Double a) (Double/isNaN (double a))) (and (instance? Double b) (Double/isNaN (double b))))
+      ;; a NaN is unordered: only != holds (compare would call it equal)
+      (if (= op '!=) 1 0)
+      (let [c (compare a b)]
+        (if (case op == (zero? c) != (not (zero? c)) < (neg? c) <= (<= c 0) > (pos? c) >= (>= c 0)) 1 0)))))
 
 (defn- null-const? [r]
   (and (some? (:v r)) (integer? (:v r)) (zero? (:v r))
@@ -2409,7 +2448,9 @@
                                one (when (and (= 1 (count els)) (not (keyword? (first els)))
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
                                      (first els))
-                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)]
+                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)
+                                            ;; queue 673: start_init's require_constant_value, as c_parser_compound_literal's
+                                            *const-init* (boolean (or (file-scope?) (:static (meta f)) cx?))]
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
                                _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
@@ -2864,7 +2905,7 @@
                 (when (and (not (file-scope?)) (:extern (:m prev)))
                   (err! (str "declaration of '" n "' with no linkage follows extern declaration"))))
             _ (when (and (seq? init) (= 'init (first init))) (err! "expected expression before '{' token"))
-            r (binding [*auto-init* true *underspec* n] (ex init)) t (decay (unq (:t r)))
+            r (binding [*auto-init* true *underspec* n *const-init* (file-scope?)] (ex init)) t (decay (unq (:t r)))
             ;; kernel-demo K1: gcc's `const __auto_type x = ...` (:c/auto-quals): the initializer's type so qualified
             t (reduce (fn [t q] (qual t (keyword (name q)))) t (:c/auto-quals m))]
         (feat! :cc-auto)
@@ -2919,7 +2960,9 @@
         (when has-init
           (let [rs (when (:constexpr m) (IdentityHashMap.))
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)]
+                            *init-results* (or rs *init-results*)
+                            ;; queue 673: start_init's require_constant_value (TREE_STATIC or constexpr)
+                            *const-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
                                                                                         (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
                                                                                           (unq (:of ut))))) nil) (ex init)))
