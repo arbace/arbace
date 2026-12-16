@@ -1032,7 +1032,7 @@ programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's 
 record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
 evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
 
-### 12.8 Questions (FL1-FL6 ruled as recommended, the user, 2026-12-16; FL7-FL11 open)
+### 12.8 Questions (FL1-FL11 ruled as recommended, the user, 2026-12-16)
 
 - **FL1. Where the bodies live.** (a) the evaluation column calls ci's constructors (built: equal to ci per kind by
   construction; the table holds the binding of operands and attributes, not the semantics); (b) the table holds each kind's
