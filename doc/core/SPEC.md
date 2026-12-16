@@ -1400,3 +1400,23 @@ P1's largest cause.
    (a) Go arrays where §14.4 admits them, a run differing from ci's only in undefined behaviour, then classified (a divergence
    class of its own, `cgo-bounds`); (b) every array in crt memory. *Recommended and taken: (a)*: the sample's programs pass, and
    (b) gives up Go arrays, the first idiom of the ladder.
+
+Raised by slice 2 (the raiser, 4835efc2f); each recommendation taken and marked, the user's ruling open:
+
+9. **CR4b-Q9, the vet bar.** Every package carries musl's linked functions as cf2g's code, the same in cf2g's package, and
+   they hold about 4 "unreachable code" findings in both: where cf2g's findings in the program's own functions are none
+   (cxgo's main, 20000112-1, 20101011-1, 20030913-1), the package's count cannot go below cf2g's. (a) The program's own
+   functions' findings fewer than cf2g's, or none, and the package's not above cf2g's; (b) the package's below cf2g's, as
+   §14.7 first said; (c) (a) now, and musl's linked functions raised too, a later rung, after which (b) holds.
+   *Recommended and taken: (c)*: the rows carry both counts.
+10. **CR4b-Q10, the P1 frame's offsets.** A P1 function's address-taken objects and aggregates stand in ci's C frame at the
+    builder's offsets. (a) Recomputed from the unit in `arbace.c.build`'s order (`bind-local!`, `frame-alloc!`), checked
+    against the Func's FrameSize, the function machine on a mismatch; (b) a public function of `arbace.c.build` giving a
+    function's `:locals` offsets, one source. *Recommended: (b)*, a one-function hook in C's crop; (a) taken meanwhile,
+    guarded by the FrameSize check.
+11. **CR4b-Q11, frame addresses.** `ci.Enter` lowers the thread's stack pointer by the frame and 16 bytes a call; a plain
+    function without a C frame does not, so a P1 frame's addresses equal ci's only when no plain frame stands between it and
+    the last ci frame. (a) Every plain function that takes the thread lowers and restores `t.SP` as `ci.Enter` does, so every
+    address is ci's (a printed `%p`, an address hashed or compared); (b) left as is, a run that differs by an address alone
+    classed. *Recommended and taken: (a)*, as the next change to the raiser: the runs are judged equal to ci's, and the cost is
+    two statements a function.
