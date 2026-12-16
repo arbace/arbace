@@ -746,12 +746,13 @@ and `core.form` operations apart.
 ### 11.6 The verbs and the corpora
 
 `bin/core-kernel cstruct-sample` runs the sample, `test/core/kernel/c-sample.c`, the same program as §10's (its nodes are
-`c-sample.nodes`, built without musl), and `bin/core-kernel cstruct` runs C's run corpora as `bin/core-kernel c` does, with
-the controls. musl's round trip is a corpus of its own, units of one translation unit (Q1).
+`c-sample.nodes`, built without musl), and `bin/core-kernel cstruct` runs C's run corpora as `bin/core-kernel c` does (its
+list, `c_list`), with the controls. musl's round trip is a corpus of its own, `bin/core-kernel cstruct-musl`: units of one
+translation unit (Q1), each judged by its fragment, since a library has no `main` to link.
 
 ### 11.7 The questions for the user
 
-Each is taken as recommended until ruled. Recommendations come first.
+Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options stay below as they were put.
 
 1. **Q1, a unit's scope.**
    - (a) A program's own translation units and their header units. musl stays linked at the node program's level, and
@@ -790,3 +791,54 @@ Each is taken as recommended until ruled. Recommendations come first.
      `i8`.
    - (b) `_Bool` an `i1`.
    - (c) ci's three classes, as §10: the dialect would lose the widths c2r needs.
+
+### 11.8 As built (slices 1 and 2)
+
+`arbace/kernel/cstruct.ae`, 2026-12-16. Where the build departs from §11.1 to §11.5:
+
+- **`:c.type` is the checker's type map as data**, not C forms' type syntax (`{:k :int}`,
+  `{:k :ptr :to {:k :char :q #{:const}}}`). A tag's record is `(d/rec N)`, N its `type.layout` operation's `:c.key`. That
+  operation holds the record (`:c.rec`: `:tag`, `:members` with offsets and bit-fields, `:size`, `:align`, ...). `type.tag` is
+  the `c/struct`, `c/union` or `c/enum` form as written. The map rebuilds the checker's own value exactly, which a printed type
+  syntax would not (its decorations, its typedef names). A printer of resolved types is a reading aid still to come.
+- **No `:loc`.** A form's `:line` stays in `:c.meta` with the rest of its metadata, which is kept even when empty (`{}`; the
+  reader gives some symbols empty metadata, and `=` with metadata tells it from none).
+- **A form's shape is attributes.** A leaf, kept whole as data, is `:c.form`: an identifier, a literal, a declaration, a
+  label, a directive. An operation with operands or regions has `:c.head` (when the head is data), `:c.data` (its other data
+  positions: a type name, an operator, a designator, `_`) and `:c.n` (its length). Its kids fill the remaining positions in
+  order: its operands' forms, then its regions' items. Implicit operations print as their operand. Two kinds of operation have
+  no form of their own and print as their operands spliced into their parent's form: a fold's inner steps (`:c.fold`: `(+ a b
+  c)` is `num.arith` of a `num.arith`) and `aset`'s `place.index` (`:c.part`). An expression statement's `c/expr` is
+  `:c.wrap` on its expression's operation. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
+  one's else region. A `let` is an `scf.scope` whose first `:c.bind` vector elements are its bindings: `place.local`, with
+  `:c.pair` for a declarator and initializer pair, or `:c.var` for a `c/var` form.
+- **Visibility.** A declaration's place is used by references outside the region that defines it in two cases: a `for`'s init
+  region defines what its condition, step and body use, and a `c/group`'s region what the rest of its block uses. The kernel
+  checks a value's shape, not its dominance (§3), and §11.2's rule is widened to these two.
+- **More data codecs**: `(d/int N)` for an Integer, `(d/biginteger "N")`, and `(d/tree-set X ...)`, `(d/hash-set X ...)` and
+  `(d/array-list X ...)` for the checker's Java collections (a declarator's `:feats`).
+- **ci's rewrites.** A top-level form that `check-read` rewrote (`build/lower-asms`, `patch-fmt-fp`) is raised from the
+  rewritten form, and the reader's form is kept as data on its operation (`:c.read`), counted (`:rewritten`). The print-back
+  takes the reader's form, the lowering the rewritten one.
+- **The lowering's judge** compares the node programs with the names of statics that have no name made equal
+  (`Object@[0-9a-f]+` to `Object@`). Those names print an identity's hash (`build/static-idx`), and a rebuilt identity prints
+  another one. `arbace.c.runtime`'s `normalize` makes them equal for the same reason. musl's units, which have no `main`, are
+  judged by their fragments (`build/unit-fragment`, printed).
+- **Implicit conversions are raised for:**
+  - lvalue conversion and decay;
+  - an arithmetic operator's operands, to its type;
+  - a shift's operands, each promoted;
+  - a comparison's operands, by the usual conversions;
+  - a compound assignment's value, to `:c.op-type`;
+  - an assignment's, an initializer's and a return's value, to the place's, the object's and the function's type;
+  - a call's arguments, to the prototype's parameter types, or by the default argument promotions.
+  A condition's comparison with zero is not raised yet. A fold's inner steps take their types from `chk/usual` and
+  `chk/promote`, since the checker types only the whole form. C's sequenced operations are not marked yet (Q2).
+- **Typing rules.** `test/core/cstruct.edn` names each operation's `:rule`, and the judge checks that every emitted operation
+  is defined there. Judge 5, the rules themselves over every operation, comes with slice 4.
+- **Proofs on the VM, on stage 0.**
+  - `bin/core-kernel cstruct-sample`: the sample passes, 218 operations, no `core.form`, in 2.5 s.
+  - `test/c/run`, the 23 programs, each judged with `-std=gnu23`: 23 pass, no `core.form` (6 `core.generic`), in about 55 s
+    in one thread.
+  - musl, every 40th source: 34 units, 34 pass, in 44 s. Every 100th: 14 units, 14 pass, in 10 s on two threads.
+  - The whole corpora are the main host's run (the C corpora's trees are not on the VM).
