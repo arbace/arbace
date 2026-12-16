@@ -2095,6 +2095,15 @@ WRAP
     t_start=$SECONDS; : > "$work/times.tsv"
     arbace_tool -m arbace.asm.link build "$lists/x86i.list" "$work" "$src/musl-1.2.6"
     x86i_ensure
+    # GG5 (2026-12-16): under a tracer (the clean run's audit, strace -f) no process of this check can be ptraced again
+    # (PTRACE_TRACEME: EPERM), so the lockstep (`x86i trace`, sys and step modes, its loader judge), the ptrace controls and the
+    # CPU's run of a `# cpu: cpuid` program (`x86i cpu`) cannot run: WORK/traced says so, the judge leaves those rows and controls
+    # unjudged (the recorded ones stand) and judges a cpuid program's x86i run by its verdict alone
+    traced=; [ "$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)" = 0 ] || traced=1
+    if [ -n "$traced" ]; then
+      echo "repr-asm x86i-check: under a tracer (TracerPid $(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)): the lockstep, its controls and the cpuid programs' CPU runs not run (ptrace refused)"
+      : > "$work/traced"
+    fi
     t_progs0=$SECONDS
     ctl=$root/test/asm/controls-x86i.txt
     while IFS=$'\t' read -r n c _; do
@@ -2104,7 +2113,7 @@ WRAP
       # (x86-64's programs run by this CPU: `$runner` is run-check's, unset here under set -u since AR4's merge; fixed alike by AR7 and AX11)
       # x86-print: a program whose output follows cpuid (`# cpu: cpuid`) run by this CPU under ptrace, its cpuid answered with x86i's
       # model as the lockstep answers it (x86i cpu): this CPU cannot fault cpuid
-      cpuw=; grep -qE '^#[[:space:]]*cpu:[[:space:]]*cpuid[[:space:]]*$' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" && cpuw="$x86i_exe cpu"
+      cpuw=; grep -qE '^#[[:space:]]*cpu:[[:space:]]*cpuid[[:space:]]*$' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" && [ -z "$traced" ] && cpuw="$x86i_exe cpu"
       # queue 633, N13: a program whose header says `# cpu: none` (AVX-512: this CPU has none) is not run by the CPU nor in
       # lockstep; its stated verdict alone judges x86i's run (test/asm/x86i_judge.ae's cpu-none)
       nocpu=; grep -qE '^#[[:space:]]*cpu:[[:space:]]*none[[:space:]]*$' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" && nocpu=1
@@ -2115,7 +2124,7 @@ WRAP
       st=0; (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" run --coverage "$n.cov" "./$n" > "$n.x86i.out" 2> "$n.x86i.err") || st=$?
       echo "$st" > "$work/$n.x86i.status"
       "$x86i_exe" decode-text "$work/$n" > "$work/$n.dec"
-      if [ -z "$nocpu" ]; then
+      if [ -z "$nocpu" ] && [ -z "$traced" ]; then
         (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" trace --mode sys "./$n" > "$n.trace" 2>&1) || true
         # the step mode (AX5.3): every instruction compared; a program's header may bound it (`# step-limit: N`, the rest in sys mode)
         lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | head -1)
@@ -2130,8 +2139,10 @@ WRAP
             st=0; (cd "$work" && X86I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$x86i_exe" run "./$n" > "$n.$sfx.out" 2> "$n.$sfx.err") || st=$?
             echo "$st" > "$work/$n.$sfx.status" ;;
           lockstep)
+            [ -z "$traced" ] || continue
             (cd "$work" && X86I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$x86i_exe" trace --mode sys "./$n" > "$n.trace-${ref/:/-}" 2>&1) || true ;;
           step|bisect|loader)
+            [ -z "$traced" ] || continue
             m=$kind; [ "$kind" = loader ] && m=sys
             (cd "$work" && X86I_INJECT=$ref X86I_STEP_LIMIT=200000 GOMAXPROCS=1 timeout 120 "$x86i_exe" trace --mode $m "./$n" > "$n.$kind-${ref/:/-}" 2>&1) || true ;;
         esac

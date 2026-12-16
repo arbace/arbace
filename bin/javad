@@ -463,7 +463,7 @@ build_options() {
 # the javac script javac on Arbace's tool runs (test/javac-platform/own.bash's)
 javac_script() { local f=$work/javac.ae; mkdir -p "$work"
   local s='(System/exit (jdk.internal.jrt.javac.Main/run (into-array String *command-line-args*)))'
-  [ "$(cat "$f" 2>/dev/null)" = "$s" ] || printf '%s\n' "$s" > "$f"; echo "$f"; }
+  [ "$(cat "$f" 2>/dev/null)" = "$s" ] || { printf '%s\n' "$s" > "$f.$$" && mv "$f.$$" "$f"; }; echo "$f"; }
 
 # variant_dir G: the platform variant's directory, by key (the pin, platform-build.edn, G, javac's tool, jdk26u's commit)
 variant_dir() {
@@ -476,16 +476,23 @@ variant_module() {
   local G=$1 m=$2 v pl e o opts
   v=$(variant_dir "$G"); pl=$(platform_root) && e=$(javac_exe) || return 1
   [ -f "$v/modules/$m.ok" ] && return 0
-  o=$v/build/$m; rm -rf -- "${o:?}" "${v:?}/modules/${m:?}"; mkdir -p "$o/classes" "$v/modules" "$v/log"
-  build_options "$m" "$pl/gensrc" "$G" > "$o/options"
-  build_files "$m" "$pl/gensrc" > "$o/files" || return 1
-  mapfile -t opts < "$o/options"
-  (cd "$o" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} /usr/bin/time -v "$e" "$(javac_script)" "${opts[@]}" -d "$o/classes" "@$o/files") > "$v/log/$m.log" 2>&1 \
-    || { tail -5 "$v/log/$m.log" >&2; echo "javad: the variant -g:$G of $m failed ($v/log/$m.log)" >&2; return 1; }
-  [ -f "$o/classes/$m/module-info.class" ] || { echo "javad: the variant of $m has no module-info.class" >&2; return 1; }
-  mv "$o/classes/$m" "$v/modules/$m"; rm -rf -- "${o:?}"
-  echo "$m $(timeof "$v/log/$m.log") $(peakof "$v/log/$m.log")" > "$v/log/$m.cost"
-  touch "$v/modules/$m.ok"
+  # GG5 (2026-12-16): one build of a module's variant at a time (jvm-source-essential and jvm-source-weekly, of two chains, start
+  # together in a clean run and each removed the other's build), the variant checked again once the lock is ours
+  mkdir -p "$v/modules" "$v/log"
+  (
+    flock 8
+    [ -f "$v/modules/$m.ok" ] && exit 0
+    o=$v/build/$m; rm -rf -- "${o:?}" "${v:?}/modules/${m:?}"; mkdir -p "$o/classes"
+    build_options "$m" "$pl/gensrc" "$G" > "$o/options"
+    build_files "$m" "$pl/gensrc" > "$o/files" || exit 1
+    mapfile -t opts < "$o/options"
+    (cd "$o" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} /usr/bin/time -v "$e" "$(javac_script)" "${opts[@]}" -d "$o/classes" "@$o/files") > "$v/log/$m.log" 2>&1 \
+      || { tail -5 "$v/log/$m.log" >&2; echo "javad: the variant -g:$G of $m failed ($v/log/$m.log)" >&2; exit 1; }
+    [ -f "$o/classes/$m/module-info.class" ] || { echo "javad: the variant of $m has no module-info.class" >&2; exit 1; }
+    mv "$o/classes/$m" "$v/modules/$m"; rm -rf -- "${o:?}"
+    echo "$m $(timeof "$v/log/$m.log") $(peakof "$v/log/$m.log")" > "$v/log/$m.cost"
+    touch "$v/modules/$m.ok"
+  ) 8> "$v/log/$m.lock"
 }
 variant() {
   local G=$1 jobs=$2 m st=0 n=0; shift 2
