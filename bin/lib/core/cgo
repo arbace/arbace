@@ -41,7 +41,12 @@
 #            a machine function holds cf2g's finding           machine findings notwithstanding (none: not refused)
 #   admit    cstruct-cases.c's walk (its local's address       the census of the unit: walk claimed P2, placed P1
 #            escapes) admitted at P2 by force                  (address-taken)
-# with the unchanged package first (it must pass every judge). Exit 1 when the base fails or a control is not refused.
+# with the unchanged package first (it must pass every judge). Then the raiser's own faults (arbace.kernel.cgo's CGO_FAULT, each
+# a one-line change at its site; cgo_faults): the fixtures test/core/kernel/cgo-ops-{arith,update,control}.c raised unfaulted
+# first, each passing every judge (goi, gofmt, vet, no finding in a plain function, built, its run ci's), then each fault raised
+# into the fixture it must break, alone, two at a time, and refused by a judge, named in its row (all six by the run against
+# ci's at the merge: and-or-last, do-while-twice, call-args and static-crt in cgo-ops-control.c, ptr-step in cgo-ops-update.c,
+# conv-narrow in cgo-ops-arith.c). Exit 1 when a base fails or a control or fault is not refused.
 #
 # cgo [--corpus C,...] [--only LIST] [--sample N] [--jobs N] [--resume] [--record]: C's run corpora (bin/ci check's
 # enumeration, c_list: the lists of bin/core-kernel flat), --sample N every Nth program of each corpus (its first, then every
@@ -290,9 +295,76 @@ run_cgo_controls() {
   cgo_refused plain-finding "$pf finding(s) in a plain function, own $own against cf2g's $ownb, the machine functions' $mach (Q12 (b): the bar fails on a plain function's finding, machine ones notwithstanding)" \
     "$([ "${pf:-0}" -gt 0 ] 2>/dev/null && [ "$mach" != - ] && echo 1)"
   # type and admit: judged in process (controls.tsv, their lines above)
+  # the raiser's faults (CGO_FAULT, arbace.kernel.cgo): the fixtures unfaulted first, every judge passing them; then each fault
+  # raised into its fixture alone and judged as the sample judges a program: its run must differ from ci's
+  run_cgo_faults "$cc/faults" || cbad=$((cbad + 1))
+  k=$(grep -c '^   ok   control fault ' "$cc/faults/rows.txt" 2>/dev/null); cbad=$((cbad + ${#cgo_faults[@]} - ${k:-0}))
   rm -f "$cc"/*/prog.exe
-  echo "core.kernel cgo-controls: 7 controls (gofmt, type, const, unreach, vet, plain-finding, admit) and their bases; $cbad not refused or failing; $(( $(date +%s) - t0 )) s"
+  echo "core.kernel cgo-controls: 7 controls (gofmt, type, const, unreach, vet, plain-finding, admit), ${#cgo_faults[@]} raiser faults and their bases; $cbad not refused or failing; $(( $(date +%s) - t0 )) s"
   [ "$cbad" = 0 ]
+}
+
+# the raiser's planted faults (arbace.kernel.cgo's CGO_FAULT) and the fixture whose run each must make differ from ci's
+cgo_faults=(and-or-last:test/core/kernel/cgo-ops-control.c ptr-step:test/core/kernel/cgo-ops-update.c
+            do-while-twice:test/core/kernel/cgo-ops-control.c call-args:test/core/kernel/cgo-ops-control.c
+            conv-narrow:test/core/kernel/cgo-ops-arith.c static-crt:test/core/kernel/cgo-ops-control.c)
+
+# cgo_fault_pkg DIR FAULT FILE...: FILE... (checkout paths) raised by arbace.kernel.cgo with CGO_FAULT=FAULT (- none) into DIR
+# (DIR/pN, DIR/cgo.tsv); then each package measured, built and run against ci's run of its node program: DIR/judged.tsv,
+# ID GOI GOFMT VET VETB PLAIN BUILD SAME GO-RUN CI-RUN (SAME: yes or no; the runs' status, output digest and fault line)
+cgo_fault_pkg() {
+  local d=$1 f=$2 x id n st plain total gerr rungs census detail ms gofmt vet base own ownb unr pf mach build err g c same; shift 2
+  rm -rf "${d:?}"; mkdir -p "$d"
+  for x in "$@"; do printf '%s\t%s\tgnu23\t\t%s\n' "$x" "$root" "$x"; done > "$d/list.tsv"
+  (cd "$root" && unset CGO_FAULT && { [ "$f" = - ] || export CGO_FAULT=$f; } && export GOMEMLIMIT=${GOMEMLIMIT:-3GiB} \
+     && arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$d" "$d/list.tsv" 1) > "$d/raise.log" 2>&1
+  : > "$d/judged.tsv"
+  [ -s "$d/cgo.tsv" ] || { echo "the raiser wrote no rows: $(grep -v 'Reflection\|recur arg\|Auto-boxing' "$d/raise.log" | tail -1 | cut -c1-160)" > "$d/error"; return 1; }
+  while IFS=$'\t' read -r id n st plain total gerr rungs census detail ms; do
+    g=- gofmt=- vet=- base=- pf=- build=- same=- c=- x=-
+    if [ "$st" = ok ] || [ "$st" = goi-error ]; then
+      IFS=$'\t' read -r gofmt vet base own ownb unr pf mach build err <<< "$(cgo_measure "$d/$n" "ctl_${d##*/}_$n")"
+      if [ "$build" = ok ]; then
+        x=$(cgo_run "$id" "$d/$n/prog.exe"); c=$(cgo_run "$id" "$root/.tmp/ci/cirun" "$d/$n/prog.nodes")
+        same=no; cgo_same "$x" "$c" && same=yes; rm -f "$d/$n/prog.exe"
+      fi
+    fi
+    [ "$st" = ok ] || [ "$st" = goi-error ] || gerr="$st: $(cut -c1-120 <<< "$detail")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$gerr" "$gofmt" "$vet" "$base" "$pf" "$build" "$same" "$(tr '\t' ' ' <<< "$x" | cut -c1-90)" "$(tr '\t' ' ' <<< "$c" | cut -c1-90)" >> "$d/judged.tsv"
+  done < "$d/cgo.tsv"
+}
+
+# cgo_fault_one FAULT:FILE: the fault raised into its fixture and judged; prints its row (ok when a judge refused it, naming it)
+cgo_fault_one() {
+  local f=${1%%:*} x=${1#*:} id gerr gofmt vet base pf build same gr cr d
+  d=$cc/faults/$f
+  if ! cgo_fault_pkg "$d" "$f" "$x"; then echo "   FAIL control fault $f ($x): $(cat "$d/error")"; return; fi
+  IFS=$'\t' read -r id gerr gofmt vet base pf build same gr cr < "$d/judged.tsv"
+  if ! [ "$gerr" -ge 0 ] 2>/dev/null; then echo "   FAIL control fault $f (${x##*/}): not translated ($gerr)"
+  elif [ "$gerr" != 0 ]; then echo "   ok   control fault $f (${x##*/}): refused by goi's checker ($gerr errors)"
+  elif [ "$build" != ok ]; then echo "   ok   control fault $f (${x##*/}): refused by the build (gc)"
+  elif [ "$same" = no ]; then echo "   ok   control fault $f (${x##*/}): refused by the run against ci's (go $gr; ci $cr)"
+  else echo "   FAIL control fault $f (${x##*/}): every judge passes it (goi 0, built, its run ci's: $gr)"; fi
+}
+
+# run_cgo_faults DIR: the fixtures unfaulted (each must pass every judge), then every fault of cgo_faults, two at a time
+run_cgo_faults() {
+  local d=$1 fx id gerr gofmt vet base pf build same gr cr bad=0
+  mkdir -p "$d"
+  fx=$(printf '%s\n' "${cgo_faults[@]}" | sed 's/^[^:]*://' | sort -u)
+  # shellcheck disable=SC2086
+  cgo_fault_pkg "$d/base" - $fx || { echo "   FAIL control fault-base: $(cat "$d/base/error")"; return 1; }
+  while IFS=$'\t' read -r id gerr gofmt vet base pf build same gr cr; do
+    if [ "$gerr" = 0 ] && [ "$gofmt" = 0 ] && [ "$pf" = 0 ] && [ "$build" = ok ] && [ "$same" = yes ] && [ "$vet" -le "$base" ] 2>/dev/null; then
+      echo "   ok   control fault-base ${id##*/}: unfaulted, every judge passes it (goi 0, gofmt 0, vet $vet/$base, no finding in a plain function, its run ci's: ${gr%% *})"
+    else echo "   FAIL control fault-base ${id##*/}: unfaulted, not every judge passes it (goi $gerr, gofmt $gofmt, vet $vet/$base, plain findings $pf, build $build, same run $same: go $gr; ci $cr)"; bad=1; fi
+  done < "$d/base/judged.tsv"
+  export -f cgo_fault_one cgo_fault_pkg cgo_measure cgo_run cgo_same cgo_outside cgo_findings_in cgo_machine_findings ci_budget arbace_tool
+  export root cc TMPDIR
+  printf '%s\n' "${cgo_faults[@]}" | xargs -P 2 -I{} bash -c 'cgo_fault_one "$1"' _ {} > "$d/rows.txt"
+  # in the table's order
+  for x in "${cgo_faults[@]}"; do grep -F " control fault ${x%%:*} (" "$d/rows.txt"; done
+  return $bad
 }
 
 # cgo_key ID: the file name of ID's row in done/
