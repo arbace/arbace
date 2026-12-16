@@ -419,7 +419,8 @@
                          :else {:e (list 'as (list 'as (:e v) 'u8) t) :t t :fx (:fx v)})
        (some? c) (cond
                    (and (int-t? s) (int-t? t)) (lit (wrap-n c t) t)
-                   (float-t? t) (lit (if (= t 'f32) (double (float (double c))) (double c)) t)
+                   ;; rounded once to f32 with no range check: FLT_MAX's decimal is above Float/MAX_VALUE's double (pr39228)
+                   (float-t? t) (lit (if (= t 'f32) (unchecked-double (unchecked-float (double c))) (double c)) t)
                    (and (float-t? s) (int-t? t)) (let [d (double c)]
                                                    (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.0E18))
                                                      (lit (wrap-n (long d) t) t)
@@ -520,7 +521,7 @@
       (and (some? (:c a)) (some? (:c b)) (float-t? t))
       (let [x (double (:c a)) y (double (:c b))
             r (case h + (+ x y) - (- x y) * (* x y) / (/ x y) (machine! :operator (str h " on floats")))]
-        (lit (if (= t 'f32) (double (float r)) r) t))
+        (lit (if (= t 'f32) (unchecked-double (unchecked-float r)) r) t))
       (float-t? t) {:e (list (rust-op h) (:e a) (:e b)) :t t :fx (fx a b)}
       ;; a shift by a constant: the count masked as ci masks it (Rust's << checks only the count)
       (and shift? (some? (:c b))) (let [[bits] (int-info t)]
@@ -1086,6 +1087,7 @@
                                  "nand" (binary 'bit-xor (binary 'bit-and ov vv r) (lit (wrap-n -1 r) r) r)))))
                        r))))))))))
 
+(declare overflow-value)
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -1114,7 +1116,49 @@
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
-      (if (build/atomic-name b) (atomic-value b op args) (machine! :builtin (str b))))))
+      ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
+      (cond
+        (build/atomic-name b) (atomic-value b op args)
+        ;; __builtin_X that is the library's X (ci's builder calls X by name, build.ae's builtin-aliases): musl's X declared and
+        ;; called as a call of X is (abs and its kin as ci expands them)
+        (and (str/starts-with? b "__builtin_") (contains? build/builtin-aliases (subs b 10)))
+        (let [lib (subs b 10)
+              a (attrs op)
+              t (get-in a [:c.sub [0] :t])
+              ft (if (= :fn (:k (ct t))) (ct t) {:k :fn :params [] :proto false :ret (or (:c.type a) {:k :int})})
+              ak (get abs-kinds lib)]
+          (if (and ak (not (:no-builtin *p*)) (= 1 (count args)) (= ak (:k (ct (:c.type a)))))
+            (abs-value (first args) (scalar-t (:c.type a)))
+            (call-value* op args a {:name lib :t ft} lib ft)))
+        :else (machine! :builtin (str b))))))
+
+(defn- overflow-value
+  "__builtin_OP_overflow(a, b, res) as ci's builder (build.ae's overflow-call; gcc's \"Integer Overflow Builtins\"): the
+  infinitely precise a OP b, its wrap into *res's type stored, true when it does not fit. The exact result in i128 when it
+  fits there (each operand's value signed: its width, one more when unsigned; mul their sum, add and sub one more than the
+  wider), its wrap `e as R`, the overflow `r as i128 != e`; two unsigned 64-bit operands of a mul in u128, where their exact
+  product fits. a, b and res evaluated left to right, as ci's builder."
+  [b [x y p]]
+  (let [op (cond (str/includes? b "add") 'wrapping_add (str/includes? b "sub") 'wrapping_sub :else 'wrapping_mul)
+        x (to-int x 'i32) y (to-int y 'i32)
+        rt (:ptr (:t p))
+        _ (when-not (and (int-t? (:t x)) (int-t? (:t y)) (ptr-t? (:t p)) (int-t? rt) (< (long (first (int-info rt))) 128))
+            (machine! :builtin (str b " of other than integers of 64 bits or less")))
+        eb (fn [t] (let [[n s] (int-info t)] (if s (long n) (inc (long n)))))
+        need (max (long (if (= op 'wrapping_mul) (+ (eb (:t x)) (eb (:t y))) (inc (max (eb (:t x)) (eb (:t y)))))) (eb rt))
+        w (cond (<= need 128) 'i128
+                (and (= op 'wrapping_mul) (not (signed? (:t x))) (not (signed? (:t y)))) 'u128
+                :else (machine! :builtin (str b " of a 64-bit unsigned and a signed operand")))
+        e (fresh! "e") r (fresh! "r") q (fresh! "p")
+        cx (conv x w) cy (conv y w)]
+    (swap! *f* update :unsafe inc)
+    {:e (list 'do
+              (list 'let e (list (symbol (str "." op)) (typed-lit cx) (:e cy)))
+              (list 'let q (:e p))
+              (list 'let r (list 'as e rt))
+              (in-unsafe (list '= (list '* q) r))
+              (list '!= (list 'as r w) e))
+     :t 'bool :fx true}))
 
 (defn- lit-number
   "A literal form's number: a number, a character, a boolean, or C forms' (lit TYPE VALUE)."
@@ -1166,7 +1210,9 @@
                           (:p p) (do (when (:rvalue p) (machine! :shape "the address of a value"))
                                      (when-let [l (:local p)] (swap! *f* update :mut conj l))
                                      (let [f (list '&raw 'mut (or (:sbase p) (:p p)))]
-                                       {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)}))
+                                       ;; a whole static's address: constant, a static's initializer may hold it (§15.3)
+                                       (cond-> {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)}
+                                         (and (:sbase p) (:static p) (not (:fx p))) (assoc :caddr true))))
                           :else (machine! :pointer "an address of no place")))
       "flat.offset" (let [[x y] args
                           h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) '+)
@@ -1216,10 +1262,15 @@
                     (or (ptr-t? (:t x)) (ptr-t? (:t y)))
                     {:e (list h (addr-form x) (addr-form y)) :t 'bool :fx (fx x y)}
                     :else (cmp-value h x y a)))
+      ;; C's a && b && c is one operation, a region for each operand after the first (cstruct; cgo's scf.and)
       ("scf.and" "scf.or") (let [[x] args
-                                [stmts y] (value-of-region (first (regions op)))]
-                            {:e (list (if (= n "scf.and") '&& '||) (cnd x) (:e (block-expr stmts {:e (cnd y) :t 'bool})))
-                             :t 'bool :fx (or (:fx x) (:fx y) (boolean (seq stmts)))})
+                                h (if (= n "scf.and") '&& '||)]
+                            (reduce (fn [acc r]
+                                      (let [[stmts y] (value-of-region r)]
+                                        {:e (list h (:e acc) (:e (block-expr stmts {:e (cnd y) :t 'bool})))
+                                         :t 'bool :fx (or (:fx acc) (:fx y) (boolean (seq stmts)))}))
+                                    {:e (cnd x) :t 'bool :fx (:fx x)}
+                                    (regions op)))
       "scf.if" (let [[c] args t (scalar-t (:c.type a))
                      [s1 v1] (value-of-region (first (regions op)))
                      [s2 v2] (value-of-region (second (regions op)))
@@ -1914,8 +1965,14 @@
 (defn- has-ptr? [r] (cond (vector? r) (has-ptr? (second r)) (or (ptr-t? r) (fnp-t? r)) true
                           (struct-t? r) (some #(has-ptr? (:r %)) (struct-members (:struct r))) :else false))
 
-(defn- const-init? "An initializer's value constant: numbers, string literals, lists of them." [x]
-  (cond (:init-list x) (every? const-init? (:init-list x)) (:str x) true :else (some? (:c x))))
+(defn- const-init? "An initializer's value constant: numbers, string literals, a whole static's address, lists of them." [x]
+  (cond (:init-list x) (every? const-init? (:init-list x)) (:str x) true (:caddr x) true :else (some? (:c x))))
+
+(defn- bare-addrs
+  "An initializer's static addresses out of their unsafe blocks (`&raw mut S` is safe, edition 2024; a static's initializer is
+  no unsafe context of its own)."
+  [x]
+  (cond (:init-list x) (update x :init-list #(mapv bare-addrs %)) (:caddr x) (update x :e strip-unsafe) :else x))
 
 (defn- static-form
   "A file-scope static's item, never written (a Rust static, §15.3): its initializer constant."
@@ -1933,7 +1990,7 @@
                  (let [[stmts x] (value-of-region (first (regions v)))]
                    (when (seq stmts) (machine! :static (str "the static " nm "'s initializer of statements")))
                    (when-not (const-init? x) (machine! :static (str "the static " nm "'s initializer not constant")))
-                   (init-value t r x)))
+                   (init-value t r (bare-addrs x))))
                (init-value t r nil))]
     ;; a static mut when written or its address let out, or when it holds a pointer (a Rust static must be Sync)
     (if (or (contains? (:smut *p*) nm) (has-ptr? r))
@@ -2010,8 +2067,13 @@
                                               {:rung (if (= :P3 (:rung fc)) :S :V) :not-yet true :why (str (name (:machine r)) ": " (:why r))})
                                             r)))])))
             printed (into {} (for [[f r] results :when (:fname r)] [(:name f) r]))
-            ;; the statics the printed functions read, in the order of their first read
-            sforms (try (vec (for [nm (distinct @statics)] (static-form nm (get vars nm))))
+            ;; the statics the printed functions read, in the order of their first read, then those their initializers name (a
+            ;; static's address in another's initializer: pr97421-2), to a fixpoint
+            sforms (try (loop [done [] seen #{}]
+                          (let [nms (remove seen (distinct @statics))]
+                            (if (empty? nms)
+                              done
+                              (recur (into done (for [nm nms] (static-form nm (get vars nm)))) (into seen nms)))))
                         (catch arbace.lang.ExceptionInfo e
                           (if (:c2r/machine (ex-data e)) {:static-why (.getMessage e)} (throw e))))
             ;; V: an unsafe block of its own, or a callee of V (the fixpoint over the call graph, §15.2)

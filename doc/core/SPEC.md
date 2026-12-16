@@ -1727,7 +1727,10 @@ no hoisting into statements as Go needs.
 - **Builtins**: `__builtin_expect` dropped; `clz`, `ctz`, `popcount`, `bswap`, `ffs` the integer methods (`leading_zeros`, ...);
   `memcpy`, `memset`, `memmove`, `memcmp`, `strlen` calls of musl's, as C calls them; `__builtin_unreachable` and `__builtin_trap`
   musl's `abort`; NaN and infinity constants by their bits (`f64::from_bits`); atomics through `AtomicT::from_ptr` (stable
-  since 1.75).
+  since 1.75). A `__builtin_X` that is the library's X (ci's builder's `builtin-aliases`: `__builtin_memcpy`, `__builtin_strncpy`,
+  `__builtin_strlen`, ...) is a call of musl's X, as ci's builder calls it by name. `__builtin_add_overflow`, `_sub_` and
+  `_mul_` as ci's builder (`overflow-call`, gcc's rule for mixed types): the exact result in `i128` (in `u128` for a product of
+  two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`.
 
 ### 15.4 The runtime and the memory
 
@@ -1834,6 +1837,11 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   (`MirUsedCollector::visit_terminator`); rust-front's took only constant callees. mono.ae's walk over the local items and
   `ext-items` (the upstream instances) now take a local's callee too. Probe s09 calls through a local four ways and runs; perlin
   runs equal to ci.
+- **G10, open** (found by c2r's round 6, 2026-12-16, on pr97421-2): a static's initializer naming a value defined nowhere
+  (`static mut f: *mut *mut i32 = &raw mut missing;`) is accepted by rust-front's front and runs (its address 0), where rustc
+  refuses it (E0425). c2r had printed a static whose initializer named a static it did not print (its bug, fixed: the statics
+  named by printed statics' initializers to a fixpoint); the front's acceptance is the gap. Probe s10, a negative control
+  (`expect: refused missing`), fails until it closes.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

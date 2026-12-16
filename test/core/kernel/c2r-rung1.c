@@ -3,7 +3,8 @@
    structured control (loops with break and continue, a switch with fallthrough and ranges, a switch of no fallthrough), local
    arrays, calls in ci's order (arguments right to left), a cast to void and a comma computed for their effects (CR4b's e9e47827a),
    division by a variable (c2r_rt's), the abs family (ci's builtins), a constant shifted by a variable (`1i32.wrapping_shl`), a
-   do-while and a while of a constant false condition (a test of no form: one pass, and none). No static and no float to integer (rust-front's G2 and G4: test/core/kernel/c2r-statics.c). */
+   do-while and a while of a constant false condition (a test of no form: one pass, and none), chains of three or more && and || (one
+   operation, a region an operand after the first: bitfld-9, pr95731, pr97386-1). No static and no float to integer (rust-front's G2 and G4: test/core/kernel/c2r-statics.c). */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -35,6 +36,10 @@ static int plain(unsigned char c) {
 }
 
 static int lsh(int n) { return 1 << n; }
+
+static int chain(int a, int b, int c, long long d) {
+  return (a && b && c) * 1000 + (a && b && c && d < 0) * 100 + (a || b || c) * 10 + (!a || b < 0 || c < 0 || d < 0);
+}
 
 static double mix(float f, double d, int i) { return f * 2 + d / 4 + i; }
 
@@ -69,5 +74,7 @@ int main(void) {
   y++, printf("comma %d\n", y);
   x = (y > 3) ? y * 2 : -y;
   printf("cond %d not %d and %d or %d\n", x, !x, x && y, 0 || y);
+  printf("chain %d %d %d %d %d\n", chain(1, 1, 1, -1), chain(1, 1, 0, -1), chain(0, 0, 1, 1), chain(0, 0, 0, 1), chain(1, 2, 3, 4));
+  printf("chain fx %d %d\n", 1 && x && trace(3), 0 || !x || trace(4));
   return s == 0 ? 1 : 0;
 }
