@@ -53,8 +53,9 @@ jsi_aot_module() {
   [ -d "$pm/js" ] && [ -d "$pm/jsi" ] || { echo "jsi aot: no print of jsi's module at $pm" >&2; return 1; }
   mkdir -p "$m"
   printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod"
-  rm -rf "$m/js" "$m/aotjsi"
+  rm -rf "$m/js" "$m/libm" "$m/aotjsi"
   ln -s "$pm/js" "$m/js"
+  ln -s "$pm/libm" "$m/libm" # queue 675: musl's libm port, whose pow arbace/js/jsmath calls
   mkdir -p "$m/aotjsi"
   for f in "$pm"/jsi/*.go; do
     sed -e '0,/^package main$/s//package aotjsi/' -e 's/^func main() {$/func Main() {/' "$f" > "$m/aotjsi/$(basename "$f")"

@@ -1,0 +1,424 @@
+;; Package jsmath is ECMAScript's Math functions and Number::exponentiate as V8 computes them, bit for bit on every host (queue
+;; 675, 674-Q4 (b): each crop's reference library). The reference is the JS crop's pinned browser, Chromium 159.0.8154.58
+;; (tools/js/chromium-apks.sha256, Alpine's x86-64 build): its DEPS pins V8 at f2f87d7723b0 (15.9.128.52) and llvm-libc at
+;; 885e2a900ba0. V8's src/base/ieee754.cc there is no longer fdlibm but for acosh, asinh and atanh: the rest call llvm-libc's
+;; shared math (third_party/llvm-libc, LIBC_NAMESPACE::shared), and Math.pow is src/numbers/ieee754.cc's math::pow, whose
+;; flag use_std_math_pow is true off AIX (src/flags/flag-definitions.h): the C library's pow, musl's on Alpine.
+;;
+;;   - correctly rounded (llvm-libc's double functions that round correctly): Acos, Asin, Cbrt, Cos, Cosh, Exp, Expm1, Log,
+;;     Log10, Log1p, Log2, Sin, Sinh, Tan, Tanh, computed here in math/big (cr.go);
+;;   - llvm-libc's atan and atan2, 1 ULP, ported as x86-64 without FMA compiles them (atan.go);
+;;   - V8's own fdlibm acosh, asinh and atanh (ieee754.cc; fdlibm's notice below), over the correctly rounded log and log1p;
+;;   - Pow: math::pow's special cases, then musl 1.2.6's pow (go/arbace/libm);
+;;   - Hypot: Math.hypot's Torque builtin (src/builtins/math.tq's MathHypot and FastMathHypot).
+;;
+;; Every floating-point product is a conversion of itself, so that gc never fuses it with a sum (tools/fmacheck).
+;;
+;; acosh, asinh and atanh are adapted from fdlibm (http://www.netlib.org/fdlibm):
+;; ====================================================
+;; Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+;;
+;; Developed at SunSoft, a Sun Microsystems, Inc. business.
+;; Permission to use, copy, modify, and distribute this
+;; software is freely granted, provided that this notice
+;; is preserved.
+;; ====================================================
+;; The original source code covered by the above license above has been modified significantly by Google Inc.
+;; Copyright 2016 the V8 project authors. All rights reserved.
+(in-ns 'go.arbace.js.jsmath) ^{:go/comments [[1 1 "// Package jsmath is ECMAScript's Math functions and Number::exponentiate as V8 computes them, bit for bit on every host (queue"] [2 1 "// 675, 674-Q4 (b): each crop's reference library). The reference is the JS crop's pinned browser, Chromium 159.0.8154.58"] [3 1 "// (tools/js/chromium-apks.sha256, Alpine's x86-64 build): its DEPS pins V8 at f2f87d7723b0 (15.9.128.52) and llvm-libc at"] [4 1 "// 885e2a900ba0. V8's src/base/ieee754.cc there is no longer fdlibm but for acosh, asinh and atanh: the rest call llvm-libc's"] [5 1 "// shared math (third_party/llvm-libc, LIBC_NAMESPACE::shared), and Math.pow is src/numbers/ieee754.cc's math::pow, whose"] [6 1 "// flag use_std_math_pow is true off AIX (src/flags/flag-definitions.h): the C library's pow, musl's on Alpine."] [7 1 "//"] [8 1 "//   - correctly rounded (llvm-libc's double functions that round correctly): Acos, Asin, Cbrt, Cos, Cosh, Exp, Expm1, Log,"] [9 1 "//     Log10, Log1p, Log2, Sin, Sinh, Tan, Tanh, computed here in math/big (cr.go);"] [10 1 "//   - llvm-libc's atan and atan2, 1 ULP, ported as x86-64 without FMA compiles them (atan.go);"] [11 1 "//   - V8's own fdlibm acosh, asinh and atanh (ieee754.cc; fdlibm's notice below), over the correctly rounded log and log1p;"] [12 1 "//   - Pow: math::pow's special cases, then musl 1.2.6's pow (go/arbace/libm);"] [13 1 "//   - Hypot: Math.hypot's Torque builtin (src/builtins/math.tq's MathHypot and FastMathHypot)."] [14 1 "//"] [15 1 "// Every floating-point product is a conversion of itself, so that gc never fuses it with a sum (tools/fmacheck)."] [16 1 "//"] [17 1 "// acosh, asinh and atanh are adapted from fdlibm (http://www.netlib.org/fdlibm):"] [18 1 "// ===================================================="] [19 1 "// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved."] [20 1 "//"] [21 1 "// Developed at SunSoft, a Sun Microsystems, Inc. business."] [22 1 "// Permission to use, copy, modify, and distribute this"] [23 1 "// software is freely granted, provided that this notice"] [24 1 "// is preserved."] [25 1 "// ===================================================="] [26 1 "// The original source code covered by the above license above has been modified significantly by Google Inc."] [27 1 "// Copyright 2016 the V8 project authors. All rights reserved."] [37 1 "// Exp is Math.exp: e^x correctly rounded."] [52 1 "// Expm1 is Math.expm1: e^x - 1 correctly rounded."] [65 1 "// logSpecial is log's value at NaN, below zero, zero and +∞, and whether x is one of them."] [78 1 "// Log is Math.log: ln x correctly rounded."] [86 1 "// Log2 is Math.log2 correctly rounded."] [98 1 "// Log10 is Math.log10 correctly rounded."] [110 1 "// Log1p is Math.log1p: ln(1+x) correctly rounded."] [123 1 "// Sin is Math.sin correctly rounded."] [134 1 "// Cos is Math.cos correctly rounded."] [145 1 "// Tan is Math.tan correctly rounded."] [156 1 "// Asin is Math.asin correctly rounded."] [171 1 "// Acos is Math.acos correctly rounded."] [184 1 "// Sinh is Math.sinh correctly rounded."] [201 1 "// Cosh is Math.cosh correctly rounded."] [214 1 "// Tanh is Math.tanh correctly rounded."] [231 1 "// Cbrt is Math.cbrt correctly rounded."] [243 1 "// Acosh is Math.acosh: V8's acosh (ieee754.cc, fdlibm's e_acosh.c)."] [266 1 "// Asinh is Math.asinh: V8's asinh (ieee754.cc, fdlibm's s_asinh.c)."] [296 1 "// Atanh is Math.atanh: V8's atanh (ieee754.cc, fdlibm's e_atanh.c)."] [328 1 "// Pow is Number::exponentiate's value as V8's math::pow gives it (src/numbers/ieee754.cc): NaN for a NaN exponent and for a"] [329 1 "// base ±1 with an infinite one, x*x for 2, √(x+0) for 1/2 (+∞ for a base ±∞), else the C library's pow, musl's."] [349 1 "// Hypot is Math.hypot's value from its arguments as Numbers (V8's MathHypot: FastMathHypot for up to three, else its"] [350 1 "// Kahan summation), each normalized to the largest."] [419 1 "// float64Max is V8's Float64Max: NaN when either is."]] :go/pos {:name [28 9] :package [28 1]} :go/semis [[80 27] [88 27] [100 27]]} (go/file "jsmath.go" :doc "Package jsmath is ECMAScript's Math functions and Number::exponentiate as V8 computes them, bit for bit on every host (queue\n675, 674-Q4 (b): each crop's reference library). The reference is the JS crop's pinned browser, Chromium 159.0.8154.58\n(tools/js/chromium-apks.sha256, Alpine's x86-64 build): its DEPS pins V8 at f2f87d7723b0 (15.9.128.52) and llvm-libc at\n885e2a900ba0. V8's src/base/ieee754.cc there is no longer fdlibm but for acosh, asinh and atanh: the rest call llvm-libc's\nshared math (third_party/llvm-libc, LIBC_NAMESPACE::shared), and Math.pow is src/numbers/ieee754.cc's math::pow, whose\nflag use_std_math_pow is true off AIX (src/flags/flag-definitions.h): the C library's pow, musl's on Alpine.\n\n  - correctly rounded (llvm-libc's double functions that round correctly): Acos, Asin, Cbrt, Cos, Cosh, Exp, Expm1, Log,\n    Log10, Log1p, Log2, Sin, Sinh, Tan, Tanh, computed here in math/big (cr.go);\n  - llvm-libc's atan and atan2, 1 ULP, ported as x86-64 without FMA compiles them (atan.go);\n  - V8's own fdlibm acosh, asinh and atanh (ieee754.cc; fdlibm's notice below), over the correctly rounded log and log1p;\n  - Pow: math::pow's special cases, then musl 1.2.6's pow (go/arbace/libm);\n  - Hypot: Math.hypot's Torque builtin (src/builtins/math.tq's MathHypot and FastMathHypot).\n\nEvery floating-point product is a conversion of itself, so that gc never fuses it with a sum (tools/fmacheck).\n\nacosh, asinh and atanh are adapted from fdlibm (http://www.netlib.org/fdlibm):\n====================================================\nCopyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n\nDeveloped at SunSoft, a Sun Microsystems, Inc. business.\nPermission to use, copy, modify, and distribute this\nsoftware is freely granted, provided that this notice\nis preserved.\n====================================================\nThe original source code covered by the above license above has been modified significantly by Google Inc.\nCopyright 2016 the V8 project authors. All rights reserved.\n" :imports [
+
+
+    ^{:go/apos {1 [31 2]} :go/pos {:lparen [30 8] :rparen [35 1] :tok-pos [30 1]}} [math "math"]
+    ^{:go/apos {1 [32 2]}} [big "math/big"]
+
+    ^{:go/apos {1 [34 2]}} [libm "arbace/libm"]])
+
+
+
+^{:go/pos {:doc [37 1] :func [38 1] :lbrace [38 29] :rbrace [50 1] :return [49 2]}} (go/func ^{:go/pos {:name-pos [38 6]}} Exp "Exp is Math.exp: e^x correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [38 21]}} float64 :go/pos {:closing [38 19] :opening [38 9]}} [^{:tag ^{:go/pos {:name-pos [38 12]}} float64 :go/pos {:name-pos [38 10]}} x]
+  ^{:go/pos {:lbrace [39 9] :rbrace [48 2] :switch [39 2]}} (switch
+    ^{:go/pos {:case [40 2] :colon [40 38]}} (case [^{:go/pos {:lparen [40 17] :rparen [40 19]}} (^{:go/pos {:dot [40 11] :name-pos [40 12] :x-pos [40 7]}} math/IsNaN ^{:go/pos {:name-pos [40 18]}} x) ^{:go/apos {2 [40 36]} :go/pos {:lparen [40 32] :rparen [40 37]}} (^{:go/pos {:dot [40 26] :name-pos [40 27] :x-pos [40 22]}} math/IsInf ^{:go/pos {:name-pos [40 33]}} x 1)]
+      ^{:go/pos {:return [41 3]}} (return ^{:go/pos {:name-pos [41 10]}} x))
+    ^{:go/pos {:case [42 2] :colon [42 14]}} (case [^{:go/apos {2 [42 11]} :go/pos {:op-pos [42 9]}} (> ^{:go/pos {:name-pos [42 7]}} x 710)]
+      ^{:go/pos {:return [43 3]}} (return ^{:go/apos {1 [43 19]} :go/pos {:lparen [43 18] :rparen [43 20]}} (^{:go/pos {:dot [43 14] :name-pos [43 15] :x-pos [43 10]}} math/Inf 1)))
+    ^{:go/pos {:case [44 2] :colon [44 15]}} (case [^{:go/apos {2 [44 11]} :go/pos {:op-pos [44 9]}} (< ^{:go/pos {:name-pos [44 7]}} x -746)]
+      ^{:go/apos {1 [45 10]} :go/pos {:return [45 3]}} (return 0))
+    ^{:go/pos {:case [46 2] :colon [46 13]}} (case [^{:go/apos {2 [46 12]} :go/pos {:op-pos [46 9]}} (== ^{:go/pos {:name-pos [46 7]}} x 0)]
+      ^{:go/apos {1 [47 10]} :go/pos {:return [47 3]}} (return 1)))
+
+  ^{:go/pos {:lparen [49 25] :rparen [49 35]}} (^{:go/pos {:name-pos [49 9]}} correctlyRounded ^{:go/pos {:name-pos [49 26]}} x ^{:go/pos {:name-pos [49 29]}} expBig))
+
+
+
+^{:go/pos {:doc [52 1] :func [53 1] :lbrace [53 31] :rbrace [63 1] :return [62 2]}} (go/func ^{:go/pos {:name-pos [53 6]}} Expm1 "Expm1 is Math.expm1: e^x - 1 correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [53 23]}} float64 :go/pos {:closing [53 21] :opening [53 11]}} [^{:tag ^{:go/pos {:name-pos [53 14]}} float64 :go/pos {:name-pos [53 12]}} x]
+  ^{:go/pos {:lbrace [54 9] :rbrace [61 2] :switch [54 2]}} (switch
+    ^{:go/pos {:case [55 2] :colon [55 46]}} (case [^{:go/pos {:lparen [55 17] :rparen [55 19]}} (^{:go/pos {:dot [55 11] :name-pos [55 12] :x-pos [55 7]}} math/IsNaN ^{:go/pos {:name-pos [55 18]}} x) ^{:go/apos {2 [55 36]} :go/pos {:lparen [55 32] :rparen [55 37]}} (^{:go/pos {:dot [55 26] :name-pos [55 27] :x-pos [55 22]}} math/IsInf ^{:go/pos {:name-pos [55 33]}} x 1) ^{:go/apos {2 [55 45]} :go/pos {:op-pos [55 42]}} (== ^{:go/pos {:name-pos [55 40]}} x 0)]
+      ^{:go/pos {:return [56 3]}} (return ^{:go/pos {:name-pos [56 10]}} x))
+    ^{:go/pos {:case [57 2] :colon [57 14]}} (case [^{:go/apos {2 [57 11]} :go/pos {:op-pos [57 9]}} (> ^{:go/pos {:name-pos [57 7]}} x 710)]
+      ^{:go/pos {:return [58 3]}} (return ^{:go/apos {1 [58 19]} :go/pos {:lparen [58 18] :rparen [58 20]}} (^{:go/pos {:dot [58 14] :name-pos [58 15] :x-pos [58 10]}} math/Inf 1)))
+    ^{:go/pos {:case [59 2] :colon [59 14]}} (case [^{:go/apos {2 [59 11]} :go/pos {:op-pos [59 9]}} (< ^{:go/pos {:name-pos [59 7]}} x -50)]
+      ^{:go/apos {1 [60 10]} :go/pos {:return [60 3]}} (return -1)))
+
+  ^{:go/pos {:lparen [62 25] :rparen [62 37]}} (^{:go/pos {:name-pos [62 9]}} correctlyRounded ^{:go/pos {:name-pos [62 26]}} x ^{:go/pos {:name-pos [62 29]}} expm1Big))
+
+
+
+^{:go/pos {:doc [65 1] :func [66 1] :lbrace [66 44] :rbrace [76 1]}} (go/func ^{:go/pos {:name-pos [66 6]}} logSpecial "logSpecial is log's value at NaN, below zero, zero and +∞, and whether x is one of them.\n" ^{:go/pos {:closing [66 26] :opening [66 16]}} [^{:tag ^{:go/pos {:name-pos [66 19]}} float64 :go/pos {:name-pos [66 17]}} x] :results ^{:go/pos {:closing [66 42] :opening [66 28]}} [^{:go/pos {:name-pos [66 29]}} float64 ^{:go/pos {:name-pos [66 38]}} bool]
+  ^{:go/pos {:lbrace [67 9] :rbrace [74 2] :switch [67 2]}} (switch
+    ^{:go/pos {:case [68 2] :colon [68 27]}} (case [^{:go/pos {:lparen [68 17] :rparen [68 19]}} (^{:go/pos {:dot [68 11] :name-pos [68 12] :x-pos [68 7]}} math/IsNaN ^{:go/pos {:name-pos [68 18]}} x) ^{:go/apos {2 [68 26]} :go/pos {:op-pos [68 24]}} (< ^{:go/pos {:name-pos [68 22]}} x 0)]
+      ^{:go/apos {2 [69 22]} :go/pos {:return [69 3]}} (return ^{:go/pos {:lparen [69 18] :rparen [69 19]}} (^{:go/pos {:dot [69 14] :name-pos [69 15] :x-pos [69 10]}} math/NaN) true))
+    ^{:go/pos {:case [70 2] :colon [70 13]}} (case [^{:go/apos {2 [70 12]} :go/pos {:op-pos [70 9]}} (== ^{:go/pos {:name-pos [70 7]}} x 0)]
+      ^{:go/apos {2 [71 24]} :go/pos {:return [71 3]}} (return ^{:go/apos {1 [71 19]} :go/pos {:lparen [71 18] :rparen [71 21]}} (^{:go/pos {:dot [71 14] :name-pos [71 15] :x-pos [71 10]}} math/Inf -1) true))
+    ^{:go/pos {:case [72 2] :colon [72 23]}} (case [^{:go/apos {2 [72 21]} :go/pos {:lparen [72 17] :rparen [72 22]}} (^{:go/pos {:dot [72 11] :name-pos [72 12] :x-pos [72 7]}} math/IsInf ^{:go/pos {:name-pos [72 18]}} x 1)]
+      ^{:go/apos {2 [73 13]} :go/pos {:return [73 3]}} (return ^{:go/pos {:name-pos [73 10]}} x true)))
+
+  ^{:go/apos {1 [75 9] 2 [75 12]} :go/pos {:return [75 2]}} (return 0 false))
+
+
+
+^{:go/pos {:doc [78 1] :func [79 1] :lbrace [79 29] :rbrace [84 1] :return [83 2]}} (go/func ^{:go/pos {:name-pos [79 6]}} Log "Log is Math.log: ln x correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [79 21]}} float64 :go/pos {:closing [79 19] :opening [79 9]}} [^{:tag ^{:go/pos {:name-pos [79 12]}} float64 :go/pos {:name-pos [79 10]}} x]
+  ^{:go/pos {:if [80 2] :lbrace [80 32] :rbrace [82 2]}} (when [^{:go/pos {:tok-pos [80 11]}} (values ^{:go/pos {:name-pos [80 5]}} v ^{:go/pos {:name-pos [80 8]}} ok) ^{:go/pos {:lparen [80 24] :rparen [80 26]}} (^{:go/pos {:name-pos [80 14]}} logSpecial ^{:go/pos {:name-pos [80 25]}} x)] ^{:go/pos {:name-pos [80 29]}} ok
+    ^{:go/pos {:return [81 3]}} (return ^{:go/pos {:name-pos [81 10]}} v))
+
+  ^{:go/pos {:lparen [83 25] :rparen [83 35]}} (^{:go/pos {:name-pos [83 9]}} correctlyRounded ^{:go/pos {:name-pos [83 26]}} x ^{:go/pos {:name-pos [83 29]}} logBig))
+
+
+
+^{:go/pos {:doc [86 1] :func [87 1] :lbrace [87 30] :rbrace [96 1] :return [91 2]}} (go/func ^{:go/pos {:name-pos [87 6]}} Log2 "Log2 is Math.log2 correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [87 22]}} float64 :go/pos {:closing [87 20] :opening [87 10]}} [^{:tag ^{:go/pos {:name-pos [87 13]}} float64 :go/pos {:name-pos [87 11]}} x]
+  ^{:go/pos {:if [88 2] :lbrace [88 32] :rbrace [90 2]}} (when [^{:go/pos {:tok-pos [88 11]}} (values ^{:go/pos {:name-pos [88 5]}} v ^{:go/pos {:name-pos [88 8]}} ok) ^{:go/pos {:lparen [88 24] :rparen [88 26]}} (^{:go/pos {:name-pos [88 14]}} logSpecial ^{:go/pos {:name-pos [88 25]}} x)] ^{:go/pos {:name-pos [88 29]}} ok
+    ^{:go/pos {:return [89 3]}} (return ^{:go/pos {:name-pos [89 10]}} v))
+
+  ^{:go/pos {:lparen [91 25] :rparen [95 3]}} (^{:go/pos {:name-pos [91 9]}} correctlyRounded ^{:go/pos {:name-pos [91 26]}} x ^{:go/pos {:func [91 29] :lbrace [91 70] :rbrace [95 2] :return [94 3]}} (fn ^{:tag ^{:go/pos {:star [91 59]}} (* ^{:go/pos {:dot [91 63] :name-pos [91 64] :x-pos [91 60]}} big/Float) :go/pos {:closing [91 57] :opening [91 33]}} [^{:tag ^{:go/pos {:star [91 36]}} (* ^{:go/pos {:dot [91 40] :name-pos [91 41] :x-pos [91 37]}} big/Float) :go/pos {:name-pos [91 34]}} x ^{:tag ^{:go/pos {:name-pos [91 53]}} uint :go/pos {:name-pos [91 48]}} prec]
+      (let [^{:go/pos {:name-pos [92 3] :tok-pos [92 5]}} l ^{:go/pos {:lparen [92 14] :rparen [92 24]}} (^{:go/pos {:name-pos [92 8]}} logBig ^{:go/pos {:name-pos [92 15]}} x ^{:go/apos {2 [92 23]} :go/pos {:op-pos [92 22]}} (+ ^{:go/pos {:name-pos [92 18]}} prec 8))
+          ^{:go/pos {:tok-pos [93 13]}} (values ^{:go/pos {:name-pos [93 3]}} _ ^{:go/pos {:name-pos [93 6]}} ln2 ^{:go/pos {:name-pos [93 11]}} _) ^{:go/pos {:lparen [93 25] :rparen [93 35]}} (^{:go/pos {:name-pos [93 16]}} constants ^{:go/apos {2 [93 33]} :go/pos {:op-pos [93 31]}} (+ ^{:go/pos {:name-pos [93 26]}} prec 16))]
+        ^{:go/pos {:dot [94 11] :lparen [94 15] :name-pos [94 12] :rparen [94 22]}} (.Quo ^{:go/pos {:name-pos [94 10]}} l ^{:go/pos {:name-pos [94 16]}} l ^{:go/pos {:name-pos [94 19]}} ln2)))))
+
+
+
+
+^{:go/pos {:doc [98 1] :func [99 1] :lbrace [99 31] :rbrace [108 1] :return [103 2]}} (go/func ^{:go/pos {:name-pos [99 6]}} Log10 "Log10 is Math.log10 correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [99 23]}} float64 :go/pos {:closing [99 21] :opening [99 11]}} [^{:tag ^{:go/pos {:name-pos [99 14]}} float64 :go/pos {:name-pos [99 12]}} x]
+  ^{:go/pos {:if [100 2] :lbrace [100 32] :rbrace [102 2]}} (when [^{:go/pos {:tok-pos [100 11]}} (values ^{:go/pos {:name-pos [100 5]}} v ^{:go/pos {:name-pos [100 8]}} ok) ^{:go/pos {:lparen [100 24] :rparen [100 26]}} (^{:go/pos {:name-pos [100 14]}} logSpecial ^{:go/pos {:name-pos [100 25]}} x)] ^{:go/pos {:name-pos [100 29]}} ok
+    ^{:go/pos {:return [101 3]}} (return ^{:go/pos {:name-pos [101 10]}} v))
+
+  ^{:go/pos {:lparen [103 25] :rparen [107 3]}} (^{:go/pos {:name-pos [103 9]}} correctlyRounded ^{:go/pos {:name-pos [103 26]}} x ^{:go/pos {:func [103 29] :lbrace [103 70] :rbrace [107 2] :return [106 3]}} (fn ^{:tag ^{:go/pos {:star [103 59]}} (* ^{:go/pos {:dot [103 63] :name-pos [103 64] :x-pos [103 60]}} big/Float) :go/pos {:closing [103 57] :opening [103 33]}} [^{:tag ^{:go/pos {:star [103 36]}} (* ^{:go/pos {:dot [103 40] :name-pos [103 41] :x-pos [103 37]}} big/Float) :go/pos {:name-pos [103 34]}} x ^{:tag ^{:go/pos {:name-pos [103 53]}} uint :go/pos {:name-pos [103 48]}} prec]
+      (let [^{:go/pos {:name-pos [104 3] :tok-pos [104 5]}} l ^{:go/pos {:lparen [104 14] :rparen [104 24]}} (^{:go/pos {:name-pos [104 8]}} logBig ^{:go/pos {:name-pos [104 15]}} x ^{:go/apos {2 [104 23]} :go/pos {:op-pos [104 22]}} (+ ^{:go/pos {:name-pos [104 18]}} prec 8))
+          ^{:go/pos {:tok-pos [105 14]}} (values ^{:go/pos {:name-pos [105 3]}} _ ^{:go/pos {:name-pos [105 6]}} _ ^{:go/pos {:name-pos [105 9]}} ln10) ^{:go/pos {:lparen [105 26] :rparen [105 36]}} (^{:go/pos {:name-pos [105 17]}} constants ^{:go/apos {2 [105 34]} :go/pos {:op-pos [105 32]}} (+ ^{:go/pos {:name-pos [105 27]}} prec 16))]
+        ^{:go/pos {:dot [106 11] :lparen [106 15] :name-pos [106 12] :rparen [106 23]}} (.Quo ^{:go/pos {:name-pos [106 10]}} l ^{:go/pos {:name-pos [106 16]}} l ^{:go/pos {:name-pos [106 19]}} ln10)))))
+
+
+
+
+^{:go/pos {:doc [110 1] :func [111 1] :lbrace [111 31] :rbrace [121 1] :return [120 2]}} (go/func ^{:go/pos {:name-pos [111 6]}} Log1p "Log1p is Math.log1p: ln(1+x) correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [111 23]}} float64 :go/pos {:closing [111 21] :opening [111 11]}} [^{:tag ^{:go/pos {:name-pos [111 14]}} float64 :go/pos {:name-pos [111 12]}} x]
+  ^{:go/pos {:lbrace [112 9] :rbrace [119 2] :switch [112 2]}} (switch
+    ^{:go/pos {:case [113 2] :colon [113 28]}} (case [^{:go/pos {:lparen [113 17] :rparen [113 19]}} (^{:go/pos {:dot [113 11] :name-pos [113 12] :x-pos [113 7]}} math/IsNaN ^{:go/pos {:name-pos [113 18]}} x) ^{:go/apos {2 [113 26]} :go/pos {:op-pos [113 24]}} (< ^{:go/pos {:name-pos [113 22]}} x -1)]
+      ^{:go/pos {:return [114 3]}} (return ^{:go/pos {:lparen [114 18] :rparen [114 19]}} (^{:go/pos {:dot [114 14] :name-pos [114 15] :x-pos [114 10]}} math/NaN)))
+    ^{:go/pos {:case [115 2] :colon [115 14]}} (case [^{:go/apos {2 [115 12]} :go/pos {:op-pos [115 9]}} (== ^{:go/pos {:name-pos [115 7]}} x -1)]
+      ^{:go/pos {:return [116 3]}} (return ^{:go/apos {1 [116 19]} :go/pos {:lparen [116 18] :rparen [116 21]}} (^{:go/pos {:dot [116 14] :name-pos [116 15] :x-pos [116 10]}} math/Inf -1)))
+    ^{:go/pos {:case [117 2] :colon [117 31]}} (case [^{:go/apos {2 [117 12]} :go/pos {:op-pos [117 9]}} (== ^{:go/pos {:name-pos [117 7]}} x 0) ^{:go/apos {2 [117 29]} :go/pos {:lparen [117 25] :rparen [117 30]}} (^{:go/pos {:dot [117 19] :name-pos [117 20] :x-pos [117 15]}} math/IsInf ^{:go/pos {:name-pos [117 26]}} x 1)]
+      ^{:go/pos {:return [118 3]}} (return ^{:go/pos {:name-pos [118 10]}} x)))
+
+  ^{:go/pos {:lparen [120 25] :rparen [120 37]}} (^{:go/pos {:name-pos [120 9]}} correctlyRounded ^{:go/pos {:name-pos [120 26]}} x ^{:go/pos {:name-pos [120 29]}} log1pBig))
+
+
+
+^{:go/pos {:doc [123 1] :func [124 1] :lbrace [124 29] :rbrace [132 1] :return [131 2]}} (go/func ^{:go/pos {:name-pos [124 6]}} Sin "Sin is Math.sin correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [124 21]}} float64 :go/pos {:closing [124 19] :opening [124 9]}} [^{:tag ^{:go/pos {:name-pos [124 12]}} float64 :go/pos {:name-pos [124 10]}} x]
+  ^{:go/pos {:lbrace [125 9] :rbrace [130 2] :switch [125 2]}} (switch
+    ^{:go/pos {:case [126 2] :colon [126 38]}} (case [^{:go/pos {:lparen [126 17] :rparen [126 19]}} (^{:go/pos {:dot [126 11] :name-pos [126 12] :x-pos [126 7]}} math/IsNaN ^{:go/pos {:name-pos [126 18]}} x) ^{:go/apos {2 [126 36]} :go/pos {:lparen [126 32] :rparen [126 37]}} (^{:go/pos {:dot [126 26] :name-pos [126 27] :x-pos [126 22]}} math/IsInf ^{:go/pos {:name-pos [126 33]}} x 0)]
+      ^{:go/pos {:return [127 3]}} (return ^{:go/pos {:lparen [127 18] :rparen [127 19]}} (^{:go/pos {:dot [127 14] :name-pos [127 15] :x-pos [127 10]}} math/NaN)))
+    ^{:go/pos {:case [128 2] :colon [128 13]}} (case [^{:go/apos {2 [128 12]} :go/pos {:op-pos [128 9]}} (== ^{:go/pos {:name-pos [128 7]}} x 0)]
+      ^{:go/pos {:return [129 3]}} (return ^{:go/pos {:name-pos [129 10]}} x)))
+
+  ^{:go/pos {:lparen [131 25] :rparen [131 35]}} (^{:go/pos {:name-pos [131 9]}} correctlyRounded ^{:go/pos {:name-pos [131 26]}} x ^{:go/pos {:name-pos [131 29]}} sinBig))
+
+
+
+^{:go/pos {:doc [134 1] :func [135 1] :lbrace [135 29] :rbrace [143 1] :return [142 2]}} (go/func ^{:go/pos {:name-pos [135 6]}} Cos "Cos is Math.cos correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [135 21]}} float64 :go/pos {:closing [135 19] :opening [135 9]}} [^{:tag ^{:go/pos {:name-pos [135 12]}} float64 :go/pos {:name-pos [135 10]}} x]
+  ^{:go/pos {:lbrace [136 9] :rbrace [141 2] :switch [136 2]}} (switch
+    ^{:go/pos {:case [137 2] :colon [137 38]}} (case [^{:go/pos {:lparen [137 17] :rparen [137 19]}} (^{:go/pos {:dot [137 11] :name-pos [137 12] :x-pos [137 7]}} math/IsNaN ^{:go/pos {:name-pos [137 18]}} x) ^{:go/apos {2 [137 36]} :go/pos {:lparen [137 32] :rparen [137 37]}} (^{:go/pos {:dot [137 26] :name-pos [137 27] :x-pos [137 22]}} math/IsInf ^{:go/pos {:name-pos [137 33]}} x 0)]
+      ^{:go/pos {:return [138 3]}} (return ^{:go/pos {:lparen [138 18] :rparen [138 19]}} (^{:go/pos {:dot [138 14] :name-pos [138 15] :x-pos [138 10]}} math/NaN)))
+    ^{:go/pos {:case [139 2] :colon [139 13]}} (case [^{:go/apos {2 [139 12]} :go/pos {:op-pos [139 9]}} (== ^{:go/pos {:name-pos [139 7]}} x 0)]
+      ^{:go/apos {1 [140 10]} :go/pos {:return [140 3]}} (return 1)))
+
+  ^{:go/pos {:lparen [142 25] :rparen [142 35]}} (^{:go/pos {:name-pos [142 9]}} correctlyRounded ^{:go/pos {:name-pos [142 26]}} x ^{:go/pos {:name-pos [142 29]}} cosBig))
+
+
+
+^{:go/pos {:doc [145 1] :func [146 1] :lbrace [146 29] :rbrace [154 1] :return [153 2]}} (go/func ^{:go/pos {:name-pos [146 6]}} Tan "Tan is Math.tan correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [146 21]}} float64 :go/pos {:closing [146 19] :opening [146 9]}} [^{:tag ^{:go/pos {:name-pos [146 12]}} float64 :go/pos {:name-pos [146 10]}} x]
+  ^{:go/pos {:lbrace [147 9] :rbrace [152 2] :switch [147 2]}} (switch
+    ^{:go/pos {:case [148 2] :colon [148 38]}} (case [^{:go/pos {:lparen [148 17] :rparen [148 19]}} (^{:go/pos {:dot [148 11] :name-pos [148 12] :x-pos [148 7]}} math/IsNaN ^{:go/pos {:name-pos [148 18]}} x) ^{:go/apos {2 [148 36]} :go/pos {:lparen [148 32] :rparen [148 37]}} (^{:go/pos {:dot [148 26] :name-pos [148 27] :x-pos [148 22]}} math/IsInf ^{:go/pos {:name-pos [148 33]}} x 0)]
+      ^{:go/pos {:return [149 3]}} (return ^{:go/pos {:lparen [149 18] :rparen [149 19]}} (^{:go/pos {:dot [149 14] :name-pos [149 15] :x-pos [149 10]}} math/NaN)))
+    ^{:go/pos {:case [150 2] :colon [150 13]}} (case [^{:go/apos {2 [150 12]} :go/pos {:op-pos [150 9]}} (== ^{:go/pos {:name-pos [150 7]}} x 0)]
+      ^{:go/pos {:return [151 3]}} (return ^{:go/pos {:name-pos [151 10]}} x)))
+
+  ^{:go/pos {:lparen [153 25] :rparen [153 35]}} (^{:go/pos {:name-pos [153 9]}} correctlyRounded ^{:go/pos {:name-pos [153 26]}} x ^{:go/pos {:name-pos [153 29]}} tanBig))
+
+
+
+^{:go/pos {:doc [156 1] :func [157 1] :lbrace [157 30] :rbrace [169 1] :return [168 2]}} (go/func ^{:go/pos {:name-pos [157 6]}} Asin "Asin is Math.asin correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [157 22]}} float64 :go/pos {:closing [157 20] :opening [157 10]}} [^{:tag ^{:go/pos {:name-pos [157 13]}} float64 :go/pos {:name-pos [157 11]}} x]
+  ^{:go/pos {:lbrace [158 9] :rbrace [167 2] :switch [158 2]}} (switch
+    ^{:go/pos {:case [159 2] :colon [159 35]}} (case [^{:go/pos {:lparen [159 17] :rparen [159 19]}} (^{:go/pos {:dot [159 11] :name-pos [159 12] :x-pos [159 7]}} math/IsNaN ^{:go/pos {:name-pos [159 18]}} x) ^{:go/apos {2 [159 26]} :go/pos {:op-pos [159 24]}} (> ^{:go/pos {:name-pos [159 22]}} x 1) ^{:go/apos {2 [159 33]} :go/pos {:op-pos [159 31]}} (< ^{:go/pos {:name-pos [159 29]}} x -1)]
+      ^{:go/pos {:return [160 3]}} (return ^{:go/pos {:lparen [160 18] :rparen [160 19]}} (^{:go/pos {:dot [160 14] :name-pos [160 15] :x-pos [160 10]}} math/NaN)))
+    ^{:go/pos {:case [161 2] :colon [161 13]}} (case [^{:go/apos {2 [161 12]} :go/pos {:op-pos [161 9]}} (== ^{:go/pos {:name-pos [161 7]}} x 0)]
+      ^{:go/pos {:return [162 3]}} (return ^{:go/pos {:name-pos [162 10]}} x))
+    ^{:go/pos {:case [163 2] :colon [163 13]}} (case [^{:go/apos {2 [163 12]} :go/pos {:op-pos [163 9]}} (== ^{:go/pos {:name-pos [163 7]}} x 1)]
+      ^{:go/pos {:return [164 3]}} (return ^{:go/pos {:lparen [164 26] :rparen [164 39]}} (^{:go/pos {:name-pos [164 10]}} correctlyRounded ^{:go/pos {:name-pos [164 27]}} x ^{:go/pos {:name-pos [164 30]}} halfPiBig)))
+    ^{:go/pos {:case [165 2] :colon [165 14]}} (case [^{:go/apos {2 [165 12]} :go/pos {:op-pos [165 9]}} (== ^{:go/pos {:name-pos [165 7]}} x -1)]
+      ^{:go/pos {:return [166 3]}} (return ^{:go/pos {:op-pos [166 10]}} (- ^{:go/pos {:lparen [166 27] :rparen [166 40]}} (^{:go/pos {:name-pos [166 11]}} correctlyRounded ^{:go/pos {:name-pos [166 28]}} x ^{:go/pos {:name-pos [166 31]}} halfPiBig)))))
+
+  ^{:go/pos {:lparen [168 25] :rparen [168 36]}} (^{:go/pos {:name-pos [168 9]}} correctlyRounded ^{:go/pos {:name-pos [168 26]}} x ^{:go/pos {:name-pos [168 29]}} asinBig))
+
+
+
+^{:go/pos {:doc [171 1] :func [172 1] :lbrace [172 30] :rbrace [182 1] :return [181 2]}} (go/func ^{:go/pos {:name-pos [172 6]}} Acos "Acos is Math.acos correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [172 22]}} float64 :go/pos {:closing [172 20] :opening [172 10]}} [^{:tag ^{:go/pos {:name-pos [172 13]}} float64 :go/pos {:name-pos [172 11]}} x]
+  ^{:go/pos {:lbrace [173 9] :rbrace [180 2] :switch [173 2]}} (switch
+    ^{:go/pos {:case [174 2] :colon [174 35]}} (case [^{:go/pos {:lparen [174 17] :rparen [174 19]}} (^{:go/pos {:dot [174 11] :name-pos [174 12] :x-pos [174 7]}} math/IsNaN ^{:go/pos {:name-pos [174 18]}} x) ^{:go/apos {2 [174 26]} :go/pos {:op-pos [174 24]}} (> ^{:go/pos {:name-pos [174 22]}} x 1) ^{:go/apos {2 [174 33]} :go/pos {:op-pos [174 31]}} (< ^{:go/pos {:name-pos [174 29]}} x -1)]
+      ^{:go/pos {:return [175 3]}} (return ^{:go/pos {:lparen [175 18] :rparen [175 19]}} (^{:go/pos {:dot [175 14] :name-pos [175 15] :x-pos [175 10]}} math/NaN)))
+    ^{:go/pos {:case [176 2] :colon [176 13]}} (case [^{:go/apos {2 [176 12]} :go/pos {:op-pos [176 9]}} (== ^{:go/pos {:name-pos [176 7]}} x 1)]
+      ^{:go/apos {1 [177 10]} :go/pos {:return [177 3]}} (return 0))
+    ^{:go/pos {:case [178 2] :colon [178 14]}} (case [^{:go/apos {2 [178 12]} :go/pos {:op-pos [178 9]}} (== ^{:go/pos {:name-pos [178 7]}} x -1)]
+      ^{:go/pos {:return [179 3]}} (return ^{:go/pos {:lparen [179 26] :rparen [179 35]}} (^{:go/pos {:name-pos [179 10]}} correctlyRounded ^{:go/pos {:name-pos [179 27]}} x ^{:go/pos {:name-pos [179 30]}} piBig))))
+
+  ^{:go/pos {:lparen [181 25] :rparen [181 36]}} (^{:go/pos {:name-pos [181 9]}} correctlyRounded ^{:go/pos {:name-pos [181 26]}} x ^{:go/pos {:name-pos [181 29]}} acosBig))
+
+
+
+^{:go/pos {:doc [184 1] :func [185 1] :lbrace [185 30] :rbrace [199 1] :return [198 2]}} (go/func ^{:go/pos {:name-pos [185 6]}} Sinh "Sinh is Math.sinh correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [185 22]}} float64 :go/pos {:closing [185 20] :opening [185 10]}} [^{:tag ^{:go/pos {:name-pos [185 13]}} float64 :go/pos {:name-pos [185 11]}} x]
+  ^{:go/pos {:lbrace [186 9] :rbrace [193 2] :switch [186 2]}} (switch
+    ^{:go/pos {:case [187 2] :colon [187 46]}} (case [^{:go/pos {:lparen [187 17] :rparen [187 19]}} (^{:go/pos {:dot [187 11] :name-pos [187 12] :x-pos [187 7]}} math/IsNaN ^{:go/pos {:name-pos [187 18]}} x) ^{:go/apos {2 [187 36]} :go/pos {:lparen [187 32] :rparen [187 37]}} (^{:go/pos {:dot [187 26] :name-pos [187 27] :x-pos [187 22]}} math/IsInf ^{:go/pos {:name-pos [187 33]}} x 0) ^{:go/apos {2 [187 45]} :go/pos {:op-pos [187 42]}} (== ^{:go/pos {:name-pos [187 40]}} x 0)]
+      ^{:go/pos {:return [188 3]}} (return ^{:go/pos {:name-pos [188 10]}} x))
+    ^{:go/pos {:case [189 2] :colon [189 14]}} (case [^{:go/apos {2 [189 11]} :go/pos {:op-pos [189 9]}} (> ^{:go/pos {:name-pos [189 7]}} x 711)]
+      ^{:go/pos {:return [190 3]}} (return ^{:go/apos {1 [190 19]} :go/pos {:lparen [190 18] :rparen [190 20]}} (^{:go/pos {:dot [190 14] :name-pos [190 15] :x-pos [190 10]}} math/Inf 1)))
+    ^{:go/pos {:case [191 2] :colon [191 15]}} (case [^{:go/apos {2 [191 11]} :go/pos {:op-pos [191 9]}} (< ^{:go/pos {:name-pos [191 7]}} x -711)]
+      ^{:go/pos {:return [192 3]}} (return ^{:go/apos {1 [192 19]} :go/pos {:lparen [192 18] :rparen [192 21]}} (^{:go/pos {:dot [192 14] :name-pos [192 15] :x-pos [192 10]}} math/Inf -1))))
+
+  (let [^{:go/pos {:name-pos [194 2] :tok-pos [194 4]}} v ^{:go/pos {:lparen [194 23] :rparen [194 34]}} (^{:go/pos {:name-pos [194 7]}} correctlyRounded ^{:go/pos {:name-pos [194 24]}} x ^{:go/pos {:name-pos [194 27]}} sinhBig)]
+    ^{:go/pos {:if [195 2] :lbrace [195 11] :rbrace [197 2]}} (when ^{:go/apos {2 [195 9]} :go/pos {:op-pos [195 7]}} (< ^{:go/pos {:name-pos [195 5]}} x 0)
+      ^{:go/pos {:return [196 3]}} (return ^{:go/pos {:op-pos [196 10]}} (- ^{:go/pos {:name-pos [196 11]}} v)))
+
+    ^{:go/pos {:name-pos [198 9]}} v))
+
+
+
+^{:go/pos {:doc [201 1] :func [202 1] :lbrace [202 30] :rbrace [212 1] :return [211 2]}} (go/func ^{:go/pos {:name-pos [202 6]}} Cosh "Cosh is Math.cosh correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [202 22]}} float64 :go/pos {:closing [202 20] :opening [202 10]}} [^{:tag ^{:go/pos {:name-pos [202 13]}} float64 :go/pos {:name-pos [202 11]}} x]
+  ^{:go/pos {:lbrace [203 9] :rbrace [210 2] :switch [203 2]}} (switch
+    ^{:go/pos {:case [204 2] :colon [204 20]}} (case [^{:go/pos {:lparen [204 17] :rparen [204 19]}} (^{:go/pos {:dot [204 11] :name-pos [204 12] :x-pos [204 7]}} math/IsNaN ^{:go/pos {:name-pos [204 18]}} x)]
+      ^{:go/pos {:return [205 3]}} (return ^{:go/pos {:name-pos [205 10]}} x))
+    ^{:go/pos {:case [206 2] :colon [206 42]}} (case [^{:go/apos {2 [206 21]} :go/pos {:lparen [206 17] :rparen [206 22]}} (^{:go/pos {:dot [206 11] :name-pos [206 12] :x-pos [206 7]}} math/IsInf ^{:go/pos {:name-pos [206 18]}} x 0) ^{:go/apos {2 [206 29]} :go/pos {:op-pos [206 27]}} (> ^{:go/pos {:name-pos [206 25]}} x 711) ^{:go/apos {2 [206 38]} :go/pos {:op-pos [206 36]}} (< ^{:go/pos {:name-pos [206 34]}} x -711)]
+      ^{:go/pos {:return [207 3]}} (return ^{:go/apos {1 [207 19]} :go/pos {:lparen [207 18] :rparen [207 20]}} (^{:go/pos {:dot [207 14] :name-pos [207 15] :x-pos [207 10]}} math/Inf 1)))
+    ^{:go/pos {:case [208 2] :colon [208 13]}} (case [^{:go/apos {2 [208 12]} :go/pos {:op-pos [208 9]}} (== ^{:go/pos {:name-pos [208 7]}} x 0)]
+      ^{:go/apos {1 [209 10]} :go/pos {:return [209 3]}} (return 1)))
+
+  ^{:go/pos {:lparen [211 25] :rparen [211 36]}} (^{:go/pos {:name-pos [211 9]}} correctlyRounded ^{:go/pos {:name-pos [211 26]}} x ^{:go/pos {:name-pos [211 29]}} coshBig))
+
+
+
+^{:go/pos {:doc [214 1] :func [215 1] :lbrace [215 30] :rbrace [229 1] :return [228 2]}} (go/func ^{:go/pos {:name-pos [215 6]}} Tanh "Tanh is Math.tanh correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [215 22]}} float64 :go/pos {:closing [215 20] :opening [215 10]}} [^{:tag ^{:go/pos {:name-pos [215 13]}} float64 :go/pos {:name-pos [215 11]}} x]
+  ^{:go/pos {:lbrace [216 9] :rbrace [223 2] :switch [216 2]}} (switch
+    ^{:go/pos {:case [217 2] :colon [217 28]}} (case [^{:go/pos {:lparen [217 17] :rparen [217 19]}} (^{:go/pos {:dot [217 11] :name-pos [217 12] :x-pos [217 7]}} math/IsNaN ^{:go/pos {:name-pos [217 18]}} x) ^{:go/apos {2 [217 27]} :go/pos {:op-pos [217 24]}} (== ^{:go/pos {:name-pos [217 22]}} x 0)]
+      ^{:go/pos {:return [218 3]}} (return ^{:go/pos {:name-pos [218 10]}} x))
+    ^{:go/pos {:case [219 2] :colon [219 13]}} (case [^{:go/apos {2 [219 11]} :go/pos {:op-pos [219 9]}} (> ^{:go/pos {:name-pos [219 7]}} x 40)]
+      ^{:go/apos {1 [220 10]} :go/pos {:return [220 3]}} (return 1))
+    ^{:go/pos {:case [221 2] :colon [221 14]}} (case [^{:go/apos {2 [221 11]} :go/pos {:op-pos [221 9]}} (< ^{:go/pos {:name-pos [221 7]}} x -40)]
+      ^{:go/apos {1 [222 10]} :go/pos {:return [222 3]}} (return -1)))
+
+  (let [^{:go/pos {:name-pos [224 2] :tok-pos [224 4]}} v ^{:go/pos {:lparen [224 23] :rparen [224 34]}} (^{:go/pos {:name-pos [224 7]}} correctlyRounded ^{:go/pos {:name-pos [224 24]}} x ^{:go/pos {:name-pos [224 27]}} tanhBig)]
+    ^{:go/pos {:if [225 2] :lbrace [225 11] :rbrace [227 2]}} (when ^{:go/apos {2 [225 9]} :go/pos {:op-pos [225 7]}} (< ^{:go/pos {:name-pos [225 5]}} x 0)
+      ^{:go/pos {:return [226 3]}} (return ^{:go/pos {:op-pos [226 10]}} (- ^{:go/pos {:name-pos [226 11]}} v)))
+
+    ^{:go/pos {:name-pos [228 9]}} v))
+
+
+
+^{:go/pos {:doc [231 1] :func [232 1] :lbrace [232 30] :rbrace [241 1] :return [240 2]}} (go/func ^{:go/pos {:name-pos [232 6]}} Cbrt "Cbrt is Math.cbrt correctly rounded.\n" ^{:tag ^{:go/pos {:name-pos [232 22]}} float64 :go/pos {:closing [232 20] :opening [232 10]}} [^{:tag ^{:go/pos {:name-pos [232 13]}} float64 :go/pos {:name-pos [232 11]}} x]
+  ^{:go/pos {:if [233 2] :lbrace [233 49] :rbrace [235 2]}} (when ^{:go/ops [[233 19] [233 39]] :go/pos {:op-pos [233 39]}} (or ^{:go/pos {:lparen [233 15] :rparen [233 17]}} (^{:go/pos {:dot [233 9] :name-pos [233 10] :x-pos [233 5]}} math/IsNaN ^{:go/pos {:name-pos [233 16]}} x) ^{:go/apos {2 [233 36]} :go/pos {:lparen [233 32] :rparen [233 37]}} (^{:go/pos {:dot [233 26] :name-pos [233 27] :x-pos [233 22]}} math/IsInf ^{:go/pos {:name-pos [233 33]}} x 0) ^{:go/apos {2 [233 47]} :go/pos {:op-pos [233 44]}} (== ^{:go/pos {:name-pos [233 42]}} x 0))
+    ^{:go/pos {:return [234 3]}} (return ^{:go/pos {:name-pos [234 10]}} x))
+
+  (let [^{:go/pos {:name-pos [236 2] :tok-pos [236 4]}} v ^{:go/pos {:lparen [236 23] :rparen [236 34]}} (^{:go/pos {:name-pos [236 7]}} correctlyRounded ^{:go/pos {:name-pos [236 24]}} x ^{:go/pos {:name-pos [236 27]}} cbrtBig)]
+    ^{:go/pos {:if [237 2] :lbrace [237 11] :rbrace [239 2]}} (when ^{:go/apos {2 [237 9]} :go/pos {:op-pos [237 7]}} (< ^{:go/pos {:name-pos [237 5]}} x 0)
+      ^{:go/pos {:return [238 3]}} (return ^{:go/pos {:op-pos [238 10]}} (- ^{:go/pos {:name-pos [238 11]}} v)))
+
+    ^{:go/pos {:name-pos [240 9]}} v))
+
+
+
+^{:go/pos {:doc [243 1] :func [244 1] :lbrace [244 31] :rbrace [264 1] :return [263 2]}} (go/func ^{:go/pos {:name-pos [244 6]}} Acosh "Acosh is Math.acosh: V8's acosh (ieee754.cc, fdlibm's e_acosh.c).\n" ^{:tag ^{:go/pos {:name-pos [244 23]}} float64 :go/pos {:closing [244 21] :opening [244 11]}} [^{:tag ^{:go/pos {:name-pos [244 14]}} float64 :go/pos {:name-pos [244 12]}} x]
+  (let [^{:go/pos {:tok-pos [245 2]}} (values ^:const ^{:val 1.0 :go/pos {:name-pos [245 8]}} one ^:const ^{:val 0.693147180559945286227M :go/pos {:name-pos [245 13]}} ln2) ^{:go/apos {1 [245 19] 2 [245 24]} :go/atext {2 "6.93147180559945286227e-01"}} (values 1.0 0.693147180559945286227M)
+      ^{:go/pos {:name-pos [246 2] :tok-pos [246 7]}} bits ^{:go/pos {:lparen [246 26] :rparen [246 28]}} (^{:go/pos {:dot [246 14] :name-pos [246 15] :x-pos [246 10]}} math/Float64bits ^{:go/pos {:name-pos [246 27]}} x)
+      ^{:go/pos {:tok-pos [247 9]}} (values ^{:go/pos {:name-pos [247 2]}} hx ^{:go/pos {:name-pos [247 6]}} lx) (values ^{:go/pos {:lparen [247 17] :rparen [247 26]}} (conv ^{:go/pos {:name-pos [247 12]}} int32 ^{:go/apos {2 [247 24]} :go/pos {:op-pos [247 22]}} (>> ^{:go/pos {:name-pos [247 18]}} bits 32)) ^{:go/pos {:lparen [247 35] :rparen [247 40]}} (conv ^{:go/pos {:name-pos [247 29]}} uint32 ^{:go/pos {:name-pos [247 36]}} bits))]
+    ^{:go/pos {:lbrace [248 9] :rbrace [261 2] :switch [248 2]}} (switch
+      ^{:go/pos {:case [249 2] :colon [249 22]}} (case [^{:go/apos {2 [249 12]} :go/atext {2 "0x3FF00000"} :go/pos {:op-pos [249 10]}} (< ^{:go/pos {:name-pos [249 7]}} hx 0x3FF00000)]
+        ^{:go/pos {:return [250 3]}} (return ^{:go/pos {:lparen [250 18] :rparen [250 19]}} (^{:go/pos {:dot [250 14] :name-pos [250 15] :x-pos [250 10]}} math/NaN)))
+      ^{:go/pos {:case [251 2] :colon [251 23]}} (case [^{:go/apos {2 [251 13]} :go/atext {2 "0x41B00000"} :go/pos {:op-pos [251 10]}} (>= ^{:go/pos {:name-pos [251 7]}} hx 0x41B00000)]
+        ^{:go/pos {:if [252 3] :lbrace [252 23] :rbrace [254 3]}} (when ^{:go/apos {2 [252 12]} :go/atext {2 "0x7FF00000"} :go/pos {:op-pos [252 9]}} (>= ^{:go/pos {:name-pos [252 6]}} hx 0x7FF00000)
+          ^{:go/pos {:return [253 4]}} (return ^{:go/pos {:op-pos [253 13]}} (+ ^{:go/pos {:name-pos [253 11]}} x ^{:go/pos {:name-pos [253 15]}} x)))
+
+        ^{:go/pos {:return [255 3]}} (return ^{:go/pos {:op-pos [255 17]}} (+ ^{:go/pos {:lparen [255 13] :rparen [255 15]}} (^{:go/pos {:name-pos [255 10]}} Log ^{:go/pos {:name-pos [255 14]}} x) ^{:go/pos {:name-pos [255 19]}} ln2)))
+      ^{:go/pos {:case [256 2] :colon [256 37]}} (case [^{:go/apos {2 [256 36]} :go/pos {:op-pos [256 33]}} (== ^{:go/pos {:op-pos [256 22]}} (bit-or ^{:go/apos {2 [256 11]} :go/atext {2 "0x3FF00000"} :go/parens [[[256 7] [256 21]]] :go/pos {:op-pos [256 10]}} (- ^{:go/pos {:name-pos [256 8]}} hx 0x3FF00000) ^{:go/pos {:lparen [256 28] :rparen [256 31]}} (conv ^{:go/pos {:name-pos [256 23]}} int32 ^{:go/pos {:name-pos [256 29]}} lx)) 0)]
+        ^{:go/apos {1 [257 10]} :go/pos {:return [257 3]}} (return 0.0))
+      ^{:go/pos {:case [258 2] :colon [258 22]}} (case [^{:go/apos {2 [258 12]} :go/atext {2 "0x40000000"} :go/pos {:op-pos [258 10]}} (> ^{:go/pos {:name-pos [258 7]}} hx 0x40000000)]
+        (let [^{:go/pos {:name-pos [259 3] :tok-pos [259 5]}} t ^{:go/pos {:lparen [259 15] :rparen [259 21]}} (conv ^{:go/pos {:name-pos [259 8]}} float64 ^{:go/pos {:op-pos [259 18]}} (* ^{:go/pos {:name-pos [259 16]}} x ^{:go/pos {:name-pos [259 20]}} x))]
+          ^{:go/pos {:return [260 3]}} (return ^{:go/pos {:lparen [260 13] :rparen [260 55]}} (^{:go/pos {:name-pos [260 10]}} Log ^{:go/pos {:op-pos [260 29]}} (- ^{:go/pos {:lparen [260 21] :rparen [260 27]}} (conv ^{:go/pos {:name-pos [260 14]}} float64 ^{:go/apos {1 [260 22]} :go/pos {:op-pos [260 25]}} (* 2.0 ^{:go/pos {:name-pos [260 26]}} x)) ^{:go/pos {:op-pos [260 34]}} (/ ^{:go/pos {:name-pos [260 31]}} one ^{:go/parens [[[260 35] [260 54]]] :go/pos {:op-pos [260 37]}} (+ ^{:go/pos {:name-pos [260 36]}} x ^{:go/pos {:lparen [260 47] :rparen [260 53]}} (^{:go/pos {:dot [260 42] :name-pos [260 43] :x-pos [260 38]}} math/Sqrt ^{:go/pos {:op-pos [260 49]}} (- ^{:go/pos {:name-pos [260 48]}} t ^{:go/pos {:name-pos [260 50]}} one))))))))))
+
+    (let [^{:go/pos {:name-pos [262 2] :tok-pos [262 4]}} t ^{:go/pos {:op-pos [262 9]}} (- ^{:go/pos {:name-pos [262 7]}} x ^{:go/pos {:name-pos [262 11]}} one)]
+      ^{:go/pos {:lparen [263 14] :rparen [263 57]}} (^{:go/pos {:name-pos [263 9]}} Log1p ^{:go/pos {:op-pos [263 17]}} (+ ^{:go/pos {:name-pos [263 15]}} t ^{:go/pos {:lparen [263 28] :rparen [263 56]}} (^{:go/pos {:dot [263 23] :name-pos [263 24] :x-pos [263 19]}} math/Sqrt ^{:go/pos {:op-pos [263 43]}} (+ ^{:go/pos {:lparen [263 36] :rparen [263 42]}} (conv ^{:go/pos {:name-pos [263 29]}} float64 ^{:go/apos {1 [263 37]} :go/pos {:op-pos [263 40]}} (* 2.0 ^{:go/pos {:name-pos [263 41]}} t)) ^{:go/pos {:lparen [263 51] :rparen [263 55]}} (conv ^{:go/pos {:name-pos [263 44]}} float64 ^{:go/pos {:op-pos [263 53]}} (* ^{:go/pos {:name-pos [263 52]}} t ^{:go/pos {:name-pos [263 54]}} t)))))))))
+
+
+
+^{:go/pos {:doc [266 1] :func [267 1] :lbrace [267 31] :rbrace [294 1] :return [293 2]}} (go/func ^{:go/pos {:name-pos [267 6]}} Asinh "Asinh is Math.asinh: V8's asinh (ieee754.cc, fdlibm's s_asinh.c).\n" ^{:tag ^{:go/pos {:name-pos [267 23]}} float64 :go/pos {:closing [267 21] :opening [267 11]}} [^{:tag ^{:go/pos {:name-pos [267 14]}} float64 :go/pos {:name-pos [267 12]}} x]
+  (let [^{:go/pos {:tok-pos [268 2]}} (values ^:const ^{:val 1.0 :go/pos {:name-pos [268 8]}} one ^:const ^{:val 0.693147180559945286227M :go/pos {:name-pos [268 13]}} ln2 ^:const ^{:val 1.0E300 :go/pos {:name-pos [268 18]}} huge) ^{:go/apos {1 [268 25] 2 [268 30] 3 [268 58]} :go/atext {2 "6.93147180559945286227e-01"}} (values 1.0 0.693147180559945286227M 1.0E300)
+      ^{:go/pos {:name-pos [269 2] :tok-pos [269 5]}} hx ^{:go/pos {:lparen [269 13] :rparen [269 39]}} (conv ^{:go/pos {:name-pos [269 8]}} int32 ^{:go/apos {2 [269 37]} :go/pos {:op-pos [269 34]}} (>> ^{:go/pos {:lparen [269 30] :rparen [269 32]}} (^{:go/pos {:dot [269 18] :name-pos [269 19] :x-pos [269 14]}} math/Float64bits ^{:go/pos {:name-pos [269 31]}} x) 32))
+      ^{:go/pos {:name-pos [270 2] :tok-pos [270 5]}} ix ^{:go/apos {2 [270 13]} :go/atext {2 "0x7FFFFFFF"} :go/pos {:op-pos [270 11]}} (bit-and ^{:go/pos {:name-pos [270 8]}} hx 0x7FFFFFFF)]
+    ^{:go/pos {:if [271 2] :lbrace [271 22] :rbrace [273 2]}} (when ^{:go/apos {2 [271 11]} :go/atext {2 "0x7FF00000"} :go/pos {:op-pos [271 8]}} (>= ^{:go/pos {:name-pos [271 5]}} ix 0x7FF00000)
+      ^{:go/pos {:return [272 3]}} (return ^{:go/pos {:op-pos [272 12]}} (+ ^{:go/pos {:name-pos [272 10]}} x ^{:go/pos {:name-pos [272 14]}} x)))
+
+    ^{:go/pos {:if [274 2] :lbrace [274 21] :rbrace [278 2]}} (when ^{:go/apos {2 [274 10]} :go/atext {2 "0x3E300000"} :go/pos {:op-pos [274 8]}} (< ^{:go/pos {:name-pos [274 5]}} ix 0x3E300000)
+      ^{:go/pos {:if [275 3] :lbrace [275 19] :rbrace [277 3]}} (when ^{:go/pos {:op-pos [275 13]}} (> ^{:go/pos {:op-pos [275 10]}} (+ ^{:go/pos {:name-pos [275 6]}} huge ^{:go/pos {:name-pos [275 11]}} x) ^{:go/pos {:name-pos [275 15]}} one)
+        ^{:go/pos {:return [276 4]}} (return ^{:go/pos {:name-pos [276 11]}} x)))
+
+
+    (let [^{:tag ^{:go/pos {:name-pos [279 8]}} float64 :go/pos {:name-pos [279 6] :tok-pos [279 2]}} w (zero ^{:go/pos {:name-pos [279 8]}} float64)]
+      ^{:go/pos {:lbrace [280 9] :rbrace [289 2] :switch [280 2]}} (switch
+        ^{:go/pos {:case [281 2] :colon [281 22]}} (case [^{:go/apos {2 [281 12]} :go/atext {2 "0x41B00000"} :go/pos {:op-pos [281 10]}} (> ^{:go/pos {:name-pos [281 7]}} ix 0x41B00000)]
+          ^{:go/pos {:tok-pos [282 5]}} (set! ^{:go/pos {:name-pos [282 3]}} w ^{:go/pos {:op-pos [282 24]}} (+ ^{:go/pos {:lparen [282 10] :rparen [282 22]}} (^{:go/pos {:name-pos [282 7]}} Log ^{:go/pos {:lparen [282 19] :rparen [282 21]}} (^{:go/pos {:dot [282 15] :name-pos [282 16] :x-pos [282 11]}} math/Abs ^{:go/pos {:name-pos [282 20]}} x)) ^{:go/pos {:name-pos [282 26]}} ln2)))
+        ^{:go/pos {:case [283 2] :colon [283 22]}} (case [^{:go/apos {2 [283 12]} :go/atext {2 "0x40000000"} :go/pos {:op-pos [283 10]}} (> ^{:go/pos {:name-pos [283 7]}} ix 0x40000000)]
+          (let [^{:go/pos {:name-pos [284 3] :tok-pos [284 5]}} t ^{:go/pos {:lparen [284 16] :rparen [284 18]}} (^{:go/pos {:dot [284 12] :name-pos [284 13] :x-pos [284 8]}} math/Abs ^{:go/pos {:name-pos [284 17]}} x)]
+            ^{:go/pos {:tok-pos [285 5]}} (set! ^{:go/pos {:name-pos [285 3]}} w ^{:go/pos {:lparen [285 10] :rparen [285 63]}} (^{:go/pos {:name-pos [285 7]}} Log ^{:go/pos {:op-pos [285 26]}} (+ ^{:go/pos {:lparen [285 18] :rparen [285 24]}} (conv ^{:go/pos {:name-pos [285 11]}} float64 ^{:go/apos {1 [285 19]} :go/pos {:op-pos [285 22]}} (* 2.0 ^{:go/pos {:name-pos [285 23]}} t)) ^{:go/pos {:op-pos [285 31]}} (/ ^{:go/pos {:name-pos [285 28]}} one ^{:go/parens [[[285 32] [285 62]]] :go/pos {:op-pos [285 60]}} (+ ^{:go/pos {:lparen [285 42] :rparen [285 59]}} (^{:go/pos {:dot [285 37] :name-pos [285 38] :x-pos [285 33]}} math/Sqrt ^{:go/pos {:op-pos [285 55]}} (+ ^{:go/pos {:lparen [285 50] :rparen [285 54]}} (conv ^{:go/pos {:name-pos [285 43]}} float64 ^{:go/pos {:op-pos [285 52]}} (* ^{:go/pos {:name-pos [285 51]}} x ^{:go/pos {:name-pos [285 53]}} x)) ^{:go/pos {:name-pos [285 56]}} one)) ^{:go/pos {:name-pos [285 61]}} t)))))))
+        ^{:go/pos {:case [286 2] :colon [286 9]}} (default
+          (let [^{:go/pos {:name-pos [287 3] :tok-pos [287 5]}} t ^{:go/pos {:lparen [287 15] :rparen [287 21]}} (conv ^{:go/pos {:name-pos [287 8]}} float64 ^{:go/pos {:op-pos [287 18]}} (* ^{:go/pos {:name-pos [287 16]}} x ^{:go/pos {:name-pos [287 20]}} x))]
+            ^{:go/pos {:tok-pos [288 5]}} (set! ^{:go/pos {:name-pos [288 3]}} w ^{:go/pos {:lparen [288 12] :rparen [288 51]}} (^{:go/pos {:name-pos [288 7]}} Log1p ^{:go/pos {:op-pos [288 25]}} (+ ^{:go/pos {:lparen [288 21] :rparen [288 23]}} (^{:go/pos {:dot [288 17] :name-pos [288 18] :x-pos [288 13]}} math/Abs ^{:go/pos {:name-pos [288 22]}} x) ^{:go/pos {:op-pos [288 28]}} (/ ^{:go/pos {:name-pos [288 27]}} t ^{:go/parens [[[288 29] [288 50]]] :go/pos {:op-pos [288 33]}} (+ ^{:go/pos {:name-pos [288 30]}} one ^{:go/pos {:lparen [288 43] :rparen [288 49]}} (^{:go/pos {:dot [288 38] :name-pos [288 39] :x-pos [288 34]}} math/Sqrt ^{:go/pos {:op-pos [288 47]}} (+ ^{:go/pos {:name-pos [288 44]}} one ^{:go/pos {:name-pos [288 48]}} t))))))))))
+
+      ^{:go/pos {:if [290 2] :lbrace [290 12] :rbrace [292 2]}} (when ^{:go/apos {2 [290 10]} :go/pos {:op-pos [290 8]}} (> ^{:go/pos {:name-pos [290 5]}} hx 0)
+        ^{:go/pos {:return [291 3]}} (return ^{:go/pos {:name-pos [291 10]}} w))
+
+      ^{:go/pos {:op-pos [293 9]}} (- ^{:go/pos {:name-pos [293 10]}} w))))
+
+
+
+^{:go/pos {:doc [296 1] :func [297 1] :lbrace [297 31] :rbrace [326 1] :return [325 2]}} (go/func ^{:go/pos {:name-pos [297 6]}} Atanh "Atanh is Math.atanh: V8's atanh (ieee754.cc, fdlibm's e_atanh.c).\n" ^{:tag ^{:go/pos {:name-pos [297 23]}} float64 :go/pos {:closing [297 21] :opening [297 11]}} [^{:tag ^{:go/pos {:name-pos [297 14]}} float64 :go/pos {:name-pos [297 12]}} x]
+  (let [^{:go/pos {:tok-pos [298 2]}} (values ^:const ^{:val 1.0 :go/pos {:name-pos [298 8]}} one ^:const ^{:val 1.0E300 :go/pos {:name-pos [298 13]}} huge ^:const ^{:val 0.0 :go/pos {:name-pos [298 19]}} zero) ^{:go/apos {1 [298 26] 2 [298 31] 3 [298 38]} :go/atext {2 "1e300"}} (values 1.0 1.0E300 0.0)
+      ^{:go/pos {:name-pos [299 2] :tok-pos [299 7]}} bits ^{:go/pos {:lparen [299 26] :rparen [299 28]}} (^{:go/pos {:dot [299 14] :name-pos [299 15] :x-pos [299 10]}} math/Float64bits ^{:go/pos {:name-pos [299 27]}} x)
+      ^{:go/pos {:tok-pos [300 9]}} (values ^{:go/pos {:name-pos [300 2]}} hx ^{:go/pos {:name-pos [300 6]}} lx) (values ^{:go/pos {:lparen [300 17] :rparen [300 26]}} (conv ^{:go/pos {:name-pos [300 12]}} int32 ^{:go/apos {2 [300 24]} :go/pos {:op-pos [300 22]}} (>> ^{:go/pos {:name-pos [300 18]}} bits 32)) ^{:go/pos {:lparen [300 35] :rparen [300 40]}} (conv ^{:go/pos {:name-pos [300 29]}} uint32 ^{:go/pos {:name-pos [300 36]}} bits))
+      ^{:go/pos {:name-pos [301 2] :tok-pos [301 5]}} ix ^{:go/apos {2 [301 13]} :go/atext {2 "0x7FFFFFFF"} :go/pos {:op-pos [301 11]}} (bit-and ^{:go/pos {:name-pos [301 8]}} hx 0x7FFFFFFF)]
+    ^{:go/pos {:if [302 2] :lbrace [302 59] :rbrace [304 2]}} (when ^{:go/apos {2 [302 48]} :go/atext {2 "0x3FF00000"} :go/pos {:op-pos [302 46]}} (> ^{:go/pos {:op-pos [302 15]}} (bit-or ^{:go/pos {:lparen [302 11] :rparen [302 14]}} (conv ^{:go/pos {:name-pos [302 5]}} uint32 ^{:go/pos {:name-pos [302 12]}} ix) ^{:go/apos {2 [302 42]} :go/parens [[[302 16] [302 44]]] :go/pos {:op-pos [302 40]}} (>> ^{:go/parens [[[302 17] [302 39]]] :go/pos {:op-pos [302 20]}} (bit-or ^{:go/pos {:name-pos [302 18]}} lx ^{:go/pos {:lparen [302 27] :rparen [302 38]}} (conv ^{:go/pos {:name-pos [302 21]}} uint32 ^{:go/pos {:op-pos [302 28]}} (- ^{:go/pos {:lparen [302 34] :rparen [302 37]}} (conv ^{:go/pos {:name-pos [302 29]}} int32 ^{:go/pos {:name-pos [302 35]}} lx)))) 31)) 0x3FF00000)
+      ^{:go/pos {:return [303 3]}} (return ^{:go/pos {:lparen [303 18] :rparen [303 19]}} (^{:go/pos {:dot [303 14] :name-pos [303 15] :x-pos [303 10]}} math/NaN)))
+
+    ^{:go/pos {:if [305 2] :lbrace [305 22] :rbrace [310 2]}} (when ^{:go/apos {2 [305 11]} :go/atext {2 "0x3FF00000"} :go/pos {:op-pos [305 8]}} (== ^{:go/pos {:name-pos [305 5]}} ix 0x3FF00000)
+      ^{:go/pos {:if [306 3] :lbrace [306 12] :rbrace [308 3]}} (when ^{:go/apos {2 [306 10]} :go/pos {:op-pos [306 8]}} (> ^{:go/pos {:name-pos [306 6]}} x 0)
+        ^{:go/pos {:return [307 4]}} (return ^{:go/apos {1 [307 20]} :go/pos {:lparen [307 19] :rparen [307 21]}} (^{:go/pos {:dot [307 15] :name-pos [307 16] :x-pos [307 11]}} math/Inf 1)))
+
+      ^{:go/pos {:return [309 3]}} (return ^{:go/apos {1 [309 19]} :go/pos {:lparen [309 18] :rparen [309 21]}} (^{:go/pos {:dot [309 14] :name-pos [309 15] :x-pos [309 10]}} math/Inf -1)))
+
+    ^{:go/pos {:if [311 2] :lbrace [311 38] :rbrace [313 2]}} (when ^{:go/pos {:op-pos [311 21]}} (and ^{:go/apos {2 [311 10]} :go/atext {2 "0x3E300000"} :go/pos {:op-pos [311 8]}} (< ^{:go/pos {:name-pos [311 5]}} ix 0x3E300000) ^{:go/pos {:op-pos [311 31]}} (> ^{:go/pos {:op-pos [311 28]}} (+ ^{:go/pos {:name-pos [311 24]}} huge ^{:go/pos {:name-pos [311 29]}} x) ^{:go/pos {:name-pos [311 33]}} zero))
+      ^{:go/pos {:return [312 3]}} (return ^{:go/pos {:name-pos [312 10]}} x))
+
+    ^{:go/pos {:tok-pos [314 4]}} (set! ^{:go/pos {:name-pos [314 2]}} x ^{:go/pos {:lparen [314 26] :rparen [314 62]}} (^{:go/pos {:dot [314 10] :name-pos [314 11] :x-pos [314 6]}} math/Float64frombits ^{:go/pos {:op-pos [314 50]}} (bit-or ^{:go/apos {2 [314 47]} :go/pos {:op-pos [314 45]}} (<< ^{:go/pos {:lparen [314 33] :rparen [314 44]}} (conv ^{:go/pos {:name-pos [314 27]}} uint64 ^{:go/pos {:lparen [314 40] :rparen [314 43]}} (conv ^{:go/pos {:name-pos [314 34]}} uint32 ^{:go/pos {:name-pos [314 41]}} ix)) 32) ^{:go/pos {:lparen [314 58] :rparen [314 61]}} (conv ^{:go/pos {:name-pos [314 52]}} uint64 ^{:go/pos {:name-pos [314 59]}} lx))))
+    (let [^{:tag ^{:go/pos {:name-pos [315 8]}} float64 :go/pos {:name-pos [315 6] :tok-pos [315 2]}} t (zero ^{:go/pos {:name-pos [315 8]}} float64)]
+      ^{:go/pos {:else-lbrace [319 9] :else-rbrace [321 2] :if [316 2] :lbrace [316 21] :rbrace [319 2]}} (if ^{:go/apos {2 [316 10]} :go/atext {2 "0x3FE00000"} :go/pos {:op-pos [316 8]}} (< ^{:go/pos {:name-pos [316 5]}} ix 0x3FE00000) ^{:go/pos {:lbrace [316 21] :rbrace [319 2]}} (do
+          ^{:go/pos {:tok-pos [317 5]}} (set! ^{:go/pos {:name-pos [317 3]}} t ^{:go/pos {:op-pos [317 9]}} (+ ^{:go/pos {:name-pos [317 7]}} x ^{:go/pos {:name-pos [317 11]}} x))
+          ^{:go/pos {:tok-pos [318 5]}} (set! ^{:go/pos {:name-pos [318 3]}} t ^{:go/pos {:lparen [318 14] :rparen [318 50]}} (conv ^{:go/pos {:name-pos [318 7]}} float64 ^{:go/apos {1 [318 15]} :go/pos {:op-pos [318 19]}} (* 0.5 ^{:go/pos {:lparen [318 26] :rparen [318 49]}} (^{:go/pos {:name-pos [318 21]}} Log1p ^{:go/pos {:op-pos [318 28]}} (+ ^{:go/pos {:name-pos [318 27]}} t ^{:go/pos {:op-pos [318 41]}} (/ ^{:go/pos {:lparen [318 36] :rparen [318 40]}} (conv ^{:go/pos {:name-pos [318 29]}} float64 ^{:go/pos {:op-pos [318 38]}} (* ^{:go/pos {:name-pos [318 37]}} t ^{:go/pos {:name-pos [318 39]}} x)) ^{:go/parens [[[318 42] [318 48]]] :go/pos {:op-pos [318 46]}} (- ^{:go/pos {:name-pos [318 43]}} one ^{:go/pos {:name-pos [318 47]}} x))))))))
+
+        ^{:go/pos {:tok-pos [320 5]}} (set! ^{:go/pos {:name-pos [320 3]}} t ^{:go/pos {:lparen [320 14] :rparen [320 41]}} (conv ^{:go/pos {:name-pos [320 7]}} float64 ^{:go/apos {1 [320 15]} :go/pos {:op-pos [320 19]}} (* 0.5 ^{:go/pos {:lparen [320 26] :rparen [320 40]}} (^{:go/pos {:name-pos [320 21]}} Log1p ^{:go/pos {:op-pos [320 32]}} (/ ^{:go/parens [[[320 27] [320 31]]] :go/pos {:op-pos [320 29]}} (+ ^{:go/pos {:name-pos [320 28]}} x ^{:go/pos {:name-pos [320 30]}} x) ^{:go/parens [[[320 33] [320 39]]] :go/pos {:op-pos [320 37]}} (- ^{:go/pos {:name-pos [320 34]}} one ^{:go/pos {:name-pos [320 38]}} x)))))))
+
+      ^{:go/pos {:if [322 2] :lbrace [322 13] :rbrace [324 2]}} (when ^{:go/apos {2 [322 11]} :go/pos {:op-pos [322 8]}} (>= ^{:go/pos {:name-pos [322 5]}} hx 0)
+        ^{:go/pos {:return [323 3]}} (return ^{:go/pos {:name-pos [323 10]}} t))
+
+      ^{:go/pos {:op-pos [325 9]}} (- ^{:go/pos {:name-pos [325 10]}} t))))
+
+
+
+
+^{:go/pos {:doc [328 1] :func [330 1] :lbrace [330 32] :rbrace [347 1] :return [346 2]}} (go/func ^{:go/pos {:name-pos [330 6]}} Pow "Pow is Number::exponentiate's value as V8's math::pow gives it (src/numbers/ieee754.cc): NaN for a NaN exponent and for a\nbase ±1 with an infinite one, x*x for 2, √(x+0) for 1/2 (+∞ for a base ±∞), else the C library's pow, musl's.\n" ^{:tag ^{:go/pos {:name-pos [330 24]}} float64 :go/pos {:closing [330 22] :opening [330 9]}} [^{:tag ^{:go/pos {:name-pos [330 15]}} float64 :go/pos {:name-pos [330 10]}} x ^{:tag ^{:go/pos {:name-pos [330 15]}} float64 :go/pos {:name-pos [330 13]}} y]
+  ^{:go/pos {:lbrace [331 9] :rbrace [345 2] :switch [331 2]}} (switch
+    ^{:go/pos {:case [332 2] :colon [332 20]}} (case [^{:go/pos {:lparen [332 17] :rparen [332 19]}} (^{:go/pos {:dot [332 11] :name-pos [332 12] :x-pos [332 7]}} math/IsNaN ^{:go/pos {:name-pos [332 18]}} y)]
+      ^{:go/pos {:return [333 3]}} (return ^{:go/pos {:lparen [333 18] :rparen [333 19]}} (^{:go/pos {:dot [333 14] :name-pos [333 15] :x-pos [333 10]}} math/NaN)))
+    ^{:go/pos {:case [334 2] :colon [334 46]}} (case [^{:go/pos {:op-pos [334 24]}} (and ^{:go/apos {2 [334 21]} :go/pos {:lparen [334 17] :rparen [334 22]}} (^{:go/pos {:dot [334 11] :name-pos [334 12] :x-pos [334 7]}} math/IsInf ^{:go/pos {:name-pos [334 18]}} y 0) ^:go/paren ^{:go/parens [[[334 27] [334 45]]] :go/pos {:op-pos [334 35]}} (or ^{:go/apos {2 [334 33]} :go/pos {:op-pos [334 30]}} (== ^{:go/pos {:name-pos [334 28]}} x 1) ^{:go/apos {2 [334 43]} :go/pos {:op-pos [334 40]}} (== ^{:go/pos {:name-pos [334 38]}} x -1)))]
+      ^{:go/pos {:return [335 3]}} (return ^{:go/pos {:lparen [335 18] :rparen [335 19]}} (^{:go/pos {:dot [335 14] :name-pos [335 15] :x-pos [335 10]}} math/NaN)))
+    ^{:go/pos {:case [336 2] :colon [336 20]}} (case [^{:go/pos {:lparen [336 17] :rparen [336 19]}} (^{:go/pos {:dot [336 11] :name-pos [336 12] :x-pos [336 7]}} math/IsNaN ^{:go/pos {:name-pos [336 18]}} x)]
+      ^{:go/pos {:return [337 3]}} (return ^{:go/pos {:lparen [337 18] :rparen [337 32]}} (^{:go/pos {:dot [337 14] :name-pos [337 15] :x-pos [337 10]}} libm/Pow ^{:go/pos {:lparen [337 27] :rparen [337 28]}} (^{:go/pos {:dot [337 23] :name-pos [337 24] :x-pos [337 19]}} math/NaN) ^{:go/pos {:name-pos [337 31]}} y)))
+    ^{:go/pos {:case [338 2] :colon [338 13]}} (case [^{:go/apos {2 [338 12]} :go/pos {:op-pos [338 9]}} (== ^{:go/pos {:name-pos [338 7]}} y 2)]
+      ^{:go/pos {:return [339 3]}} (return ^{:go/pos {:lparen [339 17] :rparen [339 23]}} (conv ^{:go/pos {:name-pos [339 10]}} float64 ^{:go/pos {:op-pos [339 20]}} (* ^{:go/pos {:name-pos [339 18]}} x ^{:go/pos {:name-pos [339 22]}} x))))
+    ^{:go/pos {:case [340 2] :colon [340 15]}} (case [^{:go/apos {2 [340 12]} :go/pos {:op-pos [340 9]}} (== ^{:go/pos {:name-pos [340 7]}} y 0.5)]
+      ^{:go/pos {:if [341 3] :lbrace [341 23] :rbrace [343 3]}} (when ^{:go/apos {2 [341 20]} :go/pos {:lparen [341 16] :rparen [341 21]}} (^{:go/pos {:dot [341 10] :name-pos [341 11] :x-pos [341 6]}} math/IsInf ^{:go/pos {:name-pos [341 17]}} x 0)
+        ^{:go/pos {:return [342 4]}} (return ^{:go/apos {1 [342 20]} :go/pos {:lparen [342 19] :rparen [342 21]}} (^{:go/pos {:dot [342 15] :name-pos [342 16] :x-pos [342 11]}} math/Inf 1)))
+
+      ^{:go/pos {:return [344 3]}} (return ^{:go/pos {:lparen [344 19] :rparen [344 25]}} (^{:go/pos {:dot [344 14] :name-pos [344 15] :x-pos [344 10]}} math/Sqrt ^{:go/apos {2 [344 24]} :go/pos {:op-pos [344 22]}} (+ ^{:go/pos {:name-pos [344 20]}} x 0)))))
+
+  ^{:go/pos {:lparen [346 17] :rparen [346 22]}} (^{:go/pos {:dot [346 13] :name-pos [346 14] :x-pos [346 9]}} libm/Pow ^{:go/pos {:name-pos [346 18]}} x ^{:go/pos {:name-pos [346 21]}} y))
+
+
+
+
+^{:go/pos {:doc [349 1] :func [351 1] :lbrace [351 34] :rbrace [417 1] :return [416 2]}} (go/func ^{:go/pos {:name-pos [351 6]}} Hypot "Hypot is Math.hypot's value from its arguments as Numbers (V8's MathHypot: FastMathHypot for up to three, else its\nKahan summation), each normalized to the largest.\n" ^{:tag ^{:go/pos {:name-pos [351 26]}} float64 :go/pos {:closing [351 24] :opening [351 11]}} [^{:tag ^{:go/pos {:lbrack [351 15]}} (slice ^{:go/pos {:name-pos [351 17]}} float64) :go/pos {:name-pos [351 12]}} ns]
+  ^{:go/pos {:lbrace [352 17] :rbrace [387 2] :switch [352 2]}} (switch ^{:go/pos {:lparen [352 12] :rparen [352 15]}} (^{:go/pos {:name-pos [352 9]}} len ^{:go/pos {:name-pos [352 13]}} ns)
+    ^{:go/pos {:case [353 2] :colon [353 8]}} (case ^{:go/apos {0 [353 7]}} [0]
+      ^{:go/apos {1 [354 10]} :go/pos {:return [354 3]}} (return 0))
+    ^{:go/pos {:case [355 2] :colon [355 8]}} (case ^{:go/apos {0 [355 7]}} [1]
+      ^{:go/pos {:return [356 3]}} (return ^{:go/pos {:lparen [356 18] :rparen [356 24]}} (^{:go/pos {:dot [356 14] :name-pos [356 15] :x-pos [356 10]}} math/Abs ^{:go/apos {2 [356 22]} :go/pos {:lbrack [356 21] :rbrack [356 23]}} (aget ^{:go/pos {:name-pos [356 19]}} ns 0))))
+    ^{:go/pos {:case [357 2] :colon [357 8]}} (case ^{:go/apos {0 [357 7]}} [2]
+      (let [^{:go/pos {:tok-pos [358 8]}} (values ^{:go/pos {:name-pos [358 3]}} a ^{:go/pos {:name-pos [358 6]}} b) (values ^{:go/pos {:lparen [358 19] :rparen [358 25]}} (^{:go/pos {:dot [358 15] :name-pos [358 16] :x-pos [358 11]}} math/Abs ^{:go/apos {2 [358 23]} :go/pos {:lbrack [358 22] :rbrack [358 24]}} (aget ^{:go/pos {:name-pos [358 20]}} ns 0)) ^{:go/pos {:lparen [358 36] :rparen [358 42]}} (^{:go/pos {:dot [358 32] :name-pos [358 33] :x-pos [358 28]}} math/Abs ^{:go/apos {2 [358 40]} :go/pos {:lbrack [358 39] :rbrack [358 41]}} (aget ^{:go/pos {:name-pos [358 37]}} ns 1)))]
+        ^{:go/pos {:if [359 3] :lbrace [359 43] :rbrace [361 3]}} (when ^{:go/pos {:op-pos [359 23]}} (or ^{:go/apos {2 [359 20]} :go/pos {:lparen [359 16] :rparen [359 21]}} (^{:go/pos {:dot [359 10] :name-pos [359 11] :x-pos [359 6]}} math/IsInf ^{:go/pos {:name-pos [359 17]}} a 1) ^{:go/apos {2 [359 40]} :go/pos {:lparen [359 36] :rparen [359 41]}} (^{:go/pos {:dot [359 30] :name-pos [359 31] :x-pos [359 26]}} math/IsInf ^{:go/pos {:name-pos [359 37]}} b 1))
+          ^{:go/pos {:return [360 4]}} (return ^{:go/apos {1 [360 20]} :go/pos {:lparen [360 19] :rparen [360 21]}} (^{:go/pos {:dot [360 15] :name-pos [360 16] :x-pos [360 11]}} math/Inf 1)))
+
+        (let [^{:go/pos {:name-pos [362 3] :tok-pos [362 5]}} m ^{:go/pos {:lparen [362 18] :rparen [362 23]}} (^{:go/pos {:name-pos [362 8]}} float64Max ^{:go/pos {:name-pos [362 19]}} a ^{:go/pos {:name-pos [362 22]}} b)]
+          ^{:go/pos {:if [363 3] :lbrace [363 20] :rbrace [365 3]}} (when ^{:go/pos {:lparen [363 16] :rparen [363 18]}} (^{:go/pos {:dot [363 10] :name-pos [363 11] :x-pos [363 6]}} math/IsNaN ^{:go/pos {:name-pos [363 17]}} m)
+            ^{:go/pos {:return [364 4]}} (return ^{:go/pos {:lparen [364 19] :rparen [364 20]}} (^{:go/pos {:dot [364 15] :name-pos [364 16] :x-pos [364 11]}} math/NaN)))
+
+          ^{:go/pos {:if [366 3] :lbrace [366 13] :rbrace [368 3]}} (when ^{:go/apos {2 [366 11]} :go/pos {:op-pos [366 8]}} (== ^{:go/pos {:name-pos [366 6]}} m 0)
+            ^{:go/apos {1 [367 11]} :go/pos {:return [367 4]}} (return 0))
+
+          ^{:go/pos {:return [369 3]}} (return ^{:go/pos {:lparen [369 17] :rparen [369 74]}} (conv ^{:go/pos {:name-pos [369 10]}} float64 ^{:go/pos {:op-pos [369 71]}} (* ^{:go/pos {:lparen [369 27] :rparen [369 69]}} (^{:go/pos {:dot [369 22] :name-pos [369 23] :x-pos [369 18]}} math/Sqrt ^{:go/pos {:op-pos [369 48]}} (+ ^{:go/pos {:lparen [369 35] :rparen [369 47]}} (conv ^{:go/pos {:name-pos [369 28]}} float64 ^{:go/pos {:op-pos [369 41]}} (* ^{:go/parens [[[369 36] [369 40]]] :go/pos {:op-pos [369 38]}} (/ ^{:go/pos {:name-pos [369 37]}} a ^{:go/pos {:name-pos [369 39]}} m) ^{:go/parens [[[369 42] [369 46]]] :go/pos {:op-pos [369 44]}} (/ ^{:go/pos {:name-pos [369 43]}} a ^{:go/pos {:name-pos [369 45]}} m))) ^{:go/pos {:lparen [369 56] :rparen [369 68]}} (conv ^{:go/pos {:name-pos [369 49]}} float64 ^{:go/pos {:op-pos [369 62]}} (* ^{:go/parens [[[369 57] [369 61]]] :go/pos {:op-pos [369 59]}} (/ ^{:go/pos {:name-pos [369 58]}} b ^{:go/pos {:name-pos [369 60]}} m) ^{:go/parens [[[369 63] [369 67]]] :go/pos {:op-pos [369 65]}} (/ ^{:go/pos {:name-pos [369 64]}} b ^{:go/pos {:name-pos [369 66]}} m))))) ^{:go/pos {:name-pos [369 73]}} m))))))
+    ^{:go/pos {:case [370 2] :colon [370 8]}} (case ^{:go/apos {0 [370 7]}} [3]
+      (let [^{:go/pos {:tok-pos [371 11]}} (values ^{:go/pos {:name-pos [371 3]}} a ^{:go/pos {:name-pos [371 6]}} b ^{:go/pos {:name-pos [371 9]}} c) (values ^{:go/pos {:lparen [371 22] :rparen [371 28]}} (^{:go/pos {:dot [371 18] :name-pos [371 19] :x-pos [371 14]}} math/Abs ^{:go/apos {2 [371 26]} :go/pos {:lbrack [371 25] :rbrack [371 27]}} (aget ^{:go/pos {:name-pos [371 23]}} ns 0)) ^{:go/pos {:lparen [371 39] :rparen [371 45]}} (^{:go/pos {:dot [371 35] :name-pos [371 36] :x-pos [371 31]}} math/Abs ^{:go/apos {2 [371 43]} :go/pos {:lbrack [371 42] :rbrack [371 44]}} (aget ^{:go/pos {:name-pos [371 40]}} ns 1)) ^{:go/pos {:lparen [371 56] :rparen [371 62]}} (^{:go/pos {:dot [371 52] :name-pos [371 53] :x-pos [371 48]}} math/Abs ^{:go/apos {2 [371 60]} :go/pos {:lbrack [371 59] :rbrack [371 61]}} (aget ^{:go/pos {:name-pos [371 57]}} ns 2)))]
+        ^{:go/pos {:if [372 3] :lbrace [372 63] :rbrace [374 3]}} (when ^{:go/ops [[372 23] [372 43]] :go/pos {:op-pos [372 43]}} (or ^{:go/apos {2 [372 20]} :go/pos {:lparen [372 16] :rparen [372 21]}} (^{:go/pos {:dot [372 10] :name-pos [372 11] :x-pos [372 6]}} math/IsInf ^{:go/pos {:name-pos [372 17]}} a 1) ^{:go/apos {2 [372 40]} :go/pos {:lparen [372 36] :rparen [372 41]}} (^{:go/pos {:dot [372 30] :name-pos [372 31] :x-pos [372 26]}} math/IsInf ^{:go/pos {:name-pos [372 37]}} b 1) ^{:go/apos {2 [372 60]} :go/pos {:lparen [372 56] :rparen [372 61]}} (^{:go/pos {:dot [372 50] :name-pos [372 51] :x-pos [372 46]}} math/IsInf ^{:go/pos {:name-pos [372 57]}} c 1))
+          ^{:go/pos {:return [373 4]}} (return ^{:go/apos {1 [373 20]} :go/pos {:lparen [373 19] :rparen [373 21]}} (^{:go/pos {:dot [373 15] :name-pos [373 16] :x-pos [373 11]}} math/Inf 1)))
+
+        (let [^{:go/pos {:name-pos [375 3] :tok-pos [375 5]}} m ^{:go/pos {:lparen [375 18] :rparen [375 38]}} (^{:go/pos {:name-pos [375 8]}} float64Max ^{:go/pos {:lparen [375 29] :rparen [375 34]}} (^{:go/pos {:name-pos [375 19]}} float64Max ^{:go/pos {:name-pos [375 30]}} a ^{:go/pos {:name-pos [375 33]}} b) ^{:go/pos {:name-pos [375 37]}} c)]
+          ^{:go/pos {:if [376 3] :lbrace [376 20] :rbrace [378 3]}} (when ^{:go/pos {:lparen [376 16] :rparen [376 18]}} (^{:go/pos {:dot [376 10] :name-pos [376 11] :x-pos [376 6]}} math/IsNaN ^{:go/pos {:name-pos [376 17]}} m)
+            ^{:go/pos {:return [377 4]}} (return ^{:go/pos {:lparen [377 19] :rparen [377 20]}} (^{:go/pos {:dot [377 15] :name-pos [377 16] :x-pos [377 11]}} math/NaN)))
+
+          ^{:go/pos {:if [379 3] :lbrace [379 13] :rbrace [381 3]}} (when ^{:go/apos {2 [379 11]} :go/pos {:op-pos [379 8]}} (== ^{:go/pos {:name-pos [379 6]}} m 0)
+            ^{:go/apos {1 [380 11]} :go/pos {:return [380 4]}} (return 0))
+
+          (let [^{:go/pos {:name-pos [382 3] :tok-pos [382 6]}} pa ^{:go/pos {:lparen [382 16] :rparen [382 34]}} (conv ^{:go/pos {:name-pos [382 9]}} float64 ^{:go/pos {:op-pos [382 25]}} (* ^{:go/parens [[[382 17] [382 23]]] :go/pos {:op-pos [382 20]}} (/ ^{:go/pos {:name-pos [382 18]}} a ^{:go/pos {:name-pos [382 22]}} m) ^{:go/parens [[[382 27] [382 33]]] :go/pos {:op-pos [382 30]}} (/ ^{:go/pos {:name-pos [382 28]}} a ^{:go/pos {:name-pos [382 32]}} m)))
+              ^{:go/pos {:name-pos [383 3] :tok-pos [383 6]}} pb ^{:go/pos {:lparen [383 16] :rparen [383 34]}} (conv ^{:go/pos {:name-pos [383 9]}} float64 ^{:go/pos {:op-pos [383 25]}} (* ^{:go/parens [[[383 17] [383 23]]] :go/pos {:op-pos [383 20]}} (/ ^{:go/pos {:name-pos [383 18]}} b ^{:go/pos {:name-pos [383 22]}} m) ^{:go/parens [[[383 27] [383 33]]] :go/pos {:op-pos [383 30]}} (/ ^{:go/pos {:name-pos [383 28]}} b ^{:go/pos {:name-pos [383 32]}} m)))
+              ^{:go/pos {:name-pos [384 3] :tok-pos [384 8]}} comp ^{:go/ops [[384 21] [384 26]] :go/pos {:op-pos [384 26]}} (- ^{:go/parens [[[384 11] [384 19]]] :go/pos {:op-pos [384 15]}} (+ ^{:go/pos {:name-pos [384 12]}} pa ^{:go/pos {:name-pos [384 17]}} pb) ^{:go/pos {:name-pos [384 23]}} pa ^{:go/pos {:name-pos [384 28]}} pb)
+              ^{:go/pos {:name-pos [385 3] :tok-pos [385 6]}} pc ^{:go/pos {:op-pos [385 30]}} (- ^{:go/pos {:lparen [385 16] :rparen [385 28]}} (conv ^{:go/pos {:name-pos [385 9]}} float64 ^{:go/pos {:op-pos [385 22]}} (* ^{:go/parens [[[385 17] [385 21]]] :go/pos {:op-pos [385 19]}} (/ ^{:go/pos {:name-pos [385 18]}} c ^{:go/pos {:name-pos [385 20]}} m) ^{:go/parens [[[385 23] [385 27]]] :go/pos {:op-pos [385 25]}} (/ ^{:go/pos {:name-pos [385 24]}} c ^{:go/pos {:name-pos [385 26]}} m))) ^{:go/pos {:name-pos [385 32]}} comp)]
+            ^{:go/pos {:return [386 3]}} (return ^{:go/pos {:lparen [386 17] :rparen [386 41]}} (conv ^{:go/pos {:name-pos [386 10]}} float64 ^{:go/pos {:op-pos [386 38]}} (* ^{:go/pos {:lparen [386 27] :rparen [386 36]}} (^{:go/pos {:dot [386 22] :name-pos [386 23] :x-pos [386 18]}} math/Sqrt ^{:go/ops [[386 30] [386 33]] :go/pos {:op-pos [386 33]}} (+ ^{:go/pos {:name-pos [386 28]}} pa ^{:go/pos {:name-pos [386 31]}} pb ^{:go/pos {:name-pos [386 34]}} pc)) ^{:go/pos {:name-pos [386 40]}} m))))))))
+
+  (let [^{:go/pos {:tok-pos [388 9]}} (values ^{:go/pos {:name-pos [388 2]}} nan ^{:go/pos {:name-pos [388 7]}} m) ^{:go/apos {1 [388 12] 2 [388 19]}} (values false 0.0)
+      ^{:go/pos {:name-pos [389 2] :tok-pos [389 6]}} abs ^{:go/pos {:lparen [389 13] :rparen [389 32]}} (^{:go/pos {:name-pos [389 9]}} make ^{:go/pos {:lbrack [389 14]}} (slice ^{:go/pos {:name-pos [389 16]}} float64) ^{:go/pos {:lparen [389 28] :rparen [389 31]}} (^{:go/pos {:name-pos [389 25]}} len ^{:go/pos {:name-pos [389 29]}} ns))]
+    ^{:go/pos {:for [390 2] :lbrace [390 23] :range [390 14] :rbrace [399 2] :tok-pos [390 11]}} (range [^{:go/pos {:name-pos [390 6]}} i ^{:go/pos {:name-pos [390 9]}} v ^{:go/pos {:name-pos [390 20]}} ns]
+      ^{:go/pos {:else-lbrace [393 10] :else-rbrace [398 3] :if [391 3] :lbrace [391 20] :rbrace [393 3]}} (if ^{:go/pos {:lparen [391 16] :rparen [391 18]}} (^{:go/pos {:dot [391 10] :name-pos [391 11] :x-pos [391 6]}} math/IsNaN ^{:go/pos {:name-pos [391 17]}} v)
+        ^{:go/apos {2 [392 10]} :go/pos {:tok-pos [392 8]}} (set! ^{:go/pos {:name-pos [392 4]}} nan true)
+        ^{:go/pos {:lbrace [393 10] :rbrace [398 3]}} (do
+          ^{:go/pos {:lbrack [394 7] :rbrack [394 9] :tok-pos [394 11]}} (aset ^{:go/pos {:name-pos [394 4]}} abs ^{:go/pos {:name-pos [394 8]}} i ^{:go/pos {:lparen [394 21] :rparen [394 23]}} (^{:go/pos {:dot [394 17] :name-pos [394 18] :x-pos [394 13]}} math/Abs ^{:go/pos {:name-pos [394 22]}} v))
+          ^{:go/pos {:if [395 4] :lbrace [395 18] :rbrace [397 4]}} (when ^{:go/pos {:op-pos [395 14]}} (> ^{:go/pos {:lbrack [395 10] :rbrack [395 12]}} (aget ^{:go/pos {:name-pos [395 7]}} abs ^{:go/pos {:name-pos [395 11]}} i) ^{:go/pos {:name-pos [395 16]}} m)
+            ^{:go/pos {:tok-pos [396 7]}} (set! ^{:go/pos {:name-pos [396 5]}} m ^{:go/pos {:lbrack [396 12] :rbrack [396 14]}} (aget ^{:go/pos {:name-pos [396 9]}} abs ^{:go/pos {:name-pos [396 13]}} i))))))
+
+
+
+    ^{:go/pos {:lbrace [400 9] :rbrace [407 2] :switch [400 2]}} (switch
+      ^{:go/pos {:case [401 2] :colon [401 23]}} (case [^{:go/apos {2 [401 21]} :go/pos {:lparen [401 17] :rparen [401 22]}} (^{:go/pos {:dot [401 11] :name-pos [401 12] :x-pos [401 7]}} math/IsInf ^{:go/pos {:name-pos [401 18]}} m 1)]
+        ^{:go/pos {:return [402 3]}} (return ^{:go/apos {1 [402 19]} :go/pos {:lparen [402 18] :rparen [402 20]}} (^{:go/pos {:dot [402 14] :name-pos [402 15] :x-pos [402 10]}} math/Inf 1)))
+      ^{:go/pos {:case [403 2] :colon [403 10]}} (case [^{:go/pos {:name-pos [403 7]}} nan]
+        ^{:go/pos {:return [404 3]}} (return ^{:go/pos {:lparen [404 18] :rparen [404 19]}} (^{:go/pos {:dot [404 14] :name-pos [404 15] :x-pos [404 10]}} math/NaN)))
+      ^{:go/pos {:case [405 2] :colon [405 13]}} (case [^{:go/apos {2 [405 12]} :go/pos {:op-pos [405 9]}} (== ^{:go/pos {:name-pos [405 7]}} m 0)]
+        ^{:go/apos {1 [406 10]} :go/pos {:return [406 3]}} (return 0)))
+
+    (let [^{:go/pos {:tok-pos [408 12]}} (values ^{:go/pos {:name-pos [408 2]}} sum ^{:go/pos {:name-pos [408 7]}} comp) ^{:go/apos {1 [408 15] 2 [408 20]}} (values 0.0 0.0)]
+      ^{:go/pos {:for [409 2] :lbrace [409 24] :range [409 14] :rbrace [415 2] :tok-pos [409 11]}} (range [^{:go/pos {:name-pos [409 6]}} _ ^{:go/pos {:name-pos [409 9]}} v ^{:go/pos {:name-pos [409 20]}} abs]
+        (let [^{:go/pos {:name-pos [410 3] :tok-pos [410 5]}} n ^{:go/pos {:op-pos [410 10]}} (/ ^{:go/pos {:name-pos [410 8]}} v ^{:go/pos {:name-pos [410 12]}} m)
+            ^{:go/pos {:name-pos [411 3] :tok-pos [411 5]}} s ^{:go/pos {:op-pos [411 21]}} (- ^{:go/pos {:lparen [411 15] :rparen [411 19]}} (conv ^{:go/pos {:name-pos [411 8]}} float64 ^{:go/pos {:op-pos [411 17]}} (* ^{:go/pos {:name-pos [411 16]}} n ^{:go/pos {:name-pos [411 18]}} n)) ^{:go/pos {:name-pos [411 23]}} comp)
+            ^{:go/pos {:name-pos [412 3] :tok-pos [412 5]}} p ^{:go/pos {:op-pos [412 12]}} (+ ^{:go/pos {:name-pos [412 8]}} sum ^{:go/pos {:name-pos [412 14]}} s)]
+          ^{:go/pos {:tok-pos [413 8]}} (set! ^{:go/pos {:name-pos [413 3]}} comp ^{:go/pos {:op-pos [413 20]}} (- ^{:go/parens [[[413 10] [413 18]]] :go/pos {:op-pos [413 13]}} (- ^{:go/pos {:name-pos [413 11]}} p ^{:go/pos {:name-pos [413 15]}} sum) ^{:go/pos {:name-pos [413 22]}} s))
+          ^{:go/pos {:tok-pos [414 7]}} (set! ^{:go/pos {:name-pos [414 3]}} sum ^{:go/pos {:name-pos [414 9]}} p)))
+
+      ^{:go/pos {:lparen [416 16] :rparen [416 35]}} (conv ^{:go/pos {:name-pos [416 9]}} float64 ^{:go/pos {:op-pos [416 32]}} (* ^{:go/pos {:lparen [416 26] :rparen [416 30]}} (^{:go/pos {:dot [416 21] :name-pos [416 22] :x-pos [416 17]}} math/Sqrt ^{:go/pos {:name-pos [416 27]}} sum) ^{:go/pos {:name-pos [416 34]}} m)))))
+
+
+
+^{:go/pos {:doc [419 1] :func [420 1] :lbrace [420 39] :rbrace [425 1] :return [424 2]}} (go/func ^{:go/pos {:name-pos [420 6]}} float64Max "float64Max is V8's Float64Max: NaN when either is.\n" ^{:tag ^{:go/pos {:name-pos [420 31]}} float64 :go/pos {:closing [420 29] :opening [420 16]}} [^{:tag ^{:go/pos {:name-pos [420 22]}} float64 :go/pos {:name-pos [420 17]}} a ^{:tag ^{:go/pos {:name-pos [420 22]}} float64 :go/pos {:name-pos [420 20]}} b]
+  ^{:go/pos {:if [421 2] :lbrace [421 36] :rbrace [423 2]}} (when ^{:go/pos {:op-pos [421 19]}} (or ^{:go/pos {:lparen [421 15] :rparen [421 17]}} (^{:go/pos {:dot [421 9] :name-pos [421 10] :x-pos [421 5]}} math/IsNaN ^{:go/pos {:name-pos [421 16]}} a) ^{:go/pos {:lparen [421 32] :rparen [421 34]}} (^{:go/pos {:dot [421 26] :name-pos [421 27] :x-pos [421 22]}} math/IsNaN ^{:go/pos {:name-pos [421 33]}} b))
+    ^{:go/pos {:return [422 3]}} (return ^{:go/pos {:lparen [422 18] :rparen [422 19]}} (^{:go/pos {:dot [422 14] :name-pos [422 15] :x-pos [422 10]}} math/NaN)))
+
+  ^{:go/pos {:lparen [424 17] :rparen [424 22]}} (^{:go/pos {:dot [424 13] :name-pos [424 14] :x-pos [424 9]}} math/Max ^{:go/pos {:name-pos [424 18]}} a ^{:go/pos {:name-pos [424 21]}} b))

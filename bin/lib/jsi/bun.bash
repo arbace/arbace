@@ -56,7 +56,7 @@ bun_usage() { sed -n '7,38p' "$root/bin/lib/jsi/bun.bash" | sed 's/^# \{0,1\}//'
 # and the Node layer's (JS10.4)
 bun_key() {
   local goroot; goroot=$(jscorp_goroot)
-  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/bun.ae go/arbace/jsi/bun js/bun go/arbace/wai.ae go/arbace/wai bin/lib/jsi/go-overlay \
+  { (cd "$root" && find go/arbace/js.ae go/arbace/js go/arbace/jsi/bun.ae go/arbace/jsi/bun js/bun go/arbace/wai.ae go/arbace/wai bin/lib/jsi/go-overlay go/arbace/libm.ae go/arbace/libm \
        -type f | LC_ALL=C sort | xargs sha256sum)
     (cd "$root" && find $bun_sqlite_links -type f | LC_ALL=C sort | xargs sha256sum)
     (cd "$root" && find $bun_tls_links -type f | LC_ALL=C sort | xargs sha256sum)
@@ -108,6 +108,7 @@ bun_build() {
   if [ -x "$exe" ] && [ "$(cat "$bun_dir/key" 2>/dev/null)" = "$key" ]; then return 0; fi
   rm -rf "$out" "$src"; mkdir -p "$src/go/arbace/jsi"
   ln -s "$root/go/arbace/js.ae" "$root/go/arbace/wai.ae" "$root/go/arbace/wai" "$src/go/arbace/"
+  ln -s "$root/go/arbace/libm.ae" "$root/go/arbace/libm" "$src/go/arbace/" # queue 675: arbace/js/jsmath's pow
   cp -rs "$root/go/arbace/js" "$src/go/arbace/"
   ln -s "$root/go/arbace/jsi/bun.ae" "$root/go/arbace/jsi/bun" "$src/go/arbace/jsi/"
   # bun:test (JS10.2): js/bun/test.ts embedded as the Bun host's lib/test.ts (its digest in go/arbace/js/bun.ae's :embed-files)
