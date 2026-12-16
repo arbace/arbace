@@ -1285,7 +1285,10 @@ host's):
   `--linked RUNTIME-DIR` (the main host's): linked with the lowered runtime and musl as `arbace.cpp.run`'s build links them,
   the libraries loaded once a run (`link-libs`). In both linked modes CR2's judge on the whole linked program (its flat unit
   about ten times the node text) runs below `CSTRUCT_CR2_MAX` characters of node text (default 2,000,000); past it the
-  verdict is `:equal`, the node program the C path's byte for byte (§13.4's claim) and its size in the reason.
+  verdict is `:equal`, the node program the C path's byte for byte (§13.4's claim) and its size in the reason. The linked run
+  on the main host (x86_64, 63f215bbd, 6 GiB, 2 threads, 56 min): lowered 76 of 76; cstruct linked with the lowered runtime
+  and musl 76 of 76, 73 `:pass` and 3 `:equal` (samples/io.cpp 7,755,713 characters, runtime/hello.cpp 8,032,250,
+  runtime/library.cpp 12,137,797), 423,029 operations, 3,138 s; the fragment units 76 of 76, 309,614 operations, 231 s.
 - **`llvm-rust`, rsi's programs at the fragment level**: samples 6 and synthetic 67, the packs' `x.ll` with Arbace's own
   allocator shims, lowered by `arbace.rust.run/lower-ll`, read as rsi's read-program reads them, x and the shim one unit;
   cstruct and the fragment unit 73 of 73: 68 on the VM (6 GiB), and the 5 programs of 3.4 to 7 MB of IR on the main host
