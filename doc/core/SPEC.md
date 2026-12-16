@@ -902,28 +902,33 @@ the verbs `bin/core-kernel flat-gen`, `flat-build`, `flat-sample` and `flat`.
 core's table is CR2's: `arbace.kernel.c/kinds` gives each node kind its operation, its operands' classes, its attributes and the
 attributes it fixes, which the raising and the lowering already share (one signature a kind, §10.4). CR3 adds columns:
 
-- **the evaluation** (`arbace.kernel.flat/evals`): a Go forms template over the operation's operands and attributes, e.g.
-  `bin`'s `(ci/IBin ($s :op) ($s :ty) ($i 0) ($i 1))`. The generator stages it into `go/arbace/coreflat/table.ae`: the signatures
-  the evaluator resolves an operation by, and one constructor a kind. `flat-sample` checks the file the generator's text byte for
-  byte (as `bin/generated-check` holds `CompilerNodes.ae`) and the table whole (every kind evaluated, no row more);
-- **the compiler's template** (the next slice, 12.5): cf2g's Go for the kind, over the operands' Go expressions;
-- **the own back end's** (CR12): a third set over the same rows, not a third implementation.
+- **the body** (`arbace.kernel.flat/bodies`, since slice 3, FL1 (b); 12.9): each value and effect kind's Go forms over the
+  operation's operands and attributes with staged choices, e.g. `cv`'s `(norm ($s :ty) ($i 0))`, `norm` a macro of the bodies
+  whose `static-case` on the type gives cf2g's conversion. It is the one text both halves read. The compiler (12.5) reads it with
+  the attributes constants; the generator stages it into `go/arbace/coreflat/table.ae`: the signatures the evaluator resolves
+  an operation by, and one constructor a kind, which takes the body's choices when the operation loads and gives a closure over
+  the frame. `flat-sample` checks the file the generator's text byte for byte (as `bin/generated-check` holds
+  `CompilerNodes.ae`) and the table whole (every kind a body or control, no body more). Before slice 3 the column was the
+  evaluation, a call of ci's constructor (`bin`'s `(ci/IBin ($s :op) ($s :ty) ($i 0) ($i 1))`);
+- **the own back end's** (CR12): a third reading of the same bodies, not a third implementation.
 
 **The binding times are the holes** (the survey's "Futamura's lessons", 4): `($s :K)`, `($n :K)`, `($wt :K)` are attributes,
 known when the unit loads, so the evaluator binds them once into the operation's closure and the compiler writes them as
 constants; `($i N)`, `($f N)`, `($w N)` are operands, known when the operation runs: a register's read in the evaluator, a Go
-expression in the compiler. A template names nothing else of either half.
+expression in the compiler. A body names nothing else of either half but the frame's parts (`($M)`, `($t)`, `($base)`, ...),
+each half's own spelling of the same thing.
 
-**What the table does not hold** are the operations whose evaluation is control or a frame (F7's per-half escapes): the
-regions' operations (`scf.*`), the calls, the return, setjmp's capture and prompt, and the commands; the commands that
-run nothing where they stand (§10.3's definitions) are given to ci's loader as the data they are, as cf2g's compiled programs
-give theirs, so the address space is laid out alike, and a code command and an initializer are the evaluator's. `coreflat/load.ae` gives
-each its evaluation by hand: 15 operations and the 10 commands, against the table's 63 kinds.
+**What the bodies do not hold** are the operations whose evaluation is control or a frame (F7's per-half escapes): the
+regions' operations (`scf.*`), the calls, the return, setjmp's capture and prompt, the three control kinds of the table
+(`cf.label`, `cf.br`, `cf.indirect-br`: `control-kinds`, since slice 3) and the commands; the commands that run nothing where
+they stand (§10.3's definitions) are given to ci's loader as the data they are, as cf2g's compiled programs give theirs, so the
+address space is laid out alike, and a code command and an initializer are the evaluator's. `coreflat/load.ae` gives each its
+evaluation by hand (15 operations, the 3 control kinds, the 10 commands), `arbace.kernel.flatc` its compilation (cf2g's rules),
+against the 60 kinds with a body.
 
-**Today the evaluation column calls ci's constructors**: each kind's semantics is ci's definition of it (`go/arbace/ci`, the
-loader's switches), staged over registers instead of over ci's node tree. So every operation evaluates as ci's does by
-construction, and what CR3's proof judges is the core's own part: the registers, the order, the regions, the labels, the calls,
-the commands' load. Moving the bodies themselves into the table (Q1) is what lets one text generate both halves.
+**Until slice 3 the evaluation column called ci's constructors** (each kind's semantics ci's definition of it, staged over
+registers): every operation evaluated as ci's did by construction. Since slice 3 (FL1 (b)) the semantics is the body's, ci stays
+the oracle: the evaluator is judged equal to ci per program (12.7, 12.9), and the compiler equal to cf2g per program.
 
 ### 12.2 Registers, and the order of evaluation
 
@@ -963,13 +968,22 @@ holds none, so the checked mode CRS9 (b) describes has nothing to check yet. It 
 (LLVM IR's, CR5): the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it
 (Q3).
 
-### 12.5 The compiler (the next slice)
+### 12.5 The compiler (slice 3, `arbace.kernel.flatc`)
 
 cf2g translates the node program's expression trees; the flat dialect holds the same trees as SSA values used once in ci's
-order. The compiler's first cut rebuilds each expression through its operands' definitions and applies, per kind, the
-table's Go template, taken from cf2g's (its `ix`, `fx`, `wx`, `effect` and `stmt` cases; its temporaries, stability and goto
-rules unchanged), so that its Go forms are cf2g's byte for byte for the sample and then per program over C's corpora; once
-the records hold, the templates are free to differ. Not built in this slice.
+order. The compiler (FL4 (a)) rebuilds each block's trees from the single-use values (§10.4's stack discipline: a value
+pending until the one operation that uses it, a value no operation uses a root, an effect, where it stands; a region's block
+rebuilt when its operation compiles), then compiles each expression as cf2g does: a table operation's operands first, in
+order, under cf2g's `seqx` (an operand bound to a temporary when a later one has statements and it is not stable), then its
+kind's body with the attributes constants (its macros expanded, its static choices taken, `let-stable` and `let-bind` cf2g's
+temporaries); the control operations, the calls, the returns, setjmp's and the commands by the compiler's own code, cf2g's
+statement and function rules (labels, gotos, the igoto dispatch, `unconst`, the declarations). The data commands are the
+node program's text, as cf2g's (FL3). The bodies resolved are kept by kind and attributes for a unit (binary-trees: 19 s
+without, 5 s with; cf2g 1.5 s).
+
+**The bar** (FL4 (a)): the compiler's forms are cf2g's of the same program's node program, compared printed with their tags
+(the reader's places left out) and, on the sample, as repr/go's Go text, byte for byte; cf2g runs on the whole program, no
+prebuilt library units (RES34's; FL9). Once the records hold, the bodies are free to differ (FL4).
 
 ### 12.6 The checks
 
@@ -984,6 +998,13 @@ the records hold, the templates are free to differ. Not built in this slice.
   node program on ci, each with 4 times its budget (test/c/check-budget.edn) on an empty standard input: equal when the status,
   the standard output's SHA-256 and size and the fault line are; ci's run is compared with gcc's record
   (test/c/ref-gcc15.edn) beside it. `--record` writes test/core/kernel/flat-results.edn.
+- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core` compiled
+  against cf2g's forms of `c-sample.nodes`, the forms and the Go text byte for byte; three controls, each must give other forms:
+  `macro-changed` (the bodies' macro `norm` takes `i32` as `u32`), `body-changed` (`adds`'s body a subtraction), `unit-changed`
+  (the unit's text alone: `twice`'s constant 2 made 3).
+- **`bin/core-kernel flat-compile [--only LIST] [--corpus C,...]`**: C's run corpora's programs built and raised as `flat`'s
+  (`arbace.kernel.flat units`), each unit compiled against cf2g's forms of its node program
+  (`arbace.kernel.flatc compare`): `.tmp/core-kernel/flat-compile/compile.tsv`, a row a program; no program is built or run.
 
 ### 12.7 As built: results and bounds (2026-12-16, branch core-cr3-1216)
 
@@ -1011,7 +1032,7 @@ programs (test/c/check-linux-amd64.edn's rows of those corpora less ref-gcc15's 
 record for about 2,274 (the record's passes; its four fails are three compcert timeouts and lacc's union-bitfield). A run whose
 evaluator times out where ci did not (4 times the budget, the evaluator 2.3 times slower) is the one foreseeable difference.
 
-### 12.8 Questions (FL1-FL6 ruled as recommended, the user, 2026-12-16)
+### 12.8 Questions (FL1-FL6 ruled as recommended, the user, 2026-12-16; FL7-FL11 open)
 
 - **FL1. Where the bodies live.** (a) the evaluation column calls ci's constructors (built: equal to ci per kind by
   construction; the table holds the binding of operands and attributes, not the semantics); (b) the table holds each kind's
@@ -1030,3 +1051,55 @@ evaluator times out where ci did not (4 times the budget, the evaluator 2.3 time
 - **FL6. The corpus run's place.** (a) a full-tier step beside `core-kernel-c` (light: the raising is the cost, 2 GiB);
   (b) the sample only in the gate, the corpus by hand. Recommended and taken: (a) for the sample at once, the corpus step
   after its first record.
+
+Slice 3's questions (FL7-FL11; each recommendation taken in the build and marked, the user's ruling open):
+
+- **FL7. The statics' two readings.** The static functions (`sWidth` ...) are written twice, Clojure for the compiler
+  (`static-fns`) and Go for the evaluator (`load.ae`), checked only by the runs. (a) Keep the two, as F7's `static` forms were
+  (built); (b) generate the Go from a restricted reading of the Clojure; (c) write the statics in the bodies' own forms, so one
+  generator reads them for both. Recommended and taken: (a) now; (c) with CR12, whose back end needs a third reading anyway.
+- **FL8. The compiler's verdict.** (a) The forms byte for byte cf2g's (built): cf2g's output is the C crop's AOT level, judged
+  per test by `bin/ci check --aot` (test/c/check-aot-linux-amd64.edn), so equal forms imply its verdicts and no program is built;
+  (b) also build and run each compiled program (a Go build a program, heavy). Recommended and taken: (a) while FL4's first bar
+  holds; (b) from the first body that differs from cf2g's on purpose.
+- **FL9. cf2g's prebuilt library units** (RES34). `bin/ci check --aot` translates a program's own code and links musl's units
+  compiled once; the compiler compiles the whole unit (one unit a program, §10.1). (a) Compare with cf2g on the whole program, no
+  prebuilt units (built); (b) the compiler learns library units (a unit per library item: D3, CRS21). Recommended and taken:
+  (a) until D3.
+- **FL10. The corpus run's place.** (a) The sample in the full tier now (`core-flat-compile-sample`, light), the corpus step
+  (`bin/core-kernel flat-compile`) after its first whole run on the main host, as `core-flat`'s; (b) the compiler's corpus
+  judged inside `bin/core-kernel flat`'s run, reusing its units (one build and raising for both halves, about half the cost of
+  two runs). Recommended and taken: (a) now; (b) when both corpus steps run in the same tier.
+- **FL11. cf2g beside the compiler.** The compiler's control and function code is cf2g's, a second copy (about 600 lines).
+  (a) Keep both until the corpus record holds, then the C crop's AOT compiles from the unit (`bin/ci check --aot` through the
+  raising and the compiler) and cf2g's expression cases retire; (b) make cf2g read the bodies now (one copy, but the compiler's
+  bar would be judged against itself). Recommended and taken: (a).
+
+### 12.9 As built: the compiler and the bodies (slice 3, 2026-12-16, branch core-cr3c-1216)
+
+**The bodies** (FL1 (b)): 60 kinds with a body, 3 control kinds, 9 macros (`norm`, `load`, `store`, `bin-int`, `cmp-op`, `uw`,
+`u64p`, `fround`, `fop`), 6 static functions (`sBitN`, `sBitSigned`, `sUnsigned`, `sWidth`, `sStoreWidth`, `sWideFloat`), whose
+two readings are `static-fns` (the compiler's) and `load.ae`'s Go (the evaluator's; FL7). The evaluator's constructors
+(`table.ae`, 1,485 lines generated) switch on an attribute where the body's choice depends on it (a case a value the bodies
+name, the default its `:else`: `bin`'s 10 operators by 7 named types and the rest) and test a computed static (a `_BitInt`'s
+width) with an `if`; each way's closure reads its operands' registers and the attributes bound when the operation loaded.
+
+**The sample**: `flat-compile-sample` 4 judged, 0 failed (2.6 s, 1.0 GB): 10,101 characters of forms, 7,194 bytes of Go,
+cf2g's; each control rejected at its first difference. `flat-sample` (the evaluator from the bodies): 5 judged, 0 failed, the
+table's three controls too (renamed: a kind without its body, a body of no kind, the text stale), 17 s with the build (0.9 GB).
+
+**Eight programs** (12.7's, `--only`, the corpora torture-execute, tcc-tests2, compcert, mir, benchmarksgame, gcc-c23-run,
+gcc-bitint-run, ci-run; 2 threads, GOMEMLIMIT 2GiB, under a 6 GiB address-space cap):
+
+- the compiler: 8 cf2g's byte for byte, 0 not (forms of 289,308 to 1,499,479 characters); `flat-compile --only` 76 s in all
+  (the lists, the units' step and the compare), 2.3 GB peak (the units' process); the units' step (build, raise, print) 45-77
+  thread-s (two runs), the compare 75-78 thread-s (3.3 s for a torture program, 18 s for binary-trees, of which reading the unit
+  8.5 s, the compiler 5 s, cf2g 1.5 s, printing the forms twice 2.5 s).
+- the evaluator (FL1 (b)): 8 equal to ci, 7 as gcc's record, 1 without one (atomic-gcc); fft 10.21 s against ci's 4.63 (12.7:
+  10.23 s from ci's constructors), the others 0.07-0.28 s; peak 107 MB a run; 51 s in all, 2.4 GB (the raising's process).
+
+**Not run** (the main host's, light): `bin/core-kernel flat-compile` over C's 15 run corpora: 2,280 programs (12.7's), each
+cf2g's byte for byte expected. ESTIMATED from the eight: about 10-13 thread-s a torture-sized program and 25-30 the others,
+about 32,000-39,000 thread-s: **about 2 to 2.7 h on 4 threads (CORE_KERNEL_THREADS=4, GOMEMLIMIT=4GiB), peak about 4.5 GiB**; the units' step is `flat`'s, so a run beside `flat` could reuse its nodes (FL10). A
+program whose forms differ is a fault of the compiler or of a body, fixed or classified; an unexpected refusal
+(`flatc-unit`, `flatc-node`) the same.
