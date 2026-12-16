@@ -1573,12 +1573,12 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
   - cstruct-cases.c's `e_call` (a static with no index) and `run` (a string literal with no static): a unit with no `main` has
     no node program to place them.
   The census's 2 are the varargs pair; the raiser's other 3 are its own limits, not the ladder's.
-- **The stratified list** (a9b20d4d4, before the gap fixes): 123 tests, 119 pass, 4 `cgo-goi`, each fixed since (2ca2bcaab).
+- **The stratified list** (a9b20d4d4, before the gap fixes): 123 tests, 119 pass, 4 `cgo-goi`, each fixed since (2ca2bcaab; pr58277-1's bound untyped constant acfcd0aaf).
 - **The whole corpora are run nowhere yet.** They are the main host's run, heavy:
   `bin/core-kernel cgo --jobs 4 --record`, resumable with `--resume`, over C's 15 run corpora.
   - Expected: about 2,280 programs (§12.7's list), each judged against ci's record.
-  - ESTIMATED from the sample (618 s for 31 programs at `--jobs 2`): roughly 3 h on 4 jobs (about 20 s a program at 2
-    jobs); the step declares 6 GiB.
+  - Measured on the VM at `--jobs 2`: the stratified list's 123 tests in 952 s (a9b20d4d4), the sample's 31 programs in
+    478 s; the whole corpora's time is the main host's run to measure. The step declares 6 GiB.
   - It writes `test/core/kernel/cgo-results-ARCH.edn`, and from then on `core-kernel-cgo` holds it.
 
 **What remains.**
