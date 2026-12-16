@@ -47,23 +47,30 @@
                 {:status :check-error :message (str/join "; " (take 3 (:errors u)))}
                 {:status :ok :read rd :unit u :path (.getName f)})))))
 
+(defn link-libs
+  "The libraries a program links (arbace.cpp.run's build-one): the runtime's overrides when present, the lowered runtime and
+  musl's, a delay loaded once and shared by every program's link."
+  [h ^String root ^String rtlib]
+  (delay (let [over (str rtlib "/over")]
+           (vec (concat (when (.exists (File. (str over "/index.edn"))) [(run/prebuilt-lib h (run/library over))])
+                        [(run/prebuilt-lib h (run/library rtlib))
+                         ((requiring-resolve 'arbace.c.runtime/library) h root)])))))
+
 (defn link-fn
   "UNTESTED on the VM (no lowered runtime here): a function of a program's checked units giving its node program as
   arbace.cpp.run's build-one links it (the runtime's library, its overrides, musl's; build-linked: the constructors' unit, the
   C++ libraries pruned), printed by build/program-text and normalized as cstruct's linked-text; or {:status :refused :class
-  :message}. ctors: an atom of the program's units' constructor lists, which the rebuilt units (cstruct's lower) do not carry."
-  [h ^String root ^String rtlib ctors]
-  (let [libs (delay (let [over (str rtlib "/over")]
-                      (vec (concat (when (.exists (File. (str over "/index.edn"))) [(run/prebuilt-lib h (run/library over))])
-                                   [(run/prebuilt-lib h (run/library rtlib))
-                                    ((requiring-resolve 'arbace.c.runtime/library) h root)]))))]
-    (fn [units]
-      (let [units (mapv (fn [u c] (if (contains? (:rd u) :ctors) u (assoc-in u [:rd :ctors] c))) units @ctors)]
-        (try (str/replace (build/program-text (run/build-linked h @libs units)) #"Object@[0-9a-f]+" "Object@")
-             (catch arbace.lang.ExceptionInfo e
-               (if-let [c (:ci/refused (ex-data e))]
-                 {:status :refused :class c :message (.getMessage e)}
-                 (throw e))))))))
+  :message}. libs: link-libs's delay, ONE for the whole run (a delay a program held every program's copy of the runtime live:
+  the main host's first linked run, 6.2 GB at 2 threads). ctors: an atom of the program's units' constructor lists, which the
+  rebuilt units (cstruct's lower) do not carry."
+  [h libs ctors]
+  (fn [units]
+    (let [units (mapv (fn [u c] (if (contains? (:rd u) :ctors) u (assoc-in u [:rd :ctors] c))) units @ctors)]
+      (try (str/replace (build/program-text (run/build-linked h @libs units)) #"Object@[0-9a-f]+" "Object@")
+           (catch arbace.lang.ExceptionInfo e
+             (if-let [c (:ci/refused (ex-data e))]
+               {:status :refused :class c :message (.getMessage e)}
+               (throw e)))))))
 
 (defn- par
   "f on each item on `threads` workers, the results in the items' order."
@@ -104,13 +111,14 @@
         ok (filterv #(= :ok (second %)) lowered)
         ;; cstruct's judge: a job a program (cs/run-jobs), by its fragment, or linked with the runtime (cstruct's :link hook)
         t1 (System/currentTimeMillis)
+        libs (when rtlib (link-libs h root rtlib))
         jobs (vec (for [[id _ _ c] ok]
                     (if rtlib
                       (let [ctors (atom nil)]
                         [id (fn [] (let [t (read-lowered h c)]
                                      (when (= :ok (:status t)) (reset! ctors [(:ctors (:rd (:unit t)))]))
                                      t))
-                         {:link (link-fn h root rtlib ctors)}])
+                         {:link (link-fn h libs ctors)}])
                       [id #(read-lowered h c) {:library true}])))
         rows (cs/run-jobs jobs threads)
         m (cs/summary rows)
