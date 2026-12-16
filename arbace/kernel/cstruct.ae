@@ -497,9 +497,14 @@
       (symbol? f)
       (let [e (:entry r)]
         (cond
-          (= :enumconst (:kind e)) [(emit! 'core.enum-ref [] (leaf-attrs f) t) :value t]
+          ;; an enumerator: the checker's result carries its value (:v, the key always there) and type, and no :entry
+          ;; (arbace.c.check's ident-expr); an object's or a function's carries its :entry, a builtin's :builtin
+          (and (nil? e) (not (:builtin r)) (not (:lv r)) (contains? r :v))
+          [(emit! 'core.enum-ref [] (leaf-attrs f) t) :value t]
           (:builtin r) [(emit! 'core.lit [] (assoc (leaf-attrs f) :c.builtin true) t) :value t]
           :else (let [d (when e (.get *env* (:id e)))]
+                  ;; an identifier the checker gave neither an entry nor an lvalue is no place: counted, to be seen
+                  (when-not (or e (:lv r)) (count! :ref-no-entry))
                   [(emit! 'place.ref (if d [d] []) (leaf-attrs f) :place) :place t])))
 
       (not (seq? f)) [(emit! 'core.form [] (leaf-attrs f) t) :value t]
@@ -1332,7 +1337,12 @@
         nodes-ok (= (:nodes extra) (slurp (str dir "c-sample.nodes")))
         flat-ok (and nodes-ok (= (flat-text (:nodes extra) "c-sample") (slurp (str dir "c-sample.core"))))
         tc (read-tu h [] root "test/core/kernel/cstruct-cases.c")
-        [cv cwhy] (if (= :ok (:status tc)) (judge (with-meta [tc] {:library true}) "cstruct-cases" (HashMap.)) [(:status tc) (:message tc)])
+        ccen (HashMap.)
+        [cv cwhy] (if (= :ok (:status tc)) (judge (with-meta [tc] {:library true}) "cstruct-cases" ccen) [(:status tc) (:message tc)])
+        ;; every enumerator a core.enum-ref, no identifier a place.ref without an entry
+        [cv cwhy] (if (and (= cv :pass) (or (zero? (long (get ccen "core.enum-ref" 0))) (pos? (long (get ccen :ref-no-entry 0)))))
+                    [:fail (str (get ccen "core.enum-ref" 0) " core.enum-ref, " (get ccen :ref-no-entry 0) " place.ref without an entry")]
+                    [cv cwhy])
         dp (defs-problems root cen)
         emitted (set (map str (keys cen)))
         unseen (vec (for [o (:ops (defs root)) :when (not (emitted (str (:name o))))] (str (:name o))))]
@@ -1348,7 +1358,7 @@
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
                                               (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
      ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]
-     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) "musl's regression cases (a function type's parameter forms, NaN's bits) judged by their fragment" (str (name cv) ": " cwhy))]]
+     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits) and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
     (for [[kind what expect] controls]
       (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
                            (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
