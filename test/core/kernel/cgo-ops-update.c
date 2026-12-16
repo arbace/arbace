@@ -107,7 +107,7 @@ static void through(int *p, struct rec *r, long *l) {
 
 /* updates of Go values: array elements, struct members, bit-fields, an array in a struct */
 struct bits { unsigned lo : 3; int mid : 5; unsigned long wide : 20; char tag; short arr[3]; };
-/* machine today: a bit-field of more than 32 bits has no Go struct (a frame struct of no Go value) */
+/* a bit-field of gcc's 40-bit type: a Go field, its arithmetic only where it wraps as gcc's (a compound + and a conversion) */
 struct wide { unsigned lo : 3; unsigned long w : 40; };
 
 static unsigned long wide_bits(unsigned long k) {
