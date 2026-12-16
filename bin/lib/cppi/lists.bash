@@ -36,7 +36,7 @@ cppi_scratch() {
 # the pinned tarball extracted (the testsuite and g++.dg), its digest checked once per extraction
 cppi_extract() {
   local t want main=$root
-  case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
+  case $root in */.tmp/gate-clean/*) main=${root%%/.tmp/gate-clean/*} ;; */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
   [ -d "$cppi_ts/util" ] && [ -d "$cppi_gxxdg" ] && return 0
   t=${REPR_CPP_GCC_TARBALL:-$main/.tmp/c1/gcc/gcc-15.2.0.tar.xz}
   want=$(sed -n '/^ {:gcc-15.2.0$/,/:sha256/s/^ *:sha256 "\([0-9a-f]*\)".*/\1/p' "$root/test/cpp/corpora.edn" | head -1)
