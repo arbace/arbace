@@ -1809,6 +1809,19 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
 - **G7, the module's mode**: run-built's no_std mode stubs musl's functions (abort then calls itself: a stack overflow); the
   std-linked mode declares them. c2r's judge takes the std-linked mode for its no_std programs (a flag, not a new route); the
   printing failure on a variadic stub goes with it.
+- **G8, free constants** (found by c2r's round 3, 2026-12-16): a module-level `const _: () = assert!(..)` was not evaluated,
+  so a false assert, which rustc refuses with E0080, ran with status 0. A front that runs what rustc rejects accepts wrong
+  code: c2r's layout lines (`size_of`, `align_of`, `offset_of!` against the checker's numbers) judged nothing.
+
+**Status (2026-12-16):**
+- **Closed:** G1 (6f6469c3c: c2r's vocabulary of core exported once and packed as rust-c2r-core, its 531 keys judged by
+  test/core/k2/c2r-core-judge.edn), G2 (50b800c3e), G3 (431767fd2) and G5 (1bb7cee10).
+- **G8, closed** at 59daa44a4: every free `const` item without generics is evaluated at front time with mono's layouts, and
+  CTFE's own error (a panic, a failed assert) refuses the program as rustc's E0080 does. Probe s04 (a false assert) is its
+  negative control, s05 its positive one. With it, a local ADT's `repr(align(N))` lost its N in lowering (`align_of` 1):
+  laid out in lower.ae and mono.ae, codegen's layouts included.
+- **Open:** G4 (three sample programs, each faulting at `__builtin_ldexpl`), G6 (no variadic definition in the sample yet)
+  and G7 (taken as the std-linked mode).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
