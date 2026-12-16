@@ -17,19 +17,22 @@
       K2-Q9); a float to an integer c2r_rt's f2i_T (cvttsd2si's rule: NaN and out of range the minimum); abs, labs, llabs and
       imaxabs expanded as ci's builder expands them, even where the program defines them (SPEC §14.10);
       C2R_WRAP=widen prints + - * and negation through a wider type's operators instead (`(a as i64 + b as i64) as i32`):
-      an interim of the run judge while rust-front lacks core's bodies (G1), never a recorded row;
+      an interim mode only (from before G1 closed), never the default nor a recorded row;
     - pointers (§15.3): *mut T whatever C's const (void and an incomplete struct u8), wrapping_add and wrapping_sub of the
       count as usize, compared and subtracted as addresses (`p as usize`, r02's spelling; a difference divided by the
-      pointee's size), null core::ptr::null_mut(), an integer to a pointer through usize; every dereference, a static mut's
-      access, a union member's and a call of an unsafe fn in an unsafe block of its own (inner blocks opened: none nested);
+      pointee's size), null core::ptr::null_mut::<T>() (its pointee named: nothing infers it where it is cast or compared),
+      an integer to a pointer through usize; every dereference, a static mut's access, a union member's and a call of an
+      unsafe fn in an unsafe block of its own (inner blocks opened: none nested); a constant receiver of a method suffixed
+      (`1i32.wrapping_shl(n)`: an unsuffixed literal's method is rustc's E0689);
       an address &raw mut of the place, an array decayed into anything but an index &raw mut of its first element;
     - #[repr(C)] #[derive(Clone, Copy)] structs and unions, their layout computed as repr(C)'s and held to the checker's
-      type.layout (each member's offset, the size: another is not yet; a bit-field not yet); copied and passed as Copy values,
-      initialized by member in order, the rest zero;
+      type.layout (each member's offset, the size: another is not yet; a bit-field not yet), each followed by `const _: () =
+      assert!(size_of::<S>() == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with the checker's numbers (G5
+      closed); copied and passed as Copy values, initialized by member in order, the rest zero;
     - function pointers Option<unsafe extern \"C\" fn(..) -> R> (q11's shape): a function named by address an unsafe extern
       \"C\" fn reached from main, a call through one `match f { Some(g) => unsafe { g(..) }, None => c2r_rt::null_call() }`;
     - structured control: if, while, for, do-while (`loop`, `while`, labelled `break` and `continue`, a labelled block for a
-      `for`'s step after a continue), switch (`match` with ranges and alternatives, in a labelled block; a case falling into
+      `for`'s step after a continue; a constant false condition a plain break: do { } while (0) one pass), switch (`match` with ranges and alternatives, in a labelled block; a case falling into
       the next as nested labelled blocks), return, break, continue, &&, ||, ?:, the comma and a cast to void computed for their
       effects (CR4b's e9e47827a), statement expressions; goto's tiers 1 and 2 (§15.2): a label whose gotos come before it
       ends a labelled block they break out of, one whose gotos come after it starts a labelled loop they continue, the
@@ -37,15 +40,19 @@
       value), cstruct's declaration scopes spliced into their C block;
     - arrays (`[T; N]`, `a[i as usize]`), initialized in order or zeroed, a char array from a string literal;
     - statics: a file-scope one never written nor let out a Rust `static`, else a `static mut` (found by a scan of the unit);
-      a block-scope one a module's static mut named by its function; libc's data (stdout) an extern static mut;
+      a block-scope one a module's static mut named by its function; libc's data (stdout) an extern static mut; a static
+      mut read whole `(&raw const S).read()`, written whole `(&raw mut S).write(v)`, a part of it through `(*(&raw mut
+      S))[i]` or `.f` (no reference: edition 2024's static_mut_refs), its address `&raw mut S`;
     - direct calls (an unsafe fn's in its unsafe block), arguments bound right to left where ci's order shows, calls of musl
       through an `unsafe extern \"C\"` block made from the callee's prototype (a function called undeclared: its arguments'
-      types; a noreturn one `-> !`), a string literal `b\"..\\0\" as *const [u8; N] as *mut i8`.
+      types; a noreturn one `-> !`), a string literal a private static `STR_n: [u8; N] = *b\"..\\0\"`, one a distinct
+      literal, its pointer `&raw const STR_n as *mut i8`.
   A function is S when it holds no unsafe block and calls only S functions, else V (an `unsafe fn`; the fixpoint over the call
   graph), U when census places it on P1; C's main is `#[unsafe(no_mangle)] pub [unsafe] extern \"C\" fn main(argc, argv) -> i32`.
 
   The program (§15.1, K2-Q7): `#![no_std]`, `#![no_main]`, musl's extern block, a panic handler calling abort, the c2r_rt
-  module of the helpers used, the structs and unions, the statics read, the functions main reaches and main. No machine tier (K2-Q4): a program with a
+  module of the helpers used, the structs and unions, the string literals' statics, the statics read, the block-scope statics,
+  the functions main reaches and main. No machine tier (K2-Q4): a program with a
   function not printed is not translated, its row naming each such function's rung and cause.
 
   -main sample ROOT OUT LIST THREADS: each program of LIST (ID BASE STD ARGS READNAME, bin/core-kernel's c_list lines) read,
@@ -56,7 +63,7 @@
   STATUS ok (translated), not-yet, refused CLASS, or the read's or the raising's failure; S, V the functions main reaches
   printed safe and unsafe, of TOTAL; UNSAFE the unsafe blocks in the functions; RAW the raw-pointer types in the functions and
   statics; DET same|differs; RT same|differs|error; CENSUS census's P3/P2/P1/M of those functions, RUNGS §15.2's S/V/U/D/refused;
-  GAPS rust-front's gaps the text needs (§15.5: G1 core's methods, G2 statics, G4 a float to integer cast)."
+  GAPS rust-front's gaps still open the text needs (§15.5: G4 a float to integer cast; G1, G2, G3 and G5 closed)."
   (:require [arbace.kernel :as k]
             [arbace.string :as str]
             [arbace.kernel.cstruct :as cs]
@@ -219,6 +226,17 @@
         (when-not (= sz (:size rec)) (machine! :layout (str "size " sz ", the checker's " (:size rec))))
         ms)))
 
+(defn- layout-assert
+  "A struct's or union's layout asserted with the checker's numbers (§15.3, KDS §4.1): `const _: () = assert!(size_of::<S>() ==
+  N && align_of::<S>() == A && offset_of!(S, f) == O ...)`, rustc's check in the oracle tier, rust-front's at codegen (G5)."
+  [k]
+  (let [rec (get (:recs *p*) k) s (get @(:snames *p*) k) ms (struct-members k)
+        al (or (:align rec) (reduce max 1 (map #(ralign (:r %)) ms)))]
+    (list 'rs/const '_ '()
+          (list 'assert! (apply list '&& (list '== (list (list :turbofish 'core.mem/size_of s)) (:size rec))
+                                (list '== (list (list :turbofish 'core.mem/align_of s)) al)
+                                (for [{:keys [f m]} ms] (list '== (list 'core.mem/offset_of! s f) (or (:off m) 0))))))))
+
 (defn- wrap-n
   "Integer n converted to Rust integer type t (two's complement, modulo its width)."
   [n t]
@@ -307,13 +325,23 @@
 (defn- in-unsafe "A form in its unsafe block." [x] (list 'unsafe (strip-unsafe x)))
 
 (defn- str-ptr
-  "A string literal as a pointer of type t: its bytes with their NUL, `b\"..\\0\" as *const [u8; N] as T` (rust-front runs
-  this spelling; a bare array reference to a pointer is its G3)."
+  "A string literal as a pointer of type t (§15.3): a private static `[u8; N]` of its bytes with their NUL, STR_n (one a distinct
+  literal, named in the order of their first use), the pointer `&raw const STR_n as T` (G2 and G3 closed: rust-front runs it)."
   [v t]
-  (let [s (str (:str v) "\u0000")]
-    {:e (list 'as (list 'as (list :bytes s) (list '*const [(symbol "u8") (count s)])) (ty-form t)) :t t}))
+  (let [s (str (:str v) "\u0000")
+        strs (:strs *p*)
+        sym (or (some (fn [[b y]] (when (= b s) y)) @strs)
+                (let [taken (set (map str (vals (:rname *p*))))
+                      y (symbol (loop [b (str "STR_" (count @strs))] (if (contains? taken b) (recur (str b "_")) b)))]
+                  (swap! strs conj [s y])
+                  y))]
+    {:e (list 'as (list '&raw 'const sym) (ty-form t)) :t t}))
 
-(defn- null-form [t] (if (fnp-t? t) 'None (list 'core.ptr/null_mut)))
+(defn- null-form
+  "A null pointer of type t: None for a function pointer, else `core::ptr::null_mut::<T>()`, its pointee named (a null pointer
+  cast or compared as an address leaves T to no inference: rustc's E0282)."
+  [t]
+  (if (fnp-t? t) 'None (list (list :turbofish 'core.ptr/null_mut (ty-form (:ptr t))))))
 
 (defn- conv-ptr
   "A conversion where a pointer, a function pointer or a struct takes part (§15.3): pointer to pointer `as`, an integer to a
@@ -376,7 +404,7 @@
       (and shift? (some? (:c b))) (let [[bits] (int-info t)]
                                     {:e (list h (:e a) (:e (lit (mod (long (:c b)) (long bits)) 'u32))) :t t :fx (fx a b)})
       shift? (if (= :method *wrap*)
-               {:e (list (if (= h '<<) '.wrapping_shl '.wrapping_shr) (:e a) (:e (conv b 'u32))) :t t :fx (fx a b)}
+               {:e (list (if (= h '<<) '.wrapping_shl '.wrapping_shr) (typed-lit a) (:e (conv b 'u32))) :t t :fx (fx a b)}
                (let [[bits] (int-info t)]
                  {:e (list h (:e a) (list '& (:e (conv b 'u32)) (dec (long bits)))) :t t :fx (fx a b)}))
       ;; division and remainder by other than a constant neither 0 nor -1: c2r_rt's, SIGFPE as ci's (K2-Q9)
@@ -392,7 +420,7 @@
   (cond
     (some? (:c v)) (if (float-t? t) (lit (- (double (:c v))) t) (lit (wrap-n (- (biginteger (:c v))) t) t))
     (float-t? t) {:e (list '- (:e v)) :t t :fx (:fx v)}
-    (= :method *wrap*) {:e (list '.wrapping_neg (:e v)) :t t :fx (:fx v)}
+    (= :method *wrap*) {:e (list '.wrapping_neg (typed-lit v)) :t t :fx (:fx v)}
     :else {:e (list 'as (list '- (:e (conv v (widen t '+)))) t) :t t :fx (:fx v)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -479,7 +507,7 @@
                           n (get (:names @*f*) pv)]
                       (when-not n (machine! :shape (str "no name for " pv)))
                       (if (contains? (:slocals @*f*) pv)
-                        {:p n :t (:c.type (attrs op)) :unsafe true :smut true}
+                        {:p (list '* (list '&raw 'mut n)) :sbase n :t (:c.type (attrs op)) :unsafe true :smut true}
                         {:p n :t (:c.type (attrs op)) :local pv}))
                     (case (:kind e)
                       :obj (let [nm (:name e) v (get (:vars *p*) nm)]
@@ -489,7 +517,8 @@
                                  (swap! (:externs *p*) assoc nm {:static (rtype t)})))
                              (when v (swap! (:statics *p*) conj nm))
                              (if (or (not v) (contains? (:smut *p*) nm))
-                               {:p (or (get (:rname *p*) nm) (symbol nm)) :t (:c.type (attrs op)) :static nm :unsafe true :smut true}
+                               (let [y (or (get (:rname *p*) nm) (symbol nm))]
+                                 {:p (list '* (list '&raw 'mut y)) :sbase y :t (:c.type (attrs op)) :static nm :unsafe true :smut true})
                                {:p (get (:rname *p*) nm) :t (:c.type (attrs op)) :static nm}))
                       :fn (let [nm (:name e)
                                 ft (ct (or (:t e) (:c.type (attrs op))))
@@ -521,7 +550,7 @@
                          {:keys [f t union]} (member-of op (if (:p v) (place-r v) (:t v)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (assoc v :p (list '. (:p v) f) :t t :r nil) union (assoc :unsafe true))
+                       (cond-> (dissoc (assoc v :p (list '. (:p v) f) :t t :r nil) :sbase) union (assoc :unsafe true))
                        {:p (list '. (:e v) f) :t t :fx (:fx v) :rvalue true :unsafe union}))
     "place.arrow" (let [[v] args]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
@@ -533,7 +562,11 @@
   (when (:fnval p) (machine! :shape "a function read"))
   (let [t (place-r p)]
     (when (vector? t) (machine! :aggregate "an array value"))
-    {:e (if (:unsafe p) (in-unsafe (:p p)) (:p p)) :t t :fx (:fx p)}))
+    ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
+    {:e (cond (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
+              (:unsafe p) (in-unsafe (:p p))
+              :else (:p p))
+     :t t :fx (:fx p)}))
 
 (defn- block-expr "Statements then a value: one Rust block expression." [stmts v]
   (if (empty? stmts) v (assoc v :e (apply list 'do (concat stmts [(:e v)])) :c nil :fx true)))
@@ -544,7 +577,7 @@
   (when-let [l (:local p)] (swap! *f* update :mut conj l)))
 
 (defn- set-form "Place p set to form e: an unsafe block of its own through a raw pointer or a static mut." [p e]
-  (let [f (list '= (:p p) e)] (if (:unsafe p) (in-unsafe f) f)))
+  (let [f (if (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e) (list '= (:p p) e))] (if (:unsafe p) (in-unsafe f) f)))
 
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
@@ -702,10 +735,10 @@
       (let [w (if (re-find #"ll?$" b) 'u64 'u32)
             m (cond (str/starts-with? b "__builtin_clz") '.leading_zeros (str/starts-with? b "__builtin_ctz") '.trailing_zeros :else '.count_ones)
             x (conv (first args) w)]
-        {:e (list 'as (list m (:e x)) 'i32) :t 'i32 :fx (:fx x)})
+        {:e (list 'as (list m (typed-lit x)) 'i32) :t 'i32 :fx (:fx x)})
       ("__builtin_bswap16" "__builtin_bswap32" "__builtin_bswap64")
       (let [w ({"__builtin_bswap16" 'u16 "__builtin_bswap32" 'u32 "__builtin_bswap64" 'u64} b) x (conv (first args) w)]
-        {:e (list '.swap_bytes (:e x)) :t w :fx (:fx x)})
+        {:e (list '.swap_bytes (typed-lit x)) :t w :fx (:fx x)})
       ;; NaN and infinity by their bits (§15.3)
       ("__builtin_nan" "__builtin_nanf" "__builtin_inf" "__builtin_inff" "__builtin_huge_val" "__builtin_huge_valf")
       (let [f? (str/ends-with? b "f") t (if f? 'f32 'f64)
@@ -761,14 +794,14 @@
                              {:arr p}
                              ;; an array decayed to a pointer: its first element's address, &raw mut (U: the object escapes)
                              (do (when-let [l (:local p)] (swap! *f* update :mut conj l))
-                                 (let [f (list '&raw 'mut (list :index (:p p) 0))]
+                                 (let [f (if (:sbase p) (list 'as (list '&raw 'mut (:sbase p)) (ty-form (rtype (:c.type a)))) (list '&raw 'mut (list :index (:p p) 0)))]
                                    {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)})))
                            :else (machine! :pointer "a decay")))
       "flat.addr" (let [p (first args)]
                     (cond (:fnval p) (dissoc p :fnval)
                           (:p p) (do (when (:rvalue p) (machine! :shape "the address of a value"))
                                      (when-let [l (:local p)] (swap! *f* update :mut conj l))
-                                     (let [f (list '&raw 'mut (:p p))]
+                                     (let [f (list '&raw 'mut (or (:sbase p) (:p p)))]
                                        {:e (if (:unsafe p) (in-unsafe f) f) :t (rtype (:c.type a)) :fx (:fx p)}))
                           :else (machine! :pointer "an address of no place")))
       "flat.offset" (let [[x y] args
@@ -932,7 +965,9 @@
         cops (region-ops rc)
         [cstmts cv] (if (seq cops) (value-of-region rc) [[] nil])
         forever (or (nil? cv) (and (some? (:c cv)) (not (zero? (double (:c cv))))))
-        cond-form (when-not forever (cnd cv))
+        ;; a constant false condition (do { } while (0)): its test a plain break (cnd's false is no form to test by truth)
+        never (and (some? cv) (some? (:c cv)) (zero? (double (:c cv))))
+        cond-form (when-not (or forever never) (cnd cv))
         body-ops (region-ops rb)
         cont? (loop-continues? body-ops)
         step (block-stmts (region-ops rs))
@@ -944,7 +979,8 @@
         body (binding [*frames* (conj *frames* {:kind :loop :break L :continue cont-fn})] (block-stmts body-ops))
         body (if (and cont? (not simple-cont) (label-used? C)) [(apply list 'do (list 'quote (symbol C)) body)] body)
         while? (and cond-form (empty? cstmts) (not do-while?))
-        test (when (and cond-form (not while?)) (list 'if (list '! cond-form) (list 'break (use-label! L))))
+        test (cond never (list 'break (use-label! L))
+                   (and cond-form (not while?)) (list 'if (list '! cond-form) (list 'break (use-label! L))))
         lbl (when (label-used? L) [(list 'quote (symbol L))])
         loop-form (cond
                     do-while? (apply list 'loop (concat lbl body cstmts (when test [test])))
@@ -1541,7 +1577,7 @@
         statics (atom [])
         rt (atom #{})]
     (binding [*p* {:recs recs :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom [])}]
+                   :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
                                  cr (when fc (census-rung fc))]
@@ -1585,11 +1621,14 @@
                             (if (seq ks) (do (run! struct-members ks) (recur (into done ks)))
                                 (vec (mapcat (fn [k] [(list 'rs/attr 'repr 'C) (list 'rs/attr 'derive 'Clone 'Copy)
                                                       (list (if (= :union (:kind (get recs k))) 'rs/union 'rs/struct) (get @(:snames *p*) k)
-                                                            (apply list :braces (mapcat (fn [{:keys [f r]}] [(keyword (str f)) (ty-form r)]) (struct-members k))))])
+                                                            (apply list :braces (mapcat (fn [{:keys [f r]}] [(keyword (str f)) (ty-form r)]) (struct-members k))))
+                                                      (layout-assert k)])
                                              (sort (keys @(:snames *p*))))))))
                         (catch arbace.lang.ExceptionInfo e
                           (if (:c2r/machine (ex-data e)) {:struct-why (.getMessage e)} (throw e))))
             bforms (vec (for [{:keys [sym r init]} @(:bstatics *p*)] (list 'rs/static 'mut sym (ty-form r) (or init (zero-form r)))))
+            ;; the string literals' statics (§15.3), read only: after every function and static is translated
+            strforms (vec (for [[b y] @(:strs *p*)] (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b)))))
             why (into (sorted-map) (for [[f r] results :when (not (:fname r))]
                                      [(:name f) [(or (:class r) (str (name (:rung r)) (when (:not-yet r) ", not yet"))) (:why r)]]))
             why (if (map? sforms) (assoc why "(statics)" ["S, not yet" (:static-why sforms)]) why)
@@ -1610,6 +1649,7 @@
                            (list 'rs/fn 'c2r_panic ['_ (list '& 'core.panic/PanicInfo)] '-> '! (list 'unsafe (list 'abort)))]
                           (rt-module @rt)
                           tforms
+                          strforms
                           sforms
                           bforms
                           fn-forms)))]
@@ -1656,12 +1696,11 @@
   (let [f (frequencies (map m names))] (str/join "/" (map #(get f % 0) [:S :V :U :D :refused]))))
 
 (defn gaps
-  "rust-front's gaps (SPEC §15.5) a printed text needs: G1 a method of core's (wrapping_*), G2 a static, G4 a float converted
-  to an integer (c2r_rt's f2i_* cast)."
+  "rust-front's gaps (SPEC §15.5) a printed text still needs: G4 a float converted to an integer (c2r_rt's f2i_* cast). G1, G2,
+  G3 and G5 are closed (core's vocabulary, rust-c2r-core; record-less statics; an array reference cast to a pointer; constants
+  at codegen): a core method outside the vocabulary's keys is named by the judge from the front's own line."
   [^String text]
-  (vec (concat (when (re-find #"\.[a-z_]+\(|core::ptr::|::from_bits\(" text) ["G1"])
-               (when (re-find #"(?m)^(pub )?static " text) ["G2"])
-               (when (re-find #"c2r_rt::f2i_" text) ["G4"]))))
+  (vec (concat (when (re-find #"c2r_rt::f2i_" text) ["G4"]))))
 
 (defn- clean [s] (str/replace (str s) #"[\t\n\r]" " "))
 
@@ -1728,6 +1767,13 @@
       (spit (str out "/c2r.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
       (shutdown-agents)
       (System/exit 0))
+    "forms"
+    ;; forms ROOT FILE.rs: a Rust file's forms as repr/rust's native reader and converter give them (c2r's spellings checked)
+    (let [[_ root f] args
+          pin (#'rnat/read-pin (str root "/tools/rsdump/RUSTC_VERSION"))
+          dump (rnat/dump-forms f 2024 false pin nil)
+          {:keys [forms]} (rcv/convert-file dump {:crate "main" :rel f :src-lines (vec (str/split (slurp f) #"\n" -1))})]
+      (print (rwr/forms-text forms)) (flush) (System/exit 0))
     "print"
     ;; print FILE.ae: a forms file printed (a check of the printer on c2r's forms)
     (let [[_ f] args] (print (rust-text ((requiring-resolve 'arbace.repr.rust.write/read-all) (slurp f)))) (flush) (System/exit 0))

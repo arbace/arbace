@@ -2,7 +2,8 @@
    against ci's. Scalars at every width, C's promotions and wrapping, shifts by a variable, division and remainder, conversions,
    structured control (loops with break and continue, a switch with fallthrough and ranges, a switch of no fallthrough), local
    arrays, calls in ci's order (arguments right to left), a cast to void and a comma computed for their effects (CR4b's e9e47827a),
-   division by a variable (c2r_rt's). No static and no float to integer (rust-front's G2 and G4: test/core/kernel/c2r-statics.c). */
+   division by a variable (c2r_rt's), the abs family (ci's builtins), a constant shifted by a variable (`1i32.wrapping_shl`), a
+   do-while and a while of a constant false condition (a test of no form: one pass, and none). No static and no float to integer (rust-front's G2 and G4: test/core/kernel/c2r-statics.c). */
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -33,6 +34,8 @@ static int plain(unsigned char c) {
   switch (c) { case 'a': return 1; case 'b': case 'c': return 2; default: return 3; }
 }
 
+static int lsh(int n) { return 1 << n; }
+
 static double mix(float f, double d, int i) { return f * 2 + d / 4 + i; }
 
 int main(void) {
@@ -57,6 +60,10 @@ int main(void) {
   printf("plain %d %d %d\n", plain('a'), plain('c'), plain('z'));
   printf("mix %f %f\n", mix(1.5f, 3.0, 2), mix(0.25f, 1.0, -1));
   printf("order %d %d\n", trace(1), trace(2));
+  y = 0;
+  do { y += 2; if (y > 100) continue; y += 1; } while (0);
+  while (0) y = 100;
+  printf("abs %d %ld %lld lsh %d %d dw %d\n", abs(-5), labs(-7L), llabs(-9LL), lsh(4), lsh(33), y);
   y = 0;
   (void)(y += 7);
   y++, printf("comma %d\n", y);
