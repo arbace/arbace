@@ -792,7 +792,7 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
    - (b) `_Bool` an `i1`.
    - (c) ci's three classes, as §10: the dialect would lose the widths c2r needs.
 
-### 11.8 As built (slices 1 to 3)
+### 11.8 As built (slices 1 to 4)
 
 `arbace/kernel/cstruct.ae`, 2026-12-16. Where the build departs from §11.1 to §11.5:
 
@@ -845,11 +845,40 @@ Ruled by the user, 2026-12-16: Q1 to Q8 each (a), as recommended. The options st
   ci's loader reads a static's index, size, alignment and kind, never its name (`go/arbace/ci/load.ae`, `static`). The
   normalized names therefore change nothing ci runs, and the per-test verdicts are the original program's, as the bytes
   imply (as `bin/core-kernel c` argues for §10). `bin/core-kernel cstruct` links with musl unless `CI_NO_MUSL` is set.
-- **Typing rules.** `test/core/cstruct.edn` names each operation's `:rule`, and the judge checks that every emitted operation
-  is defined there. Judge 5, the rules themselves over every operation, comes with slice 4.
+- **Judge 5, the type rules (slice 4).** `type-problems` walks every operation of the unit read back. A value's type is its
+  producer's `:c.type` (a literal without a checker result has `:c.lit-type`). After the explicit conversions:
+  - an arithmetic `num.arith`'s two operands have its type (a fold's inner steps excepted: their types are derived), and a
+    shift's left operand its type;
+  - a `num.cmp`'s operands have its `:c.op-type`;
+  - a scalar `flat.store`'s value has its place's type;
+  - an arithmetic `flat.update`'s value has its `:c.op-type` (a pointer's `+=` offsets, scaled, without a conversion);
+  - a scalar `place.init`'s value has its object's type;
+  - a `core.return`'s value has the function's return type;
+  - a prototyped `core.call`'s scalar arguments have their parameters' types;
+  - an implicit `num.conv` never converts to its operand's own type.
+  The rules are compared with the top qualifiers dropped. The other operations' `:rule` names stand in the table for the
+  rules still to write. Judge 5 runs after the read-back and before the print-back, so a dropped implicit conversion, which
+  the printers and the builder never see, fails here. On its first run it found one rule of its own wrong (a pointer's
+  compound assignment), fixed before any push.
+- **Ids and succession.** After the lowering, the ids are checked: `k/assign-ids` over the stripped forms gives the same
+  forms and `:next-id`, and the unit read back is a later version of the raised one (`k/succession-problems`).
+- **The controls (slice 4)** are mutations of the raised unit's text, run on the sample by `bin/core-kernel cstruct-sample`.
+  Each must fail with the judge it names:
+  - a scope's block moved out (an `scf.scope` replaced by its region's operations): print back, the unit does not rebuild;
+  - a loop's body swapped with its condition: print back;
+  - a goto's target renamed: print back;
+  - a line changed in a form's metadata: print back;
+  - a tag's layout changed (its record's `:size`, 8 more): lower, the node program differs;
+  - an implicit conversion dropped (its consumer given its operand): type;
+  - two operations' ids swapped: ids.
+- **The gate fragment** is `test/gate/core-cstruct-steps.edn`, for the main host to splice beside `core-kernel-c`:
+  `core-kernel-cstruct-sample` (light), `core-kernel-cstruct` and `core-kernel-cstruct-musl` (heavy). `bin/core-kernel`'s
+  default run is unchanged.
 - **Proofs on the VM, on stage 0.**
   - `bin/core-kernel cstruct-sample`: the sample passes, 218 operations, no `core.form`. Its lowered node program is
-    `c-sample.nodes` and its flat unit `c-sample.core`, both byte for byte. 2.5 s.
+    `c-sample.nodes` and its flat unit `c-sample.core`, both byte for byte. 38 type rules checked; the seven controls are
+    rejected, each by its judge. About 3 s.
+  - With every judge, `test/c/run`'s 23 programs pass (8,289 type rules checked), as do musl's every 40th source (34).
   - Five of `test/c/run`'s programs linked with musl (`ptr-sub-unsigned.c`, `va-arg-pack.c`, `complex-int.c`,
     `signal-sync.c`, `vla-struct.c`): all pass the linked judge and CR2's, 2 to 7 s each, with musl's fragments made on
     demand.

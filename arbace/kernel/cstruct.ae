@@ -476,7 +476,7 @@
           [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
           (if (and (seq? f) (= 'lit (first f)) (string? (last f)))
             [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
-            [(emit! 'core.lit [] (leaf-attrs f) t) :value t])))
+            [(emit! 'core.lit [] (cond-> (leaf-attrs f) (nil? (res-of f)) (assoc :c.lit-type (enc t))) t) :value t])))
 
       (symbol? f)
       (let [e (:entry r)]
@@ -995,6 +995,71 @@
   ^String [units]
   (str/replace (str/join "\n" (map #(pr-str (build/unit-fragment %)) units)) #"Object@[0-9a-f]+" "Object@"))
 
+(defn- tkey
+  "A type as data (an encoded checker type), unqualified at the top: what the rules compare."
+  [t]
+  (when (map? t) (dissoc t :q)))
+
+(def ^:private arith-kinds
+  #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128 :bitint :enum
+    :float16 :bf16 :float :float32 :double :float64 :float32x :ldouble :float64x :float128 :float128x
+    :dec32 :dec64 :dec128 :dec64x :complex})
+
+(defn- scalar? [t] (and (map? t) (or (arith-kinds (:k t)) (#{:ptr :nullptr} (:k t)))))
+
+(defn type-problems
+  "Judge 5 (SPEC.md §11.5): the typing rules of test/core/cstruct.edn over a unit's operations, after the explicit
+  conversions: [PROBLEMS CHECKS]. An operation's type is its :c.type (a literal's :c.lit-type); a rule holds where its types
+  are known."
+  [{:keys [forms]}]
+  (let [ty (HashMap.) problems (ArrayList.) checks (volatile! 0)
+        want! (fn [path what a b]
+                (vswap! checks inc)
+                (when (and a b (not= (tkey a) (tkey b)))
+                  (.add problems (str "type: " path ": " what ": " (k/pr-data (tkey a)) ", not " (k/pr-data (tkey b))))))]
+    (letfn [(walk [path op ret]
+              (let [o (k/op-opts op) a (:attrs o) nm (k/op-name op) operands (nth op 3) res (first (nth op 1))
+                    t (or (:c.type a) (:c.lit-type a))
+                    ot #(.get ty (nth operands %))
+                    ret (if (= 'unit.defn nm) (or (get-in (:c.sub a) [[2] :t :ret]) :unknown) ret)]
+                (when res (.put ty res t))
+                (case nm
+                  num.arith (when (and (arith-kinds (:k t)) (= 2 (count operands)))
+                              (if (shift-heads (:c.head a))
+                                (want! path "a shift's left operand, the operation's type" (ot 0) t)
+                                (if (:c.fold a)
+                                  nil
+                                  (do (want! path "an operand, the operation's type" (ot 0) t)
+                                      (want! path "an operand, the operation's type" (ot 1) t)))))
+                  num.cmp (when-let [ct (:c.op-type a)]
+                            (want! path "a comparison's operand, its usual conversions' type" (ot 0) ct)
+                            (want! path "a comparison's operand, its usual conversions' type" (ot 1) ct))
+                  flat.store (let [pt (ot 0)] (when (scalar? (tkey pt)) (want! path "a store's value, the place's type" (ot 1) pt)))
+                  flat.update (when (and (= 2 (count operands)) (not (shift-heads (get (:c.data a) 2))))
+                                (when-let [ct (:c.op-type a)]
+                                  ;; a pointer's += and -= offset it by an integer, scaled, not converted (flat.offset's rule)
+                                  (when (arith-kinds (:k ct)) (want! path "a compound assignment's value, its operation type" (ot 1) ct))))
+                  place.init (let [pt (ot 0)]
+                               (when (and (scalar? (tkey pt)) (scalar? (tkey (ot 1))))
+                                 (want! path "an initializer's value, the object's type" (ot 1) pt)))
+                  core.return (when (and (seq operands) (map? ret) (scalar? (tkey ret)))
+                                (want! path "a return's value, the function's return type" (ot 0) ret))
+                  core.call (let [ft (get-in (:c.sub a) [[0] :t])]
+                              (when (and (map? ft) (:proto ft))
+                                (doseq [[i p] (map-indexed vector (:params ft)) :when (and (< i (count operands)) (scalar? (tkey p)))]
+                                  (want! path "an argument, its parameter's type" (ot i) p))))
+                  num.conv (when (and (:implicit a) (seq operands))
+                             (vswap! checks inc)
+                             (when (= (tkey (ot 0)) (tkey t))
+                               (.add problems (str "type: " path ": an implicit conversion to its operand's own type"))))
+                  nil)
+                (doseq [[ri r] (map-indexed vector (:regions o))
+                        :let [b (second r)] :when b
+                        [oi x] (map-indexed vector (k/block-ops b)) :when (k/op? x)]
+                  (walk (str path "/" ri "." oi " " (k/op-name x)) x ret))))]
+      (doseq [[i x] (map-indexed vector forms) :when (k/op? x)] (walk (str i " " (k/op-name x)) x nil)))
+    [(vec problems) @checks]))
+
 (defn- normalize ^String [^String s] (str/replace s #"Object@[0-9a-f]+" "Object@"))
 
 (defn linked-text
@@ -1032,18 +1097,92 @@
               [:pass "" text {:nodes g}]
               [:fail (str "flat: CR2's judge on the lowered program: " why) text])))))))
 
+(defn- op-with [op operands regions]
+  (let [o (k/op-opts op)]
+    (mk-op (nth op 1) (nth op 2) (vec operands) :regions regions :attrs (:attrs o) :type (:type o) :id (:id o))))
+
+(defn- block-with [b ops] (apply list 'block (nth b 1) (nth b 2) (concat (mapcat identity (k/block-pairs b)) ops)))
+
+(defn- edit-first
+  "forms with f applied to the first block (in the text's order) holding an operation that satisfies pred: (f OPS I), I its
+  index, gives the block's new operations."
+  [forms pred f]
+  (let [done (volatile! false)]
+    (letfn [(in-op [op] (let [rs (:regions (k/op-opts op))]
+                          (if (and (seq rs) (not @done)) (op-with op (nth op 3) (mapv in-region rs)) op)))
+            (in-region [r] (if-let [b (second r)] (list 'region (in-block b)) r))
+            (in-block [b] (if @done
+                            b
+                            (let [ops (vec (k/block-ops b))]
+                              (if-let [i (first (keep-indexed (fn [i o] (when (and (k/op? o) (pred o)) i)) ops))]
+                                (do (vreset! done true) (block-with b (f ops i)))
+                                (block-with b (mapv in-op ops))))))]
+      (mapv #(if (k/op? %) (in-op %) %) forms))))
+
+(def controls
+  "The negative controls (SPEC.md §11.5): [KIND WHAT EXPECT], each a mutation of the raised unit that the judge must fail with a
+  reason holding EXPECT."
+  [[:scope-moved-out "a scope's block moved out (an scf.scope replaced by its region's operations)" "print back"]
+   [:loop-swapped "a loop's body swapped with its condition (an scf.for's regions 1 and 3)" "print back"]
+   [:goto-renamed "a goto's target renamed" "print back"]
+   [:line-changed "a form's line changed in its metadata" "print back"]
+   [:layout-changed "a tag's layout changed (its record's :size, 8 more)" "lower"]
+   [:conv-dropped "an implicit conversion dropped (its consumer given its operand)" "type:"]
+   [:ids-swapped "two operations' ids swapped" "ids"]])
+
+(defn- first-match-replace [^String s re f]
+  (let [m (re-matcher re s)]
+    (if (.find m)
+      (str (subs s 0 (.start m)) (f m) (subs s (.end m)))
+      (refuse "control: nothing to mutate for " re))))
+
+(defn mutate
+  "A control's mutation of the unit's text (nil kind: the text)."
+  [kind ^String text]
+  (let [fu #(let [u (k/read-unit text)] (k/print-unit (assoc u :forms (% (:forms u)))))]
+    (case kind
+      nil text
+      :scope-moved-out (fu (fn [forms] (edit-first forms #(= 'scf.scope (k/op-name %))
+                                                   (fn [ops i] (let [b (second (first (:regions (k/op-opts (ops i)))))]
+                                                                 (vec (concat (subvec ops 0 i) (k/block-ops b) (subvec ops (inc i)))))))))
+      :loop-swapped (fu (fn [forms] (edit-first forms #(= 'scf.for (k/op-name %))
+                                                (fn [ops i] (let [op (ops i) [r0 r1 r2 r3] (:regions (k/op-opts op))]
+                                                              (assoc ops i (op-with op (nth op 3) [r0 r3 r2 r1])))))))
+      :conv-dropped (fu (fn [forms] (edit-first forms #(and (= 'num.conv (k/op-name %)) (:implicit (:attrs (k/op-opts %))) (seq (nth % 3)))
+                                                (fn [ops i] (let [op (ops i) from (first (nth op 1)) to (first (nth op 3))]
+                                                              (vec (concat (subvec ops 0 i)
+                                                                           (for [o (subvec ops (inc i))]
+                                                                             (if (k/op? o) (op-with o (mapv #(if (= % from) to %) (nth o 3)) (:regions (k/op-opts o))) o)))))))))
+      :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
+      :line-changed (first-match-replace text #":line (\d+)" #(str ":line " (+ 1000 (Long/parseLong (.group ^java.util.regex.Matcher % 1)))))
+      :layout-changed (first-match-replace text #"(type\.layout [^\n]*?:size )(\d+)"
+                                           #(str (.group ^java.util.regex.Matcher % 1) (+ 8 (Long/parseLong (.group ^java.util.regex.Matcher % 2)))))
+      :ids-swapped (let [m (re-matcher #"place\.ref [^\n]*?:id (\d+)" text)
+                         _ (when-not (.find m) (refuse "control: no place.ref"))
+                         a (.group m 1) sa (.start m 1) ea (.end m 1)
+                         _ (when-not (.find m) (refuse "control: one place.ref"))
+                         b (.group m 1) sb (.start m 1) eb (.end m 1)]
+                     (str (subs text 0 sa) b (subs text ea sb) a (subs text eb))))))
+
 (defn- judge-built
   [tus ^String pname ^HashMap census text-of ^String want]
   (let [u (raise tus pname census)
         _ (when census (doseq [[_ o] (k/all-ops (:forms u))] (let [kk (str (k/op-name o))] (.put census kk (inc (long (or (.get census kk) 0)))))))
-        text (k/print-unit u)
-        back (k/read-unit text)]
+        text (mutate (:control (meta tus)) (k/print-unit u))
+        back (k/read-unit text)
+        [tps checks] (if (seq (:problems back)) [[] 0] (type-problems back))]
+    (when census (.put census :type-checks checks))
     (cond
       (seq (:problems back)) [:fail (str "unit: read back: " (first (:problems back))) text]
       (not= text (k/print-unit back)) [:fail "unit: printed again, other bytes" text]
+      (seq tps) [:fail (str (first tps) (when (next tps) (str " (and " (dec (count tps)) " more)"))) text]
       :else
-      (let [lowered (lower back)
-            print-unit cprint/print-unit]
+      (let [lowered (try (lower back)
+                         (catch arbace.lang.ExceptionInfo e
+                           (if (:core/cstruct (ex-data e)) {:refused (.getMessage e)} (throw e))))]
+       (if (map? lowered)
+        [:fail (str "print back: the unit does not rebuild: " (:refused lowered)) text]
+        (let [print-unit cprint/print-unit]
         (or (first (for [[t l] (map vector tus lowered)
                          :let [rd (:read t) lrd (:read l)]
                          [what a b] (into [["forms" (:forms rd) (:forms lrd)]]
@@ -1058,8 +1197,15 @@
                 (not= want got)
                 [:fail (str "lower: the " (if (:library (meta tus)) "fragments" "node program") " differ at line "
                             (count (take-while true? (map = (str/split-lines want) (str/split-lines got))))) text]
-                (:musl (meta tus)) (linked-judge tus pname lowered (:musl (meta tus)) text)
-                :else [:pass "" text {:nodes got}])))))))
+                :else
+                (let [[again n] (k/assign-ids (k/strip-ids (:forms back)) 1)
+                      sp (k/succession-problems u back)]
+                  (cond
+                    (not (and (= again (:forms back)) (= n (:next-id (:header back)))))
+                    [:fail "ids: not in the kernel's creation order (k/assign-ids over the stripped forms gives others)" text]
+                    (seq sp) [:fail (str "ids: the unit read back is no later version of the raised one: " (first sp)) text]
+                    (:musl (meta tus)) (linked-judge tus pname lowered (:musl (meta tus)) text)
+                    :else [:pass "" text {:nodes got}])))))))))))
 
 (defn judge
   "A program judged (SPEC.md §11.5): [verdict reason unit-text extra]. tus its read-tu results, its metadata :library (musl's
@@ -1088,11 +1234,12 @@
         names (set (map (comp str :name) (:ops d)))
         cands (set (keys (:ops (first (k/read-forms (slurp (str root "/test/core/candidates.edn")))))))]
     (vec (concat
-           (for [nm (sort (keys census)) :when (and (re-find #"\." (str nm)) (not (names (str nm))))]
+           (for [nm (sort (map #(if (keyword? %) (name %) (str %)) (keys census))) :when (and (re-find #"\." nm) (not (names nm)))]
              (str nm ": emitted, not in test/core/cstruct.edn"))
            (for [o (:ops d) c (:candidates o) :when (not (cands c))] (str (:name o) ": candidate " c " is not in candidates.edn"))))))
 
-(defn- add-census! [^HashMap tot cen] (doseq [[kk c] cen] (.put tot (str kk) (+ (long (or (.get tot (str kk)) 0)) (long c)))))
+(defn- add-census! [^HashMap tot cen]
+  (doseq [[kk c] cen :let [kk (if (keyword? kk) (name kk) (str kk))]] (.put tot kk (+ (long (or (.get tot kk) 0)) (long c)))))
 
 (defn- tsv-esc ^String [x] (str/replace (str x) #"[\t\n\r]" " "))
 
@@ -1158,6 +1305,7 @@
         dp (defs-problems root cen)
         emitted (set (map str (keys cen)))
         unseen (vec (for [o (:ops (defs root)) :when (not (emitted (str (:name o))))] (str (:name o))))]
+    (concat
     [["c-sample.c" (= v :pass) (if (= v :pass)
                                  (str "raised, printed, read back, printed back to the read's forms (= with metadata) and C text, "
                                       "lowered to the node program byte for byte; " (get cen 'core.form 0) " core.form")
@@ -1167,7 +1315,13 @@
      ["c-sample.core" flat-ok (if flat-ok "CR2's raising of the lowered node program is the committed flat unit, byte for byte"
                                  "CR2's raising of the lowered node program is not the committed c-sample.core")]
      ["test/core/cstruct.edn" (empty? dp) (if (seq dp) (str/join "; " (take 5 dp))
-                                              (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]]))
+                                              (str "every emitted operation defined; not in the sample: " (str/join " " unseen)))]
+     ["judge 5" true (str (get cen :type-checks 0) " type rules checked, none broken")]]
+    (for [[kind what expect] controls]
+      (let [[cv cwhy] (try (judge (with-meta [t] {:control kind}) "c-sample")
+                           (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))]
+        [(str "control " (name kind)) (and (= cv :fail) (str/includes? cwhy expect))
+         (str what ": " (name cv) ": " (subs (str cwhy) 0 (min 160 (count (str cwhy)))))])))))
 
 (defn -main [& args]
   (case (first args)
