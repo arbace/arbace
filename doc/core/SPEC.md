@@ -1294,13 +1294,14 @@ host's):
 - **`llvm-direct`, the direct emission** (§13.6; `arbace.kernel.llvm.emit`): each item written as ci's node command and
   raised by CR2 into §10's operations (valid by construction, judged by the fragment unit's judge anyway); the semantics the
   lowering's (`*ci*`: an iN held zero-extended, undef and poison zero, the licences dropped; `main` as `cx$main` under the
-  pending check; the constructors' wrappers). On the C pack's 162 modules that do not unwind (c-O0, c-O2): 152 emitted,
-  linked with the layer's and musl's fragments, judged by CR2, run by ci and by CR3's evaluator, each run passing llvmi's
-  judge and equal to the composed path's run (status, output, error output); the bar byte for byte on all 154 emitted (each
-  static's size, alignment, read-only bit and bytes; each function's name, linkage and arity), no difference; refused 8 by
-  class (`direct/wide` 6: x86_fp80, i128, i256; `direct/const` 1, a vector constant; `direct/vector` 1); `heavy` 2 (musl's
-  tables, a linked program of 6.3 MB past `DIRECT_MAX_NODES`, CR2's judge on it the main host's). About 16 s a module, one
-  thread.
+  pending check; the constructors' wrappers). On the C pack's 162 modules that do not unwind (c-O0, c-O2): 154 pass, 8
+  refused. Each passing module is emitted, linked with the layer's and musl's fragments, judged by CR2, run by ci and by
+  CR3's evaluator, each run passing llvmi's judge and equal to the composed path's run (status, output, error output); the
+  bar byte for byte on all 154 (each static's size, alignment, read-only bit and bytes; each function's name, linkage and
+  arity), no difference. 152 of them on the VM, about 16 s a module, one thread; the 2 of musl's tables (a linked program of
+  6.3 MB, past the VM's `DIRECT_MAX_NODES`) on the main host (x86_64, f5912c770, `DIRECT_MAX_NODES` 10M, 10 GiB: 1,096
+  operations, 1,363 s). Refused 8 by class: `direct/wide` 6 (x86_fp80, i128, i256), `direct/const` 1 (a vector constant),
+  `direct/vector` 1.
 - **`llvm-sample`** (slice 4; seconds, no Go build, no run): c-sample.c's fragment and c-O0.synth.decl-auto's composed fragment
   (the module taken from the C pack by its pin) through the fragment unit; the module emitted with no C, judged, linked,
   judged by CR2 and by the bar (17 objects, 2 functions). Its controls, each refused by the judge it names: a static's bytes
