@@ -1314,3 +1314,20 @@ host's):
 Left for later slices: x86_fp80, integers past 64 bits and vectors in the direct emission; C++ and Rust in the direct emission
 (unwinding, their runtimes); Arbace's own front ends' IR (cppi's own route for the 6 programs clang rejects, rsi's `--front
 own`); cstruct's peak on units of megabytes.
+
+**Decisions (ruled as recommended, the user, 2026-12-16).**
+- **668-cpp-1:** C++'s IR is clang's, from the pinned packs; the 6 programs clang rejects are counted no-ir (Arbace's own
+  front end's route for them a follow-up).
+- **668-rust-1:** Rust's IR is the packs' `x.ll` with Arbace's own allocator shims (`--front own` a follow-up).
+- **668-rust-2:** the 5 programs past the VM's 6 GiB are left to the main host's memory; cstruct's peak is not reduced now.
+- **668-direct-1:** the direct emission writes each item as ci's node command and CR2 raises it into §10's operations (no
+  second raise by hand).
+- **668-direct-2:** no pending check after calls (no unwinding in its scope); the main wrapper's and the constructors'
+  wrappers' kept.
+- **668-direct-3:** atomicrmw and cmpxchg as plain load, operation and store (ci switches threads only at calls).
+- **668-direct-4:** a linked program past `DIRECT_MAX_NODES` is `:heavy`, counted with its bar checked, not judged.
+- **668-direct-6:** x86_fp80, integers past 64 bits and vectors stay refused for a later slice.
+- **668-ctl-1:** an add emitted as sub is a sample row proved held by every static judge, not a refused control.
+- **668-ctl-2:** `core-kernel-llvm-rust` runs one process at a time at 12 GiB.
+- **The linked modes' cap:** CR2's judge of a whole linked program runs below `CSTRUCT_CR2_MAX`; past it the verdict is
+  `:equal`, kept apart from `:pass` in every record and summary line, with the program's size.
