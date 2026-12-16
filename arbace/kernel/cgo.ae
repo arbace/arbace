@@ -718,6 +718,53 @@
   #{"__builtin_inf" "__builtin_huge_val" "__builtin_infl" "__builtin_huge_vall" "__builtin_inff" "__builtin_huge_valf"
     "__builtin_nan" "__builtin_nanl" "__builtin_nanf" "__builtin_constant_p"})
 
+(def ^:private wide-classes
+  "The builtins the builder computes inline for a long double operand (build.ae's builtin-call, queue 522)."
+  #"__builtin_(fabs(l|f128|f64x|d32|d64|d128|d64x)|isnanl?|isinfl?|isfinite|finitel?|signbitl?)")
+
+(defn- wide-classify
+  "fabs and the classification builtins of a long double operand v, as the builder computes them inline: crt's comparisons
+  (a NaN unequal to itself), the sign of a zero by 1/x."
+  [nm v]
+  (let [fabs? (str/starts-with? nm "__builtin_fabs")
+        ;; the operand read more than once: a temporary unless a variable (or fabs's own result)
+        x (if (or fabs? (and (symbol? (:e v)) (empty? (:s v)))) v (bind v)) e (:e x)
+        c (fn [o p q] (list '.CmpOp wt o p q))
+        k (fn [d] (:e (wide-const d nil)))
+        zero (k 0)
+        nan (c "ne" e e)
+        inf (list 'or (c "eq" e (k Double/POSITIVE_INFINITY)) (c "eq" e (k Double/NEGATIVE_INFINITY)))
+        neg (list 'or (c "lt" e zero) (list 'and (c "eq" e zero) (c "lt" (list 'ci/WDiv wt (k 1) e) zero)))
+        b (fn [ex] (merge x {:e ex :g :bool}))]
+    (if fabs?
+      (let [r (with-meta (tmp!) {::tmp true})]
+        (merge x {:e r :g 'crt/Wide :reads #{r}
+                  :s (conj (vec (:s x)) (list ::decl r e) (list 'when (c "lt" r zero) (list 'set! r (list '.Neg wt r))))}))
+      (case (str/replace nm #"l$" "")
+        "__builtin_isnan" (b nan)
+        "__builtin_isinf" (b inf)
+        ("__builtin_isfinite" "__builtin_finite") (b (list 'and (list 'not nan) (list 'not inf)))
+        "__builtin_signbit" (b neg)))))
+
+(defn- library-builtin
+  "The function a builtin is called as through ci, as build.ae's call-node calls it when no inline lowering takes it: the
+  library's X of __builtin_X (builtin-aliases), a native of ci's table (builtin-natives); nil for another. A classification or
+  fabs of a long double operand is the builder's inline code (machine here)."
+  [nm vs]
+  (when (and (str/starts-with? nm "__builtin_")
+             (not (re-matches #"__builtin_(inf|huge_val|nan|nans).*" nm))
+             (not (and (re-matches wide-classes nm) (wide-g? (:g (first vs))))))
+    (let [lib (subs nm 10)]
+      (cond (contains? @#'build/builtin-aliases lib) lib
+            (contains? @#'build/builtin-natives nm) nm))))
+
+(defn- promoted
+  "An argument passed with no prototype: C's default argument promotions (a float a double, a narrow integer an int)."
+  [v]
+  (cond (= 'float32 (:g v)) (conv v 'float64)
+        (#{'int8 'uint8 'int16 'uint16 :bool} (:g v)) (conv v 'int32)
+        :else v))
+
 (defn- builtin-value
   "A core.builtin's value, as the builder lowers the builtin; machine for one the plain tier does not take."
   [a ct vs]
@@ -731,6 +778,15 @@
       (#{"__builtin_nan" "__builtin_nanl" "__builtin_nanf"} nm)
       (if (wide-g? g) (wide-const Double/NaN nil) (lit-val Double/NaN g))
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
+      (and (re-matches wide-classes nm) (seq vs) (wide-g? (:g (first vs))))
+      (let [v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
+      ;; the library's function or ci's native, called through ci with its arguments as the builder's arg-node passes them
+      (library-builtin nm vs)
+      (let [lib (library-builtin nm vs)
+            ft (let [t (get-in a [:c.sub [0] :t])] (when (= :fn (:k t)) t))
+            ps (when (:proto ft) (:params ft))]
+        (when (some :init-list vs) (machine! "an aggregate argument"))
+        (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) vs)) g))
       ;; its other arguments evaluated too (pr85156), right after the first's value
       (#{"__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned"} nm)
       (let [x (conv (first vs) g)
@@ -879,10 +935,7 @@
       core.call (let [bn (get-in a [:c.sub [0] :builtin])
                       nm (if bn
                            ;; a builtin the builder calls as the library's function of its name
-                           (if (and (str/starts-with? bn "__builtin_") (contains? @#'build/builtin-aliases (subs bn 10))
-                                    (not (re-matches #"__builtin_(inf|huge_val|nan|nans).+" bn)))
-                             (subs bn 10)
-                             (machine! "a builtin " bn))
+                           (or (library-builtin bn vs) (machine! "a builtin " bn))
                            (or (entry-name a)
                                ;; a library function called undeclared (abort, exit): the builder calls it by name
                                (let [h (unmeta (:c.head a))]
