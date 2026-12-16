@@ -17,7 +17,16 @@ expect() { # expect DESC STATUS-WANTED STATUS
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (status $3, wanted $2)"; fi
 }
 
-# a fabricated repository holding the tag arbace-for-java-26-v1 with clojure/a{1,2,3}.clj
+# a fabricated repository whose commit holds clojure/a{1,2,3}.clj, pinned as arbace-for-java-26-v1. Since GG2 frozen_clojure
+# takes the tag's commit from arbace-2026's history by pin (bin/lib/arbace2026.bash), not from a tag of the checkout (GG5's
+# third clean run, 2026-12-16: this case still made a tag, and every extraction failed): the repository carries a copy of the
+# resolver whose pin names its commit (as bin/arbace-2026 test's fake pins), a store of its own and itself as the only place
+frozen_pin() { # DIR COMMIT: DIR's resolver with arbace-for-java-26-v1 pinned at COMMIT (and its tree), the other pins dropped
+  local r=$1 c=$2 t
+  t=$(git -C "$r" rev-parse "$c^{tree}")
+  awk -v c="$c" -v t="$t" '/^arbace-for-java-26-v1 /{print "arbace-for-java-26-v1 " c " " t; next}
+       NF == 3 && length($2) == 40 && $2 ~ /^[0-9a-f]+$/ {next} {print}' "$here/bin/lib/arbace2026.bash" > "$r/bin/lib/arbace2026.bash"
+}
 frozen_repo() { # DIR
   local r=$1
   mkdir -p "$r/clojure" "$r/test" "$r/.tmp" "$r/bin/lib" # (bin/lib: queue 638, tools.bash loads in a checkout)
@@ -25,11 +34,11 @@ frozen_repo() { # DIR
   for i in 1 2 3; do echo "(def a$i $i)" > "$r/clojure/a$i.clj"; done
   git -C "$r" add -A >"$scratch/out"
   git -C "$r" -c user.name=t -c user.email=t@t commit -q -m c
-  git -C "$r" tag arbace-for-java-26-v1
+  frozen_pin "$r" "$(git -C "$r" rev-parse HEAD)"
   (cd "$r/clojure" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64) | sed 's/$/  clojure/' > "$r/test/frozen-clojure.sha256"
 }
-frozen_call() { # DIR: frozen_clojure in the fabricated repository DIR; prints its directory
-  ( root=$1; . "$tools"; frozen_clojure )
+frozen_call() { # DIR: frozen_clojure in the fabricated repository DIR (its store, itself the only place); prints its directory
+  ( root=$1; export ARBACE2026_STORE=$1/.tmp/store.git ARBACE2026_REPO=$1; . "$tools"; frozen_clojure )
 }
 
 t_frozen() {
@@ -46,12 +55,12 @@ t_frozen() {
   rm -rf "$d/clojure"
   d=$(frozen_call "$r" 2>"$scratch/err"); expect "frozen: after losing clojure/" 0 $?
   [ -d "$d/clojure" ] && ok "frozen: clojure/ back" || bad "frozen: clojure/ missing, exit 0"
-  # a tag re-pointed at another tree is refused
+  # the name re-pinned at a commit of another tree is refused (its clojure/ is not test/frozen-clojure.sha256's digest)
   echo "(def a1 2)" > "$r/clojure/a1.clj"
   git -C "$r" -c user.name=t -c user.email=t@t commit -q -a -m d
-  git -C "$r" tag -f arbace-for-java-26-v1 >"$scratch/out"
+  frozen_pin "$r" "$(git -C "$r" rev-parse HEAD)"
   frozen_call "$r" > "$scratch/out" 2>"$scratch/err"; local s=$?
-  [ "$s" != 0 ] && ok "frozen: a re-pointed tag refused" || bad "frozen: a re-pointed tag accepted"
+  [ "$s" != 0 ] && grep -q 'not the pinned tree' "$scratch/err" && ok "frozen: a re-pinned tag refused" || bad "frozen: a re-pinned tag: status $s, $(cat "$scratch/err")"
   rm -f "$r/test/frozen-clojure.sha256"
   frozen_call "$r" > "$scratch/out" 2>"$scratch/err"; s=$?
   [ "$s" != 0 ] && ok "frozen: no pin refused" || bad "frozen: no pin accepted"
