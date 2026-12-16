@@ -10,12 +10,16 @@
     functions do. Plain calls plain directly; it calls every other function through ci's call path as cf2g's code does.
   - machine: every other function is cf2g's form, unchanged.
 
-  The ladder's first rung (no runtime): scalars only (C's integer types, float and double, an enumeration by its compatible
-  type); no address taken, no pointer value but a string literal passed to a call; no union, bit-field, array, struct value,
-  varargs definition, setjmp, goto or label; a switch whose case labels stand at its body's top level. Statics stay in crt's
-  memory, read and written by crt's accessors through their addresses (G). ci's order of evaluation is kept: a call's arguments
-  right to left (CS31 (a)), a compound assignment's value before its place is read; Go's order is lexical elsewhere, as the
-  node program's. Signed overflow wraps (Go's arithmetic); division by zero, the minimum by -1 and a float's conversion to an
+  The plain tier (§14.4): Go's control, scalars, Go arrays, Go struct values and unions of one word for the objects no
+  address leaves; the others in the function's C frame at the builder's offsets (P1: ci.Enter and ci.Leave, the offsets
+  arbace.c.build/fn-frames' (CR4b-Q10 (b))), members through crt's accessors; pointers crt addresses (int64); statics Go
+  variables where §14.4's static rule admits them, else crt's (G); a VLA no address leaves a Go slice in a function with no
+  ci frame below it; a struct crossing into ci (an argument, a result, an adapter) as bytes in crt's memory, as ci passes
+  one. Every plain function that takes t lowers the C stack as ci.Enter does (spDown, CR4b-Q11 (a)), so every frame is at
+  ci's address. Machine: varargs definitions, setjmp, goto into a block, a case in a nested block, unraised forms, and what
+  the raiser does not take yet (the reasons it records). ci's order of evaluation is kept: a call's arguments right to left
+  (CS31 (a)), a compound assignment's value before its place is read; Go's order is lexical elsewhere, as the node
+  program's. Signed overflow wraps (Go's arithmetic); division by zero, the minimum by -1 and a float's conversion to an
   integer go through ci's functions (SDiv, UDiv, F2IConv), as the machine does; a float product added is rounded explicitly
   (Go's spec lets gc fuse them).
 
@@ -248,17 +252,209 @@
 (def ^:private stores '{int8 [Store8 uint8] uint8 [Store8 uint8] int16 [Store16 uint16] uint16 [Store16 uint16]
                         int32 [Store32 uint32] uint32 [Store32 uint32] int64 [Store64 uint64] uint64 [Store64 uint64]
                         float32 [StoreF32 float32] float64 [StoreF64 float64]})
+;; ---------------------------------------------------------------------------------------------------------------
+;; aggregates (§14.2, §14.4's P2): a struct no address leaves is a Go struct value, one Go type a C tag (named from the tag,
+;; anonN without one), its members its fields in order, a bit-field a field of its declared type's Go width masked and
+;; sign-extended on every store; it is copied by value, and passed and returned by value between plain functions. Where it
+;; meets crt's memory (an object in the C frame, a pointer's target, ci's calls and adapters) it is read and written member
+;; by member at the tag's layout (type.layout's offsets, crt's accessors, ci's BitLoad and BitStore for a bit-field):
+;; TAG_load and TAG_store. A struct with a member of no name, a flexible array or a member of no Go value type (long double,
+;; a wide integer) has no Go value: its objects stay in the C frame (P1). A union of 1, 2, 4 or 8 bytes whose members are
+;; scalars (no bit-field) is a Go value too, its bytes one unsigned word of its size (type TAG uintN): a member read is the
+;; word's low bytes as the member's type (math.Float64frombits for a double), a member written replaces them (the others kept,
+;; little-endian as crt's memory), so that what C's layout makes visible is the same; any other union lives in the C frame.
 
-;; A place: {:place :local :name SYM :g G :pv VALUE} a Go variable; {:place :mem :addr VALUE :g G :ct T} an object in crt's
-;; memory at an address (an int64 value); {:place :gelem :arr SYM :idxs [VALUE ...] :g G :ct T} an element of a Go array.
+(declare go-name addr-u addr+)
+
+(defn- rec-key [t] (let [r (:rec (chk/unq t))] (when (and (seq? r) (= 'd/rec (first r))) (second r))))
+
+(defn- agg-names
+  "{REC-KEY {:name :load :store :tag}}: each struct's Go type and helpers' names, none of taken's or another's."
+  [recs taken]
+  (let [used (atom (set (map str taken)))
+        free! (fn [base] (let [s (loop [s base] (if (contains? @used s) (recur (str s "_")) s))] (swap! used conj s) (symbol s)))]
+    (into {} (for [k (sort (filter #(and (map? (get recs %)) (#{:struct :union} (:kind (get recs %)))) (keys recs)))
+                   :let [r (get recs k) nm (free! (go-name (or (:tag r) (str "anon" k))))]]
+               [k {:name nm :load (free! (str nm "_load")) :store (free! (str nm "_store")) :tag (:tag r)}]))))
+
+(declare agg-info)
+
+(defn- nbit-field?
+  "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit type (its arithmetic wraps
+  at its width, build.ae's promoted; the unit types it as its declared type)."
+  [m]
+  (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (chk/unq (:t m))))))
+
+(defn- member-g
+  "A member type's Go value type: a scalar's, a fixed array of them, a Go struct; nil when it has none."
+  [t]
+  (let [u (chk/unq t)]
+    (case (:k u)
+      :array (when (and (integer? (:n u)) (pos? (long (:n u))))
+               (when-let [g (member-g (:of u))] (list 'array (:n u) g)))
+      (:struct :union) (:name (agg-info u))
+      (when (scalar? u)
+        (try (gtype u) (catch arbace.lang.ExceptionInfo e (if (:cgo/machine (ex-data e)) nil (throw e))))))))
+
+(defn- agg-info
+  "A struct type's Go value: {:name :load :store :tag :fields [{:f FIELD :g G :m MEMBER}] :size :key}, nil when it has none."
+  [t]
+  (when-let [k (rec-key t)]
+    (let [memo (:aggs *ctx*)]
+      (if (contains? @memo k)
+        (get @memo k)
+        (do (swap! memo assoc k nil) ; while its members are looked at: a struct cannot hold itself
+            (let [r (get (:recs *ctx*) k)
+                  nm (get (:snames *ctx*) k)
+                  ms (:members r)
+                  fs (when (and nm (= :struct (:kind r)) (:complete r) (not (:var-size r)) (integer? (:size r)))
+                       (vec (for [m ms :when (not (and (nil? (:name m)) (:bits m)))] ; an unnamed bit-field is padding
+                              (let [g (when (:name m) (member-g (:t m)))]
+                                (when (and g (integer? (:off m)) (or (not (:bits m)) (and (int-g? g) (not (nbit-field? m)))))
+                                  {:f (symbol (go-name (:name m))) :g g :m m})))))
+                  wg (get '{1 uint8 2 uint16 4 uint32 8 uint64} (:size r))
+                  ufs (when (and nm wg (= :union (:kind r)) (:complete r))
+                        (vec (for [m ms]
+                               (let [g (when (and (:name m) (not (:bits m)) (contains? #{nil 0} (:off m)) (scalar? (:t m))) (member-g (:t m)))]
+                                 (when (and g (or (int-g? g) (float-g? g)) (<= (csize (:t m)) (long (:size r))))
+                                   {:f (symbol (go-name (:name m))) :g g :m m})))))
+                  info (cond
+                         (and (seq fs) (every? some? fs) (apply distinct? (map :f fs)))
+                         (assoc nm :fields fs :size (:size r) :key k)
+                         (and (seq ufs) (every? some? ufs))
+                         (assoc nm :fields ufs :size (:size r) :key k :union wg))]
+              (swap! memo assoc k info)
+              info))))))
+
+(defn- agg-g "A struct type's Go type, nil when it has no Go value." [t] (:name (agg-info t)))
+
+(defn- agg-named "The Go struct of Go type g." [g]
+  (when (symbol? g) (some #(when (and % (= g (:name %))) %) (vals @(:aggs *ctx*)))))
+
+(defn- place-g
+  "A place's Go type: a scalar's or a Go struct's or union's; nil for another aggregate (read and written only in parts)."
+  [t]
+  (let [u (chk/unq t)] (cond (#{:struct :union} (:k u)) (agg-g u) (scalar? u) (gtype u) :else nil)))
+
+(defn- word-of "The unsigned Go type of n bytes." [n] (get '{1 uint8 2 uint16 4 uint32 8 uint64} (long n)))
+
+(defn- uword-member
+  "A union word's expression w read as a member of Go type g (its low bytes)."
+  [w g]
+  (case g
+    float64 (list 'math/Float64frombits (list 'conv 'uint64 w))
+    float32 (list 'math/Float32frombits (list 'conv 'uint32 w))
+    (list 'conv g w)))
+
+(defn- uword-with
+  "Union word expression w (of union info's Go type) with member m (of Go type g) written as expression e: its bytes replaced,
+  the word's others kept."
+  [w info m g e]
+  (let [s (csize (:t m))
+        b (cond (= g 'float64) (list 'math/Float64bits e)
+                (= g 'float32) (list 'math/Float32bits e)
+                (integer? e) (wrap-int e (word-of s))
+                :else (list 'conv (word-of s) e))
+        b (list 'conv (:name info) b)]
+    (if (= s (long (:size info))) b (list 'bit-or (list 'bit-and-not w (dec (bit-shift-left 1 (* 8 s)))) b))))
+
+(defn- value-g
+  "A value's Go type where an aggregate may be one: a scalar's or a Go struct's."
+  [t]
+  (or (place-g t) (machine! "a value of type " (pr-str (:k (chk/unq t))))))
+
+(defn- bit-unit
+  "A bit-field member's storage unit, bit position, width and signedness, as the builder's member-place gives them."
+  [m]
+  (let [g (gtype (:t m)) usize (max 1 (csize (:t m))) pos (long (or (:bitoff m) 0)) n (long (:bits m))]
+    {:unit (case (long (if (> (+ pos n) (* 8 usize)) 8 usize)) 1 "u8" 2 "u16" 4 "u32" "u64") :pos pos :n n
+     :signed (not (unsigned-g? g))}))
+
+(defn- bits-mask
+  "Expression e of Go type g as bit-field member m holds it: its low bits, sign-extended in a signed field."
+  [e m g]
+  (let [n (long (:bits m)) w (long (widths g))]
+    (cond
+      (>= n w) e
+      (integer? e) (let [low (.mod (biginteger e) (.shiftLeft BigInteger/ONE n))
+                         v (if (and (not (unsigned-g? g)) (.testBit low (dec n))) (.subtract low (.shiftLeft BigInteger/ONE n)) low)]
+                     (if (< (.bitLength v) 64) (.longValue v) (bigint v)))
+      (unsigned-g? g) (list 'bit-and e (dec (bit-shift-left 1 n)))
+      :else (list '>> (list '<< e (- w n)) (- w n)))))
+
+(defn- mem-read
+  "The Go expression reading a value of Go type g (bits: a bit-field's member) at int64 address expression a."
+  [g bits a]
+  (cond
+    bits (let [{:keys [unit pos n signed]} (bit-unit bits)] (list 'conv g (list 'ci/BitLoad 'M unit (addr-u a) pos n signed)))
+    (loads g) (let [[m raw] (loads g) e (list (symbol (str "." m)) 'M (addr-u a))] (if (= raw g) e (list 'conv g e)))
+    (agg-named g) (list (:load (agg-named g)) a)
+    :else (machine! "an aggregate read whole")))
+
+(defn- mem-write
+  "The statement writing Go expression e of type g (bits: a bit-field's member) at int64 address expression a."
+  [g bits a e]
+  (cond
+    bits (let [{:keys [unit pos n signed]} (bit-unit bits)]
+           (list 'ci/BitStore 'M unit (addr-u a) (if (= 'int64 g) e (list 'conv 'int64 e)) pos n signed))
+    (stores g) (let [[m raw] (stores g)] (list (symbol (str "." m)) 'M (addr-u a) (if (= raw g) e (list 'conv raw e))))
+    (agg-named g) (list (:store (agg-named g)) a e)
+    :else (machine! "an aggregate stored whole")))
+
+(defn- assign "The statement setting Go place form x to e (an element by aset)." [x e]
+  (if (and (seq? x) (= 'aget (first x))) (list 'aset (nth x 1) (nth x 2) e) (list 'set! x e)))
+
+(defn- agg-forms
+  "A Go struct's type and its TAG_load and TAG_store, each member at its offset (an array's elements by a loop)."
+  [{:keys [name load store fields tag union size]} taken]
+  (let [pick (fn [s] (symbol (loop [s s] (if (contains? taken s) (recur (str s "_")) s))))
+        a (pick "a") v (pick "v")]
+  (if union
+    (let [[lm] (loads union) [sm] (stores union)]
+      [(list 'go/type name (str name " is C's union" (when tag (str " " tag)) ", its " size " bytes as one word (each member at its start,\nlittle-endian as crt's memory).\n")
+             union)
+       (list 'go/func load (str load " reads C's union" (when tag (str " " tag)) " from crt's memory at a.\n")
+             (with-meta [(with-meta a {:tag 'int64})] {:tag name}) (list 'return (list 'conv name (list (symbol (str "." lm)) 'M (list 'conv 'uint64 a)))))
+       (list 'go/func store (str store " writes C's union" (when tag (str " " tag)) " into crt's memory at a.\n")
+             [(with-meta a {:tag 'int64}) (with-meta v {:tag name})] (list (symbol (str "." sm)) 'M (list 'conv 'uint64 a) (list 'conv union v)))])
+  (let [walk (fn walk [lv t bits at d rd?]
+               (let [u (chk/unq t)]
+                 (if (= :array (:k u))
+                   (let [i (pick (str "i" d)) es (csize (:of u))]
+                     [(apply list 'for [i 0] (list '< i (:n u)) (list 'inc! i)
+                             (walk (list 'aget lv i) (:of u) nil (list '+ at (if (= 1 es) (list 'conv 'int64 i) (list '* (list 'conv 'int64 i) es)))
+                                   (inc d) rd?))])
+                   (let [g (place-g u)]
+                     [(if rd? (assign lv (mem-read g bits at)) (mem-write g bits at lv))]))))
+        parts (fn [rd?] (vec (mapcat (fn [{:keys [f m]}]
+                                       (walk (list (symbol (str ".-" f)) v) (:t m) (when (:bits m) m)
+                                             (if (zero? (long (:off m))) a (list '+ a (:off m))) 0 rd?))
+                                     fields)))]
+    [(list 'go/type name (str name " is C's struct" (when tag (str " " tag)) ".\n")
+           (apply list 'struct (for [{:keys [f g]} fields] (with-meta f {:tag g}))))
+     (apply list 'go/func load (str load " reads C's struct" (when tag (str " " tag)) " from crt's memory at a, member by member at its layout.\n")
+            (with-meta [(with-meta a {:tag 'int64})] {:tag name})
+            [(apply list 'let [(with-meta v {:tag name}) (list 'zero name)] (conj (parts true) (list 'return v)))])
+     (apply list 'go/func store (str store " writes C's struct" (when tag (str " " tag)) " into crt's memory at a, member by member at its layout.\n")
+            [(with-meta a {:tag 'int64}) (with-meta v {:tag name})]
+            (parts false))]))))
+
+;; A place: {:place :local :name SYM :g G :pv VALUE} a Go variable; {:place :mem :addr VALUE :g G :ct T :bits MEMBER} an
+;; object in crt's memory at an address (an int64 value); {:place :gelem :arr SYM :idxs [VALUE ...] :g G :ct T} an element
+;; of a Go array; {:place :gv :root SYM :path [[:i VALUE] | [:f FIELD] ...] :g G :ct T :bits MEMBER} a part of a Go value
+;; (a struct's field, an element), the path from its variable.
+
+(defn- gv-vals [p] (vec (for [[k x] (:path p) :when (= k :i)] x)))
 
 (defn- place-vals "The values a place's expression is made of, in ci's order." [p]
-  (case (:place p) :mem [(:addr p)] :gelem (:idxs p) []))
+  (case (:place p) :mem [(:addr p)] :gelem (:idxs p) :gv (gv-vals p) [])) ; a :uword's base has none
 
 (defn- place-with "The place with its values' expressions es (seqv's)." [p es]
   (case (:place p)
     :mem (assoc p :addr {:e (first es) :g 'int64 :s []})
     :gelem (assoc p :idxs (mapv (fn [e] {:e e :s []}) es))
+    :gv (let [es (atom (seq es))]
+          (assoc p :path (mapv (fn [[k x]] (if (= k :i) (let [e (first @es)] (swap! es next) [:i {:e e :s []}]) [k x])) (:path p))))
     p))
 
 (defn- addr-u [e] (if (number? e) (wrap-int e 'uint64) (list 'conv 'uint64 e)))
@@ -266,30 +462,66 @@
 (defn- place-expr [p]
   (case (:place p)
     :local (:name p)
-    :gelem (reduce (fn [b i] (list 'aget b (:e i))) (:arr p) (:idxs p))))
+    :gelem (reduce (fn [b i] (list 'aget b (:e i))) (:arr p) (:idxs p))
+    :gv (reduce (fn [b [k x]] (if (= k :i) (list 'aget b (:e x)) (list (symbol (str ".-" x)) b))) (:root p) (:path p))
+    nil))
 
 (defn- place-read
-  "A place's value: a variable, an element, or crt's load (the place's own values' statements first)."
+  "A place's value: a variable, an element or a field, or crt's load (the place's own values' statements first)."
   [p]
   (when-not (:g p) (machine! "an aggregate read whole"))
   (case (:place p)
-    :mem (let [a (:addr p) [m raw] (loads (:g p)) e (list (symbol (str "." m)) 'M (addr-u (:e a)))]
-           (merge (merge-flags [a]) {:e (if (= raw (:g p)) e (list 'conv (:g p) e)) :g (:g p) :s (vec (:s a)) :mem? true}))
+    :mem (let [a (:addr p)]
+           (merge (merge-flags [a]) {:e (mem-read (:g p) (:bits p) (:e a)) :g (:g p) :s (vec (:s a)) :mem? true}))
     :local (do (swap! *f* update :read conj (:pv p))
                {:e (:name p) :g (:g p) :s [] :reads #{(:name p)} :gread? (:gvar p)})
     :gelem (let [[s es] (seqv (:idxs p))]
-             (merge (merge-flags (:idxs p)) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:arr p)} (mapcat :reads (:idxs p)))}))))
+             (merge (merge-flags (:idxs p)) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:arr p)} (mapcat :reads (:idxs p)))}))
+    :gv (let [ivs (gv-vals p) [s es] (seqv ivs)]
+          (merge (merge-flags ivs) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:root p)} (mapcat :reads ivs))
+                                    :gread? (:gvar p)}))
+    :uword (let [w (place-read (:base p))] (assoc w :e (uword-member (:e w) (:g p)) :g (:g p)))))
 
 (defn- place-write
   "The statement writing value expression e (of the place's Go type) into the place, its own values' expressions plain."
   [p e]
   (case (:place p)
-    :mem (let [[m raw] (stores (:g p))]
-           (list (symbol (str "." m)) 'M (addr-u (:e (:addr p))) (if (= raw (:g p)) e (:e (conv {:e e :g (:g p)} raw)))))
+    :mem (mem-write (:g p) (:bits p) (:e (:addr p)) e)
     :local (list 'set! (:name p) e)
-    :gelem (let [x (place-expr p)] (list 'aset (second x) (nth x 2) e))))
+    :gelem (let [x (place-expr p)] (list 'aset (second x) (nth x 2) e))
+    :gv (assign (place-expr p) (if (:bits p) (bits-mask e (:bits p) (:g p)) e))
+    :uword (let [b (:base p)] (place-write b (uword-with (:e (place-read b)) (:info p) (:m p) (:g p) e)))))
 
-(defn- place-name [p] (case (:place p) :local (:name p) :gelem (:arr p) nil))
+(defn- place-name [p] (case (:place p) :local (:name p) :gelem (:arr p) :gv (:root p) :uword (place-name (:base p)) nil))
+
+(defn- gv-of "A Go value's place as a path from its variable." [p]
+  (case (:place p)
+    :gv p
+    :local {:place :gv :root (:name p) :path [] :gvar (:gvar p) :ct (:ct p)}
+    :garr {:place :gv :root (:name p) :path [] :ct (:ct p)}
+    :gelem {:place :gv :root (:arr p) :path (mapv (fn [i] [:i i]) (:idxs p)) :ct (:ct p)}
+    (machine! "a member of no place")))
+
+(defn- member-place
+  "Member result m (the checker's: :member, its offset and bits) of the object at place p, of type ct: in crt's memory the
+  object's address plus the offset, in a Go value its field."
+  [p m ct]
+  (let [mm (:member m) bits (when (:bits mm) mm)]
+    (when-not (integer? (:off mm)) (machine! "a member after one of variable size"))
+    (when (nbit-field? mm) (machine! "a bit-field of gcc's N-bit type"))
+    (cond
+      (= :mem (:place p))
+      {:place :mem :addr (addr+ (:addr p) (:off mm)) :ct ct :g (place-g ct) :bits bits}
+      (= :union (:k (chk/unq (:ct p))))
+      (let [info (or (agg-info (:ct p)) (machine! "a member of a union of no Go value"))]
+        (when (seq (place-vals p)) (machine! "a member of a union element"))
+        {:place :uword :base p :info info :m (or (some #(when (= (:name (:m %)) (:name mm)) (:m %)) (:fields info)) (machine! "a union member of no field"))
+         :ct ct :g (place-g ct)})
+      :else
+      (let [b (gv-of p)
+            info (or (agg-info (:ct b)) (machine! "a member of a value of no Go struct"))
+            f (or (some #(when (= (:name (:m %)) (:name mm)) (:f %)) (:fields info)) (machine! "a member of no field"))]
+        (assoc b :path (conj (:path b) [:f f]) :ct ct :g (place-g ct) :bits bits)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions and statements of a block
@@ -302,7 +534,7 @@
     "bool" "byte" "complex64" "complex128" "error" "float32" "float64" "int" "int8" "int16" "int32" "int64" "rune" "string"
     "uint" "uint8" "uint16" "uint32" "uint64" "uintptr" "any" "comparable" "true" "false" "iota" "nil" "append" "cap" "clear"
     "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover"
-    "main" "init" "Main" "P" "M" "F" "G" "math" "os" "ci" "crt" "b2i" "argI" "argF" "t" "args" "_"})
+    "main" "init" "Main" "P" "M" "F" "G" "math" "os" "ci" "crt" "b2i" "argI" "argF" "argM" "spDown" "spUp" "vlaDown" "t" "args" "sp" "fr" "base" "_"})
 
 (defn- go-name
   "A C identifier as a Go one: itself, unless Go or the package reserves it (then NAME_)."
@@ -385,6 +617,8 @@
       (lit-val (if (= g 'float32) (double (float (double v))) (double v)) g)
       (lit-val (wrap-int v g) g))))
 
+(declare scratch! ci-agg-arg frame-addr)
+
 (defn- call-value
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
   arguments right to left."
@@ -392,6 +626,9 @@
   (let [plain? (and name (contains? (:plain *ctx*) name))
         id (when name (get (:fn-ids *ctx*) name))
         _ (when name (swap! *f* update :calls conj name))
+        ;; through ci, a Go struct crosses as bytes in crt's memory (ci-agg-arg)
+        args (if plain? args (mapv ci-agg-arg args))
+        sret (when (and (not plain?) (agg-named ret-g)) (scratch! (:size (agg-named ret-g)) 16))
         ;; a call through a pointer: the callee after the arguments
         args (if callee (conj (vec args) callee) args)
         ;; right to left: the last argument evaluated first
@@ -416,30 +653,52 @@
       (and (nil? id) (nil? callee)) (machine! "a call of " name " with no function id")
       :else
       (let [argv (apply list 'lit '(slice ci/Arg)
-                        (for [[v e] (map vector args es)]
-                          (cond (float-g? (:g v)) (list 'lit '_ :K \f :F (if (= 'float64 (:g v)) e (list 'conv 'float64 e)))
+                        (concat
+                         ;; an aggregate result: the caller's place, its hidden first argument (the builder's convention)
+                         (when sret [(list 'lit '_ :K \i :I (frame-addr sret))])
+                         (for [[v e] (map vector args es)]
+                          (cond (:agg-size v) (list 'lit '_ :K \m :Addr (addr-u e) :Size (:agg-size v))
+                                (float-g? (:g v)) (list 'lit '_ :K \f :F (if (= 'float64 (:g v)) e (list 'conv 'float64 e)))
                                 (= 'int64 (:g v)) (list 'lit '_ :K \i :I e)
                                 (go-const? v) (list 'lit '_ :K \i :I (wrap-int (:c v) 'int64))
-                                :else (list 'lit '_ :K \i :I (list 'conv 'int64 e)))))
+                                :else (list 'lit '_ :K \i :I (list 'conv 'int64 e))))))
             call (cond callee (list '.CallAddr 'P 't (addr-u ce) argv)
                        (contains? (:compiled *ctx*) id) (list (symbol (str "cf" id)) 't argv)
                        :else (list '.Call 'P 't (list 'aget 'F id) argv))
             _ (swap! *f* assoc :uses-t true)
             e (cond (nil? ret-g) call
+                    sret (list (:load (agg-named ret-g)) (list '.-I call))
                     (float-g? ret-g) (if (= ret-g 'float64) (list '.-F call) (list 'conv 'float32 (list '.-F call)))
                     (= 'int64 ret-g) (list '.-I call)
                     :else (list 'conv ret-g (list '.-I call)))]
         (merge fl {:e e :g ret-g :s s :call? true :memw? true})))))
 
 (defn- string-static
-  "A string literal's static index (the builder's string-static key)."
+  "A string literal's static index (the builder's string-static key), nil when the link has none: the builder made no
+  static of it, as for __builtin_nan's argument (folded to its constant, nan-builtin); a use of its address that reaches the
+  function's Go is machine (plain-fn's ::no-static)."
   [a]
   (let [f (cs/undatum (:c.form a))
         [units esize] (#'build/string-units f)
         hx (#'build/hex-of (#'build/units->bytes units esize))]
-    (or (get (:strings *ctx*) [esize hx])
-        (do (when (System/getenv "CGO_DEBUG") (binding [*out* *err*] (prn :string [esize hx] (:c.form a) f)))
-            (machine! "a string literal with no static")))))
+    (get (:strings *ctx*) [esize hx])))
+
+(defn- designated?
+  "Whether an initializer list's form names a member or an element (a designator): its values are then not in order."
+  [a]
+  (let [f (cs/undatum (:c.form a))]
+    (boolean (and (seq? f) (some #(or (keyword? %) (and (seq? %) (= 'at (first %)))) (rest f))))))
+
+(defn- nan-builtin
+  "A call of __builtin_nan, nanf or nanl (musl's NAN is __builtin_nanf (\"\")): the builder's constant, a quiet NaN of the
+  call's type (build.ae's builtin-call), its argument never evaluated (a string literal of no static); nil for another op."
+  [op]
+  (when (= 'core.call (op-nm op))
+    (let [a (attrs op)]
+      (when (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} (get-in a [:c.sub [0] :builtin]))
+        (case (gtype (:c.type a))
+          float64 {:e '(math/Float64frombits 9221120237041090560) :g 'float64 :s []}
+          float32 {:e '(math/Float32frombits 2143289344) :g 'float32 :s []})))))
 
 (defn- expr-stmt
   "A value computed for its effect: its statements, then its expression when it calls (a call as Go's expression statement,
@@ -492,7 +751,7 @@
 (defn- op-value
   "The value of operation op, its operands' values vs (in operand order), with its C type :ct."
   [op vs]
-  (let [v (try (op-value* op vs)
+  (let [v (try (or (nan-builtin op) (op-value* op vs))
                (catch arbace.lang.ExceptionInfo e
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
@@ -529,26 +788,21 @@
                   (case (:place p)
                     :mem (:addr p)
                     (machine! "an address-taken local")))
-      flat.deref {:place :mem :addr (first vs) :ct ct :g (when (scalar? ct) (gtype ct))}
-      place.arrow (let [m (:c.res a)]
-                    (when (:bits m) (machine! "a bit-field"))
-                    {:place :mem :addr (addr+ (first vs) (:off (:member m))) :ct ct :g (when (scalar? ct) (gtype ct))})
-      place.member (let [m (:c.res a) p (first vs)]
-                     (when (:bits m) (machine! "a bit-field"))
-                     (if (= :mem (:place p))
-                       {:place :mem :addr (addr+ (:addr p) (:off (:member m))) :ct ct :g (when (scalar? ct) (gtype ct))}
-                       (machine! "a member of a Go value")))
+      flat.deref {:place :mem :addr (first vs) :ct ct :g (place-g ct)}
+      place.arrow (member-place {:place :mem :addr (first vs)} (:c.res a) ct)
+      place.member (member-place (first vs) (:c.res a) ct)
       place.index (let [[x i] vs
                         ct (or ct (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
-                            g (when (scalar? ct) (gtype ct))]
+                            g (place-g ct)]
                         (case (:place p)
                           :garr {:place :gelem :arr (:name p) :idxs [iv] :ct ct :g g}
-                          :gelem (assoc p :idxs (conj (:idxs p) iv) :ct ct :g g)))
+                          :gelem (assoc p :idxs (conj (:idxs p) iv) :ct ct :g g)
+                          :gv (assoc p :path (conj (:path p) [:i iv]) :ct ct :g g :bits nil)))
                       {:place :mem :addr (binary '+ x (scaled i (csize ct)) 'int64)
-                       :ct ct :g (when (scalar? ct) (gtype ct))}))
-      core.init-list {:init-list (vec vs) :ct ct}
+                       :ct ct :g (place-g ct)}))
+      core.init-list {:init-list (vec vs) :ct ct :designated (designated? a)}
       num.arith (let [g (gtype ct) h (:c.head a)
                       h (if (= 'core.form h) h h)]
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
@@ -585,31 +839,32 @@
                                                         (swap! *f* update :statics conj nm)
                                                         (if (= :array (:k (chk/unq t)))
                                                           {:place :garr :name sym :ct t}
-                                                          {:place :local :name sym :g (gtype t) :ct t :gvar true}))
+                                                          {:place :local :name sym :g (value-g t) :ct t :gvar true}))
                         (not (contains? (:statics *ctx*) nm)) (machine! "a static with no index: " nm)
                         :else (let [idx (get (:statics *ctx*) nm)]
                                 (swap! *f* update :statics conj nm)
                                 (when (contains? (:tls *ctx*) idx) (machine! "a thread-local object"))
                                 {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct (:t e)
-                                 :g (when (scalar? (:t e)) (gtype (:t e)))})))))
+                                 :g (place-g (:t e))})))))
       flat.load (let [p (first vs)]
                   (when-not (:place p) (machine! "a load of no place"))
                   (place-read p))
-      flat.string {:string (string-static a)}
+      flat.string (if-let [i (string-static a)] {:string i} {:no-static true})
       flat.decay (let [p (first vs)]
                    (cond
                      (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s []}
                      (:fn p) (let [id (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id"))]
                                (lit-val (+ 4194304 (* 16 id)) 'int64))
                      (= :mem (:place p)) (assoc (:addr p) :g 'int64)
-                     (#{:garr :gelem} (:place p)) {:arrplace p}
+                     (:no-static p) {:e (list ::no-static) :g 'int64 :s []}
+                     (#{:garr :gelem :gv} (:place p)) {:arrplace p}
                      :else (machine! "an array or a function decayed")))
       core.call-indirect (let [[c & as] vs
                                ft (:to (ctype (:ct c)))
                                ret (:ret ft)]
                            (when (some #(:init-list %) as) (machine! "an aggregate argument"))
                            (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) as)
-                                       (when-not (= :void (:k (chk/unq ret))) (gtype ret)) c))
+                                       (when-not (= :void (:k (chk/unq ret))) (value-g ret)) c))
       core.call (let [bn (get-in a [:c.sub [0] :builtin])
                       nm (if bn
                            ;; a builtin the builder calls as the library's function of its name
@@ -624,7 +879,7 @@
                                (machine! "a call of no name")))
                       ft (or (get (:ftypes *ctx*) nm) (:t (:entry (get (:c.sub a) [0]))) (:t (get (:c.sub a) [0])))
                       ret (if ft (:ret ft) (or ct {:k :void}))
-                      rg (when-not (= :void (:k (chk/unq ret))) (gtype ret))]
+                      rg (when-not (= :void (:k (chk/unq ret))) (value-g ret))]
                   (if (and (not (:no-builtin *ctx*)) (= 1 (count vs))
                            (= (get {"abs" :int "labs" :long "llabs" :llong "imaxabs" :long} nm) (:k (ctype ct))))
                     ;; the builder expands abs and its kin as gcc's builtins, even where the program defines them (queue 522)
@@ -639,6 +894,7 @@
       flat.store (let [[p v] vs]
                    (when-not (:place p) (machine! "a store to no place"))
                    (when-not (:g p) (machine! "an aggregate stored whole"))
+                   (when (and (:bits p) *used*) (machine! "a bit-field assignment's value used"))
                    (let [v (rounded (conv v (:g p)))
                          ;; ci: the value, then the place
                          pvs (place-vals p)
@@ -678,7 +934,7 @@
                           old (when (and post? *used*) (bind (place-read p)))
                           cur (place-read p)
                           new (conv (binary op (conv cur ot) v ot) g)
-                          simple (and (not= :mem (:place p)) (= ot g) (empty? (:s new)) (empty? (:s v)))
+                          simple (and (#{:local :gelem :gv} (:place p)) (not (:bits p)) (= ot g) (empty? (:s new)) (empty? (:s v)))
                           px (when (not= :mem (:place p)) (place-expr p))
                           stmt (cond
                                  (and simple (#{'inc! 'pre-inc!} h)) (list 'inc! px)
@@ -709,7 +965,7 @@
                 t (:e b)]
             (merge (merge-flags [x rv])
                    {:e t :g :bool :reads #{t}
-                    :s (conj (vec (:s b)) (list 'when (if andp t (list 'not t)) (apply list 'do (conj (vec (:s rv)) (list 'set! t (cnd rv))))))}))))
+                    :s (conj (vec (:s b)) (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv)))))))}))))
       scf.if
       (let [c (first vs) [r1 r2] (regions op) g (gtype ct)
             [a1] (value-region r1) [a2] (value-region r2)
@@ -719,14 +975,14 @@
                {:e t :g g :reads #{t}
                 :s (-> (vec (:s c))
                        (conj (list ::decl (with-meta t {:tag g}) (list 'zero g)))
-                       (conj (list 'if (cnd c) (apply list 'do (conj (vec (:s a1)) (list 'set! t (:e (rounded a1)))))
-                                   (apply list 'do (conj (vec (:s a2)) (list 'set! t (:e (rounded a2))))))))}))
+                       (conj (list 'if (cnd c) (apply list 'do (nest (conj (vec (:s a1)) (list 'set! t (:e (rounded a1))))))
+                                   (apply list 'do (nest (conj (vec (:s a2)) (list 'set! t (:e (rounded a2)))))))))}))
       scf.elvis
       (let [g (gtype ct) x (bind (conv (first vs) g)) [b] (value-region (first (regions op))) b (conv b g) t (:e x)]
         (when-not (symbol? t) (machine! "an elvis of a constant"))
         (merge (merge-flags [x b])
                {:e t :g g :reads #{t}
-                :s (conj (vec (:s x)) (list 'when (list '== t (if (float-g? g) 0.0 0)) (apply list 'do (conj (vec (:s b)) (list 'set! t (:e b))))))}))
+                :s (conj (vec (:s x)) (list 'when (list '== t (if (float-g? g) 0.0 0)) (apply list 'do (nest (conj (vec (:s b)) (list 'set! t (:e b)))))))}))
       scf.comma
       (let [rs (regions op)
             parts (mapv value-region rs)
@@ -753,25 +1009,44 @@
       [(assoc v :s (vec (concat stmts (:s v)))) []])))
 
 (defn- gtype-of
-  "A Go value's type: a scalar's, or a fixed array of them (nested) as (array N T)."
+  "A Go value's type: a scalar's, a Go struct's, or a fixed array of them (nested) as (array N T)."
   [t]
   (let [u (chk/unq t)]
-    (if (= :array (:k u))
-      (if (and (integer? (:n u)) (pos? (long (:n u)))) (list 'array (:n u) (gtype-of (:of u))) (machine! "an array of no length"))
+    (case (:k u)
+      :array (if (and (integer? (:n u)) (pos? (long (:n u)))) (list 'array (:n u) (gtype-of (:of u))) (machine! "an array of no length"))
+      (:struct :union) (or (agg-g u) (machine! "an aggregate of no Go value"))
       (if (scalar? u) (gtype u) (machine! "a value of type " (pr-str (:k u)))))))
 
 (defn- init-expr
-  "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array a composite literal (its constant
-  elements untyped)."
+  "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array or a struct a composite literal
+  (its constant elements untyped, a struct's by field, a bit-field's masked)."
   [v t & [inner?]]
-  (let [u (chk/unq t)]
-    (if (= :array (:k u))
-      (let [xs (:init-list v)]
-        (when-not xs (machine! "an array initialized from no list"))
-        (when (> (count xs) (long (:n u))) (machine! "an initializer list longer than its array"))
-        (let [parts (mapv #(init-expr % (:of u) true) xs)]
-          [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (map second parts))]))
-      (do (when (:init-list v) (machine! "a scalar initialized from a list"))
+  (let [u (chk/unq t)
+        xs (:init-list v)]
+    (when (:designated v) (machine! "a designated initializer"))
+    (case (:k u)
+      :array
+      (do (when-not xs (machine! "an array initialized from no list"))
+          (when (> (count xs) (long (:n u))) (machine! "an initializer list longer than its array"))
+          (when (and (#{:array :struct :union} (:k (chk/unq (:of u)))) (some #(not (:init-list %)) xs))
+            (machine! "an initializer's braces elided"))
+          (let [parts (mapv #(init-expr % (:of u) true) xs)]
+            [(vec (mapcat first parts)) (apply list 'lit (gtype-of t) (map second parts))]))
+      :union (machine! "a union initialized")
+      :struct
+      (let [info (or (agg-info u) (machine! "a struct of no Go value"))]
+        (if xs
+          (do (when (> (count xs) (count (:fields info))) (machine! "an initializer list longer than its struct"))
+              (let [parts (mapv (fn [x {:keys [f g m]}]
+                                  (when (and (#{:array :struct :union} (:k (chk/unq (:t m)))) (not (:init-list x)) (not= (:g x) g))
+                                    (machine! "an initializer's braces elided"))
+                                  (let [[s e] (init-expr x (:t m) true)]
+                                    [s (keyword (str f)) (if (:bits m) (bits-mask e m g) e)]))
+                                xs (:fields info))]
+                [(vec (mapcat first parts)) (apply list 'lit (:name info) (mapcat rest parts))]))
+          (do (when-not (= (:g v) (:name info)) (machine! "a struct initialized from a value of another type"))
+              (let [[s [e]] (seqv [v])] [s e]))))
+      (do (when xs (machine! "a scalar initialized from a list"))
           (let [x (rounded (conv v (gtype u)))
                 [s [e]] (seqv [x])]
             [s (if (and (go-const? x) (not inner?)) (if (float-g? (:g x)) e (list 'conv (:g x) e)) e)])))))
@@ -783,27 +1058,64 @@
 
 (defn- zero-init? [v] (if-let [xs (:init-list v)] (every? zero-init? xs) (and (go-const? v) (zero? (double (:c v))))))
 
+(defn- frame-addr "The int64 expression of the function's frame byte at offset off." [off]
+  (if (zero? (long off)) 'base (list '+ 'base off)))
+
 (defn- frame-place [off t]
-  {:place :mem :addr {:e (if (zero? (long off)) 'base (list '+ 'base off)) :g 'int64 :s [] :reads #{'base}} :ct t
-   :g (when (scalar? t) (gtype t))})
+  {:place :mem :addr {:e (frame-addr off) :g 'int64 :s [] :reads #{'base}} :ct t :g (place-g t)})
 
 (declare declare-go-local)
 
-(defn- frame-array-init
-  "An array in the C frame initialized from a list: a store per element, the elements the list leaves out zero (C's
-  initialization of the whole object)."
+(defn- frame-init
+  "An object in the C frame initialized from a list: its bytes zero (C's initialization of the whole object, the builder's
+  zero node), then a store per scalar the list gives, in order (a struct's members at their offsets, a bit-field by ci's
+  BitStore)."
   [p init]
   (let [stores (fn stores [t addr v]
-                 (let [u (chk/unq t)]
-                   (if (= :array (:k u))
-                     (let [xs (or (:init-list v) (when (zero-init? v) []) (machine! "a frame array initialized from no list"))
-                           n (long (or (:n u) 0)) es (csize (:of u))]
-                       (when (or (> (count xs) n) (> n 256)) (machine! "a frame array's initializer out of reach"))
-                       (vec (mapcat (fn [i] (stores (:of u) (addr+ addr (* i es)) (get xs i (lit-val 0 'int32)))) (range n))))
+                 (let [u (chk/unq t) xs (:init-list v)]
+                   (when (:designated v) (machine! "a designated initializer"))
+                   (case (:k u)
+                     :array (let [n (long (or (:n u) 0)) es (csize (:of u))]
+                              (when-not xs (machine! "a frame array initialized from no list"))
+                              (when (or (> (count xs) n) (> n 256)) (machine! "a frame array's initializer out of reach"))
+                              (when (and (#{:array :struct :union} (:k (chk/unq (:of u)))) (some #(not (:init-list %)) xs))
+                                (machine! "an initializer's braces elided"))
+                              (vec (mapcat (fn [i x] (stores (:of u) (addr+ addr (* i es)) x)) (range) xs)))
+                     :struct (let [info (or (agg-info u) (machine! "a frame struct of no Go value initialized"))]
+                               (when-not xs
+                                 (when-not (= (:g v) (:name info)) (machine! "a frame struct initialized from no list")))
+                               (when (> (count xs) (count (:fields info))) (machine! "an initializer list longer than its struct"))
+                               (if-not xs
+                                 (let [[s [e]] (seqv [v])] (conj (vec s) (mem-write (:g v) nil (:e addr) e)))
+                               (vec (mapcat (fn [x {:keys [g m]}]
+                                              (when (and (#{:array :struct :union} (:k (chk/unq (:t m)))) (not (:init-list x)) (not= (:g x) g))
+                                                (machine! "an initializer's braces elided"))
+                                              (if (:bits m)
+                                                (let [y (conv x g) [s [e]] (seqv [y])]
+                                                  (conj (vec s) (mem-write g m (:e (addr+ addr (:off m))) e)))
+                                                (stores (:t m) (addr+ addr (:off m)) x)))
+                                            xs (:fields info)))))
                      (do (when-not (scalar? u) (machine! "a frame aggregate initialized"))
+                         (when xs (machine! "a scalar initialized from a list"))
                          (let [g (gtype u) x (rounded (conv v g)) [s [e]] (seqv [x])]
-                           (conj (vec s) (place-write {:place :mem :addr addr :g g} e)))))))]
-    (stores (:ct p) (:addr p) init)))
+                           (conj (vec s) (mem-write g nil (:e addr) e)))))))
+        a (:addr p)]
+    (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize (:ct p)))] (stores (:ct p) a init))))
+
+(defn- vla-size
+  "A VLA's length as Go's int: its declarator's size (the checker's :tag (array SIZE ELEM)) a constant or the name of an
+  object in scope (the unit holds no operation for it); [stmts expr]."
+  [e]
+  (let [tag (try (cs/undatum (:tag (:m e))) (catch Exception _ nil))
+        n (when (and (seq? tag) (= 'array (first tag))) (second tag))]
+    (cond
+      (integer? n) [[] n n]
+      (symbol? n) (let [p (or (get (:cenv @*f*) (name n)) (machine! "a VLA's size of no object in scope"))
+                        v (place-read p)
+                        v (if (or (:mem? v) (seq (:s v))) (bind v) v)]
+                    (when-not (int-g? (:g v)) (machine! "a VLA's size not an integer"))
+                    [(:s v) (list 'conv 'int (:e v)) (if (= 'int64 (:g v)) (:e v) (list 'conv 'int64 (:e v)))])
+      :else (machine! "a VLA's size of no name or constant"))))
 
 (defn- declare-local
   "A place.local's declaration: (::decl ...) statements; the variable registered. A block-scope static is a package variable;
@@ -811,48 +1123,63 @@
   [op init]
   (let [a (attrs op) pv (first (op-res op))
         ct (:c.type a)
-        fate (get (:fates @*f*) pv)
         static? (:static (:m (:c.res a)))
         off (when-not static? (get (:frame @*f*) pv))]
     (if off
       (let [p (frame-place off ct)]
         (swap! *f* update :vars assoc pv p)
+        (when-let [nm (:name (:c.res a))] (swap! *f* assoc-in [:cenv nm] p))
         (cond (nil? init) []
+              (:init-list init) (frame-init p init)
               (:g p) (let [v (rounded (conv init (:g p))) [s [e]] (seqv [v])] (conj (vec s) (place-write p e)))
-              :else (frame-array-init p init)))
+              :else (machine! "a frame aggregate initialized from a value")))
       (declare-go-local op init))))
 
 (defn- declare-go-local [op init]
   (let [a (attrs op) pv (first (op-res op))
         ct (:c.type a)
-        k (:k (chk/unq ct))
+        u (chk/unq ct)
+        k (:k u)
         nm (or (:name (:c.res a)) (machine! "a local of no name"))
         fate (get (:fates @*f*) pv)
         _ (when (not= :ok fate) (machine! "an address-taken local"))
-        _ (when (#{:struct :union} k) (machine! "a local aggregate"))
-        g (gtype-of ct)
+        _ (when (and (= :union k) (not (agg-info u))) (machine! "a local union of no Go value"))
+        vla? (and (= :array k) (:vla u))
+        g (if vla? (list 'slice (gtype-of (:of u))) (gtype-of ct))
         arr? (= :array k)
+        agg? (#{:array :struct :union} k)
         static? (:static (:m (:c.res a)))]
     (if static?
-      (do (when (and init (not (const-init? init))) (machine! "a block-scope static of no constant initializer"))
+      (do (when vla? (machine! "a static VLA"))
+          (when (and init (not (const-init? init))) (machine! "a block-scope static of no constant initializer"))
           (let [sym (fresh-name (str (go-name (:fname @*f*)) "_" nm))
-                [_ ie] (when (and init (not (zero-init? init))) (init-expr init ct true))]
+                [_ ie] (when (and init (not (zero-init? init))) (init-expr init ct true))
+                p (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct :gvar true})]
             (swap! *f* update :globals conj (cond (nil? ie) (list 'go/var (with-meta sym {:tag g}))
-                                                  arr? (list 'go/var sym ie)
+                                                  agg? (list 'go/var sym ie)
                                                   :else (list 'go/var (with-meta sym {:tag g}) ie)))
-            (swap! *f* update :vars assoc pv (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct :gvar true}))
+            (swap! *f* update :vars assoc pv p)
+            (swap! *f* assoc-in [:cenv nm] p)
             []))
       (let [sym (fresh-name (go-name (str nm)))
             p (if arr? {:place :garr :name sym :ct ct} {:place :local :name sym :g g :pv pv :ct ct})
+            [vs ve vn] (when vla? (vla-size (:c.res a)))
             _ (swap! *f* update :vars assoc pv p)
-            read? (or arr? (contains? (:will-read @*f*) pv))
-            [is ie] (when init (init-expr init ct))
+            _ (swap! *f* assoc-in [:cenv nm] p)
+            ;; a VLA of the function's outermost block in a function with no label lowers the C stack as ci's VlaAlloc
+            ;; does, when the function takes t (plain-fn's ::vla-down): the frames below it are then at ci's addresses
+            top? (and vla? (<= (long (:bdepth @*f*)) (long (:top-depth @*f*))) (not (:labels @*f*)))
+            _ (when vla? (swap! *f* update :vla (fnil conj []) top?))
+            read? (or agg? (contains? (:will-read @*f*) pv))
+            [is ie] (when init (when vla? (machine! "a VLA initialized")) (init-expr init ct))
             decl (cond
+                   vla? (list ::decl sym (list 'make g ve))
                    (nil? init) (list ::decl (with-meta sym {:tag g}) (list 'zero g))
                    (zero-init? init) (list ::decl (with-meta sym {:tag g}) (list 'zero g))
-                   (and (not arr?) (go-const? init)) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
+                   (and (not agg?) (go-const? init)) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
                    :else (list ::decl sym ie))]
-        (cond-> (conj (vec is) decl)
+        (cond-> (conj (into (vec vs) is) decl)
+          top? (conj (list ::vla-down (let [es (csize (:of u))] (if (= 1 es) vn (list '* vn es)))))
           (not read?) (conj (list 'set! '_ sym)))))))
 
 (defn- body-of
@@ -909,10 +1236,12 @@
     (when (> (count step) 1) (machine! "a loop's step of several statements"))
     (when (and (= 'do-while h) conts) (machine! "a do-while with continue"))
     (let [csimple (or (nil? cv) (empty? (:s cv)))
-          body (if csimple body (into (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))) body))
+          body0 body
+          ;; a condition's statements before its test, their declarations nested (a do-while's after the body)
+          body (if (or csimple (= 'do-while h)) body (nest (into (conj (vec (:s cv)) (list 'when (list 'not (cnd cv)) '(break))) body)))
           loop-form
           (cond
-            (= 'do-while h) (apply list 'while true (conj (vec (concat (:s cv) body)) (list 'when (list 'not (cnd cv)) '(break))))
+            (= 'do-while h) (apply list 'while true (nest (conj (into (vec body0) (:s cv)) (list 'when (list 'not (cnd cv)) '(break)))))
             (and (empty? init) (empty? step)) (if (and csimple cv) (apply list 'while (cnd cv) body) (apply list 'while true body))
             :else (let [single-init (and (= 1 (count init)) (seq? (first init)) (= ::decl (ffirst init)) (= 3 (count (first init))))
                         iv (cond (empty? init) []
@@ -969,7 +1298,9 @@
   "A block's operations as a flat statement list; vals receives each value (the one region yields stays there)."
   [ops ^HashMap vals uses]
   (let [out (ArrayList.)
-        ops (vec ops)]
+        ops (vec ops)
+        env0 (:cenv @*f*) ; the names in scope (a VLA's size names one): the block's own end with it
+        _ (swap! *f* update :bdepth (fnil inc 0))]
     (doseq [[i op] (map-indexed vector ops)]
       (let [nm (op-nm op)
             vs (mapv (fn [x] (or (.get vals x) (get (:vars @*f*) x)
@@ -998,6 +1329,8 @@
             (.put ^HashMap (:last-vals @*f*) r v))
           r (let [v (op-value op vs)] (doseq [s (expr-stmt v)] (.add out s)))
           :else (doseq [s (stmt-of op vs vals)] (.add out s)))))
+    (swap! *f* assoc :cenv env0)
+    (swap! *f* update :bdepth dec)
     (vec out)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1009,30 +1342,116 @@
   (let [a (attrs op) sub (get (:c.sub a) [1])]
     {:name (:name sub) :t (:t sub) :op op}))
 
+(defn- checker-entries
+  "The checked unit's object entries by their ids: {ID ENTRY}, the checker's (the builder's :locals keys)."
+  [u]
+  (let [out (HashMap.)]
+    (doseq [r (.values ^java.util.Map (:results u))
+            e [r (when (map? r) (:entry r))]
+            :when (and (map? e) (:id e) (= :obj (:kind e)))]
+      (.put out (:id e) e))
+    out))
+
+(defn- builder-locs
+  "Where the builder keeps each of a function's objects (arbace.c.build/fn-frames' :locals, CR4b-Q10 (b)): {PLACE-VALUE LOC}.
+  The unit's entries are data (cstruct's) and the builder's the checker's, so a local is matched by name and line, objects
+  of one name and line by the order the builder binds them (its frame offsets and its slots grow as it binds) when they are
+  all of one kind; a parameter (the unit keeps its name, not its entry) by its name among the entries left. An object left
+  unmatched has no builder place: it cannot be in the C frame."
+  [objs locals]
+  (let [ents (:centries *ctx*)
+        key-of (fn [e] [(:name e) (:line (:m e))])
+        bs (for [[id loc] locals :let [e (get ents id)] :when e] [e loc id])
+        [ps ls] ((juxt filter remove) #(:param (second %)) objs)
+        bgroups (group-by (comp key-of first) bs)
+        m1 (for [[kk us] (group-by (comp key-of second) ls)
+                 :let [bg (get bgroups kk)]
+                 :when (and (= (count bg) (count us)) (= 1 (count (set (map (comp :loc second) bg)))))
+                 [[pv] [_ loc id]] (map vector us (sort-by (fn [[_ l]] (or (:off l) (:k l) (:slot l) 0)) bg))]
+             [pv loc id])
+        left (let [done (set (map #(nth % 2) m1))] (group-by (comp :name first) (remove #(done (nth % 2)) bs)))
+        m2 (for [[pv e] ps :let [bg (get left (:name e))] :when (= 1 (count bg))] [pv (second (first bg))])]
+    (into {} (concat (for [[pv loc] m1] [pv loc]) m2))))
+
+(defn- frame-only?
+  "Whether an object of type t lives only in crt's memory: a union, a struct of no Go value, an array of them."
+  [t]
+  (let [u (chk/unq t)]
+    (and (#{:struct :union :array} (:k u)) (not (:vla u)) (nil? (member-g u)))))
+
 (defn- frame-layout!
-  "P1 (§14.4, §14.5 (3)): the objects the builder keeps in the C frame, at the builder's offsets: params then locals in order,
-  each whose name's address the function takes anywhere, or an aggregate (build.ae's bind-local!, frame-alloc!). Checked
-  against the function's FrameSize (cf2g's Code); a frame the layout does not explain is machine. Sets *f*'s :frame
-  {place-value offset} (nil when no object is in the frame)."
+  "P1 (§14.4, §14.5 (3)): the objects of the C frame, at the builder's offsets (arbace.c.build/fn-frames, CR4b-Q10 (b)): an
+  object whose address leaves it, or one of no Go value (frame-only?). The builder's frame size is the code's (an
+  assertion). Sets *f*'s :frame {place-value offset} (nil when no object is in the frame), :frame-ranges [[off size]] and
+  :fsize (the frame's size, where a crossing into ci finds room: scratch!)."
   [op]
-  (let [objs (for [[o] (#'census/walk op) :when (#{'place.param 'place.local} (op-nm o))
-                   :let [a (attrs o) e (:c.res a)] :when (not (:static (:m e)))]
-               [o (str (or (:name e) (:c.name a))) (:c.type a) e])
+  (let [nm (:fname @*f*)
+        fr (get (:fn-frames *ctx*) nm)
+        fs (get (:frame-sizes *ctx*) nm)
+        _ (when (and fr fs (not= (long (:frame fr)) (long fs)))
+            (throw (ex-info (str "cgo: the builder's frame of " nm " is " (:frame fr) " bytes, its code's " fs) {})))
+        objs (vec (for [[o] (#'census/walk op) :when (#{'place.param 'place.local} (op-nm o))]
+                    [(first (op-res o)) (if (= 'place.param (op-nm o)) {:name (str (:c.name (attrs o))) :param true} (:c.res (attrs o)))
+                     (:c.type (attrs o))]))
+        locs (if fr (builder-locs objs (:locals fr)) {})
         fates (:fates @*f*)
-        addressed (set (for [[o nm] objs :when (not= :ok (get fates (first (op-res o))))] nm))
-        params (filter #(= 'place.param (op-nm (first %))) objs)
-        locals (remove #(= 'place.param (op-nm (first %))) objs)
-        in-frame (filter (fn [[_ nm t]] (or (addressed nm) (#{:struct :union :array} (:k (chk/unq t))))) (concat params locals))]
-    (when (seq addressed)
-      (let [[offs end] (reduce (fn [[m fr] [o _ t e]]
-                                 (let [al (max (calign t) (long (or (:c/declared-align (:m e)) 1)) (long (or (:dalign e) 1)))
-                                       _ (when (> al 16) (machine! "a frame object aligned beyond 16"))
-                                       off (* al (quot (+ (long fr) (dec al)) al))]
-                                   [(assoc m (first (op-res o)) off) (+ off (max 1 (csize t)))]))
-                               [{} 0] in-frame)
-            fs (get (:frame-sizes *ctx*) (:fname @*f*))]
-        (when-not (and fs (= (long fs) (long end))) (machine! "a frame the layout does not explain (" end " of " fs ")"))
-        (swap! *f* assoc :frame offs :uses-t true)))))
+        in-frame (for [[pv e t] objs
+                       :when (not (:static (:m e)))
+                       :when (or (not= :ok (get fates pv)) (frame-only? t))]
+                   [pv t])
+        offs (into {} (for [[pv t] in-frame
+                            :let [l (get locs pv)]]
+                        (do (when-not (and (= :mem (:loc l)) (not (:align-up l)))
+                              (machine! "an object of the C frame the builder does not place"))
+                            [pv (:off l)])))]
+    (swap! *f* assoc :fsize (or fs (:frame fr))
+           :frame-ranges (vec (for [[pv t] in-frame] [(get offs pv) (max 1 (csize t))])))
+    (when (seq offs) (swap! *f* assoc :frame offs :uses-t true))))
+
+(defn- scratch!
+  "size bytes of the function's frame that no object of its C frame holds (the builder's temporaries' and its Go values'
+  places, which the plain function leaves unused): their offset, for a Go struct crossing into ci (an argument's bytes, a
+  result's place). The function then has a base (its C frame's, or spDown's) and takes t."
+  [size align]
+  (let [f @*f* fs (:fsize f)
+        _ (when-not fs (machine! "an aggregate crossing into ci in a frame of no size"))
+        used (concat (:frame-ranges f) (:scratch f))
+        size (long size)
+        fits? (fn [o] (not-any? (fn [[a n]] (and (< o (+ (long a) (long n))) (< (long a) (+ o size)))) used))
+        o (first (filter fits? (range 0 (inc (- (long fs) size)) align)))]
+    (when-not o (machine! "no room in the frame for an aggregate crossing into ci"))
+    (swap! *f* #(-> % (update :scratch (fnil conj []) [o size]) (assoc :needs-base true :uses-t true)))
+    o))
+
+(defn- ci-agg-arg
+  "An argument v of a call through ci: a Go struct stored into the frame (scratch!), the value its address and size (ci.Arg
+  K m: the callee copies the bytes, as the builder passes an aggregate); another value itself."
+  [v]
+  (if-let [info (agg-named (:g v))]
+    (let [o (scratch! (:size info) 16)
+          [s [e]] (seqv [v])]
+      (merge (merge-flags [v])
+             {:e (frame-addr o) :g 'int64 :agg-size (:size info) :memw? true :reads (conj (set (:reads v)) 'base)
+              :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))}))
+    v))
+
+(defn- evaluated-walk
+  "census's walk of op without the operations of an operand C does not evaluate (core.query's: sizeof, alignof, typeof, a
+  _Generic's controlling expression): an array named there, `sizeof tab / sizeof tab[0]`, lets no address out."
+  [op]
+  (remove (fn [[_ ps]] (some #(= 'core.query (op-nm %)) ps)) (#'census/walk op)))
+
+(defn- vla-downs
+  "Statements with each (::vla-down BYTES) made vlaDown's call when the function takes t (a VLA of its outermost block lowers
+  the C stack as ci's VlaAlloc does), left out when it does not (no ci frame is below it)."
+  [body takes-t]
+  (let [walk (fn walk [x]
+               (cond
+                 (and (seq? x) (= ::vla-down (first x))) (if takes-t (list 'vlaDown 't (second x)) ::drop)
+                 (seq? x) (with-meta (apply list (remove #{::drop} (map walk x))) (meta x))
+                 (vector? x) (with-meta (vec (remove #{::drop} (map walk x))) (meta x))
+                 :else x))]
+    (vec (remove #{::drop} (map walk body)))))
 
 (defn plain-fn
   "The Go function of a unit.defn under the plain tier: [go/func-form info] or throws {:cgo/machine}."
@@ -1041,13 +1460,14 @@
         ops (region-ops (first (regions op)))
         _ (when (:variadic t) (machine! "a varargs definition"))
         ret (:ret t)
-        ret-g (when-not (= :void (:k (chk/unq ret))) (gtype ret))
+        ret-g (when-not (= :void (:k (chk/unq ret))) (value-g ret))
         all (ops-of ops)
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (op-args o)))] [(first (op-res o)) (first (op-args o))]))
         will-read (set (for [o all :when (#{'flat.load 'flat.update} (op-nm o))
                              :let [p (get refs (first (op-args o)))] :when p] p))]
     (binding [*f* (atom {:n 0 :vars {} :read #{} :calls #{} :names (set (keys (:gname *ctx*))) :ret-g ret-g
                          :will-read will-read :pending-decl {} :prologue [] :last-vals (HashMap.) :fname name :globals [] :statics #{}
+                         :cenv {}
                          :fold-heads (let [ws (#'census/walk op)
                                            prod (into {} (for [[o] ws r (op-res o)] [r o]))]
                                        (into {} (for [[o] ws :let [h (:c.head (attrs o))]
@@ -1055,38 +1475,62 @@
                                                       x (take-while #(and % (:c.fold (attrs %)))
                                                                     (iterate #(get prod (first (op-args %))) (get prod (first (op-args o)))))]
                                                   [(first (op-res x)) h])))
-                         :fates (let [ws (#'census/walk op) us (#'census/uses ws)]
+                         :fates (let [ws (evaluated-walk op) us (#'census/uses ws)]
                                   (into {} (for [[o] ws :when (#{'place.local 'place.param} (op-nm o))
                                                  :let [r (first (op-res o))]]
                                              [r (#'census/place-fate us r)])))})]
       (swap! *f* update :names into (vals (:gname *ctx*)))
       (swap! *f* update :names into (map (comp str :sym) (vals (:gvars *ctx*))))
+      (swap! *f* update :names into (for [x (vals (:snames *ctx*)) k [:name :load :store]] (str (k x))))
       (frame-layout! op)
       (let [params (vec (for [o ops :when (= 'place.param (op-nm o))]
-                          (let [a (attrs o) g (gtype (:c.type a)) pv (first (op-res o))
+                          (let [a (attrs o) ct (:c.type a) g (value-g ct) pv (first (op-res o))
                                 sym (fresh-name (go-name (str (:c.name a))))]
                             (if-let [off (get (:frame @*f*) pv)]
-                              (let [p (frame-place off (:c.type a))]
+                              (let [p (frame-place off ct)]
                                 (swap! *f* update :vars assoc pv p)
+                                (swap! *f* assoc-in [:cenv (:c.name a)] p)
                                 (swap! *f* update :prologue conj (place-write p sym)))
                               (do (when (not= :ok (get (:fates @*f*) pv)) (machine! "an address-taken parameter"))
-                                  (swap! *f* update :vars assoc pv {:place :local :name sym :g g :pv pv})))
+                                  (let [p {:place :local :name sym :g g :pv pv :ct ct}]
+                                    (swap! *f* update :vars assoc pv p)
+                                    (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g}))))
             body-ops (remove #(= 'place.param (op-nm %)) ops)
+            _ (swap! *f* assoc :bdepth 0
+                     :top-depth (if (and (= 1 (count body-ops)) (= 'scf.scope (op-nm (first body-ops)))) 2 1)
+                     :labels (boolean (some #(= 'cf.label (op-nm %)) all)))
             body (block-stmts body-ops (HashMap.) (uses-of body-ops))
             body (if (and (= 1 (count body)) (seq? (first body)) (= 'do (ffirst body))) (vec (rest (first body))) body)
-            body (if (:frame @*f*)
-                   (into [(list ::decl (list 'values 'fr 'sp) (list 'ci/Enter 't (list 'aget 'F (get (:fn-ids *ctx*) name))
-                                                                     (symbol (str "CC" (get (:fn-ids *ctx*) name))) nil))
+            id (get (:fn-ids *ctx*) name)
+            needs-t (contains? (:needs-t *ctx*) name)
+            takes-t (or (:frame @*f*) needs-t (:uses-t @*f*))
+            _ (when (and (some false? (:vla @*f*)) (or (:uses-t @*f*) (some #(contains? (:needs-t *ctx*) %) (:calls @*f*))))
+                (machine! "a VLA in a nested block beside ci's frames (ci keeps it in the C stack)"))
+            body (vla-downs body takes-t)
+            body (cond
+                   (:frame @*f*)
+                   (into [(list ::decl (list 'values 'fr 'sp) (list 'ci/Enter 't (list 'aget 'F id) (symbol (str "CC" id)) nil))
                           (list 'defer (list 'ci/Leave 't 'fr 'sp))
                           (list ::decl 'base (list 'conv 'int64 '(.-Base fr)))]
                          (concat (:prologue @*f*) body))
-                   body)
-            body (if (or (terminating? body) (and (nil? ret-g) false))
+                   ;; CR4b-Q11 (a): a function that takes t lowers the C stack as ci.Enter would, so that every frame below
+                   ;; it is at ci's address
+                   (or needs-t (:uses-t @*f*))
+                   (let [fs (or (get (:frame-sizes *ctx*) name) (:fsize @*f*) (machine! "a function of no frame size"))]
+                     (into (cond-> [(list ::decl 'sp (list 'spDown 't (+ 16 (long fs))))
+                                    (list 'defer (list 'spUp 't 'sp))]
+                             (:needs-base @*f*) (conj (list ::decl 'base (list 'conv 'int64 '(.-SP t)))))
+                           body))
+                   :else body)
+            body (if (terminating? body)
                    body
-                   (conj (vec body) (if ret-g (list 'return (if (float-g? ret-g) 0.0 0)) '(return))))
+                   (conj (vec body) (if ret-g
+                                      (list 'return (cond (float-g? ret-g) 0.0 (int-g? ret-g) 0 :else (list 'zero ret-g)))
+                                      '(return))))
             body (if (and (nil? ret-g) (= '(return) (last body))) (vec (butlast body)) body)
             body (nest body)
+            _ (when (some #(= ::no-static %) (tree-seq coll? seq body)) (machine! "a string literal with no static"))
             _ (when (and (System/getenv "CGO_DEBUG") (some #(= ::decl %) (tree-seq coll? seq body)))
                 (binding [*out* *err*] (prn :undeclared name body)))
             f @*f*]
@@ -1101,26 +1545,48 @@
     (apply list 'go/func (symbol gname) (if ret-g (with-meta ps {:tag ret-g}) ps) body)))
 
 (defn- adapter
-  "cfID: the Native of the plain function's Func, its arguments read from ci's frame as cf2g's prologue reads them."
+  "cfID: the Native of the plain function's Func, its arguments read from ci's frame as cf2g's prologue reads them: a struct
+  from the bytes at its argument's address (ci.Arg K m); a struct result written to the place the caller's hidden first
+  argument gives, that address its result (build.ae's RetM convention)."
   [{:keys [ret-g param-gs]} id needs-t gname]
-  (let [args (for [[i g] (map-indexed vector param-gs)]
-               (if (float-g? g)
-                 (let [e (list 'argF 'args i)] (if (= g 'float64) e (list 'conv g e)))
-                 (let [e (list 'argI 'args i)] (if (= g 'int64) e (list 'conv g e)))))
+  (let [sret (agg-named ret-g)
+        args (for [[i g] (map-indexed vector param-gs) :let [i (if sret (inc i) i)]]
+               (cond
+                 (agg-named g) (list (:load (agg-named g)) (list 'argM 'args i))
+                 (float-g? g) (let [e (list 'argF 'args i)] (if (= g 'float64) e (list 'conv g e)))
+                 :else (let [e (list 'argI 'args i)] (if (= g 'int64) e (list 'conv g e)))))
         call (apply list (symbol gname) (concat (when needs-t ['t]) args))
         body (cond (nil? ret-g) [call '(return (lit ci/Arg))]
+                   sret [(list (:store sret) '(argI args 0) call) '(return (lit ci/Arg :K \i :I (argI args 0)))]
                    (float-g? ret-g) [(list 'return (list 'lit 'ci/Arg :K \f :F (if (= ret-g 'float64) call (list 'conv 'float64 call))))]
                    :else [(list 'return (list 'lit 'ci/Arg :K \i :I (if (= ret-g 'int64) call (list 'conv 'int64 call))))])]
     (apply list 'go/func (symbol (str "cf" id))
            (with-meta [(with-meta (if needs-t 't '_) {:tag '(* ci/Thread)}) (with-meta 'args {:tag '(slice ci/Arg)})] {:tag 'ci/Arg})
-           (if (and (nil? ret-g) false) body body))))
+           body)))
 
 (def ^:private helpers
   ['(go/func b2i "b2i is a C comparison's value: 1 or 0.\n" ^int32 [^bool b] (when b (return 1)) (return 0))
    '(go/func argI "argI is the integer argument i of a compiled function's call, 0 when the caller gave fewer.\n"
              ^int64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (.-I (aget args i)))) (return 0))
    '(go/func argF "argF is the floating argument i of a compiled function's call, 0 when the caller gave fewer.\n"
-             ^float64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (.-F (aget args i)))) (return 0))])
+             ^float64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (.-F (aget args i)))) (return 0))
+   '(go/func argM "argM is the address of the aggregate argument i of a compiled function's call (its bytes in crt's memory).\n"
+             ^int64 [^{:tag (slice ci/Arg)} args ^int i] (when (> (len args) i) (return (conv int64 (.-Addr (aget args i))))) (return 0))
+   '(go/func spDown "spDown lowers the thread's C stack pointer by n bytes, 16-aligned, as ci.Enter lowers it for a frame (CR4b-Q11):\nthe frames below a plain function are at ci's addresses. It gives the pointer spUp restores.\n"
+             ^uint64 [^{:tag (* ci/Thread)} t ^uint64 n]
+             (let [sp (.-SP t) nsp (bit-and-not (- sp n) 15)]
+               (when (or (< nsp (.-Lo t)) (> nsp sp))
+                 (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Addr nsp :Msg "stack overflow"))))
+               (set! (.-SP t) nsp)
+               (return sp)))
+   '(go/func spUp "spUp restores the thread's C stack pointer spDown lowered, as ci.Leave does.\n"
+             [^{:tag (* ci/Thread)} t ^uint64 sp] (set! (.-SP t) sp))
+   '(go/func vlaDown "vlaDown lowers the thread's C stack pointer by a VLA's n bytes, 16-aligned, as ci's VlaAllocAt does (the VLA\nitself a Go slice): the frames below it are at ci's addresses.\n"
+             [^{:tag (* ci/Thread)} t ^int64 n]
+             (let [nsp (- (.-SP t) (bit-and-not (+ (conv uint64 n) 15) 15))]
+               (when (< nsp (.-Lo t))
+                 (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg "stack overflow (alloca)"))))
+               (set! (.-SP t) nsp)))])
 
 (defn- uses-sym? [forms s]
   (boolean (some #(= s %) (tree-seq coll? seq forms))))
@@ -1151,7 +1617,7 @@
   [unit own]
   (let [tops (filter #(and (k/op? %) (= 'unit.tu (op-nm %))) (:forms unit))
         all (vec (for [t tops [o] (#'census/walk t) :when (#{'unit.defn 'unit.var} (op-nm o))] o))
-        escapes (set (for [o all :let [ws (#'census/walk o) us (#'census/uses ws)]
+        escapes (set (for [o all :let [ws (evaluated-walk o) us (#'census/uses ws)]
                            [x nm] (file-obj-refs o)
                            :when (not= :ok (#'census/place-fate us (first (op-res x))))]
                        nm))
@@ -1185,7 +1651,7 @@
   [tu lib pkg path]
   (let [u (:unit tu)
         unit (cs/raise [tu] "prog")
-        frag (build/unit-fragment u)
+        [frag fn-frames] (build/fn-frames #(build/unit-fragment u))
         lt ((requiring-resolve 'arbace.c.runtime/link-traced) lib [u])
         cmds (build/read-program (:text lt))
         tr (:trace lt)
@@ -1206,10 +1672,13 @@
         names (mapv :name defns)
         gname (into {} (for [n names] [n (go-name n)]))
         ftypes (into {} (for [d defns] [(:name d) (:t d)]))
-        ctx {:recs (recs-of unit) :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :fn-ids fn-ids
-             :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
-             :compiled compiled :tls tls :gname gname :ftypes ftypes}
         own (set (for [o (:objs frag) :let [kk (:k o)]] (if (vector? kk) (last kk) kk)))
+        recs (recs-of unit)
+        ctx {:recs recs :unsigned-char (boolean (:unsigned-char u)) :no-builtin (boolean (:no-builtin u)) :fn-ids fn-ids
+             :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
+             :compiled compiled :tls tls :gname gname :ftypes ftypes
+             :fn-frames fn-frames :centries (checker-entries u) :aggs (atom {})
+             :snames (agg-names recs (concat (vals gname) (map go-name own)))}
         cands (binding [*ctx* ctx] (gvar-candidates unit own))
         refs (into {} (for [d defns] [(:name d) (static-refs (:op d))]))
         run (fn [gvars]
@@ -1238,7 +1707,8 @@
         plain (set (filter #(and (contains? plain %) (not (:machine (r %)))) names))
         [forms _] (cf2g/translate cmds pkg path)
         ids (into {} (for [n plain] [(get fn-ids n) n]))
-        forms (vec (mapcat (fn [f]
+        forms (binding [*ctx* ctx]
+               (vec (mapcat (fn [f]
                              (cond
                                (and (seq? f) (= 'go/var (first f)) (symbol? (second f))
                                     (when-let [[_ d] (re-matches #"CC([0-9]+)" (name (second f)))]
@@ -1250,9 +1720,13 @@
                                  [(adapter x id (contains? needs-t n) (gname n))
                                   (go-func x (contains? needs-t n) (gname n))])
                                :else [f]))
-                           forms))
+                           forms)))
         forms (into forms (concat (for [[_ {:keys [decl]}] (sort-by key (:gvars ctx))] decl)
                                   (mapcat #(:globals (r %)) (filter plain names))))
+        ;; the Go structs the plain functions use, each with its TAG_load and TAG_store
+        forms (binding [*ctx* ctx]
+                (let [taken (set (for [x (vals (:snames ctx)) k [:name :load :store]] (str (k x))))]
+                  (into forms (mapcat #(agg-forms % taken) (sort-by :key (filter some? (vals @(:aggs ctx))))))))
         used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
         crung (into {} (for [f (:functions (census/census unit))] [(:name f) (:rung f)]))
         forms (into forms (filter #(used (second %)) helpers))]
@@ -1270,9 +1744,13 @@
   (let [unit (cs/raise [tu] "prog")
         defns (mapv defn-info (defns-of unit))
         names (mapv :name defns)
-        ctx {:recs (recs-of unit) :unsigned-char (boolean (:unsigned-char (:unit tu))) :fn-ids (zipmap names (range))
-             :statics {} :strings {} :compiled #{} :tls #{} :gname (into {} (for [n names] [n (go-name n)]))
-             :ftypes (into {} (for [d defns] [(:name d) (:t d)])) :plain (set names) :needs-t #{}}
+        [_ fn-frames] (build/fn-frames #(build/unit-fragment (:unit tu)))
+        recs (recs-of unit)
+        gname (into {} (for [n names] [n (go-name n)]))
+        ctx {:recs recs :unsigned-char (boolean (:unsigned-char (:unit tu))) :fn-ids (zipmap names (range))
+             :statics {} :strings {} :compiled #{} :tls #{} :gname gname
+             :ftypes (into {} (for [d defns] [(:name d) (:t d)])) :plain (set names) :needs-t #{}
+             :fn-frames fn-frames :centries (checker-entries (:unit tu)) :aggs (atom {}) :snames (agg-names recs (vals gname))}
         r (binding [*ctx* ctx]
             (into {} (for [d defns] [(:name d) (try (plain-fn (:op d))
                                                     (catch arbace.lang.ExceptionInfo e
