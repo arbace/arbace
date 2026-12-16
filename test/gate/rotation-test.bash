@@ -376,5 +376,43 @@ if [ "$(col "$t/w-full" toy.toy 20)" = "bin/tool --corpus toy" ]; then ok ":week
 sed -i 's/"p40.c"]/"p40.c" "gone.c"]/' "$r8/test/corpora.edn"
 if ! plan8 "$t/w-bad" full && grep -q 'toy/gone.c' "$t/w-bad.out"; then ok "a :weekly name not in the record fails the plan, named"; else no "an unknown :weekly name: $(head -3 "$t/w-bad.out")"; fi
 
+# GG5's third clean run (2026-12-16): a consumer's subset outside its producer's (Java's interp level over :subset-interp,
+# its read over :subset) fails the plan, named (the clean run's consumer took the read's cache alone and missed); the
+# producer's union of keys (:subset-key [...]) passes; :feeds names a consumer without :uses; a consumer's failure joins
+# the producer's subset on a night
+r9=$t/root9; rm -rf "$r9"; cp -a "$r" "$r9"; mkdir -p "$t/store9/_rotation"
+plan9() { local d=$1; shift; rm -rf "$d"; mkdir -p "$d"
+  (cd "$r9" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum) > "$d/files.sha256"; cp "$t/hosts.edn" "$t/ancestors.txt" "$d/"
+  (cd "$here" && GATE_STEPS=$r9/test/steps.edn arbace_tool -p "$here/test" -m gate.plan plan "$r9" "$d" "$t/store9" "$@") > "$d.out" 2>&1; }
+echo '{:corpora [{:id :toy :subset ["p1.c" "p2.c"] :sub-in ["p2.c" "p3.c"] :sub-pr ["p1.c" "p9.c"]} {:id :whole}]}' > "$r9/test/corpora.edn"
+cat > "$r9/test/steps.edn" <<'STEPS'
+{:groups {}
+ :steps
+ [{:name rd :phase :full :cmd "bin/tool --corpus {part}" :inputs ["bin/tool"] :hosts [] :outputs true
+   :parts [{:part toy} {:part whole}]
+   :rotate {:only "--only {list}" :universe "test/record.edn" :subset "test/corpora.edn" :failed-re "^FAIL ([^ ]+).*$" FEEDS}}
+  {:name in :phase :full :cmd "bin/tool --corpus {part}" :inputs ["bin/tool"] :hosts [] :uses ["rd.{part}/forms.sha256"]
+   :parts [{:part toy} {:part whole}]
+   :rotate {:only "--only {list}" :universe "test/record.edn" :subset "test/corpora.edn" :subset-key :sub-in :always ["toy/p5.c"] :failed-re "^FAIL ([^ ]+).*$"}}
+  {:name pr :phase :full :cmd "bin/tool --corpus {part}" :inputs ["bin/tool"] :hosts []
+   :parts [{:part toy} {:part whole}]
+   :rotate {:only "--only {list}" :universe "test/record.edn" :subset "test/corpora.edn" :subset-key :sub-pr :failed-re "^FAIL ([^ ]+).*$"}}]}
+STEPS
+cp "$r9/test/steps.edn" "$t/steps9.in"
+sed -i 's/ FEEDS//' "$r9/test/steps.edn"
+if ! plan9 "$t/f0" full --rotation subset && grep -q 'in.toy: its subset names 2 file(s) not in rd.toy.s, whose output it consumes: toy/p3.c toy/p5.c' "$t/f0.out" \
+   && ! grep -q '^ *pr\.toy' "$t/f0.out"; then ok "feeds: a consumer (by :uses) whose subset and :always reach past its producer's fails the plan, named"; else no "feeds, the gap: $(head -5 "$t/f0.out")"; fi
+sed 's/ FEEDS/ :subset-key [:subset :sub-in] :always ["toy\/p5.c"] :feeds [pr]/' "$t/steps9.in" > "$r9/test/steps.edn"
+if ! plan9 "$t/f1" full --rotation subset && grep -q 'pr.toy: its subset names 1 file(s) not in rd.toy.s' "$t/f1.out" && grep -q 'toy/p9.c' "$t/f1.out" \
+   && ! grep -q 'in.toy: its subset' "$t/f1.out"; then ok "feeds: :feeds names a consumer without :uses; the union of keys covers the :uses consumer"; else no "feeds, :feeds: $(head -5 "$t/f1.out")"; fi
+sed 's/ FEEDS/ :subset-key [:subset :sub-in :sub-pr] :always ["toy\/p5.c"] :feeds [pr]/' "$t/steps9.in" > "$r9/test/steps.edn"
+if plan9 "$t/f2" full --rotation subset && [ "$(cat "$t/f2/rotation/rd.toy.sub.list" 2>&1)" = "$(printf 'toy/p1.c\ntoy/p2.c\ntoy/p3.c\ntoy/p5.c\ntoy/p9.c')" ]; then
+  ok "feeds: the producer's union of keys and :always: the plan passes, its subset every consumer's"; else no "feeds, the union: $(head -5 "$t/f2.out"; cat "$t/f2/rotation/rd.toy.sub.list" 2>&1)"; fi
+printf '1\t1793000000\ttoy/p20.c\tfail\tc0ffee\tfalse\n' > "$t/store9/_rotation/pr.toy.failed"
+plan9 "$t/f3" nightly --night 0 || no "feeds, the night's plan: $(head -3 "$t/f3.out")"
+if grep -qx toy/p20.c "$t/f3/rotation/rd.toy.sub.list" 2>"$t/f3.err" && grep -qx toy/p20.c "$t/f3/rotation/pr.toy.sub.list"; then ok "feeds: a fed consumer's failure in the producer's subset too"; else no "feeds, a consumer's failure: $(cat "$t/f3/rotation/rd.toy.sub.list" 2>&1)"; fi
+sed 's/ FEEDS/ :feeds [nope]/' "$t/steps9.in" > "$r9/test/steps.edn"
+if ! plan9 "$t/f4" full --rotation subset && grep -q 'rd.toy: :rotate.s :feeds names nope, no parted step' "$t/f4.out"; then ok "feeds: a :feeds name of no step fails the plan"; else no "feeds, an unknown name: $(head -5 "$t/f4.out")"; fi
+
 echo "$((n - bad)) of $n passed"
 [ "$bad" = 0 ]

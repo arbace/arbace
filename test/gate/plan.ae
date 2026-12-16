@@ -520,7 +520,9 @@
                (when (and (:id-as r) (not (:id-re r))) [(str nm ": :rotate's :id-as without an :id-re")])
                (when-not (or (nil? (:subset-key r)) (keyword? (:subset-key r)) (and (vector? (:subset-key r)) (seq (:subset-key r)) (every? keyword? (:subset-key r))))
                  [(str nm ": :rotate's :subset-key is not a keyword or a vector of keywords")])
-               (when-not (or (nil? (:weekly-key r)) (keyword? (:weekly-key r))) [(str nm ": :rotate's :weekly-key is not a keyword")])))
+               (when-not (or (nil? (:weekly-key r)) (keyword? (:weekly-key r))) [(str nm ": :rotate's :weekly-key is not a keyword")])
+               (when-not (or (nil? (:feeds r)) (and (vector? (:feeds r)) (every? symbol? (:feeds r))))
+                 [(str nm ": :rotate's :feeds is not a vector of step names")])))
             (when-let [j (:judges s)]
               (concat
                (when-not (seq (:uses s)) [(str nm ": :judges on a step without :uses (its producers)")])
@@ -667,7 +669,10 @@
               (binding [*out* *err*]
                 (println (str "gate plan: " nm ": :always names files its universe " universe " does not hold: " (str/join " " lost)))))
           failed (filterv uset (failed-of store nm))
-          sub (vec (sort (distinct (remove weekly (concat (filter uset declared) always failed)))))
+          ;; GG5's third clean run: the files that failed since in a step this one :feeds (its part's), read too, so that the
+          ;; consumer's subset, which holds them, finds their output
+          fed-failed (filter uset (mapcat #(failed-of store (part-name % part)) (:feeds (:rotate step))))
+          sub (vec (sort (distinct (remove weekly (concat (filter uset declared) always failed fed-failed)))))
           subset-set (set sub)
           rest (remove #(or (subset-set %) (weekly %)) u)]
       (when (and declared (seq rest))
@@ -693,6 +698,52 @@
              :when (seq unknown)]
          (str (:name s) ": " subset "'s " (if subset-key (pr-str subset-key) ":subset") " of " (:part s) " names " (count unknown) " file(s) not in " universe ": "
               (str/join " " (take 10 unknown)) (when (> (count unknown) 10) " ...")))))
+
+(defn- declared-list
+  "a rotated part's subset as rotation-lists makes it from an empty store (the clean run's): its subset's ids of the
+  universe, its :always there, less its weekly ids; :whole when the part runs whole (no subset, or one that holds the
+  universe)"
+  [root ids s]
+  (let [{:keys [universe subset id-re id-as subset-key always weekly-key]} (:rotate s)
+        bare (and (some? id-re) (nil? id-as))
+        declared (when (and universe subset) (corpus-subset (str root "/" subset) (:part s) bare subset-key))]
+    (if-not declared
+      :whole
+      (let [u (ids universe (:part s) id-re id-as)
+            uset (set u)
+            weekly (set (when weekly-key (corpus-subset (str root "/" subset) (:part s) bare weekly-key)))
+            sub (set (remove weekly (concat (filter uset declared) (filter uset (map str always)))))]
+        (if (seq (remove #(or (sub %) (weekly %)) u)) sub :whole)))))
+
+(defn feed-problems
+  "GG5's third clean run (2026-12-16): a rotated part whose output another part consumes (the consumer's :uses names
+  PRODUCER.PART/..., or the producer's :rotate :feeds names the consumer's step) must hold every file the consumer's
+  subset runs: the clean run's consumers take the producer's output alone (Java's levels the read's forms cache,
+  JAVA_CHECK_FORMS_ONLY=1), so a file outside the producer's subset is a miss and a failure. The problems as strings:
+  each consumer whose subset is not within its producer's, or which runs whole beside a producer's subset"
+  [root steps]
+  (let [rec (memoize (fn [f part id-re id-as] (record-ids (str root "/" f) part id-re id-as)))
+        lists (memoize (fn [s] (declared-list root rec s)))
+        base (fn [s] (let [n (str (:name s))] (subs n 0 (- (count n) (count (str (:part s))) 1))))
+        bases (set (for [s steps :when (:part s)] (base s)))]
+    (vec (concat
+          (for [p steps :when (and (:rotate p) (:part p))
+                f (:feeds (:rotate p)) :when (not (bases (str f)))]
+            (str (:name p) ": :rotate's :feeds names " f ", no parted step"))
+          (for [p steps :when (and (:rotate p) (:part p))
+                :let [pre (str (:name p) "/")
+                      feeds (set (map str (:feeds (:rotate p))))]
+                c steps :when (and (not= c p) (= (:part c) (:part p))
+                                   (or (some #(str/starts-with? (str %) pre) (:uses c)) (feeds (base c))))
+                :let [pl (lists p)]
+                :when (not= :whole pl)
+                :let [cl (if (:rotate c) (lists c) :whole)
+                      miss (when (set? cl) (sort (remove pl cl)))]
+                :when (or (= :whole cl) (seq miss))]
+            (if (= :whole cl)
+              (str (:name c) ": runs whole, beside " (:name p) "'s subset, whose output it consumes")
+              (str (:name c) ": its subset names " (count miss) " file(s) not in " (:name p) "'s, whose output it consumes: "
+                   (str/join " " (take 10 miss)) (when (> (count miss) 10) " ..."))))))))
 
 (defn- with-only
   "the command with the rotation's list: {only} in it replaced by the :only fragment (else the fragment
@@ -1001,7 +1052,7 @@
         ;; GT8.4: the rotated parts (--nightly: the subset and the night's slice; the clean run: the subset)
         _ (when (and (= mode "nightly") (not (integer? rotation)))
             (println "gate plan: nightly needs --night N") (System/exit 2))
-        _ (when-let [ps (seq (when full? (rotation-problems root steps)))]
+        _ (when-let [ps (seq (when full? (concat (rotation-problems root steps) (feed-problems root steps))))]
             (println (str "gate plan: the rotation's subsets have " (count ps) " problem(s):"))
             (doseq [p ps] (println (str "   " p)))
             (System/exit 1))
