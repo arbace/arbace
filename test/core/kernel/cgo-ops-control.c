@@ -4,7 +4,8 @@
    while and do-while loops with statements in their conditions, break and continue in nested loops; switches with
    fallthrough, a default in the middle and a default first; struct values copied, passed and returned between plain
    functions; a union of one word; VLAs; block-scope and file-scope statics as Go variables; a call through a function
-   pointer; an address-taken local (the C frame); initializer lists; sizeof. */
+   pointer; an address-taken local (the C frame); initializer lists; sizeof; a void expression returned from a void function
+   (gcc's extension, CR4a's §11.7 Q9 (b): a call, a comma, a conditional, a cast to void), and a comma as a statement. */
 #include <stdio.h>
 
 static int trace;
@@ -219,6 +220,15 @@ static int frame(int k) {
   return x + arr[2];
 }
 
+static int vn;
+static void vsink(int x) { vn += x; printf("vsink %d\n", x); }
+static void vother(int x) { vn -= x; printf("vother %d\n", x); }
+static void v_call(int x) { return vsink(x); }
+static void v_comma(int x) { return x++, vsink(x); }
+static void v_comma3(int x) { return vsink(x), x *= 3, vother(x); }
+static void v_cond(int c, int x) { return c ? vsink(x) : vother(x); }
+static void v_cast(int x) { return (void)(vn += x); }
+
 int main(void) {
   logic(1, 2); logic(0, 3); logic(2, 0);
   printf("loops %d %d\n", loops(7), loops(30));
@@ -239,6 +249,9 @@ int main(void) {
   printf("indirect %d %d\n", indirect(3), indirect(4));
   printf("frame %d\n", frame(6));
   printf("nots %d %d\n", nots(0, 1, 0, 2), nots(-1, 0, 3, 0));
+  v_call(1); v_comma(1); v_comma3(2); v_cond(1, 5); v_cond(0, 7); v_cast(4);
+  int ca = 0; ca++, vsink(ca), ca += 10;
+  printf("void %d %d\n", vn, ca);
   printf("sizeof %d %d %d\n", (int)sizeof(struct shape), (int)sizeof a.tag, (int)sizeof(union word));
   return 0;
 }
