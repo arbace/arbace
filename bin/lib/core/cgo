@@ -66,8 +66,12 @@
 # "signal: terminated" of a compile or vet) or out of memory (cgo_outside), or its run's process died by a signal (GNU time's
 # "Command terminated by signal N": ciaot ends a C program's own raise() or abort() by os.Exit(128+N), an exit status, and
 # the budget's end is timeout's 124, so a real signal is always from outside) or by the Go runtime's out of memory; a shard
-# whose raiser was stopped so (its status 128+N, or out of memory) gets no rows at all (a raiser failing on its own, any
-# other status: each program a cgo-raise row). After such a stop the run ends with the shard (exit 3, not judged); a run
+# whose raiser was stopped so (its status 128+N, or out of memory) gets no rows at all. A raiser failing on its own (any other
+# status: a Go fatal error or panic, as a stack overflow in the raising, exits 2 with "fatal error:" or "panic:" on its stderr;
+# an exception it does not catch, 1) splits its shard: the shard's programs raised one at a time, each alone; a program whose
+# raiser fails alone gets an error row (class cgo-raise, cgo_crash_line its evidence: the fatal line and the runtime's line),
+# so --resume never raises it again, and the others their own verdicts; a raiser of one program stopped from outside stops
+# the run as above, the shard left for --resume. After such a stop the run ends with the shard (exit 3, not judged); a run
 # killed whole leaves done/ as it stood. rows.tsv (done/'s rows in the list's order) is written at each run's end, results.edn by a
 # run that ends and is judged.
 # Rows (rows.tsv, test/core/cgo.ae's): ID STAGE PLAIN TOTAL RUNGS CENSUS GOI GOFMT VET VETB OWN OWNB UNREACH BUILD STATUS
@@ -374,6 +378,32 @@ cgo_key() { printf '%s' "$1" | sha256sum | cut -c1-16; }
 # or not at all, whatever kills the process)
 cgo_put() { local k; k=$(cgo_key "$1"); printf '%s\n' "$2" > "$cw/done/$k.tsv.$BASHPID" && mv -f "$cw/done/$k.tsv.$BASHPID" "$cw/done/$k.tsv"; }
 
+# cgo_raise DIR THREADS: DIR/list.tsv's programs raised by one arbace.kernel.cgo process (THREADS threads) into DIR (DIR/pN,
+# DIR/cgo.tsv, written last), its output DIR/raise.log; its exit status returned
+cgo_raise() {
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$1" "$1/list.tsv" "$2") \
+    < /dev/null > "$1/raise.log" 2>&1
+}
+
+# cgo_crash_line LOG: a failed raiser's evidence: Go's "fatal error:" or "panic:" line with the log's first "runtime:" line
+# (a stack overflow's "runtime: goroutine stack exceeds ..."); else an uncaught exception's message and cause from the tool's
+# error report (the log's last line, a temporary .edn); else the log's last line that is not a compiler warning
+cgo_crash_line() {
+  local f r
+  f=$(grep -m1 -E '^(fatal error|panic): ' "$1")
+  r=$(grep -m1 -E '^runtime: ' "$1")
+  if [ -n "$f" ]; then printf '%s%s' "$f" "${r:+ ($r)}"
+  else
+    # an exception the raiser did not catch: the tool's error report (its last line a temporary .edn), its message and cause
+    f=$(grep -v '^Reflection warning\|recur arg\|^Auto-boxing' "$1" | tail -1)
+    if [[ $f =~ ^/.*/arbace-[0-9]+\.edn$ ]] && [ -r "$f" ]; then
+      r=$(grep -o ':arbace.error/cause "[^"\\]*' "$f" | head -1 | sed 's/^:arbace.error\/cause "//')
+      f=$(grep -o ':arbace.main/message "[^"\\]*' "$f" | head -1 | sed 's/^:arbace.main\/message "//')
+      printf '%s%s' "$f" "${r:+ $r}"
+    else printf '%s' "$f"; fi
+  fi | tr '\t' ' '
+}
+
 # cgo_corpus_row LINE: one raiser row (cgo.tsv's: ID N STATUS PLAIN TOTAL GOI RUNGS CENSUS DETAIL MS) of the shard $sw measured,
 # built and run: its row put into done/; or, when its measure, build or run was stopped from outside, no row: its id
 # appended to $sw/killed.txt, left for --resume
@@ -400,7 +430,7 @@ cgo_corpus_row() {
 }
 
 run_cgo() {
-  local corpora=$cgo_all only= sample=1 jobs=2 resume= record= subset= cw t0 arch runref shard k ids rrc stop= why l
+  local corpora=$cgo_all only= sample=1 jobs=2 resume= record= subset= cw t0 arch runref shard k ids rrc orc od i stop= why l
   while [ $# -gt 0 ]; do
     case $1 in
       --corpus) corpora=$2; shift 2 ;;
@@ -436,8 +466,7 @@ run_cgo() {
   while [ -s "$cw/todo.tsv" ] && [ -z "$stop" ]; do
     k=$((k + 1)); sw=$cw/shard; rm -rf "${sw:?}"; mkdir -p "$sw"
     head -n "$shard" "$cw/todo.tsv" > "$sw/list.tsv"; tail -n +"$((shard + 1))" "$cw/todo.tsv" > "$cw/todo.next"; mv "$cw/todo.next" "$cw/todo.tsv"
-    (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -p "$root/test" -m arbace.kernel.cgo sample "$root" "$sw" "$sw/list.tsv" "$jobs") \
-      > "$sw/raise.log" 2>&1; rrc=$?
+    cgo_raise "$sw" "$jobs"; rrc=$?
     # the raiser stopped from outside (a signal, out of memory): no verdict for its shard, the run stops, --resume runs it again;
     # a raiser that wrote cgo.tsv exited 0 (it writes the file last)
     if [ "$rrc" != 0 ] && cgo_outside "$rrc" < "$sw/raise.log"; then
@@ -445,12 +474,29 @@ run_cgo() {
       stop=1; break
     fi
     if [ "$rrc" != 0 ] || [ ! -s "$sw/cgo.tsv" ]; then
-      # the raiser failed on its own: each program of the shard a raiser error, the log's last line its why
-      why="the raiser's process (status $rrc): $(grep -v '^Reflection warning\|recur arg\|^Auto-boxing' "$sw/raise.log" | tail -1 | tr '\t' ' ' | cut -c1-200)"
-      while IFS=$'\t' read -r l _; do
-        cgo_put "$l" "$(printf '%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t0\t%s\t-\t-' "$l" "$why")"
+      # the raiser failed on its own (a Go fatal error or panic, status 2, or any other status not from outside): the shard
+      # split, its programs raised one at a time, each alone in its own process; a program whose raiser fails alone gets its
+      # verdict (an error row, class cgo-raise, the fatal line its evidence), the others go on as the shard would have
+      echo "   shard $k: the raiser failed on its own (status $rrc: $(cgo_crash_line "$sw/raise.log" | cut -c1-160)): its $(wc -l < "$sw/list.tsv") programs raised one at a time" >&2
+      : > "$sw/cgo.tsv"; i=0
+      while IFS= read -r l; do
+        i=$((i + 1)); od=$sw/one$i; rm -rf "${od:?}"; mkdir -p "$od"; printf '%s\n' "$l" > "$od/list.tsv"
+        cgo_raise "$od" 1; orc=$?
+        if [ "$orc" = 0 ] && [ -s "$od/cgo.tsv" ]; then
+          # its package where the shard's raiser would have put it (pN, N its line's index from 0)
+          [ -d "$od/p0" ] && mv "$od/p0" "$sw/p$((i - 1))"
+          awk -F'\t' -v OFS='\t' -v n="p$((i - 1))" '{ $2 = n; print }' "$od/cgo.tsv" >> "$sw/cgo.tsv"
+        elif [ "$orc" != 0 ] && cgo_outside "$orc" < "$od/raise.log"; then
+          echo "   killed from outside: the raiser of ${l%%$'\t'*} alone, shard $k (status $orc): the shard left for --resume" >&2
+          stop=1; break
+        else
+          why="the raiser crashed on this program alone (status $orc): $(cgo_crash_line "$od/raise.log" | cut -c1-300)"
+          echo "   ${l%%$'\t'*}: $why" >&2
+          cgo_put "${l%%$'\t'*}" "$(printf '%s\terror\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t0\t%s\t-\t-' "${l%%$'\t'*}" "$why")"
+        fi
+        rm -rf "${od:?}"
       done < "$sw/list.tsv"
-      continue
+      [ -n "$stop" ] && break
     fi
     export sw
     tr '\n' '\0' < "$sw/cgo.tsv" | xargs -0 -P "$jobs" -I{} bash -c 'cgo_corpus_row "$1"' _ {}
