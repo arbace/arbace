@@ -35,10 +35,10 @@
       pure accessors on the run's bytes by value (little-endian, masked, a signed field sign-extended; no reference), an
       assignment's or update's value the field read back; a constant initializer packed at translation, another through the
       setters; gcc's N-bit fields under CR4b's usage rule (cgo's nbit-uses!), a union's bit-field not yet;
-    - atomics (`__atomic_*`, `__sync_*`) as ci's builder lowers them (CR4b's LD3, one thread): plain loads and stores of the
-      object in unsafe blocks, the arguments bound left to right, a generic form's object moved as the unsigned integer of
-      its size, a pointer's fetch_add unscaled; core's Atomic*::from_ptr runs on rust-front's route given its keys (not yet
-      in rust-c2r-core's vocabulary);
+    - atomics (`__atomic_*`, `__sync_*`) as core::sync::atomic's types (atomic-value): `AtomicT::from_ptr(p)`, SeqCst
+      everywhere (ci's one thread: CR4b's LD3), the arguments bound left to right as ci's builder evaluates them, a generic
+      form's object as the unsigned atomic of its size, compare-exchange matched (its failure writing *expected), a
+      pointer's fetch_add fetch_byte_add, fence `fence(SeqCst)`; the forms with no method plain dereferences (atomic-plain);
     - function pointers Option<unsafe extern \"C\" fn(..) -> R> (q11's shape): a function named by address an unsafe extern
       \"C\" fn reached from main, a call through one `match f { Some(g) => unsafe { g(..) }, None => c2r_rt::null_call() }`;
     - structured control: if, while, for, do-while (`loop`, `while`, labelled `break` and `continue`, a labelled block for a
@@ -73,7 +73,7 @@
   STATUS ok (translated), not-yet, refused CLASS, or the read's or the raising's failure; S, V the functions main reaches
   printed safe and unsafe, of TOTAL; UNSAFE the unsafe blocks in the functions; RAW the raw-pointer types in the functions and
   statics; DET same|differs; RT same|differs|error; CENSUS census's P3/P2/P1/M of those functions, RUNGS §15.2's S/V/U/D/refused;
-  GAPS rust-front's gaps still open the text needs (§15.5: G4 a float to integer cast; G1, G2, G3 and G5 closed)."
+  GAPS rust-front's gaps still open the text needs (§15.5: none; G1 to G5 closed), `-` when none."
   (:require [arbace.kernel :as k]
             [arbace.string :as str]
             [arbace.kernel.cstruct :as cs]
@@ -418,8 +418,8 @@
                                                      (lit (wrap-n (long d) t) t)
                                                      (machine! :float-constant (str "a float constant out of range " d))))
                    :else (machine! :type (str "a constant from " s " to " t)))
-       ;; a float to an integer: Rust's `as` saturates, and rsi's lowering of it calls __builtin_ldexpl, which ci lacks (the judge)
-       ;; a float to an integer: c2r_rt's, cvttsd2si's rule (Rust's `as` saturates); a narrow target through i32
+       ;; a float to an integer: c2r_rt's, cvttsd2si's rule (NaN and out of range the minimum, as ci; Rust's `as` saturates); a
+       ;; narrow target through i32
        (and (float-t? s) (int-t? t))
        (let [via (case t (i8 u8 i16 u16 i32) 'i32 u32 'i64 t)
              x (if (= s 'f32) (list 'as (:e v) 'f64) (:e v))
@@ -772,15 +772,20 @@
     :else (:e (conv v (scalar-t pt)))))
 
 (defn- bound-args
-  "A call's argument forms, [forms binds bound]: ci evaluates a call's arguments right to left (CS31 (a)); with an effect among
-  several arguments each but a constant bound first, right to left; an argument that assigns (x++) reorders the reads after it."
+  "A call's argument forms, [forms binds bound]: ci evaluates a call's arguments right to left (CS31 (a)), Rust left to right.
+  With w0 the leftmost argument with an effect (a call, an assignment, x++), the arguments from w0 rightwards that are not
+  constants are bound first, right to left, when another such one follows w0 or another has an effect: what ci evaluates
+  before an effect (a read of an object the call or the assignment writes, `printf(\"%d %d\", f(&c), c)`) stays before it;
+  the arguments left of w0, which ci evaluates after every effect, stay in place."
   [args params]
   (let [forms (vec (map-indexed (fn [i v] (arg-for v (get params i))) args))
-        writes? (fn [v] (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq (:e v))))
+        writes? (fn [v] (or (:fx v) (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq (:e v)))))
         w0 (first (filter #(writes? (nth args %)) (range (count args))))
+        plain? (fn [v] (or (some? (:c v)) (:str v) (:fnval v)))
+        need? (and w0 (or (> (count (filter writes? args)) 1)
+                          (some #(not (plain? (nth args %))) (range (inc (long w0)) (count args)))))
         bind? (fn [i] (let [v (nth args i)]
-                        (or (and (:fx v) (> (count (filter :fx args)) 1))
-                            (and w0 (> (count args) 1) (>= i (long w0)) (nil? (:c v)) (not (:str v)) (not (:fnval v))))))
+                        (and need? (>= i (long w0)) (not (plain? v)))))
         binds (vec (for [i (reverse (range (count args))) :when (bind? i)] [i (fresh! "a")]))]
     [forms binds (reduce (fn [fs [i s]] (assoc fs i s)) forms binds)]))
 
@@ -853,12 +858,13 @@
         void? (= :void (:k (ct rt)))]
     {:e call :t (if void? 'unit (scalar-t rt)) :fx true :void void?}))
 
-(defn- atomic-value
+(defn- atomic-plain
   "An __atomic_* or __sync_* builtin as ci's builder lowers it (arbace.c.build's atomic-call, CR4b's LD3): ci runs one thread,
   so every memory order is sequential consistency and a read-modify-write is plain loads and stores of the object's type at
   its address, the arguments evaluated left to right once (bound in that order) and the orders for their effects. A generic
   form moves an object of 1, 2, 4 or 8 bytes as the unsigned integer of its size; a pointer's fetch_add is unscaled (as
-  uintptr_t); an object of libatomic's sizes is not yet. Each access a dereference in an unsafe block (§15.3)."
+  uintptr_t); an object of libatomic's sizes is not yet. Each access a dereference in an unsafe block (§15.3): the forms
+  core::sync::atomic has no method for (atomic-value's plain cases)."
   [nm args]
   (let [[op generic?] (build/atomic-name nm)
         p0 (first args)
@@ -940,6 +946,131 @@
         (wr! pa nv)
         (fin (if (= fam :fetch) old nv) r)))))
 
+(def ^:private atomic-types
+  '{i8 AtomicI8 u8 AtomicU8 i16 AtomicI16 u16 AtomicU16 i32 AtomicI32 u32 AtomicU32 i64 AtomicI64 u64 AtomicU64})
+
+(defn- atomic-value
+  "An __atomic_* or __sync_* builtin as core::sync::atomic's types (§15.3, K2-Q2's vocabulary: rust-c2r-core's atomics):
+  `AtomicT::from_ptr(p)` on the object's raw pointer (AtomicBool for a _Bool, AtomicPtr for a pointer), Ordering::SeqCst
+  everywhere (ci runs one thread: every C order is sequential consistency, and Rust refuses some orders C accepts), each access
+  one unsafe block; the arguments bound left to right as ci's builder evaluates them (arbace.c.build's atomic-call), then the
+  call. A generic form's object (a float) moved as the unsigned atomic of its size; compare-exchange `match`ed, its failure
+  writing the current value back to *expected as C's does; the __sync_ forms as compare_exchange and fetch_*; an op_fetch the
+  fetch's old value with the operation applied again; a pointer's fetch_add unscaled (fetch_byte_add); test-and-set a swap
+  of true (AtomicBool) or 1; fence `fence(SeqCst)`. The forms with no method stay plain dereferences (atomic-plain): a _Bool
+  object's fetch_add, fetch_sub and fetch_nand (ci computes them in int, then tests for nonzero), a generic form on a struct
+  or union (an atomic of its size may be over-aligned for it)."
+  [nm op args]
+  (let [[aop generic?] (build/atomic-name nm)
+        a (attrs op)
+        obj-c (some-> (get-in a [:c.sub [1] :t]) ct :to ct)
+        bool? (= :bool (:k obj-c))
+        p0 (first args)
+        r0 (when-not (= :fence aop) (if (ptr-t? (:t p0)) (:ptr (:t p0)) (machine! :atomic (str nm " of a non-pointer"))))
+        plain? (or (and bool? (vector? aop) (#{"add" "sub" "nand"} (second aop)))
+                   (and generic? r0 (struct-t? r0)))]
+    (if plain?
+      (atomic-plain nm args)
+      (let [r (cond (= :fence aop) nil
+                    (and generic? (not (or (int-t? r0) (ptr-t? r0))))
+                    (or (get {1 'u8 2 'u16 4 'u32 8 'u64} (long (rsize r0))) (machine! :atomic (str nm " on an object of libatomic's size")))
+                    :else r0)
+            _ (when (and r (not (or (int-t? r) (ptr-t? r)))) (machine! :atomic (str nm " on an object of type " (pr-str r))))
+            A (cond (nil? r) nil
+                    bool? 'core.sync.atomic.AtomicBool
+                    (ptr-t? r) 'core.sync.atomic.AtomicPtr
+                    :else (symbol (str "core.sync.atomic." (get atomic-types r))))
+            SC 'core.sync.atomic.Ordering/SeqCst
+            stmts (atom [])
+            add! (fn [x] (swap! stmts conj x))
+            any-fx (some :fx args)
+            bind! (fn [v] (if (or (some? (:c v)) (and (not any-fx) (symbol? (:e v)))) v
+                              (let [t (fresh! "a")] (add! (list 'let t (:e v))) (assoc v :e t :fx nil :c nil))))
+            ptr-of (fn [v] (let [v (bind! v)] (if (= (:ptr (:t v)) r) (:e v) (list 'as (:e v) (ty-form {:ptr r})))))
+            ;; the atomic's raw pointer: *mut bool for a _Bool object
+            aptr (fn [pe] (if bool? (list 'as pe (list '*mut 'bool)) pe))
+            at (fn [pe & xs] (let [[m & as] xs]
+                               (in-unsafe (apply list m (list (symbol (str A) "from_ptr") (aptr pe)) (concat as [SC])))))
+            ;; a value as the atomic takes it: a _Bool's tested for nonzero (the builder's val)
+            val (fn [v] (if bool? (bind! {:e (cnd v) :t 'bool :fx (:fx v)}) (bind! (conv v r))))
+            ;; an atomic's bool result as C's _Bool (u8)
+            out (fn [e] (if bool? (list 'as e 'u8) e))
+            orders! (fn [vs] (doseq [v vs] (when (:fx v) (add! (list :semi (:e v))))))
+            rd (fn [pe] (let [t (fresh! "o")] (add! (list 'let t (in-unsafe (list '* pe)))) t))
+            wr! (fn [pe e] (add! (in-unsafe (list '= (list '* pe) e))))
+            keep (fn [e] (let [t (fresh! "o")] (add! (list 'let t e)) t))
+            fin (fn [e t] {:e (apply list 'do (concat @stmts [e])) :t t :fx true})
+            void (fn [] (let [ss @stmts] {:stmts ss :e (apply list 'do ss) :t 'unit :fx true :void true}))
+            ;; the match's binding, the current value: c then a number (no C name it could hide)
+            cv (fresh! "c")
+            cas (fn [pe expected desired ok err]
+                  (list 'match (at pe '.compare_exchange expected desired SC)
+                        (list '=> (list 'Ok (if (some #{cv} (tree-seq coll? seq ok)) cv '_)) ok)
+                        (list '=> (list 'Err (if (some #{cv} (tree-seq coll? seq err)) cv '_)) err)))]
+        (case aop
+          :fence (do (orders! args) (add! (list 'core.sync.atomic/fence SC)) (void))
+          :load (if generic?
+                  (let [pa (ptr-of p0) ra (ptr-of (second args))]
+                    (orders! (drop 2 args)) (wr! ra (at pa '.load)) (void))
+                  (let [pa (ptr-of p0)] (orders! (rest args)) (fin (out (at pa '.load)) r)))
+          :store (if generic?
+                   (let [pa (ptr-of p0) va (ptr-of (second args))]
+                     (orders! (drop 2 args)) (add! (at pa '.store (rd va))) (void))
+                   (let [pa (ptr-of p0) v (val (second args))]
+                     (orders! (drop 2 args)) (add! (at pa '.store (:e v))) (void)))
+          :xchg (if generic?
+                  (let [pa (ptr-of p0) va (ptr-of (second args)) ra (ptr-of (nth args 2))]
+                    (orders! (drop 3 args))
+                    (let [old (keep (at pa '.swap (rd va)))] (wr! ra old) (void)))
+                  (let [pa (ptr-of p0) v (val (second args))]
+                    (orders! (drop 2 args)) (fin (out (at pa '.swap (:e v))) r)))
+          ;; C's compare-exchange: the expected value read, the exchange; on failure the current value written to *expected
+          :cas (let [pa (ptr-of p0) ea (ptr-of (second args))
+                     d (if generic? (rd (ptr-of (nth args 2))) (:e (val (nth args 2))))
+                     ex (rd ea)
+                     ex (if bool? (list '!= ex 0) ex)]
+                 (orders! (drop 3 args))
+                 (fin (cas pa ex d (list :lit 1 'u8)
+                           (list 'do (list :semi (in-unsafe (list '= (list '* ea) (out cv)))) (list :lit 0 'u8)))
+                      'u8))
+          (:sync-bool :sync-val)
+          (let [pa (ptr-of p0) e (:e (val (second args))) d (:e (val (nth args 2)))]
+            (if (= aop :sync-bool)
+              (fin (cas pa e d (list :lit 1 'u8) (list :lit 0 'u8)) 'u8)
+              (fin (cas pa e d (out cv) (out cv)) r)))
+          :tas (let [pa (ptr-of p0)]
+                 (orders! (rest args))
+                 (fin (if bool? (out (at pa '.swap true)) (list 'as (list '!= (at pa '.swap (lit-form 1 r)) (lit-form 0 r)) 'u8)) 'u8))
+          (:clear :release) (let [pa (ptr-of p0)]
+                              (orders! (rest args))
+                              (add! (at pa '.store (cond bool? false (ptr-t? r) (null-form r) :else (lit-form 0 r))))
+                              (void))
+          (let [[fam o] aop
+                pa (ptr-of p0)]
+            (if (ptr-t? r)
+              ;; a pointer's fetch_add unscaled, as uintptr_t's (fetch_byte_add)
+              (let [_ (when-not (#{"add" "sub"} o) (machine! :atomic (str nm " of a pointer")))
+                    n (bind! {:e (list 'as (:e (conv (second args) 'u64)) 'usize) :t 'usize :fx (:fx (second args))})
+                    _ (orders! (drop 2 args))
+                    old (keep (at pa (if (= o "add") '.fetch_byte_add '.fetch_byte_sub) (:e n)))]
+                (fin (if (= fam :fetch) old
+                         (list 'as (list (if (= o "add") '.wrapping_add '.wrapping_sub) (list 'as old 'usize) (:e n)) (ty-form r)))
+                     r))
+              (let [v (val (second args))
+                    _ (orders! (drop 2 args))
+                    old (keep (at pa (symbol (str ".fetch_" o)) (:e v)))]
+                (if (= fam :fetch)
+                  (fin (out old) r)
+                  ;; op_fetch: the operation applied again to the old value
+                  (fin (if bool?
+                         (out (case o "and" (list '& old (:e v)) "or" (list (symbol "|") old (:e v)) "xor" (list 'bit-xor old (:e v))))
+                         (let [ov {:e old :t r} vv {:e (:e v) :t r}]
+                           (:e (case o
+                                 "add" (binary '+ ov vv r) "sub" (binary '- ov vv r) "and" (binary 'bit-and ov vv r)
+                                 "or" (binary 'bit-or ov vv r) "xor" (binary 'bit-xor ov vv r)
+                                 "nand" (binary 'bit-xor (binary 'bit-and ov vv r) (lit (wrap-n -1 r) r) r)))))
+                       r))))))))))
+
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -965,7 +1096,7 @@
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
-      (if (build/atomic-name b) (atomic-value b args) (machine! :builtin (str b))))))
+      (if (build/atomic-name b) (atomic-value b op args) (machine! :builtin (str b))))))
 
 (defn- lit-number
   "A literal form's number: a number, a character, a boolean, or C forms' (lit TYPE VALUE)."
@@ -1978,11 +2109,12 @@
   (let [f (frequencies (map m names))] (str/join "/" (map #(get f % 0) [:S :V :U :D :refused]))))
 
 (defn gaps
-  "rust-front's gaps (SPEC §15.5) a printed text still needs: G4 a float converted to an integer (c2r_rt's f2i_* cast). G1, G2,
-  G3 and G5 are closed (core's vocabulary, rust-c2r-core; record-less statics; an array reference cast to a pointer; constants
-  at codegen): a core method outside the vocabulary's keys is named by the judge from the front's own line."
-  [^String text]
-  (vec (concat (when (re-find #"c2r_rt::f2i_" text) ["G4"]))))
+  "rust-front's gaps (SPEC §15.5) a printed text still needs, by its text: none now. G1 to G5 are closed (core's vocabulary,
+  rust-c2r-core, its atomics too; record-less statics; an array reference cast to a pointer; G4's saturating cast and
+  transmute; constants at codegen); G6 (C-variadic definitions) is refused before printing (variadic-definition) and G7 is
+  the judge's std-linked mode. A core method outside the vocabulary's keys is named by the judge from the front's own line."
+  [^String _text]
+  [])
 
 (defn- clean [s] (str/replace (str s) #"[\t\n\r]" " "))
 
