@@ -5,7 +5,7 @@
   arbace.kernel.cfacts), nothing of cgo's copied.
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
-  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a wide type the printer meets c2r-wide, a VLA c2r-vla); a case in a nested
+  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a wide type the printer meets c2r-wide, a VLA c2r-vla; a GNU vector not yet, vector); a case in a nested
   block, a jump out of a statement expression or a computed goto D; a variadic definition V, not yet (G6). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
   function's \"not yet\" with its cause:
@@ -26,9 +26,19 @@
       (`1i32.wrapping_shl(n)`: an unsuffixed literal's method is rustc's E0689);
       an address &raw mut of the place, an array decayed into anything but an index &raw mut of its first element;
     - #[repr(C)] #[derive(Clone, Copy)] structs and unions, their layout computed as repr(C)'s and held to the checker's
-      type.layout (each member's offset, the size: another is not yet; a bit-field not yet), each followed by `const _: () =
-      assert!(size_of::<S>() == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with the checker's numbers (G5
-      closed); copied and passed as Copy values, initialized by member in order, the rest zero;
+      type.layout (each member's offset, the size: another is not yet), each followed by `const _: () = assert!(size_of::<S>()
+      == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with the checker's numbers; copied and passed as Copy
+      values, initialized by member in order, the rest zero;
+    - bit-fields (§15.3, KDS §4.1): each run of them (their bytes, merged where they overlap or touch) a `_bfN: [u8; N]` at
+      the checker's byte offset, `_padN: [u8; N]` for the gaps and to the size, #[repr(C, align(A))] where the declared
+      types align the struct beyond its fields; a field read `S_get_f(x._bfN)` and written `x._bfN = S_set_f(x._bfN, v)`,
+      pure accessors on the run's bytes by value (little-endian, masked, a signed field sign-extended; no reference), an
+      assignment's or update's value the field read back; a constant initializer packed at translation, another through the
+      setters; gcc's N-bit fields under CR4b's usage rule (cgo's nbit-uses!), a union's bit-field not yet;
+    - atomics (`__atomic_*`, `__sync_*`) as ci's builder lowers them (CR4b's LD3, one thread): plain loads and stores of the
+      object in unsafe blocks, the arguments bound left to right, a generic form's object moved as the unsigned integer of
+      its size, a pointer's fetch_add unscaled; core's Atomic*::from_ptr runs on rust-front's route given its keys (not yet
+      in rust-c2r-core's vocabulary);
     - function pointers Option<unsafe extern \"C\" fn(..) -> R> (q11's shape): a function named by address an unsafe extern
       \"C\" fn reached from main, a call through one `match f { Some(g) => unsafe { g(..) }, None => c2r_rt::null_call() }`;
     - structured control: if, while, for, do-while (`loop`, `while`, labelled `break` and `continue`, a labelled block for a
@@ -68,6 +78,7 @@
             [arbace.string :as str]
             [arbace.kernel.cstruct :as cs]
             [arbace.kernel.cgo.census :as census]
+            [arbace.kernel.cgo :as cgo]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
             [arbace.repr.rust.print :as rpr]
@@ -169,6 +180,8 @@
       (:struct :union) (let [[k rec] (rec-of t)]
                          (when-not (and rec (:complete rec)) (machine! :aggregate (str "an incomplete " (name (:k t)))))
                          (cond-> {:struct k :name (struct-name! k rec)} (= :union (:k t)) (assoc :union true)))
+      ;; GNU vectors (§14.10: machine in CR4b too)
+      :vector (machine! :vector "a GNU vector type")
       (machine! :type (str "type " (:k t))))))
 
 (defn- scalar-t [t] (let [r (rtype t)] (if (vector? r) (machine! :aggregate "an array value") r)))
@@ -193,7 +206,8 @@
 (defn- ralign "A Rust type's alignment (x86-64's, as the checker's)." [r]
   (cond (vector? r) (ralign (second r))
         (or (ptr-t? r) (fnp-t? r)) 8
-        (struct-t? r) (reduce max 1 (map #(ralign (:r %)) (struct-members (:struct r))))
+        (struct-t? r) (let [ms (struct-members (:struct r))]
+                        (or (get @(:saligns *p*) (:struct r)) (reduce max 1 (map #(ralign (:r %)) ms))))
         (float-t? r) (if (= r 'f32) 4 8)
         :else (quot (long (first (get int-info r [8]))) 8)))
 
@@ -204,38 +218,138 @@
         (float-t? r) (if (= r 'f32) 4 8)
         :else (quot (long (first (get int-info r [8]))) 8)))
 
+(defn- bit-runs
+  "A struct's fields when it holds bit-fields (§15.3's bit-fields, KDS §4.1): each run of bit-fields (their bytes, merged where
+  they overlap or touch, no ordinary member between) one `_bfN: [u8; N]` at the checker's byte offset, an ordinary member at its
+  offset, the gaps `_padN: [u8; N]`, a trailing pad to the checker's size; each named bit-field's run, bit position in it (the
+  little-endian order of x86-64 and ci), width, Rust type and signedness, for its accessors. A union's bit-field, a width
+  over its type's or a 128-bit one is not yet."
+  [rec]
+  (when (= :union (:kind rec)) (machine! :bit-field "a union's bit-field"))
+  (let [items (vec (for [m (:members rec)
+                         :when (not (and (:bits m) (zero? (long (:bits m)))))
+                         :when (or (:name m) (:bits m))]
+                     (if (:bits m)
+                       (let [off (long (or (:off m) 0)) bo (long (or (:bitoff m) 0)) n (long (:bits m))
+                             lo (+ off (quot bo 8)) hi (+ off (quot (+ bo n 7) 8))]
+                         {:bit true :m m :lo lo :hi hi})
+                       (let [r (rtype (:t m)) off (long (or (:off m) 0))]
+                         {:m m :r r :lo off :hi (+ off (long (rsize r)))}))))
+        items (sort-by (juxt :lo (comp not :bit)) items)
+        ;; the runs: consecutive bit-fields whose byte ranges overlap or touch
+        groups (reduce (fn [gs it]
+                         (let [g (peek gs)]
+                           (if (and (:bit it) g (:bit (first g)) (<= (long (:lo it)) (long (reduce max (map :hi g)))))
+                             (conj (pop gs) (conj g it))
+                             (conj gs [it]))))
+                       [] items)
+        pads (atom 0) runs (atom 0)
+        pad! (fn [n] (let [i @pads] (swap! pads inc) {:f (symbol (str "_pad" i)) :r [:array 'u8 n] :pad true}))
+        [fields cur bits]
+        (reduce (fn [[fs cur bits] g]
+                  (let [lo (long (reduce min (map :lo g))) hi (long (reduce max (map :hi g)))
+                        _ (when (< lo (long cur)) (machine! :layout (str "a member at " lo " inside another, to " cur)))
+                        fs (if (> lo (long cur)) (conj fs (pad! (- lo (long cur)))) fs)]
+                    (if (:bit (first g))
+                      (let [f (symbol (str "_bf" @runs)) n (- hi lo)]
+                        (swap! runs inc)
+                        [(conj fs {:f f :r [:array 'u8 n] :run true})
+                         hi
+                         (into bits (for [{:keys [m]} g :when (:name m)
+                                          :let [r (rtype (:t m)) w (long (first (int-info r)))
+                                                pos (+ (* 8 (- (long (or (:off m) 0)) lo)) (long (or (:bitoff m) 0)))]]
+                                      (do (when-not (int-t? r) (machine! :bit-field "a bit-field of no integer type"))
+                                          (when (or (> (long (:bits m)) w) (> w 64)) (machine! :bit-field (str "a bit-field of " (:bits m) " bits in " r)))
+                                          [(:name m) {:run f :n n :pos pos :bits (long (:bits m)) :r r :signed (signed? r)}])))])
+                      (let [{:keys [m r]} (first g)] [(conj fs {:f (rust-name (:name m)) :r r :m m}) hi bits]))))
+                [[] 0 {}] groups)
+        fields (if (< (long cur) (long (:size rec))) (conj fields (pad! (- (long (:size rec)) (long cur)))) fields)]
+    {:fields fields :bits bits}))
+
 (defn- struct-members
-  "A struct's members [{:f FIELD :r TYPE :m MEMBER}], its repr(C) layout checked against the checker's (§15.3's judge on the
-  unit's type.layout): a bit-field, an unnamed member or another layout is not yet."
+  "A struct's members [{:f FIELD :r TYPE :m MEMBER}] (a struct with bit-fields: its runs and pads too, bit-runs), its repr(C)
+  layout checked against the checker's (§15.3's judge on the unit's type.layout): an unnamed member or another layout is not
+  yet. A struct whose alignment exceeds its fields' (a bit-field's declared type) is #[repr(C, align(A))] (:saligns)."
   [k]
   (or (get @(:smembers *p*) k)
       (let [rec (get (:recs *p*) k)
-            ms (vec (for [m (:members rec)]
-                      (do (when (:bits m) (machine! :bit-field "a bit-field"))
-                          (when-not (:name m) (machine! :aggregate "an unnamed member"))
-                          {:f (rust-name (:name m)) :r (rtype (:t m)) :m m})))
+            bf? (some :bits (:members rec))
+            {bfields :fields bits :bits} (when bf? (bit-runs rec))
+            ms (if bf?
+                 bfields
+                 (vec (for [m (:members rec)]
+                        (do (when-not (:name m) (machine! :aggregate "an unnamed member"))
+                            {:f (rust-name (:name m)) :r (rtype (:t m)) :m m}))))
             _ (swap! (:smembers *p*) assoc k ms)
+            _ (when bf? (swap! (:sbits *p*) assoc k bits))
             union? (= :union (:kind rec))
-            [size off] (reduce (fn [[_ o] {:keys [r m]}]
-                                 (let [a (long (ralign r)) at (if union? 0 (* a (quot (+ (long o) (dec a)) a)))]
-                                   (when-not (= at (or (:off m) 0)) (machine! :layout (str "member " (:name m) " at " at ", the checker's " (:off m))))
-                                   [nil (if union? (max (long o) (long (rsize r))) (+ at (long (rsize r))))]))
-                               [nil 0] ms)
-            al (reduce max 1 (map #(ralign (:r %)) ms))
+            nat (reduce max 1 (map #(ralign (:r %)) ms))
+            al (long (or (:align rec) nat))
+            _ (when (< al (long nat)) (machine! :layout (str "alignment " al " under its members' " nat)))
+            _ (when (> al (long nat)) (swap! (:saligns *p*) assoc k al))
+            [ms off] (reduce (fn [[acc o] {:keys [r m] :as fld}]
+                               (let [a (long (ralign r)) at (if union? 0 (* a (quot (+ (long o) (dec a)) a)))]
+                                 (when (and m (not= at (or (:off m) 0))) (machine! :layout (str "member " (:name m) " at " at ", the checker's " (:off m))))
+                                 [(conj acc (assoc fld :at at)) (if union? (max (long o) (long (rsize r))) (+ at (long (rsize r))))]))
+                             [[] 0] ms)
+            _ (swap! (:smembers *p*) assoc k ms)
             sz (* al (quot (+ (long off) (dec al)) al))]
         (when-not (= sz (:size rec)) (machine! :layout (str "size " sz ", the checker's " (:size rec))))
         ms)))
 
+(defn- bit-of
+  "Bit-field member NM of struct key k: {:run FIELD :n N :pos P :bits B :r T :signed S}, or nil."
+  [k nm]
+  (struct-members k)
+  (get-in @(:sbits *p*) [k nm]))
+
+(defn- acc-name "A bit-field accessor's name: S_get_f, S_set_f (a raw identifier's r# dropped)." [sname f w]
+  (symbol (str (str/replace (str sname) "r#" "") "_" w "_" f)))
+
+(defn- bit-accessors
+  "A bit-field's pure accessors (§15.3, KDS §4.1): `S_get_f(b: [u8; N]) -> T`, its bits gathered from the run's bytes
+  (little-endian), shifted, masked and, signed, sign-extended; `S_set_f(b: [u8; N], v: T) -> [u8; N]`, the run with the low
+  bits of v put in place and every other bit kept. No reference: the run is passed and returned by value."
+  [sname f {:keys [n pos bits r signed]}]
+  (let [k0 (quot (long pos) 8) k1 (quot (+ (long pos) (long bits) -1) 8) sh (mod (long pos) 8)
+        wide (> (+ sh (long bits)) 64)
+        W (if wide 'u128 'u64) IW (if wide 'i128 'i64) wb (if wide 128 64)
+        bor (symbol "|")
+        mask (.subtract (.shiftLeft BigInteger/ONE (int bits)) BigInteger/ONE)
+        keep (.andNot (.subtract (.shiftLeft BigInteger/ONE (int (* 8 (- (inc k1) k0)))) BigInteger/ONE) (.shiftLeft mask (int sh)))
+        lit* (fn [^BigInteger v] (list :lit (if (< (.bitLength v) 64) (.longValue v) (bigint v)) W))
+        gather (fn [b] (reduce (fn [acc j] (let [x (list 'as (list :index b j) W)
+                                                 x (if (= j k0) x (list '<< x (* 8 (- j k0))))]
+                                             (if acc (list bor acc x) x)))
+                               nil (range k0 (inc k1))))
+        v (list '& (if (zero? sh) 'w (list '>> 'w sh)) (lit* mask))
+        get-e (if signed
+                (list 'as (list '>> (list 'as (list '<< v (- wb (long bits))) IW) (- wb (long bits))) r)
+                (list 'as v r))
+        nm (fn [w] (acc-name sname f w))]
+    [(list 'rs/fn (nm "get") ['b [(symbol "u8") n]] '-> r
+           (list 'let (list :has 'w W) (gather 'b))
+           get-e)
+     (apply list 'rs/fn (nm "set") ['b [(symbol "u8") n] 'v r] '-> [(symbol "u8") n]
+            (concat
+             [(list 'let (list :has (list 'mut 'c) [(symbol "u8") n]) 'b)
+              (list 'let (list :has 'w W) (list bor (list '& (gather 'c) (lit* keep))
+                                                (let [x (list '& (list 'as 'v W) (lit* mask))] (if (zero? sh) x (list '<< x sh)))))]
+             (for [j (range k0 (inc k1))]
+               (list '= (list :index 'c j) (list 'as (if (= j k0) 'w (list '>> 'w (* 8 (- j k0)))) (symbol "u8"))))
+             ['c]))]))
+
 (defn- layout-assert
   "A struct's or union's layout asserted with the checker's numbers (§15.3, KDS §4.1): `const _: () = assert!(size_of::<S>() ==
-  N && align_of::<S>() == A && offset_of!(S, f) == O ...)`, rustc's check in the oracle tier, rust-front's at codegen (G5)."
+  N && align_of::<S>() == A && offset_of!(S, f) == O ...)`, a run's and a pad's offset as laid (the members' are the checker's,
+  held by struct-members): rustc's check in the oracle tier (rust-front evaluates no module-level `const _`, round 3's probe)."
   [k]
   (let [rec (get (:recs *p*) k) s (get @(:snames *p*) k) ms (struct-members k)
         al (or (:align rec) (reduce max 1 (map #(ralign (:r %)) ms)))]
     (list 'rs/const '_ '()
           (list 'assert! (apply list '&& (list '== (list (list :turbofish 'core.mem/size_of s)) (:size rec))
                                 (list '== (list (list :turbofish 'core.mem/align_of s)) al)
-                                (for [{:keys [f m]} ms] (list '== (list 'core.mem/offset_of! s f) (or (:off m) 0))))))))
+                                (for [{:keys [f at]} ms] (list '== (list 'core.mem/offset_of! s f) at)))))))
 
 (defn- wrap-n
   "Integer n converted to Rust integer type t (two's complement, modulo its width)."
@@ -489,10 +603,14 @@
   [op r]
   (let [a (attrs op)
         nm (or (get-in a [:c.res :name]) (get-in a [:c.res :member :name]) (machine! :shape (str "a member of no name " (pr-str (:c.res a)))))
-        _ (when (get-in a [:c.res :bits]) (machine! :bit-field "a bit-field"))]
-    (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
-    (let [m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
-      {:f (:f m) :t (or (:c.type a) (:t (:m m))) :union (:union r)})))
+        _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
+        b (bit-of (:struct r) nm)]
+    (if b
+      ;; a bit-field: its run's field, read and written through the accessors
+      {:f (:run b) :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union (:union r)
+       :bit (assoc b :get (acc-name (:name r) nm "get") :set (acc-name (:name r) nm "set"))}
+      (let [m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
+        {:f (:f m) :t (or (:c.type a) (:t (:m m))) :union (:union r)}))))
 
 (defn- place-r "A place's Rust type: its C type's, or the pointee's where the unit gives the place no C type." [p]
   (or (:r p) (if (:t p) (rtype (:t p)) (machine! :shape "a place of no type"))))
@@ -547,15 +665,15 @@
                          (ptr-t? (:t v)) {:p (list '* (:e v)) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
-                         {:keys [f t union]} (member-of op (if (:p v) (place-r v) (:t v)))]
+                         {:keys [f t union bit]} (member-of op (if (:p v) (place-r v) (:t v)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (dissoc (assoc v :p (list '. (:p v) f) :t t :r nil) :sbase) union (assoc :unsafe true))
-                       {:p (list '. (:e v) f) :t t :fx (:fx v) :rvalue true :unsafe union}))
+                       (cond-> (dissoc (assoc v :p (list '. (:p v) f) :t t :r (:r bit)) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
+                       (cond-> {:p (list '. (:e v) f) :t t :r (:r bit) :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))))
     "place.arrow" (let [[v] args]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
-                    (let [{:keys [f t]} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
-                      {:p (list '. (list '* (:e v)) f) :t t :fx (:fx v) :unsafe true}))
+                    (let [{:keys [f t bit]} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
+                      (cond-> {:p (list '. (list '* (:e v)) f) :t t :r (:r bit) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
     (machine! :shape (str "no place " (oname op)))))
 
 (defn- read-place [p]
@@ -564,6 +682,8 @@
     (when (vector? t) (machine! :aggregate "an array value"))
     ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
     {:e (cond (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
+              ;; a bit-field: its getter on its run's bytes (a copy)
+              (:bit p) (let [f (list (:get (:bit p)) (:p p))] (if (:unsafe p) (in-unsafe f) f))
               (:unsafe p) (in-unsafe (:p p))
               :else (:p p))
      :t t :fx (:fx p)}))
@@ -576,8 +696,15 @@
   (when (and (:static p) (not (:smut p))) (machine! :static-mut (str "the static " (:static p) " written, not found by the scan")))
   (when-let [l (:local p)] (swap! *f* update :mut conj l)))
 
-(defn- set-form "Place p set to form e: an unsafe block of its own through a raw pointer or a static mut." [p e]
-  (let [f (if (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e) (list '= (:p p) e))] (if (:unsafe p) (in-unsafe f) f)))
+(defn- set-form
+  "Place p set to form e: an unsafe block of its own through a raw pointer or a static mut; a bit-field its run set to the
+  setter's bytes (the place twice: one with effects is not yet)."
+  [p e]
+  (when (and (:bit p) (:fx p)) (machine! :bit-field "a bit-field's place with effects"))
+  (let [f (cond (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
+                (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
+                :else (list '= (:p p) e))]
+    (if (:unsafe p) (in-unsafe f) f)))
 
 (defn- store
   "The statements setting place p to value v (converted to its type), and the value (when used)."
@@ -591,7 +718,8 @@
       (if (and (symbol? (:p p)) (not (:unsafe p)))
         {:e (list 'do (list '= (:p p) (:e v)) (:p p)) :t rt :fx true}
         (let [tmp (fresh! "t")]
-          {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) tmp) :t rt :fx true}))
+          ;; a bit-field's value is the field's after the store: its low bits, read back
+          {:e (list 'do (list 'let tmp (:e v)) (set-form p tmp) (if (:bit p) (:e (read-place p)) tmp)) :t rt :fx true}))
       {:stmt (set-form p (:e v))})))
 
 (defn- update-place
@@ -618,7 +746,7 @@
         (let [tmp (fresh! "t")]
           {:e (list 'do (list 'let tmp (:e cur)) (set-form p (:e new)) tmp) :t rt :fx true})
         (let [tmp (fresh! "t")]
-          {:e (list 'do (list 'let tmp (:e new)) (set-form p tmp) tmp) :t rt :fx true})))))
+          {:e (list 'do (list 'let tmp (:e new)) (set-form p tmp) (if (:bit p) (:e (read-place p)) tmp)) :t rt :fx true})))))
 
 (defn- string-bytes [op]
   (let [f (cs/undatum (:c.form (attrs op)))
@@ -725,6 +853,93 @@
         void? (= :void (:k (ct rt)))]
     {:e call :t (if void? 'unit (scalar-t rt)) :fx true :void void?}))
 
+(defn- atomic-value
+  "An __atomic_* or __sync_* builtin as ci's builder lowers it (arbace.c.build's atomic-call, CR4b's LD3): ci runs one thread,
+  so every memory order is sequential consistency and a read-modify-write is plain loads and stores of the object's type at
+  its address, the arguments evaluated left to right once (bound in that order) and the orders for their effects. A generic
+  form moves an object of 1, 2, 4 or 8 bytes as the unsigned integer of its size; a pointer's fetch_add is unscaled (as
+  uintptr_t); an object of libatomic's sizes is not yet. Each access a dereference in an unsafe block (§15.3)."
+  [nm args]
+  (let [[op generic?] (build/atomic-name nm)
+        p0 (first args)
+        r0 (when-not (= :fence op)
+             (if (ptr-t? (:t p0)) (:ptr (:t p0)) (machine! :atomic (str nm " of a non-pointer"))))
+        r (cond (= :fence op) nil
+                (and generic? (not (or (int-t? r0) (ptr-t? r0))))
+                (or (get {1 'u8 2 'u16 4 'u32 8 'u64} (when-not (struct-t? r0) (long (rsize r0))))
+                    (machine! :atomic (str nm " on an object of libatomic's size")))
+                :else r0)
+        _ (when (and r (not (or (int-t? r) (ptr-t? r)))) (machine! :atomic (str nm " on an object of type " (pr-str r))))
+        stmts (atom [])
+        add! (fn [x] (swap! stmts conj x))
+        ;; an argument bound once, in the builder's order (left to right); a constant without effects inline
+        any-fx (some :fx args)
+        bind! (fn [v] (if (or (some? (:c v)) (and (not any-fx) (symbol? (:e v)))) v
+                          (let [t (fresh! "a")] (add! (list 'let t (:e v))) (assoc v :e t :fx nil :c nil))))
+        ptr-of (fn [v] (let [v (bind! v)] (if (= (:ptr (:t v)) r) (:e v) (list 'as (:e v) (ty-form {:ptr r})))))
+        val (fn [v] (bind! (conv v r)))
+        orders! (fn [vs] (doseq [v vs] (when (:fx v) (add! (list :semi (:e v))))))
+        deref (fn [pe] (list '* pe))
+        rd (fn [pe] (let [t (fresh! "o")] (add! (list 'let t (in-unsafe (deref pe)))) t))
+        wr! (fn [pe e] (add! (in-unsafe (list '= (deref pe) e))))
+        same (fn [a b] (if (ptr-t? r) (list '== (list 'as a 'usize) (list 'as b 'usize)) (list '== a b)))
+        fin (fn [e t] {:e (apply list 'do (concat @stmts [e])) :t t :fx true})
+        void (fn [] (let [ss @stmts] {:stmts ss :e (apply list 'do ss) :t 'unit :fx true :void true}))
+        rmw (fn [o old v]
+              (let [ov {:e old :t r} vv {:e v :t r}]
+                (if (ptr-t? r)
+                  ;; a pointer's arithmetic unscaled, as uintptr_t's
+                  (case o
+                    ("add" "sub") (list 'as (list (if (= o "add") '.wrapping_add '.wrapping_sub) (list 'as old 'usize) (list 'as v 'usize)) (ty-form r))
+                    (machine! :atomic (str nm " of a pointer")))
+                  (:e (case o
+                        "add" (binary '+ ov vv r) "sub" (binary '- ov vv r) "and" (binary 'bit-and ov vv r)
+                        "or" (binary 'bit-or ov vv r) "xor" (binary 'bit-xor ov vv r)
+                        "nand" (binary 'bit-xor (binary 'bit-and ov vv r) (lit (wrap-n -1 r) r) r))))))]
+    (case op
+      :fence (do (orders! args) (void))
+      :load (if generic?
+              (let [pa (ptr-of p0) ra (ptr-of (second args))]
+                (orders! (drop 2 args)) (wr! ra (rd pa)) (void))
+              (let [pa (ptr-of p0)] (orders! (rest args)) (fin (rd pa) r)))
+      :store (if generic?
+               (let [pa (ptr-of p0) va (ptr-of (second args))]
+                 (orders! (drop 2 args)) (wr! pa (rd va)) (void))
+               (let [pa (ptr-of p0) v (val (second args))]
+                 (orders! (drop 2 args)) (wr! pa (:e v)) (void)))
+      :xchg (if generic?
+              (let [pa (ptr-of p0) va (ptr-of (second args)) ra (ptr-of (nth args 2))
+                    old (rd pa)]
+                (orders! (drop 3 args)) (wr! pa (rd va)) (wr! ra old) (void))
+              (let [pa (ptr-of p0) v (val (second args)) old (rd pa)]
+                (orders! (drop 2 args)) (wr! pa (:e v)) (fin old r)))
+      :cas (let [pa (ptr-of p0) ea (ptr-of (second args))
+                 d (if generic? (rd (ptr-of (nth args 2))) (:e (val (nth args 2))))
+                 cur (rd pa) ex (rd ea)]
+             (orders! (drop 3 args))
+             (fin (list 'if (same cur ex)
+                        (list 'do (in-unsafe (list '= (deref pa) d)) (list :lit 1 'u8))
+                        (list 'else (list 'do (in-unsafe (list '= (deref ea) cur)) (list :lit 0 'u8))))
+                  'u8))
+      (:sync-bool :sync-val)
+      (let [pa (ptr-of p0) e (:e (val (second args))) d (:e (val (nth args 2)))
+            cur (rd pa) hit (fresh! "h")]
+        (add! (list 'let hit (same cur e)))
+        (add! (list 'if hit (in-unsafe (list '= (deref pa) d))))
+        (if (= op :sync-bool) (fin (list 'as hit 'u8) 'u8) (fin cur r)))
+      :tas (let [pa (ptr-of p0) old (rd pa)]
+             (orders! (rest args)) (wr! pa (lit-form 1 r))
+             (fin (list 'as (list '!= old (lit-form 0 r)) 'u8) 'u8))
+      (:clear :release) (let [pa (ptr-of p0)] (orders! (rest args)) (wr! pa (if (ptr-t? r) (null-form r) (lit-form 0 r))) (void))
+      (let [[fam o] op
+            pa (ptr-of p0) v (val (second args))
+            old (rd pa)
+            nv (fresh! "n")]
+        (add! (list 'let nv (rmw o old (:e v))))
+        (orders! (drop 2 args))
+        (wr! pa nv)
+        (fin (if (= fam :fetch) old nv) r)))))
+
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -750,7 +965,7 @@
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
-      (machine! :builtin (str b)))))
+      (if (build/atomic-name b) (atomic-value b args) (machine! :builtin (str b))))))
 
 (defn- lit-number
   "A literal form's number: a number, a character, a boolean, or C forms' (lit TYPE VALUE)."
@@ -1098,6 +1313,47 @@
 
 (defn- aggregate-r? [r] (or (vector? r) (struct-t? r)))
 
+(defn- bits-of "A struct's bit-fields by name (nil: none)." [k] (struct-members k) (get @(:sbits *p*) k))
+
+(defn- pack-bits
+  "Byte vector arr with constant c put in bit-field b's bits (its low bits, little-endian)."
+  [arr {:keys [pos bits]} c]
+  (let [low (.mod (biginteger c) (.shiftLeft BigInteger/ONE (int bits)))
+        sh (.shiftLeft low (int pos))]
+    (vec (map-indexed (fn [j x] (bit-or (long x) (.longValue (.and (.shiftRight sh (int (* 8 (long j)))) (biginteger 255))))) arr))))
+
+(declare init-value)
+(defn- bit-struct-init
+  "A struct with bit-fields initialized by list xs: C's named members in order take the values (an unnamed bit-field none);
+  an ordinary member its value, a pad zero, a run its constant fields' bits packed at translation, then each other field
+  through its setter, in the members' order."
+  [r xs elide?]
+  (let [k (:struct r)
+        sname (:name r)
+        rec (get (:recs *p*) k)
+        cms (filterv :name (:members rec))
+        _ (when (> (count xs) (count cms)) (machine! :shape "an initializer list too long"))
+        xm (into {} (map (fn [m x] [(:name m) [m x]]) cms xs))
+        bits (bits-of k)]
+    (list (:name r)
+          (apply list :braces
+                 (mapcat (fn [{:keys [f r m pad run]}]
+                           [(keyword (str f))
+                            (cond
+                              m (let [[_ x] (get xm (:name m))]
+                                  (when (and x (elide? r x)) (machine! :aggregate "an initializer's braces elided"))
+                                  (init-value (:t m) r x))
+                              pad (zero-form r)
+                              run (let [n (nth r 2)
+                                        vs (for [cm cms :let [b (get bits (:name cm))] :when (and b (= f (:run b)))
+                                                 :let [[_ x] (get xm (:name cm))] :when x]
+                                             [cm b (conv x (:r b) (bool-c? (:t cm)))])
+                                        arr (reduce (fn [arr [_ b v]] (if (some? (:c v)) (pack-bits arr b (:c v)) arr)) (vec (repeat n 0)) vs)
+                                        base (if (every? zero? arr) (list :repeat 0 n) arr)]
+                                    (reduce (fn [acc [cm b v]] (if (some? (:c v)) acc (list (acc-name sname (:name cm) "set") acc (:e v))))
+                                            base vs)))])
+                         (struct-members k))))))
+
 (defn- init-value
   "An object's initial value of C type t, Rust type r: init the initializer's value (nil: zero); an initializer list by
   element or member in order, the rest zero (braces elided are not yet)."
@@ -1116,6 +1372,7 @@
         (:union r) (let [m (first (struct-members (:struct r)))]
                      (when (> (count xs) 1) (machine! :shape "a union's initializer list too long"))
                      (list (:name r) (list :braces (keyword (str (:f m))) (init-value (:t (:m m)) (:r m) (first xs)))))
+        (and (struct-t? r) (bits-of (:struct r))) (bit-struct-init r xs elide?)
         (struct-t? r) (let [ms (struct-members (:struct r))]
                         (when (> (count xs) (count ms)) (machine! :shape "an initializer list too long"))
                         (when (some (fn [[m x]] (elide? (:r m) x)) (map vector ms xs)) (machine! :aggregate "an initializer's braces elided"))
@@ -1345,6 +1602,15 @@
 
 (defn- body-ops [op] (region-ops (first (regions op))))
 
+(defn- nbit-check!
+  "CR4b's rule for gcc's N-bit bit-fields (§14.10, arbace.kernel.cgo's nbit-uses!): such a field (over 32 bits of a 64-bit
+  type) is read and written as its declared type, sound only where its N-bit arithmetic cannot show; any other use not yet."
+  [op]
+  (when (some (fn [rec] (and (map? rec) (some #(and (:bits %) (> (long (:bits %)) 32)) (:members rec)))) (vals (:recs *p*)))
+    (try (#'cgo/nbit-uses! (#'census/walk op))
+         (catch arbace.lang.ExceptionInfo e
+           (if (:cgo/machine (ex-data e)) (machine! :bit-field (.getMessage e)) (throw e))))))
+
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}."
   [{:keys [name t op]}]
@@ -1353,6 +1619,7 @@
           ret (:ret t)
           void? (= :void (:k (ct ret)))
           _ (when (:variadic t) (machine! :variadic-definition))
+          _ (nbit-check! op)
           ;; C's main returns int to musl's crt, a void main's status 0 (§15.1)
           rt (if void? (when main? 'i32) (scalar-t ret))]
       (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{}
@@ -1386,6 +1653,8 @@
               fname (get (:rname *p*) name)
               ;; C's main as musl's crt starts it (§15.1): argc and argv, unnamed in C
               ps (if (and main? (empty? ps)) ['_argc 'i32 '_argv (list '*mut (list '*mut 'i8))] ps)
+              ;; an empty body `{}` (no statement would print a declaration's `;`)
+              stmts (if (empty? stmts) [(list :braces)] stmts)
               tail (concat (when rt ['-> (ty-form rt)]) stmts)]
           {:main main? :fname (if main? 'main fname) :ps ps :tail tail :callees (:callees @*f*) :raw (:raw @*f*)})))
     (catch arbace.lang.ExceptionInfo e
@@ -1577,7 +1846,8 @@
         statics (atom [])
         rt (atom #{})]
     (binding [*p* {:recs recs :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])}]
+                   :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
+                   :sbits (atom {}) :saligns (atom {})}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
                                  cr (when fc (census-rung fc))]
@@ -1619,13 +1889,24 @@
             tforms (try (loop [done #{}]
                           (let [ks (remove done (keys @(:snames *p*)))]
                             (if (seq ks) (do (run! struct-members ks) (recur (into done ks)))
-                                (vec (mapcat (fn [k] [(list 'rs/attr 'repr 'C) (list 'rs/attr 'derive 'Clone 'Copy)
+                                (vec (mapcat (fn [k] [(if-let [al (get @(:saligns *p*) k)] (list 'rs/attr 'repr 'C (list 'align al)) (list 'rs/attr 'repr 'C))
+                                                      (list 'rs/attr 'derive 'Clone 'Copy)
                                                       (list (if (= :union (:kind (get recs k))) 'rs/union 'rs/struct) (get @(:snames *p*) k)
                                                             (apply list :braces (mapcat (fn [{:keys [f r]}] [(keyword (str f)) (ty-form r)]) (struct-members k))))
                                                       (layout-assert k)])
                                              (sort (keys @(:snames *p*))))))))
                         (catch arbace.lang.ExceptionInfo e
                           (if (:c2r/machine (ex-data e)) {:struct-why (.getMessage e)} (throw e))))
+            ;; the bit-fields' accessors, by struct then member in the record's order
+            aforms (if (vector? tforms)
+                     (vec (for [k (sort (keys @(:sbits *p*)))
+                                :when (contains? @(:snames *p*) k)
+                                m (:members (get recs k))
+                                :let [b (get-in @(:sbits *p*) [k (:name m)])]
+                                :when b
+                                form (bit-accessors (get @(:snames *p*) k) (:name m) b)]
+                            form))
+                     [])
             bforms (vec (for [{:keys [sym r init]} @(:bstatics *p*)] (list 'rs/static 'mut sym (ty-form r) (or init (zero-form r)))))
             ;; the string literals' statics (§15.3), read only: after every function and static is translated
             strforms (vec (for [[b y] @(:strs *p*)] (list 'rs/static y [(symbol "u8") (count b)] (list '* (list :bytes b)))))
@@ -1649,6 +1930,7 @@
                            (list 'rs/fn 'c2r_panic ['_ (list '& 'core.panic/PanicInfo)] '-> '! (list 'unsafe (list 'abort)))]
                           (rt-module @rt)
                           tforms
+                          aforms
                           strforms
                           sforms
                           bforms
