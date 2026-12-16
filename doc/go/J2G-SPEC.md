@@ -4328,6 +4328,22 @@ gc fuses `x*y + z` into a fused multiply-add on arm64 (`FMADDD`, `FMADDS`) and o
 every floating-point product explicitly (§7.4). The conversion costs nothing where no fusion
 would happen.
 
+Every product, not only one written as an addition's operand (queue 674, 2026-12-16): Go may fuse
+"possibly across statements", and its specification's own example fuses `t = x*y; r = t + z`. gc's
+arm64 rules (`cmd/compile/internal/ssa/_gen/ARM64.rules`, the `useFMA` lines) fuse a product, or
+its negation (`FNMULD`: `-(x*y)`, `(-x)*y`), that is either operand of an addition or subtraction:
+`FMADD`, `FMSUB`, `FNMADD`, `FNMSUB`. Measured on arm64 with go1.27.1: gc fuses the product through
+a local, a compound assignment, a field store read back, an array element and an inlined call as
+well. So only a product that is itself the operand of a product or a quotient could go unconverted;
+j2g converts those too, at no cost. The fixture `test/j2g/fixtures/FxFma.ae` holds each shape, its
+inputs in static fields so that gc cannot fold them, and its results recorded on the frozen JVM:
+every shape gives 0.0, where fused it gives 2^-54 (2^-26 in `float`). `test-fma` (bin/j2g-unit)
+checks that each of its 18 products is converted. Built for arm64 from j2g's printed Go, the
+fixture's methods give the JVM's results; with the conversions removed they differ in all 22
+values, with 11 fused instructions. A scan of stage 0 (arm64) finds fused instructions in jrt and
+lang only where `Math.fma` is inlined (`Math_Fma_D_D_D__D`'s `math.FMA`; `RandomSupport`'s
+Gaussian and exponential samplers call `Math.fma`, as the JDK's code does).
+
 ### 13.6 Code size and compile time
 
 A synthetic package shaped like j2g's output (`big`: 1,200 classes in random single-inheritance
