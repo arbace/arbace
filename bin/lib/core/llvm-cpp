@@ -1,0 +1,83 @@
+#!/bin/bash
+# bin/core-kernel llvm-cpp (CR5, doc/core/SPEC.md §13.4): C++ on the core, the composed path at the fragment level. cppi's
+# recorded programs (test/cpp/check-linux-amd64.edn: samples and runtime, 15; test/cpp/check-every-25-linux-amd64.edn: gxx-dg-run's
+# every 25th, 67), each with clang's IR from its pinned pack (cpp-ir-samples, cpp-ir-gxx-dg-run; test/oracle-records/cpp.bash's
+# members ID/x.ll and ir.status, fetched by pin with bin/oracle-records fetch when the store lacks them; no clang runs), lowered as
+# cppi's ci route lowers it (arbace.cpp.run/lower-ll), the lowered C read as cppi's ci build reads it (arbace.cpp.run/read-program:
+# C's target, run/opts, the constructors renamed) and judged (arbace.kernel.llvm.cpp judge):
+#   - by cstruct, raised into the structured dialect, printed back, typed and lowered, its fragment the original's byte for byte
+#     (the runtime is not linked: as `cstruct c --library`);
+#   - through its fragment unit (§13.5), raised and lowered back to the fragment byte for byte.
+# A program whose IR clang rejected (cppi's record passes it by its own route, Arbace's front end) has no IR here: counted as no-ir.
+#
+# Usage: bin/core-kernel llvm-cpp [--corpus C,...] [--only LIST] [--linked [RUNTIME-DIR]]
+#   --corpus   samples, runtime, gxx-dg-run (default all three)
+#   --only     a file of ids (CORPUS/NAME) to judge alone
+#   --linked   UNTESTED (the main host's: the lowered runtime at its key): cstruct's judge linked instead, the program with the
+#              lowered runtime's ci library (RUNTIME-DIR, default bin/cppi runtime-ci's, which builds it when stale) and musl as
+#              arbace.cpp.run links it, the node program the original's byte for byte and CR2's judge on it
+# CORE_KERNEL_THREADS (default 2), GOMEMLIMIT (default 3GiB; 6GiB linked, as cppi's CPPI_CI_MEMLIMIT). Writes
+# .tmp/core-kernel/llvm-cpp/: list.tsv, no-ir.tsv, files/ID/{x.ll,lowered.c}, lower.tsv, cstruct.tsv, fragments.tsv.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/test/oracle-records/oracle.bash"
+cd "$root" || exit 1
+corpora=samples,runtime,gxx-dg-run only= linked= rtlib= th=${CORE_KERNEL_THREADS:-2}
+while [ $# -gt 0 ]; do
+  case $1 in
+    --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --corpus) corpora=$2; shift 2 ;;
+    --linked) linked=1; shift; if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then rtlib=$(cd "$1" && pwd) || exit 2; shift; fi ;;
+    *) sed -n '14,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+lw=$root/.tmp/core-kernel/llvm-cpp
+rm -rf "${lw:?}"; mkdir -p "$lw/files"
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+if [ -n "$linked" ]; then
+  export GOMEMLIMIT=${GOMEMLIMIT:-6GiB}
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+  [ -n "$rtlib" ] || rtlib=$("$root/bin/cppi" runtime-ci) || exit 1
+  [ -f "$rtlib/index.edn" ] || { echo "core-kernel llvm-cpp: $rtlib is no ci library of the lowered runtime (bin/cppi runtime-ci)" >&2; exit 1; }
+else
+  export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+fi
+
+# the programs: the records' ids of the corpora asked (and --only's)
+for c in ${corpora//,/ }; do
+  case $c in
+    samples|runtime) rec=test/cpp/check-linux-amd64.edn ;;
+    gxx-dg-run) rec=test/cpp/check-every-25-linux-amd64.edn ;;
+    *) echo "core-kernel llvm-cpp: no corpus $c (samples, runtime, gxx-dg-run)" >&2; exit 2 ;;
+  esac
+  grep -o "^\[\"$c/[^\"]*\"" "$rec" | cut -d'"' -f2
+done > "$lw/ids.txt"
+if [ -n "$only" ]; then grep -v '^#' "$only" | awk 'FILENAME == ARGV[1] { if (NF) w[$1] = 1; next } ($1 in w)' - "$lw/ids.txt" > "$lw/ids.only" && mv "$lw/ids.only" "$lw/ids.txt"; fi
+
+# each program's IR from its pack (unpacked and its members checked by oracle_unpack; fetched by pin when the store lacks it)
+: > "$lw/list.tsv"; : > "$lw/no-ir.tsv"
+declare -A packdir
+while IFS= read -r id; do
+  case $id in gxx-dg-run/*) pin=$root/test/cpp/records/cpp-ir-gxx-dg-run.sha256 ;; *) pin=$root/test/cpp/records/cpp-ir-samples.sha256 ;; esac
+  nm=$(oracle_pin_name "$pin")
+  if [ -z "${packdir[$nm]:-}" ]; then
+    u=$(oracle_unpack "$pin" 2> "$TMPDIR/llvm-cpp-unpack.err")
+    if [ -z "$u" ]; then "$root/bin/oracle-records" fetch "$nm" > "$lw/fetch-$nm.log" 2>&1; u=$(oracle_unpack "$pin") || exit 1; fi
+    packdir[$nm]=$u/$nm
+  fi
+  m=${packdir[$nm]}/$id
+  if [ "$(cat "$m/ir.status" 2> "$TMPDIR/llvm-cpp-st.err")" = 0 ] && [ -f "$m/x.ll" ]; then
+    mkdir -p "$lw/files/$id"; cp "$m/x.ll" "$lw/files/$id/x.ll"
+    printf '%s\t%s\n' "$id" "$lw/files/$id/x.ll" >> "$lw/list.tsv"
+  else
+    printf '%s\t%s\t%s\n' "$id" "$(cat "$m/ir.status" 2> "$TMPDIR/llvm-cpp-st.err" || echo unrecorded)" \
+      "$(grep -m1 'error' "$m/ir.log" 2> "$TMPDIR/llvm-cpp-st.err" | sed "s|^.*/gcc/testsuite/g++.dg/||" | cut -c1-160)" >> "$lw/no-ir.tsv"
+  fi
+done < "$lw/ids.txt"
+echo "core.kernel llvm-cpp: $(wc -l < "$lw/ids.txt") programs of $corpora, $(wc -l < "$lw/list.tsv") with clang's IR, $(wc -l < "$lw/no-ir.tsv") without (clang rejected them: no-ir)"
+awk -F'\t' '{ print "   NO-IR " $1 ": ir.status " $2 ": " $3 }' "$lw/no-ir.tsv"
+[ -s "$lw/list.tsv" ] || exit 1
+(cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.cpp judge "$root" "$lw" "$lw/list.tsv" "$th" ${linked:+"$rtlib"})
