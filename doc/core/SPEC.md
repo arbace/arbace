@@ -1643,7 +1643,8 @@ unchanged. The rungs, top down:
   blocks, each expression printed as in U. Caused by: a `cf.br` whose label stands in no C block enclosing it (census's goto
   rule, as §14.4), an `scf.case` or `scf.default` outside its switch's own block (Duff's device), `cf.indirect-br` or
   `core.label-addr` (a label's address is its state number, cast to a pointer where C stores it), a return or jump leaving an
-  `scf.stmt-expr`, and labels whose regions cross (below). Measured: a dispatch loop runs on rust-front (§15.5, p16).
+  `scf.stmt-expr`, and labels whose regions cross (below). Measured: a dispatch loop runs on rust-front (§15.5, p16); printed
+  since round 9 (§15.3, the dispatch tier).
 - **Refused, classed** (no tier; the program's row a class of `test/core/c2r-divergences.edn` with the function named):
   `core.form` (unraised), `mach.asm` with a non-empty template (an empty one, an optimization barrier, prints as nothing: the
   refinement §14.6 names), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin
@@ -1781,6 +1782,43 @@ no hoisting into statements as Go needs.
   two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`. The
   classifications (`isnan`, `isinf`, `isfinite`, `isnormal`, `signbit`) and the quiet comparisons (`isunordered`, `isgreater`
   and kin) as ci's natives: each operand as `f64`, infinity by its bits; `__builtin_prefetch` its arguments' effects alone.
+- **The dispatch tier** (§15.2's D, round 9; c2r's `d-plan`, `d-flat`, `d-body`). A D function is printed as its hoisted
+  declarations, `let mut st: u32 = 0;` and `'d: loop { match st { 0 => { .. } 1 => { .. } .. _ => { .. } } }`.
+  - *What is flattened.* The statements holding a state's entry: every statement enclosing a C label that a goto or `&&`
+    names, and for a case of a switch outside the switch's own block (Duff's device) every statement from that switch down
+    to the case. Every other statement keeps §15.2's structured form (`if`, `while`, `loop`, `match`, labelled blocks); a jump
+    in it to a state is `st = N; continue 'd;` (a labelled `continue` leaves any inner loop or block expression). A flattened
+    `if` is a test jumping to its else state; a loop is three states (its test, its continue point after the body, its end),
+    C's `break` and `continue` jumps to them; a switch is a `match` on the selector whose arms jump to its cases' states (no
+    default: to the end), each case starting its state wherever it stands; a block is its statements.
+  - *The states.* State 0 is the entry. The C labels jumped to are 1 to K in the text's order, so a label's address is never
+    null; the flattened statements' states follow, in the stream's order. The arms stand in the stream's order, the last one
+    `_` (the match exhaustive without a panic). A statement after a jump or a return and before the next state is never
+    reached and not printed.
+  - *Declarations.* Every local the states declare is hoisted to the function's head as `let mut x: T = ZERO;` (§15.3's zero)
+    and set where C initializes it. A local of an inner C block so lives across states, and keeps its value where a goto
+    skips its initializer, as ci's slot does. Each local of a D function has one name (`x`, `x_1`, ...), `st` reserved; an
+    escaping one is `&raw mut x` as in U; statics and compound literals as elsewhere. A statement's own block that holds no
+    entry keeps its `let`s.
+  - *A computed goto.* `&&L` is L's state number as the pointer's type (`2usize as *mut u8`), constant, so a static's table
+    holds it (rust-front's CTFE evaluates the cast since G14). `goto *p` is `st = p as usize as u32; continue 'd;`. GNU's
+    label difference `&&a - &&b` is the states' difference, a constant, and `&&b + d` the pointer moved by `wrapping_add`,
+    so the pair gives a's state back (pr70460's static table of differences).
+  - *Causes the printer finds.* Labels whose regions cross, or a label jumped to both forward and backward, fail goto's tiers 1
+    and 2 (`resolve-labels`, cause `:dispatch`); the function is then printed again on D.
+  - *A jump out of a statement expression alone* (census's only cause `jump-out-of-stmt-expr`): the function is printed
+    structured first, since Rust's `return`, `break 'l` and `continue 'l` (and tier 1's `break 'go_L`) stand in a block
+    expression as C's do. It is printed on D only when that fails, and its row gives the rung it is printed on.
+  - *Not printed.* A goto to a label of an enclosing function (GNU's nonlocal goto from a nested function, pr51447's `bar`: a
+    jump out of a frame, as longjmp's) and a case inside a statement expression are not yet. A nested function's labels and
+    gotos are its own, not its enclosing function's states.
+  - *ci and jumps out of statement expressions.* ci's run, the judge's reference, drops a jump out of a statement expression:
+    `return`, `continue` and `goto` there go on with the statement expression's slot, its stale value (round 9's finding, on
+    ci's own: `1 + ({ if (n < 0) return -100; n * 2; })` gives 1 for n = -1). The fixture's such jumps are never taken at
+    run time; a program that takes one is ci's divergence from gcc, not c2r's.
+  - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
+    device, a computed goto through a static table and a local compared, jumps out of a statement expression, and crossing
+    regions. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
 
 ### 15.4 The runtime and the memory
 
@@ -1880,8 +1918,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
     and LLVM's `+nan(0x..)` text is lowered;
   - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
     equal.
-- **Open:** G7 (taken as the std-linked mode) and G13 (no type with a Drop impl in c2r's text); G6, G9 to G12 and G15
-  closed (below).
+- **Open:** G7 (taken as the std-linked mode), G13 (no type with a Drop impl in c2r's text) and G16 (a static the CTFE
+  refuses runs undefined); G6, G9 to G12, G14 and G15 closed (below).
 - **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
   rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
   Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
@@ -1951,6 +1989,21 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   them. The fix: in a run with no record, build's call of a C-variadic callee (a function item's signature) refuses such an
   argument past the fixed ones with rustc's words, and build-run raises it to the program's refusal, as G10's E0425. Probe s22 (an
   f32 to a local variadic definition) is its negative control, s20 and p03 its positive ones.
+- **G14, closed** at 507f47d42 (found by c2r's round 9, 2026-12-17, on torture-execute/20040302-1): an integer cast to a thin
+  pointer in a static's initializer (`static mut TAB: [*mut u8; 2] = [1usize as *mut u8, 2usize as *mut u8];`, the dispatch
+  tier's label addresses in C's `static const void *l[] = { &&a, &&b }`) was refused by rust-front's CTFE of the static
+  ("promoted: a non-scalar operand": eval-promoted's cast took the pointer for no scalar), rustc accepting it. The static
+  was then declared and not defined (G16), and the program faulted reading it (at 0x8). The fix, a few lines: the cast
+  `PointerWithExposedProvenance` is CTFE's ptr_from_addr_cast, the address's 8 bytes with no relocation (no provenance).
+  Probe s16 (a local's and a static table's `N usize as *mut u8`, read back as `usize` and `u32`) runs in both modes;
+  20040302-1 runs equal to ci.
+- **G16, open** (found with G14, 2026-12-17): a program static whose initializer rust-front's CTFE refuses is declared, not
+  defined; the refusal is only a line of build-run's log ("static refused P: promoted: a call"), and the program runs on to
+  a fault where it reads the static (address 0). rustc defines such a static or refuses the program. Probe s17 (`static mut
+  P: *mut i32 = (&raw mut A as *mut i32).wrapping_add(2);`, a const fn's call, which rustc accepts since 1.61) faults at
+  0x0 in both modes. c2r prints no such initializer today (numbers, `&raw` of a static, a function's `Some`, a label's
+  state number), so no c2r row depends on it. A run whose static the CTFE refused judges nothing: as G10's E0425, the
+  refusal should refuse the program.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
