@@ -3,7 +3,7 @@
    checksum of every part. An argument picks a trap in a native function (d: a division by zero, o: INT_MIN / -1, s: a store
    through a null pointer, l: a load from an unmapped address) or a benchmark (b: bench's loops, a call in the innermost;
    k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively (100000 rounds since P7 (b), queue 686),
-   CR12-P9's probe, run natively only).
+   CR12-P9's probe, run natively only; f: fbench's float loop, queue 686's step 4).
    aggs: flat.copy and flat.zero (queue 686), inline up to 256 bytes, the step above it and for a copy overlapping forward.
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
@@ -155,9 +155,55 @@ static unsigned kernel(int rounds) {
   return h;
 }
 
+static double dtab[16];
+static float ftab[16];
+
+/* flts: class f (queue 686, step 4): double and float arithmetic, conversions both ways, comparisons, float memory; a NaN
+   and an out-of-range conversion (their steps). */
+static long flts(int n) {
+  double acc = 0.5, zero = n - n;
+  float f = 1.25f;
+  long s = 0;
+  for (int i = 0; i < 16; i++) {
+    dtab[i] = i * 0.75 - 3.0;
+    ftab[i] = (float)i / 3.0f;
+  }
+  for (int i = 0; i < n * 4; i++) {
+    double d = dtab[i & 15];
+    acc = acc * 0.5 + d / 7.0 - (double)ftab[(i * 5) & 15];
+    f = f * 1.5f - ftab[i & 15];
+    if (acc < -1.0) s += 1;
+    if (acc >= 2.0) s += 2;
+    if (d == 0.0) s += 4;
+    if (!(f > 0.0f)) s += 8;
+    s += (long)(acc * 100.0) + (int)f + (unsigned char)(d * 9.0) + (_Bool)acc;
+    s += (unsigned)(-d * 3.0) + (unsigned long)(acc * acc * 1000.0) + (short)(d * 4096.0);
+    ftab[(i + 3) & 15] = -f * 0.25f;
+    dtab[(i + 7) & 15] = (double)(i * 3 - 20) + (float)s;
+  }
+  double nan = zero / zero;
+  if (nan != nan) s += 16;
+  s += (int)(acc * 1e30) & 1023;
+  s += (long)(unsigned long)(1e19 + acc) >> 40;
+  return s;
+}
+
+/* fbench: a float loop with no call (the f benchmark). */
+static double fbench(int n) {
+  double x = 0.0, y = 1.0;
+  for (int r = 0; r < n; r++)
+    for (int i = 0; i < 1000; i++) {
+      x = x * 0.999 + y * 0.001 + (double)i;
+      y = y - x / 1e6;
+      if (x > 1e6) x = x - 1e6;
+    }
+  return x + y;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'f') return (int)((long)fbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'p') return (int)(kernel(100000) & 0x7f);
   if (argc > 1) { trap('x', 0); return trap(argv[1][0], 0); }
   long s = 0;
@@ -172,5 +218,6 @@ int main(int argc, char **argv) {
   s += logic(0, 5) + logic(3, 0) + logic(2, 9);
   s += bench(2) + kernel(2);
   s += aggs(7);
+  s += flts(9) + (long)fbench(3);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }
