@@ -3568,3 +3568,38 @@ not among the four kinds the user ruled.
 - (a) **One unit a dumped program**, an operation a dumped unit (library or program), as CR2's one unit a program.
 - (b) One unit a library (CR6's units per key), linked as the dump's order says.
 - *Recommended: (a)* until CRS21's keys reach Scheme. Carried: (a).
+
+### 19.8 As built (2026-12-17, branch cr7-684-1217 from b5e4cc0b2, this host: arm64, stage 0, light runs)
+
+The pieces: `test/core/managed.edn` (28 definitions: obj, place, unit, core, scf), `test/core/control.edn` (8: dc, lazy), the
+`:control` mark on flat.edn's 60 and cstruct.edn's 66 definitions (§19.2's table; a name two tables define has one mark,
+checked); `arbace/kernel/control.ae` (the marks, `mark`, `pure?`, `move-problems`, `capture-problems`), `arbace/kernel/scheme.ae`
+(the lowering, the lifting, the dumper's printer, the judge), `bin/lib/core/scheme` (the corpora's driver), the verbs
+`bin/core-kernel control`, `scheme-sample`, `scheme`, `scheme-dumps`; the samples `test/core/kernel/control-sample.core` and
+`scheme-sample.{sps,dump,core}` (with its library `scheme-lib/cr7/gen.sls`: call/cc re-entered three times through a
+dynamic-wind, a generator on call/cc, delay and force, letrec's check). arbace.kernel.enc hashes the two new tables; the
+dialects whose definitions the marks changed (cf, core, dc, flat, mach, num, place, scf, type, unit) are at version 2, `obj`
+and `lazy` at 1 (test/core/dialects.edn).
+
+| check | result |
+|---|---|
+| `bin/core-kernel control` | the 4 tables marked; the sample; 9 controls: an unmarked obj.eq moved above the capture refused ("no :control mark (every mark assumed)") where the marked one is accepted, a place moved across it, two control points swapped, a capture without :shots, a one-shot continuation resumed twice and one escaping into a closure, an undefined operation, a table without a mark |
+| `bin/core-kernel scheme-sample` | the dump lowered to scheme-sample.core byte for byte (383 operations: 6 captures, 1 wind, 1 thunk, 3 forces), judged, the ids' order; 8 controls: call/cc lowered under `:shots :one` refused (its continuation escapes under the obj.closure that makes Scheme's continuation), a capture without :shots, a constant's :datum, a constant's index, the wind's regions swapped, a space, `:next-id`, the dump's bytes |
+| `bin/core-kernel scheme --corpus check --step 5` | 10 programs, 10 pass (9 of si's record pass, 1 non-pass carried: its classes stand); 63,516 operations, 606 captures, 9 winds; 20 s |
+| `--corpus srfi --step 3` | 4 programs, 4 pass, 569 of the record's checks carried; 72,836 operations; 22 s |
+| `--corpus r7rs` | Chibi's r7rs-tests.scm, 1 program, pass: the record's 1,234 tests carried; 34,014 operations; 10 s |
+| `--corpus ecraven --step 8` | 8 benchmarks, 8 pass; 34,964 operations; 67 s (the corpus fetched by pin) |
+| the AOT, by hand | scheme-sample, srfi-158 and larceny/earley: the lifted dump the dump, and `arbace.scheme.aot program` gives the same Go forms from both (4 files each, 27,671, 317,865 and 127,367 bytes) |
+
+No program's expansion failed in the slices. The core's checks (`check`, `enc`, `units`, `c-sample`, `flat-sample`, `attach
+check`, and `cstruct-sample`) pass before and after.
+
+**The main host's runs** (x86_64; the records are linux-amd64's): `bin/si light`, then every corpus whole,
+`bin/core-kernel scheme --corpus check`, `--corpus srfi`, `--corpus r7rs`, `--corpus ecraven`; the AOT's: `bin/si check --aot`,
+`bin/si srfi --aot`, `bin/si r7rs --aot`, `bin/si ecraven --aot` leave each program's dump in `.tmp/si/aot/ir/`, and
+`bin/core-kernel scheme-dumps .tmp/si/aot/ir` judges every one of them through the core.
+
+**Bounds.** The proof is the round trip (CR7-S2 (a)): nothing evaluates the managed and control dialects yet, so the dialects'
+meaning (§19.1, the move rule's soundness, a one-shot continuation's trap at run time) is stated, not yet run; that is the
+evaluator's slice. Conditions, `call-with-values` and `apply` stay calls of si's primitives (§19.6). The compiled one-shot
+route on iter.Pull is specified (§19.3), not built: no crop lowers a one-shot capture yet (CR11's OCaml and JavaScript).
