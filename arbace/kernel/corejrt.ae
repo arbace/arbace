@@ -804,7 +804,8 @@
 
       ;; labels (CR9b-6 (a))
       "scf.block"
-      (let [brk (Object.)
+      (let [_ (when-not (and (= 1 (count regs)) (contains? a :label)) (refuse "scf.block: one region and a :label (Java's), not " (count regs) " regions, " (pr-str a)))
+            brk (Object.)
             b (compile-block (-> cx (assoc :yield r) (assoc-in [:labels (:label a)] {:brk brk :slot r}))
                              (region-block (first regs)) nil)]
         (fn [fr] (let [s ((:run b) fr)] (if (or (identical? s YIELD) (identical? s brk)) nil s))))
@@ -842,14 +843,17 @@
               cont))))
 
       "scf.switch"
-      (let [cases (:cases a) n (count cases)
-            _ (when-not (= (inc n) (count regs)) (refuse "scf.switch: " n " :cases for " (count regs) " regions (the last the default)"))
+      (let [cases (:cases a) n (count cases) d (:default a)
+            _ (when (:on a) (refuse "scf.switch :on " (pr-str (:on a)) ": integer keys only (Java's)"))
+            _ (when-not (= (+ n (if (true? d) 1 0)) (count regs)) (refuse "scf.switch: " n " :cases, :default " (pr-str d) ", for " (count regs) " regions"))
+            dflt (cond (true? d) n (nil? d) nil (and (integer? d) (< -1 (long d) n)) (int d) :else (refuse "scf.switch: :default " (pr-str d)))
             bs (mapv #(compile-block (assoc cx :yield r) (region-block %) nil) regs)
             m (java.util.HashMap.)
             x (first rd)]
         (doseq [[i vs] (map-indexed vector cases) v vs] (.put m (Long/valueOf (long v)) (Integer/valueOf (int i))))
-        (fn [fr] (let [i (.get m (Long/valueOf (jl (x fr))))
-                       s ((:run (bs (if i (.intValue ^Integer i) n))) fr)]
+        (fn [fr] (let [k (x fr) i (.get m (Long/valueOf (jl k)))
+                       j (cond i (.intValue ^Integer i) dflt dflt :else (throw (IllegalStateException. (str "scf.switch: no case for " k))))
+                       s ((:run (bs j)) fr)]
                    (if (identical? s YIELD) nil s))))
 
       ;; num 6 (CR9b-4 (a)): Java's types and rules, in a Java unit

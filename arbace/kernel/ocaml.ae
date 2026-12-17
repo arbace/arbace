@@ -11,7 +11,8 @@
     immediates and tags scf.switch {:on :ocaml}; boxed numbers (Int32, Int64, Nativeint, floats) taken out and put back by
     obj.box around num.int, num.float and num.cmp (CR11-8);
   - raise a dc.abort {:tag \"ocaml\"} carrying the exception, a try a dc.prompt whose handler region takes it; Division_by_zero
-    and Invalid_argument the trapping operations' :raise (CR11-11); a static exit an scf.break to its scf.block;
+    and Invalid_argument the trapping operations' :raise (CR11-11); a static exit an scf.break to its scf.block, both
+    naming it by :label, the exit's number (CR11-U1 (a));
   - a lazy block lazy.thunk, Lazy.force (the inline test ocamlc's Matching writes) lazy.force {:non-thunk :identity :reentry
     :raise} (CR11-12);
   - every other primitive and external a call of oi's primitive table (CR11-6 (a): core.fn-ref {:prim [\"ocaml\" NAME]}).
@@ -304,17 +305,17 @@
                               (when (some? fail) [(end-region env [] fail 'scf.yield)]))]
                [(conj os (mk-op [r] 'scf.switch [vs] :regions rs
                                 :attrs (cond-> {:on :ocaml :numconsts nc :consts (mapv first cs) :numblocks nb :blocks (mapv first bs)}
-                                         (some? fail) (assoc :fail true))))
+                                         (some? fail) (assoc :default true))))
                 r])
       stringswitch (let [[s cs dflt] a [os vs] (lower-value env s) r (fresh)
                          rs (concat (map #(end-region env [] (second %) 'scf.yield) cs) (when (some? dflt) [(end-region env [] dflt 'scf.yield)]))]
                      [(conj os (mk-op [r] 'scf.switch [vs] :regions rs
-                                      :attrs (cond-> {:on :string :cases (mapv first cs)} (some? dflt) (assoc :default true))))
+                                      :attrs (cond-> {:on :string :cases (mapv (comp vector first) cs)} (some? dflt) (assoc :default true))))
                       r])
       staticcatch (let [[body [n vars] handler] a vs (vec (repeatedly (count vars) fresh)) r (fresh)]
                     [[(mk-op [r] 'scf.block [] :regions [(end-region env [] body 'scf.yield)
                                                          (end-region (bind-params env vars vs) vs handler 'scf.yield)]
-                             :attrs {:exit n :vars vars})]
+                             :attrs {:label n :vars vars})]
                      r])
       trywith (let [[body id handler] a e (fresh) r (fresh)]
                 [[(mk-op [r] 'dc.prompt [] :regions [(end-region env [] body 'scf.yield) (end-region (assoc env id {:v e}) [e] handler 'scf.yield)]
@@ -370,7 +371,7 @@
                                      (range) bs cs))
                    [ob vb] (lower-tail env2 b)]
                [(-> cops (into iops) (into ob)) vb])
-      staticraise (let [[n args] a [o vs] (lower-args env args)] [(conj o (mk-op [] 'scf.break vs :attrs {:exit n})) nil])
+      staticraise (let [[n args] a [o vs] (lower-args env args)] [(conj o (mk-op [] 'scf.break vs :attrs {:label n})) nil])
       prim (let [[nm args] a c (classify nm)]
              (if (= :raise (:op c))
                (let [_ (when-not (= 1 (count args)) (refuse :shape nm " of " (count args) " arguments"))
@@ -497,18 +498,19 @@
         scf.switch (let [s (lam! (tk (first vs))) rs (vec rs)]
                      (case (:on at)
                        :ocaml (let [nc (count (:consts at)) nb (count (:blocks at))]
-                                (when-not (= (count rs) (+ nc nb (if (:fail at) 1 0))) (refuse :lift "lift: a switch's regions not its cases"))
+                                (when-not (and (= (count rs) (+ nc nb (if (:default at) 1 0))) (contains? #{nil true} (:default at))) (refuse :lift "lift: a switch's regions not its cases"))
                                 (list 'switch s (:numconsts at) (mapv (fn [n r] [n (sub r env)]) (:consts at) (subvec rs 0 nc))
                                       (:numblocks at) (mapv (fn [n r] [n (sub r env)]) (:blocks at) (subvec rs nc (+ nc nb)))
-                                      (when (:fail at) (sub (peek rs) env))))
+                                      (when (:default at) (sub (peek rs) env))))
                        :string (let [nc (count (:cases at))]
-                                 (when-not (= (count rs) (+ nc (if (:default at) 1 0))) (refuse :lift "lift: a switch's regions not its cases"))
-                                 (list 'stringswitch s (mapv (fn [c r] [c (sub r env)]) (:cases at) (subvec rs 0 nc))
+                                 (when-not (and (= (count rs) (+ nc (if (:default at) 1 0))) (contains? #{nil true} (:default at)) (every? #(and (vector? %) (= 1 (count %))) (:cases at)))
+                                   (refuse :lift "lift: a switch's regions not its cases"))
+                                 (list 'stringswitch s (mapv (fn [[c] r] [c (sub r env)]) (:cases at) (subvec rs 0 nc))
                                        (when (:default at) (sub (peek rs) env))))
                        (refuse :lift "lift: a switch of no OCaml dispatch")))
         scf.block (let [[b h] rs as (block-args h)]
                     (when-not (= (count as) (count (:vars at))) (refuse :lift "lift: a static catch's arguments not its variables"))
-                    (list 'staticcatch (sub b env) [(:exit at) (:vars at)] (sub h (into env (map (fn [v [id _]] [v {:id id}]) as (:vars at))))))
+                    (list 'staticcatch (sub b env) [(:label at) (:vars at)] (sub h (into env (map (fn [v [id _]] [v {:id id}]) as (:vars at))))))
         dc.prompt (let [[b h] rs [e] (block-args h)]
                     (when-not (and (= "ocaml" (:tag at)) (= 2 (count rs))) (refuse :lift "lift: a prompt of no OCaml try"))
                     (list 'trywith (sub b env) (:name at) (sub h (assoc env e {:id (:name at)}))))
@@ -588,8 +590,8 @@
                 (let [f (lam! (take! pend env (first vs) o))] (clean! "a raise") (list 'prim (name (:raise at)) [f]))))
           (= 'scf.break nm)
           (do (when-not (= (inc j) n) (refuse :lift "lift: a break before its region's end"))
-              (when-not (= #{:exit} (set (keys at))) (refuse :lift "lift: a break of no static exit"))
-              (let [args (mapv #(lam! (take! pend env % o)) vs)] (clean! "a static raise") (list 'staticraise (:exit at) args)))
+              (when-not (= #{:label} (set (keys at))) (refuse :lift "lift: a break of no static exit"))
+              (let [args (mapv #(lam! (take! pend env % o)) vs)] (clean! "a static raise") (list 'staticraise (:label at) args)))
           :else
           (let [rs (nth o 1)]
             (when-not (= 1 (count rs)) (refuse :lift "lift: " nm " with " (count rs) " results"))
