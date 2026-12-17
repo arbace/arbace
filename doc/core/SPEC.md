@@ -4197,7 +4197,8 @@ arbace.math, arbace.string, arbace.set and arbace.walk as c2j compiled them):
   moves.
 - **cr9.sample** (`test/core/clojure/cr9/sample.ae`) holds what the four do not: try with two catches and a finally, a throw
   out of a catch, a finally alone, a fn's own name, three arities with a rest parameter, closures, keyword invokes, the
-  literals, a `^long` loop. Its reference is the evaluator's run of the same source (no c2j build holds it); it has no test file.
+  literals, a `^long` loop. Its reference is the same source loaded by the tools' host's closure compiler (no c2j build
+  holds it); it has no test file.
 
 The results (2026-12-17, this host):
 
@@ -4207,7 +4208,7 @@ The results (2026-12-17, this host):
 | arbace.string | 25 | 9959 (9821 + 138) | 9959 | 23, 133 pass | yes | 4 of 4 |
 | arbace.set | 13 | 7520 (7373 + 147) | 7520 | 12, 111 pass | yes | 3 of 3 |
 | arbace.walk | 11 | 2909 (2689 + 220) | 2909 | 9, 31 pass | yes | 3 of 3 |
-| cr9.sample | 16 | 2547 (grid) | 2547 | none | (no record) | 3 of 3 |
+| cr9.sample | 16 | 2547 (grid; the reference the closure compiler's) | 2547 | none | (no record) | 3 of 3 |
 
 The controls: arbace.math's five as the pilot's (sin as cos, 37 probes, test-sin; a `^long` parameter by doubleCast, 146,
 test-add-exact; exp's and log's roots swapped, 74, test-exp and test-log; add-exact as subtract-exact, 78, test-add-exact;
