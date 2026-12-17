@@ -415,10 +415,24 @@ native-sample l
 native-sample k
 native-sample b
 EOF2
+  # each trap in trap's second call (the first, Go's, returns), a native call within the unit (queue 686, §15): its step in the
+  # natively called frame (1 nested), the fault's trace the evaluator's
   for a in d o s l; do
     n=$((n + 1)); r=$(awk -F'\t' '$2 == "trap"' "$nw/native-sample-$a.report")
-    if grep -q 'native.*; 1 entries, 1 steps' <<< "$r"; then echo "   ok   trap $a: run natively, its trap the evaluator's step: $(cut -f4 <<< "$r")"
-    else echo "   FAIL trap $a: not run natively to its trap: $r"; bad=$((bad + 1)); fi
+    if grep -q 'native.*; 1 entries, 2 steps ([a-z.]* 1, core.return(ret) 1); 0 yields; 1 nested' <<< "$r"; then echo "   ok   trap $a: run natively, called natively, its trap the evaluator's step: $(cut -f4 <<< "$r")"
+    else echo "   FAIL trap $a: not run natively to its trap in a natively called frame: $r"; bad=$((bad + 1)); fi
+  done
+  # native calls within the unit (§15): b's mix and fib entered from Go once each (the first call checks them), then called
+  # natively; the same run with every call its evaluator step (flatrun --native-calls off) is the evaluator's too
+  n=$((n + 1)); r=$(awk -F'\t' '$2 == "mix" || $2 == "fib" { print $2 ": " $4 }' "$nw/native-sample-b.report")
+  if [ "$(grep -c '; 1 entries, 1 steps' <<< "$r")" = 2 ]; then echo "   ok   calls b: mix and fib entered from Go once each, then called natively: $(tr '\n' ' ' <<< "$r")"
+  else echo "   FAIL calls b: $r"; bad=$((bad + 1)); fi
+  for a in - b; do
+    [ "$a" = - ] && a=
+    ev=$(nat_one 60 "$dir/native-sample.core" $a | cut -f1-4)
+    r=$(nat_one 60 --native-calls off --native "$nw/native-sample.img" "$dir/native-sample.core" $a | cut -f1-4); n=$((n + 1))
+    if [ "$r" = "$ev" ]; then echo "   ok   calls-off ${a:--}: every call its evaluator step, as the evaluator: status $(cut -f1 <<< "$r")"
+    else echo "   FAIL calls-off ${a:--}: $(tr '\t' ' ' <<< "$r"); the evaluator $(tr '\t' ' ' <<< "$ev")"; bad=$((bad + 1)); fi
   done
   # flat.copy and flat.zero (queue 686): aggs's inline up to 256 bytes; its two of 320 bytes and its copy overlapping forward
   # are their evaluator steps
@@ -439,14 +453,16 @@ EOF2
   why=$(awk -F'\t' '$3 == "refused-load" && $4 ~ /^decode: /' "$nw/word.report" | head -1)
   if [ -n "$why" ] && [ "$r" = "$ev" ]; then echo "   ok   control wrong-word: refused by the decoder ($(cut -f2 <<< "$why"): $(cut -f4 <<< "$why" | cut -c1-90)...), run on the evaluator"
   else echo "   FAIL control wrong-word: the decoder took it, or the run differs: $why"; bad=$((bad + 1)); fi
-  # controls: a word of each later template changed, its form kept (queue 686): the decoder refuses its function
+  # controls: a word of each later template changed, its form kept (queue 686): the decoder refuses its function (stp, ldp:
+  # flat.zero's and flat.copy's; the native call's return and its context's store, §15)
   local hd
-  for hd in stp ldp; do
-    arbace_tool -m arbace.kernel.native mutate "word:$hd" "$nw/native-sample.img" "$nw/word-$hd.img" > "$nw/word-$hd.log" || return 1
-    r=$(nat_one 60 --native "$nw/word-$hd.img" --native-report "$nw/word-$hd.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
-    why=$(awk -F'\t' -v h="($hd " '$3 == "refused-load" && $4 ~ /^decode: / && index($4, h) > 0' "$nw/word-$hd.report" | head -1)
-    if [ -n "$why" ] && [ "$r" = "$ev" ]; then echo "   ok   control wrong-word $hd: refused by the decoder ($(cut -f2 <<< "$why"): $(cut -f4 <<< "$why" | cut -c1-90)...), run on the evaluator"
-    else echo "   FAIL control wrong-word $hd: the decoder took it, or the run differs: $why"; bad=$((bad + 1)); fi
+  for hd in stp ldp 'sub (reg x27) (reg x20)' 'str (reg x27) (mem (reg x19) (imm 160))'; do
+    local hf=${hd%% *}
+    arbace_tool -m arbace.kernel.native mutate "word:$hd" "$nw/native-sample.img" "$nw/word-$hf.img" > "$nw/word-$hf.log" || return 1
+    r=$(nat_one 60 --native "$nw/word-$hf.img" --native-report "$nw/word-$hf.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+    why=$(awk -F'\t' -v h="($hd" '$3 == "refused-load" && $4 ~ /^decode: / && index($4, h) > 0' "$nw/word-$hf.report" | head -1)
+    if [ -n "$why" ] && [ "$r" = "$ev" ]; then echo "   ok   control wrong-word ($hd): refused by the decoder ($(cut -f2 <<< "$why"): $(cut -f4 <<< "$why" | cut -c1-90)...), run on the evaluator"
+    else echo "   FAIL control wrong-word ($hd): the decoder took it, or the run differs: $why"; bad=$((bad + 1)); fi
   done
   # control: the code changed in word and form alike: the decoder takes it, the judge must catch the run
   arbace_tool -m arbace.kernel.native mutate semantic "$nw/native-sample.img" "$nw/semantic.img" > "$nw/semantic.log" || return 1
@@ -461,6 +477,13 @@ EOF2
   if [ -n "$why" ] && [ "$r" = "$ev" ] && ! awk -F'\t' '$3 == "refused-load" && $4 !~ /^poll: / { bad = 1 } END { exit !bad }' "$nw/nopoll.report"; then
     echo "   ok   control no-poll: $(wc -l <<< "$why") functions refused by the poll's check ($(cut -f2 <<< "$why" | tr '\n' ' ')), the first: $(head -1 <<< "$why" | cut -f4 | cut -c1-80); run on the evaluator"
   else echo "   FAIL control no-poll: the loader took a back edge without its poll, or the run differs: $(head -1 <<< "$why")"; bad=$((bad + 1)); fi
+  # control: the native entries without their poll (emit --no-entry-poll, §15): the loader refuses every function with one
+  arbace_tool -m arbace.kernel.native emit "$dir/native-sample.core" "$nw/noentry.img" --no-entry-poll || return 1
+  r=$(nat_one 60 --native "$nw/noentry.img" --native-report "$nw/noentry.report" "$dir/native-sample.core" | cut -f1-4); n=$((n + 1))
+  why=$(awk -F'\t' '$3 == "refused-load" && $4 ~ /^poll: the native entry/' "$nw/noentry.report")
+  if [ -n "$why" ] && [ "$r" = "$ev" ] && ! awk -F'\t' '$3 == "refused-load" && $4 !~ /^poll: the native entry/ { bad = 1 } END { exit !bad }' "$nw/noentry.report"; then
+    echo "   ok   control no-entry-poll: $(wc -l <<< "$why") functions refused by the native entry's poll check, the first: $(head -1 <<< "$why" | cut -f2,4 | tr '\t' ' ' | cut -c1-80); run on the evaluator"
+  else echo "   FAIL control no-entry-poll: the loader took a native entry without its poll, or the run differs: $(head -1 <<< "$why")"; bad=$((bad + 1)); fi
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC every 20 ms and a 1 ms ticker
   # (flatrun --gc-probe): with the poll the longest GC and gap stay short; the same code with the countdown never reaching zero
   # (--native-poll-budget 2^64-1, the control) stalls them for the loop's length

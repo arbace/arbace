@@ -7,10 +7,12 @@
   the helpers the bodies name, translated to A64 forms, which the asm crop's encoder (arbace.repr.asm.arm64.enc) encodes. A unit
   holding anything else is refused by the operation's name and runs on the evaluator.
 
-  -main emit UNIT IMAGE [--without KIND,...] [--no-poll]
+  -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
-                          emits the back edges bare, without their poll (a control: the loader refuses such a function)
+                          emits the back edges bare, without their poll (a control: the loader refuses such a function);
+                          --no-entry-poll the native entries without theirs (the same control, §15); --no-ncall makes every
+                          call an exit to Go (no native call within the unit, §15: the comparison)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -69,12 +71,29 @@
 ;; the convention (BACKEND-PILOT.md §4): x0 the context on entry and the exit code on return; x19 the context, x20 the slots,
 ;; x21 the frame's base, x22 the statics; the windows x23-x25 (the stack's), x12-x14 (the data's), x5-x7 (the heap's), the
 ;; read-only data's in the context; x16, x17 the windows' scratch; the temporaries below; x26 the poll's countdown (CR12-P9,
-;; §14: loaded from the context's word 16, decremented on every back edge, a yield exit at zero). x18, x27-x30 and sp
-;; untouched.
+;; §14: loaded from the context's word 16, decremented on every back edge and every native call, a yield exit at zero); x27
+;; the native frames' stack (queue 686, BACKEND-PILOT.md §15: the arena's top). x18, x28-x30 and sp untouched.
+;;
+;; The context's words: 0 the slots of the frame Go entered (the activation's), 1 its base, 2 the statics, 3-14 the windows,
+;; 15 the resume offset, 16 the countdown, then (§15) the innermost native frame as Go re-enters it: 17 its slots, 18 its
+;; base, 19 its function, 20 the arena's top; 21 the arena's limit (0: no native call), 22 the C stack's pointer, 23 its
+;; lowest address, 24 the table of native entries by function.
 
-(def env-words 17)
+(def env-words 25)
 (def env-resume 15)
 (def env-poll 16)
+(def env-cur-slots 17)
+(def env-cur-base 18)
+(def env-cur-fn 19)
+(def env-arena 20)
+(def env-arena-lim 21)
+(def env-sp 22)
+(def env-lo 23)
+(def env-fntab 24)
+(def record-words
+  "A native call's record at the arena's top, below the callee's slots: the return address, the caller's slots, base,
+  function and C stack pointer, a word spare."
+  6)
 (def temps [9 10 11 8 1 2 3 4 15])
 
 (defn- X [n] (list 'reg (symbol (str "x" n))))
@@ -94,6 +113,11 @@
 (def ^:dynamic *in-value* false) ; inside a value region (ci runs its statements with their control ignored)
 (def ^:dynamic *defined* nil) ; an atom: the labels laid out so far (a branch to one of them goes backward: a back edge)
 (def ^:dynamic *poll* true)   ; the back edges' poll (false: emit --no-poll, the loader's control)
+(def ^:dynamic *callees* {})  ; fid -> a natively callable function's frame ({:NI :frame :params [SLOT ...]}): §15
+(def ^:dynamic *fid* nil)     ; the function being emitted
+(def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
+(def ^:dynamic *ncall* true)  ; native calls within the unit (false: emit --no-ncall, every call an exit as before)
+(def ^:dynamic *callable* false) ; the function being emitted has a native entry (its returns check who called it)
 
 (defn- ins! [f] (swap! *items* conj [:ins f]))
 (defn- label! [] (keyword (str "L" (swap! *nlab* inc))))
@@ -166,6 +190,36 @@
   (let [i (count @*exits*)]
     (swap! *exits* conj {:kind kind :op (.get ^IdentityHashMap *index* op) :resume resume :name (str (k/op-name op))})
     (+ 2 i)))
+
+(defn- ctx [w] (mem (X 19) (imm (* 8 w))))
+
+(defn- return!
+  "A return: to Go when the frame is the one Go entered (the context's word 0 is its slots), by how (:next the body's end,
+  :void a return of no value, or the exit code of the return's evaluator step); else (a native call's callee, §15) to the
+  caller natively, the value's slot (or nil) in x0, the caller's frame back from the call's record."
+  [how vslot]
+  (let [go-exit (fn [] (case how :next (exit! 0) :void (exit! 1) (exit! how)))]
+    (if-not *callable*
+      (go-exit)
+      (let [native (label!)]
+        (ins! (list 'ldr (X 16) (ctx 0)))
+        (ins! (list 'cmp (X 20) (X 16)))
+        (bcond! "ne" native)
+        (go-exit)
+        (deflabel! native)
+        (if vslot (slot-ld! 0 vslot) (ins! (list 'movz (X 0) (imm 0))))
+        (ins! (list 'sub (X 27) (X 20) (imm (* 8 record-words))))
+        (ins! (list 'ldr (X 16) (mem (X 27) (imm 0))))
+        (ins! (list 'ldr (X 20) (mem (X 27) (imm 8))))
+        (ins! (list 'ldr (X 21) (mem (X 27) (imm 16))))
+        (ins! (list 'ldr (X 17) (mem (X 27) (imm 24))))
+        (ins! (list 'str (X 17) (ctx env-cur-fn)))
+        (ins! (list 'ldr (X 17) (mem (X 27) (imm 32))))
+        (ins! (list 'str (X 17) (ctx env-sp)))
+        (ins! (list 'str (X 20) (ctx env-cur-slots)))
+        (ins! (list 'str (X 21) (ctx env-cur-base)))
+        (ins! (list 'str (X 27) (ctx env-arena)))
+        (ins! (list 'br (X 16)))))))
 
 (defn- back-edge!
   "The back edge to the label l with its poll (CR12-P9 (a), BACKEND-PILOT.md §14): x26 counted down, the branch taken while it is
@@ -592,7 +646,7 @@
             (if (= "native" (:native/op (ex-data x))) (refuse opname kd (.getMessage x)) (throw x))))
         (finish-op! op)))))
 
-(declare stmts! op!)
+(declare stmts! op! walk-ops direct-call!)
 
 (defn- value-region!
   "A value region's steps, then its yield's slot."
@@ -613,9 +667,9 @@
       (= code 0) nil
       (and *in-value* (or (= code 1) (>= code 16) (and (#{2 3} code) (not (get *jumps* (if (= 2 code) :brk :cont))))))
       (refuse opname nil "control out of a value region")
-      (= code 1) (exit! 1)
-      (= code 2) (if-let [l (:brk *jumps*)] (b! l) (exit! 1))
-      (= code 3) (if-let [l (:cont *jumps*)] (b! l) (exit! 1))
+      (= code 1) (return! :void nil)
+      (= code 2) (if-let [l (:brk *jumps*)] (b! l) (return! :void nil))
+      (= code 3) (if-let [l (:cont *jumps*)] (b! l) (return! :void nil))
       (>= code 16) (do (swap! *labels* update :used conj code) (b! (keyword (str "C" code))))
       :else (refuse opname nil "a jump of code " code))))
 
@@ -703,15 +757,99 @@
       cf.br (jump! opname (:label as))
       core.return (cond
                     *in-value* (refuse opname nil "a return in a value region")
-                    (empty? args) (exit! 1)
+                    (empty? args) (return! :void nil)
                     (seq as) (refuse opname nil "an aggregate's return")
-                    :else (exit! (new-exit! :ret op nil)))
+                    :else (return! (new-exit! :ret op nil) (slot-of (first args))))
       (core.call core.call-indirect)
-      (let [end (label!)] (exit! (new-exit! :step op end)) (deflabel! end))
+      (let [end (label!)
+            callee (when (and *ncall* (= opname 'core.call) (= #{:fn} (set (keys as))) (or (nil? res) (= :i rcls)))
+                     (when-let [c (get *callees* (lng (:fn as)))]
+                       (when (and (every? #{:i} ocls) (>= (count args) (count (:params c)))) c)))]
+        (if callee
+          (let [slow (label!)]
+            (direct-call! callee (lng (:fn as)) res args slow)
+            (b! end)
+            (deflabel! slow)
+            (exit! (new-exit! :step op end)))
+          (exit! (new-exit! :step op end)))
+        (deflabel! end))
       (scf.yield cf.indirect-br dc.capture dc.prompt) (refuse opname nil "outside the pilot")
       (if (seq rs) (refuse opname nil "regions") (table-op! op opts)))))
 
 (defn- stmts! [r] (doseq [o (region-ops r)] (op! o)))
+
+(defn- ld-off!
+  "r = [base + off] (off a multiple of 8): x17 the offset when it is too large (x16 may be in use)."
+  [r base off]
+  (if (<= 0 off 32760)
+    (ins! (list 'ldr (X r) (mem (X base) (imm off))))
+    (do (mov-imm! 17 off) (ins! (list 'ldr (X r) (mem (X base) (X 17)))))))
+
+(defn- direct-call!
+  "A native call within the unit (§15) of the function fid, its frame c: the arena's room and the C stack's checked as ci's
+  Call checks it, the arguments into the callee's parameter slots, the record at the arena's top, the callee's native entry
+  from the context's table (0 until Go checked it at its first entry: then, as on any check's failure, the call's evaluator
+  step at slow, nothing changed), the context made the callee's, the branch; the callee's return comes back here with the
+  value in x0."
+  [{:keys [NI frame params]} fid res args slow]
+  (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
+        size (* 8 (+ record-words NI))]
+    ;; the arena: t1 the callee's top
+    (if (<= size 4095) (ins! (list 'add (X t1) (X 27) (imm size))) (do (mov-imm! t1 size) (ins! (list 'add (X t1) (X 27) (X t1)))))
+    (ins! (list 'ldr (X t2) (ctx env-arena-lim)))
+    (ins! (list 'cmp (X t1) (X t2)))
+    (bcond! "hi" slow)
+    ;; the C stack (ci's Call): t3 = (sp - frame - 16) &^ 15, at least the stack's lowest address, below sp
+    (ins! (list 'ldr (X t2) (ctx env-sp)))
+    (mov-imm! t3 (+ frame 16))
+    (ins! (list 'subs (X t3) (X t2) (X t3)))
+    (bcond! "lo" slow)
+    (ins! (list 'and (X t3) (X t3) (imm -16)))
+    (ins! (list 'ldr (X 17) (ctx env-lo)))
+    (ins! (list 'cmp (X t3) (X 17)))
+    (bcond! "lo" slow)
+    ;; the arguments, the record (above the top: nothing changes until the branch)
+    (doseq [[a ps] (map vector args params)]
+      (let [r (alloc!)] (slot-ld! r (slot-of a)) (based! 'str r 27 (* 8 (+ record-words ps))) (release! r)))
+    (let [r (alloc!)]
+      (br! back (fn [off] (list 'adr (X r) (imm off))))
+      (ins! (list 'str (X r) (mem (X 27) (imm 0))))
+      (ins! (list 'str (X 20) (mem (X 27) (imm 8))))
+      (ins! (list 'str (X 21) (mem (X 27) (imm 16))))
+      (mov-imm! r *fid*)
+      (ins! (list 'str (X r) (mem (X 27) (imm 24))))
+      (ins! (list 'str (X t2) (mem (X 27) (imm 32))))
+      ;; the callee's entry
+      (ins! (list 'ldr (X 16) (ctx env-fntab)))
+      (ld-off! 16 16 (* 8 fid))
+      (cbz! 16 slow)
+      ;; the callee's frame
+      (ins! (list 'add (X 20) (X 27) (imm (* 8 record-words))))
+      (ins! (list 'mov (X 21) (X t3)))
+      (ins! (list 'mov (X 27) (X t1)))
+      (mov-imm! r fid)
+      (ins! (list 'str (X r) (ctx env-cur-fn)))
+      (ins! (list 'str (X 20) (ctx env-cur-slots)))
+      (ins! (list 'str (X 21) (ctx env-cur-base)))
+      (ins! (list 'str (X 21) (ctx env-sp)))
+      (ins! (list 'str (X 27) (ctx env-arena)))
+      (release! r))
+    (release! t1) (release! t2) (release! t3)
+    (ins! (list 'br (X 16)))
+    (deflabel! back)
+    (when res (slot-st! 0 (slot-of res)))))
+
+(defn callee-frame
+  "A code command's frame when it can be called natively (§15): every parameter an integer slot, no float slot, not variadic;
+  {:NI :frame :params}, else nil."
+  [op]
+  (let [as (:attrs (k/op-opts op))
+        ops (walk-ops (:regions (k/op-opts op)))
+        nI (count (filter (fn [o] (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))] (and r (= :i rc)))) ops))
+        ps (:params as)]
+    (when (and (zero? (lng (:nf as 0))) (zero? (lng (:variadic as 0)))
+               (every? (fn [p] (and (= 2 (count p)) (= :slot (first p)))) ps))
+      {:NI (+ (lng (:ni as)) nI) :ni (lng (:ni as)) :frame (lng (:frame as 0)) :params (mapv #(lng (second %)) ps)})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a code command: its registers (coreflat's assign: pre-order, a counter per class), its operations' pre-order indices,
@@ -766,24 +904,43 @@
                      {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
-              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{})]
-      (let [body (label!)]
+              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))]
+      (let [body (label!)
+            me (get *callees* (lng (:fn as)))]
         (deflabel! :start)
         (ins! (list 'mov (X 19) (X 0)))
-        (doseq [[i r] [[0 20] [1 21] [2 22] [3 23] [4 24] [5 25] [6 12] [7 13] [8 14] [9 5] [10 6] [11 7]]]
+        (doseq [[i r] [[env-cur-slots 20] [env-cur-base 21] [2 22] [3 23] [4 24] [5 25] [6 12] [7 13] [8 14] [9 5] [10 6] [11 7]]]
           (ins! (list 'ldr (X r) (mem (X 19) (imm (* 8 i))))))
         (ins! (list 'ldr (X 26) (mem (X 19) (imm (* 8 env-poll)))))
+        (ins! (list 'ldr (X 27) (mem (X 19) (imm (* 8 env-arena)))))
         (ins! (list 'ldr (X 16) (mem (X 19) (imm (* 8 env-resume)))))
         (br! :start (fn [off] (list 'adr (X 17) (imm off))))
         (ins! (list 'add (X 16) (X 17) (X 16)))
         (ins! (list 'br (X 16)))
+        ;; the native entry (§15): a native call's callee starts here, its context set by the caller; the poll (the countdown
+        ;; carried in x26 from the caller), then its own slots zeroed (ci's frame is fresh), then the body
+        (when me
+          (deflabel! :nentry)
+          (let [i (count @*exits*) after (label!)]
+            (swap! *exits* conj {:kind :yield :op -1 :resume after :name "yield"})
+            (when *entry-poll*
+              (ins! (list 'subs (X 26) (X 26) (imm 1)))
+              (br! after (fn [off] (list 'b.ne (imm off))))
+              (exit! (+ 2 i)))
+            (deflabel! after))
+          (let [ps (set (:params me))]
+            (doseq [s (range (:ni me)) :when (not (ps s))]
+              (if (<= (* 8 s) 32760)
+                (ins! (list 'str '(reg xzr) (mem (X 20) (imm (* 8 s)))))
+                (do (mov-imm! 16 (* 8 s)) (ins! (list 'str '(reg xzr) (mem (X 20) (X 16)))))))))
         (deflabel! body)
-        (stmts! (rs 0))
-        (exit! 0)
+        (binding [*callable* (boolean me)]
+          (stmts! (rs 0))
+          (return! :next nil))
         (let [{:keys [defs used]} @*labels*]
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
         (let [[forms offs] (layout @*items*)]
-          {:fn (lng (:fn as)) :ni ni :nI @nI :body (offs body)
+          {:fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1)
            :words (mapv (fn [[_ f]] [(encode-word f) f]) forms)
            :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)})))))
 
@@ -797,13 +954,17 @@
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
         tls (set (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x))] :when (= 2 (lng (:ro a)))] (lng (:static a))))
         sb (StringBuilder. "arbace-native 1 arm64\n")
-        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0})]
-    (binding [*tls* tls]
+        stats (atom {:accepted 0 :refused 0 :by-op {} :rows [] :words 0})
+        callees (if *ncall*
+                  (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
+                             [(lng (:fn (:attrs (k/op-opts x)))) c]))
+                  {})]
+    (binding [*tls* tls *callees* callees]
       (doseq [x forms :when (= 'core.code (k/op-name x))]
         (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
           (try
             (let [f (emit-code x)]
-              (.append sb (str "fn " fid " " (:nI f) " " (count (:words f)) " " (:body f) " " (count (:exits f)) " " fname "\n"))
+              (.append sb (str "fn " fid " " (:nI f) " " (count (:words f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f) "\n"))
               (doseq [[w form] (:words f)] (.append sb (format "w %08x %s\n" w (pr-str form))))
               (doseq [[i {:keys [kind op resume] xname :name}] (map-indexed vector (:exits f))]
                 (.append sb (str "x " (+ 2 i) " " (name kind) " " op " " (or resume -1) " " xname "\n")))
@@ -840,7 +1001,7 @@
   [ls how head]
   (case how
     :word (let [j (if head
-                    (first (keep-indexed (fn [i ^String l] (when (re-find (re-pattern (str "^w [0-9a-f]+ \\(" head " ")) l) i)) ls))
+                    (first (keep-indexed (fn [i ^String l] (when (re-find (re-pattern (str "^w [0-9a-f]+ \\(" (java.util.regex.Pattern/quote head) "[ )]")) l) i)) ls))
                     (inc (first (keep-indexed (fn [i ^String l] (when (.startsWith l "w ") i)) ls))))
                 _ (when-not j (refuse "native" nil "no word of " head))
                 [_ w & form] (str/split (ls j) #" ")]
@@ -855,7 +1016,9 @@
     "emit" (let [[_ unit image & more] args
                  without (when (= "--without" (first more)) (set (map symbol (str/split (second more) #","))))
                  t0 (System/nanoTime)
-                 st (binding [*poll* (not (some #{"--no-poll"} more))] (write-image! unit image without))]
+                 st (binding [*poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
+                              *ncall* (not (some #{"--no-ncall"} more))]
+                      (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list] args
                       ids (vec (keep (fn [^String l] (when-not (str/blank? l) (first (str/split l #"\t")))) (str/split-lines (slurp list))))
@@ -875,5 +1038,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
         (System/exit 2))))

@@ -9,7 +9,8 @@
 // CR12-P9's probe (BACKEND-PILOT.md §14): --gc-probe runs, beside the program, a goroutine calling runtime.GC() every 20 ms and
 // one ticking every millisecond, and writes on the standard error their longest wait; --native-poll-budget N sets the back
 // edges' countdown (coreflat.PollBudget; a huge one disables the poll, the control), --native-yield return a yield without
-// runtime.Gosched.
+// runtime.Gosched. --native-calls off: every call of a native function its evaluator step (no native call within the unit,
+// BACKEND-PILOT.md §15; the comparison).
 package main
 
 import (
@@ -43,7 +44,7 @@ func main() {
 	native, report := "", ""
 	gcProbe := false
 	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" ||
-		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield") {
+		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls") {
 		switch args[0] {
 		case "--gc-probe":
 			gcProbe = true
@@ -62,6 +63,12 @@ func main() {
 				internal(nil, "--native-yield: return or gosched")
 			}
 			coreflat.YieldGosched = args[1] == "gosched"
+			args = args[1:]
+		case "--native-calls":
+			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
+				internal(nil, "--native-calls: on or off")
+			}
+			coreflat.NativeCalls = args[1] == "on"
 			args = args[1:]
 		case "--nodes":
 			nodes = true
@@ -87,7 +94,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-poll-budget N] [--native-yield return|gosched]] [--gc-probe] FILE [ARG...]")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off]] [--gc-probe] FILE [ARG...]")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {

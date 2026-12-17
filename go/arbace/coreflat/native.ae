@@ -39,12 +39,24 @@
     ^{:tag int64} Yields
     ^{:tag (slice int64)} counts
     ^{:tag bool :doc "checked: its words checked by the decoder (at its first entry); bad: they failed, the evaluator runs it\n"} checked
-    ^{:tag bool} bad))
+    ^{:tag bool} bad
+    ^{:tag int :doc "NEntry is the native entry's offset (a native call's callee starts there, BACKEND-PILOT.md §15), -1 for none.\n"} NEntry
+    ^{:tag (* nativeBody) :doc "body is the function's attached body: its exits' evaluator steps.\n"} body
+    ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested))
 
 (go/type NativeImage "NativeImage is a native image: its functions by index, and the report's lines (a function's verdict a line).\n" (struct
     ^{:tag (map int (* nativeFn))} Fns
     ^{:tag (slice string)} Report
-    ^{:tag (slice (* nativeFn))} used))
+    ^{:tag (slice (* nativeFn))} used
+    ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15): set when a function passed its checks at its first entry from Go,\n0 before (a native call to it is then its evaluator step).\n"} fntab))
+
+(go/const ^{:doc "arenaWords is the native frames' stack's size in words (§15): the calls' records and the natively called frames' slots,\n8 MiB.\n"} arenaWords (<< 1 20))
+
+(go/var ^{:tag (slice uint64) :doc "arena is the native frames' stack (§15; the main thread's only: no native call once a second thread exists), made at\nthe first entry.\n"} arena)
+
+(go/var ^{:tag int :doc "arenaTop is the arena's first free word at Go's level: an activation (a native function entered from Go) starts there.\n"} arenaTop)
+
+(go/var ^{:tag bool :doc "NativeCalls: native calls within the unit (§15; tools/flatrun --native-calls off clears it: every call its evaluator\nstep, the comparison).\n"} NativeCalls true)
 
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
 
@@ -71,7 +83,10 @@
             (let [(values fid _) (strconv/Atoi (aget fs 1))
                   (values ni _) (strconv/Atoi (aget fs 2))
                   (values body _) (strconv/Atoi (aget fs 4))]
-              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6))))))
+              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1)))
+              (when (>= (len fs) 8)
+                (let [(values ne _) (strconv/Atoi (aget fs 7))]
+                  (set! (.-NEntry cur) ne)))))
           (case ["w"]
             (let [(values w err) (strconv/ParseUint (aget fs 1) 16 32)]
               (when (or (!= err nil) (== cur nil))
@@ -125,8 +140,19 @@
       (let [(values n err) (strconv/ParseInt (strings/TrimRight (subslice form (+ j 5)) ")") 10 64)]
         (return n (== err nil))))))
 
-(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): every backward branch of the function is a poll's, subs x26, x26, #1, then\nb.ne to its target, then movz x0, #CODE and ret, CODE a yield exit resuming at the target. The forms are the words (checkWords\nruns first), so a back edge without its poll is refused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
+(go/func checkPolls "checkPolls is the poll's check (CR12-P9 (a)): every backward branch of the function is a poll's, subs x26, x26, #1, then\nb.ne to its target, then movz x0, #CODE and ret, CODE a yield exit resuming at the target. Its native entry (§15), where a native\ncall's callee starts, is a poll too: subs x26, x26, #1, b.ne over the yield, movz x0, #CODE and ret, CODE a yield exit\nresuming after it. The forms are the words (checkWords runs first), so a back edge or a native entry without its poll is\nrefused, its function run on the evaluator.\n" ^string [^{:tag (* nativeFn)} f]
   (let [fs (.-Forms f)]
+    (when (>= (.-NEntry f) 0)
+      (let [i (/ (.-NEntry f) 4)
+            code -1]
+        (when (or (> (+ i 3) (- (len fs) 1)) (!= (aget fs i) "(subs (reg x26) (reg x26) (imm 1))") (!= (aget fs (+ i 1)) "(b.ne (imm 12))")
+                  (!= (aget fs (+ i 3)) "(ret)"))
+          (return (fmt/Sprintf "poll: the native entry at %d without its poll" (.-NEntry f))))
+        (when [(values n err) (fmt/Sscanf (aget fs (+ i 2)) "(movz (reg x0) (imm %d))" (addr code))] (or (!= err nil) (!= n 1))
+          (return (fmt/Sprintf "poll: the native entry's yield is %s" (aget fs (+ i 2)))))
+        (let [k (- code 2)]
+          (when (or (< k 0) (>= k (len (.-Exits f))) (not (.-Yield (aget (.-Exits f) k))) (!= (conv int (.-Resume (aget (.-Exits f) k))) (+ (.-NEntry f) 16)))
+            (return (fmt/Sprintf "poll: the native entry's exit %d is not a yield resuming after it" code))))))
     (range [i form fs]
       (let [(values off ok) (branchOff form)]
         (when (or (not ok) (> off 0))
@@ -148,6 +174,8 @@
     (range [id _ (.-Fns im)]
       (set! ids (append ids id)))
     (sortInts ids)
+    (when (> (len ids) 0)
+      (set! (.-fntab im) (make (slice uint64) (+ (aget ids (- (len ids) 1)) 1))))
     ;; the self-test first: add x0, x0, #1; ret
     (let [words (lit (slice uint32) 0x91000400 0xd65f03c0)
           offs (make (map int int))]
@@ -196,7 +224,7 @@
         (let [d (lit (slice string))]
           (range [_ kk ks]
             (set! d (append d (fmt/Sprintf "%s %d" kk (aget by kk)))))
-          (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields\n" (.-Fn f) (.-Name f) (len (.-Words f)) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f))))))
+          (.WriteString b (fmt/Sprintf "%d\t%s\tnative\t%d words, %d exits; %d entries, %d steps (%s); %d yields; %d nested\n" (.-Fn f) (.-Name f) (len (.-Words f)) (len (.-Exits f)) (.-Entries f) (.-Steps f) (strings/Join d ", ") (.-Yields f) (.-Nested f))))))
     (return (.String b))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -234,7 +262,8 @@
         (aset steps (.-Op x) st)))
     (set! (.-used im) (append (.-used im) f))
     (set! (.-counts f) (make (slice int64) (len (.-Exits f))))
-    (return (addr (lit nativeBody :f f :steps steps :eval s)))))
+    (set! (.-body f) (addr (lit nativeBody :f f :steps steps :eval s)))
+    (return (.-body f))))
 
 (go/type nativeBody "nativeBody is a code command's body run natively: its function, the evaluator's steps its exits run, the evaluator's\nbody (a label's entry, never met: no jump enters a function from outside).\n" (struct
     ^{:tag (* nativeFn)} f
@@ -252,12 +281,41 @@
     (aset env (+ k 1) (conv uint64 (- (len (.-B s)) 7)))
     (aset env (+ k 2) (- (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-B s) 0))))) (.-Base s)))))
 
+(go/func addrOf ^uint64 [^{:tag (* uint64)} p] (return (conv uint64 (conv uintptr (conv unsafe/Pointer p)))))
+
+(go/func nativeFrames "nativeFrames is the frames of a native call chain (§15) as the evaluator's steps need them: from the innermost (the\ncontext's words 17-19) through each call's record (its caller's slots, base and function) to the frame Go entered, fr,\ninnermost first, each one's Caller the next; their slots are the arena's, their bases and varargs areas ci's Call's.\n" ^{:tag (* ci/Frame)} [^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} fr]
+  (let [p (.-P (.-T fr))
+        slots (aget env 17)
+        base (aget env 18)
+        fid (aget env 19)
+        ^{:tag (* ci/Frame)} top nil
+        ^{:tag (* ci/Frame)} last nil]
+    (while (!= slots (aget env 0))
+      (let [cf (aget (.-Funcs p) (conv int fid))
+            nfr (addr (lit ci/Frame :Fn cf :T (.-T fr) :Base base :VA (+ base (bit-and-not (+ (.-FrameSize (.-Code cf)) 15) 15))))
+            rec (conv (* (array 6 uint64)) (conv unsafe/Pointer (conv uintptr (- slots 48))))]
+        (when (> (.-NI (.-Code cf)) 0)
+          (set! (.-I nfr) (unsafe/Slice (conv (* int64) (conv unsafe/Pointer (conv uintptr slots))) (.-NI (.-Code cf)))))
+        (if (== last nil)
+          (set! top nfr)
+          (set! (.-Caller last) nfr))
+        (set! last nfr)
+        (set! slots (aget rec 1))
+        (set! base (aget rec 2))
+        (set! fid (aget rec 3))))
+    (when (== last nil)
+      (return fr))
+    (set! (.-Caller last) fr)
+    (return top)))
+
 (go/method Run ^ci/Ctl [^{:tag (* nativeBody)} b ^{:tag (* ci/Frame)} fr]
   (let [f (.-f b)
-        p (.-P (.-T fr))
+        t (.-T fr)
+        p (.-P t)
         m (.-M p)
+        im Native
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
-        ^{:tag (array 17 uint64)} env (zero (array 17 uint64))]
+        ^{:tag (array 25 uint64)} env (zero (array 25 uint64))]
     (when (not (.-checked f))
       (set! (.-checked f) true)
       (let [why (checkWords f)]
@@ -265,7 +323,10 @@
           (set! why (checkPolls f)))
         (when (!= why "")
           (set! (.-bad f) true)
-          (.refuse Native f why))))
+          (.refuse im f why))
+        ;; checked: native calls may enter it (§15)
+        (when (and (== why "") (>= (.-NEntry f) 0) (< (.-Fn f) (len (.-fntab im))))
+          (aset (.-fntab im) (.-Fn f) (+ (conv uint64 (.-addr f)) (conv uint64 (.-NEntry f)))))))
     (when (.-bad f)
       (return (.Run (.-eval b) fr)))
     (inc! (.-Entries f))
@@ -276,36 +337,77 @@
       (aset env 2 (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-Statics p) 0)))))))
     (aset env 15 (conv uint64 (.-Body f)))
     (windows (subslice env 0) m)
-    (while true
-      (aset env 16 PollBudget)
-      (let [code ((.-entry f) (conv uintptr (conv unsafe/Pointer (addr (aget env 0)))))]
-        (runtime/KeepAlive fr)
-        (runtime/KeepAlive env)
-        (switch code
-          (case [0]
-            (return ci/CNext))
-          (case [1]
-            (return ci/CReturn)))
-        (let [x (addr (aget (.-Exits f) (- (conv int code) 2)))]
-          ;; a yield (CR12-P9): back in Go, a safe point; Gosched lets a stop-the-world or another goroutine in (§14: returning
-          ;; alone leaves too short a window in Go for the preemption signal to find)
-          (when (.-Yield x)
-            (inc! (.-Yields f))
-            (when YieldGosched
-              (runtime/Gosched))
-            (aset env 15 (.-Resume x))
-            (continue)))
-        (let [x (addr (aget (.-Exits f) (- (conv int code) 2)))
-              st (aget (.-steps b) (.-Op x))]
-          (inc! (.-Steps f))
-          (inc! (aget (.-counts f) (- (conv int code) 2)))
-          (when (.-Ret x)
-            (return (.Run (.-S st) fr)))
-          ((.-E st) fr)
-          ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing)
-          (when (.-Call x)
-            (windows (subslice env 0) m))
-          (aset env 15 (.-Resume x)))))
+    ;; the innermost frame, the activation's to begin with; the native calls' arena from its top at Go's level (§15)
+    (aset env 17 (aget env 0))
+    (aset env 18 (.-Base fr))
+    (aset env 19 (conv uint64 (.-Fn f)))
+    (aset env 22 (.-SP t))
+    (aset env 23 (.-Lo t))
+    (let [base arenaTop
+          ^{:tag uint64} a0 0]
+      (when (and NativeCalls (== (.-Sched (.-Sys p)) nil) (> (len (.-fntab im)) 0) (< base (- arenaWords 4096)))
+        (when (== arena nil)
+          (set! arena (make (slice uint64) arenaWords)))
+        (set! a0 (addrOf (addr (aget arena 0))))
+        (aset env 20 (+ a0 (conv uint64 (* 8 base))))
+        (aset env 21 (+ a0 (conv uint64 (* 8 arenaWords))))
+        (aset env 24 (addrOf (addr (aget (.-fntab im) 0)))))
+      (let [cur f]
+        (while true
+          (aset env 16 PollBudget)
+          (let [code ((.-entry cur) (conv uintptr (conv unsafe/Pointer (addr (aget env 0)))))
+                nested (!= (aget env 17) (aget env 0))]
+            (runtime/KeepAlive fr)
+            (runtime/KeepAlive env)
+            (set! cur f)
+            (when (or nested (!= (aget env 19) (conv uint64 (.-Fn f))))
+              (set! cur (aget (.-Fns im) (conv int (aget env 19))))
+              (when (or (== cur nil) (== (.-body cur) nil))
+                (panic (fmt/Sprintf "coreflat: native: an exit of function %d, not in the image" (aget env 19)))))
+            (when (or (== code 0) (== code 1))
+              (when nested
+                (panic "coreflat: native: a return to Go from a natively called frame"))
+              (when (!= a0 0)
+                (set! arenaTop base))
+              (if (== code 0)
+                (return ci/CNext)
+                (return ci/CReturn)))
+            (let [x (addr (aget (.-Exits cur) (- (conv int code) 2)))]
+              ;; a yield (CR12-P9): back in Go, a safe point; Gosched lets a stop-the-world or another goroutine in (§14: returning
+              ;; alone leaves too short a window in Go for the preemption signal to find)
+              (when (.-Yield x)
+                (inc! (.-Yields cur))
+                (when YieldGosched
+                  (runtime/Gosched))
+                (aset env 15 (.-Resume x))
+                (continue))
+              (let [st (aget (.-steps (.-body cur)) (.-Op x))
+                    sfr fr]
+                (when nested
+                  (set! sfr (nativeFrames (subslice env 0) fr))
+                  (inc! (.-Nested cur)))
+                (inc! (.-Steps cur))
+                (inc! (aget (.-counts cur) (- (conv int code) 2)))
+                ;; the evaluator's view of the innermost frame: its frame on top, the C stack's pointer, the arena's top for an
+                ;; activation the step makes
+                (set! (.-Top t) sfr)
+                (set! (.-SP t) (aget env 22))
+                (when (!= a0 0)
+                  (set! arenaTop (conv int (/ (- (aget env 20) a0) 8))))
+                (when (.-Ret x)
+                  (when (!= a0 0)
+                    (set! arenaTop base))
+                  (return (.Run (.-S st) fr)))
+                ((.-E st) sfr)
+                (aset env 22 (.-SP t))
+                (set! (.-Top t) fr)
+                ;; a call may have mapped memory or moved the heap: the windows again (a load's or store's step maps nothing); a
+                ;; second thread ends native calls (the arena is the main thread's)
+                (when (.-Call x)
+                  (windows (subslice env 0) m)
+                  (when (!= (.-Sched (.-Sys p)) nil)
+                    (aset env 21 0)))
+                (aset env 15 (.-Resume x))))))))
     (return ci/CNext)))
 
 (go/func windows "windows sets the context's four windows from the memory m: the stack's, the data's, the heap's, the read-only data's.\n" [^{:tag (slice uint64)} env ^{:tag (* crt/Mem)} m]
