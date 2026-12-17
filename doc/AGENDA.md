@@ -1,6 +1,6 @@
 # Agenda
 
-Where the work stands, as of the cut (2026-12-14). This file is rewritten as things change. The history is in
+Where the work stands (2026-12-17). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the cut, and in arbace-2026 (the end of this file).
 
 ## Now: GG5, the proof, then the tag `arbace-reaps-18-crops-v1`
@@ -11,27 +11,37 @@ arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (thi
 `arbace-2026-final` byte for byte; the trim) are done. Left:
 
 1. **GG5, the proof** (§7, shortened by §7.2: the user, 2026-12-14, no redundant tests): `bin/gate --full --clean --from
-   https://github.com/arbace/arbace.git`, the one whole run, its record `test/gate/clean-arbace-reaps-18-crops-v1.edn`; after a fix the
-   failed steps alone (`--only`); no essential gate before it. Its steps hold `test/reap/matrix.edn` and `test/crops/scores.edn` to the
-   records, which are the final tag's.
-   - The user chose the subsets (`GATE_CLEAN_ROTATION=0`, 2026-12-14). **The first run** (`a9dadc1c9`, 2026-12-14) stopped at its
-     second build, `javac-tool` (the own platform's empty module); a failed build leaves no record, so the next run is a whole one.
-     The fixes (branch `gg5-fix-1214`): the platform, and the audit's gaps found without a run (every build's trace, the toolchains'
-     pins, the libraries the crops' scripts source; the journal, 2026-12-15). **Waiting for the user:** the fixes to GitHub's main and
-     the second run.
-   - The builds alone take about 5.5 hours, cold and one at a time; 38 hours measured for 370 of 599 steps and parts (`bin/gate --full
-     --costs`), and most of the full tier's steps have not run as gate steps for three weeks or more, so failures are to be expected.
-2. **The tag `arbace-reaps-18-crops-v1`** on the proved commit, in place of GGS2's `arbace-great-great-v1` (the user,
-   2026-12-13), only on the user's word, as every GitHub tag, upload or release.
-3. **GG6, after the cut**: the branches ported (`git rebase --onto 3fc09232b8965f5c268b101e36567ce56a37487b arbace-2026-final BRANCH`, GGS21 (a)); the old worktrees
-   removed (after the grep of the caches and run scripts for their paths); the demos' URLs (kernel-demo, ghidra-demo: an Arbace
-   ref pinned there is arbace-2026's); the old local refs deleted; the Mac's clone on the new history (GGS19, GGS20).
+   https://github.com/arbace/arbace.git`, its record `test/gate/clean-arbace-reaps-18-crops-v1.edn`, whose steps hold
+   `test/reap/matrix.edn` and `test/crops/scores.edn` to the records.
+   - Runs so far (the journal, 2026-12-15 and 2026-12-17): the first (`a9dadc1c9`, 2026-12-14) stopped at its second build; the second
+     (`240e8b5ee`, 2026-12-15) at its sixth, the host's balloon under the run's cgroup; the third (`240e8b5ee`, 2026-12-15/17), whole,
+     could not give the tag (j2g-edge stale after the trim) and found 64 failing steps (and 79 it never reached), each fixed with its
+     proof on `gg5-fix-1216`, fast-forwarded onto main with the journal's entry of 2026-12-17.
+   - **The fourth whole run** (the user, 2026-12-16): on that commit, floor 56 GiB, cap 54 GiB, `GATE_MEM_BUDGET_GIB=52`, the host
+     frozen (no apk upgrade) while it runs (its start and end in the journal). No fifth run: a failure whose fix touches no shipped
+     code (arbace/, go/, overlay/, jdk/) is completed by a GT7 round (`--clean --tag arbace-reaps-18-crops-v1 --only failed`); the
+     known risk is two Bun TLS idle-timeout rows that hang about one run in ten (RISK-1 (a): classed :unstable in that round only if
+     they fail).
+2. **The tag `arbace-reaps-18-crops-v1`** on the proved commit, only on the user's word, as every GitHub tag, upload or release.
+3. **GG6, after the cut**: the branches ported (`git rebase --onto 3fc09232b8965f5c268b101e36567ce56a37487b arbace-2026-final BRANCH`,
+   GGS21 (a)); the old worktrees removed (after the grep of the caches and run scripts for their paths); the demos' URLs; the old local
+   refs deleted; the Mac's clone on the new history (GGS19, GGS20).
+4. **Right after the tag** (waiting on it, nothing merged before): the re-seed (stage 0 is c8aea390, printed at arbace-2026 a53c2f839:
+   the steps that evaluate a namespace changed since run on the gate's executable until then); the merges (the core: core-fix-1216,
+   core-k2-1216 with G6's va_list bridge in arbace/cpp/lower.ae, k2-r9-1217 and k2-sxj-1217, core-cr5-1216, core-cr6-1217,
+   cr6-p2-1217, cr6-cr4a-1217; C's runtime and folding: crt-nan-1216 (672), c-fold-1216 (673), c-nan-676-1217, crt-f16-678-1217,
+   c-sx-680-1217; 675's FMA slices: fma-goi, fma-scm, fma-py, fma-oi, fma-jsi, fma-math-1217, fma-scan-1217, fma-goimath-1217,
+   fma-jsi-bun-1217, fma-wai-1217, fma-ci-1217; jsi's 677: jsi-tls-677-1217, jsi-tls-d3-1217; wai-forms-1217; resolve-race-1216,
+   c-proto-1216; ci-run's :count 28 with all five C branches); this host's x86_64 runs for them: c2r's torture-execute
+   `--record` and compcert/benchmarksgame at core-k2-1216, cgo's `--record`, the fma checks' oracle `--record`s, goi's gate build and
+   checks, Bun's whole corpus at 677 and its glob-walk control's slow path (677-D4 (a): the limit 1,500 ms once it is measured).
 
 ## After the milestone, in rough order
 
 1. **The core** (doc/CORE-SURVEY.md): one representation expressive enough for every crop within bounded time and space (the user's
-   challenge, 2026-12-13); CRS1 (c) and CRS2 (b) decided, CRS3-CRS24 open. Its first input measured elsewhere is go-whim's graph (its
-   last section). The survey on definition hashes as build keys (the user, 2026-12-13) starts there.
+   challenge, 2026-12-13); D1-D4 ruled (doc/core/PLAN.md on the core branches; the journal, 2026-12-15 to 2026-12-17), CR0-CR6 and
+   CR10 built on branches. Its first input measured elsewhere is go-whim's graph (its last section). The survey on definition hashes
+   as build keys (the user, 2026-12-13) starts there.
 2. **The own native-ISA back end**, the long-term goal (the user, 2026-12-11; no Bun or Wasm back end for now).
 3. **The kernel-demo's K2** (c2r; doc/KERNEL-DEMO-SURVEY.md, KDS20-KDS24 adopted 2026-12-12); RF14a phase 3 (Rust's front compiled).
 4. **The entangled box**: its resolution discussed with the user (CLAUDE.md, "Parked and entangled"; doc/GREAT-GREAT-SURVEY.md §4.3,
@@ -94,7 +104,8 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **The box** (parked 2026-10-26) and **the UI experiments** (the macOS UI, the iOS app): left at the trim, to become projects of
   their own (doc/ARBACE-2026.md); the entangled rest deferred (above).
 - **No new crops** beyond MLIR, class files and JavaScript for a while (the user, 2026-12-08).
-- **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans): Swift, Lean 4, Mojo.
+- **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans): Swift, Lean 4, Mojo; Unison
+  (2026-12-13); Objective-C (2026-12-16).
 
 ## History (pointers)
 
