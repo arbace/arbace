@@ -3584,3 +3584,91 @@ objects; a world of more than one thread. The Scheme side runs on si's runtime, 
 seven calls the generated `I_` methods, its stream an own `bz_stream`, its blocks pinned, the GIL its `py/gil`), with test_bz2
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
+
+### 20.11 As built: CR8-B2's move, pybz2 on the boundary (queue 688, 2026-12-17)
+
+Built on branch `cr8-b2-688-1217` from `cr8-685-1217`'s a44f70fe2 (the VM, arm64, every probe under `ulimit -v` 8 GiB and
+GOMEMLIMIT 3 GiB, at most 2 threads). Each choice below carries its DECISION's recommendation; none is ruled.
+
+- **The glue**, `go/arbace/pybz2` (Modules/_bz2module.c's port, its names kept), calls libbzip2 only through the boundary unit
+  bzip2's generated imports (`corebound.Bzip2`'s `I_` methods): no call by name, no address made by the glue.
+  - The `bz_stream` is an `own` handle of the flat resource `bz_stream` (`New_bz_stream`), its fields read and written through
+    a view made at each entry, so a freed stream is refused at its next use; `next_in` and `next_out` are stored by the
+    handles of the pins they point into (`StoreAddr`), `next_in` read back as an offset within its pin.
+  - The caller's buffer (for the call), the decompressor's input buffer (an `own` pin while it holds unconsumed input) and
+    each block of the output buffer are Go arrays **pinned** into the world: libbzip2 reads and writes them in place, where
+    clib's glue copied each into C memory and out again. The blocks' sizes, and so libbzip2's calls, stay CPython's.
+  - **pyi's GIL is the boundary's `py/gil`**: every entry of the module (`enter`: the two constructors, `compress`, `flush`,
+    `decompress`) takes it, as its caller holds pyi's GIL; `BZ2_bzCompress` and `BZ2_bzDecompress` release it and take
+    `c/thread` around the call, as the boundary unit declares.
+  - A **trap** of the boundary is raised as `SystemError` with the boundary's message (688-2); the finalizers queue
+    `BZ2_bz*End` and the handles' drops for the next entry, a trap there unraisable (688-3).
+- **The world** (`openWorld`, `PYI_BZ2_WORLD`): `lib`, the default (688-1), is clib's program through the boundary
+  (`corebound.OpenStarted`, new: a world over a program already loaded and started), so pyi's AOT keeps bzip2 compiled by
+  cf2g; `nodes` is the node program on ci in a program of its own (`OpenNodes`); `unit` is the node program raised to a flat
+  unit on CR3's evaluator (`OpenUnit`), its text the file `PYI_BZ2_UNIT` names (`bin/core-kernel bound-raise bzip2 FILE`;
+  `bin/core-kernel bound-sample bzip2` keeps it at `.tmp/core-bound/bzip2.core`) (688-4).
+- **Retired** from the glue: clib's calls by name, the stream's raw loads and stores at offsets, the malloc'd copies of the
+  input (`cbytes`) and of the output blocks, the input buffer's C realloc and memmove (now Go's), `clib.Lib.Defer`. **Kept**:
+  `clib.Open`, which loads the library (compiled where the process links its cf2g package) for the default world.
+- **Where corebound goes**: corebound and coreflat (std, ci and crt only) go where pybz2 goes: `bin/pyi`'s runtime print, its
+  AOT module, its keys and its from-source rule; j2g's program packages; goi's table's `program-path?` (pybz2 is listed, its
+  imports compiled with it); the python steps' paths (test/gate/steps.edn).
+- **The proof here** (`go/arbace/pybz2/pybz2_test.go`, `go test ./pybz2`, which `bin/pyi runtime vet` runs): a round trip
+  (compressed in 1,000-byte pieces, decompressed 100 bytes at a time, the tail in `unused_data`); five controls through the
+  glue, each the glue's own bug made by hand and refused with the boundary's message, raised as SystemError, with no lock left
+  held and the module usable after (688-5):
+
+  | control | refused |
+  |---|---|
+  | a decompressor used after its stream was freed | `SystemError: _bz2.BZ2Decompressor.decompress: own handle N (bz_stream) used after it was freed` |
+  | a stream freed twice | `SystemError: _bz2.BZ2Compressor.__del__: own handle N (bz_stream) freed twice` |
+  | a pin used after its drop | `SystemError: _bz2.BZ2Decompressor.decompress: own handle N (pin) used after it was freed` |
+  | a library call without `py/gil` | `SystemError: bound.import BZ2_bzDecompress: called without lock py/gil held` |
+  | a finalizer's work that traps | unraisable; the next entry goes on |
+
+  Then the round trip and the controls again through `nodes` and `unit` (`PYI_BZ2_UNIT` set), their compressed bytes the
+  default world's byte for byte, and `PYI_BZ2_WORLD=bogus` and `unit` without its file refused by name. A probe of the module
+  compiled by pyi's AOT (levels 1 and 9 on empty, text and random inputs, incremental compression, `max_length` across two
+  streams and a tail, `max_length` 0, one byte at a time, every error message, pickling, `bz2.open` in text mode, `BZ2File`'s
+  seek, 200 objects finalized) prints CPython's output byte for byte through each world.
+- **Not here**: test_bz2 itself (the main host's, below); pyi on goi with stage 0, whose compiled py registers the compiled
+  (old) pybz2 until the next re-seed. `ARBACE_GOI_FROM_SOURCE=arbace/py,arbace/pybz2 bin/pyi run` finds no `_bz2` with the
+  old glue as with the new: py's package loader requires the table's namespace, not `require-source!`.
+
+**For the main host (x86_64)**: `bin/core-kernel bound && bin/core-kernel bound-sample && BOUND_VIA=clib,unit,nodes
+bin/core-kernel bound-sample bzip2`; `PYI_BZ2_UNIT=$PWD/.tmp/core-bound/bzip2.core bin/pyi runtime vet` (go test ./pybz2 with
+unit); then test_bz2 compiled against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5 `:pyio-size-type`), once a world:
+`PYI_BZ2_WORLD=nodes bin/pyi aot test/python/libtest_run.py test_bz2 SKIP` (OpenNodes), `PYI_BZ2_WORLD=unit
+PYI_BZ2_UNIT=$PWD/.tmp/core-bound/bzip2.core bin/pyi aot test/python/libtest_run.py test_bz2 SKIP` (OpenUnit), and the default,
+`bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`. The gate's build (`bin/arbace-go --gate-build`) compiles pybz2 with
+corebound and coreflat for the first time: its goi table and program packages are untested on the VM.
+
+**DECISION 688-1: pybz2's default world.**
+- (a) **clib's program through the boundary** (`OpenStarted`): cf2g's compiled bzip2 under pyi's AOT, the node program on ci
+  otherwise, so today's speed; `nodes` and `unit` by `PYI_BZ2_WORLD`.
+- (b) `OpenNodes`: ci's interpreter in every process, cf2g's translation unused (6 to 7 times slower compressing, the
+  survey's table).
+- (c) `OpenUnit`: CR3's evaluator, the raised unit's 7.5 MB of text read and loaded in every process that uses bz2.
+- *Recommended: (a).* Carried.
+
+**DECISION 688-2: a trap of the boundary inside pyi.**
+- (a) **SystemError with the boundary's message**, the module usable afterwards (a C fault included: clib ended the process).
+- (b) The process ended, as clib ends it on a C fault ("Fatal Python error").
+- *Recommended: (a).* Carried.
+
+**DECISION 688-3: a trap in a finalizer's queued work.**
+- (a) **Unraisable** (`sys.unraisablehook`, as CPython reports a dealloc's error), the entry that ran it going on.
+- (b) Raised by the entry that ran it.
+- *Recommended: (a).* Carried.
+
+**DECISION 688-4: where the unit world's text comes from.**
+- (a) **A file `PYI_BZ2_UNIT` names**, made by `bin/core-kernel bound-raise` (or kept by `bound-sample`).
+- (b) Raised by bin/pyi when `PYI_BZ2_WORLD=unit`, keyed by the node program's SHA-256 as bound-sample keeps it.
+- *Recommended: (a) now, (b)* if the unit world becomes a record's cell.
+
+**DECISION 688-5: the controls' home.**
+- (a) **pybz2's Go test** (`go test ./pybz2`, `bin/pyi runtime vet`): Python cannot reach a freed handle, so each control is
+  the glue's bug made by hand.
+- (b) A hidden module entry reachable from Python, for a lib-test row.
+- *Recommended: (a).* Carried.
