@@ -3,7 +3,8 @@
 # each TOOL of bin/lib/workdir-places.txt: a directory that holds something its checks did not put there is refused and kept (the
 # negative control), an absent, empty or marked one cleared and marked, one holding an earlier run's file cleared, TOOL's own
 # places cleared as they are; no `script` of the data removes "$work" another way, each `site` calls the guard; and repr-asm's
-# object-roundtrip refuses a foreign --work before it reads or builds anything (its control end to end). No build: seconds.
+# object-roundtrip refuses a foreign --work before it reads or builds anything (its control end to end); and test/js/workdir-test.bash
+# runs within it (bin/gate-tests runs test/gate/*-test.bash alone). No build: seconds.
 # Usage: test/gate/workdir-test.bash
 # needs: exe (repr-asm's control loads its libraries; the guard refuses before any tool runs)
 set -u
@@ -61,6 +62,10 @@ if [ -n "${ARBACE_HOST_EXE:-}" ]; then
 else
   echo "skip repr-asm's end-to-end control: ARBACE_HOST_EXE unset"
 fi
+
+# the JavaScript crop's own (test/js/workdir-test.bash: jsi_work_clear's sites in its scripts), run here so that bin/gate-tests runs it
+if bash "$root/test/js/workdir-test.bash" > "$w/js.out" 2>&1; then ok "test/js/workdir-test.bash: $(tail -1 "$w/js.out")"
+else bad "test/js/workdir-test.bash: $(grep '^FAIL' "$w/js.out" | head -3)"; fi
 
 [ $fail = 0 ] && echo "workdir-test: ok" || echo "workdir-test: FAILED"
 exit $fail
