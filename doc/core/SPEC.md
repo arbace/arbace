@@ -2915,3 +2915,170 @@ and the comments before a form are the form's predecessor's layer.
   units' (about 30% of their text).
 - *Recommended and carried: (a).*
 
+
+## 17. CR10: attachment, a crop's reader and printer over a pipe
+
+CR10 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17): **CRS19 (c)**, readers and printers as separately compiled crop
+programs attached as processes that speak CR6's encoded forms over a pipe; (a), the evaluated namespaces in the REPL's own
+process, kept for development; (b), compiled into the executable, for the core and its evaluator (doc/CORE-SURVEY.md §4.6).
+Queue 681. This section is the protocol (§17.1-§17.7), written before the pilot, then the pilot's record (§17.8 onwards).
+**Nothing in a DECISION block (§17.7) is taken**: what is built carries the recommendations, marked with their names.
+
+### 17.1 The parts
+
+- **The server**: a crop program, a process whose entry is `arbace.attach.server` with the crop's name (`-m arbace.attach.server
+  c`). It serves one crop's verbs, one request after the other, for as long as its standard input is open. Its standard output
+  carries the protocol and nothing else; its standard error is its log.
+- **The client**: `arbace.attach` in the REPL's process. `(attach :c)` starts a server and checks its hello; `(detach :c)`
+  stops it; `(attached)` lists the attachments; `(request :c REQ)` sends one request and returns its reply's value or throws.
+  `arbace.attach/read` routes a crop's read through its attachment when there is one, else runs the crop's reader in process
+  (§17.6).
+- **Which executable serves** (CR10-A4): the crop's compiled program when `ARBACE_ATTACH_<CROP>` names one (the main host's
+  build, §17.9), else the client's own executable (`ARBACE_HOST_EXE`, else `/proc/self/exe`) run with the server's entry: the
+  same protocol, the crop's namespaces as that executable loads them (compiled when it embeds them and the checkout's sources
+  are the same, else evaluated: `RT.load`'s `toolSource`).
+
+### 17.2 The frames
+
+```
+stream  := frame*
+frame   := length:u32 (little-endian) aeb:byte{length}        length ≥ 4, at most 2^30; an .aeb file of CR6 (§16.2)
+```
+
+Every message is one CR6 `.aeb` file (container 1), its units named as below, its dialects section naming the dialect
+`attach` at its version and the crop's forms dialect at its version (`c-forms`, `mlir`; `test/core/dialects.edn`). The length
+says where the message ends without parsing it (CR10-A1); the reader of a frame refuses a length out of range and a stream that
+ends inside a frame.
+
+### 17.3 The messages (dialect `attach`, version 1)
+
+Each message's first unit holds one map, its head; the units after it hold the large values, so that a crop's forms are units by
+CR6's rule (each with its keys) and a reader can decode one without the others (CR10-A5).
+
+| message | from | units |
+|---|---|---|
+| hello | server, once, first | `[:hello]` `{:protocol 1 :crop :c :verbs [:read :print] :pid N :root ROOT :key K}` |
+| request | client | `[:request]` `{:id N :verb V ...arguments}`, then the arguments' units (§17.4) |
+| reply | server | `[:reply]` `{:id N :status S ...}`, then the value's units (§17.4) |
+
+- `:id` counts the client's requests from 1; a reply answers the request just sent (one request at a time, CR10-A2), and a reply
+  whose `:id` is not that request's is refused (`:protocol`).
+- `:status :ok`: the verb's value, whole: a reader's error (C's `{:error [...]}`, `{:refused CLASS :message M}`, MLIR's
+  `{:error {:line :col :msg}}`, `{:custom ...}`) is a value like its forms, given as the in-process reader gives it.
+  `:status :thrown`: the verb threw; `{:message M :class C :data D}`, D the exception's data when it encodes, and the client
+  throws `ex-info` with M and D (CR10-A3 for what follows). `:status :unknown-verb`.
+- `:key` is the SHA-256 of the crop's reader's and printer's sources in the checkout the server reads (`:root`); the client
+  computes its own, and a server whose key or root differs is refused at the hello as a version mismatch (CR10-A9).
+
+### 17.4 A value as units
+
+A map value V of a reply (or a request's argument map) is written as: the head holds V without its `:forms` and `:units`;
+V's `:forms` (a vector of forms) is the unit `[:forms]`, its forms that unit's forms; each entry `NAME → U` of V's `:units` (C's
+header units) is the unit `[:unit NAME]`, whose forms are `U` without its `:forms` followed by `U`'s forms. The receiver puts V
+back from the head and those units. Every value keeps its metadata at every depth and its positions (CR6's tags 12 and 18), so
+the forms are the in-process reader's, `=` and printed, metadata included. A value that is not a map is the head's `:value`.
+
+The verbs of the pilots:
+
+| crop | verb | arguments | value |
+|---|---|---|---|
+| C | `:read` | `:path` (absolute, or relative to `:base`), `:base`, `:opts` (gcc's options as repr/c's `file-config` takes them), `:std` (the default standard), `:full`, `:musl` (musl's own configuration, `arbace.c.musl/config`), `:include-inside`, `:reentry`, `:asm-units` (repr/c's dynamic settings) | `arbace.repr.c/read-c`'s map |
+| C | `:print` | `:file-form`, `:forms` | the unit's C text (`arbace.repr.c/print-c`) |
+| MLIR | `:read-section` | `:text` | `arbace.repr.mlir/read-section`'s map (`:forms`, `:layer`; or `:custom`, `:error`) |
+| MLIR | `:print-section` | `:forms` | the section's generic print |
+| any | `:ping` | none | `:pong` |
+
+The server's controls (§17.5), refused unless the server runs with `ARBACE_ATTACH_CONTROLS=1` (CR10-A7): `:sleep` (`:ms`, then
+`:pong`), `:truncate` (half a reply's frame, then exit), `:garble` (a reply with one byte of its unit flipped), `:exit` (exit 3
+without a reply).
+
+### 17.5 Failures: refused, never a hang
+
+Every failure throws `ex-info` whose message begins `attach :CROP:` and whose data holds `:attach/crop`, `:attach/class`, the
+request's `:attach/id` and verb, and the server's last standard error (at most 4 KiB, kept by a thread that drains it):
+
+| class | when |
+|---|---|
+| `:start` | the server cannot be started, or no hello within the start-up deadline |
+| `:version` | the hello's container or dialect versions are not this client's (CR6's refusal, `enc/decode-file`), or its `:protocol`, `:crop`, `:root` or `:key` |
+| `:died` | the server's output ends between frames (its exit status named) |
+| `:truncated` | the output ends inside a frame (the bytes read and the length announced) |
+| `:malformed` | a frame's length out of range, or bytes CR6 refuses (a key, the digest, a tag, ...): CR6's message |
+| `:protocol` | a reply's `:id` not the request's, a unit a reply must have missing |
+| `:deadline` | no reply within the request's deadline (`:deadline-ms`, default 120 s; start-up 60 s; CR10-A6) |
+
+A thread reads the server's output frame by frame into a queue; the client waits on the queue with the deadline, so a server
+that hangs or writes half a frame costs the deadline, never more. After any failure the client stops the server (its process
+destroyed) and closes the attachment: a later request refuses (`:detached`) until `(attach :CROP)` again (CR10-A3). A request's
+`:thrown` is not a failure of the attachment: the server goes on.
+
+### 17.6 At the REPL
+
+`(arbace.attach/attach :c)` (options `{:exe PATH :deadline-ms N :start-ms N :env {...}}`), `(detach :c)`, `(attached)`.
+`(arbace.attach/read :c ARGS)` reads through the attachment when `:c` is attached, else in process with the same function the
+server runs (`arbace.attach.c/read-local`), so the two paths' values are comparable by construction. C's REPL reads its headers
+(`c/include`, `arbace.c.repl/include!`) through `arbace.attach/read`, so `(attach :c)` routes the REPL's C reads through the
+server.
+
+### 17.7 Decisions for the user (CR10-A1 to CR10-A9)
+
+None is taken; what is built carries each recommendation.
+
+**DECISION CR10-A1: the frame.**
+- (a) **A 4-byte little-endian length, then one `.aeb`**: the reader knows where a message ends before it decodes it, a
+  truncated message is told from a malformed one, and a corrupt message never desynchronizes the stream past its frame.
+- (b) No frame: the `.aeb`'s own header and section lengths delimit it (the reader parses the sections' framing as it reads).
+- (c) Text: one encoded message a line, base64.
+- *Recommended: (a).*
+
+**DECISION CR10-A2: requests in flight.**
+- (a) **One at a time**: a request, its reply, the next; `:id` checks the pairing. A crop program serves one REPL.
+- (b) Pipelined: several requests in flight, replies by `:id`, a server's own threads: faster for a corpus, more states.
+- *Recommended: (a)*; (b) when a corpus run measures the pipe's idle time worth it (run N servers instead, one per thread).
+
+**DECISION CR10-A3: after a failure.**
+- (a) **The server stopped and the attachment closed**; a later request refused until `(attach :CROP)` again. No request is
+  retried and no read silently changes path.
+- (b) A fresh server started on the next request (the failed request still refused).
+- (c) The in-process reader used for the failed request: never a refusal at the REPL, but two paths behind one name.
+- *Recommended: (a).* A corpus run attaches again itself, and says so in its counts.
+
+**DECISION CR10-A4: which executable serves.**
+- (a) **The crop's compiled program when `ARBACE_ATTACH_<CROP>` names one, else the REPL's own executable** running
+  `arbace.attach.server`: the protocol is the same, the light host serves while the compiled program is the main host's build.
+- (b) Only a compiled crop program: no attachment without the build.
+- *Recommended: (a).*
+
+**DECISION CR10-A5: a value's units.**
+- (a) **The head and the large values as units** (§17.4): a C read's header units are units by CR6's rule, keyed, decodable one
+  at a time.
+- (b) One unit holding the whole value: simplest, a large read one unit.
+- *Recommended: (a).*
+
+**DECISION CR10-A6: the deadlines.**
+- (a) **Start-up 60 s, a request 120 s, both per attachment and per request (`:deadline-ms`)**, the environment's
+  `ARBACE_ATTACH_DEADLINE_MS` and `ARBACE_ATTACH_START_MS` over the defaults.
+- (b) A deadline proportional to the request's size (bytes of the file).
+- *Recommended: (a)*; (b) if a corpus's largest files need it.
+
+**DECISION CR10-A7: the server's controls.**
+- (a) **Verbs of the server (`:sleep`, `:truncate`, `:garble`, `:exit`), refused unless `ARBACE_ATTACH_CONTROLS=1`**: the
+  negative controls run the real server and client.
+- (b) A separate fake server for the controls: the real server has no control verbs; the controls test a program that is not
+  the one attached.
+- *Recommended: (a).*
+
+**DECISION CR10-A8: the second crop.**
+- (a) **MLIR's reader** (`arbace.repr.mlir/read-section`): a reader of another kind than C's: text in (a section, no file
+  system, no preprocessor, no host configuration), its errors positions (`{:line :col :msg}`), its value a layer beside the
+  forms; and a crop path's namespaces (`arbace_crop_paths`), evaluated on every executable today, the case CRS19 (c) is for.
+- (b) Go's native reader: Go's `go/parser` compiled into the executable with goi's checker, its packages loaded through
+  `tamago/goroot` and `arbace.box.plan` (entangled, CLAUDE.md "Parked and entangled": no new code may depend on them).
+- *Recommended: (a).*
+
+**DECISION CR10-A9: a stale server.**
+- (a) **The hello's `:root` and `:key` (the SHA-256 of the crop's reader's sources in the checkout the server reads) the
+  client's own, else refused as `:version`**: a compiled program whose embedded sources differ reloads them from the checkout
+  (`toolSource`), so its key is the checkout's it reads; a server of another checkout is refused.
+- (b) No check beyond the dialects' versions.
+- *Recommended: (a).*
