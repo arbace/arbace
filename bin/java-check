@@ -38,6 +38,13 @@
 #                                 (a)), stdout with identity hash codes masked when the plain digest
 #                                 differs or only the masked runs agreed (JCS17 (b)); load-failed,
 #                                 fail, differ, timeout otherwise, stderr's first line the reason;
+#                        core     CR9b's pilot (queue 709, doc/core/SPEC.md §22): interp's run with the test's
+#                                 bodies lowered onto the core and run by its evaluator over jrt's machine
+#                                 (arbace.kernel.java: run.ae --core), judged as interp; from the committed
+#                                 forms alone, run alone (no other level), its tests test/java/core.txt's unless
+#                                 --only names others; a body the lowering refuses is core-refused, its node kind
+#                                 the reason (a recorded class, never a skip); ARBACE_CORE_CONTROL=KIND a negative
+#                                 control's wrong lowering (arbace.kernel.java's list), never --record'ed
 #                                 since F6 (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: F6", JCS95
 #                                 (c)) a test whose sources name javac's API (com.sun.tools.javac,
 #                                 com.sun.source, javax.tools, javax.lang.model,
@@ -1072,8 +1079,10 @@ run_actions() {
   local lcmd=(limited)
   test_wall "$(awk -F'\t' '$1 == "test" { print $2; exit }' "$p/plan.tsv")" && lcmd=(limited_cpu unlimited)
   # 612-1 (b): the interpreted runs' processors capped (interp_cpus), taskset between the limit and the executable
-  local pin=() cpus
-  if [ "$level" = interp ] && declare -F interp_cpus > /dev/null; then cpus=$(interp_cpus "$id"); [ -z "$cpus" ] || pin=(taskset -c "$cpus"); fi
+  local pin=() cpus core=()
+  if { [ "$level" = interp ] || [ "$level" = core ]; } && declare -F interp_cpus > /dev/null; then cpus=$(interp_cpus "$id"); [ -z "$cpus" ] || pin=(taskset -c "$cpus"); fi
+  # queue 709: the core level, run.ae --core CHECKOUT (the core's tables), the checkout's arbace.kernel on ARBACE_PATH
+  [ "$level" != core ] || core=(--core "$root")
   # JCS341 (a): jtreg's standard properties (jtreg_props), test.jdk WORK/no-jdk: no JDK on Arbace's side
   local tprops=() tbase=$jdktest
   [ "$(awk -F'\t' '$1=="root"{print $2}' "$p/plan.tsv")" != checkout ] || tbase=$root
@@ -1100,11 +1109,16 @@ run_actions() {
                && { [ -z "$fdir" ] || export ARBACE_PATH=$fdir; } \
                && { [ ! -f "$p/classes.dir" ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$(cat "$p/classes.dir"); } \
                && { fp=$(fw_path "$p/plan.tsv"); [ -z "$fp" ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$fp; } \
-               && { [ -z "${ARBACE_COVER_DIR:-}" ] || export $(cover_env "java-$level" "$id"); } && "${lcmd[@]}" "$lim" ${pin[@]+"${pin[@]}"} "$exe" "$root/test/java/run.ae" --load "$mode" "${fdir:--}" "${x[8]}" \
+               && { [ "$level" != core ] || export ARBACE_PATH=${ARBACE_PATH:+$ARBACE_PATH:}$root; } \
+               && { [ -z "${ARBACE_COVER_DIR:-}" ] || export $(cover_env "java-$level" "$id"); } && "${lcmd[@]}" "$lim" ${pin[@]+"${pin[@]}"} "$exe" "$root/test/java/run.ae" ${core[@]+"${core[@]}"} --load "$mode" "${fdir:--}" "${x[8]}" \
                -Dtest.src="$dir" -Dtest.classes="$work/classes/$id" "${tprops[@]}" -Djava.io.tmpdir="$tmp" ${props[@]+"${props[@]}"} -- "${x[@]:9}" \
                < "$work/empty" > "$p/out$i" 2> "$p/err$i") || st=$?
       ojr=""
-      if [ "$st" = 126 ] && grep -q '^java-check: load-failed: ' "$p/err$i"; then
+      if [ "$st" = 125 ] && [ "$level" = core ] && grep -q '^java-check: core-refused: ' "$p/err$i"; then
+        # queue 709: a body the lowering refused, its node kind the reason (CR9b-13 (a): a class, never a skip)
+        res="core-refused	$(grep -m1 '^java-check: core-refused: ' "$p/err$i" | sed 's/^java-check: core-refused: //' | tr '\t' ' ' | cut -c1-400)"
+        ojr=$res
+      elif [ "$st" = 126 ] && grep -q '^java-check: load-failed: ' "$p/err$i"; then
         res="load-failed	$(grep -m1 '^java-check: load-failed: ' "$p/err$i" | sed 's/^java-check: load-failed: //' | tr '\t' ' ' | cut -c1-400)"
         ojr=$res
       else
@@ -1628,6 +1642,12 @@ check_one() {
       fi ;;
   esac
   case ",$levels," in
+    *,core,*)
+      local t0=$SECONDS
+      run_actions core "$rexe" files "$forms"
+      echo $((SECONDS - t0)) > "$p/core.secs" ;;
+  esac
+  case ",$levels," in
     *,classes,*)
       rm -rf "$p/classes"; mkdir -p "$p/classes"
       st=0; (cd "$p/src" && "$root/bin/repr-java" javac "${classes_opts[@]}" -d "$p/classes" ${opts[@]+"${opts[@]}"} "${files[@]}") > "$p/javac.log" 2>&1 || st=$?
@@ -1781,7 +1801,7 @@ check() {
     return 2
   fi
   # the executable interprets and hosts j2g: the levels read, nread, classes, print and diagnostics need none
-  case ",$levels," in *,interp,*|*,compiled,*) rexe=$(run_exe) || return 1 ;; *) rexe=none ;; esac
+  case ",$levels," in *,interp,*|*,compiled,*|*,core,*) rexe=$(run_exe) || return 1 ;; *) rexe=none ;; esac
   # F6: the tool tests' executable and platform (interp)
   texe= tplatform=
   case ",$levels," in
@@ -1812,9 +1832,23 @@ check() {
   [ -z "$list" ] || pargs+=(--list "$list")
   [ -n "$only" ] && pargs+=(--only "$only")
   [ -n "$corpus" ] && pargs+=(--corpus "$corpus")
+  # queue 709: the core level alone, from the committed forms, its tests test/java/core.txt's (a partial run: its
+  # record updates their lines) unless --only names others; a control's run (ARBACE_CORE_CONTROL) is never recorded
+  local core_partial=""
+  case ",$levels," in *,core,*)
+    [ "$levels" = core ] || { echo "java-check: the core level runs alone (--levels core)" >&2; return 2; }
+    [ -z "$essential" ] || { echo "java-check: --essential is interp's; the core level's tests are test/java/core.txt's" >&2; return 2; }
+    if [ -n "$record" ] && [ -n "${ARBACE_CORE_CONTROL:-}" ]; then
+      echo "java-check: --record with ARBACE_CORE_CONTROL=$ARBACE_CORE_CONTROL: a control's wrong lowering is never recorded" >&2; return 2
+    fi
+    from_committed=1 core_partial=1
+    [ -n "$only$list" ] || pargs+=(--list "$root/test/java/core.txt") ;;
+  esac
   if [ -n "$essential" ]; then
     levels=interp from_committed=1
     pargs+=(--list "$root/test/java/essential.txt")
+  elif [ -n "$core_partial" ]; then
+    :
   else
     check_pin
     case ",$levels," in *,read,*|*,nread,*|*,interp,*|*,classes,*|*,compiled,*|*,diagnostics,*|*,print,*)
@@ -1824,7 +1858,7 @@ check() {
   fi
   # 612-1 (b): the interp level's processor cap is part of the run's terms: refuse rather than run uncapped when
   # taskset is missing (JAVA_CHECK_INTERP_CPUS=0 is the explicit off), so an uncapped run is never recorded by mistake
-  case ",$levels," in *,interp,*)
+  case ",$levels," in *,interp,*|*,core,*)
     if [ "${JAVA_CHECK_INTERP_CPUS:-8}" != 0 ] && ! command -v taskset > /dev/null; then
       echo "java-check: the interp level caps its runs' processors at JAVA_CHECK_INTERP_CPUS=${JAVA_CHECK_INTERP_CPUS:-8} by taskset (util-linux-misc), which is missing; install it, or set JAVA_CHECK_INTERP_CPUS=0 to run uncapped" >&2
       return 1
@@ -1882,7 +1916,7 @@ check() {
   local rargs=()
   [ -n "$record" ] && rargs+=(--record)
   [ -n "$essential" ] && rargs+=(--essential "$root/test/java/essential.txt")
-  { [ -n "$only" ] || [ -n "$list" ]; } && rargs+=(--partial)
+  { [ -n "$only" ] || [ -n "$list" ] || [ -n "$core_partial" ]; } && rargs+=(--partial)
   [ -n "$only$list" ] || [ -z "$corpus" ] || rargs+=(--corpora "$corpus")
   jc report "$ref" "$work" "$root/test/java/divergences.edn" "$root/test/java" "$levels" ${rargs[@]+"${rargs[@]}"} || return 1
   return "$errs"
