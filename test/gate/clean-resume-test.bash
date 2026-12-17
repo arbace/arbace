@@ -1,0 +1,144 @@
+#!/bin/bash
+# A failed clean run resumable (the user's ruling 3 of 2026-12-15; doc/GATE-SURVEY.md, "As built: the memory floor", ruling
+# 3): bin/gate's clean-record block (clean_record, clean_write, clean_stop, between its "clean-record" markers) and its EXIT
+# trap, run on fabricated logs of a clean run's inner gate (GATE_CLEAN_INNER=1), then test/gate/clean.ae's select and merge:
+#  1. run A stops before its end (a signal after c0 passed and c1 failed, c2 never started): the trap writes its record,
+#     :status :failed, :stopped saying so, the steps so far each with its outcome (makefile, b1, b2, c0 :pass, c1 :fail), c2
+#     absent, a measure a step did not leave nil (the record reads, every step a map of its keys)
+#  2. control: the trap as it was (the sampler's end alone) leaves no record of the same run
+#  3. A's record as the base of `--only failed` (bin/gate --clean --tag TAG --only failed: GT7's fix round): the builds the
+#     selected checks need run; c1 (failed) and c2 (never ran) run; c0 skipped on its clean pass (its material unchanged)
+#  4. run B (the rerun: c0 skipped, the rest passed) ends normally: clean_write merges it into the base: :status :passed, two
+#     :runs (A's :stopped and :failed, B's --only failed and its logs), each step naming the run it passed at (c0 :run 0; b1,
+#     b2, c1, c2 :run 1)
+#  5. a stop in B (an --only run) merges too: the base's passes kept, B's failure in its own run
+# Seconds, no build, no gate run. Usage: test/gate/clean-resume-test.bash
+# needs: exe (gate.clean on stage 0)
+set -u
+here=$(cd "$(dirname "$0")/../.." && pwd)
+: "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
+export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+t=$(mktemp -d "$TMPDIR/clean-resume-test.XXXXXX") || exit 2
+[ -n "${KEEP:-}" ] || trap 'rm -rf "$t"' EXIT
+n=0 bad=0
+ok() { n=$((n + 1)); echo "ok   $*"; }
+no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
+# the gate's own run (bin/gate --clean's variables) is not the fabricated one's
+unset GATE_CLEAN_INNER GATE_CLEAN_ONLY GATE_CLEAN_BASE GATE_CLEAN_LOGS_NAME GATE_CLEAN_LOGS_ROOT GATE_LANES GATE_CLEAN_ROTATION_STATUS \
+  GATE_CLEAN_ROTATION_EDN GATE_LOADS audit_step audit_all
+sed -n '/^# --- clean-record begin/,/^# --- clean-record end/p' "$here/bin/gate" > "$t/block.bash"
+grep -q '^clean_stop()' "$t/block.bash" || { echo "FAIL no clean-record block in bin/gate"; exit 1; }
+trap_now=$(grep -m1 "^trap 'st=\$?; kill \"\$sampler_pid\"" "$here/bin/gate")
+[ -n "$trap_now" ] || { echo "FAIL no EXIT trap with clean_stop in bin/gate"; exit 1; }
+
+# the toy table: a pre step, two builds, three checks (c0 and c2 on b1, c1 on b2)
+r=$t/root; mkdir -p "$r/test/gate"
+cat > "$r/test/gate/steps.edn" <<'EOF'
+{:groups {}
+ :steps
+ [{:name makefile :phase :pre :kind :always :cmd "true"}
+  {:name b1 :kind :build :mem-gib 1 :phase :build :cmd "true"}
+  {:name b2 :kind :build :mem-gib 1 :phase :build :cmd "true"}
+  {:name c0 :mem-gib 1 :phase :essential :needs [b1] :cmd "true"}
+  {:name c1 :mem-gib 1 :phase :essential :needs [b2] :cmd "true"}
+  {:name c2 :mem-gib 1 :phase :essential :needs [b1] :cmd "true"}]}
+EOF
+export GATE_STEPS=$r/test/gate/steps.edn ARBACE_GATE_STORE=$t/store
+# a plan's logs: plan.tsv (gate.clean's columns: NAME DECISION KEY PHASE CHAIN NEEDS ... USES KIND) and each check's material
+plan_logs() {  # plan_logs DIR C0-MATERIAL
+  local d=$1 m=$2; mkdir -p "$d/plan"
+  {
+    printf 'makefile\talways\t-\tpre\t-\t-\t-\t-\t1\t-\t-\t-\tevery run\t-\t-\t-\talways\t-\t-\ttrue\n'
+    for b in b1 b2; do printf '%s\tbuild\t-\tbuild\t-\t-\t-\t-\t1\t-\t-\t-\tneeded\t-\t-\t-\tbuild\t1\t-\ttrue\n' "$b"; done
+    printf 'c0\trun\tk0\tessential\tc0\tb1\t-\t-\t1\t-\t-\t-\tkey\t-\t-\t-\tcheck\t1\t-\ttrue\n'
+    printf 'c1\trun\tk1\tessential\tc1\tb2\t-\t-\t1\t-\t-\t-\tkey\t-\t-\t-\tcheck\t1\t-\ttrue\n'
+    printf 'c2\trun\tk2\tessential\tc2\tb1\t-\t-\t1\t-\t-\t-\tkey\t-\t-\t-\tcheck\t1\t-\ttrue\n'
+  } > "$d/plan.tsv"
+  printf 'file %s bin/c0\n' "$m" > "$d/plan/c0.inputs"; printf 'file 1 bin/c1\n' > "$d/plan/c1.inputs"; printf 'file 2 bin/c2\n' > "$d/plan/c2.inputs"
+  printf '{:gate "g"}\n' > "$d/hosts.edn"; printf '{:ok true}\n' > "$d/pins.edn"
+}
+# the steps' outcomes: NAME=STATUS... (a status file and, for a step that ran, its measures)
+outcomes() {
+  local d=$1 x; shift
+  for x in "$@"; do
+    echo "${x#*=}" > "$d/${x%%=*}.status"
+    case ${x#*=} in skip) ;; *) printf '{:wall-s 3 :cpu-s 1.5 :maxrss-kib 1024 :tree-peak-kib 2048 :wait-s 0 :inner-wait-s 0}\n' > "$d/${x%%=*}.mem" ;; esac
+  done
+}
+# a fabricated inner gate, in a subshell: bin/gate's block, its runner library's mem_of, the run's variables; then BODY
+inner() {  # inner LOGS COMMIT BODY...
+  local lg=$1 c=$2; shift 2
+  (
+    root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/mem-floor.bash"
+    mem_of() { sed -n "s/.*:$2 \([0-9.]*\).*/\1/p" "$logs/$1.mem" 2>"$logs/mem-of.err"; }
+    . "$t/block.bash"
+    logs=$lg full= mode=essential status=0 commit=$c start=$(date +%s) GATE_HEAVY_CMD=env lane_rule= sampler_pid=999999999
+    export GATE_CLEAN_INNER=1 GATE_CLEAN_TAG=toy GATE_MEM_BUDGET_GIB=52
+    declare -A key=([c0]=k0 [c1]=k1 [c2]=k2) kind=([makefile]=always [b1]=build [b2]=build [c0]=check [c1]=check [c2]=check) memgib=()
+    order=(makefile b1 b2 c0 c1 c2)
+    eval "$*"
+  )
+}
+
+# ---- 1. run A stops (a signal) after c0 passed and c1 failed
+A=$t/lr/aaaa.logs/gate; plan_logs "$A" 0; outcomes "$A" makefile=0 b1=0 b2=0 c0=0 c1=1
+rm -f "$A/b2.mem"   # (a step whose measures are missing: nil in the record)
+inner "$A" aaaa 'eval "$trap_now"; kill -TERM $BASHPID; sleep 5' > "$t/a.out" 2>&1
+rec=$A/clean-record.edn
+if [ -f "$rec" ] && grep -q '^ :status :failed' "$rec" && grep -q '^ :stopped "the run stopped (by a signal) before its end' "$rec" \
+   && grep -q '{:step "c0" :kind :check :status :pass :key "k0"' "$rec" && grep -q '{:step "c1" :kind :check :status :fail :exit 1' "$rec" \
+   && grep -q '{:step "b2" :kind :build :status :pass :key "" :wall-s nil :cpu-s nil' "$rec" && ! grep -q '"c2"' "$rec" \
+   && grep -q 'the clean run stopped (by a signal)' "$t/a.out"; then
+  ok "run A stopped by a signal: its record written, :failed, :stopped, c0 passed, c1 failed, c2 absent, b2's missing measures nil"
+else no "run A's record: $(cat "$t/a.out" "$rec" 2>&1 | head -30)"; fi
+
+# ---- 2. control: the trap as it was before (the sampler's end alone) leaves no record
+C=$t/lr/cccc.logs/gate; plan_logs "$C" 0; outcomes "$C" makefile=0 b1=0 b2=0 c0=0 c1=1
+inner "$C" cccc 'trap '"'"'kill "$sampler_pid" 2>"$logs/sampler.err"'"'"' EXIT; kill -TERM $BASHPID; sleep 5' > "$t/c.out" 2>&1
+[ ! -e "$C/clean-record.edn" ] && ok "control: the old trap leaves no record of the same stop" || no "control: a record without clean_stop"
+
+# ---- 3. --only failed on A's record: the selection
+base=$t/clean-toy.edn; cp "$rec" "$base"
+B=$t/lr/aaaa.logs.1/gate; plan_logs "$B" 0
+sel() { (root=$here; . "$here/bin/lib/tools.bash"; cd "$here" && arbace_tool -p "$here/test" -m gate.clean select "$here" "$1" "$base" "$t/lr" failed "$2"); }
+sel "$B" builds > "$t/sel-b.tsv" 2>&1; sb=$?
+sel "$B" checks > "$t/sel-c.tsv" 2>&1; sc=$?
+if [ $sb = 0 ] && [ $sc = 0 ] && grep -qP '^run\tb1\t' "$t/sel-b.tsv" && grep -qP '^run\tb2\t' "$t/sel-b.tsv" \
+   && grep -qP '^run\tc1\tfailed or not run clean at the base' "$t/sel-c.tsv" && grep -qP '^run\tc2\tfailed or not run clean at the base' "$t/sel-c.tsv" \
+   && grep -qP '^skip\tc0\tpassed clean at aaaa' "$t/sel-c.tsv"; then
+  ok "--only failed on the stopped run's record: c1 (failed) and c2 (never ran) rerun with the builds they need, c0 skipped on its clean pass"
+else no "the selection: $sb $sc: $(cat "$t/sel-b.tsv" "$t/sel-c.tsv")"; fi
+# (and c0's material changed since A: the selection refuses, as GT7's fix round does)
+B2=$t/lr2/gate; plan_logs "$B2" 9
+sel "$B2" checks > "$t/sel-x.tsv" 2>&1; sx=$?
+[ $sx = 1 ] && grep -q 'steps not selected have changed since their clean pass.* c0' "$t/sel-x.tsv" \
+  && ok "control: c0 changed since its clean pass, not selected: refused" || no "c0 changed: $sx $(cat "$t/sel-x.tsv")"
+
+# ---- 4. run B ends normally: the merged record
+outcomes "$B" makefile=0 b1=0 b2=0 c0=skip c1=0 c2=0
+export GATE_CLEAN_ONLY=failed GATE_CLEAN_BASE=$base GATE_CLEAN_LOGS_NAME=aaaa.logs.1
+inner "$B" bbbb 'eval "$trap_now"; clean_write; exit 0' > "$t/b.out" 2>&1
+m=$B/clean-record.edn
+runs=$(sed -n '/^ :runs/,/^ :steps/p' "$m" 2>/dev/null)
+if [ -f "$m" ] && grep -q '^ :status :passed' "$m" && grep -q '^ :commit "bbbb"' "$m" \
+   && [ "$(grep -c ':commit "' <<< "$runs")" = 2 ] \
+   && grep -q '{:commit "aaaa", .*:status :failed, .*:only "all", :logs "aaaa.logs", .*:stopped "the run stopped (by a signal)' <<< "$runs" \
+   && grep -q '{:commit "bbbb", .*:status :passed, .*:only "failed", :logs "aaaa.logs.1"' <<< "$runs" \
+   && grep -q '{:step "c0", .*:status :pass, .*:run 0}' "$m" \
+   && grep -q '{:step "c1", .*:status :pass, .*:run 1}' "$m" && grep -q '{:step "c2", .*:status :pass, .*:run 1}' "$m" \
+   && grep -q '{:step "b1", .*:run 1}' "$m" && grep -q '{:step "b2", .*:run 1}' "$m" && ! grep -q 'the clean run stopped' "$t/b.out"; then
+  ok "run B merged: :passed, two runs (A :failed and :stopped, B --only failed), c0 passed at run 0, b1 b2 c1 c2 at run 1"
+else no "the merged record: $(cat "$t/b.out"; cat "$m" 2>&1 | head -40)"; fi
+
+# ---- 5. a stop in an --only run merges too
+D=$t/lr/aaaa.logs.2/gate; plan_logs "$D" 0; outcomes "$D" makefile=0 b1=0 b2=1
+export GATE_CLEAN_LOGS_NAME=aaaa.logs.2
+inner "$D" dddd 'eval "$trap_now"; exit 1' > "$t/d.out" 2>&1
+m=$D/clean-record.edn
+if [ -f "$m" ] && grep -q '^ :status :failed' "$m" && grep -q '{:step "c0", .*:status :pass, .*:run 0}' "$m" \
+   && grep -q '{:step "b2", .*:status :fail, .*:run 1}' "$m" && grep -q '{:commit "dddd", .*:status :failed, .*:stopped "the run stopped (exit 1)' "$m"; then
+  ok "a stopped --only run merged: the base's passes kept (c0 at run 0), b2's failure in run 1, the run :stopped"
+else no "the stopped --only run: $(cat "$t/d.out"; cat "$m" 2>&1 | head -30)"; fi
+
+echo "clean-resume-test: $n checks, $bad failed"
+[ "$bad" = 0 ]

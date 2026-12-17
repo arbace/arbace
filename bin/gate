@@ -137,7 +137,10 @@
 #                                   from the run they passed at, .tmp/gate-clean/SHA.logs/gate/plan/), closed over :uses
 #                                   both ways; every other check skipped on its clean pass, and the run stopped when
 #                                   one of them changed since (its key is not the one it passed clean at): the rule
-#                                   that makes the merged record mean every step passed clean at its key
+#                                   that makes the merged record mean every step passed clean at its key; a run that stops before
+#                                   its end (a build or pre-step failed, a refusal, a signal) still writes its record from its
+#                                   EXIT trap (:status :failed, :stopped, its steps so far: the user's ruling 3 of 2026-12-15),
+#                                   so that --only failed resumes it
 #        bin/gate [--oracle] --pins [FILE]
 #                                   what a clean run takes from outside its clone, by its pins: TamaGo's go
 #                                   (seed/goroot.sha256), jdk26u's commit and its build tree's platform
@@ -1134,10 +1137,14 @@ clean_launch() {
     rm -rf "${dir:?}/.tmp/go-build"
     echo "   the clone kept (its Go cache removed): $dir; rm -rf it when done"
   fi
+  # (the user's ruling 3 of 2026-12-15: a failed run's record keeps its passed steps; the rerun of the rest is the user's word)
+  [ "$st" != 0 ] && [ -f "$root/test/gate/clean-$tag.edn" ] && [ -f "$dir/.tmp/gate/clean-record.edn" ] \
+    && echo "   its passed steps kept in the record; the rest, on the user's word: bin/gate$( [ -n "$full" ] && echo ' --full') --clean --tag $tag --only failed"
   if [ "$st" = 0 ]; then echo "== gate --clean passed ($(secs "$t0"))"; else echo "== gate --clean FAILED ($(secs "$t0"))"; fi
   return "$st"
 }
 
+# --- clean-record begin (test/gate/clean-resume-test.bash runs this block on fabricated logs)
 # clean_record: the clean run's record (test/gate/clean-TAG.edn, the Clojure reader's format): the
 # commit, the pins, the hosts' identities, and each step's key, outcome, wall and CPU seconds, peaks,
 # lock waits, audit and the programs its limits measured (GTS33 (a))
@@ -1167,13 +1174,18 @@ clean_record() {
   else
     printf ' :rotation {:status :%s}\n' "$rs"
   fi
+  # (the user's ruling 3 of 2026-12-15: a run that stopped before its end, clean_stop, says so; its steps so far below)
+  [ -n "${clean_stopped:-}" ] && printf ' :stopped %s\n' "$(printf '%s' "$clean_stopped" | sed 's/["\\]/\\&/g; s/^/"/; s/$/"/')"
   printf ' :pins %s\n' "$(cat "$logs/pins.edn" 2>"$logs/count.err" || echo nil)"
-  printf ' :hosts %s\n' "$(cat "$logs/hosts.edn")"
+  # (hosts.edn is the plan's: nil in a record of a run stopped before it)
+  printf ' :hosts %s\n' "$(cat "$logs/hosts.edn" 2>"$logs/count.err" || echo nil)"
   # GTS150 (a): the producers --only did not rerun whose outputs were copied from an earlier run's logs
   [ -s "$logs/reused.tsv" ] && printf ' :reused [%s]\n' "$(awk -F'\t' '{printf "%s{:step \"%s\" :from \"%s\"}", (NR > 1 ? " " : ""), $1, $2}' "$logs/reused.tsv")"
   printf ' :steps\n ['
   local first=1
-  for n in pins "${order[@]}"; do
+  # (a measure the step did not leave, a step not run: nil, so that the record reads as the map it says)
+  mv_of() { local x; x=$(mem_of "$1" "$2"); echo "${x:-nil}"; }
+  for n in pins ${order[@]+"${order[@]}"}; do
     [ -f "$logs/$n.status" ] || continue
     st=$(cat "$logs/$n.status"); ex=
     case $st in 0) s=:pass ;; skip) s=:skip ;; none) s=:not-needed ;; night) s=:night ;; covered) s=:covered ;; notrun*) s=:not-run ;; *) s=:fail ex=" :exit $st" ;; esac
@@ -1198,12 +1210,42 @@ clean_record() {
       lm="$lm :lane $(awk -v g="$mg" -v b="${GATE_LANE_BIG_GIB:-16}" 'BEGIN {print (g + 0 >= b + 0 ? 1 : 2)}') :start-s $(( $(cat "$logs/$n.start") - start ))"
     fi
     printf '{:step "%s" :kind :%s :status %s%s :key "%s" :wall-s %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s :wait-s %s :inner-wait-s %s :audit %s%s%s%s}' \
-      "$n" "${kind[$n]:-pre}" "$s" "$ex" "$k" "$(mem_of "$n" wall-s)" "$(mem_of "$n" cpu-s)" "$(mem_of "$n" maxrss-kib)" "$(mem_of "$n" tree-peak-kib)" \
-      "$(mem_of "$n" wait-s)" "$(mem_of "$n" inner-wait-s)" "$a" \
+      "$n" "${kind[$n]:-pre}" "$s" "$ex" "$k" "$(mv_of "$n" wall-s)" "$(mv_of "$n" cpu-s)" "$(mv_of "$n" maxrss-kib)" "$(mv_of "$n" tree-peak-kib)" \
+      "$(mv_of "$n" wait-s)" "$(mv_of "$n" inner-wait-s)" "$a" \
       "$( [ -f "$logs/$n.audit-aborts" ] && echo " :audit-aborts $(cat "$logs/$n.audit-aborts")")" "$prog" "$lm"
   done
   printf ']}\n'
 }
+# clean_write: the clean run's record into $logs/clean-record.edn, once (GATE_CLEAN_INNER alone); with --only (GT7's fix round)
+# merged with the base's (gate.clean merge: each step naming the run it passed at, :run of :runs)
+clean_written=
+clean_write() {
+  [ -n "${GATE_CLEAN_INNER:-}" ] && [ -z "$clean_written" ] || return 0
+  clean_written=1
+  clean_record > "$logs/clean-record.edn"
+  if [ -n "${GATE_CLEAN_ONLY:-}" ]; then
+    mv "$logs/clean-record.edn" "$logs/clean-record.run.edn"
+    arbace_tool -p "$root/test" -m gate.clean merge "$GATE_CLEAN_BASE" "$logs/clean-record.run.edn" "$GATE_CLEAN_ONLY" \
+      "${GATE_CLEAN_LOGS_NAME:-}" "$logs/clean-record.edn" "$root" | sed 's/^/   /'
+  fi
+}
+# clean_stop STATUS: the gate's EXIT trap (with the sampler's end). The user's ruling 3 of 2026-12-15: a clean run that stops
+# before its end (a build or a pre-step failed, the plan refused, --only's selection refused, a signal) still writes its record,
+# :status :failed and :stopped saying where, its steps so far each with its outcome, so that the launcher copies it to
+# test/gate/clean-TAG.edn and a later `bin/gate --clean --tag TAG --only failed` (on the user's word) reruns the steps that
+# failed or never ran and keeps the passed ones (GT7's fix round). A run killed by SIGKILL (or the host's reboot) leaves none
+clean_stop() {
+  local st=$1
+  [ -n "${GATE_CLEAN_INNER:-}" ] && [ -z "$clean_written" ] && [ -n "${logs:-}" ] && [ -d "$logs" ] || return 0
+  # (here only when the run did not reach its end: failed, whatever the status; every early exit of bin/gate is 1 or 2, and a
+  # signal's EXIT trap sees the last command's status, 0 as often as not, hence "by a signal")
+  status=1
+  local how="exit $st"; [ "$st" = 0 ] && how="by a signal"
+  clean_stopped="the run stopped ($how) before its end, $(date -u +%Y-%m-%dT%H:%M:%SZ); the steps not in :steps never ran"
+  clean_write
+  echo "   the clean run stopped ($how): its record so far written ($logs/clean-record.edn): resume with --only failed"
+}
+# --- clean-record end
 
 # GT8.4, GTS204 (a): the rotation's record complete (bin/gate --rotation-status; gate.plan's rotation-status): every
 # slice of every rotated part passed within the period, no file failed since
@@ -1421,7 +1463,7 @@ gate_prune --cheap | tail -1 | sed 's/^/   /'
 
 sampler &
 sampler_pid=$!
-trap 'kill "$sampler_pid" 2>"$logs/sampler.err"' EXIT
+trap 'st=$?; kill "$sampler_pid" 2>"$logs/sampler.err"; clean_stop "$st"' EXIT
 
 # GT7's fix round: a reducer's watchdog that found it stalled (tools/gateaudit/watch.go) left NAME.reduce.stalled
 # beside the step's FIFO and killed the step: said loudly in the summary, and the gate fails
@@ -1589,15 +1631,9 @@ deferred=$(deferred_count)
 peak=$(awk -F'\t' '$2 == "gate" && $3 > m {m = $3} END {print m + 0}' "$logs/mem.tsv" 2>"$logs/count.err")
 low=$(awk -F'\t' '$2 == "MemAvailable" && (m == "" || $3 < m) {m = $3} END {print m + 0}' "$logs/mem.tsv" 2>"$logs/count.err")
 echo "   $ran steps run, $skipped skipped$( [ "$nights" -gt 0 ] && echo ", $nights crop subsets deferred to the night's gate (their crop unchanged)")$( [ "$covers" -gt 0 ] && echo ", $covers essential checks covered by the full tier's (:subsumes)"); the gate's processes at most $(gib "$peak"), the host's MemAvailable at least $(gib "$low") (.tmp/gate/mem.tsv)"
-if [ -n "${GATE_CLEAN_INNER:-}" ]; then
-  clean_record > "$logs/clean-record.edn"
-  # --only: the record merged with the base's (the steps of earlier runs kept, each with its run)
-  if [ -n "${GATE_CLEAN_ONLY:-}" ]; then
-    mv "$logs/clean-record.edn" "$logs/clean-record.run.edn"
-    arbace_tool -p "$root/test" -m gate.clean merge "$GATE_CLEAN_BASE" "$logs/clean-record.run.edn" "$GATE_CLEAN_ONLY" \
-      "${GATE_CLEAN_LOGS_NAME:-}" "$logs/clean-record.edn" "$root" | sed 's/^/   /'
-  fi
-fi
+# the clean run's record (--only: merged with the base's, the steps of earlier runs kept, each with its run); a run that stops
+# before here writes it from the EXIT trap (clean_stop)
+clean_write
 # GD4 (GDS12 (a)): a run that left steps deferred for the disk passed nothing it did not run: incomplete, exit 3 (bin/night
 # fast-forwards nothing), never a failure of theirs
 if [ $status = 0 ] && [ "$deferred" -gt 0 ]; then

@@ -5377,3 +5377,24 @@ declaration and the budget, no `plan.tsv`, a 2 GiB step beside it not named; ski
 budget, nothing refused; `test/gate/steps.edn` within the default budget, all 594 steps and parts; its control, the table
 with the two old figures put back, refused at 52 naming exactly those two. `test/gate/lanes-test.bash`'s mem-check holds the
 new figures to the committed clean records.
+
+**Resumable failed clean runs** (ruling 3). What existed: GT7's fix round, `bin/gate --clean --tag TAG --only
+STEP,...|failed|changed`, reruns steps against the record `test/gate/clean-TAG.edn` and merges (each step's `:run`, an index
+of `:runs`); a check that fails does not stop a clean run, which writes its record (`:status :failed`) at its end. What was
+missing: a run that stopped before its end (a build or a pre-step failed: `bin/gate` exits at once; the plan refused;
+`--only`'s selection refused; a signal) wrote no record, so its passes were lost (GG5's second run: 11 passed steps, no
+record, no `--only`). Now the inner gate's EXIT trap (beside the sampler's end) calls `clean_stop`: when the record is not
+written yet it writes it, `:status :failed`, `:stopped "the run stopped (exit N | by a signal) before its end, DATE; the
+steps not in :steps never ran"`, each step so far with its outcome (a measure a step did not leave is `nil`, where the
+record had an empty value that misread the map), and under `--only` merges it into the base as the normal end does
+(`clean_write`, called once from either place; `gate.clean merge` carries a run's `:stopped` into its `:runs` entry). The
+launcher copies it to `test/gate/clean-TAG.edn` as before and names the next step, `bin/gate [--full] --clean --tag TAG
+--only failed`, which stays the user's word. That selection is unchanged: the steps that did not pass clean with their
+audit ok and those the record lacks (every step after the stop), closed over `:uses`, the builds the selected checks need
+made fresh in the new clone (a build is never resumed: the clone is fresh), every other check skipped on its clean pass
+and the run refused when one of them changed since; the merged record names the run each pass came from (`:run`). A
+SIGKILL (the cgroup's OOM killer on the gate's shell, the host's reboot) still leaves no record. `test/gate/clean-resume-test.bash`
+runs `bin/gate`'s clean-record block (between its markers) and its EXIT trap on fabricated logs: a run stopped by a signal
+after c0 passed and c1 failed (its record :failed and :stopped, c2 absent, missing measures nil; the control: the old trap
+writes nothing), `--only failed` on it (c1 and c2 with their builds rerun, c0 skipped; c0 changed since: refused), the
+rerun's normal end merged (:passed, c0 at run 0, the rest at run 1, run 0 :stopped), and a stopped `--only` run merged too.

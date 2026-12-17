@@ -680,7 +680,8 @@ Direction:
   `:clean`) and the builds published into the shared store and executables' directory (a pass there that is empty or
   does not read replaced, GTS80 (a); `record_pass` writes each file through a temporary name); `--clean --only
   STEP,...|failed|changed` reruns some steps into the record, a program host not built compared by its build's key
-  (GTS79 (b)); since GTS81 (a) each check family has a negative control, a case's run judged against another case's
+  (GTS79 (b)), and a clean run that stops before its end still writes its record so far from its EXIT trap (`:stopped`; the
+  user's ruling 3 of 2026-12-15, `test/gate/clean-resume-test.bash`); since GTS81 (a) each check family has a negative control, a case's run judged against another case's
   reference by the family's own judge, that must fail (`test/java/controls.edn`, `test/goi/controls.txt`,
   `test/clojure/controls.edn`, `test/oracle/controls.edn`, `test/diffcheck/controls.edn`): one that passes fails the
   step (doc/GATE-SURVEY.md, "As built: GTS72, GTS79-GTS82 (write-ahead)"; since GTS84-GTS86 also Java's diagnostics and
