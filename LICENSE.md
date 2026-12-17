@@ -99,7 +99,13 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
   (`abs.go`, `asin.go`, `conj.go`, `exp.go`, `isinf.go`, `isnan.go`, `log.go`, `phase.go`, `pow.go`, `sin.go`, `sqrt.go`,
   `tan.go`), edited (the edits in each package's documentation: the assembly dispatch taken out, unused functions left out, every
   floating-point product converted by `tools/fmacheck -w`) and converted by `bin/repr-go read --full`. `gomath/doc.go`'s text is
-  Arbace's, under the same license.
+  Arbace's, under the same license. Since slice 9 (675-M6 (d)) `go/arbace/gomath/` also holds `src/math`'s `acosh.go`, `cbrt.go`,
+  `erf.go`, `erfinv.go`, `expm1.go`, `gamma.go`, `j0.go`, `j1.go`, `jn.go`, `lgamma.go`, `log10.go`, `tan.go` and `tanh.go`, and
+  `asin.go`'s Acos and `exp.go`'s Exp2, edited the same way; and `go/arbace/gomath/gcamd64.ae` with `go/arbace/gomath/gcamd64/`,
+  goi's math: `exp.go` and `log.go` port `src/math/exp_amd64.s` (its method and constants from Naoki Shibata's SLEEF, which its
+  README places in the public domain, as the file's notice says) and `log_amd64.s` to Go, `acosh.go`, `asinh.go`, `erf.go`,
+  `erfinv.go`, `gamma.go`, `j0.go`, `j1.go`, `jn.go`, `lgamma.go`, `log10.go`, `pow.go`, `sinh.go` and `tanh.go` are gomath's
+  copies; `gcamd64/doc.go`'s and `gcamd64/gomath.go`'s text is Arbace's, under the same license.
 - Excerpts of Go's standard library in repr/go's cases, tests and spec: `test/repr/go/cases/s14_2_utf8.go`
   (`src/unicode/utf8/utf8.go`), `s14_3_sort.go` (`src/sort/sort.go`, `zsortinterface.go`), `s02_search.go` (`src/sort/search.go`),
   their converted `.ae` forms, `test/repr/go/convert/search.go` with the expected forms
