@@ -270,7 +270,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the loader
 
-(declare compile-block compile-fn)
+(declare compile-block compile-fn cr9b-step)
 
 (defn- opn [op] (str (k/op-name op)))
 (defn- results [op] (nth op 1))
@@ -301,6 +301,8 @@
         regs (regions-of op)
         d ((:defs cx) nm)]
     (when-not d (refuse nm " is no operation of the core's tables"))
+    ;; CR9b (queue 709): the Java forms' operations and attributes first (the section at the end), else CR9's
+    (or (cr9b-step cx op nm a rd rs regs)
     (case nm
       "core.const"
       (let [v (cond (:type a) (case (:type a)
@@ -437,12 +439,26 @@
                        (throw (if (instance? Throwable t) t (if (nil? t) (NullPointerException.) (class-cast t Throwable))))))))
 
       "dc.wind"
-      (let [[bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc cx :yield (when (= i 1) r)) (region-block rg) nil)) regs)]
+      ;; dc 5 (CR9b-7 (a)): the after region runs on every exit of the body (a yield, an abort, a return, a break or a
+      ;; continue out of it); an exit of the after region's own (a return, break, continue) replaces the pending one,
+      ;; the body's exception included (JLS 14.20.2), and an abort out of it replaces it as the throw does
+      (let [[bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc cx :yield (when (= i 1) r)) (region-block rg) nil)) regs)
+            exit? (fn [s] (and (some? s) (not (identical? s YIELD))))]
         (when-not (= 3 (count regs)) (refuse "dc.wind: three regions"))
         (fn [fr]
           ((:run bb) fr)
-          (let [s (try ((:run bo) fr) (finally ((:run ba) fr)))]
-            (if (identical? s YIELD) nil s))))
+          (let [after (volatile! false)
+                s (try ((:run bo) fr)
+                       (catch Throwable t
+                         (let [sa ((:run ba) fr)]
+                           (vreset! after true)
+                           (if (exit? sa) sa (throw t)))))]
+            (if @after
+              s
+              (let [sa ((:run ba) fr)]
+                (cond (exit? sa) sa
+                      (identical? s YIELD) nil
+                      :else s))))))
 
       "obj.closure"
       (let [cls (:clauses a)
@@ -465,7 +481,7 @@
                         (throw (arbace.lang.ArityException. (int (count args)) ^String fname)))))))
           nil))
 
-      (refuse "no step for " nm))))
+      (refuse "no step for " nm)))))
 
 (defn- compile-block
   "Block b in cx: {:run (fn [frame] signal) :args [SLOT ...]}; its arguments' slots defined first."
@@ -554,3 +570,381 @@
   "The root of the loaded unit's global nm (a NS/NAME)."
   [lu ^String nm]
   (when-let [^arbace.lang.Var v (get (:globals lu) nm)] (.getRawRoot v)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; CR9b (queue 709, doc/core/SPEC.md §24): the Java forms' operations, each a step as CR9's are, taken before them
+;; (cr9b-step: nil when the operation is CR9's alone). A Java unit (`unit.java`, load-java-unit) runs with :java true
+;; and a world (cx :world): the classes its members name, made by arbace.classes.interp (CR9b-1 (a)), resolved at a
+;; step's first run (CR9b-2 (a)), by arbace.kernel.java's functions:
+;;   :call   (fn [attrs n] (fn [^objects vs] value)): obj.call (vs the receiver first unless :static)
+;;   :alloc  (fn [class-name] (fn [] object)): obj.new {:class C}, C's initialization first (CR9b-10 (a))
+;;   :new    (fn [attrs] (fn [^objects vs] object)): obj.new {:member "C/<init>" :desc} of a class of the world
+;;   :get    (fn [attrs] (fn [o] value)), :set (fn [attrs] (fn [o v])): obj.get, obj.set (o nil when :static)
+;;   :class  (fn [name] [Class Klass]): obj.cast, obj.is, obj.array-new's :class, core.const's :class
+;;   :lambda (fn [attrs] (fn [closure] object)): obj.closure {:iface}, the closure an IFn of the SAM's arguments
+;; Values stay the runtime's boxes (CR9b-5 (a)): an i32 an Integer, i16 a Short, i8 a Byte, u16 a Character, f32 a
+;; Float, i1 a Boolean.
+
+(defn- exit? [s] (and (some? s) (not (identical? s YIELD))))
+
+(defn- jl ^long [x] (arbace.lang.Compiler$CF$Rt/toJ x))
+(defn- jd ^double [x] (arbace.lang.Compiler$CF$Rt/toD x))
+
+(def ^:private int-tys #{"i8" "i16" "u16" "i32" "i64"})
+(def ^:private float-tys #{"f32" "f64"})
+
+(defn- int-box
+  "A long as the box of integer type ty, narrowed (two's complement)."
+  [ty]
+  (case ty
+    "i64" (fn [^long x] (Long/valueOf x))
+    "i32" (fn [^long x] (Integer/valueOf (unchecked-int x)))
+    "i16" (fn [^long x] (Short/valueOf (unchecked-short x)))
+    "i8" (fn [^long x] (Byte/valueOf (unchecked-byte x)))
+    "u16" (fn [^long x] (Character/valueOf (unchecked-char x)))
+    (refuse "an integer type " ty)))
+
+(defn- float-box [ty]
+  (case ty
+    "f64" (fn [^double x] (Double/valueOf x))
+    "f32" (fn [^double x] (Float/valueOf (unchecked-float x)))
+    (refuse "a float type " ty)))
+
+(defn- fmod
+  "Java's % of doubles (C's fmod): the remainder of the truncated quotient, exact, its sign the dividend's."
+  ^double [^double a ^double b]
+  (cond
+    (or (Double/isNaN a) (Double/isNaN b) (Double/isInfinite a) (== b 0.0)) Double/NaN
+    (Double/isInfinite b) a
+    (== a 0.0) a
+    :else (let [r (.doubleValue (.remainder (java.math.BigDecimal. a) (java.math.BigDecimal. b)))]
+            (if (== r 0.0) (if (neg? a) -0.0 0.0) r))))
+
+(defn- arith-ex [^String m] (ArithmeticException. m))
+
+(defn- java-num-int
+  "num.int at an integer type (num 6): i32 and i64 (i8, i16 and u16 are conversions' targets alone); :overflow
+  \"wrap\" or \"trap\"; a zero divisor raises ArithmeticException with :div-zero's message (Java's \"/ by zero\"),
+  else Numbers'; a shift's count masked to the type's width (:mask true, Java's; i32 always); MIN / -1 wraps."
+  [{:keys [op ty overflow div-zero mask]}]
+  (let [trap (= overflow "trap")
+        w (int-box ty)
+        i32 (= ty "i32")
+        bits (if i32 31 63)
+        zmsg (or div-zero "Divide by zero")
+        fit (fn [^long x] (if (and trap i32 (not= x (long (unchecked-int x)))) (throw (arith-ex "integer overflow")) x))
+        cnt (fn [b] (let [n (jl b)] (if (or mask i32) (bit-and n bits) n)))]
+    (when-not (#{"i32" "i64"} ty) (refuse "num.int :ty " ty))
+    (case op
+      "add" (if (and trap (not i32)) (fn [a b] (w (+ (jl a) (jl b)))) (fn [a b] (w (fit (unchecked-add (jl a) (jl b))))))
+      "sub" (if (and trap (not i32)) (fn [a b] (w (- (jl a) (jl b)))) (fn [a b] (w (fit (unchecked-subtract (jl a) (jl b))))))
+      "mul" (if (and trap (not i32)) (fn [a b] (w (* (jl a) (jl b)))) (fn [a b] (w (fit (unchecked-multiply (jl a) (jl b))))))
+      "div" (fn [a b] (let [x (jl a) y (jl b)]
+                        (cond (zero? y) (throw (arith-ex zmsg))
+                              (== y -1) (w (fit (unchecked-negate x)))
+                              :else (w (quot x y)))))
+      "rem" (fn [a b] (let [x (jl a) y (jl b)]
+                        (cond (zero? y) (throw (arith-ex zmsg))
+                              (== y -1) (w 0)
+                              :else (w (rem x y)))))
+      "neg" (fn [a] (w (fit (unchecked-negate (jl a)))))
+      "inc" (fn [a] (w (fit (unchecked-inc (jl a)))))
+      "dec" (fn [a] (w (fit (unchecked-dec (jl a)))))
+      "and" (fn [a b] (w (bit-and (jl a) (jl b))))
+      "or" (fn [a b] (w (bit-or (jl a) (jl b))))
+      "xor" (fn [a b] (w (bit-xor (jl a) (jl b))))
+      "not" (fn [a] (w (bit-not (jl a))))
+      "andnot" (fn [a b] (w (bit-and (jl a) (bit-not (jl b)))))
+      "shl" (fn [a b] (w (bit-shift-left (jl a) (cnt b))))
+      "shr" (fn [a b] (w (bit-shift-right (jl a) (cnt b))))
+      "ushr" (if i32
+               (fn [a b] (w (unsigned-bit-shift-right (bit-and (jl a) 0xFFFFFFFF) (cnt b))))
+               (fn [a b] (w (unsigned-bit-shift-right (jl a) (cnt b)))))
+      (refuse "num.int :op " op))))
+
+(defn- java-num-float
+  "num.float at f32 or f64: each operation rounded to its type, never contracted; rem Java's (fmod)."
+  [{:keys [op ty]}]
+  (let [w (float-box ty)]
+    (case op
+      "add" (fn [a b] (w (+ (jd a) (jd b))))
+      "sub" (fn [a b] (w (- (jd a) (jd b))))
+      "mul" (fn [a b] (w (* (jd a) (jd b))))
+      "div" (fn [a b] (w (/ (jd a) (jd b))))
+      "rem" (fn [a b] (w (fmod (jd a) (jd b))))
+      "neg" (fn [a] (w (- (jd a))))
+      "inc" (fn [a] (w (+ (jd a) 1.0)))
+      "dec" (fn [a] (w (- (jd a) 1.0)))
+      (refuse "num.float :op " op))))
+
+(defn- java-num-cmp
+  "num.cmp: lt le gt ge eq ne of integers (any integer type, u16 by its code), floats (NaN compares false, ne true)
+  and i1 (eq, ne); a Boolean."
+  [{:keys [op ty]}]
+  (cond
+    (int-tys ty) (case op "lt" (fn [a b] (< (jl a) (jl b))) "le" (fn [a b] (<= (jl a) (jl b)))
+                         "gt" (fn [a b] (> (jl a) (jl b))) "ge" (fn [a b] (>= (jl a) (jl b)))
+                         "eq" (fn [a b] (== (jl a) (jl b))) "ne" (fn [a b] (not (== (jl a) (jl b))))
+                         (refuse "num.cmp :op " op))
+    (float-tys ty) (case op "lt" (fn [a b] (< (jd a) (jd b))) "le" (fn [a b] (<= (jd a) (jd b)))
+                           "gt" (fn [a b] (> (jd a) (jd b))) "ge" (fn [a b] (>= (jd a) (jd b)))
+                           "eq" (fn [a b] (== (jd a) (jd b))) "ne" (fn [a b] (not (== (jd a) (jd b))))
+                           (refuse "num.cmp :op " op))
+    (= ty "i1") (case op "eq" (fn [a b] (= (boolean a) (boolean b))) "ne" (fn [a b] (not= (boolean a) (boolean b)))
+                      (refuse "num.cmp :op " op " :ty i1"))
+    :else (refuse "num.cmp :ty " ty)))
+
+(defn- d2l ^long [^double d]
+  (cond (Double/isNaN d) 0 (>= d 9.223372036854775807E18) Long/MAX_VALUE (<= d -9.223372036854775808E18) Long/MIN_VALUE
+        :else (long d)))
+(defn- d2i ^long [^double d]
+  (cond (Double/isNaN d) 0 (>= d 2147483647.0) 2147483647 (<= d -2147483648.0) -2147483648 :else (long d)))
+
+(defn- java-num-conv
+  "num.conv between Java's primitive types: widening and narrowing (two's complement), int to float rounded to nearest,
+  a float to an integer type saturating with NaN to 0 (:sat true, JLS 5.1.3: to int or long, then narrowed)."
+  [{:keys [from ty sat]}]
+  (cond
+    (and (int-tys from) (int-tys ty)) (let [w (int-box ty)] (fn [a] (w (jl a))))
+    (and (int-tys from) (float-tys ty)) (if (= ty "f32")
+                                          (fn [a] (Float/valueOf (float (jl a))))
+                                          (fn [a] (Double/valueOf (double (jl a)))))
+    (and (float-tys from) (float-tys ty)) (let [w (float-box ty)] (fn [a] (w (jd a))))
+    (and (float-tys from) (int-tys ty))
+    (do (when-not sat (refuse "num.conv " from " to " ty " without :sat"))
+        (let [w (int-box ty)]
+          (if (= ty "i64") (fn [a] (w (d2l (jd a)))) (fn [a] (w (d2i (jd a)))))))
+    :else (refuse "num.conv " from " to " ty)))
+
+(def ^:private prim-classes {"int" Integer/TYPE "long" Long/TYPE "short" Short/TYPE "byte" Byte/TYPE "char" Character/TYPE
+                             "boolean" Boolean/TYPE "float" Float/TYPE "double" Double/TYPE "void" Void/TYPE})
+
+(defn- world-class
+  "[Class Klass] of class name nm (Class.getName's: java.lang.String, [I, int) in cx's world, else the runtime's."
+  [cx ^String nm]
+  (or (when-let [c (prim-classes nm)] [c nil])
+      (if-let [w (:world cx)] ((:class w) nm) [(class-named nm) nil])))
+
+(defn- writer
+  "A function of the frame and a value writing value nm's slot (a place, place.set)."
+  [fs nm]
+  (let [[d i] (where fs nm)]
+    (fn [^objects fr v] (loop [^objects f fr d d] (if (zero? d) (aset f (int i) v) (recur (aget f 0) (dec d)))))))
+
+(defn- array-index [a i]
+  (when (nil? a) (throw (NullPointerException.)))
+  (let [n (java.lang.reflect.Array/getLength a) k (jl i)]
+    (when-not (and (>= k 0) (< k n))
+      (throw (ArrayIndexOutOfBoundsException. (str "Index " k " out of bounds for length " n))))
+    (int k)))
+
+(defn- compile-java-fn
+  "Block b, a Java method's region or a closure's clause, as a function: {:invoke (fn [parent ^objects args] value)}, its
+  frame's slot 0 parent; its block's arguments the arguments; its value its core.return's, nil when it ends."
+  [cx b]
+  (let [fs (new-fs (:fs cx))
+        cx' (assoc cx :fs fs :yield nil :loop nil :labels nil)
+        cb (compile-block cx' b nil)
+        slots (:args cb)
+        n (count slots)
+        size-box (:n fs)
+        run (:run cb)]
+    {:n n
+     :invoke (fn [parent ^objects args]
+               (when-not (= n (alength args)) (refuse "a Java region of " n " arguments called with " (alength args)))
+               (let [^objects fr (object-array @size-box)]
+                 (aset fr 0 parent)
+                 (dotimes [i n] (aset fr (int (slots i)) (aget args i)))
+                 (let [s (run fr)]
+                   (cond (identical? s RETURN) (aget fr 1)
+                         (or (nil? s) (identical? s YIELD)) nil
+                         :else (refuse "a Java region left by " s)))))}))
+
+(defn- run-region
+  "A step running compiled block b, its yield its value (in slot r), a signal passed on."
+  [b]
+  (fn [fr] (let [s ((:run b) fr)] (if (identical? s YIELD) nil s))))
+
+(defn- cr9b-step
+  "Operation op's step when it is the Java forms' (an operation or an attribute CR9 does not take), else nil."
+  [cx op nm a rd rs regs]
+  (let [r (first rs) fs (:fs cx) w (:world cx) java (:java cx)
+        put (fn [^objects fr v] (when r (aset fr (int r) v)) nil)
+        lazy (fn [f] (let [d (delay (f))] (fn [] @d)))]
+    (case nm
+      ;; a class literal (CR9's :class) of the world's classes
+      "core.const" (when (and (:class a) w) (let [c (lazy #(first (world-class cx (:class a))))] (fn [fr] (put fr (c)))))
+
+      "core.return"
+      (when (empty? rd) (fn [^objects fr] (aset fr 1 nil) RETURN))
+
+      ;; places (CR9b-3 (a), the flat dialect's operations): a frame slot no closure writes
+      "place.local" (let [x (first rd)] (fn [fr] (put fr (when x (x fr)))))
+      "place.get" (let [x (first rd)] (fn [fr] (put fr (x fr))))
+      "place.set" (let [wr (writer fs (first (operands op))) v (second rd)]
+                    (fn [fr] (let [x (v fr)] (wr fr x) (put fr x))))
+
+      ;; labels (CR9b-6 (a))
+      "scf.block"
+      (let [brk (Object.)
+            b (compile-block (-> cx (assoc :yield r) (assoc-in [:labels (:label a)] {:brk brk :slot r}))
+                             (region-block (first regs)) nil)]
+        (fn [fr] (let [s ((:run b) fr)] (if (or (identical? s YIELD) (identical? s brk)) nil s))))
+
+      "scf.break"
+      (let [{:keys [brk slot]} (or (get-in cx [:labels (:label a)]) (refuse "scf.break to " (pr-str (:label a)) ", no such label around"))
+            x (first rd)]
+        (fn [^objects fr] (when slot (aset fr (int slot) (when x (x fr)))) brk))
+
+      "scf.loop"
+      (when (:label a)
+        (let [b (region-block (first regs))
+              _ (when-not (= (count (block-args b)) (count rd)) (refuse "scf.loop: " (count rd) " values for " (count (block-args b)) " arguments"))
+              brk (Object.) cont (Object.) args (atom nil)
+              cb (compile-block (-> cx (assoc :yield r) (assoc-in [:labels (:label a)] {:brk brk :slot r :cont cont :args args}))
+                                b :loop)
+              slots (:args cb) n (count rd)]
+          (reset! args slots)
+          (fn [^objects fr]
+            (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (slots i)) (vs i))))
+            (loop [] (let [s ((:run cb) fr)]
+                       (cond (or (identical? s CONTINUE) (identical? s cont)) (recur)
+                             (or (identical? s YIELD) (identical? s brk)) nil
+                             :else s))))))
+
+      "scf.continue"
+      (when (:label a)
+        (let [{:keys [cont args]} (or (get-in cx [:labels (:label a)]) (refuse "scf.continue to " (pr-str (:label a)) ", no such loop around"))
+              n (count rd)]
+          (when-not cont (refuse "scf.continue to " (pr-str (:label a)) ": a block, no loop"))
+          (fn [^objects fr]
+            (let [vs (mapv #(% fr) rd) sl @args]
+              (when-not (= n (count sl)) (refuse "scf.continue: " n " values for " (count sl) " loop arguments"))
+              (dotimes [i n] (aset fr (int (sl i)) (vs i)))
+              cont))))
+
+      "scf.switch"
+      (let [cases (:cases a) n (count cases)
+            _ (when-not (= (inc n) (count regs)) (refuse "scf.switch: " n " :cases for " (count regs) " regions (the last the default)"))
+            bs (mapv #(compile-block (assoc cx :yield r) (region-block %) nil) regs)
+            m (java.util.HashMap.)
+            x (first rd)]
+        (doseq [[i vs] (map-indexed vector cases) v vs] (.put m (Long/valueOf (long v)) (Integer/valueOf (int i))))
+        (fn [fr] (let [i (.get m (Long/valueOf (jl (x fr))))
+                       s ((:run (bs (if i (.intValue ^Integer i) n))) fr)]
+                   (if (identical? s YIELD) nil s))))
+
+      ;; num 6 (CR9b-4 (a)): Java's types and rules, in a Java unit
+      ("num.int" "num.float" "num.cmp" "num.conv")
+      (when java
+        (let [f (case nm "num.int" (java-num-int a) "num.float" (java-num-float a) "num.cmp" (java-num-cmp a) "num.conv" (java-num-conv a))]
+          (case (count rd)
+            1 (let [x (rd 0)] (fn [fr] (put fr (f (x fr)))))
+            2 (let [x (rd 0) y (rd 1)] (fn [fr] (put fr (f (x fr) (y fr)))))
+            (refuse nm ": " (count rd) " operands"))))
+
+      "obj.eq" (let [x (rd 0) y (rd 1)] (fn [fr] (put fr (identical? (x fr) (y fr)))))
+
+      "obj.array-len" (let [x (rd 0)] (fn [fr] (let [v (x fr)] (when (nil? v) (throw (NullPointerException.)))
+                                                  (put fr (Integer/valueOf (java.lang.reflect.Array/getLength v))))))
+      "obj.array-get" (let [x (rd 0) i (rd 1)]
+                        (fn [fr] (let [v (x fr) k (array-index v (i fr))] (put fr (java.lang.reflect.Array/get v k)))))
+      "obj.array-set" (let [x (rd 0) i (rd 1) y (rd 2) sc (:store-check a)]
+                        (fn [fr] (let [v (x fr) iv (i fr) e (y fr) k (array-index v iv)]
+                                   (when (and sc (some? e))
+                                     (let [c (.getComponentType (class v))]
+                                       (when-not (.isInstance c e) (throw (ArrayStoreException. (.getName (class e)))))))
+                                   (java.lang.reflect.Array/set v k e)
+                                   (put fr e))))
+
+      "obj.array-new"
+      (when (or (:dims a) w (prim-classes (:class a)))
+        (let [c (lazy #(first (world-class cx (or (:class a) "java.lang.Object"))))
+              n (count rd)]
+          (if (:dims a)
+            (fn [fr] (let [ds (int-array (map #(jl (% fr)) rd))]
+                       (doseq [d ds] (when (neg? d) (throw (NegativeArraySizeException. (str d)))))
+                       (put fr (if (= 1 (alength ds))
+                                 (java.lang.reflect.Array/newInstance ^Class (c) (aget ds 0))
+                                 (java.lang.reflect.Array/newInstance ^Class (c) ds)))))
+            (fn [fr] (let [vs (mapv #(% fr) rd) arr (java.lang.reflect.Array/newInstance ^Class (c) (int n))]
+                       (dotimes [i n] (java.lang.reflect.Array/set arr i (vs i)))
+                       (put fr arr))))))
+
+      ;; monitors (CR9b-8 (a)): entered before the region, exited on every exit of it
+      "obj.monitor"
+      (let [x (first rd) b (compile-block (assoc cx :yield r) (region-block (first regs)) nil) run (run-region b)]
+        (fn [fr] (let [o (x fr)]
+                   (when (nil? o) (throw (NullPointerException.)))
+                   (locking o (run fr)))))
+
+      ;; the world's members (CR9b-1 (a), CR9b-2 (a)): resolved at the first run
+      "obj.call"
+      (when w
+        (let [n (count rd) f (lazy #((:call w) a n))]
+          (fn [fr] (let [vs (object-array n)]
+                     (dotimes [i n] (aset vs i ((rd i) fr)))
+                     (put fr ((f) vs))))))
+
+      "obj.new"
+      (when w
+        (if (:class a)
+          (let [f (lazy #((:alloc w) (:class a)))] (fn [fr] (put fr ((f)))))
+          (let [n (count rd) f (lazy #((:new w) a))]
+            (fn [fr] (let [vs (object-array n)]
+                       (dotimes [i n] (aset vs i ((rd i) fr)))
+                       (put fr ((f) vs)))))))
+
+      "obj.get"
+      (when w
+        (let [f (lazy #((:get w) a)) x (first rd)]
+          (if (:static a) (fn [fr] (put fr ((f) nil))) (fn [fr] (put fr ((f) (x fr)))))))
+
+      "obj.set"
+      (when w
+        (let [f (lazy #((:set w) a))]
+          (if (:static a)
+            (let [v (first rd)] (fn [fr] (let [y (v fr)] ((f) nil y) (put fr y))))
+            (let [x (first rd) v (second rd)] (fn [fr] (let [o (x fr) y (v fr)] ((f) o y) (put fr y)))))))
+
+      ("obj.cast" "obj.is")
+      (when w
+        (let [ck (lazy #(world-class cx (:class a))) x (first rd) nn (:non-null a)
+              host arbace.lang.Compiler$CF$Rt/HOST]
+          (if (= nm "obj.is")
+            (fn [fr] (let [[c k] (ck)] (put fr (arbace.lang.Compiler$CF$Rt/isInstance c k (x fr)))))
+            (fn [fr] (let [v (x fr) [c k] (ck)]
+                       (cond (nil? v) (when nn (throw (NullPointerException.)))
+                             (arbace.lang.Compiler$CF$Rt/isInstance c k v) nil
+                             c (.checkCast ^arbace.lang.Compiler$CF$Host host c v)
+                             :else (throw (ClassCastException. (str "class " (.getName (class v)) " cannot be cast to class " (:class a)))))
+                       (put fr v))))))
+
+      ;; lambdas and method references (CR9b-12 (a)): the clause a closure over a copy of its frame (the captured
+      ;; values are effectively final, JLS 15.27.2), wrapped as an object of the interface's class
+      "obj.closure"
+      (when (:iface a)
+        (when-not (= 1 (count regs)) (refuse "obj.closure :iface: one region"))
+        (let [cf (compile-java-fn cx (region-block (first regs)))
+              mk (lazy #((:lambda w) a))
+              inv (:invoke cf)]
+          (fn [^objects fr]
+            (let [parent (aclone fr)]
+              (put fr ((mk) (fn [& args] (inv parent (object-array args)))))))))
+
+      nil)))
+
+(defn load-java-unit
+  "Unit text t (one unit.java, arbace.kernel.java's) loaded in world w: {:name C :methods [[NAME DESC] ...] :fns [FN ...]},
+  each FN the region of the method of its index, (fn [^objects args] value) (the receiver first unless static)."
+  [root ^String t w]
+  (let [u (k/read-unit t)
+        _ (when (seq (:problems u)) (refuse "the unit: " (first (:problems u))))
+        uops (filter #(and (k/op? %) (= 'unit.java (k/op-name %))) (:forms u))
+        _ (when-not (= 1 (count uops)) (refuse "one unit.java expected, " (count uops) " found"))
+        uop (first uops)
+        cx {:defs (ctl/defs root) :globals (atom {}) :world w :java true}
+        fns (mapv (fn [rg] (let [cf (compile-java-fn (assoc cx :fs nil) (region-block rg)) inv (:invoke cf)]
+                             (fn [^objects args] (inv nil args))))
+                  (regions-of uop))]
+    {:name (:name (attrs-of uop)) :methods (:methods (attrs-of uop)) :fns fns}))

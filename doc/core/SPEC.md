@@ -5310,3 +5310,162 @@ slice; the main host's record run measures it), so a :full step, not :essential;
   271 of 487), each typed alone in a copy of its file.
 - (b) Every program as `bin/oi check --native` types it (flags, libraries, modules, helpers): bin/oi's machinery in the driver.
 - *Recommended: (a)* for slice 1; (b) with slice 2, whose judge is bin/oi's.
+
+## 24. CR9b: the Java forms onto the core (the pilot, queue 709)
+
+The brief (queue 706, `.tmp/worktrees/q/reports/706-cr9b-brief.md`, 2026-12-17) set CR9b-1 to CR9b-15, none ruled yet. The
+pilot carries each recommended option (named below where it is used) and adds CR9b-16 to CR9b-23 (§24.4), also carried as
+recommended and not taken as ruled. Branch cr9b-pilot-709-1217 from e2418752a (cr9-twin-700-1217's tip); this host arm64,
+stage 0 (`ARBACE_HOST_EXE`, the seed's), light runs only.
+
+### 24.1 As built
+
+- **The lowering, `arbace.kernel.java`** (arbace/kernel/java.ae, a namespace of its own beside CR9's clojure.ae): the typed
+  nodes of `arbace.classes.analyze` (the input interp turns into its CF nodes) lowered into managed (§18), control (§19) and
+  the additions of §24.2, one region a body. CR9b-1 (a): the classes stay interp's (`define!`, `make-klass`, vtables, the
+  host's Dyn); `install!` replaces interp's `build-method!`, `clinit!` and `define!` by `alter-var-root` (interp's code is
+  unchanged): a Meth's body becomes a `CF$VarInvoke` of a var whose root is the region's function, its arguments the Meth's
+  frame slots (the receiver, then the parameters), the Meth's slot layout set by the lowering; a class's `<clinit>` the same
+  (built at the class's initialization when it names a sibling not defined yet, interp's `pending`). CR9b-2 (a): the regions
+  of one `define!` call are one `unit.java` per nest (`:name` the nest host, `:methods [[CLASS NAME+DESC] ...]`), printed,
+  read back, printed again and checked by the control checker (`arbace.kernel.clojure/judge-unit`), then loaded.
+- **The evaluator, corejrt.ae's CR9b section** (`cr9b-step`, `compile-java-fn`, `load-java-unit`, at the file's end): each
+  Java operation or attribute a step taken before CR9's; CR9's steps unchanged but `dc.wind` (dc 5, CR9b-7 (a)). Members
+  resolve through the unit's world (`arbace.kernel.java/world`) at a step's first run (CR9b-2 (a)): static calls by the
+  callee's Meth (`Meth.invoke`, which initializes its class: CR9b-10 (a)), virtual and interface calls by the receiver's
+  Klass vtable, else the host's reflection (Object's members, `Rt/receiverMethod`, `Rt/cloneOf`); special calls by
+  `ctor-meth`, `superCtor`, `superCall`, `objectMethod`; fields by interp's field index or `find-static` (the class
+  initialized first), else reflection.
+- **The proof, a java-check level `core`** (CR9b-13 (a)): `bin/java-check --levels core` runs test/java/run.ae `--core
+  CHECKOUT` (the lowering installed, the checkout on `ARBACE_PATH`) from the committed forms, judged exactly as interp (the
+  test's own verdict, `verdicts.edn`), its tests test/java/core.txt's (the 8 jls programs), recorded as
+  test/java/check-core.edn (a partial record: its tests' lines). A body the lowering refuses exits 125 with `java-check:
+  core-refused: KIND (...)`, the result `core-refused`, class `:core-refused` of test/java/divergences.edn (never a skip).
+  `ARBACE_CORE_CONTROL=KIND` names a deliberately wrong lowering (§24.3), refused with `--record`.
+
+### 24.2 The vocabulary the Java forms add
+
+| node kind | lowered to |
+|---|---|
+| `const` | CR9's `core.const` (Integer, Short, Byte, Float by `:type`; long, double, boolean by `:datum`); a char an i32 `num.conv`'d to u16; a string literal `core.const` then `String.intern` (CR9b-20) |
+| `local`, `set-local` | an SSA value; a local some `set-local` assigns a `place.local` with `place.get`/`place.set` (flat's and cstruct's names, CR9b-3 (a), CR9b-21); a pattern's binding a place declared at its function's entry |
+| `arith`, `compare`, `convert`, `bool=` | `num.int`/`num.float`/`num.cmp`/`num.conv` at i32 i64 f32 f64 (num 6, CR9b-4 (a)): `:div-zero "/ by zero"`, `:mask true` on shifts, MIN/-1, float `rem` as fmod, `ne`, `:sat true`; boxing and unboxing the analyzer's `valueOf`/`xxxValue` calls, never short-cut (CR9b-5 (a)) |
+| `if`, `and`, `or`, `not`, `nil?`, `identical?` | `scf.if {:truth :clojure}`, `obj.eq` |
+| `let`, `loop`, `recur`, `label`, `break` | block values; `scf.loop {:label}`/`scf.continue {:label}`; `scf.block {:label}`/`scf.break {:label}` (CR9b-6 (a)) |
+| `for-each` | a labelled `scf.block` (its break) around a labelled `scf.loop`, the body in an inner `scf.block` (its continue); arrays by index (`obj.array-len`, NPE on nil), iterables by `hasNext`/`next` |
+| `try`, `throw` | `dc.prompt "jvm"` whose handler tests the catches by `obj.is` and rethrows by `dc.abort`; finally a `dc.wind` (dc 5); `:normal-finally` refused |
+| `monitor`, synchronized methods | `obj.monitor` (CR9b-8 (a)) on the lock, `this` or the class |
+| `invoke`, `get-field`, `set-field`, `get-static`, `set-static` | `obj.call {:member :desc :dispatch :static\|:virtual\|:interface\|:special}` (`:array true` an array's clone), `obj.get`/`obj.set` (`:static`) |
+| `new`, `ctor-call` | a crop class: `obj.new {:class C}` (its initialization, then the allocation), the implicit `this$0`/`val$x` fields by `obj.set`, then the constructor's `obj.call :special C/<init>` (CR9b-16); a world class `obj.new {:member "C/<init>" :desc}`; a constructor's super or this call the same special call, the instance initializers after a super call, a record's fields at the end |
+| `new-array`, `array-init`, `aget`, `aset`, `alength` | `obj.array-new {:class :dims}`, `obj.array-new {:class}` with the elements, `obj.array-get`/`-set` (`:store-check` for references)/`-len` |
+| `cast`, `instance?`, `null-checked`, `class-lit` | `obj.cast {:class}` (`:non-null`), `obj.is`, `core.const {:class}` through the world |
+| `switch`, `if-instance` | `scf.switch {:cases}` on an i32 (CR9b-9 (a)): an int switch's labels, a string's (hashCode called for the NPE, then `equals`) and an enum's (`name()` then `equals`, interp's) the matching case's index; a pattern switch an `obj.is` chain with record accessors (an exception wrapped in MatchException), guards, the null label or an NPE |
+| `java-str` | a StringBuilder's `append(Object)` per part in order, an eager part `String.valueOf`'d first (CR9b-19) |
+| `lambda`, `method-ref` | `obj.closure {:iface :lambda}` (CR9b-12 (a)): its class interp's `new-lambda-klass`, made at lowering, its SAM's Meth a `CF$VarInvoke` calling the closure; the closure's captures a copy of the frame (CR9b-18); a bound receiver checked once before capture |
+| derived bodies | bridges (`value-convert`'d arguments and result), record accessors and `equals`/`hashCode`/`toString` (ObjectMethods' rules), `values`/`valueOf`/`$values` |
+| `fi-adapter`, `assert`, `var-deref`/`var-invoke` | refused, refused, `unit.global-get` (untested: none of the 8) |
+
+The tables (test/core/managed.edn, control.edn) gain `scf.block`, `scf.break` and `scf.switch` in managed (cstruct's names,
+the same control marks), `obj.monitor` (`#{:unwind}`, recursive), `unit.java`, and the attributes above in the docs of
+`num.*`, `scf.loop`, `scf.continue`, `obj.call`, `obj.array-new`, `obj.array-set`, `obj.closure` and `dc.wind`. Dialect
+versions (test/core/dialects.edn, the old ones kept): **dc 5, num 6, obj 6, scf 6, unit 8**; core and place unchanged (CR9b-20,
+CR9b-21: the pilot reuses their operations as they are).
+
+### 24.3 Results (this host, stage 0, 2026-12-17)
+
+- The 8 jls programs at `core`: **8 pass**, each as its interp row (t03208 EnumsRecords, t03209 EvalOrder, t03211 Generics,
+  t03212 InitOrder, t03213 Lambdas, t03214 Nested, t03215 Numbers, t03218 Switches); none refused. Recorded
+  test/java/check-core.edn.
+- Nodes lowered (the 8 together, counted at lowering by `ARBACE_CORE_CENSUS`; a coerced constant counted once): invoke 380,
+  const 366, local 301, get-static 146, do 72, new 70, java-str 69, let 64, arith 58, this-path 43, ctor 38, convert 34,
+  get-field 25, set-static 20, compare 19, set-local 19, cast 16, lambda 14, set-field 13, clinit 12, aget 10, for-each 10,
+  array-init 9, if 9, switch 7, try 7, class-lit 6, method-ref 6, aset 5, new-array 5, identical? 4, throw 4, loop 4, recur
+  4, alength 4, if-instance 3, null-checked 3, or 2, and 1, instance? 1, nil? 1; derived: record-object-method 18, bridge 9,
+  record-accessor 9, enum-values 3, enum-valueOf 3, enum-$values 3. Refused: none. Not met by the 8: label, break, monitor, assert, fi-adapter, var-deref,
+  var-invoke, outer-param-path, bool=, finally.
+- Controls (`ARBACE_CORE_CONTROL`, each against the 8): arith (a subtraction's operands swapped) moves t03209, t03213;
+  compare (`<` as `<=`) t03208, t03211, t03213, t03215; box (Integer.valueOf as a new Integer) t03215; catch (no catch
+  matches) t03208, t03209, t03211; for-each (an array's first element skipped) t03208, t03213, t03215, t03218; switch (an int
+  switch's labels off by one, a string's by identity) t03218; clinit (static initializers left out) t03208, t03209, t03212,
+  t03218; refuse:try (the refusal's path) 4 core-refused rows, classified `:core-refused`. **finally** (dropped) and
+  **new-order** (allocation after the arguments) move nothing: none of the 8 has a finally or observes the order (a gap of
+  the 8, not of the controls).
+- Wall time a run (stage 0, `taskset -c 0-3`, GOMAXPROCS 2): core 1.6 to 2.5 s, interp on the image 0.3 s, interp from the
+  checkout's source 0.75 s: the core's time is mostly loading arbace.kernel.* and interp from source, these programs are short.
+- `JAVA_CHECK_EXE`: arm64 stage 0 serves the core level (and the interp level of these 8). The core level loads
+  `arbace.classes.interp` from the checkout (the root on `ARBACE_PATH`, for arbace.kernel), whose `define!` calls
+  `CF$Host.permits` (JBS54), which the seed's runtime lacks: `install!` answers interp's `permitted` with nil when the host has
+  no `permits` (CR9b-17), which only a test reading `Class.getPermittedSubclasses` of a crop class would see. Without the
+  root on the path the image's older interp loads and arbace.kernel.corejrt is not in the image.
+- A finding in CR9's part (not changed here): CR9's `obj.closure` keeps the live frame as its parent, so closures made in a
+  `loop` see the loop's later values: `(loop [i 0 acc []] (if (< i 3) (recur (inc i) (conj acc (fn [] i))) (mapv #(%) acc)))`
+  gives [0 1 2] on c2j and [3 3 3] on corejrt.ae (.tmp/p709/loopclo.ae). The Java closures copy the frame (CR9b-18); CR9's fix
+  must keep letfn's mutual references (a copy at creation breaks them), queue 705's line.
+
+### 24.4 Decisions the pilot adds (CR9b-16 to CR9b-23), not taken: what is built carries the recommended option
+
+**DECISION CR9b-16: `new` of a crop class.**
+- (a) **`obj.new {:class C}` then `obj.call :special C/<init>`:** the class initialized and the object allocated before the
+  arguments are evaluated (the JVM's `new`, `dup`, arguments, `invokespecial`), the implicit outer and captured fields set in
+  between (interp's `NewI`).
+- (b) One `obj.new {:member "C/<init>" :desc}` for crop classes too (the world class's form): the arguments first, then the
+  initialization: interp's and the JVM's order differ (JLS 12.4.1: `new` initializes before the arguments).
+- *Recommended: (a).*
+
+**DECISION CR9b-17: stage 0 as `JAVA_CHECK_EXE` for the core level.**
+- (a) **The `permits` shim:** interp's `permitted` answers nil when the host's runtime has no `permits` (the seed's, before
+  JBS54); the checkout's interp otherwise as it is.
+- (b) A stage 0 built from a later seed (a new seed release: the main host's).
+- (c) The core level on the gate's executable only (the checkout's build), none on this VM.
+- *Recommended: (a)* for the VM's runs, (c)'s executable for the main host's records; (b) at the next seed.
+
+**DECISION CR9b-18: a Java closure's captures.**
+- (a) **A copy of the frame at creation** (`aclone`): Java captures effectively final values (JLS 15.27.2), so a copy is
+  exact, and a lambda made in a loop keeps its turn's values.
+- (b) The live frame, as CR9's closures (wrong in a loop, §24.3's finding).
+- (c) Explicit captures (the closure's operands): exact for both crops, a change to CR9's `obj.closure`.
+- *Recommended: (a)* now, (c) when CR9 fixes its own (queue 705's line).
+
+**DECISION CR9b-19: string concatenation.**
+- (a) **A StringBuilder's `append(Object)` per part, in order, an eager part `String.valueOf`'d first:** javac's shape before
+  indy concat, String.valueOf's rules ("null", a char as itself, Float's and Double's toString); no runtime change.
+- (b) CR9b-11 (a)'s runtime static beside `Compiler$AOT/strConcat`: one call, but a runtime member (not light: the
+  executable's build).
+- (c) `str.concat` (CR9b-11 (b)).
+- *Recommended: (a)* in the pilot, (b) if the twin's timings ask for it.
+
+**DECISION CR9b-20: Java's constants.**
+- (a) **CR9's `core.const` as it is:** `:type` for Integer, Short, Byte and Float, `:datum` for long, double and boolean, a
+  char an i32 converted to u16, a string `String.intern`'d by a call; core keeps its version.
+- (b) New `core.const` attributes (`:intern`, `:type` for every box), a new core version: one operation a constant, the doc naming them.
+- *Recommended: (a).* Note: `core.const`'s doc does not name CR9's `:type`, `:class` and `:var` either; documenting them is a
+  core bump whichever is taken, left to the merge with queue 705.
+
+**DECISION CR9b-21: places.**
+- (a) **flat's and cstruct's `place.local`, `place.get`, `place.set` as they are** (a frame slot), not defined again in
+  managed: place keeps its version, and CR8's bound fixtures (whose keys hold the dialects' versions) stay valid.
+- (b) CR9b-3 (a)'s wording, the three in managed.edn: a new place version, and `bin/core-kernel bound-gen` regenerates
+  test/core/bound/*.core and go/arbace/corebound/adapters.ae.
+- *Recommended: (a).*
+
+**DECISION CR9b-22: the unit's grain in the pilot.**
+- (a) **One `unit.java` per nest per `define!` call** (the classes javac compiles together), a body built later (a
+  `<clinit>` whose class waited for a sibling) a unit of its own.
+- (b) One unit per nest across the test, its regions added as built: a unit's text then changes after it is loaded.
+- *Recommended: (a).*
+
+**DECISION CR9b-23: what the pilot refuses.**
+- (a) **Refused by name until a program needs them:** `:normal-finally` (try-with-resources' closing), `assert`,
+  `fi-adapter`, serializable lambdas and method references (JCS169's `SerializedLambda`), a variable-arity method reference.
+- (b) Lowered now, untested: a lowering no verdict holds.
+- *Recommended: (a)*, each a `:core-refused` row when the level grows to the essential set (CR9b-14 (a)).
+
+### 24.5 The main host's runs (x86_64)
+
+The executable is unchanged by this branch (arbace.kernel.java and corejrt.ae are tools' namespaces, run.ae and java-check
+scripts), but the tables changed (dc 5, num 6, obj 6, scf 6, unit 8) and `dc.wind`'s rule with them, so: `bin/java-check
+--levels core` on the gate's executable (JAVA_CHECK_EXE unset), then `bin/java-check --essential` and `--judge` (run.ae's
+other paths), `bin/core-kernel clojure-sample` with the twin (the twin does not carry dc 5's `dc.wind`, nor the Java steps:
+the twin's own follow-up), `managed-sample`, `scheme-sample` and `bound` on linux-amd64, and the gate's java-check-judge and
+claude-md steps. No fixpoint is needed for this branch alone (no Go forms changed). The next step, CR9b-14 (a): the core level
+on the essential set, its refusals the next node kinds, then the twin.
