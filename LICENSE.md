@@ -1325,7 +1325,8 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   `bin/lib/repr-js/build.bash`, `read.bash`, `check.bash`, `test/js/features.edn`, `test/js/read-known.edn`,
   `test/js/read-results.edn`: Arbace's own (EPL 1.0), written after ECMA-262 (the 2026 edition and the 2027 draft at test262's
   pin) with acorn's design (github.com/acornjs/acorn, MIT License: a recursive descent whose cover grammars are reinterpreted, its
-  scope and destructuring records) as the model; no code copied, but for the ports of typescript-go below.
+  scope and destructuring records) as the model; no code copied, but for the ports of typescript-go below and what the Node.js
+  entry below names.
   `go/arbace/js/unicodeprops.ae` holds the General_Category and Script values and aliases of the Unicode Character Database
   17.0.0's `PropertyValueAliases.txt` as jdk26u carries it (Unicode License V3). `test/js/features.edn` names the features, titles
   and links of test262's `features.txt` at its pin (data). The tables `bin/jsi ucd gen` writes (`arbace/js/ucd.ae`:
@@ -1395,7 +1396,10 @@ Further files of MLIR's crop, each from the same pin and under the same license,
   - `js/bun/node/trace_events.ts`: Tracing after `lib/trace_events.js`;
   - `js/bun/internal/mime.ts` after `lib/internal/mime.js`; `js/bun/internal/parse_args.ts`'s tokenize after
     `lib/internal/util/parse_args/parse_args.js`; `js/bun/internal/errors.ts`'s validateNumber and AbortError after
-    `lib/internal/validators.js` and `lib/internal/errors.js`.
+    `lib/internal/validators.js` and `lib/internal/errors.js`;
+  - `go/arbace/js/whatwg/99-install.ts`: URLSearchParams' inspection from `lib/internal/url.js`; `go/arbace/js/whatwg/04-encoding.ts`:
+    TextEncoderStream's and TextDecoderStream's inspection after `lib/internal/webstreams/encoding.js` and its `util.js`'s
+    customInspect (Node's files not in the pinned bun corpus: compared from memory, 2026-12-17).
   The rest of `js/bun/` and `go/arbace/js/bun/` was written after Bun's and Node's documentation and their observable behaviour, and is
   Arbace's own as far as the comparison of 2026-12-14 with the pinned corpus's sources found (by a script over every file, the close
   pairs read), but for what the Bun entry below names.
