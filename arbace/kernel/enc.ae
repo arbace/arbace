@@ -1,0 +1,442 @@
+(ns arbace.kernel.enc
+  "CR6's binary encoding of forms, the prototype of phase 1 (doc/core/SPEC.md §16; doc/core/PLAN.md §5, CR6; the user's D3,
+  CRS20 (b)): only the parts no open decision touches, §16.3's varints, §16.4's string table and §16.5's value grammar, over
+  one unit's forms, with the round trip that proves them. No file header, no unit index, no back-references, no layer and
+  no positions section: those wait for the user's rulings on §16.11's decisions (CR6-D1 to CR6-D13).
+
+  - varints: MLIR's PrefixVarInt (BytecodeReader.cpp's parseVarInt and BytecodeWriter.cpp's emitVarInt at llvmorg-23.1.5,
+    as arbace.repr.mlir.bytecode-io ports them): the first byte's trailing zeros count the bytes after it, a first byte 0
+    eight bytes after it; signed values zig-zagged;
+  - the string table: the count, each text's length in bytes, then the texts' WTF-8 bytes one after the other (UTF-8, an
+    unpaired surrogate as its code unit's three bytes); symbols, keywords and strings name their texts by index, in the
+    order the encoder first meets them;
+  - the values: one tag byte, then the value's own fields (§16.5). Maps and sets in the kernel printer's order (their
+    members' printed text, arbace.kernel/pr-data), so the bytes are a function of the value.
+
+  -main roundtrip FILE...   each text read (the kernel's reader for a .core unit, the Clojure reader with positions else),
+                            encoded, decoded, judged the same forms (kind, value and metadata at every depth), and, for a
+                            .core unit, printed again byte for byte the text; one line a file with its sizes and times;
+                            exit 1 on a failure
+  -main check ROOT          roundtrip over test/core/kernel/*.core, the varints' and texts' edges and the negative controls
+                            (a flipped tag, a truncated table, a string index past the table, a surrogate pair as two
+                            halves, trailing bytes, a count past the data); exit 1 on a failure"
+  (:require [arbace.kernel :as k]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the varints (§16.3)
+
+(defn emit-byte! [^java.io.ByteArrayOutputStream e ^long b] (.write e (int (bit-and b 0xff))))
+
+(defn emit-varint!
+  "An unsigned value as a PrefixVarInt: 1 byte below 2^7, n bytes below 2^(7n) for n up to 8, else 9 bytes."
+  [^java.io.ByteArrayOutputStream e ^long v]
+  (if (zero? (unsigned-bit-shift-right v 7))
+    (emit-byte! e (bit-or (bit-shift-left v 1) 1))
+    (let [n (loop [n 2 it (unsigned-bit-shift-right v 14)]
+              (cond (> n 8) 0
+                    (zero? it) n
+                    :else (recur (inc n) (unsigned-bit-shift-right it 7))))]
+      (if (zero? n)
+        (do (emit-byte! e 0) (dotimes [i 8] (emit-byte! e (unsigned-bit-shift-right v (* 8 i)))))
+        (let [w (bit-shift-left (bit-or (bit-shift-left v 1) 1) (dec n))]
+          (dotimes [i n] (emit-byte! e (unsigned-bit-shift-right w (* 8 i)))))))))
+
+(defn emit-signed! [e ^long v] (emit-varint! e (bit-xor (bit-shift-left v 1) (bit-shift-right v 63))))
+
+(defn- fail! [^String msg ^long at] (throw (ex-info (str "enc: " msg " at byte " at) {:at at})))
+
+(defn- byte! ^long [^bytes b ^longs pos ^long end]
+  (let [p (aget pos 0)]
+    (when (>= p end) (fail! "unexpected end of the data" p))
+    (aset pos 0 (inc p))
+    (bit-and 0xff (long (aget b p)))))
+
+(defn- le! ^long [^bytes b ^longs pos ^long end ^long n]
+  (let [p (aget pos 0)]
+    (when (> (+ p n) end) (fail! "unexpected end of the data" p))
+    (aset pos 0 (+ p n))
+    (loop [i 0 v 0]
+      (if (= i n) v (recur (inc i) (bit-or v (bit-shift-left (bit-and 0xff (long (aget b (+ p i)))) (* 8 i))))))))
+
+(defn read-varint!
+  "parseVarInt."
+  ^long [^bytes b ^longs pos ^long end]
+  (let [f (byte! b pos end)]
+    (cond (odd? f) (bit-shift-right f 1)
+          (zero? f) (le! b pos end 8)
+          :else (let [n (Long/numberOfTrailingZeros f)
+                      rest (le! b pos end n)]
+                  (unsigned-bit-shift-right (bit-or f (bit-shift-left rest 8)) (inc n))))))
+
+(defn read-signed! ^long [b pos end]
+  (let [u (read-varint! b pos end)] (bit-xor (unsigned-bit-shift-right u 1) (- (bit-and u 1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the string table (§16.4)
+
+(defn new-table [] {:index (java.util.HashMap.) :texts (java.util.ArrayList.)})
+
+(defn text-index!
+  "A text's index in the table, given on first meeting."
+  ^long [{:keys [^java.util.HashMap index ^java.util.ArrayList texts]} ^String s]
+  (if-let [i (.get index s)]
+    (long i)
+    (let [i (.size texts)] (.put index s i) (.add texts s) i)))
+
+;; A Clojure string is UTF-16 and may hold an unpaired surrogate (jdk/forms' sun/nio/cs mappings do: "\ud800" in the text),
+;; which UTF-8 cannot carry (Java's encoder writes `?` for it). The table's texts are WTF-8: UTF-8, but an unpaired surrogate
+;; written as the three bytes UTF-8's form of its code unit would be; a pair is one four-byte code point, never two halves.
+
+(defn- unpaired? [^String s]
+  (let [n (.length s)]
+    (loop [i 0]
+      (if (>= i n) false
+          (let [c (.charAt s i)]
+            (cond (Character/isHighSurrogate c) (if (and (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i)))) (recur (+ i 2)) true)
+                  (Character/isLowSurrogate c) true
+                  :else (recur (inc i))))))))
+
+(defn text-bytes
+  "A text's WTF-8 bytes."
+  ^bytes [^String s]
+  (if-not (unpaired? s)
+    (.getBytes s "UTF-8")
+    (let [e (java.io.ByteArrayOutputStream.) n (.length s)]
+      (loop [i 0]
+        (when (< i n)
+          (let [c (.charAt s i)
+                pair (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i))))
+                cp (if pair (Character/toCodePoint c (.charAt s (inc i))) (long (int c)))]
+            (cond (< cp 0x80) (emit-byte! e cp)
+                  (< cp 0x800) (do (emit-byte! e (bit-or 0xc0 (bit-shift-right cp 6))) (emit-byte! e (bit-or 0x80 (bit-and cp 0x3f))))
+                  (< cp 0x10000) (do (emit-byte! e (bit-or 0xe0 (bit-shift-right cp 12))) (emit-byte! e (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3f)))
+                                     (emit-byte! e (bit-or 0x80 (bit-and cp 0x3f))))
+                  :else (do (emit-byte! e (bit-or 0xf0 (bit-shift-right cp 18))) (emit-byte! e (bit-or 0x80 (bit-and (bit-shift-right cp 12) 0x3f)))
+                            (emit-byte! e (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3f))) (emit-byte! e (bit-or 0x80 (bit-and cp 0x3f)))))
+            (recur (if pair (+ i 2) (inc i))))))
+      (.toByteArray e))))
+
+(defn text-of
+  "The text of WTF-8 bytes [p, p + l); refused when they are not WTF-8 as text-bytes writes it (a malformed sequence, a
+  surrogate pair written as two halves)."
+  ^String [^bytes b ^long p ^long l]
+  (let [end (+ p l)
+        bad #(fail! (str "a text that is not WTF-8: " %) p)
+        surrogate-at? (loop [i p] (cond (>= i (dec end)) false
+                                        (and (= 0xed (bit-and 0xff (long (aget b i)))) (>= (bit-and 0xff (long (aget b (inc i)))) 0xa0)) true
+                                        :else (recur (inc i))))]
+    (if-not surrogate-at?
+      (let [s (String. b (int p) (int l) "UTF-8")]
+        (when-not (java.util.Arrays/equals (.getBytes s "UTF-8") (java.util.Arrays/copyOfRange b (int p) (int end))) (bad "malformed UTF-8"))
+        s)
+      (let [sb (StringBuilder.)
+            at (fn [^long i] (when (>= i end) (bad "a sequence cut short")) (let [x (bit-and 0xff (long (aget b i)))] (when-not (= 0x80 (bit-and x 0xc0)) (bad "a continuation byte expected")) (bit-and x 0x3f)))]
+        (loop [i p]
+          (when (< i end)
+            (let [x (bit-and 0xff (long (aget b i)))
+                  [cp len] (cond (< x 0x80) [x 1]
+                                 (= 0xc0 (bit-and x 0xe0)) [(bit-or (bit-shift-left (bit-and x 0x1f) 6) (at (inc i))) 2]
+                                 (= 0xe0 (bit-and x 0xf0)) [(bit-or (bit-shift-left (bit-and x 0x0f) 12) (bit-shift-left (at (inc i)) 6) (at (+ i 2))) 3]
+                                 (= 0xf0 (bit-and x 0xf8)) [(bit-or (bit-shift-left (bit-and x 0x07) 18) (bit-shift-left (at (inc i)) 12)
+                                                                    (bit-shift-left (at (+ i 2)) 6) (at (+ i 3))) 4]
+                                 :else (bad "a lead byte expected"))]
+              (if (> (long cp) 0xffff)
+                (.appendCodePoint sb (int cp))
+                (let [c (char cp)]
+                  (when (and (Character/isLowSurrogate c) (pos? (.length sb)) (Character/isHighSurrogate (.charAt sb (dec (.length sb)))))
+                    (bad "a surrogate pair written as two halves"))
+                  (.append sb c)))
+              (recur (+ i (long len))))))
+        (let [s (.toString sb)]
+          (when-not (java.util.Arrays/equals (text-bytes s) (java.util.Arrays/copyOfRange b (int p) (int end))) (bad "not the canonical bytes"))
+          s)))))
+
+(defn emit-table! [^java.io.ByteArrayOutputStream e {:keys [^java.util.ArrayList texts]}]
+  (let [bs (mapv text-bytes texts)]
+    (emit-varint! e (count bs))
+    (doseq [^bytes x bs] (emit-varint! e (alength x)))
+    (doseq [^bytes x bs] (.write e x 0 (alength x)))))
+
+(defn read-table!
+  "The table's texts, a String array; refused when a length runs past the data."
+  ^objects [^bytes b ^longs pos ^long end]
+  (let [n (read-varint! b pos end)
+        _ (when (> n (- end (aget pos 0))) (fail! (str "a table of " n " texts in fewer bytes") (aget pos 0)))
+        lens (long-array n)]
+    (dotimes [i n] (aset lens i (read-varint! b pos end)))
+    (let [out (object-array n)]
+      (dotimes [i n]
+        (let [p (aget pos 0) l (aget lens i)]
+          (when (> (+ p l) end) (fail! (str "text " i " of " l " bytes runs past the data") p))
+          (aset out i (text-of b p l))
+          (aset pos 0 (+ p l))))
+      out)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the values (§16.5): one tag byte, then the fields
+
+(def ^:const t-nil 0) (def ^:const t-false 1) (def ^:const t-true 2) (def ^:const t-long 3) (def ^:const t-bigint 4)
+(def ^:const t-string 5) (def ^:const t-symbol 6) (def ^:const t-keyword 7) (def ^:const t-list 8) (def ^:const t-vector 9)
+(def ^:const t-map 10) (def ^:const t-set 11) (def ^:const t-meta 12) (def ^:const t-char 13) (def ^:const t-double 14)
+(def ^:const t-bigdec 15) (def ^:const t-ratio 16)
+
+(defn- ordered
+  "A map's entries or a set's members in the kernel printer's order (arbace.kernel/pr-data of each member, or key)."
+  [x]
+  (if (map? x)
+    (map (fn [[_ k v]] [k v]) (sort-by first (map (fn [[k v]] [(k/pr-data k) k v]) x)))
+    (map second (sort-by first (map (fn [m] [(k/pr-data m) m]) x)))))
+
+(defn- emit-name! [e t ^long tag x]
+  (emit-byte! e tag)
+  (emit-varint! e (if-let [n (namespace x)] (inc (text-index! t n)) 0))
+  (emit-varint! e (text-index! t (name x))))
+
+(defn emit-value!
+  "A value's encoding: its metadata first (t-meta, the map, then the value) when it has any."
+  [^java.io.ByteArrayOutputStream e t x]
+  (if-let [m (and (instance? arbace.lang.IMeta x) (seq (meta x)) (meta x))]
+    (do (emit-byte! e t-meta) (emit-value! e t m) (emit-value! e t (with-meta x nil)))
+    (cond
+      (nil? x) (emit-byte! e t-nil)
+      (false? x) (emit-byte! e t-false)
+      (true? x) (emit-byte! e t-true)
+      (instance? Long x) (do (emit-byte! e t-long) (emit-signed! e x))
+      (integer? x) (let [^bytes mag (.toByteArray (biginteger x))]
+                     (emit-byte! e t-bigint) (emit-varint! e (alength mag)) (.write e mag 0 (alength mag)))
+      (string? x) (do (emit-byte! e t-string) (emit-varint! e (text-index! t x)))
+      (symbol? x) (emit-name! e t t-symbol x)
+      (keyword? x) (emit-name! e t t-keyword x)
+      (seq? x) (do (emit-byte! e t-list) (emit-varint! e (count x)) (doseq [y x] (emit-value! e t y)))
+      (vector? x) (do (emit-byte! e t-vector) (emit-varint! e (count x)) (doseq [y x] (emit-value! e t y)))
+      (map? x) (do (emit-byte! e t-map) (emit-varint! e (count x))
+                   (doseq [[kk v] (ordered x)] (emit-value! e t kk) (emit-value! e t v)))
+      (set? x) (do (emit-byte! e t-set) (emit-varint! e (count x)) (doseq [y (ordered x)] (emit-value! e t y)))
+      (char? x) (do (emit-byte! e t-char) (emit-varint! e (long (int (char x)))))
+      (instance? Double x) (do (emit-byte! e t-double)
+                               (let [v (Double/doubleToRawLongBits (double x))] (dotimes [i 8] (emit-byte! e (unsigned-bit-shift-right v (* 8 i))))))
+      (decimal? x) (let [^java.math.BigDecimal d x ^bytes mag (.toByteArray (.unscaledValue d))]
+                     (emit-byte! e t-bigdec) (emit-signed! e (.scale d)) (emit-varint! e (alength mag)) (.write e mag 0 (alength mag)))
+      (ratio? x) (let [^bytes n (.toByteArray (biginteger (numerator x))) ^bytes d (.toByteArray (biginteger (denominator x)))]
+                   (emit-byte! e t-ratio) (emit-varint! e (alength n)) (.write e n 0 (alength n))
+                   (emit-varint! e (alength d)) (.write e d 0 (alength d)))
+      :else (throw (ex-info (str "enc: no encoding for a " (class x)) {:value x})))))
+
+(defn- text-at ^String [^objects texts ^long i ^long at]
+  (when (or (neg? i) (>= i (alength texts))) (fail! (str "string index " i " past the table's " (alength texts)) at))
+  (aget texts i))
+
+(defn- count! ^long [b ^longs pos ^long end]
+  (let [at (aget pos 0) n (read-varint! b pos end)]
+    ;; every member takes a byte at least: a count above the bytes left is refused before anything is allocated
+    (when (> n (- end (aget pos 0))) (fail! (str "a count of " n " past the data") at))
+    n))
+
+(defn read-value!
+  "The value at pos."
+  [^bytes b ^longs pos ^long end ^objects texts]
+  (let [at (aget pos 0)
+        tag (byte! b pos end)
+        nm (fn [] (let [nsi (read-varint! b pos end) ni (read-varint! b pos end)]
+                    [(when (pos? nsi) (text-at texts (dec nsi) at)) (text-at texts ni at)]))]
+    (case (int tag)
+      0 nil
+      1 false
+      2 true
+      3 (read-signed! b pos end)
+      4 (let [n (count! b pos end) p (aget pos 0)]
+          (aset pos 0 (+ p n))
+          (bigint (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n))))))
+      5 (text-at texts (read-varint! b pos end) at)
+      6 (let [[n s] (nm)] (symbol n s))
+      7 (let [[n s] (nm)] (keyword n s))
+      8 (let [n (count! b pos end) v (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts)))))]
+          (if (zero? n) () (apply list v)))
+      9 (let [n (count! b pos end)] (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts))))))
+      10 (let [n (count! b pos end)]
+           (loop [i 0 acc (transient {})]
+             (if (= i n) (persistent! acc)
+                 (let [kk (read-value! b pos end texts) v (read-value! b pos end texts)] (recur (inc i) (assoc! acc kk v))))))
+      11 (let [n (count! b pos end)] (loop [i 0 acc (transient #{})] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts))))))
+      12 (let [m (read-value! b pos end texts) x (read-value! b pos end texts)]
+           (when-not (map? m) (fail! "metadata that is not a map" at))
+           (with-meta x m))
+      13 (char (read-varint! b pos end))
+      14 (Double/longBitsToDouble (le! b pos end 8))
+      15 (let [sc (read-signed! b pos end) n (count! b pos end) p (aget pos 0)]
+           (aset pos 0 (+ p n))
+           (java.math.BigDecimal. (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n)))) (int sc)))
+      16 (let [mag (fn [] (let [n (count! b pos end) p (aget pos 0)]
+                            (aset pos 0 (+ p n))
+                            (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n))))))
+               nn (mag) d (mag)]
+           (/ (bigint nn) (bigint d)))
+      (fail! (str "unknown tag " tag) at))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one unit's body: the table, then the count of forms and the forms
+
+(defn encode
+  "Forms (a sequence) as bytes: the string table, the count of forms, each form."
+  ^bytes [forms]
+  (let [t (new-table) body (java.io.ByteArrayOutputStream.) out (java.io.ByteArrayOutputStream.)]
+    (emit-varint! body (count forms))
+    (doseq [x forms] (emit-value! body t x))
+    (emit-table! out t)
+    (.writeTo body out)
+    (.toByteArray out)))
+
+(defn decode
+  "The forms of encode's bytes, a vector; refused (an exception naming the byte) when they are not exactly that."
+  [^bytes b]
+  (let [end (alength b) pos (long-array 1)
+        texts (read-table! b pos end)
+        n (count! b pos end)
+        xs (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts)))))]
+    (when-not (= (aget pos 0) end) (fail! (str (- end (aget pos 0)) " trailing bytes") (aget pos 0)))
+    xs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge
+
+(defn- kind [x]
+  (cond (seq? x) :list (vector? x) :vector (map? x) :map (set? x) :set (symbol? x) :symbol (keyword? x) :keyword
+        (string? x) :string (instance? Long x) :long (integer? x) :bigint (char? x) :char (instance? Double x) :double
+        (decimal? x) :bigdec (ratio? x) :ratio
+        (nil? x) :nil (true? x) :true (false? x) :false :else (class x)))
+
+(defn difference
+  "Where a and b differ (kind, value or metadata at any depth, a double by its bits): a path and a note, nil when the same."
+  ([a b] (difference a b []))
+  ([a b path]
+   (let [ka (kind a) kb (kind b)
+         ma (when (instance? arbace.lang.IMeta a) (meta a)) mb (when (instance? arbace.lang.IMeta b) (meta b))]
+     (cond
+       (not= ka kb) [path (str "kind " ka " against " kb)]
+       (not= (boolean (seq ma)) (boolean (seq mb))) [path "metadata on one side only"]
+       (seq ma) (or (difference ma mb (conj path :meta)) (difference (with-meta a nil) (with-meta b nil) path))
+       (#{:list :vector} ka) (if (not= (count a) (count b))
+                               [path (str "count " (count a) " against " (count b))]
+                               (some identity (map-indexed (fn [i [x y]] (difference x y (conj path i))) (map vector a b))))
+       (= :map ka) (if (not= (count a) (count b))
+                     [path "map sizes"]
+                     (some (fn [[kk v]] (if (contains? b kk) (or (difference kk (key (find b kk)) (conj path :key)) (difference v (get b kk) (conj path kk)))
+                                            [path (str "key " (pr-str kk) " on one side only")]))
+                           a))
+       (= :set ka) (if (= a b) (some (fn [m] (difference m (get b m) (conj path :member))) a) [path "set members"])
+       (= :bigdec ka) (when-not (and (= a b) (= (.scale ^java.math.BigDecimal a) (.scale ^java.math.BigDecimal b))) [path "bigdec"])
+       (= :double ka) (when-not (= (Double/doubleToRawLongBits (double a)) (Double/doubleToRawLongBits (double b))) [path "double bits"])
+       :else (when-not (= a b) [path (str (pr-str a) " against " (pr-str b))])))))
+
+(defn read-text
+  "A file's forms: a .core unit by the kernel's reader (no positions; the header first), else the Clojure reader with
+  positions (a LineNumberingPushbackReader, as the tools read sources)."
+  [^String path ^String s]
+  (if (str/ends-with? path ".core")
+    (k/read-forms s)
+    (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. s)) eof (Object.)]
+      (binding [*read-eval* false]
+        (loop [out (transient [])] (let [x (read {:eof eof :read-cond :allow} r)] (if (identical? x eof) (persistent! out) (recur (conj! out x)))))))))
+
+(defn roundtrip
+  "One text: {:ok :note :text-bytes :enc-bytes :read-ns :enc-ns :dec-ns}."
+  [^String path ^String s]
+  (let [t0 (System/nanoTime) xs (read-text path s)
+        t1 (System/nanoTime) b (encode xs)
+        t2 (System/nanoTime) ys (decode b)
+        t3 (System/nanoTime)
+        d (difference xs ys)
+        printed (when (and (nil? d) (str/ends-with? path ".core"))
+                  (k/print-unit {:header (second (first ys)) :forms (vec (rest ys))}))
+        b2 (encode ys)]
+    {:ok (and (nil? d) (or (nil? printed) (= printed s)) (java.util.Arrays/equals b b2))
+     :note (cond d (str "decoded forms differ at " (pr-str (first d)) ": " (second d))
+                 (and printed (not= printed s)) "printed again, other bytes"
+                 (not (java.util.Arrays/equals b b2)) "encoded again, other bytes"
+                 :else (if printed "the same forms; printed again byte for byte; encoded again byte for byte"
+                           "the same forms; encoded again byte for byte"))
+     :text-bytes (alength (.getBytes s "UTF-8")) :enc-bytes (alength b)
+     :read-ns (- t1 t0) :enc-ns (- t2 t1) :dec-ns (- t3 t2)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks
+
+(defn- varint-edges
+  "Each edge value of the varints encoded, its length as PrefixVarInt's, decoded back."
+  []
+  (for [[v len] [[0 1] [127 1] [128 2] [16383 2] [16384 3] [(dec (bit-shift-left 1 49)) 7] [(bit-shift-left 1 49) 8]
+                 [(dec (bit-shift-left 1 56)) 8] [(bit-shift-left 1 56) 9] [-1 9] [Long/MIN_VALUE 9]]]
+    (let [e (java.io.ByteArrayOutputStream.) _ (emit-varint! e v) b (.toByteArray e) pos (long-array 1)
+          back (read-varint! b pos (alength b))
+          es (java.io.ByteArrayOutputStream.) _ (emit-signed! es v) bs (.toByteArray es) ps (long-array 1)
+          sback (read-signed! bs ps (alength bs))]
+      [:varint (str v) (and (= len (alength b)) (= v back) (= (aget pos 0) (alength b)) (= v sback) (= (aget ps 0) (alength bs)))
+       (str (alength b) " byte(s), signed " (alength bs))])))
+
+(defn- control
+  "A negative control: the sample's encoding changed by f must be refused by decode with a message holding `expect`."
+  [nm ^bytes b f ^String expect]
+  (let [c (f (aclone b))
+        r (try (decode c) nil (catch Exception e (.getMessage e)))]
+    [:control nm (boolean (and r (str/includes? r expect))) (if r (str "refused: " r) "not refused")]))
+
+(defn check
+  "The samples' round trips, the varints' edges and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [dir (str root "/test/core/kernel/")
+        fs (sort (filter #(str/ends-with? % ".core") (.list (java.io.File. dir))))
+        rts (for [f fs]
+              (let [r (roundtrip (str dir f) (slurp (str dir f)))]
+                [:sample f (:ok r) (str (:note r) "; " (:text-bytes r) " bytes of text, " (:enc-bytes r) " encoded")]))
+        sample (encode (k/read-forms (slurp (str dir "flat.core"))))
+        ;; the first form's first byte after the table: find it by encoding the table alone
+        table-len (let [t (new-table) e (java.io.ByteArrayOutputStream.)]
+                    (doseq [x (k/read-forms (slurp (str dir "flat.core")))] (emit-value! (java.io.ByteArrayOutputStream.) t x))
+                    (emit-table! e t) (.size e))
+        texts ["" "a" "\u0000" "é" "\u20ac" "\ud83d\ude00" "\ud800" "x\udc00y" "\udc00\ud800" "\ud800\ud800\udc00"]
+        tr (let [b (encode [texts]) back (first (decode b))]
+             [:texts (str (count texts) " edge texts (NUL, 2, 3 and 4 bytes, unpaired surrogates)") (and (= texts back) (nil? (difference [texts] [back])))
+              (str (alength b) " bytes, decoded to the same texts")])
+        cs [(control "tag-flipped" sample #(do (aset-byte % (inc table-len) (byte 99)) %) "unknown tag 99")
+            (control "table-truncated" sample #(java.util.Arrays/copyOf ^bytes % (int (- table-len 3))) "runs past the data")
+            (control "string-index" sample (fn [^bytes c] (let [e (java.io.ByteArrayOutputStream.)]
+                                                            (.write e c 0 table-len)
+                                                            (emit-varint! e 1) (emit-byte! e t-string) (emit-varint! e 100000)
+                                                            (.toByteArray e)))
+                     "string index 100000 past the table")
+            (control "surrogate-halves" sample (fn [^bytes c] (let [e (java.io.ByteArrayOutputStream.)]
+                                                                ;; one text, U+1F600 written as two three-byte halves (CESU-8), not WTF-8's one code point
+                                                                (emit-varint! e 1) (emit-varint! e 6)
+                                                                (doseq [x [0xed 0xa0 0xbd 0xed 0xb8 0x80]] (emit-byte! e x))
+                                                                (emit-varint! e 0) (.toByteArray e)))
+                     "a surrogate pair written as two halves")
+            (control "trailing" sample #(java.util.Arrays/copyOf ^bytes % (int (inc (alength ^bytes %)))) "trailing bytes")
+            (control "count-past" sample (fn [^bytes c] (let [e (java.io.ByteArrayOutputStream.)]
+                                                          (.write e c 0 table-len) (emit-varint! e 1) (emit-byte! e t-vector)
+                                                          (emit-varint! e 1000000) (.toByteArray e)))
+                     "a count of 1000000 past the data")]]
+    (vec (concat rts [tr] (varint-edges) cs))))
+
+(defn -main [& args]
+  (case (first args)
+    "roundtrip" (let [bad (atom 0) tot (atom {:files 0 :text 0 :enc 0 :read 0 :dec 0 :encode 0})]
+                  (doseq [f (rest args)]
+                    (let [r (try (roundtrip f (slurp f)) (catch Exception e {:ok false :note (str "threw: " (.getMessage e))}))]
+                      (when-not (:ok r) (swap! bad inc))
+                      (swap! tot #(-> % (update :files inc) (update :text + (:text-bytes r 0)) (update :enc + (:enc-bytes r 0))
+                                      (update :read + (:read-ns r 0)) (update :dec + (:dec-ns r 0)) (update :encode + (:enc-ns r 0))))
+                      (when (or (not (:ok r)) (System/getenv "ENC_VERBOSE"))
+                        (println (str "   " (if (:ok r) "ok  " "FAIL") " " f ": " (:note r) " (" (:text-bytes r) " -> " (:enc-bytes r) " bytes)")))))
+                  (let [{:keys [files text enc read dec encode]} @tot]
+                    (println (str "enc roundtrip: " files " file(s), " @bad " failed; text " text " bytes, encoded " enc
+                                  " bytes; read " (quot (long read) 1000000) " ms, encode " (quot (long encode) 1000000)
+                                  " ms, decode " (quot (long dec) 1000000) " ms")))
+                  (when (pos? (long @bad)) (System/exit 1)))
+    "check" (let [rs (check (second args)) bad (remove #(nth % 2) rs)]
+              (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+              (println (str "core.enc: " (count rs) " check(s), " (count bad) " failed"))
+              (when (seq bad) (System/exit 1)))
+    (do (println "usage: arbace.kernel.enc roundtrip FILE... | check ROOT") (System/exit 2))))
