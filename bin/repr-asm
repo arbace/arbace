@@ -160,6 +160,12 @@
 #   bin/repr-asm x86i light                          x86i, the x86-64 integer machine (AX5.2; doc/asm/AMD64.md §10): its light driver,
 #                                                    go/arbace/{x86i,emu,crt} and test/asm/x86i-driver printed by repr/go and
 #                                                    built alone by TamaGo's go into .tmp/x86i/x86i (no Arbace build, no key)
+#   bin/repr-asm x86i fma-check                      no multiply and add of x86i fused into an FMA (queue 675, slice 11; bin/wai
+#                                                    fma-check's way): tools/fmacheck over x86i and the driver as x86i light prints
+#                                                    them, for linux/amd64 (every file builds there), its control (sem_sse.go's
+#                                                    fpArith product unconverted in a copy, found), and the driver built for
+#                                                    linux/amd64 at GOAMD64=v3 (gc fuses there) with no FMA instruction in
+#                                                    arbace/x86i's functions but at math.FMA lines; any host (a cross build)
 #   bin/repr-asm x86i run EXE [ARG...]               the static executable run on x86i (the light driver, built when missing):
 #                                                    its status, or 128 + the signal; an instruction no family claims raises
 #                                                    SIGILL, named on stderr (:unimplemented); X86I_INJECT=FAMILY:FLAG flips the
@@ -377,6 +383,45 @@ x86i_light() {
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${X86I_GOCACHE:-$x86i_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} &&
      "$goroot/bin/go" build -p 2 -trimpath -o "$x86i_exe" ./x86idriver/)
+}
+
+# x86i_fma_check: bin/repr-asm x86i fma-check (queue 675, slice 11): x86i and its driver printed as x86i light prints them, tools/fmacheck
+# over them for linux/amd64 (lockstep_linux_amd64.go is amd64's; the driver type-checks only there), a control, and the driver
+# cross-built for linux/amd64 at GOAMD64=v3, where gc fuses x*y+z: each FMA instruction of an arbace/x86i function at a math.FMA line
+x86i_fma_check() {
+  local d=$x86i_dir/fma src=$x86i_dir/fma/print-root m n e f file line text bad=0 allowed=""
+  local genv=(GOROOT="$goroot" GOFLAGS= GOWORK=off GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64)
+  rm -rf "$d"; mkdir -p "$src/go/arbace" "$d/control"
+  ln -s "$root/go/arbace/crt.ae" "$root/go/arbace/crt" "$root/go/arbace/emu.ae" "$root/go/arbace/emu" "$root/go/arbace/x86i.ae" \
+    "$root/go/arbace/x86i" "$root/test/asm/x86i-driver/go/arbace/x86idriver.ae" "$root/test/asm/x86i-driver/go/arbace/x86idriver" "$src/go/arbace/"
+  "$root/bin/build-go" --print-only --module arbace --work "$d/print" "$src" > "$d/print.log" 2>&1 || { cat "$d/print.log" >&2; echo "FAIL: x86i fma-check: the print" >&2; return 1; }
+  m=$d/print/mod
+  (cd "$root/tools/fmacheck" && env GOROOT="$goroot" GOFLAGS= GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 GOENV=off \
+     GOCACHE="${X86I_GOCACHE:-$x86i_dir/gocache}" "$goroot/bin/go" build -o "$d/fmacheck" .) || { echo "FAIL: x86i fma-check: building tools/fmacheck" >&2; return 1; }
+  for p in x86i x86idriver; do
+    (cd "$m" && env "${genv[@]}" "$d/fmacheck" "./$p") > "$d/fmacheck-$p.log" 2>&1 \
+      || { cat "$d/fmacheck-$p.log" >&2; echo "FAIL: x86i fma-check: a product of arbace/$p may fuse (tools/fmacheck -w on the printed Go, the forms edited to match)" >&2; return 1; }
+  done
+  # the control: fpArith's r = float64(x * y) as r = x * y must be found
+  cp "$m/go.mod" "$d/control/"; cp -r "$m/x86i" "$m/emu" "$m/crt" "$d/control/"
+  sed -i 's/^\t\tr = float64(x \* y)$/\t\tr = x * y/' "$d/control/x86i/sem_sse.go"
+  cmp -s "$d/control/x86i/sem_sse.go" "$m/x86i/sem_sse.go" && { echo "FAIL: x86i fma-check: the control's change was not made (sem_sse.go)" >&2; return 1; }
+  if (cd "$d/control" && env "${genv[@]}" "$d/fmacheck" ./x86i > "$d/control.log" 2>&1); then
+    echo "FAIL: x86i fma-check: the control passed: fmacheck did not find fpArith's unconverted product" >&2; return 1; fi
+  grep -q '^x86i/sem_sse.go:.*x \* y$' "$d/control.log" || { echo "FAIL: x86i fma-check: the control failed otherwise ($d/control.log)" >&2; return 1; }
+  echo "repr-asm x86i fma-check: the control (fpArith's product unconverted) found by fmacheck, as it must"
+  # the driver at GOAMD64=v3, its FMA instructions (objdump's FILE:LINE, the print's files): none in arbace/x86i but at math.FMA's lines
+  (cd "$m" && env "${genv[@]}" GOAMD64=v3 GOCACHE="${X86I_GOCACHE:-$x86i_dir/gocache}" "$goroot/bin/go" build -p 2 -trimpath -o "$d/x86i-v3" ./x86idriver/) \
+    || { echo "FAIL: x86i fma-check: building the driver for linux/amd64 (GOAMD64=v3)" >&2; return 1; }
+  "$goroot/bin/go" tool objdump -s '^arbace/x86i[./]' "$d/x86i-v3" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' \
+    | sort | uniq -c > "$d/fma.txt" || true
+  while read -r n e; do
+    file=${e%:*}; line=${e##*:}; f=$m/x86i/$(basename "$file")
+    text=$(sed -n "${line}p" "$f" 2>"$d/sed.err" || true)
+    if [[ $text == *math.FMA\(* ]]; then allowed+=" $e ($n)"; else echo "repr-asm x86i fma-check: $n fused instructions at $e: $text" >&2; bad=1; fi
+  done < "$d/fma.txt"
+  [ $bad = 0 ] || { echo "FAIL: x86i fma-check: fused multiply-adds in the driver's arbace/x86i functions at GOAMD64=v3 ($d/fma.txt)" >&2; return 1; }
+  echo "repr-asm x86i fma-check: tools/fmacheck finds every product of arbace/x86i and arbace/x86idriver converted (linux/amd64); the driver at GOAMD64=v3 has no FMA instruction in arbace/x86i's functions${allowed:+ but at math.FMA lines:$allowed}"
 }
 
 # The light drivers kept by key: DIR/NAME.key holds
@@ -2052,6 +2097,7 @@ WRAP
     shift
     case ${1:-} in
       light) x86i_light ;;
+      fma-check) x86i_fma_check ;;
       run) shift; x86i_ensure; rm -rf "$asm_tmp"; exec "$x86i_exe" run "$@" ;;
       decode-text) shift; x86i_ensure; rm -rf "$asm_tmp"; exec "$x86i_exe" decode-text "$@" ;;
       decode-hex) shift; x86i_ensure; rm -rf "$asm_tmp"; exec "$x86i_exe" decode-hex "$@" ;;
@@ -2063,7 +2109,7 @@ WRAP
       synth) shift; [ $# -ge 1 ] || { echo "repr-asm x86i synth DIR [--record]" >&2; exit 2; }
         rec=; [ "${2:-}" = --record ] && rec=1
         arbace_tool -e "(do (load-file \"$root/test/asm/x86i/gen.ae\") nil)" -e "(asm.x86i-gen/main \"$1\" \"$root/test/asm/x86i/lib/hex.s\" \"$root/test/asm/x86i/synth-digests.edn\" \"$rec\")" ;;
-      *) echo "repr-asm x86i light|run EXE [ARG...]|decode-text EXE|decode-hex FILE|claimed|trace --mode sys|step|bisect EXE [ARG...]|gen|gen-check|synth DIR [--record]" >&2; exit 2 ;;
+      *) echo "repr-asm x86i light|fma-check|run EXE [ARG...]|decode-text EXE|decode-hex FILE|claimed|trace --mode sys|step|bisect EXE [ARG...]|gen|gen-check|synth DIR [--record]" >&2; exit 2 ;;
     esac ;;
   x86i-check)
     # AX5.2: each test of test/asm/run/ assembled and linked by Arbace into WORK/NAME (as run-check), run by the CPU (WORK/NAME.status,
