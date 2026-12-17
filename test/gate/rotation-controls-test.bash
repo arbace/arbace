@@ -52,6 +52,8 @@ arbace_tool -e "
                     \"x86i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-x86i.txt\"))
                     \"a64i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-a64i.txt\"))
                     \"haskell-lib-stg\" (map first (fields \"test/haskell/lib-stg-controls.txt\"))
+                    \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
+                                              x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
                     nil))
       ;; the record's ids as the planner reads them: the :id-re's group 1 (else [\"ID\" ...]), :id-as its replacement
       ids (fn [r] (let [re (re-pattern (or (:id-re r) \"^\\\\s*\\\\[\\\"([^\\\"]+)\\\"\"))]
