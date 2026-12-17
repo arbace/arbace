@@ -85,8 +85,9 @@
     (aset (.-slots s) nm i)
     i))
 
-(go/type loader "loader is a unit's load: its constants' values by name, its own globals' vars by name (the dynamic ones' names), the mode.\n"
-  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install))
+(go/type loader "loader is a unit's load: its constants' values by name, its own globals' vars by name (the dynamic ones' names), the mode;
+live: the control live-frame (CR9-39), a closure over the live frame inside a loop too.\n"
+  (struct ^{:tag (map string any)} consts ^{:tag (map string (* lang/Var))} globals ^{:tag (slice string)} order ^{:tag (map string bool)} dynamic ^bool install ^bool live))
 
 (go/type cx "cx is where an operation loads: its function's scope, the slot its region's yield writes (-1: none), its loop's
 arguments' slots (nil: outside a loop).\n"
@@ -434,8 +435,20 @@ or a :var.\n"
                            :bb (.block l (lit cx :fs fs :yield -1 :loop (.-loop c)) (regionBlock (aget regs 0)) false)
                            :bo (.block l (lit cx :fs fs :yield r :loop (.-loop c)) (regionBlock (aget regs 1)) false)
                            :ba (.block l (lit cx :fs fs :yield -1 :loop (.-loop c)) (regionBlock (aget regs 2)) false)))))
+      ;; its captures the values at its making (CR9-39 (b)): inside a loop of its function a copy of the frame, elsewhere
+      ;; the live frame (corejrt.ae's); the control live-frame the live frame always
       (case ["obj.closure"]
-        (return (addr (lit stClosure :r r :d (.closure l fs a regs))))))
+        (return (addr (lit stClosure :r r :d (.closure l fs a regs) :cp (and (!= (.-loop c) nil) (not (.-live l)))))))
+      ;; a letfn's cells (CR9-40)
+      (case ["place.cell"]
+        (let [s (addr (lit stCell :r r))]
+          (when (> (len rd) 0)
+            (set! (.-x s) (aget rd 0)))
+          (return s)))
+      (case ["place.cell-get"]
+        (return (addr (lit stCellGet :r r :x (aget rd 0)))))
+      (case ["place.cell-set"]
+        (return (addr (lit stCellSet :r r :x (aget rd 0) :v (aget rd 1))))))
     (fail "no step for %s" (.-name o))
     nil))
 
@@ -495,7 +508,7 @@ or a :var.\n"
 (go/func Load
   "Load reads unit text s (one unit.clojure) and loads it; install: its own names the runtime's vars (interned), else each a
 var of its own, named but not interned (new Var(ns, sym), CR9-18's private globals, CR9-33), a dynamic one the runtime's (CR9-37). A unit the evaluator does not take is refused: the error.\n"
-  [^string s ^bool install] :results [^{:tag (* Unit)} u ^error err]
+  [^string s ^bool install ^bool live] :results [^{:tag (* Unit)} u ^error err]
   (defer ((fn []
             (when [p (recover)] (!= p nil)
               (when [(values rf ok) (assert (* refusal) p)] ok
@@ -516,7 +529,7 @@ var of its own, named but not interned (new Var(ns, sym), CR9-18's private globa
             (set! uo (addr f)))))
       (when (== uo nil)
         (fail "one unit.clojure expected, none found"))
-      (let [l (addr (lit loader :consts (make (map string any)) :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :install install))]
+      (let [l (addr (lit loader :consts (make (map string any)) :globals (make (map string (* lang/Var))) :dynamic (make (map string bool)) :install install :live live))]
         (range [_ rg (.-regions uo)]
           (collectNames l rg))
         (range [_ nm (.-order l)]

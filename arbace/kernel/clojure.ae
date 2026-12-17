@@ -407,6 +407,24 @@
             [(conj (vec (first inits)) (mk-op [r] 'scf.loop (second inits) :regions [(region-of args [bo bv] yield-op)]))
              r (when (and p (= p bp)) p)]))))))
 
+(defn- lower-letfn
+  "A letfn (CR9-40 (a)): each local a cell (place.cell :unassigned), its uses the cell's reads, each fn made and written into
+  its cell in order, then the body: the fns' references to each other the cells they share, however their closures capture
+  their frames (CR9-39), as compiled code's fns' fields are set after all are made (LetFnExpr)."
+  [env n]
+  (let [bis (mapv node (:bindingInits n))
+        cells (vec (repeatedly (count bis) fresh))
+        env' (reduce (fn [e [{lb :binding} c]] (bind e lb {:v c :cell true})) env (map vector bis cells))]
+    (loop [bis (seq (map vector bis cells))
+           ops (mapv #(mk-op [%] 'place.cell [] :attrs {:unassigned true}) cells)]
+      (if bis
+        (let [[{init :init} c] (first bis)
+              [o v] (box (lower env' init))]
+          (if (terminated? v)
+            [(into ops o) none nil]
+            (recur (next bis) (-> ops (into o) (conj (mk-op [(fresh)] 'place.cell-set [c v]))))))
+        (let [[o v p] (lower env' (:body n))] [(into ops o) v p])))))
+
 (defn- lower-recur [env n]
   (let [lls (vec (:loopLocals n))]
     (when-not (= lls (:loop env)) (refuse "lower: a recur to no enclosing loop"))
@@ -688,9 +706,13 @@
       "var" (let [^arbace.lang.Var v (:var n)]
               (op1 'unit.global-get [] (cond-> {:name (str (.-ns v) "/" (.-sym v))} (.isDynamic v) (assoc :dynamic true))))
       "local" (let [b (local-of env (:b n))]
-                (if (:self b) (do (reset! (:used b) true) [[] (:v b) nil]) [[] (:v b) (:prim b)]))
+                (cond (:self b) (do (reset! (:used b) true) [[] (:v b) nil])
+                      ;; a letfn's local: its cell read (CR9-40)
+                      (:cell b) (op1 'place.cell-get [(:v b)] {})
+                      :else [[] (:v b) (:prim b)]))
       "do" (if (empty? (:exprs n)) (const nil) (seq-ops env (:exprs n)))
       "let" (lower-let env n)
+      "letfn" (lower-letfn env n)
       "recur" (lower-recur env n)
       "if" (lower-if env n)
       "static-method" (lower-static env n)
