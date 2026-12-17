@@ -1399,7 +1399,9 @@ Further files of MLIR's crop, each from the same pin and under the same license,
     `lib/internal/validators.js` and `lib/internal/errors.js`;
   - `go/arbace/js/whatwg/99-install.ts`: URLSearchParams' inspection from `lib/internal/url.js`; `go/arbace/js/whatwg/04-encoding.ts`:
     TextEncoderStream's and TextDecoderStream's inspection after `lib/internal/webstreams/encoding.js` and its `util.js`'s
-    customInspect (Node's files not in the pinned bun corpus: compared from memory, 2026-12-17).
+    customInspect. Those two, `src/string_decoder.cc`, `lib/internal/mime.js`, `lib/internal/util/parse_args/parse_args.js` and
+    `lib/trace_events.js` (files the pinned bun corpus lacks) were read at Node's v26.3.0 (`b7e6a5d37e7a`) through Sourcegraph's
+    public view, 2026-12-17.
   The rest of `js/bun/` and `go/arbace/js/bun/` was written after Bun's and Node's documentation and their observable behaviour, and is
   Arbace's own as far as the comparison of 2026-12-14 with the pinned corpus's sources found (by a script over every file, the close
   pairs read), but for what the Bun entry below names.
