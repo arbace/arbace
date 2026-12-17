@@ -18,10 +18,13 @@ mem_floor_gib() {
   case $f in ''|*[!0-9]*) echo "mem-floor: ARBACE_MEM_FLOOR_GIB=$f: a whole number of GiB" >&2; echo "$mem_floor_default_gib"; return 1 ;; esac
   echo "$(( 10#$f ))"
 }
+# A floor that is not a whole number fails both below (status 1, nothing printed), whatever GATE_MEM_BUDGET_GIB says: the
+# floor still sizes `all` and the record, and a "28G" or "28.5" must not plan against the default (the review of 2026-12-17)
 mem_budget_gib() {
+  local f b; f=$(mem_floor_gib) || return 1
   if [ -n "${GATE_MEM_BUDGET_GIB:-}" ]; then echo "$GATE_MEM_BUDGET_GIB"; return; fi
-  local f b; f=$(mem_floor_gib); b=$(( f - 4 )); [ "$b" -ge 1 ] || b=1; echo "$b"
+  b=$(( f - 4 )); [ "$b" -ge 1 ] || b=1; echo "$b"
 }
 mem_all_gib() {
-  local f a; f=$(mem_floor_gib); a=$(( f - 2 )); [ "$a" -ge 1 ] || a=1; echo "$a"
+  local f a; f=$(mem_floor_gib) || return 1; a=$(( f - 2 )); [ "$a" -ge 1 ] || a=1; echo "$a"
 }
