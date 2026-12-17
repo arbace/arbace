@@ -38,7 +38,10 @@
     ^{:tag ^{:go/pos {:name-pos [38 12]}} float64 :go/pos {:name-pos [38 2]}} CPU ^{:tag ^{:go/pos {:name-pos [38 12]}} float64 :go/pos {:name-pos [38 7]}} Wall
     ^{:tag ^{:go/pos {:name-pos [39 12]}} string :go/pos {:name-pos [39 2]}} Platform
     ^{:tag ^{:go/pos {:name-pos [40 12]}} string :go/pos {:name-pos [40 2]}} Layer
-    ^{:tag ^{:go/pos {:lbrack [41 12]}} (slice ^{:go/pos {:name-pos [41 14]}} string) :go/pos {:name-pos [41 2]}} Faults))
+    ^{:tag ^{:go/pos {:lbrack [41 12]}} (slice ^{:go/pos {:name-pos [41 14]}} string) :go/pos {:name-pos [41 2]}} Faults
+    ;; queue 695: Procs, how many children the run's drivers may have living at once (0: defaultRunProcs); the run's first
+    ;; driver's alone
+    ^{:tag int} Procs))
 
 
 
@@ -189,6 +192,73 @@
 ^{:go/pos {:doc [188 1] :func [189 1] :lbrace [189 23] :rbrace [192 1] :return [191 2]}} (go/func ^{:go/pos {:name-pos [189 6]}} spawnDepth "spawnDepth is this process's depth: 0 for one no driver started.\n" ^{:tag ^{:go/pos {:name-pos [189 19]}} int :go/pos {:closing [189 17] :opening [189 16]}} []
   (let [^{:go/pos {:tok-pos [190 7]}} (values ^{:go/pos {:name-pos [190 2]}} n ^{:go/pos {:name-pos [190 5]}} _) ^{:go/pos {:lparen [190 22] :rparen [190 42]}} (^{:go/pos {:dot [190 17] :name-pos [190 18] :x-pos [190 10]}} strconv/Atoi ^{:go/pos {:lparen [190 32] :rparen [190 41]}} (^{:go/pos {:dot [190 25] :name-pos [190 26] :x-pos [190 23]}} os/Getenv ^{:go/pos {:name-pos [190 33]}} depthEnv))]
     ^{:go/pos {:name-pos [191 9]}} n))
+
+
+(go/const ^{:val 64 :doc "defaultRunProcs is how many children the drivers of one run may have living at once, the whole tree's, when the run's\nfirst driver is given no --procs (queue 695): past it a spawn fails with EAGAIN, as where no process can be made.\nmaxSpawnDepth bounds the tree's depth; this its breadth.\n"} defaultRunProcs 64)
+
+
+(go/const ^{:val "JSI_BUN_PROCS" :doc "procsEnv is the driver's own variable naming a child's descriptor of its run's tokens (the end it takes them from, the\nend it gives them back to the next), never the guest's environment. The tokens are bytes in a socket pair, taken by a\nreceive that never waits (MSG_DONTWAIT): a pipe's read would wait once a child's start made the descriptor blocking\n(os.File.Fd), and the descriptors are the whole run's.\n"} procsEnv "JSI_BUN_PROCS")
+
+
+(go/var
+  [^{:tag sync/Once} procsOnce]
+  [^{:tag (* os/File)} procsR]
+  [^{:tag (* os/File)} procsW]
+  [^{:tag sync/Map} procsHeld])
+
+
+(go/func procTokens "procTokens makes the run's tokens once: the parent's (procsEnv), else n of them (defaultRunProcs when n is 0); none when\nthe pipe cannot be made (no bound).\n" [^{:tag int} n]
+  (.Do procsOnce (fn []
+      (when [(values fd err) (strconv/Atoi (os/Getenv procsEnv))] (and (== err nil) (> fd 2))
+        (syscall/CloseOnExec fd)
+        (syscall/CloseOnExec (+ fd 1))
+        (set! procsR (os/NewFile (conv uintptr fd) "procs"))
+        (set! procsW (os/NewFile (conv uintptr (+ fd 1)) "procs"))
+        (return))
+
+      (when (<= n 0)
+        (set! n defaultRunProcs))
+
+      (let [(values fds err) (syscall/Socketpair syscall/AF_UNIX (bit-or syscall/SOCK_STREAM syscall/SOCK_CLOEXEC) 0)]
+        (when (!= err nil)
+          (return))
+
+        (when [(values _ err) (syscall/Write (aget fds 0) (make (slice byte) n))] (!= err nil)
+          (syscall/Close (aget fds 0))
+          (syscall/Close (aget fds 1))
+          (return))
+
+        (set! procsW (os/NewFile (conv uintptr (aget fds 0)) "procs"))
+        (set! procsR (os/NewFile (conv uintptr (aget fds 1)) "procs"))))))
+
+
+(go/method takeProc "takeProc takes one of the run's tokens for cmd's child and hands the tokens on to it; false when none is left. The\ndriver's --fault procs-unbounded takes none (the controls').\n" ^{:tag bool} [^{:tag (* Host)} h ^{:tag (* exec/Cmd)} cmd]
+  (procTokens (.-Procs (.-cfg (.spawn h))))
+  (when (== procsR nil)
+    (return true))
+
+  (when (not (.hasFault h "procs-unbounded"))
+    (let [(values rc err) (.SyscallConn procsR)]
+      (when (!= err nil)
+        (return true))
+
+      (let [got 0]
+        (.Control rc (fn [^{:tag uintptr} fd]
+            (set! (values got _ _) (syscall/Recvfrom (conv int fd) (make (slice byte) 1) syscall/MSG_DONTWAIT))))
+        (when (!= got 1)
+          (return false))
+
+        (.Store procsHeld cmd true))))
+
+  (let [k (+ 3 (len (.-ExtraFiles cmd)))]
+    (set! (.-ExtraFiles cmd) (append (.-ExtraFiles cmd) procsR procsW))
+    (set! (.-Env cmd) (append (.-Env cmd) (+ procsEnv "=" (strconv/Itoa k))))
+    true))
+
+
+(go/func giveProc "giveProc gives cmd's token back to the run, once its child has ended or could not start.\n" [^{:tag (* exec/Cmd)} cmd]
+  (when [(values _ ok) (.LoadAndDelete procsHeld cmd)] ok
+    (.Write procsW (lit (slice byte) 0))))
 
 
 
@@ -462,11 +532,18 @@
 
                                   ^{:go/pos {:tok-pos [463 9]}} (set! ^{:go/pos {:name-pos [463 4]}} outs ^{:go/pos {:lparen [463 17] :rparen [463 25]}} (^{:go/pos {:name-pos [463 11]}} append ^{:go/pos {:name-pos [463 18]}} outs ^{:go/pos {:name-pos [463 24]}} o))))))
 
+                          ;; queue 695: one of the run's tokens, else EAGAIN as past the depth
+                          (when (not (.takeProc h cmd))
+                            (range [_ o outs]
+                              (.Close (.-r o))
+                              (.Close (.-w o)))
+                            (return (.ThrowValue ag (.spawnError h "depth" (aget (.strList h (rt/Arg args 0)) 0)))))
                           ^{:go/pos {:if [465 3] :lbrace [465 37] :rbrace [471 3]}} (when [^{:go/pos {:name-pos [465 6] :tok-pos [465 10]}} err ^{:go/pos {:dot [465 16] :lparen [465 22] :name-pos [465 17] :rparen [465 23]}} (.Start ^{:go/pos {:name-pos [465 13]}} cmd)] ^{:go/apos {2 [465 33]} :go/pos {:op-pos [465 30]}} (!= ^{:go/pos {:name-pos [465 26]}} err nil)
                             ^{:go/pos {:for [466 4] :lbrace [466 27] :range [466 16] :rbrace [469 4] :tok-pos [466 13]}} (range [^{:go/pos {:name-pos [466 8]}} _ ^{:go/pos {:name-pos [466 11]}} o ^{:go/pos {:name-pos [466 22]}} outs]
                               ^{:go/pos {:dot [467 8] :lparen [467 14] :name-pos [467 9] :rparen [467 15]}} (.Close ^{:go/pos {:dot [467 6] :name-pos [467 7]}} (.-r ^{:go/pos {:name-pos [467 5]}} o))
                               ^{:go/pos {:dot [468 8] :lparen [468 14] :name-pos [468 9] :rparen [468 15]}} (.Close ^{:go/pos {:dot [468 6] :name-pos [468 7]}} (.-w ^{:go/pos {:name-pos [468 5]}} o)))
 
+                            (giveProc cmd)
                             ^{:go/pos {:return [470 4]}} (return ^{:go/pos {:dot [470 13] :lparen [470 24] :name-pos [470 14] :rparen [470 54]}} (.ThrowValue ^{:go/pos {:name-pos [470 11]}} ag ^{:go/apos {2 [470 38]} :go/pos {:dot [470 26] :lparen [470 37] :name-pos [470 27] :rparen [470 53]}} (.spawnError ^{:go/pos {:name-pos [470 25]}} h "exe" ^{:go/pos {:dot [470 48] :name-pos [470 49]}} (.-Path ^{:go/pos {:name-pos [470 45]}} cmd)))))
 
                           ^{:go/pos {:lbrack [472 11] :rbrack [472 16] :tok-pos [472 18]}} (aset ^{:go/pos {:dot [472 5] :name-pos [472 6]}} (.-procs ^{:go/pos {:name-pos [472 3]}} st) ^{:go/pos {:dot [472 13] :name-pos [472 14]}} (.-id ^{:go/pos {:name-pos [472 12]}} c) ^{:go/pos {:name-pos [472 20]}} c)
@@ -577,6 +654,7 @@
 
                             ^{:go/pos {:go [578 3]}} (go ^{:go/pos {:lparen [610 4] :rparen [610 5]}} (^{:go/pos {:func [578 6] :lbrace [578 13] :rbrace [610 3]}} (fn ^{:go/pos {:closing [578 11] :opening [578 10]}} []
                                   ^{:go/pos {:dot [579 7] :lparen [579 12] :name-pos [579 8] :rparen [579 13]}} (.Wait ^{:go/pos {:name-pos [579 4]}} cmd)
+                                  (giveProc cmd)
                                   ;; the output read to its end first (its last bytes before the exit), or, when a grandchild holds the pipe, until no read
                                   ;; has come for 100 ms
                                   (let [^{:go/pos {:name-pos [582 4] :tok-pos [582 9]}} done ^{:go/pos {:lparen [582 16] :rparen [582 30]}} (^{:go/pos {:name-pos [582 12]}} make ^{:go/pos {:begin [582 17]}} (chan ^{:go/pos {:lbrace [582 28] :rbrace [582 29] :struct [582 22]}} (struct)))]
@@ -747,7 +825,11 @@
 
                             ^{:go/pos {:defer [748 4]}} (defer ^{:go/pos {:dot [748 11] :lparen [748 17] :name-pos [748 12] :rparen [748 18]}} (.Close ^{:go/pos {:name-pos [748 10]}} w)))))
 
+                      ;; queue 695: one of the run's tokens, else EAGAIN as past the depth
+                      (when (not (.takeProc h cmd))
+                        (return (.ThrowValue ag (.spawnError h "depth" (aget (.strList h (rt/Arg args 0)) 0)))))
                       ^{:go/pos {:if [750 3] :lbrace [750 37] :rbrace [752 3]}} (when [^{:go/pos {:name-pos [750 6] :tok-pos [750 10]}} err ^{:go/pos {:dot [750 16] :lparen [750 22] :name-pos [750 17] :rparen [750 23]}} (.Start ^{:go/pos {:name-pos [750 13]}} cmd)] ^{:go/apos {2 [750 33]} :go/pos {:op-pos [750 30]}} (!= ^{:go/pos {:name-pos [750 26]}} err nil)
+                        (giveProc cmd)
                         ^{:go/pos {:return [751 4]}} (return ^{:go/pos {:dot [751 13] :lparen [751 24] :name-pos [751 14] :rparen [751 54]}} (.ThrowValue ^{:go/pos {:name-pos [751 11]}} ag ^{:go/apos {2 [751 38]} :go/pos {:dot [751 26] :lparen [751 37] :name-pos [751 27] :rparen [751 53]}} (.spawnError ^{:go/pos {:name-pos [751 25]}} h "exe" ^{:go/pos {:dot [751 48] :name-pos [751 49]}} (.-Path ^{:go/pos {:name-pos [751 45]}} cmd)))))
 
                       ^{:go/pos {:for [753 3] :lbrace [753 26] :rbrace [784 3]}} (for ^{:go/apos {1 [753 12]}} [^{:go/pos {:name-pos [753 7] :tok-pos [753 9]}} i 0] ^{:go/apos {2 [753 19]} :go/pos {:op-pos [753 17]}} (< ^{:go/pos {:name-pos [753 15]}} i 2) ^{:go/pos {:tok-pos [753 23]}} (inc! ^{:go/pos {:name-pos [753 22]}} i)
@@ -802,6 +884,7 @@
 
 
                         ^{:go/pos {:dot [804 6] :lparen [804 11] :name-pos [804 7] :rparen [804 12]}} (.Wait ^{:go/pos {:name-pos [804 3]}} cmd)
+                        (giveProc cmd)
                         ^{:go/pos {:if [805 3] :lbrace [805 19] :rbrace [807 3]}} (when ^{:go/apos {2 [805 15]} :go/pos {:op-pos [805 12]}} (!= ^{:go/pos {:name-pos [805 6]}} timer nil)
                           ^{:go/pos {:dot [806 9] :lparen [806 14] :name-pos [806 10] :rparen [806 15]}} (.Stop ^{:go/pos {:name-pos [806 4]}} timer))
 
