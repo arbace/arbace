@@ -68,7 +68,8 @@
 
 (def accepted
   "The template set's kinds: the integer subset of the table (the bodies this reading translates)."
-  '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop})
+  '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop
+     f fl fs fld fst i2f f2i r32 fbin fneg fcmp ftest})
 
 (def ^:dynamic *accepted* accepted)
 
@@ -82,9 +83,9 @@
 ;; The context's words: 0 the slots of the frame Go entered (the activation's), 1 its base, 2 the statics, 3-14 the windows,
 ;; 15 the resume offset, 16 the countdown, then (§15) the innermost native frame as Go re-enters it: 17 its slots, 18 its
 ;; base, 19 its function, 20 the arena's top; 21 the arena's limit (0: no native call), 22 the C stack's pointer, 23 its
-;; lowest address, 24 the table of native entries by function.
+;; lowest address, 24 the table of native entries by function; 25 the float slots of the frame Go entered (step 4).
 
-(def env-words 25)
+(def env-words 26)
 (def env-resume 15)
 (def env-poll 16)
 (def env-cur-slots 17)
@@ -292,6 +293,45 @@
 
 (def ^:dynamic *slow* nil) ; the operation's slow exit's label (an atom, made on first use)
 
+;; floats (queue 686, step 4; BACKEND-PILOT.md §15): a float value is {:d N :t :f64|:f32 :own BOOL} in dN or sN (d16-d23, the
+;; ABI's scratch), or {:fc BITS} a constant double; the frame's float slots (Go's frame's fr.F) from the context's word 25,
+;; loaded into x17 at each access. A NaN result of an operation the evaluator looks at (crt's FAdd ..., F32ToF64, F64ToF32)
+;; is its step (the step redoes the operation in Go, raising FE_INVALID as the evaluator does); a conversion to an integer
+;; out of the range where A64's fcvtzs and the evaluator's x86 semantics agree is its step.
+
+(def env-fslots 25)
+(def ftemps [16 17 18 19 20 21 22 23])
+(def ^:dynamic *ffree* nil)
+(def ^:dynamic *fregs* nil)   ; value name -> its float slot (a float register: :nf + k)
+
+(defn- D [n] (list 'reg (symbol (str "d" n))))
+(defn- S [n] (list 'reg (symbol (str "s" n))))
+(defn- FR [v] (if (= :f32 (:t v)) (S (:d v)) (D (:d v))))
+(defn- falloc! [] (let [[r & more] @*ffree*] (when-not r (refuse "native" nil "an expression too deep for the float temporaries")) (reset! *ffree* more) r))
+(defn- frelease! [r] (swap! *ffree* conj r))
+(defn- fdone! [v] (when (and (:d v) (:own v)) (frelease! (:d v))))
+
+(defn- fslot! [op r slot]
+  (when-not (<= 0 (* 8 slot) 32760) (refuse "native" nil "a float slot too far"))
+  (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
+  (ins! (list op (D r) (mem (X 17) (imm (* 8 slot))))))
+
+(declare slow-label!)
+
+(defn- freg!
+  "The float v in a d register: [REG OWN] (a constant materialized through x16)."
+  [v]
+  (cond
+    (:d v) [(:d v) (:own v)]
+    (contains? v :fc) (let [d (falloc!)] (mov-imm! 16 (:fc v)) (ins! (list 'fmov (D d) (X 16))) [d true])
+    :else (refuse "native" nil "not a float value")))
+
+(defn- nan-check!
+  "A NaN in the float register form f: the slow exit (the operation's step)."
+  [f]
+  (ins! (list 'fcmp f f))
+  (bcond! "vs" (slow-label!)))
+
 (defn- slow-label! [] (or @*slow* (reset! *slow* (label!))))
 
 (def ^:private cmp-conds
@@ -388,11 +428,13 @@
 
 (defn- mem-access!
   "A load (v nil) or store of width bytes at the address register a: each window's test, the access with the window's delta,
-  the read-only window for a load, else the slow exit. A load's result in a."
-  [width a v]
+  the read-only window for a load, else the slow exit. A load's result in a; with fr (a float register's form, step 4 of
+  queue 686) the load's result, or the stored value, is that register's."
+  ([width a v] (mem-access! width a v nil))
+  ([width a v fr]
   (let [done (label!)
         [ld st] (case (long width) 1 ['ldrb 'strb] 2 ['ldrh 'strh] 4 ['ldr 'str] 8 ['ldr 'str])
-        vr (fn [r] (if (= 8 width) (X r) (Wr r)))
+        vr (fn [r] (or fr (if (= 8 width) (X r) (Wr r))))
         slow (slow-label!)]
     (doseq [[g lim delta] windows]
       (let [nxt (label!)]
@@ -413,7 +455,7 @@
           (bcond! "hs" slow)
           (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
           (ins! (list ld (vr a) (mem (X a) (X 17))))))
-    (deflabel! done)))
+    (deflabel! done))))
 
 (def max-inline
   "The largest flat.copy and flat.zero emitted inline (unrolled, no loop: nothing to poll); a larger one is its evaluator
@@ -525,6 +567,59 @@
     (when-not (contains? as kk) (refuse "native" nil "no attribute " kk))
     (if (= '$s (first h)) (nm (get as kk)) (lng (get as kk)))))
 
+(def ^:private fcmp-conds '{== "eq" != "ne" < "mi" <= "ls" > "gt" >= "ge"})
+(def ^:private fbin-ops '{crt/FAdd fadd crt/FSub fsub crt/FMul fmul crt/FDiv fdiv})
+(defn- dbits ^long [^double x] (Double/doubleToRawLongBits x))
+
+(defn- fdest! [rs] (or (some (fn [[r own]] (when own r)) rs) (falloc!)))
+(defn- ffree-rest! [d rs] (doseq [[r own] rs :when (and own (not= r d))] (frelease! r)))
+
+(defn- fconst! [bits] (let [k (falloc!)] (mov-imm! 16 bits) (ins! (list 'fmov (D k) (X 16))) k))
+
+(defn- gen-f2i
+  "ci's F2IConv (x86's cvttsd2si semantics, then Norm): A64's fcvtzs where they agree, else the operation's step."
+  [t v]
+  (let [[r own] (freg! v)
+        d (alloc!)
+        slow (slow-label!)
+        range! (fn [hi hic lo loc]
+                 (let [k (fconst! (dbits hi))]
+                   (ins! (list 'fcmp (D r) (D k)))
+                   (bcond! hic slow)
+                   (mov-imm! 16 (dbits lo))
+                   (ins! (list 'fmov (D k) (X 16)))
+                   (ins! (list 'fcmp (D r) (D k)))
+                   (bcond! loc slow) ; a NaN: unordered, lt and le hold
+                   (frelease! k)))]
+    (case t
+      "b" (do (ins! (list 'fcmp (D r) (imm 0))) (ins! (list 'cset (X d) 'ne)))
+      ("i64" "u32" "u64" "p")
+      (do (range! 9.223372036854775808E18 "ge" -9.223372036854775808E18 "lt")
+          (ins! (list 'fcvtzs (X d) (D r)))
+          (when (= t "u32") (canon! :u32 d)))
+      ("i32" "i16" "i8" "u16" "u8")
+      (do (range! 2147483648.0 "ge" -2147483649.0 "le")
+          (ins! (list 'fcvtzs (X d) (D r)))
+          (canon! ({"i32" :i32 "i16" :i16 "i8" :i8 "u16" :u16 "u8" :u8} t) d))
+      (refuse "native" nil "a conversion to " t))
+    (when own (frelease! r))
+    {:r d :t :i64 :own true}))
+
+(defn- fexpr?
+  "Whether the resolved body's expression x is a float (its Go type float64 or float32), env the bound ?names."
+  [x env]
+  (cond
+    (symbol? x) (let [v (get env x)] (boolean (or (:d v) (contains? v :fc))))
+    (flat/hole? x) (or (= '$f (first x)) (and (= '$slot (first x)) (= :f (second x))))
+    (seq? x) (let [[h & as] x]
+               (or (contains? '#{math/Float64frombits crt/F32ToF64 crt/F64ToF32 .LoadF32 .LoadF64} h)
+                   (contains? fbin-ops h)
+                   (and (= h 'conv) (contains? '#{float64 float32} (first as)))
+                   (and (= h '-) (= 1 (count as)) (fexpr? (first as) env))
+                   (and (#{'let-stable 'let-bind} h) (fexpr? (nth as 2) (assoc env (first (second as)) (when (fexpr? (second (second as)) env) {:fc 0}))))
+                   (and (= h 'then) (fexpr? (last as) env))))
+    :else false))
+
 (defn- gen
   "The value of a resolved body's expression x: e the operation ({:as :in}), env the bound ?names."
   [x e env]
@@ -532,7 +627,7 @@
     (integer? x) {:c (lng x) :t nil}
     (boolean? x) {:c (if x 1 0) :t :bool}
     (and (symbol? x) (.startsWith (name x) "?"))
-    (if-let [v (get env x)] (assoc v :own false) (refuse "native" nil "an unbound " x))
+    (if-let [v (get env x)] (if (contains? v :fc) v (assoc v :own false)) (refuse "native" nil "an unbound " x))
     (flat/hole? x)
     (case (first x)
       $i (let [a ((:in e) (second x))]
@@ -541,7 +636,11 @@
       $n {:c (hole-attr (:as e) x) :t (if (= 3 (count x)) (go-types (second x) :i64) :i64)}
       $slot (if (= :i (second x))
               (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true})
-              (refuse "native" nil "a float slot"))
+              (let [d (falloc!)] (fslot! 'ldr d (hole-attr (:as e) x)) {:d d :t :f64 :own true}))
+      $f (let [a ((:in e) (second x))]
+           (when-not (vector? a) (refuse "native" nil "the float operand " (second x) " not a float"))
+           (let [d (falloc!)] (fslot! 'ldr d (second a)) {:d d :t :f64 :own true}))
+      $u64 {:c (hole-attr (:as e) x) :t :u64}
       $base (let [r (alloc!)] (ins! (list 'mov (X r) (X 21))) {:r r :t :i64 :own true})
       $global (let [s (hole-attr (:as e) x)]
                 (when (*tls* s) (refuse "native" nil "a thread-local static"))
@@ -550,6 +649,61 @@
     (seq? x)
     (let [[h & as] x]
       (cond
+        (= h 'math/Float64frombits) (let [v (gen (first as) e env)]
+                                      (when-not (:c v) (refuse "native" nil "math/Float64frombits of a value"))
+                                      {:fc (.longValue ^Number (:c v)) :t :f64})
+        (#{'crt/F32ToF64 'crt/F64ToF32} h)
+        (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
+          (nan-check! (FR v))
+          (if (= h 'crt/F32ToF64)
+            (do (ins! (list 'fcvt (D d) (S r))) {:d d :t :f64 :own true})
+            (do (ins! (list 'fcvt (S d) (D r))) {:d d :t :f32 :own true})))
+        (fbin-ops h)
+        (let [ra (freg! (gen (first as) e env)) rb (freg! (gen (second as) e env)) d (fdest! [ra rb])]
+          (ins! (list (fbin-ops h) (D d) (D (first ra)) (D (first rb))))
+          (ffree-rest! d [ra rb])
+          (nan-check! (D d))
+          {:d d :t :f64 :own true})
+        (and (= h 'conv) ('#{float64 float32} (first as)))
+        (let [v (gen (second as) e env) to (if (= 'float32 (first as)) :f32 :f64)]
+          (cond
+            (and (:d v) (= to (:t v))) v
+            (:d v) (let [[r own] (freg! v) d (if own r (falloc!))]
+                     (if (= to :f64)
+                       (do (nan-check! (S r)) (ins! (list 'fcvt (D d) (S r))))
+                       (ins! (list 'fcvt (S d) (D r))))
+                     {:d d :t to :own true})
+            (contains? v :fc) (if (= to :f64) v (refuse "native" nil "a float constant to float32"))
+            :else (let [[r own] (reg! v) d (falloc!)]
+                    (ins! (list (if (= :u64 (vtype v)) 'ucvtf 'scvtf) (if (= to :f32) (S d) (D d)) (X r)))
+                    (when own (release! r))
+                    {:d d :t to :own true})))
+        (and (#{'.LoadF32 '.LoadF64} h))
+        (let [_ (when-not (= '($M) (first as)) (refuse "native" nil h " of another memory"))
+              [r own] (reg! (gen (second as) e env))
+              a (if own r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))
+              d (falloc!)
+              f32 (= h '.LoadF32)]
+          (mem-access! (if f32 4 8) a nil (if f32 (S d) (D d)))
+          (release! a)
+          {:d d :t (if f32 :f32 :f64) :own true})
+        (= h 'ci/F2IConv)
+        (let [[th xv] as]
+          (gen-f2i (if (flat/hole? th) (hole-attr (:as e) th) th) (gen xv e env)))
+        (and (= h '-) (= 1 (count as)) (fexpr? (first as) env))
+        (let [[r own] (freg! (gen (first as) e env)) d (if own r (falloc!))]
+          (ins! (list 'fneg (D d) (D r)))
+          {:d d :t :f64 :own true})
+        (and (cmp-conds h) (fexpr? (first as) env))
+        (let [ra (freg! (gen (first as) e env))
+              b (gen (second as) e env)
+              d (alloc!)]
+          (if (and (:c b) (zero? (:c b)))
+            (ins! (list 'fcmp (D (first ra)) (imm 0)))
+            (let [rb (freg! b)] (ins! (list 'fcmp (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
+          (ffree-rest! -1 [ra])
+          (ins! (list 'cset (X d) (symbol (fcmp-conds h))))
+          {:r d :t :bool :own true})
         (= h 'conv)
         (let [t (or (go-types (first as)) (refuse "native" nil "a conversion to " (first as)))
               v (gen (second as) e env)]
@@ -588,6 +742,15 @@
               d (if own r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))]
           (mem-access! w d nil)
           {:r d :t t :own true})
+        (and (#{'let-stable 'let-bind} h) (fexpr? (first (rest (second as))) env))
+        ;; a float bound: its own register while the body runs (the body's statements may read it)
+        (let [[_k [v ex] body] as
+              bv (gen ex e env)
+              [r own] (freg! bv)
+              b (if own {:d r :t (:t bv :f64) :own true}
+                    (let [n (falloc!)] (ins! (list 'fmov (D n) (D r))) {:d n :t (:t bv :f64) :own true}))
+              res (gen body e (assoc env v b))]
+          (if (= (:d res) (:d b)) (assoc res :own true) (do (frelease! (:d b)) res)))
         (#{'let-stable 'let-bind} h)
         (let [[_k [v ex] body] as
               bv (gen ex e env)
@@ -601,6 +764,21 @@
 
 (defn- gen-stmt! [x e env]
   (cond
+    (and (seq? x) (= 'set! (first x)) (flat/hole? (second x)) (= '$slot (first (second x))) (= :f (second (second x))))
+    (let [[r own] (freg! (gen (nth x 2) e env))]
+      (fslot! 'str r (hole-attr (:as e) (second x)))
+      (when own (frelease! r)))
+    (and (seq? x) (#{'.StoreF32 '.StoreF64} (first x)))
+    (let [[h m ad vx] x]
+      (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+      (let [[ar aown] (reg! (gen ad e env))
+            a (if aown ar (let [n (alloc!)] (ins! (list 'mov (X n) (X ar))) n))
+            v (gen vx e env)
+            [vr vown] (freg! v)
+            f32 (= h '.StoreF32)]
+        (when (and f32 (not= :f32 (:t v))) (refuse "native" nil ".StoreF32 of a float64"))
+        (mem-access! (if f32 4 8) a vr (if f32 (S vr) (D vr)))
+        (release! a) (when vown (frelease! vr))))
     (and (seq? x) (= 'set! (first x)) (flat/hole? (second x)) (= '$slot (first (second x))) (= :i (second (second x))))
     (let [v (gen (nth x 2) e env) [r own] (reg! v)]
       (slot-st! r (hole-attr (:as e) (second x)))
@@ -620,7 +798,7 @@
         (gen-move! (gen a e env) (gen b e env) (gen n e env))
         (gen-fill! (gen a e env) (gen b e env) (gen n e env))))
     (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
-    :else (done! (gen x e env))))
+    :else (let [v (gen x e env)] (done! v) (fdone! v))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the operations
@@ -651,11 +829,16 @@
     (let [body (try (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) (fn [h] (hole-attr as h)))
                     (catch Exception x (refuse opname kd (.getMessage x))))
           held (if *pending* @*pending* {})
-          e {:as as :in (mapv (fn [a] (or (get held a) (slot-of a))) (nth op 3))}
+          e {:as as :in (mapv (fn [a] (or (get held a) (when-let [f (get *fregs* a)] [:f f]) (slot-of a))) (nth op 3))}
           [res] (nth op 1)]
       (binding [*slow* (atom nil)]
         (try
-          (if res
+          (cond
+            (and res (= :f rcls))
+            (let [[d own] (freg! (gen body e {}))]
+              (fslot! 'str d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register")))
+              (when own (frelease! d)))
+            res
             (let [v (gen body e {})]
               (if (and *pending* (*pendable* res) (nil? @*slow*)
                        (or (:c v) (< (count (filter :r (vals @*pending*))) max-pending-regs)))
@@ -667,7 +850,7 @@
                 (let [[r own] (reg! v)]
                   (slot-st! r (slot-of res))
                   (when own (release! r)))))
-            (gen-stmt! body e {}))
+            :else (gen-stmt! body e {}))
           (catch arbace.lang.ExceptionInfo x
             (if (= "native" (:native/op (ex-data x))) (refuse opname kd (.getMessage x)) (throw x))))
         ;; the held operands, used once, used now
@@ -709,11 +892,11 @@
   [op opts]
   (if-not *fallback*
     (table-op! op opts)
-    (let [items @*items* exits @*exits* free @*free* defined @*defined*]
+    (let [items @*items* exits @*exits* free @*free* ffree @*ffree* defined @*defined*]
       (try (table-op! op opts)
            (catch arbace.lang.ExceptionInfo x
              (if-let [o (:native/op (ex-data x))]
-               (do (reset! *items* items) (reset! *exits* exits) (reset! *free* free) (reset! *defined* defined)
+               (do (reset! *items* items) (reset! *exits* exits) (reset! *free* free) (reset! *ffree* ffree) (reset! *defined* defined)
                    (step-op! op (str o (when-let [kd (:native/kind (ex-data x))] (str " (" kd ")")) ": " (.getMessage x))))
                (throw x)))))))
 
@@ -784,6 +967,7 @@
       ;; a return its evaluator step (Go's frame: a function with such a value has no native entry), control is refused
       (cond
         (not *fallback*) (refuse opname nil "of class " (name fw))
+        (and (not (special-ops opname)) (empty? rs) (= :f fw) (not (some #{:w} ocls)) (not= :w rcls)) (table-or-step! op opts)
         (and (not (special-ops opname)) (empty? rs)) (step-op! op (str opname ": of class " (name fw)))
         (#{'core.call 'core.call-indirect} opname) (step-op! op (str opname ": of class " (name fw)))
         (and (= 'core.return opname) (not *callable*) (empty? as)) (exit! (new-exit! :ret op nil))
@@ -1023,11 +1207,18 @@
         regs (reduce (fn [m o]
                        (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))]
                          (if (and r (= :i rc)) (let [k @nI] (vswap! nI inc) (assoc m r (+ ni k))) m)))
-                     {} ops)]
+                     {} ops)
+        nf (lng (:nf as 0))
+        nF (volatile! 0)
+        fregs (reduce (fn [m o]
+                        (let [[r] (nth o 1) [_ rc] (op-sig (k/op-opts o))]
+                          (if (and r (= :f rc)) (let [k @nF] (vswap! nF inc) (assoc m r (+ nf k))) m)))
+                      {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
-              *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})]
+              *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})
+              *fregs* fregs *ffree* (atom ftemps)]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         (deflabel! :start)
