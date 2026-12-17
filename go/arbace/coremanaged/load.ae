@@ -32,12 +32,13 @@ primitive, known when the unit loads); lv, the frame reads of its fused operands
           ^{:tag (slice (* ref))} lv))
 
 (go/type blk "blk is a region's block: its steps, its block arguments' slots, and where its yield goes (parent nil: to the
-machine; else the result of the parent's step pidx, its region ridx).\n"
-  (struct ^{:tag (slice opc)} ops ^{:tag (slice int)} args ^{:tag (* blk)} parent ^int pidx ^int ridx))
+machine; else the result of the parent's step pidx, its region ridx), and its function.\n"
+  (struct ^{:tag (slice opc)} ops ^{:tag (slice int)} args ^{:tag (* blk)} parent ^int pidx ^int ridx ^{:tag (* fnc)} fn))
 
 (go/type fnc "fnc is a region run as a procedure: the function around it, its frame's size, its parameters, its entry block and,
-for a region with no parameters (a wind's, a thunk's), its lambda.\n"
-  (struct ^{:tag (* fnc)} up ^int size ^int nparams ^{:tag (* blk)} entry ^{:tag (* scm/Lambda)} lam))
+for a region with no parameters (a wind's, a thunk's), its lambda; self: its frame is taken over by its own tail call (the
+one clause of a closure of 1 to 4 parameters whose body leaves no reference to its frame, si's frameSafe and markSelf).\n"
+  (struct ^{:tag (* fnc)} up ^int size ^int nparams ^{:tag (* blk)} entry ^{:tag (* scm/Lambda)} lam ^bool self))
 
 (go/type SUnit "SUnit is a unit.scheme operation: a dumped unit (a library's invoke code or the program), its constants, the
 dumper's :info, :late and :refused, its forms and its visit code as functions, and the steps whose locations the unit's setup
@@ -152,6 +153,7 @@ those every capture of the unit takes :one, §19.3).\n"
       (when (== (len (.-Units (.-unit l))) 0)
         (fail "no unit.scheme"))
       (.analyse l)
+      (.frameSafe l)
       (.fuse l)
       (.allocate l)
       (set! (.-CoroTags (.-unit l)) (make (map string bool)))
@@ -205,7 +207,7 @@ steps; parent the block its yield returns into (nil: the machine).\n"
     (let [(values bl ok2) (assert List (aget rl 1))]
       (when (or (not ok2) (< (len bl) 3) (!= (aget bl 0) (conv any (conv Sym "block"))))
         (fail "a block expected: %v" (aget rl 1)))
-      (let [b (addr (lit blk :parent parent :pidx pidx :ridx ridx))
+      (let [b (addr (lit blk :parent parent :pidx pidx :ridx ridx :fn f))
             (values as ok3) (assert Vec (aget bl 2))]
         (when (not ok3)
           (fail "a block's arguments are no vector"))
@@ -352,6 +354,10 @@ steps; parent the block its yield returns into (nil: the machine).\n"
                 (when (!= (.-nparams cf) want)
                   (fail "obj.closure: a clause of %d parameters has %d block arguments" want (.-nparams cf)))
                 (set! (.-Clauses lam) (append (.-Clauses lam) (addr (lit scm/Clause :Req (conv int req) :Rest rest :Body (addr (lit clauseNode :fn cf)))))))))
+          (when (and (== (len (.-Clauses lam)) 1) (not (.-Rest (aget (.-Clauses lam) 0))))
+            (let [cf (.-fn (assert (* clauseNode) (.-Body (aget (.-Clauses lam) 0))))]
+              (when (and (>= (.-nparams cf) 1) (<= (.-nparams cf) 4))
+                (set! (.-self cf) true))))
           (set! (.-x c) lam)))
       (case ["scf.if"]
         (nargs 1) (nregs 2)
@@ -504,6 +510,15 @@ steps; parent the block its yield returns into (nil: the machine).\n"
   (switch (.-kind c)
     (case [kConst kLit kUndef kGlobalGet kPl kCellGet kEq kPrim kClosure] (return (>= (.-res c) 0))))
   false)
+
+(go/method frameSafe "frameSafe keeps self on a function only when its body leaves no reference to its frame: no closure, wind,
+thunk, prompt, capture, abort, resume or force, no call but in tail position (a kPrim pushes no frame).\n" [^{:tag (* loader)} l]
+  (range [_ f (.-fns l)]
+    (when (.-self f)
+      (range [_ c (.opsOf l f)]
+        (switch (.-kind c)
+          (case [kClosure kThunk kWind kPrompt kCapture kAbort kResume kForce] (set! (.-self f) false))
+          (case [kCall] (when (not (.-tail c)) (set! (.-self f) false))))))))
 
 (go/method fuse "fuse fuses steps into their operands in every block, then renumbers the steps and finds the unit's locations
 again.\n" [^{:tag (* loader)} l]
