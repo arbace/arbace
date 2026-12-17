@@ -4075,7 +4075,7 @@ seven calls the generated `I_` methods, its stream an own `bz_stream`, its block
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
 
-## 21. CR9: Clojure onto the core (the pilot, queue 693)
+## 21. CR9: Clojure onto the core (the pilot, queue 693; phase 2, queue 697)
 
 CR9 runs Clojure, then the Java forms, on the core: `Compiler`'s Expr trees lowered into the core's dialects, as c2j's
 successor. Its brief (queue 693, 2026-12-17) set decisions CR9-1 to CR9-13 and the pilot's P1-P3; the user ruled them all as
@@ -4089,6 +4089,11 @@ deftype and reify as classes (CR9-9 (a)); LazySeq and Delay library classes (CR9
 with the JVM's statics (P1), jrt's java.lang.Math printed into the build (P2), `unit.clojure` and Clojure's constants (P3).
 
 ### 21.1 The pilot as built (branch cr9-pilot-693-1217, this host: arm64, stage 0, light runs)
+
+Phase 2 (§21.2) retired the pilot's route (CR9-22): coremanaged takes no `unit.clojure` again, `tools/clojurerun`,
+`bin/lib/core/clojure-build`, `go/arbace/coremanaged/clojure.ae` and the `"jvm"` head of `core.fn-ref` are gone, and
+arbace.math runs on the evaluator over jrt's machine with the same verdicts. What follows is the pilot as it was.
+
 
 - **The lowering**, `arbace/kernel/clojure.ae` (`arbace.kernel.clojure`): a namespace's source read in it, each top-level def
   analyzed (`Compiler/analyze`, `C/EVAL`) and its node lowered: a region a def (its init, `unit.global-set {:name "NS/NAME"}`,
@@ -4122,3 +4127,167 @@ with the JVM's statics (P1), jrt's java.lang.Math printed into the build (P2), `
   parameter converted by doubleCast (146, test-add-exact), exp's and log's roots swapped (74, test-exp and test-log),
   add-exact's static as subtract-exact's (78), round's static as rint's (121, test-round and
   test-radians-degrees-roundtrip).
+
+### 21.2 Phase 2: the evaluator over jrt's machine (queue 697, branch cr9-p2-697-1217, this host: arm64, stage 0, light runs)
+
+- **The evaluator,** `arbace/kernel/corejrt.ae` (`arbace.kernel.corejrt`), CR9-1 (a): coremanaged's twin (§19.8) written as an
+  Arbace namespace (CR9-14), so it runs inside Arbace's executable and its values are the runtime's own: a long a
+  `java.lang.Long`, a double a `Double`, an int an `Integer`, a char a `Character`, a fn an `IFn`, the persistent collections,
+  vars. Its library is the runtime's compiled code (RT, Numbers, Util, the collections, arbace.core), called as it is. As
+  coremanaged does, a unit is loaded once into steps, then run: an operation a step, a region a block, a region run as a
+  procedure (a closure's clause, a top-level form) a function whose frame holds every value its operations define (slot 0 the
+  frame around it, slot 1 its return), a value used by its frame's depth and slot. A region inline in its function (`scf.if`,
+  `scf.loop`, `dc.prompt`'s two, `dc.wind`'s three) yields into its operation's result; `scf.continue` writes its loop's block
+  arguments. The checks are shared with coremanaged's loader through the kernel: the unit read by `arbace.kernel`, every
+  operation one the core's tables define (`arbace.kernel.control/defs`), its operands, regions and attributes as its
+  definition says; a unit it does not take is refused at load, naming the operation.
+- **Its steps:**
+  - `obj.call {:member "C/name" :desc :dispatch}` (CR9-5 (a)): the member resolved at load by its descriptor, called by
+    reflection on the runtime's classes; a member's throw unwrapped (InvocationTargetException's cause). A virtual or interface
+    call's receiver: nil raises NullPointerException, one not of C raises jrt's ClassCastException (its message as jrt's
+    `ClassCast` gives compiled code), unless `java.lang.Object` declares the member too (compiled code calls `toString` on any
+    receiver). An argument of a public reference type is checked the same way. A box's `valueOf` of its own primitive is the
+    value (every primitive is already its box). `obj.new {:member "C/<init>" :desc}`, `obj.get {:member :desc :static}`,
+    `obj.cast {:class :non-null}`, `obj.is`, `obj.array-new {:class}` alike.
+  - Vars (CR9-4): `unit.global-get {:name}` reads the var's root (`:dynamic true`: the thread's binding first), `unit.global-set
+    {:name}` binds it (its second operand the metadata, `:dynamic` sets the flag). A unit's own names are, by the load's mode,
+    vars of their own (`:private`, the diffcheck's, CR9-18) or the runtime's (`:install`); every other name is the runtime's.
+  - `num.int`, `num.float`, `num.cmp`, `num.conv` (CR9-6) over the boxes: `:overflow "trap"` raises Numbers'
+    ArithmeticException ("integer overflow", "Divide by zero"), `"wrap"` wraps.
+  - `scf.loop` and `scf.continue` (CR9-8); `scf.if {:truth :clojure}` (nil and false false).
+  - `dc.prompt {:tag "jvm"}` with its handler region and `dc.abort {:tag "jvm"}` carrying a throwable (CR9-7, CR9-15): the
+    prompt is the runtime's try, any throwable of the region (a runtime exception, a member's, an abort) caught and its handler
+    run at the prompt, after the region's frames are gone, so a throw in it goes further out; `dc.wind` (`:reenter false`) a
+    try-finally. An abort of a value that is no throwable raises jrt's ClassCastException, as compiled code's cast.
+  - `obj.closure {:clauses :class :self}` (CR9-9): an `IFn` of the runtime (a variadic fn of the evaluator), the clause chosen
+    by the arguments' count (a fixed arity before the variadic one; a rest parameter a seq or nil, an infinite one not
+    realized); a wrong count raises ArityException naming the fn by its `:class` demunged, as compiled code's.
+- **The lowering** (`arbace.kernel.clojure`, CR9-13) now takes every kind these namespaces hold: constants, var, the-var,
+  local, do, let, loop, recur (a fn's recur to its parameters a loop around its body, c2j's method-body), if, static and
+  instance methods and fields (resolved, or Reflector's calls as c2j makes them), new, invoke, keyword-invoke, instance?,
+  throw, try (catches and finally), with-meta, the collection literals (Tuple/create up to 6, RT's constructors), str-concat
+  (`Compiler$AOT/strConcat`), fn (multiple arities, a rest parameter, its own name), and the top-level forms that are no def
+  (their values yielded). A def's metadata is lowered with it (CR9-23). It refuses, naming the kind: case, letfn, set! of a
+  field, monitor-enter and -exit, new-instance (deftype, reify), qualified-method, import, a def inside a fn, a fn argument
+  adapted to a functional interface; none of them is in these namespaces. The order in which compiled code checks things is
+  kept (CR9-19): a receiver, an argument of a reference type and an invoked fn are cast before a later argument's code runs
+  (`obj.cast`), as c2j's code does.
+- **The tables** (dialect versions raised by `bin/core-kernel enc`'s SHA-256): managed.edn gains `obj.call`, `obj.cast`,
+  `scf.loop`, `scf.continue`, `num.int`, `num.float`, `num.cmp`, `num.conv` (their marks flat's and cstruct's, the checker
+  requiring one mark a name), and the attributes `obj.new :member :desc`, `obj.get :member :desc :static`, `obj.closure :self
+  :class`, `obj.array-new :class`, `scf.if :truth :clojure`; control.edn's `dc.prompt` a handler region, `dc.abort` an
+  operand. Raised: obj 2, dc 3, num 3, scf 3, unit 4.
+
+### 21.3 The diffcheck and its results
+
+`bin/core-kernel clojure-sample [NS ...]` (`bin/lib/core/clojure-sample`, `arbace.kernel.clojure-check`) runs, per namespace,
+in one process of the tools' host: the namespace lowered and judged (printed, read back, printed again, the control checker),
+its unit loaded by the evaluator with private globals and run, and compared with c2j's compiled namespace (stage 0 holds
+arbace.math, arbace.string, arbace.set and arbace.walk as c2j compiled them):
+- **Per form:** a def's value, a fn's outcome over its probes: arbace.math's grid as the pilot's (§21.1), the others' a grid by
+  arity over values of every kind they take (30 for one argument, 19 x 19 for two, 9^3 for three, a variadic fn at its
+  required count and one more), and every call upstream's test file makes, recorded on c2j's vars. An outcome is a canonical
+  text: the value's class and contents (a double's bits, a collection's class, elements and metadata, a fn `F`), or the
+  exception's class and message, with what the call printed.
+- **Per test:** upstream's test file (clojure/clojure at bin/clojure-tests' revision 98d735fab, fetched by pin,
+  `test/core/clojure/NAME-test.pin`, renamed clojure.* to arbace.*) loaded once, the namespace's vars without `:inline`, and
+  run test by test twice, their roots c2j's and the core's; each test's verdict the same both ways, and the sums the pin's
+  record (test/arbace-go-results.edn's).
+- **The controls:** each a unit lowered wrongly (a text change of the unit), found when probes differ and a test's verdict
+  moves.
+- **cr9.sample** (`test/core/clojure/cr9/sample.ae`) holds what the four do not: try with two catches and a finally, a throw
+  out of a catch, a finally alone, a fn's own name, three arities with a rest parameter, closures, keyword invokes, the
+  literals, a `^long` loop. Its reference is the evaluator's run of the same source (no c2j build holds it); it has no test file.
+
+The results (2026-12-17, this host):
+
+| namespace | forms | probes (grid + test file's) | equal | test file (tests, assertions) | verdicts as c2j's and the record | controls found |
+|---|---|---|---|---|---|---|
+| arbace.math | 45 | 3546 (3201 + 345) | 3546 | 41, 262 pass | yes | 5 of 5 |
+| cr9.sample | 16 | 2547 (grid) | 2547 | none | (no record) | 3 of 3 |
+
+The controls: arbace.math's five as the pilot's (sin as cos, 37 probes, test-sin; a `^long` parameter by doubleCast, 146,
+test-add-exact; exp's and log's roots swapped, 74, test-exp and test-log; add-exact as subtract-exact, 78, test-add-exact;
+round as rint, 121, test-round). cr9.sample: safe-div's first catch's class (19), only-finally's finally (31: its output), rethrow's
+ex-info made vector (1: a throw of no throwable).
+
+### 21.4 Decisions phase 2 adds (CR9-14 to CR9-23), not taken: what is built carries the recommended option
+
+**DECISION CR9-14: the evaluator's form.**
+- (a) **An Arbace namespace** (`arbace.kernel.corejrt`): it runs in Arbace's executable now (stage 0's own evaluator runs it)
+  and compiled into it by c2j at the main host's build like the other tools' namespaces; its values and its library the
+  runtime's with no binding layer. Light to build and to judge on this host.
+- (b) A Go forms package (`go/arbace/corejrt`), coremanaged's sibling, linked into the executable and calling jrt's Go API and
+  the runtime's printed packages directly: faster steps (no reflection), but every check needs an executable built with it
+  (an arbace-go build, the main host's).
+- (c) goi interpreting (b)'s forms over the executable's packages: no build, the slowest.
+- *Recommended: (a) now, (b) when the eval level moves to the core* (CR9-1's "replaces the closure compiler's Code nodes"):
+  (a)'s steps call members by reflection, which the closure compiler's speed bound (the brief's §7) will measure.
+
+**DECISION CR9-15: try's shape in the control dialect.**
+- (a) **`dc.prompt {:tag "jvm"}` with a second region, the handler** (its block's one argument the throwable; the catches a
+  chain of `obj.is` matches; none matching `dc.abort` outward), **`dc.abort` with an operand and no region** for a throw;
+  finally a `dc.wind`. One prompt a try, the handler run at the prompt after the frames are gone.
+- (b) D4's letter: the abort's region is the handler's match. A throw does not know its handler (it may be in a caller), so
+  the region would call a handler the prompt registered: a handler stack beside the prompts.
+- (c) `dc.try`, `dc.throw` (CR9-7 (b), not ruled).
+- *Recommended: (a).* It is CR9-7 (a) with the carried value explicit; dc's definitions changed (version 3).
+
+**DECISION CR9-16: the setup forms.**
+- (a) **Recorded in `:setup`, not lowered** (`ns`, `set!` of `*warn-on-reflection*` or `*unchecked-math*`, `in-ns`,
+  `require`): the runtime runs them as it does; the lowering reads `*unchecked-math*` from them.
+- (b) Lowered as the calls they expand to (in-ns, refer, require, `.set` of the var) once the core loads namespaces
+  (`:install`).
+- *Recommended: (a) until (b)'s install mode loads a namespace end to end.*
+
+**DECISION CR9-17: checked conversions.**
+- (a) **`num.conv` only for conversions that cannot fail** (a widening, an unchecked narrowing); RT's checked casts
+  (`intCast(long)`, `longCast(Object)`) stay `obj.call`s of RT, its exceptions its own.
+- (b) `num.conv {:trap true}`: the mark of `num.conv` becomes `#{:unwind}`, against flat's `#{}` (the checker requires one mark
+  a name), so flat's definition would change too.
+- *Recommended: (a).*
+
+**DECISION CR9-18: the diffcheck's globals.**
+- (a) **Private vars per unit** (`Var/create`, `:private`): the core's namespace runs beside c2j's in one process, every probe
+  called on both, the test file run on each by rebinding the vars' roots.
+- (b) The core's namespace installed into the runtime's vars, in a process of its own, its results compared by text (the
+  pilot's way).
+- *Recommended: (a).* No serialization of values (fns, records, metadata compared as they are).
+
+**DECISION CR9-19: the order of compiled code's checks.**
+- (a) **Explicit `obj.cast` where a later argument's code runs:** a receiver (`:non-null`), a reference argument, an invoked fn
+  cast before it, as c2j's code (and jrt's) checks; the cast's class the member's, `java.lang.Object` for a member the root
+  class declares.
+- (b) The checks inside `obj.call` and `core.call-indirect` only: an exception's class differs when two operands are wrong.
+- *Recommended: (a).* The diffcheck's probes found (b)'s differences (§21.3).
+
+**DECISION CR9-20: what CR9-9 and CR9-11 leave to the emitter.**
+- (a) **Kept as attributes, not acted on by the evaluator:** `:class "ns$name"` (an arity error names it; `(class f)` is the
+  evaluator's fn class) and `:once` (a `^:once` fn); `:last-use` (locals clearing) not emitted yet. The AOT emitter (CR9-2 (a))
+  makes the classes and clears the locals.
+- (b) A class a closure in the evaluator (a proxy per `:class`) and its slots cleared at `:last-use` now.
+- *Recommended: (a).* No test of these namespaces observes them; (b) costs the evaluator what the emitter does anyway.
+
+**DECISION CR9-21: Integer, Short, Byte and Float constants.**
+- (a) **`core.const {:datum "42" :type "java.lang.Integer"}`**: Clojure's reader reads `42` as a Long, so the box is named.
+- (b) A `num.conv` of a long constant.
+- *Recommended: (a).* One operation, the value c2j embeds.
+
+**DECISION CR9-22: the pilot's route.**
+- (a) **Retired:** coremanaged takes no `unit.clojure`, the `core.fn-ref {:prim ["jvm" ...]}` stopgap, its `JVMStatics`,
+  `tools/clojurerun` and `bin/lib/core/clojure-build` removed (coremanaged as before the pilot).
+- (b) Kept as a second evaluator of numeric namespaces over si.
+- *Recommended: (a)*, as the ruling made CR9-5 (b) the pilot's only.
+
+**DECISION CR9-23: a def's metadata.**
+- (a) **Lowered with the def:** its map the second operand of `unit.global-set` (a constant, or built by RT's constructors
+  when it holds classes, as `:tag`s do); the unit grows (arbace.math's 48,632 bytes to 233,023, the docstrings).
+- (b) Left to the runtime (the var's metadata from c2j's load): the unit could not install a namespace alone.
+- *Recommended: (a).*
+
+### 21.5 The main host's runs (x86_64)
+
+arbace/kernel/corejrt.ae, clojure.ae and clojure_check.ae are tools' namespaces, and coremanaged is back to its state before
+the pilot, so the executable's records need: the Clojure suite on eval and AOT (`bin/clojure-tests`, `--aot --essential`),
+`bin/diffcheck`, `bin/java-check --essential`, `--judge`, `--essential-compiled`, `bin/arbace-go --fixpoint`, programs,
+suite-aot-essential and oracle-go, plus `bin/core-kernel clojure-sample` and `managed-sample` on linux-amd64.

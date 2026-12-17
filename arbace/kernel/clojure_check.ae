@@ -1,0 +1,304 @@
+(ns arbace.kernel.clojure-check
+  "CR9's diffcheck of a namespace lowered onto the core (doc/core/SPEC.md §21.3): the namespace's unit (arbace.kernel.clojure)
+  run by the evaluator over jrt's machine (arbace.kernel.corejrt, its globals private, CR9-18) in the same process as c2j's
+  compiled namespace (stage 0 holds it), and compared per form: each def's value, and each fn over its probes (a grid of
+  arguments, and every call upstream's test file makes, recorded on c2j's vars), the two results' canonical texts the same
+  (a value's class and contents, a double's bits, an exception's class and message, what it printed). Then upstream's test
+  file (fetched by pin) run per test twice, the namespace's vars' roots c2j's and the core's, each test's verdict compared, and
+  both against the pin's record. Then the controls: units lowered wrongly, each to be found by the probes, and the tests whose
+  verdicts it moves shown.
+
+  -main check ROOT NS TEST OUT PIN   the whole check, its files in OUT; exit 1 on a failure"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.clojure :as cl]
+            [arbace.kernel.corejrt :as cj]))
+
+(set! *warn-on-reflection* false)
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/clojure-check true})))
+
+(defn- sreplace ^String [^String s ^String a ^String b] (.replace s a b))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; canonical texts
+
+(declare canon)
+
+(defn- canon-coll [tag xs] (str tag "(" (apply str (interpose " " (map canon xs))) ")"))
+
+(defn canon
+  "Value v's canonical text: its class and contents, a double by its bits, a fn F, an exception E CLASS MESSAGE."
+  ^String [v]
+  (cond
+    (nil? v) "nil"
+    (instance? Double v) (str "D " (Long/toHexString (Double/doubleToRawLongBits v)))
+    (instance? Long v) (str "J " v)
+    (instance? Integer v) (str "I " v)
+    (instance? Throwable v) (str "E " (.getName (class v)) " " (.getMessage ^Throwable v))
+    (or (string? v) (instance? Character v) (keyword? v) (symbol? v) (instance? Boolean v) (number? v))
+    (str (.getName (class v)) ":" (pr-str v))
+    (instance? java.util.regex.Pattern v) (str "#\"" (.pattern ^java.util.regex.Pattern v) "\"")
+    (fn? v) "F"
+    (map-entry? v) (canon-coll "entry" [(key v) (val v)])
+    (or (map? v) (vector? v) (set? v) (seq? v) (instance? arbace.lang.IPersistentList v))
+    (str (canon-coll (str (.getName (class v)) (when (meta v) (str "^" (canon (dissoc (meta v) :line :column)))))
+                     (if (map? v) (mapcat identity v) v)))
+    (instance? Class v) (str "class " (.getName ^Class v))
+    :else (.getName (class v))))
+
+(defn- outcome
+  "f applied to args: its result's canonical text, or its exception's, with what it printed."
+  [f args]
+  (let [w (java.io.StringWriter.)
+        r (binding [*out* w] (try (canon (apply f args)) (catch Throwable t (canon t))))
+        o (str w)]
+    (if (empty? o) r (str r " | out " (pr-str o)))))
+
+(defn- arg-key [a]
+  (cond (fn? a) [:fn (System/identityHashCode a)]
+        (instance? Double a) [:d (Double/doubleToRawLongBits a)]
+        :else [:v (canon a)]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the grids
+
+;; arbace.math's, the pilot's: every one-argument function over g1, every two-argument function over g2 x g2
+(def g1 [##NaN ##Inf ##-Inf 0.0 -0.0 1.0 -1.0 0.5 -0.5 2.0 3.5 -2.5 4.0 10.0 100.0 12345.678 Math/PI Math/E 1.0E-310
+         Double/MIN_VALUE Double/MAX_VALUE 1.0E300 -1.0E300 9.3E18 -9.3E18 2.1474836485E9
+         0 1 -1 2 5 -2 8 10 971 Long/MAX_VALUE Long/MIN_VALUE 2147483648 -2147483649])
+(def g2 [##NaN ##Inf ##-Inf 0.0 -0.0 1.0 -1.5 2.0 5 -2 0 Long/MAX_VALUE Long/MIN_VALUE])
+
+;; the others': values of every kind these namespaces take, by arity
+(def p1 [nil "" "abc" "  Hello World\n" " \t a b \r\n" "a,b,,c" "first-second_third" \a 0 1 -1 2.5 :k 'sym [] [1 2 3] '(1 (2 3))
+         {} {:a 1 "b" [2 {:c 3}]} #{} #{1 2 3} #{#{1}} #"[,b]" identity str (sorted-map 2 :b 1 :a) [[1 2] [3 4]]
+         {"a" 1 :b {"c" 2}} #{{:a 1 :b 2} {:a 3 :b 4}} (list 'when 'x 'y) (with-meta [1 [2]] {:m 1})])
+(def p2 [nil "" "a b c" "abc" "a-b" \b 0 1 -2 [1 2] {:a 1} #{1 2} #{2 3} #"b" str keyword {:a :x} [:a] '(do (when a b))])
+(def p3 [nil "a-b-c" #"-" "x" \- 2 {:a 1} #{1 2} identity])
+
+(defn- arities
+  "The fixed arities var v's :arglists name, a variadic one by its required count and one more."
+  [^arbace.lang.Var v]
+  (distinct (for [al (:arglists (meta v))
+                  :let [i (.indexOf ^java.util.List (vec al) '&)]
+                  n (if (neg? i) [(count al)] [i (inc i)])]
+              n)))
+
+(defn- grid-of [style nm v]
+  (case style
+    :math (let [al (:arglists (meta v)) a (when (= 1 (count al)) (count (first al)))]
+            (cond (= 0 a) [[] [] []]
+                  (= 1 a) (map vector g1)
+                  (= 2 a) (for [x g2 y g2] [x y])
+                  :else (refuse "probe: " nm " has no one arity")))
+    :generic (mapcat (fn [n] (case (int n)
+                               0 [[]]
+                               1 (map vector p1)
+                               2 (for [x p2 y p2] [x y])
+                               3 (for [x p3 y p3 z p3] [x y z])
+                               (for [x p3 y p3 z p3] (into [x y z] (repeat (- n 3) 1)))))
+                     (arities v))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the test file
+
+(defn- load-test-file
+  "Upstream's test file TEST loaded as namespace cr9.test-file, clojure.* renamed arbace.* as bin/clojure-tests' rename
+  does: the namespace's symbol."
+  [^String test]
+  (let [s (-> (slurp test)
+              (.replaceFirst "\\(ns [^\\s]+" "(ns cr9.test-file")
+              (sreplace "clojure." "arbace."))]
+    (when (find-ns 'cr9.test-file) (remove-ns 'cr9.test-file))
+    (load-string s)
+    'cr9.test-file))
+
+(defn- run-tests-of
+  "Each test of namespace tns run alone: {NAME {:test :pass :fail :error}} in order of their names."
+  [tns]
+  (let [t-var (resolve 'arbace.test/test-var)
+        counters (resolve 'arbace.test/*report-counters*)
+        init @(resolve 'arbace.test/*initial-report-counters*)
+        out (resolve 'arbace.test/*test-out*)]
+    (into (sorted-map)
+          (for [[s v] (ns-interns tns) :when (:test (meta v))]
+            (let [c (ref init)]
+              (with-bindings {counters c out (java.io.StringWriter.)} (t-var v))
+              [(str s) (select-keys @c [:test :pass :fail :error])])))))
+
+(defn- with-roots
+  "The vars of vs ([NAME VAR] ...) given roots (f NAME ORIGINAL) while body runs, then their own again."
+  [vs f body]
+  (let [saved (into {} (for [[nm ^arbace.lang.Var v] vs] [nm @v]))]
+    (try
+      (doseq [[nm ^arbace.lang.Var v] vs] (.bindRoot v (f nm @v)))
+      (body)
+      (finally
+        (doseq [[nm ^arbace.lang.Var v] vs] (.bindRoot v (saved nm)))))))
+
+(defn- without-inline
+  "body run with the vars of vs without :inline (the test file loaded inside, so its calls go through the vars)."
+  [vs body]
+  (let [saved (into {} (for [[nm ^arbace.lang.Var v] vs] [nm (meta v)]))]
+    (try
+      (doseq [[_ ^arbace.lang.Var v] vs] (alter-meta! v dissoc :inline :inline-arities))
+      (body)
+      (finally (doseq [[nm ^arbace.lang.Var v] vs] (reset-meta! v (saved nm)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the controls: each a unit lowered wrongly, which the diffcheck must find
+
+(def controls
+  {"arbace.math"
+   [["sin-as-cos" "sin's static replaced by cos's" "\"java.lang.Math/sin\"" "\"java.lang.Math/cos\""]
+    ["long-param-as-double" "the first ^long parameter (add-exact's x) converted by doubleCast"
+     ":desc \"(Ljava/lang/Object;)J\" :dispatch :static :member \"arbace.lang.RT/longCast\"" ":desc \"(Ljava/lang/Object;)D\" :dispatch :static :member \"arbace.lang.RT/doubleCast\""]
+    ["exp-log-names" "exp's and log's roots swapped" [":name \"arbace.math/exp\"" ":name \"arbace.math/log\""]]
+    ["add-exact-unchecked" "add-exact's static replaced by subtract-exact's" "\"java.lang.Math/addExact\"" "\"java.lang.Math/subtractExact\""]
+    ["round-as-rint" "round's static replaced by rint, its long return kept" ":desc \"(D)J\" :dispatch :static :member \"java.lang.Math/round\"" ":desc \"(D)D\" :dispatch :static :member \"java.lang.Math/rint\""]]
+   "cr9.sample"
+   [["catch-class" "safe-div's first catch's class made IllegalStateException" "{:class \"java.lang.ArithmeticException\"}" "{:class \"java.lang.IllegalStateException\"}"]
+    ["finally-dropped" "only-finally's finally region's print made a str" "{:name \"arbace.core/print\"}" "{:name \"arbace.core/str\"}" 1]
+    ["throw-non-throwable" "rethrow's ex-info made vector: a throw of a value no Throwable" "{:name \"arbace.core/ex-info\"}" "{:name \"arbace.core/vector\"}"]]})
+
+(defn- control-text
+  "The unit's text with the control's change: FROM's first occurrence (or its N-th, from 0) replaced by TO, or two texts'
+  first occurrences swapped."
+  [^String t [nm _ from to nth-occ]]
+  (if (vector? from)
+    (let [[a b] from ia (.indexOf t ^String a) ib (.indexOf t ^String b)]
+      (when (or (neg? ia) (neg? ib)) (refuse "control " nm ": its texts are not in the unit"))
+      (-> t (.replaceFirst (java.util.regex.Pattern/quote a) "@@A@@") (.replaceFirst (java.util.regex.Pattern/quote b) (java.util.regex.Matcher/quoteReplacement a))
+          (.replaceFirst "@@A@@" (java.util.regex.Matcher/quoteReplacement b))))
+    (let [i (loop [i (.indexOf t ^String from) k (or nth-occ 0)]
+              (if (or (neg? i) (zero? k)) i (recur (.indexOf t ^String from (int (inc i))) (dec k))))]
+      (when (neg? i) (refuse "control " nm ": its text is not in the unit"))
+      (str (subs t 0 i) to (subs t (+ i (count from)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the check
+
+(defn- random? [nm] (= nm "arbace.math/random"))
+
+(defn- same? [nm ^String c ^String r]
+  (if (random? nm)
+    (and (.startsWith c "D ") (.startsWith r "D ")
+         (let [d (Double/longBitsToDouble (.longValue (BigInteger. (subs r 2) 16)))] (and (<= 0.0 d) (< d 1.0))))
+    (= c r)))
+
+(defn- core-roots
+  "A unit's text loaded (its globals private) and run: {NAME VALUE} of its globals, or the refusal's message."
+  [root t]
+  (try
+    (let [lu (cj/load-unit root t :private)]
+      (cj/run-unit lu)
+      (into {} (for [[nm _] (:globals lu)] [nm (cj/global lu nm)])))
+    (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
+
+(defn- outcomes
+  "The probes' outcomes on roots (NAME to value): a vector, one text a probe."
+  [roots probes]
+  (mapv (fn [[nm args]]
+          (let [v (get roots nm ::missing)]
+            (cond (= v ::missing) "T missing"
+                  (nil? args) (canon v)
+                  :else (outcome v args))))
+        probes))
+
+(defn- diff-count [probes c2j core]
+  (reduce (fn [acc [[nm args] a b]]
+            (let [ok (same? nm a b)]
+              (-> acc (update-in [:per nm] (fnil update [0 0]) (if ok 0 1) inc)
+                  (cond-> (not ok) (update :diffs conj [nm a b args])))))
+          {:per (sorted-map) :diffs []}
+          (map (fn [[nm args] a b] [[nm args] a b]) probes c2j core)))
+
+(defn check [root ns-sym test out pin]
+  (let [t0 (System/currentTimeMillis)
+        test (when-not (= test "-") test)
+        u (binding [cl/*src-root* (when (= ns-sym 'cr9.sample) (str root "/test/core/clojure"))] (cl/lower-ns root ns-sym))
+        t (k/print-unit u)
+        p (cl/judge-unit root t)
+        _ (when p (refuse "the unit: " p))
+        _ (spit (str out "/" ns-sym ".core") t)
+        names (vec (distinct (for [[_ o] (k/all-ops (:forms u)) :when (= 'unit.global-set (k/op-name o))]
+                               (:name (:attrs (k/op-opts o))))))
+        vs (mapv (fn [nm] [nm (or (find-var (symbol nm)) (refuse "no c2j var " nm))]) names)
+        fvs (filterv (fn [[_ v]] (fn? @v)) vs)
+        style (if (= ns-sym 'arbace.math) :math :generic)
+        core (core-roots root t)
+        _ (when (string? core) (refuse "the core's unit: " core))
+        ;; the test file loaded once, the vars without :inline; its tests run on c2j's roots (each call recorded), then
+        ;; on the core's
+        recorded (atom [])
+        [tests-c2j tests-core tns]
+        (without-inline vs
+          #(let [tns (when test (load-test-file test))
+                 tc (if-not tns {} (with-roots fvs (fn [nm f] (fn [& args] (swap! recorded conj [nm (vec args)]) (apply f args)))
+                      (fn [] (run-tests-of tns))))
+                 tk (if-not tns {} (with-roots fvs (fn [nm _] (get core nm)) (fn [] (run-tests-of tns))))]
+             [tc tk tns]))
+        grid (vec (for [[nm v] vs
+                        args (if (fn? @v) (grid-of style nm v) [nil])]
+                    [nm args]))
+        pkey (fn [[nm args]] [nm (when args (mapv arg-key args))])
+        probes (loop [ps (concat grid @recorded) seen #{} acc []]
+                 (if-let [[q & more] (seq ps)]
+                   (let [kk (pkey q)] (if (seen kk) (recur more seen acc) (recur more (conj seen kk) (conj acc q))))
+                   acc))
+        n-grid (count (distinct (map pkey grid)))
+        c2j-out (outcomes (into {} (for [[nm v] vs] [nm @v])) probes)
+        core-out (outcomes core probes)
+        {:keys [per diffs]} (diff-count probes c2j-out core-out)
+        fails (atom 0)
+        say (fn [ok msg] (when-not ok (swap! fails inc)) (println (str "   " (if ok "ok  " "FAIL") " " msg)))
+        sum (fn [ts kk] (reduce + (map kk (vals ts))))
+        rec (when pin (:record (read-string (slurp pin))))
+        ;; the reference: c2j's compiled namespace; the sample's, the evaluator's run of its source
+        refn (if (= ns-sym 'cr9.sample) "the evaluator's" "c2j's")]
+    (println (str "core.clojure " ns-sym ": the unit " (count names) " forms (" (count t) " bytes, "
+                  (get-in u [:header :next-id]) " ids), judged; " (count probes) " probes (" n-grid " of the grid, "
+                  (- (count probes) n-grid) " more of the test file's " (count @recorded) " calls)"))
+    (spit (str out "/forms.txt") (apply str (for [[nm _] vs :let [[e d] (per nm [0 0])]] (str nm "\t" e " equal\t" d " different\n"))))
+    (spit (str out "/diffs.txt") (apply str (for [[nm a b args] diffs] (str nm " " (pr-str (mapv canon args)) "\n  c2j  " a "\n  core " b "\n"))))
+    (doseq [[nm _] vs]
+      (let [[e d] (per nm [0 0])]
+        (when (or (pos? d) (zero? (+ e d))) (say false (str nm ": " e " equal, " d " different")))))
+    (say (and (empty? diffs) (= (set (keys per)) (set names)))
+         (str (count per) " forms of " (count vs) ", " (reduce + (map first (vals per))) " probes equal to " refn ", "
+              (reduce + (map second (vals per))) " different (each form's: forms.txt, from "
+              (apply min (map #(reduce + %) (vals per))) " to " (apply max (map #(reduce + %) (vals per))) " probes)"))
+    (doseq [[nm a b] (take 5 diffs)] (println (str "        " nm ": c2j " a ", core " b)))
+    (when test (say (= tests-core tests-c2j)
+         (str "the test file on the core's vars: " (count tests-core) " tests, " (sum tests-core :pass) " pass, "
+              (sum tests-core :fail) " fail, " (sum tests-core :error) " error; on c2j's: " (count tests-c2j) ", "
+              (sum tests-c2j :pass) ", " (sum tests-c2j :fail) ", " (sum tests-c2j :error) "; each test's verdict "
+              (if (= tests-core tests-c2j) "the same" "NOT the same"))))
+    (doseq [[tn r] tests-core :when (not= r (tests-c2j tn))] (println (str "        " tn ": core " r ", c2j " (tests-c2j tn))))
+    (when rec
+      (let [got {:test (count tests-core) :pass (sum tests-core :pass) :fail (sum tests-core :fail) :error (sum tests-core :error)}]
+        (say (= rec got) (str "the test file's record " (pr-str rec) ": the core's " (if (= rec got) "the same" (pr-str got))))))
+    ;; the controls
+    (doseq [[cname what :as c] (get controls (str ns-sym))]
+      (let [ct (control-text t c)
+            croots (core-roots root ct)]
+        (if (string? croots)
+          (say false (str "control " what ": its unit refused: " croots))
+          (let [dd (:diffs (diff-count probes c2j-out (outcomes croots probes)))
+                ts (if-not tns {} (without-inline vs #(with-roots fvs (fn [nm _] (get croots nm)) (fn [] (run-tests-of tns)))))
+                moved (sort (for [[tn r] ts :when (not= r (tests-c2j tn))] tn))]
+            (say (boolean (and (seq dd) (or (seq moved) (not tns))))
+                 (str "control " what ": " (if (seq dd) (str "found, " (count dd) " probes differ, first "
+                                                             (let [[n a b] (first dd)] (str n " c2j " a " core " b)))
+                                               "NOT found")
+                      (if tns (str "; the test file: " (count moved) " tests' verdicts moved") "")
+                      (when (seq moved) (str " (" (apply str (interpose " " (take 4 moved))) (when (< 4 (count moved)) " ...") ")"))))))))
+    (println (str "core.clojure judge: " ns-sym ": " @fails " failed (" (- (System/currentTimeMillis) t0) " ms)"))
+    (zero? @fails)))
+
+(defn -main [& args]
+  (let [[cmd root ns test out pin] args
+        ok (case cmd
+             "check" (check root (symbol ns) test out pin)
+             (do (println "usage: arbace.kernel.clojure-check check ROOT NS TEST OUT PIN") false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))
