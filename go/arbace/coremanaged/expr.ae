@@ -84,24 +84,122 @@
         b (.ev (.-b n) f)]
     (scm/Eq a b)))
 
-(go/func primStep "primStep applies step c's plain primitive (kPrim: its arity checked when the unit loaded) to its operands.\n"
-  ^any [^{:tag (* scm/Env)} f ^{:tag (* opc)} c]
+;; si's fast paths (PrimApp1's and PrimApp2's evU) as exprs of their own: a pair's field, a test, a fixnum's sum or comparison
+;; inline, the primitive's function otherwise
+(go/type exCar "exCar is (car a) by si's fast path.\n" (struct ^expr a ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exCar)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)]
+    (let [(values x ok) (assert (* scm/Pair) a)] (when ok (return (.-Car x))))
+    ((.-F1 (.-p n)) a)))
+
+(go/type exCdr "exCdr is (cdr a) by si's fast path.\n" (struct ^expr a ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exCdr)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)]
+    (let [(values x ok) (assert (* scm/Pair) a)] (when ok (return (.-Cdr x))))
+    ((.-F1 (.-p n)) a)))
+
+(go/type exNull "exNull is (null? a) by si's fast path.\n" (struct ^expr a ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exNull)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)]
+    (== a (conv any scm/Null))))
+
+(go/type exPair "exPair is (pair? a) by si's fast path.\n" (struct ^expr a ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exPair)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)]
+    (let [(values _ ok) (assert (* scm/Pair) a)] ok)))
+
+(go/type exNot "exNot is (not a) by si's fast path.\n" (struct ^expr a ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exNot)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)]
+    (== a (conv any false))))
+
+(go/type exAdd "exAdd is (+ a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exAdd)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxAdd a b (.-p n))))
+
+(go/type exSub "exSub is (- a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exSub)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxSub a b (.-p n))))
+
+(go/type exLt "exLt is (< a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exLt)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxLt a b (.-p n))))
+
+(go/type exLe "exLe is (<= a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exLe)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxLe a b (.-p n))))
+
+(go/type exGt "exGt is (> a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exGt)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxGt a b (.-p n))))
+
+(go/type exGe "exGe is (>= a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exGe)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxGe a b (.-p n))))
+
+(go/type exNumEq "exNumEq is (= a b) by si's fast path.\n" (struct ^expr a ^expr b ^{:tag (* scm/Prim)} p))
+(go/method ev ^any [^{:tag (* exNumEq)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (scm/FxEq a b (.-p n))))
+
+(go/type exCons "exCons is (cons a b).\n" (struct ^expr a ^expr b))
+(go/method ev ^any [^{:tag (* exCons)} n ^{:tag (* scm/Env)} f]
+  (let [a (.ev (.-a n) f)
+        b (.ev (.-b n) f)]
+    (addr (lit scm/Pair :Car a :Cdr b))))
+
+(go/func fastExpr "fastExpr is plain primitive p's fast path (op, as PrimOp gives it) on operands as, as an expr of its own; nil
+when it has none.\n"
+  ^expr [^uint8 op ^{:tag (* scm/Prim)} p ^{:tag (slice expr)} as]
+  (when (== op 0)
+    (return nil))
+  (when (== (len as) 1)
+    (switch (.-Name p)
+      (case ["car"] (return (addr (lit exCar :a (aget as 0) :p p))))
+      (case ["cdr"] (return (addr (lit exCdr :a (aget as 0) :p p))))
+      (case ["null?"] (return (addr (lit exNull :a (aget as 0) :p p))))
+      (case ["pair?"] (return (addr (lit exPair :a (aget as 0) :p p))))
+      (case ["not"] (return (addr (lit exNot :a (aget as 0) :p p))))
+))
+  (when (== (len as) 2)
+    (switch (.-Name p)
+      (case ["eq?"] (return (addr (lit exEq :a (aget as 0) :b (aget as 1)))))
+      (case ["cons"] (return (addr (lit exCons :a (aget as 0) :b (aget as 1)))))
+      (case ["+"] (return (addr (lit exAdd :a (aget as 0) :b (aget as 1) :p p))))
+      (case ["-"] (return (addr (lit exSub :a (aget as 0) :b (aget as 1) :p p))))
+      (case ["<"] (return (addr (lit exLt :a (aget as 0) :b (aget as 1) :p p))))
+      (case ["<="] (return (addr (lit exLe :a (aget as 0) :b (aget as 1) :p p))))
+      (case [">"] (return (addr (lit exGt :a (aget as 0) :b (aget as 1) :p p))))
+      (case [">="] (return (addr (lit exGe :a (aget as 0) :b (aget as 1) :p p))))
+      (case ["="] (return (addr (lit exNumEq :a (aget as 0) :b (aget as 1) :p p))))
+))
+  nil)
+
+(go/func primExpr "primExpr is kPrim step c (its primitive known, its arity checked when the unit loaded) on operands as: si's
+fast path's own expr, else by the primitive's F1, F2, F3 or Fn, its value checked as one where the step's is due as one and no
+fast path gives it.\n"
+  ^expr [^{:tag (* opc)} c ^{:tag (slice expr)} as]
   (let [p (.-fp c)]
-    (switch (len (.-args c))
-      (case [1] (when (!= (.-F1 p) nil) (return (scm/PrimApply1 (.-fop c) p (arg f c 0)))))
-      (case [2] (when (!= (.-F2 p) nil)
-                  (let [a (arg f c 0)
-                        b (arg f c 1)]
-                    (return (scm/PrimApply2 (.-fop c) p a b)))))
-      (case [3] (when (!= (.-F3 p) nil)
-                  (let [a (arg f c 0)
-                        b (arg f c 1)
-                        x (arg f c 2)]
-                    (return ((.-F3 p) a b x))))))
-    (let [args (make (slice any) (len (.-args c)))]
-      (range [j _ args]
-        (aset args j (arg f c j)))
-      ((.-Fn p) args))))
+    (when [x (fastExpr (.-fop c) p as)] (!= x nil)
+      (return x))
+    (when (and (== (len as) 1) (!= (.-F1 p) nil))
+      (return (addr (lit exPrim1 :op (.-fop c) :p p :a (aget as 0) :single (.-single c)))))
+    (when (and (== (len as) 2) (!= (.-F2 p) nil))
+      (return (addr (lit exPrim2 :op (.-fop c) :p p :a (aget as 0) :b (aget as 1) :single (.-single c)))))
+    (addr (lit exPrimN :p p :as as :single (.-single c)))))
 
 (go/method exprOf "exprOf is step c (a copy of its own) as a fused operand: its own operands (fused or frame reads) its subtrees;
 the frame reads it holds appended to lv, a global's read kept for the unit's setup.\n"
@@ -127,11 +225,5 @@ the frame reads it holds appended to lv, a global's read kept for the unit's set
           (return (addr (lit exCellGet :a (aget as 0) :n -1)))))
       (case [kEq] (return (addr (lit exEq :a (aget as 0) :b (aget as 1)))))
       (case [kClosure] (return (addr (lit exClosure :l (assert (* scm/Lambda) (.-x c))))))
-      (case [kPrim]
-        (let [p (.-fp c)]
-          (when (and (== (len as) 1) (!= (.-F1 p) nil))
-            (return (addr (lit exPrim1 :op (.-fop c) :p p :a (aget as 0) :single (.-single c)))))
-          (when (and (== (len as) 2) (!= (.-F2 p) nil))
-            (return (addr (lit exPrim2 :op (.-fop c) :p p :a (aget as 0) :b (aget as 1) :single (.-single c)))))
-          (return (addr (lit exPrimN :p p :as as :single (.-single c)))))))
+      (case [kPrim] (return (primExpr c as))))
     (panic "coremanaged: no fused operand for this step")))
