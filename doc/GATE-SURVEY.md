@@ -5443,3 +5443,24 @@ declares the build in its `:needs` closure; the five that do not (`j2g-edge-jvm`
 on b2, c0 and c2 on b1, c1 on b2, c3 on b3: c0 and c2 run and pass, b3 and c1 `:not-run :behind "b2"`, c3 behind b3, the
 record `:failed` and not `:stopped`; the control, the loop as it was, stops at b2 with no check run; `--only failed` on that
 record makes b2 and b3 (not b1) and reruns c1 and c3 alone; `--only c3` makes b2 with b3.
+
+**The review of 2026-12-17** (`.tmp/keep/REVIEW-tools-1217.md` in the main checkout, G1-G3 and two older items). (G1) A
+signal to the clean run's whole process group (TERM from a supervisor, HUP when a session drops) killed the launcher, the
+outer `bin/gate` running `inner gate | tee`, with no trap: the inner gate's stop record never reached
+`test/gate/clean-TAG.edn` nor its logs `SHA.logs`, and under HUP the inner trap died of SIGPIPE writing to the dead tee.
+Now `clean_inner_run` (the clean-record block): the launcher notes TERM, HUP and INT (bash runs its trap once the pipeline
+ends) and goes on to its copies; tee ignores the three and SIGPIPE; `clean_stop` ignores SIGPIPE (the record written
+first). (G2) A stopped `--only` run that reran a producer merged its new pass and kept the base pass of a consumer it had
+not reached, so the merge could say `:passed` with that consumer never run against the new output. `gate.clean merge` now
+reads the run's plan (`clean_write` passes its logs): a base pass the run did not rerun whose `:uses` name a producer it ran
+(to a pass or a failure) becomes `:not-run` at this run with `:stale {:passed-at RUN :producers [P]}`, and `--only failed`
+reruns it. (G3) An `ARBACE_MEM_FLOOR_GIB` that is not a whole number (`28G`, `28.5`) printed the default 56 with status 0
+through `mem_budget_gib` and `mem_all_gib`; both fail now (also under `GATE_MEM_BUDGET_GIB`), and `bin/gate` (before
+anything), `bin/gate-lane` and heavy-lock's `all` refuse with status 2. The older items: a clean run stopped by a signal to
+the inner gate's PID alone left its background chains and their steps running (the big lock's slot and tee's pipe held);
+`clean_stop` now sends TERM to the inner gate's living descendants. heavy-lock's `exit 143` trap skipped the removal of the
+job's cgroup; the signal is now noted and the group removed before 143. Tests: `clean-resume-test.bash` 9 (TERM, HUP and
+INT to a stand-in inner gate's group: the launcher goes on and copies; the old pipeline copies nothing), 10 (the chains;
+control without the kill), 11 (the stale consumer; control: the merge without the plan says `:passed`);
+`mem-floor-test.bash` (six checks); `heavy-lock-test.bash` 16 (TERM and HUP on a fake root; `HEAVY_LOCK_TEST_OLD_SIG`, the
+version before, leaves the group; `HEAVY_LOCK_TEST_CGROUP=0` makes no cgroup of the test's own).
