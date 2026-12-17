@@ -1,0 +1,1182 @@
+(ns arbace.kernel.haskell
+  "Haskell onto the core, CR11's fifth crop, slice 1 (doc/core/SPEC.md §27; CR11-2 (a), CR11-3 (a), CR11-7, CR11-8, CR11-12,
+  CR11-13, CR11-15): hsi's STG forms (doc/haskell/STG-SPEC.md: GHC's final STG of one module, what hsi's compiler and loader
+  take) lowered into one core unit a module, held by a unit.haskell whose region defines the module's top-level bindings:
+
+  - a top-level binding a unit.global-set {:name :reps} of its right-hand side (:rec N on the first of a group of N), a
+    top-level string literal a flat.global {:bytes} set {:string true}; a name no local binder holds a unit.global-get;
+  - a thunk (closure :u, or :r and :s with no arguments) a lazy.thunk {:update true} (:update false, :single true), a function
+    an obj.closure {:apply :eval-apply} (CR11-7), its parameters its region's block arguments, :free GHC's free variables;
+    a constructor (rcon, con) an obj.new {:tag CON} (CR11-8: the tag is the constructor, resolved by its stg/data), GHC's
+    boxes (I#, W#, D#, F#, C#) an obj.box {:box K :tag CON};
+  - (app f [a ...]) a core.call-indirect {:apply :eval-apply}, (app x []) a lazy.force {:reentry :blackhole :on-raise
+    :rethrow :on-interrupt :freeze} (CR11-12), both :tail true in tail position;
+  - case an scf.switch on its scrutinee's values (:on :con a constructor, :prim a literal, :multi an unboxed tuple, :poly
+    none), each alternative a case region whose block arguments are its binders, DEFAULT the region after the cases; a case
+    of one alternative at a region's end with no region (:flat true, its results the binders, the rest of the block the
+    body; a box's an obj.box {:unbox K}); let a
+    right-hand side's operation with :bind (a let), a rec group place.cell's written in order (§18.4's letrec); letne a
+    join point, an scf.block {:label J} whose handler region is the join point's body, a jump an scf.break to it (a
+    recursive one an scf.loop {:label J} in the handler, its jumps scf.continue);
+  - a primop its core operation where one holds its meaning (num.*, obj.array-*, place.cell*, flat.load/store/offset over
+    the flat memory beside the managed heap (Addr#, CR11-15), bound.pin, conc.spawn and conc.chan (fork#, the MVar's
+    take, put and make, CR11-13), obj.tag (dataToTag#), obj.eq), :primop its name; catch# a dc.prompt {:tag \"haskell\"}
+    whose handler region takes the exception, raise#, raiseIO# and GHC's raises a dc.abort {:tag \"haskell\"}; every other
+    primop a call of hsi's table (CR11-6 (a): core.fn-ref {:prim [\"haskell\" NAME]}); ffi and primcall a
+    bound.foreign-call.
+
+  The judge, per module: STG's printer (print-stg, the helper's text, tools/hsdump/Stg.hs) gives the input's bytes from its
+  forms; lowered, printed, read back, printed again the same, every operation defined by a table of the core, the control
+  checker, no flat store of a managed value (CR11-15), lifted back to the input's forms and printed to its bytes, and the unit
+  its lift's lowering (an operand's order, an attribute or a name moved is caught).
+
+  -main sample ROOT             test/core/kernel/haskell_sample.stg.ae lowered to haskell_sample.core byte for byte and
+                                judged, the other samples (haskell_sample_*.stg.ae) judged, then the controls; exit 1 on a
+                                failure
+  -main judge ROOT OUT LIST     each module of LIST (ID TAB FILE a line) judged: a row a module in OUT (ID RESULT CLASS MS
+                                DETAIL), the census in OUT.census, the totals and the refusals by class on stdout
+  -main lower FILE [ID]         a module's unit
+  -main lift FILE               a unit's STG text
+  -main print FILE              a module's forms printed by print-stg (the printer's own check)"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls & msg] (throw (ex-info (apply str msg) {:core/haskell cls})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; STG's printer: the forms as the helper writes them (tools/hsdump/Stg.hs: strB, bytesB, litB, headerB), one top-level
+;; form a line
+
+(defn- u4 [^StringBuilder sb ^long n]
+  (let [h (Long/toHexString n)]
+    (.append sb "\\u")
+    (dotimes [_ (- 4 (count h))] (.append sb "0"))
+    (.append sb h)))
+
+(defn- pr-name
+  "A string as the helper's strB writes it: \\\" \\\\ \\n \\t \\r, \\uXXXX for a control character, a surrogate and
+  U+0080-U+009F, any other code point as itself."
+  [^StringBuilder sb ^String s]
+  (.append sb "\"")
+  (let [n (.length s)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.codePointAt s i)]
+          (cond
+            (= c 34) (.append sb "\\\"")
+            (= c 92) (.append sb "\\\\")
+            (= c 10) (.append sb "\\n")
+            (= c 9) (.append sb "\\t")
+            (= c 13) (.append sb "\\r")
+            (or (< c 32) (= c 127) (<= 0xD800 c 0xDFFF) (<= 0x80 c 0x9F)) (u4 sb c)
+            :else (.appendCodePoint sb c))
+          (recur (+ i (Character/charCount c)))))))
+  (.append sb "\""))
+
+(defn- pr-bytes
+  "A byte string (one character a byte, STG-SPEC §5) as bytesB writes it: \\\" \\\\ \\n, \\u00XX below 0x20 and from 0x7F."
+  [^StringBuilder sb ^String s]
+  (.append sb "\"")
+  (dotimes [i (.length s)]
+    (let [c (int (.charAt s i))]
+      (cond
+        (> c 255) (refuse :shape "a byte string with the character " c)
+        (= c 34) (.append sb "\\\"")
+        (= c 92) (.append sb "\\\\")
+        (= c 10) (.append sb "\\n")
+        (or (< c 32) (>= c 127)) (u4 sb c)
+        :else (.append sb (char c)))))
+  (.append sb "\""))
+
+(def ^:private key-rank
+  "The maps' keys in the helper's order: the header's (headerB), a foreign target's, a constructor's number, tagToEnum#'s type."
+  (zipmap [:unit :module :file :ghc :helper :helper-hash :flags :fun :number :tycon] (range)))
+
+(declare pf)
+
+(defn- pf-items [^StringBuilder sb ^String open ^String close xs]
+  (.append sb open)
+  (loop [xs (seq xs) first? true]
+    (when xs
+      (when-not first? (.append sb " "))
+      (pf sb (first xs))
+      (recur (next xs) false)))
+  (.append sb close))
+
+(defn- pf [^StringBuilder sb x]
+  (cond
+    (seq? x) (let [h (first x)]
+               (cond
+                 (and (#{'float 'double} h) (= 2 (count x)) (integer? (second x)))
+                 (do (.append sb (str "(" h " 0x")) (.append sb (.toString (biginteger (second x)) 16)) (.append sb ")"))
+                 (and (= 'str h) (= 2 (count x)) (string? (second x)))
+                 (do (.append sb "(str ") (pr-bytes sb (second x)) (.append sb ")"))
+                 (and (= 'string h) (= 3 (count x)) (string? (nth x 2)))
+                 (do (.append sb "(string ") (pf sb (second x)) (.append sb " ") (pr-bytes sb (nth x 2)) (.append sb ")"))
+                 :else (pf-items sb "(" ")" x)))
+    (vector? x) (pf-items sb "[" "]" x)
+    (map? x) (do (doseq [kk (keys x)] (when-not (contains? key-rank kk) (refuse :shape "the STG printer: a map's key " kk)))
+                 (pf-items sb "{" "}" (mapcat (fn [kk] [kk (get x kk)]) (sort-by key-rank (keys x)))))
+    (string? x) (pr-name sb x)
+    (or (keyword? x) (symbol? x) (integer? x) (boolean? x)) (.append sb (str x))
+    :else (refuse :shape "the STG printer: no form is " (k/pr-data x))))
+
+(defn print-stg
+  "A module's STG forms as the helper's text: each top-level form on a line of its own."
+  ^String [forms]
+  (let [sb (StringBuilder.)]
+    (doseq [f forms] (pf sb f) (.append sb "\n"))
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the primops: each its core operation and the attributes that say which (§27.2); every other primop a call of hsi's table
+
+(def ^:private ty
+  {"Int" 'i64 "Word" 'u64 "Int8" 'i8 "Int16" 'i16 "Int32" 'i32 "Int64" 'i64 "Word8" 'u8 "Word16" 'u16 "Word32" 'u32
+   "Word64" 'u64 "Char" 'u32 "Addr" 'ptr "Float" 'f32 "Double" 'f64})
+
+(def ^:private mem-ty
+  "An accessor's element (an Addr# or a byte array's): Char# is a byte there, WideChar# a code point."
+  (assoc ty "Char" 'u8 "WideChar" 'u32 "StablePtr" 'ptr))
+
+(def ^:private mem-size {'i8 1 'u8 1 'i16 2 'u16 2 'i32 4 'u32 4 'i64 8 'u64 8 'ptr 8 'f32 4 'f64 8})
+
+(def ^:private iop {"plus" :add "minus" :sub "sub" :sub "times" :mul "quot" :div "rem" :rem "negate" :neg
+                    "and" :and "or" :or "xor" :xor "not" :not "+" :add "-" :sub "*" :mul})
+(def ^:private cop {"gt" :gt "ge" :ge "eq" :eq "ne" :ne "lt" :lt "le" :le ">" :gt ">=" :ge "==" :eq "/=" :ne "<" :lt "<=" :le})
+(def ^:private fop {"plus" :add "minus" :sub "times" :mul "divide" :div "negate" :neg "fabs" :abs "+" :add "-" :sub "*" :mul "/" :div})
+
+(def ^:private convs
+  {"int2Word#" ['i64 'u64] "word2Int#" ['u64 'i64] "int2Double#" ['i64 'f64] "double2Int#" ['f64 'i64]
+   "int2Float#" ['i64 'f32] "float2Int#" ['f32 'i64] "double2Float#" ['f64 'f32] "float2Double#" ['f32 'f64]
+   "word2Double#" ['u64 'f64] "word2Float#" ['u64 'f32] "chr#" ['i64 'u32] "ord#" ['u32 'i64]
+   "int2Addr#" ['i64 'ptr] "addr2Int#" ['ptr 'i64]})
+
+(def raises
+  "The primops that raise (dc.abort {:tag \"haskell\"}): raise# from pure code, raiseIO# in IO, the arithmetic raises."
+  #{"raise#" "raiseIO#" "raiseOverflow#" "raiseUnderflow#" "raiseDivZero#"})
+
+(defn classify
+  "A primop's name as the core holds it: {:op SYM :attrs MAP}, {:op :raise}, {:op :catch}, or {:op :call} (a call of hsi's
+  table)."
+  [^String nm]
+  (let [m (fn [re] (re-matches re nm))
+        sized (fn [t s] (ty (str t s)))]
+    (cond
+      (raises nm) {:op :raise}
+      (= nm "catch#") {:op :catch}
+      ;; integers (wrapping; a zero divisor left to the machine, GHC's undefined case)
+      (m #"([+*-])#") {:op 'num.int :attrs {:ty 'i64 :op (iop (second (m #"([+*-])#"))) :overflow "wrap"}}
+      (m #"(plus|minus|sub|times|quot|rem|negate)(Int|Word)(8|16|32|64)?#")
+      (let [[_ o t s] (m #"(plus|minus|sub|times|quot|rem|negate)(Int|Word)(8|16|32|64)?#")]
+        {:op 'num.int :attrs {:ty (sized t s) :op (iop o) :overflow "wrap"}})
+      (m #"(and|or|xor|not)(I|64|Word8|Word16|Word32|Word64)?#")
+      (let [[_ o t] (m #"(and|or|xor|not)(I|64|Word8|Word16|Word32|Word64)?#")]
+        {:op 'num.int :attrs {:ty (case t nil 'u64 "I" 'i64 "64" 'u64 (ty t)) :op (iop o) :overflow "wrap"}})
+      (m #"unchecked(I)?Shift(L|RA|RL)(64)?#")
+      (let [[_ i d] (m #"unchecked(I)?Shift(L|RA|RL)(64)?#")]
+        {:op 'num.int :attrs {:ty (if i 'i64 'u64) :op ({"L" :shl "RA" :shr "RL" :ushr} d) :overflow "wrap"}})
+      (m #"uncheckedShift(L|RA|RL)(Int|Word)(8|16|32)#")
+      (let [[_ d t s] (m #"uncheckedShift(L|RA|RL)(Int|Word)(8|16|32)#")]
+        {:op 'num.int :attrs {:ty (sized t s) :op ({"L" :shl "RA" :shr "RL" :ushr} d) :overflow "wrap"}})
+      ;; comparisons: an Int# 1 or 0
+      (m #"([<>]=?|==|/=)(##?)")
+      (let [[_ o h] (m #"([<>]=?|==|/=)(##?)")] {:op 'num.cmp :attrs {:ty (if (= h "#") 'i64 'f64) :op (cop o)}})
+      (m #"(gt|ge|eq|ne|lt|le)(Char|Int|Word|Addr|Float|Double)(8|16|32|64)?#")
+      (let [[_ o t s] (m #"(gt|ge|eq|ne|lt|le)(Char|Int|Word|Addr|Float|Double)(8|16|32|64)?#")]
+        {:op 'num.cmp :attrs {:ty (sized t s) :op (cop o)}})
+      ;; floating point, IEEE 754
+      (m #"([+*/-])##") {:op 'num.float :attrs {:ty 'f64 :op (fop (second (m #"([+*/-])##")))}}
+      (m #"(plus|minus|times|divide|negate|fabs)(Float|Double)#")
+      (let [[_ o t] (m #"(plus|minus|times|divide|negate|fabs)(Float|Double)#")] {:op 'num.float :attrs {:ty (ty t) :op (fop o)}})
+      (m #"(sqrt|min|max)(Float|Double)#")
+      (let [[_ o t] (m #"(sqrt|min|max)(Float|Double)#")] {:op 'num.math :attrs {:ty (ty t) :op (keyword o)}})
+      ;; conversions
+      (convs nm) {:op 'num.conv :attrs {:from (first (convs nm)) :ty (second (convs nm))}}
+      (m #"(int|word)(8|16|32|64)?To(Int|Word)(8|16|32|64)?#")
+      (let [[_ a s b t] (m #"(int|word)(8|16|32|64)?To(Int|Word)(8|16|32|64)?#")]
+        {:op 'num.conv :attrs {:from (sized (str/capitalize a) s) :ty (sized b t)}})
+      (m #"narrow(8|16|32)(Int|Word)#")
+      (let [[_ s t] (m #"narrow(8|16|32)(Int|Word)#")] {:op 'num.conv :attrs {:from (ty t) :ty (sized t s) :narrow true}})
+      (m #"cast(Word32|Float|Double|Word64)To(Word32|Float|Double|Word64)#")
+      (let [[_ a b] (m #"cast(Word32|Float|Double|Word64)To(Word32|Float|Double|Word64)#")] {:op 'num.conv :attrs {:from (ty a) :ty (ty b) :bits true}})
+      (m #"(popCnt|clz|ctz)(8|16|32|64)?#")
+      (let [[_ o s] (m #"(popCnt|clz|ctz)(8|16|32|64)?#")] {:op 'num.bits :attrs {:ty (sized "Word" s) :op ({"popCnt" :popcnt "clz" :clz "ctz" :ctz} o)}})
+      ;; boxed arrays (Array#, SmallArray#): the managed world
+      (m #"new(Small)?Array#") {:op 'obj.array-new :attrs {:fill true}}
+      (m #"(read|index)(Small)?Array#") {:op 'obj.array-get :attrs {:unsafe true}}
+      (m #"write(Small)?Array#") {:op 'obj.array-set :attrs {:unsafe true}}
+      (m #"(sizeof|getSizeof)(Small)?(Mutable)?Array#") {:op 'obj.array-len}
+      (m #"copy(Small)?(Mutable)?Array#") {:op 'obj.array-copy :attrs {:unsafe true}}
+      ;; MutVar#: a cell
+      (= nm "newMutVar#") {:op 'place.cell}
+      (= nm "readMutVar#") {:op 'place.cell-get}
+      (= nm "writeMutVar#") {:op 'place.cell-set}
+      ;; Addr#: the flat world beside the managed one (CR11-15), crt's memory
+      (= nm "plusAddr#") {:op 'flat.offset :attrs {:scale 1}}
+      (= nm "minusAddr#") {:op 'flat.ptr-diff :attrs {:size 1}}
+      (m #"(index|read)(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?OffAddr#")
+      (let [[_ _ t s] (m #"(index|read)(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?OffAddr#") tt (mem-ty (str t s))]
+        {:op 'flat.load :attrs {:ty tt :index true :scale (mem-size tt)}})
+      (m #"(index|read)Word8OffAddrAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#")
+      (let [[_ _ t s] (m #"(index|read)Word8OffAddrAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#")]
+        {:op 'flat.load :attrs {:ty (mem-ty (str t s)) :index true :scale 1}})
+      (m #"write(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?OffAddr#")
+      (let [[_ t s] (m #"write(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?OffAddr#") tt (mem-ty (str t s))]
+        {:op 'flat.store :attrs {:ty tt :index true :scale (mem-size tt)}})
+      (m #"writeWord8OffAddrAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#")
+      (let [[_ t s] (m #"writeWord8OffAddrAs(Char|WideChar|Int|Word|Addr|Float|Double|StablePtr)(8|16|32|64)?#")]
+        {:op 'flat.store :attrs {:ty (mem-ty (str t s)) :index true :scale 1}})
+      (m #"(mutableB|b)yteArrayContents#") {:op 'bound.pin :attrs {:pinned :haskell}}
+      ;; threads and MVars (CR11-13 (a): spawn and chan the operations, MVar's variants calls)
+      (= nm "fork#") {:op 'conc.spawn :attrs {:call :indirect}}
+      (= nm "forkOn#") {:op 'conc.spawn :attrs {:call :indirect :on true}}
+      (= nm "newMVar#") {:op 'conc.chan :attrs {:op :make :mvar true}}
+      (= nm "takeMVar#") {:op 'conc.chan :attrs {:op :recv :mvar true}}
+      (= nm "putMVar#") {:op 'conc.chan :attrs {:op :send :mvar true}}
+      ;; representation
+      (m #"dataToTag(Small|Large)#") {:op 'obj.tag :attrs {:con :ordinal}}
+      (#{"reallyUnsafePtrEquality#" "eqStablePtr#"} nm) {:op 'obj.eq}
+      :else {:op :call})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lowering (§27.1)
+
+(def ^:dynamic *n* nil)
+(def ^:dynamic *seen* nil)
+(def ^:dynamic *fault*
+  "The controls' faulty lowerings: :drop-op (the first num.int left out, its value then undefined), :strict (the first
+  thunk's force made with no thunk: its lazy.thunk an scf.scope run where it stands), :swap-alts (a case's first two case
+  regions swapped), :tag (the first obj.new's constructor another), :arity (the first application's last argument dropped)."
+  nil)
+(def ^:dynamic *faulted* nil)
+
+(defn- fault? [f] (when (and (= *fault* f) (not @*faulted*)) (vreset! *faulted* true) true))
+
+(def ^:private any-t '(type-alias "any"))
+(def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
+
+(defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
+(defn- fresh-n [n] (vec (repeatedly n fresh)))
+
+(defn- mk-op [results nm operands & {:keys [regions attrs]}]
+  (apply list (concat ['op (vec results) nm (vec operands)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs]))))
+
+(defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
+
+(def ^:private types-mod "ghc-internal:GHC.Internal.Types/")
+
+(defn tuple-name
+  "An unboxed tuple's constructor of N values, GHC 9.14's (GHC.Internal.Types)."
+  [n]
+  (str types-mod (case (long n) 0 "(##)" 1 "MkSolo#" (str "(#" (apply str (repeat (dec n) ",")) "#)"))))
+
+(defn- head-of [x] (when (seq? x) (first x)))
+
+(def ^:private lit-heads '#{char int int8 int16 int32 int64 word word8 word16 word32 word64 bignat str nulladdr rubbish float double label})
+
+(defn- lit? [x] (and (seq? x) (contains? lit-heads (first x))))
+
+(defn- lower-lit [l]
+  (let [r (fresh)]
+    [[(case (first l)
+        str (mk-op [r] 'flat.global [] :attrs {:bytes (second l)})
+        label (mk-op [r] 'flat.global [] :attrs {:label (second l) :kind (nth l 2)})
+        rubbish (mk-op [r] 'core.undef [] :attrs {:datum l})
+        (mk-op [r] 'core.const [] :attrs {:datum l}))]
+     r]))
+
+(defn- lower-atom
+  "An atom: [OPS VALUE]: a local binder's value (a rec group's cell read), a global's unit.global-get, a literal's constant."
+  [env a & [knot]]
+  (cond
+    (string? a) (if-let [e (env a)]
+                  (cond (:v e) [[] (:v e)]
+                        (:cell e) (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:cell e)] :attrs (when (and knot (contains? knot a)) {:knot true}))] r])
+                        :else (refuse :shape "a join point " a " used as a value"))
+                  (let [r (fresh)] [[(mk-op [r] 'unit.global-get [] :attrs {:name a})] r]))
+    (lit? a) (lower-lit a)
+    :else (refuse :shape "no atom is " (k/pr-data a))))
+
+(defn- lower-atoms [env as & [knot]]
+  (when-not (vector? as) (refuse :shape "arguments are no vector: " (k/pr-data as)))
+  (let [ls (mapv #(lower-atom env % knot) as)] [(vec (mapcat first ls)) (mapv second ls)]))
+
+(def ^:private force-attrs {:non-thunk :identity :reentry :blackhole :on-raise :rethrow :on-interrupt :freeze})
+
+(declare lower-expr lower-scrut lower-rhs)
+
+(defn- tail-attr [m tail?] (if tail? (assoc m :tail true) m))
+
+(defn- lower-app
+  "(app f [a ...]) not a jump: [OPS RESULTS], K results."
+  [env f as k tail?]
+  (let [[of vf] (lower-atom env f)]
+    (if (empty? as)
+      (let [rs (fresh-n k)] [(conj of (mk-op rs 'lazy.force [vf] :attrs (tail-attr force-attrs tail?))) rs])
+      (let [as (if (fault? :arity) (pop as) as)
+            [oa va] (lower-atoms env as) rs (fresh-n k)]
+        [(-> of (into oa) (conj (mk-op rs 'core.call-indirect (into [vf] va) :attrs (tail-attr {:apply :eval-apply} tail?)))) rs]))))
+
+(defn- map-opt [x ks what]
+  (when (some? x)
+    (when-not (and (map? x) (every? (set ks) (keys x))) (refuse :shape what "'s map: " (k/pr-data x)))
+    x))
+
+(defn- lower-primop
+  "(primop NAME [a ...] {:tycon T}?) neither a raise nor catch#: [OPS RESULTS], K results."
+  [env x k]
+  (let [[_ nm as opts & more] x
+        _ (when (or (seq more) (not (string? nm))) (refuse :shape "a primop's shape: " (k/pr-data x)))
+        opts (map-opt opts [:tycon] "a primop")
+        c (classify nm)
+        _ (when *seen* (swap! *seen* conj nm))
+        [oa va] (lower-atoms env as)
+        rs (fresh-n k)]
+    (if (= :call (:op c))
+      (let [f (fresh)]
+        [(-> oa (conj (mk-op [f] 'core.fn-ref [] :attrs {:prim ["haskell" nm]}))
+             (conj (mk-op rs 'core.call-indirect (into [f] va) :attrs (merge {:via :prim} opts))))
+         rs])
+      (let [drop? (and (= 'num.int (:op c)) (fault? :drop-op))]
+        [(if drop? oa (conj oa (mk-op rs (:op c) va :attrs (merge (:attrs c) {:primop nm} opts)))) rs]))))
+
+(defn- lower-catch
+  "catch# io handler s: a dc.prompt {:tag \"haskell\"}, its body region io applied to s, its handler region (the exception
+  its block argument) handler applied to it and s; K results."
+  [env x k]
+  (let [[_ _ as & more] x]
+    (when (or (seq more) (not= 3 (count as))) (refuse :shape "catch#'s shape: " (k/pr-data x)))
+    (let [[io h s] as
+          body (let [[o1 v1] (lower-atom env io) [o2 v2] (lower-atom env s) rs (fresh-n k)]
+                 (mk-region [] (-> o1 (into o2) (conj (mk-op rs 'core.call-indirect [v1 v2] :attrs {:apply :eval-apply})) (conj (mk-op [] 'scf.yield rs)))))
+          e (fresh)
+          hand (let [[o1 v1] (lower-atom env h) [o2 v2] (lower-atom env s) rs (fresh-n k)]
+                 (mk-region [e] (-> o1 (into o2) (conj (mk-op rs 'core.call-indirect [v1 e v2] :attrs {:apply :eval-apply})) (conj (mk-op [] 'scf.yield rs)))))
+          rs (fresh-n k)]
+      [[(mk-op rs 'dc.prompt [] :regions [body hand] :attrs {:tag "haskell" :primop "catch#" :mask true})] rs])))
+
+(defn- lower-raise [env x]
+  (let [[_ nm as & more] x]
+    (when (seq more) (refuse :shape "a raise's shape: " (k/pr-data x)))
+    (let [[oa va] (lower-atoms env as)] (conj oa (mk-op [] 'dc.abort va :attrs {:tag "haskell" :primop nm})))))
+
+(defn- lower-ffi
+  "(ffi TARGET CONV SAFETY [a ...] REPS) and (primcall LABEL UNIT [a ...] REPS): a bound.foreign-call, K results."
+  [env x k]
+  (let [rs (fresh-n k)]
+    (case (first x)
+      ffi (let [[_ tgt conv safety as reps & more] x
+                _ (when (seq more) (refuse :shape "an ffi's shape"))
+                at (case (head-of tgt)
+                     static (let [[_ sym m & more] tgt]
+                              (when (or (seq more) (not (string? sym))) (refuse :shape "a static target: " (k/pr-data tgt)))
+                              (cond-> {:ffi :static :symbol sym} (some? m) (assoc :target-opts (map-opt m [:unit :fun] "a static target"))))
+                     dynamic (do (when-not (= 1 (count tgt)) (refuse :shape "a dynamic target")) {:ffi :dynamic})
+                     (refuse :shape "no foreign target is " (k/pr-data tgt)))
+                [oa va] (lower-atoms env as)]
+            [(conj oa (mk-op rs 'bound.foreign-call va :attrs (assoc at :conv conv :safety safety :reps reps))) rs])
+      primcall (let [[_ lbl unit as reps & more] x
+                     _ (when (or (seq more) (not (string? lbl)) (not (string? unit))) (refuse :shape "a primcall's shape"))
+                     [oa va] (lower-atoms env as)]
+                 [(conj oa (mk-op rs 'bound.foreign-call va :attrs {:primcall lbl :unit unit :reps reps})) rs]))))
+
+(defn- con-parts
+  "A con's fields after its atoms: [REPS NUMBER]."
+  [x]
+  (let [[_ dc as & more] x
+        reps (first (filter vector? more)) num (first (filter map? more))]
+    (when-not (and (string? dc) (vector? as) (= (count more) (+ (if reps 1 0) (if num 1 0)))
+                   (or (nil? reps) (nil? num) (vector? (first more))))
+      (refuse :shape "a con's shape: " (k/pr-data x)))
+    (map-opt num [:number] "a con")
+    [reps (:number num)]))
+
+(defn- one [[os r]] [os [r]])
+
+(defn- unboxed? [x] (let [[_ dc as] x] (= dc (tuple-name (count as)))))
+
+(def boxes
+  "GHC's boxes (CR11-8 (a), CR11-H7): the constructors of Int, Word, Double, Float and Char, each a primitive value in a box;
+  made by obj.box {:box K}, opened by obj.box {:unbox K} (a case of one alternative)."
+  {"ghc-internal:GHC.Internal.Types/I#" :int "ghc-internal:GHC.Internal.Types/W#" :word "ghc-internal:GHC.Internal.Types/D#" :double
+   "ghc-internal:GHC.Internal.Types/F#" :float "ghc-internal:GHC.Internal.Types/C#" :char})
+
+(defn- con-op
+  "A boxed constructor's operation: obj.box {:box K :tag DC} for one of GHC's boxes with one field, else obj.new {:tag DC}."
+  [dc va]
+  (if (and (boxes dc) (= 1 (count va))) ['obj.box {:box (boxes dc) :tag dc}] ['obj.new {:tag dc}]))
+
+(defn- lower-con
+  "(con DC [a ...] ...) boxed: an obj.new (obj.box for a box), one result."
+  [env x]
+  (let [[_ dc as] x [reps num] (con-parts x)
+        [oa va] (lower-atoms env as) r (fresh)
+        dc (if (fault? :tag) (str dc "'") dc)]
+    [(conj oa (let [[nm a] (con-op dc va)] (mk-op [r] nm va :attrs (cond-> a reps (assoc :reps reps) num (assoc :number num))))) r]))
+
+(defn- end-op [mode vs & [attrs]]
+  (mk-op [] (if (= mode :tail) 'core.return 'scf.yield) vs :attrs attrs))
+
+(defn- n-of [mode] (if (= mode :tail) 1 (second mode)))
+
+(defn- check-binder [b]
+  (when-not (and (vector? b) (= 2 (count b)) (string? (first b))) (refuse :shape "a binder: " (k/pr-data b)))
+  b)
+
+(defn- bind-vals [env bs vs] (into env (map (fn [b v] [(first (check-binder b)) {:v v}]) bs vs)))
+
+(declare lower-expr lower-scrut)
+
+(defn- case-parts
+  "A case's parts: [on alt-type-attrs n scrutinee-ops scrutinee-values env-with-the-binder alts]."
+  [env x]
+  (let [[_ e b alt-type alts & more] x
+        _ (when (or (seq more) (not (vector? alts)) (empty? alts)) (refuse :shape "a case's shape"))
+        _ (check-binder b)
+        [on at n] (case (head-of alt-type)
+                    alg [:con {:tycon (second alt-type)} 1]
+                    prim [:prim {:rep (second alt-type)} 1]
+                    multi [:multi {:n (second alt-type)} (second alt-type)]
+                    poly [:poly {} 1]
+                    (refuse :shape "no alternatives' type is " (k/pr-data alt-type)))
+        [os vs] (lower-scrut env e n)
+        env' (if (seq vs) (assoc env (first b) {:v (first vs)}) env)
+        alts (mapv (fn [a] (when-not (and (seq? a) (= 'alt (first a)) (= 4 (count a)) (vector? (nth a 2))) (refuse :shape "an alternative: " (k/pr-data a))) a) alts)]
+    [on at n os vs env' alts]))
+
+(defn- lower-flat-case
+  "A case of one alternative at a region's end (CR11-H6): the scrutinee's operations, an scf.switch {:flat true} with no region,
+  its results the alternative's binders, then the alternative's body in the same block (MODE as lower-expr's)."
+  [env x mode]
+  (let [[_ _ b] x
+        [on at _ os vs env' [[_ kk bs body]]] (case-parts env x)
+        rs (fresh-n (count bs))
+        sw (if (and (= on :con) (boxes kk) (= 1 (count bs) (count vs)))
+             (mk-op rs 'obj.box vs :attrs (merge {:unbox (boxes kk) :tag kk :binder b :binders [bs]} at))
+             (mk-op rs 'scf.switch vs
+                    :attrs (cond-> (merge {:on on :binder b :flat true :cases (if (= :default kk) [] [[kk]])} at)
+                             (seq bs) (assoc :binders [bs])
+                             (= :default kk) (assoc :default true))))]
+    (into (conj os sw) (lower-expr (bind-vals env' bs rs) body mode))))
+
+(defn- lower-case
+  "(case E B ALTTYPE [ALT ...]): [OPS RESULTS]: the scrutinee's operations, then the scf.switch (MODE :tail: no results, its
+  regions ending the closure; [:value N]: N results)."
+  [env x mode]
+  (let [[_ _ b] x
+        [on at _ os vs env' alts] (case-parts env x)
+        dflt (filter #(= :default (second %)) alts)
+        _ (when (or (> (count dflt) 1) (and (seq dflt) (not= :default (second (first alts))))) (refuse :shape "a DEFAULT not the first alternative"))
+        cases (vec (remove #(= :default (second %)) alts))
+        cases (if (and (> (count cases) 1) (fault? :swap-alts)) (assoc cases 0 (cases 1) 1 (cases 0)) cases)
+        rmode (if (= mode :tail) :tail [:value (n-of mode)])
+        region (fn [[_ _ bs body]] (let [as (fresh-n (count bs))] (mk-region as (lower-expr (bind-vals env' bs as) body rmode))))
+        rs (if (= mode :tail) [] (fresh-n (n-of mode)))
+        sw (mk-op rs 'scf.switch vs
+                  :regions (concat (map region cases) (map region dflt))
+                  :attrs (cond-> (merge {:on on :binder b :cases (mapv (fn [a] [(second a)]) cases)} at)
+                           (some #(seq (nth % 2)) cases) (assoc :binders (mapv #(nth % 2) cases))
+                           (seq dflt) (assoc :default true)
+                           (= mode :tail) (assoc :tail true)))]
+    [(conj os sw) rs]))
+
+(defn- lower-letne
+  "(letne BIND E): an scf.block {:label J} (MODE as lower-case's), its body E, its handler the join point's body; a recursive
+  join point's handler an scf.loop {:label J} over its arguments."
+  [env x mode]
+  (let [[_ bind e & more] x
+        _ (when (seq more) (refuse :shape "a letne's shape"))
+        [rec? bnd] (case (head-of bind)
+                     bind [false bind]
+                     rec (do (when-not (= 2 (count bind)) (refuse :join-group "a group of " (dec (count bind)) " recursive join points"))
+                             [true (second bind)])
+                     (refuse :shape "a letne's binding: " (k/pr-data bind)))
+        [_ [j reps :as jb] rhs & more2] bnd
+        _ (check-binder jb)
+        _ (when (seq more2) (refuse :shape "a join point's binding"))
+        [h upd free params body & more3] rhs
+        _ (when-not (and (= 'closure h) (= :j upd) (empty? more3) (vector? free) (vector? params)) (refuse :shape "a join point that is no (closure :j ...): " (k/pr-data (take 3 rhs))))
+        rmode (if (= mode :tail) :tail [:value (n-of mode)])
+        rs (if (= mode :tail) [] (fresh-n (n-of mode)))
+        body-r (mk-region [] (lower-expr (assoc env j {:join j}) e rmode))
+        hargs (fresh-n (count params))
+        hand (if rec?
+               (let [largs (fresh-n (count params))
+                     lrs (if (= mode :tail) [] (fresh-n (n-of mode)))
+                     lp (mk-op lrs 'scf.loop hargs :regions [(mk-region largs (lower-expr (assoc (bind-vals env params largs) j {:join j :loop true}) body rmode))]
+                               :attrs (cond-> {:label j} (= mode :tail) (assoc :tail true)))]
+                 (mk-region hargs (if (= mode :tail) [lp] [lp (mk-op [] 'scf.yield lrs)])))
+               (mk-region hargs (lower-expr (bind-vals env params hargs) body rmode)))]
+    [[(mk-op rs 'scf.block [] :regions [body-r hand]
+             :attrs (cond-> {:label j :reps reps :free free :vars params} rec? (assoc :rec true) (= mode :tail) (assoc :tail true)))]
+     rs]))
+
+(defn- lower-tick [env x mode]
+  (let [[_ t e & more] x
+        _ (when (seq more) (refuse :shape "a tick's shape"))
+        rmode (if (= mode :tail) :tail [:value (n-of mode)])
+        rs (if (= mode :tail) [] (fresh-n (n-of mode)))]
+    [[(mk-op rs 'scf.scope [] :regions [(mk-region [] (lower-expr env e rmode))] :attrs (cond-> {:tick t} (= mode :tail) (assoc :tail true)))] rs]))
+
+(defn- wrap
+  "x in a scrutinee's place as a region of its own: an scf.scope yielding N values."
+  [env x n]
+  (let [rs (fresh-n n)] [[(mk-op rs 'scf.scope [] :regions [(mk-region [] (lower-expr env x [:value n]))])] rs]))
+
+(defn lower-scrut
+  "An expression in a case's scrutinee: [OPS RESULTS], N results, the last operation the one making them."
+  [env x n]
+  (case (head-of x)
+    app (let [[_ f as & more] x]
+          (when (or (seq more) (not (string? f))) (refuse :shape "an app's shape"))
+          (when (:join (env f)) (refuse :shape "a jump to " f " in a scrutinee"))
+          (lower-app env f as n false))
+    con (if (unboxed? x) (wrap env x n) (do (when-not (= 1 n) (refuse :shape "a con of " n " values")) (one (lower-con env x))))
+    primop (case (:op (classify (second x)))
+             :raise (wrap env x n)
+             :catch (lower-catch env x n)
+             (lower-primop env x n))
+    (ffi primcall) (lower-ffi env x n)
+    case (lower-case env x [:value n])
+    letne (lower-letne env x [:value n])
+    tick (lower-tick env x [:value n])
+    let (wrap env x n)
+    (if (lit? x)
+      (do (when-not (= 1 n) (refuse :shape "a literal of " n " values")) (one (lower-lit x)))
+      (refuse :shape "no STG expression is " (k/pr-data (if (seq? x) (first x) x))))))
+
+(defn- lower-let-bind
+  "A let's binding (bind or rec) before BODY: [OPS ENV]."
+  [env bind]
+  (case (head-of bind)
+    bind (let [[_ b rhs & more] bind
+               _ (when (seq more) (refuse :shape "a binding's shape"))
+               [o v] (lower-rhs env (check-binder b) rhs {:bind b})]
+           [o (assoc env (first b) {:v v})])
+    rec (let [bs (vec (rest bind)) n (count bs)
+              _ (when (zero? n) (refuse :shape "an empty rec"))
+              _ (doseq [bb bs] (when-not (and (= 'bind (head-of bb)) (= 3 (count bb))) (refuse :shape "a rec's binding")))
+              cs (fresh-n n)
+              env2 (into env (map (fn [[_ b] c] [(first (check-binder b)) {:cell c}]) bs cs))
+              knot (set (map #(first (second %)) bs))
+              cops (vec (map-indexed (fn [i [[_ [nm reps]] c]] (mk-op [c] 'place.cell [] :attrs (cond-> {:unassigned true :rec true :name nm :reps reps} (zero? i) (assoc :letrec n))))
+                                     (map vector bs cs)))
+              iops (vec (mapcat (fn [i [_ b rhs] c] (let [[o v] (lower-rhs env2 b rhs nil knot)] (conj o (mk-op [] 'place.cell-set [c v] :attrs {:init i}))))
+                                (range) bs cs))]
+          [(into cops iops) env2])
+    (refuse :shape "a let's binding: " (k/pr-data bind))))
+
+(defn lower-expr
+  "An expression at the end of a region: its operations, ending in the region's terminator (MODE :tail core.return, a tail
+  call's; [:value N] scf.yield of N values), a jump, an abort, or (:tail) a structured operation whose regions end so."
+  [env x mode]
+  (let [k (n-of mode) tail? (= mode :tail)
+        fin (fn [[os rs]] (conj os (end-op mode rs)))]
+    (case (head-of x)
+      app (let [[_ f as & more] x e (env f)]
+            (when (or (seq more) (not (string? f)) (not (vector? as))) (refuse :shape "an app's shape"))
+            (if (:join e)
+              (let [[oa va] (lower-atoms env as)] (conj oa (mk-op [] (if (:loop e) 'scf.continue 'scf.break) va :attrs {:label f})))
+              (fin (lower-app env f as k tail?))))
+      con (if (unboxed? x)
+            (let [[_ _ as] x [reps num] (con-parts x) [oa va] (lower-atoms env as)]
+              (conj oa (end-op mode va (cond-> {:unboxed true} reps (assoc :reps reps) num (assoc :number num)))))
+            (fin (one (lower-con env x))))
+      primop (case (:op (classify (second x)))
+               :raise (lower-raise env x)
+               :catch (fin (lower-catch env x k))
+               (fin (lower-primop env x k)))
+      (ffi primcall) (fin (lower-ffi env x k))
+      case (if (= 1 (count (nth x 4)))
+             (lower-flat-case env x mode)
+             (let [[os rs] (lower-case env x mode)] (if tail? os (conj os (end-op mode rs)))))
+      letne (let [[os rs] (lower-letne env x mode)] (if tail? os (conj os (end-op mode rs))))
+      tick (let [[os rs] (lower-tick env x mode)] (if tail? os (conj os (end-op mode rs))))
+      let (let [[_ bind body & more] x
+                _ (when (seq more) (refuse :shape "a let's shape"))
+                [os env2] (lower-let-bind env bind)]
+            (into os (lower-expr env2 body mode)))
+      (if (lit? x)
+        (fin (one (lower-lit x)))
+        (refuse :shape "no STG expression is " (k/pr-data (if (seq? x) (first x) x)))))))
+
+(defn lower-rhs
+  "A right-hand side (closure or rcon): [OPS VALUE], the last operation making it, ATTRS (a let's :bind) on it."
+  [env b rhs attrs & [knot]]
+  (case (head-of rhs)
+    closure (let [[_ upd free params body & more] rhs
+                  _ (when-not (and (empty? more) (vector? free) (vector? params) (#{:u :r :s} upd))
+                      (refuse :shape "a closure's shape: " (k/pr-data (take 4 rhs))))
+                  r (fresh)]
+              (if (empty? params)
+                (if (and (= upd :u) (fault? :strict))
+                  [[(mk-op [r] 'scf.scope [] :regions [(mk-region [] (lower-expr env body [:value 1]))] :attrs (merge {:free free} attrs))] r]
+                  [[(mk-op [r] 'lazy.thunk [] :regions [(mk-region [] (lower-expr env body :tail))]
+                           :attrs (merge (cond-> {:update (= upd :u) :free free} (= upd :s) (assoc :single true)) attrs))]
+                   r])
+                (let [as (fresh-n (count params))]
+                  [[(mk-op [r] 'obj.closure [] :regions [(mk-region as (lower-expr (bind-vals env params as) body :tail))]
+                           :attrs (merge (cond-> {:apply :eval-apply :clauses [[(count params) false]] :params params :free free} (= upd :s) (assoc :single true)) attrs))]
+                   r])))
+    rcon (let [[_ dc as & more] rhs
+               num (first (filter map? more)) ticks (first (filter vector? more))
+               _ (when-not (and (string? dc) (= (count more) (+ (if num 1 0) (if ticks 1 0))) (or (nil? num) (map? (first more))))
+                   (refuse :shape "an rcon's shape: " (k/pr-data rhs)))
+               _ (map-opt num [:number] "an rcon")
+               [oa va] (lower-atoms env as knot) r (fresh)
+               dc (if (fault? :tag) (str dc "'") dc)]
+           [(conj oa (let [[nm a] (con-op dc va)] (mk-op [r] nm va :attrs (merge (cond-> a num (assoc :number (:number num)) ticks (assoc :ticks ticks)) attrs)))) r])
+    (refuse :shape "no right-hand side is " (k/pr-data (if (seq? rhs) (first rhs) rhs)))))
+
+(defn- lower-top
+  "A top-level form's operations: string, bind, rec."
+  [f]
+  (case (head-of f)
+    string (let [[_ b s & more] f]
+             (when (or (seq more) (not (string? s))) (refuse :shape "a string's shape"))
+             (check-binder b)
+             (let [r (fresh)] [(mk-op [r] 'flat.global [] :attrs {:bytes s}) (mk-op [] 'unit.global-set [r] :attrs {:name (first b) :reps (second b) :string true})]))
+    bind (let [[_ b rhs & more] f
+               _ (when (seq more) (refuse :shape "a binding's shape"))
+               [o v] (lower-rhs {} (check-binder b) rhs nil)]
+           (conj o (mk-op [] 'unit.global-set [v] :attrs {:name (first b) :reps (second b)})))
+    rec (let [bs (vec (rest f))]
+          (when (empty? bs) (refuse :shape "an empty rec"))
+          (vec (mapcat (fn [i bb]
+                         (when-not (and (= 'bind (head-of bb)) (= 3 (count bb))) (refuse :shape "a rec's binding"))
+                         (let [[_ b rhs] bb [o v] (lower-rhs {} (check-binder b) rhs nil)]
+                           (conj o (mk-op [] 'unit.global-set [v] :attrs (cond-> {:name (first b) :reps (second b)} (zero? i) (assoc :rec (count bs)))))))
+                       (range) bs)))
+    (refuse :shape "no top-level form is " (k/pr-data (head-of f)))))
+
+(defn- data-of [d]
+  (let [[_ t cs & more] d]
+    (when-not (and (string? t) (vector? cs) (empty? more)
+                   (every? #(and (seq? %) (= 'dc (first %)) (<= 5 (count %) 6)) cs))
+      (refuse :shape "a stg/data form: " (k/pr-data (take 2 d))))
+    [t (mapv (comp vec rest) cs)]))
+
+(defn lower-module
+  "A module's STG forms lowered into one unit: {:header H :forms [...]}, ids in creation order."
+  [forms id]
+  (let [[hd & more] forms]
+    (when-not (and (= 'stg/module (head-of hd)) (= 2 (count hd)) (map? (second hd))) (refuse :shape "no stg/module header"))
+    (let [[ds tops] (split-with #(= 'stg/data (head-of %)) more)]
+      (when (some #(= 'stg/data (head-of %)) tops) (refuse :shape "a stg/data after a binding"))
+      (binding [*n* (volatile! -1) *faulted* (or *faulted* (volatile! false))]
+        (let [ops (vec (mapcat lower-top tops))
+              u (mk-op [] 'unit.haskell [] :regions [(mk-region [] ops)]
+                       :attrs (cond-> {:header (second hd)} (seq ds) (assoc :data (mapv data-of ds))))
+              [fs nid] (k/assign-ids [any-alias u] 1)]
+          {:header {:next-id nid :source {:crop :haskell :unit id}} :forms (vec fs)})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lifting: a unit back into the module's STG forms
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- regions [o] (or (:regions (k/op-opts o)) []))
+(defn- block-of [r] (second r))
+(defn- block-args [r] (mapv first (nth (block-of r) 2)))
+(defn- rops [r] (vec (k/block-ops (block-of r))))
+
+(def ^:private atom-ops '#{unit.global-get core.const flat.global core.undef place.cell-get})
+
+(defn- atom-op? [o] (and (contains? atom-ops (k/op-name o)) (not (:primop (or (:attrs (k/op-opts o)) {})))))
+
+(defn- lift-err [& msg] (apply refuse :lift "lift: " msg))
+
+(defn- take-pend! [pend v] (let [p (@pend v)] (vswap! pend dissoc v) p))
+
+(defn- take-atom!
+  "Operand v as an atom: the pending atom an earlier operation of the region left (a name or a literal), else a variable."
+  [pend env v o]
+  (if (contains? @pend v)
+    (let [p (take-pend! pend v)]
+      (when-not (:atom p) (lift-err v " is no atom, yet " (k/op-name o) " takes it as one"))
+      (when-not (= [v] (:rs p)) (lift-err v " is one of several results, taken as an atom"))
+      (:form p))
+    (let [e (env v)]
+      (cond (nil? e) (lift-err v " is used by " (k/op-name o) " before it is defined in its region")
+            (:id e) (:id e)
+            :else (lift-err v " (a cell) used as a value by " (k/op-name o))))))
+
+(defn- take-atoms! [pend env vs o] (mapv #(take-atom! pend env % o) vs))
+
+(defn- take-expr!
+  "Operands vs as one expression: the pending operation making exactly them (none: the latest void one), else one variable
+  entered ((app x []))."
+  [pend voids env vs o]
+  (cond
+    (empty? vs) (let [vd @voids] (when (empty? vd) (lift-err (k/op-name o) " takes no value and no void operation precedes it"))
+                  (vswap! voids pop) (peek vd))
+    (contains? @pend (first vs)) (let [p (@pend (first vs))]
+                                   (when-not (= (vec vs) (:rs p)) (lift-err (k/op-name o) "'s operands are not one operation's results"))
+                                   (take-pend! pend (first vs))
+                                   (let [f (:form p)] (if (and (:atom p) (string? f)) (list 'app f []) f)))
+    :else (do (when-not (= 1 (count vs)) (lift-err (k/op-name o) "'s operands are not one operation's results"))
+              (list 'app (take-atom! pend env (first vs) o) []))))
+
+(declare lift-region lift-ops)
+
+(defn- mode-of [o] (if (:tail (attrs o)) :tail [:value (count (nth o 1))]))
+
+(defn- with-params [env r ps] (into env (map (fn [a [nm _]] [a {:id nm}]) (block-args r) ps)))
+
+(defn- box-check
+  "An obj.box making a box: its :box the box of its :tag, one operand; an obj.new no box of one field."
+  [o at]
+  (if (= 'obj.box (k/op-name o))
+    (when-not (and (contains? at :box) (= (:box at) (boxes (:tag at))) (= 1 (count (nth o 3)))) (lift-err "a box of no GHC box " (k/pr-data at)))
+    (when (and (boxes (:tag at)) (= 1 (count (nth o 3)))) (lift-err "a box made by obj.new"))))
+
+(defn- lift-rhs
+  "A right-hand side's operation (lazy.thunk, obj.closure, obj.new) as its form; obj.new's operands taken."
+  [pend env o]
+  (let [at (attrs o) rs (regions o)]
+    (case (k/op-name o)
+      lazy.thunk (do (when-not (and (= 1 (count rs)) (empty? (block-args (rs 0)))) (lift-err "a thunk's region"))
+                     (list 'closure (cond (:update at) :u (:single at) :s :else :r) (:free at) [] (lift-region (rs 0) env :tail)))
+      obj.closure (let [r (rs 0) ps (:params at)]
+                    (when-not (and (= 1 (count rs)) (= :eval-apply (:apply at)) (= [[(count ps) false]] (:clauses at)) (= (count ps) (count (block-args r))))
+                      (lift-err "a closure of no STG function " (k/pr-data (dissoc at :params :free))))
+                    (list 'closure (if (:single at) :s :r) (:free at) ps (lift-region r (with-params env r ps) :tail)))
+      (obj.new obj.box)
+      (do (box-check o at)
+          (apply list (concat ['rcon (:tag at) (take-atoms! pend env (nth o 3) o)]
+                              (when (contains? at :number) [{:number (:number at)}])
+                              (when (contains? at :ticks) [(:ticks at)]))))
+      (lift-err "no right-hand side is " (k/op-name o)))))
+
+(defn- prim-form [nm atoms at] (apply list (concat ['primop nm atoms] (when (contains? at :tycon) [{:tycon (:tycon at)}]))))
+
+(defn- lift-catch [env o]
+  (let [[b h] (regions o) at (attrs o)
+        marker "\u0000exception"
+        fb (lift-region b env [:value (count (nth o 1))])
+        fh (lift-region h (assoc env (first (block-args h)) {:id marker}) [:value (count (nth o 1))])]
+    (when-not (and (= at {:tag "haskell" :primop "catch#" :mask true}) (= 2 (count (regions o))) (= 1 (count (block-args h))))
+      (lift-err "a prompt of no catch#"))
+    (when-not (and (= 'app (head-of fb)) (= 1 (count (nth fb 2))) (= 'app (head-of fh)) (= 2 (count (nth fh 2)))
+                   (= marker (first (nth fh 2))) (= (first (nth fb 2)) (second (nth fh 2))))
+      (lift-err "catch#'s regions are not io applied to s and the handler to the exception and s"))
+    (list 'primop "catch#" [(second fb) (second fh) (first (nth fb 2))])))
+
+(defn- lift-expr
+  "An operation that is an expression (or an atom) as its form, its operands taken."
+  [pend voids env o]
+  (let [nm (k/op-name o) at (attrs o) rgs (regions o) vs (nth o 3)
+        atoms #(take-atoms! pend env % o)]
+    (case nm
+      unit.global-get (:name at)
+      core.const (:datum at)
+      core.undef (:datum at)
+      flat.global (cond (contains? at :bytes) (list 'str (:bytes at))
+                        (contains? at :label) (list 'label (:label at) (:kind at))
+                        :else (lift-err "a flat.global of no STG literal"))
+      place.cell-get (if (:primop at)
+                       (prim-form (:primop at) (atoms vs) at)
+                       (let [e (env (first vs))] (or (:cell e) (lift-err "a cell's read of no rec binder"))))
+      core.fn-ref (do (when-not (= "haskell" (first (:prim at))) (lift-err "a reference to no hsi primop")) {:fnref (second (:prim at))})
+      lazy.force (do (when-not (= (dissoc at :tail) force-attrs) (lift-err "a force of no STG app " (k/pr-data at)))
+                     (list 'app (take-atom! pend env (first vs) o) []))
+      core.call-indirect
+      (cond
+        (= :prim (:via at)) (let [p (take-pend! pend (first vs))]
+                              (when-not (and p (:fnref (:form p))) (lift-err "a primop's call whose callee is no hsi primop"))
+                              (prim-form (:fnref (:form p)) (atoms (rest vs)) at))
+        (= :eval-apply (:apply at)) (let [args (atoms (rest vs)) f (take-atom! pend env (first vs) o)]
+                                      (when-not (string? f) (lift-err "an application of a literal"))
+                                      (list 'app f args))
+        :else (lift-err "an application of no STG mode " (k/pr-data at)))
+      (obj.new obj.box)
+      (do (box-check o at)
+          (apply list (concat ['con (:tag at) (atoms vs)] (when (contains? at :reps) [(:reps at)])
+                                  (when (contains? at :number) [{:number (:number at)}]))))
+      bound.foreign-call
+      (cond
+        (:primcall at) (list 'primcall (:primcall at) (:unit at) (atoms vs) (:reps at))
+        (= :static (:ffi at)) (list 'ffi (apply list (concat ['static (:symbol at)] (when (contains? at :target-opts) [(:target-opts at)])))
+                                    (:conv at) (:safety at) (atoms vs) (:reps at))
+        (= :dynamic (:ffi at)) (list 'ffi '(dynamic) (:conv at) (:safety at) (atoms vs) (:reps at))
+        :else (lift-err "a foreign call of no STG"))
+      dc.prompt (lift-catch env o)
+      scf.switch
+      (let [e (take-expr! pend voids env vs o)
+            b (:binder at) rmode (mode-of o)
+            env' (if (seq vs) (assoc env (first vs) {:id (first b)}) env)
+            cs (:cases at) n (count cs)
+            bs (or (:binders at) (vec (repeat n [])))
+            _ (when-not (and (= (count rgs) (+ n (if (:default at) 1 0))) (= n (count bs))) (lift-err "a switch's regions are not its cases"))
+            alt-type (case (:on at) :con (list 'alg (:tycon at)) :prim (list 'prim (:rep at)) :multi (list 'multi (:n at)) :poly '(poly)
+                       (lift-err "a switch of no STG case"))
+            alts (mapv (fn [[kk] bb r] (list 'alt kk bb (lift-region r (with-params env' r bb) rmode))) cs bs rgs)]
+        (list 'case e b alt-type (if (:default at) (into [(list 'alt :default [] (lift-region (peek rgs) env' rmode))] alts) alts)))
+      scf.block
+      (let [[body h] rgs j (:label at) ps (:vars at) rmode (mode-of o)
+            e (lift-region body (assoc env j {:join j}) rmode)
+            jb (if (:rec at)
+                 (let [hops (rops h) lp (first hops)]
+                   (when-not (and lp (= 'scf.loop (k/op-name lp)) (= (vec (nth lp 3)) (block-args h)) (= j (:label (attrs lp)))
+                                  (= (count hops) (if (= rmode :tail) 1 2)))
+                     (lift-err "a recursive join point's handler is no loop over its arguments"))
+                   (let [lr ((regions lp) 0)] (lift-region lr (assoc (with-params env lr ps) j {:loop j}) rmode)))
+                 (lift-region h (with-params env h ps) rmode))
+            bnd (list 'bind [j (:reps at)] (list 'closure :j (:free at) ps jb))]
+        (when-not (= 2 (count rgs)) (lift-err "a block of no join point"))
+        (list 'letne (if (:rec at) (list 'rec bnd) bnd) e))
+      scf.scope
+      (let [rmode (mode-of o) e (lift-region (rgs 0) env rmode)]
+        (cond (contains? at :tick) (list 'tick (:tick at) e)
+              (empty? (dissoc at :tail)) e
+              :else (lift-err "a scope of no STG expression")))
+      (if (:primop at)
+        (prim-form (:primop at) (atoms vs) at)
+        (lift-err "no STG expression is " nm)))))
+
+(def ^:private structured '#{scf.switch scf.block scf.scope scf.loop})
+
+(defn lift-ops
+  "The operations of a region from i on as one expression: pending until a statement (a let's binding, a rec group) or the
+  region's end takes them. MODE :tail or [:value N]."
+  [ops i env mode]
+  (let [pend (volatile! {}) voids (volatile! []) n (count ops)
+        clean! (fn [what] (when (or (seq @pend) (seq @voids)) (lift-err (or (first (keys @pend)) "a void operation") " is used by nothing before " what)))]
+    (loop [j i]
+      (when (= j n) (lift-err "a region with no end"))
+      (let [o (ops j) nm (k/op-name o) at (attrs o) vs (nth o 3) rs (nth o 1) last? (= (inc j) n)]
+        (cond
+          (contains? at :bind)
+          (let [rhs (lift-rhs pend env o)]
+            (clean! "a let")
+            (list 'let (list 'bind (:bind at) rhs) (lift-ops ops (inc j) (assoc env (first rs) {:id (first (:bind at))}) mode)))
+
+          (and (= 'obj.box nm) (contains? at :unbox))
+          (let [e (take-expr! pend voids env vs o)
+                b (:binder at) bs (first (:binders at))
+                _ (when-not (and (= (:unbox at) (boxes (:tag at))) (= 1 (count (:binders at))) (= 1 (count bs) (count rs) (count vs))
+                                 (= #{:unbox :tag :binder :binders :tycon} (set (keys at))))
+                    (lift-err "an unboxing of no GHC box " (k/pr-data (dissoc at :binders))))
+                _ (clean! "a case")
+                env' (assoc env (first vs) {:id (first b)} (first rs) {:id (ffirst bs)})]
+            (list 'case e b (list 'alg (:tycon at)) [(list 'alt (:tag at) bs (lift-ops ops (inc j) env' mode))]))
+
+          (and (= 'scf.switch nm) (:flat at))
+          (let [e (take-expr! pend voids env vs o)
+                b (:binder at) cs (:cases at) bs (or (first (:binders at)) [])
+                _ (when-not (and (empty? (regions o)) (= (count cs) (if (:default at) 0 1)) (= (count bs) (count rs))
+                                 (or (nil? (:binders at)) (= 1 (count (:binders at)))))
+                    (lift-err "a flat switch that is no case of one alternative"))
+                _ (clean! "a case")
+                env' (into (if (seq vs) (assoc env (first vs) {:id (first b)}) env) (map (fn [r [nm _]] [r {:id nm}]) rs bs))
+                alt-type (case (:on at) :con (list 'alg (:tycon at)) :prim (list 'prim (:rep at)) :multi (list 'multi (:n at)) :poly '(poly)
+                           (lift-err "a switch of no STG case"))]
+            (list 'case e b alt-type [(list 'alt (if (:default at) :default (ffirst cs)) bs (lift-ops ops (inc j) env' mode))]))
+
+          (and (= 'place.cell nm) (contains? at :letrec))
+          (let [nb (:letrec at)
+                cells (subvec ops j (min n (+ j nb)))
+                _ (when-not (and (= nb (count cells)) (every? #(and (= 'place.cell (k/op-name %)) (:rec (attrs %)) (:unassigned (attrs %))) cells))
+                    (lift-err "a rec group's cells"))
+                env2 (into env (map (fn [c] [(first (nth c 1)) {:cell (:name (attrs c))}]) cells))
+                _ (clean! "a rec group")
+                [j2 rhss] (loop [q (+ j nb) out []]
+                            (if (= nb (count out))
+                              [q out]
+                              (let [p (if (< q n) (ops q) (lift-err "a rec group's init missing")) pa (attrs p)]
+                                (if (and (= 'place.cell-set (k/op-name p)) (contains? pa :init))
+                                  (do (when-not (and (= (count out) (:init pa)) (= (first (nth (nth cells (count out)) 1)) (first (nth p 3))))
+                                        (lift-err "a rec group's inits out of order"))
+                                      (let [f (take-pend! pend (second (nth p 3)))]
+                                        (when-not (:rhs f) (lift-err "a rec group's init of no right-hand side"))
+                                        (clean! "a rec group's init")
+                                        (recur (inc q) (conj out (:rhs f)))))
+                                  (let [e (if (#{'lazy.thunk 'obj.closure 'obj.new 'obj.box} (k/op-name p))
+                                            {:rhs (lift-rhs pend env2 p) :rs (nth p 1)}
+                                            {:form (lift-expr pend voids env2 p) :rs (nth p 1) :atom (atom-op? p)})]
+                                    (when (empty? (nth p 1)) (lift-err "a rec group's operation with no result"))
+                                    (vswap! pend assoc (first (nth p 1)) e)
+                                    (recur (inc q) out))))))]
+            (list 'let (apply list 'rec (map (fn [c r] (list 'bind [(:name (attrs c)) (:reps (attrs c))] r)) cells rhss))
+                  (lift-ops ops j2 env2 mode)))
+
+          (#{'core.return 'scf.yield} nm)
+          (do (when-not (= nm (if (= mode :tail) 'core.return 'scf.yield)) (lift-err "a region ended by " nm))
+              (when-not last? (lift-err nm " before its region's end"))
+              (when (and (not= mode :tail) (not= (count vs) (second mode))) (lift-err "a yield of " (count vs) " values, " (second mode) " wanted"))
+              (let [f (if (:unboxed at)
+                        (apply list (concat ['con (tuple-name (count vs)) (take-atoms! pend env vs o)]
+                                            (when (contains? at :reps) [(:reps at)]) (when (contains? at :number) [{:number (:number at)}])))
+                        (do (when (seq (dissoc at :unboxed)) (lift-err "a terminator's attributes")) (take-expr! pend voids env vs o)))]
+                (clean! (str nm))
+                f))
+
+          (#{'scf.break 'scf.continue} nm)
+          (let [j (:label at) e (env j)]
+            (when-not last? (lift-err nm " before its region's end"))
+            (when-not (if (= nm 'scf.continue) (= j (:loop e)) (= j (:join e))) (lift-err nm " to " j ", no join point in scope so"))
+            (let [f (list 'app j (take-atoms! pend env vs o))] (clean! "a jump") f))
+
+          (= 'dc.abort nm)
+          (do (when-not last? (lift-err "an abort before its region's end"))
+              (when-not (and (= "haskell" (:tag at)) (raises (:primop at)) (= #{:tag :primop} (set (keys at)))) (lift-err "an abort of no raise"))
+              (let [f (list 'primop (:primop at) (take-atoms! pend env vs o))] (clean! "a raise") f))
+
+          :else
+          (let [f (lift-expr pend voids env o)]
+            (if (and last? (:tail at) (structured nm) (empty? rs))
+              (do (when-not (= mode :tail) (lift-err "a tail operation in a value region"))
+                  (clean! (str nm))
+                  f)
+              (do (if (empty? rs)
+                    (vswap! voids conj f)
+                    (vswap! pend assoc (first rs) {:form f :rs (vec rs) :atom (atom-op? o)}))
+                  (recur (inc j))))))))))
+
+(defn lift-region [r env mode] (lift-ops (rops r) 0 env mode))
+
+(defn- lift-top
+  "The unit's region as the module's top-level forms."
+  [ops]
+  (let [pend (volatile! {}) out (transient []) n (count ops)]
+    (loop [j 0 group nil]
+      (if (= j n)
+        (do (when (or group (seq @pend)) (lift-err "the module ends inside a definition"))
+            (persistent! out))
+        (let [o (ops j) at (attrs o) nm (k/op-name o)]
+          (if (= 'unit.global-set nm)
+            (let [p (take-pend! pend (first (nth o 3)))
+                  b [(:name at) (:reps at)]
+                  f (cond (:string at) (do (when-not (and (:atom p) (= 'str (head-of (:form p)))) (lift-err "a string of no bytes"))
+                                           (list 'string b (second (:form p))))
+                          (:rhs p) (list 'bind b (:rhs p))
+                          :else (lift-err "a global set to no right-hand side"))
+                  _ (when (seq @pend) (lift-err "a value used by nothing before " (:name at)))]
+              (cond
+                (contains? at :rec) (let [g [(:rec at) [f]]]
+                                      (when group (lift-err "a rec group inside another"))
+                                      (if (= 1 (:rec at)) (do (conj! out (list 'rec f)) (recur (inc j) nil)) (recur (inc j) g)))
+                group (let [[nb fs] group fs (conj fs f)]
+                        (if (= nb (count fs)) (do (conj! out (apply list 'rec fs)) (recur (inc j) nil)) (recur (inc j) [nb fs])))
+                :else (do (conj! out f) (recur (inc j) nil))))
+            (let [e (if (#{'lazy.thunk 'obj.closure 'obj.new 'obj.box} nm)
+                      {:rhs (lift-rhs pend {} o)}
+                      {:form (lift-expr pend (volatile! []) {} o) :rs (nth o 1) :atom (atom-op? o)})]
+              (when (empty? (nth o 1)) (lift-err "a top-level operation with no result"))
+              (vswap! pend assoc (first (nth o 1)) e)
+              (recur (inc j) group))))))))
+
+(defn lift-unit
+  "A unit lower-module made, read back into the module's STG forms."
+  [{:keys [forms]}]
+  (let [ops (filter k/op? forms) u (first ops)]
+    (when-not (and (= 1 (count ops)) (= 'unit.haskell (k/op-name u))) (lift-err "a unit of no one unit.haskell"))
+    (let [at (attrs u)]
+      (vec (concat [(list 'stg/module (:header at))]
+                   (for [[t cs] (:data at)] (list 'stg/data t (mapv #(apply list 'dc %) cs)))
+                   (lift-top (rops ((regions u) 0))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks and the judge (§27.3)
+
+(defn defs
+  "The core's definitions by name: the control checker's tables' and the boundary's (bound.foreign-call, bound.pin), as Wasm's."
+  [root]
+  (merge (into {} (for [o (:ops (ctl/read-table root "test/core/bound.edn"))] [(str (:name o)) o])) (ctl/defs root)))
+
+(defn- undefined-ops [defs u]
+  (distinct (for [[_ o] (k/all-ops (filter k/op? (:forms u))) :let [n (str (k/op-name o))] :when (not (contains? defs n))] n)))
+
+(defn census [u] (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o)))))
+
+(defn worlds-problems
+  "CR11-15 (a)'s check: no flat store of a managed value (flat.store's :ty a primitive type)."
+  [u]
+  (for [[path o] (k/all-ops (filter k/op? (:forms u)))
+        :when (and (= 'flat.store (k/op-name o)) (not (mem-size (:ty (attrs o)))))]
+    (str path ": a flat store of " (k/pr-data (:ty (attrs o))))))
+
+(defn- msg [^Throwable e] (str/replace (or (.getMessage e) (str (class e))) #"[\t\n\r]" " "))
+
+(defn judge-text
+  "A unit's text judged against its module (FORMS, the input's TEXT): nil, or the first reason it fails."
+  [defs ^String text forms ^String input id]
+  (let [ru (k/read-unit text)]
+    (cond
+      (seq (:problems ru)) (str "unit: " (first (:problems ru)))
+      (not= text (k/print-unit ru)) "unit: printed again, other bytes"
+      (seq (undefined-ops defs ru)) (str "check: " (first (undefined-ops defs ru)) " is defined by no table of the core")
+      (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+      (seq (worlds-problems ru)) (str "worlds: " (first (worlds-problems ru)))
+      :else
+      (let [l (try (lift-unit ru) (catch Exception e (msg e)))]
+        (cond
+          (string? l) l
+          (not= l forms) "lift: other forms than the module's"
+          (not= (print-stg l) input) "bytes: other bytes than the module's"
+          (not= text (k/print-unit (lower-module l id))) "check: the unit is not its lift's lowering (an operand's order, a name or an attribute changed)"
+          :else nil)))))
+
+(defn judge-module
+  "One module's text judged through the core: [RESULT CLASS DETAIL CENSUS], RESULT :pass, :fail or :refused."
+  [defs id ^String input]
+  (let [forms (try (vec (k/read-forms input)) (catch Throwable e (str "read: " (msg e))))]
+    (cond
+      (string? forms) [:refused :not-read forms nil]
+      (not= input (try (print-stg forms) (catch Throwable e (msg e)))) [:fail :printer "print-stg: the forms printed give other bytes than the module's" nil]
+      :else
+      (let [u (try (lower-module forms id) (catch Throwable e (if-let [c (:core/haskell (ex-data e))] [c (msg e)] [:lower (msg e)])))]
+        (if (vector? u)
+          [:refused (first u) (second u) nil]
+          (let [t (k/print-unit u)
+                why (try (judge-text defs t forms input id) (catch Throwable e (str "crash: " (msg e))))]
+            (if why [:fail :core why nil] [:pass :- "" (census u)])))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls
+
+(defn- swap1 [^String s ^String a ^String b]
+  (let [i (.indexOf s a)] (when (neg? i) (refuse :control "control: no " a)) (str (subs s 0 i) b (subs s (+ i (count a))))))
+
+(defn- drop-line [^String s ^String sub]
+  (let [i (.indexOf s sub)
+        _ (when (neg? i) (refuse :control "control: no " sub))
+        a (inc (.lastIndexOf s "\n" i)) b (.indexOf s "\n" i)]
+    (str (subs s 0 a) (subs s (inc b)))))
+
+(defn- swap-lines
+  "The first two consecutive lines holding a swapped."
+  [^String s ^String a]
+  (let [ls (vec (str/split-lines s))
+        i (first (keep-indexed (fn [i l] (when (and (str/includes? l a) (< (inc i) (count ls)) (str/includes? (ls (inc i)) a)) i)) ls))]
+    (when-not i (refuse :control "control: no " a))
+    (str (str/join "\n" (assoc ls i (ls (inc i)) (inc i) (ls i))) "\n")))
+
+(defn- sample-ctx
+  "A sample's input, forms, unit text and judge."
+  [root ds nm]
+  (let [input (slurp (str root "/test/core/kernel/" nm ".stg.ae"))
+        forms (vec (k/read-forms input))
+        t (k/print-unit (lower-module forms nm))]
+    {:nm nm :input input :forms forms :t t
+     :jt (fn [s] (judge-text ds s forms input nm))
+     :faulty (fn [f] (k/print-unit (binding [*fault* f *faulted* (volatile! false)] (lower-module forms nm))))}))
+
+(def samples
+  "The samples: GHC's -O0 STG of ghc-internal's modules (the pack haskell-stg-libs-O0-ghc-9.14.1's members): Unicode.Bits
+  (Addr# reads, letne, a recursive join point, a rec group, unboxed tuples) the one whose unit is committed, Err (raise#), IO
+  (catch#, raiseIO#), MVar (the MVar's operations), Storable (Addr# writes), Debug (ffi, recursive join points)."
+  ["haskell_sample" "haskell_sample_err" "haskell_sample_io" "haskell_sample_mvar" "haskell_sample_storable" "haskell_sample_debug"])
+
+(defn- table-problems
+  "Every primop of GHC's table (arbace.repr.haskell.primops) classified: an operation with its attributes whole (no nil)."
+  [tbl]
+  (for [nm (sort (keys tbl)) :let [c (classify nm)]
+        :when (and (symbol? (:op c)) (some nil? (vals (:attrs c))))]
+    (str nm ": " (k/pr-data c))))
+
+(defn check-sample
+  "The samples' checks and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [ds (defs root)
+        cx (into {} (for [nm samples] [nm (sample-ctx root ds nm)]))
+        main (cx "haskell_sample")
+        t (:t main) jt (:jt main) faulty (:faulty main)
+        want (slurp (str root "/test/core/kernel/haskell_sample.core"))
+        tbl (do (require 'arbace.repr.haskell.primops) @(resolve 'arbace.repr.haskell.primops/table))
+        cls (frequencies (for [nm (keys tbl)] (let [o (:op (classify nm))] (if (symbol? o) :op o))))
+        on (fn [nm f] (fn [] (f (cx nm))))
+        controls
+        ;; [NAME DOC THUNK WANT]: the judge's message must hold WANT
+        [["drop-op" "a lowering that drops an operation (the first num.int)" #(jt (faulty :drop-op)) "before it is defined"]
+         ["thunk-strict" "a lowering that makes the first thunk strict (an scf.scope run where it stands)" #(jt (faulty :strict)) "lift: "]
+         ["alts-swapped" "a lowering that swaps a case's first two case regions" #(jt (faulty :swap-alts)) "lift: other forms"]
+         ["tag-lowered" "a lowering that gives the first constructor another tag" #(jt (faulty :tag)) "lift: other forms"]
+         ["arity-lowered" "a lowering that drops an application's last argument (eval/apply's arity)" #(jt (faulty :arity)) "lift: other forms"]
+         ["tag-changed" "a constructor's :tag changed in the unit (TrNameS to TrNameD)"
+          #(jt (swap1 t ":tag \"ghc-internal:GHC.Internal.Types/TrNameS\"" ":tag \"ghc-internal:GHC.Internal.Types/TrNameD\"")) "lift: other forms"]
+         ["box-changed" "a box's kind changed (I#'s :box :int made :word)" #(jt (swap1 t ":box :int :tag" ":box :word :tag")) "a box of no GHC box"]
+         ["unbox-changed" "an unboxing's kind changed (I#'s :unbox :int made :double)" #(jt (swap1 t ":unbox :int}" ":unbox :double}")) "an unboxing of no GHC box"]
+         ["box-as-new" "a box made by obj.new (I#'s obj.box renamed)" #(jt (str/replace-first t #"obj\.box (\[[^\]]*\]) :attrs \{:box :int " "obj.new $1 :attrs {")) "a box made by obj.new"]
+         ["apply-mode" "an application's :apply :eval-apply made :curried" #(jt (swap1 t ":attrs {:apply :eval-apply :tail true}" ":attrs {:apply :curried :tail true}")) "no STG mode"]
+         ["closure-mode" "a closure's :apply :eval-apply made :exact" #(jt (swap1 t ":attrs {:apply :eval-apply :clauses" ":attrs {:apply :exact :clauses")) "no STG function"]
+         ["arity-changed" "a closure's arity changed (:clauses [[1 false]] made [[2 false]])"
+          #(jt (swap1 t ":clauses [[1 false]]" ":clauses [[2 false]]")) "no STG function"]
+         ["thunk-update" "a thunk's :update true made false (an updatable thunk made re-entrant)" #(jt (swap1 t ":update true" ":update false")) "lift: other forms"]
+         ["reentry" "a force's :reentry :blackhole made :first-wins" #(jt (swap1 t ":reentry :blackhole" ":reentry :first-wins")) "no STG app"]
+         ["on-raise" "a force's :on-raise :rethrow dropped" #(jt (swap1 t " :on-raise :rethrow" "")) "no STG app"]
+         ["case-key" "a case region's key changed" #(jt (str/replace-first t #":cases \[\[\"([^\"]*)\"\]" ":cases [[\"$1'\"]")) "lift: other forms"]
+         ["op-removed" "an operation's line removed (the first num.int)" #(jt (drop-line t " num.int ")) "before it is defined"]
+         ["op-undefined" "an operation renamed to one no table defines" #(jt (swap1 t " lazy.force " " lazy.forcex ")) "defined by no table"]
+         ["operand-undefined" "an operand renamed to a value defined nowhere"
+          #(jt (str/replace-first t #"(core\.call-indirect \[)(%\d+)" "$1%999999")) "before it is defined"]
+         ["order-swapped" "two operations swapped (two globals' reads, an application's arguments)" #(jt (swap-lines t " unit.global-get ")) "not its lift's lowering"]
+         ["tail-dropped" "a tail call's :tail true dropped" #(jt (swap1 t ":attrs {:apply :eval-apply :tail true}" ":attrs {:apply :eval-apply}")) "not its lift's lowering"]
+         ["load-type" "an Addr# read's :ty changed (indexWordOffAddr#'s u64 made i64)" #(jt (swap1 t ":primop \"indexWordOffAddr#\" :scale 8 :ty u64" ":primop \"indexWordOffAddr#\" :scale 8 :ty i64")) "not its lift's lowering"]
+         ["raise-tag" "a raise's abort to another prompt (:tag \"ocaml\"; Err)"
+          (on "haskell_sample_err" #((:jt %) (swap1 (:t %) ":primop \"raise#\" :tag \"haskell\"" ":primop \"raise#\" :tag \"ocaml\""))) "an abort of no raise"]
+         ["catch-tag" "catch#'s prompt with another tag (IO)"
+          (on "haskell_sample_io" #((:jt %) (swap1 (:t %) ":primop \"catch#\" :tag \"haskell\"" ":primop \"catch#\" :tag \"scheme\""))) "no catch#"]
+         ["catch-unmasked" "catch#'s handler unmasked (:mask dropped; IO)"
+          (on "haskell_sample_io" #((:jt %) (swap1 (:t %) ":mask true :primop \"catch#\"" ":primop \"catch#\""))) "no catch#"]
+         ["mvar-op" "takeMVar#'s conc.chan :recv made :send (MVar)"
+          (on "haskell_sample_mvar" #((:jt %) (swap1 (:t %) ":mvar true :op :recv :primop \"takeMVar#\"" ":mvar true :op :send :primop \"takeMVar#\""))) "not its lift's lowering"]
+         ["flat-managed" "a flat store of a managed value (:ty made :L; Storable)"
+          (on "haskell_sample_storable" #((:jt %) (str/replace-first (:t %) #"(flat\.store [^\n]*:ty )[a-z0-9]+" "$1:L"))) "worlds: "]
+         ["join-continue" "a recursive join point's continue made a break (Debug)"
+          (on "haskell_sample_debug" #((:jt %) (str/replace-first (:t %) #"scf\.continue ([^\n]*):label" "scf.break $1:label"))) "no join point in scope"]
+         ["spacing" "a space added" #(jt (swap1 t "(op " "(op  ")) "printed again"]
+         ["bytes" "the module's text with a space more (its forms equal)" #(judge-text ds t (:forms main) (str/replace-first (:input main) " " "  ") "haskell_sample") "bytes: other bytes"]]]
+    (vec (concat
+           [[:sample "haskell_sample.core" (= t want) (if (= t want) "the sample's lowering byte for byte" "the lowering gives other bytes than haskell_sample.core")]
+            [:sample "ids' order" (let [u (k/read-unit t) [fs nid] (k/assign-ids (k/strip-ids (:forms u)) 1)] (and (= (vec fs) (:forms u)) (= nid (:next-id (:header u)))))
+             "k/assign-ids over the forms stripped gives the same ids"]
+            (let [ps (table-problems tbl)]
+              [:sample "the primop table" (empty? ps)
+               (str (count tbl) " primops of GHC's table: " (:op cls 0) " operations, " (:call cls 0) " calls, " (+ (:raise cls 0) (:catch cls 0))
+                    " raises and catch#; " (or (first ps) "every operation's attributes whole"))])]
+           (for [nm samples]
+             (let [{:keys [input forms]} (cx nm) [v c d st] (judge-module ds nm input)]
+               [:sample nm (and (= v :pass) (= input (print-stg forms)))
+                (str (name v) (when (not= v :pass) (str " " (name c) ": " d)) (when st (str ", " (reduce + (vals st)) " operations, print-stg its bytes")))]))
+           (for [[n doc f w] controls]
+             (let [m (try (f) (catch Exception e (str "threw: " (.getMessage e))))]
+               [:control n (boolean (and m (str/includes? m w))) (str doc ": " (or m "accepted"))]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+               (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+               (println (str "core.haskell sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "judge" (let [[_ root out lst] args
+                  ds (defs root)
+                  rows (keep (fn [l] (when-not (str/blank? l) (str/split l #"\t"))) (str/split-lines (slurp lst)))
+                  _ (spit out "") tot (atom {}) cls (atom {}) cen (atom {}) t00 (System/nanoTime)]
+              (doseq [[id path] rows]
+                (let [t0 (System/nanoTime)
+                      [v c d st] (judge-module ds id (slurp path))
+                      ms (quot (- (System/nanoTime) t0) 1000000)]
+                  (swap! tot update v (fnil inc 0))
+                  (when (not= v :pass) (swap! cls update [v c] (fnil inc 0)))
+                  (when st (swap! cen #(merge-with + % st)))
+                  (when (= v :fail) (println (str "   FAIL " id ": " d)))
+                  (spit out (str id "\t" (name v) "\t" (name c) "\t" ms "\t" d "\n") :append true)))
+              (spit (str out ".census") (apply str (for [[n c] (sort-by (comp - val) @cen)] (str n "\t" c "\n"))))
+              (println (str "core.haskell: " (reduce + (vals @tot)) " modules: " (:pass @tot 0) " equal, "
+                            (:fail @tot 0) " failed, " (:refused @tot 0) " refused; "
+                            (reduce + (vals @cen)) " operations; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+              (doseq [[[v c] n] (sort-by key @cls)] (println (str "   " (name v) " " (name c) ": " n)))
+              (when (pos? (long (:fail @tot 0))) (System/exit 1)))
+    "lower" (do (print (k/print-unit (lower-module (vec (k/read-forms (slurp (second args)))) (or (nth args 2 nil) (second args))))) (flush))
+    "lift" (do (print (print-stg (lift-unit (k/read-unit (slurp (second args)))))) (flush))
+    "print" (do (print (print-stg (vec (k/read-forms (slurp (second args)))))) (flush))
+    (do (println "arbace.kernel.haskell: sample ROOT | judge ROOT OUT LIST | lower FILE [ID] | lift FILE | print FILE")
+        (System/exit 2))))

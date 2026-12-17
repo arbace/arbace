@@ -1016,6 +1016,10 @@ Origin: GHC 9.14.1, https://downloads.haskell.org/ghc/9.14.1/ghc-9.14.1-src.tar.
 - `go/arbace/hs/alloclimit.ae` (rules from GHC 9.14.1's `rts/Schedule.c` schedulePostRunThread and `rts/PrimOps.cmm`),
   `test/haskell/hsi/cmd/rtsflags.ae` (ports `rts/RtsFlags.c`'s option parsing) and `rtsusage.ae` (transcribes its `usage_text[]`):
   the Glasgow Haskell Compiler License; the rest Arbace's own.
+- `test/core/kernel/haskell_sample.stg.ae`, `haskell_sample_{err,io,mvar,storable,debug}.stg.ae` (and `haskell_sample.core`,
+  the first's lowering): GHC 9.14.1's STG at -O0 of `libraries/ghc-internal`'s modules GHC.Internal.Unicode.Bits, Err, IO, MVar,
+  Storable and Debug, members of the pinned pack haskell-stg-libs-O0-ghc-9.14.1 (`test/haskell/records/`): the Glasgow Haskell
+  Compiler License. `arbace/kernel/haskell.ae` is Arbace's own.
 - The Hackage packages of Haskell's eval corpora: `test/haskell/hackage.edn` pins the source tarballs (and Hackage's revised
   `.cabal` files) of old-locale 1.0.0.7, old-time 1.1.1.0, splitmix 0.1.3.2, random 1.3.1, parallel 3.3.0.0, primitive 0.9.1.0 and
   unboxed-ref 0.4.0.0 from https://hackage.haskell.org, which `bin/hsi hackage fetch` extracts into `.tmp/`; nothing is committed.

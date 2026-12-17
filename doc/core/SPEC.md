@@ -5853,3 +5853,256 @@ other paths), `bin/core-kernel clojure-sample` with the twin (the twin does not 
 the twin's own follow-up), `managed-sample`, `scheme-sample` and `bound` on linux-amd64, and the gate's java-check-judge and
 claude-md steps. No fixpoint is needed for this branch alone (no Go forms changed). The next step, CR9b-14 (a): the core level
 on the essential set, its refusals the next node kinds, then the twin.
+
+## 27. CR11: Haskell's round trip (slice 1, queue 715)
+
+Haskell's first slice is the round trip (CR11-3 (a)) of hsi's STG forms (CR11-2 (a): GHC's final STG, doc/haskell/STG-SPEC.md,
+what hsi's compiler and loader take): each module's STG lowered into one core unit, printed, read back, checked and lifted back
+to the module's forms, which must equal the input's, and whose printed text must be the input's bytes. hsi reads the same forms,
+so its verdicts hold by construction (CR7-S2 (a)). Built on branch cr11-haskell-715-1217 from 512b4a0e3, this host (arm64,
+stage 0, light runs). §25 and §26 are left to the sibling slices (Go, queue 708; Python, queue 710).
+
+### 27.1 The input and the unit (`arbace.kernel.haskell`)
+
+The input is a module's STG forms as tools/hsdump/Stg.hs writes them: `(stg/module {:unit :module :file :ghc :helper
+:helper-hash :flags})`, its `(stg/data TYCON [(dc NAME TAG FIELD-REPS MARKS WORKER?) ...])` forms, then its top-level `string`,
+`bind` and `rec` forms. They come from two pinned packs (bin/oracle-records, CR11-H1): haskell-stg-libs-O0-ghc-9.14.1, the
+libraries' STG at -O0 (ghc-internal, base, ghc-prim, ghc-bignum; 510 modules, 32 MB), the reference the native front end's
+lib-stg is judged against, and haskell-stg-progs, the run corpora's programs (849 programs, 972 modules, 44 MB), of which the
+driver's `--own` keeps the 847 programs (970 modules) that test/haskell/check-hsi-own.edn runs on the own libraries (`--libs
+own`).
+
+**STG's printer.** `print-stg` writes forms as Stg.hs does, byte for byte: names escaped as Stg.hs's strB (`\uXXXX` for
+controls, DEL, the surrogates and the C1 range, other code points as UTF-8), byte strings as bytesB (`\u00XX` outside 32..126),
+float and double literals as `0x` hexadecimal, maps' keys in Stg.hs's order. The judge requires it to give each module's bytes.
+
+**The unit.** Header `{:source {:crop :haskell :unit ID}}`, the type alias `any`, then one `unit.haskell` operation (new)
+whose attributes are the header map and the module's data types as `[[TYCON [[DC TAG REPS MARKS WORKER?] ...]] ...]` (each
+constructor's tag, CR11-8), and whose one region holds the top-level bindings: each a right-hand side's operations then
+`unit.global-set {:name :reps}` (`:rec N` on the first of a recursive group, `:string true` an Addr# string's `flat.global
+{:bytes}`). A name no local binder holds is read by `unit.global-get {:name}`.
+
+**Right-hand sides.** A closure with no arguments is `lazy.thunk {:update true}` (`:u`, updatable) or `{:update false}` (`:r`),
+`:single true` for `:s`, its region the body in tail mode; with arguments `obj.closure {:apply :eval-apply :clauses [[N false]]
+:params :free}` (CR11-7 (a)); `rcon` is `obj.new {:tag DC}` (CR11-8 (a)), GHC's boxes (I#, W#, D#, F#, C#) `obj.box {:box K
+:tag DC}` (CR11-H7). A let puts `:bind [NAME REP]` on its right-hand side's operation, the rest of the block its body; a let rec
+is `place.cell {:unassigned true :rec true}` per binder (`:letrec N` on the first), each right-hand side then `place.cell-set
+{:init I}`, a binder read inside a constructor of its own group `place.cell-get {:knot true}` (CR11-H9).
+
+**Expressions.** A region in tail mode ends with `core.return` (a call, a primop or a constructor in tail position has one result
+standing for its return, CR11-H4); in value mode (a case's scrutinee) with `scf.yield` of N values. `(app x [])` is
+`lazy.force {:non-thunk :identity :reentry :blackhole :on-raise :rethrow :on-interrupt :freeze}` (CR11-12 (a)), `(app f args)`
+`core.call-indirect {:apply :eval-apply}` (CR11-7 (a)), `:tail true` in tail position. An unboxed tuple returned is the
+terminator `{:unboxed true}` over its components. A case is the scrutinee's operations then `scf.switch` over its values
+(CR11-H5): `:on :con` (`:tycon`) the constructors' names among `:cases [[DC] ...]`, `:on :prim` (`:rep`) literals, `:on :multi`
+(`:n`) an unboxed tuple, `:on :poly`; `:binder` the case binder, the alternatives' binders each case region's block arguments
+(`:binders` their reps), `:default true` STG's DEFAULT the last region. A case of one alternative at a region's end has no
+region (`:flat true`, CR11-H6): its results the alternative's binders, the rest of the block its body; a box's case (I# x) is
+`obj.box {:unbox K}` so. A join point (`letne`) is `scf.block {:label J :vars :free :reps}` with two regions, the body and the
+handler, a jump `scf.break {:label J}`; a recursive one's handler an `scf.loop {:label J}`, its jumps `scf.continue` (CR11-H8);
+a tick `scf.scope {:tick T}`; a let, raise or unboxed tuple in a scrutinee a plain `scf.scope`. Literals are `core.const
+{:datum L}`, Addr# strings `flat.global {:bytes}`, labels `flat.global {:label :kind}`, rubbish `core.undef {:datum}`.
+
+### 27.2 The primops
+
+`classify` maps each of GHC's 762 primops (arbace.repr.haskell.primops, GHC 9.14.1's primops.txt.pp): 392 operations, 364 calls
+of hsi's table (`core.fn-ref {:prim ["haskell" NAME]}` and `core.call-indirect {:via :prim}`, CR11-6 (a)), 5 raises and catch#.
+Every operation from a primop keeps `:primop NAME` (CR11-H3), its operands all the primop's atoms, the State# token included
+(CR11-H15).
+
+| primops | operation | attributes |
+|---|---|---|
+| `+# -# *#`, plus/minus/sub/times/quot/rem/negate of Int and Word (8 to 64), and/or/xor/not, the unchecked shifts | `num.int` | `:ty :op :overflow "wrap"` |
+| `< <= > >= == /=` (`#`, `##`), gt/ge/eq/ne/lt/le of Char, Int, Word, Addr, Float, Double | `num.cmp` | `:ty :op` (an Int# 1 or 0) |
+| `+## -## *## /##`, plus/minus/times/divide/negate/fabs of Float and Double; sqrt, min, max | `num.float`, `num.math` | `:ty :op` |
+| int2Word#, int2Double#, chr#, ord#, ..., xToY#, narrowN#, castXToY# | `num.conv` | `:from :ty`, `:narrow true`, `:bits true` |
+| popCnt, clz, ctz | `num.bits` | `:ty :op` |
+| new/read/index/write/sizeof/copy (Small)Array# | `obj.array-new {:fill}`, `obj.array-get`, `obj.array-set`, `obj.array-len`, `obj.array-copy` | `:unsafe true` (GHC checks no bound) |
+| newMutVar#, readMutVar#, writeMutVar# | `place.cell`, `place.cell-get`, `place.cell-set` | |
+| plusAddr#, minusAddr# | `flat.offset {:scale 1}`, `flat.ptr-diff {:size 1}` | CR11-15 (a) |
+| index/read/write X OffAddr#, X Word8OffAddrAs Y | `flat.load`, `flat.store` | `:ty :index true :scale` |
+| (mutable)byteArrayContents# | `bound.pin {:pinned :haskell}` | |
+| fork#, forkOn# | `conc.spawn {:call :indirect}` (`:on true`) | CR11-13 (a) |
+| newMVar#, takeMVar#, putMVar# | `conc.chan {:mvar true :op :make/:recv/:send}` | CR11-13 (a) |
+| dataToTagSmall#, dataToTagLarge# | `obj.tag {:con :ordinal}` | CR11-8 (a) |
+| reallyUnsafePtrEquality#, eqStablePtr# | `obj.eq` | |
+| catch# | `dc.prompt {:tag "haskell" :mask true}` | CR11-H10 |
+| raise#, raiseIO#, raiseOverflow#, raiseUnderflow#, raiseDivZero# | `dc.abort {:tag "haskell"}` | CR11-H10 |
+| every other (MVar's variants, STM, yield, delay, masking, byte arrays, compareByteArrays#, the rest) | a call of hsi's table | CR11-H11, CR11-H12 |
+
+`ffi` is `bound.foreign-call {:ffi :static :symbol :conv :safety :reps}` (`:target-opts` when given) or `{:ffi :dynamic}`, a
+`primcall` `bound.foreign-call {:primcall L :unit U :reps}`. No `str` dialect: an Addr# string is `flat.global {:bytes}`, the
+string functions (unpackCString#, compareByteArrays#, ...) calls, as the brief asks.
+
+### 27.3 The judge
+
+For each module (`judge-module`): (1) `print-stg` of its forms must be its bytes; (2) lowered; (3) printed, read back, printed
+again the same; (4) every operation defined by a table of the core (the control checker's and bound.edn), the control checker
+passes; (5) CR11-15's worlds: no `flat.store` of `:L`; (6) lifted (`lift-unit`): the lift's forms equal the module's, and
+`print-stg` of them is its bytes; (7) the unit printed is its lift's lowering printed (the canonical check). A failure is
+`fail`; a module the lowering cannot hold is `refused` with its class: `shape` (a form of no shape the lowering knows),
+`join-group` (several recursive join points in one group), `lower` (an exception of the lowering).
+
+**Controls** (`bin/core-kernel haskell-sample`, each must be rejected with its message): a dropped operation, a thunk made
+strict, two case alternatives swapped, a constructor's tag changed in the lowering and in the unit, an application's argument
+dropped (eval/apply's arity), the application's and the closure's modes, a closure's arity, a thunk's update flag, the force's
+reentry and on-raise, a case key, a line removed, an operation undefined, an operand undefined, two operations swapped, a tail
+flag dropped, an Addr# load's type, a raise's and catch#'s prompt tags, catch# unmasked, takeMVar#'s direction, a flat store of a
+managed value, a recursive join point's continue made a break, a box's kind, an unboxing's kind, a box made by obj.new, a space
+in the unit, a space in the module.
+
+### 27.4 As built, and the light proof (2026-12-17, this host)
+
+- `bin/core-kernel haskell-sample`: 39 judged, 0 failed: the sample (GHC.Internal.Unicode.Bits, 16,725 bytes: Addr# reads,
+  join points, a recursive one, a rec group, unboxed tuples) lowered to test/core/kernel/haskell_sample.core byte for byte
+  (46,676 bytes, 320 operations), the ids, the primop table (762: 392 operations, 364 calls, 6 raises and catch#), the six
+  samples judged equal (Err raise#, IO catch# and raiseIO#, MVar the MVar's operations, Storable Addr# writes, Debug ffi and
+  recursive join points; 2,387 operations), and the 30 controls, each rejected with its message.
+- **The libraries** (`bin/core-kernel haskell --libs --step 2`: every second module of the -O0 pack, from the first): **255
+  modules, 255 equal byte for byte, 0 failed, 0 refused**; 359,558 operations; 129 s, peak RSS 2.03 GB (GOMEMLIMIT 2GiB,
+  GOMAXPROCS 2), 23:15:20-23:17:29 UTC. The slowest GHC.Internal.Types (26.7 s) and GHC.Internal.Classes (15.7 s).
+- **The programs** (`bin/core-kernel haskell --progs --own --step 2`: every second module of the 847 own programs' 970
+  modules): **485 modules, 485 equal byte for byte, 0 failed, 0 refused**; 518,265 operations; 471 s, peak RSS 3.42 GB,
+  23:17:29-23:25:20 UTC. The synthetic primop programs dominate: primops-word's Main (1.0 MB of STG, its `main` a chain of
+  1,000 nested thunks) 115 s, primops-int's 55 s, primops-float's 46 s (CR11-H6).
+- `--step 20` over both lists (75 modules: 26 of the libraries, 49 of the programs): 75 equal, 77 s.
+- No refusal in either slice: no `join-group` (no group of several recursive join points), no `shape`.
+- The operations of the two slices: `unit.global-get` 239,448, `core.return` 111,398, `core.call-indirect` 98,941,
+  `lazy.thunk` 77,372, `obj.new` 66,135, `scf.switch` 56,046, `obj.box` 21,049, `lazy.force` 22,989, `obj.closure` 20,864,
+  `flat.global` 20,413; the primops' operations `num.*` 14,886, `flat.load`/`store`/`offset`/`ptr-diff` 225, `obj.array-*` 114,
+  `obj.tag` 750, `bound.foreign-call` 334, `bound.pin` 6, `dc.abort` 24, `dc.prompt` 12, `conc.chan` 9, `conc.spawn` 7; the
+  calls of hsi's table (`core.fn-ref`) 2,382.
+- The core's checks after it (23:27:03-23:27:43 UTC): check, enc, units, control, scheme-sample, managed-sample, bound (after
+  bound-gen), bound-sample, wasm-sample, ocaml-sample and haskell-sample, each 0 failed.
+- **New operations** (CR11-5 (a), test/core/cr11.edn): `unit.haskell` (the crop's unit, as unit.ocaml), and `conc.chan` (2
+  crops) and `conc.spawn` (6) as queue 708 defined them for Go, each with Haskell's sentence; no `str` dialect.
+- **Versions raised** (each definition's doc extended, CR11-H14): bound 2 to 3 (bound.foreign-call, bound.pin), conc 1 to 2
+  (conc.chan, conc.spawn), core 4 to 5 (core.call-indirect, core.return), dc 5 to 6 (dc.prompt, dc.abort), flat 3 to 4
+  (flat.global, flat.load, flat.store), lazy 2 to 3 (lazy.thunk, lazy.force), obj 6 to 7 (obj.closure, obj.new, obj.tag), place 3
+  to 4 (place.cell, place.cell-get), scf 6 to 7 (scf.switch, scf.block, scf.scope), unit 8 to 9 (unit.haskell); bound-gen run
+  (go/arbace/corebound/adapters.ae, test/core/bound/bzip2.core and mixed.core: their keys moved with bound.edn).
+
+### 27.5 The gate step, designed, not added
+
+In Haskell's fragment test/gate/crops/haskell.edn, `:full` (CR11-3 (a)). Its memory: one judge at a time, 3.42 GB at most
+(the programs' slice, its synthetic modules' units over 100 MB of text) with GOMEMLIMIT 2 GiB, so `:mem-gib 4`.
+
+```clojure
+{:name core-haskell :mem-gib 4 :phase :full :chain haskell-full
+ :cmd "bin/core-kernel haskell-sample && bin/core-kernel haskell"
+ :hosts [:stage0] :never-loads [arbace.j2g]
+ :pins ["test/haskell/records/haskell-stg-libs-O0-ghc-9.14.1.sha256" "test/haskell/records/haskell-stg-progs.sha256"]
+ :inputs [:lib-tools :tools "bin/core-kernel" "bin/lib/core/haskell" "bin/oracle-records" "arbace/kernel.ae"
+          "arbace/kernel/haskell.ae" "arbace/kernel/control.ae" "arbace/repr/haskell/primops.ae"
+          "test/haskell/check-hsi-own.edn" "test/core/kernel/haskell_sample.stg.ae" "test/core/kernel/haskell_sample.core"
+          "test/core/kernel/haskell_sample_err.stg.ae" "test/core/kernel/haskell_sample_io.stg.ae"
+          "test/core/kernel/haskell_sample_mvar.stg.ae" "test/core/kernel/haskell_sample_storable.stg.ae"
+          "test/core/kernel/haskell_sample_debug.stg.ae" "test/core/kernel/haskell-results.edn"
+          "test/core/flat.edn" "test/core/cstruct.edn" "test/core/managed.edn" "test/core/control.edn" "test/core/cr11.edn"
+          "test/core/bound.edn"]
+ :summary ["^core.haskell|^   FAIL|^   ok   control|^   refused " 50]}
+```
+
+The packs are read from the main checkout's store at their pins (`bin/oracle-records unpack`); no GHC at check time. Its time:
+about 20 minutes here for both lists whole (MEASURED halves: 129 s and 471 s; the other halves alike by
+estimate), so a :full step, not :essential; `--step` by the night if the :full tier wants it shorter.
+
+### 27.6 Decisions slice 1 adds (CR11-H1 to CR11-H15), not taken: what is built carries the recommended option
+
+**DECISION CR11-H1: the input.**
+- (a) **GHC's STG from the pinned packs**: the libraries at -O0 (the reference lib-stg-own is judged equal to,
+  test/haskell/lib-stg-own-results.edn) and the programs of `--libs own` (check-hsi-own.edn's rows) as GHC's helper dumped
+  them; the native front end's own STG (lib-stg-own, the native program STG) round-tripped on the main host.
+- (b) The native front end's STG here: `bin/hsi` builds it in heavy runs this host does not make.
+- (c) The libraries at -O1 as well: GHC's optimized STG, which hsi does not run.
+- *Recommended: (a).* The forms are the same grammar either way, and lib-stg-own equals the -O0 pack where it is judged.
+
+**DECISION CR11-H2: a constructor's tag.**
+- (a) **Its qualified name** (`obj.new {:tag DC}`), its number the module's `stg/data` (unit.haskell's `:data`), resolved by a
+  loader across modules.
+- (b) Its number, resolved here: an imported type's `stg/data` is another module's, so a unit would need its imports.
+- *Recommended: (a)*, CR11-8 (a)'s tag as the crop names it.
+
+**DECISION CR11-H3: a primop's name.**
+- (a) **`:primop NAME` on each operation made from a primop**, the lift reading it back.
+- (b) An inverse table from the operation and its attributes: ambiguous (Int# and Int64# are both i64; index and read).
+- *Recommended: (a).*
+
+**DECISION CR11-H4: tail position.**
+- (a) **A call, primop or constructor in tail position has one result standing for the whole return** (a function's result
+  may be an unboxed tuple of any arity), `core.return` of it; a structured operation in tail position has no results and
+  `:tail true`, its regions returning.
+- (b) A result per returned value: the arity of every call's return known at lowering, which STG does not say.
+- *Recommended: (a).*
+
+**DECISION CR11-H5: a case.**
+- (a) **One `scf.switch` over the scrutinee's values** (`:on :con/:prim/:multi/:poly`), the alternatives' binders the case
+  regions' block arguments, STG's DEFAULT the last region.
+- (b) `obj.tag` of the value, then a switch on the numbers (needs CR11-H2 (b)), the fields read by `obj.field`.
+- *Recommended: (a).* It extends cr11.edn's scf.switch, which queue 713 unified into managed.edn: the merge keeps one text.
+
+**DECISION CR11-H6: a case of one alternative.**
+- (a) **No region (`:flat true`): its results the binders, the rest of the block the body**, as OCaml's let (CR11-O2).
+- (b) A region as any case: a chain of cases (IO's sequencing) nests as deep, the text quadratic.
+- *Recommended: (a).* The sample's unit is 46,676 bytes for 64,908 with regions. A chain of nested thunks still nests (STG's own
+  depth): synthetic/primops-int's Main, 1,000 nested `let`s of thunks, is a 115 MB unit and 56 s.
+
+**DECISION CR11-H7: boxes.**
+- (a) **GHC's boxes (I#, W#, D#, F#, C#) `obj.box {:box K :tag DC}`, their one-alternative case `obj.box {:unbox K}`**
+  (CR11-8 (a)); every other constructor `obj.new`.
+- (b) Every constructor `obj.new`: a box only a constructor, as GHC holds it.
+- *Recommended: (a).* The core sees the boxes OCaml's slice shows it (CR11-O6), an evaluator or back end free to remove them.
+
+**DECISION CR11-H8: join points.**
+- (a) **`scf.block {:label J}` with a handler** (queue 713's form), a jump `scf.break {:label J}`; a recursive join point an
+  `scf.loop {:label J}` in the handler, its jumps `scf.continue`; a group of several recursive join points refused
+  (`join-group`).
+- (b) Closures called by `core.call`: a join point is no closure (no allocation, no return).
+- *Recommended: (a).* The mutual groups (none in the slices measured) wait for a block of several labels.
+
+**DECISION CR11-H9: let rec.**
+- (a) **Cells**, as OCaml's (`place.cell {:unassigned :rec}`, `place.cell-set {:init}`), `:knot true` on a read inside the
+  group's own constructors.
+- (b) `scf.scope {:letrec N}` with regions: STG's rec groups of thunks and constructors tie a knot the scope does not say.
+- *Recommended: (a).*
+
+**DECISION CR11-H10: exceptions.**
+- (a) **catch# `dc.prompt {:tag "haskell" :mask true}`**, its body the IO action applied to the token, its handler the handler
+  applied to the exception and the token; the raises `dc.abort {:tag "haskell"}`.
+- (b) Calls of hsi's table.
+- *Recommended: (a)*, the brief's; maskAsyncExceptions# and the rest of the masking stay calls.
+
+**DECISION CR11-H11: threads.**
+- (a) **fork# and forkOn# `conc.spawn`, newMVar#, takeMVar#, putMVar# `conc.chan {:mvar true}`** (CR11-13 (a)), queue 708's
+  definitions with Haskell's sentence; MVar's variants, STM, yield, delay, killThread#, the scheduler's queries calls.
+- (b) Every one a call until CR12.
+- *Recommended: (a).* The merge with 708 keeps one text of each definition.
+
+**DECISION CR11-H12: strings.**
+- (a) **No `str` dialect**: an Addr# string `flat.global {:bytes}`, the string functions calls (the brief).
+- (b) `str.*` (queue 710's) for unpackCString# and the like: GHC's strings are lists of Char, not a string type.
+- *Recommended: (a).*
+
+**DECISION CR11-H13: the canonical check.**
+- (a) **Every unit judged against its lift's lowering**, as CR11-O11.
+- (b) Only the controls' units.
+- *Recommended: (a).*
+
+**DECISION CR11-H14: where the new attributes are written.**
+- (a) **In the definitions they extend** (CR11-O12 (a)), each dialect's version raised once: bound 3, conc 2, core 5, dc 6,
+  flat 4, lazy 3, obj 7, place 4, scf 7, unit 9; bound-gen run (its keys moved with bound.edn).
+- (b) In this section only, the tables unchanged.
+- *Recommended: (a).*
+
+**DECISION CR11-H15: the State# token.**
+- (a) **Kept as an operand** (`unit.global-get {:name ".../void#"}`), as STG writes it.
+- (b) Dropped, the lift putting it back: the core would not see an effect's ordering token.
+- *Recommended: (a).*
+
+### 27.7 The main host's runs (x86_64)
+
+- `bin/core-kernel haskell --record`: both lists whole (the 510 library modules and the 970 modules of the own programs; writes
+  test/core/kernel/haskell-results.edn, which later runs are judged against); about 20 minutes here by estimate.
+- `bin/core-kernel haskell-sample`.
+- The native front end's STG (CR11-H1): `bin/hsi`'s lib-stg-own and the `--libs own` programs' native STG judged by the same
+  judge (`arbace.kernel.haskell judge ROOT OUT LIST`, LIST one `ID<TAB>FILE` a line), a run this host does not make.
