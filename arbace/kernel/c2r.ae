@@ -370,10 +370,21 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; values: {:e FORM :t RUST-TYPE :c CONSTANT :fx EFFECTS}; :t bool for a comparison's value (C's int 0 or 1)
 
+(defn- nonfinite-form
+  "A NaN or an infinity of float type t by its bits (§15.3, as the NaN builtins): f64's raw bits, the sign kept; an f32 NaN the
+  quiet NaN of its sign (the payload a double's fold leaves is not C's to see)."
+  [d t]
+  (let [b (Double/doubleToRawLongBits d)
+        neg (neg? b)]
+    (if (= t 'f64)
+      (let [v (.and (biginteger b) (.subtract (.shiftLeft BigInteger/ONE 64) BigInteger/ONE))]
+        (list (symbol "f64" "from_bits") (list :lit (if (< (.bitLength v) 64) (.longValue v) (bigint v)) 'u64)))
+      (list (symbol "f32" "from_bits") (list :lit (+ (if neg 0x80000000 0) (if (Double/isNaN d) 0x7fc00000 0x7f800000)) 'u32)))))
+
 (defn- lit-form [c t]
   (cond
     (float-t? t) (let [d (double c)]
-                   (cond (or (Double/isNaN d) (Double/isInfinite d)) (machine! :float-constant (str d))
+                   (cond (or (Double/isNaN d) (Double/isInfinite d)) (nonfinite-form d t)
                          (and (zero? d) (neg? (Math/copySign 1.0 d))) (list '- 0.0)
                          :else d))
     (instance? arbace.lang.BigInt c) c
@@ -388,8 +399,9 @@
     (let [c (:c v) t (:t v)
           neg (if (float-t? t) (neg? (Math/copySign 1.0 (double c))) (neg? (compare c 0)))
           m (if (float-t? t) (Math/abs (double c)) (let [b (.abs (biginteger c))] (if (< (.bitLength b) 64) (.longValue b) (bigint b))))]
-      (when (and (float-t? t) (or (Double/isNaN (double c)) (Double/isInfinite (double c)))) (machine! :float-constant (str c)))
-      (if neg (list '- (list :lit m t)) (list :lit m t)))
+      (cond (and (float-t? t) (or (Double/isNaN (double c)) (Double/isInfinite (double c)))) (nonfinite-form (double c) t)
+            neg (list '- (list :lit m t))
+            :else (list :lit m t)))
     (:e v)))
 
 (defn- cnd "v as a Rust bool." [v]
@@ -473,8 +485,9 @@
     (= s t) v
     ;; one Rust type by two C types (a prototype's flags, a qualifier)
     (= (ty-form s) (ty-form t)) (assoc v :t t)
-    (and (some? (:c v)) (zero? (compare (:c v) 0)) (or (ptr-t? t) (fnp-t? t))) {:e (null-form t) :t t :c nil}
-    (and (ptr-t? s) (ptr-t? t)) {:e (list 'as (:e v) (ty-form t)) :t t :fx (:fx v)}
+    (and (some? (:c v)) (zero? (compare (:c v) 0)) (or (ptr-t? t) (fnp-t? t))) {:e (null-form t) :t t :c nil :caddr true}
+    ;; a constant address (a static's, flat.addr) stays one through a cast
+    (and (ptr-t? s) (ptr-t? t)) (cond-> {:e (list 'as (:e v) (ty-form t)) :t t :fx (:fx v)} (:caddr v) (assoc :caddr true))
     (and (int-t? s) (ptr-t? t)) {:e (list 'as (if (= s 'usize) (:e v) (list 'as (:e v) 'usize)) (ty-form t)) :t t :fx (:fx v)}
     (and (= 'bool s) (ptr-t? t)) {:e (list 'as (list 'as (:e v) 'usize) (ty-form t)) :t t :fx (:fx v)}
     (and (ptr-t? s) (int-t? t)) {:e (if (= t 'usize) (list 'as (:e v) 'usize) (list 'as (list 'as (:e v) 'usize) t)) :t t :fx (:fx v)}
@@ -1112,7 +1125,7 @@
             _ (when (and nan? (not (and (:str (first args)) (= "" (:str (first args)))))) (machine! :builtin (str b " of a payload")))
             bits (if f? (if nan? 0x7fc00000 0x7f800000) (if nan? 0x7ff8000000000000 0x7ff0000000000000))]
         {:e (list (symbol (str t) "from_bits") (list :lit bits (if f? 'u32 'u64))) :t t})
-      ("__builtin_abort" "__builtin_trap")
+      ("__builtin_abort" "__builtin_trap" "__builtin_unreachable")
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
@@ -1213,7 +1226,7 @@
 (defn- cmp-value [h x y a]
   (let [ot (scalar-t (or (:c.op-type a) (:c.type a)))
         x (to-int x ot) y (to-int y ot)]
-    (if (and (some? (:c x)) (some? (:c y)))
+    (if (and (some? (:c x)) (some? (:c y)) (not (some #(and (float? %) (Double/isNaN (double %))) [(:c x) (:c y)])))
       (let [r (compare (:c x) (:c y))]
         (lit (if (case h < (neg? r) > (pos? r) <= (<= r 0) >= (>= r 0) == (zero? r) != (not (zero? r))) 1 0) 'i32))
       {:e (list h (:e x) (:e y)) :t 'bool :fx (fx x y)})))

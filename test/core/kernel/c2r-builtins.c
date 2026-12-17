@@ -3,7 +3,8 @@
    not fit: gcc's "Integer Overflow Builtins", ci's builder's overflow-call), in i128 and, for two unsigned 64-bit factors, in
    u128; __builtin_X that is the library's X (strncpy, memcpy, strlen: musl's, as ci's builder calls them); float constants at
    FLT_MAX, rounded once to f32 with no range check (pr39228); the classifications and quiet comparisons as ci's natives (each
-   operand as a double), __builtin_prefetch's arguments evaluated for their effects alone. Arbace's own, EPL-1.0. */
+   operand as a double), __builtin_prefetch's arguments evaluated for their effects alone, NaN and infinity constants
+   by their bits, __builtin_unreachable as abort. Arbace's own, EPL-1.0. */
 #include <stdio.h>
 
 static int note(int x) { printf("note %d\n", x); return x; }
@@ -42,5 +43,7 @@ int main(void) {
   printf("cmp %d %d %d %d %d %d %d\n", __builtin_isunordered(nan, dm), __builtin_isunordered(fm, i), __builtin_isgreater(dm, fm),
          __builtin_isgreaterequal(nan, nan), __builtin_isless(i, dm), __builtin_islessequal(fn, dm), __builtin_islessgreater(fm, dm));
   __builtin_prefetch(&dst[note(5)]);
+  printf("const %d %d %d\n", __builtin_isnan(0.0 / 0.0), __builtin_isinf(-1.0f / 0.0f), 1.0 / 0.0 > 1e308);
+  if (i == 12345) __builtin_unreachable();
   return 0;
 }
