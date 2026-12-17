@@ -30,13 +30,14 @@ the run ends, the message on the standard error.\n"
 (go/type Array "Array is an obj.array-new's managed array.\n" (struct ^{:tag (slice any)} V))
 
 (go/type promptMark "promptMark is a dc.prompt's frame: its tag, the wind list and handler stack where it stands, its coroutine
-on the one-shot route (nil: on the machine's frames).\n"
-  (struct ^string tag ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^{:tag (* coro)} co))
+on the one-shot route (nil: on the machine's frames); dead once an abort left it on that route (coro.ae).\n"
+  (struct ^string tag ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^{:tag (* coro)} co ^bool dead))
 
 (go/type DCont "DCont is a dc.capture's continuation: the frames from the capture's to its prompt (p, not included), the wind
-list and handler stack there; one: :shots :one, used once resumed; on the one-shot route, its coroutines.\n"
+list and handler stack there; one: :shots :one, used once resumed; on the one-shot route, its prompt's coroutine and the prompt's
+wind list and handler stack at the capture (pw, ph).\n"
   (struct ^{:tag (* scm/K)} top ^{:tag (* scm/K)} p ^{:tag (* scm/Wind)} w ^{:tag (* scm/Hs)} h ^bool one ^bool used
-          ^{:tag (slice (* coro))} cos))
+          ^{:tag (slice (* coro))} cos ^{:tag (* scm/Wind)} pw ^{:tag (* scm/Hs)} ph))
 
 (go/type clauseNode "clauseNode is a function's body as si's machine runs it: a closure's clause, a wind's region, a thunk's.\n"
   (struct ^{:tag (* fnc)} fn))
@@ -129,7 +130,7 @@ copied when the frame is resumed a second time).\n"
 
 (go/func findPrompt "findPrompt is the nearest prompt frame of tag on frames k.\n" ^{:tag (* scm/K)} [^{:tag (* scm/K)} k ^string tag]
   (for [x k] (!= x nil) (set! x (.-Next x))
-    (when [(values pm ok) (assert (* promptMark) (.-A x))] (and ok (== (.-tag pm) tag))
+    (when [(values pm ok) (assert (* promptMark) (.-A x))] (and ok (== (.-tag pm) tag) (not (.-dead pm)))
       (return x)))
   (trap "no prompt tagged %q" tag)
   nil)
@@ -462,6 +463,7 @@ text, libs its library path), the libraries' units, their install in psyntax (th
 then the program's. cmdline is (command-line); the exit status, as scm.Report gives it.\n"
   ^int [^{:tag (* Unit)} u ^string pp ^{:tag (slice string)} libs ^{:tag (slice string)} cmdline]
   (set! scm/CommandLine cmdline)
+  (set! coroTags (.-CoroTags u))
   (scm/GCTune)
   (let [m (scm/NewM)
         n (len (.-Units u))
@@ -486,7 +488,7 @@ then the program's. cmdline is (command-line); the exit status, as scm.Report gi
                  (runUnit m (aget (.-Units u) (- n 1)))))]
     (when (!= scm/AtExit nil)
       (scm/AtExit))
-    (ReleaseCoroutines)
+    (ReleaseCoroutines m)
     status))
 
 (go/func Refused "Refused is the first refusal among u's units (the dumper's :refused), else empty.\n" ^string [^{:tag (* Unit)} u]

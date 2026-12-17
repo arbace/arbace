@@ -41,14 +41,15 @@ finds.\n"
           ^{:tag (slice (* fnc))} Forms ^{:tag (slice (* fnc))} Visit ^{:tag (slice (* opc))} locs))
 
 (go/type Unit "Unit is a loaded unit: its dumped units in order, the program's settings, whether psyntax runs beside it (a late
-constant or a psyntax location, as si's AOT decides), and its count of operations.\n"
-  (struct ^{:tag (slice (* SUnit))} Units ^bool R7RS ^bool ExpSign ^bool NeedsPsyntax ^int Ops))
+constant or a psyntax location, as si's AOT decides), its count of operations, and the tags of the one-shot route (CoroTags:
+those every capture of the unit takes :one, §19.3).\n"
+  (struct ^{:tag (slice (* SUnit))} Units ^bool R7RS ^bool ExpSign ^bool NeedsPsyntax ^int Ops ^{:tag (map string bool)} CoroTags))
 
 (go/type defsite (struct ^{:tag (* fnc)} fn ^int slot ^{:tag (* blk)} b ^int i))
 (go/type usesite (struct ^{:tag (* blk)} b ^int i))
 
 (go/type loader (struct ^{:tag (map string defsite)} defs ^{:tag (map string (slice usesite))} uses ^{:tag (* SUnit)} u
-                        ^{:tag (* Unit)} unit ^{:tag (slice (* blk))} blocks))
+                        ^{:tag (* Unit)} unit ^{:tag (slice (* blk))} blocks ^{:tag (map string int)} shots))
 
 (go/type form "form is an operation's text: results, name, operands, regions, attributes.\n"
   (struct ^{:tag (slice string)} res ^string name ^{:tag (slice string)} args ^{:tag (slice any)} regions ^Map attrs))
@@ -129,7 +130,8 @@ constant or a psyntax location, as si's AOT decides), and its count of operation
   (let [(values forms rerr) (Read s)]
     (when (!= rerr nil)
       (return nil rerr))
-    (let [l (addr (lit loader :defs (make (map string defsite)) :uses (make (map string (slice usesite))) :unit (addr (lit Unit))))]
+    (let [l (addr (lit loader :defs (make (map string defsite)) :uses (make (map string (slice usesite))) :unit (addr (lit Unit))
+                       :shots (make (map string int))))]
       (range [_ x forms]
         (let [(values lx ok) (assert List x)]
           (when (and ok (> (len lx) 0) (== (aget lx 0) (conv any (conv Sym "op"))))
@@ -144,6 +146,10 @@ constant or a psyntax location, as si's AOT decides), and its count of operation
       (when (== (len (.-Units (.-unit l))) 0)
         (fail "no unit.scheme"))
       (.analyse l)
+      (set! (.-CoroTags (.-unit l)) (make (map string bool)))
+      (range [t sh (.-shots l)]
+        (when (== sh 1)
+          (aset (.-CoroTags (.-unit l)) t true)))
       (return (.-unit l) nil))))
 
 (go/method unitOf ^{:tag (* SUnit)} [^{:tag (* loader)} l ^form o]
@@ -382,6 +388,10 @@ steps; parent the block its yield returns into (nil: the machine).\n"
           (default (fail "dc.capture: :shots :one or :multi")))
         (when (== (.-s c) "")
           (fail "dc.capture: no :tag"))
+        ;; the tag's shots: 1 every capture :one, 2 or 3 some :multi
+        (if (== (.-n c) 1)
+          (aset (.-shots l) (.-s c) (bit-or (aget (.-shots l) (.-s c)) 1))
+          (aset (.-shots l) (.-s c) (bit-or (aget (.-shots l) (.-s c)) 2)))
         (let [rb (.region l (aget rs 0) f nil 0 0 false)]
           (when (!= (len (.-args rb)) 1)
             (fail "dc.capture: its region's block takes one argument, the continuation"))

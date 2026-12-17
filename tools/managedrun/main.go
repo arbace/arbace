@@ -5,6 +5,8 @@
 // --lib its library path. The status is the program's (scm.Report's: 255 an uncaught raise, (exit n)'s n); a unit refused
 // (by the evaluator, or a unit the dumper refused) "managedrun: refused: ..." with status 3, as si's AOT refuses; a trap of the
 // dialects "managedrun: trap: ..." with status 72; managedrun's own failures "managedrun: internal: ..." with status 70.
+// --one-shot heap runs every capture on the machine's heap frames (the one-shot route off: its tags' prompts too), the route
+// the evaluator takes for :multi tags; the default puts the tags whose captures are all :one on iter.Pull's coroutines.
 package main
 
 import (
@@ -21,16 +23,19 @@ func main() {
 	args := os.Args[1:]
 	pp := ""
 	var libs []string
-	for len(args) > 1 && (args[0] == "--pp" || args[0] == "--lib") {
+	heap := false
+	for len(args) > 1 && (args[0] == "--pp" || args[0] == "--lib" || args[0] == "--one-shot") {
 		if args[0] == "--pp" {
 			pp = args[1]
+		} else if args[0] == "--one-shot" {
+			heap = args[1] == "heap"
 		} else {
 			libs = append(libs, args[1])
 		}
 		args = args[2:]
 	}
 	if len(args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: managedrun [--pp PSYNTAX.ss] [--lib DIR]... UNIT FILE [ARG...]")
+		fmt.Fprintln(os.Stderr, "usage: managedrun [--pp PSYNTAX.ss] [--lib DIR]... [--one-shot heap|coro] UNIT FILE [ARG...]")
 		os.Exit(70)
 	}
 	text, err := os.ReadFile(args[0])
@@ -42,6 +47,9 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "managedrun: refused: %v\n", err)
 		os.Exit(3)
+	}
+	if heap {
+		u.CoroTags = nil
 	}
 	if r := coremanaged.Refused(u); r != "" {
 		fmt.Fprintf(os.Stderr, "managedrun: refused: the dumper refused a unit: %s\n", r)

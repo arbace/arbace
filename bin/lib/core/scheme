@@ -80,15 +80,16 @@ run_scheme() {
   rm -rf "$w"; mkdir -p "$w/dumps" "$w/log"
   scheme_list "$corpus" "$w" || return 1
   local id d f libs input i=0 st largs nodump=0
-  : > "$w/dumps.list"; : > "$w/no-dump.tsv"; : > "$w/run.tsv"
+  : > "$w/dumps.list"; : > "$w/no-dump.tsv"; : > "$w/run.tsv"; : > "$w/dump-time.tsv"
   while IFS=$'\t' read -r id d f libs input; do
     i=$((i+1)); [ $(( (i-1) % step )) = 0 ] || continue
     if [ -n "$only" ]; then grep -qxF "$id" "$only" || continue; fi
     largs=(); IFS=: read -r -a ls <<< "$libs"; for l in "${ls[@]}"; do largs+=(--lib "$l"); done
     local o=$w/dumps/${id//\//__}.dump lg=$w/log/${id//\//__}
-    st=0
+    st=0; local td=$(date +%s.%N)
     (cd "$d" && timeout "${SI_TIMEOUT:-600}" env GOMEMLIMIT=${SI_GOMEMLIMIT:-1500MiB} GOMAXPROCS=${GOMAXPROCS:-2} \
        "$si" --pp "$pp" "${largs[@]}" --aot-dump "$o" "$f" < /dev/null > "$lg.out" 2> "$lg.err") || st=$?
+    printf '%s\t%s\n' "$id" "$(echo "$td $(date +%s.%N)" | awk '{printf "%.2f", $2-$1}')" >> "$w/dump-time.tsv"
     if [ $st != 0 ] || [ ! -s "$o" ]; then
       printf '%s\tno-dump\tthe expansion fails: status %s: %s\n' "$id" "$st" "$(grep -m1 . "$lg.err" "$lg.out" | head -1)" >> "$w/no-dump.tsv"
       nodump=$((nodump+1)); continue
@@ -111,7 +112,7 @@ scheme_run() {
   arbace_tool -m arbace.kernel.scheme lower-all "$w/core" "@$w/dumps.list" || return 1
   local key; key=managed-$(cut -c1-16 "$root/.tmp/core-managed/key")
   local id d f libs input nm o in lim t0 t1 t2 largs ids=() same=0 n=0 to=${SI_TIMEOUT:-600}
-  printf 'id\tcore_s\tsi_s\tcore_rc\tsi_rc\tsame_out\n' > "$w/time.tsv"
+  printf 'id\tcore_s\tsi_s\tcore_rc\tsi_rc\tsame_out\tdump_s\n' > "$w/time.tsv"
   : > "$w/empty.in"
   while IFS=$'\t' read -r id d f libs input; do
     case $corpus in check) nm=${id//\//__} ;; r7rs) nm=r7rs ;; *) nm=${id#*/} ;; esac
@@ -126,14 +127,22 @@ scheme_run() {
        "$si" --pp "$pp" "${largs[@]}" "$f" < "$in" > "$w/run-si/$nm.out" 2> "$w/run-si/$nm.err"; echo $? > "$w/run-si/$nm.rc") || true
     t2=$(date +%s.%N)
     printf 'key=%s timeout=%s%s\n' "$key" "$to" "$( [ "$corpus" = ecraven ] && echo " count=1")" > "$o.stamp"
-    local s=n; cmp -s "$o.out" "$w/run-si/$nm.out" && cmp -s "$o.rc" "$w/run-si/$nm.rc" && { s=y; same=$((same+1)); }
+    # ecraven's output carries its timings (Elapsed time, CSVLINE): compared without them
+    local s=n
+    if [ "$corpus" = ecraven ]; then
+      cmp -s <(grep -av 'CSVLINE\|[Ee]lapsed' "$o.out") <(grep -av 'CSVLINE\|[Ee]lapsed' "$w/run-si/$nm.out") && cmp -s "$o.rc" "$w/run-si/$nm.rc" && { s=y; same=$((same+1)); }
+    else
+      cmp -s "$o.out" "$w/run-si/$nm.out" && cmp -s "$o.rc" "$w/run-si/$nm.rc" && { s=y; same=$((same+1)); }
+    fi
     n=$((n+1))
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(echo "$t0 $t1" | awk '{printf "%.2f", $2-$1}')" "$(echo "$t1 $t2" | awk '{printf "%.2f", $2-$1}')" \
-      "$(cat "$o.rc")" "$(cat "$w/run-si/$nm.rc")" "$s" >> "$w/time.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(echo "$t0 $t1" | awk '{printf "%.2f", $2-$1}')" "$(echo "$t1 $t2" | awk '{printf "%.2f", $2-$1}')" \
+      "$(cat "$o.rc")" "$(cat "$w/run-si/$nm.rc")" "$s" "$(awk -F'\t' -v i="$id" '$1 == i { print $2 }' "$w/dump-time.tsv")" >> "$w/time.tsv"
     echo "core-kernel scheme --run $id: rc $(cat "$o.rc") (si $(cat "$w/run-si/$nm.rc")), $(tail -1 "$w/time.tsv" | cut -f2) s (si $(tail -1 "$w/time.tsv" | cut -f3) s), stdout and status as si's: $s"
     ids+=(--only "$( [ "$corpus" = check ] && echo "$id" || echo "$nm")")
   done < "$w/run.tsv"
-  awk -F'\t' 'NR > 1 { c += $2; s += $3 } END { printf "core-kernel scheme --run: %d programs, the evaluator %.2f s, si %.2f s (%.2fx)\n", NR-1, c, s, (s > 0 ? c/s : 0) }' "$w/time.tsv"
+  # si's run expands the program first (psyntax on si), the evaluator's starts from the expanded units: si's dump (--aot-dump,
+  # the expansion and the dumper, no run) apart gives si's run less its expansion, roughly
+  awk -F'\t' 'NR > 1 { c += $2; s += $3; d += $7 } END { printf "core-kernel scheme --run: %d programs, the evaluator %.2f s, si %.2f s (%.2fx); si less its dump %.2f s (%.2fx)\n", NR-1, c, s, (s > 0 ? c/s : 0), s-d, (s-d > 0 ? c/(s-d) : 0) }' "$w/time.tsv"
   echo "core-kernel scheme --run: $same of $n runs give si's stdout and status byte for byte"
   case $corpus in
     check) arbace_tool -m arbace.scheme.check judge "$w/run" "${ids[@]}" ;;
