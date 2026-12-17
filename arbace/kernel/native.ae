@@ -9,7 +9,7 @@
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
                          [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
-                         [--no-va-store] [--bits-unsigned]
+                         [--no-va-store] [--bits-unsigned] [--no-vla-sp]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -28,7 +28,9 @@
                           to one takes its slow path, the queue's review); --no-ycopy leaves out the copies of a yield of
                           class f or w into its control's result (a control: the result stale, the judge must reject the run);
                           --no-va-store leaves out va_arg's store of the advanced va_list (a control: the judge must reject);
-                          --bits-unsigned extracts every bit-field by ubfx, a signed one too (a control: the judge must reject)
+                          --bits-unsigned extracts every bit-field by ubfx, a signed one too (a control: the judge must reject);
+                          --no-vla-sp leaves the stack pointer where it was after a VLA's or alloca's allocation (a control:
+                          the next allocation overlaps it, the judge must reject)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -84,7 +86,7 @@
   '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop
      f fl fs fld fst i2f f2i r32 fbin fneg fcmp ftest
      w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f
-     va vastart vaarg bld bst})
+     va vastart vaarg bld bst vlamark vlalloc vlarestore alloca})
 
 (def ^:dynamic *accepted* accepted)
 
@@ -239,6 +241,7 @@
 (def ^:dynamic *ret-f32* false) ; the function being emitted rounds its float result to a float (ci's Code.RetF32)
 (def ^:dynamic *va-store* true) ; va_arg's store of the advanced va_list (false: emit --no-va-store, a control)
 (def ^:dynamic *bits-sign* true) ; a signed bit-field's sbfx (false: emit --bits-unsigned, a control: ubfx for every field)
+(def ^:dynamic *vla-sp* true) ; a VLA's or alloca's new stack pointer stored (false: emit --no-vla-sp, a control)
 (def ^:dynamic *frame* 0)       ; the function being emitted's frame size (ci's Code.FrameSize: its varargs area above it)
 
 (defn- return!
@@ -1353,6 +1356,48 @@
       (exit! (new-exit! :step op end))
       (deflabel! end))))
 
+(defn- vla-op!
+  "ci's VLAs and alloca (queue 692) on the C stack's pointer, the context's word 22 (t.SP at every exit, §15): VlaMarkAt,
+  VlaAllocAt, VlaRestore and AllocaT as ci writes them; an allocation below the stack's lowest address (word 23) is the
+  step, taken before anything is written."
+  [kd as e res]
+  (let [sl (fn [k] (lng (or (get as k) (refuse "native" nil "no attribute " k))))
+        zero-res! (fn [] (when res (let [z (alloc!)] (ins! (list 'movz (X z) (imm 0))) (slot-st! z (slot-of res)) (release! z))))]
+    (case kd
+      vlarestore (let [r (alloc!) skip (label!)]
+                   (slot-ld! r (sl :slot)) (cbz! r skip) (ins! (list 'str (X r) (ctx env-sp))) (deflabel! skip) (release! r)
+                   (zero-res!))
+      vlamark (let [m (alloc!) sp (alloc!) l (alloc!) mark (label!) done (label!)]
+                (slot-ld! m (sl :slot)) (ins! (list 'ldr (X sp) (ctx env-sp)))
+                (cbz! m mark)
+                (slot-ld! l (sl :last)) (ins! (list 'cmp (X sp) (X l))) (bcond! "ne" mark)
+                (ins! (list 'str (X m) (ctx env-sp))) (b! done)
+                (deflabel! mark) (slot-st! sp (sl :slot))
+                (deflabel! done)
+                (release! m) (release! sp) (release! l)
+                (zero-res!))
+      (vlalloc alloca)
+      (let [[n nown] (reg! (gen '($i 0) e {}))
+            sp (alloc!) t (alloc!) slow (slow-label!)]
+        (ins! (list 'ldr (X sp) (ctx env-sp)))
+        (when (= kd 'vlalloc)
+          (let [md (alloc!) skip (label!)]
+            (slot-ld! md (sl :start)) (cbz! md skip)
+            (slot-ld! t (sl :end)) (ins! (list 'cmp (X sp) (X t))) (bcond! "ne" skip)
+            (ins! (list 'mov (X sp) (X md)))
+            (deflabel! skip) (release! md)))
+        (ins! (list 'add (X t) (X n) (imm 15)))
+        (ins! (list 'and (X t) (X t) (imm -16)))
+        (ins! (list 'sub (X t) (X sp) (X t)))
+        (ins! (list 'ldr (X 17) (ctx env-lo)))
+        (ins! (list 'cmp (X t) (X 17)))
+        (bcond! "lo" slow)
+        (when (= kd 'vlalloc)
+          (slot-st! sp (sl :start)) (slot-st! t (sl :end)) (slot-st! t (sl :last)))
+        (when *vla-sp* (ins! (list 'str (X t) (ctx env-sp))))
+        (when res (slot-st! t (slot-of res)))
+        (when nown (release! n)) (release! sp) (release! t)))))
+
 (defn- table-op! [op opts]
   (let [opname (k/op-name op)
         as (or (:attrs opts) {})
@@ -1371,6 +1416,7 @@
       (binding [*slow* (atom nil)]
         (try
           (cond
+            ('#{vlamark vlalloc vlarestore alloca} kd) (vla-op! kd as e res)
             (and res (= :f rcls))
             (let [[d own] (freg! (gen body e {}))]
               (fslot! 'str d (or (get *fregs* res) (refuse "native" nil "the value " res " has no float register")))
@@ -2010,7 +2056,7 @@
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
-                              *bits-sign* (not (some #{"--bits-unsigned"} more))
+                              *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *refuse-fns* (set (some (fn [[a b]] (when (= "--refuse" a) (str/split b #","))) (partition 2 1 more)))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -2032,5 +2078,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] [--bits-unsigned] [--no-vla-sp] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))
