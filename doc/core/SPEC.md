@@ -1856,7 +1856,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
     and LLVM's `+nan(0x..)` text is lowered;
   - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
     equal.
-- **Open:** G6 (no variadic definition in the sample yet) and G7 (taken as the std-linked mode); G9 to G12 closed (below).
+- **Open:** G7 (taken as the std-linked mode); G6, G9 to G12 and G15 closed (below).
 - **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
   rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
   Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
@@ -1893,6 +1893,35 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   greatest (before, a packed union kept its greatest field's alignment). Probe s15 runs; c2r's `gaps` and bin/lib/core/c2r's
   `c2r_live_gaps` no longer name G12; c2r's sample runs test/core/kernel/c2r-packed.c equal (30 equal, 0 judge gaps), and
   torture-execute/strct-pack-2 passes.
+- **G6, closed** at aafd511b9: a C-variadic definition (`unsafe extern "C" fn sum(n: c_int, mut args: ...)`, core::ffi::VaList
+  stable since 1.99.0) did not run: "no body for sum (a method call without its callee: next_arg)". The causes, one a stage:
+  lower.ae lowered the `...` (CVarArgs) as an error type, so typeck had no VaList to resolve `next_arg` on; nothing marked the
+  body C-variadic for codegen; and VaList's methods have no body without a record (c2r's vocabulary of core has none). The fix,
+  as rustc at 1.99.1: the `...` stays a parameter of the body, out of the signature's inputs (FnSig::c_variadic), typed
+  `VaList<'_>` by typeck's check_fn and THIR's explicit_params (collect's body-inputs), the body marked; codegen makes it an
+  alloca started by `llvm.va_start` (arg_local_refs), ends it at each return (codegen_return_terminator's `llvm.va_end`),
+  defines the function `(i32, ...)` and calls it so (mono's callee fact carries a local definition's fixed count). VaList's
+  next_arg, clone and Drop::drop are each `#[inline]` and one call of an intrinsic on the same arguments; mono takes them as
+  that call (va_arg, va_copy, va_end) and VaList's drop glue as none, va_end's fallback body being nothing **(DECISION, taken:
+  the bodies' keys are not added to rust-c2r-core, whose 681 the oracle tier judged; adding them, re-exported and judged, is the
+  faithful alternative for a later pack)**. Codegen writes va_arg as LLVM's `va_arg` instruction (rustc_codegen_llvm expands
+  x86-64's SysV read inline over the register save area; LLVM's own instruction is the same read, and the one rsi's lowering
+  takes as C's `va_arg`, ci's) and va_copy as its fallback, a copy of the VaList's bytes. rsi's lowering, under run-built's
+  `*va-list-storage*`: a VaList passed to libc's v* functions (`vprintf(fmt, ap)`, VaList passed indirectly) is its storage's
+  address, so the call passes the va_list the storage holds, ci's pointer. Probe p14 runs in both modes; s20 (next_arg of c_int,
+  c_uint, c_long, c_ulong, c_longlong, c_double and pointers; the callers' C promotions written as casts, rustc refusing f32 and
+  the integers narrower than c_int with E0617; a VaList by value to a Rust and to an `extern "C"` function; clone as va_copy,
+  the original unmoved) runs in both; s21 (musl's vprintf of the definition's VaList, of a copy, and of one forwarded through a
+  Rust function's parameter) runs std-linked, its output the format's text, and aborts in the no_std mode, where vprintf is the
+  abort stub (G7). c2r still refuses a variadic definition before printing (`:variadic-definition`); its printing is a later
+  round's.
+- **G15, closed** at 9704797e3 (found with G6, 2026-12-17): an argument C's default argument promotions would widen, passed to a
+  C-variadic function without its cast (`first(1, x)` with `x: f32`), which rustc refuses (E0617, rustc_hir_typeck's
+  check_argument_types: f16 and f32 to be cast to c_double; i8, i16 and bool to c_int; u8 and u16 to c_uint; a function item to a
+  pointer), ran on rust-front's route. c2r writes the casts (`promoted`); a front that accepts their absence judges nothing of
+  them. The fix: in a run with no record, build's call of a C-variadic callee (a function item's signature) refuses such an
+  argument past the fixed ones with rustc's words, and build-run raises it to the program's refusal, as G10's E0425. Probe s22 (an
+  f32 to a local variadic definition) is its negative control, s20 and p03 its positive ones.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
