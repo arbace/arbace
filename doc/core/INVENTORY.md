@@ -506,8 +506,8 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | control | exceptions | 14 | python (87), jvm (36), js (27), cpp (24), haskell (15), rust (13), ocaml (9), java (8), go (8), clojure (6), scheme (5), wasm (4), llvm (2), mlir (1) |
 | control | flat-unwinding | 4 | cpp (29), llvm (24), rust (9), mlir (4) |
 | control | nonlocal-jump | 4 | llvm (3), c (2), go (1), haskell (1) |
-| control | multi-shot | 4 | haskell (4), scheme (3), ocaml (2), cpp (1) |
-| control | one-shot | 8 | js (12), ocaml (9), python (7), haskell (4), scheme (3), llvm (3), c (2), cpp (1) |
+| control | multi-shot | 2 | haskell (4), scheme (3) |
+| control | one-shot | 8 | js (12), ocaml (9), python (7), scheme (3), llvm (3), c (2), cpp (1), haskell (1) |
 | control | generators | 6 | llvm (41), python (22), mlir (16), js (13), cpp (7), rust (7) |
 | control | green-threads | 3 | haskell (6), mlir (3), ocaml (2) |
 | control | threads | 8 | llvm (4417), mlir (104), clojure (8), go (7), cpp (2), haskell (2), jvm (2), ocaml (1) |
@@ -567,7 +567,7 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | strings | code-points | 2 | scheme (13), python (11) |
 | strings | bytes | 10 | ocaml (30), asm-riscv64 (22), asm-arm64 (19), asm-amd64 (14), python (6), cpp (3), haskell (3), scheme (2), c (1), llvm (1) |
 | strings | char-list | 1 | haskell (1) |
-| concurrency | go-mm | 3 | go (28), haskell (9), asm-amd64 (8) |
+| concurrency | go-mm | 2 | go (28), haskell (9) |
 | concurrency | jmm | 3 | clojure (13), java (2), jvm (2) |
 | concurrency | c11 | 13 | asm-arm64 (516), asm-riscv64 (301), wasm (67), asm-amd64 (57), mlir (53), llvm (36), haskell (34), ocaml (10), cpp (6), clojure (4), js (3), rust (2), c (1) |
 | concurrency | global-lock | 1 | mlir (4) |
@@ -575,7 +575,7 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | concurrency | single-thread | 1 | js (11) |
 | concurrency | event-loop | 1 | js (6) |
 | concurrency | ocaml5 | 1 | ocaml (14) |
-| concurrency | x86-tso | 1 | asm-amd64 (49) |
+| concurrency | x86-tso | 1 | asm-amd64 (57) |
 | concurrency | arm64-mca | 1 | asm-arm64 (516) |
 | concurrency | rvwmo | 1 | asm-riscv64 (299) |
 | undefined | gcc-O0 | 6 | llvm (119), c (14), cpp (13), rust (5), mlir (5), haskell (1) |

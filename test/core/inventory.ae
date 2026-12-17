@@ -477,6 +477,27 @@
 
 (defn- cell [m] (str/join ", " (for [[c n] (sort-by (comp - val) m)] (str (name c) " (" n ")"))))
 
+;; values of one axis that exclude others (D4 brief, "Inconsistencies", CR7): an entry naming one drops the values it
+;; excludes that its candidates' defaults bring (a generator is one-shot), so dc/capture's default :multi-shot does not count OCaml's one-shot effect captures
+;; or C++'s coroutine frame, whose entries say :one-shot or :generators
+(def excludes {:control {:one-shot #{:multi-shot} :multi-shot #{:one-shot} :generators #{:multi-shot}}})
+
+(defn entry-axes
+  "An entry's axes: its candidates' defaults merged (a union of values), then its own, except that a value the entry names
+  drops the values it excludes (excludes) that the defaults bring."
+  [cands en]
+  (let [as-set (fn [v] (if (keyword? v) #{v} (set v)))
+        dflt (apply merge-with (fn [a b] (into (as-set a) (as-set b))) (keep #(get-in cands [:ops % :axes]) (:ops en)))
+        own (:axes en)
+        dflt (reduce-kv (fn [m a v]
+                          (let [mine (as-set v)
+                                drop (set (mapcat #(get-in excludes [a %]) mine))]
+                            (if (and (contains? m a) (seq drop))
+                              (let [left (remove drop (as-set (m a)))] (if (seq left) (assoc m a (set left)) (dissoc m a)))
+                              m)))
+                        (or dflt {}) (or own {}))]
+    (merge-with (fn [a b] (into (as-set a) (as-set b))) dflt own)))
+
 (defn report
   "the report's generated part, markdown: the counts, the candidates by the crops whose heads lower to them, the axes' values by
   the crops whose heads touch them (an entry's own axes and its candidates'), and the gaps both ways"
@@ -498,8 +519,7 @@
                      {} rows)
         touch (reduce (fn [m {:keys [crop covers]}]
                         (reduce (fn [m [_ en]]
-                                  (let [ax (apply merge-with (fn [a b] (into (if (keyword? a) #{a} (set a)) (if (keyword? b) [b] b)))
-                                                  (concat (keep #(get-in cands [:ops % :axes]) (:ops en)) [(:axes en)]))]
+                                  (let [ax (entry-axes cands en)]
                                     (reduce (fn [m [a v]] (reduce #(update-in %1 [[a %2] crop] (fnil inc 0)) m (if (keyword? v) [v] v)))
                                             m ax)))
                                 m covers))
