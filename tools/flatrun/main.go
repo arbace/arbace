@@ -10,7 +10,9 @@
 // one ticking every millisecond, and writes on the standard error their longest wait; --native-poll-budget N sets the back
 // edges' countdown (coreflat.PollBudget; a huge one disables the poll, the control), --native-yield return a yield without
 // runtime.Gosched. --native-calls off: every call of a native function its evaluator step (no native call within the unit,
-// BACKEND-PILOT.md §15; the comparison).
+// BACKEND-PILOT.md §15; the comparison). --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
+// check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
+// it, on any host; one line a refused function, then the counts, status 0 when every function passed, 1 when not.
 package main
 
 import (
@@ -21,6 +23,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +46,22 @@ func main() {
 	nodes, env := false, false
 	native, report := "", ""
 	gcProbe := false
+	if len(args) == 2 && args[0] == "--native-check" {
+		itext, err := os.ReadFile(args[1])
+		if err != nil {
+			internal(nil, "%v", err)
+		}
+		im, err := coreflat.ParseNative(string(itext))
+		if err != nil {
+			internal(nil, "%v", err)
+		}
+		r := im.CheckAll()
+		fmt.Print(r)
+		if strings.Contains(r, "\trefused\t") {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls") {
 		switch args[0] {

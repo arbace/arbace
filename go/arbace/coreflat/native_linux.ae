@@ -1,10 +1,11 @@
-;; coreflat: the native image's region and entry on linux/arm64 (doc/core/BACKEND-PILOT.md, CR12-P1 (a), CR12-P2 (a)): an anonymous
-;; private mapping written, then made read-only and executable by mprotect (wazero's method: internal/platform/mmap_linux.go,
-;; mmap_unix.go at 403749ff39e0dfbbee107d16f784595c16dfcae2), Linux making the caches coherent when the page first becomes
-;; executable; a function called through a Go function value whose code pointer is its entry (Go's ABIInternal on arm64: the
-;; context in R0, the exit code in R0, R18 and R26-R30 and SP the caller's), no assembly and no cgo.
-(in-ns 'go.arbace.coreflat) (go/file "native_linux.go" :build ["//go:build linux && arm64"] :imports [
-    [binary "encoding/binary"]
+;; coreflat: the native image's region and entry on linux, arm64 and amd64 (doc/core/BACKEND-PILOT.md, CR12-P1 (a), CR12-P2 (a),
+;; CR12-A10 (a)): an anonymous private mapping written, then made read-only and executable by mprotect (wazero's method:
+;; internal/platform/mmap_linux.go, mmap_unix.go at 403749ff39e0dfbbee107d16f784595c16dfcae2), Linux making the caches coherent
+;; when the page first becomes executable on arm64; the region's rest filled with the ISA's fill (amd64's int3); a function called
+;; through a Go function value whose code pointer is its entry (Go's ABIInternal: on arm64 the context in R0, the exit code in
+;; R0, R18 and R26-R30 and SP the caller's; on amd64 the context in RAX, the exit code in RAX, RSP, RBP, R14 and X15 the
+;; caller's), no assembly and no cgo.
+(in-ns 'go.arbace.coreflat) (go/file "native_linux.go" :build ["//go:build linux && (arm64 || amd64)"] :imports [
     [syscall "syscall"]
     [unsafe "unsafe"]])
 
@@ -12,14 +13,15 @@
 
 (go/var ^{:tag (slice (slice byte)) :doc "regions keeps the mapped regions (never unmapped while the program runs).\n"} regions)
 
-(go/func mapCode "mapCode maps the words into a fresh executable region: its address.\n" [^{:tag (slice uint32)} words] :results [uintptr error]
-  (let [n (* 4 (len words))
+(go/func mapCode "mapCode maps the code into a fresh executable region, its rest the byte fill: its address.\n" [^{:tag (slice byte)} code ^byte fill] :results [uintptr error]
+  (let [n (len code)
         size (bit-and-not (+ n 65535) 65535)
         (values b err) (syscall/Mmap -1 0 size (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON))]
     (when (!= err nil)
       (return 0 err))
-    (range [i w words]
-      (.PutUint32 binary/LittleEndian (subslice b (* 4 i)) w))
+    (copy b code)
+    (range [i _ (subslice b n)]
+      (aset b (+ n i) fill))
     (when [err (syscall/Mprotect b (bit-or syscall/PROT_READ syscall/PROT_EXEC))] (!= err nil)
       (return 0 err))
     (set! regions (append regions b))

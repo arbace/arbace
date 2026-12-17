@@ -1,0 +1,181 @@
+;; coreflat: the native image's checks on amd64 (doc/core/BACKEND-PILOT.md §17; CR12-A8 (a), CR12-A9 (a)): one sweep of x86i's
+;; decoder over a function's bytes, each instruction at its recorded offset, of its recorded length and with the matcher's MCInst
+;; text the image records (x86i's Inst.Text), inside a whitelist of the templates' instructions and amd64's ABI rules (no write
+;; of RSP, RBP, R14 or X15, no RSP- or RBP-based access: no red zone; R15 only in a -buildmode=exe executable); then the boundary
+;; set: every direct branch's target, every RIP-relative lea's, the body's offset, the native entry and every exit's resume an
+;; instruction start of the sweep; a backward branch only a poll's jne (dec r13 before it, mov eax, YIELD and ret after it, the
+;; yield resuming at its target); the native entry the 15-byte poll; the indirect jumps only jmp *%rcx in its three fixed
+;; templates. Pure Go, built on every host (the file's name names no GOARCH): the VM (arm64) checks amd64's images statically
+;; (tools/flatrun --native-check).
+(in-ns 'go.arbace.coreflat) (go/file "check_x86.go" :imports [
+    [fmt "fmt"]
+    [debug "runtime/debug"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [x86i "arbace/x86i"]])
+
+(go/type x86Ins "x86Ins is an amd64 image's instruction: its offset, length, form and the matcher's MCInst text (CR12-A8 (a)).\n" (struct
+    ^{:tag int} Off
+    ^{:tag int} Len
+    ^{:tag string} Form
+    ^{:tag string} Text))
+
+(go/type x86Stats "x86Stats counts what checkX86 checked in a function.\n" (struct
+    ^{:tag int} Insts
+    ^{:tag int} Bytes
+    ^{:tag int} Branches
+    ^{:tag int} Polls
+    ^{:tag int} EntryPolls
+    ^{:tag int} Leas
+    ^{:tag int} Resumes
+    ^{:tag int} Jumps))
+
+(go/var ^{:tag (map string bool) :doc "x86Allowed is the whitelist (CR12-A8 (a)): the instructions amd64's templates emit (arbace.kernel.native.amd64), by\nthe matcher's name. Anything else (push, pop, call, std, syscall, loop, jrcxz, enter, leave, any VEX or EVEX encoding, x87) is\nrefused.\n"} x86Allowed
+  (lit (map string bool)
+    ["ADD64ri32" true] ["ADD64ri8" true] ["ADD64rm" true] ["ADD64rr" true] ["ADDSDrr_Int" true] ["ADDSSrr_Int" true]
+    ["AND32ri" true] ["AND32ri8" true] ["AND64ri32" true] ["AND64ri8" true] ["AND64rr" true] ["AND8rr" true] ["BTC64ri8" true]
+    ["CMP64ri32" true] ["CMP64ri8" true] ["CMP64rm" true] ["CMP64rr" true] ["CQO" true] ["CVTSD2SSrr_Int" true]
+    ["CVTSI642SDrr_Int" true] ["CVTSI642SSrr_Int" true] ["CVTSS2SDrr_Int" true] ["CVTTSD2SI64rr_Int" true]
+    ["CVTTSD2SIrr_Int" true] ["DEC64r" true] ["DIV64r" true] ["DIVSDrr_Int" true] ["IDIV64r" true] ["IMUL64rr" true]
+    ["IMUL64rri32" true] ["IMUL64rri8" true] ["JCC_4" true] ["JMP64r" true] ["JMP_4" true] ["LEA64r" true] ["MOV16mr" true]
+    ["MOV32mi" true] ["MOV32mr" true] ["MOV32ri" true] ["MOV32rm" true] ["MOV32rr" true] ["MOV64mi32" true] ["MOV64mr" true]
+    ["MOV64ri" true] ["MOV64ri32" true] ["MOV64rm" true] ["MOV64rr" true] ["MOV64toPQIrr" true] ["MOV8mi" true] ["MOV8mr" true]
+    ["MOVAPDrr" true] ["MOVPQIto64rr" true] ["MOVSDmr" true] ["MOVSDrm" true] ["MOVSSmr" true] ["MOVSSrm" true]
+    ["MOVSX64rr16" true] ["MOVSX64rr32" true] ["MOVSX64rr8" true] ["MOVZX32rm16" true] ["MOVZX32rm8" true] ["MOVZX32rr16" true]
+    ["MOVZX32rr8" true] ["MULSDrr_Int" true] ["NEG64r" true] ["NOT64r" true] ["OR64ri32" true] ["OR64ri8" true] ["OR64rr" true]
+    ["OR8rr" true] ["RET64" true] ["SAR64r1" true] ["SAR64rCL" true] ["SAR64ri" true] ["SETCCr" true] ["SHL64r1" true]
+    ["SHL64rCL" true] ["SHL64ri" true] ["SHR64r1" true] ["SHR64rCL" true] ["SHR64ri" true] ["SUB64ri32" true] ["SUB64ri8" true]
+    ["SUB64rm" true] ["SUB64rr" true] ["SUBSDrr_Int" true] ["TEST64rr" true] ["UCOMISDrr" true] ["UCOMISSrr" true]
+    ["XOR32rr" true] ["XOR64ri32" true] ["XOR64ri8" true] ["XOR64rr" true]))
+
+(go/var ^{:tag (map string bool) :doc "x86Kept are the registers no template may name (CR12-A1, A5): RSP and RBP (Go's stack and frame pointer: no red zone, no\nframe), R14 (the goroutine), in every width.\n"} x86Kept
+  (lit (map string bool) ["RSP" true] ["ESP" true] ["SP" true] ["SPL" true] ["RBP" true] ["EBP" true] ["BP" true] ["BPL" true]
+    ["R14" true] ["R14D" true] ["R14W" true] ["R14B" true]))
+
+(go/var ^{:tag (map string bool) :doc "x86R15 are R15's names: a temporary only in a -buildmode=exe executable (CR12-A2 (a)).\n"} x86R15
+  (lit (map string bool) ["R15" true] ["R15D" true] ["R15W" true] ["R15B" true]))
+
+(go/var ^{:tag int :doc "buildExe is 1 when the executable was built with -buildmode=exe, 0 when not, -1 before it was read.\n"} buildExe -1)
+
+(go/func isExe "isExe is whether the executable's build mode is exe (runtime/debug's build information; a static Go program's\ndefault), where R15 is a scratch register of ABIInternal.\n" ^bool []
+  (when (< buildExe 0)
+    (set! buildExe 0)
+    (let [(values bi ok) (debug/ReadBuildInfo)]
+      (when ok
+        (range [_ s (.-Settings bi)]
+          (when (and (== (.-Key s) "-buildmode") (== (.-Value s) "exe"))
+            (set! buildExe 1))))))
+  (return (== buildExe 1)))
+
+(go/func x86Whitelist "x86Whitelist is the instruction's refusal by the whitelist, \"\" when it may run natively.\n" ^string [^{:tag (* x86i/Inst)} d]
+  (when (not (aget x86Allowed (.-Name d)))
+    (return (fmt/Sprintf "%s is not a template's instruction" (.-Name d))))
+  (when (or (.-Lock d) (!= (.-Rep d) 0))
+    (return (fmt/Sprintf "%s with a lock or rep prefix" (.-Name d))))
+  (range [_ m (.-MI d)]
+    (when (aget x86Kept m)
+      (return (fmt/Sprintf "%s names %s (RSP, RBP and R14 are Go's: no red zone, no frame, the goroutine kept)" (.-Name d) m)))
+    (when (and (aget x86R15 m) (not (isExe)))
+      (return (fmt/Sprintf "%s names %s outside a -buildmode=exe executable" (.-Name d) m)))
+    ;; X15 is ABIInternal's zero: read by ucomisd (a comparison with 0), never written
+    (when (and (== m "XMM15") (!= (.-Name d) "UCOMISDrr"))
+      (return (fmt/Sprintf "%s names XMM15 (X15 is Go's zero, only ucomisd reads it)" (.-Name d)))))
+  (return ""))
+
+(go/func x86Rel "x86Rel is a direct branch's displacement (JCC_4, JMP_4: its first MCInst operand), ok false for any other instruction.\n" [^{:tag (* x86i/Inst)} d] :results [int bool]
+  (when (or (and (!= (.-Name d) "JCC_4") (!= (.-Name d) "JMP_4")) (== (len (.-MI d)) 0))
+    (return 0 false))
+  (let [(values n err) (strconv/Atoi (aget (.-MI d) 0))]
+    (return n (== err nil))))
+
+(go/func x86Yield "x86Yield is the yield exit's code of the instruction text t, mov eax, CODE (MOV32ri EAX CODE), -1 for another.\n" ^int [^string t]
+  (when (not (strings/HasPrefix t "MOV32ri EAX "))
+    (return -1))
+  (let [(values n err) (strconv/Atoi (strings/TrimPrefix t "MOV32ri EAX "))]
+    (when (!= err nil)
+      (return -1))
+    (return n)))
+
+(go/func isYieldTo "isYieldTo is whether the exit code is a yield of f resuming at off.\n" ^bool [^{:tag (* nativeFn)} f ^int code ^int off]
+  (let [k (- code 2)]
+    (return (and (>= k 0) (< k (len (.-Exits f))) (.-Yield (aget (.-Exits f) k)) (== (conv int (.-Resume (aget (.-Exits f) k))) off)))))
+
+(go/func checkX86 "checkX86 is amd64's check of a function (CR12-A8 (a), A9 (a)): its refusal, \"\" when it passed, and what it counted.\n" [^{:tag (* nativeFn)} f] :results [string x86Stats]
+  (let [^x86Stats st (zero x86Stats)
+        code (.-Code f)
+        ins (.-Insts f)
+        ds (make (slice (* x86i/Inst)) (len ins))
+        starts (make (map int int))
+        pos 0]
+    ;; the sweep: each instruction decoded where the previous one ended, its length and its text the image's
+    (range [i in ins]
+      (when (!= (.-Off in) pos)
+        (return (fmt/Sprintf "boundary: instruction %d at %d, the sweep at %d" i (.-Off in) pos) st))
+      (when (or (<= (.-Len in) 0) (> (+ pos (.-Len in)) (len code)))
+        (return (fmt/Sprintf "decode: instruction %d at %d: its length %d past the code" i pos (.-Len in)) st))
+      (let [(values d r) (x86i/Decode (subslice code pos) true)]
+        (when (!= r x86i/DecOK)
+          (return (fmt/Sprintf "decode: instruction %d at %d (%s): x86i refuses it (%d)" i pos (.-Text in) r) st))
+        (when (!= (conv int (.-Len d)) (.-Len in))
+          (return (fmt/Sprintf "decode: instruction %d at %d (%s): x86i reads %d bytes, the image %d" i pos (.-Text in) (.-Len d) (.-Len in)) st))
+        (when [t (.Text d)] (!= t (.-Text in))
+          (return (fmt/Sprintf "decode: instruction %d at %d is %s, not its text %s (%s)" i pos t (.-Text in) (.-Form in)) st))
+        (when [w (x86Whitelist d)] (!= w "")
+          (return (fmt/Sprintf "whitelist: instruction %d at %d: %s" i pos w) st))
+        (aset ds i d)
+        (aset starts pos (+ i 1))
+        (set! pos (+ pos (.-Len in)))))
+    (when (!= pos (len code))
+      (return (fmt/Sprintf "boundary: the sweep ends at %d, the code at %d" pos (len code)) st))
+    (set! (.-Insts st) (len ins))
+    (set! (.-Bytes st) (len code))
+    (let [isStart (fn ^bool [^int off] (return (> (aget starts off) 0)))
+          textAt (fn ^string [^int i] (when (or (< i 0) (>= i (len ins))) (return "")) (return (.-Text (aget ins i))))]
+      (range [i d ds]
+        (let [off (.-Off (aget ins i))
+              end (+ off (.-Len (aget ins i)))]
+          ;; a direct branch: its target an instruction start; a backward one a poll's jne
+          (when [(values rel ok) (x86Rel d)] ok
+            (let [target (+ end rel)]
+              (inc! (.-Branches st))
+              (when (not (isStart target))
+                (return (fmt/Sprintf "boundary: instruction %d at %d (%s) jumps to %d, not an instruction's start" i off (.-Text (aget ins i)) target) st))
+              (when (<= target off)
+                (when (or (!= (.-Text (aget ins i)) (fmt/Sprintf "JCC_4 %d 5" rel)) (!= (textAt (- i 1)) "DEC64r R13 R13")
+                          (!= (textAt (+ i 2)) "RET64") (not (isYieldTo f (x86Yield (textAt (+ i 1))) target)))
+                  (return (fmt/Sprintf "poll: instruction %d at %d (%s), a back edge to %d, without its poll" i off (.-Text (aget ins i)) target) st))
+                (inc! (.-Polls st)))))
+          ;; a RIP-relative lea: the prologue's start, a native call's return address
+          (when (and (== (.-Name d) "LEA64r") (>= (len (.-MI d)) 5) (== (aget (.-MI d) 1) "RIP"))
+            (let [(values disp err) (strconv/Atoi (aget (.-MI d) 4))]
+              (when (or (!= err nil) (not (isStart (+ end disp))))
+                (return (fmt/Sprintf "boundary: instruction %d at %d (%s) takes the address %d, not an instruction's start" i off (.-Text (aget ins i)) (+ end disp)) st))
+              (inc! (.-Leas st))))
+          ;; the indirect jumps: jmp *%rcx in its fixed templates only, the instruction before it the prologue's add (RCX the
+          ;; resume offset plus the start), a native call's last context store (RCX the callee's entry from fntab, checked not
+          ;; 0) or a native return's (RCX the record's return address)
+          (when (== (.-Name d) "JMP64r")
+            (let [p (textAt (- i 1))]
+              (when (or (!= (.Text d) "JMP64r RCX")
+                        (not (or (== p "ADD64rr RCX RCX RDX") (== p "MOV64mr RBX 1 - 160 - R12") (== p "MOV64mr RBX 1 - 200 - RAX")
+                                 (== p "MOV64mr RBX 1 - 200 - RDX"))))
+                (return (fmt/Sprintf "jump: instruction %d at %d (%s after %s) outside its fixed templates" i off (.Text d) p) st))
+              (inc! (.-Jumps st)))))))
+    ;; the body, the native entry and every exit's resume offset: instruction starts
+    (when (== (aget starts (.-Body f)) 0)
+      (return (fmt/Sprintf "boundary: the body's offset %d is not an instruction's start" (.-Body f)) st))
+    (range [_ x (.-Exits f)]
+      (when (not (.-Ret x))
+        (when (== (aget starts (conv int (.-Resume x))) 0)
+          (return (fmt/Sprintf "boundary: exit %d resumes at %d, not an instruction's start" (.-Code x) (.-Resume x)) st))
+        (inc! (.-Resumes st))))
+    ;; the native entry (§15, P11 (c)): dec r13, jne over the yield, mov eax, YIELD, ret, the yield resuming after it (15 bytes)
+    (when (>= (.-NEntry f) 0)
+      (let [k (- (aget starts (.-NEntry f)) 1)]
+        (when (or (< k 0) (> (+ k 3) (- (len ins) 1)) (!= (.-Text (aget ins k)) "DEC64r R13 R13") (!= (.-Text (aget ins (+ k 1))) "JCC_4 6 5")
+                  (!= (.-Text (aget ins (+ k 3))) "RET64"))
+          (return (fmt/Sprintf "poll: the native entry at %d without its poll" (.-NEntry f)) st))
+        (when (not (isYieldTo f (x86Yield (.-Text (aget ins (+ k 2)))) (+ (.-NEntry f) 15)))
+          (return (fmt/Sprintf "poll: the native entry's yield (%s) is not a yield resuming after it" (.-Text (aget ins (+ k 2)))) st))
+        (inc! (.-EntryPolls st))))
+    (return "" st)))
