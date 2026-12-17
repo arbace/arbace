@@ -469,17 +469,34 @@
             fixed (into {} (for [c clauses :when (not (:rest c))] [(:req c) c]))
             variadic (first (filter :rest clauses))
             limit (inc (apply max 0 (map :req clauses)))
-            fname (try (arbace.lang.Compiler/demunge (str (:class a))) (catch Throwable _ (str (:class a))))]
-        (fn [^objects fr]
-          (aset fr (int r)
-                (let [parent fr]
-                  (fn closure [& args]
-                    (let [n (bounded-count limit args)
-                          c (or (get fixed n) (when (and variadic (>= n (:req variadic))) variadic))]
-                      (if c
-                        ((:invoke c) parent closure args)
-                        (throw (arbace.lang.ArityException. (int (count args)) ^String fname)))))))
-          nil))
+            fname (try (arbace.lang.Compiler/demunge (str (:class a))) (catch Throwable _ (str (:class a))))
+            mk (fn [parent]
+                 (fn closure [& args]
+                   (let [n (bounded-count limit args)
+                         c (or (get fixed n) (when (and variadic (>= n (:req variadic))) variadic))]
+                     (if c
+                       ((:invoke c) parent closure args)
+                       (throw (arbace.lang.ArityException. (int (count args)) ^String fname))))))]
+        ;; its captures the values at its making (CR9-39 (b)): inside a loop of its function, whose continue writes the
+        ;; loop's arguments again, a copy of the frame; elsewhere the live frame, each of whose slots is written once a
+        ;; call before the closure can read it. A letfn's cells are shared by the copies (CR9-40). The control live-frame:
+        ;; the live frame always (queue 709's finding, the closures of a loop seeing its later values).
+        (if (and (:loop cx) (not (:live-frame cx)))
+          (fn [^objects fr] (aset fr (int r) (mk (aclone fr))) nil)
+          (fn [^objects fr] (aset fr (int r) (mk fr)) nil)))
+
+      ;; a letfn's cells (CR9-40): an array of one element, never a value the unit's code sees
+      "place.cell"
+      (let [x (first rd)]
+        (fn [^objects fr] (aset fr (int r) (let [^objects c (object-array 1)] (when x (aset c 0 (x fr))) c)) nil))
+
+      "place.cell-get"
+      (let [x (first rd)]
+        (fn [^objects fr] (aset fr (int r) (aget ^objects (x fr) 0)) nil))
+
+      "place.cell-set"
+      (let [x (first rd) v (second rd)]
+        (fn [^objects fr] (aset ^objects (x fr) 0 (v fr)) (when r (aset fr (int r) nil)) nil))
 
       (refuse "no step for " nm)))))
 
@@ -529,7 +546,8 @@
       v)))
 
 (defn load-unit
-  "Unit text t (one unit.clojure) loaded: {:name NS :forms [RUN ...] :globals {NAME VAR}}; mode :private or :install."
+  "Unit text t (one unit.clojure) loaded: {:name NS :forms [RUN ...] :globals {NAME VAR}}; mode :private or :install, or
+  :live-frame, :private under the control live-frame (CR9-39; also ARBACE_CORE_CONTROL=live-frame, whatever the mode)."
   [root ^String t mode]
   (let [u (k/read-unit t)
         _ (when (seq (:problems u)) (refuse "the unit: " (first (:problems u))))
@@ -546,9 +564,9 @@
                                        ;; named, not interned: it prints as the runtime's does (CR9-33); a dynamic var the
                                        ;; runtime's own, so that a binding of its name (a macro's expansion, a caller's) is
                                        ;; the one the unit's code sees (CR9-37)
-                                       :private (if (contains? dynamic nm) (interned nm) (private-var nm))
+                                       (:private :live-frame) (if (contains? dynamic nm) (interned nm) (private-var nm))
                                        :install (interned nm))])))
-        cx {:defs defs :globals globals}
+        cx {:defs defs :globals globals :live-frame (or (= mode :live-frame) (= "live-frame" (System/getenv "ARBACE_CORE_CONTROL")))}
         forms (mapv (fn [rg]
                       (let [fs (new-fs nil)
                             res (def-slot! fs ::result)
@@ -928,9 +946,12 @@
         (let [cf (compile-java-fn cx (region-block (first regs)))
               mk (lazy #((:lambda w) a))
               inv (:invoke cf)]
-          (fn [^objects fr]
-            (let [parent (aclone fr)]
-              (put fr ((mk) (fn [& args] (inv parent (object-array args)))))))))
+          ;; the control live-frame (CR9-39): the live frame, as CR9's closures kept it before queue 712
+          (if (:live-frame cx)
+            (fn [^objects fr] (put fr ((mk) (fn [& args] (inv fr (object-array args))))))
+            (fn [^objects fr]
+              (let [parent (aclone fr)]
+                (put fr ((mk) (fn [& args] (inv parent (object-array args))))))))))
 
       nil)))
 
@@ -943,7 +964,8 @@
         uops (filter #(and (k/op? %) (= 'unit.java (k/op-name %))) (:forms u))
         _ (when-not (= 1 (count uops)) (refuse "one unit.java expected, " (count uops) " found"))
         uop (first uops)
-        cx {:defs (ctl/defs root) :globals (atom {}) :world w :java true}
+        cx {:defs (ctl/defs root) :globals (atom {}) :world w :java true
+            :live-frame (= "live-frame" (System/getenv "ARBACE_CORE_CONTROL"))}
         fns (mapv (fn [rg] (let [cf (compile-java-fn (assoc cx :fs nil) (region-block rg)) inv (:invoke cf)]
                              (fn [^objects args] (inv nil args))))
                   (regions-of uop))]

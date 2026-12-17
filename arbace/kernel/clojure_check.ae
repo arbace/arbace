@@ -20,6 +20,9 @@
   and c2j's per probe, the test file run on its roots, the controls found on it. --bench: the probes run on c2j's roots,
   corejrt.ae's and the twin's, three rounds interleaved, each one's least time.
 
+  Closures made in loops (queue 712, SPEC §21.12): loop-forms lowered in the namespace, each over one of its targets, against
+  the closure compiler's forms over c2j's target; the control live-frame (load-unit's mode :live-frame) found by them.
+
   -main check ROOT NS TEST OUT PIN [--twin] [--bench]   the whole check, its files in OUT (TEST, PIN: - for none, or files
                                                         separated by commas, a pin a test file); exit 1 on a failure"
   (:require [arbace.kernel :as k]
@@ -631,6 +634,74 @@
     "arbace.uuid" (uuid-probes)
     []))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; closures made in loops (queue 712, CR9-39, CR9-40): forms lowered in the namespace checked, each a fn of g, a fn of the
+;; loop's variable calling one of the namespace's targets (the side's own value); the reference the closure compiler's eval
+;; of the form applied to c2j's target, the core's the form lowered onto the core applied to the core's target. Each makes
+;; closures in a loop and calls them after the loop has moved on.
+
+(def loop-forms
+  [["loop-recur" "loop/recur, a fn over the loop's variable"
+    '(fn [g] (loop [i 0 acc []] (if (< i 3) (recur (inc i) (conj acc (fn [] (g i)))) (mapv #(%) acc))))]
+   ["fn-recur" "a fn's recur to its parameters, a fn over them"
+    '(fn [g] ((fn [i acc] (if (< i 3) (recur (inc i) (conj acc (fn [] [i (g i)]))) (mapv #(%) acc))) 0 []))]
+   ["doseq" "doseq building fns (its chunked loop)"
+    '(fn [g] (let [fs (atom [])] (doseq [i (range 4)] (swap! fs conj (fn [x] [x (g i)]))) (mapv #(% :x) @fs)))]
+   ["for" "for building fns, two bindings"
+    '(fn [g] (mapv #(%) (vec (for [i (range 3) j (range 2)] (fn [] [(g i) j])))))]
+   ["letfn" "a letfn in a loop, its fns mutually recursive and over the loop's variable"
+    '(fn [g] (loop [i 0 acc []]
+               (if (< i 3)
+                 (recur (inc i) (conj acc (letfn [(ev? [n] (if (zero? n) [:even (g i)] (od? (dec n))))
+                                                  (od? [n] (if (zero? n) [:odd i] (ev? (dec n))))]
+                                            ev?)))
+                 (mapv (fn [f] [(f 3) (f 4)]) acc))))]
+   ["shadowed" "a closure over an outer let the loop shadows"
+    '(fn [g] (let [i 7 f (fn [] [i (g 0)])] (loop [i 0 acc [f]] (if (< i 2) (recur (inc i) (conj acc (fn [] [i (f)]))) (mapv #(%) acc)))))]
+   ["nested" "a fn made by a fn in a loop, over the loop's variable"
+    '(fn [g] (loop [i 0 acc []] (if (< i 3) (recur (inc i) (conj acc ((fn [k] (fn [] [k i (g i)])) (* 10 i)))) (mapv #(%) acc))))]])
+
+(def loop-targets
+  "By namespace: its target, and the call of it a loop's variable i makes (t the side's value of the target)."
+  {"arbace.math" ["arbace.math/sqrt" (fn [t i] (t (double i)))]
+   "arbace.string" ["arbace.string/join" (fn [t i] (t "-" (range (inc i))))]
+   "arbace.set" ["arbace.set/union" (fn [t i] (t #{i} #{:a}))]
+   "arbace.walk" ["arbace.walk/stringify-keys" (fn [t i] (t {(keyword (str "k" i)) [i]}))]
+   "cr9.sample" ["cr9.sample/count-down" (fn [t i] (t i))]
+   "arbace.core.protocols" ["arbace.core.protocols/seq-reduce" (fn [t i] (t (range (inc i)) +))]
+   "arbace.instant" ["arbace.instant/leap-year?" (fn [t i] (t (+ 1999 i)))]
+   "arbace.uuid" ["arbace.uuid/default-uuid-reader" (fn [t i] (t (str "f81d4fae-7dec-11d0-a765-00a0c91e6bf" i)))]
+   "arbace.java.io" ["arbace.java.io/as-relative-path" (fn [t i] (t (str "a/" i)))]
+   "arbace.template" ["arbace.template/apply-template" (fn [t i] (t '[x] '(+ x y) [i]))]
+   "arbace.stacktrace" ["arbace.stacktrace/root-cause" (fn [t i] (.getMessage ^Throwable (t (Exception. "o" (Exception. (str "r" i))))))]
+   "arbace.test" ["arbace.test/function?" (fn [t i] (t (nth '[arbace.core/map arbace.core/when no-such arbace.core/inc] i)))]})
+
+(defn- loop-unit
+  "The loop forms lowered in namespace ns-sym: one unit.clojure, a form each (its value the form's fn)."
+  [ns-sym]
+  (binding [cl/*n* (volatile! -1)]
+    (let [rs (mapv (fn [[_ _ f]] (cl/lower-form (cl/analyze ns-sym f) false)) loop-forms)
+          u (list 'op [] 'unit.clojure [] :regions rs
+                  :attrs {:kind "clojure" :name (str ns-sym) :forms (count rs) :setup [] :file "loop-forms"})
+          [fs nid] (k/assign-ids [cl/any-alias u] 1)]
+      (k/print-unit {:header {:next-id nid :source {:crop :clojure :ns (str ns-sym)}} :forms (vec fs)}))))
+
+(defn- loop-outcomes
+  "Each loop form's fn (fns, in loop-forms' order) applied to g, the namespace's target t called as loop-targets says: its
+  outcome; or a refusal's or failure's message for them all."
+  [ns-sym fns t]
+  (let [[_ call] (loop-targets (str ns-sym))
+        g (fn [i] (call t i))]
+    (if (string? fns)
+      (vec (repeat (count loop-forms) (str "unit: " fns)))
+      (binding [*ns* (the-ns ns-sym)] (mapv (fn [f] (outcome f [g])) fns)))))
+
+(defn- loop-run
+  "The loop unit's text t loaded by load and its forms run: their fns, or the refusal's or failure's message."
+  [ns-sym load t]
+  (try (let [lu (load t)] (binding [*ns* (the-ns ns-sym)] (mapv #(%) (:forms lu))))
+       (catch Throwable e (str (.getName (class e)) ": " (.getMessage e)))))
+
 (defn check [root ns-sym test out pin & flags]
   (let [t0 (System/currentTimeMillis)
         flags (set flags)
@@ -745,6 +816,38 @@
                     (sum tests-twin :fail) " fail, " (sum tests-twin :error) " error; each test's verdict "
                     (if (= tests-twin tests-c2j) "c2j's" "NOT c2j's") (when (= tests-twin tests-core) ", and corejrt.ae's")))
           (doseq [[tn r] tests-twin :when (not= r (tests-c2j tn))] (println (str "        " tn ": twin " r ", c2j " (tests-c2j tn)))))))
+    ;; closures made in loops (queue 712): the loop forms in this namespace, on each side, and the control live-frame
+    (let [lt (loop-unit ns-sym)
+          lp (cl/judge-unit root lt)
+          _ (when lp (refuse "the loop unit: " lp))
+          [tn] (loop-targets (str ns-sym))
+          ref-fns (binding [*ns* (the-ns ns-sym)] (mapv (fn [[_ _ f]] (eval f)) loop-forms))
+          lref (loop-outcomes ns-sym ref-fns (get c2j-vals tn))
+          lcore (loop-outcomes ns-sym (loop-run ns-sym load-core lt) (get core tn))
+          ltwin (when tload (loop-outcomes ns-sym (loop-run ns-sym #(tload % :private) lt) (get twin tn)))
+          diffs (fn [xs] (vec (for [[[nm] a b] (map vector loop-forms lref xs) :when (not= a b)] [nm a b])))
+          lref-name (str "the reference's (the forms by the closure compiler, " tn " " refn ")")
+          show (fn [ds] (doseq [[nm a b] (take 3 ds)] (println (str "        " nm ": reference " a ", core " b))))
+          ctl (fn [label load-ctl tv]
+                (let [ds (diffs (loop-outcomes ns-sym (loop-run ns-sym load-ctl lt) tv))]
+                  (say (seq ds) (str "control live-frame" label " (a closure over the live frame, queue 709's finding): "
+                                     (if (seq ds) (str "found, " (count ds) " of " (count loop-forms) " loop probes differ ("
+                                                       (apply str (interpose " " (map first ds))) "), first "
+                                                       (let [[nm a b] (first ds)] (str nm " reference " a " core " b)))
+                                         "NOT found")))))]
+      (spit (str out "/loops.core") lt)
+      (spit (str out "/loops.txt") (apply str (for [[[nm what] a b] (map vector loop-forms lref lcore)] (str nm " (" what ")\n  ref  " a "\n  core " b "\n"))))
+      (when-not (and tn (contains? c2j-vals tn) (contains? core tn)) (say false (str "loop probes: no target " tn " on both sides")))
+      (let [ds (diffs lcore)]
+        (say (empty? ds) (str "loop closures (CR9-39, CR9-40): " (- (count loop-forms) (count ds)) " of " (count loop-forms)
+                              " loop probes equal to " lref-name " (" (apply str (interpose " " (map first loop-forms))) "; loops.txt)"))
+        (show ds))
+      (when ltwin
+        (let [ds (diffs ltwin)]
+          (say (empty? ds) (str "the twin: " (- (count loop-forms) (count ds)) " of " (count loop-forms) " loop probes equal to " lref-name))
+          (show ds)))
+      (ctl "" #(cj/load-unit root % :live-frame) (get core tn))
+      (when tload (ctl " on the twin" #(tload % :live-frame) (get twin tn))))
     ;; the controls
     (let [control (fn [what label run]
                     (if (string? run)
