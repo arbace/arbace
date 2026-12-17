@@ -2,7 +2,7 @@
 // (E0425, cannot find value `missing` in this scope); a front that accepts it runs what rustc rejects. Found by c2r's round 6
 // on pr97421-2 (c2r printed `&raw mut e` with e not printed: c2r's bug, fixed; the front accepted the text and the run faulted
 // at address 0).
-// expect: refused missing
+// expect: refused E0425: cannot find value `missing`
 #![no_std]
 #![no_main]
 unsafe extern "C" {
