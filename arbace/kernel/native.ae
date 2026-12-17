@@ -8,7 +8,7 @@
   holding anything else is refused by the operation's name and runs on the evaluator.
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
-                         [--no-wsync] [--f32-fcvt] [--refuse F,...]
+                         [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -24,7 +24,8 @@
                           --f32-fcvt rounds a float parameter or result of a native call by fcvt alone (queue 692: fcvt quiets a
                           signaling NaN, crt keeps it signaling; a control: the judge must reject the run); --refuse F,...
                           refuses the functions named whole, after the native calls' callees were decided (a control: a call
-                          to one takes its slow path, the queue's review)
+                          to one takes its slow path, the queue's review); --no-ycopy leaves out the copies of a yield of
+                          class f or w into its control's result (a control: the result stale, the judge must reject the run)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -1394,6 +1395,65 @@
 
 (defn- to-slot! [from to] (let [r (alloc!)] (slot-ld! r from) (slot-st! r to) (release! r)))
 
+;; control of class f or w (queue 692, §16): a value region's yield copied into the result's register, a float's slot through
+;; the context's word 25, a wide register's three words (its limbs and their count) through word 26. A wide register's area
+;; holds its value once written, natively or by an exit's copy back, for a type of at most 128 bits; one of more is Go's (the
+;; count 0), so its copy, or one of no known type (a call's), is refused.
+
+(def ^:dynamic *ycopy* true) ; the yields' copies of class f and w (false: emit --no-ycopy, a control: the result stale)
+(def ^:dynamic *wtys* nil) ; an atom: value name -> its wide type (the :ty of the operation that made it, or of the yield copied)
+
+(defn- vslot-of [v]
+  (cond (get *regs* v) [:i (get *regs* v) v]
+        (get *fregs* v) [:f (get *fregs* v) v]
+        (get *wregs* v) [:w (get *wregs* v) v]
+        :else (refuse "native" nil "the value " v " has no register")))
+
+(defn- value-region-v!
+  "A value region's steps, then its yield's register [CLASS K VALUE]."
+  [opname r]
+  (let [ops (region-ops r)
+        y (last ops)]
+    (when-not (and y (= 'scf.yield (k/op-name y)) (= 1 (count (nth y 3))))
+      (refuse opname nil "a value region without its scf.yield"))
+    (binding [*jumps* {} *in-value* true]
+      (doseq [o (butlast ops)] (op! o))
+      (spill-all!))
+    (vslot-of (first (nth y 3)))))
+
+(defn- copy-v!
+  "The register from [CLASS K VALUE] copied into to's, the same class."
+  [opname [c a v] [c2 b res]]
+  (when-not (= c c2) (refuse opname nil "a yield of class " (name c) " for a result of class " (name c2)))
+  (case (if (or *ycopy* (= :i c)) c :none)
+    :none nil
+    :i (to-slot! a b)
+    :f (do (when-not (<= 0 (* 8 (max a b)) 32760) (refuse "native" nil "a float slot too far"))
+           (ins! (list 'ldr (X 17) (ctx env-fslots)))
+           (ins! (list 'ldr (X 16) (mem (X 17) (imm (* 8 a)))))
+           (ins! (list 'str (X 16) (mem (X 17) (imm (* 8 b))))))
+    :w (let [ty (or (get @*wtys* v) (refuse opname nil "a wide yield of no known type"))
+             t (wtype ty)]
+         (when (> (:limbs t) 2) (refuse opname nil "a wide yield of more than 128 bits (" (:name t) ")"))
+         (swap! *wtys* assoc res ty)
+         (let [oa (wslot-off a) ob (wslot-off b)]
+           (ins! (list 'ldr (X 17) (ctx env-wslots)))
+           (doseq [i [0 8 16]]
+             (ins! (list 'ldr (X 16) (mem (X 17) (imm (+ oa i)))))
+             (ins! (list 'str (X 16) (mem (X 17) (imm (+ ob i))))))))))
+
+(defn- value-op!
+  "scf.if, scf.seq or scf.stmt-expr of class f or w: as class i's, the yield copied by its class."
+  [opname rs res args]
+  (let [to (vslot-of res)]
+    (if (= 'scf.if opname)
+      (let [els (label!) end (label!) r (alloc!)]
+        (slot-ld! r (slot-of (first args))) (cbz! r els) (release! r)
+        (copy-v! opname (value-region-v! opname (rs 0)) to) (b! end)
+        (deflabel! els) (copy-v! opname (value-region-v! opname (rs 1)) to)
+        (deflabel! end))
+      (copy-v! opname (value-region-v! opname (rs 0)) to))))
+
 (defn- jump! [opname code]
   (let [code (long code)]
     (cond
@@ -1442,9 +1502,11 @@
         [ocls rcls] (op-sig opts)
         [res] (nth op 1)
         args (nth op 3)]
+    (when (and res (= :w rcls) (:ty as) *wtys*) (swap! *wtys* assoc res (:ty as)))
     (if-let [fw (or (some #{:f :w} ocls) (#{:f :w} rcls))]
       ;; a value of class f (step 4 of queue 686) or w (§16): a table operation's templates, with the fallback its step when they
-      ;; refuse; calls and returns as class i's (queue 692: a function with a wide value has no native entry); control is refused
+      ;; refuse; calls and returns as class i's (queue 692: a function with a wide value has no native entry); control as class
+      ;; i's, its yield copied (queue 692), but scf.elvis's
       (cond
         (and (not (special-ops opname)) (empty? rs))
         (if *fallback* (table-or-step! op opts) (table-op! op opts))
@@ -1455,6 +1517,9 @@
         (and (= 'core.return opname) (not *callable*) (empty? as)) (exit! (new-exit! :ret op nil))
         (and (= 'core.return opname) *callable* (empty? as) (= [:f] ocls) (get *fregs* (first args)))
         (return! (new-exit! :ret op nil) [:f (get *fregs* (first args))])
+        ;; control of class f or w (queue 692): its yields copied
+        (and (#{'scf.if 'scf.seq 'scf.stmt-expr} opname) res (#{:f :w} rcls) (every? #{:i} ocls) (= (if (= 'scf.if opname) 2 1) (count rs)))
+        (value-op! opname rs res args)
         :else (refuse opname nil "of class " (name fw)))
     (case opname
       scf.scope (stmts! (rs 0))
@@ -1743,7 +1808,7 @@
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
               *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})
-              *fregs* fregs *ffree* (atom ftemps) *wregs* wregs]
+              *fregs* fregs *ffree* (atom ftemps) *wregs* wregs *wtys* (atom {})]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         (deflabel! :start)
@@ -1880,6 +1945,7 @@
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
+                              *ycopy* (not (some #{"--no-ycopy"} more))
                               *refuse-fns* (set (some (fn [[a b]] (when (= "--refuse" a) (str/split b #","))) (partition 2 1 more)))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1901,5 +1967,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))

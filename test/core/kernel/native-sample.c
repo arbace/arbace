@@ -7,6 +7,8 @@
    aggs: flat.copy and flat.zero (queue 686), inline up to 256 bytes, the step above it and for a copy overlapping forward.
    wides: the wide class w (queue 692). fcalls: native calls with float parameters and results (queue 692): fmix calls
    fhalf natively, fq's 0 / 0 is its step in a natively called frame, a signaling NaN to a float parameter stays signaling.
+   fctl: control of class f and w (queue 692): compound assignments and conditionals of double, float, long double,
+   __int128 and unsigned _BitInt(100), their values copied (long double's sum a step, its yield copied after it).
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -260,6 +262,21 @@ static long fcalls(int n) {
   return s;
 }
 
+/* fctl: control of class f and w (queue 692). */
+static long fctl(int n) {
+  double r = 0.5; float g = 2.0f; long double L = 1.5L; __int128 w = 3; unsigned _BitInt(100) u = 7;
+  long s = 0; __int128 v0 = 0;
+  for (int i = 0; i < n; i++) {
+    r += i * 0.25; g *= 1.5f; L += r; w += i; u -= (unsigned)i;
+    double t = (i & 1) ? r * 2 : r - 1;
+    __int128 v = (i & 2) ? w << 1 : w - 5;
+    v0 += v - ((__int128)1 << 64);
+    long double m = (i & 4) ? L : -L;
+    s += (long)t + (long)(v & 0xffff) + (long)m + (long)(u >> 90);
+  }
+  return s + (long)r + (long)g + (long)L + (long)(w & 0xfff) + (long)(w >> 64) + (long)(v0 >> 64);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -281,5 +298,6 @@ int main(int argc, char **argv) {
   s += flts(9) + (long)fbench(3);
   s += wides(5);
   s += fcalls(9);
+  s += fctl(9);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }
