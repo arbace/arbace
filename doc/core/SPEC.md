@@ -4074,3 +4074,51 @@ objects; a world of more than one thread. The Scheme side runs on si's runtime, 
 seven calls the generated `I_` methods, its stream an own `bz_stream`, its blocks pinned, the GIL its `py/gil`), with test_bz2
 compiled, `bin/pyi aot test/python/libtest_run.py test_bz2 SKIP`, against doc/python/PYTHON-SURVEY.md's record (97 equal, the 5
 `:pyio-size-type`), once on the node program on ci (`OpenNodes`) and once on the raised unit (`OpenUnit`).
+
+## 21. CR9: Clojure onto the core (the pilot, queue 693)
+
+CR9 runs Clojure, then the Java forms, on the core: `Compiler`'s Expr trees lowered into the core's dialects, as c2j's
+successor. Its brief (queue 693, 2026-12-17) set decisions CR9-1 to CR9-13 and the pilot's P1-P3; the user ruled them all as
+recommended (2026-12-17): an evaluator over jrt's machine inside the executable (CR9-1 (a)); core to Java forms by a new
+emitter now, j2g unchanged, core to Go the horizon (CR9-2 (a), (b)); one unit a namespace, a region a top-level form (CR9-3
+(a)); `unit.global-get`/`-set` for vars' roots, binding under a `dc.wind` (CR9-4 (a)); host members by the managed `obj.call
+{:member :desc :dispatch}` (CR9-5 (a)); the analyzer's primitive intrinsics as num's operations (CR9-6 (a)); try and throw on
+`dc` under a "jvm" prompt (CR9-7 (a)); loop/recur as `scf.loop` (CR9-8 (a)); fns as `obj.closure` with their class's name,
+deftype and reify as classes (CR9-9 (a)); LazySeq and Delay library classes (CR9-10 (a)); locals clearing as `:last-use`
+(CR9-11 (a)); the Java forms after Clojure (CR9-12 (a)); the input `Compiler$AST/node` (CR9-13 (a)). The pilot: si's machine
+with the JVM's statics (P1), jrt's java.lang.Math printed into the build (P2), `unit.clojure` and Clojure's constants (P3).
+
+### 21.1 The pilot as built (branch cr9-pilot-693-1217, this host: arm64, stage 0, light runs)
+
+- **The lowering**, `arbace/kernel/clojure.ae` (`arbace.kernel.clojure`): a namespace's source read in it, each top-level def
+  analyzed (`Compiler/analyze`, `C/EVAL`) and its node lowered: a region a def (its init, `unit.global-set {:name "NS/NAME"}`,
+  the value yielded), a fn an `obj.closure {:clauses :class "ns$name" :line}`, a fn method's region its parameters converted
+  on entry as c2j's `method-body` does (`^double` by `RT/doubleCast(Object)`, `^long` by `RT/longCast(Object)`), a static's
+  arguments as c2j's `typed-args` converts them (an unhinted one to `int` by `RT/intCast(Object)`), a primitive return boxed
+  (`valueOf`, an `int` return as `Integer`, as c2j's). `ns` and `set!` are not lowered (`:setup`). The pilot takes the kinds
+  arbace.math holds (def, fn, fn-method, do, local, static-method, static-field) and refuses any other.
+- **The stopgap, the pilot's only (CR9-5 (b)):** a JVM member is `core.fn-ref {:prim ["jvm" MEMBER DESC] :stopgap "CR9-5
+  (b)"}` called by `core.call-indirect` (a field: `:field true`, no argument). CR9 proper calls host members by the managed
+  `obj.call` (CR9-5 (a)); the head `"jvm"` goes with the pilot.
+- **`unit.clojure`** (test/core/managed.edn; the unit dialect raised to version 3): the namespace's operation, `:kind
+  "clojure" :name :file :forms :setup`. CR7's loader takes it as a `unit.scheme` (its regions its forms, run in order);
+  `core.const`'s datum in a Clojure unit is read as Clojure's (numbers, booleans, nil); `core.fn-ref`'s head `"jvm"` takes
+  the member from `coremanaged.JVMStatics` (go/arbace/coremanaged/clojure.ae), which the program linking their code fills.
+- **The evaluator,** `tools/clojurerun` (`bin/core-kernel clojure-build`): CR7's coremanaged over si's machine, with the JVM
+  members arbace.math names: java.lang.Math's statics jrt's own (go/arbace/jrt/math.ae, fdlibm.ae, numconv.ae printed by
+  repr/go into the package `arbace/jrtmath`, with `tools/clojurerun/jrtmath/stubs.go` for the few jrt names they use), RT's
+  casts as arbace/lang/RT.ae's over si's numbers (int64 a Long, float64 a Double, an own type an Integer), their exceptions
+  raised on si's machine as Java's (class and message; a Go division by zero ArithmeticException "/ by zero", as jrt's
+  `FromRuntimeError`). An operand of the wrong type is a trap.
+- **The diffcheck** (`bin/core-kernel clojure-sample`): every def's value through the core against c2j's compiled
+  namespace on the tools' host, per form, over a grid (every one-argument fn over 40 special doubles and longs, every
+  two-argument fn over 13 x 13; `random` by its range) and every call upstream's test file makes (test/core/clojure/
+  math-test.pin, recorded on c2j's vars with `:inline` taken away), each result's bits or exception the same; then the
+  test file run with the vars answering the core's results, each test's verdict as on c2j's and as the record. Probes are
+  told apart by their bits (Clojure's `=` takes -0.0 for 0.0).
+- **The result** (2026-12-17 17:38Z): 45 forms of 45, 3546 probes equal to c2j's, 0 different (from 1 to 188 a form); the
+  test file on the core's results 41 tests, 262 pass, 0 fail, 0 error, each verdict as on c2j's and as
+  test/arbace-go-results.edn's. The controls, each found: sin's static as cos's (37 probes, test-sin moved), a `^long`
+  parameter converted by doubleCast (146, test-add-exact), exp's and log's roots swapped (74, test-exp and test-log),
+  add-exact's static as subtract-exact's (78), round's static as rint's (121, test-round and
+  test-radians-degrees-roundtrip).
