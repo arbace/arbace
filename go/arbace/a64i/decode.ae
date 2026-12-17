@@ -9,7 +9,7 @@
 
 
 ^{:go/end 43} (go/func DecodeBitMasks "DecodeBitMasks is the Arm ARM's DecodeBitMasks for a logical immediate (immediate true): the mask, false when the\nencoding is reserved.\n" [^uint32 n ^uint32 imms ^uint32 immr ^bool sf] :results [uint64 bool]
-  (let [x (bit-or (<< n 6) (bit-and (bit-not imms) 0x3f))]
+  (let [x (bit-or (<< n 6) (bit-and (bit-not imms) 63))]
     (when (== x 0)
       (return 0 false))
 
@@ -37,7 +37,7 @@
                 (set! out bit-or (<< elem i)))
 
               (when (not sf)
-                (set! out bit-and 0xffffffff))
+                (set! out bit-and 4294967295))
 
               (return out true))))))))
 
@@ -57,7 +57,7 @@
     (case [(== (bf w 27 25) 7)]
       (return (decodeFP w)))
     (case [(== (>> w 16) 0)]
-      (return (lit Inst :Op OpUDF :Imm (conv int64 (bit-and w 0xffff))) "")))
+      (return (lit Inst :Op OpUDF :Imm (conv int64 (bit-and w 65535))) "")))
 
   (return (lit Inst) ":undefined"))
 
@@ -73,7 +73,7 @@
           (when (== (bf w 31 31) 0)
             (return (lit Inst :Op OpADR :Sf true :Rd rd :Target (+ pc (conv uint64 imm))) ""))
 
-          (return (lit Inst :Op OpADRP :Sf true :Rd rd :Target (+ (bit-and-not pc 0xfff) (conv uint64 (<< imm 12)))) "")))
+          (return (lit Inst :Op OpADRP :Sf true :Rd rd :Target (+ (bit-and-not pc 4095) (conv uint64 (<< imm 12)))) "")))
       (case [2]
         (let [imm (<< (conv int64 (bf w 21 10)) (* 12 (bf w 22 22)))
             ^{:line 79} op OpADDI]
@@ -134,12 +134,12 @@
 ^{:go/end 188} (go/func decodeBranch [^uint32 w ^uint64 pc] :results [Inst string]
   (let [rt (conv uint8 (bf w 4 0))]
     (switch
-      (case [(== (bf w 31 24) 0x54)]
+      (case [(== (bf w 31 24) 84)]
         (when (!= (bf w 4 4) 0)
           (return (lit Inst) ":unimplemented bc.cond"))
 
         (return (lit Inst :Op OpBCOND :Cond (conv uint8 (bf w 3 0)) :Target (+ pc (conv uint64 (sext (<< (conv uint64 (bf w 23 5)) 2) 21)))) ""))
-      (case [(== (bf w 31 24) 0xd4)]
+      (case [(== (bf w 31 24) 212)]
         (let [(values opc ll imm) (values (bf w 23 21) (bf w 1 0) (conv int64 (bf w 20 5)))]
           (switch
             (case [(and (== opc 0) (== ll 1) (== (bf w 4 2) 0))]
@@ -148,9 +148,9 @@
               (return (lit Inst :Op OpBRK :Imm imm) "")))
 
           (return (lit Inst) ":unimplemented exception")))
-      (case [(== (bf w 31 22) 0x354)]
+      (case [(== (bf w 31 22) 852)]
         (return (decodeSystem w)))
-      (case [(== (bf w 31 25) 0x6b)]
+      (case [(== (bf w 31 25) 107)]
         (let [(values opc op2 op3 op4 rn) (values (bf w 24 21) (bf w 20 16) (bf w 15 10) (bf w 4 0) (conv uint8 (bf w 9 5)))]
           (when (or (!= op2 31) (!= op3 0) (!= op4 0))
             (return (lit Inst) ":unimplemented branch-register"))
@@ -170,13 +170,13 @@
             (set! op OpBL))
 
           (return (lit Inst :Op op :Target (+ pc (conv uint64 (sext (<< (conv uint64 (bf w 25 0)) 2) 28)))) "")))
-      (case [(== (bf w 30 25) 0x1a)]
+      (case [(== (bf w 30 25) 26)]
         (let [op OpCBZ]
           (when (== (bf w 24 24) 1)
             (set! op OpCBNZ))
 
           (return (lit Inst :Op op :Sf (== (bf w 31 31) 1) :Rd rt :Target (+ pc (conv uint64 (sext (<< (conv uint64 (bf w 23 5)) 2) 21)))) "")))
-      (case [(== (bf w 30 25) 0x1b)]
+      (case [(== (bf w 30 25) 27)]
         (let [op OpTBZ]
           (when (== (bf w 24 24) 1)
             (set! op OpTBNZ))
@@ -187,7 +187,7 @@
     (return (lit Inst) undef)))
 
 
-^{:go/end 211} (go/func decodeSystem [^uint32 w] :results [Inst string]
+^{:go/end 243} (go/func decodeSystem [^uint32 w] :results [Inst string]
   (let [(values l op0 op1 crn crm op2 rt) (values (bf w 21 21) (bf w 20 19) (bf w 18 16) (bf w 15 12) (bf w 11 8) (bf w 7 5) (conv uint8 (bf w 4 0)))]
     (switch
       (case [(and (== l 0) (== op0 0) (== op1 3) (== crn 2) (== rt 31))]
@@ -208,7 +208,7 @@
         ;; AR18: MSR (immediate)'s PSTATE forms of FEAT_FlagM (cfinv, op2 000) and FEAT_FlagM2 (xaflag 001, axflag 010); CRm,
         ;; (0)(0)(0)(0) in the Arm ARM, ignored as the M2 ignores it (each of its 16 values runs the instruction there)
         (return (lit Inst :Op OpFLAGM :Sys op2) ""))
-      (case [(and (== l 0) (== op0 0) (== op1 3) (== crn 4) (or (== op2 1) (== op2 2)) (== rt 31))]
+      (case [(and (== l 0) (== op0 0) (== op1 3) (== crn 4) ^:go/paren (or (== op2 1) (== op2 2)) (== rt 31))]
         ;; AR19: MSR (immediate) of PSTATE.SSBS (op2 001) and PSTATE.DIT (010): the bit CRm<0> (the M2 runs every CRm)
         (let [^uint32 sys SysSSBS]
           (when (== op2 2)
@@ -243,14 +243,14 @@
     (return (lit Inst) ":unimplemented system")))
 
 
-(go/func overlaps "overlaps makes UNDEFINED the loads and stores whose registers overlap where the Arm ARM says CONSTRAINED UNPREDICTABLE and\nthe M2 resolves it so (AR19, ARS82 (a); queue 288's sweep of 226 words, every one as the M2 runs it): a general register's\nwriteback with Rt or Rt2 the base (Rn not SP), and a load pair, general or SIMD&FP, plain, exclusive or acquire, into one\nregister twice (Rt = Rt2). The store-exclusives' status register equal to Rt, Rt2 or Rn runs on the M2 and here.\n" [^Inst in ^string r] :results [Inst string]
-  (when (!= r "")
-    (return in r))
 
-  (let [pair (or (== (.-Op in) OpLDP) (== (.-Op in) OpSTP))]
-    (when (and (or (== (.-Mode in) ModePre) (== (.-Mode in) ModePost)) (not (.-Vreg in)) (!= (.-Rn in) 31)
-            ^:go/paren (or (== (.-Op in) OpLDR) (== (.-Op in) OpSTR) pair)
-            ^:go/paren (or (== (.-Rd in) (.-Rn in)) (and pair (== (.-Ra in) (.-Rn in)))))
+
+^{:go/end 260} (go/func overlaps "overlaps makes UNDEFINED the loads and stores whose registers overlap where the Arm ARM says CONSTRAINED UNPREDICTABLE and\nthe M2 resolves it so (AR19, ARS82 (a); queue 288's sweep of 226 words, every one as the M2 runs it): a general register's\nwriteback with Rt or Rt2 the base (Rn not SP), and a load pair, general or SIMD&FP, plain, exclusive or acquire, into one\nregister twice (Rt = Rt2). The store-exclusives' status register equal to Rt, Rt2 or Rn runs on the M2 and here.\n" [^Inst in ^string r] :results [Inst string]
+  (when (!= r "")
+    (return in r)) (let [pair (or (== (.-Op in) OpLDP) (== (.-Op in) OpSTP))]
+    (when (and ^:go/paren (or (== (.-Mode in) ModePre) (== (.-Mode in) ModePost)) (not (.-Vreg in)) (!= (.-Rn in) 31)
+        ^:go/paren (or (== (.-Op in) OpLDR) (== (.-Op in) OpSTR) pair)
+        ^:go/paren (or (== (.-Rd in) (.-Rn in)) (and pair (== (.-Ra in) (.-Rn in)))))
       (return (lit Inst) undef))
 
     (when (and (== (.-Rd in) (.-Ra in)) ^:go/paren (or (== (.-Op in) OpLDP) (and (== (.-Op in) OpLDXR) (.-Pair in))))
@@ -259,12 +259,12 @@
     (return in "")))
 
 
-^{:go/end 373} (go/func decodeLdSt [^uint32 w ^uint64 pc] :results [Inst string]
+^{:go/end 448} (go/func decodeLdSt [^uint32 w ^uint64 pc] :results [Inst string]
   (let [size (conv uint8 (bf w 31 30))
       (values rt rn) (values (conv uint8 (bf w 4 0)) (conv uint8 (bf w 9 5)))
-      ^{:line 216} v (== (bf w 26 26) 1)]
+      ^{:line 265} v (== (bf w 26 26) 1)]
     (switch
-      (case [(== (bf w 29 24) 0x08)]
+      (case [(== (bf w 29 24) 8)]
         (let [(values o2 l o1 rs o0 rt2) (values (bf w 23 23) (bf w 22 22) (bf w 21 21) (conv uint8 (bf w 20 16)) (bf w 15 15) (conv uint8 (bf w 14 10)))]
           (switch
             (case [(and (== o2 0) (== o1 0))]
@@ -295,7 +295,7 @@
           (return (lit Inst) ":unimplemented ldst-ordered")))
       (case [(and (== (bf w 29 27) 1) v)]
         (return (decodeSIMDMem w)))
-      (case [(and (== (bf w 29 24) 0x19) (== (bf w 21 21) 0) (== (bf w 11 10) 0))]
+      (case [(and (== (bf w 29 24) 25) (== (bf w 21 21) 0) (== (bf w 11 10) 0))]
         ;; AR18: FEAT_LRCPC2's LDAPR/STLR (unscaled immediate): stlur (opc 00), ldapur (01), ldapurs to x (10), to w (11)
         (let [in (lit Inst :Size size :Sf (== size 3) :Rd rt :Rn rn :Imm (sext (conv uint64 (bf w 20 12)) 9))]
           (switch (bf w 23 22)
@@ -334,7 +334,7 @@
           (return (lit Inst :Op OpPRFM :Rd rt :Target t :Size 3) "")))
       (case [(== (bf w 29 27) 5)]
         (let [(values opc mode l) (values (bf w 31 30) (bf w 25 23) (bf w 22 22))
-            ^{:line 261} in (lit Inst :Rd rt :Ra (conv uint8 (bf w 14 10)) :Rn rn)]
+            ^{:line 337} in (lit Inst :Rd rt :Ra (conv uint8 (bf w 14 10)) :Rn rn)]
           (switch
             (case [(and v (< opc 3))]
               (set! (values (.-Size in) (.-Vreg in)) (values (+ (conv uint8 opc) 2) true)))
@@ -365,7 +365,7 @@
           (return in "")))
       (case [(== (bf w 29 27) 7)]
         (let [opc (bf w 23 22)
-            ^{:line 292} in (lit Inst :Rd rt :Rn rn :Size size)]
+            ^{:line 368} in (lit Inst :Rd rt :Rn rn :Size size)]
           (when v
             (when (and (== (bf w 25 24) 0) (== (bf w 21 21) 1) (!= (bf w 11 10) 2))
               (return (lit Inst) undef))
@@ -448,11 +448,11 @@
     (return (lit Inst) ":unimplemented ldst")))
 
 
-^{:go/end 530} (go/func decodeDPReg [^uint32 w] :results [Inst string]
+^{:go/end 614} (go/func decodeDPReg [^uint32 w] :results [Inst string]
   (let [sf (== (bf w 31 31) 1)
       (values rd rn rm) (values (conv uint8 (bf w 4 0)) (conv uint8 (bf w 9 5)) (conv uint8 (bf w 20 16)))
-      ^{:line 378} op1 (bf w 28 28)
-      ^{:line 379} op2 (bf w 24 21)]
+      ^{:line 454} op1 (bf w 28 28)
+      ^{:line 455} op2 (bf w 24 21)]
     (when (== op1 0)
       (switch
         (case [(== (bit-and op2 8) 0)]
@@ -584,8 +584,8 @@
           (return (lit Inst) undef))
 
         (let [ra (conv uint8 (bf w 14 10))
-            ^{:line 502} in (lit Inst :Sf sf :Rd rd :Rn rn :Rm rm :Ra ra)
-            ^{:line 503} k (bit-or (<< (bf w 23 21) 1) (bf w 15 15))]
+            ^{:line 587} in (lit Inst :Sf sf :Rd rd :Rn rn :Rm rm :Ra ra)
+            ^{:line 588} k (bit-or (<< (bf w 23 21) 1) (bf w 15 15))]
           (switch k
             (case [0]
               (set! (.-Op in) OpMADD))
@@ -615,7 +615,7 @@
 
 
 
-(go/func decodeFlagM "decodeFlagM is FEAT_FlagM's data-processing words (AR18): rmif (sf 1, op 0, S 1, bits 14-10 00001, o2 0; imm6 the\nrotation, the mask bits 3-0) and setf8, setf16 (sf 0, op 0, S 1, opcode2 0, sz bit 14, bits 13-10 0010, o3 0, mask 1101); the\nclass's other words are unallocated.\n" [^uint32 w] :results [Inst string]
+^{:go/end 634} (go/func decodeFlagM "decodeFlagM is FEAT_FlagM's data-processing words (AR18): rmif (sf 1, op 0, S 1, bits 14-10 00001, o2 0; imm6 the\nrotation, the mask bits 3-0) and setf8, setf16 (sf 0, op 0, S 1, opcode2 0, sz bit 14, bits 13-10 0010, o3 0, mask 1101); the\nclass's other words are unallocated.\n" [^uint32 w] :results [Inst string]
   (let [rn (conv uint8 (bf w 9 5))
       (values sf op s) (values (bf w 31 31) (bf w 30 30) (bf w 29 29))]
     (switch
