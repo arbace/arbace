@@ -313,6 +313,13 @@ reap: ## the REAP matrix: read, eval, AOT, print for Clojure, Java, Go, C, C++, 
 	bin/reap
 records-check: ## the records against their known files, judge-only: a :known row no known file lists, a stale entry, an unclassed row (bin/records-check; GD4, seconds)
 	bin/records-check
+.PHONY: fmascan fmascan-stage0 fmascan-selftest
+fmascan: ## the fused multiply-adds of EXE=... by package, function and line, failing on one in Arbace's own Go not an explicit FMA call (queue 675, slice 7; bin/fmascan; seconds)
+	bin/fmascan $(EXE)
+fmascan-stage0: ## the same over stage 0, with the sites the seed fuses before 675's slices (bin/fmascan stage0, test/fma/known-stage0.edn)
+	bin/fmascan stage0
+fmascan-selftest: ## fmascan's fixture built fused and unfused, for arm64 and amd64 at GOAMD64=v1 and v3, each verdict checked (bin/fmascan selftest; 20 s)
+	bin/fmascan selftest
 markers-check: ## no git conflict marker ("<<<<<<< " or ">>>>>>> " at a line's start) in a tracked file, with its negative control (bin/markers-check; seconds)
 	bin/markers-check
 hooks: ## the opt-in pre-commit hook: bin/records-check when a commit touches a known, results or divergences file (bin/records-check --install-hook; the user's choice)
