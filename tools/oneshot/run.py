@@ -24,8 +24,12 @@ UNITS = os.path.join(B, "units")
 TOTAL = {"go-pull": 20000000, "go-chan": 5000000, "go-oichan": 5000000, "cr7-coro": 2000000, "cr7-heap": 1000000,
          "oi": 1000000, "si": 3000000}
 ROUTES = list(TOTAL)
+# cr7-coro0 (queue 711): the coroutine route with a new Go coroutine a prompt, as before the pool: ONESHOT_PROBE0's probe (one
+# built before the pool) when set, else the probe with PROBE_CONTROL=no-pool; so the pool's before and after run interleaved.
+# Not among the default routes
+TOTAL["cr7-coro0"] = TOTAL["cr7-coro"]
 # handlers entered and left (enter: a prompt or match_with, nothing performed; the Go routes a fiber started and run to its end)
-ENTER = {"go-pull": 7000000, "go-chan": 4000000, "cr7-coro": 2000000, "cr7-heap": 10000000, "oi": 1000000}
+ENTER = {"go-pull": 7000000, "go-chan": 4000000, "cr7-coro": 2000000, "cr7-coro0": 2000000, "cr7-heap": 10000000, "oi": 1000000}
 
 
 def limits():
@@ -50,7 +54,8 @@ def cmd(route, op, n, m, depth):
         mm = m * n if op == "rr" else m
         return [GOFIB, "-mode", mode, "-op", "create" if op == "enter" else op, "-n", str(n), "-m", str(mm), "-depth", str(depth)]
     if route.startswith("cr7-"):
-        return [PROBE, "core", "--one-shot", route[4:], unit(op, n, m, depth), "x"]
+        probe = os.environ.get("ONESHOT_PROBE0") or PROBE if route == "cr7-coro0" else PROBE
+        return [probe, "core", "--one-shot", route[4:8], unit(op, n, m, depth), "x"]
     if route == "oi":
         return [OI, "run", OILIB, GEN_AE, "--", op, str(n), str(m), str(depth)]
     if route == "si":
@@ -106,6 +111,8 @@ def main():
         for rep in range(reps):
             for route, g, n, m in confs:
                 env = dict(os.environ, GOMAXPROCS=str(g), GOMEMLIMIT="6GiB")
+                if route == "cr7-coro0" and not os.environ.get("ONESHOT_PROBE0"):
+                    env["PROBE_CONTROL"] = "no-pool"
                 c = ["taskset", "-c", os.environ.get("ONESHOT_CPUS", "0-3")] + cmd(route, op, n, m, depth)
                 with open("/proc/loadavg") as lf:
                     load = lf.read().split()[:3]

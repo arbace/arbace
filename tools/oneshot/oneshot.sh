@@ -14,6 +14,10 @@
 #                                      1,000,000) keeps the live heap flat on the heap route, the coroutines, si, and gen.sps
 #                                      lowered onto the core; the negative control (a used :one continuation's frames kept)
 #                                      must retain. Needs build's probe; lowers gen.sps (si's --aot-dump, the core's lowering)
+#   tools/oneshot/oneshot.sh pool      queue 711's pool check (704-3): gen-core.py pool on the coroutines, pooled and not
+#                                      (PROBE_CONTROL=no-pool), each 1, 3, 0 and the trap of a continuation whose coroutine has
+#                                      ended; the negative control (pool-share: the pooled worker's next region given the last
+#                                      region's coroutine) must not trap so
 #
 # Each run under taskset -c ${ONESHOT_CPUS:-0-3}, an 8 GiB address-space limit and GOMEMLIMIT 6GiB (run.py). Light: no stage-0
 # build; the experiments take about 30 minutes on the Mac's VM (4 vCPUs). ONESHOT_OI, ONESHOT_OILIB name another oi and its library.
@@ -71,9 +75,26 @@ retain() {
   python3 "$here/retain.py" "$out" "$m"
 }
 
+pool() {
+  local u=$out/units/pool.core fails=0 n=0 c got
+  mkdir -p "$out/units"
+  python3 "$here/gen-core.py" pool > "$u"
+  for c in pooled no-pool pool-share; do
+    n=$((n+1))
+    got=$(cd "$out" && PROBE_CONTROL=${c#pooled} GOMEMLIMIT=1GiB taskset -c "$cpus" ./probe core --one-shot coro "$u" x 2>&1 | grep -v '^M ' | tr '\n' '|' || true)
+    if [ "$got" = "1|3|0|probe: &{a one-shot continuation whose coroutine has ended (left by an escape or stopped)}|" ]; then
+      if [ $c = pool-share ]; then fails=$((fails+1)); echo "   FAIL control pool-share: not found ($got)"; else echo "   ok   $c: $got"; fi
+    elif [ $c = pool-share ]; then echo "   ok   control pool-share: found, $got"
+    else fails=$((fails+1)); echo "   FAIL $c: $got"; fi
+  done
+  echo "oneshot pool: $n judged, $fails failed"
+  [ $fails = 0 ]
+}
+
 case "${1:-}" in
   build) build ;;
   run) shift; run "$@" ;;
   retain) shift; retain "$@" ;;
-  *) echo "usage: tools/oneshot/oneshot.sh build | run [OUT] | retain [M]" >&2; exit 2 ;;
+  pool) pool ;;
+  *) echo "usage: tools/oneshot/oneshot.sh build | run [OUT] | retain [M] | pool" >&2; exit 2 ;;
 esac

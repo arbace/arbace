@@ -10,7 +10,8 @@
 // A core unit lowered from Scheme (bin/core-kernel scheme's lowering of si's --aot-dump: gen.sps on the core, queue 711) boots
 // psyntax from --pp; its (watchdog N) is the measure as in si's programs. PROBE_CONTROL=keep-used sets
 // coremanaged.ControlKeepUsed (a used :one continuation keeps its frames, the heap route's retention before 711: the
-// retention check's negative control).
+// retention check's negative control); PROBE_CONTROL=no-pool sets coremanaged.ControlNoPool (a new Go coroutine a prompt, as
+// before 711: the pool's measure) and pool-share coremanaged.ControlPoolShare (the pool's negative control).
 package main
 
 import (
@@ -72,8 +73,13 @@ func main() {
 			args = args[2:]
 		}
 		scm.Def("watchdog", 1, 1, func(a []any) any { measure(); return scm.Unspec })
-		if os.Getenv("PROBE_CONTROL") == "keep-used" {
+		switch os.Getenv("PROBE_CONTROL") {
+		case "keep-used":
 			coremanaged.ControlKeepUsed = true
+		case "no-pool":
+			coremanaged.ControlNoPool = true
+		case "pool-share":
+			coremanaged.ControlPoolShare = true
 		}
 		text, err := os.ReadFile(args[0])
 		if err != nil {

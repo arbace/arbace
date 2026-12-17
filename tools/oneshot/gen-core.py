@@ -8,6 +8,8 @@
 #   gen-core.py mem N           N generators started and left suspended at their first yield (measured before and after)
 #   gen-core.py enter M         M prompts of the one-shot tag whose region returns at once (a handler entered and left)
 #   gen-core.py rr N R          N generators live, R rounds over all of them (N*R round trips), the rounds timed in the unit
+#   gen-core.py pool            the pool's control (queue 711): a continuation of an ended region resumed after its worker
+#                               was reused must trap
 #   gen-core.py ... --depth D   each generator calls D nested non-tail frames before it starts yielding
 #
 # The unit prints "T wall_us cpu_ms count" for the timed part, and calls probe-measure (tools/oneshot/probe.go's primitive) where
@@ -277,6 +279,46 @@ def unit_enter(m, depth):
     return ops
 
 
+def unit_pool():
+    # queue 711's pool control (oneshot.sh pool): region A captures :one k into a cell and ends (its worker pooled, k never
+    # resumed); region B takes the pooled worker, a prompt nested in it a new one, both end (1, then 2+1); a generator starts on
+    # a pooled worker and yields; then A's k is resumed under a prompt of its tag: A's coroutine has ended, so the trap, never
+    # the generator driven (a pool that gave the generator A's coroutine would)
+    ops = prelude(0) + [
+        const("%two", "2"),
+        op(["%kc"], "place.cell", [], attrs={"unassigned": True}),
+        op(["%a"], "dc.prompt", [], [block([], [
+            op(["%s"], "dc.capture", [], [block(["%k"], [
+                op(["%ks"], "place.cell-set", ["%kc", "%k"]),
+                op([], "scf.yield", ["%one"]),
+            ])], {"shots": ":one", "tag": "gen"}),
+            op([], "scf.yield", ["%s"]),
+        ])], {"tag": "gen"}),
+        call("%p1", "%display", ["%a"]),
+        call("%p2", "%newline", []),
+        op(["%b"], "dc.prompt", [], [block([], [
+            op(["%c"], "dc.prompt", [], [block([], [op([], "scf.yield", ["%two"])])], {"tag": "gen"}),
+            call("%d", "%plus", ["%c", "%one"]),
+            op([], "scf.yield", ["%d"]),
+        ])], {"tag": "gen"}),
+        call("%p3", "%display", ["%b"]),
+        call("%p4", "%newline", []),
+        start("%g"),
+        op(["%gv"], "obj.get", ["%g"], attrs={"field": 1}),
+        call("%p5", "%display", ["%gv"]),
+        call("%p6", "%newline", []),
+        op(["%stale"], "place.cell-get", ["%kc"]),
+        op(["%u"], "core.undef", []),
+        op(["%r"], "dc.prompt", [], [block([], [
+            op(["%x"], "dc.resume", ["%stale", "%u"], attrs={"tail": True}),
+            op([], "scf.yield", ["%x"]),
+        ])], {"tag": "gen"}),
+        call("%p7", "%display", ["%r"]),
+        call("%o7", "%newline", []),
+    ]
+    return ops
+
+
 def make_all(n):
     return [
         const("%N", str(n)),
@@ -359,6 +401,8 @@ def main():
         body = unit_switchc(int(a[1]), depth)
     elif kind == "mem":
         body = unit_mem(int(a[1]), depth)
+    elif kind == "pool":
+        body = unit_pool()
     elif kind == "rr":
         body = unit_rr(int(a[1]), int(a[2]), depth)
     else:
