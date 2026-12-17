@@ -24,6 +24,7 @@
                                                         separated by commas, a pin a test file); exit 1 on a failure"
   (:require [arbace.kernel :as k]
             [arbace.string :as str]
+            [arbace.repr.clojure.rename :as rn]
             [arbace.kernel.clojure :as cl]
             [arbace.kernel.corejrt :as cj]))
 
@@ -82,13 +83,14 @@
 
 (defn- renumber
   "Text t with the numbers gensyms and fns' names carry (after __ or --) numbered by their first appearance: the counter
-  they come from is the process's, not the code's (CR9-33)."
+  they come from is the process's, not the code's (CR9-33); an object's identity hash (#object[C 0x1f \"C@1f\"]) left out."
   ^String [^String t]
+  (let [t (if (.contains t "#object[") (str/replace t #"(#object\[[^ \]]+) 0x[0-9a-f]+( \"[^\"@]*)(@[0-9a-f]+)?" "$1$2") t)]
   (if (or (.contains t "__") (.contains t "--"))
     (let [m (atom {})
           id (fn [d] (or (@m d) (let [k (str "#" (inc (count @m)))] (swap! m assoc d k) k)))]
       (str/replace t #"(__|--)([0-9]+)" (fn [[_ sep d]] (str sep (id d)))))
-    t))
+    t)))
 
 (defn- outcome
   "f applied to args: its result's canonical text, or its exception's, with what it printed (*out*, *err* and arbace.test's
@@ -160,14 +162,22 @@
   [^String s]
   (or (some-> (re-find #"\(ns\s+([^\s()\^{}]+)" s) second symbol) (refuse "a test file with no ns form")))
 
+(def ^:private renamed
+  "A test file's text renamed as bin/clojure-tests renames the suite (arbace.repr.clojure.rename: the vendored Clojure's names,
+  its resource paths, not the suite's own clojure.test-clojure.*) (CR9-34); read once, before any control, through no var of
+  the namespace checked (a control's reader made a writer would truncate the file)."
+  (memoize (fn [^String test] (rn/rename (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. test))) "UTF-8")))))
+
 (defn- load-test-file
-  "Upstream's test file TEST loaded, clojure.* renamed arbace.* as bin/clojure-tests' rename does, under its own namespace's
-  name (a test-ns-hook finds it): the namespace's symbol."
+  "Upstream's test file TEST loaded, renamed as bin/clojure-tests renames it, under its own namespace's name (a test-ns-hook
+  finds it): the namespace's symbol."
   [^String test]
-  (let [s (sreplace (slurp test) "clojure." "arbace.")
+  (let [s (renamed test)
         tns (test-ns-name s)]
     (when (find-ns tns) (remove-ns tns))
     (load-string s)
+    ;; a library loaded (a later file's :use or :require finds it, as the test helper)
+    (dosync (commute @#'arbace.core/*loaded-libs* conj tns))
     tns))
 
 (defn- run-tests-of
@@ -263,6 +273,10 @@
    [["string-test" "default-uuid-reader's string? made keyword?" "{:name \"arbace.core/string?\"}" "{:name \"arbace.core/keyword?\"}"]
     ["dup-as-method" "print-dup's defmethod made print-method's (its addMethod on print-method)" "{:name \"arbace.core/print-dup\"}" "{:name \"arbace.core/print-method\"}"]
     ["write-text" "print-method's text: its str's first part made nil" ":datum \"\\\"#uuid \\\\\\\"\\\"\"" ":datum \"nil\""]]
+   "arbace.java.io"
+   [["absolute-hidden" "as-relative-path's isAbsolute made isHidden" ":member \"java.io.File/isAbsolute\"" ":member \"java.io.File/isHidden\""]
+    ["reader-writer" "make-reader's calls made make-writer's" "{:name \"arbace.java.io/make-reader\"}" "{:name \"arbace.java.io/make-writer\"}"]
+    ["utf8-utf16" "the default encoding UTF-8 made UTF-16" ":datum \"\\\"UTF-8\\\"\"" ":datum \"\\\"UTF-16\\\"\""]]
    "arbace.walk"
    [["pre-post-swapped" "prewalk's and postwalk's roots swapped" [":name \"arbace.walk/prewalk\"" ":name \"arbace.walk/postwalk\""]]
     ["record-test" "walk's IRecord test made IMapEntry" "{:class \"arbace.lang.IRecord\"}" "{:class \"arbace.lang.IMapEntry\"}"]
@@ -496,8 +510,36 @@
       (for [t (concat uuid-texts [nil :k 42 'sym])] ["arbace.uuid/default-uuid-reader" [t]])
       (for [u us mm ["print-method" "print-dup"]] [(str "arbace.core/" mm "@java.util.UUID") [u writer]]))))
 
+(defn- io-probes []
+  (let [i "arbace.java.io/"
+        bais (fn [^String t] (fresh (str "bytes in " t) #(java.io.ByteArrayInputStream. (.getBytes t "UTF-8"))))
+        reader (fn [^String t] (fresh (str "reader " t) #(java.io.StringReader. t)))
+        baos (fresh "bytes out" #(java.io.ByteArrayOutputStream.))
+        coerce [nil "a/b" "file:/x/y" "file:/a%20b/c%E2%82%AC" "http://h/p" (java.io.File. "a") (java.io.File. "/a/b")
+                (java.net.URL. "file:/tmp/a%20b") (java.net.URL. "http://h/p") (java.net.URI. "file:/a") (java.net.URI. "http://h/p")
+                42 :k]
+        ins (fn [] [(bais "abc\u20ac") (reader "line1\nline2") (.getBytes "xyz" "UTF-8") (char-array "chars") "in.txt"
+                    (java.io.File. "in.txt") "text" nil 42])
+        outs [baos writer "out.txt" (java.io.File. "out2.txt") nil]]
+    (concat
+      [[(str i "copy") ["hello\nworld \u20ac" (java.io.File. "in.txt")]]]
+      (for [x coerce nm ["as-file" "as-url"]] [(str i nm) [x]])
+      (for [x ["a%20b" "%E2%82%AC" "%zz" "plain" "%" "a+b" ""]] [(str i "escaped-utf8-urlstring->str") [x]])
+      (for [x ["a" "/a" (java.io.File. "x/y") "../z" "a/../../b" nil]] [(str i "as-relative-path") [x]])
+      (for [xs [["a"] ["a" "b"] ["/a" "b"] [(java.io.File. "a") "b" "c"] ["a" "/b"] ["a" "../b"] [nil "b"]]] [(str i "file") xs])
+      (for [x (ins) o outs] [(str i "copy") [x o]])
+      (for [x (ins) o outs] [(str i "copy") [x o :encoding "UTF-16" :buffer-size 3]])
+      (for [x (ins) nm ["reader" "input-stream"] opts [[] [:encoding "UTF-8"] [:encoding "no-such"]]] [(str i nm) (into [x] opts)])
+      (for [o outs nm ["writer" "output-stream"] opts [[] [:append true] [:encoding "UTF-16"]]] [(str i nm) (into [o] opts)])
+      (for [opts [{} {:buffer-size 7} {:encoding "UTF-16"} {:append true} nil]
+            nm ["buffer-size" "encoding" "append?"]] [(str i nm) [opts]])
+      [[(str i "make-parents") ["d1/d2/f"]] [(str i "make-parents") ["d1" "d3" "f"]] [(str i "delete-file") ["d1/d2" true]]
+       [(str i "delete-file") ["nope"]] [(str i "delete-file") ["nope" :silently]] [(str i "delete-file") ["out.txt"]]
+       [(str i "copy") [(java.io.File. "out2.txt") writer]] [(str i "resource") ["non/existent"]] [(str i "resource") ["arbace/core.ae"]]])))
+
 (defn- extra-probes [ns-sym]
   (case (str ns-sym)
+    "arbace.java.io" (io-probes)
     "arbace.instant" (instant-probes)
     "arbace.uuid" (uuid-probes)
     []))
@@ -587,8 +629,9 @@
               (sum tests-c2j :pass) ", " (sum tests-c2j :fail) ", " (sum tests-c2j :error) "; each test's verdict "
               (if (= tests-core tests-c2j) "the same" "NOT the same"))))
     (doseq [[tn r] tests-core :when (not= r (tests-c2j tn))] (println (str "        " tn ": core " r ", c2j " (tests-c2j tn))))
+    (when tests (spit (str out "/tests.edn") (with-out-str (doseq [[tn r] tests-c2j] (prn tn r (tests-core tn))))))
     (when (seq recs)
-      (let [tnss (for [tf tests] (test-ns-name (sreplace (slurp tf) "clojure." "arbace.")))]
+      (let [tnss (for [tf tests] (test-ns-name (renamed tf)))]
         (doseq [[tns rec] (map vector tnss recs)]
           (let [mine (into {} (filter #(.startsWith ^String (key %) (str tns "/")) tests-core))
                 got {:test (count mine) :pass (sum mine :pass) :fail (sum mine :fail) :error (sum mine :error)}]

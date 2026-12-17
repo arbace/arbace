@@ -4528,6 +4528,11 @@ arbace.instant, arbace.uuid, arbace.java.io, arbace.template, arbace.stacktrace,
 - A form it refuses is left out of the unit, its var the runtime's, and recorded in `unit.clojure`'s `:refused` as [INDEX HEAD
   CLASS] (CR9-32): the class the kind not lowered (`case`, `letfn`, `monitor-enter`, `new-instance`, ...) or what cannot be kept
   (`fi-adapt`, `constant`, `reflective-field`). None of the seven namespaces has one.
+- A member c2j's code reaches by reflection (CR9-36): a class the program does not register by name (java.net.URLClassLoader's,
+  java.sql's), or a method jrt has not in Go (arbace.c2j.emit's `registered?` and `jrt-lacks?`, its scan of go/arbace/jrt), is
+  lowered as c2j emits it: `Reflector.invokeInstanceMethodOfClass` (a method resolved), `invokeStaticMethod`, `invokeConstructor`,
+  `getStaticField`, `invokeNoArgInstanceMember`; the exceptions are Reflector's, as on c2j's code (arbace.java.io/resource's
+  `.getResource` of a loader of a number: c2j's Reflector message, the core's cast's before).
 
 **The evaluators** (corejrt.ae and the twin, go/arbace/corejrt, kept in step): `obj.set` with `:member` (CR9-30); a virtual or
 interface `obj.call`'s receiver checked as compiled code checks it (CR9-35): a class's member, a nil receiver at once (phase 2's);
@@ -4554,7 +4559,12 @@ private global (the diffcheck's) named as the runtime's var of its name, not int
   then each test run alone through `arbace.test/test-vars` (the namespace's fixtures), or, when the namespace has a
   `test-ns-hook`, the hook with the other tests hidden; each test's verdict the same both ways, each file's sums its pin's record.
   Every value of the unit and every effect is set while a side's tests run (phase 2 set the fns alone). The files a probe makes
-  in the working directory (`.tmp/core-clojure/NS/cwd`) are removed before each side's run.
+  in the working directory (`.tmp/core-clojure/NS/cwd`) are removed before each side's run. A file is renamed as
+  bin/clojure-tests renames the suite (arbace.repr.clojure.rename: `clojure/core.clj` as a resource is `arbace/core.ae`, the suite's
+  own `clojure.test-clojure.*` kept), read once before any control and through no var of the namespace checked (a control's
+  reader made a writer truncated it), from a copy in the namespace's directory; a file of helpers it uses (upstream's
+  `clojure.test-helper`, by pin, no tests) loaded first and marked loaded. An object's identity hash in an outcome's text
+  (`#object[C 0x1f "C@1f"]`) is left out.
 
 The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; the twin's run is the main host's):
 
@@ -4563,6 +4573,7 @@ The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; 
 | arbace.core.protocols | 14, 0 | 10, 5 | 34 | 23,745 (23,745 + 0 + 0) | 23,745 | no test file | 3 of 3 |
 | arbace.instant | 29, 0 | 23, 6 | 29 | 9,658 (9,372 + 286 + 0) | 9,658 | no test file | 3 of 3 |
 | arbace.uuid | 3, 0 | 1, 2 | 3 | 770 (753 + 17 + 0) | 770 | no test file | 3 of 3 |
+| arbace.java.io | 58, 0 | 22, 6 | 124 | 46,488 (46,052 + 436 + 470) | 46,488 | 15 tests, 115 pass (record 15, 115, 0, 0), each the same | 3 of 3 |
 
 Phase 2's namespaces under the new check (each verdict and control as before; more probes, from the calls the test files make
 while they load): arbace.math 3,546, arbace.string 9,959, arbace.set 7,520, arbace.walk 3,077, cr9.sample 2,547, all equal.
@@ -4570,16 +4581,20 @@ while they load): arbace.math 3,546, arbace.string 9,959, arbace.set 7,520, arba
 The extra probes (a namespace's own values, `extra-probes`): arbace.instant's instants (RFC 3339 texts, valid and not, read by
 its three readers and parse-timestamp; Dates, Calendars in three zones and Timestamps with nanoseconds printed by print-method
 and print-dup into a fresh writer each, whose text is part of the outcome; the constructors' fields; civil days); arbace.uuid's
-UUID texts, valid and not, and UUIDs printed by print-method and print-dup. An instant's
+UUID texts, valid and not, and UUIDs printed by print-method and print-dup; arbace.java.io's coercible values (paths, file and
+http URLs and URIs, Files), its streams, readers and writers made anew (copied from and to, in its options' encodings and buffer
+sizes), files made, copied, read and deleted in the working directory, its options. An instant's
 canonical text is its time (and nanoseconds, zone), a UUID's, a file's, a URL's their text.
 
 The controls: arbace.core.protocols: seq-reduce's first made second (366 probes), the first `reduced?` test made a truth test (270),
 CollReduce's extension to ASeq made LazySeq's (1,091). arbace.instant: leap-year?'s 400 made 100 (2), print-date's and
 print-calendar's roots swapped (2,256), the unit's first quot (print-date's hours) made rem (15). arbace.uuid:
 default-uuid-reader's string? made keyword? (15), print-dup's defmethod made print-method's (365: print-dup's method missing),
-print-method's text's first part made nil (4).
+print-method's text's first part made nil (4). arbace.java.io: as-relative-path's isAbsolute made isHidden (4; test-as-relative-path's
+verdict moves), make-reader's calls made make-writer's (70; four tests' verdicts, slurp's among them), the default encoding UTF-8
+made UTF-16 (12; test-as-file's).
 
-### 21.10 Decisions phase 3 adds (CR9-29 to CR9-35), not taken: what is built carries the recommended option
+### 21.10 Decisions phase 3 adds (CR9-29 to CR9-36), not taken: what is built carries the recommended option
 
 **DECISION CR9-29: a def that is not a top-level form.**
 - (a) **Lowered where it stands** (`unit.global-set` inside the fn the analyzer makes of a top-level let, loop or try, or in any
@@ -4632,6 +4647,16 @@ print-method's text's first part made nil (4).
 - (b) Phase 2's for both: a nil receiver first.
 - *Recommended: (a).* The diffcheck found (b)'s difference for an interface (above); c2j's Go code calls an interface's method
   after its arguments are converted, a class's through its receiver checked first.
+
+**DECISION CR9-36: a member compiled code reaches by reflection.**
+- (a) **Lowered as c2j emits it:** the lowering asks c2j's own tests (`registered?`, `jrt-lacks?`) and lowers such a call, field
+  or constructor as a call of Reflector's (no table change); the core's code does what c2j's does, its exceptions Reflector's.
+- (b) A direct `obj.call`/`obj.get`/`obj.new` always (phase 2's): the core's evaluators reach the member themselves; the
+  exceptions differ where c2j's falls back (the diffcheck's 380 differences of arbace.java.io/resource).
+- (c) A flag on the op (`:reflective true`) that the evaluators read: the unit keeps the member, the evaluators choose; a table
+  change, and the evaluators would need c2j's tests at run time.
+- *Recommended: (a)* while c2j is the reference; (b) once the core's own back end (CR9-2) is, since registration and jrt's
+  coverage are c2j's limits, not the language's.
 
 ### 21.11 The main host's runs for phase 3 (x86_64)
 

@@ -253,6 +253,19 @@
 
 (defn- ret-prim [^Class rt] (when (.isPrimitive rt) rt))
 
+;; c2j's own tests of a member it calls by reflection (CR9-36): a class the program does not register by name, a method
+;; jrt does not have in Go (arbace.c2j.emit's registered? and jrt-lacks?; its scan of go/arbace/jrt at ARBACE_AOT_ROOT)
+(def ^:private c2j-tests
+  (delay (do (require 'arbace.c2j.emit)
+             {:registered @(ns-resolve 'arbace.c2j.emit 'registered?) :lacks @(ns-resolve 'arbace.c2j.emit 'jrt-lacks?)})))
+
+(defn- by-reflection-class? [^Class c] (not ((:registered @c2j-tests) c)))
+
+(defn- by-reflection?
+  "Does c2j's code call method m by reflection (its class not registered, or the method not in jrt's Go)?"
+  [^java.lang.reflect.Method m]
+  (or (by-reflection-class? (.getDeclaringClass m)) (boolean ((:lacks @c2j-tests) m))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the intrinsics (CR9-6 (a)): Numbers', Util's and RT's methods on primitives, as num's operations
 
@@ -448,7 +461,8 @@
       [[prompt] r nil])))
 
 (defn- lower-static [env n]
-  (if-let [^java.lang.reflect.Method m (:method n)]
+  (if-let [^java.lang.reflect.Method m (when-let [^java.lang.reflect.Method m (:method n)]
+                                         (when (and (public? (.getDeclaringClass m)) (not (by-reflection? m))) m))]
     (let [ps (.getParameterTypes m)
           [ops vs] (typed-args env (:args n) ps)
           rt (.getReturnType m)]
@@ -474,7 +488,7 @@
         [to tv] (box (lower env (:target n)))]
     (cond
       (terminated? tv) [to none nil]
-      (and m (public? (.getDeclaringClass m)))
+      (and m (public? (.getDeclaringClass m)) (not (by-reflection? m)))
       (let [[ao vs] (typed-args env (:args n) (.getParameterTypes m))
             ;; the receiver checked before the arguments' code runs, as compiled code checks it (CR9-5): of the
             ;; member's class, unless the root class declares the member too
@@ -487,6 +501,12 @@
           (let [[o r p] (op1 'obj.call (into [tv] vs) {:member (member (.getDeclaringClass m) (.getName m)) :desc (method-desc m)
                                                        :dispatch (dispatch-of m)} (ret-prim (.getReturnType m)))]
             [(-> to (into ao) (into o)) r p])))
+      ;; a resolved member c2j calls by reflection: of its declaring class (Reflector.invokeInstanceMethodOfClass, CR9-36)
+      m
+      (let [[oc c] (const (.getDeclaringClass m)) [os s] (const (:methodName n)) [oa a] (obj-array env (:args n))]
+        (if (terminated? a) [(-> to (into oc) (into os) (into oa)) none nil]
+          (let [[o r] (static-call "arbace.lang.Reflector/invokeInstanceMethodOfClass" "(Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;" [tv c s a])]
+            [(-> to (into oc) (into os) (into oa) (into o)) r nil])))
       :else
       (let [[os s] (const (:methodName n)) [oa a] (obj-array env (:args n))]
         (if (terminated? a) [(-> to (into os) (into oa)) none nil]
@@ -495,7 +515,7 @@
 
 (defn- lower-new [env n]
   (let [^java.lang.reflect.Constructor k (:ctor n) ^Class c (:c n)]
-    (if (and k (public? c))
+    (if (and k (public? c) (not (by-reflection-class? c)))
       (let [ps (.getParameterTypes k) [ops vs] (typed-args env (:args n) ps)]
         (if (terminated? vs) [ops none nil]
           (let [[o r] (op1 'obj.new vs {:class (.getName c) :member (str (.getName c) "/<init>") :desc (str "(" (params-desc ps) ")V")})]
@@ -677,13 +697,23 @@
       "instance-method" (lower-instance env n)
       "static-field" (let [^java.lang.reflect.Field f (:field n)]
                        (when-not f (refuse "lower: a static field by reflection"))
-                       (op1 'obj.get [] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f)) :static true}
-                            (ret-prim (.getType f))))
+                       (if (by-reflection-class? (.getDeclaringClass f))
+                         ;; c2j's field-ok? fails: Reflector.getStaticField (CR9-36)
+                         (let [[oc c] (const (:c n)) [os s] (const (str (:fieldName n)))
+                               [o r] (static-call "arbace.lang.Reflector/getStaticField" "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Object;" [c s])]
+                           [(-> oc (into os) (into o)) r nil])
+                         (op1 'obj.get [] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f)) :static true}
+                              (ret-prim (.getType f)))))
       "instance-field" (let [^java.lang.reflect.Field f (:field n)]
                          (when-not f (refuse "lower: an instance field by reflection"))
-                         (then (box (lower env (:target n)))
-                               (fn [t] (op1 'obj.get [t] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))}
-                                            (ret-prim (.getType f))))))
+                         (if (by-reflection-class? (.getDeclaringClass f))
+                           (then (box (lower env (:target n)))
+                                 (fn [t] (let [[os s] (const (str (:fieldName n))) [ob b] (const (boolean (:requireField n)) Boolean/TYPE)
+                                               [o r] (static-call "arbace.lang.Reflector/invokeNoArgInstanceMember" "(Ljava/lang/Object;Ljava/lang/String;Z)Ljava/lang/Object;" [t s b])]
+                                           [(-> os (into ob) (into o)) r nil])))
+                           (then (box (lower env (:target n)))
+                                 (fn [t] (op1 'obj.get [t] {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))}
+                                              (ret-prim (.getType f)))))))
       "new" (lower-new env n)
       "invoke" (let [[fo fv] (box (lower env (:fexpr n)))]
                  (if (terminated? fv) [fo none nil]
