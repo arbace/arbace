@@ -9,6 +9,7 @@
    fhalf natively, fq's 0 / 0 is its step in a natively called frame, a signaling NaN to a float parameter stays signaling.
    fctl: control of class f and w (queue 692): compound assignments and conditionals of double, float, long double,
    __int128 and unsigned _BitInt(100), their values copied (long double's sum a step, its yield copied after it).
+   vsum: va_start and va_arg (queue 692): integers, doubles and long longs read from the varargs area.
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -277,6 +278,21 @@ static long fctl(int n) {
   return s + (long)r + (long)g + (long)L + (long)(w & 0xfff) + (long)(w >> 64) + (long)(v0 >> 64);
 }
 
+/* vsum: va_start and va_arg (queue 692). */
+static double vsum(int n, ...) {
+  __builtin_va_list ap;
+  __builtin_va_start(ap, n);
+  double s = 0;
+  for (int i = 0; i < n; i++) {
+    int k = __builtin_va_arg(ap, int);
+    double d = __builtin_va_arg(ap, double);
+    long long q = __builtin_va_arg(ap, long long);
+    s += k * d + (double)q;
+  }
+  __builtin_va_end(ap);
+  return s;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -299,5 +315,6 @@ int main(int argc, char **argv) {
   s += wides(5);
   s += fcalls(9);
   s += fctl(9);
+  s += (long)vsum(3, 2, 1.5, 7ll, -3, 0.25, 1000000000000ll, 5, -2.0, -9ll);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

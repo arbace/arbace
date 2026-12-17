@@ -9,6 +9,7 @@
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
                          [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy]
+                         [--no-va-store]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -25,7 +26,8 @@
                           signaling NaN, crt keeps it signaling; a control: the judge must reject the run); --refuse F,...
                           refuses the functions named whole, after the native calls' callees were decided (a control: a call
                           to one takes its slow path, the queue's review); --no-ycopy leaves out the copies of a yield of
-                          class f or w into its control's result (a control: the result stale, the judge must reject the run)
+                          class f or w into its control's result (a control: the result stale, the judge must reject the run);
+                          --no-va-store leaves out va_arg's store of the advanced va_list (a control: the judge must reject)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -80,7 +82,8 @@
   wide class (queue 692, BACKEND-PILOT.md §16)."
   '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop
      f fl fs fld fst i2f f2i r32 fbin fneg fcmp ftest
-     w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f})
+     w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f
+     va vastart vaarg})
 
 (def ^:dynamic *accepted* accepted)
 
@@ -233,6 +236,8 @@
 
 (declare fslot! f32-round! falloc! frelease! D)
 (def ^:dynamic *ret-f32* false) ; the function being emitted rounds its float result to a float (ci's Code.RetF32)
+(def ^:dynamic *va-store* true) ; va_arg's store of the advanced va_list (false: emit --no-va-store, a control)
+(def ^:dynamic *frame* 0)       ; the function being emitted's frame size (ci's Code.FrameSize: its varargs area above it)
 
 (defn- return!
   "A return: to Go when the frame is the one Go entered (the context's word 0 is its slots), by how (:next the body's end,
@@ -1083,6 +1088,12 @@
                 (wcheck! t false "a constant")
                 {:wc (wconst-limbs t (nm (get (:as e) vk)))})
       $base (let [r (alloc!)] (ins! (list 'mov (X r) (X 21))) {:r r :t :i64 :own true})
+      ;; the frame's varargs area (queue 692): ci's Call puts it above the frame, fr.VA = base + the frame's size rounded to 16
+      $vaa (let [r (alloc!) c (bit-and-not (+ *frame* 15) 15)]
+             (if (<= c 4095)
+               (ins! (list 'add (X r) (X 21) (imm c)))
+               (do (mov-imm! r c) (ins! (list 'add (X r) (X 21) (X r)))))
+             {:r r :t :i64 :own true})
       $global (let [s (hole-attr (:as e) x)]
                 (when (*tls* s) (refuse "native" nil "a thread-local static"))
                 (let [r (alloc!)] (based! 'ldr r 22 (* 8 s)) {:r r :t :i64 :own true}))
@@ -1190,6 +1201,24 @@
         (let [a (gen (first as) e env) b (gen (second as) e env) z (gen (nth as 2) e env)]
           (when-not (:c z) (refuse "native" nil h ": its bound not a constant"))
           (gen-div h a b z))
+        ;; ci's VaArgAt (queue 692): the va_list's word read, advanced by the argument's size rounded to 8, written back; the
+        ;; word read is the argument's address
+        (= h 'ci/VaArgAt)
+        (let [[m ap szx] as
+              _ (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+              sz (or (:c (gen szx e env)) (refuse "native" nil h ": a size not constant"))
+              k (bit-and-not (+ sz 7) 7)
+              [r own] (reg! (gen ap e env))
+              hp (host-range! r 8 true)
+              d (alloc!)]
+          (when own (release! r))
+          (ins! (list 'ldr (X d) (mem (X hp) (imm 0))))
+          (if (<= k 4095)
+            (ins! (list 'add (X 16) (X d) (imm k)))
+            (do (mov-imm! 16 k) (ins! (list 'add (X 16) (X d) (X 16)))))
+          (when *va-store* (ins! (list 'str (X 16) (mem (X hp) (imm 0)))))
+          (release! hp)
+          {:r d :t :i64 :own true})
         (load-widths h)
         (let [[w t] (load-widths h)
               _ (when-not (= '($M) (first as)) (refuse "native" nil h " of another memory"))
@@ -1808,7 +1837,7 @@
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
               *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})
-              *fregs* fregs *ffree* (atom ftemps) *wregs* wregs *wtys* (atom {})]
+              *fregs* fregs *ffree* (atom ftemps) *wregs* wregs *wtys* (atom {}) *frame* (lng (:frame as 0))]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         (deflabel! :start)
@@ -1945,7 +1974,7 @@
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
                               *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
-                              *ycopy* (not (some #{"--no-ycopy"} more))
+                              *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *refuse-fns* (set (some (fn [[a b]] (when (= "--refuse" a) (str/split b #","))) (partition 2 1 more)))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
@@ -1967,5 +1996,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] [--no-ycopy] [--no-va-store] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))
