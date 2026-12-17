@@ -3403,7 +3403,7 @@ every operation live in both, in the same block in both, keeps its order against
   once, as `dc.resume`'s first operand, in the capture's own region, not under an `obj.closure`, a `lazy.thunk` or a loop
   (any of which could run the use twice or let it escape). The checker refuses any other use ("its continuation escapes");
   a `:one` continuation that escapes anyway at run time (through a crop's primitive) traps on its second resume (CR7-C5).
-- **Compiled, one-shot** runs on Go's coroutines through the public `iter.Pull`, as jsi's generators do
+- **Compiled, one-shot** (and the evaluator's, §19.8, CR7-E3) runs on Go's coroutines through the public `iter.Pull`, as jsi's generators do
   (go/arbace/js/rt/coro.ae): the prompt's region is the pulled sequence's body on its own coroutine, a capture-then-abort
   (a suspend) its `yield`, a resume its `next`, the coroutine released by `stop` (its stack unwound by a recovered panic)
   when its continuation is collected (`runtime.AddCleanup`) or the run ends. No runtime patch (the survey's CRS7 (b) asked
@@ -3472,7 +3472,7 @@ case-lambda `(lam (REQ REST? BODY) ...)`; if `(if T C A)` with `(u)` for no else
 | `(letrec N (INIT ...) BODY)` | `scf.scope {:letrec N}` (§18.4) |
 | `(app F A ...)` | `core.call-indirect [%f %a ...]`, `:tail true` in tail position |
 | `(or X Y)` | `scf.elvis {:truth :scheme}`: X's value when true, else the region Y |
-| `(app (pc "call/cc") F)` | `dc.capture {:tag "scheme" :shots :multi}`, its region: `%k`'s Scheme continuation made (`obj.closure`, any count of values, its clause `dc.abort {:tag "scheme"}` whose region resumes `%k` with them), F called with it |
+| `(app (pc "call/cc") F)` | `dc.capture {:tag "scheme" :shots :multi}`, its region: `%k`'s Scheme continuation made (`obj.closure`, any count of values, its clause `dc.abort {:tag "scheme"}` whose region resumes `%k` with them: `dc.resume {:spread true}`, the clause's rest list the values sent, CR7-E2), F called with it |
 | `(app (pc "dynamic-wind") A B C)` | `dc.wind`, its three regions calling A, B and C |
 | `(app (pp "make-promise" ...) F)` | `lazy.thunk`, its region calling F (when F is a literal thunk, `(lam (0 false BODY))`, its body inlined, `:inline true`) |
 | `(app (pc "force") P)` | `lazy.force {:idempotent true :non-thunk :identity}` |
@@ -3603,3 +3603,145 @@ check`, and `cstruct-sample`) pass before and after.
 meaning (§19.1, the move rule's soundness, a one-shot continuation's trap at run time) is stated, not yet run; that is the
 evaluator's slice. Conditions, `call-with-values` and `apply` stay calls of si's primitives (§19.6). The compiled one-shot
 route on iter.Pull is specified (§19.3), not built: no crop lowers a one-shot capture yet (CR11's OCaml and JavaScript).
+
+#### The evaluator (CR7's second slice, 2026-12-17, branch cr7-eval-1217 from fd6bd742a, this host: arm64, light runs)
+
+The managed and control dialects now run: si's programs, lowered by §19.6, run on the core's evaluator and are judged test by
+test against si's own records, as CR3's evaluator (go/arbace/coreflat, tools/flatrun) runs the flat dialect.
+
+**Where** (CR7-E1 (b)): the package `go/arbace/coremanaged` (`read.ae` the unit's text, `load.ae` the loader, `run.ae` the
+steps, `coro.ae` the one-shot route) over si's machine (`go/arbace/scm`), whose own running is unchanged: a small exported
+surface, `go/arbace/scm/core.ae` (the frames read and set, a barrier told apart, a run swapped, forked and rejoined, `Enter`,
+`WindTo`, `ValuesOf`, and si's primitive fast paths `PrimOp`, `PrimApply1`, `PrimApply2`). `tools/managedrun` is the command
+(`managedrun [--pp PSYNTAX.ss] [--lib DIR]... [--one-shot heap|coro] UNIT FILE [ARG...]`: status the program's; a refused unit
+3, a trap of the dialects 72, an internal failure 70), built outside Arbace's executable by `bin/core-kernel managed-build`
+(bin/lib/core/managed-build, as flat-build: repr/go prints the two packages, TamaGo's go builds them, keyed).
+
+**How it runs.**
+
+- *The loader* reads a unit (`unit.scheme-dump`, `unit.scheme`), refuses what it does not take (an unknown operation, an
+  operand used out of its scope, a region's shape), and turns each function-like region (a form, a closure's clause, a wind's,
+  a thunk's) into a function: its frame an `scm.Env` (slots; `Up` the frame its closure was made in), its blocks steps. A
+  value is read by its frame's depth and slot. A function's values **share slots** by a linear scan of their ranges (definition
+  to last use, inline regions in place); a parameter, a value a nested function reads, and a value live across a step that
+  pushes a frame (a call, a prompt, a capture, a resume, a wind, a force: a point a continuation may re-enter, its frame copied
+  as it then stands) keep their own. A step knows whether its value must be one (si's `Single`) and whether it is in tail
+  position, through yields.
+- *Steps* run in a loop; a step that calls pushes si's heap frame (`resumeCall`: the value into its slot, the block continued;
+  a frame resumed a second time copies its function's frame first, so multi-shot re-entry sees the values of its capture)
+  unless it is in tail position, and transfers by si's `Apply` or, for the core's own closure of one clause, by `Enter`. So
+  si's primitives (`for-each`, `apply`, `sort`, `call-with-values`, `with-exception-handler`, conditions), si's procedures and
+  continuations and the core's closures call one another on one machine. A plain primitive of one or two operands takes si's
+  `PrimApp1`/`PrimApp2` fast path. A unit runs as si's AOT runs a program's units (psyntax booted when the unit needs it, the
+  libraries' units, their install with their visit code, the program).
+- *obj, place, unit, core, scf*: `obj.new` an object of its class with its `:mutable` fields, `obj.get`, `obj.field`,
+  `obj.set` (a field not `:mutable` traps), `obj.is`, `obj.eq` (si's `eq?`), `obj.array-*` (an index out of range traps),
+  `obj.closure` an `scm.Closure` of the clauses; `place.cell*` (a checked read of a letrec's cell before its init raises si's
+  condition); `unit.global-*` at si's locations (a gensym's by its uid); `scf.if`, `elvis`, `seq`, `scope`, `yield`.
+- *dc, the heap route* (CR7-E3: a tag any of whose captures is `:multi`, Scheme's `"scheme"`): `dc.prompt` pushes a prompt
+  frame (its tag, wind list and handler stack); `dc.capture` keeps the frames from its own to the nearest prompt of its tag,
+  left in place; `dc.abort` drops the frames to the prompt (the winds' afters run by si's reinstate) and runs its region on it;
+  `dc.resume` puts the kept frames back on the current ones (copied, each marked used, unless the current frames are their
+  prompt's) and winds into them, the winds and handlers put on the resumer's (rebased); an abort whose region resumes at once
+  is one transfer (call/cc's continuation: only the winds between the two lists run, R6RS's rule; the check slice's
+  racket/exceptions found the two-step version running an after the target shares). `dc.wind` is si's `DynamicWind` of its
+  three regions as procedures, so a first-class `call/cc` of si's and the core's dc operations share one wind list.
+- *dc, the one-shot route* (CR7-E3 (a)): a tag every capture of which in the unit is `:one` (`Unit.CoroTags`) runs each
+  prompt's region on a coroutine of Go's public `iter.Pull` (`coro.ae`), no runtime patch, as jsi's generators
+  (go/arbace/js/rt/coro.ae). The machine is one: the coroutine runs on the machine's frames while its resumer waits in `next`,
+  the runs swapped at each switch, its base (its prompt's frame) linked anew onto the resumer's frames at each resume and its
+  barriers put on the resumer's (`Rejoin`), so a raise, a handler and si's own continuations see the resumer's context, and an
+  escape out of it passes to the resumer as si's nested runs pass it. A capture leaves its frames in place and names its
+  prompt's coroutine; an abort to the prompt runs the afters out to the prompt's list on the coroutine, marks the prompt left
+  (a resumed segment comes back without it, CR7-C3), and suspends (`yield`), the resumer running the abort's region at the
+  prompt. A prompt whose region resumes a continuation of its tag (a generator's next) drives that continuation's own
+  coroutine again, its prompt live once more there: one coroutine a generator, not one a step. Otherwise an abort to a prompt
+  further out passes through each coroutine between, and a resume drives the outermost, each driving the next. A coroutine
+  whose prompt received an abort with no capture of it pending is stopped at once, and every one left when the run ends
+  (`ReleaseCoroutines`); a stop unwinds its stack by a recovered panic, its run installed meanwhile. `--one-shot heap` puts
+  every tag on the heap route: the two routes give the same output on the samples.
+- *One shot* (CR7-C5): a `:one` continuation resumed a second time traps ("a one-shot continuation resumed twice", status 72),
+  on both routes, wherever the continuation went (the checker refuses the shapes it can see, §19.3).
+- *lazy*: `lazy.thunk` is si's promise of its region (`scm.Promise`), `lazy.value` a written one, `lazy.force` si's rule: a
+  written thunk's value, else its code run and the thunk written with the value **unless a force within wrote it first**, the
+  first value staying (§19.5; R7RS 4.2.5's reentrancy, no `<<loop>>` until CR11); `:non-thunk :identity` gives a value that is
+  no thunk, `:trap` traps.
+
+**The proof.**
+
+| check | result |
+|---|---|
+| `bin/core-kernel managed-sample` (16:12:30Z–16:12:31Z, after the slot sharing again) | 10 judged, 0 failed: `managed-sample.sps` (escapes out of three nested winds and a re-entry into one, a continuation re-entered into an argument, `call/cc` applied by `apply`, several and no values through a continuation, a re-entrant force whose inner value stays, a chain of forces, force of a value, raise-continuable, guard's re-raise re-entering the raise's wind, a generator on call/cc, a loop of 100,000 tail calls and a recursion 100,000 deep) gives si's 16 lines and status, si's run the same; `managed-oneshot.core` (a generator on `:one` captures inside a `dc.wind`, then obj's and lazy's families) on both routes `<>1<>2<>3<>done|7 #t #f 3 9|ran 42 42 5`, next as a prompt around more than a resume (the coroutine chain) the same |
+| its controls, each found | a one-shot continuation resumed twice: trap, status 72, on iter.Pull's route and the heap's; the wind's after emptied (as an evaluator that does not run it when a yield leaves the wind): the output differs, both routes; `lazy.force :non-thunk :trap` of a value: trap; `obj.set` of a field not `:mutable`: trap; the re-entrant force's first value overwritten (`MANAGEDRUN_CONTROL=force-overwrite`, managedrun's control switch): `outer outer 2`, not `inner inner 2` |
+| `bin/core-kernel scheme --corpus check --step 5 --run` (16:17:13Z–16:17:30Z) | 10 programs, all 10 with si's stdout and status byte for byte; judged by si's own judge (`arbace.scheme.check judge`): 9 pass, 1 non-pass (racket/exceptions' recorded item, in its class), regressions none against the record |
+| `--corpus srfi --step 3 --run` (16:17:30Z–16:17:48Z) | 4 programs, 4 with si's output; 569 checks pass, 0 fail; regressions none |
+| `--corpus r7rs --run` (16:17:48Z–16:18:01Z) | Chibi's r7rs-tests.scm: si's output; 1,234 tests, 1,234 pass; regressions none |
+| `--corpus ecraven --step 8 --run` (16:18:09Z–16:33:33Z, then slatex alone 16:34:50Z–16:34:53Z) | 8 benchmarks, all 8 with si's stdout (its timing lines aside) and status; 8 pass by their own result checks, regressions none. In the first run slatex crashed under both si and the evaluator ("call-with-output-file: failed for outputs/z0.scm"): the run had no `outputs/` directory, which bin/si makes in the shared corpus. The driver now runs ecraven in a directory of its own (the corpus linked into it, `outputs/` made), and slatex ran again alone and passed |
+| `bin/core-kernel check` | 10 samples (managed-oneshot.core one of them, printed back byte for byte), 2 pairs, 46 controls, 0 failed |
+
+**The mode** (CR7-E5 (a)): `bin/core-kernel scheme ... --run` evaluates instead of carrying: each dump lowered
+(`arbace.kernel.scheme lower-all`), run by managedrun as bin/si runs the program (its directory, its input, its library path,
+GOMEMLIMIT 1500MiB, earley's 3GiB), laid out as bin/si's runs (`NAME.out`, `.err`, `.rc`, `.stamp`) in
+`.tmp/core-kernel/scheme/CORPUS/run/` and judged by si's judges against si's records (`arbace.scheme.check judge`,
+`arbace.scheme.corpora srfi|r7rs|ecraven`, a partial run judged against the record's entries it ran: srfi's now as ecraven's);
+si's light driver runs each program too, timed, its output beside (`run-si/`, `time.tsv`: each program's two times, statuses,
+whether the stdout and status are si's byte for byte, ecraven's without its timing lines).
+
+**Speed** (GOMAXPROCS 2; si's light driver expands the program with psyntax before it runs it, the evaluator starts from the
+lowered unit, so the slices' totals favour the evaluator): check's slice 1.32 s against si's 4.59 s, srfi's 1.72 s against
+4.51 s, r7rs's 0.17 s against 1.42 s. ecraven's eight benchmarks, where running dominates, took 621.9 s against si's 295.5 s
+(2.10x): ack 122.0 s against 99.9 s, cpstak 164.4 against 89.9, ntakl 329.4 against 100.9, triangl 3.73 against 1.51; equal,
+matrix, puzzle and slatex are short, so the time si spends expanding them dominates and the evaluator is faster. Running alone, the evaluator is slower: ecraven's ack at 3 10 (a call per
+step) 7.35 s against si's 4.2 s. The profile: si runs compiled closure trees (`App`, `If`, `PrimApp2` with fixnum fast
+paths; an `Env` of the variables alone); the evaluator interprets steps, a frame of its live values per call. The slot
+sharing took ack from 8.9 s to 7.35 s (the frames' allocation 27 % of the time before); what remains is the loop's dispatch
+and the frames' reads (`run`, `get`: 30 %) and the allocations of a call's frame and heap frame.
+
+**The main host's runs** (x86_64; the records are linux-amd64's): `bin/si light`, `bin/core-kernel managed-build`,
+`bin/core-kernel managed-sample`, then every corpus whole on the evaluator: `bin/core-kernel scheme --corpus check --run`,
+`--corpus srfi --run`, `--corpus r7rs --run`, `--corpus ecraven --run` (each also runs si's light driver for the times; set
+`SI_TIMEOUT` as bin/si's).
+
+**Bounds.** The heap route's rebasing copies the winds and handlers a resumed segment carries onto the resumer's (§19.3's
+composable resume): a `dc.wind` inside such a segment, left normally after the resume, restores the list its frame recorded
+(the capture's), not the copy; Scheme's lowering resumes only at its prompt (no rebase), and no crop lowers that shape yet. A
+one-shot continuation is resumed into the frames its abort left from: resumed after its capture's region returned, or across
+a Go primitive's callback, it traps. A capture across a Go primitive's callback stays si's refused class on both routes. A
+one-shot continuation whose coroutine ended (an escape left it, or it was stopped) traps when resumed. The evaluator runs
+what §19.6 lowers and the operations of `managed-oneshot.core`; `scf.loop`, `scf.for`, `scf.break` and the managed dialect's
+operations no lowering emits yet are refused ("the evaluator has no step for ...").
+
+**DECISION CR7-E1: where the evaluator lives.**
+- (a) An extension of CR3's `go/arbace/coreflat`: one evaluator of the core; but the flat dialect's frames are memory and
+  si's primitives would call into a second machine.
+- (b) **Its own package over si's machine** (`go/arbace/coremanaged`), a small exported surface added to `go/arbace/scm`:
+  si's primitives call the core's closures on one machine, si's heap frames give multi-shot re-entry, si's wind list serves
+  `call/cc` and `dc.wind` alike.
+- (c) Inside package `scm`: no exported surface, but the core's evaluator and si's interpreter mixed in one package.
+- *Recommended: (b).* Carried: (b).
+
+**DECISION CR7-E2: the values a Scheme continuation sends.** Its clause takes any count of values (a rest list).
+- (a) **`dc.resume {:spread true}`**: the last operand a list whose elements are the values sent (as `apply`'s).
+- (b) The clause's rest list as one value, the capture's site unpacking it (a lowering of the capture's result).
+- *Recommended: (a)*: the continuation receives several values as si's does (`call-with-values` of a continuation), and the
+  resume stays one operation. Carried: (a) (scheme-sample.core again, :spread on its two resumes).
+
+**DECISION CR7-E3: the one-shot route.**
+- (a) **iter.Pull's coroutines for a tag every capture of which is `:one`, the heap frames for the others** (§19.3's plan):
+  a suspended generator keeps its Go stack, a step switches coroutines; `--one-shot heap` the other route, the same results.
+- (b) The heap frames for every tag: one route, a one-shot continuation a copy of frames as a multi-shot one.
+- *Recommended: (a)*: the compiled route is (a) (§19.3), and the evaluator proves it before the AOT takes it. Carried: (a).
+
+**DECISION CR7-E4: a one-shot continuation carried out by an abort.** §19.3's linearity rule asks that `%k` be used once, by
+a resume, in the capture's own region; a suspend (a yield: §19.1's dc/suspend) hands `%k` out through an abort to its tag.
+- (a) **The checker admits a use under a `dc.abort` to the capture's own tag**, the one resume then counted at run time
+  (CR7-C5's trap).
+- (b) A suspend as an operation of its own (`dc.suspend`), the checker's rule unchanged.
+- *Recommended: (a)*: the shape is §19.1's own, and the trap catches what the checker cannot see. Carried: (a)
+  (`arbace.kernel.control`'s `capture-problems`).
+
+**DECISION CR7-E5: the evaluator's mode in the corpora's driver.**
+- (a) **A flag of `bin/core-kernel scheme`, `--run`**: the same corpora, slices and dumps, the evaluator's runs judged by
+  si's judges instead of the round trip's.
+- (b) A verb of its own (`bin/core-kernel scheme-run`).
+- *Recommended: (a)*: one driver, one way to choose a slice. Carried: (a).
