@@ -2,7 +2,8 @@
    native-sample.nodes, raised into native-sample.core, whose integer functions the pilot runs natively. Its status is a
    checksum of every part. An argument picks a trap in a native function (d: a division by zero, o: INT_MIN / -1, s: a store
    through a null pointer, l: a load from an unmapped address) or a benchmark (b: bench's loops, a call in the innermost;
-   k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively, CR12-P9's probe, run natively only). */
+   k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively, CR12-P9's probe, run natively only).
+   aggs: flat.copy and flat.zero (queue 686), inline up to 256 bytes, the step above it and for a copy overlapping forward. */
 static int table[64];
 static unsigned char bytes[300];
 static long counter = 3;
@@ -92,6 +93,35 @@ static int trap(char k, int z) {
   return 0;
 }
 
+struct S16 { long a, b; };
+struct S40 { int v[10]; };
+struct S21 { char c[21]; };
+struct Big { long v[40]; };
+static const struct S40 rodata40 = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 } };
+static struct S21 g21;
+
+static long aggs(int n) {
+  struct S16 a = { n, n * 3 }, b;
+  struct S40 c = { { 0 } }, d;
+  struct Big big = { { 0 } }, big2;
+  struct S21 e = { { 0 } };
+  unsigned char buf[64];
+  b = a;
+  d = rodata40;
+  c = d;
+  for (int i = 0; i < 21; i++) e.c[i] = (char)(i * n);
+  g21 = e;
+  big.v[39] = n;
+  big2 = big;
+  for (int i = 0; i < 64; i++) buf[i] = (unsigned char)i;
+  *(struct S21 *)(buf + 5) = *(struct S21 *)buf;
+  *(struct S21 *)(buf + 30) = *(struct S21 *)(buf + 39);
+  long s = b.a + b.b + big2.v[39] + big2.v[3];
+  for (int i = 0; i < 10; i++) s += c.v[i] * (i + 1);
+  for (int i = 0; i < 21; i++) s += g21.c[i] + buf[i] * 3 + buf[i + 30] * 5;
+  return s;
+}
+
 static unsigned bench(int rounds) {
   unsigned h = 0;
   int sieve[1000];
@@ -138,5 +168,6 @@ int main(int argc, char **argv) {
   s += arrays(3);
   s += logic(0, 5) + logic(3, 0) + logic(2, 9);
   s += bench(2) + kernel(2);
+  s += aggs(7);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }

@@ -14,9 +14,10 @@
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
-  -main mutate word|semantic IMAGE OUT
+  -main mutate word[:HEAD]|semantic IMAGE OUT
                           the image with one word changed (the controls): word, the first function's second word's Rd changed,
-                          its form kept (the loader's decoder must refuse it); semantic, the first mul made an add, word and form
+                          its form kept (the loader's decoder must refuse it), word:HEAD the first word of that head (a
+                          template's: word:stp, word:ldp); semantic, the first mul made an add, word and form
                           (the decoder takes it; the run must differ from the evaluator's)"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
@@ -60,7 +61,7 @@
 
 (def accepted
   "The template set's kinds: the integer subset of the table (the bodies this reading translates)."
-  '#{i il is fp g fa labaddr ld st adds pdiff cv bin neg bnot cmp lnot nop})
+  '#{i il is fp g fa labaddr ld st copy zero adds pdiff cv bin neg bnot cmp lnot nop})
 
 (def ^:dynamic *accepted* accepted)
 
@@ -345,6 +346,108 @@
           (ins! (list ld (vr a) (mem (X a) (X 17))))))
     (deflabel! done)))
 
+(def max-inline
+  "The largest flat.copy and flat.zero emitted inline (unrolled, no loop: nothing to poll); a larger one is its evaluator
+  step's (an exit: Go's memmove, preemptible)."
+  256)
+
+(defn- host-range!
+  "A new register holding the host's address of the n bytes at the guest address register a (n <= max-inline), through the
+  window holding all of them (the writable ones when write, else the read-only data's too), else a branch to the slow exit."
+  [a n write]
+  (let [h (alloc!) ok (label!) slow (slow-label!)]
+    (doseq [[g lim delta] windows]
+      (let [nxt (label!)]
+        (ins! (list 'sub (X 16) (X a) (X g)))
+        (ins! (list 'cmp (X 16) (X lim)))
+        (bcond! "hs" nxt)
+        (when (> n 8)
+          (ins! (list 'add (X 17) (X 16) (imm (- n 8))))
+          (ins! (list 'cmp (X 17) (X lim)))
+          (bcond! "hs" nxt))
+        (ins! (list 'add (X h) (X a) (X delta)))
+        (b! ok)
+        (deflabel! nxt)))
+    (if write
+      (b! slow)
+      (do (ins! (list 'ldr (X 17) (mem (X 19) (imm 96))))
+          (ins! (list 'sub (X 16) (X a) (X 17)))
+          (ins! (list 'ldr (X 17) (mem (X 19) (imm 104))))
+          (ins! (list 'cmp (X 16) (X 17)))
+          (bcond! "hs" slow)
+          (when (> n 8)
+            (ins! (list 'add (X 16) (X 16) (imm (- n 8))))
+            (ins! (list 'cmp (X 16) (X 17)))
+            (bcond! "hs" slow))
+          (ins! (list 'ldr (X 17) (mem (X 19) (imm 112))))
+          (ins! (list 'add (X h) (X a) (X 17)))))
+    (deflabel! ok)
+    h))
+
+(defn- chunks
+  "The n bytes as [OFFSET WIDTH] pieces: 16 bytes (a pair), then one of 8, 4, 2, 1 for the tail."
+  [^long n]
+  (loop [i 0 out []]
+    (let [left (- n i)]
+      (cond (zero? left) out
+            (>= left 16) (recur (+ i 16) (conj out [i 16]))
+            :else (let [w (long (first (filter #(<= (long %) left) [8 4 2 1])))] (recur (+ i w) (conj out [i w])))))))
+
+(defn- width-reg [w r] (if (>= w 8) (X r) (Wr r)))
+(def ^:private ld-of {8 'ldr 4 'ldr 2 'ldrh 1 'ldrb})
+(def ^:private st-of {8 'str 4 'str 2 'strh 1 'strb})
+
+(defn- gen-move!
+  "crt's Move (memmove) of the constant n bytes from s to d: inline when both ranges are inside a window and do not overlap
+  backwards (a forward copy is memmove's when d <= s or the ranges are apart), else the operation's evaluator step."
+  [d s n]
+  (when-not (:c n) (refuse "native" nil "a copy of a size not constant"))
+  (let [n (:c n)]
+    (cond
+      (zero? n) (do (done! d) (done! s))
+      (> n max-inline) (do (done! d) (done! s) (b! (slow-label!)))
+      :else
+      (let [[dr down] (reg! d) [sr sown] (reg! s)
+            hs (host-range! sr n false)
+            hd (host-range! dr n true)
+            t1 (alloc!) t2 (alloc!)]
+        (when (> n 1)
+          ;; 1 <= hd - hs <= n-1: the ranges overlap with the destination after the source
+          (ins! (list 'sub (X 16) (X hd) (X hs)))
+          (ins! (list 'sub (X 16) (X 16) (imm 1)))
+          (ins! (list 'cmp (X 16) (imm (dec n))))
+          (bcond! "lo" (slow-label!)))
+        (doseq [[i w] (chunks n)]
+          (if (= w 16)
+            (do (ins! (list 'ldp (X t1) (X t2) (mem (X hs) (imm i))))
+                (ins! (list 'stp (X t1) (X t2) (mem (X hd) (imm i)))))
+            (do (ins! (list (ld-of w) (width-reg w t1) (mem (X hs) (imm i))))
+                (ins! (list (st-of w) (width-reg w t1) (mem (X hd) (imm i)))))))
+        (doseq [r [t1 t2 hs hd]] (release! r))
+        (when down (release! dr)) (when sown (release! sr))))))
+
+(defn- gen-fill!
+  "crt's Fill of the constant n bytes at d with the constant byte c: inline when the range is inside a writable window, else the
+  operation's evaluator step."
+  [d c n]
+  (when-not (and (:c n) (:c c)) (refuse "native" nil "a fill of a size or byte not constant"))
+  (let [n (:c n) b (bit-and (:c c) 0xff)]
+    (cond
+      (zero? n) (done! d)
+      (> n max-inline) (do (done! d) (b! (slow-label!)))
+      :else
+      (let [[dr down] (reg! d)
+            hd (host-range! dr n true)
+            t (when-not (zero? b) (let [t (alloc!)] (mov-imm! t (unchecked-multiply b 0x0101010101010101)) t))
+            z (fn [w] (if t (width-reg w t) (if (>= w 8) '(reg xzr) '(reg wzr))))]
+        (doseq [[i w] (chunks n)]
+          (if (= w 16)
+            (ins! (list 'stp (z 8) (z 8) (mem (X hd) (imm i))))
+            (ins! (list (st-of w) (z w) (mem (X hd) (imm i))))))
+        (when t (release! t))
+        (release! hd)
+        (when down (release! dr))))))
+
 (def ^:private load-widths '{.Load8 [1 :u8] .Load16 [2 :u16] .Load32 [4 :u32] .Load64 [8 :u64]})
 (def ^:private store-widths '{.Store8 1 .Store16 2 .Store32 4 .Store64 8})
 
@@ -439,6 +542,12 @@
             [vr vown] (reg! (gen vx e env))]
         (mem-access! (store-widths h) a vr)
         (release! a) (when vown (release! vr))))
+    (and (seq? x) (#{'.Move '.Fill} (first x)))
+    (let [[h m a b n] x]
+      (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+      (if (= h '.Move)
+        (gen-move! (gen a e env) (gen b e env) (gen n e env))
+        (gen-fill! (gen a e env) (gen b e env) (gen n e env))))
     (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
     :else (done! (gen x e env))))
 
@@ -726,11 +835,14 @@
 
 (defn- mutate-lines
   "The image's lines with one word changed: :word, the prologue's second word's Rd made x21, its form kept (the decoder must
-  refuse it); :semantic, the first mul made an add, its word and form both (the decoder takes it; the run must differ)."
-  [ls how]
+  refuse it), or with head the first word of that head's (word:stp, a template's: the same check); :semantic, the first mul
+  made an add, its word and form both (the decoder takes it; the run must differ)."
+  [ls how head]
   (case how
-    :word (let [i (first (keep-indexed (fn [i ^String l] (when (.startsWith l "w ") i)) ls))
-                j (inc i)
+    :word (let [j (if head
+                    (first (keep-indexed (fn [i ^String l] (when (re-find (re-pattern (str "^w [0-9a-f]+ \\(" head " ")) l) i)) ls))
+                    (inc (first (keep-indexed (fn [i ^String l] (when (.startsWith l "w ") i)) ls))))
+                _ (when-not j (refuse "native" nil "no word of " head))
                 [_ w & form] (str/split (ls j) #" ")]
             [(assoc ls j (str "w " (format "%08x" (bit-xor (Long/parseLong w 16) 1)) " " (str/join " " form))) j])
     :semantic (let [j (first (keep-indexed (fn [i ^String l] (when (re-find #"^w [0-9a-f]+ \(mul " l) i)) ls))
@@ -758,9 +870,10 @@
                   (flush)
                   (System/exit (if (every? #(= "ok" (second %)) rows) 0 1)))
     "mutate" (let [[_ how image out] args
+                   [how head] (str/split how #":" 2)
                    ls (str/split-lines (slurp image))
-                   [ls2 j] (mutate-lines ls (keyword how))]
+                   [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] | emit-list DIR LIST | mutate word|semantic IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
         (System/exit 2))))
