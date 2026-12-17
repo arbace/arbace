@@ -1880,7 +1880,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
     and LLVM's `+nan(0x..)` text is lowered;
   - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
     equal.
-- **Open:** G6 (no variadic definition in the sample yet) and G7 (taken as the std-linked mode); G9 to G12 closed (below).
+- **Open:** G6 (no variadic definition in the sample yet), G7 (taken as the std-linked mode) and G13 (no type with a Drop
+  impl in c2r's text); G9 to G12 closed (below).
 - **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
   rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
   Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
@@ -1917,6 +1918,10 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   greatest (before, a packed union kept its greatest field's alignment). Probe s15 runs; c2r's `gaps` and bin/lib/core/c2r's
   `c2r_live_gaps` no longer name G12; c2r's sample runs test/core/kernel/c2r-packed.c equal (30 equal, 0 judge gaps), and
   torture-execute/strct-pack-2 passes.
+- **G13, open** (found while closing G11, 2026-12-17; numbered at the main host's request, not worked on): a type with a `Drop`
+  impl does not run through rust-front's route. Its drop is built (the `.ll` calls `drop_glue`), but rsi's lowering refuses
+  the unknown `drop_glue` global, even for a plain `{ let _s = S { .. }; }`. c2r never prints a type with a Drop impl, so K2
+  does not need it: rust-front's own crop matter. No probe yet.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
