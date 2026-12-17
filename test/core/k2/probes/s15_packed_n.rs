@@ -3,7 +3,7 @@
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
 
-// s12 (G12, found by c2r's round 7 on torture-execute/strct-pack-2): `#[repr(C, packed(N))]`, each field aligned at most N,
+// s15 (G12, found by c2r's round 7 on torture-execute/strct-pack-2): `#[repr(C, packed(N))]`, each field aligned at most N,
 // the struct's alignment the least of N and its fields' greatest (gcc's packed and aligned(2) members, as c2r prints them).
 // rustc gives P size 18, alignment 2, ap at offset 2; rust-front's layout gave the alignment 1, as `packed` alone (so c2r's
 // layout line, asserting the checker's 2, was refused as E0080). `packed` alone (Q) is right. The code the first failing check.

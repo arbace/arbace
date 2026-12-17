@@ -58,6 +58,14 @@
 
 (defn- unsupported [what & [x]] (throw (ex-info (str "build: unsupported " what) {:what what :x x})))
 
+(def ^:dynamic *refuse-unresolved*
+  "K2 (doc/core/SPEC.md §15.5, G10): within a run with no record (build-run's native-run of c2r's programs), a value path that
+  neither the resolver nor collect's fallbacks resolve (res-def's [:unresolved ..]) refuses its body as rustc's resolver refuses
+  the program (rustc_resolve's smart_resolve_report_errors, E0425 `cannot find value `x` in this scope`), the error's words
+  :what beside {:refused :e0425 :name}, which build-run raises to the program's refusal; elsewhere `unsupported a path`, as
+  before (a record's run keeps its refused bodies' classes)"
+  false)
+
 ;; ---------------------------------------------------------------------------------------------
 ;; Types: the type checker's types as MIR's type forms (ty TEXT STRUCT)
 
@@ -665,6 +673,14 @@
           ;; RF13d: a const parameter used as a value (ExprKind::ConstParam): the constant `const N` (Const::Ty of the param)
           (and (= :param (first rd)) (= :const (:kind (second rd))))
           (mk e :const-param ty :name (:name (second rd)) :index (:index (second rd)))
+          ;; K2 (G10): a value path resolved nowhere (`&raw mut missing` in a static's initializer, a function body's
+          ;; `missing = 6`, a constant's `missing + 1`): E0425 in a run with no record, which build-run raises to the program
+          (and *refuse-unresolved* (= :unresolved (first rd)) (not (:lang path)) (seq (:segs path)))
+          (let [names (mapv :ident (:segs path))
+                names (if (= "{{root}}" (first names)) (subvec names 1) names)
+                what (str "E0425: cannot find value `" (peek names) "` in "
+                          (if (> (count names) 1) (str "`" (str/join "::" (pop names)) "`") "this scope"))]
+            (throw (ex-info what {:what what :refused :e0425 :name (peek names) :x (pr-str names)})))
           :else (unsupported "a path" (pr-str [rd (mapv :ident (:segs path)) (boolean (:lang path)) (first ty)])))))))
 
 (def ^:private op-methods

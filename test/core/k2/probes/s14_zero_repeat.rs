@@ -3,7 +3,7 @@
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
 
-// s11 (G11, found by c2r's round 7 on torture-execute/20050613-1): a repeat expression of length 0, `[0; 0]`, the value c2r
+// s14 (G11, found by c2r's round 7 on torture-execute/20050613-1): a repeat expression of length 0, `[0; 0]`, the value c2r
 // printed for C's flexible array member and gcc's zero-length array (a `[T; 0]` field). rustc builds it (an empty array,
 // its operand evaluated and dropped); rust-front's pipeline refused the module ("no body for main (a zero-length repeat)").
 // The code the first failing check.
