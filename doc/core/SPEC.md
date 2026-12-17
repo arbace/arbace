@@ -1826,11 +1826,14 @@ no hoisting into statements as Go needs.
     rustc's E0689), now suffixed (`3i32`), as `typed-lit` suffixes a constant receiver (`sxk`, `sxm`); a struct's member of a
     statement expression with statements (`({ struct large t; t.x = 2; t; }).x`, 20020320-1) printed the block's statements
     and no value (`{ ..; t.x = 2; }`): the place is read, the member the block's (`{ ..; t }.x`), and a value's member that
-    no place operation consumes is read where it stands (`sxp`). ci's own fixture with its long double and setjmp rows left
-    out (c2r's refusals), one program a function, runs equal on rust-front's route.
+    no place operation consumes is read where it stands (`sxp`). Fixture test/core/kernel/c2r-sxj.c (the user's sxj-1 (b))
+    is ci's own test/c/run/stmt-expr-jumps.c less its long double and setjmp rows (c2r refuses both, which would refuse the
+    whole program), 69 rows of 34 functions, and six functions of K2's for the faults its rows do not reach (a declaration
+    inside an initializer's statement expression, a literal receiver in a let, a struct's member of one, a static's, an
+    unused place value: 20000703-1); each of the four fixes undone, it fails.
   - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
     device, a computed goto through a static table and a local compared, jumps out of a statement expression taken and not,
-    and crossing regions. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
+    and crossing regions; c2r-sxj.c the jumps out of statement expressions of ci's fixture. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
 - **Variadics** (round 10, over G6 and G15, §15.5). ci's `va_list` is one pointer (`typedef void *__builtin_va_list`, repr/c),
   passed and copied by value, `va_arg` reading the 8-byte slot it points at and advancing it; Rust's is `core::ffi::VaList`,
   whose clone is `va_copy` and whose drop is `va_end`. A C object is a va_list by its declared type's name (`va_list`,
