@@ -5324,3 +5324,33 @@ slots; four at once at four, each holding its slot's descriptor alone, and `--qu
 3's holder's unreached need with slot 4 free, a later ticket backfilling into slot 4; backfill at three slots past a head
 that fits only raw; FIFO with room for one beside two holders; a two-slot waiter (`f9374cfdf`'s file) passed into slot 3,
 then run in slot 1. Each fails on `f9374cfdf`'s file (`HEAVY_LOCK_TEST_HL`).
+
+## As built: the memory floor (branch `gate-mem-1217`, 2026-12-17; the user's rulings of 2026-12-15)
+
+The cause. This VM's MemTotal and MemAvailable follow its host's auto-balloon governor (`nr_balloon_pages` in
+/proc/vmstat): on 2026-12-15 MemTotal went 56 → 40 → 32 → 28 GiB within a run. GG5's second clean run capped its group
+at MemTotal less 2 GiB, a watcher moving the cap with the balloon, and `javad-build` was killed at 12:14 UTC by a cap of
+about 27 GiB against its 40 declared; `bin/gate`'s own budget was likewise MemTotal less 4 (`GATE_MEM_RESERVE_GIB`),
+`bin/gate-lane`'s too, and `bin/heavy-lock`'s `HEAVY_MEM_GIB=all` MemTotal. The host now keeps a RAM floor of 56 GiB for
+the VM (`ram_floor_mib`, deployed 18:04 UTC with a restart), the only memory guaranteed; the third run pinned its cap at
+54 GiB and `GATE_MEM_BUDGET_GIB=52` by hand (`.tmp/gg3/run-gg5.bash`).
+
+**One number** (ruling 1). `bin/lib/mem-floor.bash` holds it: `mem_floor_gib` 56 (`ARBACE_MEM_FLOOR_GIB` for another host:
+the Mac, a test), `mem_budget_gib` the floor less 4, 52 (`GATE_MEM_BUDGET_GIB` when given), `mem_all_gib` the floor less 2,
+54. `bin/gate` computes the budget from it for every run and plan and exports it (the lanes', the clean run's, handed to the
+clone whatever its mode, and the planner's refusal below); `bin/gate-lane`'s default budget is the library's;
+`bin/heavy-lock`'s `all` is 54 GiB (a ticket of `all` still runs alone: 54 GiB at its 125% cap exceeds any MemAvailable of
+a 64 GiB guest; it still has no cgroup cap of its own, the caller's group holding the run, as `run-gg5.bash`'s
+`memory.max` 54 GiB does). `GATE_MEM_RESERVE_GIB` is gone. The clean record's `:host` names the floor and the budget
+beside `:mem-kib`, the MemTotal seen at the end (a record of the balloon's state, never a size).
+
+Live memory still read, each deciding only whether to wait now or logging: `bin/heavy-lock`'s admission of a job beside
+other holders and its backfill (MemAvailable less 2 GiB less the holders' unreached need), `bin/gate-lane`'s free mode (the
+essential memory lane and `--concurrent`'s free rule: MemAvailable less the margin), the sampler's `mem.tsv` and the
+summary's lowest MemAvailable, `--plan`'s simulation of the free rule, the record's `:mem-kib`, `bin/night`'s opening line,
+and the tools' own GOMEMLIMIT defaults (`bin/lib/repr-rust/gomem.bash`, `bin/rust-front`: a quarter of MemAvailable within
+1800-4500 MiB, capped by `bin/gate-policy mem` at the step's admission under the gate). A balloon that shrinks makes them
+wait or start smaller; none of them sizes a cap or a budget. `test/gate/mem-floor-test.bash` holds it: the library's
+figures and overrides, `bin/gate-lane`'s budget, `bin/heavy-lock`'s `all` on a scratch lock (54 GiB whatever MemTotal is),
+and a scan of `bin/gate`, `bin/gate-lane`, `bin/heavy-lock` and `bin/lib/gate-run.bash` in which every MemTotal and
+MemAvailable read is one of the classes above (its control: a copy of `bin/gate-lane` with the old budget is found).

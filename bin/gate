@@ -163,8 +163,8 @@
 #                                   host's big lock taken once for the whole run (bin/heavy-lock;
 #                                   GATE_CONCURRENT_HELD=1 or GATE_HEAVY_CMD=env: the caller holds it); since
 #                                   GTS227 (a) in the memory lanes: every step admitted by its declared :mem-gib
-#                                   (bin/gate-lane: within GATE_MEM_BUDGET_GIB, default MemTotal less
-#                                   GATE_MEM_RESERVE_GIB 4; the steps of GATE_LANE_BIG_GIB, 16, or more one at a
+#                                   (bin/gate-lane: within GATE_MEM_BUDGET_GIB, default the floor less 4, 52 GiB:
+#                                   bin/lib/mem-floor.bash; the steps of GATE_LANE_BIG_GIB, 16, or more one at a
 #                                   time, lane 1; the rest beside, lane 2; the plan's order decides), its tools
 #                                   taking no lock; GATE_LANES=0: GTS37 (a)'s one heavy step at a time on a lock of
 #                                   its own (GATE_CONCURRENT_LOCK, default .tmp/gate-concurrent.lock)
@@ -585,7 +585,9 @@ gate_keep_env() {
     GATE_NOW) [ -n "${ARBACE_GATE_STORE:-}" ] ;;
     GATE_CONCURRENT_HELD|GATE_CONCURRENT_LOCK|GATE_CPU_LOG|GATE_AUDIT_*) return 0 ;;
     # GTS227 (a): the memory lanes' scheduling (never what passes)
-    GATE_LANES|GATE_MEM_BUDGET_GIB|GATE_MEM_RESERVE_GIB|GATE_LANE_BIG_GIB|GATE_LANE_POLL) return 0 ;;
+    GATE_LANES|GATE_MEM_BUDGET_GIB|GATE_LANE_BIG_GIB|GATE_LANE_POLL) return 0 ;;
+    # (the user's ruling of 2026-12-15: the host's memory floor, the one number the budget comes from: another host's)
+    ARBACE_MEM_FLOOR_GIB) return 0 ;;
     # (and the essential memory lane's: off with GATE_MEM_LANE=0, its margin below MemAvailable)
     GATE_MEM_LANE|GATE_LANE_MARGIN_GIB) return 0 ;;
     # (GTS248 (a): the host's one lane state, on with GATE_LANE_SHARED=1 until a night proves it; GTS249: the lanes'
@@ -1067,13 +1069,14 @@ clean_launch() {
   [ -f "$frozen" ] || frozen=
   for v in $(compgen -e); do
     case $v in
-      ARBACE_GOROOT|ARBACE_HEAVY_LOCK|ARBACE_HEAVY_HELD|GATE_HEAVY_CMD|GATE_TEST_JOBS) ;;
+      ARBACE_GOROOT|ARBACE_HEAVY_LOCK|ARBACE_HEAVY_HELD|GATE_HEAVY_CMD|GATE_TEST_JOBS|ARBACE_MEM_FLOOR_GIB) ;;
       ARBACE_*|GATE_*|J2G_*|REPR_*|JAVA_CHECK_*|CLOJURE_TESTS_*|GOI_*|FROZEN_*|JAVAC_*|BOX_*|HEAVY_LOCK_*|TMPDIR|GOCACHE|GOFLAGS|GOROOT|GOOS|GOARCH|GOMEMLIMIT) unset+=(-u "$v") ;;
     esac
   done
   env ${unset[@]+"${unset[@]}"} TMPDIR="$dir/.tmp/tmp" GOCACHE="$dir/.tmp/go-build" GATE_CLEAN_INNER=1 GATE_CLEAN_TAG="$tag" \
       GATE_CLEAN_ROTATION_STATUS="$rot" GATE_CLEAN_ROTATION_EDN="$base/$sha.rotation.edn" ${GATE_CLEAN_WHOLE:+GATE_CLEAN_WHOLE="$GATE_CLEAN_WHOLE"} \
       ARBACE_HEAVY_LOCK="${ARBACE_HEAVY_LOCK:-$main/.tmp/big.lock}" ${frozen:+FROZEN_JAR="$frozen"} ${only_env[@]+"${only_env[@]}"} \
+      GATE_MEM_BUDGET_GIB="$GATE_MEM_BUDGET_GIB" \
       ${lanes_env[@]+"${lanes_env[@]}"} "$dir/bin/gate" ${full:+--full} --clean 2>&1 | tee "$base/$sha.out"
   st=${PIPESTATUS[0]}
   rm -rf "${out:?}"; mkdir -p "$out"
@@ -1140,7 +1143,10 @@ clean_record() {
   echo ";; a fresh clone of the commit, empty caches, every step run and audited; written by bin/gate."
   printf '{:tag "%s"\n :commit "%s"\n :date "%s"\n :mode :%s\n :status :%s\n :wall-s %s\n' \
     "${GATE_CLEAN_TAG:-}" "$commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$([ "$status" = 0 ] && echo passed || echo failed)" $(( $(date +%s) - start ))
-  printf ' :host {:cpus %s :mem-kib %s :kernel "%s"}\n' "$(nproc)" "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" "$(uname -r)"
+  # (:mem-kib the MemTotal seen at the end, a record of the balloon's state, never a size; the floor and the budget the run
+  # was sized from beside it: bin/lib/mem-floor.bash, the user's ruling of 2026-12-15)
+  printf ' :host {:cpus %s :mem-kib %s :mem-floor-gib %s :mem-budget-gib %s :kernel "%s"}\n' "$(nproc)" "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
+    "$(mem_floor_gib)" "$GATE_MEM_BUDGET_GIB" "$(uname -r)"
   printf ' :env {:all-parts true :forms-only true :heavy-cmd "%s"}\n' "$GATE_HEAVY_CMD"
   # GTS227 (a): the memory lanes' budget and big step, when the run used them (else serial)
   # (GTS249: the rule; the free one's margin below MemAvailable in place of the budget)
@@ -1211,16 +1217,23 @@ if [ -n "$rotation_status" ]; then rotation_check; exit; fi
 if [ -n "$pins" ]; then clean_pins "$pins_out"; exit; fi
 if [ -n "$outside" ]; then outside_pins; exit; fi
 # GTS227 (a), the memory lanes: --concurrent (and --clean --concurrent) schedules every step by its declared :mem-gib
-# (bin/gate-lane: the budget GATE_MEM_BUDGET_GIB, default MemTotal less GATE_MEM_RESERVE_GIB 4; lane 1 the steps of
+# (bin/gate-lane: the budget GATE_MEM_BUDGET_GIB, default the floor less 4, below; lane 1 the steps of
 # GATE_LANE_BIG_GIB, 16, or more, one at a time; lane 2 the rest beside it), under the host's big lock held once for the
 # whole run (bin/heavy-lock: its FIFO; GATE_CONCURRENT_HELD=1 or GATE_HEAVY_CMD=env: the caller holds it); GATE_LANES=0:
 # GTS37 (a)'s one heavy step at a time on a lock of the gate's own (not with --clean)
+# The memory budget (the user's ruling of 2026-12-15; doc/GATE-SURVEY.md, "As built: the memory floor"): one number in the
+# tree, the host's RAM floor (bin/lib/mem-floor.bash, 56 GiB), the budget its less 4 (52), GATE_MEM_BUDGET_GIB when given;
+# never the live MemTotal or MemAvailable, which the host's balloon moves under a running step. Every run and plan has it:
+# the lanes admit within it, the clean run is handed it, and the planner refuses a step that would run and declares more
+# (gate.plan: at plan time, before anything runs)
+. "$root/bin/lib/mem-floor.bash"
+GATE_MEM_BUDGET_GIB=$(mem_budget_gib) || exit 2
+case $GATE_MEM_BUDGET_GIB in ''|*[!0-9.]*|*.*.*|.*) echo "gate: GATE_MEM_BUDGET_GIB=$GATE_MEM_BUDGET_GIB: a number of GiB" >&2; exit 2 ;; esac
+export GATE_MEM_BUDGET_GIB
 lanes=
 if [ -n "$concurrent" ]; then
   if [ "${GATE_LANES:-1}" != 0 ]; then
     lanes=1
-    GATE_MEM_BUDGET_GIB=${GATE_MEM_BUDGET_GIB:-$(awk -v r="${GATE_MEM_RESERVE_GIB:-4}" '/^MemTotal:/ {b = int($2 / 1048576 - r); print (b < 1 ? 1 : b)}' /proc/meminfo)}
-    export GATE_MEM_BUDGET_GIB
   elif [ -n "$clean" ]; then usage
   fi
   if [ -z "$plan_only" ] && [ -z "${GATE_CONCURRENT_HELD:-}" ] && [ "${GATE_HEAVY_CMD:-}" != env ]; then
