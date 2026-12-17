@@ -236,7 +236,7 @@ them honest), and CR1 starts from it.
 | cpp | expressions | case, list | 83 | 60 | 19 | 4 | 0 |
 | cpp | statements | case, list | 26 | 21 | 4 | 1 | 0 |
 | cpp | declarations | case, list | 41 | 17 | 21 | 3 | 0 |
-| cpp | types | case, def, list | 52 | 37 | 14 | 1 | 0 |
+| cpp | types | case, def, list | 53 | 37 | 15 | 1 | 0 |
 | cpp | sema-expressions | case | 78 | 73 | 0 | 5 | 0 |
 | cpp | sema-statements | case | 20 | 19 | 0 | 1 | 0 |
 | cpp | sema-initializers | case | 13 | 12 | 0 | 1 | 0 |
@@ -325,9 +325,9 @@ them honest), and CR1 starts from it.
 | js | object-protocol | list | 13 | 13 | 0 | 0 | 0 |
 | js | jobs | consts | 3 | 3 | 0 | 0 | 0 |
 | js | intrinsics | consts | 141 | 76 | 0 | 1 | 64 |
-| all | 115 levels | | 40368 | 37192 | 1220 | 937 | 1019 |
+| all | 115 levels | | 40369 | 37192 | 1221 | 937 | 1019 |
 
-Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakest kind), 276 of 40368, by level: java operators 18 of 81, go decls 5 of 10, go statements 2 of 28, go expressions 4 of 46, go types 1 of 13, c expressions 4 of 56, c types 4 of 53, cpp expressions 4 of 83, cpp statements 2 of 26, cpp declarations 4 of 41, cpp types 12 of 52, haskell expressions 1 of 41, rust items 1 of 20, rust mir-unwind 1 of 4, rust mir-operators 20 of 46, rust mir-callees 11 of 11, llvm instructions 5 of 76, llvm constants 25 of 57, llvm types 2 of 23, llvm items 1 of 17, llvm properties 54 of 87, asm-amd64 items 11 of 17, asm-arm64 items 11 of 17, asm-riscv64 items 11 of 17, mlir structure 2 of 2, mlir types 24 of 32, mlir attributes 6 of 21, jvm items 16 of 16, js forms 1 of 73, js object-protocol 13 of 13.
+Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakest kind), 276 of 40369, by level: java operators 18 of 81, go decls 5 of 10, go statements 2 of 28, go expressions 4 of 46, go types 1 of 13, c expressions 4 of 56, c types 4 of 53, cpp expressions 4 of 83, cpp statements 2 of 26, cpp declarations 4 of 41, cpp types 12 of 52, haskell expressions 1 of 41, rust items 1 of 20, rust mir-unwind 1 of 4, rust mir-operators 20 of 46, rust mir-callees 11 of 11, llvm instructions 5 of 76, llvm constants 25 of 57, llvm types 2 of 23, llvm items 1 of 17, llvm properties 54 of 87, asm-amd64 items 11 of 17, asm-arm64 items 11 of 17, asm-riscv64 items 11 of 17, mlir structure 2 of 2, mlir types 24 of 32, mlir attributes 6 of 21, jvm items 16 of 16, js forms 1 of 73, js object-protocol 13 of 13.
 
 ### The candidates and the crops whose heads lower to them
 
@@ -542,7 +542,7 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | typing | layout-bearing | 2 | llvm (15940), mlir (900) |
 | typing | hindley-milner | 1 | ocaml (40) |
 | typing | type-classes | 1 | haskell (34) |
-| typing | templates | 1 | cpp (23) |
+| typing | templates | 1 | cpp (24) |
 | typing | traits | 1 | rust (7) |
 | typing | untyped | 8 | asm-amd64 (474), asm-arm64 (75), asm-riscv64 (65), llvm (21), c (5), cpp (1), rust (1), mlir (1) |
 | typing | erased-gradual | 1 | js (54) |
