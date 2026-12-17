@@ -5420,3 +5420,26 @@ runs `bin/gate`'s clean-record block (between its markers) and its EXIT trap on 
 after c0 passed and c1 failed (its record :failed and :stopped, c2 absent, missing measures nil; the control: the old trap
 writes nothing), `--only failed` on it (c1 and c2 with their builds rerun, c0 skipped; c0 changed since: refused), the
 rerun's normal end merged (:passed, c0 at run 0, the rest at run 1, run 0 :stopped), and a stopped `--only` run merged too.
+
+**A failed build does not end a clean run** (the user's ruling GM-3 (b) of 2026-12-17). Before, `bin/gate`'s builds loop (every
+`:kind :build` step, in the plan's order, before the checks: go-build, javac-tool, javad-build, cpp-runtime, cpp-ppref,
+pyi-aot-runtime) exited at the first failed build, and ruling 3's trap wrote a record with every check missing, so `--only
+failed` reran the whole table. Now, in the clean run (`GATE_CLEAN_INNER`; the ordinary gate still stops at once, where a
+fast failure is the point), the loop says `the clean run goes on past NAME` and goes on: the later builds, then every phase's
+checks, as planned. What ties a step to a build is the plan's NEEDS column (`:needs` and the producers of its `:uses`):
+`run_one`'s need check, the one that already held a failed check's consumers, writes `notrun NAME` for a step whose need did
+not pass, a build behind a build too (javad-build behind javac-tool), and the steps behind those in turn. The record names
+it: a `:not-run` step carries `:behind "NAME"`, the step it waited on. The checks that need nothing that failed run and are
+recorded as ever. The second plan (GT5's, after the builds) keeps the first one when it fails past a failed build (the
+clean run reruns every check; its keys only name the passes) and stops the run otherwise, as before. Stage 0 and the other
+pre-steps still end the run (the planner and every tool run on stage 0). `--only failed` on such a record selects the
+`:not-run` checks with the builds they need, and since GM-3 (b) `gate.clean`'s builds are closed over the builds' own
+`:needs` (before, a selection whose checks needed javad-build alone made javad-build and declared javac-tool `none`, so that
+javad-build was not run behind it; `--only c3` in the test, with the old `clean.ae`: `none b2`, `run b3`). Ties by `:hosts`
+alone are not followed: in the tiers a clean run runs, every step on `:gate`, `:prog`, `:javac`, `:javac-prog` or `:javad`
+declares the build in its `:needs` closure; the five that do not (`j2g-edge-jvm`, `javac-edge-jvm`, `javac-classes`,
+`oracle-go-jvm`, `repr-java-suite-jvm`) are the oracle tier's. `test/gate/clean-resume-test.bash` 6-8 runs the builds block
+(between its markers) with the runner library's `run_one`, `report` and `step` on a fabricated plan: b2 fails, b3 a build
+on b2, c0 and c2 on b1, c1 on b2, c3 on b3: c0 and c2 run and pass, b3 and c1 `:not-run :behind "b2"`, c3 behind b3, the
+record `:failed` and not `:stopped`; the control, the loop as it was, stops at b2 with no check run; `--only failed` on that
+record makes b2 and b3 (not b1) and reruns c1 and c3 alone; `--only c3` makes b2 with b3.

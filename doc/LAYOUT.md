@@ -681,7 +681,8 @@ Direction:
   does not read replaced, GTS80 (a); `record_pass` writes each file through a temporary name); `--clean --only
   STEP,...|failed|changed` reruns some steps into the record, a program host not built compared by its build's key
   (GTS79 (b)), and a clean run that stops before its end still writes its record so far from its EXIT trap (`:stopped`; the
-  user's ruling 3 of 2026-12-15, `test/gate/clean-resume-test.bash`); since GTS81 (a) each check family has a negative control, a case's run judged against another case's
+  user's ruling 3 of 2026-12-15, `test/gate/clean-resume-test.bash`), and goes on past a failed build, the steps that need it
+  recorded `:not-run :behind` it (GM-3 (b), 2026-12-17); since GTS81 (a) each check family has a negative control, a case's run judged against another case's
   reference by the family's own judge, that must fail (`test/java/controls.edn`, `test/goi/controls.txt`,
   `test/clojure/controls.edn`, `test/oracle/controls.edn`, `test/diffcheck/controls.edn`): one that passes fails the
   step (doc/GATE-SURVEY.md, "As built: GTS72, GTS79-GTS82 (write-ahead)"; since GTS84-GTS86 also Java's diagnostics and
@@ -802,7 +803,7 @@ Direction:
   its `:mem-gib` and 1.1 x its recorded peak (the plan prints UNDER), that figure its `GATE_STEP_MEM_GIB`, under which
   `bin/gate-policy mem` caps the tools' `GOMEMLIMIT` defaults, and `ARBACE_DISK_POLICY=gate`, under which their disk guards yield;
   the memory sized from one number, the host's RAM floor (`bin/lib/mem-floor.bash`: 56 GiB; the budget, `GATE_MEM_BUDGET_GIB`,
-  52, `bin/heavy-lock`'s `HEAVY_MEM_GIB=all` 54; never the live MemTotal or MemAvailable, which the host's balloon moves: the
+  52, `bin/heavy-lock`'s `HEAVY_MEM_GIB=all` 54, a cgroup cap of its own at that figure, one process killed past it, GM-1 (b); never the live MemTotal or MemAvailable, which the host's balloon moves: the
   user's ruling of 2026-12-15, doc/GATE-SURVEY.md, "As built: the memory floor"), a step that may run and declares more than
   the budget refused at plan time (`gate.plan`'s REFUSED lines);
   `bin/gate --nightly --concurrent` runs (`bin/night --concurrent`); `test/gate/caches.edn`, every cache with its rule, read by

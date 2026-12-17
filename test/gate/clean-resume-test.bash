@@ -12,6 +12,14 @@
 #     :runs (A's :stopped and :failed, B's --only failed and its logs), each step naming the run it passed at (c0 :run 0; b1,
 #     b2, c1, c2 :run 1)
 #  5. a stop in B (an --only run) merges too: the base's passes kept, B's failure in its own run
+# A failed build in a clean run (the user's ruling GM-3 (b) of 2026-12-17): bin/gate's builds block (between its "builds"
+# markers) with bin/lib/gate-run.bash's runner (run_one, report, step: the steps' commands really run, true or false), on a
+# fabricated plan: b1 passes, b2 fails (exit 7), b3 a build that needs b2, c0 and c2 on b1, c1 on b2, c3 on b3:
+#  6. the run goes on past b2: c0 and c2 run and pass, c1 and b3 are recorded :not-run :behind "b2", c3 :behind "b3"; the
+#     record :failed, not :stopped (it reached its end)
+#  7. control: the builds loop as it was (a failed build ends the gate) stops at b2: no check ran, the record :stopped
+#  8. --only failed on the record of 6: b2 and b3 rebuilt, b1 not; c1 and c3 rerun, c0 and c2 skipped on their clean
+#     passes; and --only c3 makes b2 too, the build b3 needs (gate.clean's builds closed over the builds' :needs since GM-3 (b))
 # Seconds, no build, no gate run. Usage: test/gate/clean-resume-test.bash
 # needs: exe (gate.clean on stage 0)
 set -u
@@ -139,6 +147,93 @@ if [ -f "$m" ] && grep -q '^ :status :failed' "$m" && grep -q '{:step "c0", .*:s
    && grep -q '{:step "b2", .*:status :fail, .*:run 1}' "$m" && grep -q '{:commit "dddd", .*:status :failed, .*:stopped "the run stopped (exit 1)' "$m"; then
   ok "a stopped --only run merged: the base's passes kept (c0 at run 0), b2's failure in run 1, the run :stopped"
 else no "the stopped --only run: $(cat "$t/d.out"; cat "$m" 2>&1 | head -30)"; fi
+
+# ---- 6-8. GM-3 (b): a failed build in a clean run
+sed -n '/^# --- builds begin/,/^# --- builds end/p' "$here/bin/gate" > "$t/builds.bash"
+grep -q 'build_failed=' "$t/builds.bash" || no "no builds block in bin/gate"
+# the builds loop before GM-3 (b) (bin/gate at 91008e884), the control
+cat > "$t/builds-old.bash" <<'EOF'
+built=
+for n in "${order[@]}"; do
+  [ "${kind[$n]}" = build ] || continue
+  [ "${dec[$n]}" = build ] && built=1
+  run_one "$n"; report "$n"
+  if ! ok_status "$n" && [ "${dec[$n]}" = build ]; then
+    tail -20 "$logs/$n.log"; echo "== gate FAILED ($(secs "$start"))"; exit 1
+  fi
+done
+EOF
+plan_gm3() {  # plan_gm3 DIR: the plan (b2 fails), each check's material
+  local d=$1 x; mkdir -p "$d/plan"
+  {
+    printf 'makefile\talways\t-\tpre\t-\t-\t-\t-\t1\t-\t-\t-\tevery run\t-\t-\t-\talways\t-\t-\ttrue\n'
+    printf 'b1\tbuild\t-\tbuild\t-\t-\t-\t-\t1\t-\t-\t-\tneeded\t-\t-\t-\tbuild\t1\t-\ttrue\n'
+    printf 'b2\tbuild\t-\tbuild\t-\t-\t-\t-\t1\t-\t-\t-\tneeded\t-\t-\t-\tbuild\t1\t-\techo b2 broke; exit 7\n'
+    printf 'b3\tbuild\t-\tbuild\t-\tb2\t-\t-\t1\t-\t-\t-\tneeded\t-\t-\t-\tbuild\t1\t-\ttrue\n'
+    for x in c0:b1 c1:b2 c2:b1 c3:b3; do
+      printf '%s\trun\tk%s\tessential\tserial\t%s\t-\t-\t1\t-\t-\t-\tkey\t-\t-\t-\tcheck\t1\t-\ttrue\n' "${x%%:*}" "${x:1:1}" "${x#*:}"
+      printf 'file %s bin/%s\n' "${x:1:1}" "${x%%:*}" > "$d/plan/${x%%:*}.inputs"
+    done
+  } > "$d/plan.tsv"
+  printf '{:gate "g"}\n' > "$d/hosts.edn"; printf '{:ok true}\n' > "$d/pins.edn"; echo 0 > "$d/makefile.status"
+}
+# a fabricated inner gate that runs: the runner library (its store, the disk floor, the rotation's notes stubbed), the
+# clean-record block, the EXIT trap, BUILDS (a builds loop), then the essential checks in order and the normal end
+runs() {  # runs LOGS COMMIT BUILDS
+  local lg=$1 c=$2 bl=$3
+  (
+    root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/mem-floor.bash"; . "$here/bin/lib/gate-run.bash" || exit 9
+    disk_admit() { return 0; }; gate_cache_cap() { :; }; record_pass() { :; }; rotation_note() { :; }; judge_note() { :; }
+    . "$t/block.bash"
+    logs=$lg store=$t/store-gm3 full= mode=essential status=0 commit=$c start=$(date +%s) GATE_HEAVY_CMD=env lane_rule= sampler_pid=999999999
+    rerun=1 audit_all= serial=1
+    export GATE_CLEAN_INNER=1 GATE_CLEAN_TAG=toy GATE_MEM_BUDGET_GIB=52
+    unset GATE_CLEAN_ONLY GATE_LANES
+    load_plan
+    eval "$trap_now"
+    . "$bl"
+    run_queue essential.serial $(names_of essential)
+    for x in $(names_of essential); do report "$x"; done
+    clean_write
+  )
+}
+unset GATE_CLEAN_ONLY GATE_CLEAN_BASE GATE_CLEAN_LOGS_NAME
+E=$t/lr/eeee.logs/gate; plan_gm3 "$E"
+runs "$E" eeee "$t/builds.bash" > "$t/e.out" 2>&1
+m=$E/clean-record.edn
+if [ -f "$m" ] && grep -q '^ :status :failed' "$m" && ! grep -q '^ :stopped' "$m" \
+   && grep -q '{:step "b1" :kind :build :status :pass' "$m" && grep -q '{:step "b2" :kind :build :status :fail :exit 7' "$m" \
+   && grep -q '{:step "b3" :kind :build :status :not-run :behind "b2"' "$m" \
+   && grep -q '{:step "c0" :kind :check :status :pass' "$m" && grep -q '{:step "c2" :kind :check :status :pass' "$m" \
+   && grep -q '{:step "c1" :kind :check :status :not-run :behind "b2"' "$m" && grep -q '{:step "c3" :kind :check :status :not-run :behind "b3"' "$m" \
+   && grep -q 'the clean run goes on past b2' "$t/e.out" && grep -q 'FAILED  c1 (not run: b2 did not pass)' "$t/e.out" \
+   && grep -q 'ok  c0 ' "$t/e.out" && grep -q 'ok  c2 ' "$t/e.out"; then
+  ok "a failed build (b2) in a clean run: the run went on, c0 and c2 ran and passed, b3 and c1 :not-run :behind b2, c3 behind b3, the record :failed at its end"
+else no "GM-3 (b)'s run: $(cat "$t/e.out"; cat "$m" 2>&1 | head -30)"; fi
+
+# ---- 7. control: the loop as it was stops at b2, before any check
+O=$t/lr/oooo.logs/gate; plan_gm3 "$O"
+runs "$O" oooo "$t/builds-old.bash" > "$t/o.out" 2>&1
+m=$O/clean-record.edn
+if [ -f "$m" ] && grep -q '^ :stopped "the run stopped (exit 1)' "$m" && grep -q '{:step "b2" :kind :build :status :fail :exit 7' "$m" \
+   && ! grep -q '"c0"\|"c1"\|"c2"\|"c3"\|"b3"' "$m" && [ ! -e "$O/c0.status" ]; then
+  ok "control: the builds loop as it was ends the clean run at b2: no check ran (c0, c2 lost), b3 never tried, the record :stopped"
+else no "control (the old loop): $(cat "$t/o.out"; cat "$m" 2>&1 | head -30)"; fi
+
+# ---- 8. --only failed on 6's record; --only c3 closes the builds over b3's need
+base=$t/clean-toy-gm3.edn; cp "$E/clean-record.edn" "$base"
+F=$t/lr/eeee.logs.1/gate; plan_gm3 "$F"
+sel3() { (root=$here; . "$here/bin/lib/tools.bash"; cd "$here" && arbace_tool -p "$here/test" -m gate.clean select "$here" "$F" "$base" "$t/lr" "$1" "$2"); }
+sel3 failed builds > "$t/g-b.tsv" 2>&1; sb=$?
+sel3 failed checks > "$t/g-c.tsv" 2>&1; sc=$?
+if [ $sb = 0 ] && [ $sc = 0 ] && grep -qP '^none\tb1\t' "$t/g-b.tsv" && grep -qP '^run\tb2\t' "$t/g-b.tsv" && grep -qP '^run\tb3\t' "$t/g-b.tsv" \
+   && grep -qP '^run\tc1\t' "$t/g-c.tsv" && grep -qP '^run\tc3\t' "$t/g-c.tsv" \
+   && grep -qP '^skip\tc0\tpassed clean at eeee' "$t/g-c.tsv" && grep -qP '^skip\tc2\tpassed clean at eeee' "$t/g-c.tsv"; then
+  ok "--only failed past the failed build: b2 and b3 rebuilt (b1 not), c1 and c3 rerun, c0 and c2 skipped on their clean passes"
+else no "--only failed after GM-3 (b): $sb $sc: $(cat "$t/g-b.tsv" "$t/g-c.tsv")"; fi
+sel3 c3 builds > "$t/g-3.tsv" 2>&1; s3=$?
+[ $s3 = 0 ] && grep -qP '^run\tb3\t' "$t/g-3.tsv" && grep -qP '^run\tb2\t' "$t/g-3.tsv" && grep -qP '^none\tb1\t' "$t/g-3.tsv" \
+  && ok "--only c3: b3 and b2, the build b3 needs, made (b1 not)" || no "--only c3's builds: $s3 $(cat "$t/g-3.tsv")"
 
 echo "clean-resume-test: $n checks, $bad failed"
 [ "$bad" = 0 ]
