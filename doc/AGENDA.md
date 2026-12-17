@@ -67,8 +67,7 @@ arbace-2026's tag `arbace-2026-final`, the readers rehearsed at it) and GG4 (thi
   a step of its own), and other declarations are below their recorded peaks (`bin/gate --mem-check`: java-check 5.0 against 3, suite-go
   21.9 against 19, oi-, python-read- and rust-read-essential 4 to 4.7 against 3, ...): lanes-test fails on them once a new clean record
   holds those peaks; `test/gate/crops/jvm.edn`'s bytecode-check fragment lacks its `:start-after` (harmless: the builds run first); no
-  `:crop-pins` line for the class-file and wasm crops; rotation-controls-test covers C, Go and Java alone; the guard on `--work` for the other crops' checks; the AOT classes that match nothing now (`:aot-unregistered`,
-  `:aot-godebug`, `:aot-memory`, `:aot-fixture`).
+  `:crop-pins` line for the class-file and wasm crops; rotation-controls-test covers C, Go and Java alone; the guard on `--work` for the other crops' checks.
 - **Origins:** a deeper comparison of the files only the script looked at (`.tmp/origins-1214/REPORT.md`, 2026-12-14).
 - pyi's race check over its C libraries.
 
