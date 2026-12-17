@@ -2528,8 +2528,8 @@ function snapshotCheck(received, props, hint, name) {
   if (!current) throw new Error(name + "() is not available outside a test");
   const s = serialize(received, props, name).replace(/\r\n?/g, "\n");
   const base = current.snapName + (hint ? ": " + hint : "");
-  const n = (current.snapCounts.get(base) || 0) + 1;
-  current.snapCounts.set(base, n);
+  const n = (file.snapCounts.get(base) || 0) + 1;
+  file.snapCounts.set(base, n);
   const key = base + " " + n;
   // a snapshot file whose path is over PATH_MAX (4,096 bytes with its NUL): the test fails (snapshot.test.ts)
   if (new TextEncoder().encode(file.snapPath).length >= 4096) {
@@ -2599,7 +2599,7 @@ function stripIndent(s) {
 
 function inlineCheck(received, props, snap, name) {
   // an inline snapshot takes its number in the test's count too (snapshot.test.ts's "snapshot numbering")
-  if (current) current.snapCounts.set(current.snapName, (current.snapCounts.get(current.snapName) || 0) + 1);
+  if (current && file) file.snapCounts.set(current.snapName, (file.snapCounts.get(current.snapName) || 0) + 1);
   // the file's inline snapshot calls in the order they ran: the kth is taken for the kth call site of its text (inlineSites)
   const k = file ? file.inlineCalls++ : -1;
   const s = serialize(received, props, name).replace(/\r\n?/g, "\n");
@@ -4230,6 +4230,8 @@ async function runTest(t, failure, emit = report, park) {
   t.past = undefined;
   for (let r = 0; r < runs; r++) {
     for (let a = 0; a < attempts; a++) {
+      // a retry or a repeat counts its snapshots from 0 again, every name's (Bun's Execution.reset_sequence, Jest's)
+      if (r > 0 || a > 0) file.snapCounts.clear();
       err = await runOnce(t, path, park);
       tries = a + 1;
       if (err === undefined) break;
@@ -4299,7 +4301,7 @@ function isConcurrent(t) {
 async function runOnce(t, path, park) {
   const rec = {
     fullName: path.join(" "), snapName: path.join(" "), assertions: 0, expectAssertions: undefined, hasAssertions: false,
-    finished: [], afterBody: [], snapCounts: new Map(), errors: [], concurrent: isConcurrent(t),
+    finished: [], afterBody: [], errors: [], concurrent: isConcurrent(t),
   };
   current = rec;
   running.push(rec);
@@ -4418,6 +4420,9 @@ const api = {
       display, guest, root: newScope("", null, "run"), hasOnly: false, queued: [], ids: new Map(),
       counts: { pass: 0, fail: 0, skip: 0, todo: 0 }, snapPath: dir + "/__snapshots__/" + base + ".snap", added: new Map(),
       used: new Map(), snapStats: { added: 0, updated: 0, matched: 0 }, inlineCalls: 0, inline: null,
+      // a snapshot's number counts the calls under its name in the whole file, so a second test of one name goes on from the
+      // first's (Bun's Snapshots.counts, src/runtime/test_runner/snapshot.rs; queue 695)
+      snapCounts: new Map(),
       snapshots: () => {
         if (!snaps) {
           const t = host.readFile(dir + "/__snapshots__/" + base + ".snap");
