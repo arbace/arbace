@@ -51,7 +51,8 @@
     ^{:tag (map int (* nativeFn))} Fns
     ^{:tag (slice string)} Report
     ^{:tag (slice (* nativeFn))} used
-    ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15): set when a function passed its checks at its first entry from Go,\n0 before (a native call to it is then its evaluator step).\n"} fntab))
+    ^{:tag (slice uint64) :doc "fntab is the native entries by function index (§15): set when a function passed its checks at its first entry from Go,\n0 before (a native call to it is then its evaluator step).\n"} fntab
+    ^{:tag int :doc "callees is the image's callees line: one more than the largest function index a native call names (queue 692's review),\n-1 when the image has none (then no native call: the table's bound unknown).\n"} callees))
 
 (go/const ^{:doc "arenaWords is the native frames' stack's size in words (§15): the calls' records and the natively called frames' slots,\n8 MiB.\n"} arenaWords (<< 1 20))
 
@@ -70,7 +71,7 @@
 (go/var ^{:tag bool :doc "YieldGosched: a yield calls runtime.Gosched (tools/flatrun --native-yield return clears it, the probe's\ncomparison).\n"} YieldGosched true)
 
 (go/func ParseNative "ParseNative reads a native image's text.\n" [^string text] :results [(* NativeImage) error]
-  (let [im (addr (lit NativeImage :Fns (lit (map int (* nativeFn)))))
+  (let [im (addr (lit NativeImage :Fns (lit (map int (* nativeFn))) :callees -1))
         ls (strings/Split text "\n")
         ^{:tag (* nativeFn)} cur nil]
     (when (or (== (len ls) 0) (!= (aget ls 0) "arbace-native 1 arm64"))
@@ -127,6 +128,11 @@
               (return nil (fmt/Errorf "native: line %d: end" (+ i 2))))
             (aset (.-Fns im) (.-Fn cur) cur)
             (set! cur nil))
+          (case ["callees"]
+            (let [(values n err) (strconv/Atoi (aget fs 1))]
+              (when (or (!= err nil) (< n 0) (> n (<< 1 24)))
+                (return nil (fmt/Errorf "native: line %d: callees" (+ i 2))))
+              (set! (.-callees im) n)))
           (case ["refused"]
             (set! (.-Report im) (append (.-Report im) (+ (aget fs 1) "\t" (aget fs 2) "\trefused\t" (strings/Join (subslice fs 3) " ")))))
           (default
@@ -196,8 +202,11 @@
     (range [id _ (.-Fns im)]
       (set! ids (append ids id)))
     (sortInts ids)
-    (when (> (len ids) 0)
-      (set! (.-fntab im) (make (slice uint64) (+ (aget ids (- (len ids) 1)) 1))))
+    ;; the native entries' table (§15): every function a native call names has its entry (queue 692's review: a callee refused
+    ;; whole has no fn line, its entry 0, its calls the slow path); with no callees line, none (no native call: Run checks the
+    ;; table's length)
+    (when (and (> (len ids) 0) (>= (.-callees im) 0))
+      (set! (.-fntab im) (make (slice uint64) (max (+ (aget ids (- (len ids) 1)) 1) (.-callees im)))))
     ;; the self-test first: add x0, x0, #1; ret
     (let [words (lit (slice uint32) 0x91000400 0xd65f03c0)
           offs (make (map int int))]

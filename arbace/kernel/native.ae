@@ -8,7 +8,7 @@
   holding anything else is refused by the operation's name and runs on the evaluator.
 
   -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
-                         [--no-wsync] [--f32-fcvt]
+                         [--no-wsync] [--f32-fcvt] [--refuse F,...]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
@@ -22,7 +22,9 @@
                           --no-wsync leaves out the exits' wide registers (§16: Go makes the step's wide operands from the native
                           area before it, and copies its wide result back after; a control: the judge must reject the run);
                           --f32-fcvt rounds a float parameter or result of a native call by fcvt alone (queue 692: fcvt quiets a
-                          signaling NaN, crt keeps it signaling; a control: the judge must reject the run)
+                          signaling NaN, crt keeps it signaling; a control: the judge must reject the run); --refuse F,...
+                          refuses the functions named whole, after the native calls' callees were decided (a control: a call
+                          to one takes its slow path, the queue's review)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -130,6 +132,7 @@
 (def ^:dynamic *defined* nil) ; an atom: the labels laid out so far (a branch to one of them goes backward: a back edge)
 (def ^:dynamic *poll* true)   ; the back edges' poll (false: emit --no-poll, the loader's control)
 (def ^:dynamic *callees* {})  ; fid -> a natively callable function's frame ({:NI :frame :params [SLOT ...]}): §15
+(def ^:dynamic *refuse-fns* #{}) ; functions refused whole by name (emit --refuse F,...: a control, queue 692's review)
 (def ^:dynamic *fid* nil)     ; the function being emitted
 (def ^:dynamic *entry-poll* true) ; the native entry's poll (false: emit --no-entry-poll, the loader's control)
 (def ^:dynamic *ncall* true)  ; native calls within the unit (false: emit --no-ncall, every call an exit as before)
@@ -1425,7 +1428,11 @@
             (when (:r h) (release! (:r h)))
             (swap! *pending* dissoc v)))))
     (catch arbace.lang.ExceptionInfo x
-      (if (= "native" (:native/op (ex-data x))) (refuse (k/op-name op) nil (.getMessage x)) (throw x)))))
+      (if (= "native" (:native/op (ex-data x))) (refuse (k/op-name op) nil (.getMessage x)) (throw x)))
+    ;; a value of one class met by another class's template (a float's [:f K] where an integer register is read, the review of
+    ;; queue 692): the operation refused, not the emitter's error
+    (catch java.lang.NullPointerException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))
+    (catch java.lang.ClassCastException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))))
 
 (defn- op!* [op]
   (let [opname (k/op-name op)
@@ -1797,10 +1804,14 @@
                   (into {} (for [x forms :when (= 'core.code (k/op-name x)) :let [c (callee-frame x)] :when c]
                              [(lng (:fn (:attrs (k/op-opts x)))) c]))
                   {})]
+    ;; the native entries' table's size (queue 692's review): one more than the largest function a native call may name, so a
+    ;; callee refused whole after callees was decided (no fn line) has its entry, 0, in the table: its calls take the slow path
+    (.append sb (str "callees " (if (seq callees) (inc (apply max (keys callees))) 0) "\n"))
     (binding [*tls* tls *callees* callees]
       (doseq [x forms :when (= 'core.code (k/op-name x))]
         (let [fid (lng (:fn (:attrs (k/op-opts x)))) fname (str (get names fid fid))]
           (try
+            (when (*refuse-fns* fname) (refuse "native" nil "refused whole by emit --refuse (a control)"))
             (let [f (binding [*steps* (atom [])]
                       (let [f (emit-code x)] (assoc f :steps @*steps*)))]
               (.append sb (str "fn " fid " " (:nI f) " " (count (:words f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
@@ -1868,7 +1879,8 @@
                  st (binding [*poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
                               *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
                               *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))
-                              *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))]
+                              *wsync* (not (some #{"--no-wsync"} more)) *f32-nan* (not (some #{"--f32-fcvt"} more))
+                              *refuse-fns* (set (some (fn [[a b]] (when (= "--refuse" a) (str/split b #","))) (partition 2 1 more)))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list] args
@@ -1889,5 +1901,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] [--no-wsync] [--f32-fcvt] [--refuse F,...] | emit-list DIR LIST | mutate word[:HEAD]|semantic[:adc] IMAGE OUT")
         (System/exit 2))))

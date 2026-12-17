@@ -794,3 +794,100 @@ The core's checks at c0333feaf (16:12:19 to 16:12:37 UTC, `.tmp/p2/checks-*.log`
 - flat-sample: 5 judged;
 - flat-compile-sample: 4 judged;
 - cstruct-sample: 13 rows.
+
+## 16. Phase 3 (queue 692): arm64's set completed, as built
+
+Queue 692 completes §15.6's list on cr12-set-692-1217 from 38952e6bb (§15's tip), one commit an item, in the order of the
+steps each removes, measured first. At 38952e6bb (the same counts as §15.7's step 4) the operations run as steps were
+8804 (the eight), 457 (torture's 62) and 28204 (CR4a's 23): about 25,000 of the wide class w and of the conversions
+between f and w, 11,655 calls of class f, 582 of va_arg and va_start (and one va_pack_len), 131 of the bit-fields and 17
+of the VLAs and alloca. 82 units were refused by control of class f or w, one by cf.indirect-br and one by dc.prompt. The
+proof of each item is §15's: native-sample, the eight, the torture slice and CR4a's 23 judged against CR3's evaluator, two
+threads, from a snapshot of the commit; and the counts of refused units and steps before and after.
+
+### 16.1 The wide class w (225e8d1bd)
+
+- **Where a wide value lives.** crt's `Wide` is a Go slice (`[]uint64`), kept in coreflat's map `wfr` by frame; native code
+  can neither make nor store one. So the frame Go entered gets a native area (the context's word 26): three words a wide
+  register, its two limbs (the second 0 for one) and their count, 0 meaning that Go's register holds the value.
+- **Exits.** An exit whose step reads a wide register (the image's `x` line's `wIN,.../OUT`) has Go make a fresh value from
+  the area first (`wsyncIn`); one whose step writes one has Go copy it back after (`wsyncOut`; more than two limbs stay
+  Go's, count 0). So every step is the evaluator's own, on Go's values. A natively called frame has no wide register (a
+  function with one gets no native entry), so a nested exit with wide registers is a panic, never met.
+- **Templates** (kinds `w wld wst wbin wsh wneg wnot wcmp wtest i2w w2i w2w f2w w2f`), for every wide type of at most 128
+  bits: constants, loads and stores (ldp/stp or ldr/str by size, then crt's fix: the top limb's bits above N sign-extended
+  or cleared, sbfx/ubfx), and, or, xor, not, a floating type's negation (the sign bit) and truth; for `__int128` and
+  `_BitInt` up to 128 bits: add and sub (adds/adc, subs/sbc), mul (umulh and two madds), neg (negs/ngc), shifts by a value
+  or a constant (crt's: N or more gives 0 or the sign's fill; below 64 the `(x >> 1) >> ~c` trick), compares (cmp, sbcs),
+  conversions to and from the integers; long double's exact conversions (from an integer by clz; from a normal double, its
+  exponent rebased; to a double or a float when no bit is dropped, else the step).
+- **What stays the step.** The software floating formats' arithmetic, compares (crt's `CmpOp`) and roundings, division and
+  remainder, the decimal types, and the types of more than 128 bits (crt's limbs beyond the area).
+- **Calls of class w** are the call's exit, as a call of class i (their wide operands and result through the area): not
+  counted as steps.
+- **native-sample.c's `wides`**: `__int128` arithmetic, shifts, compares and conversions; `_BitInt(100)` and `unsigned
+  _BitInt(70)`; long double from doubles (normal, zero, a subnormal, an infinity, a NaN), negation, truth, compares and the
+  conversions both ways. It runs natively with 17 steps (division's, long double's arithmetic and compares, the conversions
+  not exact).
+- **Controls.** The wrong words of `adc`, `sbcs`, `umulh`, `sbfx`, `ngc`, `cneg` and `clz` (each refused by the decoder);
+  `emit --no-wsync` (the exits' wide lists left out: the steps read stale values, the judge rejects the run, status 136
+  against 32); `mutate semantic:adc` (a wide addition's `adc` made an `sbc`, word and form: the decoder takes it, the judge
+  rejects the run).
+- **Steps** (static, as emitted): the eight 8804 → 3208, torture's 62 457 → 220, CR4a's 23 28204 → 10593. The units native
+  and refused are unchanged.
+
+### 16.2 Native entries and calls with floats (a25717e5c)
+
+- **Callable.** A function with float parameters, float values or a float result now gets a native entry (`callee-frame`):
+  not variadic, no value of class w, no aggregate's return, its returns all of one class. Its float slots follow its
+  integer slots in the arena; the image's `fn` line gives their number (a ninth field), and the loader refuses the function
+  when its own count differs.
+- **The call.** A call of class f is a native call when the callee's parameters take the operands' classes and its returns
+  the result's. The caller copies the arguments into the callee's slots, a float from its own float slots into the callee's
+  (a `float` parameter rounded as ci's Call rounds it: `crt.F32ToF64(crt.F64ToF32 x)`), saves its own float slots (the
+  context's word 25) in the record's spare word and sets word 25 to the callee's. The callee's native entry zeroes its float
+  slots that are not parameters. The return puts the result's bits in x0 (rounded the same way for a function of RetF32) and
+  word 25 back from the record; the caller stores x0 into its result's float slot.
+- **The rounding.** `fcvt` twice, except for a NaN, whose bits are crt's (the sign, the exponent's ones, the payload's top 23
+  bits, the quiet bit when they are all 0): crt keeps a signaling NaN signaling, where `fcvt` would quiet it.
+- **Nested exits.** `nativeFrames` gives a natively called frame its float slots (`F` over the arena after `I`), so a step
+  in it reads and writes them as the evaluator does.
+- **Every other call** of class f (or w) is the call's exit, as a call of class i: not counted as a step.
+- **native-sample.c's `fcalls`**: `fmix(double, float, int)` calling `fhalf(float)` natively, `fq(double, double)` whose
+  `0 / 0` is its step in a natively called frame, and `fbits(float)` given a signaling NaN double: the evaluator's float is
+  `0x7f800001`, `fcvt`'s would be `0x7fc00001`.
+- **Controls.** `emit --f32-fcvt` (the rounding by `fcvt` alone): the judge rejects the run (status 119 against 118). The
+  wrong words of the record's float slots' store and load: each refused by the decoder.
+- **Steps:** the eight 3208 → 404, torture's 62 220 → 49, CR4a's 23 10593 → 1913.
+
+### 16.3 The review's finding: the native entries' table (queue 692, first)
+
+An independent review of the back end (cr6-cr4a-1217 to cr12-p2-686-1217) found one high bug, fixed here before the next
+item, with a control.
+
+- **The bug.** The callees (`*callees*`) are decided before emission: every code whose frame qualifies. A callee the
+  emitter then refuses whole (cf.indirect-br, dc.prompt, a label outside the unit, an encoder's refusal; almost anything
+  under `--no-fallback` or `--without`) has no `fn` line. The loader sized `fntab` to the largest function of the image plus
+  one, and the call's sequence (`ldr x16, [x19, #192]; ldr x16, [x16, #8*fid]; cbz x16, slow; ... br x16`) has no bound: a
+  callee above every function of the image read past the table's end and branched to whatever word followed.
+- **The fix.** The image says how large the table must be: a `callees N` line after the header, N one more than the largest
+  callee. `Prepare` sizes `fntab` to the larger of N and the largest function plus one; an image with no such line gets no
+  table, so no native call (Run's arena limit stays 0). A callee refused whole keeps its entry 0, and every call to it takes
+  the slow path, as a callee not yet checked does.
+- **The alternatives.** (a) Size the table to the program's functions (`len(P.Funcs)`): the loader would need the program
+  at `Prepare`, and a unit's image would depend on what else is loaded. (b) Limit the callees to the functions emitted,
+  in two passes (emit, then emit again with the refused ones taken out): the calls to a refused callee would become plain
+  call exits, without the slow path's few words, at twice the emission's time. The header line is one pass and keeps the
+  image self-describing. The later items refuse fewer units but never none (a function can always be refused whole), so the
+  line stays needed.
+- **The control.** `test/core/kernel/native-oob.c`: `c0` calls 119 functions; `emit --refuse` (a new control flag: the
+  functions named refused whole, after the callees were decided) refuses all of them, many with indices above `c0`'s 65.
+  With the fix, `c0` runs natively, its 595 calls take the slow path, and the run is the evaluator's (status 80). The same
+  image (its `callees` line taken out) on the loader before the fix crashes in each of three runs (`SIGBUS`, pc `0x1`: a
+  word past the table).
+- **Also from the review.** A float value met by an integer template (`reg!` or `slot-ld!` on `[:f K]`) threw a Java error
+  out of the emitter; `op!` now makes it the operation's refusal. Natively called frames' value slots are not zeroed (§15.2:
+  the entry zeroes the locals that are not parameters), where ci's Call zeroes all NI slots: this holds because every value
+  register is written before it is read (coreflat's assign gives each value its own register, defined by its operation);
+  the float value slots of §16.2 the same. `arenaTop` is not restored when a panic unwinds through `nativeBody.Run`: safe,
+  it wastes arena until an outer activation returns (each sets `arenaTop` back to its base), and is left as is.
