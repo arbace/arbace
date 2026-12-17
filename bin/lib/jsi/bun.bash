@@ -67,7 +67,9 @@ bun_key() {
 # go-overlay's files over TamaGo's GOROOT/src (JSS93 (a), the user, 2026-12-13: crypto/tls's ClientHello offering the signature
 # algorithms node:tls's sigalgs names, a one-file patch of go1.27.1's handshake_client.go; JSS100 (a), the user, 2026-12-13:
 # crypto/x509's parser.go loading an IPv4-mapped IPv6 or malformed iPAddress SAN as BoringSSL does, and handshake_client.go's
-# SNI sent for a zoned host whose zone id is not Node's), each file applied only over the
+# SNI sent for a zoned host whose zone id is not Node's; queue 695's DECISION 695-5 (a), not ruled: crypto/rsa's fips.go
+# giving SignPSS an empty salt, WebCrypto's and node:crypto's saltLength 0, fips140/rsa's constant-time signature), each file
+# applied only over the
 # GOROOT file its .base.sha256 names (else a refusal); the JSON in .tmp/jsi/bun/overlay.json. No other build takes it (never
 # overlay/go, never anything in gate_key: bin/lib/jsi is among arbace_crop_paths' libraries)
 bun_go_overlay() {
