@@ -802,7 +802,8 @@ Direction:
   `bin/gate-policy mem` caps the tools' `GOMEMLIMIT` defaults, and `ARBACE_DISK_POLICY=gate`, under which their disk guards yield;
   the memory sized from one number, the host's RAM floor (`bin/lib/mem-floor.bash`: 56 GiB; the budget, `GATE_MEM_BUDGET_GIB`,
   52, `bin/heavy-lock`'s `HEAVY_MEM_GIB=all` 54; never the live MemTotal or MemAvailable, which the host's balloon moves: the
-  user's ruling of 2026-12-15, doc/GATE-SURVEY.md, "As built: the memory floor");
+  user's ruling of 2026-12-15, doc/GATE-SURVEY.md, "As built: the memory floor"), a step that may run and declares more than
+  the budget refused at plan time (`gate.plan`'s REFUSED lines);
   `bin/gate --nightly --concurrent` runs (`bin/night --concurrent`); `test/gate/caches.edn`, every cache with its rule, read by
   `bin/gate --prune [--dry-run] [--cheap] [--worktrees]` (the cheap rows at every gate's start; the essential `caches-table` holds
   every `.tmp` name of `bin/` to a row); musl's forms shared by key in the main checkout's `.tmp/shared`; the essential

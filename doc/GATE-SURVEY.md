@@ -5354,3 +5354,26 @@ wait or start smaller; none of them sizes a cap or a budget. `test/gate/mem-floo
 figures and overrides, `bin/gate-lane`'s budget, `bin/heavy-lock`'s `all` on a scratch lock (54 GiB whatever MemTotal is),
 and a scan of `bin/gate`, `bin/gate-lane`, `bin/heavy-lock` and `bin/lib/gate-run.bash` in which every MemTotal and
 MemAvailable read is one of the classes above (its control: a copy of `bin/gate-lane` with the old budget is found).
+
+**Refusal at plan time** (ruling 2). The planner (`test/gate/plan.ae`'s `over-budget`, with the budget `bin/gate` exports)
+refuses a step whose decision lets it run (run, after, build, always) and whose `:mem-gib` exceeds the budget: `gate plan:
+REFUSED: N step(s) ...` and a `REFUSED  NAME: declares :mem-gib G GiB (test/gate/steps.edn), over the budget of B GiB
+(decision D)` line each, exit 1, no `plan.tsv`, so `bin/gate` stops with "no plan" before its first step (the second
+clean run spent 355 min before the step that could not fit). A step skipped on its pass is not refused (it does not run);
+the planner called without `GATE_MEM_BUDGET_GIB` (its tests) refuses nothing. The refusal reads the declaration, not the
+admission: a step admitted above the budget by 1.1 x an old pass's peak (the larger of the two, GDS13 (a)) still runs,
+alone when nothing else fits, as before. `gate.plan budget-check ROOT` checks the whole table, every step and part with
+`GATE_ALL_PARTS=1` and each parted step's own figure, as a clean run plans them (each one runs).
+
+The declarations over the budget, corrected first (the evidence in each step's comment):
+
+| step | was | now | evidence |
+|---|---|---|---|
+| `java-compiled` | 58 | 41 | j2g's `GOMEMLIMIT` 36GiB (`bin/j2g`, the user 2026-12-10) plus 5 GiB, the least that keeps j2g's limit (`bin/j2g` caps it at the declaration less 5); 35.8 GiB in GG5's third clean run (`240e8b5ee`), 35.6-36.0 in the store's five passes since 2026-12-11 (19.7 in arbace-reaps-4-crops-v1's record, under j2g's 20GiB then). Three passes of 2026-11-17..20 reached 44.6-52.0 GiB (tree peaks, none since): the planner admits it by 1.1 x 52.0 until the store's prune drops them |
+| `java-interp` (the step's own; its parts declare 3-16) | 53 | 16 | the parts' largest, jdk-run's 16 (15.8 GiB in the store's passes; 0.9-6.3 in the third clean run); the whole level's 47.7 GiB of arbace-reaps-3-crops-v2 (one process then) passed over by `test/gate/mem-since.edn`'s new entry (the parts in place by `59f546ada`) |
+
+`test/gate/admit-test.bash` holds it: at a budget of 8 a step declaring 8 is admitted; at 7.5 it is refused, named with its
+declaration and the budget, no `plan.tsv`, a 2 GiB step beside it not named; skipped on its pass it is not refused; no
+budget, nothing refused; `test/gate/steps.edn` within the default budget, all 594 steps and parts; its control, the table
+with the two old figures put back, refused at 52 naming exactly those two. `test/gate/lanes-test.bash`'s mem-check holds the
+new figures to the committed clean records.
