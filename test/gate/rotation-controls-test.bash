@@ -5,6 +5,13 @@
 # families' control files: C's :run controls (test/c/controls.edn) for c-check and c-aot, goi's interp and aot ones
 # (test/goi/controls.txt) for goi-check-full and goi-aot, Java's by level (test/java/controls.edn's :levels) for its
 # rotated level steps. A subject outside the step's record (another corpus's) is not required. Seconds.
+# The other crops' rotated steps (2026-12-17, doc/AGENDA.md's "Left by JS11.4"), each family's subjects from its control file and
+# its record's ids read as the planner reads them (the :rotate's :id-re, else [\"ID\" ...] lines; :id-as applied): wasm-roundtrip
+# (test/wasm/controls.txt), x86i-check and a64i-check (LEVEL/SUBJECT of test/asm/controls-x86i.txt, controls-a64i.txt) and
+# haskell-lib-stg (test/haskell/lib-stg-controls.txt), all held. Not yet: asm-amd64-encode, ocaml-roundtrip, oi-check, oi-aot,
+# oi-suite-aot, python-native, llvmi-check and mliri-aot, whose control files name 48 subjects in their records and not in :always
+# (a control of another level, or one the tool runs whatever --only says, or a gap: each family's to tell, .tmp/PROGRESS.md of
+# js-checks-1217). Steps whose control is waived or a crossed pair of samples outside the record (C++'s, Scheme's) hold none.
 # Usage: test/gate/rotation-controls-test.bash [STEPS]
 # needs: exe (the check on stage 0)
 set -u
@@ -32,7 +39,33 @@ arbace_tool -e "
       bad (for [s steps :let [r (:rotate s) nm (str (:name s))] :when r
                 x (need nm) :when (and (in-record? r x) (not (some #{x} (map str (:always r)))))]
             (str nm \": the control subject \" x \" is not in :always\"))
-      rotated (count (filter :rotate steps))]
+      ;; the other crops (2026-12-17): a control file's lines as fields
+      fields (fn [f] (for [l (arbace.string/split-lines (slurp f))
+                           :let [t (arbace.string/trim l)]
+                           :when (and (seq t) (not (arbace.string/starts-with? t \"#\")) (not (arbace.string/starts-with? t \";\")))]
+                       (arbace.string/split t #\"\\s+\")))
+      edn (fn [f] (read-string (slurp f)))
+      base (fn [f] (last (arbace.string/split f #\"/\")))
+      crop-need (fn [nm r]
+                  (case nm
+                    \"wasm-roundtrip\" (map second (fields \"test/wasm/controls.txt\"))
+                    \"x86i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-x86i.txt\"))
+                    \"a64i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-a64i.txt\"))
+                    \"haskell-lib-stg\" (map first (fields \"test/haskell/lib-stg-controls.txt\"))
+                    nil))
+      ;; the record's ids as the planner reads them: the :id-re's group 1 (else [\"ID\" ...]), :id-as its replacement
+      ids (fn [r] (let [re (re-pattern (or (:id-re r) \"^\\\\s*\\\\[\\\"([^\\\"]+)\\\"\"))]
+                    (set (for [l (arbace.string/split-lines (slurp (:universe r)))
+                               :let [m (re-matcher re l)] :when (.find m)]
+                           (if (:id-as r) (.replaceFirst (re-matcher re (.group m)) ^String (:id-as r)) (.group m 1))))))
+      crop-rot (for [s steps p (cons s (:parts s)) :let [r (:rotate p) nm (str (:name s))] :when (and r (crop-need nm r))] [nm r])
+      crop-bad (for [[nm r] crop-rot :let [u (ids r)]
+                     x (distinct (crop-need nm r)) :when (and (u x) (not (some #{x} (map str (:always r)))))]
+                 (str nm \": the control subject \" x \" is not in :always\"))
+      crop-held (for [[nm r] crop-rot :let [u (ids r)] x (distinct (crop-need nm r)) :when (u x)] x)
+      bad (concat bad crop-bad)
+      rotated (+ (count (filter :rotate steps)) (count (filter :rotate (mapcat :parts steps))))]
+  (println (str \"     the other crops: \" (count crop-rot) \" rotated steps (\" (arbace.string/join \" \" (map first crop-rot)) \"), \" (count crop-held) \" control subjects in their records\"))
   (doseq [b bad] (println \"FAIL\" b))
   (println (str (if (seq bad) \"FAIL\" \"ok  \") \" rotation-controls: \" rotated \" rotated steps, \" (count bad) \" control subjects missing from :always\"))
   (System/exit (if (seq bad) 1 0)))"
