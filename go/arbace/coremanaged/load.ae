@@ -15,25 +15,31 @@
 (go/const [^{:tag uint8} kConst iota] [kLit] [kPl] [kMissing] [kUndef] [kGlobalGet] [kGlobalSet] [kCell] [kCellGet] [kCellSet]
   [kClosure] [kIf] [kElvis] [kSeq] [kScope] [kYield] [kReturn] [kCall]
   [kPrompt] [kCapture] [kAbort] [kResume] [kWind] [kThunk] [kForce] [kValue]
-  [kNew] [kGet] [kSet] [kField] [kArrayNew] [kArrayGet] [kArraySet] [kArrayLen] [kIs] [kEq])
+  [kNew] [kGet] [kSet] [kField] [kArrayNew] [kArrayGet] [kArraySet] [kArrayLen] [kIs] [kEq] [kPrim])
 
-(go/type ref "ref is a value's place: d frames up, slot i.\n" (struct ^int d ^int i))
+(go/type ref "ref is a value's place: d frames up, slot i; x, when not nil, the operand's fused steps instead (expr.ae), d then
+-1.\n"
+  (struct ^int d ^int i ^expr x))
 
 (go/type opc "opc is an operation as a step: its kind, result slot (-1: none), operands, the result's two facts, its integer and
 string attributes (n, n2, s), its payload (x: a value, a lambda, an object's mutable fields), its regions and functions, its
-place (b, i) and its unit; a call's last plain primitive and its fast path (fp, fop: si's PrimApp1 and PrimApp2's).\n"
+place (b, i) and its unit; a call's last plain primitive and its fast path (fp, fop: si's PrimApp1 and PrimApp2's; a kPrim's
+primitive, known when the unit loads); lv, the frame reads of its fused operands (their slots shared as the others); ex, its
+operands as the step evaluates them (a slot's read, an outer frame's, a fused tree); pe, a kPrim's application of them.\n"
   (struct ^uint8 kind ^string name ^int res ^string rname ^{:tag (slice ref)} args ^{:tag (slice string)} anames
           ^bool single ^bool tail ^int n ^int n2 ^string s ^string s2 ^any x ^{:tag (* scm/Loc)} loc
           ^{:tag (* scm/Prim)} fp ^uint8 fop
-          ^{:tag (slice (* blk))} regs ^{:tag (slice (* fnc))} fns ^{:tag (* blk)} b ^int i ^{:tag (* SUnit)} u))
+          ^{:tag (slice (* blk))} regs ^{:tag (slice (* fnc))} fns ^{:tag (* blk)} b ^int i ^{:tag (* SUnit)} u
+          ^{:tag (slice (* ref))} lv ^{:tag (slice expr)} ex ^expr pe))
 
 (go/type blk "blk is a region's block: its steps, its block arguments' slots, and where its yield goes (parent nil: to the
-machine; else the result of the parent's step pidx, its region ridx).\n"
-  (struct ^{:tag (slice opc)} ops ^{:tag (slice int)} args ^{:tag (* blk)} parent ^int pidx ^int ridx))
+machine; else the result of the parent's step pidx, its region ridx), and its function.\n"
+  (struct ^{:tag (slice opc)} ops ^{:tag (slice int)} args ^{:tag (* blk)} parent ^int pidx ^int ridx ^{:tag (* fnc)} fn))
 
 (go/type fnc "fnc is a region run as a procedure: the function around it, its frame's size, its parameters, its entry block and,
-for a region with no parameters (a wind's, a thunk's), its lambda.\n"
-  (struct ^{:tag (* fnc)} up ^int size ^int nparams ^{:tag (* blk)} entry ^{:tag (* scm/Lambda)} lam))
+for a region with no parameters (a wind's, a thunk's), its lambda; self: its frame is taken over by its own tail call (the
+one clause of a closure of 1 to 4 parameters whose body leaves no reference to its frame, si's frameSafe and markSelf).\n"
+  (struct ^{:tag (* fnc)} up ^int size ^int nparams ^{:tag (* blk)} entry ^{:tag (* scm/Lambda)} lam ^bool self))
 
 (go/type SUnit "SUnit is a unit.scheme operation: a dumped unit (a library's invoke code or the program), its constants, the
 dumper's :info, :late and :refused, its forms and its visit code as functions, and the steps whose locations the unit's setup
@@ -51,7 +57,7 @@ those every capture of the unit takes :one, §19.3).\n"
 
 (go/type loader (struct ^{:tag (map string defsite)} defs ^{:tag (map string (slice usesite))} uses ^{:tag (* SUnit)} u
                         ^{:tag (* Unit)} unit ^{:tag (slice (* blk))} blocks ^{:tag (map string int)} shots
-                        ^{:tag (slice (* fnc))} fns))
+                        ^{:tag (slice (* fnc))} fns ^{:tag (slice (* opc))} gx))
 
 (go/type form "form is an operation's text: results, name, operands, regions, attributes.\n"
   (struct ^{:tag (slice string)} res ^string name ^{:tag (slice string)} args ^{:tag (slice any)} regions ^Map attrs))
@@ -149,7 +155,10 @@ those every capture of the unit takes :one, §19.3).\n"
       (when (== (len (.-Units (.-unit l))) 0)
         (fail "no unit.scheme"))
       (.analyse l)
+      (.frameSafe l)
+      (.fuse l)
       (.allocate l)
+      (.operands l)
       (set! (.-CoroTags (.-unit l)) (make (map string bool)))
       (range [t sh (.-shots l)]
         (when (== sh 1)
@@ -201,7 +210,7 @@ steps; parent the block its yield returns into (nil: the machine).\n"
     (let [(values bl ok2) (assert List (aget rl 1))]
       (when (or (not ok2) (< (len bl) 3) (!= (aget bl 0) (conv any (conv Sym "block"))))
         (fail "a block expected: %v" (aget rl 1)))
-      (let [b (addr (lit blk :parent parent :pidx pidx :ridx ridx))
+      (let [b (addr (lit blk :parent parent :pidx pidx :ridx ridx :fn f))
             (values as ok3) (assert Vec (aget bl 2))]
         (when (not ok3)
           (fail "a block's arguments are no vector"))
@@ -358,6 +367,10 @@ steps; parent the block its yield returns into (nil: the machine).\n"
                 (when (!= (.-nparams cf) want)
                   (fail "obj.closure: a clause of %d parameters has %d block arguments" want (.-nparams cf)))
                 (set! (.-Clauses lam) (append (.-Clauses lam) (addr (lit scm/Clause :Req (conv int req) :Rest rest :Body (addr (lit clauseNode :fn cf)))))))))
+          (when (and (== (len (.-Clauses lam)) 1) (not (.-Rest (aget (.-Clauses lam) 0))))
+            (let [cf (.-fn (assert (* clauseNode) (.-Body (aget (.-Clauses lam) 0))))]
+              (when (and (>= (.-nparams cf) 1) (<= (.-nparams cf) 4))
+                (set! (.-self cf) true))))
           (set! (.-x c) lam)))
       (case ["scf.if"]
         (nargs 1) (nregs 2)
@@ -383,7 +396,22 @@ steps; parent the block its yield returns into (nil: the machine).\n"
       (case ["core.call-indirect"]
         (when (== (len (.-args o)) 0)
           (fail "core.call-indirect: no callee"))
-        (set! (.-kind c) kCall))
+        (set! (.-kind c) kCall)
+        ;; a callee that is a plain primitive's fn-ref, its arity right: a kPrim, which pushes no frame (as callPrim's path),
+        ;; its primitive known (the fn-ref's step then has no use)
+        (let [cn (aget (.-args o) 0)
+              ds (aget (.-defs l) cn)]
+          (when (>= (.-i ds) 0)
+            (let [dc (addr (aget (.-ops (.-b ds)) (.-i ds)))
+                  (values p ok) (assert (* scm/Prim) (.-x dc))]
+              (when (and ok (== (.-kind dc) kLit) (== (.-Ctl p) nil) (primArity p (- (len (.-args o)) 1)))
+                (set! (.-kind c) kPrim)
+                (set! (.-fp c) p)
+                (set! (.-fop c) (scm/PrimOp p))
+                (set! (.-args c) (subslice (.-args c) 1))
+                (set! (.-anames c) (subslice (.-anames c) 1))
+                (let [us (aget (.-uses l) cn)]
+                  (aset (.-uses l) cn (subslice us 0 (- (len us) 1)))))))))
       (case ["dc.prompt" "dc.abort"]
         (nargs 0) (nregs 1)
         (set! (.-kind c) kPrompt)
@@ -472,6 +500,83 @@ steps; parent the block its yield returns into (nil: the machine).\n"
         (aset (.-defs l) (aget (.-res o) 0) (lit defsite :fn f :slot slot :b b :i idx))))
     (set! (.-ops b) (append (.-ops b) c))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; steps fused into their operands (expr.ae; §19.8): a step without control effects whose one use is an operand of the step
+;; right after it (its own operands fused first) becomes that operand's tree. The operands are taken from the last back: an
+;; operand whose step is the block's last kept step is fused and that step dropped, so the steps the operands' trees hold
+;; ran, before, in the order the trees now evaluate them, and an operand that is a frame read is passed over (a read has no
+;; effect). A constant no step uses is dropped. The operand kinds of the control dialect (a resume's, a force's, a capture's)
+;; take no trees: an abort's region resumed at once is told by its first step.
+
+(go/func primArity "primArity is whether plain primitive p takes n operands by a function it has (callPrim's paths).\n"
+  ^bool [^{:tag (* scm/Prim)} p ^int n]
+  (when (or (< n (.-Min p)) (and (>= (.-Max p) 0) (> n (.-Max p))))
+    (return false))
+  (or (and (== n 1) (!= (.-F1 p) nil)) (and (== n 2) (!= (.-F2 p) nil)) (and (== n 3) (!= (.-F3 p) nil)) (!= (.-Fn p) nil)))
+
+(go/func consumer "consumer is whether step c's operands may be fused steps.\n" ^bool [^{:tag (* opc)} c]
+  (switch (.-kind c)
+    (case [kPrim kCall kIf kElvis kYield kReturn kCellSet kCellGet kGlobalSet kCell kEq] (return true)))
+  false)
+
+(go/func fusable "fusable is whether step c may be an operand's tree: no control effect, one value.\n" ^bool [^{:tag (* opc)} c]
+  (switch (.-kind c)
+    (case [kConst kLit kUndef kGlobalGet kPl kCellGet kEq kPrim kClosure] (return (>= (.-res c) 0))))
+  false)
+
+(go/method frameSafe "frameSafe keeps self on a function only when its body leaves no reference to its frame: no closure, wind,
+thunk, prompt, capture, abort, resume or force, no call but in tail position (a kPrim pushes no frame).\n" [^{:tag (* loader)} l]
+  (range [_ f (.-fns l)]
+    (when (.-self f)
+      (range [_ c (.opsOf l f)]
+        (switch (.-kind c)
+          (case [kClosure kThunk kWind kPrompt kCapture kAbort kResume kForce] (set! (.-self f) false))
+          (case [kCall] (when (not (.-tail c)) (set! (.-self f) false))))))))
+
+(go/method fuse "fuse fuses steps into their operands in every block, then renumbers the steps and finds the unit's locations
+again.\n" [^{:tag (* loader)} l]
+  (range [_ b (.-blocks l)]
+    (let [^{:tag (slice opc)} kept nil]
+      (range [i _ (.-ops b)]
+        (let [c (aget (.-ops b) i)]
+          (when (and (or (== (.-kind c) kConst) (== (.-kind c) kLit) (== (.-kind c) kUndef)) (>= (.-res c) 0)
+                     (== (len (aget (.-uses l) (.-rname c))) 0))
+            (continue))
+          (when (consumer (addr c))
+            (for [j (- (len (.-args c)) 1)] (>= j 0) (dec! j)
+              (let [r (aget (.-args c) j)
+                    n (len kept)]
+                (when (or (!= (.-d r) 0) (!= (.-x r) nil) (== n 0))
+                  (continue))
+                (let [last (aget kept (- n 1))]
+                  (when (or (!= (.-res last) (.-i r)) (not (fusable (addr last)))
+                            (!= (len (aget (.-uses l) (.-rname last))) 1) (!= (.-rname last) (aget (.-anames c) j)))
+                    (continue))
+                  (let [lv (.-lv c)
+                        x (.exprOf l (addr last) (addr lv))]
+                    (set! (.-lv c) lv)
+                    (set! (.-x (addr (aget (.-args c) j))) x)
+                    (set! (.-d (addr (aget (.-args c) j))) -1)
+                    (set! kept (subslice kept 0 (- n 1))))))))
+          (set! kept (append kept c))))
+      (set! (.-ops b) kept)
+      (range [i _ (.-ops b)]
+        (let [c (addr (aget (.-ops b) i))]
+          (set! (.-b c) b)
+          (set! (.-i c) i)
+          (range [_ rb (.-regs c)]
+            (set! (.-pidx rb) i))))))
+  ;; the units' locations: their kept steps' and their fused reads'
+  (range [_ su (.-Units (.-unit l))]
+    (set! (.-locs su) nil))
+  (range [_ b (.-blocks l)]
+    (range [i _ (.-ops b)]
+      (let [c (addr (aget (.-ops b) i))]
+        (when (or (== (.-kind c) kGlobalGet) (== (.-kind c) kGlobalSet) (== (.-kind c) kPl))
+          (set! (.-locs (.-u c)) (append (.-locs (.-u c)) c))))))
+  (range [_ c (.-gx l)]
+    (set! (.-locs (.-u c)) (append (.-locs (.-u c)) c))))
+
 (go/method analyse "analyse sets every result's single and tail.\n" [^{:tag (* loader)} l]
   (range [_ b (.-blocks l)]
     (range [i _ (.-ops b)]
@@ -549,20 +654,37 @@ region (its value dropped).\n"
     (set! (deref pos) (+ (deref pos) 1)))
   (range [i _ (.-ops b)]
     (let [c (addr (aget (.-ops b) i))
-          p (deref pos)]
-      (set! (.-at fs) (append (.-at fs) (.-res c)))
+          p (deref pos)
+          ;; a tail call's value is returned, never written: no slot, nor a tail if's, seq's or scope's (its regions' yields
+          ;; return it); another if's, seq's or scope's is written by its regions' yields: defined after them
+          region (or (== (.-kind c) kIf) (== (.-kind c) kSeq) (== (.-kind c) kScope))
+          tailres (and (>= (.-res c) 0) (.-tail c) (or (== (.-kind c) kCall) (== (.-kind c) kPrim) region))
+          late (and (>= (.-res c) 0) region (not tailres))]
+      (if (or tailres late)
+        (set! (.-at fs) (append (.-at fs) -1))
+        (set! (.-at fs) (append (.-at fs) (.-res c))))
       (set! (deref pos) (+ p 1))
       (range [_ r (.-args c)]
+        (when (and (== (.-d r) 0) (== (.-x r) nil) (> p (.-end (aget (.-sp fs) (.-i r)))))
+          (set! (.-end (addr (aget (.-sp fs) (.-i r)))) p)))
+      (range [_ r (.-lv c)]
         (when (and (== (.-d r) 0) (> p (.-end (aget (.-sp fs) (.-i r)))))
           (set! (.-end (addr (aget (.-sp fs) (.-i r)))) p)))
-      (when (>= (.-res c) 0)
+      (when (and (>= (.-res c) 0) (not tailres) (not late))
         (set! (.-def (addr (aget (.-sp fs) (.-res c)))) p)
         (when (< (.-end (aget (.-sp fs) (.-res c))) p)
           (set! (.-end (addr (aget (.-sp fs) (.-res c)))) p)))
       (when (pushes c)
         (set! (.-calls fs) (append (.-calls fs) p)))
       (range [_ rb (.-regs c)]
-        (.walk fs rb pos false)))))
+        (.walk fs rb pos false))
+      (when late
+        (let [q (deref pos)]
+          (set! (.-at fs) (append (.-at fs) (.-res c)))
+          (set! (deref pos) (+ q 1))
+          (set! (.-def (addr (aget (.-sp fs) (.-res c)))) q)
+          (when (< (.-end (aget (.-sp fs) (.-res c))) q)
+            (set! (.-end (addr (aget (.-sp fs) (.-res c)))) q)))))))
 
 (go/method allocate "allocate shares slots between values whose ranges do not meet, in every function of the unit.\n" [^{:tag (* loader)} l]
   (let [all (make (map (* fnc) (* fslots)))]
@@ -577,7 +699,7 @@ region (its value dropped).\n"
     ;; a nested function's reads pin the slots they read
     (range [_ f (.-fns l)]
       (range [_ c (.opsOf l f)]
-        (range [_ r (.-args c)]
+        (range [_ r (.reads c)]
           (when (> (.-d r) 0)
             (let [g f]
               (for [d (.-d r)] (> d 0) (dec! d)
@@ -622,15 +744,37 @@ region (its value dropped).\n"
             (set! (.-res c) (aget (.-nw fs) (.-res c))))
           (when (and (== (.-kind c) kCapture) (>= (.-n2 c) 0))
             (set! (.-n2 c) (aget (.-nw fs) (.-n2 c))))
-          (range [j r (.-args c)]
+          (range [_ r (.reads c)]
             (let [g f]
               (for [d (.-d r)] (> d 0) (dec! d)
                 (set! g (.-up g)))
-              (set! (.-i (addr (aget (.-args c) j))) (aget (.-nw (aget all g)) (.-i r))))))
+              (set! (.-i r) (aget (.-nw (aget all g)) (.-i r))))))
         (range [_ b (.blocksOf l f)]
           (range [j a (.-args b)]
             (aset (.-args b) j (aget (.-nw fs) a))))
         (set! (.-size f) (.-size fs))))))
+
+(go/method reads "reads is step c's frame reads: its operands that are no fused steps, and its fused steps' reads.\n"
+  ^{:tag (slice (* ref))} [^{:tag (* opc)} c]
+  (let [^{:tag (slice (* ref))} out nil]
+    (range [j _ (.-args c)]
+      (when (== (.-x (aget (.-args c) j)) nil)
+        (set! out (append out (addr (aget (.-args c) j))))))
+    (append out (spread (.-lv c)))))
+
+(go/method operands "operands sets every step's ex from its operands, their slots final.\n" [^{:tag (* loader)} l]
+  (range [_ b (.-blocks l)]
+    (range [i _ (.-ops b)]
+      (let [c (addr (aget (.-ops b) i))]
+        (set! (.-ex c) (make (slice expr) (len (.-args c))))
+        (range [j r (.-args c)]
+          (cond
+            (!= (.-x r) nil) (aset (.-ex c) j (.-x r))
+            (== (.-d r) 0) (aset (.-ex c) j (addr (lit exSlot :i (.-i r))))
+            (== (.-d r) 1) (aset (.-ex c) j (addr (lit exUp :i (.-i r))))
+            :else (aset (.-ex c) j (addr (lit exRef :r (lit ref :d (.-d r) :i (.-i r)))))))
+        (when (== (.-kind c) kPrim)
+          (set! (.-pe c) (primExpr c (.-ex c))))))))
 
 (go/method blocksOf "blocksOf is function f's blocks: its entry and the inline regions' within, in order.\n"
   ^{:tag (slice (* blk))} [^{:tag (* loader)} l ^{:tag (* fnc)} f]

@@ -3626,7 +3626,8 @@ surface, `go/arbace/scm/core.ae` (the frames read and set, a barrier told apart,
   to last use, inline regions in place); a parameter, a value a nested function reads, and a value live across a step that
   pushes a frame (a call, a prompt, a capture, a resume, a wind, a force: a point a continuation may re-enter, its frame copied
   as it then stands) keep their own. A step knows whether its value must be one (si's `Single`) and whether it is in tail
-  position, through yields.
+  position, through yields. Since queue 694 (below, "The evaluator's speed") a step without control effects whose one use is
+  the next step's operand is fused into that operand, and the slots are allocated after.
 - *Steps* run in a loop; a step that calls pushes si's heap frame (`resumeCall`: the value into its slot, the block continued;
   a frame resumed a second time copies its function's frame first, so multi-shot re-entry sees the values of its capture)
   unless it is in tail position, and transfers by si's `Apply` or, for the core's own closure of one clause, by `Enter`. So
@@ -3699,7 +3700,8 @@ matrix, puzzle and slatex are short, so the time si spends expanding them domina
 step) 7.35 s against si's 4.2 s. The profile: si runs compiled closure trees (`App`, `If`, `PrimApp2` with fixnum fast
 paths; an `Env` of the variables alone); the evaluator interprets steps, a frame of its live values per call. The slot
 sharing took ack from 8.9 s to 7.35 s (the frames' allocation 27 % of the time before); what remains is the loop's dispatch
-and the frames' reads (`run`, `get`: 30 %) and the allocations of a call's frame and heap frame.
+and the frames' reads (`run`, `get`: 30 %) and the allocations of a call's frame and heap frame. Queue 694 closed the gap
+(below, "The evaluator's speed": ecraven's slice 1.0x si's).
 
 **The main host's runs** (x86_64; the records are linux-amd64's): `bin/si light`, `bin/core-kernel managed-build`,
 `bin/core-kernel managed-sample`, then every corpus whole on the evaluator: `bin/core-kernel scheme --corpus check --run`,
@@ -3749,6 +3751,101 @@ a resume, in the capture's own region; a suspend (a yield: §19.1's dc/suspend) 
   si's judges instead of the round trip's.
 - (b) A verb of its own (`bin/core-kernel scheme-run`).
 - *Recommended: (a)*: one driver, one way to choose a slice. Carried: (a).
+
+#### The evaluator's speed (queue 694, 2026-12-17, branch cr7-speed-694-1217 from 4a7b96387, this host: arm64, light runs)
+
+ecraven's slice ran at 2.10x si's time (above). The profile (Go's pprof, `SI_CPUPROFILE`, on ack, cpstak and ntakl at small
+sizes) put the time in the step loop (`run` 22-24 % flat), the frames' allocation (`makeslice` 25-30 % with its clearing: a
+frame of every live value, values live across a primitive's call pinned, since such a call counted as a call), the operands'
+reads (`get`, `arg` 8-11 %) and si's primitives through `callPrim` (5-7 %). si's closure trees evaluate an operand on Go's
+stack and allocate an `Env` of the variables alone. Seven commits, each measured (the least of three interleaved runs of
+each at small sizes, `.tmp/p694/bench.sh`, then ecraven's slice):
+
+- *Plain primitives known when the unit loads* (`kPrim`): a call whose callee is a plain primitive's fn-ref (its arity right)
+  pushes no frame, so it pins no value, and its primitive is not looked up at run time. A wrong arity stays a run-time call,
+  si's error then.
+- *Steps fused into their operands* (`expr.ae`): a step without control effects (a constant, a global's or a cell's read, a
+  `kPrim`, `obj.eq`, `obj.closure`) whose one use is an operand of the step right after it becomes that operand's tree, as
+  si's `Simple` nodes are evaluated. The operands are taken from the last back, the step before each fused and dropped, a
+  frame read passed over, so the fused steps run in the order they ran as steps and a raise comes from the same one. The
+  control dialect's operands (a resume's, a force's, a capture's) take no trees: an abort whose region resumes at once is told
+  by its first step. Every operand is then one expr (`opc.ex`: a slot, the frame one up, an outer frame, a tree), si's fast
+  paths exprs of their own (`exCar` ... `exNumEq`), a value checked as one where si's `PrimApp1`/`PrimApp2`/`PrimApp` check it.
+- *Frames*: a frame and its slots are one allocation up to 16 slots (si's `newEnv` up to 4). A tail call's value, and a tail
+  `scf.if`'s, `seq`'s or `scope`'s (its regions' yields return it), takes no slot; another `if`'s, `seq`'s or `scope`'s
+  value is defined after its regions, so the calls inside them do not pin it.
+- *A self tail call* (si's `frameSafe` and `markSelf`): the one clause of a closure of 1 to 4 parameters whose body leaves no
+  reference to its frame (no closure, thunk, wind, prompt, capture, abort, resume or force; no call but in tail position)
+  takes over its frame on its own tail call: the operands evaluated, the parameters replaced, the body run again in the same
+  step loop, si's step hook ticked each turn (`scm.WatchdogTick`, an exported addition to `go/arbace/scm/core.ae`; si's own
+  running unchanged). A spinning self loop under `(watchdog 200)` raises si's "time limit" condition on both.
+
+| commit | ack 3 9 | cpstak 32 16 8 | ntakl 28 14 7 |
+|---|---|---|---|
+| 4a7b96387 (before) | 1.58 s | 8.82 s | 7.13 s |
+| bc6788561 fused operands, `kPrim` | 1.50 | 8.06 | 5.54 |
+| 2edc793fe one allocation a frame | 1.36 | 6.85 | 5.06 |
+| 087416c94 self tail call | 1.40 | 6.63 | 3.32 |
+| 114c0a49e operands as exprs | 1.27 | 6.27 | 2.76 |
+| fe9a0acbe tail values no slot, region values late, `exUp` | 1.10 | 6.12 | 2.65 |
+| a1e7bebd4 si's fast paths as exprs | 1.05 | 5.72 | 2.40 |
+| 612f8096b the self loop in place | 1.04 | 5.90 | 2.29 |
+| 50ea378f9 tail regions' yields return | 1.02 | 5.56 | 2.22 |
+| si (the same hours; its psyntax expansion about 0.2 s of it) | 1.21-1.36 | 5.26-6.47 | 2.52-3.07 |
+
+(Wall seconds, GOMAXPROCS 2, the host's load 2-8 on 8 cores from other work: each row against the one before it in the same
+hour, the commits' messages give both with their CPU seconds.) The profile after (612f8096b), on ntakl at 40 20 12: `run` 27 % flat,
+the operands (`arg` and its exprs) 49 % cumulative (`exCellGet` 13 %, `exRef` 13 %, `exNull` 11 %, `exCdr` 10 %), the
+allocations 6 %; that run took 87.6 s, 136.9 s at fe9a0acbe, si 97.2 s.
+
+ecraven's slice (`bin/core-kernel scheme --corpus ecraven --step 8 --run`, the eight programs with si's stdout and status, 8
+pass, regressions none):
+
+| run | ack | cpstak | ntakl | triangl | the eight | si's eight | ratio |
+|---|---|---|---|---|---|---|---|
+| 4a7b96387 (above) | 122.0 | 164.4 | 329.4 | 3.73 | 621.9 s | 295.5 s | 2.10x |
+| fe9a0acbe (17:50:06Z–17:59:32Z) | 74.8 | 98.8 | 134.2 | 1.62 | 311.4 s | 248.9 s | 1.25x |
+| 612f8096b (18:17:31Z–18:26:03Z) | 70.2 | 93.9 | 88.5 | 1.61 | 256.2 s | 250.3 s | 1.02x |
+| 50ea378f9 (18:31:22Z–18:39:43Z) | 69.0 | 87.9 | 87.6 | 1.51 | 248.0 s | 246.9 s | 1.00x |
+
+The proof at every commit: `managed-sample` 10/10 with its controls found, r7rs 1,234/1,234, check's `--step 5` slice 10/10
+with si's stdout and status and srfi's `--step 3` (569 checks) where a commit touched the slots, `control` and
+`scheme-sample`, no regressions against si's records. The core's checks after, at 50ea378f9 (18:30:35Z–18:31:19Z): `check`
+(10 samples, 2 pairs, 46 controls), `enc` (65), `units` (12), `c-sample` (20), `flat-sample` (5), `attach check` (18),
+`control` (11), `scheme-sample` (11), `managed-sample` (10), 0 failed.
+
+**DECISION CR7-E6: how the evaluator meets si's closure trees.**
+- (a) **Steps fused into operand trees inside the step machine**: a step that may push a frame stays a step (a resume point
+  is still a block and a step, `resumeCall` and `coro.ae` unchanged), the rest becomes exprs as si's `Simple` nodes.
+- (b) Every function compiled to a closure tree as si's compiler does, a continuation a closure of the rest of its block:
+  the nearest to si, but `run.ae`'s resume points and `coro.ae`'s routes rewritten.
+- (c) The managed dialect lowered to si's core forms and run by si's compiler: no evaluator of the core's own, and the
+  dialects' traps and dc operations would need nodes in si's machine (si changed).
+- *Recommended: (a)*: it reached si's time on ecraven's slice with the control dialect's machinery untouched. Carried: (a).
+
+**DECISION CR7-E7: a call's frame.**
+- (a) **One allocation a frame, slots shared, and a self tail call taking its frame over under si's frameSafe rule**, its
+  loop run in place with si's step hook.
+- (b) Frames pooled and reused on return: a frame may be kept by a closure, a thunk, a heap frame or a re-entered
+  continuation (frames are copied when resumed a second time, not when captured), so a pool needs an escape analysis of
+  every function.
+- (c) Frames on Go's stack for calls whose callee cannot capture: the callee is known only at run time, and si's heap frames
+  are what lets `call/cc` re-enter anywhere.
+- *Recommended: (a)*: si's own rule, safe by construction. Carried: (a).
+
+**DECISION CR7-E8: a primitive's fn-ref.**
+- (a) **Resolved when the unit loads** (`kPrim`): the fn-ref names si's primitive, a constant of the unit (a `set!` of its
+  name assigns a location, not the fn-ref); its arity checked then, a wrong one left to the run, si's error there.
+- (b) Looked up at each call, as before: a type test and an arity check a call, and every value live across it pinned.
+- *Recommended: (a)*. Carried: (a).
+
+**DECISION CR7-E9: si's step hook in the evaluator's own loop.**
+- (a) **An exported `scm.WatchdogTick`** in `go/arbace/scm/core.ae` (additive, as the surface CR7-E1 added), ticked at
+  each turn of a self loop.
+- (b) The self loop through the machine's `Enter` (si's way: a nested Go call every turn, a return to the machine's loop
+  every 32): no addition to si's surface, but `enter` and `clauseNode.Run` were 18 % of ntakl's full run (fe9a0acbe's
+  profile).
+- *Recommended: (a)*. Carried: (a).
 
 ## 20. CR8: the boundary dialect, and bzip2's bridge rewritten on it
 
