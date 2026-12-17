@@ -1,0 +1,42 @@
+#!/bin/bash
+# bin/lib/jsi/workdir.bash's jsi_work_clear, the JavaScript crop's guard on a check's work directory (2026-12-17, the user's
+# ruling: every check of the crop that clears a --work clears it there): a directory that holds something a check did not put
+# there is refused and kept (the negative control), an absent, empty or marked one cleared and marked, the crop's own places
+# (.tmp/jsi, .tmp/repr-js) cleared as they are; and no script of the crop removes a work directory another way. No build, no
+# tool: seconds. Usage: test/js/workdir-test.bash
+set -u
+root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/jsi/workdir.bash" || exit 2
+fail=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
+w=$(mktemp -d "$TMPDIR/workdir-test.XXXXXX")
+own=$root/.tmp/repr-js/workdir-test.$$
+trap 'rm -rf "$w" "$own"' EXIT
+
+# the negative control: a --work naming a directory that holds something else
+mkdir -p "$w/other" && echo keep > "$w/other/tarball.tar.gz"
+if jsi_work_clear "$w/other" 2> "$w/err"; then bad "a directory holding another's file was cleared"
+elif [ -f "$w/other/tarball.tar.gz" ] && grep -q 'not a check.s work directory' "$w/err"; then ok "control: a directory holding another's file refused, its file kept"
+else bad "refused, but the file is gone or the message is not the guard's: $(cat "$w/err")"; fi
+
+# absent, empty, marked: cleared and marked
+jsi_work_clear "$w/absent" && [ -e "$w/absent/.jsi-work" ] && ok "an absent directory made and marked" || bad "an absent directory"
+mkdir -p "$w/empty" && jsi_work_clear "$w/empty" && [ -e "$w/empty/.jsi-work" ] && ok "an empty directory marked" || bad "an empty directory"
+echo x > "$w/absent/rows.out" && jsi_work_clear "$w/absent" && [ ! -e "$w/absent/rows.out" ] && [ -e "$w/absent/.jsi-work" ] \
+  && ok "a marked directory (an earlier run's) cleared" || bad "a marked directory"
+mkdir -p "$w/old" && : > "$w/old/rows.tsv" && echo x > "$w/old/a" && jsi_work_clear "$w/old" && [ ! -e "$w/old/a" ] \
+  && ok "an earlier run's from before the mark (rows.tsv) cleared" || bad "a directory with rows.tsv"
+
+# the crop's own places: repr-js's as jsi's
+mkdir -p "$own" && echo x > "$own/f" && jsi_work_clear "$own" && [ ! -e "$own/f" ] && ok "under .tmp/repr-js: cleared" || bad "under .tmp/repr-js"
+
+# every work directory of the crop's scripts cleared by the guard
+left=$(grep -n 'rm -rf "\$work"' "$root"/bin/jsi "$root"/bin/repr-js "$root"/bin/js "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash 2>&1)
+[ -z "$left" ] && ok "no script of the crop removes \$work but by jsi_work_clear" || bad "removed without the guard: $left"
+n=$(cat "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash | grep -c 'jsi_work_clear "\$work"')
+[ "$n" -ge 19 ] && ok "jsi_work_clear at $n sites" || bad "jsi_work_clear at $n sites (19 expected at least)"
+
+[ $fail = 0 ] && echo "workdir-test: ok" || echo "workdir-test: FAILED"
+exit $fail

@@ -123,7 +123,7 @@ jsi_aot_own() {
   done
   case $work in /*) ;; *) work=$PWD/$work ;; esac
   t0=$(date -u +%s)
-  rm -rf "$work"; mkdir -p "$work"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work"
   jsi_aot_module || return 1
   q=$(jscorp_quickjs_root)
   : > "$work/list.tsv"
@@ -313,7 +313,7 @@ jsi_aot_check() {
   [ "$free0" -ge $((10 * 1024 * 1024)) ] || { echo "jsi check --aot: $((free0 / 1024 / 1024)) GiB free, 10 needed" >&2; return 1; }
   jsi_aot_module || return 1
   t262=$(jscorp_root test262)
-  rm -rf "$work"; mkdir -p "$work/s"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/s"
   jsi_check_plan "$t262" > "$work/plan.tsv"
   if [ -n "$only" ]; then
     awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&

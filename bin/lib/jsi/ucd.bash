@@ -45,7 +45,7 @@ ucd_main() {
   case $verb in
     gen) arbace_tool -m arbace.js.ucd gen "$dir17" "$dirx" "$root" ;;
     check)
-      rm -rf "$work"; mkdir -p "$work"
+      jsi_work_clear "$work" || return 2; mkdir -p "$work"
       arbace_tool -m arbace.js.ucd check "$dir17" "$dirx" "$root" "$work" || status=1
       jsi_build; exe=$(jsi_exe)
       (ulimit -v 4194304; "$exe" ucd-check "$dir17/NormalizationTest.txt") > "$work/normtest.txt" || status=1

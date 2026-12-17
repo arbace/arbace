@@ -36,7 +36,7 @@ check_run() {
   export GOMEMLIMIT=${REPR_JS_GOMEMLIMIT:-1200MiB}
   t0=$(date -u +%s)
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards" \
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/dump" "$work/lines" "$work/relines" "$work/a" "$work/b" "$work/shards" \
     "$work/strip" "$work/stripped" "$work/restrip" "$work/s" "$work/sb"
   (cd "$root" && arbace_tool -m arbace.repr.js.check plan "$work" "$root/test/js/features.edn" "$@")
   # shards: round-robin over the cases (the files of a directory are alike in size)

@@ -46,7 +46,7 @@ page_build() {
   [ -f "$dir/page.edn" ] || { echo "bin/js page: no page.edn in $1" >&2; return 2; }
   case "$(realpath -m "$out")/" in "$dir"/*|"$root"/) echo "bin/js page: OUT $out is inside the app or the checkout's root" >&2; return 2 ;; esac
   jsi_build; exe=$(jsi_exe)
-  rm -rf "$work"; mkdir -p "$work/dump" "$work/out"
+  jsi_work_clear "$work" || return 2; mkdir -p "$work/dump" "$work/out"
   : > "$list"; : > "$dumps"
   while IFS= read -r f; do
     case $f in *.d.ts) continue ;; *.ts) goal=ts ;; *.js|*.mjs) goal=module ;; *.wgsl) goal=wgsl ;; *) continue ;; esac
