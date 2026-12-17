@@ -71,6 +71,7 @@ arbace/python.ae arbace/python/scope.ae
 go/arbace/oi.ae go/arbace/oi/apply.ae go/arbace/scm.ae go/arbace/scm/eval.ae go/arbace/scminterp.ae go/arbace/scminterp/natives.ae
 go/arbace/py.ae go/arbace/py/frame.ae go/arbace/libm.ae go/arbace/libm/libm.ae
 go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae go/arbace/pybz2/x.ae go/arbace/pyzstd.ae
+go/arbace/gomath.ae go/arbace/gomath/sin.ae go/arbace/gomath/cmplx.ae go/arbace/gomath/cmplx/tan.ae
 arbace/lang/SchemeInterp.ae arbace/scheme/interp.ae arbace/scheme/resource.ae scheme/psyntax/psyntax.pp.ae
 arbace/core.ae arbace/o2j.ae arbace/http.ae arbace/tls/x.ae arbace/go/check.ae arbace/repr/go.ae
 go/arbace.ae go/arbace/api.ae go/arbace/goi.ae go/arbace/goi/x.ae go/arbace/jrt/x.ae go/arbace/repr/go/godump.ae
@@ -133,7 +134,8 @@ grep -q '^arbace_runtime_key() {' "$d/keys.bash" && grep -q '^arbace_javac_key()
   || { echo "FAIL: arbace_runtime_key or arbace_javac_key not found"; exit 1; }
 crop_go="go/arbace/oi.ae go/arbace/oi/apply.ae go/arbace/scm.ae go/arbace/scm/eval.ae go/arbace/scminterp.ae
 go/arbace/scminterp/natives.ae go/arbace/py.ae go/arbace/py/frame.ae go/arbace/libm.ae go/arbace/libm/libm.ae
-go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae go/arbace/pybz2/x.ae go/arbace/pyzstd.ae"
+go/arbace/clib/x.ae go/arbace/clib/worlds/worlds.ae go/arbace/pyctypes/x.ae go/arbace/pybz2/x.ae go/arbace/pyzstd.ae
+go/arbace/gomath.ae go/arbace/gomath/sin.ae go/arbace/gomath/cmplx/tan.ae"
 out_go="go/arbace/hs.ae go/arbace/hs/machine.ae go/arbace/oicapi.ae go/arbace/oicapi/x.ae go/arbace/expat.ae go/arbace/pyexpat/x.ae go/arbace/pysqlite3/x.ae go/arbace/wai.ae go/arbace/wai/x.ae go/arbace/pyssl.ae"
 for f in seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 \
          bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi bin/javac-vendor; do

@@ -92,6 +92,14 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
   `src/crypto/internal/fips140/tls12` and `tls13`; `src/crypto/tls/internal/fips140tls`), patched (doc/python/pytls-vendor.md,
   pytls-vendor.diff) and converted. golang.org/x/crypto's LICENSE is the same text. The `arbace_*.go` files' new code is Arbace's,
   under the same license as the files it extends.
+- `go/arbace/gomath.ae`, `go/arbace/gomath/`, `go/arbace/gomath/cmplx.ae` and `go/arbace/gomath/cmplx/` (queue 675's slice 6,
+  674-Q4 (a): `math` and `math/cmplx` with no multiply-add fused, for scm's complex functions and mliri's `--complex-naive`): the
+  pure-Go functions of `src/math` (`asin.go`, `asinh.go`, `atan.go`, `atan2.go`, `atanh.go`, `exp.go`, `hypot.go`, `log.go`,
+  `log1p.go`, `pow.go`, `sin.go`, `sincos.go`, `sinh.go`, `trig_reduce.go`, `bits.go`'s constants) and of `src/math/cmplx`
+  (`abs.go`, `asin.go`, `conj.go`, `exp.go`, `isinf.go`, `isnan.go`, `log.go`, `phase.go`, `pow.go`, `sin.go`, `sqrt.go`,
+  `tan.go`), edited (the edits in each package's documentation: the assembly dispatch taken out, unused functions left out, every
+  floating-point product converted by `tools/fmacheck -w`) and converted by `bin/repr-go read --full`. `gomath/doc.go`'s text is
+  Arbace's, under the same license.
 - Excerpts of Go's standard library in repr/go's cases, tests and spec: `test/repr/go/cases/s14_2_utf8.go`
   (`src/unicode/utf8/utf8.go`), `s14_3_sort.go` (`src/sort/sort.go`, `zsortinterface.go`), `s02_search.go` (`src/sort/search.go`),
   their converted `.ae` forms, `test/repr/go/convert/search.go` with the expected forms
