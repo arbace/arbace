@@ -97,8 +97,8 @@ as planned:
 - every operation named in `:core` is in `candidates.edn`, and every axis value is in `axes.edn`;
 - an entry that matches no head fails (a stale entry);
 - its negative controls, in the check's own test: a head removed from an inventory fails and is named; an unknown candidate fails;
-  a duplicate fails; and the report's own (D4, 2026-12-17): an entry that states an axis counts its value alone there, not its
-  candidates' defaults beside it, and an entry that does not keeps the defaults.
+  a duplicate fails; and the report's own (D4, 2026-12-17): on an exclusive axis an entry's stated value replaces its candidates'
+  defaults, an entry that states none keeps them, and a combining axis joins both.
 
 The gate step `core-inventory` is on the full tier: light, its inputs `test/core/` and every universe's file. It joins main with the
 rest of the branch after the tag.
@@ -206,7 +206,8 @@ pipe one vocabulary). CRS5 (b), adapters generated per signature, keyed by the d
 explicit, the boundary's string type WTF-8 with a separate bytes type, and a defined trap when a crop that requires scalar values
 receives a lone surrogate. CRS6 (a), handles in a boundary table of two kinds, `own` (freed explicitly) and `borrow` (released when
 the call returns), pinned byte arrays the zero-copy case. The brief's data corrections are made in the inventory (INVENTORY.md
-§9's tables: an entry's own axis values win over its candidates' defaults; asm-amd64's `monitor`/`mwait` under `:x86-tso`).
+§9's tables: on an exclusive axis, `:concurrency`, `:evaluation` and `:control`'s shots, an entry's own value replaces its
+candidates' defaults, by the user's ruling (b); asm-amd64's `monitor`/`mwait` under `:x86-tso`).
 
 ## 5. The stages after CR0
 
