@@ -24,7 +24,8 @@
 #     passes; and --only c3 makes b2 too, the build b3 needs (gate.clean's builds closed over the builds' :needs since GM-3 (b))
 # A signal to the clean run (the review of 2026-12-17, G1 and the chains):
 #  9. TERM, HUP and INT to the run's whole process group: the launcher (clean_inner_run) goes on and copies the record and
-#     the logs, the inner gate's trap writes to its end through tee; control: the pipeline as it was copies nothing
+#     the logs, the inner gate's trap writes to its end through tee, the passes not published (clean_may_publish: the store
+#     unchanged); controls: a run with no signal publishes; the pipeline as it was copies nothing
 # 10. a stopped inner gate stops its background chains and steps (clean_stop); control: without that kill they outlive it
 # Seconds, no build, no gate run. Usage: test/gate/clean-resume-test.bash
 # needs: exe (gate.clean on stage 0)
@@ -245,22 +246,29 @@ sel3 c3 builds > "$t/g-3.tsv" 2>&1; s3=$?
 # (the clean-record block) runs a stand-in inner gate (an EXIT trap that writes its record, then 400 lines of output) | tee,
 # under a reader that dies with the group (a dropped session's); the group (its own, setsid) signalled while the inner gate
 # sleeps. The launcher goes on past the pipeline and copies the record and the output: the trap's every line in the tee'd
-# file, the launcher's status not 0. Controls: the launcher's pipeline as it was (`"$@" 2>&1 | tee`, no trap) copies nothing
+# file, the launcher's status not 0; and the run's passes not published (clean_may_publish, the user's ruling of 2026-12-17:
+# the pass store as it was). Controls: a run that ends without a signal publishes its pass; the launcher's pipeline as it was
+# (`"$@" 2>&1 | tee`, no trap) copies nothing
 cat > "$t/inner-gate" <<'EOF'
 #!/bin/bash
 trap 'st=$?; echo "{:stopped $st}" > "$1/clean-record.edn"; for i in $(seq 400); do echo "the trap line $i"; done; echo end > "$1/trap-end"' EXIT
-echo started; sleep 30; echo never
+mkdir -p "$1/clone-pass"; echo '{:pass "new"}' > "$1/clone-pass/new.edn"
+echo started; [ "${2:-}" = end ] && exit 0; sleep 30; echo never
 EOF
 cat > "$t/launcher" <<'EOF'
 #!/bin/bash
-# launcher BLOCK DIR: the launcher's run of the inner gate (BLOCK: bin/gate's clean-record block, or the old pipeline), its copies
+# launcher BLOCK DIR [end]: the launcher's run of the inner gate (BLOCK: bin/gate's clean-record block, or the old pipeline),
+# its copies, then its publishing as clean_launch decides it (the pass store DIR/store)
 . "$1"; d=$2
-clean_inner_run "$d/out" "$(dirname "$0")/inner-gate" "$d"; st=$?
+mkdir -p "$d/store"; echo '{:pass "old"}' > "$d/store/old.edn"
+clean_inner_run "$d/out" "$(dirname "$0")/inner-gate" "$d" ${3:+"$3"}; st=$?
 cp "$d/clean-record.edn" "$d/clean-TAG.edn" 2>/dev/null; cp "$d/out" "$d/summary.txt"
+if clean_may_publish > "$d/publish.out"; then cp "$d"/clone-pass/*.edn "$d/store/"; fi
 echo "$st" > "$d/launcher-end"
 EOF
 cat > "$t/block-old.bash" <<'EOF'
 clean_inner_run() { local out=$1; shift; "$@" 2>&1 | tee "$out"; return "${PIPESTATUS[0]}"; }
+clean_may_publish() { [ "${GATE_CLEAN_PUBLISH:-1}" != 0 ]; }
 EOF
 chmod +x "$t/inner-gate" "$t/launcher"
 pgid() { [ -n "$1" ] && awk '{sub(/^.*\) /, ""); print $3}' "/proc/$1/stat" 2>/dev/null; }
@@ -290,7 +298,13 @@ for sg in $sigs; do
      && grep -q "the trap line 400" "$d/summary.txt" && [ -f "$d/trap-end" ]; then
     ok "SIG$sg to the clean run's group: the launcher went on (status $(cat "$d/launcher-end")), the record copied, the inner trap's 400 lines all in its output"
   else no "SIG$sg: launcher-end '$(cat "$d/launcher-end" 2>&1)', files $(ls "$d" | tr '\n' ' '), $(tail -n 2 "$d/out" 2>&1)"; fi
+  [ "$(ls "$d/store" 2>&1)" = old.edn ] && grep -q "not published: the run was stopped by SIG$sg" "$d/publish.out" \
+    && ok "SIG$sg: the run's passes not published, the pass store as it was" || no "SIG$sg published: store $(ls "$d/store" | tr '\n' ' '), $(cat "$d/publish.out")"
 done
+grep -q '^  if clean_may_publish; then' "$here/bin/gate" && ok "clean_launch publishes only when clean_may_publish says so" || no "clean_launch's publishing not behind clean_may_publish"
+d=$t/sig-none; mkdir -p "$d"; "$t/launcher" "$t/block.bash" "$d" end > /dev/null 2>&1
+[ "$(cat "$d/launcher-end" 2>&1)" = 0 ] && [ "$(ls "$d/store" | tr '\n' ' ')" = "new.edn old.edn " ] \
+  && ok "control: a run that ends without a signal publishes its pass (status 0, new.edn in the store)" || no "control: no signal: $(cat "$d/launcher-end" 2>&1), store $(ls "$d/store" 2>&1 | tr '\n' ' ')"
 [ -n "$dflt_int" ] || echo "skip SIGINT: env has no --default-signal (a background job ignores SIGINT)"
 d=$t/sig-old-TERM; sig_run "$t/block-old.bash" "$d" TERM
 [ ! -f "$d/launcher-end" ] && [ ! -f "$d/clean-TAG.edn" ] && ok "control: the launcher's pipeline as it was dies with SIGTERM to the group: nothing copied" \

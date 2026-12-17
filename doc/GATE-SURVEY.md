@@ -5450,7 +5450,8 @@ outer `bin/gate` running `inner gate | tee`, with no trap: the inner gate's stop
 `test/gate/clean-TAG.edn` nor its logs `SHA.logs`, and under HUP the inner trap died of SIGPIPE writing to the dead tee.
 Now `clean_inner_run` (the clean-record block): the launcher notes TERM, HUP and INT (bash runs its trap once the pipeline
 ends) and goes on to its copies; tee ignores the three and SIGPIPE; `clean_stop` ignores SIGPIPE (the record written
-first). (G2) A stopped `--only` run that reran a producer merged its new pass and kept the base pass of a consumer it had
+first). A run so stopped copies its record and logs but publishes nothing (`clean_may_publish`, the user's ruling of
+2026-12-17: its passes, rotation runs and executables stay in the kept clone). (G2) A stopped `--only` run that reran a producer merged its new pass and kept the base pass of a consumer it had
 not reached, so the merge could say `:passed` with that consumer never run against the new output. `gate.clean merge` now
 reads the run's plan (`clean_write` passes its logs): a base pass the run did not rerun whose `:uses` name a producer it ran
 (to a pass or a failure) becomes `:not-run` at this run with `:stale {:passed-at RUN :producers [P]}`, and `--only failed`
