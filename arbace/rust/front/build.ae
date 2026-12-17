@@ -2211,7 +2211,22 @@
                         [bb (list 'cast (str "PointerCoercion(" (:cast x) (if (:from-cast x) ", AsCast)" ", Implicit)")) (op-form s) (ty-form (:ty x)))])
     :repeat (let [n (c/print-const (:count x))]
               (if (= "0" (str n))
-                (unsupported "a zero-length repeat")
+                ;; K2 (G11): build_zero_repeat (rustc_mir_build's as_rvalue, 1.99.1): a constant operand nothing; else the operand
+                ;; evaluated, a moved one dropped (Drop, unwind Continue, its cleanup diverged), and recorded as moved; the value
+                ;; the empty array `Aggregate(Array(T), [])`
+                (let [v (:value x)
+                      bb (if (= :constant (category v))
+                           bb
+                           (let [[bb o] (as-operand bb scope v :no)
+                                 bb (if (= :move (first o))
+                                      (let [ok (start-new-block!)]
+                                        (terminate! bb (list 'drop (place-form (second o)) ok '(continue) false nil))
+                                        (diverge-from! bb)
+                                        ok)
+                                      bb)]
+                             (record-operands-moved! [o])
+                             bb))]
+                  [bb (list 'aggregate (list 'array (ty-form (:ty v))) [])])
                 (let [[bb o] (as-operand bb scope (:value x) :no)]
                   ;; RF15: the count's constant kept for an instance's substitution (a const parameter: `[0; R]`)
                   [bb (with-meta (list 'repeat (op-form o) (str n)) {:count (:count x)})])))
