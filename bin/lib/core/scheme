@@ -1,5 +1,5 @@
 # CR7's Scheme driver (queue task 684; doc/core/SPEC.md §19.6), sourced by bin/core-kernel (its $root, $work) for
-# `bin/core-kernel scheme [--corpus check|srfi|r7rs|ecraven] [--only IDS] [--step N]` and `scheme-dumps DIR|FILE...`.
+# `bin/core-kernel scheme [--corpus check|srfi|r7rs|ecraven] [--only IDS] [--step N] [--run]` and `scheme-dumps DIR|FILE...`.
 #
 # Each program is dumped by si's light driver as bin/si's aot_compile dumps it (--aot-dump: the program's units, its
 # libraries' invoke code and its own, si's core forms as si resolves them; the AOT's input), in its directory, with the
@@ -8,10 +8,18 @@
 # verdict for the program and the AOT's, which read the same bytes (the record's verdict beside each row: CORE_SCHEME_RECORD).
 # A program whose expansion fails has no dump: si rejects it before any core form exists (a row no-dump, not a failure).
 # The light driver is bin/si light's (.tmp/si/si-light); GOMAXPROCS 2, GOMEMLIMIT 1500MiB a dump, as bin/si's.
+#
+# --run (doc/core/SPEC.md §19.8): the dumps evaluated instead of carried. Each is lowered (arbace.kernel.scheme lower-all) and
+# run by the core's evaluator (tools/managedrun, bin/core-kernel managed-build) as bin/si runs the program on si (its directory,
+# its input, its library path), into $work/scheme/CORPUS/run/NAME.{out,err,rc,stamp} as bin/si lays a corpus's runs out, then
+# judged by si's own judges against si's records (arbace.scheme.check judge, arbace.scheme.corpora srfi|r7rs|ecraven: each
+# test by its verdict, every non-pass in a recorded class, the regressions against the record). si's light driver runs each
+# program too, timed, into run-si/ (the speed and the outputs compared: time.tsv, same-out).
 
 scheme_corpora=${ARBACE_SCHEME_CORPORA:-$main/.tmp/scheme/corpora}
 
-# scheme_list CORPUS W: W/list.tsv, lines ID DIR FILE LIBS (LIBS colon-separated) and W/record (the record's file)
+# scheme_list CORPUS W: W/list.tsv, lines ID DIR FILE LIBS INPUT (LIBS colon-separated, INPUT the run's stdin, - none) and
+# W/record (the record's file)
 scheme_list() {
   local corpus=$1 w=$2 id kind file input split aotonly f d s
   : > "$w/list.tsv"
@@ -19,25 +27,25 @@ scheme_list() {
     check)
       echo "$root/test/scheme/check-linux-amd64.edn" > "$w/record"
       mkdir -p "$root/.tmp/si/suite-lib"; ln -sfn "$scheme_corpora/racket-r6rs" "$root/.tmp/si/suite-lib/tests"
-      arbace_tool -e '(doseq [p (:programs (read-string (slurp "'"$root"'/test/scheme/si/programs.edn")))] (println (str (:id p) "\t" (if (:corpus p) "c" "r") "\t" (:file p) "\t-\t" (if (:libraries-first p) 1 0) "\t" (if (:aot-only p) 1 0))))' |
+      arbace_tool -e '(doseq [p (:programs (read-string (slurp "'"$root"'/test/scheme/si/programs.edn")))] (println (str (:id p) "\t" (if (:corpus p) "c" "r") "\t" (:file p) "\t" (cond (:own-input p) (str "'"$root"'/" (:own-input p)) (:input p) (str "'"$scheme_corpora"'/" (:input p)) :else "-") "\t" (if (:libraries-first p) 1 0) "\t" (if (:aot-only p) 1 0))))' |
       while IFS=$'\t' read -r id kind file input split aotonly; do
         f=$root/$file; [ "$kind" = c ] && f=$scheme_corpora/$file
         if [ "$split" = 1 ]; then
           s=$root/.tmp/si/split/${id//\//__}; rm -rf "$s"; mkdir -p "$s"
           arbace_tool -m arbace.scheme.check split-libraries "$f" "$s" >&2 || continue
-          printf '%s\t%s\t%s\t%s\n' "$id" "$s" "$(basename "$f")" "$s/lib:$root/.tmp/si/suite-lib:$root/scheme/lib"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$s" "$(basename "$f")" "$s/lib:$root/.tmp/si/suite-lib:$root/scheme/lib" "$input"
         else
-          printf '%s\t%s\t%s\t%s\n' "$id" "$(dirname "$f")" "$(basename "$f")" "$root/.tmp/si/suite-lib:$root/scheme/lib"
+          printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$(dirname "$f")" "$(basename "$f")" "$root/.tmp/si/suite-lib:$root/scheme/lib" "$input"
         fi
       done >> "$w/list.tsv" ;;
     srfi)
       echo "$root/test/scheme/check-srfi-linux-amd64.edn" > "$w/record"
       for f in "$root"/test/scheme/srfi/srfi-*.sps; do
-        printf 'srfi/%s\t%s\t%s\t%s\n' "$(basename "$f" .sps)" "$(dirname "$f")" "$(basename "$f")" "$root/scheme/lib"
+        printf 'srfi/%s\t%s\t%s\t%s\t-\n' "$(basename "$f" .sps)" "$(dirname "$f")" "$(basename "$f")" "$root/scheme/lib"
       done >> "$w/list.tsv" ;;
     r7rs)
       echo "$root/test/scheme/check-r7rs-linux-amd64.edn" > "$w/record"
-      printf 'r7rs/chibi\t%s\tr7rs-tests.scm\t%s\n' "$scheme_corpora/chibi-r7rs" "$root/scheme/lib" >> "$w/list.tsv" ;;
+      printf 'r7rs/chibi\t%s\tr7rs-tests.scm\t%s\t-\n' "$scheme_corpora/chibi-r7rs" "$root/scheme/lib" >> "$w/list.tsv" ;;
     ecraven)
       echo "$root/test/scheme/check-ecraven-linux-amd64.edn" > "$w/record"
       local ec=$scheme_corpora/ecraven-r7rs n
@@ -47,20 +55,23 @@ scheme_list() {
         n=$(basename "$f" .input)
         # the program as bin/si ecraven writes it for si
         { cat "$ec/src/$n.scm"; echo; cat "$ec/src/common.scm"; echo "(define (this-scheme-implementation-name) \"si\")"; cat "$ec/src/common-postlude.scm"; } > "$w/src/$n.sps"
-        printf 'ecraven/%s\t%s\t%s\t%s\n' "$n" "$ec" "$w/src/$n.sps" "$root/scheme/lib"
+        # the input as bin/si ecraven writes it: the first number (the repetition count) 1
+        awk 'BEGIN{done=0} { if (!done && match($0, /^[ \t]*[0-9]+/)) { sub(/^[ \t]*[0-9]+/, "1"); done=1 } print }' "$f" > "$w/src/$n.in"
+        printf 'ecraven/%s\t%s\t%s\t%s\t%s\n' "$n" "$ec" "$w/src/$n.sps" "$root/scheme/lib" "$w/src/$n.in"
       done >> "$w/list.tsv" ;;
     *) echo "core-kernel scheme: no corpus $corpus (check, srfi, r7rs, ecraven)" >&2; return 2 ;;
   esac
 }
 
 run_scheme() {
-  local corpus=check only= step=1
+  local corpus=check only= step=1 runit=
   while [ $# -gt 0 ]; do
     case $1 in
       --corpus) corpus=$2; shift 2 ;;
       --only) only=$2; shift 2 ;;
       --step) step=$2; shift 2 ;;
-      *) echo "core-kernel scheme: [--corpus check|srfi|r7rs|ecraven] [--only IDS] [--step N]" >&2; return 2 ;;
+      --run) runit=1; shift ;;
+      *) echo "core-kernel scheme: [--corpus check|srfi|r7rs|ecraven] [--only IDS] [--step N] [--run]" >&2; return 2 ;;
     esac
   done
   local si=$root/.tmp/si/si-light pp=$root/.tmp/si/psyntax.pp.ss
@@ -68,9 +79,9 @@ run_scheme() {
   local w=$work/scheme/$corpus
   rm -rf "$w"; mkdir -p "$w/dumps" "$w/log"
   scheme_list "$corpus" "$w" || return 1
-  local id d f libs i=0 st largs nodump=0
-  : > "$w/dumps.list"; : > "$w/no-dump.tsv"
-  while IFS=$'\t' read -r id d f libs; do
+  local id d f libs input i=0 st largs nodump=0
+  : > "$w/dumps.list"; : > "$w/no-dump.tsv"; : > "$w/run.tsv"
+  while IFS=$'\t' read -r id d f libs input; do
     i=$((i+1)); [ $(( (i-1) % step )) = 0 ] || continue
     if [ -n "$only" ]; then grep -qxF "$id" "$only" || continue; fi
     largs=(); IFS=: read -r -a ls <<< "$libs"; for l in "${ls[@]}"; do largs+=(--lib "$l"); done
@@ -83,10 +94,53 @@ run_scheme() {
       nodump=$((nodump+1)); continue
     fi
     printf '%s\t%s\n' "$id" "$o" >> "$w/dumps.list"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$d" "$f" "$libs" "$input" >> "$w/run.tsv"
   done < "$w/list.tsv"
   echo "core-kernel scheme $corpus: $(wc -l < "$w/dumps.list") dumps, $nodump without (the expansion fails; $w/no-dump.tsv)"
   [ -s "$w/dumps.list" ] || return 0
+  if [ -n "$runit" ]; then scheme_run "$corpus" "$w"; return; fi
   CORE_SCHEME_RECORD=$(cat "$w/record") arbace_tool -m arbace.kernel.scheme judge "$root" "$w/judge.tsv" "@$w/dumps.list"
+}
+
+# scheme_run CORPUS W: --run's half: W's dumps lowered, each run by the evaluator and by si (timed), the evaluator's runs judged
+# by si's judges against si's records
+scheme_run() {
+  local corpus=$1 w=$2 mr=$root/.tmp/core-managed/managedrun pp=$root/.tmp/si/psyntax.pp.ss si=$root/.tmp/si/si-light
+  "$root/bin/lib/core/managed-build" --ensure >&2 || return 1
+  rm -rf "$w/core" "$w/run" "$w/run-si"; mkdir -p "$w/core" "$w/run" "$w/run-si"
+  arbace_tool -m arbace.kernel.scheme lower-all "$w/core" "@$w/dumps.list" || return 1
+  local key; key=managed-$(cut -c1-16 "$root/.tmp/core-managed/key")
+  local id d f libs input nm o in lim t0 t1 t2 largs ids=() same=0 n=0 to=${SI_TIMEOUT:-600}
+  printf 'id\tcore_s\tsi_s\tcore_rc\tsi_rc\tsame_out\n' > "$w/time.tsv"
+  : > "$w/empty.in"
+  while IFS=$'\t' read -r id d f libs input; do
+    case $corpus in check) nm=${id//\//__} ;; r7rs) nm=r7rs ;; *) nm=${id#*/} ;; esac
+    o=$w/run/$nm; in=$input; [ "$in" = - ] && in=$w/empty.in
+    largs=(); IFS=: read -r -a ls <<< "$libs"; for l in "${ls[@]}"; do largs+=(--lib "$l"); done
+    lim=${SI_GOMEMLIMIT:-1500MiB}; [ "$nm" = earley ] && lim=${SI_GOMEMLIMIT_EARLEY:-3GiB}
+    t0=$(date +%s.%N)
+    (cd "$d" && timeout "$to" env GOMEMLIMIT="$lim" GOMAXPROCS=${GOMAXPROCS:-2} \
+       "$mr" --pp "$pp" "${largs[@]}" "$w/core/${id//\//__}.core" "$f" < "$in" > "$o.out" 2> "$o.err"; echo $? > "$o.rc") || true
+    t1=$(date +%s.%N)
+    (cd "$d" && timeout "$to" env GOMEMLIMIT="$lim" GOMAXPROCS=${GOMAXPROCS:-2} \
+       "$si" --pp "$pp" "${largs[@]}" "$f" < "$in" > "$w/run-si/$nm.out" 2> "$w/run-si/$nm.err"; echo $? > "$w/run-si/$nm.rc") || true
+    t2=$(date +%s.%N)
+    printf 'key=%s timeout=%s%s\n' "$key" "$to" "$( [ "$corpus" = ecraven ] && echo " count=1")" > "$o.stamp"
+    local s=n; cmp -s "$o.out" "$w/run-si/$nm.out" && cmp -s "$o.rc" "$w/run-si/$nm.rc" && { s=y; same=$((same+1)); }
+    n=$((n+1))
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(echo "$t0 $t1" | awk '{printf "%.2f", $2-$1}')" "$(echo "$t1 $t2" | awk '{printf "%.2f", $2-$1}')" \
+      "$(cat "$o.rc")" "$(cat "$w/run-si/$nm.rc")" "$s" >> "$w/time.tsv"
+    echo "core-kernel scheme --run $id: rc $(cat "$o.rc") (si $(cat "$w/run-si/$nm.rc")), $(tail -1 "$w/time.tsv" | cut -f2) s (si $(tail -1 "$w/time.tsv" | cut -f3) s), stdout and status as si's: $s"
+    ids+=(--only "$( [ "$corpus" = check ] && echo "$id" || echo "$nm")")
+  done < "$w/run.tsv"
+  awk -F'\t' 'NR > 1 { c += $2; s += $3 } END { printf "core-kernel scheme --run: %d programs, the evaluator %.2f s, si %.2f s (%.2fx)\n", NR-1, c, s, (s > 0 ? c/s : 0) }' "$w/time.tsv"
+  echo "core-kernel scheme --run: $same of $n runs give si's stdout and status byte for byte"
+  case $corpus in
+    check) arbace_tool -m arbace.scheme.check judge "$w/run" "${ids[@]}" ;;
+    srfi) arbace_tool -m arbace.scheme.corpora srfi "$w/run" "${ids[@]}" ;;
+    r7rs) for x in out err rc; do cp "$w/run/r7rs.$x" "$w/run/$x"; done; arbace_tool -m arbace.scheme.corpora r7rs "$w/run" ;;
+    ecraven) arbace_tool -m arbace.scheme.corpora ecraven "$w/run" "${ids[@]}" ;;
+  esac
 }
 
 # run_scheme_dumps DIR|FILE...: every dump (*.ir, *.dump) of the directories, and the files, judged
