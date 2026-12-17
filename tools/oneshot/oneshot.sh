@@ -10,6 +10,10 @@
 #                                      fibers; mem at 1k, 10k, 100k, depth 0, and 1k, 10k at depth 20; enter), 5 interleaved
 #                                      runs of each timing (3 of each memory), into OUT (default .tmp/oneshot/runs), then
 #                                      analyze.py's tables
+#   tools/oneshot/oneshot.sh retain [M]  queue 711's retention check (704-4, retain.py): one generator resumed M times (default
+#                                      1,000,000) keeps the live heap flat on the heap route, the coroutines, si, and gen.sps
+#                                      lowered onto the core; the negative control (a used :one continuation's frames kept)
+#                                      must retain. Needs build's probe; lowers gen.sps (si's --aot-dump, the core's lowering)
 #
 # Each run under taskset -c ${ONESHOT_CPUS:-0-3}, an 8 GiB address-space limit and GOMEMLIMIT 6GiB (run.py). Light: no stage-0
 # build; the experiments take about 30 minutes on the Mac's VM (4 vCPUs). ONESHOT_OI, ONESHOT_OILIB name another oi and its library.
@@ -57,8 +61,19 @@ run() {
   python3 "$here/analyze.py" "$r" | tee "$r/tables.md"
 }
 
+retain() {
+  local m=${1:-1000000} s=$out/scm
+  mkdir -p "$s"
+  # gen.sps dumped by si's light driver (as bin/core-kernel scheme dumps a program) and lowered onto the core (:multi captures)
+  (cd "$here" && GOMAXPROCS=2 taskset -c "$cpus" "$root/.tmp/si/si-light" --pp "$root/.tmp/si/psyntax.pp.ss" --lib "$root/scheme/lib" \
+     --aot-dump "$s/gen.dump" gen.sps switch 1 1 0 < /dev/null > "$s/dump.out" 2>&1)
+  (. "$root/bin/lib/tools.bash"; GOMAXPROCS=2 arbace_tool -m arbace.kernel.scheme lower "$s/gen.dump") > "$s/gen.core"
+  python3 "$here/retain.py" "$out" "$m"
+}
+
 case "${1:-}" in
   build) build ;;
   run) shift; run "$@" ;;
-  *) echo "usage: tools/oneshot/oneshot.sh build | run [OUT]" >&2; exit 2 ;;
+  retain) shift; retain "$@" ;;
+  *) echo "usage: tools/oneshot/oneshot.sh build | run [OUT] | retain [M]" >&2; exit 2 ;;
 esac

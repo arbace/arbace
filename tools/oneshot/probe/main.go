@@ -4,8 +4,13 @@
 // the Go heap after two collections, the stacks, the RSS, the goroutines, the collections, the bytes and objects allocated
 // so far, on stderr as one line "M key=value ...". PROBE_HEAPPROF=P writes a heap profile P.NUMGC at each measure.
 //
-//	probe core [--one-shot heap|coro] UNIT
+//	probe core [--one-shot heap|coro] [--pp PSYNTAX.ss] [--lib DIR]... UNIT [ARG...]
 //	probe si --pp PSYNTAX.ss [--lib DIR]... FILE
+//
+// A core unit lowered from Scheme (bin/core-kernel scheme's lowering of si's --aot-dump: gen.sps on the core, queue 711) boots
+// psyntax from --pp; its (watchdog N) is the measure as in si's programs. PROBE_CONTROL=keep-used sets
+// coremanaged.ControlKeepUsed (a used :one continuation keeps its frames, the heap route's retention before 711: the
+// retention check's negative control).
 package main
 
 import (
@@ -53,9 +58,22 @@ func main() {
 	if len(args) > 0 && args[0] == "core" {
 		args = args[1:]
 		heap := false
-		if len(args) > 1 && args[0] == "--one-shot" {
-			heap = args[1] == "heap"
+		pp := ""
+		var libs []string
+		for len(args) > 1 && (args[0] == "--one-shot" || args[0] == "--pp" || args[0] == "--lib") {
+			switch args[0] {
+			case "--one-shot":
+				heap = args[1] == "heap"
+			case "--pp":
+				pp = args[1]
+			default:
+				libs = append(libs, args[1])
+			}
 			args = args[2:]
+		}
+		scm.Def("watchdog", 1, 1, func(a []any) any { measure(); return scm.Unspec })
+		if os.Getenv("PROBE_CONTROL") == "keep-used" {
+			coremanaged.ControlKeepUsed = true
 		}
 		text, err := os.ReadFile(args[0])
 		if err != nil {
@@ -77,7 +95,15 @@ func main() {
 				os.Exit(72)
 			}
 		}()
-		os.Exit(coremanaged.Run(u, "", nil, args))
+		ppText := ""
+		if u.NeedsPsyntax {
+			b, err := os.ReadFile(pp)
+			if err != nil {
+				panic(err)
+			}
+			ppText = string(b)
+		}
+		os.Exit(coremanaged.Run(u, ppText, libs, args[1:]))
 	}
 	if len(args) > 0 && args[0] == "si" {
 		args = args[1:]
@@ -113,6 +139,6 @@ func main() {
 		measure()
 		os.Exit(status)
 	}
-	fmt.Fprintln(os.Stderr, "usage: probe core [--one-shot heap|coro] UNIT | probe si --pp PP [--lib DIR]... FILE")
+	fmt.Fprintln(os.Stderr, "usage: probe core [--one-shot heap|coro] [--pp PP] [--lib DIR]... UNIT [ARG...] | probe si --pp PP [--lib DIR]... FILE")
 	os.Exit(2)
 }
