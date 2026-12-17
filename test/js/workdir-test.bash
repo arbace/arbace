@@ -43,6 +43,14 @@ jsi_work_clear "$own/l/" 2> /dev/null; rc=$?
 [ $rc = 2 ] && [ -f "$decoy/keep" ] && ok "control: a link under .tmp/repr-js (a trailing slash) refused, its target kept" || bad "a link under .tmp/repr-js: status $rc"
 rm -rf "$own"
 
+# repr-js roundtrip's lists, WORK.lists, a sibling of its --work: guarded as a --work is (the coordinator, 2026-12-17). JSI_EXE
+# stands for jsi (no build); the guard refuses before any tool runs
+mkdir -p "$w/rt.lists" && echo keep > "$w/rt.lists/files.tsv" && echo '1;' > "$w/rt.js"
+JSI_EXE=/bin/false "$root/bin/repr-js" roundtrip --work "$w/rt" "$w/rt.js" > "$w/rt.out" 2>&1; rc=$?
+[ $rc = 2 ] && [ "$(cat "$w/rt.lists/files.tsv")" = keep ] && grep -q 'not a check.s work directory' "$w/rt.out" \
+  && ok "control: repr-js roundtrip refuses a foreign WORK.lists, its file kept" \
+  || bad "repr-js roundtrip on a foreign WORK.lists: status $rc, files.tsv $(head -c 40 "$w/rt.lists/files.tsv"), $(tail -1 "$w/rt.out")"
+
 # every work directory of the crop's scripts cleared by the guard
 # (test/gate/workdir-scan.awk: "$work" whole, or under it in a block that neither guards it nor is given it; REVIEW-tools-1217 W3)
 left=$(awk -f "$root/test/gate/workdir-scan.awk" "$root"/bin/jsi "$root"/bin/repr-js "$root"/bin/js "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash 2>&1)
