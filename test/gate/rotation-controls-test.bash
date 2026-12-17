@@ -9,7 +9,7 @@
 # its record's ids read as the planner reads them (the :rotate's :id-re, else [\"ID\" ...] lines; :id-as applied): wasm-roundtrip
 # (test/wasm/controls.txt), x86i-check and a64i-check (LEVEL/SUBJECT of test/asm/controls-x86i.txt, controls-a64i.txt) and
 # haskell-lib-stg (test/haskell/lib-stg-controls.txt), asm-amd64-encode (subject and reference), ocaml-roundtrip (its rotated
-# parts' corpora: none has a control), oi-check, oi-aot and oi-suite-aot (the judged subjects), python-native (its rotated parts'
+# parts' corpora, one control each, the opam part's in an opam-* corpus), oi-check, oi-aot and oi-suite-aot (the judged subjects), python-native (its rotated parts'
 # crossed pairs), llvmi-check and mliri-aot (eval's controls of the kinds the AOT judge runs, a :swap-check's :other too, and m2g's),
 # all held. Steps whose control is waived or a crossed pair of samples outside the record (C++'s, Scheme's) hold none.
 # Usage: test/gate/rotation-controls-test.bash [STEPS]
@@ -54,9 +54,9 @@ arbace_tool -e "
                     \"a64i-check\" (map #(str (nth % 1) \"/\" (nth % 2)) (fields \"test/asm/controls-a64i.txt\"))
                     \"haskell-lib-stg\" (map first (fields \"test/haskell/lib-stg-controls.txt\"))
                     ;; the round trip's controls (rt_controls: subject and reference in the list, else left) of the rotated parts' corpora
-                    ;; alone: samples' and stdlib's are ocaml-read's, never rotated (GDS28 (a)), and no rotated part has one (2026-12-17)
+                    ;; alone: samples' and stdlib's are ocaml-read's, never rotated (GDS28 (a)); the part opam runs the opam-* corpora, one control each (2026-12-17)
                     \"ocaml-roundtrip\" (let [ps (set (map #(str (:part %)) (:parts (first (filter #(= nm (str (:name %))) steps)))))]
-                                          (for [x (fields \"test/ocaml/roundtrip-controls.txt\") :when (ps (first x)) y [(nth x 2) (nth x 3)]]
+                                          (for [x (fields \"test/ocaml/roundtrip-controls.txt\") :when (or (ps (first x)) (and (ps \"opam\") (arbace.string/starts-with? (first x) \"opam-\"))) y [(nth x 2) (nth x 3)]]
                                             (str (first x) \"/\" y)))
                     ;; oi's judge lines of the step's record (controls-ok: the subject in the run, else left), the subjects the record
                     ;; runs and judges (\"pass\" or \"fail\"): a classed one has no judgment of its own, left in any run
