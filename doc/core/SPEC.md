@@ -1880,7 +1880,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
     and LLVM's `+nan(0x..)` text is lowered;
   - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
     equal.
-- **Open:** G6 (no variadic definition in the sample yet), G7 (taken as the std-linked mode), G10, G11 and G12 (below).
+- **Open:** G6 (no variadic definition in the sample yet) and G7 (taken as the std-linked mode); G9 to G12 closed (below).
 - **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
   rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
   Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
@@ -1900,14 +1900,23 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   `Some(missing)`, which ran and faulted at address 0); s11 and s12 failed before without rustc's words. An array length
   naming nothing (`[i32; missing]`) stays refused by codegen (an unevaluated constant), not with E0425: collect lowers it as
   a constant expression, not a body.
-- **G11, open** (found by c2r's round 7, 2026-12-17, on 20050613-1): a repeat expression of length 0 (`[0; 0]`, rustc's
-  empty array) is refused by rust-front's pipeline ("no body for main (a zero-length repeat)"). c2r prints a `[T; 0]` field's
-  value as `[]`, which runs, so no program of c2r's needs it. Probe s14 fails until it closes.
-- **G12, open** (found by c2r's round 7, 2026-12-17, on strct-pack-2): `#[repr(C, packed(N))]` with N over 1 is laid out with
-  alignment 1, as `packed` alone; rustc's is the least of N and the fields' greatest (2 for strct-pack-2's struct, size 18),
-  so the front refuses c2r's true layout line as E0080. c2r's raiser names G12 for a text holding `packed(N)`, N over 1
-  (`gaps`), and the judge classes the front's refusal c2r-judge-gap. Probe s15 fails until it closes; its fixture
-  test/core/kernel/c2r-packed.c.
+- **G11, closed** at 8b13f822b (found by c2r's round 7, 2026-12-17, on 20050613-1): a repeat expression of length 0 (`[0; 0]`,
+  rustc's empty array) was refused by rust-front's pipeline ("no body for main (a zero-length repeat)"). c2r prints a `[T; 0]`
+  field's value as `[]`, which runs, so no program of c2r's needed it. The cause: build.ae's `as-rvalue` refused a repeat whose
+  count is 0. The fix: rustc_mir_build's `build_zero_repeat` (1.99.1): the operand evaluated (a constant's category none, as
+  THIR's Scope wraps every operand), a moved one dropped (`Drop`, unwind continue, its cleanup diverged) and recorded as moved,
+  the value the empty `Aggregate(Array(T), [])`. Probe s14 runs; its `size_of_val(&z)` (core's, outside c2r's vocabulary, G1)
+  became `z` passed by value. A moved operand's drop is built, but record-less drop glue of a local `Drop` type is not linked
+  (rsi's lowering: an unknown `drop_glue` global, as for any local `Drop` value), so only Copy operands run.
+- **G12, closed** at 8b13f822b (found by c2r's round 7, 2026-12-17, on strct-pack-2): `#[repr(C, packed(N))]` with N over 1
+  was laid out with alignment 1, as `packed` alone; rustc's is the least of N and the fields' greatest (2 for strct-pack-2's
+  struct, size 18), so the front refused c2r's true layout line as E0080. The cause: lower.ae wrote `packed(N)` as a bare
+  `ReprPacked` and mono.ae's ReprOptions held `:packed true`, univariant capping every field at 1. The fix: lower writes
+  `ReprPacked(Align(N bytes))`, mono reads it (and a source ADT's `packed(N)`, repr-flags) as `:packed N` (`packed` alone
+  1); univariant caps each field at `field.align.min(pack)`, and layout_of_union takes `align.min(pack)` after its fields'
+  greatest (before, a packed union kept its greatest field's alignment). Probe s15 runs; c2r's `gaps` and bin/lib/core/c2r's
+  `c2r_live_gaps` no longer name G12; c2r's sample runs test/core/kernel/c2r-packed.c equal (30 equal, 0 judge gaps), and
+  torture-execute/strct-pack-2 passes.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

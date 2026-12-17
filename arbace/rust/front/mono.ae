@@ -730,7 +730,8 @@
         st (reduce (fn [{:keys [align offset offsets niche avail] :as st} i]
                      ;; queue 600: repr(packed) (packed(1): Unaligned<T>) caps each field's alignment, so the struct's (the ABI
                      ;; then memory: its alignment no longer the field's, as univariant's `field.align.min(pack)`)
-                     (let [f (nth fields i) fa (if (:packed repr) 1 (long (:align f))) off (align-to offset fa)
+                     ;; K2 (G12): packed(N) caps it at N, `field.align.min(pack)`; :packed is N (1 for `packed` alone)
+                     (let [f (nth fields i) fa (if (:packed repr) (min (long (:packed repr)) (long (:align f))) (long (:align f))) off (align-to offset fa)
                            st (assoc st :align (max align fa) :offsets (assoc offsets i off))
                            st (if-let [nc (:niche f)]
                                 (let [a (niche-available nc)]
@@ -922,12 +923,15 @@
     (let [ts (mapcat (fn [a] (filter string? (:toks a))) (:attrs (:node (c/def-of adt))))
           ws (set ts)
           ;; K2 (G8): a local ADT's `repr(align(N))` (lower's `ReprAlign(Align(N bytes))`), as univariant's repr.align
-          al (some (fn [[a b c d n]] (when (and (= "ReprAlign" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))]
+          al (some (fn [[a b c d n]] (when (and (= "ReprAlign" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))
+          ;; K2 (G12): `repr(packed(N))` (lower's `ReprPacked(Align(N bytes))`): :packed N, `packed` alone 1 (below)
+          pk (some (fn [[a b c d n]] (when (and (= "ReprPacked" a) (= "(" b) (= "Align" c) (= "(" d)) (parse-long (str n)))) (partition 5 1 ts))]
       (cond-> {}
         al (assoc :align al)
+        pk (assoc :packed pk)
         (ws "ReprC") (assoc :c true)
         (ws "ReprTransparent") (assoc :transparent true)
-        (ws "ReprPacked") (assoc :packed true)
+        (and (ws "ReprPacked") (not pk)) (assoc :packed 1)
         (some #(re-matches #"[iu](?:8|16|32|64|128|size)" %) ws) (assoc :int (some #(re-matches #"[iu](?:8|16|32|64|128|size)" %) ws))))
     (let [r (:repr (get (:adts c/*si*) adt))]
       (cond-> {} (and (string? r) (re-matches #"[iu](8|16|32|64|128|size)" r)) (assoc :int r)
@@ -946,7 +950,7 @@
                  ;; queue 600: and its `repr(packed)` (core::ptr's `#[repr(C, packed)] struct Unaligned<T>`: align 1, in memory)
                  (and (tc/std-adt-known? adt) (#{"Struct" "Union"} (str (:kind (get (:adts c/*si*) adt))))
                       (:packed (:repr (try (src-adt adt) (catch Throwable _ nil)))))
-                 (assoc :packed true)
+                 (assoc :packed (:packed (:repr (src-adt adt))))
                  ;; C6-4 (rust-c6c): an enum the sources declare `#[repr(C)]` without an integer (the interface's :repr, the
                  ;; helper's `repr().int`, is nil for it): its tag c_int as rustc lays it out (backtrace's uw::_Unwind_Reason_Code,
                  ;; trace_fn's `ret i32`), not the smallest integer
@@ -1069,6 +1073,8 @@
   [repr fields]
   (let [aggregate-align 1
         align (reduce max (if (:packed repr) 1 aggregate-align) (map :align fields))
+        ;; K2 (G12): then `align.min(pack)`, as layout_of_union's `if let Some(pack) = repr.pack`
+        align (if (:packed repr) (min (long align) (long (:packed repr))) align)
         to-union (fn [abi] (case (first abi)
                              :scalar [:scalar {:prim (:prim (second abi)) :union true}]
                              :pair (let [[_ a b off] abi] [:pair {:prim (:prim a) :union true} {:prim (:prim b) :union true} off])
@@ -1781,7 +1787,10 @@
                        f (get {"C" :c "transparent" :transparent "packed" :packed} n)
                        al (when (= n "align") (some-> (first (nth m 2 nil)) second parse-long))]
                  :when (or f al)]
-             (if al [:align al] [f true]))))
+             ;; K2 (G12): `packed(N)`'s N (as tid-repr reads it), `packed` alone 1
+             (cond al [:align al]
+                   (= f :packed) [:packed (if-let [k (seq (nth m 2 nil))] (parse-long (str (second (first k)))) 1)]
+                   :else [f true]))))
 
 (defn- repr-int
   "queue 524 (C3): an item's repr(INT) (`#[repr(u8)]`): the integer's name, or nil"
