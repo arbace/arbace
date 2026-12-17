@@ -1455,6 +1455,60 @@
         r (round-exact x p emin)]
     (when (neg? (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax)))))) r)))
 
+(defn- wide-exact
+  "The exact value of the operand result `r` converted to the wide kind `k` (its :ld, else its finite double or integer value,
+  rounded to k's format), or nil: a wide value with no exact value (arithmetic, ?:, an identifier) is not exact (review 079's
+  finding 1a), nor is a NaN or an infinity."
+  [r k]
+  (let [v (:v r)
+        e (cond (:ld r) (:ld r)
+                (wide-kinds (:k (unq (:t r)))) nil
+                (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
+                (integer? v) (java.math.BigDecimal. (biginteger v)))]
+    (when e (exact-of e k))))
+
+(defn- dyadic
+  "The decimal `x` of a binary format's value (a dyadic rational) as [m e], x = m * 2^e (m a BigInteger)."
+  [^java.math.BigDecimal x]
+  (let [u (.unscaledValue x) s (.scale x)]
+    (if (<= s 0)
+      [(.multiply u (.pow BigInteger/TEN (int (- s)))) 0]
+      [(.divide u (.pow (biginteger 5) (int s))) (- s)])))
+
+(defn- wide-quotient
+  "a / b (dyadic decimals, b not 0) cut to at least p+3 significant bits, the last one sticky (set when the cut dropped
+  anything): a dyadic decimal that every format of at most p bits rounds as it rounds a / b, ties to even included."
+  [^java.math.BigDecimal a ^java.math.BigDecimal b p]
+  (let [[^BigInteger ma ea] (dyadic a) [^BigInteger mb eb] (dyadic b)
+        neg (not= (neg? (.signum ma)) (neg? (.signum mb)))
+        ma (.abs ma) mb (.abs mb)
+        k (max 0 (- (+ (long p) 2 (.bitLength mb)) (.bitLength ma)))
+        [^BigInteger q ^BigInteger rm] (vec (.divideAndRemainder (.shiftLeft ma (int k)) mb))
+        m (cond-> (.shiftLeft q 1) (pos? (.signum rm)) (.setBit 0))
+        e (- (long ea) (long eb) k 1)
+        r (if (neg? e)
+            (.divide (java.math.BigDecimal. m) (java.math.BigDecimal. (.pow (biginteger 2) (int (- e)))))
+            (java.math.BigDecimal. (.shiftLeft m (int e))))]
+    (if neg (.negate r) r)))
+
+(defn- wide-op
+  "Queue 678 (673's first gap): a wide kind `k`'s (`wide-formats`: x87's long double and _Float64x, _Float128) a op b of the
+  operand results `ra` and `rb`, both exact (`wide-exact`), computed exactly and rounded once to k's format, as gcc folds it
+  (real.cc's arithmetic is exact to its 160 bits, then rounded to the mode); nil when an operand is not exact, for a division
+  by 0, and past the format's range (the double's value stands for them). Folded in double, 0x1p-16382L * 0x1p113L was 0
+  (musl's scalbnl then gave 0 for every subnormal result) and 1.0L / 3.0L ended in a800."
+  [op ra rb k]
+  (when (contains? '#{+ - * /} op)
+    (when-let [^java.math.BigDecimal a (wide-exact ra k)]
+      (when-let [^java.math.BigDecimal b (wide-exact rb k)]
+        (when-not (and (= op '/) (zero? (.signum b)))
+          (exact-of (case op
+                      + (.add a b)
+                      - (.subtract a b)
+                      * (.multiply a b)
+                      / (wide-quotient a b (first (wide-formats k))))
+                    k))))))
+
 (def ^:private binary-formats
   ;; [significand bits, smallest normal exponent, largest exponent] of the binary object kinds
   {:float [24 -126 127] :float32 [24 -126 127] :double [53 -1022 1023] :float64 [53 -1022 1023] :float32x [53 -1022 1023]
@@ -1625,13 +1679,7 @@
                             ;; finding 2: in any wide type (long double, _Float64x, _Float128), each operand converted to it exactly
                             ;; (an integer beyond its significand rounded: ((unsigned __int128)1 << 120) + 1 == 0x1p120L)
                             wk (wide-formats (:k t))
-                            ex (fn [r] (let [v (:v r)
-                                             e (cond (:ld r) (:ld r)
-                                                     ;; a wide value with no exact value (arithmetic, ?:, an identifier) is not exact (review 079's finding 1a)
-                                                     (wide-kinds (:k (unq (:t r)))) nil
-                                                     (and (instance? Double v) (not (Double/isNaN v)) (not (Double/isInfinite v))) (java.math.BigDecimal. (double v))
-                                                     (integer? v) (java.math.BigDecimal. (biginteger v)))]
-                                         (when e (exact-of e (:k t)))))
+                            ex (fn [r] (wide-exact r (:k t)))
                             ea (when (and wk (or (:ld ra) (:ld rb))) (ex ra)) eb (when ea (ex rb))]
                         (if (and ea eb)
                           (cmp-val op (.compareTo ^java.math.BigDecimal ea ^java.math.BigDecimal eb) 0)
@@ -1671,10 +1719,18 @@
           (err! (str "invalid operands to binary " op)))
         ;; C23 evaluates float op float in float (FLT_EVAL_METHOD 0): the double result rounded to float, as conv-val rounds
         ;; a constant (review 027's finding 1: 0.1f + 0.2f is a float, constexpr's exactness rule compares against it)
-        (res t :v (if (int-type? t) (int-op op a b t)
-                    (when (float-type? t)
-                      (let [v (float-op op a b)]
-                        (if v (round-to-format v (:k et)) v))))))
+        (let [v (if (int-type? t) (int-op op a b t)
+                  (when (float-type? t)
+                    (let [v (float-op op a b)]
+                      (if v (round-to-format v (:k et)) v))))
+              ;; queue 678: a wide kind's exact value (its double the nearest to it; a zero's sign the double arithmetic's)
+              ld (when (and (float-type? t) (wide-formats (:k et))) (wide-op op ra rb (:k et)))]
+          (if ld
+            (res t :ld ld :v (let [d (.doubleValue ^java.math.BigDecimal ld)]
+                               (cond (zero? (.signum ^java.math.BigDecimal ld)) (if (instance? Double v) v 0.0)
+                                     (and (zero? d) (neg? (.signum ^java.math.BigDecimal ld))) -0.0
+                                     :else d)))
+            (res t :v v))))
       :else
       (do (when (and (#{:struct :union} (:k ta)) (not= :invalid (:k tb))) (err! (str "invalid operands to binary " op)))
           (res (if (ptr-type? ta) ta (if (ptr-type? tb) tb t-int)))))))
