@@ -1748,6 +1748,30 @@ no hoisting into statements as Go needs.
 - **Wide types.** `__int128` and `_BitInt(N)` up to 128 bits are `i128`/`u128` (an N-bit one masked on every store, as CR4b's);
   `long double` (x87's 80 bits), `_Float128`, the decimal types, `_Complex` and `_BitInt` over 128 bits have no Rust type:
   classed (`c2r-wide`) in K2, then a `c2r_rt` port of crt's `Wide` (go/arbace/crt) as a later rung.
+- **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
+  type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
+  checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
+  align_of == N && offset_of!(VecT, v) == 0`; a vector is a Rust value, passed, returned, copied and held in structs, unions
+  and statics as one. Each operator is a safe helper printed once a program, `fn vec_i32x4_add(a: VecI32x4, b: VecI32x4) ->
+  VecI32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
+  `wrapping_*` (ci computes them in the promoted type and truncates: the same bits); `/` and `%` `c2r_rt`'s `sdiv`, `srem`,
+  `udiv`, `urem` on the promoted lanes (`c2r_rt::sdiv_i32(a.v[i] as i32, b.v[i] as i32) as i8`: SIGFPE on a zero divisor
+  and on MIN / -1 of `int` and wider, none for a narrower lane, as ci); `<<` and `>>` `wrapping_shl`/`wrapping_shr` on the
+  promoted lane by the count as `u32` (modulo the promoted width), truncated; `& | ^` and `~` the operators; unary `-`
+  `wrapping_neg` (a float lane's `-`); float lanes `+ - * /`. A scalar operand is converted to the lane type and broadcast,
+  `VecT { v: [x; L] }` (x evaluated once), as ci's builder takes it (cstruct's implicit conversion of a scalar to the vector
+  type, a `num.conv` with no cast's head, is that broadcast). A comparison gives each lane `-1` where it holds, else `0`, in
+  the signed integer of the lane's size (`VecI64x2` for `VecF64x2`'s). A lane `v[i]` is the place `v.v[i]` of the vector's
+  place (cstruct's `place.index` over the vector's `flat.load`, that load's only use), read, assigned and updated as any
+  array element's; a vector value's lane is read as `(..).v[i]`. A cast between vector types of the same size, or between a
+  vector and a scalar of its size, is the bits (§15.3's `reinterp`, raw pointers only), as ci copies the bytes; a vector's
+  compound assignment is the operator's helper. Initializers fill the lanes as an array's (ci's `vec-as-array`), the elided
+  lanes zero, a vector from a vector expression whole. `__builtin_shuffle (a, [b,] m)` is a helper whose lane i is lane
+  `(m.v[i] as usize) & (2L - 1)` of a then b (masked to their number, as ci); `__builtin_shufflevector (a, b, i...)` a helper
+  of its constant indices modulo the lanes there; SSE2's `__builtin_ia32_cmplepd`, `cmpltpd` and `cmpeqpd` give each double
+  lane all ones (`f64::from_bits(u64::MAX)`) or `0.0`, and `movmskpd`/`movmskps` the lanes' sign bits by `to_bits`, lane 0
+  the lowest. `__builtin_convertvector` is not printed: repr/c's reader refuses its type argument under gnu23 (a fixture's line, round 8) and no program of the corpora uses it. No SIMD intrinsic, no
+  `core::simd`: the route runs the helpers as it runs any loop. Fixture: test/core/kernel/c2r-vectors.c.
 - **Builtins**: `__builtin_expect` dropped; `clz`, `ctz`, `popcount`, `bswap`, `ffs` the integer methods (`leading_zeros`, ...);
   `memcpy`, `memset`, `memmove`, `memcmp`, `strlen` calls of musl's, as C calls them; `__builtin_unreachable` and `__builtin_trap`
   musl's `abort`; NaN and infinity constants by their bits (`f64::from_bits`); atomics through `AtomicT::from_ptr` (stable

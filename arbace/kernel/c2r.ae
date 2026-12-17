@@ -5,7 +5,7 @@
   arbace.kernel.cfacts), nothing of cgo's copied.
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
-  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a wide type the printer meets c2r-wide, a VLA c2r-vla; a GNU vector not yet, vector); a case in a nested
+  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a wide type the printer meets c2r-wide, a VLA c2r-vla); a case in a nested
   block, a jump out of a statement expression or a computed goto D; a variadic definition V, not yet (G6). Slice 3 prints S, V
   and U (census's P1, an object escaping: a Rust local addressed by &raw mut, never a reference), any other construct the
   function's \"not yet\" with its cause:
@@ -35,6 +35,12 @@
       pure accessors on the run's bytes by value (little-endian, masked, a signed field sign-extended; no reference), an
       assignment's or update's value the field read back; a constant initializer packed at translation, another through the
       setters; gcc's N-bit fields under CR4b's usage rule (cgo's nbit-uses!), a union's bit-field not yet;
+    - GNU vectors (ci's builder's CS320 (a)): a vector type `#[repr(C, align(N))] struct VecT { v: [T; L] }`, N the
+      checker's size and alignment, held by its layout line; each operator a helper printed once (vec_STEM_OP: + - * as
+      wrapping_*, / and % c2r_rt's on the promoted lanes, shifts on the promoted lanes, & | ^ ~ unary -, the comparisons' lanes
+      -1 or 0 in the signed integer of the lane's size, __builtin_shuffle, __builtin_shufflevector, SSE2's cmp*pd and
+      movmskp[ds]) over the lanes in a loop, a scalar operand broadcast `VecT { v: [x; L] }`; a lane v.v[i] a place (its
+      load only indexed: :vplace); a cast to or from a vector of the same size its bits (reinterp);
     - atomics (`__atomic_*`, `__sync_*`) as core::sync::atomic's types (atomic-value): `AtomicT::from_ptr(p)`, SeqCst
       everywhere (ci's one thread: CR4b's LD3), the arguments bound left to right as ci's builder evaluates them, a generic
       form's object as the unsigned atomic of its size, compare-exchange matched (its failure writing *expected), a
@@ -131,10 +137,11 @@
 
 (defn- float-t? [t] (contains? '#{f32 f64} t))
 
-(declare conv-ptr str-ptr in-unsafe rust-name lit-form to-int binary negate conv fresh! str-type)
+(declare conv-ptr conv-vec str-ptr in-unsafe rust-name lit-form to-int binary negate conv fresh! str-type zero-form)
 (defn- ptr-t? [t] (and (map? t) (contains? t :ptr)))
 (defn- fnp-t? [t] (and (map? t) (contains? t :fnp)))
 (defn- struct-t? [t] (and (map? t) (contains? t :struct)))
+(defn- vec-t? "A GNU vector's Rust type ({:vec LANE :lanes L :size N :name S}, vec-type!)." [t] (and (map? t) (contains? t :vec)))
 
 (defn- rec-of [t] (let [r (:rec t)] (when (and (seq? r) (= 'd/rec (first r))) [(second r) (get (:recs *p*) (second r))])))
 
@@ -142,13 +149,13 @@
   "A struct's Rust name (its tag's, or anonN), registered for its definition (§15.3)."
   [k rec]
   (or (get @(:snames *p*) k)
-      (let [taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*)))))
+      (let [taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))))
             base (str (rust-name (or (:tag rec) (str "anon" k))))
             nm (symbol (loop [b base] (if (contains? taken b) (recur (str b "_")) b)))]
         (swap! (:snames *p*) assoc k nm)
         nm)))
 
-(declare rtype)
+(declare rtype vec-type!)
 
 (defn- pointee
   "A pointer's pointee as Rust's: void and an incomplete struct u8 (an opaque byte, never read)."
@@ -188,8 +195,8 @@
       (:struct :union) (let [[k rec] (rec-of t)]
                          (when-not (and rec (:complete rec)) (machine! :aggregate (str "an incomplete " (name (:k t)))))
                          (cond-> {:struct k :name (struct-name! k rec)} (= :union (:k t)) (assoc :union true)))
-      ;; GNU vectors (§14.10: machine in CR4b too)
-      :vector (machine! :vector "a GNU vector type")
+      ;; GNU vectors (§15.3; ci's builder's CS320 (a)): a #[repr(C, align(N))] struct of its lanes' array (vec-type!)
+      :vector (vec-type! t)
       (machine! :type (str "type " (:k t))))))
 
 (defn- scalar-t [t] (let [r (rtype t)] (if (vector? r) (machine! :aggregate "an array value") r)))
@@ -208,11 +215,13 @@
         (ptr-t? r) (list '*mut (ty-form (:ptr r)))
         (fnp-t? r) (list 'Option (fn-sig (:fnp r)))
         (struct-t? r) (:name r)
+        (vec-t? r) (:name r)
         :else r))
 
 (declare struct-members member-r)
 (defn- ralign "A Rust type's alignment (x86-64's, as the checker's)." [r]
   (cond (vector? r) (ralign (second r))
+        (vec-t? r) (:size r)
         (or (ptr-t? r) (fnp-t? r)) 8
         (struct-t? r) (let [ms (struct-members (:struct r))]
                         (or (get @(:saligns *p*) (:struct r)) (get @(:spacked *p*) (:struct r)) (reduce max 1 (map #(ralign (:r %)) ms))))
@@ -221,10 +230,30 @@
 
 (defn- rsize "A Rust type's size in bytes, repr(C)'s." [r]
   (cond (vector? r) (* (long (rsize (second r))) (long (nth r 2)))
+        (vec-t? r) (:size r)
         (or (ptr-t? r) (fnp-t? r)) 8
         (struct-t? r) (:size (get (:recs *p*) (:struct r)))
         (float-t? r) (if (= r 'f32) 4 8)
         :else (quot (long (first (get int-info r [8]))) 8)))
+
+(defn- vec-type!
+  "A GNU vector type's Rust type (§15.3; ci's builder's CS320 (a): its lanes in memory, the checker's size N and alignment N):
+  `#[repr(C, align(N))] struct VecT { v: [T; L] }`, one a lane type and count, registered for its definition (vector-items)."
+  [t]
+  (let [n (long (or (:n t) 0))
+        elt (rtype (:of t))
+        _ (when-not (or (int-t? elt) (float-t? elt)) (machine! :vector (str "a vector of " (pr-str elt))))
+        es (long (rsize elt))
+        _ (when-not (and (pos? n) (zero? (mod n es)) (zero? (bit-and n (dec n)))) (machine! :vector (str "a vector of " n " bytes of " elt)))
+        lanes (quot n es)
+        k [elt lanes]]
+    (or (get @(:vtypes *p*) k)
+        (let [stem (str elt "x" lanes)
+              taken (set (concat (map str (vals (:rname *p*))) (map str (vals @(:snames *p*))) (map #(str (:name %)) (vals @(:vtypes *p*)))))
+              nm (symbol (loop [b (str "Vec" (str/upper-case (subs stem 0 1)) (subs stem 1))] (if (contains? taken b) (recur (str b "_")) b)))
+              v {:vec elt :lanes lanes :size n :name nm :stem stem}]
+          (swap! (:vtypes *p*) assoc k v)
+          v))))
 
 (defn- bit-runs
   "A struct's fields when it holds bit-fields (§15.3's bit-fields, KDS §4.1): each run of bit-fields (their bytes, merged where
@@ -422,6 +451,7 @@
 (defn- cnd "v as a Rust bool." [v]
   (cond
     (= 'bool (:t v)) (:e v)
+    (vec-t? (:t v)) (machine! :vector "a vector as a condition")
     (ptr-t? (:t v)) (list '!= (list 'as (:e v) 'usize) 0)
     (fnp-t? (:t v)) (list 'match (:e v) (list '=> 'None false) (list '=> '_ true))
     (some? (:c v)) (if (zero? (double (:c v))) false true)
@@ -437,6 +467,7 @@
    (let [c (const-of v) s (:t v)]
      (cond
        (:str v) (if (ptr-t? t) (str-ptr v t) (machine! :pointer "a string converted to no pointer"))
+       (or (vec-t? s) (vec-t? t)) (conv-vec v s t)
        (and bool-target (or (ptr-t? s) (fnp-t? s))) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)}
        (or (ptr-t? t) (ptr-t? s) (fnp-t? t) (fnp-t? s) (struct-t? t) (struct-t? s)) (conv-ptr v s t)
        bool-target (if (some? c) (lit (if (zero? (double c)) 0 1) 'u8) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)})
@@ -527,6 +558,18 @@
     (and (int-t? s) (fnp-t? t)) {:e (reinterp (if (= s 'usize) (:e v) (list 'as (:e v) 'usize)) 'usize t) :t t :fx (:fx v)}
     :else (machine! :pointer (str "a conversion from " (pr-str (ty-form s)) " to " (pr-str (ty-form t))))))
 
+(defn- conv-vec
+  "A conversion where a GNU vector takes part (§15.3; ci's builder's conv, GNU's rule): one Rust type its value; a vector to a
+  vector or to a scalar of its size, or a scalar to a vector of its size, its bits (reinterp, as ci copies the bytes)."
+  [v s t]
+  (cond
+    (= s t) v
+    (and (vec-t? s) (vec-t? t) (= (:name s) (:name t))) (assoc v :t t)
+    (= 'bool s) (conv-vec (conv v 'i32) 'i32 t)
+    (and (or (vec-t? s) (int-t? s) (float-t? s)) (or (vec-t? t) (int-t? t) (float-t? t)) (= (long (rsize s)) (long (rsize t))))
+    {:e (reinterp (if (and (some? (:c v)) (not (vec-t? s))) (typed-lit v) (:e v)) s t) :t t :fx (:fx v)}
+    :else (machine! :vector (str "a conversion from " (pr-str (ty-form s)) " to " (pr-str (ty-form t))))))
+
 (defn- to-int "v as Rust integer type t (a bool's 0 or 1)." [v t] (if (= 'bool (:t v)) (conv v t) v))
 
 (defn- fx [& vs] (boolean (some :fx vs)))
@@ -592,6 +635,167 @@
     (float-t? t) {:e (list '- (:e v)) :t t :fx (:fx v)}
     (= :method *wrap*) {:e (list '.wrapping_neg (typed-lit v)) :t t :fx (:fx v)}
     :else {:e (list 'as (list '- (:e (conv v (widen t '+)))) t) :t t :fx (:fx v)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; GNU vectors (§15.3; ci's builder's CS320 (a), arbace.c.build's vec-binary, vec-unary, vec-shuffle): each operator a helper
+;; printed once a program (vector-items), its lanes in a loop: `fn vec_i32x4_add(a: VecI32x4, b: VecI32x4) -> VecI32x4`
+
+(defn- vop!
+  "A vector helper's name (vec_STEM.._OP), its item made once by (mk NAME), keyed by k (strings)."
+  [k mk]
+  (or (get-in @(:vops *p*) [k :name])
+      (let [taken (set (concat (map str (vals (:rname *p*))) (map #(str (:name %)) (vals @(:vops *p*)))))
+            nm (symbol (loop [b (str "vec_" (str/join "_" k))] (if (contains? taken b) (recur (str b "_")) b)))]
+        (swap! (:vops *p*) assoc k {:name nm :form (mk nm)})
+        nm)))
+
+(defn- lane "Lane i of vector form x." [x i] (list :index (list '. x 'v) i))
+
+(defn- vec-fn
+  "A helper's item: params ps, result type R; r of type R from init, lane i of r set to (f i) for each lane, r returned."
+  [nm ps R init f]
+  (list 'rs/fn nm ps '-> (ty-form R)
+        (list 'let (list :has '(mut r) (ty-form R)) init)
+        (list 'let (list :has '(mut i) 'usize) 0)
+        (list 'while (list '< 'i (:lanes R)) (list '= (lane 'r 'i) (f 'i)) (list '= 'i (list '+ 'i 1)))
+        'r))
+
+(defn- vec-cmp-type
+  "A vector comparison's result type over vector type vt: the signed integer of the lane's size, as many lanes (ci's
+  cmp-lane-type)."
+  [vt]
+  (vec-type! {:k :vector :of (case (long (rsize (:vec vt))) 1 {:k :schar} 2 {:k :short} 4 {:k :int} 8 {:k :long}) :n (:size vt)}))
+
+(defn- lane-op
+  "C's operator h over lanes a and b (forms) of Rust type T as ci's builder computes it: + - * wrapping (in the promoted type
+  and truncated: the same bits), / and % c2r_rt's on the promoted lanes (SIGFPE on zero and MIN / -1 of int and wider), a
+  shift on the promoted lane (its count modulo the promoted width) truncated, & | ^ the operators; floats' + - * /."
+  [h T a b]
+  (let [P (if (and (int-t? T) (< (long (first (int-info T))) 32)) 'i32 T)
+        up (fn [x] (if (= P T) x (list 'as x P)))
+        down (fn [x] (if (= P T) x (list 'as x T)))]
+    (cond
+      (float-t? T) (if (#{'+ '- '* '/} h) (list h a b) (machine! :vector (str h " on float lanes")))
+      (#{'+ '- '*} h) (list (symbol (str ".wrapping_" ('{+ "add" - "sub" * "mul"} h))) a b)
+      (#{'/ '%} h) (down (list (rt! (str (if (signed? P) "s" "u") (if (= h '/) "div" "rem") "_" P)) (up a) (up b)))
+      (#{'<< '>>} h) (down (list (if (= h '<<) '.wrapping_shl '.wrapping_shr) (up a) (list 'as b 'u32)))
+      :else (list (rust-op h) a b))))
+
+(def ^:private vop-names '{+ "add" - "sub" * "mul" / "div" % "rem" << "shl" >> "shr" bit-and "and" bit-or "or" bit-xor "xor"
+                           < "lt" <= "le" > "gt" >= "ge" == "eq" != "ne"})
+
+(defn- vec-operand
+  "Value v as vector type vt: a vector of vt's Rust type itself, one of integer lanes of the same width and count its bits;
+  a scalar converted to the lane type and broadcast to every lane (`VecT { v: [x; L] }`, x evaluated once), as ci's builder."
+  [v vt]
+  (cond
+    (vec-t? (:t v)) (let [s (:t v)]
+                      (cond (= (:name s) (:name vt)) v
+                            (and (int-t? (:vec s)) (int-t? (:vec vt)) (= (:size s) (:size vt)) (= (:lanes s) (:lanes vt))) (conv-vec v s vt)
+                            :else (machine! :vector (str "an operand of type " (:name s) " for " (:name vt)))))
+    :else (let [x (conv (to-int v (:vec vt)) (:vec vt))]
+            {:e (list (:name vt) (list :braces :v (list :repeat (:e x) (:lanes vt)))) :t vt :fx (:fx x)})))
+
+(defn- vec-binary
+  "C's operator h over x and y, one of them a vector of type vt (the result's), lane by lane (lane-op) by a helper."
+  [h x y vt]
+  (let [a (vec-operand x vt) b (vec-operand y vt)
+        f (vop! [(:stem vt) (vop-names h)]
+                (fn [nm] (vec-fn nm ['a (:name vt) 'b (:name vt)] vt 'a (fn [i] (lane-op h (:vec vt) (lane 'a i) (lane 'b i))))))]
+    {:e (list f (:e a) (:e b)) :t vt :fx (fx a b)}))
+
+(defn- vec-compare
+  "A comparison of x and y, one a vector: each lane -1 where it holds, else 0, in the signed integer of the lane's size."
+  [h x y]
+  (let [vt (if (vec-t? (:t x)) (:t x) (:t y))
+        R (vec-cmp-type vt)
+        a (vec-operand x vt) b (vec-operand y vt)
+        f (vop! [(:stem vt) (vop-names h)]
+                (fn [nm] (vec-fn nm ['a (:name vt) 'b (:name vt)] R (zero-form R)
+                                 (fn [i] (list 'if (list h (lane 'a i) (lane 'b i)) -1 (list 'else 0))))))]
+    {:e (list f (:e a) (:e b)) :t R :fx (fx a b)}))
+
+(defn- vec-unary
+  "Unary - (wrapping; a float's sign) and ~ over vector x, lane by lane."
+  [h x]
+  (let [vt (:t x) T (:vec vt)
+        f (vop! [(:stem vt) (if (= h '-) "neg" "not")]
+                (fn [nm] (vec-fn nm ['a (:name vt)] vt 'a
+                                 (fn [i] (cond (= h 'bit-not) (if (int-t? T) (list '! (lane 'a i)) (machine! :vector "~ on float lanes"))
+                                               (float-t? T) (list '- (lane 'a i))
+                                               :else (list '.wrapping_neg (lane 'a i)))))))]
+    {:e (list f (:e x)) :t vt :fx (:fx x)}))
+
+(defn- vec-shuffle
+  "__builtin_shuffle (a, [b,] mask) as ci's builder (vec-shuffle): lane i the mask's lane i, as an index into a's lanes then
+  b's, masked to their number (a power of two, as gcc); __builtin_shufflevector (a, b, i...) its constant indices modulo
+  the lanes there."
+  [b args R]
+  (let [sv (= b "__builtin_shufflevector")
+        ins (if sv (take 2 args) (if (= 3 (count args)) (take 2 args) (take 1 args)))
+        vt (:t (first ins))
+        _ (when-not (and (vec-t? vt) (every? #(= (:name (:t %)) (:name vt)) ins) (vec-t? R) (= (:vec R) (:vec vt)))
+            (machine! :vector (str b " of other operands")))
+        L (long (:lanes vt)) total (* L (count ins))
+        pick (fn [j] (if (number? j)
+                       (if (< (long j) L) (lane 'a j) (lane 'b (- (long j) L)))
+                       (if (= 1 (count ins)) (lane 'a j) (list 'if (list '< j L) (lane 'a j) (list 'else (lane 'b (list '- j L)))))))]
+    (if sv
+      (let [idx (mapv #(mod (long (or (:c %) (machine! :vector (str b " of an index no constant")))) total) (drop 2 args))
+            f (vop! [(:stem vt) "shufflevector" (str/join "_" idx)]
+                    (fn [nm] (list 'rs/fn nm ['a (:name vt) 'b (:name vt)] '-> (:name R)
+                                   (list (:name R) (list :braces :v (mapv pick idx))))))]
+        {:e (list f (:e (first args)) (:e (second args))) :t R :fx (apply fx args)})
+      (let [m (last args) mt (:t m)
+            _ (when-not (and (vec-t? mt) (int-t? (:vec mt))) (machine! :vector (str b " of a mask of no integer vector")))
+            f (vop! [(:stem vt) "shuffle" (str (count ins)) (:stem mt)]
+                    (fn [nm] (vec-fn nm (vec (concat ['a (:name vt)] (when (= 2 (count ins)) ['b (:name vt)]) ['m (:name mt)])) R (zero-form R)
+                                     (fn [i] (list 'do (list 'let 'j (list '& (list 'as (lane 'm i) 'usize) (dec total))) (pick 'j))))))]
+        {:e (apply list f (map :e args)) :t R :fx (apply fx args)}))))
+
+(defn- vec-sse
+  "SSE2's __builtin_ia32_cmplepd, cmpltpd, cmpeqpd (each lane all ones where the comparison holds, else 0, in the operands'
+  double lanes: ci's builder) and movmskpd, movmskps (the lanes' sign bits, lane 0 the lowest)."
+  [b args R]
+  (if (str/includes? b "movmsk")
+    (let [[x] args vt (:t x)
+          _ (when-not (vec-t? vt) (machine! :vector (str b " of no vector")))
+          T (:vec vt) bits (* 8 (long (rsize T))) U (if (= 64 bits) 'u64 'u32)
+          _ (when-not (#{32 64} bits) (machine! :vector (str b " of " T " lanes")))
+          f (vop! [(:stem vt) "movmsk"]
+                  (fn [nm] (list 'rs/fn nm ['a (:name vt)] '-> 'i32
+                                 (reduce (fn [acc k]
+                                           (let [w (if (float-t? T) (list '.to_bits (lane 'a k)) (list 'as (lane 'a k) U))
+                                                 s (list 'as (list '>> w (dec bits)) 'i32)
+                                                 s (if (zero? (long k)) s (list '<< s k))]
+                                             (if acc (list (symbol "|") acc s) s)))
+                                         nil (range (:lanes vt))))))]
+      {:e (list f (:e x)) :t 'i32 :fx (:fx x)})
+    (let [[x y] args vt (:t x)
+          h ({"__builtin_ia32_cmplepd" '<= "__builtin_ia32_cmpltpd" '< "__builtin_ia32_cmpeqpd" '==} b)
+          _ (when-not (and (vec-t? vt) (= 'f64 (:vec vt)) (= (:name vt) (:name (:t y))) (= (:name vt) (:name R))) (machine! :vector (str b " of other operands")))
+          f (vop! [(:stem vt) (str "sse_" (vop-names h))]
+                  (fn [nm] (vec-fn nm ['a (:name vt) 'b (:name vt)] vt 'a
+                                   (fn [i] (list 'if (list h (lane 'a i) (lane 'b i))
+                                                 (list (symbol "f64" "from_bits") (list :lit 18446744073709551615N 'u64))
+                                                 (list 'else 0.0))))))]
+      {:e (list f (:e x) (:e y)) :t vt :fx (fx x y)})))
+
+(defn- vector-items
+  "The vector types' items (each `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` and its layout line,
+  the checker's size and alignment N) and the helpers', by name."
+  []
+  (vec (concat
+        (mapcat (fn [{:keys [vec lanes size name]}]
+                  [(list 'rs/attr 'repr 'C (list 'align size))
+                   (list 'rs/attr 'derive 'Clone 'Copy)
+                   (list 'rs/struct name (list :braces :v [vec lanes]))
+                   (list 'rs/const '_ '()
+                         (list 'assert! (list '&& (list '== (list (list :turbofish 'core.mem/size_of name)) size)
+                                              (list '== (list (list :turbofish 'core.mem/align_of name)) size)
+                                              (list '== (list 'core.mem/offset_of! name 'v) 0))))])
+                (sort-by #(str (:name %)) (vals @(:vtypes *p*))))
+        (map :form (sort-by #(str (:name %)) (vals @(:vops *p*)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; names
@@ -713,8 +917,19 @@
                             {:fnval true :caddr true :e (list 'Some (if own (get (:rname *p*) nm) (symbol nm))) :t {:fnp ft}})
                       (machine! :shape (str "a reference to " (:name e))))))
     "place.index" (let [;; a string literal indexed ("foobar"[i]: pr90025, L"ab"[1]): its static's pointer
-                        [arr i] (mapv #(if (:str %) (str-ptr % (str-type %)) %) args)]
+                        [arr i] (mapv #(if (:str %) (str-ptr % (str-type %)) %) args)
+                        vix (fn [] (if (some? (:c i))
+                                     (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
+                                     (list 'as (:e (to-int i 'i64)) 'usize)))]
                     (cond
+                      ;; a GNU vector's lane (§15.3): a place of the vector's place (its load's only use, flat.load's
+                      ;; :vplace), read and written as v[i] of its lanes' array; a vector value's lane read
+                      (:vplace arr) (let [vp (:vplace arr)]
+                                      {:p (list :index (list '. (:p vp) 'v) (vix)) :t (:c.type (attrs op))
+                                       :r (when-not (:c.type (attrs op)) (:vec (place-r vp))) :fx (fx vp i)
+                                       :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
+                      (vec-t? (:t arr)) {:p (list :index (list '. (:e arr) 'v) (vix)) :t (:c.type (attrs op))
+                                         :r (when-not (:c.type (attrs op)) (:vec (:t arr))) :fx (fx arr i) :rvalue true}
                       ;; an array of size 0 (a flexible member, gcc's zero-length array): indexed through its address, as C
                       ;; reaches the storage after it (a Rust index would be out of bounds)
                       (and (:arr arr) (zero? (long (nth (place-r (:arr arr)) 2))))
@@ -839,9 +1054,13 @@
         _ (when (and t (bool-c? t)) (machine! :bool-update "_Bool updated"))
         oh (if (= 'set! h) (get (:c.data a) 2) (case h (inc! pre-inc!) '+ (dec! pre-dec!) '-))
         cur (read-place p)
-        new (if (ptr-t? rt)
+        new (cond
+              (ptr-t? rt)
               (do (when-not (#{'+ '-} oh) (machine! :pointer (str "a pointer updated by " oh)))
                   {:e (offset-form cur (or v (lit 1 'i64)) oh) :t rt :fx true})
+              ;; a vector's compound assignment (v op= x): lane by lane, a scalar broadcast (vec-binary)
+              (vec-t? rt) (vec-binary oh cur (or v (lit 1 'i32)) rt)
+              :else
               (let [ot (if (:c.op-type a) (scalar-t (:c.op-type a)) (if (float-t? rt) rt (if (< (long (first (int-info rt))) 32) 'i32 rt)))
                     one (lit (if (float-t? ot) 1.0 1) ot)
                     v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
@@ -1218,6 +1437,10 @@
           (swap! *f* update :unsafe inc)
           {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b args)
+      ;; GNU vectors' builtins (§15.3; ci's builder's CS320 (a))
+      ("__builtin_shuffle" "__builtin_shufflevector") (vec-shuffle b args (rtype (:c.type (attrs op))))
+      ("__builtin_ia32_cmplepd" "__builtin_ia32_cmpltpd" "__builtin_ia32_cmpeqpd" "__builtin_ia32_movmskpd" "__builtin_ia32_movmskps")
+      (vec-sse b args (rtype (:c.type (attrs op))))
       ;; its arguments evaluated for their effects, nothing else (ci's builder: a nop)
       "__builtin_prefetch" {:stmts (vec (for [v args :when (:fx v)] (list :semi (:e v)))) :void true}
       ;; the classifications as ci's natives (go/arbace/ci/builtins.ae): the operand as a double, 1 or 0
@@ -1377,6 +1600,10 @@
       "flat.string" (string-value op)
       "flat.load" (let [p (first args)]
                     (cond (:fnval p) (dissoc p :fnval)
+                          ;; a vector loaded only to be indexed: its place, for its lane's (place.index)
+                          (and (:p p) (vec-t? (place-r p)) (not (:bit p))
+                               (let [cs (get *cons* (first (results op)))] (and (seq cs) (every? #(= ["place.index" 0] %) cs))))
+                          {:vplace p}
                           (:p p) (read-place p)
                           :else (machine! :pointer "a load of no place")))
       "num.conv" (let [v (first args)]
@@ -1386,12 +1613,18 @@
                      (if (seq (regions op)) {:stmts (vec (mapcat effect-region (regions op))) :void true} {:stmts [] :void true})
                      (and (:str v) (= :ptr (:k (ct (:c.type a))))) v
                      (:fnval v) (conv (dissoc v :fnval) (scalar-t (:c.type a)))
+                     ;; a scalar converted implicitly to a vector (an operator's operand, `2 << v`: no cast's head): broadcast
+                     ;; to every lane, as ci's builder takes the scalar operand (a cast's conversion is its bits, conv-vec)
+                     (and (nil? (un (:c.head a))) (not (vec-t? (:t v))) (vec-t? (scalar-t (:c.type a)))) (vec-operand v (scalar-t (:c.type a)))
                      :else (conv v (scalar-t (:c.type a)) (bool-c? (:c.type a)))))
       "num.arith" (let [[x y] args
-                        h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))]
-                    (binary h x y (scalar-t (:c.type a))))
+                        h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) (machine! :shape "a fold's step of no operator"))
+                        t (scalar-t (:c.type a))]
+                    (if (vec-t? t) (vec-binary h x y t) (binary h x y t)))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
-                    (case h
+                    (case (if (vec-t? t) [:vec h] h)
+                      ([:vec -] [:vec bit-not]) (vec-unary h (vec-operand x t))
+                      [:vec +] (vec-operand x t)
                       - (negate (to-int x t) t)
                       + x
                       bit-not (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)})
@@ -1403,6 +1636,7 @@
       "num.cmp" (let [[x y] args h (un (:c.head a))
                       _ (when-not (#{'< '> '<= '>= '== '!=} h) (machine! :operator (str h)))]
                   (cond
+                    (or (vec-t? (:t x)) (vec-t? (:t y))) (vec-compare h x y)
                     ;; function pointers: only against the null pointer
                     (or (fnp-t? (:t x)) (fnp-t? (:t y)) (:fnval x) (:fnval y))
                     (let [[f z] (if (or (fnp-t? (:t x)) (:fnval x)) [x y] [y x])]
@@ -1662,6 +1896,7 @@
   (cond (and (vector? r) (zero? (long (nth r 2)))) []
         (vector? r) (list :repeat (zero-form (second r)) (nth r 2))
         (or (ptr-t? r) (fnp-t? r)) (null-form r)
+        (vec-t? r) (list (:name r) (list :braces :v (list :repeat (zero-form (:vec r)) (:lanes r))))
         (:union r) (let [m (first (struct-members (:struct r)))] (list (:name r) (list :braces (keyword (str (:f m))) (zero-form (:r m)))))
         (struct-t? r) (list (:name r) (apply list :braces (mapcat (fn [{:keys [f r]}] [(keyword (str f)) (zero-form r)]) (struct-members (:struct r)))))
         (float-t? r) 0.0
@@ -1711,6 +1946,8 @@
 (defn- char-arr? "An array a string literal may initialize (ci's char-array?: of an integer type)." [u]
   (and (= :array (:k u)) (contains? #{:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :bool} (:k (ct (:of u))))))
 (defn- agg-c? [u] (contains? #{:array :struct :union} (:k u)))
+(defn- vec-arr "A vector type as the array of its lanes, as ci's builder fills it (vec-as-array, CS320 (a)); another as it is." [u]
+  (if (= :vector (:k u)) (let [r (rtype u)] {:k :array :of (:of u) :n (:lanes r) :vector true}) u))
 
 (defn- init-subs "A struct's or union's members an initializer fills: the named ones (an unnamed bit-field none)." [u]
   (let [[_ rec] (rec-of u)]
@@ -1727,7 +1964,7 @@
 (defn- fill-one
   "The initializer elements els' first, or for an aggregate elided as many as it takes, as type t's tree: [tree rest]."
   [t els]
-  (let [x (first els) u (ct t)]
+  (let [x (first els) u (vec-arr (ct t))]
     (cond
       (:desig x) (machine! :shape "a designator out of place")
       ;; { "abc" } for a character array is "abc"
@@ -1737,7 +1974,11 @@
                        ;; a scalar in braces: its first element ({} zero)
                        [(when (seq (:els x)) (first (fill-one u (:els x)))) (rest els)])
       (and (char-arr? u) (:str x)) [x (rest els)]
-      (agg-c? u) (if (and (#{:struct :union} (:k u)) (= (:t x) (rtype u))) [x (rest els)] (fill-list u els false))
+      (agg-c? u) (if (or (and (#{:struct :union} (:k u)) (= (:t x) (rtype u)))
+                         ;; a vector from a vector expression: its bits (ci's fill)
+                         (and (:vector u) (vec-t? (:t x))))
+                   [x (rest els)]
+                   (fill-list u els false))
       :else [x (rest els)])))
 
 (defn- sub-put
@@ -1755,7 +1996,7 @@
 (defn- designate
   "Tree cur of C type t with path's subobject given value v: the new tree."
   [t cur path v]
-  (let [u (ct t) d (first path)
+  (let [u (vec-arr (ct t)) d (first path)
         ps (cond (nil? cur) {} (:agg cur) (:agg cur) :else (machine! :aggregate "a designator into a value"))]
     (case (:k u)
       (:struct :union) (let [m (or (and (string? d) (first (filter #(= d (:name %)) (init-subs u)))) (machine! :shape (str "no member " d " to designate")))
@@ -1838,6 +2079,7 @@
   "An initializer tree's parts ps as C type t's Rust value, of Rust type r: by element or member in order, the rest zero."
   [t r ps]
   (cond
+    (vec-t? r) (list (:name r) (list :braces :v (tree-value (vec-arr (ct t)) [:array (:vec r) (:lanes r)] ps)))
     (vector? r) (let [elt (second r) n (nth r 2) et (:of (ct t))]
                   (when (some #(>= (long %) (long n)) (keys ps)) (machine! :shape "an initializer list too long"))
                   (let [es (mapv (fn [i] (if-let [x (get ps i)] (init-value et elt x) (zero-form elt))) (range n))]
@@ -2394,7 +2636,7 @@
         rt (atom #{})]
     (binding [*p* {:recs recs :uchar uchar :no-builtin no-builtin :defined defined :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :smembers (atom {}) :smut (static-muts unit) :taken (atom #{}) :bstatics (atom []) :strs (atom [])
-                   :sbits (atom {}) :saligns (atom {}) :spacked (atom {})}]
+                   :sbits (atom {}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})}]
       (let [results (vec (for [f fns]
                            (let [fc (crung (:name f))
                                  cr (when fc (census-rung fc))]
@@ -2485,6 +2727,7 @@
                           [(list 'rs/attr 'panic_handler)
                            (list 'rs/fn 'c2r_panic ['_ (list '& 'core.panic/PanicInfo)] '-> '! (list 'unsafe (list 'abort)))]
                           (rt-module @rt)
+                          (vector-items)
                           tforms
                           aforms
                           strforms
