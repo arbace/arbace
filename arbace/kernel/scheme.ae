@@ -1,0 +1,463 @@
+(ns arbace.kernel.scheme
+  "Scheme onto the core (CR7, doc/core/SPEC.md §19.6): si's core forms as si resolves them (the dumper's, go/arbace/scm/aot.ae
+  DumpProgram, the light driver's --aot-dump: arbace.scheme.aot's input) lowered into the managed and control dialects (§18,
+  §19; test/core/managed.edn, test/core/control.edn): call/cc on a multi-shot dc.capture, dynamic-wind on dc.wind, promises on
+  lazy.thunk and lazy.force; one unit a dumped program, a unit.scheme operation a dumped unit. The lifting reads a unit back
+  into the dump, every lexical address recomputed from the frames; the judge (lower, print, read back, print again, the
+  control checker, lift, the same forms, the dumper's bytes) makes si's verdict and the AOT's the core's, by construction.
+
+  -main sample ROOT            test/core/kernel/scheme-sample.dump lowered to scheme-sample.core byte for byte and judged,
+                               then the controls; exit 1 on a failure
+  -main judge ROOT OUT FILE... each dump (or @LIST of them, one a line, ID TAB FILE or FILE) judged: a row a program in OUT
+                               (ID RESULT REASON MS CENSUS), the totals on stdout; exit 1 on a failure
+  -main lower FILE             a dump's unit on stdout
+  -main lift FILE              a unit's dump on stdout"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/scheme true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the dump's text (aot.ae's unitText and DumpProgram, the driver's header)
+
+(defn read-dump [^String s] (first (k/read-forms s)))
+
+(defn q
+  "s as the dumper quotes a string (aot.ae's cljQuote): \\\\ \\\" \\n \\t \\r escaped, the other controls, DEL, C1, U+2028 and
+  U+2029 as \\uXXXX."
+  ^String [^String s]
+  (let [sb (StringBuilder. "\"")]
+    (loop [i 0]
+      (when (< i (.length s))
+        (let [c (.codePointAt s i)]
+          (cond
+            (= c 92) (.append sb "\\\\")
+            (= c 34) (.append sb "\\\"")
+            (= c 10) (.append sb "\\n")
+            (= c 9) (.append sb "\\t")
+            (= c 13) (.append sb "\\r")
+            (or (< c 32) (= c 127) (and (>= c 128) (< c 160)) (= c 0x2028) (= c 0x2029))
+            (let [h (Long/toString (long c) 16)] (.append sb "\\u") (.append sb (apply str (repeat (- 4 (count h)) "0"))) (.append sb h))
+            :else (.appendCodePoint sb (int c)))
+          (recur (+ i (Character/charCount (int c)))))))
+    (.append sb "\"")
+    (.toString sb)))
+
+(defn- pf [^StringBuilder sb x]
+  (cond
+    (string? x) (.append sb (q x))
+    (seq? x) (do (.append sb "(")
+                 (loop [xs (seq x) first? true]
+                   (when xs (when-not first? (.append sb " ")) (pf sb (first xs)) (recur (next xs) false)))
+                 (.append sb ")"))
+    (or (integer? x) (symbol? x) (boolean? x)) (.append sb (str x))
+    :else (refuse "dump: no text for " (k/pr-data x))))
+
+(defn dump-text
+  "A dump's text, as the light driver writes it: {:r7rs B :exp-sign B :units [ then each unit as aot.ae's unitText."
+  ^String [{:keys [r7rs exp-sign units]}]
+  (let [sb (StringBuilder.)
+        lines (fn [xs] (doseq [x xs] (pf sb x) (.append sb "\n")))]
+    (.append sb (str "{:r7rs " r7rs " :exp-sign " exp-sign " :units [\n"))
+    (doseq [u units]
+      (.append sb (str "{:kind " (:kind u) " :name " (q (:name u))))
+      (when (contains? u :refused) (.append sb (str " :refused " (q (:refused u)))))
+      (.append sb "\n :consts [") (doseq [c (:consts u)] (.append sb (q c)) (.append sb "\n")) (.append sb "]\n")
+      (when (contains? u :info)
+        (.append sb (str " :info " (:info u) "\n :visit [")) (lines (:visit u)) (.append sb "]\n"))
+      (when (contains? u :late) (.append sb (str " :late " (q (:late u)) "\n")))
+      (.append sb " :forms [") (lines (:forms u)) (.append sb "]}\n"))
+    (.append sb "]}\n")
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lowering (§19.6's table)
+
+(def ^:dynamic *n* nil)
+(def ^:dynamic *shots* :multi)
+
+(def ^:private any-t '(type-alias "any"))
+(def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
+
+(defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
+
+(defn- mk-op [results nm operands & {:keys [regions attrs]}]
+  (apply list (concat ['op (vec results) nm (vec operands)]
+                      (when (seq regions) [:regions (vec regions)])
+                      (when (seq attrs) [:attrs attrs]))))
+
+(defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
+
+(defn- yield-region [[ops v]] (mk-region [] (conj (vec ops) (mk-op [] 'scf.yield [v]))))
+
+(defn- assigned
+  "The indices of the frame D frames above x's that a setl within x assigns."
+  [x d]
+  (if-not (seq? x)
+    #{}
+    (case (first x)
+      setl (let [[_ dd i v] x] (into (if (= dd d) #{i} #{}) (assigned v d)))
+      lam (reduce into #{} (map (fn [[_ _ b]] (assigned b (inc d))) (rest x)))
+      letrec (let [[_ _ inits body] x] (reduce into (assigned body (inc d)) (map #(assigned % (inc d)) inits)))
+      (k l lc g gp pp pc pm pv pl u) #{}
+      (reduce into #{} (map #(assigned % d) (rest x))))))
+
+(defn- frame-var [env d i]
+  (let [f (nth env d nil)]
+    (when (or (nil? f) (not (< -1 i (count f)))) (refuse "lower: (l " d " " i ") names no variable of its frames"))
+    (nth f i)))
+
+(defn- glob-attrs [g]
+  (case (first g)
+    g {:name (second g)}
+    gp {:name (second g) :uid (nth g 2)}
+    (refuse "lower: a global is (g NAME) or (gp NAME UID): " (k/pr-data g))))
+
+(defn- prim? [f head nm] (and (seq? f) (= head (first f)) (= nm (second f))))
+
+(declare lower)
+
+(defn- lower-all [ctx env xs] (mapv #(lower ctx env % false) xs))
+
+(defn- call-region [v] (let [y (fresh)] (mk-region [] [(mk-op [y] 'core.call-indirect [v]) (mk-op [] 'scf.yield [y])])))
+
+(defn- lower-app [ctx env x tail?]
+  (let [[_ f & as] x
+        n (count as)]
+    (cond
+      ;; call/cc: a multi-shot capture to the program's prompt; the continuation's Scheme procedure an abort that resumes it
+      (and (or (prim? f 'pc "call/cc") (prim? f 'pc "call-with-current-continuation")) (= 1 n))
+      (let [[of vf] (lower ctx env (first as) false)
+            kk (fresh) vs (fresh) xx (fresh) c (fresh) y (fresh) r (fresh)
+            abort (mk-op [] 'dc.abort [] :regions [(mk-region [] [(mk-op [xx] 'dc.resume [kk vs]) (mk-op [] 'scf.yield [xx])])]
+                         :attrs {:tag "scheme"})
+            clo (mk-op [c] 'obj.closure [] :regions [(mk-region [vs] [abort])] :attrs {:clauses [[0 true]] :continuation true})]
+        [(conj of (mk-op [r] 'dc.capture []
+                         :regions [(mk-region [kk] [clo (mk-op [y] 'core.call-indirect [vf c]) (mk-op [] 'scf.yield [y])])]
+                         :attrs {:prim (second f) :shots *shots* :tag "scheme"}))
+         r])
+      ;; dynamic-wind: its three thunks the wind's three regions
+      (and (prim? f 'pc "dynamic-wind") (= 3 n))
+      (let [ls (lower-all ctx env as) r (fresh)]
+        [(conj (vec (mapcat first ls)) (mk-op [r] 'dc.wind [] :regions (mapv (comp call-region second) ls) :attrs {:prim "dynamic-wind"}))
+         r])
+      ;; make-promise (delay's procedure): a thunk; a literal thunk's body inlined into its region
+      (and (prim? f 'pp "make-promise") (= 1 n))
+      (let [a (first as) pa (vec (cons "pp" (rest f)))]
+        (if (and (seq? a) (= 'lam (first a)) (= 2 (count a)) (let [[req rest?] (second a)] (and (= 0 req) (false? rest?))))
+          (let [lb (lower ctx (cons [] env) (nth (second a) 2) true) r (fresh)]
+            [[(mk-op [r] 'lazy.thunk [] :regions [(yield-region lb)] :attrs {:inline true :prim pa})] r])
+          (let [[oa va] (lower ctx env a false) r (fresh)]
+            [(conj oa (mk-op [r] 'lazy.thunk [] :regions [(call-region va)] :attrs {:prim pa})) r])))
+      ;; force
+      (and (prim? f 'pc "force") (= 1 n))
+      (let [[oa va] (lower ctx env (first as) false) r (fresh)]
+        [(conj oa (mk-op [r] 'lazy.force [va] :attrs {:non-thunk :identity})) r])
+      :else
+      (let [ls (lower-all ctx env (cons f as)) r (fresh)]
+        [(conj (vec (mapcat first ls)) (mk-op [r] 'core.call-indirect (mapv second ls) :attrs (when tail? {:tail true}))) r]))))
+
+(defn- lower-clause [ctx env [req rest? body]]
+  (let [n (+ req (if rest? 1 0))
+        ps (vec (repeatedly n fresh))
+        asg (assigned body 0)
+        cells (into (sorted-map) (for [i (sort asg)] [i (fresh)]))
+        frame (vec (for [i (range n)] (if-let [c (cells i)] {:v c :cell true} {:v (ps i)})))
+        cops (vec (for [[i c] cells] (mk-op [c] 'place.cell [(ps i)] :attrs {:param i})))
+        [ob vb] (lower ctx (cons frame env) body true)]
+    (mk-region ps (concat cops ob [(mk-op [] 'core.return [vb])]))))
+
+(defn lower
+  "One of si's resolved forms lowered in ENV (the frames, innermost first: each a vector of {:v NAME :cell B}): [OPS VALUE],
+  the operations to append to the current block and the value that is the form's."
+  [ctx env x tail?]
+  (when-not (seq? x) (refuse "lower: not a form: " (k/pr-data x)))
+  (case (first x)
+    k (let [i (second x) r (fresh) cs (:consts ctx)]
+        (when-not (< -1 i (count cs)) (refuse "lower: (k " i ") is no constant of the unit"))
+        [[(mk-op [r] 'core.const [] :attrs {:datum (nth cs i) :k i})] r])
+    l (let [[_ d i] x e (frame-var env d i)]
+        (if (:cell e) (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:v e)])] r]) [[] (:v e)]))
+    lc (let [[_ d i kk] x e (frame-var env d i) r (fresh)]
+         (when-not (:cell e) (refuse "lower: (lc " d " " i " " kk ") names a variable that is no cell"))
+         [[(mk-op [r] 'place.cell-get [(:v e)] :attrs {:checked kk})] r])
+    (g gp) (let [r (fresh)] [[(mk-op [r] 'unit.global-get [] :attrs (glob-attrs x))] r])
+    (pp pc pm pv pl) (let [r (fresh)] [[(mk-op [r] 'core.fn-ref [] :attrs {:prim (vec (cons (str (first x)) (rest x)))})] r])
+    u (let [r (fresh)] [[(mk-op [r] 'core.undef [])] r])
+    if (let [[_ t c a] x [ot vt] (lower ctx env t false) rc (yield-region (lower ctx env c tail?)) ra (yield-region (lower ctx env a tail?)) r (fresh)]
+         [(conj ot (mk-op [r] 'scf.if [vt] :regions [rc ra] :attrs {:truth :scheme})) r])
+    seq (let [xs (vec (rest x)) n (count xs)
+              rs (vec (map-indexed (fn [i e] (yield-region (lower ctx env e (and tail? (= i (dec n)))))) xs)) r (fresh)]
+          [[(mk-op [r] 'scf.seq [] :regions rs)] r])
+    or (let [[_ a b] x [oa va] (lower ctx env a false) rb (yield-region (lower ctx env b tail?)) r (fresh)]
+         [(conj oa (mk-op [r] 'scf.elvis [va] :regions [rb] :attrs {:truth :scheme})) r])
+    setl (let [[_ d i v] x e (frame-var env d i) [ov vv] (lower ctx env v false) r (fresh)]
+           (when-not (:cell e) (refuse "lower: (setl " d " " i ") assigns a variable that is no cell"))
+           [(conj ov (mk-op [r] 'place.cell-set [(:v e) vv])) r])
+    setg (let [[_ g v] x [ov vv] (lower ctx env v false) r (fresh)]
+           [(conj ov (mk-op [r] 'unit.global-set [vv] :attrs (glob-attrs g))) r])
+    lam (let [rs (mapv #(lower-clause ctx env %) (rest x)) r (fresh)]
+          [[(mk-op [r] 'obj.closure [] :regions rs :attrs {:clauses (mapv (fn [[req rest? _]] [req rest?]) (rest x))})] r])
+    letrec (let [[_ n inits body] x
+                 _ (when-not (= n (count inits)) (refuse "lower: (letrec " n ") with " (count inits) " inits"))
+                 cs (vec (repeatedly n fresh))
+                 env2 (cons (mapv (fn [c] {:v c :cell true}) cs) env)
+                 cops (mapv (fn [c] (mk-op [c] 'place.cell [] :attrs {:unassigned true})) cs)
+                 iops (vec (mapcat (fn [i init] (let [[o v] (lower ctx env2 init false) s (fresh)]
+                                                  (conj o (mk-op [s] 'place.cell-set [(cs i) v] :attrs {:init i}))))
+                                   (range n) inits))
+                 [ob vb] (lower ctx env2 body tail?)
+                 r (fresh)]
+             [[(mk-op [r] 'scf.scope [] :regions [(mk-region [] (concat cops iops ob [(mk-op [] 'scf.yield [vb])]))] :attrs {:letrec n})] r])
+    app (lower-app ctx env x tail?)
+    (refuse "lower: no core form " (k/pr-data (first x)))))
+
+(defn- lower-unit [u]
+  (let [ctx {:consts (:consts u)}
+        rs (mapv #(yield-region (lower ctx () % false)) (concat (:forms u) (:visit u)))
+        at (cond-> {:kind (:kind u) :name (:name u) :consts (:consts u) :forms (count (:forms u))}
+             (contains? u :refused) (assoc :refused (:refused u))
+             (contains? u :info) (assoc :info (:info u) :visit (count (:visit u)))
+             (contains? u :late) (assoc :late (:late u)))]
+    (mk-op [] 'unit.scheme [] :regions rs :attrs at)))
+
+(defn lower-dump
+  "A dump lowered into one unit (CR7-S3): {:header H :forms [...]}, ids in creation order (k/assign-ids)."
+  ([dump id] (lower-dump dump id :multi))
+  ([dump id shots]
+   (binding [*n* (volatile! -1) *shots* shots]
+     (let [forms (vec (concat [any-alias (mk-op [] 'unit.scheme-dump [] :attrs {:r7rs (:r7rs dump) :exp-sign (:exp-sign dump)})]
+                              (mapv lower-unit (:units dump))))
+           [fs nid] (k/assign-ids forms 1)]
+       {:header {:next-id nid :source {:crop :scheme :dump id}} :forms (vec fs)}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lifting: a unit back into the dump
+
+(defn- attrs [o] (or (:attrs (k/op-opts o)) {}))
+(defn- regions [o] (or (:regions (k/op-opts o)) []))
+(defn- operands [o] (nth o 3))
+(defn- results [o] (nth o 1))
+(defn- r-block [r] (second r))
+(defn- defs-of [ops] (into {} (for [o ops r (results o)] [r o])))
+
+(defn- frame-index [env v]
+  (loop [d 0 fs (seq env)]
+    (when fs
+      (let [i (.indexOf ^java.util.List (vec (first fs)) v)]
+        (if (>= i 0) [d i] (recur (inc d) (next fs)))))))
+
+(declare lift-op)
+
+(defn- lift-val [env defs v]
+  (if-let [o (defs v)]
+    (lift-op env defs o)
+    (if-let [[d i] (frame-index env v)] (list 'l d i) (refuse "lift: " v " is defined nowhere"))))
+
+(defn- lift-block [env defs b]
+  (let [ops (k/block-ops b) defs2 (merge defs (defs-of ops)) t (last ops)]
+    (when-not (#{'scf.yield 'core.return} (k/op-name t)) (refuse "lift: a block ends with " (k/op-name t)))
+    (lift-val env defs2 (first (operands t)))))
+
+(defn- lift-clause [env defs [req rest?] r]
+  (let [b (r-block r) ops (k/block-ops b)
+        cellmap (into {} (for [o ops :when (= 'place.cell (k/op-name o)) :let [a (attrs o)] :when (contains? a :param)] [(:param a) (first (results o))]))
+        frame (vec (map-indexed (fn [i [p _]] (get cellmap i p)) (nth b 2)))]
+    (list req rest? (lift-block (cons frame env) defs b))))
+
+(defn- var-of [env v what]
+  (or (frame-index env v) (refuse "lift: " what "'s cell " v " is no variable of its frames")))
+
+(defn- region-call [defs r]
+  (let [o (first (k/block-ops (r-block r)))]
+    (when-not (= 'core.call-indirect (k/op-name o)) (refuse "lift: a region that is no call: " (k/op-name o)))
+    (first (operands o))))
+
+(defn- lift-op [env defs o]
+  (let [nm (k/op-name o) ins (operands o) at (attrs o) rs (regions o)
+        lv #(lift-val env defs %)]
+    (case nm
+      core.const (list 'k (:k at))
+      place.cell-get (let [[d i] (var-of env (first ins) nm)] (if (contains? at :checked) (list 'lc d i (:checked at)) (list 'l d i)))
+      unit.global-get (if (contains? at :uid) (list 'gp (:name at) (:uid at)) (list 'g (:name at)))
+      core.fn-ref (apply list (symbol (first (:prim at))) (rest (:prim at)))
+      core.undef '(u)
+      scf.if (list 'if (lv (first ins)) (lift-block env defs (r-block (rs 0))) (lift-block env defs (r-block (rs 1))))
+      scf.seq (apply list 'seq (map #(lift-block env defs (r-block %)) rs))
+      scf.elvis (list 'or (lv (first ins)) (lift-block env defs (r-block (rs 0))))
+      place.cell-set (let [[d i] (var-of env (first ins) nm)] (list 'setl d i (lv (second ins))))
+      unit.global-set (list 'setg (if (contains? at :uid) (list 'gp (:name at) (:uid at)) (list 'g (:name at))) (lv (first ins)))
+      obj.closure (apply list 'lam (map #(lift-clause env defs %1 %2) (:clauses at) rs))
+      scf.scope (let [b (r-block (rs 0)) ops (k/block-ops b) n (:letrec at)
+                      env2 (cons (mapv #(first (results %)) (take n ops)) env)
+                      defs2 (merge defs (defs-of ops))
+                      inits (sort-by #(:init (attrs %)) (filter #(and (= 'place.cell-set (k/op-name %)) (contains? (attrs %) :init)) ops))]
+                  (list 'letrec n (apply list (map #(lift-val env2 defs2 (second (operands %))) inits))
+                        (lift-val env2 defs2 (first (operands (last ops))))))
+      core.call-indirect (apply list 'app (map lv ins))
+      dc.capture (let [call (second (k/block-ops (r-block (rs 0))))]
+                   (list 'app (list 'pc (:prim at)) (lv (first (operands call)))))
+      dc.wind (apply list 'app '(pc "dynamic-wind") (map #(lv (region-call defs %)) rs))
+      lazy.thunk (let [p (apply list (symbol (first (:prim at))) (rest (:prim at)))]
+                   (if (:inline at)
+                     (list 'app p (list 'lam (list 0 false (lift-block (cons [] env) defs (r-block (rs 0))))))
+                     (list 'app p (lv (region-call defs (rs 0))))))
+      lazy.force (list 'app '(pc "force") (lv (first ins)))
+      (refuse "lift: no form for " nm))))
+
+(defn lift-unit
+  "A unit lowered by lower-dump read back into its dump."
+  [{:keys [forms]}]
+  (let [ops (filter k/op? forms)
+        hd (attrs (or (first (filter #(= 'unit.scheme-dump (k/op-name %)) ops)) (refuse "lift: no unit.scheme-dump")))]
+    {:r7rs (:r7rs hd) :exp-sign (:exp-sign hd)
+     :units (vec (for [o ops :when (= 'unit.scheme (k/op-name o))]
+                   (let [at (attrs o) nf (:forms at) vs (mapv #(lift-block () {} (r-block %)) (regions o))]
+                     (cond-> {:kind (:kind at) :name (:name at)}
+                       (contains? at :refused) (assoc :refused (:refused at))
+                       true (assoc :consts (:consts at))
+                       (contains? at :info) (assoc :info (:info at) :visit (subvec vs nf))
+                       (contains? at :late) (assoc :late (:late at))
+                       true (assoc :forms (subvec vs 0 nf))))))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge (§19.6)
+
+(defn- census [u]
+  (frequencies (for [[_ o] (k/all-ops (filter k/op? (:forms u)))] (str (k/op-name o)))))
+
+(defn- datum-problems [u]
+  (for [o (filter k/op? (:forms u)) :when (= 'unit.scheme (k/op-name o))
+        :let [cs (:consts (attrs o))]
+        [_ c] (k/all-ops [o]) :when (= 'core.const (k/op-name c))
+        :let [a (attrs c)] :when (not= (:datum a) (get cs (:k a)))]
+    (str "core.const :k " (:k a) "'s :datum is not the unit's constant")))
+
+(def ^:dynamic *defs* nil)
+
+(defn judge
+  "A dump's text judged through the core: [VERDICT REASON STATS], VERDICT :pass or :fail."
+  [root ^String text id]
+  (try
+    (let [d (read-dump text)
+          _ (when-not (and (map? d) (vector? (:units d))) (refuse "the dump is not {:units [...]}"))
+          u (lower-dump d id)
+          t1 (k/print-unit u)
+          ru (k/read-unit t1)
+          defs (or *defs* (ctl/defs root))]
+      (cond
+        (seq (:problems ru)) [:fail (str "unit: " (first (:problems ru))) nil]
+        (not= t1 (k/print-unit ru)) [:fail "unit: printed again, other bytes" nil]
+        (seq (datum-problems ru)) [:fail (first (datum-problems ru)) nil]
+        (seq (ctl/unit-problems defs ru)) [:fail (str "control: " (first (ctl/unit-problems defs ru))) nil]
+        :else (let [l (lift-unit ru)]
+                (cond
+                  (not= l d) [:fail "lift: other forms than the dump's" nil]
+                  (not= text (dump-text l)) [:fail "dump: other bytes" nil]
+                  :else (let [c (census ru)]
+                          [:pass "the dump's bytes" {:ops (reduce + (vals c)) :core (count t1)
+                                                     :capture (c "dc.capture" 0) :wind (c "dc.wind" 0)
+                                                     :thunk (c "lazy.thunk" 0) :force (c "lazy.force" 0)}])))))
+    (catch Exception e [:fail (or (.getMessage e) (str (class e))) nil])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample and its controls
+
+(defn- sample-files [root] [(str root "/test/core/kernel/scheme-sample.dump") (str root "/test/core/kernel/scheme-sample.core")])
+
+(defn- first-index [^String s ^String sub] (let [i (.indexOf s sub)] (when (neg? i) (refuse "control: no " sub)) i))
+
+(defn check-sample
+  "The sample's checks and the controls: [[KIND NAME OK DETAIL] ...]."
+  [root]
+  (let [[df cf] (sample-files root)
+        text (slurp df)
+        defs (ctl/defs root)
+        d (read-dump text)
+        u (lower-dump d "scheme-sample")
+        t1 (k/print-unit u)
+        want (slurp cf)
+        [v why st] (binding [*defs* defs] (judge root text "scheme-sample"))
+        ;; each control a dump's or a unit's text changed one way, which the judge must refuse with the message it names
+        judge-unit (fn [ut] (let [ru (k/read-unit ut)]
+                              (cond (seq (:problems ru)) (str "unit: " (first (:problems ru)))
+                                    (seq (datum-problems ru)) (first (datum-problems ru))
+                                    (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+                                    :else (let [l (lift-unit ru)] (cond (not= l d) "lift: other forms than the dump's"
+                                                                        (not= text (dump-text l)) "dump: other bytes"
+                                                                        :else nil)))))
+        swap1 (fn [^String s a b] (let [i (first-index s a)] (str (subs s 0 i) b (subs s (+ i (count a))))))
+        controls
+        [["one-shot" "call/cc lowered under :shots :one: its continuation escapes"
+          #(judge-unit (k/print-unit (lower-dump d "scheme-sample" :one))) "its continuation"]
+         ["shots-missing" "a capture without :shots"
+          #(judge-unit (swap1 t1 ":shots :multi " "")) ":shots"]
+         ["datum-changed" "a constant's :datum changed" #(judge-unit (str/replace-first t1 ":datum \"" ":datum \"x")) ":datum"]
+         ["k-changed" "a constant's :k and :datum another constant's" #(judge-unit (str/replace-first t1 #":datum \"0\" :k 0\}" ":datum \"1\" :k 5}")) "lift: other forms"]
+         ["wind-swapped" "dynamic-wind's before and body regions calling each other's thunk"
+          #(let [i (first-index t1 "dc.wind [] :regions")
+                 post (subs t1 i)
+                 [m1 m2] (re-seq #"core\.call-indirect \[(%\d+)\]" post)
+                 post2 (-> post (str/replace-first (first m1) "core.call-indirect [@1]") (str/replace-first (first m2) (str "core.call-indirect [" (second m1) "]"))
+                           (str/replace-first "core.call-indirect [@1]" (str "core.call-indirect [" (second m2) "]")))]
+             (judge-unit (str (subs t1 0 i) post2)))
+          "lift: other forms"]
+         ["spacing" "a space added" #(let [s (str/replace-first t1 "(op " "(op  ")] (let [ru (k/read-unit s)] (if (not= s (k/print-unit ru)) "unit: printed again, other bytes" nil))) "printed again"]
+         ["next-id" ":next-id lowered to 1" #(judge-unit (str/replace-first t1 #":next-id \d+" ":next-id 1")) "is not below :next-id 1"]
+         ["dump-bytes" "the dump's text with a space added: read the same, printed other bytes"
+          #(let [t2 (str/replace-first text ":units [" ":units  [")
+                 l (lift-unit (k/read-unit (k/print-unit (lower-dump (read-dump t2) "scheme-sample"))))]
+             (if (not= t2 (dump-text l)) "dump: other bytes" nil))
+          "dump: other bytes"]]]
+    (vec (concat
+           [[:sample "scheme-sample.core" (= t1 want) (if (= t1 want) "the lowering's text byte for byte" "the lowering gives other bytes than scheme-sample.core")]
+            [:sample "scheme-sample.dump" (= v :pass) (str why " " (k/pr-data st))]
+            [:sample "ids' order" (let [[fs nid] (k/assign-ids (k/strip-ids (:forms u)) 1)] (and (= (vec fs) (:forms u)) (= nid (:next-id (:header u)))))
+             "k/assign-ids over the forms stripped gives the same ids"]]
+           (for [[nm doc f want] controls]
+             (let [m (try (f) (catch Exception e (str "threw: " (.getMessage e))))]
+               [:control nm (boolean (and m (str/includes? m want))) (str doc ": " (or m "accepted"))]))))))
+
+(defn- arg-files [args]
+  (vec (mapcat (fn [^String a]
+                 (if (str/starts-with? a "@")
+                   (for [l (str/split-lines (slurp (subs a 1))) :when (not (str/blank? l))]
+                     (let [[x y] (str/split l #"\t")] (if y [x y] [x x])))
+                   [[a a]]))
+               args)))
+
+(defn -main [& args]
+  (case (first args)
+    "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+               (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+               (println (str "core.scheme sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "judge" (let [[_ root out & fs] args
+                  defs (ctl/defs root)
+                  ;; CORE_SCHEME_RECORD: si's record (test/scheme/check*.edn), its verdict per program carried by a pass
+                  rec (when-let [f (System/getenv "CORE_SCHEME_RECORD")]
+                        (into {} (for [e (first (k/read-forms (slurp f)))] [(:id e) e])))
+                  tot (atom {}) bad (atom 0) t00 (System/nanoTime)
+                  sb (StringBuilder.)]
+              (binding [*defs* defs]
+                (doseq [[id f] (arg-files fs)]
+                  (let [t0 (System/nanoTime)
+                        [v why st] (judge root (slurp f) id)
+                        ms (quot (- (System/nanoTime) t0) 1000000)]
+                    (when-not (= v :pass) (swap! bad inc))
+                    (let [e (get rec id)
+                          rv (when rec (if e (:verdict e) :none))]
+                      (swap! tot #(merge-with + % {:programs 1 (if (= v :pass) :pass :fail) 1} (or st {})
+                                              (when rv {(keyword (str "record-" (name rv))) 1})
+                                              (when (and e (= v :pass) (:tests e)) {:record-tests (:tests e)})))
+                      (.append sb (str id "\t" (name v) "\t" why "\t" ms "\t" (k/pr-data (or st {})) (when rv (str "\t" (name rv))) "\n")))
+                    (println (str "   " (if (= v :pass) "ok  " "FAIL") " " id ": " why " " (k/pr-data (or st {})) " " ms " ms")))))
+              (spit out (.toString sb))
+              (println (str "core.scheme: " (k/pr-data @tot) "; " @bad " failed; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+              (when (pos? (long @bad)) (System/exit 1)))
+    "lower" (do (print (k/print-unit (lower-dump (read-dump (slurp (second args))) (second args)))) (flush))
+    "lift" (do (print (dump-text (lift-unit (k/read-unit (slurp (second args)))))) (flush))
+    (do (println "arbace.kernel.scheme: sample ROOT | judge ROOT OUT FILE... | lower FILE | lift FILE") (System/exit 2))))
