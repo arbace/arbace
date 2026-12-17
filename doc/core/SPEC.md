@@ -1840,11 +1840,19 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   (`MirUsedCollector::visit_terminator`); rust-front's took only constant callees. mono.ae's walk over the local items and
   `ext-items` (the upstream instances) now take a local's callee too. Probe s09 calls through a local four ways and runs; perlin
   runs equal to ci.
-- **G10, open** (found by c2r's round 6, 2026-12-16, on pr97421-2): a static's initializer naming a value defined nowhere
-  (`static mut f: *mut *mut i32 = &raw mut missing;`) is accepted by rust-front's front and runs (its address 0), where rustc
-  refuses it (E0425). c2r had printed a static whose initializer named a static it did not print (its bug, fixed: the statics
-  named by printed statics' initializers to a fixpoint); the front's acceptance is the gap. Probe s10, a negative control
-  (`expect: refused missing`), fails until it closes.
+- **G10, closed** at b62752625 (found by c2r's round 6, 2026-12-16, on pr97421-2): a static's initializer naming a value
+  defined nowhere (`static mut f: *mut *mut i32 = &raw mut missing;`) was accepted by rust-front's front and ran (its address
+  0), where rustc refuses it (E0425). c2r had printed a static whose initializer named a static it did not print (its bug,
+  fixed: the statics named by printed statics' initializers to a fixpoint); the front's acceptance was the gap. The cause:
+  build's mirror-path refused the initializer's body (`unsupported a path`, res-def's `[:unresolved ..]`), build-program keeps
+  a failed body as its error, and the run's CTFE of a static without its built body left the static zero. The fix: in a run
+  with no record (build-run's native-run), build's `*refuse-unresolved*` refuses such a path with rustc's words (`E0425:
+  cannot find value `x` in this scope`) and build-run raises the first such body to the program's refusal, as rustc's
+  resolver refuses before any body is built; a record's run keeps its refused bodies' classes. Probe s10 is its negative
+  control, with s11 (a function body, a function pointer's value), s12 (a constant's initializer) and s13 (a static's
+  `Some(missing)`, which ran and faulted at address 0); s11 and s12 failed before without rustc's words. An array length
+  naming nothing (`[i32; missing]`) stays refused by codegen (an unevaluated constant), not with E0425: collect lowers it as
+  a constant expression, not a body.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
