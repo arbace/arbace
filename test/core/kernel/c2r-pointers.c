@@ -1,8 +1,10 @@
 /* K2's c2r, rungs V and U (arbace.kernel.c2r; SPEC §15.2, §15.3): raw pointers (*mut T, wrapping_add and wrapping_sub by
    the pointee, compared and subtracted as addresses), locals and arrays whose address escapes (&raw mut), #[repr(C)] structs
    copied, changed and reached through pointers, function pointers (Option<unsafe extern "C" fn>), a static mut counter and a
-   block-scope static, a struct whose initializer names its own address (20020529-1: declared zero, then assigned); each
-   effect printed, the run judged against ci's (rust-front's G1 and G2 until they land). */
+   block-scope static, a struct whose initializer names its own address (20020529-1: declared zero, then assigned); an update
+   of a place with effects used as a value, its place once (990222-1), a chain of arrows (pr41750), a string literal indexed,
+   a narrow one (pr90025) and a wide one (20010325-1), a function pointer cast to another prototype and compared with one
+   (930608-1); each effect printed, the run judged against ci's. */
 #include <stdio.h>
 
 struct point { int x; int y; };
@@ -19,6 +21,8 @@ static int neg(int x) { return -x; }
 static int apply(int (*f)(int), int x) { return f ? f(x) : -1; }
 static struct point mid(struct point a, struct point b) { struct point m = {(a.x + b.x) / 2, (a.y + b.y) / 2}; return m; }
 static void shift(struct point *p, int d) { p->x += d; (*p).y -= d; }
+static double halve(double d) { return d / 2; }
+struct link { struct link *up; int v; };
 
 int main(int argc, char **argv) {
   int a[6] = {1, 2, 3, 4, 5, 6}, x = 7, *p = a, *q = &a[5];
@@ -47,5 +51,18 @@ int main(int argc, char **argv) {
   for (i = 0; i < 3; i++) { counter += i; printf("id %d\n", next_id()); }
   table[0] = counter;
   printf("counter %d table0 %ld\n", counter, table[0]);
+
+  char line[4] = "199", *lq = line + 3;
+  while ((*--lq += 1) > '9') *lq = '0';
+  i = 0; a[1] = 40; p = a;
+  t = (p[++i] -= 3);
+  t += (*p++ *= 2);
+  printf("upd %s %d %d %d %d\n", line, t, i, a[0], a[1]);
+  struct link l0 = {0, 7}, l1 = {&l0, 8}, l2 = {&l1, 9}, *lp2 = &l2;
+  lp2->up->up->v += 30;
+  printf("chain %d %d\n", lp2->up->up->v, lp2->up->v);
+  for (i = 0; i < 3; i++) printf("str %c %d\n", "xyz"[i], (int) L"ab\u00e9"[i]);
+  double (*hp)() = (double (*)()) halve, (*hq)(double) = halve;
+  printf("fnp %d %d %d\n", (void *) hp == (void *) hq, hq != 0, (double (*)(double)) hp == hq);
   return argv[0] == 0;
 }

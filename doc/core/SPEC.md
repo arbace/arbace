@@ -1697,8 +1697,11 @@ no hoisting into statements as Go needs.
   below the rungs to come. `volatile` accesses are `read_volatile` and `write_volatile`.
 - **Unions** are `#[repr(C)] union`s with every member `Copy`; writing a member and reading another is Rust's defined
   reinterpretation of the bytes (probe q06: runs). Unlike CR4b, a union object is a Rust value, not crt memory.
-- **Structs and layout.** `#[repr(C)]` structs, `#[repr(C, packed(N))]` and `#[repr(align(N))]` from the checker's layout; each
-  type is followed by `const _: () = assert!(size_of::<S>() == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with
+- **Structs and layout.** `#[repr(C)]` structs, `#[repr(C, packed(N))]` and `#[repr(align(N))]` from the checker's layout (packed(N)
+  where the checker aligns the struct under its fields, gcc's packed and aligned members: each field aligned at most N; a
+  union so aligned is not yet); a trailing array of no size (C's flexible member) or of size 0 (gcc's) is a `[T; 0]` field,
+  its value `[]`, indexed and decayed through its address (`(&raw mut s.r as *mut T).wrapping_add(i)`: a Rust index would be
+  out of bounds); each type is followed by `const _: () = assert!(size_of::<S>() == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with
   the checker's numbers (KDS §4.1). At check time the judge compares rust-front's own layout of each type (mono's layouts are
   native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
@@ -1710,14 +1713,34 @@ no hoisting into statements as Go needs.
   static array's first element, and the statics so named are printed too); one whose value is an address
   as an integer (`(long)&x + 4`) is not const-evaluable: the static is set by an initializer function in `.init_array` (musl
   runs it before `main`), or classed (KDS's R7) until then. String literals are private statics `[u8; N]` with their NUL, a
-  pointer to one `&raw const STR_n as *const c_char`.
+  pointer to one `&raw const STR_n as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
+  `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
+  constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
+- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
+  list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
+  object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
+  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. A list with both a
+  designator and an effect is not yet (Rust evaluates a literal's fields in the members' order, C in the list's), as is an
+  overwritten initializer with effects (gcc drops its effects).
+- **Compound literals** (C23 6.5.2.5: an unnamed object, initialized each time it is evaluated, living to the end of the
+  enclosing block). Only read (each consumer a load: `return (struct A) {..}`, `a.c = (struct S) {..}`), it is its value, the
+  Rust literal. Otherwise (its address taken, an array decayed, a member written) it is a Rust local of the enclosing C
+  block, declared zero at the block's head, `let mut clN: T = ZERO;`, and the compound literal is the place
+  `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, in C's order, its lifetime the block's (a loop's body a block
+  each iteration). An expression's regions (a condition, `?:`'s arms, a comma's parts) are no block: their compound literals
+  belong to the C block around the expression; a statement expression's body is one. At file scope (a static's initializer)
+  not yet.
 - **Uninitialized locals**: Rust requires a value; c2r prints the type's zero (`0`, `[0; N]`, a struct of zeros, a union by its
   first member). A program reading an indeterminate value differs only in undefined behaviour, classed.
 - **Calls.** Direct calls by name; a function pointer is `Option<unsafe extern "C" fn(..) -> R>` (the null niche: C's size),
   called by `match f { Some(g) => g(..), None => c2r_rt::null_call() }` (no core method; probe q11 runs), `null_call` raising
-  SIGSEGV as ci's fault does. A call's arguments are bound to temporaries in ci's order (right to left, CS31 (a)) where two of
-  them have effects that could interfere, as CR4b-Q6 (a); Rust otherwise evaluates operands left to right, and an assignment's
-  right side before its place.
+  SIGSEGV as ci's fault does. A function pointer converted to another prototype, to a pointer or to an integer and back, and
+  two compared, go by its bits: `{ let x: Option<F> = e; unsafe { *(&raw const x as *const T) } }` (Rust has no `as` between
+  them; raw pointers only, no transmute), a function's address a constant a static may hold. A call's arguments are bound to
+  temporaries in ci's order (right to left, CS31 (a)) where two of them have effects that could interfere, as CR4b-Q6 (a);
+  Rust otherwise evaluates operands left to right, and an assignment's right side before its place. An update of a place with
+  effects (`*--p += 1`, `a[i++] *= 2`) binds the place's address once, `let q = &raw mut PLACE;`, and reads and writes `*q`,
+  as ci evaluates the place once.
 - **Varargs.** A call of a variadic function (printf) passes the unit's promoted arguments to musl's declaration
   `fn printf(fmt: *const c_char, ...) -> c_int` (probe q03: runs, printf's output ci's). A variadic definition is `unsafe extern
   "C" fn f(n: c_int, mut args: ...)` reading `args.next_arg::<T>()` (`c_variadic` is stable since 1.99.0, KDS §1.6); `va_list`
@@ -1833,7 +1856,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
     and LLVM's `+nan(0x..)` text is lowered;
   - probe s08 checks NaN, ±inf and the exact bounds at every width. The three sample programs that faulted there now run
     equal.
-- **Open:** G6 (no variadic definition in the sample yet) and G7 (taken as the std-linked mode).
+- **Open:** G6 (no variadic definition in the sample yet), G7 (taken as the std-linked mode), G10, G11 and G12 (below).
 - **G9, closed** at 29b2e6686 (found by the corpus driver's compcert shard, 2026-12-16): compcert's perlin was refused by
   rust-front's run-built, "a local instance not collected". c2r calls through a function pointer as `match Some(init) {
   Some(g1) => g1() .. }`, a local whose type is `init`'s function item. rustc's collector takes a callee by its type
@@ -1845,6 +1868,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   refuses it (E0425). c2r had printed a static whose initializer named a static it did not print (its bug, fixed: the statics
   named by printed statics' initializers to a fixpoint); the front's acceptance is the gap. Probe s10, a negative control
   (`expect: refused missing`), fails until it closes.
+- **G11, open** (found by c2r's round 7, 2026-12-17, on 20050613-1): a repeat expression of length 0 (`[0; 0]`, rustc's
+  empty array) is refused by rust-front's pipeline ("no body for main (a zero-length repeat)"). c2r prints a `[T; 0]` field's
+  value as `[]`, which runs, so no program of c2r's needs it. Probe s11 fails until it closes.
+- **G12, open** (found by c2r's round 7, 2026-12-17, on strct-pack-2): `#[repr(C, packed(N))]` with N over 1 is laid out with
+  alignment 1, as `packed` alone; rustc's is the least of N and the fields' greatest (2 for strct-pack-2's struct, size 18),
+  so the front refuses c2r's true layout line as E0080. c2r's raiser names G12 for a text holding `packed(N)`, N over 1
+  (`gaps`), and the judge classes the front's refusal c2r-judge-gap. Probe s12 fails until it closes; its fixture
+  test/core/kernel/c2r-packed.c.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

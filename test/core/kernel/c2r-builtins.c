@@ -1,7 +1,7 @@
 /* K2's c2r, builtins (arbace.kernel.c2r; doc/core/SPEC.md §15.3): __builtin_add_overflow, __builtin_sub_overflow and
    __builtin_mul_overflow with C's rule for mixed types (the infinitely precise result, its wrap stored, the flag when it does
-   not fit: gcc's "Integer Overflow Builtins", ci's builder's overflow-call), in i128 and, for two unsigned 64-bit factors, in
-   u128; __builtin_X that is the library's X (strncpy, memcpy, strlen: musl's, as ci's builder calls them); float constants at
+   not fit: gcc's "Integer Overflow Builtins", ci's builder's overflow-call), in i128 (a 64-bit unsigned times a signed factor
+   too) and, for two unsigned 64-bit factors, in u128; __builtin_X that is the library's X (strncpy, memcpy, strlen: musl's, as ci's builder calls them); float constants at
    FLT_MAX, rounded once to f32 with no range check (pr39228); the classifications and quiet comparisons as ci's natives (each
    operand as a double), __builtin_prefetch's arguments evaluated for their effects alone, NaN and infinity constants
    by their bits, __builtin_unreachable as abort. Arbace's own, EPL-1.0. */
@@ -25,6 +25,11 @@ int main(void) {
   int o10 = __builtin_mul_overflow(0x7fffffffffffffffLL, note(2), &ll);
   printf("ovf %d %d %d %u %d %ld\n", o1, i, o2, u, o3, l);
   printf("ovf %d %d %lu %d %u %d %u %d %d %d %d %d %lld\n", o4, o5, ul, o6, uc, o7, uc, o8, sc, o9, sc, o10, ll);
+  int o11 = __builtin_mul_overflow(0xffffffffffffffffUL, -1L, &ll);
+  int o12 = __builtin_mul_overflow(3UL, -2, &l);
+  int o13 = __builtin_mul_overflow(0x8000000000000000UL, -1LL, &ul);
+  int o14 = __builtin_mul_overflow(-3, 0x5555555555555556UL, &ul);
+  printf("ovf %d %lld %d %ld %d %lu %d %lu\n", o11, ll, o12, l, o13, ul, o14, ul);
 
   char dst[8], src[8] = "abcdef";
   __builtin_memcpy(dst, src, 8);
