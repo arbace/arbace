@@ -45,6 +45,12 @@
   "libc's functions that take a va_list, by name: the index of that argument (C11 7.21.6, 7.29.2, POSIX, BSD's err.h)."
   {"vprintf" 1 "vfprintf" 2 "vsprintf" 2 "vsnprintf" 3 "vasprintf" 2 "vdprintf" 2 "vscanf" 1 "vfscanf" 2 "vsscanf" 2
    "vwprintf" 1 "vfwprintf" 2 "vswprintf" 3 "vwscanf" 1 "vfwscanf" 2 "vswscanf" 2 "vsyslog" 2 "verr" 2 "verrx" 2 "vwarn" 1 "vwarnx" 1})
+;; K2 (doc/core/SPEC.md §15.5, G6): rustc's IR as rust-front's codegen writes it (arbace.rust.front.build-run binds it true):
+;; a VaList, `#[rustc_pass_indirectly_in_non_rustic_abis]`, is passed to every function as the address of its storage (a copy's,
+;; or a VaList parameter's, itself such an address), where clang's IR passes a va_list parameter on as the value it received. So
+;; for libc's v* functions (va-list-args), which ci builds with its own va_list (one pointer), the argument is the va_list the
+;; storage holds, as for the storage clang's IR decays (:va-lists)
+(def ^:dynamic *va-list-storage* false)
 (defn- va-overflow "The overflow_arg_area of the SysV va_list at p (its second pointer-sized field), an lvalue." [p]
   (list 'aget (list 'conv '(* (* void)) p) 1))
 
@@ -1103,6 +1109,12 @@
             call-sig [rt (vec (map first args)) (boolean variadic) (vec (map #(param-attr % :byval) args))]
             arg-exprs (if-let [i (and *ci* gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
                         (if (< i (count arg-exprs)) (update arg-exprs i va-overflow) arg-exprs)
+                        arg-exprs)
+            ;; K2 (G6): rustc's VaList storage passed to libc's v* functions (*va-list-storage*): the va_list it holds
+            arg-exprs (if-let [i (and *va-list-storage* (not *ci*) gname (= (quote llvm/declare) (first (:form info))) (va-list-args gname))]
+                        (if (and (< i (count arg-exprs)) (not (contains? (:va-lists @*fn*) (typed-value [(first (nth args i)) (peek (nth args i))]))))
+                          (update arg-exprs i #(list 'deref (list 'conv '(* __builtin_va_list) %)))
+                          arg-exprs)
                         arg-exprs)
             direct (and info (= (:kind info) :fn)
                         (let [[drt dps dvar dbv] (:sig info)]
