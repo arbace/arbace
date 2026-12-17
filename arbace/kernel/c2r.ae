@@ -1598,7 +1598,10 @@
                             t (scalar-t (:c.type a))
                             sz (long (rsize (:ptr (:t x))))
                             d (list '- (list 'as (addr-form x) 'i64) (list 'as (addr-form y) 'i64))]
-                        {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)})
+                        ;; two labels' addresses (GNU's `&&a - &&b`, pr70460): their states' difference, constant
+                        (if (and (:lstate x) (:lstate y))
+                          (lit (quot (- (long (:lstate x)) (long (:lstate y))) sz) t)
+                          {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)}))
       "core.call-indirect" (call-indirect op args)
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
@@ -1681,7 +1684,14 @@
       "scf.stmt-expr" (let [rs (regions op)
                             stmts (binding [*expr* false] (vec (mapcat #(block-stmts (region-ops %)) (butlast rs))))]
                         (if (seq (results op))
-                          (let [[s v] (value-of-region (last rs))] (block-expr (into stmts s) v))
+                          (let [[s v] (value-of-region (last rs))
+                                ;; its value a place (`({ int v = ..; v; })`) taken as a value (an operand of no place, `t +=
+                                ;; ({..})`: cstruct loads it nowhere): read
+                                pl #{["flat.load" 0] ["place.member" 0] ["place.index" 0] ["flat.addr" 0] ["flat.decay" 0]
+                                     ["flat.store" 0] ["flat.update" 0] ["place.arrow" 0] ["num.part" 0]}
+                                v (if (and (:p v) (not (contains? v :e)) (not (every? pl (get *cons* (first (results op))))))
+                                    (read-place v) v)]
+                            (block-expr (into stmts s) v))
                           {:stmts (into stmts (effect-region (last rs))) :void true}))
       "core.call" (call-value op args)
       "core.builtin" (builtin-value op args)
@@ -1691,7 +1701,7 @@
       "core.label-addr" (let [l (name (second (un (:c.form a))))
                               s (or (get (:dlabels @*f*) l) (machine! :goto (str "the address of the label " l " outside the dispatch tier")))
                               t (scalar-t (:c.type a))]
-                          {:e (list 'as (list :lit s 'usize) (ty-form t)) :t t :caddr true})
+                          {:e (list 'as (list :lit s 'usize) (ty-form t)) :t t :caddr true :lstate s})
       (machine! :operation n))))
 
 (defn- effect-region
@@ -1726,10 +1736,8 @@
     ;; a statement expression whose last statement stands in a declaration's scope: cstruct yields nothing, the value that
     ;; statement's unused result (GNU's rule: the last expression statement's value)
     (and y (seq (results y)) (not (used? y)))
-    (let [stmts (binding [*expr* true] (block-stmts (butlast ops)))
-          ;; a place there (`({ int v = ..; v; })`: cstruct loads it nowhere) read: the statement expression's value
-          v (binding [*cur* y] (op-value y))]
-      [stmts (if (and (:p v) (not (contains? v :e))) (read-place v) v)])
+    (let [stmts (binding [*expr* true] (block-stmts (butlast ops)))]
+      [stmts (binding [*cur* y] (op-value y))])
     :else (machine! :shape "a value region with no yield")))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -2390,7 +2398,8 @@
   label's address is never null) :dflat #{OP-ID} (the statements holding one, flattened)}. A label inside a statement
   expression stays its own (goto's tiers 1 and 2: no jump enters a statement expression)."
   [op]
-  (let [w (#'census/walk op)
+  (let [;; a nested function's operations its own (GNU's nested functions: pr71494's test)
+        w (remove (fn [[_ ps]] (some #(= "unit.defn" (oname %)) (rest ps))) (#'census/walk op))
         lname (fn [o] (name (second (un (:c.form (attrs o))))))
         id (fn [o] (:id (k/op-opts o)))
         targets (set (for [[o] w :when (#{"cf.br" "core.label-addr"} (oname o))] (lname o)))
