@@ -51,6 +51,10 @@ func main() {
 	if heap {
 		u.CoroTags = nil
 	}
+	// a negative control's switch (bin/core-kernel managed-sample): §19.5's rule broken
+	if os.Getenv("MANAGEDRUN_CONTROL") == "force-overwrite" {
+		coremanaged.ControlForceOverwrite = true
+	}
 	if r := coremanaged.Refused(u); r != "" {
 		fmt.Fprintf(os.Stderr, "managedrun: refused: the dumper refused a unit: %s\n", r)
 		os.Exit(3)

@@ -2,8 +2,8 @@
 ;; (managed-sample.core), its output si's (managed-sample.out). Escapes out of a dynamic-wind and re-entries into it, a
 ;; continuation re-entered into an argument (the frames copied), call/cc as a value (si's own continuations on the same
 ;; machine), several values through a continuation, a thunk forced re-entrantly (R7RS's rule: the first value written stays),
-;; delay-force's chain, make-promise of a value, raise-continuable under a handler, a generator on call/cc.
-(import (rnrs) (rnrs r5rs) (rnrs mutable-pairs))
+;; a chain of forces, force of a value, raise-continuable under a handler, a generator on call/cc.
+(import (rnrs) (rnrs r5rs))
 (define (show . xs) (for-each display xs) (newline))
 (define trail '())
 (define (note x) (set! trail (cons x trail)))
@@ -50,10 +50,13 @@
 (define p (delay (begin (set! count (+ count 1)) (if (> count x) count (force p)))))
 (define x 5)
 (show (force p) " " (begin (set! x 10) (force p)))
-;; delay-force's chain, iterative
-(define (stream-drop n) (delay-force (if (= n 0) (delay 'end) (stream-drop (- n 1)))))
-(show (force (stream-drop 10000)))
-(show (force (make-promise 7)) " " (promise? (make-promise 7)) " " (force 8))
+;; the inner force writes first; the outer's own value is dropped
+(define r 0)
+(define q (delay (begin (set! r (+ r 1)) (if (= r 1) (begin (force q) 'outer) 'inner))))
+(show (force q) " " (force q) " " r)
+;; a thunk forced from a thunk: delay and force are si's primitives under (rnrs r5rs), lowered to lazy.thunk and lazy.force
+(define (chain n) (delay (if (= n 0) 'end (force (chain (- n 1))))))
+(show (force (chain 1000)) " " (force 8))
 
 ;; raise-continuable: the handler's value the raise's
 (show (with-exception-handler (lambda (c) (* c 2)) (lambda () (+ 1 (raise-continuable 20)))))
@@ -62,15 +65,18 @@
 (show (guard (e [(eq? e 5) 'five]) (guard (e [(eq? e 6) 'six]) (dynamic-wind (lambda () (note 'in)) (lambda () (raise 5)) (lambda () (note 'out))))))
 (show (reverse trail))
 
-;; a generator on call/cc: each element handed out, the walk resumed
+;; a generator on call/cc: each element handed out, the walk resumed, the latest caller's continuation the one returned to
 (define (make-gen lst)
   (define return #f)
-  (define (gen)
+  (define resume #f)
+  (lambda ()
     (call/cc (lambda (r)
       (set! return r)
-      (for-each (lambda (x) (call/cc (lambda (next) (set! gen (lambda () (next #f))) (return x)))) lst)
-      (return 'done))))
-  (lambda () (gen)))
+      (if resume
+          (resume #f)
+          (begin
+            (for-each (lambda (x) (call/cc (lambda (next) (set! resume next) (return x)))) lst)
+            (return 'done)))))))
 (define g (make-gen '(a b c)))
 (show (g) (g) (g) (g) (g))
 ;; tail calls in a loop and a deep non-tail recursion
