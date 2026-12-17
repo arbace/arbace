@@ -4710,6 +4710,82 @@ namespace on the twin and corejrt.ae against c2j's, the controls on the twin); t
 on eval and AOT, `bin/diffcheck`, the java-check family, the fixpoint, programs, suite-aot-essential, oracle-go); `clojure-sample`
 and `managed-sample` on linux-amd64.
 
+### 21.12 Closures made in loops (queue 712, branch cr9-loopclo-712-1217 from 269ddabff, this host: arm64, light runs)
+
+- **The finding** (queue 709, §24.3): corejrt.ae's `obj.closure` kept the live frame as its clause's parent. A function's frame
+  holds every value of its body, one slot each, and a loop's block arguments are slots of that frame which each
+  `scf.continue` writes again; so a closure made in a loop read the loop's later values: `(loop [i 0 acc []] (if (< i 3)
+  (recur (inc i) (conj acc (fn [] i))) (mapv #(%) acc)))` gave [3 3 3], not [0 1 2]. doseq's and for's chunked loops, and a
+  fn's recur to its parameters (a loop around its body), the same. None of the twelve namespaces' probes met it: their
+  closures made in a loop (lazy-seq's thunks in `for`) leave the loop at once.
+- **The rule** (CR9-39 (b)): a closure's captures are the values at its making. Inside a loop of its function (an
+  `scf.loop`'s region, the regions inline in it included; known at load) the closure closes over a copy of the frame
+  (`aclone`; the twin a new frame of the same slots, `stClosure`'s `cp`); elsewhere over the live frame, whose slots are each
+  written once a call before the closure can read them, so the two are the same values there and nothing is copied. A
+  closure's own name is its `:self` argument, not a slot. The Java forms' lambdas keep CR9b-18's copy at every making.
+- **letfn** (CR9-40 (a)), refused until now: each local a cell (`place.cell :unassigned`, the managed dialect's, as Scheme's
+  letrec), its uses `place.cell-get`, each fn made in order and written into its cell (`place.cell-set`), then the body; the
+  fns reach each other through the cells, which every copy of the frame shares, as compiled code's fns have their fields set
+  after all are made (LetFnExpr). Both evaluators run the three operations (a one-element array; the twin's `cell`), never a
+  value the unit's code sees. No namespace of the twelve has a letfn: their units are as they were.
+- **The probes** (`arbace.kernel.clojure-check`'s `loop-forms`): seven forms, each a fn of g, lowered in the namespace checked
+  (one unit of seven forms, `loops.core`) and run on each side with g calling one of the namespace's targets on the loop's
+  variable (`loop-targets`: arbace.math/sqrt, arbace.string/join, arbace.set/union, arbace.walk/stringify-keys,
+  cr9.sample/count-down, arbace.core.protocols/seq-reduce, arbace.instant/leap-year?, arbace.uuid/default-uuid-reader,
+  arbace.java.io/as-relative-path, arbace.template/apply-template, arbace.stacktrace/root-cause, arbace.test/function?), the
+  side's own value: loop/recur over its variable; a fn's recur to its parameters; doseq building fns; for of two bindings
+  building fns; a letfn in a loop, its two fns mutually recursive and over the loop's variable; a closure over an outer let
+  the loop shadows; a fn made by a fn made in a loop. The reference: the forms evaluated by the closure compiler over c2j's
+  target (CR9-41 (a)). In every namespace of the twelve, 7 of 7 equal (`loops.txt`).
+- **The control live-frame**: load-unit's mode `:live-frame` (`:private`, the closure over the live frame, as before this
+  queue; both evaluators), or `ARBACE_CORE_CONTROL=live-frame` whatever the mode (java-check's controls' variable; it makes
+  the Java lambdas' captures the live frame too). In every namespace 7 of 7 loop probes differ (found); at java-check's core
+  level t03213 moves (its runnables made in a loop print `r3 r3 r3`, the golden file `r0 r1 r2`), the Java lambda in a loop
+  the jls 8 already carry (no other probe added for Java).
+- **CR7's evaluator** (coremanaged, si's route): not affected. A Scheme probe (named let and do capturing their variable, a
+  named let in a procedure returning its closures, letrec's mutual references in a loop, a set! after the capture) gives si's
+  output on managedrun: Scheme's loops are calls (si's expansion: a named let a letrec'd procedure, each turn a call and a
+  frame of its own), coremanaged has no `scf.loop`, and a frame taken over by its own tail call is never one a closure holds
+  (frameSafe). Nothing changed there.
+- **The cost** (corejrt.ae, `--bench --no-twin`, least of 3 interleaved rounds, before as the control live-frame): cr9.sample
+  127.3 ms before and after, arbace.string 2014 → 2041 ms, arbace.walk 680 → 685 ms, arbace.core.protocols 990 → 1002 ms
+  (within the rounds' noise: c2j's own time moved as much); a loop making one closure a turn, 200,000 turns: 1315 → 1291-1341
+  ms with a small frame, 4132 → 4238-4317 ms with 40 more values in it (2 to 4%).
+- **The proof** (2026-12-17, this host, stage 0, `taskset -c 0-3`, GOMAXPROCS 2): `bin/core-kernel clojure-sample --no-twin`,
+  the twelve namespaces 0 failed, each 7 of 7 loop probes equal and the control found (21:47:03-21:49:25Z); check, enc, units,
+  control, scheme-sample, managed-sample, bound, bound-sample, wasm-sample, ocaml-sample all 0 failed (21:46:35-21:49:28Z);
+  java-check's core level 8 of 8 (21:41:32Z), under the control 7 of 8 (t03213); the twin printed by repr/go and type-checked
+  against the seed's jrt and lang, 0 errors (21:50:15Z). The tables are unchanged (enc's SHA-256s as recorded): no dialect's version moves.
+- **The main host's runs** (x86_64): the twin's build (`bin/core-kernel corejrt-build`) and `bin/core-kernel clojure-sample`
+  with the twin (its loop probes and its control live-frame, `--bench`), and the gate's build as §21.11 names it.
+
+### 21.13 Decisions queue 712 adds (CR9-39 to CR9-41), not taken: what is built carries the recommended option
+
+**DECISION CR9-39: what a closure captures.**
+- (a) A copy of the frame at every closure's making (CR9b-18's rule for the Java lambdas): one rule for both crops; a copy
+  where none is needed (outside loops), its cost the frame's size each time.
+- (b) **A copy only inside a loop of the closure's function, the live frame elsewhere** (decided at load): the same values as
+  (a), since outside a loop each slot is written once a call before any closure reads it; nothing copied outside loops.
+- (c) Explicit captures: the closure's operands the values its regions use (CR7-M2's "what its regions use"), a frame of
+  their own: exact and the least memory held (compiled Clojure's closures hold only their free locals, not a whole frame), but
+  a change to `obj.closure`'s form and both crops' lowerings (CR9b-18 (c)).
+- (d) A frame of its own for each turn of a loop (the block arguments in a new frame): changes every loop's frame layout and
+  costs a frame a turn whether a closure is made or not.
+- *Recommended: (b) now*; (c) with CR9b-18 (c), when the frames' retention matters (CR9-20's `:last-use` the same concern).
+
+**DECISION CR9-40: letfn.**
+- (a) **Cells** (`place.cell :unassigned`, `place.cell-get`, `place.cell-set`, the managed dialect's operations Scheme's
+  letrec uses): the fns' mutual references shared whatever the capture rule; a read per use of a letfn local.
+- (b) One `obj.closure` of several fns (a group, each fn a clause set): no cell, but a new form of `obj.closure`.
+- (c) Refused, as before (none of the twelve namespaces has a letfn): leaves CR9-39 unexercised on mutual references.
+- *Recommended: (a).*
+
+**DECISION CR9-41: the loop probes' reference.**
+- (a) **The closure compiler's eval of the forms in the namespace, over c2j's target:** no build here (c2j's namespaces are
+  stage 0's); the forms' code is the closure compiler's, the namespace's code c2j's.
+- (b) The forms in the namespaces' sources, c2j-compiled: needs a stage 0 built from them (the main host's).
+- *Recommended: (a)*; (b) if the forms move into a namespace c2j compiles.
+
 ## 22. CR11: the crops onto the core; Wasm's round trip (slice 1, queue 701) and evaluator (slice 2, queue 702)
 
 CR11 (doc/core/PLAN.md §5; the brief reports/698-cr11-brief.md; CR11-1..16 ruled (a), the user 2026-12-17) moves the other
@@ -5400,7 +5476,8 @@ CR9b-21: the pilot reuses their operations as they are).
 - A finding in CR9's part (not changed here): CR9's `obj.closure` keeps the live frame as its parent, so closures made in a
   `loop` see the loop's later values: `(loop [i 0 acc []] (if (< i 3) (recur (inc i) (conj acc (fn [] i))) (mapv #(%) acc)))`
   gives [0 1 2] on c2j and [3 3 3] on corejrt.ae (.tmp/p709/loopclo.ae). The Java closures copy the frame (CR9b-18); CR9's fix
-  must keep letfn's mutual references (a copy at creation breaks them), queue 705's line.
+  must keep letfn's mutual references (a copy at creation breaks them), queue 705's line. Fixed by queue 712 (§21.12,
+  CR9-39 (b), letfn on cells CR9-40).
 
 ### 24.4 Decisions the pilot adds (CR9b-16 to CR9b-23), not taken: what is built carries the recommended option
 
