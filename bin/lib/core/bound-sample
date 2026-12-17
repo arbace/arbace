@@ -1,0 +1,58 @@
+#!/bin/bash
+# CR8's light proof (doc/core/SPEC.md §20.8): the boundary programs of test/core/bound run by tools/boundrun.
+#   bzip2   bzip2 1.0.8's make-test cases (its tarball fetched by its pin, bin/pyi-clib fetch bzip2) and clib's test case
+#           through today's bridge (clib) and through the boundary unit bzip2 over the library's node program raised to a
+#           flat unit (bin/core-kernel bound-raise, kept by the node program's SHA-256) on CR3's evaluator, byte for byte
+#           against each other and against the tarball's files; the table's controls; BOUND_VIA adds nodes (the boundary
+#           over the node program on ci)
+#   mixed   test/core/bound/mixed.core, C + Scheme as one core program: its flat unit on CR3's evaluator and its node program
+#           on ci, each output test/core/bound/mixed.out byte for byte; the runtime's controls
+# Usage: bin/core-kernel bound-sample [bzip2|mixed]...   (default both)
+# Exit status: 0 when every case holds and every control is refused with its message.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+out=$root/.tmp/core-bound
+mkdir -p "$out"
+"$root/bin/lib/core/bound-build" --ensure || exit 1
+run=$out/boundrun
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(bzip2 mixed)
+rc=0
+for p in "${parts[@]}"; do
+  case $p in
+    bzip2)
+      "$root/bin/pyi-clib" fetch bzip2 || exit 1
+      . "$root/tools/pyi/clib/bzip2/lib.conf"
+      cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+      tb=${PYI_CLIB_CACHE:-$cmain/.tmp/cache/clib}/$(basename "$url")
+      s=$out/bzip2-samples
+      if [ ! -f "$s/.sha256" ] || [ "$(cat "$s/.sha256")" != "$sha256" ]; then
+        rm -rf "$s"; mkdir -p "$s"
+        tar -xzf "$tb" -C "$s" --strip-components=1 \
+          "$top/sample1.ref" "$top/sample2.ref" "$top/sample3.ref" "$top/sample1.bz2" "$top/sample2.bz2" "$top/sample3.bz2" || exit 1
+        printf '%s\n' "$sha256" > "$s/.sha256"
+      fi
+      k=$(sha256sum "$root/go/arbace/clib/bzip2/nodes.ae" "$root/arbace/kernel/c.ae" | sha256sum | cut -c1-64)
+      if [ ! -f "$out/bzip2.core" ] || [ "$(cat "$out/bzip2.core.key" 2>"$TMPDIR/bound-sample.err")" != "$k" ]; then
+        "$root/bin/core-kernel" bound-raise bzip2 "$out/bzip2.core" 2>&1 | grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true
+        [ -s "$out/bzip2.core" ] || { echo "bound-sample: raising bzip2 failed" >&2; exit 1; }
+        printf '%s\n' "$k" > "$out/bzip2.core.key"
+      fi
+      echo "bound-sample bzip2: $(date -u +%FT%TZ)"
+      "$run" bzip2 "$out/bzip2.core" "$s" "${BOUND_VIA:-clib,unit}" || rc=1 ;;
+    mixed)
+      echo "bound-sample mixed: $(date -u +%FT%TZ)"
+      for v in unit nodes; do
+        if "$run" mixed "$root/test/core/bound/mixed.core" $v > "$out/mixed-$v.out" 2> "$out/mixed-$v.err" \
+           && cmp -s "$out/mixed-$v.out" "$root/test/core/bound/mixed.out"; then
+          echo "   ok   mixed via $v: $(wc -l < "$out/mixed-$v.out") lines, test/core/bound/mixed.out byte for byte"
+        else
+          echo "   FAIL mixed via $v: not test/core/bound/mixed.out ($out/mixed-$v.out, $out/mixed-$v.err)"; rc=1
+        fi
+      done
+      "$run" mixed "$root/test/core/bound/mixed.core" unit --controls | grep '^   ' || rc=1 ;;
+    *) echo "bound-sample: no part $p (bzip2, mixed)" >&2; exit 2 ;;
+  esac
+done
+[ $rc = 0 ] && echo "core.bound sample: every case held, every control refused" || echo "core.bound sample: FAILED"
+exit $rc
