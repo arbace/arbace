@@ -20,6 +20,8 @@
   - The file's header (the block before in-ns) that the re-read rewrote from go/file's doc: kept, its lines on consecutive
     lines from the in-ns line on, each a blank line's comment or appended to a code line's end (HEADER-KEPT, WF-1-D2 (b): a
     later review drops it or not, case by case).
+  - A hand-written file header (a block before the file's first form, not go/file's doc) that has no room above the first
+    form in the re-read goes to the nearest blank lines, below the imports (HEADER-MOVED, WF-6-E2 (b): for the review).
   - A trailing comment: its anchor is the last list starting on its line, else the nearest one before (when it does not
     align, the nearest aligned list of the same top-level form); it goes at the end of
     the anchor's new line when that line is code with no comment of its own, or onto it when it is blank (its code moved
@@ -227,7 +229,10 @@
                 run
                 (let [lns (range (- run (dec k)) (inc run))]
                   (doseq [[ln txt] (map vector lns x)] (put-line! ln txt))
-                  (note! {:kind :placed :line line :n k :to (first lns) :how (str "moved: its form at " t)}))
+                  ;; a hand-written header (a block before the file's first form) moved below the imports: HEADER-MOVED
+                  ;; (WF-6-E2 (b)), for the header review as HEADER-KEPT
+                  (note! {:kind (if (and old-ns (< line old-ns)) :header-moved :placed) :line line :n k :to (first lns)
+                          :how (str "moved: its form at " t)}))
                 :else
                 (doseq [[i txt] (map-indexed vector x)]
                   (note! {:kind :unplaced :line (+ line i) :text txt
@@ -291,11 +296,12 @@
     :placed (str "PLACED " name " " line (when (> n 1) (str "+" n)) " -> " to " (" how ")")
     :present (str "PRESENT " name " " line "+" n)
     :header-kept (str "HEADER-KEPT " name " " line "+" n " -> " to)
+    :header-moved (str "HEADER-MOVED " name " " line "+" n " -> " to)
     :unplaced (str "UNPLACED " name " " line " (" how ") " (.trim ^String text))))
 
 (defn carry-files
   "Carries OLD's comments into NEW in place (files, or directories: NEW's .ae files that OLD has). Prints a line a comment
-  block (PLACED, PRESENT, HEADER-KEPT, UNPLACED); returns the number of UNPLACED lines."
+  block (PLACED, PRESENT, HEADER-KEPT, HEADER-MOVED, UNPLACED); returns the number of UNPLACED lines."
   [old new dry-run?]
   (reduce + 0
     (for [[name o n] (pairs old new nil)]
@@ -319,7 +325,8 @@
 ;; ---- the self-test (test/repr/go/carry/)
 
 (defn selftest
-  "test/repr/go/carry/CASE/{old,new,want}.ae under root: each case carried gives want.ae byte for byte with no UNPLACED and
+  "test/repr/go/carry/CASE/{old,new,want}.ae under root: each case carried gives want.ae byte for byte with no UNPLACED (and the
+  report's kinds counted as CASE/kinds.edn says, when it has one) and
   passes the check; and the negative controls: a comment whose form was deleted is UNPLACED, the check finds a comment
   dropped from NEW and NEW's data changed. Prints a line a test; returns the failures."
   [root]
@@ -332,8 +339,12 @@
             old (rd "old.ae") new (rd "new.ae") want (rd "want.ae")
             {:keys [text report]} (carry-text old new)
             unplaced (filter #(= :unplaced (:kind %)) report)
-            kinds (frequencies (map :kind report))]
-        (ok! (and (= text want) (empty? unplaced)) (str c ": carried as want.ae " (into (sorted-map) kinds)))
+            kinds (into (sorted-map) (frequencies (map :kind report)))
+            ;; kinds.edn, when the case has one: the report's kinds, counted
+            kf (File. (str dir "/" c "/kinds.edn"))
+            want-kinds (when (.isFile kf) (into (sorted-map) (read-string (slurp kf))))]
+        (ok! (and (= text want) (empty? unplaced) (or (nil? want-kinds) (= kinds want-kinds)))
+             (str c ": carried as want.ae " kinds (when want-kinds " as kinds.edn")))
         (ok! (nil? (check-text old text new)) (str c ": the check holds"))))
     ;; the controls, on wai-compile (a block before a form whose top-level form can be deleted)
     (let [c "wai-compile" rd (fn [f] (slurp (str dir "/" c "/" f)))
