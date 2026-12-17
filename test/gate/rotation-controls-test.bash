@@ -64,6 +64,12 @@ arbace_tool -e "
                                             :let [m (re-find #\"^\\s*\\[\\\"([^\\\"]+)\\\" \\\"(?:pass|fail)\\\"\" l)] :when m] (second m)))]
                       (for [x (fields \"test/ocaml/controls.txt\") :when (and (= \"judge\" (first x)) (= (nth x 1) (base (:universe r))))
                             :let [y (nth x 3)] :when (judged y)] y))
+                    ;; python-native: test/python/controls-read.edn's crossed pairs of the rotated parts' corpora (the lex and parse checks'
+                    ;; --controls: subject and reference both in the run); the rotated parts are the corpora with a :subset-native (stdlib,
+                    ;; lib-test, site-packages): samples' corpus is no part, lex-errors' and syntax-errors' parts run whole
+                    \"python-native\" (let [ps (set (for [c (:corpora (edn \"test/python/corpora.edn\")) :when (:subset-native c)] (name (:id c))))]
+                                        (for [c (edn \"test/python/controls-read.edn\") :when (ps (:corpus c)) y [(:subject c) (:reference c)]]
+                                          (str (:corpus c) \"/\" y)))
                     \"asm-amd64-encode\" (for [f [\"test/asm/controls-encode.txt\" \"test/asm/controls-print.txt\" \"test/asm/controls-cross.txt\"]
                                               x (fields f) y [(nth x 1) (nth x 2)]] (arbace.string/replace y #\"^mc-x86/\" \"\"))
                     nil))
