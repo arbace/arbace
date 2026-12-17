@@ -1,0 +1,509 @@
+(ns arbace.kernel.units
+  "CR6's units and keys on the flat path (doc/core/SPEC.md §16.8; the rulings CR6-D7 (a), D8 (a), D9 (a), D10 (a), D11 (a),
+  the user 2026-12-17): a node program's flat unit (CR2, SPEC.md §10, arbace.kernel.c's raising) as units, one a top-level
+  operation (a command: a function's declaration, its code, a static, its data, an initializer, the entry), each with its own
+  ids from 1 (D8 (a)), its location relative to itself, and every function and static it names named by name (D7 (a)); the
+  program's link, a unit of its own (unit.link), gives the indices back: the functions' and the statics' names in index
+  order. Linked, the units are the raised unit byte for byte, so the node program stays byte for byte, and CR3's loader
+  (go/arbace/coreflat) and compiler (arbace.kernel.flatc) take the linked unit, the names resolved to indices at the link.
+
+  A stage keyed per unit (SPEC.md §16.8): its store maps (STAGE, the stage's code key, the unit's by-name key) to its output
+  for the unit, and the link runs over the outputs afterwards; nothing of it is the gate planner's (D11 (a)). The stage here is
+  the lowering to node commands (arbace.kernel.c/lower-command over one unit, its references still names), the link the
+  numbering of names and arbace.c.build/program-text.
+
+  -main sample ROOT         test/core/kernel/c-sample.core split into units, the units' text test/core/kernel/c-sample-units.core
+                            byte for byte, linked back to the raised unit byte for byte, lowered per unit through the store
+                            and linked to c-sample.nodes byte for byte, the controls; exit 1 on a failure
+  -main programs DIR...     every CORE (a raised flat unit) of the directories with its NODES beside it: split, linked back
+                            byte for byte, encoded to an .aeb and back byte for byte, lowered per unit and linked to the
+                            node text byte for byte; one line a program, the totals
+  -main rebuild CORE NODES STORE
+                            the per-unit rebuild measured: a cold build into STORE, a warm one, then one unit changed
+                            (a constant of the first code unit holding one) and rebuilt: the units rebuilt, the times, the
+                            node text against the changed unit's lowered whole; the units whose content key moved"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as kc]
+            [arbace.kernel.enc :as enc]
+            [arbace.string :as str])
+  (:import (java.util ArrayList HashMap)))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [& msg] (throw (ex-info (apply str msg) {:core/units true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the references a flat operation's attributes hold: :f a function's index, :s a static's
+
+(def ref-attrs
+  '{core.func {:fn :f} core.code {:fn :f} mach.fetch {:fn :f} flat.static {:static :s} flat.static-at {:static :s}
+    flat.static-alias {:static :s :of :s} flat.data {:static :s} unit.fn-alias {:fn :f :to :f} unit.entry {:fn :f :start :f}
+    core.call {:fn :f} core.fn-ref {:fn :f} flat.global {:static :s}})
+
+(defn- attrs-of [op] (:attrs (k/op-opts op)))
+
+(defn- rebuild-op
+  "op with f applied to its attributes and g to every operation of its regions, its ids through idf."
+  [op f idf]
+  (let [walk (fn walk [o]
+               (let [ps (k/op-pairs o)]
+                 (apply list (concat (take 4 o)
+                                     (mapcat (fn [[kk v]]
+                                               [kk (case kk
+                                                     :attrs (f (k/op-name o) v)
+                                                     :id (idf v)
+                                                     :from (mapv idf v)
+                                                     :regions (mapv (fn [r]
+                                                                      (apply list 'region
+                                                                             (for [b (rest r)]
+                                                                               (apply list (concat (take 3 b)
+                                                                                                   (mapcat (fn [[bk bv]] [bk (case bk :id (idf bv) :from (mapv idf bv) bv)]) (k/block-pairs b))
+                                                                                                   (map walk (k/block-ops b)))))))
+                                                                    v)
+                                                     v)])
+                                             ps)))))]
+    (walk op)))
+
+(defn- map-refs
+  "An operation's attributes with each reference given by (rf KIND VALUE)."
+  [rf nm attrs]
+  (if-let [rs (get ref-attrs nm)]
+    (reduce (fn [a [kk kind]] (if (contains? a kk) (assoc a kk (rf kind (get a kk) nm)) a)) attrs rs)
+    attrs))
+
+(defn- with-loc [op loc]
+  (apply list (concat (take 4 op) (mapcat (fn [[kk v]] [kk (if (= kk :loc) loc v)]) (k/op-pairs op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the names (SPEC.md §16.8): a function by its symbol, a static by its name (an internal one's is [TU-INDEX NAME] as the node
+;; program writes it), an anonymous static by its data, an undefined object (at) by its order; a name met again taken with its
+;; occurrence, [NAME K]
+
+(defn- uniq-names [names]
+  (let [seen (HashMap.)]
+    (mapv (fn [nm] (let [c (long (or (.get seen nm) 0))] (.put seen nm (inc c)) (if (zero? c) nm [nm (inc c)]))) names)))
+
+(defn- parts "A name's parts: a string's itself, a vector's members (flattened one level)." [nm] (if (vector? nm) (vec (mapcat #(if (vector? %) % [%]) nm)) [nm]))
+
+(defn names
+  "The program's functions' and statics' names: {:fns {INDEX NAME} :statics {INDEX NAME}}."
+  [forms]
+  (let [decl (fn [nm] (filter #(= nm (k/op-name %)) forms))
+        fdecl (remove #(contains? (attrs-of %) :native) (decl 'core.func))
+        fidx (mapv #(:fn (attrs-of %)) fdecl)
+        fnm (uniq-names (mapv #(:sym_name (attrs-of %)) fdecl))
+        data (reduce (fn [m o] (let [a (attrs-of o)] (update m (:static a) (fnil conj []) [(:offset a) (:bytes a)]))) {} (decl 'flat.data))
+        sdecl (filter #(#{'flat.static 'flat.static-at} (k/op-name %)) forms)
+        ats (volatile! 0)
+        sbase (mapv (fn [o] (let [a (attrs-of o)]
+                              (if (= 'flat.static-at (k/op-name o))
+                                ["at" (str (vswap! ats inc))]
+                                (or (:name a)
+                                    ["anon" (subs (enc/hex (enc/sha256 (k/pr-data [(:size a) (:align a) (:ro a) (vec (sort (get data (:static a))))]))) 0 16)]))))
+                    sdecl)]
+    (when-not (= (count fidx) (count (set fidx))) (refuse "split: a function declared twice"))
+    {:fns (zipmap fidx fnm)
+     :statics (zipmap (map #(:static (attrs-of %)) sdecl) (uniq-names sbase))}))
+
+(defn- unit-base
+  "A command's unit's name before it is made unique: [KIND & the parts of the name it is of]."
+  [op {:keys [fns statics]}]
+  (let [a (attrs-of op) f #(parts (get fns %)) s #(parts (get statics %))]
+    (case (k/op-name op)
+      core.func (into [(if (contains? a :native) :native :fn)] (f (:fn a)))
+      core.code (into [:code] (f (:fn a)))
+      mach.fetch (into [:mcode] (f (:fn a)))
+      (flat.static flat.static-at) (into [:static] (s (:static a)))
+      flat.static-alias (into [:alias] (s (:static a)))
+      flat.data (conj (into [:data] (s (:static a))) (:offset a))
+      unit.fn-alias (into [:fnalias] (f (:fn a)))
+      unit.entry [:entry]
+      unit.init [:init]
+      [:op (str (k/op-name op))])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; split and link
+
+(def unit-loc "A unit's location of its command: line 1 of the unit's own text." '(file-loc "" 1 1))
+
+(defn split
+  "A raised flat unit (one a program, arbace.kernel.c/raise's) as units: {:units [UNIT ...] :link LINK-UNIT}, each unit
+  {:header {:next-id N :source {:crop :c :unit NAME}} :forms [OP]} with OP's references named and its ids from 1."
+  [{:keys [header forms]}]
+  (let [prog (:nodes (:source header))
+        nms (names forms)
+        rf (fn [kind v nm]
+             (or (get (if (= kind :f) (:fns nms) (:statics nms)) v)
+                 (refuse "split: " nm "'s " (if (= kind :f) "function " "static ") v " is declared by no command")))
+        ;; an initializer is named by its text with names: its contents, so that another's insertion leaves its name
+        named (vec (map-indexed
+                     (fn [i op]
+                       (let [loc (:loc (k/op-opts op))]
+                         (when-not (and (seq? loc) (= 'file-loc (first loc)) (= (inc (long i)) (nth loc 2 nil)))
+                           (refuse "split: " (k/op-name op) "'s location is not its command's line " (inc (long i)) ": " (k/pr-data loc))))
+                       (let [ids (HashMap.)
+                             idf (fn [v] (or (.get ids v) (let [n (inc (.size ids))] (.put ids v n) n)))
+                             ;; creation order: give every id its number first (k/id-items' order), then rebuild
+                             _ (doseq [[_ x] (k/id-items [op])] (idf (:id (k/node-opts x))))
+                             op2 (with-loc (rebuild-op op #(map-refs rf %1 %2) idf) unit-loc)]
+                         [op2 (inc (.size ids))]))
+                     forms))
+        bases (mapv (fn [op [op2 _]]
+                      (if (= 'unit.init (k/op-name op))
+                        [:init (subs (enc/hex (enc/sha256 (k/pr-data op2))) 0 16)]
+                        (unit-base op nms)))
+                    forms named)
+        unames (mapv (fn [nm] (if (vector? (first nm)) (conj (first nm) (second nm)) nm)) (uniq-names bases))
+        units (mapv (fn [nm [op2 nid]] {:header {:next-id nid :source {:crop :c :unit nm}} :forms [op2]}) unames named)
+        fvec (mapv #(get (:fns nms) %) (range (count (:fns nms))))
+        svec (mapv #(get (:statics nms) %) (range 1 (inc (count (:statics nms)))))]
+    (when (some nil? fvec) (refuse "split: the functions' indices are not 0 to " (dec (count fvec))))
+    (when (some nil? svec) (refuse "split: the statics' indices are not 1 to " (count svec)))
+    {:units units
+     :link {:header {:next-id 2 :source {:crop :c :link prog}}
+            :forms [(kc/mk-op [] 'unit.link [] :attrs {:fns fvec :statics svec} :id 1)]}}))
+
+(defn link-tables
+  "A link unit's tables: {:fns {NAME INDEX} :statics {NAME INDEX} :program P}."
+  [link]
+  (let [op (first (:forms link)) a (attrs-of op)]
+    (when-not (and (k/op? op) (= 'unit.link (k/op-name op))) (refuse "link: the link unit holds no unit.link"))
+    {:fns (zipmap (:fns a) (range)) :statics (zipmap (:statics a) (range 1 Long/MAX_VALUE))
+     :program (:link (:source (:header link)))}))
+
+(defn link
+  "Units and their link unit as the program's one flat unit: every name its index, every unit's ids after the ones before it,
+  each command's location its line. split's inverse: linked, a raised unit's units are that unit."
+  [units link-unit]
+  (let [{:keys [fns statics program]} (link-tables link-unit)
+        rf (fn [kind v nm] (let [i (get (if (= kind :f) fns statics) v)]
+                             (when (nil? i) (refuse "link: " nm " names " (k/pr-data v) ", which the link does not number"))
+                             i))
+        file (str program ".nodes")
+        [forms next] (reduce (fn [[acc ^long base] [i u]]
+                               (let [op (first (:forms u))
+                                     op2 (with-loc (rebuild-op op #(map-refs rf %1 %2) #(+ base (long %) -1)) (list 'file-loc file (inc (long i)) 1))]
+                                 [(conj acc op2) (+ base (long (:next-id (:header u))) -1)]))
+                             [[] 1] (map-indexed vector units))]
+    {:header {:next-id next :source {:crop :c :nodes program}} :forms forms}))
+
+(defn units-text "Units' text: each unit's canonical text, one after the other." ^String [units] (apply str (map k/print-unit units)))
+
+(defn read-units "A text of units one after the other (arbace.kernel/read-units)." [^String s] (k/read-units s))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; CR4a (arbace.kernel.cstruct, SPEC.md §11): a unit per top-level operation, a translation unit (unit.tu, the main file's or a
+;; header unit's) or a record's layout (type.layout); nothing between them by id, the records by their program-wide numbers
+;; (d/rec N, d/obj N) as the raising gives them; the link, the units' names in order and the program's :source
+
+(defn- top-name [op]
+  (let [a (attrs-of op)]
+    (case (k/op-name op)
+      unit.tu [:tu (:c.tu a) (:c.kind a) (or (:c.unit a) (:c.ns a))]
+      type.layout [:layout (:c.key a)]
+      [:op (str (k/op-name op))])))
+
+(defn- renumber
+  "op with its ids from 1 in creation order (idf v -> its number): [op next-id]."
+  [op]
+  (let [ids (HashMap.)
+        idf (fn [v] (or (.get ids v) (let [n (inc (.size ids))] (.put ids v n) n)))]
+    (doseq [[_ x] (k/id-items [op])] (idf (:id (k/node-opts x))))
+    [(rebuild-op op (fn [_ a] a) idf) (inc (.size ids))]))
+
+(defn split-top
+  "A unit (CR4a's raised program) as units, one a top-level operation, each with its ids from 1: {:units [...] :link LINK}."
+  [{:keys [header forms]}]
+  (let [nms (uniq-names (mapv top-name forms))
+        nms (mapv (fn [nm] (if (vector? (first nm)) (conj (first nm) (second nm)) nm)) nms)
+        units (mapv (fn [nm op] (let [[op2 nid] (renumber op)] {:header {:next-id nid :source {:crop :c :unit nm}} :forms [op2]})) nms forms)]
+    {:units units
+     :link {:header {:next-id 2 :source {:crop :c :link (or (:program (:source header)) (refuse "split: the unit's :source names no :program"))}}
+            :forms [(kc/mk-op [] 'unit.link [] :attrs {:units nms} :id 1)]}}))
+
+(defn link-top
+  "split-top's inverse: the units in the link's order, each one's ids after the ones before it, the program's :source."
+  [units link-unit]
+  (let [op (first (:forms link-unit))
+        _ (when-not (and (k/op? op) (= 'unit.link (k/op-name op))) (refuse "link: the link unit holds no unit.link"))
+        by (into {} (map (fn [u] [(:unit (:source (:header u))) u]) units))
+        order (:units (attrs-of op))
+        _ (when-let [m (first (remove #(contains? by %) order))] (refuse "link: the link names " (k/pr-data m) ", which no unit is"))
+        _ (when-let [m (first (remove (set order) (keys by)))] (refuse "link: unit " (k/pr-data m) " is not in the link"))
+        [forms next] (reduce (fn [[acc ^long base] nm]
+                               (let [u (get by nm)]
+                                 [(conj acc (rebuild-op (first (:forms u)) (fn [_ a] a) #(+ base (long %) -1)))
+                                  (+ base (long (:next-id (:header u))) -1)]))
+                             [[] 1] order)]
+    {:header {:next-id next :source {:crop :c :program (:link (:source (:header link-unit)))}} :forms forms}))
+
+(defn judge-top
+  "A CR4a unit split per top-level operation and linked back, its units' text read back, an .aeb of them decoded the same:
+  byte for byte. [:pass DETAIL STATS] or [:fail WHY]."
+  [reg u]
+  (try
+    (let [{:keys [units] lu :link} (split-top u)
+          all (conj units lu)
+          ps (first (keep-indexed (fn [i x] (when-let [p (seq (k/unit-problems x))] [i (first p)])) all))
+          back (link-top units lu)
+          txt (units-text all)
+          again (read-units txt)
+          aeb (enc/encode-file (mapv (fn [x] {:name (or (:unit (:source (:header x))) [:link]) :header (:header x) :forms (:forms x)
+                                              :dialects (enc/unit-dialects reg (:header x) (:forms x) nil)}) all))
+          dcd (enc/decode-file (:bytes aeb) reg)
+          d (some (fn [[a b]] (or (enc/difference (:header a) (:header b)) (enc/difference (:forms a) (:forms b)))) (map vector all (:units dcd)))]
+      (cond
+        ps [:fail (str "units: unit " (first ps) ": " (second ps))]
+        (not= (k/print-unit back) (k/print-unit u)) [:fail "link: printed, other bytes"]
+        (not= (mapv #(select-keys % [:header :forms]) again) all) [:fail "units: read back, other units"]
+        d [:fail (str "aeb: decoded, other forms at " (pr-str d))]
+        :else [:pass "split per top-level operation, linked, read back, encoded and decoded: byte for byte"
+               {:units (count units) :aeb (alength ^bytes (:bytes aeb)) :text (count txt)}]))
+    (catch arbace.lang.ExceptionInfo e [:fail (.getMessage e)])))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the references between units (the content keys' graph)
+
+(defn- entity
+  "The function or static a unit's command declares or defines: [:f NAME] or [:s NAME], or nil."
+  [u]
+  (let [op (first (:forms u)) a (attrs-of op)]
+    (case (k/op-name op)
+      (core.func core.code mach.fetch unit.fn-alias) [:f (:fn a)]
+      (flat.static flat.static-at flat.static-alias flat.data) [:s (:static a)]
+      nil)))
+
+(defn unit-refs
+  "The names of the units a unit names: for each function and static its operations name (but its own), the units of that
+  function (its declaration, its native, its code, its alias) or static (its declaration, alias, data)."
+  [units]
+  (let [by (reduce (fn [m u] (if-let [e (entity u)] (update m e (fnil conj []) (:unit (:source (:header u)))) m)) {} units)]
+    (mapv (fn [u]
+            (let [self (:unit (:source (:header u)))
+                  rs (java.util.LinkedHashSet.)]
+              (doseq [[_ o] (k/all-ops (:forms u))
+                      [kk kind] (get ref-attrs (k/op-name o))
+                      :let [v (get (attrs-of o) kk)] :when (some? v)]
+                (doseq [n (get by [kind v])] (when-not (= n self) (.add rs n))))
+              (vec rs)))
+          units)))
+
+(defn program-aeb
+  "A program's units and link as an .aeb: {:bytes :entries}; each unit's content key over the units it names."
+  [reg units link-unit]
+  (let [all (conj (vec units) link-unit)
+        refs (conj (unit-refs units) (mapv #(:unit (:source (:header %))) units))
+        us (mapv (fn [u r] {:name (or (:unit (:source (:header u))) [:link])
+                            :header (:header u) :forms (:forms u)
+                            :dialects (enc/unit-dialects reg (:header u) (:forms u) nil)
+                            :refs r})
+                 all refs)]
+    (enc/encode-file us)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the stage per unit: the lowering to node commands, stored by (stage, code key, by-name key), then the link
+
+(def stage "flat-lower")
+
+(defn code-key
+  "The lowering's code key: the SHA-256 of the sources it runs (the kernel, its flat raising and lowering, this namespace)."
+  ^String [root]
+  (enc/hex (apply enc/sha256 (map #(.getBytes ^String (slurp (str root "/" %)) "UTF-8")
+                                   ["arbace/kernel.ae" "arbace/kernel/c.ae" "arbace/kernel/units.ae" "arbace/kernel/enc.ae"]))))
+
+(defn unit-key "A unit's by-name key (hex): its section's." ^String [reg u]
+  (enc/hex (enc/by-name-key (:bytes (enc/encode-unit {:header (:header u) :forms (:forms u)
+                                                         :dialects (enc/unit-dialects reg (:header u) (:forms u) nil)})))))
+
+(defn lower-unit
+  "One unit lowered to its command, its references still names."
+  [u]
+  (binding [kc/*opts* (java.util.IdentityHashMap.)] (kc/lower-command (first (:forms u)))))
+
+(def ^:private node-refs '{g :s fa :f fnref :f})
+
+(defn link-commands
+  "Commands with names as the node program: each name its index (the link's), the program's text."
+  ^String [cmds link-unit]
+  (let [{:keys [fns statics]} (link-tables link-unit)
+        ix (fn [kind v] (if (integer? v) v (or (get (if (= kind :f) fns statics) v) (refuse "link: " (k/pr-data v) " is numbered by no link"))))
+        walk (fn walk [x] (cond (and (seq? x) (= 2 (count x)) (contains? node-refs (first x)))
+                                (list (first x) (ix (node-refs (first x)) (second x)))
+                                (seq? x) (apply list (map walk x))
+                                (vector? x) (mapv walk x)
+                                :else x))
+        top '{fn [:f] native [:f] mcode [:f] code [:f] static [:s] at [:s] alias [:s :s] data [:s] fnalias [:f :f] entry [:f] start [:f :f]}
+        cmd (fn [c] (let [ks (get top (first c))]
+                      (apply list (first c) (map-indexed (fn [i x] (if (< i (count ks)) (ix (nth ks i) x) (walk x))) (rest c)))))]
+    (kc/program-text (mapv cmd cmds))))
+
+(defn build
+  "The node program of units through the store: each unit's command from STORE/STAGE/CODE-KEY/UNIT-KEY when there, else
+  lowered and kept; then the link. {:text :rebuilt N :units N :ms-keys :ms-lower :ms-link}."
+  [reg ^String store ^String ckey units link-unit & [given-keys]]
+  (let [dir (java.io.File. (str store "/" stage "/" ckey))
+        _ (.mkdirs dir)
+        t0 (System/nanoTime)
+        keys (or given-keys (mapv #(unit-key reg %) units))
+        t1 (System/nanoTime)
+        rebuilt (volatile! 0)
+        cmds (mapv (fn [u kk]
+                     (let [f (java.io.File. dir (str kk ".edn"))]
+                       (if (.exists f)
+                         (first (k/read-forms (slurp f)))
+                         (let [c (lower-unit u)] (vswap! rebuilt inc) (spit f (str (binding [*print-length* nil *print-level* nil] (pr-str c)) "\n")) c))))
+                   units keys)
+        t2 (System/nanoTime)
+        text (link-commands cmds link-unit)
+        t3 (System/nanoTime)]
+    {:text text :rebuilt @rebuilt :units (count units)
+     :ms-keys (quot (- t1 t0) 1000000) :ms-lower (quot (- t2 t1) 1000000) :ms-link (quot (- t3 t2) 1000000)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judges
+
+(defn judge-program
+  "A raised flat unit and its node text: split, every unit holding as a kernel unit, linked back the same unit, its units'
+  text read back the same units, an .aeb of them decoded the same and encoded again the same bytes, lowered per unit and
+  linked the node text byte for byte. [:pass DETAIL STATS] or [:fail WHY]."
+  [reg u ^String nodes]
+  (try
+    (let [{:keys [units] lu :link} (split u)
+          ps (first (keep-indexed (fn [i x] (when-let [p (seq (k/unit-problems x))] [i (first p)])) (conj units lu)))
+          back (link units lu)
+          txt (units-text (conj units lu))
+          again (read-units txt)
+          {:keys [^bytes bytes]} (program-aeb reg units lu)
+          dec (enc/decode-file bytes reg)
+          d (some (fn [[a b]] (or (enc/difference (:header a) (:header b)) (enc/difference (:forms a) (:forms b)))) (map vector (conj units lu) (:units dec)))
+          bytes2 (:bytes (program-aeb reg (pop (vec (:units dec))) (peek (vec (:units dec)))))
+          cmds (mapv lower-unit units)
+          t2 (link-commands cmds lu)]
+      (cond
+        ps [:fail (str "units: unit " (first ps) ": " (second ps))]
+        (not= (:header back) (:header u)) [:fail "link: another header"]
+        (not= (:forms back) (:forms u)) [:fail (str "link: other forms, from form " (first (keep-indexed (fn [i [a b]] (when (not= a b) i)) (map vector (:forms back) (:forms u)))))]
+        (not= (k/print-unit back) (k/print-unit u)) [:fail "link: printed, other bytes"]
+        (not= (mapv #(select-keys % [:header :forms]) again) (mapv #(select-keys % [:header :forms]) (conj units lu))) [:fail "units: read back, other units"]
+        (not= txt (units-text (mapv #(select-keys % [:header :forms]) again))) [:fail "units: printed again, other bytes"]
+        d [:fail (str "aeb: decoded, other forms at " (pr-str d))]
+        (not (java.util.Arrays/equals bytes ^bytes bytes2)) [:fail "aeb: encoded again, other bytes"]
+        (not= t2 nodes) [:fail "lower per unit: other node text"]
+        :else [:pass "split, linked, read back, encoded and decoded, lowered per unit: byte for byte"
+               {:units (count units) :aeb (alength bytes) :text (count txt) :distinct (count (set (map #(unit-key reg %) units)))}]))
+    (catch arbace.lang.ExceptionInfo e [:fail (.getMessage e)])))
+
+(defn- ok-row [kind nm ok d] [kind nm (boolean ok) d])
+
+(defn check-sample
+  "c-sample.core split, its units' text the committed c-sample-units.core byte for byte, judged, and the controls."
+  [root]
+  (let [reg (enc/registry root)
+        dir (str root "/test/core/kernel/")
+        u (k/read-unit (slurp (str dir "c-sample.core")))
+        nodes (slurp (str dir "c-sample.nodes"))
+        {:keys [units] lu :link} (split u)
+        txt (units-text (conj units lu))
+        want (slurp (str dir "c-sample-units.core"))
+        [v why st] (judge-program reg u nodes)
+        ;; one edit, the sample's twice's constant 2 made 3 in its code: the units that move by name and by content
+        u2 (k/read-unit (str/replace-first (slurp (str dir "c-sample.core")) "core.const [] :attrs {:value 2}" "core.const [] :attrs {:value 3}"))
+        {units2 :units} (split u2)
+        moved (count (remove (set (map #(unit-key reg %) units)) (map #(unit-key reg %) units2)))
+        ck (fn [us] (let [e (:entries (enc/decode-file (:bytes (program-aeb reg us lu)) reg))] (mapv #(some-> (:content %) enc/hex) e)))
+        cmoved (count (filter true? (map not= (ck units) (ck units2))))
+        ctl (fn [nm f expect]
+              (let [r (try (f) nil (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
+                (ok-row :control nm (and r (str/includes? r expect)) (if r (str "refused: " r) "not refused"))))
+        code-unit (first (filter #(= :code (first (:unit (:source (:header %))))) units))
+        ;; CR4a: the sample's C raised (arbace.kernel.cstruct), a unit per top-level operation
+        cs ((requiring-resolve 'arbace.kernel.cstruct/raise-file) root "test/core/kernel/c-sample.c")
+        [tv twhy tst] (judge-top reg cs)
+        {tus :units tlu :link} (split-top cs)]
+    [(ok-row :sample "c-sample-units.core" (= txt want) (if (= txt want) "the units' text, byte for byte" "differs from the split's text"))
+     (ok-row :sample "c-sample" (= v :pass) (if (= v :pass) (str why "; " (k/pr-data st)) why))
+     (ok-row :sample "one edit" (and (= 1 moved) (pos? cmoved))
+             (str "twice's constant changed: " moved " unit moved by name of " (count units) "; " cmoved " by content (the units naming twice's)"))
+     (ok-row :sample "c-sample.c (CR4a)" (= tv :pass) (if (= tv :pass) (str twhy "; " (k/pr-data tst)) twhy))
+     (ctl "top-unit-missing" #(link-top (vec (rest tus)) tlu) "which no unit is")
+     (ctl "top-unit-unlinked" #(link-top tus (update-in tlu [:forms 0] (fn [op] (rebuild-op op (fn [_ a] (update a :units pop)) identity)))) "is not in the link")
+     (ctl "unnamed-reference" #(link units (update-in lu [:forms 0] (fn [op] (rebuild-op op (fn [_ a] (update a :fns pop)) identity))))
+          "which the link does not number")
+     (ctl "unit-dropped" #(let [b (link (vec (rest units)) lu)] (when (not= (:forms b) (:forms u)) (refuse "link: other forms")) b)
+          "link: other forms")
+     (ctl "ids-shared" #(let [b (link (assoc-in units [1 :header :next-id] 1) lu)]
+                          (when-let [p (seq (k/unit-problems b))] (refuse (first p)))
+                          (when (not= b u) (refuse "link: other forms")) b)
+          "given twice")
+     (ctl "store-stale" #(let [cmds (assoc (mapv lower-unit units) 0 (lower-unit code-unit))]
+                           (when (not= (link-commands cmds lu) nodes) (refuse "lower per unit: other node text")))
+          "other node text")]))
+
+(defn- arg-cores [dirs]
+  (vec (for [d dirs f (sort (.list (java.io.File. ^String d))) :when (str/ends-with? f ".core")] (str d "/" f))))
+
+(defn -main [& args]
+  (let [root (or (System/getenv "ARBACE_ROOT") ".")]
+    (case (first args)
+      "sample" (let [rs (check-sample (second args)) bad (remove #(nth % 2) rs)]
+                 (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+                 (println (str "core.units sample: " (count rs) " judged, " (count bad) " failed"))
+                 (when (seq bad) (System/exit 1)))
+      "split" (let [{:keys [units] lu :link} (split (k/read-unit (slurp (second args))))] (print (units-text (conj units lu))) (flush))
+      "link" (let [us (read-units (slurp (second args)))] (print (k/print-unit (link (pop us) (peek us)))) (flush))
+      "programs" (let [reg (enc/registry root) tot (atom {}) bad (atom 0) t00 (System/nanoTime)]
+                   (doseq [f (arg-cores (rest args))]
+                     (let [t0 (System/nanoTime)
+                           u (k/read-unit (slurp f))
+                           nf (str/replace f #"\.core$" ".nodes")
+                           [v why st] (if (seq (:problems u)) [:fail (str "read: " (first (:problems u)))] (judge-program reg u (slurp nf)))
+                           msx (quot (- (System/nanoTime) t0) 1000000)]
+                       (when-not (= v :pass) (swap! bad inc))
+                       (swap! tot #(merge-with + % {:programs 1} (select-keys (or st {}) [:units :aeb :text :distinct]) {:core (.length (new java.io.File ^String f)) :ms msx}))
+                       (println (str "   " (if (= v :pass) "ok  " "FAIL") " " f ": " why " " (k/pr-data st) " " msx " ms"))))
+                   (println (str "core.units programs: " (k/pr-data @tot) "; " @bad " failed; " (quot (- (System/nanoTime) t00) 1000000) " ms"))
+                   (when (pos? (long @bad)) (System/exit 1)))
+      "rebuild" (let [[_ core nodes store] args
+                      reg (enc/registry root)
+                      ck (code-key root)
+                      u (k/read-unit (slurp core))
+                      want (slurp nodes)
+                      {:keys [units] lu :link} (split u)
+                      t (fn [f] (let [t0 (System/nanoTime) r (f)] [r (quot (- (System/nanoTime) t0) 1000000)]))
+                      [cold cms] (t #(build reg store ck units lu))
+                      [warm wms] (t #(build reg store ck units lu))
+                      ;; one unit changed: the first code unit holding a core.const, its first constant plus one
+                      i (first (keep-indexed (fn [i u] (when (and (= :code (first (:unit (:source (:header u)))))
+                                                                  (str/includes? (k/print-unit u) "core.const [] :attrs {:value ")) i)) units))
+                      ut (k/print-unit (nth units i))
+                      [_ v] (re-find #"core\.const \[\] :attrs \{:value (-?\d+)\}" ut)
+                      ut2 (str/replace-first ut (str "core.const [] :attrs {:value " v "}") (str "core.const [] :attrs {:value " (inc (Long/parseLong v)) "}"))
+                      units2 (assoc units i (dissoc (k/read-unit ut2) :problems))
+                      [one oms] (t #(build reg store ck units2 lu))
+                      ;; the keys from the program's .aeb index, as a program held encoded gives them: none computed but the
+                      ;; changed unit's (its writer's)
+                      ikeys (mapv #(enc/hex (:key %)) (:entries (program-aeb reg units lu)))
+                      istore (str store "/from-index")
+                      [icold icms] (t #(build reg istore ck units lu (pop ikeys)))
+                      [iwarm iwms] (t #(build reg istore ck units lu (pop ikeys)))
+                      [ione ioms] (t #(build reg istore ck units2 lu (assoc (pop ikeys) i (unit-key reg (nth units2 i)))))
+                      [whole wholems] (t #(kc/program-text (kc/lower (link units2 lu))))
+                      aeb (fn [us] (:entries (program-aeb reg us lu)))
+                      [[e1 e2] ams] (t #(vector (aeb units) (aeb units2)))
+                      by-name (count (filter true? (map #(not (java.util.Arrays/equals ^bytes (:key %1) ^bytes (:key %2))) e1 e2)))
+                      by-content (count (filter true? (map #(not (java.util.Arrays/equals ^bytes (:content %1) ^bytes (:content %2))) e1 e2)))]
+                  (println (str "core.units rebuild " core ": " (count units) " units"))
+                  (println (str "   cold: " (:rebuilt cold) " lowered, " cms " ms (keys " (:ms-keys cold) ", lower " (:ms-lower cold) ", link " (:ms-link cold) "); the node text " (if (= (:text cold) want) "byte for byte" "DIFFERS")))
+                  (println (str "   warm: " (:rebuilt warm) " lowered, " wms " ms (keys " (:ms-keys warm) ", lower " (:ms-lower warm) ", link " (:ms-link warm) "); " (if (= (:text warm) want) "byte for byte" "DIFFERS")))
+                  (println (str "   one unit changed (" (k/pr-data (:unit (:source (:header (nth units i))))) ", a constant " v " made " (inc (Long/parseLong v)) "): "
+                                (:rebuilt one) " lowered, " oms " ms (keys " (:ms-keys one) ", lower " (:ms-lower one) ", link " (:ms-link one) "); "
+                                (if (= (:text one) whole) "the changed program's whole lowering, byte for byte" "DIFFERS from the whole lowering")
+                                "; the whole lowering " wholems " ms"))
+                  (println (str "   from the .aeb's index (another store): cold " (:rebuilt icold) " lowered, " icms " ms; warm " (:rebuilt iwarm) " lowered, " iwms " ms (lower " (:ms-lower iwarm) ", link " (:ms-link iwarm)
+                                "); one unit changed " (:rebuilt ione) " lowered, " ioms " ms (its key " (:ms-keys ione) ", lower " (:ms-lower ione) ", link " (:ms-link ione) "); "
+                                (if (and (= (:text iwarm) want) (= (:text ione) whole)) "both byte for byte" "DIFFERS")))
+                  (println (str "   keys moved: " by-name " by name, " by-content " by content, of " (inc (count units)) " (two .aeb encodings " ams " ms)"))
+                  (when-not (and (= (:text cold) want) (= (:text warm) want) (= (:text one) whole) (= 1 (:rebuilt one)) (zero? (:rebuilt warm))
+                                  (= (:text iwarm) want) (= (:text ione) whole) (zero? (:rebuilt iwarm)) (= 1 (:rebuilt ione)))
+                    (System/exit 1)))
+      (do (println "usage: arbace.kernel.units sample ROOT | split CORE | link UNITS | programs DIR... | rebuild CORE NODES STORE") (System/exit 2)))))

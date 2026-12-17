@@ -4,7 +4,7 @@
 # its versions (arbace.kernel), and MLIR's forms as
 # units and back (arbace.kernel.mlir), on the tools' host, evaluated from the checkout. The full tier's step core-kernel.
 #
-# Usage: bin/core-kernel                  check, mlir, c-sample, then enc
+# Usage: bin/core-kernel                  check, mlir, c-sample, enc, then units
 #        bin/core-kernel check            the samples test/core/kernel/*.core read and printed back byte for byte, the pairs
 #                                         of versions test/core/kernel/succession.edn, and the negative controls
 #                                         test/core/kernel/controls.edn
@@ -16,14 +16,15 @@
 #        bin/core-kernel c-sample         the flat dialect (CR2, SPEC.md §10): test/core/kernel/c-sample.nodes raised to
 #                                         c-sample.core byte for byte and lowered back, test/core/flat.edn against the raising
 #                                         and ci's loader's kinds, the negative controls on the sample (seconds)
-#        bin/core-kernel c [--record] [--only LIST] [--corpus C,...]
+#        bin/core-kernel c [--record] [--only LIST] [--corpus C,...] [--units]
 #                                         every program of C's run corpora (bin/ci check's enumeration; --only a file of ids
 #                                         CORPUS/NAME) built into its node program as ci's check builds it, musl's parts
 #                                         linked, raised into a unit, printed, read back, lowered and printed by program-text,
 #                                         byte for byte the original; the counts against test/core/kernel/c-results.edn
 #                                         (--record writes it; not with --only), the controls on the first three passing
 #                                         programs. CORE_KERNEL_THREADS (default 4), GOMEMLIMIT (default 4GiB). Runs no
-#                                         program: the bytes imply ci's run
+#                                         program: the bytes imply ci's run. --units (CR6): each passing program's unit also
+#                                         split into its units and judged as bin/core-kernel units programs judges them
 #        bin/core-kernel cstruct-sample   the structured dialect (CR4a, SPEC.md §11): test/core/kernel/c-sample.c read and
 #                                         checked as ci's check reads it, raised into a unit (C's forms and the checker's
 #                                         results as operations), printed, read back, printed back to the reader's forms (=
@@ -106,6 +107,12 @@
 #                                         (test/core/dialects.edn), the edges, back-references, positions and the negative
 #                                         controls (seconds); roundtrip: each file so, with its sizes and times; encode, print,
 #                                         verify, index: an .aeb file made, printed back to its text, checked, listed
+#        bin/core-kernel units [sample | programs DIR... | rebuild CORE NODES [STORE] | split CORE | link UNITS]
+#                                         CR6's units on the flat path (SPEC.md §16.8, arbace.kernel.units): sample (the default)
+#                                         c-sample.core split into its units, c-sample-units.core byte for byte, linked back,
+#                                         encoded, lowered per unit through the store, the controls (seconds); programs: every
+#                                         raised CORE of the directories with its NODES beside it judged so; rebuild: the store's
+#                                         cold, warm and one-unit-changed builds measured (STORE default .tmp/core-kernel/units-store)
 #        bin/core-kernel read FILE... | print FILE
 #                                         a unit's problems, or its canonical text
 #        bin/core-kernel succession OLD NEW
@@ -178,7 +185,8 @@ run_c() {
       --record) record=--record; shift ;;
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
       --corpus) corpora=$2; shift 2 ;;
-      *) echo "core-kernel c: [--record] [--only LIST] [--corpus C,...]" >&2; return 2 ;;
+      --units) export CORE_KERNEL_UNITS=1; shift ;;
+      *) echo "core-kernel c: [--record] [--only LIST] [--corpus C,...] [--units]" >&2; return 2 ;;
     esac
   done
   [ -n "$record" ] && [ -n "$only" ] && { echo "core-kernel c: --record records whole corpora, not --only's subset" >&2; return 2; }
@@ -353,6 +361,14 @@ case ${1:-} in
   flat-compile-sample) arbace_tool -p "$root/test" -m arbace.kernel.flatc sample "$root" ;;
   flat-compile) shift; run_flat_compile "$@" ;;
   flat) shift; run_flat "$@" ;;
+  units) shift
+         case ${1:-sample} in
+           sample) arbace_tool -m arbace.kernel.units sample "$root" ;;
+           programs|split|link) arbace_tool -m arbace.kernel.units "$@" ;;
+           rebuild) [ $# -ge 3 ] || { echo "core-kernel units rebuild CORE NODES [STORE]" >&2; exit 2; }
+                    arbace_tool -m arbace.kernel.units rebuild "$2" "$3" "${4:-$work/units-store}" ;;
+           *) echo "core-kernel units: [sample | programs DIR... | rebuild CORE NODES [STORE] | split CORE | link UNITS]" >&2; exit 2 ;;
+         esac ;;
   enc) shift
        case ${1:-} in
          roundtrip|encode|print|verify|index) arbace_tool -m arbace.kernel.enc "$@" ;;
@@ -366,9 +382,10 @@ case ${1:-} in
   c2r-sample) shift; . "$root/bin/lib/core/c2r"; run_c2r_sample "$@" ;;
   c2r-controls) . "$root/bin/lib/core/c2r"; run_c2r_controls ;;
   c2r) shift; . "$root/bin/lib/core/c2r"; run_c2r "$@" ;;
-  -h|--help) sed -n '2,113p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  -h|--help) sed -n '2,123p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
-      arbace_tool -m arbace.kernel.enc check "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, flat-sample, flat, flat-compile-sample, flat-compile, enc, cgo-sample, cgo-controls, cgo, c2r-sample, c2r-controls, c2r, read, print, succession)" >&2; exit 2 ;;
+      arbace_tool -m arbace.kernel.enc check "$root" || rc=1
+      arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
+  *) echo "core-kernel: no verb $1 (check, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, flat-sample, flat, flat-compile-sample, flat-compile, enc, units, cgo-sample, cgo-controls, cgo, c2r-sample, c2r-controls, c2r, read, print, succession)" >&2; exit 2 ;;
 esac
