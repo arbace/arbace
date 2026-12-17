@@ -7,14 +7,17 @@
   the helpers the bodies name, translated to A64 forms, which the asm crop's encoder (arbace.repr.asm.arm64.enc) encodes. A unit
   holding anything else is refused by the operation's name and runs on the evaluator.
 
-  -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback]
+  -main emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill]
                           the unit's code commands emitted into the native image IMAGE (its words, each with its form, and
                           the exit tables; the refusals); --without takes kinds out of the template set (a control); --no-poll
                           emits the back edges bare, without their poll (a control: the loader refuses such a function);
                           --no-entry-poll the native entries without theirs (the same control, §15); --no-ncall makes every
-                          call an exit to Go; --no-fallback refuses a unit with an operation the templates refuse (CR12-P6
-                          (a)) where by default that operation alone is its evaluator step (P6 (b)); IMAGE.tsv has a row
-                          FN NAME step WHY for each such operation (no native call within the unit, §15: the comparison)
+                          call an exit to Go (no native call within the unit, §15: the comparison); --no-fallback refuses a
+                          unit with an operation the templates refuse (CR12-P6 (a)) where by default that operation alone is
+                          its evaluator step (P6 (b)), IMAGE.tsv having a row FN NAME step WHY for each such operation;
+                          --no-regs keeps every value in its slot (CR12-P7 (a)) where by default a value used once by a later
+                          table operation of its block stays in a register until then, spilled to its slot before any exit
+                          (P7 (b)); --no-spill leaves out the spill before an exit (a control: the judge must reject the run)
   -main emit-list DIR LIST
                           each program ID of LIST (its first column): DIR/ID.core emitted into DIR/ID.img; DIR/emit.tsv a row a
                           program (ID STATUS NATIVE REFUSED WORDS MS)
@@ -122,6 +125,13 @@
 (def ^:dynamic *callable* false) ; the function being emitted has a native entry (its returns check who called it)
 (def ^:dynamic *fallback* true) ; CR12-P6 (b): an operation the templates refuse is its evaluator step (false: emit
                                 ; --no-fallback, P6 (a): the unit is refused)
+(def ^:dynamic *regvals* true) ; CR12-P7 (b): single-use values kept in registers within a block's run of table operations
+                               ; (false: emit --no-regs, P7 (a): every value through its slot)
+(def ^:dynamic *pendable* #{}) ; the values that may stay in a register: defined by a table operation, used once, by a table
+                               ; operation of the same block
+(def ^:dynamic *pending* nil)  ; an atom: value -> {:r REG} or {:c CONST}, held instead of its slot until its use
+(def max-pending-regs 4)
+(def ^:dynamic *spill* true)   ; the spill before an exit (false: emit --no-spill, a control: the steps read stale slots)
 (def ^:dynamic *steps* nil)     ; an atom: the reasons of the operations run as their steps by the fallback, one a operation
 
 (defn- ins! [f] (swap! *items* conj [:ins f]))
@@ -525,7 +535,9 @@
     (if-let [v (get env x)] (assoc v :own false) (refuse "native" nil "an unbound " x))
     (flat/hole? x)
     (case (first x)
-      $i (let [r (alloc!)] (slot-ld! r ((:in e) (second x))) {:r r :t :i64 :own true})
+      $i (let [a ((:in e) (second x))]
+           (cond (map? a) (if (:r a) {:r (:r a) :t :i64 :own false} {:c (:c a) :t nil}) ; held (P7 (b)): its register, or its constant
+                 :else (let [r (alloc!)] (slot-ld! r a) {:r r :t :i64 :own true})))
       $n {:c (hole-attr (:as e) x) :t (if (= 3 (count x)) (go-types (second x) :i64) :i64)}
       $slot (if (= :i (second x))
               (let [r (alloc!)] (slot-ld! r (hole-attr (:as e) x)) {:r r :t :i64 :own true})
@@ -638,18 +650,51 @@
     (when-not (*accepted* kd) (refuse opname kd "outside the template set"))
     (let [body (try (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) (fn [h] (hole-attr as h)))
                     (catch Exception x (refuse opname kd (.getMessage x))))
-          e {:as as :in (mapv slot-of (nth op 3))}
+          held (if *pending* @*pending* {})
+          e {:as as :in (mapv (fn [a] (or (get held a) (slot-of a))) (nth op 3))}
           [res] (nth op 1)]
       (binding [*slow* (atom nil)]
         (try
           (if res
-            (let [v (gen body e {}) [r own] (reg! v)]
-              (slot-st! r (slot-of res))
-              (when own (release! r)))
+            (let [v (gen body e {})]
+              (if (and *pending* (*pendable* res) (nil? @*slow*)
+                       (or (:c v) (< (count (filter :r (vals @*pending*))) max-pending-regs)))
+                ;; P7 (b): held for its one use, later in this block, unless an exit comes first (op!)
+                (swap! *pending* assoc res
+                       (if (:c v) {:c (:c v)}
+                           (let [[r own] (reg! v)]
+                             {:r (if own r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n))})))
+                (let [[r own] (reg! v)]
+                  (slot-st! r (slot-of res))
+                  (when own (release! r)))))
             (gen-stmt! body e {}))
           (catch arbace.lang.ExceptionInfo x
             (if (= "native" (:native/op (ex-data x))) (refuse opname kd (.getMessage x)) (throw x))))
+        ;; the held operands, used once, used now
+        (doseq [a (nth op 3) :let [h (get held a)] :when h]
+          (when (:r h) (release! (:r h)))
+          (swap! *pending* dissoc a))
         (finish-op! op)))))
+
+(defn- spill-forms
+  "The held values' stores into their slots (P7 (b)), as items, x16 and x17 the scratch."
+  [held]
+  (binding [*items* (atom [])]
+    (doseq [[v h] held]
+      (let [off (* 8 (slot-of v))
+            r (or (:r h) (do (mov-imm! 17 (:c h)) 17))]
+        (if (<= 0 off 32760)
+          (ins! (list 'str (X r) (mem (X 20) (imm off))))
+          (do (mov-imm! 16 off) (ins! (list 'str (X r) (mem (X 20) (X 16))))))))
+    @*items*))
+
+(defn- spill-all!
+  "Every held value into its slot, its register freed: before control, a label, a call, a return."
+  []
+  (when-let [held (and *pending* (seq @*pending*))]
+    (swap! *items* into (spill-forms held))
+    (doseq [[_ h] held] (when (:r h) (release! (:r h))))
+    (reset! *pending* {})))
 
 (declare stmts! op! walk-ops direct-call!)
 
@@ -684,7 +729,8 @@
     (when-not (and y (= 'scf.yield (k/op-name y)) (= 1 (count (nth y 3))))
       (refuse opname nil "a value region without its scf.yield"))
     (binding [*jumps* {} *in-value* true]
-      (doseq [o (butlast ops)] (op! o)))
+      (doseq [o (butlast ops)] (op! o))
+      (spill-all!))
     (slot-of (first (nth y 3)))))
 
 (defn- to-slot! [from to] (let [r (alloc!)] (slot-ld! r from) (slot-st! r to) (release! r)))
@@ -703,10 +749,27 @@
 
 (declare op!*)
 
+(defn- table-op? [o]
+  (let [opts (k/op-opts o) [oc rc] (op-sig opts)]
+    (and (not (special-ops (k/op-name o))) (empty? (:regions opts)) (not-any? #{:f :w} oc) (not (#{:f :w} rc)))))
+
 (defn- op! [op]
-  (try (op!* op)
-       (catch arbace.lang.ExceptionInfo x
-         (if (= "native" (:native/op (ex-data x))) (refuse (k/op-name op) nil (.getMessage x)) (throw x)))))
+  (try
+    (if (or (nil? *pending*) (not (table-op? op)))
+      (do (spill-all!) (op!* op))
+      ;; a table operation: when its code has an exit (its slow path, or its step), every value held before it goes to its slot
+      ;; first (the step reads its operands' slots; Go's re-entry keeps no register), and no longer held
+      (let [pos (count @*items*) n0 (count @*exits*) held @*pending*]
+        (op!* op)
+        (when (and (seq held) (> (count @*exits*) n0))
+          (when *spill*
+           (let [items @*items*]
+            (reset! *items* (-> (subvec items 0 pos) (into (spill-forms held)) (into (subvec items pos))))))
+          (doseq [[v h] held :when (contains? @*pending* v)]
+            (when (:r h) (release! (:r h)))
+            (swap! *pending* dissoc v)))))
+    (catch arbace.lang.ExceptionInfo x
+      (if (= "native" (:native/op (ex-data x))) (refuse (k/op-name op) nil (.getMessage x)) (throw x)))))
 
 (defn- op!* [op]
   (let [opname (k/op-name op)
@@ -762,7 +825,7 @@
                  (deflabel! top)
                  (binding [*jumps* {:brk brk :cont cont}] (stmts! rb))
                  (deflabel! cont)
-                 (when (seq (region-ops rst)) (binding [*jumps* {} *in-value* true] (doseq [o (region-ops rst)] (op! o))))
+                 (when (seq (region-ops rst)) (binding [*jumps* {} *in-value* true] (doseq [o (region-ops rst)] (op! o)) (spill-all!)))
                  (deflabel! cnd)
                  (if has-c
                    (let [y (value-region! opname rc) r (alloc!)] (slot-ld! r y) (cbnz! r top) (release! r))
@@ -813,7 +876,26 @@
       (scf.yield cf.indirect-br dc.capture dc.prompt) (refuse opname nil "outside the pilot")
       (if (seq rs) (refuse opname nil "regions") (table-or-step! op opts))))))
 
-(defn- stmts! [r] (doseq [o (region-ops r)] (op! o)))
+(defn- stmts! [r] (doseq [o (region-ops r)] (op! o)) (spill-all!))
+
+(defn- pendable
+  "The values of the regions rs that may be held in a register (P7 (b)): defined by a table operation of class i, used once,
+  by a table operation of the same block."
+  [rs]
+  (let [uses (frequencies (mapcat #(nth % 3) (walk-ops rs)))
+        out (volatile! #{})]
+    (letfn [(walk [rs]
+              (doseq [r rs]
+                (let [ops (region-ops r)
+                      users (into {} (for [o ops a (nth o 3)] [a o]))]
+                  (doseq [o ops]
+                    (walk (:regions (k/op-opts o)))
+                    (let [[v] (nth o 1)]
+                      (when (and v (= 1 (uses v)) (table-op? o) (= :i (second (op-sig (k/op-opts o))))
+                                 (some-> (users v) table-op?))
+                        (vswap! out conj v)))))))]
+      (walk rs))
+    @out))
 
 (defn- ld-off!
   "r = [base + off] (off a multiple of 8): x17 the offset when it is too large (x16 may be in use)."
@@ -944,7 +1026,8 @@
                      {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*items* (atom []) *nlab* (atom 0) *free* (atom temps) *exits* (atom []) *index* idx
-              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))]
+              *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
+              *pending* (when *regvals* (atom {})) *pendable* (if *regvals* (pendable rs) #{})]
       (let [body (label!)
             me (get *callees* (lng (:fn as)))]
         (deflabel! :start)
@@ -1063,7 +1146,8 @@
                  without (when (= "--without" (first more)) (set (map symbol (str/split (second more) #","))))
                  t0 (System/nanoTime)
                  st (binding [*poll* (not (some #{"--no-poll"} more)) *entry-poll* (not (some #{"--no-entry-poll"} more))
-                              *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))]
+                              *ncall* (not (some #{"--no-ncall"} more)) *fallback* (not (some #{"--no-fallback"} more))
+                              *regvals* (not (some #{"--no-regs"} more)) *spill* (not (some #{"--no-spill"} more))]
                       (write-image! unit image without))]
              (println (str "core.kernel native: " (summary st) "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list] args
@@ -1084,5 +1168,5 @@
                    [ls2 j] (mutate-lines ls (keyword how) head)]
                (spit out (str (str/join "\n" ls2) "\n"))
                (println (str "core.kernel native: " how ": line " (inc j) ": " (ls j) " -> " (ls2 j))))
-    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
+    (do (println "usage: arbace.kernel.native emit UNIT IMAGE [--without KIND,...] [--no-poll] [--no-entry-poll] [--no-ncall] [--no-fallback] [--no-regs] [--no-spill] | emit-list DIR LIST | mutate word[:HEAD]|semantic IMAGE OUT")
         (System/exit 2))))
