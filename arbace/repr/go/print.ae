@@ -56,7 +56,21 @@
 ;; (go/spelled TOKEN "GO-TEXT") before it is read, which the forms then hold as a PL.
 
 (def ^:private clj-tokens
-  #"(?s)\"(?:[^\"\\]|\\.)*\"|;[^\n]*|\\.[^\s,()\[\]{}\";]*|[^\s,()\[\]{}\";\\'@^`~#]+")
+  "A string's opening quote (its body skipped by hand: a pattern for the body recurses per
+  character in the regex engine and overflows the stack on a long string), a comment, a
+  character literal, or a token."
+  #"\"|;[^\n]*|\\.[^\s,()\[\]{}\";]*|[^\s,()\[\]{}\";\\'@^`~#]+")
+
+(defn- string-end
+  "The index after the closing quote of the string whose body starts at i in text: the first
+  quote not preceded by an odd number of backslashes."
+  ^long [^String text ^long i]
+  (loop [i i]
+    (let [q (.indexOf text "\"" (int i))]
+      (if (neg? q)
+        (.length text)
+        (let [k (loop [k q] (if (and (> k i) (= \\ (.charAt text (int (dec k))))) (recur (dec k)) k))]
+          (if (odd? (- q k)) (recur (inc q)) (inc q)))))))
 
 (defn spelled-text
   "The text of a forms file with each integer token in a radix Go has (lit/go-radix-text)
@@ -64,15 +78,18 @@
   [^String text]
   (let [m (re-matcher clj-tokens text)
         sb (StringBuilder.)]
-    (loop [at 0 n 0]
-      (if (.find m)
+    (loop [from 0 at 0 n 0]
+      (if (.find m (int from))
         (let [t (.group m)
-              g (when-not (#{\" \; \\} (.charAt t 0)) (lit/go-radix-text t))]
-          (if g
-            (do (.append sb (subs text at (.start m)))
-                (.append sb (str "(go/spelled " t " \"" g "\")"))
-                (recur (.end m) (inc n)))
-            (recur at n)))
+              c (.charAt t 0)]
+          (if (= c \")
+            (recur (string-end text (.end m)) at n)
+            (let [g (when-not (#{\; \\} c) (lit/go-radix-text t))]
+              (if g
+                (do (.append sb (subs text at (.start m)))
+                    (.append sb (str "(go/spelled " t " \"" g "\")"))
+                    (recur (.end m) (.end m) (inc n)))
+                (recur (.end m) at n)))))
         (do (.append sb (subs text at))
             [(str sb) n])))))
 
@@ -107,7 +124,8 @@
              (vector? x) (mapv spell x)
              (or (map? x) (set? x)) (unspell x)
              :else x)]
-    (if (and m (instance? arbace.lang.IObj x')) (with-meta x' m) x')))
+    ;; a (go/spelled ...) list's own metadata is the reader's line, not the forms': dropped
+    (if (and m (not (spelled-form? x)) (instance? arbace.lang.IObj x')) (with-meta x' m) x')))
 
 (defn read-forms-spelled
   "The forms of a file as read-forms gives them, each integer its text in the file spells in a
