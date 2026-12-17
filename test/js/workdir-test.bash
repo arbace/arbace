@@ -44,8 +44,9 @@ jsi_work_clear "$own/l/" 2> /dev/null; rc=$?
 rm -rf "$own"
 
 # every work directory of the crop's scripts cleared by the guard
-left=$(grep -n 'rm -rf "\$work"' "$root"/bin/jsi "$root"/bin/repr-js "$root"/bin/js "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash 2>&1)
-[ -z "$left" ] && ok "no script of the crop removes \$work but by jsi_work_clear" || bad "removed without the guard: $left"
+# (test/gate/workdir-scan.awk: "$work" whole, or under it in a block that neither guards it nor is given it; REVIEW-tools-1217 W3)
+left=$(awk -f "$root/test/gate/workdir-scan.awk" "$root"/bin/jsi "$root"/bin/repr-js "$root"/bin/js "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash 2>&1)
+[ -z "$left" ] && ok "no script of the crop removes \$work or under it but by the guard" || bad "removed without the guard: $left"
 n=$(cat "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash | grep -c 'jsi_work_clear "\$work"')
 [ "$n" -ge 19 ] && ok "jsi_work_clear at $n sites" || bad "jsi_work_clear at $n sites (19 expected at least)"
 

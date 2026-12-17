@@ -1,10 +1,12 @@
 #!/bin/bash
 # bin/lib/workdir.bash's arbace_work_clear, the guard on a check's --work (2026-12-17, the user's ruling: guard every --work), for
 # each TOOL of bin/lib/workdir-places.txt: a directory that holds something its checks did not put there is refused and kept (the
-# negative control), an absent, empty or marked one cleared and marked, one holding a run's generic file (files.tsv) refused, TOOL's
-# own places cleared as they are; no `script` of the data removes "$work" another way, each `site` calls the guard; and repr-asm's
-# object-roundtrip refuses a foreign --work before it reads or builds anything (its control end to end); and test/js/workdir-test.bash
-# runs within it (bin/gate-tests runs test/gate/*-test.bash alone). No build: seconds.
+# negative control), an absent, empty or marked one cleared and marked, one holding a run's generic file (files.tsv) refused,
+# TOOL's own places cleared as they are, a DIR judged where it resolves (a fabricated tool's controls: .., trailing slashes,
+# links), arbace_work_take refusing alike; no `script` of the data removes "$work" or under it another way
+# (test/gate/workdir-scan.awk), each `site` calls the guard; repr-asm's object-roundtrip refuses a foreign --work before it reads
+# or builds anything (its control end to end); and test/js/workdir-test.bash runs within it (bin/gate-tests runs
+# test/gate/*-test.bash alone). No build: seconds.
 # Usage: test/gate/workdir-test.bash
 # needs: exe (repr-asm's control loads its libraries; the guard refuses before any tool runs)
 set -u
@@ -40,6 +42,11 @@ for t in $tools; do
     elif [ -f "$w/$t/generic-$f/REPORT.md" ]; then ok "$t: control: a directory holding $f and a report refused, kept"
     else bad "$t: a directory holding $f: refused, but its report is gone"; fi
   done
+  # arbace_work_take: the same refusal, a marked directory kept as it is (a check's cache in its work: REVIEW-tools-1217 W3)
+  if arbace_work_take "$t" "$w/$t/other" 2> /dev/null; then bad "$t: take: a directory holding another's file taken"
+  elif [ -f "$w/$t/other/tarball.tar.gz" ]; then ok "$t: control: take refuses a directory holding another's file, kept"; else bad "$t: take: file gone"; fi
+  mkdir -p "$w/$t/cache" && : > "$w/$t/cache/.$t-work" && echo x > "$w/$t/cache/trace" && arbace_work_take "$t" "$w/$t/cache" \
+    && [ -f "$w/$t/cache/trace" ] && ok "$t: take: a marked directory kept, nothing removed" || bad "$t: take: a marked directory"
   # absent, empty, marked: cleared and marked
   arbace_work_clear "$t" "$w/$t/absent" && [ -e "$w/$t/absent/.$t-work" ] && ok "$t: an absent directory made and marked" || bad "$t: an absent directory"
   mkdir -p "$w/$t/empty" && arbace_work_clear "$t" "$w/$t/empty" && [ -e "$w/$t/empty/.$t-work" ] && ok "$t: an empty directory marked" || bad "$t: an empty directory"
@@ -50,8 +57,8 @@ for t in $tools; do
     case $k in
       own) d=$root/$p/workdir-test.$$; owns+=("$d"); mkdir -p "$d" && echo x > "$d/f" && arbace_work_clear "$t" "$d" && [ ! -e "$d/f" ] \
              && ok "$t: under $p: cleared" || bad "$t: under $p" ;;
-      script) l=$(grep -n 'rm -rf "\$work"' $root/$p)
-              [ -z "$l" ] && ok "$t: $p: no rm -rf \"\$work\" but by the guard" || bad "$t: $p removes \$work without the guard: $l" ;;
+      script) l=$(awk -f "$root/test/gate/workdir-scan.awk" $root/$p 2>&1)
+              [ -z "$l" ] && ok "$t: $p: no rm -rf of \"\$work\" or under it but by the guard" || bad "$t: $p removes \$work without the guard: $l" ;;
       site) n=$(grep -c "arbace_work_clear $t \"\\\$work\"" "$root/$p")
             [ "$n" -ge 1 ] && ok "$t: $p calls the guard ($n)" || bad "$t: $p does not call arbace_work_clear $t" ;;
     esac

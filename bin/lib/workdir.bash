@@ -40,3 +40,12 @@ arbace_work_clear() {
   r=$(arbace_work_resolve "$tool" "$2") || return 2
   rm -rf "$r" && mkdir -p "$r" && : > "$r/.$tool-work"
 }
+
+# arbace_work_take TOOL DIR: the same guard for a check that keeps part of its work between runs (a cache at its key) and clears
+# only its own parts itself: DIR refused as by arbace_work_clear, else made and marked, nothing removed (jsi bun check --aot keeps
+# WORK/trace: REVIEW-tools-1217 W3)
+arbace_work_take() {
+  local tool=$1 r
+  r=$(arbace_work_resolve "$tool" "$2") || return 2
+  mkdir -p "$r" && : > "$r/.$tool-work"
+}
