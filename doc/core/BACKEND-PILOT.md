@@ -2,7 +2,7 @@
 
 Status: research pilot, 2026-12-17, branch `cr12-pilot-682-1217` from `cr6-cr4a-1217` (c3dfc96ca). The survey (§1-§7) was
 written before the pilot; its open choices are DECISION blocks (§8), none of them ruled: what the pilot builds carries the
-recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot; §14 after the review). The branch merges only
+recommendations, marked with their names. The pilot's record follows (§9 to §13, written with the pilot; §14 after the review, §14.1 P9 (a) as built). The branch merges only
 on the user's ruling.
 
 The stage (doc/core/PLAN.md §5, CR12; §5.1, "the own native-ISA back end", the user 2026-12-11): machine code for the flat dialect
@@ -345,7 +345,9 @@ evaluator, native and Go). Each figure includes the start: about 0.02 s to load 
   irregular case exiting to the evaluator's own step. It needs no cgo and no assembly, and it made every trap the evaluator's
   error without a signal handler. The garbage collector is safe with it: the context is on the goroutine's stack and holds
   only addresses of memory the Go side keeps alive. But **native code cannot be preempted**: a loop with no exit holds up
-  every stop-the-world, and so the whole program, until it ends (§14, CR12-P9). This sentence corrects the first version of
+  every stop-the-world, and so the whole program, until it ends (§14, CR12-P9). P9 (a), ruled and built (§14.1), adds a
+  poll on every back edge: native code yields to Go every 16384 back edges, and a GC beside it waits as it would beside Go
+  code. This sentence corrects the first version of
   §13, which said the convention "survives Go's GC" and stopped there.
 - Keep the encoder ahead of time with the decoder's check at first entry (CR12-P4, amended in §9). The mutation controls show
   what it catches and what it cannot.
@@ -394,6 +396,109 @@ case.
 > opcode) inserts at each loop header a call that exits to Go with `ExitCodeCheckModuleExitCode`. `call_engine.go` handles that
 > code in Go, "not native code ... because native code cannot be preempted". RATIONALE.md, "Why it's safe to execute
 > runtime-generated machine codes against async Goroutine preemption", states the same unpreemptibility. wazero exits at every
-> iteration; a countdown exits every N-th. Cost: a `subs` and a `b.eq` a back edge, plus one exit code. (b) **As built**: native code only in processes of
+> iteration; a countdown exits every N-th. Cost: a `subs` and a `b.eq` a back edge, plus one exit code. (b) **As first built**: native code only in processes of
 > its own (flatrun), under an outside deadline, with the stall accepted there. **Recommendation: (a)**, before native code runs
-> anywhere but a process of its own. **Carried: (b)**; (a) is not built, pending the ruling.
+> anywhere but a process of its own. **Ruled (the user, 2026-12-17): (a), required before native code runs outside a process
+> of its own; built (§14.1).**
+
+### 14.1 P9 (a) as built
+
+The user ruled CR12-P1 to P8 as carried, with P6 (b) and P7 (b) as the next steps and wazero not vendored, and CR12-P9 (a). It
+is built in five commits after 35ad4551f: 720646e8b (the templates), 7dafbd825 (the Go side), a199ef283 (native-sample's rows),
+79562e036 (the budget), and this record.
+
+- **The templates** (`arbace.kernel.native`). A branch to a label already laid out is a back edge. This covers scf.loop's
+  `b top` and its `cbnz r, top`, and a `cf.br` (a goto) or a switch's case jumping backwards. Every back edge goes through
+  `back-edge!`:
+
+  ```
+  subs x26, x26, #1
+  b.ne TARGET            ; the back edge, taken while the countdown is not zero
+  movz x0, #YIELD        ; zero: a yield exit, its table entry `x YIELD yield -1 TARGET yield`
+  ret
+  ```
+
+  A conditional back edge becomes its inverse condition branching over that sequence. So every backward branch of a function
+  is a poll's `b.ne`. The prologue loads x26 from the context's new word 16. x26 is scratch under ABIInternal (the closure
+  context on a call, scratch in a body). native-sample's image grew from 4119 to 4223 words (2.5 %).
+- **The Go side** (`go/arbace/coreflat/native.ae`). `pollBudget` is a constant in one place (16384, below), and
+  `PollBudget` is the variable each entry sets the context's word 16 from. A yield exit runs no step: Go counts it, calls
+  `runtime.Gosched()`, and re-enters at the exit's resume offset (the back edge's target). Values live in their slots
+  (P7 (a)), so the prologue's reload is all a resume needs. A call's exit resets the countdown: a loop with a call in it
+  returns to Go every iteration anyway.
+- **runtime.Gosched is needed.** Returning to Go alone is not enough. Between the yield and the re-entry, Go runs a few
+  instructions and calls no function with a stack check, so neither the synchronous check (`stackguard0`) nor a preemption
+  signal finds the goroutine there: the signal lands in the native code almost every time. `--native-yield return`
+  (Gosched left out) stalls like the code without the poll (below).
+- **The loader's check** (`checkPolls`, after the decoder's `checkWords`, at a function's first entry). Every direct branch
+  with an offset ≤ 0 must be a `b.ne`: preceded by `subs x26, x26, #1`, followed by `movz x0, #CODE` and `ret`, CODE a yield
+  exit resuming at the branch's target. The decoder alone cannot catch a missing poll, because a bare backward branch is a
+  well-formed word that matches its form. But the forms are the words (checkWords ran first), so a check over the forms is a
+  check over the words. A function that fails the check is refused at load and runs on the evaluator.
+- **flatrun:**
+  - `--gc-probe` runs, beside the program, a goroutine allocating 1 MiB and calling `runtime.GC()` every 20 ms (timing
+    each), and a 1 ms ticker (keeping its longest gap); it writes them on the standard error.
+  - `--native-poll-budget N` sets `PollBudget`. 2^64-1 never reaches zero: the same code with no yield, the control.
+  - `--native-yield return|gosched` selects how a yield returns (the comparison above).
+- **native-sample.c's `p`.** `kernel(50000)`: the sieve and hash loops, no call, about 2.5 s natively. It is run natively
+  only (the evaluator would take about 25 s).
+
+**The budget, by measurement** (`.tmp/n682/budget.txt`, `budget-p.txt`; 2026-12-17 14:07:34 to 14:09:50 UTC, load 2.86 to
+4.41). The kernel's loop runs about 9 ns per back edge natively (k: 1209 yields in about 0.17 s at 16384).
+
+| budget | a yield every | k (ms, median of 9) | p beside GC: mean GC (3 runs) | the longest GC |
+|---|---|---|---|---|
+| 4096 | 35 µs | 240 (10 ms resolution, 9 runs) | 1.0 ms | 0.002 s |
+| 16384 | 140 µs | 219 | 1.7 ms | 0.008 s |
+| 65536 | 560 µs | 217 | 4.4 ms | 0.009 s |
+| 262144 | 2.3 ms | 210 (10 ms resolution, 5 runs) | 14 ms | 0.022 s |
+| no yield (2^64-1) | never | 215 | (stall) | 2.4 s |
+| before the poll (35ad4551f) | | 210 | (stall) | |
+
+The mean GC beside the loop is about 8 intervals, since `runtime.GC()` meets the goroutine several times (its stop-the-worlds
+and the stack scan, which suspends the goroutine). **16384** gives a yield every 140 µs at this loop (about 35 µs at a 2 ns
+back edge), inside the 10 µs to 1 ms aimed at. Its mean GC (1.7 ms) is at the Go control's (ci, the same `p` interpreted:
+1.0 to 1.5 ms). Its cost is within 2 % of 65536's.
+
+**The probe with the poll** (`.tmp/n682/probe-p9.txt`, 14:10:07 to 14:10:38 UTC, load 2.94 to 3.03; three runs each):
+
+| mode | GCs during the run | the longest GC | the ticker's longest gap |
+|---|---|---|---|
+| native, poll at 16384 | 115, 117, 118 | 0.009, 0.013, 0.012 s | 0.006, 0.004, 0.005 s |
+| native, yield without Gosched | 2, 2, 2 | 2.403, 2.287, 2.480 s | 2.403, 1.343, 2.220 s |
+| native, the countdown never at zero (the control) | 2, 2, 2 | 2.415, 2.424, 2.401 s | 2.413, 2.424, 2.400 s |
+| Go loop (nativeprobe go) | 122, 121, 119 | 0.018, 0.015, 0.016 s | 0.008, 0.006, 0.007 s |
+
+With the poll, the longest GC and the ticker's gap are those of the Go control. Without it, the stall is the loop's length.
+native-sample runs the first and the third as its `probe poll` row (with the poll the longest GC under 0.25 s, without it
+over 1 s).
+
+**The cost** (native-sample's benchmarks, before = 35ad4551f's emitter and loader, after = HEAD's, 9 runs each interleaved,
+milliseconds by `date +%s%N`, 14:10:56 to 14:11:12 UTC, load 3.21 to 3.57):
+
+| benchmark | before: median (min to max) | after: median (min to max) |
+|---|---|---|
+| k (loops, no call) | 208 (202 to 211) | 219 (216 to 223), +5 % |
+| b (a call in the innermost loop) | 666 (638 to 705) | 666 (614 to 710), 0 % |
+
+`/usr/bin/time`'s 7 runs (14:10:38 to 14:10:50 UTC, load 2.87 to 2.95) agree: k 0.20 against 0.22 s, b 0.61 against
+0.65 s, within its spread.
+
+**The proof:**
+- **native-sample** (14:11:18 UTC): 17 judged, 0 failed. The 15 rows of §10 and §11, plus two:
+  - `control no-poll`: `emit --no-poll` writes the back edges bare. The loader refuses the 6 functions with loops (main,
+    loops, gotos, arrays, bench, kernel: `poll: word 612 (b (imm -224)), a back edge to 2224, without its poll`), and the run
+    is the evaluator's.
+  - `probe poll`: with the poll, 118 GCs, the longest 0.003 s; without, 2 GCs, the longest 2.512 s.
+- **The torture slice** (the 62, every 25th) and **CR4a's 23** were rerun with the poll at 65536 (13:58:34 to 14:07:00
+  UTC): 62 of 62 and 23 of 23 as the evaluator, the rows of §10 unchanged, none refused at load, no yield (no loop there
+  reaches 65536 back edges in one entry). Both were rerun at 16384 (14:11:44 to 14:19:37 UTC): 62 of 62 and 23 of 23 again,
+the rows (status, native and refused units) identical to §10's, none refused at load, no yield.
+- **check** (8 samples, 46 controls), **enc** (60 checks) and **flat-sample** (5 judged): 0 failed (14:11:15 to 14:11:35
+  UTC).
+
+> **CR12-P10. The countdown across exits.** (a) Each entry sets the countdown again (as built). A loop with a call or another
+> exit in each iteration returns to Go every iteration, so it needs no yield, and the counter is reset by each exit. (b) The
+> countdown carried in the context across exits, so yields count back edges per stint in Go. **Recommendation: (a)**: every
+> exit is already a return to Go, and a call's step runs Go code with stack checks, so it is a safe point of its own.
+> **Carried: (a).**
