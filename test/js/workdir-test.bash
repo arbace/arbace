@@ -51,6 +51,12 @@ JSI_EXE=/bin/false "$root/bin/repr-js" roundtrip --work "$w/rt" "$w/rt.js" > "$w
   && ok "control: repr-js roundtrip refuses a foreign WORK.lists, its file kept" \
   || bad "repr-js roundtrip on a foreign WORK.lists: status $rc, files.tsv $(head -c 40 "$w/rt.lists/files.tsv"), $(tail -1 "$w/rt.out")"
 
+# bin/js page's OUT, the page it replaces: guarded as a --work is (the coordinator, 2026-12-17); refused before jsi or a tool runs
+mkdir -p "$w/app" "$w/pgout" && echo '{:entry "main.js"}' > "$w/app/page.edn" && echo '1;' > "$w/app/main.js" && echo keep > "$w/pgout/index.html"
+JSI_EXE=/bin/false "$root/bin/js" page "$w/app" "$w/pgout" --work "$w/pgwork" > "$w/pg.out" 2>&1; rc=$?
+[ $rc = 2 ] && [ "$(cat "$w/pgout/index.html")" = keep ] && [ ! -e "$w/pgwork" ] && grep -q 'not a check.s work directory' "$w/pg.out" \
+  && ok "control: bin/js page refuses a foreign OUT before it builds, its file kept" || bad "bin/js page on a foreign OUT: status $rc, $(tail -1 "$w/pg.out")"
+
 # every work directory of the crop's scripts cleared by the guard
 # (test/gate/workdir-scan.awk: "$work" whole, or under it in a block that neither guards it nor is given it; REVIEW-tools-1217 W3)
 left=$(awk -f "$root/test/gate/workdir-scan.awk" "$root"/bin/jsi "$root"/bin/repr-js "$root"/bin/js "$root"/bin/lib/jsi/*.bash "$root"/bin/lib/repr-js/*.bash 2>&1)
