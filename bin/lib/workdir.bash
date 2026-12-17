@@ -1,9 +1,9 @@
 # arbace_work_clear TOOL DIR: a check's work directory emptied for a new run, the guard every script whose --work names any
 # directory clears it by (2026-12-13: a check run from the main checkout with --work .tmp/c1 removed the C crop's fetched tarballs;
-# 2026-12-17, the user's ruling: guard every --work). DIR must be absent, empty, marked by an earlier run's .TOOL-work, hold one
-# of TOOL's files of the time before the mark, or lie under one of TOOL's own places, as it resolves (arbace_work_resolve); any
-# other is refused (status 2, one line naming TOOL), not removed. Cleared, DIR is made again and marked. TOOL's places and earlier
-# files are data: bin/lib/workdir-places.txt, read at each call (ARBACE_WORK_PLACES names another, for the test's fabricated tools
+# 2026-12-17, the user's ruling: guard every --work). DIR must be absent, empty, marked by an earlier run's .TOOL-work, or lie
+# under one of TOOL's own places, as it resolves (arbace_work_resolve); any other is refused (status 2, one line naming TOOL), not
+# removed (no file a run leaves makes a directory TOOL's: REVIEW-tools-1217 W2). Cleared, DIR is made again and marked. The places
+# are data: bin/lib/workdir-places.txt, read at each call (ARBACE_WORK_PLACES names another, for the test's fabricated tools
 # alone). Sourced by bin/lib/jsi/workdir.bash (jsi_work_clear: bin/jsi, bin/repr-js, bin/js) and bin/repr-asm (--arch arm64
 # object-roundtrip); test/gate/workdir-test.bash its control.
 
@@ -27,7 +27,6 @@ arbace_work_resolve() {
       own) rp=$(realpath -m -- "$root/$p")
            [ "$r" != "$rp" ] || { echo "$tool: $d is $p itself, the place of its checks' work: not cleared; name a directory under it" >&2; return 2; }
            [ "${r#"$rp/"}" = "$r" ] || ok=1 ;;
-      earlier) [ ! -e "$r/$p" ] || ok=1 ;;
     esac
   done < "${ARBACE_WORK_PLACES:-$root/bin/lib/workdir-places.txt}"
   if [ -z "$ok" ] && [ -d "$r" ] && [ -n "$(ls -A "$r")" ] && [ ! -e "$r/.$tool-work" ]; then

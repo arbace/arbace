@@ -1,8 +1,8 @@
 #!/bin/bash
 # bin/lib/workdir.bash's arbace_work_clear, the guard on a check's --work (2026-12-17, the user's ruling: guard every --work), for
 # each TOOL of bin/lib/workdir-places.txt: a directory that holds something its checks did not put there is refused and kept (the
-# negative control), an absent, empty or marked one cleared and marked, one holding an earlier run's file cleared, TOOL's own
-# places cleared as they are; no `script` of the data removes "$work" another way, each `site` calls the guard; and repr-asm's
+# negative control), an absent, empty or marked one cleared and marked, one holding a run's generic file (files.tsv) refused, TOOL's
+# own places cleared as they are; no `script` of the data removes "$work" another way, each `site` calls the guard; and repr-asm's
 # object-roundtrip refuses a foreign --work before it reads or builds anything (its control end to end); and test/js/workdir-test.bash
 # runs within it (bin/gate-tests runs test/gate/*-test.bash alone). No build: seconds.
 # Usage: test/gate/workdir-test.bash
@@ -32,6 +32,14 @@ for t in $tools; do
     mkdir -p "$w/$t/marked-$o" && : > "$w/$t/marked-$o/.$o-work" && echo x > "$w/$t/marked-$o/f"
     if arbace_work_clear "$t" "$w/$t/marked-$o" 2> /dev/null; then bad "$t: a directory marked by $o was cleared"; else ok "$t: a directory marked by $o refused"; fi
   done
+  # the negative control of REVIEW-tools-1217 W2: a generic name another tool or an agent's scratch also holds (main's
+  # .tmp/origins-1214 holds files.tsv beside its reports) makes no directory outside TOOL's own places TOOL's
+  for f in files.tsv rows.tsv objrt.tsv; do
+    mkdir -p "$w/$t/generic-$f" && : > "$w/$t/generic-$f/$f" && echo keep > "$w/$t/generic-$f/REPORT.md"
+    if arbace_work_clear "$t" "$w/$t/generic-$f" 2> /dev/null; then bad "$t: a directory holding $f and a report was cleared"
+    elif [ -f "$w/$t/generic-$f/REPORT.md" ]; then ok "$t: control: a directory holding $f and a report refused, kept"
+    else bad "$t: a directory holding $f: refused, but its report is gone"; fi
+  done
   # absent, empty, marked: cleared and marked
   arbace_work_clear "$t" "$w/$t/absent" && [ -e "$w/$t/absent/.$t-work" ] && ok "$t: an absent directory made and marked" || bad "$t: an absent directory"
   mkdir -p "$w/$t/empty" && arbace_work_clear "$t" "$w/$t/empty" && [ -e "$w/$t/empty/.$t-work" ] && ok "$t: an empty directory marked" || bad "$t: an empty directory"
@@ -40,8 +48,6 @@ for t in $tools; do
   while read -r tt k p _; do
     [ "$tt" = "$t" ] || continue
     case $k in
-      earlier) d=$w/$t/earlier-${p//\//_}; mkdir -p "$d" && : > "$d/$p" && echo x > "$d/a" && arbace_work_clear "$t" "$d" && [ ! -e "$d/a" ] \
-                 && ok "$t: an earlier run's from before the mark ($p) cleared" || bad "$t: a directory with $p" ;;
       own) d=$root/$p/workdir-test.$$; owns+=("$d"); mkdir -p "$d" && echo x > "$d/f" && arbace_work_clear "$t" "$d" && [ ! -e "$d/f" ] \
              && ok "$t: under $p: cleared" || bad "$t: under $p" ;;
       script) l=$(grep -n 'rm -rf "\$work"' $root/$p)

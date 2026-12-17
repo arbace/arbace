@@ -26,8 +26,10 @@ jsi_work_clear "$w/absent" && [ -e "$w/absent/.jsi-work" ] && ok "an absent dire
 mkdir -p "$w/empty" && jsi_work_clear "$w/empty" && [ -e "$w/empty/.jsi-work" ] && ok "an empty directory marked" || bad "an empty directory"
 echo x > "$w/absent/rows.out" && jsi_work_clear "$w/absent" && [ ! -e "$w/absent/rows.out" ] && [ -e "$w/absent/.jsi-work" ] \
   && ok "a marked directory (an earlier run's) cleared" || bad "a marked directory"
-mkdir -p "$w/old" && : > "$w/old/rows.tsv" && echo x > "$w/old/a" && jsi_work_clear "$w/old" && [ ! -e "$w/old/a" ] \
-  && ok "an earlier run's from before the mark (rows.tsv) cleared" || bad "a directory with rows.tsv"
+# REVIEW-tools-1217 W2: files.tsv or rows.tsv, generic names, make no directory outside the crop's places its own
+mkdir -p "$w/old" && : > "$w/old/files.tsv" && echo keep > "$w/old/REPORT.md"
+jsi_work_clear "$w/old" 2> /dev/null; rc=$?
+[ $rc = 2 ] && [ -f "$w/old/REPORT.md" ] && ok "control: a directory holding files.tsv and a report refused, kept" || bad "a directory with files.tsv: status $rc"
 
 # the crop's own places: repr-js's as jsi's
 mkdir -p "$own" && echo x > "$own/f" && jsi_work_clear "$own" && [ ! -e "$own/f" ] && ok "under .tmp/repr-js: cleared" || bad "under .tmp/repr-js"
