@@ -4573,6 +4573,7 @@ The results (2026-12-17, this host, `bin/core-kernel clojure-sample --no-twin`; 
 | arbace.core.protocols | 14, 0 | 10, 5 | 34 | 23,745 (23,745 + 0 + 0) | 23,745 | no test file | 3 of 3 |
 | arbace.instant | 29, 0 | 23, 6 | 29 | 9,658 (9,372 + 286 + 0) | 9,658 | no test file | 3 of 3 |
 | arbace.uuid | 3, 0 | 1, 2 | 3 | 770 (753 + 17 + 0) | 770 | no test file | 3 of 3 |
+| arbace.template | 2, 0 | 2, 0 | 2 | 2,365 (1,819 + 546 + 0) | 2,365 | no test file (arbace.test's judge its macro through `are`) | 3 of 3 |
 | arbace.java.io | 58, 0 | 22, 6 | 124 | 46,488 (46,052 + 436 + 470) | 46,488 | 15 tests, 115 pass (record 15, 115, 0, 0), each the same | 3 of 3 |
 
 Phase 2's namespaces under the new check (each verdict and control as before; more probes, from the calls the test files make
@@ -4583,7 +4584,9 @@ its three readers and parse-timestamp; Dates, Calendars in three zones and Times
 and print-dup into a fresh writer each, whose text is part of the outcome; the constructors' fields; civil days); arbace.uuid's
 UUID texts, valid and not, and UUIDs printed by print-method and print-dup; arbace.java.io's coercible values (paths, file and
 http URLs and URIs, Files), its streams, readers and writers made anew (copied from and to, in its options' encodings and buffer
-sizes), files made, copied, read and deleted in the working directory, its options. An instant's
+sizes), files made, copied, read and deleted in the working directory, its options; arbace.template's argument vectors (repeated,
+a keyword, a list), expressions with nested binding forms, and values in and out of step with them (do-template with an empty
+argument vector not: `(partition 0 values)` is endless on both sides). An instant's
 canonical text is its time (and nanoseconds, zone), a UUID's, a file's, a URL's their text.
 
 The controls: arbace.core.protocols: seq-reduce's first made second (366 probes), the first `reduced?` test made a truth test (270),
@@ -4592,7 +4595,8 @@ print-calendar's roots swapped (2,256), the unit's first quot (print-date's hour
 default-uuid-reader's string? made keyword? (15), print-dup's defmethod made print-method's (365: print-dup's method missing),
 print-method's text's first part made nil (4). arbace.java.io: as-relative-path's isAbsolute made isHidden (4; test-as-relative-path's
 verdict moves), make-reader's calls made make-writer's (70; four tests' verdicts, slurp's among them), the default encoding UTF-8
-made UTF-16 (12; test-as-file's).
+made UTF-16 (12; test-as-file's). arbace.template: apply-template's zipmap made hash-map (170), the assertion `vector?` made
+`sequential?` (72), do-template's partition made partition-all (234).
 
 ### 21.10 Decisions phase 3 adds (CR9-29 to CR9-36), not taken: what is built carries the recommended option
 
