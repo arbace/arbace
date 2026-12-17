@@ -3259,3 +3259,240 @@ at the checkout's key itself: it computes that key for the hello already, and th
   without a setting, but which executable serves changes with the store's contents, silently (against A3's "no read silently
   changes path").
 - *Recommended: (a)*, then (b) if the REPL is to attach compiled programs routinely. Carried: (a).
+
+## 20. CR8: the boundary dialect, and bzip2's bridge rewritten on it
+
+CR8 of doc/core/PLAN.md §5, after the user's D4 (2026-12-17 ~13:47 UTC; queue 685): **CRS4 (b)**, interface types at
+boundaries, values CR6's encoding carries, so that CR8's boundary and CR10's pipe share one vocabulary; **CRS5 (b)**, adapters
+generated per signature, keyed by the declaration's unit; **CRS6 (a)**, handles in a boundary's table, `own` (freed explicitly)
+and `borrow` (released when the call that lent it returns), pinned byte arrays the zero-copy case; **CRS10 (b)**, per-side
+encodings, the boundary's string type WTF-8 beside a separate bytes type, a defined trap when a crop that requires scalar values
+receives a lone surrogate; **CRS11 (a)**, Go's memory model, with boundary operations declaring the locks they hold and release.
+(§18 and §19 are CR7's, queue 684, written beside this.) This section is the dialect's design (§20.1-§20.8), written before the
+bridge, and its decisions (§20.9). **Nothing in a DECISION block is taken**: what is built carries the recommendations, marked
+with their names.
+
+### 20.1 The parts
+
+- **A world** is one side of a boundary: a crop's code on its runtime. The flat world here is a flat-dialect unit (§10) on CR3's
+  evaluator (`go/arbace/coreflat` over ci's program and crt's memory, §12), with one C thread; a managed world is a crop's
+  runtime on Go's heap (Go's own values; si's `arbace/scm`).
+- **The boundary unit** is a kernel unit (§2) of the dialect `bound`: the worlds, their locks, the resources, and each function
+  that crosses, imported (a managed world calls a flat function) or exported (a flat world calls a managed procedure), with its
+  signature in interface types (§20.2). It holds declarations only; it names the flat world's functions by symbol, as units name
+  each other (§6, §16.8).
+- **The adapters** are generated from the boundary unit, one a signature (§20.4): first as core forms (an adapter unit of `bound`
+  operations: `bound.lower`, `bound.handle`, `bound.pin`, `bound.foreign-call`, `bound.lift`), then as Go forms from those
+  operations, in `go/arbace/corebound/adapters.ae`, which the generator's text must equal byte for byte (as `table.ae` holds
+  the flat dialect's bodies, §12.1).
+- **The runtime**, `go/arbace/corebound` (hand-written Go forms): the boundary's table of handles (§20.5), its locks (§20.7), the
+  strings' checks (§20.6), pinning, views of flat resources, and the flat world's calls with a fault turned into a trap.
+- **A program across worlds** is one core program: a text of units (§16.8), the flat world's unit, the boundary unit and each
+  managed world's unit, read by `k/read-units`, each a kernel unit.
+
+### 20.2 Interface types (CRS4 (b))
+
+Interface types are plain data (§1), so a signature and a value are what the kernel prints and CR6 encodes; the same forms are
+what CR10's pipe would carry between processes. The component model's types, with CRS10's strings:
+
+| type | values (as data) | lowered to the flat world (its classes, §10.2) |
+|---|---|---|
+| `bool` | `true`, `false` | i64: 0 or 1 |
+| `s8` `s16` `s32` `s64` `u8` `u16` `u32` `u64` | an integer in the type's range (`u64` past 2^63 a big integer) | i64, the value's bits; a value out of range is refused when lowered, a flat result wrapped to the width when lifted (C's int result bits, as `clib`'s glue converts them) |
+| `f32` `f64` | `(float "1.5" f64)`, the kernel's float attribute (§1: a double is no kernel datum) | f64 |
+| `char` | `(char N)`, N a Unicode scalar value | i64 |
+| `string` | a string: WTF-8 (§20.6) | i64 i64: the address and the length in bytes of a copy in flat memory, NUL-terminated, freed when the call returns |
+| `cstring` | a string, received from the flat world | i64: the address of NUL-terminated bytes, read as WTF-8 when lifted |
+| `bytes` | `(bytes "HEX")` (CR8-B5) | i64 i64: a copy's address and length, freed when the call returns |
+| `(pinned bytes)` | the same | i64 i64: the managed byte array itself mapped into flat memory for the call (zero copy, CRS6), unmapped when the call returns; the flat code's writes are the managed array's |
+| `(own R)`, `(borrow R)` | `(handle R N)`, N the handle's word (§20.5), meaningful in its table only | i64: for a flat resource the address its cell holds; for a managed resource the handle's word |
+| `(list T)`, `(tuple [T ...])`, `(record [[NAME T] ...])`, `(option T)`, `(result T E)`, `(enum [NAME ...])` | a vector; a map; `nil` or the value; `[:ok V]` or `[:err E]`; a keyword | not lowered yet: no import of this stage takes one (§20.8) |
+
+A signature is `(fn [PARAM-TYPES] [RESULT-TYPES])` over these, the same shape as the kernel's function types (§5), written in a
+`bound.import`'s or `bound.export`'s `:sig`. On the representation side the handle's type is `type/handle`, written
+`(dialect-type "type" "handle" {:kind own :resource "R"})` (or `borrow`): the type an adapter's block argument has (§20.4).
+
+### 20.3 The boundary unit's operations (`test/core/bound.edn`)
+
+| operation | family | attributes |
+|---|---|---|
+| `bound.world` | definition | `:sym_name`, `:crop` (`:c`, `:go`, `:scheme`, ...), `:strings` (the world's string representation: `:wtf8`, `:scalar` (scalar values required: Scheme's characters, Rust's `&str`), `:utf16`, `:bytes`), `:unit` (the unit holding its code, by its `:source` name), `:threads` (`:one` for a flat world's one C thread) |
+| `bound.lock` | definition | `:sym_name` (`"c/thread"`, `"py/gil"`, `"scheme/machine"`), `:order` (an integer: locks are taken in ascending order only, §20.7), `:world` |
+| `bound.resource` | definition | `:sym_name`; `:world`, the world it lives in: a flat resource is bytes of flat memory (`:size`, `:new` and `:drop` the flat functions that make and free it, `:zero` true when made zeroed), a managed one is an object of its world (a Scheme procedure) |
+| `bound.import` | definition | `:sym_name` (the flat function), `:world` (the flat world), `:from` (the calling world), `:decl` the declaration's unit name (`[:fn "BZ2_bzCompress"]`, §16.8) and `:decl-key` its by-name key, `:sig`, `:c.types` (the C types, for the printers; the node program carries none), `:adapter` (the signature's adapter, §20.4), `:locks` (§20.7) |
+| `bound.export` | definition | `:sym_name` (the name the flat world calls, a native of its program), `:world` (the managed world that answers), `:sig`, `:adapter`, `:locks` |
+| `bound.side` | definition | `:world`, `:crop`, `:forms`: a managed world's code as its crop's own forms (Scheme's core forms, doc/scheme/SPEC.md §5), run by its crop's evaluator, until the crop is lowered onto the core (Scheme: CR7) |
+| `bound.adapter` | definition, one region | `:sym_name` (the adapter's name, a function of its signature), `:sig`, `:dir` (`:import`, `:export`); its region the adapter's operations (§20.4) |
+| `bound.lower` | value (place for `string`, `bytes`: it writes flat memory) | `:itype`: an interface value written as flat values (the component model's `canon lower`) |
+| `bound.lift` | value | `:itype`: flat values read as an interface value (`canon lift`), for the receiving world (`:strings`, §20.6) |
+| `bound.handle` | place, resource `:handles` | `:op` (`:new`, `:get`, `:drop`, `:lend`), `:kind` (`own`, `borrow`), `:resource` |
+| `bound.pin` | place, resource `:pins` | a byte array mapped into flat memory for the call |
+| `bound.foreign-call` | place, `:effects :unknown` | `:callee`: the call into the other world |
+
+`bound.lift`, `bound.lower` and `type/handle` were the three candidates no crop's head lowers to (INVENTORY §2): they are the
+boundary's own, and every adapter has them.
+
+### 20.4 Adapters per signature, keyed by the declaration's unit (CRS5 (b))
+
+- **One adapter a signature.** The generator (`arbace.kernel.bound`) groups a boundary unit's imports and exports by `:sig`
+  and gives each group one `bound.adapter`, its name a function of the signature (`imp_h_s32_s32_s32__s32`), its region one
+  block whose arguments are the signature's parameters in representation types (a handle `type/handle`, an integer `i64`, a
+  string or bytes the managed side's reference) and whose operations are, in order: each parameter lowered (`bound.handle :get`
+  for a handle, `bound.lower` for a scalar, a string or bytes, `bound.pin` for pinned bytes), the `bound.foreign-call` with
+  the lowered values, each result lifted (`bound.lift`), `core.return`. An export's adapter is the mirror: the flat values
+  lifted for the managed world, its procedure called, the result lowered.
+- **The adapter unit** (`(core/unit {:source {:crop :bound :adapters NAME}})`) is generated, committed beside the boundary unit
+  and checked byte for byte; the Go forms are generated from its operations, one template an operation (as §12.1's bodies, a
+  second reading of the same forms), into `go/arbace/corebound/adapters.ae`, also checked byte for byte.
+- **Keyed by the declaration's unit.** An import's `:decl` names the flat function's declaration unit, `[:fn NAME]` (the
+  `core.func` command, §16.8), and `:decl-key` records its by-name key. The checker splits the flat world's program into its
+  units (`arbace.kernel.units/split`), computes each named declaration's by-name key, and refuses an import whose key moved
+  (a stale adapter), and an import whose function has no declaration. The key does not move when the body (`[:code NAME]`)
+  moves: an edit of bzip2's `compress.c` keeps every adapter. A signature's flat classes are checked against the code's
+  parameters (the `core.code`'s entry block's arguments, by class), since the declaration holds the name alone.
+
+### 20.5 Handles (CRS6 (a))
+
+- **The table.** A boundary has one table of cells; a cell holds a resource's name, its kind (`own` or `borrow`), its object
+  (a managed world's value) or its flat address and size, and a generation. A **handle** is one 64-bit word, the cell's index in
+  the low 32 bits and its generation in the high 32 (CR8-B4): a freed cell's next handle has another generation, so a handle
+  kept past its release is told from the cell's later handle. The table is a root of Go's heap: an object a flat world holds by
+  handle stays alive until the handle is released.
+- **`own`** handles are made by `bound.handle :new` (a flat resource's `:new` function called, or a managed object entered) and
+  freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `bound: own
+  handle N (R) freed twice`.
+- **`borrow`** handles are lent by an adapter for one call (`bound.handle :lend`: a managed object passed to a flat function, a
+  flat resource passed by `borrow`), and every borrow a call lent is released when that call returns, normally or by a trap.
+  **A borrow used after its call returned is a defined trap**: `bound: borrow handle N (R) used after its call returned`. A
+  borrow is never dropped (`bound: borrow handle N (R) cannot be dropped: it is released when its call returns`).
+- **Pinned bytes** (`(pinned bytes)`, or a pin held by an `own` handle across several calls): a managed byte array's own memory
+  mapped into flat memory as a slab of its own (crt's slabs are Go slices: `pyctypes`' `mapGo`, queue 261), no copy; unmapped
+  when its call returns or its handle is dropped. No Go pointer is stored in flat memory (CR4b-Q7): the flat world holds an
+  address of its own address space.
+- **Views** (`bound/view`): a managed world reads and writes a flat resource only through its handle, within the resource's
+  size (`bound: view of R: offset 80 + 4 past its 80 bytes`); a pointer to another resource is stored by its handle
+  (`StoreAddr`), never by a number the managed side computed.
+- **Every use is checked**: a handle of another resource, of a freed cell or of another generation is refused with its message.
+  A use costs one bounds-checked slice index and two compares.
+
+### 20.6 Strings (CRS10 (b))
+
+- **The boundary's string is WTF-8** (§16.4's rule): UTF-8, an unpaired surrogate written as the three bytes its code unit
+  would take, a pair always one four-byte code point. A crop's own representation stays its own (per-side encodings): Go's and
+  pyi's strings are WTF-8 already, Java's and JavaScript's UTF-16 (transcoded at the boundary, losslessly both ways), Scheme's
+  and Rust's scalar values. `bytes` is a separate type: bytes are never validated.
+- **Lifting a string checks it**: malformed bytes (not WTF-8: an invalid sequence, an overlong form, a pair written as two
+  halves) are a defined trap, `bound.lift: string: malformed WTF-8 at byte N`.
+- **A lone surrogate into a world that requires scalar values** (`:strings :scalar`) is a defined trap, CRS9 (b)'s rule for a
+  result with no meaning: `bound.lift: a lone surrogate U+D800 at byte N of a string for WORLD, which requires Unicode scalar
+  values` (CR8-B7). A world of `:wtf8` or `:utf16` receives it unchanged.
+
+### 20.7 Locks (CRS11 (a))
+
+- **The boundary's locks** are declared by `bound.lock`, each with an `:order`. Every import and export declares
+  `:locks {:held [L ...] :enter [[:acquire L] ...] :exit [[:release L] ...]}`: the locks its caller must hold, and the events
+  its adapter performs before and after the call (oicapi's rule made general: go/arbace/oicapi/threads.ae).
+- **The checker** (static, over the boundary unit) runs each operation's events from its `:held` set: an `:acquire` of a lock
+  held, or of a lock whose order is not above every lock held (the deadlock rule: oicapi's "no goroutine waits for the
+  interpreter's lock while its C thread holds the baton"), a `:release` of a lock not held, and, at the end, a lock acquired
+  and not released (`bound.import F: lock L acquired and not released`) or a held lock released and not taken again, are each
+  refused.
+- **The runtime** performs the events (a lock a `sync.Mutex`) and checks `:held` at each call (`bound: F called without lock
+  L held`), so a program that breaks the declaration traps where it breaks it.
+- A place shared by two worlds runs under Go's memory model, whatever each world declares (the ruling); the bzip2 boundary
+  shares none (its resources are reached through handles, its calls serialised by `c/thread`), so no difference is recorded yet.
+
+### 20.8 The bridge: pyi's bzip2 through `clib`, on the boundary (CR8-B1 (a))
+
+Today `go/arbace/clib` loads bzip2's node program (`go/arbace/clib/bzip2`, ci's builder's output with musl's parts) into a ci
+program, and `go/arbace/pybz2` (Modules/_bz2module.c over pyi's objects) calls its functions by name with integer arguments,
+reads and writes the `bz_stream`'s fields at offsets, copies the bytes in and out, and holds the GIL around every call. On the
+boundary:
+
+- the flat world is the same node program **raised into a flat unit** (`arbace.kernel.c/raise`, §10) and run by **CR3's
+  evaluator** (`coreflat.LoadText`), its static initializers run and musl initialized as `clib.Open` does;
+- the boundary unit `test/core/bound/bzip2.core` declares the worlds (`c`, `go`), the locks (`py/gil` 1, `c/thread` 2), the
+  resources (`bz_stream`, 80 bytes zeroed, made by `malloc` and freed by `free`; `buf`, flat bytes; `pin`, a pinned array) and
+  the seven imports the module calls (`BZ2_bzCompressInit`, `BZ2_bzCompress`, `BZ2_bzCompressEnd`, `BZ2_bzDecompressInit`,
+  `BZ2_bzDecompress`, `BZ2_bzDecompressEnd`, `pybz2_layout`), each `(borrow "bz_stream")` where the C takes a `bz_stream *`;
+- the glue holds a `bz_stream` by an `own` handle, writes its fields through a view, gives `next_in` and `next_out` as the
+  addresses of pinned arrays (the managed input and output blocks themselves, where `clib` copies), and drops the handle once
+  `BZ2_bz*End` has run.
+
+What is not on the boundary yet: `go/arbace/pybz2` itself still calls `clib` (moving it is the main host's step, §20.10's list),
+and the aggregate types (lists, records) wait for an import that takes one.
+
+### 20.9 Decisions for the user (CR8-B1 to CR8-B12)
+
+**DECISION CR8-B1: which bridge.**
+- (a) **pyi's bzip2 through `clib`**: a library with its own tests (bzip2 1.0.8's `make test`: three samples compressed at
+  levels 1-3 and three decompressed, one in small mode, each compared byte for byte with the tarball's), a node program already
+  committed (`go/arbace/clib/bzip2`), a glue of seven functions, one C thread under one lock; its C API proxies already behave as
+  `borrow` (the brief). The flat world runs on CR3's evaluator as it is.
+- (b) hsi's `cprog`: a C program loaded beside Haskell's RTS, its objects named by identity words that are never released
+  (cprog.ae 351-377), its foreign calls through hsi's table, its threads hooked into the RTS's scheduler: the rewrite would
+  carry hsi's machine along, and its tests are Haskell programs (hsi's records), not the library's.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B2: the managed side of the rewritten bridge.**
+- (a) **The boundary's Go side** (the glue's half in Go, as pybz2 is): the light proof's glue calls the generated imports; pybz2
+  moves onto them at the main host's run, test_bz2 judged there.
+- (b) pybz2 rewritten now on the boundary, test_bz2 (102 methods) its only proof: the VM cannot run it (32 minutes on goi,
+  a compiled pyi heavy).
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B3: a flat resource held by a managed world.**
+- (a) **A cell of the same table holding the flat address** (the component model's resources in both directions): the
+  managed side never holds a raw address; its uses are checked (§20.5).
+- (b) Raw addresses as `clib` gives them: no check, no table for flat objects.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B4: a handle's word.**
+- (a) **The index in the low 32 bits, a generation in the high 32**: a handle kept past its release is refused even when its
+  cell was reused.
+- (b) The index alone: a stale handle may name the cell's next object.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B5: bytes as data.**
+- (a) **The form `(bytes "HEX")`** in container 1: plain data the kernel prints and CR6 encodes today.
+- (b) A new value tag for a byte string (container 2): smaller, a container version.
+- *Recommended: (a)*, (b) when a pipe carries megabytes of bytes.
+
+**DECISION CR8-B6: when a borrow is released.**
+- (a) **When the call that lent it returns** (normally or by a trap), every borrow it lent; a use afterwards a defined trap.
+- (b) Reference counts, as pyi's C API proxies: released at the count's zero, so a flat world may keep one by counting.
+- *Recommended: (a)*: the ruling's `borrow`; a flat world that keeps a managed object asks for an `own` handle.
+
+**DECISION CR8-B7: a lone surrogate where scalar values are required.**
+- (a) **A defined trap at the lift**, its message naming the code unit, its byte offset and the receiving world.
+- (b) Each lone surrogate replaced by U+FFFD (lossy, never a trap).
+- *Recommended: (a)*, the ruling's.
+
+**DECISION CR8-B8: how locks are declared and checked.**
+- (a) **Per operation, `:held`, `:enter`, `:exit`; checked statically (balance and order) and performed and checked at run
+  time.**
+- (b) At run time only.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B9: the mixed program's managed world.**
+- (a) **C + Scheme**: Scheme's side as si's core forms (doc/scheme/SPEC.md §5) in a `bound.side` unit, run by si's evaluator
+  (`arbace/scm`) in the same process as CR3's evaluator, until CR7 lowers Scheme onto the core (its §18-§19).
+- (b) C + Clojure: Clojure's runtime on Go is jrt and the whole compiled executable (heavy on this VM).
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B10: where the adapters are generated.**
+- (a) **One adapter unit a boundary unit, and one Go file for every boundary unit** (`adapters.ae`), each checked byte for byte.
+- (b) A Go package a boundary unit.
+- *Recommended: (a).* Carried.
+
+**DECISION CR8-B11: the C types of a signature.**
+- (a) **Declared in the boundary unit** (`:c.types`), the flat classes checked against the code's parameters: the node
+  program carries no C type.
+- (b) Taken from CR4a's structured unit (the checker's types) of the library's header.
+- *Recommended: (a) now, (b)* when a boundary is raised from a header rather than written.
+
+**DECISION CR8-B12: the boundary in the gate.**
+- (a) **Its own step, `core-bound`, `:full`** (`bin/core-kernel bound-sample`: the checker, the generated files, the library's
+  tests both ways, the mixed program and the controls), as `core-attach` is.
+- (b) Inside `core-kernel`'s default run.
+- *Recommended: (a).*
