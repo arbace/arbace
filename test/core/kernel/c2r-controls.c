@@ -3,8 +3,10 @@
    ci's); each fault arbace.kernel.c2r's C2R_FAULT plants breaks one line of it, refused by the judge it names: a plain + the
    overflow checks catch (wrap), a pointer moved by bytes (ptr), p++ as ++p (post), a struct copied by reference (copy), a
    static mut's writes dropped (static), a call's arguments unbound, in Rust's order (order), do { } while (0) looping (loop), a
-   layout line's offset one off (the layout judge), a goto of the dispatch tier landing at the wrong state (dispatch). */
+   layout line's offset one off (the layout judge), a goto of the dispatch tier landing at the wrong state (dispatch). A
+   variadic call's argument C promotes passed with no cast (va-promote): rust-front's front refuses it, rustc's E0617 (G15). */
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 struct pair { int a; long b; };
@@ -29,6 +31,7 @@ static int disp(int n) {
 out:
   return r;
 }
+static int vsum(int n, ...) { va_list ap; int s = 0; va_start(ap, n); while (n-- > 0) s += va_arg(ap, int); va_end(ap); return s; }
 
 int main(int argc, char **argv) {
   int big = INT_MAX - 2 + argc, w, x, n = 0, d;
@@ -53,5 +56,6 @@ int main(int argc, char **argv) {
   printf("loop %d\n", n);
   printf("pair %d %ld\n", (int) sizeof(struct pair), t.b);
   printf("dispatch %d %d\n", disp(argc + 2), disp(0));
+  printf("va %d\n", vsum(2, (short) argc, (char) 3));
   return argv[0] == 0;
 }

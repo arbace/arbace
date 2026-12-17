@@ -1819,6 +1819,29 @@ no hoisting into statements as Go needs.
   - *Checks.* Fixture test/core/kernel/c2r-dispatch.c covers a goto into a loop's body with its locals (one addressed), Duff's
     device, a computed goto through a static table and a local compared, jumps out of a statement expression, and crossing
     regions. Control `dispatch-state` (a goto to a C label lands at the next state) is caught by the run.
+- **Variadics** (round 10, over G6 and G15, §15.5). ci's `va_list` is one pointer (`typedef void *__builtin_va_list`, repr/c),
+  passed and copied by value, `va_arg` reading the 8-byte slot it points at and advancing it; Rust's is `core::ffi::VaList`,
+  whose clone is `va_copy` and whose drop is `va_end`. A C object is a va_list by its declared type's name (`va_list`,
+  `__gnuc_va_list`, `__isoc_va_list`, `__builtin_va_list` and the program's typedefs of them: the checker's type is `void *`).
+  - A variadic definition is `unsafe extern "C" fn f(n: i32, c2r_va: ...)` (Rust's rule for a C-variadic function; `c2r_va` a
+    reserved name, a C name `c2r_va` suffixed `_`), V by the call graph, its calls in unsafe blocks.
+  - A va_list local is `let mut ap: core::ffi::VaList;`, declared with no value (it has no zero), a va_list parameter `ap:
+    core::ffi::VaList` (of the program's functions and of libc's: musl's `vprintf`, `vsnprintf` and kin in the extern block).
+  - `va_start(ap, n)` is `ap = c2r_va.clone();` (a second `va_start` after `va_end` another such assignment); `va_copy(aq, ap)`
+    is `aq = ap.clone();`; `va_end` prints nothing (the old value's drop at the next assignment or the scope's end is `va_end`).
+  - A va_list read as a value, an argument to a va_list parameter above all, is its clone (`vprintf(fmt, ap.clone())`): ci
+    passes the pointer by value, so the callee's `va_arg` never moves the caller's list, and the clone keeps that in Rust with
+    no liveness analysis.
+  - `va_arg(ap, T)` is `unsafe { ap.next_arg::<T>() }`, an operation with an effect (bound in ci's order among a call's
+    arguments, read once where its value is dropped). T is a type `next_arg` takes (`VaArgSafe`): `i32`, `u32`, `i64`, `u64`,
+    `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
+    after the promotions), an aggregate, a function pointer, a va_list behind a pointer, in a struct or in a static, a va_list
+    converted, compared, passed to a `...` or to a parameter of another type, and the address of a function with a va_list
+    parameter are refused, classed `c2r-va`.
+  - The callers' arguments past the fixed ones are the unit's promoted values (`num.conv`, as for printf): `c as i32`, `f as
+    f64`, a constant suffixed (`2.5f64`); rustc refuses a missing cast (E0617, G15), as the front does, the control
+    `va-promote`. A struct passed to `...` stays not yet (VaList cannot read it back).
+  - Fixture: test/core/kernel/c2r-variadic.c.
 
 ### 15.4 The runtime and the memory
 
@@ -1980,8 +2003,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   the integers narrower than c_int with E0617; a VaList by value to a Rust and to an `extern "C"` function; clone as va_copy,
   the original unmoved) runs in both; s21 (musl's vprintf of the definition's VaList, of a copy, and of one forwarded through a
   Rust function's parameter) runs std-linked, its output the format's text, and aborts in the no_std mode, where vprintf is the
-  abort stub (G7). c2r still refuses a variadic definition before printing (`:variadic-definition`); its printing is a later
-  round's.
+  abort stub (G7). c2r prints variadic definitions since round 10 (§15.3's variadics: test/core/kernel/c2r-variadic.c runs
+  equal); its refusals are classed `c2r-va`.
 - **G15, closed** at 9704797e3 (found with G6, 2026-12-17): an argument C's default argument promotions would widen, passed to a
   C-variadic function without its cast (`first(1, x)` with `x: f32`), which rustc refuses (E0617, rustc_hir_typeck's
   check_argument_types: f16 and f32 to be cast to c_double; i8, i16 and bool to c_int; u8 and u16 to c_uint; a function item to a
