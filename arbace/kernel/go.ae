@@ -39,6 +39,7 @@
             [arbace.go.check.load :as ld]
             [arbace.go.check.env :as e]
             [arbace.go.check.types :as t]
+            [arbace.go.check.const :as cc]
             [arbace.repr.go.print :as rp])
   (:import [java.io File]
            [java.util IdentityHashMap]))
@@ -683,6 +684,37 @@
             [(into (:ops p) o) rs])))
       :else (refuse (if n :shape :typed) "no expression of head " (pr-str (first f)) (when n (str " (" (:op n) ")"))))))
 
+(defn- const-val
+  "The value of constant node n as the unit writes it (CR11-G18 (a)), or nil: at an integer type an integer (beyond a long
+  (core.go/int TEXT)), at a float type a double (core.go/double), at a complex type [:c RE IM], a string or a boolean as itself."
+  [n]
+  (when (and (map? n) (= :constant (:mode n)) (not= :unknown (:val n)) (some? (:val n)))
+    (let [v (:val n) ty (:type n) b (when ty (t/basic (if (t/untyped? ty) (t/default-type ty) ty)))
+          int* (fn [x] (let [i (if (integer? x) x (cc/int-val x))]
+                         (cond (nil? i) nil
+                               (<= Long/MIN_VALUE i Long/MAX_VALUE) (long i)
+                               :else (list 'core.go/int (str (biginteger i))))))
+          dbl (fn [x] (enc (double (cc/to-double x))))]
+      (cond
+        (or (string? v) (boolean? v)) v
+        (nil? b) nil
+        (t/integer-type? b) (int* v)
+        (t/float-type? b) (if (cc/complex? v) (dbl (cc/re-part v)) (dbl v))
+        (t/complex-type? b) (let [z (cc/complex-val v)] [:c (dbl (nth z 1)) (dbl (nth z 2))])
+        :else nil))))
+
+(defn- with-val
+  "Operations ops with :val v on the one whose results hold r."
+  [ops r v]
+  (let [i (last (keep-indexed (fn [i o] (when (some #(= r %) (nth o 1)) i)) ops))]
+    (if (nil? i)
+      ops
+      (let [o (nth ops i) ps (vec (partition 2 (drop 4 o)))
+            ps (if (some #(= :attrs (first %)) ps)
+                 (mapv (fn [[kk vv]] (if (= :attrs kk) [kk (assoc vv :val v)] [kk vv])) ps)
+                 (conj ps [:attrs {:val v}]))]
+        (assoc (vec ops) i (apply list (concat (take 4 o) (apply concat ps))))))))
+
 (defn lower-expr
   "An expression form: [OPS RESULTS], want 1, N (a binding of N targets) or :stmt (as many as it gives). An implicit conversion
   to an interface (the checker's convert-iface) is an obj.box {:iface T :implicit true} of the value."
@@ -690,7 +722,9 @@
   (binding [*line* (line-of f)]
     (let [v (view f)
           _ (when (and v *used*) (.put ^IdentityHashMap *used* (:outer v) true))
-          [ops rs] (binding [*cur* [f v] *parent* f] (lower-expr* env f want))]
+          [ops rs] (binding [*cur* [f v] *parent* f] (lower-expr* env f want))
+          ;; a constant's value (CR11-G18 (a)): :val on the operation of its value, at its type
+          ops (if-let [cv (const-val (:node v))] (with-val ops (first rs) cv) ops)]
       (if (and (:iface v) (= 1 (count rs)))
         (let [b (fresh)] [(conj ops (mk-op [b] 'obj.box rs {:iface (tstr (:iface v)) :implicit true :form (enc (ph :arg 0))})) [b]])
         [ops rs]))))
