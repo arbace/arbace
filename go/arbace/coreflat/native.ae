@@ -43,6 +43,7 @@
     ^{:tag bool :doc "checked: its words checked by the decoder (at its first entry); bad: they failed, the evaluator runs it\n"} checked
     ^{:tag bool} bad
     ^{:tag int :doc "NEntry is the native entry's offset (a native call's callee starts there, BACKEND-PILOT.md §15), -1 for none.\n"} NEntry
+    ^{:tag int :doc "NF is the float slots of a natively called frame (queue 692: after its integer slots in the arena), -1 for none given.\n"} NF
     ^{:tag (* nativeBody) :doc "body is the function's attached body: its exits' evaluator steps.\n"} body
     ^{:tag int64 :doc "Nested counts the function's exits from a natively called frame (§15).\n"} Nested))
 
@@ -85,10 +86,13 @@
             (let [(values fid _) (strconv/Atoi (aget fs 1))
                   (values ni _) (strconv/Atoi (aget fs 2))
                   (values body _) (strconv/Atoi (aget fs 4))]
-              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1)))
+              (set! cur (addr (lit nativeFn :Fn fid :NI ni :Body body :Name (aget fs 6) :NEntry -1 :NF -1)))
               (when (>= (len fs) 8)
                 (let [(values ne _) (strconv/Atoi (aget fs 7))]
-                  (set! (.-NEntry cur) ne)))))
+                  (set! (.-NEntry cur) ne)))
+              (when (>= (len fs) 9)
+                (let [(values nf _) (strconv/Atoi (aget fs 8))]
+                  (set! (.-NF cur) nf)))))
           (case ["w"]
             (let [(values w err) (strconv/ParseUint (aget fs 1) 16 32)]
               (when (or (!= err nil) (== cur nil))
@@ -262,10 +266,10 @@
   (return out))
 
 (go/method attach "attach gives the code command o, whose body the evaluator's steps rec built, its native function f when the image\nhas one and its registers and exits agree; else the evaluator's body s stays.\n" ^ci/Stmt [^{:tag (* NativeImage)} im ^{:tag (* cmd)} c ^{:tag (* Op)} o ^{:tag (* nativeFn)} f ^ci/Stmt s]
-  ;; float and wide registers (CR12-P6 (b), §15): only their operations' steps use them, on the frame Go entered (a function with
-  ;; one has no native entry); its integer registers must be the image's
-  (when (or (!= (.-nI c) (.-NI f)) (and (>= (.-NEntry f) 0) (or (!= (.-nF c) 0) (!= (.-nW c) 0) (!= (.-nf c) 0))))
-    (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d f, %d w; the image's %d i" (.-nI c) (.-nF c) (.-nW c) (.-NI f)))
+  ;; its integer registers must be the image's; with a native entry (§15) no wide register (§16: only the frame Go entered has
+  ;; them) and its float slots the image's (queue 692: a natively called frame's are in the arena after its integer slots)
+  (when (or (!= (.-nI c) (.-NI f)) (and (>= (.-NEntry f) 0) (or (!= (+ (.-nf c) (.-nF c)) (.-NF f)) (!= (.-nW c) 0))))
+    (.refuse im f (fmt/Sprintf "registers: the loader's %d i, %d+%d f, %d w; the image's %d i, %d f" (.-nI c) (.-nf c) (.-nF c) (.-nW c) (.-NI f) (.-NF f)))
     (return s))
   (let [pre (preorder (.-Regions o) nil)
         steps (make (slice step) (len pre))]
@@ -306,7 +310,7 @@
 
 (go/func addrOf ^uint64 [^{:tag (* uint64)} p] (return (conv uint64 (conv uintptr (conv unsafe/Pointer p)))))
 
-(go/func nativeFrames "nativeFrames is the frames of a native call chain (§15) as the evaluator's steps need them: from the innermost (the\ncontext's words 17-19) through each call's record (its caller's slots, base and function) to the frame Go entered, fr,\ninnermost first, each one's Caller the next; their slots are the arena's, their bases and varargs areas ci's Call's.\n" ^{:tag (* ci/Frame)} [^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} fr]
+(go/func nativeFrames "nativeFrames is the frames of a native call chain (§15) as the evaluator's steps need them: from the innermost (the\ncontext's words 17-19) through each call's record (its caller's slots, base and function) to the frame Go entered, fr,\ninnermost first, each one's Caller the next; their slots (integer, then float) are the arena's, their bases and varargs\nareas ci's Call's.\n" ^{:tag (* ci/Frame)} [^{:tag (slice uint64)} env ^{:tag (* ci/Frame)} fr]
   (let [p (.-P (.-T fr))
         slots (aget env 17)
         base (aget env 18)
@@ -319,6 +323,9 @@
             rec (conv (* (array 6 uint64)) (conv unsafe/Pointer (conv uintptr (- slots 48))))]
         (when (> (.-NI (.-Code cf)) 0)
           (set! (.-I nfr) (unsafe/Slice (conv (* int64) (conv unsafe/Pointer (conv uintptr slots))) (.-NI (.-Code cf)))))
+        ;; its float slots after its integer slots (queue 692)
+        (when (> (.-NF (.-Code cf)) 0)
+          (set! (.-F nfr) (unsafe/Slice (conv (* float64) (conv unsafe/Pointer (conv uintptr (+ slots (conv uint64 (* 8 (.-NI (.-Code cf)))))))) (.-NF (.-Code cf)))))
         (if (== last nil)
           (set! top nfr)
           (set! (.-Caller last) nfr))

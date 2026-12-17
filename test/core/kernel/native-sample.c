@@ -5,7 +5,8 @@
    k: kernel's, the same work with no call; p: kernel's for about 2.5 s natively (100000 rounds since P7 (b), queue 686),
    CR12-P9's probe, run natively only; f: fbench's float loop, queue 686's step 4).
    aggs: flat.copy and flat.zero (queue 686), inline up to 256 bytes, the step above it and for a copy overlapping forward.
-   wides: the wide class w (queue 692).
+   wides: the wide class w (queue 692). fcalls: native calls with float parameters and results (queue 692): fmix calls
+   fhalf natively, fq's 0 / 0 is its step in a natively called frame, a signaling NaN to a float parameter stays signaling.
    A trap's run calls trap twice, so that the trap is met in a natively called frame (queue 686, a native call within the
    unit: the first call of a function is Go's, which checks it). */
 static int table[64];
@@ -238,6 +239,27 @@ static long wides(int n) {
   return s;
 }
 
+/* fcalls: functions with floats called natively (queue 692). */
+static float fhalf(float x) { return x * 0.5f; }
+static double fq(double a, double b) { return a / b; }
+static unsigned fbits(float x) { union { float f; unsigned u; } v; v.f = x; return v.u; }
+static double fmix(double a, float b, int k) {
+  double r = a * b + k;
+  if (k > 3) r = r - fhalf(b);
+  return r;
+}
+static long fcalls(int n) {
+  double acc = 0.0; float g = 1.25f; long s = 0;
+  for (int i = 0; i < n; i++) { acc = acc + fmix(acc * 0.5 + i, g, i % 7); g = fhalf(g) + 1.0f; }
+  s += (long)(acc * 1000.0) + (long)(g * 1000.0f);
+  s += (long)fq(7.0, 2.0) + (fbits(1.5f) == 0x3fc00000u); /* their first calls Go's (it checks them), then native */
+  double z = fq(0.0, 0.0);
+  s += z != z;
+  union { unsigned long long u; double d; } sn; sn.u = 0x7ff0000020000000ull;
+  s += fbits(sn.d) == 0x7f800001u;
+  return s;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
@@ -258,5 +280,6 @@ int main(int argc, char **argv) {
   s += aggs(7);
   s += flts(9) + (long)fbench(3);
   s += wides(5);
+  s += fcalls(9);
   return (int)((s ^ (s >> 8)) & 0x7f);
 }
