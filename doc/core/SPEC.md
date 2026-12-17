@@ -4205,6 +4205,7 @@ The results (2026-12-17, this host):
 |---|---|---|---|---|---|---|
 | arbace.math | 45 | 3546 (3201 + 345) | 3546 | 41, 262 pass | yes | 5 of 5 |
 | arbace.string | 25 | 9959 (9821 + 138) | 9959 | 23, 133 pass | yes | 4 of 4 |
+| arbace.set | 13 | 7520 (7373 + 147) | 7520 | 12, 111 pass | yes | 3 of 3 |
 | cr9.sample | 16 | 2547 (grid) | 2547 | none | (no record) | 3 of 3 |
 
 The controls: arbace.math's five as the pilot's (sin as cos, 37 probes, test-sin; a `^long` parameter by doubleCast, 146,
@@ -4212,7 +4213,8 @@ test-add-exact; exp's and log's roots swapped, 74, test-exp and test-log; add-ex
 round as rint, 121, test-round). arbace.string: upper-case's toUpperCase as toLowerCase (23 probes; t-upper-case, t-replace,
 t-replace-first, char-sequence-handling), trim's loop step a decrement made an increment (8; t-trim, char-sequence-handling),
 replace-by's loop init true made false (34; t-replace, char-sequence-handling), split's and join's roots swapped (1530; five
-tests). cr9.sample: safe-div's first catch's class (19), only-finally's finally (31: its output), rethrow's
+tests). arbace.set: union's and intersection's roots swapped (1271; test-union, test-intersection), union's conj made disj
+(740; test-union), subset?'s `<=` made `>=` (60; test-subset?). cr9.sample: safe-div's first catch's class (19), only-finally's finally (31: its output), rethrow's
 ex-info made vector (1: a throw of no throwable).
 
 ### 21.4 Decisions phase 2 adds (CR9-14 to CR9-23), not taken: what is built carries the recommended option
