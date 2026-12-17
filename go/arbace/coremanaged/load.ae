@@ -21,9 +21,10 @@
 
 (go/type opc "opc is an operation as a step: its kind, result slot (-1: none), operands, the result's two facts, its integer and
 string attributes (n, n2, s), its payload (x: a value, a lambda, an object's mutable fields), its regions and functions, its
-place (b, i) and its unit.\n"
+place (b, i) and its unit; a call's last plain primitive and its fast path (fp, fop: si's PrimApp1 and PrimApp2's).\n"
   (struct ^uint8 kind ^string name ^int res ^string rname ^{:tag (slice ref)} args ^{:tag (slice string)} anames
           ^bool single ^bool tail ^int n ^int n2 ^string s ^string s2 ^any x ^{:tag (* scm/Loc)} loc
+          ^{:tag (* scm/Prim)} fp ^uint8 fop
           ^{:tag (slice (* blk))} regs ^{:tag (slice (* fnc))} fns ^{:tag (* blk)} b ^int i ^{:tag (* SUnit)} u))
 
 (go/type blk "blk is a region's block: its steps, its block arguments' slots, and where its yield goes (parent nil: to the
@@ -49,7 +50,8 @@ those every capture of the unit takes :one, §19.3).\n"
 (go/type usesite (struct ^{:tag (* blk)} b ^int i))
 
 (go/type loader (struct ^{:tag (map string defsite)} defs ^{:tag (map string (slice usesite))} uses ^{:tag (* SUnit)} u
-                        ^{:tag (* Unit)} unit ^{:tag (slice (* blk))} blocks ^{:tag (map string int)} shots))
+                        ^{:tag (* Unit)} unit ^{:tag (slice (* blk))} blocks ^{:tag (map string int)} shots
+                        ^{:tag (slice (* fnc))} fns))
 
 (go/type form "form is an operation's text: results, name, operands, regions, attributes.\n"
   (struct ^{:tag (slice string)} res ^string name ^{:tag (slice string)} args ^{:tag (slice any)} regions ^Map attrs))
@@ -146,6 +148,7 @@ those every capture of the unit takes :one, §19.3).\n"
       (when (== (len (.-Units (.-unit l))) 0)
         (fail "no unit.scheme"))
       (.analyse l)
+      (.allocate l)
       (set! (.-CoroTags (.-unit l)) (make (map string bool)))
       (range [t sh (.-shots l)]
         (when (== sh 1)
@@ -183,6 +186,7 @@ those every capture of the unit takes :one, §19.3).\n"
 (go/method fn "fn loads region r as a function inside up: its frame, its entry block, and a lambda of no parameters.\n"
   ^{:tag (* fnc)} [^{:tag (* loader)} l ^any r ^{:tag (* fnc)} up]
   (let [f (addr (lit fnc :up up))]
+    (set! (.-fns l) (append (.-fns l) f))
     (set! (.-entry f) (.region l r f nil 0 0 true))
     (set! (.-lam f) (addr (lit scm/Lambda :Clauses (lit (slice (* scm/Clause)) (addr (lit scm/Clause :Req (.-nparams f) :Body (addr (lit clauseNode :fn f))))))))
     f))
@@ -503,3 +507,132 @@ region (its value dropped).\n"
               (case [kIf kSeq kScope kElvis] (return (.tail l (.-rname owner)))))
             (return false))))
       false)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; slots shared (§19.8): a function's frame holds every value of its body, one slot each as loaded; two values whose ranges
+;; (definition to last use, in the body's order, inline regions in place) do not meet share a slot, as a register allocator's
+;; linear scan does, so a call's frame is the size of what is live at once. A value keeps its slot to itself (pinned) when it
+;; is a parameter, when a nested function reads it (a closure's, a wind's, a thunk's), or when it is live across a step that
+;; pushes a frame (a call, a prompt, a capture, a resume, a wind, a force): there a continuation may be re-entered later, the
+;; frame copied as it then stands (resumeCall), so a slot written after the step must not be one the step's continuation reads.
+
+(go/type span "span is a slot's range in its function's order: its definition, its last use, pinned.\n"
+  (struct ^int def ^int end ^bool pin))
+
+(go/type fslots "fslots is a function's slots: their spans, the steps that push a frame (their places), the new slots.\n"
+  (struct ^{:tag (slice span)} sp ^{:tag (slice int)} calls ^{:tag (slice int)} at ^{:tag (slice int)} nw ^int size))
+
+(go/func pushes "pushes is whether step c may push a frame its continuation is resumed through.\n" ^bool [^{:tag (* opc)} c]
+  (switch (.-kind c)
+    (case [kCall kPrompt kCapture kResume kWind kForce kAbort] (return true)))
+  false)
+
+(go/method walk "walk numbers block b's arguments and steps of function f in order (inline regions in place), recording spans.\n"
+  [^{:tag (* fslots)} fs ^{:tag (* blk)} b ^{:tag (* int)} pos ^bool entry]
+  (range [_ a (.-args b)]
+    (set! (.-def (addr (aget (.-sp fs) a))) (deref pos))
+    (set! (.-end (addr (aget (.-sp fs) a))) (deref pos))
+    (when entry
+      (set! (.-pin (addr (aget (.-sp fs) a))) true))
+    (set! (.-at fs) (append (.-at fs) a))
+    (set! (deref pos) (+ (deref pos) 1)))
+  (range [i _ (.-ops b)]
+    (let [c (addr (aget (.-ops b) i))
+          p (deref pos)]
+      (set! (.-at fs) (append (.-at fs) (.-res c)))
+      (set! (deref pos) (+ p 1))
+      (range [_ r (.-args c)]
+        (when (and (== (.-d r) 0) (> p (.-end (aget (.-sp fs) (.-i r)))))
+          (set! (.-end (addr (aget (.-sp fs) (.-i r)))) p)))
+      (when (>= (.-res c) 0)
+        (set! (.-def (addr (aget (.-sp fs) (.-res c)))) p)
+        (when (< (.-end (aget (.-sp fs) (.-res c))) p)
+          (set! (.-end (addr (aget (.-sp fs) (.-res c)))) p)))
+      (when (pushes c)
+        (set! (.-calls fs) (append (.-calls fs) p)))
+      (range [_ rb (.-regs c)]
+        (.walk fs rb pos false)))))
+
+(go/method allocate "allocate shares slots between values whose ranges do not meet, in every function of the unit.\n" [^{:tag (* loader)} l]
+  (let [all (make (map (* fnc) (* fslots)))]
+    (range [_ f (.-fns l)]
+      (let [fs (addr (lit fslots :sp (make (slice span) (.-size f))))
+            pos 0]
+        (range [j _ (.-sp fs)]
+          (set! (.-def (addr (aget (.-sp fs) j))) -1)
+          (set! (.-end (addr (aget (.-sp fs) j))) -1))
+        (.walk fs (.-entry f) (addr pos) true)
+        (aset all f fs)))
+    ;; a nested function's reads pin the slots they read
+    (range [_ f (.-fns l)]
+      (range [_ c (.opsOf l f)]
+        (range [_ r (.-args c)]
+          (when (> (.-d r) 0)
+            (let [g f]
+              (for [d (.-d r)] (> d 0) (dec! d)
+                (set! g (.-up g)))
+              (set! (.-pin (addr (aget (.-sp (aget all g)) (.-i r)))) true))))))
+    (range [_ f (.-fns l)]
+      (let [fs (aget all f)
+            n (len (.-sp fs))]
+        ;; a value live across a step that pushes a frame is pinned
+        (range [j sp (.-sp fs)]
+          (when (not (.-pin sp))
+            (range [_ q (.-calls fs)]
+              (when (and (< (.-def sp) q) (< q (.-end sp)))
+                (set! (.-pin (addr (aget (.-sp fs) j))) true)
+                (break)))))
+        ;; the linear scan: slots freed after their last use, taken again by a later definition
+        (set! (.-nw fs) (make (slice int) n))
+        (let [^{:tag (slice int)} free nil
+              expire (make (map int (slice int)))
+              next 0]
+          (range [p s (.-at fs)]
+            (when [ex (aget expire (- p 1))] (> (len ex) 0)
+              (set! free (append free (spread ex)))
+              (delete expire (- p 1)))
+            (when (>= s 0)
+              (let [sp (aget (.-sp fs) s)
+                    k 0]
+                (if (and (not (.-pin sp)) (> (len free) 0))
+                  (do (set! k (aget free (- (len free) 1)))
+                      (set! free (subslice free 0 (- (len free) 1))))
+                  (do (set! k next)
+                      (inc! next)))
+                (aset (.-nw fs) s k)
+                (when (not (.-pin sp))
+                  (aset expire (.-end sp) (append (aget expire (.-end sp)) k))))))
+          (set! (.-size fs) next))))
+    ;; the steps rewritten to the new slots
+    (range [_ f (.-fns l)]
+      (let [fs (aget all f)]
+        (range [_ c (.opsOf l f)]
+          (when (>= (.-res c) 0)
+            (set! (.-res c) (aget (.-nw fs) (.-res c))))
+          (when (and (== (.-kind c) kCapture) (>= (.-n2 c) 0))
+            (set! (.-n2 c) (aget (.-nw fs) (.-n2 c))))
+          (range [j r (.-args c)]
+            (let [g f]
+              (for [d (.-d r)] (> d 0) (dec! d)
+                (set! g (.-up g)))
+              (set! (.-i (addr (aget (.-args c) j))) (aget (.-nw (aget all g)) (.-i r))))))
+        (range [_ b (.blocksOf l f)]
+          (range [j a (.-args b)]
+            (aset (.-args b) j (aget (.-nw fs) a))))
+        (set! (.-size f) (.-size fs))))))
+
+(go/method blocksOf "blocksOf is function f's blocks: its entry and the inline regions' within, in order.\n"
+  ^{:tag (slice (* blk))} [^{:tag (* loader)} l ^{:tag (* fnc)} f]
+  (let [^{:tag (slice (* blk))} out (lit (slice (* blk)) (.-entry f))]
+    (for [i 0] (< i (len out)) (inc! i)
+      (range [j _ (.-ops (aget out i))]
+        (range [_ rb (.-regs (addr (aget (.-ops (aget out i)) j)))]
+          (set! out (append out rb)))))
+    out))
+
+(go/method opsOf "opsOf is function f's steps, every block's.\n" ^{:tag (slice (* opc))} [^{:tag (* loader)} l ^{:tag (* fnc)} f]
+  (let [^{:tag (slice (* opc))} out nil]
+    (range [_ b (.blocksOf l f)]
+      (range [j _ (.-ops b)]
+        (set! out (append out (addr (aget (.-ops b) j))))))
+    out))
