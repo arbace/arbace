@@ -1,0 +1,510 @@
+(ns arbace.kernel.corejrt
+  "The core's evaluator over jrt's machine, inside Arbace's executable (CR9-1 (a), doc/core/SPEC.md §21.2): coremanaged's twin
+  (go/arbace/coremanaged, §19.8, over si's machine), for the units Clojure's namespaces lower into (arbace.kernel.clojure).
+  Its values are the runtime's own (a long a java.lang.Long, a double a Double, an int an Integer, a fn an IFn, the persistent
+  collections, vars), its library the runtime's compiled code (RT, Numbers, the collections, arbace.core) called as it is;
+  its exceptions the runtime's, an abort to a \"jvm\" prompt a throw.
+
+  As coremanaged does, a unit is loaded once into steps, then run: each operation a step of its block, a region a block, a
+  region that runs as a procedure (a closure's clause, a top-level form) a function whose frame holds every value its
+  operations define (slot 0 the frame around it, slot 1 its return), one slot each; a value used through its frame's depth and
+  slot. A region inline in its function (scf.if, scf.loop, dc.prompt's two, dc.wind's three) yields into its operation's
+  result, a continue into its loop's arguments. The checks are the kernel's, shared with coremanaged's loader: the unit read by
+  arbace.kernel, every operation one the core's tables define (arbace.kernel.control's defs), its attributes as its definition
+  says; a unit the evaluator does not take is refused at load, naming the operation.
+
+  The globals: :private (the diffcheck's, CR9-18), the unit's own names each a var of its own, apart from the runtime's,
+  every other name the runtime's var; :install, the unit's names the runtime's vars (a namespace loaded by the core)."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]))
+
+(set! *warn-on-reflection* false)
+
+(defn- refuse [& msg] (throw (ex-info (apply str "corejrt: " msg) {:corejrt/refused true})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the runtime's exceptions, as compiled code raises them
+
+(defn- class-place ^String [^Class c]
+  (let [c (loop [c c] (if (.isArray c) (recur (.getComponentType c)) c))
+        n (.getName c)]
+    (if (or (.isPrimitive c) (some #(.startsWith n ^String %) ["java." "javax." "jdk." "sun." "com.sun.crypto.provider." "com.sun.security.ntlm."]))
+      "module java.base of loader 'bootstrap'"
+      "unnamed module of loader 'app'")))
+
+(defn class-cast
+  "The ClassCastException of a failed cast of x to class to, with the message jrt's ClassCast gives compiled code."
+  ^Throwable [x ^Class to]
+  (let [from (.getName (class x)) target (.getName to)
+        df (class-place (class x)) dt (class-place to)]
+    (ClassCastException. (str "class " from " cannot be cast to class " target " ("
+                              (if (= df dt) (str from " and " target " are in " df ")") (str from " is in " df "; " target " is in " dt ")"))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; descriptors
+
+(def ^:private prims {\B Byte/TYPE \C Character/TYPE \D Double/TYPE \F Float/TYPE \I Integer/TYPE \J Long/TYPE \S Short/TYPE
+                      \Z Boolean/TYPE \V Void/TYPE})
+
+(defn- class-named ^Class [^String n]
+  (or (try (arbace.lang.RT/classForName n) (catch Throwable _ nil)) (refuse "no class " n)))
+
+(defn- parse-desc
+  "A descriptor's types from position i: [[CLASS ...] END]."
+  [^String d i stop]
+  (loop [i i acc []]
+    (if (or (>= i (count d)) (= (.charAt d i) stop))
+      [acc i]
+      (let [c (.charAt d i)]
+        (cond
+          (prims c) (recur (inc i) (conj acc (prims c)))
+          (= c \L) (let [e (.indexOf d ";" (int i))] (recur (inc e) (conj acc (class-named (.replace (subs d (inc i) e) "/" ".")))))
+          (= c \[) (let [j (loop [j i] (if (= (.charAt d j) \[) (recur (inc j)) j))
+                         e (if (= (.charAt d j) \L) (inc (.indexOf d ";" (int j))) (inc j))]
+                     (recur e (conj acc (class-named (.replace (subs d i e) "/" ".")))))
+          :else (refuse "a descriptor " d))))))
+
+(defn- method-types
+  "\"(..)R\": [[PARAM ...] RET]."
+  [^String d]
+  (when-not (.startsWith d "(") (refuse "a method descriptor " d))
+  (let [[ps e] (parse-desc d 1 \))
+        [[r]] (parse-desc d (inc e) (char 0))]
+    [ps r]))
+
+(defn- split-member [^String m]
+  (let [i (.lastIndexOf m "/")] (when (neg? i) (refuse "a member " m)) [(subs m 0 i) (subs m (inc i))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; frames and values
+
+(defn- new-fs [up] {:up up :slots (atom {}) :n (atom 2)})
+
+(defn- def-slot! [fs nm]
+  (let [i @(:n fs)]
+    (swap! (:n fs) inc)
+    (swap! (:slots fs) assoc nm i)
+    i))
+
+(defn- where [fs nm]
+  (loop [f fs d 0]
+    (if (nil? f)
+      (refuse "a value used where it is not defined: " nm)
+      (if-let [i (get @(:slots f) nm)] [d i] (recur (:up f) (inc d))))))
+
+(defn- reader [fs nm]
+  (let [[d i] (where fs nm)]
+    (case (int d)
+      0 (fn [^objects fr] (aget fr i))
+      1 (fn [^objects fr] (aget ^objects (aget fr 0) i))
+      (fn [^objects fr] (loop [^objects f fr d d] (if (zero? d) (aget f i) (recur (aget f 0) (dec d))))))))
+
+;; signals a step returns: nil (the next step), or one of these
+(def ^:private YIELD ::yield)
+(def ^:private RETURN ::return)
+(def ^:private CONTINUE ::continue)
+
+(defn- run-block
+  "A block's steps as one function of the frame: the first signal a step gives, or nil."
+  [steps]
+  (let [^objects a (object-array steps) n (alength a)]
+    (fn [fr] (loop [i 0] (if (< i n) (let [s ((aget a i) fr)] (if (nil? s) (recur (inc i)) s)) nil)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; host members (obj.call, obj.new, obj.get)
+
+(defn- check-arg [^Class p a]
+  (when (and (some? a) (not (.isPrimitive p)) (not= p Object)
+             (java.lang.reflect.Modifier/isPublic (.getModifiers p)) (not (instance? p a)))
+    (throw (class-cast a p))))
+
+(defn- invoke-method [^java.lang.reflect.Method m t ^objects args]
+  (try (.invoke m t args)
+       (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
+
+(defn- resolve-method ^java.lang.reflect.Method [^Class c ^String nm ps]
+  (or (try (.getMethod c nm (into-array Class ps)) (catch Throwable _ nil))
+      (try (.getDeclaredMethod c nm (into-array Class ps)) (catch Throwable _ nil))
+      (refuse "no method " (.getName c) "/" nm " " (pr-str (map #(.getName ^Class %) ps)))))
+
+(defn- box-member?
+  "A box's valueOf of its own primitive (c2j's box): the value as it is, every value already the box of its type."
+  [^String cn ^String nm ps]
+  (and (= nm "valueOf") (= 1 (count ps)) (.isPrimitive ^Class (first ps))
+       (= cn ({Long/TYPE "java.lang.Long" Double/TYPE "java.lang.Double" Integer/TYPE "java.lang.Integer"
+               Boolean/TYPE "java.lang.Boolean" Character/TYPE "java.lang.Character"} (first ps)))))
+
+(defn- call-step [attrs rd rs]
+  (let [[cn nm] (split-member (:member attrs))
+        [ps _] (method-types (:desc attrs))
+        c (class-named cn)
+        r (first rs)
+        put (fn [^objects fr v] (when r (aset fr (int r) v)) nil)]
+    (case (:dispatch attrs)
+      :static
+      (if (box-member? cn nm ps)
+        (let [a (first rd)] (fn [fr] (put fr (a fr))))
+        (let [m (resolve-method c nm ps) n (count ps)]
+          (when (not= n (count rd)) (refuse "obj.call " (:member attrs) ": " (count rd) " operands for " n " parameters"))
+          (fn [fr] (let [args (object-array n)]
+                     (dotimes [i n] (let [v ((nth rd i) fr)] (check-arg (nth ps i) v) (aset args i v)))
+                     (put fr (invoke-method m nil args))))))
+      (:virtual :interface)
+      (let [m (resolve-method c nm ps)
+            ;; a member the root class declares too is called on any receiver (compiled code casts for no other)
+            root (try (.getMethod Object nm (into-array Class ps)) (catch Throwable _ nil))
+            n (count ps) t (first rd) rd (vec (rest rd))]
+        (when (not= n (count rd)) (refuse "obj.call " (:member attrs) ": " (count rd) " arguments for " n " parameters"))
+        (fn [fr] (let [tv (t fr)
+                       args (object-array n)]
+                   (when (nil? tv) (throw (NullPointerException.)))
+                   (let [mm (if (instance? c tv) m (if root root (throw (class-cast tv c))))]
+                     (dotimes [i n] (let [v ((nth rd i) fr)] (check-arg (nth ps i) v) (aset args i v)))
+                     (put fr (invoke-method mm tv args))))))
+      (refuse "obj.call " (:member attrs) ": :dispatch " (:dispatch attrs)))))
+
+(defn- new-step [attrs rd rs]
+  (when-not (:member attrs) (refuse "obj.new of a managed object (no :member): not this evaluator's"))
+  (let [[cn _] (split-member (:member attrs))
+        [ps _] (method-types (:desc attrs))
+        k (or (try (.getConstructor (class-named cn) (into-array Class ps)) (catch Throwable _ nil))
+              (refuse "no constructor " (:member attrs) (:desc attrs)))
+        n (count ps) r (first rs)]
+    (fn [^objects fr] (let [args (object-array n)]
+                        (dotimes [i n] (let [v ((nth rd i) fr)] (check-arg (nth ps i) v) (aset args i v)))
+                        (aset fr (int r) (try (.newInstance ^java.lang.reflect.Constructor k args)
+                                              (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
+                        nil))))
+
+(defn- get-step [attrs rd rs]
+  (let [[cn nm] (split-member (:member attrs))
+        c (class-named cn)
+        ^java.lang.reflect.Field f (or (try (.getField c nm) (catch Throwable _ nil)) (refuse "no field " (:member attrs)))
+        r (first rs)]
+    (if (:static attrs)
+      (fn [^objects fr] (aset fr (int r) (.get f nil)) nil)
+      (let [t (first rd)]
+        (fn [^objects fr] (let [tv (t fr)]
+                            (when (nil? tv) (throw (NullPointerException.)))
+                            (when-not (instance? c tv) (throw (class-cast tv c)))
+                            (aset fr (int r) (.get f tv)) nil))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; num (CR9-6): the operands the boxes of their types
+
+(defn- num-fn [nm {:keys [op ty overflow]}]
+  (let [trap (= overflow "trap")]
+    (case nm
+      num.int
+      (case ty
+        "i64" (case op
+                "add" (if trap (fn [a b] (+ (long a) (long b))) (fn [a b] (unchecked-add (long a) (long b))))
+                "sub" (if trap (fn [a b] (- (long a) (long b))) (fn [a b] (unchecked-subtract (long a) (long b))))
+                "mul" (if trap (fn [a b] (* (long a) (long b))) (fn [a b] (unchecked-multiply (long a) (long b))))
+                "div" (fn [a b] (quot (long a) (long b)))
+                "rem" (fn [a b] (rem (long a) (long b)))
+                "neg" (if trap (fn [a] (- (long a))) (fn [a] (unchecked-negate (long a))))
+                "inc" (if trap (fn [a] (inc (long a))) (fn [a] (unchecked-inc (long a))))
+                "dec" (if trap (fn [a] (dec (long a))) (fn [a] (unchecked-dec (long a))))
+                "and" (fn [a b] (bit-and (long a) (long b)))
+                "or" (fn [a b] (bit-or (long a) (long b)))
+                "xor" (fn [a b] (bit-xor (long a) (long b)))
+                "shl" (fn [a b] (bit-shift-left (long a) (long b)))
+                "shr" (fn [a b] (bit-shift-right (long a) (long b)))
+                "ushr" (fn [a b] (unsigned-bit-shift-right (long a) (long b)))
+                (refuse "num.int :op " op))
+        (refuse "num.int :ty " ty))
+      num.float
+      (case op
+        "add" (fn [a b] (unchecked-add (double a) (double b)))
+        "sub" (fn [a b] (unchecked-add (double a) (unchecked-negate (double b))))
+        "mul" (fn [a b] (unchecked-multiply (double a) (double b)))
+        "div" (fn [a b] (/ (double a) (double b)))
+        "neg" (fn [a] (unchecked-negate (double a)))
+        "inc" (fn [a] (unchecked-add (double a) 1.0))
+        "dec" (fn [a] (unchecked-subtract (double a) 1.0))
+        (refuse "num.float :op " op))
+      num.cmp
+      (case ty
+        ("i64" "f64") (let [f (case op "lt" < "le" <= "gt" > "ge" >= "eq" == (refuse "num.cmp :op " op))]
+                        (if (= ty "i64") (fn [a b] (f (long a) (long b))) (fn [a b] (f (double a) (double b)))))
+        "u16" (case op "eq" (fn [a b] (= (int (char a)) (int (char b)))) (refuse "num.cmp :op " op " :ty u16"))
+        "i1" (case op "eq" (fn [a b] (= (boolean a) (boolean b))) (refuse "num.cmp :op " op " :ty i1"))
+        (refuse "num.cmp :ty " ty)))))
+
+(defn- conv-fn [{:keys [from ty]}]
+  (case [from ty]
+    ["i32" "i64"] (fn [a] (long (int a)))
+    ["i64" "i32"] (fn [a] (Integer/valueOf (unchecked-int (long a))))
+    ["i64" "f64"] (fn [a] (double (long a)))
+    ["i32" "f64"] (fn [a] (double (int a)))
+    ["u16" "i32"] (fn [a] (Integer/valueOf (int (.charValue ^Character a))))
+    ["u16" "i64"] (fn [a] (long (int (.charValue ^Character a))))
+    ["f32" "f64"] (fn [a] (double (float a)))
+    (refuse "num.conv " from " to " ty)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the loader
+
+(declare compile-block compile-fn)
+
+(defn- opn [op] (str (k/op-name op)))
+(defn- results [op] (nth op 1))
+(defn- operands [op] (nth op 3))
+(defn- attrs-of [op] (or (:attrs (k/op-opts op)) {}))
+(defn- regions-of [op] (or (:regions (k/op-opts op)) []))
+(defn- region-block [r]
+  (when-not (and (seq? r) (= 'region (first r)) (= 2 (count r))) (refuse "a region of one block expected"))
+  (second r))
+(defn- block-args [b] (mapv first (nth b 2)))
+
+(defn- truth? [v] (and (some? v) (not (false? v))))
+
+(defn- the-var
+  "The var of name nm: the unit's own (cx's globals) or the runtime's."
+  [cx ^String nm]
+  (or (get @(:globals cx) nm)
+      (let [s (symbol nm)]
+        (or (find-var s) (refuse "no var " nm)))))
+
+(defn- compile-op
+  "Operation op as a step (a function of the frame: nil, or a signal) in cx {:fs :yield SLOT :loop [SLOT ...] :defs :globals}."
+  [cx op]
+  (let [nm (opn op) a (attrs-of op) fs (:fs cx)
+        rd (mapv #(reader fs %) (operands op))
+        rs (mapv #(def-slot! fs %) (results op))
+        r (first rs)
+        regs (regions-of op)
+        d ((:defs cx) nm)]
+    (when-not d (refuse nm " is no operation of the core's tables"))
+    (case nm
+      "core.const"
+      (let [v (cond (:type a) (case (:type a)
+                                "java.lang.Integer" (Integer/valueOf (Integer/parseInt (:datum a)))
+                                "java.lang.Short" (Short/valueOf (Short/parseShort (:datum a)))
+                                "java.lang.Byte" (Byte/valueOf (Byte/parseByte (:datum a)))
+                                "java.lang.Float" (Float/valueOf (Float/parseFloat (:datum a)))
+                                (refuse "core.const :type " (:type a)))
+                    (contains? a :datum) (binding [*read-eval* false] (read-string (:datum a)))
+                    (:class a) (class-named (:class a))
+                    (:var a) (the-var cx (:var a))
+                    :else (refuse "core.const: no :datum, :class or :var"))]
+        (fn [^objects fr] (aset fr (int r) v) nil))
+
+      "unit.global-get"
+      (let [^arbace.lang.Var v (the-var cx (:name a))]
+        (if (:dynamic a)
+          (fn [^objects fr] (aset fr (int r) (.deref v)) nil)
+          (fn [^objects fr] (aset fr (int r) (.getRawRoot v)) nil)))
+
+      "unit.global-set"
+      (let [^arbace.lang.Var v (the-var cx (:name a))
+            [iv mv] (cond (:meta-only a) [nil (first rd)] (:declare a) [nil nil] :else [(first rd) (second rd)])
+            dyn (:dynamic a)]
+        (fn [^objects fr]
+          (when iv (.bindRoot v (iv fr)))
+          (when mv (.setMeta v (mv fr)))
+          (when dyn (.setDynamic v true))
+          (when r (aset fr (int r) v))
+          nil))
+
+      "core.call-indirect"
+      (let [f (first rd) as (vec (rest rd)) n (count as)]
+        (fn [^objects fr]
+          (let [g (f fr)]
+            (when-not (instance? arbace.lang.IFn g) (throw (if (nil? g) (NullPointerException.) (class-cast g arbace.lang.IFn))))
+            (aset fr (int r)
+                  (let [^arbace.lang.IFn g g]
+                    (case n
+                      0 (.invoke g)
+                      1 (.invoke g ((as 0) fr))
+                      2 (.invoke g ((as 0) fr) ((as 1) fr))
+                      3 (.invoke g ((as 0) fr) ((as 1) fr) ((as 2) fr))
+                      4 (.invoke g ((as 0) fr) ((as 1) fr) ((as 2) fr) ((as 3) fr))
+                      5 (.invoke g ((as 0) fr) ((as 1) fr) ((as 2) fr) ((as 3) fr) ((as 4) fr))
+                      (.applyTo g (seq (mapv #(% fr) as))))))
+            nil)))
+
+      "obj.call" (call-step a rd rs)
+      "obj.new" (new-step a rd rs)
+      "obj.get" (get-step a rd rs)
+
+      "obj.cast"
+      (let [c (class-named (:class a)) x (first rd) nn (:non-null a)]
+        (fn [^objects fr] (let [v (x fr)]
+                            (cond (nil? v) (when nn (throw (NullPointerException.)))
+                                  (not (instance? c v)) (throw (class-cast v c)))
+                            (aset fr (int r) v) nil)))
+
+      "obj.is"
+      (let [c (class-named (:class a)) x (first rd)]
+        (fn [^objects fr] (aset fr (int r) (instance? c (x fr))) nil))
+
+      "obj.array-new"
+      (let [c (class-named (or (:class a) "java.lang.Object")) n (count rd)]
+        (when (:fill a) (refuse "obj.array-new :fill"))
+        (fn [^objects fr]
+          (let [arr (java.lang.reflect.Array/newInstance c (int n))]
+            (dotimes [i n] (java.lang.reflect.Array/set arr i ((nth rd i) fr)))
+            (aset fr (int r) arr) nil)))
+
+      ("num.int" "num.float" "num.cmp")
+      (let [f (num-fn (symbol nm) a)]
+        (case (count rd)
+          1 (let [x (rd 0)] (fn [^objects fr] (aset fr (int r) (f (x fr))) nil))
+          2 (let [x (rd 0) y (rd 1)] (fn [^objects fr] (aset fr (int r) (f (x fr) (y fr))) nil))
+          (refuse nm ": " (count rd) " operands")))
+      "num.conv"
+      (let [f (conv-fn a) x (rd 0)] (fn [^objects fr] (aset fr (int r) (f (x fr))) nil))
+
+      "scf.yield"
+      (let [y (:yield cx) x (first rd)]
+        (if y
+          (if x (fn [^objects fr] (aset fr (int y) (x fr)) YIELD) (fn [^objects fr] (aset fr (int y) nil) YIELD))
+          (fn [_] YIELD)))
+
+      "core.return"
+      (let [x (first rd)] (fn [^objects fr] (aset fr 1 (x fr)) RETURN))
+
+      "scf.continue"
+      (let [ls (or (:loop cx) (refuse "scf.continue outside a loop")) n (count rd)]
+        (when (not= n (count ls)) (refuse "scf.continue: " n " values for " (count ls) " loop arguments"))
+        (fn [^objects fr]
+          (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (ls i)) (vs i))) CONTINUE)))
+
+      "scf.if"
+      (let [_ (when-not (= 2 (count regs)) (refuse "scf.if: two regions"))
+            [b1 b2] (map #(compile-block (assoc cx :yield r) (region-block %) nil) regs)
+            x (first rd)]
+        (fn [fr] (let [s (if (truth? (x fr)) ((:run b1) fr) ((:run b2) fr))] (if (identical? s YIELD) nil s))))
+
+      "scf.loop"
+      (let [b (region-block (first regs))
+            args (block-args b)
+            _ (when-not (= (count args) (count rd)) (refuse "scf.loop: " (count rd) " values for " (count args) " arguments"))
+            cb (compile-block (assoc cx :yield r) b :loop)
+            slots (:args cb) n (count rd)]
+        (fn [^objects fr]
+          (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (slots i)) (vs i))))
+          (loop [] (let [s ((:run cb) fr)]
+                     (cond (identical? s CONTINUE) (recur)
+                           (identical? s YIELD) nil
+                           :else s)))))
+
+      "dc.prompt"
+      (do (when-not (= "jvm" (:tag a)) (refuse "dc.prompt :tag " (pr-str (:tag a)) ": this evaluator's prompts are \"jvm\""))
+          (let [body (compile-block (assoc cx :yield r) (region-block (first regs)) nil)
+                h (when (second regs) (compile-block (assoc cx :yield r) (region-block (second regs)) :args))
+                hslot (when h (first (:args h)))]
+            (when-not h (refuse "dc.prompt \"jvm\" with no handler"))
+            (fn [^objects fr]
+              (let [caught (volatile! nil)
+                    s (try ((:run body) fr) (catch Throwable t (vreset! caught t) nil))]
+                (if-let [t @caught]
+                  (do (aset fr (int hslot) t) (let [s2 ((:run h) fr)] (if (identical? s2 YIELD) nil s2)))
+                  (if (identical? s YIELD) nil s))))))
+
+      "dc.abort"
+      (do (when-not (= "jvm" (:tag a)) (refuse "dc.abort :tag " (pr-str (:tag a))))
+          (when (seq regs) (refuse "dc.abort with a region: not this evaluator's"))
+          (let [x (first rd)]
+            (fn [fr] (let [t (x fr)]
+                       (throw (if (instance? Throwable t) t (if (nil? t) (NullPointerException.) (class-cast t Throwable))))))))
+
+      "dc.wind"
+      (let [[bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc cx :yield (when (= i 1) r)) (region-block rg) nil)) regs)]
+        (when-not (= 3 (count regs)) (refuse "dc.wind: three regions"))
+        (fn [fr]
+          ((:run bb) fr)
+          (let [s (try ((:run bo) fr) (finally ((:run ba) fr)))]
+            (if (identical? s YIELD) nil s))))
+
+      "obj.closure"
+      (let [cls (:clauses a)
+            _ (when-not (= (count cls) (count regs)) (refuse "obj.closure: :clauses for " (count regs) " regions"))
+            self (:self a)
+            clauses (mapv (fn [[req rest?] rg] (assoc (compile-fn cx (region-block rg) self req rest?) :req req :rest rest?))
+                          cls regs)
+            fixed (into {} (for [c clauses :when (not (:rest c))] [(:req c) c]))
+            variadic (first (filter :rest clauses))
+            limit (inc (apply max 0 (map :req clauses)))
+            fname (try (arbace.lang.Compiler/demunge (str (:class a))) (catch Throwable _ (str (:class a))))]
+        (fn [^objects fr]
+          (aset fr (int r)
+                (let [parent fr]
+                  (fn closure [& args]
+                    (let [n (bounded-count limit args)
+                          c (or (get fixed n) (when (and variadic (>= n (:req variadic))) variadic))]
+                      (if c
+                        ((:invoke c) parent closure args)
+                        (throw (arbace.lang.ArityException. (int (count args)) ^String fname)))))))
+          nil))
+
+      (refuse "no step for " nm))))
+
+(defn- compile-block
+  "Block b in cx: {:run (fn [frame] signal) :args [SLOT ...]}; its arguments' slots defined first."
+  [cx b mode]
+  (let [args (mapv #(def-slot! (:fs cx) %) (block-args b))
+        cx (if (= mode :loop) (assoc cx :loop args) cx)
+        steps (mapv #(compile-op cx %) (k/block-ops b))]
+    {:run (run-block steps) :args args}))
+
+(defn- compile-fn
+  "Block b as a clause of a closure inside cx's function: {:invoke (fn [parent self args] value)}."
+  [cx b self req rest?]
+  (let [fs (new-fs (:fs cx))
+        cx' (assoc cx :fs fs :yield nil :loop nil)
+        cb (compile-block cx' b nil)
+        slots (:args cb)
+        n (count slots)
+        _ (when-not (= n (+ (if self 1 0) req (if rest? 1 0))) (refuse "a clause of " req (when rest? " and a rest") " parameters with " n " block arguments"))
+        size-box (:n fs)
+        run (:run cb)]
+    {:invoke (fn [parent me args]
+               (let [^objects fr (object-array @size-box)]
+                 (aset fr 0 parent)
+                 (let [i0 (if self (do (aset fr (int (slots 0)) me) 1) 0)]
+                   (loop [i i0 as (seq args) k 0]
+                     (if (< k req)
+                       (do (aset fr (int (slots i)) (first as)) (recur (inc i) (next as) (inc k)))
+                       (when rest? (aset fr (int (slots i)) as)))))
+                 (let [s (run fr)]
+                   (if (identical? s RETURN) (aget fr 1) (refuse "a clause ended with no core.return")))))}))
+
+(defn load-unit
+  "Unit text t (one unit.clojure) loaded: {:name NS :forms [RUN ...] :globals {NAME VAR}}; mode :private or :install."
+  [root ^String t mode]
+  (let [u (k/read-unit t)
+        _ (when (seq (:problems u)) (refuse "the unit: " (first (:problems u))))
+        uops (filter #(and (k/op? %) (= 'unit.clojure (k/op-name %))) (:forms u))
+        _ (when-not (= 1 (count uops)) (refuse "one unit.clojure expected, " (count uops) " found"))
+        uop (first uops)
+        defs (ctl/defs root)
+        names (distinct (for [[_ o] (k/all-ops [uop]) :when (= 'unit.global-set (k/op-name o))] (:name (attrs-of o))))
+        globals (atom (into {} (for [nm names]
+                                 [nm (case mode
+                                       :private (arbace.lang.Var/create)
+                                       :install (let [s (symbol nm)] (intern (create-ns (symbol (namespace s))) (symbol (name s)))))])))
+        cx {:defs defs :globals globals}
+        forms (mapv (fn [rg]
+                      (let [fs (new-fs nil)
+                            res (def-slot! fs ::result)
+                            cb (compile-block (assoc cx :fs fs :yield res) (region-block rg) nil)
+                            size (:n fs) run (:run cb)]
+                        (fn [] (let [^objects fr (object-array @size)
+                                     s (run fr)]
+                                 (when-not (identical? s YIELD) (refuse "a form ended with no yield"))
+                                 (aget fr (int res))))))
+                    (regions-of uop))]
+    {:name (:name (attrs-of uop)) :forms forms :globals @globals}))
+
+(defn run-unit
+  "The loaded unit's forms run in order: their values."
+  [lu]
+  (mapv #(%) (:forms lu)))
+
+(defn global
+  "The root of the loaded unit's global nm (a NS/NAME)."
+  [lu ^String nm]
+  (when-let [^arbace.lang.Var v (get (:globals lu) nm)] (.getRawRoot v)))

@@ -1,36 +1,43 @@
 #!/bin/bash
-# bin/core-kernel clojure-sample [NS]: CR9's pilot (queue 693; doc/core/SPEC.md §21; the brief's CR9-1 to CR9-13 and P1-P3, ruled
-# by the user 2026-12-17): a namespace (arbace.math) lowered onto the core by arbace.kernel.clojure (its Expr trees, as c2j reads
-# them, into one unit.clojure of the managed dialect, judged: printed, read back, printed again, the control checker), run by
-# CR7's evaluator (tools/clojurerun, bin/lib/core/clojure-build), and diffchecked per form against c2j's namespace on the
-# tools' host: every def's value over a grid of arguments (special doubles and longs; every one-argument function over 40,
-# every two-argument one over 13 x 13) and every call upstream's test file makes (test/core/clojure/math-test.pin, fetched by
-# pin), each result's bits or exception the same; then the test file run on the core's results, each test's verdict as on
-# c2j's and as the record. The controls, each a unit lowered wrongly, each to be found by the probes (and the verdicts it
-# moves shown): sin's static as cos's; a ^long parameter converted by doubleCast; exp's and log's roots swapped; add-exact's
-# static as subtract-exact's; round's static as rint's. Work in .tmp/core-clojure/sample. Exit 1 on a failure.
+# bin/core-kernel clojure-sample [NS ...]: CR9 (queues 693, 697; doc/core/SPEC.md §21; the brief's CR9-1 to CR9-13, ruled by the
+# user 2026-12-17): each namespace named (by default arbace.math, arbace.string, arbace.set, arbace.walk, cr9.sample)
+# lowered onto the core by arbace.kernel.clojure (its Expr trees, as c2j reads them, into one unit.clojure of the managed and
+# control dialects, judged: printed, read back, printed again, the control checker), run by the evaluator over jrt's machine
+# (arbace.kernel.corejrt, its globals private) in the tools' host beside c2j's compiled namespace, and diffchecked per form by
+# arbace.kernel.clojure-check: every def's value, and every fn over a grid of arguments and every call upstream's test file
+# makes (test/core/clojure/NAME-test.pin, fetched by pin), each outcome's canonical text the same; then the test file run per
+# test on c2j's vars and on the core's, each verdict the same and the sums as the pin's record; then the namespace's controls,
+# units lowered wrongly, each found by the probes and moving a test's verdict. cr9.sample (test/core/clojure/cr9/sample.ae,
+# also by default) holds what the four do not (try, catch, finally, a fn's own name, arities); its reference the evaluator's
+# run of its source, no test file. Work in .tmp/core-clojure/NS. Exit 1 on a failure.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
-ns=${1:-arbace.math}
-[ "$ns" = arbace.math ] || { echo "clojure-sample: the pilot takes arbace.math only" >&2; exit 2; }
-"$root/bin/lib/core/clojure-build" --ensure || exit 1
-w=$root/.tmp/core-clojure/sample cr=$root/.tmp/core-clojure/clojurerun pin=$root/test/core/clojure/math-test.pin
+[ $# -gt 0 ] || set -- arbace.math arbace.string arbace.set arbace.walk cr9.sample
 export GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}
-pinv() { sed -n "s/^ *:\{0,1\}{\{0,1\}:$1 \"\([^\"]*\)\".*/\1/p" "$pin" | head -1; }
-url=$(pinv url) sha=$(pinv sha256)
-t=$root/.tmp/core-clojure/upstream/$sha.clj
-if [ "$(sha256sum "$t" 2> "$TMPDIR/clojure-sample.err" | cut -c1-64)" != "$sha" ]; then
-  mkdir -p "${t%/*}"
-  curl -fsSL --max-time 60 -o "$t.part" "$url" || { echo "clojure-sample: the test file not fetched ($url)" >&2; exit 1; }
-  [ "$(sha256sum "$t.part" | cut -c1-64)" = "$sha" ] || { echo "clojure-sample: the test file's sha256 is not its pin's" >&2; exit 1; }
-  mv "$t.part" "$t"
-fi
-rm -rf "$w"; mkdir -p "$w"
-arbace_tool -m arbace.kernel.clojure prepare "$root" "$ns" "$t" "$w" || { echo "core.clojure clojure-sample: prepare failed"; exit 1; }
-for u in "$ns" $(cd "$w" && ls control-*.core | sed 's/\.core$//'); do
-  o=$([ "$u" = "$ns" ] && echo core || echo "$u")
-  "$cr" "$w/$u.core" "$w/probes.txt" > "$w/$o.txt" 2> "$w/$o.err" || { echo "   FAIL clojurerun $u: status $? ($(head -c 300 "$w/$o.err"))"; exit 1; }
+st=0
+for ns in "$@"; do
+  case $ns in
+    arbace.math|arbace.string|arbace.set|arbace.walk) pin=$root/test/core/clojure/${ns#arbace.}-test.pin ;;
+    cr9.sample) pin= ;;
+    *) echo "clojure-sample: no test file pinned for $ns (arbace.math, arbace.string, arbace.set, arbace.walk, cr9.sample)" >&2; exit 2 ;;
+  esac
+  w=$root/.tmp/core-clojure/$ns
+  rm -rf "$w"; mkdir -p "$w"
+  if [ -z "$pin" ]; then
+    arbace_tool -p "$root/test/core/clojure" -m arbace.kernel.clojure-check check "$root" "$ns" - "$w" || st=1
+    continue
+  fi
+  pinv() { sed -n "s/^ *:\{0,1\}{\{0,1\}:$1 \"\([^\"]*\)\".*/\1/p" "$pin" | head -1; }
+  url=$(pinv url) sha=$(pinv sha256)
+  t=$root/.tmp/core-clojure/upstream/$sha.clj
+  if [ "$(sha256sum "$t" 2> "$TMPDIR/clojure-sample.err" | cut -c1-64)" != "$sha" ]; then
+    mkdir -p "${t%/*}"
+    curl -fsSL --max-time 60 -o "$t.part" "$url" || { echo "clojure-sample: the test file not fetched ($url)" >&2; exit 1; }
+    [ "$(sha256sum "$t.part" | cut -c1-64)" = "$sha" ] || { echo "clojure-sample: the test file's sha256 is not its pin's" >&2; exit 1; }
+    mv "$t.part" "$t"
+  fi
+  arbace_tool -m arbace.kernel.clojure-check check "$root" "$ns" "$t" "$w" "$pin" || st=1
 done
-arbace_tool -m arbace.kernel.clojure judge "$root" "$ns" "$t" "$w" "$pin"
+exit $st

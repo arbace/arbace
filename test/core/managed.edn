@@ -15,16 +15,16 @@
  :ops
  [;; allocation: places, [[:alloc :heap [:result 0]]]
   {:name obj.new :candidates [obj/new] :family :place :effects [[:alloc :heap [:result 0]]] :control #{}
-   :doc "an object of :class allocated with its fields as the operands; :mutable [I ...] the fields obj.set may write"}
+   :doc "an object of :class allocated with its fields as the operands; :mutable [I ...] the fields obj.set may write; with :member \"C/<init>\" and :desc a host class's constructor called with the operands (CR9-5), each converted as the descriptor's parameter (a reference of another class traps as the crop's cast)"}
   {:name obj.array-new :candidates [obj/array-new] :family :place :effects [[:alloc :heap [:result 0]]] :control #{:unwind}
-   :doc "a managed array: :fill (a length and a value) or its elements as the operands; a negative length traps"}
+   :doc "a managed array: :fill (a length and a value) or its elements as the operands; a negative length traps; :class C its elements' class (a host crop's typed array)"}
   {:name obj.closure :candidates [obj/closure core/func core/params] :family :place :effects [[:alloc :heap [:result 0]]] :control #{}
-   :doc "a closure: a region a clause, its entry block's arguments the parameters, :clauses [[REQUIRED REST?] ...]; its captures what its regions use from around it (CR7-M2); its regions run nothing where it stands"}
+   :doc "a closure: a region a clause, its entry block's arguments the parameters, :clauses [[REQUIRED REST?] ...]; its captures what its regions use from around it (CR7-M2); its regions run nothing where it stands; :self true: each entry block's first argument is the closure itself (a named fn); :class the crop's name of its class (CR9-9)"}
   {:name place.cell :candidates [place/cell] :family :place :effects [[:alloc :heap [:result 0]]] :control #{}
    :doc "a cell made: from its operand, or :unassigned true (a letrec's variable before its init)"}
   ;; reads
   {:name obj.get :candidates [obj/get] :family :place :effects [[:read :heap [:operand 0]]] :control #{:unwind}
-   :doc "a mutable field :field I of the object read (a wrong type traps)"}
+   :doc "a mutable field :field I of the object read (a wrong type traps); a host field by :member \"C/f\" and :desc, of the operand or, :static true, of the class (CR9-5)"}
   {:name obj.array-get :candidates [obj/array-get] :family :place :effects [[:read :heap [:operand 0]]] :control #{:unwind}
    :doc "an element read; an index out of range traps"}
   {:name place.cell-get :candidates [place/get] :family :place :effects [[:read :heap [:operand 0]]] :control #{:unwind}
@@ -40,6 +40,8 @@
   {:name obj.field :candidates [obj/get] :family :value :control #{:unwind}
    :doc "an immutable field :field I (no obj.set may write it): a value, D1's values immutable; a wrong type traps"}
   {:name obj.array-len :candidates [obj/array-len] :family :value :control #{:unwind} :doc "a managed array's length (a non-array traps)"}
+  {:name obj.cast :candidates [obj/cast] :family :value :control #{:unwind}
+   :doc "the operand, checked (CR9-5): of :class C, or nil; another raises the crop's ClassCastException; :non-null true: nil raises its NullPointerException (a receiver checked before its call's arguments, as compiled code does)"}
   {:name obj.is :candidates [obj/is] :family :value :speculatable true :control #{} :doc "a type test by :class: true or false"}
   {:name obj.eq :candidates [obj/eq] :family :value :speculatable true :control #{} :doc "identity: eq?"}
   {:name core.const :candidates [core/const] :family :value :speculatable true :control #{}
@@ -49,6 +51,8 @@
   {:name core.undef :candidates [core/undef] :family :value :speculatable true :control #{}
    :doc "the value the source leaves unspecified, the one the crop gives (Scheme's void)"}
   ;; calls and globals
+  {:name obj.call :candidates [core/call obj/send] :family :place :effects :unknown :control #{:unwind :suspend :capture}
+   :doc "a host member called (CR9-5 (a)): :member \"C/name\", :desc its descriptor, :dispatch :static (the operands its arguments), :virtual or :interface (the first operand the receiver: nil traps as the crop's null; one not of C traps as its cast, unless the member is the root class's); each argument converted as the descriptor's parameter; a throw of the member an abort to the nearest \"jvm\" prompt"}
   {:name core.call-indirect :candidates [core/call-indirect core/tail-call] :family :place :effects :unknown :control #{:unwind :suspend :capture}
    :doc "a call of a value (a closure, a primitive, a continuation), the callee the first operand; :tail true in tail position: the stack does not grow"}
   {:name core.return :candidates [core/return] :family :place :effects :unknown :control #{:terminator}
@@ -60,16 +64,26 @@
   {:name unit.scheme :candidates [unit/module unit/init] :family :place :effects :unknown :control #{} :definition true
    :doc "a dumped Scheme unit (si's DumpProgram: a library's invoke code or the program): :kind, :name, :consts, the dumper's :info :visit :late :refused as text; its region's operations its forms in order, run under the unit's dc.prompt \"scheme\""}
   {:name unit.clojure :candidates [unit/module unit/init] :family :place :effects :unknown :control #{} :definition true
-   :doc "a Clojure namespace's source (CR9-3 (a), doc/core/SPEC.md §21): :name the namespace, :file its source, :forms the count of its regions, each a top-level form lowered in load order; :setup the forms not lowered, as [INDEX HEAD]"}
+   :doc "a Clojure namespace's source (CR9-3 (a), doc/core/SPEC.md §21): :name the namespace, :file its source, :forms the count of its regions, each a top-level form lowered in load order, run under the unit's dc.prompt \"jvm\"; :setup the forms not lowered, as [INDEX HEAD]"}
   {:name unit.scheme-dump :candidates [unit/module] :family :place :effects :unknown :control #{} :definition true
    :doc "a dumped Scheme program's settings (the light driver's header): :r7rs, :exp-sign"}
   ;; structured values (the flat dialect's names, Scheme's truth)
   {:name scf.if :candidates [scf/if] :family :value :recursive true :control #{}
-   :doc "a branch on the operand, :truth :scheme (every value but #f true): two regions, each yielding"}
+   :doc "a branch on the operand, :truth :scheme (every value but #f true) or :clojure (every value but nil and false true): two regions, each yielding or leaving (scf.continue, dc.abort)"}
   {:name scf.elvis :candidates [scf/if core/select] :family :value :recursive true :control #{}
    :doc "the operand when true (:truth), else the region's value: Scheme's or"}
   {:name scf.seq :candidates [scf/seq] :family :value :recursive true :control #{}
    :doc "a region an expression, in order; the last region's value the result"}
   {:name scf.scope :candidates [scf/scope place/cell] :family :value :recursive true :control #{}
    :doc "a scope; :letrec N: its first N operations the variables' cells (place.cell :unassigned), the inits written in order, then the body"}
+  {:name scf.loop :candidates [scf/loop] :family :value :recursive true :control #{}
+   :doc "a loop (CR9-8): its operands the initial values of its region's block arguments; the region run again by scf.continue with new values, the loop's value its scf.yield's"}
+  {:name scf.continue :candidates [scf/continue] :family :place :effects :unknown :control #{:terminator}
+   :doc "the enclosing scf.loop's next turn, its operands the block arguments' new values (Clojure's recur)"}
+  ;; primitive arithmetic (CR9-6 (a)): flat's num operations, their types :ty i64 i32 f64 u16 i1 (Java's long int double char boolean), a value of the box of its type
+  {:name num.int :candidates [num/int] :family :value :control #{:unwind} :overflow :trap
+   :doc "integer arithmetic by :op (add sub mul div rem neg inc dec and or xor shl shr ushr) at :ty; :overflow \"trap\": an overflow or a zero divisor raises the crop's ArithmeticException (Numbers'), \"wrap\": two's complement"}
+  {:name num.float :candidates [num/float] :family :value :control #{} :speculatable true :doc "floating arithmetic by :op (add sub mul div neg inc dec) at :ty, IEEE 754"}
+  {:name num.cmp :candidates [num/cmp] :family :value :control #{} :speculatable true :doc "a comparison by :op (lt le gt ge eq) of two values of :ty: a boolean"}
+  {:name num.conv :candidates [num/conv] :family :value :control #{} :speculatable true :doc "a conversion that cannot fail, :from a type to :ty (a widening, an unchecked narrowing); a checked one is the crop's call"}
   {:name scf.yield :candidates [] :family :value :speculatable true :control #{:terminator} :doc "a region's value: its terminator"}]}
