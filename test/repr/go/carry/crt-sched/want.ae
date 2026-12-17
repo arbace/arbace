@@ -11,11 +11,11 @@
 ;; thread: the scheduler exists from the first clone on.
 
 (go/const "clone(2)'s flags (linux/sched.h).\n"
-  ^{:line 14} [^{:tag uint64 :val 256} CloneVM 256]
-  ^{:line 15} [^{:tag uint64 :val 65536} CloneThread 65536]
-  ^{:line 16} [^{:tag uint64 :val 524288} CloneSettls 524288]
-  ^{:line 17} [^{:tag uint64 :val 1048576} CloneParentSettid 1048576]
-  ^{:line 18} [^{:tag uint64 :val 2097152} CloneChildCleartid 2097152] [^{:tag uint64 :val 16777216} CloneChildSettid 16777216])
+  ^{:line 14} [^{:tag uint64 :val 256} CloneVM 0x100]
+  ^{:line 15} [^{:tag uint64 :val 65536} CloneThread 0x10000]
+  ^{:line 16} [^{:tag uint64 :val 524288} CloneSettls 0x80000]
+  ^{:line 17} [^{:tag uint64 :val 1048576} CloneParentSettid 0x100000]
+  ^{:line 18} [^{:tag uint64 :val 2097152} CloneChildCleartid 0x200000] [^{:tag uint64 :val 16777216} CloneChildSettid 0x1000000])
 (go/const [^{:val 110} eTIMEDOUT 110] [^{:val 4} eINTR 4])
 
 
@@ -257,7 +257,7 @@
     (switch op
       (case [0 9] ; WAIT (a relative timeout), WAIT_BITSET (an absolute one, CLOCK_REALTIME when flag 256)
         (let [timed (!= a4 0)
-            ^{:line 260 :tag time/Time} deadline (zero time/Time) ^uint32 mask 4294967295] (when (== op 9)
+            ^{:line 260 :tag time/Time} deadline (zero time/Time) ^uint32 mask 0xffffffff] (when (== op 9)
             (set! mask (conv uint32 a6)))
           (when (== mask 0)
             (return (- eINVAL)))
@@ -284,7 +284,7 @@
             (return 0))
           (return (.futexWait s a1 (conv uint32 a3) timed deadline mask))))
       (case [1 10] ; WAKE, WAKE_BITSET
-        (let [^uint32 mask 4294967295]
+        (let [^uint32 mask 0xffffffff]
           (when (== op 10)
             (set! mask (conv uint32 a6)))
           (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) mask 0 0)]
@@ -292,7 +292,7 @@
       (case [3 4] ; REQUEUE, CMP_REQUEUE (a4 the number to requeue, a5 the second word, a6 CMP's value)
         (when (and (== op 4) (!= (.Load32 m a1) (conv uint32 a6)))
           (return (- eAGAIN)))
-        (let [(values w r) (.futexWake s a1 (conv int64 (conv int32 a3)) 4294967295 a5 (conv int64 (conv int32 a4)))]
+        (let [(values w r) (.futexWake s a1 (conv int64 (conv int32 a3)) 0xffffffff a5 (conv int64 (conv int32 a4)))]
           (if (== op 4) (return (+ w r)) (return w))))
       (case [5] ; WAKE_OP: the operation on the second word, its old value compared (the kernel's futex_atomic_op_inuser)
         (let [enc (conv uint32 a6)
@@ -312,7 +312,7 @@
             (case [4] (set! nv (bit-xor old oparg)))
             (default (return (- eNOSYS))))
           (.Store32 m a5 (conv uint32 nv))
-          (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) 4294967295 0 0)
+          (let [(values w _) (.futexWake s a1 (conv int64 (conv int32 a3)) 0xffffffff 0 0)
               ^{:line 316} ok false]
             (switch cmp
               (case [0] (set! ok (== old cmparg)))
@@ -322,7 +322,7 @@
               (case [4] (set! ok (> old cmparg)))
               (case [5] (set! ok (>= old cmparg))))
             (if ok
-              (let [(values w2 _) (.futexWake s a5 (conv int64 (conv int32 a4)) 4294967295 0 0)]
+              (let [(values w2 _) (.futexWake s a5 (conv int64 (conv int32 a4)) 0xffffffff 0 0)]
                 (return (+ w w2)))
               (return w))))))
     (- eNOSYS)))
@@ -362,9 +362,9 @@
     (dec! (.-live q)) (when
       (!= (.-ClearTid cur) 0)
       (.Store32 (.-M s) (.-ClearTid cur) 0)
-      (.futexWake s (.-ClearTid cur) 2147483647 4294967295 0 0)) (when
+      (.futexWake s (.-ClearTid cur) 0x7fffffff 0xffffffff 0 0)) (when
       (and (== (.-live q) 1) (.-exited (.-Main q)))
-      (set! (.-Over q) (addr (lit Exit :Code (bit-and code 255))))
+      (set! (.-Over q) (addr (lit Exit :Code (bit-and code 0xff))))
       (.pass s (.-Main q))
       (return)) (let [next
         (.pick s)] (when
@@ -381,7 +381,7 @@
 
 ^{:go/end 397} (go/method exitThread "exitThread is exit(2): with several threads it ends the calling one alone (the main one waits for the\nothers' end), else the program.\n" [^{:tag (* Sys)} s ^int code] (let [q (.-Sched s)] (when
       (or (== q nil) (== (.-live q) 1))
-      (panic (addr (lit Exit :Code (bit-and code 255))))) (when
+      (panic (addr (lit Exit :Code (bit-and code 0xff))))) (when
       (!= (.-Cur q) (.-Main q))
       (panic (addr (lit ThreadExit)))) (let [m
     ;; the main thread: it waits, a zombie, until the last other thread ends
@@ -394,7 +394,7 @@
           (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits"))))
         (.pass s next)
         (.wait s m)
-        (panic (addr (lit Exit :Code (bit-and code 255))))))))
+        (panic (addr (lit Exit :Code (bit-and code 0xff))))))))
 
 
 ^{:go/end 413} (go/method IsThread "IsThread is whether tid is one of the program's threads that has not exited (tkill, tgkill): the main\nthread's id, the process's, always (a zombie main thread's too, as Linux's group leader).\n" ^bool [^{:tag (* Sys)} s ^int tid] (when (== tid sysPid)

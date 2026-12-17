@@ -1320,10 +1320,22 @@ carry no list; WF-6-F1), an old file header the re-read rewrote from
 `go/file`'s doc kept below the new one (`HEADER-KEPT`, for review), a hand-written file header
 (a block before the file's first form, not the doc) with no room above it in the re-read moved to
 the nearest blank lines, below the imports (`HEADER-MOVED`, WF-6-E2 (b), for the same review), and
-what has no aligned form or no room reported `UNPLACED`. `--check OLD NEW REREAD` holds the result to the old comments
-(none missing, none invented) and to the re-read's forms as data, metadata and positions included;
-`--selftest` runs `test/repr/go/carry/`'s cases (from wai's re-read, 2026-12-17, crt's, emu's, rv64i's and x86i's;
-each case's report kinds counted as its `kinds.edn`) and its negative controls.
+what has no aligned form or no room reported `UNPLACED`. The re-read also writes every integer
+literal in decimal, so the carrier then restores the old files' hex spellings (WF-6-H1 (b), the
+user 2026-12-17): the two texts' code as atoms (tokens, brackets and strings, comments and metadata
+aside; an integer keyed by its value, `0x10` and `16` alike) aligned by their shortest edit script
+(Myers' diff), and an old `0x` literal matched with a new decimal one whose atom before or after
+it is matched with the new one's neighbour as well (the same place in the code, never the value
+alone) written back in the old spelling, its digits and case kept (`0x0040000`, `0XAbC`); the file
+reports `HEX N restored`, and each old `0x` literal left decimal (its value changed, its form
+deleted, its neighbours rewritten) `HEX-LEFT` with its old line. A decimal that was decimal stays
+decimal; the forms' data, lines and print are unchanged. `--hex-only OLD NEW` restores the hex
+spellings alone, in a re-read whose comments were carried already. `--check OLD NEW REREAD` holds
+the result to the old comments (none missing, none invented) and to the re-read's forms as data,
+metadata and positions included; `--selftest` runs `test/repr/go/carry/`'s cases (from wai's
+re-read, 2026-12-17, crt's, emu's, rv64i's and x86i's, and `hex-spellings`, written by hand; each
+case's report kinds counted as its `kinds.edn`) and its negative controls (a literal whose value
+changed stays decimal among them).
 
 What `:lines` does not keep: columns, and the lines of operators and brackets that gc uses as
 node positions when they are not on the line where the node begins (gc's syntax tree positions

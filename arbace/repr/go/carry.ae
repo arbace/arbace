@@ -29,6 +29,8 @@
     (its tokens: metadata aside, hex as decimal) and a line within 60 does, the nearest such line is the comment's (WF-6-F1:
     struct fields and constants carry no list to anchor on); that line taken, the nearest free line below it, else above.
   - Anything else (no aligned anchor: its form deleted or changed beyond its head and name; no room) is UNPLACED.
+  Then the old text's hex spellings, which the re-read wrote in decimal, are restored where the literal is the same at the same
+  place in the code (restore-hex; WF-6-H1 (b)): HEX, and HEX-LEFT for an old 0x literal left decimal.
 
   The check (check-files): the multiset of comment texts (from the ; on, trimmed) of OLD within NEW's (nothing missing), NEW's
   beyond OLD's only the re-read's own (nothing invented), and NEW equal to the re-read as data, metadata and positions
@@ -283,6 +285,141 @@
                           :how (if t (str "line " t " taken") "its form not in the re-read")})))))
     {:text (str/join "\n" (map :text @nw)) :report @report}))
 
+;; ---- hex spellings (WF-6-H1 (b))
+
+(defn code-atoms
+  "The text's code as atoms [start end raw line], in order: every token, bracket and string (a string's raw as \"\", whatever its
+  text) outside comments and metadata (a ^ and the form after it: ^{...}, ^T), with its offsets and its 1-based line."
+  [^String text]
+  (let [n (count text)
+        delim? (fn [c] (or (Character/isWhitespace (char c)) (#{\, \( \) \[ \] \{ \} \" \;} c)))
+        skip-str (fn [i] (loop [i (inc i)] (cond (>= i n) n (= (.charAt text i) \\) (recur (+ i 2)) (= (.charAt text i) \") (inc i) :else (recur (inc i)))))
+        skip-tok (fn [i] (loop [i i] (if (or (>= i n) (delim? (.charAt text i))) i (recur (inc i)))))
+        skip-ws (fn [i] (loop [i i] (if (and (< i n) (let [c (.charAt text i)] (or (Character/isWhitespace c) (= c \,)))) (recur (inc i)) i)))]
+    (letfn [(skip-form [i]
+              ;; the end of the form at i: a list, vector or map balanced, a string, a ^'s metadata and its form, a token
+              (let [i (skip-ws i)]
+                (if (>= i n) n
+                  (let [c (.charAt text i)]
+                    (cond (#{\( \[ \{} c)
+                          (loop [i (inc i) depth 1]
+                            (if (or (>= i n) (zero? depth)) i
+                              (let [c (.charAt text i)]
+                                (cond (= c \") (recur (skip-str i) depth)
+                                      (= c \\) (recur (+ i 2) depth)
+                                      (= c \;) (recur (or (let [e (.indexOf text "\n" (int i))] (when (>= e 0) e)) n) depth)
+                                      (#{\( \[ \{} c) (recur (inc i) (inc depth))
+                                      (#{\) \] \}} c) (recur (inc i) (dec depth))
+                                      :else (recur (inc i) depth)))))
+                          (= c \") (skip-str i)
+                          (= c \^) (skip-form (skip-form (inc i)))
+                          (= c \\) (skip-tok (+ i 2))
+                          :else (skip-tok i))))))]
+      (loop [i 0 line 1 acc (transient [])]
+        (if (>= i n)
+          (persistent! acc)
+          (let [c (.charAt text i)]
+            (cond (= c \newline) (recur (inc i) (inc line) acc)
+                  (or (Character/isWhitespace c) (= c \,)) (recur (inc i) line acc)
+                  (= c \;) (recur (let [e (.indexOf text "\n" (int i))] (if (>= e 0) e n)) line acc)
+                  (#{\( \) \[ \] \{ \}} c) (recur (inc i) line (conj! acc [i (inc i) (str c) line]))
+                  :else
+                  (let [e (cond (= c \") (skip-str i) (= c \^) (skip-form (inc i)) (= c \\) (skip-tok (+ i 2)) :else (skip-tok i))
+                        lines (count (filter #(= % \newline) (subs text i e)))]
+                    ;; a string as one atom of its own, its text aside (a re-read writes a multi-line one on one line)
+                    (recur e (+ line lines)
+                           (cond (= c \^) acc (= c \") (conj! acc [i e "\"\"" line]) :else (conj! acc [i e (subs text i e) line])))))))))))
+
+(defn- int-key
+  "An integer token's key, its value (hex and decimal alike: 0x10, 16 and 16N one key), else the token itself."
+  [^String t]
+  (if-let [[_ sign hex dec] (re-matches #"([+-]?)(?:0[xX]([0-9a-fA-F]+)|(0|[1-9][0-9]*))N?" t)]
+    (str "#" (if (= sign "-") "-" "") (if hex (java.math.BigInteger. ^String hex 16) (java.math.BigInteger. ^String dec)))
+    t))
+
+(defn- hex? [^String t] (boolean (re-matches #"[+-]?0[xX][0-9a-fA-F]+N?" t)))
+
+(defn- myers
+  "The matched pairs [i j] of a shortest edit script between the vectors a and b (Myers' O(ND) diff), nil past max-d edits."
+  [a b max-d]
+  (let [n (count a) m (count b) off (inc (+ n m)) v (int-array (+ 2 (* 2 off)))
+        snake (fn [x y] (loop [x x y y] (if (and (< x n) (< y m) (= (nth a x) (nth b y))) (recur (inc x) (inc y)) x)))]
+    ;; trace: V's band [-(d-1), d-1] before step d, for the walk back
+    (loop [d 0 trace []]
+      (when (<= d max-d)
+        (let [band (java.util.Arrays/copyOfRange v (int (- off (max 0 (dec d)))) (int (+ off (max 0 d))))
+              trace (conj trace band)
+              done (loop [k (- d)]
+                     (when (<= k d)
+                       (let [x (if (or (= k (- d)) (and (not= k d) (< (aget v (+ off k -1)) (aget v (+ off k 1)))))
+                                 (aget v (+ off k 1)) (inc (aget v (+ off k -1))))
+                             x (snake x (- x k))]
+                         (aset v (+ off k) (int x))
+                         (if (and (>= x n) (>= (- x k) m)) true (recur (+ k 2))))))]
+          (if-not done
+            (recur (inc d) trace)
+            ;; the walk back from (n, m)
+            (loop [d d x n y m acc ()]
+              (if (zero? d)
+                (concat (map (fn [i] [i i]) (range x)) acc)
+                (let [band (nth trace d) at (fn [k] (aget band (+ k (dec d))))
+                      k (- x y)
+                      pk (if (or (= k (- d)) (and (not= k d) (< (at (dec k)) (at (inc k))))) (inc k) (dec k))
+                      px (at pk) py (- px pk)
+                      ;; the edit's end: one step from (px, py), then the snake to (x, y)
+                      sx (if (= pk (inc k)) px (inc px)) sy (- sx k)
+                      acc (into acc (map (fn [t] [(+ sx t) (+ sy t)]) (range (- x sx))))]
+                  (recur (dec d) px py acc))))))))))
+
+(defn- token-pairs
+  "The matched pairs [i j] of the vectors a and b: their common prefix and suffix, and Myers' diff between; nil past max-d."
+  [a b max-d]
+  (let [n (count a) m (count b)
+        p (loop [k 0] (if (and (< k n) (< k m) (= (nth a k) (nth b k))) (recur (inc k)) k))
+        s (loop [k 0] (if (and (< k (- n p)) (< k (- m p)) (= (nth a (- n 1 k)) (nth b (- m 1 k)))) (recur (inc k)) k))
+        mid (myers (subvec a p (- n s)) (subvec b p (- m s)) max-d)]
+    (when mid
+      (concat (map (fn [k] [k k]) (range p))
+              (map (fn [[i j]] [(+ i p) (+ j p)]) mid)
+              (map (fn [k] [(+ (- n s) k) (+ (- m s) k)]) (range s))))))
+
+(defn restore-hex
+  "The hex spellings of old-text's integer literals written back into new-text where a re-read turned them into decimals (WF-6-H1
+  (b)): {:text :report}. The code of both texts as atoms (code-atoms: strings, comments and metadata aside), an integer's atom
+  keyed by its value; the two aligned by their shortest edit script (Myers). An old 0x literal matched with a new decimal one
+  (the same value, at the same place of the code: the atom before or after it matched with the new one's as well) is written
+  back with the old spelling, its digits and case; the others are reported :hex-left with their old line. The text is
+  otherwise unchanged, every line kept, and it reads as the same data."
+  [^String old-text ^String new-text]
+  (let [oa (code-atoms old-text) na (code-atoms new-text)
+        holds (filterv (fn [[_ _ raw]] (hex? raw)) oa)]
+    (if (empty? holds)
+      {:text new-text :report []}
+      (let [pairs (token-pairs (mapv #(int-key (nth % 2)) oa) (mapv #(int-key (nth % 2)) na) 4000)
+            to (into {} pairs)
+            placed? (fn [i] (let [j (to i)] (or (= (to (dec i)) (dec j)) (= (to (inc i)) (inc j)))))
+            res (for [[i [_ _ raw line]] (map-indexed vector oa) :when (hex? raw)]
+                  (let [j (when pairs (to i)) nraw (when j (nth (nth na j) 2))]
+                    (cond (nil? pairs) {:left line :raw raw :how "the diff past 4000 edits"}
+                          (nil? j) {:left line :raw raw :how "no literal of its value at its place"}
+                          (hex? nraw) {:already true}
+                          (not (placed? i)) {:left line :raw raw :how "its neighbours not matched"}
+                          :else {:put [(nth na j) raw]})))
+            puts (sort-by #(- (first (first %))) (keep :put res))
+            sb (StringBuilder. new-text)]
+        (doseq [[[s e] raw] puts] (.replace sb (int s) (int e) ^String raw))
+        (let [lefts (filter :left res)]
+          {:text (str sb)
+           :report (into (if (or (seq puts) (seq lefts))
+                           [{:kind :hex :n (count puts) :k (count (filter :already res)) :left (count lefts)}] [])
+                         (map (fn [{:keys [left raw how]}] {:kind :hex-left :line left :text raw :how how}) lefts))})))))
+
+(defn carry-all
+  "carry-text, then restore-hex on its result: {:text :report}."
+  [^String old-text ^String new-text]
+  (let [{:keys [text report]} (carry-text old-text new-text) h (restore-hex old-text text)]
+    {:text (:text h) :report (into report (:report h))}))
+
 ;; ---- the check
 
 (defn- canon
@@ -330,19 +467,23 @@
     :present (str "PRESENT " name " " line "+" n)
     :header-kept (str "HEADER-KEPT " name " " line "+" n " -> " to)
     :header-moved (str "HEADER-MOVED " name " " line "+" n " -> " to)
-    :unplaced (str "UNPLACED " name " " line " (" how ") " (.trim ^String text))))
+    :unplaced (str "UNPLACED " name " " line " (" how ") " (.trim ^String text))
+    :hex (let [{:keys [k left]} m] (str "HEX " name " " n " restored (" k " already hex, " left " left)"))
+    :hex-left (str "HEX-LEFT " name " " line " " text " (" how ")")))
 
 (defn carry-files
-  "Carries OLD's comments into NEW in place (files, or directories: NEW's .ae files that OLD has). Prints a line a comment
-  block (PLACED, PRESENT, HEADER-KEPT, HEADER-MOVED, UNPLACED); returns the number of UNPLACED lines."
-  [old new dry-run?]
+  "Carries OLD's comments into NEW in place and restores OLD's hex spellings (files, or directories: NEW's .ae files that OLD
+  has); mode :hex-only restores the hex spellings alone (a NEW whose comments were carried already), :dry-run writes nothing.
+  Prints a line a comment block (PLACED, PRESENT, HEADER-KEPT, HEADER-MOVED, UNPLACED), and a file's HEX line and its HEX-LEFT
+  lines; returns the number of UNPLACED lines."
+  [old new mode]
   (reduce + 0
     (for [[name o n] (pairs old new nil)]
       (let [ot (slurp o)]
-        (if-not (some :comment (scan-lines ot))
+        (if-not (or (and (not= mode :hex-only) (some :comment (scan-lines ot))) (some (fn [[_ _ raw]] (hex? raw)) (code-atoms ot)))
           0
-          (let [{:keys [text report]} (carry-text ot (slurp n))]
-            (when-not dry-run? (spit n text))
+          (let [{:keys [text report]} (if (= mode :hex-only) (restore-hex ot (slurp n)) (carry-all ot (slurp n)))]
+            (when-not (= mode :dry-run) (spit n text))
             (doseq [m report] (println (line-of m name)))
             (count (filter #(= :unplaced (:kind %)) report))))))))
 
@@ -370,7 +511,7 @@
     (doseq [c cases]
       (let [rd (fn [f] (slurp (str dir "/" c "/" f)))
             old (rd "old.ae") new (rd "new.ae") want (rd "want.ae")
-            {:keys [text report]} (carry-text old new)
+            {:keys [text report]} (carry-all old new)
             unplaced (filter #(= :unplaced (:kind %)) report)
             kinds (into (sorted-map) (frequencies (map :kind report)))
             ;; kinds.edn, when the case has one: the report's kinds, counted
@@ -403,17 +544,26 @@
            (str c ": control: the block at " (second blk) " UNPLACED when its form (lines " (first span) "-" (second span) ") is deleted"))
       (ok! (some #(.startsWith ^String % "MISSING") (check-text old dropped new)) (str c ": control: the check finds a dropped comment"))
       (ok! (some #(.startsWith ^String % "DATA") (check-text old changed new)) (str c ": control: the check finds NEW's data changed")))
+    ;; the control of the hex spellings, on hex-spellings: a literal whose value changed in NEW (0XAbC's 2748 as 2749) stays
+    ;; decimal, reported HEX-LEFT, and its neighbours are restored still
+    (let [c "hex-spellings" rd (fn [f] (slurp (str dir "/" c "/" f)))
+          old (rd "old.ae") new (.replace ^String (rd "new.ae") " 2748 " " 2749 ")
+          {:keys [text report]} (restore-hex old new)]
+      (ok! (and (.contains ^String text "0x0040000) 2749 (bit-and x 0xFF00)") (not (.contains ^String text "0XAbC"))
+                (some #(and (= :hex-left (:kind %)) (= "0XAbC" (:text %))) report))
+           (str c ": control: a literal whose value changed stays decimal, HEX-LEFT")))
     @fails))
 
 (defn -main
-  "carry-comments [--dry-run] OLD NEW | --check OLD NEW [REREAD] | --selftest"
+  "carry-comments [--dry-run|--hex-only] OLD NEW | --check OLD NEW [REREAD] | --selftest"
   [& args]
   (let [st (case (first args)
              "--selftest" (selftest (or (System/getenv "ARBACE_ROOT") (.getCanonicalPath (File. "."))))
              "--check" (let [[o n r] (rest args)] (check-files o n r))
-             "--dry-run" (let [[o n] (rest args)] (carry-files o n true))
-             (if (= 2 (count args)) (carry-files (first args) (second args) false)
-               (do (binding [*out* *err*] (println "usage: carry-comments [--dry-run] OLD NEW | --check OLD NEW [REREAD] | --selftest")) -1)))]
+             "--dry-run" (let [[o n] (rest args)] (carry-files o n :dry-run))
+             "--hex-only" (let [[o n] (rest args)] (carry-files o n :hex-only))
+             (if (= 2 (count args)) (carry-files (first args) (second args) :carry)
+               (do (binding [*out* *err*] (println "usage: carry-comments [--dry-run|--hex-only] OLD NEW | --check OLD NEW [REREAD] | --selftest")) -1)))]
     (flush)
     (shutdown-agents)
     (System/exit (cond (neg? st) 2 (zero? st) 0 :else 1))))
